@@ -2370,21 +2370,20 @@ class StudioWindowController {
                               });
     t.line(rx, y + 77.0F, rx + dock_w, y + 77.0F, p.soft_hairline, 1.0F);
 
-    t.draw_text("输出帧率上限",
+    t.draw_text("输出帧率",
                 D2D1::RectF(rx + 16.0F, y + 86.0F, rx + 120.0F, y + 104.0F),
                 f_ui_12_b_.Get(), p.ink);
     t.draw_text(
-        fps_status_subtitle(state_.preferred_refresh_hz,
-                            state_.negotiated_refresh_hz),
+        state_.negotiated_refresh_label.empty()
+            ? "跟随客户端"
+            : ("跟随客户端 · " + state_.negotiated_refresh_label),
         D2D1::RectF(rx + 120.0F, y + 87.0F, rx + dock_w - 16.0F, y + 104.0F),
-        f_ui_10_.Get(),
-        state_.preferred_refresh_hz > 0 ? p.accent : p.ink_muted,
+        f_ui_10_.Get(), p.ink_muted,
         DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, true);
-    draw_fps_segment_bar(t, rx + 16.0F, y + 111.0F, dock_w - 32.0F,
-                         state_.preferred_refresh_hz, [this](int hz) {
-                           controller_.set_preferred_refresh_hz(hz);
-                           refresh_now();
-                         });
+    t.draw_text("请在平板/手机端 DeskMate 设置中切换目标帧率",
+                D2D1::RectF(rx + 16.0F, y + 114.0F, rx + dock_w - 16.0F,
+                            y + 134.0F),
+                f_ui_10_.Get(), p.ink_muted);
     t.stroke_round(right_dock, 16.0F, p.hairline, 1.0F);
 
     return y + dock_h + 14.0F;
@@ -2803,7 +2802,7 @@ class StudioWindowController {
         (!state_.auto_virtual_display && !state_.choices.empty())
             ? (38.0F + static_cast<float>(state_.choices.size()) * 38.0F)
             : 0.0F;
-    const float disp_h = 56.0F + 74.0F + 74.0F + choices_h + 52.0F;
+    const float disp_h = 56.0F + 74.0F + choices_h + 52.0F;
     t.fill_round(D2D1::RectF(x, disp_top, x + w, disp_top + disp_h), 16.0F,
                  p.surface);
     y = draw_toggle_row(
@@ -2826,24 +2825,6 @@ class StudioWindowController {
                                 controller_.set_default_position(pos);
                                 refresh_now();
                               });
-    y += 74.0F;
-    t.line(x, y, x + w, y, p.soft_hairline, 1.0F);
-
-    t.draw_text("画面帧率",
-                D2D1::RectF(x + 16.0F, y + 10.0F, x + 120.0F, y + 28.0F),
-                f_ui_12_b_.Get(), p.ink);
-    t.draw_text(
-        fps_status_subtitle(state_.preferred_refresh_hz,
-                            state_.negotiated_refresh_hz),
-        D2D1::RectF(x + 120.0F, y + 11.0F, x + w - 16.0F, y + 28.0F),
-        f_ui_10_.Get(),
-        state_.preferred_refresh_hz > 0 ? p.accent : p.ink_muted,
-        DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, true);
-    draw_fps_segment_bar(t, x + 16.0F, y + 34.0F, w - 32.0F,
-                         state_.preferred_refresh_hz, [this](int hz) {
-                           controller_.set_preferred_refresh_hz(hz);
-                           refresh_now();
-                         });
     y += 74.0F;
 
     if (!state_.auto_virtual_display && !state_.choices.empty()) {
@@ -3288,47 +3269,6 @@ class StudioWindowController {
     }
   }
 
-  static std::string fps_status_subtitle(int preferred_hz, int negotiated_hz) {
-    if (preferred_hz <= 0) {
-      if (negotiated_hz > 0) {
-        return "跟随设备协商（当前 " + std::to_string(negotiated_hz) + " Hz）";
-      }
-      return "默认跟随设备协商";
-    }
-    if (negotiated_hz > 0) {
-      if (preferred_hz > negotiated_hz) {
-        return "协商上限 " + std::to_string(negotiated_hz) +
-               " Hz（请求 " + std::to_string(preferred_hz) + " Hz）";
-      }
-      return "锁定 " + std::to_string(preferred_hz) + " Hz（协商 " +
-             std::to_string(negotiated_hz) + " Hz）";
-    }
-    return "锁定 " + std::to_string(preferred_hz) + " Hz";
-  }
-
-  void draw_fps_segment_bar(const RenderTarget& t, float x, float y, float w,
-                            int current_hz, std::function<void(int)> on_pick) {
-    struct Option {
-      int hz;
-      const char* label;
-    };
-    const Option opts[] = {
-        {0, "自动"},
-        {30, "30Hz"},
-        {60, "60Hz"},
-        {90, "90Hz"},
-        {120, "120Hz"},
-    };
-    const float gap = 6.0F;
-    const float seg_w = (w - gap * 4.0F) / 5.0F;
-    for (int i = 0; i < 5; ++i) {
-      const float sx = x + i * (seg_w + gap);
-      draw_segment_option(t, D2D1::RectF(sx, y, sx + seg_w, y + 30.0F),
-                          opts[i].label, current_hz == opts[i].hz,
-                          f_ui_11_b_.Get(),
-                          [on_pick, hz = opts[i].hz] { on_pick(hz); });
-    }
-  }
 
   float compute_popover_height() const {
     float h = 348.0F;

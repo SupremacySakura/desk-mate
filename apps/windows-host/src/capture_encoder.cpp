@@ -18,42 +18,24 @@
 
 namespace deskmate::windows {
 
-int normalize_preferred_refresh_hz(int hz) noexcept {
-  switch (hz) {
-    case 30:
-    case 60:
-    case 90:
-    case 120:
-      return hz;
-    default:
-      return 0;
+double resolve_effective_refresh_hz(double negotiated_hz,
+                                    double fallback_hz) noexcept {
+  if (negotiated_hz > 0.0) {
+    return std::clamp(negotiated_hz, 1.0, 240.0);
   }
+  return fallback_hz > 0.0 ? std::clamp(fallback_hz, 1.0, 240.0) : 60.0;
 }
 
-int resolve_effective_refresh_hz(int preferred_hz, int negotiated_hz,
-                                 int fallback_hz) noexcept {
-  const int normalized = normalize_preferred_refresh_hz(preferred_hz);
-  if (negotiated_hz > 0) {
-    return normalized > 0 ? std::min(normalized, negotiated_hz)
-                          : negotiated_hz;
-  }
-  if (normalized > 0) {
-    return normalized;
-  }
-  return fallback_hz > 0 ? fallback_hz : 60;
-}
-
-int resolve_advertised_refresh_hz(int preferred_hz, bool explicit_fallback,
+int resolve_advertised_refresh_hz(bool explicit_fallback,
                                   int fallback_hz) noexcept {
-  (void)preferred_hz;
   if (explicit_fallback) {
     return fallback_hz > 0 ? fallback_hz : 60;
   }
-  return 120;
+  return 144;
 }
 
-int resolve_idle_keepalive_hz(int effective_hz) noexcept {
-  return std::clamp(effective_hz, 1, 240);
+double resolve_idle_keepalive_hz(double effective_hz) noexcept {
+  return std::clamp(effective_hz, 1.0, 240.0);
 }
 
 std::uint32_t compute_idle_acquire_wait_ms(std::int64_t now_us,
@@ -77,8 +59,8 @@ std::uint32_t compute_idle_acquire_wait_ms(std::int64_t now_us,
       std::clamp<std::int64_t>((remaining_us - 3'500) / 1000, 1, 8));
 }
 
-FramePacer::FramePacer(int fps)
-    : period_us_(1'000'000LL / std::clamp(fps, 1, 240)) {}
+FramePacer::FramePacer(double fps)
+    : period_us_(std::llround(1'000'000.0 / std::clamp(fps, 1.0, 240.0))) {}
 
 std::int64_t FramePacer::next_deadline_us(
     std::int64_t submitted_at_us) noexcept {
@@ -94,7 +76,7 @@ std::uint32_t compute_target_bitrate_bps(int width, int height, int fps,
                                          bool hevc) noexcept {
   const double safe_w = static_cast<double>(std::max(1, width));
   const double safe_h = static_cast<double>(std::max(1, height));
-  const double clamped_fps = static_cast<double>(std::clamp(fps, 1, 120));
+  const double clamped_fps = static_cast<double>(std::clamp(fps, 1, 144));
   // Match macOS VideoEncoder sublinear FPS scaling and USB 2.0 headroom so
   // periodic keyframes stay well under the 64 x 12 KiB = 768 KiB cap.
   const double effective_fps =
@@ -238,19 +220,22 @@ constexpr GUID kMfLowLatencyAttr = {
     {0x88, 0xe8, 0xb2, 0x27, 0x27, 0xa0, 0x24, 0xee}};
 
 bool try_configure_mft_types(IMFTransform* encoder, int width, int height,
-                             int requested_fps, bool hevc, UINT32 bitrate,
-                             int& chosen_fps_out, HRESULT& last_out_hr,
+                             double requested_fps, bool hevc, UINT32 bitrate,
+                             double& chosen_fps_out, HRESULT& last_out_hr,
                              HRESULT& last_in_hr) {
-  int fps_candidates[4]{requested_fps, 0, 0, 0};
+  double fps_candidates[5]{std::clamp(requested_fps, 1.0, 240.0), 0.0, 0.0, 0.0, 0.0};
   std::size_t fps_count = 1;
-  if (requested_fps > 90) {
-    fps_candidates[fps_count++] = 90;
+  if (requested_fps > 120.5) {
+    fps_candidates[fps_count++] = 120.0;
   }
-  if (requested_fps > 60) {
-    fps_candidates[fps_count++] = 60;
+  if (requested_fps > 90.5) {
+    fps_candidates[fps_count++] = 90.0;
   }
-  if (requested_fps > 30) {
-    fps_candidates[fps_count++] = 30;
+  if (requested_fps > 60.5) {
+    fps_candidates[fps_count++] = 60.0;
+  }
+  if (requested_fps > 30.5) {
+    fps_candidates[fps_count++] = 30.0;
   }
 
   const UINT32 profiles_h264[3] = {77U /*Main*/, 100U /*High*/, 0U};
@@ -262,7 +247,12 @@ bool try_configure_mft_types(IMFTransform* encoder, int width, int height,
   last_in_hr = E_FAIL;
 
   for (std::size_t fi = 0; fi < fps_count; ++fi) {
-    const int fps = std::max(1, fps_candidates[fi]);
+    const double fps = std::max(1.0, fps_candidates[fi]);
+    const bool is_fractional = std::abs(fps - std::round(fps)) > 0.005;
+    const UINT32 fps_num = is_fractional
+                               ? static_cast<UINT32>(std::llround(fps * 1000.0))
+                               : static_cast<UINT32>(std::llround(fps));
+    const UINT32 fps_den = is_fractional ? 1000U : 1U;
     for (std::size_t pi = 0; pi < profile_count; ++pi) {
       ComPtr<IMFMediaType> output;
       if (FAILED(MFCreateMediaType(&output)) || output == nullptr) {
@@ -279,8 +269,7 @@ bool try_configure_mft_types(IMFTransform* encoder, int width, int height,
       MFSetAttributeSize(output.Get(), MF_MT_FRAME_SIZE,
                          static_cast<UINT32>(width),
                          static_cast<UINT32>(height));
-      MFSetAttributeRatio(output.Get(), MF_MT_FRAME_RATE,
-                          static_cast<UINT32>(fps), 1);
+      MFSetAttributeRatio(output.Get(), MF_MT_FRAME_RATE, fps_num, fps_den);
       MFSetAttributeRatio(output.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
 
       last_out_hr = encoder->SetOutputType(0, output.Get(), 0);
@@ -298,8 +287,7 @@ bool try_configure_mft_types(IMFTransform* encoder, int width, int height,
         MFSetAttributeSize(input.Get(), MF_MT_FRAME_SIZE,
                            static_cast<UINT32>(width),
                            static_cast<UINT32>(height));
-        MFSetAttributeRatio(input.Get(), MF_MT_FRAME_RATE,
-                            static_cast<UINT32>(fps), 1);
+        MFSetAttributeRatio(input.Get(), MF_MT_FRAME_RATE, fps_num, fps_den);
         MFSetAttributeRatio(input.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
         last_in_hr = encoder->SetInputType(0, input.Get(), 0);
         if (SUCCEEDED(last_in_hr)) {
@@ -1134,7 +1122,7 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
 
     apply_codec_api_pre_type(bitrate);
 
-    int chosen_fps = std::max<int>(1, options_.refresh_hz);
+    double chosen_fps = std::max(1.0, options_.refresh_hz);
     HRESULT out_hr = E_FAIL;
     HRESULT in_hr = E_FAIL;
     bool configured = try_configure_mft_types(
@@ -1156,7 +1144,8 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
       return abort_activate(mft_name + " SetInputType failed: " +
                             hex_hr(in_hr));
     }
-    encoder_fps_.store(chosen_fps, std::memory_order_release);
+    const int rounded_chosen_fps = std::max(1, static_cast<int>(std::lround(chosen_fps)));
+    encoder_fps_.store(rounded_chosen_fps, std::memory_order_release);
 
     apply_codec_api_pre_type(bitrate);
     if (codec_api_ != nullptr) {
@@ -1165,7 +1154,7 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
       VARIANT v{};
       VariantInit(&v);
       v.vt = VT_UI4;
-      v.ulVal = static_cast<ULONG>(chosen_fps * 60);
+      v.ulVal = static_cast<ULONG>(rounded_chosen_fps * 60);
       (void)codec_api_->SetValue(&kCodecApiMPVGOPSize, &v);
     }
 
@@ -1249,14 +1238,15 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     const HRESULT com_hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     const bool com_owned = SUCCEEDED(com_hr);
 
-    const int effective_hz =
-        std::max<int>(1, std::min<int>(
-                               options_.refresh_hz,
-                               encoder_fps_.load(std::memory_order_acquire)));
-    const int paced_hz =
-        std::clamp(resolve_idle_keepalive_hz(effective_hz), 1, 240);
+    const double effective_hz =
+        std::max(1.0, std::min(
+                          options_.refresh_hz,
+                          static_cast<double>(
+                              encoder_fps_.load(std::memory_order_acquire))));
+    const double paced_hz =
+        std::clamp(resolve_idle_keepalive_hz(effective_hz), 1.0, 240.0);
     FramePacer pacer(paced_hz);
-    const std::int64_t frame_period_us = 1'000'000LL / paced_hz;
+    const std::int64_t frame_period_us = std::llround(1'000'000.0 / paced_hz);
     const std::int64_t min_frame_interval_us = (frame_period_us * 92) / 100;
     std::int64_t next_tick_us = 0;
     std::int64_t last_submit_us = 0;
@@ -3593,11 +3583,11 @@ bool probe_hevc_encoder_available() {
                 SUCCEEDED(attrs->SetUINT32(MF_TRANSFORM_ASYNC_UNLOCK, TRUE));
           }
           if (unlock_ok) {
-            int chosen_fps = 60;
+            double chosen_fps = 60.0;
             HRESULT out_hr = E_FAIL;
             HRESULT in_hr = E_FAIL;
             available = try_configure_mft_types(
-                mft.Get(), 1920, 1080, 60, true, 8'000'000U, chosen_fps,
+                mft.Get(), 1920, 1080, 60.0, true, 8'000'000U, chosen_fps,
                 out_hr, in_hr);
           }
           mft.Reset();

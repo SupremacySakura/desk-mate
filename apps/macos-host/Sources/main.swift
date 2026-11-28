@@ -116,7 +116,6 @@ final class AppController: NSObject, NSApplicationDelegate {
     private var selectedSource: UInt32?
     private var autoVirtualDisplay = true
     private var displayPosition: DisplayPosition = .right
-    private var preferredFrameRateHz = 0
     private var videoEnabled = true
     private var allowInput = true
     private var touchInputMode: TouchInputMode = .compatibleGestures
@@ -132,7 +131,6 @@ final class AppController: NSObject, NSApplicationDelegate {
     private static let displayPreference = "preferredExtendedDisplayID"
     private static let autoVirtualPreference = "autoVirtualDisplay"
     private static let positionPreference = "virtualDisplayPosition"
-    private static let frameRatePreference = "preferredFrameRateHz"
     private static let inputPreference = "allowReverseInput"
     private static let touchModePreference = "touchInputMode"
     private static let autoStartPreference = "autoStartService"
@@ -178,13 +176,7 @@ final class AppController: NSObject, NSApplicationDelegate {
            let parsedPos = DisplayPosition(rawValue: rawPos) {
             self.displayPosition = parsedPos
         }
-        if options.frameRateExplicit {
-            self.preferredFrameRateHz = Self.normalizePreferredFrameRate(Int(options.frameRate.rounded()))
-        } else if UserDefaults.standard.object(forKey: Self.frameRatePreference) != nil {
-            self.preferredFrameRateHz = Self.normalizePreferredFrameRate(UserDefaults.standard.integer(forKey: Self.frameRatePreference))
-        } else {
-            self.preferredFrameRateHz = 0
-        }
+
         if UserDefaults.standard.object(forKey: Self.inputPreference) != nil {
             self.allowInput = UserDefaults.standard.bool(forKey: Self.inputPreference)
         } else {
@@ -615,35 +607,33 @@ final class AppController: NSObject, NSApplicationDelegate {
         syncWindow()
     }
 
-    private static func normalizePreferredFrameRate(_ hz: Int) -> Int {
-        switch hz {
-        case 30, 60, 90, 120:
-            return hz
-        default:
-            return 0
+    private static func decodeRefreshHz(_ raw: Int32) -> Double {
+        guard raw > 0 else { return 0.0 }
+        return raw >= 1000 ? Double(raw) / 100.0 : Double(raw)
+    }
+
+    private static func formatRefreshHz(_ hz: Double) -> String {
+        guard hz > 0 else { return "" }
+        let rounded = hz.rounded()
+        if abs(hz - rounded) < 0.005 {
+            return "\(Int(rounded)) Hz"
         }
+        return String(format: "%.2f Hz", hz)
     }
 
     private static func effectiveFrameRate(
-        preferredHz: Int,
-        negotiatedHz: Int,
+        negotiatedRawHz: Int32,
         explicitFrameRate: Double?,
         fallbackHz: Double
     ) -> Double {
-        let rawTarget: Double
-        if preferredHz > 0 {
-            rawTarget = Double(preferredHz)
-        } else if let explicitFrameRate {
-            rawTarget = explicitFrameRate
-        } else if negotiatedHz > 0 {
-            rawTarget = Double(negotiatedHz)
-        } else {
-            rawTarget = fallbackHz
-        }
+        let negotiatedHz = decodeRefreshHz(negotiatedRawHz)
         if negotiatedHz > 0 {
-            return min(rawTarget, Double(negotiatedHz))
+            return negotiatedHz
         }
-        return rawTarget
+        if let explicitFrameRate {
+            return explicitFrameRate
+        }
+        return fallbackHz
     }
 
     @MainActor
@@ -658,49 +648,6 @@ final class AppController: NSObject, NSApplicationDelegate {
         }
         channel.captureStarting = false
         await startCaptureIfNeeded(for: channel)
-    }
-
-    private func setPreferredFrameRate(_ hz: Int) {
-        let normalized = Self.normalizePreferredFrameRate(hz)
-        preferredFrameRateHz = normalized
-        UserDefaults.standard.set(normalized, forKey: Self.frameRatePreference)
-        if let bridge {
-            dm_bridge_set_preferred_refresh_hz(bridge, Int32(normalized))
-        }
-        let allChannels = allActiveChannelsSorted()
-        var channelsToRestart: [DeviceChannel] = []
-        for channel in allChannels where channel.captureWanted {
-            let negotiatedHz = (channel.linkID > 0 ? bridge.map { Int(dm_bridge_negotiated_refresh_hz_for_link($0, channel.linkID)) } : nil) ?? 0
-            let maxSupportedHz = (channel.linkID > 0 ? bridge.map { Int(dm_bridge_max_refresh_hz_for_link($0, channel.linkID)) } : nil) ?? 0
-            let desiredCap = normalized > 0 ? normalized : 120
-            var reconfInitiated = false
-            if let bridge, channel.linkID > 0, negotiatedHz > 0,
-               ((normalized > 0 && normalized > negotiatedHz) || (normalized == 0 && maxSupportedHz > negotiatedHz)),
-               dm_bridge_request_refresh_hz_for_link(bridge, channel.linkID, Int32(desiredCap)) > 0 {
-                reconfInitiated = true
-            }
-            if !reconfInitiated {
-                let targetRate = Int(Self.effectiveFrameRate(
-                    preferredHz: normalized,
-                    negotiatedHz: negotiatedHz,
-                    explicitFrameRate: options.frameRateExplicit ? options.frameRate : nil,
-                    fallbackHz: targetFrameRate(for: channel)
-                ).rounded())
-                if targetRate != channel.activeCaptureFrameRate {
-                    channelsToRestart.append(channel)
-                }
-            }
-        }
-        if !channelsToRestart.isEmpty {
-            Task { @MainActor in
-                for channel in channelsToRestart {
-                    await self.restartCapture(for: channel)
-                }
-                self.syncWindow()
-                self.updateStatusIcon()
-            }
-        }
-        syncWindow()
     }
 
     private func setPosition(_ position: DisplayPosition, for linkID: UInt64?) {
@@ -811,7 +758,6 @@ final class AppController: NSObject, NSApplicationDelegate {
             setAutoVirtual: { [weak self] enabled in self?.setAutoVirtual(enabled) },
             setPosition: { [weak self] pos in self?.setPosition(pos, for: self?.activeTargetLinkID()) },
             setDefaultPosition: { [weak self] pos in self?.setDefaultPosition(pos) },
-            setPreferredFrameRate: { [weak self] hz in self?.setPreferredFrameRate(hz) },
             selectLink: { [weak self] linkID in self?.selectLink(linkID) },
             setLinkPosition: { [weak self] linkID, pos in self?.setPosition(pos, for: linkID) },
             disconnectLink: { [weak self] linkID in self?.disconnectLink(linkID) },
@@ -1078,6 +1024,7 @@ final class AppController: NSObject, NSApplicationDelegate {
     }
 
     private func applySnapshot(_ snap: BridgeLinkSnapshot, to channel: DeviceChannel) {
+        channel.lastBridgeLinkSnapshot = snap
         channel.bridgeState = snap.state
         channel.negotiated = snap.negotiated
         channel.bridgeError = snap.error
@@ -1216,13 +1163,11 @@ final class AppController: NSObject, NSApplicationDelegate {
         view.touchCapability = touchCapability
         view.autoVirtualDisplay = autoVirtualDisplay
         view.position = targetChannel?.position ?? displayPosition
-        view.preferredFrameRateHz = preferredFrameRateHz
         if let targetChannel, targetChannel.linkID > 0, let bridge {
-            view.negotiatedRefreshHz = Int(dm_bridge_negotiated_refresh_hz_for_link(bridge, targetChannel.linkID))
-            view.maxSupportedRefreshHz = Int(dm_bridge_max_refresh_hz_for_link(bridge, targetChannel.linkID))
+            let rawHz = dm_bridge_negotiated_refresh_hz_for_link(bridge, targetChannel.linkID)
+            view.negotiatedRefreshLabel = Self.formatRefreshHz(Self.decodeRefreshHz(rawHz))
         } else {
-            view.negotiatedRefreshHz = 0
-            view.maxSupportedRefreshHz = 0
+            view.negotiatedRefreshLabel = ""
         }
         view.liveFps = totalFps
         view.liveBitrateMbps = totalBitrate
@@ -1352,13 +1297,26 @@ final class AppController: NSObject, NSApplicationDelegate {
         for channel in sortedChannels {
             let boundsText = channel.displaySession.map { NSStringFromRect($0.bounds()) } ?? "none"
             let displayIDText = channel.displaySession.map { String($0.info.displayID) } ?? "none"
-            channelDiagnostics += "\n- link=\(channel.linkID) device=\(channel.deviceName) (\(channel.deviceID)) state=\(channel.bridgeState) pos=\(channel.position.shortLabel) display=\(displayIDText) bounds=\(boundsText) stream=\(channel.negotiated) fps=\(channel.liveFps) encoded=\(channel.capture?.encodedFrameCount ?? 0) inputs=\(channel.inputEvents)"
+            let modeSummary = channel.displaySession?.info.summary ?? "none"
+            let capStats = channel.capture?.statsSnapshot()
+            let capDetail = capStats.map {
+                String(
+                    format: "capTarget=%.2fHz recv=%d enc=%d kf=%d encDrop=%d skip=%d winFps=%.1f gapMs=%.1f/%.1f/%.1f targetMbps=%.1f",
+                    $0.targetFrameRate, $0.receivedFrames, $0.encodedFrames, $0.keyframeCount,
+                    $0.encoderDroppedFrames, $0.skippedStatusFrames, $0.windowFps,
+                    $0.windowMinGapMs, $0.windowAvgGapMs, $0.windowMaxGapMs, $0.targetBitrateMbps
+                )
+            } ?? "capture=inactive"
+            let linkSnap = channel.lastBridgeLinkSnapshot
+            let usbDetail = linkSnap.map {
+                "usbSent=\($0.framesSent)/\($0.framesSubmitted) rej=\($0.framesRejected)(idr=\($0.idrWaitRejects ?? 0) inv=\($0.invalidRejects ?? 0) oth=\($0.otherRejects ?? 0)) backlog=\($0.framesDroppedBacklog) timeout=\($0.writeTimeouts ?? 0) pending=\($0.pendingVideoBytes ?? 0)B"
+            } ?? "usb=none"
+            channelDiagnostics += "\n- link=\(channel.linkID) device=\(channel.deviceName) (\(channel.deviceID)) state=\(channel.bridgeState) pos=\(channel.position.shortLabel) display=\(displayIDText) mode=[\(modeSummary)] bounds=\(boundsText) stream=\(channel.negotiated) fps=\(channel.liveFps) bitrate=\(String(format: "%.1f", channel.liveBitrateMbps))Mbps inputs=\(channel.inputEvents)\n  \(capDetail)\n  \(usbDetail)"
             if let capErr = channel.captureError {
                 channelDiagnostics += " captureError=\(capErr)"
             }
         }
-        let fpsModeText = preferredFrameRateHz > 0 ? "\(preferredFrameRateHz)Hz" : "auto"
-        view.diagnostic = "服务：\(serviceRunning ? "运行中" : "已停止")（登录启动=\(view.launchAtLogin)，自动启动=\(autoStartService)，帧率=\(fpsModeText)）\n在线连接数：\(activeSessions.count)（已记录 \(view.pairedDevices.count) 台）\n显示来源：\(view.source)\(channelDiagnostics)\n触控：mode=\(touchInputMode.rawValue) backend=\(touchCapability.activeBackendLabel) allow=\(allowInput) ax=\(cachedAXPermission) postEvent=\(cachedPostEventPermission) totalEvents=\(totalInputs)\n\(fatalError ?? "")\n\(lastRawSnapshot)"
+        view.diagnostic = "服务：\(serviceRunning ? "运行中" : "已停止")（登录启动=\(view.launchAtLogin)，自动启动=\(autoStartService)，帧率=由客户端控制）\n在线连接数：\(activeSessions.count)（已记录 \(view.pairedDevices.count) 台）\n显示来源：\(view.source)\(channelDiagnostics)\n触控：mode=\(touchInputMode.rawValue) backend=\(touchCapability.activeBackendLabel) allow=\(allowInput) ax=\(cachedAXPermission) postEvent=\(cachedPostEventPermission) totalEvents=\(totalInputs)\n\(fatalError ?? "")\n\(lastRawSnapshot)"
 
         if windowModel.state != view {
             windowModel.state = view
@@ -1419,7 +1377,7 @@ final class AppController: NSObject, NSApplicationDelegate {
         if options.frameRateExplicit {
             config.refresh_hz = Int32(options.frameRate.rounded())
         } else {
-            config.refresh_hz = 120
+            config.refresh_hz = 144
         }
         config.prefer_hevc = options.codec == "hevc" ? 1 : 0
         config.auto_match_device_resolution = (autoVirtualDisplay && !options.sizeExplicit) ? 1 : 0
@@ -1429,7 +1387,6 @@ final class AppController: NSObject, NSApplicationDelegate {
             fail("failed to create USB bridge")
             return
         }
-        dm_bridge_set_preferred_refresh_hz(bridge, Int32(preferredFrameRateHz))
         self.bridge = bridge
         dm_bridge_set_log(bridge, { message, _ in
             guard let message else { return }
@@ -1531,15 +1488,14 @@ final class AppController: NSObject, NSApplicationDelegate {
             } else if channel.capture != nil && !channel.captureStarting &&
                       channel.captureWanted && videoEnabled && channel.linkID > 0,
                       let bridge {
-                let negotiatedHz = Int(dm_bridge_negotiated_refresh_hz_for_link(bridge, channel.linkID))
-                let desiredRate = Int(Self.effectiveFrameRate(
-                    preferredHz: preferredFrameRateHz,
-                    negotiatedHz: negotiatedHz,
+                let negotiatedRawHz = dm_bridge_negotiated_refresh_hz_for_link(bridge, channel.linkID)
+                let desiredRate = Self.effectiveFrameRate(
+                    negotiatedRawHz: negotiatedRawHz,
                     explicitFrameRate: options.frameRateExplicit ? options.frameRate : nil,
                     fallbackHz: targetFrameRate(for: channel)
-                ).rounded())
+                )
                 if desiredRate > 0 && channel.activeCaptureFrameRate > 0 &&
-                   desiredRate != channel.activeCaptureFrameRate {
+                   abs(desiredRate - channel.activeCaptureFrameRate) > 0.02 {
                     Task { @MainActor in
                         await self.restartCapture(for: channel)
                     }
@@ -1585,12 +1541,22 @@ final class AppController: NSObject, NSApplicationDelegate {
                 continue
             }
             channel.lastReportedEncoded = encoded
+            let stats = capture.statsSnapshot()
             NSLog(
-                "DeskMate: [link %llu] captured %d / encoded %d frames (%dfps)",
+                "DeskMate: [link %llu] target=%.2fHz captured=%d encoded=%d kf=%d encDrop=%d skip=%d fps=%d (win=%.1f) gapMs=%.1f/%.1f/%.1f bitrate=%.1fMbps",
                 channel.linkID,
-                capture.receivedFrameCount,
-                encoded,
-                channel.liveFps
+                stats.targetFrameRate,
+                stats.receivedFrames,
+                stats.encodedFrames,
+                stats.keyframeCount,
+                stats.encoderDroppedFrames,
+                stats.skippedStatusFrames,
+                channel.liveFps,
+                stats.windowFps,
+                stats.windowMinGapMs,
+                stats.windowAvgGapMs,
+                stats.windowMaxGapMs,
+                channel.liveBitrateMbps
             )
         }
     }
@@ -1724,14 +1690,13 @@ final class AppController: NSObject, NSApplicationDelegate {
         let isDryRun = (channel.linkID == 0)
         let negotiatedW = (!isDryRun ? bridge.map { Int(dm_bridge_negotiated_width_for_link($0, channel.linkID)) } : nil) ?? 0
         let negotiatedH = (!isDryRun ? bridge.map { Int(dm_bridge_negotiated_height_for_link($0, channel.linkID)) } : nil) ?? 0
-        let negotiatedHz = (!isDryRun ? bridge.map { Int(dm_bridge_negotiated_refresh_hz_for_link($0, channel.linkID)) } : nil) ?? 0
+        let negotiatedRawHz = (!isDryRun ? bridge.map { dm_bridge_negotiated_refresh_hz_for_link($0, channel.linkID) } : nil) ?? 0
         let negotiatedCodecRaw = (!isDryRun ? bridge.map { Int(dm_bridge_negotiated_codec_for_link($0, channel.linkID)) } : nil) ?? 0
 
         let captureWidth = negotiatedW > 0 ? negotiatedW : options.width
         let captureHeight = negotiatedH > 0 ? negotiatedH : options.height
         let captureFrameRate = Self.effectiveFrameRate(
-            preferredHz: preferredFrameRateHz,
-            negotiatedHz: negotiatedHz,
+            negotiatedRawHz: negotiatedRawHz,
             explicitFrameRate: options.frameRateExplicit ? options.frameRate : nil,
             fallbackHz: targetFrameRate(for: channel)
         )
@@ -1748,7 +1713,7 @@ final class AppController: NSObject, NSApplicationDelegate {
                 needsCreate = !existing.info.createdByUs ||
                     existing.info.pixelWidth != captureWidth ||
                     existing.info.pixelHeight != captureHeight ||
-                    abs(existing.info.refreshRate - captureFrameRate) > 1.0
+                    abs(existing.info.refreshRate - captureFrameRate) > 0.02
             } else {
                 needsCreate = true
             }
@@ -1858,11 +1823,11 @@ final class AppController: NSObject, NSApplicationDelegate {
                 return
             }
             channel.capture = pipeline
-            channel.activeCaptureFrameRate = Int(captureFrameRate.rounded())
+            channel.activeCaptureFrameRate = captureFrameRate
             channel.captureError = nil
-            NSLog("DeskMate: [link %llu] capture started on display %u at %dx%d@%d %@",
-                  channel.linkID, displaySession.info.displayID, captureWidth, captureHeight,
-                  Int(captureFrameRate.rounded()), captureCodec)
+            NSLog("DeskMate: [link %llu] capture started on display %u (%@) at %dx%d@%.2f %@",
+                  channel.linkID, displaySession.info.displayID, displaySession.info.summary,
+                  captureWidth, captureHeight, captureFrameRate, captureCodec)
             syncWindow()
             updateStatusIcon()
         } catch {

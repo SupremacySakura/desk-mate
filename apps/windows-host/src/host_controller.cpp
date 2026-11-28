@@ -63,10 +63,6 @@ HostController::HostController(HostOptions options, std::string settings_path)
   allow_input_ = prefs.allow_input;
   touch_mode_ = prefs.touch_input_mode;
   touch_mode_atomic_.store(touch_mode_, std::memory_order_relaxed);
-  preferred_refresh_hz_ =
-      options_.refresh_hz_explicit
-          ? normalize_preferred_refresh_hz(options_.refresh_hz)
-          : normalize_preferred_refresh_hz(prefs.preferred_refresh_hz);
   auto_start_service_ = prefs.auto_start_service;
   updater_.set_preferences(prefs.auto_check_updates, prefs.update_mirror_prefix);
 
@@ -502,8 +498,7 @@ void HostController::discovery_loop() {
               auto_virtual_display_ && !options_.size_explicit;
           const std::uint16_t advertise_hz =
               static_cast<std::uint16_t>(resolve_advertised_refresh_hz(
-                  preferred_refresh_hz_, options_.refresh_hz_explicit,
-                  options_.refresh_hz));
+                  options_.refresh_hz_explicit, options_.refresh_hz));
           ch->session = std::make_unique<SessionLink>(
               std::move(transport), dev.identity, ch->link_id,
               random_nonzero_u32(), (random_nonzero_u32() & 0x3FFFFFFFU) | 1U,
@@ -839,12 +834,10 @@ void HostController::ensure_capture_for_channel(
     const std::shared_ptr<LinkChannel>& ch) {
   bool want_video = false;
   std::optional<deskmate::protocol::StreamProfile> profile;
-  int preferred_hz = 0;
   {
     std::lock_guard lock(mutex_);
     want_video = video_enabled_ && ch->session->capture_requested();
     profile = ch->session->negotiated_profile();
-    preferred_hz = preferred_refresh_hz_;
   }
   if (!want_video) {
     stop_capture_for_channel(ch);
@@ -854,18 +847,21 @@ void HostController::ensure_capture_for_channel(
     return;
   }
 
-  const int target_hz = resolve_effective_refresh_hz(
-      preferred_hz, profile->resolution.refresh_hz, options_.refresh_hz);
+  const double negotiated_hz =
+      deskmate::protocol::decode_refresh_hz(profile->resolution.refresh_hz);
+  const double target_hz = resolve_effective_refresh_hz(
+      negotiated_hz, static_cast<double>(options_.refresh_hz));
+  const int target_hz_int = std::max(1, static_cast<int>(std::lround(target_hz)));
 
-  int prev_hz = 0;
+  double prev_hz = 0.0;
   {
     std::lock_guard lock(mutex_);
     if (ch->capture != nullptr && ch->capture_profile == *profile &&
-        ch->capture_refresh_hz == target_hz) {
+        std::abs(ch->capture_refresh_hz - target_hz) < 0.02) {
       return;
     }
     if (ch->capture_profile == *profile &&
-        ch->capture_refresh_hz == target_hz &&
+        std::abs(ch->capture_refresh_hz - target_hz) < 0.02 &&
         std::chrono::steady_clock::now() < ch->retry_after) {
       return;
     }
@@ -879,7 +875,7 @@ void HostController::ensure_capture_for_channel(
       profile->encoder == deskmate::protocol::VideoEncoder::Hevc;
   cap_opts.width = profile->resolution.width;
   cap_opts.height = profile->resolution.height;
-  cap_opts.refresh_hz = static_cast<std::uint16_t>(target_hz);
+  cap_opts.refresh_hz = target_hz;
 
   bool need_virtual_display = false;
   {
@@ -917,7 +913,7 @@ void HostController::ensure_capture_for_channel(
   if (need_virtual_display) {
     std::string vdd_log;
     const std::uintptr_t created = vdd_.create_display(
-        ch->link_id, cap_opts.width, cap_opts.height, cap_opts.refresh_hz,
+        ch->link_id, cap_opts.width, cap_opts.height, target_hz_int,
         vdd_log);
     invalidate_vdd_status();
     if (!vdd_log.empty()) {
@@ -980,11 +976,11 @@ void HostController::ensure_capture_for_channel(
   }
 
   if (!need_virtual_display && active_monitor_handle != 0 &&
-      ((active_monitor_is_virtual && active_monitor_hz != target_hz) ||
-       (prev_hz != 0 && prev_hz != target_hz))) {
+      ((active_monitor_is_virtual && active_monitor_hz != target_hz_int) ||
+       (prev_hz > 0.0 && std::abs(prev_hz - target_hz) >= 0.02))) {
     std::string mode_log;
     if (vdd_.apply_display_mode(active_monitor_handle, cap_opts.width,
-                                cap_opts.height, target_hz, mode_log) &&
+                                cap_opts.height, target_hz_int, mode_log) &&
         !mode_log.empty()) {
       append_log("[link " + std::to_string(ch->link_id) + "] 切换刷新率" +
                  mode_log);
@@ -1118,7 +1114,7 @@ void HostController::ensure_capture_for_channel(
   // Tell the transport the negotiated rate so it can size its back-off. The
   // async URB timeout itself stays fixed: scaling it by frame rate made every
   // queued URB race the timer, and one expiry aborts the whole WinUSB pipe.
-  ch->session->set_stream_fps(cap_opts.refresh_hz);
+  ch->session->set_stream_fps(target_hz_int);
   append_log("[link " + std::to_string(ch->link_id) + "] 开始采集与编码 " +
              std::to_string(cap_opts.width) + "x" +
              std::to_string(cap_opts.height) + "@" +
@@ -1475,66 +1471,6 @@ void HostController::set_auto_virtual_display(bool enabled) {
   restart_all_captures();
 }
 
-void HostController::set_preferred_refresh_hz(int hz) {
-  const int normalized = normalize_preferred_refresh_hz(hz);
-  std::vector<std::shared_ptr<LinkChannel>> channels_copy;
-  {
-    std::lock_guard lock(mutex_);
-    if (preferred_refresh_hz_ == normalized) {
-      return;
-    }
-    preferred_refresh_hz_ = normalized;
-    store_.prefs().preferred_refresh_hz = normalized;
-    store_.save();
-    for (auto& [id, ch] : channels_) {
-      (void)id;
-      channels_copy.push_back(ch);
-    }
-  }
-  append_log(normalized > 0
-                 ? ("[fps] 已手动切换目标帧率: " +
-                    std::to_string(normalized) + " Hz")
-                 : "[fps] 已恢复目标帧率: 自动（跟随设备协商）");
-
-  const int desired_cap = normalized > 0 ? normalized : 120;
-  for (auto& ch : channels_copy) {
-    const auto neg = ch->session->negotiated_profile();
-    const int neg_hz = neg.has_value() ? neg->resolution.refresh_hz : 0;
-    const int max_hz = ch->session->max_supported_refresh_hz();
-    bool reconf_initiated = false;
-    if (neg_hz > 0 &&
-        ((normalized > 0 && normalized > neg_hz) ||
-         (normalized == 0 && max_hz > neg_hz))) {
-      if (ch->session->request_refresh_hz_reconfigure(desired_cap) > 0) {
-        reconf_initiated = true;
-      }
-    }
-    if (!reconf_initiated) {
-      const int effective_hz = resolve_effective_refresh_hz(
-          normalized, neg_hz, options_.refresh_hz);
-      bool rate_changed = false;
-      {
-        std::lock_guard lock(mutex_);
-        rate_changed = (ch->capture_refresh_hz != effective_hz);
-      }
-      if (rate_changed) {
-        stop_capture_for_channel(ch);
-        {
-          std::lock_guard lock(mutex_);
-          ch->capture_profile.reset();
-          ch->retry_after = {};
-          ch->retry_after_ns.store(0, std::memory_order_release);
-        }
-        ch->capture_dirty.store(true, std::memory_order_release);
-      }
-    }
-    {
-      std::lock_guard wlock(ch->wake_mutex);
-      ch->wakeup = true;
-    }
-    wake_channel(ch);
-  }
-}
 
 void HostController::choose_monitor(std::uintptr_t handle) {
   {
@@ -2064,11 +2000,14 @@ HostUiState HostController::snapshot_ui_state() {
   }
   view.selected_link_id = target != nullptr ? target->link_id : 0;
   view.position = target != nullptr ? target->position : default_position_;
-  view.preferred_refresh_hz = preferred_refresh_hz_;
   if (target != nullptr) {
     if (const auto neg_prof = target->session->negotiated_profile();
         neg_prof.has_value()) {
       view.negotiated_refresh_hz = neg_prof->resolution.refresh_hz;
+      view.negotiated_refresh_label =
+          deskmate::protocol::format_refresh_hz(
+              neg_prof->resolution.refresh_hz) +
+          " Hz";
     }
   }
 
@@ -2327,11 +2266,7 @@ std::string HostController::build_diagnostic_locked() const {
   ss << "编码器能力：HEVC=" << (hevc_available_ ? "true" : "false")
      << "，原生触控注入=" << (native_touch_available_ ? "true" : "false")
      << "，触控模式=" << touch_mode_id(touch_mode_)
-     << "，帧率模式="
-     << (preferred_refresh_hz_ > 0
-             ? (std::to_string(preferred_refresh_hz_) + "Hz")
-             : "auto")
-     << "\n";
+     << "，帧率模式=由客户端设备控制\n";
   for (const auto& m : monitors_) {
     ss << "- monitor " << m.name << " (" << m.friendly_name << ") "
        << m.width << "x" << m.height << "@" << m.refresh_hz << "Hz rect=("
@@ -2353,13 +2288,19 @@ std::string HostController::build_diagnostic_locked() const {
   }
   for (const auto& [id, ch] : channels_) {
     const auto st = ch->session->stats();
+    char target_hz_buf[24]{};
+    std::snprintf(target_hz_buf, sizeof(target_hz_buf), "%.2f",
+                  ch->capture_refresh_hz);
     ss << "- link=" << id << " device=" << ch->device_name << " ("
        << ch->device_id << ") state="
        << deskmate::protocol::session_state_name(ch->session->state())
        << " pos=" << display_position_short_label(ch->position)
        << " stream=" << ch->session->negotiated_summary()
+       << " targetHz=" << target_hz_buf
        << " fps=" << ch->live_fps << " frames=" << st.frames_sent << "/"
        << st.frames_submitted << " dropped=" << st.frames_dropped
+       << " idrReject=" << st.idr_wait_rejects
+       << " usbTimeout=" << st.write_timeouts
        << " inputs=" << st.input_events << " rx=" << st.rx_bytes
        << " tx=" << st.tx_bytes << " bulkErr=" << st.bulk_errors;
     if (ch->capture != nullptr) {

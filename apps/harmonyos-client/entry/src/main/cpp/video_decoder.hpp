@@ -20,7 +20,7 @@ struct DecoderConfig {
     std::string mime;
     std::int32_t width = 0;
     std::int32_t height = 0;
-    std::int32_t frame_rate = 60;
+    double frame_rate = 60.0;
 };
 
 // Streaming H.264/HEVC decoder onto a single native window.
@@ -61,6 +61,11 @@ public:
         std::int32_t width = 0;
         std::int32_t height = 0;
         std::int32_t pixel_format = 0;
+        double push_max_gap_ms = 0.0;
+        double out_min_gap_ms = 0.0;
+        double out_avg_gap_ms = 0.0;
+        double out_max_gap_ms = 0.0;
+        std::uint64_t frames_5s = 0;
     };
 
     [[nodiscard]] Stats stats() const;
@@ -116,6 +121,14 @@ private:
     bool surface_set_ = false;
     std::uint64_t generation_ = 0;
     std::int64_t last_render_target_ns_ = 0;
+    std::int64_t last_push_ns_ = 0;
+    std::int64_t last_out_ns_ = 0;
+    std::int64_t win_start_ns_ = 0;
+    std::uint64_t win_frames_ = 0;
+    std::int64_t win_push_max_ns_ = 0;
+    std::int64_t win_out_min_ns_ = 0;
+    std::int64_t win_out_max_ns_ = 0;
+    std::int64_t win_out_sum_ns_ = 0;
 
     mutable std::mutex mutex_;
     std::condition_variable control_cv_;

@@ -48,10 +48,19 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private static final String PREFS_NAME = "deskmate_prefs";
     private static final String KEY_SHOW_FPS = "deskMateShowFps";
     private static final String KEY_CODEC = "deskMateCodec";
+    private static final String KEY_REFRESH_HZ = "deskMateRefreshHz";
 
     private static final String[] CODEC_VALUES = { "auto", "hevc", "h264" };
     private static final String[] CODEC_TITLES = { "自动", "HEVC", "H.264" };
     private static final String[] CODEC_SUBTITLES = { "优先 HEVC", "H.265", "AVC" };
+
+    private static final int[] REFRESH_VALUES = { 0, 60, 5994, 90, 120, 11988, 144 };
+    private static final String[] REFRESH_TITLES = {
+        "自动", "60 Hz", "59.94 Hz", "90 Hz", "120 Hz", "119.88 Hz", "144 Hz"
+    };
+    private static final String[] REFRESH_SUBTITLES = {
+        "跟随屏幕", "标准", "NTSC", "流畅", "高刷", "高刷 NTSC", "极速"
+    };
 
     private static final class EngineSnapshot {
         String session = "idle";
@@ -60,12 +69,22 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         String codec = "";
         String resolution = "";
         String preferredCodec = "auto";
+        int preferredRefreshHz;
+        String preferredRefreshLabel = "自动";
+        int displayRefreshHz;
         long rxBytes;
         String surface = "none";
         long framesReceived;
         long framesDropped;
         long decoderRendered;
+        long decoderSubmitted;
         long decoderDropped;
+        long decoderErrors;
+        double decoderPushMaxGapMs;
+        double decoderOutMinGapMs;
+        double decoderOutAvgGapMs;
+        double decoderOutMaxGapMs;
+        long decoderFrames5s;
         long inputSent;
         long inputRejected;
         String error = "";
@@ -122,7 +141,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private boolean controlsExpanded;
     private boolean showFps;
     private String preferredCodec = "auto";
+    private int preferredRefreshHz = 0;
     private boolean codecChangedWhileConnected;
+    private boolean refreshChangedWhileConnected;
 
     private int fps;
     private double bitrateMbps;
@@ -151,6 +172,10 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private final List<LinearLayout> codecOptionCards = new ArrayList<>();
     private final List<TextView> codecOptionTitles = new ArrayList<>();
     private final List<TextView> codecOptionSubtitles = new ArrayList<>();
+    private TextView settingsRefreshHintView;
+    private final List<LinearLayout> refreshOptionCards = new ArrayList<>();
+    private final List<TextView> refreshOptionTitles = new ArrayList<>();
+    private final List<TextView> refreshOptionSubtitles = new ArrayList<>();
 
     private boolean hudStateInitialized;
     private boolean lastHudExpanded;
@@ -163,6 +188,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private long lastHudDrops = -1L;
     private String lastBadgeStateKey = "";
     private String lastSelectedCodecCard;
+    private String lastSelectedRefreshCard;
 
     private final Runnable refreshTick = new Runnable() {
         @Override
@@ -193,6 +219,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
         showFps = prefs.getBoolean(KEY_SHOW_FPS, false);
         preferredCodec = normalizeCodec(prefs.getString(KEY_CODEC, "auto"));
+        preferredRefreshHz = normalizeRefreshHz(prefs.getInt(KEY_REFRESH_HZ, 0));
         isPhone = DeviceLayout.isPhoneDevice(this);
         compactLayout = DeviceLayout.isCompactLayout(this);
 
@@ -218,6 +245,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
 
         nativeHandle = NativeBridge.create();
         NativeBridge.setPreferredCodec(nativeHandle, preferredCodec);
+        NativeBridge.setPreferredRefreshHz(nativeHandle, preferredRefreshHz);
         NativeBridge.setTouchEnabled(nativeHandle, false);
 
         accessoryLink = new AccessoryLink(this, new AccessoryLink.Listener() {
@@ -426,6 +454,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         activeResolution = "";
         droppedFrames = 0L;
         codecChangedWhileConnected = false;
+        refreshChangedWhileConnected = false;
         lastRendered = 0L;
         lastRxBytes = 0L;
         lastSampleAt = 0L;
@@ -482,12 +511,22 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             snap.codec = obj.optString("codec", "");
             snap.resolution = obj.optString("resolution", "");
             snap.preferredCodec = obj.optString("preferredCodec", "auto");
+            snap.preferredRefreshHz = obj.optInt("preferredRefreshHz", 0);
+            snap.preferredRefreshLabel = obj.optString("preferredRefreshLabel", "自动");
+            snap.displayRefreshHz = obj.optInt("displayRefreshHz", 0);
             snap.rxBytes = obj.optLong("rxBytes", obj.optLong("rx", 0L));
             snap.surface = obj.optString("surface", "none");
             snap.framesReceived = obj.optLong("framesReceived", 0L);
             snap.framesDropped = obj.optLong("framesDropped", 0L);
             snap.decoderRendered = obj.optLong("decoderRendered", 0L);
+            snap.decoderSubmitted = obj.optLong("decoderSubmitted", 0L);
             snap.decoderDropped = obj.optLong("decoderDropped", 0L);
+            snap.decoderErrors = obj.optLong("decoderErrors", 0L);
+            snap.decoderPushMaxGapMs = obj.optDouble("decoderPushMaxGapMs", 0.0);
+            snap.decoderOutMinGapMs = obj.optDouble("decoderOutMinGapMs", 0.0);
+            snap.decoderOutAvgGapMs = obj.optDouble("decoderOutAvgGapMs", 0.0);
+            snap.decoderOutMaxGapMs = obj.optDouble("decoderOutMaxGapMs", 0.0);
+            snap.decoderFrames5s = obj.optLong("decoderFrames5s", 0L);
             snap.inputSent = obj.optLong("inputSent", obj.optLong("input", 0L));
             snap.inputRejected = obj.optLong("inputRejected", 0L);
             snap.error = obj.optString("error", "");
@@ -574,6 +613,40 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         renderAll();
     }
 
+    private static int normalizeRefreshHz(int encodedHz) {
+        for (int candidate : REFRESH_VALUES) {
+            if (candidate == encodedHz) {
+                return encodedHz;
+            }
+        }
+        return 0;
+    }
+
+    private static String refreshDisplayName(int encodedHz) {
+        for (int i = 0; i < REFRESH_VALUES.length; i++) {
+            if (REFRESH_VALUES[i] == encodedHz) {
+                return REFRESH_TITLES[i];
+            }
+        }
+        return "自动";
+    }
+
+    private void selectRefreshHz(int encodedHz) {
+        final int normalized = normalizeRefreshHz(encodedHz);
+        if (preferredRefreshHz == normalized) {
+            return;
+        }
+        preferredRefreshHz = normalized;
+        prefs.edit().putInt(KEY_REFRESH_HZ, normalized).apply();
+        if (nativeHandle != 0L) {
+            NativeBridge.setPreferredRefreshHz(nativeHandle, normalized);
+        }
+        if (link.state == AccessoryLink.State.CONNECTED) {
+            refreshChangedWhileConnected = true;
+        }
+        renderAll();
+    }
+
     private void applyChromeInsets() {
         if (headerContainer != null) {
             if (compactLayout) {
@@ -624,7 +697,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
 
         final String structureKey = palette.dark + "|" + compactLayout + "|" + page.name()
             + "|" + link.state.name() + "|" + frameReady + "|" + codecChangedWhileConnected
-            + "|" + isPhone;
+            + "|" + refreshChangedWhileConnected + "|" + isPhone;
         if (!structureKey.equals(lastStructureKey)) {
             lastStructureKey = structureKey;
             rebuildShellViews();
@@ -708,12 +781,17 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         livePerfValueView = null;
         settingsCodecStatusView = null;
         settingsCodecHintView = null;
+        settingsRefreshHintView = null;
         whisperCodecView = null;
         whisperDotView = null;
         diagnosticValueViews.clear();
         codecOptionCards.clear();
         codecOptionTitles.clear();
         codecOptionSubtitles.clear();
+        refreshOptionCards.clear();
+        refreshOptionTitles.clear();
+        refreshOptionSubtitles.clear();
+        lastSelectedRefreshCard = null;
 
         buildHeader();
         buildScrollBody();
@@ -1259,6 +1337,93 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             parent.addView(banner, bottomMarginLp(14f));
         }
 
+        parent.addView(makeSectionHeader("输出帧率"), bottomMarginLp(6f));
+
+        settingsRefreshHintView = new TextView(this);
+        settingsRefreshHintView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        settingsRefreshHintView.setTextColor(palette.inkSecondary);
+        parent.addView(settingsRefreshHintView, bottomMarginLp(10f));
+
+        final int[][] refreshRows = { { 0, 1, 2, 3 }, { 4, 5, 6 } };
+        for (int rowIdx = 0; rowIdx < refreshRows.length; rowIdx++) {
+            final int[] indices = refreshRows[rowIdx];
+            final LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            for (int col = 0; col < indices.length; col++) {
+                final int idx = indices[col];
+                final int val = REFRESH_VALUES[idx];
+                final LinearLayout card = new LinearLayout(this);
+                card.setOrientation(LinearLayout.VERTICAL);
+                card.setGravity(Gravity.CENTER_HORIZONTAL);
+                card.setPadding(
+                    dp(compact ? 4f : 8f), dp(9f),
+                    dp(compact ? 4f : 8f), dp(9f));
+
+                final TextView titleTv = new TextView(this);
+                titleTv.setText(REFRESH_TITLES[idx]);
+                titleTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, compact ? 12f : 13f);
+                titleTv.setGravity(Gravity.CENTER_HORIZONTAL);
+                card.addView(titleTv, bottomMarginLp(2f));
+
+                final TextView subTv = new TextView(this);
+                subTv.setText(REFRESH_SUBTITLES[idx]);
+                subTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, compact ? 9.5f : 10.5f);
+                subTv.setGravity(Gravity.CENTER_HORIZONTAL);
+                card.addView(subTv, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+                card.setOnClickListener(v -> selectRefreshHz(val));
+
+                refreshOptionCards.add(card);
+                refreshOptionTitles.add(titleTv);
+                refreshOptionSubtitles.add(subTv);
+
+                final LinearLayout.LayoutParams cardLp = new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                if (col + 1 < indices.length) {
+                    cardLp.rightMargin = dp(compact ? 6f : 8f);
+                }
+                row.addView(card, cardLp);
+            }
+            parent.addView(row, bottomMarginLp(rowIdx + 1 < refreshRows.length ? 8f : 12f));
+        }
+
+        if (refreshChangedWhileConnected && link.state == AccessoryLink.State.CONNECTED) {
+            final LinearLayout banner = new LinearLayout(this);
+            banner.setOrientation(LinearLayout.HORIZONTAL);
+            banner.setGravity(Gravity.CENTER_VERTICAL);
+            banner.setPadding(dp(14f), dp(10f), dp(14f), dp(10f));
+            banner.setBackground(StudioDrawables.card(
+                this, palette.accentSoft, palette.accentBorder, 14f, 0.8f));
+
+            final TextView msg = new TextView(this);
+            msg.setText("帧率设置已更新，重新连接 USB 会话后生效");
+            msg.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+            msg.setTextColor(palette.accent);
+            final LinearLayout.LayoutParams msgLp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            msgLp.rightMargin = dp(12f);
+            banner.addView(msg, msgLp);
+
+            final TextView reconnBtn = new TextView(this);
+            reconnBtn.setText("立即重连");
+            reconnBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+            reconnBtn.setTypeface(Typeface.DEFAULT_BOLD);
+            reconnBtn.setTextColor(palette.accentFg);
+            reconnBtn.setGravity(Gravity.CENTER);
+            reconnBtn.setPadding(dp(14f), 0, dp(14f), 0);
+            reconnBtn.setBackground(StudioDrawables.pill(
+                this, palette.accent, Color.TRANSPARENT, 0f));
+            reconnBtn.setOnClickListener(v -> {
+                refreshChangedWhileConnected = false;
+                accessoryLink.reconnect();
+            });
+            banner.addView(reconnBtn, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(32f)));
+
+            parent.addView(banner, bottomMarginLp(14f));
+        }
+
         parent.addView(makeSectionHeader("连接诊断"), bottomMarginLp(8f));
 
         final LinearLayout diagEntry = new LinearLayout(this);
@@ -1348,7 +1513,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private View buildDiagnosticsCard(boolean compact) {
         final String[] labels = {
             "连接状态", "USB 链路", "会话阶段", "协商编码",
-            "输出分辨率", "实时性能", "已渲染帧", "丢帧统计",
+            "输出规格", "实时性能", "解码抖动(5s)", "帧统计",
             "触控转发", "失败原因", "错误详情"
         };
         final LinearLayout card = new LinearLayout(this);
@@ -1560,6 +1725,26 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 codecOptionSubtitles.get(index).setTextColor(selected ? palette.accent : palette.inkMuted);
             }
         }
+        if (settingsRefreshHintView != null) {
+            setTextIfChanged(settingsRefreshHintView,
+                "当前目标：" + refreshDisplayName(preferredRefreshHz)
+                    + "（支持 59.94 / 119.88 / 144 Hz，由设备端主导协商）");
+        }
+        final String refreshRenderKey = palette.dark + "|" + preferredRefreshHz;
+        if (!refreshRenderKey.equals(lastSelectedRefreshCard)) {
+            lastSelectedRefreshCard = refreshRenderKey;
+            for (int index = 0; index < refreshOptionCards.size() && index < REFRESH_VALUES.length; index++) {
+                final boolean selected = preferredRefreshHz == REFRESH_VALUES[index];
+                refreshOptionCards.get(index).setBackground(StudioDrawables.card(
+                    this,
+                    selected ? palette.accentSoft : palette.surface,
+                    selected ? palette.accentBorder : palette.hairline,
+                    11f, 0.8f));
+                refreshOptionTitles.get(index).setTypeface(selected ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+                refreshOptionTitles.get(index).setTextColor(selected ? palette.accent : palette.ink);
+                refreshOptionSubtitles.get(index).setTextColor(selected ? palette.accent : palette.inkMuted);
+            }
+        }
 
         if (diagnosticValueViews.size() == 11) {
             final String[] vals = diagnosticValues();
@@ -1585,28 +1770,37 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 link.message,
                 "尚未建立",
                 "未协商（偏好：" + codecDisplayName(preferredCodec) + "）",
-                "未协商",
+                "未协商（目标帧率：" + refreshDisplayName(preferredRefreshHz) + "）",
                 "0 FPS · 0.0 Mbps",
-                "0 帧",
-                "0 帧",
+                "pushMax 0.00ms · out 0.00/0.00/0.00ms",
+                "收 0 · 交 0 · 渲 0 · 丢 0 · 错 0",
                 "已发送 0 · 丢弃 0",
                 "无",
                 "暂无会话数据"
             };
         }
         final long totalDrop = engine.framesDropped + engine.decoderDropped;
+        final String spec = !engine.resolution.isEmpty()
+            ? engine.resolution
+            : (!engine.profile.isEmpty() ? engine.profile : "未协商");
+        final String targetLabel = !engine.preferredRefreshLabel.isEmpty()
+            ? engine.preferredRefreshLabel
+            : refreshDisplayName(preferredRefreshHz);
         return new String[] {
             statusTitle(),
             link.message,
             engine.session,
             (!engine.codec.isEmpty() ? engine.codec : "未协商")
                 + "（偏好：" + codecDisplayName(engine.preferredCodec) + "）",
-            !engine.resolution.isEmpty()
-                ? engine.resolution
-                : (!engine.profile.isEmpty() ? engine.profile : "未协商"),
-            fps + " FPS · " + String.format("%.1f", bitrateMbps) + " Mbps",
-            engine.decoderRendered + " 帧",
-            totalDrop + " 帧",
+            spec + "（目标帧率：" + targetLabel + " / 屏幕 " + engine.displayRefreshHz + "Hz）",
+            fps + " FPS · " + String.format(Locale.US, "%.1f", bitrateMbps) + " Mbps",
+            String.format(Locale.US, "pushMax %.2fms · out %.2f/%.2f/%.2fms (%d帧)",
+                engine.decoderPushMaxGapMs, engine.decoderOutMinGapMs,
+                engine.decoderOutAvgGapMs, engine.decoderOutMaxGapMs,
+                engine.decoderFrames5s),
+            "收 " + engine.framesReceived + " · 交 " + engine.decoderSubmitted
+                + " · 渲 " + engine.decoderRendered + " · 丢 " + totalDrop
+                + " · 错 " + engine.decoderErrors,
             "已发送 " + engine.inputSent + " · 丢弃 " + engine.inputRejected,
             !engine.failure.isEmpty() ? engine.failure : "无",
             !engine.error.isEmpty() ? engine.error : "无"
@@ -1847,6 +2041,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         }
         final int refreshHz = Math.round(currentRefreshHz());
         NativeBridge.setPreferredCodec(nativeHandle, preferredCodec);
+        NativeBridge.setPreferredRefreshHz(nativeHandle, preferredRefreshHz);
         NativeBridge.setViewport(nativeHandle, width, height);
         started = NativeBridge.start(nativeHandle, pendingDescriptor.getFd(),
                                      surface, width, height, refreshHz);

@@ -54,7 +54,6 @@ class HostController {
   void set_input_enabled(bool enabled);
   void set_touch_input_mode(TouchInputMode mode);
   void set_auto_virtual_display(bool enabled);
-  void set_preferred_refresh_hz(int hz);
   void choose_monitor(std::uintptr_t handle);
   void set_default_position(DisplayPosition pos);
   void select_link(std::uint64_t link_id);
@@ -105,7 +104,7 @@ class HostController {
     std::uint32_t monitor_display_id{};
     bool owns_virtual_display{false};
     std::optional<deskmate::protocol::StreamProfile> capture_profile;
-    int capture_refresh_hz{0};
+    double capture_refresh_hz{0.0};
     std::string capture_error;
     std::string last_error;
     std::chrono::steady_clock::time_point retry_after{};
@@ -188,7 +187,6 @@ class HostController {
       TouchInputMode::CompatibleGestures};
   bool auto_virtual_display_{true};
   DisplayPosition default_position_{DisplayPosition::Right};
-  std::atomic<int> preferred_refresh_hz_{0};
   bool auto_start_service_{true};
   std::uintptr_t selected_monitor_{0};
   std::uint64_t selected_link_id_{0};

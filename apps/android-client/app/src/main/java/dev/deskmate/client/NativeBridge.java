@@ -31,6 +31,8 @@ final class NativeBridge {
 
     static native void setPreferredCodec(long handle, String codec);
 
+    static native void setPreferredRefreshHz(long handle, int refreshHz);
+
     static native void setTouchEnabled(long handle, boolean enabled);
 
     static native void touch(long handle, int action, int pointerId, float x,

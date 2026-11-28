@@ -46,7 +46,6 @@ struct HostPreferences {
   DisplayPosition default_position{DisplayPosition::Right};
   bool allow_input{true};
   TouchInputMode touch_input_mode{TouchInputMode::CompatibleGestures};
-  int preferred_refresh_hz{0};
   bool auto_start_service{true};
   bool auto_check_updates{true};
   std::string update_mirror_prefix;
@@ -171,8 +170,8 @@ struct HostUiState {
 
   bool auto_virtual_display{true};
   DisplayPosition position{DisplayPosition::Right};
-  int preferred_refresh_hz{0};
   int negotiated_refresh_hz{0};
+  std::string negotiated_refresh_label;
   int live_fps{0};
   double live_bitrate_mbps{0.0};
   std::uint64_t input_event_count{0};

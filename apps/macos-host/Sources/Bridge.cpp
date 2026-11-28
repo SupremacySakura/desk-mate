@@ -186,8 +186,8 @@ class UsbByteIo final : public deskmate::protocol::ByteIo {
             std::uint8_t endpoint_out, std::atomic<std::uint64_t> *rx_bytes,
             std::atomic<std::uint64_t> *tx_bytes,
             std::atomic<std::uint64_t> *bulk_errors,
-            std::uint64_t *write_timeouts,
-            std::uint64_t *write_timeout_bytes,
+            std::atomic<std::uint64_t> *write_timeouts,
+            std::atomic<std::uint64_t> *write_timeout_bytes,
             std::function<void()> on_rx_ready = nullptr)
       : handle_(handle),
         endpoint_in_(endpoint_in),
@@ -252,13 +252,10 @@ class UsbByteIo final : public deskmate::protocol::ByteIo {
         const_cast<unsigned char *>(source.data()),
         static_cast<int>(source.size()), &transferred, kWriteTimeoutMs);
     if (rc == LIBUSB_ERROR_TIMEOUT && write_timeouts_ != nullptr) {
-      ++*write_timeouts_;
-      if (*write_timeouts_ <= 30) {
-        std::fprintf(stderr, "[DEBUG-dm-out] len=%zu transferred=%d\n",
-                     source.size(), transferred);
-      }
-      if (transferred > 0) {
-        *write_timeout_bytes_ += static_cast<std::uint64_t>(transferred);
+      write_timeouts_->fetch_add(1, std::memory_order_relaxed);
+      if (transferred > 0 && write_timeout_bytes_ != nullptr) {
+        write_timeout_bytes_->fetch_add(static_cast<std::uint64_t>(transferred),
+                                        std::memory_order_relaxed);
       }
     }
     // A timed-out bulk write may have sent a prefix; retry only its suffix.
@@ -358,8 +355,8 @@ class UsbByteIo final : public deskmate::protocol::ByteIo {
   std::atomic<std::uint64_t> *rx_bytes_;
   std::atomic<std::uint64_t> *tx_bytes_;
   std::atomic<std::uint64_t> *bulk_errors_;
-  std::uint64_t *write_timeouts_;
-  std::uint64_t *write_timeout_bytes_;
+  std::atomic<std::uint64_t> *write_timeouts_;
+  std::atomic<std::uint64_t> *write_timeout_bytes_;
   std::function<void()> on_rx_ready_;
   std::atomic<bool> write_blocked_{false};
   std::atomic<bool> rx_stop_{false};
@@ -687,12 +684,13 @@ struct DeviceLink : public std::enable_shared_from_this<DeviceLink> {
   std::atomic<std::uint64_t> tx_bytes{0};
   std::atomic<std::uint64_t> bulk_errors{0};
 
-  std::uint64_t perf_idr_wait = 0;
-  std::uint64_t perf_invalid = 0;
-  std::uint64_t perf_other_rejected = 0;
-  std::uint64_t perf_inactive = 0;
-  std::uint64_t perf_write_timeouts = 0;
-  std::uint64_t perf_write_timeout_bytes = 0;
+  std::atomic<std::uint64_t> perf_idr_wait{0};
+  std::atomic<std::uint64_t> perf_invalid{0};
+  std::atomic<std::uint64_t> perf_other_rejected{0};
+  std::atomic<std::uint64_t> perf_inactive{0};
+  std::atomic<std::uint64_t> perf_write_timeouts{0};
+  std::atomic<std::uint64_t> perf_write_timeout_bytes{0};
+  std::atomic<std::uint64_t> pending_video_bytes{0};
 
   std::mutex error_mutex;
   std::string last_error;
@@ -746,7 +744,6 @@ struct DMBridge {
   bool discovery_wakeup{false};
   std::atomic<bool> stop_requested{false};
   std::atomic<bool> auto_match_resolution{false};
-  std::atomic<std::int32_t> preferred_refresh_hz{0};
 
   std::mutex device_policy_mutex;
   std::unordered_set<std::string> blocked_device_ids;
@@ -1212,14 +1209,19 @@ void start_session(const std::shared_ptr<DeviceLink> &link) {
   const auto width = static_cast<std::uint16_t>(bridge->config.width);
   const auto height = static_cast<std::uint16_t>(bridge->config.height);
   const auto target_hz = static_cast<std::uint16_t>(
-      bridge->config.refresh_hz > 0 ? bridge->config.refresh_hz : 120);
+      bridge->config.refresh_hz > 0 ? bridge->config.refresh_hz : 144);
+  const double target_fps = deskmate::protocol::decode_refresh_hz(target_hz);
   session_config.capabilities.resolutions.push_back(
       deskmate::protocol::DisplayResolution{width, height, target_hz});
-  if (target_hz > 90) {
+  if (target_fps > 120.5) {
+    session_config.capabilities.resolutions.push_back(
+        deskmate::protocol::DisplayResolution{width, height, 120});
+  }
+  if (target_fps > 90.5) {
     session_config.capabilities.resolutions.push_back(
         deskmate::protocol::DisplayResolution{width, height, 90});
   }
-  if (target_hz > 60) {
+  if (target_fps > 60.5) {
     session_config.capabilities.resolutions.push_back(
         deskmate::protocol::DisplayResolution{width, height, 60});
   }
@@ -1346,24 +1348,28 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
             const auto status = link->session->send_video_frame(
                 std::span<const std::uint8_t>(frame.bytes), frame.pts_us,
                 frame.keyframe);
-            if (bridge->perf_trace) {
-              using Status = deskmate::protocol::VideoSendStatus;
-              switch (status) {
-                case Status::Sent: break;
-                case Status::NotStreaming:
-                case Status::Paused: ++link->perf_inactive; break;
-                case Status::IdrRequired: ++link->perf_idr_wait; break;
-                case Status::InvalidArgument:
-                case Status::EmptyPayload: ++link->perf_invalid; break;
-                default: ++link->perf_other_rejected; break;
-              }
-            }
-            if (status == deskmate::protocol::VideoSendStatus::Sent) {
-              link->frames_sent.fetch_add(1);
-            } else if (status !=
-                           deskmate::protocol::VideoSendStatus::NotStreaming &&
-                       status != deskmate::protocol::VideoSendStatus::Paused) {
-              link->frames_rejected.fetch_add(1);
+            using Status = deskmate::protocol::VideoSendStatus;
+            switch (status) {
+              case Status::Sent:
+                link->frames_sent.fetch_add(1, std::memory_order_relaxed);
+                break;
+              case Status::NotStreaming:
+              case Status::Paused:
+                link->perf_inactive.fetch_add(1, std::memory_order_relaxed);
+                break;
+              case Status::IdrRequired:
+                link->perf_idr_wait.fetch_add(1, std::memory_order_relaxed);
+                link->frames_rejected.fetch_add(1, std::memory_order_relaxed);
+                break;
+              case Status::InvalidArgument:
+              case Status::EmptyPayload:
+                link->perf_invalid.fetch_add(1, std::memory_order_relaxed);
+                link->frames_rejected.fetch_add(1, std::memory_order_relaxed);
+                break;
+              default:
+                link->perf_other_rejected.fetch_add(1, std::memory_order_relaxed);
+                link->frames_rejected.fetch_add(1, std::memory_order_relaxed);
+                break;
             }
           }
           link->session->pump();
@@ -1419,19 +1425,24 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
                   stream->profile.encoder == deskmate::protocol::VideoEncoder::Hevc
                       ? 2
                       : 1);
-              std::int32_t max_hz = static_cast<std::int32_t>(
-                  stream->profile.resolution.refresh_hz);
+              std::uint16_t max_raw_hz = stream->profile.resolution.refresh_hz;
+              double max_fps = deskmate::protocol::decode_refresh_hz(max_raw_hz);
               if (const auto &peer = link->session->peer_capabilities();
                   peer.has_value()) {
                 for (const auto &res : peer->resolutions) {
                   if (res.width == stream->profile.resolution.width &&
                       res.height == stream->profile.resolution.height) {
-                    max_hz = std::max(max_hz,
-                                      static_cast<std::int32_t>(res.refresh_hz));
+                    const double cand_fps =
+                        deskmate::protocol::decode_refresh_hz(res.refresh_hz);
+                    if (cand_fps > max_fps) {
+                      max_fps = cand_fps;
+                      max_raw_hz = res.refresh_hz;
+                    }
                   }
                 }
               }
-              link->max_supported_refresh_hz.store(max_hz);
+              link->max_supported_refresh_hz.store(
+                  static_cast<std::int32_t>(max_raw_hz));
               std::ostringstream summary;
               summary << (stream->profile.encoder ==
                                   deskmate::protocol::VideoEncoder::Hevc
@@ -1439,9 +1450,13 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
                               : "h264")
                       << " " << stream->profile.resolution.width << "x"
                       << stream->profile.resolution.height << "@"
-                      << stream->profile.resolution.refresh_hz;
+                      << deskmate::protocol::format_refresh_hz(
+                             stream->profile.resolution.refresh_hz);
               snap_negotiated = summary.str();
             }
+            link->pending_video_bytes.store(
+                static_cast<std::uint64_t>(link->session->pending_video_bytes()),
+                std::memory_order_relaxed);
             const bool snap_input = link->session->input_injection_intent();
             {
               std::lock_guard snap_lock(link->snapshot_mutex);
@@ -1489,14 +1504,14 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
             static_cast<long long>(timestamp_ms),
             static_cast<unsigned long long>(link->frames_submitted.load()),
             static_cast<unsigned long long>(link->frames_sent.load()),
-            static_cast<unsigned long long>(link->perf_idr_wait),
-            static_cast<unsigned long long>(link->perf_invalid),
-            static_cast<unsigned long long>(link->perf_other_rejected),
-            static_cast<unsigned long long>(link->perf_inactive),
+            static_cast<unsigned long long>(link->perf_idr_wait.load()),
+            static_cast<unsigned long long>(link->perf_invalid.load()),
+            static_cast<unsigned long long>(link->perf_other_rejected.load()),
+            static_cast<unsigned long long>(link->perf_inactive.load()),
             static_cast<unsigned long long>(link->frames_dropped_backlog.load()),
             static_cast<unsigned long long>(link->tx_bytes.load()),
-            static_cast<unsigned long long>(link->perf_write_timeouts),
-            static_cast<unsigned long long>(link->perf_write_timeout_bytes),
+            static_cast<unsigned long long>(link->perf_write_timeouts.load()),
+            static_cast<unsigned long long>(link->perf_write_timeout_bytes.load()),
             static_cast<unsigned long long>(link->bulk_errors.load()), terminal);
       }
       if (terminal) {
@@ -1520,7 +1535,8 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
                               : "h264")
                       << " " << stream->profile.resolution.width << "x"
                       << stream->profile.resolution.height << "@"
-                      << stream->profile.resolution.refresh_hz;
+                      << deskmate::protocol::format_refresh_hz(
+                             stream->profile.resolution.refresh_hz);
               negotiated = summary.str();
             }
           }
@@ -1533,8 +1549,16 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
             "[link " + std::to_string(link->link_id) + "] state=" + state +
             " rx=" + std::to_string(link->rx_bytes.load()) +
             "B tx=" + std::to_string(link->tx_bytes.load()) +
-            "B frames=" + std::to_string(link->frames_sent.load()) +
-            " bulkErrors=" + std::to_string(link->bulk_errors.load());
+            "B sent=" + std::to_string(link->frames_sent.load()) +
+            "/" + std::to_string(link->frames_submitted.load()) +
+            " rej=" + std::to_string(link->frames_rejected.load()) +
+            "(idr=" + std::to_string(link->perf_idr_wait.load()) +
+            " inv=" + std::to_string(link->perf_invalid.load()) +
+            " oth=" + std::to_string(link->perf_other_rejected.load()) +
+            ") backlog=" + std::to_string(link->frames_dropped_backlog.load()) +
+            " usbTimeout=" + std::to_string(link->perf_write_timeouts.load()) +
+            " pending=" + std::to_string(link->pending_video_bytes.load()) +
+            "B bulkErrors=" + std::to_string(link->bulk_errors.load());
         if (!negotiated.empty()) {
           line += " profile=" + negotiated;
         }
@@ -1728,8 +1752,7 @@ void attach_accessory_link(DMBridge *bridge, libusb_device *device,
   link->io = std::make_unique<UsbByteIo>(
       link->handle, endpoints.endpoint_in, endpoints.endpoint_out,
       &link->rx_bytes, &link->tx_bytes, &link->bulk_errors,
-      bridge->perf_trace ? &link->perf_write_timeouts : nullptr,
-      bridge->perf_trace ? &link->perf_write_timeout_bytes : nullptr,
+      &link->perf_write_timeouts, &link->perf_write_timeout_bytes,
       [weak_link] {
         if (auto locked = weak_link.lock()) {
           {
@@ -1970,22 +1993,6 @@ void dm_bridge_set_auto_match_resolution(DMBridge *bridge, int32_t enabled) {
   bridge->auto_match_resolution.store(enabled != 0);
 }
 
-void dm_bridge_set_preferred_refresh_hz(DMBridge *bridge, int32_t refresh_hz) {
-  if (bridge == nullptr) {
-    return;
-  }
-  switch (refresh_hz) {
-    case 30:
-    case 60:
-    case 90:
-    case 120:
-      bridge->preferred_refresh_hz.store(refresh_hz);
-      break;
-    default:
-      bridge->preferred_refresh_hz.store(0);
-      break;
-  }
-}
 
 void dm_bridge_set_log(DMBridge *bridge, DMLogCallback callback, void *context) {
   if (bridge == nullptr) {
@@ -2474,11 +2481,18 @@ char *dm_bridge_snapshot(DMBridge *bridge) {
                << ",\"state\":\"" << json_escape(state) << "\""
                << ",\"running\":" << (link_running ? "true" : "false")
                << ",\"negotiated\":\"" << json_escape(negotiated) << "\""
+               << ",\"negotiatedRefreshRaw\":" << link->negotiated_refresh_hz.load()
                << ",\"inputEnabled\":" << (input_enabled ? "true" : "false")
                << ",\"framesSubmitted\":" << submitted
                << ",\"framesSent\":" << sent
                << ",\"framesRejected\":" << rejected
+               << ",\"idrWaitRejects\":" << link->perf_idr_wait.load()
+               << ",\"invalidRejects\":" << link->perf_invalid.load()
+               << ",\"otherRejects\":" << link->perf_other_rejected.load()
                << ",\"framesDroppedBacklog\":" << backlog
+               << ",\"writeTimeouts\":" << link->perf_write_timeouts.load()
+               << ",\"writeTimeoutBytes\":" << link->perf_write_timeout_bytes.load()
+               << ",\"pendingVideoBytes\":" << link->pending_video_bytes.load()
                << ",\"inputEvents\":" << inputs
                << ",\"reconnects\":" << reconn
                << ",\"rxBytes\":" << rx

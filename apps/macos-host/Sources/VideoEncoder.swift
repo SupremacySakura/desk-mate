@@ -106,6 +106,8 @@ final class VideoEncoderCore {
     private var forceKeyframeNext = true
     private var framesEncoded = 0
     private var keyframesEncoded = 0
+    private var framesDroppedByEncoder = 0
+    private var configuredBitRate = 0
     private var lastInputPTS = CMTime.invalid
     private var nalUnitHeaderLength = 4
 
@@ -143,6 +145,18 @@ final class VideoEncoderCore {
         lock.lock()
         defer { lock.unlock() }
         return keyframesEncoded
+    }
+
+    var droppedFrameCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return framesDroppedByEncoder
+    }
+
+    var targetBitRateBps: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return configuredBitRate
     }
 
     func requestKeyframe() {
@@ -221,6 +235,9 @@ final class VideoEncoderCore {
             return
         }
         if infoFlags.contains(.frameDropped) {
+            lock.lock()
+            framesDroppedByEncoder += 1
+            lock.unlock()
             return
         }
         guard let sampleBuffer else {
@@ -322,6 +339,9 @@ final class VideoEncoderCore {
         let effectiveFps = frameRate <= 60.0 ? frameRate : (60.0 + (frameRate - 60.0) * 0.5)
         let bitsPerPixel = codec == "hevc" ? 0.065 : 0.09
         let bitRate = min(45_000_000, max(8_000_000, Int(pixels * effectiveFps * bitsPerPixel)))
+        lock.lock()
+        configuredBitRate = bitRate
+        lock.unlock()
         let properties: [String: Any] = [
             kVTCompressionPropertyKey_RealTime as String: true,
             kVTCompressionPropertyKey_AllowFrameReordering as String: false,

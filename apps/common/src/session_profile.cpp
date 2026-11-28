@@ -29,10 +29,14 @@ CapabilitySet base_capabilities(std::uint16_t width, std::uint16_t height,
   CapabilitySet capabilities;
   capabilities.pixel_formats = {PixelFormat::Nv12};
   append_resolution_unique(capabilities, width, height, refresh_hz);
-  if (refresh_hz > 90) {
+  const double decoded_hz = deskmate::protocol::decode_refresh_hz(refresh_hz);
+  if (decoded_hz > 120.5) {
+    append_resolution_unique(capabilities, width, height, 120);
+  }
+  if (decoded_hz > 90.5) {
     append_resolution_unique(capabilities, width, height, 90);
   }
-  if (refresh_hz > 60) {
+  if (decoded_hz > 60.5) {
     append_resolution_unique(capabilities, width, height, 60);
   }
   return capabilities;

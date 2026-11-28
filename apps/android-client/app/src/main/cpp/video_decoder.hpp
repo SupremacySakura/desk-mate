@@ -21,7 +21,7 @@ struct DecoderConfig {
   std::string mime{"video/avc"};
   std::int32_t width{};
   std::int32_t height{};
-  std::int32_t frame_rate{60};
+  double frame_rate{60.0};
 };
 
 // MediaCodec Surface decoder with dedicated input/output threads and lock-free
@@ -33,6 +33,11 @@ class VideoDecoder {
     std::atomic<std::uint64_t> rendered{0};
     std::atomic<std::uint64_t> dropped{0};
     std::atomic<std::uint64_t> errors{0};
+    std::atomic<std::uint64_t> push_max_gap_us{0};
+    std::atomic<std::uint64_t> out_min_gap_us{0};
+    std::atomic<std::uint64_t> out_avg_gap_us{0};
+    std::atomic<std::uint64_t> out_max_gap_us{0};
+    std::atomic<std::uint64_t> frames_5s{0};
   };
 
   VideoDecoder();
@@ -55,6 +60,11 @@ class VideoDecoder {
     std::uint64_t errors{};
     std::int32_t width{};
     std::int32_t height{};
+    double push_max_gap_ms{};
+    double out_min_gap_ms{};
+    double out_avg_gap_ms{};
+    double out_max_gap_ms{};
+    std::uint64_t frames_5s{};
   };
   [[nodiscard]] Stats stats() const;
   [[nodiscard]] std::string last_error() const;
@@ -86,6 +96,8 @@ class VideoDecoder {
   ANativeWindow* window_{};
   DecoderConfig config_{};
   std::int64_t last_render_target_ns_{0};
+  std::atomic<std::int64_t> last_push_ns_{0};
+  std::atomic<std::int64_t> win_push_max_ns_{0};
   // MediaCodec emits nothing until it sees an IDR after configure/flush.
   std::atomic<bool> awaiting_keyframe_{true};
   std::shared_ptr<Counters> counters_;

@@ -31,6 +31,7 @@ import { display, UIContext, window } from '@kit.ArkUI';
 
 PersistentStorage.persistProp('deskMateShowFps', false);
 PersistentStorage.persistProp('deskMateCodec', 'auto');
+PersistentStorage.persistProp('deskMateRefreshHz', 0);
 PersistentStorage.persistProp('deskMateSafeAreaMode', 'auto');
 PersistentStorage.persistProp('deskMatePrivacyAccepted', false);
 
@@ -41,6 +42,9 @@ interface EngineSnapshot {
   codec: string;
   resolution: string;
   preferredCodec: string;
+  preferredRefreshHz?: number;
+  preferredRefreshLabel?: string;
+  displayRefreshHz?: number;
   rxBytes: number;
   lifecycle: string;
   surface: string;
@@ -49,6 +53,12 @@ interface EngineSnapshot {
   decoderRendered: number;
   decoderSubmitted: number;
   decoderDropped: number;
+  decoderErrors?: number;
+  decoderPushMaxGapMs?: number;
+  decoderOutMinGapMs?: number;
+  decoderOutAvgGapMs?: number;
+  decoderOutMaxGapMs?: number;
+  decoderFrames5s?: number;
   decoderOpens: number;
   inputSent: number;
   inputRejected: number;
@@ -60,6 +70,22 @@ interface CodecOption {
   title: string;
   subtitle: string;
 }
+
+interface RefreshOption {
+  value: number;
+  title: string;
+  subtitle: string;
+}
+
+const REFRESH_OPTIONS: Array<RefreshOption> = [
+  { value: 0, title: '自动', subtitle: '跟随屏幕' },
+  { value: 60, title: '60 Hz', subtitle: '标准' },
+  { value: 5994, title: '59.94 Hz', subtitle: 'NTSC' },
+  { value: 90, title: '90 Hz', subtitle: '流畅' },
+  { value: 120, title: '120 Hz', subtitle: '高刷' },
+  { value: 11988, title: '119.88 Hz', subtitle: '高刷 NTSC' },
+  { value: 144, title: '144 Hz', subtitle: '极速' }
+];
 
 const CODEC_OPTIONS: Array<CodecOption> = [
   { value: 'auto', title: '自动', subtitle: '优先 HEVC' },
@@ -343,6 +369,7 @@ struct Index {
   @State private controlsExpanded: boolean = false;
   @StorageLink('deskMateShowFps') private showFps: boolean = false;
   @StorageLink('deskMateCodec') private preferredCodec: string = 'auto';
+  @StorageLink('deskMateRefreshHz') private preferredRefreshHz: number = 0;
   @StorageLink('deskMateSafeAreaMode') private safeAreaMode: string = 'auto';
   @StorageLink('deskMatePrivacyAccepted') private privacyAccepted: boolean = false;
   @State private privacyDeclined: boolean = false;
@@ -356,6 +383,7 @@ struct Index {
   @State private activeResolution: string = '';
   @State private droppedFrames: number = 0;
   @State private codecChangedWhileConnected: boolean = false;
+  @State private refreshChangedWhileConnected: boolean = false;
   @State private safeAreaChangedWhileConnected: boolean = false;
   private readonly isPhone: boolean = isPhoneDevice();
   @State private windowWidthVp: number = isPhoneDevice() ? 390 : 1024;
@@ -607,6 +635,22 @@ struct Index {
     }
   }
 
+  private refreshDisplayName(encodedHz: number): string {
+    const found: RefreshOption | undefined = REFRESH_OPTIONS.find((item: RefreshOption) => item.value === encodedHz);
+    return found !== undefined ? found.title : '自动';
+  }
+
+  private selectRefreshHz(encodedHz: number): void {
+    if (this.preferredRefreshHz === encodedHz) {
+      return;
+    }
+    this.preferredRefreshHz = encodedHz;
+    native.setPreferredRefreshHz(encodedHz);
+    if (this.link.state === 'connected') {
+      this.refreshChangedWhileConnected = true;
+    }
+  }
+
   private loadBundleMetadata(): void {
     try {
       const info: bundleManager.BundleInfo =
@@ -679,6 +723,7 @@ struct Index {
     this.reportDisplayMetricsSync();
     const metricsReady: Promise<void> = this.reportDisplayMetricsAsync();
     native.setPreferredCodec(this.preferredCodec);
+    native.setPreferredRefreshHz(this.preferredRefreshHz);
     window.getLastWindow(this.getUIContext().getHostContext()).then((appWindow: window.Window) => {
       this.mainWindow = appWindow;
       this.updateWindowMetrics(appWindow);
@@ -906,19 +951,25 @@ struct Index {
         { label: '连接状态', value: this.statusTitle() },
         { label: 'USB 链路', value: this.link.message },
         { label: '偏好编码', value: this.codecDisplayName(this.preferredCodec) },
+        { label: '目标帧率', value: this.refreshDisplayName(this.preferredRefreshHz) },
         { label: '会话快照', value: '暂无会话数据' }
       ];
     }
     const dropped: number = (parsed.framesDropped || 0) + (parsed.decoderDropped || 0);
+    const pushMax: string = (parsed.decoderPushMaxGapMs || 0).toFixed(2);
+    const outMin: string = (parsed.decoderOutMinGapMs || 0).toFixed(2);
+    const outAvg: string = (parsed.decoderOutAvgGapMs || 0).toFixed(2);
+    const outMax: string = (parsed.decoderOutMaxGapMs || 0).toFixed(2);
+    const refreshLabel: string = parsed.preferredRefreshLabel || this.refreshDisplayName(this.preferredRefreshHz);
     return [
       { label: '连接状态', value: this.statusTitle() },
       { label: 'USB 链路', value: this.link.message },
       { label: '会话阶段', value: parsed.session },
       { label: '协商编码', value: `${parsed.codec || '未协商'}（偏好：${this.codecDisplayName(parsed.preferredCodec || this.preferredCodec)}）` },
-      { label: '输出分辨率', value: parsed.resolution || parsed.profile || '未协商' },
+      { label: '输出规格', value: `${parsed.resolution || parsed.profile || '未协商'}（目标帧率：${refreshLabel} / 屏幕 ${parsed.displayRefreshHz || 0}Hz）` },
       { label: '实时性能', value: `${this.fps} FPS · ${this.bitrateMbps.toFixed(1)} Mbps` },
-      { label: '已渲染帧', value: `${parsed.decoderRendered} 帧` },
-      { label: '丢帧统计', value: `${dropped} 帧` },
+      { label: '解码抖动(5s)', value: `pushMax ${pushMax}ms · out ${outMin}/${outAvg}/${outMax}ms (${parsed.decoderFrames5s || 0}帧)` },
+      { label: '帧统计', value: `收 ${parsed.framesReceived} · 交 ${parsed.decoderSubmitted} · 渲 ${parsed.decoderRendered} · 丢 ${dropped} · 错 ${parsed.decoderErrors || 0}` },
       { label: '触控转发', value: `已发送 ${parsed.inputSent} · 丢弃 ${parsed.inputRejected}` },
       { label: '失败原因', value: parsed.failure.length > 0 ? parsed.failure : '无' },
       { label: '错误详情', value: parsed.error.length > 0 ? parsed.error : '无' }
@@ -1370,6 +1421,59 @@ struct Index {
             .borderRadius(999)
             .onClick(() => {
               this.codecChangedWhileConnected = false;
+              this.accessoryLink.reconnect();
+            })
+        }
+      }
+
+      this.sectionHeader('输出帧率')
+
+      Text(`当前目标：${this.refreshDisplayName(this.preferredRefreshHz)}（支持 59.94 / 119.88 / 144 Hz，由设备端主导协商）`)
+        .fontSize(12)
+        .fontColor($r('app.color.dm_ink_secondary'))
+        .width('100%')
+
+      Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.Start }) {
+        ForEach(REFRESH_OPTIONS, (option: RefreshOption) => {
+          Button({ type: ButtonType.Normal }) {
+            Column({ space: 2 }) {
+              Text(option.title)
+                .fontSize(compact ? 12.5 : 13.5)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(this.preferredRefreshHz === option.value ? $r('app.color.dm_accent') : $r('app.color.dm_ink'))
+              Text(option.subtitle)
+                .fontSize(compact ? 10 : 10.5)
+                .fontColor(this.preferredRefreshHz === option.value ? $r('app.color.dm_accent') : $r('app.color.dm_ink_muted'))
+            }
+            .padding({ top: 9, bottom: 9, left: 12, right: 12 })
+            .backgroundColor(this.preferredRefreshHz === option.value ? $r('app.color.dm_accent_soft') : $r('app.color.dm_surface'))
+            .border({
+              width: 0.8,
+              color: this.preferredRefreshHz === option.value ? $r('app.color.dm_accent_border') : $r('app.color.dm_hairline')
+            })
+            .borderRadius(11)
+          }
+          .backgroundColor(Color.Transparent)
+          .margin({ right: 8, bottom: 8 })
+          .onClick(() => this.selectRefreshHz(option.value))
+        }, (option: RefreshOption) => `${option.value}:${this.preferredRefreshHz === option.value}`)
+      }.width('100%')
+
+      if (this.refreshChangedWhileConnected && this.link.state === 'connected') {
+        Row({ space: 12 }) {
+          Text('帧率设置已更新，重新连接 USB 会话后生效')
+            .fontSize(12)
+            .fontColor($r('app.color.dm_accent'))
+            .layoutWeight(1)
+          Button('立即重连', { type: ButtonType.Normal })
+            .height(32)
+            .padding({ left: 14, right: 14 })
+            .fontSize(12)
+            .fontColor($r('app.color.dm_accent_fg'))
+            .backgroundColor($r('app.color.dm_accent'))
+            .borderRadius(999)
+            .onClick(() => {
+              this.refreshChangedWhileConnected = false;
               this.accessoryLink.reconnect();
             })
         }

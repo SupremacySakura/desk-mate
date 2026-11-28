@@ -69,6 +69,15 @@ void append_json_u64_field(std::string& out, const char* key,
   out += std::to_string(value);
 }
 
+void append_json_double_field(std::string& out, const char* key, double value) {
+  char buf[32]{};
+  std::snprintf(buf, sizeof(buf), "%.2f", value);
+  out += ",\"";
+  out += key;
+  out += "\":";
+  out += buf;
+}
+
 }  // namespace
 
 extern "C" {
@@ -155,6 +164,15 @@ Java_dev_deskmate_client_NativeBridge_setPreferredCodec(JNIEnv* env, jobject,
   if (raw != nullptr) {
     engine->set_preferred_codec(raw);
     env->ReleaseStringUTFChars(codec, raw);
+  }
+}
+
+JNIEXPORT void JNICALL
+Java_dev_deskmate_client_NativeBridge_setPreferredRefreshHz(JNIEnv*, jobject,
+                                                            jlong handle,
+                                                            jint refresh_hz) {
+  if (auto* engine = from_handle(handle); engine != nullptr) {
+    engine->set_preferred_refresh_hz(refresh_hz);
   }
 }
 
@@ -284,6 +302,11 @@ Java_dev_deskmate_client_NativeBridge_snapshot(JNIEnv* env, jobject,
   append_json_str_field(json, "codec", snapshot.codec);
   append_json_str_field(json, "resolution", snapshot.resolution);
   append_json_str_field(json, "preferredCodec", snapshot.preferred_codec);
+  append_json_u64_field(json, "preferredRefreshHz",
+                        static_cast<std::uint64_t>(std::max(0, snapshot.preferred_refresh_hz)));
+  append_json_str_field(json, "preferredRefreshLabel", snapshot.preferred_refresh_label);
+  append_json_u64_field(json, "displayRefreshHz",
+                        static_cast<std::uint64_t>(std::max(0, snapshot.display_refresh_hz)));
   append_json_str_field(json, "surface", snapshot.surface);
   append_json_str_field(json, "error", snapshot.error);
   append_json_u64_field(json, "frames", snapshot.frames);
@@ -292,6 +315,12 @@ Java_dev_deskmate_client_NativeBridge_snapshot(JNIEnv* env, jobject,
   append_json_u64_field(json, "decoderRendered", snapshot.decoder_rendered);
   append_json_u64_field(json, "decoderSubmitted", snapshot.decoder_submitted);
   append_json_u64_field(json, "decoderDropped", snapshot.decoder_dropped);
+  append_json_u64_field(json, "decoderErrors", snapshot.decoder_errors);
+  append_json_double_field(json, "decoderPushMaxGapMs", snapshot.decoder_push_max_gap_ms);
+  append_json_double_field(json, "decoderOutMinGapMs", snapshot.decoder_out_min_gap_ms);
+  append_json_double_field(json, "decoderOutAvgGapMs", snapshot.decoder_out_avg_gap_ms);
+  append_json_double_field(json, "decoderOutMaxGapMs", snapshot.decoder_out_max_gap_ms);
+  append_json_u64_field(json, "decoderFrames5s", snapshot.decoder_frames_5s);
   append_json_u64_field(json, "decoderOpens", snapshot.decoder_opens);
   append_json_u64_field(json, "inputSent", snapshot.input_events);
   append_json_u64_field(json, "inputRejected", snapshot.input_rejected);

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <sstream>
 #include <unistd.h>
@@ -213,7 +214,7 @@ bool VideoDecoder::CreateCodec(const DecoderConfig &config)
     // OH_MD_KEY_FRAME_RATE is typed as double in OH_AVFormat; SetIntValue is
     // ignored by the platform decoder and leaves operating rate at default.
     (void)OH_AVFormat_SetDoubleValue(format, OH_MD_KEY_FRAME_RATE,
-                                     static_cast<double>(config.frame_rate));
+                                     config.frame_rate);
     (void)OH_AVFormat_SetIntValue(format, OH_MD_KEY_MAX_INPUT_SIZE, 2 * 1024 * 1024);
 
     result = OH_VideoDecoder_Configure(codec_, format);
@@ -279,6 +280,14 @@ bool VideoDecoder::Open(const DecoderConfig &config, void *native_window)
         stop_control_ = false;
         waiting_for_keyframe_ = false;
         last_render_target_ns_ = 0;
+        last_push_ns_ = 0;
+        last_out_ns_ = 0;
+        win_start_ns_ = 0;
+        win_frames_ = 0;
+        win_push_max_ns_ = 0;
+        win_out_min_ns_ = 0;
+        win_out_max_ns_ = 0;
+        win_out_sum_ns_ = 0;
     }
     open_.store(true, std::memory_order_release);
     control_thread_ = std::thread([this] { ControlLoop(); });
@@ -342,8 +351,16 @@ bool VideoDecoder::Push(std::vector<std::uint8_t> access_unit,
     if (!open_.load(std::memory_order_acquire)) {
         return false;
     }
+    const std::int64_t push_now_ns = NowNs();
     {
         std::lock_guard lock(mutex_);
+        if (last_push_ns_ > 0 && push_now_ns > last_push_ns_) {
+            const std::int64_t gap = push_now_ns - last_push_ns_;
+            if (gap > win_push_max_ns_) {
+                win_push_max_ns_ = gap;
+            }
+        }
+        last_push_ns_ = push_now_ns;
         if (keyframe) {
             waiting_for_keyframe_ = false;
             if (!queued_.empty()) {
@@ -471,8 +488,9 @@ void VideoDecoder::DrainEventsAndPump()
                 // Keep output spacing bounded against sub-frame USB bursts so
                 // two decoded frames do not collapse into the same panel VSync.
                 const std::int64_t now_ns = NowNs();
-                const std::int64_t period_ns =
-                    1'000'000'000LL / std::max<std::int32_t>(30, config_.frame_rate);
+                const std::int64_t period_ns = static_cast<std::int64_t>(
+                    std::llround(1'000'000'000.0 /
+                                 std::max(30.0, config_.frame_rate)));
                 const std::int64_t min_step_ns = (period_ns * 65) / 100;
                 std::int64_t target_ns = now_ns;
                 if (last_render_target_ns_ > 0 &&
@@ -490,8 +508,75 @@ void VideoDecoder::DrainEventsAndPump()
                     std::lock_guard lock(mutex_);
                     ++stats_.output_errors;
                 } else {
-                    std::lock_guard lock(mutex_);
-                    ++stats_.frames_rendered;
+                    bool log_window = false;
+                    double fps_5s = 0.0;
+                    double push_max_ms = 0.0;
+                    double out_min_ms = 0.0;
+                    double out_avg_ms = 0.0;
+                    double out_max_ms = 0.0;
+                    std::uint64_t rendered = 0;
+                    std::uint64_t dropped = 0;
+                    std::uint64_t errors = 0;
+                    {
+                        std::lock_guard lock(mutex_);
+                        ++stats_.frames_rendered;
+                        if (win_start_ns_ == 0) {
+                            win_start_ns_ = now_ns;
+                        }
+                        if (last_out_ns_ > 0 && now_ns > last_out_ns_) {
+                            const std::int64_t gap = now_ns - last_out_ns_;
+                            win_out_sum_ns_ += gap;
+                            if (win_out_min_ns_ == 0 || gap < win_out_min_ns_) {
+                                win_out_min_ns_ = gap;
+                            }
+                            if (gap > win_out_max_ns_) {
+                                win_out_max_ns_ = gap;
+                            }
+                        }
+                        last_out_ns_ = now_ns;
+                        ++win_frames_;
+                        const std::int64_t elapsed_ns = now_ns - win_start_ns_;
+                        if (elapsed_ns >= 5'000'000'000LL) {
+                            fps_5s = static_cast<double>(win_frames_) *
+                                     1'000'000'000.0 /
+                                     static_cast<double>(elapsed_ns);
+                            push_max_ms = static_cast<double>(win_push_max_ns_) / 1'000'000.0;
+                            out_min_ms = static_cast<double>(win_out_min_ns_) / 1'000'000.0;
+                            out_avg_ms = win_frames_ > 0
+                                             ? (static_cast<double>(win_out_sum_ns_) /
+                                                static_cast<double>(win_frames_) / 1'000'000.0)
+                                             : 0.0;
+                            out_max_ms = static_cast<double>(win_out_max_ns_) / 1'000'000.0;
+                            stats_.push_max_gap_ms = push_max_ms;
+                            stats_.out_min_gap_ms = out_min_ms;
+                            stats_.out_avg_gap_ms = out_avg_ms;
+                            stats_.out_max_gap_ms = out_max_ms;
+                            stats_.frames_5s = win_frames_;
+                            rendered = stats_.frames_rendered;
+                            dropped = stats_.frames_dropped;
+                            errors = stats_.output_errors;
+                            win_start_ns_ = now_ns;
+                            win_frames_ = 0;
+                            win_push_max_ns_ = 0;
+                            win_out_min_ns_ = 0;
+                            win_out_max_ns_ = 0;
+                            win_out_sum_ns_ = 0;
+                            log_window = true;
+                        }
+                    }
+                    if (log_window) {
+                        OH_LOG_INFO(LOG_APP,
+                                    "jitter5s fps=%{public}.2f target=%{public}.2f "
+                                    "pushMax=%{public}.2fms out(min=%{public}.2f "
+                                    "avg=%{public}.2f max=%{public}.2f)ms "
+                                    "rendered=%{public}llu dropped=%{public}llu "
+                                    "err=%{public}llu",
+                                    fps_5s, config_.frame_rate, push_max_ms,
+                                    out_min_ms, out_avg_ms, out_max_ms,
+                                    static_cast<unsigned long long>(rendered),
+                                    static_cast<unsigned long long>(dropped),
+                                    static_cast<unsigned long long>(errors));
+                    }
                 }
                 break;
             }

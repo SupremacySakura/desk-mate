@@ -593,6 +593,19 @@ napi_value SetPreferredCodec(napi_env env, napi_callback_info info)
     return Boolean(env, true);
 }
 
+napi_value SetPreferredRefreshHz(napi_env env, napi_callback_info info)
+{
+    std::size_t argc = 1;
+    napi_value argv[1] = {nullptr};
+    std::int32_t encoded_hz = 0;
+    if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) != napi_ok ||
+        argc < 1 || napi_get_value_int32(env, argv[0], &encoded_hz) != napi_ok) {
+        return Boolean(env, false);
+    }
+    deskmate::device::DeviceEngine::Instance().SetPreferredRefreshHz(encoded_hz);
+    return Boolean(env, true);
+}
+
 napi_value SetDisplayMetrics(napi_env env, napi_callback_info info)
 {
     std::size_t argc = 3;
@@ -692,6 +705,8 @@ napi_value Init(napi_env env, napi_value exports)
          napi_default, nullptr},
         {"setPreferredCodec", nullptr, SetPreferredCodec, nullptr, nullptr,
          nullptr, napi_default, nullptr},
+        {"setPreferredRefreshHz", nullptr, SetPreferredRefreshHz, nullptr,
+         nullptr, nullptr, napi_default, nullptr},
         {"setDisplayMetrics", nullptr, SetDisplayMetrics, nullptr, nullptr,
          nullptr, napi_default, nullptr},
         {"setTouchEnabled", nullptr, SetTouchEnabled, nullptr, nullptr, nullptr,

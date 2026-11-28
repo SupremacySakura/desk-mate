@@ -283,7 +283,6 @@ void test_settings_store_round_trip() {
     store.prefs().default_position = DisplayPosition::Left;
     store.prefs().allow_input = false;
     store.prefs().touch_input_mode = TouchInputMode::VirtualTrackpad;
-    store.prefs().preferred_refresh_hz = 90;
     store.prefs().auto_start_service = false;
     store.prefs().preferred_monitor_name = "\\\\.\\DISPLAY2";
     store.record_seen_device("usb:SN123", "HUAWEI MatePad", "HUAWEI", "SN123",
@@ -300,7 +299,6 @@ void test_settings_store_round_trip() {
     CHECK(reloaded.prefs().default_position == DisplayPosition::Left);
     CHECK(!reloaded.prefs().allow_input);
     CHECK(reloaded.prefs().touch_input_mode == TouchInputMode::VirtualTrackpad);
-    CHECK(reloaded.prefs().preferred_refresh_hz == 90);
     CHECK(!reloaded.prefs().auto_start_service);
     CHECK(reloaded.prefs().preferred_monitor_name == "\\\\.\\DISPLAY2");
     CHECK(reloaded.prefs().paired_devices.size() == 1U);
@@ -553,53 +551,35 @@ void test_legacy_update_artifact_scan_and_cleanup() {
 void test_frame_rate_and_bitrate_policy() {
   using namespace deskmate::windows;
 
-  CHECK(normalize_preferred_refresh_hz(0) == 0);
-  CHECK(normalize_preferred_refresh_hz(30) == 30);
-  CHECK(normalize_preferred_refresh_hz(60) == 60);
-  CHECK(normalize_preferred_refresh_hz(90) == 90);
-  CHECK(normalize_preferred_refresh_hz(120) == 120);
-  CHECK(normalize_preferred_refresh_hz(75) == 0);
-  CHECK(normalize_preferred_refresh_hz(-10) == 0);
+  CHECK(std::abs(resolve_effective_refresh_hz(120.0, 60.0) - 120.0) < 0.001);
+  CHECK(std::abs(resolve_effective_refresh_hz(119.88, 60.0) - 119.88) < 0.001);
+  CHECK(std::abs(resolve_effective_refresh_hz(59.94, 60.0) - 59.94) < 0.001);
+  CHECK(std::abs(resolve_effective_refresh_hz(144.0, 60.0) - 144.0) < 0.001);
+  CHECK(std::abs(resolve_effective_refresh_hz(0.0, 60.0) - 60.0) < 0.001);
+  CHECK(resolve_advertised_refresh_hz(false, 60) == 144);
+  CHECK(resolve_advertised_refresh_hz(true, 120) == 120);
+  CHECK(resolve_advertised_refresh_hz(true, 60) == 60);
 
-  CHECK(resolve_effective_refresh_hz(0, 120, 60) == 120);
-  CHECK(resolve_effective_refresh_hz(0, 0, 60) == 60);
-  CHECK(resolve_advertised_refresh_hz(0, false, 60) == 120);
-  CHECK(resolve_advertised_refresh_hz(90, false, 60) == 120);
-  CHECK(resolve_advertised_refresh_hz(0, true, 120) == 120);
-  CHECK(resolve_advertised_refresh_hz(0, true, 60) == 60);
-  // Effective FPS must always be clamped to negotiated_hz when negotiated.
-  CHECK(resolve_effective_refresh_hz(90, 60, 60) == 60);
-  CHECK(resolve_effective_refresh_hz(120, 60, 60) == 60);
-  CHECK(resolve_effective_refresh_hz(60, 120, 60) == 60);
-  CHECK(resolve_effective_refresh_hz(45, 90, 60) == 90);
-  CHECK(resolve_effective_refresh_hz(120, 0, 60) == 120);
+  CHECK(deskmate::protocol::encode_refresh_hz(59.94) == 5994U);
+  CHECK(deskmate::protocol::encode_refresh_hz(119.88) == 11988U);
+  CHECK(deskmate::protocol::encode_refresh_hz(144.0) == 144U);
+  CHECK(std::abs(deskmate::protocol::decode_refresh_hz(5994U) - 59.94) < 0.001);
+  CHECK(std::abs(deskmate::protocol::decode_refresh_hz(11988U) - 119.88) < 0.001);
+  CHECK(deskmate::protocol::format_refresh_hz(5994U) == "59.94");
+  CHECK(deskmate::protocol::format_refresh_hz(11988U) == "119.88");
+  CHECK(deskmate::protocol::format_refresh_hz(144U) == "144");
 
   const auto bps_hevc_60 = compute_target_bitrate_bps(2800, 1840, 60, true);
   const auto bps_hevc_120 = compute_target_bitrate_bps(2800, 1840, 120, true);
+  const auto bps_hevc_144 = compute_target_bitrate_bps(2800, 1840, 144, true);
   const auto bps_h264_60 = compute_target_bitrate_bps(1920, 1200, 60, false);
   const auto bps_low = compute_target_bitrate_bps(640, 480, 30, true);
   // Bitrate policy clamps to [8M, 24M] to stay comfortably inside USB 2.0 AOA.
   CHECK(bps_low == 8'000'000U);
   CHECK(bps_hevc_60 >= 8'000'000U && bps_hevc_60 <= 24'000'000U);
   CHECK(bps_hevc_120 >= bps_hevc_60 && bps_hevc_120 <= 24'000'000U);
+  CHECK(bps_hevc_144 >= bps_hevc_120 && bps_hevc_144 <= 24'000'000U);
   CHECK(bps_h264_60 >= 8'000'000U && bps_h264_60 <= 24'000'000U);
-
-  // SettingsStore must sanitize unknown refresh values back to 0 (Auto).
-#ifdef _WIN32
-  const std::string tmp =
-      (std::filesystem::temp_directory_path() / "deskmate_test_bad_fps.json")
-          .string();
-#else
-  const std::string tmp = "/tmp/deskmate_test_bad_fps.json";
-#endif
-  {
-    std::ofstream bad(tmp, std::ios::binary | std::ios::trunc);
-    bad << "{\"preferred_refresh_hz\": 75}\n";
-  }
-  SettingsStore store(tmp);
-  CHECK(store.prefs().preferred_refresh_hz == 0);
-  std::error_code ec;
-  std::filesystem::remove(tmp, ec);
 }
 
 void test_high_fps_pacing_uses_absolute_deadlines() {
@@ -617,6 +597,13 @@ void test_high_fps_pacing_uses_absolute_deadlines() {
   CHECK(pacer_90.next_deadline_us(0) == 11111);
   CHECK(pacer_90.next_deadline_us(1000) == 22222);
   CHECK(pacer_90.next_deadline_us(2000) == 33333);
+
+  FramePacer pacer_5994(59.94);
+  CHECK(pacer_5994.next_deadline_us(0) == 16683);
+  FramePacer pacer_11988(119.88);
+  CHECK(pacer_11988.next_deadline_us(0) == 8342);
+  FramePacer pacer_144(144.0);
+  CHECK(pacer_144.next_deadline_us(0) == 6944);
 }
 
 void test_encoder_queue_retries_and_counts_only_replaced_frames() {

@@ -6,25 +6,6 @@ struct DisplayChoice: Identifiable, Equatable {
     let title: String
 }
 
-enum FrameRateOption: Int, CaseIterable, Identifiable {
-    case auto = 0
-    case fps30 = 30
-    case fps60 = 60
-    case fps90 = 90
-    case fps120 = 120
-
-    var id: Int { rawValue }
-
-    var shortLabel: String {
-        switch self {
-        case .auto: return "自动"
-        case .fps30: return "30 Hz"
-        case .fps60: return "60 Hz"
-        case .fps90: return "90 Hz"
-        case .fps120: return "120 Hz"
-        }
-    }
-}
 
 struct ActiveDisplaySessionState: Identifiable, Equatable {
     let linkID: UInt64
@@ -83,9 +64,7 @@ struct HostWindowState: Equatable {
     )
     var autoVirtualDisplay = true
     var position: DisplayPosition = .right
-    var preferredFrameRateHz = 0
-    var negotiatedRefreshHz = 0
-    var maxSupportedRefreshHz = 0
+    var negotiatedRefreshLabel = ""
     var liveFps = 0
     var liveBitrateMbps = 0.0
     var inputEventCount = 0
@@ -122,7 +101,6 @@ struct HostWindow: View {
     let setAutoVirtual: (Bool) -> Void
     let setPosition: (DisplayPosition) -> Void
     let setDefaultPosition: (DisplayPosition) -> Void
-    let setPreferredFrameRate: (Int) -> Void
     let selectLink: (UInt64) -> Void
     let setLinkPosition: (UInt64, DisplayPosition) -> Void
     let disconnectLink: (UInt64) -> Void
@@ -435,28 +413,15 @@ struct HostWindow: View {
 
                     Rectangle().fill(StudioPalette.softHairline).frame(height: 1.0)
 
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack {
-                            Text("输出帧率上限")
-                                .font(.system(size: 12.5, weight: .medium))
-                                .foregroundStyle(StudioPalette.ink)
-                            Spacer()
-                            Text(frameRateSubtitleText)
-                                .font(.system(size: 11))
-                                .foregroundStyle(state.preferredFrameRateHz > 0 ? StudioPalette.accent : StudioPalette.inkMuted)
-                                .lineLimit(1)
-                        }
-
-                        HStack(spacing: 6) {
-                            ForEach(FrameRateOption.allCases) { opt in
-                                StudioSegmentOption(
-                                    title: opt.shortLabel,
-                                    active: state.preferredFrameRateHz == opt.rawValue,
-                                    expand: true,
-                                    action: { setPreferredFrameRate(opt.rawValue) }
-                                )
-                            }
-                        }
+                    HStack(spacing: 8) {
+                        Text("输出帧率")
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(StudioPalette.ink)
+                        Spacer()
+                        Text(state.negotiatedRefreshLabel.isEmpty ? "由客户端设备控制" : "跟随客户端 · \(state.negotiatedRefreshLabel)")
+                            .font(.system(size: 11))
+                            .foregroundStyle(StudioPalette.inkMuted)
+                            .lineLimit(1)
                     }
                 }
                 .padding(14)
@@ -728,21 +693,6 @@ struct HostWindow: View {
         .padding(.vertical, 11)
     }
 
-    private var frameRateSubtitleText: String {
-        if state.preferredFrameRateHz == 0 {
-            if state.negotiatedRefreshHz > 0 {
-                return "跟随设备协商（当前 \(state.negotiatedRefreshHz) Hz）"
-            }
-            return "默认跟随设备协商"
-        }
-        if state.negotiatedRefreshHz > 0 {
-            if state.preferredFrameRateHz > state.negotiatedRefreshHz {
-                return "协商上限 \(state.negotiatedRefreshHz) Hz（请求 \(state.preferredFrameRateHz) Hz）"
-            }
-            return "锁定 \(state.preferredFrameRateHz) Hz（协商 \(state.negotiatedRefreshHz) Hz）"
-        }
-        return "锁定 \(state.preferredFrameRateHz) Hz"
-    }
 
     // MARK: - Paired Devices Page
 
@@ -1115,32 +1065,6 @@ struct HostWindow: View {
                     .padding(.horizontal, 16)
                     .padding(.vertical, 11)
 
-                    Rectangle().fill(StudioPalette.softHairline).frame(height: 1.0)
-
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack(spacing: 8) {
-                            Text("画面帧率")
-                                .font(.system(size: 13, weight: .medium))
-                                .foregroundStyle(StudioPalette.ink)
-                            Spacer(minLength: 8)
-                            Text(frameRateSubtitleText)
-                                .font(.system(size: 11))
-                                .foregroundStyle(state.preferredFrameRateHz > 0 ? StudioPalette.accent : StudioPalette.inkMuted)
-                        }
-
-                        HStack(spacing: 8) {
-                            ForEach(FrameRateOption.allCases) { opt in
-                                StudioSegmentOption(
-                                    title: opt.shortLabel,
-                                    active: state.preferredFrameRateHz == opt.rawValue,
-                                    expand: true,
-                                    action: { setPreferredFrameRate(opt.rawValue) }
-                                )
-                            }
-                        }
-                    }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 11)
 
                     if !state.autoVirtualDisplay {
                         Rectangle().fill(StudioPalette.softHairline).frame(height: 1.0)

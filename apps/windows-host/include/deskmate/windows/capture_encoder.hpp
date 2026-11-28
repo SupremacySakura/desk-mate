@@ -18,7 +18,7 @@ namespace deskmate::windows {
 struct CaptureOptions {
   std::uint16_t width{1920};
   std::uint16_t height{1200};
-  std::uint16_t refresh_hz{60};
+  double refresh_hz{60.0};
   bool hevc{true};
   // Empty selects the primary monitor. A monitor handle from the Win32
   // enumeration is used when the host needs a dedicated virtual display.
@@ -102,26 +102,20 @@ struct MonitorPlacement {
 // primary display at (0, 0).
 bool apply_monitor_layout(const std::vector<MonitorPlacement>& placements);
 
-// Normalizes a user-selected refresh rate preference (0 = auto/negotiated,
-// or 30/60/90/120 Hz); unrecognized values collapse to 0 (auto).
-[[nodiscard]] int normalize_preferred_refresh_hz(int hz) noexcept;
+// Resolves the active capture refresh rate directly from the client's
+// negotiated refresh rate (with fractional Hz support), falling back to
+// `fallback_hz` when no rate is negotiated yet.
+[[nodiscard]] double resolve_effective_refresh_hz(
+    double negotiated_hz, double fallback_hz = 60.0) noexcept;
 
-// Resolves the active capture refresh rate from user preference, device
-// negotiated refresh rate, and host fallback, clamped to `negotiated_hz` when
-// negotiated so the host never exceeds the client decoder's active profile.
-[[nodiscard]] int resolve_effective_refresh_hz(int preferred_hz,
-                                                 int negotiated_hz,
-                                                 int fallback_hz = 60) noexcept;
-
-// Handshake advertisement always offers up to 120 Hz (120/90/60) unless an
+// Handshake advertisement always offers up to 144 Hz (144/120/90/60) unless an
 // explicit CLI --fps fallback was supplied.
-[[nodiscard]] int resolve_advertised_refresh_hz(int preferred_hz,
-                                                bool explicit_fallback,
+[[nodiscard]] int resolve_advertised_refresh_hz(bool explicit_fallback,
                                                 int fallback_hz) noexcept;
 
 // Steady-state idle keepalive matches the active target refresh rate so static
 // desktops maintain the same cadence as active windows without 60 Hz dips.
-[[nodiscard]] int resolve_idle_keepalive_hz(int effective_hz) noexcept;
+[[nodiscard]] double resolve_idle_keepalive_hz(double effective_hz) noexcept;
 
 // Two-phase idle AcquireNextFrame timeout: uses short (1..8 ms) DXGI waits
 // until within ~4.5 ms of the deadline, then returns 0 so capture_loop()
@@ -132,7 +126,7 @@ bool apply_monitor_layout(const std::vector<MonitorPlacement>& placements);
 
 class FramePacer {
  public:
-  explicit FramePacer(int fps);
+  explicit FramePacer(double fps);
   [[nodiscard]] std::int64_t next_deadline_us(
       std::int64_t submitted_at_us) noexcept;
 

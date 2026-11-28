@@ -16,6 +16,7 @@ export const sendInput: (
 ) => boolean;
 export const noteLifecycle: (event: string) => boolean;
 export const setPreferredCodec: (codec: string) => boolean;
+export const setPreferredRefreshHz: (refreshHz: number) => boolean;
 export const setDisplayMetrics: (width: number, height: number, refreshHz: number) => boolean;
 export const setTouchEnabled: (enabled: boolean) => boolean;
 export const snapshotJson: () => string;

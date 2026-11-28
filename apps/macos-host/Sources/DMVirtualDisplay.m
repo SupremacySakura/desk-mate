@@ -342,7 +342,7 @@ static BOOL DMAnyBackingScale2Mode(uint32_t displayID) {
     }
 
     if (CGDisplayIsMain(_displayID)) {
-        return DMFailure(@"virtual display became the main display; refusing to continue");
+        NSLog(@"[DMVirtualDisplay] display %u became main display; continuing without main-display restriction", _displayID);
     }
     if (CGDisplayIsInMirrorSet(_displayID) || CGDisplayMirrorsDisplay(_displayID) != kCGNullDirectDisplay) {
         CGDisplayConfigRef cfg = NULL;
@@ -365,6 +365,7 @@ static BOOL DMAnyBackingScale2Mode(uint32_t displayID) {
     const size_t expectedPixelHeight = _logicalHeight * _scale;
 
     CGDisplayModeRef chosen = NULL;
+    CGDisplayModeRef nearRateSameSize = NULL;
     CGDisplayModeRef fallbackSameSize = NULL;
     CFArrayRef modes = CGDisplayCopyAllDisplayModes(_displayID, DMCopyAllModesOptions());
     if (modes != NULL) {
@@ -375,9 +376,12 @@ static BOOL DMAnyBackingScale2Mode(uint32_t displayID) {
                 CGDisplayModeGetPixelWidth(candidate) == expectedPixelWidth &&
                 CGDisplayModeGetPixelHeight(candidate) == expectedPixelHeight) {
                 const double rate = CGDisplayModeGetRefreshRate(candidate);
-                if (rate <= 0 || fabs(rate - _refreshRate) <= 1.0) {
+                if (rate <= 0 || fabs(rate - _refreshRate) <= 0.05) {
                     chosen = CGDisplayModeRetain(candidate);
                     break;
+                }
+                if (nearRateSameSize == NULL && fabs(rate - _refreshRate) <= 1.0) {
+                    nearRateSameSize = CGDisplayModeRetain(candidate);
                 }
                 if (fallbackSameSize == NULL) {
                     fallbackSameSize = CGDisplayModeRetain(candidate);
@@ -386,9 +390,16 @@ static BOOL DMAnyBackingScale2Mode(uint32_t displayID) {
         }
         CFRelease(modes);
     }
+    if (chosen == NULL && nearRateSameSize != NULL) {
+        chosen = nearRateSameSize;
+        nearRateSameSize = NULL;
+    }
     if (chosen == NULL && fallbackSameSize != NULL) {
         chosen = fallbackSameSize;
         fallbackSameSize = NULL;
+    }
+    if (nearRateSameSize != NULL) {
+        CGDisplayModeRelease(nearRateSameSize);
     }
     if (fallbackSameSize != NULL) {
         CGDisplayModeRelease(fallbackSameSize);
@@ -418,7 +429,7 @@ static BOOL DMAnyBackingScale2Mode(uint32_t displayID) {
         CGDisplayModeGetPixelHeight(current) == expectedPixelHeight &&
         CGDisplayModeGetWidth(current) == expectedPointWidth &&
         CGDisplayModeGetHeight(current) == expectedPointHeight &&
-        fabs(currentRate - chosenRate) <= 0.5;
+        fabs(currentRate - chosenRate) <= 0.05;
     if (current != NULL) {
         CGDisplayModeRelease(current);
     }

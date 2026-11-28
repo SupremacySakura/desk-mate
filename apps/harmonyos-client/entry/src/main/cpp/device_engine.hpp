@@ -48,6 +48,7 @@ public:
 
     void NoteLifecycle(const std::string &event);
     void SetPreferredCodec(const std::string &codec);
+    void SetPreferredRefreshHz(int encoded_hz);
     void SetDisplayMetrics(int pixel_width, int pixel_height, int refresh_hz);
     std::string SnapshotJson() const;
 
@@ -93,6 +94,7 @@ private:
     std::uint64_t sessions_started_ = 0;
     std::uint64_t worker_exits_ = 0;
     std::string preferred_codec_ = "auto";
+    int preferred_refresh_hz_ = 0;
     int display_width_ = 2800;
     int display_height_ = 1840;
     int display_refresh_hz_ = 120;

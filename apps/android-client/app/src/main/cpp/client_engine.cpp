@@ -64,7 +64,7 @@ class ClientEngine::Boundary final : public deskmate::protocol::DeviceBoundary {
     const std::string res_label =
         std::to_string(profile.resolution.width) + "x" +
         std::to_string(profile.resolution.height) + "@" +
-        std::to_string(profile.resolution.refresh_hz);
+        deskmate::protocol::format_refresh_hz(profile.resolution.refresh_hz);
     const std::string prof_label =
         (profile.encoder == deskmate::protocol::VideoEncoder::Hevc ? "hevc "
                                                                    : "h264 ") +
@@ -242,6 +242,32 @@ void ClientEngine::set_preferred_codec(const std::string& codec) {
   preferred_codec_ = normalize_codec_preference(codec);
 }
 
+void ClientEngine::set_preferred_refresh_hz(int encoded_hz) {
+  int normalized = 0;
+  switch (encoded_hz) {
+    case 60:
+    case 5994:
+    case 90:
+    case 120:
+    case 11988:
+    case 144:
+      normalized = encoded_hz;
+      break;
+    default:
+      normalized = 0;
+      break;
+  }
+  std::lock_guard lock(mutex_);
+  preferred_refresh_hz_ = normalized;
+  LOGI("preferred refresh set to %s (raw=%d)",
+       normalized > 0
+           ? deskmate::protocol::format_refresh_hz(
+                 static_cast<std::uint16_t>(normalized))
+                 .c_str()
+           : "auto",
+       normalized);
+}
+
 void ClientEngine::set_touch_enabled(bool enabled) {
   const bool was_enabled =
       touch_enabled_.exchange(enabled, std::memory_order_acq_rel);
@@ -410,7 +436,8 @@ bool ClientEngine::ensure_decoder() {
                     : "video/avc";
   config.width = profile->resolution.width;
   config.height = profile->resolution.height;
-  config.frame_rate = profile->resolution.refresh_hz;
+  config.frame_rate =
+      deskmate::protocol::decode_refresh_hz(profile->resolution.refresh_hz);
   decoder_ = std::make_unique<VideoDecoder>();
   std::string error;
   if (!decoder_->open(config, window, error, std::move(counters))) {
@@ -504,16 +531,19 @@ void ClientEngine::worker_main() {
 
   while (!stop_requested_.load(std::memory_order_acquire)) {
     std::string codec_pref;
+    int preferred_hz = 0;
     {
       std::lock_guard lock(mutex_);
       codec_pref = preferred_codec_;
+      preferred_hz = preferred_refresh_hz_;
       decoder_config_.reset();
     }
     const bool prefer_hevc = (codec_pref != "h264");
+    const std::uint16_t target_hz = static_cast<std::uint16_t>(
+        preferred_hz > 0 ? preferred_hz : std::clamp(refresh_hz_, 60, 144));
     auto config = deskmate::platform::make_device_session_config(
         random_nonzero_u32(), static_cast<std::uint16_t>(width_),
-        static_cast<std::uint16_t>(height_),
-        static_cast<std::uint16_t>(refresh_hz_), prefer_hevc);
+        static_cast<std::uint16_t>(height_), target_hz, prefer_hevc);
     if (codec_pref == "hevc") {
       config.capabilities.encoders = {deskmate::protocol::VideoEncoder::Hevc};
     }
@@ -657,6 +687,14 @@ ClientEngine::Snapshot ClientEngine::snapshot() const {
     copy.codec = active_codec_;
     copy.resolution = active_resolution_;
     copy.preferred_codec = preferred_codec_;
+    copy.preferred_refresh_hz = preferred_refresh_hz_;
+    copy.preferred_refresh_label =
+        preferred_refresh_hz_ > 0
+            ? (deskmate::protocol::format_refresh_hz(
+                   static_cast<std::uint16_t>(preferred_refresh_hz_)) +
+               " Hz")
+            : "自动";
+    copy.display_refresh_hz = refresh_hz_;
     copy.error = last_error_;
     counters = decoder_counters_;
   }
@@ -670,6 +708,16 @@ ClientEngine::Snapshot ClientEngine::snapshot() const {
     copy.decoder_submitted =
         counters->submitted.load(std::memory_order_relaxed);
     copy.decoder_dropped = counters->dropped.load(std::memory_order_relaxed);
+    copy.decoder_errors = counters->errors.load(std::memory_order_relaxed);
+    copy.decoder_push_max_gap_ms =
+        static_cast<double>(counters->push_max_gap_us.load(std::memory_order_relaxed)) / 1000.0;
+    copy.decoder_out_min_gap_ms =
+        static_cast<double>(counters->out_min_gap_us.load(std::memory_order_relaxed)) / 1000.0;
+    copy.decoder_out_avg_gap_ms =
+        static_cast<double>(counters->out_avg_gap_us.load(std::memory_order_relaxed)) / 1000.0;
+    copy.decoder_out_max_gap_ms =
+        static_cast<double>(counters->out_max_gap_us.load(std::memory_order_relaxed)) / 1000.0;
+    copy.decoder_frames_5s = counters->frames_5s.load(std::memory_order_relaxed);
   }
   copy.decoder_opens = decoder_opens_.load(std::memory_order_relaxed);
   copy.input_events = input_events_.load(std::memory_order_relaxed);

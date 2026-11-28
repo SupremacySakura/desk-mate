@@ -422,8 +422,6 @@ bool test_refresh_rate_reconfigure_and_advertisement() {
   if (bridge == nullptr) {
     return false;
   }
-  // Setting preferred_refresh_hz to 30 must NOT restrict handshake advertisement.
-  dm_bridge_set_preferred_refresh_hz(bridge, 30);
 
   auto h2d = std::make_shared<MemoryPipeIo::Buffer>();
   auto d2h = std::make_shared<MemoryPipeIo::Buffer>();
@@ -687,8 +685,7 @@ bool test_android_aoa_discovery_and_endpoints() {
 
 int main() {
   using deskmate::protocol::IoStatus;
-  std::atomic<std::uint64_t> rx{}, tx{}, errors{};
-  std::uint64_t timeouts = 0, timeout_bytes = 0;
+  std::atomic<std::uint64_t> rx{}, tx{}, errors{}, timeouts{}, timeout_bytes{};
   UsbByteIo io(nullptr, 0x81, 0x01, &rx, &tx, &errors, &timeouts,
                &timeout_bytes);
   const auto partial = io.write(kPayload);

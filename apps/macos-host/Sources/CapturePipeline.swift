@@ -23,6 +23,20 @@ enum CaptureError: Error, CustomStringConvertible {
     }
 }
 
+struct CaptureStatsSnapshot {
+    let targetFrameRate: Double
+    let receivedFrames: Int
+    let encodedFrames: Int
+    let keyframeCount: Int
+    let encoderDroppedFrames: Int
+    let skippedStatusFrames: Int
+    let windowFps: Double
+    let windowMinGapMs: Double
+    let windowAvgGapMs: Double
+    let windowMaxGapMs: Double
+    let targetBitrateMbps: Double
+}
+
 final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
     private let displayID: UInt32
     private let width: Int
@@ -36,6 +50,18 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
     private var started = false
     private var outputRegistered = false
     private var framesReceived = 0
+    private var framesSkippedStatus = 0
+    private var lastCaptureUptime: Double = 0
+    private var windowStartUptime: Double = 0
+    private var windowFrames = 0
+    private var windowGapCount = 0
+    private var windowGapSumMs: Double = 0
+    private var windowGapMinMs: Double = .greatestFiniteMagnitude
+    private var windowGapMaxMs: Double = 0
+    private var lastWindowFps: Double = 0
+    private var lastWindowMinGapMs: Double = 0
+    private var lastWindowAvgGapMs: Double = 0
+    private var lastWindowMaxGapMs: Double = 0
     private var runtimeFailure: String?
     private var lastForcedKeyframeID: UInt32 = 0
     private var lastForcedKeyframeTime: Double = 0
@@ -79,6 +105,31 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
 
     var isRunning: Bool {
         locked { started }
+    }
+
+    func statsSnapshot() -> CaptureStatsSnapshot {
+        let (received, skipped, wFps, wMin, wAvg, wMax, activeEncoder) = locked {
+            let fps = lastWindowFps > 0 ? lastWindowFps : (
+                windowStartUptime > 0 ? Double(windowFrames) / max(0.001, ProcessInfo.processInfo.systemUptime - windowStartUptime) : 0
+            )
+            let minMs = lastWindowAvgGapMs > 0 ? lastWindowMinGapMs : (windowGapCount > 0 ? windowGapMinMs : 0)
+            let avgMs = lastWindowAvgGapMs > 0 ? lastWindowAvgGapMs : (windowGapCount > 0 ? windowGapSumMs / Double(windowGapCount) : 0)
+            let maxMs = lastWindowAvgGapMs > 0 ? lastWindowMaxGapMs : (windowGapCount > 0 ? windowGapMaxMs : 0)
+            return (framesReceived, framesSkippedStatus, fps, minMs, avgMs, maxMs, encoder)
+        }
+        return CaptureStatsSnapshot(
+            targetFrameRate: frameRate,
+            receivedFrames: received,
+            encodedFrames: activeEncoder?.encodedFrameCount ?? 0,
+            keyframeCount: activeEncoder?.keyframeCount ?? 0,
+            encoderDroppedFrames: activeEncoder?.droppedFrameCount ?? 0,
+            skippedStatusFrames: skipped,
+            windowFps: wFps,
+            windowMinGapMs: wMin,
+            windowAvgGapMs: wAvg,
+            windowMaxGapMs: wMax,
+            targetBitrateMbps: Double(activeEncoder?.targetBitRateBps ?? 0) / 1_000_000.0
+        )
     }
 
     func requestKeyframe() {
@@ -132,8 +183,8 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
         // to drop a frame and halve instantaneous FPS.
         let captureRate = max(frameRate + 2.0, frameRate * 1.05)
         configuration.minimumFrameInterval = CMTime(
-            value: 1,
-            timescale: CMTimeScale(captureRate.rounded())
+            seconds: 1.0 / captureRate,
+            preferredTimescale: 60000
         )
         configuration.queueDepth = 6
         configuration.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
@@ -208,6 +259,7 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
             return
         }
         if let status = frameStatus(sampleBuffer), status != .complete && status != .started {
+            locked { framesSkippedStatus += 1 }
             return
         }
         guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else {
@@ -215,8 +267,34 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
             return
         }
 
+        let now = ProcessInfo.processInfo.systemUptime
         let activeEncoder = locked { () -> VideoEncoderCore? in
             framesReceived += 1
+            if windowStartUptime == 0 {
+                windowStartUptime = now
+            }
+            if lastCaptureUptime > 0 {
+                let gapMs = (now - lastCaptureUptime) * 1000.0
+                windowGapCount += 1
+                windowGapSumMs += gapMs
+                if gapMs < windowGapMinMs { windowGapMinMs = gapMs }
+                if gapMs > windowGapMaxMs { windowGapMaxMs = gapMs }
+            }
+            lastCaptureUptime = now
+            windowFrames += 1
+            let elapsed = now - windowStartUptime
+            if elapsed >= 5.0 {
+                lastWindowFps = Double(windowFrames) / elapsed
+                lastWindowMinGapMs = windowGapCount > 0 ? windowGapMinMs : 0
+                lastWindowAvgGapMs = windowGapCount > 0 ? (windowGapSumMs / Double(windowGapCount)) : 0
+                lastWindowMaxGapMs = windowGapCount > 0 ? windowGapMaxMs : 0
+                windowStartUptime = now
+                windowFrames = 0
+                windowGapCount = 0
+                windowGapSumMs = 0
+                windowGapMinMs = .greatestFiniteMagnitude
+                windowGapMaxMs = 0
+            }
             return encoder
         }
 

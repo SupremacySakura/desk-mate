@@ -6,11 +6,18 @@ struct BridgeLinkSnapshot: Decodable {
     let state: String
     let running: Bool
     let negotiated: String
+    let negotiatedRefreshRaw: Int32?
     let inputEnabled: Bool
     let framesSubmitted: UInt64
     let framesSent: UInt64
     let framesRejected: UInt64
     let framesDroppedBacklog: UInt64
+    let idrWaitRejects: UInt64?
+    let invalidRejects: UInt64?
+    let otherRejects: UInt64?
+    let writeTimeouts: UInt64?
+    let writeTimeoutBytes: UInt64?
+    let pendingVideoBytes: UInt64?
     let inputEvents: UInt64
     let reconnects: UInt64
     let rxBytes: UInt64
@@ -65,7 +72,8 @@ final class DeviceChannel {
     var manualDisplayID: UInt32? = nil
     var displaySession: DisplaySession? = nil
     var capture: CapturePipeline? = nil
-    var activeCaptureFrameRate: Int = 0
+    var activeCaptureFrameRate: Double = 0
+    var lastBridgeLinkSnapshot: BridgeLinkSnapshot? = nil
     var destroyDisplayTask: Task<Void, Never>? = nil
 
     let inputEngine: TouchInputEngine

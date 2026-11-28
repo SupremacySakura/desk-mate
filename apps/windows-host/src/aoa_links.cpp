@@ -104,7 +104,8 @@ std::string SessionLink::negotiated_summary() const {
               : "h264")
       << ' ' << stream->profile.resolution.width << 'x'
       << stream->profile.resolution.height << '@'
-      << stream->profile.resolution.refresh_hz;
+      << deskmate::protocol::format_refresh_hz(
+             stream->profile.resolution.refresh_hz);
   return out.str();
 }
 
@@ -130,16 +131,22 @@ int SessionLink::max_supported_refresh_hz() const {
   if (!stream.has_value()) {
     return 0;
   }
-  int max_hz = static_cast<int>(stream->profile.resolution.refresh_hz);
+  std::uint16_t max_raw_hz = stream->profile.resolution.refresh_hz;
+  double max_fps = deskmate::protocol::decode_refresh_hz(max_raw_hz);
   if (const auto& peer = session_->peer_capabilities(); peer.has_value()) {
     for (const auto& res : peer->resolutions) {
       if (res.width == stream->profile.resolution.width &&
           res.height == stream->profile.resolution.height) {
-        max_hz = std::max(max_hz, static_cast<int>(res.refresh_hz));
+        const double cand_fps =
+            deskmate::protocol::decode_refresh_hz(res.refresh_hz);
+        if (cand_fps > max_fps) {
+          max_fps = cand_fps;
+          max_raw_hz = res.refresh_hz;
+        }
       }
     }
   }
-  return max_hz;
+  return static_cast<int>(max_raw_hz);
 }
 
 int SessionLink::request_refresh_hz_reconfigure(int target_hz) {

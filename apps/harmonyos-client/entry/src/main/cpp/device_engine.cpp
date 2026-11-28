@@ -318,6 +318,33 @@ void DeviceEngine::SetPreferredCodec(const std::string &codec)
                 preferred_codec_.c_str());
 }
 
+void DeviceEngine::SetPreferredRefreshHz(int encoded_hz)
+{
+    int normalized = 0;
+    switch (encoded_hz) {
+        case 60:
+        case 5994:
+        case 90:
+        case 120:
+        case 11988:
+        case 144:
+            normalized = encoded_hz;
+            break;
+        default:
+            normalized = 0;
+            break;
+    }
+    std::lock_guard lock(mutex_);
+    preferred_refresh_hz_ = normalized;
+    OH_LOG_INFO(LOG_APP, "preferred refresh set to %{public}s (raw=%{public}d)",
+                normalized > 0
+                    ? protocol::format_refresh_hz(
+                          static_cast<std::uint16_t>(normalized))
+                          .c_str()
+                    : "auto",
+                normalized);
+}
+
 void DeviceEngine::SetDisplayMetrics(int pixel_width, int pixel_height,
                                      int refresh_hz)
 {
@@ -331,7 +358,9 @@ void DeviceEngine::SetDisplayMetrics(int pixel_width, int pixel_height,
     w &= ~1;
     h &= ~1;
     int hz = 60;
-    if (refresh_hz >= 115) {
+    if (refresh_hz >= 140) {
+        hz = 144;
+    } else if (refresh_hz >= 115) {
         hz = 120;
     } else if (refresh_hz >= 85) {
         hz = 90;
@@ -350,12 +379,14 @@ CapabilitySet DeviceEngine::BuildDeviceCapabilities() const
     int width = 2800;
     int height = 1840;
     int refresh_hz = 120;
+    int preferred_hz = 0;
     {
         std::lock_guard lock(mutex_);
         codec = preferred_codec_;
         width = display_width_;
         height = display_height_;
         refresh_hz = display_refresh_hz_;
+        preferred_hz = preferred_refresh_hz_;
     }
 
     CapabilitySet capabilities;
@@ -370,12 +401,17 @@ CapabilitySet DeviceEngine::BuildDeviceCapabilities() const
 
     const auto native_w = static_cast<std::uint16_t>(width);
     const auto native_h = static_cast<std::uint16_t>(height);
-    const auto native_hz = static_cast<std::uint16_t>(refresh_hz);
-    AppendResolutionUnique(capabilities.resolutions, native_w, native_h, native_hz);
-    if (native_hz > 90) {
+    const auto primary_hz = static_cast<std::uint16_t>(
+        preferred_hz > 0 ? preferred_hz : refresh_hz);
+    const double primary_fps = protocol::decode_refresh_hz(primary_hz);
+    AppendResolutionUnique(capabilities.resolutions, native_w, native_h, primary_hz);
+    if (primary_fps > 120.5) {
+        AppendResolutionUnique(capabilities.resolutions, native_w, native_h, 120);
+    }
+    if (primary_fps > 90.5) {
         AppendResolutionUnique(capabilities.resolutions, native_w, native_h, 90);
     }
-    if (native_hz > 60) {
+    if (primary_fps > 60.5) {
         AppendResolutionUnique(capabilities.resolutions, native_w, native_h, 60);
     }
     // Standard fallback presets (total capped at kMaxCapabilityItems = 8).
@@ -457,7 +493,7 @@ bool DeviceEngine::EnsureDecoder()
                       : OH_AVCODEC_MIMETYPE_VIDEO_AVC;
     config.width = profile->resolution.width;
     config.height = profile->resolution.height;
-    config.frame_rate = profile->resolution.refresh_hz;
+    config.frame_rate = protocol::decode_refresh_hz(profile->resolution.refresh_hz);
 
     if (decoder_ == nullptr) {
         decoder_ = std::make_unique<VideoDecoder>(wake_fd_.load(std::memory_order_acquire));
@@ -469,9 +505,10 @@ bool DeviceEngine::EnsureDecoder()
         if (ok) {
             ++decoder_opens_;
             active_codec_ = profile->encoder == VideoEncoder::Hevc ? "HEVC" : "H.264";
-            active_resolution_ = std::to_string(config.width) + "x" +
-                                 std::to_string(config.height) + "@" +
-                                 std::to_string(config.frame_rate);
+            active_resolution_ =
+                std::to_string(config.width) + "x" +
+                std::to_string(config.height) + "@" +
+                protocol::format_refresh_hz(profile->resolution.refresh_hz);
             negotiated_ = std::string(config.mime) + " " + active_resolution_;
         } else {
             last_error_ = decoder_->last_error();
@@ -849,6 +886,15 @@ std::string DeviceEngine::SnapshotJson() const
          << "\"codec\":\"" << active_codec_ << "\","
          << "\"resolution\":\"" << active_resolution_ << "\","
          << "\"preferredCodec\":\"" << preferred_codec_ << "\","
+         << "\"preferredRefreshHz\":" << preferred_refresh_hz_ << ","
+         << "\"preferredRefreshLabel\":\""
+         << (preferred_refresh_hz_ > 0
+                 ? (protocol::format_refresh_hz(
+                        static_cast<std::uint16_t>(preferred_refresh_hz_)) +
+                    " Hz")
+                 : "自动")
+         << "\","
+         << "\"displayRefreshHz\":" << display_refresh_hz_ << ","
          << "\"rxBytes\":" << rx_bytes_ << ","
          << "\"lifecycle\":\"" << lifecycle_ << "\","
          << "\"surface\":\"" << (surface_id_.empty() ? "none" : "attached") << "\","
@@ -857,6 +903,12 @@ std::string DeviceEngine::SnapshotJson() const
          << "\"decoderRendered\":" << decoder_stats.frames_rendered << ","
          << "\"decoderSubmitted\":" << decoder_stats.frames_submitted << ","
          << "\"decoderDropped\":" << decoder_stats.frames_dropped << ","
+         << "\"decoderErrors\":" << decoder_stats.output_errors << ","
+         << "\"decoderPushMaxGapMs\":" << decoder_stats.push_max_gap_ms << ","
+         << "\"decoderOutMinGapMs\":" << decoder_stats.out_min_gap_ms << ","
+         << "\"decoderOutAvgGapMs\":" << decoder_stats.out_avg_gap_ms << ","
+         << "\"decoderOutMaxGapMs\":" << decoder_stats.out_max_gap_ms << ","
+         << "\"decoderFrames5s\":" << decoder_stats.frames_5s << ","
          << "\"decoderOpens\":" << decoder_opens_ << ","
          << "\"inputSent\":" << input_events_sent_ << ","
          << "\"inputRejected\":" << input_events_rejected_ << ","

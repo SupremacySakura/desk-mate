@@ -6,11 +6,15 @@
 #include "deskmate/recovery.hpp"
 #include "deskmate/scheduler.hpp"
 
+#include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <memory>
 #include <optional>
 #include <span>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -37,6 +41,59 @@ enum class PixelFormat : std::uint8_t {
   P010 = 2,
   Bgra8 = 3,
 };
+
+// Wire encoding for DisplayResolution::refresh_hz (uint16_t):
+// - Values < 1000 represent integer Hz (e.g. 60, 90, 120, 144).
+// - Values >= 1000 represent centi-Hz (Hz * 100), e.g. 5994 -> 59.94 Hz,
+//   11988 -> 119.88 Hz.
+inline constexpr std::uint16_t kRefreshHzCentiThreshold = 1000;
+
+[[nodiscard]] inline double decode_refresh_hz(std::uint16_t raw) noexcept {
+  if (raw == 0) {
+    return 0.0;
+  }
+  return raw >= kRefreshHzCentiThreshold
+             ? static_cast<double>(raw) / 100.0
+             : static_cast<double>(raw);
+}
+
+[[nodiscard]] inline std::uint16_t encode_refresh_hz(double hz) noexcept {
+  if (!(hz > 0.0)) {
+    return 0;
+  }
+  const double rounded_int = std::round(hz);
+  if (std::fabs(hz - rounded_int) < 0.005 && rounded_int >= 1.0 &&
+      rounded_int < static_cast<double>(kRefreshHzCentiThreshold)) {
+    return static_cast<std::uint16_t>(rounded_int);
+  }
+  const double centi = std::round(hz * 100.0);
+  if (centi >= static_cast<double>(kRefreshHzCentiThreshold) &&
+      centi <= 65535.0) {
+    return static_cast<std::uint16_t>(centi);
+  }
+  return static_cast<std::uint16_t>(std::clamp(rounded_int, 1.0, 999.0));
+}
+
+[[nodiscard]] inline std::string format_refresh_hz(std::uint16_t raw) {
+  if (raw == 0) {
+    return "0";
+  }
+  if (raw < kRefreshHzCentiThreshold) {
+    return std::to_string(raw);
+  }
+  const unsigned int whole = raw / 100U;
+  const unsigned int frac = raw % 100U;
+  if (frac == 0U) {
+    return std::to_string(whole);
+  }
+  char buf[32];
+  if (frac % 10U == 0U) {
+    std::snprintf(buf, sizeof(buf), "%u.%u", whole, frac / 10U);
+  } else {
+    std::snprintf(buf, sizeof(buf), "%u.%02u", whole, frac);
+  }
+  return std::string(buf);
+}
 
 struct DisplayResolution {
   std::uint16_t width{};

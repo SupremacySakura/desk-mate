@@ -42,6 +42,7 @@ class ClientEngine {
   void set_surface(ANativeWindow* window);
   void set_viewport(int width, int height);
   void set_preferred_codec(const std::string& codec);
+  void set_preferred_refresh_hz(int encoded_hz);
   void set_touch_enabled(bool enabled);
 
   // A full MotionEvent snapshot. TouchTracker diffs against the previous
@@ -61,6 +62,9 @@ class ClientEngine {
     std::string codec;
     std::string resolution;
     std::string preferred_codec{"auto"};
+    int preferred_refresh_hz{0};
+    std::string preferred_refresh_label{"自动"};
+    int display_refresh_hz{60};
     std::string surface{"none"};
     std::string error;
     std::uint64_t frames{};
@@ -69,6 +73,12 @@ class ClientEngine {
     std::uint64_t decoder_rendered{};
     std::uint64_t decoder_submitted{};
     std::uint64_t decoder_dropped{};
+    std::uint64_t decoder_errors{};
+    double decoder_push_max_gap_ms{};
+    double decoder_out_min_gap_ms{};
+    double decoder_out_avg_gap_ms{};
+    double decoder_out_max_gap_ms{};
+    std::uint64_t decoder_frames_5s{};
     std::uint64_t decoder_opens{};
     std::uint64_t input_events{};
     std::uint64_t input_rejected{};
@@ -128,6 +138,7 @@ class ClientEngine {
   std::string active_codec_;
   std::string active_resolution_;
   std::string preferred_codec_{"auto"};
+  int preferred_refresh_hz_{0};
   std::string last_error_;
   std::atomic<std::uint64_t> frames_{0};
   std::atomic<std::uint64_t> frames_received_{0};

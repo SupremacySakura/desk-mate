@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <time.h>
 
@@ -30,11 +31,15 @@ AMediaFormat* build_format(const DecoderConfig& config,
   AMediaFormat_setInt32(
       format, AMEDIAFORMAT_KEY_MAX_INPUT_SIZE,
       static_cast<std::int32_t>(deskmate::protocol::kMaxVideoFramePayload));
-  AMediaFormat_setInt32(format, AMEDIAFORMAT_KEY_FRAME_RATE, config.frame_rate);
+  const std::int32_t rounded_fps =
+      std::max<std::int32_t>(1, static_cast<std::int32_t>(std::lround(config.frame_rate)));
+  const std::int32_t operating_fps =
+      std::max<std::int32_t>(1, static_cast<std::int32_t>(std::ceil(config.frame_rate)));
+  AMediaFormat_setInt32(format, AMEDIAFORMAT_KEY_FRAME_RATE, rounded_fps);
   if (low_latency_hints) {
     AMediaFormat_setInt32(format, "low-latency", 1);
     AMediaFormat_setInt32(format, "priority", 0);
-    AMediaFormat_setInt32(format, "operating-rate", config.frame_rate);
+    AMediaFormat_setInt32(format, "operating-rate", operating_fps);
   }
   return format;
 }
@@ -115,10 +120,12 @@ bool VideoDecoder::configure(const DecoderConfig& config, ANativeWindow* window,
   window_ = window;
   config_ = config;
   last_render_target_ns_ = 0;
+  last_push_ns_.store(0, std::memory_order_relaxed);
+  win_push_max_ns_.store(0, std::memory_order_relaxed);
   width_.store(config.width, std::memory_order_relaxed);
   height_.store(config.height, std::memory_order_relaxed);
   set_error({});
-  LOGI("decoder open %s %dx%d@%d", config.mime.c_str(), config.width,
+  LOGI("decoder open %s %dx%d@%.2f", config.mime.c_str(), config.width,
        config.height, config.frame_rate);
   return true;
 }
@@ -150,6 +157,21 @@ bool VideoDecoder::push(std::vector<std::uint8_t> access_unit,
                         std::int64_t pts_us, bool keyframe) {
   if (!open_.load(std::memory_order_acquire) || access_unit.empty()) {
     return false;
+  }
+  {
+    struct timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    const std::int64_t now_ns =
+        static_cast<std::int64_t>(ts.tv_sec) * 1'000'000'000LL +
+        static_cast<std::int64_t>(ts.tv_nsec);
+    const std::int64_t prev = last_push_ns_.exchange(now_ns, std::memory_order_relaxed);
+    if (prev > 0 && now_ns > prev) {
+      const std::int64_t gap = now_ns - prev;
+      std::int64_t cur_max = win_push_max_ns_.load(std::memory_order_relaxed);
+      while (gap > cur_max &&
+             !win_push_max_ns_.compare_exchange_weak(cur_max, gap, std::memory_order_relaxed)) {
+      }
+    }
   }
   if (!keyframe && awaiting_keyframe_.load(std::memory_order_acquire)) {
     // Feeding a P-frame before the first IDR produces no output and can
@@ -246,6 +268,13 @@ void VideoDecoder::output_loop() {
   (void)pthread_setname_np(pthread_self(), "dm-dec-out");
   (void)setpriority(PRIO_PROCESS, 0, -8);
 
+  std::int64_t win_start_ns = 0;
+  std::int64_t last_out_ns = 0;
+  std::int64_t win_out_min_ns = 0;
+  std::int64_t win_out_max_ns = 0;
+  std::int64_t win_out_sum_ns = 0;
+  std::uint64_t win_frames = 0;
+
   while (!stop_.load(std::memory_order_acquire)) {
     if (codec_ == nullptr) {
       return;
@@ -260,8 +289,8 @@ void VideoDecoder::output_loop() {
         const std::int64_t now_ns =
             static_cast<std::int64_t>(ts.tv_sec) * 1'000'000'000LL +
             static_cast<std::int64_t>(ts.tv_nsec);
-        const std::int64_t period_ns =
-            1'000'000'000LL / std::max<std::int32_t>(30, config_.frame_rate);
+        const std::int64_t period_ns = static_cast<std::int64_t>(
+            std::llround(1'000'000'000.0 / std::max(30.0, config_.frame_rate)));
         const std::int64_t min_step_ns = (period_ns * 65) / 100;
         std::int64_t target_ns = now_ns;
         if (last_render_target_ns_ > 0 &&
@@ -272,8 +301,57 @@ void VideoDecoder::output_loop() {
         last_render_target_ns_ = target_ns;
         AMediaCodec_releaseOutputBufferAtTime(
             codec_, static_cast<std::size_t>(output), target_ns);
-        counters_->rendered.fetch_add(1, std::memory_order_relaxed);
+        const std::uint64_t rendered =
+            counters_->rendered.fetch_add(1, std::memory_order_relaxed) + 1;
         awaiting_keyframe_.store(false, std::memory_order_release);
+        if (win_start_ns == 0) {
+          win_start_ns = now_ns;
+        }
+        if (last_out_ns > 0 && now_ns > last_out_ns) {
+          const std::int64_t gap = now_ns - last_out_ns;
+          win_out_sum_ns += gap;
+          if (win_out_min_ns == 0 || gap < win_out_min_ns) {
+            win_out_min_ns = gap;
+          }
+          if (gap > win_out_max_ns) {
+            win_out_max_ns = gap;
+          }
+        }
+        last_out_ns = now_ns;
+        ++win_frames;
+        const std::int64_t elapsed_ns = now_ns - win_start_ns;
+        if (elapsed_ns >= 5'000'000'000LL) {
+          const std::int64_t push_max_ns =
+              win_push_max_ns_.exchange(0, std::memory_order_relaxed);
+          const double fps_5s = static_cast<double>(win_frames) *
+                                1'000'000'000.0 /
+                                static_cast<double>(elapsed_ns);
+          const std::uint64_t push_max_us = static_cast<std::uint64_t>(push_max_ns / 1000);
+          const std::uint64_t out_min_us = static_cast<std::uint64_t>(win_out_min_ns / 1000);
+          const std::uint64_t out_avg_us =
+              win_frames > 0
+                  ? static_cast<std::uint64_t>((win_out_sum_ns / static_cast<std::int64_t>(win_frames)) / 1000)
+                  : 0U;
+          const std::uint64_t out_max_us = static_cast<std::uint64_t>(win_out_max_ns / 1000);
+          counters_->push_max_gap_us.store(push_max_us, std::memory_order_relaxed);
+          counters_->out_min_gap_us.store(out_min_us, std::memory_order_relaxed);
+          counters_->out_avg_gap_us.store(out_avg_us, std::memory_order_relaxed);
+          counters_->out_max_gap_us.store(out_max_us, std::memory_order_relaxed);
+          counters_->frames_5s.store(win_frames, std::memory_order_relaxed);
+          LOGI("jitter5s fps=%.2f target=%.2f pushMax=%.2fms out(min=%.2f avg=%.2f max=%.2f)ms rendered=%llu dropped=%llu err=%llu",
+               fps_5s, config_.frame_rate, static_cast<double>(push_max_us) / 1000.0,
+               static_cast<double>(out_min_us) / 1000.0,
+               static_cast<double>(out_avg_us) / 1000.0,
+               static_cast<double>(out_max_us) / 1000.0,
+               static_cast<unsigned long long>(rendered),
+               static_cast<unsigned long long>(counters_->dropped.load(std::memory_order_relaxed)),
+               static_cast<unsigned long long>(counters_->errors.load(std::memory_order_relaxed)));
+          win_start_ns = now_ns;
+          win_out_min_ns = 0;
+          win_out_max_ns = 0;
+          win_out_sum_ns = 0;
+          win_frames = 0;
+        }
       } else {
         AMediaCodec_releaseOutputBuffer(
             codec_, static_cast<std::size_t>(output), false);
@@ -317,6 +395,11 @@ VideoDecoder::Stats VideoDecoder::stats() const {
   copy.errors = counters_->errors.load(std::memory_order_relaxed);
   copy.width = width_.load(std::memory_order_relaxed);
   copy.height = height_.load(std::memory_order_relaxed);
+  copy.push_max_gap_ms = static_cast<double>(counters_->push_max_gap_us.load(std::memory_order_relaxed)) / 1000.0;
+  copy.out_min_gap_ms = static_cast<double>(counters_->out_min_gap_us.load(std::memory_order_relaxed)) / 1000.0;
+  copy.out_avg_gap_ms = static_cast<double>(counters_->out_avg_gap_us.load(std::memory_order_relaxed)) / 1000.0;
+  copy.out_max_gap_ms = static_cast<double>(counters_->out_max_gap_us.load(std::memory_order_relaxed)) / 1000.0;
+  copy.frames_5s = counters_->frames_5s.load(std::memory_order_relaxed);
   return copy;
 }
 
