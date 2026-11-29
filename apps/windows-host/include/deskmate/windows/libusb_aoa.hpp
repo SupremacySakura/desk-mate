@@ -71,7 +71,8 @@ class LibusbBulkTransport final : public LinkTransport {
   LibusbBulkTransport(libusb_device_handle* handle, std::uint8_t endpoint_in,
                       std::uint8_t endpoint_out, std::string device_id,
                       int interface_number = -1,
-                      libusb_context* context = nullptr);
+                      libusb_context* context = nullptr,
+                      bool owns_context = false);
   ~LibusbBulkTransport() override;
 
   LibusbBulkTransport(const LibusbBulkTransport&) = delete;
@@ -96,6 +97,15 @@ class LibusbBulkTransport final : public LinkTransport {
   [[nodiscard]] std::uint64_t write_timeouts() const override {
     return write_timeouts_.load(std::memory_order_relaxed);
   }
+  [[nodiscard]] std::uint64_t usb_urb_max_us() const override {
+    return usb_urb_max_us_.load(std::memory_order_relaxed);
+  }
+  [[nodiscard]] std::uint64_t usb_gap_max_us() const override {
+    return usb_gap_max_us_.load(std::memory_order_relaxed);
+  }
+  [[nodiscard]] std::uint64_t usb_blocked_count() const override {
+    return usb_blocked_count_.load(std::memory_order_relaxed);
+  }
   [[nodiscard]] std::string last_error() const override {
     std::lock_guard lock(mutex_);
     return last_error_;
@@ -109,6 +119,7 @@ class LibusbBulkTransport final : public LinkTransport {
     libusb_transfer* transfer{nullptr};
     std::vector<unsigned char> buffer;
     std::atomic<bool> busy{false};
+    std::atomic<std::int64_t> submit_us{0};
   };
 
   static void LIBUSB_CALL on_in_complete(libusb_transfer* transfer);
@@ -129,6 +140,7 @@ class LibusbBulkTransport final : public LinkTransport {
   [[maybe_unused]] std::uint8_t endpoint_out_;
   [[maybe_unused]] int interface_number_;
   [[maybe_unused]] libusb_context* context_;
+  [[maybe_unused]] bool owns_context_{false};
   std::string device_id_;
   std::atomic<bool> stop_{false};
   std::atomic<bool> closed_{false};
@@ -142,6 +154,13 @@ class LibusbBulkTransport final : public LinkTransport {
   std::atomic<std::uint64_t> tx_bytes_{0};
   std::atomic<std::uint64_t> bulk_errors_{0};
   std::atomic<std::uint64_t> write_timeouts_{0};
+  std::atomic<std::uint64_t> usb_blocked_count_{0};
+  std::atomic<std::uint64_t> usb_urb_max_us_{0};
+  std::atomic<std::uint64_t> usb_gap_max_us_{0};
+  std::int64_t out_win_start_us_{0};
+  std::int64_t last_out_complete_us_{0};
+  std::uint64_t out_win_urb_max_us_{0};
+  std::uint64_t out_win_gap_max_us_{0};
   std::atomic<int> consecutive_write_errors_{0};
   std::atomic<int> consecutive_in_errors_{0};
   // Bulk OUT URB timeout. Async writes never block the caller, so this only

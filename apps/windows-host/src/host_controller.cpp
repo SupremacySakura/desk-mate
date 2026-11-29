@@ -569,9 +569,11 @@ void HostController::discovery_loop() {
       }
     }
 
+    // WM_DEVICECHANGE wakes discovery immediately on USB plug/unplug, so while
+    // streaming with no pending candidates we only need a slow 30s safety poll.
     const auto wait_interval =
         (has_active_channels && !has_pending_candidate)
-            ? std::chrono::milliseconds(2500)
+            ? std::chrono::milliseconds(30000)
             : std::chrono::milliseconds(400);
     std::unique_lock lock(discovery_mutex_);
     discovery_cv_.wait_for(lock, wait_interval, [this] {
@@ -1102,13 +1104,16 @@ void HostController::ensure_capture_for_channel(
   // -> 30) when the hardware MFT rejects a mode. Surface the effective rate so
   // a "90/120 Hz feels slow" report is not misdiagnosed as a transport bug.
   const std::string encoder_summary = ch->capture->status_summary();
-  const std::string expected_hz = "@" + std::to_string(cap_opts.refresh_hz) + "Hz";
+  const std::string expected_hz = "@" + std::to_string(target_hz_int) + "Hz";
+  const std::string floor_hz =
+      "@" + std::to_string(std::max(1, static_cast<int>(cap_opts.refresh_hz))) +
+      "Hz";
   if (!encoder_summary.empty() &&
-      encoder_summary.find(expected_hz) == std::string::npos) {
+      encoder_summary.find(expected_hz) == std::string::npos &&
+      encoder_summary.find(floor_hz) == std::string::npos) {
     append_log("[link " + std::to_string(ch->link_id) +
-               "] 警告：硬件编码器未接受 " +
-               std::to_string(cap_opts.refresh_hz) + "Hz，实际为 " +
-               encoder_summary);
+               "] 警告：硬件编码器未接受 " + std::to_string(target_hz_int) +
+               "Hz，实际为 " + encoder_summary);
   }
   update_power_assertion();
   // Tell the transport the negotiated rate so it can size its back-off. The
@@ -1118,7 +1123,7 @@ void HostController::ensure_capture_for_channel(
   append_log("[link " + std::to_string(ch->link_id) + "] 开始采集与编码 " +
              std::to_string(cap_opts.width) + "x" +
              std::to_string(cap_opts.height) + "@" +
-             std::to_string(cap_opts.refresh_hz) + " (" + monitor_label +
+             std::to_string(target_hz_int) + "Hz (" + monitor_label +
              (encoder_summary.empty() ? std::string{} : (", " + encoder_summary)) +
              ")");
 }
@@ -1851,7 +1856,9 @@ void HostController::handle_host_event(deskmate::protocol::HostEvent event) {
 }
 
 VirtualDisplayStatus HostController::vdd_status_cached(bool force_refresh) {
-  constexpr auto kTtl = std::chrono::seconds(30);
+  // Cache VDD probe for 5 min; invalidate_vdd_status() refreshes on demand
+  // whenever displays are created, destroyed, or explicitly refreshed.
+  constexpr auto kTtl = std::chrono::seconds(300);
   {
     std::lock_guard lock(vdd_status_mutex_);
     const auto now = std::chrono::steady_clock::now();
@@ -2316,6 +2323,17 @@ std::string HostController::build_diagnostic_locked() const {
       ss << " captureErr=" << ch->capture_error;
     }
     ss << "\n";
+    if (ch->capture != nullptr) {
+      char usb_buf[128]{};
+      std::snprintf(usb_buf, sizeof(usb_buf),
+                    "usbUrbMax=%.1fms usbGapMax=%.1fms usbBlocked=%llu",
+                    static_cast<double>(st.usb_urb_max_us) / 1000.0,
+                    static_cast<double>(st.usb_gap_max_us) / 1000.0,
+                    static_cast<unsigned long long>(st.usb_blocked_count));
+      const std::string cap_jitter = ch->capture->jitter_summary();
+      ss << "  jitter(5s): " << (cap_jitter.empty() ? std::string{} : (cap_jitter + " "))
+         << usb_buf << "\n";
+    }
   }
   ss << "\n--- 最近日志 ---\n";
   std::lock_guard llock(log_mutex_);

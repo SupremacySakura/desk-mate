@@ -752,6 +752,32 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     return encoder_name_ + " poolReuse=" + std::to_string(forced);
   }
 
+  [[nodiscard]] std::string jitter_summary() const override {
+    const double cap_ms =
+        static_cast<double>(cap_gap_max_us_.load(std::memory_order_relaxed)) /
+        1000.0;
+    const double enc_ms =
+        static_cast<double>(enc_gap_max_us_.load(std::memory_order_relaxed)) /
+        1000.0;
+    const auto kf = keyframe_count_.load(std::memory_order_relaxed);
+    const auto max_kb =
+        (max_frame_bytes_.load(std::memory_order_relaxed) + 512U) / 1024U;
+    std::string gop;
+    {
+      std::lock_guard lock(name_mutex_);
+      gop = gop_status_;
+    }
+    char buf[160]{};
+    std::snprintf(buf, sizeof(buf),
+                  "kf=%llu capGapMax=%.1fms encGapMax=%.1fms maxKB=%llu",
+                  static_cast<unsigned long long>(kf), cap_ms, enc_ms,
+                  static_cast<unsigned long long>(max_kb));
+    if (!gop.empty()) {
+      return std::string(buf) + " " + gop;
+    }
+    return std::string(buf);
+  }
+
  private:
   void cleanup_resources() {
     shutdown_encoder_only();
@@ -1120,7 +1146,60 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
       (void)codec_api_->SetValue(&kCodecApiVideoMaxNumRefFrame, &v);
     };
 
+    auto apply_long_gop = [&](int fps_hint) {
+      if (codec_api_ == nullptr) {
+        return;
+      }
+      ULONG target_gop = static_cast<ULONG>(std::max(1, fps_hint) * 600);
+      VARIANT min_v{}, max_v{}, step_v{};
+      VariantInit(&min_v);
+      VariantInit(&max_v);
+      VariantInit(&step_v);
+      auto variant_u32 = [](const VARIANT& var, ULONG fallback) -> ULONG {
+        if (var.vt == VT_UI4) return var.ulVal;
+        if (var.vt == VT_I4 && var.lVal >= 0) return static_cast<ULONG>(var.lVal);
+        return fallback;
+      };
+      if (SUCCEEDED(codec_api_->GetParameterRange(&kCodecApiMPVGOPSize, &min_v,
+                                                  &max_v, &step_v))) {
+        const ULONG lo = variant_u32(min_v, 1U);
+        const ULONG hi = variant_u32(max_v, target_gop);
+        if (hi > 0 && hi >= lo) {
+          target_gop = std::clamp(target_gop, lo, hi);
+        }
+      }
+      VariantClear(&min_v);
+      VariantClear(&max_v);
+      VariantClear(&step_v);
+
+      VARIANT v{};
+      VariantInit(&v);
+      v.vt = VT_UI4;
+      v.ulVal = target_gop;
+      HRESULT gop_hr = codec_api_->SetValue(&kCodecApiMPVGOPSize, &v);
+      if (FAILED(gop_hr)) {
+        // Some NVIDIA MFT builds reject large GOP values; retry with 0
+        // (infinite GOP) or 65535 before giving up.
+        v.ulVal = 0;
+        gop_hr = codec_api_->SetValue(&kCodecApiMPVGOPSize, &v);
+        if (SUCCEEDED(gop_hr)) {
+          target_gop = 0;
+        } else {
+          v.ulVal = 65535;
+          gop_hr = codec_api_->SetValue(&kCodecApiMPVGOPSize, &v);
+          if (SUCCEEDED(gop_hr)) {
+            target_gop = 65535;
+          }
+        }
+      }
+      std::lock_guard nlock(name_mutex_);
+      gop_status_ = SUCCEEDED(gop_hr)
+                        ? ("gop=" + std::to_string(target_gop))
+                        : ("gopErr=" + hex_hr(gop_hr));
+    };
+
     apply_codec_api_pre_type(bitrate);
+    apply_long_gop(static_cast<int>(std::lround(std::max(1.0, options_.refresh_hz))));
 
     double chosen_fps = std::max(1.0, options_.refresh_hz);
     HRESULT out_hr = E_FAIL;
@@ -1148,15 +1227,7 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     encoder_fps_.store(rounded_chosen_fps, std::memory_order_release);
 
     apply_codec_api_pre_type(bitrate);
-    if (codec_api_ != nullptr) {
-      // Match macOS "long GOP with on-demand IDR" while bounding worst-case
-      // recovery to 60 s so periodic IDR spikes never cause 5 s FPS dips.
-      VARIANT v{};
-      VariantInit(&v);
-      v.vt = VT_UI4;
-      v.ulVal = static_cast<ULONG>(rounded_chosen_fps * 60);
-      (void)codec_api_->SetValue(&kCodecApiMPVGOPSize, &v);
-    }
+    apply_long_gop(rounded_chosen_fps);
 
     hr = encoder_->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
     if (FAILED(hr) && hr != E_NOTIMPL) {
@@ -1544,6 +1615,22 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     if (sample == nullptr || !running_.load(std::memory_order_acquire)) {
       return false;
     }
+    const std::uint64_t now_us = current_time_us();
+    if (last_cap_submit_us_ > 0 && now_us >= last_cap_submit_us_) {
+      const std::uint64_t gap_us = now_us - last_cap_submit_us_;
+      if (cap_win_start_us_ == 0 || (now_us - cap_win_start_us_) >= 5'000'000ULL) {
+        cap_gap_max_us_.store(std::max(cap_win_max_us_, gap_us),
+                              std::memory_order_relaxed);
+        cap_win_start_us_ = now_us;
+        cap_win_max_us_ = gap_us;
+      } else if (gap_us > cap_win_max_us_) {
+        cap_win_max_us_ = gap_us;
+        if (gap_us > cap_gap_max_us_.load(std::memory_order_relaxed)) {
+          cap_gap_max_us_.store(gap_us, std::memory_order_relaxed);
+        }
+      }
+    }
+    last_cap_submit_us_ = now_us;
     auto evicted = pending_frames_.replace(PendingFrame{
         std::move(sample), timestamp_us, is_gpu_sample, pool_slot});
     if (evicted.has_value()) {
@@ -3308,6 +3395,41 @@ float4 main_ps(VSOut i) : SV_Target {
       last_emitted_timestamp_us_ = out_timestamp_us;
 
       encoded_frames_.fetch_add(1, std::memory_order_relaxed);
+      if (keyframe) {
+        keyframe_count_.fetch_add(1, std::memory_order_relaxed);
+      }
+      {
+        const std::uint64_t emit_now_us = current_time_us();
+        const std::uint64_t frame_bytes = annex_b.size();
+        const std::uint64_t gap_us =
+            (last_enc_emit_us_ > 0 && emit_now_us >= last_enc_emit_us_)
+                ? (emit_now_us - last_enc_emit_us_)
+                : 0ULL;
+        last_enc_emit_us_ = emit_now_us;
+        if (enc_win_start_us_ == 0 ||
+            (emit_now_us - enc_win_start_us_) >= 5'000'000ULL) {
+          enc_gap_max_us_.store(std::max(enc_win_gap_max_us_, gap_us),
+                                std::memory_order_relaxed);
+          max_frame_bytes_.store(std::max(enc_win_max_bytes_, frame_bytes),
+                                 std::memory_order_relaxed);
+          enc_win_start_us_ = emit_now_us;
+          enc_win_gap_max_us_ = gap_us;
+          enc_win_max_bytes_ = frame_bytes;
+        } else {
+          if (gap_us > enc_win_gap_max_us_) {
+            enc_win_gap_max_us_ = gap_us;
+            if (gap_us > enc_gap_max_us_.load(std::memory_order_relaxed)) {
+              enc_gap_max_us_.store(gap_us, std::memory_order_relaxed);
+            }
+          }
+          if (frame_bytes > enc_win_max_bytes_) {
+            enc_win_max_bytes_ = frame_bytes;
+            if (frame_bytes > max_frame_bytes_.load(std::memory_order_relaxed)) {
+              max_frame_bytes_.store(frame_bytes, std::memory_order_relaxed);
+            }
+          }
+        }
+      }
       produced_vcl = true;
       EncodedAccessUnit unit;
       unit.annex_b = std::move(annex_b);
@@ -3333,7 +3455,18 @@ float4 main_ps(VSOut i) : SV_Target {
   std::atomic<std::uint64_t> encoded_frames_{0};
   std::atomic<std::uint64_t> received_frames_{0};
   std::atomic<std::uint64_t> dropped_frames_{0};
+  std::atomic<std::uint64_t> keyframe_count_{0};
   std::atomic<std::uint64_t> pool_forced_reuse_{0};
+  std::atomic<std::uint64_t> cap_gap_max_us_{0};
+  std::atomic<std::uint64_t> enc_gap_max_us_{0};
+  std::atomic<std::uint64_t> max_frame_bytes_{0};
+  std::uint64_t last_cap_submit_us_{0};
+  std::uint64_t cap_win_start_us_{0};
+  std::uint64_t cap_win_max_us_{0};
+  std::uint64_t last_enc_emit_us_{0};
+  std::uint64_t enc_win_start_us_{0};
+  std::uint64_t enc_win_gap_max_us_{0};
+  std::uint64_t enc_win_max_bytes_{0};
   bool mf_started_{false};
   bool is_async_mft_{false};
   std::atomic<bool> d3d11_encoder_aware_{false};
@@ -3355,6 +3488,7 @@ float4 main_ps(VSOut i) : SV_Target {
   std::uint64_t last_emitted_timestamp_us_{0};
   mutable std::mutex name_mutex_;
   std::string encoder_name_;
+  std::string gop_status_;
   std::string last_encode_error_;
   HMONITOR target_monitor_{nullptr};
   std::wstring target_device_name_w_;

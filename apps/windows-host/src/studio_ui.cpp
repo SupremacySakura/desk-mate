@@ -44,8 +44,8 @@ using Microsoft::WRL::ComPtr;
 constexpr UINT kMsgTrayIcon = WM_APP + 101;
 constexpr UINT_PTR kTimerRefreshId = 1;
 constexpr UINT_PTR kTimerCopyResetId = 2;
+constexpr UINT_PTR kTimerCaretId = 3;
 constexpr int kEditRenameId = 4001;
-constexpr int kEditMirrorId = 4002;
 
 constexpr UINT kCmdTrayShow = 1001;
 constexpr UINT kCmdTrayToggleService = 1002;
@@ -250,6 +250,23 @@ void copy_to_clipboard(HWND owner, const std::string& text) {
     }
   }
   CloseClipboard();
+}
+
+std::wstring read_clipboard_text(HWND owner) {
+  if (!OpenClipboard(owner)) {
+    return {};
+  }
+  std::wstring out;
+  HANDLE hdata = GetClipboardData(CF_UNICODETEXT);
+  if (hdata != nullptr) {
+    const auto* ptr = static_cast<const wchar_t*>(GlobalLock(hdata));
+    if (ptr != nullptr) {
+      out = ptr;
+      GlobalUnlock(hdata);
+    }
+  }
+  CloseClipboard();
+  return out;
 }
 
 void open_shell_target(const wchar_t* target) {
@@ -481,6 +498,18 @@ bool point_in_rect(float x, float y, const D2D1_RECT_F& r) {
   return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
 }
 
+std::optional<D2D1_RECT_F> intersect_rect(const D2D1_RECT_F& a,
+                                          const D2D1_RECT_F& b) {
+  const float left = std::max(a.left, b.left);
+  const float top = std::max(a.top, b.top);
+  const float right = std::min(a.right, b.right);
+  const float bottom = std::min(a.bottom, b.bottom);
+  if (right <= left || bottom <= top) {
+    return std::nullopt;
+  }
+  return D2D1::RectF(left, top, right, bottom);
+}
+
 class StudioRenderer {
  public:
   bool init_factories() {
@@ -557,6 +586,7 @@ struct RenderTarget {
   float mouse_x{-1.0F};
   float mouse_y{-1.0F};
   bool mouse_down{false};
+  std::optional<D2D1_RECT_F> hit_clip{};
 
   void set_color(D2D1_COLOR_F c) const { brush->SetColor(c); }
 
@@ -622,12 +652,24 @@ struct RenderTarget {
   }
 
   void add_hit(const D2D1_RECT_F& r, std::function<void()> fn) const {
-    if (hits != nullptr && fn) {
-      hits->push_back({r, std::move(fn)});
+    if (hits == nullptr || !fn) {
+      return;
     }
+    if (hit_clip.has_value()) {
+      const auto clipped = intersect_rect(r, *hit_clip);
+      if (!clipped.has_value()) {
+        return;
+      }
+      hits->push_back({*clipped, std::move(fn)});
+      return;
+    }
+    hits->push_back({r, std::move(fn)});
   }
 
   bool is_hovered(const D2D1_RECT_F& r) const {
+    if (hit_clip.has_value() && !point_in_rect(mouse_x, mouse_y, *hit_clip)) {
+      return false;
+    }
     return point_in_rect(mouse_x, mouse_y, r);
   }
 
@@ -970,17 +1012,6 @@ class StudioWindowController {
         }
         if (msg.wParam == VK_ESCAPE) {
           cancel_rename();
-          continue;
-        }
-      }
-      if (mirror_edit_ != nullptr && msg.hwnd == mirror_edit_ &&
-          msg.message == WM_KEYDOWN) {
-        if (msg.wParam == VK_RETURN) {
-          commit_mirror_edit();
-          continue;
-        }
-        if (msg.wParam == VK_ESCAPE) {
-          cancel_mirror_edit();
           continue;
         }
       }
@@ -1392,48 +1423,272 @@ class StudioWindowController {
     InvalidateRect(main_hwnd_, nullptr, FALSE);
   }
 
-  void begin_mirror_edit(const std::string& initial) {
-    editing_mirror_ = true;
-    if (mirror_edit_ == nullptr) {
-      mirror_edit_ = CreateWindowExW(
-          WS_EX_CLIENTEDGE, L"EDIT", utf8_to_wide(initial).c_str(),
-          WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 0, 0, 180, 26, main_hwnd_,
-          reinterpret_cast<HMENU>(static_cast<INT_PTR>(kEditMirrorId)),
-          GetModuleHandleW(nullptr), nullptr);
-      HFONT font = CreateFontW(-14, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-                               DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
-                               CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                               DEFAULT_PITCH, L"Consolas");
-      if (font != nullptr) {
-        SendMessageW(mirror_edit_, WM_SETFONT, reinterpret_cast<WPARAM>(font),
-                     TRUE);
-      }
-    } else {
-      SetWindowTextW(mirror_edit_, utf8_to_wide(initial).c_str());
-      ShowWindow(mirror_edit_, SW_SHOW);
+  void reset_topology_interaction() {
+    topo_drag_candidate_id_ = 0;
+    topo_dragging_ = false;
+    topo_preview_.clear();
+    topo_guides_.clear();
+    topo_swap_preview_ = false;
+    topo_canvas_rect_ = D2D1::RectF(0.0F, 0.0F, 0.0F, 0.0F);
+    topo_tile_rects_.clear();
+    main_over_tile_ = false;
+  }
+
+  void reset_mirror_caret_blink() {
+    mirror_caret_visible_ = true;
+    if (main_hwnd_ != nullptr && editing_mirror_) {
+      SetTimer(main_hwnd_, kTimerCaretId, 530, nullptr);
     }
-    SetFocus(mirror_edit_);
-    SendMessageW(mirror_edit_, EM_SETSEL, 0, -1);
-    InvalidateRect(main_hwnd_, nullptr, FALSE);
+  }
+
+  void begin_mirror_edit(const std::string& initial, bool select_all = true) {
+    editing_mirror_ = true;
+    mirror_draft_ = utf8_to_wide(initial);
+    mirror_caret_ = mirror_draft_.size();
+    mirror_sel_anchor_ = select_all ? 0U : mirror_caret_;
+    mirror_scroll_x_ = 0.0F;
+    reset_mirror_caret_blink();
+    if (main_hwnd_ != nullptr) {
+      SetFocus(main_hwnd_);
+      InvalidateRect(main_hwnd_, nullptr, FALSE);
+    }
   }
 
   void commit_mirror_edit() {
-    if (!editing_mirror_ || mirror_edit_ == nullptr) {
+    if (!editing_mirror_) {
       return;
     }
-    wchar_t buf[512]{};
-    GetWindowTextW(mirror_edit_, buf, 512);
-    controller_.set_update_mirror_prefix(wide_to_utf8(buf));
+    controller_.set_update_mirror_prefix(wide_to_utf8(mirror_draft_));
     cancel_mirror_edit();
     refresh_now();
   }
 
   void cancel_mirror_edit() {
-    editing_mirror_ = false;
-    if (mirror_edit_ != nullptr) {
-      ShowWindow(mirror_edit_, SW_HIDE);
+    if (!editing_mirror_) {
+      return;
     }
+    editing_mirror_ = false;
+    mirror_draft_.clear();
+    mirror_caret_ = 0;
+    mirror_sel_anchor_ = 0;
+    mirror_scroll_x_ = 0.0F;
+    mirror_caret_visible_ = false;
+    if (main_hwnd_ != nullptr) {
+      KillTimer(main_hwnd_, kTimerCaretId);
+      InvalidateRect(main_hwnd_, nullptr, FALSE);
+    }
+  }
+
+  bool mirror_has_selection() const { return mirror_caret_ != mirror_sel_anchor_; }
+
+  std::pair<std::size_t, std::size_t> mirror_selection_range() const {
+    return {std::min(mirror_caret_, mirror_sel_anchor_),
+            std::max(mirror_caret_, mirror_sel_anchor_)};
+  }
+
+  void mirror_delete_selection() {
+    if (!mirror_has_selection()) {
+      return;
+    }
+    const auto [s, e] = mirror_selection_range();
+    mirror_draft_.erase(s, e - s);
+    mirror_caret_ = s;
+    mirror_sel_anchor_ = s;
+  }
+
+  void mirror_insert_text(const std::wstring& text) {
+    if (text.empty()) {
+      return;
+    }
+    std::wstring clean;
+    clean.reserve(text.size());
+    for (wchar_t ch : text) {
+      if (ch == L'\r' || ch == L'\n' || ch == L'\t') {
+        continue;
+      }
+      if (ch >= 0x20 && ch != 0x7F) {
+        clean.push_back(ch);
+      }
+    }
+    if (clean.empty()) {
+      return;
+    }
+    mirror_delete_selection();
+    constexpr std::size_t kMaxMirrorLen = 512;
+    if (mirror_draft_.size() >= kMaxMirrorLen) {
+      return;
+    }
+    if (mirror_draft_.size() + clean.size() > kMaxMirrorLen) {
+      clean.resize(kMaxMirrorLen - mirror_draft_.size());
+    }
+    mirror_draft_.insert(mirror_caret_, clean);
+    mirror_caret_ += clean.size();
+    mirror_sel_anchor_ = mirror_caret_;
+  }
+
+  float mirror_measure_prefix_w(std::size_t idx) const {
+    if (idx == 0 || mirror_draft_.empty() || f_mono_10_ == nullptr) {
+      return 0.0F;
+    }
+    const std::size_t clamped = std::min(idx, mirror_draft_.size());
+    ComPtr<IDWriteTextLayout> layout;
+    if (FAILED(res_.dw_factory_->CreateTextLayout(
+            mirror_draft_.c_str(), static_cast<UINT32>(clamped),
+            f_mono_10_.Get(), 10000.0F, 32.0F, layout.GetAddressOf()))) {
+      return 0.0F;
+    }
+    layout->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+    DWRITE_TEXT_METRICS m{};
+    layout->GetMetrics(&m);
+    return m.widthIncludingTrailingWhitespace;
+  }
+
+  std::size_t mirror_hit_test_index(float local_x) const {
+    if (mirror_draft_.empty() || f_mono_10_ == nullptr) {
+      return 0;
+    }
+    ComPtr<IDWriteTextLayout> layout;
+    if (FAILED(res_.dw_factory_->CreateTextLayout(
+            mirror_draft_.c_str(), static_cast<UINT32>(mirror_draft_.size()),
+            f_mono_10_.Get(), 10000.0F, 32.0F, layout.GetAddressOf()))) {
+      return mirror_draft_.size();
+    }
+    layout->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+    BOOL trailing = FALSE;
+    BOOL inside = FALSE;
+    DWRITE_HIT_TEST_METRICS htm{};
+    layout->HitTestPoint(std::max(0.0F, local_x + mirror_scroll_x_), 8.0F,
+                         &trailing, &inside, &htm);
+    std::size_t idx = htm.textPosition + (trailing ? 1U : 0U);
+    return std::min(idx, mirror_draft_.size());
+  }
+
+  bool handle_mirror_keydown(WPARAM wp) {
+    if (!editing_mirror_ || tab_ != UiTab::Settings) {
+      return false;
+    }
+    const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+    const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+    switch (wp) {
+      case VK_RETURN:
+        commit_mirror_edit();
+        return true;
+      case VK_ESCAPE:
+        cancel_mirror_edit();
+        return true;
+      case VK_BACK:
+        if (mirror_has_selection()) {
+          mirror_delete_selection();
+        } else if (mirror_caret_ > 0) {
+          mirror_draft_.erase(mirror_caret_ - 1, 1);
+          --mirror_caret_;
+          mirror_sel_anchor_ = mirror_caret_;
+        }
+        reset_mirror_caret_blink();
+        InvalidateRect(main_hwnd_, nullptr, FALSE);
+        return true;
+      case VK_DELETE:
+        if (mirror_has_selection()) {
+          mirror_delete_selection();
+        } else if (mirror_caret_ < mirror_draft_.size()) {
+          mirror_draft_.erase(mirror_caret_, 1);
+        }
+        reset_mirror_caret_blink();
+        InvalidateRect(main_hwnd_, nullptr, FALSE);
+        return true;
+      case VK_LEFT:
+        if (!shift && mirror_has_selection()) {
+          mirror_caret_ = mirror_selection_range().first;
+          mirror_sel_anchor_ = mirror_caret_;
+        } else if (mirror_caret_ > 0) {
+          --mirror_caret_;
+          if (!shift) mirror_sel_anchor_ = mirror_caret_;
+        }
+        reset_mirror_caret_blink();
+        InvalidateRect(main_hwnd_, nullptr, FALSE);
+        return true;
+      case VK_RIGHT:
+        if (!shift && mirror_has_selection()) {
+          mirror_caret_ = mirror_selection_range().second;
+          mirror_sel_anchor_ = mirror_caret_;
+        } else if (mirror_caret_ < mirror_draft_.size()) {
+          ++mirror_caret_;
+          if (!shift) mirror_sel_anchor_ = mirror_caret_;
+        }
+        reset_mirror_caret_blink();
+        InvalidateRect(main_hwnd_, nullptr, FALSE);
+        return true;
+      case VK_HOME:
+        mirror_caret_ = 0;
+        if (!shift) mirror_sel_anchor_ = mirror_caret_;
+        reset_mirror_caret_blink();
+        InvalidateRect(main_hwnd_, nullptr, FALSE);
+        return true;
+      case VK_END:
+        mirror_caret_ = mirror_draft_.size();
+        if (!shift) mirror_sel_anchor_ = mirror_caret_;
+        reset_mirror_caret_blink();
+        InvalidateRect(main_hwnd_, nullptr, FALSE);
+        return true;
+      case 'A':
+        if (ctrl) {
+          mirror_sel_anchor_ = 0;
+          mirror_caret_ = mirror_draft_.size();
+          reset_mirror_caret_blink();
+          InvalidateRect(main_hwnd_, nullptr, FALSE);
+          return true;
+        }
+        return false;
+      case 'C':
+        if (ctrl) {
+          if (mirror_has_selection()) {
+            const auto [s, e] = mirror_selection_range();
+            copy_to_clipboard(main_hwnd_,
+                              wide_to_utf8(mirror_draft_.substr(s, e - s)));
+          } else if (!mirror_draft_.empty()) {
+            copy_to_clipboard(main_hwnd_, wide_to_utf8(mirror_draft_));
+          }
+          return true;
+        }
+        return false;
+      case 'X':
+        if (ctrl) {
+          if (mirror_has_selection()) {
+            const auto [s, e] = mirror_selection_range();
+            copy_to_clipboard(main_hwnd_,
+                              wide_to_utf8(mirror_draft_.substr(s, e - s)));
+            mirror_delete_selection();
+            reset_mirror_caret_blink();
+            InvalidateRect(main_hwnd_, nullptr, FALSE);
+          }
+          return true;
+        }
+        return false;
+      case 'V':
+        if (ctrl) {
+          mirror_insert_text(read_clipboard_text(main_hwnd_));
+          reset_mirror_caret_blink();
+          InvalidateRect(main_hwnd_, nullptr, FALSE);
+          return true;
+        }
+        return false;
+      default:
+        return false;
+    }
+  }
+
+  bool handle_mirror_char(WPARAM wp) {
+    if (!editing_mirror_ || tab_ != UiTab::Settings) {
+      return false;
+    }
+    const wchar_t ch = static_cast<wchar_t>(wp);
+    if (ch < 0x20 || ch == 0x7F) {
+      return true;
+    }
+    mirror_insert_text(std::wstring(1, ch));
+    reset_mirror_caret_blink();
     InvalidateRect(main_hwnd_, nullptr, FALSE);
+    return true;
   }
 
   void copy_diagnostic() {
@@ -1458,6 +1713,7 @@ class StudioWindowController {
     quitting_ = true;
     KillTimer(main_hwnd_, kTimerRefreshId);
     KillTimer(main_hwnd_, kTimerCopyResetId);
+    KillTimer(main_hwnd_, kTimerCaretId);
     remove_tray_icon();
     if (popover_hwnd_ != nullptr) {
       DestroyWindow(popover_hwnd_);
@@ -1537,7 +1793,14 @@ class StudioWindowController {
     const ThemePalette& p = theme_;
     const D2D1_SIZE_F sz = main_rt_->GetSize();
     main_hits_.clear();
-    RenderTarget t{main_rt_.Get(), main_brush_.Get(), &res_, &p, &main_hits_,
+    topo_canvas_rect_ = D2D1::RectF(0.0F, 0.0F, 0.0F, 0.0F);
+    topo_tile_rects_.clear();
+    mirror_box_valid_ = false;
+    mirror_clear_btn_valid_ = false;
+    mirror_row_rect_ = D2D1::RectF(0.0F, 0.0F, 0.0F, 0.0F);
+    rename_box_valid_ = false;
+    std::vector<HitRegion> chrome_hits;
+    RenderTarget t{main_rt_.Get(), main_brush_.Get(), &res_, &p, &chrome_hits,
                    main_mouse_x_, main_mouse_y_, main_mouse_down_};
 
     main_rt_->BeginDraw();
@@ -1596,6 +1859,7 @@ class StudioWindowController {
         if (next_tab != tab_) {
           cancel_rename();
           cancel_mirror_edit();
+          reset_topology_interaction();
           tab_ = next_tab;
           right_scroll_y_ = 0.0F;
           InvalidateRect(main_hwnd_, nullptr, FALSE);
@@ -1653,8 +1917,9 @@ class StudioWindowController {
         D2D1::RectF(0.0F, body_top, sz.width, body_bottom);
     right_viewport_rect_ = view_clip;
     main_rt_->PushAxisAlignedClip(view_clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    t.hits = &main_hits_;
+    t.hit_clip = view_clip;
 
-    mirror_box_valid_ = false;
     float content_end_y = body_top - right_scroll_y_;
     switch (tab_) {
       case UiTab::Display:
@@ -1691,10 +1956,19 @@ class StudioWindowController {
                    2.5F, p.hairline);
     }
 
+    t.hit_clip.reset();
     main_rt_->PopAxisAlignedClip();
 
+    // Keep top tab bar and bottom bar hits above all scrollable page hits.
+    main_hits_.insert(main_hits_.end(),
+                      std::make_move_iterator(chrome_hits.begin()),
+                      std::make_move_iterator(chrome_hits.end()));
+
     if (rename_edit_ != nullptr && !renaming_device_id_.empty()) {
-      if (tab_ == UiTab::Devices && rename_box_valid_) {
+      const bool rename_in_bounds =
+          rename_box_valid_ && rename_box_rect_.top >= body_top &&
+          rename_box_rect_.bottom <= body_bottom;
+      if (tab_ == UiTab::Devices && rename_in_bounds) {
         const float s = dpi_scale(main_hwnd_);
         MoveWindow(rename_edit_,
                    static_cast<int>(std::lround(rename_box_rect_.left * s)),
@@ -1707,26 +1981,6 @@ class StudioWindowController {
         ShowWindow(rename_edit_, SW_SHOW);
       } else {
         ShowWindow(rename_edit_, SW_HIDE);
-      }
-    }
-
-    if (mirror_edit_ != nullptr && editing_mirror_) {
-      const bool in_bounds =
-          mirror_box_valid_ && mirror_box_rect_.top >= body_top &&
-          mirror_box_rect_.bottom <= body_bottom;
-      if (tab_ == UiTab::Settings && in_bounds) {
-        const float s = dpi_scale(main_hwnd_);
-        MoveWindow(mirror_edit_,
-                   static_cast<int>(std::lround(mirror_box_rect_.left * s)),
-                   static_cast<int>(std::lround(mirror_box_rect_.top * s)),
-                   static_cast<int>(std::lround(
-                       (mirror_box_rect_.right - mirror_box_rect_.left) * s)),
-                   static_cast<int>(std::lround(
-                       (mirror_box_rect_.bottom - mirror_box_rect_.top) * s)),
-                   TRUE);
-        ShowWindow(mirror_edit_, SW_SHOW);
-      } else {
-        ShowWindow(mirror_edit_, SW_HIDE);
       }
     }
 
@@ -1917,7 +2171,8 @@ class StudioWindowController {
     const float canvas_y = y + header_h;
     const D2D1_RECT_F canvas_rect =
         D2D1::RectF(x + 0.5F, canvas_y, x + w - 0.5F, canvas_y + canvas_h);
-    topo_canvas_rect_ = canvas_rect;
+    const auto visible_canvas = intersect_rect(canvas_rect, right_viewport_rect_);
+    topo_canvas_rect_ = visible_canvas.value_or(D2D1::RectF(0.0F, 0.0F, 0.0F, 0.0F));
     t.fill_rect(canvas_rect, p.canvas);
 
     for (float gx = x + 14.0F; gx < x + w - 10.0F; gx += 16.0F) {
@@ -1973,7 +2228,10 @@ class StudioWindowController {
       const float tx = x + static_cast<float>(vp.to_canvas_x(it->x));
       const float ty = canvas_y + static_cast<float>(vp.to_canvas_y(it->y));
       const D2D1_RECT_F tr = D2D1::RectF(tx, ty, tx + tw, ty + th);
-      topo_tile_rects_.push_back({it->id, tr});
+      if (const auto vis_tr = intersect_rect(tr, topo_canvas_rect_);
+          vis_tr.has_value()) {
+        topo_tile_rects_.push_back({it->id, *vis_tr});
+      }
 
       const bool is_dragged =
           (topo_dragging_ && it->id == topo_drag_candidate_id_);
@@ -2130,6 +2388,7 @@ class StudioWindowController {
                   f_ui_11_.Get(), p.ink_secondary);
       draw_secondary_button(t, x + w - 120.0F, y + 15.0F, "前往设备列表",
                             f_ui_11_b_.Get(), [this] {
+                              reset_topology_interaction();
                               tab_ = UiTab::Devices;
                               right_scroll_y_ = 0.0F;
                               InvalidateRect(main_hwnd_, nullptr, FALSE);
@@ -2193,6 +2452,7 @@ class StudioWindowController {
       draw_secondary_button(t, x + w - 244.0F, btn_y, "用物理屏",
                             f_ui_11_.Get(), [this] {
                               controller_.set_auto_virtual_display(false);
+                              reset_topology_interaction();
                               tab_ = UiTab::Settings;
                               right_scroll_y_ = 0.0F;
                               refresh_now();
@@ -2251,6 +2511,7 @@ class StudioWindowController {
         if (u.phase == UpdatePhase::Available) {
           draw_secondary_button(t, x + w - 190.0F, y + 15.0F, "查看详情",
                                 f_ui_11_.Get(), [this] {
+                                  reset_topology_interaction();
                                   tab_ = UiTab::Settings;
                                   right_scroll_y_ = 480.0F;
                                   InvalidateRect(main_hwnd_, nullptr, FALSE);
@@ -2989,7 +3250,7 @@ class StudioWindowController {
         (upd.phase == UpdatePhase::Available && !upd.release_notes.empty());
     const float top_row_h = show_prog ? 74.0F : 60.0F;
     const float notes_h = show_notes ? 42.0F : 0.0F;
-    const float mirror_row_h = editing_mirror_ ? 74.0F : 58.0F;
+    const float mirror_row_h = 78.0F;
     const float legacy_row_h = 58.0F;
     const float upd_top = y;
     const float upd_h = top_row_h + notes_h + 56.0F + mirror_row_h + legacy_row_h;
@@ -3104,45 +3365,140 @@ class StudioWindowController {
         });
     t.line(x, y, x + w, y, p.soft_hairline, 1.0F);
 
+    mirror_row_rect_ = D2D1::RectF(x, y, x + w, y + mirror_row_h);
     t.draw_text("GitHub 加速前缀（可选）",
                 D2D1::RectF(x + 16.0F, y + 9.0F, x + 220.0F, y + 27.0F),
                 f_ui_12_b_.Get(), p.ink);
     t.draw_text("通过 Ed25519 校验完整性，留空即直连",
                 D2D1::RectF(x + 220.0F, y + 10.0F, x + w - 16.0F, y + 27.0F),
                 f_ui_10_.Get(), p.ink_muted, DWRITE_TEXT_ALIGNMENT_TRAILING);
+
+    const float input_right =
+        editing_mirror_
+            ? (x + w - 150.0F)
+            : (!upd.mirror_prefix.empty() ? (x + w - 84.0F) : (x + w - 16.0F));
+    const D2D1_RECT_F input_r =
+        D2D1::RectF(x + 16.0F, y + 34.0F, input_right, y + 66.0F);
+    const auto clipped_input = intersect_rect(input_r, right_viewport_rect_);
+    mirror_box_rect_ = clipped_input.value_or(D2D1::RectF(0.0F, 0.0F, 0.0F, 0.0F));
+    mirror_box_valid_ = clipped_input.has_value();
+
+    const bool input_hovered = t.is_hovered(input_r);
     if (editing_mirror_) {
-      mirror_box_rect_ =
-          D2D1::RectF(x + 16.0F, y + 33.0F, x + w - 150.0F, y + 61.0F);
-      mirror_box_valid_ = true;
-      draw_primary_button(t, x + w - 142.0F, y + 32.0F, "保存",
-                          f_ui_11_.Get(), [this] { commit_mirror_edit(); },
+      const D2D1_RECT_F halo = D2D1::RectF(input_r.left - 2.5F, input_r.top - 2.5F,
+                                           input_r.right + 2.5F, input_r.bottom + 2.5F);
+      t.fill_round(halo, 12.0F, p.accent_soft);
+      t.fill_round(input_r, 10.0F, p.dark ? p.canvas : p.surface);
+      t.stroke_round(input_r, 10.0F, p.accent, 1.5F);
+    } else {
+      t.fill_round(input_r, 10.0F, input_hovered ? p.hover : p.subtle);
+      t.stroke_round(input_r, 10.0F,
+                     input_hovered ? p.accent_border : p.hairline, 1.0F);
+    }
+
+    const bool show_inline_clear = editing_mirror_ && !mirror_draft_.empty();
+    const float text_left = input_r.left + 12.0F;
+    const float text_right =
+        show_inline_clear ? (input_r.right - 30.0F) : (input_r.right - 12.0F);
+    const float inner_w = std::max(10.0F, text_right - text_left);
+    const D2D1_RECT_F text_clip =
+        D2D1::RectF(text_left, input_r.top + 2.0F, text_right, input_r.bottom - 2.0F);
+
+    main_rt_->PushAxisAlignedClip(text_clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    if (editing_mirror_) {
+      const float caret_px = mirror_measure_prefix_w(mirror_caret_);
+      if (caret_px - mirror_scroll_x_ > inner_w - 6.0F) {
+        mirror_scroll_x_ = std::max(0.0F, caret_px - inner_w + 12.0F);
+      } else if (caret_px - mirror_scroll_x_ < 0.0F) {
+        mirror_scroll_x_ = std::max(0.0F, caret_px - 8.0F);
+      }
+      if (mirror_draft_.empty()) {
+        t.draw_text("例如 https://ghfast.top/",
+                    D2D1::RectF(text_left, input_r.top, text_right, input_r.bottom),
+                    f_mono_10_.Get(), p.ink_muted,
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
+      } else {
+        if (mirror_has_selection()) {
+          const auto [sel_s, sel_e] = mirror_selection_range();
+          const float sx1 = text_left + mirror_measure_prefix_w(sel_s) - mirror_scroll_x_;
+          const float sx2 = text_left + mirror_measure_prefix_w(sel_e) - mirror_scroll_x_;
+          t.fill_round(D2D1::RectF(sx1, input_r.top + 6.0F, sx2, input_r.bottom - 6.0F),
+                       3.0F, D2D1::ColorF(p.accent.r, p.accent.g, p.accent.b, 0.22F));
+        }
+        ComPtr<IDWriteTextLayout> layout;
+        if (SUCCEEDED(res_.dw_factory_->CreateTextLayout(
+                mirror_draft_.c_str(), static_cast<UINT32>(mirror_draft_.size()),
+                f_mono_10_.Get(), 10000.0F, input_r.bottom - input_r.top,
+                layout.GetAddressOf()))) {
+          layout->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+          layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+          t.set_color(p.ink);
+          main_rt_->DrawTextLayout(
+              D2D1::Point2F(text_left - mirror_scroll_x_, input_r.top),
+              layout.Get(), main_brush_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        }
+      }
+      if (mirror_caret_visible_) {
+        const float cx = text_left + caret_px - mirror_scroll_x_;
+        t.line(cx, input_r.top + 7.0F, cx, input_r.bottom - 7.0F, p.accent, 1.5F);
+      }
+    } else {
+      const bool has_val = !upd.mirror_prefix.empty();
+      const std::string display_val =
+          has_val ? upd.mirror_prefix : "例如 https://ghfast.top/（留空即直连 GitHub）";
+      t.draw_text(display_val,
+                  D2D1::RectF(text_left, input_r.top, text_right, input_r.bottom),
+                  f_mono_10_.Get(), has_val ? p.ink : p.ink_muted,
+                  DWRITE_TEXT_ALIGNMENT_LEADING,
+                  DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
+    }
+    main_rt_->PopAxisAlignedClip();
+
+    if (show_inline_clear) {
+      const D2D1_RECT_F clr_r = D2D1::RectF(input_r.right - 24.0F, input_r.top + 7.0F,
+                                            input_r.right - 6.0F, input_r.bottom - 7.0F);
+      const auto vis_clr = intersect_rect(clr_r, right_viewport_rect_);
+      mirror_clear_btn_rect_ = vis_clr.value_or(D2D1::RectF(0.0F, 0.0F, 0.0F, 0.0F));
+      mirror_clear_btn_valid_ = vis_clr.has_value();
+      const bool clr_hov = t.is_hovered(clr_r);
+      t.fill_circle((clr_r.left + clr_r.right) * 0.5F,
+                    (clr_r.top + clr_r.bottom) * 0.5F, 8.0F,
+                    clr_hov ? p.hover : p.subtle);
+      t.draw_text("×", clr_r, f_ui_11_b_.Get(),
+                  clr_hov ? p.ink : p.ink_muted,
+                  DWRITE_TEXT_ALIGNMENT_CENTER,
+                  DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+      t.add_hit(clr_r, [this] {
+        mirror_draft_.clear();
+        mirror_caret_ = 0;
+        mirror_sel_anchor_ = 0;
+        mirror_scroll_x_ = 0.0F;
+        reset_mirror_caret_blink();
+        InvalidateRect(main_hwnd_, nullptr, FALSE);
+      });
+    }
+
+    if (editing_mirror_) {
+      draw_primary_button(t, x + w - 142.0F, y + 34.0F, "保存",
+                          f_ui_11_b_.Get(), [this] { commit_mirror_edit(); },
                           58.0F);
-      draw_secondary_button(t, x + w - 76.0F, y + 32.0F, "取消",
+      draw_secondary_button(t, x + w - 76.0F, y + 35.0F, "取消",
                             f_ui_11_.Get(), [this] { cancel_mirror_edit(); },
                             60.0F);
     } else {
-      const std::string mirror_text =
-          upd.mirror_prefix.empty() ? "当前：直连 GitHub（默认）"
-                                    : upd.mirror_prefix;
-      t.draw_text(mirror_text,
-                  D2D1::RectF(x + 16.0F, y + 30.0F, x + w - 150.0F, y + 49.0F),
-                  f_mono_10_.Get(),
-                  upd.mirror_prefix.empty() ? p.ink_muted : p.ink_secondary,
-                  DWRITE_TEXT_ALIGNMENT_LEADING,
-                  DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
+      t.add_hit(input_r, [this, cur = upd.mirror_prefix] {
+        begin_mirror_edit(cur, true);
+      });
       if (!upd.mirror_prefix.empty()) {
         draw_secondary_button(
-            t, x + w - 140.0F, y + 24.0F, "清除", f_ui_11_.Get(),
+            t, x + w - 76.0F, y + 35.0F, "清除", f_ui_11_.Get(),
             [this] {
               controller_.set_update_mirror_prefix("");
               refresh_now();
             },
-            56.0F);
+            60.0F);
       }
-      draw_secondary_button(
-          t, x + w - 78.0F, y + 24.0F, "设置", f_ui_11_.Get(),
-          [this, cur = upd.mirror_prefix] { begin_mirror_edit(cur); },
-          62.0F);
     }
     y += mirror_row_h;
     t.line(x, y, x + w, y, p.soft_hairline, 1.0F);
@@ -3621,13 +3977,31 @@ class StudioWindowController {
           copied_feedback_ = false;
           KillTimer(hwnd, kTimerCopyResetId);
           InvalidateRect(hwnd, nullptr, FALSE);
+        } else if (wp == kTimerCaretId) {
+          if (editing_mirror_ && tab_ == UiTab::Settings) {
+            mirror_caret_visible_ = !mirror_caret_visible_;
+            InvalidateRect(hwnd, nullptr, FALSE);
+          } else {
+            KillTimer(hwnd, kTimerCaretId);
+          }
         }
         return 0;
+      case WM_KEYDOWN:
+        if (handle_mirror_keydown(wp)) {
+          return 0;
+        }
+        return DefWindowProcW(hwnd, msg, wp, lp);
+      case WM_CHAR:
+        if (handle_mirror_char(wp)) {
+          return 0;
+        }
+        return DefWindowProcW(hwnd, msg, wp, lp);
       case WM_MOUSEMOVE: {
         const float s = dpi_scale(hwnd);
         main_mouse_x_ = static_cast<float>(GET_X_LPARAM(lp)) / s;
         main_mouse_y_ = static_cast<float>(GET_Y_LPARAM(lp)) / s;
-        if (main_mouse_down_ && topo_drag_candidate_id_ != 0) {
+        if (main_mouse_down_ && tab_ == UiTab::Display &&
+            topo_drag_candidate_id_ != 0) {
           const float dx = main_mouse_x_ - topo_drag_press_x_;
           const float dy = main_mouse_y_ - topo_drag_press_y_;
           if (!topo_dragging_ && std::hypot(dx, dy) >= 4.0F) {
@@ -3659,8 +4033,11 @@ class StudioWindowController {
             return 0;
           }
         }
+        const bool in_body =
+            point_in_rect(main_mouse_x_, main_mouse_y_, right_viewport_rect_);
         bool over_tile = false;
-        if (point_in_rect(main_mouse_x_, main_mouse_y_, topo_canvas_rect_)) {
+        if (tab_ == UiTab::Display && in_body &&
+            point_in_rect(main_mouse_x_, main_mouse_y_, topo_canvas_rect_)) {
           for (const auto& tr : topo_tile_rects_) {
             if (point_in_rect(main_mouse_x_, main_mouse_y_, tr.second)) {
               over_tile = true;
@@ -3668,20 +4045,36 @@ class StudioWindowController {
             }
           }
         }
+        const bool over_clear_btn =
+            tab_ == UiTab::Settings && editing_mirror_ && mirror_clear_btn_valid_ &&
+            point_in_rect(main_mouse_x_, main_mouse_y_, mirror_clear_btn_rect_);
+        const bool over_input =
+            tab_ == UiTab::Settings && in_body && mirror_box_valid_ &&
+            !over_clear_btn &&
+            point_in_rect(main_mouse_x_, main_mouse_y_, mirror_box_rect_);
         int hover_idx = -1;
-        for (std::size_t i = 0; i < main_hits_.size(); ++i) {
-          if (point_in_rect(main_mouse_x_, main_mouse_y_, main_hits_[i].rect)) {
-            hover_idx = static_cast<int>(i);
+        for (int i = static_cast<int>(main_hits_.size()) - 1; i >= 0; --i) {
+          if (point_in_rect(main_mouse_x_, main_mouse_y_,
+                            main_hits_[static_cast<std::size_t>(i)].rect)) {
+            hover_idx = i;
             break;
           }
         }
         const bool over_hit = (hover_idx >= 0);
-        SetCursor(LoadCursorW(
-            nullptr, over_tile ? IDC_SIZEALL : (over_hit ? IDC_HAND : IDC_ARROW)));
+        LPCWSTR cursor_id = IDC_ARROW;
+        if (over_tile) {
+          cursor_id = IDC_SIZEALL;
+        } else if (over_input) {
+          cursor_id = IDC_IBEAM;
+        } else if (over_hit) {
+          cursor_id = IDC_HAND;
+        }
+        SetCursor(LoadCursorW(nullptr, cursor_id));
         if (main_mouse_down_ || hover_idx != main_hover_index_ ||
-            over_tile != main_over_tile_) {
+            over_tile != main_over_tile_ || over_input != main_over_input_) {
           main_hover_index_ = hover_idx;
           main_over_tile_ = over_tile;
+          main_over_input_ = over_input;
           InvalidateRect(hwnd, nullptr, FALSE);
         }
         return 0;
@@ -3693,7 +4086,31 @@ class StudioWindowController {
         main_mouse_down_ = true;
         topo_drag_candidate_id_ = 0;
         topo_dragging_ = false;
-        if (point_in_rect(main_mouse_x_, main_mouse_y_, topo_canvas_rect_)) {
+        const bool in_body =
+            point_in_rect(main_mouse_x_, main_mouse_y_, right_viewport_rect_);
+        if (editing_mirror_ && tab_ == UiTab::Settings) {
+          const bool on_clear =
+              mirror_clear_btn_valid_ &&
+              point_in_rect(main_mouse_x_, main_mouse_y_, mirror_clear_btn_rect_);
+          if (!on_clear && in_body && mirror_box_valid_ &&
+              point_in_rect(main_mouse_x_, main_mouse_y_, mirror_box_rect_)) {
+            const float local_x = main_mouse_x_ - (mirror_box_rect_.left + 12.0F);
+            mirror_caret_ = mirror_hit_test_index(local_x);
+            if ((GetKeyState(VK_SHIFT) & 0x8000) == 0) {
+              mirror_sel_anchor_ = mirror_caret_;
+            }
+            main_mouse_down_ = false;
+            reset_mirror_caret_blink();
+            SetFocus(hwnd);
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+          }
+          if (!point_in_rect(main_mouse_x_, main_mouse_y_, mirror_row_rect_)) {
+            cancel_mirror_edit();
+          }
+        }
+        if (tab_ == UiTab::Display && in_body &&
+            point_in_rect(main_mouse_x_, main_mouse_y_, topo_canvas_rect_)) {
           for (auto it = topo_tile_rects_.rbegin(); it != topo_tile_rects_.rend();
                ++it) {
             if (point_in_rect(main_mouse_x_, main_mouse_y_, it->second)) {
@@ -3919,7 +4336,6 @@ class StudioWindowController {
   HWND main_hwnd_{nullptr};
   HWND popover_hwnd_{nullptr};
   HWND rename_edit_{nullptr};
-  HWND mirror_edit_{nullptr};
   HICON app_icon_big_{nullptr};
   HICON app_icon_small_{nullptr};
   HICON tray_hicon_{nullptr};
@@ -3934,8 +4350,16 @@ class StudioWindowController {
   D2D1_RECT_F rename_box_rect_{};
   bool rename_box_valid_{false};
   bool editing_mirror_{false};
+  std::wstring mirror_draft_;
+  std::size_t mirror_caret_{0};
+  std::size_t mirror_sel_anchor_{0};
+  bool mirror_caret_visible_{false};
+  float mirror_scroll_x_{0.0F};
   D2D1_RECT_F mirror_box_rect_{};
   bool mirror_box_valid_{false};
+  D2D1_RECT_F mirror_row_rect_{};
+  D2D1_RECT_F mirror_clear_btn_rect_{};
+  bool mirror_clear_btn_valid_{false};
 
   ComPtr<ID2D1HwndRenderTarget> main_rt_;
   ComPtr<ID2D1SolidColorBrush> main_brush_;
@@ -3953,6 +4377,7 @@ class StudioWindowController {
   bool main_mouse_down_{false};
   int main_hover_index_{-1};
   bool main_over_tile_{false};
+  bool main_over_input_{false};
   float pop_mouse_x_{-1.0F}, pop_mouse_y_{-1.0F};
   bool pop_mouse_down_{false};
   int pop_hover_index_{-1};

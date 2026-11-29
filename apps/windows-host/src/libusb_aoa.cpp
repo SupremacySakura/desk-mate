@@ -593,12 +593,14 @@ LibusbBulkTransport::LibusbBulkTransport(libusb_device_handle* handle,
                                          std::uint8_t endpoint_out,
                                          std::string device_id,
                                          int interface_number,
-                                         libusb_context* context)
+                                         libusb_context* context,
+                                         bool owns_context)
     : handle_(handle),
       endpoint_in_(endpoint_in),
       endpoint_out_(endpoint_out),
       interface_number_(interface_number),
       context_(context),
+      owns_context_(owns_context),
       device_id_(std::move(device_id)) {
   for (std::size_t i = 0; i < kInTransferCount; ++i) {
     in_transfers_[i] = libusb_alloc_transfer(0);
@@ -628,6 +630,11 @@ LibusbBulkTransport::~LibusbBulkTransport() {
     }
     libusb_close(handle_);
     handle_ = nullptr;
+  }
+  if (owns_context_ && context_ != nullptr) {
+    libusb_exit(context_);
+    context_ = nullptr;
+    owns_context_ = false;
   }
 }
 
@@ -770,7 +777,42 @@ void LibusbBulkTransport::handle_out_complete(libusb_transfer* transfer) {
     return;
   }
   switch (transfer->status) {
-    case LIBUSB_TRANSFER_COMPLETED:
+    case LIBUSB_TRANSFER_COMPLETED: {
+      const auto now_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                              std::chrono::steady_clock::now().time_since_epoch())
+                              .count();
+      const auto submit_us = slot->submit_us.load(std::memory_order_relaxed);
+      const std::uint64_t urb_us =
+          (submit_us > 0 && now_us >= submit_us)
+              ? static_cast<std::uint64_t>(now_us - submit_us)
+              : 0ULL;
+      const std::uint64_t gap_us =
+          (last_out_complete_us_ > 0 && now_us >= last_out_complete_us_)
+              ? static_cast<std::uint64_t>(now_us - last_out_complete_us_)
+              : 0ULL;
+      last_out_complete_us_ = now_us;
+      if (out_win_start_us_ == 0 || (now_us - out_win_start_us_) >= 5'000'000LL) {
+        usb_urb_max_us_.store(std::max(out_win_urb_max_us_, urb_us),
+                              std::memory_order_relaxed);
+        usb_gap_max_us_.store(std::max(out_win_gap_max_us_, gap_us),
+                              std::memory_order_relaxed);
+        out_win_start_us_ = now_us;
+        out_win_urb_max_us_ = urb_us;
+        out_win_gap_max_us_ = gap_us;
+      } else {
+        if (urb_us > out_win_urb_max_us_) {
+          out_win_urb_max_us_ = urb_us;
+          if (urb_us > usb_urb_max_us_.load(std::memory_order_relaxed)) {
+            usb_urb_max_us_.store(urb_us, std::memory_order_relaxed);
+          }
+        }
+        if (gap_us > out_win_gap_max_us_) {
+          out_win_gap_max_us_ = gap_us;
+          if (gap_us > usb_gap_max_us_.load(std::memory_order_relaxed)) {
+            usb_gap_max_us_.store(gap_us, std::memory_order_relaxed);
+          }
+        }
+      }
       if (transfer->actual_length > 0) {
         tx_bytes_.fetch_add(static_cast<std::uint64_t>(transfer->actual_length),
                             std::memory_order_relaxed);
@@ -790,6 +832,7 @@ void LibusbBulkTransport::handle_out_complete(libusb_transfer* transfer) {
         consecutive_write_errors_.store(0, std::memory_order_relaxed);
       }
       break;
+    }
     case LIBUSB_TRANSFER_TIMED_OUT:
       // write() already reported the full packet as accepted, so core has
       // popped it. A timed-out URB therefore leaves a hole in the framed
@@ -1007,11 +1050,17 @@ deskmate::protocol::IoResult LibusbBulkTransport::write(
     }
   }
   if (slot == nullptr) {
+    usb_blocked_count_.fetch_add(1, std::memory_order_relaxed);
     write_blocked_.store(true, std::memory_order_relaxed);
     return {deskmate::protocol::IoStatus::WouldBlock, 0};
   }
   out_wake_needed_.store(false, std::memory_order_release);
   std::memcpy(slot->buffer.data(), source.data(), chunk);
+  slot->submit_us.store(
+      std::chrono::duration_cast<std::chrono::microseconds>(
+          std::chrono::steady_clock::now().time_since_epoch())
+          .count(),
+      std::memory_order_relaxed);
   libusb_fill_bulk_transfer(
       slot->transfer, handle_, endpoint_out_, slot->buffer.data(),
       static_cast<int>(chunk),
@@ -1345,13 +1394,24 @@ std::unique_ptr<LinkTransport> LibusbAoaDiscovery::open_accessory(
     const ScannedUsbDevice& accessory, std::string& error,
     bool& driver_missing_out) {
   driver_missing_out = false;
-  if (context_ == nullptr) {
-    error = "libusb context is not initialized";
+  // Use a dedicated libusb_context for each streaming transport so discovery
+  // scans (libusb_get_device_list / SetupAPI walks) on context_ never stall
+  // the transport's async Bulk OUT event loop.
+  libusb_context* transport_ctx = nullptr;
+  if (libusb_init(&transport_ctx) != LIBUSB_SUCCESS || transport_ctx == nullptr) {
+    error = "libusb_init for transport failed";
     return nullptr;
   }
+  auto close_transport_ctx = [&transport_ctx]() {
+    if (transport_ctx != nullptr) {
+      libusb_exit(transport_ctx);
+      transport_ctx = nullptr;
+    }
+  };
   libusb_device** devices = nullptr;
-  const ssize_t count = libusb_get_device_list(context_, &devices);
+  const ssize_t count = libusb_get_device_list(transport_ctx, &devices);
   if (count < 0) {
+    close_transport_ctx();
     error = "libusb_get_device_list failed";
     return nullptr;
   }
@@ -1389,6 +1449,7 @@ std::unique_ptr<LinkTransport> LibusbAoaDiscovery::open_accessory(
   }
   if (target == nullptr) {
     libusb_free_device_list(devices, 1);
+    close_transport_ctx();
     error = "AOA accessory disappeared before open";
     return nullptr;
   }
@@ -1408,6 +1469,7 @@ std::unique_ptr<LinkTransport> LibusbAoaDiscovery::open_accessory(
   const int open_rc = libusb_open(target, &handle);
   libusb_free_device_list(devices, 1);
   if (open_rc != LIBUSB_SUCCESS || handle == nullptr) {
+    close_transport_ctx();
     if (open_rc == LIBUSB_ERROR_NOT_SUPPORTED ||
         open_rc == LIBUSB_ERROR_ACCESS || open_rc == LIBUSB_ERROR_NOT_FOUND) {
       if (!in_pnp_grace()) {
@@ -1426,12 +1488,14 @@ std::unique_ptr<LinkTransport> LibusbAoaDiscovery::open_accessory(
   deskmate::platform::EndpointPair pair;
   if (!select_aoa_bulk_endpoints(handle, pair)) {
     libusb_close(handle);
+    close_transport_ctx();
     error = "accessory (" + vid_pid + ") has no paired bulk IN/OUT endpoints";
     return nullptr;
   }
   const int claim = libusb_claim_interface(handle, pair.interface_number);
   if (claim != LIBUSB_SUCCESS) {
     libusb_close(handle);
+    close_transport_ctx();
     if (claim == LIBUSB_ERROR_NOT_SUPPORTED || claim == LIBUSB_ERROR_ACCESS ||
         claim == LIBUSB_ERROR_NOT_FOUND) {
       if (!in_pnp_grace()) {
@@ -1463,7 +1527,8 @@ std::unique_ptr<LinkTransport> LibusbAoaDiscovery::open_accessory(
   return std::make_unique<LibusbBulkTransport>(
       handle, pair.endpoint_in, pair.endpoint_out,
       deskmate::platform::aoa_device_id(accessory.identity),
-      static_cast<int>(pair.interface_number), context_);
+      static_cast<int>(pair.interface_number), transport_ctx,
+      /*owns_context=*/true);
 }
 
 bool LibusbAoaDiscovery::is_accessory_present(std::uint8_t bus,
@@ -1597,12 +1662,14 @@ LibusbBulkTransport::LibusbBulkTransport(libusb_device_handle* handle,
                                          std::uint8_t endpoint_out,
                                          std::string device_id,
                                          int interface_number,
-                                         libusb_context* context)
+                                         libusb_context* context,
+                                         bool owns_context)
     : handle_(handle),
       endpoint_in_(endpoint_in),
       endpoint_out_(endpoint_out),
       interface_number_(interface_number),
       context_(context),
+      owns_context_(owns_context),
       device_id_(std::move(device_id)) {}
 
 LibusbBulkTransport::~LibusbBulkTransport() = default;

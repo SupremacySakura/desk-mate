@@ -72,6 +72,7 @@ class CaptureEncoder {
   [[nodiscard]] virtual std::uint64_t received_frame_count() const { return 0; }
   [[nodiscard]] virtual std::uint64_t dropped_frame_count() const { return 0; }
   [[nodiscard]] virtual std::string status_summary() const { return {}; }
+  [[nodiscard]] virtual std::string jitter_summary() const { return {}; }
 };
 
 [[nodiscard]] std::unique_ptr<CaptureEncoder> make_capture_encoder();

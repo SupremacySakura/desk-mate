@@ -206,6 +206,9 @@ LinkStats SessionLink::stats() const {
     stats.tx_bytes = transport_->tx_bytes();
     stats.bulk_errors = transport_->bulk_errors();
     stats.write_timeouts = transport_->write_timeouts();
+    stats.usb_urb_max_us = transport_->usb_urb_max_us();
+    stats.usb_gap_max_us = transport_->usb_gap_max_us();
+    stats.usb_blocked_count = transport_->usb_blocked_count();
   }
   return stats;
 }
