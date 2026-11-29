@@ -157,10 +157,10 @@ class LibusbBulkTransport final : public LinkTransport {
   std::atomic<std::uint64_t> usb_blocked_count_{0};
   std::atomic<std::uint64_t> usb_urb_max_us_{0};
   std::atomic<std::uint64_t> usb_gap_max_us_{0};
-  std::int64_t out_win_start_us_{0};
-  std::int64_t last_out_complete_us_{0};
-  std::uint64_t out_win_urb_max_us_{0};
-  std::uint64_t out_win_gap_max_us_{0};
+  [[maybe_unused]] std::int64_t out_win_start_us_{0};
+  [[maybe_unused]] std::int64_t last_out_complete_us_{0};
+  [[maybe_unused]] std::uint64_t out_win_urb_max_us_{0};
+  [[maybe_unused]] std::uint64_t out_win_gap_max_us_{0};
   std::atomic<int> consecutive_write_errors_{0};
   std::atomic<int> consecutive_in_errors_{0};
   // Bulk OUT URB timeout. Async writes never block the caller, so this only
