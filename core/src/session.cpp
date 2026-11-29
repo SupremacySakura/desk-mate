@@ -2502,6 +2502,23 @@ struct DeviceSession::Impl final : EndpointCore {
            surface_->can_render(surface_generation_);
   }
 
+  SessionCommandStatus request_idr() {
+    if (is_terminal() || state() != SessionState::Streaming ||
+        !committed_stream_id_.has_value()) {
+      return SessionCommandStatus::InvalidState;
+    }
+    if (!recovery_gate_.begin_recovery()) {
+      return SessionCommandStatus::Duplicate;
+    }
+    pending_unsolicited_recovery_seq_.reset();
+    if (recovery_gate_.recovery_id().has_value()) {
+      const std::uint32_t id = *recovery_gate_.recovery_id();
+      queue_recovery_request(id);
+      requested_recovery_id_ = id;
+    }
+    return SessionCommandStatus::Ok;
+  }
+
   [[nodiscard]] bool recovery_gated() const {
     return recovery_gate_.gated();
   }
@@ -2855,6 +2872,7 @@ std::vector<ReceivedVideoFrame> DeviceSession::take_video_frames() {
 SessionCommandStatus DeviceSession::send_input(const InputEvent& event) {
   return impl_->send_input(event);
 }
+SessionCommandStatus DeviceSession::request_idr() { return impl_->request_idr(); }
 bool DeviceSession::recovery_gated() const { return impl_->recovery_gated(); }
 const std::optional<std::uint32_t>& DeviceSession::recovery_id() const {
   return impl_->recovery_id();

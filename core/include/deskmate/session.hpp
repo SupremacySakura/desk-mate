@@ -531,6 +531,7 @@ class DeviceSession {
   void stop();
   [[nodiscard]] std::vector<ReceivedVideoFrame> take_video_frames();
   [[nodiscard]] SessionCommandStatus send_input(const InputEvent& event);
+  [[nodiscard]] SessionCommandStatus request_idr();
   [[nodiscard]] bool recovery_gated() const;
   [[nodiscard]] const std::optional<std::uint32_t>& recovery_id() const;
   [[nodiscard]] const std::optional<ReceivedVideoFrame>& last_good_frame() const;

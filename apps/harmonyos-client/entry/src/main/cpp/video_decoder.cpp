@@ -52,7 +52,8 @@ const char *ErrorName(OH_AVErrCode code)
     }
 }
 
-constexpr std::size_t kMaxQueuedFrames = 16;
+constexpr std::size_t kMaxQueuedFrames = 48;
+constexpr std::int64_t kMinIdrRequestIntervalNs = 2'000'000'000LL;
 
 std::int64_t NowNs()
 {
@@ -237,6 +238,7 @@ bool VideoDecoder::DestroyCodec()
     const OH_AVErrCode result = OH_VideoDecoder_Destroy(codec_);
     NoteResult("OH_VideoDecoder_Destroy", result);
     codec_ = nullptr;
+    needs_keyframe_request_.store(false, std::memory_order_release);
     surface_set_ = false;
     native_window_ = nullptr;
     last_render_target_ns_ = 0;
@@ -280,6 +282,7 @@ bool VideoDecoder::Open(const DecoderConfig &config, void *native_window)
         stop_control_ = false;
         waiting_for_keyframe_ = false;
         last_render_target_ns_ = 0;
+        last_idr_request_ns_ = 0;
         last_push_ns_ = 0;
         last_out_ns_ = 0;
         win_start_ns_ = 0;
@@ -374,9 +377,15 @@ bool VideoDecoder::Push(std::vector<std::uint8_t> access_unit,
             return true;
         } else if (queued_.size() >= kMaxQueuedFrames) {
             // Never pop from the front of an active GOP: dropping a reference
-            // frame breaks all subsequent P-frames. Drop incoming P-frames
-            // until the next keyframe resyncs cleanly.
+            // frame breaks all subsequent P-frames. Drop incoming P-frames and
+            // request a recovery IDR with a cooldown so long-GOP streams
+            // recover quickly without triggering an IDR storm.
             waiting_for_keyframe_ = true;
+            if (last_idr_request_ns_ == 0 ||
+                push_now_ns - last_idr_request_ns_ >= kMinIdrRequestIntervalNs) {
+                last_idr_request_ns_ = push_now_ns;
+                needs_keyframe_request_.store(true, std::memory_order_release);
+            }
             ++stats_.frames_dropped;
             return true;
         }

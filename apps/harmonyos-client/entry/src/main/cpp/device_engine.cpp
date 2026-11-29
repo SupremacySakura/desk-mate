@@ -345,6 +345,7 @@ void DeviceEngine::SetPreferredRefreshHz(int encoded_hz)
                 normalized);
 }
 
+
 void DeviceEngine::SetDisplayMetrics(int pixel_width, int pixel_height,
                                      int refresh_hz)
 {
@@ -563,7 +564,10 @@ void DeviceEngine::ApplyPendingSurface()
         profile_dirty_ = true;
         surface_dirty_ = false;
     }
-    (void)EnsureDecoder();
+    if (EnsureDecoder() && session_ != nullptr &&
+        session_->state() == SessionState::Streaming) {
+        (void)session_->request_idr();
+    }
     OH_LOG_INFO(LOG_APP, "decoder attached to late surface");
 }
 
@@ -594,6 +598,10 @@ void DeviceEngine::DrainVideo()
             std::lock_guard lock(mutex_);
             ++frames_dropped_;
         }
+    }
+    if (decoder_->consume_keyframe_request() &&
+        session_->state() == SessionState::Streaming) {
+        (void)session_->request_idr();
     }
 }
 

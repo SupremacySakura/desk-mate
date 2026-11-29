@@ -75,6 +75,10 @@ public:
     {
         return open_.load(std::memory_order_acquire) && surface_set_;
     }
+    [[nodiscard]] bool consume_keyframe_request()
+    {
+        return needs_keyframe_request_.exchange(false, std::memory_order_acq_rel);
+    }
 
 private:
     struct PendingFrame {
@@ -116,11 +120,13 @@ private:
 
     OH_AVCodec *codec_ = nullptr;
     std::atomic<bool> open_{false};
+    std::atomic<bool> needs_keyframe_request_{false};
     DecoderConfig config_{};
     void *native_window_ = nullptr;
     bool surface_set_ = false;
     std::uint64_t generation_ = 0;
     std::int64_t last_render_target_ns_ = 0;
+    std::int64_t last_idr_request_ns_ = 0;
     std::int64_t last_push_ns_ = 0;
     std::int64_t last_out_ns_ = 0;
     std::int64_t win_start_ns_ = 0;

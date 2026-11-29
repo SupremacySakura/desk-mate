@@ -711,8 +711,20 @@ int main() {
   const bool multi = test_multi_device_links_and_policy();
   const bool refresh_reconf = test_refresh_rate_reconfigure_and_advertisement();
   const bool android_aoa = test_android_aoa_discovery_and_endpoints();
+  const bool chunk_guard =
+      select_bulk_out_chunk_bytes(0) == 0 &&
+      select_bulk_out_chunk_bytes(512) == 448 &&
+      select_bulk_out_chunk_bytes(1024) == 960 &&
+      select_bulk_out_chunk_bytes(16384) == 16320 &&
+      select_bulk_out_chunk_bytes(12320) == 12320 &&
+      select_bulk_out_chunk_bytes(20000, 16384) == 16320;
+  if (!chunk_guard) {
+    std::fprintf(stderr, "FAIL select_bulk_out_chunk_bytes did not avoid 512B multiples\n");
+  } else {
+    std::puts("PASS select_bulk_out_chunk_bytes avoids 512/1024B multiples");
+  }
   return partial_read && streaming && high_fps && policy && multi &&
-                 refresh_reconf && android_aoa
+                 refresh_reconf && android_aoa && chunk_guard
              ? 0
              : 1;
 }

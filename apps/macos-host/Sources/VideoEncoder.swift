@@ -359,14 +359,23 @@ final class VideoEncoderCore {
                 kCVImageBufferYCbCrMatrix_ITU_R_709_2 as String,
         ]
         // Best-effort low-latency hints supported on Apple Silicon VideoToolbox:
-        // cap 250 ms burst window so individual frames stay smooth in size and
-        // never exceed 64 USB fragments, and prevent internal frame buffering.
+        // - Cap 250 ms burst window so individual frames stay smooth in size and
+        //   never exceed 64 USB fragments, and prevent internal frame buffering.
+        // - Explicitly set a long GOP (600 s) instead of omitting
+        //   MaxKeyFrameInterval, because Apple Silicon VideoToolbox in RealTime
+        //   mode otherwise falls back to an internal ~1 s keyframe interval that
+        //   triggers periodic USB bursts. Recovery still forces an IDR on demand.
         let burstWindowSec = 0.25
         let burstBytes = max(400_000, Int(Double(bitRate) / 8.0 * 1.30 * burstWindowSec))
+        let maxKeyFrameIntervalFrames = max(600, Int((frameRate * 600.0).rounded()))
         let optionalProperties: [(CFString, AnyObject)] = [
             (kVTCompressionPropertyKey_DataRateLimits,
              [NSNumber(value: burstBytes), NSNumber(value: burstWindowSec)] as CFArray),
             (kVTCompressionPropertyKey_MaxFrameDelayCount, NSNumber(value: 0)),
+            (kVTCompressionPropertyKey_MaxKeyFrameInterval,
+             NSNumber(value: maxKeyFrameIntervalFrames)),
+            (kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration,
+             NSNumber(value: 600.0)),
         ]
         let encoderSpecification: [String: Any] = [
             kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder as String: true,

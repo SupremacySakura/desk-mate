@@ -38,12 +38,33 @@ constexpr std::uint16_t kAccessoryProductIdMin = 0x2D00;
 constexpr std::uint16_t kAccessoryProductIdMax = 0x2D05;
 constexpr unsigned kControlTimeoutMs = 3000;
 constexpr unsigned kReadTimeoutMs = 1;
-constexpr unsigned kReadThreadTimeoutMs = 25;
 constexpr unsigned kWriteTimeoutMs = 20;
+constexpr unsigned kAsyncWriteTimeoutMs = 2000;
 constexpr std::size_t kMaxRxBufferBytes = 256U * 1024U;
 constexpr std::size_t kHostSchedulerMaxVideoUrbs = 8;
 constexpr std::size_t kHostSchedulerMaxPendingVideoBytes = 2U * 1024U * 1024U;
 constexpr std::uint64_t kHostSchedulerMaxUnsentFrameAgeNs = 100'000'000ULL;
+
+// Selects the byte count for the next Bulk OUT transfer.
+// HarmonyOS/Android f_accessory read() is 16 KiB message-oriented: a transfer
+// whose length is an exact multiple of USB wMaxPacketSize (512B High-Speed /
+// 1024B SuperSpeed) has no terminating short packet, so the device UDC can
+// coalesce the next 12 KiB video fragment into the same 16 KiB read and
+// overflow/STALL the pipe. Splitting off 64 bytes ensures both chunks end in a
+// short packet (< 512B).
+[[nodiscard]] constexpr std::size_t select_bulk_out_chunk_bytes(
+    std::size_t remaining_bytes,
+    std::size_t max_transfer_bytes = 16384U) noexcept {
+  if (remaining_bytes == 0 || max_transfer_bytes == 0) {
+    return 0;
+  }
+  std::size_t chunk = remaining_bytes < max_transfer_bytes ? remaining_bytes
+                                                           : max_transfer_bytes;
+  if (chunk >= 512U && (chunk % 512U) == 0U) {
+    chunk -= 64U;
+  }
+  return chunk;
+}
 /* 12 KiB payload + 32 B header stays under the device's 16 KiB accessory read
    buffer; larger packets are truncated by the driver. 64 fragments per frame
    (the protocol maximum) still covers a 768 KiB keyframe. */
@@ -188,8 +209,10 @@ class UsbByteIo final : public deskmate::protocol::ByteIo {
             std::atomic<std::uint64_t> *bulk_errors,
             std::atomic<std::uint64_t> *write_timeouts,
             std::atomic<std::uint64_t> *write_timeout_bytes,
-            std::function<void()> on_rx_ready = nullptr)
+            std::function<void()> on_rx_ready = nullptr,
+            libusb_context *context = nullptr)
       : handle_(handle),
+        context_(context),
         endpoint_in_(endpoint_in),
         endpoint_out_(endpoint_out),
         rx_bytes_(rx_bytes),
@@ -199,11 +222,27 @@ class UsbByteIo final : public deskmate::protocol::ByteIo {
         write_timeout_bytes_(write_timeout_bytes),
         on_rx_ready_(std::move(on_rx_ready)) {
     if (handle_ != nullptr) {
-      rx_thread_ = std::thread([this] { rx_loop(); });
+      for (std::size_t i = 0; i < kInTransferCount; ++i) {
+        in_transfers_[i] = libusb_alloc_transfer(0);
+      }
+      for (auto &slot : out_slots_) {
+        slot.transfer = libusb_alloc_transfer(0);
+        slot.buffer.resize(kMaxOutTransferBytes);
+      }
+      events_thread_ = std::thread([this] { event_loop(); });
+      for (std::size_t i = 0; i < kInTransferCount; ++i) {
+        submit_in_transfer(i);
+      }
     }
   }
 
-  ~UsbByteIo() override { stop_rx(); }
+  ~UsbByteIo() override {
+    cancel();
+    if (events_thread_.joinable()) {
+      events_thread_.join();
+    }
+    free_transfers();
+  }
 
   deskmate::protocol::IoResult read(
       std::span<std::uint8_t> destination) override {
@@ -216,10 +255,10 @@ class UsbByteIo final : public deskmate::protocol::ByteIo {
                          rx_buffer_.begin() + static_cast<std::ptrdiff_t>(take));
         return {deskmate::protocol::IoStatus::Ok, take};
       }
-      if (rx_closed_) {
+      if (closed_.load(std::memory_order_acquire)) {
         return {deskmate::protocol::IoStatus::Closed, 0};
       }
-      if (rx_error_) {
+      if (failed_.load(std::memory_order_acquire)) {
         return {deskmate::protocol::IoStatus::Error, 0};
       }
       return {deskmate::protocol::IoStatus::WouldBlock, 0};
@@ -246,6 +285,59 @@ class UsbByteIo final : public deskmate::protocol::ByteIo {
 
   deskmate::protocol::IoResult write(
       std::span<const std::uint8_t> source) override {
+    if (handle_ != nullptr) {
+      if (closed_.load(std::memory_order_acquire)) {
+        return {deskmate::protocol::IoStatus::Closed, 0};
+      }
+      if (failed_.load(std::memory_order_acquire)) {
+        return {deskmate::protocol::IoStatus::Error, 0};
+      }
+      if (source.empty()) {
+        return {deskmate::protocol::IoStatus::Ok, 0};
+      }
+      const std::size_t chunk =
+          select_bulk_out_chunk_bytes(source.size(), kMaxOutTransferBytes);
+      out_wake_needed_.store(true, std::memory_order_release);
+      OutSlot *slot = nullptr;
+      for (auto &candidate : out_slots_) {
+        if (candidate.transfer == nullptr) {
+          continue;
+        }
+        bool expected = false;
+        if (candidate.busy.compare_exchange_strong(
+                expected, true, std::memory_order_acq_rel)) {
+          slot = &candidate;
+          break;
+        }
+      }
+      if (slot == nullptr) {
+        write_blocked_.store(true, std::memory_order_relaxed);
+        return {deskmate::protocol::IoStatus::WouldBlock, 0};
+      }
+      out_wake_needed_.store(false, std::memory_order_release);
+      std::memcpy(slot->buffer.data(), source.data(), chunk);
+      libusb_fill_bulk_transfer(
+          slot->transfer, handle_, endpoint_out_, slot->buffer.data(),
+          static_cast<int>(chunk), &UsbByteIo::on_out_complete, this,
+          kAsyncWriteTimeoutMs);
+      active_transfers_.fetch_add(1, std::memory_order_acq_rel);
+      const int rc = libusb_submit_transfer(slot->transfer);
+      if (rc != LIBUSB_SUCCESS) {
+        active_transfers_.fetch_sub(1, std::memory_order_acq_rel);
+        slot->busy.store(false, std::memory_order_release);
+        out_wake_needed_.store(true, std::memory_order_release);
+        bulk_errors_->fetch_add(1, std::memory_order_relaxed);
+        write_blocked_.store(true, std::memory_order_relaxed);
+        if (rc == LIBUSB_ERROR_NO_DEVICE) {
+          closed_.store(true, std::memory_order_release);
+          notify_wake();
+          return {deskmate::protocol::IoStatus::Closed, 0};
+        }
+        return {deskmate::protocol::IoStatus::WouldBlock, 0};
+      }
+      return {deskmate::protocol::IoStatus::Ok, chunk};
+    }
+
     int transferred = 0;
     const int rc = libusb_bulk_transfer(
         handle_, endpoint_out_,
@@ -280,76 +372,255 @@ class UsbByteIo final : public deskmate::protocol::ByteIo {
   }
 
   void cancel() override {
+    if (stop_.exchange(true, std::memory_order_acq_rel)) {
+      notify_wake();
+      return;
+    }
+    for (auto *transfer : in_transfers_) {
+      if (transfer != nullptr) {
+        (void)libusb_cancel_transfer(transfer);
+      }
+    }
+    for (auto &slot : out_slots_) {
+      if (slot.transfer != nullptr) {
+        (void)libusb_cancel_transfer(slot.transfer);
+      }
+    }
+    notify_wake();
+  }
+
+ private:
+  struct OutSlot {
+    libusb_transfer *transfer{nullptr};
+    std::vector<unsigned char> buffer;
+    std::atomic<bool> busy{false};
+  };
+
+  static constexpr std::size_t kInTransferCount = 4;
+  static constexpr std::size_t kInTransferBytes = 16384;
+  static constexpr std::size_t kOutSlotCount = 8;
+  static constexpr std::size_t kMaxOutTransferBytes = 16384;
+
+  static void LIBUSB_CALL on_in_complete(libusb_transfer *transfer) {
+    if (transfer == nullptr || transfer->user_data == nullptr) {
+      return;
+    }
+    static_cast<UsbByteIo *>(transfer->user_data)->handle_in_complete(transfer);
+  }
+
+  static void LIBUSB_CALL on_out_complete(libusb_transfer *transfer) {
+    if (transfer == nullptr || transfer->user_data == nullptr) {
+      return;
+    }
+    static_cast<UsbByteIo *>(transfer->user_data)
+        ->handle_out_complete(transfer);
+  }
+
+  void notify_wake() {
     if (on_rx_ready_) {
       on_rx_ready_();
     }
   }
 
- private:
-  void stop_rx() {
-    rx_stop_.store(true, std::memory_order_release);
-    if (rx_thread_.joinable()) {
-      rx_thread_.join();
+  void submit_in_transfer(std::size_t index) {
+    libusb_transfer *transfer = in_transfers_[index];
+    if (transfer == nullptr || handle_ == nullptr ||
+        stop_.load(std::memory_order_acquire)) {
+      return;
+    }
+    libusb_fill_bulk_transfer(
+        transfer, handle_, endpoint_in_, in_buffers_[index].data(),
+        static_cast<int>(kInTransferBytes), &UsbByteIo::on_in_complete, this,
+        0U);
+    active_transfers_.fetch_add(1, std::memory_order_acq_rel);
+    const int rc = libusb_submit_transfer(transfer);
+    if (rc != LIBUSB_SUCCESS && rc != LIBUSB_ERROR_BUSY) {
+      active_transfers_.fetch_sub(1, std::memory_order_acq_rel);
+      if (rc == LIBUSB_ERROR_NO_DEVICE) {
+        closed_.store(true, std::memory_order_release);
+      } else {
+        bulk_errors_->fetch_add(1, std::memory_order_relaxed);
+        failed_.store(true, std::memory_order_release);
+      }
+      notify_wake();
     }
   }
 
-  void rx_loop() {
+  void handle_in_complete(libusb_transfer *transfer) {
+    struct ActiveGuard {
+      std::atomic<int> &counter;
+      ~ActiveGuard() { counter.fetch_sub(1, std::memory_order_acq_rel); }
+    } guard{active_transfers_};
+    const auto found =
+        std::find(in_transfers_.begin(), in_transfers_.end(), transfer);
+    if (found == in_transfers_.end()) {
+      return;
+    }
+    const std::size_t index =
+        static_cast<std::size_t>(found - in_transfers_.begin());
+    if (stop_.load(std::memory_order_acquire)) {
+      return;
+    }
+    if (transfer->status == LIBUSB_TRANSFER_COMPLETED) {
+      consecutive_in_errors_.store(0, std::memory_order_relaxed);
+      const int transferred = transfer->actual_length;
+      if (transferred > 0) {
+        rx_bytes_->fetch_add(static_cast<std::uint64_t>(transferred),
+                             std::memory_order_relaxed);
+        {
+          std::lock_guard lock(rx_mutex_);
+          const std::size_t count = static_cast<std::size_t>(transferred);
+          if (rx_buffer_.size() + count > kMaxRxBufferBytes) {
+            const std::size_t drop =
+                std::min(rx_buffer_.size(),
+                         rx_buffer_.size() + count - kMaxRxBufferBytes);
+            rx_buffer_.erase(rx_buffer_.begin(),
+                             rx_buffer_.begin() +
+                                 static_cast<std::ptrdiff_t>(drop));
+          }
+          rx_buffer_.insert(rx_buffer_.end(), transfer->buffer,
+                            transfer->buffer + transferred);
+        }
+        notify_wake();
+      }
+      submit_in_transfer(index);
+      return;
+    }
+    if (transfer->status == LIBUSB_TRANSFER_NO_DEVICE) {
+      closed_.store(true, std::memory_order_release);
+      notify_wake();
+      return;
+    }
+    if (transfer->status == LIBUSB_TRANSFER_CANCELLED) {
+      if (!stop_.load(std::memory_order_acquire)) {
+        submit_in_transfer(index);
+      }
+      return;
+    }
+    bulk_errors_->fetch_add(1, std::memory_order_relaxed);
+    const bool transient =
+        transfer->status == LIBUSB_TRANSFER_ERROR &&
+        consecutive_in_errors_.fetch_add(1, std::memory_order_relaxed) + 1 < 3;
+    if (transient && !stop_.load(std::memory_order_acquire)) {
+      submit_in_transfer(index);
+      return;
+    }
+    failed_.store(true, std::memory_order_release);
+    notify_wake();
+  }
+
+  void handle_out_complete(libusb_transfer *transfer) {
+    struct ActiveGuard {
+      std::atomic<int> &counter;
+      ~ActiveGuard() { counter.fetch_sub(1, std::memory_order_acq_rel); }
+    } guard{active_transfers_};
+    OutSlot *slot = nullptr;
+    for (auto &candidate : out_slots_) {
+      if (candidate.transfer == transfer) {
+        slot = &candidate;
+        break;
+      }
+    }
+    if (slot == nullptr) {
+      return;
+    }
+    switch (transfer->status) {
+      case LIBUSB_TRANSFER_COMPLETED:
+        if (transfer->actual_length > 0) {
+          tx_bytes_->fetch_add(
+              static_cast<std::uint64_t>(transfer->actual_length),
+              std::memory_order_relaxed);
+        }
+        if (transfer->actual_length < transfer->length) {
+          bulk_errors_->fetch_add(1, std::memory_order_relaxed);
+          write_blocked_.store(true, std::memory_order_relaxed);
+          failed_.store(true, std::memory_order_release);
+          notify_wake();
+        }
+        break;
+      case LIBUSB_TRANSFER_TIMED_OUT:
+        if (write_timeouts_ != nullptr) {
+          write_timeouts_->fetch_add(1, std::memory_order_relaxed);
+        }
+        if (transfer->actual_length > 0 && write_timeout_bytes_ != nullptr) {
+          write_timeout_bytes_->fetch_add(
+              static_cast<std::uint64_t>(transfer->actual_length),
+              std::memory_order_relaxed);
+        }
+        write_blocked_.store(true, std::memory_order_relaxed);
+        failed_.store(true, std::memory_order_release);
+        notify_wake();
+        break;
+      case LIBUSB_TRANSFER_NO_DEVICE:
+        closed_.store(true, std::memory_order_release);
+        notify_wake();
+        break;
+      case LIBUSB_TRANSFER_CANCELLED:
+        break;
+      default:
+        bulk_errors_->fetch_add(1, std::memory_order_relaxed);
+        write_blocked_.store(true, std::memory_order_relaxed);
+        failed_.store(true, std::memory_order_release);
+        notify_wake();
+        break;
+    }
+    slot->busy.store(false, std::memory_order_release);
+    if (out_wake_needed_.exchange(false, std::memory_order_acq_rel)) {
+      notify_wake();
+    }
+  }
+
+  void event_loop() {
 #ifdef __APPLE__
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
 #endif
-    std::array<std::uint8_t, 4096> chunk{};
-    while (!rx_stop_.load(std::memory_order_acquire)) {
-      int transferred = 0;
-      const int rc = libusb_bulk_transfer(
-          handle_, endpoint_in_, chunk.data(), static_cast<int>(chunk.size()),
-          &transferred, kReadThreadTimeoutMs);
-      if (rc == LIBUSB_SUCCESS || rc == LIBUSB_ERROR_TIMEOUT) {
-        if (transferred > 0) {
-          rx_bytes_->fetch_add(static_cast<std::uint64_t>(transferred));
-          {
-            std::lock_guard lock(rx_mutex_);
-            const std::size_t count = static_cast<std::size_t>(transferred);
-            if (rx_buffer_.size() + count > kMaxRxBufferBytes) {
-              const std::size_t drop =
-                  std::min(rx_buffer_.size(),
-                           rx_buffer_.size() + count - kMaxRxBufferBytes);
-              rx_buffer_.erase(rx_buffer_.begin(),
-                               rx_buffer_.begin() + static_cast<std::ptrdiff_t>(drop));
-            }
-            rx_buffer_.insert(rx_buffer_.end(), chunk.begin(),
-                              chunk.begin() + static_cast<std::ptrdiff_t>(count));
-          }
-          if (on_rx_ready_) {
-            on_rx_ready_();
-          }
+    auto drain_deadline = std::chrono::steady_clock::time_point{};
+    while (true) {
+      const bool stopping = stop_.load(std::memory_order_acquire);
+      if (stopping) {
+        if (active_transfers_.load(std::memory_order_acquire) <= 0) {
+          return;
         }
-        continue;
-      }
-      if (rc == LIBUSB_ERROR_NO_DEVICE) {
-        {
-          std::lock_guard lock(rx_mutex_);
-          rx_closed_ = true;
-        }
-        if (on_rx_ready_) {
-          on_rx_ready_();
-        }
-        return;
-      }
-      if (!rx_stop_.load(std::memory_order_acquire)) {
-        bulk_errors_->fetch_add(1);
-        {
-          std::lock_guard lock(rx_mutex_);
-          rx_error_ = true;
-        }
-        if (on_rx_ready_) {
-          on_rx_ready_();
+        if (drain_deadline.time_since_epoch().count() == 0) {
+          drain_deadline =
+              std::chrono::steady_clock::now() + std::chrono::seconds(1);
+        } else if (std::chrono::steady_clock::now() > drain_deadline) {
+          return;
         }
       }
-      return;
+      timeval tv{};
+      tv.tv_sec = 0;
+      tv.tv_usec = 25'000;
+      const int rc =
+          libusb_handle_events_timeout_completed(context_, &tv, nullptr);
+      if (rc != LIBUSB_SUCCESS && rc != LIBUSB_ERROR_INTERRUPTED &&
+          rc != LIBUSB_ERROR_TIMEOUT) {
+        if (rc == LIBUSB_ERROR_NO_DEVICE || rc == LIBUSB_ERROR_IO) {
+          closed_.store(true, std::memory_order_release);
+          notify_wake();
+          std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+      }
+    }
+  }
+
+  void free_transfers() {
+    for (auto *&transfer : in_transfers_) {
+      if (transfer != nullptr) {
+        libusb_free_transfer(transfer);
+        transfer = nullptr;
+      }
+    }
+    for (auto &slot : out_slots_) {
+      if (slot.transfer != nullptr) {
+        libusb_free_transfer(slot.transfer);
+        slot.transfer = nullptr;
+      }
     }
   }
 
   libusb_device_handle *handle_;
+  libusb_context *context_;
   std::uint8_t endpoint_in_;
   std::uint8_t endpoint_out_;
   std::atomic<std::uint64_t> *rx_bytes_;
@@ -359,12 +630,19 @@ class UsbByteIo final : public deskmate::protocol::ByteIo {
   std::atomic<std::uint64_t> *write_timeout_bytes_;
   std::function<void()> on_rx_ready_;
   std::atomic<bool> write_blocked_{false};
-  std::atomic<bool> rx_stop_{false};
-  std::thread rx_thread_;
+  std::atomic<bool> out_wake_needed_{false};
+  std::atomic<bool> stop_{false};
+  std::atomic<bool> closed_{false};
+  std::atomic<bool> failed_{false};
+  std::atomic<int> active_transfers_{0};
+  std::atomic<int> consecutive_in_errors_{0};
+  std::thread events_thread_;
   std::mutex rx_mutex_;
   std::deque<std::uint8_t> rx_buffer_;
-  bool rx_closed_{false};
-  bool rx_error_{false};
+  std::array<libusb_transfer *, kInTransferCount> in_transfers_{};
+  std::array<std::array<unsigned char, kInTransferBytes>, kInTransferCount>
+      in_buffers_{};
+  std::array<OutSlot, kOutSlotCount> out_slots_{};
 };
 
 struct BulkEndpoints {
@@ -1761,7 +2039,8 @@ void attach_accessory_link(DMBridge *bridge, libusb_device *device,
           }
           locked->wake_cv.notify_one();
         }
-      });
+      },
+      bridge->context);
 
   {
     std::ostringstream line;
