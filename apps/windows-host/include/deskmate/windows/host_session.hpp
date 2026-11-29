@@ -58,6 +58,7 @@ class SessionLink final : public LinkSession {
 
   [[nodiscard]] bool has_pending_output() const override;
   [[nodiscard]] bool video_congested() const override;
+  [[nodiscard]] std::size_t pending_video_bytes() const override;
   [[nodiscard]] bool is_terminal() const override;
   [[nodiscard]] std::string failure_reason() const override;
   [[nodiscard]] std::string transport_last_error() const override;
@@ -107,6 +108,7 @@ class SessionLink final : public LinkSession {
   std::deque<PendingVideo> video_queue_;
   std::atomic<std::size_t> queued_video_frames_{0};
   std::atomic<bool> scheduler_congested_{false};
+  std::atomic<std::size_t> pending_video_bytes_{0};
   std::atomic<std::uint64_t> submitted_{0};
   std::atomic<std::uint64_t> sent_{0};
   std::atomic<std::uint64_t> dropped_{0};

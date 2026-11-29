@@ -73,6 +73,7 @@ void SessionLink::start_new_session(std::uint32_t video_stream_id,
   input_intent_.store(false, std::memory_order_release);
   queued_video_frames_.store(0, std::memory_order_release);
   scheduler_congested_.store(false, std::memory_order_release);
+  pending_video_bytes_.store(0, std::memory_order_release);
   requested_idr_.store(0, std::memory_order_release);
   last_idr_request_ns_.store(0, std::memory_order_release);
   drop_until_keyframe_.store(false, std::memory_order_release);
@@ -230,6 +231,10 @@ bool SessionLink::video_congested() const {
          scheduler_congested_.load(std::memory_order_relaxed);
 }
 
+std::size_t SessionLink::pending_video_bytes() const {
+  return pending_video_bytes_.load(std::memory_order_relaxed);
+}
+
 bool SessionLink::is_terminal() const {
   std::lock_guard lock(session_mutex_);
   return session_ == nullptr || session_->is_terminal();
@@ -287,6 +292,7 @@ void SessionLink::restart_session() {
     queued_video_frames_.store(0, std::memory_order_release);
   }
   scheduler_congested_.store(false, std::memory_order_release);
+  pending_video_bytes_.store(0, std::memory_order_release);
   if (transport_ == nullptr || !transport_->alive()) {
     return;
   }
@@ -453,7 +459,9 @@ void SessionLink::pump() {
     }
   }
   session_->pump();
-  scheduler_congested_.store(session_->pending_video_bytes() >= 384U * 1024U,
+  const std::size_t pending_bytes = session_->pending_video_bytes();
+  pending_video_bytes_.store(pending_bytes, std::memory_order_relaxed);
+  scheduler_congested_.store(pending_bytes >= 384U * 1024U,
                              std::memory_order_relaxed);
 }
 
@@ -464,6 +472,7 @@ void SessionLink::stop() {
     queued_video_frames_.store(0, std::memory_order_release);
   }
   scheduler_congested_.store(false, std::memory_order_release);
+  pending_video_bytes_.store(0, std::memory_order_release);
   std::lock_guard lock(session_mutex_);
   if (session_ != nullptr) {
     session_->stop();

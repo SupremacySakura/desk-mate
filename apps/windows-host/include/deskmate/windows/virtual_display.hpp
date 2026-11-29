@@ -44,10 +44,10 @@ struct DisplayModeCandidate {
     const std::vector<DisplayModeCandidate>& modes, int target_w, int target_h,
     int target_hz);
 
-// Writes a custom Parsec VDD mode slot directly to HKLM\SOFTWARE\Parsec\vdd\0.
-// Used both in-process (when elevated) and by `--register-parsec-mode`.
+// Writes a custom Parsec VDD mode slot directly to HKLM\SOFTWARE\Parsec\vdd\<slot>
+// (slots 0..4). Used both in-process (when elevated) and by `--register-parsec-mode`.
 bool write_parsec_custom_mode_direct(int width, int height, int refresh_hz,
-                                     std::string& error);
+                                     std::string& error, int slot = 0);
 
 // Manages programmatic virtual extended monitors on Windows using installed IddCx
 // user-mode bridges (Parsec Virtual Display Driver via IOCTLs and MttVDD /
@@ -88,6 +88,7 @@ class VirtualDisplayManager {
   struct ManagedDisplay {
     VirtualDisplayBackend backend{VirtualDisplayBackend::None};
     int parsec_index{-1};
+    int parsec_mode_slot{-1};
     std::uintptr_t monitor_handle{0};
   };
 

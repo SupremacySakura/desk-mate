@@ -618,6 +618,18 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     received_frames_.store(0, std::memory_order_relaxed);
     dropped_frames_.store(0, std::memory_order_relaxed);
     pool_forced_reuse_.store(0, std::memory_order_relaxed);
+    usb_cong_skips_.store(0, std::memory_order_relaxed);
+    mft_cong_skips_.store(0, std::memory_order_relaxed);
+    dupl_lost_count_.store(0, std::memory_order_relaxed);
+    cache_fail_count_.store(0, std::memory_order_relaxed);
+    dupl_null_.store(false, std::memory_order_relaxed);
+    gdi_active_.store(false, std::memory_order_relaxed);
+    wait_max_us_.store(0, std::memory_order_relaxed);
+    loop_max_us_.store(0, std::memory_order_relaxed);
+    wait_win_start_us_ = 0;
+    wait_win_max_us_ = 0;
+    loop_win_start_us_ = 0;
+    loop_win_max_us_ = 0;
     submitted_frames_ = 0;
     first_submit_time_ = {};
     consecutive_process_input_errors_ = 0;
@@ -759,19 +771,39 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     const double enc_ms =
         static_cast<double>(enc_gap_max_us_.load(std::memory_order_relaxed)) /
         1000.0;
+    const double wait_ms =
+        static_cast<double>(wait_max_us_.load(std::memory_order_relaxed)) /
+        1000.0;
+    const double loop_ms =
+        static_cast<double>(loop_max_us_.load(std::memory_order_relaxed)) /
+        1000.0;
     const auto kf = keyframe_count_.load(std::memory_order_relaxed);
     const auto max_kb =
         (max_frame_bytes_.load(std::memory_order_relaxed) + 512U) / 1024U;
+    const auto usb_cong = usb_cong_skips_.load(std::memory_order_relaxed);
+    const auto mft_cong = mft_cong_skips_.load(std::memory_order_relaxed);
+    const auto dupl_lost = dupl_lost_count_.load(std::memory_order_relaxed);
+    const auto cache_fail = cache_fail_count_.load(std::memory_order_relaxed);
+    const int need_in = need_input_count_.load(std::memory_order_relaxed);
+    const int dupl_null = dupl_null_.load(std::memory_order_relaxed) ? 1 : 0;
+    const int gdi = gdi_active_.load(std::memory_order_relaxed) ? 1 : 0;
     std::string gop;
     {
       std::lock_guard lock(name_mutex_);
       gop = gop_status_;
     }
-    char buf[160]{};
-    std::snprintf(buf, sizeof(buf),
-                  "kf=%llu capGapMax=%.1fms encGapMax=%.1fms maxKB=%llu",
-                  static_cast<unsigned long long>(kf), cap_ms, enc_ms,
-                  static_cast<unsigned long long>(max_kb));
+    char buf[320]{};
+    std::snprintf(
+        buf, sizeof(buf),
+        "kf=%llu capGapMax=%.1fms encGapMax=%.1fms maxKB=%llu "
+        "waitMax=%.1fms loopMax=%.1fms usbCong=%llu mftCong=%llu needIn=%d "
+        "duplLost=%llu duplNull=%d gdi=%d cacheFail=%llu",
+        static_cast<unsigned long long>(kf), cap_ms, enc_ms,
+        static_cast<unsigned long long>(max_kb), wait_ms, loop_ms,
+        static_cast<unsigned long long>(usb_cong),
+        static_cast<unsigned long long>(mft_cong), need_in,
+        static_cast<unsigned long long>(dupl_lost), dupl_null, gdi,
+        static_cast<unsigned long long>(cache_fail));
     if (!gop.empty()) {
       return std::string(buf) + " " + gop;
     }
@@ -968,7 +1000,9 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
       // back to GDI BitBlt capture instead of failing stream startup.
       duplication_.Reset();
       gdi_fallback_mode_ = true;
+      gdi_active_.store(true, std::memory_order_relaxed);
     }
+    dupl_null_.store(duplication_ == nullptr, std::memory_order_relaxed);
     output_ = matched_output;
     target_monitor_ =
         matched_desc.Monitor != nullptr ? matched_desc.Monitor : target;
@@ -977,31 +1011,83 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
 
   // DXGI_ERROR_ACCESS_LOST (display mode change, secure desktop, driver reset)
   // drops the duplication while the D3D device stays usable. Retry on the
-  // existing output with a backoff; until it succeeds the loop keeps pushing
-  // GDI frames so the stream never stalls.
+  // existing output first; if that fails (stale IDXGIOutput after a virtual
+  // display add/move), re-enumerate DXGI outputs by device name and retry.
   void reopen_duplication() {
     const auto now = std::chrono::steady_clock::now();
     if ((now - last_duplication_retry_) < std::chrono::milliseconds(250)) {
       return;
     }
     last_duplication_retry_ = now;
-    if (device_ == nullptr || output_ == nullptr) {
+    if (device_ == nullptr) {
+      dupl_null_.store(true, std::memory_order_relaxed);
       return;
     }
-    DXGI_OUTPUT_DESC desc{};
-    if (SUCCEEDED(output_->GetDesc(&desc))) {
-      monitor_rect_ = desc.DesktopCoordinates;
-      if (desc.Monitor != nullptr) {
-        target_monitor_ = desc.Monitor;
+    auto try_dup = [&](IDXGIOutput* out) -> bool {
+      if (out == nullptr) {
+        return false;
+      }
+      DXGI_OUTPUT_DESC desc{};
+      if (SUCCEEDED(out->GetDesc(&desc))) {
+        monitor_rect_ = desc.DesktopCoordinates;
+        if (desc.Monitor != nullptr) {
+          target_monitor_ = desc.Monitor;
+        }
+      }
+      ComPtr<IDXGIOutput1> output1;
+      if (FAILED(out->QueryInterface(IID_PPV_ARGS(&output1))) ||
+          output1 == nullptr) {
+        return false;
+      }
+      ComPtr<IDXGIOutputDuplication> next_dup;
+      if (FAILED(output1->DuplicateOutput(device_.Get(), &next_dup)) ||
+          next_dup == nullptr) {
+        return false;
+      }
+      duplication_ = std::move(next_dup);
+      dupl_null_.store(false, std::memory_order_relaxed);
+      return true;
+    };
+    if (try_dup(output_.Get())) {
+      return;
+    }
+    ComPtr<IDXGIFactory1> factory;
+    if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) &&
+        factory != nullptr) {
+      ComPtr<IDXGIOutput> refreshed;
+      for (UINT ai = 0; refreshed == nullptr; ++ai) {
+        ComPtr<IDXGIAdapter1> adapter;
+        if (factory->EnumAdapters1(ai, &adapter) == DXGI_ERROR_NOT_FOUND) {
+          break;
+        }
+        for (UINT oi = 0;; ++oi) {
+          ComPtr<IDXGIOutput> out;
+          if (adapter->EnumOutputs(oi, &out) == DXGI_ERROR_NOT_FOUND) {
+            break;
+          }
+          DXGI_OUTPUT_DESC desc{};
+          if (SUCCEEDED(out->GetDesc(&desc))) {
+            const bool name_match =
+                !target_device_name_w_.empty() &&
+                _wcsicmp(desc.DeviceName, target_device_name_w_.c_str()) == 0;
+            const bool mon_match =
+                target_monitor_ != nullptr && desc.Monitor == target_monitor_;
+            if (name_match || mon_match) {
+              refreshed = out;
+              break;
+            }
+          }
+        }
+      }
+      if (refreshed != nullptr) {
+        output_ = refreshed;
+        if (try_dup(output_.Get())) {
+          return;
+        }
       }
     }
-    ComPtr<IDXGIOutput1> output1;
-    if (FAILED(output_.As(&output1))) {
-      return;
-    }
-    if (FAILED(output1->DuplicateOutput(device_.Get(), &duplication_))) {
-      duplication_.Reset();
-    }
+    duplication_.Reset();
+    dupl_null_.store(true, std::memory_order_relaxed);
   }
 
   void shutdown_encoder_only() {
@@ -1323,15 +1409,51 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     std::int64_t last_submit_us = 0;
     bool cursor_dirty = false;
 
+    auto record_window_max = [](std::uint64_t now_us, std::uint64_t val_us,
+                                std::uint64_t& win_start_us,
+                                std::uint64_t& win_max_us,
+                                std::atomic<std::uint64_t>& out_max_us) {
+      if (win_start_us == 0 || (now_us - win_start_us) >= 5'000'000ULL) {
+        out_max_us.store(std::max(win_max_us, val_us),
+                         std::memory_order_relaxed);
+        win_start_us = now_us;
+        win_max_us = val_us;
+      } else if (val_us > win_max_us) {
+        win_max_us = val_us;
+        if (val_us > out_max_us.load(std::memory_order_relaxed)) {
+          out_max_us.store(val_us, std::memory_order_relaxed);
+        }
+      }
+    };
+
     while (running_.load(std::memory_order_acquire)) {
       if (next_tick_us > 0) {
+        const auto wait_start_us = current_time_us();
         wait_until_us(next_tick_us);
+        const auto wait_end_us = current_time_us();
+        if (wait_end_us >= wait_start_us) {
+          record_window_max(wait_end_us, wait_end_us - wait_start_us,
+                            wait_win_start_us_, wait_win_max_us_, wait_max_us_);
+        }
         if (!running_.load(std::memory_order_acquire)) {
           break;
         }
       }
 
       const auto now_us = current_time_us();
+      struct LoopBodyTimer {
+        DxgiCaptureEncoder* self;
+        std::uint64_t start_us;
+        decltype(record_window_max)& recorder;
+        ~LoopBodyTimer() {
+          const auto end_us = current_time_us();
+          if (end_us >= start_us) {
+            recorder(end_us, end_us - start_us, self->loop_win_start_us_,
+                     self->loop_win_max_us_, self->loop_max_us_);
+          }
+        }
+      } loop_timer{this, now_us, record_window_max};
+
       const auto now_i64 = static_cast<std::int64_t>(now_us);
       next_tick_us = pacer.next_deadline_us(now_i64);
 
@@ -1341,13 +1463,33 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
       const bool spacing_ok =
           last_submit_us == 0 ||
           (now_i64 - last_submit_us) >= min_frame_interval_us;
+      const bool usb_congested = (is_congested_ && is_congested_());
+      const bool mft_congested =
+          is_async_mft_ &&
+          need_input_count_.load(std::memory_order_acquire) <= 0 &&
+          !pending_frames_.empty();
       const bool congested =
-          !need_immediate &&
-          ((is_congested_ && is_congested_()) ||
-           (is_async_mft_ &&
-            need_input_count_.load(std::memory_order_acquire) <= 0 &&
-            !pending_frames_.empty()));
+          !need_immediate && (usb_congested || mft_congested);
+      if (congested && spacing_ok) {
+        if (usb_congested) {
+          usb_cong_skips_.fetch_add(1, std::memory_order_relaxed);
+        } else if (mft_congested) {
+          mft_cong_skips_.fetch_add(1, std::memory_order_relaxed);
+        }
+      }
 
+      if (gdi_fallback_mode_) {
+        // Periodically try to recover DXGI duplication so a transient startup
+        // or mode-switch error never permanently traps the stream in ~20 FPS
+        // CPU GDI BitBlt + NV12 conversion.
+        if (duplication_ == nullptr) {
+          (void)reopen_duplication();
+          if (duplication_ != nullptr) {
+            gdi_fallback_mode_ = false;
+            gdi_active_.store(false, std::memory_order_relaxed);
+          }
+        }
+      }
       if (gdi_fallback_mode_) {
         capture_gdi_fallback();
         if (!last_nv12_.empty() && !congested &&
@@ -1362,9 +1504,12 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
       if (duplication_ == nullptr) {
         (void)reopen_duplication();
         if (duplication_ == nullptr) {
-          if (!congested && (need_immediate || spacing_ok) &&
-              submit_cached_frame(now_us)) {
-            last_submit_us = now_i64;
+          if (!congested && (need_immediate || spacing_ok)) {
+            if (submit_cached_frame(now_us)) {
+              last_submit_us = now_i64;
+            } else {
+              cache_fail_count_.fetch_add(1, std::memory_order_relaxed);
+            }
           }
           continue;
         }
@@ -1409,19 +1554,23 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
         }
       }
 
-      if (hr == DXGI_ERROR_ACCESS_LOST) {
-        duplication_.Reset();
-        (void)reopen_duplication();
-        if (!congested && (need_immediate || spacing_ok) &&
-            submit_cached_frame(now_us)) {
-          last_submit_us = now_i64;
-        }
-        continue;
-      }
       if (FAILED(hr) && hr != DXGI_ERROR_WAIT_TIMEOUT) {
-        // Fallback cleanly to GDI capture if DXGI duplication fails mid-stream.
+        // Treat any mid-stream AcquireNextFrame failure (ACCESS_LOST,
+        // INVALID_CALL, SESSION_DISCONNECTED, etc. during virtual display
+        // add/move/mode changes) as a recoverable duplication loss: reopen
+        // DXGI duplication and keep streaming cached GPU frames at full rate
+        // instead of permanently falling back to slow CPU GDI capture.
+        dupl_lost_count_.fetch_add(1, std::memory_order_relaxed);
         duplication_.Reset();
-        gdi_fallback_mode_ = true;
+        dupl_null_.store(true, std::memory_order_relaxed);
+        (void)reopen_duplication();
+        if (!congested && (need_immediate || spacing_ok)) {
+          if (submit_cached_frame(now_us)) {
+            last_submit_us = now_i64;
+          } else {
+            cache_fail_count_.fetch_add(1, std::memory_order_relaxed);
+          }
+        }
         continue;
       }
 
@@ -1478,6 +1627,8 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
           last_submit_us = now_i64;
         } else if (submit_cached_frame(now_us)) {
           last_submit_us = now_i64;
+        } else {
+          cache_fail_count_.fetch_add(1, std::memory_order_relaxed);
         }
       }
     }
@@ -3457,9 +3608,21 @@ float4 main_ps(VSOut i) : SV_Target {
   std::atomic<std::uint64_t> dropped_frames_{0};
   std::atomic<std::uint64_t> keyframe_count_{0};
   std::atomic<std::uint64_t> pool_forced_reuse_{0};
+  std::atomic<std::uint64_t> usb_cong_skips_{0};
+  std::atomic<std::uint64_t> mft_cong_skips_{0};
+  std::atomic<std::uint64_t> dupl_lost_count_{0};
+  std::atomic<std::uint64_t> cache_fail_count_{0};
+  std::atomic<bool> dupl_null_{false};
+  std::atomic<bool> gdi_active_{false};
   std::atomic<std::uint64_t> cap_gap_max_us_{0};
   std::atomic<std::uint64_t> enc_gap_max_us_{0};
   std::atomic<std::uint64_t> max_frame_bytes_{0};
+  std::atomic<std::uint64_t> wait_max_us_{0};
+  std::atomic<std::uint64_t> loop_max_us_{0};
+  std::uint64_t wait_win_start_us_{0};
+  std::uint64_t wait_win_max_us_{0};
+  std::uint64_t loop_win_start_us_{0};
+  std::uint64_t loop_win_max_us_{0};
   std::uint64_t last_cap_submit_us_{0};
   std::uint64_t cap_win_start_us_{0};
   std::uint64_t cap_win_max_us_{0};

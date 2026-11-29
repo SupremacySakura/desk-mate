@@ -2324,12 +2324,13 @@ std::string HostController::build_diagnostic_locked() const {
     }
     ss << "\n";
     if (ch->capture != nullptr) {
-      char usb_buf[128]{};
+      char usb_buf[160]{};
       std::snprintf(usb_buf, sizeof(usb_buf),
-                    "usbUrbMax=%.1fms usbGapMax=%.1fms usbBlocked=%llu",
+                    "usbUrbMax=%.1fms usbGapMax=%.1fms usbBlocked=%llu pendB=%zu",
                     static_cast<double>(st.usb_urb_max_us) / 1000.0,
                     static_cast<double>(st.usb_gap_max_us) / 1000.0,
-                    static_cast<unsigned long long>(st.usb_blocked_count));
+                    static_cast<unsigned long long>(st.usb_blocked_count),
+                    ch->session->pending_video_bytes());
       const std::string cap_jitter = ch->capture->jitter_summary();
       ss << "  jitter(5s): " << (cap_jitter.empty() ? std::string{} : (cap_jitter + " "))
          << usb_buf << "\n";

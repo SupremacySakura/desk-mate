@@ -79,8 +79,10 @@ int run_deskmate_host(int argc, char** argv) {
       const int w = std::atoi(argv[index + 1]);
       const int h = std::atoi(argv[index + 2]);
       const int hz = std::atoi(argv[index + 3]);
+      const int slot = (index + 4 < argc) ? std::atoi(argv[index + 4]) : 0;
       std::string err;
-      return deskmate::windows::write_parsec_custom_mode_direct(w, h, hz, err)
+      return deskmate::windows::write_parsec_custom_mode_direct(w, h, hz, err,
+                                                                slot)
                  ? 0
                  : 1;
     }

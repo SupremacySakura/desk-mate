@@ -126,21 +126,21 @@ bool parsec_vdd_ioctl(HANDLE handle, DWORD code, const void* data,
 }
 
 // Writes one entry of the driver's custom-mode table. HKLM\SOFTWARE\Parsec\vdd
-// holds a small fixed set of *global* mode slots (0..4); the keys are not
-// per-instance indexes, so slot 0 is always the right place to register the
-// mode we want the next created display to expose. The driver only reads this
-// table at load time and on VDD_IOCTL_ADD, which is why the write has to
-// happen before the add rather than after it.
-// HKLM needs administrator rights; check existing values first and request a
-// single hidden elevated helper run only when the slot actually differs.
-bool query_parsec_custom_resolution_matches(int width, int height,
-                                            int refresh_hz) {
-  if (width <= 0 || height <= 0 || refresh_hz <= 0) {
-    return false;
-  }
+// holds 5 global mode slots (0..4). Multi-device sessions must allocate distinct
+// slots so adding a second device with a different resolution does not overwrite
+// the first device's custom mode and drop its virtual display back to 60 Hz.
+constexpr int kParsecMaxModeSlots = 5;
+
+std::wstring parsec_slot_reg_path(int slot) {
+  const int clamped = std::clamp(slot, 0, kParsecMaxModeSlots - 1);
+  return L"SOFTWARE\\Parsec\\vdd\\" + std::to_wstring(clamped);
+}
+
+bool read_parsec_slot(int slot, int& width_out, int& height_out, int& hz_out) {
   HKEY key = nullptr;
-  if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Parsec\\vdd\\0", 0,
-                    KEY_QUERY_VALUE, &key) != ERROR_SUCCESS ||
+  const std::wstring path = parsec_slot_reg_path(slot);
+  if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, path.c_str(), 0, KEY_QUERY_VALUE,
+                    &key) != ERROR_SUCCESS ||
       key == nullptr) {
     return false;
   }
@@ -156,25 +156,74 @@ bool query_parsec_custom_resolution_matches(int width, int height,
   DWORD h = 0;
   DWORD hz = 0;
   const bool ok = read_dword(L"width", w) && read_dword(L"height", h) &&
-                  read_dword(L"hz", hz) &&
-                  w == static_cast<DWORD>(width) &&
-                  h == static_cast<DWORD>(height) &&
-                  hz == static_cast<DWORD>(refresh_hz);
+                  read_dword(L"hz", hz) && w > 0 && h > 0 && hz > 0;
   RegCloseKey(key);
+  if (ok) {
+    width_out = static_cast<int>(w);
+    height_out = static_cast<int>(h);
+    hz_out = static_cast<int>(hz);
+  }
   return ok;
 }
 
+int find_parsec_custom_resolution_slot(int width, int height, int refresh_hz) {
+  if (width <= 0 || height <= 0 || refresh_hz <= 0) {
+    return -1;
+  }
+  for (int slot = 0; slot < kParsecMaxModeSlots; ++slot) {
+    int w = 0;
+    int h = 0;
+    int hz = 0;
+    if (read_parsec_slot(slot, w, h, hz) && w == width && h == height &&
+        hz == refresh_hz) {
+      return slot;
+    }
+  }
+  return -1;
+}
+
+int choose_parsec_mode_slot(const std::unordered_set<int>& pinned_slots) {
+  // Prefer an unpopulated slot that is not pinned by an active virtual display.
+  for (int slot = 0; slot < kParsecMaxModeSlots; ++slot) {
+    if (pinned_slots.count(slot) != 0) {
+      continue;
+    }
+    int w = 0;
+    int h = 0;
+    int hz = 0;
+    if (!read_parsec_slot(slot, w, h, hz)) {
+      return slot;
+    }
+  }
+  // Otherwise reuse any non-pinned slot so active displays keep their modes.
+  for (int slot = 0; slot < kParsecMaxModeSlots; ++slot) {
+    if (pinned_slots.count(slot) == 0) {
+      return slot;
+    }
+  }
+  return 0;
+}
+
 bool register_parsec_custom_resolution(int width, int height, int refresh_hz,
+                                       const std::unordered_set<int>& pinned_slots,
+                                       int& chosen_slot_out,
                                        std::string& error) {
   error.clear();
+  chosen_slot_out = -1;
   if (width <= 0 || height <= 0 || refresh_hz <= 0) {
     error = "Parsec VDD 自定义分辨率参数无效";
     return false;
   }
-  if (query_parsec_custom_resolution_matches(width, height, refresh_hz)) {
+  const int existing_slot =
+      find_parsec_custom_resolution_slot(width, height, refresh_hz);
+  if (existing_slot >= 0) {
+    chosen_slot_out = existing_slot;
     return true;
   }
-  if (write_parsec_custom_mode_direct(width, height, refresh_hz, error)) {
+  const int target_slot = choose_parsec_mode_slot(pinned_slots);
+  if (write_parsec_custom_mode_direct(width, height, refresh_hz, error,
+                                      target_slot)) {
+    chosen_slot_out = target_slot;
     return true;
   }
 
@@ -182,6 +231,7 @@ bool register_parsec_custom_resolution(int width, int height, int refresh_hz,
     int w{};
     int h{};
     int hz{};
+    int slot{};
   };
   static std::mutex s_elevate_mutex;
   static ElevatedAttemptKey s_last_elevate_attempt{};
@@ -189,10 +239,11 @@ bool register_parsec_custom_resolution(int width, int height, int refresh_hz,
     std::lock_guard elock(s_elevate_mutex);
     if (s_last_elevate_attempt.w == width &&
         s_last_elevate_attempt.h == height &&
-        s_last_elevate_attempt.hz == refresh_hz) {
+        s_last_elevate_attempt.hz == refresh_hz &&
+        s_last_elevate_attempt.slot == target_slot) {
       return false;
     }
-    s_last_elevate_attempt = {width, height, refresh_hz};
+    s_last_elevate_attempt = {width, height, refresh_hz, target_slot};
   }
 
   wchar_t exe_path[MAX_PATH]{};
@@ -201,8 +252,8 @@ bool register_parsec_custom_resolution(int width, int height, int refresh_hz,
   if (exe_len > 0 && exe_len < std::size(exe_path)) {
     wchar_t params[128]{};
     std::swprintf(params, std::size(params),
-                  L"--register-parsec-mode %d %d %d", width, height,
-                  refresh_hz);
+                  L"--register-parsec-mode %d %d %d %d", width, height,
+                  refresh_hz, target_slot);
     SHELLEXECUTEINFOW sei{};
     sei.cbSize = sizeof(sei);
     sei.fMask = SEE_MASK_NOCLOSEPROCESS;
@@ -215,7 +266,10 @@ bool register_parsec_custom_resolution(int width, int height, int refresh_hz,
         (void)WaitForSingleObject(sei.hProcess, 15000);
         CloseHandle(sei.hProcess);
       }
-      if (query_parsec_custom_resolution_matches(width, height, refresh_hz)) {
+      const int verified =
+          find_parsec_custom_resolution_slot(width, height, refresh_hz);
+      if (verified >= 0) {
+        chosen_slot_out = verified;
         error.clear();
         return true;
       }
@@ -320,22 +374,23 @@ int apply_best_mode_for_monitor(std::uintptr_t monitor_handle, int target_w,
 }  // namespace
 
 bool write_parsec_custom_mode_direct(int width, int height, int refresh_hz,
-                                     std::string& error) {
+                                     std::string& error, int slot) {
   error.clear();
   if (width <= 0 || height <= 0 || refresh_hz <= 0) {
     error = "Parsec VDD 自定义分辨率参数无效";
     return false;
   }
 #ifdef _WIN32
-  const std::wstring path = L"SOFTWARE\\Parsec\\vdd\\0";
+  const int clamped_slot = std::clamp(slot, 0, kParsecMaxModeSlots - 1);
+  const std::wstring path = parsec_slot_reg_path(clamped_slot);
   HKEY key = nullptr;
   const LONG rc = RegCreateKeyExW(HKEY_LOCAL_MACHINE, path.c_str(), 0, nullptr,
                                   REG_OPTION_NON_VOLATILE, KEY_SET_VALUE,
                                   nullptr, &key, nullptr);
   if (rc != ERROR_SUCCESS || key == nullptr) {
-    error =
-        "无法写入 HKLM\\SOFTWARE\\Parsec\\vdd\\0（需要管理员权限），"
-        "当前刷新率可能未被虚拟屏驱动接受";
+    error = "无法写入 HKLM\\SOFTWARE\\Parsec\\vdd\\" +
+            std::to_string(clamped_slot) +
+            "（需要管理员权限），当前刷新率可能未被虚拟屏驱动接受";
     return false;
   }
   const DWORD w = static_cast<DWORD>(width);
@@ -357,6 +412,7 @@ bool write_parsec_custom_mode_direct(int width, int height, int refresh_hz,
   }
   return true;
 #else
+  (void)slot;
   error = "non-Windows stub";
   return false;
 #endif
@@ -591,9 +647,18 @@ std::uintptr_t VirtualDisplayManager::create_display(std::uint64_t link_id,
     // added, so the entry has to exist before VDD_IOCTL_ADD. Writing it after
     // the add only took effect on the next plug, which is why 90/120 Hz used
     // to fall back to the driver's default 60 Hz on the first attach.
+    std::unordered_set<int> pinned_slots;
+    for (const auto& [other_id, other_md] : managed_) {
+      (void)other_id;
+      if (other_md.backend == VirtualDisplayBackend::ParsecVdd &&
+          other_md.parsec_mode_slot >= 0) {
+        pinned_slots.insert(other_md.parsec_mode_slot);
+      }
+    }
+    int mode_slot = -1;
     std::string reg_error;
-    const bool registered =
-        register_parsec_custom_resolution(width, height, refresh_hz, reg_error);
+    const bool registered = register_parsec_custom_resolution(
+        width, height, refresh_hz, pinned_slots, mode_slot, reg_error);
     int vdd_index = -1;
     if (!parsec_vdd_ioctl(parsec, kVddIoctlAdd, nullptr, 0, &vdd_index) ||
         vdd_index < 0) {
@@ -611,6 +676,7 @@ std::uintptr_t VirtualDisplayManager::create_display(std::uint64_t link_id,
     ManagedDisplay md;
     md.backend = VirtualDisplayBackend::ParsecVdd;
     md.parsec_index = vdd_index;
+    md.parsec_mode_slot = mode_slot;
     managed_[link_id] = md;
     ensure_keepalive_started_locked();
 
@@ -758,22 +824,34 @@ bool VirtualDisplayManager::apply_display_mode(std::uintptr_t monitor_handle,
   }
   if (parsec_handle_ != nullptr) {
     int vdd_index = -1;
+    std::uint64_t matched_link_id = 0;
+    std::unordered_set<int> pinned_slots;
     {
       std::lock_guard lock(mutex_);
       for (const auto& [id, md] : managed_) {
-        (void)id;
         if (md.backend == VirtualDisplayBackend::ParsecVdd &&
             md.monitor_handle == monitor_handle) {
           vdd_index = md.parsec_index;
-          break;
+          matched_link_id = id;
+        } else if (md.backend == VirtualDisplayBackend::ParsecVdd &&
+                   md.parsec_mode_slot >= 0) {
+          pinned_slots.insert(md.parsec_mode_slot);
         }
       }
     }
     if (vdd_index >= 0) {
+      int mode_slot = -1;
       std::string reg_error;
       if (!register_parsec_custom_resolution(width, height, refresh_hz,
+                                             pinned_slots, mode_slot,
                                              reg_error)) {
         log_out = reg_error + "；";
+      } else if (mode_slot >= 0 && matched_link_id != 0) {
+        std::lock_guard lock(mutex_);
+        auto it = managed_.find(matched_link_id);
+        if (it != managed_.end()) {
+          it->second.parsec_mode_slot = mode_slot;
+        }
       }
       // The driver only re-reads the registry custom-mode table on
       // VDD_IOCTL_UPDATE, so a hot refresh change needs both calls.
