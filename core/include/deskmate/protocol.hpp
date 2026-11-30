@@ -170,6 +170,22 @@ struct VideoFrameToSend {
   std::vector<std::uint8_t> payload;
 };
 
+inline constexpr std::size_t kAudioPayloadHeaderSize = 8;
+inline constexpr std::uint32_t kDefaultAudioSampleRateHz = 48000;
+inline constexpr std::uint8_t kDefaultAudioChannels = 2;
+
+enum class AudioCodec : std::uint8_t {
+  PcmS16Le = 1,
+};
+
+struct AudioFrame {
+  AudioCodec codec{AudioCodec::PcmS16Le};
+  std::uint8_t channels{kDefaultAudioChannels};
+  std::uint16_t flags{};
+  std::uint32_t sample_rate_hz{kDefaultAudioSampleRateHz};
+  std::vector<std::uint8_t> data;
+};
+
 [[nodiscard]] std::array<std::uint8_t, kWireHeaderSize> encode_header(const Header& header);
 [[nodiscard]] Result<Header> decode_header(std::span<const std::uint8_t> bytes);
 [[nodiscard]] Result<std::vector<std::uint8_t>> encode_packet(const Packet& packet);
@@ -182,6 +198,11 @@ struct VideoFrameToSend {
 [[nodiscard]] Result<std::vector<std::uint8_t>> encode_input_payload(
     const InputEvent& event);
 [[nodiscard]] Result<InputEvent> decode_input_payload(
+    std::span<const std::uint8_t> payload);
+
+[[nodiscard]] Result<std::vector<std::uint8_t>> encode_audio_payload(
+    const AudioFrame& frame);
+[[nodiscard]] Result<AudioFrame> decode_audio_payload(
     std::span<const std::uint8_t> payload);
 
 [[nodiscard]] bool is_supported_message_type(std::uint8_t type);

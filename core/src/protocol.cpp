@@ -302,9 +302,103 @@ Result<ControlMessage> decode_control_payload(std::span<const std::uint8_t> payl
 
 bool is_supported_message_type(std::uint8_t type) {
   return type == static_cast<std::uint8_t>(MessageType::Video) ||
+         type == static_cast<std::uint8_t>(MessageType::Audio) ||
          type == static_cast<std::uint8_t>(MessageType::Input) ||
          type == static_cast<std::uint8_t>(MessageType::Control) ||
          type == static_cast<std::uint8_t>(MessageType::Clock);
+}
+
+Result<std::vector<std::uint8_t>> encode_audio_payload(const AudioFrame& frame) {
+  if (frame.codec != AudioCodec::PcmS16Le) {
+    return Result<std::vector<std::uint8_t>>::failure(
+        error(ErrorCode::InvalidLocalArgument, ErrorAction::RejectLocalArgument,
+              "audio codec is not supported"));
+  }
+  if (frame.channels == 0 || frame.channels > 2) {
+    return Result<std::vector<std::uint8_t>>::failure(
+        error(ErrorCode::InvalidLocalArgument, ErrorAction::RejectLocalArgument,
+              "audio channel count must be 1 or 2"));
+  }
+  if (frame.sample_rate_hz < 8000 || frame.sample_rate_hz > 192000) {
+    return Result<std::vector<std::uint8_t>>::failure(
+        error(ErrorCode::InvalidLocalArgument, ErrorAction::RejectLocalArgument,
+              "audio sample_rate_hz out of supported range"));
+  }
+  if (frame.flags != 0) {
+    return Result<std::vector<std::uint8_t>>::failure(
+        error(ErrorCode::InvalidLocalArgument, ErrorAction::RejectLocalArgument,
+              "audio flags must be zero"));
+  }
+  if (frame.data.empty()) {
+    return Result<std::vector<std::uint8_t>>::failure(
+        error(ErrorCode::InvalidLocalArgument, ErrorAction::RejectLocalArgument,
+              "audio frame data must not be empty"));
+  }
+  const std::size_t frame_stride = static_cast<std::size_t>(frame.channels) * 2U;
+  if (frame.codec == AudioCodec::PcmS16Le && (frame.data.size() % frame_stride) != 0) {
+    return Result<std::vector<std::uint8_t>>::failure(
+        error(ErrorCode::InvalidLocalArgument, ErrorAction::RejectLocalArgument,
+              "PCM S16LE audio payload must be aligned to channel frame size"));
+  }
+  if (frame.data.size() > kMaxNonVideoPayload - kAudioPayloadHeaderSize) {
+    return Result<std::vector<std::uint8_t>>::failure(
+        error(ErrorCode::PayloadTooLarge, ErrorAction::RejectLocalArgument,
+              "audio payload exceeds 4096 bytes"));
+  }
+
+  std::vector<std::uint8_t> payload(kAudioPayloadHeaderSize);
+  const std::span<std::uint8_t> out(payload);
+  out[0] = static_cast<std::uint8_t>(frame.codec);
+  out[1] = frame.channels;
+  write_u16(out, 2, frame.flags);
+  write_u32(out, 4, frame.sample_rate_hz);
+  payload.insert(payload.end(), frame.data.begin(), frame.data.end());
+  return Result<std::vector<std::uint8_t>>::success(std::move(payload));
+}
+
+Result<AudioFrame> decode_audio_payload(std::span<const std::uint8_t> payload) {
+  if (payload.size() > kMaxNonVideoPayload) {
+    return Result<AudioFrame>::failure(
+        error(ErrorCode::PayloadTooLarge, ErrorAction::DiscardMessage,
+              "audio payload exceeds 4096 bytes"));
+  }
+  if (payload.size() <= kAudioPayloadHeaderSize) {
+    return Result<AudioFrame>::failure(
+        error(ErrorCode::InvalidControlPayload, ErrorAction::DiscardMessage,
+              "audio payload is shorter than header plus samples"));
+  }
+  const auto codec = static_cast<AudioCodec>(payload[0]);
+  if (codec != AudioCodec::PcmS16Le) {
+    return Result<AudioFrame>::failure(
+        error(ErrorCode::UnsupportedMessageType, ErrorAction::DiscardMessage,
+              "audio payload uses an unsupported codec"));
+  }
+  const std::uint8_t channels = payload[1];
+  const std::uint16_t flags = read_u16(payload, 2);
+  const std::uint32_t sample_rate_hz = read_u32(payload, 4);
+  if (channels == 0 || channels > 2 || flags != 0 ||
+      sample_rate_hz < 8000 || sample_rate_hz > 192000) {
+    return Result<AudioFrame>::failure(
+        error(ErrorCode::InvalidControlPayload, ErrorAction::DiscardMessage,
+              "audio payload header contains invalid parameters"));
+  }
+  const std::size_t data_size = payload.size() - kAudioPayloadHeaderSize;
+  const std::size_t frame_stride = static_cast<std::size_t>(channels) * 2U;
+  if (codec == AudioCodec::PcmS16Le && (data_size % frame_stride) != 0) {
+    return Result<AudioFrame>::failure(
+        error(ErrorCode::InvalidControlPayload, ErrorAction::DiscardMessage,
+              "PCM S16LE audio payload is not aligned to channel frame size"));
+  }
+
+  AudioFrame frame;
+  frame.codec = codec;
+  frame.channels = channels;
+  frame.flags = flags;
+  frame.sample_rate_hz = sample_rate_hz;
+  frame.data.assign(
+      payload.begin() + static_cast<std::ptrdiff_t>(kAudioPayloadHeaderSize),
+      payload.end());
+  return Result<AudioFrame>::success(std::move(frame));
 }
 
 Result<std::vector<std::uint8_t>> encode_input_payload(
@@ -380,7 +474,8 @@ Result<InputEvent> decode_input_payload(std::span<const std::uint8_t> payload) {
 
 bool is_session_level_message(std::uint8_t type) {
   return type == static_cast<std::uint8_t>(MessageType::Control) ||
-         type == static_cast<std::uint8_t>(MessageType::Clock);
+         type == static_cast<std::uint8_t>(MessageType::Clock) ||
+         type == static_cast<std::uint8_t>(MessageType::Audio);
 }
 
 std::optional<ProtocolError> validate_header_structure(const Header& header) {

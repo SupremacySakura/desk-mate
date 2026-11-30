@@ -59,6 +59,7 @@ build "$BUILD/windows-host-smoke" \
   -I"$ROOT/apps/windows-host/include" \
   "$ROOT/apps/windows-host/src/main.cpp" \
   "$ROOT/apps/windows-host/src/aoa_links.cpp" \
+  "$ROOT/apps/windows-host/src/audio_capture.cpp" \
   "$ROOT/apps/windows-host/src/capture_encoder.cpp" \
   "$ROOT/apps/windows-host/src/display_topology.cpp" \
   "$ROOT/apps/windows-host/src/host_controller.cpp" \

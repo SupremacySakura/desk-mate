@@ -222,7 +222,7 @@ Session Nonce 与 Stream Epoch 的视频，并在首个 keyframe 前忽略 P 帧
 | `type` | 名称 | 支持状态 |
 | ---: | --- | --- |
 | `0x01` | Video | 支持；允许分片 |
-| `0x02` | Audio | V1 保留但不支持；报 `UnsupportedMessageType` 并丢弃 |
+| `0x02` | Audio | 支持；不可分片，Session 级消息（`video_stream_id = 0`），8 字节小端音频头（`codec=1 PcmS16Le`、`channels`、`flags`、`sample_rate_hz`）+ PCM 数据（默认 48 kHz / 2ch / S16LE，10 ms = 1920 B） |
 | `0x03` | Input | 支持；不可分片，需匹配非零 `video_stream_id` |
 | `0x04` | Control | 支持；不可分片 |
 | `0x05` | Clock | 支持；不可分片 |

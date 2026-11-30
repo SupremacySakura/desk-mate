@@ -60,6 +60,10 @@ struct HostWindowState: Equatable {
     var inputPermission = false
     var videoEnabled = true
     var inputEnabled = false
+    var audioTargetDeviceIDs: Set<String> = []
+    var audioMuteHost = false
+    var audioActive = false
+    var audioError: String? = nil
     var touchInputMode: TouchInputMode = .compatibleGestures
     var touchCapability = TouchCapabilityStatus(
         virtualHIDAvailable: false,
@@ -114,6 +118,8 @@ struct HostWindow: View {
     let refreshDisplays: () -> Void
     let setVideo: (Bool) -> Void
     let setInput: (Bool) -> Void
+    let setAudioDeviceEnabled: (String, Bool) -> Void
+    let setAudioMuteHost: (Bool) -> Void
     let setTouchInputMode: (TouchInputMode) -> Void
     let openTrackpadSettings: () -> Void
     let openPermission: (Bool) -> Void
@@ -447,7 +453,97 @@ struct HostWindow: View {
                         .stroke(StudioPalette.hairline, lineWidth: 1.0)
                 )
             }
+
+            audioRoutingCard
         }
+    }
+
+    private var audioRoutingCard: some View {
+        let hasSelectedDevice = state.activeSessions.contains { !$0.deviceID.isEmpty && state.audioTargetDeviceIDs.contains($0.deviceID) }
+        return VStack(spacing: 0) {
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 8) {
+                        Text("音频输出路由")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(StudioPalette.ink)
+                        StudioStatusBadge(
+                            text: state.audioActive ? (state.audioMuteHost ? "设备端播放 · 本机静音" : "设备端 + 本机同播") : "仅电脑本机",
+                            tone: state.audioActive ? .accent : .neutral
+                        )
+                    }
+                    Text("可单选或多选已连接设备同步播放电脑音频；全部取消勾选即恢复仅本机播放。")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(StudioPalette.inkMuted)
+                }
+                Spacer(minLength: 10)
+                HStack(spacing: 8) {
+                    Text("本机静音")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(hasSelectedDevice ? StudioPalette.ink : StudioPalette.inkMuted)
+                    StudioHairlineToggle(isOn: state.audioMuteHost) {
+                        setAudioMuteHost(!state.audioMuteHost)
+                    }
+                    .opacity(hasSelectedDevice ? 1.0 : 0.45)
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 11)
+
+            if !state.activeSessions.isEmpty {
+                Rectangle().fill(StudioPalette.softHairline).frame(height: 1.0)
+                HStack(spacing: 8) {
+                    ForEach(state.activeSessions) { session in
+                        let enabled = !session.deviceID.isEmpty && state.audioTargetDeviceIDs.contains(session.deviceID)
+                        Button {
+                            if !session.deviceID.isEmpty {
+                                setAudioDeviceEnabled(session.deviceID, !enabled)
+                            }
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: enabled ? "speaker.wave.2.fill" : "speaker.slash")
+                                    .font(.system(size: 11, weight: .medium))
+                                Text(session.deviceName)
+                                    .font(.system(size: 11.5, weight: enabled ? .semibold : .regular))
+                                    .lineLimit(1)
+                            }
+                            .foregroundStyle(enabled ? StudioPalette.accent : StudioPalette.inkSecondary)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .fill(enabled ? StudioPalette.accentSoft : StudioPalette.subtleSurface)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .stroke(enabled ? StudioPalette.accentBorder : StudioPalette.softHairline, lineWidth: 1.0)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+            }
+
+            if let audioErr = state.audioError, !audioErr.isEmpty {
+                Rectangle().fill(StudioPalette.softHairline).frame(height: 1.0)
+                Text(audioErr)
+                    .font(.system(size: 11))
+                    .foregroundStyle(StudioPalette.warning)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 8)
+                    .background(StudioPalette.warningWash)
+            }
+        }
+        .background(StudioPalette.cardSurface)
+        .clipShape(RoundedRectangle(cornerRadius: StudioPalette.cardRadius, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: StudioPalette.cardRadius, style: .continuous)
+                .stroke(StudioPalette.hairline, lineWidth: 1.0)
+        )
     }
 
     private var activeSessionsSection: some View {

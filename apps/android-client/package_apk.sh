@@ -100,7 +100,8 @@ for ABI in $ABIS; do
     -DANDROID \
     -I"$REPO/core/include" -I"$REPO/apps/common/include" -I"$CPP" \
     "${SOURCES[@]}" \
-    -landroid -llog -lmediandk -lEGL -lGLESv2 \
+    -laaudio -landroid -llog -lmediandk -lEGL -lGLESv2 \
+    -Wl,--no-undefined \
     -Wl,-z,max-page-size=16384 \
     -static-libstdc++ \
     -o "$WORK/lib/$ABI/libdeskmate_client.so"

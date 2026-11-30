@@ -1,5 +1,6 @@
 #pragma once
 
+#include "audio_player.hpp"
 #include "deskmate/session.hpp"
 #include "video_decoder.hpp"
 
@@ -68,6 +69,7 @@ private:
     void ApplyPendingSurface();
     void RecoverDecoder(const char *reason);
     void DrainVideo();
+    void DrainAudio();
     void PumpTimer();
 
     mutable std::mutex mutex_;
@@ -86,6 +88,7 @@ private:
     std::string last_error_;
     std::unique_ptr<protocol::DeviceSession> session_;
     std::unique_ptr<VideoDecoder> decoder_;
+    std::unique_ptr<AudioPlayer> audio_player_;
     std::optional<protocol::StreamProfile> pending_profile_;
     bool profile_dirty_ = false;
     bool release_requested_ = false;

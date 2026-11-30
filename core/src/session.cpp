@@ -402,6 +402,7 @@ class EndpointCore {
   }
 
   [[nodiscard]] std::uint32_t next_video_seq() { return next_video_seq_++; }
+  [[nodiscard]] std::uint32_t next_audio_seq() { return next_audio_seq_++; }
 
   void queue_clock(const ClockMessage& message, std::uint32_t seq) {
     const auto payload = encode_clock_message(message);
@@ -446,6 +447,7 @@ class EndpointCore {
                              std::vector<std::uint8_t> payload,
                              std::optional<std::uint32_t> recovery_id) = 0;
   virtual void process_input(const Header&, std::span<const std::uint8_t>) {}
+  virtual void process_audio(const Header&, std::span<const std::uint8_t>) {}
   virtual void on_terminal_begin() {}
   virtual void on_terminal_failure() {}
 
@@ -505,6 +507,11 @@ class EndpointCore {
     if (event.header.type == static_cast<std::uint8_t>(MessageType::Input)) {
       mark_valid_message();
       process_input(event.header, event.payload);
+      return;
+    }
+    if (event.header.type == static_cast<std::uint8_t>(MessageType::Audio)) {
+      mark_valid_message();
+      process_audio(event.header, event.payload);
       return;
     }
     if (event.header.type != static_cast<std::uint8_t>(MessageType::Control)) {
@@ -575,6 +582,7 @@ class EndpointCore {
   std::uint32_t session_nonce_{};
   std::uint32_t next_control_seq_{1};
   std::uint32_t next_video_seq_{1};
+  std::uint32_t next_audio_seq_{1};
   bool started_{};
   bool liveness_active_{};
   std::uint64_t last_valid_message_ns_{};
@@ -1149,6 +1157,46 @@ struct HostSession::Impl final : EndpointCore {
                                                  : VideoSendStatus::SessionFailed;
     }
     return VideoSendStatus::InvalidArgument;
+  }
+
+  AudioSendStatus send_audio_frame(const AudioFrame& frame,
+                                   std::uint64_t timestamp_us) {
+    if (is_terminal()) {
+      return AudioSendStatus::SessionFailed;
+    }
+    if (state() == SessionState::Stopping) {
+      return AudioSendStatus::Stopping;
+    }
+    if (state() == SessionState::Paused) {
+      return AudioSendStatus::Paused;
+    }
+    if ((state() != SessionState::Streaming &&
+         state() != SessionState::Reconfiguring) ||
+        session_nonce() == 0) {
+      return AudioSendStatus::NotStreaming;
+    }
+    if (frame.data.empty()) {
+      return AudioSendStatus::EmptyPayload;
+    }
+    const auto payload = encode_audio_payload(frame);
+    if (!payload) {
+      return AudioSendStatus::InvalidArgument;
+    }
+    Packet packet;
+    packet.header.type = static_cast<std::uint8_t>(MessageType::Audio);
+    packet.header.session_nonce = session_nonce();
+    packet.header.video_stream_id = 0;
+    packet.header.seq = next_audio_seq();
+    packet.header.timestamp_us = timestamp_us;
+    packet.header.payload_len =
+        static_cast<std::uint32_t>(payload.value().size());
+    packet.payload = payload.value();
+    const auto encoded = encode_packet(packet);
+    if (!encoded) {
+      return AudioSendStatus::InvalidArgument;
+    }
+    scheduler_.enqueue_audio_packet(std::move(encoded.value()));
+    return AudioSendStatus::Sent;
   }
 
   [[nodiscard]] const std::optional<SchedulerIdrRequest>& pending_idr_request()
@@ -2500,11 +2548,36 @@ struct DeviceSession::Impl final : EndpointCore {
     queue_control(opcode, 0, config_id, body.value(), 0);
   }
 
+  void process_audio(const Header& header,
+                     std::span<const std::uint8_t> payload) override {
+    if (state() != SessionState::Streaming &&
+        state() != SessionState::Reconfiguring &&
+        state() != SessionState::AwaitingFirstIdr) {
+      return;
+    }
+    if (header.session_nonce != config_.session_nonce) {
+      return;
+    }
+    const auto decoded = decode_audio_payload(payload);
+    if (!decoded) {
+      return;
+    }
+    if (received_audio_frames_.size() >= kMaxQueuedAudioFrames) {
+      received_audio_frames_.erase(received_audio_frames_.begin());
+    }
+    received_audio_frames_.push_back(
+        ReceivedAudioFrame{header, std::move(decoded.value())});
+  }
+
   std::vector<ReceivedVideoFrame> take_video_frames() {
     if (surface_ != nullptr && !surface_available()) {
       received_frames_.clear();
     }
     return std::exchange(received_frames_, {});
+  }
+
+  std::vector<ReceivedAudioFrame> take_audio_frames() {
+    return std::exchange(received_audio_frames_, {});
   }
 
   SessionCommandStatus send_input(const InputEvent& event) {
@@ -2641,6 +2714,7 @@ struct DeviceSession::Impl final : EndpointCore {
     pending_committed_stream_.reset();
     previous_stream_.reset();
     received_frames_.clear();
+    received_audio_frames_.clear();
     transition(SessionState::Stopped, std::nullopt);
   }
 
@@ -2782,6 +2856,7 @@ struct DeviceSession::Impl final : EndpointCore {
     release_active_stream_once();
     invalidate_surface();
     received_frames_.clear();
+    received_audio_frames_.clear();
   }
 
   DeviceSessionConfig config_;
@@ -2813,6 +2888,7 @@ struct DeviceSession::Impl final : EndpointCore {
   bool awaiting_reconfiguration_idr_{};
   bool awaiting_rollback_idr_{};
   std::vector<ReceivedVideoFrame> received_frames_;
+  std::vector<ReceivedAudioFrame> received_audio_frames_;
   DeviceRecoveryGate recovery_gate_;
   std::optional<ReceivedVideoFrame> last_good_frame_;
   std::optional<std::uint32_t> requested_recovery_id_;
@@ -2900,6 +2976,10 @@ VideoSendStatus HostSession::send_video_frame(std::span<const std::uint8_t> payl
                                               bool keyframe) {
   return impl_->send_video_frame(payload, timestamp_us, keyframe);
 }
+AudioSendStatus HostSession::send_audio_frame(const AudioFrame& frame,
+                                              std::uint64_t timestamp_us) {
+  return impl_->send_audio_frame(frame, timestamp_us);
+}
 std::vector<InputEvent> HostSession::take_input_events() {
   return impl_->take_input_events();
 }
@@ -2945,6 +3025,9 @@ void DeviceSession::stop() {
 }
 std::vector<ReceivedVideoFrame> DeviceSession::take_video_frames() {
   return impl_->take_video_frames();
+}
+std::vector<ReceivedAudioFrame> DeviceSession::take_audio_frames() {
+  return impl_->take_audio_frames();
 }
 SessionCommandStatus DeviceSession::send_input(const InputEvent& event) {
   return impl_->send_input(event);

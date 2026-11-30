@@ -727,6 +727,42 @@ void DeviceEngine::DrainVideo()
     }
 }
 
+void DeviceEngine::DrainAudio()
+{
+    if (session_ == nullptr) {
+        return;
+    }
+    auto frames = session_->take_audio_frames();
+    if (frames.empty()) {
+        return;
+    }
+    if (session_->state() == SessionState::Paused) {
+        if (audio_player_ != nullptr) {
+            audio_player_->ResetBuffer();
+        }
+        return;
+    }
+    for (const auto &received : frames) {
+        if (received.frame.codec != protocol::AudioCodec::PcmS16Le ||
+            received.frame.data.empty()) {
+            continue;
+        }
+        if (audio_player_ == nullptr) {
+            audio_player_ = std::make_unique<AudioPlayer>();
+        }
+        if (!audio_player_->IsOpen() ||
+            audio_player_->sample_rate_hz() != received.frame.sample_rate_hz ||
+            audio_player_->channels() != received.frame.channels) {
+            if (!audio_player_->Open(received.frame.sample_rate_hz,
+                                     received.frame.channels)) {
+                continue;
+            }
+        }
+        audio_player_->Push(received.frame.data.data(),
+                            received.frame.data.size());
+    }
+}
+
 void DeviceEngine::PumpTimer()
 {
     // Drain the eventfd counter so the next tick blocks again.
@@ -875,6 +911,7 @@ void DeviceEngine::WorkerMain()
                 }
             }
             DrainVideo();
+            DrainAudio();
             if (decoder_ != nullptr && decoder_->consume_recovery_request()) {
                 RecoverDecoder("decoder_error");
             } else if (pending_decoder_recovery_) {
@@ -1044,6 +1081,10 @@ void DeviceEngine::WorkerMain()
             decoder_->Close();
             decoder_.reset();
         }
+        if (audio_player_ != nullptr) {
+            audio_player_->Close();
+            audio_player_.reset();
+        }
         session_.reset();
         if (rebuild && is_io_failure && (rebuilds + 1 > kMaxSessionRebuilds) &&
             !hung_up && !stop_requested_.load()) {
@@ -1113,6 +1154,10 @@ void DeviceEngine::WorkerMain()
     if (decoder_ != nullptr) {
         decoder_->Close();
         decoder_.reset();
+    }
+    if (audio_player_ != nullptr) {
+        audio_player_->Close();
+        audio_player_.reset();
     }
     session_.reset();
     const int old_wake_fd = wake_fd_.exchange(-1, std::memory_order_acq_rel);

@@ -11,6 +11,7 @@ set(DESKMATE_CORE "${DESKMATE_ROOT}/core")
 
 add_library(deskmate_device SHARED
     napi_init.cpp
+    audio_player.cpp
     device_engine.cpp
     fd_byte_io.cpp
     video_decoder.cpp
@@ -25,6 +26,7 @@ add_library(deskmate_device SHARED
 target_include_directories(deskmate_device PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${DESKMATE_CORE}/include
+    ${DESKMATE_ROOT}/apps/common/include
 )
 
 target_compile_options(deskmate_device PRIVATE -pthread -fexceptions)
@@ -37,5 +39,6 @@ target_link_libraries(deskmate_device PUBLIC
     libnative_media_core.so
     libnative_media_codecbase.so
     libnative_window.so
+    libohaudio.so
     pthread
 )

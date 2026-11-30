@@ -39,6 +39,7 @@ if(WIN32)
     enable_language(RC)
     add_executable(DeskMateHost WIN32
         src/main.cpp
+        src/audio_capture.cpp
         src/capture_encoder.cpp
         src/host_controller.cpp
         src/input_injector.cpp

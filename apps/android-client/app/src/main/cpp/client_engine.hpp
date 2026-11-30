@@ -1,6 +1,7 @@
 #pragma once
 
 #include "accessory_io.hpp"
+#include "audio_player.hpp"
 #include "video_decoder.hpp"
 
 #include "deskmate/platform/input_frames.hpp"
@@ -99,6 +100,7 @@ class ClientEngine {
   void pump_session_step();
   void worker_main();
   void drain_video();
+  void drain_audio();
   void flush_input();
   bool ensure_decoder();
 
@@ -107,6 +109,7 @@ class ClientEngine {
   std::unique_ptr<AccessoryIo> io_;
   std::unique_ptr<deskmate::protocol::DeviceSession> session_;
   std::unique_ptr<VideoDecoder> decoder_;
+  std::unique_ptr<AudioPlayer> audio_player_;
   std::shared_ptr<VideoDecoder::Counters> decoder_counters_;
   // Pending window handed over by Java; adopted by the worker thread, which is
   // the only thread that releases the active window (after closing the decoder

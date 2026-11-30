@@ -195,6 +195,10 @@ void ClientEngine::stop() {
     decoder_->close();
     decoder_.reset();
   }
+  if (audio_player_ != nullptr) {
+    audio_player_->close();
+    audio_player_.reset();
+  }
   decoder_open_profile_.reset();
   surface_attached_.store(false, std::memory_order_release);
   {
@@ -541,6 +545,40 @@ void ClientEngine::drain_video() {
   }
 }
 
+void ClientEngine::drain_audio() {
+  if (session_ == nullptr) {
+    return;
+  }
+  auto frames = session_->take_audio_frames();
+  if (frames.empty()) {
+    return;
+  }
+  if (session_->state() == deskmate::protocol::SessionState::Paused) {
+    if (audio_player_ != nullptr) {
+      audio_player_->reset_buffer();
+    }
+    return;
+  }
+  for (const auto& received : frames) {
+    if (received.frame.codec != deskmate::protocol::AudioCodec::PcmS16Le ||
+        received.frame.data.empty()) {
+      continue;
+    }
+    if (audio_player_ == nullptr) {
+      audio_player_ = std::make_unique<AudioPlayer>();
+    }
+    if (!audio_player_->is_open() || audio_player_->needs_reopen() ||
+        audio_player_->sample_rate_hz() != received.frame.sample_rate_hz ||
+        audio_player_->channels() != received.frame.channels) {
+      if (!audio_player_->open(received.frame.sample_rate_hz,
+                               received.frame.channels)) {
+        continue;
+      }
+    }
+    audio_player_->push(received.frame.data.data(), received.frame.data.size());
+  }
+}
+
 void ClientEngine::pump_session_step() {
   if (has_pending_input_.exchange(false, std::memory_order_acq_rel)) {
     flush_input();
@@ -558,6 +596,7 @@ void ClientEngine::pump_session_step() {
     (void)ensure_decoder();
   }
   drain_video();
+  drain_audio();
 }
 
 void ClientEngine::worker_main() {
@@ -740,6 +779,10 @@ void ClientEngine::worker_main() {
       decoder_.reset();
       decoder_open_profile_.reset();
     }
+    if (audio_player_ != nullptr) {
+      audio_player_->close();
+      audio_player_->reset_buffer();
+    }
     surface_attached_.store(false, std::memory_order_release);
     session_.reset();
     if (rebuild && is_io_failure && (rebuilds + 1 > kMaxSessionRebuilds) &&
@@ -815,6 +858,10 @@ void ClientEngine::worker_main() {
     decoder_->close();
     decoder_.reset();
     decoder_open_profile_.reset();
+  }
+  if (audio_player_ != nullptr) {
+    audio_player_->close();
+    audio_player_->reset_buffer();
   }
   surface_attached_.store(false, std::memory_order_release);
   session_.reset();

@@ -72,6 +72,11 @@ void SessionLink::start_new_session(std::uint32_t video_stream_id,
   capture_intent_.store(false, std::memory_order_release);
   input_intent_.store(false, std::memory_order_release);
   queued_video_frames_.store(0, std::memory_order_release);
+  {
+    std::lock_guard audio_lock(audio_mutex_);
+    audio_queue_.clear();
+    queued_audio_frames_.store(0, std::memory_order_release);
+  }
   scheduler_congested_.store(false, std::memory_order_release);
   pending_video_bytes_.store(0, std::memory_order_release);
   requested_idr_.store(0, std::memory_order_release);
@@ -216,6 +221,12 @@ LinkStats SessionLink::stats() const {
 
 bool SessionLink::has_pending_output() const {
   {
+    std::lock_guard lock(audio_mutex_);
+    if (!audio_queue_.empty()) {
+      return true;
+    }
+  }
+  {
     std::lock_guard lock(video_mutex_);
     if (!video_queue_.empty()) {
       return true;
@@ -300,6 +311,11 @@ void SessionLink::set_accept_device_resolution(bool enabled) {
 
 void SessionLink::restart_session() {
   {
+    std::lock_guard lock(audio_mutex_);
+    audio_queue_.clear();
+    queued_audio_frames_.store(0, std::memory_order_release);
+  }
+  {
     std::lock_guard lock(video_mutex_);
     video_queue_.clear();
     queued_video_frames_.store(0, std::memory_order_release);
@@ -315,6 +331,11 @@ void SessionLink::restart_session() {
 }
 
 void SessionLink::request_disconnect() {
+  {
+    std::lock_guard lock(audio_mutex_);
+    audio_queue_.clear();
+    queued_audio_frames_.store(0, std::memory_order_release);
+  }
   {
     std::lock_guard lock(video_mutex_);
     video_queue_.clear();
@@ -341,6 +362,11 @@ void SessionLink::transport_drain_rx() {
 
 void SessionLink::enter_standby() {
   {
+    std::lock_guard lock(audio_mutex_);
+    audio_queue_.clear();
+    queued_audio_frames_.store(0, std::memory_order_release);
+  }
+  {
     std::lock_guard lock(video_mutex_);
     video_queue_.clear();
     queued_video_frames_.store(0, std::memory_order_release);
@@ -354,6 +380,11 @@ void SessionLink::enter_standby() {
 }
 
 void SessionLink::resume_from_standby() {
+  {
+    std::lock_guard lock(audio_mutex_);
+    audio_queue_.clear();
+    queued_audio_frames_.store(0, std::memory_order_release);
+  }
   {
     std::lock_guard lock(video_mutex_);
     video_queue_.clear();
@@ -412,6 +443,19 @@ void SessionLink::submit_video(std::vector<std::uint8_t> annex_b,
   video_queue_.push_back(
       PendingVideo{std::move(annex_b), pts_us, keyframe});
   queued_video_frames_.store(video_queue_.size(), std::memory_order_release);
+}
+
+void SessionLink::submit_audio(std::vector<std::uint8_t> pcm,
+                               std::uint64_t pts_us) {
+  if (pcm.empty()) {
+    return;
+  }
+  std::lock_guard lock(audio_mutex_);
+  while (audio_queue_.size() >= kMaxPendingAudioFrames) {
+    audio_queue_.pop_front();
+  }
+  audio_queue_.push_back(PendingAudio{std::move(pcm), pts_us});
+  queued_audio_frames_.store(audio_queue_.size(), std::memory_order_release);
 }
 
 bool SessionLink::consume_local_keyframe_request() {
@@ -491,6 +535,12 @@ void SessionLink::pump() {
     return;
   }
   const bool transport_ok = transport_->alive();
+  std::deque<PendingAudio> audio_batch;
+  if (transport_ok) {
+    std::lock_guard lock(audio_mutex_);
+    audio_batch.swap(audio_queue_);
+    queued_audio_frames_.store(0, std::memory_order_release);
+  }
   // Drain queued frames into the scheduler in one batch (just like Bridge.cpp)
   // so high-refresh-rate capture never falls behind a single-frame-per-wake cap.
   std::deque<PendingVideo> batch;
@@ -502,6 +552,14 @@ void SessionLink::pump() {
   std::lock_guard lock(session_mutex_);
   if (session_ == nullptr) {
     return;
+  }
+  for (const auto& audio : audio_batch) {
+    deskmate::protocol::AudioFrame frame;
+    frame.codec = deskmate::protocol::AudioCodec::PcmS16Le;
+    frame.channels = deskmate::protocol::kDefaultAudioChannels;
+    frame.sample_rate_hz = deskmate::protocol::kDefaultAudioSampleRateHz;
+    frame.data = audio.pcm;
+    (void)session_->send_audio_frame(frame, audio.pts_us);
   }
   for (const auto& frame : batch) {
     if (!frame.keyframe &&
@@ -534,6 +592,11 @@ void SessionLink::pump() {
 }
 
 void SessionLink::stop() {
+  {
+    std::lock_guard lock(audio_mutex_);
+    audio_queue_.clear();
+    queued_audio_frames_.store(0, std::memory_order_release);
+  }
   {
     std::lock_guard lock(video_mutex_);
     video_queue_.clear();

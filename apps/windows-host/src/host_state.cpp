@@ -496,6 +496,16 @@ bool SettingsStore::load() {
       root.get_bool("auto_check_updates", prefs_.auto_check_updates);
   prefs_.update_mirror_prefix = root.get_string("update_mirror_prefix");
   prefs_.preferred_monitor_name = root.get_string("preferred_monitor_name");
+  prefs_.audio_mute_host = root.get_bool("audio_mute_host", false);
+  prefs_.audio_target_device_ids.clear();
+  if (const auto* audio_arr = root.find("audio_target_device_ids");
+      audio_arr != nullptr && audio_arr->type == JsonValue::Type::Array) {
+    for (const auto& item : audio_arr->arr_val) {
+      if (item.type == JsonValue::Type::String && !item.str_val.empty()) {
+        prefs_.audio_target_device_ids.insert(item.str_val);
+      }
+    }
+  }
 
   prefs_.paired_devices.clear();
   if (const auto* arr = root.find("paired_devices");
@@ -550,6 +560,19 @@ bool SettingsStore::save() const {
       << json_escape(prefs_.update_mirror_prefix) << "\",\n";
   out << "  \"preferred_monitor_name\": \""
       << json_escape(prefs_.preferred_monitor_name) << "\",\n";
+  out << "  \"audio_mute_host\": "
+      << (prefs_.audio_mute_host ? "true" : "false") << ",\n";
+  out << "  \"audio_target_device_ids\": [";
+  {
+    std::size_t idx = 0;
+    for (const auto& dev_id : prefs_.audio_target_device_ids) {
+      if (idx++ > 0) {
+        out << ", ";
+      }
+      out << "\"" << json_escape(dev_id) << "\"";
+    }
+  }
+  out << "],\n";
   out << "  \"paired_devices\": [\n";
   for (std::size_t i = 0; i < prefs_.paired_devices.size(); ++i) {
     const auto& d = prefs_.paired_devices[i];

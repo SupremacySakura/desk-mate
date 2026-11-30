@@ -63,6 +63,8 @@ HostController::HostController(HostOptions options, std::string settings_path)
   allow_input_ = prefs.allow_input;
   touch_mode_ = prefs.touch_input_mode;
   touch_mode_atomic_.store(touch_mode_, std::memory_order_relaxed);
+  audio_target_device_ids_ = prefs.audio_target_device_ids;
+  audio_mute_host_ = prefs.audio_mute_host;
   auto_start_service_ = prefs.auto_start_service;
   updater_.set_preferences(prefs.auto_check_updates, prefs.update_mirror_prefix);
 
@@ -202,6 +204,7 @@ void HostController::start_service_internal() {
 }
 
 void HostController::stop_service_internal() {
+  stop_audio_capture();
   invalidate_vdd_status();
   discovery_stop_.store(true, std::memory_order_release);
   {
@@ -344,6 +347,7 @@ void HostController::reap_finished_channels() {
     }
   }
   update_power_assertion();
+  sync_audio_capture();
 }
 
 void HostController::discovery_loop() {
@@ -720,6 +724,7 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
         }
       }
       update_power_assertion();
+      sync_audio_capture();
       notify_device_change();
 
       const auto drain_deadline =
@@ -926,6 +931,9 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
         state_changed) {
       std::lock_guard lock(mutex_);
       ch->last_error.clear();
+    }
+    if (state_changed) {
+      sync_audio_capture();
     }
 
     const auto now = std::chrono::steady_clock::now();
@@ -1650,6 +1658,133 @@ void HostController::set_input_enabled(bool enabled) {
   }
 }
 
+void HostController::set_audio_device_enabled(const std::string& device_id,
+                                              bool enabled) {
+  if (device_id.empty()) {
+    return;
+  }
+  {
+    std::lock_guard lock(mutex_);
+    if (enabled) {
+      audio_target_device_ids_.insert(device_id);
+    } else {
+      audio_target_device_ids_.erase(device_id);
+    }
+    store_.prefs().audio_target_device_ids = audio_target_device_ids_;
+    store_.save();
+  }
+  sync_audio_capture();
+}
+
+void HostController::set_audio_mute_host(bool muted) {
+  {
+    std::lock_guard lock(mutex_);
+    audio_mute_host_ = muted;
+    store_.prefs().audio_mute_host = muted;
+    store_.save();
+  }
+  sync_audio_capture();
+}
+
+void HostController::stop_audio_capture() {
+  std::unique_ptr<AudioCapture> cap;
+  {
+    std::lock_guard lock(mutex_);
+    cap = std::move(audio_capture_);
+    audio_active_ = false;
+  }
+  if (cap != nullptr) {
+    cap->stop();
+  }
+}
+
+void HostController::sync_audio_capture() {
+  bool should_run = false;
+  bool want_mute = false;
+  bool already_running = false;
+  bool current_mute = false;
+  {
+    std::lock_guard lock(mutex_);
+    want_mute = audio_mute_host_;
+    if (service_running_ && !audio_target_device_ids_.empty()) {
+      for (const auto& [id, ch] : channels_) {
+        (void)id;
+        if (ch->session != nullptr &&
+            ch->session->state() == deskmate::protocol::SessionState::Streaming &&
+            audio_target_device_ids_.count(ch->device_id) != 0) {
+          should_run = true;
+          break;
+        }
+      }
+    }
+    if (audio_capture_ != nullptr) {
+      already_running = audio_capture_->is_running();
+      current_mute = audio_capture_->mute_host();
+    }
+  }
+
+  if (!should_run) {
+    stop_audio_capture();
+    return;
+  }
+
+  if (already_running && current_mute == want_mute) {
+    std::lock_guard lock(mutex_);
+    audio_active_ = true;
+    return;
+  }
+
+  stop_audio_capture();
+  auto capture = std::make_unique<AudioCapture>();
+  const bool ok = capture->start(
+      want_mute,
+      [this](const uint8_t* pcm_data, size_t byte_count, uint64_t pts_us) {
+        if (pcm_data == nullptr || byte_count == 0) {
+          return;
+        }
+        std::vector<std::shared_ptr<LinkChannel>> targets;
+        {
+          std::lock_guard lock(mutex_);
+          if (!service_running_ || audio_target_device_ids_.empty()) {
+            return;
+          }
+          for (const auto& [id, ch] : channels_) {
+            (void)id;
+            if (ch->session != nullptr &&
+                ch->session->state() == deskmate::protocol::SessionState::Streaming &&
+                audio_target_device_ids_.count(ch->device_id) != 0) {
+              targets.push_back(ch);
+            }
+          }
+        }
+        for (const auto& ch : targets) {
+          std::vector<std::uint8_t> pcm(pcm_data, pcm_data + byte_count);
+          ch->session->submit_audio(std::move(pcm), pts_us);
+          {
+            std::lock_guard wlock(ch->wake_mutex);
+            ch->wakeup = true;
+          }
+          signal_channel(ch);
+        }
+      },
+      [this](const std::string& err) {
+        {
+          std::lock_guard lock(mutex_);
+          audio_error_ = err;
+          audio_active_ = false;
+        }
+        append_log("[audio] 音频采集异常: " + err);
+      });
+  std::lock_guard lock(mutex_);
+  if (ok) {
+    audio_capture_ = std::move(capture);
+    audio_active_ = true;
+    audio_error_.clear();
+  } else {
+    audio_active_ = false;
+  }
+}
+
 void HostController::set_touch_input_mode(TouchInputMode mode) {
   std::lock_guard lock(mutex_);
   touch_mode_ = mode;
@@ -2064,6 +2199,8 @@ void HostController::remove_device(const std::string& device_id) {
     manually_disconnected_ids_.erase(device_id);
     manually_disconnected_names_.erase(device_id);
     passively_disconnected_reasons_.erase(device_id);
+    audio_target_device_ids_.erase(device_id);
+    store_.prefs().audio_target_device_ids.erase(device_id);
     store_.remove(device_id);
   }
   for (auto& ch : to_disconnect) {
@@ -2072,6 +2209,7 @@ void HostController::remove_device(const std::string& device_id) {
     }
     wake_channel(ch);
   }
+  sync_audio_capture();
 }
 
 void HostController::retry() {
@@ -2120,6 +2258,9 @@ void HostController::notify_device_change() {
 }
 
 void HostController::handle_host_event(deskmate::protocol::HostEvent event) {
+  if (event == deskmate::protocol::HostEvent::WillSleep) {
+    stop_audio_capture();
+  }
   std::vector<std::shared_ptr<LinkChannel>> list;
   {
     std::lock_guard lock(mutex_);
@@ -2173,6 +2314,7 @@ void HostController::handle_system_resume() {
   append_log("[system] 系统从休眠恢复，唤醒 USB 扫描并刷新活跃采集");
   notify_device_change();
   refresh_active_captures_after_resume("power_resume");
+  sync_audio_capture();
 }
 
 void HostController::refresh_active_captures_after_resume(const char* source) {
@@ -2280,6 +2422,10 @@ HostUiState HostController::snapshot_ui_state() {
   }
   view.video_enabled = video_enabled_;
   view.input_enabled = allow_input_;
+  view.audio_target_device_ids = audio_target_device_ids_;
+  view.audio_mute_host = audio_mute_host_;
+  view.audio_active = audio_active_;
+  view.audio_error = audio_error_;
   view.touch_input_mode = touch_mode_;
   view.touch_capability =
       describe_touch_capability(touch_mode_, native_touch_available_);

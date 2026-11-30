@@ -42,6 +42,7 @@ endif()
 add_library(deskmate_client SHARED
     jni_bridge.cpp
     accessory_io.cpp
+    audio_player.cpp
     client_engine.cpp
     video_decoder.cpp
 )
@@ -52,6 +53,7 @@ target_include_directories(deskmate_client PRIVATE
 
 target_link_libraries(deskmate_client PRIVATE
     deskmate_platform_common
+    aaudio
     android
     log
     mediandk

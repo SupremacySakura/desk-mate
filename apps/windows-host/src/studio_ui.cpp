@@ -2720,7 +2720,96 @@ class StudioWindowController {
                 f_ui_10_.Get(), p.ink_muted);
     t.stroke_round(right_dock, 16.0F, p.hairline, 1.0F);
 
-    return y + dock_h + 14.0F;
+    y += dock_h + 14.0F;
+    return draw_audio_routing_card(t, x, y, w) + 14.0F;
+  }
+
+  float draw_audio_routing_card(const RenderTarget& t, float x, float y, float w) {
+    const ThemePalette& p = *t.theme;
+    int active_selected = 0;
+    for (const auto& s : state_.active_sessions) {
+      if (state_.audio_target_device_ids.count(s.device_id) != 0) {
+        ++active_selected;
+      }
+    }
+    const bool has_error = !state_.audio_error.empty();
+    const float header_h = 44.0F;
+    const float chips_h = state_.active_sessions.empty() ? 36.0F : 44.0F;
+    const float mute_h = 56.0F;
+    const float err_h = has_error ? 30.0F : 0.0F;
+    const float card_h = header_h + chips_h + mute_h + err_h;
+    const D2D1_RECT_F card = D2D1::RectF(x, y, x + w, y + card_h);
+    t.fill_round(card, 16.0F, p.surface);
+
+    t.draw_text("音频输出路由",
+                D2D1::RectF(x + 16.0F, y, x + 130.0F, y + header_h),
+                f_ui_12_b_.Get(), p.ink, DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    std::string audio_badge = "仅电脑播放";
+    Tone audio_tone = Tone::Neutral;
+    if (has_error) {
+      audio_badge = "音频异常";
+      audio_tone = Tone::Warning;
+    } else if (active_selected > 0) {
+      audio_badge = state_.audio_active
+                        ? ("正在输出至 " + std::to_string(active_selected) + " 台设备")
+                        : ("已选 " + std::to_string(active_selected) + " 台设备");
+      audio_tone = state_.audio_active ? Tone::Accent : Tone::Positive;
+    }
+    draw_status_badge(t, x + 124.0F, y + 11.0F, audio_badge, audio_tone,
+                      f_ui_10_b_.Get());
+    t.draw_text("支持单选或多选连接设备播放电脑音频",
+                D2D1::RectF(x + 280.0F, y, x + w - 16.0F, y + header_h),
+                f_ui_10_.Get(), p.ink_muted, DWRITE_TEXT_ALIGNMENT_TRAILING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
+    float cy = y + header_h;
+    t.line(x, cy, x + w, cy, p.soft_hairline, 1.0F);
+
+    if (state_.active_sessions.empty()) {
+      t.draw_text("连接设备后可选择音频输出目标（留空则仅使用电脑扬声器）",
+                  D2D1::RectF(x + 16.0F, cy, x + w - 16.0F, cy + chips_h),
+                  f_ui_11_.Get(), p.ink_muted, DWRITE_TEXT_ALIGNMENT_LEADING,
+                  DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
+    } else {
+      float bx = x + 16.0F;
+      const float by = cy + 7.0F;
+      const float bh = 30.0F;
+      for (const auto& s : state_.active_sessions) {
+        const bool sel = state_.audio_target_device_ids.count(s.device_id) != 0;
+        const std::string lbl = (sel ? "✓ " : "") + s.device_name;
+        const float bw = std::min(
+            220.0F, std::max(88.0F, std::ceil(res_.measure(lbl, f_ui_11_b_.Get()).width) + 24.0F));
+        if (bx + bw > x + w - 16.0F) {
+          break;
+        }
+        const D2D1_RECT_F chip = D2D1::RectF(bx, by, bx + bw, by + bh);
+        draw_segment_option(t, chip, lbl, sel, f_ui_11_b_.Get(),
+                            [this, dev_id = s.device_id, next = !sel] {
+                              controller_.set_audio_device_enabled(dev_id, next);
+                              refresh_now();
+                            });
+        bx += bw + 8.0F;
+      }
+    }
+    cy += chips_h;
+    t.line(x, cy, x + w, cy, p.soft_hairline, 1.0F);
+
+    cy = draw_toggle_row(t, x, cy, w, "路由时本机静音",
+                         "启用后电脑音频输出至设备时静音本机扬声器；全部断开自动恢复",
+                         state_.audio_mute_host, [this] {
+                           controller_.set_audio_mute_host(!state_.audio_mute_host);
+                           refresh_now();
+                         });
+
+    if (has_error) {
+      t.line(x, cy, x + w, cy, p.soft_hairline, 1.0F);
+      t.draw_text(state_.audio_error,
+                  D2D1::RectF(x + 16.0F, cy, x + w - 16.0F, cy + err_h),
+                  f_ui_10_.Get(), p.warning, DWRITE_TEXT_ALIGNMENT_LEADING,
+                  DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
+    }
+    t.stroke_round(card, 16.0F, p.hairline, 1.0F);
+    return y + card_h;
   }
 
   float draw_active_session_card(const RenderTarget& t, float x, float y,
@@ -3731,6 +3820,9 @@ class StudioWindowController {
         has_disconnected_banner) {
       h += 48.0F;
     }
+    if (!state_.active_sessions.empty()) {
+      h += 36.0F + static_cast<float>(state_.active_sessions.size()) * 29.0F;
+    }
     if (state_.active_sessions.size() > 1) {
       h += 28.0F + static_cast<float>(state_.active_sessions.size()) * 31.0F;
     }
@@ -3852,11 +3944,15 @@ class StudioWindowController {
     }
 
     // Controls card
+    const float audio_pop_h =
+        !state_.active_sessions.empty()
+            ? (36.0F + static_cast<float>(state_.active_sessions.size()) * 29.0F)
+            : 0.0F;
     const float multi_h =
         state_.active_sessions.size() > 1
             ? (28.0F + static_cast<float>(state_.active_sessions.size()) * 31.0F)
             : 0.0F;
-    const float ctrl_h = 40.0F + 50.0F + 66.0F + multi_h;
+    const float ctrl_h = 40.0F + 50.0F + 66.0F + audio_pop_h + multi_h;
     const D2D1_RECT_F ctrl = D2D1::RectF(pad, y, pad + w, y + ctrl_h);
     t.fill_round(ctrl, 14.0F, p.surface);
 
@@ -3907,6 +4003,43 @@ class StudioWindowController {
                                 refresh_now();
                               });
     y += 66.0F;
+
+    if (!state_.active_sessions.empty()) {
+      t.line(pad, y, pad + w, y, p.soft_hairline, 1.0F);
+      t.draw_text("音频输出（多选）",
+                  D2D1::RectF(pad + 12.0F, y + 6.0F, pad + 160.0F, y + 22.0F),
+                  f_ui_10_.Get(), p.ink_muted);
+      t.draw_text("本机静音",
+                  D2D1::RectF(pad + w - 108.0F, y + 5.0F, pad + w - 54.0F, y + 23.0F),
+                  f_ui_10_.Get(), p.ink_secondary,
+                  DWRITE_TEXT_ALIGNMENT_TRAILING,
+                  DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+      draw_hairline_toggle(t, pad + w - 50.0F, y + 4.0F, state_.audio_mute_host,
+                           [this] {
+                             controller_.set_audio_mute_host(!state_.audio_mute_host);
+                             refresh_now();
+                           });
+      y += 30.0F;
+      for (const auto& s : state_.active_sessions) {
+        const bool sel = state_.audio_target_device_ids.count(s.device_id) != 0;
+        const D2D1_RECT_F arow =
+            D2D1::RectF(pad + 12.0F, y, pad + w - 12.0F, y + 24.0F);
+        t.fill_round(arow, 8.0F, sel ? p.accent_soft : p.subtle);
+        t.stroke_round(arow, 8.0F, sel ? p.accent_border : p.soft_hairline, 1.0F);
+        t.draw_text((sel ? "✓ " : "") + s.device_name,
+                    D2D1::RectF(arow.left + 8.0F, arow.top, arow.right - 8.0F, arow.bottom),
+                    sel ? f_ui_10_b_.Get() : f_ui_10_.Get(),
+                    sel ? p.accent : p.ink_secondary,
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
+        t.add_hit(arow, [this, dev_id = s.device_id, next = !sel] {
+          controller_.set_audio_device_enabled(dev_id, next);
+          refresh_now();
+        });
+        y += 29.0F;
+      }
+      y += 6.0F;
+    }
 
     if (state_.active_sessions.size() > 1) {
       t.line(pad, y, pad + w, y, p.soft_hairline, 1.0F);

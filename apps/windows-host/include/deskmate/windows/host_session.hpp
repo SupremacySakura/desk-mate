@@ -41,6 +41,8 @@ class SessionLink final : public LinkSession {
 
   void submit_video(std::vector<std::uint8_t> annex_b, std::uint64_t pts_us,
                     bool keyframe) override;
+  void submit_audio(std::vector<std::uint8_t> pcm,
+                    std::uint64_t pts_us) override;
   [[nodiscard]] std::vector<deskmate::protocol::InputEvent> take_input()
       override;
   [[nodiscard]] std::uint32_t take_keyframe_request() override;
@@ -96,6 +98,7 @@ class SessionLink final : public LinkSession {
                          std::uint32_t config_id);
 
   static constexpr std::size_t kMaxPendingVideoFrames = 16;
+  static constexpr std::size_t kMaxPendingAudioFrames = 8;
 
   std::uint64_t link_id_;
   deskmate::platform::AoaIdentity identity_;
@@ -114,6 +117,9 @@ class SessionLink final : public LinkSession {
   mutable std::mutex video_mutex_;
   std::deque<PendingVideo> video_queue_;
   std::atomic<std::size_t> queued_video_frames_{0};
+  mutable std::mutex audio_mutex_;
+  std::deque<PendingAudio> audio_queue_;
+  std::atomic<std::size_t> queued_audio_frames_{0};
   std::atomic<bool> scheduler_congested_{false};
   std::atomic<std::size_t> pending_video_bytes_{0};
   std::atomic<std::uint64_t> submitted_{0};

@@ -30,6 +30,7 @@ inline constexpr std::uint64_t kDefaultPauseGraceTimeoutNs =
 inline constexpr std::size_t kDefaultVideoFragmentPayload = 32U * 1024U;
 inline constexpr std::size_t kMaxCapabilityItems = 8;
 inline constexpr std::size_t kMaxQueuedInputEvents = 256;
+inline constexpr std::size_t kMaxQueuedAudioFrames = 16;
 
 enum class VideoEncoder : std::uint8_t {
   H264 = 1,
@@ -130,6 +131,11 @@ struct ReceivedVideoFrame {
   std::vector<std::uint8_t> payload;
   std::uint64_t surface_generation{};
   std::optional<std::uint32_t> recovery_id;
+};
+
+struct ReceivedAudioFrame {
+  Header header{};
+  AudioFrame frame{};
 };
 
 class SurfaceReferenceOps {
@@ -261,6 +267,16 @@ enum class VideoSendStatus {
   Stopping,
   VideoUnavailable,
   IdrRequired,
+  EmptyPayload,
+  InvalidArgument,
+  SessionFailed,
+};
+
+enum class AudioSendStatus {
+  Sent,
+  NotStreaming,
+  Paused,
+  Stopping,
   EmptyPayload,
   InvalidArgument,
   SessionFailed,
@@ -498,6 +514,8 @@ class HostSession {
   [[nodiscard]] VideoSendStatus send_video_frame(
       std::span<const std::uint8_t> payload, std::uint64_t timestamp_us,
       bool keyframe);
+  [[nodiscard]] AudioSendStatus send_audio_frame(const AudioFrame& frame,
+                                                 std::uint64_t timestamp_us);
   // Returns only events accepted while `Streaming` and while input injection is
   // permitted by the current Host state.
   [[nodiscard]] std::vector<InputEvent> take_input_events();
@@ -536,6 +554,7 @@ class DeviceSession {
   void complete_stop();
   void stop();
   [[nodiscard]] std::vector<ReceivedVideoFrame> take_video_frames();
+  [[nodiscard]] std::vector<ReceivedAudioFrame> take_audio_frames();
   [[nodiscard]] SessionCommandStatus send_input(const InputEvent& event);
   [[nodiscard]] SessionCommandStatus request_idr();
   [[nodiscard]] bool recovery_gated() const;

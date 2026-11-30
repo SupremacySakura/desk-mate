@@ -118,6 +118,12 @@ final class AppController: NSObject, NSApplicationDelegate {
     private var displayPosition: DisplayPosition = .right
     private var videoEnabled = true
     private var allowInput = true
+    private var audioTargetDeviceIDs: Set<String> = []
+    private var audioMuteHost = false
+    private var audioError: String? = nil
+    private var audioPipeline: AudioCapturePipeline?
+    private let audioRoutingLock = NSLock()
+    private var activeAudioLinkIDs: [UInt64] = []
     private var touchInputMode: TouchInputMode = .compatibleGestures
     private var touchCapability = InputInjector.capabilityStatus()
     private let startupManager = StartupServiceManager()
@@ -132,6 +138,8 @@ final class AppController: NSObject, NSApplicationDelegate {
     private static let autoVirtualPreference = "autoVirtualDisplay"
     private static let positionPreference = "virtualDisplayPosition"
     private static let inputPreference = "allowReverseInput"
+    private static let audioTargetsPreference = "audioTargetDeviceIDs"
+    private static let audioMuteHostPreference = "audioMuteHost"
     private static let touchModePreference = "touchInputMode"
     private static let autoStartPreference = "autoStartService"
 
@@ -181,6 +189,12 @@ final class AppController: NSObject, NSApplicationDelegate {
             self.allowInput = UserDefaults.standard.bool(forKey: Self.inputPreference)
         } else {
             self.allowInput = true
+        }
+        if let savedAudioTargets = UserDefaults.standard.stringArray(forKey: Self.audioTargetsPreference) {
+            self.audioTargetDeviceIDs = Set(savedAudioTargets)
+        }
+        if UserDefaults.standard.object(forKey: Self.audioMuteHostPreference) != nil {
+            self.audioMuteHost = UserDefaults.standard.bool(forKey: Self.audioMuteHostPreference)
         }
         if let rawMode = UserDefaults.standard.string(forKey: Self.touchModePreference),
            let parsedMode = TouchInputMode(rawValue: rawMode) {
@@ -370,6 +384,7 @@ final class AppController: NSObject, NSApplicationDelegate {
             NSLog("DeskMate: host event %d not applied (status %d)", Int32(event), status)
         }
         if event == DM_HOST_EVENT_WILL_SLEEP {
+            stopAudioCapture()
             for channel in channels.values {
                 channel.captureWanted = false
                 stopCapture(for: channel, destroyAutoDisplay: true, immediate: true)
@@ -382,6 +397,7 @@ final class AppController: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        stopAudioCapture()
         if let activityToken {
             ProcessInfo.processInfo.endActivity(activityToken)
             self.activityToken = nil
@@ -435,6 +451,8 @@ final class AppController: NSObject, NSApplicationDelegate {
             model: windowModel,
             setVideo: { [weak self] enabled in self?.setVideo(enabled) },
             setInput: { [weak self] enabled in self?.setInput(enabled) },
+            setAudioDeviceEnabled: { [weak self] deviceID, enabled in self?.setAudioDeviceEnabled(deviceID, enabled) },
+            setAudioMuteHost: { [weak self] muted in self?.setAudioMuteHost(muted) },
             setTouchInputMode: { [weak self] mode in self?.setTouchInputMode(mode) },
             setPosition: { [weak self] pos in self?.setPosition(pos, for: self?.activeTargetLinkID()) },
             selectLink: { [weak self] linkID in self?.selectLink(linkID) },
@@ -531,6 +549,81 @@ final class AppController: NSObject, NSApplicationDelegate {
             openPermission(screen: false)
         }
         syncWindow()
+    }
+
+    private func setAudioDeviceEnabled(_ deviceID: String, _ enabled: Bool) {
+        guard !deviceID.isEmpty else { return }
+        if enabled {
+            audioTargetDeviceIDs.insert(deviceID)
+        } else {
+            audioTargetDeviceIDs.remove(deviceID)
+        }
+        UserDefaults.standard.set(Array(audioTargetDeviceIDs).sorted(), forKey: Self.audioTargetsPreference)
+        audioError = nil
+        syncAudioCapture()
+        syncWindow()
+    }
+
+    private func setAudioMuteHost(_ muted: Bool) {
+        audioMuteHost = muted
+        UserDefaults.standard.set(muted, forKey: Self.audioMuteHostPreference)
+        audioError = nil
+        syncAudioCapture()
+        syncWindow()
+    }
+
+    private func stopAudioCapture() {
+        audioRoutingLock.lock()
+        activeAudioLinkIDs.removeAll()
+        audioRoutingLock.unlock()
+        audioPipeline?.stop()
+        audioPipeline = nil
+    }
+
+    private func syncAudioCapture() {
+        guard serviceRunning, !options.dryRun, bridge != nil else {
+            stopAudioCapture()
+            return
+        }
+        let targetLinks = channels.values
+            .filter { $0.bridgeState == "streaming" && !$0.removedFromBridge && !$0.deviceID.isEmpty && audioTargetDeviceIDs.contains($0.deviceID) }
+            .map(\.linkID)
+            .sorted()
+        audioRoutingLock.lock()
+        activeAudioLinkIDs = targetLinks
+        audioRoutingLock.unlock()
+
+        guard !targetLinks.isEmpty else {
+            stopAudioCapture()
+            return
+        }
+
+        if audioPipeline == nil {
+            audioPipeline = AudioCapturePipeline(
+                onPacket: { [weak self] pcm, sampleRate, channels, ptsUs in
+                    guard let self, let bridge = self.bridge else { return }
+                    self.audioRoutingLock.lock()
+                    let links = self.activeAudioLinkIDs
+                    self.audioRoutingLock.unlock()
+                    guard !links.isEmpty else { return }
+                    pcm.withUnsafeBytes { raw in
+                        guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return }
+                        for linkID in links {
+                            _ = dm_bridge_submit_audio_for_link(bridge, linkID, base, pcm.count, sampleRate, channels, ptsUs)
+                        }
+                    }
+                },
+                onError: { [weak self] message in
+                    DispatchQueue.main.async {
+                        self?.audioError = message
+                        self?.syncWindow()
+                    }
+                }
+            )
+        }
+        if let pipeline = audioPipeline, !pipeline.isRunning || pipeline.isMutingLocalSpeakers != audioMuteHost {
+            pipeline.start(muteLocalSpeakers: audioMuteHost)
+        }
     }
 
     private func setTouchInputMode(_ mode: TouchInputMode) {
@@ -811,6 +904,8 @@ final class AppController: NSObject, NSApplicationDelegate {
             refreshDisplays: { [weak self] in self?.syncWindow() },
             setVideo: { [weak self] enabled in self?.setVideo(enabled) },
             setInput: { [weak self] enabled in self?.setInput(enabled) },
+            setAudioDeviceEnabled: { [weak self] deviceID, enabled in self?.setAudioDeviceEnabled(deviceID, enabled) },
+            setAudioMuteHost: { [weak self] muted in self?.setAudioMuteHost(muted) },
             setTouchInputMode: { [weak self] mode in self?.setTouchInputMode(mode) },
             openTrackpadSettings: { [weak self] in self?.openTrackpadSettings() },
             openPermission: { [weak self] screen in self?.openPermission(screen: screen) },
@@ -877,6 +972,7 @@ final class AppController: NSObject, NSApplicationDelegate {
             guard serviceRunning else { return }
             serviceTransitioning = true
             serviceRunning = false
+            stopAudioCapture()
             let activeChannels = allActiveChannelsSorted()
             channels.removeAll()
             selectedLinkID = nil
@@ -1191,6 +1287,10 @@ final class AppController: NSObject, NSApplicationDelegate {
         view.inputPermission = cachedInputPermission
         view.videoEnabled = videoEnabled
         view.inputEnabled = allowInput && view.inputPermission
+        view.audioTargetDeviceIDs = audioTargetDeviceIDs
+        view.audioMuteHost = audioMuteHost
+        view.audioActive = audioPipeline?.isRunning ?? false
+        view.audioError = audioError
         view.touchInputMode = touchInputMode
         view.touchCapability = touchCapability
         view.autoVirtualDisplay = autoVirtualDisplay
@@ -1559,6 +1659,7 @@ final class AppController: NSObject, NSApplicationDelegate {
             }
             updateLiveMetrics(for: channel)
         }
+        syncAudioCapture()
         syncWindow()
         updateStatusIcon()
         reportProgress()

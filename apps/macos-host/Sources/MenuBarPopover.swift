@@ -50,6 +50,8 @@ struct MenuBarPopoverView: View {
     @ObservedObject var model: HostWindowModel
     let setVideo: (Bool) -> Void
     let setInput: (Bool) -> Void
+    let setAudioDeviceEnabled: (String, Bool) -> Void
+    let setAudioMuteHost: (Bool) -> Void
     let setTouchInputMode: (TouchInputMode) -> Void
     let setPosition: (DisplayPosition) -> Void
     let selectLink: (UInt64) -> Void
@@ -324,6 +326,60 @@ struct MenuBarPopoverView: View {
                     }
                     .padding(.horizontal, 12)
                     .padding(.vertical, 9)
+
+                    if !state.activeSessions.isEmpty {
+                        Rectangle().fill(StudioPalette.softHairline).frame(height: 1.0)
+
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack {
+                                Text("音频输出")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(StudioPalette.inkMuted)
+                                Spacer()
+                                Text("本机静音")
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(StudioPalette.inkSecondary)
+                                StudioHairlineToggle(isOn: state.audioMuteHost) {
+                                    setAudioMuteHost(!state.audioMuteHost)
+                                }
+                            }
+
+                            ForEach(state.activeSessions) { session in
+                                let enabled = !session.deviceID.isEmpty && state.audioTargetDeviceIDs.contains(session.deviceID)
+                                Button {
+                                    if !session.deviceID.isEmpty {
+                                        setAudioDeviceEnabled(session.deviceID, !enabled)
+                                    }
+                                } label: {
+                                    HStack(spacing: 6) {
+                                        Image(systemName: enabled ? "speaker.wave.2.fill" : "speaker.slash")
+                                            .font(.system(size: 10.5, weight: .medium))
+                                        Text(session.deviceName)
+                                            .font(.system(size: 11.5, weight: enabled ? .semibold : .regular))
+                                            .lineLimit(1)
+                                        Spacer()
+                                        Text(enabled ? "播放中" : "关闭")
+                                            .font(.system(size: 10))
+                                            .foregroundStyle(enabled ? StudioPalette.accent : StudioPalette.inkMuted)
+                                    }
+                                    .foregroundStyle(enabled ? StudioPalette.accent : StudioPalette.inkSecondary)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 5)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                            .fill(enabled ? StudioPalette.accentSoft : StudioPalette.subtleSurface)
+                                    )
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                            .stroke(enabled ? StudioPalette.accentBorder : StudioPalette.softHairline, lineWidth: 1.0)
+                                    )
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 9)
+                    }
 
                     if state.activeSessions.count > 1 {
                         Rectangle().fill(StudioPalette.softHairline).frame(height: 1.0)

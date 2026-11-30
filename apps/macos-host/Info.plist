@@ -30,6 +30,8 @@
 	<true/>
 	<key>NSScreenCaptureUsageDescription</key>
 	<string>DeskMate captures the DeskMate Extended Display to send it to your tablet.</string>
+	<key>NSAudioCaptureUsageDescription</key>
+	<string>DeskMate captures system audio to play it on the connected tablet or phone you select.</string>
 	<key>NSAccessibilityUsageDescription</key>
 	<string>DeskMate injects pointer and scroll events from your tablet into the Extended Display.</string>
 </dict>

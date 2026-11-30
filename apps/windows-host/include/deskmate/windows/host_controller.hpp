@@ -1,6 +1,7 @@
 #pragma once
 
 #include "deskmate/windows/aoa_links.hpp"
+#include "deskmate/windows/audio_capture.hpp"
 #include "deskmate/windows/capture_encoder.hpp"
 #include "deskmate/windows/host_state.hpp"
 #include "deskmate/windows/input_injector.hpp"
@@ -52,6 +53,8 @@ class HostController {
   void set_service_running(bool enabled);
   void set_video_enabled(bool enabled);
   void set_input_enabled(bool enabled);
+  void set_audio_device_enabled(const std::string& device_id, bool enabled);
+  void set_audio_mute_host(bool muted);
   void set_touch_input_mode(TouchInputMode mode);
   void set_auto_virtual_display(bool enabled);
   void choose_monitor(std::uintptr_t handle);
@@ -145,6 +148,8 @@ class HostController {
   void reap_finished_channels();
   void ensure_capture_for_channel(const std::shared_ptr<LinkChannel>& ch);
   void stop_capture_for_channel(const std::shared_ptr<LinkChannel>& ch);
+  void sync_audio_capture();
+  void stop_audio_capture();
   void restart_all_captures();
   void refresh_active_captures_after_resume(const char* source);
   void rearrange_monitors();
@@ -188,6 +193,11 @@ class HostController {
   std::atomic<bool> video_enabled_{true};
   std::atomic<bool> allow_input_{true};
   std::atomic<bool> screen_locked_{false};
+  std::set<std::string> audio_target_device_ids_;
+  bool audio_mute_host_{false};
+  bool audio_active_{false};
+  std::string audio_error_;
+  std::unique_ptr<AudioCapture> audio_capture_;
   TouchInputMode touch_mode_{TouchInputMode::CompatibleGestures};
   std::atomic<TouchInputMode> touch_mode_atomic_{
       TouchInputMode::CompatibleGestures};

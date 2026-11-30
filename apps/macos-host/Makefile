@@ -28,6 +28,8 @@ LIBUSB_PREFIX ?= /opt/homebrew
 
 FRAMEWORKS := \
 	-framework AppKit \
+	-framework AudioToolbox \
+	-framework CoreAudio \
 	-framework CoreGraphics \
 	-framework CoreMedia \
 	-framework CoreVideo \

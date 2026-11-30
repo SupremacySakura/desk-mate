@@ -406,33 +406,36 @@ void test_stream_handles_split_and_coalesced_messages() {
   CHECK_EQ(events[1].payload, std::vector<std::uint8_t>({0xAA, 0xBB, 0xCC, 0xDD}));
 }
 
-void test_unsupported_audio_is_discarded_and_stream_continues() {
+void test_audio_payload_round_trip_and_stream_delivery() {
   constexpr std::uint32_t kSession = 0x55667788;
-  Header audio_header;
-  audio_header.type = static_cast<std::uint8_t>(MessageType::Audio);
-  audio_header.session_nonce = kSession;
-  audio_header.seq = 1;
-  audio_header.payload_len = 64;
-  const auto audio = deskmate::protocol::encode_header(audio_header);
+  deskmate::protocol::AudioFrame frame;
+  frame.codec = deskmate::protocol::AudioCodec::PcmS16Le;
+  frame.channels = 2;
+  frame.sample_rate_hz = 48000;
+  frame.data = {0x01, 0x02, 0x03, 0x04, 0x10, 0x20, 0x30, 0x40};
 
+  const auto encoded_payload = deskmate::protocol::encode_audio_payload(frame);
+  CHECK(encoded_payload);
+  CHECK_EQ(encoded_payload.value().size(), 16U);
+
+  const auto audio = encode_or_fail(make_packet(
+      MessageType::Audio, kSession, 0, 1, encoded_payload.value(), 0, 1, 0, 999));
   const auto control = encode_or_fail(
       make_packet(MessageType::Control, kSession, 0, 2, {0x44, 0x55}));
   MessageStreamDecoder decoder(StreamDecoderConfig{kSession, 0});
-  auto events = decoder.feed(audio);
-  CHECK_EQ(events.size(), 1U);
-  CHECK_EQ(static_cast<int>(events[0].kind),
-           static_cast<int>(StreamEventKind::RejectedMessage));
-  CHECK_EQ(static_cast<int>(events[0].error.code),
-           static_cast<int>(ErrorCode::UnsupportedMessageType));
+  const auto events = decoder.feed(concat({audio, control}));
   CHECK(!decoder.failed());
-
-  std::vector<std::uint8_t> rest(64, 0);
-  rest.insert(rest.end(), control.begin(), control.end());
-  events = decoder.feed(rest);
-  CHECK_EQ(events.size(), 1U);
+  CHECK_EQ(events.size(), 2U);
   CHECK_EQ(static_cast<int>(events[0].kind), static_cast<int>(StreamEventKind::Message));
-  CHECK_EQ(events[0].payload, std::vector<std::uint8_t>({0x44, 0x55}));
-  CHECK(!decoder.failed());
+  CHECK_EQ(events[0].header.type, static_cast<std::uint8_t>(MessageType::Audio));
+  CHECK_EQ(events[0].header.timestamp_us, 999U);
+  const auto decoded = deskmate::protocol::decode_audio_payload(events[0].payload);
+  CHECK(decoded);
+  CHECK_EQ(decoded.value().channels, 2U);
+  CHECK_EQ(decoded.value().sample_rate_hz, 48000U);
+  CHECK_EQ(decoded.value().data, frame.data);
+  CHECK_EQ(static_cast<int>(events[1].kind), static_cast<int>(StreamEventKind::Message));
+  CHECK_EQ(events[1].payload, std::vector<std::uint8_t>({0x44, 0x55}));
 }
 
 void test_invalid_header_is_rejected_before_payload_arrives() {
@@ -1236,8 +1239,8 @@ int main(int argc, char** argv) {
   const std::vector<TestCase> tests{
       {"header has explicit little-endian layout", test_header_has_explicit_little_endian_layout},
       {"stream handles split and coalesced messages", test_stream_handles_split_and_coalesced_messages},
-      {"unsupported audio is discarded and stream continues",
-       test_unsupported_audio_is_discarded_and_stream_continues},
+      {"audio payload round trip and stream delivery",
+       test_audio_payload_round_trip_and_stream_delivery},
       {"invalid header is rejected before payload arrives",
        test_invalid_header_is_rejected_before_payload_arrives},
       {"video fragments reassemble out of order", test_video_fragments_reassemble_out_of_order},

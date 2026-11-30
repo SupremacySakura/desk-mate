@@ -63,6 +63,11 @@ int32_t dm_bridge_submit_video(DMBridge *bridge, const uint8_t *data, size_t siz
 int32_t dm_bridge_submit_video_for_link(DMBridge *bridge, uint64_t link_id,
                                         const uint8_t *data, size_t size,
                                         uint64_t pts_us, int32_t keyframe);
+/* Queues one PCM S16LE audio frame (e.g., 10ms @ 48kHz stereo = 1920 bytes). Safe to call from any thread. */
+int32_t dm_bridge_submit_audio_for_link(DMBridge *bridge, uint64_t link_id,
+                                        const uint8_t *pcm_data, size_t size,
+                                        uint32_t sample_rate_hz,
+                                        uint8_t channels, uint64_t pts_us);
 
 /* Drains accepted input events. Returns the number written. */
 int32_t dm_bridge_take_input(DMBridge *bridge, DMInputEvent *out, int32_t capacity);

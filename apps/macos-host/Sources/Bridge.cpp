@@ -958,6 +958,11 @@ struct DeviceLink : public std::enable_shared_from_this<DeviceLink> {
     bool keyframe{};
   };
 
+  struct PendingAudio {
+    deskmate::protocol::AudioFrame frame;
+    std::uint64_t pts_us{};
+  };
+
   DMBridge *bridge = nullptr;
   std::uint64_t link_id = 0;
 
@@ -977,6 +982,7 @@ struct DeviceLink : public std::enable_shared_from_this<DeviceLink> {
   std::condition_variable wake_cv;
   bool rx_wakeup = false;
   std::deque<PendingVideo> video_queue;
+  std::deque<PendingAudio> audio_queue;
   std::atomic<std::uint64_t> frames_dropped_backlog{0};
 
   std::mutex input_mutex;
@@ -1610,6 +1616,7 @@ void start_session(const std::shared_ptr<DeviceLink> &link) {
   {
     std::lock_guard video_lock(link->video_mutex);
     link->video_queue.clear();
+    link->audio_queue.clear();
   }
   std::lock_guard lock(link->session_mutex);
   link->negotiated_width.store(0);
@@ -1658,6 +1665,7 @@ void teardown_link(const std::shared_ptr<DeviceLink> &link) {
   {
     std::lock_guard lock(link->video_mutex);
     link->video_queue.clear();
+    link->audio_queue.clear();
   }
   {
     std::lock_guard lock(link->snapshot_mutex);
@@ -1747,10 +1755,15 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
           terminal = true;
         } else {
           std::deque<DeviceLink::PendingVideo> batch;
+          std::deque<DeviceLink::PendingAudio> audio_batch;
           {
             std::lock_guard video_lock(link->video_mutex);
             batch.swap(link->video_queue);
+            audio_batch.swap(link->audio_queue);
             link->rx_wakeup = false;
+          }
+          for (const DeviceLink::PendingAudio &audio : audio_batch) {
+            (void)link->session->send_audio_frame(audio.frame, audio.pts_us);
           }
           for (const DeviceLink::PendingVideo &frame : batch) {
             const auto status = link->session->send_video_frame(
@@ -1986,7 +1999,8 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
           return link->stop_requested.load() ||
                  link->disconnect_requested.load() ||
                  link->bridge->stop_requested.load() ||
-                 !link->video_queue.empty() || link->rx_wakeup;
+                 !link->video_queue.empty() || !link->audio_queue.empty() ||
+                 link->rx_wakeup;
         });
       }
     }
@@ -2057,6 +2071,7 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
       {
         std::lock_guard lock(link->video_mutex);
         link->video_queue.clear();
+        link->audio_queue.clear();
       }
       {
         std::lock_guard lock(link->snapshot_mutex);
@@ -2873,6 +2888,35 @@ int32_t dm_bridge_submit_video(DMBridge *bridge, const std::uint8_t *data,
   }
   return dm_bridge_submit_video_for_link(bridge, link->link_id, data, size,
                                          pts_us, keyframe);
+}
+
+int32_t dm_bridge_submit_audio_for_link(DMBridge *bridge, uint64_t link_id,
+                                        const uint8_t *pcm_data, size_t size,
+                                        uint32_t sample_rate_hz,
+                                        uint8_t channels, uint64_t pts_us) {
+  if (bridge == nullptr || pcm_data == nullptr || size == 0) {
+    return -1;
+  }
+  auto link = find_link(bridge, link_id);
+  if (link == nullptr) {
+    return -1;
+  }
+  {
+    std::lock_guard lock(link->video_mutex);
+    constexpr std::size_t kMaxPendingAudio = 8;
+    while (link->audio_queue.size() >= kMaxPendingAudio) {
+      link->audio_queue.pop_front();
+    }
+    DeviceLink::PendingAudio pending;
+    pending.frame.codec = deskmate::protocol::AudioCodec::PcmS16Le;
+    pending.frame.channels = channels;
+    pending.frame.sample_rate_hz = sample_rate_hz;
+    pending.frame.data.assign(pcm_data, pcm_data + size);
+    pending.pts_us = pts_us;
+    link->audio_queue.push_back(std::move(pending));
+  }
+  link->wake_cv.notify_one();
+  return 0;
 }
 
 int32_t dm_bridge_take_input_for_link(DMBridge *bridge, uint64_t link_id,

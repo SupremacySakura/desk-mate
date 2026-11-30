@@ -50,6 +50,8 @@ struct HostPreferences {
   bool auto_check_updates{true};
   std::string update_mirror_prefix;
   std::string preferred_monitor_name;
+  std::set<std::string> audio_target_device_ids;
+  bool audio_mute_host{false};
   std::vector<PairedDevice> paired_devices;
 };
 
@@ -170,6 +172,10 @@ struct HostUiState {
 
   bool video_enabled{true};
   bool input_enabled{true};
+  std::set<std::string> audio_target_device_ids;
+  bool audio_mute_host{false};
+  bool audio_active{false};
+  std::string audio_error;
   TouchInputMode touch_input_mode{TouchInputMode::CompatibleGestures};
   TouchCapabilityStatus touch_capability;
 

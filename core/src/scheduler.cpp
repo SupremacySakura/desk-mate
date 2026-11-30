@@ -122,6 +122,18 @@ void HostSendScheduler::enqueue_priority(std::vector<std::uint8_t> packet) {
   priority_.push_back(std::move(packet));
 }
 
+void HostSendScheduler::enqueue_audio_packet(std::vector<std::uint8_t> packet) {
+  if (stopping_ || packet.empty()) {
+    return;
+  }
+  const std::size_t max_packets =
+      std::max<std::size_t>(1U, config_.max_pending_audio_packets);
+  while (audio_.size() >= max_packets) {
+    audio_.pop_front();
+  }
+  audio_.push_back(std::move(packet));
+}
+
 SchedulerQueueStatus HostSendScheduler::enqueue_video_frame(
     std::vector<std::vector<std::uint8_t>> fragments) {
   ScheduledVideoFrame frame;
@@ -262,6 +274,16 @@ void HostSendScheduler::pump() {
     return;
   }
 
+  while (!audio_.empty()) {
+    active_ = std::move(audio_.front());
+    audio_.pop_front();
+    active_offset_ = 0;
+    write_active();
+    if (stopping_ || active_.has_value()) {
+      return;
+    }
+  }
+
   check_oldest_unsent_frame_age();
   std::size_t submitted = 0;
   while (submitted < config_.max_video_urbs) {
@@ -282,6 +304,7 @@ void HostSendScheduler::pump() {
 void HostSendScheduler::pump_priority() {
   if (stopping_) {
     priority_.clear();
+    audio_.clear();
     video_.clear();
     active_.reset();
     active_offset_ = 0;
@@ -310,6 +333,10 @@ void HostSendScheduler::discard_pending_video_frames() noexcept {
   video_.clear();
 }
 
+void HostSendScheduler::discard_pending_audio_packets() noexcept {
+  audio_.clear();
+}
+
 void HostSendScheduler::discard_unstarted_video_frames() noexcept {
   auto frame = video_.begin();
   while (frame != video_.end()) {
@@ -328,6 +355,7 @@ void HostSendScheduler::clear_started_video_streams() noexcept {
 void HostSendScheduler::begin_stopping() noexcept {
   stopping_ = true;
   priority_.clear();
+  audio_.clear();
   video_.clear();
   active_.reset();
   active_recovery_id_.reset();
@@ -344,7 +372,8 @@ bool HostSendScheduler::has_started_video_stream(
 }
 
 bool HostSendScheduler::idle() const noexcept {
-  return priority_.empty() && video_.empty() && !active_.has_value();
+  return priority_.empty() && audio_.empty() && video_.empty() &&
+         !active_.has_value();
 }
 
 std::size_t HostSendScheduler::pending_video_bytes() const noexcept {
@@ -454,7 +483,8 @@ void HostSendScheduler::request_recovery(IdrRequestReason reason) {
 }
 
 bool HostSendScheduler::has_pending_output() const noexcept {
-  return !priority_.empty() || !video_.empty() || active_.has_value();
+  return !priority_.empty() || !audio_.empty() || !video_.empty() ||
+         active_.has_value();
 }
 
 std::optional<std::vector<std::uint8_t>>

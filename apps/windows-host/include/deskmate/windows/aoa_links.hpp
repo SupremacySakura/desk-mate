@@ -62,6 +62,11 @@ struct PendingVideo {
   bool keyframe{};
 };
 
+struct PendingAudio {
+  std::vector<std::uint8_t> pcm;
+  std::uint64_t pts_us{};
+};
+
 class LinkSession {
  public:
   virtual ~LinkSession() = default;
@@ -75,6 +80,11 @@ class LinkSession {
 
   virtual void submit_video(std::vector<std::uint8_t> annex_b,
                             std::uint64_t pts_us, bool keyframe) = 0;
+  virtual void submit_audio(std::vector<std::uint8_t> pcm,
+                            std::uint64_t pts_us) {
+    (void)pcm;
+    (void)pts_us;
+  }
   [[nodiscard]] virtual std::vector<deskmate::protocol::InputEvent>
   take_input() = 0;
   [[nodiscard]] virtual std::uint32_t take_keyframe_request() = 0;
