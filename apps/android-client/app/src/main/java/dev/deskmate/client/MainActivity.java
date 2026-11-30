@@ -156,6 +156,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private boolean activityResumed = true;
     private long displayStallSince;
     private long displayStallLastRendered;
+    private long displayStallLastReceived;
     private long displayReconnectBaselineRendered;
     private boolean displayReconnectSawTransition;
     private boolean displayAutoReconnectAttempted;
@@ -472,6 +473,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private void resetDisplayStallWatchdog() {
         displayStallSince = 0L;
         displayStallLastRendered = 0L;
+        displayStallLastReceived = 0L;
         displayReconnectBaselineRendered = 0L;
         displayReconnectSawTransition = false;
         displayAutoReconnectAttempted = false;
@@ -538,6 +540,24 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         }
         if (link.state == AccessoryLink.State.CONNECTED && engine != null) {
             updateTelemetry(engine);
+            if ("disconnected".equals(engine.session) ||
+                "stopped".equals(engine.session) ||
+                "failed".equals(engine.session)) {
+                frameReady = false;
+                fps = 0;
+                bitrateMbps = 0.0;
+                applyWindowPreferredRefreshRate(0.0f);
+                if (page == Page.DISPLAY) {
+                    enteredThisLink = false;
+                    resetDisplayStallWatchdog();
+                    syncTouchCapture();
+                    navigate(Page.HOME);
+                    return;
+                }
+                syncTouchCapture();
+                renderAll();
+                return;
+            }
             if ("streaming".equals(engine.session) &&
                 "attached".equals(engine.surface) &&
                 engine.decoderRendered > 0L) {
@@ -559,8 +579,11 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 final boolean sessionPaused = "paused".equals(engine.session);
                 final boolean surfaceAttached = "attached".equals(engine.surface);
                 final long renderedNow = engine.decoderRendered;
+                final long receivedNow = engine.framesReceived;
                 if (!activityResumed || !surfaceAttached || sessionPaused) {
                     displayStallSince = 0L;
+                    displayStallLastRendered = renderedNow;
+                    displayStallLastReceived = receivedNow;
                 } else if (displayAutoReconnectAttempted) {
                     if (!sessionStreaming || renderedNow < displayReconnectBaselineRendered) {
                         displayReconnectSawTransition = true;
@@ -571,6 +594,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                         (fps > 0 || renderedNow != displayStallLastRendered);
                     if (recovered) {
                         displayStallLastRendered = renderedNow;
+                        displayStallLastReceived = receivedNow;
                         displayStallSince = 0L;
                         displayAutoReconnectAttempted = false;
                         displayAutoReconnectAt = 0L;
@@ -582,18 +606,30 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                         navigate(Page.HOME);
                         return;
                     }
-                } else if (sessionStreaming && (fps > 0 || renderedNow > displayStallLastRendered)) {
+                } else if (sessionStreaming && (fps > 0 || renderedNow > displayStallLastRendered ||
+                           receivedNow <= displayStallLastReceived)) {
                     displayStallLastRendered = renderedNow;
+                    displayStallLastReceived = receivedNow;
                     displayStallSince = 0L;
                 } else {
                     if (displayStallSince == 0L) {
                         displayStallSince = nowMs;
                         displayStallLastRendered = renderedNow;
+                        displayStallLastReceived = receivedNow;
                     }
                     final long stallLimit = sessionStreaming
                         ? DISPLAY_STALL_TIMEOUT_MS
                         : DISPLAY_DISCONNECTED_TIMEOUT_MS;
                     if (nowMs - displayStallSince >= stallLimit) {
+                        if (!sessionStreaming) {
+                            resetDisplayStallWatchdog();
+                            frameReady = false;
+                            enteredThisLink = false;
+                            applyWindowPreferredRefreshRate(0.0f);
+                            syncTouchCapture();
+                            navigate(Page.HOME);
+                            return;
+                        }
                         displayAutoReconnectAttempted = true;
                         displayAutoReconnectAt = nowMs;
                         displayReconnectBaselineRendered = renderedNow;
@@ -811,7 +847,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         shellContainer.setVisibility(View.VISIBLE);
 
         final String structureKey = palette.dark + "|" + compactLayout + "|" + page.name()
-            + "|" + link.state.name() + "|" + frameReady + "|" + codecChangedWhileConnected
+            + "|" + link.state.name() + "|" + frameReady + "|" + isDisconnected()
+            + "|" + isPeerDisconnected() + "|" + codecChangedWhileConnected
             + "|" + refreshChangedWhileConnected + "|" + isPhone;
         if (!structureKey.equals(lastStructureKey)) {
             lastStructureKey = structureKey;
@@ -1048,6 +1085,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             if (link.state == AccessoryLink.State.ERROR) {
                 col.addView(makePrimaryButton("重试 USB 连接", true,
                     () -> accessoryLink.retry()), bottomMarginLp(14f));
+            } else if (isDisconnected()) {
+                col.addView(makePrimaryButton("重新连接", true,
+                    this::triggerReconnect), bottomMarginLp(14f));
             } else if (frameReady) {
                 col.addView(makePrimaryButton(
                     isPhone ? "进入横屏扩展桌面" : "进入扩展桌面",
@@ -1057,7 +1097,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             if (link.state == AccessoryLink.State.SEARCHING ||
                 link.state == AccessoryLink.State.AUTHORIZING) {
                 col.addView(buildConnectionGuideCard());
-            } else if (link.state == AccessoryLink.State.CONNECTED) {
+            } else if (link.state == AccessoryLink.State.CONNECTED && !isDisconnected()) {
                 col.addView(buildLiveSpecCard());
             }
 
@@ -1086,13 +1126,16 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         if (link.state == AccessoryLink.State.SEARCHING ||
             link.state == AccessoryLink.State.AUTHORIZING) {
             rightCol.addView(buildConnectionGuideCard(), bottomMarginLp(14f));
-        } else if (link.state == AccessoryLink.State.CONNECTED) {
+        } else if (link.state == AccessoryLink.State.CONNECTED && !isDisconnected()) {
             rightCol.addView(buildLiveSpecCard(), bottomMarginLp(14f));
         }
 
         if (link.state == AccessoryLink.State.ERROR) {
             rightCol.addView(makePrimaryButton("重试 USB 连接", false,
                 () -> accessoryLink.retry()), bottomMarginLp(14f));
+        } else if (isDisconnected()) {
+            rightCol.addView(makePrimaryButton("重新连接", false,
+                this::triggerReconnect), bottomMarginLp(14f));
         } else if (frameReady) {
             rightCol.addView(makePrimaryButton("进入扩展桌面", false,
                 () -> navigate(Page.DISPLAY)), bottomMarginLp(14f));
@@ -1740,7 +1783,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             topStatusDotView.setBackground(StudioDrawables.circleDot(dotColor));
         }
         if (topStatusBadgeView != null && topStatusTextView != null) {
-            final String badgeKey = palette.dark + "|" + shortStatusLabel() + "|" + link.state.name() + "|" + frameReady;
+            final String badgeKey = palette.dark + "|" + shortStatusLabel() + "|" + link.state.name()
+                + "|" + frameReady + "|" + isDisconnected() + "|" + isPeerDisconnected();
             setTextIfChanged(topStatusTextView, shortStatusLabel());
             if (!badgeKey.equals(lastBadgeStateKey)) {
                 lastBadgeStateKey = badgeKey;
@@ -1751,6 +1795,16 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                     fg = palette.accent;
                     bg = palette.accentSoft;
                     br = palette.accentBorder;
+                } else if (isDisconnected()) {
+                    if (isPeerDisconnected()) {
+                        fg = palette.inkSecondary;
+                        bg = palette.subtle;
+                        br = palette.hairline;
+                    } else {
+                        fg = palette.warning;
+                        bg = palette.warningSoft;
+                        br = palette.warningBorder;
+                    }
                 } else if (link.state == AccessoryLink.State.CONNECTED) {
                     fg = palette.positive;
                     bg = palette.positiveSoft;
@@ -1777,6 +1831,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             schematicView.updateState(
                 link.state == AccessoryLink.State.CONNECTED,
                 frameReady,
+                isDisconnected(),
+                isPeerDisconnected(),
                 fps,
                 activeCodec,
                 activeResolution,
@@ -1914,12 +1970,28 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         return isPhone ? "手机" : "平板";
     }
 
+    private boolean isDisconnected() {
+        if (link.state != AccessoryLink.State.CONNECTED || frameReady || engine == null) {
+            return false;
+        }
+        return "disconnected".equals(engine.session)
+            || "stopped".equals(engine.session)
+            || "failed".equals(engine.session);
+    }
+
+    private boolean isPeerDisconnected() {
+        return isDisconnected() && engine != null && "peer_disconnected".equals(engine.failure);
+    }
+
     private String shortStatusLabel() {
         if (frameReady) {
             return "推流中";
         }
+        if (isDisconnected()) {
+            return isPeerDisconnected() ? "已断开" : "连接中断";
+        }
         if (link.state == AccessoryLink.State.CONNECTED) {
-            return "USB 已连";
+            return "协商中";
         }
         if (link.state == AccessoryLink.State.AUTHORIZING) {
             return "待授权";
@@ -1938,7 +2010,13 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             return "等待 USB 配件授权";
         }
         if (link.state == AccessoryLink.State.CONNECTED) {
-            return frameReady ? "扩展桌面已就绪" : "正在准备画面";
+            if (frameReady) {
+                return "扩展桌面已就绪";
+            }
+            if (isDisconnected()) {
+                return isPeerDisconnected() ? "连接已断开" : "连接已意外断开";
+            }
+            return "正在准备画面";
         }
         return "连接数据线即可扩展";
     }
@@ -1953,9 +2031,15 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             return "请在系统提示弹窗中点击允许，建立高速 USB 配件通信通道。";
         }
         if (link.state == AccessoryLink.State.CONNECTED) {
-            return frameReady
-                ? "已建立低延迟有线扩展桌面，可随时进入全屏画面与反向触控。"
-                : "USB 已连接，正在协商编码格式与虚拟显示器首帧画面。";
+            if (frameReady) {
+                return "已建立低延迟有线扩展桌面，可随时进入全屏画面与反向触控。";
+            }
+            if (isDisconnected()) {
+                return isPeerDisconnected()
+                    ? "电脑端已主动断开连接。无需拔插数据线，点击下方「重新连接」即可直接恢复。"
+                    : "与电脑端的有线会话已中断。无需拔插数据线，点击下方「重新连接」即可重新握手。";
+            }
+            return "USB 已连接，正在协商编码格式与虚拟显示器首帧画面。";
         }
         if (isPhone) {
             return "连接电脑后将自动匹配手机比例创建虚拟扩展屏，出画后自动切换横屏，支持低延迟画面与反向触控。";
@@ -1966,6 +2050,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private int statusAccentColor() {
         if (frameReady) {
             return palette.accent;
+        }
+        if (isDisconnected()) {
+            return isPeerDisconnected() ? palette.inkMuted : palette.warning;
         }
         if (link.state == AccessoryLink.State.CONNECTED) {
             return palette.positive;

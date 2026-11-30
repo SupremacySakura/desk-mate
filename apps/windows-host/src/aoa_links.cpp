@@ -222,7 +222,12 @@ bool SessionLink::has_pending_output() const {
     }
   }
   std::lock_guard lock(session_mutex_);
-  return session_ != nullptr && !session_->is_terminal() &&
+  return session_ != nullptr &&
+         (!session_->is_terminal() ||
+          session_->failure() ==
+              deskmate::protocol::SessionFailure::PeerDisconnected ||
+          session_->failure() ==
+              deskmate::protocol::SessionFailure::PeerReconnect) &&
          session_->has_pending_output();
 }
 
@@ -302,6 +307,61 @@ void SessionLink::restart_session() {
   scheduler_congested_.store(false, std::memory_order_release);
   pending_video_bytes_.store(0, std::memory_order_release);
   if (transport_ == nullptr || !transport_->rearm_after_cancel()) {
+    return;
+  }
+  reconnects_.fetch_add(1, std::memory_order_relaxed);
+  start_new_session(random_nonzero_u32(),
+                    (random_nonzero_u32() & 0x3FFFFFFFU) | 1U);
+}
+
+void SessionLink::request_disconnect() {
+  {
+    std::lock_guard lock(video_mutex_);
+    video_queue_.clear();
+    queued_video_frames_.store(0, std::memory_order_release);
+  }
+  scheduler_congested_.store(false, std::memory_order_release);
+  pending_video_bytes_.store(0, std::memory_order_release);
+  std::lock_guard lock(session_mutex_);
+  if (session_ != nullptr) {
+    session_->request_disconnect();
+    session_->pump();
+  }
+}
+
+bool SessionLink::transport_consume_until_client_hello() {
+  return transport_ != nullptr && transport_->consume_until_client_hello();
+}
+
+void SessionLink::transport_drain_rx() {
+  if (transport_ != nullptr) {
+    transport_->drain_rx();
+  }
+}
+
+void SessionLink::enter_standby() {
+  {
+    std::lock_guard lock(video_mutex_);
+    video_queue_.clear();
+    queued_video_frames_.store(0, std::memory_order_release);
+  }
+  capture_intent_.store(false, std::memory_order_release);
+  input_intent_.store(false, std::memory_order_release);
+  scheduler_congested_.store(false, std::memory_order_release);
+  pending_video_bytes_.store(0, std::memory_order_release);
+  std::lock_guard lock(session_mutex_);
+  session_.reset();
+}
+
+void SessionLink::resume_from_standby() {
+  {
+    std::lock_guard lock(video_mutex_);
+    video_queue_.clear();
+    queued_video_frames_.store(0, std::memory_order_release);
+  }
+  scheduler_congested_.store(false, std::memory_order_release);
+  pending_video_bytes_.store(0, std::memory_order_release);
+  if (transport_ == nullptr || !transport_->alive()) {
     return;
   }
   reconnects_.fetch_add(1, std::memory_order_relaxed);

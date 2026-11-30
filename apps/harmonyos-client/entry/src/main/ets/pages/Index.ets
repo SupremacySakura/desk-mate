@@ -113,6 +113,8 @@ type Page = 'home' | 'settings' | 'diagnostics' | 'about' | 'display';
 struct WiredLinkSchematic {
   @Prop @Watch('redraw') linked: boolean = false;
   @Prop @Watch('redraw') streaming: boolean = false;
+  @Prop @Watch('redraw') disconnected: boolean = false;
+  @Prop @Watch('redraw') peerDisconnected: boolean = false;
   @Prop @Watch('redraw') fps: number = 0;
   @Prop @Watch('redraw') codecText: string = '';
   @Prop @Watch('redraw') resolutionText: string = '';
@@ -159,6 +161,8 @@ struct WiredLinkSchematic {
     const accentColor: string = this.darkMode ? '#4F8BFF' : '#2563EB';
     const accentSoft: string = this.darkMode ? '#18253D' : '#EFF6FF';
     const positiveColor: string = this.darkMode ? '#34D399' : '#15803D';
+    const warningColor: string = this.darkMode ? '#FBBF24' : '#B45309';
+    const warningSoft: string = this.darkMode ? '#2C2412' : '#FFFBEB';
     const inkColor: string = this.darkMode ? '#F4F4F5' : '#18181B';
     const inkSecondary: string = this.darkMode ? '#A1A1AA' : '#5A5A60';
     const inkMuted: string = this.darkMode ? '#71717A' : '#8B8B92';
@@ -167,7 +171,9 @@ struct WiredLinkSchematic {
     const hairlineColor: string = this.darkMode ? '#2A2D33' : '#E2E1DC';
     const activeColor: string = this.streaming
       ? accentColor
-      : (this.linked ? positiveColor : inkMuted);
+      : (this.disconnected
+        ? (this.peerDisconnected ? inkMuted : warningColor)
+        : (this.linked ? positiveColor : inkMuted));
 
     // Subtle dot grid inside schematic canvas
     const step: number = 16;
@@ -198,24 +204,38 @@ struct WiredLinkSchematic {
     const busEndY: number = cy;
     const busMidX: number = (busStartX + busEndX) * 0.5;
 
-    this.ctx.strokeStyle = this.linked ? activeColor : hairlineColor;
-    this.ctx.lineWidth = this.linked ? 1.8 : 1.2;
+    this.ctx.strokeStyle = this.disconnected
+      ? (this.peerDisconnected ? hairlineColor : warningColor)
+      : (this.linked ? activeColor : hairlineColor);
+    this.ctx.lineWidth = this.linked && !this.disconnected ? 1.8 : 1.3;
+    if (this.disconnected) {
+      this.ctx.setLineDash([4, 4]);
+    }
     this.ctx.beginPath();
     this.ctx.moveTo(busStartX, busStartY);
     this.ctx.lineTo(busEndX, busEndY);
     this.ctx.stroke();
+    if (this.disconnected) {
+      this.ctx.setLineDash([]);
+    }
 
     // Central USB-C pill badge
     const pillW: number = 42;
     const pillH: number = 18;
     this.drawRoundedRect(busMidX - pillW * 0.5, cy - pillH * 0.5, pillW, pillH, 9);
-    this.ctx.fillStyle = this.linked ? accentSoft : subtleColor;
+    this.ctx.fillStyle = this.disconnected
+      ? (this.peerDisconnected ? subtleColor : warningSoft)
+      : (this.linked ? accentSoft : subtleColor);
     this.ctx.fill();
-    this.ctx.strokeStyle = this.linked ? activeColor : hairlineColor;
+    this.ctx.strokeStyle = this.disconnected
+      ? (this.peerDisconnected ? hairlineColor : warningColor)
+      : (this.linked ? activeColor : hairlineColor);
     this.ctx.lineWidth = 1.0;
     this.ctx.stroke();
 
-    this.ctx.fillStyle = this.linked ? activeColor : inkMuted;
+    this.ctx.fillStyle = this.disconnected
+      ? (this.peerDisconnected ? inkMuted : warningColor)
+      : (this.linked ? activeColor : inkMuted);
     this.ctx.font = '600 9px monospace';
     this.ctx.textAlign = 'center';
     this.ctx.fillText('USB-C', busMidX, cy + 3.2);
@@ -273,11 +293,13 @@ struct WiredLinkSchematic {
       padY + padH * 0.48
     );
 
-    this.ctx.fillStyle = this.linked ? inkSecondary : inkMuted;
+    this.ctx.fillStyle = this.disconnected
+      ? (this.peerDisconnected ? inkMuted : warningColor)
+      : (this.linked ? inkSecondary : inkMuted);
     this.ctx.font = '400 9.5px monospace';
     const subText: string = this.streaming
       ? (this.codecText.length > 0 ? this.codecText : 'LIVE')
-      : (this.linked ? 'USB READY' : 'STANDBY');
+      : (this.disconnected ? 'DISCONNECTED' : (this.linked ? 'USB READY' : 'STANDBY'));
     this.ctx.fillText(subText, padCenterX, padY + padH * 0.72);
   }
 
@@ -297,23 +319,35 @@ struct WiredLinkSchematic {
             .borderRadius(3)
             .backgroundColor(this.streaming
               ? $r('app.color.dm_accent')
-              : (this.linked ? $r('app.color.dm_positive') : $r('app.color.dm_ink_muted')))
-          Text(this.streaming ? '推流中' : (this.linked ? 'USB 已连接' : '待连接'))
+              : (this.disconnected
+                ? (this.peerDisconnected ? $r('app.color.dm_ink_muted') : $r('app.color.dm_warning'))
+                : (this.linked ? $r('app.color.dm_positive') : $r('app.color.dm_ink_muted'))))
+          Text(this.streaming
+            ? '推流中'
+            : (this.disconnected
+              ? (this.peerDisconnected ? '已断开' : '连接中断')
+              : (this.linked ? 'USB 已连接' : '待连接')))
             .fontSize(11)
             .fontWeight(FontWeight.Medium)
             .fontColor(this.streaming
               ? $r('app.color.dm_accent')
-              : (this.linked ? $r('app.color.dm_positive') : $r('app.color.dm_ink_secondary')))
+              : (this.disconnected
+                ? (this.peerDisconnected ? $r('app.color.dm_ink_secondary') : $r('app.color.dm_warning'))
+                : (this.linked ? $r('app.color.dm_positive') : $r('app.color.dm_ink_secondary'))))
         }
         .padding({ left: 8, right: 8, top: 3, bottom: 3 })
         .backgroundColor(this.streaming
           ? $r('app.color.dm_accent_soft')
-          : (this.linked ? $r('app.color.dm_positive_soft') : $r('app.color.dm_subtle')))
+          : (this.disconnected
+            ? (this.peerDisconnected ? $r('app.color.dm_subtle') : $r('app.color.dm_warning_soft'))
+            : (this.linked ? $r('app.color.dm_positive_soft') : $r('app.color.dm_subtle'))))
         .border({
           width: 0.8,
           color: this.streaming
             ? $r('app.color.dm_accent_border')
-            : (this.linked ? $r('app.color.dm_positive_border') : $r('app.color.dm_hairline'))
+            : (this.disconnected
+              ? (this.peerDisconnected ? $r('app.color.dm_hairline') : $r('app.color.dm_warning_border'))
+              : (this.linked ? $r('app.color.dm_positive_border') : $r('app.color.dm_hairline')))
         })
         .borderRadius(999)
       }
@@ -335,9 +369,11 @@ struct WiredLinkSchematic {
         Text('USB-C AOA 直连')
           .fontSize(11)
           .fontColor($r('app.color.dm_ink_muted'))
-        Text(this.resolutionText.length > 0
-          ? `${this.codecText || 'HEVC'} · ${this.resolutionText}`
-          : (this.linked ? '正在同步分辨率' : '等待数据线握手'))
+        Text(this.disconnected
+          ? (this.peerDisconnected ? '电脑端已主动断开' : '会话已意外中断')
+          : (this.resolutionText.length > 0
+            ? `${this.codecText || 'HEVC'} · ${this.resolutionText}`
+            : (this.linked ? '正在同步分辨率' : '等待数据线握手')))
           .fontSize(11)
           .fontWeight(FontWeight.Medium)
           .fontColor($r('app.color.dm_ink_secondary'))
@@ -438,6 +474,7 @@ struct Index {
         this.lastSampleAt = 0;
         this.lastRenderProgressAt = 0;
         this.lastRenderedObserved = 0;
+        this.lastFramesReceivedObserved = 0;
         this.reconnectBaselineRendered = 0;
         this.reconnectSawTransition = false;
         this.nonStreamingSince = 0;
@@ -457,6 +494,7 @@ struct Index {
   private lastSampleAt: number = 0;
   private lastRenderProgressAt: number = 0;
   private lastRenderedObserved: number = 0;
+  private lastFramesReceivedObserved: number = 0;
   private reconnectBaselineRendered: number = 0;
   private reconnectSawTransition: boolean = false;
   private nonStreamingSince: number = 0;
@@ -483,12 +521,45 @@ struct Index {
     return this.isPhone ? '手机' : '平板';
   }
 
+  private isDisconnected(): boolean {
+    if (this.frameReady) {
+      return false;
+    }
+    if (this.link.state === 'disconnected') {
+      return true;
+    }
+    if (this.link.state !== 'connected') {
+      return false;
+    }
+    const parsed: EngineSnapshot | undefined = this.parseEngine();
+    if (parsed === undefined) {
+      return false;
+    }
+    return parsed.session === 'disconnected' ||
+      parsed.session === 'stopped' ||
+      parsed.session === 'failed';
+  }
+
+  private isPeerDisconnected(): boolean {
+    if (!this.isDisconnected()) {
+      return false;
+    }
+    if (this.link.state === 'disconnected' && this.link.message === 'peer_disconnected') {
+      return true;
+    }
+    const parsed: EngineSnapshot | undefined = this.parseEngine();
+    return parsed !== undefined && parsed.failure === 'peer_disconnected';
+  }
+
   private shortStatusLabel(): string {
     if (this.frameReady) {
       return '推流中';
     }
+    if (this.isDisconnected()) {
+      return this.isPeerDisconnected() ? '已断开' : '连接中断';
+    }
     if (this.link.state === 'connected') {
-      return 'USB 已连';
+      return '协商中';
     }
     if (this.link.state === 'authorizing') {
       return '待授权';
@@ -696,6 +767,7 @@ struct Index {
     this.lastRxBytes = 0;
     this.lastSampleAt = 0;
     this.lastRenderedObserved = 0;
+    this.lastFramesReceivedObserved = 0;
     this.lastRenderProgressAt = Date.now();
     this.nonStreamingSince = 0;
 
@@ -703,6 +775,10 @@ struct Index {
       if (native.reconnectSession()) {
         return;
       }
+    }
+    if (this.link.state === 'disconnected') {
+      this.accessoryLink.retry();
+      return;
     }
     this.accessoryLink.reconnect();
   }
@@ -734,14 +810,38 @@ struct Index {
         return;
       }
       this.updateTelemetry(parsed);
+      if (parsed.session === 'disconnected' ||
+          parsed.session === 'stopped' ||
+          parsed.session === 'failed') {
+        this.frameReady = false;
+        this.fps = 0;
+        this.bitrateMbps = 0;
+        if (this.page === 'display') {
+          this.enteredThisLink = false;
+          this.displayReconnectPending = false;
+          this.displayReconnectDeadline = 0;
+          this.reconnectSawTransition = false;
+          this.nonStreamingSince = 0;
+          this.syncTouchCapture();
+          this.navigate('home');
+        }
+        this.syncTouchCapture();
+        return;
+      }
       const now: number = Date.now();
       const renderedNow: number = parsed.decoderRendered || 0;
+      const receivedNow: number = parsed.framesReceived || 0;
       const inForegroundWithSurface: boolean =
         parsed.lifecycle !== 'background' && parsed.surface === 'attached';
       if (renderedNow > 0 && renderedNow !== this.lastRenderedObserved) {
         this.lastRenderedObserved = renderedNow;
+        this.lastFramesReceivedObserved = receivedNow;
         this.lastRenderProgressAt = now;
-      } else if (this.lastRenderProgressAt === 0 || !inForegroundWithSurface) {
+      } else if (this.lastRenderProgressAt === 0 || !inForegroundWithSurface ||
+          receivedNow <= this.lastFramesReceivedObserved) {
+        if (receivedNow < this.lastFramesReceivedObserved) {
+          this.lastFramesReceivedObserved = receivedNow;
+        }
         this.lastRenderProgressAt = now;
       }
 
@@ -802,7 +902,16 @@ struct Index {
           const sessionDead: boolean =
             this.nonStreamingSince > 0 && (now - this.nonStreamingSince) >= 2000;
 
-          if (renderDead || sessionDead) {
+          if (sessionDead) {
+            this.frameReady = false;
+            this.enteredThisLink = false;
+            this.displayReconnectPending = false;
+            this.displayReconnectDeadline = 0;
+            this.reconnectSawTransition = false;
+            this.nonStreamingSince = 0;
+            this.syncTouchCapture();
+            this.navigate('home');
+          } else if (renderDead) {
             if (this.autoReconnectAttempts < 1) {
               this.autoReconnectAttempts += 1;
               this.displayReconnectPending = true;
@@ -970,8 +1079,14 @@ struct Index {
     if (this.link.state === 'authorizing') {
       return '等待 USB 配件授权';
     }
+    if (this.isDisconnected()) {
+      return this.isPeerDisconnected() ? '连接已断开' : '连接已意外断开';
+    }
     if (this.link.state === 'connected') {
-      return this.frameReady ? '扩展桌面已就绪' : '正在准备画面';
+      if (this.frameReady) {
+        return '扩展桌面已就绪';
+      }
+      return '正在准备画面';
     }
     return '连接数据线即可扩展';
   }
@@ -985,10 +1100,16 @@ struct Index {
     if (this.link.state === 'authorizing') {
       return '请在系统提示弹窗中点击允许，建立高速 USB 配件通信通道。';
     }
+    if (this.isDisconnected()) {
+      return this.isPeerDisconnected()
+        ? '电脑端已主动断开连接。无需拔插数据线，点击下方「重新连接」即可直接恢复。'
+        : '与电脑端的有线会话已中断。无需拔插数据线，点击下方「重新连接」即可重新握手。';
+    }
     if (this.link.state === 'connected') {
-      return this.frameReady
-        ? '已建立低延迟有线扩展桌面，可随时进入全屏画面与反向触控。'
-        : 'USB 已连接，正在协商编码格式与虚拟显示器首帧画面。';
+      if (this.frameReady) {
+        return '已建立低延迟有线扩展桌面，可随时进入全屏画面与反向触控。';
+      }
+      return 'USB 已连接，正在协商编码格式与虚拟显示器首帧画面。';
     }
     if (this.isPhone) {
       return '连接电脑后将自动匹配手机比例创建虚拟扩展屏，出画后自动切换横屏，支持低延迟画面与反向触控。';
@@ -999,6 +1120,9 @@ struct Index {
   private badgeFgColor(): Resource {
     if (this.frameReady) {
       return $r('app.color.dm_accent');
+    }
+    if (this.isDisconnected()) {
+      return this.isPeerDisconnected() ? $r('app.color.dm_ink_secondary') : $r('app.color.dm_warning');
     }
     if (this.link.state === 'connected') {
       return $r('app.color.dm_positive');
@@ -1016,6 +1140,9 @@ struct Index {
     if (this.frameReady) {
       return $r('app.color.dm_accent_soft');
     }
+    if (this.isDisconnected()) {
+      return this.isPeerDisconnected() ? $r('app.color.dm_subtle') : $r('app.color.dm_warning_soft');
+    }
     if (this.link.state === 'connected') {
       return $r('app.color.dm_positive_soft');
     }
@@ -1032,6 +1159,9 @@ struct Index {
     if (this.frameReady) {
       return $r('app.color.dm_accent_border');
     }
+    if (this.isDisconnected()) {
+      return this.isPeerDisconnected() ? $r('app.color.dm_hairline') : $r('app.color.dm_warning_border');
+    }
     if (this.link.state === 'connected') {
       return $r('app.color.dm_positive_border');
     }
@@ -1047,6 +1177,9 @@ struct Index {
   private statusDotColor(): Resource {
     if (this.frameReady) {
       return $r('app.color.dm_accent');
+    }
+    if (this.isDisconnected()) {
+      return this.isPeerDisconnected() ? $r('app.color.dm_ink_muted') : $r('app.color.dm_warning');
     }
     if (this.link.state === 'connected') {
       return $r('app.color.dm_positive');
@@ -1249,8 +1382,10 @@ struct Index {
     if (this.isCompactLayout()) {
       Column({ space: 14 }) {
         WiredLinkSchematic({
-          linked: this.link.state === 'connected',
+          linked: this.link.state === 'connected' || this.link.state === 'disconnected',
           streaming: this.frameReady,
+          disconnected: this.isDisconnected(),
+          peerDisconnected: this.isPeerDisconnected(),
           fps: this.fps,
           codecText: this.activeCodec,
           resolutionText: this.activeResolution,
@@ -1274,13 +1409,15 @@ struct Index {
 
         if (this.link.state === 'error') {
           this.primaryButton('重试 USB 连接', () => this.accessoryLink.retry(), true)
+        } else if (this.isDisconnected()) {
+          this.primaryButton('重新连接', () => this.triggerReconnect(false), true)
         } else if (this.frameReady) {
           this.primaryButton(this.isPhone ? '进入横屏扩展桌面' : '进入扩展桌面', () => this.navigate('display'), true)
         }
 
         if (this.link.state === 'searching' || this.link.state === 'authorizing') {
           this.connectionGuideCard()
-        } else if (this.link.state === 'connected') {
+        } else if (this.link.state === 'connected' && !this.isDisconnected()) {
           this.liveSpecCard()
         }
       }
@@ -1291,8 +1428,10 @@ struct Index {
       Row({ space: 24 }) {
         Column({ space: 12 }) {
           WiredLinkSchematic({
-            linked: this.link.state === 'connected',
+            linked: this.link.state === 'connected' || this.link.state === 'disconnected',
             streaming: this.frameReady,
+            disconnected: this.isDisconnected(),
+            peerDisconnected: this.isPeerDisconnected(),
             fps: this.fps,
             codecText: this.activeCodec,
             resolutionText: this.activeResolution,
@@ -1316,13 +1455,17 @@ struct Index {
 
           if (this.link.state === 'searching' || this.link.state === 'authorizing') {
             this.connectionGuideCard()
-          } else if (this.link.state === 'connected') {
+          } else if (this.link.state === 'connected' && !this.isDisconnected()) {
             this.liveSpecCard()
           }
 
           if (this.link.state === 'error') {
             Row() {
               this.primaryButton('重试 USB 连接', () => this.accessoryLink.retry(), false)
+            }.margin({ top: 2 })
+          } else if (this.isDisconnected()) {
+            Row() {
+              this.primaryButton('重新连接', () => this.triggerReconnect(false), false)
             }.margin({ top: 2 })
           } else if (this.frameReady) {
             Row() {
@@ -1682,8 +1825,10 @@ struct Index {
       Row({ space: 24 }) {
         Column({ space: 10 }) {
           WiredLinkSchematic({
-            linked: this.link.state === 'connected',
+            linked: this.link.state === 'connected' || this.link.state === 'disconnected',
             streaming: this.frameReady,
+            disconnected: this.isDisconnected(),
+            peerDisconnected: this.isPeerDisconnected(),
             fps: this.fps,
             codecText: this.activeCodec,
             resolutionText: this.activeResolution,
@@ -1795,8 +1940,10 @@ struct Index {
       Row({ space: 24 }) {
         Column({ space: 10 }) {
           WiredLinkSchematic({
-            linked: this.link.state === 'connected',
+            linked: this.link.state === 'connected' || this.link.state === 'disconnected',
             streaming: this.frameReady,
+            disconnected: this.isDisconnected(),
+            peerDisconnected: this.isPeerDisconnected(),
             fps: this.fps,
             codecText: this.activeCodec,
             resolutionText: this.activeResolution,

@@ -439,6 +439,7 @@ final class AppController: NSObject, NSApplicationDelegate {
             setPosition: { [weak self] pos in self?.setPosition(pos, for: self?.activeTargetLinkID()) },
             selectLink: { [weak self] linkID in self?.selectLink(linkID) },
             disconnectLink: { [weak self] linkID in self?.disconnectLink(linkID) },
+            reconnectDevice: { [weak self] deviceID in self?.reconnectDevice(deviceID) },
             setServiceRunning: { [weak self] enabled in self?.setServiceRunning(enabled) },
             openPermission: { [weak self] screen in
                 self?.popover?.performClose(nil)
@@ -704,6 +705,36 @@ final class AppController: NSObject, NSApplicationDelegate {
         dm_bridge_disconnect_link(bridge, linkID)
     }
 
+    private func reconnectDevice(_ deviceID: String?) {
+        refreshPermissions(force: true)
+        fatalError = nil
+        for channel in channels.values {
+            channel.captureError = nil
+            channel.captureRecoveryTask?.cancel()
+            channel.captureRecoveryTask = nil
+            channel.captureRetryCount = 0
+        }
+        if !serviceRunning {
+            setServiceRunning(true)
+            return
+        }
+        if let bridge {
+            if let deviceID, !deviceID.isEmpty {
+                deviceID.withCString { cStr in
+                    dm_bridge_reconnect_device(bridge, cStr)
+                }
+            } else {
+                dm_bridge_reconnect_device(bridge, nil)
+            }
+        } else if !options.dryRun || dryRunChannel == nil {
+            prepare()
+        }
+        for channel in allActiveChannelsSorted() where channel.captureWanted {
+            Task { await self.startCaptureIfNeeded(for: channel) }
+        }
+        syncWindow()
+    }
+
     private func openPermission(screen: Bool) {
         if screen {
             _ = CGRequestScreenCaptureAccess()
@@ -775,6 +806,7 @@ final class AppController: NSObject, NSApplicationDelegate {
             selectLink: { [weak self] linkID in self?.selectLink(linkID) },
             setLinkPosition: { [weak self] linkID, pos in self?.setPosition(pos, for: linkID) },
             disconnectLink: { [weak self] linkID in self?.disconnectLink(linkID) },
+            reconnectDevice: { [weak self] deviceID in self?.reconnectDevice(deviceID) },
             applyDisplayLayout: { [weak self] origins in self?.applyDisplayLayout(origins) },
             refreshDisplays: { [weak self] in self?.syncWindow() },
             setVideo: { [weak self] enabled in self?.setVideo(enabled) },
@@ -816,26 +848,7 @@ final class AppController: NSObject, NSApplicationDelegate {
     }
 
     private func retry() {
-        refreshPermissions(force: true)
-        fatalError = nil
-        for channel in channels.values {
-            channel.captureError = nil
-            channel.captureRecoveryTask?.cancel()
-            channel.captureRecoveryTask = nil
-            channel.captureRetryCount = 0
-        }
-        if !serviceRunning {
-            setServiceRunning(true)
-            return
-        }
-        if bridge == nil && (!options.dryRun || dryRunChannel == nil) {
-            prepare()
-        } else {
-            for channel in allActiveChannelsSorted() where channel.captureWanted {
-                Task { await self.startCaptureIfNeeded(for: channel) }
-            }
-        }
-        syncWindow()
+        reconnectDevice(nil)
     }
 
     private func setLaunchAtLogin(_ enabled: Bool) {
@@ -1204,7 +1217,14 @@ final class AppController: NSObject, NSApplicationDelegate {
         view.selectedLinkID = selectedLinkID ?? activeSessions.first?.linkID
         view.connectedDeviceIDs = Set(activeSessions.map(\.deviceID).filter { !$0.isEmpty })
         view.connectedDeviceID = targetChannel?.deviceID.isEmpty == false ? targetChannel?.deviceID : nil
-        view.onlineDeviceIDs = onlineDeviceIDs
+        let manualIDs = Set(snapshot?.manuallyDisconnectedIds ?? [])
+        let passiveIDs = Set(snapshot?.passivelyDisconnectedIds ?? [])
+        view.manuallyDisconnectedDeviceIDs = manualIDs
+        view.manuallyDisconnectedDeviceNames = snapshot?.manuallyDisconnectedNames ?? []
+        view.passivelyDisconnectedDeviceIDs = passiveIDs
+        view.passivelyDisconnectedDeviceNames = snapshot?.passivelyDisconnectedNames ?? []
+        view.lastPassiveDisconnectError = (snapshot?.lastPassiveDisconnectError?.isEmpty == false) ? snapshot?.lastPassiveDisconnectError : nil
+        view.onlineDeviceIDs = onlineDeviceIDs.union(manualIDs).union(passiveIDs)
         view.connectedDeviceName = targetChannel?.deviceName.isEmpty == false ? targetChannel?.deviceName : nil
         view.blockedDeviceNames = snapshot?.blockedDevices ?? []
         view.blockedDeviceName = view.blockedDeviceNames.first ?? (snapshot?.deviceBlocked == true ? (snapshot?.blockedDeviceName.isEmpty == false ? snapshot?.blockedDeviceName : "未允许的 USB 设备") : nil)
@@ -1275,10 +1295,22 @@ final class AppController: NSObject, NSApplicationDelegate {
             view.title = "已拦截未允许的设备"
             view.guidance = "检测到 \(blockedLabel) 接入，但该设备在「已配对设备」列表中已禁止连接。"
             view.badge = "已拦截"
+        } else if activeSessions.isEmpty && !view.manuallyDisconnectedDeviceNames.isEmpty {
+            let names = view.manuallyDisconnectedDeviceNames.joined(separator: "、")
+            view.title = "已手动断开连接"
+            view.guidance = "已断开 \(names)，点击「重新连接」即可恢复投屏，无需拔插数据线。"
+            view.badge = "已手动断开"
+            view.canRetry = true
+        } else if activeSessions.isEmpty && !view.passivelyDisconnectedDeviceNames.isEmpty {
+            let names = view.passivelyDisconnectedDeviceNames.joined(separator: "、")
+            view.title = "连接已断开"
+            view.guidance = "与 \(names) 的连接已意外中断，点击「重新连接」重新建立连接。"
+            view.badge = "连接已断开"
+            view.canRetry = true
         } else if activeSessions.isEmpty && !bridgeErr.isEmpty {
-            view.title = "USB 连接重试中"
-            view.guidance = "USB 通信暂时异常（\(bridgeErr)），正在自动重连。"
-            view.badge = "未连接"
+            view.title = "连接已断开"
+            view.guidance = "USB 通信异常（\(bridgeErr)），点击「重新连接」重试。"
+            view.badge = "连接已断开"
             view.canRetry = true
         } else if activeSessions.count >= 2 {
             view.linked = true

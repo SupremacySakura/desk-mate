@@ -743,6 +743,9 @@ void DeviceEngine::WorkerMain()
 
         bool rebuild = false;
         bool is_io_failure = false;
+        bool was_streaming_on_link = false;
+        bool enter_disconnected_hold = false;
+        bool hung_up = false;
         SessionState last_published_state = SessionState::Idle;
         stall_last_received_ = frames_received_;
         stall_last_rendered_ = 0;
@@ -773,8 +776,9 @@ void DeviceEngine::WorkerMain()
                 io.note_poll_revents(fds[0].revents);
                 std::lock_guard lock(mutex_);
                 last_error_ = "accessory descriptor hung up";
+                hung_up = true;
                 is_io_failure = true;
-                rebuild = true;
+                rebuild = false;
                 break;
             }
             io.note_poll_revents(fds[0].revents);
@@ -850,6 +854,7 @@ void DeviceEngine::WorkerMain()
 
             const SessionState current_state = session_->state();
             if (current_state == SessionState::Streaming) {
+                was_streaming_on_link = true;
                 rebuilds = 0;
             }
             if (woke_by_eventfd || current_state != last_published_state ||
@@ -901,6 +906,12 @@ void DeviceEngine::WorkerMain()
 
             if (session_->is_terminal()) {
                 const auto failure = session_->failure();
+                const bool peer_disconnected =
+                    failure.has_value() &&
+                    *failure == protocol::SessionFailure::PeerDisconnected;
+                const bool peer_reconnect =
+                    failure.has_value() &&
+                    *failure == protocol::SessionFailure::PeerReconnect;
                 is_io_failure = failure.has_value() &&
                                 *failure == protocol::SessionFailure::IoError;
                 OH_LOG_ERROR(LOG_APP,
@@ -914,7 +925,16 @@ void DeviceEngine::WorkerMain()
                                  : "none",
                              std::string(session_->failure_detail()).c_str(),
                              rebuilds);
-                rebuild = true;
+                if (peer_disconnected) {
+                    enter_disconnected_hold = true;
+                    rebuild = false;
+                } else if (!peer_reconnect && was_streaming_on_link &&
+                           !stop_requested_.load()) {
+                    enter_disconnected_hold = true;
+                    rebuild = false;
+                } else {
+                    rebuild = true;
+                }
                 break;
             }
 
@@ -994,15 +1014,63 @@ void DeviceEngine::WorkerMain()
             decoder_.reset();
         }
         session_.reset();
+        if (rebuild && is_io_failure && (rebuilds + 1 > kMaxSessionRebuilds) &&
+            !hung_up && !stop_requested_.load()) {
+            {
+                std::lock_guard lock(mutex_);
+                last_error_ = "session rebuild limit reached";
+            }
+            enter_disconnected_hold = true;
+            rebuild = false;
+        }
+        if (enter_disconnected_hold && !hung_up && !stop_requested_.load()) {
+            {
+                std::lock_guard lock(mutex_);
+                session_state_ = "disconnected";
+                active_codec_.clear();
+                active_resolution_.clear();
+            }
+            OH_LOG_INFO(LOG_APP,
+                        "session disconnected; holding link for user reconnect or USB unplug");
+            bool resume_from_hold = false;
+            while (!stop_requested_.load()) {
+                pollfd fds[2] = {
+                    {accessory_fd_, 0, 0},
+                    {created_wake_fd, POLLIN, 0},
+                };
+                const int ready = ::poll(fds, 2, 1000);
+                if (ready < 0 && errno != EINTR) {
+                    break;
+                }
+                if ((fds[0].revents & (POLLHUP | POLLERR | POLLNVAL)) != 0) {
+                    break;
+                }
+                if ((fds[1].revents & POLLIN) != 0) {
+                    PumpTimer();
+                }
+                if (reconnect_requested_.exchange(false, std::memory_order_acq_rel)) {
+                    {
+                        std::lock_guard lock(mutex_);
+                        session_failure_.clear();
+                        last_error_.clear();
+                        session_state_ = "starting";
+                    }
+                    rebuilds = 0;
+                    resume_from_hold = true;
+                    OH_LOG_INFO(LOG_APP, "resuming session from disconnected hold");
+                    break;
+                }
+            }
+            if (resume_from_hold && !stop_requested_.load()) {
+                continue;
+            }
+            break;
+        }
         if (!rebuild || stop_requested_.load()) {
             break;
         }
         if (is_io_failure) {
-            if (++rebuilds > kMaxSessionRebuilds) {
-                std::lock_guard lock(mutex_);
-                last_error_ = "session rebuild limit reached";
-                break;
-            }
+            ++rebuilds;
             std::this_thread::sleep_for(std::chrono::milliseconds(300));
         } else {
             rebuilds = 0;

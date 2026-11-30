@@ -112,6 +112,8 @@ class LibusbBulkTransport final : public LinkTransport {
     return last_error_;
   }
   void set_rx_callback(std::function<void()> callback) override;
+  [[nodiscard]] bool consume_until_client_hello() override;
+  void drain_rx() override;
   void set_stream_fps(int fps) override;
   [[nodiscard]] bool consume_write_blocked() noexcept override;
 
@@ -231,6 +233,7 @@ class LibusbAoaDiscovery final : public AoaDiscovery {
       const deskmate::platform::AoaIdentity& identity) const;
   [[nodiscard]] bool is_in_switch_cooldown(
       const ScannedUsbDevice& candidate) const;
+  void clear_cooldowns();
   void probe_pnp_aoa_status(std::string& summary_out, bool& driver_missing_out,
                             std::string& driver_hint_out) const;
 

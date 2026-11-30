@@ -115,6 +115,8 @@ void dm_bridge_set_blocked_devices(DMBridge *bridge,
 void dm_bridge_disconnect_device(DMBridge *bridge, const char *device_id);
 /* Disconnects the active USB accessory session matching link_id. */
 void dm_bridge_disconnect_link(DMBridge *bridge, uint64_t link_id);
+/* Clears manual-disconnect hold and AOA cooldowns for device_id (or all devices if NULL/empty) and wakes discovery. */
+void dm_bridge_reconnect_device(DMBridge *bridge, const char *device_id);
 /* Scans currently attached matching USB devices and returns a heap-allocated JSON array; caller must free() it. */
 char *dm_bridge_scan_devices(DMBridge *bridge);
 

@@ -3959,6 +3959,30 @@ void test_device_request_reconnect_drops_stale_queued_input() {
   CHECK(pair.host.take_input_events().empty());
 }
 
+void test_host_request_disconnect_notifies_device_and_does_not_auto_restart() {
+  CHECK_EQ(static_cast<std::uint8_t>(SessionFailure::PeerDisconnected), 21U);
+  SessionPair pair(default_host_config(), default_device_config());
+  drive_to_streaming_with_first_idr(pair);
+
+  pair.host.request_disconnect();
+  CHECK_EQ(static_cast<int>(pair.host.state()),
+           static_cast<int>(SessionState::Failed));
+  CHECK(pair.host.failure().has_value());
+  CHECK_EQ(static_cast<int>(*pair.host.failure()),
+           static_cast<int>(SessionFailure::PeerDisconnected));
+  CHECK_EQ(pair.host.failure_detail(), std::string_view("peer_disconnected"));
+  CHECK(!deskmate::protocol::should_restart_session_on_same_link(
+      *pair.host.failure(), true));
+
+  pair.device.pump();
+  CHECK_EQ(static_cast<int>(pair.device.state()),
+           static_cast<int>(SessionState::Failed));
+  CHECK(pair.device.failure().has_value());
+  CHECK_EQ(static_cast<int>(*pair.device.failure()),
+           static_cast<int>(SessionFailure::PeerDisconnected));
+  CHECK_EQ(pair.device.failure_detail(), std::string_view("peer_disconnected"));
+}
+
 struct TestCase {
   const char* name;
   void (*run)();
@@ -4136,6 +4160,8 @@ int main() {
        test_device_request_reconnect_would_block_preserves_failure_and_falls_back},
       {"device request reconnect drops stale queued input",
        test_device_request_reconnect_drops_stale_queued_input},
+      {"host request disconnect notifies device and does not auto restart",
+       test_host_request_disconnect_notifies_device_and_does_not_auto_restart},
   };
   for (const auto& test : tests) {
     const int before = failures;

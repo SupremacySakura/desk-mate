@@ -513,13 +513,6 @@ void ClientEngine::pump_session_step() {
   if (has_pending_input_.exchange(false, std::memory_order_acq_rel)) {
     flush_input();
   }
-  if (reconnect_requested_.exchange(false, std::memory_order_acq_rel)) {
-    if (session_ != nullptr) {
-      session_->request_reconnect();
-    }
-    LOGI("sent soft reconnect notice to host; rebuilding session");
-    return;
-  }
   session_->pump();
   if (decoder_release_.exchange(false, std::memory_order_acq_rel)) {
     if (decoder_ != nullptr) {
@@ -582,6 +575,8 @@ void ClientEngine::worker_main() {
 
     bool rebuild = false;
     bool is_io_failure = false;
+    bool was_streaming_on_link = false;
+    bool enter_disconnected_hold = false;
 
     while (!stop_requested_.load(std::memory_order_acquire)) {
       pollfd fds[2] = {
@@ -605,6 +600,16 @@ void ClientEngine::worker_main() {
         }
       }
 
+      if (reconnect_requested_.exchange(false, std::memory_order_acq_rel)) {
+        if (session_ != nullptr) {
+          session_->request_reconnect();
+        }
+        LOGI("sent soft reconnect notice to host; rebuilding session");
+        is_io_failure = false;
+        rebuild = true;
+        break;
+      }
+
       // Single pass per poll(): /dev/usb_accessory has no .poll handler and
       // always reports POLLIN, so zero-timeout burst polling would call read()
       // synchronously with no message staged and block inside the kernel.
@@ -616,6 +621,7 @@ void ClientEngine::worker_main() {
 
       const auto current_state = session_->state();
       if (current_state == deskmate::protocol::SessionState::Streaming) {
+        was_streaming_on_link = true;
         rebuilds = 0;
       }
       const bool terminal = session_->is_terminal();
@@ -648,10 +654,25 @@ void ClientEngine::worker_main() {
       }
       if (terminal) {
         const auto failure = session_->failure();
+        const bool peer_disconnected =
+            failure.has_value() &&
+            *failure == deskmate::protocol::SessionFailure::PeerDisconnected;
+        const bool peer_reconnect =
+            failure.has_value() &&
+            *failure == deskmate::protocol::SessionFailure::PeerReconnect;
         is_io_failure =
             !failure.has_value() ||
             *failure == deskmate::protocol::SessionFailure::IoError;
-        rebuild = !io_->hung_up() && !stop_requested_.load();
+        if (peer_disconnected) {
+          enter_disconnected_hold = !io_->hung_up() && !stop_requested_.load();
+          rebuild = false;
+        } else if (!peer_reconnect && was_streaming_on_link &&
+                   !io_->hung_up() && !stop_requested_.load()) {
+          enter_disconnected_hold = true;
+          rebuild = false;
+        } else {
+          rebuild = !io_->hung_up() && !stop_requested_.load();
+        }
         break;
       }
     }
@@ -663,16 +684,68 @@ void ClientEngine::worker_main() {
     }
     surface_attached_.store(false, std::memory_order_release);
     session_.reset();
+    if (rebuild && is_io_failure && (rebuilds + 1 > kMaxSessionRebuilds) &&
+        !io_->hung_up() && !stop_requested_.load(std::memory_order_acquire)) {
+      {
+        std::lock_guard lock(mutex_);
+        last_error_ = "session rebuild limit reached";
+      }
+      enter_disconnected_hold = true;
+      rebuild = false;
+    }
+    if (enter_disconnected_hold && !io_->hung_up() &&
+        !stop_requested_.load(std::memory_order_acquire)) {
+      {
+        std::lock_guard lock(mutex_);
+        state_ = "disconnected";
+        active_codec_.clear();
+        active_resolution_.clear();
+      }
+      LOGI("session disconnected; holding link for user reconnect or USB unplug");
+      bool resume_from_hold = false;
+      while (!stop_requested_.load(std::memory_order_acquire)) {
+        pollfd fds[2] = {
+            {accessory_fd_, 0, 0},
+            {io_->wake_fd(), POLLIN, 0},
+        };
+        const int ready = ::poll(fds, 2, 250);
+        if (ready < 0 && errno != EINTR) {
+          break;
+        }
+        if ((fds[0].revents & (POLLHUP | POLLERR | POLLNVAL)) != 0) {
+          io_->note_poll(fds[0].revents);
+          break;
+        }
+        if ((fds[1].revents & POLLIN) != 0) {
+          std::uint64_t value = 0;
+          while (::read(fds[1].fd, &value, sizeof(value)) > 0) {
+          }
+        }
+        if (reconnect_requested_.exchange(false, std::memory_order_acq_rel)) {
+          {
+            std::lock_guard lock(mutex_);
+            failure_.clear();
+            last_error_.clear();
+            state_ = "starting";
+          }
+          rebuilds = 0;
+          resume_from_hold = true;
+          LOGI("resuming session from disconnected hold");
+          break;
+        }
+      }
+      if (resume_from_hold &&
+          !stop_requested_.load(std::memory_order_acquire)) {
+        continue;
+      }
+      break;
+    }
     if (!rebuild || stop_requested_.load(std::memory_order_acquire) ||
         io_->hung_up()) {
       break;
     }
     if (is_io_failure) {
-      if (++rebuilds > kMaxSessionRebuilds) {
-        std::lock_guard lock(mutex_);
-        last_error_ = "session rebuild limit reached";
-        break;
-      }
+      ++rebuilds;
       std::this_thread::sleep_for(std::chrono::milliseconds(300));
     } else {
       rebuilds = 0;

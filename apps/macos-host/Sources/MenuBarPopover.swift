@@ -54,6 +54,7 @@ struct MenuBarPopoverView: View {
     let setPosition: (DisplayPosition) -> Void
     let selectLink: (UInt64) -> Void
     let disconnectLink: (UInt64) -> Void
+    let reconnectDevice: (String?) -> Void
     let setServiceRunning: (Bool) -> Void
     let openPermission: (Bool) -> Void
     let requestAccessibility: (Bool) -> Void
@@ -74,8 +75,10 @@ struct MenuBarPopoverView: View {
         switch state.badge {
         case "出错":
             return .danger
-        case "待授权", "未就绪", "已拦截":
+        case "待授权", "未就绪", "已拦截", "连接已断开":
             return .warning
+        case "已手动断开":
+            return .neutral
         case "USB 已连接":
             return .positive
         default:
@@ -181,6 +184,62 @@ struct MenuBarPopoverView: View {
                             }
                             .buttonStyle(StudioPrimaryButtonStyle())
                         }
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .fill(StudioPalette.warningWash)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .stroke(StudioPalette.warningBorder, lineWidth: 1.0)
+                    )
+                } else if !state.manuallyDisconnectedDeviceNames.isEmpty {
+                    HStack(spacing: 8) {
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text("已手动断开")
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundStyle(StudioPalette.ink)
+                            Text(state.manuallyDisconnectedDeviceNames.joined(separator: "、"))
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(StudioPalette.inkMuted)
+                                .lineLimit(1)
+                        }
+                        Spacer()
+                        Button("重新连接") {
+                            reconnectDevice(nil)
+                        }
+                        .buttonStyle(StudioPrimaryButtonStyle())
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .fill(StudioPalette.cardSurface)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .stroke(StudioPalette.hairline, lineWidth: 1.0)
+                    )
+                } else if !state.passivelyDisconnectedDeviceNames.isEmpty || (state.canRetry && state.activeSessions.isEmpty) {
+                    HStack(spacing: 8) {
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text("连接已断开")
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundStyle(StudioPalette.ink)
+                            if let name = state.passivelyDisconnectedDeviceNames.first {
+                                Text(name)
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(StudioPalette.inkMuted)
+                                    .lineLimit(1)
+                            }
+                        }
+                        Spacer()
+                        Button("重新连接") {
+                            reconnectDevice(nil)
+                        }
+                        .buttonStyle(StudioPrimaryButtonStyle())
                     }
                     .padding(.horizontal, 12)
                     .padding(.vertical, 8)

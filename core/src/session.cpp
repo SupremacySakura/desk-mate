@@ -125,7 +125,7 @@ std::optional<SessionFailure> decode_failure_body(
   }
   const auto raw = static_cast<SessionFailure>(body[0]);
   if (raw < SessionFailure::UnsupportedProtocolRevision ||
-      raw > SessionFailure::PeerReconnect) {
+      raw > SessionFailure::PeerDisconnected) {
     return std::nullopt;
   }
   return raw;
@@ -190,7 +190,13 @@ class EndpointCore {
     }
     if (state_ == SessionState::Failed || state_ == SessionState::Stopping ||
         state_ == SessionState::Stopped) {
-      clear_outbound();
+      if (state_ == SessionState::Failed &&
+          (failure_ == SessionFailure::PeerDisconnected ||
+           failure_ == SessionFailure::PeerReconnect)) {
+        flush_outbound();
+      } else {
+        clear_outbound();
+      }
       return;
     }
     flush_outbound();
@@ -333,7 +339,8 @@ class EndpointCore {
     failure_ = failure;
     disarm_timeout();
     if (send_wire_error && session_nonce_ != 0) {
-      if (failure == SessionFailure::PeerReconnect) {
+      if (failure == SessionFailure::PeerReconnect ||
+          failure == SessionFailure::PeerDisconnected) {
         if (write_offset_ == 0) {
           clear_outbound();
         } else if (outbound_.size() > 1) {
@@ -353,7 +360,9 @@ class EndpointCore {
       }
     }
     on_terminal_begin();
-    cancel_pending_io();
+    if (!(send_wire_error && failure == SessionFailure::PeerDisconnected)) {
+      cancel_pending_io();
+    }
     on_terminal_failure();
   }
 
@@ -641,6 +650,8 @@ std::string_view session_failure_name(SessionFailure failure) {
       return "system_sleep";
     case SessionFailure::PeerReconnect:
       return "peer_reconnect";
+    case SessionFailure::PeerDisconnected:
+      return "peer_disconnected";
   }
   return "unknown";
 }
@@ -892,7 +903,14 @@ struct HostSession::Impl final : EndpointCore {
     EndpointCore::pump();
     if (is_terminal() || state() == SessionState::Stopping ||
         state() == SessionState::Stopped) {
-      scheduler_.begin_stopping();
+      if (state() == SessionState::Failed &&
+          (failure() == SessionFailure::PeerDisconnected ||
+           failure() == SessionFailure::PeerReconnect)) {
+        // Keep priority outbound queue alive so PeerDisconnected/PeerReconnect
+        // can finish flushing while USB OUT slots drain.
+      } else {
+        scheduler_.begin_stopping();
+      }
     } else {
       scheduler_.pump();
       if (scheduler_.stopping()) {
@@ -912,7 +930,8 @@ struct HostSession::Impl final : EndpointCore {
       const auto failure = decode_failure_body(message.body);
       if (!failure.has_value()) {
         fail_with(SessionFailure::MalformedControlMessage, false);
-      } else if (*failure == SessionFailure::PeerReconnect) {
+      } else if (*failure == SessionFailure::PeerReconnect ||
+                 *failure == SessionFailure::PeerDisconnected) {
         fail_with(*failure, false);
       } else if (state() == SessionState::Reconfiguring) {
         abort_reconfiguration(*failure, false);
@@ -1294,6 +1313,14 @@ struct HostSession::Impl final : EndpointCore {
   [[nodiscard]] HostInputState input_state() const { return input_state_; }
   [[nodiscard]] bool extended_display_present() const {
     return extended_display_present_;
+  }
+
+  void request_disconnect() {
+    if (is_terminal() || state() == SessionState::Stopping) {
+      return;
+    }
+    scheduler_.discard_pending_video_frames();
+    fail_with(SessionFailure::PeerDisconnected, true);
   }
 
   void request_stop() {
@@ -1699,7 +1726,9 @@ struct HostSession::Impl final : EndpointCore {
     reconfiguration_ack_retry_ns_.reset();
     set_capture_intent(false);
     set_input_intent(false);
-    scheduler_.begin_stopping();
+    if (failure() != SessionFailure::PeerDisconnected) {
+      scheduler_.begin_stopping();
+    }
   }
 
   void on_terminal_failure() override {
@@ -1957,7 +1986,8 @@ struct DeviceSession::Impl final : EndpointCore {
       const auto failure = decode_failure_body(message.body);
       if (!failure.has_value()) {
         fail_with(SessionFailure::MalformedControlMessage, false);
-      } else if (*failure == SessionFailure::PeerReconnect) {
+      } else if (*failure == SessionFailure::PeerReconnect ||
+                 *failure == SessionFailure::PeerDisconnected) {
         fail_with(*failure, false);
       } else if (state() == SessionState::Reconfiguring ||
                  (state() == SessionState::AwaitingFirstIdr &&
@@ -2838,6 +2868,7 @@ HostInputState HostSession::input_state() const { return impl_->input_state(); }
 SessionCommandStatus HostSession::handle_host_event(HostEvent event) {
   return impl_->handle_host_event(event);
 }
+void HostSession::request_disconnect() { impl_->request_disconnect(); }
 void HostSession::request_stop() { impl_->request_stop(); }
 void HostSession::complete_stop() { impl_->complete_stop(); }
 void HostSession::stop() {

@@ -5,12 +5,16 @@ import native from 'libdeskmate_device.so';
 const DOMAIN: number = 0x3210;
 const TAG: string = 'DeskMateLink';
 
-export type LinkState = 'searching' | 'authorizing' | 'connected' | 'error';
+export type LinkState = 'searching' | 'authorizing' | 'connected' | 'disconnected' | 'error';
 
 export interface LinkSnapshot {
   state: LinkState;
   message: string;
   accessoryFd: number;
+}
+
+interface NativeFailureSnapshot {
+  failure?: string;
 }
 
 // Owns the USBAccessoryHandle. Native only ever borrows accessoryFd; every close
@@ -94,6 +98,14 @@ export class AccessoryLink {
     this.publish('error', message);
   }
 
+  private disconnect(reason: string): void {
+    if (this.disposed) {
+      return;
+    }
+    this.retryRequired = true;
+    this.publish('disconnected', reason);
+  }
+
   snapshot(): LinkSnapshot {
     return {
       state: this.state,
@@ -150,11 +162,22 @@ export class AccessoryLink {
         hilog.warn(DOMAIN, TAG, 'getAccessoryList failed during session: %{public}d', failure.code);
       }
       // The worker exits by itself when the accessory hangs up or the rebuild
-      // budget is spent. Drop the stale handle and let the user retry.
+      // budget is spent. Preserve the session disconnect reason so the UI
+      // distinguishes host-initiated disconnect from a USB error.
       if (!native.isRunning()) {
-        hilog.warn(DOMAIN, TAG, 'native worker exited');
+        let reason: string = 'session_ended';
+        try {
+          const parsed: NativeFailureSnapshot =
+            JSON.parse(native.snapshotJson()) as NativeFailureSnapshot;
+          if (parsed.failure !== undefined && parsed.failure.length > 0) {
+            reason = parsed.failure;
+          }
+        } catch (_err) {
+          // Keep default reason if snapshot JSON cannot be parsed.
+        }
+        hilog.warn(DOMAIN, TAG, 'native worker exited: %{public}s', reason);
         this.closeAccessory();
-        this.fail('USB session ended');
+        this.disconnect(reason);
       }
       return;
     }

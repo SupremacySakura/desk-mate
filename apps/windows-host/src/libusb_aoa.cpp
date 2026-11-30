@@ -1003,6 +1003,43 @@ void LibusbBulkTransport::set_rx_callback(std::function<void()> callback) {
   rx_callback_ = std::move(callback);
 }
 
+bool LibusbBulkTransport::consume_until_client_hello() {
+  std::lock_guard lock(mutex_);
+  while (rx_buffer_.size() >= 33U) {
+    if (rx_buffer_[0] != 'D' || rx_buffer_[1] != 'M') {
+      rx_buffer_.pop_front();
+      continue;
+    }
+    const std::uint8_t version = rx_buffer_[2];
+    const std::uint8_t type = rx_buffer_[3];
+    const std::uint32_t payload_len =
+        static_cast<std::uint32_t>(rx_buffer_[20]) |
+        (static_cast<std::uint32_t>(rx_buffer_[21]) << 8U) |
+        (static_cast<std::uint32_t>(rx_buffer_[22]) << 16U) |
+        (static_cast<std::uint32_t>(rx_buffer_[23]) << 24U);
+    if (version != 1U || payload_len > 65536U) {
+      rx_buffer_.pop_front();
+      continue;
+    }
+    const std::size_t total_len = 32U + static_cast<std::size_t>(payload_len);
+    if (rx_buffer_.size() < total_len) {
+      return false;
+    }
+    if (type == 0x04U && payload_len >= 1U && rx_buffer_[32] == 0x01U) {
+      return true;
+    }
+    rx_buffer_.erase(
+        rx_buffer_.begin(),
+        rx_buffer_.begin() + static_cast<std::ptrdiff_t>(total_len));
+  }
+  return false;
+}
+
+void LibusbBulkTransport::drain_rx() {
+  std::lock_guard lock(mutex_);
+  rx_buffer_.clear();
+}
+
 bool LibusbBulkTransport::consume_write_blocked() noexcept {
   return write_blocked_.exchange(false, std::memory_order_relaxed);
 }
@@ -1263,6 +1300,11 @@ bool LibusbAoaDiscovery::is_in_switch_cooldown(
   std::lock_guard lock(cache_mutex_);
   const auto it = aoa_switch_cooldown_.find(key);
   return it != aoa_switch_cooldown_.end() && now < it->second;
+}
+
+void LibusbAoaDiscovery::clear_cooldowns() {
+  std::lock_guard lock(cache_mutex_);
+  aoa_switch_cooldown_.clear();
 }
 
 std::vector<ScannedUsbDevice> LibusbAoaDiscovery::scan_all_devices(
@@ -1749,6 +1791,8 @@ void LibusbBulkTransport::cancel() {}
 void LibusbBulkTransport::wake_reader() {}
 void LibusbBulkTransport::notify_rx() {}
 void LibusbBulkTransport::set_rx_callback(std::function<void()>) {}
+bool LibusbBulkTransport::consume_until_client_hello() { return false; }
+void LibusbBulkTransport::drain_rx() {}
 void LibusbBulkTransport::set_stream_fps(int) {}
 bool LibusbBulkTransport::consume_write_blocked() noexcept { return false; }
 bool LibusbBulkTransport::alive() const { return false; }
@@ -1815,6 +1859,8 @@ bool LibusbAoaDiscovery::is_accessory_present(
 bool LibusbAoaDiscovery::is_in_switch_cooldown(const ScannedUsbDevice&) const {
   return false;
 }
+
+void LibusbAoaDiscovery::clear_cooldowns() {}
 
 void LibusbAoaDiscovery::probe_pnp_aoa_status(std::string& summary_out,
                                               bool& driver_missing_out,

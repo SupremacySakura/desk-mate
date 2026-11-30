@@ -47,6 +47,11 @@ struct HostWindowState: Equatable {
     var connectedDeviceName: String? = nil
     var blockedDeviceNames: [String] = []
     var blockedDeviceName: String? = nil
+    var manuallyDisconnectedDeviceIDs: Set<String> = []
+    var manuallyDisconnectedDeviceNames: [String] = []
+    var passivelyDisconnectedDeviceIDs: Set<String> = []
+    var passivelyDisconnectedDeviceNames: [String] = []
+    var lastPassiveDisconnectError: String? = nil
     var source = "自动创建虚拟显示器"
     var streamSummary = ""
     var video = "等待连接"
@@ -104,6 +109,7 @@ struct HostWindow: View {
     let selectLink: (UInt64) -> Void
     let setLinkPosition: (UInt64, DisplayPosition) -> Void
     let disconnectLink: (UInt64) -> Void
+    let reconnectDevice: (String?) -> Void
     let applyDisplayLayout: ([(displayID: UInt32, origin: CGPoint)]) -> Void
     let refreshDisplays: () -> Void
     let setVideo: (Bool) -> Void
@@ -143,8 +149,10 @@ struct HostWindow: View {
         switch state.badge {
         case "出错":
             return .danger
-        case "待授权", "未就绪", "已拦截":
+        case "待授权", "未就绪", "已拦截", "连接已断开":
             return .warning
+        case "已手动断开":
+            return .neutral
         case "USB 已连接":
             return .positive
         default:
@@ -261,6 +269,12 @@ struct HostWindow: View {
         }
         if let blocked = state.blockedDeviceName, !blocked.isEmpty, state.activeSessions.isEmpty {
             return "\(blocked) · 已拦截"
+        }
+        if state.activeSessions.isEmpty, let manual = state.manuallyDisconnectedDeviceNames.first {
+            return "\(manual) · 已手动断开"
+        }
+        if state.activeSessions.isEmpty, let passive = state.passivelyDisconnectedDeviceNames.first {
+            return "\(passive) · 连接已断开"
         }
         if state.activeSessions.count > 1 {
             return "已接入 \(state.activeSessions.count) 台设备"
@@ -545,6 +559,8 @@ struct HostWindow: View {
     private var actionCalloutIfNeeded: some View {
         let stopped = !state.serviceRunning
         let hasBlocked = (state.blockedDeviceName?.isEmpty == false) && !state.linked
+        let hasManualDisconnect = !state.manuallyDisconnectedDeviceNames.isEmpty
+        let hasPassiveDisconnect = !state.passivelyDisconnectedDeviceNames.isEmpty
         let missingScreen = !state.screenPermission
         let missingInput = state.inputEnabled && !state.inputPermission
 
@@ -585,6 +601,61 @@ struct HostWindow: View {
                 Spacer(minLength: 10)
                 Button("前往设备列表") { model.page = .devices }
                     .buttonStyle(StudioSecondaryButtonStyle())
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+            .background(
+                RoundedRectangle(cornerRadius: StudioPalette.cardRadius, style: .continuous)
+                    .fill(StudioPalette.warningWash)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: StudioPalette.cardRadius, style: .continuous)
+                    .stroke(StudioPalette.warningBorder, lineWidth: 1.0)
+            )
+        } else if !missingScreen && !missingInput && hasManualDisconnect {
+            let names = state.manuallyDisconnectedDeviceNames.joined(separator: "、")
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("已手动断开连接：\(names)")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(StudioPalette.ink)
+                    Text("USB 数据线仍已接入，点击「重新连接」即可恢复投屏，无需拔插数据线。")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(StudioPalette.inkSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 10)
+                Button("重新连接") { reconnectDevice(nil) }
+                    .buttonStyle(StudioPrimaryButtonStyle())
+                    .fixedSize()
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+            .background(
+                RoundedRectangle(cornerRadius: StudioPalette.cardRadius, style: .continuous)
+                    .fill(StudioPalette.cardSurface)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: StudioPalette.cardRadius, style: .continuous)
+                    .stroke(StudioPalette.hairline, lineWidth: 1.0)
+            )
+        } else if !missingScreen && !missingInput && hasPassiveDisconnect {
+            let names = state.passivelyDisconnectedDeviceNames.joined(separator: "、")
+            let detail = (state.lastPassiveDisconnectError?.isEmpty == false) ? "（\(state.lastPassiveDisconnectError!)）" : ""
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("连接已意外断开：\(names)")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(StudioPalette.ink)
+                    Text("USB 投屏会话已中断\(detail)，点击「重新连接」重新建立连接。")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(StudioPalette.inkSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 10)
+                Button("重新连接") { reconnectDevice(nil) }
+                    .buttonStyle(StudioPrimaryButtonStyle())
+                    .fixedSize()
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 12)
@@ -760,7 +831,10 @@ struct HostWindow: View {
 
     private func pairedDeviceCard(_ device: PairedDevice) -> some View {
         let isConnected = state.connectedDeviceIDs.contains(device.id) || (state.connectedDeviceID == device.id)
-        let isOnline = state.onlineDeviceIDs.contains(device.id) || isConnected
+        let isManuallyDisconnected = !isConnected && state.manuallyDisconnectedDeviceIDs.contains(device.id)
+        let isPassivelyDisconnected = !isConnected && state.passivelyDisconnectedDeviceIDs.contains(device.id)
+        let isOnline = state.onlineDeviceIDs.contains(device.id) || isConnected || isManuallyDisconnected || isPassivelyDisconnected
+        let canReconnectThis = state.serviceRunning && device.allowed && !isConnected && isOnline
         let isRenaming = (model.renamingDeviceID == device.id)
 
         return VStack(spacing: 0) {
@@ -778,10 +852,14 @@ struct HostWindow: View {
                             StudioStatusBadge(text: "当前连接", tone: .accent)
                         } else if !device.allowed {
                             StudioStatusBadge(text: "已禁止连接", tone: .warning)
+                        } else if isManuallyDisconnected {
+                            StudioStatusBadge(text: "已手动断开", tone: .neutral)
+                        } else if isPassivelyDisconnected {
+                            StudioStatusBadge(text: "连接已断开", tone: .warning)
                         } else if isOnline {
                             StudioStatusBadge(text: "USB 已接入", tone: .positive)
                         } else {
-                            StudioStatusBadge(text: "允许连接", tone: .positive)
+                            StudioStatusBadge(text: "未接入", tone: .neutral)
                         }
 
                         if let prefPos = device.preferredPosition {
@@ -812,6 +890,14 @@ struct HostWindow: View {
                 Spacer(minLength: 8)
 
                 HStack(spacing: 10) {
+                    if canReconnectThis {
+                        Button("重新连接") {
+                            reconnectDevice(device.id)
+                        }
+                        .buttonStyle(StudioPrimaryButtonStyle())
+                        .fixedSize()
+                    }
+
                     StudioHairlineToggle(isOn: device.allowed) {
                         setDeviceAllowed(device.id, !device.allowed)
                     }
@@ -843,6 +929,10 @@ struct HostWindow: View {
                         if isConnected, let session = state.activeSessions.first(where: { $0.deviceID == device.id }) {
                             Button("断开当前连接") {
                                 disconnectLink(session.linkID)
+                            }
+                        } else if canReconnectThis {
+                            Button("重新连接") {
+                                reconnectDevice(device.id)
                             }
                         }
                         Divider()

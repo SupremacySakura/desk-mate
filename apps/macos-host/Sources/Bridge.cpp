@@ -258,7 +258,8 @@ class UsbByteIo final : public deskmate::protocol::ByteIo {
       if (closed_.load(std::memory_order_acquire)) {
         return {deskmate::protocol::IoStatus::Closed, 0};
       }
-      if (failed_.load(std::memory_order_acquire)) {
+      if (in_failed_.load(std::memory_order_acquire) ||
+          out_failed_.load(std::memory_order_acquire)) {
         return {deskmate::protocol::IoStatus::Error, 0};
       }
       return {deskmate::protocol::IoStatus::WouldBlock, 0};
@@ -289,7 +290,8 @@ class UsbByteIo final : public deskmate::protocol::ByteIo {
       if (closed_.load(std::memory_order_acquire)) {
         return {deskmate::protocol::IoStatus::Closed, 0};
       }
-      if (failed_.load(std::memory_order_acquire)) {
+      if (in_failed_.load(std::memory_order_acquire) ||
+          out_failed_.load(std::memory_order_acquire)) {
         return {deskmate::protocol::IoStatus::Error, 0};
       }
       if (source.empty()) {
@@ -371,6 +373,56 @@ class UsbByteIo final : public deskmate::protocol::ByteIo {
     return write_blocked_.exchange(false, std::memory_order_relaxed);
   }
 
+  bool consume_until_client_hello() {
+    std::lock_guard lock(rx_mutex_);
+    while (rx_buffer_.size() >= 33U) {
+      if (rx_buffer_[0] != 'D' || rx_buffer_[1] != 'M') {
+        rx_buffer_.pop_front();
+        continue;
+      }
+      const std::uint8_t version = rx_buffer_[2];
+      const std::uint8_t type = rx_buffer_[3];
+      const std::uint32_t payload_len =
+          static_cast<std::uint32_t>(rx_buffer_[20]) |
+          (static_cast<std::uint32_t>(rx_buffer_[21]) << 8U) |
+          (static_cast<std::uint32_t>(rx_buffer_[22]) << 16U) |
+          (static_cast<std::uint32_t>(rx_buffer_[23]) << 24U);
+      if (version != 1U || payload_len > 65536U) {
+        rx_buffer_.pop_front();
+        continue;
+      }
+      const std::size_t total_len = 32U + static_cast<std::size_t>(payload_len);
+      if (rx_buffer_.size() < total_len) {
+        return false;
+      }
+      if (type == 0x04U && payload_len >= 1U && rx_buffer_[32] == 0x01U) {
+        return true;
+      }
+      rx_buffer_.erase(rx_buffer_.begin(),
+                       rx_buffer_.begin() + static_cast<std::ptrdiff_t>(total_len));
+    }
+    return false;
+  }
+
+  void drain_rx() {
+    std::lock_guard lock(rx_mutex_);
+    rx_buffer_.clear();
+  }
+
+  bool is_device_gone() const noexcept {
+    return stop_.load(std::memory_order_acquire) ||
+           closed_.load(std::memory_order_acquire);
+  }
+
+  bool is_in_failed() const noexcept {
+    return in_failed_.load(std::memory_order_acquire);
+  }
+
+  void clear_out_failure() noexcept {
+    out_failed_.store(false, std::memory_order_release);
+    write_blocked_.store(false, std::memory_order_release);
+  }
+
   void cancel() override {
     if (stop_.exchange(true, std::memory_order_acq_rel)) {
       notify_wake();
@@ -440,7 +492,7 @@ class UsbByteIo final : public deskmate::protocol::ByteIo {
         closed_.store(true, std::memory_order_release);
       } else {
         bulk_errors_->fetch_add(1, std::memory_order_relaxed);
-        failed_.store(true, std::memory_order_release);
+        in_failed_.store(true, std::memory_order_release);
       }
       notify_wake();
     }
@@ -505,7 +557,7 @@ class UsbByteIo final : public deskmate::protocol::ByteIo {
       submit_in_transfer(index);
       return;
     }
-    failed_.store(true, std::memory_order_release);
+    in_failed_.store(true, std::memory_order_release);
     notify_wake();
   }
 
@@ -534,7 +586,7 @@ class UsbByteIo final : public deskmate::protocol::ByteIo {
         if (transfer->actual_length < transfer->length) {
           bulk_errors_->fetch_add(1, std::memory_order_relaxed);
           write_blocked_.store(true, std::memory_order_relaxed);
-          failed_.store(true, std::memory_order_release);
+          out_failed_.store(true, std::memory_order_release);
           notify_wake();
         }
         break;
@@ -548,7 +600,7 @@ class UsbByteIo final : public deskmate::protocol::ByteIo {
               std::memory_order_relaxed);
         }
         write_blocked_.store(true, std::memory_order_relaxed);
-        failed_.store(true, std::memory_order_release);
+        out_failed_.store(true, std::memory_order_release);
         notify_wake();
         break;
       case LIBUSB_TRANSFER_NO_DEVICE:
@@ -560,7 +612,7 @@ class UsbByteIo final : public deskmate::protocol::ByteIo {
       default:
         bulk_errors_->fetch_add(1, std::memory_order_relaxed);
         write_blocked_.store(true, std::memory_order_relaxed);
-        failed_.store(true, std::memory_order_release);
+        out_failed_.store(true, std::memory_order_release);
         notify_wake();
         break;
     }
@@ -633,7 +685,8 @@ class UsbByteIo final : public deskmate::protocol::ByteIo {
   std::atomic<bool> out_wake_needed_{false};
   std::atomic<bool> stop_{false};
   std::atomic<bool> closed_{false};
-  std::atomic<bool> failed_{false};
+  std::atomic<bool> in_failed_{false};
+  std::atomic<bool> out_failed_{false};
   std::atomic<int> active_transfers_{0};
   std::atomic<int> consecutive_in_errors_{0};
   std::thread events_thread_;
@@ -941,6 +994,7 @@ struct DeviceLink : public std::enable_shared_from_this<DeviceLink> {
   std::thread worker;
   std::atomic<bool> stop_requested{false};
   std::atomic<bool> disconnect_requested{false};
+  std::atomic<bool> reconnect_requested{false};
   std::atomic<bool> running{false};
   std::atomic<bool> needs_keyframe{false};
   std::atomic<std::uint32_t> keyframe_request_id{0};
@@ -1015,6 +1069,7 @@ struct DMBridge {
 
   std::mutex links_mutex;
   std::unordered_map<std::uint64_t, std::shared_ptr<DeviceLink>> links;
+  std::vector<std::shared_ptr<DeviceLink>> standby_links;
   std::vector<std::shared_ptr<DeviceLink>> finished_links;
   std::uint64_t next_link_id{1};
 
@@ -1027,6 +1082,9 @@ struct DMBridge {
 
   std::mutex device_policy_mutex;
   std::unordered_set<std::string> blocked_device_ids;
+  std::unordered_set<std::string> manually_disconnected_ids;
+  std::unordered_map<std::string, std::string> manually_disconnected_names;
+  std::unordered_map<std::string, std::string> passively_disconnected_reasons;
   std::unordered_map<std::string, UsbDeviceIdentity> hdc_identity_cache;
   std::unordered_map<std::string, UsbDeviceIdentity> hdc_identity_by_port;
   UsbDeviceIdentity last_hdc_identity{};
@@ -1042,6 +1100,12 @@ struct DMBridge {
   bool blocked_device_present{false};
   std::string blocked_device_name;
   std::vector<std::string> blocked_device_names;
+  std::vector<std::string> manually_disconnected_device_ids;
+  std::vector<std::string> manually_disconnected_device_names;
+  std::vector<std::string> passively_disconnected_device_ids;
+  std::vector<std::string> passively_disconnected_device_names;
+  std::string last_passive_disconnect_error;
+  std::string last_standby_status;
 
   std::mutex error_mutex;
   std::string discovery_error;
@@ -1346,6 +1410,15 @@ bool is_device_blocked(DMBridge *bridge, const std::string &device_id) {
   return bridge->blocked_device_ids.count(device_id) > 0;
 }
 
+bool is_device_manually_disconnected(DMBridge *bridge,
+                                     const std::string &device_id) {
+  if (bridge == nullptr || device_id.empty()) {
+    return false;
+  }
+  std::lock_guard lock(bridge->device_policy_mutex);
+  return bridge->manually_disconnected_ids.count(device_id) > 0;
+}
+
 void merge_expected_identity(UsbDeviceIdentity &target,
                              const UsbDeviceIdentity &expected) {
   if (expected.id.empty()) {
@@ -1632,6 +1705,33 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
         break;
       }
       if (link->disconnect_requested.exchange(false)) {
+        bool notified_peer = false;
+        bool still_pending = false;
+        {
+          std::lock_guard lock(link->session_mutex);
+          if (link->session != nullptr && !link->session->is_terminal()) {
+            link->session->request_disconnect();
+            notified_peer = true;
+            still_pending = link->session->has_pending_output();
+          }
+        }
+        if (notified_peer) {
+          const auto flush_deadline =
+              std::chrono::steady_clock::now() + std::chrono::milliseconds(150);
+          while (still_pending &&
+                 std::chrono::steady_clock::now() < flush_deadline &&
+                 !link->stop_requested.load() &&
+                 !bridge->stop_requested.load()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            std::lock_guard lock(link->session_mutex);
+            if (link->session == nullptr) {
+              break;
+            }
+            link->session->pump();
+            still_pending = link->session->has_pending_output();
+          }
+          std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        }
         disconnected_by_policy = true;
         break;
       }
@@ -1896,9 +1996,197 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
     }
     if (disconnected_by_policy) {
       link->clear_error();
+      std::string dev_id;
+      std::uint8_t bus = 0;
+      std::uint8_t address = 0;
+      {
+        std::lock_guard snap_lock(link->snapshot_mutex);
+        if (link->active_device_valid) {
+          dev_id = link->active_device.id;
+          bus = link->active_bus;
+          address = link->active_address;
+        }
+      }
+      const bool enter_standby =
+          !dev_id.empty() && !is_device_blocked(bridge, dev_id) &&
+          is_device_manually_disconnected(bridge, dev_id) &&
+          link->handle != nullptr && link->io != nullptr;
+      if (!enter_standby) {
+        std::string skip_reason = dev_id.empty()
+                                      ? "skipped:no_id"
+                                      : (is_device_blocked(bridge, dev_id)
+                                             ? "skipped:blocked"
+                                             : (!is_device_manually_disconnected(bridge, dev_id)
+                                                    ? "skipped:not_manual"
+                                                    : "skipped:no_io"));
+        {
+          std::lock_guard snap_lock(bridge->snapshot_mutex);
+          bridge->last_standby_status = skip_reason;
+        }
+        link->log("[link " + std::to_string(link->link_id) +
+                  "] disconnected device by host policy (" + skip_reason + ")");
+        break;
+      }
+
+      {
+        std::lock_guard snap_lock(bridge->snapshot_mutex);
+        bridge->last_standby_status = "active";
+      }
       link->log("[link " + std::to_string(link->link_id) +
-                "] disconnected device by host policy");
-      break;
+                "] disconnected by host policy; keeping USB standby for device-initiated reconnect");
+      if (link->last_dispatched_capture_intent.exchange(0) != 0) {
+        dispatch_intent(bridge, link->link_id, 0, 0);
+      }
+      {
+        std::lock_guard lock(link->session_mutex);
+        link->needs_keyframe.store(false);
+        link->keyframe_request_id.store(0);
+        link->negotiated_width.store(0);
+        link->negotiated_height.store(0);
+        link->negotiated_refresh_hz.store(0);
+        link->negotiated_codec.store(0);
+        link->max_supported_refresh_hz.store(0);
+        link->pending_capture_intent = -1;
+        link->pending_input_intent = -1;
+        link->session.reset();
+      }
+      {
+        std::lock_guard lock(link->input_mutex);
+        link->pending_inputs.clear();
+      }
+      {
+        std::lock_guard lock(link->video_mutex);
+        link->video_queue.clear();
+      }
+      {
+        std::lock_guard lock(link->snapshot_mutex);
+        link->cached_state = "disconnected";
+        link->cached_negotiated = "none";
+        link->cached_input_enabled = false;
+      }
+      {
+        std::lock_guard lock(bridge->links_mutex);
+        bridge->links.erase(link->link_id);
+        bridge->standby_links.push_back(link);
+      }
+      {
+        std::lock_guard lock(bridge->discovery_mutex);
+        bridge->discovery_wakeup = true;
+      }
+      bridge->discovery_cv.notify_one();
+
+      wait_stop_or_link(link, std::chrono::milliseconds(200));
+      if (link->io != nullptr) {
+        link->io->drain_rx();
+      }
+
+      bool resume_from_standby = false;
+      int standby_io_rebuilds = 0;
+      const char *standby_exit_reason = "stopped";
+      while (!link->stop_requested.load() &&
+             !bridge->stop_requested.load() &&
+             !is_device_blocked(bridge, dev_id)) {
+        if (link->io == nullptr || link->io->is_device_gone()) {
+          standby_exit_reason = "io_gone";
+          break;
+        }
+        if (link->reconnect_requested.exchange(false) ||
+            link->io->consume_until_client_hello()) {
+          resume_from_standby = true;
+          break;
+        }
+        if (link->io->is_in_failed()) {
+          if (!is_accessory_present_at(bridge->context, bus, address)) {
+            standby_exit_reason = "accessory_absent";
+            break;
+          }
+          if (standby_io_rebuilds >= 3) {
+            standby_exit_reason = "io_in_failed_limit";
+            break;
+          }
+          ++standby_io_rebuilds;
+          link->log("[link " + std::to_string(link->link_id) +
+                    "] standby Bulk IN failed; re-arming Bulk IN (" +
+                    std::to_string(standby_io_rebuilds) + "/3)");
+          recreate_link_io(link);
+          continue;
+        }
+        std::unique_lock video_lock(link->video_mutex);
+        link->wake_cv.wait_for(video_lock, std::chrono::milliseconds(150), [&link] {
+          return link->stop_requested.load() ||
+                 link->bridge->stop_requested.load() ||
+                 link->reconnect_requested.load() || link->rx_wakeup;
+        });
+        link->rx_wakeup = false;
+      }
+
+      if (!resume_from_standby) {
+        if (is_device_blocked(bridge, dev_id)) {
+          standby_exit_reason = "blocked";
+        }
+        {
+          std::lock_guard snap_lock(bridge->snapshot_mutex);
+          bridge->last_standby_status = std::string("ended:") + standby_exit_reason;
+        }
+        link->log("[link " + std::to_string(link->link_id) +
+                  "] standby ended (" + std::string(standby_exit_reason) + ")");
+        break;
+      }
+      {
+        std::lock_guard snap_lock(bridge->snapshot_mutex);
+        bridge->last_standby_status = "resumed";
+      }
+
+      std::uint64_t next_id = 0;
+      {
+        std::lock_guard lock(bridge->links_mutex);
+        bridge->standby_links.erase(
+            std::remove(bridge->standby_links.begin(),
+                        bridge->standby_links.end(), link),
+            bridge->standby_links.end());
+        next_id = bridge->next_link_id++;
+        link->link_id = next_id;
+        bridge->links.emplace(next_id, link);
+      }
+      {
+        std::lock_guard lock(bridge->device_policy_mutex);
+        bridge->manually_disconnected_ids.erase(dev_id);
+        bridge->manually_disconnected_names.erase(dev_id);
+        bridge->passively_disconnected_reasons.erase(dev_id);
+      }
+      {
+        std::lock_guard snap_lock(bridge->snapshot_mutex);
+        auto erase_pair = [&dev_id](std::vector<std::string> &ids,
+                                    std::vector<std::string> &names) {
+          for (std::size_t i = ids.size(); i > 0; --i) {
+            if (ids[i - 1] == dev_id) {
+              ids.erase(ids.begin() + static_cast<std::ptrdiff_t>(i - 1));
+              if (i - 1 < names.size()) {
+                names.erase(names.begin() + static_cast<std::ptrdiff_t>(i - 1));
+              }
+            }
+          }
+        };
+        erase_pair(bridge->manually_disconnected_device_ids,
+                   bridge->manually_disconnected_device_names);
+      }
+      {
+        std::lock_guard lock(bridge->discovery_mutex);
+        bridge->discovery_wakeup = true;
+      }
+      bridge->discovery_cv.notify_one();
+
+      if (link->io != nullptr) {
+        link->io->clear_out_failure();
+      }
+      link->clear_error();
+      link->reconnects.fetch_add(1);
+      link->log("[link " + std::to_string(next_id) +
+                "] resuming from USB standby (device or host reconnect)");
+      link_rx_start = link->rx_bytes.load();
+      handshake_failures = 0;
+      start_session(link);
+      continue;
     }
 
     const bool device_answered = link->rx_bytes.load() > link_rx_start;
@@ -1945,7 +2233,23 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
       continue;
     }
 
-    link->set_error(failure.empty() ? "session terminated" : failure);
+    const std::string passive_reason =
+        failure.empty() ? "session terminated" : failure;
+    {
+      std::string dev_id;
+      {
+        std::lock_guard snap_lock(link->snapshot_mutex);
+        if (link->active_device_valid) {
+          dev_id = link->active_device.id;
+        }
+      }
+      if (!dev_id.empty() && !is_device_blocked(bridge, dev_id) &&
+          !is_device_manually_disconnected(bridge, dev_id)) {
+        std::lock_guard lock(bridge->device_policy_mutex);
+        bridge->passively_disconnected_reasons[dev_id] = passive_reason;
+      }
+    }
+    link->set_error(passive_reason);
     break;
   }
 
@@ -1956,6 +2260,10 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
     {
       std::lock_guard lock(bridge->links_mutex);
       bridge->links.erase(link->link_id);
+      bridge->standby_links.erase(
+          std::remove(bridge->standby_links.begin(),
+                      bridge->standby_links.end(), link),
+          bridge->standby_links.end());
       bridge->finished_links.push_back(link);
     }
     {
@@ -2000,7 +2308,8 @@ void attach_accessory_link(DMBridge *bridge, libusb_device *device,
     }
   }
 
-  if (is_device_blocked(bridge, identity.id)) {
+  if (is_device_blocked(bridge, identity.id) ||
+      is_device_manually_disconnected(bridge, identity.id)) {
     return;
   }
 
@@ -2038,7 +2347,8 @@ void attach_accessory_link(DMBridge *bridge, libusb_device *device,
   merge_expected_identity(refreshed, identity);
   identity = std::move(refreshed);
 
-  if (is_device_blocked(bridge, identity.id)) {
+  if (is_device_blocked(bridge, identity.id) ||
+      is_device_manually_disconnected(bridge, identity.id)) {
     libusb_close(handle);
     return;
   }
@@ -2085,6 +2395,10 @@ void attach_accessory_link(DMBridge *bridge, libusb_device *device,
          << " device=" << identity.name << " (" << identity.id << ")";
     link->log(line.str());
   }
+  {
+    std::lock_guard lock(bridge->device_policy_mutex);
+    bridge->passively_disconnected_reasons.erase(identity.id);
+  }
   bridge->clear_discovery_error();
   link->clock = std::make_unique<deskmate::protocol::SteadyClock>();
   start_session(link);
@@ -2122,6 +2436,11 @@ void discovery_main(DMBridge *bridge) {
     }
 
     const auto current_links = snapshot_links(bridge);
+    std::vector<std::shared_ptr<DeviceLink>> current_standby;
+    {
+      std::lock_guard lock(bridge->links_mutex);
+      current_standby = bridge->standby_links;
+    }
     std::unordered_set<std::uint16_t> owned_bus_addr;
     std::unordered_set<std::string> connected_ids;
     for (const auto &link : current_links) {
@@ -2138,6 +2457,37 @@ void discovery_main(DMBridge *bridge) {
     }
 
     std::vector<std::string> blocked_names;
+    std::vector<std::string> manual_ids;
+    std::vector<std::string> manual_names;
+    std::vector<std::string> passive_ids;
+    std::vector<std::string> passive_names;
+    std::string passive_error;
+    std::unordered_set<std::string> seen_ids = connected_ids;
+    for (const auto &link : current_standby) {
+      std::lock_guard snap_lock(link->snapshot_mutex);
+      if (link->active_device_valid) {
+        owned_bus_addr.insert(
+            static_cast<std::uint16_t>((link->active_bus << 8) |
+                                       link->active_address));
+        const std::string &id = link->active_device.id;
+        if (!id.empty()) {
+          seen_ids.insert(id);
+          if (is_device_manually_disconnected(bridge, id)) {
+            manual_ids.push_back(id);
+            std::string label = link->active_device.name;
+            {
+              std::lock_guard policy_lock(bridge->device_policy_mutex);
+              auto it = bridge->manually_disconnected_names.find(id);
+              if (it != bridge->manually_disconnected_names.end() &&
+                  !it->second.empty()) {
+                label = it->second;
+              }
+            }
+            manual_names.push_back(label.empty() ? id : label);
+          }
+        }
+      }
+    }
     struct Candidate {
       libusb_device *device = nullptr;
       libusb_device_descriptor desc{};
@@ -2165,15 +2515,49 @@ void discovery_main(DMBridge *bridge) {
         continue;
       }
 
+      const bool has_manual_disconnects = [bridge]() {
+        std::lock_guard policy_lock(bridge->device_policy_mutex);
+        return !bridge->manually_disconnected_ids.empty();
+      }();
       UsbDeviceIdentity identity;
-      inspect_usb_device(bridge, dev, desc, nullptr, true, identity);
+      inspect_usb_device(bridge, dev, desc, nullptr, !has_manual_disconnects,
+                         identity);
+      if (!identity.id.empty()) {
+        seen_ids.insert(identity.id);
+      }
       if (is_device_blocked(bridge, identity.id)) {
         blocked_names.push_back(identity.name.empty() ? identity.id
                                                       : identity.name);
         continue;
       }
+      if (is_device_manually_disconnected(bridge, identity.id)) {
+        manual_ids.push_back(identity.id);
+        std::string label = identity.name;
+        {
+          std::lock_guard policy_lock(bridge->device_policy_mutex);
+          auto it = bridge->manually_disconnected_names.find(identity.id);
+          if (it != bridge->manually_disconnected_names.end() &&
+              !it->second.empty()) {
+            label = it->second;
+          }
+        }
+        manual_names.push_back(label.empty() ? identity.id : label);
+        continue;
+      }
       if (!identity.id.empty() && connected_ids.count(identity.id) > 0) {
         continue;
+      }
+      {
+        std::lock_guard policy_lock(bridge->device_policy_mutex);
+        auto pit = bridge->passively_disconnected_reasons.find(identity.id);
+        if (pit != bridge->passively_disconnected_reasons.end()) {
+          passive_ids.push_back(identity.id);
+          passive_names.push_back(identity.name.empty() ? identity.id
+                                                        : identity.name);
+          if (passive_error.empty()) {
+            passive_error = pit->second;
+          }
+        }
       }
       libusb_ref_device(dev);
       candidates.push_back({dev, desc, std::move(identity), accessory});
@@ -2181,11 +2565,37 @@ void discovery_main(DMBridge *bridge) {
     libusb_free_device_list(devices, 1);
 
     {
+      std::lock_guard policy_lock(bridge->device_policy_mutex);
+      for (auto it = bridge->manually_disconnected_ids.begin();
+           it != bridge->manually_disconnected_ids.end();) {
+        if (seen_ids.count(*it) == 0) {
+          bridge->manually_disconnected_names.erase(*it);
+          it = bridge->manually_disconnected_ids.erase(it);
+        } else {
+          ++it;
+        }
+      }
+      for (auto it = bridge->passively_disconnected_reasons.begin();
+           it != bridge->passively_disconnected_reasons.end();) {
+        if (seen_ids.count(it->first) == 0) {
+          it = bridge->passively_disconnected_reasons.erase(it);
+        } else {
+          ++it;
+        }
+      }
+    }
+
+    {
       std::lock_guard snap_lock(bridge->snapshot_mutex);
       bridge->blocked_device_present = !blocked_names.empty();
       bridge->blocked_device_name =
           blocked_names.empty() ? "" : blocked_names.front();
       bridge->blocked_device_names = std::move(blocked_names);
+      bridge->manually_disconnected_device_ids = std::move(manual_ids);
+      bridge->manually_disconnected_device_names = std::move(manual_names);
+      bridge->passively_disconnected_device_ids = std::move(passive_ids);
+      bridge->passively_disconnected_device_names = std::move(passive_names);
+      bridge->last_passive_disconnect_error = std::move(passive_error);
     }
 
     const auto now = std::chrono::steady_clock::now();
@@ -2380,14 +2790,19 @@ void dm_bridge_stop(DMBridge *bridge) {
   std::vector<std::shared_ptr<DeviceLink>> all_links;
   {
     std::lock_guard lock(bridge->links_mutex);
-    all_links.reserve(bridge->links.size() + bridge->finished_links.size());
+    all_links.reserve(bridge->links.size() + bridge->standby_links.size() +
+                      bridge->finished_links.size());
     for (const auto &pair : bridge->links) {
       all_links.push_back(pair.second);
+    }
+    for (const auto &standby : bridge->standby_links) {
+      all_links.push_back(standby);
     }
     for (const auto &finished : bridge->finished_links) {
       all_links.push_back(finished);
     }
     bridge->links.clear();
+    bridge->standby_links.clear();
     bridge->finished_links.clear();
   }
 
@@ -2693,11 +3108,21 @@ char *dm_bridge_snapshot(DMBridge *bridge) {
   bool device_blocked = false;
   std::string blocked_name;
   std::vector<std::string> blocked_names;
+  std::vector<std::string> manual_ids;
+  std::vector<std::string> manual_names;
+  std::vector<std::string> passive_ids;
+  std::vector<std::string> passive_names;
+  std::string passive_error;
   {
     std::lock_guard lock(bridge->snapshot_mutex);
     device_blocked = bridge->blocked_device_present;
     blocked_name = bridge->blocked_device_name;
     blocked_names = bridge->blocked_device_names;
+    manual_ids = bridge->manually_disconnected_device_ids;
+    manual_names = bridge->manually_disconnected_device_names;
+    passive_ids = bridge->passively_disconnected_device_ids;
+    passive_names = bridge->passively_disconnected_device_names;
+    passive_error = bridge->last_passive_disconnect_error;
   }
   std::string disc_error;
   {
@@ -2821,20 +3246,40 @@ char *dm_bridge_snapshot(DMBridge *bridge) {
   }
   links_json << "]";
 
-  std::ostringstream blocked_json;
-  blocked_json << "[";
-  for (std::size_t index = 0; index < blocked_names.size(); ++index) {
-    if (index > 0) {
-      blocked_json << ",";
+  auto encode_string_array = [](const std::vector<std::string> &items) {
+    std::ostringstream out;
+    out << "[";
+    for (std::size_t index = 0; index < items.size(); ++index) {
+      if (index > 0) {
+        out << ",";
+      }
+      out << "\"" << json_escape(items[index]) << "\"";
     }
-    blocked_json << "\"" << json_escape(blocked_names[index]) << "\"";
-  }
-  blocked_json << "]";
+    out << "]";
+    return out.str();
+  };
 
+  std::size_t standby_count = 0;
+  {
+    std::lock_guard lock(bridge->links_mutex);
+    standby_count = bridge->standby_links.size();
+  }
+  std::string standby_status;
+  {
+    std::lock_guard snap_lock(bridge->snapshot_mutex);
+    standby_status = bridge->last_standby_status;
+  }
   std::ostringstream json;
   json << "{\"activeLinkCount\":" << current_links.size()
+       << ",\"standbyLinkCount\":" << standby_count
+       << ",\"standbyStatus\":\"" << json_escape(standby_status) << "\""
        << ",\"links\":" << links_json.str()
-       << ",\"blockedDevices\":" << blocked_json.str()
+       << ",\"blockedDevices\":" << encode_string_array(blocked_names)
+       << ",\"manuallyDisconnectedIds\":" << encode_string_array(manual_ids)
+       << ",\"manuallyDisconnectedNames\":" << encode_string_array(manual_names)
+       << ",\"passivelyDisconnectedIds\":" << encode_string_array(passive_ids)
+       << ",\"passivelyDisconnectedNames\":" << encode_string_array(passive_names)
+       << ",\"lastPassiveDisconnectError\":\"" << json_escape(passive_error) << "\""
        << ",\"state\":\"" << json_escape(primary_state) << "\""
        << ",\"running\":" << (any_running ? "true" : "false")
        << ",\"negotiated\":\"" << json_escape(primary_negotiated) << "\""
@@ -2905,6 +3350,24 @@ void dm_bridge_set_blocked_devices(DMBridge *bridge,
       link->wake_cv.notify_all();
     }
   }
+  std::vector<std::shared_ptr<DeviceLink>> standby_snapshot;
+  {
+    std::lock_guard lock(bridge->links_mutex);
+    standby_snapshot = bridge->standby_links;
+  }
+  for (const auto &link : standby_snapshot) {
+    bool should_stop = false;
+    {
+      std::lock_guard snap_lock(link->snapshot_mutex);
+      if (link->active_device_valid) {
+        should_stop = is_device_blocked(bridge, link->active_device.id);
+      }
+    }
+    if (should_stop) {
+      link->stop_requested.store(true);
+      link->wake_cv.notify_all();
+    }
+  }
   {
     std::lock_guard lock(bridge->discovery_mutex);
     bridge->discovery_wakeup = true;
@@ -2919,14 +3382,26 @@ void dm_bridge_disconnect_device(DMBridge *bridge, const char *device_id) {
   const auto current_links = snapshot_links(bridge);
   for (const auto &link : current_links) {
     bool matches = false;
+    std::string matched_id;
+    std::string matched_name;
     {
       std::lock_guard snap_lock(link->snapshot_mutex);
       if (link->active_device_valid) {
         matches = (device_id == nullptr || device_id[0] == '\0' ||
                    link->active_device.id == device_id);
+        if (matches) {
+          matched_id = link->active_device.id;
+          matched_name = link->active_device.name;
+        }
       }
     }
     if (matches) {
+      if (!matched_id.empty()) {
+        std::lock_guard lock(bridge->device_policy_mutex);
+        bridge->manually_disconnected_ids.insert(matched_id);
+        bridge->manually_disconnected_names[matched_id] = matched_name;
+        bridge->passively_disconnected_reasons.erase(matched_id);
+      }
       link->disconnect_requested.store(true);
       link->wake_cv.notify_all();
     }
@@ -2938,8 +3413,97 @@ void dm_bridge_disconnect_link(DMBridge *bridge, uint64_t link_id) {
   if (link == nullptr) {
     return;
   }
+  std::string dev_id;
+  std::string dev_name;
+  {
+    std::lock_guard snap_lock(link->snapshot_mutex);
+    if (link->active_device_valid) {
+      dev_id = link->active_device.id;
+      dev_name = link->active_device.name;
+    }
+  }
+  if (!dev_id.empty()) {
+    std::lock_guard lock(bridge->device_policy_mutex);
+    bridge->manually_disconnected_ids.insert(dev_id);
+    bridge->manually_disconnected_names[dev_id] = dev_name;
+    bridge->passively_disconnected_reasons.erase(dev_id);
+  }
   link->disconnect_requested.store(true);
   link->wake_cv.notify_all();
+}
+
+void dm_bridge_reconnect_device(DMBridge *bridge, const char *device_id) {
+  if (bridge == nullptr) {
+    return;
+  }
+  {
+    std::lock_guard lock(bridge->device_policy_mutex);
+    if (device_id == nullptr || device_id[0] == '\0') {
+      bridge->manually_disconnected_ids.clear();
+      bridge->manually_disconnected_names.clear();
+      bridge->passively_disconnected_reasons.clear();
+    } else {
+      const std::string target(device_id);
+      bridge->manually_disconnected_ids.erase(target);
+      bridge->manually_disconnected_names.erase(target);
+      bridge->passively_disconnected_reasons.erase(target);
+    }
+    bridge->aoa_switch_cooldown.clear();
+    bridge->aoa_unsupported_until.clear();
+  }
+  {
+    std::lock_guard snap_lock(bridge->snapshot_mutex);
+    if (device_id == nullptr || device_id[0] == '\0') {
+      bridge->manually_disconnected_device_ids.clear();
+      bridge->manually_disconnected_device_names.clear();
+      bridge->passively_disconnected_device_ids.clear();
+      bridge->passively_disconnected_device_names.clear();
+      bridge->last_passive_disconnect_error.clear();
+    } else {
+      const std::string target(device_id);
+      auto erase_pair = [&target](std::vector<std::string> &ids,
+                                  std::vector<std::string> &names) {
+        for (std::size_t i = ids.size(); i > 0; --i) {
+          if (ids[i - 1] == target) {
+            ids.erase(ids.begin() + static_cast<std::ptrdiff_t>(i - 1));
+            if (i - 1 < names.size()) {
+              names.erase(names.begin() + static_cast<std::ptrdiff_t>(i - 1));
+            }
+          }
+        }
+      };
+      erase_pair(bridge->manually_disconnected_device_ids,
+                 bridge->manually_disconnected_device_names);
+      erase_pair(bridge->passively_disconnected_device_ids,
+                 bridge->passively_disconnected_device_names);
+      if (bridge->passively_disconnected_device_ids.empty()) {
+        bridge->last_passive_disconnect_error.clear();
+      }
+    }
+  }
+  bridge->clear_discovery_error();
+  std::vector<std::shared_ptr<DeviceLink>> standby_snapshot;
+  {
+    std::lock_guard lock(bridge->links_mutex);
+    standby_snapshot = bridge->standby_links;
+  }
+  for (const auto &link : standby_snapshot) {
+    bool match = (device_id == nullptr || device_id[0] == '\0');
+    if (!match) {
+      std::lock_guard snap_lock(link->snapshot_mutex);
+      match = link->active_device_valid &&
+              link->active_device.id == std::string(device_id);
+    }
+    if (match) {
+      link->reconnect_requested.store(true);
+      link->wake_cv.notify_all();
+    }
+  }
+  {
+    std::lock_guard lock(bridge->discovery_mutex);
+    bridge->discovery_wakeup = true;
+  }
+  bridge->discovery_cv.notify_all();
 }
 
 char *dm_bridge_scan_devices(DMBridge *bridge) {

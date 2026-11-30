@@ -62,6 +62,7 @@ constexpr UINT kCmdDevDisconnect = 3010;
 constexpr UINT kCmdDevRename = 3011;
 constexpr UINT kCmdDevCopyId = 3012;
 constexpr UINT kCmdDevRemove = 3013;
+constexpr UINT kCmdDevReconnect = 3014;
 
 constexpr DWORD kDwmUseImmersiveDarkMode = 20;
 constexpr DWORD kDwmWindowCornerPreference = 33;
@@ -419,7 +420,8 @@ Tone tone_for_badge(const std::string& badge) {
     return Tone::Danger;
   }
   if (badge == "待授权" || badge == "待驱动" ||
-      badge == "待装虚拟屏" || badge == "未就绪" || badge == "已拦截") {
+      badge == "待装虚拟屏" || badge == "未就绪" || badge == "已拦截" ||
+      badge == "连接已断开") {
     return Tone::Warning;
   }
   if (badge.find("已连接") != std::string::npos || badge == "协商中" ||
@@ -1314,8 +1316,15 @@ class StudioWindowController {
         break;
       }
     }
+    const bool is_online = state_.online_device_ids.count(dev.id) != 0;
+    const bool is_manual =
+        state_.manually_disconnected_device_ids.count(dev.id) != 0;
+    const bool is_passive =
+        state_.passively_disconnected_device_ids.count(dev.id) != 0;
     if (active_link != 0) {
       AppendMenuW(menu, MF_STRING, kCmdDevDisconnect, L"断开当前连接");
+    } else if (dev.allowed && (is_manual || is_passive || is_online)) {
+      AppendMenuW(menu, MF_STRING, kCmdDevReconnect, L"重新连接");
     }
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, kCmdDevRename, L"重命名设备");
@@ -1360,6 +1369,10 @@ class StudioWindowController {
           controller_.disconnect_link(active_link);
           refresh_now();
         }
+        break;
+      case kCmdDevReconnect:
+        controller_.reconnect_device(dev.id);
+        refresh_now();
         break;
       case kCmdDevRename:
         begin_rename(dev.id, dev.display_name());
@@ -1774,6 +1787,14 @@ class StudioWindowController {
     if (!state_.service_running) return "服务已停止";
     if (!state_.blocked_device_name.empty() && state_.active_sessions.empty()) {
       return state_.blocked_device_name + " · 已拦截";
+    }
+    if (state_.active_sessions.empty()) {
+      if (!state_.manually_disconnected_device_names.empty()) {
+        return state_.manually_disconnected_device_names.front() + " · 已手动断开";
+      }
+      if (!state_.passively_disconnected_device_names.empty()) {
+        return state_.passively_disconnected_device_names.front() + " · 连接已断开";
+      }
     }
     if (state_.active_sessions.size() > 1) {
       return "已接入 " + std::to_string(state_.active_sessions.size()) + " 台设备";
@@ -2394,6 +2415,58 @@ class StudioWindowController {
                               InvalidateRect(main_hwnd_, nullptr, FALSE);
                             }, 104.0F);
       y += 72.0F;
+    } else if (!state_.manually_disconnected_device_ids.empty() &&
+               state_.active_sessions.empty()) {
+      const std::string dev_name =
+          state_.manually_disconnected_device_names.empty()
+              ? std::string("设备")
+              : state_.manually_disconnected_device_names.front();
+      const D2D1_RECT_F c = D2D1::RectF(x, y, x + w, y + 60.0F);
+      t.fill_round(c, 16.0F, p.subtle);
+      t.stroke_round(c, 16.0F, p.hairline, 1.0F);
+      t.draw_text("已手动断开：" + dev_name,
+                  D2D1::RectF(x + 16.0F, y + 10.0F, x + w - 126.0F, y + 28.0F),
+                  f_ui_12_b_.Get(), p.ink, DWRITE_TEXT_ALIGNMENT_LEADING,
+                  DWRITE_PARAGRAPH_ALIGNMENT_NEAR, true);
+      t.draw_text("USB 仍保持连接，点击右侧「重新连接」即可立即恢复，无需拔插数据线。",
+                  D2D1::RectF(x + 16.0F, y + 30.0F, x + w - 126.0F, y + 48.0F),
+                  f_ui_11_.Get(), p.ink_secondary,
+                  DWRITE_TEXT_ALIGNMENT_LEADING,
+                  DWRITE_PARAGRAPH_ALIGNMENT_NEAR, true);
+      draw_primary_button(t, x + w - 110.0F, y + 14.0F, "重新连接",
+                          f_ui_12_.Get(), [this] {
+                            controller_.reconnect_device();
+                            refresh_now();
+                          }, 94.0F);
+      y += 72.0F;
+    } else if (!state_.passively_disconnected_device_ids.empty() &&
+               state_.active_sessions.empty()) {
+      const std::string dev_name =
+          state_.passively_disconnected_device_names.empty()
+              ? std::string("设备")
+              : state_.passively_disconnected_device_names.front();
+      const std::string reason =
+          !state_.last_passive_disconnect_error.empty()
+              ? state_.last_passive_disconnect_error
+              : "与设备的 USB 会话已中断，点击右侧「重新连接」即可恢复。";
+      const D2D1_RECT_F c = D2D1::RectF(x, y, x + w, y + 60.0F);
+      t.fill_round(c, 16.0F, p.warning_wash);
+      t.stroke_round(c, 16.0F, p.warning_border, 1.0F);
+      t.draw_text("连接已意外断开：" + dev_name,
+                  D2D1::RectF(x + 16.0F, y + 10.0F, x + w - 126.0F, y + 28.0F),
+                  f_ui_12_b_.Get(), p.ink, DWRITE_TEXT_ALIGNMENT_LEADING,
+                  DWRITE_PARAGRAPH_ALIGNMENT_NEAR, true);
+      t.draw_text(reason,
+                  D2D1::RectF(x + 16.0F, y + 30.0F, x + w - 126.0F, y + 48.0F),
+                  f_ui_11_.Get(), p.ink_secondary,
+                  DWRITE_TEXT_ALIGNMENT_LEADING,
+                  DWRITE_PARAGRAPH_ALIGNMENT_NEAR, true);
+      draw_primary_button(t, x + w - 110.0F, y + 14.0F, "重新连接",
+                          f_ui_12_.Get(), [this] {
+                            controller_.reconnect_device();
+                            refresh_now();
+                          }, 94.0F);
+      y += 72.0F;
     } else if (state_.driver_missing) {
       const bool bundled_zadig = has_bundled_zadig();
       const std::string hint =
@@ -2782,6 +2855,13 @@ class StudioWindowController {
           state_.connected_device_id == dev.id;
       const bool is_online =
           is_connected || state_.online_device_ids.count(dev.id) != 0;
+      const bool is_manual =
+          state_.manually_disconnected_device_ids.count(dev.id) != 0;
+      const bool is_passive =
+          state_.passively_disconnected_device_ids.count(dev.id) != 0;
+      const bool show_reconnect =
+          !is_connected && dev.allowed && (is_manual || is_passive || is_online);
+      const float right_reserve = show_reconnect ? 190.0F : 130.0F;
       const bool is_renaming = (renaming_device_id_ == dev.id);
       const float card_h =
           (!dev.last_resolution.empty() ? 76.0F : 62.0F) +
@@ -2792,7 +2872,7 @@ class StudioWindowController {
       draw_device_glyph(t, x + 16.0F, y + 14.0F, 36.0F, is_connected,
                         dev.allowed);
       t.draw_text(dev.display_name(),
-                  D2D1::RectF(x + 62.0F, y + 11.0F, x + w - 130.0F, y + 30.0F),
+                  D2D1::RectF(x + 62.0F, y + 11.0F, x + w - right_reserve, y + 30.0F),
                   f_ui_12_b_.Get(), p.ink, DWRITE_TEXT_ALIGNMENT_LEADING,
                   DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
 
@@ -2803,11 +2883,17 @@ class StudioWindowController {
       } else if (!dev.allowed) {
         bx += draw_status_badge(t, bx, y + 32.0F, "已禁止连接", Tone::Warning,
                                 f_ui_10_b_.Get()) + 8.0F;
+      } else if (is_manual) {
+        bx += draw_status_badge(t, bx, y + 32.0F, "已手动断开", Tone::Neutral,
+                                f_ui_10_b_.Get()) + 8.0F;
+      } else if (is_passive) {
+        bx += draw_status_badge(t, bx, y + 32.0F, "连接已断开", Tone::Warning,
+                                f_ui_10_b_.Get()) + 8.0F;
       } else if (is_online) {
         bx += draw_status_badge(t, bx, y + 32.0F, "USB 已接入", Tone::Positive,
                                 f_ui_10_b_.Get()) + 8.0F;
       } else {
-        bx += draw_status_badge(t, bx, y + 32.0F, "允许连接", Tone::Positive,
+        bx += draw_status_badge(t, bx, y + 32.0F, "未接入", Tone::Neutral,
                                 f_ui_10_b_.Get()) + 8.0F;
       }
 
@@ -2826,15 +2912,23 @@ class StudioWindowController {
 
       t.draw_text("最近连接 " +
                       SettingsStore::relative_time_text(dev.last_connected_epoch_s),
-                  D2D1::RectF(bx, y + 33.0F, x + w - 130.0F, y + 52.0F),
+                  D2D1::RectF(bx, y + 33.0F, x + w - right_reserve, y + 52.0F),
                   f_ui_11_.Get(), p.ink_muted,
                   DWRITE_TEXT_ALIGNMENT_LEADING,
                   DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
 
       if (!dev.last_resolution.empty()) {
         t.draw_text(dev.last_resolution,
-                    D2D1::RectF(x + 62.0F, y + 56.0F, x + w - 130.0F, y + 72.0F),
+                    D2D1::RectF(x + 62.0F, y + 56.0F, x + w - right_reserve, y + 72.0F),
                     f_mono_10_.Get(), p.ink_muted);
+      }
+
+      if (show_reconnect) {
+        draw_primary_button(t, x + w - 180.0F, y + 16.0F, "重新连接",
+                            f_ui_11_b_.Get(), [this, id = dev.id] {
+                              controller_.reconnect_device(id);
+                              refresh_now();
+                            }, 74.0F);
       }
 
       draw_hairline_toggle(
@@ -3628,7 +3722,13 @@ class StudioWindowController {
 
   float compute_popover_height() const {
     float h = 348.0F;
-    if (!state_.service_running || state_.driver_missing) {
+    const bool has_disconnected_banner =
+        state_.service_running && !state_.driver_missing &&
+        state_.active_sessions.empty() &&
+        (!state_.manually_disconnected_device_ids.empty() ||
+         !state_.passively_disconnected_device_ids.empty());
+    if (!state_.service_running || state_.driver_missing ||
+        has_disconnected_banner) {
       h += 48.0F;
     }
     if (state_.active_sessions.size() > 1) {
@@ -3730,6 +3830,24 @@ class StudioWindowController {
           t, pad + w - 98.0F, y + 4.0F,
           bundled_zadig ? "启动 Zadig" : "获取 Zadig", f_ui_10_b_.Get(),
           [] { launch_zadig_or_web(); }, 88.0F);
+      y += 48.0F;
+    } else if (state_.active_sessions.empty() &&
+               (!state_.manually_disconnected_device_ids.empty() ||
+                !state_.passively_disconnected_device_ids.empty())) {
+      const bool is_manual = !state_.manually_disconnected_device_ids.empty();
+      const D2D1_RECT_F call = D2D1::RectF(pad, y, pad + w, y + 38.0F);
+      t.fill_round(call, 12.0F, is_manual ? p.subtle : p.warning_wash);
+      t.stroke_round(call, 12.0F, is_manual ? p.hairline : p.warning_border,
+                     1.0F);
+      t.draw_text(is_manual ? "已手动断开连接" : "连接已意外断开",
+                  D2D1::RectF(pad + 12.0F, y, pad + w - 96.0F, y + 38.0F),
+                  f_ui_11_b_.Get(), p.ink, DWRITE_TEXT_ALIGNMENT_LEADING,
+                  DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+      draw_primary_button(t, pad + w - 88.0F, y + 3.0F, "重新连接",
+                          f_ui_11_b_.Get(), [this] {
+                            controller_.reconnect_device();
+                            refresh_now();
+                          }, 80.0F);
       y += 48.0F;
     }
 

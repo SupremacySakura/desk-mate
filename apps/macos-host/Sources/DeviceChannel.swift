@@ -34,6 +34,11 @@ struct BridgeSnapshot: Decodable {
     let activeLinkCount: Int
     let links: [BridgeLinkSnapshot]
     let blockedDevices: [String]
+    let manuallyDisconnectedIds: [String]?
+    let manuallyDisconnectedNames: [String]?
+    let passivelyDisconnectedIds: [String]?
+    let passivelyDisconnectedNames: [String]?
+    let lastPassiveDisconnectError: String?
     let state: String
     let running: Bool
     let negotiated: String

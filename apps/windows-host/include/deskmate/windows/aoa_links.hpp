@@ -48,6 +48,8 @@ class LinkTransport : public deskmate::protocol::ByteIo {
   [[nodiscard]] virtual std::uint64_t usb_blocked_count() const { return 0; }
   [[nodiscard]] virtual std::string last_error() const { return {}; }
   virtual void set_rx_callback(std::function<void()>) {}
+  [[nodiscard]] virtual bool consume_until_client_hello() { return false; }
+  virtual void drain_rx() {}
   [[nodiscard]] virtual bool consume_write_blocked() noexcept { return false; }
   // Hint the transport about the active video stream frame rate so write
   // timeout and back-off can scale with the per-frame budget. Default no-op.
@@ -113,6 +115,11 @@ class LinkSession {
   virtual void set_rx_callback(std::function<void()>) {}
   virtual void set_accept_device_resolution(bool) {}
   virtual void restart_session() {}
+  virtual void request_disconnect() {}
+  [[nodiscard]] virtual bool transport_consume_until_client_hello() { return false; }
+  virtual void transport_drain_rx() {}
+  virtual void enter_standby() {}
+  virtual void resume_from_standby() {}
   [[nodiscard]] virtual deskmate::protocol::SessionCommandStatus
   handle_host_event(deskmate::protocol::HostEvent) {
     return deskmate::protocol::SessionCommandStatus::InvalidState;

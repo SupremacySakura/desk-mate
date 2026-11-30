@@ -251,6 +251,7 @@ enum class SessionFailure : std::uint8_t {
   PauseGraceExpired = 18,
   SystemSleep = 19,
   PeerReconnect = 20,
+  PeerDisconnected = 21,
 };
 
 enum class VideoSendStatus {
@@ -480,6 +481,7 @@ class HostSession {
   [[nodiscard]] HostVideoState video_state() const;
   [[nodiscard]] HostInputState input_state() const;
   [[nodiscard]] SessionCommandStatus handle_host_event(HostEvent event);
+  void request_disconnect();
   void request_stop();
   void complete_stop();
   void stop();

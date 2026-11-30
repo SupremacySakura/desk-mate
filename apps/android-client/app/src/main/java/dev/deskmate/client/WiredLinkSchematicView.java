@@ -3,6 +3,7 @@ package dev.deskmate.client;
 import android.content.Context;
 import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.DashPathEffect;
 import android.graphics.Paint;
 import android.graphics.RectF;
 import android.graphics.Typeface;
@@ -20,6 +21,8 @@ import android.widget.TextView;
 final class WiredLinkSchematicView extends LinearLayout {
     private boolean linked;
     private boolean streaming;
+    private boolean disconnected;
+    private boolean peerDisconnected;
     private int fps;
     private String codecText = "";
     private String resolutionText = "";
@@ -121,7 +124,8 @@ final class WiredLinkSchematicView extends LinearLayout {
         applyVisuals();
     }
 
-    void updateState(boolean linked, boolean streaming, int fps,
+    void updateState(boolean linked, boolean streaming, boolean disconnected,
+                     boolean peerDisconnected, int fps,
                      String codecText, String resolutionText,
                      boolean compact, boolean isPhone) {
         final StudioDrawables.Palette nextPalette = StudioDrawables.palette(getContext());
@@ -129,14 +133,17 @@ final class WiredLinkSchematicView extends LinearLayout {
         final String safeRes = resolutionText != null ? resolutionText : "";
         final boolean sizeChanged = (this.compact != compact || this.isPhone != isPhone);
         final boolean paletteChanged = (this.palette.dark != nextPalette.dark);
-        if (!paletteChanged && this.linked == linked && this.streaming == streaming && this.fps == fps &&
-            this.codecText.equals(safeCodec) && this.resolutionText.equals(safeRes) &&
-            !sizeChanged) {
+        if (!paletteChanged && this.linked == linked && this.streaming == streaming &&
+            this.disconnected == disconnected && this.peerDisconnected == peerDisconnected &&
+            this.fps == fps && this.codecText.equals(safeCodec) &&
+            this.resolutionText.equals(safeRes) && !sizeChanged) {
             return;
         }
         this.palette = nextPalette;
         this.linked = linked;
         this.streaming = streaming;
+        this.disconnected = disconnected;
+        this.peerDisconnected = peerDisconnected;
         this.fps = fps;
         this.codecText = safeCodec;
         this.resolutionText = safeRes;
@@ -162,7 +169,9 @@ final class WiredLinkSchematicView extends LinearLayout {
 
         final int dotColor = streaming
             ? palette.accent
-            : (linked ? palette.positive : palette.inkMuted);
+            : (disconnected
+                ? (peerDisconnected ? palette.inkMuted : palette.warning)
+                : (linked ? palette.positive : palette.inkMuted));
         badgeDot.setBackground(StudioDrawables.circleDot(dotColor));
 
         if (streaming) {
@@ -170,6 +179,14 @@ final class WiredLinkSchematicView extends LinearLayout {
             badgeView.setTextColor(palette.accent);
             badgeContainer.setBackground(StudioDrawables.pill(
                 getContext(), palette.accentSoft, palette.accentBorder, 0.8f));
+        } else if (disconnected) {
+            badgeView.setText(peerDisconnected ? "已断开" : "连接中断");
+            badgeView.setTextColor(peerDisconnected ? palette.inkSecondary : palette.warning);
+            badgeContainer.setBackground(StudioDrawables.pill(
+                getContext(),
+                peerDisconnected ? palette.subtle : palette.warningSoft,
+                peerDisconnected ? palette.hairline : palette.warningBorder,
+                0.8f));
         } else if (linked) {
             badgeView.setText("USB 已连接");
             badgeView.setTextColor(palette.positive);
@@ -182,7 +199,9 @@ final class WiredLinkSchematicView extends LinearLayout {
                 getContext(), palette.subtle, palette.hairline, 0.8f));
         }
 
-        if (!resolutionText.isEmpty()) {
+        if (disconnected) {
+            footerValueView.setText(peerDisconnected ? "电脑端已主动断开" : "会话已意外中断");
+        } else if (!resolutionText.isEmpty()) {
             final String codec = !codecText.isEmpty() ? codecText : "HEVC";
             footerValueView.setText(codec + " · " + resolutionText);
         } else {
@@ -229,7 +248,9 @@ final class WiredLinkSchematicView extends LinearLayout {
 
             final int activeColor = streaming
                 ? palette.accent
-                : (linked ? palette.positive : palette.inkMuted);
+                : (disconnected
+                    ? (peerDisconnected ? palette.inkMuted : palette.warning)
+                    : (linked ? palette.positive : palette.inkMuted));
 
             // Subtle dot grid
             paint.reset();
@@ -260,9 +281,15 @@ final class WiredLinkSchematicView extends LinearLayout {
             final float busMidX = (busStartX + busEndX) * 0.5f;
 
             paint.setStyle(Paint.Style.STROKE);
-            paint.setColor(linked ? activeColor : palette.hairline);
-            paint.setStrokeWidth(px(linked ? 1.8f : 1.2f));
+            paint.setColor(disconnected
+                ? (peerDisconnected ? palette.hairline : palette.warning)
+                : (linked ? activeColor : palette.hairline));
+            paint.setStrokeWidth(px(linked && !disconnected ? 1.8f : 1.3f));
+            if (disconnected) {
+                paint.setPathEffect(new DashPathEffect(new float[]{px(4f), px(4f)}, 0f));
+            }
             canvas.drawLine(busStartX, cy, busEndX, cy, paint);
+            paint.setPathEffect(null);
 
             // Central USB-C pill badge
             final float pillW = px(42f);
@@ -270,10 +297,14 @@ final class WiredLinkSchematicView extends LinearLayout {
             rect.set(busMidX - pillW * 0.5f, cy - pillH * 0.5f,
                 busMidX + pillW * 0.5f, cy + pillH * 0.5f);
             paint.setStyle(Paint.Style.FILL);
-            paint.setColor(linked ? palette.accentSoft : palette.subtle);
+            paint.setColor(disconnected
+                ? (peerDisconnected ? palette.subtle : palette.warningSoft)
+                : (linked ? palette.accentSoft : palette.subtle));
             canvas.drawRoundRect(rect, pillH * 0.5f, pillH * 0.5f, paint);
             paint.setStyle(Paint.Style.STROKE);
-            paint.setColor(linked ? activeColor : palette.hairline);
+            paint.setColor(disconnected
+                ? (peerDisconnected ? palette.hairline : palette.warning)
+                : (linked ? activeColor : palette.hairline));
             paint.setStrokeWidth(px(1f));
             canvas.drawRoundRect(rect, pillH * 0.5f, pillH * 0.5f, paint);
 
@@ -281,7 +312,9 @@ final class WiredLinkSchematicView extends LinearLayout {
             paint.setTextAlign(Paint.Align.CENTER);
             paint.setTypeface(Typeface.MONOSPACE);
             paint.setTextSize(px(9f));
-            paint.setColor(linked ? activeColor : palette.inkMuted);
+            paint.setColor(disconnected
+                ? (peerDisconnected ? palette.inkMuted : palette.warning)
+                : (linked ? activeColor : palette.inkMuted));
             canvas.drawText("USB-C", busMidX, cy + px(3.2f), paint);
 
             // 1. Primary Host display tile
@@ -337,12 +370,14 @@ final class WiredLinkSchematicView extends LinearLayout {
                 : (isPhone ? "手机副屏" : "扩展副屏");
             canvas.drawText(titleText, padCenterX, padY + padH * 0.48f, paint);
 
-            paint.setColor(linked ? palette.inkSecondary : palette.inkMuted);
+            paint.setColor(disconnected
+                ? (peerDisconnected ? palette.inkMuted : palette.warning)
+                : (linked ? palette.inkSecondary : palette.inkMuted));
             paint.setTypeface(Typeface.MONOSPACE);
             paint.setTextSize(px(9.5f));
             final String subText = streaming
                 ? (!codecText.isEmpty() ? codecText : "LIVE")
-                : (linked ? "USB READY" : "STANDBY");
+                : (disconnected ? "DISCONNECTED" : (linked ? "USB READY" : "STANDBY"));
             canvas.drawText(subText, padCenterX, padY + padH * 0.72f, paint);
         }
     }

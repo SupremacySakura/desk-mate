@@ -75,6 +75,11 @@ class SessionLink final : public LinkSession {
   void set_rx_callback(std::function<void()> callback) override;
   void set_accept_device_resolution(bool enabled) override;
   void restart_session() override;
+  void request_disconnect() override;
+  [[nodiscard]] bool transport_consume_until_client_hello() override;
+  void transport_drain_rx() override;
+  void enter_standby() override;
+  void resume_from_standby() override;
   [[nodiscard]] deskmate::protocol::SessionCommandStatus handle_host_event(
       deskmate::protocol::HostEvent event) override;
 

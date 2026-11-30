@@ -61,6 +61,7 @@ class HostController {
   void apply_display_layout(const std::vector<MonitorPlacement>& placements);
   void refresh_displays();
   void disconnect_link(std::uint64_t link_id);
+  void reconnect_device(const std::string& device_id = {});
   void set_launch_at_login(bool enabled);
   void open_startup_settings();
   void set_auto_start_service(bool enabled);
@@ -133,6 +134,7 @@ class HostController {
     std::atomic<bool> wakeup{false};
     std::atomic<bool> stop_requested{false};
     std::atomic<bool> disconnect_requested{false};
+    std::atomic<bool> reconnect_requested{false};
     std::atomic<bool> finished{false};
   };
 
@@ -203,6 +205,7 @@ class HostController {
   std::chrono::steady_clock::time_point last_env_refresh_{};
   std::vector<MonitorInfo> monitors_;
   std::unordered_map<std::uint64_t, std::shared_ptr<LinkChannel>> channels_;
+  std::vector<std::shared_ptr<LinkChannel>> standby_channels_;
   std::vector<std::shared_ptr<LinkChannel>> finished_channels_;
 
   // Dry-run state
@@ -212,6 +215,9 @@ class HostController {
   // Discovery diagnostics
   std::set<std::string> online_device_ids_;
   std::vector<std::string> blocked_device_names_;
+  std::set<std::string> manually_disconnected_ids_;
+  std::unordered_map<std::string, std::string> manually_disconnected_names_;
+  std::unordered_map<std::string, std::string> passively_disconnected_reasons_;
   std::string discovery_error_;
   std::string last_usb_scan_summary_;
   std::string last_pnp_aoa_summary_;

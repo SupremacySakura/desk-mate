@@ -157,6 +157,11 @@ struct HostUiState {
   std::string connected_device_name;
   std::vector<std::string> blocked_device_names;
   std::string blocked_device_name;
+  std::set<std::string> manually_disconnected_device_ids;
+  std::vector<std::string> manually_disconnected_device_names;
+  std::set<std::string> passively_disconnected_device_ids;
+  std::vector<std::string> passively_disconnected_device_names;
+  std::string last_passive_disconnect_error;
 
   std::string source{"自动匹配扩展显示器"};
   std::string stream_summary;

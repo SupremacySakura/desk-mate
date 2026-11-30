@@ -224,12 +224,19 @@ void HostController::stop_service_internal() {
       (void)id;
       all.push_back(ch);
     }
+    for (auto& ch : standby_channels_) {
+      all.push_back(ch);
+    }
     for (auto& ch : finished_channels_) {
       all.push_back(ch);
     }
     channels_.clear();
+    standby_channels_.clear();
     finished_channels_.clear();
     online_device_ids_.clear();
+    manually_disconnected_ids_.clear();
+    manually_disconnected_names_.clear();
+    passively_disconnected_reasons_.clear();
   }
   if (dry_cap != nullptr) {
     dry_cap->stop();
@@ -363,6 +370,15 @@ void HostController::discovery_loop() {
             (static_cast<std::uint16_t>(ch->identity.bus) << 8U) |
             static_cast<std::uint16_t>(ch->identity.address)));
       }
+      for (const auto& ch : standby_channels_) {
+        active_keys.insert(ch->key);
+        if (!ch->device_id.empty()) {
+          active_ids.insert(ch->device_id);
+        }
+        owned_bus_addrs.insert(static_cast<std::uint16_t>(
+            (static_cast<std::uint16_t>(ch->identity.bus) << 8U) |
+            static_cast<std::uint16_t>(ch->identity.address)));
+      }
     }
 
     const auto scanned = discovery_->scan_all_devices(owned_bus_addrs);
@@ -422,6 +438,34 @@ void HostController::discovery_loop() {
           }
         }
       }
+      for (const auto& [id, ch] : channels_) {
+        (void)id;
+        if (!ch->device_id.empty()) {
+          next_online.insert(ch->device_id);
+        }
+      }
+      for (const auto& ch : standby_channels_) {
+        if (!ch->device_id.empty()) {
+          next_online.insert(ch->device_id);
+        }
+      }
+      for (auto it = manually_disconnected_ids_.begin();
+           it != manually_disconnected_ids_.end();) {
+        if (next_online.count(*it) == 0) {
+          manually_disconnected_names_.erase(*it);
+          it = manually_disconnected_ids_.erase(it);
+        } else {
+          ++it;
+        }
+      }
+      for (auto it = passively_disconnected_reasons_.begin();
+           it != passively_disconnected_reasons_.end();) {
+        if (next_online.count(it->first) == 0) {
+          it = passively_disconnected_reasons_.erase(it);
+        } else {
+          ++it;
+        }
+      }
       online_device_ids_ = std::move(next_online);
       blocked_device_names_ = next_blocked;
     }
@@ -449,6 +493,9 @@ void HostController::discovery_loop() {
       {
         std::lock_guard lock(mutex_);
         if (!store_.is_allowed(dev_id)) {
+          continue;
+        }
+        if (!dev_id.empty() && manually_disconnected_ids_.count(dev_id) != 0) {
           continue;
         }
         if (active_keys.count(key) != 0 ||
@@ -514,6 +561,9 @@ void HostController::discovery_loop() {
               signal_channel(locked);
             }
           });
+          if (!dev_id.empty()) {
+            passively_disconnected_reasons_.erase(dev_id);
+          }
           channels_.emplace(ch->link_id, ch);
           if (selected_link_id_ == 0) {
             selected_link_id_ = ch->link_id;
@@ -615,7 +665,143 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
          !discovery_stop_.load(std::memory_order_acquire)) {
     if (ch->disconnect_requested.exchange(false, std::memory_order_acq_rel)) {
       append_log("[link " + std::to_string(ch->link_id) + "] 主控端主动断开");
-      break;
+      if (ch->session != nullptr) {
+        ch->session->request_disconnect();
+        const auto flush_deadline =
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(150);
+        while (ch->session->has_pending_output() &&
+               std::chrono::steady_clock::now() < flush_deadline &&
+               !ch->stop_requested.load(std::memory_order_acquire) &&
+               !discovery_stop_.load(std::memory_order_acquire)) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(2));
+          ch->session->pump();
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+      }
+      bool enter_standby = false;
+      {
+        std::lock_guard lock(mutex_);
+        enter_standby =
+            !ch->device_id.empty() && store_.is_allowed(ch->device_id) &&
+            manually_disconnected_ids_.count(ch->device_id) != 0 &&
+            ch->session != nullptr && ch->session->transport_alive() &&
+            discovery_ != nullptr;
+      }
+      if (!enter_standby) {
+        break;
+      }
+
+      append_log("[link " + std::to_string(ch->link_id) +
+                 "] 保持 USB 轻量待机监听以支持设备端单边重连");
+      stop_capture_for_channel(ch);
+      if (ch->owns_virtual_display) {
+        vdd_.destroy_display(ch->link_id);
+        invalidate_vdd_status();
+        ch->owns_virtual_display = false;
+        append_log("[link " + std::to_string(ch->link_id) + "] 已移除虚拟扩展屏");
+      }
+      if (ch->injector != nullptr) {
+        std::lock_guard ilock(ch->injector_mutex);
+        ch->injector->reset();
+      }
+      ch->session->enter_standby();
+      {
+        std::lock_guard lock(mutex_);
+        ch->capture_profile.reset();
+        ch->capture_error.clear();
+        ch->last_error.clear();
+        ch->retry_after = {};
+        ch->retry_after_ns.store(0, std::memory_order_release);
+        channels_.erase(ch->link_id);
+        standby_channels_.push_back(ch);
+        if (selected_link_id_ == ch->link_id) {
+          selected_link_id_ =
+              channels_.empty() ? 0 : channels_.begin()->first;
+        }
+      }
+      update_power_assertion();
+      notify_device_change();
+
+      const auto drain_deadline =
+          std::chrono::steady_clock::now() + std::chrono::milliseconds(200);
+      while (std::chrono::steady_clock::now() < drain_deadline &&
+             !ch->stop_requested.load(std::memory_order_acquire) &&
+             !discovery_stop_.load(std::memory_order_acquire)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      }
+      if (ch->session != nullptr) {
+        ch->session->transport_drain_rx();
+      }
+
+      bool resume_from_standby = false;
+      while (!ch->stop_requested.load(std::memory_order_acquire) &&
+             !discovery_stop_.load(std::memory_order_acquire)) {
+        bool allowed = false;
+        {
+          std::lock_guard lock(mutex_);
+          allowed = store_.is_allowed(ch->device_id);
+        }
+        if (!allowed || ch->session == nullptr ||
+            !ch->session->transport_alive() || discovery_ == nullptr ||
+            !discovery_->is_accessory_present(ch->identity)) {
+          break;
+        }
+        if (ch->reconnect_requested.exchange(false, std::memory_order_acq_rel) ||
+            ch->session->transport_consume_until_client_hello()) {
+          resume_from_standby = true;
+          break;
+        }
+        std::unique_lock wlock(ch->wake_mutex);
+#ifdef _WIN32
+        if (ch->wakeup.exchange(false, std::memory_order_acq_rel)) {
+          wlock.unlock();
+          continue;
+        }
+        wlock.unlock();
+        (void)WaitForSingleObject(wait_event, 150U);
+#else
+        ch->wake_cv.wait_for(wlock, std::chrono::milliseconds(150), [&ch] {
+          return ch->stop_requested.load(std::memory_order_acquire) ||
+                 ch->reconnect_requested.load(std::memory_order_acquire) ||
+                 ch->wakeup.load(std::memory_order_acquire);
+        });
+        ch->wakeup.store(false, std::memory_order_release);
+#endif
+      }
+
+      if (!resume_from_standby) {
+        std::lock_guard lock(mutex_);
+        standby_channels_.erase(
+            std::remove(standby_channels_.begin(), standby_channels_.end(), ch),
+            standby_channels_.end());
+        break;
+      }
+
+      {
+        std::lock_guard lock(mutex_);
+        standby_channels_.erase(
+            std::remove(standby_channels_.begin(), standby_channels_.end(), ch),
+            standby_channels_.end());
+        ch->link_id = next_link_id_++;
+        ch->capture_dirty.store(true, std::memory_order_release);
+        channels_.emplace(ch->link_id, ch);
+        if (selected_link_id_ == 0) {
+          selected_link_id_ = ch->link_id;
+        }
+        manually_disconnected_ids_.erase(ch->device_id);
+        manually_disconnected_names_.erase(ch->device_id);
+        passively_disconnected_reasons_.erase(ch->device_id);
+      }
+      handshake_rx_baseline = ch->session->rx_bytes();
+      last_logged_session_state.reset();
+      last_logged_state.clear();
+      logged_first_rx = false;
+      logged_first_frame = false;
+      ch->session->resume_from_standby();
+      append_log("[link " + std::to_string(ch->link_id) +
+                 "] 从 USB 待机恢复连接（设备端或主控端触发重连）");
+      notify_device_change();
+      continue;
     }
 
     ch->session->pump();
@@ -704,6 +890,12 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
       {
         std::lock_guard lock(mutex_);
         ch->last_error = full_err;
+        if (!ch->device_id.empty() && store_.is_allowed(ch->device_id) &&
+            manually_disconnected_ids_.count(ch->device_id) == 0 &&
+            !ch->stop_requested.load(std::memory_order_acquire) &&
+            !discovery_stop_.load(std::memory_order_acquire)) {
+          passively_disconnected_reasons_[ch->device_id] = full_err;
+        }
         if (ch->capture != nullptr) {
           end_captured = ch->capture->received_frame_count();
           end_encoded = ch->capture->encoded_frame_count();
@@ -1643,9 +1835,57 @@ void HostController::disconnect_link(std::uint64_t link_id) {
   std::lock_guard lock(mutex_);
   auto it = channels_.find(link_id);
   if (it != channels_.end()) {
-    it->second->disconnect_requested.store(true, std::memory_order_release);
-    wake_channel(it->second);
+    const auto& ch = it->second;
+    if (!ch->device_id.empty()) {
+      manually_disconnected_ids_.insert(ch->device_id);
+      manually_disconnected_names_[ch->device_id] =
+          ch->device_name.empty() ? store_.display_name_for(ch->device_id)
+                                  : ch->device_name;
+      passively_disconnected_reasons_.erase(ch->device_id);
+    }
+    ch->disconnect_requested.store(true, std::memory_order_release);
+    wake_channel(ch);
   }
+}
+
+void HostController::reconnect_device(const std::string& device_id) {
+  bool running_now = false;
+  std::vector<std::shared_ptr<LinkChannel>> to_wake;
+  {
+    std::lock_guard lock(mutex_);
+    running_now = service_running_;
+    if (device_id.empty()) {
+      manually_disconnected_ids_.clear();
+      manually_disconnected_names_.clear();
+      passively_disconnected_reasons_.clear();
+      discovery_error_.clear();
+    } else {
+      manually_disconnected_ids_.erase(device_id);
+      manually_disconnected_names_.erase(device_id);
+      passively_disconnected_reasons_.erase(device_id);
+    }
+    for (auto& ch : standby_channels_) {
+      if (device_id.empty() || ch->device_id == device_id) {
+        to_wake.push_back(ch);
+      }
+    }
+    driver_missing_ = false;
+    driver_hint_.clear();
+  }
+  if (!running_now) {
+    start_service_internal();
+    return;
+  }
+  for (auto& ch : to_wake) {
+    ch->reconnect_requested.store(true, std::memory_order_release);
+    wake_channel(ch);
+  }
+  if (discovery_ != nullptr) {
+    discovery_->clear_cooldowns();
+  }
+  append_log(device_id.empty() ? "[service] 手动触发重新连接所有设备"
+                               : ("[service] 手动触发重新连接设备: " + device_id));
+  notify_device_change();
 }
 
 void HostController::set_launch_at_login(bool enabled) {
@@ -1747,16 +1987,27 @@ void HostController::set_device_allowed(const std::string& device_id,
     std::lock_guard lock(mutex_);
     store_.set_allowed(device_id, allowed);
     if (!allowed) {
+      manually_disconnected_ids_.erase(device_id);
+      manually_disconnected_names_.erase(device_id);
+      passively_disconnected_reasons_.erase(device_id);
       for (auto& [id, ch] : channels_) {
         (void)id;
         if (ch->device_id == device_id) {
           to_disconnect.push_back(ch);
         }
       }
+      for (auto& ch : standby_channels_) {
+        if (ch->device_id == device_id) {
+          ch->stop_requested.store(true, std::memory_order_release);
+          to_disconnect.push_back(ch);
+        }
+      }
     }
   }
   for (auto& ch : to_disconnect) {
-    ch->disconnect_requested.store(true, std::memory_order_release);
+    if (!ch->stop_requested.load(std::memory_order_acquire)) {
+      ch->disconnect_requested.store(true, std::memory_order_release);
+    }
     wake_channel(ch);
   }
   {
@@ -1810,10 +2061,21 @@ void HostController::remove_device(const std::string& device_id) {
         to_disconnect.push_back(ch);
       }
     }
+    for (auto& ch : standby_channels_) {
+      if (ch->device_id == device_id) {
+        ch->stop_requested.store(true, std::memory_order_release);
+        to_disconnect.push_back(ch);
+      }
+    }
+    manually_disconnected_ids_.erase(device_id);
+    manually_disconnected_names_.erase(device_id);
+    passively_disconnected_reasons_.erase(device_id);
     store_.remove(device_id);
   }
   for (auto& ch : to_disconnect) {
-    ch->disconnect_requested.store(true, std::memory_order_release);
+    if (!ch->stop_requested.load(std::memory_order_acquire)) {
+      ch->disconnect_requested.store(true, std::memory_order_release);
+    }
     wake_channel(ch);
   }
 }
@@ -1821,9 +2083,13 @@ void HostController::remove_device(const std::string& device_id) {
 void HostController::retry() {
   invalidate_vdd_status();
   bool running_now = false;
+  std::vector<std::shared_ptr<LinkChannel>> to_wake;
   {
     std::lock_guard lock(mutex_);
     running_now = service_running_;
+    manually_disconnected_ids_.clear();
+    manually_disconnected_names_.clear();
+    passively_disconnected_reasons_.clear();
     discovery_error_.clear();
     driver_missing_ = false;
     driver_hint_.clear();
@@ -1834,10 +2100,18 @@ void HostController::retry() {
       ch->retry_after = {};
       ch->retry_after_ns.store(0, std::memory_order_release);
     }
+    to_wake = standby_channels_;
   }
   if (!running_now) {
     start_service_internal();
     return;
+  }
+  for (auto& ch : to_wake) {
+    ch->reconnect_requested.store(true, std::memory_order_release);
+    wake_channel(ch);
+  }
+  if (discovery_ != nullptr) {
+    discovery_->clear_cooldowns();
   }
   restart_all_captures();
   notify_device_change();
@@ -1988,6 +2262,28 @@ HostUiState HostController::snapshot_ui_state() {
   view.blocked_device_names = blocked_device_names_;
   view.blocked_device_name =
       blocked_device_names_.empty() ? std::string{} : blocked_device_names_.front();
+  view.manually_disconnected_device_ids = manually_disconnected_ids_;
+  for (const auto& id : manually_disconnected_ids_) {
+    const auto name_it = manually_disconnected_names_.find(id);
+    std::string name =
+        (name_it != manually_disconnected_names_.end() && !name_it->second.empty())
+            ? name_it->second
+            : store_.display_name_for(id);
+    view.manually_disconnected_device_names.push_back(
+        name.empty() ? id : std::move(name));
+  }
+  for (const auto& [id, reason] : passively_disconnected_reasons_) {
+    if (manually_disconnected_ids_.count(id) != 0) {
+      continue;
+    }
+    view.passively_disconnected_device_ids.insert(id);
+    std::string name = store_.display_name_for(id);
+    view.passively_disconnected_device_names.push_back(
+        name.empty() ? id : std::move(name));
+    if (view.last_passive_disconnect_error.empty() && !reason.empty()) {
+      view.last_passive_disconnect_error = reason;
+    }
+  }
   view.video_enabled = video_enabled_;
   view.input_enabled = allow_input_;
   view.touch_input_mode = touch_mode_;
@@ -2248,6 +2544,35 @@ HostUiState HostController::snapshot_ui_state() {
     view.guidance = "检测到 " + view.blocked_device_name +
                     " 接入，但该设备在「已配对设备」列表中已禁止连接。";
     view.badge = "已拦截";
+  } else if (view.active_sessions.empty() &&
+             !view.manually_disconnected_device_ids.empty()) {
+    std::string names;
+    for (std::size_t i = 0; i < view.manually_disconnected_device_names.size(); ++i) {
+      if (i > 0) names += "、";
+      names += view.manually_disconnected_device_names[i];
+    }
+    view.title = "已手动断开连接";
+    view.guidance = "已断开「" + names +
+                    "」，USB 线仍保持连接；点击「重新连接」即可恢复副屏。";
+    view.badge = "已手动断开";
+    view.video = "已手动断开";
+    view.can_retry = true;
+  } else if (view.active_sessions.empty() &&
+             !view.passively_disconnected_device_ids.empty()) {
+    std::string names;
+    for (std::size_t i = 0; i < view.passively_disconnected_device_names.size(); ++i) {
+      if (i > 0) names += "、";
+      names += view.passively_disconnected_device_names[i];
+    }
+    view.title = "连接已意外断开";
+    view.guidance = "与「" + names + "」的连接已中断" +
+                    (!view.last_passive_disconnect_error.empty()
+                         ? ("（" + view.last_passive_disconnect_error + "）")
+                         : std::string{}) +
+                    "；点击「重新连接」即可恢复，无需拔插数据线。";
+    view.badge = "连接已断开";
+    view.video = "连接已断开";
+    view.can_retry = true;
   } else if (view.active_sessions.empty() && driver_missing_) {
     view.title = "需要安装 WinUSB 驱动";
     view.guidance = driver_hint_;
