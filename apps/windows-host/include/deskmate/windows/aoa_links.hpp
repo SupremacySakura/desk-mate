@@ -38,6 +38,7 @@ class LinkTransport : public deskmate::protocol::ByteIo {
  public:
   ~LinkTransport() override = default;
   [[nodiscard]] virtual bool alive() const = 0;
+  [[nodiscard]] virtual bool rearm_after_cancel() { return alive(); }
   [[nodiscard]] virtual std::uint64_t rx_bytes() const { return 0; }
   [[nodiscard]] virtual std::uint64_t tx_bytes() const { return 0; }
   [[nodiscard]] virtual std::uint64_t bulk_errors() const { return 0; }
@@ -95,6 +96,10 @@ class LinkSession {
   [[nodiscard]] virtual bool video_congested() const { return false; }
   [[nodiscard]] virtual std::size_t pending_video_bytes() const { return 0; }
   [[nodiscard]] virtual bool is_terminal() const { return false; }
+  [[nodiscard]] virtual std::optional<deskmate::protocol::SessionFailure>
+  failure() const {
+    return std::nullopt;
+  }
   [[nodiscard]] virtual std::string failure_reason() const { return {}; }
   [[nodiscard]] virtual std::string transport_last_error() const { return {}; }
   [[nodiscard]] virtual std::uint64_t reconnect_count() const { return 0; }

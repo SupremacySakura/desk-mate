@@ -4,6 +4,7 @@
 #include "video_decoder.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <deque>
 #include <memory>
@@ -36,6 +37,7 @@ public:
     void RequestStop();
     // Returns once the worker has joined.
     bool StopSession();
+    bool ReconnectSession();
     bool Running() const { return running_.load(); }
 
     bool SurfaceCreated(const std::string &surface_id);
@@ -63,6 +65,7 @@ private:
     protocol::CapabilitySet BuildDeviceCapabilities() const;
     bool EnsureDecoder();
     void ApplyPendingSurface();
+    void RecoverDecoder(const char *reason);
     void DrainVideo();
     void PumpTimer();
 
@@ -70,6 +73,7 @@ private:
     std::thread worker_;
     std::atomic<bool> running_{false};
     std::atomic<bool> stop_requested_{false};
+    std::atomic<bool> reconnect_requested_{false};
     std::atomic<bool> has_pending_input_{false};
     std::atomic<bool> config_dirty_{false};
     int accessory_fd_ = -1;
@@ -84,6 +88,9 @@ private:
     std::optional<protocol::StreamProfile> pending_profile_;
     bool profile_dirty_ = false;
     bool release_requested_ = false;
+    bool foreground_recovery_requested_ = false;
+    bool pending_decoder_recovery_ = false;
+    const char *pending_decoder_recovery_reason_ = nullptr;
     std::deque<protocol::InputEvent> input_queue_;
     std::uint64_t frames_received_ = 0;
     std::uint64_t frames_dropped_ = 0;
@@ -91,6 +98,11 @@ private:
     std::uint64_t input_events_sent_ = 0;
     std::uint64_t input_events_rejected_ = 0;
     std::uint64_t decoder_opens_ = 0;
+    std::uint64_t decoder_recoveries_ = 0;
+    std::uint64_t stall_last_received_ = 0;
+    std::uint64_t stall_last_rendered_ = 0;
+    std::chrono::steady_clock::time_point stall_since_{};
+    std::chrono::steady_clock::time_point last_decoder_recovery_{};
     std::uint64_t sessions_started_ = 0;
     std::uint64_t worker_exits_ = 0;
     std::string preferred_codec_ = "auto";

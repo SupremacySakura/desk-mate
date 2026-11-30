@@ -197,10 +197,10 @@ final class AppController: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        // Prevent macOS App Nap and timer coalescing from throttling capture
-        // and USB streaming threads after DeskMate loses foreground focus.
+        // Prevent macOS App Nap, timer coalescing, and idle system sleep from
+        // throttling capture or dropping USB links while DeskMate is running.
         activityToken = ProcessInfo.processInfo.beginActivity(
-            options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
+            options: [.idleSystemSleepDisabled, .userInitiated, .latencyCritical],
             reason: "DeskMate real-time extended display streaming"
         )
         NSApp.setActivationPolicy(.regular)
@@ -314,18 +314,11 @@ final class AppController: NSObject, NSApplicationDelegate {
     private func observeSystemEvents() {
         let workspace = NSWorkspace.shared.notificationCenter
         workspace.addObserver(
-            forName: NSWorkspace.screensDidSleepNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            self?.handleSystemEvent(DM_HOST_EVENT_SCREEN_LOCKED)
-        }
-        workspace.addObserver(
             forName: NSWorkspace.screensDidWakeNotification,
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            self?.handleSystemEvent(DM_HOST_EVENT_SCREEN_UNLOCKED)
+            self?.handleDisplayWakeOrUnlock(source: "screensDidWake")
         }
         workspace.addObserver(
             forName: NSWorkspace.willSleepNotification,
@@ -334,21 +327,39 @@ final class AppController: NSObject, NSApplicationDelegate {
         ) { [weak self] _ in
             self?.handleSystemEvent(DM_HOST_EVENT_WILL_SLEEP)
         }
-
-        let distributed = DistributedNotificationCenter.default()
-        distributed.addObserver(
-            forName: NSNotification.Name("com.apple.screenIsLocked"),
+        workspace.addObserver(
+            forName: NSWorkspace.didWakeNotification,
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            self?.handleSystemEvent(DM_HOST_EVENT_SCREEN_LOCKED)
+            self?.handleDisplayWakeOrUnlock(source: "didWake")
         }
+
+        let distributed = DistributedNotificationCenter.default()
         distributed.addObserver(
             forName: NSNotification.Name("com.apple.screenIsUnlocked"),
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            self?.handleSystemEvent(DM_HOST_EVENT_SCREEN_UNLOCKED)
+            self?.handleDisplayWakeOrUnlock(source: "screenIsUnlocked")
+        }
+    }
+
+    private func handleDisplayWakeOrUnlock(source: String) {
+        NSLog("DeskMate: system wake/unlock event (%@), refreshing active streams", source)
+        for channel in allActiveChannelsSorted() {
+            guard channel.captureWanted, videoEnabled, !channel.removedFromBridge else { continue }
+            if let capture = channel.capture {
+                capture.requestKeyframe()
+            } else if !channel.captureStarting && cachedScreenPermission {
+                channel.captureRecoveryTask?.cancel()
+                channel.captureRecoveryTask = nil
+                channel.captureRetryCount = 0
+                channel.captureError = nil
+                Task { @MainActor in
+                    await self.startCaptureIfNeeded(for: channel)
+                }
+            }
         }
     }
 
@@ -550,6 +561,9 @@ final class AppController: NSObject, NSApplicationDelegate {
         for channel in allChannels {
             channel.destroyDisplayTask?.cancel()
             channel.destroyDisplayTask = nil
+            channel.captureRecoveryTask?.cancel()
+            channel.captureRecoveryTask = nil
+            channel.captureRetryCount = 0
             channel.liveFps = 0
         }
 
@@ -806,6 +820,9 @@ final class AppController: NSObject, NSApplicationDelegate {
         fatalError = nil
         for channel in channels.values {
             channel.captureError = nil
+            channel.captureRecoveryTask?.cancel()
+            channel.captureRecoveryTask = nil
+            channel.captureRetryCount = 0
         }
         if !serviceRunning {
             setServiceRunning(true)
@@ -863,6 +880,8 @@ final class AppController: NSObject, NSApplicationDelegate {
                 channel.inputEngine.reset(displayBounds: channel.displaySession?.bounds())
                 channel.destroyDisplayTask?.cancel()
                 channel.destroyDisplayTask = nil
+                channel.captureRecoveryTask?.cancel()
+                channel.captureRecoveryTask = nil
             }
 
             let bridgeRaw = bridge.map { UInt(bitPattern: $0) }
@@ -1421,6 +1440,11 @@ final class AppController: NSObject, NSApplicationDelegate {
             if capture >= 0 {
                 channel.captureWanted = capture != 0
                 if channel.captureWanted {
+                    channel.destroyDisplayTask?.cancel()
+                    channel.destroyDisplayTask = nil
+                    channel.captureRecoveryTask?.cancel()
+                    channel.captureRecoveryTask = nil
+                    channel.captureRetryCount = 0
                     channel.captureError = nil
                     self.fatalError = nil
                     Task { await self.startCaptureIfNeeded(for: channel) }
@@ -1481,8 +1505,8 @@ final class AppController: NSObject, NSApplicationDelegate {
         }
         for channel in allActiveChannelsSorted() {
             if channel.captureWanted && videoEnabled && channel.capture == nil &&
-               !channel.captureStarting && channel.captureError == nil &&
-               fatalError == nil && cachedScreenPermission &&
+               !channel.captureStarting && channel.captureRecoveryTask == nil &&
+               channel.captureError == nil && fatalError == nil && cachedScreenPermission &&
                (autoVirtualDisplay || channel.displaySession != nil || !displayChoices().isEmpty) {
                 Task { await self.startCaptureIfNeeded(for: channel) }
             } else if channel.capture != nil && !channel.captureStarting &&
@@ -1681,11 +1705,21 @@ final class AppController: NSObject, NSApplicationDelegate {
         defer {
             channel.captureStarting = false
             if !channel.removedFromBridge && channel.captureWanted && videoEnabled &&
-               channel.capture == nil && channel.captureError == nil && fatalError == nil &&
+               channel.capture == nil && channel.captureRecoveryTask == nil &&
+               channel.captureError == nil && fatalError == nil &&
                (autoVirtualDisplay || channel.displaySession != nil || !displayChoices().isEmpty) {
                 Task { await self.startCaptureIfNeeded(for: channel) }
             }
         }
+
+        if let pendingStop = channel.captureStopTask {
+            await pendingStop.value
+            if channel.captureStopTask == pendingStop {
+                channel.captureStopTask = nil
+            }
+        }
+        guard channel.captureWanted, videoEnabled, channel.capture == nil,
+              !channel.removedFromBridge, cachedScreenPermission else { return }
 
         let isDryRun = (channel.linkID == 0)
         let negotiatedW = (!isDryRun ? bridge.map { Int(dm_bridge_negotiated_width_for_link($0, channel.linkID)) } : nil) ?? 0
@@ -1769,8 +1803,16 @@ final class AppController: NSObject, NSApplicationDelegate {
                     NSLog("DeskMate: [link %llu] created virtual display %u (%@ serial=0x%08X) at %@",
                           channel.linkID, created.info.displayID, created.info.summary, serialNum, positionSnapshot.rawValue)
                 } catch {
-                    channel.captureError = "虚拟显示器创建失败：\(error)"
-                    syncWindow()
+                    let maxVirtualDisplayRetries = 3
+                    let reason = "DISPLAY_CREATE_FAILED: 虚拟显示器创建失败：\(error)"
+                    if channel.captureWanted && videoEnabled && !channel.removedFromBridge &&
+                       cachedScreenPermission && channel.captureRetryCount < maxVirtualDisplayRetries {
+                        scheduleCaptureRecovery(for: channel, reason: reason)
+                    } else {
+                        channel.captureError = reason
+                        syncWindow()
+                        updateStatusIcon()
+                    }
                     return
                 }
             }
@@ -1792,6 +1834,7 @@ final class AppController: NSObject, NSApplicationDelegate {
         }
 
         guard let displaySession = channel.displaySession else { return }
+        weak var weakPipeline: CapturePipeline?
         let pipeline = CapturePipeline(
             displayID: displaySession.info.displayID,
             width: captureWidth,
@@ -1806,13 +1849,24 @@ final class AppController: NSObject, NSApplicationDelegate {
                 guard !isDryRun else { return }
                 self?.submit(frame, for: channel)
             },
-            onFailure: { [weak self, weak channel] message in
-                DispatchQueue.main.async {
-                    channel?.captureError = message
-                    self?.fail(message)
+            onFailure: { [weak self, weak channel] message, recoverable in
+                Task { @MainActor [weak self, weak channel] in
+                    guard let self, let channel else { return }
+                    guard let expected = weakPipeline, channel.capture === expected else {
+                        NSLog("DeskMate: [link %llu] ignoring late capture failure from detached pipeline: %@",
+                              channel.linkID, message)
+                        return
+                    }
+                    if recoverable {
+                        self.scheduleCaptureRecovery(for: channel, reason: message)
+                    } else {
+                        channel.captureError = message
+                        self.fail(message)
+                    }
                 }
             }
         )
+        weakPipeline = pipeline
         do {
             try await pipeline.start()
             guard channel.captureWanted, videoEnabled, !channel.removedFromBridge else {
@@ -1822,18 +1876,69 @@ final class AppController: NSObject, NSApplicationDelegate {
                 }
                 return
             }
+            if let earlyFailure = pipeline.currentFailure() {
+                await pipeline.stop()
+                scheduleCaptureRecovery(for: channel, reason: earlyFailure)
+                return
+            }
+            channel.captureRecoveryTask?.cancel()
+            channel.captureRecoveryTask = nil
+            channel.captureRetryCount = 0
             channel.capture = pipeline
             channel.activeCaptureFrameRate = captureFrameRate
             channel.captureError = nil
+            pipeline.requestKeyframe()
             NSLog("DeskMate: [link %llu] capture started on display %u (%@) at %dx%d@%.2f %@",
                   channel.linkID, displaySession.info.displayID, displaySession.info.summary,
                   captureWidth, captureHeight, captureFrameRate, captureCodec)
             syncWindow()
             updateStatusIcon()
         } catch {
-            channel.captureError = "capture start failed: \(error)"
-            fail("capture start failed: \(error)")
+            let reason = "capture start failed: \(error)"
+            if channel.captureWanted && videoEnabled && !channel.removedFromBridge && cachedScreenPermission {
+                scheduleCaptureRecovery(for: channel, reason: reason)
+            } else {
+                channel.captureError = reason
+                fail(reason)
+            }
         }
+    }
+
+    @MainActor
+    private func scheduleCaptureRecovery(for channel: DeviceChannel, reason: String) {
+        guard channel.captureWanted, videoEnabled, !channel.removedFromBridge else { return }
+        if channel.captureRecoveryTask != nil { return }
+
+        let oldPipeline = channel.capture
+        channel.capture = nil
+        channel.activeCaptureFrameRate = 0
+        channel.liveFps = 0
+        channel.captureRetryCount += 1
+        let attempt = channel.captureRetryCount
+        let delaySeconds: Double
+        switch attempt {
+        case 1: delaySeconds = 0.5
+        case 2: delaySeconds = 1.0
+        case 3: delaySeconds = 2.0
+        default: delaySeconds = 3.0
+        }
+
+        NSLog("DeskMate: [link %llu] capture interrupted (%@); scheduling reinit #%d in %.1fs",
+              channel.linkID, reason, attempt, delaySeconds)
+
+        channel.captureRecoveryTask = Task { @MainActor [weak self, weak channel] in
+            if let oldPipeline {
+                await oldPipeline.stop()
+            }
+            try? await Task.sleep(nanoseconds: UInt64(delaySeconds * 1_000_000_000))
+            guard let self, let channel, !Task.isCancelled else { return }
+            channel.captureRecoveryTask = nil
+            guard channel.captureWanted, videoEnabled, !channel.removedFromBridge,
+                  self.cachedScreenPermission else { return }
+            await self.startCaptureIfNeeded(for: channel)
+        }
+        syncWindow()
+        updateStatusIcon()
     }
 
     @MainActor
@@ -1862,11 +1967,19 @@ final class AppController: NSObject, NSApplicationDelegate {
         channel.liveFps = 0
         channel.destroyDisplayTask?.cancel()
         channel.destroyDisplayTask = nil
+        channel.captureRecoveryTask?.cancel()
+        channel.captureRecoveryTask = nil
+        channel.captureRetryCount = 0
         let destroyNow = destroyAutoDisplay && immediate
-        Task { @MainActor in
+        let previousStopTask = channel.captureStopTask
+        channel.captureStopTask = Task { @MainActor [weak self, weak channel] in
+            if let previousStopTask {
+                await previousStopTask.value
+            }
             if let pipeline {
                 await pipeline.stop()
             }
+            guard let self, let channel else { return }
             if destroyNow, let existing = channel.displaySession, existing.info.createdByUs {
                 channel.displaySession = nil
                 NSLog("DeskMate: [link %llu] immediately destroying auto-created virtual display %u",
@@ -1928,6 +2041,8 @@ final class AppController: NSObject, NSApplicationDelegate {
                 channel.inputWanted = false
                 channel.destroyDisplayTask?.cancel()
                 channel.destroyDisplayTask = nil
+                channel.captureRecoveryTask?.cancel()
+                channel.captureRecoveryTask = nil
             }
             let bridgeRaw = self.bridge.map { UInt(bitPattern: $0) }
             self.bridge = nil

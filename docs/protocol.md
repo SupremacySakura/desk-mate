@@ -69,7 +69,7 @@ make test
 ./build/deskmate-scheduling-tests
 ```
 
-当前主机套件为协议 21 项、Session 75 项、调度 15 项，共 111 项；全部使用内存
+当前主机套件为协议 22 项、Session 83 项、调度 16 项，共 121 项；全部使用内存
 `ByteIo` 与 `ManualClock`，不依赖真实 sleep、USB 设备或编解码器。
 
 清理构建产物：
@@ -140,6 +140,17 @@ device.pump();
 macOS 系统事件。`request_stop()` 只进入 `Stopping`；所有已提交回调排空后由
 `complete_stop()` 进入 `Stopped`，或使用同步便捷方法 `stop()`。`VideoState` 与
 `InputState` 分别表达锁屏、睡眠、录屏权限、辅助功能权限和显示错误的降级结果。
+
+同链路软重连由核心层统一定义：Device 侧调用 `DeviceSession::request_reconnect()`
+会丢弃未开始发送的陈旧出站包、发送 `PROTOCOL_ERROR(PeerReconnect=20)` 通知对端并
+以 `SessionFailure::PeerReconnect` 终止当前 Session；对端（无论处于 `Streaming`、
+`Reconfiguring` 还是重配等待首帧 `AwaitingFirstIdr`）收到 `PeerReconnect` 后都会
+直接以 `PeerReconnect` 终止当前 Session 而非执行配置回滚。外层传输适配层通过
+`should_restart_session_on_same_link(failure, device_answered)` 判断是否保留当前
+USB 链路原地重建新 Session（`PeerReconnect`、`HeartbeatTimeout`、
+`UnexpectedMessage` 始终允许，初始握手超时仅在尚未收到对端响应时允许）。原地重建
+新 Session 前，两端必须生成新的非零 `session_nonce` 并清空底层 `ByteIo` 的残留
+读缓冲与读许可，避免旧流半包破坏新 Session 的帧定界。
 
 `SessionLimits::stage_timeout_ns` 默认 2 秒。Host 等待 HELLO、READY、
 COMMITTED；Device 等待 PREPARE、COMMIT、首个新流 IDR。Host 不以本地首 IDR
@@ -272,7 +283,15 @@ Session 层，本实现的握手只接受与本地 `kProtocolRevision` 相同的
 
 `STREAM_COMMIT` 与 `STREAM_COMMITTED` 的 body 是 4 字节非零
 `video_stream_id`；包头 `video_stream_id` 必须与 body 相同。`PROTOCOL_ERROR`
-body 是 1 字节 `SessionFailure` 数值，见 `session.hpp`。
+body 是 1 字节 `SessionFailure` 数值，完整枚举见 `core/include/deskmate/session.hpp`，
+其中与软重连直接相关的线值如下：
+
+| 线值 | `SessionFailure` | 语义与同链路重连规则 |
+| ---: | --- | --- |
+| `5` | `UnexpectedMessage` | 状态机违例；允许在同 USB 链路原地重建新 Session |
+| `15` | `IoError` | 底层读写/断开错误；需重连或重新枚举底层链路 |
+| `17` | `HeartbeatTimeout` | 3 秒无有效消息；允许同链路原地重建，并作为 `PeerReconnect` 丢失或旧端兼容兜底 |
+| `20` | `PeerReconnect` | 对端主动发起软重连（如切换编码/帧率/安全区或副屏看门狗触发）；Host/Device 在重配期间亦优先终止当前 Session，并由外层按 `should_restart_session_on_same_link()` 原地重建新 Session |
 
 Input body 固定为 28 字节，全部显式小端：
 

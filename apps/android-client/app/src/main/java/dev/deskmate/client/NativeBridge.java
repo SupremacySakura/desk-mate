@@ -19,6 +19,8 @@ final class NativeBridge {
     static native boolean start(long handle, int accessoryFd, Surface surface,
                                 int width, int height, int refreshHz);
 
+    static native boolean reconnectSession(long handle);
+
     static native void requestStop(long handle);
 
     static native void stop(long handle);

@@ -85,6 +85,7 @@ class LibusbBulkTransport final : public LinkTransport {
   void cancel() override;
 
   [[nodiscard]] bool alive() const override;
+  [[nodiscard]] bool rearm_after_cancel() override;
   [[nodiscard]] std::uint64_t rx_bytes() const override {
     return rx_bytes_.load(std::memory_order_relaxed);
   }

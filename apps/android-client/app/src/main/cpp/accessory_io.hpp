@@ -29,6 +29,13 @@ class AccessoryIo final : public deskmate::protocol::ByteIo {
   [[nodiscard]] deskmate::protocol::IoResult write(
       std::span<const std::uint8_t> source) override;
   void cancel() override;
+  void reset_for_new_session() noexcept {
+    cancelled_.store(false, std::memory_order_release);
+    read_permits_.store(0, std::memory_order_release);
+    std::lock_guard lock(mutex_);
+    staged_offset_ = 0;
+    staged_length_ = 0;
+  }
   void wake();
 
   // Called by the worker after poll() reports readiness.

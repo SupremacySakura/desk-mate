@@ -54,6 +54,7 @@ const char *ErrorName(OH_AVErrCode code)
 
 constexpr std::size_t kMaxQueuedFrames = 48;
 constexpr std::int64_t kMinIdrRequestIntervalNs = 2'000'000'000LL;
+constexpr std::uint32_t kMaxConsecutiveErrors = 3;
 
 std::int64_t NowNs()
 {
@@ -64,7 +65,7 @@ std::int64_t NowNs()
 
 }  // namespace
 
-VideoDecoder::VideoDecoder(int wake_fd) { (void)wake_fd; }
+VideoDecoder::VideoDecoder(int wake_fd) : wake_fd_(wake_fd) {}
 
 VideoDecoder::~VideoDecoder()
 {
@@ -87,6 +88,19 @@ void VideoDecoder::NoteResult(const char *operation, OH_AVErrCode result)
             << static_cast<int>(result) << ")";
     SetError(message.str());
     OH_LOG_ERROR(LOG_APP, "%{public}s", message.str().c_str());
+}
+
+void VideoDecoder::MarkRecoveryNeeded(const char *reason)
+{
+    if (!needs_recovery_.exchange(true, std::memory_order_acq_rel)) {
+        OH_LOG_WARN(LOG_APP, "decoder recovery requested: %{public}s",
+                    reason != nullptr ? reason : "unknown");
+    }
+    if (wake_fd_ >= 0) {
+        const std::uint64_t value = 1;
+        const ssize_t written = ::write(wake_fd_, &value, sizeof(value));
+        (void)written;
+    }
 }
 
 void VideoDecoder::Wake()
@@ -239,6 +253,9 @@ bool VideoDecoder::DestroyCodec()
     NoteResult("OH_VideoDecoder_Destroy", result);
     codec_ = nullptr;
     needs_keyframe_request_.store(false, std::memory_order_release);
+    needs_recovery_.store(false, std::memory_order_release);
+    attached_window_.store(nullptr, std::memory_order_release);
+    consecutive_errors_ = 0;
     surface_set_ = false;
     native_window_ = nullptr;
     last_render_target_ns_ = 0;
@@ -281,6 +298,8 @@ bool VideoDecoder::Open(const DecoderConfig &config, void *native_window)
         last_error_.clear();
         stop_control_ = false;
         waiting_for_keyframe_ = false;
+        consecutive_errors_ = 0;
+        needs_recovery_.store(false, std::memory_order_release);
         last_render_target_ns_ = 0;
         last_idr_request_ns_ = 0;
         last_push_ns_ = 0;
@@ -341,6 +360,8 @@ void VideoDecoder::SetSurface(void *native_window)
         OH_VideoDecoder_SetSurface(codec_, static_cast<OHNativeWindow *>(native_window));
     NoteResult("OH_VideoDecoder_SetSurface", result);
     surface_set_ = result == AV_ERR_OK;
+    attached_window_.store(surface_set_ ? native_window : nullptr,
+                           std::memory_order_release);
     OH_LOG_INFO(LOG_APP,
                 "surface set %{public}dx%{public}d geometry=%{public}d "
                 "result=%{public}d",
@@ -432,18 +453,41 @@ bool VideoDecoder::PushOne(const PendingFrame &frame, std::uint32_t index,
     OH_AVErrCode result = OH_AVBuffer_SetBufferAttr(buffer, &attr);
     if (result != AV_ERR_OK) {
         NoteResult("OH_AVBuffer_SetBufferAttr(input)", result);
-        std::lock_guard lock(mutex_);
-        ++stats_.output_errors;
+        bool trigger_recovery = false;
+        {
+            std::lock_guard lock(mutex_);
+            ++stats_.output_errors;
+            ++consecutive_errors_;
+            trigger_recovery =
+                result == AV_ERR_SERVICE_DIED ||
+                result == AV_ERR_INVALID_STATE ||
+                consecutive_errors_ >= kMaxConsecutiveErrors;
+        }
+        if (trigger_recovery) {
+            MarkRecoveryNeeded("set buffer attr failed");
+        }
         return false;
     }
     result = OH_VideoDecoder_PushInputBuffer(codec_, index);
     if (result != AV_ERR_OK) {
         NoteResult("OH_VideoDecoder_PushInputBuffer", result);
-        std::lock_guard lock(mutex_);
-        ++stats_.output_errors;
+        bool trigger_recovery = false;
+        {
+            std::lock_guard lock(mutex_);
+            ++stats_.output_errors;
+            ++consecutive_errors_;
+            trigger_recovery =
+                result == AV_ERR_SERVICE_DIED ||
+                result == AV_ERR_INVALID_STATE ||
+                consecutive_errors_ >= kMaxConsecutiveErrors;
+        }
+        if (trigger_recovery) {
+            MarkRecoveryNeeded("push input failed");
+        }
         return false;
     }
     std::lock_guard lock(mutex_);
+    consecutive_errors_ = 0;
     ++stats_.input_buffers;
     return true;
 }
@@ -514,8 +558,19 @@ void VideoDecoder::DrainEventsAndPump()
                         codec_, event.index, target_ns);
                 if (result != AV_ERR_OK) {
                     NoteResult("OH_VideoDecoder_RenderOutputBufferAtTime", result);
-                    std::lock_guard lock(mutex_);
-                    ++stats_.output_errors;
+                    bool trigger_recovery = false;
+                    {
+                        std::lock_guard lock(mutex_);
+                        ++stats_.output_errors;
+                        ++consecutive_errors_;
+                        trigger_recovery =
+                            result == AV_ERR_SERVICE_DIED ||
+                            result == AV_ERR_INVALID_STATE ||
+                            consecutive_errors_ >= kMaxConsecutiveErrors;
+                    }
+                    if (trigger_recovery) {
+                        MarkRecoveryNeeded("render output failed");
+                    }
                 } else {
                     bool log_window = false;
                     double fps_5s = 0.0;
@@ -528,6 +583,7 @@ void VideoDecoder::DrainEventsAndPump()
                     std::uint64_t errors = 0;
                     {
                         std::lock_guard lock(mutex_);
+                        consecutive_errors_ = 0;
                         ++stats_.frames_rendered;
                         if (win_start_ns_ == 0) {
                             win_start_ns_ = now_ns;
@@ -594,6 +650,7 @@ void VideoDecoder::DrainEventsAndPump()
                 message << "decoder error: " << event.code;
                 SetError(message.str());
                 OH_LOG_ERROR(LOG_APP, "decoder error %{public}d", event.code);
+                MarkRecoveryNeeded("OH_AVCodec OnError");
                 break;
             }
             case Event::Kind::StreamChanged: {

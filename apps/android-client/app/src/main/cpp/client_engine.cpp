@@ -155,8 +155,19 @@ bool ClientEngine::start(int accessory_fd, ANativeWindow* window, int width,
     decoder_config_.reset();
   }
   stop_requested_.store(false, std::memory_order_release);
+  reconnect_requested_.store(false, std::memory_order_release);
   running_.store(true, std::memory_order_release);
   worker_ = std::thread([this] { worker_main(); });
+  return true;
+}
+
+bool ClientEngine::reconnect_session() {
+  if (!running_.load(std::memory_order_acquire)) {
+    return false;
+  }
+  reconnect_requested_.store(true, std::memory_order_release);
+  wake_worker();
+  LOGI("session soft reconnect requested");
   return true;
 }
 
@@ -502,6 +513,13 @@ void ClientEngine::pump_session_step() {
   if (has_pending_input_.exchange(false, std::memory_order_acq_rel)) {
     flush_input();
   }
+  if (reconnect_requested_.exchange(false, std::memory_order_acq_rel)) {
+    if (session_ != nullptr) {
+      session_->request_reconnect();
+    }
+    LOGI("sent soft reconnect notice to host; rebuilding session");
+    return;
+  }
   session_->pump();
   if (decoder_release_.exchange(false, std::memory_order_acq_rel)) {
     if (decoder_ != nullptr) {
@@ -530,6 +548,7 @@ void ClientEngine::worker_main() {
   int rebuilds = 0;
 
   while (!stop_requested_.load(std::memory_order_acquire)) {
+    io_->reset_for_new_session();
     std::string codec_pref;
     int preferred_hz = 0;
     {

@@ -75,6 +75,9 @@ final class DeviceChannel {
     var activeCaptureFrameRate: Double = 0
     var lastBridgeLinkSnapshot: BridgeLinkSnapshot? = nil
     var destroyDisplayTask: Task<Void, Never>? = nil
+    var captureStopTask: Task<Void, Never>? = nil
+    var captureRecoveryTask: Task<Void, Never>? = nil
+    var captureRetryCount: Int = 0
 
     let inputEngine: TouchInputEngine
     var inputEvents: UInt64 = 0

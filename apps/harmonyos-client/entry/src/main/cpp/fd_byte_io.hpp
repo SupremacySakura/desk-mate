@@ -52,6 +52,14 @@ class FdByteIo final : public protocol::ByteIo {
   [[nodiscard]] protocol::IoResult write(
       std::span<const std::uint8_t> source) override;
   void cancel() override;
+  void reset_for_new_session() noexcept {
+    cancelled_.store(false);
+    read_permits_.store(0);
+    std::lock_guard lock(mutex_);
+    staged_offset_ = 0;
+    staged_length_ = 0;
+    pending_bytes_ = 0;
+  }
 
   [[nodiscard]] bool valid() const { return descriptor_ >= 0; }
   [[nodiscard]] bool hung_up() const { return hung_up_.load(); }

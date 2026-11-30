@@ -647,32 +647,48 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
 
     const bool terminal = ch->session->is_terminal();
     if (terminal) {
+      const auto fail_code = ch->session->failure();
       const std::string fail_reason = ch->session->failure_reason();
       const bool device_answered =
           ch->session->rx_bytes() > handshake_rx_baseline;
-      const bool retryable =
-          (fail_reason == "hello_timeout" || fail_reason == "ready_timeout" ||
-           fail_reason == "commit_timeout") &&
-          ch->session->transport_alive() && !device_answered &&
+      const bool same_link_restart =
+          fail_code.has_value() &&
+          deskmate::protocol::should_restart_session_on_same_link(
+              *fail_code, device_answered) &&
           discovery_ != nullptr &&
           discovery_->is_accessory_present(ch->identity);
-      if (retryable) {
+      if (same_link_restart) {
+        const bool handshake_retry =
+            !device_answered &&
+            *fail_code != deskmate::protocol::SessionFailure::PeerReconnect;
         append_log("[link " + std::to_string(ch->link_id) +
-                   "] 握手超时（" + fail_reason + "），原链路重试握手");
+                   "] 会话结束（" + fail_reason + "），原链路重启握手");
+        stop_capture_for_channel(ch);
         {
           std::lock_guard lock(mutex_);
-          ch->last_error = "等待设备授权（" + fail_reason + "，自动重试中）";
+          ch->capture_profile.reset();
+          if (handshake_retry) {
+            ch->last_error = "等待设备授权（" + fail_reason + "，自动重试中）";
+          } else {
+            ch->last_error.clear();
+          }
         }
         handshake_rx_baseline = ch->session->rx_bytes();
         last_logged_session_state.reset();
         last_logged_state.clear();
+        logged_first_rx = false;
+        logged_first_frame = false;
         ch->session->restart_session();
-        std::unique_lock wlock(ch->wake_mutex);
-        ch->wake_cv.wait_for(wlock, std::chrono::milliseconds(300), [&ch] {
-          return ch->stop_requested.load(std::memory_order_acquire) ||
-                 ch->disconnect_requested.load(std::memory_order_acquire);
-        });
-        continue;
+        if (ch->session->transport_alive()) {
+          std::unique_lock wlock(ch->wake_mutex);
+          ch->wake_cv.wait_for(wlock, std::chrono::milliseconds(200), [&ch] {
+            return ch->stop_requested.load(std::memory_order_acquire) ||
+                   ch->disconnect_requested.load(std::memory_order_acquire);
+          });
+          continue;
+        }
+        append_log("[link " + std::to_string(ch->link_id) +
+                   "] 传输层无法复用，释放链路以重新接入");
       }
       const std::string terr = ch->session->transport_last_error();
       std::string full_err =

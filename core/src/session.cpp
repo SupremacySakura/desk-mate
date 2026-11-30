@@ -125,7 +125,7 @@ std::optional<SessionFailure> decode_failure_body(
   }
   const auto raw = static_cast<SessionFailure>(body[0]);
   if (raw < SessionFailure::UnsupportedProtocolRevision ||
-      raw > SessionFailure::SystemSleep) {
+      raw > SessionFailure::PeerReconnect) {
     return std::nullopt;
   }
   return raw;
@@ -333,9 +333,24 @@ class EndpointCore {
     failure_ = failure;
     disarm_timeout();
     if (send_wire_error && session_nonce_ != 0) {
+      if (failure == SessionFailure::PeerReconnect) {
+        if (write_offset_ == 0) {
+          clear_outbound();
+        } else if (outbound_.size() > 1) {
+          outbound_.resize(1);
+        }
+      }
       queue_control(ControlOpcode::ProtocolError, 0, 0,
                     {static_cast<std::uint8_t>(failure)}, 0);
       flush_outbound();
+      for (int attempt = 0; attempt < 3 && !outbound_.empty(); ++attempt) {
+        const std::size_t prev_size = outbound_.size();
+        const std::size_t prev_offset = write_offset_;
+        flush_outbound();
+        if (outbound_.size() == prev_size && write_offset_ == prev_offset) {
+          break;
+        }
+      }
     }
     on_terminal_begin();
     cancel_pending_io();
@@ -624,8 +639,27 @@ std::string_view session_failure_name(SessionFailure failure) {
       return "pause_grace_expired";
     case SessionFailure::SystemSleep:
       return "system_sleep";
+    case SessionFailure::PeerReconnect:
+      return "peer_reconnect";
   }
   return "unknown";
+}
+
+bool should_restart_session_on_same_link(SessionFailure failure,
+                                         bool device_answered) noexcept {
+  switch (failure) {
+    case SessionFailure::PeerReconnect:
+    case SessionFailure::HeartbeatTimeout:
+    case SessionFailure::UnexpectedMessage:
+      return true;
+    case SessionFailure::HelloTimeout:
+    case SessionFailure::ReadyTimeout:
+    case SessionFailure::CommittedTimeout:
+    case SessionFailure::CommitTimeout:
+      return !device_answered;
+    default:
+      return false;
+  }
 }
 
 std::string_view session_state_name(SessionState state) {
@@ -878,6 +912,8 @@ struct HostSession::Impl final : EndpointCore {
       const auto failure = decode_failure_body(message.body);
       if (!failure.has_value()) {
         fail_with(SessionFailure::MalformedControlMessage, false);
+      } else if (*failure == SessionFailure::PeerReconnect) {
+        fail_with(*failure, false);
       } else if (state() == SessionState::Reconfiguring) {
         abort_reconfiguration(*failure, false);
       } else if (reconfiguration_.has_value() &&
@@ -1921,6 +1957,8 @@ struct DeviceSession::Impl final : EndpointCore {
       const auto failure = decode_failure_body(message.body);
       if (!failure.has_value()) {
         fail_with(SessionFailure::MalformedControlMessage, false);
+      } else if (*failure == SessionFailure::PeerReconnect) {
+        fail_with(*failure, false);
       } else if (state() == SessionState::Reconfiguring ||
                  (state() == SessionState::AwaitingFirstIdr &&
                   previous_stream_.has_value())) {
@@ -2530,6 +2568,13 @@ struct DeviceSession::Impl final : EndpointCore {
     return last_good_frame_;
   }
 
+  void request_reconnect() {
+    if (is_terminal() || state() == SessionState::Stopping) {
+      return;
+    }
+    fail_with(SessionFailure::PeerReconnect, true);
+  }
+
   void request_stop() {
     if (is_terminal() || state() == SessionState::Stopping) {
       return;
@@ -2860,6 +2905,7 @@ void DeviceSession::invalidate_surface() { impl_->invalidate_surface(); }
 bool DeviceSession::surface_available() const {
   return impl_->surface_available();
 }
+void DeviceSession::request_reconnect() { impl_->request_reconnect(); }
 void DeviceSession::request_stop() { impl_->request_stop(); }
 void DeviceSession::complete_stop() { impl_->complete_stop(); }
 void DeviceSession::stop() {

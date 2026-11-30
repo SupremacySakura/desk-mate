@@ -250,6 +250,7 @@ enum class SessionFailure : std::uint8_t {
   HeartbeatTimeout = 17,
   PauseGraceExpired = 18,
   SystemSleep = 19,
+  PeerReconnect = 20,
 };
 
 enum class VideoSendStatus {
@@ -437,6 +438,8 @@ class HostBoundary {
 
 [[nodiscard]] std::string_view session_failure_name(SessionFailure failure);
 [[nodiscard]] std::string_view session_state_name(SessionState state);
+[[nodiscard]] bool should_restart_session_on_same_link(
+    SessionFailure failure, bool device_answered) noexcept;
 
 [[nodiscard]] Result<std::vector<std::uint8_t>> encode_capabilities(
     const CapabilitySet& capabilities);
@@ -526,6 +529,7 @@ class DeviceSession {
   [[nodiscard]] std::uint64_t attach_surface();
   void invalidate_surface();
   [[nodiscard]] bool surface_available() const;
+  void request_reconnect();
   void request_stop();
   void complete_stop();
   void stop();

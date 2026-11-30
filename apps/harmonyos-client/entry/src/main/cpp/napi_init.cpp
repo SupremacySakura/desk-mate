@@ -501,6 +501,11 @@ napi_value RequestStop(napi_env env, napi_callback_info)
     return Boolean(env, true);
 }
 
+napi_value ReconnectSession(napi_env env, napi_callback_info)
+{
+    return Boolean(env, deskmate::device::DeviceEngine::Instance().ReconnectSession());
+}
+
 napi_value IsRunning(napi_env env, napi_callback_info)
 {
     return Boolean(env, deskmate::device::DeviceEngine::Instance().Running());
@@ -692,6 +697,8 @@ napi_value Init(napi_env env, napi_value exports)
         {"stopSession", nullptr, StopSession, nullptr, nullptr, nullptr,
          napi_default, nullptr},
         {"requestStop", nullptr, RequestStop, nullptr, nullptr, nullptr,
+         napi_default, nullptr},
+        {"reconnectSession", nullptr, ReconnectSession, nullptr, nullptr, nullptr,
          napi_default, nullptr},
         {"isRunning", nullptr, IsRunning, nullptr, nullptr, nullptr,
          napi_default, nullptr},

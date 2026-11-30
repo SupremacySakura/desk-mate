@@ -33,6 +33,8 @@ namespace {
 constexpr int kMaxSessionRebuilds = 5;
 constexpr int kTimerIntervalMs = 5;
 constexpr std::size_t kMaxQueuedInput = 256;
+constexpr auto kDecoderStallTimeout = std::chrono::milliseconds(1500);
+constexpr auto kDecoderRecoveryCooldown = std::chrono::milliseconds(1500);
 
 using protocol::BoundaryResult;
 using protocol::CapabilitySet;
@@ -219,6 +221,7 @@ bool DeviceEngine::StartSession(int accessory_fd)
         std::lock_guard lock(mutex_);
         accessory_fd_ = accessory_fd;
         stop_requested_.store(false);
+        reconnect_requested_.store(false, std::memory_order_release);
         last_error_.clear();
         session_failure_.clear();
         session_state_ = "starting";
@@ -257,6 +260,22 @@ void DeviceEngine::RequestStop()
         (void)written;
     }
     OH_LOG_INFO(LOG_APP, "session stop requested");
+}
+
+bool DeviceEngine::ReconnectSession()
+{
+    if (!running_.load()) {
+        return false;
+    }
+    reconnect_requested_.store(true, std::memory_order_release);
+    const int fd = wake_fd_.load(std::memory_order_acquire);
+    if (fd >= 0) {
+        const std::uint64_t value = 1;
+        const ssize_t written = ::write(fd, &value, sizeof(value));
+        (void)written;
+    }
+    OH_LOG_INFO(LOG_APP, "session soft reconnect requested");
+    return true;
 }
 
 bool DeviceEngine::SurfaceCreated(const std::string &surface_id)
@@ -302,8 +321,25 @@ void DeviceEngine::SetNativeWindow(void *window)
 
 void DeviceEngine::NoteLifecycle(const std::string &event)
 {
-    std::lock_guard lock(mutex_);
-    lifecycle_ = event;
+    bool wake = false;
+    {
+        std::lock_guard lock(mutex_);
+        const bool was_background = (lifecycle_ == "background");
+        lifecycle_ = event;
+        if (event == "foreground" && was_background) {
+            foreground_recovery_requested_ = true;
+            config_dirty_.store(true, std::memory_order_release);
+            wake = true;
+        }
+    }
+    if (wake) {
+        const int fd = wake_fd_.load(std::memory_order_acquire);
+        if (fd >= 0) {
+            const std::uint64_t value = 1;
+            const ssize_t written = ::write(fd, &value, sizeof(value));
+            (void)written;
+        }
+    }
 }
 
 void DeviceEngine::SetPreferredCodec(const std::string &codec)
@@ -552,7 +588,7 @@ void DeviceEngine::ApplyPendingSurface()
         }
         return;
     }
-    if (decoder_->surface_attached()) {
+    if (decoder_->surface_attached() && decoder_->attached_window() == window) {
         std::lock_guard lock(mutex_);
         surface_dirty_ = false;
         return;
@@ -569,6 +605,61 @@ void DeviceEngine::ApplyPendingSurface()
         (void)session_->request_idr();
     }
     OH_LOG_INFO(LOG_APP, "decoder attached to late surface");
+}
+
+void DeviceEngine::RecoverDecoder(const char *reason)
+{
+    if (session_ == nullptr || session_->state() != SessionState::Streaming) {
+        pending_decoder_recovery_ = false;
+        pending_decoder_recovery_reason_ = nullptr;
+        return;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (last_decoder_recovery_.time_since_epoch().count() != 0 &&
+        now - last_decoder_recovery_ < kDecoderRecoveryCooldown) {
+        pending_decoder_recovery_ = true;
+        pending_decoder_recovery_reason_ = reason;
+        return;
+    }
+    void *window = nullptr;
+    bool has_profile = false;
+    {
+        std::lock_guard lock(mutex_);
+        window = native_window_;
+        has_profile = pending_profile_.has_value();
+    }
+    if (window == nullptr || !has_profile) {
+        pending_decoder_recovery_ = true;
+        pending_decoder_recovery_reason_ = reason;
+        return;
+    }
+
+    pending_decoder_recovery_ = false;
+    pending_decoder_recovery_reason_ = nullptr;
+    last_decoder_recovery_ = now;
+    if (decoder_ != nullptr) {
+        decoder_->Close();
+        decoder_.reset();
+    }
+    {
+        std::lock_guard lock(mutex_);
+        profile_dirty_ = true;
+        ++decoder_recoveries_;
+    }
+    const bool ok = EnsureDecoder();
+    stall_last_received_ = frames_received_;
+    stall_last_rendered_ =
+        decoder_ != nullptr ? decoder_->stats().frames_rendered : 0;
+    stall_since_ = now;
+    if (ok && session_ != nullptr &&
+        session_->state() == SessionState::Streaming) {
+        (void)session_->request_idr();
+    }
+    OH_LOG_WARN(LOG_APP,
+                "decoder recovery finished reason=%{public}s ok=%{public}d "
+                "recoveries=%{public}llu",
+                reason != nullptr ? reason : "unknown", ok ? 1 : 0,
+                static_cast<unsigned long long>(decoder_recoveries_));
 }
 
 void DeviceEngine::DrainVideo()
@@ -636,6 +727,7 @@ void DeviceEngine::WorkerMain()
     int rebuilds = 0;
     auto last_report_ns = std::chrono::steady_clock::now();
     while (!stop_requested_.load()) {
+        io.reset_for_new_session();
         const CapabilitySet capabilities = BuildDeviceCapabilities();
         DeviceSessionConfig session_config;
         session_config.session_nonce = RandomNonce();
@@ -652,6 +744,12 @@ void DeviceEngine::WorkerMain()
         bool rebuild = false;
         bool is_io_failure = false;
         SessionState last_published_state = SessionState::Idle;
+        stall_last_received_ = frames_received_;
+        stall_last_rendered_ = 0;
+        stall_since_ = std::chrono::steady_clock::now();
+        last_decoder_recovery_ = {};
+        pending_decoder_recovery_ = false;
+        pending_decoder_recovery_reason_ = nullptr;
         config_dirty_.store(true, std::memory_order_release);
         while (!stop_requested_.load()) {
             // poll() on the accessory descriptor ignores its timeout on this
@@ -706,16 +804,28 @@ void DeviceEngine::WorkerMain()
                     input_events_rejected_ += rejected;
                 }
             }
+            if (reconnect_requested_.exchange(false, std::memory_order_acq_rel)) {
+                if (session_ != nullptr) {
+                    session_->request_reconnect();
+                }
+                OH_LOG_INFO(LOG_APP, "sent soft reconnect notice to host; rebuilding session");
+                is_io_failure = false;
+                rebuild = true;
+                break;
+            }
             session_->pump();
 
             if (config_dirty_.exchange(false, std::memory_order_acq_rel)) {
                 bool dirty = false;
                 bool release = false;
+                bool foreground_recovery = false;
                 {
                     std::lock_guard lock(mutex_);
                     dirty = profile_dirty_;
                     release = release_requested_;
                     release_requested_ = false;
+                    foreground_recovery = foreground_recovery_requested_;
+                    foreground_recovery_requested_ = false;
                 }
                 if (release && decoder_ != nullptr) {
                     decoder_->Close();
@@ -725,8 +835,18 @@ void DeviceEngine::WorkerMain()
                 if (dirty) {
                     (void)EnsureDecoder();
                 }
+                if (foreground_recovery && session_->state() == SessionState::Streaming) {
+                    RecoverDecoder("foreground_resume");
+                }
             }
             DrainVideo();
+            if (decoder_ != nullptr && decoder_->consume_recovery_request()) {
+                RecoverDecoder("decoder_error");
+            } else if (pending_decoder_recovery_) {
+                RecoverDecoder(pending_decoder_recovery_reason_ != nullptr
+                                   ? pending_decoder_recovery_reason_
+                                   : "deferred_recovery");
+            }
 
             const SessionState current_state = session_->state();
             if (current_state == SessionState::Streaming) {
@@ -735,6 +855,33 @@ void DeviceEngine::WorkerMain()
             if (woke_by_eventfd || current_state != last_published_state ||
                 session_->is_terminal()) {
                 last_published_state = current_state;
+                const auto watchdog_now = std::chrono::steady_clock::now();
+                std::string current_lifecycle;
+                {
+                    std::lock_guard lock(mutex_);
+                    current_lifecycle = lifecycle_;
+                }
+                if (current_state == SessionState::Streaming &&
+                    decoder_ != nullptr && decoder_->surface_attached() &&
+                    current_lifecycle != "background") {
+                    const std::uint64_t rendered_now = decoder_->stats().frames_rendered;
+                    if (rendered_now != stall_last_rendered_) {
+                        stall_last_rendered_ = rendered_now;
+                        stall_last_received_ = frames_received_;
+                        stall_since_ = watchdog_now;
+                    } else if (frames_received_ > stall_last_received_) {
+                        if (watchdog_now - stall_since_ >= kDecoderStallTimeout) {
+                            RecoverDecoder("render_stall");
+                        }
+                    } else {
+                        stall_since_ = watchdog_now;
+                    }
+                } else {
+                    stall_last_received_ = frames_received_;
+                    stall_last_rendered_ =
+                        decoder_ != nullptr ? decoder_->stats().frames_rendered : 0;
+                    stall_since_ = watchdog_now;
+                }
                 const VideoDecoder::Stats latest_decoder =
                     decoder_ != nullptr ? decoder_->stats() : VideoDecoder::Stats{};
                 const auto io_snapshot = io.stats();
@@ -918,6 +1065,7 @@ std::string DeviceEngine::SnapshotJson() const
          << "\"decoderOutMaxGapMs\":" << decoder_stats.out_max_gap_ms << ","
          << "\"decoderFrames5s\":" << decoder_stats.frames_5s << ","
          << "\"decoderOpens\":" << decoder_opens_ << ","
+         << "\"decoderRecoveries\":" << decoder_recoveries_ << ","
          << "\"inputSent\":" << input_events_sent_ << ","
          << "\"inputRejected\":" << input_events_rejected_ << ","
          << "\"sessions\":" << sessions_started_ << ","

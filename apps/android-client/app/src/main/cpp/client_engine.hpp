@@ -33,6 +33,7 @@ class ClientEngine {
              int refresh_hz, std::string& error);
   // Non-blocking. Java must close the accessory after this returns to wake
   // poll() with POLLHUP on platforms where the driver blocks reads.
+  bool reconnect_session();
   void request_stop();
   void stop();
   [[nodiscard]] bool running() const {
@@ -112,6 +113,7 @@ class ClientEngine {
   std::atomic<int> wake_fd_{-1};
   std::atomic<bool> running_{false};
   std::atomic<bool> stop_requested_{false};
+  std::atomic<bool> reconnect_requested_{false};
   std::atomic<bool> touch_enabled_{false};
   std::atomic<bool> has_pending_input_{false};
   std::atomic<bool> decoder_dirty_{false};

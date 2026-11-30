@@ -3803,6 +3803,162 @@ void test_custom_initial_idr_timeout_outlives_stage_timeout() {
   }
 }
 
+void test_device_request_reconnect_notifies_host() {
+  SessionPair pair(default_host_config(), default_device_config());
+  drive_to_streaming_with_first_idr(pair);
+
+  pair.device.request_reconnect();
+  CHECK_EQ(static_cast<int>(pair.device.state()),
+           static_cast<int>(SessionState::Failed));
+  CHECK(pair.device.failure().has_value());
+  CHECK_EQ(static_cast<int>(*pair.device.failure()),
+           static_cast<int>(SessionFailure::PeerReconnect));
+  CHECK_EQ(pair.device.failure_detail(), std::string_view("peer_reconnect"));
+
+  pair.host.pump();
+  CHECK_EQ(static_cast<int>(pair.host.state()),
+           static_cast<int>(SessionState::Failed));
+  CHECK(pair.host.failure().has_value());
+  CHECK_EQ(static_cast<int>(*pair.host.failure()),
+           static_cast<int>(SessionFailure::PeerReconnect));
+  CHECK(deskmate::protocol::should_restart_session_on_same_link(
+      *pair.host.failure(), true));
+}
+
+void test_same_link_restart_policy() {
+  using deskmate::protocol::should_restart_session_on_same_link;
+  CHECK(should_restart_session_on_same_link(SessionFailure::PeerReconnect, true));
+  CHECK(should_restart_session_on_same_link(SessionFailure::PeerReconnect, false));
+  CHECK(should_restart_session_on_same_link(SessionFailure::HeartbeatTimeout, true));
+  CHECK(should_restart_session_on_same_link(SessionFailure::UnexpectedMessage, true));
+  CHECK(should_restart_session_on_same_link(SessionFailure::HelloTimeout, false));
+  CHECK(!should_restart_session_on_same_link(SessionFailure::HelloTimeout, true));
+  CHECK(should_restart_session_on_same_link(SessionFailure::ReadyTimeout, false));
+  CHECK(!should_restart_session_on_same_link(SessionFailure::ReadyTimeout, true));
+  CHECK(!should_restart_session_on_same_link(SessionFailure::IoError, false));
+  CHECK(!should_restart_session_on_same_link(SessionFailure::IoError, true));
+  CHECK(!should_restart_session_on_same_link(SessionFailure::SystemSleep, false));
+}
+
+void test_peer_reconnect_wire_value_and_reconfiguration_priority() {
+  CHECK_EQ(static_cast<std::uint8_t>(SessionFailure::PeerReconnect), 20U);
+
+  const StreamProfile replacement{
+      VideoEncoder::H264, PixelFormat::Nv12, DisplayResolution{1920, 1200, 60}};
+
+  // Host in Reconfiguring must fail with PeerReconnect instead of rolling back.
+  {
+    SessionPair pair(default_host_config(), default_device_config());
+    drive_to_streaming_with_first_idr(pair);
+    drive_to_reconfiguration_pending_idr(pair, replacement, 2, 0x60000101);
+    CHECK_EQ(static_cast<int>(pair.host.state()),
+             static_cast<int>(SessionState::Reconfiguring));
+
+    pair.device.request_reconnect();
+    pair.host.pump();
+    CHECK_EQ(static_cast<int>(pair.host.state()),
+             static_cast<int>(SessionState::Failed));
+    CHECK(pair.host.failure().has_value());
+    CHECK_EQ(static_cast<int>(*pair.host.failure()),
+             static_cast<int>(SessionFailure::PeerReconnect));
+  }
+
+  // Device in Reconfiguring must fail with PeerReconnect instead of rolling back.
+  {
+    SessionPair pair(default_host_config(), default_device_config());
+    drive_to_streaming_with_first_idr(pair);
+    CHECK_EQ(pair.host.reconfigure(replacement, 2, 0x60000102),
+             SessionCommandStatus::Ok);
+    pair.host.pump();
+    pair.device.pump();
+    CHECK_EQ(static_cast<int>(pair.device.state()),
+             static_cast<int>(SessionState::Reconfiguring));
+
+    ControlMessage peer_reconnect;
+    peer_reconnect.opcode = ControlOpcode::ProtocolError;
+    peer_reconnect.body = {static_cast<std::uint8_t>(SessionFailure::PeerReconnect)};
+    append_control(pair.host_to_device, 0x88888888, 0, 900, peer_reconnect);
+    pair.device.pump();
+    CHECK_EQ(static_cast<int>(pair.device.state()),
+             static_cast<int>(SessionState::Failed));
+    CHECK(pair.device.failure().has_value());
+    CHECK_EQ(static_cast<int>(*pair.device.failure()),
+             static_cast<int>(SessionFailure::PeerReconnect));
+  }
+
+  // Device in AwaitingFirstIdr during reconfiguration must also honor PeerReconnect.
+  {
+    SessionPair pair(default_host_config(), default_device_config());
+    drive_to_streaming_with_first_idr(pair);
+    drive_to_reconfiguration_pending_idr(pair, replacement, 2, 0x60000103);
+    CHECK_EQ(static_cast<int>(pair.device.state()),
+             static_cast<int>(SessionState::AwaitingFirstIdr));
+
+    ControlMessage peer_reconnect;
+    peer_reconnect.opcode = ControlOpcode::ProtocolError;
+    peer_reconnect.body = {static_cast<std::uint8_t>(SessionFailure::PeerReconnect)};
+    append_control(pair.host_to_device, 0x88888888, 0, 901, peer_reconnect);
+    pair.device.pump();
+    CHECK_EQ(static_cast<int>(pair.device.state()),
+             static_cast<int>(SessionState::Failed));
+    CHECK(pair.device.failure().has_value());
+    CHECK_EQ(static_cast<int>(*pair.device.failure()),
+             static_cast<int>(SessionFailure::PeerReconnect));
+  }
+}
+
+void test_device_request_reconnect_would_block_preserves_failure_and_falls_back() {
+  SessionPair pair(default_host_config(), default_device_config());
+  drive_to_streaming_with_first_idr(pair);
+
+  pair.device_to_host.writes_until_block = 0;
+  pair.device.request_reconnect();
+  CHECK_EQ(static_cast<int>(pair.device.state()),
+           static_cast<int>(SessionState::Failed));
+  CHECK(pair.device.failure().has_value());
+  CHECK_EQ(static_cast<int>(*pair.device.failure()),
+           static_cast<int>(SessionFailure::PeerReconnect));
+
+  // Host did not receive the blocked PeerReconnect, but still recovers via HeartbeatTimeout.
+  pair.host.pump();
+  CHECK_EQ(static_cast<int>(pair.host.state()),
+           static_cast<int>(SessionState::Streaming));
+  pair.clock.advance_ns(deskmate::protocol::kPeerSilenceTimeoutNs);
+  pair.host.pump();
+  CHECK_EQ(static_cast<int>(pair.host.state()),
+           static_cast<int>(SessionState::Failed));
+  CHECK(pair.host.failure().has_value());
+  CHECK_EQ(static_cast<int>(*pair.host.failure()),
+           static_cast<int>(SessionFailure::HeartbeatTimeout));
+  CHECK(deskmate::protocol::should_restart_session_on_same_link(
+      *pair.host.failure(), true));
+}
+
+void test_device_request_reconnect_drops_stale_queued_input() {
+  SessionPair pair(default_host_config(), default_device_config());
+  drive_to_streaming_with_first_idr(pair);
+
+  pair.device_to_host.writes_until_block = 0;
+  InputEvent move;
+  move.kind = InputKind::TouchMove;
+  move.x = 0.5F;
+  move.y = 0.5F;
+  CHECK_EQ(static_cast<int>(pair.device.send_input(move)),
+           static_cast<int>(SessionCommandStatus::Ok));
+  CHECK_EQ(static_cast<int>(pair.device.send_input(move)),
+           static_cast<int>(SessionCommandStatus::Ok));
+
+  pair.device_to_host.writes_until_block = std::numeric_limits<std::size_t>::max();
+  pair.device.request_reconnect();
+  pair.host.pump();
+  CHECK_EQ(static_cast<int>(pair.host.state()),
+           static_cast<int>(SessionState::Failed));
+  CHECK(pair.host.failure().has_value());
+  CHECK_EQ(static_cast<int>(*pair.host.failure()),
+           static_cast<int>(SessionFailure::PeerReconnect));
+  CHECK(pair.host.take_input_events().empty());
+}
+
 struct TestCase {
   const char* name;
   void (*run)();
@@ -3970,6 +4126,16 @@ int main() {
        test_host_reconfigures_device_native_refresh_rate_using_peer_capabilities},
       {"custom initial idr timeout outlives stage timeout",
        test_custom_initial_idr_timeout_outlives_stage_timeout},
+      {"device request reconnect notifies host",
+       test_device_request_reconnect_notifies_host},
+      {"same link restart policy",
+       test_same_link_restart_policy},
+      {"peer reconnect wire value and reconfiguration priority",
+       test_peer_reconnect_wire_value_and_reconfiguration_priority},
+      {"device request reconnect would block preserves failure and falls back",
+       test_device_request_reconnect_would_block_preserves_failure_and_falls_back},
+      {"device request reconnect drops stale queued input",
+       test_device_request_reconnect_drops_stale_queued_input},
   };
   for (const auto& test : tests) {
     const int before = failures;

@@ -110,6 +110,14 @@ Java_dev_deskmate_client_NativeBridge_start(JNIEnv* env, jobject, jlong handle,
   return ok ? JNI_TRUE : JNI_FALSE;
 }
 
+JNIEXPORT jboolean JNICALL
+Java_dev_deskmate_client_NativeBridge_reconnectSession(JNIEnv*, jobject,
+                                                       jlong handle) {
+  auto* engine = from_handle(handle);
+  return (engine != nullptr && engine->reconnect_session()) ? JNI_TRUE
+                                                            : JNI_FALSE;
+}
+
 JNIEXPORT void JNICALL
 Java_dev_deskmate_client_NativeBridge_requestStop(JNIEnv*, jobject,
                                                   jlong handle) {

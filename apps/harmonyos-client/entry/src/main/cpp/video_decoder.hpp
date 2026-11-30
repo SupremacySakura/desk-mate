@@ -75,9 +75,17 @@ public:
     {
         return open_.load(std::memory_order_acquire) && surface_set_;
     }
+    [[nodiscard]] void *attached_window() const
+    {
+        return attached_window_.load(std::memory_order_acquire);
+    }
     [[nodiscard]] bool consume_keyframe_request()
     {
         return needs_keyframe_request_.exchange(false, std::memory_order_acq_rel);
+    }
+    [[nodiscard]] bool consume_recovery_request()
+    {
+        return needs_recovery_.exchange(false, std::memory_order_acq_rel);
     }
 
 private:
@@ -114,13 +122,18 @@ private:
     void DrainEventsAndPump();
     void PumpFrames();
     void NoteResult(const char *operation, OH_AVErrCode result);
+    void MarkRecoveryNeeded(const char *reason);
     void Enqueue(Event event);
     void Wake();
     void SetError(std::string message);
 
+    int wake_fd_ = -1;
     OH_AVCodec *codec_ = nullptr;
     std::atomic<bool> open_{false};
     std::atomic<bool> needs_keyframe_request_{false};
+    std::atomic<bool> needs_recovery_{false};
+    std::atomic<void *> attached_window_{nullptr};
+    std::uint32_t consecutive_errors_ = 0;
     DecoderConfig config_{};
     void *native_window_ = nullptr;
     bool surface_set_ = false;

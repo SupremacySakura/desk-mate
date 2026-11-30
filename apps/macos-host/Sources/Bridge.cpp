@@ -910,6 +910,8 @@ struct DeviceLink : public std::enable_shared_from_this<DeviceLink> {
 
   libusb_device_handle *handle = nullptr;
   int interface_number = -1;
+  std::uint8_t endpoint_in = 0;
+  std::uint8_t endpoint_out = 0;
   bool interface_claimed = false;
 
   std::unique_ptr<HostBoundaryImpl> boundary;
@@ -1445,6 +1447,29 @@ bool trigger_aoa_switch(DMBridge *bridge, libusb_device *candidate_device,
   return true;
 }
 
+void recreate_link_io(const std::shared_ptr<DeviceLink> &link) {
+  {
+    std::lock_guard lock(link->session_mutex);
+    link->session.reset();
+  }
+  link->io.reset();
+  std::weak_ptr<DeviceLink> weak_link = link;
+  link->io = std::make_unique<UsbByteIo>(
+      link->handle, link->endpoint_in, link->endpoint_out,
+      &link->rx_bytes, &link->tx_bytes, &link->bulk_errors,
+      &link->perf_write_timeouts, &link->perf_write_timeout_bytes,
+      [weak_link] {
+        if (auto locked = weak_link.lock()) {
+          {
+            std::lock_guard lock(locked->video_mutex);
+            locked->rx_wakeup = true;
+          }
+          locked->wake_cv.notify_one();
+        }
+      },
+      link->bridge->context);
+}
+
 void start_session(const std::shared_ptr<DeviceLink> &link) {
   DMBridge *bridge = link->bridge;
   deskmate::protocol::HostSessionConfig session_config;
@@ -1509,6 +1534,10 @@ void start_session(const std::shared_ptr<DeviceLink> &link) {
   auto session = std::make_unique<deskmate::protocol::HostSession>(
       *link->io, *link->clock, session_config, link->boundary.get());
   session->start();
+  {
+    std::lock_guard video_lock(link->video_mutex);
+    link->video_queue.clear();
+  }
   std::lock_guard lock(link->session_mutex);
   link->negotiated_width.store(0);
   link->negotiated_height.store(0);
@@ -1590,6 +1619,7 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
   link->log("usb link up; waiting for the tablet to allow the USB accessory and send ClientHello");
 
   while (!link->stop_requested.load() && !bridge->stop_requested.load()) {
+    std::optional<deskmate::protocol::SessionFailure> failure_code;
     std::string failure;
     bool stopped = false;
     bool disconnected_by_policy = false;
@@ -1747,8 +1777,9 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
             link->keyframe_request_id.store(0);
           }
           if (terminal && link->session->failure().has_value()) {
-            failure = std::string(deskmate::protocol::session_failure_name(
-                *link->session->failure()));
+            failure_code = link->session->failure();
+            failure = std::string(
+                deskmate::protocol::session_failure_name(*failure_code));
           }
           dispatch_capture_intent = link->pending_capture_intent;
           dispatch_input_intent = link->pending_input_intent;
@@ -1871,10 +1902,15 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
     }
 
     const bool device_answered = link->rx_bytes.load() > link_rx_start;
+    const bool same_link_restart =
+        link->handle != nullptr && failure_code.has_value() &&
+        deskmate::protocol::should_restart_session_on_same_link(
+            *failure_code, device_answered);
     const bool handshake_retry =
-        (failure == "hello_timeout" || failure == "ready_timeout") &&
-        link->handle != nullptr && !device_answered;
-    if (handshake_retry) {
+        same_link_restart && !device_answered &&
+        *failure_code != deskmate::protocol::SessionFailure::PeerReconnect;
+
+    if (same_link_restart) {
       std::uint8_t bus = 0;
       std::uint8_t address = 0;
       {
@@ -1885,17 +1921,27 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
       if (!is_accessory_present_at(bridge->context, bus, address)) {
         link->clear_error();
         link->log("[link " + std::to_string(link->link_id) +
-                  "] accessory detached during handshake");
+                  "] accessory detached during session restart");
         break;
       }
-      ++handshake_failures;
+      if (handshake_retry) {
+        ++handshake_failures;
+      } else {
+        handshake_failures = 0;
+      }
       link->reconnects.fetch_add(1);
-      link->set_error(failure +
-                      " (retrying the session, device has not answered)");
+      if (handshake_retry) {
+        link->set_error(failure + " (retrying the session, device has not answered)");
+      } else {
+        link->clear_error();
+      }
       link->log("[link " + std::to_string(link->link_id) +
-                "] handshake timed out; retrying the session on the same link");
+                "] session ended (" + failure +
+                "); restarting handshake on the same USB link");
+      link_rx_start = link->rx_bytes.load();
+      recreate_link_io(link);
       start_session(link);
-      wait_stop_or_link(link, std::chrono::milliseconds(300));
+      wait_stop_or_link(link, std::chrono::milliseconds(200));
       continue;
     }
 
@@ -2014,6 +2060,8 @@ void attach_accessory_link(DMBridge *bridge, libusb_device *device,
   }
   link->handle = handle;
   link->interface_number = endpoints.interface_number;
+  link->endpoint_in = endpoints.endpoint_in;
+  link->endpoint_out = endpoints.endpoint_out;
   link->interface_claimed = true;
   link->boundary = std::make_unique<HostBoundaryImpl>(link.get());
 
@@ -2026,21 +2074,7 @@ void attach_accessory_link(DMBridge *bridge, libusb_device *device,
     link->cached_state = "starting";
   }
 
-  std::weak_ptr<DeviceLink> weak_link = link;
-  link->io = std::make_unique<UsbByteIo>(
-      link->handle, endpoints.endpoint_in, endpoints.endpoint_out,
-      &link->rx_bytes, &link->tx_bytes, &link->bulk_errors,
-      &link->perf_write_timeouts, &link->perf_write_timeout_bytes,
-      [weak_link] {
-        if (auto locked = weak_link.lock()) {
-          {
-            std::lock_guard lock(locked->video_mutex);
-            locked->rx_wakeup = true;
-          }
-          locked->wake_cv.notify_one();
-        }
-      },
-      bridge->context);
+  recreate_link_io(link);
 
   {
     std::ostringstream line;

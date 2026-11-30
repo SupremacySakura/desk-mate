@@ -48,6 +48,7 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
     private var encoder: VideoEncoderCore?
     private var stream: SCStream?
     private var started = false
+    private var stopping = false
     private var outputRegistered = false
     private var framesReceived = 0
     private var framesSkippedStatus = 0
@@ -68,7 +69,7 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
 
     private let keyframeRequestIDProvider: (() -> UInt32)?
     private let onFrame: (EncodedFrame) -> Void
-    private let onFailure: (String) -> Void
+    private let onFailure: (_ message: String, _ recoverable: Bool) -> Void
 
     init(
         displayID: UInt32,
@@ -78,7 +79,7 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
         codec: String,
         keyframeRequestIDProvider: (() -> UInt32)? = nil,
         onFrame: @escaping (EncodedFrame) -> Void,
-        onFailure: @escaping (String) -> Void
+        onFailure: @escaping (_ message: String, _ recoverable: Bool) -> Void
     ) {
         self.displayID = displayID
         self.width = width
@@ -217,6 +218,7 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
     func stop() async {
         let (wasStarted, wasRegistered) = locked { () -> (Bool, Bool) in
             let snapshot = (started, outputRegistered)
+            stopping = true
             started = false
             outputRegistered = false
             return snapshot
@@ -227,14 +229,16 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
                 do {
                     try await stream.stopCapture()
                 } catch {
-                    recordFailure("stopCapture failed: \(error.localizedDescription)")
+                    NSLog("DeskMate: stopCapture ignored error during teardown: %@",
+                          error.localizedDescription)
                 }
             }
             if wasRegistered {
                 do {
                     try stream.removeStreamOutput(self, type: .screen)
                 } catch {
-                    recordFailure("removeStreamOutput failed: \(error.localizedDescription)")
+                    NSLog("DeskMate: removeStreamOutput ignored error during teardown: %@",
+                          error.localizedDescription)
                 }
             }
         }
@@ -254,16 +258,22 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
         of outputType: SCStreamOutputType
     ) {
         guard outputType == .screen else { return }
+        if locked({ stopping }) { return }
         guard CMSampleBufferIsValid(sampleBuffer) else {
-            recordFailure("ScreenCaptureKit delivered an invalid sample buffer")
+            recordFailure("ScreenCaptureKit delivered an invalid sample buffer", recoverable: true)
             return
         }
-        if let status = frameStatus(sampleBuffer), status != .complete && status != .started {
+        let status = frameStatus(sampleBuffer)
+        if let status, status != .complete && status != .started {
             locked { framesSkippedStatus += 1 }
             return
         }
         guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else {
-            recordFailure("screen sample has no image buffer")
+            if status == .started {
+                locked { framesSkippedStatus += 1 }
+                return
+            }
+            recordFailure("screen sample has no image buffer", recoverable: true)
             return
         }
 
@@ -325,7 +335,7 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
-        recordFailure("ScreenCaptureKit stopped stream: \(error.localizedDescription)")
+        recordFailure("ScreenCaptureKit stopped stream: \(error.localizedDescription)", recoverable: true)
     }
 
     private func frameStatus(_ sampleBuffer: CMSampleBuffer) -> SCFrameStatus? {
@@ -339,8 +349,11 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
         return SCFrameStatus(rawValue: rawValue.intValue)
     }
 
-    private func recordFailure(_ message: String) {
+    private func recordFailure(_ message: String, recoverable: Bool = false) {
         let isFirst = locked { () -> Bool in
+            if stopping {
+                return false
+            }
             if runtimeFailure == nil {
                 runtimeFailure = message
                 return true
@@ -348,7 +361,7 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
             return false
         }
         if isFirst {
-            onFailure(message)
+            onFailure(message, recoverable)
         }
     }
 

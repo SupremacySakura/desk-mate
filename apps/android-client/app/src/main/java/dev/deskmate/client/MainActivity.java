@@ -153,6 +153,16 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private long lastRendered;
     private long lastRxBytes;
     private long lastSampleAt;
+    private boolean activityResumed = true;
+    private long displayStallSince;
+    private long displayStallLastRendered;
+    private long displayReconnectBaselineRendered;
+    private boolean displayReconnectSawTransition;
+    private boolean displayAutoReconnectAttempted;
+    private long displayAutoReconnectAt;
+    private static final long DISPLAY_STALL_TIMEOUT_MS = 4000L;
+    private static final long DISPLAY_DISCONNECTED_TIMEOUT_MS = 2000L;
+    private static final long DISPLAY_RECONNECT_FALLBACK_MS = 5000L;
 
     private String lastStructureKey = "";
     private WiredLinkSchematicView schematicView;
@@ -281,6 +291,20 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         renderAll();
         accessoryLink.start();
         handler.post(refreshTick);
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        activityResumed = true;
+        displayStallSince = 0L;
+    }
+
+    @Override
+    protected void onPause() {
+        activityResumed = false;
+        displayStallSince = 0L;
+        super.onPause();
     }
 
     @Override
@@ -445,6 +469,41 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
     }
 
+    private void resetDisplayStallWatchdog() {
+        displayStallSince = 0L;
+        displayStallLastRendered = 0L;
+        displayReconnectBaselineRendered = 0L;
+        displayReconnectSawTransition = false;
+        displayAutoReconnectAttempted = false;
+        displayAutoReconnectAt = 0L;
+    }
+
+    private void triggerReconnect() {
+        codecChangedWhileConnected = false;
+        refreshChangedWhileConnected = false;
+        if (link.state == AccessoryLink.State.CONNECTED && started && nativeHandle != 0L) {
+            if (NativeBridge.reconnectSession(nativeHandle)) {
+                frameReady = false;
+                fps = 0;
+                bitrateMbps = 0.0;
+                lastRendered = 0L;
+                lastRxBytes = 0L;
+                lastSampleAt = 0L;
+                applyWindowPreferredRefreshRate(0.0f);
+                syncTouchCapture();
+                renderAll();
+                return;
+            }
+        }
+        if (accessoryLink != null) {
+            if (link.state == AccessoryLink.State.CONNECTED) {
+                accessoryLink.reconnect();
+            } else {
+                accessoryLink.retry();
+            }
+        }
+    }
+
     private void resetSessionUiState() {
         frameReady = false;
         enteredThisLink = false;
@@ -458,6 +517,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         lastRendered = 0L;
         lastRxBytes = 0L;
         lastSampleAt = 0L;
+        resetDisplayStallWatchdog();
         engine = null;
         rawEngineJson = "{}";
         applyWindowPreferredRefreshRate(0.0f);
@@ -493,7 +553,61 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 frameReady = false;
                 applyWindowPreferredRefreshRate(0.0f);
             }
+            if (page == Page.DISPLAY) {
+                final long nowMs = System.currentTimeMillis();
+                final boolean sessionStreaming = "streaming".equals(engine.session);
+                final boolean sessionPaused = "paused".equals(engine.session);
+                final boolean surfaceAttached = "attached".equals(engine.surface);
+                final long renderedNow = engine.decoderRendered;
+                if (!activityResumed || !surfaceAttached || sessionPaused) {
+                    displayStallSince = 0L;
+                } else if (displayAutoReconnectAttempted) {
+                    if (!sessionStreaming || renderedNow < displayReconnectBaselineRendered) {
+                        displayReconnectSawTransition = true;
+                    }
+                    final boolean recovered = sessionStreaming && renderedNow > 0L &&
+                        (displayReconnectSawTransition ||
+                         renderedNow > displayReconnectBaselineRendered) &&
+                        (fps > 0 || renderedNow != displayStallLastRendered);
+                    if (recovered) {
+                        displayStallLastRendered = renderedNow;
+                        displayStallSince = 0L;
+                        displayAutoReconnectAttempted = false;
+                        displayAutoReconnectAt = 0L;
+                        displayReconnectSawTransition = false;
+                    } else if (nowMs - displayAutoReconnectAt >= DISPLAY_RECONNECT_FALLBACK_MS) {
+                        resetDisplayStallWatchdog();
+                        frameReady = false;
+                        applyWindowPreferredRefreshRate(0.0f);
+                        navigate(Page.HOME);
+                        return;
+                    }
+                } else if (sessionStreaming && (fps > 0 || renderedNow > displayStallLastRendered)) {
+                    displayStallLastRendered = renderedNow;
+                    displayStallSince = 0L;
+                } else {
+                    if (displayStallSince == 0L) {
+                        displayStallSince = nowMs;
+                        displayStallLastRendered = renderedNow;
+                    }
+                    final long stallLimit = sessionStreaming
+                        ? DISPLAY_STALL_TIMEOUT_MS
+                        : DISPLAY_DISCONNECTED_TIMEOUT_MS;
+                    if (nowMs - displayStallSince >= stallLimit) {
+                        displayAutoReconnectAttempted = true;
+                        displayAutoReconnectAt = nowMs;
+                        displayReconnectBaselineRendered = renderedNow;
+                        displayReconnectSawTransition = false;
+                        triggerReconnect();
+                        return;
+                    }
+                }
+            }
             syncTouchCapture();
+        } else if (page == Page.DISPLAY) {
+            resetDisplayStallWatchdog();
+            navigate(Page.HOME);
+            return;
         }
         renderAll();
     }
@@ -574,6 +688,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private void navigate(Page target) {
         final boolean leavingDisplay = (page == Page.DISPLAY && target != Page.DISPLAY);
         controlsExpanded = false;
+        resetDisplayStallWatchdog();
         page = target;
         syncTouchCapture();
         DeviceLayout.applyWindowPresentation(this, isPhone, page == Page.DISPLAY);
@@ -1327,10 +1442,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             reconnBtn.setPadding(dp(14f), 0, dp(14f), 0);
             reconnBtn.setBackground(StudioDrawables.pill(
                 this, palette.accent, Color.TRANSPARENT, 0f));
-            reconnBtn.setOnClickListener(v -> {
-                codecChangedWhileConnected = false;
-                accessoryLink.reconnect();
-            });
+            reconnBtn.setOnClickListener(v -> triggerReconnect());
             banner.addView(reconnBtn, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, dp(32f)));
 
@@ -1414,10 +1526,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             reconnBtn.setPadding(dp(14f), 0, dp(14f), 0);
             reconnBtn.setBackground(StudioDrawables.pill(
                 this, palette.accent, Color.TRANSPARENT, 0f));
-            reconnBtn.setOnClickListener(v -> {
-                refreshChangedWhileConnected = false;
-                accessoryLink.reconnect();
-            });
+            reconnBtn.setOnClickListener(v -> triggerReconnect());
             banner.addView(reconnBtn, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, dp(32f)));
 
@@ -1560,13 +1669,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             this, palette.accentSoft, palette.accentBorder, 11f, 0.8f));
         btn.setLayoutParams(new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, heightPx));
-        btn.setOnClickListener(v -> {
-            if (link.state == AccessoryLink.State.CONNECTED) {
-                accessoryLink.reconnect();
-            } else {
-                accessoryLink.retry();
-            }
-        });
+        btn.setOnClickListener(v -> triggerReconnect());
         return btn;
     }
 

@@ -60,6 +60,8 @@ class SessionLink final : public LinkSession {
   [[nodiscard]] bool video_congested() const override;
   [[nodiscard]] std::size_t pending_video_bytes() const override;
   [[nodiscard]] bool is_terminal() const override;
+  [[nodiscard]] std::optional<deskmate::protocol::SessionFailure> failure()
+      const override;
   [[nodiscard]] std::string failure_reason() const override;
   [[nodiscard]] std::string transport_last_error() const override;
   [[nodiscard]] std::uint64_t reconnect_count() const override {

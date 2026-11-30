@@ -22,6 +22,8 @@ export class AccessoryLink {
   private busy: boolean = false;
   private disposed: boolean = false;
   private retryRequired: boolean = false;
+  private pendingReconnect: boolean = false;
+  private reconnectTimer: number = -1;
   private state: LinkState = 'searching';
   private message: string = 'waiting for USB accessory';
   private onUpdate: (snapshot: LinkSnapshot) => void;
@@ -43,6 +45,11 @@ export class AccessoryLink {
 
   stop(): void {
     this.disposed = true;
+    this.pendingReconnect = false;
+    if (this.reconnectTimer >= 0) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = -1;
+    }
     if (this.pollTimer >= 0) {
       clearInterval(this.pollTimer);
       this.pollTimer = -1;
@@ -56,10 +63,27 @@ export class AccessoryLink {
   }
 
   reconnect(): void {
+    if (this.disposed) {
+      return;
+    }
+    if (this.reconnectTimer >= 0) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = -1;
+    }
+    if (this.busy) {
+      this.pendingReconnect = true;
+      return;
+    }
+    this.pendingReconnect = false;
     this.closeAccessory();
     this.retryRequired = false;
     this.publish('searching', 'reconnecting USB session');
-    this.tick();
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = -1;
+      if (!this.disposed) {
+        this.tick();
+      }
+    }, 350);
   }
 
   private fail(message: string): void {
@@ -137,6 +161,10 @@ export class AccessoryLink {
     this.busy = true;
     this.authorizeAndOpen().finally(() => {
       this.busy = false;
+      if (this.pendingReconnect && !this.disposed) {
+        this.pendingReconnect = false;
+        this.reconnect();
+      }
     });
   }
 

@@ -240,6 +240,14 @@ bool SessionLink::is_terminal() const {
   return session_ == nullptr || session_->is_terminal();
 }
 
+std::optional<deskmate::protocol::SessionFailure> SessionLink::failure() const {
+  std::lock_guard lock(session_mutex_);
+  if (session_ == nullptr) {
+    return std::nullopt;
+  }
+  return session_->failure();
+}
+
 std::string SessionLink::failure_reason() const {
   std::lock_guard lock(session_mutex_);
   if (session_ == nullptr || !session_->failure().has_value()) {
@@ -293,7 +301,7 @@ void SessionLink::restart_session() {
   }
   scheduler_congested_.store(false, std::memory_order_release);
   pending_video_bytes_.store(0, std::memory_order_release);
-  if (transport_ == nullptr || !transport_->alive()) {
+  if (transport_ == nullptr || !transport_->rearm_after_cancel()) {
     return;
   }
   reconnects_.fetch_add(1, std::memory_order_relaxed);

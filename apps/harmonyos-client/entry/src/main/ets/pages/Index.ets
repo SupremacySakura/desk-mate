@@ -431,10 +431,18 @@ struct Index {
         this.activeResolution = '';
         this.droppedFrames = 0;
         this.codecChangedWhileConnected = false;
+        this.refreshChangedWhileConnected = false;
         this.safeAreaChangedWhileConnected = false;
         this.lastRendered = 0;
         this.lastRxBytes = 0;
         this.lastSampleAt = 0;
+        this.lastRenderProgressAt = 0;
+        this.lastRenderedObserved = 0;
+        this.reconnectBaselineRendered = 0;
+        this.reconnectSawTransition = false;
+        this.nonStreamingSince = 0;
+        this.displayReconnectPending = false;
+        this.displayReconnectDeadline = 0;
         this.engine = '{}';
         this.syncTouchCapture();
         if (this.page === 'display') {
@@ -447,6 +455,14 @@ struct Index {
   private lastRendered: number = 0;
   private lastRxBytes: number = 0;
   private lastSampleAt: number = 0;
+  private lastRenderProgressAt: number = 0;
+  private lastRenderedObserved: number = 0;
+  private reconnectBaselineRendered: number = 0;
+  private reconnectSawTransition: boolean = false;
+  private nonStreamingSince: number = 0;
+  private autoReconnectAttempts: number = 0;
+  private displayReconnectPending: boolean = false;
+  private displayReconnectDeadline: number = 0;
   private enteredThisLink: boolean = false;
   private touchCaptureActive: boolean = false;
 
@@ -669,6 +685,28 @@ struct Index {
     }
   }
 
+  private triggerReconnect(forceHard: boolean = false): void {
+    this.codecChangedWhileConnected = false;
+    this.refreshChangedWhileConnected = false;
+    this.safeAreaChangedWhileConnected = false;
+    this.frameReady = false;
+    this.fps = 0;
+    this.bitrateMbps = 0;
+    this.lastRendered = 0;
+    this.lastRxBytes = 0;
+    this.lastSampleAt = 0;
+    this.lastRenderedObserved = 0;
+    this.lastRenderProgressAt = Date.now();
+    this.nonStreamingSince = 0;
+
+    if (!forceHard && this.link.state === 'connected' && native.isRunning()) {
+      if (native.reconnectSession()) {
+        return;
+      }
+    }
+    this.accessoryLink.reconnect();
+  }
+
   private startAccessoryServices(): void {
     this.accessoryLink.start();
     if (this.refreshTimer >= 0) {
@@ -680,18 +718,106 @@ struct Index {
         this.engine = json;
       }
       const parsed: EngineSnapshot | undefined = this.parseEngine();
-      if (this.link.state !== 'connected' || parsed === undefined) {
+      if (this.link.state !== 'connected') {
+        if (this.page === 'display') {
+          this.frameReady = false;
+          this.enteredThisLink = false;
+          this.displayReconnectPending = false;
+          this.displayReconnectDeadline = 0;
+          this.reconnectSawTransition = false;
+          this.syncTouchCapture();
+          this.navigate('home');
+        }
+        return;
+      }
+      if (parsed === undefined) {
         return;
       }
       this.updateTelemetry(parsed);
-      if (parsed.session === 'streaming' && parsed.surface === 'attached' && parsed.decoderRendered > 0) {
+      const now: number = Date.now();
+      const renderedNow: number = parsed.decoderRendered || 0;
+      const inForegroundWithSurface: boolean =
+        parsed.lifecycle !== 'background' && parsed.surface === 'attached';
+      if (renderedNow > 0 && renderedNow !== this.lastRenderedObserved) {
+        this.lastRenderedObserved = renderedNow;
+        this.lastRenderProgressAt = now;
+      } else if (this.lastRenderProgressAt === 0 || !inForegroundWithSurface) {
+        this.lastRenderProgressAt = now;
+      }
+
+      if (parsed.session === 'streaming' && inForegroundWithSurface && renderedNow > 0) {
+        const renderActive: boolean = (now - this.lastRenderProgressAt) < 2000;
         this.frameReady = true;
+        if (!this.displayReconnectPending && renderActive) {
+          this.nonStreamingSince = 0;
+          this.autoReconnectAttempts = 0;
+        }
         if (!this.enteredThisLink) {
           this.enteredThisLink = true;
           this.navigate('display');
         }
       } else if (parsed.session !== 'streaming' && parsed.session !== 'paused') {
         this.frameReady = false;
+      }
+
+      if (this.page === 'display') {
+        if (!inForegroundWithSurface) {
+          this.nonStreamingSince = 0;
+          this.lastRenderProgressAt = now;
+        } else if (this.displayReconnectPending) {
+          if (parsed.session !== 'streaming' || renderedNow < this.reconnectBaselineRendered) {
+            this.reconnectSawTransition = true;
+          }
+          const recovered: boolean =
+            parsed.session === 'streaming' && renderedNow > 0 &&
+            (this.reconnectSawTransition || renderedNow > this.reconnectBaselineRendered) &&
+            (now - this.lastRenderProgressAt) < 2000;
+          if (recovered) {
+            this.displayReconnectPending = false;
+            this.displayReconnectDeadline = 0;
+            this.reconnectSawTransition = false;
+            this.autoReconnectAttempts = 0;
+          } else if (now >= this.displayReconnectDeadline) {
+            this.displayReconnectPending = false;
+            this.displayReconnectDeadline = 0;
+            this.reconnectSawTransition = false;
+            this.frameReady = false;
+            this.enteredThisLink = false;
+            this.syncTouchCapture();
+            this.navigate('home');
+          }
+        } else {
+          const leftStreaming: boolean =
+            parsed.session !== 'streaming' && parsed.session !== 'paused';
+          if (leftStreaming) {
+            if (this.nonStreamingSince === 0) {
+              this.nonStreamingSince = now;
+            }
+          } else {
+            this.nonStreamingSince = 0;
+          }
+          const renderDead: boolean =
+            parsed.session === 'streaming' && this.fps === 0 &&
+            (now - this.lastRenderProgressAt) >= 4000;
+          const sessionDead: boolean =
+            this.nonStreamingSince > 0 && (now - this.nonStreamingSince) >= 2000;
+
+          if (renderDead || sessionDead) {
+            if (this.autoReconnectAttempts < 1) {
+              this.autoReconnectAttempts += 1;
+              this.displayReconnectPending = true;
+              this.displayReconnectDeadline = now + 5000;
+              this.reconnectBaselineRendered = renderedNow;
+              this.reconnectSawTransition = false;
+              this.triggerReconnect(false);
+            } else {
+              this.frameReady = false;
+              this.enteredThisLink = false;
+              this.syncTouchCapture();
+              this.navigate('home');
+            }
+          }
+        }
       }
       this.syncTouchCapture();
     }, 250);
@@ -1359,8 +1485,7 @@ struct Index {
             .backgroundColor($r('app.color.dm_accent'))
             .borderRadius(999)
             .onClick(() => {
-              this.safeAreaChangedWhileConnected = false;
-              this.accessoryLink.reconnect();
+              this.triggerReconnect(false);
             })
         }
         .width('100%')
@@ -1420,8 +1545,7 @@ struct Index {
             .backgroundColor($r('app.color.dm_accent'))
             .borderRadius(999)
             .onClick(() => {
-              this.codecChangedWhileConnected = false;
-              this.accessoryLink.reconnect();
+              this.triggerReconnect(false);
             })
         }
       }
@@ -1473,8 +1597,7 @@ struct Index {
             .backgroundColor($r('app.color.dm_accent'))
             .borderRadius(999)
             .onClick(() => {
-              this.refreshChangedWhileConnected = false;
-              this.accessoryLink.reconnect();
+              this.triggerReconnect(false);
             })
         }
         .width('100%')
@@ -1644,7 +1767,7 @@ struct Index {
       .borderRadius(11)
       .onClick(() => {
         if (this.link.state === 'connected') {
-          this.accessoryLink.reconnect();
+          this.triggerReconnect(false);
         } else {
           this.accessoryLink.retry();
         }

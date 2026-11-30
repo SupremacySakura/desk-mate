@@ -622,17 +622,42 @@ LibusbBulkTransport::~LibusbBulkTransport() {
   if (events_.joinable()) {
     events_.join();
   }
-  free_transfers();
+  if (active_transfers_.load(std::memory_order_acquire) > 0 &&
+      context_ != nullptr) {
+    cancel_all_transfers();
+    const auto hard_deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (active_transfers_.load(std::memory_order_acquire) > 0 &&
+           std::chrono::steady_clock::now() < hard_deadline) {
+      timeval tv{};
+      tv.tv_sec = 0;
+      tv.tv_usec = 50'000;
+      const int rc =
+          libusb_handle_events_timeout_completed(context_, &tv, nullptr);
+      if (rc != LIBUSB_SUCCESS && rc != LIBUSB_ERROR_INTERRUPTED &&
+          rc != LIBUSB_ERROR_TIMEOUT) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      }
+    }
+  }
+  const bool drained = active_transfers_.load(std::memory_order_acquire) <= 0;
+  if (drained) {
+    free_transfers();
+  }
   if (handle_ != nullptr) {
     if (interface_number_ >= 0) {
       libusb_release_interface(handle_, interface_number_);
       interface_number_ = -1;
     }
-    libusb_close(handle_);
+    if (drained) {
+      libusb_close(handle_);
+    }
     handle_ = nullptr;
   }
   if (owns_context_ && context_ != nullptr) {
-    libusb_exit(context_);
+    if (drained) {
+      libusb_exit(context_);
+    }
     context_ = nullptr;
     owns_context_ = false;
   }
@@ -1098,6 +1123,42 @@ bool LibusbBulkTransport::alive() const {
   return handle_ != nullptr && !stop_.load(std::memory_order_acquire) &&
          !closed_.load(std::memory_order_acquire) &&
          !failed_.load(std::memory_order_acquire);
+}
+
+bool LibusbBulkTransport::rearm_after_cancel() {
+  if (handle_ == nullptr || closed_.load(std::memory_order_acquire) ||
+      failed_.load(std::memory_order_acquire)) {
+    return false;
+  }
+  if (!stop_.load(std::memory_order_acquire)) {
+    return true;
+  }
+  if (events_.joinable()) {
+    events_.join();
+  }
+  if (closed_.load(std::memory_order_acquire) ||
+      failed_.load(std::memory_order_acquire) ||
+      active_transfers_.load(std::memory_order_acquire) != 0) {
+    return false;
+  }
+  {
+    std::lock_guard lock(mutex_);
+    rx_buffer_.clear();
+    last_error_.clear();
+  }
+  for (auto& slot : out_slots_) {
+    slot.busy.store(false, std::memory_order_release);
+  }
+  write_blocked_.store(false, std::memory_order_release);
+  out_wake_needed_.store(false, std::memory_order_release);
+  consecutive_in_errors_.store(0, std::memory_order_relaxed);
+  consecutive_write_errors_.store(0, std::memory_order_relaxed);
+  stop_.store(false, std::memory_order_release);
+  events_ = std::thread([this] { event_loop(); });
+  for (std::size_t i = 0; i < kInTransferCount; ++i) {
+    submit_in_transfer(i);
+  }
+  return alive();
 }
 
 LibusbAoaDiscovery::LibusbAoaDiscovery() {
@@ -1691,6 +1752,7 @@ void LibusbBulkTransport::set_rx_callback(std::function<void()>) {}
 void LibusbBulkTransport::set_stream_fps(int) {}
 bool LibusbBulkTransport::consume_write_blocked() noexcept { return false; }
 bool LibusbBulkTransport::alive() const { return false; }
+bool LibusbBulkTransport::rearm_after_cancel() { return false; }
 void LIBUSB_CALL LibusbBulkTransport::on_in_complete(libusb_transfer*) {}
 void LIBUSB_CALL LibusbBulkTransport::on_out_complete(libusb_transfer*) {}
 void LibusbBulkTransport::event_loop() {}
