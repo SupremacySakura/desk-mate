@@ -69,7 +69,7 @@ make test
 ./build/deskmate-scheduling-tests
 ```
 
-当前主机套件为协议 22 项、Session 83 项、调度 16 项，共 121 项；全部使用内存
+当前主机套件为协议 22 项、Session 84 项、调度 16 项，共 122 项；全部使用内存
 `ByteIo` 与 `ManualClock`，不依赖真实 sleep、USB 设备或编解码器。
 
 清理构建产物：
@@ -141,16 +141,10 @@ macOS 系统事件。`request_stop()` 只进入 `Stopping`；所有已提交回�
 `complete_stop()` 进入 `Stopped`，或使用同步便捷方法 `stop()`。`VideoState` 与
 `InputState` 分别表达锁屏、睡眠、录屏权限、辅助功能权限和显示错误的降级结果。
 
-同链路软重连由核心层统一定义：Device 侧调用 `DeviceSession::request_reconnect()`
-会丢弃未开始发送的陈旧出站包、发送 `PROTOCOL_ERROR(PeerReconnect=20)` 通知对端并
-以 `SessionFailure::PeerReconnect` 终止当前 Session；对端（无论处于 `Streaming`、
-`Reconfiguring` 还是重配等待首帧 `AwaitingFirstIdr`）收到 `PeerReconnect` 后都会
-直接以 `PeerReconnect` 终止当前 Session 而非执行配置回滚。外层传输适配层通过
-`should_restart_session_on_same_link(failure, device_answered)` 判断是否保留当前
-USB 链路原地重建新 Session（`PeerReconnect`、`HeartbeatTimeout`、
-`UnexpectedMessage` 始终允许，初始握手超时仅在尚未收到对端响应时允许）。原地重建
-新 Session 前，两端必须生成新的非零 `session_nonce` 并清空底层 `ByteIo` 的残留
-读缓冲与读许可，避免旧流半包破坏新 Session 的帧定界。
+同链路软重连与主动断开由核心层统一定义：
+
+- **同链路软重连**：Device 侧调用 `DeviceSession::request_reconnect()` 会丢弃未开始发送的陈旧出站包、发送 `PROTOCOL_ERROR(PeerReconnect=20)` 通知对端并以 `SessionFailure::PeerReconnect` 终止当前 Session；对端（无论处于 `Streaming`、`Reconfiguring` 还是重配等待首帧 `AwaitingFirstIdr`）收到 `PeerReconnect` 后都会直接以 `PeerReconnect` 终止当前 Session 而非执行配置回滚。外层传输适配层通过 `should_restart_session_on_same_link(failure, device_answered)` 判断是否保留当前 USB 链路原地重建新 Session（`PeerReconnect`、`HeartbeatTimeout`、`UnexpectedMessage` 始终允许，初始握手超时仅在尚未收到对端响应时允许）。原地重建新 Session 前，两端必须生成新的非零 `session_nonce` 并清空底层 `ByteIo` 的残留读缓冲与读许可，避免旧流半包破坏新 Session 的帧定界。
+- **主控端主动断开与单边重连**：Host 侧调用 `HostSession::request_disconnect()` 会丢弃待发视频帧、发送 `PROTOCOL_ERROR(PeerDisconnected=21)` 通知设备端并以 `SessionFailure::PeerDisconnected` 终止当前 Session，同时跳过 `cancel_pending_io()` 与调度器强制停止，确保通知帧冲刷完成且底层 USB 异步 Bulk IN 保持活跃。`should_restart_session_on_same_link(PeerDisconnected, ...)` 返回 `false`，防止两端自动重连；Host 释放虚拟屏与采集管线后可保留 USB 轻量待机监听（仅响应新 `CLIENT_HELLO` 帧），设备端收到 `PeerDisconnected` 后进入断开保持态并展示显式「重新连接」入口，用户仅在设备端点击即可单边唤醒主控端重建会话。
 
 `SessionLimits::stage_timeout_ns` 默认 2 秒。Host 等待 HELLO、READY、
 COMMITTED；Device 等待 PREPARE、COMMIT、首个新流 IDR。Host 不以本地首 IDR
@@ -292,6 +286,7 @@ body 是 1 字节 `SessionFailure` 数值，完整枚举见 `core/include/deskma
 | `15` | `IoError` | 底层读写/断开错误；需重连或重新枚举底层链路 |
 | `17` | `HeartbeatTimeout` | 3 秒无有效消息；允许同链路原地重建，并作为 `PeerReconnect` 丢失或旧端兼容兜底 |
 | `20` | `PeerReconnect` | 对端主动发起软重连（如切换编码/帧率/安全区或副屏看门狗触发）；Host/Device 在重配期间亦优先终止当前 Session，并由外层按 `should_restart_session_on_same_link()` 原地重建新 Session |
+| `21` | `PeerDisconnected` | 主控端主动断开连接；`should_restart_session_on_same_link()` 返回 `false` 不自动重建。设备端进入断开保持态并展示「重新连接」按钮，主控端保持 USB Bulk IN 轻量待机监听，收到设备端新 `CLIENT_HELLO` 时直接单边唤醒恢复 |
 
 Input body 固定为 28 字节，全部显式小端：
 
