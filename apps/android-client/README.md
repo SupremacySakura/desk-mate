@@ -56,8 +56,8 @@ app/src/main/cpp/accessory_io.cpp          fd 借用 + POLLIN 门控 + 无锁原
 app/src/main/cpp/client_engine.cpp         DeviceSession、输入队列、Surface 生命周期
 app/src/main/cpp/video_decoder.cpp         AMediaCodec 双线程低延迟解码 → Surface
 app/src/main/java/.../AccessoryLink.java   USB 权限与 handle 所有权
-app/src/main/java/.../DeviceLayout.java    平板/手机形态判断、竖屏/自动横屏与安全区
-app/src/main/java/.../MainActivity.java    Alabaster Studio 四页响应式 UI、SurfaceView 与 MotionEvent
+app/src/main/java/.../DeviceLayout.java    平板/手机形态判断、竖屏/自动横屏、挖孔/R 角安全区视口与净分辨率计算
+app/src/main/java/.../MainActivity.java    Quiet Squircle 四页响应式 UI、画面安全区设置、SurfaceView 与 MotionEvent
 ```
 
 ## 约束
@@ -69,6 +69,7 @@ app/src/main/java/.../MainActivity.java    Alabaster Studio 四页响应式 UI�
   重建时先关闭解码器再释放旧窗口，USB 会话保持不断开。
 - 触控按整个 `MotionEvent` 快照转发（`NativeBridge.touchFrame`），
   `TouchTracker` 通过快照差分生成 down/move/up，避免逐指转发把其他触点误判为抬起。
+- 画面安全区（对齐鸿蒙版）：在「系统设置 → 画面安全区」支持 **自动避让 / 对称居中 / 全屏铺满** 三档切换；自动读取 `DisplayCutout`（含瀑布屏边缘与竖屏挖孔投影）与 `RoundedCorner`（Android 12+，低版本手机默认回退 28dp），横屏 180° 翻转时通过 `DisplayListener` 自动切换左右避让边，并通过 `NativeBridge.setDisplayMetrics()` 将安全区净像素同步给握手与软重连协商。
 
 ## 已知边界
 
