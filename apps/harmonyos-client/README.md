@@ -51,11 +51,17 @@ make device-foreground HDC=$HDC BUNDLE=com.supremacy.deskmate
 
 ```text
 entry/src/main/ets/deskmate/AccessoryLink.ets   ArkTS 侧 USB 授权、handle 所有权
-entry/src/main/ets/pages/Index.ets              首页、设置、诊断与常驻的 XComponent Surface
-entry/src/main/cpp/device_engine.cpp            会话、调度、输入采集
+entry/src/main/ets/deskmate/DeviceLayout.ets    平板/手机形态判断、安全区视口与异比例等比适配计算
+entry/src/main/ets/pages/Index.ets              首页、设置（含输出分辨率/安全区/刷新率）、诊断与常驻 XComponent Surface
+entry/src/main/cpp/device_engine.cpp            会话、调度、输入采集、首选输出分辨率协商
 entry/src/main/cpp/video_decoder.cpp            OH_VideoDecoder → Surface
 entry/src/main/cpp/fd_byte_io.hpp               以 POLLIN 为许可的字节 I/O
 ```
+
+## 显示与分辨率设置
+
+- **输出分辨率**：在「系统设置 → 输出分辨率」提供 **自适应**（默认跟随屏幕/安全区净像素）、6 档常用预设（`1280×720`、`1920×1080`、`1920×1200`、`2560×1440`、`2560×1600`、`2160×1440`）与 **自定义** 宽高输入（校验范围 `640–3840 × 480–2160`、宽高比 `≤ 3.5:1`、横屏偶数对齐），通过 N-API `setPreferredResolution()` 下发给 `DeviceEngine` 并在重连后生效。
+- **画面安全区**：提供 **自动避让 / 对称居中 / 全屏铺满** 三档切换；在「全屏铺满」下仅清零安全区边距，仍按实际协商分辨率（`activeResolution`）等比居中显示以避免异比例拉伸。
 
 ## 已知限制
 

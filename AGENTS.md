@@ -65,5 +65,6 @@ bash scripts/build-windows-remote.sh --verify
 
 ## Conventions
 
+- **代码改动后及时更新文档**：每次完成功能新增、行为/设置项变更、平台边界调整或重要缺陷修复后，须在同一任务中及时同步更新相关文档——包括 [CHANGELOG.md](./CHANGELOG.md)（写入 `[Unreleased]` 或对应版本）、受影响的 [README.md](./README.md) / [README.en.md](./README.en.md) 与 `apps/<platform>/README.md`，若涉及协议或架构变更则一并更新 [docs/protocol.md](./docs/protocol.md) / [docs/architecture.md](./docs/architecture.md)，避免代码与文档长期脱节。
 - 修改 `core/` 线缆结构或控制 opcode 时，须同步检查 `core/tests/` 与 `testdata/golden/`。
 - 不要提交 `apps/harmonyos-client/build-profile.json5` 中的个人签名配置（`signingConfigs`）或构建产物（`build/`、`.hvigor/`、`dist/`）。

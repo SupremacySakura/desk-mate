@@ -77,12 +77,12 @@ bash scripts/build-windows-remote.sh --verify
 bash apps/common/tests/run_platform_tests.sh
 ```
 
-其中 `aoa-session-tests` 验证多设备隔离、每链路视频路由、12 KiB 分片与 AOA UTF-8 编码，`windows-contract-tests` 验证 `SendInput` 状态机（主键归属、拖拽、取消），`windows-host-smoke` 确保非 Windows 宿主下共享链路与状态代码也可编译。
+其中 `aoa-session-tests` 验证多设备隔离、每链路视频路由、12 KiB 分片与 AOA UTF-8 编码，`windows-contract-tests` 验证 `SendInput` 状态机（主键归属、拖拽、取消）以及虚拟屏匹配与物理屏模式修改保护，`windows-host-smoke` 确保非 Windows 宿主下共享链路与状态代码也可编译。
 
 ## 传输与媒体架构
 
 - **USB AOA 发现与传输**：非阻塞后台发现与热插拔重连，持续扫描 `18d1:2d00..2d05` 并自动将 `12d1:5000`（HDC）或复合接口切换为 AOA；视频分片固定 **12 KiB 载荷**（32 B 头 + 12 KiB < 16 KiB 读缓冲）；Bulk IN 独立读线程，退出仅 `release_interface` + `close`。
-- **虚拟扩展屏（`VirtualDisplayManager`）**：集成 Parsec VDD IOCTL（含 100ms keep-alive 与零闪烁状态保持）及 MttVDD 命名管道；自动启用非活跃扩展输出并通过 `SetDisplayConfig` 无重叠排布拓扑（支持左/右/上/下拓扑切换）。
+- **虚拟扩展屏（`VirtualDisplayManager`）**：集成 Parsec VDD IOCTL（含 100ms keep-alive 与零闪烁状态保持）及 MttVDD 命名管道；自动启用非活跃扩展输出并通过 `SetDisplayConfig` 无重叠排布拓扑（支持左/右/上/下拓扑切换）。以 `is_virtual` 作为安全边界：新建虚拟屏按设备名与 `is_virtual` 差分匹配（不依赖易变的 `HMONITOR`），禁止对物理显示器调用 `ChangeDisplaySettingsExW`，同时兼容无物理屏或用户手动将虚拟屏设为主屏的场景。
 - **画面采集与编码**：DXGI Desktop Duplication（`IDXGIOutputDuplication`）+ D3D11 VideoProcessor（BGRA → NV12 并缩放）+ GDI 静态回退（含光标绘制）；Media Foundation 硬件 HEVC / H.264 编码，统一输出 Annex-B（IDR 前附带 VPS/SPS/PPS 或 SPS/PPS），支持按设备 `REQUEST_IDR`。
 - **四模式反向触控注入**：支持 **兼容手势映射**、**仅单点触控**、**虚拟触控板** 及 **原生多点触控**（基于 Win32 `SendInput` 与 `InitializeTouchInjection`），自动按独占显示器的工作区绝对坐标精确映射。
 - **应用内自动更新（`WinHTTP` + Ed25519）**：从 GitHub Releases 拉取带签名的 `update-manifest.json`，校验 SHA-256 与 Ed25519 数字签名后原地重命名替换 `DeskMateHost.exe` 并重启（不会影响已安装的 WinUSB 与 Parsec VDD 驱动），支持自定义 GitHub 加速前缀。
