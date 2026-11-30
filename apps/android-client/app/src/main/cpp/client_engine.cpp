@@ -294,6 +294,23 @@ void ClientEngine::set_preferred_refresh_hz(int encoded_hz) {
        normalized);
 }
 
+void ClientEngine::set_preferred_resolution(int width, int height) {
+  int norm_w = 0;
+  int norm_h = 0;
+  if (width > 0 && height > 0) {
+    const int w = std::clamp(std::max(width, height), 640, 3840) & ~1;
+    const int h = std::clamp(std::min(width, height), 480, 2160) & ~1;
+    if (h > 0 && static_cast<double>(w) / static_cast<double>(h) <= 3.5) {
+      norm_w = w;
+      norm_h = h;
+    }
+  }
+  std::lock_guard lock(mutex_);
+  preferred_width_ = norm_w;
+  preferred_height_ = norm_h;
+  LOGI("preferred resolution set to %dx%d", norm_w, norm_h);
+}
+
 void ClientEngine::set_touch_enabled(bool enabled) {
   const bool was_enabled =
       touch_enabled_.exchange(enabled, std::memory_order_acq_rel);
@@ -559,6 +576,8 @@ void ClientEngine::worker_main() {
     io_->reset_for_new_session();
     std::string codec_pref;
     int preferred_hz = 0;
+    int pref_w = 0;
+    int pref_h = 0;
     int disp_w = 1920;
     int disp_h = 1200;
     int disp_hz = 60;
@@ -566,6 +585,8 @@ void ClientEngine::worker_main() {
       std::lock_guard lock(mutex_);
       codec_pref = preferred_codec_;
       preferred_hz = preferred_refresh_hz_;
+      pref_w = preferred_width_;
+      pref_h = preferred_height_;
       disp_w = width_;
       disp_h = height_;
       disp_hz = refresh_hz_;
@@ -574,9 +595,25 @@ void ClientEngine::worker_main() {
     const bool prefer_hevc = (codec_pref != "h264");
     const std::uint16_t target_hz = static_cast<std::uint16_t>(
         preferred_hz > 0 ? preferred_hz : std::clamp(disp_hz, 60, 144));
+    const bool has_custom_res = (pref_w > 0 && pref_h > 0);
+    const std::uint16_t target_w =
+        static_cast<std::uint16_t>(has_custom_res ? pref_w : disp_w);
+    const std::uint16_t target_h =
+        static_cast<std::uint16_t>(has_custom_res ? pref_h : disp_h);
     auto config = deskmate::platform::make_device_session_config(
-        random_nonzero_u32(), static_cast<std::uint16_t>(disp_w),
-        static_cast<std::uint16_t>(disp_h), target_hz, prefer_hevc);
+        random_nonzero_u32(), target_w, target_h, target_hz, prefer_hevc);
+    if (has_custom_res && (disp_w != pref_w || disp_h != pref_h) &&
+        config.capabilities.resolutions.size() <
+            deskmate::protocol::kMaxCapabilityItems) {
+      const deskmate::protocol::DisplayResolution native_fallback{
+          static_cast<std::uint16_t>(disp_w),
+          static_cast<std::uint16_t>(disp_h), target_hz};
+      if (std::find(config.capabilities.resolutions.begin(),
+                    config.capabilities.resolutions.end(),
+                    native_fallback) == config.capabilities.resolutions.end()) {
+        config.capabilities.resolutions.push_back(native_fallback);
+      }
+    }
     if (codec_pref == "hevc") {
       config.capabilities.encoders = {deskmate::protocol::VideoEncoder::Hevc};
     }
@@ -807,6 +844,13 @@ ClientEngine::Snapshot ClientEngine::snapshot() const {
                    static_cast<std::uint16_t>(preferred_refresh_hz_)) +
                " Hz")
             : "自动";
+    copy.preferred_resolution =
+        (preferred_width_ > 0 && preferred_height_ > 0)
+            ? (std::to_string(preferred_width_) + "x" +
+               std::to_string(preferred_height_))
+            : "auto";
+    copy.display_resolution =
+        std::to_string(width_) + "x" + std::to_string(height_);
     copy.display_refresh_hz = refresh_hz_;
     copy.error = last_error_;
     counters = decoder_counters_;

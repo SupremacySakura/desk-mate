@@ -382,6 +382,26 @@ void DeviceEngine::SetPreferredRefreshHz(int encoded_hz)
 }
 
 
+void DeviceEngine::SetPreferredResolution(int width, int height)
+{
+    int norm_w = 0;
+    int norm_h = 0;
+    if (width > 0 && height > 0) {
+        int w = std::clamp(std::max(width, height), 640, 3840) & ~1;
+        int h = std::clamp(std::min(width, height), 480, 2160) & ~1;
+        if (h > 0 && static_cast<double>(w) / static_cast<double>(h) <= 3.5) {
+            norm_w = w;
+            norm_h = h;
+        }
+    }
+    std::lock_guard lock(mutex_);
+    preferred_width_ = norm_w;
+    preferred_height_ = norm_h;
+    OH_LOG_INFO(LOG_APP, "preferred resolution set to %{public}dx%{public}d",
+                norm_w, norm_h);
+}
+
+
 void DeviceEngine::SetDisplayMetrics(int pixel_width, int pixel_height,
                                      int refresh_hz)
 {
@@ -417,6 +437,8 @@ CapabilitySet DeviceEngine::BuildDeviceCapabilities() const
     int height = 1840;
     int refresh_hz = 120;
     int preferred_hz = 0;
+    int pref_w = 0;
+    int pref_h = 0;
     {
         std::lock_guard lock(mutex_);
         codec = preferred_codec_;
@@ -424,6 +446,8 @@ CapabilitySet DeviceEngine::BuildDeviceCapabilities() const
         height = display_height_;
         refresh_hz = display_refresh_hz_;
         preferred_hz = preferred_refresh_hz_;
+        pref_w = preferred_width_;
+        pref_h = preferred_height_;
     }
 
     CapabilitySet capabilities;
@@ -436,19 +460,26 @@ CapabilitySet DeviceEngine::BuildDeviceCapabilities() const
     }
     capabilities.pixel_formats = {PixelFormat::Nv12};
 
+    const bool has_custom = (pref_w > 0 && pref_h > 0);
+    const auto target_w = static_cast<std::uint16_t>(has_custom ? pref_w : width);
+    const auto target_h = static_cast<std::uint16_t>(has_custom ? pref_h : height);
     const auto native_w = static_cast<std::uint16_t>(width);
     const auto native_h = static_cast<std::uint16_t>(height);
     const auto primary_hz = static_cast<std::uint16_t>(
         preferred_hz > 0 ? preferred_hz : refresh_hz);
     const double primary_fps = protocol::decode_refresh_hz(primary_hz);
-    AppendResolutionUnique(capabilities.resolutions, native_w, native_h, primary_hz);
+    AppendResolutionUnique(capabilities.resolutions, target_w, target_h, primary_hz);
     if (primary_fps > 120.5) {
-        AppendResolutionUnique(capabilities.resolutions, native_w, native_h, 120);
+        AppendResolutionUnique(capabilities.resolutions, target_w, target_h, 120);
     }
     if (primary_fps > 90.5) {
-        AppendResolutionUnique(capabilities.resolutions, native_w, native_h, 90);
+        AppendResolutionUnique(capabilities.resolutions, target_w, target_h, 90);
     }
     if (primary_fps > 60.5) {
+        AppendResolutionUnique(capabilities.resolutions, target_w, target_h, 60);
+    }
+    if (has_custom && (native_w != target_w || native_h != target_h)) {
+        AppendResolutionUnique(capabilities.resolutions, native_w, native_h, primary_hz);
         AppendResolutionUnique(capabilities.resolutions, native_w, native_h, 60);
     }
     // Standard fallback presets (total capped at kMaxCapabilityItems = 8).
@@ -1117,6 +1148,14 @@ std::string DeviceEngine::SnapshotJson() const
                     " Hz")
                  : "自动")
          << "\","
+         << "\"preferredResolution\":\""
+         << (preferred_width_ > 0 && preferred_height_ > 0
+                 ? (std::to_string(preferred_width_) + "x" +
+                    std::to_string(preferred_height_))
+                 : "auto")
+         << "\","
+         << "\"displayResolution\":\"" << display_width_ << "x"
+         << display_height_ << "\","
          << "\"displayRefreshHz\":" << display_refresh_hz_ << ","
          << "\"rxBytes\":" << rx_bytes_ << ","
          << "\"lifecycle\":\"" << lifecycle_ << "\","

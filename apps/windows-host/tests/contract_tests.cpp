@@ -891,6 +891,98 @@ void test_session_link_video_congestion_probe() {
   link.stop();
 }
 
+void test_virtual_display_selection_and_mode_change_guard() {
+  using namespace deskmate::windows;
+
+  MonitorInfo phys_primary;
+  phys_primary.handle = 0x1001;
+  phys_primary.name = "\\\\.\\DISPLAY1";
+  phys_primary.friendly_name = "Dell U2723QE";
+  phys_primary.width = 2560;
+  phys_primary.height = 1440;
+  phys_primary.refresh_hz = 60;
+  phys_primary.primary = true;
+  phys_primary.is_virtual = false;
+
+  MonitorInfo virt_secondary;
+  virt_secondary.handle = 0x2001;
+  virt_secondary.name = "\\\\.\\DISPLAY2";
+  virt_secondary.friendly_name = "Parsec Virtual Display Adapter";
+  virt_secondary.width = 2800;
+  virt_secondary.height = 1840;
+  virt_secondary.refresh_hz = 120;
+  virt_secondary.primary = false;
+  virt_secondary.is_virtual = true;
+
+  MonitorInfo virt_primary;
+  virt_primary.handle = 0x3001;
+  virt_primary.name = "\\\\.\\DISPLAY1";
+  virt_primary.friendly_name = "Parsec Virtual Display Adapter";
+  virt_primary.width = 2800;
+  virt_primary.height = 1840;
+  virt_primary.refresh_hz = 120;
+  virt_primary.primary = true;
+  virt_primary.is_virtual = true;
+
+  // 1. Even if Windows reassigns the physical primary monitor's HMONITOR
+  //    handle during topology change, create_display diffing must NEVER pick
+  //    the physical monitor as a newly created virtual display.
+  MonitorInfo phys_reassigned = phys_primary;
+  phys_reassigned.handle = 0x9999;
+  const std::unordered_set<std::string> before_with_phys{"\\\\.\\DISPLAY1"};
+  CHECK(!find_newly_created_virtual_monitor({phys_reassigned}, before_with_phys)
+             .has_value());
+
+  // 2. Normal PC: newly added virtual display is detected cleanly.
+  const auto added_normal = find_newly_created_virtual_monitor(
+      {phys_reassigned, virt_secondary}, before_with_phys);
+  CHECK(added_normal.has_value());
+  CHECK(added_normal->handle == virt_secondary.handle);
+
+  // 3. Headless PC: newly added virtual display becomes primary; still detected.
+  const std::unordered_set<std::string> before_empty{};
+  const auto added_headless =
+      find_newly_created_virtual_monitor({virt_primary}, before_empty);
+  CHECK(added_headless.has_value());
+  CHECK(added_headless->handle == virt_primary.handle);
+  CHECK(added_headless->primary);
+
+  // 4. pick_unused_virtual_monitor prefers non-primary virtual, falls back to
+  //    primary virtual (headless or user-promoted primary), and never picks
+  //    physical displays.
+  const std::vector<MonitorInfo> phys_only{phys_primary};
+  CHECK(pick_unused_virtual_monitor(phys_only, {}) == nullptr);
+  const std::vector<MonitorInfo> mixed{phys_primary, virt_primary,
+                                       virt_secondary};
+  const auto* picked_sec = pick_unused_virtual_monitor(mixed, {});
+  CHECK(picked_sec != nullptr && picked_sec->handle == virt_secondary.handle);
+  const auto* picked_prim_virt =
+      pick_unused_virtual_monitor(mixed, {virt_secondary.handle});
+  CHECK(picked_prim_virt != nullptr &&
+        picked_prim_virt->handle == virt_primary.handle);
+  const std::vector<MonitorInfo> headless_only{virt_primary};
+  const auto* picked_headless = pick_unused_virtual_monitor(headless_only, {});
+  CHECK(picked_headless != nullptr &&
+        picked_headless->handle == virt_primary.handle);
+
+  // 5. Mode/refresh changes are NEVER allowed on physical monitors, even when
+  //    the tablet switches resolution or refresh rate.
+  CHECK(!should_apply_virtual_display_mode(false, false, 2560, 1440, 1920, 1080,
+                                           60, 120, 60.0, 120.0));
+  CHECK(!should_apply_virtual_display_mode(false, false, 2560, 1440, 1920, 1200,
+                                           60, 60, 120.0, 60.0));
+  CHECK(!should_apply_virtual_display_mode(true, true, 2800, 1840, 1920, 1080,
+                                           60, 120, 0.0, 120.0));
+  CHECK(should_apply_virtual_display_mode(true, false, 2800, 1840, 2800, 1840,
+                                          60, 120, 0.0, 120.0));
+  CHECK(should_apply_virtual_display_mode(true, false, 2800, 1840, 1920, 1080,
+                                          120, 120, 120.0, 120.0));
+  CHECK(should_apply_virtual_display_mode(true, false, 2800, 1840, 2800, 1840,
+                                          120, 120, 60.0, 119.88));
+  CHECK(!should_apply_virtual_display_mode(true, false, 2800, 1840, 2800, 1840,
+                                           120, 120, 120.0, 120.0));
+}
+
 }  // namespace
 
 int main() {
@@ -915,6 +1007,7 @@ int main() {
   test_idle_keepalive_60hz_pacing();
   test_annex_b_vcl_detection_filters_parameter_sets();
   test_session_link_video_congestion_probe();
+  test_virtual_display_selection_and_mode_change_guard();
   if (failures != 0) {
     return 1;
   }

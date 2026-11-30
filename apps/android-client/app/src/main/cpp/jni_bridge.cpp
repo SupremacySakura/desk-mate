@@ -195,6 +195,16 @@ Java_dev_deskmate_client_NativeBridge_setPreferredRefreshHz(JNIEnv*, jobject,
 }
 
 JNIEXPORT void JNICALL
+Java_dev_deskmate_client_NativeBridge_setPreferredResolution(JNIEnv*, jobject,
+                                                             jlong handle,
+                                                             jint width,
+                                                             jint height) {
+  if (auto* engine = from_handle(handle); engine != nullptr) {
+    engine->set_preferred_resolution(width, height);
+  }
+}
+
+JNIEXPORT void JNICALL
 Java_dev_deskmate_client_NativeBridge_setTouchEnabled(JNIEnv*, jobject,
                                                       jlong handle,
                                                       jboolean enabled) {
@@ -323,6 +333,8 @@ Java_dev_deskmate_client_NativeBridge_snapshot(JNIEnv* env, jobject,
   append_json_u64_field(json, "preferredRefreshHz",
                         static_cast<std::uint64_t>(std::max(0, snapshot.preferred_refresh_hz)));
   append_json_str_field(json, "preferredRefreshLabel", snapshot.preferred_refresh_label);
+  append_json_str_field(json, "preferredResolution", snapshot.preferred_resolution);
+  append_json_str_field(json, "displayResolution", snapshot.display_resolution);
   append_json_u64_field(json, "displayRefreshHz",
                         static_cast<std::uint64_t>(std::max(0, snapshot.display_refresh_hz)));
   append_json_str_field(json, "surface", snapshot.surface);

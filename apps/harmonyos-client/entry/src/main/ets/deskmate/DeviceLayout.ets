@@ -196,17 +196,16 @@ export function computeDisplayViewport(
     safeBottom = vert;
   }
 
+  const hudSafeLeft: number = safeLeft;
+  const hudSafeRight: number = safeRight;
+  const hudSafeTop: number = safeTop;
+  const hudSafeBottom: number = safeBottom;
+
   if (mode === 'fullscreen') {
-    return {
-      leftVp: 0,
-      topVp: 0,
-      widthVp: safeWinW,
-      heightVp: safeWinH,
-      safeLeftVp: safeLeft,
-      safeRightVp: safeRight,
-      safeTopVp: safeTop,
-      safeBottomVp: safeBottom
-    };
+    safeLeft = 0;
+    safeRight = 0;
+    safeTop = 0;
+    safeBottom = 0;
   }
 
   // Clamp total insets so we never invert or collapse the viewport on tiny split windows.
@@ -259,10 +258,10 @@ export function computeDisplayViewport(
     topVp,
     widthVp: Math.max(1, viewW),
     heightVp: Math.max(1, viewH),
-    safeLeftVp: safeLeft,
-    safeRightVp: safeRight,
-    safeTopVp: safeTop,
-    safeBottomVp: safeBottom
+    safeLeftVp: hudSafeLeft,
+    safeRightVp: hudSafeRight,
+    safeTopVp: hudSafeTop,
+    safeBottomVp: hudSafeBottom
   };
 }
 

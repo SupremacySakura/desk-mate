@@ -51,6 +51,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private static final String KEY_SHOW_FPS = "deskMateShowFps";
     private static final String KEY_CODEC = "deskMateCodec";
     private static final String KEY_REFRESH_HZ = "deskMateRefreshHz";
+    private static final String KEY_RESOLUTION = "deskMateResolution";
+    private static final String KEY_CUSTOM_WIDTH = "deskMateCustomWidth";
+    private static final String KEY_CUSTOM_HEIGHT = "deskMateCustomHeight";
     private static final String KEY_SAFE_AREA_MODE = "deskMateSafeAreaMode";
 
     private static final String[] SAFE_AREA_VALUES = {
@@ -64,6 +67,25 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private static final String[] CODEC_VALUES = { "auto", "hevc", "h264" };
     private static final String[] CODEC_TITLES = { "自动", "HEVC", "H.264" };
     private static final String[] CODEC_SUBTITLES = { "优先 HEVC", "H.265", "AVC" };
+
+    private static final String[] RESOLUTION_VALUES = {
+        "auto", "1280x720", "1920x1080", "1920x1200",
+        "2560x1440", "2560x1600", "2160x1440", "custom"
+    };
+    private static final int[] RESOLUTION_WIDTHS = {
+        0, 1280, 1920, 1920, 2560, 2560, 2160, 0
+    };
+    private static final int[] RESOLUTION_HEIGHTS = {
+        0, 720, 1080, 1200, 1440, 1600, 1440, 0
+    };
+    private static final String[] RESOLUTION_TITLES = {
+        "自适应", "1280×720", "1920×1080", "1920×1200",
+        "2560×1440", "2560×1600", "2160×1440", "自定义"
+    };
+    private static final String[] RESOLUTION_SUBTITLES = {
+        "跟随屏幕", "720p · 16:9", "1080p · 16:9", "1200p · 16:10",
+        "2K · 16:9", "2.5K · 16:10", "3:2 高清", "手动输入"
+    };
 
     private static final int[] REFRESH_VALUES = { 0, 60, 5994, 90, 120, 11988, 144 };
     private static final String[] REFRESH_TITLES = {
@@ -82,6 +104,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         String preferredCodec = "auto";
         int preferredRefreshHz;
         String preferredRefreshLabel = "自动";
+        String preferredResolution = "auto";
+        String displayResolution = "";
         int displayRefreshHz;
         long rxBytes;
         String surface = "none";
@@ -178,9 +202,14 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private boolean showFps;
     private String preferredCodec = "auto";
     private int preferredRefreshHz = 0;
+    private String preferredResolution = "auto";
+    private int customWidth = 1920;
+    private int customHeight = 1080;
+    private String customResolutionError = "";
     private String safeAreaMode = DeviceLayout.SAFE_AREA_AUTO;
     private boolean codecChangedWhileConnected;
     private boolean refreshChangedWhileConnected;
+    private boolean resolutionChangedWhileConnected;
     private boolean safeAreaChangedWhileConnected;
 
     private int fps;
@@ -224,6 +253,14 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private final List<LinearLayout> codecOptionCards = new ArrayList<>();
     private final List<TextView> codecOptionTitles = new ArrayList<>();
     private final List<TextView> codecOptionSubtitles = new ArrayList<>();
+    private TextView settingsResolutionHintView;
+    private final List<LinearLayout> resolutionOptionCards = new ArrayList<>();
+    private final List<TextView> resolutionOptionTitles = new ArrayList<>();
+    private final List<TextView> resolutionOptionSubtitles = new ArrayList<>();
+    private LinearLayout customResolutionRow;
+    private android.widget.EditText customWidthInput;
+    private android.widget.EditText customHeightInput;
+    private TextView customResolutionErrorView;
     private TextView settingsRefreshHintView;
     private final List<LinearLayout> refreshOptionCards = new ArrayList<>();
     private final List<TextView> refreshOptionTitles = new ArrayList<>();
@@ -241,6 +278,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private String lastBadgeStateKey = "";
     private String lastSelectedSafeAreaCard;
     private String lastSelectedCodecCard;
+    private String lastSelectedResolutionCard;
     private String lastSelectedRefreshCard;
     private int lastSurfaceLeft = Integer.MIN_VALUE;
     private int lastSurfaceTop = Integer.MIN_VALUE;
@@ -277,6 +315,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         showFps = prefs.getBoolean(KEY_SHOW_FPS, false);
         preferredCodec = normalizeCodec(prefs.getString(KEY_CODEC, "auto"));
         preferredRefreshHz = normalizeRefreshHz(prefs.getInt(KEY_REFRESH_HZ, 0));
+        preferredResolution = normalizeResolutionKey(prefs.getString(KEY_RESOLUTION, "auto"));
+        customWidth = clampCustomWidth(prefs.getInt(KEY_CUSTOM_WIDTH, 1920));
+        customHeight = clampCustomHeight(prefs.getInt(KEY_CUSTOM_HEIGHT, 1080));
         safeAreaMode = DeviceLayout.normalizeSafeAreaMode(
             prefs.getString(KEY_SAFE_AREA_MODE, DeviceLayout.SAFE_AREA_AUTO));
         isPhone = DeviceLayout.isPhoneDevice(this);
@@ -324,6 +365,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         reportDisplayMetrics();
         NativeBridge.setPreferredCodec(nativeHandle, preferredCodec);
         NativeBridge.setPreferredRefreshHz(nativeHandle, preferredRefreshHz);
+        syncPreferredResolutionToNative();
         NativeBridge.setTouchEnabled(nativeHandle, false);
 
         accessoryLink = new AccessoryLink(this, new AccessoryLink.Listener() {
@@ -555,8 +597,10 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private void triggerReconnect() {
         codecChangedWhileConnected = false;
         refreshChangedWhileConnected = false;
+        resolutionChangedWhileConnected = false;
         safeAreaChangedWhileConnected = false;
         reportDisplayMetrics();
+        syncPreferredResolutionToNative();
         if (link.state == AccessoryLink.State.CONNECTED && started && nativeHandle != 0L) {
             if (NativeBridge.reconnectSession(nativeHandle)) {
                 frameReady = false;
@@ -590,6 +634,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         droppedFrames = 0L;
         codecChangedWhileConnected = false;
         refreshChangedWhileConnected = false;
+        resolutionChangedWhileConnected = false;
         safeAreaChangedWhileConnected = false;
         lastRendered = 0L;
         lastRxBytes = 0L;
@@ -738,6 +783,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             snap.preferredCodec = obj.optString("preferredCodec", "auto");
             snap.preferredRefreshHz = obj.optInt("preferredRefreshHz", 0);
             snap.preferredRefreshLabel = obj.optString("preferredRefreshLabel", "自动");
+            snap.preferredResolution = obj.optString("preferredResolution", "auto");
+            snap.displayResolution = obj.optString("displayResolution", "");
             snap.displayRefreshHz = obj.optInt("displayRefreshHz", 0);
             snap.rxBytes = obj.optLong("rxBytes", obj.optLong("rx", 0L));
             snap.surface = obj.optString("surface", "none");
@@ -874,6 +921,140 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         }
         if (link.state == AccessoryLink.State.CONNECTED) {
             refreshChangedWhileConnected = true;
+        }
+        renderAll();
+    }
+
+    private static String normalizeResolutionKey(String value) {
+        if (value != null) {
+            for (String candidate : RESOLUTION_VALUES) {
+                if (candidate.equals(value)) {
+                    return candidate;
+                }
+            }
+        }
+        return "auto";
+    }
+
+    private static int clampCustomWidth(int value) {
+        final int clamped = Math.min(3840, Math.max(640, value));
+        return clamped & ~1;
+    }
+
+    private static int clampCustomHeight(int value) {
+        final int clamped = Math.min(2160, Math.max(480, value));
+        return clamped & ~1;
+    }
+
+    private int[] resolveTargetResolutionDims() {
+        final String key = normalizeResolutionKey(preferredResolution);
+        if ("auto".equals(key)) {
+            return new int[] { 0, 0 };
+        }
+        if ("custom".equals(key)) {
+            final int w = clampCustomWidth(Math.max(customWidth, customHeight));
+            final int h = clampCustomHeight(Math.min(customWidth, customHeight));
+            return new int[] { w, h };
+        }
+        for (int i = 0; i < RESOLUTION_VALUES.length; i++) {
+            if (RESOLUTION_VALUES[i].equals(key)) {
+                return new int[] { RESOLUTION_WIDTHS[i], RESOLUTION_HEIGHTS[i] };
+            }
+        }
+        return new int[] { 0, 0 };
+    }
+
+    private String resolutionDisplayName() {
+        final String key = normalizeResolutionKey(preferredResolution);
+        if ("auto".equals(key)) {
+            return "自适应（跟随屏幕）";
+        }
+        if ("custom".equals(key)) {
+            final int[] dims = resolveTargetResolutionDims();
+            return "自定义（" + dims[0] + "×" + dims[1] + "）";
+        }
+        for (int i = 0; i < RESOLUTION_VALUES.length; i++) {
+            if (RESOLUTION_VALUES[i].equals(key)) {
+                return RESOLUTION_TITLES[i];
+            }
+        }
+        return "自适应";
+    }
+
+    private void syncPreferredResolutionToNative() {
+        if (nativeHandle == 0L) {
+            return;
+        }
+        final int[] dims = resolveTargetResolutionDims();
+        NativeBridge.setPreferredResolution(nativeHandle, dims[0], dims[1]);
+    }
+
+    private void selectResolution(String key) {
+        final String normalized = normalizeResolutionKey(key);
+        customResolutionError = "";
+        if (preferredResolution.equals(normalized)) {
+            renderAll();
+            return;
+        }
+        preferredResolution = normalized;
+        prefs.edit().putString(KEY_RESOLUTION, normalized).apply();
+        syncPreferredResolutionToNative();
+        if (link.state == AccessoryLink.State.CONNECTED) {
+            resolutionChangedWhileConnected = true;
+        }
+        renderAll();
+    }
+
+    private void applyCustomResolution() {
+        final String rawWText = customWidthInput != null ? customWidthInput.getText().toString().trim() : "";
+        final String rawHText = customHeightInput != null ? customHeightInput.getText().toString().trim() : "";
+        final int rawW;
+        final int rawH;
+        try {
+            rawW = Integer.parseInt(rawWText);
+            rawH = Integer.parseInt(rawHText);
+        } catch (NumberFormatException ignored) {
+            customResolutionError = "请输入有效的正整数宽高";
+            updateShellLiveValues();
+            return;
+        }
+        if (rawW <= 0 || rawH <= 0) {
+            customResolutionError = "请输入有效的正整数宽高";
+            updateShellLiveValues();
+            return;
+        }
+        final int landW = Math.max(rawW, rawH) & ~1;
+        final int landH = Math.min(rawW, rawH) & ~1;
+        if (landW < 640 || landW > 3840 || landH < 480 || landH > 2160) {
+            customResolutionError = "范围需在 640–3840 × 480–2160 之间";
+            updateShellLiveValues();
+            return;
+        }
+        if ((double) landW / (double) landH > 3.5) {
+            customResolutionError = "长宽比不能超过 3.5:1";
+            updateShellLiveValues();
+            return;
+        }
+        customResolutionError = "";
+        final boolean changed = !"custom".equals(preferredResolution)
+            || customWidth != landW || customHeight != landH;
+        customWidth = landW;
+        customHeight = landH;
+        preferredResolution = "custom";
+        prefs.edit()
+            .putString(KEY_RESOLUTION, "custom")
+            .putInt(KEY_CUSTOM_WIDTH, landW)
+            .putInt(KEY_CUSTOM_HEIGHT, landH)
+            .apply();
+        if (customWidthInput != null) {
+            customWidthInput.setText(String.valueOf(landW));
+        }
+        if (customHeightInput != null) {
+            customHeightInput.setText(String.valueOf(landH));
+        }
+        syncPreferredResolutionToNative();
+        if (changed && link.state == AccessoryLink.State.CONNECTED) {
+            resolutionChangedWhileConnected = true;
         }
         renderAll();
     }
@@ -1021,7 +1202,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         final String structureKey = palette.dark + "|" + compactLayout + "|" + page.name()
             + "|" + link.state.name() + "|" + frameReady + "|" + isDisconnected()
             + "|" + isPeerDisconnected() + "|" + codecChangedWhileConnected
-            + "|" + refreshChangedWhileConnected + "|" + safeAreaChangedWhileConnected
+            + "|" + refreshChangedWhileConnected + "|" + resolutionChangedWhileConnected
+            + "|" + preferredResolution.equals("custom")
+            + "|" + safeAreaChangedWhileConnected
             + "|" + isPhone;
         if (!structureKey.equals(lastStructureKey)) {
             lastStructureKey = structureKey;
@@ -1107,6 +1290,11 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         livePerfValueView = null;
         settingsCodecStatusView = null;
         settingsCodecHintView = null;
+        settingsResolutionHintView = null;
+        customResolutionRow = null;
+        customWidthInput = null;
+        customHeightInput = null;
+        customResolutionErrorView = null;
         settingsRefreshHintView = null;
         whisperCodecView = null;
         whisperDotView = null;
@@ -1117,9 +1305,13 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         codecOptionCards.clear();
         codecOptionTitles.clear();
         codecOptionSubtitles.clear();
+        resolutionOptionCards.clear();
+        resolutionOptionTitles.clear();
+        resolutionOptionSubtitles.clear();
         refreshOptionCards.clear();
         refreshOptionTitles.clear();
         refreshOptionSubtitles.clear();
+        lastSelectedResolutionCard = null;
         lastSelectedRefreshCard = null;
 
         buildHeader();
@@ -1750,6 +1942,161 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             parent.addView(banner, bottomMarginLp(14f));
         }
 
+        parent.addView(makeSectionHeader("输出分辨率"), bottomMarginLp(6f));
+
+        settingsResolutionHintView = new TextView(this);
+        settingsResolutionHintView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        settingsResolutionHintView.setTextColor(palette.inkSecondary);
+        parent.addView(settingsResolutionHintView, bottomMarginLp(10f));
+
+        final int[][] resolutionRows = { { 0, 1, 2, 3 }, { 4, 5, 6, 7 } };
+        for (int rowIdx = 0; rowIdx < resolutionRows.length; rowIdx++) {
+            final int[] indices = resolutionRows[rowIdx];
+            final LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            for (int col = 0; col < indices.length; col++) {
+                final int idx = indices[col];
+                final String val = RESOLUTION_VALUES[idx];
+                final LinearLayout card = new LinearLayout(this);
+                card.setOrientation(LinearLayout.VERTICAL);
+                card.setGravity(Gravity.CENTER_HORIZONTAL);
+                card.setPadding(
+                    dp(compact ? 4f : 8f), dp(9f),
+                    dp(compact ? 4f : 8f), dp(9f));
+
+                final TextView titleTv = new TextView(this);
+                titleTv.setText(RESOLUTION_TITLES[idx]);
+                titleTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, compact ? 11.5f : 12.5f);
+                titleTv.setGravity(Gravity.CENTER_HORIZONTAL);
+                card.addView(titleTv, bottomMarginLp(2f));
+
+                final TextView subTv = new TextView(this);
+                subTv.setText(RESOLUTION_SUBTITLES[idx]);
+                subTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, compact ? 9.5f : 10.5f);
+                subTv.setGravity(Gravity.CENTER_HORIZONTAL);
+                card.addView(subTv, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+                card.setOnClickListener(v -> selectResolution(val));
+
+                resolutionOptionCards.add(card);
+                resolutionOptionTitles.add(titleTv);
+                resolutionOptionSubtitles.add(subTv);
+
+                final LinearLayout.LayoutParams cardLp = new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                if (col + 1 < indices.length) {
+                    cardLp.rightMargin = dp(compact ? 6f : 8f);
+                }
+                row.addView(card, cardLp);
+            }
+            parent.addView(row, bottomMarginLp(rowIdx + 1 < resolutionRows.length ? 8f : 10f));
+        }
+
+        if ("custom".equals(preferredResolution)) {
+            final LinearLayout customBox = new LinearLayout(this);
+            customBox.setOrientation(LinearLayout.VERTICAL);
+            customBox.setPadding(dp(12f), dp(10f), dp(12f), dp(10f));
+            customBox.setBackground(StudioDrawables.card(
+                this, palette.surface, palette.hairline, 14f, 0.8f));
+
+            customResolutionRow = new LinearLayout(this);
+            customResolutionRow.setOrientation(LinearLayout.HORIZONTAL);
+            customResolutionRow.setGravity(Gravity.CENTER_VERTICAL);
+
+            customWidthInput = new android.widget.EditText(this);
+            customWidthInput.setInputType(android.text.InputType.TYPE_CLASS_NUMBER);
+            customWidthInput.setHint("宽 (640-3840)");
+            customWidthInput.setText(String.valueOf(customWidth));
+            customWidthInput.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+            customWidthInput.setTextColor(palette.ink);
+            customWidthInput.setHintTextColor(palette.inkMuted);
+            customWidthInput.setSingleLine(true);
+            customWidthInput.setPadding(dp(10f), dp(6f), dp(10f), dp(6f));
+            customWidthInput.setBackground(StudioDrawables.card(
+                this, palette.canvas, palette.hairline, 10f, 0.8f));
+            customResolutionRow.addView(customWidthInput, new LinearLayout.LayoutParams(
+                0, dp(38f), 1f));
+
+            final TextView mulTv = new TextView(this);
+            mulTv.setText("×");
+            mulTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
+            mulTv.setTypeface(Typeface.DEFAULT_BOLD);
+            mulTv.setTextColor(palette.inkMuted);
+            mulTv.setPadding(dp(8f), 0, dp(8f), 0);
+            customResolutionRow.addView(mulTv);
+
+            customHeightInput = new android.widget.EditText(this);
+            customHeightInput.setInputType(android.text.InputType.TYPE_CLASS_NUMBER);
+            customHeightInput.setHint("高 (480-2160)");
+            customHeightInput.setText(String.valueOf(customHeight));
+            customHeightInput.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+            customHeightInput.setTextColor(palette.ink);
+            customHeightInput.setHintTextColor(palette.inkMuted);
+            customHeightInput.setSingleLine(true);
+            customHeightInput.setPadding(dp(10f), dp(6f), dp(10f), dp(6f));
+            customHeightInput.setBackground(StudioDrawables.card(
+                this, palette.canvas, palette.hairline, 10f, 0.8f));
+            final LinearLayout.LayoutParams hLp = new LinearLayout.LayoutParams(
+                0, dp(38f), 1f);
+            hLp.rightMargin = dp(8f);
+            customResolutionRow.addView(customHeightInput, hLp);
+
+            final TextView applyBtn = new TextView(this);
+            applyBtn.setText("应用");
+            applyBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+            applyBtn.setTypeface(Typeface.DEFAULT_BOLD);
+            applyBtn.setTextColor(palette.accentFg);
+            applyBtn.setGravity(Gravity.CENTER);
+            applyBtn.setPadding(dp(16f), 0, dp(16f), 0);
+            applyBtn.setBackground(StudioDrawables.card(
+                this, palette.accent, Color.TRANSPARENT, 10f, 0f));
+            applyBtn.setOnClickListener(v -> applyCustomResolution());
+            customResolutionRow.addView(applyBtn, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(38f)));
+
+            customBox.addView(customResolutionRow, bottomMarginLp(8f));
+
+            customResolutionErrorView = new TextView(this);
+            customResolutionErrorView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+            customBox.addView(customResolutionErrorView);
+
+            parent.addView(customBox, bottomMarginLp(12f));
+        }
+
+        if (resolutionChangedWhileConnected && link.state == AccessoryLink.State.CONNECTED) {
+            final LinearLayout banner = new LinearLayout(this);
+            banner.setOrientation(LinearLayout.HORIZONTAL);
+            banner.setGravity(Gravity.CENTER_VERTICAL);
+            banner.setPadding(dp(14f), dp(10f), dp(14f), dp(10f));
+            banner.setBackground(StudioDrawables.card(
+                this, palette.accentSoft, palette.accentBorder, 14f, 0.8f));
+
+            final TextView msg = new TextView(this);
+            msg.setText("分辨率设置已更新，重新连接 USB 会话后生效");
+            msg.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+            msg.setTextColor(palette.accent);
+            final LinearLayout.LayoutParams msgLp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            msgLp.rightMargin = dp(12f);
+            banner.addView(msg, msgLp);
+
+            final TextView reconnBtn = new TextView(this);
+            reconnBtn.setText("立即重连");
+            reconnBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+            reconnBtn.setTypeface(Typeface.DEFAULT_BOLD);
+            reconnBtn.setTextColor(palette.accentFg);
+            reconnBtn.setGravity(Gravity.CENTER);
+            reconnBtn.setPadding(dp(14f), 0, dp(14f), 0);
+            reconnBtn.setBackground(StudioDrawables.pill(
+                this, palette.accent, Color.TRANSPARENT, 0f));
+            reconnBtn.setOnClickListener(v -> triggerReconnect());
+            banner.addView(reconnBtn, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(32f)));
+
+            parent.addView(banner, bottomMarginLp(14f));
+        }
+
         parent.addView(makeSectionHeader("输出帧率"), bottomMarginLp(6f));
 
         settingsRefreshHintView = new TextView(this);
@@ -2157,6 +2504,38 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 codecOptionSubtitles.get(index).setTextColor(selected ? palette.accent : palette.inkMuted);
             }
         }
+        if (settingsResolutionHintView != null) {
+            setTextIfChanged(settingsResolutionHintView,
+                "当前目标：" + resolutionDisplayName()
+                    + "（默认自适应屏幕，支持常用比例与自定义尺寸）");
+        }
+        if (customResolutionErrorView != null) {
+            final boolean hasErr = customResolutionError != null && !customResolutionError.isEmpty();
+            setTextIfChanged(customResolutionErrorView,
+                hasErr ? customResolutionError
+                       : "范围 640–3840 × 480–2160，长宽比 ≤ 3.5:1，自动按横屏偶数对齐");
+            customResolutionErrorView.setTextColor(hasErr ? palette.danger : palette.inkMuted);
+        }
+        final String resolutionRenderKey =
+            palette.dark + "|" + preferredResolution + "|" + customWidth + "x" + customHeight;
+        if (!resolutionRenderKey.equals(lastSelectedResolutionCard)) {
+            lastSelectedResolutionCard = resolutionRenderKey;
+            for (int index = 0; index < resolutionOptionCards.size() && index < RESOLUTION_VALUES.length; index++) {
+                final boolean selected = preferredResolution.equals(RESOLUTION_VALUES[index]);
+                resolutionOptionCards.get(index).setBackground(StudioDrawables.card(
+                    this,
+                    selected ? palette.accentSoft : palette.surface,
+                    selected ? palette.accentBorder : palette.hairline,
+                    11f, 0.8f));
+                resolutionOptionTitles.get(index).setTypeface(selected ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+                resolutionOptionTitles.get(index).setTextColor(selected ? palette.accent : palette.ink);
+                resolutionOptionSubtitles.get(index).setTextColor(selected ? palette.accent : palette.inkMuted);
+                if ("custom".equals(RESOLUTION_VALUES[index])) {
+                    resolutionOptionSubtitles.get(index).setText(
+                        selected ? (customWidth + "×" + customHeight) : RESOLUTION_SUBTITLES[index]);
+                }
+            }
+        }
         if (settingsRefreshHintView != null) {
             setTextIfChanged(settingsRefreshHintView,
                 "当前目标：" + refreshDisplayName(preferredRefreshHz)
@@ -2202,7 +2581,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 link.message,
                 "尚未建立",
                 "未协商（偏好：" + codecDisplayName(preferredCodec) + "）",
-                "未协商（目标帧率：" + refreshDisplayName(preferredRefreshHz) + "）",
+                "未协商（目标：" + resolutionDisplayName() + " · " + refreshDisplayName(preferredRefreshHz) + "）",
                 "0 FPS · 0.0 Mbps",
                 "pushMax 0.00ms · out 0.00/0.00/0.00ms",
                 "收 0 · 交 0 · 渲 0 · 丢 0 · 错 0",
@@ -2218,13 +2597,17 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         final String targetLabel = !engine.preferredRefreshLabel.isEmpty()
             ? engine.preferredRefreshLabel
             : refreshDisplayName(preferredRefreshHz);
+        final String dispResPart = (engine.displayResolution != null && !engine.displayResolution.isEmpty())
+            ? (engine.displayResolution + "@")
+            : "";
         return new String[] {
             statusTitle(),
             link.message,
             engine.session,
             (!engine.codec.isEmpty() ? engine.codec : "未协商")
                 + "（偏好：" + codecDisplayName(engine.preferredCodec) + "）",
-            spec + "（目标帧率：" + targetLabel + " / 屏幕 " + engine.displayRefreshHz + "Hz）",
+            spec + "（目标：" + resolutionDisplayName() + " · " + targetLabel
+                + " / 屏幕 " + dispResPart + engine.displayRefreshHz + "Hz）",
             fps + " FPS · " + String.format(Locale.US, "%.1f", bitrateMbps) + " Mbps",
             String.format(Locale.US, "pushMax %.2fms · out %.2f/%.2f/%.2fms (%d帧)",
                 engine.decoderPushMaxGapMs, engine.decoderOutMinGapMs,
@@ -2507,6 +2890,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 this, lastWindowInsets, isPhone, safeAreaMode, Math.round(currentRefreshHz()));
         NativeBridge.setPreferredCodec(nativeHandle, preferredCodec);
         NativeBridge.setPreferredRefreshHz(nativeHandle, preferredRefreshHz);
+        syncPreferredResolutionToNative();
         NativeBridge.setDisplayMetrics(
             nativeHandle, metrics.widthPx, metrics.heightPx, metrics.refreshHz);
         started = NativeBridge.start(nativeHandle, pendingDescriptor.getFd(),

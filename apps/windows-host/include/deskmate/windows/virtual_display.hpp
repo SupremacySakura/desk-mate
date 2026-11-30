@@ -1,5 +1,7 @@
 #pragma once
 
+#include "deskmate/windows/capture_encoder.hpp"
+
 #include <atomic>
 #include <cstdint>
 #include <mutex>
@@ -7,6 +9,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace deskmate::windows {
@@ -36,6 +39,32 @@ struct DisplayModeCandidate {
 // (Parsec VDD, MttVDD / Virtual Display Driver, IddSampleDriver, SudoMaker, etc.).
 [[nodiscard]] bool is_virtual_display_adapter_name(
     const std::string& friendly_name);
+
+// Identifies a newly attached virtual display after VDD_IOCTL_ADD / MttVDD
+// creation by diffing device names (\\.\DISPLAYn) rather than volatile HMONITOR
+// handles and requiring `is_virtual == true`. Allows `primary == true` so
+// headless hosts (or setups where the virtual display is promoted to primary)
+// still work without ever touching physical displays.
+[[nodiscard]] std::optional<MonitorInfo> find_newly_created_virtual_monitor(
+    const std::vector<MonitorInfo>& current_monitors,
+    const std::unordered_set<std::string>& before_device_names);
+
+// Picks an unused virtual monitor for auto-virtual-display sessions, preferring
+// non-primary virtual displays first and falling back to a primary virtual
+// display when it is the only available virtual display (e.g., headless hosts).
+// Never returns a physical monitor.
+[[nodiscard]] const MonitorInfo* pick_unused_virtual_monitor(
+    const std::vector<MonitorInfo>& monitors,
+    const std::unordered_set<std::uintptr_t>& used_handles);
+
+// Returns true only when an existing virtual monitor needs a mode/refresh
+// update (resolution or refresh rate mismatch/change). Always returns false
+// for physical monitors so DeskMate never alters a physical screen's
+// resolution or aspect ratio.
+[[nodiscard]] bool should_apply_virtual_display_mode(
+    bool monitor_is_virtual, bool newly_created, int current_w, int current_h,
+    int target_w, int target_h, int current_hz, int target_hz, double prev_hz,
+    double target_hz_exact) noexcept;
 
 // Selects the closest display mode supported by a monitor for a desired
 // (width, height, refresh_hz), preferring exact match, then matching dimensions

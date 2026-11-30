@@ -1094,23 +1094,14 @@ void HostController::ensure_capture_for_channel(
     std::lock_guard lock(mutex_);
     if (auto_virtual_display_ && !ch->owns_virtual_display) {
       refresh_monitors_locked();
-      bool has_unused_virtual = false;
-      for (const auto& m : monitors_) {
-        if (m.primary || !m.is_virtual) {
-          continue;
-        }
-        bool in_use = false;
-        for (const auto& [id, other] : channels_) {
-          if (id != ch->link_id && other->monitor_handle == m.handle) {
-            in_use = true;
-            break;
-          }
-        }
-        if (!in_use) {
-          has_unused_virtual = true;
-          break;
+      std::unordered_set<std::uintptr_t> used_handles;
+      for (const auto& [id, other] : channels_) {
+        if (id != ch->link_id && other->monitor_handle != 0) {
+          used_handles.insert(other->monitor_handle);
         }
       }
+      const bool has_unused_virtual =
+          pick_unused_virtual_monitor(monitors_, used_handles) != nullptr;
       need_virtual_display = !has_unused_virtual;
     }
   }
@@ -1141,6 +1132,8 @@ void HostController::ensure_capture_for_channel(
   bool missing_virtual_display = false;
   std::uintptr_t active_monitor_handle = 0;
   bool active_monitor_is_virtual = false;
+  int active_monitor_w = 0;
+  int active_monitor_h = 0;
   int active_monitor_hz = 0;
   {
     std::lock_guard lock(mutex_);
@@ -1153,6 +1146,8 @@ void HostController::ensure_capture_for_channel(
       monitor_label = monitor->name;
       active_monitor_handle = monitor->handle;
       active_monitor_is_virtual = monitor->is_virtual;
+      active_monitor_w = monitor->width;
+      active_monitor_h = monitor->height;
       active_monitor_hz = monitor->refresh_hz;
       if (ch->injector != nullptr) {
         std::lock_guard ilock(ch->injector_mutex);
@@ -1187,14 +1182,16 @@ void HostController::ensure_capture_for_channel(
     return;
   }
 
-  if (!need_virtual_display && active_monitor_handle != 0 &&
-      ((active_monitor_is_virtual && active_monitor_hz != target_hz_int) ||
-       (prev_hz > 0.0 && std::abs(prev_hz - target_hz) >= 0.02))) {
+  if (active_monitor_handle != 0 &&
+      should_apply_virtual_display_mode(
+          active_monitor_is_virtual, need_virtual_display, active_monitor_w,
+          active_monitor_h, cap_opts.width, cap_opts.height, active_monitor_hz,
+          target_hz_int, prev_hz, target_hz)) {
     std::string mode_log;
     if (vdd_.apply_display_mode(active_monitor_handle, cap_opts.width,
                                 cap_opts.height, target_hz_int, mode_log) &&
         !mode_log.empty()) {
-      append_log("[link " + std::to_string(ch->link_id) + "] 切换刷新率" +
+      append_log("[link " + std::to_string(ch->link_id) + "] 切换虚拟屏模式" +
                  mode_log);
       std::lock_guard lock(mutex_);
       refresh_monitors_locked();
@@ -1202,6 +1199,11 @@ void HostController::ensure_capture_for_channel(
         if (m.name == monitor_label) {
           ch->monitor_handle = m.handle;
           cap_opts.monitor_handle = m.handle;
+          if (ch->injector != nullptr) {
+            std::lock_guard ilock(ch->injector_mutex);
+            ch->injector->set_target(
+                InjectorTarget{m.left, m.top, m.width, m.height});
+          }
           break;
         }
       }
@@ -1409,23 +1411,15 @@ const MonitorInfo* HostController::pick_monitor_locked(
   }
   // In auto_virtual_display mode, ONLY pick an unused virtual display
   // created by an IddCx driver; never silently hijack a real physical monitor.
-  for (const auto& m : monitors_) {
-    if (m.primary || !m.is_virtual) {
-      continue;
-    }
-    bool in_use = false;
-    for (const auto& [id, ch] : channels_) {
-      if (target != nullptr && id != target->link_id &&
-          ch->monitor_handle == m.handle) {
-        in_use = true;
-        break;
-      }
-    }
-    if (!in_use) {
-      return &m;
+  // Prefers non-primary virtual displays first, and falls back to a primary
+  // virtual display (e.g., headless PC or user-promoted virtual primary).
+  std::unordered_set<std::uintptr_t> used_handles;
+  for (const auto& [id, ch] : channels_) {
+    if (target != nullptr && id != target->link_id && ch->monitor_handle != 0) {
+      used_handles.insert(ch->monitor_handle);
     }
   }
-  return nullptr;
+  return pick_unused_virtual_monitor(monitors_, used_handles);
 }
 
 DisplayPosition HostController::default_position_for_new_channel_locked(

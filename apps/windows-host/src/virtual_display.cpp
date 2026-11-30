@@ -308,6 +308,53 @@ bool mtt_vdd_pipe_available() {
   return WaitNamedPipeW(kMttVddPipeName, 50) != FALSE;
 }
 
+std::string wide_to_utf8_local(const wchar_t* text) {
+  if (text == nullptr || text[0] == L'\0') {
+    return {};
+  }
+  const int needed =
+      WideCharToMultiByte(CP_UTF8, 0, text, -1, nullptr, 0, nullptr, nullptr);
+  if (needed <= 1) {
+    return {};
+  }
+  std::string out(static_cast<std::size_t>(needed - 1), '\0');
+  WideCharToMultiByte(CP_UTF8, 0, text, -1, out.data(), needed, nullptr,
+                      nullptr);
+  return out;
+}
+
+bool is_display_device_virtual(const wchar_t* device_name) {
+  if (device_name == nullptr || device_name[0] == L'\0') {
+    return false;
+  }
+  DISPLAY_DEVICEW adapter_dd{};
+  adapter_dd.cb = sizeof(adapter_dd);
+  for (DWORD idx = 0; EnumDisplayDevicesW(nullptr, idx, &adapter_dd, 0);
+       ++idx) {
+    if (_wcsicmp(adapter_dd.DeviceName, device_name) == 0) {
+      if (is_virtual_display_adapter_name(
+              wide_to_utf8_local(adapter_dd.DeviceString)) ||
+          is_virtual_display_adapter_name(
+              wide_to_utf8_local(adapter_dd.DeviceID))) {
+        return true;
+      }
+      break;
+    }
+    ZeroMemory(&adapter_dd, sizeof(adapter_dd));
+    adapter_dd.cb = sizeof(adapter_dd);
+  }
+  DISPLAY_DEVICEW mon_dd{};
+  mon_dd.cb = sizeof(mon_dd);
+  if (EnumDisplayDevicesW(device_name, 0, &mon_dd, 0)) {
+    if (is_virtual_display_adapter_name(
+            wide_to_utf8_local(mon_dd.DeviceString)) ||
+        is_virtual_display_adapter_name(wide_to_utf8_local(mon_dd.DeviceID))) {
+      return true;
+    }
+  }
+  return false;
+}
+
 // Returns the refresh rate actually applied, or 0 when nothing changed.
 int apply_best_mode_for_monitor(std::uintptr_t monitor_handle, int target_w,
                                 int target_h, int target_hz,
@@ -318,6 +365,10 @@ int apply_best_mode_for_monitor(std::uintptr_t monitor_handle, int target_w,
   MONITORINFOEXW mi{};
   mi.cbSize = sizeof(mi);
   if (!GetMonitorInfoW(reinterpret_cast<HMONITOR>(monitor_handle), &mi)) {
+    return 0;
+  }
+  if (!is_display_device_virtual(mi.szDevice)) {
+    log_out += " [已拒绝修改物理显示器分辨率]";
     return 0;
   }
   std::vector<DisplayModeCandidate> candidates;
@@ -436,6 +487,64 @@ bool is_virtual_display_adapter_name(const std::string& friendly_name) {
   return false;
 }
 
+std::optional<MonitorInfo> find_newly_created_virtual_monitor(
+    const std::vector<MonitorInfo>& current_monitors,
+    const std::unordered_set<std::string>& before_device_names) {
+  std::optional<MonitorInfo> primary_fallback;
+  for (const auto& m : current_monitors) {
+    if (!m.is_virtual) {
+      continue;
+    }
+    if (!m.name.empty() && before_device_names.count(m.name) != 0) {
+      continue;
+    }
+    if (!m.primary) {
+      return m;
+    }
+    if (!primary_fallback.has_value()) {
+      primary_fallback = m;
+    }
+  }
+  return primary_fallback;
+}
+
+const MonitorInfo* pick_unused_virtual_monitor(
+    const std::vector<MonitorInfo>& monitors,
+    const std::unordered_set<std::uintptr_t>& used_handles) {
+  const MonitorInfo* primary_fallback = nullptr;
+  for (const auto& m : monitors) {
+    if (!m.is_virtual) {
+      continue;
+    }
+    if (m.handle != 0 && used_handles.count(m.handle) != 0) {
+      continue;
+    }
+    if (!m.primary) {
+      return &m;
+    }
+    if (primary_fallback == nullptr) {
+      primary_fallback = &m;
+    }
+  }
+  return primary_fallback;
+}
+
+bool should_apply_virtual_display_mode(bool monitor_is_virtual,
+                                       bool newly_created, int current_w,
+                                       int current_h, int target_w,
+                                       int target_h, int current_hz,
+                                       int target_hz, double prev_hz,
+                                       double target_hz_exact) noexcept {
+  if (!monitor_is_virtual || newly_created) {
+    return false;
+  }
+  const bool size_mismatch =
+      (target_w > 0 && target_h > 0) &&
+      (current_w != target_w || current_h != target_h);
+  return size_mismatch || (current_hz != target_hz) ||
+         (prev_hz > 0.0 && std::abs(prev_hz - target_hz_exact) >= 0.02);
+}
+
 std::optional<DisplayModeCandidate> pick_best_display_mode(
     const std::vector<DisplayModeCandidate>& modes, int target_w, int target_h,
     int target_hz) {
@@ -489,12 +598,11 @@ VirtualDisplayStatus VirtualDisplayManager::probe_status() const {
 #ifdef _WIN32
   bool any_active_vdd = false;
   std::string active_name;
-  for (const auto& m : enumerate_monitors()) {
-    if (!m.primary && m.is_virtual) {
-      any_active_vdd = true;
-      active_name = m.friendly_name;
-      break;
-    }
+  const auto monitors = enumerate_monitors();
+  if (const auto* active_vdd = pick_unused_virtual_monitor(monitors, {});
+      active_vdd != nullptr) {
+    any_active_vdd = true;
+    active_name = active_vdd->friendly_name;
   }
 
   HANDLE parsec = open_parsec_vdd_handle();
@@ -633,9 +741,11 @@ std::uintptr_t VirtualDisplayManager::create_display(std::uint64_t link_id,
     return existing_it->second.monitor_handle;
   }
 
-  std::unordered_set<std::uintptr_t> before;
+  std::unordered_set<std::string> before_names;
   for (const auto& m : enumerate_monitors()) {
-    before.insert(m.handle);
+    if (!m.name.empty()) {
+      before_names.insert(m.name);
+    }
   }
 
   HANDLE parsec =
@@ -689,14 +799,11 @@ std::uintptr_t VirtualDisplayManager::create_display(std::uint64_t link_id,
     bool tried_extend = false;
     for (int step = 0; step < 20; ++step) {
       std::this_thread::sleep_for(std::chrono::milliseconds(150));
-      for (const auto& m : enumerate_monitors()) {
-        if (before.count(m.handle) == 0) {
-          new_handle = m.handle;
-          new_name = m.name;
-          break;
-        }
-      }
-      if (new_handle != 0) {
+      if (const auto found = find_newly_created_virtual_monitor(
+              enumerate_monitors(), before_names);
+          found.has_value()) {
+        new_handle = found->handle;
+        new_name = found->name;
         break;
       }
       if (!tried_extend && step >= 3) {
@@ -709,6 +816,20 @@ std::uintptr_t VirtualDisplayManager::create_display(std::uint64_t link_id,
     log_out += "已通过 Parsec VDD 创建虚拟显示器 (idx=" +
                std::to_string(vdd_index) + ")";
     if (new_handle != 0) {
+      if (enumerate_monitors().size() > 1) {
+        std::string topo_post;
+        if (ensure_extended_topology(topo_post, false) && !topo_post.empty()) {
+          log_out += "；" + topo_post;
+          if (!new_name.empty()) {
+            for (const auto& m : enumerate_monitors()) {
+              if (m.is_virtual && m.name == new_name) {
+                new_handle = m.handle;
+                break;
+              }
+            }
+          }
+        }
+      }
       const int applied_hz = apply_best_mode_for_monitor(
           new_handle, width, height, refresh_hz, log_out);
       if (applied_hz == 0) {
@@ -717,7 +838,7 @@ std::uintptr_t VirtualDisplayManager::create_display(std::uint64_t link_id,
       }
       if (!new_name.empty()) {
         for (const auto& m : enumerate_monitors()) {
-          if (m.name == new_name) {
+          if (m.is_virtual && m.name == new_name) {
             new_handle = m.handle;
             break;
           }
@@ -754,14 +875,11 @@ std::uintptr_t VirtualDisplayManager::create_display(std::uint64_t link_id,
     bool tried_extend = false;
     for (int step = 0; step < 20; ++step) {
       std::this_thread::sleep_for(std::chrono::milliseconds(150));
-      for (const auto& m : enumerate_monitors()) {
-        if (before.count(m.handle) == 0) {
-          new_handle = m.handle;
-          new_name = m.name;
-          break;
-        }
-      }
-      if (new_handle != 0) {
+      if (const auto found = find_newly_created_virtual_monitor(
+              enumerate_monitors(), before_names);
+          found.has_value()) {
+        new_handle = found->handle;
+        new_name = found->name;
         break;
       }
       if (!tried_extend && step >= 3) {
@@ -774,6 +892,20 @@ std::uintptr_t VirtualDisplayManager::create_display(std::uint64_t link_id,
     log_out = "已通过 MttVDD 创建虚拟显示器 (count=" +
               std::to_string(target_count) + ")";
     if (new_handle != 0) {
+      if (enumerate_monitors().size() > 1) {
+        std::string topo_post;
+        if (ensure_extended_topology(topo_post, false) && !topo_post.empty()) {
+          log_out += "；" + topo_post;
+          if (!new_name.empty()) {
+            for (const auto& m : enumerate_monitors()) {
+              if (m.is_virtual && m.name == new_name) {
+                new_handle = m.handle;
+                break;
+              }
+            }
+          }
+        }
+      }
       const int applied_hz = apply_best_mode_for_monitor(
           new_handle, width, height, refresh_hz, log_out);
       if (applied_hz == 0) {
@@ -782,7 +914,7 @@ std::uintptr_t VirtualDisplayManager::create_display(std::uint64_t link_id,
       }
       if (!new_name.empty()) {
         for (const auto& m : enumerate_monitors()) {
-          if (m.name == new_name) {
+          if (m.is_virtual && m.name == new_name) {
             new_handle = m.handle;
             break;
           }

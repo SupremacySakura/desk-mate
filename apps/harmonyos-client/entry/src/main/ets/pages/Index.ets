@@ -32,6 +32,9 @@ import { display, UIContext, window } from '@kit.ArkUI';
 PersistentStorage.persistProp('deskMateShowFps', false);
 PersistentStorage.persistProp('deskMateCodec', 'auto');
 PersistentStorage.persistProp('deskMateRefreshHz', 0);
+PersistentStorage.persistProp('deskMateResolution', 'auto');
+PersistentStorage.persistProp('deskMateCustomWidth', 1920);
+PersistentStorage.persistProp('deskMateCustomHeight', 1080);
 PersistentStorage.persistProp('deskMateSafeAreaMode', 'auto');
 PersistentStorage.persistProp('deskMatePrivacyAccepted', false);
 
@@ -44,6 +47,8 @@ interface EngineSnapshot {
   preferredCodec: string;
   preferredRefreshHz?: number;
   preferredRefreshLabel?: string;
+  preferredResolution?: string;
+  displayResolution?: string;
   displayRefreshHz?: number;
   rxBytes: number;
   lifecycle: string;
@@ -76,6 +81,25 @@ interface RefreshOption {
   title: string;
   subtitle: string;
 }
+
+interface ResolutionOption {
+  value: string;
+  width: number;
+  height: number;
+  title: string;
+  subtitle: string;
+}
+
+const RESOLUTION_OPTIONS: Array<ResolutionOption> = [
+  { value: 'auto', width: 0, height: 0, title: '自适应', subtitle: '跟随屏幕' },
+  { value: '1280x720', width: 1280, height: 720, title: '1280×720', subtitle: '720p · 16:9' },
+  { value: '1920x1080', width: 1920, height: 1080, title: '1920×1080', subtitle: '1080p · 16:9' },
+  { value: '1920x1200', width: 1920, height: 1200, title: '1920×1200', subtitle: '1200p · 16:10' },
+  { value: '2560x1440', width: 2560, height: 1440, title: '2560×1440', subtitle: '2K · 16:9' },
+  { value: '2560x1600', width: 2560, height: 1600, title: '2560×1600', subtitle: '2.5K · 16:10' },
+  { value: '2160x1440', width: 2160, height: 1440, title: '2160×1440', subtitle: '3:2 高清' },
+  { value: 'custom', width: 0, height: 0, title: '自定义', subtitle: '手动输入' }
+];
 
 const REFRESH_OPTIONS: Array<RefreshOption> = [
   { value: 0, title: '自动', subtitle: '跟随屏幕' },
@@ -406,8 +430,14 @@ struct Index {
   @StorageLink('deskMateShowFps') private showFps: boolean = false;
   @StorageLink('deskMateCodec') private preferredCodec: string = 'auto';
   @StorageLink('deskMateRefreshHz') private preferredRefreshHz: number = 0;
+  @StorageLink('deskMateResolution') private preferredResolution: string = 'auto';
+  @StorageLink('deskMateCustomWidth') private customWidth: number = 1920;
+  @StorageLink('deskMateCustomHeight') private customHeight: number = 1080;
   @StorageLink('deskMateSafeAreaMode') private safeAreaMode: string = 'auto';
   @StorageLink('deskMatePrivacyAccepted') private privacyAccepted: boolean = false;
+  @State private customWidthDraft: string = '1920';
+  @State private customHeightDraft: string = '1080';
+  @State private customResolutionError: string = '';
   @State private privacyDeclined: boolean = false;
   @State private showConsentFullPolicy: boolean = false;
   @State private appVersionName: string = FALLBACK_VERSION_NAME;
@@ -420,6 +450,7 @@ struct Index {
   @State private droppedFrames: number = 0;
   @State private codecChangedWhileConnected: boolean = false;
   @State private refreshChangedWhileConnected: boolean = false;
+  @State private resolutionChangedWhileConnected: boolean = false;
   @State private safeAreaChangedWhileConnected: boolean = false;
   private readonly isPhone: boolean = isPhoneDevice();
   @State private windowWidthVp: number = isPhoneDevice() ? 390 : 1024;
@@ -468,6 +499,7 @@ struct Index {
         this.droppedFrames = 0;
         this.codecChangedWhileConnected = false;
         this.refreshChangedWhileConnected = false;
+        this.resolutionChangedWhileConnected = false;
         this.safeAreaChangedWhileConnected = false;
         this.lastRendered = 0;
         this.lastRxBytes = 0;
@@ -738,6 +770,96 @@ struct Index {
     }
   }
 
+  private normalizeResolutionKey(value: string): string {
+    const found: ResolutionOption | undefined =
+      RESOLUTION_OPTIONS.find((item: ResolutionOption) => item.value === value);
+    return found !== undefined ? found.value : 'auto';
+  }
+
+  private resolveTargetResolutionDims(): Array<number> {
+    const key: string = this.normalizeResolutionKey(this.preferredResolution);
+    if (key === 'auto') {
+      return [0, 0];
+    }
+    if (key === 'custom') {
+      const w: number = Math.min(3840, Math.max(640, Math.round(this.customWidth))) & ~1;
+      const h: number = Math.min(2160, Math.max(480, Math.round(this.customHeight))) & ~1;
+      return [Math.max(w, h), Math.min(w, h)];
+    }
+    const found: ResolutionOption | undefined =
+      RESOLUTION_OPTIONS.find((item: ResolutionOption) => item.value === key);
+    return found !== undefined ? [found.width, found.height] : [0, 0];
+  }
+
+  private resolutionDisplayName(): string {
+    const key: string = this.normalizeResolutionKey(this.preferredResolution);
+    if (key === 'auto') {
+      return '自适应（跟随屏幕）';
+    }
+    if (key === 'custom') {
+      const dims: Array<number> = this.resolveTargetResolutionDims();
+      return `自定义（${dims[0]}×${dims[1]}）`;
+    }
+    const found: ResolutionOption | undefined =
+      RESOLUTION_OPTIONS.find((item: ResolutionOption) => item.value === key);
+    return found !== undefined ? found.title : '自适应';
+  }
+
+  private syncPreferredResolutionToNative(): void {
+    const dims: Array<number> = this.resolveTargetResolutionDims();
+    native.setPreferredResolution(dims[0], dims[1]);
+  }
+
+  private selectResolution(key: string): void {
+    const normalized: string = this.normalizeResolutionKey(key);
+    this.customResolutionError = '';
+    if (normalized === 'custom') {
+      this.customWidthDraft = `${this.customWidth}`;
+      this.customHeightDraft = `${this.customHeight}`;
+    }
+    if (this.preferredResolution === normalized) {
+      return;
+    }
+    this.preferredResolution = normalized;
+    this.syncPreferredResolutionToNative();
+    if (this.link.state === 'connected') {
+      this.resolutionChangedWhileConnected = true;
+    }
+  }
+
+  private applyCustomResolution(): void {
+    const rawW: number = Number(this.customWidthDraft.trim());
+    const rawH: number = Number(this.customHeightDraft.trim());
+    if (!Number.isFinite(rawW) || !Number.isFinite(rawH) || rawW <= 0 || rawH <= 0) {
+      this.customResolutionError = '请输入有效的正整数宽高';
+      return;
+    }
+    const landW: number = Math.round(Math.max(rawW, rawH)) & ~1;
+    const landH: number = Math.round(Math.min(rawW, rawH)) & ~1;
+    if (landW < 640 || landW > 3840 || landH < 480 || landH > 2160) {
+      this.customResolutionError = '范围需在 640–3840 × 480–2160 之间';
+      return;
+    }
+    if (landW / landH > 3.5) {
+      this.customResolutionError = '长宽比不能超过 3.5:1';
+      return;
+    }
+    this.customResolutionError = '';
+    const changed: boolean =
+      this.preferredResolution !== 'custom' ||
+      this.customWidth !== landW ||
+      this.customHeight !== landH;
+    this.customWidth = landW;
+    this.customHeight = landH;
+    this.customWidthDraft = `${landW}`;
+    this.customHeightDraft = `${landH}`;
+    this.preferredResolution = 'custom';
+    this.syncPreferredResolutionToNative();
+    if (changed && this.link.state === 'connected') {
+      this.resolutionChangedWhileConnected = true;
+    }
+  }
+
   private loadBundleMetadata(): void {
     try {
       const info: bundleManager.BundleInfo =
@@ -759,7 +881,9 @@ struct Index {
   private triggerReconnect(forceHard: boolean = false): void {
     this.codecChangedWhileConnected = false;
     this.refreshChangedWhileConnected = false;
+    this.resolutionChangedWhileConnected = false;
     this.safeAreaChangedWhileConnected = false;
+    this.syncPreferredResolutionToNative();
     this.frameReady = false;
     this.fps = 0;
     this.bitrateMbps = 0;
@@ -957,8 +1081,11 @@ struct Index {
     this.loadBundleMetadata();
     this.reportDisplayMetricsSync();
     const metricsReady: Promise<void> = this.reportDisplayMetricsAsync();
+    this.customWidthDraft = `${this.customWidth}`;
+    this.customHeightDraft = `${this.customHeight}`;
     native.setPreferredCodec(this.preferredCodec);
     native.setPreferredRefreshHz(this.preferredRefreshHz);
+    this.syncPreferredResolutionToNative();
     window.getLastWindow(this.getUIContext().getHostContext()).then((appWindow: window.Window) => {
       this.mainWindow = appWindow;
       this.updateWindowMetrics(appWindow);
@@ -1210,6 +1337,7 @@ struct Index {
         { label: '连接状态', value: this.statusTitle() },
         { label: 'USB 链路', value: this.link.message },
         { label: '偏好编码', value: this.codecDisplayName(this.preferredCodec) },
+        { label: '目标分辨率', value: this.resolutionDisplayName() },
         { label: '目标帧率', value: this.refreshDisplayName(this.preferredRefreshHz) },
         { label: '会话快照', value: '暂无会话数据' }
       ];
@@ -1220,12 +1348,13 @@ struct Index {
     const outAvg: string = (parsed.decoderOutAvgGapMs || 0).toFixed(2);
     const outMax: string = (parsed.decoderOutMaxGapMs || 0).toFixed(2);
     const refreshLabel: string = parsed.preferredRefreshLabel || this.refreshDisplayName(this.preferredRefreshHz);
+    const resTargetLabel: string = this.resolutionDisplayName();
     return [
       { label: '连接状态', value: this.statusTitle() },
       { label: 'USB 链路', value: this.link.message },
       { label: '会话阶段', value: parsed.session },
       { label: '协商编码', value: `${parsed.codec || '未协商'}（偏好：${this.codecDisplayName(parsed.preferredCodec || this.preferredCodec)}）` },
-      { label: '输出规格', value: `${parsed.resolution || parsed.profile || '未协商'}（目标帧率：${refreshLabel} / 屏幕 ${parsed.displayRefreshHz || 0}Hz）` },
+      { label: '输出规格', value: `${parsed.resolution || parsed.profile || '未协商'}（目标：${resTargetLabel} · ${refreshLabel} / 屏幕 ${parsed.displayResolution || ''}@${parsed.displayRefreshHz || 0}Hz）` },
       { label: '实时性能', value: `${this.fps} FPS · ${this.bitrateMbps.toFixed(1)} Mbps` },
       { label: '解码抖动(5s)', value: `pushMax ${pushMax}ms · out ${outMin}/${outAvg}/${outMax}ms (${parsed.decoderFrames5s || 0}帧)` },
       { label: '帧统计', value: `收 ${parsed.framesReceived} · 交 ${parsed.decoderSubmitted} · 渲 ${parsed.decoderRendered} · 丢 ${dropped} · 错 ${parsed.decoderErrors || 0}` },
@@ -1691,6 +1820,131 @@ struct Index {
               this.triggerReconnect(false);
             })
         }
+      }
+
+      this.sectionHeader('输出分辨率')
+
+      Text(`当前目标：${this.resolutionDisplayName()}（默认自适应屏幕，支持常用比例与自定义尺寸）`)
+        .fontSize(12)
+        .fontColor($r('app.color.dm_ink_secondary'))
+        .width('100%')
+
+      Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.Start }) {
+        ForEach(RESOLUTION_OPTIONS, (option: ResolutionOption) => {
+          Button({ type: ButtonType.Normal }) {
+            Column({ space: 2 }) {
+              Text(option.title)
+                .fontSize(compact ? 12.5 : 13.5)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(this.preferredResolution === option.value ? $r('app.color.dm_accent') : $r('app.color.dm_ink'))
+              Text(option.value === 'custom' && this.preferredResolution === 'custom'
+                ? `${this.customWidth}×${this.customHeight}`
+                : option.subtitle)
+                .fontSize(compact ? 10 : 10.5)
+                .fontColor(this.preferredResolution === option.value ? $r('app.color.dm_accent') : $r('app.color.dm_ink_muted'))
+            }
+            .padding({ top: 9, bottom: 9, left: 12, right: 12 })
+            .backgroundColor(this.preferredResolution === option.value ? $r('app.color.dm_accent_soft') : $r('app.color.dm_surface'))
+            .border({
+              width: 0.8,
+              color: this.preferredResolution === option.value ? $r('app.color.dm_accent_border') : $r('app.color.dm_hairline')
+            })
+            .borderRadius(11)
+          }
+          .backgroundColor(Color.Transparent)
+          .margin({ right: 8, bottom: 8 })
+          .onClick(() => this.selectResolution(option.value))
+        }, (option: ResolutionOption) => `res:${option.value}:${this.preferredResolution === option.value}:${this.customWidth}x${this.customHeight}`)
+      }.width('100%')
+
+      if (this.preferredResolution === 'custom') {
+        Column({ space: 8 }) {
+          Row({ space: 8 }) {
+            TextInput({ text: this.customWidthDraft, placeholder: '宽 (640-3840)' })
+              .type(InputType.Number)
+              .layoutWeight(1)
+              .height(38)
+              .fontSize(13)
+              .fontColor($r('app.color.dm_ink'))
+              .backgroundColor($r('app.color.dm_canvas'))
+              .border({ width: 0.8, color: $r('app.color.dm_hairline') })
+              .borderRadius(10)
+              .padding({ left: 10, right: 10 })
+              .onChange((val: string) => {
+                this.customWidthDraft = val;
+                this.customResolutionError = '';
+              })
+
+            Text('×')
+              .fontSize(14)
+              .fontWeight(FontWeight.Medium)
+              .fontColor($r('app.color.dm_ink_muted'))
+
+            TextInput({ text: this.customHeightDraft, placeholder: '高 (480-2160)' })
+              .type(InputType.Number)
+              .layoutWeight(1)
+              .height(38)
+              .fontSize(13)
+              .fontColor($r('app.color.dm_ink'))
+              .backgroundColor($r('app.color.dm_canvas'))
+              .border({ width: 0.8, color: $r('app.color.dm_hairline') })
+              .borderRadius(10)
+              .padding({ left: 10, right: 10 })
+              .onChange((val: string) => {
+                this.customHeightDraft = val;
+                this.customResolutionError = '';
+              })
+
+            Button('应用', { type: ButtonType.Normal })
+              .height(38)
+              .padding({ left: 16, right: 16 })
+              .fontSize(12.5)
+              .fontWeight(FontWeight.Medium)
+              .fontColor($r('app.color.dm_accent_fg'))
+              .backgroundColor($r('app.color.dm_accent'))
+              .borderRadius(10)
+              .onClick(() => this.applyCustomResolution())
+          }
+          .width('100%')
+
+          Text(this.customResolutionError.length > 0
+            ? this.customResolutionError
+            : '范围 640–3840 × 480–2160，长宽比 ≤ 3.5:1，自动按横屏偶数对齐')
+            .fontSize(11)
+            .fontColor(this.customResolutionError.length > 0
+              ? $r('app.color.dm_danger')
+              : $r('app.color.dm_ink_muted'))
+        }
+        .width('100%')
+        .padding({ left: 12, right: 12, top: 10, bottom: 10 })
+        .backgroundColor($r('app.color.dm_surface'))
+        .border({ width: 0.8, color: $r('app.color.dm_hairline') })
+        .borderRadius(14)
+        .alignItems(HorizontalAlign.Start)
+      }
+
+      if (this.resolutionChangedWhileConnected && this.link.state === 'connected') {
+        Row({ space: 12 }) {
+          Text('分辨率设置已更新，重新连接 USB 会话后生效')
+            .fontSize(12)
+            .fontColor($r('app.color.dm_accent'))
+            .layoutWeight(1)
+          Button('立即重连', { type: ButtonType.Normal })
+            .height(32)
+            .padding({ left: 14, right: 14 })
+            .fontSize(12)
+            .fontColor($r('app.color.dm_accent_fg'))
+            .backgroundColor($r('app.color.dm_accent'))
+            .borderRadius(999)
+            .onClick(() => {
+              this.triggerReconnect(false);
+            })
+        }
+        .width('100%')
+        .padding({ left: 14, right: 14, top: 10, bottom: 10 })
+        .backgroundColor($r('app.color.dm_accent_soft'))
+        .border({ width: 0.8, color: $r('app.color.dm_accent_border') })
+        .borderRadius(14)
       }
 
       this.sectionHeader('输出帧率')

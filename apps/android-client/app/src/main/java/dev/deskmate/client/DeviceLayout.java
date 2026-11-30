@@ -301,10 +301,16 @@ final class DeviceLayout {
             safeBottom = vert;
         }
 
+        final int hudSafeLeft = safeLeft;
+        final int hudSafeRight = safeRight;
+        final int hudSafeTop = safeTop;
+        final int hudSafeBottom = safeBottom;
+
         if (SAFE_AREA_FULLSCREEN.equals(normalizedMode)) {
-            return new DisplayViewport(
-                0, 0, safeWinW, safeWinH,
-                safeLeft, safeRight, safeTop, safeBottom);
+            safeLeft = 0;
+            safeRight = 0;
+            safeTop = 0;
+            safeBottom = 0;
         }
 
         // Clamp total insets so we never invert or collapse the viewport on tiny split windows.
@@ -358,10 +364,10 @@ final class DeviceLayout {
             topPx,
             Math.max(1, viewW),
             Math.max(1, viewH),
-            safeLeft,
-            safeRight,
-            safeTop,
-            safeBottom);
+            hudSafeLeft,
+            hudSafeRight,
+            hudSafeTop,
+            hudSafeBottom);
     }
 
     @SuppressWarnings("deprecation")

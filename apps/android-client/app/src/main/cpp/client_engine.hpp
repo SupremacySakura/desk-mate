@@ -45,6 +45,7 @@ class ClientEngine {
   void set_display_metrics(int width, int height, int refresh_hz);
   void set_preferred_codec(const std::string& codec);
   void set_preferred_refresh_hz(int encoded_hz);
+  void set_preferred_resolution(int width, int height);
   void set_touch_enabled(bool enabled);
 
   // A full MotionEvent snapshot. TouchTracker diffs against the previous
@@ -66,6 +67,8 @@ class ClientEngine {
     std::string preferred_codec{"auto"};
     int preferred_refresh_hz{0};
     std::string preferred_refresh_label{"自动"};
+    std::string preferred_resolution{"auto"};
+    std::string display_resolution;
     int display_refresh_hz{60};
     std::string surface{"none"};
     std::string error;
@@ -142,6 +145,8 @@ class ClientEngine {
   std::string active_resolution_;
   std::string preferred_codec_{"auto"};
   int preferred_refresh_hz_{0};
+  int preferred_width_{0};
+  int preferred_height_{0};
   std::string last_error_;
   std::atomic<std::uint64_t> frames_{0};
   std::atomic<std::uint64_t> frames_received_{0};
