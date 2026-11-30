@@ -8,6 +8,7 @@ import android.content.res.ColorStateList;
 import android.content.res.Configuration;
 import android.graphics.Color;
 import android.graphics.Typeface;
+import android.hardware.display.DisplayManager;
 import android.hardware.usb.UsbAccessory;
 import android.os.Build;
 import android.os.Bundle;
@@ -24,6 +25,7 @@ import android.view.SurfaceHolder;
 import android.view.SurfaceView;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.WindowInsets;
 import android.view.WindowManager;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
@@ -49,6 +51,15 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private static final String KEY_SHOW_FPS = "deskMateShowFps";
     private static final String KEY_CODEC = "deskMateCodec";
     private static final String KEY_REFRESH_HZ = "deskMateRefreshHz";
+    private static final String KEY_SAFE_AREA_MODE = "deskMateSafeAreaMode";
+
+    private static final String[] SAFE_AREA_VALUES = {
+        DeviceLayout.SAFE_AREA_AUTO,
+        DeviceLayout.SAFE_AREA_SYMMETRIC,
+        DeviceLayout.SAFE_AREA_FULLSCREEN
+    };
+    private static final String[] SAFE_AREA_TITLES = { "自动避让", "对称居中", "全屏铺满" };
+    private static final String[] SAFE_AREA_SUBTITLES = { "避开挖孔与四角", "左右对称留边", "无安全区内缩" };
 
     private static final String[] CODEC_VALUES = { "auto", "hevc", "h264" };
     private static final String[] CODEC_TITLES = { "自动", "HEVC", "H.264" };
@@ -92,6 +103,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
 
     private StudioDrawables.Palette palette;
 
+    private View rootView;
     private SurfaceView surfaceView;
     private LinearLayout shellContainer;
     private LinearLayout headerContainer;
@@ -128,7 +140,31 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private SharedPreferences prefs;
     private boolean isPhone;
     private boolean compactLayout;
+    private WindowInsets lastWindowInsets;
     private DeviceLayout.SafeInsets safeInsets = new DeviceLayout.SafeInsets(0, 0, 0, 0);
+    private DeviceLayout.SafeInsets cutoutInsets = new DeviceLayout.SafeInsets(0, 0, 0, 0);
+    private int cornerRadiusPx;
+    private DisplayManager displayManager;
+    private final DisplayManager.DisplayListener displayListener = new DisplayManager.DisplayListener() {
+        @Override
+        public void onDisplayAdded(int displayId) {}
+
+        @Override
+        public void onDisplayRemoved(int displayId) {}
+
+        @Override
+        public void onDisplayChanged(int displayId) {
+            final Display current = currentDisplay();
+            if (current != null && current.getDisplayId() != displayId) {
+                return;
+            }
+            if (rootView != null) {
+                rootView.requestApplyInsets();
+            }
+            reportDisplayMetrics();
+            applyDisplayViewport();
+        }
+    };
 
     private Page page = Page.HOME;
     private AccessoryLink.Snapshot link =
@@ -142,8 +178,10 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private boolean showFps;
     private String preferredCodec = "auto";
     private int preferredRefreshHz = 0;
+    private String safeAreaMode = DeviceLayout.SAFE_AREA_AUTO;
     private boolean codecChangedWhileConnected;
     private boolean refreshChangedWhileConnected;
+    private boolean safeAreaChangedWhileConnected;
 
     private int fps;
     private double bitrateMbps;
@@ -180,6 +218,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private TextView whisperCodecView;
     private View whisperDotView;
     private final List<TextView> diagnosticValueViews = new ArrayList<>();
+    private final List<LinearLayout> safeAreaOptionCards = new ArrayList<>();
+    private final List<TextView> safeAreaOptionTitles = new ArrayList<>();
+    private final List<TextView> safeAreaOptionSubtitles = new ArrayList<>();
     private final List<LinearLayout> codecOptionCards = new ArrayList<>();
     private final List<TextView> codecOptionTitles = new ArrayList<>();
     private final List<TextView> codecOptionSubtitles = new ArrayList<>();
@@ -198,8 +239,13 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private String lastHudRes = "";
     private long lastHudDrops = -1L;
     private String lastBadgeStateKey = "";
+    private String lastSelectedSafeAreaCard;
     private String lastSelectedCodecCard;
     private String lastSelectedRefreshCard;
+    private int lastSurfaceLeft = Integer.MIN_VALUE;
+    private int lastSurfaceTop = Integer.MIN_VALUE;
+    private int lastSurfaceWidth = Integer.MIN_VALUE;
+    private int lastSurfaceHeight = Integer.MIN_VALUE;
 
     private final Runnable refreshTick = new Runnable() {
         @Override
@@ -231,10 +277,13 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         showFps = prefs.getBoolean(KEY_SHOW_FPS, false);
         preferredCodec = normalizeCodec(prefs.getString(KEY_CODEC, "auto"));
         preferredRefreshHz = normalizeRefreshHz(prefs.getInt(KEY_REFRESH_HZ, 0));
+        safeAreaMode = DeviceLayout.normalizeSafeAreaMode(
+            prefs.getString(KEY_SAFE_AREA_MODE, DeviceLayout.SAFE_AREA_AUTO));
         isPhone = DeviceLayout.isPhoneDevice(this);
         compactLayout = DeviceLayout.isCompactLayout(this);
+        cornerRadiusPx = DeviceLayout.readRoundedCornerRadiusPx(this, null, isPhone);
 
-        final View root = findViewById(R.id.root);
+        rootView = findViewById(R.id.root);
         surfaceView = findViewById(R.id.video_surface);
         shellContainer = findViewById(R.id.shell_container);
         displayHudContainer = findViewById(R.id.display_hud);
@@ -245,16 +294,34 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         initShellSkeleton();
         initDisplayHud();
 
-        root.setOnApplyWindowInsetsListener((v, insets) -> {
+        rootView.setOnApplyWindowInsetsListener((v, insets) -> {
+            lastWindowInsets = insets;
             safeInsets = DeviceLayout.readSafeInsets(insets);
+            cutoutInsets = DeviceLayout.readCutoutInsets(insets);
+            cornerRadiusPx = DeviceLayout.readRoundedCornerRadiusPx(this, insets, isPhone);
+            reportDisplayMetrics();
             applyChromeInsets();
+            applyDisplayViewport();
             return insets;
         });
+        rootView.addOnLayoutChangeListener((v, left, top, right, bottom,
+                                            oldLeft, oldTop, oldRight, oldBottom) -> {
+            if ((right - left) != (oldRight - oldLeft) ||
+                (bottom - top) != (oldBottom - oldTop)) {
+                applyDisplayViewport();
+            }
+        });
+
+        displayManager = (DisplayManager) getSystemService(Context.DISPLAY_SERVICE);
+        if (displayManager != null) {
+            displayManager.registerDisplayListener(displayListener, handler);
+        }
 
         surfaceView.getHolder().addCallback(this);
         surfaceView.setOnTouchListener((view, event) -> handleTouch(event));
 
         nativeHandle = NativeBridge.create();
+        reportDisplayMetrics();
         NativeBridge.setPreferredCodec(nativeHandle, preferredCodec);
         NativeBridge.setPreferredRefreshHz(nativeHandle, preferredRefreshHz);
         NativeBridge.setTouchEnabled(nativeHandle, false);
@@ -331,8 +398,13 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             bottomDivider.setBackgroundColor(palette.hairline);
         }
         DeviceLayout.applyWindowPresentation(this, isPhone, page == Page.DISPLAY);
+        if (rootView != null) {
+            rootView.requestApplyInsets();
+        }
+        reportDisplayMetrics();
         renderAll();
         applyChromeInsets();
+        applyDisplayViewport();
     }
 
     @Override
@@ -483,6 +555,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private void triggerReconnect() {
         codecChangedWhileConnected = false;
         refreshChangedWhileConnected = false;
+        safeAreaChangedWhileConnected = false;
+        reportDisplayMetrics();
         if (link.state == AccessoryLink.State.CONNECTED && started && nativeHandle != 0L) {
             if (NativeBridge.reconnectSession(nativeHandle)) {
                 frameReady = false;
@@ -516,6 +590,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         droppedFrames = 0L;
         codecChangedWhileConnected = false;
         refreshChangedWhileConnected = false;
+        safeAreaChangedWhileConnected = false;
         lastRendered = 0L;
         lastRxBytes = 0L;
         lastSampleAt = 0L;
@@ -695,9 +770,13 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             droppedFrames = 0L;
             return;
         }
+        final String prevResolution = activeResolution;
         activeCodec = parsed.codec != null ? parsed.codec : "";
         activeResolution = parsed.resolution != null ? parsed.resolution : "";
         droppedFrames = parsed.framesDropped + parsed.decoderDropped;
+        if (page == Page.DISPLAY && !TextUtils.equals(prevResolution, activeResolution)) {
+            applyDisplayViewport();
+        }
 
         final long now = System.currentTimeMillis();
         final long rendered = parsed.decoderRendered;
@@ -731,6 +810,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         lastStructureKey = "";
         renderAll();
         applyChromeInsets();
+        applyDisplayViewport();
         if (leavingDisplay) {
             handler.removeCallbacks(refreshTick);
             handler.post(refreshTick);
@@ -798,6 +878,96 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         renderAll();
     }
 
+    private void selectSafeAreaMode(String mode) {
+        final String normalized = DeviceLayout.normalizeSafeAreaMode(mode);
+        if (safeAreaMode.equals(normalized)) {
+            return;
+        }
+        safeAreaMode = normalized;
+        prefs.edit().putString(KEY_SAFE_AREA_MODE, normalized).apply();
+        reportDisplayMetrics();
+        applyDisplayViewport();
+        if (link.state == AccessoryLink.State.CONNECTED) {
+            safeAreaChangedWhileConnected = true;
+        }
+        renderAll();
+    }
+
+    private DeviceLayout.DisplayViewport currentDisplayViewport() {
+        int winW = rootView != null ? rootView.getWidth() : 0;
+        int winH = rootView != null ? rootView.getHeight() : 0;
+        if (winW <= 0 || winH <= 0) {
+            winW = getResources().getDisplayMetrics().widthPixels;
+            winH = getResources().getDisplayMetrics().heightPixels;
+        }
+        if (page != Page.DISPLAY) {
+            return new DeviceLayout.DisplayViewport(
+                0, 0, Math.max(1, winW), Math.max(1, winH),
+                safeInsets.left, safeInsets.right, safeInsets.top, safeInsets.bottom);
+        }
+        return DeviceLayout.computeDisplayViewport(
+            winW,
+            winH,
+            cutoutInsets,
+            cornerRadiusPx,
+            DeviceLayout.safeDensity(this),
+            isPhone,
+            safeAreaMode,
+            activeResolution);
+    }
+
+    private void applyDisplayViewport() {
+        if (surfaceView == null) {
+            return;
+        }
+        final int targetLeft;
+        final int targetTop;
+        final int targetWidth;
+        final int targetHeight;
+        final DeviceLayout.DisplayViewport vp = currentDisplayViewport();
+        if (page != Page.DISPLAY) {
+            targetLeft = 0;
+            targetTop = 0;
+            targetWidth = ViewGroup.LayoutParams.MATCH_PARENT;
+            targetHeight = ViewGroup.LayoutParams.MATCH_PARENT;
+        } else {
+            targetLeft = vp.leftPx;
+            targetTop = vp.topPx;
+            targetWidth = vp.widthPx;
+            targetHeight = vp.heightPx;
+        }
+        if (targetLeft != lastSurfaceLeft || targetTop != lastSurfaceTop ||
+            targetWidth != lastSurfaceWidth || targetHeight != lastSurfaceHeight) {
+            lastSurfaceLeft = targetLeft;
+            lastSurfaceTop = targetTop;
+            lastSurfaceWidth = targetWidth;
+            lastSurfaceHeight = targetHeight;
+            final FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                targetWidth, targetHeight, Gravity.TOP | Gravity.LEFT);
+            lp.leftMargin = targetLeft;
+            lp.topMargin = targetTop;
+            surfaceView.setLayoutParams(lp);
+        }
+        if (displayHudContainer != null) {
+            displayHudContainer.setPadding(
+                Math.max(dp(14f), vp.safeLeftPx + dp(6f)),
+                Math.max(dp(10f), vp.safeTopPx + dp(8f)),
+                Math.max(dp(14f), vp.safeRightPx + dp(6f)),
+                0);
+        }
+    }
+
+    private void reportDisplayMetrics() {
+        if (nativeHandle == 0L) {
+            return;
+        }
+        final DeviceLayout.DisplayMetricsPx metrics =
+            DeviceLayout.computeLandscapeDisplayMetricsPx(
+                this, lastWindowInsets, isPhone, safeAreaMode, Math.round(currentRefreshHz()));
+        NativeBridge.setDisplayMetrics(
+            nativeHandle, metrics.widthPx, metrics.heightPx, metrics.refreshHz);
+    }
+
     private void applyChromeInsets() {
         if (headerContainer != null) {
             if (compactLayout) {
@@ -827,10 +997,11 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             }
         }
         if (displayHudContainer != null) {
+            final DeviceLayout.DisplayViewport vp = currentDisplayViewport();
             displayHudContainer.setPadding(
-                Math.max(dp(14f), safeInsets.left + dp(8f)),
-                Math.max(dp(12f), safeInsets.top + dp(6f)),
-                Math.max(dp(14f), safeInsets.right + dp(8f)),
+                Math.max(dp(14f), vp.safeLeftPx + dp(6f)),
+                Math.max(dp(10f), vp.safeTopPx + dp(8f)),
+                Math.max(dp(14f), vp.safeRightPx + dp(6f)),
                 0);
         }
     }
@@ -839,6 +1010,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         if (page == Page.DISPLAY) {
             shellContainer.setVisibility(View.GONE);
             displayHudContainer.setVisibility(View.VISIBLE);
+            applyDisplayViewport();
             updateDisplayHudState();
             return;
         }
@@ -849,7 +1021,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         final String structureKey = palette.dark + "|" + compactLayout + "|" + page.name()
             + "|" + link.state.name() + "|" + frameReady + "|" + isDisconnected()
             + "|" + isPeerDisconnected() + "|" + codecChangedWhileConnected
-            + "|" + refreshChangedWhileConnected + "|" + isPhone;
+            + "|" + refreshChangedWhileConnected + "|" + safeAreaChangedWhileConnected
+            + "|" + isPhone;
         if (!structureKey.equals(lastStructureKey)) {
             lastStructureKey = structureKey;
             rebuildShellViews();
@@ -921,6 +1094,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
 
     private void rebuildShellViews() {
         lastBadgeStateKey = "";
+        lastSelectedSafeAreaCard = null;
         lastSelectedCodecCard = null;
         schematicView = null;
         topStatusTextView = null;
@@ -937,6 +1111,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         whisperCodecView = null;
         whisperDotView = null;
         diagnosticValueViews.clear();
+        safeAreaOptionCards.clear();
+        safeAreaOptionTitles.clear();
+        safeAreaOptionSubtitles.clear();
         codecOptionCards.clear();
         codecOptionTitles.clear();
         codecOptionSubtitles.clear();
@@ -1413,6 +1590,87 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             parent.addView(oriCard, bottomMarginLp(14f));
         }
 
+        parent.addView(makeSectionHeader("画面安全区"), bottomMarginLp(6f));
+
+        final TextView safeAreaHint = new TextView(this);
+        safeAreaHint.setText("避让屏幕四角大 R 角与前置摄像头挖孔；切换模式后重连 USB 可同步调整扩展屏比例");
+        safeAreaHint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        safeAreaHint.setLineSpacing(dp(2f), 1.0f);
+        safeAreaHint.setTextColor(palette.inkSecondary);
+        parent.addView(safeAreaHint, bottomMarginLp(10f));
+
+        final LinearLayout safeAreaRow = new LinearLayout(this);
+        safeAreaRow.setOrientation(LinearLayout.HORIZONTAL);
+        for (int index = 0; index < SAFE_AREA_VALUES.length; index++) {
+            final String val = SAFE_AREA_VALUES[index];
+            final LinearLayout card = new LinearLayout(this);
+            card.setOrientation(LinearLayout.VERTICAL);
+            card.setGravity(Gravity.CENTER_HORIZONTAL);
+            card.setPadding(
+                dp(compact ? 4f : 8f), dp(11f),
+                dp(compact ? 4f : 8f), dp(11f));
+
+            final TextView titleTv = new TextView(this);
+            titleTv.setText(SAFE_AREA_TITLES[index]);
+            titleTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, compact ? 12.5f : 13.5f);
+            titleTv.setGravity(Gravity.CENTER_HORIZONTAL);
+            card.addView(titleTv, bottomMarginLp(4f));
+
+            final TextView subTv = new TextView(this);
+            subTv.setText(SAFE_AREA_SUBTITLES[index]);
+            subTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, compact ? 10f : 11f);
+            subTv.setGravity(Gravity.CENTER_HORIZONTAL);
+            card.addView(subTv, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+            card.setOnClickListener(v -> selectSafeAreaMode(val));
+
+            safeAreaOptionCards.add(card);
+            safeAreaOptionTitles.add(titleTv);
+            safeAreaOptionSubtitles.add(subTv);
+
+            final LinearLayout.LayoutParams cardLp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            if (index + 1 < SAFE_AREA_VALUES.length) {
+                cardLp.rightMargin = dp(compact ? 8f : 10f);
+            }
+            safeAreaRow.addView(card, cardLp);
+        }
+        parent.addView(safeAreaRow, bottomMarginLp(12f));
+
+        if (safeAreaChangedWhileConnected && link.state == AccessoryLink.State.CONNECTED) {
+            final LinearLayout banner = new LinearLayout(this);
+            banner.setOrientation(LinearLayout.HORIZONTAL);
+            banner.setGravity(Gravity.CENTER_VERTICAL);
+            banner.setPadding(dp(14f), dp(10f), dp(14f), dp(10f));
+            banner.setBackground(StudioDrawables.card(
+                this, palette.accentSoft, palette.accentBorder, 14f, 0.8f));
+
+            final TextView msg = new TextView(this);
+            msg.setText("安全区显示已生效；重连 USB 会话可同步调整扩展屏分辨率");
+            msg.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+            msg.setTextColor(palette.accent);
+            final LinearLayout.LayoutParams msgLp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            msgLp.rightMargin = dp(12f);
+            banner.addView(msg, msgLp);
+
+            final TextView reconnBtn = new TextView(this);
+            reconnBtn.setText("立即重连");
+            reconnBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+            reconnBtn.setTypeface(Typeface.DEFAULT_BOLD);
+            reconnBtn.setTextColor(palette.accentFg);
+            reconnBtn.setGravity(Gravity.CENTER);
+            reconnBtn.setPadding(dp(14f), 0, dp(14f), 0);
+            reconnBtn.setBackground(StudioDrawables.pill(
+                this, palette.accent, Color.TRANSPARENT, 0f));
+            reconnBtn.setOnClickListener(v -> triggerReconnect());
+            banner.addView(reconnBtn, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(32f)));
+
+            parent.addView(banner, bottomMarginLp(14f));
+        }
+
         parent.addView(makeSectionHeader("视频编码格式"), bottomMarginLp(6f));
 
         settingsCodecHintView = new TextView(this);
@@ -1869,6 +2127,21 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 setTextIfChanged(settingsCodecHintView, "选择传输编码偏好，默认自动优先使用 HEVC 硬件解码");
             }
         }
+        final String safeAreaRenderKey = palette.dark + "|" + safeAreaMode;
+        if (!safeAreaRenderKey.equals(lastSelectedSafeAreaCard)) {
+            lastSelectedSafeAreaCard = safeAreaRenderKey;
+            for (int index = 0; index < safeAreaOptionCards.size() && index < SAFE_AREA_VALUES.length; index++) {
+                final boolean selected = safeAreaMode.equals(SAFE_AREA_VALUES[index]);
+                safeAreaOptionCards.get(index).setBackground(StudioDrawables.card(
+                    this,
+                    selected ? palette.accentSoft : palette.surface,
+                    selected ? palette.accentBorder : palette.hairline,
+                    11f, 0.8f));
+                safeAreaOptionTitles.get(index).setTypeface(selected ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+                safeAreaOptionTitles.get(index).setTextColor(selected ? palette.accent : palette.ink);
+                safeAreaOptionSubtitles.get(index).setTextColor(selected ? palette.accent : palette.inkMuted);
+            }
+        }
         final String codecRenderKey = palette.dark + "|" + preferredCodec;
         if (!codecRenderKey.equals(lastSelectedCodecCard)) {
             lastSelectedCodecCard = codecRenderKey;
@@ -2224,17 +2497,21 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         if (started || pendingDescriptor == null || surface == null || !surface.isValid()) {
             return;
         }
-        final int width = surfaceView.getWidth();
-        final int height = surfaceView.getHeight();
-        if (width <= 0 || height <= 0) {
+        final int surfaceWidth = surfaceView.getWidth();
+        final int surfaceHeight = surfaceView.getHeight();
+        if (surfaceWidth <= 0 || surfaceHeight <= 0) {
             return;
         }
-        final int refreshHz = Math.round(currentRefreshHz());
+        final DeviceLayout.DisplayMetricsPx metrics =
+            DeviceLayout.computeLandscapeDisplayMetricsPx(
+                this, lastWindowInsets, isPhone, safeAreaMode, Math.round(currentRefreshHz()));
         NativeBridge.setPreferredCodec(nativeHandle, preferredCodec);
         NativeBridge.setPreferredRefreshHz(nativeHandle, preferredRefreshHz);
-        NativeBridge.setViewport(nativeHandle, width, height);
+        NativeBridge.setDisplayMetrics(
+            nativeHandle, metrics.widthPx, metrics.heightPx, metrics.refreshHz);
         started = NativeBridge.start(nativeHandle, pendingDescriptor.getFd(),
-                                     surface, width, height, refreshHz);
+                                     surface, metrics.widthPx, metrics.heightPx, metrics.refreshHz);
+        NativeBridge.setViewport(nativeHandle, surfaceWidth, surfaceHeight);
         if (!started) {
             link = new AccessoryLink.Snapshot(
                 AccessoryLink.State.ERROR, "failed to start native client engine", -1);
@@ -2245,13 +2522,17 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     }
 
     @SuppressWarnings("deprecation")
-    private float currentRefreshHz() {
-        final Display display;
+    private Display currentDisplay() {
         if (Build.VERSION.SDK_INT >= 30) {
-            display = getDisplay();
-        } else {
-            display = ((WindowManager) getSystemService(Context.WINDOW_SERVICE)).getDefaultDisplay();
+            return getDisplay();
         }
+        final WindowManager wm = (WindowManager) getSystemService(Context.WINDOW_SERVICE);
+        return wm != null ? wm.getDefaultDisplay() : null;
+    }
+
+    @SuppressWarnings("deprecation")
+    private float currentRefreshHz() {
+        final Display display = currentDisplay();
         if (display == null) {
             return 60.0f;
         }
@@ -2398,6 +2679,10 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     protected void onDestroy() {
         handler.removeCallbacks(refreshTick);
         handler.removeCallbacks(retryAccessory);
+        if (displayManager != null) {
+            displayManager.unregisterDisplayListener(displayListener);
+            displayManager = null;
+        }
         if (nativeHandle != 0L) {
             NativeBridge.setTouchEnabled(nativeHandle, false);
         }

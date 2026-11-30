@@ -42,6 +42,7 @@ class ClientEngine {
 
   void set_surface(ANativeWindow* window);
   void set_viewport(int width, int height);
+  void set_display_metrics(int width, int height, int refresh_hz);
   void set_preferred_codec(const std::string& codec);
   void set_preferred_refresh_hz(int encoded_hz);
   void set_touch_enabled(bool enabled);

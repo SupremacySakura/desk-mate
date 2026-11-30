@@ -161,6 +161,16 @@ Java_dev_deskmate_client_NativeBridge_setViewport(JNIEnv*, jobject,
 }
 
 JNIEXPORT void JNICALL
+Java_dev_deskmate_client_NativeBridge_setDisplayMetrics(JNIEnv*, jobject,
+                                                        jlong handle,
+                                                        jint width, jint height,
+                                                        jint refresh_hz) {
+  if (auto* engine = from_handle(handle); engine != nullptr) {
+    engine->set_display_metrics(width, height, refresh_hz);
+  }
+}
+
+JNIEXPORT void JNICALL
 Java_dev_deskmate_client_NativeBridge_setPreferredCodec(JNIEnv* env, jobject,
                                                         jlong handle,
                                                         jstring codec) {

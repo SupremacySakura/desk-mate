@@ -31,6 +31,9 @@ final class NativeBridge {
 
     static native void setViewport(long handle, int width, int height);
 
+    static native void setDisplayMetrics(long handle, int width, int height,
+                                         int refreshHz);
+
     static native void setPreferredCodec(long handle, String codec);
 
     static native void setPreferredRefreshHz(long handle, int refreshHz);

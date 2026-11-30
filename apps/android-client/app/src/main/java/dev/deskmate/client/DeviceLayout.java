@@ -5,21 +5,34 @@ import android.content.Context;
 import android.content.pm.ActivityInfo;
 import android.content.res.Configuration;
 import android.graphics.Color;
+import android.graphics.Insets;
 import android.graphics.Rect;
 import android.os.Build;
 import android.util.DisplayMetrics;
+import android.view.Display;
 import android.view.DisplayCutout;
+import android.view.RoundedCorner;
 import android.view.View;
 import android.view.Window;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.view.WindowMetrics;
 
+import java.util.List;
+
 /**
  * Responsive device classification, orientation policy, and safe-area helpers
  * mirroring HarmonyOS DeviceLayout.ets.
  */
 final class DeviceLayout {
+    static final String SAFE_AREA_AUTO = "auto";
+    static final String SAFE_AREA_SYMMETRIC = "symmetric";
+    static final String SAFE_AREA_FULLSCREEN = "fullscreen";
+
+    private static final float DEFAULT_PHONE_CORNER_RADIUS_DP = 28f;
+    private static final float MIN_PHONE_CORNER_RADIUS_DP = 24f;
+    private static final float MAX_PHONE_CORNER_RADIUS_DP = 56f;
+
     static final class SafeInsets {
         final int top;
         final int bottom;
@@ -34,7 +47,49 @@ final class DeviceLayout {
         }
     }
 
+    static final class DisplayViewport {
+        final int leftPx;
+        final int topPx;
+        final int widthPx;
+        final int heightPx;
+        final int safeLeftPx;
+        final int safeRightPx;
+        final int safeTopPx;
+        final int safeBottomPx;
+
+        DisplayViewport(int leftPx, int topPx, int widthPx, int heightPx,
+                        int safeLeftPx, int safeRightPx, int safeTopPx, int safeBottomPx) {
+            this.leftPx = leftPx;
+            this.topPx = topPx;
+            this.widthPx = widthPx;
+            this.heightPx = heightPx;
+            this.safeLeftPx = safeLeftPx;
+            this.safeRightPx = safeRightPx;
+            this.safeTopPx = safeTopPx;
+            this.safeBottomPx = safeBottomPx;
+        }
+    }
+
+    static final class DisplayMetricsPx {
+        final int widthPx;
+        final int heightPx;
+        final int refreshHz;
+
+        DisplayMetricsPx(int widthPx, int heightPx, int refreshHz) {
+            this.widthPx = widthPx;
+            this.heightPx = heightPx;
+            this.refreshHz = refreshHz;
+        }
+    }
+
     private DeviceLayout() {}
+
+    static String normalizeSafeAreaMode(String value) {
+        if (SAFE_AREA_SYMMETRIC.equals(value) || SAFE_AREA_FULLSCREEN.equals(value)) {
+            return value;
+        }
+        return SAFE_AREA_AUTO;
+    }
 
     static boolean isDarkMode(Context context) {
         final int nightMode = context.getResources().getConfiguration().uiMode
@@ -51,6 +106,11 @@ final class DeviceLayout {
         return windowWidthDp(activity) < 600f;
     }
 
+    static float safeDensity(Context context) {
+        final float d = context.getResources().getDisplayMetrics().density;
+        return d > 0f ? d : 3f;
+    }
+
     static float windowWidthDp(Activity activity) {
         final float density = activity.getResources().getDisplayMetrics().density;
         if (density <= 0f) {
@@ -65,7 +125,7 @@ final class DeviceLayout {
         }
         final DisplayMetrics dm = new DisplayMetrics();
         @SuppressWarnings("deprecation")
-        final android.view.Display display = activity.getWindowManager().getDefaultDisplay();
+        final Display display = activity.getWindowManager().getDefaultDisplay();
         if (display != null) {
             @SuppressWarnings("deprecation")
             final Runnable ignore = () -> display.getMetrics(dm);
@@ -91,7 +151,7 @@ final class DeviceLayout {
             return new SafeInsets(0, 0, 0, 0);
         }
         if (Build.VERSION.SDK_INT >= 30) {
-            final android.graphics.Insets sys = insets.getInsetsIgnoringVisibility(
+            final Insets sys = insets.getInsetsIgnoringVisibility(
                 WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
             return new SafeInsets(
                 Math.max(0, sys.top),
@@ -117,6 +177,321 @@ final class DeviceLayout {
             }
         }
         return new SafeInsets(top, bottom, left, right);
+    }
+
+    static SafeInsets readCutoutInsets(WindowInsets insets) {
+        if (insets == null) {
+            return new SafeInsets(0, 0, 0, 0);
+        }
+        if (Build.VERSION.SDK_INT >= 30) {
+            final Insets cut = insets.getInsetsIgnoringVisibility(WindowInsets.Type.displayCutout());
+            return new SafeInsets(
+                Math.max(0, cut.top),
+                Math.max(0, cut.bottom),
+                Math.max(0, cut.left),
+                Math.max(0, cut.right));
+        }
+        if (Build.VERSION.SDK_INT >= 28) {
+            final DisplayCutout cutout = insets.getDisplayCutout();
+            if (cutout != null) {
+                return new SafeInsets(
+                    Math.max(0, cutout.getSafeInsetTop()),
+                    Math.max(0, cutout.getSafeInsetBottom()),
+                    Math.max(0, cutout.getSafeInsetLeft()),
+                    Math.max(0, cutout.getSafeInsetRight()));
+            }
+        }
+        return new SafeInsets(0, 0, 0, 0);
+    }
+
+    static int readRoundedCornerRadiusPx(Activity activity, WindowInsets insets, boolean isPhone) {
+        if (!isPhone) {
+            return 0;
+        }
+        final float density = safeDensity(activity);
+        int maxRadiusPx = 0;
+        if (Build.VERSION.SDK_INT >= 31) {
+            final int[] positions = {
+                RoundedCorner.POSITION_TOP_LEFT,
+                RoundedCorner.POSITION_TOP_RIGHT,
+                RoundedCorner.POSITION_BOTTOM_RIGHT,
+                RoundedCorner.POSITION_BOTTOM_LEFT
+            };
+            if (insets != null) {
+                for (int pos : positions) {
+                    final RoundedCorner corner = insets.getRoundedCorner(pos);
+                    if (corner != null && corner.getRadius() > maxRadiusPx) {
+                        maxRadiusPx = corner.getRadius();
+                    }
+                }
+            }
+            if (maxRadiusPx <= 0) {
+                final Display display = activity.getDisplay();
+                if (display != null) {
+                    for (int pos : positions) {
+                        final RoundedCorner corner = display.getRoundedCorner(pos);
+                        if (corner != null && corner.getRadius() > maxRadiusPx) {
+                            maxRadiusPx = corner.getRadius();
+                        }
+                    }
+                }
+            }
+        }
+        if (maxRadiusPx > 0) {
+            final int minPx = Math.round(MIN_PHONE_CORNER_RADIUS_DP * density);
+            final int maxPx = Math.round(MAX_PHONE_CORNER_RADIUS_DP * density);
+            return Math.min(maxPx, Math.max(minPx, maxRadiusPx));
+        }
+        return Math.round(DEFAULT_PHONE_CORNER_RADIUS_DP * density);
+    }
+
+    private static int[] parseResolutionDimensions(String resolution) {
+        if (resolution == null || resolution.isEmpty()) {
+            return new int[] { 0, 0 };
+        }
+        final int atIndex = resolution.indexOf('@');
+        final String dimsPart = atIndex >= 0 ? resolution.substring(0, atIndex) : resolution;
+        final int xIndex = dimsPart.indexOf('x');
+        if (xIndex <= 0 || xIndex + 1 >= dimsPart.length()) {
+            return new int[] { 0, 0 };
+        }
+        try {
+            final int w = Integer.parseInt(dimsPart.substring(0, xIndex).trim());
+            final int h = Integer.parseInt(dimsPart.substring(xIndex + 1).trim());
+            if (w > 0 && h > 0) {
+                return new int[] { w, h };
+            }
+        } catch (NumberFormatException ignored) {
+            // Ignore malformed resolution strings.
+        }
+        return new int[] { 0, 0 };
+    }
+
+    static DisplayViewport computeDisplayViewport(
+        int windowWidthPx,
+        int windowHeightPx,
+        SafeInsets cutoutPx,
+        int cornerRadiusPx,
+        float density,
+        boolean isPhone,
+        String mode,
+        String activeResolution
+    ) {
+        final int safeWinW = Math.max(1, windowWidthPx);
+        final int safeWinH = Math.max(1, windowHeightPx);
+        final float safeDens = density > 0f ? density : 3f;
+        final SafeInsets cut = cutoutPx != null ? cutoutPx : new SafeInsets(0, 0, 0, 0);
+        final String normalizedMode = normalizeSafeAreaMode(mode);
+
+        final int pad4Px = Math.round(4f * safeDens);
+        final int pad2Px = Math.round(2f * safeDens);
+        final int cornerSafePx = isPhone ? Math.round(cornerRadiusPx * 1.05f) + pad2Px : 0;
+
+        int safeLeft = Math.max(cut.left > 0 ? cut.left + pad4Px : 0, cornerSafePx);
+        int safeRight = Math.max(cut.right > 0 ? cut.right + pad4Px : 0, cornerSafePx);
+        int safeTop = cut.top > 0 ? cut.top + pad2Px : 0;
+        int safeBottom = cut.bottom > 0 ? cut.bottom + pad2Px : 0;
+
+        if (SAFE_AREA_SYMMETRIC.equals(normalizedMode)) {
+            final int horiz = Math.max(safeLeft, safeRight);
+            final int vert = Math.max(safeTop, safeBottom);
+            safeLeft = horiz;
+            safeRight = horiz;
+            safeTop = vert;
+            safeBottom = vert;
+        }
+
+        if (SAFE_AREA_FULLSCREEN.equals(normalizedMode)) {
+            return new DisplayViewport(
+                0, 0, safeWinW, safeWinH,
+                safeLeft, safeRight, safeTop, safeBottom);
+        }
+
+        // Clamp total insets so we never invert or collapse the viewport on tiny split windows.
+        final int minViewportPx = Math.round(120f * safeDens);
+        final int maxHoriz = Math.max(0, safeWinW - minViewportPx);
+        if (safeLeft + safeRight > maxHoriz && safeLeft + safeRight > 0) {
+            final double scale = (double) maxHoriz / (double) (safeLeft + safeRight);
+            safeLeft = (int) Math.floor(safeLeft * scale);
+            safeRight = (int) Math.floor(safeRight * scale);
+        }
+        final int maxVert = Math.max(0, safeWinH - minViewportPx);
+        if (safeTop + safeBottom > maxVert && safeTop + safeBottom > 0) {
+            final double scale = (double) maxVert / (double) (safeTop + safeBottom);
+            safeTop = (int) Math.floor(safeTop * scale);
+            safeBottom = (int) Math.floor(safeBottom * scale);
+        }
+
+        final int availW = Math.max(1, safeWinW - safeLeft - safeRight);
+        final int availH = Math.max(1, safeWinH - safeTop - safeBottom);
+
+        final int[] parsedDims = parseResolutionDimensions(activeResolution);
+        final int streamW = parsedDims[0];
+        final int streamH = parsedDims[1];
+
+        int viewW = availW;
+        int viewH = availH;
+        int leftPx = safeLeft;
+        int topPx = safeTop;
+
+        if (streamW > 0 && streamH > 0) {
+            final double streamAspect = (double) streamW / (double) streamH;
+            final double availAspect = (double) availW / (double) availH;
+            final double aspectDiffRatio = Math.abs(availAspect - streamAspect) / streamAspect;
+            if (aspectDiffRatio > 0.018) {
+                if (streamAspect > availAspect) {
+                    viewW = availW;
+                    viewH = Math.max(1, (int) Math.round(availW / streamAspect));
+                    leftPx = safeLeft;
+                    topPx = safeTop + (availH - viewH) / 2;
+                } else {
+                    viewH = availH;
+                    viewW = Math.max(1, (int) Math.round(availH * streamAspect));
+                    leftPx = safeLeft + (availW - viewW) / 2;
+                    topPx = safeTop;
+                }
+            }
+        }
+
+        return new DisplayViewport(
+            leftPx,
+            topPx,
+            Math.max(1, viewW),
+            Math.max(1, viewH),
+            safeLeft,
+            safeRight,
+            safeTop,
+            safeBottom);
+    }
+
+    @SuppressWarnings("deprecation")
+    static DisplayMetricsPx computeLandscapeDisplayMetricsPx(
+        Activity activity,
+        WindowInsets insets,
+        boolean isPhone,
+        String mode,
+        int refreshHz
+    ) {
+        int rawW = 0;
+        int rawH = 0;
+        if (Build.VERSION.SDK_INT >= 30) {
+            final Rect bounds = activity.getWindowManager().getMaximumWindowMetrics().getBounds();
+            rawW = bounds.width();
+            rawH = bounds.height();
+        } else {
+            final Display display = activity.getWindowManager().getDefaultDisplay();
+            if (display != null) {
+                final DisplayMetrics dm = new DisplayMetrics();
+                display.getRealMetrics(dm);
+                rawW = dm.widthPixels;
+                rawH = dm.heightPixels;
+            }
+        }
+        if (rawW <= 0 || rawH <= 0) {
+            final DisplayMetrics dm = activity.getResources().getDisplayMetrics();
+            rawW = Math.max(640, dm.widthPixels);
+            rawH = Math.max(480, dm.heightPixels);
+        }
+
+        final int landscapeW = Math.max(rawW, rawH);
+        final int landscapeH = Math.min(rawW, rawH);
+        final int safeRefreshHz = refreshHz > 0 ? refreshHz : 60;
+        final String normalizedMode = normalizeSafeAreaMode(mode);
+
+        if (SAFE_AREA_FULLSCREEN.equals(normalizedMode)) {
+            return new DisplayMetricsPx(
+                Math.max(640, landscapeW & ~1),
+                Math.max(480, landscapeH & ~1),
+                safeRefreshHz);
+        }
+
+        final float density = safeDensity(activity);
+        final int cornerRadiusPx = isPhone ? readRoundedCornerRadiusPx(activity, insets, true) : 0;
+        final int cornerSafePx = isPhone ? Math.round(cornerRadiusPx * 1.05f + 2f * density) : 0;
+
+        int curLeft = 0;
+        int curRight = 0;
+        int curTop = 0;
+        int curBottom = 0;
+
+        if (Build.VERSION.SDK_INT >= 28) {
+            DisplayCutout cutout = insets != null ? insets.getDisplayCutout() : null;
+            if (cutout == null && Build.VERSION.SDK_INT >= 29) {
+                final Display display = Build.VERSION.SDK_INT >= 30
+                    ? activity.getDisplay()
+                    : activity.getWindowManager().getDefaultDisplay();
+                if (display != null) {
+                    cutout = display.getCutout();
+                }
+            }
+            if (cutout != null) {
+                final List<Rect> rects = cutout.getBoundingRects();
+                if (rects != null && !rects.isEmpty()) {
+                    for (final Rect r : rects) {
+                        if (r.width() <= 0 || r.height() <= 0) {
+                            continue;
+                        }
+                        // Assign each punch-hole/notch rect to its single closest edge so a
+                        // portrait top-corner hole only counts as a horizontal side inset in landscape.
+                        final int distTop = Math.max(0, r.top);
+                        final int distBottom = Math.max(0, rawH - r.bottom);
+                        final int distLeft = Math.max(0, r.left);
+                        final int distRight = Math.max(0, rawW - r.right);
+                        final int minDist = Math.min(
+                            Math.min(distTop, distBottom),
+                            Math.min(distLeft, distRight));
+                        if (minDist == distTop) {
+                            curTop = Math.max(curTop, r.bottom);
+                        } else if (minDist == distBottom) {
+                            curBottom = Math.max(curBottom, rawH - r.top);
+                        } else if (minDist == distLeft) {
+                            curLeft = Math.max(curLeft, r.right);
+                        } else {
+                            curRight = Math.max(curRight, rawW - r.left);
+                        }
+                    }
+                } else {
+                    curTop = Math.max(curTop, cutout.getSafeInsetTop());
+                    curBottom = Math.max(curBottom, cutout.getSafeInsetBottom());
+                    curLeft = Math.max(curLeft, cutout.getSafeInsetLeft());
+                    curRight = Math.max(curRight, cutout.getSafeInsetRight());
+                }
+                if (Build.VERSION.SDK_INT >= 30) {
+                    final Insets wf = cutout.getWaterfallInsets();
+                    curLeft = Math.max(curLeft, wf.left);
+                    curRight = Math.max(curRight, wf.right);
+                    curTop = Math.max(curTop, wf.top);
+                    curBottom = Math.max(curBottom, wf.bottom);
+                }
+            }
+        }
+
+        // Project portrait cutouts (top/bottom edges) to landscape side edges.
+        final boolean isCurrentlyPortrait = rawW < rawH;
+        final int cutLeftPx = isCurrentlyPortrait ? curTop : curLeft;
+        final int cutRightPx = isCurrentlyPortrait ? curBottom : curRight;
+        final int cutTopPx = isCurrentlyPortrait ? curLeft : curTop;
+        final int cutBottomPx = isCurrentlyPortrait ? curRight : curBottom;
+
+        final int pad4Px = Math.round(4f * density);
+        final int pad2Px = Math.round(2f * density);
+        int leftPx = Math.max(cutLeftPx > 0 ? cutLeftPx + pad4Px : 0, cornerSafePx);
+        int rightPx = Math.max(cutRightPx > 0 ? cutRightPx + pad4Px : 0, cornerSafePx);
+        int topPx = cutTopPx > 0 ? cutTopPx + pad2Px : 0;
+        int bottomPx = cutBottomPx > 0 ? cutBottomPx + pad2Px : 0;
+
+        if (SAFE_AREA_SYMMETRIC.equals(normalizedMode)) {
+            final int horizPx = Math.max(leftPx, rightPx);
+            final int vertPx = Math.max(topPx, bottomPx);
+            leftPx = horizPx;
+            rightPx = horizPx;
+            topPx = vertPx;
+            bottomPx = vertPx;
+        }
+
+        final int widthPx = Math.max(640, (landscapeW - leftPx - rightPx) & ~7);
+        final int heightPx = Math.max(480, (landscapeH - topPx - bottomPx) & ~7);
+        return new DisplayMetricsPx(widthPx, heightPx, safeRefreshHz);
     }
 
     @SuppressWarnings("deprecation")

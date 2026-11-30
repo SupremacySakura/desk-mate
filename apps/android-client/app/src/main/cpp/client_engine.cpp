@@ -125,9 +125,12 @@ bool ClientEngine::start(int accessory_fd, ANativeWindow* window, int width,
   }
   const int safe_w = width > 0 ? width : 1920;
   const int safe_h = height > 0 ? height : 1200;
-  width_ = std::max(640, std::max(safe_w, safe_h) & ~1);
-  height_ = std::max(480, std::min(safe_w, safe_h) & ~1);
-  refresh_hz_ = refresh_hz > 0 ? refresh_hz : 60;
+  {
+    std::lock_guard lock(mutex_);
+    width_ = std::max(640, std::max(safe_w, safe_h) & ~1);
+    height_ = std::max(480, std::min(safe_w, safe_h) & ~1);
+    refresh_hz_ = refresh_hz > 0 ? refresh_hz : 60;
+  }
   {
     std::lock_guard lock(input_mutex_);
     touches_.set_viewport(static_cast<std::uint32_t>(safe_w),
@@ -246,6 +249,18 @@ void ClientEngine::set_viewport(int width, int height) {
   std::lock_guard lock(input_mutex_);
   touches_.set_viewport(static_cast<std::uint32_t>(width),
                         static_cast<std::uint32_t>(height));
+}
+
+void ClientEngine::set_display_metrics(int width, int height, int refresh_hz) {
+  if (width <= 0 || height <= 0) {
+    return;
+  }
+  std::lock_guard lock(mutex_);
+  width_ = std::max(640, std::max(width, height) & ~1);
+  height_ = std::max(480, std::min(width, height) & ~1);
+  if (refresh_hz > 0) {
+    refresh_hz_ = refresh_hz;
+  }
 }
 
 void ClientEngine::set_preferred_codec(const std::string& codec) {
@@ -544,18 +559,24 @@ void ClientEngine::worker_main() {
     io_->reset_for_new_session();
     std::string codec_pref;
     int preferred_hz = 0;
+    int disp_w = 1920;
+    int disp_h = 1200;
+    int disp_hz = 60;
     {
       std::lock_guard lock(mutex_);
       codec_pref = preferred_codec_;
       preferred_hz = preferred_refresh_hz_;
+      disp_w = width_;
+      disp_h = height_;
+      disp_hz = refresh_hz_;
       decoder_config_.reset();
     }
     const bool prefer_hevc = (codec_pref != "h264");
     const std::uint16_t target_hz = static_cast<std::uint16_t>(
-        preferred_hz > 0 ? preferred_hz : std::clamp(refresh_hz_, 60, 144));
+        preferred_hz > 0 ? preferred_hz : std::clamp(disp_hz, 60, 144));
     auto config = deskmate::platform::make_device_session_config(
-        random_nonzero_u32(), static_cast<std::uint16_t>(width_),
-        static_cast<std::uint16_t>(height_), target_hz, prefer_hevc);
+        random_nonzero_u32(), static_cast<std::uint16_t>(disp_w),
+        static_cast<std::uint16_t>(disp_h), target_hz, prefer_hevc);
     if (codec_pref == "hevc") {
       config.capabilities.encoders = {deskmate::protocol::VideoEncoder::Hevc};
     }
