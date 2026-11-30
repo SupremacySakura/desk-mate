@@ -638,6 +638,8 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     gpu_processor_failed_ = false;
     vp_zero_frames_ = 0;
     last_duplication_retry_ = {};
+    reopen_now_.store(false, std::memory_order_release);
+    access_denied_streak_ = 0;
     last_idr_retry_ = {};
     last_encode_error_.clear();
     force_keyframe_.store(true, std::memory_order_release);
@@ -711,6 +713,11 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
   void request_keyframe() override {
     force_keyframe_.store(true, std::memory_order_release);
     signal_work();
+  }
+
+  void notify_desktop_resumed() override {
+    reopen_now_.store(true, std::memory_order_release);
+    request_keyframe();
   }
 
   void set_congestion_probe(std::function<bool()> is_congested) override {
@@ -1014,8 +1021,15 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
   // existing output first; if that fails (stale IDXGIOutput after a virtual
   // display add/move), re-enumerate DXGI outputs by device name and retry.
   void reopen_duplication() {
+    const bool force_now = reopen_now_.exchange(false, std::memory_order_acq_rel);
+    if (force_now) {
+      access_denied_streak_ = 0;
+    }
     const auto now = std::chrono::steady_clock::now();
-    if ((now - last_duplication_retry_) < std::chrono::milliseconds(250)) {
+    const auto retry_interval = access_denied_streak_ >= 3
+                                    ? std::chrono::milliseconds(1000)
+                                    : std::chrono::milliseconds(250);
+    if (!force_now && (now - last_duplication_retry_) < retry_interval) {
       return;
     }
     last_duplication_retry_ = now;
@@ -1023,7 +1037,8 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
       dupl_null_.store(true, std::memory_order_relaxed);
       return;
     }
-    auto try_dup = [&](IDXGIOutput* out) -> bool {
+    auto try_dup = [&](IDXGIOutput* out, HRESULT& dup_hr) -> bool {
+      dup_hr = E_FAIL;
       if (out == nullptr) {
         return false;
       }
@@ -1035,22 +1050,38 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
         }
       }
       ComPtr<IDXGIOutput1> output1;
-      if (FAILED(out->QueryInterface(IID_PPV_ARGS(&output1))) ||
-          output1 == nullptr) {
+      dup_hr = out->QueryInterface(IID_PPV_ARGS(&output1));
+      if (FAILED(dup_hr) || output1 == nullptr) {
         return false;
       }
       ComPtr<IDXGIOutputDuplication> next_dup;
-      if (FAILED(output1->DuplicateOutput(device_.Get(), &next_dup)) ||
-          next_dup == nullptr) {
+      dup_hr = output1->DuplicateOutput(device_.Get(), &next_dup);
+      if (FAILED(dup_hr) || next_dup == nullptr) {
         return false;
       }
       duplication_ = std::move(next_dup);
+      access_denied_streak_ = 0;
       dupl_null_.store(false, std::memory_order_relaxed);
+      force_keyframe_.store(true, std::memory_order_release);
+      signal_work();
       return true;
     };
-    if (try_dup(output_.Get())) {
+    HRESULT first_hr = E_FAIL;
+    if (try_dup(output_.Get(), first_hr)) {
       return;
     }
+    if (first_hr == E_ACCESSDENIED) {
+      // On Windows Secure Desktop (lock screen / UAC), DuplicateOutput returns
+      // E_ACCESSDENIED for non-SYSTEM processes. Back off after brief retries
+      // and skip full factory/adapter enumeration until unlock wakes us.
+      if (access_denied_streak_ < 3) {
+        ++access_denied_streak_;
+      }
+      duplication_.Reset();
+      dupl_null_.store(true, std::memory_order_relaxed);
+      return;
+    }
+    access_denied_streak_ = 0;
     ComPtr<IDXGIFactory1> factory;
     if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) &&
         factory != nullptr) {
@@ -1081,8 +1112,12 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
       }
       if (refreshed != nullptr) {
         output_ = refreshed;
-        if (try_dup(output_.Get())) {
+        HRESULT second_hr = E_FAIL;
+        if (try_dup(output_.Get(), second_hr)) {
           return;
+        }
+        if (second_hr == E_ACCESSDENIED && access_denied_streak_ < 3) {
+          ++access_denied_streak_;
         }
       }
     }
@@ -3673,6 +3708,8 @@ float4 main_ps(VSOut i) : SV_Target {
   ComPtr<IMFAsyncCallback> event_callback_;
   bool async_event_armed_{false};
   std::chrono::steady_clock::time_point last_duplication_retry_{};
+  std::atomic<bool> reopen_now_{false};
+  int access_denied_streak_{0};
   std::chrono::steady_clock::time_point last_idr_retry_{};
   bool awaiting_forced_idr_{false};
   std::chrono::steady_clock::time_point forced_idr_submitted_at_{};

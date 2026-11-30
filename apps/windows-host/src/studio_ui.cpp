@@ -4217,11 +4217,9 @@ class StudioWindowController {
         return 0;
       case WM_WTSSESSION_CHANGE:
         if (wp == WTS_SESSION_LOCK) {
-          controller_.handle_host_event(
-              deskmate::protocol::HostEvent::ScreenLocked);
+          controller_.handle_screen_lock_changed(true);
         } else if (wp == WTS_SESSION_UNLOCK) {
-          controller_.handle_host_event(
-              deskmate::protocol::HostEvent::ScreenUnlocked);
+          controller_.handle_screen_lock_changed(false);
         }
         return 0;
       case WM_POWERBROADCAST:
@@ -4229,8 +4227,7 @@ class StudioWindowController {
           controller_.handle_host_event(
               deskmate::protocol::HostEvent::WillSleep);
         } else if (wp == PBT_APMRESUMEAUTOMATIC || wp == PBT_APMRESUMESUSPEND) {
-          controller_.handle_host_event(
-              deskmate::protocol::HostEvent::ScreenUnlocked);
+          controller_.handle_system_resume();
         }
         return TRUE;
       case WM_DEVICECHANGE:

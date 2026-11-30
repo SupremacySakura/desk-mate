@@ -73,6 +73,8 @@ class HostController {
   void retry();
   void notify_device_change();
   void handle_host_event(deskmate::protocol::HostEvent event);
+  void handle_screen_lock_changed(bool locked);
+  void handle_system_resume();
 
   void check_for_updates(bool manual = true);
   void install_available_update();
@@ -142,6 +144,7 @@ class HostController {
   void ensure_capture_for_channel(const std::shared_ptr<LinkChannel>& ch);
   void stop_capture_for_channel(const std::shared_ptr<LinkChannel>& ch);
   void restart_all_captures();
+  void refresh_active_captures_after_resume(const char* source);
   void rearrange_monitors();
   void refresh_monitors_locked();
   void refresh_environment_if_stale(bool force = false);
@@ -182,6 +185,7 @@ class HostController {
   bool service_running_{false};
   std::atomic<bool> video_enabled_{true};
   std::atomic<bool> allow_input_{true};
+  std::atomic<bool> screen_locked_{false};
   TouchInputMode touch_mode_{TouchInputMode::CompatibleGestures};
   std::atomic<TouchInputMode> touch_mode_atomic_{
       TouchInputMode::CompatibleGestures};

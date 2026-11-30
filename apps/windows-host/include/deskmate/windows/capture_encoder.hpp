@@ -60,6 +60,7 @@ class CaptureEncoder {
   virtual bool start(const CaptureOptions& options, FrameCallback on_frame,
                      FailureCallback on_failure, std::string& error) = 0;
   virtual void request_keyframe() = 0;
+  virtual void notify_desktop_resumed() { request_keyframe(); }
   virtual void stop() = 0;
   virtual void set_congestion_probe(std::function<bool()> is_congested) {
     (void)is_congested;

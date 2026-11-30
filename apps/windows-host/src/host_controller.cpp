@@ -758,6 +758,7 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
     const auto input_batch = ch->session->take_input();
     if (!input_batch.empty()) {
       const bool allow = allow_input_.load(std::memory_order_acquire) &&
+                         !screen_locked_.load(std::memory_order_acquire) &&
                          ch->session->input_requested();
       if (allow && ch->injector != nullptr) {
         std::lock_guard ilock(ch->injector_mutex);
@@ -786,6 +787,7 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
     if (now >= next_poll_30hz) {
       next_poll_30hz = now + std::chrono::milliseconds(33);
       const bool tick_input = allow_input_.load(std::memory_order_acquire) &&
+                              !screen_locked_.load(std::memory_order_acquire) &&
                               ch->session->input_requested();
       if (tick_input && ch->injector != nullptr) {
         std::lock_guard ilock(ch->injector_mutex);
@@ -1871,6 +1873,73 @@ void HostController::handle_host_event(deskmate::protocol::HostEvent event) {
   }
 }
 
+void HostController::handle_screen_lock_changed(bool locked) {
+  const bool prev = screen_locked_.exchange(locked, std::memory_order_acq_rel);
+  if (prev == locked) {
+    return;
+  }
+  if (locked) {
+    append_log("[system] Windows 已锁屏，保持 USB 会话与视频保活并暂停触控注入");
+    std::vector<std::shared_ptr<LinkChannel>> list;
+    {
+      std::lock_guard lock(mutex_);
+      for (auto& [id, ch] : channels_) {
+        (void)id;
+        list.push_back(ch);
+      }
+    }
+    for (auto& ch : list) {
+      if (ch->injector != nullptr) {
+        std::lock_guard ilock(ch->injector_mutex);
+        ch->injector->reset();
+      }
+    }
+    return;
+  }
+  append_log("[system] Windows 已解锁，刷新活跃采集并请求关键帧");
+  refresh_active_captures_after_resume("unlock");
+}
+
+void HostController::handle_system_resume() {
+  screen_locked_.store(false, std::memory_order_release);
+  append_log("[system] 系统从休眠恢复，唤醒 USB 扫描并刷新活跃采集");
+  notify_device_change();
+  refresh_active_captures_after_resume("power_resume");
+}
+
+void HostController::refresh_active_captures_after_resume(const char* source) {
+  (void)source;
+  std::vector<std::shared_ptr<LinkChannel>> list;
+  {
+    std::lock_guard lock(mutex_);
+    for (auto& [id, ch] : channels_) {
+      (void)id;
+      list.push_back(ch);
+    }
+  }
+  for (auto& ch : list) {
+    bool notified = false;
+    {
+      std::lock_guard lock(mutex_);
+      if (ch->capture != nullptr) {
+        ch->capture->notify_desktop_resumed();
+        notified = true;
+      } else {
+        ch->retry_after = {};
+        ch->retry_after_ns.store(0, std::memory_order_release);
+        ch->capture_dirty.store(true, std::memory_order_release);
+      }
+    }
+    if (!notified) {
+      {
+        std::lock_guard wlock(ch->wake_mutex);
+        ch->wakeup = true;
+      }
+      wake_channel(ch);
+    }
+  }
+}
+
 VirtualDisplayStatus HostController::vdd_status_cached(bool force_refresh) {
   // Cache VDD probe for 5 min; invalidate_vdd_status() refreshes on demand
   // whenever displays are created, destroyed, or explicitly refreshed.
@@ -2259,7 +2328,7 @@ HostUiState HostController::snapshot_ui_state() {
       view.title = video_enabled_ ? "正在准备画面" : "画面发送已停止";
       view.guidance =
           video_enabled_
-              ? "保持 USB 数据线连接，并确认 Windows 未锁屏。"
+              ? "保持 USB 数据线连接。"
               : "需要继续时，开启画面发送。";
       view.badge = "USB 已连接";
     }
