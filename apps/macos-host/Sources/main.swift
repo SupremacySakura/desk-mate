@@ -107,6 +107,8 @@ enum CLI {
 
 final class AppController: NSObject, NSApplicationDelegate {
     let options: HostOptions
+    private lazy var holdToQuit = HoldToQuitShortcut { [weak self] in self?.quit() }
+    private var quitShortcutMonitor: Any?
     var statusItem: NSStatusItem?
     var popover: NSPopover?
     var lastIconLinked = false
@@ -220,6 +222,11 @@ final class AppController: NSObject, NSApplicationDelegate {
             reason: "DeskMate real-time extended display streaming"
         )
         NSApp.setActivationPolicy(.regular)
+        quitShortcutMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp, .flagsChanged]) {
+            [weak self] event in
+            guard let self else { return event }
+            return self.holdToQuit.handle(event)
+        }
         startupStatus = startupManager.currentStatus()
         installStatusItem()
         installWindow()
@@ -398,7 +405,16 @@ final class AppController: NSObject, NSApplicationDelegate {
         }
     }
 
+    func applicationDidResignActive(_ notification: Notification) {
+        holdToQuit.cancel()
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
+        holdToQuit.cancel()
+        if let quitShortcutMonitor {
+            NSEvent.removeMonitor(quitShortcutMonitor)
+            self.quitShortcutMonitor = nil
+        }
         stopAudioCapture()
         if let activityToken {
             ProcessInfo.processInfo.endActivity(activityToken)

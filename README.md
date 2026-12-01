@@ -239,6 +239,12 @@ Windows 没有像 macOS `CGVirtualDisplay` 那样的系统级用户态虚拟显�
 
 ---
 
+## 退出 macOS Host
+
+DeskMate 在前台时，持续按住 **⌘Q** 约 1 秒即可完全退出。短按会让 DeskMate 继续运行。也可以在 macOS 菜单栏点击 DeskMate 图标，再选择 **退出**。
+
+---
+
 ## 命令行参数与自动化测试
 
 ### macOS Host CLI（`apps/macos-host/build/桌伴副屏.app/Contents/MacOS/DeskMate`）

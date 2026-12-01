@@ -23,6 +23,7 @@ MR_ADAPTER_DYLIB := $(OBJ_DIR)/libDMMediaRemoteAdapter.dylib
 MR_ADAPTER_SCRIPT := $(ROOT)/Resources/dm-mediaremote-adapter.pl
 USB_BYTE_IO_TEST := $(OBJ_DIR)/usb-byte-io-test
 TRACKPAD_KEYBOARD_TEST := $(OBJ_DIR)/trackpad-keyboard-test
+HOLD_TO_QUIT_TEST := $(OBJ_DIR)/hold-to-quit-test
 
 SWIFT_SOURCES := $(wildcard $(ROOT)/Sources/*.swift)
 BRIDGE_HEADER := $(ROOT)/Sources/include/DeskMateBridge.h
@@ -197,10 +198,14 @@ $(TRACKPAD_KEYBOARD_TEST): $(ROOT)/tests/trackpad_keyboard_test.swift $(ROOT)/So
 		-parse-as-library -o "$@" \
 		"$(ROOT)/Sources/TrackpadKeyboardInjector.swift" "$<"
 
-test: app $(USB_BYTE_IO_TEST) $(TRACKPAD_KEYBOARD_TEST)
+$(HOLD_TO_QUIT_TEST): $(ROOT)/tests/hold_to_quit_test.swift $(ROOT)/Sources/HoldToQuitShortcut.swift | $(OBJ_DIR)
+	@$(SWIFTC) -sdk "$(SDK)" -target "$(SWIFT_TARGET)" -swift-version 5 $^ -o "$@"
+
+test: app $(USB_BYTE_IO_TEST) $(TRACKPAD_KEYBOARD_TEST) $(HOLD_TO_QUIT_TEST)
 	@EXPECTED_ARCH="$(ARCH)" bash "$(ROOT)/tests/contract.sh" "$(APP)"
 	@"$(USB_BYTE_IO_TEST)"
 	@"$(TRACKPAD_KEYBOARD_TEST)"
+	@"$(HOLD_TO_QUIT_TEST)"
 
 list-displays: app
 	@"$(BIN)" --list-displays
