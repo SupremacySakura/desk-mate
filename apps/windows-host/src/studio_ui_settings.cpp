@@ -449,7 +449,7 @@ float StudioWindowController::draw_settings_general(const RenderTarget& t,
   const float card_h = 56.0F + err_h + 56.0F + 56.0F;
   t.fill_round(D2D1::RectF(x, top, x + w, top + card_h), 18.0F, p.surface);
 
-  y = draw_toggle_row(t, x, y, w, "登录时打开 DeskMate", state_.startup_summary,
+  y = draw_toggle_row(t, x, y, w, "登录时打开桌伴副屏", state_.startup_summary,
                       state_.launch_at_login, [this] {
                         controller_.set_launch_at_login(!state_.launch_at_login);
                         refresh_now();
@@ -555,7 +555,7 @@ float StudioWindowController::draw_settings_display(const RenderTarget& t,
   t.draw_text("输出帧率",
               D2D1::RectF(x + 16.0F, y + 9.0F, x + 160.0F, y + 27.0F),
               f_ui_12_b_.Get(), p.ink);
-  t.draw_text("在客户端设备 DeskMate 设置中切换目标帧率",
+  t.draw_text("在客户端设备「桌伴副屏」设置中切换目标帧率",
               D2D1::RectF(x + 16.0F, y + 28.0F, x + w - 170.0F, y + 46.0F),
               f_ui_10_.Get(), p.ink_muted);
   t.draw_text(

@@ -7,7 +7,7 @@ namespace deskmate::windows::studio_ui {
 std::string StudioWindowController::topology_role_label(
     const TopologyDisplayItem& item) const {
   if (item.is_ghost_preview) return "副屏位置预览";
-  if (item.is_deskmate_virtual) return "DeskMate 虚拟屏";
+  if (item.is_deskmate_virtual) return "桌伴副屏虚拟屏";
   if (item.is_primary) return "Windows 主屏";
   if (item.is_virtual) return "虚拟显示器";
   return "物理扩展屏";

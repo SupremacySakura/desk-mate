@@ -97,13 +97,13 @@ DeskMate splits transport-agnostic protocol state from platform-native I/O, enco
 Download the latest artifacts from [**GitHub Releases**](https://github.com/SupremacySakura/desk-mate/releases/latest):
 
 1. **macOS Host (`DeskMate-v*-macos-arm64.dmg`)**
-   - Open the `.dmg` and drag **DeskMate.app** into **Applications** (`libusb` is bundled inside the app — no Homebrew or Xcode required).
+   - Open the `.dmg` and drag **桌伴副屏.app** into **Applications** (`libusb` is bundled inside the app — no Homebrew or Xcode required).
    - Because the build is ad-hoc signed without Apple notarization, if macOS Gatekeeper blocks first launch, clear quarantine once:
      ```bash
-     xattr -dr com.apple.quarantine /Applications/DeskMate.app
+     xattr -dr com.apple.quarantine "/Applications/桌伴副屏.app"
      ```
 2. **Windows Host (`DeskMate-v*-windows-x64.zip`)**
-   - Extract the archive and double-click the statically linked **`DeskMateHost.exe`** (no VC++ redistributable or external DLLs needed). **The archive already bundles `drivers/zadig-2.9.exe` and `drivers/parsec-vdd-0.45.0.0-setup.exe`** so you only need a single download.
+   - Extract the archive and double-click the statically linked **`桌伴副屏.exe`** (no VC++ redistributable or external DLLs needed). **The archive already bundles `drivers/zadig-2.9.exe` and `drivers/parsec-vdd-0.45.0.0-setup.exe`** so you only need a single download.
    - ⚠️ **Required First-Time Setup on Windows**: Complete both **[Step 1: Zadig WinUSB Driver](#step-1-install-usb-aoa-winusb-driver-via-zadig)** and **[Step 2: Parsec VDD Virtual Display Driver](#step-2-install-parsec-vdd-for-standalone-virtual-extended-displays)** below (you can also launch both bundled tools directly from the **Launch Zadig / Install Driver** buttons in DeskMate's UI).
 3. **Android Client (`DeskMate-v*-android.apk`)** *(Ready to install)*
    - Download `DeskMate-v*-android.apk` directly onto your Android 8.0+ tablet or phone and install it (supports `arm64-v8a` hardware & `x86_64` emulators; no USB debugging or Android Studio required).
@@ -138,7 +138,7 @@ Windows has no built-in user-space API equivalent to macOS `CGVirtualDisplay`. W
 1. Run the bundled **`drivers/parsec-vdd-0.45.0.0-setup.exe`** directly (or click **Install Driver** inside DeskMate; upstream releases are also at [**Parsec VDD Releases**](https://github.com/nomi-san/parsec-vdd/releases)) to install **Parsec Virtual Display Driver** (Microsoft WHQL-signed — **no Windows Test Mode required**; **MttVDD / Virtual Display Driver** is also supported).
 2. After installing the driver, **do not keep the standalone `ParsecVDisplay` GUI tray app open** — let DeskMate talk to the driver directly so there is no contention over display indices.
 3. **Fully Automatic Display Lifecycle**:
-   - When a phone/tablet connects and commits its stream, `DeskMateHost.exe` invokes Parsec VDD IOCTLs to **automatically create** a dedicated virtual extended display matching your device's resolution and refresh rate;
+   - When a phone/tablet connects and commits its stream, `桌伴副屏.exe` invokes Parsec VDD IOCTLs to **automatically create** a dedicated virtual extended display matching your device's resolution and refresh rate;
    - Automatically arranges the virtual display alongside your existing physical monitors without overlapping (without touching or hijacking your real secondary screens);
    - Automatically destroys the virtual display when the device disconnects or DeskMate closes.
 4. Open DeskMate **Settings → System & Drivers** and confirm **Virtual Display Driver** shows **Parsec VDD ready** (green).
@@ -164,7 +164,7 @@ Windows has no built-in user-space API equivalent to macOS `CGVirtualDisplay`. W
   brew install libusb
   cd apps/macos-host
   make app        # or `make dmg` for a self-contained .dmg
-  open build/DeskMate.app
+  open build/桌伴副屏.app
   ```
   > Pass `LIBUSB_PREFIX=/usr/local make app` if `libusb` is installed outside `/opt/homebrew`. To sign local builds with a consistent self-signed certificate (`DeskMate Local Signer`, helping avoid rotating ad-hoc CDHashes across updates), run `bash apps/macos-host/scripts/create-self-signed-cert.sh` once and trust it in Keychain Access.
 
@@ -204,7 +204,7 @@ All locally packaged deliverables should be placed under `dist/<platform>/` (nev
 
 | Platform | Deliverable Directory | Typical Artifacts | Intermediate Build Dir |
 | --- | --- | --- | --- |
-| **Windows Host** | `dist/windows/` | `DeskMateHost.exe`, `DeskMate-v*-windows-x64.zip` | `build/` or `apps/windows-host/build/` |
+| **Windows Host** | `dist/windows/` | `桌伴副屏.exe`, `DeskMate-v*-windows-x64.zip` | `build/` or `apps/windows-host/build/` |
 | **macOS Host** | `dist/macos/` | `DeskMate-v*-macos-*.dmg`, `DeskMate-v*-macos-*.zip` | `apps/macos-host/build/` |
 | **Android Client** | `dist/android/` | `DeskMate-v*-android-debug.apk` | `apps/android-client/app/build/` |
 | **HarmonyOS Client** | `dist/harmonyos/` | `DeskMate-v*-harmonyos-*.hap` | `apps/harmonyos-client/entry/build/` |
@@ -239,13 +239,13 @@ Configure under **Settings → 触控输入 (Touch Input)** or the tray/menu bar
 
 ## CLI Options & Automated Tests
 
-### macOS Host CLI (`apps/macos-host/build/DeskMate.app/Contents/MacOS/DeskMate`)
+### macOS Host CLI (`apps/macos-host/build/桌伴副屏.app/Contents/MacOS/DeskMate`)
 
 ```bash
-./build/DeskMate.app/Contents/MacOS/DeskMate --list-displays
-./build/DeskMate.app/Contents/MacOS/DeskMate --codec h264 --fps 60
-./build/DeskMate.app/Contents/MacOS/DeskMate --display-id <ID>
-./build/DeskMate.app/Contents/MacOS/DeskMate --dry-run
+./build/桌伴副屏.app/Contents/MacOS/DeskMate --list-displays
+./build/桌伴副屏.app/Contents/MacOS/DeskMate --codec h264 --fps 60
+./build/桌伴副屏.app/Contents/MacOS/DeskMate --display-id <ID>
+./build/桌伴副屏.app/Contents/MacOS/DeskMate --dry-run
 ```
 
 | Flag | Default | Description |
@@ -258,12 +258,12 @@ Configure under **Settings → 触控输入 (Touch Input)** or the tray/menu bar
 | `--list-displays` | — | Print online CoreGraphics displays and exit |
 | `--dry-run` | Off | Capture & encode locally without starting USB AOA |
 
-### Windows Host CLI (`DeskMateHost.exe`)
+### Windows Host CLI (`桌伴副屏.exe`)
 
 ```powershell
-.\DeskMateHost.exe --list-monitors
-.\DeskMateHost.exe --codec hevc --fps 60
-.\DeskMateHost.exe --headless
+.\桌伴副屏.exe --list-monitors
+.\桌伴副屏.exe --codec hevc --fps 60
+.\桌伴副屏.exe --headless
 ```
 
 ### Automated Tests

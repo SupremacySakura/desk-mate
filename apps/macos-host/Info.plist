@@ -5,7 +5,7 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>en</string>
 	<key>CFBundleDisplayName</key>
-	<string>DeskMate</string>
+	<string>桌伴副屏</string>
 	<key>CFBundleExecutable</key>
 	<string>DeskMate</string>
 	<key>CFBundleIconFile</key>
@@ -15,7 +15,7 @@
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleName</key>
-	<string>DeskMate</string>
+	<string>桌伴副屏</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
@@ -29,10 +29,10 @@
 	<key>NSHighResolutionCapable</key>
 	<true/>
 	<key>NSScreenCaptureUsageDescription</key>
-	<string>DeskMate captures the DeskMate Extended Display to send it to your tablet.</string>
+	<string>桌伴副屏需要录制虚拟扩展屏画面以传输到您的平板或手机。</string>
 	<key>NSAudioCaptureUsageDescription</key>
-	<string>DeskMate captures system audio to play it on the connected tablet or phone you select.</string>
+	<string>桌伴副屏需要采集系统音频以便在您选择的平板或手机上播放。</string>
 	<key>NSAccessibilityUsageDescription</key>
-	<string>DeskMate injects pointer and scroll events from your tablet into the Extended Display.</string>
+	<string>桌伴副屏需要辅助功能权限以将平板或手机的触控与滚动操作注入扩展屏。</string>
 </dict>
 </plist>

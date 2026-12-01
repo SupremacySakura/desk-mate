@@ -3,36 +3,21 @@ export interface PrivacySection {
   body: string;
 }
 
-export const APP_DISPLAY_NAME: string = 'DeskMate';
+export const APP_DISPLAY_NAME: string = '桌伴副屏';
 export const FALLBACK_BUNDLE_NAME: string = 'com.supremacy.deskmate';
 export const FALLBACK_VERSION_NAME: string = '1.11.0';
 export const FALLBACK_VERSION_CODE: number = 1011000;
 export const DEVELOPER_NAME: string = 'SupremacySakura';
 export const CONTACT_EMAIL: string = '3118654731@qq.com';
-export const PRIVACY_UPDATED_DATE: string = '2026-11-27';
+export const PRIVACY_UPDATED_DATE: string = '2026-12-01';
 
 export const PRIVACY_ONE_LINE_COMMITMENT: string =
   '画面与触控仅在本地 USB 连接中实时处理，不联网、不上传、不存储。';
 
-export const PRIVACY_CONSENT_HIGHLIGHTS: Array<PrivacySection> = [
-  {
-    title: '不申请网络权限',
-    body: '本应用为纯本地单机客户端，不接入广告、统计分析或第三方联网 SDK。'
-  },
-  {
-    title: '本地 USB 实时处理',
-    body: '仅在您同意后枚举并请求 USB 配件授权，桌面画面与触控坐标均在本地内存中实时流转，不落盘、不上传。'
-  },
-  {
-    title: '随时可拒绝或撤销',
-    body: '未同意前不会开始 USB 配件枚举；您可随时断开数据线或在系统设置中撤回授权、卸载应用。'
-  }
-];
-
 export const PRIVACY_POLICY_SECTIONS: Array<PrivacySection> = [
   {
     title: '1. 我们收集的信息',
-    body: 'DeskMate 不收集、不上传、不存储您的个人信息。应用不申请网络权限，不接入广告、统计分析或第三方 SDK。'
+    body: '桌伴副屏不收集、不上传、不存储您的个人信息。应用不申请网络权限，不接入广告、统计分析或第三方 SDK。'
   },
   {
     title: '2. 本地处理的数据',
@@ -40,7 +25,7 @@ export const PRIVACY_POLICY_SECTIONS: Array<PrivacySection> = [
   },
   {
     title: '3. 设备与权限',
-    body: '应用会在您同意本隐私提示后访问 USB 配件列表并请求 USB 配件授权，用于建立本地有线连接。授权由系统弹窗完成，您可以随时拒绝或断开 USB 数据线。应用不申请位置、通讯录、相册、麦克风、摄像头等权限。'
+    body: '应用会在您通过平台隐私声明确认后访问 USB 配件列表并请求 USB 配件授权，用于建立本地有线连接。授权由系统弹窗完成，您可以随时拒绝或断开 USB 数据线。应用不申请位置、通讯录、相册、麦克风、摄像头等权限。'
   },
   {
     title: '4. 数据共享与跨境传输',

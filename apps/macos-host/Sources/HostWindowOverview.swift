@@ -70,7 +70,7 @@ extension HostWindow {
                         Text("等待设备连接")
                             .font(.system(size: 12.5, weight: .medium))
                             .foregroundStyle(StudioPalette.inkSecondary)
-                        Text("打开设备上的 DeskMate，再接上 USB 数据线。")
+                        Text("打开设备上的桌伴副屏，再接上 USB 数据线。")
                             .font(.system(size: 11))
                             .foregroundStyle(StudioPalette.inkMuted)
                             .fixedSize(horizontal: false, vertical: true)
@@ -251,7 +251,7 @@ extension HostWindow {
 
                     Text(
                         missingScreen
-                        ? (state.needsRestart ? "如已在系统设置中勾选，请重新打开 DeskMate 使其生效。" : "DeskMate 需要截取扩展屏幕并编码传输至平板。")
+                        ? (state.needsRestart ? "如已在系统设置中勾选，请重新打开桌伴副屏使其生效。" : "桌伴副屏需要截取扩展屏幕并编码传输至平板。")
                         : (missingInput ? "开启触控回传需要辅助功能权限以注入鼠标与滚轮事件。" : "可手动重新握手 USB 通道并同步虚拟显示器。")
                     )
                     .font(.system(size: 11.5))

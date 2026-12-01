@@ -29,7 +29,7 @@ struct ActiveDisplaySessionState: Identifiable, Equatable {
 struct HostWindowState: Equatable {
     var hostName: String = Host.current().localizedName ?? "Mac"
     var title = "等待设备连接"
-    var guidance = "打开设备上的 DeskMate，再接上 USB 数据线。"
+    var guidance = "打开设备上的桌伴副屏，再接上 USB 数据线。"
     var badge = "未连接"
     var linked = false
     var serviceRunning = true

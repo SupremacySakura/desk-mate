@@ -135,9 +135,9 @@ extension AppController {
         let base = pairedStore.displayName(for: channel.deviceID) ?? channel.deviceName
         let trimmed = base.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty {
-            return "DeskMate 副屏 \(channel.linkID)"
+            return "桌伴副屏 \(channel.linkID)"
         }
-        return "DeskMate · \(trimmed)"
+        return "桌伴副屏 · \(trimmed)"
     }
 
     @MainActor

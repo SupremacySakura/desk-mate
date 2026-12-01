@@ -827,7 +827,7 @@ HostUiState HostController::snapshot_ui_state() {
       view.title =
           "已接入 " + std::to_string(view.active_sessions.size()) + " 台设备";
       view.guidance =
-          "当前连接：" + names + "，请在设备上打开 DeskMate 并允许 USB 配件连接。";
+          "当前连接：" + names + "，请在设备上打开桌伴副屏并允许 USB 配件连接。";
       view.badge = std::to_string(view.active_sessions.size()) + " 台已连接";
     }
   } else if (view.active_sessions.size() == 1) {
@@ -841,7 +841,7 @@ HostUiState HostController::snapshot_ui_state() {
     } else if (s.state == "awaiting_client_hello") {
       view.title = "等待「" + s.device_name + "」确认";
       view.guidance =
-          "请在设备上打开 DeskMate，并在系统提示中允许 USB 配件连接。";
+          "请在设备上打开桌伴副屏，并在系统提示中允许 USB 配件连接。";
       view.badge = "USB 已连接";
     } else if (s.state == "awaiting_ready" ||
                s.state == "awaiting_committed") {

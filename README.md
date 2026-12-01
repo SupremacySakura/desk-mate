@@ -1,6 +1,6 @@
 <div align="center">
 
-# DeskMate
+# 桌伴副屏（DeskMate）
 
 **将鸿蒙（HarmonyOS）与 Android 平板/手机通过 USB 有线连接变成 macOS / Windows 的低延迟、高刷新率扩展副屏 —— 支持多设备同时接入与四模式反向触控。**
 
@@ -96,13 +96,13 @@ DeskMate 将与操作系统无关的协议状态机、调度器和恢复逻辑�
 前往 [**GitHub Releases**](https://github.com/SupremacySakura/desk-mate/releases/latest) 下载对应平台安装包：
 
 1. **macOS 端（`DeskMate-v*-macos-arm64.dmg`）**
-   - 双击打开 `.dmg`，将 **DeskMate.app** 拖入 **Applications（应用程序）**（已内置 `libusb`，**无需安装 Xcode 或 Homebrew**）。
+   - 双击打开 `.dmg`，将 **桌伴副屏.app** 拖入 **Applications（应用程序）**（已内置 `libusb`，**无需安装 Xcode 或 Homebrew**）。
    - 由于安装包使用本地临时签名（未经 Apple 公证），首次启动如遇「已损坏 / 无法验证开发者」提示，在终端运行一次下方命令解除隔离即可：
      ```bash
-     xattr -dr com.apple.quarantine /Applications/DeskMate.app
+     xattr -dr com.apple.quarantine /Applications/桌伴副屏.app
      ```
 2. **Windows 端（`DeskMate-v*-windows-x64.zip`）**
-   - 解压后直接双击运行静态链接的 **`DeskMateHost.exe`**（无需安装 VC++ 运行库或额外 DLL）；**压缩包 `drivers/` 目录已内置 `zadig-2.9.exe` 与 `parsec-vdd-0.45.0.0-setup.exe`**，一次下载即可完成全部配置。
+   - 解压后直接双击运行静态链接的 **`桌伴副屏.exe`**（无需安装 VC++ 运行库或额外 DLL）；**压缩包 `drivers/` 目录已内置 `zadig-2.9.exe` 与 `parsec-vdd-0.45.0.0-setup.exe`**，一次下载即可完成全部配置。
    - ⚠️ **Windows 首次使用必看**：请按下方 **[Windows 端首次配置指南（Zadig + Parsec VDD）](#windows-端首次配置指南必读)** 完成 **Zadig 安装 WinUSB 驱动** 与 **Parsec VDD 虚拟屏驱动安装**（也可直接在工作台界面点击 **「启动 Zadig」/「安装驱动」** 一键调起内置工具）。
 3. **Android 端（`DeskMate-v*-android.apk`）** *（下载即装）*
    - 直接下载 `.apk` 到 Android 8.0+ 平板或手机安装即可使用（内置 `arm64-v8a` 真机与 `x86_64` 架构，无需配置 Android Studio 或开启 USB 调试）。
@@ -114,14 +114,14 @@ DeskMate 将与操作系统无关的协议状态机、调度器和恢复逻辑�
 
 ## Windows 端首次配置指南（必读）
 
-Windows 系统与 macOS 的底层机制不同，首次使用 `DeskMateHost.exe` 前请务必完成以下 **两步驱动安装**（只需配置一次）：
+Windows 系统与 macOS 的底层机制不同，首次使用 `桌伴副屏.exe` 前请务必完成以下 **两步驱动安装**（只需配置一次）：
 
 ### 步骤 1：使用 Zadig 安装 USB AOA（WinUSB）驱动
 
 Windows 默认不会为手机切换至 Android Open Accessory（AOA）配件模式后的接口绑定 `WinUSB` 驱动，导致 `libusb` 无法读取 USB Bulk 通道（常见症状：手机端点击「允许访问 USB 配件」后，Windows 端仍一直停在「等待 USB 接入」或卡在协商）。
 
 1. 直接双击压缩包内置的 **`drivers\zadig-2.9.exe`**（或在 DeskMate 工作台点击 **「启动 Zadig」**；若单独拷贝了 exe，也可前往 [**Zadig 官网**](https://zadig.akeo.ie/) 下载），**以管理员身份运行**。
-2. 用 USB-C 数据线连接手机/平板，打开 Windows 版 `DeskMateHost.exe` 与手机端 `DeskMate`，触发一次 AOA 切换（手机弹出配件权限时点**允许**）。
+2. 用 USB-C 数据线连接手机/平板，打开 Windows 版 `桌伴副屏.exe` 与手机端 `DeskMate`，触发一次 AOA 切换（手机弹出配件权限时点**允许**）。
 3. 在 Zadig 顶部菜单勾选 **`Options` → `List All Devices`**。
 4. 在设备下拉列表中找到并选中手机切换后的 **USB AOA / Android Accessory 接口**（USB ID 为 **`18D1:2D00`** 或 **`18D1:2D01`**，通常为 **`Interface 0`**）。
    > ⚠️ **注意**：切勿误选 `12D1:5000`（HDC）或 MTP 接口，请确认左下角 USB ID 显示为 `18D1` 开头后再替换驱动。
@@ -138,7 +138,7 @@ Windows 没有像 macOS `CGVirtualDisplay` 那样的系统级用户态虚拟显�
 1. 直接双击压缩包内置的 **`drivers\parsec-vdd-0.45.0.0-setup.exe`**（或在 DeskMate 工作台点击 **「安装驱动」**；也可前往 [**Parsec VDD Releases**](https://github.com/nomi-san/parsec-vdd/releases) 下载安装最新版）安装 **Parsec Virtual Display Driver**（具备微软 WHQL 正式签名，**无需开启 Windows 测试模式**；同时也兼容 **MttVDD / Virtual Display Driver**）。
 2. 安装完成后，**不需要手动打开或常驻 `ParsecVDisplay` 界面程序**（请关闭手动打开的 ParsecVDisplay 托盘，避免与 DeskMate 争抢虚拟屏索引）。
 3. **全自动生命周期管理**：
-   - 当手机/平板接入并完成握手后，`DeskMateHost.exe` 会直接通过驱动 IOCTL 通知 Parsec VDD **自动创建**一块独立虚拟扩展屏，并匹配手机/平板分辨率与刷新率；
+   - 当手机/平板接入并完成握手后，`桌伴副屏.exe` 会直接通过驱动 IOCTL 通知 Parsec VDD **自动创建**一块独立虚拟扩展屏，并匹配手机/平板分辨率与刷新率；
    - 自动将虚拟屏错开排布在你已有物理显示器的指定方位（**绝不抢占你电脑原有的真实显示器**）；
    - 当设备断开或退出 DeskMate 时，自动移除该虚拟显示器并保持桌面干净。
 4. 打开 DeskMate **「设置 → 系统环境与驱动」**，确认 **「虚拟显示器驱动」** 一栏显示为 **「Parsec VDD 已就绪」**（绿色）。
@@ -164,7 +164,7 @@ Windows 没有像 macOS `CGVirtualDisplay` 那样的系统级用户态虚拟显�
   brew install libusb
   cd apps/macos-host
   make app        # 或 `make dmg` 打出内置 libusb 的离线 .dmg
-  open build/DeskMate.app
+  open build/桌伴副屏.app
   ```
   > **提示**：如果你在 Intel Mac 等环境中将 `libusb` 安装在其他路径（如 `/usr/local`），可传 `LIBUSB_PREFIX=/usr/local make app`。如需使用固定自签名代码签名证书替代临时签名（配合应用内更新减少重新授权频率），可运行一次 `bash apps/macos-host/scripts/create-self-signed-cert.sh` 并在钥匙串中信任 `DeskMate Local Signer`。
 
@@ -205,7 +205,7 @@ Windows 没有像 macOS `CGVirtualDisplay` 那样的系统级用户态虚拟显�
 
 | 平台 | 最终交付目录 | 典型产物 | 中间构建目录 |
 | --- | --- | --- | --- |
-| **Windows Host** | `dist/windows/` | `DeskMateHost.exe`、`DeskMate-v*-windows-x64.zip` | `build/` 或 `apps/windows-host/build/` |
+| **Windows Host** | `dist/windows/` | `桌伴副屏.exe`、`DeskMate-v*-windows-x64.zip` | `build/` 或 `apps/windows-host/build/` |
 | **macOS Host** | `dist/macos/` | `DeskMate-v*-macos-*.dmg`、`DeskMate-v*-macos-*.zip` | `apps/macos-host/build/` |
 | **Android Client** | `dist/android/` | `DeskMate-v*-android-debug.apk` | `apps/android-client/app/build/` |
 | **HarmonyOS Client** | `dist/harmonyos/` | `DeskMate-v*-harmonyos-*.hap` | `apps/harmonyos-client/entry/build/` |
@@ -240,13 +240,13 @@ Windows 没有像 macOS `CGVirtualDisplay` 那样的系统级用户态虚拟显�
 
 ## 命令行参数与自动化测试
 
-### macOS Host CLI（`apps/macos-host/build/DeskMate.app/Contents/MacOS/DeskMate`）
+### macOS Host CLI（`apps/macos-host/build/桌伴副屏.app/Contents/MacOS/DeskMate`）
 
 ```bash
-./build/DeskMate.app/Contents/MacOS/DeskMate --list-displays
-./build/DeskMate.app/Contents/MacOS/DeskMate --codec h264 --fps 60
-./build/DeskMate.app/Contents/MacOS/DeskMate --display-id <显示器ID>
-./build/DeskMate.app/Contents/MacOS/DeskMate --dry-run
+./build/桌伴副屏.app/Contents/MacOS/DeskMate --list-displays
+./build/桌伴副屏.app/Contents/MacOS/DeskMate --codec h264 --fps 60
+./build/桌伴副屏.app/Contents/MacOS/DeskMate --display-id <显示器ID>
+./build/桌伴副屏.app/Contents/MacOS/DeskMate --dry-run
 ```
 
 | 参数 | 默认值 | 说明 |
@@ -259,12 +259,12 @@ Windows 没有像 macOS `CGVirtualDisplay` 那样的系统级用户态虚拟显�
 | `--list-displays` | — | 打印当前在线显示器列表后退出 |
 | `--dry-run` | 关 | 仅本地采集编码测试，不连接 USB |
 
-### Windows Host CLI（`DeskMateHost.exe`）
+### Windows Host CLI（`桌伴副屏.exe`）
 
 ```powershell
-.\DeskMateHost.exe --list-monitors
-.\DeskMateHost.exe --codec hevc --fps 60
-.\DeskMateHost.exe --headless
+.\桌伴副屏.exe --list-monitors
+.\桌伴副屏.exe --codec hevc --fps 60
+.\桌伴副屏.exe --headless
 ```
 
 ### 运行自动化测试

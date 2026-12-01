@@ -9,7 +9,7 @@ extension AppController {
             button.image = MenuBarIcon.makeImage(connected: false, streaming: false)
             button.imagePosition = .imageOnly
             button.title = ""
-            button.toolTip = "DeskMate"
+            button.toolTip = "桌伴副屏"
             button.target = self
             button.action = #selector(togglePopover(_:))
             button.sendAction(on: [.leftMouseUp, .rightMouseUp])
@@ -89,7 +89,7 @@ extension AppController {
             backing: .buffered,
             defer: false
         )
-        window.title = "DeskMate"
+        window.title = "桌伴副屏"
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
         window.isMovableByWindowBackground = true
@@ -211,6 +211,6 @@ extension AppController {
             lastIconStreaming = streaming
             button.image = MenuBarIcon.makeImage(connected: linked, streaming: streaming)
         }
-        button.toolTip = fatalError ?? (windowModel.state.streamSummary.isEmpty ? "DeskMate" : "DeskMate · \(windowModel.state.streamSummary)")
+        button.toolTip = fatalError ?? (windowModel.state.streamSummary.isEmpty ? "桌伴副屏" : "桌伴副屏 · \(windowModel.state.streamSummary)")
     }
 }

@@ -101,7 +101,7 @@ struct MenuBarPopoverView: View {
                     DualDisplayGlyph(linked: state.linked, streaming: streaming, size: 30)
 
                     VStack(alignment: .leading, spacing: 1) {
-                        Text("DeskMate")
+                        Text("桌伴副屏")
                             .font(.system(size: 13.5, weight: .semibold))
                             .foregroundStyle(StudioPalette.ink)
 

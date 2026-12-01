@@ -4,7 +4,7 @@ ROOT := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
 REPO := $(abspath $(ROOT)/../..)
 BUILD_DIR := $(ROOT)/build
 MODULE_CACHE := $(BUILD_DIR)/module-cache
-APP := $(BUILD_DIR)/DeskMate.app
+APP := $(BUILD_DIR)/桌伴副屏.app
 BIN := $(APP)/Contents/MacOS/DeskMate
 VERSION ?= 1.11.0
 ARCH := $(shell uname -m)
@@ -52,7 +52,7 @@ all: app
 
 help:
 	@printf '%s\n' \
-		'make app           Build build/DeskMate.app' \
+		'make app           Build build/桌伴副屏.app' \
 		'make dmg           Bundle libusb and package DeskMate.dmg' \
 		'make test          Build and run host contract checks' \
 		'make list-displays Print the online display inventory' \
@@ -132,7 +132,7 @@ build: $(CORE_OBJECTS) $(BRIDGE_OBJECTS) $(OBJC_OBJECT) $(HID_OBJC_OBJECT) $(ROO
 app: build
 
 dmg: app
-	@bash "$(ROOT)/scripts/package-dmg.sh" "$(APP)" "$(DMG)" "$(LIBUSB_PREFIX)" "DeskMate" "$(APP_ZIP)"
+	@bash "$(ROOT)/scripts/package-dmg.sh" "$(APP)" "$(DMG)" "$(LIBUSB_PREFIX)" "桌伴副屏" "$(APP_ZIP)"
 	@mkdir -p "$(REPO)/dist/macos"
 	@cp -f "$(DMG)" "$(REPO)/dist/macos/"
 	@cp -f "$(APP_ZIP)" "$(REPO)/dist/macos/"

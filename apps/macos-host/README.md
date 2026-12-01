@@ -7,7 +7,7 @@
 
 ```sh
 cd apps/macos-host
-make app      # 生成 build/DeskMate.app
+make app      # 生成 build/桌伴副屏.app
 make test     # 打包/参数/链接/脱敏契约检查
 ```
 
@@ -15,15 +15,15 @@ make test     # 打包/参数/链接/脱敏契约检查
 `/opt/homebrew`，可用 `LIBUSB_PREFIX` 覆盖）。
 
 UI 图标从仓库级 [`shared/icons/svg/`](../../shared/icons/svg/) 复制进
-`DeskMate.app/Contents/Resources/icons/`，由 `StudioGlyph` 作为 template image
+`桌伴副屏.app/Contents/Resources/icons/`，由 `StudioGlyph` 作为 template image
 着色；应用图标、菜单栏状态图和平台品牌符号仍使用各自原生实现。
 
 ## 运行
 
 ```sh
-./build/DeskMate.app/Contents/MacOS/DeskMate --list-displays
-open ./build/DeskMate.app
-./build/DeskMate.app/Contents/MacOS/DeskMate --dry-run  # 只采集编码，不连 USB
+./build/桌伴副屏.app/Contents/MacOS/DeskMate --list-displays
+open ./build/桌伴副屏.app
+./build/桌伴副屏.app/Contents/MacOS/DeskMate --dry-run  # 只采集编码，不连 USB
 ```
 
 参数：

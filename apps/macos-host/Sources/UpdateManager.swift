@@ -362,7 +362,7 @@ final class UpdateManager: NSObject, URLSessionDownloadDelegate {
             mutateState {
                 $0.phase = .failed
                 $0.statusText = "安装目录无写入权限"
-                $0.errorMessage = "当前所在目录 (\(parentDir.path)) 不可写，请将 DeskMate.app 移至 /Applications 或手动下载。"
+                $0.errorMessage = "当前所在目录 (\(parentDir.path)) 不可写，请将 桌伴副屏.app 移至 /Applications 或手动下载。"
             }
             return
         }
@@ -621,16 +621,18 @@ final class UpdateManager: NSObject, URLSessionDownloadDelegate {
     }
 
     private static func findAppBundle(in dir: URL) throws -> URL {
-        let direct = dir.appendingPathComponent("DeskMate.app", isDirectory: true)
-        if FileManager.default.fileExists(atPath: direct.path) {
-            return direct
+        for name in ["桌伴副屏.app", "DeskMate.app"] {
+            let direct = dir.appendingPathComponent(name, isDirectory: true)
+            if FileManager.default.fileExists(atPath: direct.path) {
+                return direct
+            }
         }
         let items = try FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)
         if let app = items.first(where: { $0.pathExtension == "app" }) {
             return app
         }
         throw NSError(domain: "DeskMateUpdate", code: 6, userInfo: [
-            NSLocalizedDescriptionKey: "解压后的更新包中未找到 DeskMate.app"
+            NSLocalizedDescriptionKey: "解压后的更新包中未找到 桌伴副屏.app"
         ])
     }
 

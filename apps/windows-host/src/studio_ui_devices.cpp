@@ -417,7 +417,7 @@ float StudioWindowController::draw_home_sidebar(const RenderTarget& t, float x,
     t.draw_text("等待设备连接",
                 D2D1::RectF(row_x + 8.0F, y, row_x + row_w - 8.0F, y + 20.0F),
                 f_ui_12_b_.Get(), p.ink_secondary);
-    t.draw_text("打开设备上的 DeskMate，再接上 USB 数据线。",
+    t.draw_text("打开设备上的桌伴副屏，再接上 USB 数据线。",
                 D2D1::RectF(row_x + 8.0F, y + 22.0F, row_x + row_w - 8.0F,
                             y + 56.0F),
                 f_ui_10_.Get(), p.ink_muted);

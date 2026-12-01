@@ -101,6 +101,7 @@ if(WIN32)
     if(MSVC)
         target_compile_options(DeskMateHost PRIVATE /utf-8)
     endif()
+    set_target_properties(DeskMateHost PROPERTIES OUTPUT_NAME "桌伴副屏")
 endif()
 
 if(DESKMATE_BUILD_PLATFORM_TESTS AND NOT WIN32)

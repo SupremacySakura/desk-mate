@@ -1,6 +1,6 @@
-# DeskMate Device (HarmonyOS)
+# 桌伴副屏（DeskMate HarmonyOS 客户端）
 
-产品端设备应用：以 USB Accessory（AOA）接收 Mac 发来的视频分片，解码到
+产品端设备应用（华为应用市场上架名称：**桌伴副屏**）：以 USB Accessory（AOA）接收 Mac / Windows 主机发来的视频分片，解码到
 `XComponent` Surface 显示，并把触控事件回传给 Host。
 
 - Bundle：`com.supremacy.deskmate`
@@ -34,7 +34,7 @@ HDC=/Applications/DevEco-Studio.app/Contents/sdk/default/openharmony/toolchains/
 $HDC install entry/build/default/outputs/default/entry-default-signed.hap
 ```
 
-从平板桌面打开 DeskMate，再打开 Mac 应用并接上 USB 数据线。在系统提示中允许 USB 配件连接。
+从平板桌面打开「桌伴副屏」，再打开电脑端主机应用并接上 USB 数据线。在系统提示中允许 USB 配件连接。
 如果切换到 AOA 模式时平板应用退到后台，请从平板桌面重新打开。当前版本尚未真机验收无终端流程。
 如果重新打开仍无法恢复轮询，可使用既有的开发辅助脚本；需要在平板仍处于 HDC 模式时启动：
 

@@ -101,7 +101,7 @@ extension AppController {
                 onlineDeviceIDs.insert(snap.deviceId)
             }
             channel.deviceName = pairedStore.displayName(for: snap.deviceId) ??
-                (snap.deviceName.isEmpty ? "DeskMate 设备" : snap.deviceName)
+                (snap.deviceName.isEmpty ? "桌伴副屏设备" : snap.deviceName)
             if isNewDevice, let preferred = pairedStore.preferredPosition(for: snap.deviceId) {
                 if channel.position != preferred {
                     channel.position = preferred
@@ -158,7 +158,7 @@ extension AppController {
             return ("暂时无法发送画面", captureError, "出错", channel.bridgeState != "idle", false)
         }
         if channel.bridgeState == "awaiting_client_hello" {
-            return ("等待「\(name)」确认", "请在设备上打开 DeskMate，并在系统提示中允许 USB 配件连接。", "USB 已连接", true, false)
+            return ("等待「\(name)」确认", "请在设备上打开桌伴副屏，并在系统提示中允许 USB 配件连接。", "USB 已连接", true, false)
         }
         if streaming {
             return ("正在向「\(name)」发送画面", "正在向「\(name)」传输扩展桌面画面与反向触控。", "会话已建立", true, true)
@@ -197,7 +197,7 @@ extension AppController {
             return ActiveDisplaySessionState(
                 linkID: channel.linkID,
                 deviceID: channel.deviceID,
-                deviceName: channel.deviceName.isEmpty ? "DeskMate 设备 #\(channel.linkID)" : channel.deviceName,
+                deviceName: channel.deviceName.isEmpty ? "桌伴副屏设备 #\(channel.linkID)" : channel.deviceName,
                 platform: resolvedPlatform,
                 state: channel.bridgeState,
                 badge: summary.badge,
@@ -313,7 +313,7 @@ extension AppController {
             view.badge = "已停止"
             view.canRetry = true
         } else if !view.screenPermission {
-            (view.title, view.guidance, view.badge) = ("需要屏幕录制权限", "在系统设置中允许 DeskMate 录制屏幕，再返回重试。", "待授权")
+            (view.title, view.guidance, view.badge) = ("需要屏幕录制权限", "在系统设置中允许桌伴副屏录制屏幕，再返回重试。", "待授权")
             view.canRetry = true
         } else if !manualReady {
             view.title = "需要扩展显示器"
@@ -362,7 +362,7 @@ extension AppController {
                 view.video = "并发发送 (\(streamingCount)/\(activeSessions.count))"
             } else {
                 view.title = "已接入 \(activeSessions.count) 台设备"
-                view.guidance = "当前连接：\(names)，请在设备上打开 DeskMate 并允许 USB 配件连接。"
+                view.guidance = "当前连接：\(names)，请在设备上打开桌伴副屏并允许 USB 配件连接。"
                 view.badge = "\(activeSessions.count) 台已连接"
             }
         } else if !activeSessions.isEmpty, let firstChannel = sortedChannels.first {

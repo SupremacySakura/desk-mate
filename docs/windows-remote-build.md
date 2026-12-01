@@ -1,6 +1,6 @@
 # Windows Host 局域网远程编译指南
 
-Windows 产物必须在 Windows 上编译（`build-portable.ps1` 依赖 `llvm-mingw` 的 Windows SDK 头文件与 UCRT，macOS 上无法交叉产出可用的 `DeskMateHost.exe`）。仓库所在的 Mac 通过局域网 SSH 驱动一台专用 Windows 构建机完成编译，本文记录该环境的全部事实与可复刻步骤。
+Windows 产物必须在 Windows 上编译（`build-portable.ps1` 依赖 `llvm-mingw` 的 Windows SDK 头文件与 UCRT，macOS 上无法交叉产出可用的 `桌伴副屏.exe`）。仓库所在的 Mac 通过局域网 SSH 驱动一台专用 Windows 构建机完成编译，本文记录该环境的全部事实与可复刻步骤。
 
 > 一键脚本：`bash scripts/build-windows-remote.sh`（追加 `--verify` 会远程跑启动自检）。
 
@@ -70,7 +70,7 @@ ssh -o StrictHostKeyChecking=no Administrator@192.168.43.4 \
 成功标志（最后一行）：
 
 ```
-DeskMateHost.exe -> C:\dm\src\dist\windows\DeskMateHost.exe (3.0x MB)
+桌伴副屏.exe -> C:\dm\src\dist\windows\桌伴副屏.exe (3.0x MB)
 ```
 
 耗时约 30–60 秒。
@@ -79,9 +79,9 @@ DeskMateHost.exe -> C:\dm\src\dist\windows\DeskMateHost.exe (3.0x MB)
 
 ```bash
 scp -o StrictHostKeyChecking=no \
-  Administrator@192.168.43.4:C:/dm/src/dist/windows/DeskMateHost.exe \
-  /Users/shi/study/frontend/projects/desk-mate/dist/windows/DeskMateHost.exe
-chmod 755 /Users/shi/study/frontend/projects/desk-mate/dist/windows/DeskMateHost.exe
+  Administrator@192.168.43.4:C:/dm/src/dist/windows/桌伴副屏.exe \
+  /Users/shi/study/frontend/projects/desk-mate/dist/windows/桌伴副屏.exe
+chmod 755 /Users/shi/study/frontend/projects/desk-mate/dist/windows/桌伴副屏.exe
 ```
 
 ### ⑤ 重新打 zip + 刷新校验和
@@ -89,8 +89,8 @@ chmod 755 /Users/shi/study/frontend/projects/desk-mate/dist/windows/DeskMateHost
 ```bash
 cd /Users/shi/study/frontend/projects/desk-mate/dist/windows
 rm -f DeskMate-v<ver>-windows-x64.zip
-zip -q -9 DeskMate-v<ver>-windows-x64.zip DeskMateHost.exe README.txt
-shasum -a 256 DeskMateHost.exe > /tmp/win.sha
+zip -q -9 DeskMate-v<ver>-windows-x64.zip 桌伴副屏.exe README.txt
+shasum -a 256 桌伴副屏.exe > /tmp/win.sha
 shasum -a 256 DeskMate-v<ver>-windows-x64.zip >> /tmp/win.sha
 ```
 
@@ -128,7 +128,7 @@ launch=running_after_8s
 1. **整条远程命令用单引号包住**。否则本地 zsh 会把 `&&`、`|` 拆成多段，既不原子也会触发多次审批。
 2. **远程优先用 `cmd /c "..."` 包一层**：`&&`、`2>nul`、`&` 在 cmd 下语义明确；PowerShell 7 虽然也支持 `&&`，但重定向与引号规则不同，容易出意外。
 3. **只要结果不要噪音**，末尾接 `| Select-Object -Last N`。
-4. **中文输出在 SSH 回传时是乱码**（GBK/UTF-8 不一致）。判断成功不要 grep 中文，认英文标记，例如 `DeskMateHost.exe ->`、`BUILD SUCCESSFUL`。
+4. **中文输出在 SSH 回传时是乱码**（GBK/UTF-8 不一致）。判断成功不要 grep 中文，认英文标记，例如 `==> Fetching`、`launch=running_after_8s`、`BUILD SUCCESSFUL`。
 5. 构建耗时较长时，本地用 `yield_time_ms: 30000` 启动再轮询，别一次等太久。
 6. 在 Codex 沙箱里，`ssh` / `scp` 需要 `sandbox_permissions: "require_escalated"`（规则 `["ssh"]` / `["scp"]`）。
 
@@ -172,7 +172,7 @@ ssh Administrator@192.168.43.4 \
 
 ```bash
 cd /Users/shi/study/frontend/projects/desk-mate
-find apps/windows-host core apps/common -newer dist/windows/DeskMateHost.exe \
+find apps/windows-host core apps/common -newer dist/windows/桌伴副屏.exe \
   \( -name '*.cpp' -o -name '*.hpp' -o -name '*.h' -o -name '*.rc' \) -print
 ```
 

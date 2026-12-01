@@ -190,7 +190,7 @@ final class HomeSection {
         card.setBackground(StudioDrawables.card(
             activity, palette.surface, palette.hairline, 18f, 0.8f));
 
-        card.addView(makeStepRow(activity, palette, "1", "确保电脑端的 DeskMate 已启动运行"));
+        card.addView(makeStepRow(activity, palette, "1", "确保电脑端的桌伴副屏已启动运行"));
         card.addView(UiModels.makeHairlineDivider(activity, palette.softHairline, 0.8f));
         card.addView(makeStepRow(activity, palette, "2",
             "使用高速 USB-C 数据线连接电脑与" + (isPhone ? "手机" : "平板")));

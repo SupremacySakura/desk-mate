@@ -83,7 +83,7 @@ void StudioWindowController::paint_popover() {
 
   // Header
   draw_dual_display_glyph(t, pad, y, 30.0F, state_.linked, streaming);
-  t.draw_text("DeskMate", D2D1::RectF(pad + 40.0F, y, pad + 160.0F, y + 17.0F),
+  t.draw_text("桌伴副屏", D2D1::RectF(pad + 40.0F, y, pad + 160.0F, y + 17.0F),
               f_ui_12_b_.Get(), p.ink);
   std::string sub =
       "扩展屏 · 主屏" + display_position_short_label(state_.position);

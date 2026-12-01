@@ -13,6 +13,7 @@ import {
   SafeAreaInsets
 } from '../deskmate/DeviceLayout';
 import {
+  APP_DISPLAY_NAME,
   FALLBACK_BUNDLE_NAME,
   FALLBACK_VERSION_CODE,
   FALLBACK_VERSION_NAME
@@ -27,7 +28,7 @@ import {
   resolutionDisplayName,
   resolveTargetResolutionDims
 } from '../deskmate/UiModels';
-import { AboutContentView, PrivacyConsentGate } from '../components/AboutView';
+import { AboutContentView } from '../components/AboutView';
 import { DiagnosticsView } from '../components/DiagnosticsView';
 import { DisplayHudOverlay } from '../components/DisplayHudOverlay';
 import { HomeView } from '../components/HomeView';
@@ -45,7 +46,6 @@ PersistentStorage.persistProp('deskMateResolution', 'auto');
 PersistentStorage.persistProp('deskMateCustomWidth', 1920);
 PersistentStorage.persistProp('deskMateCustomHeight', 1080);
 PersistentStorage.persistProp('deskMateSafeAreaMode', 'auto');
-PersistentStorage.persistProp('deskMatePrivacyAccepted', false);
 
 @Entry
 @Component
@@ -63,12 +63,9 @@ struct Index {
   @StorageLink('deskMateCustomWidth') private customWidth: number = 1920;
   @StorageLink('deskMateCustomHeight') private customHeight: number = 1080;
   @StorageLink('deskMateSafeAreaMode') private safeAreaMode: string = 'auto';
-  @StorageLink('deskMatePrivacyAccepted') private privacyAccepted: boolean = false;
   @State private customWidthDraft: string = '1920';
   @State private customHeightDraft: string = '1080';
   @State private customResolutionError: string = '';
-  @State private privacyDeclined: boolean = false;
-  @State private showConsentFullPolicy: boolean = false;
   @State private appVersionName: string = FALLBACK_VERSION_NAME;
   @State private appVersionCode: number = FALLBACK_VERSION_CODE;
   @State private appBundleName: string = FALLBACK_BUNDLE_NAME;
@@ -694,18 +691,6 @@ struct Index {
     this.accessoryLink.stop();
   }
 
-  private acceptPrivacyPolicy(): void {
-    this.privacyDeclined = false;
-    this.showConsentFullPolicy = false;
-    this.privacyAccepted = true;
-    this.startAccessoryServices();
-  }
-
-  private declinePrivacyPolicy(): void {
-    this.privacyDeclined = true;
-    this.stopAccessoryServices();
-  }
-
   private refreshBatteryLevel(force: boolean = false): void {
     const now: number = Date.now();
     if (!force && this.lastBatterySampleAt > 0 && (now - this.lastBatterySampleAt) < 15000) {
@@ -740,20 +725,18 @@ struct Index {
       appWindow.on('avoidAreaChange', this.handleAvoidAreaChange);
       this.applyWindowPresentation(appWindow);
     }).catch(() => {});
-    if (this.privacyAccepted) {
-      const timeoutPromise: Promise<void> = new Promise<void>((resolve) => {
-        setTimeout(() => resolve(), 40);
-      });
-      Promise.race([metricsReady, timeoutPromise]).then(() => {
-        if (!this.isDisappeared && this.privacyAccepted) {
-          this.startAccessoryServices();
-        }
-      }).catch(() => {
-        if (!this.isDisappeared && this.privacyAccepted) {
-          this.startAccessoryServices();
-        }
-      });
-    }
+    const timeoutPromise: Promise<void> = new Promise<void>((resolve) => {
+      setTimeout(() => resolve(), 40);
+    });
+    Promise.race([metricsReady, timeoutPromise]).then(() => {
+      if (!this.isDisappeared) {
+        this.startAccessoryServices();
+      }
+    }).catch(() => {
+      if (!this.isDisappeared) {
+        this.startAccessoryServices();
+      }
+    });
   }
 
   aboutToDisappear(): void {
@@ -855,13 +838,6 @@ struct Index {
   }
 
   onBackPress(): boolean {
-    if (!this.privacyAccepted) {
-      if (this.showConsentFullPolicy) {
-        this.showConsentFullPolicy = false;
-        return true;
-      }
-      return false;
-    }
     if (this.page === 'diagnostics' || this.page === 'about') {
       this.navigate('settings');
       return true;
@@ -896,7 +872,7 @@ struct Index {
     if (this.link.state === 'error') {
       return this.link.message.includes('permission')
         ? '点按下方重试，并在系统提示弹窗中允许 USB 配件连接。'
-        : '请检查电脑端 DeskMate 状态与 USB 数据线连接后重试。';
+        : '请检查电脑端桌伴副屏状态与 USB 数据线连接后重试。';
     }
     if (this.link.state === 'authorizing') {
       return '请在系统提示弹窗中点击允许，建立高速 USB 配件通信通道。';
@@ -1134,7 +1110,7 @@ struct Index {
             .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
             .onClick(() => this.onBackPress())
           } else {
-            Text('DeskMate')
+            Text(APP_DISPLAY_NAME)
               .fontSize(15.5)
               .fontWeight(FontWeight.Medium)
               .letterSpacing(-0.2)
@@ -1185,7 +1161,7 @@ struct Index {
             .onClick(() => this.onBackPress())
           } else {
             Row({ space: 10 }) {
-              Text('DeskMate')
+              Text(APP_DISPLAY_NAME)
                 .fontSize(15.5)
                 .fontWeight(FontWeight.Medium)
                 .letterSpacing(-0.2)
@@ -1374,20 +1350,7 @@ struct Index {
         })
         .backgroundColor('#000000')
 
-      if (!this.privacyAccepted) {
-        PrivacyConsentGate({
-          windowHeightVp: this.windowHeightVp,
-          safeTopVp: this.safeTopVp,
-          safeBottomVp: this.safeBottomVp,
-          privacyDeclined: this.privacyDeclined,
-          showConsentFullPolicy: this.showConsentFullPolicy,
-          onToggleFullPolicy: () => {
-            this.showConsentFullPolicy = !this.showConsentFullPolicy;
-          },
-          onAccept: () => this.acceptPrivacyPolicy(),
-          onDecline: () => this.declinePrivacyPolicy()
-        })
-      } else if (this.page !== 'display') {
+      if (this.page !== 'display') {
         this.shell()
       } else {
         DisplayHudOverlay({

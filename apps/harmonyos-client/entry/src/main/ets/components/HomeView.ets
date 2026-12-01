@@ -79,7 +79,7 @@ export struct HomeView {
   @Builder
   private connectionGuideCard() {
     Column() {
-      this.stepRow('1', '确保电脑端的 DeskMate 已启动运行')
+      this.stepRow('1', '确保电脑端的桌伴副屏已启动运行')
       Divider().color($r('app.color.dm_soft_hairline')).strokeWidth(0.8)
       this.stepRow('2', `使用高速 USB-C 数据线连接电脑与${this.deviceLabel()}`)
       Divider().color($r('app.color.dm_soft_hairline')).strokeWidth(0.8)

@@ -4,14 +4,14 @@ set -euo pipefail
 APP_PATH="${1:?usage: package-dmg.sh /path/to/DeskMate.app /path/to/output.dmg [libusb_prefix] [volume_name] [out_zip]}"
 OUT_DMG="${2:?usage: package-dmg.sh /path/to/DeskMate.app /path/to/output.dmg [libusb_prefix] [volume_name] [out_zip]}"
 LIBUSB_PREFIX="${3:-/opt/homebrew}"
-VOL_NAME="${4:-DeskMate}"
+VOL_NAME="${4:-桌伴副屏}"
 OUT_ZIP="${5:-${OUT_ZIP:-${OUT_DMG%.dmg}.zip}}"
 
 BIN="$APP_PATH/Contents/MacOS/DeskMate"
 FRAMEWORKS_DIR="$APP_PATH/Contents/Frameworks"
 
 if [[ ! -d "$APP_PATH" || ! -x "$BIN" ]]; then
-  echo "error: DeskMate.app executable not found at $BIN" >&2
+  echo "error: app executable not found at $BIN" >&2
   exit 1
 fi
 
@@ -65,7 +65,7 @@ if [[ -z "$SIGN_ID" ]]; then
   fi
 fi
 
-echo "Signing DeskMate.app with identity: $SIGN_ID"
+echo "Signing $(basename "$APP_PATH") with identity: $SIGN_ID"
 codesign --force --sign "$SIGN_ID" "$BUNDLED_DYLIB"
 codesign --force --deep --sign "$SIGN_ID" "$APP_PATH"
 codesign --verify --deep --strict "$APP_PATH"
@@ -76,7 +76,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-cp -R "$APP_PATH" "$STAGE_DIR/DeskMate.app"
+cp -R "$APP_PATH" "$STAGE_DIR/$(basename "$APP_PATH")"
 ln -s /Applications "$STAGE_DIR/Applications"
 
 mkdir -p "$(dirname "$OUT_DMG")"

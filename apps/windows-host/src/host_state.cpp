@@ -890,13 +890,13 @@ StartupStatus StartupManager::current_status() const {
     if (q == ERROR_SUCCESS && size > 0) {
       status.launch_at_login_enabled = true;
       status.status_description =
-          "已添加到 Windows 启动项（HKCU\\...\\Run），登录系统时将自动运行 DeskMate。";
+          "已添加到 Windows 启动项（HKCU\\...\\Run），登录系统时将自动运行桌伴副屏。";
       return status;
     }
   }
   status.launch_at_login_enabled = false;
   status.status_description =
-      "未开启。开启后登录 Windows 时将自动运行 DeskMate。";
+      "未开启。开启后登录 Windows 时将自动运行桌伴副屏。";
   return status;
 }
 

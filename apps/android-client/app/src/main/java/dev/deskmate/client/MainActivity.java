@@ -1061,7 +1061,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
 
     private View makeBrandTitle() {
         final TextView brand = new TextView(this);
-        brand.setText("DeskMate");
+        brand.setText("桌伴副屏");
         brand.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f);
         brand.setTypeface(Typeface.DEFAULT_BOLD);
         brand.setTextColor(palette.ink);
@@ -1529,7 +1529,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         if (link.state == AccessoryLink.State.ERROR) {
             return link.message.contains("permission")
                 ? "点按下方重试，并在系统提示弹窗中允许 USB 配件连接。"
-                : "请检查电脑端 DeskMate 状态与 USB 数据线连接后重试。";
+                : "请检查电脑端桌伴副屏状态与 USB 数据线连接后重试。";
         }
         if (link.state == AccessoryLink.State.AUTHORIZING) {
             return "请在系统提示弹窗中点击允许，建立高速 USB 配件通信通道。";

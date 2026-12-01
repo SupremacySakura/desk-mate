@@ -113,7 +113,7 @@ extension HostWindow {
     private var generalSettingsCard: some View {
         VStack(spacing: 0) {
             controlToggleRow(
-                title: "登录时打开 DeskMate",
+                title: "登录时打开桌伴副屏",
                 subtitle: state.loginItemSummary.isEmpty ? "配置 macOS 登录项，登录系统时自动启动应用。" : state.loginItemSummary,
                 isOn: state.launchAtLogin,
                 action: { setLaunchAtLogin(!state.launchAtLogin) }
@@ -252,7 +252,7 @@ extension HostWindow {
                     Text("输出帧率")
                         .font(.system(size: 13, weight: .medium))
                         .foregroundStyle(StudioPalette.ink)
-                    Text("在客户端设备 DeskMate 设置中切换目标帧率")
+                    Text("在客户端设备「桌伴副屏」设置中切换目标帧率")
                         .font(.system(size: 11.5))
                         .foregroundStyle(StudioPalette.inkMuted)
                 }
@@ -584,7 +584,7 @@ extension HostWindow {
                 granted: state.screenPermission,
                 detail: state.screenPermission
                     ? "已授予系统屏幕捕捉权限"
-                    : (state.needsRestart ? "请重启 DeskMate 以应用授权" : "需要授权以采集副屏画面"),
+                    : (state.needsRestart ? "请重启桌伴副屏以应用授权" : "需要授权以采集副屏画面"),
                 actionTitle: "前往系统设置",
                 action: { openPermission(true) }
             )
@@ -606,7 +606,7 @@ extension HostWindow {
 
                     Text(state.inputPermission
                         ? "已授予输入事件注入权限"
-                        : "一键弹窗注册权限并直达系统设置勾选 DeskMate；重编覆盖后若失效可点重置。")
+                        : "一键弹窗注册权限并直达系统设置勾选桌伴副屏；重编覆盖后若失效可点重置。")
                         .font(.system(size: 11.5))
                         .foregroundStyle(StudioPalette.inkMuted)
                 }

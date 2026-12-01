@@ -72,7 +72,7 @@ int StudioWindowController::run() {
   const int pos_x = work.left + ((work.right - work.left) - win_w) / 2;
   const int pos_y = work.top + ((work.bottom - work.top) - win_h) / 2;
 
-  main_hwnd_ = CreateWindowExW(0, wc.lpszClassName, L"DeskMate",
+  main_hwnd_ = CreateWindowExW(0, wc.lpszClassName, L"桌伴副屏",
                                WS_OVERLAPPEDWINDOW, pos_x, pos_y, win_w, win_h,
                                nullptr, nullptr, wc.hInstance, this);
   if (main_hwnd_ == nullptr) {
@@ -100,7 +100,7 @@ int StudioWindowController::run() {
                                             DEVICE_NOTIFY_WINDOW_HANDLE);
 
   popover_hwnd_ = CreateWindowExW(
-      WS_EX_TOOLWINDOW | WS_EX_TOPMOST, pwc.lpszClassName, L"DeskMate Tray",
+      WS_EX_TOOLWINDOW | WS_EX_TOPMOST, pwc.lpszClassName, L"桌伴副屏托盘",
       WS_POPUP, 0, 0, static_cast<int>(std::lround(332.0F * scale)),
       static_cast<int>(std::lround(420.0F * scale)), nullptr, nullptr,
       pwc.hInstance, this);
@@ -219,7 +219,7 @@ void StudioWindowController::install_tray_icon() {
   nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
   nid.uCallbackMessage = kMsgTrayIcon;
   nid.hIcon = tray_hicon_;
-  wcsncpy_s(nid.szTip, L"DeskMate - 桌面副屏", _TRUNCATE);
+  wcsncpy_s(nid.szTip, L"桌伴副屏", _TRUNCATE);
   tray_added_ = (Shell_NotifyIconW(NIM_ADD, &nid) != FALSE);
 }
 
@@ -244,7 +244,7 @@ void StudioWindowController::update_tray_icon() {
   nid.uID = 1;
   nid.uFlags = NIF_ICON | NIF_TIP;
   nid.hIcon = next;
-  const std::wstring tip = utf8_to_wide("DeskMate · " + state_.badge);
+  const std::wstring tip = utf8_to_wide("桌伴副屏 · " + state_.badge);
   wcsncpy_s(nid.szTip, tip.c_str(), _TRUNCATE);
   Shell_NotifyIconW(NIM_MODIFY, &nid);
   if (tray_hicon_ != nullptr) {
@@ -294,7 +294,7 @@ void StudioWindowController::show_tray_context_menu() {
               state_.service_running ? L"停止串流服务" : L"启动串流服务");
   AppendMenuW(menu, MF_STRING, kCmdTrayCopyStatus, L"复制诊断状态");
   AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-  AppendMenuW(menu, MF_STRING, kCmdTrayQuit, L"退出 DeskMate");
+  AppendMenuW(menu, MF_STRING, kCmdTrayQuit, L"退出桌伴副屏");
 
   POINT pt{};
   GetCursorPos(&pt);

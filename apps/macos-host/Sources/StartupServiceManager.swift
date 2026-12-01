@@ -5,7 +5,7 @@ import ServiceManagement
 struct StartupStatus: Equatable {
     var launchAtLoginEnabled = false
     var needsApproval = false
-    var statusDescription = "未开启。开启后登录 macOS 时将自动运行 DeskMate。"
+    var statusDescription = "未开启。开启后登录 macOS 时将自动运行桌伴副屏。"
     var errorMessage: String? = nil
 }
 
@@ -19,7 +19,7 @@ final class StartupServiceManager {
             return StartupStatus(
                 launchAtLoginEnabled: true,
                 needsApproval: false,
-                statusDescription: "已添加到 macOS 登录项，登录系统时将自动打开 DeskMate。",
+                statusDescription: "已添加到 macOS 登录项，登录系统时将自动打开桌伴副屏。",
                 errorMessage: lastErrorMessage
             )
         case .requiresApproval:
@@ -40,7 +40,7 @@ final class StartupServiceManager {
             return StartupStatus(
                 launchAtLoginEnabled: false,
                 needsApproval: false,
-                statusDescription: "未开启。开启后登录 macOS 时将自动运行 DeskMate。",
+                statusDescription: "未开启。开启后登录 macOS 时将自动运行桌伴副屏。",
                 errorMessage: lastErrorMessage
             )
         @unknown default:

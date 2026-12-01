@@ -343,14 +343,19 @@ bool extract_zip_archive(const std::filesystem::path& zip_path,
 
 std::filesystem::path find_extracted_exe(const std::filesystem::path& dir) {
   std::error_code ec;
-  const auto direct = dir / L"DeskMateHost.exe";
-  if (std::filesystem::is_regular_file(direct, ec)) {
-    return direct;
+  for (const wchar_t* name : {L"桌伴副屏.exe", L"DeskMateHost.exe"}) {
+    const auto direct = dir / name;
+    if (std::filesystem::is_regular_file(direct, ec)) {
+      return direct;
+    }
   }
   for (const auto& entry :
        std::filesystem::recursive_directory_iterator(dir, ec)) {
-    if (entry.is_regular_file(ec) &&
-        entry.path().filename() == L"DeskMateHost.exe") {
+    if (!entry.is_regular_file(ec)) {
+      continue;
+    }
+    const auto fname = entry.path().filename();
+    if (fname == L"桌伴副屏.exe" || fname == L"DeskMateHost.exe") {
       return entry.path();
     }
   }
@@ -669,7 +674,7 @@ void UpdateManager::download_and_install(
     }
     const std::filesystem::path new_exe = find_extracted_exe(extract_dir);
     if (new_exe.empty() || !validate_pe_executable(new_exe)) {
-      fail_with("更新包中未找到有效的 DeskMateHost.exe");
+      fail_with("更新包中未找到有效的 桌伴副屏.exe");
       return;
     }
 
@@ -699,7 +704,7 @@ void UpdateManager::download_and_install(
       const DWORD move_err = GetLastError();
       MoveFileExW(backup_exe.c_str(), current_exe.c_str(),
                   MOVEFILE_REPLACE_EXISTING);
-      fail_with("写入新版 DeskMateHost.exe 失败 (err=" +
+      fail_with("写入新版 桌伴副屏.exe 失败 (err=" +
                 std::to_string(move_err) + ")，已自动恢复原版本。");
       return;
     }
@@ -733,7 +738,7 @@ void UpdateManager::download_and_install(
                         current_exe.parent_path().c_str(), &si, &pi)) {
       const DWORD launch_err = GetLastError();
       fail_with("已替换至 v" + version + "，但自动重启失败 (err=" +
-                std::to_string(launch_err) + ")，请手动双击打开 DeskMateHost.exe。");
+                std::to_string(launch_err) + ")，请手动双击打开 桌伴副屏.exe。");
       return;
     }
     CloseHandle(pi.hThread);

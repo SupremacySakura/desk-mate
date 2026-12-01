@@ -2,15 +2,15 @@
   "string": [
     {
       "name": "module_desc",
-      "value": "DeskMate wired extended display"
+      "value": "桌伴副屏有线扩展显示"
     },
     {
       "name": "entry_desc",
-      "value": "Displays the macOS / Windows extended desktop over USB"
+      "value": "通过 USB 有线连接扩展 macOS / Windows 电脑桌面"
     },
     {
       "name": "app_label",
-      "value": "DeskMate"
+      "value": "桌伴副屏"
     }
   ]
 }

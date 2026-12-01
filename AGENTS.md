@@ -22,7 +22,7 @@ DeskMate 是 macOS / Windows Host 与 HarmonyOS NEXT / Android Client 之间的�
 
 ## Remote Windows Build（Windows 端必须远程编译）
 
-`DeskMateHost.exe` 只能在 Windows 上编译（`build-portable.ps1` 依赖 llvm-mingw 的 Windows SDK 头与 UCRT，macOS 无法交叉产出可用二进制）。仓库所在的 Mac 通过局域网 SSH 使用专用构建机，**无需用户再提供地址或密码**：
+`桌伴副屏.exe` 只能在 Windows 上编译（`build-portable.ps1` 依赖 llvm-mingw 的 Windows SDK 头与 UCRT，macOS 无法交叉产出可用二进制）。仓库所在的 Mac 通过局域网 SSH 使用专用构建机，**无需用户再提供地址或密码**：
 
 | 项 | 值 |
 | --- | --- |
@@ -47,8 +47,8 @@ bash scripts/build-windows-remote.sh --verify
 
 | 平台 | 最终安装包输出目录 | 产物文件名约定 | 中间构建目录 |
 | --- | --- | --- | --- |
-| **Windows Host** | `dist/windows/` | `DeskMateHost.exe`、`DeskMate-v<ver>-windows-x64.zip` | `build/` 或 `apps/windows-host/build/` |
-| **macOS Host** | `dist/macos/` | `DeskMate.app`、`DeskMate-v<ver>-macos-<arch>.dmg`、`DeskMate-v<ver>-macos-<arch>.zip` | `apps/macos-host/build/` |
+| **Windows Host** | `dist/windows/` | `桌伴副屏.exe`、`DeskMate-v<ver>-windows-x64.zip` | `build/` 或 `apps/windows-host/build/` |
+| **macOS Host** | `dist/macos/` | `桌伴副屏.app`、`DeskMate-v<ver>-macos-<arch>.dmg`、`DeskMate-v<ver>-macos-<arch>.zip` | `apps/macos-host/build/` |
 | **Android Client** | `dist/android/` | `DeskMate-v<ver>-android-debug.apk` / `DeskMate-v<ver>-android.apk` | `apps/android-client/app/build/` |
 | **HarmonyOS Client** | `dist/harmonyos/` | `DeskMate-v<ver>-harmonyos-signed.hap` / `DeskMate-v<ver>-harmonyos-unsigned.hap` | `apps/harmonyos-client/entry/build/` |
 | **Release 汇总（可选）** | `dist/release/` | `update-manifest.json`、`*.sha256` | — |

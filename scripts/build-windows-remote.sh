@@ -66,31 +66,34 @@ echo "==> Rebuilding on Windows (full clean, ~30-60s)"
 ssh "${SSH_OPTS[@]}" "$HOST" \
   "cmd /c \"rmdir /s /q $SRC 2>nul & mkdir $SRC & tar -xf $UPLOAD -C $SRC\" && powershell -NoProfile -ExecutionPolicy Bypass -File $SRC\\apps\\windows-host\\build-portable.ps1 -ToolchainDir $TOOLCHAIN -LibusbSource $LIBUSB -WorkDir $WORKDIR 2>&1 | Select-Object -Last 14"
 
-echo "==> Fetching DeskMateHost.exe"
+EXE_NAME="桌伴副屏.exe"
+
+echo "==> Fetching $EXE_NAME"
 mkdir -p "$DIST"
-scp "${SSH_OPTS[@]}" "$HOST:C:/dm/src/dist/windows/DeskMateHost.exe" "$DIST/DeskMateHost.exe"
-chmod 755 "$DIST/DeskMateHost.exe"
+rm -f "$DIST/DeskMateHost.exe" "$DIST/DeskMateHost.exe.sha256"
+scp "${SSH_OPTS[@]}" "$HOST:C:/dm/src/dist/windows/$EXE_NAME" "$DIST/$EXE_NAME"
+chmod 755 "$DIST/$EXE_NAME"
 
 echo "==> Staging bundled drivers (Parsec VDD + Zadig)"
 bash "$REPO/scripts/fetch-windows-drivers.sh" "$DIST/drivers"
 
 cat > "$DIST/README.txt" <<EOF
-DeskMate Windows Host ${VERSION}
-===========================
+桌伴副屏（DeskMate）Windows Host ${VERSION}
+========================================
 
 单文件 GUI 程序，静态链接，无需安装运行库或 VC++ 可再发行组件。
 压缩包已内置 drivers\\ 驱动工具目录，首次使用无需再去外部单独下载。
 
 快速开始
 --------
-1. 双击 DeskMateHost.exe 打开工作台窗口
+1. 双击 桌伴副屏.exe 打开工作台窗口
 2. 首次使用建议按需安装内置驱动（也可直接点击工作台内的按钮一键启动）：
    - drivers\\parsec-vdd-0.45.0.0-setup.exe
      安装 Parsec VDD 虚拟扩展屏驱动（微软 WHQL 签名，可自动创建独立副屏）
    - drivers\\zadig-2.9.exe
      连接手机并允许 USB 配件授权后，勾选 Options -> List All Devices，
      为 Android Accessory (18D1:2D00 / 18D1:2D01, Interface 0) 安装 WinUSB 驱动
-3. 手机/平板端打开 DeskMate，工作台自动握手并开启扩展屏与反向触控
+3. 手机/平板端打开 桌伴副屏，工作台自动握手并开启扩展屏与反向触控
 
 常用参数
 --------
@@ -112,11 +115,21 @@ EOF
 
 echo "==> Repackaging zip + checksums"
 ( cd "$DIST" && rm -f "DeskMate-v${VERSION}-windows-x64.zip" \
-  && zip -q -r -9 "DeskMate-v${VERSION}-windows-x64.zip" DeskMateHost.exe README.txt drivers \
-  && shasum -a 256 DeskMateHost.exe > DeskMateHost.exe.sha256 \
+  && python3 -c '
+import os, sys, zipfile
+out_zip, exe_name = sys.argv[1], sys.argv[2]
+with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+    for item in [exe_name, "README.txt"]:
+        zf.write(item, item)
+    for root, _, files in os.walk("drivers"):
+        for f in sorted(files):
+            p = os.path.join(root, f)
+            zf.write(p, p)
+' "DeskMate-v${VERSION}-windows-x64.zip" "$EXE_NAME" \
+  && shasum -a 256 "$EXE_NAME" > "$EXE_NAME.sha256" \
   && shasum -a 256 "DeskMate-v${VERSION}-windows-x64.zip" > "DeskMate-v${VERSION}-windows-x64.zip.sha256" )
 
-cat "$DIST/DeskMateHost.exe.sha256" "$DIST/DeskMate-v${VERSION}-windows-x64.zip.sha256"
+cat "$DIST/$EXE_NAME.sha256" "$DIST/DeskMate-v${VERSION}-windows-x64.zip.sha256"
 
 if [[ "$VERIFY" == "1" ]]; then
   echo "==> Verifying on Windows"
@@ -124,5 +137,5 @@ if [[ "$VERIFY" == "1" ]]; then
     'powershell -NoProfile -ExecutionPolicy Bypass -File C:\Users\Administrator\verify-win.ps1'
 fi
 
-echo "==> Done: $DIST/DeskMateHost.exe"
+echo "==> Done: $DIST/$EXE_NAME"
 echo "    Remember to refresh dist/release/SHA256SUMS if you are preparing a release."

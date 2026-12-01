@@ -119,13 +119,14 @@ $RcPath = Join-Path $RepoRoot "apps\windows-host\resources\DeskMateHost.rc"
 if ($Windres -and (Test-Path $RcPath)) {
     Write-Host "==> Windows icon & version resource"
     $ResObj = Join-Path $ObjDir "DeskMateHost.res.o"
-    & $Windres -O coff -I (Join-Path $RepoRoot "apps\windows-host\resources") `
+    & $Windres -O coff --codepage=65001 -I (Join-Path $RepoRoot "apps\windows-host\resources") `
         -I (Join-Path $RepoRoot "apps\windows-host\include") $RcPath $ResObj
     if ($LASTEXITCODE -ne 0) { throw "windres failed: $RcPath" }
     $ResObjs += $ResObj
 }
 
-$Exe = Join-Path $OutputDir "DeskMateHost.exe"
+$ExeName = ([string]([char]0x684C) + [char]0x4F34 + [char]0x526F + [char]0x5C4F + ".exe")
+$Exe = Join-Path $OutputDir $ExeName
 # Windows GUI subsystem (WinMain): attaches console automatically for --headless/--list-monitors.
 & $ClangPP -std=c++20 -O2 -mwindows -o $Exe @Objs @ResObjs $LibusbLib `
     -ld2d1 -ldwrite -ldwmapi `
@@ -137,4 +138,4 @@ if ($LASTEXITCODE -ne 0) { throw "link failed" }
 
 $size = [math]::Round((Get-Item $Exe).Length / 1MB, 2)
 Write-Host ""
-Write-Host "DeskMateHost.exe -> $Exe ($size MB)"
+Write-Host "$ExeName -> $Exe ($size MB)"

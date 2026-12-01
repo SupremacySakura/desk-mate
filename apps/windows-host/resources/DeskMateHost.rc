@@ -3,6 +3,8 @@
 
 IDI_DESKMATE_APP ICON "AppIcon.ico"
 
+#pragma code_page(65001)
+
 VS_VERSION_INFO VERSIONINFO
  FILEVERSION 1,11,0,0
  PRODUCTVERSION 1,11,0,0
@@ -16,12 +18,12 @@ BEGIN
     BEGIN
         BLOCK "080404b0"
         BEGIN
-            VALUE "CompanyName", "DeskMate"
-            VALUE "FileDescription", "DeskMate Windows Host"
+            VALUE "CompanyName", "SupremacySakura"
+            VALUE "FileDescription", "桌伴副屏 Windows 主控端"
             VALUE "FileVersion", "1.11.0.0"
             VALUE "InternalName", "DeskMateHost"
-            VALUE "OriginalFilename", "DeskMateHost.exe"
-            VALUE "ProductName", "DeskMate"
+            VALUE "OriginalFilename", "桌伴副屏.exe"
+            VALUE "ProductName", "桌伴副屏"
             VALUE "ProductVersion", "1.11.0.0"
         END
     END

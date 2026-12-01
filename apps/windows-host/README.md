@@ -18,12 +18,12 @@ Windows 默认不会为切换到 AOA 配件模式的手机/平板绑定 WinUSB �
 ### 2. 安装 Parsec VDD 创建独立虚拟扩展屏
 
 1. 运行发行压缩包内置的 `drivers\parsec-vdd-0.45.0.0-setup.exe`（或点击工作台「安装驱动」，也可从 [**Parsec VDD Releases**](https://github.com/nomi-san/parsec-vdd/releases) 下载）安装 **Parsec Virtual Display Driver**（拥有微软 WHQL 正式签名，无需开启 Windows 测试模式；同时兼容 **MttVDD / Virtual Display Driver**）。
-2. 安装后**不要长期开启手动的 `ParsecVDisplay` 界面**——`DeskMateHost.exe` 会直接通过 `VirtualDisplayManager`（Parsec VDD IOCTL + 100ms 保活 / MttVDD 命名管道）按需自动创建与销毁独立虚拟扩展屏，并自动错开排布在现有物理显示器旁（自动模式下绝不会抢占电脑已有的物理副屏）。
-3. 启动 `DeskMateHost.exe` 后进入 **「设置 → 系统环境与驱动」**，即可查看 USB / WinUSB 与 Parsec VDD 驱动就绪状态。
+2. 安装后**不要长期开启手动的 `ParsecVDisplay` 界面**——`桌伴副屏.exe` 会直接通过 `VirtualDisplayManager`（Parsec VDD IOCTL + 100ms 保活 / MttVDD 命名管道）按需自动创建与销毁独立虚拟扩展屏，并自动错开排布在现有物理显示器旁（自动模式下绝不会抢占电脑已有的物理副屏）。
+3. 启动 `桌伴副屏.exe` 后进入 **「设置 → 系统环境与驱动」**，即可查看 USB / WinUSB 与 Parsec VDD 驱动就绪状态。
 
 ## 运行方式
 
-不带参数直接双击 `DeskMateHost.exe` 会打开 **Alabaster Studio** 工作台（含拓扑布局图、在线副屏管理、系统托盘与诊断日志）；同时保留命令行开关：
+不带参数直接双击 `桌伴副屏.exe` 会打开 **Alabaster Studio** 工作台（含拓扑布局图、在线副屏管理、系统托盘与诊断日志）；同时保留命令行开关：
 
 - `--headless`：无界面运行，仅链路与采集
 - `--list-monitors`：打印当前可采集显示器（标注虚拟/主屏信息）后退出
@@ -52,7 +52,7 @@ cmake --build build --config Release
 
 ### 方式 B：无 Visual Studio / CMake 的便携构建
 
-可用便携 `llvm-mingw` 工具链（clang + lld + Windows SDK 头文件 + UCRT）配合 `libusb` 源码直接静态编译出单文件 `DeskMateHost.exe`（无 DLL 依赖）：
+可用便携 `llvm-mingw` 工具链（clang + lld + Windows SDK 头文件 + UCRT）配合 `libusb` 源码直接静态编译出单文件 `桌伴副屏.exe`（无 DLL 依赖）：
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File apps/windows-host/build-portable.ps1 `
@@ -96,4 +96,4 @@ bash apps/common/tests/run_platform_tests.sh
 - **虚拟扩展屏（`VirtualDisplayManager`）**：集成 Parsec VDD IOCTL（含 100ms keep-alive 与零闪烁状态保持）及 MttVDD 命名管道；自动启用非活跃扩展输出并通过 `SetDisplayConfig` 无重叠排布拓扑（支持左/右/上/下拓扑切换）。以 `is_virtual` 作为安全边界：新建虚拟屏按设备名与 `is_virtual` 差分匹配（不依赖易变的 `HMONITOR`），禁止对物理显示器调用 `ChangeDisplaySettingsExW`，同时兼容无物理屏或用户手动将虚拟屏设为主屏的场景。
 - **画面采集与编码**：DXGI Desktop Duplication（`IDXGIOutputDuplication`）+ D3D11 VideoProcessor（BGRA → NV12 并缩放）+ GDI 静态回退（含光标绘制）；Media Foundation 硬件 HEVC / H.264 编码，统一输出 Annex-B（IDR 前附带 VPS/SPS/PPS 或 SPS/PPS），支持按设备 `REQUEST_IDR`。
 - **四模式反向触控注入**：支持 **兼容手势映射**、**仅单点触控**、**虚拟触控板** 及 **原生多点触控**（基于 Win32 `SendInput` 与 `InitializeTouchInjection`），自动按独占显示器的工作区绝对坐标精确映射。
-- **应用内自动更新（`WinHTTP` + Ed25519）**：从 GitHub Releases 拉取带签名的 `update-manifest.json`，校验 SHA-256 与 Ed25519 数字签名后原地重命名替换 `DeskMateHost.exe` 并重启（不会影响已安装的 WinUSB 与 Parsec VDD 驱动），支持自定义 GitHub 加速前缀。
+- **应用内自动更新（`WinHTTP` + Ed25519）**：从 GitHub Releases 拉取带签名的 `update-manifest.json`，校验 SHA-256 与 Ed25519 数字签名后原地重命名替换 `桌伴副屏.exe` 并重启（不会影响已安装的 WinUSB 与 Parsec VDD 驱动），支持自定义 GitHub 加速前缀。

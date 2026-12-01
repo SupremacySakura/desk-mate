@@ -9,6 +9,17 @@
 
 ## [Unreleased]
 
+### 🌐 四端品牌统一与合规修复（HarmonyOS / Android / macOS / Windows）
+- **四端可见应用名称统一调整为「桌伴副屏」**：
+  - 鸿蒙端同步更新 `AppScope/resources/base/element/string.json`、`entry/src/main/resources/base/element/string.json`、`AppScope/app.json5`（`vendor` 改为 `SupremacySakura`）、应用内标题/引导文案与上架指南文档；
+  - Android 端更新 `strings.xml`（`app_name`）、品牌标题与连接引导文案；
+  - macOS Host 更新 `Info.plist`（`CFBundleDisplayName`、`CFBundleName` 与三项系统权限用途说明）、状态栏/窗口标题、菜单栏浮窗、开机自启与权限引导文案，并将打包产物 `.app` 与 DMG 卷名改为 `桌伴副屏.app` / `桌伴副屏`（自更新同时兼容 `桌伴副屏.app` 与旧版 `DeskMate.app`）；
+  - Windows Host 更新 `DeskMateHost.rc`（UTF-8 `FileDescription` / `ProductName` / `CompanyName` / `OriginalFilename`）、主窗口与托盘窗口标题/提示/菜单、虚拟屏标签、开机自启与引导文案，并将构建及打包输出可执行文件名改为 `桌伴副屏.exe`（自更新同时兼容 `桌伴副屏.exe` 与旧版 `DeskMateHost.exe`）；
+  - 四端均保留原有包名/Bundle ID、可执行文件名、注册表/配置路径及 USB AOA 协议握手字符串不变，确保升级、设置持久化与多端兼容性不受影响。
+- **移除鸿蒙端自建首次启动隐私弹窗**：已接入华为应用市场平台隐私托管服务，移除首次进入时的自建 `PrivacyConsentGate` 弹窗及拦截逻辑，消除首次启动弹出双层隐私弹窗的问题；设置页「关于与隐私」完整本地隐私声明入口继续保留。
+- **修复 Windows 端版本信息中文乱码**：`build-portable.ps1` 调用 `llvm-windres` 时补充 `--codepage=65001`，解决 `#pragma code_page(65001)` 被忽略、UTF-8 字节被按单字节写入 UTF-16 字符串，导致 exe 属性中「桌伴副屏 Windows 主控端」显示为乱码的问题。
+- **Windows 远程构建链路适配中文产物名**：构建机校验脚本改为按目录内 `.exe` 自动定位，不再硬编码 `DeskMateHost.exe`；`docs/windows-remote-build.md` 与 README / 各端 README 中的产物路径同步为 `桌伴副屏.exe`、`桌伴副屏.app`。
+
 ---
 
 ## [v1.11.0] - 2026-12-01
