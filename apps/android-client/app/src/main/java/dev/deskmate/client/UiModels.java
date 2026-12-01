@@ -1,14 +1,22 @@
 package dev.deskmate.client;
 
+import android.animation.ValueAnimator;
+import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.content.Context;
 import android.graphics.Color;
 import android.graphics.Typeface;
+import android.os.Build;
+import android.provider.Settings;
 import android.text.TextUtils;
+import android.transition.AutoTransition;
+import android.transition.TransitionManager;
 import android.util.TypedValue;
 import android.view.Gravity;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.animation.DecelerateInterpolator;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
@@ -293,12 +301,57 @@ final class UiModels {
         return divider;
     }
 
+    static boolean areAnimationsEnabled(Context context) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            return ValueAnimator.areAnimatorsEnabled();
+        }
+        try {
+            return Settings.Global.getFloat(
+                context.getContentResolver(), Settings.Global.ANIMATOR_DURATION_SCALE, 1f) > 0f;
+        } catch (Throwable ignored) {
+            return true;
+        }
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    static void attachPressScale(View view) {
+        view.setOnTouchListener((v, event) -> {
+            if (!areAnimationsEnabled(v.getContext())) {
+                return false;
+            }
+            final int action = event.getActionMasked();
+            if (action == MotionEvent.ACTION_DOWN) {
+                v.animate().scaleX(0.97f).scaleY(0.97f)
+                    .setDuration(90L)
+                    .setInterpolator(new DecelerateInterpolator())
+                    .start();
+            } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                v.animate().scaleX(1f).scaleY(1f)
+                    .setDuration(140L)
+                    .setInterpolator(new DecelerateInterpolator())
+                    .start();
+            }
+            return false;
+        });
+    }
+
+    static void beginGentleTransition(ViewGroup container) {
+        if (container == null || !areAnimationsEnabled(container.getContext())) {
+            return;
+        }
+        final AutoTransition transition = new AutoTransition();
+        transition.setDuration(180L);
+        transition.setInterpolator(new DecelerateInterpolator());
+        TransitionManager.beginDelayedTransition(container, transition);
+    }
+
     static TextView makePageHeader(Context context, StudioDrawables.Palette palette,
                                    String titleText, float titleSp) {
         final TextView title = new TextView(context);
         title.setText(titleText);
         title.setTextSize(TypedValue.COMPLEX_UNIT_SP, titleSp);
         title.setTypeface(Typeface.DEFAULT_BOLD);
+        title.setLetterSpacing(-0.02f);
         title.setTextColor(palette.ink);
         return title;
     }
@@ -328,6 +381,7 @@ final class UiModels {
         arrow.setLayoutParams(new LinearLayout.LayoutParams(dp(context, 18f), dp(context, 18f)));
         btn.addView(arrow);
 
+        attachPressScale(btn);
         btn.setOnClickListener(v -> onTap.run());
         return btn;
     }
@@ -346,18 +400,19 @@ final class UiModels {
         btn.setTypeface(accentTone ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
         btn.setTextColor(accentTone ? palette.accent : palette.ink);
         btn.setGravity(Gravity.CENTER);
-        btn.setPadding(dp(context, 14f), 0, dp(context, 14f), 0);
+        btn.setPadding(dp(context, 16f), 0, dp(context, 16f), 0);
         if (leadingIconRes != 0) {
             UiIcons.setLeadingCompoundIcon(
                 btn, leadingIconRes, accentTone ? palette.accent : palette.ink, 18f, 6f);
         }
         btn.setBackground(StudioDrawables.card(
             context,
-            accentTone ? palette.accentSoft : palette.surface,
-            accentTone ? palette.accentBorder : palette.hairline,
-            11f, 0.8f));
+            accentTone ? palette.accentSoft : palette.subtle,
+            Color.TRANSPARENT,
+            12f, 0f));
         btn.setLayoutParams(new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, dp(context, 36f)));
+            ViewGroup.LayoutParams.WRAP_CONTENT, dp(context, 38f)));
+        attachPressScale(btn);
         btn.setOnClickListener(v -> onTap.run());
         return btn;
     }
@@ -366,9 +421,10 @@ final class UiModels {
                                      boolean expanded) {
         final ImageView icon = UiIcons.decorativeImage(
             context,
-            expanded ? R.drawable.ic_quiet_chevron_up : R.drawable.ic_quiet_chevron_right,
-            palette.accent,
+            R.drawable.ic_quiet_chevron_right,
+            palette.inkMuted,
             18f);
+        icon.setRotation(expanded ? 90f : 0f);
         icon.setLayoutParams(new LinearLayout.LayoutParams(dp(context, 18f), dp(context, 18f)));
         return icon;
     }

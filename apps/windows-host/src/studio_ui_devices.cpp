@@ -101,8 +101,7 @@ float StudioWindowController::draw_home_sidebar(const RenderTarget& t, float x,
     if (selected) {
       t.fill_round(row_r, 12.0F, p.subtle);
     } else if (t.is_hovered(row_r)) {
-      t.fill_round(row_r, 12.0F,
-                   D2D1::ColorF(p.subtle.r, p.subtle.g, p.subtle.b, 0.55F));
+      t.fill_round(row_r, 12.0F, p.row_hover);
     }
 
     draw_platform_glyph(t, row_x + 12.0F, y + 17.0F, 22.0F,
@@ -117,11 +116,13 @@ float StudioWindowController::draw_home_sidebar(const RenderTarget& t, float x,
 
     // Quick status icons underneath host name: video, touch, host audio mute
     const float icon_y = y + 39.0F;
+    const D2D1_COLOR_F muted_dim =
+        D2D1::ColorF(p.ink_muted.r, p.ink_muted.g, p.ink_muted.b, 0.55F);
     const D2D1_RECT_F vid_r =
         D2D1::RectF(row_x + 42.0F, icon_y - 10.0F, row_x + 64.0F, icon_y + 10.0F);
     draw_quiet_glyph(t, "video", (vid_r.left + vid_r.right) * 0.5F, icon_y,
                      13.0F,
-                     state_.video_enabled ? p.positive : p.ink_muted);
+                     state_.video_enabled ? p.ink_secondary : muted_dim);
     t.add_hit(vid_r, [this] {
       controller_.set_video_enabled(!state_.video_enabled);
       refresh_now();
@@ -131,7 +132,7 @@ float StudioWindowController::draw_home_sidebar(const RenderTarget& t, float x,
         D2D1::RectF(row_x + 68.0F, icon_y - 10.0F, row_x + 90.0F, icon_y + 10.0F);
     draw_quiet_glyph(t, "touch", (tch_r.left + tch_r.right) * 0.5F, icon_y,
                      13.0F,
-                     state_.input_enabled ? p.positive : p.ink_muted);
+                     state_.input_enabled ? p.ink_secondary : muted_dim);
     t.add_hit(tch_r, [this] {
       controller_.set_input_enabled(!state_.input_enabled);
       refresh_now();
@@ -141,8 +142,8 @@ float StudioWindowController::draw_home_sidebar(const RenderTarget& t, float x,
     const D2D1_RECT_F aud_r =
         D2D1::RectF(row_x + 94.0F, icon_y - 10.0F, row_x + 116.0F, icon_y + 10.0F);
     const D2D1_COLOR_F aud_col =
-        host_muted ? p.ink_muted
-                   : (state_.audio_mute_host ? p.warning : p.positive);
+        host_muted ? muted_dim
+                   : (state_.audio_mute_host ? p.warning : p.ink_secondary);
     draw_quiet_glyph(t, state_.audio_mute_host ? "audio-off" : "audio",
                      (aud_r.left + aud_r.right) * 0.5F, icon_y, 13.0F,
                      aud_col);
@@ -203,8 +204,7 @@ float StudioWindowController::draw_home_sidebar(const RenderTarget& t, float x,
       if (selected) {
         t.fill_round(row_r, 12.0F, p.subtle);
       } else if (t.is_hovered(row_r)) {
-        t.fill_round(row_r, 12.0F,
-                     D2D1::ColorF(p.subtle.r, p.subtle.g, p.subtle.b, 0.55F));
+        t.fill_round(row_r, 12.0F, p.row_hover);
       }
 
       draw_platform_glyph(t, row_x + 12.0F, y + 17.0F, 22.0F, s.platform,
@@ -350,8 +350,7 @@ float StudioWindowController::draw_home_sidebar(const RenderTarget& t, float x,
       const float rh = 52.0F;
       const D2D1_RECT_F row_r = D2D1::RectF(row_x, y, row_x + row_w, y + rh);
       if (t.is_hovered(row_r)) {
-        t.fill_round(row_r, 12.0F,
-                     D2D1::ColorF(p.subtle.r, p.subtle.g, p.subtle.b, 0.50F));
+        t.fill_round(row_r, 12.0F, p.row_hover);
       }
 
       draw_platform_glyph(t, row_x + 12.0F, y + 15.0F, 22.0F,
@@ -431,7 +430,7 @@ float StudioWindowController::draw_home_sidebar(const RenderTarget& t, float x,
 void StudioWindowController::draw_sidebar_footer(const RenderTarget& t, float x,
                                                  float y, float w, float h) {
   const ThemePalette& p = *t.theme;
-  t.fill_rect(D2D1::RectF(x, y, x + w, y + h), p.surface);
+  t.fill_rect(D2D1::RectF(x, y, x + w, y + h), p.shell);
 
   const float btn_sz = 28.0F;
   const float btn_y = y + (h - btn_sz) * 0.5F;
@@ -441,10 +440,11 @@ void StudioWindowController::draw_sidebar_footer(const RenderTarget& t, float x,
   const D2D1_RECT_F ref_r =
       D2D1::RectF(x + 12.0F, btn_y, x + 12.0F + btn_sz, btn_y + btn_sz);
   if (t.is_hovered(ref_r)) {
-    t.fill_round(ref_r, 8.0F, p.subtle);
+    t.fill_round(ref_r, 8.0F, p.row_hover);
   }
   draw_quiet_glyph(t, "refresh", (ref_r.left + ref_r.right) * 0.5F,
-                   (ref_r.top + ref_r.bottom) * 0.5F, 14.0F, p.ink_secondary);
+                   (ref_r.top + ref_r.bottom) * 0.5F, 14.0F,
+                   t.is_hovered(ref_r) ? p.ink : p.ink_secondary);
   t.add_hit(ref_r, [this] {
     close_device_dropdown();
     controller_.refresh_devices();
@@ -458,13 +458,12 @@ void StudioWindowController::draw_sidebar_footer(const RenderTarget& t, float x,
                   btn_y + btn_sz);
   if (in_settings) {
     t.fill_round(set_r, 8.0F, p.accent_soft);
-    t.stroke_round(set_r, 8.0F, p.accent_border, 1.0F);
   } else if (t.is_hovered(set_r)) {
-    t.fill_round(set_r, 8.0F, p.subtle);
+    t.fill_round(set_r, 8.0F, p.row_hover);
   }
   draw_quiet_glyph(t, "settings", (set_r.left + set_r.right) * 0.5F,
                    (set_r.top + set_r.bottom) * 0.5F, 15.0F,
-                   in_settings ? p.accent : p.ink_secondary);
+                   in_settings ? p.accent : (t.is_hovered(set_r) ? p.ink : p.ink_secondary));
   t.add_hit(set_r, [this, in_settings] {
     close_device_dropdown();
     cancel_rename();
@@ -482,7 +481,7 @@ void StudioWindowController::draw_sidebar_footer(const RenderTarget& t, float x,
   if (state_.service_running) {
     t.fill_round(pwr_r, 8.0F, p.positive_wash);
   } else if (t.is_hovered(pwr_r)) {
-    t.fill_round(pwr_r, 8.0F, p.subtle);
+    t.fill_round(pwr_r, 8.0F, p.row_hover);
   }
   draw_quiet_glyph(t, "power", (pwr_r.left + pwr_r.right) * 0.5F,
                    (pwr_r.top + pwr_r.bottom) * 0.5F, 15.0F,
@@ -560,20 +559,27 @@ void StudioWindowController::draw_device_dropdown_overlay(const RenderTarget& t,
                 f_ui_10_.Get(), p.ink_muted);
     cy += 20.0F;
     const int count = include_auto ? 5 : 4;
-    const float gap = 4.0F;
-    const float pw = (iw - 8.0F - gap * static_cast<float>(count - 1)) /
-                     static_cast<float>(count);
-    float bx = ix + 4.0F;
+    const D2D1_RECT_F track_r =
+        D2D1::RectF(ix + 4.0F, cy, ix + iw - 4.0F, cy + 30.0F);
+    t.fill_round(track_r, 8.0F, p.subtle);
+    const float inset = 3.0F;
+    const float gap = 2.0F;
+    const float pw =
+        (iw - 8.0F - inset * 2.0F - gap * static_cast<float>(count - 1)) /
+        static_cast<float>(count);
+    float bx = ix + 4.0F + inset;
     auto pill = [&](const std::string& label, bool active,
                     std::optional<DisplayPosition> val) {
-      const D2D1_RECT_F pr = D2D1::RectF(bx, cy, bx + pw, cy + 26.0F);
+      const D2D1_RECT_F pr =
+          D2D1::RectF(bx, cy + inset, bx + pw, cy + 30.0F - inset);
       const bool hov = t.is_hovered(pr);
-      t.fill_round(pr, 6.0F, active ? p.accent_soft : (hov ? p.hover : p.subtle));
       if (active) {
-        t.stroke_round(pr, 6.0F, p.accent_border, 1.0F);
+        t.fill_round(pr, 6.0F, p.seg_thumb);
+      } else if (hov) {
+        t.fill_round(pr, 6.0F, p.row_hover);
       }
       t.draw_text(label, pr, active ? f_ui_10_b_.Get() : f_ui_10_.Get(),
-                  active ? p.accent : p.ink_secondary,
+                  active ? p.ink : p.ink_secondary,
                   DWRITE_TEXT_ALIGNMENT_CENTER,
                   DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
       t.add_hit(pr, [this, on_pick, val] {

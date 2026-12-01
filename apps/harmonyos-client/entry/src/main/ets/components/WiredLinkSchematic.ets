@@ -50,17 +50,17 @@ export struct WiredLinkSchematic {
 
     this.ctx.clearRect(0, 0, w, h);
 
-    const accentColor: string = this.darkMode ? '#4F8BFF' : '#2563EB';
-    const accentSoft: string = this.darkMode ? '#18253D' : '#EFF6FF';
-    const positiveColor: string = this.darkMode ? '#34D399' : '#15803D';
-    const warningColor: string = this.darkMode ? '#FBBF24' : '#B45309';
-    const warningSoft: string = this.darkMode ? '#2C2412' : '#FFFBEB';
-    const inkColor: string = this.darkMode ? '#F4F4F5' : '#18181B';
-    const inkSecondary: string = this.darkMode ? '#A1A1AA' : '#5A5A60';
-    const inkMuted: string = this.darkMode ? '#71717A' : '#8B8B92';
-    const surfaceColor: string = this.darkMode ? '#181A1E' : '#FFFFFF';
-    const subtleColor: string = this.darkMode ? '#212429' : '#ECECE8';
-    const hairlineColor: string = this.darkMode ? '#2A2D33' : '#E2E1DC';
+    const accentColor: string = this.darkMode ? '#3D82FF' : '#2E7BFF';
+    const accentSoft: string = this.darkMode ? '#1D2B45' : '#EBF3FF';
+    const positiveColor: string = this.darkMode ? '#36CF8E' : '#17804C';
+    const warningColor: string = this.darkMode ? '#F5B238' : '#B25E09';
+    const warningSoft: string = this.darkMode ? '#2D2415' : '#FEF6E7';
+    const inkColor: string = this.darkMode ? '#F4F4F6' : '#1B1C22';
+    const inkSecondary: string = this.darkMode ? '#A3A6B1' : '#5F616B';
+    const inkMuted: string = this.darkMode ? '#727580' : '#9194A0';
+    const surfaceColor: string = this.darkMode ? '#23252B' : '#FFFFFF';
+    const subtleColor: string = this.darkMode ? '#2B2E36' : '#ECEEF2';
+    const hairlineColor: string = this.darkMode ? '#2E313A' : '#E6E7EC';
     const activeColor: string = this.streaming
       ? accentColor
       : (this.disconnected
@@ -68,15 +68,18 @@ export struct WiredLinkSchematic {
         : (this.linked ? positiveColor : inkMuted));
 
     // Subtle dot grid inside schematic canvas
-    const step: number = 16;
+    const step: number = 22;
+    this.ctx.save();
+    this.ctx.globalAlpha = 0.55;
     this.ctx.fillStyle = hairlineColor;
-    for (let gx: number = 14; gx < w - 10; gx += step) {
-      for (let gy: number = 14; gy < h - 10; gy += step) {
+    for (let gx: number = 16; gx < w - 10; gx += step) {
+      for (let gy: number = 16; gy < h - 10; gy += step) {
         this.ctx.beginPath();
-        this.ctx.arc(gx, gy, 0.9, 0, Math.PI * 2);
+        this.ctx.arc(gx, gy, 0.8, 0, Math.PI * 2);
         this.ctx.fill();
       }
     }
+    this.ctx.restore();
 
     const cy: number = h * 0.5;
     const macW: number = Math.min(w * (this.compact ? 0.34 : 0.33), this.compact ? 98 : 122);
@@ -169,6 +172,13 @@ export struct WiredLinkSchematic {
     this.ctx.lineWidth = this.linked ? 1.5 : 1.2;
     this.ctx.stroke();
 
+    if (this.streaming) {
+      this.drawRoundedRect(padX - 3, padY - 3, padW + 6, padH + 6, cornerRadius + 3);
+      this.ctx.strokeStyle = accentColor;
+      this.ctx.lineWidth = 1.6;
+      this.ctx.stroke();
+    }
+
     // Active status dot in top-right of device screen
     this.ctx.fillStyle = activeColor;
     this.ctx.beginPath();
@@ -233,14 +243,6 @@ export struct WiredLinkSchematic {
           : (this.disconnected
             ? (this.peerDisconnected ? $r('app.color.dm_subtle') : $r('app.color.dm_warning_soft'))
             : (this.linked ? $r('app.color.dm_positive_soft') : $r('app.color.dm_subtle'))))
-        .border({
-          width: 0.8,
-          color: this.streaming
-            ? $r('app.color.dm_accent_border')
-            : (this.disconnected
-              ? (this.peerDisconnected ? $r('app.color.dm_hairline') : $r('app.color.dm_warning_border'))
-              : (this.linked ? $r('app.color.dm_positive_border') : $r('app.color.dm_hairline')))
-        })
         .borderRadius(999)
       }
       .width('100%')
@@ -281,7 +283,7 @@ export struct WiredLinkSchematic {
     .width('100%')
     .backgroundColor($r('app.color.dm_surface'))
     .border({ width: 0.8, color: $r('app.color.dm_hairline') })
-    .borderRadius(16)
+    .borderRadius(18)
     .clip(true)
   }
 }

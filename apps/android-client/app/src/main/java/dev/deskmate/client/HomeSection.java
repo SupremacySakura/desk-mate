@@ -171,6 +171,7 @@ final class HomeSection {
         statusTitleView = new TextView(activity);
         statusTitleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, compact ? 20f : 24f);
         statusTitleView.setTypeface(Typeface.DEFAULT_BOLD);
+        statusTitleView.setLetterSpacing(-0.02f);
         statusTitleView.setTextColor(palette.ink);
         col.addView(statusTitleView, UiModels.bottomMarginLp(activity, 6f));
 
@@ -187,7 +188,7 @@ final class HomeSection {
         final LinearLayout card = new LinearLayout(activity);
         card.setOrientation(LinearLayout.VERTICAL);
         card.setBackground(StudioDrawables.card(
-            activity, palette.surface, palette.hairline, 16f, 0.8f));
+            activity, palette.surface, palette.hairline, 18f, 0.8f));
 
         card.addView(makeStepRow(activity, palette, "1", "确保电脑端的 DeskMate 已启动运行"));
         card.addView(UiModels.makeHairlineDivider(activity, palette.softHairline, 0.8f));
@@ -227,7 +228,7 @@ final class HomeSection {
         final LinearLayout card = new LinearLayout(activity);
         card.setOrientation(LinearLayout.VERTICAL);
         card.setBackground(StudioDrawables.card(
-            activity, palette.surface, palette.hairline, 16f, 0.8f));
+            activity, palette.surface, palette.hairline, 18f, 0.8f));
 
         final LinearLayout specRow = new LinearLayout(activity);
         specRow.setOrientation(LinearLayout.HORIZONTAL);

@@ -67,7 +67,7 @@ export struct AboutPrivacyPolicyCard {
     .padding(16)
     .backgroundColor($r('app.color.dm_surface'))
     .border({ width: 0.8, color: $r('app.color.dm_hairline') })
-    .borderRadius(16)
+    .borderRadius(18)
     .alignItems(HorizontalAlign.Start)
   }
 }
@@ -107,7 +107,7 @@ export struct AboutInfoPanel {
       .padding(14)
       .backgroundColor($r('app.color.dm_surface'))
       .border({ width: 0.8, color: $r('app.color.dm_hairline') })
-      .borderRadius(16)
+      .borderRadius(18)
 
       Column({ space: 6 }) {
         Text('本地隐私承诺')
@@ -122,8 +122,7 @@ export struct AboutInfoPanel {
       .width('100%')
       .padding(14)
       .backgroundColor($r('app.color.dm_positive_soft'))
-      .border({ width: 0.8, color: $r('app.color.dm_positive_border') })
-      .borderRadius(16)
+      .borderRadius(18)
       .alignItems(HorizontalAlign.Start)
 
       Column() {
@@ -155,7 +154,7 @@ export struct AboutInfoPanel {
       .width('100%')
       .backgroundColor($r('app.color.dm_surface'))
       .border({ width: 0.8, color: $r('app.color.dm_hairline') })
-      .borderRadius(16)
+      .borderRadius(18)
       .clip(true)
 
       AboutPrivacyPolicyCard()
@@ -223,7 +222,7 @@ export struct AboutContentView {
           .padding(14)
           .backgroundColor($r('app.color.dm_surface'))
           .border({ width: 0.8, color: $r('app.color.dm_hairline') })
-          .borderRadius(16)
+          .borderRadius(18)
 
           Column() {
             ForEach(
@@ -254,7 +253,7 @@ export struct AboutContentView {
           .width('100%')
           .backgroundColor($r('app.color.dm_surface'))
           .border({ width: 0.8, color: $r('app.color.dm_hairline') })
-          .borderRadius(16)
+          .borderRadius(18)
           .clip(true)
 
           Row({ space: 10 }) {
@@ -271,22 +270,22 @@ export struct AboutContentView {
               }
               .alignItems(VerticalAlign.Center)
             }
-              .height(36)
-              .padding({ left: 14, right: 14 })
-              .backgroundColor($r('app.color.dm_surface'))
-              .border({ width: 0.8, color: $r('app.color.dm_hairline') })
-              .borderRadius(11)
+              .height(38)
+              .padding({ left: 16, right: 16 })
+              .backgroundColor($r('app.color.dm_subtle'))
+              .borderRadius(12)
+              .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
               .accessibilityText('返回系统设置')
               .onClick(() => this.onNavigateSettings())
 
             Button('返回主页', { type: ButtonType.Normal })
-              .height(36)
-              .padding({ left: 14, right: 14 })
+              .height(38)
+              .padding({ left: 16, right: 16 })
               .fontSize(12)
               .fontColor($r('app.color.dm_accent'))
               .backgroundColor($r('app.color.dm_accent_soft'))
-              .border({ width: 0.8, color: $r('app.color.dm_accent_border') })
-              .borderRadius(11)
+              .borderRadius(12)
+              .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
               .onClick(() => this.onNavigateHome())
           }
         }
@@ -297,6 +296,7 @@ export struct AboutContentView {
           Text('关于与隐私')
             .fontSize(20)
             .fontWeight(FontWeight.Medium)
+            .letterSpacing(-0.3)
             .fontColor($r('app.color.dm_ink'))
             .width('100%')
 
@@ -313,8 +313,7 @@ export struct AboutContentView {
           .width('100%')
           .padding(14)
           .backgroundColor($r('app.color.dm_positive_soft'))
-          .border({ width: 0.8, color: $r('app.color.dm_positive_border') })
-          .borderRadius(16)
+          .borderRadius(18)
           .alignItems(HorizontalAlign.Start)
 
           AboutPrivacyPolicyCard()
@@ -384,7 +383,6 @@ export struct PrivacyConsentGate {
             }
             .padding({ left: 10, right: 10, top: 5, bottom: 5 })
             .backgroundColor($r('app.color.dm_positive_soft'))
-            .border({ width: 0.8, color: $r('app.color.dm_positive_border') })
             .borderRadius(999)
 
             Text('DeskMate 需配合电脑端主机通过 USB-C 数据线建立本地扩展屏会话。在您点击“同意并继续”之前，应用不会枚举 USB 配件或请求 USB 配件授权。')
@@ -406,8 +404,7 @@ export struct PrivacyConsentGate {
                 }
                 .width('100%')
                 .padding(11)
-                .backgroundColor($r('app.color.dm_canvas'))
-                .border({ width: 0.8, color: $r('app.color.dm_soft_hairline') })
+                .backgroundColor($r('app.color.dm_subtle'))
                 .borderRadius(12)
                 .alignItems(HorizontalAlign.Start)
               }, (item: PrivacySection, index: number) => `${index}:${item.title}`)
@@ -421,8 +418,8 @@ export struct PrivacyConsentGate {
               .fontWeight(FontWeight.Medium)
               .fontColor($r('app.color.dm_accent'))
               .backgroundColor($r('app.color.dm_accent_soft'))
-              .border({ width: 0.8, color: $r('app.color.dm_accent_border') })
               .borderRadius(999)
+              .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
               .onClick(() => this.onToggleFullPolicy())
 
             if (this.showConsentFullPolicy) {
@@ -443,7 +440,6 @@ export struct PrivacyConsentGate {
               .width('100%')
               .padding(12)
               .backgroundColor($r('app.color.dm_warning_soft'))
-              .border({ width: 0.8, color: $r('app.color.dm_warning_border') })
               .borderRadius(12)
               .alignItems(HorizontalAlign.Start)
             }
@@ -465,8 +461,8 @@ export struct PrivacyConsentGate {
             .fontWeight(FontWeight.Medium)
             .fontColor($r('app.color.dm_ink_secondary'))
             .backgroundColor($r('app.color.dm_subtle'))
-            .border({ width: 0.8, color: $r('app.color.dm_hairline') })
             .borderRadius(999)
+            .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
             .onClick(() => this.onDecline())
 
           Button('同意并继续', { type: ButtonType.Normal })
@@ -477,6 +473,7 @@ export struct PrivacyConsentGate {
             .fontColor($r('app.color.dm_accent_fg'))
             .backgroundColor($r('app.color.dm_accent'))
             .borderRadius(999)
+            .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
             .onClick(() => this.onAccept())
         }
         .width('100%')

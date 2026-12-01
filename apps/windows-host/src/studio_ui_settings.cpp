@@ -359,8 +359,7 @@ float StudioWindowController::draw_settings_sidebar(const RenderTarget& t,
     if (active) {
       t.fill_round(nr, 10.0F, p.subtle);
     } else if (t.is_hovered(nr)) {
-      t.fill_round(nr, 10.0F,
-                   D2D1::ColorF(p.subtle.r, p.subtle.g, p.subtle.b, 0.55F));
+      t.fill_round(nr, 10.0F, p.row_hover);
     }
 
     const float icx = nr.left + 18.0F;
@@ -448,7 +447,7 @@ float StudioWindowController::draw_settings_general(const RenderTarget& t,
   const float top = y;
   const float err_h = state_.startup_error.empty() ? 0.0F : 48.0F;
   const float card_h = 56.0F + err_h + 56.0F + 56.0F;
-  t.fill_round(D2D1::RectF(x, top, x + w, top + card_h), 16.0F, p.surface);
+  t.fill_round(D2D1::RectF(x, top, x + w, top + card_h), 18.0F, p.surface);
 
   y = draw_toggle_row(t, x, y, w, "登录时打开 DeskMate", state_.startup_summary,
                       state_.launch_at_login, [this] {
@@ -505,7 +504,7 @@ float StudioWindowController::draw_settings_general(const RenderTarget& t,
                           refresh_now();
                         }, 84.0F);
   }
-  t.stroke_round(D2D1::RectF(x, top, x + w, top + card_h), 16.0F, p.hairline,
+  t.stroke_round(D2D1::RectF(x, top, x + w, top + card_h), 18.0F, p.hairline,
                  1.0F);
   return top + card_h + 16.0F;
 }
@@ -519,7 +518,7 @@ float StudioWindowController::draw_settings_display(const RenderTarget& t,
           ? (38.0F + static_cast<float>(state_.choices.size()) * 38.0F)
           : 0.0F;
   const float card_h = 56.0F + 56.0F + 74.0F + 52.0F + choices_h + 52.0F;
-  t.fill_round(D2D1::RectF(x, top, x + w, top + card_h), 16.0F, p.surface);
+  t.fill_round(D2D1::RectF(x, top, x + w, top + card_h), 18.0F, p.surface);
 
   y = draw_toggle_row(t, x, y, w, "画面推流",
                       "编码发送扩展桌面至已连接设备（当前状态：" + state_.video +
@@ -584,7 +583,9 @@ float StudioWindowController::draw_settings_display(const RenderTarget& t,
       const D2D1_RECT_F cr =
           D2D1::RectF(x + 16.0F, y, x + w - 16.0F, y + 32.0F);
       t.fill_round(cr, 10.0F, sel ? p.accent_soft : p.subtle);
-      t.stroke_round(cr, 10.0F, sel ? p.accent_border : p.soft_hairline, 1.0F);
+      if (sel) {
+        t.stroke_round(cr, 10.0F, p.accent_border, 1.0F);
+      }
       const float cy = (cr.top + cr.bottom) * 0.5F;
       t.fill_circle(cr.left + 14.0F, cy, sel ? 3.5F : 3.0F,
                     sel ? p.accent : p.hairline);
@@ -622,7 +623,7 @@ float StudioWindowController::draw_settings_display(const RenderTarget& t,
                         f_ui_11_b_.Get(),
                         [] { open_shell_target(L"ms-settings:display"); },
                         100.0F);
-  t.stroke_round(D2D1::RectF(x, top, x + w, top + card_h), 16.0F, p.hairline,
+  t.stroke_round(D2D1::RectF(x, top, x + w, top + card_h), 18.0F, p.hairline,
                  1.0F);
   return top + card_h + 16.0F;
 }
@@ -646,7 +647,7 @@ float StudioWindowController::draw_settings_touch(const RenderTarget& t,
   }
 
   const float card_h = 56.0F + 56.0F + detail_h;
-  t.fill_round(D2D1::RectF(x, top, x + w, top + card_h), 16.0F, p.surface);
+  t.fill_round(D2D1::RectF(x, top, x + w, top + card_h), 18.0F, p.surface);
   y = draw_toggle_row(
       t, x, y, w, "平板触控回传",
       "选择 Windows 如何接收客户端触控；支持按场景切换触控模式并实时生效。",
@@ -669,7 +670,6 @@ float StudioWindowController::draw_settings_touch(const RenderTarget& t,
   const D2D1_RECT_F mode_btn =
       D2D1::RectF(x + w - 16.0F - mode_w, y + 13.0F, x + w - 16.0F, y + 43.0F);
   t.fill_round(mode_btn, 10.0F, p.subtle);
-  t.stroke_round(mode_btn, 10.0F, p.hairline, 1.0F);
   t.draw_text(mode_label,
               D2D1::RectF(mode_btn.left + 8.0F, mode_btn.top,
                           mode_btn.right - 24.0F, mode_btn.bottom),
@@ -724,7 +724,6 @@ float StudioWindowController::draw_settings_touch(const RenderTarget& t,
     const D2D1_RECT_F gbox =
         D2D1::RectF(x + 16.0F, dy, x + w - 16.0F, dy + box_h);
     t.fill_round(gbox, 10.0F, p.subtle);
-    t.stroke_round(gbox, 10.0F, p.soft_hairline, 1.0F);
     float gy = dy + 8.0F;
     for (const auto& line : guidance) {
       t.draw_text(line, D2D1::RectF(x + 26.0F, gy, x + w - 26.0F, gy + 20.0F),
@@ -733,7 +732,7 @@ float StudioWindowController::draw_settings_touch(const RenderTarget& t,
       gy += 20.0F;
     }
   }
-  t.stroke_round(D2D1::RectF(x, top, x + w, top + card_h), 16.0F, p.hairline,
+  t.stroke_round(D2D1::RectF(x, top, x + w, top + card_h), 18.0F, p.hairline,
                  1.0F);
   return top + card_h + 16.0F;
 }
@@ -752,7 +751,7 @@ float StudioWindowController::draw_settings_audio(const RenderTarget& t,
   const bool has_err = !state_.audio_error.empty();
   const float top = y;
   const float card_h = 58.0F + 56.0F + (has_err ? 36.0F : 0.0F);
-  t.fill_round(D2D1::RectF(x, top, x + w, top + card_h), 16.0F, p.surface);
+  t.fill_round(D2D1::RectF(x, top, x + w, top + card_h), 18.0F, p.surface);
 
   t.draw_text("音频输出状态",
               D2D1::RectF(x + 16.0F, y + 9.0F, x + 124.0F, y + 27.0F),
@@ -792,7 +791,7 @@ float StudioWindowController::draw_settings_audio(const RenderTarget& t,
                 f_ui_11_.Get(), p.warning, DWRITE_TEXT_ALIGNMENT_LEADING,
                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
   }
-  t.stroke_round(D2D1::RectF(x, top, x + w, top + card_h), 16.0F, p.hairline,
+  t.stroke_round(D2D1::RectF(x, top, x + w, top + card_h), 18.0F, p.hairline,
                  1.0F);
   return top + card_h + 16.0F;
 }
@@ -802,7 +801,7 @@ float StudioWindowController::draw_settings_system(const RenderTarget& t,
   const ThemePalette& p = *t.theme;
   const float top = y;
   const float card_h = 208.0F;
-  t.fill_round(D2D1::RectF(x, top, x + w, top + card_h), 16.0F, p.surface);
+  t.fill_round(D2D1::RectF(x, top, x + w, top + card_h), 18.0F, p.surface);
   auto sys_row = [&](int idx, const char* title, const char* badge, Tone tone,
                      const std::string& detail, const char* btn_label,
                      std::function<void()> on_btn) {
@@ -871,7 +870,7 @@ float StudioWindowController::draw_settings_system(const RenderTarget& t,
             }
           });
 
-  t.stroke_round(D2D1::RectF(x, top, x + w, top + card_h), 16.0F, p.hairline,
+  t.stroke_round(D2D1::RectF(x, top, x + w, top + card_h), 18.0F, p.hairline,
                  1.0F);
   return top + card_h + 16.0F;
 }
@@ -1198,7 +1197,7 @@ float StudioWindowController::draw_settings_updates(const RenderTarget& t,
                           }, 110.0F);
   }
 
-  t.stroke_round(D2D1::RectF(x, upd_top, x + w, upd_top + upd_h), 16.0F,
+  t.stroke_round(D2D1::RectF(x, upd_top, x + w, upd_top + upd_h), 18.0F,
                  p.hairline, 1.0F);
   return upd_top + upd_h + 16.0F;
 }

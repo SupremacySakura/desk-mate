@@ -7,7 +7,7 @@ import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 
 /**
- * Quiet Squircle (Scheme A) light/dark adaptive palette tokens and pure Android
+ * Neutral tactile light/dark adaptive palette tokens and pure Android
  * framework Drawable factories.
  */
 final class StudioDrawables {
@@ -15,6 +15,7 @@ final class StudioDrawables {
         final boolean dark;
         final int canvas;
         final int surface;
+        final int segThumb;
         final int subtle;
         final int hairline;
         final int softHairline;
@@ -41,7 +42,7 @@ final class StudioDrawables {
         final int dangerBorder;
 
         Palette(boolean dark,
-                int canvas, int surface, int subtle, int hairline, int softHairline,
+                int canvas, int surface, int segThumb, int subtle, int hairline, int softHairline,
                 int ink, int inkSecondary, int inkMuted,
                 int accent, int accentFg, int accentSoft, int accentBorder,
                 int positive, int positiveSoft, int positiveBorder,
@@ -50,6 +51,7 @@ final class StudioDrawables {
             this.dark = dark;
             this.canvas = canvas;
             this.surface = surface;
+            this.segThumb = segThumb;
             this.subtle = subtle;
             this.hairline = hairline;
             this.softHairline = softHairline;
@@ -74,31 +76,32 @@ final class StudioDrawables {
 
     static final Palette LIGHT = new Palette(
         false,
-        0xFFF5F5F3, 0xFFFFFFFF, 0xFFECECE8, 0xFFE2E1DC, 0xFFECEBE6,
-        0xFF18181B, 0xFF5A5A60, 0xFF8B8B92,
-        0xFF2563EB, 0xFFFFFFFF, 0xFFEFF6FF, 0xFFBFDBFE,
-        0xFF15803D, 0xFFECFDF5, 0xFFA7F3D0,
-        0xFFB45309, 0xFFFFFBEB, 0xFFFDE68A,
-        0xFFDC2626, 0xFFFEF2F2, 0xFFFECACA
+        0xFFF3F4F6, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFECEEF2, 0xFFE6E7EC, 0xFFEFEFF3,
+        0xFF1B1C22, 0xFF5F616B, 0xFF9194A0,
+        0xFF2E7BFF, 0xFFFFFFFF, 0xFFEBF3FF, 0xFFC7DFFF,
+        0xFF17804C, 0xFFEAF8F1, 0xFFBCEAD3,
+        0xFFB25E09, 0xFFFEF6E7, 0xFFF9DFA8,
+        0xFFD93848, 0xFFFDEEEF, 0xFFFAC7CC
     );
 
     static final Palette DARK = new Palette(
         true,
-        0xFF111214, 0xFF181A1E, 0xFF212429, 0xFF2A2D33, 0xFF22252B,
-        0xFFF4F4F5, 0xFFA1A1AA, 0xFF71717A,
-        0xFF4F8BFF, 0xFF091326, 0xFF18253D, 0xFF294A82,
-        0xFF34D399, 0xFF122921, 0xFF1F5441,
-        0xFFFBBF24, 0xFF2C2412, 0xFF594518,
-        0xFFF87171, 0xFF2E1618, 0xFF5E2428
+        0xFF141518, 0xFF23252B, 0xFF343842, 0xFF2B2E36, 0xFF2E313A, 0xFF272A32,
+        0xFFF4F4F6, 0xFFA3A6B1, 0xFF727580,
+        0xFF3D82FF, 0xFFFFFFFF, 0xFF1D2B45, 0xFF2F4E87,
+        0xFF36CF8E, 0xFF132C22, 0xFF225742,
+        0xFFF5B238, 0xFF2D2415, 0xFF59441A,
+        0xFFF8717D, 0xFF2F171A, 0xFF60262C
     );
 
-    static final int COLOR_HUD_BG = 0xDB181A1E;
-    static final int COLOR_HUD_BORDER = 0x26FFFFFF;
-    static final int COLOR_HUD_DIVIDER = 0xFF3F3F46;
-    static final int COLOR_HUD_INK = 0xFFF4F4F5;
-    static final int COLOR_HUD_MUTED = 0xFFA1A1AA;
-    static final int COLOR_HUD_ACCENT = 0xFF4F8BFF;
-    static final int COLOR_HUD_DROP = 0xFFF87171;
+    static final int COLOR_HUD_BG = 0xD916171B;
+    static final int COLOR_HUD_BORDER = 0x22FFFFFF;
+    static final int COLOR_HUD_DIVIDER = 0xFF2E313A;
+    static final int COLOR_HUD_INK = 0xFFF4F4F6;
+    static final int COLOR_HUD_SECONDARY = 0xFFA3A6B1;
+    static final int COLOR_HUD_MUTED = 0xFF9194A0;
+    static final int COLOR_HUD_ACCENT = 0xFF4C8DFF;
+    static final int COLOR_HUD_DROP = 0xFFF8717D;
 
     private StudioDrawables() {}
 

@@ -96,8 +96,8 @@ extension AppController {
         window.backgroundColor = NSColor(name: nil) { appearance in
             let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
             return isDark
-                ? NSColor(srgbRed: 0.094, green: 0.102, blue: 0.118, alpha: 1.0) // #181A1E
-                : NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 1.0)       // #FFFFFF
+                ? NSColor(srgbRed: 0.106, green: 0.110, blue: 0.125, alpha: 1.0) // #1B1C20
+                : NSColor(srgbRed: 0.976, green: 0.980, blue: 0.984, alpha: 1.0) // #F9FAFB
         }
         window.contentMinSize = NSSize(width: 900, height: 560)
         window.isReleasedWhenClosed = false

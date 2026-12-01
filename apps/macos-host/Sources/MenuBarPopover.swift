@@ -165,10 +165,6 @@ struct MenuBarPopoverView: View {
                         RoundedRectangle(cornerRadius: 12, style: .continuous)
                             .fill(StudioPalette.subtleSurface)
                     )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .stroke(StudioPalette.hairline, lineWidth: 1.0)
-                    )
                 } else if !state.screenPermission || (state.inputEnabled && !state.inputPermission) {
                     HStack(spacing: 8) {
                         Text(!state.screenPermission ? "需要屏幕录制权限" : "需要辅助功能权限")
@@ -192,10 +188,6 @@ struct MenuBarPopoverView: View {
                     .background(
                         RoundedRectangle(cornerRadius: 12, style: .continuous)
                             .fill(StudioPalette.warningWash)
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .stroke(StudioPalette.warningBorder, lineWidth: 1.0)
                     )
                 } else if !state.manuallyDisconnectedDeviceNames.isEmpty {
                     HStack(spacing: 8) {
@@ -248,10 +240,6 @@ struct MenuBarPopoverView: View {
                     .background(
                         RoundedRectangle(cornerRadius: 12, style: .continuous)
                             .fill(StudioPalette.warningWash)
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .stroke(StudioPalette.warningBorder, lineWidth: 1.0)
                     )
                 }
 
@@ -313,7 +301,7 @@ struct MenuBarPopoverView: View {
                             .font(.system(size: 11))
                             .foregroundStyle(StudioPalette.inkMuted)
 
-                        HStack(spacing: 5) {
+                        StudioSegmentBar {
                             ForEach(DisplayPosition.allCases, id: \.self) { pos in
                                 StudioSegmentOption(
                                     title: pos.shortLabel,
@@ -324,8 +312,8 @@ struct MenuBarPopoverView: View {
                             }
                         }
                     }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 9)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
 
                     if !state.activeSessions.isEmpty {
                         Rectangle().fill(StudioPalette.softHairline).frame(height: 1.0)
@@ -368,16 +356,12 @@ struct MenuBarPopoverView: View {
                                         RoundedRectangle(cornerRadius: 8, style: .continuous)
                                             .fill(enabled ? StudioPalette.accentSoft : StudioPalette.subtleSurface)
                                     )
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                            .stroke(enabled ? StudioPalette.accentBorder : StudioPalette.softHairline, lineWidth: 1.0)
-                                    )
                                 }
                                 .buttonStyle(.plain)
                             }
                         }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 9)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
                     }
 
                     if state.activeSessions.count > 1 {
@@ -414,10 +398,6 @@ struct MenuBarPopoverView: View {
                                             RoundedRectangle(cornerRadius: 8, style: .continuous)
                                                 .fill(selected ? StudioPalette.accentSoft : StudioPalette.subtleSurface)
                                         )
-                                        .overlay(
-                                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                                .stroke(selected ? StudioPalette.accentBorder : StudioPalette.softHairline, lineWidth: 1.0)
-                                        )
                                     }
                                     .buttonStyle(.plain)
 
@@ -434,8 +414,8 @@ struct MenuBarPopoverView: View {
                                 }
                             }
                         }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 9)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
                     }
                 }
                 .background(StudioPalette.cardSurface)
@@ -446,8 +426,9 @@ struct MenuBarPopoverView: View {
                 )
 
                 Rectangle()
-                    .fill(StudioPalette.hairline)
+                    .fill(StudioPalette.softHairline)
                     .frame(height: 1.0)
+                    .padding(.horizontal, 4)
 
                 // Footer actions
                 HStack(spacing: 6) {

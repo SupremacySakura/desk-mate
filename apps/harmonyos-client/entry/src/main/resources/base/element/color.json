@@ -2,43 +2,47 @@
   "color": [
     {
       "name": "start_window_background",
-      "value": "#F5F5F3"
+      "value": "#F3F4F6"
     },
     {
       "name": "dm_canvas",
-      "value": "#F5F5F3"
+      "value": "#F3F4F6"
     },
     {
       "name": "dm_surface",
       "value": "#FFFFFF"
     },
     {
+      "name": "dm_seg_thumb",
+      "value": "#FFFFFF"
+    },
+    {
       "name": "dm_subtle",
-      "value": "#ECECE8"
+      "value": "#ECEEF2"
     },
     {
       "name": "dm_hairline",
-      "value": "#E2E1DC"
+      "value": "#E6E7EC"
     },
     {
       "name": "dm_soft_hairline",
-      "value": "#ECEBE6"
+      "value": "#EFEFF3"
     },
     {
       "name": "dm_ink",
-      "value": "#18181B"
+      "value": "#1B1C22"
     },
     {
       "name": "dm_ink_secondary",
-      "value": "#5A5A60"
+      "value": "#5F616B"
     },
     {
       "name": "dm_ink_muted",
-      "value": "#8B8B92"
+      "value": "#9194A0"
     },
     {
       "name": "dm_accent",
-      "value": "#2563EB"
+      "value": "#2E7BFF"
     },
     {
       "name": "dm_accent_fg",
@@ -46,47 +50,47 @@
     },
     {
       "name": "dm_accent_soft",
-      "value": "#EFF6FF"
+      "value": "#EBF3FF"
     },
     {
       "name": "dm_accent_border",
-      "value": "#BFDBFE"
+      "value": "#C7DFFF"
     },
     {
       "name": "dm_positive",
-      "value": "#15803D"
+      "value": "#17804C"
     },
     {
       "name": "dm_positive_soft",
-      "value": "#ECFDF5"
+      "value": "#EAF8F1"
     },
     {
       "name": "dm_positive_border",
-      "value": "#A7F3D0"
+      "value": "#BCEAD3"
     },
     {
       "name": "dm_warning",
-      "value": "#B45309"
+      "value": "#B25E09"
     },
     {
       "name": "dm_warning_soft",
-      "value": "#FFFBEB"
+      "value": "#FEF6E7"
     },
     {
       "name": "dm_warning_border",
-      "value": "#FDE68A"
+      "value": "#F9DFA8"
     },
     {
       "name": "dm_danger",
-      "value": "#DC2626"
+      "value": "#D93848"
     },
     {
       "name": "dm_danger_soft",
-      "value": "#FEF2F2"
+      "value": "#FDEEEF"
     },
     {
       "name": "dm_danger_border",
-      "value": "#FECACA"
+      "value": "#FAC7CC"
     }
   ]
 }

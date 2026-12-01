@@ -2,91 +2,95 @@
   "color": [
     {
       "name": "start_window_background",
-      "value": "#111214"
+      "value": "#141518"
     },
     {
       "name": "dm_canvas",
-      "value": "#111214"
+      "value": "#141518"
     },
     {
       "name": "dm_surface",
-      "value": "#181A1E"
+      "value": "#23252B"
+    },
+    {
+      "name": "dm_seg_thumb",
+      "value": "#343842"
     },
     {
       "name": "dm_subtle",
-      "value": "#212429"
+      "value": "#2B2E36"
     },
     {
       "name": "dm_hairline",
-      "value": "#2A2D33"
+      "value": "#2E313A"
     },
     {
       "name": "dm_soft_hairline",
-      "value": "#22252B"
+      "value": "#272A32"
     },
     {
       "name": "dm_ink",
-      "value": "#F4F4F5"
+      "value": "#F4F4F6"
     },
     {
       "name": "dm_ink_secondary",
-      "value": "#A1A1AA"
+      "value": "#A3A6B1"
     },
     {
       "name": "dm_ink_muted",
-      "value": "#71717A"
+      "value": "#727580"
     },
     {
       "name": "dm_accent",
-      "value": "#4F8BFF"
+      "value": "#3D82FF"
     },
     {
       "name": "dm_accent_fg",
-      "value": "#091326"
+      "value": "#FFFFFF"
     },
     {
       "name": "dm_accent_soft",
-      "value": "#18253D"
+      "value": "#1D2B45"
     },
     {
       "name": "dm_accent_border",
-      "value": "#294A82"
+      "value": "#2D4775"
     },
     {
       "name": "dm_positive",
-      "value": "#34D399"
+      "value": "#36CF8E"
     },
     {
       "name": "dm_positive_soft",
-      "value": "#122921"
+      "value": "#162B23"
     },
     {
       "name": "dm_positive_border",
-      "value": "#1F5441"
+      "value": "#234A3B"
     },
     {
       "name": "dm_warning",
-      "value": "#FBBF24"
+      "value": "#F5B238"
     },
     {
       "name": "dm_warning_soft",
-      "value": "#2C2412"
+      "value": "#2D2415"
     },
     {
       "name": "dm_warning_border",
-      "value": "#594518"
+      "value": "#54411F"
     },
     {
       "name": "dm_danger",
-      "value": "#F87171"
+      "value": "#F8717D"
     },
     {
       "name": "dm_danger_soft",
-      "value": "#2E1618"
+      "value": "#30191D"
     },
     {
       "name": "dm_danger_border",
-      "value": "#5E2428"
+      "value": "#5C2830"
     }
   ]
 }

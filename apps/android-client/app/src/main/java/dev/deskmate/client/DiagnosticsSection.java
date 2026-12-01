@@ -1,6 +1,7 @@
 package dev.deskmate.client;
 
 import android.app.Activity;
+import android.graphics.Color;
 import android.graphics.Typeface;
 import android.util.TypedValue;
 import android.view.Gravity;
@@ -116,7 +117,7 @@ final class DiagnosticsSection {
         final LinearLayout card = new LinearLayout(activity);
         card.setOrientation(LinearLayout.VERTICAL);
         card.setBackground(StudioDrawables.card(
-            activity, palette.surface, palette.hairline, 16f, 0.8f));
+            activity, palette.surface, palette.hairline, 18f, 0.8f));
 
         for (int index = 0; index < labels.length; index++) {
             if (index > 0) {
@@ -157,9 +158,10 @@ final class DiagnosticsSection {
         btn.setTextColor(palette.accent);
         btn.setGravity(Gravity.CENTER);
         btn.setBackground(StudioDrawables.card(
-            activity, palette.accentSoft, palette.accentBorder, 11f, 0.8f));
+            activity, palette.accentSoft, Color.TRANSPARENT, 12f, 0f));
         btn.setLayoutParams(new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, heightPx));
+        UiModels.attachPressScale(btn);
         btn.setOnClickListener(v -> onTap.run());
         return btn;
     }

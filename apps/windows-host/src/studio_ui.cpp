@@ -450,8 +450,8 @@ void StudioWindowController::paint_main() {
 
   main_rt_->BeginDraw();
 
-  // Seamless Oink-style outer shell using p.surface (same as left sidebar)
-  t.fill_rect(D2D1::RectF(0.0F, 0.0F, sz.width, sz.height), p.surface);
+  // Seamless Oink-style outer shell using p.shell
+  t.fill_rect(D2D1::RectF(0.0F, 0.0F, sz.width, sz.height), p.shell);
 
   const float sidebar_w = 288.0F;
   const float footer_h = 44.0F;
@@ -488,7 +488,7 @@ void StudioWindowController::paint_main() {
   const float right_x = sidebar_w;
   const float right_w = std::max(320.0F, sz.width - right_x);
   const float pad_top = 16.0F;
-  const float pad_left = (root_mode_ == RootMode::Home) ? 4.0F : 28.0F;
+  const float pad_left = (root_mode_ == RootMode::Home) ? 12.0F : 28.0F;
   const float pad_right = (root_mode_ == RootMode::Home) ? 16.0F : 28.0F;
   const float pad_bottom = 16.0F;
 
@@ -594,8 +594,8 @@ float StudioWindowController::draw_diagnostics_tab(const RenderTarget& t,
                     .height) +
           32.0F);
   const D2D1_RECT_F box = D2D1::RectF(x, y, x + w, y + log_h);
-  t.fill_round(box, 16.0F, p.surface);
-  t.stroke_round(box, 16.0F, p.hairline, 1.0F);
+  t.fill_round(box, 18.0F, p.surface);
+  t.stroke_round(box, 18.0F, p.hairline, 1.0F);
   t.draw_text(
       state_.diagnostic,
       D2D1::RectF(x + 16.0F, y + 14.0F, x + w - 16.0F, y + log_h - 14.0F),
@@ -623,16 +623,20 @@ float StudioWindowController::draw_toggle_row(const RenderTarget& t, float x,
 void StudioWindowController::draw_position_segment_bar(
     const RenderTarget& t, float x, float y, float w, DisplayPosition current,
     std::function<void(DisplayPosition)> on_pick) {
+  const ThemePalette& p = *t.theme;
+  t.fill_round(D2D1::RectF(x, y, x + w, y + 32.0F), 10.0F, p.subtle);
   const DisplayPosition poses[] = {DisplayPosition::Right,
                                    DisplayPosition::Left, DisplayPosition::Top,
                                    DisplayPosition::Bottom};
-  const float gap = 6.0F;
-  const float seg_w = (w - gap * 3.0F) / 4.0F;
+  const float inset = 3.0F;
+  const float gap = 2.0F;
+  const float seg_w = (w - inset * 2.0F - gap * 3.0F) / 4.0F;
   for (int i = 0; i < 4; ++i) {
-    const float sx = x + i * (seg_w + gap);
-    draw_segment_option(t, D2D1::RectF(sx, y, sx + seg_w, y + 30.0F),
-                        display_position_short_label(poses[i]),
-                        current == poses[i], f_ui_11_b_.Get(),
+    const float sx = x + inset + i * (seg_w + gap);
+    const bool active = (current == poses[i]);
+    draw_segment_option(t, D2D1::RectF(sx, y + inset, sx + seg_w, y + 32.0F - inset),
+                        display_position_short_label(poses[i]), active,
+                        active ? f_ui_11_b_.Get() : f_ui_11_.Get(),
                         [on_pick, pos = poses[i]] { on_pick(pos); });
   }
 }

@@ -29,35 +29,41 @@ export struct DisplayHudOverlay {
             StudioGlyph({
               name: 'back',
               glyphSize: 18,
-              color: '#F4F4F5'
+              color: '#F4F4F6'
             })
             Text('返回主页')
               .fontSize(this.isPhone ? 12 : 12.5)
               .fontWeight(FontWeight.Medium)
-              .fontColor('#F4F4F5')
+              .fontColor('#F4F4F6')
           }
           .alignItems(VerticalAlign.Center)
         }
           .height(this.isPhone ? 34 : 38)
           .padding({ left: this.isPhone ? 12 : 14, right: this.isPhone ? 12 : 14 })
-          .backgroundColor('#DB181A1E')
-          .border({ width: 0.8, color: '#26FFFFFF' })
+          .backgroundColor('#D916171B')
+          .border({ width: 0.8, color: '#22FFFFFF' })
           .borderRadius(999)
+          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+          .transition(TransitionEffect.OPACITY
+            .combine(TransitionEffect.scale({ x: 0.95, y: 0.95, centerX: '100%', centerY: '50%' }))
+            .animation({ duration: 180, curve: Curve.EaseOut }))
           .accessibilityText('返回主页')
           .onClick(() => this.onReturnHome())
       }
       Button({ type: ButtonType.Normal }) {
         StudioGlyph({
-          name: this.controlsExpanded ? 'chevron-up' : 'chevron-down',
+          name: 'chevron-down',
           glyphSize: 18,
-          color: '#F4F4F5'
+          color: '#F4F4F6'
         })
+          .rotate({ angle: this.controlsExpanded ? 180 : 0 })
       }
       .width(this.isPhone ? 34 : 38)
       .height(this.isPhone ? 34 : 38)
       .borderRadius(999)
-      .backgroundColor('#DB181A1E')
-      .border({ width: 0.8, color: '#26FFFFFF' })
+      .backgroundColor('#D916171B')
+      .border({ width: 0.8, color: '#22FFFFFF' })
+      .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
       .accessibilityText(this.controlsExpanded ? '收起显示工具栏' : '展开显示工具栏')
       .onClick(() => this.onToggleControls())
 
@@ -70,55 +76,55 @@ export struct DisplayHudOverlay {
               .width(6)
               .height(6)
               .borderRadius(3)
-              .backgroundColor('#4F8BFF')
+              .backgroundColor('#4C8DFF')
             Row({ space: 3 }) {
               Text(`Rx ${this.rxFps} / Rd ${this.fps}`)
                 .fontSize(this.isPhone ? 11 : 12.5)
                 .fontWeight(FontWeight.Bold)
-                .fontColor('#4F8BFF')
+                .fontColor('#F4F4F6')
               Text('FPS')
                 .fontSize(this.isPhone ? 9.5 : 10.5)
-                .fontColor('#A1A1AA')
+                .fontColor('#9194A0')
             }
-            Divider().vertical(true).height(11).color('#3F3F46')
+            Divider().vertical(true).height(11).color('#2E313A')
             Row({ space: 3 }) {
               Text(`${this.bitrateMbps.toFixed(1)}`)
                 .fontSize(this.isPhone ? 11 : 12.5)
                 .fontWeight(FontWeight.Bold)
-                .fontColor('#F4F4F5')
+                .fontColor('#F4F4F6')
               Text('Mbps')
                 .fontSize(this.isPhone ? 9.5 : 10.5)
-                .fontColor('#A1A1AA')
+                .fontColor('#9194A0')
             }
-            Divider().vertical(true).height(11).color('#3F3F46')
+            Divider().vertical(true).height(11).color('#2E313A')
             Text(this.activeCodec.length > 0 ? this.activeCodec : '--')
               .fontSize(this.isPhone ? 10.5 : 11.5)
               .fontWeight(FontWeight.Medium)
-              .fontColor('#F4F4F5')
+              .fontColor('#F4F4F6')
             if (this.activeResolution.length > 0) {
-              Divider().vertical(true).height(11).color('#3F3F46')
+              Divider().vertical(true).height(11).color('#2E313A')
               Text(this.activeResolution)
                 .fontSize(this.isPhone ? 10.5 : 11.5)
-                .fontColor('#A1A1AA')
+                .fontColor('#9194A0')
             }
           }
           Row({ space: this.isPhone ? 6 : 9 }) {
             Text(`丢帧 ${this.dropRatePct.toFixed(2)}%`)
               .fontSize(this.isPhone ? 10 : 11)
-              .fontColor(this.dropRatePct > 0 ? '#F87171' : '#A1A1AA')
-            Divider().vertical(true).height(10).color('#3F3F46')
+              .fontColor(this.dropRatePct > 0 ? '#F8717D' : '#A3A6B1')
+            Divider().vertical(true).height(10).color('#2E313A')
             Text(`链路 ${this.linkRttMs >= 0 ? this.linkRttMs.toFixed(1) + ' ms' : '--'}`)
               .fontSize(this.isPhone ? 10 : 11)
-              .fontColor('#34D399')
-            Divider().vertical(true).height(10).color('#3F3F46')
+              .fontColor('#A3A6B1')
+            Divider().vertical(true).height(10).color('#2E313A')
             Text(`解码 ${this.decodeAvgMs >= 0 ? this.decodeAvgMs.toFixed(2) + ' ms' : '--'}`)
               .fontSize(this.isPhone ? 10 : 11)
-              .fontColor('#C084FC')
+              .fontColor('#A3A6B1')
             if (this.batteryLevel >= 0) {
-              Divider().vertical(true).height(10).color('#3F3F46')
+              Divider().vertical(true).height(10).color('#2E313A')
               Text(`电量 ${this.batteryLevel}%`)
                 .fontSize(this.isPhone ? 10 : 11)
-                .fontColor('#86EFAC')
+                .fontColor('#A3A6B1')
             }
           }
         }
@@ -129,9 +135,9 @@ export struct DisplayHudOverlay {
           top: this.isPhone ? 6 : 7,
           bottom: this.isPhone ? 6 : 7
         })
-        .backgroundColor('#DB181A1E')
-        .borderRadius(14)
-        .border({ width: 0.8, color: '#26FFFFFF' })
+        .backgroundColor('#D916171B')
+        .borderRadius(16)
+        .border({ width: 0.8, color: '#22FFFFFF' })
         .hitTestBehavior(HitTestMode.None)
       }
     }

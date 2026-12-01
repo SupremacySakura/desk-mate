@@ -55,6 +55,7 @@ export struct HomeView {
     .width(fullWidth ? '100%' : 'auto')
     .backgroundColor($r('app.color.dm_accent'))
     .borderRadius(999)
+    .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
     .onClick(onTap)
   }
 
@@ -87,7 +88,7 @@ export struct HomeView {
     .width('100%')
     .backgroundColor($r('app.color.dm_surface'))
     .border({ width: 0.8, color: $r('app.color.dm_hairline') })
-    .borderRadius(16)
+    .borderRadius(18)
     .clip(true)
   }
 
@@ -128,7 +129,7 @@ export struct HomeView {
     .width('100%')
     .backgroundColor($r('app.color.dm_surface'))
     .border({ width: 0.8, color: $r('app.color.dm_hairline') })
-    .borderRadius(16)
+    .borderRadius(18)
     .clip(true)
   }
 
@@ -151,6 +152,7 @@ export struct HomeView {
           Text(this.statusTitleText)
             .fontSize(20)
             .fontWeight(FontWeight.Medium)
+            .letterSpacing(-0.3)
             .fontColor($r('app.color.dm_ink'))
 
           Text(this.statusDetailText)
@@ -200,6 +202,7 @@ export struct HomeView {
           Text(this.statusTitleText)
             .fontSize(24)
             .fontWeight(FontWeight.Medium)
+            .letterSpacing(-0.3)
             .fontColor($r('app.color.dm_ink'))
 
           Text(this.statusDetailText)
@@ -229,23 +232,23 @@ export struct HomeView {
 
           Row({ space: 10 }) {
             Button('编码与浮窗设置', { type: ButtonType.Normal })
-              .height(36)
-              .padding({ left: 14, right: 14 })
+              .height(38)
+              .padding({ left: 16, right: 16 })
               .fontSize(12.5)
               .fontColor($r('app.color.dm_ink'))
-              .backgroundColor($r('app.color.dm_surface'))
-              .border({ width: 0.8, color: $r('app.color.dm_hairline') })
-              .borderRadius(11)
+              .backgroundColor($r('app.color.dm_subtle'))
+              .borderRadius(12)
+              .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
               .onClick(() => this.onOpenSettings())
 
             Button('查看连接诊断', { type: ButtonType.Normal })
-              .height(36)
-              .padding({ left: 14, right: 14 })
+              .height(38)
+              .padding({ left: 16, right: 16 })
               .fontSize(12.5)
               .fontColor($r('app.color.dm_accent'))
               .backgroundColor($r('app.color.dm_accent_soft'))
-              .border({ width: 0.8, color: $r('app.color.dm_accent_border') })
-              .borderRadius(11)
+              .borderRadius(12)
+              .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
               .onClick(() => this.onOpenDiagnostics())
           }.margin({ top: 2 })
         }

@@ -145,32 +145,31 @@ float StudioWindowController::draw_topology_card(const RenderTarget& t, float x,
     if (active_sel == nullptr) active_sel = &items.front();
   }
 
-  const float footer_h = 38.0F;
   const float card_h = std::max(300.0F, h);
-  const float canvas_h = std::max(240.0F, card_h - footer_h);
+  const float canvas_h = card_h;
   const D2D1_RECT_F card = D2D1::RectF(x, y, x + w, y + card_h);
-  t.fill_round(card, 16.0F, p.surface);
+  t.fill_round(card, 20.0F, p.canvas);
 
-  // Full-bleed recessed topology canvas (NO top title bar, matching Oink!)
+  // Full-bleed recessed topology stage (Optional A: floating bottom-left status capsule)
   const D2D1_RECT_F canvas_rect =
-      D2D1::RectF(x + 0.5F, y + 0.5F, x + w - 0.5F, y + canvas_h);
+      D2D1::RectF(x + 0.5F, y + 0.5F, x + w - 0.5F, y + canvas_h - 0.5F);
   const auto visible_canvas = intersect_rect(canvas_rect, right_viewport_rect_);
   topo_canvas_rect_ =
       visible_canvas.value_or(D2D1::RectF(0.0F, 0.0F, 0.0F, 0.0F));
 
   main_rt_->PushAxisAlignedClip(canvas_rect,
                                 D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-  t.fill_round(D2D1::RectF(x + 0.5F, y + 0.5F, x + w - 0.5F, y + canvas_h + 16.0F),
-               15.5F, p.canvas);
 
-  for (float gx = x + 14.0F; gx < x + w - 10.0F; gx += 16.0F) {
-    for (float gy = y + 14.0F; gy < y + canvas_h - 10.0F; gy += 16.0F) {
-      t.fill_circle(gx, gy, 0.85F, p.hairline);
+  const D2D1_COLOR_F dot_col =
+      D2D1::ColorF(p.hairline.r, p.hairline.g, p.hairline.b, 0.55F);
+  for (float gx = x + 16.0F; gx < x + w - 10.0F; gx += 22.0F) {
+    for (float gy = y + 16.0F; gy < y + canvas_h - 10.0F; gy += 22.0F) {
+      t.fill_circle(gx, gy, 0.8F, dot_col);
     }
   }
 
   const TopologyViewport vp =
-      compute_topology_viewport(vp_src, w, canvas_h, 30.0);
+      compute_topology_viewport(vp_src, w, canvas_h, 42.0);
   topo_viewport_ = vp;
 
   if (is_dragging_any) {
@@ -215,11 +214,11 @@ float StudioWindowController::draw_topology_card(const RenderTarget& t, float x,
                                             g_max_x + 12.0F, g_max_y + 12.0F);
       topo_group_box_rect_ = grect;
       topo_group_box_valid_ = true;
-      t.fill_round(grect, 16.0F,
+      t.fill_round(grect, 18.0F,
                    D2D1::ColorF(p.accent_soft.r, p.accent_soft.g,
                                 p.accent_soft.b,
-                                topo_dragging_group_ ? 0.42F : 0.24F));
-      t.stroke_round(grect, 16.0F, p.accent,
+                                topo_dragging_group_ ? 0.40F : 0.22F));
+      t.stroke_round(grect, 18.0F, p.accent,
                      topo_dragging_group_ ? 1.8F : 1.4F, true);
 
       const std::string pill_txt =
@@ -268,56 +267,51 @@ float StudioWindowController::draw_topology_card(const RenderTarget& t, float x,
         (topo_dragging_group_ && in_group(it->id));
     const bool is_focused = (active_sel != nullptr && active_sel->id == it->id);
     const bool is_in_group = in_group(it->id);
-    const bool is_sel = is_focused || is_in_group;
 
-    D2D1_COLOR_F fill = p.surface;
-    if (it->is_ghost_preview) {
-      fill = p.canvas;
-    } else if (is_focused || (it->is_deskmate_virtual && it->streaming)) {
-      fill = p.accent_soft;
-    } else if (is_in_group) {
-      fill = D2D1::ColorF(p.accent_soft.r, p.accent_soft.g, p.accent_soft.b,
-                          0.55F);
-    }
+    const D2D1_COLOR_F fill =
+        it->is_ghost_preview
+            ? D2D1::ColorF(p.surface.r, p.surface.g, p.surface.b, 0.55F)
+            : p.surface;
 
     D2D1_COLOR_F border = p.hairline;
-    if (is_dragged || is_focused) {
-      border = p.accent;
-    } else if (is_in_group) {
+    if (it->is_ghost_preview) {
+      border = p.hairline;
+    } else if (is_dragged || is_focused) {
+      border = D2D1::ColorF(p.accent.r, p.accent.g, p.accent.b, 0.45F);
+    } else if (is_in_group || it->is_deskmate_virtual) {
       border = p.accent_border;
-    } else if (it->is_deskmate_virtual && !it->is_ghost_preview) {
-      border = it->streaming ? p.accent : p.accent_border;
-    }
-    const float bw =
-        (is_dragged || is_focused) ? 2.0F : (is_in_group ? 1.3F : 1.0F);
-
-    t.fill_round(tr, 12.0F, fill);
-    t.stroke_round(tr, 12.0F, border, bw, it->is_ghost_preview);
-
-    const std::string num_str = std::to_string(it->index_number);
-    const float badge_w = std::max(
-        16.0F, std::ceil(res_.measure(num_str, f_mono_9_.Get()).width) + 8.0F);
-    const D2D1_RECT_F nbadge = D2D1::RectF(
-        tr.left + 7.0F, tr.top + 7.0F, tr.left + 7.0F + badge_w, tr.top + 22.0F);
-    const D2D1_COLOR_F nbg =
-        (it->is_deskmate_virtual || is_sel) ? p.accent : p.ink_secondary;
-    t.fill_round(nbadge, 7.5F, nbg);
-    t.draw_text(num_str, nbadge, f_mono_9_.Get(), p.accent_fg,
-                DWRITE_TEXT_ALIGNMENT_CENTER,
-                DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-
-    if (tw >= 62.0F) {
-      t.draw_text(it->name,
-                  D2D1::RectF(nbadge.right + 5.0F, tr.top + 6.0F,
-                              tr.right - 6.0F, tr.top + 23.0F),
-                  f_ui_10_b_.Get(),
-                  it->is_ghost_preview ? p.ink_muted
-                                       : (is_sel ? p.accent : p.ink),
-                  DWRITE_TEXT_ALIGNMENT_LEADING,
-                  DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
     }
 
-    if (th >= 40.0F) {
+    if (is_dragged) {
+      t.fill_round(D2D1::RectF(tr.left, tr.top + 3.0F, tr.right, tr.bottom + 5.0F),
+                   14.0F,
+                   D2D1::ColorF(0.0F, 0.0F, 0.0F, p.dark ? 0.34F : 0.12F));
+    }
+    t.fill_round(tr, 14.0F, fill);
+    t.stroke_round(tr, 14.0F, border, 1.0F, it->is_ghost_preview);
+    if (is_dragged || is_focused) {
+      t.stroke_round(
+          D2D1::RectF(tr.left - 3.5F, tr.top - 3.5F, tr.right + 3.5F,
+                      tr.bottom + 3.5F),
+          17.5F, p.accent, 2.0F);
+    }
+
+    // Centered Oink-style label inside display tile
+    const float mid_y = (tr.top + tr.bottom) * 0.5F;
+    const bool show_sub = (th >= 46.0F);
+    const std::string title_line =
+        (tw >= 64.0F)
+            ? ("#" + std::to_string(it->index_number) + " " + it->name)
+            : ("#" + std::to_string(it->index_number));
+    const float title_y1 = show_sub ? (mid_y - 16.0F) : (mid_y - 9.0F);
+    const float title_y2 = show_sub ? (mid_y + 1.0F) : (mid_y + 9.0F);
+    t.draw_text(
+        title_line, D2D1::RectF(tr.left + 8.0F, title_y1, tr.right - 8.0F, title_y2),
+        f_ui_10_b_.Get(),
+        it->is_ghost_preview ? p.ink_muted : p.ink,
+        DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
+
+    if (show_sub) {
       std::string sub;
       if (it->is_ghost_preview) {
         sub = "拖动设定方位";
@@ -326,20 +320,19 @@ float StudioWindowController::draw_topology_card(const RenderTarget& t, float x,
       } else if (it->is_deskmate_virtual) {
         sub = "USB-C 副屏";
       } else if (it->is_primary) {
-        sub = "主屏";
+        sub = "主屏 · " + std::to_string(it->pixel_width) + "×" +
+              std::to_string(it->pixel_height);
       } else {
         sub = std::to_string(it->pixel_width) + "×" +
               std::to_string(it->pixel_height);
       }
-      t.draw_text(sub,
-                  D2D1::RectF(tr.left + 7.0F, tr.bottom - 19.0F,
-                              tr.right - 7.0F, tr.bottom - 5.0F),
-                  f_mono_9_.Get(),
-                  (it->is_deskmate_virtual && !it->is_ghost_preview)
-                      ? p.accent
-                      : p.ink_muted,
-                  DWRITE_TEXT_ALIGNMENT_LEADING,
-                  DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
+      t.draw_text(
+          sub, D2D1::RectF(tr.left + 8.0F, mid_y + 2.0F, tr.right - 8.0F, mid_y + 17.0F),
+          f_mono_9_.Get(),
+          (it->is_deskmate_virtual && !it->is_ghost_preview && it->streaming)
+              ? p.accent
+              : p.ink_muted,
+          DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
     }
   }
 
@@ -353,41 +346,27 @@ float StudioWindowController::draw_topology_card(const RenderTarget& t, float x,
   t.fill_round(D2D1::RectF(ref_btn.left, ref_btn.top + 2.0F, ref_btn.right,
                            ref_btn.bottom + 3.0F),
                ref_h * 0.5F,
-               D2D1::ColorF(0.0F, 0.0F, 0.0F, p.dark ? 0.28F : 0.06F));
+               D2D1::ColorF(0.0F, 0.0F, 0.0F, p.dark ? 0.28F : 0.05F));
   t.fill_round(ref_btn, ref_h * 0.5F,
                t.is_hovered(ref_btn) ? p.subtle : p.surface);
   t.stroke_round(ref_btn, ref_h * 0.5F, p.hairline, 1.0F);
   draw_quiet_glyph(t, "refresh", ref_btn.left + 16.0F,
                    (ref_btn.top + ref_btn.bottom) * 0.5F, 13.0F,
-                   p.ink_secondary);
+                   t.is_hovered(ref_btn) ? p.ink : p.ink_secondary);
   t.draw_text("刷新拓扑",
               D2D1::RectF(ref_btn.left + 26.0F, ref_btn.top,
                           ref_btn.right - 8.0F, ref_btn.bottom),
-              f_ui_10_b_.Get(), p.ink_secondary, DWRITE_TEXT_ALIGNMENT_LEADING,
+              f_ui_10_b_.Get(),
+              t.is_hovered(ref_btn) ? p.ink : p.ink_secondary,
+              DWRITE_TEXT_ALIGNMENT_LEADING,
               DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
   t.add_hit(ref_btn, [this] {
     controller_.refresh_displays();
     refresh_now();
   });
 
-  main_rt_->PopAxisAlignedClip();
-
-  // Bottom coordinate / status strip inside the rounded topology card
-  const float fy = y + canvas_h;
-  t.line(x, fy, x + w, fy, p.soft_hairline, 1.0F);
-
+  // Floating bottom-left status capsule inside the topology stage (Optional A)
   if (active_sel != nullptr) {
-    const std::string coord_txt =
-        "#" + std::to_string(active_sel->index_number) + " " +
-        topology_role_label(*active_sel) + " · " + active_sel->name + "  (" +
-        std::to_string(static_cast<int>(std::llround(active_sel->x))) + ", " +
-        std::to_string(static_cast<int>(std::llround(active_sel->y))) + ")";
-    t.draw_text(coord_txt,
-                D2D1::RectF(x + 16.0F, fy, x + w - 220.0F, fy + footer_h),
-                f_ui_11_b_.Get(),
-                active_sel->is_deskmate_virtual ? p.accent : p.ink,
-                DWRITE_TEXT_ALIGNMENT_LEADING,
-                DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
     std::string spec_txt;
     if (topo_dragging_group_) {
       spec_txt = "正在整体移动 " + std::to_string(topo_drag_group_ids_.size()) +
@@ -404,16 +383,41 @@ float StudioWindowController::draw_topology_card(const RenderTarget& t, float x,
                  std::to_string(active_sel->pixel_height) + " @ " +
                  std::to_string(active_sel->refresh_hz) + "Hz";
     }
-    t.draw_text(spec_txt,
-                D2D1::RectF(x + w - 216.0F, fy, x + w - 16.0F, fy + footer_h),
-                f_mono_10_.Get(),
-                (topo_dragging_group_ || topo_swap_preview_) ? p.accent
-                                                             : p.ink_secondary,
-                DWRITE_TEXT_ALIGNMENT_TRAILING,
-                DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
+    const std::string pill_txt =
+        "#" + std::to_string(active_sel->index_number) + " " +
+        active_sel->name + " · " + spec_txt;
+    const float max_pw = std::max(140.0F, w - 28.0F);
+    const float pill_w = std::min(
+        max_pw, std::ceil(res_.measure(pill_txt, f_ui_11_.Get()).width) + 34.0F);
+    const float pill_h = 28.0F;
+    const float py = y + card_h - 14.0F - pill_h;
+    const D2D1_RECT_F sp_r =
+        D2D1::RectF(x + 14.0F, py, x + 14.0F + pill_w, py + pill_h);
+    t.fill_round(D2D1::RectF(sp_r.left, sp_r.top + 2.0F, sp_r.right,
+                             sp_r.bottom + 3.0F),
+                 pill_h * 0.5F,
+                 D2D1::ColorF(0.0F, 0.0F, 0.0F, p.dark ? 0.28F : 0.05F));
+    t.fill_round(sp_r, pill_h * 0.5F, p.surface);
+    t.stroke_round(sp_r, pill_h * 0.5F, p.hairline, 1.0F);
+    const D2D1_COLOR_F dot_c =
+        (topo_dragging_group_ || topo_swap_preview_ ||
+         active_sel->is_deskmate_virtual)
+            ? p.accent
+            : p.ink_muted;
+    t.fill_circle(sp_r.left + 13.0F, (sp_r.top + sp_r.bottom) * 0.5F, 3.0F,
+                  dot_c);
+    t.draw_text(
+        pill_txt,
+        D2D1::RectF(sp_r.left + 22.0F, sp_r.top, sp_r.right - 10.0F,
+                    sp_r.bottom),
+        f_ui_11_.Get(),
+        (topo_dragging_group_ || topo_swap_preview_) ? p.accent : p.ink,
+        DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
   }
 
-  t.stroke_round(card, 16.0F, p.hairline, 1.0F);
+  main_rt_->PopAxisAlignedClip();
+
+  t.stroke_round(card, 20.0F, p.hairline, 1.0F);
   return y + card_h;
 }
 
@@ -429,8 +433,7 @@ float StudioWindowController::draw_home_canvas_pane(const RenderTarget& t,
       !state_.blocked_device_name.empty() && !state_.linked;
   if (stopped) {
     const D2D1_RECT_F c = D2D1::RectF(x, y, x + w, y + 60.0F);
-    t.fill_round(c, 16.0F, p.subtle);
-    t.stroke_round(c, 16.0F, p.hairline, 1.0F);
+    t.fill_round(c, 18.0F, p.subtle);
     t.draw_text("串流服务当前处于停止状态",
                 D2D1::RectF(x + 16.0F, y + 10.0F, x + w - 140.0F, y + 28.0F),
                 f_ui_12_b_.Get(), p.ink);
@@ -446,8 +449,7 @@ float StudioWindowController::draw_home_canvas_pane(const RenderTarget& t,
     y += 72.0F;
   } else if (has_blocked) {
     const D2D1_RECT_F c = D2D1::RectF(x, y, x + w, y + 60.0F);
-    t.fill_round(c, 16.0F, p.warning_wash);
-    t.stroke_round(c, 16.0F, p.warning_border, 1.0F);
+    t.fill_round(c, 18.0F, p.warning_wash);
     t.draw_text("已阻止连接：" + state_.blocked_device_name,
                 D2D1::RectF(x + 16.0F, y + 10.0F, x + w - 110.0F, y + 28.0F),
                 f_ui_12_b_.Get(), p.ink);
@@ -468,8 +470,7 @@ float StudioWindowController::draw_home_canvas_pane(const RenderTarget& t,
             ? std::string("设备")
             : state_.manually_disconnected_device_names.front();
     const D2D1_RECT_F c = D2D1::RectF(x, y, x + w, y + 60.0F);
-    t.fill_round(c, 16.0F, p.subtle);
-    t.stroke_round(c, 16.0F, p.hairline, 1.0F);
+    t.fill_round(c, 18.0F, p.subtle);
     t.draw_text("已手动断开：" + dev_name,
                 D2D1::RectF(x + 16.0F, y + 10.0F, x + w - 126.0F, y + 28.0F),
                 f_ui_12_b_.Get(), p.ink, DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -495,8 +496,7 @@ float StudioWindowController::draw_home_canvas_pane(const RenderTarget& t,
             ? state_.last_passive_disconnect_error
             : "与设备的 USB 会话已中断，点击右侧「重新连接」即可恢复。";
     const D2D1_RECT_F c = D2D1::RectF(x, y, x + w, y + 60.0F);
-    t.fill_round(c, 16.0F, p.warning_wash);
-    t.stroke_round(c, 16.0F, p.warning_border, 1.0F);
+    t.fill_round(c, 18.0F, p.warning_wash);
     t.draw_text("连接已意外断开：" + dev_name,
                 D2D1::RectF(x + 16.0F, y + 10.0F, x + w - 126.0F, y + 28.0F),
                 f_ui_12_b_.Get(), p.ink, DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -524,8 +524,7 @@ float StudioWindowController::draw_home_canvas_pane(const RenderTarget& t,
                       .height));
     const float card_h = std::max(68.0F, 38.0F + hint_h);
     const D2D1_RECT_F c = D2D1::RectF(x, y, x + w, y + card_h);
-    t.fill_round(c, 16.0F, p.warning_wash);
-    t.stroke_round(c, 16.0F, p.warning_border, 1.0F);
+    t.fill_round(c, 18.0F, p.warning_wash);
     t.draw_text("需要安装 WinUSB 驱动以接管 AOA 接口",
                 D2D1::RectF(x + 16.0F, y + 10.0F, x + w - 216.0F, y + 28.0F),
                 f_ui_12_b_.Get(), p.ink);
@@ -556,8 +555,7 @@ float StudioWindowController::draw_home_canvas_pane(const RenderTarget& t,
         22.0F, std::ceil(res_.measure(sub, f_ui_11_.Get(), sub_w).height));
     const float card_h = std::max(68.0F, 38.0F + sub_h);
     const D2D1_RECT_F c = D2D1::RectF(x, y, x + w, y + card_h);
-    t.fill_round(c, 16.0F, p.warning_wash);
-    t.stroke_round(c, 16.0F, p.warning_border, 1.0F);
+    t.fill_round(c, 18.0F, p.warning_wash);
     t.draw_text(title,
                 D2D1::RectF(x + 16.0F, y + 10.0F, x + w - 252.0F, y + 28.0F),
                 f_ui_12_b_.Get(), p.ink, DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -587,8 +585,8 @@ float StudioWindowController::draw_home_canvas_pane(const RenderTarget& t,
     y += card_h + 12.0F;
   } else if (state_.can_retry) {
     const D2D1_RECT_F c = D2D1::RectF(x, y, x + w, y + 58.0F);
-    t.fill_round(c, 16.0F, p.surface);
-    t.stroke_round(c, 16.0F, p.hairline, 1.0F);
+    t.fill_round(c, 18.0F, p.surface);
+    t.stroke_round(c, 18.0F, p.hairline, 1.0F);
     t.draw_text("连接维护",
                 D2D1::RectF(x + 16.0F, y + 9.0F, x + w - 124.0F, y + 27.0F),
                 f_ui_12_b_.Get(), p.ink);
@@ -613,8 +611,7 @@ float StudioWindowController::draw_home_canvas_pane(const RenderTarget& t,
          u.phase == UpdatePhase::Installing);
     if (update_active) {
       const D2D1_RECT_F uc = D2D1::RectF(x, y, x + w, y + 58.0F);
-      t.fill_round(uc, 16.0F, p.accent_soft);
-      t.stroke_round(uc, 16.0F, p.accent_border, 1.0F);
+      t.fill_round(uc, 18.0F, p.accent_soft);
       const std::string title = u.available_version.empty()
                                     ? "软件更新"
                                     : ("发现新版本 v" + u.available_version);
@@ -656,8 +653,7 @@ float StudioWindowController::draw_home_canvas_pane(const RenderTarget& t,
   // Audio Error Callout (if any)
   if (!state_.audio_error.empty()) {
     const D2D1_RECT_F ac = D2D1::RectF(x, y, x + w, y + 38.0F);
-    t.fill_round(ac, 14.0F, p.warning_wash);
-    t.stroke_round(ac, 14.0F, p.warning_border, 1.0F);
+    t.fill_round(ac, 16.0F, p.warning_wash);
     t.draw_text("音频路由提示：" + state_.audio_error,
                 D2D1::RectF(x + 14.0F, y, x + w - 14.0F, y + 38.0F),
                 f_ui_11_.Get(), p.ink, DWRITE_TEXT_ALIGNMENT_LEADING,

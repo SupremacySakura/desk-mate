@@ -127,7 +127,8 @@ final class SettingsSection {
         titleTv.setText("设置");
         titleTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f);
         titleTv.setTypeface(Typeface.DEFAULT_BOLD);
-        titleTv.setTextColor(palette.accent);
+        titleTv.setLetterSpacing(-0.02f);
+        titleTv.setTextColor(palette.ink);
         titleBlock.addView(titleTv, UiModels.bottomMarginLp(activity, 2f));
         final TextView subTv = new TextView(activity);
         subTv.setText("自定义串流体验");
@@ -149,7 +150,7 @@ final class SettingsSection {
                     activity, palette.surface, palette.hairline, 12f, 0.8f));
             }
             final SettingsCategoryIconView icon = new SettingsCategoryIconView(
-                activity, cat, active ? palette.accent : palette.inkSecondary);
+                activity, cat, active ? palette.ink : palette.inkSecondary);
             final LinearLayout.LayoutParams iconLp = new LinearLayout.LayoutParams(
                 UiModels.dp(activity, 22f), UiModels.dp(activity, 22f));
             iconLp.rightMargin = UiModels.dp(activity, 10f);
@@ -159,12 +160,13 @@ final class SettingsSection {
             lbl.setText(cat.title);
             lbl.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
             lbl.setTypeface(active ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
-            lbl.setTextColor(active ? palette.accent : palette.inkSecondary);
+            lbl.setTextColor(active ? palette.ink : palette.inkSecondary);
             lbl.setMaxLines(1);
             lbl.setEllipsize(TextUtils.TruncateAt.END);
             item.addView(lbl, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
+            UiModels.attachPressScale(item);
             item.setOnClickListener(v -> callbacks.onSelectCategory(cat));
             sidebarCol.addView(item, UiModels.bottomMarginLp(activity, 6f));
         }
@@ -228,7 +230,8 @@ final class SettingsSection {
         titleTv.setText("设置");
         titleTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f);
         titleTv.setTypeface(Typeface.DEFAULT_BOLD);
-        titleTv.setTextColor(palette.accent);
+        titleTv.setLetterSpacing(-0.02f);
+        titleTv.setTextColor(palette.ink);
         col.addView(titleTv, UiModels.bottomMarginLp(activity, 2f));
 
         final TextView subTv = new TextView(activity);
@@ -257,9 +260,9 @@ final class SettingsSection {
 
             final FrameLayout iconBox = new FrameLayout(activity);
             iconBox.setBackground(StudioDrawables.card(
-                activity, palette.surface, palette.hairline, 10f, 0.8f));
+                activity, palette.subtle, Color.TRANSPARENT, 11f, 0f));
             final SettingsCategoryIconView icon = new SettingsCategoryIconView(
-                activity, cat, palette.accent);
+                activity, cat, expanded ? palette.accent : palette.inkSecondary);
             iconBox.addView(icon, new FrameLayout.LayoutParams(
                 UiModels.dp(activity, 22f), UiModels.dp(activity, 22f), Gravity.CENTER));
             final LinearLayout.LayoutParams boxLp = new LinearLayout.LayoutParams(
@@ -271,11 +274,12 @@ final class SettingsSection {
             catTitle.setText(cat.title);
             catTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f);
             catTitle.setTypeface(Typeface.DEFAULT_BOLD);
-            catTitle.setTextColor(palette.accent);
+            catTitle.setTextColor(palette.ink);
             headerRow.addView(catTitle, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
             headerRow.addView(UiModels.makeChevronView(activity, palette, expanded));
+            UiModels.attachPressScale(headerRow);
             headerRow.setOnClickListener(v -> callbacks.onToggleMobileCategory(cat.name()));
             col.addView(headerRow, UiModels.bottomMarginLp(activity, expanded ? 8f : 10f));
 
@@ -318,10 +322,10 @@ final class SettingsSection {
                 final boolean selected = safeAreaMode.equals(UiModels.SAFE_AREA_VALUES[index]);
                 final TextView seg = safeAreaOptionTitles.get(index);
                 seg.setBackground(selected
-                    ? StudioDrawables.pill(activity, palette.accent, Color.TRANSPARENT, 0f)
+                    ? StudioDrawables.pill(activity, palette.segThumb, Color.TRANSPARENT, 0f)
                     : null);
                 seg.setTypeface(selected ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
-                seg.setTextColor(selected ? palette.accentFg : palette.inkSecondary);
+                seg.setTextColor(selected ? palette.ink : palette.inkSecondary);
             }
         }
         final String codecRenderKey = palette.dark + "|" + preferredCodec;
@@ -331,10 +335,10 @@ final class SettingsSection {
                 final boolean selected = preferredCodec.equals(UiModels.CODEC_VALUES[index]);
                 final TextView seg = codecOptionTitles.get(index);
                 seg.setBackground(selected
-                    ? StudioDrawables.pill(activity, palette.accent, Color.TRANSPARENT, 0f)
+                    ? StudioDrawables.pill(activity, palette.segThumb, Color.TRANSPARENT, 0f)
                     : null);
                 seg.setTypeface(selected ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
-                seg.setTextColor(selected ? palette.accentFg : palette.inkSecondary);
+                seg.setTextColor(selected ? palette.ink : palette.inkSecondary);
             }
         }
         if (settingsResolutionHintView != null) {
@@ -356,9 +360,9 @@ final class SettingsSection {
                 final boolean selected = preferredResolution.equals(UiModels.RESOLUTION_VALUES[index]);
                 resolutionOptionCards.get(index).setBackground(StudioDrawables.card(
                     activity,
-                    selected ? palette.accentSoft : palette.canvas,
-                    selected ? palette.accentBorder : palette.hairline,
-                    10f, 0.8f));
+                    selected ? palette.accentSoft : palette.subtle,
+                    selected ? palette.accentBorder : Color.TRANSPARENT,
+                    12f, selected ? 1.0f : 0f));
                 resolutionOptionTitles.get(index).setTypeface(selected ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
                 resolutionOptionTitles.get(index).setTextColor(selected ? palette.accent : palette.ink);
                 resolutionOptionSubtitles.get(index).setTextColor(selected ? palette.accent : palette.inkMuted);
@@ -379,9 +383,9 @@ final class SettingsSection {
                 final boolean selected = preferredRefreshHz == UiModels.REFRESH_VALUES[index];
                 refreshOptionCards.get(index).setBackground(StudioDrawables.card(
                     activity,
-                    selected ? palette.accentSoft : palette.canvas,
-                    selected ? palette.accentBorder : palette.hairline,
-                    10f, 0.8f));
+                    selected ? palette.accentSoft : palette.subtle,
+                    selected ? palette.accentBorder : Color.TRANSPARENT,
+                    12f, selected ? 1.0f : 0f));
                 refreshOptionTitles.get(index).setTypeface(selected ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
                 refreshOptionTitles.get(index).setTextColor(selected ? palette.accent : palette.ink);
                 refreshOptionSubtitles.get(index).setTextColor(selected ? palette.accent : palette.inkMuted);
@@ -423,7 +427,7 @@ final class SettingsSection {
         final LinearLayout card = new LinearLayout(activity);
         card.setOrientation(LinearLayout.VERTICAL);
         card.setBackground(StudioDrawables.card(
-            activity, palette.surface, palette.hairline, 16f, 0.8f));
+            activity, palette.surface, palette.hairline, 18f, 0.8f));
 
         // 1. 分辨率（默认折叠，点击行内展开）
         final LinearLayout resHeader = new LinearLayout(activity);
@@ -487,6 +491,7 @@ final class SettingsSection {
                     chip.addView(subTv, new LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
+                    UiModels.attachPressScale(chip);
                     chip.setOnClickListener(v -> callbacks.onSelectResolution(val));
                     resolutionOptionCards.add(chip);
                     resolutionOptionTitles.add(titleTv);
@@ -510,7 +515,7 @@ final class SettingsSection {
                     UiModels.dp(activity, 10f), UiModels.dp(activity, 10f),
                     UiModels.dp(activity, 10f), UiModels.dp(activity, 10f));
                 customBox.setBackground(StudioDrawables.card(
-                    activity, palette.canvas, palette.softHairline, 12f, 0.8f));
+                    activity, palette.subtle, Color.TRANSPARENT, 12f, 0f));
 
                 final LinearLayout customRow = new LinearLayout(activity);
                 customRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -567,6 +572,7 @@ final class SettingsSection {
                 applyBtn.setPadding(UiModels.dp(activity, 14f), 0, UiModels.dp(activity, 14f), 0);
                 applyBtn.setBackground(StudioDrawables.card(
                     activity, palette.accent, Color.TRANSPARENT, 10f, 0f));
+                UiModels.attachPressScale(applyBtn);
                 applyBtn.setOnClickListener(v -> callbacks.onApplyCustomResolution(
                     customWidthInput != null ? customWidthInput.getText().toString().trim() : "",
                     customHeightInput != null ? customHeightInput.getText().toString().trim() : ""));
@@ -647,6 +653,7 @@ final class SettingsSection {
                     chip.addView(subTv, new LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
+                    UiModels.attachPressScale(chip);
                     chip.setOnClickListener(v -> callbacks.onSelectRefreshHz(val));
                     refreshOptionCards.add(chip);
                     refreshOptionTitles.add(titleTv);
@@ -702,6 +709,7 @@ final class SettingsSection {
             seg.setPadding(
                 UiModels.dp(activity, 8f), UiModels.dp(activity, 7f),
                 UiModels.dp(activity, 8f), UiModels.dp(activity, 7f));
+            UiModels.attachPressScale(seg);
             seg.setOnClickListener(v -> callbacks.onSelectCodec(val));
             codecOptionTitles.add(seg);
             codecTrack.addView(seg, new LinearLayout.LayoutParams(
@@ -723,7 +731,7 @@ final class SettingsSection {
         final LinearLayout card = new LinearLayout(activity);
         card.setOrientation(LinearLayout.VERTICAL);
         card.setBackground(StudioDrawables.card(
-            activity, palette.surface, palette.hairline, 16f, 0.8f));
+            activity, palette.surface, palette.hairline, 18f, 0.8f));
 
         final LinearLayout safeSection = new LinearLayout(activity);
         safeSection.setOrientation(LinearLayout.VERTICAL);
@@ -761,6 +769,7 @@ final class SettingsSection {
             seg.setPadding(
                 UiModels.dp(activity, 6f), UiModels.dp(activity, 7f),
                 UiModels.dp(activity, 6f), UiModels.dp(activity, 7f));
+            UiModels.attachPressScale(seg);
             seg.setOnClickListener(v -> callbacks.onSelectSafeArea(val));
             safeAreaOptionTitles.add(seg);
             safeTrack.addView(seg, new LinearLayout.LayoutParams(
@@ -805,7 +814,7 @@ final class SettingsSection {
         final LinearLayout card = new LinearLayout(activity);
         card.setOrientation(LinearLayout.VERTICAL);
         card.setBackground(StudioDrawables.card(
-            activity, palette.surface, palette.hairline, 16f, 0.8f));
+            activity, palette.surface, palette.hairline, 18f, 0.8f));
 
         // 1. 性能参数浮窗开关
         final LinearLayout hudRow = new LinearLayout(activity);
@@ -925,7 +934,7 @@ final class SettingsSection {
             UiModels.dp(activity, 14f), UiModels.dp(activity, 10f),
             UiModels.dp(activity, 14f), UiModels.dp(activity, 10f));
         banner.setBackground(StudioDrawables.card(
-            activity, palette.accentSoft, palette.accentBorder, 14f, 0.8f));
+            activity, palette.accentSoft, Color.TRANSPARENT, 16f, 0f));
 
         final TextView msg = new TextView(activity);
         msg.setText("部分设置已更新，重新连接 USB 会话后生效");
@@ -945,6 +954,7 @@ final class SettingsSection {
         reconnBtn.setPadding(UiModels.dp(activity, 14f), 0, UiModels.dp(activity, 14f), 0);
         reconnBtn.setBackground(StudioDrawables.pill(
             activity, palette.accent, Color.TRANSPARENT, 0f));
+        UiModels.attachPressScale(reconnBtn);
         reconnBtn.setOnClickListener(v -> onReconnect.run());
         banner.addView(reconnBtn, new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, UiModels.dp(activity, 30f)));

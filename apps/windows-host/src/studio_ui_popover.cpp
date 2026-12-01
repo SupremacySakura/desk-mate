@@ -131,7 +131,6 @@ void StudioWindowController::paint_popover() {
   if (!state_.service_running) {
     const D2D1_RECT_F call = D2D1::RectF(pad, y, pad + w, y + 38.0F);
     t.fill_round(call, 12.0F, p.subtle);
-    t.stroke_round(call, 12.0F, p.hairline, 1.0F);
     t.draw_text("串流服务已停止",
                 D2D1::RectF(pad + 12.0F, y, pad + w - 96.0F, y + 38.0F),
                 f_ui_11_b_.Get(), p.ink, DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -146,7 +145,6 @@ void StudioWindowController::paint_popover() {
     const bool bundled_zadig = has_bundled_zadig();
     const D2D1_RECT_F call = D2D1::RectF(pad, y, pad + w, y + 38.0F);
     t.fill_round(call, 12.0F, p.warning_wash);
-    t.stroke_round(call, 12.0F, p.warning_border, 1.0F);
     t.draw_text("需要 WinUSB 驱动",
                 D2D1::RectF(pad + 12.0F, y, pad + w - 104.0F, y + 38.0F),
                 f_ui_11_b_.Get(), p.ink, DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -162,8 +160,6 @@ void StudioWindowController::paint_popover() {
     const bool is_manual = !state_.manually_disconnected_device_ids.empty();
     const D2D1_RECT_F call = D2D1::RectF(pad, y, pad + w, y + 38.0F);
     t.fill_round(call, 12.0F, is_manual ? p.subtle : p.warning_wash);
-    t.stroke_round(call, 12.0F, is_manual ? p.hairline : p.warning_border,
-                   1.0F);
     t.draw_text(is_manual ? "已手动断开连接" : "连接已意外断开",
                 D2D1::RectF(pad + 12.0F, y, pad + w - 96.0F, y + 38.0F),
                 f_ui_11_b_.Get(), p.ink, DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -266,7 +262,6 @@ void StudioWindowController::paint_popover() {
       const D2D1_RECT_F arow =
           D2D1::RectF(pad + 12.0F, y, pad + w - 12.0F, y + 24.0F);
       t.fill_round(arow, 8.0F, sel ? p.accent_soft : p.subtle);
-      t.stroke_round(arow, 8.0F, sel ? p.accent_border : p.soft_hairline, 1.0F);
       if (sel) {
         draw_quiet_glyph(t, "check", arow.left + 16.0F,
                          (arow.top + arow.bottom) * 0.5F, 12.0F, p.accent);
@@ -299,7 +294,6 @@ void StudioWindowController::paint_popover() {
       const D2D1_RECT_F row_r =
           D2D1::RectF(pad + 12.0F, y, pad + w - 36.0F, y + 26.0F);
       t.fill_round(row_r, 8.0F, sel ? p.accent_soft : p.subtle);
-      t.stroke_round(row_r, 8.0F, sel ? p.accent_border : p.soft_hairline, 1.0F);
       t.fill_circle(row_r.left + 10.0F, (row_r.top + row_r.bottom) * 0.5F, 2.5F,
                     s.streaming ? p.accent : p.positive);
       t.draw_text(s.device_name,
@@ -337,7 +331,7 @@ void StudioWindowController::paint_popover() {
   t.stroke_round(ctrl, 14.0F, p.hairline, 1.0F);
   y += 12.0F;
 
-  t.line(pad, y, pad + w, y, p.hairline, 1.0F);
+  t.line(pad + 4.0F, y, pad + w - 4.0F, y, p.soft_hairline, 1.0F);
   y += 6.0F;
 
   // Footer actions

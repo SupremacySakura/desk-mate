@@ -1035,12 +1035,13 @@ struct Index {
     Button({ type: ButtonType.Normal }) {
       Text(label)
         .fontSize(12)
-        .fontWeight(FontWeight.Medium)
+        .fontWeight(this.page === target ? FontWeight.Medium : FontWeight.Normal)
         .fontColor(this.page === target ? $r('app.color.dm_ink') : $r('app.color.dm_ink_secondary'))
         .padding({ left: 14, right: 14, top: 6, bottom: 6 })
     }
-    .backgroundColor(this.page === target ? $r('app.color.dm_surface') : Color.Transparent)
+    .backgroundColor(this.page === target ? $r('app.color.dm_seg_thumb') : Color.Transparent)
     .borderRadius(999)
+    .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
     .onClick(() => this.navigate(target))
   }
 
@@ -1049,15 +1050,16 @@ struct Index {
     Button({ type: ButtonType.Normal }) {
       Text(label)
         .fontSize(12)
-        .fontWeight(FontWeight.Medium)
-        .fontColor(this.page === target ? $r('app.color.dm_accent') : $r('app.color.dm_ink_secondary'))
+        .fontWeight(this.page === target ? FontWeight.Medium : FontWeight.Normal)
+        .fontColor(this.page === target ? $r('app.color.dm_ink') : $r('app.color.dm_ink_secondary'))
         .width('100%')
         .textAlign(TextAlign.Center)
-        .padding({ top: 8, bottom: 8 })
+        .padding({ top: 7, bottom: 7 })
     }
     .layoutWeight(1)
-    .backgroundColor(this.page === target ? $r('app.color.dm_accent_soft') : Color.Transparent)
+    .backgroundColor(this.page === target ? $r('app.color.dm_seg_thumb') : Color.Transparent)
     .borderRadius(999)
+    .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
     .onClick(() => this.navigate(target))
   }
 
@@ -1117,7 +1119,7 @@ struct Index {
                 StudioGlyph({
                   name: 'back',
                   glyphSize: 18,
-                  color: $r('app.color.dm_accent')
+                  color: $r('app.color.dm_ink_secondary')
                 })
                 Text('返回')
                   .fontSize(12.5)
@@ -1128,13 +1130,14 @@ struct Index {
             .height(32)
             .padding({ left: 12, right: 12 })
             .backgroundColor($r('app.color.dm_subtle'))
-            .border({ width: 0.8, color: $r('app.color.dm_hairline') })
             .borderRadius(999)
+            .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
             .onClick(() => this.onBackPress())
           } else {
             Text('DeskMate')
-              .fontSize(15)
+              .fontSize(15.5)
               .fontWeight(FontWeight.Medium)
+              .letterSpacing(-0.2)
               .fontColor($r('app.color.dm_ink'))
           }
 
@@ -1153,12 +1156,11 @@ struct Index {
           }
           .padding({ left: 10, right: 10, top: 4, bottom: 4 })
           .backgroundColor(this.badgeBgColor())
-          .border({ width: 0.8, color: this.badgeBorderColor() })
           .borderRadius(999)
         }
         .width('100%')
         .padding({ left: 16, right: 16, top: Math.max(this.safeTopVp + 6, 14), bottom: 10 })
-        .backgroundColor($r('app.color.dm_surface'))
+        .backgroundColor($r('app.color.dm_canvas'))
       } else {
         Row({ space: 16 }) {
           if (this.page !== 'home') {
@@ -1167,7 +1169,7 @@ struct Index {
                 StudioGlyph({
                   name: 'back',
                   glyphSize: 18,
-                  color: $r('app.color.dm_accent')
+                  color: $r('app.color.dm_ink_secondary')
                 })
                 Text('返回')
                   .fontSize(12.5)
@@ -1178,14 +1180,15 @@ struct Index {
             .height(34)
             .padding({ left: 13, right: 13 })
             .backgroundColor($r('app.color.dm_subtle'))
-            .border({ width: 0.8, color: $r('app.color.dm_hairline') })
             .borderRadius(999)
+            .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
             .onClick(() => this.onBackPress())
           } else {
             Row({ space: 10 }) {
               Text('DeskMate')
-                .fontSize(15)
+                .fontSize(15.5)
                 .fontWeight(FontWeight.Medium)
+                .letterSpacing(-0.2)
                 .fontColor($r('app.color.dm_ink'))
 
               Row({ space: 6 }) {
@@ -1201,7 +1204,6 @@ struct Index {
               }
               .padding({ left: 10, right: 10, top: 4, bottom: 4 })
               .backgroundColor(this.badgeBgColor())
-              .border({ width: 0.8, color: this.badgeBorderColor() })
               .borderRadius(999)
             }
           }
@@ -1215,15 +1217,12 @@ struct Index {
           }
           .padding(3)
           .backgroundColor($r('app.color.dm_subtle'))
-          .border({ width: 0.8, color: $r('app.color.dm_soft_hairline') })
           .borderRadius(999)
         }
         .width('100%')
         .padding({ left: 28, right: 28, top: Math.max(this.safeTopVp + 8, 22), bottom: 10 })
-        .backgroundColor($r('app.color.dm_surface'))
+        .backgroundColor($r('app.color.dm_canvas'))
       }
-
-      Divider().color($r('app.color.dm_hairline')).strokeWidth(0.8)
 
       if (!this.isCompactLayout() && this.page === 'settings') {
         Column() {
@@ -1292,16 +1291,22 @@ struct Index {
         .align(!this.isCompactLayout() && this.page === 'home' ? Alignment.Center : Alignment.Top)
       }
 
-      Divider().color($r('app.color.dm_hairline')).strokeWidth(0.8)
+      Divider().color($r('app.color.dm_soft_hairline')).strokeWidth(0.8)
 
       if (this.isCompactLayout()) {
-        Row({ space: 6 }) {
-          this.bottomTab('home', '连接')
-          this.bottomTab('settings', '设置')
-          this.bottomTab('diagnostics', '诊断')
+        Row() {
+          Row({ space: 2 }) {
+            this.bottomTab('home', '连接')
+            this.bottomTab('settings', '设置')
+            this.bottomTab('diagnostics', '诊断')
+          }
+          .width('100%')
+          .padding(3)
+          .backgroundColor($r('app.color.dm_subtle'))
+          .borderRadius(999)
         }
         .width('100%')
-        .padding({ left: 12, right: 12, top: 6, bottom: Math.max(8, this.safeBottomVp) })
+        .padding({ left: 14, right: 14, top: 8, bottom: Math.max(10, this.safeBottomVp) })
         .backgroundColor($r('app.color.dm_surface'))
       } else {
         Row() {
@@ -1403,7 +1408,9 @@ struct Index {
           padTop: Math.max(10, this.currentDisplayViewport().safeTopVp + 8),
           onReturnHome: () => this.navigate('home'),
           onToggleControls: () => {
-            this.controlsExpanded = !this.controlsExpanded;
+            this.getUIContext().animateTo({ duration: 180, curve: Curve.EaseOut }, () => {
+              this.controlsExpanded = !this.controlsExpanded;
+            });
           }
         })
       }

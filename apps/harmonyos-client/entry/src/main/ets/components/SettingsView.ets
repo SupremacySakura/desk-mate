@@ -56,7 +56,9 @@ export struct SettingsView {
   onReconnectUsb: () => void = () => {};
 
   private toggleMobileCategory(id: SettingsCategory): void {
-    this.mobileExpandedCategory = this.mobileExpandedCategory === id ? '' : id;
+    this.getUIContext().animateTo({ duration: 180, curve: Curve.EaseOut }, () => {
+      this.mobileExpandedCategory = this.mobileExpandedCategory === id ? '' : id;
+    });
   }
 
   @Builder
@@ -64,7 +66,7 @@ export struct SettingsView {
     StudioGlyph({
       name: 'chevron-right',
       glyphSize: 18,
-      color: $r('app.color.dm_accent')
+      color: $r('app.color.dm_ink_muted')
     })
   }
 
@@ -84,13 +86,13 @@ export struct SettingsView {
           .fontColor($r('app.color.dm_accent_fg'))
           .backgroundColor($r('app.color.dm_accent'))
           .borderRadius(999)
+          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
           .onClick(() => this.onReconnect())
       }
       .width('100%')
       .padding({ left: 14, right: 14, top: 10, bottom: 10 })
       .backgroundColor($r('app.color.dm_accent_soft'))
-      .border({ width: 0.8, color: $r('app.color.dm_accent_border') })
-      .borderRadius(14)
+      .borderRadius(16)
     }
   }
 
@@ -114,10 +116,11 @@ export struct SettingsView {
             .layoutWeight(1)
 
             StudioGlyph({
-              name: this.resolutionExpanded ? 'chevron-down' : 'chevron-right',
+              name: 'chevron-right',
               glyphSize: 18,
-              color: $r('app.color.dm_accent')
+              color: $r('app.color.dm_ink_muted')
             })
+              .rotate({ angle: this.resolutionExpanded ? 90 : 0 })
           }
           .width('100%')
           .alignItems(VerticalAlign.Center)
@@ -126,7 +129,9 @@ export struct SettingsView {
         .width('100%')
         .backgroundColor(Color.Transparent)
         .onClick(() => {
-          this.resolutionExpanded = !this.resolutionExpanded;
+          this.getUIContext().animateTo({ duration: 180, curve: Curve.EaseOut }, () => {
+            this.resolutionExpanded = !this.resolutionExpanded;
+          });
         })
 
         if (this.resolutionExpanded) {
@@ -146,14 +151,15 @@ export struct SettingsView {
                       .fontColor(this.preferredResolution === option.value ? $r('app.color.dm_accent') : $r('app.color.dm_ink_muted'))
                   }
                   .padding({ top: 8, bottom: 8, left: 11, right: 11 })
-                  .backgroundColor(this.preferredResolution === option.value ? $r('app.color.dm_accent_soft') : $r('app.color.dm_canvas'))
+                  .backgroundColor(this.preferredResolution === option.value ? $r('app.color.dm_accent_soft') : $r('app.color.dm_subtle'))
                   .border({
-                    width: 0.8,
-                    color: this.preferredResolution === option.value ? $r('app.color.dm_accent_border') : $r('app.color.dm_hairline')
+                    width: this.preferredResolution === option.value ? 1 : 0,
+                    color: this.preferredResolution === option.value ? $r('app.color.dm_accent_border') : Color.Transparent
                   })
-                  .borderRadius(10)
+                  .borderRadius(12)
                 }
                 .backgroundColor(Color.Transparent)
+                .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
                 .margin({ right: 8, bottom: 8 })
                 .onClick(() => this.onSelectResolution(option.value))
               }, (option: ResolutionOption) => `res:${option.value}`)
@@ -213,8 +219,7 @@ export struct SettingsView {
               }
               .width('100%')
               .padding({ left: 10, right: 10, top: 10, bottom: 10 })
-              .backgroundColor($r('app.color.dm_canvas'))
-              .border({ width: 0.8, color: $r('app.color.dm_soft_hairline') })
+              .backgroundColor($r('app.color.dm_subtle'))
               .borderRadius(12)
               .alignItems(HorizontalAlign.Start)
             }
@@ -245,10 +250,11 @@ export struct SettingsView {
             .layoutWeight(1)
 
             StudioGlyph({
-              name: this.refreshExpanded ? 'chevron-down' : 'chevron-right',
+              name: 'chevron-right',
               glyphSize: 18,
-              color: $r('app.color.dm_accent')
+              color: $r('app.color.dm_ink_muted')
             })
+              .rotate({ angle: this.refreshExpanded ? 90 : 0 })
           }
           .width('100%')
           .alignItems(VerticalAlign.Center)
@@ -257,7 +263,9 @@ export struct SettingsView {
         .width('100%')
         .backgroundColor(Color.Transparent)
         .onClick(() => {
-          this.refreshExpanded = !this.refreshExpanded;
+          this.getUIContext().animateTo({ duration: 180, curve: Curve.EaseOut }, () => {
+            this.refreshExpanded = !this.refreshExpanded;
+          });
         })
 
         if (this.refreshExpanded) {
@@ -274,14 +282,15 @@ export struct SettingsView {
                     .fontColor(this.preferredRefreshHz === option.value ? $r('app.color.dm_accent') : $r('app.color.dm_ink_muted'))
                 }
                 .padding({ top: 8, bottom: 8, left: 11, right: 11 })
-                .backgroundColor(this.preferredRefreshHz === option.value ? $r('app.color.dm_accent_soft') : $r('app.color.dm_canvas'))
+                .backgroundColor(this.preferredRefreshHz === option.value ? $r('app.color.dm_accent_soft') : $r('app.color.dm_subtle'))
                 .border({
-                  width: 0.8,
-                  color: this.preferredRefreshHz === option.value ? $r('app.color.dm_accent_border') : $r('app.color.dm_hairline')
+                  width: this.preferredRefreshHz === option.value ? 1 : 0,
+                  color: this.preferredRefreshHz === option.value ? $r('app.color.dm_accent_border') : Color.Transparent
                 })
-                .borderRadius(10)
+                .borderRadius(12)
               }
               .backgroundColor(Color.Transparent)
+              .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
               .margin({ right: 8, bottom: 8 })
               .onClick(() => this.onSelectRefreshHz(option.value))
             }, (option: RefreshOption) => `fps:${option.value}`)
@@ -319,14 +328,15 @@ export struct SettingsView {
               Text(option.title)
                 .fontSize(this.compact ? 12.5 : 13)
                 .fontWeight(this.preferredCodec === option.value ? FontWeight.Medium : FontWeight.Normal)
-                .fontColor(this.preferredCodec === option.value ? $r('app.color.dm_accent_fg') : $r('app.color.dm_ink_secondary'))
+                .fontColor(this.preferredCodec === option.value ? $r('app.color.dm_ink') : $r('app.color.dm_ink_secondary'))
                 .width('100%')
                 .textAlign(TextAlign.Center)
                 .padding({ top: 7, bottom: 7 })
             }
             .layoutWeight(1)
-            .backgroundColor(this.preferredCodec === option.value ? $r('app.color.dm_accent') : Color.Transparent)
+            .backgroundColor(this.preferredCodec === option.value ? $r('app.color.dm_seg_thumb') : Color.Transparent)
             .borderRadius(999)
+            .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
             .onClick(() => this.onSelectCodec(option.value))
           }, (option: CodecOption) => `codec-seg:${option.value}`)
         }
@@ -343,7 +353,7 @@ export struct SettingsView {
     .width('100%')
     .backgroundColor($r('app.color.dm_surface'))
     .border({ width: 0.8, color: $r('app.color.dm_hairline') })
-    .borderRadius(16)
+    .borderRadius(18)
     .clip(true)
   }
 
@@ -370,14 +380,15 @@ export struct SettingsView {
               Text(option.title)
                 .fontSize(this.compact ? 12 : 13)
                 .fontWeight(this.safeAreaMode === option.value ? FontWeight.Medium : FontWeight.Normal)
-                .fontColor(this.safeAreaMode === option.value ? $r('app.color.dm_accent_fg') : $r('app.color.dm_ink_secondary'))
+                .fontColor(this.safeAreaMode === option.value ? $r('app.color.dm_ink') : $r('app.color.dm_ink_secondary'))
                 .width('100%')
                 .textAlign(TextAlign.Center)
                 .padding({ top: 7, bottom: 7 })
             }
             .layoutWeight(1)
-            .backgroundColor(this.safeAreaMode === option.value ? $r('app.color.dm_accent') : Color.Transparent)
+            .backgroundColor(this.safeAreaMode === option.value ? $r('app.color.dm_seg_thumb') : Color.Transparent)
             .borderRadius(999)
+            .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
             .onClick(() => this.onSelectSafeArea(option.value))
           }, (option: CodecOption) => `safe-seg:${option.value}`)
         }
@@ -411,7 +422,7 @@ export struct SettingsView {
     .width('100%')
     .backgroundColor($r('app.color.dm_surface'))
     .border({ width: 0.8, color: $r('app.color.dm_hairline') })
-    .borderRadius(16)
+    .borderRadius(18)
     .clip(true)
   }
 
@@ -499,7 +510,7 @@ export struct SettingsView {
     .width('100%')
     .backgroundColor($r('app.color.dm_surface'))
     .border({ width: 0.8, color: $r('app.color.dm_hairline') })
-    .borderRadius(16)
+    .borderRadius(18)
     .clip(true)
   }
 
@@ -512,8 +523,9 @@ export struct SettingsView {
             Column({ space: 2 }) {
               Text('设置')
                 .fontSize(20)
-                .fontWeight(FontWeight.Medium)
-                .fontColor($r('app.color.dm_accent'))
+                .fontWeight(FontWeight.Bold)
+                .letterSpacing(-0.3)
+                .fontColor($r('app.color.dm_ink'))
               Text('自定义串流体验')
                 .fontSize(11.5)
                 .fontColor($r('app.color.dm_ink_secondary'))
@@ -529,7 +541,7 @@ export struct SettingsView {
                   Text(cat.title)
                     .fontSize(13.5)
                     .fontWeight(this.settingsCategory === cat.id ? FontWeight.Medium : FontWeight.Normal)
-                    .fontColor(this.settingsCategory === cat.id ? $r('app.color.dm_accent') : $r('app.color.dm_ink_secondary'))
+                    .fontColor(this.settingsCategory === cat.id ? $r('app.color.dm_ink') : $r('app.color.dm_ink_secondary'))
                     .maxLines(1)
                     .textOverflow({ overflow: TextOverflow.Ellipsis })
                     .layoutWeight(1)
@@ -546,6 +558,7 @@ export struct SettingsView {
               }
               .width('100%')
               .backgroundColor(Color.Transparent)
+              .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
               .onClick(() => {
                 this.settingsCategory = cat.id;
               })
@@ -599,8 +612,9 @@ export struct SettingsView {
         Column({ space: 2 }) {
           Text('设置')
             .fontSize(20)
-            .fontWeight(FontWeight.Medium)
-            .fontColor($r('app.color.dm_accent'))
+            .fontWeight(FontWeight.Bold)
+            .letterSpacing(-0.3)
+            .fontColor($r('app.color.dm_ink'))
           Text('自定义串流体验')
             .fontSize(12)
             .fontColor($r('app.color.dm_ink_secondary'))
@@ -616,27 +630,27 @@ export struct SettingsView {
             Button({ type: ButtonType.Normal }) {
               Row({ space: 12 }) {
                 Row() {
-                  SettingsCategoryIcon({ category: cat.id, active: true })
+                  SettingsCategoryIcon({ category: cat.id, active: this.mobileExpandedCategory === cat.id })
                 }
                 .width(40)
                 .height(40)
                 .justifyContent(FlexAlign.Center)
                 .alignItems(VerticalAlign.Center)
-                .backgroundColor($r('app.color.dm_surface'))
-                .border({ width: 0.8, color: $r('app.color.dm_hairline') })
+                .backgroundColor($r('app.color.dm_subtle'))
                 .borderRadius(11)
 
                 Text(cat.title)
                   .fontSize(14.5)
                   .fontWeight(FontWeight.Medium)
-                  .fontColor($r('app.color.dm_accent'))
+                  .fontColor($r('app.color.dm_ink'))
                   .layoutWeight(1)
 
                 StudioGlyph({
-                  name: this.mobileExpandedCategory === cat.id ? 'chevron-down' : 'chevron-right',
+                  name: 'chevron-right',
                   glyphSize: 18,
-                  color: $r('app.color.dm_accent')
+                  color: $r('app.color.dm_ink_muted')
                 })
+                  .rotate({ angle: this.mobileExpandedCategory === cat.id ? 90 : 0 })
               }
               .width('100%')
               .alignItems(VerticalAlign.Center)
@@ -650,6 +664,7 @@ export struct SettingsView {
             }
             .width('100%')
             .backgroundColor(Color.Transparent)
+            .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
             .onClick(() => this.toggleMobileCategory(cat.id))
 
             if (this.mobileExpandedCategory === cat.id) {

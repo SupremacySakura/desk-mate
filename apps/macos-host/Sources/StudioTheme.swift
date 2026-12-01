@@ -13,38 +13,42 @@ private func adaptiveColor(light: UInt32, dark: UInt32) -> Color {
 }
 
 enum StudioPalette {
-    static let canvas = adaptiveColor(light: 0xF5F5F3, dark: 0x111214)
-    static let cardSurface = adaptiveColor(light: 0xFFFFFF, dark: 0x181A1E)
-    static let subtleSurface = adaptiveColor(light: 0xECECE8, dark: 0x212429)
-    static let hoverSurface = adaptiveColor(light: 0xE5E5E0, dark: 0x292D34)
-    static let hairline = adaptiveColor(light: 0xE2E1DC, dark: 0x2A2D33)
-    static let softHairline = adaptiveColor(light: 0xECEBE6, dark: 0x22252B)
+    static let canvas = adaptiveColor(light: 0xF3F4F6, dark: 0x141518)
+    static let shellSurface = adaptiveColor(light: 0xF9FAFB, dark: 0x1B1C20)
+    static let cardSurface = adaptiveColor(light: 0xFFFFFF, dark: 0x23252B)
+    static let segmentThumb = adaptiveColor(light: 0xFFFFFF, dark: 0x353842)
+    static let subtleSurface = adaptiveColor(light: 0xECEEF2, dark: 0x2B2E36)
+    static let hoverSurface = adaptiveColor(light: 0xE2E5EC, dark: 0x343842)
+    static let rowHover = adaptiveColor(light: 0xF0F2F5, dark: 0x23252B)
+    static let hairline = adaptiveColor(light: 0xE6E7EC, dark: 0x2E313A)
+    static let softHairline = adaptiveColor(light: 0xEFEFF3, dark: 0x272A32)
 
-    static let ink = adaptiveColor(light: 0x18181B, dark: 0xF4F4F5)
-    static let inkSecondary = adaptiveColor(light: 0x5A5A60, dark: 0xA1A1AA)
-    static let inkMuted = adaptiveColor(light: 0x8B8B92, dark: 0x71717A)
+    static let ink = adaptiveColor(light: 0x1B1C22, dark: 0xF4F4F6)
+    static let inkSecondary = adaptiveColor(light: 0x5F616B, dark: 0xA3A6B1)
+    static let inkMuted = adaptiveColor(light: 0x9194A0, dark: 0x727580)
 
-    static let accent = adaptiveColor(light: 0x2563EB, dark: 0x4F8BFF)
-    static let accentPressed = adaptiveColor(light: 0x1D4ED8, dark: 0x3B7AF5)
-    static let accentForeground = adaptiveColor(light: 0xFFFFFF, dark: 0x091326)
-    static let accentSoft = adaptiveColor(light: 0xEFF6FF, dark: 0x18253D)
-    static let accentBorder = adaptiveColor(light: 0xBFDBFE, dark: 0x294A82)
+    static let accent = adaptiveColor(light: 0x2E7BFF, dark: 0x3D82FF)
+    static let accentPressed = adaptiveColor(light: 0x1F68E8, dark: 0x2B6FE8)
+    static let accentForeground = adaptiveColor(light: 0xFFFFFF, dark: 0xFFFFFF)
+    static let accentSoft = adaptiveColor(light: 0xEBF3FF, dark: 0x1D2B45)
+    static let accentBorder = adaptiveColor(light: 0xC7DFFF, dark: 0x2D4775)
 
-    static let positive = adaptiveColor(light: 0x15803D, dark: 0x34D399)
-    static let positiveWash = adaptiveColor(light: 0xECFDF5, dark: 0x122921)
-    static let positiveBorder = adaptiveColor(light: 0xA7F3D0, dark: 0x1F5441)
+    static let positive = adaptiveColor(light: 0x17804C, dark: 0x36CF8E)
+    static let positiveWash = adaptiveColor(light: 0xEAF8F1, dark: 0x162B23)
+    static let positiveBorder = adaptiveColor(light: 0xBCEAD3, dark: 0x234A3B)
 
-    static let warning = adaptiveColor(light: 0xB45309, dark: 0xFBBF24)
-    static let warningWash = adaptiveColor(light: 0xFFFBEB, dark: 0x2C2412)
-    static let warningBorder = adaptiveColor(light: 0xFDE68A, dark: 0x594518)
+    static let warning = adaptiveColor(light: 0xB25E09, dark: 0xF5B238)
+    static let warningWash = adaptiveColor(light: 0xFEF6E7, dark: 0x2D2415)
+    static let warningBorder = adaptiveColor(light: 0xF9DFA8, dark: 0x54411F)
 
-    static let danger = adaptiveColor(light: 0xDC2626, dark: 0xF87171)
-    static let dangerWash = adaptiveColor(light: 0xFEF2F2, dark: 0x2E1618)
-    static let dangerBorder = adaptiveColor(light: 0xFECACA, dark: 0x5E2428)
+    static let danger = adaptiveColor(light: 0xD93848, dark: 0xF8717D)
+    static let dangerWash = adaptiveColor(light: 0xFDEEEF, dark: 0x30191D)
+    static let dangerBorder = adaptiveColor(light: 0xFAC7CC, dark: 0x5C2830)
 
     static let cornerRadius: CGFloat = 10
-    static let tileRadius: CGFloat = 12
-    static let cardRadius: CGFloat = 16
+    static let tileRadius: CGFloat = 14
+    static let cardRadius: CGFloat = 18
+    static let stageRadius: CGFloat = 20
 }
 
 enum StudioTone {
@@ -97,7 +101,7 @@ enum StudioTone {
 
 struct StudioBackground: View {
     var body: some View {
-        StudioPalette.canvas
+        StudioPalette.shellSurface
             .ignoresSafeArea()
     }
 }
@@ -208,10 +212,9 @@ struct StudioStatusBadge: View {
                 .fixedSize(horizontal: true, vertical: false)
         }
         .fixedSize(horizontal: true, vertical: false)
-        .padding(.horizontal, 9)
-        .padding(.vertical, 3.5)
+        .padding(.horizontal, 9.5)
+        .padding(.vertical, 4)
         .background(Capsule().fill(tone.background))
-        .overlay(Capsule().stroke(tone.border, lineWidth: 1.0))
     }
 }
 
@@ -237,6 +240,7 @@ struct StudioSectionHeader: View {
 }
 
 struct StudioHairlineToggle: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let isOn: Bool
     let action: () -> Void
 
@@ -244,27 +248,39 @@ struct StudioHairlineToggle: View {
         Button(action: action) {
             ZStack(alignment: isOn ? .trailing : .leading) {
                 Capsule()
-                    .fill(isOn ? StudioPalette.accent : StudioPalette.subtleSurface)
-                    .overlay(
-                        Capsule()
-                            .stroke(isOn ? StudioPalette.accent : StudioPalette.hairline, lineWidth: 1.0)
-                    )
+                    .fill(isOn ? StudioPalette.accent : StudioPalette.hoverSurface)
                     .frame(width: 38, height: 22)
 
                 Circle()
                     .fill(Color.white)
                     .frame(width: 16, height: 16)
-                    .shadow(color: Color.black.opacity(0.16), radius: 1.5, x: 0, y: 1)
+                    .shadow(color: Color.black.opacity(0.14), radius: 1.5, x: 0, y: 1)
                     .padding(3)
             }
-            .animation(.easeOut(duration: 0.16), value: isOn)
+            .animation(reduceMotion ? .easeOut(duration: 0.14) : .spring(duration: 0.24, bounce: 0), value: isOn)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
     }
 }
 
+struct StudioSegmentBar<Content: View>: View {
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        HStack(spacing: 2) {
+            content()
+        }
+        .padding(3)
+        .background(
+            RoundedRectangle(cornerRadius: StudioPalette.cornerRadius, style: .continuous)
+                .fill(StudioPalette.subtleSurface)
+        )
+    }
+}
+
 struct StudioSegmentOption: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let title: String
     let active: Bool
     var expand: Bool = false
@@ -273,30 +289,44 @@ struct StudioSegmentOption: View {
     var body: some View {
         Button(action: action) {
             Text(title)
-                .font(.system(size: 11.5, weight: .medium))
-                .foregroundStyle(active ? StudioPalette.accent : StudioPalette.inkSecondary)
+                .font(.system(size: 11.5, weight: active ? .semibold : .medium))
+                .foregroundStyle(active ? StudioPalette.ink : StudioPalette.inkSecondary)
                 .lineLimit(1)
                 .fixedSize(horizontal: !expand, vertical: false)
                 .padding(.horizontal, expand ? 6 : 11)
-                .padding(.vertical, 6)
+                .padding(.vertical, 5.5)
                 .frame(maxWidth: expand ? .infinity : nil)
                 .fixedSize(horizontal: !expand, vertical: false)
                 .background(
-                    RoundedRectangle(cornerRadius: StudioPalette.cornerRadius, style: .continuous)
-                        .fill(active ? StudioPalette.accentSoft : StudioPalette.subtleSurface)
+                    RoundedRectangle(cornerRadius: 7.5, style: .continuous)
+                        .fill(active ? StudioPalette.segmentThumb : Color.clear)
+                        .shadow(color: active ? Color.black.opacity(0.06) : Color.clear, radius: 2, x: 0, y: 1)
                 )
                 .overlay(
-                    RoundedRectangle(cornerRadius: StudioPalette.cornerRadius, style: .continuous)
-                        .stroke(active ? StudioPalette.accentBorder : StudioPalette.softHairline, lineWidth: 1.0)
+                    RoundedRectangle(cornerRadius: 7.5, style: .continuous)
+                        .stroke(active ? StudioPalette.hairline.opacity(0.6) : Color.clear, lineWidth: 1.0)
                 )
                 .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(StudioPressScaleStyle(reduceMotion: reduceMotion))
     }
 }
 
-struct StudioPrimaryButtonStyle: ButtonStyle {
+private struct StudioPressScaleStyle: ButtonStyle {
+    let reduceMotion: Bool
+
     func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed && !reduceMotion ? 0.97 : 1.0)
+            .animation(.easeOut(duration: 0.14), value: configuration.isPressed)
+    }
+}
+
+private struct StudioPrimaryButtonBody: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let configuration: ButtonStyle.Configuration
+
+    var body: some View {
         configuration.label
             .font(.system(size: 12, weight: .medium))
             .foregroundStyle(StudioPalette.accentForeground)
@@ -306,12 +336,23 @@ struct StudioPrimaryButtonStyle: ButtonStyle {
                 RoundedRectangle(cornerRadius: StudioPalette.cornerRadius, style: .continuous)
                     .fill(configuration.isPressed ? StudioPalette.accentPressed : StudioPalette.accent)
             )
+            .scaleEffect(configuration.isPressed && !reduceMotion ? 0.97 : 1.0)
+            .animation(.easeOut(duration: 0.14), value: configuration.isPressed)
             .contentShape(Rectangle())
     }
 }
 
-struct StudioSecondaryButtonStyle: ButtonStyle {
+struct StudioPrimaryButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
+        StudioPrimaryButtonBody(configuration: configuration)
+    }
+}
+
+private struct StudioSecondaryButtonBody: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let configuration: ButtonStyle.Configuration
+
+    var body: some View {
         configuration.label
             .font(.system(size: 11.5, weight: .medium))
             .foregroundStyle(StudioPalette.ink)
@@ -321,16 +362,23 @@ struct StudioSecondaryButtonStyle: ButtonStyle {
                 RoundedRectangle(cornerRadius: StudioPalette.cornerRadius, style: .continuous)
                     .fill(configuration.isPressed ? StudioPalette.hoverSurface : StudioPalette.subtleSurface)
             )
-            .overlay(
-                RoundedRectangle(cornerRadius: StudioPalette.cornerRadius, style: .continuous)
-                    .stroke(StudioPalette.hairline, lineWidth: 1.0)
-            )
+            .scaleEffect(configuration.isPressed && !reduceMotion ? 0.97 : 1.0)
+            .animation(.easeOut(duration: 0.14), value: configuration.isPressed)
             .contentShape(Rectangle())
     }
 }
 
-struct StudioFlatActionStyle: ButtonStyle {
+struct StudioSecondaryButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
+        StudioSecondaryButtonBody(configuration: configuration)
+    }
+}
+
+private struct StudioFlatActionBody: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let configuration: ButtonStyle.Configuration
+
+    var body: some View {
         configuration.label
             .padding(.horizontal, 8)
             .padding(.vertical, 5)
@@ -338,7 +386,15 @@ struct StudioFlatActionStyle: ButtonStyle {
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
                     .fill(configuration.isPressed ? StudioPalette.subtleSurface : Color.clear)
             )
+            .scaleEffect(configuration.isPressed && !reduceMotion ? 0.97 : 1.0)
+            .animation(.easeOut(duration: 0.14), value: configuration.isPressed)
             .contentShape(Rectangle())
+    }
+}
+
+struct StudioFlatActionStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        StudioFlatActionBody(configuration: configuration)
     }
 }
 
@@ -519,7 +575,9 @@ struct PlatformGlyph: View {
 
 /// Oink-inspired interactive proportional multi-display topology canvas.
 struct SpatialDisplayArrangerView: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ObservedObject var interaction: TopologyInteractionModel
+    @State private var refreshHovered = false
     let linked: Bool
     let streaming: Bool
     let position: DisplayPosition
@@ -651,15 +709,14 @@ struct SpatialDisplayArrangerView: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            ZStack(alignment: .topTrailing) {
-                GeometryReader { geo in
+        ZStack {
+            GeometryReader { geo in
                 let items = renderedItems
                 let viewportSource = (isDraggingAnything && !interaction.dragStartItems.isEmpty) ? interaction.dragStartItems : items
                 let viewport = DisplayTopologySolver.computeViewport(
                     displays: viewportSource,
                     canvasSize: geo.size,
-                    padding: 30.0
+                    padding: 42.0
                 )
                 let groupIDs = selectedGroupDisplayIDs
                 let groupCanvasRect: CGRect? = {
@@ -686,14 +743,14 @@ struct SpatialDisplayArrangerView: View {
                     NonWindowDraggingOverlay()
 
                     Canvas { context, size in
-                        let step: CGFloat = 16
-                        var gx: CGFloat = 12
-                        while gx < size.width - 8 {
-                            var gy: CGFloat = 12
-                            while gy < size.height - 8 {
+                        let step: CGFloat = 22
+                        var gx: CGFloat = 16
+                        while gx < size.width - 10 {
+                            var gy: CGFloat = 16
+                            while gy < size.height - 10 {
                                 context.fill(
-                                    Path(ellipseIn: CGRect(x: gx - 0.8, y: gy - 0.8, width: 1.6, height: 1.6)),
-                                    with: .color(StudioPalette.hairline.opacity(0.65))
+                                    Path(ellipseIn: CGRect(x: gx - 0.75, y: gy - 0.75, width: 1.5, height: 1.5)),
+                                    with: .color(StudioPalette.hairline.opacity(0.55))
                                 )
                                 gy += step
                             }
@@ -761,16 +818,16 @@ struct SpatialDisplayArrangerView: View {
                             }
 
                         ZStack(alignment: .topLeading) {
-                            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                                .fill(StudioPalette.accentSoft.opacity(draggingGroup ? 0.42 : 0.24))
+                            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                                .fill(StudioPalette.accentSoft.opacity(draggingGroup ? 0.40 : 0.22))
                                 .overlay(
-                                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                    RoundedRectangle(cornerRadius: 18, style: .continuous)
                                         .strokeBorder(
-                                            StudioPalette.accent.opacity(draggingGroup ? 1.0 : 0.8),
+                                            StudioPalette.accent.opacity(draggingGroup ? 0.95 : 0.72),
                                             style: StrokeStyle(lineWidth: draggingGroup ? 1.8 : 1.4, dash: [5, 4])
                                         )
                                 )
-                                .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                                .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
                                 .gesture(groupDragGesture)
 
                             HStack(spacing: 4) {
@@ -779,7 +836,7 @@ struct SpatialDisplayArrangerView: View {
                                     .font(.system(size: 9.5, weight: .medium))
                             }
                             .foregroundStyle(StudioPalette.accent)
-                            .padding(.horizontal, 7)
+                            .padding(.horizontal, 8)
                             .padding(.vertical, 3)
                             .background(Capsule().fill(StudioPalette.cardSurface))
                             .overlay(Capsule().stroke(StudioPalette.accentBorder, lineWidth: 1.0))
@@ -871,67 +928,84 @@ struct SpatialDisplayArrangerView: View {
                     }
                 }
                 .coordinateSpace(name: "topologyCanvas")
-                }
-                .frame(maxWidth: .infinity)
-                .frame(minHeight: expandVertically ? 280 : 212, maxHeight: expandVertically ? .infinity : 212)
-                .background(StudioPalette.canvas)
-                .clipped()
-
-                // Floating refresh capsule inside the topology canvas (Oink-style)
-                Button {
-                    onRefreshDisplays()
-                } label: {
-                    HStack(spacing: 5) {
-                        StudioGlyph(name: "refresh", size: 14)
-                        Text("刷新拓扑")
-                            .font(.system(size: 11.5, weight: .medium))
-                    }
-                    .foregroundStyle(StudioPalette.inkSecondary)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 6.5)
-                    .background(
-                        Capsule()
-                            .fill(StudioPalette.cardSurface)
-                            .shadow(color: Color.black.opacity(0.06), radius: 6, x: 0, y: 2)
-                    )
-                    .overlay(
-                        Capsule()
-                            .stroke(StudioPalette.hairline, lineWidth: 1.0)
-                    )
-                    .contentShape(Capsule())
-                }
-                .buttonStyle(.plain)
-                .help("刷新当前连接的显示器拓扑")
-                .padding(.top, 14)
-                .padding(.trailing, 14)
             }
 
-            Rectangle()
-                .fill(StudioPalette.softHairline)
-                .frame(height: 1.0)
-
-            HStack(spacing: 12) {
-                if let sel = activeSelectedItem {
-                    HStack(spacing: 8) {
-                        Text("#\(sel.indexNumber) \(roleBadgeText(for: sel))")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(StudioPalette.inkMuted)
-                        Text(sel.name)
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(sel.isDeskMateVirtual ? StudioPalette.accent : StudioPalette.ink)
-                            .lineLimit(1)
-                        Text("(\(Int(sel.x.rounded())), \(Int(sel.y.rounded())))")
-                            .font(.system(size: 11, design: .monospaced))
-                            .monospacedDigit()
-                            .foregroundStyle(StudioPalette.inkMuted)
+            // Floating top-right refresh capsule inside the topology stage (Oink-style)
+            VStack {
+                HStack {
+                    Spacer(minLength: 0)
+                    Button {
+                        onRefreshDisplays()
+                    } label: {
+                        HStack(spacing: 5) {
+                            StudioGlyph(name: "refresh", size: 13.5)
+                            Text("刷新拓扑")
+                                .font(.system(size: 11.5, weight: .medium))
+                        }
+                        .foregroundStyle(refreshHovered ? StudioPalette.ink : StudioPalette.inkSecondary)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6.5)
+                        .background(
+                            Capsule()
+                                .fill(refreshHovered ? StudioPalette.subtleSurface : StudioPalette.cardSurface.opacity(0.94))
+                                .shadow(color: Color.black.opacity(0.05), radius: 6, x: 0, y: 2)
+                        )
+                        .overlay(
+                            Capsule()
+                                .stroke(StudioPalette.hairline, lineWidth: 1.0)
+                        )
+                        .contentShape(Capsule())
                     }
-                } else {
-                    Text("主屏\(position.shortLabel)")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(StudioPalette.ink)
+                    .buttonStyle(StudioPressScaleStyle(reduceMotion: reduceMotion))
+                    .onHover { hovering in
+                        refreshHovered = hovering
+                    }
+                    .help("刷新当前连接的显示器拓扑")
                 }
+                Spacer(minLength: 0)
+                // Floating bottom-left status capsule inside the topology stage (Optional A)
+                HStack {
+                    floatingStageStatusPill
+                    Spacer(minLength: 0)
+                }
+            }
+            .padding(14)
+        }
+        .frame(maxWidth: .infinity)
+        .frame(minHeight: expandVertically ? 280 : 212, maxHeight: expandVertically ? .infinity : 212)
+        .background(StudioPalette.canvas)
+        .clipShape(RoundedRectangle(cornerRadius: StudioPalette.stageRadius, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: StudioPalette.stageRadius, style: .continuous)
+                .stroke(StudioPalette.hairline, lineWidth: 1.0)
+        )
+    }
 
-                Spacer(minLength: 8)
+    @ViewBuilder
+    private var floatingStageStatusPill: some View {
+        let isSpecialDrag = !interaction.draggedGroupIDs.isEmpty || interaction.isSwapPreview
+        let isVirtualFocus = activeSelectedItem?.isDeskMateVirtual == true
+        let dotColor: Color = (isSpecialDrag || isVirtualFocus) ? StudioPalette.accent : StudioPalette.inkMuted
+
+        HStack(spacing: 7) {
+            Circle()
+                .fill(dotColor)
+                .frame(width: 6, height: 6)
+
+            if let sel = activeSelectedItem {
+                Text("#\(sel.indexNumber)")
+                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                    .monospacedDigit()
+                    .foregroundStyle(sel.isDeskMateVirtual ? StudioPalette.accent : StudioPalette.inkMuted)
+
+                Text(sel.name)
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(StudioPalette.ink)
+                    .lineLimit(1)
+
+                Text("·")
+                    .font(.system(size: 11))
+                    .foregroundStyle(StudioPalette.inkMuted)
 
                 if !interaction.draggedGroupIDs.isEmpty {
                     Text("正在整体移动 \(interaction.draggedGroupIDs.count) 块屏幕")
@@ -941,24 +1015,31 @@ struct SpatialDisplayArrangerView: View {
                     Text("松手将交换两块屏幕顺序")
                         .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(StudioPalette.accent)
-                } else if let sel = activeSelectedItem {
+                } else {
                     Text(sel.isGhostPreview ? specSummary : sel.resolutionLabel)
                         .font(.system(size: 11, design: .monospaced))
                         .monospacedDigit()
                         .foregroundStyle(StudioPalette.inkSecondary)
                         .lineLimit(1)
                 }
+            } else {
+                Text("主屏\(position.shortLabel)")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(StudioPalette.ink)
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 9.5)
-            .background(StudioPalette.cardSurface)
         }
-        .background(StudioPalette.cardSurface)
-        .clipShape(RoundedRectangle(cornerRadius: StudioPalette.cardRadius, style: .continuous))
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6.5)
+        .background(
+            Capsule()
+                .fill(StudioPalette.cardSurface.opacity(0.94))
+                .shadow(color: Color.black.opacity(0.05), radius: 6, x: 0, y: 2)
+        )
         .overlay(
-            RoundedRectangle(cornerRadius: StudioPalette.cardRadius, style: .continuous)
+            Capsule()
                 .stroke(StudioPalette.hairline, lineWidth: 1.0)
         )
+        .allowsHitTesting(false)
     }
 
     @ViewBuilder
@@ -970,107 +1051,89 @@ struct SpatialDisplayArrangerView: View {
         isInSelectedGroup: Bool,
         isDragged: Bool
     ) -> some View {
-        let fillColor: Color = {
-            if item.isGhostPreview {
-                return StudioPalette.cardSurface.opacity(0.65)
-            }
-            if isFocused || (item.isDeskMateVirtual && item.streaming) {
-                return StudioPalette.accentSoft
-            }
-            if isInSelectedGroup {
-                return StudioPalette.accentSoft.opacity(0.45)
-            }
-            return StudioPalette.cardSurface
-        }()
+        let fillColor: Color = item.isGhostPreview
+            ? StudioPalette.cardSurface.opacity(0.55)
+            : StudioPalette.cardSurface
 
-        let borderColor: Color = {
-            if isDragged || isFocused {
-                return StudioPalette.accent
-            }
-            if isInSelectedGroup {
-                return StudioPalette.accentBorder
-            }
+        let baseBorderColor: Color = {
             if item.isGhostPreview {
                 return StudioPalette.hairline
             }
-            if item.isDeskMateVirtual {
-                return item.streaming ? StudioPalette.accent : StudioPalette.accentBorder
+            if isFocused || isDragged {
+                return StudioPalette.accent.opacity(0.45)
+            }
+            if isInSelectedGroup || item.isDeskMateVirtual {
+                return StudioPalette.accentBorder
             }
             return StudioPalette.hairline
         }()
 
-        let borderWidth: CGFloat = (isDragged || isFocused) ? 2.0 : (isInSelectedGroup ? 1.3 : 1.0)
-        let isSelected = isFocused || isInSelectedGroup
+        let showOuterRing = isFocused || isDragged
 
-        let badgeBg: Color = (item.isDeskMateVirtual || isSelected)
-            ? StudioPalette.accent
-            : StudioPalette.inkSecondary
-
-        ZStack(alignment: .topLeading) {
+        ZStack {
             if item.isGhostPreview {
                 RoundedRectangle(cornerRadius: StudioPalette.tileRadius, style: .continuous)
                     .fill(fillColor)
                     .overlay(
                         RoundedRectangle(cornerRadius: StudioPalette.tileRadius, style: .continuous)
-                            .strokeBorder(borderColor, style: StrokeStyle(lineWidth: isDragged ? 1.5 : 1.2, dash: [4, 4]))
+                            .strokeBorder(baseBorderColor, style: StrokeStyle(lineWidth: isDragged ? 1.5 : 1.1, dash: [4, 4]))
                     )
             } else {
                 RoundedRectangle(cornerRadius: StudioPalette.tileRadius, style: .continuous)
                     .fill(fillColor)
                     .overlay(
                         RoundedRectangle(cornerRadius: StudioPalette.tileRadius, style: .continuous)
-                            .stroke(borderColor, lineWidth: borderWidth)
+                            .stroke(baseBorderColor, lineWidth: 1.0)
                     )
             }
 
-            VStack(spacing: 2) {
-                HStack(spacing: 5) {
-                    Text("\(item.indexNumber)")
-                        .font(.system(size: 9, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(StudioPalette.accentForeground)
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1.5)
-                        .background(Capsule().fill(badgeBg))
+            VStack(spacing: 2.5) {
+                HStack(spacing: 4) {
+                    Text("#\(item.indexNumber)")
+                        .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                        .monospacedDigit()
+                        .foregroundStyle(item.isDeskMateVirtual && !item.isGhostPreview ? StudioPalette.accent : StudioPalette.inkMuted)
 
-                    if width >= 62 {
+                    if width >= 64 {
                         Text(item.name)
-                            .font(.system(size: 10, weight: .medium))
-                            .foregroundStyle(item.isGhostPreview ? StudioPalette.inkMuted : (isSelected ? StudioPalette.accent : StudioPalette.ink))
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(item.isGhostPreview ? StudioPalette.inkMuted : StudioPalette.ink)
                             .lineLimit(1)
                             .truncationMode(.tail)
                     }
-
-                    Spacer(minLength: 0)
                 }
-                .padding(.horizontal, 7)
-                .padding(.top, 7)
 
-                Spacer(minLength: 0)
-
-                if height >= 40 {
+                if height >= 46 {
                     let sub: String = {
                         if item.isGhostPreview { return "拖动设定方位" }
                         if item.streaming && item.liveFps > 0 { return "\(item.liveFps) FPS" }
                         if item.isDeskMateVirtual { return "USB-C 副屏" }
-                        if item.isPrimary { return "主屏" }
+                        if item.isPrimary { return "主屏 · \(item.pixelWidth)×\(item.pixelHeight)" }
                         return "\(item.pixelWidth)×\(item.pixelHeight)"
                     }()
-                    HStack {
-                        Text(sub)
-                            .font(.system(size: 9.5, weight: .medium, design: .monospaced))
-                            .monospacedDigit()
-                            .foregroundStyle(item.isDeskMateVirtual && !item.isGhostPreview ? StudioPalette.accent : StudioPalette.inkMuted)
-                            .lineLimit(1)
-                        Spacer(minLength: 0)
-                    }
-                    .padding(.horizontal, 7)
-                    .padding(.bottom, 6)
+                    Text(sub)
+                        .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                        .monospacedDigit()
+                        .foregroundStyle((item.isDeskMateVirtual && !item.isGhostPreview && item.streaming) ? StudioPalette.accent : StudioPalette.inkMuted)
+                        .lineLimit(1)
                 }
             }
+            .padding(.horizontal, 8)
             .clipShape(RoundedRectangle(cornerRadius: StudioPalette.tileRadius, style: .continuous))
         }
         .frame(width: width, height: height)
-        .shadow(color: isDragged ? Color.black.opacity(0.14) : Color.clear, radius: 6, x: 0, y: 2)
+        .background(
+            Group {
+                if showOuterRing {
+                    RoundedRectangle(cornerRadius: StudioPalette.tileRadius + 3.5, style: .continuous)
+                        .stroke(StudioPalette.accent, lineWidth: 2.0)
+                        .padding(-3.5)
+                }
+            }
+        )
+        .scaleEffect(isDragged && !reduceMotion ? 1.02 : 1.0)
+        .shadow(color: isDragged ? Color.black.opacity(0.12) : Color.black.opacity(0.03), radius: isDragged ? 10 : 3, x: 0, y: isDragged ? 4 : 1)
+        .animation(.easeOut(duration: 0.14), value: isDragged)
         .contentShape(Rectangle())
     }
 

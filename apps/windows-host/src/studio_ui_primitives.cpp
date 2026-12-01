@@ -108,29 +108,32 @@ D2D1_COLOR_F rgb(std::uint32_t hex, float alpha) {
 ThemePalette light_palette() {
   ThemePalette p;
   p.dark = false;
-  p.canvas = rgb(0xF5F5F3);
+  p.canvas = rgb(0xF3F4F6);
+  p.shell = rgb(0xF9FAFB);
   p.surface = rgb(0xFFFFFF);
-  p.subtle = rgb(0xECECE8);
-  p.hover = rgb(0xE5E5E0);
-  p.hairline = rgb(0xE2E1DC);
-  p.soft_hairline = rgb(0xECEBE6);
-  p.ink = rgb(0x18181B);
-  p.ink_secondary = rgb(0x5A5A60);
-  p.ink_muted = rgb(0x8B8B92);
-  p.accent = rgb(0x2563EB);
-  p.accent_pressed = rgb(0x1D4ED8);
+  p.seg_thumb = rgb(0xFFFFFF);
+  p.subtle = rgb(0xECEEF2);
+  p.hover = rgb(0xE2E5EC);
+  p.row_hover = rgb(0xF0F2F5);
+  p.hairline = rgb(0xE6E7EC);
+  p.soft_hairline = rgb(0xEFEFF3);
+  p.ink = rgb(0x1B1C22);
+  p.ink_secondary = rgb(0x5F616B);
+  p.ink_muted = rgb(0x9194A0);
+  p.accent = rgb(0x2E7BFF);
+  p.accent_pressed = rgb(0x1F68E8);
   p.accent_fg = rgb(0xFFFFFF);
-  p.accent_soft = rgb(0xEFF6FF);
-  p.accent_border = rgb(0xBFDBFE);
-  p.positive = rgb(0x15803D);
-  p.positive_wash = rgb(0xECFDF5);
-  p.positive_border = rgb(0xA7F3D0);
-  p.warning = rgb(0xB45309);
-  p.warning_wash = rgb(0xFFFBEB);
-  p.warning_border = rgb(0xFDE68A);
-  p.danger = rgb(0xDC2626);
-  p.danger_wash = rgb(0xFEF2F2);
-  p.danger_border = rgb(0xFECACA);
+  p.accent_soft = rgb(0xEBF3FF);
+  p.accent_border = rgb(0xC7DFFF);
+  p.positive = rgb(0x17804C);
+  p.positive_wash = rgb(0xEAF8F1);
+  p.positive_border = rgb(0xBCEAD3);
+  p.warning = rgb(0xB25E09);
+  p.warning_wash = rgb(0xFEF6E7);
+  p.warning_border = rgb(0xF9DFA8);
+  p.danger = rgb(0xD93848);
+  p.danger_wash = rgb(0xFDEEEF);
+  p.danger_border = rgb(0xFAC7CC);
   p.knob_white = rgb(0xFFFFFF);
   return p;
 }
@@ -138,29 +141,32 @@ ThemePalette light_palette() {
 ThemePalette dark_palette() {
   ThemePalette p;
   p.dark = true;
-  p.canvas = rgb(0x111214);
-  p.surface = rgb(0x181A1E);
-  p.subtle = rgb(0x212429);
-  p.hover = rgb(0x292D34);
-  p.hairline = rgb(0x2A2D33);
-  p.soft_hairline = rgb(0x22252B);
-  p.ink = rgb(0xF4F4F5);
-  p.ink_secondary = rgb(0xA1A1AA);
-  p.ink_muted = rgb(0x71717A);
-  p.accent = rgb(0x4F8BFF);
-  p.accent_pressed = rgb(0x3B7AF5);
-  p.accent_fg = rgb(0x091326);
-  p.accent_soft = rgb(0x18253D);
-  p.accent_border = rgb(0x294A82);
-  p.positive = rgb(0x34D399);
-  p.positive_wash = rgb(0x122921);
-  p.positive_border = rgb(0x1F5441);
-  p.warning = rgb(0xFBBF24);
-  p.warning_wash = rgb(0x2C2412);
-  p.warning_border = rgb(0x594518);
-  p.danger = rgb(0xF87171);
-  p.danger_wash = rgb(0x2E1618);
-  p.danger_border = rgb(0x5E2428);
+  p.canvas = rgb(0x141518);
+  p.shell = rgb(0x1B1C20);
+  p.surface = rgb(0x23252B);
+  p.seg_thumb = rgb(0x353842);
+  p.subtle = rgb(0x2B2E36);
+  p.hover = rgb(0x343842);
+  p.row_hover = rgb(0x23252B);
+  p.hairline = rgb(0x2E313A);
+  p.soft_hairline = rgb(0x272A32);
+  p.ink = rgb(0xF4F4F6);
+  p.ink_secondary = rgb(0xA3A6B1);
+  p.ink_muted = rgb(0x727580);
+  p.accent = rgb(0x3D82FF);
+  p.accent_pressed = rgb(0x2B6FE8);
+  p.accent_fg = rgb(0xFFFFFF);
+  p.accent_soft = rgb(0x1D2B45);
+  p.accent_border = rgb(0x2D4775);
+  p.positive = rgb(0x36CF8E);
+  p.positive_wash = rgb(0x162B23);
+  p.positive_border = rgb(0x234A3B);
+  p.warning = rgb(0xF5B238);
+  p.warning_wash = rgb(0x2D2415);
+  p.warning_border = rgb(0x54411F);
+  p.danger = rgb(0xF8717D);
+  p.danger_wash = rgb(0x30191D);
+  p.danger_border = rgb(0x5C2830);
   p.knob_white = rgb(0xFFFFFF);
   return p;
 }
@@ -568,7 +574,7 @@ bool RenderTarget::is_pressed(const D2D1_RECT_F& r) const {
 }
 
 void draw_studio_background(const RenderTarget& t, float w, float h) {
-  t.fill_rect(D2D1::RectF(0, 0, w, h), t.theme->canvas);
+  t.fill_rect(D2D1::RectF(0, 0, w, h), t.theme->shell);
 }
 
 void draw_dual_display_glyph(const RenderTarget& t, float x, float y,
@@ -780,7 +786,6 @@ float draw_status_badge(const RenderTarget& t, float x, float y,
   const float h = 22.0F;
   const D2D1_RECT_F r = D2D1::RectF(x, y, x + w, y + h);
   t.fill_round(r, h * 0.5F, tone_bg(p, tone));
-  t.stroke_round(r, h * 0.5F, tone_border(p, tone), 1.0F);
   t.fill_circle(x + 11.0F, y + h * 0.5F, 2.8F, tone_dot(p, tone));
   t.draw_text(text, D2D1::RectF(x + 18.0F, y, x + w - 8.0F, y + h), fmt,
               tone_fg(p, tone), DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -801,12 +806,21 @@ void draw_hairline_toggle(const RenderTarget& t, float x, float y, bool is_on,
   const float w = 38.0F;
   const float h = 22.0F;
   const D2D1_RECT_F r = D2D1::RectF(x, y, x + w, y + h);
-  t.fill_round(r, h * 0.5F, is_on ? p.accent : p.subtle);
-  t.stroke_round(r, h * 0.5F, is_on ? p.accent : p.hairline, 1.0F);
+  t.fill_round(r, h * 0.5F, is_on ? p.accent : p.hover);
   const float kx = is_on ? (x + w - 11.0F) : (x + 11.0F);
   t.fill_circle(kx, y + h * 0.5F, 8.0F, p.knob_white);
   t.add_hit(r, std::move(on_click));
 }
+
+namespace {
+bool animations_enabled() {
+  BOOL enabled = TRUE;
+  if (SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &enabled, 0)) {
+    return enabled != FALSE;
+  }
+  return true;
+}
+}  // namespace
 
 float draw_primary_button(const RenderTarget& t, float x, float y,
                           const std::string& label, IDWriteTextFormat* fmt,
@@ -818,8 +832,11 @@ float draw_primary_button(const RenderTarget& t, float x, float y,
   const D2D1_RECT_F r = D2D1::RectF(x, y, x + w, y + h);
   const bool pressed = t.is_pressed(r);
   const bool hovered = t.is_hovered(r);
-  t.fill_round(r, 10.0F, (pressed || hovered) ? p.accent_pressed : p.accent);
-  t.draw_text(label, r, fmt, p.accent_fg, DWRITE_TEXT_ALIGNMENT_CENTER,
+  const float inset = (pressed && animations_enabled()) ? 0.6F : 0.0F;
+  const D2D1_RECT_F dr = D2D1::RectF(r.left + inset, r.top + inset,
+                                     r.right - inset, r.bottom - inset);
+  t.fill_round(dr, 10.0F, (pressed || hovered) ? p.accent_pressed : p.accent);
+  t.draw_text(label, dr, fmt, p.accent_fg, DWRITE_TEXT_ALIGNMENT_CENTER,
               DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
   t.add_hit(r, std::move(on_click));
   return w;
@@ -835,9 +852,11 @@ float draw_secondary_button(const RenderTarget& t, float x, float y,
   const D2D1_RECT_F r = D2D1::RectF(x, y, x + w, y + h);
   const bool pressed = t.is_pressed(r);
   const bool hovered = t.is_hovered(r);
-  t.fill_round(r, 10.0F, (pressed || hovered) ? p.hover : p.subtle);
-  t.stroke_round(r, 10.0F, p.hairline, 1.0F);
-  t.draw_text(label, r, fmt, p.ink, DWRITE_TEXT_ALIGNMENT_CENTER,
+  const float inset = (pressed && animations_enabled()) ? 0.6F : 0.0F;
+  const D2D1_RECT_F dr = D2D1::RectF(r.left + inset, r.top + inset,
+                                     r.right - inset, r.bottom - inset);
+  t.fill_round(dr, 10.0F, (pressed || hovered) ? p.hover : p.subtle);
+  t.draw_text(label, dr, fmt, p.ink, DWRITE_TEXT_ALIGNMENT_CENTER,
               DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
   t.add_hit(r, std::move(on_click));
   return w;
@@ -849,10 +868,15 @@ void draw_segment_option(const RenderTarget& t, const D2D1_RECT_F& r,
                          std::function<void()> on_click) {
   const ThemePalette& p = *t.theme;
   const bool hovered = t.is_hovered(r);
-  t.fill_round(r, 10.0F,
-               active ? p.accent_soft : (hovered ? p.hover : p.subtle));
-  t.stroke_round(r, 10.0F, active ? p.accent_border : p.soft_hairline, 1.0F);
-  t.draw_text(label, r, fmt, active ? p.accent : p.ink_secondary,
+  if (active) {
+    t.fill_round(r, 7.5F, p.seg_thumb);
+    t.stroke_round(
+        r, 7.5F,
+        D2D1::ColorF(p.hairline.r, p.hairline.g, p.hairline.b, 0.7F), 1.0F);
+  } else if (hovered) {
+    t.fill_round(r, 7.5F, p.row_hover);
+  }
+  t.draw_text(label, r, fmt, active ? p.ink : p.ink_secondary,
               DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
               true);
   t.add_hit(r, std::move(on_click));

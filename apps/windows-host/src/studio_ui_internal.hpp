@@ -88,9 +88,12 @@ struct HitRegion {
 struct ThemePalette {
   bool dark{false};
   D2D1_COLOR_F canvas{};
+  D2D1_COLOR_F shell{};
   D2D1_COLOR_F surface{};
+  D2D1_COLOR_F seg_thumb{};
   D2D1_COLOR_F subtle{};
   D2D1_COLOR_F hover{};
+  D2D1_COLOR_F row_hover{};
   D2D1_COLOR_F hairline{};
   D2D1_COLOR_F soft_hairline{};
   D2D1_COLOR_F ink{};

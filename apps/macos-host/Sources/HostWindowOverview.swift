@@ -115,7 +115,7 @@ extension HostWindow {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .padding(.top, 36)
-        .padding(.leading, 4)
+        .padding(.leading, 12)
         .padding(.trailing, 16)
         .padding(.bottom, 16)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -133,15 +133,11 @@ extension HostWindow {
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 0)
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 9)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
             .background(
                 RoundedRectangle(cornerRadius: StudioPalette.cardRadius, style: .continuous)
                     .fill(StudioPalette.warningWash)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: StudioPalette.cardRadius, style: .continuous)
-                    .stroke(StudioPalette.warningBorder, lineWidth: 1.0)
             )
         }
     }
@@ -175,10 +171,6 @@ extension HostWindow {
                 RoundedRectangle(cornerRadius: StudioPalette.cardRadius, style: .continuous)
                     .fill(StudioPalette.subtleSurface)
             )
-            .overlay(
-                RoundedRectangle(cornerRadius: StudioPalette.cardRadius, style: .continuous)
-                    .stroke(StudioPalette.hairline, lineWidth: 1.0)
-            )
         } else if hasBlocked, let blocked = state.blockedDeviceName {
             HStack(spacing: 12) {
                 VStack(alignment: .leading, spacing: 2) {
@@ -198,10 +190,6 @@ extension HostWindow {
             .background(
                 RoundedRectangle(cornerRadius: StudioPalette.cardRadius, style: .continuous)
                     .fill(StudioPalette.warningWash)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: StudioPalette.cardRadius, style: .continuous)
-                    .stroke(StudioPalette.warningBorder, lineWidth: 1.0)
             )
         } else if !missingScreen && !missingInput && hasManualDisconnect {
             let names = state.manuallyDisconnectedDeviceNames.joined(separator: "、")
@@ -253,10 +241,6 @@ extension HostWindow {
             .background(
                 RoundedRectangle(cornerRadius: StudioPalette.cardRadius, style: .continuous)
                     .fill(StudioPalette.warningWash)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: StudioPalette.cardRadius, style: .continuous)
-                    .stroke(StudioPalette.warningBorder, lineWidth: 1.0)
             )
         } else if missingScreen || missingInput || state.canRetry {
             HStack(spacing: 12) {
@@ -310,7 +294,7 @@ extension HostWindow {
             )
             .overlay(
                 RoundedRectangle(cornerRadius: StudioPalette.cardRadius, style: .continuous)
-                    .stroke((missingScreen || missingInput) ? StudioPalette.warningBorder : StudioPalette.hairline, lineWidth: 1.0)
+                    .stroke((missingScreen || missingInput) ? Color.clear : StudioPalette.hairline, lineWidth: 1.0)
             )
         }
     }
@@ -360,10 +344,6 @@ extension HostWindow {
             .background(
                 RoundedRectangle(cornerRadius: StudioPalette.cardRadius, style: .continuous)
                     .fill(StudioPalette.accentSoft)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: StudioPalette.cardRadius, style: .continuous)
-                    .stroke(StudioPalette.accentBorder, lineWidth: 1.0)
             )
         }
     }

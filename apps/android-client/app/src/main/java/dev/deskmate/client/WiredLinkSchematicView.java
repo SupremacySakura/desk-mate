@@ -44,7 +44,7 @@ final class WiredLinkSchematicView extends LinearLayout {
         super(context);
         this.palette = StudioDrawables.palette(context);
         setOrientation(VERTICAL);
-        setBackground(StudioDrawables.card(context, palette.surface, palette.hairline, 16f, 0.8f));
+        setBackground(StudioDrawables.card(context, palette.surface, palette.hairline, 18f, 0.8f));
         setClipToOutline(true);
 
         // Top spec bar
@@ -159,7 +159,7 @@ final class WiredLinkSchematicView extends LinearLayout {
     }
 
     private void applyVisuals() {
-        setBackground(StudioDrawables.card(getContext(), palette.surface, palette.hairline, 16f, 0.8f));
+        setBackground(StudioDrawables.card(getContext(), palette.surface, palette.hairline, 18f, 0.8f));
         topDivider.setBackgroundColor(palette.softHairline);
         bottomDivider.setBackgroundColor(palette.softHairline);
         canvasView.setBackgroundColor(palette.canvas);
@@ -178,25 +178,25 @@ final class WiredLinkSchematicView extends LinearLayout {
             badgeView.setText("推流中");
             badgeView.setTextColor(palette.accent);
             badgeContainer.setBackground(StudioDrawables.pill(
-                getContext(), palette.accentSoft, palette.accentBorder, 0.8f));
+                getContext(), palette.accentSoft, Color.TRANSPARENT, 0f));
         } else if (disconnected) {
             badgeView.setText(peerDisconnected ? "已断开" : "连接中断");
             badgeView.setTextColor(peerDisconnected ? palette.inkSecondary : palette.warning);
             badgeContainer.setBackground(StudioDrawables.pill(
                 getContext(),
                 peerDisconnected ? palette.subtle : palette.warningSoft,
-                peerDisconnected ? palette.hairline : palette.warningBorder,
-                0.8f));
+                Color.TRANSPARENT,
+                0f));
         } else if (linked) {
             badgeView.setText("USB 已连接");
             badgeView.setTextColor(palette.positive);
             badgeContainer.setBackground(StudioDrawables.pill(
-                getContext(), palette.positiveSoft, palette.positiveBorder, 0.8f));
+                getContext(), palette.positiveSoft, Color.TRANSPARENT, 0f));
         } else {
             badgeView.setText("待连接");
             badgeView.setTextColor(palette.inkSecondary);
             badgeContainer.setBackground(StudioDrawables.pill(
-                getContext(), palette.subtle, palette.hairline, 0.8f));
+                getContext(), palette.subtle, Color.TRANSPARENT, 0f));
         }
 
         if (disconnected) {
@@ -257,12 +257,14 @@ final class WiredLinkSchematicView extends LinearLayout {
             paint.setAntiAlias(true);
             paint.setStyle(Paint.Style.FILL);
             paint.setColor(palette.hairline);
-            final float step = px(16f);
-            for (float gx = px(14f); gx < w - px(10f); gx += step) {
-                for (float gy = px(14f); gy < h - px(10f); gy += step) {
-                    canvas.drawCircle(gx, gy, px(0.9f), paint);
+            paint.setAlpha(140);
+            final float step = px(22f);
+            for (float gx = px(16f); gx < w - px(10f); gx += step) {
+                for (float gy = px(16f); gy < h - px(10f); gy += step) {
+                    canvas.drawCircle(gx, gy, px(0.8f), paint);
                 }
             }
+            paint.setAlpha(255);
 
             final float cy = h * 0.5f;
             final float macW = Math.min(w * (compact ? 0.34f : 0.33f), px(compact ? 98f : 122f));
@@ -356,6 +358,14 @@ final class WiredLinkSchematicView extends LinearLayout {
             paint.setColor(linked ? activeColor : palette.hairline);
             paint.setStrokeWidth(px(linked ? 1.5f : 1.2f));
             canvas.drawRoundRect(rect, cornerRadius, cornerRadius, paint);
+
+            if (streaming) {
+                rect.set(padX - px(3f), padY - px(3f), padX + padW + px(3f), padY + padH + px(3f));
+                paint.setStyle(Paint.Style.STROKE);
+                paint.setColor(palette.accent);
+                paint.setStrokeWidth(px(1.6f));
+                canvas.drawRoundRect(rect, cornerRadius + px(3f), cornerRadius + px(3f), paint);
+            }
 
             paint.setStyle(Paint.Style.FILL);
             paint.setColor(activeColor);

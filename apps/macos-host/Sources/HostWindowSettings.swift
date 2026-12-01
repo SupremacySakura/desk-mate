@@ -5,7 +5,8 @@ extension HostWindow {
     // MARK: - Settings Left Sidebar (Oink-style Category List)
 
     var settingsSidebarContent: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        let backHover = (model.hoveredSidebarItemID == "settings:back")
+        return VStack(alignment: .leading, spacing: 10) {
             Button {
                 model.rootMode = .home
             } label: {
@@ -13,19 +14,30 @@ extension HostWindow {
                     StudioGlyph(name: "back", size: 15)
                     Text("设置")
                         .font(.system(size: 14, weight: .semibold))
+                        .tracking(-0.2)
                     Spacer(minLength: 0)
                 }
                 .foregroundStyle(StudioPalette.ink)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 6)
+                .background(
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .fill(backHover ? StudioPalette.rowHover : Color.clear)
+                )
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .padding(.horizontal, 8)
+            .onHover { hovering in
+                model.hoveredSidebarItemID = hovering ? "settings:back" : (model.hoveredSidebarItemID == "settings:back" ? nil : model.hoveredSidebarItemID)
+            }
 
             ScrollView(.vertical, showsIndicators: false) {
                 VStack(spacing: 3) {
                     ForEach(SettingsSection.allCases) { section in
                         let active = (model.settingsSection == section)
+                        let itemHoverKey = "settings:\(section.rawValue)"
+                        let hovered = (model.hoveredSidebarItemID == itemHoverKey)
                         Button {
                             model.settingsSection = section
                         } label: {
@@ -44,11 +56,14 @@ extension HostWindow {
                             .padding(.vertical, 8.5)
                             .background(
                                 RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                    .fill(active ? StudioPalette.subtleSurface : Color.clear)
+                                    .fill(active ? StudioPalette.subtleSurface : (hovered ? StudioPalette.rowHover : Color.clear))
                             )
                             .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                         }
                         .buttonStyle(.plain)
+                        .onHover { hovering in
+                            model.hoveredSidebarItemID = hovering ? itemHoverKey : (model.hoveredSidebarItemID == itemHoverKey ? nil : model.hoveredSidebarItemID)
+                        }
                     }
                 }
                 .padding(.horizontal, 10)
@@ -64,7 +79,8 @@ extension HostWindow {
         ScrollView(.vertical, showsIndicators: false) {
             VStack(alignment: .leading, spacing: 16) {
                 Text(model.settingsSection.rawValue)
-                    .font(.system(size: 17, weight: .semibold))
+                    .font(.system(size: 18, weight: .semibold))
+                    .tracking(-0.3)
                     .foregroundStyle(StudioPalette.ink)
 
                 switch model.settingsSection {
@@ -215,7 +231,7 @@ extension HostWindow {
                         .foregroundStyle(StudioPalette.inkMuted)
                 }
 
-                HStack(spacing: 8) {
+                StudioSegmentBar {
                     ForEach(DisplayPosition.allCases, id: \.self) { pos in
                         StudioSegmentOption(
                             title: pos.shortLabel,
@@ -226,8 +242,8 @@ extension HostWindow {
                     }
                 }
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 11)
+            .padding(.horizontal, 18)
+            .padding(.vertical, 12.5)
 
             Rectangle().fill(StudioPalette.softHairline).frame(height: 1.0)
 
@@ -408,15 +424,11 @@ extension HostWindow {
                     .buttonStyle(StudioSecondaryButtonStyle())
                     .fixedSize()
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 9)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
                 .background(
                     RoundedRectangle(cornerRadius: StudioPalette.cornerRadius, style: .continuous)
                         .fill(StudioPalette.warningWash)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: StudioPalette.cornerRadius, style: .continuous)
-                        .stroke(StudioPalette.warningBorder, lineWidth: 1.0)
                 )
             }
 
@@ -490,10 +502,6 @@ extension HostWindow {
                 .background(
                     RoundedRectangle(cornerRadius: StudioPalette.cornerRadius, style: .continuous)
                         .fill(StudioPalette.subtleSurface)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: StudioPalette.cornerRadius, style: .continuous)
-                        .stroke(StudioPalette.softHairline, lineWidth: 1.0)
                 )
             }
         }

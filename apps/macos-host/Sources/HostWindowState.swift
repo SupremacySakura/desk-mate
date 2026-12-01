@@ -99,5 +99,6 @@ final class HostWindowModel: ObservableObject {
     @Published var openDeviceMenuKey: String? = nil
     @Published var hoveredDeviceMenuKey: String? = nil
     @Published var hoveredDropdownRowID: String? = nil
+    @Published var hoveredSidebarItemID: String? = nil
     let topologyInteraction = TopologyInteractionModel()
 }

@@ -7,6 +7,7 @@ extension HostWindow {
     var localHostDeviceRow: some View {
         let hostMuted = state.audioMuteHost && state.audioActive
         let isSelected = (model.topologyInteraction.selectedDevice == .localHost)
+        let isHovered = (model.hoveredSidebarItemID == "host")
         return HStack(alignment: .center, spacing: 10) {
             PlatformGlyph(platform: .macos, active: true, dimmed: false, size: 22)
 
@@ -22,7 +23,7 @@ extension HostWindow {
                         setVideo(!state.videoEnabled)
                     } label: {
                         StudioGlyph(name: "video", size: 15)
-                            .foregroundStyle(state.videoEnabled ? StudioPalette.positive : StudioPalette.inkMuted)
+                            .foregroundStyle(state.videoEnabled ? StudioPalette.inkSecondary : StudioPalette.inkMuted.opacity(0.55))
                             .frame(width: 24, height: 24)
                             .contentShape(Rectangle())
                     }
@@ -34,7 +35,7 @@ extension HostWindow {
                         setInput(!state.inputEnabled)
                     } label: {
                         StudioGlyph(name: "touch", size: 15)
-                            .foregroundStyle(state.inputEnabled ? StudioPalette.positive : StudioPalette.inkMuted)
+                            .foregroundStyle(state.inputEnabled ? StudioPalette.inkSecondary : StudioPalette.inkMuted.opacity(0.55))
                             .frame(width: 24, height: 24)
                             .contentShape(Rectangle())
                     }
@@ -48,8 +49,8 @@ extension HostWindow {
                         StudioGlyph(name: state.audioMuteHost ? "audio-off" : "audio", size: 15)
                             .foregroundStyle(
                                 hostMuted
-                                ? StudioPalette.inkMuted
-                                : (state.audioMuteHost ? StudioPalette.warning : StudioPalette.positive)
+                                ? StudioPalette.inkMuted.opacity(0.55)
+                                : (state.audioMuteHost ? StudioPalette.warning : StudioPalette.inkSecondary)
                             )
                             .frame(width: 24, height: 24)
                             .contentShape(Rectangle())
@@ -66,9 +67,16 @@ extension HostWindow {
         .padding(.vertical, 9)
         .background(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(isSelected ? StudioPalette.subtleSurface : Color.clear)
+                .fill(isSelected ? StudioPalette.subtleSurface : (isHovered ? StudioPalette.rowHover : Color.clear))
         )
         .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .onHover { hovering in
+            if hovering {
+                model.hoveredSidebarItemID = "host"
+            } else if model.hoveredSidebarItemID == "host" {
+                model.hoveredSidebarItemID = nil
+            }
+        }
         .onTapGesture {
             model.topologyInteraction.selectedDevice = .localHost
             if let hostDisplay = state.topologyDisplays.first(where: { !$0.isDeskMateVirtual && $0.isPrimary })
@@ -80,6 +88,8 @@ extension HostWindow {
 
     func onlineDeviceRow(_ session: ActiveDisplaySessionState) -> some View {
         let isSelected = (model.topologyInteraction.selectedDevice == .session(session.linkID))
+        let rowHoverKey = "online:\(session.linkID)"
+        let isHovered = (model.hoveredSidebarItemID == rowHoverKey)
         let audioEnabled = !session.deviceID.isEmpty && state.audioTargetDeviceIDs.contains(session.deviceID)
         let paired = state.pairedDevices.first { $0.id == session.deviceID }
         let isRenaming = !session.deviceID.isEmpty && (model.renamingDeviceID == session.deviceID)
@@ -107,7 +117,7 @@ extension HostWindow {
                             }
                         } label: {
                             StudioGlyph(name: audioEnabled ? "audio" : "audio-off", size: 15)
-                                .foregroundStyle(audioEnabled ? StudioPalette.accent : StudioPalette.inkMuted)
+                                .foregroundStyle(audioEnabled ? StudioPalette.accent : StudioPalette.inkMuted.opacity(0.65))
                                 .frame(width: 24, height: 24)
                                 .contentShape(Rectangle())
                         }
@@ -152,9 +162,16 @@ extension HostWindow {
             .padding(.vertical, 9)
             .background(
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(isSelected ? StudioPalette.subtleSurface : Color.clear)
+                    .fill(isSelected ? StudioPalette.subtleSurface : (isHovered ? StudioPalette.rowHover : Color.clear))
             )
             .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .onHover { hovering in
+                if hovering {
+                    model.hoveredSidebarItemID = rowHoverKey
+                } else if model.hoveredSidebarItemID == rowHoverKey {
+                    model.hoveredSidebarItemID = nil
+                }
+            }
             .onTapGesture {
                 model.topologyInteraction.selectedDevice = .session(session.linkID)
                 if let match = state.topologyDisplays.first(where: { $0.linkID == session.linkID }) {
@@ -191,6 +208,9 @@ extension HostWindow {
             }
             return "上次在线 \(PairedDeviceStore.relativeTimeText(from: device.lastConnectedAt))"
         }()
+
+        let hoverKey = "offline:\(device.id)"
+        let isHovered = (model.hoveredSidebarItemID == hoverKey)
 
         return VStack(spacing: 0) {
             HStack(alignment: .center, spacing: 10) {
@@ -248,8 +268,19 @@ extension HostWindow {
                     canReconnect: canReconnectThis
                 )
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 8)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8.5)
+            .background(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(isHovered ? StudioPalette.rowHover : Color.clear)
+            )
+            .onHover { hovering in
+                if hovering {
+                    model.hoveredSidebarItemID = hoverKey
+                } else if model.hoveredSidebarItemID == hoverKey {
+                    model.hoveredSidebarItemID = nil
+                }
+            }
 
             if isRenaming {
                 inlineRenameRow(deviceID: device.id)
@@ -541,7 +572,7 @@ private struct DeviceActionDropdownButton: View {
                 .foregroundStyle(StudioPalette.inkMuted)
                 .padding(.horizontal, 6)
 
-            HStack(spacing: 4) {
+            HStack(spacing: 2) {
                 if includeAuto {
                     positionPill(label: "自动", active: current == nil) {
                         onSelect(nil)
@@ -553,6 +584,11 @@ private struct DeviceActionDropdownButton: View {
                     }
                 }
             }
+            .padding(3)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(StudioPalette.subtleSurface)
+            )
             .padding(.horizontal, 4)
         }
         .padding(.vertical, 4)
@@ -562,16 +598,13 @@ private struct DeviceActionDropdownButton: View {
         Button(action: action) {
             Text(label)
                 .font(.system(size: 11, weight: active ? .semibold : .medium))
-                .foregroundStyle(active ? StudioPalette.accent : StudioPalette.inkSecondary)
+                .foregroundStyle(active ? StudioPalette.ink : StudioPalette.inkSecondary)
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 4.5)
                 .background(
                     RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .fill(active ? StudioPalette.accentSoft : StudioPalette.subtleSurface)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .stroke(active ? StudioPalette.accentBorder : Color.clear, lineWidth: 1.0)
+                        .fill(active ? StudioPalette.segmentThumb : Color.clear)
+                        .shadow(color: active ? Color.black.opacity(0.05) : Color.clear, radius: 1.5, x: 0, y: 1)
                 )
                 .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
         }

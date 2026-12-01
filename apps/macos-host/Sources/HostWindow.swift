@@ -97,17 +97,17 @@ struct HostWindow: View {
 
     var body: some View {
         ZStack {
-            StudioPalette.cardSurface
+            StudioPalette.shellSurface
                 .ignoresSafeArea()
 
             HStack(spacing: 0) {
                 leftSidebar
                     .frame(width: 288)
-                    .background(StudioPalette.cardSurface)
+                    .background(StudioPalette.shellSurface)
 
                 rightMainPane
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .background(StudioPalette.cardSurface)
+                    .background(StudioPalette.shellSurface)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
@@ -147,17 +147,27 @@ struct HostWindow: View {
 
     private var sidebarFooter: some View {
         let inSettings = (model.rootMode == .settings)
+        let hoverRefresh = (model.hoveredSidebarItemID == "footer:refresh")
+        let hoverSettings = (model.hoveredSidebarItemID == "footer:settings")
+        let hoverPower = (model.hoveredSidebarItemID == "footer:power")
         return HStack(spacing: 6) {
             Button {
                 refreshDevices()
                 refreshDisplays()
             } label: {
                 StudioGlyph(name: "refresh", size: 16)
-                    .foregroundStyle(StudioPalette.inkSecondary)
+                    .foregroundStyle(hoverRefresh ? StudioPalette.ink : StudioPalette.inkSecondary)
                     .frame(width: 28, height: 28)
+                    .background(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(hoverRefresh ? StudioPalette.rowHover : Color.clear)
+                    )
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .onHover { hovering in
+                model.hoveredSidebarItemID = hovering ? "footer:refresh" : (model.hoveredSidebarItemID == "footer:refresh" ? nil : model.hoveredSidebarItemID)
+            }
             .help("刷新设备与显示器拓扑")
             .accessibilityLabel("刷新设备与显示器拓扑")
 
@@ -165,19 +175,18 @@ struct HostWindow: View {
                 model.rootMode = inSettings ? .home : .settings
             } label: {
                 StudioGlyph(name: "settings", size: 17)
-                    .foregroundStyle(inSettings ? StudioPalette.accent : StudioPalette.inkSecondary)
+                    .foregroundStyle(inSettings ? StudioPalette.accent : (hoverSettings ? StudioPalette.ink : StudioPalette.inkSecondary))
                     .frame(width: 28, height: 28)
                     .background(
                         RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .fill(inSettings ? StudioPalette.accentSoft : Color.clear)
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .stroke(inSettings ? StudioPalette.accentBorder : Color.clear, lineWidth: 1.0)
+                            .fill(inSettings ? StudioPalette.accentSoft : (hoverSettings ? StudioPalette.rowHover : Color.clear))
                     )
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .onHover { hovering in
+                model.hoveredSidebarItemID = hovering ? "footer:settings" : (model.hoveredSidebarItemID == "footer:settings" ? nil : model.hoveredSidebarItemID)
+            }
             .help(inSettings ? "返回首页" : "打开设置")
             .accessibilityLabel(inSettings ? "返回首页" : "打开设置")
 
@@ -185,15 +194,18 @@ struct HostWindow: View {
                 setServiceRunning(!state.serviceRunning)
             } label: {
                 StudioGlyph(name: "power", size: 17)
-                    .foregroundStyle(state.serviceRunning ? StudioPalette.positive : StudioPalette.inkMuted)
+                    .foregroundStyle(state.serviceRunning ? StudioPalette.positive : (hoverPower ? StudioPalette.inkSecondary : StudioPalette.inkMuted))
                     .frame(width: 28, height: 28)
                     .background(
                         RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .fill(state.serviceRunning ? StudioPalette.positiveWash : Color.clear)
+                            .fill(state.serviceRunning ? StudioPalette.positiveWash : (hoverPower ? StudioPalette.rowHover : Color.clear))
                     )
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .onHover { hovering in
+                model.hoveredSidebarItemID = hovering ? "footer:power" : (model.hoveredSidebarItemID == "footer:power" ? nil : model.hoveredSidebarItemID)
+            }
             .help(state.serviceRunning ? "停止串流服务" : "启动串流服务")
             .accessibilityLabel(state.serviceRunning ? "停止串流服务" : "启动串流服务")
 
@@ -207,7 +219,7 @@ struct HostWindow: View {
         }
         .padding(.horizontal, 12)
         .frame(height: 44)
-        .background(StudioPalette.cardSurface)
+        .background(StudioPalette.shellSurface)
     }
 
     func controlToggleRow(title: String, subtitle: String, isOn: Bool, action: @escaping () -> Void) -> some View {
@@ -226,7 +238,7 @@ struct HostWindow: View {
 
             StudioHairlineToggle(isOn: isOn, action: action)
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 11)
+        .padding(.horizontal, 18)
+        .padding(.vertical, 12.5)
     }
 }

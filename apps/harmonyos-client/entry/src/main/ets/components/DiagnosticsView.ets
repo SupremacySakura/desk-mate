@@ -44,7 +44,7 @@ export struct DiagnosticsView {
     .width('100%')
     .backgroundColor($r('app.color.dm_surface'))
     .border({ width: 0.8, color: $r('app.color.dm_hairline') })
-    .borderRadius(16)
+    .borderRadius(18)
     .clip(true)
   }
 
@@ -57,8 +57,8 @@ export struct DiagnosticsView {
       .fontWeight(FontWeight.Medium)
       .fontColor($r('app.color.dm_accent'))
       .backgroundColor($r('app.color.dm_accent_soft'))
-      .border({ width: 0.8, color: $r('app.color.dm_accent_border') })
-      .borderRadius(11)
+      .borderRadius(12)
+      .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
       .onClick(() => this.onReconnectUsb())
   }
 
@@ -68,6 +68,7 @@ export struct DiagnosticsView {
         Text('连接与解码诊断')
           .fontSize(19)
           .fontWeight(FontWeight.Medium)
+          .letterSpacing(-0.3)
           .fontColor($r('app.color.dm_ink'))
           .width('100%')
 
@@ -101,6 +102,7 @@ export struct DiagnosticsView {
           Text('连接与解码诊断')
             .fontSize(20)
             .fontWeight(FontWeight.Medium)
+            .letterSpacing(-0.3)
             .fontColor($r('app.color.dm_ink'))
             .width('100%')
 
@@ -120,22 +122,22 @@ export struct DiagnosticsView {
               }
               .alignItems(VerticalAlign.Center)
             }
-              .height(36)
-              .padding({ left: 14, right: 14 })
-              .backgroundColor($r('app.color.dm_surface'))
-              .border({ width: 0.8, color: $r('app.color.dm_hairline') })
-              .borderRadius(11)
+              .height(38)
+              .padding({ left: 16, right: 16 })
+              .backgroundColor($r('app.color.dm_subtle'))
+              .borderRadius(12)
+              .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
               .accessibilityText('返回系统设置')
               .onClick(() => this.onBackSettings())
 
             Button('返回主页', { type: ButtonType.Normal })
-              .height(36)
-              .padding({ left: 14, right: 14 })
+              .height(38)
+              .padding({ left: 16, right: 16 })
               .fontSize(12)
               .fontColor($r('app.color.dm_accent'))
               .backgroundColor($r('app.color.dm_accent_soft'))
-              .border({ width: 0.8, color: $r('app.color.dm_accent_border') })
-              .borderRadius(11)
+              .borderRadius(12)
+              .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
               .onClick(() => this.onBackHome())
           }
         }

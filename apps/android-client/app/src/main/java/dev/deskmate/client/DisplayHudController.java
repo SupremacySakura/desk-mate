@@ -6,6 +6,7 @@ import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.animation.DecelerateInterpolator;
 import android.widget.ImageButton;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
@@ -76,6 +77,7 @@ final class DisplayHudController {
         final LinearLayout.LayoutParams retLp = new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, dp(isPhone ? 34f : 38f));
         retLp.rightMargin = dp(8f);
+        UiModels.attachPressScale(hudReturnBtn);
         hudReturnBtn.setOnClickListener(v -> onReturnHome.run());
         container.addView(hudReturnBtn, retLp);
 
@@ -87,6 +89,7 @@ final class DisplayHudController {
         UiIcons.tint(hudToggleBtn, StudioDrawables.COLOR_HUD_INK);
         hudToggleBtn.setBackground(StudioDrawables.pill(
             context, StudioDrawables.COLOR_HUD_BG, StudioDrawables.COLOR_HUD_BORDER, 0.8f));
+        UiModels.attachPressScale(hudToggleBtn);
         hudToggleBtn.setOnClickListener(v -> onToggleControls.run());
         container.addView(hudToggleBtn, new LinearLayout.LayoutParams(
             dp(isPhone ? 34f : 38f), dp(isPhone ? 34f : 38f)));
@@ -100,7 +103,7 @@ final class DisplayHudController {
         hudMetricsPill.setClickable(false);
         hudMetricsPill.setFocusable(false);
         hudMetricsPill.setBackground(StudioDrawables.card(
-            context, StudioDrawables.COLOR_HUD_BG, StudioDrawables.COLOR_HUD_BORDER, 14f, 0.8f));
+            context, StudioDrawables.COLOR_HUD_BG, StudioDrawables.COLOR_HUD_BORDER, 16f, 0.8f));
         hudMetricsPill.setPadding(
             dp(isPhone ? 10f : 14f), dp(isPhone ? 6f : 7f),
             dp(isPhone ? 10f : 14f), dp(isPhone ? 6f : 7f));
@@ -115,7 +118,7 @@ final class DisplayHudController {
         pillDotLp.rightMargin = dp(isPhone ? 6f : 8f);
         row1.addView(pillDot, pillDotLp);
 
-        hudFpsValue = makeHudText("Rx 0 / Rd 0", StudioDrawables.COLOR_HUD_ACCENT, isPhone ? 11f : 12.5f, true);
+        hudFpsValue = makeHudText("Rx 0 / Rd 0", StudioDrawables.COLOR_HUD_INK, isPhone ? 11f : 12.5f, true);
         final TextView fpsUnit = makeHudText("FPS", StudioDrawables.COLOR_HUD_MUTED, isPhone ? 9.5f : 10.5f, false);
         row1.addView(hudFpsValue, UiModels.rightMarginLp(context, 3f));
         row1.addView(fpsUnit);
@@ -146,22 +149,22 @@ final class DisplayHudController {
         row2.setOrientation(LinearLayout.HORIZONTAL);
         row2.setGravity(Gravity.CENTER_VERTICAL);
 
-        hudDropValue = makeHudText("丢帧 0.00%", StudioDrawables.COLOR_HUD_MUTED, isPhone ? 10f : 11f, false);
+        hudDropValue = makeHudText("丢帧 0.00%", StudioDrawables.COLOR_HUD_SECONDARY, isPhone ? 10f : 11f, false);
         row2.addView(hudDropValue);
 
         row2.addView(makeHudDivider());
 
-        hudRttValue = makeHudText("链路 --", 0xFF34D399, isPhone ? 10f : 11f, false);
+        hudRttValue = makeHudText("链路 --", StudioDrawables.COLOR_HUD_SECONDARY, isPhone ? 10f : 11f, false);
         row2.addView(hudRttValue);
 
         row2.addView(makeHudDivider());
 
-        hudDecodeValue = makeHudText("解码 --", 0xFFC084FC, isPhone ? 10f : 11f, false);
+        hudDecodeValue = makeHudText("解码 --", StudioDrawables.COLOR_HUD_SECONDARY, isPhone ? 10f : 11f, false);
         row2.addView(hudDecodeValue);
 
         hudBatteryDivider = makeHudDivider();
         row2.addView(hudBatteryDivider);
-        hudBatteryValue = makeHudText("", 0xFF86EFAC, isPhone ? 10f : 11f, false);
+        hudBatteryValue = makeHudText("", StudioDrawables.COLOR_HUD_SECONDARY, isPhone ? 10f : 11f, false);
         row2.addView(hudBatteryValue);
 
         hudMetricsPill.addView(row2, new LinearLayout.LayoutParams(
@@ -209,12 +212,45 @@ final class DisplayHudController {
             return;
         }
         if (!hudStateInitialized || controlsExpanded != lastHudExpanded) {
-            hudReturnBtn.setVisibility(controlsExpanded ? View.VISIBLE : View.GONE);
-            hudToggleBtn.setImageResource(controlsExpanded
-                ? R.drawable.ic_quiet_chevron_up
-                : R.drawable.ic_quiet_chevron_down);
+            final boolean animate = hudStateInitialized && UiModels.areAnimationsEnabled(context);
+            final float targetRotation = controlsExpanded ? 180f : 0f;
             hudToggleBtn.setContentDescription(controlsExpanded ? "收起控制栏" : "展开控制栏");
-            UiIcons.tint(hudToggleBtn, StudioDrawables.COLOR_HUD_INK);
+            if (animate) {
+                hudToggleBtn.animate().rotation(targetRotation)
+                    .setDuration(180L)
+                    .setInterpolator(new DecelerateInterpolator())
+                    .start();
+                if (controlsExpanded) {
+                    hudReturnBtn.setVisibility(View.VISIBLE);
+                    hudReturnBtn.setAlpha(0f);
+                    hudReturnBtn.setScaleX(0.94f);
+                    hudReturnBtn.setScaleY(0.94f);
+                    hudReturnBtn.animate().alpha(1f).scaleX(1f).scaleY(1f)
+                        .setDuration(180L)
+                        .setInterpolator(new DecelerateInterpolator())
+                        .withEndAction(null)
+                        .start();
+                } else {
+                    hudReturnBtn.animate().alpha(0f).scaleX(0.94f).scaleY(0.94f)
+                        .setDuration(140L)
+                        .setInterpolator(new DecelerateInterpolator())
+                        .withEndAction(() -> {
+                            if (!lastHudExpanded) {
+                                hudReturnBtn.setVisibility(View.GONE);
+                                hudReturnBtn.setAlpha(1f);
+                                hudReturnBtn.setScaleX(1f);
+                                hudReturnBtn.setScaleY(1f);
+                            }
+                        })
+                        .start();
+                }
+            } else {
+                hudToggleBtn.setRotation(targetRotation);
+                hudReturnBtn.setAlpha(1f);
+                hudReturnBtn.setScaleX(1f);
+                hudReturnBtn.setScaleY(1f);
+                hudReturnBtn.setVisibility(controlsExpanded ? View.VISIBLE : View.GONE);
+            }
         }
         if (!hudStateInitialized || showFps != lastHudShowFps) {
             hudMetricsPill.setVisibility(showFps ? View.VISIBLE : View.GONE);
@@ -244,7 +280,7 @@ final class DisplayHudController {
                 hudDropValue.setText(dropText);
                 hudDropValue.setTextColor(dropPositive
                     ? StudioDrawables.COLOR_HUD_DROP
-                    : StudioDrawables.COLOR_HUD_MUTED);
+                    : StudioDrawables.COLOR_HUD_SECONDARY);
             }
             if (!hudStateInitialized || !lastHudShowFps || !rttText.equals(lastHudRttText)) {
                 hudRttValue.setText(rttText);
@@ -284,6 +320,7 @@ final class DisplayHudController {
         tv.setTextColor(color);
         tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp);
         tv.setTypeface(bold ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+        tv.setFontFeatureSettings("tnum");
         tv.setMaxLines(1);
         return tv;
     }

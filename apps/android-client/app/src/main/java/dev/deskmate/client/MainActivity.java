@@ -367,11 +367,12 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         headerContainer = new LinearLayout(this);
         headerContainer.setOrientation(LinearLayout.HORIZONTAL);
         headerContainer.setGravity(Gravity.CENTER_VERTICAL);
-        headerContainer.setBackgroundColor(palette.surface);
+        headerContainer.setBackgroundColor(palette.canvas);
         shellContainer.addView(headerContainer, new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         headerDivider = UiModels.makeHairlineDivider(this, palette.hairline, 0.8f);
+        headerDivider.setVisibility(View.GONE);
         shellContainer.addView(headerDivider);
 
         bodyHost = new FrameLayout(this);
@@ -1004,7 +1005,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
 
     private void buildHeader() {
         headerContainer.removeAllViews();
-        headerContainer.setBackgroundColor(palette.surface);
+        headerContainer.setBackgroundColor(palette.canvas);
 
         if (compactLayout) {
             if (page != UiModels.Page.HOME) {
@@ -1033,7 +1034,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         pillGroup.setGravity(Gravity.CENTER_VERTICAL);
         pillGroup.setPadding(dp(3f), dp(3f), dp(3f), dp(3f));
         pillGroup.setBackground(StudioDrawables.pill(
-            this, palette.subtle, palette.softHairline, 0.8f));
+            this, palette.subtle, Color.TRANSPARENT, 0f));
         pillGroup.addView(makeHeaderTab(UiModels.Page.HOME, "连接"));
         pillGroup.addView(makeHeaderTab(UiModels.Page.SETTINGS, "设置"));
         pillGroup.addView(makeHeaderTab(UiModels.Page.DIAGNOSTICS, "诊断"));
@@ -1073,7 +1074,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         btn.setGravity(Gravity.CENTER_VERTICAL);
         btn.setPadding(padHPx, 0, padHPx, 0);
         btn.setBackground(StudioDrawables.pill(
-            this, palette.subtle, palette.hairline, 0.8f));
+            this, palette.subtle, Color.TRANSPARENT, 0f));
         btn.setLayoutParams(new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, heightPx));
 
@@ -1082,9 +1083,10 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         label.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
         label.setTextColor(palette.ink);
         label.setGravity(Gravity.CENTER_VERTICAL);
-        UiIcons.setLeadingCompoundIcon(label, R.drawable.ic_quiet_back, palette.accent, 18f, 5f);
+        UiIcons.setLeadingCompoundIcon(label, R.drawable.ic_quiet_back, palette.inkSecondary, 18f, 5f);
         btn.addView(label);
 
+        UiModels.attachPressScale(btn);
         btn.setOnClickListener(v -> onBackPressed());
         return btn;
     }
@@ -1099,8 +1101,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         tv.setGravity(Gravity.CENTER);
         tv.setPadding(dp(14f), dp(6f), dp(14f), dp(6f));
         if (active) {
-            tv.setBackground(StudioDrawables.pill(this, palette.surface, Color.TRANSPARENT, 0f));
+            tv.setBackground(StudioDrawables.pill(this, palette.segThumb, Color.TRANSPARENT, 0f));
         }
+        UiModels.attachPressScale(tv);
         tv.setOnClickListener(v -> navigate(target));
         return tv;
     }
@@ -1117,18 +1120,23 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
 
             @Override
             public void onToggleMobileCategory(String categoryName) {
+                UiModels.beginGentleTransition(contentContainer);
                 mobileExpandedCategory = categoryName.equals(mobileExpandedCategory) ? "" : categoryName;
                 renderAll();
             }
 
             @Override
             public void onToggleResolutionExpanded() {
+                UiModels.beginGentleTransition(
+                    compactLayout ? contentContainer : settingsSplitContainer);
                 resolutionExpanded = !resolutionExpanded;
                 renderAll();
             }
 
             @Override
             public void onToggleRefreshExpanded() {
+                UiModels.beginGentleTransition(
+                    compactLayout ? contentContainer : settingsSplitContainer);
                 refreshExpanded = !refreshExpanded;
                 renderAll();
             }
@@ -1267,9 +1275,17 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         bottomContainer.setBackgroundColor(palette.surface);
 
         if (compactLayout) {
-            bottomContainer.addView(makeBottomTab(UiModels.Page.HOME, "连接"));
-            bottomContainer.addView(makeBottomTab(UiModels.Page.SETTINGS, "设置"));
-            bottomContainer.addView(makeBottomTab(UiModels.Page.DIAGNOSTICS, "诊断"));
+            final LinearLayout track = new LinearLayout(this);
+            track.setOrientation(LinearLayout.HORIZONTAL);
+            track.setGravity(Gravity.CENTER_VERTICAL);
+            track.setPadding(dp(3f), dp(3f), dp(3f), dp(3f));
+            track.setBackground(StudioDrawables.pill(
+                this, palette.subtle, Color.TRANSPARENT, 0f));
+            track.addView(makeBottomTab(UiModels.Page.HOME, "连接"));
+            track.addView(makeBottomTab(UiModels.Page.SETTINGS, "设置"));
+            track.addView(makeBottomTab(UiModels.Page.DIAGNOSTICS, "诊断"));
+            bottomContainer.addView(track, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
             return;
         }
 
@@ -1304,12 +1320,13 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
         tv.setGravity(Gravity.CENTER);
         tv.setTypeface(active ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
-        tv.setTextColor(active ? palette.accent : palette.inkSecondary);
-        tv.setPadding(dp(8f), dp(8f), dp(8f), dp(8f));
+        tv.setTextColor(active ? palette.ink : palette.inkSecondary);
+        tv.setPadding(dp(8f), dp(7f), dp(8f), dp(7f));
         if (active) {
             tv.setBackground(StudioDrawables.pill(
-                this, palette.accentSoft, Color.TRANSPARENT, 0f));
+                this, palette.segThumb, Color.TRANSPARENT, 0f));
         }
+        UiModels.attachPressScale(tv);
         tv.setOnClickListener(v -> navigate(target));
         tv.setLayoutParams(new LinearLayout.LayoutParams(
             0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
@@ -1329,40 +1346,32 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 lastBadgeStateKey = badgeKey;
                 final int fg;
                 final int bg;
-                final int br;
                 if (frameReady) {
                     fg = palette.accent;
                     bg = palette.accentSoft;
-                    br = palette.accentBorder;
                 } else if (isDisconnected()) {
                     if (isPeerDisconnected()) {
                         fg = palette.inkSecondary;
                         bg = palette.subtle;
-                        br = palette.hairline;
                     } else {
                         fg = palette.warning;
                         bg = palette.warningSoft;
-                        br = palette.warningBorder;
                     }
                 } else if (link.state == AccessoryLink.State.CONNECTED) {
                     fg = palette.positive;
                     bg = palette.positiveSoft;
-                    br = palette.positiveBorder;
                 } else if (link.state == AccessoryLink.State.AUTHORIZING) {
                     fg = palette.warning;
                     bg = palette.warningSoft;
-                    br = palette.warningBorder;
                 } else if (link.state == AccessoryLink.State.ERROR) {
                     fg = palette.danger;
                     bg = palette.dangerSoft;
-                    br = palette.dangerBorder;
                 } else {
                     fg = palette.inkSecondary;
                     bg = palette.subtle;
-                    br = palette.hairline;
                 }
                 topStatusTextView.setTextColor(fg);
-                topStatusBadgeView.setBackground(StudioDrawables.pill(this, bg, br, 0.8f));
+                topStatusBadgeView.setBackground(StudioDrawables.pill(this, bg, Color.TRANSPARENT, 0f));
             }
         }
 

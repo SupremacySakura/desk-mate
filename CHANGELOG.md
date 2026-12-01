@@ -24,6 +24,12 @@
 - **修复 Windows 端已投屏设备仍误报「需要安装 WinUSB 驱动」并重复显示为「离线 · USB 已接入」**：在 `discovery_loop()` 中跳过已由活跃/待机通道接管的 `owned_bus_addrs` 扫描项并为 AOA 模式设备缓存 `serial`/`port_path`，避免因跳过 `libusb_open` 退化生成冗余的 `usb:port:...` 离线项；同时在建链入队与存在活跃会话时立即清除并屏蔽 `driver_missing` 提示。
 
 ### ⚡ 体验优化与工程重构
+- **四端界面与微动效细节打磨（Apple Design × Oink 风格融合，macOS / Windows / HarmonyOS / Android）**：
+  - 统一四端三层中性冷调浅/深色表面色阶、高对比主色（`#2E7BFF` / `#3D82FF`，浅深模式主按钮文字统一纯白）、同心圆角层级（`10 / 14 / 18 / 20`）与无描边胶囊/按钮/提示条；
+  - 统一四端「凹槽轨道 + 凸起滑块」分段选择器与微紧缩标题字距，弱化静态状态绿点等非必要视觉噪音；
+  - 桌面端首页空间拓扑舞台升级为全出血 `20pt` 画布（`22pt` 弱化点阵、居中标签、Oink 式 `2pt` 双环选中光晕，移除底部分割栏并改为左下角悬浮状态胶囊）；
+  - 设备端有线链路示意图同步双环推流高亮，全屏 HUD 升级为半透明暗色毛玻璃与等宽单色遥测（仅丢帧 `> 0%` 红字告警）；
+  - 补充开关弹簧、按钮 `0.97` 轻触缩放、折叠面板缓出过渡与旋转箭头动效，并在四端全面遵循系统「减弱动态效果 / 禁用动画」无障碍设置。
 - **四端统一 Quiet Glyph 图标（macOS / Windows / HarmonyOS / Android）**：新增项目自绘的单色描边图标集与可复现生成器，以 `shared/icons/svg/` 为唯一几何源统一设置分类、页面导航、设备操作与 HUD 图标；macOS 打包 SVG template image，Windows 生成 Direct2D 路径表，HarmonyOS 生成 `Shape + Path` 数据，Android 生成 framework 兼容的 VectorDrawable。应用图标、菜单栏/托盘状态图、系统品牌 glyph 与原生菜单勾选继续保留各平台实现。
 - **移动端设置页分类重排（HarmonyOS & Android）**：重构设备端设置页为分区布局——平板横屏与竖屏统一采用左侧分类导航 + 右侧分组卡片，手机端采用纵向手风琴折叠分组（默认展开「视频」分类），完整保留既有分辨率、帧率、安全区、触控与性能浮窗等设置项及本地持久化逻辑。
 - **四端 UI 文件模块化拆分（HarmonyOS / Android / macOS / Windows）**：在不改动界面布局与功能行为的前提下，将单文件过长的 UI 页面按页面与组件拆分为独立文件：HarmonyOS `Index.ets`（3,308 → 1,408 行，拆分出 `UiModels.ets` 与 `components/*`）、Android `MainActivity.java`（3,418 → 1,760 行，拆分出 `UiModels` / `*Section` / `DisplayHudController` / `SettingsCategoryIconView`）、macOS `HostWindow.swift`（1,934 → 136 行，拆分出 `HostWindowState` 与各页扩展文件）及 Windows `studio_ui.cpp`（4,660 → 1,067 行，拆分出 `studio_ui_internal.hpp` 与 `studio_ui_{primitives,overview,devices,settings,popover}.cpp` 并同步更新 `CMakeLists.txt`）。
