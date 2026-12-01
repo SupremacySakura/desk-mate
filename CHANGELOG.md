@@ -9,6 +9,12 @@
 
 ## [Unreleased]
 
+---
+
+## [v1.12.0] - 2026-12-01
+
+相对 `v1.11.0` 的主要差异：
+
 ### 🌐 四端品牌统一与合规修复（HarmonyOS / Android / macOS / Windows）
 - **四端可见应用名称统一调整为「桌伴副屏」**：
   - 鸿蒙端同步更新 `AppScope/resources/base/element/string.json`、`entry/src/main/resources/base/element/string.json`、`AppScope/app.json5`（`vendor` 改为 `SupremacySakura`）、应用内标题/引导文案与上架指南文档；
@@ -19,6 +25,8 @@
 - **移除鸿蒙端自建首次启动隐私弹窗**：已接入华为应用市场平台隐私托管服务，移除首次进入时的自建 `PrivacyConsentGate` 弹窗及拦截逻辑，消除首次启动弹出双层隐私弹窗的问题；设置页「关于与隐私」完整本地隐私声明入口继续保留。
 - **修复 Windows 端版本信息中文乱码**：`build-portable.ps1` 调用 `llvm-windres` 时补充 `--codepage=65001`，解决 `#pragma code_page(65001)` 被忽略、UTF-8 字节被按单字节写入 UTF-16 字符串，导致 exe 属性中「桌伴副屏 Windows 主控端」显示为乱码的问题。
 - **Windows 远程构建链路适配中文产物名**：构建机校验脚本改为按目录内 `.exe` 自动定位，不再硬编码 `DeskMateHost.exe`；`docs/windows-remote-build.md` 与 README / 各端 README 中的产物路径同步为 `桌伴副屏.exe`、`桌伴副屏.app`。
+
+安装与驱动说明请见 [README.md](./README.md)。
 
 ---
 
