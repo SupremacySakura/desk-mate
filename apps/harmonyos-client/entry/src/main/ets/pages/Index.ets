@@ -13,18 +13,25 @@ import {
   SafeAreaInsets
 } from '../deskmate/DeviceLayout';
 import {
-  APP_DISPLAY_NAME,
-  CONTACT_EMAIL,
-  DEVELOPER_NAME,
   FALLBACK_BUNDLE_NAME,
   FALLBACK_VERSION_CODE,
-  FALLBACK_VERSION_NAME,
-  PRIVACY_CONSENT_HIGHLIGHTS,
-  PRIVACY_ONE_LINE_COMMITMENT,
-  PRIVACY_POLICY_SECTIONS,
-  PRIVACY_UPDATED_DATE,
-  PrivacySection
+  FALLBACK_VERSION_NAME
 } from '../deskmate/PrivacyContent';
+import {
+  codecDisplayName,
+  DiagnosticRow,
+  EngineSnapshot,
+  normalizeResolutionKey,
+  Page,
+  refreshDisplayName,
+  resolutionDisplayName,
+  resolveTargetResolutionDims
+} from '../deskmate/UiModels';
+import { AboutContentView, PrivacyConsentGate } from '../components/AboutView';
+import { DiagnosticsView } from '../components/DiagnosticsView';
+import { DisplayHudOverlay } from '../components/DisplayHudOverlay';
+import { HomeView } from '../components/HomeView';
+import { SettingsView } from '../components/SettingsView';
 import native from 'libdeskmate_device.so';
 import { bundleManager } from '@kit.AbilityKit';
 import { batteryInfo } from '@kit.BasicServicesKit';
@@ -38,388 +45,6 @@ PersistentStorage.persistProp('deskMateCustomWidth', 1920);
 PersistentStorage.persistProp('deskMateCustomHeight', 1080);
 PersistentStorage.persistProp('deskMateSafeAreaMode', 'auto');
 PersistentStorage.persistProp('deskMatePrivacyAccepted', false);
-
-interface EngineSnapshot {
-  session: string;
-  failure: string;
-  profile: string;
-  codec: string;
-  resolution: string;
-  preferredCodec: string;
-  preferredRefreshHz?: number;
-  preferredRefreshLabel?: string;
-  preferredResolution?: string;
-  displayResolution?: string;
-  displayRefreshHz?: number;
-  rxBytes: number;
-  lifecycle: string;
-  surface: string;
-  framesReceived: number;
-  framesDropped: number;
-  decoderRendered: number;
-  decoderSubmitted: number;
-  decoderDropped: number;
-  decoderErrors?: number;
-  decoderPushMaxGapMs?: number;
-  decoderOutMinGapMs?: number;
-  decoderOutAvgGapMs?: number;
-  decoderOutMaxGapMs?: number;
-  decoderFrames5s?: number;
-  decodeAvgMs?: number;
-  linkRttMs?: number;
-  decoderOpens: number;
-  inputSent: number;
-  inputRejected: number;
-  error: string;
-}
-
-interface CodecOption {
-  value: string;
-  title: string;
-  subtitle: string;
-}
-
-interface RefreshOption {
-  value: number;
-  title: string;
-  subtitle: string;
-}
-
-interface ResolutionOption {
-  value: string;
-  width: number;
-  height: number;
-  title: string;
-  subtitle: string;
-}
-
-const RESOLUTION_OPTIONS: Array<ResolutionOption> = [
-  { value: 'auto', width: 0, height: 0, title: '自适应', subtitle: '跟随屏幕' },
-  { value: '1280x720', width: 1280, height: 720, title: '1280×720', subtitle: '720p · 16:9' },
-  { value: '1920x1080', width: 1920, height: 1080, title: '1920×1080', subtitle: '1080p · 16:9' },
-  { value: '1920x1200', width: 1920, height: 1200, title: '1920×1200', subtitle: '1200p · 16:10' },
-  { value: '2560x1440', width: 2560, height: 1440, title: '2560×1440', subtitle: '2K · 16:9' },
-  { value: '2560x1600', width: 2560, height: 1600, title: '2560×1600', subtitle: '2.5K · 16:10' },
-  { value: '2160x1440', width: 2160, height: 1440, title: '2160×1440', subtitle: '3:2 高清' },
-  { value: 'custom', width: 0, height: 0, title: '自定义', subtitle: '手动输入' }
-];
-
-const REFRESH_OPTIONS: Array<RefreshOption> = [
-  { value: 0, title: '自动', subtitle: '跟随屏幕' },
-  { value: 60, title: '60 Hz', subtitle: '标准' },
-  { value: 5994, title: '59.94 Hz', subtitle: 'NTSC' },
-  { value: 90, title: '90 Hz', subtitle: '流畅' },
-  { value: 120, title: '120 Hz', subtitle: '高刷' },
-  { value: 11988, title: '119.88 Hz', subtitle: '高刷 NTSC' },
-  { value: 144, title: '144 Hz', subtitle: '极速' }
-];
-
-const CODEC_OPTIONS: Array<CodecOption> = [
-  { value: 'auto', title: '自动', subtitle: '优先 HEVC' },
-  { value: 'hevc', title: 'HEVC', subtitle: 'H.265' },
-  { value: 'h264', title: 'H.264', subtitle: 'AVC' }
-];
-
-const SAFE_AREA_OPTIONS: Array<CodecOption> = [
-  { value: 'auto', title: '自动避让', subtitle: '避开挖孔与四角' },
-  { value: 'symmetric', title: '对称居中', subtitle: '左右对称留边' },
-  { value: 'fullscreen', title: '全屏铺满', subtitle: '无安全区内缩' }
-];
-
-interface DiagnosticRow {
-  label: string;
-  value: string;
-}
-
-type Page = 'home' | 'settings' | 'diagnostics' | 'about' | 'display';
-
-/**
- * Quiet Squircle wired dual-display schematic (Host + USB-C AOA + HarmonyOS tablet/phone).
- */
-@Component
-struct WiredLinkSchematic {
-  @Prop @Watch('redraw') linked: boolean = false;
-  @Prop @Watch('redraw') streaming: boolean = false;
-  @Prop @Watch('redraw') disconnected: boolean = false;
-  @Prop @Watch('redraw') peerDisconnected: boolean = false;
-  @Prop @Watch('redraw') fps: number = 0;
-  @Prop @Watch('redraw') codecText: string = '';
-  @Prop @Watch('redraw') resolutionText: string = '';
-  @Prop compact: boolean = false;
-  @Prop @Watch('redraw') isPhone: boolean = false;
-  @StorageProp('deskMateDarkMode') @Watch('redraw') darkMode: boolean = false;
-
-  private settings: RenderingContextSettings = new RenderingContextSettings(true);
-  private ctx: CanvasRenderingContext2D = new CanvasRenderingContext2D(this.settings);
-
-  private redraw(): void {
-    this.drawDiagram();
-  }
-
-  private drawRoundedRect(
-    x: number,
-    y: number,
-    w: number,
-    h: number,
-    r: number
-  ): void {
-    this.ctx.beginPath();
-    this.ctx.moveTo(x + r, y);
-    this.ctx.lineTo(x + w - r, y);
-    this.ctx.arcTo(x + w, y, x + w, y + r, r);
-    this.ctx.lineTo(x + w, y + h - r);
-    this.ctx.arcTo(x + w, y + h, x + w - r, y + h, r);
-    this.ctx.lineTo(x + r, y + h);
-    this.ctx.arcTo(x, y + h, x, y + h - r, r);
-    this.ctx.lineTo(x, y + r);
-    this.ctx.arcTo(x, y, x + r, y, r);
-    this.ctx.closePath();
-  }
-
-  private drawDiagram(): void {
-    const w: number = this.ctx.width;
-    const h: number = this.ctx.height;
-    if (w <= 10 || h <= 10) {
-      return;
-    }
-
-    this.ctx.clearRect(0, 0, w, h);
-
-    const accentColor: string = this.darkMode ? '#4F8BFF' : '#2563EB';
-    const accentSoft: string = this.darkMode ? '#18253D' : '#EFF6FF';
-    const positiveColor: string = this.darkMode ? '#34D399' : '#15803D';
-    const warningColor: string = this.darkMode ? '#FBBF24' : '#B45309';
-    const warningSoft: string = this.darkMode ? '#2C2412' : '#FFFBEB';
-    const inkColor: string = this.darkMode ? '#F4F4F5' : '#18181B';
-    const inkSecondary: string = this.darkMode ? '#A1A1AA' : '#5A5A60';
-    const inkMuted: string = this.darkMode ? '#71717A' : '#8B8B92';
-    const surfaceColor: string = this.darkMode ? '#181A1E' : '#FFFFFF';
-    const subtleColor: string = this.darkMode ? '#212429' : '#ECECE8';
-    const hairlineColor: string = this.darkMode ? '#2A2D33' : '#E2E1DC';
-    const activeColor: string = this.streaming
-      ? accentColor
-      : (this.disconnected
-        ? (this.peerDisconnected ? inkMuted : warningColor)
-        : (this.linked ? positiveColor : inkMuted));
-
-    // Subtle dot grid inside schematic canvas
-    const step: number = 16;
-    this.ctx.fillStyle = hairlineColor;
-    for (let gx: number = 14; gx < w - 10; gx += step) {
-      for (let gy: number = 14; gy < h - 10; gy += step) {
-        this.ctx.beginPath();
-        this.ctx.arc(gx, gy, 0.9, 0, Math.PI * 2);
-        this.ctx.fill();
-      }
-    }
-
-    const cy: number = h * 0.5;
-    const macW: number = Math.min(w * (this.compact ? 0.34 : 0.33), this.compact ? 98 : 122);
-    const macH: number = macW * 0.64;
-    const macX: number = w * (this.compact ? 0.08 : 0.12);
-    const macY: number = cy - macH * 0.54;
-
-    const padW: number = Math.min(w * (this.compact ? 0.36 : 0.35), this.compact ? 106 : 132);
-    const padH: number = this.isPhone ? padW * 0.58 : padW * 0.68;
-    const padX: number = w * (this.compact ? 0.92 : 0.88) - padW;
-    const padY: number = cy - padH * 0.46;
-
-    // Smooth USB-C link connector
-    const busStartX: number = macX + macW;
-    const busStartY: number = cy;
-    const busEndX: number = padX;
-    const busEndY: number = cy;
-    const busMidX: number = (busStartX + busEndX) * 0.5;
-
-    this.ctx.strokeStyle = this.disconnected
-      ? (this.peerDisconnected ? hairlineColor : warningColor)
-      : (this.linked ? activeColor : hairlineColor);
-    this.ctx.lineWidth = this.linked && !this.disconnected ? 1.8 : 1.3;
-    if (this.disconnected) {
-      this.ctx.setLineDash([4, 4]);
-    }
-    this.ctx.beginPath();
-    this.ctx.moveTo(busStartX, busStartY);
-    this.ctx.lineTo(busEndX, busEndY);
-    this.ctx.stroke();
-    if (this.disconnected) {
-      this.ctx.setLineDash([]);
-    }
-
-    // Central USB-C pill badge
-    const pillW: number = 42;
-    const pillH: number = 18;
-    this.drawRoundedRect(busMidX - pillW * 0.5, cy - pillH * 0.5, pillW, pillH, 9);
-    this.ctx.fillStyle = this.disconnected
-      ? (this.peerDisconnected ? subtleColor : warningSoft)
-      : (this.linked ? accentSoft : subtleColor);
-    this.ctx.fill();
-    this.ctx.strokeStyle = this.disconnected
-      ? (this.peerDisconnected ? hairlineColor : warningColor)
-      : (this.linked ? activeColor : hairlineColor);
-    this.ctx.lineWidth = 1.0;
-    this.ctx.stroke();
-
-    this.ctx.fillStyle = this.disconnected
-      ? (this.peerDisconnected ? inkMuted : warningColor)
-      : (this.linked ? activeColor : inkMuted);
-    this.ctx.font = '600 9px monospace';
-    this.ctx.textAlign = 'center';
-    this.ctx.fillText('USB-C', busMidX, cy + 3.2);
-
-    // 1. Primary Mac display tile
-    this.drawRoundedRect(macX, macY, macW, macH, 10);
-    this.ctx.fillStyle = surfaceColor;
-    this.ctx.fill();
-    this.ctx.strokeStyle = hairlineColor;
-    this.ctx.lineWidth = 1.2;
-    this.ctx.stroke();
-
-    const macCenterX: number = macX + macW * 0.5;
-    const standBottom: number = macY + macH + 9;
-    this.ctx.strokeStyle = inkMuted;
-    this.ctx.lineWidth = 1.2;
-    this.ctx.beginPath();
-    this.ctx.moveTo(macCenterX, macY + macH);
-    this.ctx.lineTo(macCenterX, standBottom);
-    this.ctx.moveTo(macCenterX - macW * 0.16, standBottom);
-    this.ctx.lineTo(macCenterX + macW * 0.16, standBottom);
-    this.ctx.stroke();
-
-    this.ctx.fillStyle = inkColor;
-    this.ctx.font = this.compact ? '500 10.5px sans-serif' : '600 11.5px sans-serif';
-    this.ctx.textAlign = 'center';
-    this.ctx.fillText('电脑主屏', macCenterX, macY + macH * 0.48);
-
-    this.ctx.fillStyle = inkMuted;
-    this.ctx.font = '400 9.5px monospace';
-    this.ctx.fillText('HOST', macCenterX, macY + macH * 0.72);
-
-    // 2. HarmonyOS Tablet / Phone extended display tile
-    const cornerRadius: number = this.isPhone ? 12 : 10;
-    this.drawRoundedRect(padX, padY, padW, padH, cornerRadius);
-    this.ctx.fillStyle = this.streaming ? accentSoft : surfaceColor;
-    this.ctx.fill();
-    this.ctx.strokeStyle = this.linked ? activeColor : hairlineColor;
-    this.ctx.lineWidth = this.linked ? 1.5 : 1.2;
-    this.ctx.stroke();
-
-    // Active status dot in top-right of device screen
-    this.ctx.fillStyle = activeColor;
-    this.ctx.beginPath();
-    this.ctx.arc(padX + padW - 10, padY + 10, 2.8, 0, Math.PI * 2);
-    this.ctx.fill();
-
-    const padCenterX: number = padX + padW * 0.5;
-    this.ctx.fillStyle = this.streaming ? accentColor : inkColor;
-    this.ctx.font = this.compact ? '600 10.5px sans-serif' : '600 11.5px sans-serif';
-    this.ctx.textAlign = 'center';
-    this.ctx.fillText(
-      this.streaming && this.fps > 0 ? `${this.fps} FPS` : (this.isPhone ? '手机副屏' : '扩展副屏'),
-      padCenterX,
-      padY + padH * 0.48
-    );
-
-    this.ctx.fillStyle = this.disconnected
-      ? (this.peerDisconnected ? inkMuted : warningColor)
-      : (this.linked ? inkSecondary : inkMuted);
-    this.ctx.font = '400 9.5px monospace';
-    const subText: string = this.streaming
-      ? (this.codecText.length > 0 ? this.codecText : 'LIVE')
-      : (this.disconnected ? 'DISCONNECTED' : (this.linked ? 'USB READY' : 'STANDBY'));
-    this.ctx.fillText(subText, padCenterX, padY + padH * 0.72);
-  }
-
-  build() {
-    Column({ space: 0 }) {
-      Row({ space: 8 }) {
-        Text('有线链路拓扑')
-          .fontSize(12.5)
-          .fontWeight(FontWeight.Medium)
-          .fontColor($r('app.color.dm_ink'))
-          .layoutWeight(1)
-
-        Row({ space: 5 }) {
-          Row()
-            .width(6)
-            .height(6)
-            .borderRadius(3)
-            .backgroundColor(this.streaming
-              ? $r('app.color.dm_accent')
-              : (this.disconnected
-                ? (this.peerDisconnected ? $r('app.color.dm_ink_muted') : $r('app.color.dm_warning'))
-                : (this.linked ? $r('app.color.dm_positive') : $r('app.color.dm_ink_muted'))))
-          Text(this.streaming
-            ? '推流中'
-            : (this.disconnected
-              ? (this.peerDisconnected ? '已断开' : '连接中断')
-              : (this.linked ? 'USB 已连接' : '待连接')))
-            .fontSize(11)
-            .fontWeight(FontWeight.Medium)
-            .fontColor(this.streaming
-              ? $r('app.color.dm_accent')
-              : (this.disconnected
-                ? (this.peerDisconnected ? $r('app.color.dm_ink_secondary') : $r('app.color.dm_warning'))
-                : (this.linked ? $r('app.color.dm_positive') : $r('app.color.dm_ink_secondary'))))
-        }
-        .padding({ left: 8, right: 8, top: 3, bottom: 3 })
-        .backgroundColor(this.streaming
-          ? $r('app.color.dm_accent_soft')
-          : (this.disconnected
-            ? (this.peerDisconnected ? $r('app.color.dm_subtle') : $r('app.color.dm_warning_soft'))
-            : (this.linked ? $r('app.color.dm_positive_soft') : $r('app.color.dm_subtle'))))
-        .border({
-          width: 0.8,
-          color: this.streaming
-            ? $r('app.color.dm_accent_border')
-            : (this.disconnected
-              ? (this.peerDisconnected ? $r('app.color.dm_hairline') : $r('app.color.dm_warning_border'))
-              : (this.linked ? $r('app.color.dm_positive_border') : $r('app.color.dm_hairline')))
-        })
-        .borderRadius(999)
-      }
-      .width('100%')
-      .padding({ left: 16, right: 16, top: 11, bottom: 10 })
-
-      Divider().color($r('app.color.dm_soft_hairline')).strokeWidth(0.8)
-
-      Canvas(this.ctx)
-        .width('100%')
-        .height(this.compact ? (this.isPhone ? 152 : 172) : 210)
-        .backgroundColor($r('app.color.dm_canvas'))
-        .onReady(() => this.drawDiagram())
-        .onAreaChange(() => this.drawDiagram())
-
-      Divider().color($r('app.color.dm_soft_hairline')).strokeWidth(0.8)
-
-      Row({ space: 8 }) {
-        Text('USB-C AOA 直连')
-          .fontSize(11)
-          .fontColor($r('app.color.dm_ink_muted'))
-        Text(this.disconnected
-          ? (this.peerDisconnected ? '电脑端已主动断开' : '会话已意外中断')
-          : (this.resolutionText.length > 0
-            ? `${this.codecText || 'HEVC'} · ${this.resolutionText}`
-            : (this.linked ? '正在同步分辨率' : '等待数据线握手')))
-          .fontSize(11)
-          .fontWeight(FontWeight.Medium)
-          .fontColor($r('app.color.dm_ink_secondary'))
-          .maxLines(1)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
-          .layoutWeight(1)
-          .textAlign(TextAlign.End)
-      }
-      .width('100%')
-      .padding({ left: 16, right: 16, top: 10, bottom: 10 })
-      .backgroundColor($r('app.color.dm_surface'))
-    }
-    .width('100%')
-    .backgroundColor($r('app.color.dm_surface'))
-    .border({ width: 0.8, color: $r('app.color.dm_hairline') })
-    .borderRadius(16)
-    .clip(true)
-  }
-}
 
 @Entry
 @Component
@@ -566,10 +191,6 @@ struct Index {
     return this.windowWidthVp < 600;
   }
 
-  private deviceLabel(): string {
-    return this.isPhone ? '手机' : '平板';
-  }
-
   private isDisconnected(): boolean {
     if (this.frameReady) {
       return false;
@@ -617,6 +238,15 @@ struct Index {
       return '异常';
     }
     return '待机';
+  }
+
+  private hasPendingReconnectChange(): boolean {
+    return this.link.state === 'connected' && (
+      this.codecChangedWhileConnected ||
+      this.refreshChangedWhileConnected ||
+      this.resolutionChangedWhileConnected ||
+      this.safeAreaChangedWhileConnected
+    );
   }
 
   private refreshSafeAreas(appWindow: window.Window): void {
@@ -771,11 +401,6 @@ struct Index {
     }
   }
 
-  private refreshDisplayName(encodedHz: number): string {
-    const found: RefreshOption | undefined = REFRESH_OPTIONS.find((item: RefreshOption) => item.value === encodedHz);
-    return found !== undefined ? found.title : '自动';
-  }
-
   private selectRefreshHz(encodedHz: number): void {
     if (this.preferredRefreshHz === encodedHz) {
       return;
@@ -787,48 +412,17 @@ struct Index {
     }
   }
 
-  private normalizeResolutionKey(value: string): string {
-    const found: ResolutionOption | undefined =
-      RESOLUTION_OPTIONS.find((item: ResolutionOption) => item.value === value);
-    return found !== undefined ? found.value : 'auto';
-  }
-
-  private resolveTargetResolutionDims(): Array<number> {
-    const key: string = this.normalizeResolutionKey(this.preferredResolution);
-    if (key === 'auto') {
-      return [0, 0];
-    }
-    if (key === 'custom') {
-      const w: number = Math.min(3840, Math.max(640, Math.round(this.customWidth))) & ~1;
-      const h: number = Math.min(2160, Math.max(480, Math.round(this.customHeight))) & ~1;
-      return [Math.max(w, h), Math.min(w, h)];
-    }
-    const found: ResolutionOption | undefined =
-      RESOLUTION_OPTIONS.find((item: ResolutionOption) => item.value === key);
-    return found !== undefined ? [found.width, found.height] : [0, 0];
-  }
-
-  private resolutionDisplayName(): string {
-    const key: string = this.normalizeResolutionKey(this.preferredResolution);
-    if (key === 'auto') {
-      return '自适应（跟随屏幕）';
-    }
-    if (key === 'custom') {
-      const dims: Array<number> = this.resolveTargetResolutionDims();
-      return `自定义（${dims[0]}×${dims[1]}）`;
-    }
-    const found: ResolutionOption | undefined =
-      RESOLUTION_OPTIONS.find((item: ResolutionOption) => item.value === key);
-    return found !== undefined ? found.title : '自适应';
-  }
-
   private syncPreferredResolutionToNative(): void {
-    const dims: Array<number> = this.resolveTargetResolutionDims();
+    const dims: Array<number> = resolveTargetResolutionDims(
+      this.preferredResolution,
+      this.customWidth,
+      this.customHeight
+    );
     native.setPreferredResolution(dims[0], dims[1]);
   }
 
   private selectResolution(key: string): void {
-    const normalized: string = this.normalizeResolutionKey(key);
+    const normalized: string = normalizeResolutionKey(key);
     this.customResolutionError = '';
     if (normalized === 'custom') {
       this.customWidthDraft = `${this.customWidth}`;
@@ -928,6 +522,14 @@ struct Index {
       return;
     }
     this.accessoryLink.reconnect();
+  }
+
+  private handleReconnectUsbAction(): void {
+    if (this.link.state === 'connected') {
+      this.triggerReconnect(false);
+    } else {
+      this.accessoryLink.retry();
+    }
   }
 
   private startAccessoryServices(): void {
@@ -1391,25 +993,17 @@ struct Index {
     return $r('app.color.dm_ink_muted');
   }
 
-  private codecDisplayName(value: string): string {
-    if (value === 'hevc') {
-      return 'HEVC (H.265)';
-    }
-    if (value === 'h264') {
-      return 'H.264 (AVC)';
-    }
-    return '自动（优先 HEVC）';
-  }
-
   private diagnosticRows(): Array<DiagnosticRow> {
     const parsed: EngineSnapshot | undefined = this.parseEngine();
+    const resTargetLabel: string =
+      resolutionDisplayName(this.preferredResolution, this.customWidth, this.customHeight);
     if (parsed === undefined) {
       return [
         { label: '连接状态', value: this.statusTitle() },
         { label: 'USB 链路', value: this.link.message },
-        { label: '偏好编码', value: this.codecDisplayName(this.preferredCodec) },
-        { label: '目标分辨率', value: this.resolutionDisplayName() },
-        { label: '目标帧率', value: this.refreshDisplayName(this.preferredRefreshHz) },
+        { label: '偏好编码', value: codecDisplayName(this.preferredCodec) },
+        { label: '目标分辨率', value: resTargetLabel },
+        { label: '目标帧率', value: refreshDisplayName(this.preferredRefreshHz) },
         { label: '会话快照', value: '暂无会话数据' }
       ];
     }
@@ -1418,13 +1012,12 @@ struct Index {
     const outMin: string = (parsed.decoderOutMinGapMs || 0).toFixed(2);
     const outAvg: string = (parsed.decoderOutAvgGapMs || 0).toFixed(2);
     const outMax: string = (parsed.decoderOutMaxGapMs || 0).toFixed(2);
-    const refreshLabel: string = parsed.preferredRefreshLabel || this.refreshDisplayName(this.preferredRefreshHz);
-    const resTargetLabel: string = this.resolutionDisplayName();
+    const refreshLabel: string = parsed.preferredRefreshLabel || refreshDisplayName(this.preferredRefreshHz);
     return [
       { label: '连接状态', value: this.statusTitle() },
       { label: 'USB 链路', value: this.link.message },
       { label: '会话阶段', value: parsed.session },
-      { label: '协商编码', value: `${parsed.codec || '未协商'}（偏好：${this.codecDisplayName(parsed.preferredCodec || this.preferredCodec)}）` },
+      { label: '协商编码', value: `${parsed.codec || '未协商'}（偏好：${codecDisplayName(parsed.preferredCodec || this.preferredCodec)}）` },
       { label: '输出规格', value: `${parsed.resolution || parsed.profile || '未协商'}（目标：${resTargetLabel} · ${refreshLabel} / 屏幕 ${parsed.displayResolution || ''}@${parsed.displayRefreshHz || 0}Hz）` },
       { label: '实时性能', value: `Rx ${this.rxFps} / Rd ${this.fps} FPS · ${this.bitrateMbps.toFixed(1)} Mbps · 丢帧 ${this.dropRatePct.toFixed(2)}%` },
       { label: '链路与解码延迟', value: `USB RTT ${this.linkRttMs >= 0 ? this.linkRttMs.toFixed(1) + ' ms' : '--'} · 解码 ${this.decodeAvgMs >= 0 ? this.decodeAvgMs.toFixed(2) + ' ms' : '--'}` },
@@ -1434,60 +1027,6 @@ struct Index {
       { label: '失败原因', value: parsed.failure.length > 0 ? parsed.failure : '无' },
       { label: '错误详情', value: parsed.error.length > 0 ? parsed.error : '无' }
     ];
-  }
-
-  @Builder
-  private sectionHeader(title: string) {
-    Text(title)
-      .fontSize(13)
-      .fontWeight(FontWeight.Medium)
-      .fontColor($r('app.color.dm_ink'))
-      .width('100%')
-      .margin({ top: 4, bottom: 2 })
-  }
-
-  @Builder
-  private primaryButton(label: string, onTap: () => void, fullWidth: boolean) {
-    Button({ type: ButtonType.Normal }) {
-      Row({ space: 8 }) {
-        Text(label)
-          .fontSize(13.5)
-          .fontWeight(FontWeight.Medium)
-          .fontColor($r('app.color.dm_accent_fg'))
-        Text('→')
-          .fontSize(13.5)
-          .fontColor($r('app.color.dm_accent_fg'))
-      }
-      .width(fullWidth ? '100%' : 'auto')
-      .justifyContent(FlexAlign.Center)
-      .padding({
-        left: fullWidth ? 18 : 22,
-        right: fullWidth ? 18 : 22,
-        top: fullWidth ? 12 : 10,
-        bottom: fullWidth ? 12 : 10
-      })
-    }
-    .width(fullWidth ? '100%' : 'auto')
-    .backgroundColor($r('app.color.dm_accent'))
-    .borderRadius(999)
-    .onClick(onTap)
-  }
-
-  @Builder
-  private stepRow(num: string, text: string) {
-    Row({ space: 12 }) {
-      Text(num)
-        .fontSize(12)
-        .fontWeight(FontWeight.Medium)
-        .fontColor($r('app.color.dm_accent'))
-        .width(18)
-      Text(text)
-        .fontSize(13)
-        .fontColor($r('app.color.dm_ink_secondary'))
-        .layoutWeight(1)
-    }
-    .width('100%')
-    .padding({ top: 10, bottom: 10, left: 14, right: 14 })
   }
 
   @Builder
@@ -1522,1175 +1061,47 @@ struct Index {
   }
 
   @Builder
-  private connectionGuideCard() {
-    Column() {
-      this.stepRow('1', '确保电脑端的 DeskMate 已启动运行')
-      Divider().color($r('app.color.dm_soft_hairline')).strokeWidth(0.8)
-      this.stepRow('2', `使用高速 USB-C 数据线连接电脑与${this.deviceLabel()}`)
-      Divider().color($r('app.color.dm_soft_hairline')).strokeWidth(0.8)
-      this.stepRow('3', '系统弹出访问确认时点击允许 USB 配件连接')
-    }
-    .width('100%')
-    .backgroundColor($r('app.color.dm_surface'))
-    .border({ width: 0.8, color: $r('app.color.dm_hairline') })
-    .borderRadius(16)
-    .clip(true)
-  }
-
-  @Builder
-  private liveSpecCard() {
-    Column({ space: 0 }) {
-      Row({ space: 12 }) {
-        Text('显示规格')
-          .fontSize(12)
-          .fontColor($r('app.color.dm_ink_muted'))
-          .width(68)
-        Text(`${this.activeCodec || this.codecDisplayName(this.preferredCodec)} · ${this.activeResolution || '协商中'}`)
-          .fontSize(13)
-          .fontWeight(FontWeight.Medium)
-          .fontColor($r('app.color.dm_ink'))
-          .layoutWeight(1)
-      }
-      .width('100%')
-      .padding({ left: 14, right: 14, top: 11, bottom: 11 })
-
-      if (this.frameReady) {
-        Divider().color($r('app.color.dm_soft_hairline')).strokeWidth(0.8)
-        Row({ space: 12 }) {
-          Text('实时性能')
-            .fontSize(12)
-            .fontColor($r('app.color.dm_accent'))
-            .width(68)
-          Text(`${this.fps} FPS · ${this.bitrateMbps.toFixed(1)} Mbps · 触控就绪`)
-            .fontSize(13)
-            .fontWeight(FontWeight.Medium)
-            .fontColor($r('app.color.dm_ink'))
-            .layoutWeight(1)
-        }
-        .width('100%')
-        .padding({ left: 14, right: 14, top: 11, bottom: 11 })
-      }
-    }
-    .width('100%')
-    .backgroundColor($r('app.color.dm_surface'))
-    .border({ width: 0.8, color: $r('app.color.dm_hairline') })
-    .borderRadius(16)
-    .clip(true)
-  }
-
-  @Builder
-  private homeContent() {
-    if (this.isCompactLayout()) {
-      Column({ space: 14 }) {
-        WiredLinkSchematic({
-          linked: this.link.state === 'connected' || this.link.state === 'disconnected',
-          streaming: this.frameReady,
-          disconnected: this.isDisconnected(),
-          peerDisconnected: this.isPeerDisconnected(),
-          fps: this.fps,
-          codecText: this.activeCodec,
-          resolutionText: this.activeResolution,
-          compact: true,
-          isPhone: this.isPhone
-        })
-
-        Column({ space: 6 }) {
-          Text(this.statusTitle())
-            .fontSize(20)
-            .fontWeight(FontWeight.Medium)
-            .fontColor($r('app.color.dm_ink'))
-
-          Text(this.statusDetail())
-            .fontSize(13)
-            .lineHeight(19.5)
-            .fontColor($r('app.color.dm_ink_secondary'))
-        }
-        .width('100%')
-        .alignItems(HorizontalAlign.Start)
-
-        if (this.link.state === 'error') {
-          this.primaryButton('重试 USB 连接', () => this.accessoryLink.retry(), true)
-        } else if (this.isDisconnected()) {
-          this.primaryButton('重新连接', () => this.triggerReconnect(false), true)
-        } else if (this.frameReady) {
-          this.primaryButton(this.isPhone ? '进入横屏扩展桌面' : '进入扩展桌面', () => this.navigate('display'), true)
-        }
-
-        if (this.link.state === 'searching' || this.link.state === 'authorizing') {
-          this.connectionGuideCard()
-        } else if (this.link.state === 'connected' && !this.isDisconnected()) {
-          this.liveSpecCard()
-        }
-      }
-      .width('100%')
-      .padding({ left: 16, right: 16, top: 14, bottom: 20 })
-      .alignItems(HorizontalAlign.Start)
-    } else {
-      Row({ space: 24 }) {
-        Column({ space: 12 }) {
-          WiredLinkSchematic({
-            linked: this.link.state === 'connected' || this.link.state === 'disconnected',
-            streaming: this.frameReady,
-            disconnected: this.isDisconnected(),
-            peerDisconnected: this.isPeerDisconnected(),
-            fps: this.fps,
-            codecText: this.activeCodec,
-            resolutionText: this.activeResolution,
-            compact: false,
-            isPhone: this.isPhone
-          })
-        }
-        .width('44%')
-        .alignItems(HorizontalAlign.Start)
-
-        Column({ space: 14 }) {
-          Text(this.statusTitle())
-            .fontSize(24)
-            .fontWeight(FontWeight.Medium)
-            .fontColor($r('app.color.dm_ink'))
-
-          Text(this.statusDetail())
-            .fontSize(13.5)
-            .lineHeight(20)
-            .fontColor($r('app.color.dm_ink_secondary'))
-
-          if (this.link.state === 'searching' || this.link.state === 'authorizing') {
-            this.connectionGuideCard()
-          } else if (this.link.state === 'connected' && !this.isDisconnected()) {
-            this.liveSpecCard()
-          }
-
-          if (this.link.state === 'error') {
-            Row() {
-              this.primaryButton('重试 USB 连接', () => this.accessoryLink.retry(), false)
-            }.margin({ top: 2 })
-          } else if (this.isDisconnected()) {
-            Row() {
-              this.primaryButton('重新连接', () => this.triggerReconnect(false), false)
-            }.margin({ top: 2 })
-          } else if (this.frameReady) {
-            Row() {
-              this.primaryButton('进入扩展桌面', () => this.navigate('display'), false)
-            }.margin({ top: 2 })
-          }
-
-          Row({ space: 10 }) {
-            Button('编码与浮窗设置', { type: ButtonType.Normal })
-              .height(36)
-              .padding({ left: 14, right: 14 })
-              .fontSize(12.5)
-              .fontColor($r('app.color.dm_ink'))
-              .backgroundColor($r('app.color.dm_surface'))
-              .border({ width: 0.8, color: $r('app.color.dm_hairline') })
-              .borderRadius(11)
-              .onClick(() => this.navigate('settings'))
-
-            Button('查看连接诊断', { type: ButtonType.Normal })
-              .height(36)
-              .padding({ left: 14, right: 14 })
-              .fontSize(12.5)
-              .fontColor($r('app.color.dm_accent'))
-              .backgroundColor($r('app.color.dm_accent_soft'))
-              .border({ width: 0.8, color: $r('app.color.dm_accent_border') })
-              .borderRadius(11)
-              .onClick(() => this.navigate('diagnostics'))
-          }.margin({ top: 2 })
-        }
-        .width('56%')
-        .alignItems(HorizontalAlign.Start)
-      }
-      .width('100%')
-      .constraintSize({ maxWidth: 1000 })
-      .padding({ left: 28, right: 28, top: 20, bottom: 20 })
-      .alignItems(VerticalAlign.Center)
-    }
-  }
-
-  @Builder
-  private settingsFields(compact: boolean) {
-    Column({ space: 14 }) {
-      Text('系统设置')
-        .fontSize(compact ? 19 : 20)
-        .fontWeight(FontWeight.Medium)
-        .fontColor($r('app.color.dm_ink'))
-        .width('100%')
-
-      if (compact) {
-        Row({ space: 10 }) {
-          Text('当前编码与规格')
-            .fontSize(12)
-            .fontColor($r('app.color.dm_ink_muted'))
-          Blank()
-          Text(this.activeCodec.length > 0
-            ? `${this.activeCodec}${this.activeResolution.length > 0 ? ' · ' + this.activeResolution : ''}`
-            : this.codecDisplayName(this.preferredCodec))
-            .fontSize(12.5)
-            .fontWeight(FontWeight.Medium)
-            .fontColor($r('app.color.dm_ink'))
-        }
-        .width('100%')
-        .padding({ left: 14, right: 14, top: 12, bottom: 12 })
-        .backgroundColor($r('app.color.dm_surface'))
-        .border({ width: 0.8, color: $r('app.color.dm_hairline') })
-        .borderRadius(16)
-      }
-
-      this.sectionHeader('画面与性能浮窗')
-
-      Row({ space: 12 }) {
-        Column({ space: 3 }) {
-          Text('性能参数浮窗')
-            .fontSize(14)
-            .fontWeight(FontWeight.Medium)
-            .fontColor($r('app.color.dm_ink'))
-          Text('全屏投屏时在右上角显示帧率、码率、编码格式与丢帧统计')
-            .fontSize(12)
-            .fontColor($r('app.color.dm_ink_secondary'))
-        }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-
-        Toggle({ type: ToggleType.Switch, isOn: this.showFps })
-          .selectedColor($r('app.color.dm_accent'))
-          .accessibilityText('性能参数浮窗')
-          .onChange((enabled: boolean) => {
-            this.showFps = enabled;
-          })
-      }
-      .width('100%')
-      .padding({ left: 16, right: 16, top: 12, bottom: 12 })
-      .backgroundColor($r('app.color.dm_surface'))
-      .border({ width: 0.8, color: $r('app.color.dm_hairline') })
-      .borderRadius(16)
-
-      if (this.isPhone) {
-        Column({ space: 3 }) {
-          Text('横竖屏自动切换')
-            .fontSize(14)
-            .fontWeight(FontWeight.Medium)
-            .fontColor($r('app.color.dm_ink'))
-          Text('连接前保持竖屏便于配置，进入扩展画面后自动切换横屏并支持左右翻转')
-            .fontSize(12)
-            .lineHeight(18)
-            .fontColor($r('app.color.dm_ink_secondary'))
-        }
-        .width('100%')
-        .padding({ left: 16, right: 16, top: 12, bottom: 12 })
-        .backgroundColor($r('app.color.dm_surface'))
-        .border({ width: 0.8, color: $r('app.color.dm_hairline') })
-        .borderRadius(16)
-        .alignItems(HorizontalAlign.Start)
-      }
-
-      this.sectionHeader('画面安全区')
-
-      Text('避让屏幕四角大 R 角与前置摄像头挖孔；切换模式后重连 USB 可同步调整扩展屏比例')
-        .fontSize(12)
-        .lineHeight(18)
-        .fontColor($r('app.color.dm_ink_secondary'))
-        .width('100%')
-
-      Row({ space: compact ? 8 : 10 }) {
-        ForEach(SAFE_AREA_OPTIONS, (option: CodecOption) => {
-          Button({ type: ButtonType.Normal }) {
-            Column({ space: 4 }) {
-              Text(option.title)
-                .fontSize(compact ? 12.5 : 13.5)
-                .fontWeight(FontWeight.Medium)
-                .fontColor(this.safeAreaMode === option.value ? $r('app.color.dm_accent') : $r('app.color.dm_ink'))
-              Text(option.subtitle)
-                .fontSize(compact ? 10 : 11)
-                .fontColor(this.safeAreaMode === option.value ? $r('app.color.dm_accent') : $r('app.color.dm_ink_muted'))
-            }
-            .width('100%')
-            .padding({ top: 11, bottom: 11, left: compact ? 4 : 8, right: compact ? 4 : 8 })
-            .backgroundColor(this.safeAreaMode === option.value ? $r('app.color.dm_accent_soft') : $r('app.color.dm_surface'))
-            .border({
-              width: 0.8,
-              color: this.safeAreaMode === option.value ? $r('app.color.dm_accent_border') : $r('app.color.dm_hairline')
-            })
-            .borderRadius(11)
-          }
-          .layoutWeight(1)
-          .backgroundColor(Color.Transparent)
-          .onClick(() => this.selectSafeAreaMode(option.value))
-        }, (option: CodecOption) => `safe:${option.value}:${this.safeAreaMode === option.value}`)
-      }.width('100%')
-
-      if (this.safeAreaChangedWhileConnected && this.link.state === 'connected') {
-        Row({ space: 12 }) {
-          Text('安全区显示已生效；重连 USB 会话可同步调整扩展屏分辨率')
-            .fontSize(12)
-            .fontColor($r('app.color.dm_accent'))
-            .layoutWeight(1)
-          Button('立即重连', { type: ButtonType.Normal })
-            .height(32)
-            .padding({ left: 14, right: 14 })
-            .fontSize(12)
-            .fontColor($r('app.color.dm_accent_fg'))
-            .backgroundColor($r('app.color.dm_accent'))
-            .borderRadius(999)
-            .onClick(() => {
-              this.triggerReconnect(false);
-            })
-        }
-        .width('100%')
-        .padding({ left: 14, right: 14, top: 10, bottom: 10 })
-        .backgroundColor($r('app.color.dm_accent_soft'))
-        .border({ width: 0.8, color: $r('app.color.dm_accent_border') })
-        .borderRadius(14)
-      }
-
-      this.sectionHeader('视频编码格式')
-
-      Text(this.activeCodec.length > 0
-        ? `当前协商：${this.activeCodec}${this.activeResolution.length > 0 ? ' · ' + this.activeResolution : ''}`
-        : '选择传输编码偏好，默认自动优先使用 HEVC 硬件解码')
-        .fontSize(12)
-        .fontColor($r('app.color.dm_ink_secondary'))
-        .width('100%')
-
-      Row({ space: compact ? 8 : 10 }) {
-        ForEach(CODEC_OPTIONS, (option: CodecOption) => {
-          Button({ type: ButtonType.Normal }) {
-            Column({ space: 4 }) {
-              Text(option.title)
-                .fontSize(compact ? 13 : 14)
-                .fontWeight(FontWeight.Medium)
-                .fontColor(this.preferredCodec === option.value ? $r('app.color.dm_accent') : $r('app.color.dm_ink'))
-              Text(option.subtitle)
-                .fontSize(compact ? 10.5 : 11)
-                .fontColor(this.preferredCodec === option.value ? $r('app.color.dm_accent') : $r('app.color.dm_ink_muted'))
-            }
-            .width('100%')
-            .padding({ top: 11, bottom: 11, left: compact ? 6 : 10, right: compact ? 6 : 10 })
-            .backgroundColor(this.preferredCodec === option.value ? $r('app.color.dm_accent_soft') : $r('app.color.dm_surface'))
-            .border({
-              width: 0.8,
-              color: this.preferredCodec === option.value ? $r('app.color.dm_accent_border') : $r('app.color.dm_hairline')
-            })
-            .borderRadius(11)
-          }
-          .layoutWeight(1)
-          .backgroundColor(Color.Transparent)
-          .onClick(() => this.selectCodec(option.value))
-        }, (option: CodecOption) => `${option.value}:${this.preferredCodec === option.value}`)
-      }.width('100%')
-
-      if (this.codecChangedWhileConnected && this.link.state === 'connected') {
-        Row({ space: 12 }) {
-          Text('编码偏好已更新，重新连接 USB 会话后生效')
-            .fontSize(12)
-            .fontColor($r('app.color.dm_accent'))
-            .layoutWeight(1)
-          Button('立即重连', { type: ButtonType.Normal })
-            .height(32)
-            .padding({ left: 14, right: 14 })
-            .fontSize(12)
-            .fontColor($r('app.color.dm_accent_fg'))
-            .backgroundColor($r('app.color.dm_accent'))
-            .borderRadius(999)
-            .onClick(() => {
-              this.triggerReconnect(false);
-            })
-        }
-      }
-
-      this.sectionHeader('输出分辨率')
-
-      Text(`当前目标：${this.resolutionDisplayName()}（默认自适应屏幕，支持常用比例与自定义尺寸）`)
-        .fontSize(12)
-        .fontColor($r('app.color.dm_ink_secondary'))
-        .width('100%')
-
-      Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.Start }) {
-        ForEach(RESOLUTION_OPTIONS, (option: ResolutionOption) => {
-          Button({ type: ButtonType.Normal }) {
-            Column({ space: 2 }) {
-              Text(option.title)
-                .fontSize(compact ? 12.5 : 13.5)
-                .fontWeight(FontWeight.Medium)
-                .fontColor(this.preferredResolution === option.value ? $r('app.color.dm_accent') : $r('app.color.dm_ink'))
-              Text(option.value === 'custom' && this.preferredResolution === 'custom'
-                ? `${this.customWidth}×${this.customHeight}`
-                : option.subtitle)
-                .fontSize(compact ? 10 : 10.5)
-                .fontColor(this.preferredResolution === option.value ? $r('app.color.dm_accent') : $r('app.color.dm_ink_muted'))
-            }
-            .padding({ top: 9, bottom: 9, left: 12, right: 12 })
-            .backgroundColor(this.preferredResolution === option.value ? $r('app.color.dm_accent_soft') : $r('app.color.dm_surface'))
-            .border({
-              width: 0.8,
-              color: this.preferredResolution === option.value ? $r('app.color.dm_accent_border') : $r('app.color.dm_hairline')
-            })
-            .borderRadius(11)
-          }
-          .backgroundColor(Color.Transparent)
-          .margin({ right: 8, bottom: 8 })
-          .onClick(() => this.selectResolution(option.value))
-        }, (option: ResolutionOption) => `res:${option.value}:${this.preferredResolution === option.value}:${this.customWidth}x${this.customHeight}`)
-      }.width('100%')
-
-      if (this.preferredResolution === 'custom') {
-        Column({ space: 8 }) {
-          Row({ space: 8 }) {
-            TextInput({ text: this.customWidthDraft, placeholder: '宽 (640-3840)' })
-              .type(InputType.Number)
-              .layoutWeight(1)
-              .height(38)
-              .fontSize(13)
-              .fontColor($r('app.color.dm_ink'))
-              .backgroundColor($r('app.color.dm_canvas'))
-              .border({ width: 0.8, color: $r('app.color.dm_hairline') })
-              .borderRadius(10)
-              .padding({ left: 10, right: 10 })
-              .onChange((val: string) => {
-                this.customWidthDraft = val;
-                this.customResolutionError = '';
-              })
-
-            Text('×')
-              .fontSize(14)
-              .fontWeight(FontWeight.Medium)
-              .fontColor($r('app.color.dm_ink_muted'))
-
-            TextInput({ text: this.customHeightDraft, placeholder: '高 (480-2160)' })
-              .type(InputType.Number)
-              .layoutWeight(1)
-              .height(38)
-              .fontSize(13)
-              .fontColor($r('app.color.dm_ink'))
-              .backgroundColor($r('app.color.dm_canvas'))
-              .border({ width: 0.8, color: $r('app.color.dm_hairline') })
-              .borderRadius(10)
-              .padding({ left: 10, right: 10 })
-              .onChange((val: string) => {
-                this.customHeightDraft = val;
-                this.customResolutionError = '';
-              })
-
-            Button('应用', { type: ButtonType.Normal })
-              .height(38)
-              .padding({ left: 16, right: 16 })
-              .fontSize(12.5)
-              .fontWeight(FontWeight.Medium)
-              .fontColor($r('app.color.dm_accent_fg'))
-              .backgroundColor($r('app.color.dm_accent'))
-              .borderRadius(10)
-              .onClick(() => this.applyCustomResolution())
-          }
-          .width('100%')
-
-          Text(this.customResolutionError.length > 0
-            ? this.customResolutionError
-            : '范围 640–3840 × 480–2160，长宽比 ≤ 3.5:1，自动按横屏偶数对齐')
-            .fontSize(11)
-            .fontColor(this.customResolutionError.length > 0
-              ? $r('app.color.dm_danger')
-              : $r('app.color.dm_ink_muted'))
-        }
-        .width('100%')
-        .padding({ left: 12, right: 12, top: 10, bottom: 10 })
-        .backgroundColor($r('app.color.dm_surface'))
-        .border({ width: 0.8, color: $r('app.color.dm_hairline') })
-        .borderRadius(14)
-        .alignItems(HorizontalAlign.Start)
-      }
-
-      if (this.resolutionChangedWhileConnected && this.link.state === 'connected') {
-        Row({ space: 12 }) {
-          Text('分辨率设置已更新，重新连接 USB 会话后生效')
-            .fontSize(12)
-            .fontColor($r('app.color.dm_accent'))
-            .layoutWeight(1)
-          Button('立即重连', { type: ButtonType.Normal })
-            .height(32)
-            .padding({ left: 14, right: 14 })
-            .fontSize(12)
-            .fontColor($r('app.color.dm_accent_fg'))
-            .backgroundColor($r('app.color.dm_accent'))
-            .borderRadius(999)
-            .onClick(() => {
-              this.triggerReconnect(false);
-            })
-        }
-        .width('100%')
-        .padding({ left: 14, right: 14, top: 10, bottom: 10 })
-        .backgroundColor($r('app.color.dm_accent_soft'))
-        .border({ width: 0.8, color: $r('app.color.dm_accent_border') })
-        .borderRadius(14)
-      }
-
-      this.sectionHeader('输出帧率')
-
-      Text(`当前目标：${this.refreshDisplayName(this.preferredRefreshHz)}（支持 59.94 / 119.88 / 144 Hz，由设备端主导协商）`)
-        .fontSize(12)
-        .fontColor($r('app.color.dm_ink_secondary'))
-        .width('100%')
-
-      Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.Start }) {
-        ForEach(REFRESH_OPTIONS, (option: RefreshOption) => {
-          Button({ type: ButtonType.Normal }) {
-            Column({ space: 2 }) {
-              Text(option.title)
-                .fontSize(compact ? 12.5 : 13.5)
-                .fontWeight(FontWeight.Medium)
-                .fontColor(this.preferredRefreshHz === option.value ? $r('app.color.dm_accent') : $r('app.color.dm_ink'))
-              Text(option.subtitle)
-                .fontSize(compact ? 10 : 10.5)
-                .fontColor(this.preferredRefreshHz === option.value ? $r('app.color.dm_accent') : $r('app.color.dm_ink_muted'))
-            }
-            .padding({ top: 9, bottom: 9, left: 12, right: 12 })
-            .backgroundColor(this.preferredRefreshHz === option.value ? $r('app.color.dm_accent_soft') : $r('app.color.dm_surface'))
-            .border({
-              width: 0.8,
-              color: this.preferredRefreshHz === option.value ? $r('app.color.dm_accent_border') : $r('app.color.dm_hairline')
-            })
-            .borderRadius(11)
-          }
-          .backgroundColor(Color.Transparent)
-          .margin({ right: 8, bottom: 8 })
-          .onClick(() => this.selectRefreshHz(option.value))
-        }, (option: RefreshOption) => `${option.value}:${this.preferredRefreshHz === option.value}`)
-      }.width('100%')
-
-      if (this.refreshChangedWhileConnected && this.link.state === 'connected') {
-        Row({ space: 12 }) {
-          Text('帧率设置已更新，重新连接 USB 会话后生效')
-            .fontSize(12)
-            .fontColor($r('app.color.dm_accent'))
-            .layoutWeight(1)
-          Button('立即重连', { type: ButtonType.Normal })
-            .height(32)
-            .padding({ left: 14, right: 14 })
-            .fontSize(12)
-            .fontColor($r('app.color.dm_accent_fg'))
-            .backgroundColor($r('app.color.dm_accent'))
-            .borderRadius(999)
-            .onClick(() => {
-              this.triggerReconnect(false);
-            })
-        }
-        .width('100%')
-        .padding({ left: 14, right: 14, top: 10, bottom: 10 })
-        .backgroundColor($r('app.color.dm_accent_soft'))
-        .border({ width: 0.8, color: $r('app.color.dm_accent_border') })
-        .borderRadius(14)
-      }
-
-      this.sectionHeader('连接诊断')
-
-      Button({ type: ButtonType.Normal }) {
-        Row({ space: 12 }) {
-          Column({ space: 2 }) {
-            Text('查看连接与解码统计')
-              .fontSize(14)
-              .fontWeight(FontWeight.Medium)
-              .fontColor($r('app.color.dm_ink'))
-            Text('检视 USB 状态、协商参数、码率与帧率统计')
-              .fontSize(12)
-              .fontColor($r('app.color.dm_ink_secondary'))
-          }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-
-          Text('查看 →')
-            .fontSize(12)
-            .fontWeight(FontWeight.Medium)
-            .fontColor($r('app.color.dm_accent'))
-        }
-        .width('100%')
-        .padding({ top: 12, bottom: 12, left: 16, right: 16 })
-        .backgroundColor($r('app.color.dm_surface'))
-        .border({ width: 0.8, color: $r('app.color.dm_hairline') })
-        .borderRadius(16)
-      }
-      .width('100%')
-      .backgroundColor(Color.Transparent)
-      .onClick(() => this.navigate('diagnostics'))
-
-      this.sectionHeader('关于与隐私')
-
-      Button({ type: ButtonType.Normal }) {
-        Row({ space: 12 }) {
-          Column({ space: 2 }) {
-            Text('关于 DeskMate 与隐私说明')
-              .fontSize(14)
-              .fontWeight(FontWeight.Medium)
-              .fontColor($r('app.color.dm_ink'))
-            Text(`版本 v${this.appVersionName} · 本地 USB 传输，不联网、不收集个人信息`)
-              .fontSize(12)
-              .fontColor($r('app.color.dm_ink_secondary'))
-          }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-
-          Text('查看 →')
-            .fontSize(12)
-            .fontWeight(FontWeight.Medium)
-            .fontColor($r('app.color.dm_accent'))
-        }
-        .width('100%')
-        .padding({ top: 12, bottom: 12, left: 16, right: 16 })
-        .backgroundColor($r('app.color.dm_surface'))
-        .border({ width: 0.8, color: $r('app.color.dm_hairline') })
-        .borderRadius(16)
-      }
-      .width('100%')
-      .backgroundColor(Color.Transparent)
-      .onClick(() => this.navigate('about'))
-    }
-    .width('100%')
-    .alignItems(HorizontalAlign.Start)
-  }
-
-  @Builder
-  private settingsContent() {
-    if (this.isCompactLayout()) {
-      Column() {
-        this.settingsFields(true)
-      }
-      .width('100%')
-      .padding({ left: 16, right: 16, top: 14, bottom: 20 })
-      .alignItems(HorizontalAlign.Start)
-    } else {
-      Row({ space: 24 }) {
-        Column({ space: 10 }) {
-          WiredLinkSchematic({
-            linked: this.link.state === 'connected' || this.link.state === 'disconnected',
-            streaming: this.frameReady,
-            disconnected: this.isDisconnected(),
-            peerDisconnected: this.isPeerDisconnected(),
-            fps: this.fps,
-            codecText: this.activeCodec,
-            resolutionText: this.activeResolution,
-            compact: true,
-            isPhone: this.isPhone
-          })
-
-          Column({ space: 4 }) {
-            Text('当前编码偏好')
-              .fontSize(11)
-              .fontColor($r('app.color.dm_ink_muted'))
-            Text(this.activeCodec.length > 0
-              ? `${this.activeCodec}${this.activeResolution.length > 0 ? ' · ' + this.activeResolution : ''}`
-              : this.codecDisplayName(this.preferredCodec))
-              .fontSize(13)
-              .fontWeight(FontWeight.Medium)
-              .fontColor($r('app.color.dm_ink'))
-          }
-          .width('100%')
-          .padding(14)
-          .backgroundColor($r('app.color.dm_surface'))
-          .border({ width: 0.8, color: $r('app.color.dm_hairline') })
-          .borderRadius(16)
-          .alignItems(HorizontalAlign.Start)
-        }
-        .width('35%')
-        .alignItems(HorizontalAlign.Start)
-
-        Column() {
-          this.settingsFields(false)
-        }
-        .width('65%')
-        .alignItems(HorizontalAlign.Start)
-      }
-      .width('100%')
-      .constraintSize({ maxWidth: 1000 })
-      .padding({ left: 28, right: 28, top: 18, bottom: 24 })
-      .alignItems(VerticalAlign.Top)
-    }
-  }
-
-  @Builder
-  private diagnosticsRowsCard(compact: boolean) {
-    Column() {
-      ForEach(this.diagnosticRows(), (row: DiagnosticRow, index: number) => {
-        Column() {
-          if (index > 0) {
-            Divider().color($r('app.color.dm_soft_hairline')).strokeWidth(0.8)
-          }
-          Row({ space: 12 }) {
-            Text(row.label)
-              .fontSize(compact ? 12 : 12.5)
-              .fontColor($r('app.color.dm_ink_muted'))
-              .width(compact ? 76 : 96)
-            Text(row.value)
-              .fontSize(compact ? 12 : 12.5)
-              .fontWeight(FontWeight.Medium)
-              .fontColor($r('app.color.dm_ink'))
-              .layoutWeight(1)
-          }.width('100%').padding({ top: 10, bottom: 10, left: 14, right: 14 })
-        }.width('100%')
-      }, (row: DiagnosticRow) => `${row.label}:${row.value}`)
-    }
-    .width('100%')
-    .backgroundColor($r('app.color.dm_surface'))
-    .border({ width: 0.8, color: $r('app.color.dm_hairline') })
-    .borderRadius(16)
-    .clip(true)
-  }
-
-  @Builder
-  private reconnectUsbButton(height: number) {
-    Button('重新握手 USB 连接', { type: ButtonType.Normal })
-      .width('100%')
-      .height(height)
-      .fontSize(12.5)
-      .fontWeight(FontWeight.Medium)
-      .fontColor($r('app.color.dm_accent'))
-      .backgroundColor($r('app.color.dm_accent_soft'))
-      .border({ width: 0.8, color: $r('app.color.dm_accent_border') })
-      .borderRadius(11)
-      .onClick(() => {
-        if (this.link.state === 'connected') {
-          this.triggerReconnect(false);
-        } else {
-          this.accessoryLink.retry();
-        }
-      })
-  }
-
-  @Builder
-  private diagnosticsContent() {
-    if (this.isCompactLayout()) {
-      Column({ space: 12 }) {
-        Text('连接与解码诊断')
-          .fontSize(19)
-          .fontWeight(FontWeight.Medium)
-          .fontColor($r('app.color.dm_ink'))
-          .width('100%')
-
-        this.diagnosticsRowsCard(true)
-
-        this.reconnectUsbButton(42)
-      }
-      .width('100%')
-      .padding({ left: 16, right: 16, top: 14, bottom: 20 })
-      .alignItems(HorizontalAlign.Start)
-    } else {
-      Row({ space: 24 }) {
-        Column({ space: 10 }) {
-          WiredLinkSchematic({
-            linked: this.link.state === 'connected' || this.link.state === 'disconnected',
-            streaming: this.frameReady,
-            disconnected: this.isDisconnected(),
-            peerDisconnected: this.isPeerDisconnected(),
-            fps: this.fps,
-            codecText: this.activeCodec,
-            resolutionText: this.activeResolution,
-            compact: true,
-            isPhone: this.isPhone
-          })
-
-          this.reconnectUsbButton(38)
-        }
-        .width('35%')
-        .alignItems(HorizontalAlign.Start)
-
-        Column({ space: 12 }) {
-          Text('连接与解码诊断')
-            .fontSize(20)
-            .fontWeight(FontWeight.Medium)
-            .fontColor($r('app.color.dm_ink'))
-            .width('100%')
-
-          this.diagnosticsRowsCard(false)
-
-          Row({ space: 10 }) {
-            Button('← 返回系统设置', { type: ButtonType.Normal })
-              .height(36)
-              .padding({ left: 14, right: 14 })
-              .fontSize(12)
-              .fontColor($r('app.color.dm_ink_secondary'))
-              .backgroundColor($r('app.color.dm_surface'))
-              .border({ width: 0.8, color: $r('app.color.dm_hairline') })
-              .borderRadius(11)
-              .onClick(() => this.navigate('settings'))
-
-            Button('返回主页', { type: ButtonType.Normal })
-              .height(36)
-              .padding({ left: 14, right: 14 })
-              .fontSize(12)
-              .fontColor($r('app.color.dm_accent'))
-              .backgroundColor($r('app.color.dm_accent_soft'))
-              .border({ width: 0.8, color: $r('app.color.dm_accent_border') })
-              .borderRadius(11)
-              .onClick(() => this.navigate('home'))
-          }
-        }
-        .width('65%')
-        .alignItems(HorizontalAlign.Start)
-      }
-      .width('100%')
-      .constraintSize({ maxWidth: 1000 })
-      .padding({ left: 28, right: 28, top: 18, bottom: 24 })
-      .alignItems(VerticalAlign.Top)
-    }
-  }
-
-  private aboutInfoRows(): Array<DiagnosticRow> {
-    return [
-      { label: '应用名称', value: APP_DISPLAY_NAME },
-      { label: '当前版本', value: `v${this.appVersionName} (${this.appVersionCode})` },
-      { label: '应用包名', value: this.appBundleName },
-      { label: '支持设备', value: 'HarmonyOS 手机 / 平板' },
-      { label: '开发者', value: DEVELOPER_NAME },
-      { label: '联系邮箱', value: CONTACT_EMAIL },
-      { label: '联网与权限', value: '无网络权限 · 仅使用本地 USB 配件接口' }
-    ];
-  }
-
-  @Builder
-  private aboutIdentityCard() {
-    Row({ space: 14 }) {
-      Image($r('app.media.app_icon'))
-        .width(48)
-        .height(48)
-        .borderRadius(12)
-        .objectFit(ImageFit.Cover)
-
-      Column({ space: 3 }) {
-        Text(APP_DISPLAY_NAME)
-          .fontSize(16)
-          .fontWeight(FontWeight.Medium)
-          .fontColor($r('app.color.dm_ink'))
-        Text(`版本 v${this.appVersionName} (${this.appVersionCode})`)
-          .fontSize(12)
-          .fontColor($r('app.color.dm_ink_secondary'))
-        Text(this.appBundleName)
-          .fontSize(11)
-          .fontColor($r('app.color.dm_ink_muted'))
-      }
-      .alignItems(HorizontalAlign.Start)
-      .layoutWeight(1)
-    }
-    .width('100%')
-    .padding(14)
-    .backgroundColor($r('app.color.dm_surface'))
-    .border({ width: 0.8, color: $r('app.color.dm_hairline') })
-    .borderRadius(16)
-  }
-
-  @Builder
-  private aboutMetadataCard(compact: boolean) {
-    Column() {
-      ForEach(this.aboutInfoRows(), (row: DiagnosticRow, index: number) => {
-        Column() {
-          if (index > 0) {
-            Divider().color($r('app.color.dm_soft_hairline')).strokeWidth(0.8)
-          }
-          Row({ space: 12 }) {
-            Text(row.label)
-              .fontSize(compact ? 12 : 12.5)
-              .fontColor($r('app.color.dm_ink_muted'))
-              .width(compact ? 74 : 84)
-            Text(row.value)
-              .fontSize(compact ? 12 : 12.5)
-              .fontWeight(FontWeight.Medium)
-              .fontColor($r('app.color.dm_ink'))
-              .layoutWeight(1)
-          }
-          .width('100%')
-          .padding({ top: 10, bottom: 10, left: 14, right: 14 })
-        }.width('100%')
-      }, (row: DiagnosticRow) => `${row.label}:${row.value}`)
-    }
-    .width('100%')
-    .backgroundColor($r('app.color.dm_surface'))
-    .border({ width: 0.8, color: $r('app.color.dm_hairline') })
-    .borderRadius(16)
-    .clip(true)
-  }
-
-  @Builder
-  private aboutCommitmentCard() {
-    Column({ space: 6 }) {
-      Text('本地隐私承诺')
-        .fontSize(12.5)
-        .fontWeight(FontWeight.Medium)
-        .fontColor($r('app.color.dm_positive'))
-      Text(PRIVACY_ONE_LINE_COMMITMENT)
-        .fontSize(13)
-        .lineHeight(19.5)
-        .fontColor($r('app.color.dm_ink'))
-    }
-    .width('100%')
-    .padding(14)
-    .backgroundColor($r('app.color.dm_positive_soft'))
-    .border({ width: 0.8, color: $r('app.color.dm_positive_border') })
-    .borderRadius(16)
-    .alignItems(HorizontalAlign.Start)
-  }
-
-  @Builder
-  private aboutPrivacyPolicyCard() {
-    Column({ space: 10 }) {
-      Row({ space: 8 }) {
-        Text('隐私政策全文')
-          .fontSize(14)
-          .fontWeight(FontWeight.Medium)
-          .fontColor($r('app.color.dm_ink'))
-          .layoutWeight(1)
-        Text(`更新：${PRIVACY_UPDATED_DATE}`)
-          .fontSize(11)
-          .fontColor($r('app.color.dm_ink_muted'))
-      }
-      .width('100%')
-
-      Divider().color($r('app.color.dm_soft_hairline')).strokeWidth(0.8)
-
-      ForEach(PRIVACY_POLICY_SECTIONS, (section: PrivacySection, index: number) => {
-        Column({ space: 4 }) {
-          if (index > 0) {
-            Divider().color($r('app.color.dm_soft_hairline')).strokeWidth(0.8).margin({ bottom: 6 })
-          }
-          Text(section.title)
-            .fontSize(12.5)
-            .fontWeight(FontWeight.Medium)
-            .fontColor($r('app.color.dm_ink'))
-          Text(section.body)
-            .fontSize(12)
-            .lineHeight(18)
-            .fontColor($r('app.color.dm_ink_secondary'))
-        }
-        .width('100%')
-        .alignItems(HorizontalAlign.Start)
-      }, (section: PrivacySection, index: number) => `${index}:${section.title}`)
-    }
-    .width('100%')
-    .padding(16)
-    .backgroundColor($r('app.color.dm_surface'))
-    .border({ width: 0.8, color: $r('app.color.dm_hairline') })
-    .borderRadius(16)
-    .alignItems(HorizontalAlign.Start)
-  }
-
-  @Builder
-  private aboutContent() {
-    if (this.isCompactLayout()) {
-      Column({ space: 12 }) {
-        Text('关于与隐私')
-          .fontSize(19)
-          .fontWeight(FontWeight.Medium)
-          .fontColor($r('app.color.dm_ink'))
-          .width('100%')
-
-        this.aboutIdentityCard()
-        this.aboutCommitmentCard()
-        this.aboutMetadataCard(true)
-        this.aboutPrivacyPolicyCard()
-      }
-      .width('100%')
-      .padding({ left: 16, right: 16, top: 14, bottom: 20 })
-      .alignItems(HorizontalAlign.Start)
-    } else {
-      Row({ space: 24 }) {
-        Column({ space: 12 }) {
-          this.aboutIdentityCard()
-          this.aboutMetadataCard(false)
-
-          Row({ space: 10 }) {
-            Button('← 返回系统设置', { type: ButtonType.Normal })
-              .height(36)
-              .padding({ left: 14, right: 14 })
-              .fontSize(12)
-              .fontColor($r('app.color.dm_ink_secondary'))
-              .backgroundColor($r('app.color.dm_surface'))
-              .border({ width: 0.8, color: $r('app.color.dm_hairline') })
-              .borderRadius(11)
-              .onClick(() => this.navigate('settings'))
-
-            Button('返回主页', { type: ButtonType.Normal })
-              .height(36)
-              .padding({ left: 14, right: 14 })
-              .fontSize(12)
-              .fontColor($r('app.color.dm_accent'))
-              .backgroundColor($r('app.color.dm_accent_soft'))
-              .border({ width: 0.8, color: $r('app.color.dm_accent_border') })
-              .borderRadius(11)
-              .onClick(() => this.navigate('home'))
-          }
-        }
-        .width('36%')
-        .alignItems(HorizontalAlign.Start)
-
-        Column({ space: 12 }) {
-          Text('关于与隐私')
-            .fontSize(20)
-            .fontWeight(FontWeight.Medium)
-            .fontColor($r('app.color.dm_ink'))
-            .width('100%')
-
-          this.aboutCommitmentCard()
-          this.aboutPrivacyPolicyCard()
-        }
-        .width('64%')
-        .alignItems(HorizontalAlign.Start)
-      }
-      .width('100%')
-      .constraintSize({ maxWidth: 1000 })
-      .padding({ left: 28, right: 28, top: 18, bottom: 24 })
-      .alignItems(VerticalAlign.Top)
-    }
-  }
-
-  @Builder
-  private privacyConsentGate() {
-    Column() {
-      Column({ space: 0 }) {
-        Row({ space: 12 }) {
-          Image($r('app.media.app_icon'))
-            .width(44)
-            .height(44)
-            .borderRadius(10)
-            .objectFit(ImageFit.Cover)
-
-          Column({ space: 2 }) {
-            Text('欢迎使用 DeskMate')
-              .fontSize(17)
-              .fontWeight(FontWeight.Medium)
-              .fontColor($r('app.color.dm_ink'))
-            Text('隐私保护提示')
-              .fontSize(12)
-              .fontColor($r('app.color.dm_ink_secondary'))
-          }
-          .alignItems(HorizontalAlign.Start)
-          .layoutWeight(1)
-        }
-        .width('100%')
-        .padding({ left: 20, right: 20, top: 18, bottom: 14 })
-
-        Divider().color($r('app.color.dm_soft_hairline')).strokeWidth(0.8)
-
-        Scroll() {
-          Column({ space: 12 }) {
-            Row({ space: 6 }) {
-              Row()
-                .width(6)
-                .height(6)
-                .borderRadius(3)
-                .backgroundColor($r('app.color.dm_positive'))
-              Text('不联网 · 不收集个人信息 · 本地 USB 直连')
-                .fontSize(11.5)
-                .fontWeight(FontWeight.Medium)
-                .fontColor($r('app.color.dm_positive'))
-            }
-            .padding({ left: 10, right: 10, top: 5, bottom: 5 })
-            .backgroundColor($r('app.color.dm_positive_soft'))
-            .border({ width: 0.8, color: $r('app.color.dm_positive_border') })
-            .borderRadius(999)
-
-            Text('DeskMate 需配合电脑端主机通过 USB-C 数据线建立本地扩展屏会话。在您点击“同意并继续”之前，应用不会枚举 USB 配件或请求 USB 配件授权。')
-              .fontSize(13)
-              .lineHeight(19.5)
-              .fontColor($r('app.color.dm_ink_secondary'))
-
-            Column({ space: 8 }) {
-              ForEach(PRIVACY_CONSENT_HIGHLIGHTS, (item: PrivacySection, index: number) => {
-                Column({ space: 3 }) {
-                  Text(item.title)
-                    .fontSize(12.5)
-                    .fontWeight(FontWeight.Medium)
-                    .fontColor($r('app.color.dm_ink'))
-                  Text(item.body)
-                    .fontSize(12)
-                    .lineHeight(17.5)
-                    .fontColor($r('app.color.dm_ink_secondary'))
-                }
-                .width('100%')
-                .padding(11)
-                .backgroundColor($r('app.color.dm_canvas'))
-                .border({ width: 0.8, color: $r('app.color.dm_soft_hairline') })
-                .borderRadius(12)
-                .alignItems(HorizontalAlign.Start)
-              }, (item: PrivacySection, index: number) => `${index}:${item.title}`)
-            }
-            .width('100%')
-
-            Button(this.showConsentFullPolicy ? '收起完整隐私政策' : '查看完整隐私政策', { type: ButtonType.Normal })
-              .height(34)
-              .padding({ left: 12, right: 12 })
-              .fontSize(12)
-              .fontWeight(FontWeight.Medium)
-              .fontColor($r('app.color.dm_accent'))
-              .backgroundColor($r('app.color.dm_accent_soft'))
-              .border({ width: 0.8, color: $r('app.color.dm_accent_border') })
-              .borderRadius(999)
-              .onClick(() => {
-                this.showConsentFullPolicy = !this.showConsentFullPolicy;
-              })
-
-            if (this.showConsentFullPolicy) {
-              this.aboutPrivacyPolicyCard()
-            }
-
-            if (this.privacyDeclined) {
-              Column({ space: 4 }) {
-                Text('未同意隐私保护提示')
-                  .fontSize(12.5)
-                  .fontWeight(FontWeight.Medium)
-                  .fontColor($r('app.color.dm_warning'))
-                Text('当前不会枚举 USB 配件，也无法建立有线扩展屏连接。您可以随时点击下方“同意并继续”启用，或退出本应用。')
-                  .fontSize(12)
-                  .lineHeight(17.5)
-                  .fontColor($r('app.color.dm_ink_secondary'))
-              }
-              .width('100%')
-              .padding(12)
-              .backgroundColor($r('app.color.dm_warning_soft'))
-              .border({ width: 0.8, color: $r('app.color.dm_warning_border') })
-              .borderRadius(12)
-              .alignItems(HorizontalAlign.Start)
-            }
-          }
-          .width('100%')
-          .padding({ left: 20, right: 20, top: 14, bottom: 14 })
-          .alignItems(HorizontalAlign.Start)
-        }
-        .width('100%')
-        .constraintSize({ maxHeight: Math.max(220, this.windowHeightVp - this.safeTopVp - this.safeBottomVp - 240) })
-
-        Divider().color($r('app.color.dm_soft_hairline')).strokeWidth(0.8)
-
-        Row({ space: 10 }) {
-          Button('不同意', { type: ButtonType.Normal })
-            .layoutWeight(1)
-            .height(42)
-            .fontSize(13.5)
-            .fontWeight(FontWeight.Medium)
-            .fontColor($r('app.color.dm_ink_secondary'))
-            .backgroundColor($r('app.color.dm_subtle'))
-            .border({ width: 0.8, color: $r('app.color.dm_hairline') })
-            .borderRadius(999)
-            .onClick(() => this.declinePrivacyPolicy())
-
-          Button('同意并继续', { type: ButtonType.Normal })
-            .layoutWeight(1.4)
-            .height(42)
-            .fontSize(13.5)
-            .fontWeight(FontWeight.Medium)
-            .fontColor($r('app.color.dm_accent_fg'))
-            .backgroundColor($r('app.color.dm_accent'))
-            .borderRadius(999)
-            .onClick(() => this.acceptPrivacyPolicy())
-        }
-        .width('100%')
-        .padding({ left: 20, right: 20, top: 14, bottom: 16 })
-      }
-      .width('100%')
-      .constraintSize({ maxWidth: 540 })
-      .backgroundColor($r('app.color.dm_surface'))
-      .border({ width: 0.8, color: $r('app.color.dm_hairline') })
-      .borderRadius(20)
-      .clip(true)
-    }
-    .width('100%')
-    .height('100%')
-    .justifyContent(FlexAlign.Center)
-    .alignItems(HorizontalAlign.Center)
-    .padding({
-      left: 16,
-      right: 16,
-      top: Math.max(16, this.safeTopVp + 8),
-      bottom: Math.max(16, this.safeBottomVp + 8)
+  private settingsViewNode(compact: boolean) {
+    SettingsView({
+      compact: compact,
+      windowWidthVp: this.windowWidthVp,
+      isPhone: this.isPhone,
+      showFps: this.showFps,
+      preferredCodec: this.preferredCodec,
+      preferredRefreshHz: this.preferredRefreshHz,
+      preferredResolution: this.preferredResolution,
+      customWidth: this.customWidth,
+      customHeight: this.customHeight,
+      customWidthDraft: this.customWidthDraft,
+      customHeightDraft: this.customHeightDraft,
+      customResolutionError: this.customResolutionError,
+      safeAreaMode: this.safeAreaMode,
+      activeCodec: this.activeCodec,
+      activeResolution: this.activeResolution,
+      pendingReconnect: this.hasPendingReconnectChange(),
+      appVersionName: this.appVersionName,
+      appVersionCode: this.appVersionCode,
+      appBundleName: this.appBundleName,
+      onToggleShowFps: (enabled: boolean) => {
+        this.showFps = enabled;
+      },
+      onSelectSafeArea: (mode: string) => this.selectSafeAreaMode(mode),
+      onSelectCodec: (codec: string) => this.selectCodec(codec),
+      onSelectResolution: (key: string) => this.selectResolution(key),
+      onCustomWidthChange: (val: string) => {
+        this.customWidthDraft = val;
+        this.customResolutionError = '';
+      },
+      onCustomHeightChange: (val: string) => {
+        this.customHeightDraft = val;
+        this.customResolutionError = '';
+      },
+      onApplyCustomResolution: () => this.applyCustomResolution(),
+      onSelectRefreshHz: (encodedHz: number) => this.selectRefreshHz(encodedHz),
+      onReconnect: () => this.triggerReconnect(false),
+      onOpenDiagnostics: () => this.navigate('diagnostics'),
+      onReconnectUsb: () => this.handleReconnectUsbAction()
     })
-    .backgroundColor($r('app.color.dm_canvas'))
-    .zIndex(2)
   }
 
   @Builder
@@ -2807,23 +1218,72 @@ struct Index {
 
       Divider().color($r('app.color.dm_hairline')).strokeWidth(0.8)
 
-      Scroll() {
+      if (!this.isCompactLayout() && this.page === 'settings') {
         Column() {
-          if (this.page === 'home') {
-            this.homeContent()
-          } else if (this.page === 'settings') {
-            this.settingsContent()
-          } else if (this.page === 'about') {
-            this.aboutContent()
-          } else {
-            this.diagnosticsContent()
-          }
+          this.settingsViewNode(false)
         }
         .width('100%')
+        .layoutWeight(1)
+        .alignItems(HorizontalAlign.Center)
+      } else {
+        Scroll() {
+          Column() {
+            if (this.page === 'home') {
+              HomeView({
+                compact: this.isCompactLayout(),
+                isPhone: this.isPhone,
+                linkState: this.link.state,
+                frameReady: this.frameReady,
+                disconnected: this.isDisconnected(),
+                peerDisconnected: this.isPeerDisconnected(),
+                fps: this.fps,
+                bitrateMbps: this.bitrateMbps,
+                activeCodec: this.activeCodec,
+                activeResolution: this.activeResolution,
+                preferredCodec: this.preferredCodec,
+                statusTitleText: this.statusTitle(),
+                statusDetailText: this.statusDetail(),
+                onRetryUsb: () => this.accessoryLink.retry(),
+                onReconnect: () => this.triggerReconnect(false),
+                onEnterDisplay: () => this.navigate('display'),
+                onOpenSettings: () => this.navigate('settings'),
+                onOpenDiagnostics: () => this.navigate('diagnostics')
+              })
+            } else if (this.page === 'settings') {
+              this.settingsViewNode(true)
+            } else if (this.page === 'about') {
+              AboutContentView({
+                compact: this.isCompactLayout(),
+                appVersionName: this.appVersionName,
+                appVersionCode: this.appVersionCode,
+                appBundleName: this.appBundleName,
+                onNavigateSettings: () => this.navigate('settings'),
+                onNavigateHome: () => this.navigate('home')
+              })
+            } else {
+              DiagnosticsView({
+                compact: this.isCompactLayout(),
+                isPhone: this.isPhone,
+                linkState: this.link.state,
+                frameReady: this.frameReady,
+                disconnected: this.isDisconnected(),
+                peerDisconnected: this.isPeerDisconnected(),
+                fps: this.fps,
+                activeCodec: this.activeCodec,
+                activeResolution: this.activeResolution,
+                rows: this.diagnosticRows(),
+                onReconnectUsb: () => this.handleReconnectUsbAction(),
+                onBackSettings: () => this.navigate('settings'),
+                onBackHome: () => this.navigate('home')
+              })
+            }
+          }
+          .width('100%')
+        }
+        .width('100%')
+        .layoutWeight(1)
+        .align(!this.isCompactLayout() && this.page === 'home' ? Alignment.Center : Alignment.Top)
       }
-      .width('100%')
-      .layoutWeight(1)
-      .align(!this.isCompactLayout() && this.page === 'home' ? Alignment.Center : Alignment.Top)
 
       Divider().color($r('app.color.dm_hairline')).strokeWidth(0.8)
 
@@ -2887,15 +1347,6 @@ struct Index {
     return this.page === 'display' ? this.currentDisplayViewport().topVp : 0;
   }
 
-  private displayHudPadding(): Padding {
-    const viewport: DisplayViewport = this.currentDisplayViewport();
-    return {
-      left: Math.max(14, viewport.safeLeftVp + 6),
-      right: Math.max(14, viewport.safeRightVp + 6),
-      top: Math.max(10, viewport.safeTopVp + 8)
-    };
-  }
-
   build() {
     Stack({ alignContent: Alignment.TopStart }) {
       XComponent({
@@ -2912,113 +1363,42 @@ struct Index {
         .backgroundColor('#000000')
 
       if (!this.privacyAccepted) {
-        this.privacyConsentGate()
+        PrivacyConsentGate({
+          windowHeightVp: this.windowHeightVp,
+          safeTopVp: this.safeTopVp,
+          safeBottomVp: this.safeBottomVp,
+          privacyDeclined: this.privacyDeclined,
+          showConsentFullPolicy: this.showConsentFullPolicy,
+          onToggleFullPolicy: () => {
+            this.showConsentFullPolicy = !this.showConsentFullPolicy;
+          },
+          onAccept: () => this.acceptPrivacyPolicy(),
+          onDecline: () => this.declinePrivacyPolicy()
+        })
       } else if (this.page !== 'display') {
         this.shell()
       } else {
-        Row({ space: 8 }) {
-          if (this.controlsExpanded) {
-            Button('← 返回主页', { type: ButtonType.Normal })
-              .height(this.isPhone ? 34 : 38)
-              .padding({ left: this.isPhone ? 12 : 14, right: this.isPhone ? 12 : 14 })
-              .fontSize(this.isPhone ? 12 : 12.5)
-              .fontWeight(FontWeight.Medium)
-              .fontColor('#F4F4F5')
-              .backgroundColor('#DB181A1E')
-              .border({ width: 0.8, color: '#26FFFFFF' })
-              .borderRadius(999)
-              .onClick(() => this.navigate('home'))
+        DisplayHudOverlay({
+          isPhone: this.isPhone,
+          controlsExpanded: this.controlsExpanded,
+          showFps: this.showFps,
+          rxFps: this.rxFps,
+          fps: this.fps,
+          bitrateMbps: this.bitrateMbps,
+          activeCodec: this.activeCodec,
+          activeResolution: this.activeResolution,
+          dropRatePct: this.dropRatePct,
+          linkRttMs: this.linkRttMs,
+          decodeAvgMs: this.decodeAvgMs,
+          batteryLevel: this.batteryLevel,
+          padLeft: Math.max(14, this.currentDisplayViewport().safeLeftVp + 6),
+          padRight: Math.max(14, this.currentDisplayViewport().safeRightVp + 6),
+          padTop: Math.max(10, this.currentDisplayViewport().safeTopVp + 8),
+          onReturnHome: () => this.navigate('home'),
+          onToggleControls: () => {
+            this.controlsExpanded = !this.controlsExpanded;
           }
-          Button({ type: ButtonType.Normal }) {
-            SymbolGlyph(this.controlsExpanded ? $r('sys.symbol.chevron_up') : $r('sys.symbol.chevron_down'))
-              .fontSize(this.isPhone ? 16 : 17).fontColor(['#F4F4F5'])
-          }
-          .width(this.isPhone ? 34 : 38)
-          .height(this.isPhone ? 34 : 38)
-          .borderRadius(999)
-          .backgroundColor('#DB181A1E')
-          .border({ width: 0.8, color: '#26FFFFFF' })
-          .accessibilityText(this.controlsExpanded ? '收起显示工具栏' : '展开显示工具栏')
-          .onClick(() => { this.controlsExpanded = !this.controlsExpanded; })
-
-          Blank()
-
-          if (this.showFps) {
-            Column({ space: this.isPhone ? 3 : 4 }) {
-              Row({ space: this.isPhone ? 6 : 9 }) {
-                Row()
-                  .width(6)
-                  .height(6)
-                  .borderRadius(3)
-                  .backgroundColor('#4F8BFF')
-                Row({ space: 3 }) {
-                  Text(`Rx ${this.rxFps} / Rd ${this.fps}`)
-                    .fontSize(this.isPhone ? 11 : 12.5)
-                    .fontWeight(FontWeight.Bold)
-                    .fontColor('#4F8BFF')
-                  Text('FPS')
-                    .fontSize(this.isPhone ? 9.5 : 10.5)
-                    .fontColor('#A1A1AA')
-                }
-                Divider().vertical(true).height(11).color('#3F3F46')
-                Row({ space: 3 }) {
-                  Text(`${this.bitrateMbps.toFixed(1)}`)
-                    .fontSize(this.isPhone ? 11 : 12.5)
-                    .fontWeight(FontWeight.Bold)
-                    .fontColor('#F4F4F5')
-                  Text('Mbps')
-                    .fontSize(this.isPhone ? 9.5 : 10.5)
-                    .fontColor('#A1A1AA')
-                }
-                Divider().vertical(true).height(11).color('#3F3F46')
-                Text(this.activeCodec.length > 0 ? this.activeCodec : '--')
-                  .fontSize(this.isPhone ? 10.5 : 11.5)
-                  .fontWeight(FontWeight.Medium)
-                  .fontColor('#F4F4F5')
-                if (this.activeResolution.length > 0) {
-                  Divider().vertical(true).height(11).color('#3F3F46')
-                  Text(this.activeResolution)
-                    .fontSize(this.isPhone ? 10.5 : 11.5)
-                    .fontColor('#A1A1AA')
-                }
-              }
-              Row({ space: this.isPhone ? 6 : 9 }) {
-                Text(`丢帧 ${this.dropRatePct.toFixed(2)}%`)
-                  .fontSize(this.isPhone ? 10 : 11)
-                  .fontColor(this.dropRatePct > 0 ? '#F87171' : '#A1A1AA')
-                Divider().vertical(true).height(10).color('#3F3F46')
-                Text(`链路 ${this.linkRttMs >= 0 ? this.linkRttMs.toFixed(1) + ' ms' : '--'}`)
-                  .fontSize(this.isPhone ? 10 : 11)
-                  .fontColor('#34D399')
-                Divider().vertical(true).height(10).color('#3F3F46')
-                Text(`解码 ${this.decodeAvgMs >= 0 ? this.decodeAvgMs.toFixed(2) + ' ms' : '--'}`)
-                  .fontSize(this.isPhone ? 10 : 11)
-                  .fontColor('#C084FC')
-                if (this.batteryLevel >= 0) {
-                  Divider().vertical(true).height(10).color('#3F3F46')
-                  Text(`电量 ${this.batteryLevel}%`)
-                    .fontSize(this.isPhone ? 10 : 11)
-                    .fontColor('#86EFAC')
-                }
-              }
-            }
-            .alignItems(HorizontalAlign.End)
-            .padding({
-              left: this.isPhone ? 10 : 14,
-              right: this.isPhone ? 10 : 14,
-              top: this.isPhone ? 6 : 7,
-              bottom: this.isPhone ? 6 : 7
-            })
-            .backgroundColor('#DB181A1E')
-            .borderRadius(14)
-            .border({ width: 0.8, color: '#26FFFFFF' })
-            .hitTestBehavior(HitTestMode.None)
-          }
-        }
-        .width('100%')
-        .padding(this.displayHudPadding())
-        .hitTestBehavior(HitTestMode.Transparent)
-        .zIndex(2)
+        })
       }
     }
     .width('100%')

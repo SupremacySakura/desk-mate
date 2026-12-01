@@ -57,7 +57,11 @@ app/src/main/cpp/client_engine.cpp         DeviceSession、输入队列、Surfac
 app/src/main/cpp/video_decoder.cpp         AMediaCodec 双线程低延迟解码 → Surface
 app/src/main/java/.../AccessoryLink.java   USB 权限与 handle 所有权
 app/src/main/java/.../DeviceLayout.java    平板/手机形态判断、竖屏/自动横屏、挖孔/R 角安全区视口与异比例等比适配计算
-app/src/main/java/.../MainActivity.java    Quiet Squircle 四页响应式 UI、输出分辨率/画面安全区设置、SurfaceView 与 MotionEvent
+app/src/main/java/.../UiModels.java        UI 状态、调色板与设置分类模型
+app/src/main/java/.../MainActivity.java    活动生命周期、导航框架、SurfaceView 与 MotionEvent
+app/src/main/java/.../*Section.java        首页（HomeSection）、分类设置页（SettingsSection）、诊断页（DiagnosticsSection）
+app/src/main/java/.../DisplayHudController.java  全屏双行性能浮窗与工具栏控制器
+app/src/main/java/.../SettingsCategoryIconView.java  设置分类矢量图标视图
 ```
 
 ## 约束

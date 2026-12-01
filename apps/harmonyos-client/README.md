@@ -52,7 +52,9 @@ make device-foreground HDC=$HDC BUNDLE=com.supremacy.deskmate
 ```text
 entry/src/main/ets/deskmate/AccessoryLink.ets   ArkTS 侧 USB 授权、handle 所有权
 entry/src/main/ets/deskmate/DeviceLayout.ets    平板/手机形态判断、安全区视口与异比例等比适配计算
-entry/src/main/ets/pages/Index.ets              首页、设置（含输出分辨率/安全区/刷新率）、诊断与常驻 XComponent Surface
+entry/src/main/ets/deskmate/UiModels.ets        UI 状态、预设选项与设置分类模型
+entry/src/main/ets/pages/Index.ets              主页面状态容器、生命周期与常驻 XComponent Surface
+entry/src/main/ets/components/                  首页、分类设置页、诊断页、关于页、全屏浮窗与连接示意图组件
 entry/src/main/cpp/device_engine.cpp            会话、调度、输入采集、首选输出分辨率协商
 entry/src/main/cpp/video_decoder.cpp            OH_VideoDecoder → Surface
 entry/src/main/cpp/fd_byte_io.hpp               以 POLLIN 为许可的字节 I/O

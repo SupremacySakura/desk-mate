@@ -44,6 +44,11 @@ if(WIN32)
         src/host_controller.cpp
         src/input_injector.cpp
         src/studio_ui.cpp
+        src/studio_ui_primitives.cpp
+        src/studio_ui_overview.cpp
+        src/studio_ui_devices.cpp
+        src/studio_ui_settings.cpp
+        src/studio_ui_popover.cpp
         src/updater.cpp
         resources/DeskMateHost.rc
     )

@@ -15,6 +15,10 @@
 - **客户端全屏性能浮窗与诊断遥测升级（HarmonyOS & Android）**：将全屏悬浮胶囊升级为紧凑双行布局，并在悬浮窗与诊断页同步展示 **Rx / Rd FPS**（接收/渲染帧率）、**实时丢帧率（%）**、**USB 链路往返延迟（RTT，ms）**、**客户端硬件解码耗时（EMA 平均，ms）** 与 **设备电量（%）**；客户端硬解器按帧 PTS 统计输入至输出耗时，并每 1 秒主动探测链路 RTT，诊断快照同步导出 `decodeAvgMs` 与 `linkRttMs`。
 - **核心协议双向 `ClockSync` 支持（`core/`）**：复用既有 28 字节 `MessageType::Clock (0x05)` 载荷（不改动包头格式与 `proto_rev`），为 `DeviceSession` 新增 `request_clock_sync()` 与 `clock_estimate()`，并在 `HostSession` 中回复设备端发起的 `ClockMessageKind::Request`；对旧版主控端完全向后兼容（旧版静默忽略请求，客户端回退显示 `--`）。
 
+### ⚡ 体验优化与工程重构
+- **移动端设置页分类重排（HarmonyOS & Android）**：重构设备端设置页为分区布局——平板横屏与竖屏统一采用左侧分类导航 + 右侧分组卡片，手机端采用纵向手风琴折叠分组（默认展开「视频」分类），完整保留既有分辨率、帧率、安全区、触控与性能浮窗等设置项及本地持久化逻辑。
+- **四端 UI 文件模块化拆分（HarmonyOS / Android / macOS / Windows）**：在不改动界面布局与功能行为的前提下，将单文件过长的 UI 页面按页面与组件拆分为独立文件：HarmonyOS `Index.ets`（3,308 → 1,408 行，拆分出 `UiModels.ets` 与 `components/*`）、Android `MainActivity.java`（3,418 → 1,760 行，拆分出 `UiModels` / `*Section` / `DisplayHudController` / `SettingsCategoryIconView`）、macOS `HostWindow.swift`（1,934 → 136 行，拆分出 `HostWindowState` 与各页扩展文件）及 Windows `studio_ui.cpp`（4,660 → 1,067 行，拆分出 `studio_ui_internal.hpp` 与 `studio_ui_{primitives,overview,devices,settings,popover}.cpp` 并同步更新 `CMakeLists.txt`）。
+
 ---
 
 ## [v1.10.0] - 2026-11-30

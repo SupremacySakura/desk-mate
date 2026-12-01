@@ -1,0 +1,97 @@
+import AppKit
+import SwiftUI
+
+struct DisplayChoice: Identifiable, Equatable {
+    let id: UInt32
+    let title: String
+}
+
+struct ActiveDisplaySessionState: Identifiable, Equatable {
+    let linkID: UInt64
+    let deviceID: String
+    let deviceName: String
+    let state: String
+    let badge: String
+    let linked: Bool
+    let streaming: Bool
+    let streamSummary: String
+    let position: DisplayPosition
+    let liveFps: Int
+    let liveBitrateMbps: Double
+    let inputEventCount: Int
+    let displayID: UInt32?
+    let error: String?
+
+    var id: UInt64 { linkID }
+}
+
+struct HostWindowState: Equatable {
+    var title = "等待设备连接"
+    var guidance = "打开设备上的 DeskMate，再接上 USB 数据线。"
+    var badge = "未连接"
+    var linked = false
+    var serviceRunning = true
+    var autoStartService = true
+    var launchAtLogin = false
+    var loginItemNeedsApproval = false
+    var loginItemSummary = ""
+    var loginItemError: String? = nil
+    var pairedDevices: [PairedDevice] = []
+    var activeSessions: [ActiveDisplaySessionState] = []
+    var topologyDisplays: [TopologyDisplayItem] = []
+    var selectedLinkID: UInt64? = nil
+    var connectedDeviceIDs: Set<String> = []
+    var connectedDeviceID: String? = nil
+    var onlineDeviceIDs: Set<String> = []
+    var connectedDeviceName: String? = nil
+    var blockedDeviceNames: [String] = []
+    var blockedDeviceName: String? = nil
+    var manuallyDisconnectedDeviceIDs: Set<String> = []
+    var manuallyDisconnectedDeviceNames: [String] = []
+    var passivelyDisconnectedDeviceIDs: Set<String> = []
+    var passivelyDisconnectedDeviceNames: [String] = []
+    var lastPassiveDisconnectError: String? = nil
+    var source = "自动创建虚拟显示器"
+    var streamSummary = ""
+    var video = "等待连接"
+    var input = "未开启"
+    var screenPermission = false
+    var inputPermission = false
+    var videoEnabled = true
+    var inputEnabled = false
+    var audioTargetDeviceIDs: Set<String> = []
+    var audioMuteHost = false
+    var audioActive = false
+    var audioError: String? = nil
+    var touchInputMode: TouchInputMode = .compatibleGestures
+    var touchCapability = TouchCapabilityStatus(
+        virtualHIDAvailable: false,
+        fallbackActive: false,
+        activeBackendLabel: "兼容手势映射",
+        statusDetail: ""
+    )
+    var autoVirtualDisplay = true
+    var position: DisplayPosition = .right
+    var negotiatedRefreshLabel = ""
+    var liveFps = 0
+    var liveBitrateMbps = 0.0
+    var inputEventCount = 0
+    var choices: [DisplayChoice] = []
+    var selected: UInt32?
+    var fixedSource = false
+    var needsRestart = false
+    var canRetry = false
+    var update = UpdateStateSnapshot()
+    var diagnostic = ""
+}
+
+final class HostWindowModel: ObservableObject {
+    @Published var state = HostWindowState()
+    @Published var page: HostWindow.Page = .display
+    @Published var showDiagnostics = false
+    @Published var copiedDiagnostics = false
+    @Published var renamingDeviceID: String? = nil
+    @Published var renameDraft: String = ""
+    @Published var mirrorDraft: String = ""
+    let topologyInteraction = TopologyInteractionModel()
+}
