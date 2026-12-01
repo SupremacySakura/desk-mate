@@ -176,7 +176,7 @@ void VideoDecoder::OnNeedInputBuffer(OH_AVCodec *, std::uint32_t index,
 }
 
 void VideoDecoder::OnNewOutputBuffer(OH_AVCodec *, std::uint32_t index,
-                                     OH_AVBuffer *, void *user_data)
+                                     OH_AVBuffer *buffer, void *user_data)
 {
     auto *self = static_cast<VideoDecoder *>(user_data);
     if (self == nullptr) {
@@ -189,6 +189,13 @@ void VideoDecoder::OnNewOutputBuffer(OH_AVCodec *, std::uint32_t index,
     Event event;
     event.kind = Event::Kind::OutputReady;
     event.index = index;
+    event.ready_ns = NowNs();
+    if (buffer != nullptr) {
+        OH_AVCodecBufferAttr attr{};
+        if (OH_AVBuffer_GetBufferAttr(buffer, &attr) == AV_ERR_OK) {
+            event.pts_us = attr.pts;
+        }
+    }
     self->Enqueue(event);
 }
 
@@ -265,6 +272,9 @@ bool VideoDecoder::DestroyCodec()
         waiting_for_keyframe_ = false;
         input_ready_.clear();
         events_.clear();
+        inflight_pts_ns_.clear();
+        decode_ema_ms_ = -1.0;
+        stats_.decode_avg_ms = -1.0;
     }
     return result == AV_ERR_OK;
 }
@@ -310,6 +320,9 @@ bool VideoDecoder::Open(const DecoderConfig &config, void *native_window)
         win_out_min_ns_ = 0;
         win_out_max_ns_ = 0;
         win_out_sum_ns_ = 0;
+        inflight_pts_ns_.clear();
+        decode_ema_ms_ = -1.0;
+        stats_.decode_avg_ms = -1.0;
     }
     open_.store(true, std::memory_order_release);
     control_thread_ = std::thread([this] { ControlLoop(); });
@@ -486,9 +499,14 @@ bool VideoDecoder::PushOne(const PendingFrame &frame, std::uint32_t index,
         }
         return false;
     }
+    const std::int64_t pushed_ns = NowNs();
     std::lock_guard lock(mutex_);
     consecutive_errors_ = 0;
     ++stats_.input_buffers;
+    if (inflight_pts_ns_.size() >= 64) {
+        inflight_pts_ns_.pop_front();
+    }
+    inflight_pts_ns_.emplace_back(frame.pts_us, pushed_ns);
     return true;
 }
 
@@ -585,6 +603,26 @@ void VideoDecoder::DrainEventsAndPump()
                         std::lock_guard lock(mutex_);
                         consecutive_errors_ = 0;
                         ++stats_.frames_rendered;
+                        if (event.ready_ns > 0 && !inflight_pts_ns_.empty()) {
+                            for (auto it = inflight_pts_ns_.begin();
+                                 it != inflight_pts_ns_.end(); ++it) {
+                                if (it->first == event.pts_us) {
+                                    const double sample_ms =
+                                        static_cast<double>(event.ready_ns - it->second) /
+                                        1'000'000.0;
+                                    if (sample_ms >= 0.0 && sample_ms < 500.0) {
+                                        decode_ema_ms_ = (decode_ema_ms_ < 0.0)
+                                                             ? sample_ms
+                                                             : (decode_ema_ms_ * 0.8 +
+                                                                sample_ms * 0.2);
+                                        stats_.decode_avg_ms = decode_ema_ms_;
+                                    }
+                                    inflight_pts_ns_.erase(inflight_pts_ns_.begin(),
+                                                           std::next(it));
+                                    break;
+                                }
+                            }
+                        }
                         if (win_start_ns_ == 0) {
                             win_start_ns_ = now_ns;
                         }

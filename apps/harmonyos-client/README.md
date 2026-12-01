@@ -58,10 +58,11 @@ entry/src/main/cpp/video_decoder.cpp            OH_VideoDecoder → Surface
 entry/src/main/cpp/fd_byte_io.hpp               以 POLLIN 为许可的字节 I/O
 ```
 
-## 显示与分辨率设置
+## 显示、分辨率与性能浮窗
 
 - **输出分辨率**：在「系统设置 → 输出分辨率」提供 **自适应**（默认跟随屏幕/安全区净像素）、6 档常用预设（`1280×720`、`1920×1080`、`1920×1200`、`2560×1440`、`2560×1600`、`2160×1440`）与 **自定义** 宽高输入（校验范围 `640–3840 × 480–2160`、宽高比 `≤ 3.5:1`、横屏偶数对齐），通过 N-API `setPreferredResolution()` 下发给 `DeviceEngine` 并在重连后生效。
 - **画面安全区**：提供 **自动避让 / 对称居中 / 全屏铺满** 三档切换；在「全屏铺满」下仅清零安全区边距，仍按实际协商分辨率（`activeResolution`）等比居中显示以避免异比例拉伸。
+- **全屏性能浮窗与诊断遥测**：全屏右上角双行悬浮胶囊与诊断页实时展示 **Rx / Rd FPS**（接收/渲染帧率）、**实时丢帧率（%）**、**码率**、**USB 链路往返延迟（RTT，ms）**、**硬件解码耗时（ms）**、**协商分辨率**与**本机电量（%）**。其中 `video_decoder.cpp` 按帧 PTS 统计 `OH_VideoDecoder` 输入至输出的 EMA 平均解码耗时，`device_engine.cpp` 每秒调用 `DeviceSession::request_clock_sync()` 探测链路 RTT 并在快照 JSON 中导出 `decodeAvgMs` / `linkRttMs`，ArkTS 侧通过 `@kit.BasicServicesKit` 的 `batteryInfo` 每 15 秒轮询设备电量。
 
 ## 已知限制
 

@@ -121,6 +121,8 @@ private:
     std::string negotiated_;
     std::string active_codec_;
     std::string active_resolution_;
+    double link_rtt_ms_ = -1.0;
+    std::chrono::steady_clock::time_point last_clock_sync_{};
     VideoDecoder::Stats decoder_stats_{};
 };
 

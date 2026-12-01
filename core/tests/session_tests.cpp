@@ -2195,6 +2195,22 @@ void test_clock_exchange_over_session_messages_produces_estimate() {
   CHECK_EQ(device_clock_packets, 1U);
 }
 
+void test_device_initiated_clock_sync_reports_rtt() {
+  SessionPair pair(default_host_config(), default_device_config());
+  drive_to_streaming_with_first_idr(pair);
+
+  CHECK_EQ(pair.device.request_clock_sync(), SessionCommandStatus::Ok);
+  pair.device.pump();
+  pair.clock.advance_ns(500'000ULL);
+  pair.host.pump();
+  pair.clock.advance_ns(700'000ULL);
+  pair.device.pump();
+
+  CHECK(pair.device.clock_estimate().has_value());
+  CHECK_EQ(pair.device.clock_estimate()->rtt_ns, 1'200'000ULL);
+  CHECK_EQ(pair.device.clock_estimate()->sample_count, 1U);
+}
+
 void test_lock_and_unlock_publish_distinct_states_and_require_resume() {
   RecordingHostBoundary host_boundary;
   SessionPair pair(default_host_config(), default_device_config(), nullptr,
@@ -4068,6 +4084,8 @@ int main() {
        test_four_timestamp_clock_estimator_reports_offset_rtt_drift_and_bound},
       {"clock exchange over session messages produces estimate",
        test_clock_exchange_over_session_messages_produces_estimate},
+      {"device initiated clock sync reports rtt",
+       test_device_initiated_clock_sync_reports_rtt},
       {"lock and unlock publish distinct states and require resume",
        test_lock_and_unlock_publish_distinct_states_and_require_resume},
       {"lock during handshake stays paused and blocks resume",

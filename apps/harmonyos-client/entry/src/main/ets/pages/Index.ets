@@ -27,6 +27,7 @@ import {
 } from '../deskmate/PrivacyContent';
 import native from 'libdeskmate_device.so';
 import { bundleManager } from '@kit.AbilityKit';
+import { batteryInfo } from '@kit.BasicServicesKit';
 import { display, UIContext, window } from '@kit.ArkUI';
 
 PersistentStorage.persistProp('deskMateShowFps', false);
@@ -64,6 +65,8 @@ interface EngineSnapshot {
   decoderOutAvgGapMs?: number;
   decoderOutMaxGapMs?: number;
   decoderFrames5s?: number;
+  decodeAvgMs?: number;
+  linkRttMs?: number;
   decoderOpens: number;
   inputSent: number;
   inputRejected: number;
@@ -444,7 +447,12 @@ struct Index {
   @State private appVersionCode: number = FALLBACK_VERSION_CODE;
   @State private appBundleName: string = FALLBACK_BUNDLE_NAME;
   @State private fps: number = 0;
+  @State private rxFps: number = 0;
+  @State private dropRatePct: number = 0;
   @State private bitrateMbps: number = 0;
+  @State private decodeAvgMs: number = -1;
+  @State private linkRttMs: number = -1;
+  @State private batteryLevel: number = -1;
   @State private activeCodec: string = '';
   @State private activeResolution: string = '';
   @State private droppedFrames: number = 0;
@@ -493,7 +501,11 @@ struct Index {
         this.frameReady = false;
         this.enteredThisLink = false;
         this.fps = 0;
+        this.rxFps = 0;
+        this.dropRatePct = 0;
         this.bitrateMbps = 0;
+        this.decodeAvgMs = -1;
+        this.linkRttMs = -1;
         this.activeCodec = '';
         this.activeResolution = '';
         this.droppedFrames = 0;
@@ -502,6 +514,8 @@ struct Index {
         this.resolutionChangedWhileConnected = false;
         this.safeAreaChangedWhileConnected = false;
         this.lastRendered = 0;
+        this.lastReceived = 0;
+        this.lastDropped = 0;
         this.lastRxBytes = 0;
         this.lastSampleAt = 0;
         this.lastRenderProgressAt = 0;
@@ -522,8 +536,11 @@ struct Index {
     });
   private refreshTimer: number = -1;
   private lastRendered: number = 0;
+  private lastReceived: number = 0;
+  private lastDropped: number = 0;
   private lastRxBytes: number = 0;
   private lastSampleAt: number = 0;
+  private lastBatterySampleAt: number = 0;
   private lastRenderProgressAt: number = 0;
   private lastRenderedObserved: number = 0;
   private lastFramesReceivedObserved: number = 0;
@@ -886,8 +903,14 @@ struct Index {
     this.syncPreferredResolutionToNative();
     this.frameReady = false;
     this.fps = 0;
+    this.rxFps = 0;
+    this.dropRatePct = 0;
     this.bitrateMbps = 0;
+    this.decodeAvgMs = -1;
+    this.linkRttMs = -1;
     this.lastRendered = 0;
+    this.lastReceived = 0;
+    this.lastDropped = 0;
     this.lastRxBytes = 0;
     this.lastSampleAt = 0;
     this.lastRenderedObserved = 0;
@@ -939,7 +962,11 @@ struct Index {
           parsed.session === 'failed') {
         this.frameReady = false;
         this.fps = 0;
+        this.rxFps = 0;
+        this.dropRatePct = 0;
         this.bitrateMbps = 0;
+        this.decodeAvgMs = -1;
+        this.linkRttMs = -1;
         if (this.page === 'display') {
           this.enteredThisLink = false;
           this.displayReconnectPending = false;
@@ -1076,9 +1103,26 @@ struct Index {
     this.stopAccessoryServices();
   }
 
+  private refreshBatteryLevel(force: boolean = false): void {
+    const now: number = Date.now();
+    if (!force && this.lastBatterySampleAt > 0 && (now - this.lastBatterySampleAt) < 15000) {
+      return;
+    }
+    this.lastBatterySampleAt = now;
+    try {
+      const soc: number = batteryInfo.batterySOC;
+      if (Number.isFinite(soc) && soc >= 0 && soc <= 100) {
+        this.batteryLevel = Math.round(soc);
+      }
+    } catch (error) {
+      // Keep previous battery level if query fails.
+    }
+  }
+
   aboutToAppear(): void {
     this.isDisappeared = false;
     this.loadBundleMetadata();
+    this.refreshBatteryLevel(true);
     this.reportDisplayMetricsSync();
     const metricsReady: Promise<void> = this.reportDisplayMetricsAsync();
     this.customWidthDraft = `${this.customWidth}`;
@@ -1141,7 +1185,11 @@ struct Index {
   private updateTelemetry(parsed: EngineSnapshot | undefined): void {
     if (parsed === undefined) {
       this.fps = 0;
+      this.rxFps = 0;
+      this.dropRatePct = 0;
       this.bitrateMbps = 0;
+      this.decodeAvgMs = -1;
+      this.linkRttMs = -1;
       this.activeCodec = '';
       this.activeResolution = '';
       this.droppedFrames = 0;
@@ -1149,13 +1197,26 @@ struct Index {
     }
     this.activeCodec = parsed.codec || '';
     this.activeResolution = parsed.resolution || '';
-    this.droppedFrames = (parsed.framesDropped || 0) + (parsed.decoderDropped || 0);
+    const totalDropped: number = (parsed.framesDropped || 0) + (parsed.decoderDropped || 0);
+    this.droppedFrames = totalDropped;
+    this.decodeAvgMs = (parsed.decodeAvgMs !== undefined && parsed.decodeAvgMs >= 0)
+      ? parsed.decodeAvgMs
+      : -1;
+    this.linkRttMs = (parsed.linkRttMs !== undefined && parsed.linkRttMs >= 0)
+      ? parsed.linkRttMs
+      : -1;
+    this.refreshBatteryLevel(false);
 
     const now: number = Date.now();
     const rendered: number = parsed.decoderRendered || 0;
+    const received: number = parsed.framesReceived || 0;
     const rxBytes: number = parsed.rxBytes || 0;
-    if (this.lastSampleAt === 0 || rendered < this.lastRendered || rxBytes < this.lastRxBytes) {
+    if (this.lastSampleAt === 0 || rendered < this.lastRendered ||
+        received < this.lastReceived || totalDropped < this.lastDropped ||
+        rxBytes < this.lastRxBytes) {
       this.lastRendered = rendered;
+      this.lastReceived = received;
+      this.lastDropped = totalDropped;
       this.lastRxBytes = rxBytes;
       this.lastSampleAt = now;
       return;
@@ -1165,10 +1226,17 @@ struct Index {
       return;
     }
     const frameDelta: number = rendered - this.lastRendered;
+    const rxDelta: number = received - this.lastReceived;
+    const dropDelta: number = Math.max(0, totalDropped - this.lastDropped);
     const byteDelta: number = rxBytes - this.lastRxBytes;
     this.fps = Math.round(frameDelta * 1000 / elapsedMs);
+    this.rxFps = Math.round(rxDelta * 1000 / elapsedMs);
+    const denom: number = rxDelta + dropDelta;
+    this.dropRatePct = denom > 0 ? (dropDelta * 100 / denom) : 0;
     this.bitrateMbps = (byteDelta * 8) / (elapsedMs * 1000);
     this.lastRendered = rendered;
+    this.lastReceived = received;
+    this.lastDropped = totalDropped;
     this.lastRxBytes = rxBytes;
     this.lastSampleAt = now;
   }
@@ -1176,6 +1244,9 @@ struct Index {
   private navigate(page: Page): void {
     this.controlsExpanded = false;
     this.page = page;
+    if (page === 'display') {
+      this.refreshBatteryLevel(true);
+    }
     this.syncTouchCapture();
     this.syncWindowPresentation();
   }
@@ -1355,7 +1426,8 @@ struct Index {
       { label: '会话阶段', value: parsed.session },
       { label: '协商编码', value: `${parsed.codec || '未协商'}（偏好：${this.codecDisplayName(parsed.preferredCodec || this.preferredCodec)}）` },
       { label: '输出规格', value: `${parsed.resolution || parsed.profile || '未协商'}（目标：${resTargetLabel} · ${refreshLabel} / 屏幕 ${parsed.displayResolution || ''}@${parsed.displayRefreshHz || 0}Hz）` },
-      { label: '实时性能', value: `${this.fps} FPS · ${this.bitrateMbps.toFixed(1)} Mbps` },
+      { label: '实时性能', value: `Rx ${this.rxFps} / Rd ${this.fps} FPS · ${this.bitrateMbps.toFixed(1)} Mbps · 丢帧 ${this.dropRatePct.toFixed(2)}%` },
+      { label: '链路与解码延迟', value: `USB RTT ${this.linkRttMs >= 0 ? this.linkRttMs.toFixed(1) + ' ms' : '--'} · 解码 ${this.decodeAvgMs >= 0 ? this.decodeAvgMs.toFixed(2) + ' ms' : '--'}` },
       { label: '解码抖动(5s)', value: `pushMax ${pushMax}ms · out ${outMin}/${outAvg}/${outMax}ms (${parsed.decoderFrames5s || 0}帧)` },
       { label: '帧统计', value: `收 ${parsed.framesReceived} · 交 ${parsed.decoderSubmitted} · 渲 ${parsed.decoderRendered} · 丢 ${dropped} · 错 ${parsed.decoderErrors || 0}` },
       { label: '触控转发', value: `已发送 ${parsed.inputSent} · 丢弃 ${parsed.inputRejected}` },
@@ -2872,49 +2944,65 @@ struct Index {
           Blank()
 
           if (this.showFps) {
-            Row({ space: this.isPhone ? 7 : 10 }) {
-              Row()
-                .width(6)
-                .height(6)
-                .borderRadius(3)
-                .backgroundColor('#4F8BFF')
-              Row({ space: 4 }) {
-                Text(`${this.fps}`)
-                  .fontSize(this.isPhone ? 11.5 : 13)
-                  .fontWeight(FontWeight.Bold)
-                  .fontColor('#4F8BFF')
-                Text('FPS')
-                  .fontSize(this.isPhone ? 10 : 10.5)
-                  .fontColor('#A1A1AA')
-              }
-              Divider().vertical(true).height(12).color('#3F3F46')
-              Row({ space: 4 }) {
-                Text(`${this.bitrateMbps.toFixed(1)}`)
-                  .fontSize(this.isPhone ? 11.5 : 13)
-                  .fontWeight(FontWeight.Bold)
+            Column({ space: this.isPhone ? 3 : 4 }) {
+              Row({ space: this.isPhone ? 6 : 9 }) {
+                Row()
+                  .width(6)
+                  .height(6)
+                  .borderRadius(3)
+                  .backgroundColor('#4F8BFF')
+                Row({ space: 3 }) {
+                  Text(`Rx ${this.rxFps} / Rd ${this.fps}`)
+                    .fontSize(this.isPhone ? 11 : 12.5)
+                    .fontWeight(FontWeight.Bold)
+                    .fontColor('#4F8BFF')
+                  Text('FPS')
+                    .fontSize(this.isPhone ? 9.5 : 10.5)
+                    .fontColor('#A1A1AA')
+                }
+                Divider().vertical(true).height(11).color('#3F3F46')
+                Row({ space: 3 }) {
+                  Text(`${this.bitrateMbps.toFixed(1)}`)
+                    .fontSize(this.isPhone ? 11 : 12.5)
+                    .fontWeight(FontWeight.Bold)
+                    .fontColor('#F4F4F5')
+                  Text('Mbps')
+                    .fontSize(this.isPhone ? 9.5 : 10.5)
+                    .fontColor('#A1A1AA')
+                }
+                Divider().vertical(true).height(11).color('#3F3F46')
+                Text(this.activeCodec.length > 0 ? this.activeCodec : '--')
+                  .fontSize(this.isPhone ? 10.5 : 11.5)
+                  .fontWeight(FontWeight.Medium)
                   .fontColor('#F4F4F5')
-                Text('Mbps')
-                  .fontSize(this.isPhone ? 10 : 10.5)
-                  .fontColor('#A1A1AA')
+                if (this.activeResolution.length > 0) {
+                  Divider().vertical(true).height(11).color('#3F3F46')
+                  Text(this.activeResolution)
+                    .fontSize(this.isPhone ? 10.5 : 11.5)
+                    .fontColor('#A1A1AA')
+                }
               }
-              Divider().vertical(true).height(12).color('#3F3F46')
-              Text(this.activeCodec.length > 0 ? this.activeCodec : '--')
-                .fontSize(this.isPhone ? 11 : 12)
-                .fontWeight(FontWeight.Medium)
-                .fontColor('#F4F4F5')
-              if (this.activeResolution.length > 0) {
-                Divider().vertical(true).height(12).color('#3F3F46')
-                Text(this.activeResolution)
-                  .fontSize(this.isPhone ? 11 : 12)
-                  .fontColor('#A1A1AA')
-              }
-              if (this.droppedFrames > 0) {
-                Divider().vertical(true).height(12).color('#3F3F46')
-                Text(`丢帧 ${this.droppedFrames}`)
-                  .fontSize(this.isPhone ? 11 : 12)
-                  .fontColor('#F87171')
+              Row({ space: this.isPhone ? 6 : 9 }) {
+                Text(`丢帧 ${this.dropRatePct.toFixed(2)}%`)
+                  .fontSize(this.isPhone ? 10 : 11)
+                  .fontColor(this.dropRatePct > 0 ? '#F87171' : '#A1A1AA')
+                Divider().vertical(true).height(10).color('#3F3F46')
+                Text(`链路 ${this.linkRttMs >= 0 ? this.linkRttMs.toFixed(1) + ' ms' : '--'}`)
+                  .fontSize(this.isPhone ? 10 : 11)
+                  .fontColor('#34D399')
+                Divider().vertical(true).height(10).color('#3F3F46')
+                Text(`解码 ${this.decodeAvgMs >= 0 ? this.decodeAvgMs.toFixed(2) + ' ms' : '--'}`)
+                  .fontSize(this.isPhone ? 10 : 11)
+                  .fontColor('#C084FC')
+                if (this.batteryLevel >= 0) {
+                  Divider().vertical(true).height(10).color('#3F3F46')
+                  Text(`电量 ${this.batteryLevel}%`)
+                    .fontSize(this.isPhone ? 10 : 11)
+                    .fontColor('#86EFAC')
+                }
               }
             }
+            .alignItems(HorizontalAlign.End)
             .padding({
               left: this.isPhone ? 10 : 14,
               right: this.isPhone ? 10 : 14,
@@ -2922,7 +3010,7 @@ struct Index {
               bottom: this.isPhone ? 6 : 7
             })
             .backgroundColor('#DB181A1E')
-            .borderRadius(999)
+            .borderRadius(14)
             .border({ width: 0.8, color: '#26FFFFFF' })
             .hitTestBehavior(HitTestMode.None)
           }

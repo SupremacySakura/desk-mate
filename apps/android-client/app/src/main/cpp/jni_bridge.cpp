@@ -351,6 +351,8 @@ Java_dev_deskmate_client_NativeBridge_snapshot(JNIEnv* env, jobject,
   append_json_double_field(json, "decoderOutAvgGapMs", snapshot.decoder_out_avg_gap_ms);
   append_json_double_field(json, "decoderOutMaxGapMs", snapshot.decoder_out_max_gap_ms);
   append_json_u64_field(json, "decoderFrames5s", snapshot.decoder_frames_5s);
+  append_json_double_field(json, "decodeAvgMs", snapshot.decode_avg_ms);
+  append_json_double_field(json, "linkRttMs", snapshot.link_rtt_ms);
   append_json_u64_field(json, "decoderOpens", snapshot.decoder_opens);
   append_json_u64_field(json, "inputSent", snapshot.input_events);
   append_json_u64_field(json, "inputRejected", snapshot.input_rejected);

@@ -66,6 +66,7 @@ public:
         double out_avg_gap_ms = 0.0;
         double out_max_gap_ms = 0.0;
         std::uint64_t frames_5s = 0;
+        double decode_avg_ms = -1.0;
     };
 
     [[nodiscard]] Stats stats() const;
@@ -104,6 +105,8 @@ private:
         std::int32_t width = 0;
         std::int32_t height = 0;
         std::int32_t pixel_format = 0;
+        std::int64_t pts_us = 0;
+        std::int64_t ready_ns = 0;
     };
 
     static void OnError(OH_AVCodec *, std::int32_t error_code, void *user_data);
@@ -160,6 +163,8 @@ private:
     // stop all input callbacks, so they are held until a frame is available.
     std::deque<std::pair<std::uint32_t, OH_AVBuffer *>> input_ready_;
     std::deque<Event> events_;
+    std::deque<std::pair<std::int64_t, std::int64_t>> inflight_pts_ns_;
+    double decode_ema_ms_ = -1.0;
     Stats stats_;
     std::string last_error_;
 };

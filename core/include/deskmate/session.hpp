@@ -557,6 +557,8 @@ class DeviceSession {
   [[nodiscard]] std::vector<ReceivedAudioFrame> take_audio_frames();
   [[nodiscard]] SessionCommandStatus send_input(const InputEvent& event);
   [[nodiscard]] SessionCommandStatus request_idr();
+  [[nodiscard]] SessionCommandStatus request_clock_sync();
+  [[nodiscard]] const std::optional<ClockEstimate>& clock_estimate() const;
   [[nodiscard]] bool recovery_gated() const;
   [[nodiscard]] const std::optional<std::uint32_t>& recovery_id() const;
   [[nodiscard]] const std::optional<ReceivedVideoFrame>& last_good_frame() const;

@@ -38,6 +38,7 @@ class VideoDecoder {
     std::atomic<std::uint64_t> out_avg_gap_us{0};
     std::atomic<std::uint64_t> out_max_gap_us{0};
     std::atomic<std::uint64_t> frames_5s{0};
+    std::atomic<std::int64_t> decode_avg_us{-1};
   };
 
   VideoDecoder();
@@ -65,6 +66,7 @@ class VideoDecoder {
     double out_avg_gap_ms{};
     double out_max_gap_ms{};
     std::uint64_t frames_5s{};
+    double decode_avg_ms{-1.0};
   };
   [[nodiscard]] Stats stats() const;
   [[nodiscard]] std::string last_error() const;
@@ -98,6 +100,8 @@ class VideoDecoder {
   std::int64_t last_render_target_ns_{0};
   std::atomic<std::int64_t> last_push_ns_{0};
   std::atomic<std::int64_t> win_push_max_ns_{0};
+  std::mutex timing_mutex_;
+  std::deque<std::pair<std::int64_t, std::int64_t>> inflight_pts_ns_;
   // MediaCodec emits nothing until it sees an IDR after configure/flush.
   std::atomic<bool> awaiting_keyframe_{true};
   std::shared_ptr<Counters> counters_;

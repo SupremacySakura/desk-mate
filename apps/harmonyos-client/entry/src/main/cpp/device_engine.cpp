@@ -229,6 +229,7 @@ bool DeviceEngine::StartSession(int accessory_fd)
         rx_bytes_ = 0;
         active_codec_.clear();
         active_resolution_.clear();
+        link_rtt_ms_ = -1.0;
         ++sessions_started_;
     }
     running_.store(true);
@@ -818,6 +819,11 @@ void DeviceEngine::WorkerMain()
         stall_last_rendered_ = 0;
         stall_since_ = std::chrono::steady_clock::now();
         last_decoder_recovery_ = {};
+        last_clock_sync_ = {};
+        {
+            std::lock_guard lock(mutex_);
+            link_rtt_ms_ = -1.0;
+        }
         pending_decoder_recovery_ = false;
         pending_decoder_recovery_reason_ = nullptr;
         config_dirty_.store(true, std::memory_order_release);
@@ -924,6 +930,12 @@ void DeviceEngine::WorkerMain()
             if (current_state == SessionState::Streaming) {
                 was_streaming_on_link = true;
                 rebuilds = 0;
+                const auto sync_now = std::chrono::steady_clock::now();
+                if (last_clock_sync_.time_since_epoch().count() == 0 ||
+                    sync_now - last_clock_sync_ >= std::chrono::seconds(1)) {
+                    (void)session_->request_clock_sync();
+                    last_clock_sync_ = sync_now;
+                }
             }
             if (woke_by_eventfd || current_state != last_published_state ||
                 session_->is_terminal()) {
@@ -958,9 +970,14 @@ void DeviceEngine::WorkerMain()
                 const VideoDecoder::Stats latest_decoder =
                     decoder_ != nullptr ? decoder_->stats() : VideoDecoder::Stats{};
                 const auto io_snapshot = io.stats();
+                const auto clock_est = session_->clock_estimate();
                 std::lock_guard lock(mutex_);
                 decoder_stats_ = latest_decoder;
                 rx_bytes_ = io_snapshot.bytes_read;
+                if (clock_est.has_value()) {
+                    link_rtt_ms_ =
+                        static_cast<double>(clock_est->rtt_ns) / 1'000'000.0;
+                }
                 session_state_ = StateName(current_state);
                 if (current_state == SessionState::Streaming) {
                     last_error_.clear();
@@ -1101,6 +1118,7 @@ void DeviceEngine::WorkerMain()
                 session_state_ = "disconnected";
                 active_codec_.clear();
                 active_resolution_.clear();
+                link_rtt_ms_ = -1.0;
             }
             OH_LOG_INFO(LOG_APP,
                         "session disconnected; holding link for user reconnect or USB unplug");
@@ -1216,6 +1234,8 @@ std::string DeviceEngine::SnapshotJson() const
          << "\"decoderOutAvgGapMs\":" << decoder_stats.out_avg_gap_ms << ","
          << "\"decoderOutMaxGapMs\":" << decoder_stats.out_max_gap_ms << ","
          << "\"decoderFrames5s\":" << decoder_stats.frames_5s << ","
+         << "\"decodeAvgMs\":" << decoder_stats.decode_avg_ms << ","
+         << "\"linkRttMs\":" << link_rtt_ms_ << ","
          << "\"decoderOpens\":" << decoder_opens_ << ","
          << "\"decoderRecoveries\":" << decoder_recoveries_ << ","
          << "\"inputSent\":" << input_events_sent_ << ","

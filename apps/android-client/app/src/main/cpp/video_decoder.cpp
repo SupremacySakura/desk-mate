@@ -122,6 +122,13 @@ bool VideoDecoder::configure(const DecoderConfig& config, ANativeWindow* window,
   last_render_target_ns_ = 0;
   last_push_ns_.store(0, std::memory_order_relaxed);
   win_push_max_ns_.store(0, std::memory_order_relaxed);
+  {
+    std::lock_guard lock(timing_mutex_);
+    inflight_pts_ns_.clear();
+  }
+  if (counters_ != nullptr) {
+    counters_->decode_avg_us.store(-1, std::memory_order_relaxed);
+  }
   width_.store(config.width, std::memory_order_relaxed);
   height_.store(config.height, std::memory_order_relaxed);
   set_error({});
@@ -136,6 +143,10 @@ void VideoDecoder::close() {
   {
     std::lock_guard lock(mutex_);
     queued_.clear();
+  }
+  {
+    std::lock_guard lock(timing_mutex_);
+    inflight_pts_ns_.clear();
   }
   cv_.notify_all();
   if (input_thread_.joinable()) {
@@ -233,6 +244,11 @@ void VideoDecoder::input_loop() {
           std::memcpy(buffer, frame.bytes.data(), frame.bytes.size());
           const std::uint32_t flags =
               frame.keyframe ? AMEDIACODEC_BUFFER_FLAG_KEY_FRAME : 0;
+          struct timespec push_ts{};
+          clock_gettime(CLOCK_MONOTONIC, &push_ts);
+          const std::int64_t push_ns =
+              static_cast<std::int64_t>(push_ts.tv_sec) * 1'000'000'000LL +
+              static_cast<std::int64_t>(push_ts.tv_nsec);
           const media_status_t queued = AMediaCodec_queueInputBuffer(
               codec_, static_cast<std::size_t>(index), 0, frame.bytes.size(),
               static_cast<std::uint64_t>(frame.pts_us), flags);
@@ -242,6 +258,12 @@ void VideoDecoder::input_loop() {
             awaiting_keyframe_.store(true, std::memory_order_release);
             set_error("AMediaCodec_queueInputBuffer failed: " +
                       std::to_string(queued));
+          } else {
+            std::lock_guard lock(timing_mutex_);
+            if (inflight_pts_ns_.size() >= 64) {
+              inflight_pts_ns_.pop_front();
+            }
+            inflight_pts_ns_.emplace_back(frame.pts_us, push_ns);
           }
         } else {
           counters_->errors.fetch_add(1, std::memory_order_relaxed);
@@ -274,6 +296,7 @@ void VideoDecoder::output_loop() {
   std::int64_t win_out_max_ns = 0;
   std::int64_t win_out_sum_ns = 0;
   std::uint64_t win_frames = 0;
+  double decode_ema_us = -1.0;
 
   while (!stop_.load(std::memory_order_acquire)) {
     if (codec_ == nullptr) {
@@ -304,6 +327,26 @@ void VideoDecoder::output_loop() {
         const std::uint64_t rendered =
             counters_->rendered.fetch_add(1, std::memory_order_relaxed) + 1;
         awaiting_keyframe_.store(false, std::memory_order_release);
+        {
+          std::lock_guard lock(timing_mutex_);
+          for (auto it = inflight_pts_ns_.begin(); it != inflight_pts_ns_.end();
+               ++it) {
+            if (it->first == info.presentationTimeUs) {
+              const double sample_us =
+                  static_cast<double>(now_ns - it->second) / 1000.0;
+              if (sample_us >= 0.0 && sample_us < 500'000.0) {
+                decode_ema_us = (decode_ema_us < 0.0)
+                                    ? sample_us
+                                    : (decode_ema_us * 0.8 + sample_us * 0.2);
+                counters_->decode_avg_us.store(
+                    static_cast<std::int64_t>(std::llround(decode_ema_us)),
+                    std::memory_order_relaxed);
+              }
+              inflight_pts_ns_.erase(inflight_pts_ns_.begin(), std::next(it));
+              break;
+            }
+          }
+        }
         if (win_start_ns == 0) {
           win_start_ns = now_ns;
         }
@@ -400,6 +443,8 @@ VideoDecoder::Stats VideoDecoder::stats() const {
   copy.out_avg_gap_ms = static_cast<double>(counters_->out_avg_gap_us.load(std::memory_order_relaxed)) / 1000.0;
   copy.out_max_gap_ms = static_cast<double>(counters_->out_max_gap_us.load(std::memory_order_relaxed)) / 1000.0;
   copy.frames_5s = counters_->frames_5s.load(std::memory_order_relaxed);
+  const std::int64_t decode_us = counters_->decode_avg_us.load(std::memory_order_relaxed);
+  copy.decode_avg_ms = decode_us >= 0 ? static_cast<double>(decode_us) / 1000.0 : -1.0;
   return copy;
 }
 

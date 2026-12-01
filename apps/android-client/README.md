@@ -71,6 +71,7 @@ app/src/main/java/.../MainActivity.java    Quiet Squircle 四页响应式 UI、�
   `TouchTracker` 通过快照差分生成 down/move/up，避免逐指转发把其他触点误判为抬起。
 - 输出分辨率：在「系统设置 → 输出分辨率」提供 **自适应**（默认跟随屏幕/安全区净像素）、6 档常用预设（`1280×720`、`1920×1080`、`1920×1200`、`2560×1440`、`2560×1600`、`2160×1440`）与 **自定义** 宽高输入（校验范围 `640–3840 × 480–2160`、宽高比 `≤ 3.5:1`、横屏偶数对齐），通过 `NativeBridge.setPreferredResolution()` 同步给 `ClientEngine` 并在重连后生效。
 - 画面安全区（对齐鸿蒙版）：在「系统设置 → 画面安全区」支持 **自动避让 / 对称居中 / 全屏铺满** 三档切换；自动读取 `DisplayCutout`（含瀑布屏边缘与竖屏挖孔投影）与 `RoundedCorner`（Android 12+，低版本手机默认回退 28dp），横屏 180° 翻转时通过 `DisplayListener` 自动切换左右避让边，并通过 `NativeBridge.setDisplayMetrics()` 将安全区净像素同步给握手与软重连协商；「全屏铺满」仅清零安全区边距，仍按协商分辨率（`activeResolution`）等比居中显示以避免异比例拉伸。
+- 全屏性能浮窗与诊断遥测：全屏双行悬浮胶囊与诊断页实时展示 **Rx / Rd FPS**（接收/渲染帧率）、**实时丢帧率（%）**、**码率**、**USB 链路往返延迟（RTT，ms）**、**硬件解码耗时（ms）**、**协商分辨率**与**本机电量（%）**。`video_decoder.cpp` 按 `presentationTimeUs` 统计 `AMediaCodec` 输入至输出的 EMA 平均解码耗时，`client_engine.cpp` 每秒调用 `DeviceSession::request_clock_sync()` 探测链路 RTT 并经 JNI 快照导出 `decodeAvgMs` / `linkRttMs`，Java 侧通过 `BatteryManager.BATTERY_PROPERTY_CAPACITY` 每 15 秒轮询设备电量。
 
 ## 已知边界
 

@@ -10,6 +10,7 @@ import android.graphics.Color;
 import android.graphics.Typeface;
 import android.hardware.display.DisplayManager;
 import android.hardware.usb.UsbAccessory;
+import android.os.BatteryManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
@@ -120,6 +121,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         double decoderOutAvgGapMs;
         double decoderOutMaxGapMs;
         long decoderFrames5s;
+        double decodeAvgMs = -1.0;
+        double linkRttMs = -1.0;
         long inputSent;
         long inputRejected;
         String error = "";
@@ -146,8 +149,11 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private TextView hudCodecValue;
     private View hudResDivider;
     private TextView hudResValue;
-    private View hudDropDivider;
     private TextView hudDropValue;
+    private TextView hudRttValue;
+    private TextView hudDecodeValue;
+    private View hudBatteryDivider;
+    private TextView hudBatteryValue;
 
     private AccessoryLink accessoryLink;
     private long nativeHandle;
@@ -213,13 +219,21 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private boolean safeAreaChangedWhileConnected;
 
     private int fps;
+    private int rxFps;
+    private double dropRatePct;
     private double bitrateMbps;
+    private double decodeAvgMs = -1.0;
+    private double linkRttMs = -1.0;
+    private int batteryLevel = -1;
     private String activeCodec = "";
     private String activeResolution = "";
     private long droppedFrames;
     private long lastRendered;
+    private long lastReceived;
+    private long lastDropped;
     private long lastRxBytes;
     private long lastSampleAt;
+    private long lastBatterySampleAt;
     private boolean activityResumed = true;
     private long displayStallSince;
     private long displayStallLastRendered;
@@ -270,11 +284,16 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private boolean lastHudExpanded;
     private boolean lastHudShowFps;
     private int lastHudFps = -1;
+    private int lastHudRxFps = -1;
     private float lastPreferredRefreshHz = -1.0f;
     private String lastHudBitrateText = "";
     private String lastHudCodec = "";
     private String lastHudRes = "";
-    private long lastHudDrops = -1L;
+    private String lastHudDropText = "";
+    private boolean lastHudDropPositive;
+    private String lastHudRttText = "";
+    private String lastHudDecodeText = "";
+    private String lastHudBatteryText = "";
     private String lastBadgeStateKey = "";
     private String lastSelectedSafeAreaCard;
     private String lastSelectedCodecCard;
@@ -332,6 +351,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         shellContainer.setBackgroundColor(palette.canvas);
         shellContainer.setClickable(true);
         shellContainer.setFocusable(true);
+        refreshBatteryLevel(true);
         initShellSkeleton();
         initDisplayHud();
 
@@ -537,48 +557,77 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         displayHudContainer.addView(spacer, new LinearLayout.LayoutParams(0, 1, 1f));
 
         hudMetricsPill = new LinearLayout(this);
-        hudMetricsPill.setOrientation(LinearLayout.HORIZONTAL);
-        hudMetricsPill.setGravity(Gravity.CENTER_VERTICAL);
+        hudMetricsPill.setOrientation(LinearLayout.VERTICAL);
+        hudMetricsPill.setGravity(Gravity.END);
         hudMetricsPill.setClickable(false);
         hudMetricsPill.setFocusable(false);
-        hudMetricsPill.setBackground(StudioDrawables.pill(
-            this, StudioDrawables.COLOR_HUD_BG, StudioDrawables.COLOR_HUD_BORDER, 0.8f));
+        hudMetricsPill.setBackground(StudioDrawables.card(
+            this, StudioDrawables.COLOR_HUD_BG, StudioDrawables.COLOR_HUD_BORDER, 14f, 0.8f));
         hudMetricsPill.setPadding(
             dp(isPhone ? 10f : 14f), dp(isPhone ? 6f : 7f),
             dp(isPhone ? 10f : 14f), dp(isPhone ? 6f : 7f));
 
+        final LinearLayout row1 = new LinearLayout(this);
+        row1.setOrientation(LinearLayout.HORIZONTAL);
+        row1.setGravity(Gravity.CENTER_VERTICAL);
+
         final View pillDot = new View(this);
         pillDot.setBackground(StudioDrawables.circleDot(StudioDrawables.COLOR_HUD_ACCENT));
         final LinearLayout.LayoutParams pillDotLp = new LinearLayout.LayoutParams(dp(6f), dp(6f));
-        pillDotLp.rightMargin = dp(isPhone ? 7f : 10f);
-        hudMetricsPill.addView(pillDot, pillDotLp);
+        pillDotLp.rightMargin = dp(isPhone ? 6f : 8f);
+        row1.addView(pillDot, pillDotLp);
 
-        hudFpsValue = makeHudText("0", StudioDrawables.COLOR_HUD_ACCENT, isPhone ? 11.5f : 13f, true);
-        final TextView fpsUnit = makeHudText("FPS", StudioDrawables.COLOR_HUD_MUTED, isPhone ? 10f : 10.5f, false);
-        hudMetricsPill.addView(hudFpsValue, rightMarginLp(4f));
-        hudMetricsPill.addView(fpsUnit, rightMarginLp(isPhone ? 7f : 10f));
+        hudFpsValue = makeHudText("Rx 0 / Rd 0", StudioDrawables.COLOR_HUD_ACCENT, isPhone ? 11f : 12.5f, true);
+        final TextView fpsUnit = makeHudText("FPS", StudioDrawables.COLOR_HUD_MUTED, isPhone ? 9.5f : 10.5f, false);
+        row1.addView(hudFpsValue, rightMarginLp(3f));
+        row1.addView(fpsUnit);
 
-        hudMetricsPill.addView(makeHudDivider());
+        row1.addView(makeHudDivider());
 
-        hudBitrateValue = makeHudText("0.0", StudioDrawables.COLOR_HUD_INK, isPhone ? 11.5f : 13f, true);
-        final TextView mbpsUnit = makeHudText("Mbps", StudioDrawables.COLOR_HUD_MUTED, isPhone ? 10f : 10.5f, false);
-        hudMetricsPill.addView(hudBitrateValue, rightMarginLp(4f));
-        hudMetricsPill.addView(mbpsUnit, rightMarginLp(isPhone ? 7f : 10f));
+        hudBitrateValue = makeHudText("0.0", StudioDrawables.COLOR_HUD_INK, isPhone ? 11f : 12.5f, true);
+        final TextView mbpsUnit = makeHudText("Mbps", StudioDrawables.COLOR_HUD_MUTED, isPhone ? 9.5f : 10.5f, false);
+        row1.addView(hudBitrateValue, rightMarginLp(3f));
+        row1.addView(mbpsUnit);
 
-        hudMetricsPill.addView(makeHudDivider());
+        row1.addView(makeHudDivider());
 
-        hudCodecValue = makeHudText("--", StudioDrawables.COLOR_HUD_INK, isPhone ? 11f : 12f, true);
-        hudMetricsPill.addView(hudCodecValue);
+        hudCodecValue = makeHudText("--", StudioDrawables.COLOR_HUD_INK, isPhone ? 10.5f : 11.5f, true);
+        row1.addView(hudCodecValue);
 
         hudResDivider = makeHudDivider();
-        hudMetricsPill.addView(hudResDivider);
-        hudResValue = makeHudText("", StudioDrawables.COLOR_HUD_MUTED, isPhone ? 11f : 12f, false);
-        hudMetricsPill.addView(hudResValue);
+        row1.addView(hudResDivider);
+        hudResValue = makeHudText("", StudioDrawables.COLOR_HUD_MUTED, isPhone ? 10.5f : 11.5f, false);
+        row1.addView(hudResValue);
 
-        hudDropDivider = makeHudDivider();
-        hudMetricsPill.addView(hudDropDivider);
-        hudDropValue = makeHudText("", StudioDrawables.COLOR_HUD_DROP, isPhone ? 11f : 12f, false);
-        hudMetricsPill.addView(hudDropValue);
+        final LinearLayout.LayoutParams row1Lp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        row1Lp.bottomMargin = dp(isPhone ? 3f : 4f);
+        hudMetricsPill.addView(row1, row1Lp);
+
+        final LinearLayout row2 = new LinearLayout(this);
+        row2.setOrientation(LinearLayout.HORIZONTAL);
+        row2.setGravity(Gravity.CENTER_VERTICAL);
+
+        hudDropValue = makeHudText("丢帧 0.00%", StudioDrawables.COLOR_HUD_MUTED, isPhone ? 10f : 11f, false);
+        row2.addView(hudDropValue);
+
+        row2.addView(makeHudDivider());
+
+        hudRttValue = makeHudText("链路 --", 0xFF34D399, isPhone ? 10f : 11f, false);
+        row2.addView(hudRttValue);
+
+        row2.addView(makeHudDivider());
+
+        hudDecodeValue = makeHudText("解码 --", 0xFFC084FC, isPhone ? 10f : 11f, false);
+        row2.addView(hudDecodeValue);
+
+        hudBatteryDivider = makeHudDivider();
+        row2.addView(hudBatteryDivider);
+        hudBatteryValue = makeHudText("", 0xFF86EFAC, isPhone ? 10f : 11f, false);
+        row2.addView(hudBatteryValue);
+
+        hudMetricsPill.addView(row2, new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         displayHudContainer.addView(hudMetricsPill, new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
@@ -605,8 +654,14 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             if (NativeBridge.reconnectSession(nativeHandle)) {
                 frameReady = false;
                 fps = 0;
+                rxFps = 0;
+                dropRatePct = 0.0;
                 bitrateMbps = 0.0;
+                decodeAvgMs = -1.0;
+                linkRttMs = -1.0;
                 lastRendered = 0L;
+                lastReceived = 0L;
+                lastDropped = 0L;
                 lastRxBytes = 0L;
                 lastSampleAt = 0L;
                 applyWindowPreferredRefreshRate(0.0f);
@@ -628,7 +683,11 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         frameReady = false;
         enteredThisLink = false;
         fps = 0;
+        rxFps = 0;
+        dropRatePct = 0.0;
         bitrateMbps = 0.0;
+        decodeAvgMs = -1.0;
+        linkRttMs = -1.0;
         activeCodec = "";
         activeResolution = "";
         droppedFrames = 0L;
@@ -637,6 +696,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         resolutionChangedWhileConnected = false;
         safeAreaChangedWhileConnected = false;
         lastRendered = 0L;
+        lastReceived = 0L;
+        lastDropped = 0L;
         lastRxBytes = 0L;
         lastSampleAt = 0L;
         resetDisplayStallWatchdog();
@@ -665,7 +726,11 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 "failed".equals(engine.session)) {
                 frameReady = false;
                 fps = 0;
+                rxFps = 0;
+                dropRatePct = 0.0;
                 bitrateMbps = 0.0;
+                decodeAvgMs = -1.0;
+                linkRttMs = -1.0;
                 applyWindowPreferredRefreshRate(0.0f);
                 if (page == Page.DISPLAY) {
                     enteredThisLink = false;
@@ -799,6 +864,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             snap.decoderOutAvgGapMs = obj.optDouble("decoderOutAvgGapMs", 0.0);
             snap.decoderOutMaxGapMs = obj.optDouble("decoderOutMaxGapMs", 0.0);
             snap.decoderFrames5s = obj.optLong("decoderFrames5s", 0L);
+            snap.decodeAvgMs = obj.optDouble("decodeAvgMs", -1.0);
+            snap.linkRttMs = obj.optDouble("linkRttMs", -1.0);
             snap.inputSent = obj.optLong("inputSent", obj.optLong("input", 0L));
             snap.inputRejected = obj.optLong("inputRejected", 0L);
             snap.error = obj.optString("error", "");
@@ -808,10 +875,33 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         }
     }
 
+    private void refreshBatteryLevel(boolean force) {
+        final long now = System.currentTimeMillis();
+        if (!force && lastBatterySampleAt > 0L && (now - lastBatterySampleAt) < 15000L) {
+            return;
+        }
+        lastBatterySampleAt = now;
+        try {
+            final BatteryManager bm = (BatteryManager) getSystemService(Context.BATTERY_SERVICE);
+            if (bm != null) {
+                final int cap = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY);
+                if (cap >= 0 && cap <= 100) {
+                    batteryLevel = cap;
+                }
+            }
+        } catch (Exception ignored) {
+            // Keep previous battery level if query fails.
+        }
+    }
+
     private void updateTelemetry(EngineSnapshot parsed) {
         if (parsed == null) {
             fps = 0;
+            rxFps = 0;
+            dropRatePct = 0.0;
             bitrateMbps = 0.0;
+            decodeAvgMs = -1.0;
+            linkRttMs = -1.0;
             activeCodec = "";
             activeResolution = "";
             droppedFrames = 0L;
@@ -820,16 +910,25 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         final String prevResolution = activeResolution;
         activeCodec = parsed.codec != null ? parsed.codec : "";
         activeResolution = parsed.resolution != null ? parsed.resolution : "";
-        droppedFrames = parsed.framesDropped + parsed.decoderDropped;
+        final long totalDropped = parsed.framesDropped + parsed.decoderDropped;
+        droppedFrames = totalDropped;
+        decodeAvgMs = parsed.decodeAvgMs >= 0.0 ? parsed.decodeAvgMs : -1.0;
+        linkRttMs = parsed.linkRttMs >= 0.0 ? parsed.linkRttMs : -1.0;
+        refreshBatteryLevel(false);
         if (page == Page.DISPLAY && !TextUtils.equals(prevResolution, activeResolution)) {
             applyDisplayViewport();
         }
 
         final long now = System.currentTimeMillis();
         final long rendered = parsed.decoderRendered;
+        final long received = parsed.framesReceived;
         final long rxBytes = parsed.rxBytes;
-        if (lastSampleAt == 0L || rendered < lastRendered || rxBytes < lastRxBytes) {
+        if (lastSampleAt == 0L || rendered < lastRendered ||
+            received < lastReceived || totalDropped < lastDropped ||
+            rxBytes < lastRxBytes) {
             lastRendered = rendered;
+            lastReceived = received;
+            lastDropped = totalDropped;
             lastRxBytes = rxBytes;
             lastSampleAt = now;
             return;
@@ -839,10 +938,17 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             return;
         }
         final long frameDelta = rendered - lastRendered;
+        final long rxDelta = received - lastReceived;
+        final long dropDelta = Math.max(0L, totalDropped - lastDropped);
         final long byteDelta = rxBytes - lastRxBytes;
         fps = Math.round((float) (frameDelta * 1000L) / (float) elapsedMs);
+        rxFps = Math.round((float) (rxDelta * 1000L) / (float) elapsedMs);
+        final long denom = rxDelta + dropDelta;
+        dropRatePct = denom > 0L ? ((double) dropDelta * 100.0 / (double) denom) : 0.0;
         bitrateMbps = ((double) byteDelta * 8.0) / ((double) elapsedMs * 1000.0);
         lastRendered = rendered;
+        lastReceived = received;
+        lastDropped = totalDropped;
         lastRxBytes = rxBytes;
         lastSampleAt = now;
     }
@@ -852,6 +958,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         controlsExpanded = false;
         resetDisplayStallWatchdog();
         page = target;
+        if (target == Page.DISPLAY) {
+            refreshBatteryLevel(true);
+        }
         syncTouchCapture();
         DeviceLayout.applyWindowPresentation(this, isPhone, page == Page.DISPLAY);
         lastStructureKey = "";
@@ -1217,14 +1326,28 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private void updateDisplayHudState() {
         final String bitrateText = String.format(Locale.US, "%.1f", bitrateMbps);
         final String codecText = !activeCodec.isEmpty() ? activeCodec : "--";
+        final String dropText = String.format(Locale.US, "丢帧 %.2f%%", dropRatePct);
+        final boolean dropPositive = dropRatePct > 0.0;
+        final String rttText = linkRttMs >= 0.0
+            ? String.format(Locale.US, "链路 %.1f ms", linkRttMs)
+            : "链路 --";
+        final String decodeText = decodeAvgMs >= 0.0
+            ? String.format(Locale.US, "解码 %.2f ms", decodeAvgMs)
+            : "解码 --";
+        final String batteryText = batteryLevel >= 0 ? ("电量 " + batteryLevel + "%") : "";
         if (hudStateInitialized &&
             controlsExpanded == lastHudExpanded &&
             showFps == lastHudShowFps &&
             fps == lastHudFps &&
+            rxFps == lastHudRxFps &&
             bitrateText.equals(lastHudBitrateText) &&
             codecText.equals(lastHudCodec) &&
             activeResolution.equals(lastHudRes) &&
-            droppedFrames == lastHudDrops) {
+            dropText.equals(lastHudDropText) &&
+            dropPositive == lastHudDropPositive &&
+            rttText.equals(lastHudRttText) &&
+            decodeText.equals(lastHudDecodeText) &&
+            batteryText.equals(lastHudBatteryText)) {
             return;
         }
         if (!hudStateInitialized || controlsExpanded != lastHudExpanded) {
@@ -1235,8 +1358,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             hudMetricsPill.setVisibility(showFps ? View.VISIBLE : View.GONE);
         }
         if (showFps) {
-            if (!hudStateInitialized || !lastHudShowFps || fps != lastHudFps) {
-                hudFpsValue.setText(String.valueOf(fps));
+            if (!hudStateInitialized || !lastHudShowFps || fps != lastHudFps || rxFps != lastHudRxFps) {
+                hudFpsValue.setText("Rx " + rxFps + " / Rd " + fps);
             }
             if (!hudStateInitialized || !lastHudShowFps || !bitrateText.equals(lastHudBitrateText)) {
                 hudBitrateValue.setText(bitrateText);
@@ -1254,14 +1377,24 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                     hudResValue.setVisibility(View.GONE);
                 }
             }
-            if (!hudStateInitialized || !lastHudShowFps || droppedFrames != lastHudDrops) {
-                if (droppedFrames > 0L) {
-                    hudDropDivider.setVisibility(View.VISIBLE);
-                    hudDropValue.setVisibility(View.VISIBLE);
-                    hudDropValue.setText("丢帧 " + droppedFrames);
+            if (!hudStateInitialized || !lastHudShowFps || !dropText.equals(lastHudDropText) || dropPositive != lastHudDropPositive) {
+                hudDropValue.setText(dropText);
+                hudDropValue.setTextColor(dropPositive ? StudioDrawables.COLOR_HUD_DROP : StudioDrawables.COLOR_HUD_MUTED);
+            }
+            if (!hudStateInitialized || !lastHudShowFps || !rttText.equals(lastHudRttText)) {
+                hudRttValue.setText(rttText);
+            }
+            if (!hudStateInitialized || !lastHudShowFps || !decodeText.equals(lastHudDecodeText)) {
+                hudDecodeValue.setText(decodeText);
+            }
+            if (!hudStateInitialized || !lastHudShowFps || !batteryText.equals(lastHudBatteryText)) {
+                if (!batteryText.isEmpty()) {
+                    hudBatteryDivider.setVisibility(View.VISIBLE);
+                    hudBatteryValue.setVisibility(View.VISIBLE);
+                    hudBatteryValue.setText(batteryText);
                 } else {
-                    hudDropDivider.setVisibility(View.GONE);
-                    hudDropValue.setVisibility(View.GONE);
+                    hudBatteryDivider.setVisibility(View.GONE);
+                    hudBatteryValue.setVisibility(View.GONE);
                 }
             }
         }
@@ -1269,10 +1402,15 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         lastHudExpanded = controlsExpanded;
         lastHudShowFps = showFps;
         lastHudFps = fps;
+        lastHudRxFps = rxFps;
         lastHudBitrateText = bitrateText;
         lastHudCodec = codecText;
         lastHudRes = activeResolution;
-        lastHudDrops = droppedFrames;
+        lastHudDropText = dropText;
+        lastHudDropPositive = dropPositive;
+        lastHudRttText = rttText;
+        lastHudDecodeText = decodeText;
+        lastHudBatteryText = batteryText;
     }
 
     private void rebuildShellViews() {
@@ -2270,7 +2408,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private View buildDiagnosticsCard(boolean compact) {
         final String[] labels = {
             "连接状态", "USB 链路", "会话阶段", "协商编码",
-            "输出规格", "实时性能", "解码抖动(5s)", "帧统计",
+            "输出规格", "实时性能", "链路与解码延迟", "解码抖动(5s)", "帧统计",
             "触控转发", "失败原因", "错误详情"
         };
         final LinearLayout card = new LinearLayout(this);
@@ -2557,9 +2695,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             }
         }
 
-        if (diagnosticValueViews.size() == 11) {
+        if (diagnosticValueViews.size() == 12) {
             final String[] vals = diagnosticValues();
-            for (int i = 0; i < 11; i++) {
+            for (int i = 0; i < 12; i++) {
                 setTextIfChanged(diagnosticValueViews.get(i), vals[i]);
             }
         }
@@ -2575,6 +2713,12 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     }
 
     private String[] diagnosticValues() {
+        final String rttLabel = linkRttMs >= 0.0
+            ? String.format(Locale.US, "%.1f ms", linkRttMs)
+            : "--";
+        final String decodeLabel = decodeAvgMs >= 0.0
+            ? String.format(Locale.US, "%.2f ms", decodeAvgMs)
+            : "--";
         if (engine == null) {
             return new String[] {
                 statusTitle(),
@@ -2582,7 +2726,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 "尚未建立",
                 "未协商（偏好：" + codecDisplayName(preferredCodec) + "）",
                 "未协商（目标：" + resolutionDisplayName() + " · " + refreshDisplayName(preferredRefreshHz) + "）",
-                "0 FPS · 0.0 Mbps",
+                "Rx 0 / Rd 0 FPS · 0.0 Mbps · 丢帧 0.00%",
+                "USB RTT -- · 解码 --",
                 "pushMax 0.00ms · out 0.00/0.00/0.00ms",
                 "收 0 · 交 0 · 渲 0 · 丢 0 · 错 0",
                 "已发送 0 · 丢弃 0",
@@ -2608,7 +2753,10 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 + "（偏好：" + codecDisplayName(engine.preferredCodec) + "）",
             spec + "（目标：" + resolutionDisplayName() + " · " + targetLabel
                 + " / 屏幕 " + dispResPart + engine.displayRefreshHz + "Hz）",
-            fps + " FPS · " + String.format(Locale.US, "%.1f", bitrateMbps) + " Mbps",
+            "Rx " + rxFps + " / Rd " + fps + " FPS · "
+                + String.format(Locale.US, "%.1f", bitrateMbps) + " Mbps · 丢帧 "
+                + String.format(Locale.US, "%.2f%%", dropRatePct),
+            "USB RTT " + rttLabel + " · 解码 " + decodeLabel,
             String.format(Locale.US, "pushMax %.2fms · out %.2f/%.2f/%.2fms (%d帧)",
                 engine.decoderPushMaxGapMs, engine.decoderOutMinGapMs,
                 engine.decoderOutAvgGapMs, engine.decoderOutMaxGapMs,

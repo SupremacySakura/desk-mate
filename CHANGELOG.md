@@ -7,6 +7,16 @@
 
 ---
 
+## [Unreleased]
+
+相对 `v1.10.0` 的主要差异：
+
+### ✨ 新增功能
+- **客户端全屏性能浮窗与诊断遥测升级（HarmonyOS & Android）**：将全屏悬浮胶囊升级为紧凑双行布局，并在悬浮窗与诊断页同步展示 **Rx / Rd FPS**（接收/渲染帧率）、**实时丢帧率（%）**、**USB 链路往返延迟（RTT，ms）**、**客户端硬件解码耗时（EMA 平均，ms）** 与 **设备电量（%）**；客户端硬解器按帧 PTS 统计输入至输出耗时，并每 1 秒主动探测链路 RTT，诊断快照同步导出 `decodeAvgMs` 与 `linkRttMs`。
+- **核心协议双向 `ClockSync` 支持（`core/`）**：复用既有 28 字节 `MessageType::Clock (0x05)` 载荷（不改动包头格式与 `proto_rev`），为 `DeviceSession` 新增 `request_clock_sync()` 与 `clock_estimate()`，并在 `HostSession` 中回复设备端发起的 `ClockMessageKind::Request`；对旧版主控端完全向后兼容（旧版静默忽略请求，客户端回退显示 `--`）。
+
+---
+
 ## [v1.10.0] - 2026-11-30
 
 相对 `v1.9.0` 的主要差异：

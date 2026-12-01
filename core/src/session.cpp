@@ -1077,7 +1077,19 @@ struct HostSession::Impl final : EndpointCore {
   void process_clock(const Header& header,
                      std::span<const std::uint8_t> payload) override {
     const auto message = decode_clock_message(payload);
-    if (!message || message.value().kind != ClockMessageKind::Response) {
+    if (!message) {
+      return;
+    }
+    if (message.value().kind == ClockMessageKind::Request) {
+      const std::uint64_t t1_ns = now_ns();
+      const std::uint64_t t2_ns = now_ns();
+      queue_clock(
+          ClockMessage{ClockMessageKind::Response, message.value().t0_ns,
+                       t1_ns, t2_ns},
+          header.seq);
+      return;
+    }
+    if (message.value().kind != ClockMessageKind::Response) {
       return;
     }
     const auto pending = std::find_if(
@@ -2270,18 +2282,56 @@ struct DeviceSession::Impl final : EndpointCore {
                   encode_recovery_id(recovery_id), *committed_stream_id_);
   }
 
+  SessionCommandStatus request_clock_sync() {
+    if (session_nonce() == 0 || is_terminal() ||
+        state() != SessionState::Streaming) {
+      return SessionCommandStatus::InvalidState;
+    }
+    if (pending_clock_requests_.size() >= 8) {
+      pending_clock_requests_.erase(pending_clock_requests_.begin());
+    }
+    const std::uint64_t t0_ns = now_ns();
+    const std::uint32_t seq = next_clock_seq_++;
+    pending_clock_requests_.push_back(PendingClockRequest{seq, t0_ns});
+    queue_clock(ClockMessage{ClockMessageKind::Request, t0_ns, 0, 0}, seq);
+    return SessionCommandStatus::Ok;
+  }
+
+  [[nodiscard]] const std::optional<ClockEstimate>& clock_estimate() const {
+    return clock_estimator_.estimate();
+  }
+
   void process_clock(const Header& header,
                      std::span<const std::uint8_t> payload) override {
     const auto message = decode_clock_message(payload);
-    if (!message || message.value().kind != ClockMessageKind::Request) {
+    if (!message) {
       return;
     }
-    const std::uint64_t t1_ns = now_ns();
-    const std::uint64_t t2_ns = now_ns();
-    queue_clock(
-        ClockMessage{ClockMessageKind::Response, message.value().t0_ns, t1_ns,
-                     t2_ns},
-        header.seq);
+    if (message.value().kind == ClockMessageKind::Request) {
+      const std::uint64_t t1_ns = now_ns();
+      const std::uint64_t t2_ns = now_ns();
+      queue_clock(
+          ClockMessage{ClockMessageKind::Response, message.value().t0_ns, t1_ns,
+                       t2_ns},
+          header.seq);
+      return;
+    }
+    if (message.value().kind != ClockMessageKind::Response) {
+      return;
+    }
+    const auto pending = std::find_if(
+        pending_clock_requests_.begin(), pending_clock_requests_.end(),
+        [&header](const PendingClockRequest& request) {
+          return request.seq == header.seq;
+        });
+    if (pending == pending_clock_requests_.end()) {
+      return;
+    }
+    const bool observed = clock_estimator_.observe(ClockSample{
+        pending->t0_ns, message.value().t1_ns, message.value().t2_ns,
+        now_ns()});
+    (void)observed;
+    pending_clock_requests_.erase(pending);
   }
 
   void handle_stream_prepare(const Header& header,
@@ -2893,6 +2943,13 @@ struct DeviceSession::Impl final : EndpointCore {
   std::optional<ReceivedVideoFrame> last_good_frame_;
   std::optional<std::uint32_t> requested_recovery_id_;
   std::optional<std::uint32_t> pending_unsolicited_recovery_seq_;
+  struct PendingClockRequest {
+    std::uint32_t seq{};
+    std::uint64_t t0_ns{};
+  };
+  std::vector<PendingClockRequest> pending_clock_requests_;
+  ClockSyncEstimator clock_estimator_;
+  std::uint32_t next_clock_seq_{1};
   std::uint32_t next_input_seq_{1};
   std::uint64_t input_events_sent_{};
 };
@@ -3033,6 +3090,12 @@ SessionCommandStatus DeviceSession::send_input(const InputEvent& event) {
   return impl_->send_input(event);
 }
 SessionCommandStatus DeviceSession::request_idr() { return impl_->request_idr(); }
+SessionCommandStatus DeviceSession::request_clock_sync() {
+  return impl_->request_clock_sync();
+}
+const std::optional<ClockEstimate>& DeviceSession::clock_estimate() const {
+  return impl_->clock_estimate();
+}
 bool DeviceSession::recovery_gated() const { return impl_->recovery_gated(); }
 const std::optional<std::uint32_t>& DeviceSession::recovery_id() const {
   return impl_->recovery_id();

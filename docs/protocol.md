@@ -24,7 +24,7 @@ Reverse Input 项目。当前仓库处于 **Design / Pending Hardware Verificati
 - 1 秒心跳与 3 秒无有效消息失联检测，全部由可注入时钟驱动，不依赖真实 sleep。
 - `STREAMING` 中的运行配置切换在成功提交前保留旧流；失败或超时回退，重复
   `config_id` 幂等。
-- 0x05 四时间戳交换估算 Device 相对 Host 的时钟偏移、RTT、漂移与误差上界。
+- 0x05 四时间戳双向交换（支持 Host 与 Device 双向发起）估算对端时钟偏移、链路 RTT、漂移与误差上界。
 - 锁屏、睡眠、录屏权限撤销、辅助功能权限撤销和 `DISPLAY_ERROR` 各自公开独立的
   降级状态；Pause Grace Timeout 限制为 30–60 秒。
 - Surface Lease 代际与引用计数、FD 单所有权，以及
@@ -137,7 +137,9 @@ device.pump();
 
 建立 Session 后，Host 通过 `pause()`、`resume()`、`reconfigure()`、
 `request_clock_sync()` 和 `handle_host_event()` 驱动暂停、运行配置切换、校时和
-macOS 系统事件。`request_stop()` 只进入 `Stopping`；所有已提交回调排空后由
+macOS 系统事件；Device 亦可在 `Streaming` 阶段通过 `request_clock_sync()`
+主动发起双向校时探测，并通过 `clock_estimate()` 读取最近一次链路 RTT 与偏移估算。
+`request_stop()` 只进入 `Stopping`；所有已提交回调排空后由
 `complete_stop()` 进入 `Stopped`，或使用同步便捷方法 `stop()`。`VideoState` 与
 `InputState` 分别表达锁屏、睡眠、录屏权限、辅助功能权限和显示错误的降级结果。
 
@@ -305,21 +307,22 @@ Input body 固定为 28 字节，全部显式小端：
 `x`/`y`/`dx`/`dy` 必须为有限值；保留位非零、长度不符或未知 `kind` 会被丢弃而不
 终止 Session。
 
-0x05 校时 body 固定为 28 字节：
+0x05 校时 body 固定为 28 字节（支持 Host 与 Device 双向发起，不改动包头与 `proto_rev`）：
 
 | 偏移 | 字段 | 编码 |
 | ---: | --- | --- |
 | 0 | `encoding_version` | `uint8`，当前为 1 |
 | 1 | `kind` | `uint8`，`REQUEST=1`、`RESPONSE=2` |
 | 2 | reserved | 2 字节，必须为 0 |
-| 4 | `t0` | Host 发送时刻，LE `uint64` ns |
-| 12 | `t1` | Device 收到时刻，LE `uint64` ns |
-| 20 | `t2` | Device 回复时刻，LE `uint64` ns |
+| 4 | `t0` | 发起端发送时刻，LE `uint64` ns |
+| 12 | `t1` | 响应端收到时刻，LE `uint64` ns |
+| 20 | `t2` | 响应端回复时刻，LE `uint64` ns |
 
-Host 在收到响应时记录本地 `t3`。`ClockSyncEstimator` 以
-`offset = ((t1 - t0) + (t2 - t3)) / 2` 估算 Device 相对 Host 的时钟偏移，
+发起端在收到 `RESPONSE` 时记录本地 `t3`。`ClockSyncEstimator` 以
+`offset = ((t1 - t0) + (t2 - t3)) / 2` 估算相对时钟偏移，
 `RTT = (t3 - t0) - (t2 - t1)`，误差上界为 `RTT / 2`；连续样本同时报告
-`drift_ppb`。这些是软件时钟契约，不代表 Gate 4A 的光学延迟结论。
+`drift_ppb`。旧版仅支持单向校时的 Host 会静默忽略 Device 发出的 `REQUEST`，
+保持完全向后兼容。这些是软件时钟契约，不代表 Gate 4A 的光学延迟结论。
 
 ## Golden vectors
 

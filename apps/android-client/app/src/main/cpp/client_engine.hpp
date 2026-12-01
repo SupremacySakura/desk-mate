@@ -85,6 +85,8 @@ class ClientEngine {
     double decoder_out_avg_gap_ms{};
     double decoder_out_max_gap_ms{};
     std::uint64_t decoder_frames_5s{};
+    double decode_avg_ms{-1.0};
+    double link_rtt_ms{-1.0};
     std::uint64_t decoder_opens{};
     std::uint64_t input_events{};
     std::uint64_t input_rejected{};
@@ -159,6 +161,7 @@ class ClientEngine {
   std::atomic<std::uint64_t> input_rejected_{0};
   std::atomic<std::uint64_t> rx_bytes_{0};
   std::atomic<std::uint64_t> tx_bytes_{0};
+  std::atomic<std::int64_t> link_rtt_us_{-1};
   std::deque<deskmate::protocol::InputEvent> input_queue_;
   std::mutex input_mutex_;
   deskmate::platform::TouchTracker touches_;

@@ -147,6 +147,7 @@ bool ClientEngine::start(int accessory_fd, ANativeWindow* window, int width,
   input_rejected_.store(0, std::memory_order_relaxed);
   rx_bytes_.store(0, std::memory_order_relaxed);
   tx_bytes_.store(0, std::memory_order_relaxed);
+  link_rtt_us_.store(-1, std::memory_order_relaxed);
   {
     std::lock_guard lock(mutex_);
     decoder_counters_ = std::make_shared<VideoDecoder::Counters>();
@@ -674,6 +675,8 @@ void ClientEngine::worker_main() {
     bool is_io_failure = false;
     bool was_streaming_on_link = false;
     bool enter_disconnected_hold = false;
+    std::chrono::steady_clock::time_point last_clock_sync{};
+    link_rtt_us_.store(-1, std::memory_order_relaxed);
 
     while (!stop_requested_.load(std::memory_order_acquire)) {
       pollfd fds[2] = {
@@ -720,6 +723,18 @@ void ClientEngine::worker_main() {
       if (current_state == deskmate::protocol::SessionState::Streaming) {
         was_streaming_on_link = true;
         rebuilds = 0;
+        const auto sync_now = std::chrono::steady_clock::now();
+        if (last_clock_sync.time_since_epoch().count() == 0 ||
+            sync_now - last_clock_sync >= std::chrono::seconds(1)) {
+          (void)session_->request_clock_sync();
+          last_clock_sync = sync_now;
+        }
+      }
+      if (const auto& clock_est = session_->clock_estimate();
+          clock_est.has_value()) {
+        link_rtt_us_.store(
+            static_cast<std::int64_t>(clock_est->rtt_ns / 1000ULL),
+            std::memory_order_relaxed);
       }
       const bool terminal = session_->is_terminal();
       const std::string dec_error =
@@ -802,6 +817,7 @@ void ClientEngine::worker_main() {
         active_codec_.clear();
         active_resolution_.clear();
       }
+      link_rtt_us_.store(-1, std::memory_order_relaxed);
       LOGI("session disconnected; holding link for user reconnect or USB unplug");
       bool resume_from_hold = false;
       while (!stop_requested_.load(std::memory_order_acquire)) {
@@ -922,7 +938,11 @@ ClientEngine::Snapshot ClientEngine::snapshot() const {
     copy.decoder_out_max_gap_ms =
         static_cast<double>(counters->out_max_gap_us.load(std::memory_order_relaxed)) / 1000.0;
     copy.decoder_frames_5s = counters->frames_5s.load(std::memory_order_relaxed);
+    const std::int64_t decode_us = counters->decode_avg_us.load(std::memory_order_relaxed);
+    copy.decode_avg_ms = decode_us >= 0 ? static_cast<double>(decode_us) / 1000.0 : -1.0;
   }
+  const std::int64_t rtt_us = link_rtt_us_.load(std::memory_order_relaxed);
+  copy.link_rtt_ms = rtt_us >= 0 ? static_cast<double>(rtt_us) / 1000.0 : -1.0;
   copy.decoder_opens = decoder_opens_.load(std::memory_order_relaxed);
   copy.input_events = input_events_.load(std::memory_order_relaxed);
   copy.input_rejected = input_rejected_.load(std::memory_order_relaxed);
