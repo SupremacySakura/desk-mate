@@ -297,6 +297,7 @@ desk-mate/
 │   ├── assets/                # README 展示图片等资源
 │   ├── architecture.md        # 工程架构设计与双端平台边界说明
 │   ├── protocol.md            # 详细线缆格式、Session API 与 Golden Vectors 协议规范
+│   ├── ui-design.md           # UI 设计与动效 skills 使用规范
 │   ├── verification-notes.md  # 自动化测试、真机排障修复与门禁记录
 │   └── adr/                   # 架构决策记录（ADR）
 ├── testdata/golden/           # 独立生成的二进制协议 Golden 测试向量
@@ -328,6 +329,7 @@ desk-mate/
 
 - 工程架构与双端平台说明：[docs/architecture.md](./docs/architecture.md)
 - 协议与线缆格式规范：[docs/protocol.md](./docs/protocol.md)
+- UI 设计与动效 skills 使用规范：[docs/ui-design.md](./docs/ui-design.md)
 - 自动化测试与真机排障总结：[docs/verification-notes.md](./docs/verification-notes.md)
 - macOS Host 开发与调试说明：[apps/macos-host/README.md](./apps/macos-host/README.md)
 - Windows Host 驱动、构建与设计说明：[apps/windows-host/README.md](./apps/windows-host/README.md)

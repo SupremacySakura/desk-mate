@@ -296,6 +296,7 @@ desk-mate/
 │   ├── assets/                # Documentation screenshots & media
 │   ├── architecture.md        # System architecture & platform constraints
 │   ├── protocol.md            # Detailed wire format, Session API & golden vector spec
+│   ├── ui-design.md           # UI design & motion skill guidance
 │   ├── verification-notes.md  # Contract tests, real-device fixes & probe status
 │   └── adr/                   # Architecture Decision Records
 ├── testdata/golden/           # Independent binary protocol golden test vectors
@@ -327,6 +328,7 @@ desk-mate/
 
 - System Architecture & Platform Constraints: [docs/architecture.md](./docs/architecture.md)
 - Protocol & Wire Format Spec: [docs/protocol.md](./docs/protocol.md)
+- UI Design & Motion Skill Guidance: [docs/ui-design.md](./docs/ui-design.md) (Simplified Chinese)
 - Verification & Real-Device Notes: [docs/verification-notes.md](./docs/verification-notes.md)
 - macOS Host Engineering Notes: [apps/macos-host/README.md](./apps/macos-host/README.md)
 - Windows Host Driver, Build & Design Notes: [apps/windows-host/README.md](./apps/windows-host/README.md)

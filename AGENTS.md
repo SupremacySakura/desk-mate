@@ -6,6 +6,7 @@ DeskMate 是 macOS / Windows Host 与 HarmonyOS NEXT / Android Client 之间的�
 
 - 项目总览与使用指南：[README.md](./README.md)（简体中文）· [README.en.md](./README.en.md)（English）
 - 工程架构与双端约束：[docs/architecture.md](./docs/architecture.md)
+- UI 设计与动效参考规范：[docs/ui-design.md](./docs/ui-design.md)（UI 改动前先按 [skills/ask-emil/SKILL.md](./skills/ask-emil/SKILL.md) 选择技能）
 - 线缆协议与 Session API 规范：[docs/protocol.md](./docs/protocol.md)
 - 测试与真机排障记录：[docs/verification-notes.md](./docs/verification-notes.md)
 - 领域术语表：[GLOSSARY.md](./GLOSSARY.md)
@@ -66,5 +67,6 @@ bash scripts/build-windows-remote.sh --verify
 ## Conventions
 
 - **代码改动后及时更新文档**：每次完成功能新增、行为/设置项变更、平台边界调整或重要缺陷修复后，须在同一任务中及时同步更新相关文档——包括 [CHANGELOG.md](./CHANGELOG.md)（写入 `[Unreleased]` 或对应版本）、受影响的 [README.md](./README.md) / [README.en.md](./README.en.md) 与 `apps/<platform>/README.md`，若涉及协议或架构变更则一并更新 [docs/protocol.md](./docs/protocol.md) / [docs/architecture.md](./docs/architecture.md)，避免代码与文档长期脱节。
+- **UI 改动先参考 skills**：任何界面、动效、手势或 UI 组件选型改动，须先阅读 [docs/ui-design.md](./docs/ui-design.md)；至少查阅 [skills/emil-design-eng/SKILL.md](./skills/emil-design-eng/SKILL.md) 的相关章节，并按任务参考对应专项技能。与平台不兼容的库建议不得强行引入。
 - 修改 `core/` 线缆结构或控制 opcode 时，须同步检查 `core/tests/` 与 `testdata/golden/`。
 - 不要提交 `apps/harmonyos-client/build-profile.json5` 中的个人签名配置（`signingConfigs`）或构建产物（`build/`、`.hvigor/`、`dist/`）。
