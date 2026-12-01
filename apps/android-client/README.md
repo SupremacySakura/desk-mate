@@ -61,8 +61,26 @@ app/src/main/java/.../UiModels.java        UI 状态、调色板与设置分类�
 app/src/main/java/.../MainActivity.java    活动生命周期、导航框架、SurfaceView 与 MotionEvent
 app/src/main/java/.../*Section.java        首页（HomeSection）、分类设置页（SettingsSection）、诊断页（DiagnosticsSection）
 app/src/main/java/.../DisplayHudController.java  全屏双行性能浮窗与工具栏控制器
-app/src/main/java/.../SettingsCategoryIconView.java  设置分类矢量图标视图
+app/src/main/java/.../SettingsCategoryIconView.java  设置分类共享图标视图
+app/src/main/java/.../UiIcons.java         Quiet Glyph framework tint / compound drawable 辅助
 ```
+
+## UI 图标
+
+Android UI 图标取自仓库统一的 [`shared/icons/`](../../shared/icons/) Quiet Glyph
+设计源，不使用第三方图标库。`shared/icons/svg/` 是唯一几何来源，Android 端的
+`res/drawable/ic_quiet_*.xml` 由脚本转换并需要随代码提交：
+
+```sh
+python3 scripts/generate-android-icons.py
+python3 scripts/generate-android-icons.py --check
+```
+
+SVG 保持 24 × 24 viewBox 与 1.5 描边；生成器按实际显示尺寸补偿视图描边：常规
+图标为 18dp（2.0 视图单位），设置分类图标为 22dp（约 1.64 视图单位），使最终
+视觉线宽仍为 1.5dp。VectorDrawable 中的路径使用白色，代码通过 framework
+`ImageView#setImageTintList` / `Drawable#setTintList` 着色，以适配深浅色、强调色与
+禁用态。生成文件不要手改；修改图标几何时只修改共享 SVG 后重新生成。
 
 ## 约束
 

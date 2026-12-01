@@ -18,15 +18,15 @@ struct HostWindow: View {
 
         var id: String { rawValue }
 
-        var iconName: String {
+        var glyphName: String {
             switch self {
-            case .general: return "gearshape"
-            case .display: return "rectangle.on.rectangle"
-            case .touch: return "hand.tap"
-            case .audio: return "speaker.wave.2"
-            case .permissions: return "lock"
-            case .updates: return "arrow.down.circle"
-            case .diagnostics: return "waveform.path.ecg"
+            case .general: return "settings"
+            case .display: return "display"
+            case .touch: return "touch"
+            case .audio: return "audio"
+            case .permissions: return "permissions"
+            case .updates: return "update"
+            case .diagnostics: return "diagnostics"
             }
         }
     }
@@ -152,20 +152,19 @@ struct HostWindow: View {
                 refreshDevices()
                 refreshDisplays()
             } label: {
-                Image(systemName: "arrow.clockwise")
-                    .font(.system(size: 12.5, weight: .medium))
+                StudioGlyph(name: "refresh", size: 16)
                     .foregroundStyle(StudioPalette.inkSecondary)
                     .frame(width: 28, height: 28)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .help("刷新设备与显示器拓扑")
+            .accessibilityLabel("刷新设备与显示器拓扑")
 
             Button {
                 model.rootMode = inSettings ? .home : .settings
             } label: {
-                Image(systemName: "gearshape")
-                    .font(.system(size: 13.5, weight: .medium))
+                StudioGlyph(name: "settings", size: 17)
                     .foregroundStyle(inSettings ? StudioPalette.accent : StudioPalette.inkSecondary)
                     .frame(width: 28, height: 28)
                     .background(
@@ -180,12 +179,12 @@ struct HostWindow: View {
             }
             .buttonStyle(.plain)
             .help(inSettings ? "返回首页" : "打开设置")
+            .accessibilityLabel(inSettings ? "返回首页" : "打开设置")
 
             Button {
                 setServiceRunning(!state.serviceRunning)
             } label: {
-                Image(systemName: "power")
-                    .font(.system(size: 13.5, weight: .medium))
+                StudioGlyph(name: "power", size: 17)
                     .foregroundStyle(state.serviceRunning ? StudioPalette.positive : StudioPalette.inkMuted)
                     .frame(width: 28, height: 28)
                     .background(
@@ -196,6 +195,7 @@ struct HostWindow: View {
             }
             .buttonStyle(.plain)
             .help(state.serviceRunning ? "停止串流服务" : "启动串流服务")
+            .accessibilityLabel(state.serviceRunning ? "停止串流服务" : "启动串流服务")
 
             Spacer(minLength: 4)
 

@@ -125,8 +125,7 @@ extension HostWindow {
     private var audioErrorCalloutIfNeeded: some View {
         if let audioErr = state.audioError, !audioErr.isEmpty {
             HStack(spacing: 10) {
-                Image(systemName: "speaker.exclamationmark")
-                    .font(.system(size: 12.5, weight: .medium))
+                StudioGlyph(name: "warning", size: 16)
                     .foregroundStyle(StudioPalette.warning)
                 Text(audioErr)
                     .font(.system(size: 11.5))
@@ -186,7 +185,7 @@ extension HostWindow {
                     Text("已阻止连接：\(blocked)")
                         .font(.system(size: 12.5, weight: .semibold))
                         .foregroundStyle(StudioPalette.ink)
-                    Text("该设备已在左侧离线列表中设为禁止连接，可通过「⋯」重新允许。")
+                    Text("该设备已在左侧离线列表中设为禁止连接，可通过「更多」重新允许。")
                         .font(.system(size: 11.5))
                         .foregroundStyle(StudioPalette.inkSecondary)
                 }

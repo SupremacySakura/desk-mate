@@ -6,6 +6,8 @@ import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
+import android.widget.ImageButton;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
@@ -21,7 +23,7 @@ final class DisplayHudController {
     private final LinearLayout container;
 
     private TextView hudReturnBtn;
-    private TextView hudToggleBtn;
+    private ImageButton hudToggleBtn;
     private LinearLayout hudMetricsPill;
     private TextView hudFpsValue;
     private TextView hudBitrateValue;
@@ -61,7 +63,7 @@ final class DisplayHudController {
         container.setGravity(Gravity.CENTER_VERTICAL);
 
         hudReturnBtn = new TextView(context);
-        hudReturnBtn.setText("← 返回主页");
+        hudReturnBtn.setText("返回主页");
         hudReturnBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, isPhone ? 12f : 12.5f);
         hudReturnBtn.setTypeface(Typeface.DEFAULT_BOLD);
         hudReturnBtn.setTextColor(StudioDrawables.COLOR_HUD_INK);
@@ -69,17 +71,20 @@ final class DisplayHudController {
         hudReturnBtn.setBackground(StudioDrawables.pill(
             context, StudioDrawables.COLOR_HUD_BG, StudioDrawables.COLOR_HUD_BORDER, 0.8f));
         hudReturnBtn.setPadding(dp(isPhone ? 12f : 14f), 0, dp(isPhone ? 12f : 14f), 0);
+        UiIcons.setLeadingCompoundIcon(
+            hudReturnBtn, R.drawable.ic_quiet_back, StudioDrawables.COLOR_HUD_INK, 18f, 5f);
         final LinearLayout.LayoutParams retLp = new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, dp(isPhone ? 34f : 38f));
         retLp.rightMargin = dp(8f);
         hudReturnBtn.setOnClickListener(v -> onReturnHome.run());
         container.addView(hudReturnBtn, retLp);
 
-        hudToggleBtn = new TextView(context);
-        hudToggleBtn.setText("▾");
-        hudToggleBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, isPhone ? 15f : 16f);
-        hudToggleBtn.setTextColor(StudioDrawables.COLOR_HUD_INK);
-        hudToggleBtn.setGravity(Gravity.CENTER);
+        hudToggleBtn = new ImageButton(context);
+        hudToggleBtn.setImageResource(R.drawable.ic_quiet_chevron_down);
+        hudToggleBtn.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+        hudToggleBtn.setPadding(0, 0, 0, 0);
+        hudToggleBtn.setContentDescription("展开控制栏");
+        UiIcons.tint(hudToggleBtn, StudioDrawables.COLOR_HUD_INK);
         hudToggleBtn.setBackground(StudioDrawables.pill(
             context, StudioDrawables.COLOR_HUD_BG, StudioDrawables.COLOR_HUD_BORDER, 0.8f));
         hudToggleBtn.setOnClickListener(v -> onToggleControls.run());
@@ -205,7 +210,11 @@ final class DisplayHudController {
         }
         if (!hudStateInitialized || controlsExpanded != lastHudExpanded) {
             hudReturnBtn.setVisibility(controlsExpanded ? View.VISIBLE : View.GONE);
-            hudToggleBtn.setText(controlsExpanded ? "▴" : "▾");
+            hudToggleBtn.setImageResource(controlsExpanded
+                ? R.drawable.ic_quiet_chevron_up
+                : R.drawable.ic_quiet_chevron_down);
+            hudToggleBtn.setContentDescription(controlsExpanded ? "收起控制栏" : "展开控制栏");
+            UiIcons.tint(hudToggleBtn, StudioDrawables.COLOR_HUD_INK);
         }
         if (!hudStateInitialized || showFps != lastHudShowFps) {
             hudMetricsPill.setVisibility(showFps ? View.VISIBLE : View.GONE);

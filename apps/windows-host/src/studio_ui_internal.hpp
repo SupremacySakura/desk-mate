@@ -26,6 +26,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -154,6 +155,11 @@ class StudioRenderer {
   ComPtr<ID2D1Factory> d2d_factory_;
   ComPtr<IDWriteFactory> dw_factory_;
   ComPtr<ID2D1StrokeStyle> dashed_stroke_;
+  ComPtr<ID2D1StrokeStyle> glyph_stroke_;
+  mutable std::unordered_map<std::string_view, ComPtr<ID2D1PathGeometry>>
+      glyph_fill_geometries_;
+  mutable std::unordered_map<std::string_view, ComPtr<ID2D1PathGeometry>>
+      glyph_stroke_geometries_;
 
   ComPtr<IDWriteTextFormat> make_format(float size, bool mono = false,
                                         bool bold = false,
@@ -203,20 +209,9 @@ void draw_device_glyph(const RenderTarget& t, float x, float y, float size,
 void draw_platform_glyph(const RenderTarget& t, float x, float y, float size,
                          deskmate::protocol::ClientPlatform platform,
                          bool active, bool dimmed);
-void draw_speaker_icon(const RenderTarget& t, float cx, float cy, float size,
-                       bool enabled, D2D1_COLOR_F color);
-void draw_display_icon(const RenderTarget& t, float cx, float cy, float size,
-                       D2D1_COLOR_F color);
-void draw_touch_icon(const RenderTarget& t, float cx, float cy, float size,
-                     D2D1_COLOR_F color);
-void draw_gear_icon(const RenderTarget& t, float cx, float cy, float size,
-                    D2D1_COLOR_F color);
-void draw_power_icon(const RenderTarget& t, float cx, float cy, float size,
-                     D2D1_COLOR_F color);
-void draw_refresh_icon(const RenderTarget& t, float cx, float cy, float size,
-                       D2D1_COLOR_F color);
-void draw_ellipsis_icon(const RenderTarget& t, float cx, float cy,
-                        D2D1_COLOR_F color);
+void draw_quiet_glyph(const RenderTarget& t, std::string_view name, float cx,
+                      float cy, float size, D2D1_COLOR_F color,
+                      float opacity = 1.0F);
 float draw_status_badge(const RenderTarget& t, float x, float y,
                         const std::string& text, Tone tone,
                         IDWriteTextFormat* fmt);

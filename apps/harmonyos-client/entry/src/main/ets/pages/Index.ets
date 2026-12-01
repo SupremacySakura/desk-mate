@@ -32,6 +32,7 @@ import { DiagnosticsView } from '../components/DiagnosticsView';
 import { DisplayHudOverlay } from '../components/DisplayHudOverlay';
 import { HomeView } from '../components/HomeView';
 import { SettingsView } from '../components/SettingsView';
+import { StudioGlyph } from '../components/StudioGlyph';
 import native from 'libdeskmate_device.so';
 import { bundleManager } from '@kit.AbilityKit';
 import { batteryInfo } from '@kit.BasicServicesKit';
@@ -1112,14 +1113,17 @@ struct Index {
         Row({ space: 12 }) {
           if (this.page !== 'home') {
             Button({ type: ButtonType.Normal }) {
-              Row({ space: 5 }) {
-                Text('←')
-                  .fontSize(13)
-                  .fontColor($r('app.color.dm_accent'))
+              Row({ space: 4 }) {
+                StudioGlyph({
+                  name: 'back',
+                  glyphSize: 18,
+                  color: $r('app.color.dm_accent')
+                })
                 Text('返回')
                   .fontSize(12.5)
                   .fontColor($r('app.color.dm_ink'))
               }
+              .alignItems(VerticalAlign.Center)
             }
             .height(32)
             .padding({ left: 12, right: 12 })
@@ -1159,14 +1163,17 @@ struct Index {
         Row({ space: 16 }) {
           if (this.page !== 'home') {
             Button({ type: ButtonType.Normal }) {
-              Row({ space: 5 }) {
-                Text('←')
-                  .fontSize(13)
-                  .fontColor($r('app.color.dm_accent'))
+              Row({ space: 4 }) {
+                StudioGlyph({
+                  name: 'back',
+                  glyphSize: 18,
+                  color: $r('app.color.dm_accent')
+                })
                 Text('返回')
                   .fontSize(12.5)
                   .fontColor($r('app.color.dm_ink'))
               }
+              .alignItems(VerticalAlign.Center)
             }
             .height(34)
             .padding({ left: 13, right: 13 })

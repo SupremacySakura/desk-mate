@@ -337,8 +337,10 @@ float StudioWindowController::draw_settings_sidebar(const RenderTarget& t,
   if (t.is_hovered(back_r)) {
     t.fill_round(back_r, 8.0F, p.subtle);
   }
-  t.draw_text("←  设置",
-              D2D1::RectF(back_r.left + 8.0F, back_r.top, back_r.right - 8.0F,
+  draw_quiet_glyph(t, "back", back_r.left + 17.0F,
+                   (back_r.top + back_r.bottom) * 0.5F, 14.0F, p.ink);
+  t.draw_text("设置",
+              D2D1::RectF(back_r.left + 30.0F, back_r.top, back_r.right - 8.0F,
                           back_r.bottom),
               f_ui_14_b_.Get(), p.ink, DWRITE_TEXT_ALIGNMENT_LEADING,
               DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
@@ -366,31 +368,25 @@ float StudioWindowController::draw_settings_sidebar(const RenderTarget& t,
     const D2D1_COLOR_F ic = active ? p.ink : p.ink_secondary;
     switch (item.section) {
       case SettingsSection::General:
-        draw_gear_icon(t, icx, icy, 13.0F, ic);
+        draw_quiet_glyph(t, "settings", icx, icy, 16.0F, ic);
         break;
       case SettingsSection::Display:
-        draw_display_icon(t, icx, icy, 13.0F, ic);
+        draw_quiet_glyph(t, "display", icx, icy, 16.0F, ic);
         break;
       case SettingsSection::Touch:
-        draw_touch_icon(t, icx, icy, 13.0F, ic);
+        draw_quiet_glyph(t, "touch", icx, icy, 16.0F, ic);
         break;
       case SettingsSection::Audio:
-        draw_speaker_icon(t, icx, icy, 13.0F, true, ic);
+        draw_quiet_glyph(t, "audio", icx, icy, 16.0F, ic);
         break;
       case SettingsSection::SystemEnv:
-        t.stroke_round(D2D1::RectF(icx - 6.0F, icy - 5.0F, icx + 6.0F, icy + 5.0F),
-                       2.5F, ic, 1.3F);
-        t.fill_circle(icx, icy, 1.5F, ic);
+        draw_quiet_glyph(t, "permissions", icx, icy, 16.0F, ic);
         break;
       case SettingsSection::Updates:
-        draw_refresh_icon(t, icx, icy, 13.0F, ic);
+        draw_quiet_glyph(t, "update", icx, icy, 16.0F, ic);
         break;
       case SettingsSection::Diagnostics:
-        t.line(icx - 6.0F, icy, icx - 2.5F, icy, ic, 1.3F);
-        t.line(icx - 2.5F, icy, icx - 0.5F, icy - 4.5F, ic, 1.3F);
-        t.line(icx - 0.5F, icy - 4.5F, icx + 1.5F, icy + 4.0F, ic, 1.3F);
-        t.line(icx + 1.5F, icy + 4.0F, icx + 3.5F, icy, ic, 1.3F);
-        t.line(icx + 3.5F, icy, icx + 6.0F, icy, ic, 1.3F);
+        draw_quiet_glyph(t, "diagnostics", icx, icy, 16.0F, ic);
         break;
     }
 
@@ -667,16 +663,21 @@ float StudioWindowController::draw_settings_touch(const RenderTarget& t,
               D2D1::RectF(x + 16.0F, y + 31.0F, x + w - 210.0F, y + 49.0F),
               f_ui_11_.Get(), p.ink_muted);
   const std::string mode_label =
-      touch_mode_display_name(state_.touch_input_mode) + "  ▾";
+      touch_mode_display_name(state_.touch_input_mode);
   const float mode_w =
-      std::ceil(res_.measure(mode_label, f_ui_11_b_.Get()).width) + 24.0F;
+      std::ceil(res_.measure(mode_label, f_ui_11_b_.Get()).width) + 38.0F;
   const D2D1_RECT_F mode_btn =
       D2D1::RectF(x + w - 16.0F - mode_w, y + 13.0F, x + w - 16.0F, y + 43.0F);
   t.fill_round(mode_btn, 10.0F, p.subtle);
   t.stroke_round(mode_btn, 10.0F, p.hairline, 1.0F);
-  t.draw_text(mode_label, mode_btn, f_ui_11_b_.Get(), p.ink,
+  t.draw_text(mode_label,
+              D2D1::RectF(mode_btn.left + 8.0F, mode_btn.top,
+                          mode_btn.right - 24.0F, mode_btn.bottom),
+              f_ui_11_b_.Get(), p.ink,
               DWRITE_TEXT_ALIGNMENT_CENTER,
               DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+  draw_quiet_glyph(t, "chevron-down", mode_btn.right - 15.0F,
+                   (mode_btn.top + mode_btn.bottom) * 0.5F, 12.0F, p.ink);
   t.add_hit(mode_btn, [this, mode_btn] {
     show_touch_mode_menu(main_hwnd_, mode_btn.left, mode_btn.bottom + 2.0F);
   });
@@ -1114,9 +1115,9 @@ float StudioWindowController::draw_settings_updates(const RenderTarget& t,
     t.fill_circle((clr_r.left + clr_r.right) * 0.5F,
                   (clr_r.top + clr_r.bottom) * 0.5F, 8.0F,
                   clr_hov ? p.hover : p.subtle);
-    t.draw_text("×", clr_r, f_ui_11_b_.Get(), clr_hov ? p.ink : p.ink_muted,
-                DWRITE_TEXT_ALIGNMENT_CENTER,
-                DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    draw_quiet_glyph(t, "close", (clr_r.left + clr_r.right) * 0.5F,
+                     (clr_r.top + clr_r.bottom) * 0.5F, 12.0F,
+                     clr_hov ? p.ink : p.ink_muted);
     t.add_hit(clr_r, [this] {
       mirror_draft_.clear();
       mirror_caret_ = 0;

@@ -10,8 +10,7 @@ extension HostWindow {
                 model.rootMode = .home
             } label: {
                 HStack(spacing: 8) {
-                    Image(systemName: "arrow.left")
-                        .font(.system(size: 12.5, weight: .semibold))
+                    StudioGlyph(name: "back", size: 15)
                     Text("设置")
                         .font(.system(size: 14, weight: .semibold))
                     Spacer(minLength: 0)
@@ -31,10 +30,9 @@ extension HostWindow {
                             model.settingsSection = section
                         } label: {
                             HStack(spacing: 10) {
-                                Image(systemName: section.iconName)
-                                    .font(.system(size: 13, weight: active ? .semibold : .regular))
+                                StudioGlyph(name: section.glyphName, size: 18)
                                     .foregroundStyle(active ? StudioPalette.ink : StudioPalette.inkSecondary)
-                                    .frame(width: 18, alignment: .center)
+                                    .frame(width: 20, alignment: .center)
 
                                 Text(section.rawValue)
                                     .font(.system(size: 13, weight: active ? .semibold : .regular))

@@ -352,8 +352,7 @@ struct MenuBarPopoverView: View {
                                     }
                                 } label: {
                                     HStack(spacing: 6) {
-                                        Image(systemName: enabled ? "speaker.wave.2.fill" : "speaker.slash")
-                                            .font(.system(size: 10.5, weight: .medium))
+                                        StudioGlyph(name: enabled ? "audio" : "audio-off", size: 14)
                                         Text(session.deviceName)
                                             .font(.system(size: 11.5, weight: enabled ? .semibold : .regular))
                                             .lineLimit(1)
@@ -425,13 +424,13 @@ struct MenuBarPopoverView: View {
                                     Button {
                                         disconnectLink(session.linkID)
                                     } label: {
-                                        Image(systemName: "xmark")
-                                            .font(.system(size: 10, weight: .semibold))
+                                        StudioGlyph(name: "close", size: 13)
                                             .foregroundStyle(StudioPalette.inkMuted)
-                                            .frame(width: 22, height: 22)
+                                            .frame(width: 24, height: 24)
                                     }
                                     .buttonStyle(.plain)
                                     .help("断开 \(session.deviceName)")
+                                    .accessibilityLabel("断开 \(session.deviceName)")
                                 }
                             }
                         }

@@ -774,8 +774,7 @@ struct SpatialDisplayArrangerView: View {
                                 .gesture(groupDragGesture)
 
                             HStack(spacing: 4) {
-                                Image(systemName: "arrow.up.and.down.and.arrow.left.and.right")
-                                    .font(.system(size: 9, weight: .semibold))
+                                StudioGlyph(name: "drag", size: 12)
                                 Text("拖动整组 · \(groupIDs.count) 屏")
                                     .font(.system(size: 9.5, weight: .medium))
                             }
@@ -883,8 +882,7 @@ struct SpatialDisplayArrangerView: View {
                     onRefreshDisplays()
                 } label: {
                     HStack(spacing: 5) {
-                        Image(systemName: "arrow.clockwise")
-                            .font(.system(size: 11, weight: .medium))
+                        StudioGlyph(name: "refresh", size: 14)
                         Text("刷新拓扑")
                             .font(.system(size: 11.5, weight: .medium))
                     }

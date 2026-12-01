@@ -357,8 +357,9 @@ float StudioWindowController::draw_topology_card(const RenderTarget& t, float x,
   t.fill_round(ref_btn, ref_h * 0.5F,
                t.is_hovered(ref_btn) ? p.subtle : p.surface);
   t.stroke_round(ref_btn, ref_h * 0.5F, p.hairline, 1.0F);
-  draw_refresh_icon(t, ref_btn.left + 16.0F, (ref_btn.top + ref_btn.bottom) * 0.5F,
-                    11.0F, p.ink_secondary);
+  draw_quiet_glyph(t, "refresh", ref_btn.left + 16.0F,
+                   (ref_btn.top + ref_btn.bottom) * 0.5F, 13.0F,
+                   p.ink_secondary);
   t.draw_text("刷新拓扑",
               D2D1::RectF(ref_btn.left + 26.0F, ref_btn.top,
                           ref_btn.right - 8.0F, ref_btn.bottom),
@@ -450,7 +451,7 @@ float StudioWindowController::draw_home_canvas_pane(const RenderTarget& t,
     t.draw_text("已阻止连接：" + state_.blocked_device_name,
                 D2D1::RectF(x + 16.0F, y + 10.0F, x + w - 110.0F, y + 28.0F),
                 f_ui_12_b_.Get(), p.ink);
-    t.draw_text("该设备已在左侧离线列表中设为禁止连接，可通过「⋯」重新允许。",
+    t.draw_text("该设备已在左侧离线列表中设为禁止连接，可通过「更多」重新允许。",
                 D2D1::RectF(x + 16.0F, y + 30.0F, x + w - 110.0F, y + 48.0F),
                 f_ui_11_.Get(), p.ink_secondary, DWRITE_TEXT_ALIGNMENT_LEADING,
                 DWRITE_PARAGRAPH_ALIGNMENT_NEAR, true);

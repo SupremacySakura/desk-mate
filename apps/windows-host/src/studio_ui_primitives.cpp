@@ -403,6 +403,8 @@ bool StudioRenderer::init_factories() {
                                  d2d_factory_.GetAddressOf()))) {
       return false;
     }
+    glyph_fill_geometries_.clear();
+    glyph_stroke_geometries_.clear();
   }
   if (dw_factory_ == nullptr) {
     if (FAILED(DWriteCreateFactory(
@@ -418,6 +420,15 @@ bool StudioRenderer::init_factories() {
     const float dashes[] = {4.0F, 4.0F};
     d2d_factory_->CreateStrokeStyle(&props, dashes, 2,
                                     dashed_stroke_.GetAddressOf());
+  }
+  if (glyph_stroke_ == nullptr) {
+    const D2D1_STROKE_STYLE_PROPERTIES props = D2D1::StrokeStyleProperties(
+        D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND,
+        D2D1_LINE_JOIN_ROUND, 10.0F, D2D1_DASH_STYLE_SOLID, 0.0F);
+    if (FAILED(d2d_factory_->CreateStrokeStyle(
+            &props, nullptr, 0, glyph_stroke_.GetAddressOf()))) {
+      return false;
+    }
   }
   return true;
 }
@@ -758,129 +769,6 @@ void draw_platform_glyph(const RenderTarget& t, float x, float y, float size,
       break;
     }
   }
-}
-
-void draw_speaker_icon(const RenderTarget& t, float cx, float cy, float size,
-                       bool enabled, D2D1_COLOR_F color) {
-  const float s = size * 0.5F;
-  ComPtr<ID2D1PathGeometry> body;
-  if (SUCCEEDED(t.res->d2d_factory_->CreatePathGeometry(body.GetAddressOf()))) {
-    ComPtr<ID2D1GeometrySink> sink;
-    if (SUCCEEDED(body->Open(sink.GetAddressOf()))) {
-      sink->BeginFigure(D2D1::Point2F(cx - s * 0.85F, cy - s * 0.32F),
-                        D2D1_FIGURE_BEGIN_FILLED);
-      sink->AddLine(D2D1::Point2F(cx - s * 0.38F, cy - s * 0.32F));
-      sink->AddLine(D2D1::Point2F(cx + s * 0.08F, cy - s * 0.75F));
-      sink->AddLine(D2D1::Point2F(cx + s * 0.08F, cy + s * 0.75F));
-      sink->AddLine(D2D1::Point2F(cx - s * 0.38F, cy + s * 0.32F));
-      sink->AddLine(D2D1::Point2F(cx - s * 0.85F, cy + s * 0.32F));
-      sink->EndFigure(D2D1_FIGURE_END_CLOSED);
-      sink->Close();
-      t.set_color(color);
-      t.rt->FillGeometry(body.Get(), t.brush);
-    }
-  }
-  if (enabled) {
-    t.line(cx + s * 0.36F, cy - s * 0.32F, cx + s * 0.44F, cy + s * 0.32F,
-           color, 1.3F);
-    t.line(cx + s * 0.68F, cy - s * 0.56F, cx + s * 0.78F, cy + s * 0.56F,
-           color, 1.3F);
-  } else {
-    t.line(cx + s * 0.30F, cy - s * 0.38F, cx + s * 0.86F, cy + s * 0.38F,
-           color, 1.35F);
-    t.line(cx + s * 0.86F, cy - s * 0.38F, cx + s * 0.30F, cy + s * 0.38F,
-           color, 1.35F);
-  }
-}
-
-void draw_display_icon(const RenderTarget& t, float cx, float cy, float size,
-                       D2D1_COLOR_F color) {
-  const float w = size * 0.92F;
-  const float h = size * 0.64F;
-  const D2D1_RECT_F r =
-      D2D1::RectF(cx - w * 0.5F, cy - h * 0.58F, cx + w * 0.5F, cy + h * 0.42F);
-  t.stroke_round(r, 2.0F, color, 1.3F);
-  t.line(cx, r.bottom, cx, r.bottom + size * 0.18F, color, 1.25F);
-  t.line(cx - size * 0.24F, r.bottom + size * 0.18F, cx + size * 0.24F,
-         r.bottom + size * 0.18F, color, 1.25F);
-}
-
-void draw_touch_icon(const RenderTarget& t, float cx, float cy, float size,
-                     D2D1_COLOR_F color) {
-  const float r = size * 0.38F;
-  t.stroke_circle(cx, cy - size * 0.08F, r, color, 1.2F);
-  t.fill_circle(cx, cy - size * 0.08F, size * 0.12F, color);
-  t.line(cx, cy + size * 0.10F, cx, cy + size * 0.48F, color, 1.4F);
-}
-
-void draw_gear_icon(const RenderTarget& t, float cx, float cy, float size,
-                    D2D1_COLOR_F color) {
-  const float r_out = size * 0.36F;
-  const float r_in = size * 0.15F;
-  t.stroke_circle(cx, cy, r_out, color, 1.5F);
-  t.stroke_circle(cx, cy, r_in, color, 1.2F);
-  constexpr float kPi = 3.14159265F;
-  for (int i = 0; i < 8; ++i) {
-    const float a = static_cast<float>(i) * (kPi * 0.25F);
-    const float ca = std::cos(a);
-    const float sa = std::sin(a);
-    t.line(cx + ca * (r_out + 0.5F), cy + sa * (r_out + 0.5F),
-           cx + ca * (r_out + 2.4F), cy + sa * (r_out + 2.4F), color, 1.5F);
-  }
-}
-
-void draw_power_icon(const RenderTarget& t, float cx, float cy, float size,
-                     D2D1_COLOR_F color) {
-  const float r = size * 0.36F;
-  ComPtr<ID2D1PathGeometry> arc;
-  if (SUCCEEDED(t.res->d2d_factory_->CreatePathGeometry(arc.GetAddressOf()))) {
-    ComPtr<ID2D1GeometrySink> sink;
-    if (SUCCEEDED(arc->Open(sink.GetAddressOf()))) {
-      const float dx = r * 0.55F;
-      const float dy = -r * 0.84F;
-      sink->BeginFigure(D2D1::Point2F(cx + dx, cy + dy),
-                        D2D1_FIGURE_BEGIN_HOLLOW);
-      sink->AddArc(D2D1::ArcSegment(
-          D2D1::Point2F(cx - dx, cy + dy), D2D1::SizeF(r, r), 0.0F,
-          D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_LARGE));
-      sink->EndFigure(D2D1_FIGURE_END_OPEN);
-      sink->Close();
-      t.set_color(color);
-      t.rt->DrawGeometry(arc.Get(), t.brush, 1.5F);
-    }
-  }
-  t.line(cx, cy - r - 1.5F, cx, cy - 0.5F, color, 1.6F);
-}
-
-void draw_refresh_icon(const RenderTarget& t, float cx, float cy, float size,
-                       D2D1_COLOR_F color) {
-  const float r = size * 0.36F;
-  ComPtr<ID2D1PathGeometry> arc;
-  if (SUCCEEDED(t.res->d2d_factory_->CreatePathGeometry(arc.GetAddressOf()))) {
-    ComPtr<ID2D1GeometrySink> sink;
-    if (SUCCEEDED(arc->Open(sink.GetAddressOf()))) {
-      sink->BeginFigure(D2D1::Point2F(cx + r * 0.72F, cy - r * 0.68F),
-                        D2D1_FIGURE_BEGIN_HOLLOW);
-      sink->AddArc(D2D1::ArcSegment(
-          D2D1::Point2F(cx + r * 0.92F, cy + r * 0.36F), D2D1::SizeF(r, r),
-          0.0F, D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE, D2D1_ARC_SIZE_LARGE));
-      sink->EndFigure(D2D1_FIGURE_END_OPEN);
-      sink->Close();
-      t.set_color(color);
-      t.rt->DrawGeometry(arc.Get(), t.brush, 1.45F);
-    }
-  }
-  const float ax = cx + r * 0.72F;
-  const float ay = cy - r * 0.68F;
-  t.line(ax, ay, ax - 3.2F, ay - 0.6F, color, 1.45F);
-  t.line(ax, ay, ax + 0.6F, ay - 3.2F, color, 1.45F);
-}
-
-void draw_ellipsis_icon(const RenderTarget& t, float cx, float cy,
-                        D2D1_COLOR_F color) {
-  t.fill_circle(cx - 4.5F, cy, 1.3F, color);
-  t.fill_circle(cx, cy, 1.3F, color);
-  t.fill_circle(cx + 4.5F, cy, 1.3F, color);
 }
 
 float draw_status_badge(const RenderTarget& t, float x, float y,

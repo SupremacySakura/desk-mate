@@ -21,6 +21,7 @@ USB_BYTE_IO_TEST := $(BUILD_DIR)/usb-byte-io-test
 
 SWIFT_SOURCES := $(wildcard $(ROOT)/Sources/*.swift)
 BRIDGE_HEADER := $(ROOT)/Sources/include/DeskMateBridge.h
+GLYPH_SOURCES := $(wildcard $(REPO)/shared/icons/svg/*.svg)
 
 SDK := $(shell xcrun --sdk macosx --show-sdk-path)
 SWIFTC := xcrun --sdk macosx swiftc
@@ -99,11 +100,12 @@ $(HID_OBJC_OBJECT): $(ROOT)/Sources/DMVirtualHID.m $(BRIDGE_HEADER) | $(BUILD_DI
 		-c "$<" \
 		-o "$@"
 
-build: $(CORE_OBJECTS) $(BRIDGE_OBJECTS) $(OBJC_OBJECT) $(HID_OBJC_OBJECT) $(ROOT)/Resources/AppIcon.icns | $(BUILD_DIR) $(MODULE_CACHE)
+build: $(CORE_OBJECTS) $(BRIDGE_OBJECTS) $(OBJC_OBJECT) $(HID_OBJC_OBJECT) $(ROOT)/Resources/AppIcon.icns $(GLYPH_SOURCES) | $(BUILD_DIR) $(MODULE_CACHE)
 	@rm -rf "$(APP)"
-	@mkdir -p "$(APP)/Contents/MacOS" "$(APP)/Contents/Resources"
+	@mkdir -p "$(APP)/Contents/MacOS" "$(APP)/Contents/Resources/icons"
 	@cp "$(ROOT)/Info.plist" "$(APP)/Contents/Info.plist"
 	@cp "$(ROOT)/Resources/AppIcon.icns" "$(APP)/Contents/Resources/AppIcon.icns"
+	@cp "$(REPO)/shared/icons/svg/"*.svg "$(APP)/Contents/Resources/icons/"
 	@printf 'Linking %s\n' "$(BIN)"
 	@CLANG_MODULE_CACHE_PATH="$(MODULE_CACHE)/clang" \
 		SWIFT_MODULE_CACHE_PATH="$(MODULE_CACHE)/swift" \

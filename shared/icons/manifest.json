@@ -1,0 +1,231 @@
+{
+  "name": "Quiet Glyph",
+  "version": "0.1.0",
+  "description": "DeskMate 四端统一 UI 图标源。24px 网格、1.5px 圆头描边、单色 currentColor。",
+  "license": "DeskMate project asset. Original geometry; not derived from Huawei HarmonyOS icon assets.",
+  "canvas": {
+    "width": 24,
+    "height": 24,
+    "liveArea": 20,
+    "padding": 2
+  },
+  "stroke": {
+    "width": 1.5,
+    "cap": "round",
+    "join": "round"
+  },
+  "style": "outlined",
+  "color": "currentColor",
+  "categories": [
+    "Navigation",
+    "Sections",
+    "Actions",
+    "Status"
+  ],
+  "icons": [
+    {
+      "name": "back",
+      "label": "返回",
+      "category": "Navigation",
+      "keywords": ["back", "previous", "arrow-left"],
+      "rtlMirror": true
+    },
+    {
+      "name": "chevron-down",
+      "label": "展开",
+      "category": "Navigation",
+      "keywords": ["expand", "disclosure", "down"],
+      "rtlMirror": false
+    },
+    {
+      "name": "chevron-up",
+      "label": "收起",
+      "category": "Navigation",
+      "keywords": ["collapse", "disclosure", "up"],
+      "rtlMirror": false
+    },
+    {
+      "name": "chevron-right",
+      "label": "进入",
+      "category": "Navigation",
+      "keywords": ["next", "disclosure", "right"],
+      "rtlMirror": true
+    },
+    {
+      "name": "close",
+      "label": "关闭",
+      "category": "Navigation",
+      "keywords": ["close", "dismiss", "x"],
+      "rtlMirror": false
+    },
+    {
+      "name": "more",
+      "label": "更多",
+      "category": "Navigation",
+      "keywords": ["more", "ellipsis", "overflow"],
+      "rtlMirror": false
+    },
+    {
+      "name": "check",
+      "label": "完成",
+      "category": "Navigation",
+      "keywords": ["check", "done", "confirm"],
+      "rtlMirror": false
+    },
+
+    {
+      "name": "settings",
+      "label": "设置",
+      "category": "Sections",
+      "keywords": ["settings", "preferences", "gear"],
+      "rtlMirror": false
+    },
+    {
+      "name": "display",
+      "label": "显示",
+      "category": "Sections",
+      "keywords": ["display", "monitor", "screen"],
+      "rtlMirror": false,
+      "note": "通用显示器语义；不要用多屏切换图标替代。"
+    },
+    {
+      "name": "touch",
+      "label": "触控",
+      "category": "Sections",
+      "keywords": ["touch", "tap", "hand"],
+      "rtlMirror": false
+    },
+    {
+      "name": "audio",
+      "label": "声音",
+      "category": "Sections",
+      "keywords": ["audio", "sound", "speaker", "volume"],
+      "rtlMirror": false
+    },
+    {
+      "name": "audio-off",
+      "label": "静音",
+      "category": "Sections",
+      "keywords": ["mute", "sound-off", "speaker-off"],
+      "rtlMirror": false
+    },
+    {
+      "name": "permissions",
+      "label": "权限",
+      "category": "Sections",
+      "keywords": ["permissions", "lock", "security"],
+      "rtlMirror": false
+    },
+    {
+      "name": "update",
+      "label": "更新",
+      "category": "Sections",
+      "keywords": ["update", "download", "install"],
+      "rtlMirror": false
+    },
+    {
+      "name": "diagnostics",
+      "label": "诊断",
+      "category": "Sections",
+      "keywords": ["diagnostics", "pulse", "ecg", "health"],
+      "rtlMirror": false
+    },
+    {
+      "name": "performance",
+      "label": "性能",
+      "category": "Sections",
+      "keywords": ["performance", "gauge", "speed"],
+      "rtlMirror": false,
+      "note": "仪表盘语义；不要用于“基准测试”或“跑分”。"
+    },
+    {
+      "name": "video",
+      "label": "视频",
+      "category": "Sections",
+      "keywords": ["video", "play", "stream"],
+      "rtlMirror": false
+    },
+
+    {
+      "name": "refresh",
+      "label": "刷新",
+      "category": "Actions",
+      "keywords": ["refresh", "reload", "retry"],
+      "rtlMirror": false
+    },
+    {
+      "name": "reconnect",
+      "label": "重连",
+      "category": "Actions",
+      "keywords": ["reconnect", "sync", "loop"],
+      "rtlMirror": false
+    },
+    {
+      "name": "power",
+      "label": "电源/启停",
+      "category": "Actions",
+      "keywords": ["power", "shutdown", "quit", "start", "stop"],
+      "rtlMirror": false,
+      "note": "用于退出/关机或明确的启停开关；不要用于“暂停”。"
+    },
+    {
+      "name": "copy",
+      "label": "复制",
+      "category": "Actions",
+      "keywords": ["copy", "duplicate"],
+      "rtlMirror": false
+    },
+    {
+      "name": "edit",
+      "label": "重命名",
+      "category": "Actions",
+      "keywords": ["edit", "rename", "pencil"],
+      "rtlMirror": false
+    },
+    {
+      "name": "trash",
+      "label": "删除",
+      "category": "Actions",
+      "keywords": ["delete", "trash", "remove"],
+      "rtlMirror": false
+    },
+    {
+      "name": "drag",
+      "label": "拖动",
+      "category": "Actions",
+      "keywords": ["drag", "move", "reorder"],
+      "rtlMirror": false
+    },
+    {
+      "name": "link",
+      "label": "连接",
+      "category": "Actions",
+      "keywords": ["link", "connection", "chain"],
+      "rtlMirror": false,
+      "note": "抽象连接；USB 使用 usb.svg。"
+    },
+    {
+      "name": "usb",
+      "label": "USB",
+      "category": "Actions",
+      "keywords": ["usb", "type-c", "cable"],
+      "rtlMirror": false,
+      "note": "仅用于 USB / Type-C 有线链路。"
+    },
+
+    {
+      "name": "warning",
+      "label": "警告",
+      "category": "Status",
+      "keywords": ["warning", "alert", "attention"],
+      "rtlMirror": false
+    },
+    {
+      "name": "info",
+      "label": "信息",
+      "category": "Status",
+      "keywords": ["info", "information", "help"],
+      "rtlMirror": false
+    }
+  ]
+}

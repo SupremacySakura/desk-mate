@@ -71,6 +71,17 @@ bash scripts/build-windows-remote.sh --verify
 
 地址、工具链路径、SSH 调用规范与故障恢复见 [docs/windows-remote-build.md](../../docs/windows-remote-build.md)。
 
+## UI 图标与静态路径
+
+Windows 工作台使用 `shared/icons/svg/` 的 Quiet Glyph 设计源，但远端构建包不包含仓库根目录的 `shared/`。因此 SVG 在开发机上预先生成、随 Windows 源码一起提交：
+
+- 生成器：`scripts/generate-windows-glyphs.py`（仅用 Python 标准库）
+- C++ 路径表：`src/studio_ui_glyph_data.hpp` / `src/studio_ui_glyph_data.cpp`
+- Direct2D 绘制：`src/studio_ui_glyph.cpp`，使用 `ID2D1PathGeometry` + solid round stroke；填充几何单独 `FillGeometry`
+- 一致性检查：`python3 scripts/generate-windows-glyphs.py --check`
+
+修改 `shared/icons/svg/` 后须重新运行生成器并提交生成结果，Windows 运行时和构建时均不读取 `shared/`。13–15 DIP 的小图标使用约 1.1 DIP 的光学校正描边，避免机械缩放后过细。应用/托盘 `HICON`、`.ico`、品牌符号、产品插画与原生菜单勾选仍使用各平台原生资源。
+
 ## 契约测试（任意宿主机）
 
 ```sh

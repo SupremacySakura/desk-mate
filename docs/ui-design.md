@@ -64,6 +64,16 @@ DeskMate 的界面覆盖 macOS SwiftUI、Windows Direct2D、HarmonyOS ArkTS 与 
 - 浅色/深色、空状态、错误状态与最差数据是否可读且不溢出。
 - 受影响的平台是否已完成编译或基本运行验证；UI 改动是否附带必要的截图或录屏证据。
 
+## 图标
+
+四端 UI 图标统一从 [`shared/icons/`](../shared/icons/) 取用，设计与语义映射见 [`shared/icons/README.md`](../shared/icons/README.md)，预览见 [`shared/icons/preview.html`](../shared/icons/preview.html)。
+
+- 默认使用 outlined、单色、`currentColor`；24px 画布、20px live area、1.5px 圆头描边。
+- 选中态用父级按钮的底色/描边表达，不维护第二套 filled 图标。
+- 应用图标、菜单栏/托盘图标、系统品牌符号与原生菜单勾选保留各平台原生实现，不纳入通用图标替换。
+- 华为官方图标库在取得明确的 macOS / Windows / Android 跨平台书面许可前，不作为非 HarmonyOS 端的正式资产；不得把“免费下载”直接理解为跨平台商用授权。
+- 新增或修改图标时，必须同步更新 `shared/icons/manifest.json`、预览页与本文档的语义边界。
+
 ## 更新技能
 
 技能来源、上游 commit 与许可证见 [`skills/README.md`](../skills/README.md)。更新时优先整体同步上游 `skills/` 目录，再更新来源 commit；不要在 vendored 技能中静默修改与上游不一致的内容。

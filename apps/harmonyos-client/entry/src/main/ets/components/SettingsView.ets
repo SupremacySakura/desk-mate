@@ -14,6 +14,7 @@ import {
 } from '../deskmate/UiModels';
 import { AboutInfoPanel } from './AboutView';
 import { SettingsCategoryIcon } from './SettingsCategoryIcon';
+import { StudioGlyph } from './StudioGlyph';
 
 @Component
 export struct SettingsView {
@@ -60,10 +61,11 @@ export struct SettingsView {
 
   @Builder
   private settingsRightChevron() {
-    SymbolGlyph($r('sys.symbol.chevron_down'))
-      .fontSize(14)
-      .fontColor([$r('app.color.dm_accent')])
-      .rotate({ angle: -90 })
+    StudioGlyph({
+      name: 'chevron-right',
+      glyphSize: 18,
+      color: $r('app.color.dm_accent')
+    })
   }
 
   @Builder
@@ -111,12 +113,14 @@ export struct SettingsView {
             .alignItems(HorizontalAlign.Start)
             .layoutWeight(1)
 
-            SymbolGlyph($r('sys.symbol.chevron_down'))
-              .fontSize(14)
-              .fontColor([$r('app.color.dm_accent')])
-              .rotate({ angle: this.resolutionExpanded ? 0 : -90 })
+            StudioGlyph({
+              name: this.resolutionExpanded ? 'chevron-down' : 'chevron-right',
+              glyphSize: 18,
+              color: $r('app.color.dm_accent')
+            })
           }
           .width('100%')
+          .alignItems(VerticalAlign.Center)
           .padding({ left: 16, right: 16, top: 14, bottom: 14 })
         }
         .width('100%')
@@ -240,12 +244,14 @@ export struct SettingsView {
             .alignItems(HorizontalAlign.Start)
             .layoutWeight(1)
 
-            SymbolGlyph($r('sys.symbol.chevron_down'))
-              .fontSize(14)
-              .fontColor([$r('app.color.dm_accent')])
-              .rotate({ angle: this.refreshExpanded ? 0 : -90 })
+            StudioGlyph({
+              name: this.refreshExpanded ? 'chevron-down' : 'chevron-right',
+              glyphSize: 18,
+              color: $r('app.color.dm_accent')
+            })
           }
           .width('100%')
+          .alignItems(VerticalAlign.Center)
           .padding({ left: 16, right: 16, top: 14, bottom: 14 })
         }
         .width('100%')
@@ -453,6 +459,7 @@ export struct SettingsView {
           this.settingsRightChevron()
         }
         .width('100%')
+        .alignItems(VerticalAlign.Center)
         .padding({ left: 16, right: 16, top: 14, bottom: 14 })
       }
       .width('100%')
@@ -482,6 +489,7 @@ export struct SettingsView {
           this.settingsRightChevron()
         }
         .width('100%')
+        .alignItems(VerticalAlign.Center)
         .padding({ left: 16, right: 16, top: 14, bottom: 14 })
       }
       .width('100%')
@@ -527,6 +535,7 @@ export struct SettingsView {
                     .layoutWeight(1)
                 }
                 .width('100%')
+                .alignItems(VerticalAlign.Center)
                 .padding({ left: 12, right: 12, top: 11, bottom: 11 })
                 .backgroundColor(this.settingsCategory === cat.id ? $r('app.color.dm_surface') : Color.Transparent)
                 .border({
@@ -609,13 +618,13 @@ export struct SettingsView {
                 Row() {
                   SettingsCategoryIcon({ category: cat.id, active: true })
                 }
-                .width(34)
-                .height(34)
+                .width(40)
+                .height(40)
                 .justifyContent(FlexAlign.Center)
                 .alignItems(VerticalAlign.Center)
                 .backgroundColor($r('app.color.dm_surface'))
                 .border({ width: 0.8, color: $r('app.color.dm_hairline') })
-                .borderRadius(10)
+                .borderRadius(11)
 
                 Text(cat.title)
                   .fontSize(14.5)
@@ -623,12 +632,14 @@ export struct SettingsView {
                   .fontColor($r('app.color.dm_accent'))
                   .layoutWeight(1)
 
-                SymbolGlyph($r('sys.symbol.chevron_down'))
-                  .fontSize(14)
-                  .fontColor([$r('app.color.dm_accent')])
-                  .rotate({ angle: this.mobileExpandedCategory === cat.id ? 0 : -90 })
+                StudioGlyph({
+                  name: this.mobileExpandedCategory === cat.id ? 'chevron-down' : 'chevron-right',
+                  glyphSize: 18,
+                  color: $r('app.color.dm_accent')
+                })
               }
               .width('100%')
+              .alignItems(VerticalAlign.Center)
               .padding({ left: 8, right: 12, top: 8, bottom: 8 })
               .backgroundColor(this.mobileExpandedCategory === cat.id ? $r('app.color.dm_surface') : Color.Transparent)
               .border({

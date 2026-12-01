@@ -51,6 +51,8 @@ if(WIN32)
         src/host_controller_actions.cpp
         src/input_injector.cpp
         src/studio_ui.cpp
+        src/studio_ui_glyph.cpp
+        src/studio_ui_glyph_data.cpp
         src/studio_ui_primitives.cpp
         src/studio_ui_overview.cpp
         src/studio_ui_devices.cpp

@@ -21,39 +21,42 @@ extension HostWindow {
                     Button {
                         setVideo(!state.videoEnabled)
                     } label: {
-                        Image(systemName: state.videoEnabled ? "display" : "display.trianglebadge.exclamationmark")
-                            .font(.system(size: 12, weight: .medium))
+                        StudioGlyph(name: "video", size: 15)
                             .foregroundStyle(state.videoEnabled ? StudioPalette.positive : StudioPalette.inkMuted)
+                            .frame(width: 24, height: 24)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .help(state.videoEnabled ? "画面推流已开启（点击暂停）" : "画面推流已关闭（点击开启）")
+                    .accessibilityLabel(state.videoEnabled ? "暂停画面推流" : "开启画面推流")
 
                     Button {
                         setInput(!state.inputEnabled)
                     } label: {
-                        Image(systemName: "hand.tap")
-                            .font(.system(size: 12, weight: .medium))
+                        StudioGlyph(name: "touch", size: 15)
                             .foregroundStyle(state.inputEnabled ? StudioPalette.positive : StudioPalette.inkMuted)
+                            .frame(width: 24, height: 24)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .help(state.inputEnabled ? "平板触控回传已开启（点击关闭）" : "平板触控回传已关闭（点击开启）")
+                    .accessibilityLabel(state.inputEnabled ? "关闭平板触控回传" : "开启平板触控回传")
 
                     Button {
                         setAudioMuteHost(!state.audioMuteHost)
                     } label: {
-                        Image(systemName: state.audioMuteHost ? "speaker.slash.fill" : "speaker.wave.2.fill")
-                            .font(.system(size: 12, weight: .medium))
+                        StudioGlyph(name: state.audioMuteHost ? "audio-off" : "audio", size: 15)
                             .foregroundStyle(
                                 hostMuted
                                 ? StudioPalette.inkMuted
                                 : (state.audioMuteHost ? StudioPalette.warning : StudioPalette.positive)
                             )
+                            .frame(width: 24, height: 24)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .help(state.audioMuteHost ? "路由时本机静音已开启（点击取消静音）" : "本机扬声器正常输出（点击开启路由时本机静音）")
+                    .accessibilityLabel(state.audioMuteHost ? "取消路由时本机静音" : "开启路由时本机静音")
                 }
             }
 
@@ -103,13 +106,14 @@ extension HostWindow {
                                 setAudioDeviceEnabled(session.deviceID, !audioEnabled)
                             }
                         } label: {
-                            Image(systemName: audioEnabled ? "speaker.wave.2.fill" : "speaker.slash")
-                                .font(.system(size: 12, weight: .medium))
+                            StudioGlyph(name: audioEnabled ? "audio" : "audio-off", size: 15)
                                 .foregroundStyle(audioEnabled ? StudioPalette.accent : StudioPalette.inkMuted)
+                                .frame(width: 24, height: 24)
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         .help(audioEnabled ? "正在向此设备输出音频（点击关闭）" : "点击向此设备输出电脑音频")
+                        .accessibilityLabel(audioEnabled ? "停止向 \(session.deviceName) 输出音频" : "向 \(session.deviceName) 输出电脑音频")
 
                         if session.streaming && session.liveFps > 0 {
                             HStack(spacing: 3) {
@@ -216,8 +220,7 @@ extension HostWindow {
                     Button {
                         reconnectDevice(device.id)
                     } label: {
-                        Image(systemName: "arrow.triangle.2.circlepath")
-                            .font(.system(size: 11.5, weight: .medium))
+                        StudioGlyph(name: "reconnect", size: 14)
                             .foregroundStyle(StudioPalette.accent)
                             .frame(width: 24, height: 24)
                             .background(
@@ -228,6 +231,7 @@ extension HostWindow {
                     }
                     .buttonStyle(.plain)
                     .help("重新连接此设备")
+                    .accessibilityLabel("重新连接 \(device.displayName)")
                 } else {
                     Image(systemName: device.allowed ? "wifi.slash" : "nosign")
                         .font(.system(size: 11.5, weight: .medium))
@@ -266,6 +270,7 @@ extension HostWindow {
             model: model,
             menuKey: menuKey,
             deviceID: deviceID,
+            deviceName: displayName,
             allowed: allowed,
             preferredPosition: preferredPosition,
             activeLinkID: activeLinkID,
@@ -326,6 +331,7 @@ private struct DeviceActionDropdownButton: View {
     @ObservedObject var model: HostWindowModel
     let menuKey: String
     let deviceID: String
+    let deviceName: String
     let allowed: Bool
     let preferredPosition: DisplayPosition?
     let activeLinkID: UInt64?
@@ -377,8 +383,7 @@ private struct DeviceActionDropdownButton: View {
                 model.openDeviceMenuKey = menuKey
             }
         } label: {
-            Image(systemName: "ellipsis")
-                .font(.system(size: 12, weight: .medium))
+            StudioGlyph(name: "more", size: 15)
                 .foregroundStyle((isHoveringTrigger || isOpen) ? StudioPalette.ink : StudioPalette.inkMuted)
                 .frame(width: 24, height: 24)
                 .background(
@@ -388,6 +393,7 @@ private struct DeviceActionDropdownButton: View {
                 .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
         }
         .buttonStyle(.plain)
+        .accessibilityLabel("\(deviceName) 的更多操作")
         .onHover { hovering in
             if hovering {
                 model.hoveredDeviceMenuKey = menuKey
@@ -421,7 +427,7 @@ private struct DeviceActionDropdownButton: View {
                     model: model,
                     rowID: "\(menuKey):disconnect",
                     title: "断开当前连接",
-                    icon: "bolt.slash",
+                    icon: .system("bolt.slash"),
                     tone: .neutral
                 ) {
                     closeMenu()
@@ -437,7 +443,7 @@ private struct DeviceActionDropdownButton: View {
                         model: model,
                         rowID: "\(menuKey):reconnect",
                         title: "重新连接",
-                        icon: "arrow.triangle.2.circlepath",
+                        icon: .glyph("reconnect"),
                         tone: .accent
                     ) {
                         closeMenu()
@@ -465,7 +471,7 @@ private struct DeviceActionDropdownButton: View {
                     model: model,
                     rowID: "\(menuKey):allowed",
                     title: allowed ? "禁止连接" : "允许连接",
-                    icon: allowed ? "nosign" : "checkmark.circle",
+                    icon: allowed ? .system("nosign") : .glyph("check"),
                     tone: allowed ? .warning : .positive
                 ) {
                     closeMenu()
@@ -476,7 +482,7 @@ private struct DeviceActionDropdownButton: View {
                     model: model,
                     rowID: "\(menuKey):rename",
                     title: "重命名设备",
-                    icon: "pencil",
+                    icon: .glyph("edit"),
                     tone: .neutral
                 ) {
                     closeMenu()
@@ -487,7 +493,7 @@ private struct DeviceActionDropdownButton: View {
                     model: model,
                     rowID: "\(menuKey):copy",
                     title: "复制设备标识",
-                    icon: "doc.on.doc",
+                    icon: .glyph("copy"),
                     tone: .neutral
                 ) {
                     closeMenu()
@@ -501,7 +507,7 @@ private struct DeviceActionDropdownButton: View {
                         model: model,
                         rowID: "\(menuKey):remove",
                         title: "移除设备",
-                        icon: "trash",
+                        icon: .glyph("trash"),
                         tone: .danger
                     ) {
                         closeMenu()
@@ -574,6 +580,11 @@ private struct DeviceActionDropdownButton: View {
 }
 
 private struct DeviceDropdownRow: View {
+    enum RowIcon {
+        case glyph(String)
+        case system(String)
+    }
+
     enum RowTone {
         case neutral
         case accent
@@ -585,7 +596,7 @@ private struct DeviceDropdownRow: View {
     @ObservedObject var model: HostWindowModel
     let rowID: String
     let title: String
-    let icon: String
+    let icon: RowIcon
     let tone: RowTone
     let action: () -> Void
 
@@ -614,10 +625,7 @@ private struct DeviceDropdownRow: View {
     var body: some View {
         Button(action: action) {
             HStack(spacing: 8) {
-                Image(systemName: icon)
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(iconColor)
-                    .frame(width: 16, alignment: .center)
+                iconView
 
                 Text(title)
                     .font(.system(size: 12, weight: .regular))
@@ -640,6 +648,21 @@ private struct DeviceDropdownRow: View {
             } else if model.hoveredDropdownRowID == rowID {
                 model.hoveredDropdownRowID = nil
             }
+        }
+    }
+
+    @ViewBuilder
+    private var iconView: some View {
+        switch icon {
+        case .glyph(let name):
+            StudioGlyph(name: name, size: 14)
+                .foregroundStyle(iconColor)
+                .frame(width: 16, alignment: .center)
+        case .system(let name):
+            Image(systemName: name)
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(iconColor)
+                .frame(width: 16, alignment: .center)
         }
     }
 }

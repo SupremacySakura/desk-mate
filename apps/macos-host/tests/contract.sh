@@ -4,6 +4,8 @@ set -euo pipefail
 APP="${1:?usage: contract.sh /path/to/DeskMate.app}"
 BIN="$APP/Contents/MacOS/DeskMate"
 PLIST="$APP/Contents/Info.plist"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ICON_SRC="$(cd "$SCRIPT_DIR/../../.." && pwd)/shared/icons/svg"
 
 fail() {
   echo "FAIL: $*" >&2
@@ -13,6 +15,15 @@ fail() {
 [[ -x "$BIN" ]] || fail "missing executable: $BIN"
 [[ -f "$PLIST" ]] || fail "missing Info.plist"
 [[ -f "$APP/Contents/Resources/AppIcon.icns" ]] || fail "missing AppIcon.icns"
+shopt -s nullglob
+glyph_sources=("$ICON_SRC"/*.svg)
+(( ${#glyph_sources[@]} > 0 )) || fail "missing Quiet Glyph sources: $ICON_SRC"
+for source in "${glyph_sources[@]}"; do
+  icon="${source##*/}"
+  [[ -f "$APP/Contents/Resources/icons/$icon" ]] \
+    || fail "missing bundled Quiet Glyph: $icon"
+done
+echo "PASS Quiet Glyph resources"
 
 /usr/libexec/PlistBuddy -c 'Print :LSUIElement' "$PLIST" | grep -qx false \
   || fail "the desktop client must launch as a regular app"

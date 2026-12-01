@@ -1,4 +1,5 @@
 import { codecDisplayName } from '../deskmate/UiModels';
+import { StudioGlyph } from './StudioGlyph';
 import { WiredLinkSchematic } from './WiredLinkSchematic';
 
 @Component
@@ -30,17 +31,20 @@ export struct HomeView {
   @Builder
   private primaryButton(label: string, onTap: () => void, fullWidth: boolean) {
     Button({ type: ButtonType.Normal }) {
-      Row({ space: 8 }) {
+      Row({ space: 4 }) {
         Text(label)
           .fontSize(13.5)
           .fontWeight(FontWeight.Medium)
           .fontColor($r('app.color.dm_accent_fg'))
-        Text('→')
-          .fontSize(13.5)
-          .fontColor($r('app.color.dm_accent_fg'))
+        StudioGlyph({
+          name: 'chevron-right',
+          glyphSize: 18,
+          color: $r('app.color.dm_accent_fg')
+        })
       }
       .width(fullWidth ? '100%' : 'auto')
       .justifyContent(FlexAlign.Center)
+      .alignItems(VerticalAlign.Center)
       .padding({
         left: fullWidth ? 18 : 22,
         right: fullWidth ? 18 : 22,

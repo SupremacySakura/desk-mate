@@ -9,6 +9,7 @@ import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
@@ -322,10 +323,9 @@ final class UiModels {
         tv.setTextColor(palette.accentFg);
         btn.addView(tv, rightMarginLp(context, 8f));
 
-        final TextView arrow = new TextView(context);
-        arrow.setText("→");
-        arrow.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
-        arrow.setTextColor(palette.accentFg);
+        final ImageView arrow = UiIcons.decorativeImage(
+            context, R.drawable.ic_quiet_chevron_right, palette.accentFg, 18f);
+        arrow.setLayoutParams(new LinearLayout.LayoutParams(dp(context, 18f), dp(context, 18f)));
         btn.addView(arrow);
 
         btn.setOnClickListener(v -> onTap.run());
@@ -334,6 +334,12 @@ final class UiModels {
 
     static View makeSmallActionButton(Context context, StudioDrawables.Palette palette,
                                       String label, boolean accentTone, Runnable onTap) {
+        return makeSmallActionButton(context, palette, label, accentTone, 0, onTap);
+    }
+
+    static View makeSmallActionButton(Context context, StudioDrawables.Palette palette,
+                                      String label, boolean accentTone, int leadingIconRes,
+                                      Runnable onTap) {
         final TextView btn = new TextView(context);
         btn.setText(label);
         btn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
@@ -341,6 +347,10 @@ final class UiModels {
         btn.setTextColor(accentTone ? palette.accent : palette.ink);
         btn.setGravity(Gravity.CENTER);
         btn.setPadding(dp(context, 14f), 0, dp(context, 14f), 0);
+        if (leadingIconRes != 0) {
+            UiIcons.setLeadingCompoundIcon(
+                btn, leadingIconRes, accentTone ? palette.accent : palette.ink, 18f, 6f);
+        }
         btn.setBackground(StudioDrawables.card(
             context,
             accentTone ? palette.accentSoft : palette.surface,
@@ -352,13 +362,15 @@ final class UiModels {
         return btn;
     }
 
-    static TextView makeChevronView(Context context, StudioDrawables.Palette palette, boolean expanded) {
-        final TextView tv = new TextView(context);
-        tv.setText(expanded ? "⌄" : "›");
-        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, expanded ? 16f : 18f);
-        tv.setTextColor(palette.accent);
-        tv.setGravity(Gravity.CENTER);
-        return tv;
+    static ImageView makeChevronView(Context context, StudioDrawables.Palette palette,
+                                     boolean expanded) {
+        final ImageView icon = UiIcons.decorativeImage(
+            context,
+            expanded ? R.drawable.ic_quiet_chevron_up : R.drawable.ic_quiet_chevron_right,
+            palette.accent,
+            18f);
+        icon.setLayoutParams(new LinearLayout.LayoutParams(dp(context, 18f), dp(context, 18f)));
+        return icon;
     }
 
     static void clampMaxWidth(Activity activity, LinearLayout view, int maxWidthDp) {

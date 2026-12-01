@@ -84,8 +84,9 @@ final class DiagnosticsSection {
 
         final LinearLayout btnRow = new LinearLayout(activity);
         btnRow.setOrientation(LinearLayout.HORIZONTAL);
-        btnRow.addView(UiModels.makeSmallActionButton(activity, palette, "← 返回系统设置", false,
-            callbacks::onBackSettings), UiModels.rightMarginLp(activity, 10f));
+        btnRow.addView(UiModels.makeSmallActionButton(activity, palette, "返回系统设置", false,
+            R.drawable.ic_quiet_back, callbacks::onBackSettings),
+            UiModels.rightMarginLp(activity, 10f));
         btnRow.addView(UiModels.makeSmallActionButton(activity, palette, "返回主页", true,
             callbacks::onBackHome));
         rightCol.addView(btnRow);

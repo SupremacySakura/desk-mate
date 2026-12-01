@@ -1,3 +1,5 @@
+import { StudioGlyph } from './StudioGlyph';
+
 @Component
 export struct DisplayHudOverlay {
   @Prop isPhone: boolean = false;
@@ -22,21 +24,34 @@ export struct DisplayHudOverlay {
   build() {
     Row({ space: 8 }) {
       if (this.controlsExpanded) {
-        Button('← 返回主页', { type: ButtonType.Normal })
+        Button({ type: ButtonType.Normal }) {
+          Row({ space: 4 }) {
+            StudioGlyph({
+              name: 'back',
+              glyphSize: 18,
+              color: '#F4F4F5'
+            })
+            Text('返回主页')
+              .fontSize(this.isPhone ? 12 : 12.5)
+              .fontWeight(FontWeight.Medium)
+              .fontColor('#F4F4F5')
+          }
+          .alignItems(VerticalAlign.Center)
+        }
           .height(this.isPhone ? 34 : 38)
           .padding({ left: this.isPhone ? 12 : 14, right: this.isPhone ? 12 : 14 })
-          .fontSize(this.isPhone ? 12 : 12.5)
-          .fontWeight(FontWeight.Medium)
-          .fontColor('#F4F4F5')
           .backgroundColor('#DB181A1E')
           .border({ width: 0.8, color: '#26FFFFFF' })
           .borderRadius(999)
+          .accessibilityText('返回主页')
           .onClick(() => this.onReturnHome())
       }
       Button({ type: ButtonType.Normal }) {
-        SymbolGlyph(this.controlsExpanded ? $r('sys.symbol.chevron_up') : $r('sys.symbol.chevron_down'))
-          .fontSize(this.isPhone ? 16 : 17)
-          .fontColor(['#F4F4F5'])
+        StudioGlyph({
+          name: this.controlsExpanded ? 'chevron-up' : 'chevron-down',
+          glyphSize: 18,
+          color: '#F4F4F5'
+        })
       }
       .width(this.isPhone ? 34 : 38)
       .height(this.isPhone ? 34 : 38)

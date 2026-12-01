@@ -151,7 +151,7 @@ final class SettingsSection {
             final SettingsCategoryIconView icon = new SettingsCategoryIconView(
                 activity, cat, active ? palette.accent : palette.inkSecondary);
             final LinearLayout.LayoutParams iconLp = new LinearLayout.LayoutParams(
-                UiModels.dp(activity, 18f), UiModels.dp(activity, 18f));
+                UiModels.dp(activity, 22f), UiModels.dp(activity, 22f));
             iconLp.rightMargin = UiModels.dp(activity, 10f);
             item.addView(icon, iconLp);
 
@@ -261,9 +261,9 @@ final class SettingsSection {
             final SettingsCategoryIconView icon = new SettingsCategoryIconView(
                 activity, cat, palette.accent);
             iconBox.addView(icon, new FrameLayout.LayoutParams(
-                UiModels.dp(activity, 18f), UiModels.dp(activity, 18f), Gravity.CENTER));
+                UiModels.dp(activity, 22f), UiModels.dp(activity, 22f), Gravity.CENTER));
             final LinearLayout.LayoutParams boxLp = new LinearLayout.LayoutParams(
-                UiModels.dp(activity, 34f), UiModels.dp(activity, 34f));
+                UiModels.dp(activity, 40f), UiModels.dp(activity, 40f));
             boxLp.rightMargin = UiModels.dp(activity, 12f);
             headerRow.addView(iconBox, boxLp);
 

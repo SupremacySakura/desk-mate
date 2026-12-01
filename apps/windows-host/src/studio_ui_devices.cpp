@@ -119,8 +119,9 @@ float StudioWindowController::draw_home_sidebar(const RenderTarget& t, float x,
     const float icon_y = y + 39.0F;
     const D2D1_RECT_F vid_r =
         D2D1::RectF(row_x + 42.0F, icon_y - 10.0F, row_x + 64.0F, icon_y + 10.0F);
-    draw_display_icon(t, (vid_r.left + vid_r.right) * 0.5F, icon_y, 13.0F,
-                      state_.video_enabled ? p.positive : p.ink_muted);
+    draw_quiet_glyph(t, "video", (vid_r.left + vid_r.right) * 0.5F, icon_y,
+                     13.0F,
+                     state_.video_enabled ? p.positive : p.ink_muted);
     t.add_hit(vid_r, [this] {
       controller_.set_video_enabled(!state_.video_enabled);
       refresh_now();
@@ -128,8 +129,9 @@ float StudioWindowController::draw_home_sidebar(const RenderTarget& t, float x,
 
     const D2D1_RECT_F tch_r =
         D2D1::RectF(row_x + 68.0F, icon_y - 10.0F, row_x + 90.0F, icon_y + 10.0F);
-    draw_touch_icon(t, (tch_r.left + tch_r.right) * 0.5F, icon_y, 13.0F,
-                    state_.input_enabled ? p.positive : p.ink_muted);
+    draw_quiet_glyph(t, "touch", (tch_r.left + tch_r.right) * 0.5F, icon_y,
+                     13.0F,
+                     state_.input_enabled ? p.positive : p.ink_muted);
     t.add_hit(tch_r, [this] {
       controller_.set_input_enabled(!state_.input_enabled);
       refresh_now();
@@ -141,8 +143,9 @@ float StudioWindowController::draw_home_sidebar(const RenderTarget& t, float x,
     const D2D1_COLOR_F aud_col =
         host_muted ? p.ink_muted
                    : (state_.audio_mute_host ? p.warning : p.positive);
-    draw_speaker_icon(t, (aud_r.left + aud_r.right) * 0.5F, icon_y, 13.0F,
-                      !state_.audio_mute_host, aud_col);
+    draw_quiet_glyph(t, state_.audio_mute_host ? "audio-off" : "audio",
+                     (aud_r.left + aud_r.right) * 0.5F, icon_y, 13.0F,
+                     aud_col);
     t.add_hit(aud_r, [this] {
       controller_.set_audio_mute_host(!state_.audio_mute_host);
       refresh_now();
@@ -218,8 +221,9 @@ float StudioWindowController::draw_home_sidebar(const RenderTarget& t, float x,
       const float icon_y = y + 39.0F;
       const D2D1_RECT_F spk_r = D2D1::RectF(row_x + 42.0F, icon_y - 10.0F,
                                             row_x + 64.0F, icon_y + 10.0F);
-      draw_speaker_icon(t, (spk_r.left + spk_r.right) * 0.5F, icon_y, 13.0F,
-                        audio_on, audio_on ? p.accent : p.ink_muted);
+      draw_quiet_glyph(t, audio_on ? "audio" : "audio-off",
+                       (spk_r.left + spk_r.right) * 0.5F, icon_y, 13.0F,
+                       audio_on ? p.accent : p.ink_muted);
       if (!s.device_id.empty()) {
         t.add_hit(spk_r, [this, dev_id = s.device_id, next = !audio_on] {
           controller_.set_audio_device_enabled(dev_id, next);
@@ -260,9 +264,9 @@ float StudioWindowController::draw_home_sidebar(const RenderTarget& t, float x,
       if (mopen || t.is_hovered(menu_r)) {
         t.fill_round(menu_r, 6.0F, p.hover);
       }
-      draw_ellipsis_icon(t, (menu_r.left + menu_r.right) * 0.5F,
-                         (menu_r.top + menu_r.bottom) * 0.5F,
-                         (mopen || t.is_hovered(menu_r)) ? p.ink : p.ink_muted);
+      draw_quiet_glyph(t, "more", (menu_r.left + menu_r.right) * 0.5F,
+                       (menu_r.top + menu_r.bottom) * 0.5F, 14.0F,
+                       (mopen || t.is_hovered(menu_r)) ? p.ink : p.ink_muted);
 
       DeviceMenuState mstate;
       mstate.key = mkey;
@@ -373,8 +377,8 @@ float StudioWindowController::draw_home_sidebar(const RenderTarget& t, float x,
                         row_x + row_w - 34.0F, y + 38.0F);
         t.fill_round(rec_r, 6.0F, t.is_hovered(rec_r) ? p.accent_border
                                                       : p.accent_soft);
-        draw_refresh_icon(t, (rec_r.left + rec_r.right) * 0.5F,
-                          (rec_r.top + rec_r.bottom) * 0.5F, 12.0F, p.accent);
+        draw_quiet_glyph(t, "reconnect", (rec_r.left + rec_r.right) * 0.5F,
+                         (rec_r.top + rec_r.bottom) * 0.5F, 13.0F, p.accent);
         t.add_hit(rec_r, [this, id = dev.id] {
           controller_.reconnect_device(id);
           refresh_now();
@@ -390,9 +394,9 @@ float StudioWindowController::draw_home_sidebar(const RenderTarget& t, float x,
       if (mopen || t.is_hovered(menu_r)) {
         t.fill_round(menu_r, 6.0F, p.hover);
       }
-      draw_ellipsis_icon(t, (menu_r.left + menu_r.right) * 0.5F,
-                         (menu_r.top + menu_r.bottom) * 0.5F,
-                         (mopen || t.is_hovered(menu_r)) ? p.ink : p.ink_muted);
+      draw_quiet_glyph(t, "more", (menu_r.left + menu_r.right) * 0.5F,
+                       (menu_r.top + menu_r.bottom) * 0.5F, 14.0F,
+                       (mopen || t.is_hovered(menu_r)) ? p.ink : p.ink_muted);
 
       DeviceMenuState mstate;
       mstate.key = mkey;
@@ -439,8 +443,8 @@ void StudioWindowController::draw_sidebar_footer(const RenderTarget& t, float x,
   if (t.is_hovered(ref_r)) {
     t.fill_round(ref_r, 8.0F, p.subtle);
   }
-  draw_refresh_icon(t, (ref_r.left + ref_r.right) * 0.5F,
-                    (ref_r.top + ref_r.bottom) * 0.5F, 14.0F, p.ink_secondary);
+  draw_quiet_glyph(t, "refresh", (ref_r.left + ref_r.right) * 0.5F,
+                   (ref_r.top + ref_r.bottom) * 0.5F, 14.0F, p.ink_secondary);
   t.add_hit(ref_r, [this] {
     close_device_dropdown();
     controller_.refresh_devices();
@@ -458,9 +462,9 @@ void StudioWindowController::draw_sidebar_footer(const RenderTarget& t, float x,
   } else if (t.is_hovered(set_r)) {
     t.fill_round(set_r, 8.0F, p.subtle);
   }
-  draw_gear_icon(t, (set_r.left + set_r.right) * 0.5F,
-                 (set_r.top + set_r.bottom) * 0.5F, 15.0F,
-                 in_settings ? p.accent : p.ink_secondary);
+  draw_quiet_glyph(t, "settings", (set_r.left + set_r.right) * 0.5F,
+                   (set_r.top + set_r.bottom) * 0.5F, 15.0F,
+                   in_settings ? p.accent : p.ink_secondary);
   t.add_hit(set_r, [this, in_settings] {
     close_device_dropdown();
     cancel_rename();
@@ -480,9 +484,9 @@ void StudioWindowController::draw_sidebar_footer(const RenderTarget& t, float x,
   } else if (t.is_hovered(pwr_r)) {
     t.fill_round(pwr_r, 8.0F, p.subtle);
   }
-  draw_power_icon(t, (pwr_r.left + pwr_r.right) * 0.5F,
-                  (pwr_r.top + pwr_r.bottom) * 0.5F, 15.0F,
-                  state_.service_running ? p.positive : p.ink_muted);
+  draw_quiet_glyph(t, "power", (pwr_r.left + pwr_r.right) * 0.5F,
+                   (pwr_r.top + pwr_r.bottom) * 0.5F, 15.0F,
+                   state_.service_running ? p.positive : p.ink_muted);
   t.add_hit(pwr_r, [this] {
     close_device_dropdown();
     controller_.set_service_running(!state_.service_running);

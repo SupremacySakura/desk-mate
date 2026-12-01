@@ -1,4 +1,5 @@
 import { DiagnosticRow } from '../deskmate/UiModels';
+import { StudioGlyph } from './StudioGlyph';
 import { WiredLinkSchematic } from './WiredLinkSchematic';
 
 @Component
@@ -106,14 +107,25 @@ export struct DiagnosticsView {
           this.diagnosticsRowsCard()
 
           Row({ space: 10 }) {
-            Button('← 返回系统设置', { type: ButtonType.Normal })
+            Button({ type: ButtonType.Normal }) {
+              Row({ space: 4 }) {
+                StudioGlyph({
+                  name: 'back',
+                  glyphSize: 18,
+                  color: $r('app.color.dm_ink_secondary')
+                })
+                Text('返回系统设置')
+                  .fontSize(12)
+                  .fontColor($r('app.color.dm_ink_secondary'))
+              }
+              .alignItems(VerticalAlign.Center)
+            }
               .height(36)
               .padding({ left: 14, right: 14 })
-              .fontSize(12)
-              .fontColor($r('app.color.dm_ink_secondary'))
               .backgroundColor($r('app.color.dm_surface'))
               .border({ width: 0.8, color: $r('app.color.dm_hairline') })
               .borderRadius(11)
+              .accessibilityText('返回系统设置')
               .onClick(() => this.onBackSettings())
 
             Button('返回主页', { type: ButtonType.Normal })

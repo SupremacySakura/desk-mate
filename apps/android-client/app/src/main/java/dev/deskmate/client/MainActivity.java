@@ -1077,16 +1077,12 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         btn.setLayoutParams(new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, heightPx));
 
-        final TextView arrow = new TextView(this);
-        arrow.setText("←");
-        arrow.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
-        arrow.setTextColor(palette.accent);
-        btn.addView(arrow, UiModels.rightMarginLp(this, 5f));
-
         final TextView label = new TextView(this);
         label.setText("返回");
         label.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
         label.setTextColor(palette.ink);
+        label.setGravity(Gravity.CENTER_VERTICAL);
+        UiIcons.setLeadingCompoundIcon(label, R.drawable.ic_quiet_back, palette.accent, 18f, 5f);
         btn.addView(label);
 
         btn.setOnClickListener(v -> onBackPressed());

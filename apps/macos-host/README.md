@@ -14,6 +14,10 @@ make test     # 打包/参数/链接/脱敏契约检查
 依赖：Xcode 命令行工具、`libusb`（`brew install libusb`，默认前缀
 `/opt/homebrew`，可用 `LIBUSB_PREFIX` 覆盖）。
 
+UI 图标从仓库级 [`shared/icons/svg/`](../../shared/icons/svg/) 复制进
+`DeskMate.app/Contents/Resources/icons/`，由 `StudioGlyph` 作为 template image
+着色；应用图标、菜单栏状态图和平台品牌符号仍使用各自原生实现。
+
 ## 运行
 
 ```sh

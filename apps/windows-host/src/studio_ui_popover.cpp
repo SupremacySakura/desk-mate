@@ -205,12 +205,18 @@ void StudioWindowController::paint_popover() {
               D2D1::RectF(pad + 12.0F, y + 6.0F, pad + 140.0F, y + 25.0F),
               f_ui_12_b_.Get(), p.ink);
   const std::string mode_pop_lbl =
-      touch_mode_display_name(state_.touch_input_mode) + " ▾";
+      touch_mode_display_name(state_.touch_input_mode);
   const D2D1_RECT_F mode_pop_r =
       D2D1::RectF(pad + 12.0F, y + 26.0F, pad + w - 64.0F, y + 44.0F);
-  t.draw_text(mode_pop_lbl, mode_pop_r, f_ui_10_.Get(), p.ink_secondary,
+  t.draw_text(mode_pop_lbl,
+              D2D1::RectF(mode_pop_r.left, mode_pop_r.top,
+                          mode_pop_r.right - 20.0F, mode_pop_r.bottom),
+              f_ui_10_.Get(), p.ink_secondary,
               DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
               true);
+  draw_quiet_glyph(t, "chevron-down", mode_pop_r.right - 12.0F,
+                   (mode_pop_r.top + mode_pop_r.bottom) * 0.5F, 12.0F,
+                   p.ink_secondary);
   t.add_hit(mode_pop_r, [this, mode_pop_r] {
     show_touch_mode_menu(popover_hwnd_, mode_pop_r.left,
                          mode_pop_r.bottom + 2.0F);
@@ -261,9 +267,13 @@ void StudioWindowController::paint_popover() {
           D2D1::RectF(pad + 12.0F, y, pad + w - 12.0F, y + 24.0F);
       t.fill_round(arow, 8.0F, sel ? p.accent_soft : p.subtle);
       t.stroke_round(arow, 8.0F, sel ? p.accent_border : p.soft_hairline, 1.0F);
+      if (sel) {
+        draw_quiet_glyph(t, "check", arow.left + 16.0F,
+                         (arow.top + arow.bottom) * 0.5F, 12.0F, p.accent);
+      }
       t.draw_text(
-          (sel ? "✓ " : "") + s.device_name,
-          D2D1::RectF(arow.left + 8.0F, arow.top, arow.right - 8.0F,
+          s.device_name,
+          D2D1::RectF(arow.left + 28.0F, arow.top, arow.right - 8.0F,
                       arow.bottom),
           sel ? f_ui_10_b_.Get() : f_ui_10_.Get(),
           sel ? p.accent : p.ink_secondary, DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -312,10 +322,9 @@ void StudioWindowController::paint_popover() {
       });
 
       const D2D1_RECT_F x_r =
-          D2D1::RectF(pad + w - 32.0F, y + 3.0F, pad + w - 12.0F, y + 23.0F);
-      t.draw_text("×", x_r, f_ui_12_b_.Get(), p.ink_muted,
-                  DWRITE_TEXT_ALIGNMENT_CENTER,
-                  DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+          D2D1::RectF(pad + w - 36.0F, y + 1.0F, pad + w - 12.0F, y + 25.0F);
+      draw_quiet_glyph(t, "close", (x_r.left + x_r.right) * 0.5F,
+                       (x_r.top + x_r.bottom) * 0.5F, 12.0F, p.ink_muted);
       t.add_hit(x_r, [this, lid = s.link_id] {
         controller_.disconnect_link(lid);
         refresh_now();
