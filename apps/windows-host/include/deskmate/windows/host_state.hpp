@@ -1,5 +1,6 @@
 #pragma once
 
+#include "deskmate/session.hpp"
 #include "deskmate/windows/display_topology.hpp"
 #include "deskmate/windows/input_injector.hpp"
 #include "deskmate/windows/updater.hpp"
@@ -25,12 +26,19 @@ enum class DisplayPosition {
 [[nodiscard]] std::string display_position_label(DisplayPosition pos);
 [[nodiscard]] std::string display_position_short_label(DisplayPosition pos);
 
+[[nodiscard]] deskmate::protocol::ClientPlatform client_platform_from_name(
+    const std::string& name) noexcept;
+[[nodiscard]] deskmate::protocol::ClientPlatform fallback_client_platform(
+    const std::string& manufacturer, const std::string& device_name);
+
 struct PairedDevice {
   std::string id;
   std::string default_name;
   std::string custom_name;
   std::string serial;
   std::string manufacturer;
+  deskmate::protocol::ClientPlatform platform{
+      deskmate::protocol::ClientPlatform::Unknown};
   bool allowed{true};
   std::int64_t last_connected_epoch_s{};
   std::int64_t first_paired_epoch_s{};
@@ -38,6 +46,7 @@ struct PairedDevice {
   std::optional<DisplayPosition> preferred_position;
 
   [[nodiscard]] std::string display_name() const;
+  [[nodiscard]] deskmate::protocol::ClientPlatform resolved_platform() const;
   [[nodiscard]] static bool is_generic_name(const std::string& name);
 };
 
@@ -66,11 +75,12 @@ class SettingsStore {
   bool load();
   bool save() const;
 
-  bool record_seen_device(const std::string& id, const std::string& name,
-                          const std::string& manufacturer,
-                          const std::string& serial,
-                          const std::string& resolution = {},
-                          bool mark_connected = true);
+  bool record_seen_device(
+      const std::string& id, const std::string& name,
+      const std::string& manufacturer, const std::string& serial,
+      const std::string& resolution = {}, bool mark_connected = true,
+      deskmate::protocol::ClientPlatform platform =
+          deskmate::protocol::ClientPlatform::Unknown);
   void set_allowed(const std::string& id, bool allowed);
   void rename(const std::string& id, const std::string& custom_name);
   void remove(const std::string& id);
@@ -125,6 +135,8 @@ struct ActiveSessionView {
   std::uint64_t link_id{};
   std::string device_id;
   std::string device_name;
+  deskmate::protocol::ClientPlatform platform{
+      deskmate::protocol::ClientPlatform::Unknown};
   std::string state;
   std::string badge;
   bool linked{};
@@ -139,6 +151,7 @@ struct ActiveSessionView {
 };
 
 struct HostUiState {
+  std::string host_name{"Windows"};
   std::string title{"等待设备连接"};
   std::string guidance{"打开设备上的 DeskMate，再接上 USB 数据线。"};
   std::string badge{"未连接"};

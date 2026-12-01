@@ -29,7 +29,7 @@
   <img src="./docs/assets/screenshot-host-ui.png" alt="DeskMate Desktop Host Quiet Squircle UI screenshot" width="880" />
   <br />
   <sub>
-    <i>Desktop Host UI: redesigned <b>Quiet Squircle</b> aesthetic with Light/Dark adaptive themes, centered pill navigation, interactive multi-display spatial topology, and live link telemetry.</i>
+    <i>Desktop Host UI: <b>Quiet Squircle</b> Light/Dark adaptive styling in a minimalist two-column wrapped layout with platform OS icons, inline speaker audio-routing toggles, interactive multi-display spatial topology, and categorized Settings.</i>
   </sub>
 </div>
 
@@ -48,11 +48,11 @@ Unlike generic wireless casting tools, DeskMate uses a dedicated custom binary p
 | Capability | Description |
 | --- | --- |
 | **Wired USB-C AOA Direct Link** | Full-duplex USB bulk transfers (`usb_byte_io` + `fd_byte_io`), zero Wi-Fi jitter, works offline anywhere. |
-| **macOS & Windows Hosts** | Native SwiftUI Studio on macOS (`apps/macos-host`) and single-binary Direct2D Studio on Windows (`apps/windows-host`), sharing the same **Quiet Squircle** (Light/Dark adaptive) UX and protocol core. |
+| **macOS & Windows Hosts** | Native SwiftUI Studio on macOS (`apps/macos-host`) and single-binary Direct2D Studio on Windows (`apps/windows-host`), combining the **Quiet Squircle** Light/Dark adaptive theme with a minimalist two-column wrapped layout: left `Local / Online / Offline` device sidebar (with handshake-identified OS icons, custom `⋯` action dropdown, and bottom-left refresh/settings/power toolbar), right full-height spatial topology canvas (full-screen selection, multi-display dashed group dragging, floating refresh pill), and a centered two-column categorized Settings view. |
 | **Dedicated Virtual Extended Displays** | Plug in **2 or more tablets/phones** at once: macOS creates per-device `CGVirtualDisplay`s, while Windows integrates **Parsec VDD** to create & tear down independent virtual extended displays automatically (never hijacking physical secondary monitors or altering physical monitor resolutions) with non-overlapping spatial placement. |
 | **Up to 120 Hz Hardware Video** | Hardware-accelerated **HEVC / H.264** via `VideoToolbox` / `Media Foundation` and `OH_VideoDecoder` / `AMediaCodec`, with client-side **Output Resolution** selection (Auto adaptive, common `720p–1600p` presets, and custom width×height) and refresh rate negotiation (`60 / 90 / 120 Hz`). |
 | **4-Mode Reverse Touch Input** | Control macOS or Windows directly from your tablet or phone: **Compatible Gestures**, **Single-Touch Only**, **Virtual Trackpad**, and **Native Screen Touch** (`IOHIDUserDevice` on macOS, `SendInput` / `InitializeTouchInjection` on Windows). |
-| **Wired System Audio Routing** | Stream macOS (Core Audio Process Tap) or Windows (WASAPI Loopback) system audio over USB to HarmonyOS (OHAudio) and Android (AAudio) devices with single-select or multi-select device routing and an independent host-mute toggle (auto-restores speakers on disconnect/sleep/exit). |
+| **Wired System Audio Routing** | Stream macOS (Core Audio Process Tap) or Windows (WASAPI Loopback) system audio over USB to HarmonyOS (OHAudio) and Android (AAudio) devices; click the inline speaker icon beneath the host or any online device in the left sidebar to toggle audio output routing or host mute (auto-restores speakers on disconnect/sleep/exit). |
 | **Tablet & Phone Adaptive UI** | Responsive **Quiet Squircle** UI (Light/Dark adaptive) across desktop and mobile. On phones, the client stays **portrait** before connecting and switches automatically to **auto-rotation landscape** during extended display streaming. Both HarmonyOS and Android clients support **Display Safe Area** (**Auto Avoid / Symmetric / Fullscreen**, preserving aspect-ratio letterboxing/pillarboxing when output resolution differs) to avoid punch-hole cutouts and rounded corners with 180° landscape auto-flip. |
 | **Device Policy & Spatial Topology** | Automatic device tracking, allow/block toggles, custom nicknames, per-device default edge placement (`Left / Right / Top / Bottom`), live client HUD & link telemetry (**Rx/Rd FPS, drop rate, bitrate, USB link RTT, HW decode latency, battery**), and instant per-link disconnect. |
 | **Signed In-App Auto-Updates** | Both macOS and Windows Hosts fetch updates directly from GitHub Releases (`update-manifest.json`) verified with **SHA-256 + Ed25519** signatures and optional mirror prefix support — avoiding re-installing Windows drivers or macOS Gatekeeper quarantine prompts. |

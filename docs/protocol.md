@@ -69,7 +69,7 @@ make test
 ./build/deskmate-scheduling-tests
 ```
 
-当前主机套件为协议 22 项、Session 84 项、调度 16 项，共 122 项；全部使用内存
+当前主机套件为协议 22 项、Session 85 项、调度 16 项，共 123 项；全部使用内存
 `ByteIo` 与 `ManualClock`，不依赖真实 sleep、USB 设备或编解码器。
 
 清理构建产物：
@@ -108,8 +108,9 @@ testdata/golden/        独立于 C++ 编码器生成的合法/非法线上字�
 `session.hpp` 提供 `HostSession` 与 `DeviceSession`。构造时注入同一个
 `ByteIo` 接缝的一对方向端和 `MonotonicClock`；`start()` 启动本地阶段，
 `pump()` 非阻塞读取到 `WouldBlock` 并刷新待写字节。调用方交替 `pump()` 两端，
-通过公开的 `state()`、`failure()`、`negotiated_stream()` 和
-`DeviceSession::take_video_frames()` 观察结果。
+通过公开的 `state()`、`failure()`、`negotiated_stream()`、`peer_platform()` 和
+`DeviceSession::take_video_frames()` 观察结果；设备端可在
+`DeviceSessionConfig::client_platform` 中声明自身系统平台并在 `CLIENT_HELLO` 中随握手精确上报。
 
 生产适配层负责用 CSPRNG 生成非零 `HostSessionConfig::video_stream_id` 和
 `DeviceSessionConfig::session_nonce`；随机标识只用于筛选陈旧消息，不作认证。
@@ -248,6 +249,17 @@ Session Nonce 与 Stream Epoch 的视频，并在首个 keyframe 前忽略 P 帧
 `RESUME=0x08`、`HEARTBEAT=0x09`、`REQUEST_IDR=0x0A`、`PROTOCOL_ERROR=0x0B`。
 `CLIENT_HELLO` 与 `STREAM_PREPARE` 必须携带非零 `proto_rev`；单调递增检查属于
 Session 层，本实现的握手只接受与本地 `kProtocolRevision` 相同的修订。
+`CLIENT_HELLO` 的 `config_id` 低 8 位（`config_id & 0xFFU`，高 24 位保留为 `0`）用于携带可选的客户端系统平台标识 `ClientPlatform`，由 `HostSession::peer_platform()` 在收到 `CLIENT_HELLO` 后通过 `decode_client_platform(config_id)` 解析暴露（未定义值统一解码为 `Unknown`）：
+
+| 线值 (`config_id & 0xFF`) | `ClientPlatform` | 说明 |
+| ---: | --- | --- |
+| `0` | `Unknown` | 未声明或旧版客户端默认值 |
+| `1` | `HarmonyOS` | HarmonyOS NEXT 客户端 |
+| `2` | `Android` | Android 客户端 |
+| `3` | `MacOS` | macOS 客户端（预留） |
+| `4` | `Windows` | Windows 客户端（预留） |
+
+旧版客户端在 `CLIENT_HELLO` 中固定发送 `config_id = 0`，旧版主控端亦不校验 `CLIENT_HELLO.config_id`，因此该扩展在不改动 32 字节包头与 `proto_rev` 的前提下保持 100% 双向向后兼容。
 
 ### Session 控制 body
 

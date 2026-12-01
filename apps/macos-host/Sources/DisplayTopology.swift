@@ -293,6 +293,91 @@ enum DisplayTopologySolver {
         return TopologySnapResult(items: result, guides: guides, isSwap: false)
     }
 
+    /// Moves a rigid group of displays together and snaps the group's bounding box against non-group displays.
+    static func snapDraggedGroup(
+        displays: [TopologyDisplayItem],
+        draggedIDs: Set<UInt32>,
+        deltaX: Double,
+        deltaY: Double,
+        snapTolerance: Double = 90.0
+    ) -> TopologySnapResult {
+        let groupItems = displays.filter { draggedIDs.contains($0.id) }
+        let others = displays.filter { !draggedIDs.contains($0.id) }
+        guard !groupItems.isEmpty else {
+            return TopologySnapResult(items: displays, guides: [], isSwap: false)
+        }
+
+        var gMinX = Double.infinity
+        var gMinY = Double.infinity
+        var gMaxX = -Double.infinity
+        var gMaxY = -Double.infinity
+        for item in groupItems {
+            gMinX = min(gMinX, item.x)
+            gMinY = min(gMinY, item.y)
+            gMaxX = max(gMaxX, item.maxX)
+            gMaxY = max(gMaxY, item.maxY)
+        }
+        let gw = max(1.0, gMaxX - gMinX)
+        let gh = max(1.0, gMaxY - gMinY)
+        let candX = gMinX + deltaX
+        let candY = gMinY + deltaY
+
+        guard !others.isEmpty else {
+            let moved = displays.map { item -> TopologyDisplayItem in
+                guard draggedIDs.contains(item.id) else { return item }
+                var copy = item
+                copy.x = (item.x + deltaX).rounded()
+                copy.y = (item.y + deltaY).rounded()
+                return copy
+            }
+            return TopologySnapResult(items: moved, guides: [], isSwap: false)
+        }
+
+        let groupProxy = TopologyDisplayItem(
+            id: 0xFFFF_FFFD,
+            indexNumber: 0,
+            name: "group",
+            x: gMinX,
+            y: gMinY,
+            width: gw,
+            height: gh,
+            pixelWidth: 0,
+            pixelHeight: 0,
+            refreshHz: 60,
+            isPrimary: false,
+            isVirtual: false,
+            isDeskMateVirtual: false
+        )
+        var proxyList = others
+        proxyList.append(groupProxy)
+        let snappedProxy = snapDraggedDisplay(
+            displays: proxyList,
+            draggedID: groupProxy.id,
+            candidateX: candX,
+            candidateY: candY,
+            snapTolerance: snapTolerance
+        )
+        guard let finalProxy = snappedProxy.items.first(where: { $0.id == groupProxy.id }) else {
+            return TopologySnapResult(items: displays, guides: [], isSwap: false)
+        }
+        let finalDX = (finalProxy.x - gMinX).rounded()
+        let finalDY = (finalProxy.y - gMinY).rounded()
+
+        let moved = displays.map { item -> TopologyDisplayItem in
+            if draggedIDs.contains(item.id) {
+                var copy = item
+                copy.x = (item.x + finalDX).rounded()
+                copy.y = (item.y + finalDY).rounded()
+                return copy
+            }
+            if let updatedOther = snappedProxy.items.first(where: { $0.id == item.id }) {
+                return updatedOther
+            }
+            return item
+        }
+        return TopologySnapResult(items: moved, guides: snappedProxy.guides, isSwap: snappedProxy.isSwap)
+    }
+
     static func normalizeToPrimaryOrigin(_ displays: [TopologyDisplayItem]) -> [TopologyDisplayItem] {
         guard let primary = displays.first(where: \.isPrimary) ?? displays.first else {
             return displays
@@ -392,9 +477,16 @@ enum DisplayTopologySolver {
     }
 }
 
+enum TopologySelectedDevice: Equatable {
+    case localHost
+    case session(UInt64)
+}
+
 final class TopologyInteractionModel: ObservableObject {
+    @Published var selectedDevice: TopologySelectedDevice = .localHost
     @Published var selectedDisplayID: UInt32? = nil
     @Published var draggedDisplayID: UInt32? = nil
+    @Published var draggedGroupIDs: Set<UInt32> = []
     @Published var dragStartItems: [TopologyDisplayItem] = []
     @Published var previewItems: [TopologyDisplayItem] = []
     @Published var activeGuides: [TopologyGuideLine] = []

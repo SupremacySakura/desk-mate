@@ -55,6 +55,8 @@ class SessionLink final : public LinkSession {
   }
   [[nodiscard]] std::optional<deskmate::protocol::StreamProfile>
   negotiated_profile() const override;
+  [[nodiscard]] deskmate::protocol::ClientPlatform peer_platform()
+      const override;
   [[nodiscard]] int max_supported_refresh_hz() const override;
   [[nodiscard]] int request_refresh_hz_reconfigure(int target_hz) override;
 

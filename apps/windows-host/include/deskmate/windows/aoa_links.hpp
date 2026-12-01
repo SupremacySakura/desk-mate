@@ -98,6 +98,10 @@ class LinkSession {
   [[nodiscard]] virtual bool input_requested() const = 0;
   [[nodiscard]] virtual std::optional<deskmate::protocol::StreamProfile>
   negotiated_profile() const = 0;
+  [[nodiscard]] virtual deskmate::protocol::ClientPlatform peer_platform()
+      const {
+    return deskmate::protocol::ClientPlatform::Unknown;
+  }
   [[nodiscard]] virtual int max_supported_refresh_hz() const { return 0; }
   [[nodiscard]] virtual int request_refresh_hz_reconfigure(int target_hz) {
     (void)target_hz;

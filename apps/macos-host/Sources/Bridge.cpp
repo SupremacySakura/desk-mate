@@ -509,6 +509,7 @@ char *dm_bridge_snapshot(DMBridge *bridge) {
     const auto &link = current_links[index];
     std::string state;
     std::string negotiated;
+    std::string client_platform{"unknown"};
     bool input_enabled = false;
     UsbDeviceIdentity device;
     bool has_device = false;
@@ -516,6 +517,7 @@ char *dm_bridge_snapshot(DMBridge *bridge) {
       std::lock_guard lock(link->snapshot_mutex);
       state = link->cached_state;
       negotiated = link->cached_negotiated;
+      client_platform = link->cached_client_platform;
       input_enabled = link->cached_input_enabled;
       device = link->active_device;
       has_device = link->active_device_valid;
@@ -597,6 +599,8 @@ char *dm_bridge_snapshot(DMBridge *bridge) {
                << json_escape(has_device ? device.manufacturer : "") << "\""
                << ",\"deviceSerial\":\""
                << json_escape(has_device ? device.serial : "") << "\""
+               << ",\"clientPlatform\":\""
+               << json_escape(client_platform) << "\""
                << ",\"error\":\"" << json_escape(error) << "\"}";
   }
   links_json << "]";

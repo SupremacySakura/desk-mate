@@ -4,135 +4,35 @@
 
 namespace deskmate::windows::studio_ui {
 
-void StudioWindowController::show_device_menu(const PairedDevice& dev,
-                                              float dip_x, float dip_y) {
-  HMENU menu = CreatePopupMenu();
-  HMENU pos_sub = CreatePopupMenu();
-  if (menu == nullptr || pos_sub == nullptr) {
-    if (menu) DestroyMenu(menu);
-    if (pos_sub) DestroyMenu(pos_sub);
+void StudioWindowController::open_device_dropdown(const DeviceMenuState& menu) {
+  if (open_device_menu_.has_value() && open_device_menu_->key == menu.key) {
+    close_device_dropdown();
     return;
   }
-  AppendMenuW(pos_sub,
-              MF_STRING | (!dev.preferred_position.has_value() ? MF_CHECKED : 0),
-              kCmdDevPosAuto, L"自动分配空闲侧");
-  AppendMenuW(pos_sub, MF_SEPARATOR, 0, nullptr);
-  AppendMenuW(pos_sub,
-              MF_STRING | (dev.preferred_position == DisplayPosition::Right
-                               ? MF_CHECKED
-                               : 0),
-              kCmdDevPosRight, L"主屏右侧");
-  AppendMenuW(pos_sub,
-              MF_STRING | (dev.preferred_position == DisplayPosition::Left
-                               ? MF_CHECKED
-                               : 0),
-              kCmdDevPosLeft, L"主屏左侧");
-  AppendMenuW(pos_sub,
-              MF_STRING | (dev.preferred_position == DisplayPosition::Top
-                               ? MF_CHECKED
-                               : 0),
-              kCmdDevPosTop, L"主屏上方");
-  AppendMenuW(pos_sub,
-              MF_STRING | (dev.preferred_position == DisplayPosition::Bottom
-                               ? MF_CHECKED
-                               : 0),
-              kCmdDevPosBottom, L"主屏下方");
+  open_device_menu_ = menu;
+  InvalidateRect(main_hwnd_, nullptr, FALSE);
+}
 
-  AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(pos_sub),
-              L"默认扩展方位");
-
-  std::uint64_t active_link = 0;
-  for (const auto& s : state_.active_sessions) {
-    if (s.device_id == dev.id) {
-      active_link = s.link_id;
-      break;
-    }
+void StudioWindowController::close_device_dropdown() {
+  if (!open_device_menu_.has_value()) {
+    return;
   }
-  const bool is_online = state_.online_device_ids.count(dev.id) != 0;
-  const bool is_manual =
-      state_.manually_disconnected_device_ids.count(dev.id) != 0;
-  const bool is_passive =
-      state_.passively_disconnected_device_ids.count(dev.id) != 0;
-  if (active_link != 0) {
-    AppendMenuW(menu, MF_STRING, kCmdDevDisconnect, L"断开当前连接");
-  } else if (dev.allowed && (is_manual || is_passive || is_online)) {
-    AppendMenuW(menu, MF_STRING, kCmdDevReconnect, L"重新连接");
-  }
-  AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-  AppendMenuW(menu, MF_STRING, kCmdDevRename, L"重命名设备");
-  AppendMenuW(menu, MF_STRING, kCmdDevCopyId, L"复制设备标识");
-  AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-  AppendMenuW(menu, MF_STRING, kCmdDevRemove, L"移除设备");
-
-  const float s = dpi_scale(main_hwnd_);
-  POINT pt{static_cast<LONG>(std::lround(dip_x * s)),
-           static_cast<LONG>(std::lround(dip_y * s))};
-  ClientToScreen(main_hwnd_, &pt);
-  SetForegroundWindow(main_hwnd_);
-  const UINT cmd =
-      TrackPopupMenuEx(menu, TPM_RETURNCMD, pt.x, pt.y, main_hwnd_, nullptr);
-  DestroyMenu(menu);
-
-  switch (cmd) {
-    case kCmdDevPosAuto:
-      controller_.set_device_preferred_position(dev.id, std::nullopt);
-      refresh_now();
-      break;
-    case kCmdDevPosRight:
-      controller_.set_device_preferred_position(dev.id, DisplayPosition::Right);
-      refresh_now();
-      break;
-    case kCmdDevPosLeft:
-      controller_.set_device_preferred_position(dev.id, DisplayPosition::Left);
-      refresh_now();
-      break;
-    case kCmdDevPosTop:
-      controller_.set_device_preferred_position(dev.id, DisplayPosition::Top);
-      refresh_now();
-      break;
-    case kCmdDevPosBottom:
-      controller_.set_device_preferred_position(dev.id,
-                                                DisplayPosition::Bottom);
-      refresh_now();
-      break;
-    case kCmdDevDisconnect:
-      if (active_link != 0) {
-        controller_.disconnect_link(active_link);
-        refresh_now();
-      }
-      break;
-    case kCmdDevReconnect:
-      controller_.reconnect_device(dev.id);
-      refresh_now();
-      break;
-    case kCmdDevRename:
-      begin_rename(dev.id, dev.display_name());
-      break;
-    case kCmdDevCopyId:
-      copy_to_clipboard(main_hwnd_, dev.id);
-      break;
-    case kCmdDevRemove:
-      if (renaming_device_id_ == dev.id) {
-        cancel_rename();
-      }
-      controller_.remove_device(dev.id);
-      refresh_now();
-      break;
-    default:
-      break;
-  }
+  open_device_menu_.reset();
+  open_menu_panel_rect_ = D2D1::RectF(0.0F, 0.0F, 0.0F, 0.0F);
+  InvalidateRect(main_hwnd_, nullptr, FALSE);
 }
 
 void StudioWindowController::begin_rename(const std::string& id,
                                           const std::string& initial) {
+  close_device_dropdown();
   renaming_device_id_ = id;
   if (rename_edit_ == nullptr) {
     rename_edit_ = CreateWindowExW(
         WS_EX_CLIENTEDGE, L"EDIT", utf8_to_wide(initial).c_str(),
-        WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 0, 0, 100, 26, main_hwnd_,
+        WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 0, 0, 100, 24, main_hwnd_,
         reinterpret_cast<HMENU>(static_cast<INT_PTR>(kEditRenameId)),
         GetModuleHandleW(nullptr), nullptr);
-    HFONT font = CreateFontW(-15, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+    HFONT font = CreateFontW(-14, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
                              DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
                              CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
                              DEFAULT_PITCH, L"Microsoft YaHei UI");
@@ -168,169 +68,611 @@ void StudioWindowController::cancel_rename() {
   InvalidateRect(main_hwnd_, nullptr, FALSE);
 }
 
-float StudioWindowController::draw_devices_tab(const RenderTarget& t, float x,
-                                               float y, float w) {
+float StudioWindowController::draw_inline_rename_row(const RenderTarget& t,
+                                                     float x, float y,
+                                                     float w) {
+  const float row_h = 34.0F;
+  rename_box_rect_ =
+      D2D1::RectF(x + 10.0F, y + 3.0F, x + w - 108.0F, y + 29.0F);
+  rename_box_valid_ = true;
+  draw_primary_button(t, x + w - 100.0F, y + 1.0F, "保存", f_ui_10_b_.Get(),
+                      [this] { commit_rename(); }, 44.0F);
+  draw_secondary_button(t, x + w - 52.0F, y + 2.0F, "取消", f_ui_10_.Get(),
+                        [this] { cancel_rename(); }, 44.0F);
+  return y + row_h + 4.0F;
+}
+
+float StudioWindowController::draw_home_sidebar(const RenderTarget& t, float x,
+                                                float y, float w) {
   const ThemePalette& p = *t.theme;
-  rename_box_valid_ = false;
-  t.draw_text("已配对客户端设备", D2D1::RectF(x, y, x + w - 190.0F, y + 26.0F),
-              f_ui_20_l_.Get(), p.ink);
-  draw_status_badge(
-      t, x + w - 178.0F, y + 2.0F,
-      std::to_string(state_.paired_devices.size()) + " 台设备",
-      state_.paired_devices.empty() ? Tone::Neutral : Tone::Positive,
-      f_ui_11_b_.Get());
-  draw_secondary_button(t, x + w - 76.0F, y - 1.0F, "↻ 刷新", f_ui_11_b_.Get(),
-                        [this] {
-                          controller_.refresh_devices();
-                          refresh_now();
-                        }, 76.0F);
-  y += 28.0F;
-  t.draw_text(
-      "管理允许通过 USB 连接此 Windows 主机的设备；关闭授权将禁止自动接管并立即断开当前会话。",
-      D2D1::RectF(x, y, x + w, y + 22.0F), f_ui_11_.Get(), p.ink_secondary);
-  y += 32.0F;
+  const float pad_x = 10.0F;
+  const float row_x = x + pad_x;
+  const float row_w = w - pad_x * 2.0F;
 
-  if (state_.paired_devices.empty()) {
-    const D2D1_RECT_F empty = D2D1::RectF(x, y, x + w, y + 80.0F);
-    t.fill_round(empty, 16.0F, p.surface);
-    t.stroke_round(empty, 16.0F, p.hairline, 1.0F);
-    t.draw_text("暂无已配对的客户端设备",
-                D2D1::RectF(x + 18.0F, y + 16.0F, x + w - 18.0F, y + 34.0F),
-                f_ui_12_b_.Get(), p.ink);
-    t.draw_text(
-        "使用 USB 数据线连接手机或平板并打开 DeskMate 后，设备会自动记录在这里；也可点击右上角「刷新」手动扫描。",
-        D2D1::RectF(x + 18.0F, y + 38.0F, x + w - 18.0F, y + 70.0F),
-        f_ui_11_.Get(), p.ink_muted);
-    return y + 90.0F;
-  }
+  // 1. 本机 (Local Windows Host)
+  t.draw_text("本机", D2D1::RectF(row_x + 8.0F, y, row_x + row_w, y + 18.0F),
+              f_ui_11_.Get(), p.ink_muted);
+  y += 22.0F;
 
-  for (const auto& dev : state_.paired_devices) {
-    const bool is_connected =
-        state_.connected_device_ids.count(dev.id) != 0 ||
-        state_.connected_device_id == dev.id;
-    const bool is_online =
-        is_connected || state_.online_device_ids.count(dev.id) != 0;
-    const bool is_manual =
-        state_.manually_disconnected_device_ids.count(dev.id) != 0;
-    const bool is_passive =
-        state_.passively_disconnected_device_ids.count(dev.id) != 0;
-    const bool show_reconnect =
-        !is_connected && dev.allowed && (is_manual || is_passive || is_online);
-    const float right_reserve = show_reconnect ? 190.0F : 130.0F;
-    const bool is_renaming = (renaming_device_id_ == dev.id);
-    const float card_h =
-        (!dev.last_resolution.empty() ? 76.0F : 62.0F) +
-        (is_renaming ? 48.0F : 0.0F);
-    const D2D1_RECT_F card = D2D1::RectF(x, y, x + w, y + card_h);
-    t.fill_round(card, 16.0F, p.surface);
+  {
+    const float rh = 56.0F;
+    const D2D1_RECT_F row_r = D2D1::RectF(row_x, y, row_x + row_w, y + rh);
+    const bool selected = (topo_selected_device_link_id_ == 0);
+    if (selected) {
+      t.fill_round(row_r, 12.0F, p.subtle);
+    } else if (t.is_hovered(row_r)) {
+      t.fill_round(row_r, 12.0F,
+                   D2D1::ColorF(p.subtle.r, p.subtle.g, p.subtle.b, 0.55F));
+    }
 
-    draw_device_glyph(t, x + 16.0F, y + 14.0F, 36.0F, is_connected,
-                      dev.allowed);
-    t.draw_text(dev.display_name(),
-                D2D1::RectF(x + 62.0F, y + 11.0F, x + w - right_reserve,
-                            y + 30.0F),
+    draw_platform_glyph(t, row_x + 12.0F, y + 17.0F, 22.0F,
+                        deskmate::protocol::ClientPlatform::Windows, true,
+                        false);
+
+    t.draw_text(state_.host_name.empty() ? "Windows" : state_.host_name,
+                D2D1::RectF(row_x + 44.0F, y + 9.0F, row_x + row_w - 10.0F,
+                            y + 27.0F),
                 f_ui_12_b_.Get(), p.ink, DWRITE_TEXT_ALIGNMENT_LEADING,
                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
 
-    float bx = x + 62.0F;
-    if (is_connected) {
-      bx += draw_status_badge(t, bx, y + 32.0F, "当前连接", Tone::Accent,
-                              f_ui_10_b_.Get()) +
-            8.0F;
-    } else if (!dev.allowed) {
-      bx += draw_status_badge(t, bx, y + 32.0F, "已禁止连接", Tone::Warning,
-                              f_ui_10_b_.Get()) +
-            8.0F;
-    } else if (is_manual) {
-      bx += draw_status_badge(t, bx, y + 32.0F, "已手动断开", Tone::Neutral,
-                              f_ui_10_b_.Get()) +
-            8.0F;
-    } else if (is_passive) {
-      bx += draw_status_badge(t, bx, y + 32.0F, "连接已断开", Tone::Warning,
-                              f_ui_10_b_.Get()) +
-            8.0F;
-    } else if (is_online) {
-      bx += draw_status_badge(t, bx, y + 32.0F, "USB 已接入", Tone::Positive,
-                              f_ui_10_b_.Get()) +
-            8.0F;
-    } else {
-      bx += draw_status_badge(t, bx, y + 32.0F, "未接入", Tone::Neutral,
-                              f_ui_10_b_.Get()) +
-            8.0F;
-    }
-
-    if (dev.preferred_position.has_value()) {
-      const std::string ptxt =
-          "默认" + display_position_short_label(*dev.preferred_position);
-      const float pw =
-          std::ceil(res_.measure(ptxt, f_ui_10_.Get()).width) + 14.0F;
-      const D2D1_RECT_F pr = D2D1::RectF(bx, y + 32.0F, bx + pw, y + 54.0F);
-      t.fill_round(pr, 11.0F, p.subtle);
-      t.draw_text(ptxt, pr, f_ui_10_.Get(), p.ink_secondary,
-                  DWRITE_TEXT_ALIGNMENT_CENTER,
-                  DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-      bx += pw + 8.0F;
-    }
-
-    t.draw_text("最近连接 " +
-                    SettingsStore::relative_time_text(dev.last_connected_epoch_s),
-                D2D1::RectF(bx, y + 33.0F, x + w - right_reserve, y + 52.0F),
-                f_ui_11_.Get(), p.ink_muted, DWRITE_TEXT_ALIGNMENT_LEADING,
-                DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
-
-    if (!dev.last_resolution.empty()) {
-      t.draw_text(
-          dev.last_resolution,
-          D2D1::RectF(x + 62.0F, y + 56.0F, x + w - right_reserve, y + 72.0F),
-          f_mono_10_.Get(), p.ink_muted);
-    }
-
-    if (show_reconnect) {
-      draw_primary_button(t, x + w - 180.0F, y + 16.0F, "重新连接",
-                          f_ui_11_b_.Get(), [this, id = dev.id] {
-                            controller_.reconnect_device(id);
-                            refresh_now();
-                          }, 74.0F);
-    }
-
-    draw_hairline_toggle(t, x + w - 98.0F, y + 20.0F, dev.allowed,
-                         [this, id = dev.id, allow = !dev.allowed] {
-                           controller_.set_device_allowed(id, allow);
-                           refresh_now();
-                         });
-
-    const D2D1_RECT_F menu_r =
-        D2D1::RectF(x + w - 46.0F, y + 17.0F, x + w - 16.0F, y + 45.0F);
-    t.fill_round(menu_r, 9.0F, t.is_hovered(menu_r) ? p.hover : p.subtle);
-    t.stroke_round(menu_r, 9.0F, p.hairline, 1.0F);
-    t.draw_text("···", menu_r, f_ui_11_b_.Get(), p.ink_secondary,
-                DWRITE_TEXT_ALIGNMENT_CENTER,
-                DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-    t.add_hit(menu_r, [this, dev, menu_r] {
-      show_device_menu(dev, menu_r.left, menu_r.bottom + 2.0F);
+    // Quick status icons underneath host name: video, touch, host audio mute
+    const float icon_y = y + 39.0F;
+    const D2D1_RECT_F vid_r =
+        D2D1::RectF(row_x + 42.0F, icon_y - 10.0F, row_x + 64.0F, icon_y + 10.0F);
+    draw_display_icon(t, (vid_r.left + vid_r.right) * 0.5F, icon_y, 13.0F,
+                      state_.video_enabled ? p.positive : p.ink_muted);
+    t.add_hit(vid_r, [this] {
+      controller_.set_video_enabled(!state_.video_enabled);
+      refresh_now();
     });
 
-    if (is_renaming) {
-      const float ry = y + (!dev.last_resolution.empty() ? 76.0F : 62.0F);
-      t.line(x, ry, x + w, ry, p.soft_hairline, 1.0F);
-      t.fill_rect(
-          D2D1::RectF(x + 1.0F, ry + 0.5F, x + w - 1.0F, y + card_h - 1.0F),
-          p.subtle);
-      rename_box_rect_ =
-          D2D1::RectF(x + 16.0F, ry + 10.0F, x + w - 160.0F, ry + 38.0F);
-      rename_box_valid_ = true;
-      draw_primary_button(t, x + w - 148.0F, ry + 8.0F, "保存",
-                          f_ui_11_b_.Get(), [this] { commit_rename(); }, 62.0F);
-      draw_secondary_button(t, x + w - 78.0F, ry + 9.0F, "取消",
-                            f_ui_11_b_.Get(), [this] { cancel_rename(); },
-                            62.0F);
-    }
+    const D2D1_RECT_F tch_r =
+        D2D1::RectF(row_x + 68.0F, icon_y - 10.0F, row_x + 90.0F, icon_y + 10.0F);
+    draw_touch_icon(t, (tch_r.left + tch_r.right) * 0.5F, icon_y, 13.0F,
+                    state_.input_enabled ? p.positive : p.ink_muted);
+    t.add_hit(tch_r, [this] {
+      controller_.set_input_enabled(!state_.input_enabled);
+      refresh_now();
+    });
 
-    t.stroke_round(card, 16.0F, is_connected ? p.accent_border : p.hairline,
-                   is_connected ? 1.4F : 1.0F);
-    y += card_h + 10.0F;
+    const bool host_muted = state_.audio_mute_host && state_.audio_active;
+    const D2D1_RECT_F aud_r =
+        D2D1::RectF(row_x + 94.0F, icon_y - 10.0F, row_x + 116.0F, icon_y + 10.0F);
+    const D2D1_COLOR_F aud_col =
+        host_muted ? p.ink_muted
+                   : (state_.audio_mute_host ? p.warning : p.positive);
+    draw_speaker_icon(t, (aud_r.left + aud_r.right) * 0.5F, icon_y, 13.0F,
+                      !state_.audio_mute_host, aud_col);
+    t.add_hit(aud_r, [this] {
+      controller_.set_audio_mute_host(!state_.audio_mute_host);
+      refresh_now();
+    });
+
+    // Clicking the rest of the host row selects local host displays in topology
+    t.add_hit(D2D1::RectF(row_r.left, row_r.top, row_r.right, y + 29.0F),
+              [this] {
+                topo_selected_device_link_id_ = 0;
+                for (const auto& d : state_.topology_displays) {
+                  if (!d.is_deskmate_virtual && d.is_primary) {
+                    topo_selected_display_id_ = d.id;
+                    break;
+                  }
+                }
+                InvalidateRect(main_hwnd_, nullptr, FALSE);
+              });
+    t.add_hit(D2D1::RectF(row_x + 118.0F, y + 29.0F, row_r.right, row_r.bottom),
+              [this] {
+                topo_selected_device_link_id_ = 0;
+                for (const auto& d : state_.topology_displays) {
+                  if (!d.is_deskmate_virtual && d.is_primary) {
+                    topo_selected_display_id_ = d.id;
+                    break;
+                  }
+                }
+                InvalidateRect(main_hwnd_, nullptr, FALSE);
+              });
+
+    y += rh + 18.0F;
   }
-  return y;
+
+  // 2. 在线 N (Online Client Sessions)
+  if (!state_.active_sessions.empty()) {
+    t.draw_text("在线  " + std::to_string(state_.active_sessions.size()),
+                D2D1::RectF(row_x + 8.0F, y, row_x + row_w, y + 18.0F),
+                f_ui_11_.Get(), p.ink_muted);
+    y += 22.0F;
+
+    for (const auto& s : state_.active_sessions) {
+      const float rh = 56.0F;
+      const D2D1_RECT_F row_r = D2D1::RectF(row_x, y, row_x + row_w, y + rh);
+      const bool selected = (topo_selected_device_link_id_ == s.link_id);
+      const bool audio_on =
+          !s.device_id.empty() &&
+          state_.audio_target_device_ids.count(s.device_id) != 0;
+      const PairedDevice* paired = nullptr;
+      for (const auto& pd : state_.paired_devices) {
+        if (pd.id == s.device_id) {
+          paired = &pd;
+          break;
+        }
+      }
+
+      if (selected) {
+        t.fill_round(row_r, 12.0F, p.subtle);
+      } else if (t.is_hovered(row_r)) {
+        t.fill_round(row_r, 12.0F,
+                     D2D1::ColorF(p.subtle.r, p.subtle.g, p.subtle.b, 0.55F));
+      }
+
+      draw_platform_glyph(t, row_x + 12.0F, y + 17.0F, 22.0F, s.platform,
+                          s.streaming || selected, false);
+
+      const float right_reserve = 36.0F;
+      t.draw_text(s.device_name,
+                  D2D1::RectF(row_x + 44.0F, y + 9.0F,
+                              row_x + row_w - right_reserve, y + 27.0F),
+                  f_ui_12_b_.Get(), p.ink, DWRITE_TEXT_ALIGNMENT_LEADING,
+                  DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
+
+      // Speaker icon toggle under device name
+      const float icon_y = y + 39.0F;
+      const D2D1_RECT_F spk_r = D2D1::RectF(row_x + 42.0F, icon_y - 10.0F,
+                                            row_x + 64.0F, icon_y + 10.0F);
+      draw_speaker_icon(t, (spk_r.left + spk_r.right) * 0.5F, icon_y, 13.0F,
+                        audio_on, audio_on ? p.accent : p.ink_muted);
+      if (!s.device_id.empty()) {
+        t.add_hit(spk_r, [this, dev_id = s.device_id, next = !audio_on] {
+          controller_.set_audio_device_enabled(dev_id, next);
+          refresh_now();
+        });
+      }
+
+      float sub_x = row_x + 68.0F;
+      if (s.streaming && s.live_fps > 0) {
+        const std::string fps_txt = std::to_string(s.live_fps) + " fps";
+        const float fps_w =
+            std::ceil(res_.measure(fps_txt, f_mono_9_.Get()).width) + 2.0F;
+        t.fill_circle(sub_x + 3.0F, icon_y, 2.7F, p.positive);
+        t.draw_text(fps_txt,
+                    D2D1::RectF(sub_x + 9.0F, y + 30.0F,
+                                sub_x + 9.0F + fps_w, y + 48.0F),
+                    f_mono_9_.Get(), p.ink_secondary,
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        sub_x += 16.0F + fps_w;
+      }
+
+      const std::string sub_txt =
+          s.streaming ? display_position_short_label(s.position) : s.badge;
+      t.draw_text(sub_txt,
+                  D2D1::RectF(sub_x, y + 30.0F, row_x + row_w - right_reserve,
+                              y + 48.0F),
+                  f_ui_10_.Get(), s.streaming ? p.ink_muted : p.warning,
+                  DWRITE_TEXT_ALIGNMENT_LEADING,
+                  DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
+
+      // Custom ellipsis button (NO down arrow!)
+      const D2D1_RECT_F menu_r = D2D1::RectF(row_x + row_w - 30.0F, y + 16.0F,
+                                             row_x + row_w - 6.0F, y + 40.0F);
+      const std::string mkey = "link:" + std::to_string(s.link_id);
+      const bool mopen =
+          open_device_menu_.has_value() && open_device_menu_->key == mkey;
+      if (mopen || t.is_hovered(menu_r)) {
+        t.fill_round(menu_r, 6.0F, p.hover);
+      }
+      draw_ellipsis_icon(t, (menu_r.left + menu_r.right) * 0.5F,
+                         (menu_r.top + menu_r.bottom) * 0.5F,
+                         (mopen || t.is_hovered(menu_r)) ? p.ink : p.ink_muted);
+
+      DeviceMenuState mstate;
+      mstate.key = mkey;
+      mstate.device_id = s.device_id;
+      mstate.display_name = s.device_name;
+      mstate.allowed = paired != nullptr ? paired->allowed : true;
+      mstate.preferred_position =
+          (paired != nullptr && paired->preferred_position.has_value())
+              ? paired->preferred_position
+              : std::optional<DisplayPosition>(s.position);
+      mstate.active_link_id = s.link_id;
+      mstate.can_reconnect = false;
+      mstate.anchor_rect = menu_r;
+      t.add_hit(menu_r, [this, mstate] { open_device_dropdown(mstate); });
+
+      // Clicking row body selects session & highlights its topology display
+      auto select_session = [this, lid = s.link_id] {
+        topo_selected_device_link_id_ = lid;
+        for (const auto& d : state_.topology_displays) {
+          if (d.link_id == lid) {
+            topo_selected_display_id_ = d.id;
+            break;
+          }
+        }
+        controller_.select_link(lid);
+        refresh_now();
+      };
+      t.add_hit(D2D1::RectF(row_r.left, row_r.top, menu_r.left - 2.0F, y + 29.0F),
+                select_session);
+      t.add_hit(D2D1::RectF(row_x + 66.0F, y + 29.0F, menu_r.left - 2.0F,
+                            row_r.bottom),
+                select_session);
+
+      y += rh + 4.0F;
+      if (!s.device_id.empty() && renaming_device_id_ == s.device_id) {
+        y = draw_inline_rename_row(t, row_x, y, row_w);
+      }
+    }
+    y += 14.0F;
+  }
+
+  // 3. 离线 N (Offline Paired Devices)
+  std::vector<const PairedDevice*> offline_devices;
+  for (const auto& dev : state_.paired_devices) {
+    if (state_.connected_device_ids.count(dev.id) == 0) {
+      offline_devices.push_back(&dev);
+    }
+  }
+  if (!offline_devices.empty()) {
+    t.draw_text("离线  " + std::to_string(offline_devices.size()),
+                D2D1::RectF(row_x + 8.0F, y, row_x + row_w, y + 18.0F),
+                f_ui_11_.Get(), p.ink_muted);
+    y += 22.0F;
+
+    for (const auto* dev_ptr : offline_devices) {
+      const PairedDevice& dev = *dev_ptr;
+      const bool is_manual =
+          state_.manually_disconnected_device_ids.count(dev.id) != 0;
+      const bool is_passive =
+          state_.passively_disconnected_device_ids.count(dev.id) != 0;
+      const bool is_online =
+          state_.online_device_ids.count(dev.id) != 0 || is_manual || is_passive;
+      const bool can_reconnect =
+          state_.service_running && dev.allowed && is_online;
+
+      std::string subtitle;
+      if (!dev.allowed) {
+        subtitle = "已禁止连接";
+      } else if (is_manual) {
+        subtitle = "已手动断开";
+      } else if (is_passive) {
+        subtitle = "连接已断开";
+      } else if (is_online) {
+        subtitle = "USB 已接入";
+      } else {
+        subtitle =
+            "上次在线 " +
+            SettingsStore::relative_time_text(dev.last_connected_epoch_s);
+      }
+
+      const float rh = 52.0F;
+      const D2D1_RECT_F row_r = D2D1::RectF(row_x, y, row_x + row_w, y + rh);
+      if (t.is_hovered(row_r)) {
+        t.fill_round(row_r, 12.0F,
+                     D2D1::ColorF(p.subtle.r, p.subtle.g, p.subtle.b, 0.50F));
+      }
+
+      draw_platform_glyph(t, row_x + 12.0F, y + 15.0F, 22.0F,
+                          dev.resolved_platform(), false, true);
+
+      const float right_reserve = can_reconnect ? 64.0F : 36.0F;
+      t.draw_text(dev.display_name(),
+                  D2D1::RectF(row_x + 44.0F, y + 8.0F,
+                              row_x + row_w - right_reserve, y + 26.0F),
+                  f_ui_12_.Get(), p.ink_secondary,
+                  DWRITE_TEXT_ALIGNMENT_LEADING,
+                  DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
+      t.draw_text(subtitle,
+                  D2D1::RectF(row_x + 44.0F, y + 27.0F,
+                              row_x + row_w - right_reserve, y + 44.0F),
+                  f_ui_10_.Get(), !dev.allowed ? p.warning : p.ink_muted,
+                  DWRITE_TEXT_ALIGNMENT_LEADING,
+                  DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
+
+      if (can_reconnect) {
+        const D2D1_RECT_F rec_r =
+            D2D1::RectF(row_x + row_w - 58.0F, y + 14.0F,
+                        row_x + row_w - 34.0F, y + 38.0F);
+        t.fill_round(rec_r, 6.0F, t.is_hovered(rec_r) ? p.accent_border
+                                                      : p.accent_soft);
+        draw_refresh_icon(t, (rec_r.left + rec_r.right) * 0.5F,
+                          (rec_r.top + rec_r.bottom) * 0.5F, 12.0F, p.accent);
+        t.add_hit(rec_r, [this, id = dev.id] {
+          controller_.reconnect_device(id);
+          refresh_now();
+        });
+      }
+
+      // Custom ellipsis button (NO down arrow!)
+      const D2D1_RECT_F menu_r = D2D1::RectF(row_x + row_w - 30.0F, y + 14.0F,
+                                             row_x + row_w - 6.0F, y + 38.0F);
+      const std::string mkey = "dev:" + dev.id;
+      const bool mopen =
+          open_device_menu_.has_value() && open_device_menu_->key == mkey;
+      if (mopen || t.is_hovered(menu_r)) {
+        t.fill_round(menu_r, 6.0F, p.hover);
+      }
+      draw_ellipsis_icon(t, (menu_r.left + menu_r.right) * 0.5F,
+                         (menu_r.top + menu_r.bottom) * 0.5F,
+                         (mopen || t.is_hovered(menu_r)) ? p.ink : p.ink_muted);
+
+      DeviceMenuState mstate;
+      mstate.key = mkey;
+      mstate.device_id = dev.id;
+      mstate.display_name = dev.display_name();
+      mstate.allowed = dev.allowed;
+      mstate.preferred_position = dev.preferred_position;
+      mstate.active_link_id = 0;
+      mstate.can_reconnect = can_reconnect;
+      mstate.anchor_rect = menu_r;
+      t.add_hit(menu_r, [this, mstate] { open_device_dropdown(mstate); });
+
+      y += rh + 4.0F;
+      if (renaming_device_id_ == dev.id) {
+        y = draw_inline_rename_row(t, row_x, y, row_w);
+      }
+    }
+  } else if (state_.active_sessions.empty()) {
+    t.draw_text("等待设备连接",
+                D2D1::RectF(row_x + 8.0F, y, row_x + row_w - 8.0F, y + 20.0F),
+                f_ui_12_b_.Get(), p.ink_secondary);
+    t.draw_text("打开设备上的 DeskMate，再接上 USB 数据线。",
+                D2D1::RectF(row_x + 8.0F, y + 22.0F, row_x + row_w - 8.0F,
+                            y + 56.0F),
+                f_ui_10_.Get(), p.ink_muted);
+    y += 62.0F;
+  }
+
+  return y + 12.0F;
+}
+
+void StudioWindowController::draw_sidebar_footer(const RenderTarget& t, float x,
+                                                 float y, float w, float h) {
+  const ThemePalette& p = *t.theme;
+  t.fill_rect(D2D1::RectF(x, y, x + w, y + h), p.surface);
+
+  const float btn_sz = 28.0F;
+  const float btn_y = y + (h - btn_sz) * 0.5F;
+  const float gap = 6.0F;
+
+  // Order: 1. Refresh, 2. Settings, 3. Power (exact match to finalized macOS layout)
+  const D2D1_RECT_F ref_r =
+      D2D1::RectF(x + 12.0F, btn_y, x + 12.0F + btn_sz, btn_y + btn_sz);
+  if (t.is_hovered(ref_r)) {
+    t.fill_round(ref_r, 8.0F, p.subtle);
+  }
+  draw_refresh_icon(t, (ref_r.left + ref_r.right) * 0.5F,
+                    (ref_r.top + ref_r.bottom) * 0.5F, 14.0F, p.ink_secondary);
+  t.add_hit(ref_r, [this] {
+    close_device_dropdown();
+    controller_.refresh_devices();
+    controller_.refresh_displays();
+    refresh_now();
+  });
+
+  const bool in_settings = (root_mode_ == RootMode::Settings);
+  const D2D1_RECT_F set_r =
+      D2D1::RectF(ref_r.right + gap, btn_y, ref_r.right + gap + btn_sz,
+                  btn_y + btn_sz);
+  if (in_settings) {
+    t.fill_round(set_r, 8.0F, p.accent_soft);
+    t.stroke_round(set_r, 8.0F, p.accent_border, 1.0F);
+  } else if (t.is_hovered(set_r)) {
+    t.fill_round(set_r, 8.0F, p.subtle);
+  }
+  draw_gear_icon(t, (set_r.left + set_r.right) * 0.5F,
+                 (set_r.top + set_r.bottom) * 0.5F, 15.0F,
+                 in_settings ? p.accent : p.ink_secondary);
+  t.add_hit(set_r, [this, in_settings] {
+    close_device_dropdown();
+    cancel_rename();
+    cancel_mirror_edit();
+    reset_topology_interaction();
+    root_mode_ = in_settings ? RootMode::Home : RootMode::Settings;
+    sidebar_scroll_y_ = 0.0F;
+    right_scroll_y_ = 0.0F;
+    InvalidateRect(main_hwnd_, nullptr, FALSE);
+  });
+
+  const D2D1_RECT_F pwr_r =
+      D2D1::RectF(set_r.right + gap, btn_y, set_r.right + gap + btn_sz,
+                  btn_y + btn_sz);
+  if (state_.service_running) {
+    t.fill_round(pwr_r, 8.0F, p.positive_wash);
+  } else if (t.is_hovered(pwr_r)) {
+    t.fill_round(pwr_r, 8.0F, p.subtle);
+  }
+  draw_power_icon(t, (pwr_r.left + pwr_r.right) * 0.5F,
+                  (pwr_r.top + pwr_r.bottom) * 0.5F, 15.0F,
+                  state_.service_running ? p.positive : p.ink_muted);
+  t.add_hit(pwr_r, [this] {
+    close_device_dropdown();
+    controller_.set_service_running(!state_.service_running);
+    refresh_now();
+  });
+
+  t.draw_text("v" + state_.update.current_version,
+              D2D1::RectF(pwr_r.right + 8.0F, y, x + w - 14.0F, y + h),
+              f_mono_10_.Get(), p.ink_muted, DWRITE_TEXT_ALIGNMENT_TRAILING,
+              DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
+}
+
+void StudioWindowController::draw_device_dropdown_overlay(const RenderTarget& t,
+                                                          float win_w,
+                                                          float win_h) {
+  if (!open_device_menu_.has_value()) {
+    return;
+  }
+  const ThemePalette& p = *t.theme;
+  const DeviceMenuState m = *open_device_menu_;
+  const bool is_online = (m.active_link_id != 0);
+  const bool has_id = !m.device_id.empty();
+
+  const float panel_w = 204.0F;
+  float est_h = 12.0F;
+  if (is_online) {
+    est_h += 54.0F + 9.0F + 30.0F;  // pos pills + div + disconnect
+    if (has_id) est_h += 9.0F;
+  } else {
+    if (m.can_reconnect) est_h += 30.0F + 9.0F;
+    if (has_id) est_h += 54.0F + 9.0F;
+  }
+  if (has_id) {
+    est_h += 30.0F * 3.0F;  // allow + rename + copy
+    if (!is_online) est_h += 9.0F + 30.0F;  // div + remove
+  }
+
+  float px = m.anchor_rect.right - panel_w;
+  if (px < 10.0F) px = 10.0F;
+  if (px + panel_w > win_w - 10.0F) px = win_w - 10.0F - panel_w;
+  float py = m.anchor_rect.bottom + 4.0F;
+  if (py + est_h > win_h - 10.0F) {
+    py = std::max(10.0F, m.anchor_rect.top - est_h - 4.0F);
+  }
+
+  const D2D1_RECT_F panel = D2D1::RectF(px, py, px + panel_w, py + est_h);
+  open_menu_panel_rect_ = panel;
+
+  // Soft drop shadow
+  t.fill_round(D2D1::RectF(panel.left + 1.0F, panel.top + 4.0F,
+                           panel.right + 1.0F, panel.bottom + 5.0F),
+               12.0F, D2D1::ColorF(0.0F, 0.0F, 0.0F, p.dark ? 0.38F : 0.10F));
+  t.fill_round(panel, 12.0F, p.surface);
+  t.stroke_round(panel, 12.0F, p.hairline, 1.0F);
+
+  float cy = py + 6.0F;
+  const float ix = px + 6.0F;
+  const float iw = panel_w - 12.0F;
+
+  auto draw_divider = [&]() {
+    t.line(ix + 6.0F, cy + 4.0F, ix + iw - 6.0F, cy + 4.0F, p.soft_hairline,
+           1.0F);
+    cy += 9.0F;
+  };
+
+  auto draw_pos_pills = [&](const char* title, bool include_auto,
+                            std::optional<DisplayPosition> cur,
+                            std::function<void(std::optional<DisplayPosition>)>
+                                on_pick) {
+    t.draw_text(title, D2D1::RectF(ix + 6.0F, cy, ix + iw, cy + 16.0F),
+                f_ui_10_.Get(), p.ink_muted);
+    cy += 20.0F;
+    const int count = include_auto ? 5 : 4;
+    const float gap = 4.0F;
+    const float pw = (iw - 8.0F - gap * static_cast<float>(count - 1)) /
+                     static_cast<float>(count);
+    float bx = ix + 4.0F;
+    auto pill = [&](const std::string& label, bool active,
+                    std::optional<DisplayPosition> val) {
+      const D2D1_RECT_F pr = D2D1::RectF(bx, cy, bx + pw, cy + 26.0F);
+      const bool hov = t.is_hovered(pr);
+      t.fill_round(pr, 6.0F, active ? p.accent_soft : (hov ? p.hover : p.subtle));
+      if (active) {
+        t.stroke_round(pr, 6.0F, p.accent_border, 1.0F);
+      }
+      t.draw_text(label, pr, active ? f_ui_10_b_.Get() : f_ui_10_.Get(),
+                  active ? p.accent : p.ink_secondary,
+                  DWRITE_TEXT_ALIGNMENT_CENTER,
+                  DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+      t.add_hit(pr, [this, on_pick, val] {
+        on_pick(val);
+        close_device_dropdown();
+      });
+      bx += pw + gap;
+    };
+    if (include_auto) {
+      pill("自动", !cur.has_value(), std::nullopt);
+    }
+    const DisplayPosition poses[] = {DisplayPosition::Right,
+                                     DisplayPosition::Left, DisplayPosition::Top,
+                                     DisplayPosition::Bottom};
+    const char* short_labels[] = {"右", "左", "上", "下"};
+    for (int i = 0; i < 4; ++i) {
+      pill(short_labels[i], cur.has_value() && *cur == poses[i], poses[i]);
+    }
+    cy += 34.0F;
+  };
+
+  auto draw_row = [&](const std::string& label, Tone tone,
+                      std::function<void()> on_click) {
+    const D2D1_RECT_F rr = D2D1::RectF(ix, cy, ix + iw, cy + 28.0F);
+    const bool hov = t.is_hovered(rr);
+    if (hov) {
+      t.fill_round(rr, 7.0F, tone == Tone::Danger ? p.danger_wash : p.subtle);
+    }
+    const D2D1_COLOR_F dot_col = tone_dot(p, tone);
+    t.fill_circle(ix + 12.0F, cy + 14.0F, 3.0F, dot_col);
+    t.draw_text(label,
+                D2D1::RectF(ix + 22.0F, cy, ix + iw - 8.0F, cy + 28.0F),
+                f_ui_11_.Get(), tone == Tone::Danger ? p.danger : p.ink,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    t.add_hit(rr, [this, on_click] {
+      close_device_dropdown();
+      on_click();
+    });
+    cy += 30.0F;
+  };
+
+  if (is_online) {
+    draw_pos_pills("副屏方位", false, m.preferred_position,
+                   [this, lid = m.active_link_id](
+                       std::optional<DisplayPosition> pos) {
+                     if (pos.has_value()) {
+                       controller_.set_link_position(lid, *pos);
+                       refresh_now();
+                     }
+                   });
+    draw_divider();
+    draw_row("断开当前连接", Tone::Neutral, [this, lid = m.active_link_id] {
+      controller_.disconnect_link(lid);
+      refresh_now();
+    });
+    if (has_id) {
+      draw_divider();
+    }
+  } else {
+    if (m.can_reconnect) {
+      draw_row("重新连接", Tone::Accent, [this, id = m.device_id] {
+        controller_.reconnect_device(id);
+        refresh_now();
+      });
+      draw_divider();
+    }
+    if (has_id) {
+      draw_pos_pills("默认扩展方位", true, m.preferred_position,
+                     [this, id = m.device_id](
+                         std::optional<DisplayPosition> pos) {
+                       controller_.set_device_preferred_position(id, pos);
+                       refresh_now();
+                     });
+      draw_divider();
+    }
+  }
+
+  if (has_id) {
+    draw_row(m.allowed ? "禁止连接" : "允许连接",
+             m.allowed ? Tone::Warning : Tone::Positive,
+             [this, id = m.device_id, allow = !m.allowed] {
+               controller_.set_device_allowed(id, allow);
+               refresh_now();
+             });
+    draw_row("重命名设备", Tone::Neutral,
+             [this, id = m.device_id, name = m.display_name] {
+               begin_rename(id, name);
+             });
+    draw_row("复制设备标识", Tone::Neutral, [this, id = m.device_id] {
+      copy_to_clipboard(main_hwnd_, id);
+    });
+    if (!is_online) {
+      draw_divider();
+      draw_row("移除设备", Tone::Danger, [this, id = m.device_id] {
+        if (renaming_device_id_ == id) {
+          cancel_rename();
+        }
+        controller_.remove_device(id);
+        refresh_now();
+      });
+    }
+  }
 }
 
 }  // namespace deskmate::windows::studio_ui

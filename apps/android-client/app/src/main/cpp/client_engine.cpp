@@ -641,7 +641,8 @@ void ClientEngine::worker_main() {
     const std::uint16_t target_h =
         static_cast<std::uint16_t>(has_custom_res ? pref_h : disp_h);
     auto config = deskmate::platform::make_device_session_config(
-        random_nonzero_u32(), target_w, target_h, target_hz, prefer_hevc);
+        random_nonzero_u32(), target_w, target_h, target_hz, prefer_hevc,
+        deskmate::protocol::ClientPlatform::Android);
     if (has_custom_res && (disp_w != pref_w || disp_h != pref_h) &&
         config.capabilities.resolutions.size() <
             deskmate::protocol::kMaxCapabilityItems) {

@@ -128,6 +128,12 @@ SessionLink::negotiated_profile() const {
   return stream->profile;
 }
 
+deskmate::protocol::ClientPlatform SessionLink::peer_platform() const {
+  std::lock_guard lock(session_mutex_);
+  return session_ != nullptr ? session_->peer_platform()
+                             : deskmate::protocol::ClientPlatform::Unknown;
+}
+
 int SessionLink::max_supported_refresh_hz() const {
   std::lock_guard lock(session_mutex_);
   if (session_ == nullptr) {

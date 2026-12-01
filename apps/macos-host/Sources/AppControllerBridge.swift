@@ -65,22 +65,35 @@ extension AppController {
         channel.inputEvents = snap.inputEvents
         channel.txBytes = snap.txBytes
 
+        let parsedPlatform = ClientPlatformKind(rawPlatform: snap.clientPlatform)
+        if parsedPlatform != .unknown {
+            channel.clientPlatform = parsedPlatform
+        }
+
         if !snap.deviceId.isEmpty {
             let now = ProcessInfo.processInfo.systemUptime
             let isNewDevice = (channel.deviceID != snap.deviceId)
             channel.deviceID = snap.deviceId
             channel.deviceManufacturer = snap.deviceManufacturer
             channel.deviceSerial = snap.deviceSerial
+            if channel.clientPlatform == .unknown {
+                let savedPlatform = pairedStore.platform(for: snap.deviceId)
+                if savedPlatform != .unknown {
+                    channel.clientPlatform = savedPlatform
+                }
+            }
 
             let activeResolution = snap.negotiated != "none" ? snap.negotiated.uppercased() : nil
+            let shouldRecordPlatform = (parsedPlatform != .unknown && pairedStore.platform(for: snap.deviceId) != parsedPlatform)
             if snap.state != "idle" && snap.state != "stopped" {
-                if isNewDevice || (now - channel.lastDeviceTouchTime) >= 15.0 || activeResolution != nil {
+                if isNewDevice || shouldRecordPlatform || (now - channel.lastDeviceTouchTime) >= 15.0 || activeResolution != nil {
                     pairedStore.recordSeenDevice(
                         id: snap.deviceId,
                         name: snap.deviceName,
                         manufacturer: snap.deviceManufacturer,
                         serial: snap.deviceSerial,
                         resolution: activeResolution,
+                        platform: parsedPlatform != .unknown ? parsedPlatform : nil,
                         markConnected: isNewDevice || (now - channel.lastDeviceTouchTime) >= 30.0
                     )
                     channel.lastDeviceTouchTime = now
@@ -166,10 +179,26 @@ extension AppController {
         let activeSessions: [ActiveDisplaySessionState] = sortedChannels.map { channel in
             let summary = channelStatusSummary(for: channel)
             let streamText = channel.negotiated != "none" ? channel.negotiated.uppercased() : ""
+            let resolvedPlatform: ClientPlatformKind = {
+                if channel.clientPlatform != .unknown {
+                    return channel.clientPlatform
+                }
+                if !channel.deviceID.isEmpty {
+                    let stored = pairedStore.platform(for: channel.deviceID)
+                    if stored != .unknown {
+                        return stored
+                    }
+                }
+                return ClientPlatformKind.fallback(
+                    manufacturer: channel.deviceManufacturer,
+                    deviceName: channel.deviceName
+                )
+            }()
             return ActiveDisplaySessionState(
                 linkID: channel.linkID,
                 deviceID: channel.deviceID,
                 deviceName: channel.deviceName.isEmpty ? "DeskMate 设备 #\(channel.linkID)" : channel.deviceName,
+                platform: resolvedPlatform,
                 state: channel.bridgeState,
                 badge: summary.badge,
                 linked: summary.linked,

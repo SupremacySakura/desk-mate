@@ -3999,6 +3999,33 @@ void test_host_request_disconnect_notifies_device_and_does_not_auto_restart() {
   CHECK_EQ(pair.device.failure_detail(), std::string_view("peer_disconnected"));
 }
 
+void test_client_hello_reports_client_platform_and_defaults_to_unknown() {
+  using deskmate::protocol::ClientPlatform;
+  {
+    DeviceSessionConfig dev_cfg = default_device_config();
+    dev_cfg.client_platform = ClientPlatform::HarmonyOS;
+    SessionPair pair(default_host_config(), dev_cfg);
+    drive_to_committed(pair);
+    CHECK_EQ(static_cast<int>(pair.host.peer_platform()),
+             static_cast<int>(ClientPlatform::HarmonyOS));
+  }
+  {
+    DeviceSessionConfig dev_cfg = default_device_config();
+    dev_cfg.client_platform = ClientPlatform::Android;
+    SessionPair pair(default_host_config(), dev_cfg);
+    drive_to_committed(pair);
+    CHECK_EQ(static_cast<int>(pair.host.peer_platform()),
+             static_cast<int>(ClientPlatform::Android));
+  }
+  {
+    DeviceSessionConfig dev_cfg = default_device_config();
+    SessionPair pair(default_host_config(), dev_cfg);
+    drive_to_committed(pair);
+    CHECK_EQ(static_cast<int>(pair.host.peer_platform()),
+             static_cast<int>(ClientPlatform::Unknown));
+  }
+}
+
 struct TestCase {
   const char* name;
   void (*run)();
@@ -4180,6 +4207,8 @@ int main() {
        test_device_request_reconnect_drops_stale_queued_input},
       {"host request disconnect notifies device and does not auto restart",
        test_host_request_disconnect_notifies_device_and_does_not_auto_restart},
+      {"client hello reports client platform and defaults to unknown",
+       test_client_hello_reports_client_platform_and_defaults_to_unknown},
   };
   for (const auto& test : tests) {
     const int before = failures;

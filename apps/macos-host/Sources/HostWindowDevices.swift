@@ -2,253 +2,644 @@ import AppKit
 import SwiftUI
 
 extension HostWindow {
-    // MARK: - Paired Devices Page
+    // MARK: - Sidebar Device Rows (Oink-style)
 
-    var devicesContent: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack(alignment: .center, spacing: 12) {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("已配对客户端设备")
-                        .font(.system(size: 17, weight: .semibold))
-                        .foregroundStyle(StudioPalette.ink)
+    var localHostDeviceRow: some View {
+        let hostMuted = state.audioMuteHost && state.audioActive
+        let isSelected = (model.topologyInteraction.selectedDevice == .localHost)
+        return HStack(alignment: .center, spacing: 10) {
+            PlatformGlyph(platform: .macos, active: true, dimmed: false, size: 22)
 
-                    Text("管理允许通过 USB 连接此 Mac 的平板或手机；关闭授权将禁止自动接管并立即断开会话。")
-                        .font(.system(size: 12))
-                        .foregroundStyle(StudioPalette.inkSecondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
+            VStack(alignment: .leading, spacing: 4) {
+                Text(state.hostName)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(StudioPalette.ink)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
 
-                Spacer(minLength: 12)
-
-                StudioStatusBadge(
-                    text: "\(state.pairedDevices.count) 台设备",
-                    tone: state.pairedDevices.isEmpty ? .neutral : .positive
-                )
-
-                Button {
-                    refreshDevices()
-                } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: "arrow.clockwise")
-                            .font(.system(size: 10.5, weight: .medium))
-                        Text("刷新")
+                HStack(spacing: 10) {
+                    Button {
+                        setVideo(!state.videoEnabled)
+                    } label: {
+                        Image(systemName: state.videoEnabled ? "display" : "display.trianglebadge.exclamationmark")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(state.videoEnabled ? StudioPalette.positive : StudioPalette.inkMuted)
+                            .contentShape(Rectangle())
                     }
+                    .buttonStyle(.plain)
+                    .help(state.videoEnabled ? "画面推流已开启（点击暂停）" : "画面推流已关闭（点击开启）")
+
+                    Button {
+                        setInput(!state.inputEnabled)
+                    } label: {
+                        Image(systemName: "hand.tap")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(state.inputEnabled ? StudioPalette.positive : StudioPalette.inkMuted)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help(state.inputEnabled ? "平板触控回传已开启（点击关闭）" : "平板触控回传已关闭（点击开启）")
+
+                    Button {
+                        setAudioMuteHost(!state.audioMuteHost)
+                    } label: {
+                        Image(systemName: state.audioMuteHost ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(
+                                hostMuted
+                                ? StudioPalette.inkMuted
+                                : (state.audioMuteHost ? StudioPalette.warning : StudioPalette.positive)
+                            )
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help(state.audioMuteHost ? "路由时本机静音已开启（点击取消静音）" : "本机扬声器正常输出（点击开启路由时本机静音）")
                 }
-                .buttonStyle(StudioSecondaryButtonStyle())
             }
 
-            if state.pairedDevices.isEmpty {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("暂无已配对的客户端设备")
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(StudioPalette.ink)
-                    Text("使用 USB 数据线连接平板并打开 DeskMate 后，设备会自动记录在这里；也可点击右上角「刷新」手动扫描已接入设备。")
-                        .font(.system(size: 12))
-                        .foregroundStyle(StudioPalette.inkMuted)
-                        .lineSpacing(2.5)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(18)
-                .background(StudioPalette.cardSurface)
-                .clipShape(RoundedRectangle(cornerRadius: StudioPalette.cardRadius, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: StudioPalette.cardRadius, style: .continuous)
-                        .stroke(StudioPalette.hairline, lineWidth: 1.0)
-                )
-            } else {
-                VStack(spacing: 10) {
-                    ForEach(state.pairedDevices) { device in
-                        pairedDeviceCard(device)
-                    }
-                }
+            Spacer(minLength: 4)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(isSelected ? StudioPalette.subtleSurface : Color.clear)
+        )
+        .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .onTapGesture {
+            model.topologyInteraction.selectedDevice = .localHost
+            if let hostDisplay = state.topologyDisplays.first(where: { !$0.isDeskMateVirtual && $0.isPrimary })
+                ?? state.topologyDisplays.first(where: { !$0.isDeskMateVirtual }) {
+                model.topologyInteraction.selectedDisplayID = hostDisplay.id
             }
         }
     }
 
-    private func pairedDeviceCard(_ device: PairedDevice) -> some View {
-        let isConnected = state.connectedDeviceIDs.contains(device.id) || (state.connectedDeviceID == device.id)
-        let isManuallyDisconnected = !isConnected && state.manuallyDisconnectedDeviceIDs.contains(device.id)
-        let isPassivelyDisconnected = !isConnected && state.passivelyDisconnectedDeviceIDs.contains(device.id)
-        let isOnline = state.onlineDeviceIDs.contains(device.id) || isConnected || isManuallyDisconnected || isPassivelyDisconnected
-        let canReconnectThis = state.serviceRunning && device.allowed && !isConnected && isOnline
-        let isRenaming = (model.renamingDeviceID == device.id)
+    func onlineDeviceRow(_ session: ActiveDisplaySessionState) -> some View {
+        let isSelected = (model.topologyInteraction.selectedDevice == .session(session.linkID))
+        let audioEnabled = !session.deviceID.isEmpty && state.audioTargetDeviceIDs.contains(session.deviceID)
+        let paired = state.pairedDevices.first { $0.id == session.deviceID }
+        let isRenaming = !session.deviceID.isEmpty && (model.renamingDeviceID == session.deviceID)
 
         return VStack(spacing: 0) {
-            HStack(spacing: 12) {
-                StudioDeviceGlyph(active: isConnected, allowed: device.allowed, size: 36)
+            HStack(alignment: .center, spacing: 10) {
+                PlatformGlyph(
+                    platform: session.platform,
+                    active: session.streaming || isSelected,
+                    dimmed: false,
+                    size: 22
+                )
 
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(device.displayName)
-                        .font(.system(size: 13.5, weight: .medium))
+                    Text(session.deviceName)
+                        .font(.system(size: 13, weight: .medium))
                         .foregroundStyle(StudioPalette.ink)
                         .lineLimit(1)
+                        .truncationMode(.tail)
 
                     HStack(spacing: 8) {
-                        if isConnected {
-                            StudioStatusBadge(text: "当前连接", tone: .accent)
-                        } else if !device.allowed {
-                            StudioStatusBadge(text: "已禁止连接", tone: .warning)
-                        } else if isManuallyDisconnected {
-                            StudioStatusBadge(text: "已手动断开", tone: .neutral)
-                        } else if isPassivelyDisconnected {
-                            StudioStatusBadge(text: "连接已断开", tone: .warning)
-                        } else if isOnline {
-                            StudioStatusBadge(text: "USB 已接入", tone: .positive)
-                        } else {
-                            StudioStatusBadge(text: "未接入", tone: .neutral)
-                        }
-
-                        if let prefPos = device.preferredPosition {
-                            Text("默认\(prefPos.shortLabel)")
-                                .font(.system(size: 10.5, weight: .medium))
-                                .foregroundStyle(StudioPalette.inkSecondary)
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 2)
-                                .background(Capsule().fill(StudioPalette.subtleSurface))
-                        }
-
-                        Text("最近连接 \(PairedDeviceStore.relativeTimeText(from: device.lastConnectedAt))")
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(StudioPalette.inkMuted)
-                            .lineLimit(1)
-                            .fixedSize(horizontal: true, vertical: false)
-                    }
-
-                    if let resolution = device.lastResolution, !resolution.isEmpty {
-                        Text(resolution)
-                            .font(.system(size: 11, design: .monospaced))
-                            .monospacedDigit()
-                            .foregroundStyle(StudioPalette.inkMuted)
-                            .lineLimit(1)
-                    }
-                }
-
-                Spacer(minLength: 8)
-
-                HStack(spacing: 10) {
-                    if canReconnectThis {
-                        Button("重新连接") {
-                            reconnectDevice(device.id)
-                        }
-                        .buttonStyle(StudioPrimaryButtonStyle())
-                        .fixedSize()
-                    }
-
-                    StudioHairlineToggle(isOn: device.allowed) {
-                        setDeviceAllowed(device.id, !device.allowed)
-                    }
-
-                    Menu {
-                        Menu("默认扩展方位") {
-                            Button {
-                                setDevicePreferredPosition(device.id, nil)
-                            } label: {
-                                if device.preferredPosition == nil {
-                                    Label("自动分配空闲侧", systemImage: "checkmark")
-                                } else {
-                                    Text("自动分配空闲侧")
-                                }
+                        Button {
+                            if !session.deviceID.isEmpty {
+                                setAudioDeviceEnabled(session.deviceID, !audioEnabled)
                             }
-                            Divider()
-                            ForEach(DisplayPosition.allCases, id: \.self) { pos in
-                                Button {
-                                    setDevicePreferredPosition(device.id, pos)
-                                } label: {
-                                    if device.preferredPosition == pos {
-                                        Label(pos.label, systemImage: "checkmark")
-                                    } else {
-                                        Text(pos.label)
-                                    }
-                                }
-                            }
-                        }
-                        if isConnected, let session = state.activeSessions.first(where: { $0.deviceID == device.id }) {
-                            Button("断开当前连接") {
-                                disconnectLink(session.linkID)
-                            }
-                        } else if canReconnectThis {
-                            Button("重新连接") {
-                                reconnectDevice(device.id)
-                            }
-                        }
-                        Divider()
-                        Button("重命名设备") {
-                            model.renamingDeviceID = device.id
-                            model.renameDraft = device.displayName
-                        }
-                        Button("复制设备标识") {
-                            copyDeviceID(device.id)
-                        }
-                        Divider()
-                        Button(role: .destructive) {
-                            if model.renamingDeviceID == device.id {
-                                model.renamingDeviceID = nil
-                            }
-                            removeDevice(device.id)
                         } label: {
-                            Text("移除设备")
+                            Image(systemName: audioEnabled ? "speaker.wave.2.fill" : "speaker.slash")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(audioEnabled ? StudioPalette.accent : StudioPalette.inkMuted)
+                                .contentShape(Rectangle())
                         }
-                    } label: {
-                        Image(systemName: "ellipsis")
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(StudioPalette.inkSecondary)
-                            .frame(width: 28, height: 28)
-                            .background(
-                                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                    .fill(StudioPalette.subtleSurface)
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                    .stroke(StudioPalette.hairline, lineWidth: 1.0)
-                            )
+                        .buttonStyle(.plain)
+                        .help(audioEnabled ? "正在向此设备输出音频（点击关闭）" : "点击向此设备输出电脑音频")
+
+                        if session.streaming && session.liveFps > 0 {
+                            HStack(spacing: 3) {
+                                Circle()
+                                    .fill(StudioPalette.positive)
+                                    .frame(width: 5.5, height: 5.5)
+                                Text("\(session.liveFps)")
+                                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                                    .monospacedDigit()
+                                    .foregroundStyle(StudioPalette.inkSecondary)
+                                Text("fps")
+                                    .font(.system(size: 9.5))
+                                    .foregroundStyle(StudioPalette.inkMuted)
+                            }
+                        }
+
+                        Text(session.streaming ? session.position.shortLabel : session.badge)
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(session.streaming ? StudioPalette.inkMuted : StudioPalette.warning)
+                            .lineLimit(1)
                     }
-                    .menuStyle(.borderlessButton)
-                    .fixedSize()
                 }
+
+                Spacer(minLength: 4)
+
+                deviceContextMenu(
+                    deviceID: session.deviceID,
+                    displayName: session.deviceName,
+                    allowed: paired?.allowed ?? true,
+                    preferredPosition: paired?.preferredPosition ?? session.position,
+                    activeLinkID: session.linkID,
+                    canReconnect: false
+                )
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+            .background(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(isSelected ? StudioPalette.subtleSurface : Color.clear)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .onTapGesture {
+                model.topologyInteraction.selectedDevice = .session(session.linkID)
+                if let match = state.topologyDisplays.first(where: { $0.linkID == session.linkID }) {
+                    model.topologyInteraction.selectedDisplayID = match.id
+                }
+                selectLink(session.linkID)
+            }
 
             if isRenaming {
-                Rectangle().fill(StudioPalette.softHairline).frame(height: 1.0)
-
-                HStack(spacing: 8) {
-                    TextField("输入自定义设备名称（留空恢复默认）", text: $model.renameDraft)
-                        .textFieldStyle(.plain)
-                        .font(.system(size: 12))
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6.5)
-                        .background(
-                            RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                .fill(StudioPalette.cardSurface)
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                .stroke(StudioPalette.hairline, lineWidth: 1.0)
-                        )
-
-                    Button("保存") {
-                        renameDevice(device.id, model.renameDraft)
-                        model.renamingDeviceID = nil
-                    }
-                    .buttonStyle(StudioPrimaryButtonStyle())
-
-                    Button("取消") {
-                        model.renamingDeviceID = nil
-                    }
-                    .buttonStyle(StudioSecondaryButtonStyle())
-                }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 10)
-                .background(StudioPalette.subtleSurface)
+                inlineRenameRow(deviceID: session.deviceID)
             }
         }
-        .background(StudioPalette.cardSurface)
-        .clipShape(RoundedRectangle(cornerRadius: StudioPalette.cardRadius, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: StudioPalette.cardRadius, style: .continuous)
-                .stroke(isConnected ? StudioPalette.accentBorder : StudioPalette.hairline, lineWidth: isConnected ? 1.4 : 1.0)
+    }
+
+    func offlineDeviceRow(_ device: PairedDevice) -> some View {
+        let isManuallyDisconnected = state.manuallyDisconnectedDeviceIDs.contains(device.id)
+        let isPassivelyDisconnected = state.passivelyDisconnectedDeviceIDs.contains(device.id)
+        let isOnline = state.onlineDeviceIDs.contains(device.id) || isManuallyDisconnected || isPassivelyDisconnected
+        let canReconnectThis = state.serviceRunning && device.allowed && isOnline
+        let isRenaming = (model.renamingDeviceID == device.id)
+
+        let subtitle: String = {
+            if !device.allowed {
+                return "已禁止连接"
+            }
+            if isManuallyDisconnected {
+                return "已手动断开"
+            }
+            if isPassivelyDisconnected {
+                return "连接已断开"
+            }
+            if isOnline {
+                return "USB 已接入"
+            }
+            return "上次在线 \(PairedDeviceStore.relativeTimeText(from: device.lastConnectedAt))"
+        }()
+
+        return VStack(spacing: 0) {
+            HStack(alignment: .center, spacing: 10) {
+                PlatformGlyph(
+                    platform: device.resolvedPlatform,
+                    active: false,
+                    dimmed: true,
+                    size: 22
+                )
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(device.displayName)
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(StudioPalette.inkSecondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+
+                    Text(subtitle)
+                        .font(.system(size: 11))
+                        .foregroundStyle(!device.allowed ? StudioPalette.warning : StudioPalette.inkMuted)
+                        .lineLimit(1)
+                }
+
+                Spacer(minLength: 4)
+
+                if canReconnectThis {
+                    Button {
+                        reconnectDevice(device.id)
+                    } label: {
+                        Image(systemName: "arrow.triangle.2.circlepath")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(StudioPalette.accent)
+                            .frame(width: 24, height: 24)
+                            .background(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .fill(StudioPalette.accentSoft)
+                            )
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("重新连接此设备")
+                } else {
+                    Image(systemName: device.allowed ? "wifi.slash" : "nosign")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(StudioPalette.inkMuted.opacity(0.7))
+                        .frame(width: 20, height: 20)
+                }
+
+                deviceContextMenu(
+                    deviceID: device.id,
+                    displayName: device.displayName,
+                    allowed: device.allowed,
+                    preferredPosition: device.preferredPosition,
+                    activeLinkID: nil,
+                    canReconnect: canReconnectThis
+                )
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+
+            if isRenaming {
+                inlineRenameRow(deviceID: device.id)
+            }
+        }
+    }
+
+    private func deviceContextMenu(
+        deviceID: String,
+        displayName: String,
+        allowed: Bool,
+        preferredPosition: DisplayPosition?,
+        activeLinkID: UInt64?,
+        canReconnect: Bool
+    ) -> some View {
+        let menuKey = activeLinkID.map { "link:\($0)" } ?? "dev:\(deviceID)"
+        return DeviceActionDropdownButton(
+            model: model,
+            menuKey: menuKey,
+            deviceID: deviceID,
+            allowed: allowed,
+            preferredPosition: preferredPosition,
+            activeLinkID: activeLinkID,
+            canReconnect: canReconnect,
+            onSetLinkPosition: { linkID, pos in setLinkPosition(linkID, pos) },
+            onDisconnectLink: { linkID in disconnectLink(linkID) },
+            onReconnectDevice: { id in reconnectDevice(id) },
+            onSetPreferredPosition: { id, pos in setDevicePreferredPosition(id, pos) },
+            onToggleAllowed: { id, allow in setDeviceAllowed(id, allow) },
+            onStartRename: { id in
+                model.renamingDeviceID = id
+                model.renameDraft = displayName
+            },
+            onCopyDeviceID: { id in copyDeviceID(id) },
+            onRemoveDevice: { id in
+                if model.renamingDeviceID == id {
+                    model.renamingDeviceID = nil
+                }
+                removeDevice(id)
+            }
         )
+    }
+
+    private func inlineRenameRow(deviceID: String) -> some View {
+        HStack(spacing: 6) {
+            TextField("自定义名称", text: $model.renameDraft)
+                .textFieldStyle(.plain)
+                .font(.system(size: 11.5))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(StudioPalette.canvas)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .stroke(StudioPalette.hairline, lineWidth: 1.0)
+                )
+
+            Button("保存") {
+                renameDevice(deviceID, model.renameDraft)
+                model.renamingDeviceID = nil
+            }
+            .buttonStyle(StudioPrimaryButtonStyle())
+
+            Button("取消") {
+                model.renamingDeviceID = nil
+            }
+            .buttonStyle(StudioSecondaryButtonStyle())
+        }
+        .padding(.horizontal, 10)
+        .padding(.bottom, 8)
+    }
+}
+
+/// Custom ellipsis button + Studio-styled dropdown popover (no native macOS disclosure chevron or system Menu).
+private struct DeviceActionDropdownButton: View {
+    @ObservedObject var model: HostWindowModel
+    let menuKey: String
+    let deviceID: String
+    let allowed: Bool
+    let preferredPosition: DisplayPosition?
+    let activeLinkID: UInt64?
+    let canReconnect: Bool
+    let onSetLinkPosition: (UInt64, DisplayPosition) -> Void
+    let onDisconnectLink: (UInt64) -> Void
+    let onReconnectDevice: (String) -> Void
+    let onSetPreferredPosition: (String, DisplayPosition?) -> Void
+    let onToggleAllowed: (String, Bool) -> Void
+    let onStartRename: (String) -> Void
+    let onCopyDeviceID: (String) -> Void
+    let onRemoveDevice: (String) -> Void
+
+    private var isOpen: Bool {
+        model.openDeviceMenuKey == menuKey
+    }
+
+    private var isOpenBinding: Binding<Bool> {
+        Binding(
+            get: { model.openDeviceMenuKey == menuKey },
+            set: { open in
+                if open {
+                    model.openDeviceMenuKey = menuKey
+                } else if model.openDeviceMenuKey == menuKey {
+                    model.openDeviceMenuKey = nil
+                    model.hoveredDropdownRowID = nil
+                }
+            }
+        )
+    }
+
+    private var isHoveringTrigger: Bool {
+        model.hoveredDeviceMenuKey == menuKey
+    }
+
+    private func closeMenu() {
+        if model.openDeviceMenuKey == menuKey {
+            model.openDeviceMenuKey = nil
+        }
+        model.hoveredDropdownRowID = nil
+    }
+
+    var body: some View {
+        Button {
+            if isOpen {
+                closeMenu()
+            } else {
+                model.hoveredDropdownRowID = nil
+                model.openDeviceMenuKey = menuKey
+            }
+        } label: {
+            Image(systemName: "ellipsis")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle((isHoveringTrigger || isOpen) ? StudioPalette.ink : StudioPalette.inkMuted)
+                .frame(width: 24, height: 24)
+                .background(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill((isHoveringTrigger || isOpen) ? StudioPalette.hoverSurface : Color.clear)
+                )
+                .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering in
+            if hovering {
+                model.hoveredDeviceMenuKey = menuKey
+            } else if model.hoveredDeviceMenuKey == menuKey {
+                model.hoveredDeviceMenuKey = nil
+            }
+        }
+        .popover(isPresented: isOpenBinding, arrowEdge: .bottom) {
+            dropdownContent
+        }
+    }
+
+    private var dropdownContent: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            if let linkID = activeLinkID {
+                positionSection(
+                    title: "副屏方位",
+                    includeAuto: false,
+                    current: preferredPosition,
+                    onSelect: { pos in
+                        if let pos {
+                            onSetLinkPosition(linkID, pos)
+                        }
+                        closeMenu()
+                    }
+                )
+
+                menuDivider
+
+                DeviceDropdownRow(
+                    model: model,
+                    rowID: "\(menuKey):disconnect",
+                    title: "断开当前连接",
+                    icon: "bolt.slash",
+                    tone: .neutral
+                ) {
+                    closeMenu()
+                    onDisconnectLink(linkID)
+                }
+
+                if !deviceID.isEmpty {
+                    menuDivider
+                }
+            } else {
+                if canReconnect {
+                    DeviceDropdownRow(
+                        model: model,
+                        rowID: "\(menuKey):reconnect",
+                        title: "重新连接",
+                        icon: "arrow.triangle.2.circlepath",
+                        tone: .accent
+                    ) {
+                        closeMenu()
+                        onReconnectDevice(deviceID)
+                    }
+                    menuDivider
+                }
+
+                if !deviceID.isEmpty {
+                    positionSection(
+                        title: "默认扩展方位",
+                        includeAuto: true,
+                        current: preferredPosition,
+                        onSelect: { pos in
+                            onSetPreferredPosition(deviceID, pos)
+                            closeMenu()
+                        }
+                    )
+                    menuDivider
+                }
+            }
+
+            if !deviceID.isEmpty {
+                DeviceDropdownRow(
+                    model: model,
+                    rowID: "\(menuKey):allowed",
+                    title: allowed ? "禁止连接" : "允许连接",
+                    icon: allowed ? "nosign" : "checkmark.circle",
+                    tone: allowed ? .warning : .positive
+                ) {
+                    closeMenu()
+                    onToggleAllowed(deviceID, !allowed)
+                }
+
+                DeviceDropdownRow(
+                    model: model,
+                    rowID: "\(menuKey):rename",
+                    title: "重命名设备",
+                    icon: "pencil",
+                    tone: .neutral
+                ) {
+                    closeMenu()
+                    onStartRename(deviceID)
+                }
+
+                DeviceDropdownRow(
+                    model: model,
+                    rowID: "\(menuKey):copy",
+                    title: "复制设备标识",
+                    icon: "doc.on.doc",
+                    tone: .neutral
+                ) {
+                    closeMenu()
+                    onCopyDeviceID(deviceID)
+                }
+
+                if activeLinkID == nil {
+                    menuDivider
+
+                    DeviceDropdownRow(
+                        model: model,
+                        rowID: "\(menuKey):remove",
+                        title: "移除设备",
+                        icon: "trash",
+                        tone: .danger
+                    ) {
+                        closeMenu()
+                        onRemoveDevice(deviceID)
+                    }
+                }
+            }
+        }
+        .padding(6)
+        .frame(width: 196)
+        .background(StudioPalette.cardSurface)
+    }
+
+    private var menuDivider: some View {
+        Rectangle()
+            .fill(StudioPalette.softHairline)
+            .frame(height: 1.0)
+            .padding(.vertical, 3)
+            .padding(.horizontal, 6)
+    }
+
+    private func positionSection(
+        title: String,
+        includeAuto: Bool,
+        current: DisplayPosition?,
+        onSelect: @escaping (DisplayPosition?) -> Void
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title)
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundStyle(StudioPalette.inkMuted)
+                .padding(.horizontal, 6)
+
+            HStack(spacing: 4) {
+                if includeAuto {
+                    positionPill(label: "自动", active: current == nil) {
+                        onSelect(nil)
+                    }
+                }
+                ForEach(DisplayPosition.allCases, id: \.self) { pos in
+                    positionPill(label: pos.shortLabel, active: current == pos) {
+                        onSelect(pos)
+                    }
+                }
+            }
+            .padding(.horizontal, 4)
+        }
+        .padding(.vertical, 4)
+    }
+
+    private func positionPill(label: String, active: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(label)
+                .font(.system(size: 11, weight: active ? .semibold : .medium))
+                .foregroundStyle(active ? StudioPalette.accent : StudioPalette.inkSecondary)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 4.5)
+                .background(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(active ? StudioPalette.accentSoft : StudioPalette.subtleSurface)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .stroke(active ? StudioPalette.accentBorder : Color.clear, lineWidth: 1.0)
+                )
+                .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+private struct DeviceDropdownRow: View {
+    enum RowTone {
+        case neutral
+        case accent
+        case positive
+        case warning
+        case danger
+    }
+
+    @ObservedObject var model: HostWindowModel
+    let rowID: String
+    let title: String
+    let icon: String
+    let tone: RowTone
+    let action: () -> Void
+
+    private var hovered: Bool {
+        model.hoveredDropdownRowID == rowID
+    }
+
+    private var iconColor: Color {
+        switch tone {
+        case .neutral: return StudioPalette.inkSecondary
+        case .accent: return StudioPalette.accent
+        case .positive: return StudioPalette.positive
+        case .warning: return StudioPalette.warning
+        case .danger: return StudioPalette.danger
+        }
+    }
+
+    private var textColor: Color {
+        tone == .danger ? StudioPalette.danger : StudioPalette.ink
+    }
+
+    private var hoverBackground: Color {
+        tone == .danger ? StudioPalette.dangerWash : StudioPalette.subtleSurface
+    }
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                Image(systemName: icon)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(iconColor)
+                    .frame(width: 16, alignment: .center)
+
+                Text(title)
+                    .font(.system(size: 12, weight: .regular))
+                    .foregroundStyle(textColor)
+
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6.5)
+            .background(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(hovered ? hoverBackground : Color.clear)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering in
+            if hovering {
+                model.hoveredDropdownRowID = rowID
+            } else if model.hoveredDropdownRowID == rowID {
+                model.hoveredDropdownRowID = nil
+            }
+        }
     }
 }

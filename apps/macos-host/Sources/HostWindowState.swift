@@ -10,6 +10,7 @@ struct ActiveDisplaySessionState: Identifiable, Equatable {
     let linkID: UInt64
     let deviceID: String
     let deviceName: String
+    let platform: ClientPlatformKind
     let state: String
     let badge: String
     let linked: Bool
@@ -26,6 +27,7 @@ struct ActiveDisplaySessionState: Identifiable, Equatable {
 }
 
 struct HostWindowState: Equatable {
+    var hostName: String = Host.current().localizedName ?? "Mac"
     var title = "等待设备连接"
     var guidance = "打开设备上的 DeskMate，再接上 USB 数据线。"
     var badge = "未连接"
@@ -87,11 +89,15 @@ struct HostWindowState: Equatable {
 
 final class HostWindowModel: ObservableObject {
     @Published var state = HostWindowState()
-    @Published var page: HostWindow.Page = .display
+    @Published var rootMode: HostWindow.RootMode = .home
+    @Published var settingsSection: HostWindow.SettingsSection = .general
     @Published var showDiagnostics = false
     @Published var copiedDiagnostics = false
     @Published var renamingDeviceID: String? = nil
     @Published var renameDraft: String = ""
     @Published var mirrorDraft: String = ""
+    @Published var openDeviceMenuKey: String? = nil
+    @Published var hoveredDeviceMenuKey: String? = nil
+    @Published var hoveredDropdownRowID: String? = nil
     let topologyInteraction = TopologyInteractionModel()
 }

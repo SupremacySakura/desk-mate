@@ -342,6 +342,181 @@ struct StudioFlatActionStyle: ButtonStyle {
     }
 }
 
+/// Platform OS icon for the Oink-style sidebar device list.
+struct PlatformGlyph: View {
+    let platform: ClientPlatformKind
+    let active: Bool
+    let dimmed: Bool
+    var size: CGFloat = 22
+
+    private var tintColor: Color {
+        if dimmed {
+            return StudioPalette.inkMuted.opacity(0.65)
+        }
+        switch platform {
+        case .macos:
+            return StudioPalette.ink
+        case .windows:
+            return active ? StudioPalette.accent : StudioPalette.ink
+        case .harmonyos:
+            return Color(red: 0.812, green: 0.039, blue: 0.173)
+        case .android:
+            return active ? StudioPalette.positive : StudioPalette.ink
+        case .unknown:
+            return active ? StudioPalette.accent : StudioPalette.inkSecondary
+        }
+    }
+
+    var body: some View {
+        Group {
+            switch platform {
+            case .macos:
+                Image(systemName: "apple.logo")
+                    .font(.system(size: size * 0.88, weight: .regular))
+                    .foregroundStyle(tintColor)
+            case .windows:
+                Canvas { context, canvasSize in
+                    let pad = canvasSize.width * 0.14
+                    let gap = canvasSize.width * 0.08
+                    let pane = (canvasSize.width - pad * 2 - gap) * 0.5
+                    let rects = [
+                        CGRect(x: pad, y: pad, width: pane, height: pane),
+                        CGRect(x: pad + pane + gap, y: pad, width: pane, height: pane),
+                        CGRect(x: pad, y: pad + pane + gap, width: pane, height: pane),
+                        CGRect(x: pad + pane + gap, y: pad + pane + gap, width: pane, height: pane),
+                    ]
+                    for r in rects {
+                        context.fill(Path(roundedRect: r, cornerRadius: 1.2), with: .color(tintColor))
+                    }
+                }
+            case .harmonyos:
+                // 8-petal symmetric Huawei / HarmonyOS flower emblem
+                Canvas { context, canvasSize in
+                    let w = canvasSize.width
+                    let h = canvasSize.height
+                    func pt(_ nx: CGFloat, _ ny: CGFloat, mirror: Bool) -> CGPoint {
+                        CGPoint(x: (mirror ? (1.0 - nx) : nx) * w, y: ny * h)
+                    }
+                    for mirror in [false, true] {
+                        // 1. Top inner petal
+                        var p1 = Path()
+                        p1.move(to: pt(0.528, 0.680, mirror: mirror))
+                        p1.addCurve(
+                            to: pt(0.572, 0.125, mirror: mirror),
+                            control1: pt(0.506, 0.470, mirror: mirror),
+                            control2: pt(0.514, 0.250, mirror: mirror)
+                        )
+                        p1.addCurve(
+                            to: pt(0.715, 0.340, mirror: mirror),
+                            control1: pt(0.710, 0.135, mirror: mirror),
+                            control2: pt(0.748, 0.220, mirror: mirror)
+                        )
+                        p1.addQuadCurve(
+                            to: pt(0.538, 0.680, mirror: mirror),
+                            control: pt(0.640, 0.520, mirror: mirror)
+                        )
+                        p1.closeSubpath()
+                        context.fill(p1, with: .color(tintColor))
+
+                        // 2. Upper-middle petal
+                        var p2 = Path()
+                        p2.move(to: pt(0.572, 0.702, mirror: mirror))
+                        p2.addQuadCurve(
+                            to: pt(0.845, 0.258, mirror: mirror),
+                            control: pt(0.700, 0.455, mirror: mirror)
+                        )
+                        p2.addCurve(
+                            to: pt(0.892, 0.495, mirror: mirror),
+                            control1: pt(0.938, 0.345, mirror: mirror),
+                            control2: pt(0.948, 0.430, mirror: mirror)
+                        )
+                        p2.addQuadCurve(
+                            to: pt(0.585, 0.714, mirror: mirror),
+                            control: pt(0.760, 0.615, mirror: mirror)
+                        )
+                        p2.closeSubpath()
+                        context.fill(p2, with: .color(tintColor))
+
+                        // 3. Lower-middle petal
+                        var p3 = Path()
+                        p3.move(to: pt(0.594, 0.742, mirror: mirror))
+                        p3.addQuadCurve(
+                            to: pt(0.986, 0.514, mirror: mirror),
+                            control: pt(0.805, 0.610, mirror: mirror)
+                        )
+                        p3.addCurve(
+                            to: pt(0.842, 0.746, mirror: mirror),
+                            control1: pt(0.998, 0.635, mirror: mirror),
+                            control2: pt(0.932, 0.720, mirror: mirror)
+                        )
+                        p3.addLine(to: pt(0.594, 0.748, mirror: mirror))
+                        p3.closeSubpath()
+                        context.fill(p3, with: .color(tintColor))
+
+                        // 4. Bottom base petal
+                        var p4 = Path()
+                        p4.move(to: pt(0.594, 0.774, mirror: mirror))
+                        p4.addLine(to: pt(0.904, 0.780, mirror: mirror))
+                        p4.addCurve(
+                            to: pt(0.594, 0.782, mirror: mirror),
+                            control1: pt(0.822, 0.895, mirror: mirror),
+                            control2: pt(0.742, 0.902, mirror: mirror)
+                        )
+                        p4.closeSubpath()
+                        context.fill(p4, with: .color(tintColor))
+                    }
+                }
+            case .android:
+                // Android robot head silhouette (dome + antennae + eyes)
+                Canvas { context, canvasSize in
+                    let w = canvasSize.width
+                    let h = canvasSize.height
+                    let headW = w * 0.76
+                    let headH = h * 0.44
+                    let headX = (w - headW) * 0.5
+                    let headY = h * 0.36
+
+                    var dome = Path()
+                    dome.move(to: CGPoint(x: headX, y: headY + headH))
+                    dome.addLine(to: CGPoint(x: headX + headW, y: headY + headH))
+                    dome.addArc(
+                        center: CGPoint(x: w * 0.5, y: headY + headH),
+                        radius: headW * 0.5,
+                        startAngle: .degrees(0),
+                        endAngle: .degrees(180),
+                        clockwise: true
+                    )
+                    dome.closeSubpath()
+                    context.fill(dome, with: .color(tintColor))
+
+                    var ant = Path()
+                    ant.move(to: CGPoint(x: w * 0.34, y: headY + headH * 0.16))
+                    ant.addLine(to: CGPoint(x: w * 0.24, y: h * 0.16))
+                    ant.move(to: CGPoint(x: w * 0.66, y: headY + headH * 0.16))
+                    ant.addLine(to: CGPoint(x: w * 0.76, y: h * 0.16))
+                    context.stroke(
+                        ant,
+                        with: .color(tintColor),
+                        style: StrokeStyle(lineWidth: max(1.3, size * 0.075), lineCap: .round)
+                    )
+
+                    let eyeR = max(1.1, size * 0.055)
+                    let eyeY = headY + headH * 0.58
+                    let leftEye = CGRect(x: w * 0.36 - eyeR, y: eyeY - eyeR, width: eyeR * 2, height: eyeR * 2)
+                    let rightEye = CGRect(x: w * 0.64 - eyeR, y: eyeY - eyeR, width: eyeR * 2, height: eyeR * 2)
+                    context.fill(Path(ellipseIn: leftEye), with: .color(StudioPalette.cardSurface))
+                    context.fill(Path(ellipseIn: rightEye), with: .color(StudioPalette.cardSurface))
+                }
+            case .unknown:
+                Image(systemName: "ipad.landscape")
+                    .font(.system(size: size * 0.80, weight: .medium))
+                    .foregroundStyle(tintColor)
+            }
+        }
+        .frame(width: size + 4, height: size + 4, alignment: .center)
+    }
+}
+
 /// Oink-inspired interactive proportional multi-display topology canvas.
 struct SpatialDisplayArrangerView: View {
     @ObservedObject var interaction: TopologyInteractionModel
@@ -356,6 +531,7 @@ struct SpatialDisplayArrangerView: View {
     let streamSummary: String
     let liveFps: Int
     let liveBitrateMbps: Double
+    var expandVertically: Bool = false
     let onSelectPosition: (DisplayPosition) -> Void
     var onSelectSession: (UInt64) -> Void = { _ in }
     var onApplyLayout: ([(displayID: UInt32, origin: CGPoint)]) -> Void = { _ in }
@@ -432,18 +608,42 @@ struct SpatialDisplayArrangerView: View {
         return list
     }
 
+    private var isDraggingAnything: Bool {
+        interaction.draggedDisplayID != nil || !interaction.draggedGroupIDs.isEmpty
+    }
+
     private var renderedItems: [TopologyDisplayItem] {
-        (interaction.draggedDisplayID != nil && !interaction.previewItems.isEmpty) ? interaction.previewItems : baseItems
+        (isDraggingAnything && !interaction.previewItems.isEmpty) ? interaction.previewItems : baseItems
+    }
+
+    private var selectedGroupDisplayIDs: Set<UInt32> {
+        switch interaction.selectedDevice {
+        case .localHost:
+            return Set(renderedItems.filter { !$0.isDeskMateVirtual && !$0.isGhostPreview }.map(\.id))
+        case .session(let lid):
+            return Set(renderedItems.filter { $0.linkID == lid }.map(\.id))
+        }
     }
 
     private var activeSelectedItem: TopologyDisplayItem? {
-        if let selectedLinkID, let match = renderedItems.first(where: { $0.linkID == selectedLinkID }) {
+        if let selectedDisplayID = interaction.selectedDisplayID,
+           let match = renderedItems.first(where: { $0.id == selectedDisplayID }) {
             return match
         }
-        if let selectedDisplayID = interaction.selectedDisplayID, let match = renderedItems.first(where: { $0.id == selectedDisplayID }) {
-            return match
+        if let firstInGroup = renderedItems.first(where: { selectedGroupDisplayIDs.contains($0.id) }) {
+            return firstInGroup
         }
-        return renderedItems.first(where: \.isDeskMateVirtual) ?? renderedItems.first(where: \.isPrimary) ?? renderedItems.first
+        return renderedItems.first(where: \.isPrimary) ?? renderedItems.first
+    }
+
+    private func selectDisplay(_ item: TopologyDisplayItem) {
+        interaction.selectedDisplayID = item.id
+        if item.isDeskMateVirtual, let linkID = item.linkID {
+            interaction.selectedDevice = .session(linkID)
+            onSelectSession(linkID)
+        } else if !item.isDeskMateVirtual {
+            interaction.selectedDevice = .localHost
+        }
     }
 
     private var physicalCount: Int {
@@ -452,60 +652,35 @@ struct SpatialDisplayArrangerView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 8) {
-                Text("多屏空间拓扑")
-                    .font(.system(size: 12.5, weight: .semibold))
-                    .foregroundStyle(StudioPalette.ink)
-
-                Text("\(physicalCount) 块屏幕")
-                    .font(.system(size: 10.5, weight: .medium))
-                    .monospacedDigit()
-                    .foregroundStyle(StudioPalette.inkSecondary)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 2.5)
-                    .background(Capsule().fill(StudioPalette.subtleSurface))
-
-                Spacer(minLength: 6)
-
-                Button {
-                    onRefreshDisplays()
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "arrow.clockwise")
-                            .font(.system(size: 10, weight: .medium))
-                        Text("刷新拓扑")
-                            .font(.system(size: 11, weight: .medium))
-                    }
-                    .foregroundStyle(StudioPalette.inkSecondary)
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 4)
-                    .background(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .fill(StudioPalette.subtleSurface)
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .stroke(StudioPalette.softHairline, lineWidth: 1.0)
-                    )
-                }
-                .buttonStyle(.plain)
-                .help("刷新当前连接的显示器拓扑")
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 10)
-
-            Rectangle()
-                .fill(StudioPalette.softHairline)
-                .frame(height: 1.0)
-
-            GeometryReader { geo in
+            ZStack(alignment: .topTrailing) {
+                GeometryReader { geo in
                 let items = renderedItems
-                let viewportSource = (interaction.draggedDisplayID != nil && !interaction.dragStartItems.isEmpty) ? interaction.dragStartItems : items
+                let viewportSource = (isDraggingAnything && !interaction.dragStartItems.isEmpty) ? interaction.dragStartItems : items
                 let viewport = DisplayTopologySolver.computeViewport(
                     displays: viewportSource,
                     canvasSize: geo.size,
-                    padding: 22.0
+                    padding: 30.0
                 )
+                let groupIDs = selectedGroupDisplayIDs
+                let groupCanvasRect: CGRect? = {
+                    guard groupIDs.count >= 2 else { return nil }
+                    let grouped = items.filter { groupIDs.contains($0.id) }
+                    guard grouped.count >= 2 else { return nil }
+                    var minX = CGFloat.infinity
+                    var minY = CGFloat.infinity
+                    var maxX = -CGFloat.infinity
+                    var maxY = -CGFloat.infinity
+                    for d in grouped {
+                        let r = viewport.desktopRectToCanvas(x: d.x, y: d.y, width: d.width, height: d.height)
+                        let w = max(44.0, r.width)
+                        let h = max(32.0, r.height)
+                        minX = min(minX, r.minX)
+                        minY = min(minY, r.minY)
+                        maxX = max(maxX, r.minX + w)
+                        maxY = max(maxY, r.minY + h)
+                    }
+                    return CGRect(x: minX - 12, y: minY - 12, width: (maxX - minX) + 24, height: (maxY - minY) + 24)
+                }()
 
                 ZStack(alignment: .topLeading) {
                     NonWindowDraggingOverlay()
@@ -546,6 +721,78 @@ struct SpatialDisplayArrangerView: View {
                         }
                     }
 
+                    // Oink-style dashed bounding box for a multi-display device (drag frame/handle to move all screens together)
+                    if let gRect = groupCanvasRect {
+                        let draggingGroup = !interaction.draggedGroupIDs.isEmpty
+                        let groupDragGesture = DragGesture(minimumDistance: 3, coordinateSpace: .named("topologyCanvas"))
+                            .onChanged { value in
+                                if interaction.draggedGroupIDs.isEmpty {
+                                    interaction.draggedGroupIDs = groupIDs
+                                    interaction.dragStartItems = baseItems
+                                }
+                                let baseList = interaction.dragStartItems.isEmpty ? baseItems : interaction.dragStartItems
+                                let dx = Double(value.translation.width) / max(viewport.scale, 1e-6)
+                                let dy = Double(value.translation.height) / max(viewport.scale, 1e-6)
+                                let snapped = DisplayTopologySolver.snapDraggedGroup(
+                                    displays: baseList,
+                                    draggedIDs: interaction.draggedGroupIDs,
+                                    deltaX: dx,
+                                    deltaY: dy
+                                )
+                                interaction.previewItems = snapped.items
+                                interaction.activeGuides = snapped.guides
+                                interaction.isSwapPreview = snapped.isSwap
+                            }
+                            .onEnded { _ in
+                                let finalItems = interaction.previewItems
+                                interaction.draggedGroupIDs = []
+                                interaction.dragStartItems = []
+                                interaction.previewItems = []
+                                interaction.activeGuides = []
+                                interaction.isSwapPreview = false
+                                guard !finalItems.isEmpty else { return }
+                                let normalized = DisplayTopologySolver.normalizeToPrimaryOrigin(
+                                    finalItems.filter { !$0.isGhostPreview }
+                                )
+                                let payload: [(displayID: UInt32, origin: CGPoint)] = normalized.map {
+                                    ($0.id, CGPoint(x: $0.x, y: $0.y))
+                                }
+                                onApplyLayout(payload)
+                            }
+
+                        ZStack(alignment: .topLeading) {
+                            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                .fill(StudioPalette.accentSoft.opacity(draggingGroup ? 0.42 : 0.24))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                        .strokeBorder(
+                                            StudioPalette.accent.opacity(draggingGroup ? 1.0 : 0.8),
+                                            style: StrokeStyle(lineWidth: draggingGroup ? 1.8 : 1.4, dash: [5, 4])
+                                        )
+                                )
+                                .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                                .gesture(groupDragGesture)
+
+                            HStack(spacing: 4) {
+                                Image(systemName: "arrow.up.and.down.and.arrow.left.and.right")
+                                    .font(.system(size: 9, weight: .semibold))
+                                Text("拖动整组 · \(groupIDs.count) 屏")
+                                    .font(.system(size: 9.5, weight: .medium))
+                            }
+                            .foregroundStyle(StudioPalette.accent)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(Capsule().fill(StudioPalette.cardSurface))
+                            .overlay(Capsule().stroke(StudioPalette.accentBorder, lineWidth: 1.0))
+                            .offset(x: 10, y: -11)
+                            .contentShape(Capsule())
+                            .gesture(groupDragGesture)
+                        }
+                        .frame(width: gRect.width, height: gRect.height)
+                        .position(x: gRect.midX, y: gRect.midY)
+                        .zIndex(draggingGroup ? 9 : 0.5)
+                    }
+
                     ForEach(items) { item in
                         let rect = viewport.desktopRectToCanvas(
                             x: item.x,
@@ -555,22 +802,27 @@ struct SpatialDisplayArrangerView: View {
                         )
                         let w = max(44.0, rect.width)
                         let h = max(32.0, rect.height)
-                        let isDragged = (interaction.draggedDisplayID == item.id)
-                        let isSelected = (activeSelectedItem?.id == item.id)
+                        let isDragged = (interaction.draggedDisplayID == item.id) || interaction.draggedGroupIDs.contains(item.id)
+                        let isFocused = (activeSelectedItem?.id == item.id)
+                        let isInSelectedGroup = groupIDs.contains(item.id)
 
-                        displayTile(item, width: w, height: h, isSelected: isSelected, isDragged: isDragged)
+                        displayTile(
+                            item,
+                            width: w,
+                            height: h,
+                            isFocused: isFocused,
+                            isInSelectedGroup: isInSelectedGroup,
+                            isDragged: isDragged
+                        )
                             .position(x: rect.minX + w * 0.5, y: rect.minY + h * 0.5)
-                            .zIndex(isDragged ? 10 : (isSelected ? 5 : 1))
+                            .zIndex(isDragged ? 10 : (isFocused ? 5 : 2))
                             .gesture(
                                 DragGesture(minimumDistance: 3, coordinateSpace: .named("topologyCanvas"))
                                     .onChanged { value in
                                         if interaction.draggedDisplayID == nil {
                                             interaction.draggedDisplayID = item.id
                                             interaction.dragStartItems = baseItems
-                                            interaction.selectedDisplayID = item.id
-                                            if let linkID = item.linkID {
-                                                onSelectSession(linkID)
-                                            }
+                                            selectDisplay(item)
                                         }
                                         let baseList = interaction.dragStartItems.isEmpty ? baseItems : interaction.dragStartItems
                                         guard let orig = baseList.first(where: { $0.id == item.id }) else { return }
@@ -614,20 +866,47 @@ struct SpatialDisplayArrangerView: View {
                             )
                             .simultaneousGesture(
                                 TapGesture().onEnded {
-                                    interaction.selectedDisplayID = item.id
-                                    if let linkID = item.linkID {
-                                        onSelectSession(linkID)
-                                    }
+                                    selectDisplay(item)
                                 }
                             )
                     }
                 }
                 .coordinateSpace(name: "topologyCanvas")
+                }
+                .frame(maxWidth: .infinity)
+                .frame(minHeight: expandVertically ? 280 : 212, maxHeight: expandVertically ? .infinity : 212)
+                .background(StudioPalette.canvas)
+                .clipped()
+
+                // Floating refresh capsule inside the topology canvas (Oink-style)
+                Button {
+                    onRefreshDisplays()
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 11, weight: .medium))
+                        Text("刷新拓扑")
+                            .font(.system(size: 11.5, weight: .medium))
+                    }
+                    .foregroundStyle(StudioPalette.inkSecondary)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6.5)
+                    .background(
+                        Capsule()
+                            .fill(StudioPalette.cardSurface)
+                            .shadow(color: Color.black.opacity(0.06), radius: 6, x: 0, y: 2)
+                    )
+                    .overlay(
+                        Capsule()
+                            .stroke(StudioPalette.hairline, lineWidth: 1.0)
+                    )
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .help("刷新当前连接的显示器拓扑")
+                .padding(.top, 14)
+                .padding(.trailing, 14)
             }
-            .frame(maxWidth: .infinity)
-            .frame(height: 212)
-            .background(StudioPalette.canvas)
-            .clipped()
 
             Rectangle()
                 .fill(StudioPalette.softHairline)
@@ -656,7 +935,11 @@ struct SpatialDisplayArrangerView: View {
 
                 Spacer(minLength: 8)
 
-                if interaction.isSwapPreview {
+                if !interaction.draggedGroupIDs.isEmpty {
+                    Text("正在整体移动 \(interaction.draggedGroupIDs.count) 块屏幕")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(StudioPalette.accent)
+                } else if interaction.isSwapPreview {
                     Text("松手将交换两块屏幕顺序")
                         .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(StudioPalette.accent)
@@ -685,22 +968,29 @@ struct SpatialDisplayArrangerView: View {
         _ item: TopologyDisplayItem,
         width: CGFloat,
         height: CGFloat,
-        isSelected: Bool,
+        isFocused: Bool,
+        isInSelectedGroup: Bool,
         isDragged: Bool
     ) -> some View {
         let fillColor: Color = {
             if item.isGhostPreview {
                 return StudioPalette.cardSurface.opacity(0.65)
             }
-            if isSelected || (item.isDeskMateVirtual && item.streaming) {
+            if isFocused || (item.isDeskMateVirtual && item.streaming) {
                 return StudioPalette.accentSoft
+            }
+            if isInSelectedGroup {
+                return StudioPalette.accentSoft.opacity(0.45)
             }
             return StudioPalette.cardSurface
         }()
 
         let borderColor: Color = {
-            if isDragged || isSelected {
+            if isDragged || isFocused {
                 return StudioPalette.accent
+            }
+            if isInSelectedGroup {
+                return StudioPalette.accentBorder
             }
             if item.isGhostPreview {
                 return StudioPalette.hairline
@@ -710,6 +1000,9 @@ struct SpatialDisplayArrangerView: View {
             }
             return StudioPalette.hairline
         }()
+
+        let borderWidth: CGFloat = (isDragged || isFocused) ? 2.0 : (isInSelectedGroup ? 1.3 : 1.0)
+        let isSelected = isFocused || isInSelectedGroup
 
         let badgeBg: Color = (item.isDeskMateVirtual || isSelected)
             ? StudioPalette.accent
@@ -728,7 +1021,7 @@ struct SpatialDisplayArrangerView: View {
                     .fill(fillColor)
                     .overlay(
                         RoundedRectangle(cornerRadius: StudioPalette.tileRadius, style: .continuous)
-                            .stroke(borderColor, lineWidth: (isDragged || isSelected) ? 1.5 : 1.0)
+                            .stroke(borderColor, lineWidth: borderWidth)
                     )
             }
 

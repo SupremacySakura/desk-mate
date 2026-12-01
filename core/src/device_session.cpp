@@ -30,7 +30,8 @@ struct DeviceSession::Impl final : EndpointCore {
     }
     set_session_nonce(config_.session_nonce);
     mark_started(SessionState::AwaitingPrepare, SessionFailure::PrepareTimeout);
-    queue_control(ControlOpcode::ClientHello, config_.protocol_revision, 0,
+    queue_control(ControlOpcode::ClientHello, config_.protocol_revision,
+                  static_cast<std::uint32_t>(config_.client_platform),
                   capabilities.value(), 0);
   }
 

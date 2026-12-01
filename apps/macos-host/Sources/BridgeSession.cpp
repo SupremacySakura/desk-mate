@@ -275,6 +275,7 @@ void teardown_link(const std::shared_ptr<DeviceLink> &link) {
     std::lock_guard lock(link->snapshot_mutex);
     link->cached_state = "idle";
     link->cached_negotiated = "none";
+    link->cached_client_platform = "unknown";
     link->cached_input_enabled = false;
     link->active_device_valid = false;
     link->active_bus = 0;
@@ -489,10 +490,14 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
                     link->session->pending_video_bytes()),
                 std::memory_order_relaxed);
             const bool snap_input = link->session->input_injection_intent();
+            std::string snap_platform(
+                deskmate::protocol::client_platform_name(
+                    link->session->peer_platform()));
             {
               std::lock_guard snap_lock(link->snapshot_mutex);
               link->cached_state = std::move(snap_state);
               link->cached_negotiated = std::move(snap_negotiated);
+              link->cached_client_platform = std::move(snap_platform);
               link->cached_input_enabled = snap_input;
             }
           } else {
@@ -696,6 +701,7 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
         std::lock_guard lock(link->snapshot_mutex);
         link->cached_state = "disconnected";
         link->cached_negotiated = "none";
+        link->cached_client_platform = "unknown";
         link->cached_input_enabled = false;
       }
       {

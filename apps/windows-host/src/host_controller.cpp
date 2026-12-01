@@ -29,6 +29,24 @@ void configure_realtime_process() {
 }
 #endif
 
+std::string detect_local_host_name() {
+#ifdef _WIN32
+  wchar_t buf[MAX_COMPUTERNAME_LENGTH + 1]{};
+  DWORD len = MAX_COMPUTERNAME_LENGTH + 1;
+  if (GetComputerNameW(buf, &len) && len > 0) {
+    const int utf8_len = WideCharToMultiByte(
+        CP_UTF8, 0, buf, static_cast<int>(len), nullptr, 0, nullptr, nullptr);
+    if (utf8_len > 0) {
+      std::string out(static_cast<std::size_t>(utf8_len), '\0');
+      WideCharToMultiByte(CP_UTF8, 0, buf, static_cast<int>(len), out.data(),
+                          utf8_len, nullptr, nullptr);
+      return out;
+    }
+  }
+#endif
+  return "Windows";
+}
+
 std::string state_badge_for(const std::string& state, bool streaming,
                             const std::string& err) {
   if (!err.empty()) {
@@ -419,6 +437,8 @@ void HostController::invalidate_vdd_status() {
 HostUiState HostController::snapshot_ui_state() {
   const VirtualDisplayStatus vdd_status = vdd_status_cached(false);
   HostUiState view;
+  static const std::string kHostName = detect_local_host_name();
+  view.host_name = kHostName;
   std::lock_guard lock(mutex_);
 
   view.vdd_installed = vdd_status.driver_installed;
@@ -470,8 +490,8 @@ HostUiState HostController::snapshot_ui_state() {
   view.auto_virtual_display = auto_virtual_display_;
   view.hevc_available = hevc_available_;
   view.native_touch_available = native_touch_available_;
-  view.driver_missing = driver_missing_;
-  view.driver_hint = driver_hint_;
+  view.driver_missing = driver_missing_ && channels_.empty();
+  view.driver_hint = view.driver_missing ? driver_hint_ : std::string{};
   view.selected_monitor = selected_monitor_;
 
   for (const auto& m : monitors_) {
@@ -605,6 +625,21 @@ HostUiState HostController::snapshot_ui_state() {
     sv.device_name = ch->device_name.empty()
                          ? ("设备 #" + std::to_string(ch->link_id))
                          : ch->device_name;
+    auto resolved_plat = ch->session->peer_platform();
+    if (resolved_plat == deskmate::protocol::ClientPlatform::Unknown) {
+      for (const auto& pd : view.paired_devices) {
+        if (pd.id == ch->device_id &&
+            pd.platform != deskmate::protocol::ClientPlatform::Unknown) {
+          resolved_plat = pd.platform;
+          break;
+        }
+      }
+    }
+    if (resolved_plat == deskmate::protocol::ClientPlatform::Unknown) {
+      resolved_plat =
+          fallback_client_platform(ch->identity.manufacturer, sv.device_name);
+    }
+    sv.platform = resolved_plat;
     sv.state = st;
     sv.linked = (st != "idle" && st != "stopped");
     sv.streaming = is_streaming;

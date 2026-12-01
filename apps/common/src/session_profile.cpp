@@ -92,11 +92,13 @@ deskmate::protocol::HostSessionConfig make_host_session_config(
 
 deskmate::protocol::DeviceSessionConfig make_device_session_config(
     std::uint32_t session_nonce, std::uint16_t width, std::uint16_t height,
-    std::uint16_t refresh_hz, bool prefer_hevc) {
+    std::uint16_t refresh_hz, bool prefer_hevc,
+    deskmate::protocol::ClientPlatform client_platform) {
   deskmate::protocol::DeviceSessionConfig config;
   config.session_nonce = session_nonce;
   config.capabilities =
       make_device_capabilities(width, height, refresh_hz, prefer_hevc);
+  config.client_platform = client_platform;
   config.limits.stage_timeout_ns = kAoaHandshakeTimeoutNs;
   config.limits.initial_idr_timeout_ns = kAoaInitialIdrTimeoutNs;
   return config;

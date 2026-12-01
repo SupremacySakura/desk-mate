@@ -655,6 +655,7 @@ struct HostSession::Impl final : EndpointCore {
       return;
     }
     peer_capabilities_ = device_capabilities.value();
+    peer_platform_ = decode_client_platform(message.config_id);
     const auto selected = intersect_capabilities(
         config_.capabilities, device_capabilities.value(),
         config_.accept_device_resolution);
@@ -1071,6 +1072,8 @@ struct HostSession::Impl final : EndpointCore {
     return peer_capabilities_;
   }
 
+  [[nodiscard]] ClientPlatform peer_platform() const { return peer_platform_; }
+
  private:
   [[nodiscard]] bool host_allows_profile(const StreamProfile& profile) const {
     if (!config_.accept_device_resolution) {
@@ -1092,6 +1095,7 @@ struct HostSession::Impl final : EndpointCore {
   HostSessionConfig config_;
   HostBoundary* boundary_;
   std::optional<CapabilitySet> peer_capabilities_;
+  ClientPlatform peer_platform_{ClientPlatform::Unknown};
   std::optional<StreamProfile> prepared_profile_;
   std::optional<StreamProfile> pending_profile_;
   std::optional<std::uint32_t> pending_config_id_;
@@ -1157,6 +1161,9 @@ const std::optional<NegotiatedStream>& HostSession::negotiated_stream() const {
 }
 const std::optional<CapabilitySet>& HostSession::peer_capabilities() const {
   return impl_->peer_capabilities();
+}
+ClientPlatform HostSession::peer_platform() const {
+  return impl_->peer_platform();
 }
 const std::optional<SchedulerIdrRequest>& HostSession::pending_idr_request()
     const {

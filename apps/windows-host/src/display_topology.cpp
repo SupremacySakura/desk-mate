@@ -338,6 +338,162 @@ TopologySnapResult snap_dragged_display(
   return {std::move(result), std::move(guides), false};
 }
 
+TopologySnapResult snap_dragged_group(
+    const std::vector<TopologyDisplayItem>& displays,
+    const std::vector<std::uint32_t>& dragged_ids, double delta_x,
+    double delta_y, double snap_tolerance) {
+  if (dragged_ids.empty()) {
+    return {displays, {}, false};
+  }
+  auto is_dragged = [&](std::uint32_t id) {
+    return std::find(dragged_ids.begin(), dragged_ids.end(), id) !=
+           dragged_ids.end();
+  };
+  if (dragged_ids.size() == 1) {
+    for (const auto& d : displays) {
+      if (d.id == dragged_ids.front()) {
+        return snap_dragged_display(displays, d.id, d.x + delta_x,
+                                    d.y + delta_y, snap_tolerance);
+      }
+    }
+    return {displays, {}, false};
+  }
+
+  std::vector<TopologyDisplayItem> group;
+  std::vector<TopologyDisplayItem> others;
+  for (const auto& d : displays) {
+    if (is_dragged(d.id)) {
+      group.push_back(d);
+    } else {
+      others.push_back(d);
+    }
+  }
+  if (group.empty()) {
+    return {displays, {}, false};
+  }
+
+  auto apply_shift = [&](double sx, double sy) {
+    const double rx = std::round(sx);
+    const double ry = std::round(sy);
+    std::vector<TopologyDisplayItem> out = displays;
+    for (auto& d : out) {
+      if (is_dragged(d.id)) {
+        d.x += rx;
+        d.y += ry;
+      }
+    }
+    return out;
+  };
+
+  if (others.empty()) {
+    return {apply_shift(delta_x, delta_y), {}, false};
+  }
+
+  double g_min_x = std::numeric_limits<double>::infinity();
+  double g_min_y = std::numeric_limits<double>::infinity();
+  double g_max_x = -std::numeric_limits<double>::infinity();
+  double g_max_y = -std::numeric_limits<double>::infinity();
+  for (const auto& d : group) {
+    g_min_x = std::min(g_min_x, d.x);
+    g_min_y = std::min(g_min_y, d.y);
+    g_max_x = std::max(g_max_x, d.max_x());
+    g_max_y = std::max(g_max_y, d.max_y());
+  }
+  const double gw = g_max_x - g_min_x;
+  const double gh = g_max_y - g_min_y;
+  const double cand_min_x = g_min_x + delta_x;
+  const double cand_min_y = g_min_y + delta_y;
+
+  auto group_overlaps = [&](double sx, double sy) {
+    for (const auto& g : group) {
+      if (overlaps_any(g.x + sx, g.y + sy, g.width, g.height, others)) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  std::vector<std::pair<double, double>> shift_candidates;
+  shift_candidates.reserve(others.size() * 12 + 4);
+  for (const auto& other : others) {
+    const double min_touch_y = std::min(80.0, std::min(gh, other.height) / 3.0);
+    const double y_lo = other.y - gh + min_touch_y;
+    const double y_hi = other.y + other.height - min_touch_y;
+    const double base_y = clamp_val(cand_min_y, y_lo, y_hi);
+    const double y_edges[3] = {
+        other.y,
+        other.y + other.height - gh,
+        other.y + (other.height - gh) * 0.5,
+    };
+    double snapped_y = base_y;
+    double best_y_diff = snap_tolerance + 1.0;
+    for (double edge_y : y_edges) {
+      const double diff = std::abs(cand_min_y - edge_y);
+      if (diff <= snap_tolerance && diff < best_y_diff) {
+        best_y_diff = diff;
+        snapped_y = clamp_val(edge_y, y_lo, y_hi);
+      }
+    }
+    for (double side_x : {other.x + other.width, other.x - gw}) {
+      shift_candidates.emplace_back(side_x - g_min_x, snapped_y - g_min_y);
+      shift_candidates.emplace_back(side_x - g_min_x, base_y - g_min_y);
+    }
+
+    const double min_touch_x = std::min(80.0, std::min(gw, other.width) / 3.0);
+    const double x_lo = other.x - gw + min_touch_x;
+    const double x_hi = other.x + other.width - min_touch_x;
+    const double base_x = clamp_val(cand_min_x, x_lo, x_hi);
+    const double x_edges[3] = {
+        other.x,
+        other.x + other.width - gw,
+        other.x + (other.width - gw) * 0.5,
+    };
+    double snapped_x = base_x;
+    double best_x_diff = snap_tolerance + 1.0;
+    for (double edge_x : x_edges) {
+      const double diff = std::abs(cand_min_x - edge_x);
+      if (diff <= snap_tolerance && diff < best_x_diff) {
+        best_x_diff = diff;
+        snapped_x = clamp_val(edge_x, x_lo, x_hi);
+      }
+    }
+    for (double side_y : {other.y + other.height, other.y - gh}) {
+      shift_candidates.emplace_back(snapped_x - g_min_x, side_y - g_min_y);
+      shift_candidates.emplace_back(base_x - g_min_x, side_y - g_min_y);
+    }
+  }
+
+  bool found = false;
+  double best_sx = delta_x;
+  double best_sy = delta_y;
+  double best_dist = std::numeric_limits<double>::infinity();
+  for (const auto& [sx, sy] : shift_candidates) {
+    if (!group_overlaps(sx, sy)) {
+      const double d2 = (sx - delta_x) * (sx - delta_x) +
+                        (sy - delta_y) * (sy - delta_y);
+      if (d2 < best_dist) {
+        best_dist = d2;
+        best_sx = sx;
+        best_sy = sy;
+        found = true;
+      }
+    }
+  }
+  if (!found && !group_overlaps(delta_x, delta_y)) {
+    best_sx = delta_x;
+    best_sy = delta_y;
+    found = true;
+  }
+  auto out = apply_shift(found ? best_sx : 0.0, found ? best_sy : 0.0);
+  TopologyDisplayItem group_box;
+  group_box.x = g_min_x + std::round(found ? best_sx : 0.0);
+  group_box.y = g_min_y + std::round(found ? best_sy : 0.0);
+  group_box.width = gw;
+  group_box.height = gh;
+  auto guides = compute_alignment_guides(group_box, others);
+  return {std::move(out), std::move(guides), false};
+}
+
 std::vector<TopologyDisplayItem> normalize_to_primary_origin(
     const std::vector<TopologyDisplayItem>& displays) {
   if (displays.empty()) {

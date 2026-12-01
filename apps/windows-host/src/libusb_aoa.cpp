@@ -739,6 +739,15 @@ std::vector<ScannedUsbDevice> LibusbAoaDiscovery::scan_all_devices(
                 ? (entry.identity.manufacturer + " 设备")
                 : "HarmonyOS / Android 设备";
       }
+      if (!already_owned) {
+        std::lock_guard lock(cache_mutex_);
+        if (!entry.identity.serial.empty()) {
+          hdc_identity_by_serial_[entry.identity.serial] = entry.identity;
+        }
+        if (!entry.identity.port_path.empty()) {
+          hdc_identity_by_port_[entry.identity.port_path] = entry.identity;
+        }
+      }
     } else {
       if (is_generic_name(entry.identity.product)) {
         entry.identity.product =

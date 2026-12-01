@@ -1,5 +1,54 @@
 import Foundation
 
+enum ClientPlatformKind: String, Codable, Equatable {
+    case unknown
+    case harmonyos
+    case android
+    case macos
+    case windows
+
+    init(rawPlatform: String?) {
+        switch rawPlatform?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "harmonyos":
+            self = .harmonyos
+        case "android":
+            self = .android
+        case "macos":
+            self = .macos
+        case "windows":
+            self = .windows
+        default:
+            self = .unknown
+        }
+    }
+
+    var displayLabel: String {
+        switch self {
+        case .harmonyos: return "HarmonyOS"
+        case .android: return "Android"
+        case .macos: return "macOS"
+        case .windows: return "Windows"
+        case .unknown: return "USB 设备"
+        }
+    }
+
+    /// Fallback platform hint used ONLY when handshake has not yet reported a known ClientPlatform
+    /// (e.g. client app built prior to ClientPlatform handshake support or pre-handshake USB scan).
+    static func fallback(manufacturer: String, deviceName: String) -> ClientPlatformKind {
+        let combined = "\(manufacturer) \(deviceName)".lowercased()
+        let harmonyKeywords = ["huawei", "harmony", "matepad", "mate ", "pura", "nova", "mrdi", "hdc"]
+        if harmonyKeywords.contains(where: { combined.contains($0) }) {
+            return .harmonyos
+        }
+        let trimmedMfr = manufacturer.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedName = deviceName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedMfr.isEmpty || (!trimmedName.isEmpty && !trimmedName.hasPrefix("DeskMate")) {
+            return .android
+        }
+        return .unknown
+    }
+}
+
 struct PairedDevice: Identifiable, Codable, Equatable {
     let id: String
     var defaultName: String
@@ -11,10 +60,18 @@ struct PairedDevice: Identifiable, Codable, Equatable {
     var firstPairedAt: Date
     var lastResolution: String?
     var preferredPosition: DisplayPosition? = nil
+    var platform: ClientPlatformKind? = nil
 
     var displayName: String {
         let trimmed = customName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return trimmed.isEmpty ? defaultName : trimmed
+    }
+
+    var resolvedPlatform: ClientPlatformKind {
+        if let platform, platform != .unknown {
+            return platform
+        }
+        return ClientPlatformKind.fallback(manufacturer: manufacturer, deviceName: defaultName)
     }
 }
 
@@ -43,6 +100,7 @@ final class PairedDeviceStore {
         manufacturer: String,
         serial: String,
         resolution: String? = nil,
+        platform: ClientPlatformKind? = nil,
         markConnected: Bool = true
     ) -> Bool {
         let cleanID = id.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -52,6 +110,7 @@ final class PairedDeviceStore {
             ? "DeskMate 设备"
             : "\(manufacturer.trimmingCharacters(in: .whitespacesAndNewlines)) 设备"
         let resolvedName = name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? fallbackName : name
+        let knownPlatform = (platform != nil && platform != .unknown) ? platform : nil
         let now = Date()
         var changed = false
 
@@ -71,6 +130,10 @@ final class PairedDeviceStore {
             }
             if let resolution, !resolution.isEmpty, resolution != "NONE", updated.lastResolution != resolution {
                 updated.lastResolution = resolution
+                changed = true
+            }
+            if let knownPlatform, updated.platform != knownPlatform {
+                updated.platform = knownPlatform
                 changed = true
             }
             if markConnected && now.timeIntervalSince(updated.lastConnectedAt) >= 1.0 {
@@ -94,7 +157,8 @@ final class PairedDeviceStore {
             allowed: true,
             lastConnectedAt: now,
             firstPairedAt: now,
-            lastResolution: (resolution?.isEmpty == false && resolution != "NONE") ? resolution : nil
+            lastResolution: (resolution?.isEmpty == false && resolution != "NONE") ? resolution : nil,
+            platform: knownPlatform
         )
         devices.append(created)
         sortDevices()
@@ -134,6 +198,10 @@ final class PairedDeviceStore {
 
     func displayName(for id: String) -> String? {
         devices.first(where: { $0.id == id })?.displayName
+    }
+
+    func platform(for id: String) -> ClientPlatformKind {
+        devices.first(where: { $0.id == id })?.resolvedPlatform ?? .unknown
     }
 
     func preferredPosition(for id: String) -> DisplayPosition? {

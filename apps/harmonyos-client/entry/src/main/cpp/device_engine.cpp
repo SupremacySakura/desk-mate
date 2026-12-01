@@ -800,6 +800,7 @@ void DeviceEngine::WorkerMain()
         DeviceSessionConfig session_config;
         session_config.session_nonce = RandomNonce();
         session_config.capabilities = capabilities;
+        session_config.client_platform = protocol::ClientPlatform::HarmonyOS;
         session_config.limits.initial_idr_timeout_ns = 10'000'000'000ULL;
         {
             std::lock_guard lock(mutex_);

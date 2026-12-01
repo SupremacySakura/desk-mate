@@ -2,11 +2,33 @@ import AppKit
 import SwiftUI
 
 struct HostWindow: View {
-    enum Page: String, CaseIterable {
-        case display = "概览"
-        case devices = "设备"
-        case settings = "设置"
+    enum RootMode: Equatable {
+        case home
+        case settings
+    }
+
+    enum SettingsSection: String, CaseIterable, Identifiable {
+        case general = "通用"
+        case display = "显示与布局"
+        case touch = "触控输入"
+        case audio = "音频"
+        case permissions = "权限"
+        case updates = "软件更新"
         case diagnostics = "诊断"
+
+        var id: String { rawValue }
+
+        var iconName: String {
+            switch self {
+            case .general: return "gearshape"
+            case .display: return "rectangle.on.rectangle"
+            case .touch: return "hand.tap"
+            case .audio: return "speaker.wave.2"
+            case .permissions: return "lock"
+            case .updates: return "arrow.down.circle"
+            case .diagnostics: return "waveform.path.ecg"
+            }
+        }
     }
 
     @ObservedObject var model: HostWindowModel
@@ -75,43 +97,117 @@ struct HostWindow: View {
 
     var body: some View {
         ZStack {
-            StudioBackground()
+            StudioPalette.cardSurface
+                .ignoresSafeArea()
 
-            VStack(spacing: 0) {
-                topBar
+            HStack(spacing: 0) {
+                leftSidebar
+                    .frame(width: 288)
+                    .background(StudioPalette.cardSurface)
 
-                Rectangle()
-                    .fill(StudioPalette.hairline)
-                    .frame(height: 1.0)
-
-                ScrollView(.vertical, showsIndicators: false) {
-                    VStack(alignment: .leading, spacing: 16) {
-                        switch model.page {
-                        case .display:
-                            displayOverviewContent
-                        case .devices:
-                            devicesContent
-                        case .settings:
-                            settingsContent
-                        case .diagnostics:
-                            diagnosticsContent
-                        }
-                    }
-                    .frame(maxWidth: model.page == .display ? 940 : 800, alignment: .leading)
-                    .padding(.horizontal, 24)
-                    .padding(.vertical, 18)
-                    .frame(maxWidth: .infinity)
-                }
-
-                Rectangle()
-                    .fill(StudioPalette.hairline)
-                    .frame(height: 1.0)
-
-                whisperBar
+                rightMainPane
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(StudioPalette.cardSurface)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .frame(minWidth: 820, minHeight: 540)
+        .frame(minWidth: 900, minHeight: 560)
+    }
+
+    private var leftSidebar: some View {
+        VStack(spacing: 0) {
+            // Leave breathing room for macOS window traffic lights.
+            Color.clear
+                .frame(height: 36)
+
+            Group {
+                switch model.rootMode {
+                case .home:
+                    homeSidebarContent
+                case .settings:
+                    settingsSidebarContent
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+
+            sidebarFooter
+        }
+    }
+
+    private var rightMainPane: some View {
+        Group {
+            switch model.rootMode {
+            case .home:
+                homeCanvasPane
+            case .settings:
+                settingsDetailPane
+            }
+        }
+    }
+
+    private var sidebarFooter: some View {
+        let inSettings = (model.rootMode == .settings)
+        return HStack(spacing: 6) {
+            Button {
+                refreshDevices()
+                refreshDisplays()
+            } label: {
+                Image(systemName: "arrow.clockwise")
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(StudioPalette.inkSecondary)
+                    .frame(width: 28, height: 28)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("刷新设备与显示器拓扑")
+
+            Button {
+                model.rootMode = inSettings ? .home : .settings
+            } label: {
+                Image(systemName: "gearshape")
+                    .font(.system(size: 13.5, weight: .medium))
+                    .foregroundStyle(inSettings ? StudioPalette.accent : StudioPalette.inkSecondary)
+                    .frame(width: 28, height: 28)
+                    .background(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(inSettings ? StudioPalette.accentSoft : Color.clear)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .stroke(inSettings ? StudioPalette.accentBorder : Color.clear, lineWidth: 1.0)
+                    )
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(inSettings ? "返回首页" : "打开设置")
+
+            Button {
+                setServiceRunning(!state.serviceRunning)
+            } label: {
+                Image(systemName: "power")
+                    .font(.system(size: 13.5, weight: .medium))
+                    .foregroundStyle(state.serviceRunning ? StudioPalette.positive : StudioPalette.inkMuted)
+                    .frame(width: 28, height: 28)
+                    .background(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(state.serviceRunning ? StudioPalette.positiveWash : Color.clear)
+                    )
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(state.serviceRunning ? "停止串流服务" : "启动串流服务")
+
+            Spacer(minLength: 4)
+
+            Text("v\(state.update.currentVersion)")
+                .font(.system(size: 11, design: .monospaced))
+                .monospacedDigit()
+                .foregroundStyle(StudioPalette.inkMuted)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 12)
+        .frame(height: 44)
+        .background(StudioPalette.cardSurface)
     }
 
     func controlToggleRow(title: String, subtitle: String, isOn: Bool, action: @escaping () -> Void) -> some View {

@@ -4,6 +4,32 @@
 
 namespace deskmate::windows::studio_ui {
 
+namespace {
+struct SettingsNavItem {
+  SettingsSection section;
+  const char* label;
+};
+
+constexpr SettingsNavItem kSettingsNavItems[] = {
+    {SettingsSection::General, "通用"},
+    {SettingsSection::Display, "显示与布局"},
+    {SettingsSection::Touch, "触控输入"},
+    {SettingsSection::Audio, "音频"},
+    {SettingsSection::SystemEnv, "环境与驱动"},
+    {SettingsSection::Updates, "软件更新"},
+    {SettingsSection::Diagnostics, "诊断"},
+};
+
+const char* settings_section_title(SettingsSection section) {
+  for (const auto& item : kSettingsNavItems) {
+    if (item.section == section) {
+      return item.label;
+    }
+  }
+  return "通用";
+}
+}  // namespace
+
 void StudioWindowController::show_touch_mode_menu(HWND anchor_hwnd, float dip_x,
                                                   float dip_y) {
   HMENU menu = CreatePopupMenu();
@@ -171,7 +197,8 @@ std::size_t StudioWindowController::mirror_hit_test_index(
 }
 
 bool StudioWindowController::handle_mirror_keydown(WPARAM wp) {
-  if (!editing_mirror_ || tab_ != UiTab::Settings) {
+  if (!editing_mirror_ || root_mode_ != RootMode::Settings ||
+      settings_section_ != SettingsSection::Updates) {
     return false;
   }
   const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
@@ -285,7 +312,8 @@ bool StudioWindowController::handle_mirror_keydown(WPARAM wp) {
 }
 
 bool StudioWindowController::handle_mirror_char(WPARAM wp) {
-  if (!editing_mirror_ || tab_ != UiTab::Settings) {
+  if (!editing_mirror_ || root_mode_ != RootMode::Settings ||
+      settings_section_ != SettingsSection::Updates) {
     return false;
   }
   const wchar_t ch = static_cast<wchar_t>(wp);
@@ -298,26 +326,137 @@ bool StudioWindowController::handle_mirror_char(WPARAM wp) {
   return true;
 }
 
-float StudioWindowController::draw_settings_tab(const RenderTarget& t, float x,
-                                                float y, float w) {
+// MARK: - Settings Left Sidebar
+
+float StudioWindowController::draw_settings_sidebar(const RenderTarget& t,
+                                                    float x, float y, float w) {
   const ThemePalette& p = *t.theme;
-  t.draw_text("显示与启动设置", D2D1::RectF(x, y, x + w, y + 26.0F),
+  const float pad_x = 12.0F;
+  const D2D1_RECT_F back_r =
+      D2D1::RectF(x + pad_x, y, x + w - pad_x, y + 32.0F);
+  if (t.is_hovered(back_r)) {
+    t.fill_round(back_r, 8.0F, p.subtle);
+  }
+  t.draw_text("←  设置",
+              D2D1::RectF(back_r.left + 8.0F, back_r.top, back_r.right - 8.0F,
+                          back_r.bottom),
+              f_ui_14_b_.Get(), p.ink, DWRITE_TEXT_ALIGNMENT_LEADING,
+              DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+  t.add_hit(back_r, [this] {
+    cancel_mirror_edit();
+    root_mode_ = RootMode::Home;
+    sidebar_scroll_y_ = 0.0F;
+    right_scroll_y_ = 0.0F;
+    InvalidateRect(main_hwnd_, nullptr, FALSE);
+  });
+  y += 42.0F;
+
+  for (const auto& item : kSettingsNavItems) {
+    const bool active = (settings_section_ == item.section);
+    const D2D1_RECT_F nr = D2D1::RectF(x + pad_x, y, x + w - pad_x, y + 36.0F);
+    if (active) {
+      t.fill_round(nr, 10.0F, p.subtle);
+    } else if (t.is_hovered(nr)) {
+      t.fill_round(nr, 10.0F,
+                   D2D1::ColorF(p.subtle.r, p.subtle.g, p.subtle.b, 0.55F));
+    }
+
+    const float icx = nr.left + 18.0F;
+    const float icy = (nr.top + nr.bottom) * 0.5F;
+    const D2D1_COLOR_F ic = active ? p.ink : p.ink_secondary;
+    switch (item.section) {
+      case SettingsSection::General:
+        draw_gear_icon(t, icx, icy, 13.0F, ic);
+        break;
+      case SettingsSection::Display:
+        draw_display_icon(t, icx, icy, 13.0F, ic);
+        break;
+      case SettingsSection::Touch:
+        draw_touch_icon(t, icx, icy, 13.0F, ic);
+        break;
+      case SettingsSection::Audio:
+        draw_speaker_icon(t, icx, icy, 13.0F, true, ic);
+        break;
+      case SettingsSection::SystemEnv:
+        t.stroke_round(D2D1::RectF(icx - 6.0F, icy - 5.0F, icx + 6.0F, icy + 5.0F),
+                       2.5F, ic, 1.3F);
+        t.fill_circle(icx, icy, 1.5F, ic);
+        break;
+      case SettingsSection::Updates:
+        draw_refresh_icon(t, icx, icy, 13.0F, ic);
+        break;
+      case SettingsSection::Diagnostics:
+        t.line(icx - 6.0F, icy, icx - 2.5F, icy, ic, 1.3F);
+        t.line(icx - 2.5F, icy, icx - 0.5F, icy - 4.5F, ic, 1.3F);
+        t.line(icx - 0.5F, icy - 4.5F, icx + 1.5F, icy + 4.0F, ic, 1.3F);
+        t.line(icx + 1.5F, icy + 4.0F, icx + 3.5F, icy, ic, 1.3F);
+        t.line(icx + 3.5F, icy, icx + 6.0F, icy, ic, 1.3F);
+        break;
+    }
+
+    t.draw_text(item.label,
+                D2D1::RectF(nr.left + 34.0F, nr.top, nr.right - 10.0F, nr.bottom),
+                active ? f_ui_12_b_.Get() : f_ui_12_.Get(),
+                active ? p.ink : p.ink_secondary, DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    const SettingsSection sec = item.section;
+    t.add_hit(nr, [this, sec] {
+      if (settings_section_ != sec) {
+        cancel_mirror_edit();
+        settings_section_ = sec;
+        right_scroll_y_ = 0.0F;
+        InvalidateRect(main_hwnd_, nullptr, FALSE);
+      }
+    });
+    y += 40.0F;
+  }
+
+  return y + 10.0F;
+}
+
+// MARK: - Settings Right Detail Pane
+
+float StudioWindowController::draw_settings_detail_pane(const RenderTarget& t,
+                                                        float x, float y,
+                                                        float w) {
+  const ThemePalette& p = *t.theme;
+  const float col_w = std::min(720.0F, w);
+  const float col_x = x + std::max(0.0F, (w - col_w) * 0.5F);
+  t.draw_text(settings_section_title(settings_section_),
+              D2D1::RectF(col_x, y, col_x + col_w, y + 28.0F),
               f_ui_20_l_.Get(), p.ink);
-  y += 34.0F;
+  y += 38.0F;
 
-  // 1. STARTUP
-  draw_section_header(t, x, y, w, "启动行为", f_ui_12_b_.Get());
-  y += 24.0F;
-  const float startup_top = y;
+  switch (settings_section_) {
+    case SettingsSection::General:
+      return draw_settings_general(t, col_x, y, col_w);
+    case SettingsSection::Display:
+      return draw_settings_display(t, col_x, y, col_w);
+    case SettingsSection::Touch:
+      return draw_settings_touch(t, col_x, y, col_w);
+    case SettingsSection::Audio:
+      return draw_settings_audio(t, col_x, y, col_w);
+    case SettingsSection::SystemEnv:
+      return draw_settings_system(t, col_x, y, col_w);
+    case SettingsSection::Updates:
+      return draw_settings_updates(t, col_x, y, col_w);
+    case SettingsSection::Diagnostics:
+      return draw_diagnostics_tab(t, col_x, y, col_w);
+  }
+  return y;
+}
+
+float StudioWindowController::draw_settings_general(const RenderTarget& t,
+                                                    float x, float y, float w) {
+  const ThemePalette& p = *t.theme;
+  const float top = y;
   const float err_h = state_.startup_error.empty() ? 0.0F : 48.0F;
-  const float startup_h = 56.0F + err_h + 56.0F + 56.0F;
-  t.fill_round(D2D1::RectF(x, startup_top, x + w, startup_top + startup_h),
-               16.0F, p.surface);
+  const float card_h = 56.0F + err_h + 56.0F + 56.0F;
+  t.fill_round(D2D1::RectF(x, top, x + w, top + card_h), 16.0F, p.surface);
 
-  y = draw_toggle_row(t, x, y, w, "登录时打开 DeskMate",
-                      state_.startup_summary, state_.launch_at_login, [this] {
-                        controller_.set_launch_at_login(
-                            !state_.launch_at_login);
+  y = draw_toggle_row(t, x, y, w, "登录时打开 DeskMate", state_.startup_summary,
+                      state_.launch_at_login, [this] {
+                        controller_.set_launch_at_login(!state_.launch_at_login);
                         refresh_now();
                       });
   if (!state_.startup_error.empty()) {
@@ -370,14 +509,132 @@ float StudioWindowController::draw_settings_tab(const RenderTarget& t, float x,
                           refresh_now();
                         }, 84.0F);
   }
-  t.stroke_round(D2D1::RectF(x, startup_top, x + w, startup_top + startup_h),
-                 16.0F, p.hairline, 1.0F);
-  y = startup_top + startup_h + 18.0F;
+  t.stroke_round(D2D1::RectF(x, top, x + w, top + card_h), 16.0F, p.hairline,
+                 1.0F);
+  return top + card_h + 16.0F;
+}
 
-  // 2. TOUCH INPUT
-  draw_section_header(t, x, y, w, "触控输入", f_ui_12_b_.Get());
-  y += 24.0F;
-  const float touch_top = y;
+float StudioWindowController::draw_settings_display(const RenderTarget& t,
+                                                    float x, float y, float w) {
+  const ThemePalette& p = *t.theme;
+  const float top = y;
+  const float choices_h =
+      (!state_.auto_virtual_display && !state_.choices.empty())
+          ? (38.0F + static_cast<float>(state_.choices.size()) * 38.0F)
+          : 0.0F;
+  const float card_h = 56.0F + 56.0F + 74.0F + 52.0F + choices_h + 52.0F;
+  t.fill_round(D2D1::RectF(x, top, x + w, top + card_h), 16.0F, p.surface);
+
+  y = draw_toggle_row(t, x, y, w, "画面推流",
+                      "编码发送扩展桌面至已连接设备（当前状态：" + state_.video +
+                          "）",
+                      state_.video_enabled, [this] {
+                        controller_.set_video_enabled(!state_.video_enabled);
+                        refresh_now();
+                      });
+  t.line(x, y, x + w, y, p.soft_hairline, 1.0F);
+
+  y = draw_toggle_row(
+      t, x, y, w, "自动匹配设备分辨率与扩展屏",
+      "连接时按设备协商分辨率编码，并优先使用未占用的扩展显示器",
+      state_.auto_virtual_display, [this] {
+        controller_.set_auto_virtual_display(!state_.auto_virtual_display);
+        refresh_now();
+      });
+  t.line(x, y, x + w, y, p.soft_hairline, 1.0F);
+
+  t.draw_text("默认扩展位置",
+              D2D1::RectF(x + 16.0F, y + 10.0F, x + 160.0F, y + 28.0F),
+              f_ui_12_b_.Get(), p.ink);
+  t.draw_text("相对 Windows 主屏的对齐方向",
+              D2D1::RectF(x + 170.0F, y + 11.0F, x + w - 16.0F, y + 28.0F),
+              f_ui_10_.Get(), p.ink_muted, DWRITE_TEXT_ALIGNMENT_TRAILING);
+  draw_position_segment_bar(t, x + 16.0F, y + 34.0F, w - 32.0F, state_.position,
+                            [this](DisplayPosition pos) {
+                              controller_.set_default_position(pos);
+                              refresh_now();
+                            });
+  y += 74.0F;
+  t.line(x, y, x + w, y, p.soft_hairline, 1.0F);
+
+  t.draw_text("输出帧率",
+              D2D1::RectF(x + 16.0F, y + 9.0F, x + 160.0F, y + 27.0F),
+              f_ui_12_b_.Get(), p.ink);
+  t.draw_text("在客户端设备 DeskMate 设置中切换目标帧率",
+              D2D1::RectF(x + 16.0F, y + 28.0F, x + w - 170.0F, y + 46.0F),
+              f_ui_10_.Get(), p.ink_muted);
+  t.draw_text(
+      state_.negotiated_refresh_label.empty()
+          ? "跟随客户端"
+          : ("跟随客户端 · " + state_.negotiated_refresh_label),
+      D2D1::RectF(x + w - 170.0F, y, x + w - 16.0F, y + 52.0F),
+      f_mono_10_.Get(), p.ink_secondary, DWRITE_TEXT_ALIGNMENT_TRAILING,
+      DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
+  y += 52.0F;
+
+  if (!state_.auto_virtual_display && !state_.choices.empty()) {
+    t.line(x, y, x + w, y, p.soft_hairline, 1.0F);
+    t.draw_text("选择物理 / 虚拟显示器",
+                D2D1::RectF(x + 16.0F, y + 9.0F, x + 220.0F, y + 27.0F),
+                f_ui_12_b_.Get(), p.ink);
+    t.draw_text(state_.source,
+                D2D1::RectF(x + 220.0F, y + 10.0F, x + w - 16.0F, y + 27.0F),
+                f_mono_10_.Get(), p.ink_secondary,
+                DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+                true);
+    y += 34.0F;
+    for (const auto& ch : state_.choices) {
+      const bool sel = (state_.selected_monitor == ch.handle);
+      const D2D1_RECT_F cr =
+          D2D1::RectF(x + 16.0F, y, x + w - 16.0F, y + 32.0F);
+      t.fill_round(cr, 10.0F, sel ? p.accent_soft : p.subtle);
+      t.stroke_round(cr, 10.0F, sel ? p.accent_border : p.soft_hairline, 1.0F);
+      const float cy = (cr.top + cr.bottom) * 0.5F;
+      t.fill_circle(cr.left + 14.0F, cy, sel ? 3.5F : 3.0F,
+                    sel ? p.accent : p.hairline);
+      t.draw_text(
+          ch.title,
+          D2D1::RectF(cr.left + 26.0F, cr.top, cr.right - 74.0F, cr.bottom),
+          sel ? f_ui_11_b_.Get() : f_ui_11_.Get(), sel ? p.accent : p.ink,
+          DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+          true);
+      if (sel) {
+        t.draw_text("当前使用",
+                    D2D1::RectF(cr.right - 70.0F, cr.top, cr.right - 12.0F,
+                                cr.bottom),
+                    f_ui_10_b_.Get(), p.accent, DWRITE_TEXT_ALIGNMENT_TRAILING,
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+      }
+      t.add_hit(cr, [this, h = ch.handle] {
+        controller_.choose_monitor(h);
+        refresh_now();
+      });
+      y += 38.0F;
+    }
+    y += 4.0F;
+  }
+
+  t.line(x, y, x + w, y, p.soft_hairline, 1.0F);
+  t.draw_text("Windows 显示设置",
+              D2D1::RectF(x + 16.0F, y + 9.0F, x + 220.0F, y + 27.0F),
+              f_ui_12_b_.Get(), p.ink);
+  t.draw_text("如需扩展屏幕而非镜像主屏，可在系统中配置多显示器或安装 IddCx 虚拟屏驱动。",
+              D2D1::RectF(x + 16.0F, y + 28.0F, x + w - 124.0F, y + 46.0F),
+              f_ui_10_.Get(), p.ink_muted, DWRITE_TEXT_ALIGNMENT_LEADING,
+              DWRITE_PARAGRAPH_ALIGNMENT_NEAR, true);
+  draw_secondary_button(t, x + w - 116.0F, y + 11.0F, "显示设置",
+                        f_ui_11_b_.Get(),
+                        [] { open_shell_target(L"ms-settings:display"); },
+                        100.0F);
+  t.stroke_round(D2D1::RectF(x, top, x + w, top + card_h), 16.0F, p.hairline,
+                 1.0F);
+  return top + card_h + 16.0F;
+}
+
+float StudioWindowController::draw_settings_touch(const RenderTarget& t,
+                                                  float x, float y, float w) {
+  const ThemePalette& p = *t.theme;
+  const float top = y;
   const auto gestures = touch_mode_gesture_rows(state_.touch_input_mode);
   const auto guidance = touch_mode_trackpad_guidance(state_.touch_input_mode);
   const bool show_cap_row =
@@ -392,9 +649,8 @@ float StudioWindowController::draw_settings_tab(const RenderTarget& t, float x,
     detail_h += static_cast<float>(guidance.size()) * 22.0F + 20.0F;
   }
 
-  const float touch_h = 56.0F + 56.0F + detail_h;
-  t.fill_round(D2D1::RectF(x, touch_top, x + w, touch_top + touch_h), 16.0F,
-               p.surface);
+  const float card_h = 56.0F + 56.0F + detail_h;
+  t.fill_round(D2D1::RectF(x, top, x + w, top + card_h), 16.0F, p.surface);
   y = draw_toggle_row(
       t, x, y, w, "平板触控回传",
       "选择 Windows 如何接收客户端触控；支持按场景切换触控模式并实时生效。",
@@ -476,114 +732,80 @@ float StudioWindowController::draw_settings_tab(const RenderTarget& t, float x,
       gy += 20.0F;
     }
   }
-  t.stroke_round(D2D1::RectF(x, touch_top, x + w, touch_top + touch_h), 16.0F,
-                 p.hairline, 1.0F);
-  y = touch_top + touch_h + 18.0F;
+  t.stroke_round(D2D1::RectF(x, top, x + w, top + card_h), 16.0F, p.hairline,
+                 1.0F);
+  return top + card_h + 16.0F;
+}
 
-  // 3. VIRTUAL DISPLAY & SOURCE
-  draw_section_header(t, x, y, w, "虚拟显示器与输入源", f_ui_12_b_.Get());
-  y += 24.0F;
-  const float disp_top = y;
-  const float choices_h =
-      (!state_.auto_virtual_display && !state_.choices.empty())
-          ? (38.0F + static_cast<float>(state_.choices.size()) * 38.0F)
-          : 0.0F;
-  const float disp_h = 56.0F + 74.0F + choices_h + 52.0F;
-  t.fill_round(D2D1::RectF(x, disp_top, x + w, disp_top + disp_h), 16.0F,
-               p.surface);
-  y = draw_toggle_row(
-      t, x, y, w, "自动匹配设备分辨率与扩展屏",
-      "连接时按设备协商分辨率编码，并优先使用未占用的扩展显示器",
-      state_.auto_virtual_display, [this] {
-        controller_.set_auto_virtual_display(!state_.auto_virtual_display);
-        refresh_now();
-      });
-  t.line(x, y, x + w, y, p.soft_hairline, 1.0F);
-
-  t.draw_text("默认扩展位置",
-              D2D1::RectF(x + 16.0F, y + 10.0F, x + 160.0F, y + 28.0F),
-              f_ui_12_b_.Get(), p.ink);
-  t.draw_text("相对 Windows 主屏的对齐方向",
-              D2D1::RectF(x + 170.0F, y + 11.0F, x + w - 16.0F, y + 28.0F),
-              f_ui_10_.Get(), p.ink_muted, DWRITE_TEXT_ALIGNMENT_TRAILING);
-  draw_position_segment_bar(t, x + 16.0F, y + 34.0F, w - 32.0F,
-                            state_.position, [this](DisplayPosition pos) {
-                              controller_.set_default_position(pos);
-                              refresh_now();
-                            });
-  y += 74.0F;
-
-  if (!state_.auto_virtual_display && !state_.choices.empty()) {
-    t.line(x, y, x + w, y, p.soft_hairline, 1.0F);
-    t.draw_text("选择物理 / 虚拟显示器",
-                D2D1::RectF(x + 16.0F, y + 9.0F, x + 220.0F, y + 27.0F),
-                f_ui_12_b_.Get(), p.ink);
-    t.draw_text(state_.source,
-                D2D1::RectF(x + 220.0F, y + 10.0F, x + w - 16.0F, y + 27.0F),
-                f_mono_10_.Get(), p.ink_secondary,
-                DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
-                true);
-    y += 34.0F;
-    for (const auto& ch : state_.choices) {
-      const bool sel = (state_.selected_monitor == ch.handle);
-      const D2D1_RECT_F cr =
-          D2D1::RectF(x + 16.0F, y, x + w - 16.0F, y + 32.0F);
-      t.fill_round(cr, 10.0F, sel ? p.accent_soft : p.subtle);
-      t.stroke_round(cr, 10.0F, sel ? p.accent_border : p.soft_hairline, 1.0F);
-      const float cy = (cr.top + cr.bottom) * 0.5F;
-      if (sel) {
-        t.fill_circle(cr.left + 14.0F, cy, 3.5F, p.accent);
-      } else {
-        t.fill_circle(cr.left + 14.0F, cy, 3.0F, p.hairline);
-      }
-      t.draw_text(
-          ch.title,
-          D2D1::RectF(cr.left + 26.0F, cr.top, cr.right - 74.0F, cr.bottom),
-          sel ? f_ui_11_b_.Get() : f_ui_11_.Get(), sel ? p.accent : p.ink,
-          DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-          true);
-      if (sel) {
-        t.draw_text("当前使用",
-                    D2D1::RectF(cr.right - 70.0F, cr.top, cr.right - 12.0F,
-                                cr.bottom),
-                    f_ui_10_b_.Get(), p.accent, DWRITE_TEXT_ALIGNMENT_TRAILING,
-                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-      }
-      t.add_hit(cr, [this, h = ch.handle] {
-        controller_.choose_monitor(h);
-        refresh_now();
-      });
-      y += 38.0F;
+float StudioWindowController::draw_settings_audio(const RenderTarget& t,
+                                                  float x, float y, float w) {
+  const ThemePalette& p = *t.theme;
+  std::string targets_names;
+  for (const auto& s : state_.active_sessions) {
+    if (!s.device_id.empty() &&
+        state_.audio_target_device_ids.count(s.device_id) != 0) {
+      if (!targets_names.empty()) targets_names += "、";
+      targets_names += s.device_name;
     }
-    y += 4.0F;
   }
+  const bool has_err = !state_.audio_error.empty();
+  const float top = y;
+  const float card_h = 58.0F + 56.0F + (has_err ? 36.0F : 0.0F);
+  t.fill_round(D2D1::RectF(x, top, x + w, top + card_h), 16.0F, p.surface);
 
-  t.line(x, y, x + w, y, p.soft_hairline, 1.0F);
-  t.draw_text("Windows 显示设置",
-              D2D1::RectF(x + 16.0F, y + 9.0F, x + 220.0F, y + 27.0F),
+  t.draw_text("音频输出状态",
+              D2D1::RectF(x + 16.0F, y + 9.0F, x + 124.0F, y + 27.0F),
               f_ui_12_b_.Get(), p.ink);
-  t.draw_text("如需扩展屏幕而非镜像主屏，可在系统中配置多显示器或安装 IddCx 虚拟屏驱动。",
-              D2D1::RectF(x + 16.0F, y + 28.0F, x + w - 124.0F, y + 46.0F),
-              f_ui_10_.Get(), p.ink_muted, DWRITE_TEXT_ALIGNMENT_LEADING,
+  const std::string badge =
+      state_.audio_active
+          ? (state_.audio_mute_host ? "设备端播放 · 本机静音"
+                                    : "设备端 + 本机同播")
+          : "仅电脑本机";
+  draw_status_badge(t, x + 120.0F, y + 8.0F, badge,
+                    state_.audio_active ? Tone::Accent : Tone::Neutral,
+                    f_ui_10_b_.Get());
+  const std::string sub =
+      targets_names.empty()
+          ? "在首页左侧设备列表点击扬声器图标，即可随时切换是否向对应设备输出音频。"
+          : ("当前输出目标：" + targets_names);
+  t.draw_text(sub, D2D1::RectF(x + 16.0F, y + 32.0F, x + w - 16.0F, y + 52.0F),
+              f_ui_11_.Get(), p.ink_muted, DWRITE_TEXT_ALIGNMENT_LEADING,
               DWRITE_PARAGRAPH_ALIGNMENT_NEAR, true);
-  draw_secondary_button(
-      t, x + w - 116.0F, y + 11.0F, "显示设置", f_ui_11_b_.Get(),
-      [] { open_shell_target(L"ms-settings:display"); }, 100.0F);
-  t.stroke_round(D2D1::RectF(x, disp_top, x + w, disp_top + disp_h), 16.0F,
-                 p.hairline, 1.0F);
-  y = disp_top + disp_h + 18.0F;
+  y += 58.0F;
+  t.line(x, y, x + w, y, p.soft_hairline, 1.0F);
 
-  // 4. SYSTEM CAPABILITIES & DRIVER
-  draw_section_header(t, x, y, w, "系统环境与驱动", f_ui_12_b_.Get());
-  y += 24.0F;
-  const float sys_top = y;
-  const float sys_h = 208.0F;
-  t.fill_round(D2D1::RectF(x, sys_top, x + w, sys_top + sys_h), 16.0F,
-               p.surface);
+  y = draw_toggle_row(
+      t, x, y, w, "路由时本机静音",
+      "向已连接设备输出电脑音频时自动静音本机扬声器；全部关闭后自动恢复。",
+      state_.audio_mute_host, [this] {
+        controller_.set_audio_mute_host(!state_.audio_mute_host);
+        refresh_now();
+      });
+
+  if (has_err) {
+    t.line(x, y, x + w, y, p.soft_hairline, 1.0F);
+    t.fill_rect(D2D1::RectF(x + 1.0F, y, x + w - 1.0F, y + 35.0F),
+                p.warning_wash);
+    t.draw_text(state_.audio_error,
+                D2D1::RectF(x + 16.0F, y, x + w - 16.0F, y + 36.0F),
+                f_ui_11_.Get(), p.warning, DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
+  }
+  t.stroke_round(D2D1::RectF(x, top, x + w, top + card_h), 16.0F, p.hairline,
+                 1.0F);
+  return top + card_h + 16.0F;
+}
+
+float StudioWindowController::draw_settings_system(const RenderTarget& t,
+                                                   float x, float y, float w) {
+  const ThemePalette& p = *t.theme;
+  const float top = y;
+  const float card_h = 208.0F;
+  t.fill_round(D2D1::RectF(x, top, x + w, top + card_h), 16.0F, p.surface);
   auto sys_row = [&](int idx, const char* title, const char* badge, Tone tone,
                      const std::string& detail, const char* btn_label,
                      std::function<void()> on_btn) {
-    const float ry = sys_top + idx * 52.0F;
+    const float ry = top + idx * 52.0F;
     if (idx > 0) t.line(x, ry, x + w, ry, p.soft_hairline, 1.0F);
     t.draw_text(title, D2D1::RectF(x + 16.0F, ry + 8.0F, x + 132.0F, ry + 26.0F),
                 f_ui_12_b_.Get(), p.ink);
@@ -597,8 +819,8 @@ float StudioWindowController::draw_settings_tab(const RenderTarget& t, float x,
                             f_ui_11_.Get(), std::move(on_btn), 100.0F);
     }
   };
-  sys_row(0, "画面采集编码",
-          state_.hevc_available ? "HEVC / H.264" : "H.264", Tone::Positive,
+  sys_row(0, "画面采集编码", state_.hevc_available ? "HEVC / H.264" : "H.264",
+          Tone::Positive,
           "DXGI Desktop Duplication + Media Foundation 硬件/软件回退", nullptr,
           {});
   const std::string vdd_badge =
@@ -631,8 +853,7 @@ float StudioWindowController::draw_settings_tab(const RenderTarget& t, float x,
               ? "支持 Win32 多点触摸注入 (InitializeTouchInjection) 与键鼠映射"
               : "支持 SendInput 全桌面鼠标、滚轮与手势快捷键映射",
           nullptr, {});
-  sys_row(3, "USB AOA 驱动",
-          state_.driver_missing ? "待绑定 WinUSB" : "就绪",
+  sys_row(3, "USB AOA 驱动", state_.driver_missing ? "待绑定 WinUSB" : "就绪",
           state_.driver_missing ? Tone::Warning : Tone::Positive,
           state_.driver_missing
               ? (!state_.driver_hint.empty()
@@ -649,13 +870,14 @@ float StudioWindowController::draw_settings_tab(const RenderTarget& t, float x,
             }
           });
 
-  t.stroke_round(D2D1::RectF(x, sys_top, x + w, sys_top + sys_h), 16.0F,
-                 p.hairline, 1.0F);
-  y = sys_top + sys_h + 18.0F;
+  t.stroke_round(D2D1::RectF(x, top, x + w, top + card_h), 16.0F, p.hairline,
+                 1.0F);
+  return top + card_h + 16.0F;
+}
 
-  // 5. UPDATES
-  draw_section_header(t, x, y, w, "软件更新", f_ui_12_b_.Get());
-  y += 24.0F;
+float StudioWindowController::draw_settings_updates(const RenderTarget& t,
+                                                    float x, float y, float w) {
+  const ThemePalette& p = *t.theme;
   const auto& upd = state_.update;
   const bool upd_busy =
       (upd.phase == UpdatePhase::Checking ||
@@ -969,7 +1191,7 @@ float StudioWindowController::draw_settings_tab(const RenderTarget& t, float x,
                         }, 110.0F);
   } else {
     draw_secondary_button(t, x + w - 126.0F, y + 14.0F, "一键清理旧文件",
-                          f_ui_11_.Get(), [this] {
+                          f_ui_11_b_.Get(), [this] {
                             controller_.cleanup_legacy_update_files();
                             refresh_now();
                           }, 110.0F);
@@ -977,7 +1199,7 @@ float StudioWindowController::draw_settings_tab(const RenderTarget& t, float x,
 
   t.stroke_round(D2D1::RectF(x, upd_top, x + w, upd_top + upd_h), 16.0F,
                  p.hairline, 1.0F);
-  return upd_top + upd_h + 12.0F;
+  return upd_top + upd_h + 16.0F;
 }
 
 }  // namespace deskmate::windows::studio_ui

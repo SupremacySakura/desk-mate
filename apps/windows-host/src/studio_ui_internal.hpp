@@ -45,16 +45,6 @@ constexpr UINT kCmdTrayCopyStatus = 1003;
 constexpr UINT kCmdTrayQuit = 1004;
 
 constexpr UINT kCmdTouchModeBase = 2000;
-constexpr UINT kCmdDevPosAuto = 3000;
-constexpr UINT kCmdDevPosRight = 3001;
-constexpr UINT kCmdDevPosLeft = 3002;
-constexpr UINT kCmdDevPosTop = 3003;
-constexpr UINT kCmdDevPosBottom = 3004;
-constexpr UINT kCmdDevDisconnect = 3010;
-constexpr UINT kCmdDevRename = 3011;
-constexpr UINT kCmdDevCopyId = 3012;
-constexpr UINT kCmdDevRemove = 3013;
-constexpr UINT kCmdDevReconnect = 3014;
 
 constexpr DWORD kDwmUseImmersiveDarkMode = 20;
 constexpr DWORD kDwmWindowCornerPreference = 33;
@@ -66,11 +56,19 @@ constexpr GUID kUsbDeviceInterfaceGuid = {
     0x11D2,
     {0x90, 0x1F, 0x00, 0xC0, 0x4F, 0xB9, 0x51, 0xED}};
 
-enum class UiTab {
-  Display = 0,
-  Devices = 1,
-  Settings = 2,
-  Diagnostics = 3,
+enum class RootMode {
+  Home = 0,
+  Settings = 1,
+};
+
+enum class SettingsSection {
+  General = 0,
+  Display = 1,
+  Touch = 2,
+  Audio = 3,
+  SystemEnv = 4,
+  Updates = 5,
+  Diagnostics = 6,
 };
 
 enum class Tone {
@@ -112,6 +110,17 @@ struct ThemePalette {
   D2D1_COLOR_F danger_wash{};
   D2D1_COLOR_F danger_border{};
   D2D1_COLOR_F knob_white{};
+};
+
+struct DeviceMenuState {
+  std::string key;
+  std::string device_id;
+  std::string display_name;
+  bool allowed{true};
+  std::optional<DisplayPosition> preferred_position;
+  std::uint64_t active_link_id{0};
+  bool can_reconnect{false};
+  D2D1_RECT_F anchor_rect{};
 };
 
 D2D1_COLOR_F rgb(std::uint32_t hex, float alpha = 1.0F);
@@ -171,6 +180,8 @@ struct RenderTarget {
   void stroke_round(const D2D1_RECT_F& r, float radius, D2D1_COLOR_F c,
                     float width = 1.0F, bool dashed = false) const;
   void fill_circle(float cx, float cy, float r, D2D1_COLOR_F c) const;
+  void stroke_circle(float cx, float cy, float r, D2D1_COLOR_F c,
+                     float width = 1.2F) const;
   void line(float x1, float y1, float x2, float y2, D2D1_COLOR_F c,
             float width = 1.0F, bool dashed = false) const;
   void draw_text(const std::string& text, const D2D1_RECT_F& r,
@@ -189,6 +200,23 @@ void draw_dual_display_glyph(const RenderTarget& t, float x, float y,
                              float size, bool linked, bool streaming);
 void draw_device_glyph(const RenderTarget& t, float x, float y, float size,
                        bool active, bool allowed);
+void draw_platform_glyph(const RenderTarget& t, float x, float y, float size,
+                         deskmate::protocol::ClientPlatform platform,
+                         bool active, bool dimmed);
+void draw_speaker_icon(const RenderTarget& t, float cx, float cy, float size,
+                       bool enabled, D2D1_COLOR_F color);
+void draw_display_icon(const RenderTarget& t, float cx, float cy, float size,
+                       D2D1_COLOR_F color);
+void draw_touch_icon(const RenderTarget& t, float cx, float cy, float size,
+                     D2D1_COLOR_F color);
+void draw_gear_icon(const RenderTarget& t, float cx, float cy, float size,
+                    D2D1_COLOR_F color);
+void draw_power_icon(const RenderTarget& t, float cx, float cy, float size,
+                     D2D1_COLOR_F color);
+void draw_refresh_icon(const RenderTarget& t, float cx, float cy, float size,
+                       D2D1_COLOR_F color);
+void draw_ellipsis_icon(const RenderTarget& t, float cx, float cy,
+                        D2D1_COLOR_F color);
 float draw_status_badge(const RenderTarget& t, float x, float y,
                         const std::string& text, Tone tone,
                         IDWriteTextFormat* fmt);
@@ -232,7 +260,8 @@ class StudioWindowController {
   void update_refresh_timer();
   void show_tray_context_menu();
   void show_touch_mode_menu(HWND anchor_hwnd, float dip_x, float dip_y);
-  void show_device_menu(const PairedDevice& dev, float dip_x, float dip_y);
+  void open_device_dropdown(const DeviceMenuState& menu);
+  void close_device_dropdown();
   void begin_rename(const std::string& id, const std::string& initial);
   void commit_rename();
   void cancel_rename();
@@ -254,18 +283,36 @@ class StudioWindowController {
   void request_quit();
   bool ensure_main_rt();
   bool ensure_pop_rt();
-  std::string usb_channel_summary() const;
   void paint_main();
 
+  // Left sidebar (Oink-style)
+  float draw_home_sidebar(const RenderTarget& t, float x, float y, float w);
+  float draw_settings_sidebar(const RenderTarget& t, float x, float y, float w);
+  void draw_sidebar_footer(const RenderTarget& t, float x, float y, float w,
+                           float h);
+  float draw_inline_rename_row(const RenderTarget& t, float x, float y,
+                               float w);
+  void draw_device_dropdown_overlay(const RenderTarget& t, float win_w,
+                                    float win_h);
+
+  // Right pane: Home minimalist topology & callouts
   std::string topology_role_label(const TopologyDisplayItem& item) const;
-  float draw_topology_card(const RenderTarget& t, float x, float y, float w);
-  float draw_overview_tab(const RenderTarget& t, float x, float y, float w);
-  float draw_audio_routing_card(const RenderTarget& t, float x, float y,
-                                float w);
-  float draw_active_session_card(const RenderTarget& t, float x, float y,
-                                 float w, const ActiveSessionView& s);
-  float draw_devices_tab(const RenderTarget& t, float x, float y, float w);
-  float draw_settings_tab(const RenderTarget& t, float x, float y, float w);
+  std::vector<std::uint32_t> selected_group_display_ids(
+      const std::vector<TopologyDisplayItem>& items) const;
+  float draw_topology_card(const RenderTarget& t, float x, float y, float w,
+                           float h);
+  float draw_home_canvas_pane(const RenderTarget& t, float x, float y, float w,
+                              float h);
+
+  // Right pane: Settings categorized detail
+  float draw_settings_detail_pane(const RenderTarget& t, float x, float y,
+                                  float w);
+  float draw_settings_general(const RenderTarget& t, float x, float y, float w);
+  float draw_settings_display(const RenderTarget& t, float x, float y, float w);
+  float draw_settings_touch(const RenderTarget& t, float x, float y, float w);
+  float draw_settings_audio(const RenderTarget& t, float x, float y, float w);
+  float draw_settings_system(const RenderTarget& t, float x, float y, float w);
+  float draw_settings_updates(const RenderTarget& t, float x, float y, float w);
   float draw_diagnostics_tab(const RenderTarget& t, float x, float y, float w);
   float draw_toggle_row(const RenderTarget& t, float x, float y, float w,
                         const std::string& title, const std::string& sub,
@@ -288,7 +335,8 @@ class StudioWindowController {
   StudioRenderer res_;
   ThemePalette theme_{};
   HostUiState state_;
-  UiTab tab_{UiTab::Display};
+  RootMode root_mode_{RootMode::Home};
+  SettingsSection settings_section_{SettingsSection::General};
 
   HWND main_hwnd_{nullptr};
   HWND popover_hwnd_{nullptr};
@@ -302,6 +350,9 @@ class StudioWindowController {
   bool last_tray_streaming_{false};
   bool quitting_{false};
   bool copied_feedback_{false};
+
+  std::optional<DeviceMenuState> open_device_menu_;
+  D2D1_RECT_F open_menu_panel_rect_{};
 
   std::string renaming_device_id_;
   D2D1_RECT_F rename_box_rect_{};
@@ -338,11 +389,20 @@ class StudioWindowController {
   float pop_mouse_x_{-1.0F}, pop_mouse_y_{-1.0F};
   bool pop_mouse_down_{false};
   int pop_hover_index_{-1};
+
+  D2D1_RECT_F sidebar_viewport_rect_{};
+  float sidebar_scroll_y_{0.0F};
+  float sidebar_max_scroll_{0.0F};
   D2D1_RECT_F right_viewport_rect_{};
   float right_scroll_y_{0.0F};
   float right_max_scroll_{0.0F};
 
+  // Topology selection & drag state (0 = local host, >0 = session link_id)
+  std::uint64_t topo_selected_device_link_id_{0};
   D2D1_RECT_F topo_canvas_rect_{};
+  D2D1_RECT_F topo_refresh_btn_rect_{};
+  D2D1_RECT_F topo_group_box_rect_{};
+  bool topo_group_box_valid_{false};
   TopologyViewport topo_viewport_{};
   std::vector<TopologyDisplayItem> topo_base_items_;
   std::vector<TopologyDisplayItem> topo_drag_start_;
@@ -351,7 +411,9 @@ class StudioWindowController {
   std::vector<std::pair<std::uint32_t, D2D1_RECT_F>> topo_tile_rects_;
   std::uint32_t topo_selected_display_id_{0};
   std::uint32_t topo_drag_candidate_id_{0};
+  std::vector<std::uint32_t> topo_drag_group_ids_;
   bool topo_dragging_{false};
+  bool topo_dragging_group_{false};
   bool topo_swap_preview_{false};
   float topo_drag_press_x_{0.0F};
   float topo_drag_press_y_{0.0F};

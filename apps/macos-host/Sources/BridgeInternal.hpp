@@ -291,6 +291,7 @@ struct DeviceLink : public std::enable_shared_from_this<DeviceLink> {
   std::mutex snapshot_mutex;
   std::string cached_state{"idle"};
   std::string cached_negotiated{"none"};
+  std::string cached_client_platform{"unknown"};
   bool cached_input_enabled{false};
   deskmate::macos_bridge::UsbDeviceIdentity active_device{};
   bool active_device_valid{false};

@@ -29,6 +29,8 @@ inline constexpr std::uint64_t kAoaInitialIdrTimeoutNs = 10'000'000'000ULL;
 
 [[nodiscard]] deskmate::protocol::DeviceSessionConfig make_device_session_config(
     std::uint32_t session_nonce, std::uint16_t width, std::uint16_t height,
-    std::uint16_t refresh_hz, bool prefer_hevc);
+    std::uint16_t refresh_hz, bool prefer_hevc,
+    deskmate::protocol::ClientPlatform client_platform =
+        deskmate::protocol::ClientPlatform::Unknown);
 
 }  // namespace deskmate::platform

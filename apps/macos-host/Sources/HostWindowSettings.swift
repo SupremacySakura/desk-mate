@@ -2,526 +2,394 @@ import AppKit
 import SwiftUI
 
 extension HostWindow {
-    // MARK: - Settings Page
+    // MARK: - Settings Left Sidebar (Oink-style Category List)
 
-    var settingsContent: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            Text("显示与启动设置")
-                .font(.system(size: 17, weight: .semibold))
+    var settingsSidebarContent: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Button {
+                model.rootMode = .home
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "arrow.left")
+                        .font(.system(size: 12.5, weight: .semibold))
+                    Text("设置")
+                        .font(.system(size: 14, weight: .semibold))
+                    Spacer(minLength: 0)
+                }
                 .foregroundStyle(StudioPalette.ink)
-
-            // Startup Behavior
-            VStack(alignment: .leading, spacing: 8) {
-                StudioSectionHeader(title: "启动行为")
-
-                VStack(spacing: 0) {
-                    controlToggleRow(
-                        title: "登录时打开 DeskMate",
-                        subtitle: state.loginItemSummary.isEmpty ? "配置 macOS 登录项，登录系统时自动启动应用。" : state.loginItemSummary,
-                        isOn: state.launchAtLogin,
-                        action: { setLaunchAtLogin(!state.launchAtLogin) }
-                    )
-
-                    if state.loginItemNeedsApproval || (state.loginItemError?.isEmpty == false) {
-                        Rectangle().fill(StudioPalette.softHairline).frame(height: 1.0)
-
-                        HStack(spacing: 10) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(state.loginItemNeedsApproval ? "需要在系统登录项中批准" : "登录项注册错误")
-                                    .font(.system(size: 12, weight: .semibold))
-                                    .foregroundStyle(StudioPalette.ink)
-
-                                if let err = state.loginItemError, !err.isEmpty {
-                                    Text(err)
-                                        .font(.system(size: 11, design: .monospaced))
-                                        .foregroundStyle(StudioPalette.inkSecondary)
-                                        .fixedSize(horizontal: false, vertical: true)
-                                }
-                            }
-
-                            Spacer(minLength: 8)
-
-                            Button("打开登录项设置") {
-                                openLoginItemsSettings()
-                            }
-                            .buttonStyle(StudioSecondaryButtonStyle())
-                        }
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 10)
-                        .background(StudioPalette.warningWash)
-                    }
-
-                    Rectangle().fill(StudioPalette.softHairline).frame(height: 1.0)
-
-                    controlToggleRow(
-                        title: "打开应用后自动启动服务",
-                        subtitle: "与上方登录项同时开启后，登录 Mac 即可自动提供 USB 扩展串流服务。",
-                        isOn: state.autoStartService,
-                        action: { setAutoStartService(!state.autoStartService) }
-                    )
-
-                    Rectangle().fill(StudioPalette.softHairline).frame(height: 1.0)
-
-                    HStack(spacing: 12) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            HStack(spacing: 8) {
-                                Text("当前串流服务")
-                                    .font(.system(size: 13, weight: .medium))
-                                    .foregroundStyle(StudioPalette.ink)
-
-                                StudioStatusBadge(
-                                    text: state.serviceRunning ? "运行中" : "已停止",
-                                    tone: state.serviceRunning ? .positive : .neutral
-                                )
-                            }
-
-                            Text(state.serviceRunning ? "正在监听 USB 平板连接并管理虚拟显示器" : "服务已停止，不会自动接管 USB 设备")
-                                .font(.system(size: 11.5))
-                                .foregroundStyle(StudioPalette.inkMuted)
-                        }
-
-                        Spacer(minLength: 10)
-
-                        if state.serviceRunning {
-                            Button("停止服务") { setServiceRunning(false) }
-                                .buttonStyle(StudioSecondaryButtonStyle())
-                        } else {
-                            Button("启动服务") { setServiceRunning(true) }
-                                .buttonStyle(StudioPrimaryButtonStyle())
-                        }
-                    }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 11)
-                }
-                .background(StudioPalette.cardSurface)
-                .clipShape(RoundedRectangle(cornerRadius: StudioPalette.cardRadius, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: StudioPalette.cardRadius, style: .continuous)
-                        .stroke(StudioPalette.hairline, lineWidth: 1.0)
-                )
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
 
-            touchInputSection
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(spacing: 3) {
+                    ForEach(SettingsSection.allCases) { section in
+                        let active = (model.settingsSection == section)
+                        Button {
+                            model.settingsSection = section
+                        } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: section.iconName)
+                                    .font(.system(size: 13, weight: active ? .semibold : .regular))
+                                    .foregroundStyle(active ? StudioPalette.ink : StudioPalette.inkSecondary)
+                                    .frame(width: 18, alignment: .center)
 
-            // Virtual Display & Source
-            VStack(alignment: .leading, spacing: 8) {
-                StudioSectionHeader(title: "虚拟显示器与输入源")
+                                Text(section.rawValue)
+                                    .font(.system(size: 13, weight: active ? .semibold : .regular))
+                                    .foregroundStyle(active ? StudioPalette.ink : StudioPalette.inkSecondary)
 
-                VStack(spacing: 0) {
-                    controlToggleRow(
-                        title: "自动匹配设备生成虚拟屏",
-                        subtitle: "连接时读取平板比例创建 HiDPI 扩展屏，断开后自动销毁",
-                        isOn: state.autoVirtualDisplay,
-                        action: { setAutoVirtual(!state.autoVirtualDisplay) }
-                    )
-
-                    Rectangle().fill(StudioPalette.softHairline).frame(height: 1.0)
-
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack(spacing: 8) {
-                            Text("默认扩展位置")
-                                .font(.system(size: 13, weight: .medium))
-                                .foregroundStyle(StudioPalette.ink)
-                            Spacer(minLength: 8)
-                            Text("相对 Mac 主屏的对齐方向")
-                                .font(.system(size: 11))
-                                .foregroundStyle(StudioPalette.inkMuted)
-                        }
-
-                        HStack(spacing: 8) {
-                            ForEach(DisplayPosition.allCases, id: \.self) { pos in
-                                StudioSegmentOption(
-                                    title: pos.shortLabel,
-                                    active: state.position == pos,
-                                    expand: true,
-                                    action: { setDefaultPosition(pos) }
-                                )
+                                Spacer(minLength: 0)
                             }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8.5)
+                            .background(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .fill(active ? StudioPalette.subtleSurface : Color.clear)
+                            )
+                            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                         }
-                    }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 11)
-
-                    if !state.autoVirtualDisplay {
-                        Rectangle().fill(StudioPalette.softHairline).frame(height: 1.0)
-
-                        VStack(alignment: .leading, spacing: 8) {
-                            HStack {
-                                Text(state.fixedSource ? "固定输出显示源" : "选择现有物理 / 虚拟显示器")
-                                    .font(.system(size: 12.5, weight: .medium))
-                                    .foregroundStyle(StudioPalette.ink)
-                                Spacer()
-                                Text(state.source)
-                                    .font(.system(size: 11.5, design: .monospaced))
-                                    .foregroundStyle(StudioPalette.inkSecondary)
-                            }
-
-                            if !state.fixedSource && !state.choices.isEmpty {
-                                VStack(spacing: 6) {
-                                    ForEach(state.choices) { choice in
-                                        let selected = (state.selected == choice.id)
-                                        Button {
-                                            chooseSource(choice.id)
-                                        } label: {
-                                            HStack(spacing: 8) {
-                                                Circle()
-                                                    .fill(selected ? StudioPalette.accent : Color.clear)
-                                                    .frame(width: 7, height: 7)
-                                                    .overlay(
-                                                        Circle()
-                                                            .stroke(selected ? StudioPalette.accent : StudioPalette.inkMuted, lineWidth: 1.0)
-                                                    )
-
-                                                Text(choice.title)
-                                                    .font(.system(size: 12, weight: selected ? .medium : .regular))
-                                                    .foregroundStyle(selected ? StudioPalette.accent : StudioPalette.ink)
-
-                                                Spacer()
-
-                                                if selected {
-                                                    Text("当前使用")
-                                                        .font(.system(size: 11, weight: .medium))
-                                                        .foregroundStyle(StudioPalette.accent)
-                                                }
-                                            }
-                                            .padding(.horizontal, 12)
-                                            .padding(.vertical, 8)
-                                            .background(
-                                                RoundedRectangle(cornerRadius: StudioPalette.cornerRadius, style: .continuous)
-                                                    .fill(selected ? StudioPalette.accentSoft : StudioPalette.subtleSurface)
-                                            )
-                                            .overlay(
-                                                RoundedRectangle(cornerRadius: StudioPalette.cornerRadius, style: .continuous)
-                                                    .stroke(selected ? StudioPalette.accentBorder : StudioPalette.softHairline, lineWidth: 1.0)
-                                            )
-                                            .contentShape(Rectangle())
-                                        }
-                                        .buttonStyle(.plain)
-                                    }
-                                }
-                            }
-                        }
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 12)
+                        .buttonStyle(.plain)
                     }
                 }
-                .background(StudioPalette.cardSurface)
-                .clipShape(RoundedRectangle(cornerRadius: StudioPalette.cardRadius, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: StudioPalette.cardRadius, style: .continuous)
-                        .stroke(StudioPalette.hairline, lineWidth: 1.0)
-                )
+                .padding(.horizontal, 10)
+                .padding(.bottom, 12)
             }
+        }
+        .padding(.top, 2)
+    }
 
-            // Permissions
-            VStack(alignment: .leading, spacing: 8) {
-                StudioSectionHeader(title: "系统权限")
+    // MARK: - Settings Right Detail Pane
 
-                VStack(spacing: 0) {
-                    permissionRow(
-                        title: "屏幕录制",
-                        granted: state.screenPermission,
-                        detail: state.screenPermission
-                            ? "已授予系统屏幕捕捉权限"
-                            : (state.needsRestart ? "请重启 DeskMate 以应用授权" : "需要授权以采集副屏画面"),
-                        actionTitle: "前往系统设置",
-                        action: { openPermission(true) }
-                    )
+    var settingsDetailPane: some View {
+        ScrollView(.vertical, showsIndicators: false) {
+            VStack(alignment: .leading, spacing: 16) {
+                Text(model.settingsSection.rawValue)
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundStyle(StudioPalette.ink)
 
-                    Rectangle().fill(StudioPalette.softHairline).frame(height: 1.0)
-
-                    HStack(spacing: 12) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            HStack(spacing: 8) {
-                                Text("辅助功能")
-                                    .font(.system(size: 13, weight: .medium))
-                                    .foregroundStyle(StudioPalette.ink)
-
-                                StudioStatusBadge(
-                                    text: state.inputPermission ? "已授权" : "未授权",
-                                    tone: state.inputPermission ? .positive : .warning
-                                )
-                            }
-
-                            Text(state.inputPermission
-                                ? "已授予输入事件注入权限"
-                                : "一键弹窗注册权限并直达系统设置勾选 DeskMate；重编覆盖后若失效可点重置。")
-                                .font(.system(size: 11.5))
-                                .foregroundStyle(StudioPalette.inkMuted)
-                        }
-
-                        Spacer(minLength: 10)
-
-                        if state.inputPermission {
-                            Button("系统设置") {
-                                openPermission(false)
-                            }
-                            .buttonStyle(StudioSecondaryButtonStyle())
-                        } else {
-                            HStack(spacing: 8) {
-                                Button("重置旧授权") {
-                                    requestAccessibility(true)
-                                }
-                                .buttonStyle(StudioSecondaryButtonStyle())
-
-                                Button("一键获取") {
-                                    requestAccessibility(false)
-                                }
-                                .buttonStyle(StudioPrimaryButtonStyle())
-                            }
-                        }
-                    }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 11)
+                switch model.settingsSection {
+                case .general:
+                    generalSettingsCard
+                case .display:
+                    displaySettingsCard
+                case .touch:
+                    touchInputCard
+                case .audio:
+                    audioSettingsCard
+                case .permissions:
+                    permissionsSettingsCard
+                case .updates:
+                    updateSettingsCard
+                case .diagnostics:
+                    diagnosticsContent
                 }
-                .background(StudioPalette.cardSurface)
-                .clipShape(RoundedRectangle(cornerRadius: StudioPalette.cardRadius, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: StudioPalette.cardRadius, style: .continuous)
-                        .stroke(StudioPalette.hairline, lineWidth: 1.0)
-                )
             }
-
-            updateSettingsSection
+            .frame(maxWidth: 720, alignment: .leading)
+            .padding(.horizontal, 28)
+            .padding(.top, 38)
+            .padding(.bottom, 24)
+            .frame(maxWidth: .infinity, alignment: .top)
         }
     }
 
-    private var updateSettingsSection: some View {
-        let u = state.update
-        let busy = (u.phase == .checking || u.phase == .downloading ||
-                    u.phase == .verifying || u.phase == .installing)
-        let badgeInfo: (String, StudioTone) = {
-            switch u.phase {
-            case .idle: return ("v\(u.currentVersion)", .neutral)
-            case .checking: return ("检查中", .neutral)
-            case .upToDate: return ("已是最新", .positive)
-            case .available: return ("v\(u.availableVersion ?? "") 可用", .accent)
-            case .downloading: return ("下载中 \(Int((u.progress * 100.0).rounded()))%", .accent)
-            case .verifying: return ("校验签名中", .accent)
-            case .installing: return ("正在安装", .accent)
-            case .failed: return ("更新失败", .warning)
-            }
-        }()
+    // MARK: - 1. General
 
-        return VStack(alignment: .leading, spacing: 8) {
-            StudioSectionHeader(title: "软件更新")
+    private var generalSettingsCard: some View {
+        VStack(spacing: 0) {
+            controlToggleRow(
+                title: "登录时打开 DeskMate",
+                subtitle: state.loginItemSummary.isEmpty ? "配置 macOS 登录项，登录系统时自动启动应用。" : state.loginItemSummary,
+                isOn: state.launchAtLogin,
+                action: { setLaunchAtLogin(!state.launchAtLogin) }
+            )
 
-            VStack(spacing: 0) {
-                HStack(spacing: 12) {
-                    VStack(alignment: .leading, spacing: 3) {
-                        HStack(spacing: 8) {
-                            Text("当前版本 v\(u.currentVersion)")
-                                .font(.system(size: 13, weight: .medium))
-                                .foregroundStyle(StudioPalette.ink)
-                            StudioStatusBadge(text: badgeInfo.0, tone: badgeInfo.1)
-                        }
+            if state.loginItemNeedsApproval || (state.loginItemError?.isEmpty == false) {
+                Rectangle().fill(StudioPalette.softHairline).frame(height: 1.0)
 
-                        Text(u.errorMessage ?? u.statusText)
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(u.phase == .failed ? StudioPalette.warning : StudioPalette.inkMuted)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(state.loginItemNeedsApproval ? "需要在系统登录项中批准" : "登录项注册错误")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(StudioPalette.ink)
 
-                    Spacer(minLength: 10)
-
-                    HStack(spacing: 8) {
-                        Button("Releases") {
-                            openReleasesPage()
-                        }
-                        .buttonStyle(StudioSecondaryButtonStyle())
-
-                        if u.phase == .available {
-                            Button("重新检查") {
-                                checkForUpdates()
-                            }
-                            .buttonStyle(StudioSecondaryButtonStyle())
-
-                            Button("立即更新并重启") {
-                                installUpdate()
-                            }
-                            .buttonStyle(StudioPrimaryButtonStyle())
-                        } else if !busy {
-                            Button("检查更新") {
-                                checkForUpdates()
-                            }
-                            .buttonStyle(StudioPrimaryButtonStyle())
+                        if let err = state.loginItemError, !err.isEmpty {
+                            Text(err)
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(StudioPalette.inkSecondary)
+                                .fixedSize(horizontal: false, vertical: true)
                         }
                     }
+
+                    Spacer(minLength: 8)
+
+                    Button("打开登录项设置") {
+                        openLoginItemsSettings()
+                    }
+                    .buttonStyle(StudioSecondaryButtonStyle())
                 }
                 .padding(.horizontal, 16)
-                .padding(.vertical, 12)
+                .padding(.vertical, 10)
+                .background(StudioPalette.warningWash)
+            }
 
-                if u.phase == .downloading || u.phase == .verifying || u.phase == .installing {
-                    GeometryReader { geo in
-                        ZStack(alignment: .leading) {
-                            Capsule()
-                                .fill(StudioPalette.softHairline)
-                                .frame(height: 5)
-                            Capsule()
-                                .fill(StudioPalette.accent)
-                                .frame(width: max(6, geo.size.width * CGFloat(min(1.0, max(0.0, u.progress)))), height: 5)
-                        }
-                    }
-                    .frame(height: 5)
-                    .padding(.horizontal, 16)
-                    .padding(.bottom, 12)
-                }
+            Rectangle().fill(StudioPalette.softHairline).frame(height: 1.0)
 
-                if u.phase == .available && !u.releaseNotes.isEmpty {
-                    Rectangle().fill(StudioPalette.softHairline).frame(height: 1.0)
+            controlToggleRow(
+                title: "打开应用后自动启动服务",
+                subtitle: "与上方登录项同时开启后，登录 Mac 即可自动提供 USB 扩展串流服务。",
+                isOn: state.autoStartService,
+                action: { setAutoStartService(!state.autoStartService) }
+            )
 
-                    Text(u.releaseNotes)
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(StudioPalette.inkSecondary)
-                        .lineLimit(3)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 9)
-                        .background(StudioPalette.subtleSurface)
-                }
+            Rectangle().fill(StudioPalette.softHairline).frame(height: 1.0)
 
-                Rectangle().fill(StudioPalette.softHairline).frame(height: 1.0)
-
-                controlToggleRow(
-                    title: "启动时自动检查更新",
-                    subtitle: "从 GitHub Releases 检查带 Ed25519 签名的新版本（免手动重新解除隔离）",
-                    isOn: u.autoCheckEnabled,
-                    action: { setAutoCheckUpdates(!u.autoCheckEnabled) }
-                )
-
-                Rectangle().fill(StudioPalette.softHairline).frame(height: 1.0)
-
-                VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 8) {
-                        Text("GitHub 加速前缀（可选）")
+                        Text("当前串流服务")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(StudioPalette.ink)
+
+                        StudioStatusBadge(
+                            text: state.serviceRunning ? "运行中" : "已停止",
+                            tone: state.serviceRunning ? .positive : .neutral
+                        )
+                    }
+
+                    Text(state.serviceRunning ? "正在监听 USB 平板连接并管理虚拟显示器" : "服务已停止，不会自动接管 USB 设备")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(StudioPalette.inkMuted)
+                }
+
+                Spacer(minLength: 10)
+
+                if state.serviceRunning {
+                    Button("停止服务") { setServiceRunning(false) }
+                        .buttonStyle(StudioSecondaryButtonStyle())
+                } else {
+                    Button("启动服务") { setServiceRunning(true) }
+                        .buttonStyle(StudioPrimaryButtonStyle())
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 11)
+        }
+        .background(StudioPalette.cardSurface)
+        .clipShape(RoundedRectangle(cornerRadius: StudioPalette.cardRadius, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: StudioPalette.cardRadius, style: .continuous)
+                .stroke(StudioPalette.hairline, lineWidth: 1.0)
+        )
+    }
+
+    // MARK: - 2. Display & Layout
+
+    private var displaySettingsCard: some View {
+        VStack(spacing: 0) {
+            controlToggleRow(
+                title: "画面推流",
+                subtitle: "编码发送扩展桌面至已连接设备（当前状态：\(state.video)）",
+                isOn: state.videoEnabled,
+                action: { setVideo(!state.videoEnabled) }
+            )
+
+            Rectangle().fill(StudioPalette.softHairline).frame(height: 1.0)
+
+            controlToggleRow(
+                title: "自动匹配设备生成虚拟屏",
+                subtitle: "连接时读取平板比例创建 HiDPI 扩展屏，断开后自动销毁",
+                isOn: state.autoVirtualDisplay,
+                action: { setAutoVirtual(!state.autoVirtualDisplay) }
+            )
+
+            Rectangle().fill(StudioPalette.softHairline).frame(height: 1.0)
+
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    Text("默认扩展位置")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(StudioPalette.ink)
+                    Spacer(minLength: 8)
+                    Text("相对 Mac 主屏的对齐方向")
+                        .font(.system(size: 11))
+                        .foregroundStyle(StudioPalette.inkMuted)
+                }
+
+                HStack(spacing: 8) {
+                    ForEach(DisplayPosition.allCases, id: \.self) { pos in
+                        StudioSegmentOption(
+                            title: pos.shortLabel,
+                            active: state.position == pos,
+                            expand: true,
+                            action: { setDefaultPosition(pos) }
+                        )
+                    }
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 11)
+
+            Rectangle().fill(StudioPalette.softHairline).frame(height: 1.0)
+
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("输出帧率")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(StudioPalette.ink)
+                    Text("在客户端设备 DeskMate 设置中切换目标帧率")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(StudioPalette.inkMuted)
+                }
+                Spacer(minLength: 8)
+                Text(state.negotiatedRefreshLabel.isEmpty ? "跟随客户端" : "跟随客户端 · \(state.negotiatedRefreshLabel)")
+                    .font(.system(size: 11.5, design: .monospaced))
+                    .foregroundStyle(StudioPalette.inkSecondary)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 11)
+
+            if !state.autoVirtualDisplay {
+                Rectangle().fill(StudioPalette.softHairline).frame(height: 1.0)
+
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text(state.fixedSource ? "固定输出显示源" : "选择现有物理 / 虚拟显示器")
                             .font(.system(size: 12.5, weight: .medium))
                             .foregroundStyle(StudioPalette.ink)
                         Spacer()
-                        Text("通过 Ed25519 校验完整性，留空即直连")
-                            .font(.system(size: 11))
-                            .foregroundStyle(StudioPalette.inkMuted)
+                        Text(state.source)
+                            .font(.system(size: 11.5, design: .monospaced))
+                            .foregroundStyle(StudioPalette.inkSecondary)
                     }
 
-                    HStack(spacing: 8) {
-                        TextField("例如 https://ghfast.top/", text: $model.mirrorDraft)
-                            .textFieldStyle(.plain)
-                            .font(.system(size: 12, design: .monospaced))
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6.5)
-                            .background(
-                                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                    .fill(StudioPalette.subtleSurface)
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                    .stroke(StudioPalette.hairline, lineWidth: 1.0)
-                            )
-                            .onAppear {
-                                model.mirrorDraft = state.update.mirrorPrefix
-                            }
-                            .onChange(of: state.update.mirrorPrefix) { _, newValue in
-                                if model.mirrorDraft != newValue {
-                                    model.mirrorDraft = newValue
+                    if !state.fixedSource && !state.choices.isEmpty {
+                        VStack(spacing: 6) {
+                            ForEach(state.choices) { choice in
+                                let selected = (state.selected == choice.id)
+                                Button {
+                                    chooseSource(choice.id)
+                                } label: {
+                                    HStack(spacing: 8) {
+                                        Circle()
+                                            .fill(selected ? StudioPalette.accent : Color.clear)
+                                            .frame(width: 7, height: 7)
+                                            .overlay(
+                                                Circle()
+                                                    .stroke(selected ? StudioPalette.accent : StudioPalette.inkMuted, lineWidth: 1.0)
+                                            )
+
+                                        Text(choice.title)
+                                            .font(.system(size: 12, weight: selected ? .medium : .regular))
+                                            .foregroundStyle(selected ? StudioPalette.accent : StudioPalette.ink)
+
+                                        Spacer()
+
+                                        if selected {
+                                            Text("当前使用")
+                                                .font(.system(size: 11, weight: .medium))
+                                                .foregroundStyle(StudioPalette.accent)
+                                        }
+                                    }
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 8)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: StudioPalette.cornerRadius, style: .continuous)
+                                            .fill(selected ? StudioPalette.accentSoft : StudioPalette.subtleSurface)
+                                    )
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: StudioPalette.cornerRadius, style: .continuous)
+                                            .stroke(selected ? StudioPalette.accentBorder : StudioPalette.softHairline, lineWidth: 1.0)
+                                    )
+                                    .contentShape(Rectangle())
                                 }
+                                .buttonStyle(.plain)
                             }
-
-                        Button("保存") {
-                            setUpdateMirrorPrefix(model.mirrorDraft)
-                        }
-                        .buttonStyle(StudioSecondaryButtonStyle())
-
-                        if !state.update.mirrorPrefix.isEmpty {
-                            Button("清除") {
-                                model.mirrorDraft = ""
-                                setUpdateMirrorPrefix("")
-                            }
-                            .buttonStyle(StudioSecondaryButtonStyle())
                         }
                     }
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 12)
             }
-            .background(StudioPalette.cardSurface)
-            .clipShape(RoundedRectangle(cornerRadius: StudioPalette.cardRadius, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: StudioPalette.cardRadius, style: .continuous)
-                    .stroke(StudioPalette.hairline, lineWidth: 1.0)
-            )
         }
+        .background(StudioPalette.cardSurface)
+        .clipShape(RoundedRectangle(cornerRadius: StudioPalette.cardRadius, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: StudioPalette.cardRadius, style: .continuous)
+                .stroke(StudioPalette.hairline, lineWidth: 1.0)
+        )
     }
 
-    private var touchInputSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            StudioSectionHeader(title: "触控输入")
+    // MARK: - 3. Touch Input
 
-            VStack(spacing: 0) {
-                controlToggleRow(
-                    title: "平板触控回传",
-                    subtitle: "选择 Mac 如何接收客户端触控；支持按场景切换触控模式并实时生效。",
-                    isOn: state.inputEnabled,
-                    action: { setInput(!state.inputEnabled) }
-                )
+    private var touchInputCard: some View {
+        VStack(spacing: 0) {
+            controlToggleRow(
+                title: "平板触控回传",
+                subtitle: "选择 Mac 如何接收客户端触控；支持按场景切换触控模式并实时生效。",
+                isOn: state.inputEnabled,
+                action: { setInput(!state.inputEnabled) }
+            )
 
-                Rectangle().fill(StudioPalette.softHairline).frame(height: 1.0)
+            Rectangle().fill(StudioPalette.softHairline).frame(height: 1.0)
 
-                HStack(spacing: 12) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("输入模式")
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundStyle(StudioPalette.ink)
-                        Text("选择单指、多指手势或原生/妙控板映射方式")
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(StudioPalette.inkMuted)
-                    }
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("输入模式")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(StudioPalette.ink)
+                    Text("选择单指、多指手势或原生/妙控板映射方式")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(StudioPalette.inkMuted)
+                }
 
-                    Spacer(minLength: 10)
+                Spacer(minLength: 10)
 
-                    Menu {
-                        ForEach(TouchInputMode.allCases) { mode in
-                            Button {
-                                setTouchInputMode(mode)
-                            } label: {
-                                if state.touchInputMode == mode {
-                                    Label(mode.displayName, systemImage: "checkmark")
-                                } else {
-                                    Text(mode.displayName)
-                                }
+                Menu {
+                    ForEach(TouchInputMode.allCases) { mode in
+                        Button {
+                            setTouchInputMode(mode)
+                        } label: {
+                            if state.touchInputMode == mode {
+                                Label(mode.displayName, systemImage: "checkmark")
+                            } else {
+                                Text(mode.displayName)
                             }
                         }
-                    } label: {
-                        Text(state.touchInputMode.displayName)
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(StudioPalette.ink)
-                            .lineLimit(1)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 6.5)
-                            .background(
-                                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                    .fill(StudioPalette.subtleSurface)
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                    .stroke(StudioPalette.hairline, lineWidth: 1.0)
-                            )
                     }
-                    .menuStyle(.borderlessButton)
-                    .fixedSize()
+                } label: {
+                    Text(state.touchInputMode.displayName)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(StudioPalette.ink)
+                        .lineLimit(1)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6.5)
+                        .background(
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .fill(StudioPalette.subtleSurface)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .stroke(StudioPalette.hairline, lineWidth: 1.0)
+                        )
                 }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 11)
-
-                Rectangle().fill(StudioPalette.softHairline).frame(height: 1.0)
-
-                touchModeDetailPanel
+                .menuStyle(.borderlessButton)
+                .fixedSize()
             }
-            .background(StudioPalette.cardSurface)
-            .clipShape(RoundedRectangle(cornerRadius: StudioPalette.cardRadius, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: StudioPalette.cardRadius, style: .continuous)
-                    .stroke(StudioPalette.hairline, lineWidth: 1.0)
-            )
+            .padding(.horizontal, 16)
+            .padding(.vertical, 11)
+
+            Rectangle().fill(StudioPalette.softHairline).frame(height: 1.0)
+
+            touchModeDetailPanel
         }
+        .background(StudioPalette.cardSurface)
+        .clipShape(RoundedRectangle(cornerRadius: StudioPalette.cardRadius, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: StudioPalette.cardRadius, style: .continuous)
+                .stroke(StudioPalette.hairline, lineWidth: 1.0)
+        )
     }
 
     @ViewBuilder
@@ -634,6 +502,302 @@ extension HostWindow {
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
+    }
+
+    // MARK: - 4. Audio
+
+    private var audioSettingsCard: some View {
+        let activeTargets = state.activeSessions.filter {
+            !$0.deviceID.isEmpty && state.audioTargetDeviceIDs.contains($0.deviceID)
+        }
+        return VStack(spacing: 0) {
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 8) {
+                        Text("音频输出状态")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(StudioPalette.ink)
+
+                        StudioStatusBadge(
+                            text: state.audioActive
+                                ? (state.audioMuteHost ? "设备端播放 · 本机静音" : "设备端 + 本机同播")
+                                : "仅电脑本机",
+                            tone: state.audioActive ? .accent : .neutral
+                        )
+                    }
+
+                    Text(
+                        activeTargets.isEmpty
+                        ? "在首页左侧设备列表点击扬声器图标，即可随时切换是否向对应设备输出音频。"
+                        : "当前输出目标：\(activeTargets.map(\.deviceName).joined(separator: "、"))"
+                    )
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(StudioPalette.inkMuted)
+                    .fixedSize(horizontal: false, vertical: true)
+                }
+
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+
+            Rectangle().fill(StudioPalette.softHairline).frame(height: 1.0)
+
+            controlToggleRow(
+                title: "路由时本机静音",
+                subtitle: "向已连接设备输出电脑音频时自动静音 Mac 扬声器；全部关闭后自动恢复。",
+                isOn: state.audioMuteHost,
+                action: { setAudioMuteHost(!state.audioMuteHost) }
+            )
+
+            if let audioErr = state.audioError, !audioErr.isEmpty {
+                Rectangle().fill(StudioPalette.softHairline).frame(height: 1.0)
+                Text(audioErr)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(StudioPalette.warning)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 9)
+                    .background(StudioPalette.warningWash)
+            }
+        }
+        .background(StudioPalette.cardSurface)
+        .clipShape(RoundedRectangle(cornerRadius: StudioPalette.cardRadius, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: StudioPalette.cardRadius, style: .continuous)
+                .stroke(StudioPalette.hairline, lineWidth: 1.0)
+        )
+    }
+
+    // MARK: - 5. Permissions
+
+    private var permissionsSettingsCard: some View {
+        VStack(spacing: 0) {
+            permissionRow(
+                title: "屏幕录制",
+                granted: state.screenPermission,
+                detail: state.screenPermission
+                    ? "已授予系统屏幕捕捉权限"
+                    : (state.needsRestart ? "请重启 DeskMate 以应用授权" : "需要授权以采集副屏画面"),
+                actionTitle: "前往系统设置",
+                action: { openPermission(true) }
+            )
+
+            Rectangle().fill(StudioPalette.softHairline).frame(height: 1.0)
+
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 8) {
+                        Text("辅助功能")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(StudioPalette.ink)
+
+                        StudioStatusBadge(
+                            text: state.inputPermission ? "已授权" : "未授权",
+                            tone: state.inputPermission ? .positive : .warning
+                        )
+                    }
+
+                    Text(state.inputPermission
+                        ? "已授予输入事件注入权限"
+                        : "一键弹窗注册权限并直达系统设置勾选 DeskMate；重编覆盖后若失效可点重置。")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(StudioPalette.inkMuted)
+                }
+
+                Spacer(minLength: 10)
+
+                if state.inputPermission {
+                    Button("系统设置") {
+                        openPermission(false)
+                    }
+                    .buttonStyle(StudioSecondaryButtonStyle())
+                } else {
+                    HStack(spacing: 8) {
+                        Button("重置旧授权") {
+                            requestAccessibility(true)
+                        }
+                        .buttonStyle(StudioSecondaryButtonStyle())
+
+                        Button("一键获取") {
+                            requestAccessibility(false)
+                        }
+                        .buttonStyle(StudioPrimaryButtonStyle())
+                    }
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 11)
+        }
+        .background(StudioPalette.cardSurface)
+        .clipShape(RoundedRectangle(cornerRadius: StudioPalette.cardRadius, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: StudioPalette.cardRadius, style: .continuous)
+                .stroke(StudioPalette.hairline, lineWidth: 1.0)
+        )
+    }
+
+    // MARK: - 6. Updates
+
+    private var updateSettingsCard: some View {
+        let u = state.update
+        let busy = (u.phase == .checking || u.phase == .downloading ||
+                    u.phase == .verifying || u.phase == .installing)
+        let badgeInfo: (String, StudioTone) = {
+            switch u.phase {
+            case .idle: return ("v\(u.currentVersion)", .neutral)
+            case .checking: return ("检查中", .neutral)
+            case .upToDate: return ("已是最新", .positive)
+            case .available: return ("v\(u.availableVersion ?? "") 可用", .accent)
+            case .downloading: return ("下载中 \(Int((u.progress * 100.0).rounded()))%", .accent)
+            case .verifying: return ("校验签名中", .accent)
+            case .installing: return ("正在安装", .accent)
+            case .failed: return ("更新失败", .warning)
+            }
+        }()
+
+        return VStack(spacing: 0) {
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 8) {
+                        Text("当前版本 v\(u.currentVersion)")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(StudioPalette.ink)
+                        StudioStatusBadge(text: badgeInfo.0, tone: badgeInfo.1)
+                    }
+
+                    Text(u.errorMessage ?? u.statusText)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(u.phase == .failed ? StudioPalette.warning : StudioPalette.inkMuted)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                Spacer(minLength: 10)
+
+                HStack(spacing: 8) {
+                    Button("Releases") {
+                        openReleasesPage()
+                    }
+                    .buttonStyle(StudioSecondaryButtonStyle())
+
+                    if u.phase == .available {
+                        Button("重新检查") {
+                            checkForUpdates()
+                        }
+                        .buttonStyle(StudioSecondaryButtonStyle())
+
+                        Button("立即更新并重启") {
+                            installUpdate()
+                        }
+                        .buttonStyle(StudioPrimaryButtonStyle())
+                    } else if !busy {
+                        Button("检查更新") {
+                            checkForUpdates()
+                        }
+                        .buttonStyle(StudioPrimaryButtonStyle())
+                    }
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+
+            if u.phase == .downloading || u.phase == .verifying || u.phase == .installing {
+                GeometryReader { geo in
+                    ZStack(alignment: .leading) {
+                        Capsule()
+                            .fill(StudioPalette.softHairline)
+                            .frame(height: 5)
+                        Capsule()
+                            .fill(StudioPalette.accent)
+                            .frame(width: max(6, geo.size.width * CGFloat(min(1.0, max(0.0, u.progress)))), height: 5)
+                    }
+                }
+                .frame(height: 5)
+                .padding(.horizontal, 16)
+                .padding(.bottom, 12)
+            }
+
+            if u.phase == .available && !u.releaseNotes.isEmpty {
+                Rectangle().fill(StudioPalette.softHairline).frame(height: 1.0)
+
+                Text(u.releaseNotes)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(StudioPalette.inkSecondary)
+                    .lineLimit(3)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 9)
+                    .background(StudioPalette.subtleSurface)
+            }
+
+            Rectangle().fill(StudioPalette.softHairline).frame(height: 1.0)
+
+            controlToggleRow(
+                title: "启动时自动检查更新",
+                subtitle: "从 GitHub Releases 检查带 Ed25519 签名的新版本（免手动重新解除隔离）",
+                isOn: u.autoCheckEnabled,
+                action: { setAutoCheckUpdates(!u.autoCheckEnabled) }
+            )
+
+            Rectangle().fill(StudioPalette.softHairline).frame(height: 1.0)
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 8) {
+                    Text("GitHub 加速前缀（可选）")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(StudioPalette.ink)
+                    Spacer()
+                    Text("通过 Ed25519 校验完整性，留空即直连")
+                        .font(.system(size: 11))
+                        .foregroundStyle(StudioPalette.inkMuted)
+                }
+
+                HStack(spacing: 8) {
+                    TextField("例如 https://ghfast.top/", text: $model.mirrorDraft)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 12, design: .monospaced))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6.5)
+                        .background(
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .fill(StudioPalette.subtleSurface)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .stroke(StudioPalette.hairline, lineWidth: 1.0)
+                        )
+                        .onAppear {
+                            model.mirrorDraft = state.update.mirrorPrefix
+                        }
+                        .onChange(of: state.update.mirrorPrefix) { _, newValue in
+                            if model.mirrorDraft != newValue {
+                                model.mirrorDraft = newValue
+                            }
+                        }
+
+                    Button("保存") {
+                        setUpdateMirrorPrefix(model.mirrorDraft)
+                    }
+                    .buttonStyle(StudioSecondaryButtonStyle())
+
+                    if !state.update.mirrorPrefix.isEmpty {
+                        Button("清除") {
+                            model.mirrorDraft = ""
+                            setUpdateMirrorPrefix("")
+                        }
+                        .buttonStyle(StudioSecondaryButtonStyle())
+                    }
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+        }
+        .background(StudioPalette.cardSurface)
+        .clipShape(RoundedRectangle(cornerRadius: StudioPalette.cardRadius, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: StudioPalette.cardRadius, style: .continuous)
+                .stroke(StudioPalette.hairline, lineWidth: 1.0)
+        )
     }
 
     private func permissionRow(title: String, granted: Bool, detail: String, actionTitle: String, action: @escaping () -> Void) -> some View {

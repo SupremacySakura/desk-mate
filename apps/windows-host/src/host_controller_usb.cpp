@@ -133,6 +133,15 @@ void HostController::discovery_loop() {
         pnp_summary_changed = !pnp_summary.empty();
       }
       for (const auto& dev : scanned) {
+        const std::uint16_t bus_addr = static_cast<std::uint16_t>(
+            (static_cast<std::uint16_t>(dev.identity.bus) << 8U) |
+            static_cast<std::uint16_t>(dev.identity.address));
+        if (owned_bus_addrs.count(bus_addr) != 0) {
+          // Already tracked by channels_ or standby_channels_; skip to avoid
+          // synthesizing a phantom port-based device_id when libusb_open was
+          // skipped for the owned handle.
+          continue;
+        }
         const std::string dev_id =
             deskmate::platform::aoa_device_id(dev.identity);
         const std::string dev_name =
@@ -276,6 +285,9 @@ void HostController::discovery_loop() {
             passively_disconnected_reasons_.erase(dev_id);
           }
           channels_.emplace(ch->link_id, ch);
+          driver_missing_ = false;
+          driver_hint_.clear();
+          discovery_error_.clear();
           if (selected_link_id_ == 0) {
             selected_link_id_ = ch->link_id;
           }
@@ -317,7 +329,7 @@ void HostController::discovery_loop() {
           driver_missing_ = true;
           driver_hint_ = !latest_driver_hint.empty() ? latest_driver_hint
                                                      : pnp_driver_hint;
-        } else if (scanned.empty() && !pnp_driver_missing) {
+        } else if (!pnp_driver_missing && !any_driver_missing) {
           driver_missing_ = false;
           driver_hint_.clear();
         }
@@ -634,11 +646,19 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
       break;
     }
 
-    // Clear transient handshake error once streaming or device answers.
+    // Clear transient handshake error once streaming or device answers, and
+    // persist authoritative ClientPlatform from ClientHello.
     if (cur_session_state == deskmate::protocol::SessionState::Streaming &&
         state_changed) {
+      const auto peer_plat = ch->session->peer_platform();
       std::lock_guard lock(mutex_);
       ch->last_error.clear();
+      if (peer_plat != deskmate::protocol::ClientPlatform::Unknown &&
+          !ch->device_id.empty()) {
+        store_.record_seen_device(ch->device_id, ch->device_name,
+                                  ch->identity.manufacturer,
+                                  ch->identity.serial, {}, false, peer_plat);
+      }
     }
     if (state_changed) {
       sync_audio_capture();

@@ -442,9 +442,72 @@ std::string default_settings_path() {
 
 }  // namespace
 
+deskmate::protocol::ClientPlatform client_platform_from_name(
+    const std::string& name) noexcept {
+  std::string lower;
+  lower.reserve(name.size());
+  for (unsigned char ch : name) {
+    lower.push_back(static_cast<char>(std::tolower(ch)));
+  }
+  if (lower == "harmonyos") {
+    return deskmate::protocol::ClientPlatform::HarmonyOS;
+  }
+  if (lower == "android") {
+    return deskmate::protocol::ClientPlatform::Android;
+  }
+  if (lower == "macos") {
+    return deskmate::protocol::ClientPlatform::MacOS;
+  }
+  if (lower == "windows") {
+    return deskmate::protocol::ClientPlatform::Windows;
+  }
+  return deskmate::protocol::ClientPlatform::Unknown;
+}
+
+deskmate::protocol::ClientPlatform fallback_client_platform(
+    const std::string& manufacturer, const std::string& device_name) {
+  std::string haystack = manufacturer + " " + device_name;
+  for (char& ch : haystack) {
+    ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+  }
+  if (haystack.find("huawei") != std::string::npos ||
+      haystack.find("harmony") != std::string::npos ||
+      haystack.find("matepad") != std::string::npos ||
+      haystack.find("mate ") != std::string::npos ||
+      haystack.find("pura") != std::string::npos ||
+      haystack.find("华为") != std::string::npos ||
+      haystack.find("鸿蒙") != std::string::npos) {
+    return deskmate::protocol::ClientPlatform::HarmonyOS;
+  }
+  if (haystack.find("android") != std::string::npos ||
+      haystack.find("xiaomi") != std::string::npos ||
+      haystack.find("redmi") != std::string::npos ||
+      haystack.find("samsung") != std::string::npos ||
+      haystack.find("galaxy") != std::string::npos ||
+      haystack.find("oppo") != std::string::npos ||
+      haystack.find("vivo") != std::string::npos ||
+      haystack.find("oneplus") != std::string::npos ||
+      haystack.find("lenovo") != std::string::npos ||
+      haystack.find("honor") != std::string::npos ||
+      haystack.find("pixel") != std::string::npos ||
+      haystack.find("google") != std::string::npos ||
+      haystack.find("motorola") != std::string::npos ||
+      haystack.find("sony") != std::string::npos) {
+    return deskmate::protocol::ClientPlatform::Android;
+  }
+  return deskmate::protocol::ClientPlatform::Unknown;
+}
+
 std::string PairedDevice::display_name() const {
   const std::string trimmed = trim_ws(custom_name);
   return trimmed.empty() ? default_name : trimmed;
+}
+
+deskmate::protocol::ClientPlatform PairedDevice::resolved_platform() const {
+  if (platform != deskmate::protocol::ClientPlatform::Unknown) {
+    return platform;
+  }
+  return fallback_client_platform(manufacturer, display_name());
 }
 
 bool PairedDevice::is_generic_name(const std::string& name) {
@@ -523,6 +586,7 @@ bool SettingsStore::load() {
       dev.custom_name = item.get_string("custom_name");
       dev.serial = item.get_string("serial");
       dev.manufacturer = item.get_string("manufacturer");
+      dev.platform = client_platform_from_name(item.get_string("platform"));
       dev.allowed = item.get_bool("allowed", true);
       dev.last_connected_epoch_s = item.get_i64("last_connected_epoch_s", 0);
       dev.first_paired_epoch_s = item.get_i64("first_paired_epoch_s", 0);
@@ -582,6 +646,8 @@ bool SettingsStore::save() const {
     out << "      \"custom_name\": \"" << json_escape(d.custom_name) << "\",\n";
     out << "      \"serial\": \"" << json_escape(d.serial) << "\",\n";
     out << "      \"manufacturer\": \"" << json_escape(d.manufacturer) << "\",\n";
+    out << "      \"platform\": \""
+        << deskmate::protocol::client_platform_name(d.platform) << "\",\n";
     out << "      \"allowed\": " << (d.allowed ? "true" : "false") << ",\n";
     out << "      \"last_connected_epoch_s\": " << d.last_connected_epoch_s
         << ",\n";
@@ -607,12 +673,11 @@ bool SettingsStore::save() const {
   return file.good();
 }
 
-bool SettingsStore::record_seen_device(const std::string& id,
-                                       const std::string& name,
-                                       const std::string& manufacturer,
-                                       const std::string& serial,
-                                       const std::string& resolution,
-                                       bool mark_connected) {
+bool SettingsStore::record_seen_device(
+    const std::string& id, const std::string& name,
+    const std::string& manufacturer, const std::string& serial,
+    const std::string& resolution, bool mark_connected,
+    deskmate::protocol::ClientPlatform platform) {
   const std::string clean_id = trim_ws(id);
   if (clean_id.empty()) {
     return false;
@@ -643,6 +708,11 @@ bool SettingsStore::record_seen_device(const std::string& id,
       existing.manufacturer = mfg;
       changed = true;
     }
+    if (platform != deskmate::protocol::ClientPlatform::Unknown &&
+        existing.platform != platform) {
+      existing.platform = platform;
+      changed = true;
+    }
     if (!resolution.empty() && resolution != "NONE" &&
         resolution != "none" && existing.last_resolution != resolution) {
       existing.last_resolution = resolution;
@@ -664,6 +734,7 @@ bool SettingsStore::record_seen_device(const std::string& id,
   created.default_name = resolved_name;
   created.serial = serial;
   created.manufacturer = mfg;
+  created.platform = platform;
   created.allowed = true;
   created.last_connected_epoch_s = now;
   created.first_paired_epoch_s = now;

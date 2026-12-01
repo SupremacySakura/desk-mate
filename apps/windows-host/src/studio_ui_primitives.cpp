@@ -486,6 +486,12 @@ void RenderTarget::fill_circle(float cx, float cy, float r,
   rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), r, r), brush);
 }
 
+void RenderTarget::stroke_circle(float cx, float cy, float r, D2D1_COLOR_F c,
+                                 float width) const {
+  set_color(c);
+  rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), r, r), brush, width);
+}
+
 void RenderTarget::line(float x1, float y1, float x2, float y2, D2D1_COLOR_F c,
                         float width, bool dashed) const {
   set_color(c);
@@ -593,6 +599,288 @@ void draw_device_glyph(const RenderTarget& t, float x, float y, float size,
   t.stroke_round(frame, 3.0F, stroke_col, active ? 1.35F : 1.1F);
   t.fill_circle(frame.right - 4.2F, frame.top + 4.5F, 1.4F,
                 !allowed ? p.warning : (active ? p.accent : p.positive));
+}
+
+void draw_platform_glyph(const RenderTarget& t, float x, float y, float size,
+                         deskmate::protocol::ClientPlatform platform,
+                         bool active, bool dimmed) {
+  const ThemePalette& p = *t.theme;
+  D2D1_COLOR_F tint = p.ink_secondary;
+  if (dimmed) {
+    tint = D2D1::ColorF(p.ink_muted.r, p.ink_muted.g, p.ink_muted.b, 0.65F);
+  } else {
+    switch (platform) {
+      case deskmate::protocol::ClientPlatform::Windows:
+        tint = active ? p.accent : p.ink;
+        break;
+      case deskmate::protocol::ClientPlatform::HarmonyOS:
+        tint = rgb(0xCF0A2C);
+        break;
+      case deskmate::protocol::ClientPlatform::Android:
+        tint = active ? p.positive : p.ink;
+        break;
+      case deskmate::protocol::ClientPlatform::MacOS:
+        tint = p.ink;
+        break;
+      case deskmate::protocol::ClientPlatform::Unknown:
+        tint = active ? p.accent : p.ink_secondary;
+        break;
+    }
+  }
+
+  switch (platform) {
+    case deskmate::protocol::ClientPlatform::Windows: {
+      const float pad = size * 0.14F;
+      const float gap = size * 0.08F;
+      const float pane = (size - pad * 2.0F - gap) * 0.5F;
+      const D2D1_RECT_F rects[4] = {
+          D2D1::RectF(x + pad, y + pad, x + pad + pane, y + pad + pane),
+          D2D1::RectF(x + pad + pane + gap, y + pad, x + pad + pane * 2.0F + gap,
+                      y + pad + pane),
+          D2D1::RectF(x + pad, y + pad + pane + gap, x + pad + pane,
+                      y + pad + pane * 2.0F + gap),
+          D2D1::RectF(x + pad + pane + gap, y + pad + pane + gap,
+                      x + pad + pane * 2.0F + gap, y + pad + pane * 2.0F + gap),
+      };
+      for (const auto& r : rects) {
+        t.fill_round(r, 1.2F, tint);
+      }
+      break;
+    }
+    case deskmate::protocol::ClientPlatform::HarmonyOS: {
+      // 8-petal symmetric Huawei / HarmonyOS flower emblem
+      auto pt = [&](float nx, float ny, bool mirror) -> D2D1_POINT_2F {
+        return D2D1::Point2F(x + (mirror ? (1.0F - nx) : nx) * size,
+                             y + ny * size);
+      };
+      auto fill_petal = [&](const std::function<void(ID2D1GeometrySink*)>& build) {
+        ComPtr<ID2D1PathGeometry> geom;
+        if (FAILED(t.res->d2d_factory_->CreatePathGeometry(geom.GetAddressOf())))
+          return;
+        ComPtr<ID2D1GeometrySink> sink;
+        if (FAILED(geom->Open(sink.GetAddressOf()))) return;
+        build(sink.Get());
+        sink->Close();
+        t.set_color(tint);
+        t.rt->FillGeometry(geom.Get(), t.brush);
+      };
+      for (bool mirror : {false, true}) {
+        // 1. Top inner petal
+        fill_petal([&](ID2D1GeometrySink* s) {
+          s->BeginFigure(pt(0.528F, 0.680F, mirror), D2D1_FIGURE_BEGIN_FILLED);
+          s->AddBezier(D2D1::BezierSegment(pt(0.506F, 0.470F, mirror),
+                                           pt(0.514F, 0.250F, mirror),
+                                           pt(0.572F, 0.125F, mirror)));
+          s->AddBezier(D2D1::BezierSegment(pt(0.710F, 0.135F, mirror),
+                                           pt(0.748F, 0.220F, mirror),
+                                           pt(0.715F, 0.340F, mirror)));
+          s->AddQuadraticBezier(D2D1::QuadraticBezierSegment(
+              pt(0.640F, 0.520F, mirror), pt(0.538F, 0.680F, mirror)));
+          s->EndFigure(D2D1_FIGURE_END_CLOSED);
+        });
+        // 2. Upper-middle petal
+        fill_petal([&](ID2D1GeometrySink* s) {
+          s->BeginFigure(pt(0.572F, 0.702F, mirror), D2D1_FIGURE_BEGIN_FILLED);
+          s->AddQuadraticBezier(D2D1::QuadraticBezierSegment(
+              pt(0.700F, 0.455F, mirror), pt(0.845F, 0.258F, mirror)));
+          s->AddBezier(D2D1::BezierSegment(pt(0.938F, 0.345F, mirror),
+                                           pt(0.948F, 0.430F, mirror),
+                                           pt(0.892F, 0.495F, mirror)));
+          s->AddQuadraticBezier(D2D1::QuadraticBezierSegment(
+              pt(0.760F, 0.615F, mirror), pt(0.585F, 0.714F, mirror)));
+          s->EndFigure(D2D1_FIGURE_END_CLOSED);
+        });
+        // 3. Lower-middle petal
+        fill_petal([&](ID2D1GeometrySink* s) {
+          s->BeginFigure(pt(0.594F, 0.742F, mirror), D2D1_FIGURE_BEGIN_FILLED);
+          s->AddQuadraticBezier(D2D1::QuadraticBezierSegment(
+              pt(0.805F, 0.610F, mirror), pt(0.986F, 0.514F, mirror)));
+          s->AddBezier(D2D1::BezierSegment(pt(0.998F, 0.635F, mirror),
+                                           pt(0.932F, 0.720F, mirror),
+                                           pt(0.842F, 0.746F, mirror)));
+          s->AddLine(pt(0.594F, 0.748F, mirror));
+          s->EndFigure(D2D1_FIGURE_END_CLOSED);
+        });
+        // 4. Bottom base petal
+        fill_petal([&](ID2D1GeometrySink* s) {
+          s->BeginFigure(pt(0.594F, 0.774F, mirror), D2D1_FIGURE_BEGIN_FILLED);
+          s->AddLine(pt(0.904F, 0.780F, mirror));
+          s->AddBezier(D2D1::BezierSegment(pt(0.822F, 0.895F, mirror),
+                                           pt(0.742F, 0.902F, mirror),
+                                           pt(0.594F, 0.782F, mirror)));
+          s->EndFigure(D2D1_FIGURE_END_CLOSED);
+        });
+      }
+      break;
+    }
+    case deskmate::protocol::ClientPlatform::Android: {
+      const float head_w = size * 0.76F;
+      const float head_h = size * 0.44F;
+      const float head_x = x + (size - head_w) * 0.5F;
+      const float head_y = y + size * 0.36F;
+      ComPtr<ID2D1PathGeometry> dome;
+      if (SUCCEEDED(t.res->d2d_factory_->CreatePathGeometry(dome.GetAddressOf()))) {
+        ComPtr<ID2D1GeometrySink> sink;
+        if (SUCCEEDED(dome->Open(sink.GetAddressOf()))) {
+          const float r = head_w * 0.5F;
+          const float base_y = head_y + head_h;
+          sink->BeginFigure(D2D1::Point2F(head_x, base_y),
+                            D2D1_FIGURE_BEGIN_FILLED);
+          sink->AddArc(D2D1::ArcSegment(
+              D2D1::Point2F(head_x + head_w, base_y), D2D1::SizeF(r, r), 0.0F,
+              D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
+          sink->AddLine(D2D1::Point2F(head_x, base_y));
+          sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+          sink->Close();
+          t.set_color(tint);
+          t.rt->FillGeometry(dome.Get(), t.brush);
+        }
+      }
+      const float ant_w = std::max(1.3F, size * 0.075F);
+      t.line(x + size * 0.34F, head_y + head_h * 0.18F, x + size * 0.24F,
+             y + size * 0.16F, tint, ant_w);
+      t.line(x + size * 0.66F, head_y + head_h * 0.18F, x + size * 0.76F,
+             y + size * 0.16F, tint, ant_w);
+      const float eye_r = std::max(1.1F, size * 0.055F);
+      const float eye_y = head_y + head_h * 0.58F;
+      t.fill_circle(x + size * 0.36F, eye_y, eye_r, p.surface);
+      t.fill_circle(x + size * 0.64F, eye_y, eye_r, p.surface);
+      break;
+    }
+    case deskmate::protocol::ClientPlatform::MacOS:
+    case deskmate::protocol::ClientPlatform::Unknown: {
+      const D2D1_RECT_F frame =
+          D2D1::RectF(x + size * 0.12F, y + size * 0.22F,
+                      x + size * 0.88F, y + size * 0.78F);
+      t.stroke_round(frame, 3.0F, tint, 1.5F);
+      t.fill_circle(frame.right - 3.6F, (frame.top + frame.bottom) * 0.5F, 1.1F,
+                    tint);
+      break;
+    }
+  }
+}
+
+void draw_speaker_icon(const RenderTarget& t, float cx, float cy, float size,
+                       bool enabled, D2D1_COLOR_F color) {
+  const float s = size * 0.5F;
+  ComPtr<ID2D1PathGeometry> body;
+  if (SUCCEEDED(t.res->d2d_factory_->CreatePathGeometry(body.GetAddressOf()))) {
+    ComPtr<ID2D1GeometrySink> sink;
+    if (SUCCEEDED(body->Open(sink.GetAddressOf()))) {
+      sink->BeginFigure(D2D1::Point2F(cx - s * 0.85F, cy - s * 0.32F),
+                        D2D1_FIGURE_BEGIN_FILLED);
+      sink->AddLine(D2D1::Point2F(cx - s * 0.38F, cy - s * 0.32F));
+      sink->AddLine(D2D1::Point2F(cx + s * 0.08F, cy - s * 0.75F));
+      sink->AddLine(D2D1::Point2F(cx + s * 0.08F, cy + s * 0.75F));
+      sink->AddLine(D2D1::Point2F(cx - s * 0.38F, cy + s * 0.32F));
+      sink->AddLine(D2D1::Point2F(cx - s * 0.85F, cy + s * 0.32F));
+      sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+      sink->Close();
+      t.set_color(color);
+      t.rt->FillGeometry(body.Get(), t.brush);
+    }
+  }
+  if (enabled) {
+    t.line(cx + s * 0.36F, cy - s * 0.32F, cx + s * 0.44F, cy + s * 0.32F,
+           color, 1.3F);
+    t.line(cx + s * 0.68F, cy - s * 0.56F, cx + s * 0.78F, cy + s * 0.56F,
+           color, 1.3F);
+  } else {
+    t.line(cx + s * 0.30F, cy - s * 0.38F, cx + s * 0.86F, cy + s * 0.38F,
+           color, 1.35F);
+    t.line(cx + s * 0.86F, cy - s * 0.38F, cx + s * 0.30F, cy + s * 0.38F,
+           color, 1.35F);
+  }
+}
+
+void draw_display_icon(const RenderTarget& t, float cx, float cy, float size,
+                       D2D1_COLOR_F color) {
+  const float w = size * 0.92F;
+  const float h = size * 0.64F;
+  const D2D1_RECT_F r =
+      D2D1::RectF(cx - w * 0.5F, cy - h * 0.58F, cx + w * 0.5F, cy + h * 0.42F);
+  t.stroke_round(r, 2.0F, color, 1.3F);
+  t.line(cx, r.bottom, cx, r.bottom + size * 0.18F, color, 1.25F);
+  t.line(cx - size * 0.24F, r.bottom + size * 0.18F, cx + size * 0.24F,
+         r.bottom + size * 0.18F, color, 1.25F);
+}
+
+void draw_touch_icon(const RenderTarget& t, float cx, float cy, float size,
+                     D2D1_COLOR_F color) {
+  const float r = size * 0.38F;
+  t.stroke_circle(cx, cy - size * 0.08F, r, color, 1.2F);
+  t.fill_circle(cx, cy - size * 0.08F, size * 0.12F, color);
+  t.line(cx, cy + size * 0.10F, cx, cy + size * 0.48F, color, 1.4F);
+}
+
+void draw_gear_icon(const RenderTarget& t, float cx, float cy, float size,
+                    D2D1_COLOR_F color) {
+  const float r_out = size * 0.36F;
+  const float r_in = size * 0.15F;
+  t.stroke_circle(cx, cy, r_out, color, 1.5F);
+  t.stroke_circle(cx, cy, r_in, color, 1.2F);
+  constexpr float kPi = 3.14159265F;
+  for (int i = 0; i < 8; ++i) {
+    const float a = static_cast<float>(i) * (kPi * 0.25F);
+    const float ca = std::cos(a);
+    const float sa = std::sin(a);
+    t.line(cx + ca * (r_out + 0.5F), cy + sa * (r_out + 0.5F),
+           cx + ca * (r_out + 2.4F), cy + sa * (r_out + 2.4F), color, 1.5F);
+  }
+}
+
+void draw_power_icon(const RenderTarget& t, float cx, float cy, float size,
+                     D2D1_COLOR_F color) {
+  const float r = size * 0.36F;
+  ComPtr<ID2D1PathGeometry> arc;
+  if (SUCCEEDED(t.res->d2d_factory_->CreatePathGeometry(arc.GetAddressOf()))) {
+    ComPtr<ID2D1GeometrySink> sink;
+    if (SUCCEEDED(arc->Open(sink.GetAddressOf()))) {
+      const float dx = r * 0.55F;
+      const float dy = -r * 0.84F;
+      sink->BeginFigure(D2D1::Point2F(cx + dx, cy + dy),
+                        D2D1_FIGURE_BEGIN_HOLLOW);
+      sink->AddArc(D2D1::ArcSegment(
+          D2D1::Point2F(cx - dx, cy + dy), D2D1::SizeF(r, r), 0.0F,
+          D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_LARGE));
+      sink->EndFigure(D2D1_FIGURE_END_OPEN);
+      sink->Close();
+      t.set_color(color);
+      t.rt->DrawGeometry(arc.Get(), t.brush, 1.5F);
+    }
+  }
+  t.line(cx, cy - r - 1.5F, cx, cy - 0.5F, color, 1.6F);
+}
+
+void draw_refresh_icon(const RenderTarget& t, float cx, float cy, float size,
+                       D2D1_COLOR_F color) {
+  const float r = size * 0.36F;
+  ComPtr<ID2D1PathGeometry> arc;
+  if (SUCCEEDED(t.res->d2d_factory_->CreatePathGeometry(arc.GetAddressOf()))) {
+    ComPtr<ID2D1GeometrySink> sink;
+    if (SUCCEEDED(arc->Open(sink.GetAddressOf()))) {
+      sink->BeginFigure(D2D1::Point2F(cx + r * 0.72F, cy - r * 0.68F),
+                        D2D1_FIGURE_BEGIN_HOLLOW);
+      sink->AddArc(D2D1::ArcSegment(
+          D2D1::Point2F(cx + r * 0.92F, cy + r * 0.36F), D2D1::SizeF(r, r),
+          0.0F, D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE, D2D1_ARC_SIZE_LARGE));
+      sink->EndFigure(D2D1_FIGURE_END_OPEN);
+      sink->Close();
+      t.set_color(color);
+      t.rt->DrawGeometry(arc.Get(), t.brush, 1.45F);
+    }
+  }
+  const float ax = cx + r * 0.72F;
+  const float ay = cy - r * 0.68F;
+  t.line(ax, ay, ax - 3.2F, ay - 0.6F, color, 1.45F);
+  t.line(ax, ay, ax + 0.6F, ay - 3.2F, color, 1.45F);
+}
+
+void draw_ellipsis_icon(const RenderTarget& t, float cx, float cy,
+                        D2D1_COLOR_F color) {
+  t.fill_circle(cx - 4.5F, cy, 1.3F, color);
+  t.fill_circle(cx, cy, 1.3F, color);
+  t.fill_circle(cx + 4.5F, cy, 1.3F, color);
 }
 
 float draw_status_badge(const RenderTarget& t, float x, float y,

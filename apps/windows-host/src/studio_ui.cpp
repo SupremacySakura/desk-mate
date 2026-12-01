@@ -66,9 +66,9 @@ int StudioWindowController::run() {
   const int avail_h =
       std::max(540, static_cast<int>(work.bottom - work.top) - 24);
   const int win_w =
-      std::min(avail_w, static_cast<int>(std::lround(980.0F * scale)));
+      std::min(avail_w, static_cast<int>(std::lround(1060.0F * scale)));
   const int win_h =
-      std::min(avail_h, static_cast<int>(std::lround(700.0F * scale)));
+      std::min(avail_h, static_cast<int>(std::lround(680.0F * scale)));
   const int pos_x = work.left + ((work.right - work.left) - win_w) / 2;
   const int pos_y = work.top + ((work.bottom - work.top) - win_h) / 2;
 
@@ -127,6 +127,11 @@ int StudioWindowController::run() {
         cancel_rename();
         continue;
       }
+    }
+    if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE &&
+        open_device_menu_.has_value()) {
+      close_device_dropdown();
+      continue;
     }
     if (msg.message == WM_KEYDOWN && msg.wParam == 'Q' &&
         (GetKeyState(VK_CONTROL) & 0x8000) != 0) {
@@ -318,11 +323,15 @@ void StudioWindowController::show_tray_context_menu() {
 
 void StudioWindowController::reset_topology_interaction() {
   topo_drag_candidate_id_ = 0;
+  topo_drag_group_ids_.clear();
   topo_dragging_ = false;
+  topo_dragging_group_ = false;
   topo_preview_.clear();
   topo_guides_.clear();
   topo_swap_preview_ = false;
   topo_canvas_rect_ = D2D1::RectF(0.0F, 0.0F, 0.0F, 0.0F);
+  topo_refresh_btn_rect_ = D2D1::RectF(0.0F, 0.0F, 0.0F, 0.0F);
+  topo_group_box_valid_ = false;
   topo_tile_rects_.clear();
   main_over_tile_ = false;
 }
@@ -336,6 +345,19 @@ void StudioWindowController::copy_diagnostic() {
 
 void StudioWindowController::refresh_now() {
   state_ = controller_.snapshot_ui_state();
+  // If selected device session disappeared, fall back to local host
+  if (topo_selected_device_link_id_ != 0) {
+    bool found = false;
+    for (const auto& s : state_.active_sessions) {
+      if (s.link_id == topo_selected_device_link_id_) {
+        found = true;
+        break;
+      }
+    }
+    if (!found) {
+      topo_selected_device_link_id_ = 0;
+    }
+  }
   update_tray_icon();
   if (main_hwnd_ != nullptr) {
     InvalidateRect(main_hwnd_, nullptr, FALSE);
@@ -406,31 +428,6 @@ bool StudioWindowController::ensure_pop_rt() {
   return pop_brush_ != nullptr;
 }
 
-std::string StudioWindowController::usb_channel_summary() const {
-  if (!state_.service_running) return "服务已停止";
-  if (!state_.blocked_device_name.empty() && state_.active_sessions.empty()) {
-    return state_.blocked_device_name + " · 已拦截";
-  }
-  if (state_.active_sessions.empty()) {
-    if (!state_.manually_disconnected_device_names.empty()) {
-      return state_.manually_disconnected_device_names.front() + " · 已手动断开";
-    }
-    if (!state_.passively_disconnected_device_names.empty()) {
-      return state_.passively_disconnected_device_names.front() +
-             " · 连接已断开";
-    }
-  }
-  if (state_.active_sessions.size() > 1) {
-    return "已接入 " + std::to_string(state_.active_sessions.size()) + " 台设备";
-  }
-  if (state_.linked) {
-    return state_.connected_device_name.empty()
-               ? "USB-C 直连就绪"
-               : (state_.connected_device_name + " · USB-C 直连");
-  }
-  return "等待 USB 接入";
-}
-
 void StudioWindowController::paint_main() {
   if (!ensure_main_rt()) {
     return;
@@ -439,177 +436,117 @@ void StudioWindowController::paint_main() {
   const D2D1_SIZE_F sz = main_rt_->GetSize();
   main_hits_.clear();
   topo_canvas_rect_ = D2D1::RectF(0.0F, 0.0F, 0.0F, 0.0F);
+  topo_refresh_btn_rect_ = D2D1::RectF(0.0F, 0.0F, 0.0F, 0.0F);
+  topo_group_box_valid_ = false;
   topo_tile_rects_.clear();
   mirror_box_valid_ = false;
   mirror_clear_btn_valid_ = false;
   mirror_row_rect_ = D2D1::RectF(0.0F, 0.0F, 0.0F, 0.0F);
   rename_box_valid_ = false;
-  std::vector<HitRegion> chrome_hits;
-  RenderTarget t{main_rt_.Get(), main_brush_.Get(), &res_, &p, &chrome_hits,
+
+  std::vector<HitRegion> overlay_hits;
+  RenderTarget t{main_rt_.Get(), main_brush_.Get(), &res_, &p, &main_hits_,
                  main_mouse_x_, main_mouse_y_, main_mouse_down_};
 
   main_rt_->BeginDraw();
-  draw_studio_background(t, sz.width, sz.height);
 
-  // 1. Top Bar (56 DIPs) with Centered Pill Segmented Navigation
-  const float top_h = 56.0F;
-  t.fill_rect(D2D1::RectF(0, 0, sz.width, top_h), p.surface);
-  const bool streaming =
-      state_.badge == "会话已建立" ||
-      state_.badge.find("运行中") != std::string::npos || state_.live_fps > 0;
-  draw_dual_display_glyph(t, 20.0F, 12.0F, 32.0F, state_.linked, streaming);
-  t.draw_text("DeskMate", D2D1::RectF(62.0F, 0.0F, 140.0F, top_h),
-              f_ui_14_b_.Get(), p.ink, DWRITE_TEXT_ALIGNMENT_LEADING,
-              DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-  draw_status_badge(t, 140.0F, 17.0F, state_.badge,
-                    tone_for_badge(state_.badge), f_ui_11_b_.Get());
+  // Seamless Oink-style outer shell using p.surface (same as left sidebar)
+  t.fill_rect(D2D1::RectF(0.0F, 0.0F, sz.width, sz.height), p.surface);
 
-  struct TabItem {
-    UiTab tab;
-    const char* label;
-  };
-  const TabItem tabs[] = {
-      {UiTab::Display, "概览"},
-      {UiTab::Devices, "设备"},
-      {UiTab::Settings, "设置"},
-      {UiTab::Diagnostics, "诊断"},
-  };
-  const float pill_item_w = 60.0F;
-  const float pill_gap = 2.0F;
-  const float pill_w = 4.0F * pill_item_w + 3.0F * pill_gap + 6.0F;
-  const float pill_h = 34.0F;
-  const float pill_x = std::max(270.0F, (sz.width - pill_w) * 0.5F);
-  const float pill_y = (top_h - pill_h) * 0.5F;
-  const D2D1_RECT_F pill_outer =
-      D2D1::RectF(pill_x, pill_y, pill_x + pill_w, pill_y + pill_h);
-  t.fill_round(pill_outer, pill_h * 0.5F, p.subtle);
-  t.stroke_round(pill_outer, pill_h * 0.5F, p.soft_hairline, 1.0F);
+  const float sidebar_w = 288.0F;
+  const float footer_h = 44.0F;
+  const float top_pad = 16.0F;
 
-  for (int i = 0; i < 4; ++i) {
-    const float ix = pill_x + 3.0F + i * (pill_item_w + pill_gap);
-    const D2D1_RECT_F ir = D2D1::RectF(ix, pill_y + 3.0F, ix + pill_item_w,
-                                       pill_y + pill_h - 3.0F);
-    const bool active = (tab_ == tabs[i].tab);
-    if (active) {
-      t.fill_round(ir, (pill_h - 6.0F) * 0.5F, p.surface);
-      t.stroke_round(ir, (pill_h - 6.0F) * 0.5F, p.hairline, 0.8F);
+  // 1. Left Sidebar Scrollable Region (NO vertical divider!)
+  const D2D1_RECT_F side_clip =
+      D2D1::RectF(0.0F, top_pad, sidebar_w, std::max(top_pad + 1.0F, sz.height - footer_h));
+  sidebar_viewport_rect_ = side_clip;
+  main_rt_->PushAxisAlignedClip(side_clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+  t.hit_clip = side_clip;
+
+  float side_end_y = top_pad - sidebar_scroll_y_;
+  if (root_mode_ == RootMode::Home) {
+    side_end_y = draw_home_sidebar(t, 0.0F, side_end_y, sidebar_w);
+  } else {
+    side_end_y = draw_settings_sidebar(t, 0.0F, side_end_y, sidebar_w);
+  }
+
+  const float side_total_h =
+      std::max(0.0F, side_end_y - (top_pad - sidebar_scroll_y_));
+  const float side_view_h = std::max(1.0F, side_clip.bottom - side_clip.top);
+  sidebar_max_scroll_ = std::max(0.0F, side_total_h - side_view_h + 8.0F);
+  if (sidebar_scroll_y_ > sidebar_max_scroll_) {
+    sidebar_scroll_y_ = sidebar_max_scroll_;
+  }
+  t.hit_clip.reset();
+  main_rt_->PopAxisAlignedClip();
+
+  // 2. Pinned Bottom-Left Sidebar Footer (Refresh -> Settings -> Power + Version)
+  draw_sidebar_footer(t, 0.0F, sz.height - footer_h, sidebar_w, footer_h);
+
+  // 3. Right Main Pane (Wrapped Topology on Home, Categorized Cards on Settings)
+  const float right_x = sidebar_w;
+  const float right_w = std::max(320.0F, sz.width - right_x);
+  const float pad_top = 16.0F;
+  const float pad_left = (root_mode_ == RootMode::Home) ? 4.0F : 28.0F;
+  const float pad_right = (root_mode_ == RootMode::Home) ? 16.0F : 28.0F;
+  const float pad_bottom = 16.0F;
+
+  const D2D1_RECT_F right_clip =
+      D2D1::RectF(right_x, 0.0F, sz.width, sz.height);
+  right_viewport_rect_ = right_clip;
+  main_rt_->PushAxisAlignedClip(right_clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+  t.hit_clip = right_clip;
+
+  const float content_x = right_x + pad_left;
+  const float content_w = std::max(260.0F, right_w - pad_left - pad_right);
+  const float avail_h = std::max(280.0F, sz.height - pad_top - pad_bottom);
+
+  float right_end_y = pad_top - right_scroll_y_;
+  if (root_mode_ == RootMode::Home) {
+    right_scroll_y_ = 0.0F;
+    right_max_scroll_ = 0.0F;
+    right_end_y = draw_home_canvas_pane(t, content_x, pad_top, content_w, avail_h);
+  } else {
+    right_end_y = draw_settings_detail_pane(t, content_x, right_end_y, content_w);
+    const float total_h =
+        std::max(0.0F, right_end_y - (pad_top - right_scroll_y_));
+    const float view_h = std::max(1.0F, sz.height - pad_top - pad_bottom);
+    right_max_scroll_ = std::max(0.0F, total_h - view_h + 16.0F);
+    if (right_scroll_y_ > right_max_scroll_) {
+      right_scroll_y_ = right_max_scroll_;
     }
-    t.draw_text(tabs[i].label, ir, active ? f_ui_12_b_.Get() : f_ui_12_.Get(),
-                active ? p.ink : p.ink_secondary, DWRITE_TEXT_ALIGNMENT_CENTER,
-                DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-    const UiTab next_tab = tabs[i].tab;
-    t.add_hit(ir, [this, next_tab] {
-      if (next_tab != tab_) {
-        cancel_rename();
-        cancel_mirror_edit();
-        reset_topology_interaction();
-        tab_ = next_tab;
-        right_scroll_y_ = 0.0F;
-        InvalidateRect(main_hwnd_, nullptr, FALSE);
-      }
-    });
-  }
-
-  if (sz.width - (pill_x + pill_w) > 150.0F) {
-    t.draw_text(
-        usb_channel_summary(),
-        D2D1::RectF(pill_x + pill_w + 16.0F, 0.0F, sz.width - 20.0F, top_h),
-        f_ui_11_.Get(), p.ink_muted, DWRITE_TEXT_ALIGNMENT_TRAILING,
-        DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
-  }
-
-  t.line(0, top_h, sz.width, top_h, p.hairline, 1.0F);
-
-  // 2. Bottom Whisper Bar (32 DIPs)
-  const float whisper_y = sz.height - 32.0F;
-  t.line(0, whisper_y, sz.width, whisper_y, p.hairline, 1.0F);
-  t.fill_rect(D2D1::RectF(0, whisper_y + 1.0F, sz.width, sz.height), p.surface);
-  const std::string left_whisper =
-      "USB-C AOA 硬件直连 · " +
-      (state_.auto_virtual_display ? std::string("自动 HiDPI 虚拟屏")
-                                   : state_.source);
-  t.draw_text(left_whisper,
-              D2D1::RectF(20.0F, whisper_y, sz.width - 280.0F, sz.height),
-              f_ui_11_.Get(), p.ink_muted, DWRITE_TEXT_ALIGNMENT_LEADING,
-              DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
-  if (!state_.stream_summary.empty()) {
-    t.draw_text(
-        state_.stream_summary,
-        D2D1::RectF(sz.width - 280.0F, whisper_y, sz.width - 102.0F, sz.height),
-        f_mono_10_.Get(), p.ink_secondary, DWRITE_TEXT_ALIGNMENT_TRAILING,
-        DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
-  }
-  const D2D1_RECT_F copy_btn_r = D2D1::RectF(
-      sz.width - 92.0F, whisper_y + 4.0F, sz.width - 20.0F, sz.height - 4.0F);
-  t.draw_text(copied_feedback_ ? "已复制" : "复制摘要", copy_btn_r,
-              f_ui_11_b_.Get(), copied_feedback_ ? p.accent : p.ink_secondary,
-              DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-  t.add_hit(copy_btn_r, [this] { copy_diagnostic(); });
-
-  // 3. Centered Canvas-First Scrollable Stage
-  const float body_top = top_h + 14.0F;
-  const float body_bottom = whisper_y - 10.0F;
-  const float max_col_w = (tab_ == UiTab::Display) ? 920.0F : 780.0F;
-  const float content_w =
-      std::min(max_col_w, std::max(540.0F, sz.width - 48.0F));
-  const float content_x = (sz.width - content_w) * 0.5F;
-  const D2D1_RECT_F view_clip =
-      D2D1::RectF(0.0F, body_top, sz.width, body_bottom);
-  right_viewport_rect_ = view_clip;
-  main_rt_->PushAxisAlignedClip(view_clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-  t.hits = &main_hits_;
-  t.hit_clip = view_clip;
-
-  float content_end_y = body_top - right_scroll_y_;
-  switch (tab_) {
-    case UiTab::Display:
-      content_end_y =
-          draw_overview_tab(t, content_x, content_end_y, content_w);
-      break;
-    case UiTab::Devices:
-      content_end_y = draw_devices_tab(t, content_x, content_end_y, content_w);
-      break;
-    case UiTab::Settings:
-      content_end_y =
-          draw_settings_tab(t, content_x, content_end_y, content_w);
-      break;
-    case UiTab::Diagnostics:
-      content_end_y =
-          draw_diagnostics_tab(t, content_x, content_end_y, content_w);
-      break;
-  }
-
-  const float total_content_h =
-      std::max(0.0F, content_end_y - (body_top - right_scroll_y_));
-  const float view_h = std::max(1.0F, body_bottom - body_top);
-  right_max_scroll_ = std::max(0.0F, total_content_h - view_h + 16.0F);
-  if (right_scroll_y_ > right_max_scroll_) {
-    right_scroll_y_ = right_max_scroll_;
-  }
-
-  if (right_max_scroll_ > 0.0F) {
-    const float bar_h =
-        std::max(30.0F, view_h * (view_h / (view_h + right_max_scroll_)));
-    const float bar_y =
-        body_top + (view_h - bar_h) * (right_scroll_y_ / right_max_scroll_);
-    t.fill_round(
-        D2D1::RectF(sz.width - 8.0F, bar_y, sz.width - 3.0F, bar_y + bar_h),
-        2.5F, p.hairline);
+    if (right_max_scroll_ > 0.0F) {
+      const float bar_h =
+          std::max(30.0F, view_h * (view_h / (view_h + right_max_scroll_)));
+      const float bar_y =
+          pad_top + (view_h - bar_h) * (right_scroll_y_ / right_max_scroll_);
+      t.fill_round(
+          D2D1::RectF(sz.width - 8.0F, bar_y, sz.width - 3.0F, bar_y + bar_h),
+          2.5F, p.hairline);
+    }
   }
 
   t.hit_clip.reset();
   main_rt_->PopAxisAlignedClip();
 
-  // Keep top tab bar and bottom bar hits above all scrollable page hits.
-  main_hits_.insert(main_hits_.end(),
-                    std::make_move_iterator(chrome_hits.begin()),
-                    std::make_move_iterator(chrome_hits.end()));
+  // 4. Custom Device Dropdown Overlay (topmost z-order, zero native menu)
+  if (open_device_menu_.has_value()) {
+    RenderTarget ot{main_rt_.Get(), main_brush_.Get(), &res_, &p,
+                    &overlay_hits,  main_mouse_x_,     main_mouse_y_,
+                    main_mouse_down_};
+    draw_device_dropdown_overlay(ot, sz.width, sz.height);
+    main_hits_.insert(main_hits_.end(),
+                      std::make_move_iterator(overlay_hits.begin()),
+                      std::make_move_iterator(overlay_hits.end()));
+  }
 
+  // Inline rename EDIT control inside left sidebar
   if (rename_edit_ != nullptr && !renaming_device_id_.empty()) {
     const bool rename_in_bounds = rename_box_valid_ &&
-                                  rename_box_rect_.top >= body_top &&
-                                  rename_box_rect_.bottom <= body_bottom;
-    if (tab_ == UiTab::Devices && rename_in_bounds) {
+                                  rename_box_rect_.top >= side_clip.top &&
+                                  rename_box_rect_.bottom <= side_clip.bottom;
+    if (root_mode_ == RootMode::Home && rename_in_bounds) {
       const float s = dpi_scale(main_hwnd_);
       MoveWindow(rename_edit_,
                  static_cast<int>(std::lround(rename_box_rect_.left * s)),
@@ -635,25 +572,21 @@ void StudioWindowController::paint_main() {
 float StudioWindowController::draw_diagnostics_tab(const RenderTarget& t,
                                                    float x, float y, float w) {
   const ThemePalette& p = *t.theme;
-  t.draw_text("运行诊断日志", D2D1::RectF(x, y, x + w - 260.0F, y + 26.0F),
-              f_ui_20_l_.Get(), p.ink);
-  const float cw = draw_primary_button(
-      t, x + w - 136.0F, y + 2.0F,
+  t.draw_text("实时查看 USB AOA 链路、编码器协商与触控注入快照。",
+              D2D1::RectF(x, y + 6.0F, x + w - 260.0F, y + 28.0F),
+              f_ui_11_.Get(), p.ink_secondary);
+  draw_primary_button(
+      t, x + w - 136.0F, y,
       copied_feedback_ ? "已复制到剪贴板" : "复制诊断信息", f_ui_12_.Get(),
       [this] { copy_diagnostic(); }, 136.0F);
-  (void)cw;
   if (state_.can_retry) {
-    draw_secondary_button(t, x + w - 252.0F, y + 3.0F, "重新建立连接",
+    draw_secondary_button(t, x + w - 252.0F, y + 1.0F, "重新建立连接",
                           f_ui_11_b_.Get(), [this] {
                             controller_.retry();
                             refresh_now();
                           }, 106.0F);
   }
-  y += 28.0F;
-  t.draw_text("实时查看 USB AOA 链路、编码器协商与触控注入快照。",
-              D2D1::RectF(x, y, x + w, y + 22.0F), f_ui_11_.Get(),
-              p.ink_secondary);
-  y += 32.0F;
+  y += 42.0F;
 
   const float log_h = std::max(
       260.0F,
@@ -727,7 +660,7 @@ LRESULT StudioWindowController::handle_main_msg(HWND hwnd, UINT msg, WPARAM wp,
     case WM_GETMINMAXINFO: {
       auto* mmi = reinterpret_cast<MINMAXINFO*>(lp);
       const float s = dpi_scale(hwnd);
-      mmi->ptMinTrackSize.x = static_cast<LONG>(std::lround(840.0F * s));
+      mmi->ptMinTrackSize.x = static_cast<LONG>(std::lround(900.0F * s));
       mmi->ptMinTrackSize.y = static_cast<LONG>(std::lround(560.0F * s));
       return 0;
     }
@@ -778,7 +711,8 @@ LRESULT StudioWindowController::handle_main_msg(HWND hwnd, UINT msg, WPARAM wp,
         KillTimer(hwnd, kTimerCopyResetId);
         InvalidateRect(hwnd, nullptr, FALSE);
       } else if (wp == kTimerCaretId) {
-        if (editing_mirror_ && tab_ == UiTab::Settings) {
+        if (editing_mirror_ && root_mode_ == RootMode::Settings &&
+            settings_section_ == SettingsSection::Updates) {
           mirror_caret_visible_ = !mirror_caret_visible_;
           InvalidateRect(hwnd, nullptr, FALSE);
         } else {
@@ -800,60 +734,92 @@ LRESULT StudioWindowController::handle_main_msg(HWND hwnd, UINT msg, WPARAM wp,
       const float s = dpi_scale(hwnd);
       main_mouse_x_ = static_cast<float>(GET_X_LPARAM(lp)) / s;
       main_mouse_y_ = static_cast<float>(GET_Y_LPARAM(lp)) / s;
-      if (main_mouse_down_ && tab_ == UiTab::Display &&
-          topo_drag_candidate_id_ != 0) {
+      if (main_mouse_down_ && root_mode_ == RootMode::Home &&
+          (topo_drag_candidate_id_ != 0 || !topo_drag_group_ids_.empty())) {
         const float dx = main_mouse_x_ - topo_drag_press_x_;
         const float dy = main_mouse_y_ - topo_drag_press_y_;
-        if (!topo_dragging_ && std::hypot(dx, dy) >= 4.0F) {
-          topo_dragging_ = true;
-          topo_selected_display_id_ = topo_drag_candidate_id_;
-          for (const auto& item : topo_drag_start_) {
-            if (item.id == topo_drag_candidate_id_ && item.link_id != 0) {
-              controller_.select_link(item.link_id);
-              break;
+        const double scale_safe = std::max(topo_viewport_.scale, 1e-6);
+        if (!topo_drag_group_ids_.empty()) {
+          if (!topo_dragging_group_ && std::hypot(dx, dy) >= 4.0F) {
+            topo_dragging_group_ = true;
+          }
+          if (topo_dragging_group_) {
+            auto snap = snap_dragged_group(
+                topo_drag_start_, topo_drag_group_ids_,
+                static_cast<double>(dx) / scale_safe,
+                static_cast<double>(dy) / scale_safe);
+            topo_preview_ = std::move(snap.items);
+            topo_guides_ = std::move(snap.guides);
+            topo_swap_preview_ = snap.is_swap;
+            SetCursor(LoadCursorW(nullptr, IDC_SIZEALL));
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+          }
+        } else if (topo_drag_candidate_id_ != 0) {
+          if (!topo_dragging_ && std::hypot(dx, dy) >= 4.0F) {
+            topo_dragging_ = true;
+            topo_selected_display_id_ = topo_drag_candidate_id_;
+            for (const auto& item : topo_drag_start_) {
+              if (item.id == topo_drag_candidate_id_) {
+                if (item.is_deskmate_virtual && item.link_id != 0) {
+                  topo_selected_device_link_id_ = item.link_id;
+                  controller_.select_link(item.link_id);
+                } else if (!item.is_deskmate_virtual) {
+                  topo_selected_device_link_id_ = 0;
+                }
+                break;
+              }
             }
           }
-        }
-        if (topo_dragging_) {
-          for (const auto& orig : topo_drag_start_) {
-            if (orig.id == topo_drag_candidate_id_) {
-              const double scale_safe = std::max(topo_viewport_.scale, 1e-6);
-              const double cand_x =
-                  orig.x + static_cast<double>(dx) / scale_safe;
-              const double cand_y =
-                  orig.y + static_cast<double>(dy) / scale_safe;
-              auto snap = snap_dragged_display(
-                  topo_drag_start_, topo_drag_candidate_id_, cand_x, cand_y);
-              topo_preview_ = std::move(snap.items);
-              topo_guides_ = std::move(snap.guides);
-              topo_swap_preview_ = snap.is_swap;
-              break;
+          if (topo_dragging_) {
+            for (const auto& orig : topo_drag_start_) {
+              if (orig.id == topo_drag_candidate_id_) {
+                const double cand_x =
+                    orig.x + static_cast<double>(dx) / scale_safe;
+                const double cand_y =
+                    orig.y + static_cast<double>(dy) / scale_safe;
+                auto snap = snap_dragged_display(
+                    topo_drag_start_, topo_drag_candidate_id_, cand_x, cand_y);
+                topo_preview_ = std::move(snap.items);
+                topo_guides_ = std::move(snap.guides);
+                topo_swap_preview_ = snap.is_swap;
+                break;
+              }
             }
+            SetCursor(LoadCursorW(nullptr, IDC_SIZEALL));
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
           }
-          SetCursor(LoadCursorW(nullptr, IDC_SIZEALL));
-          InvalidateRect(hwnd, nullptr, FALSE);
-          return 0;
         }
       }
+
       const bool in_body =
           point_in_rect(main_mouse_x_, main_mouse_y_, right_viewport_rect_);
       bool over_tile = false;
-      if (tab_ == UiTab::Display && in_body &&
-          point_in_rect(main_mouse_x_, main_mouse_y_, topo_canvas_rect_)) {
+      if (root_mode_ == RootMode::Home && !open_device_menu_.has_value() &&
+          in_body &&
+          point_in_rect(main_mouse_x_, main_mouse_y_, topo_canvas_rect_) &&
+          !point_in_rect(main_mouse_x_, main_mouse_y_,
+                         topo_refresh_btn_rect_)) {
         for (const auto& tr : topo_tile_rects_) {
           if (point_in_rect(main_mouse_x_, main_mouse_y_, tr.second)) {
             over_tile = true;
             break;
           }
         }
+        if (!over_tile && topo_group_box_valid_ &&
+            point_in_rect(main_mouse_x_, main_mouse_y_, topo_group_box_rect_)) {
+          over_tile = true;
+        }
       }
+      const bool in_updates =
+          (root_mode_ == RootMode::Settings &&
+           settings_section_ == SettingsSection::Updates);
       const bool over_clear_btn =
-          tab_ == UiTab::Settings && editing_mirror_ &&
-          mirror_clear_btn_valid_ &&
+          in_updates && editing_mirror_ && mirror_clear_btn_valid_ &&
           point_in_rect(main_mouse_x_, main_mouse_y_, mirror_clear_btn_rect_);
       const bool over_input =
-          tab_ == UiTab::Settings && in_body && mirror_box_valid_ &&
-          !over_clear_btn &&
+          in_updates && in_body && mirror_box_valid_ && !over_clear_btn &&
           point_in_rect(main_mouse_x_, main_mouse_y_, mirror_box_rect_);
       int hover_idx = -1;
       for (int i = static_cast<int>(main_hits_.size()) - 1; i >= 0; --i) {
@@ -886,12 +852,25 @@ LRESULT StudioWindowController::handle_main_msg(HWND hwnd, UINT msg, WPARAM wp,
       const float s = dpi_scale(hwnd);
       main_mouse_x_ = static_cast<float>(GET_X_LPARAM(lp)) / s;
       main_mouse_y_ = static_cast<float>(GET_Y_LPARAM(lp)) / s;
+
+      // Clicking outside the open custom dropdown dismisses it immediately
+      if (open_device_menu_.has_value() &&
+          !point_in_rect(main_mouse_x_, main_mouse_y_, open_menu_panel_rect_) &&
+          !point_in_rect(main_mouse_x_, main_mouse_y_,
+                         open_device_menu_->anchor_rect)) {
+        close_device_dropdown();
+        return 0;
+      }
+
       main_mouse_down_ = true;
       topo_drag_candidate_id_ = 0;
+      topo_drag_group_ids_.clear();
       topo_dragging_ = false;
+      topo_dragging_group_ = false;
       const bool in_body =
           point_in_rect(main_mouse_x_, main_mouse_y_, right_viewport_rect_);
-      if (editing_mirror_ && tab_ == UiTab::Settings) {
+      if (editing_mirror_ && root_mode_ == RootMode::Settings &&
+          settings_section_ == SettingsSection::Updates) {
         const bool on_clear =
             mirror_clear_btn_valid_ &&
             point_in_rect(main_mouse_x_, main_mouse_y_, mirror_clear_btn_rect_);
@@ -912,8 +891,11 @@ LRESULT StudioWindowController::handle_main_msg(HWND hwnd, UINT msg, WPARAM wp,
           cancel_mirror_edit();
         }
       }
-      if (tab_ == UiTab::Display && in_body &&
-          point_in_rect(main_mouse_x_, main_mouse_y_, topo_canvas_rect_)) {
+      if (root_mode_ == RootMode::Home && !open_device_menu_.has_value() &&
+          in_body &&
+          point_in_rect(main_mouse_x_, main_mouse_y_, topo_canvas_rect_) &&
+          !point_in_rect(main_mouse_x_, main_mouse_y_,
+                         topo_refresh_btn_rect_)) {
         for (auto it = topo_tile_rects_.rbegin(); it != topo_tile_rects_.rend();
              ++it) {
           if (point_in_rect(main_mouse_x_, main_mouse_y_, it->second)) {
@@ -923,6 +905,13 @@ LRESULT StudioWindowController::handle_main_msg(HWND hwnd, UINT msg, WPARAM wp,
             topo_drag_start_ = topo_base_items_;
             break;
           }
+        }
+        if (topo_drag_candidate_id_ == 0 && topo_group_box_valid_ &&
+            point_in_rect(main_mouse_x_, main_mouse_y_, topo_group_box_rect_)) {
+          topo_drag_group_ids_ = selected_group_display_ids(topo_base_items_);
+          topo_drag_press_x_ = main_mouse_x_;
+          topo_drag_press_y_ = main_mouse_y_;
+          topo_drag_start_ = topo_base_items_;
         }
       }
       SetCapture(hwnd);
@@ -936,6 +925,37 @@ LRESULT StudioWindowController::handle_main_msg(HWND hwnd, UINT msg, WPARAM wp,
       const bool was_down = main_mouse_down_;
       main_mouse_down_ = false;
       ReleaseCapture();
+
+      if (!topo_drag_group_ids_.empty()) {
+        const bool was_dragging = topo_dragging_group_;
+        topo_drag_group_ids_.clear();
+        topo_dragging_group_ = false;
+        if (was_dragging && !topo_preview_.empty()) {
+          std::vector<TopologyDisplayItem> real_items;
+          for (const auto& item : topo_preview_) {
+            if (!item.is_ghost_preview) real_items.push_back(item);
+          }
+          const auto normalized = normalize_to_primary_origin(real_items);
+          std::vector<MonitorPlacement> placements;
+          placements.reserve(normalized.size());
+          for (const auto& item : normalized) {
+            MonitorPlacement mp;
+            mp.handle = item.handle;
+            mp.device_name = item.device_name;
+            mp.left = static_cast<int>(std::llround(item.x));
+            mp.top = static_cast<int>(std::llround(item.y));
+            mp.primary = item.is_primary;
+            placements.push_back(std::move(mp));
+          }
+          controller_.apply_display_layout(placements);
+        }
+        topo_preview_.clear();
+        topo_guides_.clear();
+        topo_swap_preview_ = false;
+        refresh_now();
+        return 0;
+      }
+
       if (topo_drag_candidate_id_ != 0) {
         const std::uint32_t did = topo_drag_candidate_id_;
         const bool was_dragging = topo_dragging_;
@@ -978,8 +998,13 @@ LRESULT StudioWindowController::handle_main_msg(HWND hwnd, UINT msg, WPARAM wp,
         } else {
           topo_selected_display_id_ = did;
           for (const auto& item : topo_drag_start_) {
-            if (item.id == did && item.link_id != 0) {
-              controller_.select_link(item.link_id);
+            if (item.id == did) {
+              if (item.is_deskmate_virtual && item.link_id != 0) {
+                topo_selected_device_link_id_ = item.link_id;
+                controller_.select_link(item.link_id);
+              } else if (!item.is_deskmate_virtual) {
+                topo_selected_device_link_id_ = 0;
+              }
               break;
             }
           }
@@ -990,6 +1015,7 @@ LRESULT StudioWindowController::handle_main_msg(HWND hwnd, UINT msg, WPARAM wp,
         refresh_now();
         return 0;
       }
+
       if (was_down) {
         for (auto it = main_hits_.rbegin(); it != main_hits_.rend(); ++it) {
           if (point_in_rect(main_mouse_x_, main_mouse_y_, it->rect)) {
@@ -1004,9 +1030,15 @@ LRESULT StudioWindowController::handle_main_msg(HWND hwnd, UINT msg, WPARAM wp,
     }
     case WM_MOUSEWHEEL: {
       const int delta = GET_WHEEL_DELTA_WPARAM(wp);
-      right_scroll_y_ = std::clamp(
-          right_scroll_y_ - static_cast<float>(delta) * 0.45F, 0.0F,
-          right_max_scroll_);
+      if (point_in_rect(main_mouse_x_, main_mouse_y_, sidebar_viewport_rect_)) {
+        sidebar_scroll_y_ = std::clamp(
+            sidebar_scroll_y_ - static_cast<float>(delta) * 0.45F, 0.0F,
+            sidebar_max_scroll_);
+      } else {
+        right_scroll_y_ = std::clamp(
+            right_scroll_y_ - static_cast<float>(delta) * 0.45F, 0.0F,
+            right_max_scroll_);
+      }
       InvalidateRect(hwnd, nullptr, FALSE);
       return 0;
     }

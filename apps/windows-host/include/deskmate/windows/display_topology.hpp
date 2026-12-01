@@ -79,6 +79,11 @@ inline constexpr std::uint32_t kGhostPreviewDisplayId = 0xFFFFFFFEu;
     const std::vector<TopologyDisplayItem>& displays, std::uint32_t dragged_id,
     double candidate_x, double candidate_y, double snap_tolerance = 90.0);
 
+[[nodiscard]] TopologySnapResult snap_dragged_group(
+    const std::vector<TopologyDisplayItem>& displays,
+    const std::vector<std::uint32_t>& dragged_ids, double delta_x,
+    double delta_y, double snap_tolerance = 90.0);
+
 [[nodiscard]] std::vector<TopologyDisplayItem> normalize_to_primary_origin(
     const std::vector<TopologyDisplayItem>& displays);
 

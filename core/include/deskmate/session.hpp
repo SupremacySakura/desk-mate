@@ -43,6 +43,47 @@ enum class PixelFormat : std::uint8_t {
   Bgra8 = 3,
 };
 
+enum class ClientPlatform : std::uint8_t {
+  Unknown = 0,
+  HarmonyOS = 1,
+  Android = 2,
+  MacOS = 3,
+  Windows = 4,
+};
+
+[[nodiscard]] inline std::string_view client_platform_name(
+    ClientPlatform platform) noexcept {
+  switch (platform) {
+    case ClientPlatform::HarmonyOS:
+      return "harmonyos";
+    case ClientPlatform::Android:
+      return "android";
+    case ClientPlatform::MacOS:
+      return "macos";
+    case ClientPlatform::Windows:
+      return "windows";
+    case ClientPlatform::Unknown:
+      return "unknown";
+  }
+  return "unknown";
+}
+
+[[nodiscard]] inline ClientPlatform decode_client_platform(
+    std::uint32_t raw) noexcept {
+  switch (raw & 0xFFU) {
+    case static_cast<std::uint32_t>(ClientPlatform::HarmonyOS):
+      return ClientPlatform::HarmonyOS;
+    case static_cast<std::uint32_t>(ClientPlatform::Android):
+      return ClientPlatform::Android;
+    case static_cast<std::uint32_t>(ClientPlatform::MacOS):
+      return ClientPlatform::MacOS;
+    case static_cast<std::uint32_t>(ClientPlatform::Windows):
+      return ClientPlatform::Windows;
+    default:
+      return ClientPlatform::Unknown;
+  }
+}
+
 // Wire encoding for DisplayResolution::refresh_hz (uint16_t):
 // - Values < 1000 represent integer Hz (e.g. 60, 90, 120, 144).
 // - Values >= 1000 represent centi-Hz (Hz * 100), e.g. 5994 -> 59.94 Hz,
@@ -418,6 +459,7 @@ struct DeviceSessionConfig {
   std::uint32_t session_nonce{};
   CapabilitySet capabilities;
   std::uint32_t protocol_revision{kProtocolRevision};
+  ClientPlatform client_platform{ClientPlatform::Unknown};
   SessionLimits limits{};
   DeviceRecoveryConfig recovery{};
 };
@@ -486,6 +528,7 @@ class HostSession {
   [[nodiscard]] std::uint32_t session_nonce() const;
   [[nodiscard]] const std::optional<NegotiatedStream>& negotiated_stream() const;
   [[nodiscard]] const std::optional<CapabilitySet>& peer_capabilities() const;
+  [[nodiscard]] ClientPlatform peer_platform() const;
   [[nodiscard]] const std::optional<SchedulerIdrRequest>& pending_idr_request()
       const;
   [[nodiscard]] bool has_pending_output() const;

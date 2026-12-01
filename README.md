@@ -29,7 +29,7 @@
   <img src="./docs/assets/screenshot-host-ui.png" alt="DeskMate 桌面主控端 Quiet Squircle 界面截图" width="880" />
   <br />
   <sub>
-    <i>主控工作台：全新 <b>Quiet Squircle</b> 界面设计，支持系统浅/深双色自适应、顶部居中胶囊导航、实时多屏空间拓扑排布与链路遥测。</i>
+    <i>主控工作台：<b>Quiet Squircle</b> 配色风格结合极简类 Oink 双栏包裹布局，支持系统浅/深双色自适应、左侧设备列表与音频路由图标、实时多屏空间拓扑排布与双栏分类设置。</i>
   </sub>
 </div>
 
@@ -48,11 +48,11 @@ DeskMate 只需一根 USB 数据线，即可把闲置或手边的鸿蒙 / Androi
 | 特性 | 说明 |
 | --- | --- |
 | **USB-C AOA 有线直连** | 全双工 USB Bulk 传输（`usb_byte_io` + `fd_byte_io`），零无线干扰、无网络环境也能随时开双屏甚至多屏办公。 |
-| **macOS & Windows 双主控支持** | 提供原生 SwiftUI 工作台（`apps/macos-host`）与轻量单文件 Direct2D 工作台（`apps/windows-host`），共享统一 **Quiet Squircle**（浅/深双色自适应）体验与核心协议栈。 |
+| **macOS & Windows 双主控支持** | 提供原生 SwiftUI 工作台（`apps/macos-host`）与轻量单文件 Direct2D 工作台（`apps/windows-host`），采用统一 **Quiet Squircle** 浅/深双色风格与极简双栏布局：左侧「本机 / 在线 / 离线」设备栏（握手精准识别并展示对应系统图标、自定义操作菜单与左下角刷新/设置/启停工具栏），右侧无标题栏多屏拓扑画布（支持全屏点选、多屏设备虚线框整组拖动与悬浮刷新胶囊），点击设置进入居中双栏分类设置页。 |
 | **多设备独立虚拟扩展屏** | 支持 **2 台及以上平板 / 手机同时接入**：macOS 自动创建独立 `CGVirtualDisplay`，Windows 结合 **Parsec VDD** 自动创建独立虚拟扩展屏（不占用电脑已有物理副屏，亦不修改物理屏分辨率），在主屏四周无重叠排布。 |
 | **最高 120 Hz 硬件编解码** | 基于 `VideoToolbox` / `Media Foundation` 硬编与 `AVCodec` / `MediaCodec` 硬解 **HEVC / H.264**，支持设备端选择**输出分辨率**（自适应、常用预设 `720p–1600p` 与自定义宽高）与刷新率（`60 / 90 / 120 Hz`）；客户端全屏性能浮窗与诊断页实时展示 **Rx/Rd FPS、丢帧率、码率、USB 链路 RTT、硬解耗时与本机电量**。 |
 | **四模式反向触控输入** | 直接在平板 / 手机屏幕上操作电脑：支持 **兼容手势映射**、**仅单点触控**、**虚拟妙控板 / 触控板**、**原生屏幕触控**，并适配桌面端四向拓扑映射。 |
-| **电脑音频多设备路由** | 通过 USB 通道将 macOS（Core Audio Process Tap）或 Windows（WASAPI Loopback）系统音频低延迟传输到 HarmonyOS（OHAudio）与 Android（AAudio）设备播放；支持自由单选或多选目标设备，并提供独立的「本机静音」开关（断线/休眠/退出自动恢复扬声器）。 |
+| **电脑音频多设备路由** | 通过 USB 通道将 macOS（Core Audio Process Tap）或 Windows（WASAPI Loopback）系统音频低延迟传输到 HarmonyOS（OHAudio）与 Android（AAudio）设备播放；在桌面端左侧设备列表中直接点击本机或在线设备下方的扬声器图标即可一键切换输出目标或本机静音（断线/休眠/退出自动恢复扬声器）。 |
 | **平板 & 手机全端适配** | 手机端在连接前自动保持**竖屏**浏览，进入副屏画面后自动切换为**横屏自适应**；鸿蒙与 Android 双端均支持**画面安全区**（自动避让挖孔与手机四角 R 角、横屏 180° 翻转自动切换避让边，提供 **自动避让 / 对称居中 / 全屏铺满** 三档切换，并保持异比例分辨率等比居中显示），并支持设备授权控制、自定义备注名、方位记忆与系统托盘/菜单栏控制。 |
 | **应用内签名自动更新** | macOS 与 Windows 主控端支持直接从 GitHub Releases 检查更新（基于 `update-manifest.json` 的 **SHA-256 + Ed25519** 双重校验），支持可选 GitHub 加速前缀；Windows 原地替换免重装驱动，macOS 免触发 Quarantine 隔离。 |
 

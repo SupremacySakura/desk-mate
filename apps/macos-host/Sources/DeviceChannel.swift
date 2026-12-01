@@ -27,6 +27,7 @@ struct BridgeLinkSnapshot: Decodable {
     let deviceName: String
     let deviceManufacturer: String
     let deviceSerial: String
+    let clientPlatform: String?
     let error: String
 }
 
@@ -61,6 +62,7 @@ final class DeviceChannel {
     var deviceName: String = ""
     var deviceManufacturer: String = ""
     var deviceSerial: String = ""
+    var clientPlatform: ClientPlatformKind = .unknown
 
     var bridgeState: String = "idle"
     var negotiated: String = "none"
