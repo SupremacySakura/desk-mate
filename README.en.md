@@ -29,7 +29,7 @@
   <img src="./docs/assets/screenshot-host-ui.png" alt="DeskMate Desktop Host Quiet Squircle UI screenshot" width="880" />
   <br />
   <sub>
-    <i>Desktop Host UI: <b>Quiet Squircle</b> Light/Dark adaptive styling in a minimalist two-column wrapped layout with platform OS icons, inline speaker audio-routing toggles, interactive multi-display spatial topology, and categorized Settings.</i>
+    <i>Desktop Host UI: <b>Quiet Squircle</b> Light/Dark adaptive styling in a minimalist two-column layout, with a <b>Local / Online / Offline</b> device sidebar showing OS icons and audio-routing controls beside a full-bleed multi-display spatial topology canvas. Click or drag display tiles to rearrange them; the bottom-left status capsule shows the selected display's resolution and refresh rate.</i>
   </sub>
 </div>
 
@@ -48,7 +48,7 @@ Unlike generic wireless casting tools, DeskMate uses a dedicated custom binary p
 | Capability | Description |
 | --- | --- |
 | **Wired USB-C AOA Direct Link** | Full-duplex USB bulk transfers (`usb_byte_io` + `fd_byte_io`), zero Wi-Fi jitter, works offline anywhere. |
-| **macOS & Windows Hosts** | Native SwiftUI Studio on macOS (`apps/macos-host`) and single-binary Direct2D Studio on Windows (`apps/windows-host`), combining the **Quiet Squircle** Light/Dark adaptive theme with a minimalist two-column wrapped layout: left `Local / Online / Offline` device sidebar (with handshake-identified OS icons, custom `⋯` action dropdown, and bottom-left refresh/settings/power toolbar), right full-height spatial topology canvas (full-screen selection, multi-display dashed group dragging, floating refresh pill), and a centered two-column categorized Settings view. |
+| **macOS & Windows Hosts** | Native SwiftUI Studio on macOS (`apps/macos-host`) and single-binary Direct2D Studio on Windows (`apps/windows-host`), combining the **Quiet Squircle** Light/Dark adaptive theme with a minimalist two-column layout: left `Local / Online / Offline` device sidebar (handshake-identified OS icons, live FPS and edge labels, custom `⋯` action menu, and bottom-left refresh/settings/power toolbar), right full-height full-bleed spatial topology canvas (display-tile selection, group dragging, live FPS labels, floating refresh pill, and a bottom-left status capsule for the selected display's resolution and refresh rate), and a centered two-column categorized Settings view. |
 | **Dedicated Virtual Extended Displays** | Plug in **2 or more tablets/phones** at once: macOS creates per-device `CGVirtualDisplay`s, while Windows integrates **Parsec VDD** to create & tear down independent virtual extended displays automatically (never hijacking physical secondary monitors or altering physical monitor resolutions) with non-overlapping spatial placement. |
 | **Up to 120 Hz Hardware Video** | Hardware-accelerated **HEVC / H.264** via `VideoToolbox` / `Media Foundation` and `OH_VideoDecoder` / `AMediaCodec`, with client-side **Output Resolution** selection (Auto adaptive, common `720p–1600p` presets, and custom width×height) and refresh rate negotiation (`60 / 90 / 120 Hz`). |
 | **4-Mode Reverse Touch Input** | Control macOS or Windows directly from your tablet or phone: **Compatible Gestures**, **Single-Touch Only**, **Virtual Trackpad**, and **Native Screen Touch** (`IOHIDUserDevice` on macOS, `SendInput` / `InitializeTouchInjection` on Windows). |
