@@ -263,6 +263,12 @@ final class AppController: NSObject, NSApplicationDelegate {
         refreshPairedDevices()
     }
 
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows _: Bool) -> Bool {
+        // A minimized window also counts as visible to AppKit.
+        showWindow()
+        return false
+    }
+
     func refreshPermissions(force: Bool = false) {
         let now = ProcessInfo.processInfo.systemUptime
         let watchingAccessibility = now < accessibilityWatchDeadline

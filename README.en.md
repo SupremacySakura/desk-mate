@@ -222,6 +222,8 @@ All locally packaged deliverables should be placed under `dist/<platform>/` (nev
 4. DeskMate automatically creates a matching **virtual extended display** for each connected device and arranges them around your primary screen without overlapping.
 5. Drag windows onto your new extended displays, click the **Spatial Topology Map** (or per-device **Left / Right / Top / Bottom** buttons) to reposition screens, or switch **Touch Input Modes** in **Settings**.
 
+On macOS, DeskMate keeps running after you close the main window. Reopen it from the Dock or Finder, or choose **打开主窗口 (Open Main Window)** from the DeskMate menu bar icon.
+
 ---
 
 ## Reverse Touch Input Modes

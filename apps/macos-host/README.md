@@ -39,6 +39,8 @@ open ./build/DeskMate.app
 
 从 Finder 打开应用后，主窗口会给出连接或权限提示。设置可选择扩展显示器（主屏和镜像屏不会列出）；会话已启动时，新的选择会在重开应用后生效。连接诊断和菜单栏都可复制状态。主窗口的「正在发送画面」不代表平板已经出画。
 
+关闭主窗口后，DeskMate 仍在后台运行。从 Dock、Finder 或用 `open -a DeskMate` 重新打开应用，即可显示主窗口。也可点击 DeskMate 菜单栏图标并选择 **「打开主窗口」**。
+
 桥接日志每 5 秒输出一行
 `state=… rx=…B tx=…B frames=… bulkErrors=… profile=…`，因此一次运行就能判断
 平板是否真的发出了 `ClientHello`（`rx` 是否从 0 增长）。

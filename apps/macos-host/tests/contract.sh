@@ -52,6 +52,10 @@ otool -L "$BIN" | grep -q 'ScreenCaptureKit' || fail "ScreenCaptureKit is not li
 otool -L "$BIN" | grep -q 'VideoToolbox' || fail "VideoToolbox is not linked"
 echo "PASS required frameworks"
 
+nm "$BIN" | xcrun swift-demangle | grep -F '@objc DeskMate.AppController.applicationShouldHandleReopen(' >/dev/null \
+  || fail "the running app must handle reopen events to restore its main window"
+echo "PASS main window reopen handler"
+
 binary_strings="$(strings "$BIN")"
 if grep -Eq 'BEGIN (RSA |EC )?PRIVATE KEY|password=' <<<"$binary_strings"; then
   fail "binary contains signing material"
