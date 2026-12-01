@@ -21,6 +21,8 @@ add_library(deskmate_device SHARED
     ${DESKMATE_CORE}/src/recovery.cpp
     ${DESKMATE_CORE}/src/scheduler.cpp
     ${DESKMATE_CORE}/src/session.cpp
+    ${DESKMATE_CORE}/src/host_session.cpp
+    ${DESKMATE_CORE}/src/device_session.cpp
 )
 
 target_include_directories(deskmate_device PRIVATE

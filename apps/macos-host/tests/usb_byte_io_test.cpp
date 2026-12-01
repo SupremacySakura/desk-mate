@@ -1,6 +1,9 @@
-#include "../Sources/Bridge.cpp"
+#include "../Sources/BridgeInternal.hpp"
 
 #include <array>
+#include <cstdio>
+
+using namespace deskmate::macos_bridge;
 
 namespace {
 constexpr std::array<std::uint8_t, 4> kPayload{1, 2, 3, 4};

@@ -22,6 +22,8 @@ if(NOT TARGET deskmate_protocol)
         ${DESKMATE_CORE_DIR}/src/recovery.cpp
         ${DESKMATE_CORE_DIR}/src/scheduler.cpp
         ${DESKMATE_CORE_DIR}/src/session.cpp
+        ${DESKMATE_CORE_DIR}/src/host_session.cpp
+        ${DESKMATE_CORE_DIR}/src/device_session.cpp
     )
     target_include_directories(deskmate_protocol PUBLIC
         ${DESKMATE_CORE_DIR}/include)

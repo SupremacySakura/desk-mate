@@ -1,0 +1,913 @@
+#include "BridgeInternal.hpp"
+
+#ifdef __APPLE__
+#include <pthread/qos.h>
+#endif
+
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <optional>
+#include <sstream>
+
+void DeviceLink::log(const std::string &message) {
+  if (bridge != nullptr) {
+    bridge->log(message);
+  }
+}
+
+namespace deskmate::macos_bridge {
+
+std::uint32_t random_nonzero_u32() {
+  std::uint32_t value = 0;
+  while (value == 0) {
+    arc4random_buf(&value, sizeof(value));
+  }
+  return value;
+}
+
+std::string state_name(deskmate::protocol::SessionState state) {
+  return std::string(deskmate::protocol::session_state_name(state));
+}
+
+std::string json_escape(const std::string &value) {
+  std::string out;
+  out.reserve(value.size() + 8);
+  for (const char character : value) {
+    switch (character) {
+      case '"':
+        out += "\\\"";
+        break;
+      case '\\':
+        out += "\\\\";
+        break;
+      case '\n':
+        out += "\\n";
+        break;
+      case '\r':
+        out += "\\r";
+        break;
+      case '\t':
+        out += "\\t";
+        break;
+      default:
+        if (static_cast<unsigned char>(character) < 0x20) {
+          char buffer[8] = {};
+          std::snprintf(buffer, sizeof(buffer), "\\u%04x",
+                        static_cast<unsigned char>(character));
+          out += buffer;
+        } else {
+          out += character;
+        }
+        break;
+    }
+  }
+  return out;
+}
+
+std::vector<std::shared_ptr<DeviceLink>> snapshot_links(DMBridge *bridge) {
+  std::vector<std::shared_ptr<DeviceLink>> out;
+  if (bridge == nullptr) {
+    return out;
+  }
+  std::lock_guard lock(bridge->links_mutex);
+  out.reserve(bridge->links.size());
+  for (const auto &pair : bridge->links) {
+    out.push_back(pair.second);
+  }
+  std::sort(out.begin(), out.end(),
+            [](const std::shared_ptr<DeviceLink> &a,
+               const std::shared_ptr<DeviceLink> &b) {
+              return a->link_id < b->link_id;
+            });
+  return out;
+}
+
+std::shared_ptr<DeviceLink> find_link(DMBridge *bridge, std::uint64_t link_id) {
+  if (bridge == nullptr || link_id == 0) {
+    return nullptr;
+  }
+  std::lock_guard lock(bridge->links_mutex);
+  auto it = bridge->links.find(link_id);
+  return it != bridge->links.end() ? it->second : nullptr;
+}
+
+std::shared_ptr<DeviceLink> first_link(DMBridge *bridge) {
+  if (bridge == nullptr) {
+    return nullptr;
+  }
+  std::lock_guard lock(bridge->links_mutex);
+  std::shared_ptr<DeviceLink> best;
+  for (const auto &pair : bridge->links) {
+    if (best == nullptr || pair.first < best->link_id) {
+      best = pair.second;
+    }
+  }
+  return best;
+}
+
+void dispatch_intent(DMBridge *bridge, std::uint64_t link_id, int32_t capture,
+                     int32_t input) {
+  if (bridge == nullptr) {
+    return;
+  }
+  if (bridge->link_intent_callback != nullptr) {
+    bridge->link_intent_callback(link_id, capture, input,
+                                 bridge->link_intent_context);
+  } else if (bridge->intent_callback != nullptr) {
+    bridge->intent_callback(capture, input, bridge->intent_context);
+  }
+}
+
+void dispatch_input(DMBridge *bridge, std::uint64_t link_id) {
+  if (bridge == nullptr) {
+    return;
+  }
+  if (bridge->link_input_callback != nullptr) {
+    bridge->link_input_callback(link_id, bridge->link_input_context);
+  } else if (bridge->input_callback != nullptr) {
+    bridge->input_callback(bridge->input_context);
+  }
+}
+
+void recreate_link_io(const std::shared_ptr<DeviceLink> &link) {
+  {
+    std::lock_guard lock(link->session_mutex);
+    link->session.reset();
+  }
+  link->io.reset();
+  std::weak_ptr<DeviceLink> weak_link = link;
+  link->io = std::make_unique<UsbByteIo>(
+      link->handle, link->endpoint_in, link->endpoint_out, &link->rx_bytes,
+      &link->tx_bytes, &link->bulk_errors, &link->perf_write_timeouts,
+      &link->perf_write_timeout_bytes,
+      [weak_link] {
+        if (auto locked = weak_link.lock()) {
+          {
+            std::lock_guard lock(locked->video_mutex);
+            locked->rx_wakeup = true;
+          }
+          locked->wake_cv.notify_one();
+        }
+      },
+      link->bridge->context);
+}
+
+void start_session(const std::shared_ptr<DeviceLink> &link) {
+  DMBridge *bridge = link->bridge;
+  deskmate::protocol::HostSessionConfig session_config;
+  session_config.video_stream_id = random_nonzero_u32();
+  /* A fresh config id per session: reusing 1 makes a stale device session
+     answer with the previous attempt's StreamReady/StreamCommitted. Keep bit 30
+     clear so subsequent live reconfigurations can increment monotonically. */
+  session_config.initial_config_id = (random_nonzero_u32() & 0x3FFFFFFFU) | 1U;
+  session_config.limits.stage_timeout_ns = kHandshakeStageTimeoutNs;
+  session_config.scheduler.max_video_urbs = kHostSchedulerMaxVideoUrbs;
+  session_config.scheduler.max_pending_video_bytes =
+      kHostSchedulerMaxPendingVideoBytes;
+  session_config.scheduler.max_oldest_unsent_frame_age_ns =
+      kHostSchedulerMaxUnsentFrameAgeNs;
+  if (bridge->perf_trace) {
+    const char *frame_age_ms = std::getenv("DESKMATE_PERF_FRAME_AGE_MS");
+    if (frame_age_ms != nullptr) {
+      const long parsed = std::strtol(frame_age_ms, nullptr, 10);
+      if (parsed > 0) {
+        session_config.scheduler.max_oldest_unsent_frame_age_ns =
+            static_cast<std::uint64_t>(parsed) * 1'000'000ULL;
+      }
+    }
+    std::fprintf(stderr, "[DEBUG-dm-fps] link=%llu frame_age_limit_ns=%llu\n",
+                 static_cast<unsigned long long>(link->link_id),
+                 static_cast<unsigned long long>(
+                     session_config.scheduler.max_oldest_unsent_frame_age_ns));
+  }
+  session_config.limits.video_fragment_payload = kVideoFragmentPayload;
+  if (bridge->config.prefer_hevc != 0) {
+    session_config.capabilities.encoders = {
+        deskmate::protocol::VideoEncoder::Hevc,
+        deskmate::protocol::VideoEncoder::H264};
+  } else {
+    session_config.capabilities.encoders = {
+        deskmate::protocol::VideoEncoder::H264};
+  }
+  session_config.capabilities.pixel_formats = {
+      deskmate::protocol::PixelFormat::Nv12};
+  const auto width = static_cast<std::uint16_t>(bridge->config.width);
+  const auto height = static_cast<std::uint16_t>(bridge->config.height);
+  const auto target_hz = static_cast<std::uint16_t>(
+      bridge->config.refresh_hz > 0 ? bridge->config.refresh_hz : 144);
+  const double target_fps = deskmate::protocol::decode_refresh_hz(target_hz);
+  session_config.capabilities.resolutions.push_back(
+      deskmate::protocol::DisplayResolution{width, height, target_hz});
+  if (target_fps > 120.5) {
+    session_config.capabilities.resolutions.push_back(
+        deskmate::protocol::DisplayResolution{width, height, 120});
+  }
+  if (target_fps > 90.5) {
+    session_config.capabilities.resolutions.push_back(
+        deskmate::protocol::DisplayResolution{width, height, 90});
+  }
+  if (target_fps > 60.5) {
+    session_config.capabilities.resolutions.push_back(
+        deskmate::protocol::DisplayResolution{width, height, 60});
+  }
+
+  session_config.accept_device_resolution =
+      bridge->auto_match_resolution.load();
+  auto session = std::make_unique<deskmate::protocol::HostSession>(
+      *link->io, *link->clock, session_config, link->boundary.get());
+  session->start();
+  {
+    std::lock_guard video_lock(link->video_mutex);
+    link->video_queue.clear();
+    link->audio_queue.clear();
+  }
+  std::lock_guard lock(link->session_mutex);
+  link->negotiated_width.store(0);
+  link->negotiated_height.store(0);
+  link->negotiated_refresh_hz.store(0);
+  link->negotiated_codec.store(0);
+  link->max_supported_refresh_hz.store(0);
+  link->next_config_id = session_config.initial_config_id;
+  link->keyframe_request_id.store(0);
+  link->needs_keyframe.store(false);
+  link->pending_capture_intent = -1;
+  link->pending_input_intent = -1;
+  link->session = std::move(session);
+}
+
+void wait_stop_or_link(const std::shared_ptr<DeviceLink> &link,
+                       std::chrono::milliseconds duration) {
+  std::unique_lock video_lock(link->video_mutex);
+  link->wake_cv.wait_for(video_lock, duration, [&link] {
+    return link->stop_requested.load() || link->disconnect_requested.load() ||
+           link->bridge->stop_requested.load();
+  });
+}
+
+void teardown_link(const std::shared_ptr<DeviceLink> &link) {
+  {
+    std::lock_guard lock(link->session_mutex);
+    link->needs_keyframe.store(false);
+    link->keyframe_request_id.store(0);
+    link->negotiated_width.store(0);
+    link->negotiated_height.store(0);
+    link->negotiated_refresh_hz.store(0);
+    link->negotiated_codec.store(0);
+    link->max_supported_refresh_hz.store(0);
+    link->pending_capture_intent = -1;
+    link->pending_input_intent = -1;
+    link->session.reset();
+  }
+  if (link->last_dispatched_capture_intent.exchange(0) != 0) {
+    dispatch_intent(link->bridge, link->link_id, 0, 0);
+  }
+  {
+    std::lock_guard lock(link->input_mutex);
+    link->pending_inputs.clear();
+  }
+  {
+    std::lock_guard lock(link->video_mutex);
+    link->video_queue.clear();
+    link->audio_queue.clear();
+  }
+  {
+    std::lock_guard lock(link->snapshot_mutex);
+    link->cached_state = "idle";
+    link->cached_negotiated = "none";
+    link->cached_input_enabled = false;
+    link->active_device_valid = false;
+    link->active_bus = 0;
+    link->active_address = 0;
+    link->active_device = {};
+  }
+  link->io.reset();
+  link->clock.reset();
+  if (link->handle != nullptr) {
+    if (link->interface_claimed) {
+      libusb_release_interface(link->handle, link->interface_number);
+      link->interface_claimed = false;
+    }
+    libusb_close(link->handle);
+    link->handle = nullptr;
+  }
+}
+
+void link_worker(std::shared_ptr<DeviceLink> link) {
+#ifdef __APPLE__
+  pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
+  DMBridge *bridge = link->bridge;
+  int handshake_failures = 0;
+  std::uint64_t link_rx_start = link->rx_bytes.load();
+  link->running.store(true);
+  link->log(
+      "usb link up; waiting for the tablet to allow the USB accessory and send "
+      "ClientHello");
+
+  while (!link->stop_requested.load() && !bridge->stop_requested.load()) {
+    std::optional<deskmate::protocol::SessionFailure> failure_code;
+    std::string failure;
+    bool stopped = false;
+    bool disconnected_by_policy = false;
+    auto next_status_log = std::chrono::steady_clock::now();
+    auto next_perf_log = next_status_log;
+
+    for (;;) {
+      if (link->stop_requested.load() || bridge->stop_requested.load()) {
+        stopped = true;
+        break;
+      }
+      if (link->disconnect_requested.exchange(false)) {
+        bool notified_peer = false;
+        bool still_pending = false;
+        {
+          std::lock_guard lock(link->session_mutex);
+          if (link->session != nullptr && !link->session->is_terminal()) {
+            link->session->request_disconnect();
+            notified_peer = true;
+            still_pending = link->session->has_pending_output();
+          }
+        }
+        if (notified_peer) {
+          const auto flush_deadline =
+              std::chrono::steady_clock::now() + std::chrono::milliseconds(150);
+          while (still_pending &&
+                 std::chrono::steady_clock::now() < flush_deadline &&
+                 !link->stop_requested.load() &&
+                 !bridge->stop_requested.load()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            std::lock_guard lock(link->session_mutex);
+            if (link->session == nullptr) {
+              break;
+            }
+            link->session->pump();
+            still_pending = link->session->has_pending_output();
+          }
+          std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        }
+        disconnected_by_policy = true;
+        break;
+      }
+      bool terminal = false;
+      bool has_pending_output = false;
+      bool write_blocked = false;
+      bool got_new_input = false;
+      int32_t dispatch_capture_intent = -1;
+      int32_t dispatch_input_intent = -1;
+      {
+        std::lock_guard lock(link->session_mutex);
+        if (link->session == nullptr) {
+          terminal = true;
+        } else {
+          std::deque<DeviceLink::PendingVideo> batch;
+          std::deque<DeviceLink::PendingAudio> audio_batch;
+          {
+            std::lock_guard video_lock(link->video_mutex);
+            batch.swap(link->video_queue);
+            audio_batch.swap(link->audio_queue);
+            link->rx_wakeup = false;
+          }
+          for (const DeviceLink::PendingAudio &audio : audio_batch) {
+            (void)link->session->send_audio_frame(audio.frame, audio.pts_us);
+          }
+          for (const DeviceLink::PendingVideo &frame : batch) {
+            const auto status = link->session->send_video_frame(
+                std::span<const std::uint8_t>(frame.bytes), frame.pts_us,
+                frame.keyframe);
+            using Status = deskmate::protocol::VideoSendStatus;
+            switch (status) {
+              case Status::Sent:
+                link->frames_sent.fetch_add(1, std::memory_order_relaxed);
+                break;
+              case Status::NotStreaming:
+              case Status::Paused:
+                link->perf_inactive.fetch_add(1, std::memory_order_relaxed);
+                break;
+              case Status::IdrRequired:
+                link->perf_idr_wait.fetch_add(1, std::memory_order_relaxed);
+                link->frames_rejected.fetch_add(1, std::memory_order_relaxed);
+                break;
+              case Status::InvalidArgument:
+              case Status::EmptyPayload:
+                link->perf_invalid.fetch_add(1, std::memory_order_relaxed);
+                link->frames_rejected.fetch_add(1, std::memory_order_relaxed);
+                break;
+              default:
+                link->perf_other_rejected.fetch_add(1,
+                                                    std::memory_order_relaxed);
+                link->frames_rejected.fetch_add(1, std::memory_order_relaxed);
+                break;
+            }
+          }
+          link->session->pump();
+          terminal = link->session->is_terminal();
+          has_pending_output =
+              !terminal && link->session->has_pending_output();
+          if (link->io != nullptr) {
+            write_blocked = link->io->consume_write_blocked();
+          }
+          auto input_batch = link->session->take_input_events();
+          if (!input_batch.empty()) {
+            std::lock_guard input_lock(link->input_mutex);
+            for (const auto &event : input_batch) {
+              if (link->pending_inputs.size() >= 512) {
+                link->pending_inputs.pop_front();
+              }
+              link->pending_inputs.push_back(event);
+            }
+            got_new_input = true;
+          }
+          if (!terminal) {
+            std::uint32_t keyframe_id = 0;
+            if (const auto &idr = link->session->pending_idr_request();
+                idr.has_value()) {
+              keyframe_id = idr->recovery_id;
+            } else if (link->session->state() ==
+                       deskmate::protocol::SessionState::Reconfiguring) {
+              if (const auto &reconf = link->session->reconfiguration();
+                  reconf.has_value() &&
+                  reconf->phase == deskmate::protocol::ReconfigurationPhase::
+                                       AwaitingFirstIdr) {
+                keyframe_id = reconf->config_id;
+              }
+            }
+            if (keyframe_id != 0) {
+              link->needs_keyframe.store(true);
+              link->keyframe_request_id.store(keyframe_id);
+            } else {
+              link->needs_keyframe.store(false);
+              link->keyframe_request_id.store(0);
+            }
+            std::string snap_state = state_name(link->session->state());
+            std::string snap_negotiated = "none";
+            if (const auto &stream = link->session->negotiated_stream();
+                stream.has_value()) {
+              link->negotiated_width.store(
+                  static_cast<std::int32_t>(stream->profile.resolution.width));
+              link->negotiated_height.store(
+                  static_cast<std::int32_t>(stream->profile.resolution.height));
+              link->negotiated_refresh_hz.store(static_cast<std::int32_t>(
+                  stream->profile.resolution.refresh_hz));
+              link->negotiated_codec.store(
+                  stream->profile.encoder ==
+                          deskmate::protocol::VideoEncoder::Hevc
+                      ? 2
+                      : 1);
+              std::uint16_t max_raw_hz = stream->profile.resolution.refresh_hz;
+              double max_fps =
+                  deskmate::protocol::decode_refresh_hz(max_raw_hz);
+              if (const auto &peer = link->session->peer_capabilities();
+                  peer.has_value()) {
+                for (const auto &res : peer->resolutions) {
+                  if (res.width == stream->profile.resolution.width &&
+                      res.height == stream->profile.resolution.height) {
+                    const double cand_fps =
+                        deskmate::protocol::decode_refresh_hz(res.refresh_hz);
+                    if (cand_fps > max_fps) {
+                      max_fps = cand_fps;
+                      max_raw_hz = res.refresh_hz;
+                    }
+                  }
+                }
+              }
+              link->max_supported_refresh_hz.store(
+                  static_cast<std::int32_t>(max_raw_hz));
+              std::ostringstream summary;
+              summary << (stream->profile.encoder ==
+                                  deskmate::protocol::VideoEncoder::Hevc
+                              ? "hevc"
+                              : "h264")
+                      << " " << stream->profile.resolution.width << "x"
+                      << stream->profile.resolution.height << "@"
+                      << deskmate::protocol::format_refresh_hz(
+                             stream->profile.resolution.refresh_hz);
+              snap_negotiated = summary.str();
+            }
+            link->pending_video_bytes.store(
+                static_cast<std::uint64_t>(
+                    link->session->pending_video_bytes()),
+                std::memory_order_relaxed);
+            const bool snap_input = link->session->input_injection_intent();
+            {
+              std::lock_guard snap_lock(link->snapshot_mutex);
+              link->cached_state = std::move(snap_state);
+              link->cached_negotiated = std::move(snap_negotiated);
+              link->cached_input_enabled = snap_input;
+            }
+          } else {
+            link->needs_keyframe.store(false);
+            link->keyframe_request_id.store(0);
+          }
+          if (terminal && link->session->failure().has_value()) {
+            failure_code = link->session->failure();
+            failure = std::string(
+                deskmate::protocol::session_failure_name(*failure_code));
+          }
+          dispatch_capture_intent = link->pending_capture_intent;
+          dispatch_input_intent = link->pending_input_intent;
+          link->pending_capture_intent = -1;
+          link->pending_input_intent = -1;
+        }
+      }
+      if (dispatch_capture_intent >= 0 || dispatch_input_intent >= 0) {
+        if (dispatch_capture_intent >= 0) {
+          link->last_dispatched_capture_intent.store(dispatch_capture_intent);
+        }
+        dispatch_intent(bridge, link->link_id, dispatch_capture_intent,
+                        dispatch_input_intent);
+      }
+      if (got_new_input) {
+        dispatch_input(bridge, link->link_id);
+      }
+      const auto now = std::chrono::steady_clock::now();
+      if (bridge->perf_trace && (now >= next_perf_log || terminal)) {
+        next_perf_log = now + std::chrono::seconds(1);
+        const auto timestamp_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::system_clock::now().time_since_epoch())
+                .count();
+        std::fprintf(
+            stderr,
+            "[DEBUG-dm-fps] link=%llu wall_ms=%lld submitted=%llu queued=%llu "
+            "idr_wait=%llu invalid=%llu other=%llu inactive=%llu backlog=%llu "
+            "usb_bytes=%llu usb_timeouts=%llu usb_timeout_bytes=%llu "
+            "bulk_errors=%llu terminal=%d\n",
+            static_cast<unsigned long long>(link->link_id),
+            static_cast<long long>(timestamp_ms),
+            static_cast<unsigned long long>(link->frames_submitted.load()),
+            static_cast<unsigned long long>(link->frames_sent.load()),
+            static_cast<unsigned long long>(link->perf_idr_wait.load()),
+            static_cast<unsigned long long>(link->perf_invalid.load()),
+            static_cast<unsigned long long>(link->perf_other_rejected.load()),
+            static_cast<unsigned long long>(link->perf_inactive.load()),
+            static_cast<unsigned long long>(
+                link->frames_dropped_backlog.load()),
+            static_cast<unsigned long long>(link->tx_bytes.load()),
+            static_cast<unsigned long long>(link->perf_write_timeouts.load()),
+            static_cast<unsigned long long>(
+                link->perf_write_timeout_bytes.load()),
+            static_cast<unsigned long long>(link->bulk_errors.load()),
+            terminal);
+      }
+      if (terminal) {
+        break;
+      }
+
+      if (now >= next_status_log) {
+        next_status_log = now + std::chrono::seconds(5);
+        std::string state;
+        std::string negotiated;
+        {
+          std::lock_guard lock(link->session_mutex);
+          if (link->session != nullptr) {
+            state = state_name(link->session->state());
+            if (const auto &stream = link->session->negotiated_stream();
+                stream.has_value()) {
+              std::ostringstream summary;
+              summary << (stream->profile.encoder ==
+                                  deskmate::protocol::VideoEncoder::Hevc
+                              ? "hevc"
+                              : "h264")
+                      << " " << stream->profile.resolution.width << "x"
+                      << stream->profile.resolution.height << "@"
+                      << deskmate::protocol::format_refresh_hz(
+                             stream->profile.resolution.refresh_hz);
+              negotiated = summary.str();
+            }
+          }
+        }
+        if (state == "streaming") {
+          handshake_failures = 0;
+          link->clear_error();
+        }
+        std::string line =
+            "[link " + std::to_string(link->link_id) + "] state=" + state +
+            " rx=" + std::to_string(link->rx_bytes.load()) +
+            "B tx=" + std::to_string(link->tx_bytes.load()) +
+            "B sent=" + std::to_string(link->frames_sent.load()) + "/" +
+            std::to_string(link->frames_submitted.load()) +
+            " rej=" + std::to_string(link->frames_rejected.load()) +
+            "(idr=" + std::to_string(link->perf_idr_wait.load()) +
+            " inv=" + std::to_string(link->perf_invalid.load()) +
+            " oth=" + std::to_string(link->perf_other_rejected.load()) +
+            ") backlog=" +
+            std::to_string(link->frames_dropped_backlog.load()) +
+            " usbTimeout=" + std::to_string(link->perf_write_timeouts.load()) +
+            " pending=" + std::to_string(link->pending_video_bytes.load()) +
+            "B bulkErrors=" + std::to_string(link->bulk_errors.load());
+        if (!negotiated.empty()) {
+          line += " profile=" + negotiated;
+        }
+        if (state == "awaiting_client_hello") {
+          line +=
+              " (waiting for the device to allow the USB accessory, attempt " +
+              std::to_string(handshake_failures + 1) + ")";
+        }
+        link->log(line);
+      }
+      if (!has_pending_output || write_blocked) {
+        const auto wait_duration = has_pending_output
+                                       ? std::chrono::milliseconds(1)
+                                       : std::chrono::milliseconds(5);
+        std::unique_lock video_lock(link->video_mutex);
+        link->wake_cv.wait_for(video_lock, wait_duration, [&link] {
+          return link->stop_requested.load() ||
+                 link->disconnect_requested.load() ||
+                 link->bridge->stop_requested.load() ||
+                 !link->video_queue.empty() || !link->audio_queue.empty() ||
+                 link->rx_wakeup;
+        });
+      }
+    }
+
+    if (stopped) {
+      break;
+    }
+    if (disconnected_by_policy) {
+      link->clear_error();
+      std::string dev_id;
+      std::uint8_t bus = 0;
+      std::uint8_t address = 0;
+      {
+        std::lock_guard snap_lock(link->snapshot_mutex);
+        if (link->active_device_valid) {
+          dev_id = link->active_device.id;
+          bus = link->active_bus;
+          address = link->active_address;
+        }
+      }
+      const bool enter_standby =
+          !dev_id.empty() && !is_device_blocked(bridge, dev_id) &&
+          is_device_manually_disconnected(bridge, dev_id) &&
+          link->handle != nullptr && link->io != nullptr;
+      if (!enter_standby) {
+        std::string skip_reason =
+            dev_id.empty()
+                ? "skipped:no_id"
+                : (is_device_blocked(bridge, dev_id)
+                       ? "skipped:blocked"
+                       : (!is_device_manually_disconnected(bridge, dev_id)
+                              ? "skipped:not_manual"
+                              : "skipped:no_io"));
+        {
+          std::lock_guard snap_lock(bridge->snapshot_mutex);
+          bridge->last_standby_status = skip_reason;
+        }
+        link->log("[link " + std::to_string(link->link_id) +
+                  "] disconnected device by host policy (" + skip_reason + ")");
+        break;
+      }
+
+      {
+        std::lock_guard snap_lock(bridge->snapshot_mutex);
+        bridge->last_standby_status = "active";
+      }
+      link->log(
+          "[link " + std::to_string(link->link_id) +
+          "] disconnected by host policy; keeping USB standby for "
+          "device-initiated reconnect");
+      if (link->last_dispatched_capture_intent.exchange(0) != 0) {
+        dispatch_intent(bridge, link->link_id, 0, 0);
+      }
+      {
+        std::lock_guard lock(link->session_mutex);
+        link->needs_keyframe.store(false);
+        link->keyframe_request_id.store(0);
+        link->negotiated_width.store(0);
+        link->negotiated_height.store(0);
+        link->negotiated_refresh_hz.store(0);
+        link->negotiated_codec.store(0);
+        link->max_supported_refresh_hz.store(0);
+        link->pending_capture_intent = -1;
+        link->pending_input_intent = -1;
+        link->session.reset();
+      }
+      {
+        std::lock_guard lock(link->input_mutex);
+        link->pending_inputs.clear();
+      }
+      {
+        std::lock_guard lock(link->video_mutex);
+        link->video_queue.clear();
+        link->audio_queue.clear();
+      }
+      {
+        std::lock_guard lock(link->snapshot_mutex);
+        link->cached_state = "disconnected";
+        link->cached_negotiated = "none";
+        link->cached_input_enabled = false;
+      }
+      {
+        std::lock_guard lock(bridge->links_mutex);
+        bridge->links.erase(link->link_id);
+        bridge->standby_links.push_back(link);
+      }
+      {
+        std::lock_guard lock(bridge->discovery_mutex);
+        bridge->discovery_wakeup = true;
+      }
+      bridge->discovery_cv.notify_one();
+
+      wait_stop_or_link(link, std::chrono::milliseconds(200));
+      if (link->io != nullptr) {
+        link->io->drain_rx();
+      }
+
+      bool resume_from_standby = false;
+      int standby_io_rebuilds = 0;
+      const char *standby_exit_reason = "stopped";
+      while (!link->stop_requested.load() && !bridge->stop_requested.load() &&
+             !is_device_blocked(bridge, dev_id)) {
+        if (link->io == nullptr || link->io->is_device_gone()) {
+          standby_exit_reason = "io_gone";
+          break;
+        }
+        if (link->reconnect_requested.exchange(false) ||
+            link->io->consume_until_client_hello()) {
+          resume_from_standby = true;
+          break;
+        }
+        if (link->io->is_in_failed()) {
+          if (!is_accessory_present_at(bridge->context, bus, address)) {
+            standby_exit_reason = "accessory_absent";
+            break;
+          }
+          if (standby_io_rebuilds >= 3) {
+            standby_exit_reason = "io_in_failed_limit";
+            break;
+          }
+          ++standby_io_rebuilds;
+          link->log("[link " + std::to_string(link->link_id) +
+                    "] standby Bulk IN failed; re-arming Bulk IN (" +
+                    std::to_string(standby_io_rebuilds) + "/3)");
+          recreate_link_io(link);
+          continue;
+        }
+        std::unique_lock video_lock(link->video_mutex);
+        link->wake_cv.wait_for(video_lock, std::chrono::milliseconds(150),
+                               [&link] {
+                                 return link->stop_requested.load() ||
+                                        link->bridge->stop_requested.load() ||
+                                        link->reconnect_requested.load() ||
+                                        link->rx_wakeup;
+                               });
+        link->rx_wakeup = false;
+      }
+
+      if (!resume_from_standby) {
+        if (is_device_blocked(bridge, dev_id)) {
+          standby_exit_reason = "blocked";
+        }
+        {
+          std::lock_guard snap_lock(bridge->snapshot_mutex);
+          bridge->last_standby_status =
+              std::string("ended:") + standby_exit_reason;
+        }
+        link->log("[link " + std::to_string(link->link_id) +
+                  "] standby ended (" + std::string(standby_exit_reason) + ")");
+        break;
+      }
+      {
+        std::lock_guard snap_lock(bridge->snapshot_mutex);
+        bridge->last_standby_status = "resumed";
+      }
+
+      std::uint64_t next_id = 0;
+      {
+        std::lock_guard lock(bridge->links_mutex);
+        bridge->standby_links.erase(
+            std::remove(bridge->standby_links.begin(),
+                        bridge->standby_links.end(), link),
+            bridge->standby_links.end());
+        next_id = bridge->next_link_id++;
+        link->link_id = next_id;
+        bridge->links.emplace(next_id, link);
+      }
+      {
+        std::lock_guard lock(bridge->device_policy_mutex);
+        bridge->manually_disconnected_ids.erase(dev_id);
+        bridge->manually_disconnected_names.erase(dev_id);
+        bridge->passively_disconnected_reasons.erase(dev_id);
+      }
+      {
+        std::lock_guard snap_lock(bridge->snapshot_mutex);
+        auto erase_pair = [&dev_id](std::vector<std::string> &ids,
+                                    std::vector<std::string> &names) {
+          for (std::size_t i = ids.size(); i > 0; --i) {
+            if (ids[i - 1] == dev_id) {
+              ids.erase(ids.begin() + static_cast<std::ptrdiff_t>(i - 1));
+              if (i - 1 < names.size()) {
+                names.erase(names.begin() + static_cast<std::ptrdiff_t>(i - 1));
+              }
+            }
+          }
+        };
+        erase_pair(bridge->manually_disconnected_device_ids,
+                   bridge->manually_disconnected_device_names);
+      }
+      {
+        std::lock_guard lock(bridge->discovery_mutex);
+        bridge->discovery_wakeup = true;
+      }
+      bridge->discovery_cv.notify_one();
+
+      if (link->io != nullptr) {
+        link->io->clear_out_failure();
+      }
+      link->clear_error();
+      link->reconnects.fetch_add(1);
+      link->log("[link " + std::to_string(next_id) +
+                "] resuming from USB standby (device or host reconnect)");
+      link_rx_start = link->rx_bytes.load();
+      handshake_failures = 0;
+      start_session(link);
+      continue;
+    }
+
+    const bool device_answered = link->rx_bytes.load() > link_rx_start;
+    const bool same_link_restart =
+        link->handle != nullptr && failure_code.has_value() &&
+        deskmate::protocol::should_restart_session_on_same_link(
+            *failure_code, device_answered);
+    const bool handshake_retry =
+        same_link_restart && !device_answered &&
+        *failure_code != deskmate::protocol::SessionFailure::PeerReconnect;
+
+    if (same_link_restart) {
+      std::uint8_t bus = 0;
+      std::uint8_t address = 0;
+      {
+        std::lock_guard snap_lock(link->snapshot_mutex);
+        bus = link->active_bus;
+        address = link->active_address;
+      }
+      if (!is_accessory_present_at(bridge->context, bus, address)) {
+        link->clear_error();
+        link->log("[link " + std::to_string(link->link_id) +
+                  "] accessory detached during session restart");
+        break;
+      }
+      if (handshake_retry) {
+        ++handshake_failures;
+      } else {
+        handshake_failures = 0;
+      }
+      link->reconnects.fetch_add(1);
+      if (handshake_retry) {
+        link->set_error(failure +
+                        " (retrying the session, device has not answered)");
+      } else {
+        link->clear_error();
+      }
+      link->log("[link " + std::to_string(link->link_id) + "] session ended (" +
+                failure + "); restarting handshake on the same USB link");
+      link_rx_start = link->rx_bytes.load();
+      recreate_link_io(link);
+      start_session(link);
+      wait_stop_or_link(link, std::chrono::milliseconds(200));
+      continue;
+    }
+
+    const std::string passive_reason =
+        failure.empty() ? "session terminated" : failure;
+    {
+      std::string dev_id;
+      {
+        std::lock_guard snap_lock(link->snapshot_mutex);
+        if (link->active_device_valid) {
+          dev_id = link->active_device.id;
+        }
+      }
+      if (!dev_id.empty() && !is_device_blocked(bridge, dev_id) &&
+          !is_device_manually_disconnected(bridge, dev_id)) {
+        std::lock_guard lock(bridge->device_policy_mutex);
+        bridge->passively_disconnected_reasons[dev_id] = passive_reason;
+      }
+    }
+    link->set_error(passive_reason);
+    break;
+  }
+
+  link->running.store(false);
+  teardown_link(link);
+
+  if (!bridge->stop_requested.load()) {
+    {
+      std::lock_guard lock(bridge->links_mutex);
+      bridge->links.erase(link->link_id);
+      bridge->standby_links.erase(
+          std::remove(bridge->standby_links.begin(),
+                      bridge->standby_links.end(), link),
+          bridge->standby_links.end());
+      bridge->finished_links.push_back(link);
+    }
+    {
+      std::lock_guard lock(bridge->discovery_mutex);
+      bridge->discovery_wakeup = true;
+    }
+    bridge->discovery_cv.notify_one();
+  }
+}
+
+}  // namespace deskmate::macos_bridge

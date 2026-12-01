@@ -46,6 +46,9 @@ build "$BUILD/windows-contract-tests" \
   "$ROOT/apps/windows-host/tests/contract_tests.cpp" \
   "$ROOT/apps/windows-host/src/aoa_links.cpp" \
   "$ROOT/apps/windows-host/src/capture_encoder.cpp" \
+  "$ROOT/apps/windows-host/src/capture_encoder_common.cpp" \
+  "$ROOT/apps/windows-host/src/capture_encoder_mft.cpp" \
+  "$ROOT/apps/windows-host/src/monitor_layout.cpp" \
   "$ROOT/apps/windows-host/src/display_topology.cpp" \
   "$ROOT/apps/windows-host/src/host_state.cpp" \
   "$ROOT/apps/windows-host/src/input_injector.cpp" \
@@ -61,11 +64,18 @@ build "$BUILD/windows-host-smoke" \
   "$ROOT/apps/windows-host/src/aoa_links.cpp" \
   "$ROOT/apps/windows-host/src/audio_capture.cpp" \
   "$ROOT/apps/windows-host/src/capture_encoder.cpp" \
+  "$ROOT/apps/windows-host/src/capture_encoder_common.cpp" \
+  "$ROOT/apps/windows-host/src/capture_encoder_mft.cpp" \
+  "$ROOT/apps/windows-host/src/monitor_layout.cpp" \
   "$ROOT/apps/windows-host/src/display_topology.cpp" \
   "$ROOT/apps/windows-host/src/host_controller.cpp" \
+  "$ROOT/apps/windows-host/src/host_controller_usb.cpp" \
+  "$ROOT/apps/windows-host/src/host_controller_media.cpp" \
+  "$ROOT/apps/windows-host/src/host_controller_actions.cpp" \
   "$ROOT/apps/windows-host/src/host_state.cpp" \
   "$ROOT/apps/windows-host/src/input_injector.cpp" \
   "$ROOT/apps/windows-host/src/libusb_aoa.cpp" \
+  "$ROOT/apps/windows-host/src/libusb_transport.cpp" \
   "$ROOT/apps/windows-host/src/studio_ui.cpp" \
   "$ROOT/apps/windows-host/src/updater.cpp" \
   "$ROOT/apps/windows-host/src/virtual_display.cpp" \

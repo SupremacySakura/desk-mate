@@ -1,6 +1,5 @@
-#include "deskmate/windows/capture_encoder.hpp"
+#include "capture_encoder_internal.hpp"
 #include "deskmate/platform/annex_b.hpp"
-#include "deskmate/windows/virtual_display.hpp"
 
 #include <algorithm>
 #include <array>
@@ -11,123 +10,13 @@
 #include <cstring>
 #include <deque>
 #include <limits>
-#include <mutex>
 #include <memory>
+#include <mutex>
 #include <thread>
 #include <unordered_map>
 
-namespace deskmate::windows {
-
-double resolve_effective_refresh_hz(double negotiated_hz,
-                                    double fallback_hz) noexcept {
-  if (negotiated_hz > 0.0) {
-    return std::clamp(negotiated_hz, 1.0, 240.0);
-  }
-  return fallback_hz > 0.0 ? std::clamp(fallback_hz, 1.0, 240.0) : 60.0;
-}
-
-int resolve_advertised_refresh_hz(bool explicit_fallback,
-                                  int fallback_hz) noexcept {
-  if (explicit_fallback) {
-    return fallback_hz > 0 ? fallback_hz : 60;
-  }
-  return 144;
-}
-
-double resolve_idle_keepalive_hz(double effective_hz) noexcept {
-  return std::clamp(effective_hz, 1.0, 240.0);
-}
-
-std::uint32_t compute_idle_acquire_wait_ms(std::int64_t now_us,
-                                           std::int64_t next_idle_deadline_us,
-                                           bool urgent_retry) noexcept {
-  if (urgent_retry) {
-    return 4U;
-  }
-  if (next_idle_deadline_us <= 0) {
-    return 8U;
-  }
-  const std::int64_t remaining_us = next_idle_deadline_us - now_us;
-  // Once inside the final ~4.5 ms before the deadline, let capture_loop()
-  // finish the sleep on CREATE_WAITABLE_TIMER_HIGH_RESOLUTION and call
-  // AcquireNextFrame(0), avoiding Windows 11 15.6 ms background coalescing.
-  constexpr std::int64_t kHighResTailUs = 4'500;
-  if (remaining_us <= kHighResTailUs) {
-    return 0U;
-  }
-  return static_cast<std::uint32_t>(
-      std::clamp<std::int64_t>((remaining_us - 3'500) / 1000, 1, 8));
-}
-
-FramePacer::FramePacer(double fps)
-    : period_us_(std::llround(1'000'000.0 / std::clamp(fps, 1.0, 240.0))) {}
-
-std::int64_t FramePacer::next_deadline_us(
-    std::int64_t submitted_at_us) noexcept {
-  if (next_deadline_us_ < 0 ||
-      submitted_at_us - next_deadline_us_ >= period_us_) {
-    next_deadline_us_ = submitted_at_us;
-  }
-  next_deadline_us_ += period_us_;
-  return next_deadline_us_;
-}
-
-std::uint32_t compute_target_bitrate_bps(int width, int height, int fps,
-                                         bool hevc) noexcept {
-  const double safe_w = static_cast<double>(std::max(1, width));
-  const double safe_h = static_cast<double>(std::max(1, height));
-  const double clamped_fps = static_cast<double>(std::clamp(fps, 1, 144));
-  // Match macOS VideoEncoder sublinear FPS scaling and USB 2.0 headroom so
-  // periodic keyframes stay well under the 64 x 12 KiB = 768 KiB cap.
-  const double effective_fps =
-      clamped_fps <= 60.0 ? clamped_fps : (60.0 + (clamped_fps - 60.0) * 0.5);
-  const double bpp = hevc ? 0.065 : 0.09;
-  const double raw = safe_w * safe_h * effective_fps * bpp;
-  // Clamp to [8M, 24M] so high-refresh streams stay well inside the USB 2.0
-  // AOA budget without bursty oversized IDR/P-frames saturating the scheduler.
-  return static_cast<std::uint32_t>(
-      std::clamp<std::int64_t>(std::llround(raw), 8'000'000LL, 24'000'000LL));
-}
-
-bool annex_b_has_vcl_nal(std::span<const std::uint8_t> annex_b,
-                         bool hevc) noexcept {
-  for (const auto& unit : deskmate::platform::split_annex_b(annex_b)) {
-    if (unit.size == 0) {
-      continue;
-    }
-    const std::uint8_t header = annex_b[unit.offset];
-    if (hevc) {
-      const std::uint8_t type = static_cast<std::uint8_t>((header >> 1U) & 0x3FU);
-      if (type <= 31U) {
-        return true;
-      }
-    } else {
-      const std::uint8_t type = static_cast<std::uint8_t>(header & 0x1FU);
-      if (type >= 1U && type <= 5U) {
-        return true;
-      }
-    }
-  }
-  return false;
-}
-
-}  // namespace deskmate::windows
-
 #ifdef _WIN32
-#include <windows.h>
 #include <avrt.h>
-#include <d3d10.h>
-#include <d3d11.h>
-#include <d3dcompiler.h>
-#include <dxgi1_2.h>
-#include <mfapi.h>
-#include <mferror.h>
-#include <mfobjects.h>
-#include <mfidl.h>
-#include <mftransform.h>
-#include <objbase.h>
-#include <strmif.h>  // ICodecAPI (codecapi.h only declares GUIDs)
-#include <wrl/client.h>
 
 #ifdef _MSC_VER
 #pragma comment(lib, "d3d11.lib")
@@ -138,368 +27,11 @@ bool annex_b_has_vcl_nal(std::span<const std::uint8_t> annex_b,
 #pragma comment(lib, "avrt.lib")
 #endif
 
-// ICodecAPI lives in strmif.h without a DECLSPEC_UUID attribute, so MSVC finds
-// its IID through strmif's own __declspec(uuid) and llvm-mingw needs the
-// template specialization that backs its __uuidof emulation.
-#if defined(__GNUC__) && !defined(_MSC_VER)
-__CRT_UUID_DECL(ICodecAPI, 0x901db4c7, 0x31ce, 0x41a2,
-                0x85, 0xdc, 0x8f, 0xa0, 0xbf, 0x41, 0xb8, 0xda)
-#endif
-
 namespace deskmate::windows {
 namespace {
 
 using Microsoft::WRL::ComPtr;
-
-// Define CodecAPI GUIDs locally so both MSVC and llvm-mingw compile/link
-// without extra strmiids/uuid dependencies.
-constexpr GUID kCodecApiCommonRateControlMode = {
-    0x1c0608e9,
-    0x370c,
-    0x4710,
-    {0x8a, 0x58, 0xcb, 0x61, 0x81, 0xc4, 0x24, 0x23}};
-constexpr GUID kCodecApiCommonLowLatency = {
-    0x9d3ecd55,
-    0x89e8,
-    0x490a,
-    {0x97, 0x0a, 0x0c, 0x95, 0x48, 0xd5, 0xa5, 0x6e}};
-constexpr GUID kCodecApiVideoForceKeyFrame = {
-    0x398c1b98,
-    0x8353,
-    0x475a,
-    {0x9e, 0xf2, 0x8f, 0x26, 0x5d, 0x26, 0x03, 0x45}};
-constexpr GUID kCodecApiMPVDefaultBPictureCount = {
-    0x8d390aac,
-    0xdc5c,
-    0x4200,
-    {0xb5, 0x7f, 0x81, 0x4d, 0x04, 0xba, 0xba, 0xb2}};
-constexpr GUID kCodecApiMPVGOPSize = {
-    0x95f31b26,
-    0x95a4,
-    0x41aa,
-    {0x93, 0x03, 0x24, 0x6a, 0x7f, 0xc6, 0xee, 0xf1}};
-constexpr GUID kCodecApiCommonQualityVsSpeed = {
-    0x98332df8,
-    0x03cd,
-    0x476b,
-    {0x89, 0xfa, 0x3f, 0x9e, 0x44, 0x2d, 0xec, 0x9f}};
-constexpr GUID kCodecApiCommonMaxBitRate = {
-    0x9651eae4,
-    0x39b9,
-    0x4ebf,
-    {0x85, 0xef, 0xd7, 0xf4, 0x44, 0xec, 0x74, 0x65}};
-constexpr GUID kCodecApiCommonBufferSize = {
-    0x0db96574,
-    0xb6a4,
-    0x4c8b,
-    {0x81, 0x06, 0x37, 0x73, 0xde, 0x03, 0x10, 0xcd}};
-constexpr GUID kCodecApiCommonRealTime = {
-    0x143a0ff6,
-    0xa131,
-    0x43da,
-    {0xb8, 0x1e, 0x98, 0xfb, 0xb8, 0xec, 0x37, 0x8e}};
-constexpr GUID kCodecApiVideoMaxNumRefFrame = {
-    0x964829ed,
-    0x94f9,
-    0x43b4,
-    {0xb7, 0x4d, 0xef, 0x40, 0x94, 0x4b, 0x69, 0xa0}};
-constexpr GUID kMftFriendlyNameAttr = {
-    0x314ffbae,
-    0x5b41,
-    0x4c95,
-    {0x9c, 0x19, 0x4e, 0x7d, 0x58, 0x6f, 0xac, 0xe3}};
-constexpr GUID kMfMtMpeg2Profile = {
-    0xad76a80b,
-    0x2d5c,
-    0x4e0b,
-    {0xb3, 0x75, 0x64, 0xe5, 0x20, 0x13, 0x70, 0x36}};
-constexpr GUID kMfLowLatencyAttr = {
-    0x9c27891a,
-    0xed7a,
-    0x40e1,
-    {0x88, 0xe8, 0xb2, 0x27, 0x27, 0xa0, 0x24, 0xee}};
-
-bool try_configure_mft_types(IMFTransform* encoder, int width, int height,
-                             double requested_fps, bool hevc, UINT32 bitrate,
-                             double& chosen_fps_out, HRESULT& last_out_hr,
-                             HRESULT& last_in_hr) {
-  double fps_candidates[5]{std::clamp(requested_fps, 1.0, 240.0), 0.0, 0.0, 0.0, 0.0};
-  std::size_t fps_count = 1;
-  if (requested_fps > 120.5) {
-    fps_candidates[fps_count++] = 120.0;
-  }
-  if (requested_fps > 90.5) {
-    fps_candidates[fps_count++] = 90.0;
-  }
-  if (requested_fps > 60.5) {
-    fps_candidates[fps_count++] = 60.0;
-  }
-  if (requested_fps > 30.5) {
-    fps_candidates[fps_count++] = 30.0;
-  }
-
-  const UINT32 profiles_h264[3] = {77U /*Main*/, 100U /*High*/, 0U};
-  const UINT32 profiles_hevc[2] = {1U /*Main*/, 0U};
-  const UINT32* profiles = hevc ? profiles_hevc : profiles_h264;
-  const std::size_t profile_count = hevc ? 2U : 3U;
-
-  last_out_hr = E_FAIL;
-  last_in_hr = E_FAIL;
-
-  for (std::size_t fi = 0; fi < fps_count; ++fi) {
-    const double fps = std::max(1.0, fps_candidates[fi]);
-    const bool is_fractional = std::abs(fps - std::round(fps)) > 0.005;
-    const UINT32 fps_num = is_fractional
-                               ? static_cast<UINT32>(std::llround(fps * 1000.0))
-                               : static_cast<UINT32>(std::llround(fps));
-    const UINT32 fps_den = is_fractional ? 1000U : 1U;
-    for (std::size_t pi = 0; pi < profile_count; ++pi) {
-      ComPtr<IMFMediaType> output;
-      if (FAILED(MFCreateMediaType(&output)) || output == nullptr) {
-        continue;
-      }
-      output->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-      output->SetGUID(MF_MT_SUBTYPE,
-                      hevc ? MFVideoFormat_HEVC : MFVideoFormat_H264);
-      output->SetUINT32(MF_MT_AVG_BITRATE, bitrate);
-      output->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
-      if (profiles[pi] != 0U) {
-        output->SetUINT32(kMfMtMpeg2Profile, profiles[pi]);
-      }
-      MFSetAttributeSize(output.Get(), MF_MT_FRAME_SIZE,
-                         static_cast<UINT32>(width),
-                         static_cast<UINT32>(height));
-      MFSetAttributeRatio(output.Get(), MF_MT_FRAME_RATE, fps_num, fps_den);
-      MFSetAttributeRatio(output.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
-
-      last_out_hr = encoder->SetOutputType(0, output.Get(), 0);
-      if (FAILED(last_out_hr)) {
-        continue;
-      }
-
-      // Configure matching NV12 input type (try direct construct first, then
-      // enumerated NV12 available types).
-      ComPtr<IMFMediaType> input;
-      if (SUCCEEDED(MFCreateMediaType(&input)) && input != nullptr) {
-        input->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-        input->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12);
-        input->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
-        MFSetAttributeSize(input.Get(), MF_MT_FRAME_SIZE,
-                           static_cast<UINT32>(width),
-                           static_cast<UINT32>(height));
-        MFSetAttributeRatio(input.Get(), MF_MT_FRAME_RATE, fps_num, fps_den);
-        MFSetAttributeRatio(input.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
-        last_in_hr = encoder->SetInputType(0, input.Get(), 0);
-        if (SUCCEEDED(last_in_hr)) {
-          chosen_fps_out = fps;
-          return true;
-        }
-      }
-
-      for (DWORD type_idx = 0;; ++type_idx) {
-        ComPtr<IMFMediaType> avail;
-        const HRESULT enum_hr =
-            encoder->GetInputAvailableType(0, type_idx, &avail);
-        if (FAILED(enum_hr) || avail == nullptr) {
-          break;
-        }
-        GUID subtype = GUID_NULL;
-        if (FAILED(avail->GetGUID(MF_MT_SUBTYPE, &subtype)) ||
-            subtype != MFVideoFormat_NV12) {
-          continue;
-        }
-        avail->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
-        MFSetAttributeSize(avail.Get(), MF_MT_FRAME_SIZE,
-                           static_cast<UINT32>(width),
-                           static_cast<UINT32>(height));
-        MFSetAttributeRatio(avail.Get(), MF_MT_FRAME_RATE,
-                            static_cast<UINT32>(fps), 1);
-        MFSetAttributeRatio(avail.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
-        last_in_hr = encoder->SetInputType(0, avail.Get(), 0);
-        if (SUCCEEDED(last_in_hr)) {
-          chosen_fps_out = fps;
-          return true;
-        }
-      }
-    }
-  }
-  return false;
-}
-
-std::string wide_to_utf8(const wchar_t* text) {
-  if (text == nullptr || text[0] == L'\0') {
-    return {};
-  }
-  const int needed =
-      WideCharToMultiByte(CP_UTF8, 0, text, -1, nullptr, 0, nullptr, nullptr);
-  if (needed <= 1) {
-    return {};
-  }
-  std::string out(static_cast<std::size_t>(needed - 1), '\0');
-  WideCharToMultiByte(CP_UTF8, 0, text, -1, out.data(), needed, nullptr,
-                      nullptr);
-  return out;
-}
-
-std::wstring utf8_to_wide(const std::string& text) {
-  if (text.empty()) {
-    return {};
-  }
-  const int needed =
-      MultiByteToWideChar(CP_UTF8, 0, text.c_str(), -1, nullptr, 0);
-  if (needed <= 1) {
-    return {};
-  }
-  std::wstring out(static_cast<std::size_t>(needed - 1), L'\0');
-  MultiByteToWideChar(CP_UTF8, 0, text.c_str(), -1, out.data(), needed);
-  return out;
-}
-
-std::uint32_t stable_display_id(const std::string& device_name,
-                                std::uint32_t fallback) {
-  if (device_name.empty()) {
-    return fallback;
-  }
-  std::uint32_t hash = 2166136261U;
-  for (unsigned char ch : device_name) {
-    hash ^= ch;
-    hash *= 16777619U;
-  }
-  return hash == 0 ? fallback : hash;
-}
-
-std::string hex_hr(HRESULT hr) {
-  char buf[32]{};
-  std::snprintf(buf, sizeof(buf), "0x%08lX", static_cast<unsigned long>(hr));
-  return std::string(buf);
-}
-
-void disable_thread_power_throttling() {
-  struct ThreadPowerThrottling {
-    ULONG version;
-    ULONG control_mask;
-    ULONG state_mask;
-  };
-  using SetThreadInfoFn = BOOL(WINAPI*)(HANDLE, UINT, PVOID, ULONG);
-  static const auto set_thread_info = reinterpret_cast<SetThreadInfoFn>(
-      GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "SetThreadInformation"));
-  if (set_thread_info == nullptr) {
-    return;
-  }
-  // ThreadPowerThrottling (3), THREAD_POWER_THROTTLING_EXECUTION_SPEED (0x1).
-  ThreadPowerThrottling state{1U, 0x1U, 0U};
-  (void)set_thread_info(GetCurrentThread(), 3U, &state, sizeof(state));
-}
-
-void convert_bgra_to_nv12(const std::uint8_t* src, int src_pitch, int src_w,
-                          int src_h, int dst_w, int dst_h,
-                          std::vector<std::uint8_t>& dst) {
-  dst.resize(static_cast<std::size_t>(dst_w) * static_cast<std::size_t>(dst_h) *
-             3U / 2U);
-  std::uint8_t* y_plane = dst.data();
-  std::uint8_t* uv_plane = dst.data() + static_cast<std::size_t>(dst_w) * dst_h;
-
-  // BT.601 limited-range integer matrix matching MF NV12 expectations.
-  for (int y = 0; y < dst_h; ++y) {
-    const int sy = (y * src_h) / std::max(1, dst_h);
-    const std::uint8_t* row = src + static_cast<std::size_t>(sy) * src_pitch;
-    std::uint8_t* y_row = y_plane + static_cast<std::size_t>(y) * dst_w;
-    for (int x = 0; x < dst_w; ++x) {
-      const int sx = (x * src_w) / std::max(1, dst_w);
-      const std::uint8_t* px = row + static_cast<std::size_t>(sx) * 4U;
-      const int b = px[0];
-      const int g = px[1];
-      const int r = px[2];
-      const int luma = ((66 * r + 129 * g + 25 * b + 128) >> 8) + 16;
-      y_row[x] = static_cast<std::uint8_t>(std::clamp(luma, 0, 255));
-    }
-  }
-
-  for (int y = 0; y < dst_h; y += 2) {
-    const int sy = (y * src_h) / std::max(1, dst_h);
-    const std::uint8_t* row = src + static_cast<std::size_t>(sy) * src_pitch;
-    std::uint8_t* uv_row =
-        uv_plane + static_cast<std::size_t>(y / 2) * dst_w;
-    for (int x = 0; x < dst_w; x += 2) {
-      const int sx = (x * src_w) / std::max(1, dst_w);
-      const std::uint8_t* px = row + static_cast<std::size_t>(sx) * 4U;
-      const int b = px[0];
-      const int g = px[1];
-      const int r = px[2];
-      const int u = ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
-      const int v = ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128;
-      uv_row[x] = static_cast<std::uint8_t>(std::clamp(u, 0, 255));
-      uv_row[x + 1] = static_cast<std::uint8_t>(std::clamp(v, 0, 255));
-    }
-  }
-}
-
-#ifndef CURSOR_SUPPRESSED
-#define CURSOR_SUPPRESSED 0x00000002
-#endif
-
-bool is_standard_system_cursor(HCURSOR cursor) {
-  if (cursor == nullptr) {
-    return false;
-  }
-  static const HCURSOR kStdCursors[] = {
-      LoadCursorW(nullptr, IDC_ARROW),
-      LoadCursorW(nullptr, IDC_IBEAM),
-      LoadCursorW(nullptr, IDC_WAIT),
-      LoadCursorW(nullptr, IDC_CROSS),
-      LoadCursorW(nullptr, IDC_UPARROW),
-      LoadCursorW(nullptr, IDC_SIZENWSE),
-      LoadCursorW(nullptr, IDC_SIZENESW),
-      LoadCursorW(nullptr, IDC_SIZEWE),
-      LoadCursorW(nullptr, IDC_SIZENS),
-      LoadCursorW(nullptr, IDC_SIZEALL),
-      LoadCursorW(nullptr, IDC_NO),
-      LoadCursorW(nullptr, IDC_HAND),
-      LoadCursorW(nullptr, IDC_APPSTARTING),
-  };
-  for (HCURSOR std_cur : kStdCursors) {
-    if (std_cur != nullptr && cursor == std_cur) {
-      return true;
-    }
-  }
-  return false;
-}
-
-void build_fallback_arrow_premul(std::vector<std::uint32_t>& premul, int size) {
-  premul.assign(static_cast<std::size_t>(size) * size, 0U);
-  static constexpr const char* kShape[] = {
-      "X...........",
-      "XX..........",
-      "XWX.........",
-      "XWWX........",
-      "XWWWX.......",
-      "XWWWWX......",
-      "XWWWWWX.....",
-      "XWWWWWWX....",
-      "XWWWWWWWX...",
-      "XWWWWWWWWX..",
-      "XWWWWWXXXXX.",
-      "XWWXWWX.....",
-      "XWX.XWWX....",
-      "XX..XWWX....",
-      "X....XWWX...",
-      ".....XWWX...",
-      "......XX....",
-  };
-  constexpr int kRows = static_cast<int>(std::size(kShape));
-  for (int y = 0; y < kRows && y < size; ++y) {
-    const char* row = kShape[y];
-    for (int x = 0; row[x] != '\0' && x < size; ++x) {
-      if (row[x] == 'X') {
-        premul[static_cast<std::size_t>(y) * size + x] =
-            (255U << 24U) | (20U << 16U) | (20U << 8U) | 20U;
-      } else if (row[x] == 'W') {
-        premul[static_cast<std::size_t>(y) * size + x] =
-            (255U << 24U) | (255U << 16U) | (255U << 8U) | 255U;
-      }
-    }
-  }
-}
+using namespace capture_detail;
 
 class DxgiCaptureEncoder final : public CaptureEncoder {
   struct PendingFrame {
@@ -920,11 +452,10 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
           DXGI_OUTPUT_DESC desc{};
           if (SUCCEEDED(output->GetDesc(&desc))) {
             const bool match =
-                by_name
-                    ? (!target_device_name_w_.empty() &&
-                       _wcsicmp(desc.DeviceName,
-                                target_device_name_w_.c_str()) == 0)
-                    : (desc.Monitor == target);
+                by_name ? (!target_device_name_w_.empty() &&
+                           _wcsicmp(desc.DeviceName,
+                                    target_device_name_w_.c_str()) == 0)
+                        : (desc.Monitor == target);
             if (match) {
               matched_adapter = adapter;
               matched_output = output;
@@ -1021,7 +552,8 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
   // existing output first; if that fails (stale IDXGIOutput after a virtual
   // display add/move), re-enumerate DXGI outputs by device name and retry.
   void reopen_duplication() {
-    const bool force_now = reopen_now_.exchange(false, std::memory_order_acq_rel);
+    const bool force_now =
+        reopen_now_.exchange(false, std::memory_order_acq_rel);
     if (force_now) {
       access_denied_streak_ = 0;
     }
@@ -1278,7 +810,8 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
       VariantInit(&step_v);
       auto variant_u32 = [](const VARIANT& var, ULONG fallback) -> ULONG {
         if (var.vt == VT_UI4) return var.ulVal;
-        if (var.vt == VT_I4 && var.lVal >= 0) return static_cast<ULONG>(var.lVal);
+        if (var.vt == VT_I4 && var.lVal >= 0)
+          return static_cast<ULONG>(var.lVal);
         return fallback;
       };
       if (SUCCEEDED(codec_api_->GetParameterRange(&kCodecApiMPVGOPSize, &min_v,
@@ -1314,13 +847,13 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
         }
       }
       std::lock_guard nlock(name_mutex_);
-      gop_status_ = SUCCEEDED(gop_hr)
-                        ? ("gop=" + std::to_string(target_gop))
-                        : ("gopErr=" + hex_hr(gop_hr));
+      gop_status_ = SUCCEEDED(gop_hr) ? ("gop=" + std::to_string(target_gop))
+                                      : ("gopErr=" + hex_hr(gop_hr));
     };
 
     apply_codec_api_pre_type(bitrate);
-    apply_long_gop(static_cast<int>(std::lround(std::max(1.0, options_.refresh_hz))));
+    apply_long_gop(
+        static_cast<int>(std::lround(std::max(1.0, options_.refresh_hz))));
 
     double chosen_fps = std::max(1.0, options_.refresh_hz);
     HRESULT out_hr = E_FAIL;
@@ -1338,13 +871,14 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     }
     if (!configured) {
       if (FAILED(out_hr)) {
-        return abort_activate(mft_name + " SetOutputType failed: " +
-                              hex_hr(out_hr));
+        return abort_activate(mft_name +
+                              " SetOutputType failed: " + hex_hr(out_hr));
       }
-      return abort_activate(mft_name + " SetInputType failed: " +
-                            hex_hr(in_hr));
+      return abort_activate(mft_name +
+                            " SetInputType failed: " + hex_hr(in_hr));
     }
-    const int rounded_chosen_fps = std::max(1, static_cast<int>(std::lround(chosen_fps)));
+    const int rounded_chosen_fps =
+        std::max(1, static_cast<int>(std::lround(chosen_fps)));
     encoder_fps_.store(rounded_chosen_fps, std::memory_order_release);
 
     apply_codec_api_pre_type(bitrate);
@@ -1352,20 +886,20 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
 
     hr = encoder_->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
     if (FAILED(hr) && hr != E_NOTIMPL) {
-      return abort_activate(mft_name + " BEGIN_STREAMING failed: " +
-                            hex_hr(hr));
+      return abort_activate(mft_name +
+                            " BEGIN_STREAMING failed: " + hex_hr(hr));
     }
     hr = encoder_->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
     if (FAILED(hr) && hr != E_NOTIMPL) {
-      return abort_activate(mft_name + " START_OF_STREAM failed: " +
-                            hex_hr(hr));
+      return abort_activate(mft_name +
+                            " START_OF_STREAM failed: " + hex_hr(hr));
     }
     {
       std::lock_guard nlock(name_mutex_);
       encoder_name_ =
           mft_name + (is_async_mft_ ? " [async]" : " [sync]") +
           (d3d11_encoder_aware_.load(std::memory_order_acquire) ? " [d3d11-zc]"
-                                                                 : " [cpu-nv12]") +
+                                                                : " [cpu-nv12]") +
           " @" + std::to_string(encoder_fps_.load(std::memory_order_acquire)) +
           "Hz";
     }
@@ -1430,11 +964,11 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     const HRESULT com_hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     const bool com_owned = SUCCEEDED(com_hr);
 
-    const double effective_hz =
-        std::max(1.0, std::min(
-                          options_.refresh_hz,
-                          static_cast<double>(
-                              encoder_fps_.load(std::memory_order_acquire))));
+    const double effective_hz = std::max(
+        1.0,
+        std::min(options_.refresh_hz,
+                 static_cast<double>(
+                     encoder_fps_.load(std::memory_order_acquire))));
     const double paced_hz =
         std::clamp(resolve_idle_keepalive_hz(effective_hz), 1.0, 240.0);
     FramePacer pacer(paced_hz);
@@ -1621,8 +1155,9 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
           received_frames_.fetch_add(1, std::memory_order_relaxed);
           copied = copy_source_for_readback(texture.Get(), src_desc, used_gpu_vp);
         }
-        // Release the DXGI frame immediately after the GPU CopyResource so DWM is
-        // never stalled while we run VideoProcessorBlt, readback Map, or MFT encode.
+        // Release the DXGI frame immediately after the GPU CopyResource so DWM
+        // is never stalled while we run VideoProcessorBlt, readback Map, or MFT
+        // encode.
         texture.Reset();
         resource.Reset();
         duplication_->ReleaseFrame();
@@ -1774,8 +1309,7 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
         // Keep the slot reserved while the frame goes back to the queue: the
         // texture must not be reused before the MFT actually accepts it.
         const int slot = pending->pool_slot;
-        if (!pending_frames_.restore_front(std::move(*pending)) &&
-            slot >= 0) {
+        if (!pending_frames_.restore_front(std::move(*pending)) && slot >= 0) {
           rollback_slot(slot);
         }
       }
@@ -1804,7 +1338,8 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     const std::uint64_t now_us = current_time_us();
     if (last_cap_submit_us_ > 0 && now_us >= last_cap_submit_us_) {
       const std::uint64_t gap_us = now_us - last_cap_submit_us_;
-      if (cap_win_start_us_ == 0 || (now_us - cap_win_start_us_) >= 5'000'000ULL) {
+      if (cap_win_start_us_ == 0 ||
+          (now_us - cap_win_start_us_) >= 5'000'000ULL) {
         cap_gap_max_us_.store(std::max(cap_win_max_us_, gap_us),
                               std::memory_order_relaxed);
         cap_win_start_us_ = now_us;
@@ -1839,10 +1374,10 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
         monitor_rect_ = mi.rcMonitor;
       }
     }
-    const int src_w = std::max(1, static_cast<int>(monitor_rect_.right -
-                                                   monitor_rect_.left));
-    const int src_h = std::max(1, static_cast<int>(monitor_rect_.bottom -
-                                                   monitor_rect_.top));
+    const int src_w = std::max(
+        1, static_cast<int>(monitor_rect_.right - monitor_rect_.left));
+    const int src_h = std::max(
+        1, static_cast<int>(monitor_rect_.bottom - monitor_rect_.top));
     HDC screen_dc = GetDC(nullptr);
     if (screen_dc == nullptr) {
       return;
@@ -1860,7 +1395,8 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     bmi.bmiHeader.biBitCount = 32;
     bmi.bmiHeader.biCompression = BI_RGB;
     void* bits = nullptr;
-    HBITMAP bmp = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    HBITMAP bmp =
+        CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
     if (bmp != nullptr && bits != nullptr) {
       HGDIOBJ prev = SelectObject(mem_dc, bmp);
       if (BitBlt(mem_dc, 0, 0, src_w, src_h, screen_dc, monitor_rect_.left,
@@ -1896,8 +1432,8 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     const UINT out_height = options_.height;
     if (processor_ != nullptr && vp_input_ != nullptr &&
         processor_width_ == desc.Width && processor_height_ == desc.Height &&
-        processor_format_ == desc.Format &&
-        output_width_ == out_width && output_height_ == out_height) {
+        processor_format_ == desc.Format && output_width_ == out_width &&
+        output_height_ == out_height) {
       return true;
     }
     processor_.Reset();
@@ -1957,8 +1493,8 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     content.OutputWidth = out_width;
     content.OutputHeight = out_height;
     content.Usage = D3D11_VIDEO_USAGE_PLAYBACK_NORMAL;
-    if (FAILED(video_device->CreateVideoProcessorEnumerator(
-            &content, &enumerator_)) ||
+    if (FAILED(video_device->CreateVideoProcessorEnumerator(&content,
+                                                            &enumerator_)) ||
         FAILED(video_device->CreateVideoProcessor(enumerator_.Get(), 0,
                                                   &processor_))) {
       return false;
@@ -1992,8 +1528,7 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     in_desc.SampleDesc.Quality = 0;
     in_desc.Usage = D3D11_USAGE_DEFAULT;
     in_desc.MiscFlags = 0;
-    in_desc.BindFlags =
-        D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+    in_desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
     if (FAILED(device_->CreateTexture2D(&in_desc, nullptr, &vp_input_))) {
       in_desc.BindFlags = D3D11_BIND_RENDER_TARGET;
       if (FAILED(device_->CreateTexture2D(&in_desc, nullptr, &vp_input_))) {
@@ -2034,8 +1569,6 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     target.Format = DXGI_FORMAT_NV12;
     target.SampleDesc.Count = 1;
     target.SampleDesc.Quality = 0;
-    target.Usage = D3D11_USAGE_DEFAULT;
-    target.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
     target.Usage = D3D11_USAGE_STAGING;
     target.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
     target.BindFlags = 0;
@@ -2099,8 +1632,7 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
       Nv12Slot slot;
       if (FAILED(device_->CreateTexture2D(&target, nullptr, &slot.texture))) {
         target.BindFlags = D3D11_BIND_RENDER_TARGET;
-        if (FAILED(device_->CreateTexture2D(&target, nullptr,
-                                            &slot.texture))) {
+        if (FAILED(device_->CreateTexture2D(&target, nullptr, &slot.texture))) {
           std::lock_guard lock(pool_mutex_);
           nv12_pool_.clear();
           pool_ready_ = false;
@@ -2110,8 +1642,7 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
       D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC view_desc{};
       view_desc.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
       if (FAILED(video_device_->CreateVideoProcessorOutputView(
-              slot.texture.Get(), enumerator_.Get(), &view_desc,
-              &slot.view))) {
+              slot.texture.Get(), enumerator_.Get(), &view_desc, &slot.view))) {
         std::lock_guard lock(pool_mutex_);
         nv12_pool_.clear();
         pool_ready_ = false;
@@ -2211,8 +1742,7 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     }
     // Second pass: the retained static-screen slot may be recycled once every
     // other slot is genuinely in flight.
-    if (cached_slot_ >= 0 &&
-        static_cast<std::size_t>(cached_slot_) < count &&
+    if (cached_slot_ >= 0 && static_cast<std::size_t>(cached_slot_) < count &&
         slot_reusable_locked(static_cast<std::size_t>(cached_slot_))) {
       const int index = cached_slot_;
       cached_slot_ = -1;
@@ -2438,10 +1968,10 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
           cur != last_polled_cursor_handle_));
     last_cursor_on_monitor_ = on_monitor;
     last_polled_cursor_handle_ = on_monitor ? cur : nullptr;
-    last_cursor_pos_ =
-        on_monitor ? pos
-                   : POINT{std::numeric_limits<LONG>::min(),
-                           std::numeric_limits<LONG>::min()};
+    last_cursor_pos_ = on_monitor
+                           ? pos
+                           : POINT{std::numeric_limits<LONG>::min(),
+                                   std::numeric_limits<LONG>::min()};
     return changed;
   }
 
@@ -2645,7 +2175,8 @@ float4 main_ps(VSOut i) : SV_Target {
 
               if (wb < bb || wg < bg || wr < br) {
                 // Inverted XOR mask (e.g. I-beam): render a high-contrast dark
-                // cursor stroke with soft alpha so it stays visible on light & dark.
+                // cursor stroke with soft alpha so it stays visible on light &
+                // dark.
                 cursor_premul_buf_[i] =
                     (230U << 24U) | (22U << 16U) | (22U << 8U) | 22U;
                 any_visible = true;
@@ -2934,7 +2465,8 @@ float4 main_ps(VSOut i) : SV_Target {
 
   bool encode_copied_frame(const D3D11_TEXTURE2D_DESC& desc, bool used_gpu_vp,
                            std::uint64_t timestamp_us) {
-    const bool direct_gpu = capture_gpu_enabled_.load(std::memory_order_acquire);
+    const bool direct_gpu =
+        capture_gpu_enabled_.load(std::memory_order_acquire);
     if (used_gpu_vp && !gpu_processor_failed_ && processor_ != nullptr &&
         vp_input_view_ != nullptr) {
       const int slot_index = acquire_nv12_slot();
@@ -3279,9 +2811,8 @@ float4 main_ps(VSOut i) : SV_Target {
       return false;
     }
     ComPtr<IMFMediaBuffer> buffer;
-    if (FAILED(MFCreateDXGISurfaceBuffer(__uuidof(ID3D11Texture2D),
-                                          nv12, 0, FALSE,
-                                          &buffer)) ||
+    if (FAILED(MFCreateDXGISurfaceBuffer(__uuidof(ID3D11Texture2D), nv12, 0,
+                                         FALSE, &buffer)) ||
         buffer == nullptr) {
       return false;
     }
@@ -3310,7 +2841,8 @@ float4 main_ps(VSOut i) : SV_Target {
       return;
     }
     ComPtr<IMFMediaBuffer> buffer;
-    if (FAILED(MFCreateMemoryBuffer(static_cast<DWORD>(nv12.size()), &buffer))) {
+    if (FAILED(
+            MFCreateMemoryBuffer(static_cast<DWORD>(nv12.size()), &buffer))) {
       return;
     }
     BYTE* dst = nullptr;
@@ -3365,8 +2897,7 @@ float4 main_ps(VSOut i) : SV_Target {
       }
     }
 
-    const bool want_keyframe =
-        force_keyframe_.load(std::memory_order_acquire);
+    const bool want_keyframe = force_keyframe_.load(std::memory_order_acquire);
     if (want_keyframe) {
       sample->SetUINT32(MFSampleExtension_CleanPoint, 1);
       if (codec_api_ != nullptr) {
@@ -3384,8 +2915,8 @@ float4 main_ps(VSOut i) : SV_Target {
     const int enc_fps =
         std::max<int>(1, encoder_fps_.load(std::memory_order_acquire));
     const LONGLONG dur_100ns = 10'000'000LL / enc_fps;
-    (void)sample->SetSampleTime(
-        static_cast<LONGLONG>(encode_pts_index_) * dur_100ns);
+    (void)sample->SetSampleTime(static_cast<LONGLONG>(encode_pts_index_) *
+                                dur_100ns);
     (void)sample->SetSampleDuration(dur_100ns);
 
     const HRESULT hr = encoder_->ProcessInput(0, sample, 0);
@@ -3556,8 +3087,8 @@ float4 main_ps(VSOut i) : SV_Target {
       if (keyframe) {
         awaiting_forced_idr_ = false;
       } else if (awaiting_forced_idr_ &&
-                 (std::chrono::steady_clock::now() - forced_idr_submitted_at_) >=
-                     std::chrono::milliseconds(50)) {
+                 (std::chrono::steady_clock::now() -
+                  forced_idr_submitted_at_) >= std::chrono::milliseconds(50)) {
         awaiting_forced_idr_ = false;
         force_keyframe_.store(true, std::memory_order_release);
       }
@@ -3610,7 +3141,8 @@ float4 main_ps(VSOut i) : SV_Target {
           }
           if (frame_bytes > enc_win_max_bytes_) {
             enc_win_max_bytes_ = frame_bytes;
-            if (frame_bytes > max_frame_bytes_.load(std::memory_order_relaxed)) {
+            if (frame_bytes >
+                max_frame_bytes_.load(std::memory_order_relaxed)) {
               max_frame_bytes_.store(frame_bytes, std::memory_order_relaxed);
             }
           }
@@ -3798,360 +3330,6 @@ std::unique_ptr<CaptureEncoder> make_capture_encoder() {
   return std::make_unique<DxgiCaptureEncoder>();
 }
 
-std::vector<MonitorInfo> enumerate_monitors() {
-  std::vector<MonitorInfo> monitors;
-  EnumDisplayMonitors(
-      nullptr, nullptr,
-      [](HMONITOR monitor, HDC, LPRECT, LPARAM context) -> BOOL {
-        auto* out = reinterpret_cast<std::vector<MonitorInfo>*>(context);
-        MONITORINFOEXW info{};
-        info.cbSize = sizeof(info);
-        if (GetMonitorInfoW(monitor, &info)) {
-          MonitorInfo entry;
-          entry.handle = reinterpret_cast<std::uintptr_t>(monitor);
-          entry.name = wide_to_utf8(info.szDevice);
-          entry.display_id = stable_display_id(
-              entry.name, static_cast<std::uint32_t>(out->size() + 1));
-
-          std::string adapter_name;
-          std::string adapter_id;
-          DISPLAY_DEVICEW adapter_dd{};
-          adapter_dd.cb = sizeof(adapter_dd);
-          for (DWORD dev_idx = 0;
-               EnumDisplayDevicesW(nullptr, dev_idx, &adapter_dd, 0);
-               ++dev_idx) {
-            if (_wcsicmp(adapter_dd.DeviceName, info.szDevice) == 0) {
-              adapter_name = wide_to_utf8(adapter_dd.DeviceString);
-              adapter_id = wide_to_utf8(adapter_dd.DeviceID);
-              break;
-            }
-            ZeroMemory(&adapter_dd, sizeof(adapter_dd));
-            adapter_dd.cb = sizeof(adapter_dd);
-          }
-
-          std::string monitor_name;
-          std::string monitor_id;
-          DISPLAY_DEVICEW mon_dd{};
-          mon_dd.cb = sizeof(mon_dd);
-          if (EnumDisplayDevicesW(info.szDevice, 0, &mon_dd, 0)) {
-            monitor_name = wide_to_utf8(mon_dd.DeviceString);
-            monitor_id = wide_to_utf8(mon_dd.DeviceID);
-          }
-
-          entry.is_virtual = is_virtual_display_adapter_name(adapter_name) ||
-                             is_virtual_display_adapter_name(adapter_id) ||
-                             is_virtual_display_adapter_name(monitor_name) ||
-                             is_virtual_display_adapter_name(monitor_id);
-          if (entry.is_virtual && !adapter_name.empty()) {
-            entry.friendly_name = adapter_name;
-          } else if (!monitor_name.empty()) {
-            entry.friendly_name = monitor_name;
-          } else if (!adapter_name.empty()) {
-            entry.friendly_name = adapter_name;
-          } else {
-            entry.friendly_name = entry.name;
-          }
-
-          entry.left = info.rcMonitor.left;
-          entry.top = info.rcMonitor.top;
-          entry.width = info.rcMonitor.right - info.rcMonitor.left;
-          entry.height = info.rcMonitor.bottom - info.rcMonitor.top;
-          DEVMODEW mode{};
-          mode.dmSize = sizeof(mode);
-          if (EnumDisplaySettingsW(info.szDevice, ENUM_CURRENT_SETTINGS,
-                                   &mode) != 0 &&
-              mode.dmDisplayFrequency > 1) {
-            entry.refresh_hz = static_cast<int>(mode.dmDisplayFrequency);
-          } else {
-            entry.refresh_hz = 60;
-          }
-          entry.primary = (info.dwFlags & MONITORINFOF_PRIMARY) != 0;
-          out->push_back(std::move(entry));
-        }
-        return TRUE;
-      },
-      reinterpret_cast<LPARAM>(&monitors));
-  return monitors;
-}
-
-std::vector<std::string> list_monitors() {
-  std::vector<std::string> monitors;
-  std::size_t index = 0;
-  for (const auto& monitor : enumerate_monitors()) {
-    char line[512]{};
-    std::snprintf(line, sizeof(line), "%zu|%s|%dx%d@%d%s", index++,
-                  monitor.name.c_str(), monitor.width, monitor.height,
-                  monitor.refresh_hz, monitor.primary ? "|primary" : "");
-    monitors.emplace_back(line);
-  }
-  return monitors;
-}
-
-bool probe_hevc_encoder_available() {
-  const HRESULT mf_hr = MFStartup(MF_VERSION, MFSTARTUP_LITE);
-  if (FAILED(mf_hr)) {
-    return false;
-  }
-  MFT_REGISTER_TYPE_INFO input_type{MFMediaType_Video, MFVideoFormat_NV12};
-  MFT_REGISTER_TYPE_INFO output_type{MFMediaType_Video, MFVideoFormat_HEVC};
-  IMFActivate** activates = nullptr;
-  UINT32 count = 0;
-  const UINT32 flags = MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SYNCMFT |
-                       MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER;
-  const HRESULT hr = MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER, flags, &input_type,
-                               &output_type, &activates, &count);
-  bool available = false;
-  if (SUCCEEDED(hr) && count > 0 && activates != nullptr) {
-    for (UINT32 i = 0; i < count; ++i) {
-      if (!available) {
-        ComPtr<IMFTransform> mft;
-        if (SUCCEEDED(activates[i]->ActivateObject(IID_PPV_ARGS(&mft))) &&
-            mft != nullptr) {
-          ComPtr<IMFAttributes> attrs;
-          UINT32 async_flag = 0;
-          bool unlock_ok = true;
-          if (SUCCEEDED(mft->GetAttributes(&attrs)) && attrs != nullptr &&
-              SUCCEEDED(attrs->GetUINT32(MF_TRANSFORM_ASYNC, &async_flag)) &&
-              async_flag != 0) {
-            unlock_ok =
-                SUCCEEDED(attrs->SetUINT32(MF_TRANSFORM_ASYNC_UNLOCK, TRUE));
-          }
-          if (unlock_ok) {
-            double chosen_fps = 60.0;
-            HRESULT out_hr = E_FAIL;
-            HRESULT in_hr = E_FAIL;
-            available = try_configure_mft_types(
-                mft.Get(), 1920, 1080, 60.0, true, 8'000'000U, chosen_fps,
-                out_hr, in_hr);
-          }
-          mft.Reset();
-          activates[i]->ShutdownObject();
-        }
-      }
-      activates[i]->Release();
-    }
-    CoTaskMemFree(activates);
-  }
-  MFShutdown();
-  return available;
-}
-
-bool arrange_extended_monitors(
-    const std::vector<std::pair<std::uintptr_t, int>>& monitor_positions) {
-  if (monitor_positions.empty()) {
-    return false;
-  }
-  const auto monitors = enumerate_monitors();
-  const MonitorInfo* primary = nullptr;
-  for (const auto& m : monitors) {
-    if (m.primary) {
-      primary = &m;
-      break;
-    }
-  }
-  if (primary == nullptr && !monitors.empty()) {
-    primary = &monitors.front();
-  }
-  if (primary == nullptr) {
-    return false;
-  }
-
-  auto find_monitor = [&](std::uintptr_t handle) -> const MonitorInfo* {
-    for (const auto& m : monitors) {
-      if (m.handle == handle && !m.primary) {
-        return &m;
-      }
-    }
-    return nullptr;
-  };
-
-  struct Placement {
-    const MonitorInfo* info;
-    int x;
-    int y;
-  };
-  std::vector<Placement> placements;
-
-  std::vector<const MonitorInfo*> right_list, left_list, top_list, bottom_list;
-  for (const auto& [handle, pos] : monitor_positions) {
-    const auto* info = find_monitor(handle);
-    if (info == nullptr) {
-      continue;
-    }
-    switch (pos) {
-      case 0:
-        right_list.push_back(info);
-        break;
-      case 1:
-        left_list.push_back(info);
-        break;
-      case 2:
-        top_list.push_back(info);
-        break;
-      case 3:
-        bottom_list.push_back(info);
-        break;
-      default:
-        right_list.push_back(info);
-        break;
-    }
-  }
-
-  // Compute the bounding box of all fixed monitors not managed by this
-  // arrangement (primary + any existing physical secondary monitors) so new
-  // virtual displays are placed outside them without overlapping.
-  int fixed_left = primary->left;
-  int fixed_top = primary->top;
-  int fixed_right = primary->left + primary->width;
-  int fixed_bottom = primary->top + primary->height;
-  for (const auto& m : monitors) {
-    bool managed = false;
-    for (const auto& [handle, pos] : monitor_positions) {
-      (void)pos;
-      if (m.handle == handle && !m.primary) {
-        managed = true;
-        break;
-      }
-    }
-    if (!managed) {
-      fixed_left = std::min(fixed_left, m.left);
-      fixed_top = std::min(fixed_top, m.top);
-      fixed_right = std::max(fixed_right, m.left + m.width);
-      fixed_bottom = std::max(fixed_bottom, m.top + m.height);
-    }
-  }
-
-  const int p_top = primary->top;
-  const int p_mid_x = fixed_left + (fixed_right - fixed_left) / 2;
-
-  int cursor_x = fixed_right;
-  for (const auto* info : right_list) {
-    const int y = p_top + (primary->height - info->height) / 2;
-    placements.push_back({info, cursor_x, y});
-    cursor_x += info->width;
-  }
-
-  int left_edge = fixed_left;
-  for (const auto* info : left_list) {
-    const int x = left_edge - info->width;
-    const int y = p_top + (primary->height - info->height) / 2;
-    placements.push_back({info, x, y});
-    left_edge = x;
-  }
-
-  if (!top_list.empty()) {
-    int total_w = 0;
-    for (const auto* info : top_list) {
-      total_w += info->width;
-    }
-    int x = p_mid_x - total_w / 2;
-    int top_edge = fixed_top;
-    for (const auto* info : top_list) {
-      placements.push_back({info, x, top_edge - info->height});
-      x += info->width;
-    }
-  }
-
-  if (!bottom_list.empty()) {
-    int total_w = 0;
-    for (const auto* info : bottom_list) {
-      total_w += info->width;
-    }
-    int x = p_mid_x - total_w / 2;
-    for (const auto* info : bottom_list) {
-      placements.push_back({info, x, fixed_bottom});
-      x += info->width;
-    }
-  }
-
-  if (placements.empty()) {
-    return false;
-  }
-
-  bool any_changed = false;
-  for (const auto& item : placements) {
-    MONITORINFOEXW mi{};
-    mi.cbSize = sizeof(mi);
-    if (!GetMonitorInfoW(reinterpret_cast<HMONITOR>(item.info->handle), &mi)) {
-      continue;
-    }
-    DEVMODEW dm{};
-    dm.dmSize = sizeof(dm);
-    if (!EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &dm)) {
-      continue;
-    }
-    if (dm.dmPosition.x == item.x && dm.dmPosition.y == item.y) {
-      continue;
-    }
-    dm.dmFields = DM_POSITION;
-    dm.dmPosition.x = item.x;
-    dm.dmPosition.y = item.y;
-    const LONG res = ChangeDisplaySettingsExW(
-        mi.szDevice, &dm, nullptr, CDS_UPDATEREGISTRY | CDS_NORESET, nullptr);
-    if (res == DISP_CHANGE_SUCCESSFUL) {
-      any_changed = true;
-    }
-  }
-  if (!any_changed) {
-    return true;
-  }
-  return ChangeDisplaySettingsExW(nullptr, nullptr, nullptr, 0, nullptr) ==
-         DISP_CHANGE_SUCCESSFUL;
-}
-
-bool apply_monitor_layout(const std::vector<MonitorPlacement>& placements) {
-  if (placements.empty()) {
-    return false;
-  }
-  const auto monitors = enumerate_monitors();
-  bool any_changed = false;
-  for (const auto& p : placements) {
-    std::wstring dev_name_w;
-    if (!p.device_name.empty()) {
-      dev_name_w = utf8_to_wide(p.device_name);
-    } else if (p.handle != 0) {
-      MONITORINFOEXW mi{};
-      mi.cbSize = sizeof(mi);
-      if (GetMonitorInfoW(reinterpret_cast<HMONITOR>(p.handle), &mi)) {
-        dev_name_w = mi.szDevice;
-      }
-    }
-    if (dev_name_w.empty()) {
-      for (const auto& m : monitors) {
-        if (m.handle == p.handle && !m.name.empty()) {
-          dev_name_w = utf8_to_wide(m.name);
-          break;
-        }
-      }
-    }
-    if (dev_name_w.empty()) {
-      continue;
-    }
-    DEVMODEW dm{};
-    dm.dmSize = sizeof(dm);
-    if (!EnumDisplaySettingsW(dev_name_w.c_str(), ENUM_CURRENT_SETTINGS, &dm)) {
-      continue;
-    }
-    if (dm.dmPosition.x == p.left && dm.dmPosition.y == p.top) {
-      continue;
-    }
-    dm.dmFields = DM_POSITION;
-    dm.dmPosition.x = p.left;
-    dm.dmPosition.y = p.top;
-    const LONG res = ChangeDisplaySettingsExW(
-        dev_name_w.c_str(), &dm, nullptr, CDS_UPDATEREGISTRY | CDS_NORESET,
-        nullptr);
-    if (res == DISP_CHANGE_SUCCESSFUL) {
-      any_changed = true;
-    }
-  }
-  if (!any_changed) {
-    return true;
-  }
-  return ChangeDisplaySettingsExW(nullptr, nullptr, nullptr, 0, nullptr) ==
-         DISP_CHANGE_SUCCESSFUL;
-}
-
 }  // namespace deskmate::windows
 
 #else
@@ -4171,21 +3349,6 @@ std::unique_ptr<CaptureEncoder> make_capture_encoder() {
     [[nodiscard]] bool running() const override { return false; }
   };
   return std::make_unique<Unsupported>();
-}
-
-std::vector<MonitorInfo> enumerate_monitors() { return {}; }
-
-std::vector<std::string> list_monitors() { return {}; }
-
-bool probe_hevc_encoder_available() { return false; }
-
-bool arrange_extended_monitors(
-    const std::vector<std::pair<std::uintptr_t, int>>&) {
-  return false;
-}
-
-bool apply_monitor_layout(const std::vector<MonitorPlacement>&) {
-  return false;
 }
 
 }  // namespace deskmate::windows

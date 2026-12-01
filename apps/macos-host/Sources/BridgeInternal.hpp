@@ -1,0 +1,456 @@
+#pragma once
+
+#include "DMBridge.h"
+
+#include "deskmate/clock.hpp"
+#include "deskmate/protocol.hpp"
+#include "deskmate/session.hpp"
+
+#include <libusb-1.0/libusb.h>
+
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <cstdlib>
+#include <deque>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <span>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+struct DeviceLink;
+class HostBoundaryImpl;
+
+namespace deskmate::macos_bridge {
+
+constexpr std::uint16_t kHdcVendorId = 0x12D1;
+constexpr std::uint16_t kHdcProductId = 0x5000;
+constexpr std::uint16_t kAccessoryVendorId = 0x18D1;
+constexpr std::uint16_t kAccessoryProductIdMin = 0x2D00;
+constexpr std::uint16_t kAccessoryProductIdMax = 0x2D05;
+constexpr unsigned kControlTimeoutMs = 3000;
+constexpr unsigned kReadTimeoutMs = 1;
+constexpr unsigned kWriteTimeoutMs = 20;
+constexpr unsigned kAsyncWriteTimeoutMs = 2000;
+constexpr std::size_t kMaxRxBufferBytes = 256U * 1024U;
+constexpr std::size_t kHostSchedulerMaxVideoUrbs = 8;
+constexpr std::size_t kHostSchedulerMaxPendingVideoBytes = 2U * 1024U * 1024U;
+constexpr std::uint64_t kHostSchedulerMaxUnsentFrameAgeNs = 100'000'000ULL;
+
+// Selects the byte count for the next Bulk OUT transfer.
+// HarmonyOS/Android f_accessory read() is 16 KiB message-oriented: a transfer
+// whose length is an exact multiple of USB wMaxPacketSize (512B High-Speed /
+// 1024B SuperSpeed) has no terminating short packet, so the device UDC can
+// coalesce the next 12 KiB video fragment into the same 16 KiB read and
+// overflow/STALL the pipe. Splitting off 64 bytes ensures both chunks end in a
+// short packet (< 512B).
+[[nodiscard]] constexpr std::size_t select_bulk_out_chunk_bytes(
+    std::size_t remaining_bytes,
+    std::size_t max_transfer_bytes = 16384U) noexcept {
+  if (remaining_bytes == 0 || max_transfer_bytes == 0) {
+    return 0;
+  }
+  std::size_t chunk = remaining_bytes < max_transfer_bytes ? remaining_bytes
+                                                           : max_transfer_bytes;
+  if (chunk >= 512U && (chunk % 512U) == 0U) {
+    chunk -= 64U;
+  }
+  return chunk;
+}
+
+/* 12 KiB payload + 32 B header stays under the device's 16 KiB accessory read
+   buffer; larger packets are truncated by the driver. 64 fragments per frame
+   (the protocol maximum) still covers a 768 KiB keyframe. */
+constexpr std::size_t kVideoFragmentPayload = 12U * 1024U;
+constexpr std::size_t kMaxPendingVideoFrames = 16;
+/* The device shows a USB-accessory consent dialog the first time an accessory
+   claims the interface. The protocol default of 2 s expires before anyone can
+   tap it, so the host allows a full 20 s for the first ClientHello. */
+constexpr std::uint64_t kHandshakeStageTimeoutNs = 20'000'000'000ULL;
+constexpr auto kAoaSwitchCooldown = std::chrono::seconds(5);
+constexpr auto kExpectedIdentityTtl = std::chrono::seconds(20);
+
+struct InterfaceInfo {
+  int interface_number = -1;
+  std::uint8_t cls = 0;
+  std::uint8_t sub_cls = 0;
+  std::uint8_t proto = 0;
+  int bulk_in = -1;
+  int bulk_out = -1;
+};
+
+struct BulkEndpoints {
+  int interface_number = -1;
+  std::uint8_t endpoint_in = 0;
+  std::uint8_t endpoint_out = 0;
+};
+
+struct UsbDeviceIdentity {
+  std::string id;
+  std::string name;
+  std::string manufacturer;
+  std::string serial;
+  std::string port_path;
+  std::uint16_t vendor_id = 0;
+  std::uint16_t product_id = 0;
+  std::uint8_t bus = 0;
+  std::uint8_t address = 0;
+  bool in_accessory_mode = false;
+};
+
+class UsbByteIo final : public deskmate::protocol::ByteIo {
+ public:
+  UsbByteIo(libusb_device_handle *handle, std::uint8_t endpoint_in,
+            std::uint8_t endpoint_out, std::atomic<std::uint64_t> *rx_bytes,
+            std::atomic<std::uint64_t> *tx_bytes,
+            std::atomic<std::uint64_t> *bulk_errors,
+            std::atomic<std::uint64_t> *write_timeouts,
+            std::atomic<std::uint64_t> *write_timeout_bytes,
+            std::function<void()> on_rx_ready = nullptr,
+            libusb_context *context = nullptr);
+
+  ~UsbByteIo() override;
+
+  deskmate::protocol::IoResult read(
+      std::span<std::uint8_t> destination) override;
+  deskmate::protocol::IoResult write(
+      std::span<const std::uint8_t> source) override;
+  bool consume_write_blocked() noexcept;
+  bool consume_until_client_hello();
+  void drain_rx();
+  bool is_device_gone() const noexcept;
+  bool is_in_failed() const noexcept;
+  void clear_out_failure() noexcept;
+  void cancel() override;
+
+ private:
+  struct OutSlot {
+    libusb_transfer *transfer{nullptr};
+    std::vector<unsigned char> buffer;
+    std::atomic<bool> busy{false};
+  };
+
+  static constexpr std::size_t kInTransferCount = 4;
+  static constexpr std::size_t kInTransferBytes = 16384;
+  static constexpr std::size_t kOutSlotCount = 8;
+  static constexpr std::size_t kMaxOutTransferBytes = 16384;
+
+  static void LIBUSB_CALL on_in_complete(libusb_transfer *transfer);
+  static void LIBUSB_CALL on_out_complete(libusb_transfer *transfer);
+
+  void notify_wake();
+  void submit_in_transfer(std::size_t index);
+  void handle_in_complete(libusb_transfer *transfer);
+  void handle_out_complete(libusb_transfer *transfer);
+  void event_loop();
+  void free_transfers();
+
+  libusb_device_handle *handle_;
+  libusb_context *context_;
+  std::uint8_t endpoint_in_;
+  std::uint8_t endpoint_out_;
+  std::atomic<std::uint64_t> *rx_bytes_;
+  std::atomic<std::uint64_t> *tx_bytes_;
+  std::atomic<std::uint64_t> *bulk_errors_;
+  std::atomic<std::uint64_t> *write_timeouts_;
+  std::atomic<std::uint64_t> *write_timeout_bytes_;
+  std::function<void()> on_rx_ready_;
+  std::atomic<bool> write_blocked_{false};
+  std::atomic<bool> out_wake_needed_{false};
+  std::atomic<bool> stop_{false};
+  std::atomic<bool> closed_{false};
+  std::atomic<bool> in_failed_{false};
+  std::atomic<bool> out_failed_{false};
+  std::atomic<int> active_transfers_{0};
+  std::atomic<int> consecutive_in_errors_{0};
+  std::thread events_thread_;
+  std::mutex rx_mutex_;
+  std::deque<std::uint8_t> rx_buffer_;
+  std::array<libusb_transfer *, kInTransferCount> in_transfers_{};
+  std::array<std::array<unsigned char, kInTransferBytes>, kInTransferCount>
+      in_buffers_{};
+  std::array<OutSlot, kOutSlotCount> out_slots_{};
+};
+
+// BridgeUsbIo.cpp
+bool is_accessory(std::uint16_t vendor_id, std::uint16_t product_id);
+bool is_hdc_device(std::uint16_t vendor_id, std::uint16_t product_id);
+bool is_known_mobile_vendor(std::uint16_t vendor_id) noexcept;
+bool has_adb_or_hdc_interface_info(
+    std::span<const InterfaceInfo> ifaces) noexcept;
+bool has_aoa_bulk_interface_info(
+    std::span<const InterfaceInfo> ifaces) noexcept;
+bool is_non_mobile_peripheral_info(
+    std::uint8_t device_class, std::span<const InterfaceInfo> ifaces) noexcept;
+bool is_accessory_info(std::uint16_t vendor_id, std::uint16_t product_id,
+                       std::span<const InterfaceInfo> ifaces) noexcept;
+bool is_aoa_switch_candidate_info(
+    std::uint16_t vendor_id, std::uint16_t product_id,
+    std::uint8_t device_class, std::span<const InterfaceInfo> ifaces) noexcept;
+std::string libusb_text(int rc);
+std::vector<InterfaceInfo> read_interface_infos(libusb_device *device);
+bool select_bulk_endpoints_info(std::span<const InterfaceInfo> ifaces,
+                                BulkEndpoints &out);
+bool is_accessory_device(libusb_device *device,
+                         const libusb_device_descriptor &desc);
+bool is_aoa_switch_candidate(libusb_device *device,
+                             const libusb_device_descriptor &desc);
+bool find_bulk_endpoints(libusb_device *device, BulkEndpoints &out,
+                         std::string &error);
+bool is_accessory_present_at(libusb_context *context, std::uint8_t bus,
+                             std::uint8_t address);
+bool send_aoa_string(libusb_device_handle *handle, std::uint16_t index,
+                     const std::string &value, std::string &error);
+
+// BridgeDiscovery.cpp
+std::string format_device_instance_key(std::uint8_t bus, std::uint8_t address,
+                                       std::uint16_t vendor_id,
+                                       std::uint16_t product_id);
+void resolve_device_identity(DMBridge *bridge, UsbDeviceIdentity &identity);
+void inspect_usb_device(DMBridge *bridge, libusb_device *device,
+                        const libusb_device_descriptor &desc,
+                        libusb_device_handle *existing_handle, bool try_open,
+                        UsbDeviceIdentity &identity);
+bool is_device_blocked(DMBridge *bridge, const std::string &device_id);
+bool is_device_manually_disconnected(DMBridge *bridge,
+                                     const std::string &device_id);
+void merge_expected_identity(UsbDeviceIdentity &target,
+                             const UsbDeviceIdentity &expected);
+bool trigger_aoa_switch(DMBridge *bridge, libusb_device *candidate_device,
+                        const UsbDeviceIdentity &identity, std::string &error,
+                        bool &unsupported_out, bool &open_failed_out);
+void reap_finished_links(DMBridge *bridge);
+void attach_accessory_link(DMBridge *bridge, libusb_device *device,
+                           const libusb_device_descriptor &desc,
+                           UsbDeviceIdentity identity);
+void discovery_main(DMBridge *bridge);
+
+// BridgeSession.cpp
+std::uint32_t random_nonzero_u32();
+std::string state_name(deskmate::protocol::SessionState state);
+std::string json_escape(const std::string &value);
+std::vector<std::shared_ptr<DeviceLink>> snapshot_links(DMBridge *bridge);
+std::shared_ptr<DeviceLink> find_link(DMBridge *bridge, std::uint64_t link_id);
+std::shared_ptr<DeviceLink> first_link(DMBridge *bridge);
+void dispatch_intent(DMBridge *bridge, std::uint64_t link_id, int32_t capture,
+                     int32_t input);
+void dispatch_input(DMBridge *bridge, std::uint64_t link_id);
+void recreate_link_io(const std::shared_ptr<DeviceLink> &link);
+void start_session(const std::shared_ptr<DeviceLink> &link);
+void wait_stop_or_link(const std::shared_ptr<DeviceLink> &link,
+                       std::chrono::milliseconds duration);
+void teardown_link(const std::shared_ptr<DeviceLink> &link);
+void link_worker(std::shared_ptr<DeviceLink> link);
+
+}  // namespace deskmate::macos_bridge
+
+struct DeviceLink : public std::enable_shared_from_this<DeviceLink> {
+  struct PendingVideo {
+    std::vector<std::uint8_t> bytes;
+    std::uint64_t pts_us{};
+    bool keyframe{};
+  };
+
+  struct PendingAudio {
+    deskmate::protocol::AudioFrame frame;
+    std::uint64_t pts_us{};
+  };
+
+  DMBridge *bridge = nullptr;
+  std::uint64_t link_id = 0;
+
+  libusb_device_handle *handle = nullptr;
+  int interface_number = -1;
+  std::uint8_t endpoint_in = 0;
+  std::uint8_t endpoint_out = 0;
+  bool interface_claimed = false;
+
+  std::unique_ptr<HostBoundaryImpl> boundary;
+  std::unique_ptr<deskmate::macos_bridge::UsbByteIo> io;
+  std::unique_ptr<deskmate::protocol::SteadyClock> clock;
+  std::unique_ptr<deskmate::protocol::HostSession> session;
+
+  std::mutex session_mutex;
+  std::mutex video_mutex;
+  std::condition_variable wake_cv;
+  bool rx_wakeup = false;
+  std::deque<PendingVideo> video_queue;
+  std::deque<PendingAudio> audio_queue;
+  std::atomic<std::uint64_t> frames_dropped_backlog{0};
+
+  std::mutex input_mutex;
+  std::deque<deskmate::protocol::InputEvent> pending_inputs;
+
+  std::mutex snapshot_mutex;
+  std::string cached_state{"idle"};
+  std::string cached_negotiated{"none"};
+  bool cached_input_enabled{false};
+  deskmate::macos_bridge::UsbDeviceIdentity active_device{};
+  bool active_device_valid{false};
+  std::uint8_t active_bus{0};
+  std::uint8_t active_address{0};
+
+  std::thread worker;
+  std::atomic<bool> stop_requested{false};
+  std::atomic<bool> disconnect_requested{false};
+  std::atomic<bool> reconnect_requested{false};
+  std::atomic<bool> running{false};
+  std::atomic<bool> needs_keyframe{false};
+  std::atomic<std::uint32_t> keyframe_request_id{0};
+  std::atomic<std::int32_t> negotiated_width{0};
+  std::atomic<std::int32_t> negotiated_height{0};
+  std::atomic<std::int32_t> negotiated_refresh_hz{0};
+  std::atomic<std::int32_t> negotiated_codec{0};
+  std::atomic<std::int32_t> max_supported_refresh_hz{0};
+  std::uint32_t next_config_id{0};
+
+  std::atomic<int32_t> last_dispatched_capture_intent{0};
+  int32_t pending_capture_intent = -1;
+  int32_t pending_input_intent = -1;
+
+  std::atomic<std::uint64_t> frames_submitted{0};
+  std::atomic<std::uint64_t> frames_sent{0};
+  std::atomic<std::uint64_t> frames_rejected{0};
+  std::atomic<std::uint64_t> input_events{0};
+  std::atomic<std::uint64_t> reconnects{0};
+  std::atomic<std::uint64_t> rx_bytes{0};
+  std::atomic<std::uint64_t> tx_bytes{0};
+  std::atomic<std::uint64_t> bulk_errors{0};
+
+  std::atomic<std::uint64_t> perf_idr_wait{0};
+  std::atomic<std::uint64_t> perf_invalid{0};
+  std::atomic<std::uint64_t> perf_other_rejected{0};
+  std::atomic<std::uint64_t> perf_inactive{0};
+  std::atomic<std::uint64_t> perf_write_timeouts{0};
+  std::atomic<std::uint64_t> perf_write_timeout_bytes{0};
+  std::atomic<std::uint64_t> pending_video_bytes{0};
+
+  std::mutex error_mutex;
+  std::string last_error;
+
+  void log(const std::string &message);
+  void set_error(const std::string &message) {
+    {
+      std::lock_guard lock(error_mutex);
+      last_error = message;
+    }
+    log("[link " + std::to_string(link_id) + "] error: " + message);
+  }
+  void clear_error() {
+    std::lock_guard lock(error_mutex);
+    last_error.clear();
+  }
+};
+
+class HostBoundaryImpl final : public deskmate::protocol::HostBoundary {
+ public:
+  explicit HostBoundaryImpl(DeviceLink *link) : link_(link) {}
+
+  void set_capture_encoding_intent(bool enabled) override {
+    link_->pending_capture_intent = enabled ? 1 : 0;
+  }
+  void set_input_injection_intent(bool enabled) override {
+    link_->pending_input_intent = enabled ? 1 : 0;
+  }
+
+ private:
+  DeviceLink *link_;
+};
+
+struct DMBridge {
+  struct TimedIdentity {
+    deskmate::macos_bridge::UsbDeviceIdentity identity;
+    std::chrono::steady_clock::time_point expires_at;
+  };
+
+  DMBridgeConfig config{};
+  libusb_context *context = nullptr;
+
+  std::mutex links_mutex;
+  std::unordered_map<std::uint64_t, std::shared_ptr<DeviceLink>> links;
+  std::vector<std::shared_ptr<DeviceLink>> standby_links;
+  std::vector<std::shared_ptr<DeviceLink>> finished_links;
+  std::uint64_t next_link_id{1};
+
+  std::thread discovery_worker;
+  std::mutex discovery_mutex;
+  std::condition_variable discovery_cv;
+  bool discovery_wakeup{false};
+  std::atomic<bool> stop_requested{false};
+  std::atomic<bool> auto_match_resolution{false};
+
+  std::mutex device_policy_mutex;
+  std::unordered_set<std::string> blocked_device_ids;
+  std::unordered_set<std::string> manually_disconnected_ids;
+  std::unordered_map<std::string, std::string> manually_disconnected_names;
+  std::unordered_map<std::string, std::string> passively_disconnected_reasons;
+  std::unordered_map<std::string, deskmate::macos_bridge::UsbDeviceIdentity>
+      hdc_identity_cache;
+  std::unordered_map<std::string, deskmate::macos_bridge::UsbDeviceIdentity>
+      hdc_identity_by_port;
+  deskmate::macos_bridge::UsbDeviceIdentity last_hdc_identity{};
+  bool has_last_hdc_identity{false};
+  std::chrono::steady_clock::time_point last_hdc_seen_at{};
+  std::unordered_map<std::string, std::chrono::steady_clock::time_point>
+      aoa_switch_cooldown;
+  std::unordered_map<std::string, std::chrono::steady_clock::time_point>
+      aoa_unsupported_until;
+  std::unordered_map<std::string, TimedIdentity> expected_identity_by_port;
+
+  std::mutex snapshot_mutex;
+  bool blocked_device_present{false};
+  std::string blocked_device_name;
+  std::vector<std::string> blocked_device_names;
+  std::vector<std::string> manually_disconnected_device_ids;
+  std::vector<std::string> manually_disconnected_device_names;
+  std::vector<std::string> passively_disconnected_device_ids;
+  std::vector<std::string> passively_disconnected_device_names;
+  std::string last_passive_disconnect_error;
+  std::string last_standby_status;
+
+  std::mutex error_mutex;
+  std::string discovery_error;
+
+  DMLogCallback log_callback = nullptr;
+  void *log_context = nullptr;
+  DMIntentCallback intent_callback = nullptr;
+  void *intent_context = nullptr;
+  DMInputCallback input_callback = nullptr;
+  void *input_context = nullptr;
+  DMLinkIntentCallback link_intent_callback = nullptr;
+  void *link_intent_context = nullptr;
+  DMLinkInputCallback link_input_callback = nullptr;
+  void *link_input_context = nullptr;
+
+  const bool perf_trace = std::getenv("DESKMATE_PERF_TRACE") != nullptr;
+
+  void log(const std::string &message) {
+    if (log_callback != nullptr) {
+      log_callback(message.c_str(), log_context);
+    }
+  }
+
+  void set_discovery_error(const std::string &message) {
+    bool changed = false;
+    {
+      std::lock_guard lock(error_mutex);
+      changed = (discovery_error != message);
+      discovery_error = message;
+    }
+    if (changed && !message.empty()) {
+      log("error: " + message);
+    }
+  }
+
+  void clear_discovery_error() {
+    std::lock_guard lock(error_mutex);
+    discovery_error.clear();
+  }
+};

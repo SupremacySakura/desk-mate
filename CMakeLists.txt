@@ -13,6 +13,8 @@ add_library(deskmate_protocol STATIC
     core/src/recovery.cpp
     core/src/scheduler.cpp
     core/src/session.cpp
+    core/src/host_session.cpp
+    core/src/device_session.cpp
 )
 
 target_include_directories(deskmate_protocol PUBLIC

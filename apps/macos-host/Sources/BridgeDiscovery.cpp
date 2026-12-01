@@ -1,0 +1,756 @@
+#include "BridgeInternal.hpp"
+
+#ifdef __APPLE__
+#include <pthread/qos.h>
+#endif
+
+#include <cstdio>
+#include <sstream>
+
+namespace deskmate::macos_bridge {
+
+namespace {
+
+std::string trim_ascii(std::string value) {
+  auto keep = [](unsigned char ch) { return ch >= 0x20 && ch != 0x7F; };
+  std::string cleaned;
+  cleaned.reserve(value.size());
+  for (unsigned char ch : value) {
+    if (keep(ch)) {
+      cleaned.push_back(static_cast<char>(ch));
+    }
+  }
+  const auto start = cleaned.find_first_not_of(" \t");
+  if (start == std::string::npos) {
+    return "";
+  }
+  const auto end = cleaned.find_last_not_of(" \t");
+  return cleaned.substr(start, end - start + 1);
+}
+
+std::string read_usb_string(libusb_device_handle *handle, std::uint8_t index) {
+  if (handle == nullptr || index == 0) {
+    return "";
+  }
+  unsigned char buffer[256] = {};
+  const int rc = libusb_get_string_descriptor_ascii(
+      handle, index, buffer, static_cast<int>(sizeof(buffer) - 1));
+  if (rc <= 0) {
+    return "";
+  }
+  return trim_ascii(std::string(reinterpret_cast<const char *>(buffer),
+                                static_cast<std::size_t>(rc)));
+}
+
+bool is_generic_device_name(const std::string &name) {
+  return name.empty() || name == "Android" || name == "Accessory" ||
+         name == "AOA" || name == "DeskMate" ||
+         name == "DeskMate Extended Display" ||
+         name == "DeskMate accessory" || name == "DeskMate device" ||
+         name == "HarmonyOS 设备" || name == "HarmonyOS / Android 设备" ||
+         name == "DeskMate 设备";
+}
+
+std::string format_usb_fallback_id(std::uint16_t vendor_id,
+                                   std::uint16_t product_id) {
+  char buf[32] = {};
+  std::snprintf(buf, sizeof(buf), "usb:%04x:%04x", vendor_id, product_id);
+  return std::string(buf);
+}
+
+std::string format_port_path(libusb_device *device, std::uint8_t bus) {
+  if (device == nullptr) {
+    return "";
+  }
+  std::array<std::uint8_t, 8> ports{};
+  const int count = libusb_get_port_numbers(
+      device, ports.data(), static_cast<int>(ports.size()));
+  if (count <= 0) {
+    return "";
+  }
+  std::ostringstream out;
+  out << static_cast<unsigned>(bus) << ":";
+  for (int index = 0; index < count; ++index) {
+    if (index > 0) {
+      out << ".";
+    }
+    out << static_cast<unsigned>(ports[static_cast<std::size_t>(index)]);
+  }
+  return out.str();
+}
+
+}  // namespace
+
+std::string format_device_instance_key(std::uint8_t bus, std::uint8_t address,
+                                       std::uint16_t vendor_id,
+                                       std::uint16_t product_id) {
+  char buf[48] = {};
+  std::snprintf(buf, sizeof(buf), "addr:%u:%u:%04x:%04x",
+                static_cast<unsigned>(bus), static_cast<unsigned>(address),
+                vendor_id, product_id);
+  return std::string(buf);
+}
+
+void resolve_device_identity(DMBridge *bridge, UsbDeviceIdentity &identity) {
+  if (!identity.in_accessory_mode) {
+    if (!identity.serial.empty()) {
+      identity.id = "usb:" + identity.serial;
+    } else if (!identity.port_path.empty()) {
+      identity.id = "usb:port:" + identity.port_path;
+    } else {
+      identity.id =
+          format_usb_fallback_id(identity.vendor_id, identity.product_id);
+    }
+    if (is_generic_device_name(identity.name)) {
+      identity.name = !identity.manufacturer.empty()
+                          ? (identity.manufacturer + " 设备")
+                          : "HarmonyOS / Android 设备";
+    }
+    if (bridge != nullptr) {
+      std::lock_guard lock(bridge->device_policy_mutex);
+      if (!identity.serial.empty()) {
+        bridge->hdc_identity_cache[identity.id] = identity;
+      }
+      if (!identity.port_path.empty()) {
+        bridge->hdc_identity_by_port[identity.port_path] = identity;
+      }
+      bridge->last_hdc_identity = identity;
+      bridge->has_last_hdc_identity = true;
+      bridge->last_hdc_seen_at = std::chrono::steady_clock::now();
+    }
+    return;
+  }
+
+  if (bridge != nullptr) {
+    std::lock_guard lock(bridge->device_policy_mutex);
+    if (!identity.serial.empty()) {
+      auto it = bridge->hdc_identity_cache.find("usb:" + identity.serial);
+      if (it != bridge->hdc_identity_cache.end()) {
+        identity.id = it->second.id;
+        if (is_generic_device_name(identity.name)) {
+          identity.name = it->second.name;
+        }
+        if (identity.manufacturer.empty()) {
+          identity.manufacturer = it->second.manufacturer;
+        }
+        return;
+      }
+    }
+    if (!identity.port_path.empty()) {
+      auto it = bridge->hdc_identity_by_port.find(identity.port_path);
+      if (it != bridge->hdc_identity_by_port.end()) {
+        identity.id = it->second.id;
+        if (identity.serial.empty()) {
+          identity.serial = it->second.serial;
+        }
+        if (is_generic_device_name(identity.name)) {
+          identity.name = it->second.name;
+        }
+        if (identity.manufacturer.empty()) {
+          identity.manufacturer = it->second.manufacturer;
+        }
+        return;
+      }
+    }
+    if (identity.serial.empty() && bridge->has_last_hdc_identity &&
+        (std::chrono::steady_clock::now() - bridge->last_hdc_seen_at) <=
+            std::chrono::seconds(20) &&
+        (identity.port_path.empty() ||
+         bridge->last_hdc_identity.port_path == identity.port_path)) {
+      identity.id = bridge->last_hdc_identity.id;
+      identity.serial = bridge->last_hdc_identity.serial;
+      if (is_generic_device_name(identity.name)) {
+        identity.name = bridge->last_hdc_identity.name;
+      }
+      if (identity.manufacturer.empty()) {
+        identity.manufacturer = bridge->last_hdc_identity.manufacturer;
+      }
+      return;
+    }
+  }
+
+  if (!identity.serial.empty()) {
+    identity.id = "usb:" + identity.serial;
+  } else if (!identity.port_path.empty()) {
+    identity.id = "usb:port:" + identity.port_path;
+  } else {
+    identity.id =
+        format_usb_fallback_id(identity.vendor_id, identity.product_id);
+  }
+  if (is_generic_device_name(identity.name)) {
+    identity.name = !identity.manufacturer.empty()
+                        ? (identity.manufacturer + " 设备")
+                        : "DeskMate 设备";
+  }
+}
+
+void inspect_usb_device(DMBridge *bridge, libusb_device *device,
+                        const libusb_device_descriptor &desc,
+                        libusb_device_handle *existing_handle, bool try_open,
+                        UsbDeviceIdentity &identity) {
+  identity = {};
+  identity.vendor_id = desc.idVendor;
+  identity.product_id = desc.idProduct;
+  identity.bus = libusb_get_bus_number(device);
+  identity.address = libusb_get_device_address(device);
+  identity.port_path = format_port_path(device, identity.bus);
+  identity.in_accessory_mode = is_accessory_device(device, desc);
+
+  if (bridge != nullptr) {
+    const auto current_links = snapshot_links(bridge);
+    for (const auto &link : current_links) {
+      std::lock_guard snap_lock(link->snapshot_mutex);
+      if (link->active_device_valid && link->active_bus == identity.bus &&
+          link->active_address == identity.address) {
+        identity = link->active_device;
+        return;
+      }
+    }
+  }
+
+  libusb_device_handle *opened = nullptr;
+  libusb_device_handle *handle = existing_handle;
+  if (handle == nullptr && try_open) {
+    if (libusb_open(device, &opened) == LIBUSB_SUCCESS && opened != nullptr) {
+      handle = opened;
+    }
+  }
+  if (handle != nullptr) {
+    identity.manufacturer = read_usb_string(handle, desc.iManufacturer);
+    identity.name = read_usb_string(handle, desc.iProduct);
+    identity.serial = read_usb_string(handle, desc.iSerialNumber);
+  }
+  if (opened != nullptr) {
+    libusb_close(opened);
+  }
+  resolve_device_identity(bridge, identity);
+}
+
+bool is_device_blocked(DMBridge *bridge, const std::string &device_id) {
+  if (bridge == nullptr || device_id.empty()) {
+    return false;
+  }
+  std::lock_guard lock(bridge->device_policy_mutex);
+  return bridge->blocked_device_ids.count(device_id) > 0;
+}
+
+bool is_device_manually_disconnected(DMBridge *bridge,
+                                     const std::string &device_id) {
+  if (bridge == nullptr || device_id.empty()) {
+    return false;
+  }
+  std::lock_guard lock(bridge->device_policy_mutex);
+  return bridge->manually_disconnected_ids.count(device_id) > 0;
+}
+
+void merge_expected_identity(UsbDeviceIdentity &target,
+                             const UsbDeviceIdentity &expected) {
+  if (expected.id.empty()) {
+    return;
+  }
+  if (target.serial.empty() && !expected.serial.empty()) {
+    target.id = expected.id;
+    target.serial = expected.serial;
+  } else if (target.id.rfind("usb:18d1:", 0) == 0 &&
+             expected.id.rfind("usb:port:", 0) == 0) {
+    target.id = expected.id;
+  }
+  if (target.port_path.empty() && !expected.port_path.empty()) {
+    target.port_path = expected.port_path;
+  }
+  if (is_generic_device_name(target.name) && !expected.name.empty()) {
+    target.name = expected.name;
+  }
+  if (target.manufacturer.empty() && !expected.manufacturer.empty()) {
+    target.manufacturer = expected.manufacturer;
+  }
+}
+
+bool trigger_aoa_switch(DMBridge *bridge, libusb_device *candidate_device,
+                        const UsbDeviceIdentity &identity, std::string &error,
+                        bool &unsupported_out, bool &open_failed_out) {
+  unsupported_out = false;
+  open_failed_out = false;
+  libusb_device_handle *handle = nullptr;
+  const int open_rc = libusb_open(candidate_device, &handle);
+  if (open_rc != LIBUSB_SUCCESS || handle == nullptr) {
+    open_failed_out = true;
+    error = "libusb_open failed: " + libusb_text(open_rc);
+    return false;
+  }
+
+  std::uint8_t protocol_bytes[2] = {0, 0};
+  const int protocol_rc = libusb_control_transfer(
+      handle,
+      LIBUSB_REQUEST_TYPE_VENDOR | LIBUSB_RECIPIENT_DEVICE | LIBUSB_ENDPOINT_IN,
+      51, 0, 0, protocol_bytes, sizeof(protocol_bytes), kControlTimeoutMs);
+  if (protocol_rc < 0) {
+    unsupported_out = (protocol_rc == LIBUSB_ERROR_PIPE ||
+                       protocol_rc == LIBUSB_ERROR_NOT_SUPPORTED);
+    error = "AOA GET_PROTOCOL failed: " + libusb_text(protocol_rc) +
+            " (device may not implement AOA)";
+    libusb_close(handle);
+    return false;
+  }
+  const std::uint16_t protocol = static_cast<std::uint16_t>(protocol_bytes[0]) |
+                                 static_cast<std::uint16_t>(protocol_bytes[1])
+                                     << 8;
+  if (protocol < 1) {
+    unsupported_out = true;
+    error = "AOA GET_PROTOCOL returned version 0";
+    libusb_close(handle);
+    return false;
+  }
+
+  const char *strings[4] = {"DeskMate", "DeskMate Extended Display",
+                            "Wired extended display for HarmonyOS devices",
+                            "1.0"};
+  for (std::uint16_t index = 0; index < 4; ++index) {
+    if (!send_aoa_string(handle, index, strings[index], error)) {
+      libusb_close(handle);
+      return false;
+    }
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  std::uint8_t no_data = 0;
+  const int start_rc = libusb_control_transfer(
+      handle,
+      LIBUSB_REQUEST_TYPE_VENDOR | LIBUSB_RECIPIENT_DEVICE |
+          LIBUSB_ENDPOINT_OUT,
+      53, 0, 0, &no_data, 0, kControlTimeoutMs);
+  libusb_close(handle);
+  // Devices may immediately reset/drop off the bus on AOA START before
+  // completing the control status stage, returning NO_DEVICE, IO, or PIPE on
+  // success.
+  if (start_rc < 0 && start_rc != LIBUSB_ERROR_NO_DEVICE &&
+      start_rc != LIBUSB_ERROR_IO && start_rc != LIBUSB_ERROR_PIPE) {
+    error = "AOA START failed: " + libusb_text(start_rc);
+    return false;
+  }
+
+  if (bridge != nullptr) {
+    char vid_pid[24] = {};
+    std::snprintf(vid_pid, sizeof(vid_pid), "%04x:%04x", identity.vendor_id,
+                  identity.product_id);
+    bridge->log("[discovery] sent AOA START to " + identity.name + " (" +
+                vid_pid + ", port=" + identity.port_path + ")");
+    if (!identity.port_path.empty()) {
+      std::lock_guard lock(bridge->device_policy_mutex);
+      bridge->expected_identity_by_port[identity.port_path] = {
+          identity, std::chrono::steady_clock::now() + kExpectedIdentityTtl};
+    }
+  }
+  return true;
+}
+
+void reap_finished_links(DMBridge *bridge) {
+  std::vector<std::shared_ptr<DeviceLink>> finished;
+  {
+    std::lock_guard lock(bridge->links_mutex);
+    if (bridge->finished_links.empty()) {
+      return;
+    }
+    finished.swap(bridge->finished_links);
+  }
+  for (const auto &link : finished) {
+    if (link->worker.joinable() &&
+        link->worker.get_id() != std::this_thread::get_id()) {
+      link->worker.join();
+    }
+  }
+}
+
+void attach_accessory_link(DMBridge *bridge, libusb_device *device,
+                           const libusb_device_descriptor &desc,
+                           UsbDeviceIdentity identity) {
+  {
+    std::lock_guard lock(bridge->device_policy_mutex);
+    if (!identity.port_path.empty()) {
+      auto it = bridge->expected_identity_by_port.find(identity.port_path);
+      if (it != bridge->expected_identity_by_port.end()) {
+        if (std::chrono::steady_clock::now() <= it->second.expires_at) {
+          merge_expected_identity(identity, it->second.identity);
+        } else {
+          bridge->expected_identity_by_port.erase(it);
+        }
+      }
+    }
+  }
+
+  if (is_device_blocked(bridge, identity.id) ||
+      is_device_manually_disconnected(bridge, identity.id)) {
+    return;
+  }
+
+  {
+    const auto active = snapshot_links(bridge);
+    for (const auto &existing : active) {
+      std::lock_guard snap_lock(existing->snapshot_mutex);
+      if (existing->active_device_valid &&
+          ((existing->active_bus == identity.bus &&
+            existing->active_address == identity.address) ||
+           (!identity.id.empty() && existing->active_device.id == identity.id &&
+            identity.id.rfind("usb:18d1:", 0) != 0))) {
+        return;
+      }
+    }
+  }
+
+  libusb_device_handle *handle = nullptr;
+  const int open_rc = libusb_open(device, &handle);
+  if (open_rc != LIBUSB_SUCCESS || handle == nullptr) {
+    bridge->set_discovery_error("cannot open accessory: " +
+                                libusb_text(open_rc));
+    return;
+  }
+
+  BulkEndpoints endpoints;
+  std::string error;
+  if (!find_bulk_endpoints(device, endpoints, error)) {
+    libusb_close(handle);
+    bridge->set_discovery_error(error);
+    return;
+  }
+
+  UsbDeviceIdentity refreshed;
+  inspect_usb_device(bridge, device, desc, handle, false, refreshed);
+  merge_expected_identity(refreshed, identity);
+  identity = std::move(refreshed);
+
+  if (is_device_blocked(bridge, identity.id) ||
+      is_device_manually_disconnected(bridge, identity.id)) {
+    libusb_close(handle);
+    return;
+  }
+
+  const int claim_rc =
+      libusb_claim_interface(handle, endpoints.interface_number);
+  if (claim_rc != LIBUSB_SUCCESS) {
+    libusb_close(handle);
+    bridge->set_discovery_error("libusb_claim_interface failed: " +
+                                libusb_text(claim_rc));
+    return;
+  }
+
+  auto link = std::make_shared<DeviceLink>();
+  link->bridge = bridge;
+  {
+    std::lock_guard lock(bridge->links_mutex);
+    link->link_id = bridge->next_link_id++;
+  }
+  link->handle = handle;
+  link->interface_number = endpoints.interface_number;
+  link->endpoint_in = endpoints.endpoint_in;
+  link->endpoint_out = endpoints.endpoint_out;
+  link->interface_claimed = true;
+  link->boundary = std::make_unique<HostBoundaryImpl>(link.get());
+
+  {
+    std::lock_guard snap_lock(link->snapshot_mutex);
+    link->active_device = identity;
+    link->active_device_valid = true;
+    link->active_bus = identity.bus;
+    link->active_address = identity.address;
+    link->cached_state = "starting";
+  }
+
+  recreate_link_io(link);
+
+  {
+    std::ostringstream line;
+    line << "[link " << link->link_id << "] claimed interface "
+         << endpoints.interface_number << " in=0x" << std::hex
+         << static_cast<int>(endpoints.endpoint_in) << " out=0x"
+         << static_cast<int>(endpoints.endpoint_out) << std::dec
+         << " device=" << identity.name << " (" << identity.id << ")";
+    link->log(line.str());
+  }
+  {
+    std::lock_guard lock(bridge->device_policy_mutex);
+    bridge->passively_disconnected_reasons.erase(identity.id);
+  }
+  bridge->clear_discovery_error();
+  link->clock = std::make_unique<deskmate::protocol::SteadyClock>();
+  start_session(link);
+
+  {
+    std::lock_guard lock(bridge->links_mutex);
+    bridge->links.emplace(link->link_id, link);
+  }
+  link->worker = std::thread(link_worker, link);
+}
+
+void discovery_main(DMBridge *bridge) {
+#ifdef __APPLE__
+  pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+#endif
+  if (bridge->context == nullptr) {
+    bridge->set_discovery_error("libusb_init failed");
+    return;
+  }
+
+  while (!bridge->stop_requested.load()) {
+    reap_finished_links(bridge);
+
+    libusb_device **devices = nullptr;
+    const ssize_t count = libusb_get_device_list(bridge->context, &devices);
+    if (count < 0) {
+      std::unique_lock lock(bridge->discovery_mutex);
+      bridge->discovery_cv.wait_for(lock, std::chrono::milliseconds(400),
+                                    [bridge] {
+                                      return bridge->stop_requested.load() ||
+                                             bridge->discovery_wakeup;
+                                    });
+      bridge->discovery_wakeup = false;
+      continue;
+    }
+
+    const auto current_links = snapshot_links(bridge);
+    std::vector<std::shared_ptr<DeviceLink>> current_standby;
+    {
+      std::lock_guard lock(bridge->links_mutex);
+      current_standby = bridge->standby_links;
+    }
+    std::unordered_set<std::uint16_t> owned_bus_addr;
+    std::unordered_set<std::string> connected_ids;
+    for (const auto &link : current_links) {
+      std::lock_guard snap_lock(link->snapshot_mutex);
+      if (link->active_device_valid) {
+        owned_bus_addr.insert(
+            static_cast<std::uint16_t>((link->active_bus << 8) |
+                                       link->active_address));
+        if (!link->active_device.id.empty() &&
+            link->active_device.id.rfind("usb:18d1:", 0) != 0) {
+          connected_ids.insert(link->active_device.id);
+        }
+      }
+    }
+
+    std::vector<std::string> blocked_names;
+    std::vector<std::string> manual_ids;
+    std::vector<std::string> manual_names;
+    std::vector<std::string> passive_ids;
+    std::vector<std::string> passive_names;
+    std::string passive_error;
+    std::unordered_set<std::string> seen_ids = connected_ids;
+    for (const auto &link : current_standby) {
+      std::lock_guard snap_lock(link->snapshot_mutex);
+      if (link->active_device_valid) {
+        owned_bus_addr.insert(
+            static_cast<std::uint16_t>((link->active_bus << 8) |
+                                       link->active_address));
+        const std::string &id = link->active_device.id;
+        if (!id.empty()) {
+          seen_ids.insert(id);
+          if (is_device_manually_disconnected(bridge, id)) {
+            manual_ids.push_back(id);
+            std::string label = link->active_device.name;
+            {
+              std::lock_guard policy_lock(bridge->device_policy_mutex);
+              auto it = bridge->manually_disconnected_names.find(id);
+              if (it != bridge->manually_disconnected_names.end() &&
+                  !it->second.empty()) {
+                label = it->second;
+              }
+            }
+            manual_names.push_back(label.empty() ? id : label);
+          }
+        }
+      }
+    }
+    struct Candidate {
+      libusb_device *device = nullptr;
+      libusb_device_descriptor desc{};
+      UsbDeviceIdentity identity;
+      bool accessory = false;
+    };
+    std::vector<Candidate> candidates;
+
+    for (ssize_t index = 0; index < count; ++index) {
+      libusb_device *dev = devices[index];
+      libusb_device_descriptor desc{};
+      if (libusb_get_device_descriptor(dev, &desc) != LIBUSB_SUCCESS) {
+        continue;
+      }
+      const bool accessory = is_accessory_device(dev, desc);
+      const bool switch_candidate =
+          !accessory && is_aoa_switch_candidate(dev, desc);
+      if (!accessory && !switch_candidate) {
+        continue;
+      }
+      const std::uint8_t bus = libusb_get_bus_number(dev);
+      const std::uint8_t addr = libusb_get_device_address(dev);
+      const std::uint16_t key = static_cast<std::uint16_t>((bus << 8) | addr);
+      if (owned_bus_addr.count(key) > 0) {
+        continue;
+      }
+
+      const bool has_manual_disconnects = [bridge]() {
+        std::lock_guard policy_lock(bridge->device_policy_mutex);
+        return !bridge->manually_disconnected_ids.empty();
+      }();
+      UsbDeviceIdentity identity;
+      inspect_usb_device(bridge, dev, desc, nullptr, !has_manual_disconnects,
+                         identity);
+      if (!identity.id.empty()) {
+        seen_ids.insert(identity.id);
+      }
+      if (is_device_blocked(bridge, identity.id)) {
+        blocked_names.push_back(identity.name.empty() ? identity.id
+                                                      : identity.name);
+        continue;
+      }
+      if (is_device_manually_disconnected(bridge, identity.id)) {
+        manual_ids.push_back(identity.id);
+        std::string label = identity.name;
+        {
+          std::lock_guard policy_lock(bridge->device_policy_mutex);
+          auto it = bridge->manually_disconnected_names.find(identity.id);
+          if (it != bridge->manually_disconnected_names.end() &&
+              !it->second.empty()) {
+            label = it->second;
+          }
+        }
+        manual_names.push_back(label.empty() ? identity.id : label);
+        continue;
+      }
+      if (!identity.id.empty() && connected_ids.count(identity.id) > 0) {
+        continue;
+      }
+      {
+        std::lock_guard policy_lock(bridge->device_policy_mutex);
+        auto pit = bridge->passively_disconnected_reasons.find(identity.id);
+        if (pit != bridge->passively_disconnected_reasons.end()) {
+          passive_ids.push_back(identity.id);
+          passive_names.push_back(identity.name.empty() ? identity.id
+                                                        : identity.name);
+          if (passive_error.empty()) {
+            passive_error = pit->second;
+          }
+        }
+      }
+      libusb_ref_device(dev);
+      candidates.push_back({dev, desc, std::move(identity), accessory});
+    }
+    libusb_free_device_list(devices, 1);
+
+    {
+      std::lock_guard policy_lock(bridge->device_policy_mutex);
+      for (auto it = bridge->manually_disconnected_ids.begin();
+           it != bridge->manually_disconnected_ids.end();) {
+        if (seen_ids.count(*it) == 0) {
+          bridge->manually_disconnected_names.erase(*it);
+          it = bridge->manually_disconnected_ids.erase(it);
+        } else {
+          ++it;
+        }
+      }
+      for (auto it = bridge->passively_disconnected_reasons.begin();
+           it != bridge->passively_disconnected_reasons.end();) {
+        if (seen_ids.count(it->first) == 0) {
+          it = bridge->passively_disconnected_reasons.erase(it);
+        } else {
+          ++it;
+        }
+      }
+    }
+
+    {
+      std::lock_guard snap_lock(bridge->snapshot_mutex);
+      bridge->blocked_device_present = !blocked_names.empty();
+      bridge->blocked_device_name =
+          blocked_names.empty() ? "" : blocked_names.front();
+      bridge->blocked_device_names = std::move(blocked_names);
+      bridge->manually_disconnected_device_ids = std::move(manual_ids);
+      bridge->manually_disconnected_device_names = std::move(manual_names);
+      bridge->passively_disconnected_device_ids = std::move(passive_ids);
+      bridge->passively_disconnected_device_names = std::move(passive_names);
+      bridge->last_passive_disconnect_error = std::move(passive_error);
+    }
+
+    const auto now = std::chrono::steady_clock::now();
+    for (const auto &candidate : candidates) {
+      if (bridge->stop_requested.load()) {
+        break;
+      }
+      if (candidate.accessory) {
+        attach_accessory_link(bridge, candidate.device, candidate.desc,
+                              candidate.identity);
+      } else {
+        const std::string cooldown_key =
+            !candidate.identity.port_path.empty()
+                ? ("port:" + candidate.identity.port_path)
+                : candidate.identity.id;
+        const std::string instance_key = format_device_instance_key(
+            candidate.identity.bus, candidate.identity.address,
+            candidate.desc.idVendor, candidate.desc.idProduct);
+        bool in_cooldown = false;
+        {
+          std::lock_guard lock(bridge->device_policy_mutex);
+          auto it = bridge->aoa_switch_cooldown.find(cooldown_key);
+          if (it != bridge->aoa_switch_cooldown.end() && now < it->second) {
+            in_cooldown = true;
+          }
+          auto unsup = bridge->aoa_unsupported_until.find(instance_key);
+          if (unsup != bridge->aoa_unsupported_until.end() &&
+              now < unsup->second) {
+            in_cooldown = true;
+          }
+        }
+        if (!in_cooldown) {
+          std::string error;
+          bool unsupported = false;
+          bool open_failed = false;
+          if (trigger_aoa_switch(bridge, candidate.device, candidate.identity,
+                                 error, unsupported, open_failed)) {
+            std::lock_guard lock(bridge->device_policy_mutex);
+            bridge->aoa_switch_cooldown[cooldown_key] = now + kAoaSwitchCooldown;
+            bridge->aoa_unsupported_until.erase(instance_key);
+            bridge->clear_discovery_error();
+          } else {
+            const bool is_hdc = is_hdc_device(candidate.desc.idVendor,
+                                              candidate.desc.idProduct);
+            if (is_hdc || (!unsupported && !open_failed)) {
+              if (!error.empty()) {
+                bridge->set_discovery_error(error);
+              }
+              std::lock_guard lock(bridge->device_policy_mutex);
+              bridge->aoa_switch_cooldown[cooldown_key] =
+                  now + std::chrono::seconds(2);
+            } else {
+              bridge->log(
+                  unsupported
+                      ? ("[discovery] skipping non-AOA device " +
+                         candidate.identity.name + " (" + instance_key +
+                         "): " + error)
+                      : ("[discovery] cannot probe candidate " +
+                         candidate.identity.name + " (" + instance_key +
+                         "): " + error));
+              std::lock_guard lock(bridge->device_policy_mutex);
+              bridge->aoa_unsupported_until[instance_key] =
+                  now + (unsupported ? std::chrono::seconds(30)
+                                     : std::chrono::seconds(10));
+            }
+          }
+        }
+      }
+    }
+    for (auto &candidate : candidates) {
+      if (candidate.device != nullptr) {
+        libusb_unref_device(candidate.device);
+      }
+    }
+
+    std::unique_lock lock(bridge->discovery_mutex);
+    bridge->discovery_cv.wait_for(lock, std::chrono::milliseconds(400),
+                                  [bridge] {
+                                    return bridge->stop_requested.load() ||
+                                           bridge->discovery_wakeup;
+                                  });
+    bridge->discovery_wakeup = false;
+  }
+
+  reap_finished_links(bridge);
+}
+
+}  // namespace deskmate::macos_bridge

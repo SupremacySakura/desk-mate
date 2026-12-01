@@ -1,0 +1,1229 @@
+#include "session_internal.hpp"
+
+namespace deskmate::protocol {
+
+using namespace detail;
+
+struct HostSession::Impl final : EndpointCore {
+  Impl(ByteIo& io, MonotonicClock& clock, HostSessionConfig config,
+       HostBoundary* boundary)
+      : EndpointCore(io, clock, config.limits, 0),
+        config_(std::move(config)),
+        boundary_(boundary),
+        scheduler_(io, clock, config_.scheduler) {
+    highest_config_id_ = config_.initial_config_id;
+  }
+
+  void start() {
+    if (started()) {
+      return;
+    }
+    if (!validate_limits(config_.limits) || config_.video_stream_id == 0 ||
+        config_.initial_config_id == 0 || config_.protocol_revision == 0 ||
+        !encode_capabilities(config_.capabilities)) {
+      fail_with(SessionFailure::InvalidConfiguration, false);
+      return;
+    }
+    mark_started(SessionState::AwaitingClientHello, SessionFailure::HelloTimeout);
+  }
+
+  void pump() override {
+    if (pause_deadline_ns_.has_value() && now_ns() >= *pause_deadline_ns_) {
+      expire_pause_grace();
+      return;
+    }
+    retry_reconfiguration_commit_if_due();
+    EndpointCore::pump();
+    if (is_terminal() || state() == SessionState::Stopping ||
+        state() == SessionState::Stopped) {
+      if (state() == SessionState::Failed &&
+          (failure() == SessionFailure::PeerDisconnected ||
+           failure() == SessionFailure::PeerReconnect)) {
+        // Keep priority outbound queue alive so PeerDisconnected/PeerReconnect
+        // can finish flushing while USB OUT slots drain.
+      } else {
+        scheduler_.begin_stopping();
+      }
+    } else {
+      scheduler_.pump();
+      if (scheduler_.stopping()) {
+        fail_with(SessionFailure::IoError, false);
+      }
+    }
+  }
+
+  void queue_outbound(std::vector<std::uint8_t> bytes) override {
+    scheduler_.enqueue_priority(std::move(bytes));
+  }
+
+  void flush_outbound() override { scheduler_.pump_priority(); }
+
+  void process_control(const Header& header,
+                       const ControlMessage& message) override {
+    if (message.opcode == ControlOpcode::ProtocolError) {
+      const auto failure = decode_failure_body(message.body);
+      if (!failure.has_value()) {
+        fail_with(SessionFailure::MalformedControlMessage, false);
+      } else if (*failure == SessionFailure::PeerReconnect ||
+                 *failure == SessionFailure::PeerDisconnected) {
+        fail_with(*failure, false);
+      } else if (state() == SessionState::Reconfiguring) {
+        abort_reconfiguration(*failure, false);
+      } else if (reconfiguration_.has_value() &&
+                 reconfiguration_->phase == ReconfigurationPhase::Failed &&
+                 message.config_id == reconfiguration_->config_id) {
+        return;
+      } else {
+        fail_with(*failure, false);
+      }
+      return;
+    }
+
+    if (message.opcode == ControlOpcode::Heartbeat) {
+      return;
+    }
+    if (message.opcode == ControlOpcode::PauseAck) {
+      const auto active = negotiated_stream();
+      if (state() == SessionState::Paused && active.has_value() &&
+          message.config_id == active->config_id) {
+        pause_acknowledged_ = true;
+        return;
+      }
+      fail_with(SessionFailure::UnexpectedMessage, true);
+      return;
+    }
+    if (message.opcode == ControlOpcode::RequestIdr) {
+      const auto recovery_id = decode_recovery_id(message.body);
+      const auto stream = negotiated_stream();
+      if (state() != SessionState::Streaming || !stream.has_value() ||
+          header.video_stream_id != stream->video_stream_id || !recovery_id) {
+        fail_with(SessionFailure::UnexpectedMessage, true);
+        return;
+      }
+      scheduler_.request_idr_from_peer(recovery_id.value());
+      return;
+    }
+    if (message.opcode == ControlOpcode::StreamCommitted &&
+        negotiated_stream().has_value() &&
+        message.config_id == negotiated_stream()->config_id &&
+        header.video_stream_id == negotiated_stream()->video_stream_id) {
+      const auto duplicate_stream_id = decode_stream_id_prefix(message.body);
+      if (duplicate_stream_id.has_value() &&
+          *duplicate_stream_id == negotiated_stream()->video_stream_id) {
+        return;
+      }
+    }
+    if (reconfiguration_.has_value() &&
+        reconfiguration_->phase == ReconfigurationPhase::Failed &&
+        message.config_id == reconfiguration_->config_id &&
+        (message.opcode == ControlOpcode::StreamReady ||
+         message.opcode == ControlOpcode::StreamCommitted)) {
+      return;
+    }
+    if (reconfiguration_.has_value() &&
+        reconfiguration_->phase == ReconfigurationPhase::Completed &&
+        message.config_id == reconfiguration_->config_id &&
+        message.opcode == ControlOpcode::StreamReady) {
+      return;
+    }
+
+    if (message.opcode == ControlOpcode::StreamReady &&
+        state() == SessionState::AwaitingCommitted) {
+      const auto ready_profile = decode_stream_profile(message.body);
+      if (header.video_stream_id != 0 ||
+          message.config_id != config_.initial_config_id ||
+          !prepared_profile_.has_value() || !ready_profile ||
+          !(ready_profile.value() == *prepared_profile_)) {
+        fail_with(SessionFailure::UnexpectedMessage, true);
+      }
+      return;
+    }
+    if (state() == SessionState::Reconfiguring) {
+      if (message.opcode == ControlOpcode::StreamReady) {
+        handle_reconfiguration_ready(header, message);
+      } else if (message.opcode == ControlOpcode::StreamCommitted) {
+        handle_reconfiguration_committed(header, message);
+      } else {
+        fail_with(SessionFailure::UnexpectedMessage, true);
+      }
+      return;
+    }
+
+    switch (state()) {
+      case SessionState::AwaitingClientHello:
+        handle_client_hello(header, message);
+        return;
+      case SessionState::AwaitingReady:
+        handle_stream_ready(header, message);
+        return;
+      case SessionState::AwaitingCommitted:
+        handle_stream_committed(header, message);
+        return;
+      default:
+        fail_with(SessionFailure::UnexpectedMessage, true);
+        return;
+    }
+  }
+
+  void process_video(const Header&, std::vector<std::uint8_t>,
+                     std::optional<std::uint32_t>) override {
+    fail_with(SessionFailure::UnexpectedMessage, true);
+  }
+
+  void process_input(const Header& header,
+                     std::span<const std::uint8_t> payload) override {
+    if (state() != SessionState::Streaming) {
+      return;
+    }
+    if (!negotiated_stream().has_value() ||
+        header.video_stream_id != negotiated_stream()->video_stream_id) {
+      return;
+    }
+    if (!input_injection_intent_) {
+      return;
+    }
+    const auto decoded = decode_input_payload(payload);
+    if (!decoded) {
+      return;
+    }
+    input_events_.push_back(decoded.value());
+    if (input_events_.size() > kMaxQueuedInputEvents) {
+      input_events_.erase(input_events_.begin());
+      ++input_events_dropped_;
+    }
+  }
+
+  std::vector<InputEvent> take_input_events() {
+    std::vector<InputEvent> events;
+    events.swap(input_events_);
+    return events;
+  }
+
+  void process_clock(const Header& header,
+                     std::span<const std::uint8_t> payload) override {
+    const auto message = decode_clock_message(payload);
+    if (!message) {
+      return;
+    }
+    if (message.value().kind == ClockMessageKind::Request) {
+      const std::uint64_t t1_ns = now_ns();
+      const std::uint64_t t2_ns = now_ns();
+      queue_clock(
+          ClockMessage{ClockMessageKind::Response, message.value().t0_ns, t1_ns,
+                       t2_ns},
+          header.seq);
+      return;
+    }
+    if (message.value().kind != ClockMessageKind::Response) {
+      return;
+    }
+    const auto pending = std::find_if(
+        pending_clock_requests_.begin(), pending_clock_requests_.end(),
+        [&header](const PendingClockRequest& request) {
+          return request.seq == header.seq;
+        });
+    if (pending == pending_clock_requests_.end()) {
+      return;
+    }
+    const bool observed = clock_estimator_.observe(ClockSample{
+        pending->t0_ns, message.value().t1_ns, message.value().t2_ns,
+        now_ns()});
+    (void)observed;
+    pending_clock_requests_.erase(pending);
+  }
+
+  VideoSendStatus send_video_frame(std::span<const std::uint8_t> payload,
+                                   std::uint64_t timestamp_us, bool keyframe) {
+    if (is_terminal()) {
+      return VideoSendStatus::SessionFailed;
+    }
+    if (state() == SessionState::Stopping) {
+      return VideoSendStatus::Stopping;
+    }
+    if (video_state_ == HostVideoState::RecordingPermissionRevoked ||
+        video_state_ == HostVideoState::DisplayError ||
+        video_state_ == HostVideoState::Sleeping) {
+      return VideoSendStatus::VideoUnavailable;
+    }
+    if (state() == SessionState::Paused) {
+      return VideoSendStatus::Paused;
+    }
+    if (pause_after_reconfiguration_) {
+      return VideoSendStatus::Paused;
+    }
+    if (state() == SessionState::Reconfiguring && resuming_ &&
+        !pending_committed_stream_.has_value()) {
+      return VideoSendStatus::Paused;
+    }
+    if ((state() != SessionState::Streaming &&
+         state() != SessionState::Reconfiguring) ||
+        !negotiated_stream().has_value()) {
+      return VideoSendStatus::NotStreaming;
+    }
+    if (payload.empty()) {
+      return VideoSendStatus::EmptyPayload;
+    }
+    if (!sent_initial_idr_ && !keyframe) {
+      return VideoSendStatus::IdrRequired;
+    }
+
+    VideoFrameToSend frame;
+    frame.session_nonce = session_nonce();
+    frame.video_stream_id =
+        pending_committed_stream_.has_value()
+            ? pending_committed_stream_->video_stream_id
+            : negotiated_stream()->video_stream_id;
+    frame.seq = next_video_seq();
+    frame.timestamp_us = timestamp_us;
+    frame.flags = keyframe ? kFlagKeyFrame : 0;
+    frame.payload.assign(payload.begin(), payload.end());
+    const SchedulerQueueStatus queued = scheduler_.enqueue_video_frame(
+        std::move(frame), config_.limits.video_fragment_payload);
+    switch (queued) {
+      case SchedulerQueueStatus::Queued:
+        if (keyframe) {
+          sent_initial_idr_ = true;
+        }
+        return VideoSendStatus::Sent;
+      case SchedulerQueueStatus::IdrRequired:
+        return VideoSendStatus::IdrRequired;
+      case SchedulerQueueStatus::InvalidArgument:
+        return VideoSendStatus::InvalidArgument;
+      case SchedulerQueueStatus::Stopped:
+        return state() == SessionState::Stopping
+                   ? VideoSendStatus::Stopping
+                   : VideoSendStatus::SessionFailed;
+    }
+    return VideoSendStatus::InvalidArgument;
+  }
+
+  AudioSendStatus send_audio_frame(const AudioFrame& frame,
+                                   std::uint64_t timestamp_us) {
+    if (is_terminal()) {
+      return AudioSendStatus::SessionFailed;
+    }
+    if (state() == SessionState::Stopping) {
+      return AudioSendStatus::Stopping;
+    }
+    if (state() == SessionState::Paused) {
+      return AudioSendStatus::Paused;
+    }
+    if ((state() != SessionState::Streaming &&
+         state() != SessionState::Reconfiguring) ||
+        session_nonce() == 0) {
+      return AudioSendStatus::NotStreaming;
+    }
+    if (frame.data.empty()) {
+      return AudioSendStatus::EmptyPayload;
+    }
+    const auto payload = encode_audio_payload(frame);
+    if (!payload) {
+      return AudioSendStatus::InvalidArgument;
+    }
+    Packet packet;
+    packet.header.type = static_cast<std::uint8_t>(MessageType::Audio);
+    packet.header.session_nonce = session_nonce();
+    packet.header.video_stream_id = 0;
+    packet.header.seq = next_audio_seq();
+    packet.header.timestamp_us = timestamp_us;
+    packet.header.payload_len =
+        static_cast<std::uint32_t>(payload.value().size());
+    packet.payload = payload.value();
+    const auto encoded = encode_packet(packet);
+    if (!encoded) {
+      return AudioSendStatus::InvalidArgument;
+    }
+    scheduler_.enqueue_audio_packet(std::move(encoded.value()));
+    return AudioSendStatus::Sent;
+  }
+
+  [[nodiscard]] const std::optional<SchedulerIdrRequest>& pending_idr_request()
+      const {
+    return scheduler_.idr_request();
+  }
+
+  [[nodiscard]] bool has_pending_output() const { return !scheduler_.idle(); }
+
+  [[nodiscard]] std::size_t pending_video_bytes() const {
+    return scheduler_.pending_video_bytes();
+  }
+
+  SessionCommandStatus pause() {
+    if (state() != SessionState::Streaming || !negotiated_stream().has_value()) {
+      if (state() == SessionState::Paused) {
+        return SessionCommandStatus::Duplicate;
+      }
+      return SessionCommandStatus::InvalidState;
+    }
+    begin_pause(true);
+    return SessionCommandStatus::Ok;
+  }
+
+  SessionCommandStatus resume(const StreamProfile& profile,
+                              std::uint32_t config_id,
+                              std::uint32_t video_stream_id) {
+    if (reconfiguration_.has_value() &&
+        reconfiguration_->config_id == config_id) {
+      if (last_attempt_profile_.has_value() &&
+          *last_attempt_profile_ == profile &&
+          last_attempt_video_stream_id_ == video_stream_id) {
+        return SessionCommandStatus::Duplicate;
+      }
+      return SessionCommandStatus::InvalidArgument;
+    }
+    if (state() != SessionState::Paused || !negotiated_stream().has_value()) {
+      return SessionCommandStatus::InvalidState;
+    }
+    if (display_error_ || screen_locked_ ||
+        video_state_ == HostVideoState::RecordingPermissionRevoked ||
+        video_state_ == HostVideoState::Sleeping) {
+      return SessionCommandStatus::DisplayUnavailable;
+    }
+    if (config_id == 0 || video_stream_id == 0 ||
+        config_id <= highest_config_id_ ||
+        video_stream_id == negotiated_stream()->video_stream_id ||
+        !host_allows_profile(profile)) {
+      return SessionCommandStatus::InvalidArgument;
+    }
+
+    pending_profile_ = profile;
+    pending_config_id_ = config_id;
+    pending_video_stream_id_ = video_stream_id;
+    scheduler_.clear_started_video_streams();
+    reconfiguration_ack_retry_ns_.reset();
+    last_attempt_profile_ = profile;
+    last_attempt_video_stream_id_ = video_stream_id;
+    resuming_ = true;
+    pause_after_reconfiguration_ = false;
+    reconfiguration_return_state_ = SessionState::Paused;
+    pause_acknowledged_ = false;
+    highest_config_id_ = config_id;
+    reconfiguration_ = ReconfigurationStatus{
+        config_id, ReconfigurationPhase::AwaitingReady, std::nullopt, true};
+    transition(SessionState::Reconfiguring, SessionFailure::ReadyTimeout);
+    queue_control(ControlOpcode::Resume, 0, config_id, {}, 0);
+    const auto body = encode_stream_profile(profile);
+    if (!body) {
+      fail_with(SessionFailure::InvalidConfiguration, true);
+      return SessionCommandStatus::InvalidArgument;
+    }
+    queue_control(ControlOpcode::StreamPrepare, config_.protocol_revision,
+                  config_id, body.value(), 0);
+    return SessionCommandStatus::Ok;
+  }
+
+  SessionCommandStatus handle_host_event(HostEvent event) {
+    switch (event) {
+      case HostEvent::ScreenLocked:
+        if (screen_locked_) {
+          return SessionCommandStatus::Duplicate;
+        }
+        screen_locked_ = true;
+        pause_deadline_ns_.reset();
+        set_capture_intent(false);
+        set_input_intent(false);
+        begin_pause(false);
+        refresh_states();
+        return SessionCommandStatus::Ok;
+      case HostEvent::ScreenUnlocked:
+        if (!screen_locked_) {
+          return SessionCommandStatus::Duplicate;
+        }
+        screen_locked_ = false;
+        resume_required_ = state() == SessionState::Paused;
+        refresh_states();
+        return SessionCommandStatus::Ok;
+      case HostEvent::AccessibilityPermissionRevoked:
+        if (accessibility_revoked_) {
+          return SessionCommandStatus::Duplicate;
+        }
+        accessibility_revoked_ = true;
+        set_input_intent(false);
+        refresh_states();
+        return SessionCommandStatus::Ok;
+      case HostEvent::ScreenRecordingPermissionRevoked:
+        if (screen_recording_revoked_) {
+          return SessionCommandStatus::Duplicate;
+        }
+        screen_recording_revoked_ = true;
+        set_capture_intent(false);
+        refresh_states();
+        return SessionCommandStatus::Ok;
+      case HostEvent::DisplayError:
+        if (display_error_) {
+          return SessionCommandStatus::Duplicate;
+        }
+        display_error_ = true;
+        pause_deadline_ns_.reset();
+        set_capture_intent(false);
+        set_input_intent(false);
+        destroy_extended_display();
+        if (state() == SessionState::Streaming ||
+            state() == SessionState::Reconfiguring) {
+          if (state() == SessionState::Reconfiguring) {
+            if (can_defer_reconfiguration_pause()) {
+              pause_after_reconfiguration_ = true;
+              scheduler_.discard_unstarted_video_frames();
+              refresh_states();
+            } else {
+              abort_reconfiguration(SessionFailure::DisplayError, false);
+            }
+          }
+          if (state() == SessionState::Streaming &&
+              negotiated_stream().has_value()) {
+            begin_pause(false);
+          }
+        }
+        refresh_states();
+        return SessionCommandStatus::Ok;
+      case HostEvent::WillSleep:
+        if (sleeping_) {
+          return SessionCommandStatus::Duplicate;
+        }
+        sleeping_ = true;
+        pause_deadline_ns_.reset();
+        set_capture_intent(false);
+        set_input_intent(false);
+        refresh_states();
+        request_stop();
+        complete_stop();
+        record_failure(SessionFailure::SystemSleep);
+        return SessionCommandStatus::Ok;
+    }
+    return SessionCommandStatus::InvalidArgument;
+  }
+
+  [[nodiscard]] HostVideoState video_state() const { return video_state_; }
+  [[nodiscard]] HostInputState input_state() const { return input_state_; }
+  [[nodiscard]] bool extended_display_present() const {
+    return extended_display_present_;
+  }
+
+  void request_disconnect() {
+    if (is_terminal() || state() == SessionState::Stopping) {
+      return;
+    }
+    scheduler_.discard_pending_video_frames();
+    fail_with(SessionFailure::PeerDisconnected, true);
+  }
+
+  void request_stop() {
+    if (is_terminal() || state() == SessionState::Stopping) {
+      return;
+    }
+    transition(SessionState::Stopping, std::nullopt);
+    end_liveness();
+    pause_deadline_ns_.reset();
+    reconfiguration_ack_retry_ns_.reset();
+    set_capture_intent(false);
+    set_input_intent(false);
+    scheduler_.begin_stopping();
+    cancel_pending_io();
+    refresh_states();
+  }
+
+  void complete_stop() {
+    if (state() != SessionState::Stopping) {
+      return;
+    }
+    if (boundary_ != nullptr) {
+      boundary_->drain_callbacks();
+    }
+    if (pending_config_id_.has_value()) {
+      reconfiguration_ = ReconfigurationStatus{
+          *pending_config_id_, ReconfigurationPhase::Failed,
+          SessionFailure::UnexpectedMessage, resuming_};
+      pending_config_id_.reset();
+      pending_video_stream_id_.reset();
+      pending_profile_.reset();
+      resuming_ = false;
+    }
+    reconfiguration_ack_retry_ns_.reset();
+    destroy_extended_display();
+    transition(SessionState::Stopped, std::nullopt);
+    refresh_states();
+  }
+
+  SessionCommandStatus reconfigure(const StreamProfile& profile,
+                                   std::uint32_t config_id,
+                                   std::uint32_t video_stream_id) {
+    if (reconfiguration_.has_value() &&
+        reconfiguration_->config_id == config_id) {
+      if (last_attempt_profile_.has_value() &&
+          *last_attempt_profile_ == profile &&
+          last_attempt_video_stream_id_ == video_stream_id) {
+        return SessionCommandStatus::Duplicate;
+      }
+      return SessionCommandStatus::InvalidArgument;
+    }
+    if (state() == SessionState::Reconfiguring) {
+      if (pending_config_id_ == config_id &&
+          pending_video_stream_id_ == video_stream_id &&
+          pending_profile_.has_value() && *pending_profile_ == profile) {
+        return SessionCommandStatus::Duplicate;
+      }
+      return SessionCommandStatus::InvalidState;
+    }
+    if (state() != SessionState::Streaming || !negotiated_stream().has_value()) {
+      return SessionCommandStatus::InvalidState;
+    }
+    if (config_id == negotiated_stream()->config_id &&
+        video_stream_id == negotiated_stream()->video_stream_id &&
+        profile == negotiated_stream()->profile) {
+      return SessionCommandStatus::Duplicate;
+    }
+    if (config_id == 0 || video_stream_id == 0 ||
+        config_id <= highest_config_id_ ||
+        video_stream_id == negotiated_stream()->video_stream_id ||
+        !host_allows_profile(profile)) {
+      return SessionCommandStatus::InvalidArgument;
+    }
+
+    pending_profile_ = profile;
+    pending_config_id_ = config_id;
+    pending_video_stream_id_ = video_stream_id;
+    scheduler_.clear_started_video_streams();
+    reconfiguration_ack_retry_ns_.reset();
+    last_attempt_profile_ = profile;
+    last_attempt_video_stream_id_ = video_stream_id;
+    resuming_ = false;
+    pause_after_reconfiguration_ = false;
+    reconfiguration_return_state_ = SessionState::Streaming;
+    highest_config_id_ = config_id;
+    reconfiguration_ = ReconfigurationStatus{
+        config_id, ReconfigurationPhase::AwaitingReady, std::nullopt, false};
+    transition(SessionState::Reconfiguring, SessionFailure::ReadyTimeout);
+    const auto body = encode_stream_profile(profile);
+    if (!body) {
+      abort_reconfiguration(SessionFailure::InvalidConfiguration, false);
+      return SessionCommandStatus::InvalidArgument;
+    }
+    queue_control(ControlOpcode::StreamPrepare, config_.protocol_revision,
+                  config_id, body.value(), 0);
+    return SessionCommandStatus::Ok;
+  }
+
+  [[nodiscard]] const std::optional<ReconfigurationStatus>& reconfiguration()
+      const {
+    return reconfiguration_;
+  }
+
+  [[nodiscard]] bool capture_encoding_intent() const {
+    return capture_encoding_intent_;
+  }
+  [[nodiscard]] bool input_injection_intent() const {
+    return input_injection_intent_;
+  }
+  [[nodiscard]] bool pause_acknowledged() const { return pause_acknowledged_; }
+
+  SessionCommandStatus request_clock_sync() {
+    if (session_nonce() == 0 || is_terminal() ||
+        state() == SessionState::Stopping || state() == SessionState::Idle ||
+        state() == SessionState::AwaitingClientHello) {
+      return SessionCommandStatus::InvalidState;
+    }
+    if (pending_clock_requests_.size() >= 8) {
+      pending_clock_requests_.erase(pending_clock_requests_.begin());
+    }
+    const std::uint64_t t0_ns = now_ns();
+    const std::uint32_t seq = next_clock_seq_++;
+    pending_clock_requests_.push_back(PendingClockRequest{seq, t0_ns});
+    queue_clock(ClockMessage{ClockMessageKind::Request, t0_ns, 0, 0}, seq);
+    return SessionCommandStatus::Ok;
+  }
+
+  [[nodiscard]] const std::optional<ClockEstimate>& clock_estimate() const {
+    return clock_estimator_.estimate();
+  }
+
+  void handle_client_hello(const Header& header,
+                           const ControlMessage& message) {
+    if (message.opcode != ControlOpcode::ClientHello ||
+        header.video_stream_id != 0) {
+      fail_with(SessionFailure::UnexpectedMessage, true);
+      return;
+    }
+    if (message.proto_rev != config_.protocol_revision) {
+      set_session_nonce(header.session_nonce);
+      fail_with(SessionFailure::UnsupportedProtocolRevision, true);
+      return;
+    }
+    const auto device_capabilities = decode_capabilities(message.body);
+    if (!device_capabilities) {
+      set_session_nonce(header.session_nonce);
+      fail_with(SessionFailure::MalformedControlMessage, true);
+      return;
+    }
+    peer_capabilities_ = device_capabilities.value();
+    const auto selected = intersect_capabilities(
+        config_.capabilities, device_capabilities.value(),
+        config_.accept_device_resolution);
+    set_session_nonce(header.session_nonce);
+    if (!selected.has_value()) {
+      fail_with(SessionFailure::NoCommonCapabilities, true);
+      return;
+    }
+
+    prepared_profile_ = *selected;
+    const auto body = encode_stream_profile(*selected);
+    if (!body) {
+      fail_with(SessionFailure::InvalidConfiguration, true);
+      return;
+    }
+    transition(SessionState::AwaitingReady, SessionFailure::ReadyTimeout);
+    queue_control(ControlOpcode::StreamPrepare, config_.protocol_revision,
+                  config_.initial_config_id, body.value(), 0);
+  }
+
+  void handle_stream_ready(const Header& header,
+                           const ControlMessage& message) {
+    if (message.opcode != ControlOpcode::StreamReady ||
+        header.video_stream_id != 0 ||
+        message.config_id != config_.initial_config_id) {
+      fail_with(SessionFailure::UnexpectedMessage, true);
+      return;
+    }
+    const auto ready_profile = decode_stream_profile(message.body);
+    if (!ready_profile || !prepared_profile_.has_value() ||
+        !(ready_profile.value() == *prepared_profile_)) {
+      fail_with(SessionFailure::MalformedControlMessage, true);
+      return;
+    }
+
+    transition(SessionState::AwaitingCommitted,
+               SessionFailure::CommittedTimeout);
+    queue_control(ControlOpcode::StreamCommit, 0, config_.initial_config_id,
+                  write_u32(config_.video_stream_id), config_.video_stream_id);
+  }
+
+  void handle_stream_committed(const Header& header,
+                               const ControlMessage& message) {
+    const auto stream_id = decode_stream_id_body(message.body);
+    if (message.opcode != ControlOpcode::StreamCommitted ||
+        message.config_id != config_.initial_config_id ||
+        header.video_stream_id != config_.video_stream_id ||
+        !stream_id.has_value() || *stream_id != config_.video_stream_id ||
+        !prepared_profile_.has_value()) {
+      fail_with(SessionFailure::UnexpectedMessage, true);
+      return;
+    }
+
+    set_negotiated_stream(NegotiatedStream{
+        *prepared_profile_, config_.initial_config_id, config_.video_stream_id});
+    reset_decoder_stream(config_.video_stream_id);
+    transition(SessionState::Streaming, std::nullopt);
+    begin_liveness();
+    pause_deadline_ns_.reset();
+    resume_required_ = false;
+    if (screen_locked_) {
+      begin_pause(false);
+    } else {
+      set_capture_intent(!screen_recording_revoked_ && !display_error_);
+      set_input_intent(!accessibility_revoked_ && !display_error_);
+      refresh_states();
+    }
+  }
+
+  void handle_reconfiguration_ready(const Header& header,
+                                    const ControlMessage& message) {
+    if (message.opcode == ControlOpcode::StreamReady &&
+        reconfiguration_.has_value() &&
+        reconfiguration_->config_id == message.config_id &&
+        (reconfiguration_->phase == ReconfigurationPhase::AwaitingFirstIdr ||
+         reconfiguration_->phase == ReconfigurationPhase::Completed)) {
+      // A retransmitted STREAM_READY for a configuration that already advanced
+      // past AwaitingCommitted is stale; ignore it instead of regressing the
+      // Host state machine back to AwaitingCommitted.
+      return;
+    }
+    if (message.opcode != ControlOpcode::StreamReady ||
+        header.video_stream_id != 0 || !pending_config_id_.has_value() ||
+        message.config_id != *pending_config_id_ ||
+        !pending_profile_.has_value()) {
+      if (retired_config_ids_.count(message.config_id) != 0) {
+        return;
+      }
+      fail_with(SessionFailure::UnexpectedMessage, true);
+      return;
+    }
+    const auto ready_profile = decode_stream_profile(message.body);
+    if (!ready_profile || !(ready_profile.value() == *pending_profile_)) {
+      fail_with(SessionFailure::MalformedControlMessage, true);
+      return;
+    }
+    transition(SessionState::Reconfiguring, SessionFailure::CommittedTimeout);
+    reconfiguration_->phase = ReconfigurationPhase::AwaitingCommitted;
+    queue_control(ControlOpcode::StreamCommit, 0, *pending_config_id_,
+                  write_u32(*pending_video_stream_id_),
+                  *pending_video_stream_id_);
+    schedule_reconfiguration_commit_retry();
+  }
+
+  void handle_reconfiguration_committed(const Header& header,
+                                        const ControlMessage& message) {
+    const auto stream_id = decode_stream_id_prefix(message.body);
+    if (retired_config_ids_.count(message.config_id) != 0) {
+      return;
+    }
+    if (message.opcode != ControlOpcode::StreamCommitted ||
+        !pending_config_id_.has_value() ||
+        !pending_video_stream_id_.has_value() ||
+        !pending_profile_.has_value() || !reconfiguration_.has_value() ||
+        message.config_id != *pending_config_id_ ||
+        header.video_stream_id != *pending_video_stream_id_ ||
+        !stream_id.has_value() || *stream_id != *pending_video_stream_id_) {
+      fail_with(SessionFailure::UnexpectedMessage, true);
+      return;
+    }
+    if (reconfiguration_->phase == ReconfigurationPhase::AwaitingFirstIdr) {
+      if (message.body.size() == 4) {
+        return;
+      }
+      if (message.body.size() != 5 ||
+          message.body[4] != kCommitAckFirstIdrStage) {
+        fail_with(SessionFailure::UnexpectedMessage, true);
+        return;
+      }
+      const bool pause_after =
+          std::exchange(pause_after_reconfiguration_, false);
+      set_negotiated_stream(*pending_committed_stream_);
+      reset_decoder_stream(*pending_video_stream_id_);
+      transition(SessionState::Streaming, std::nullopt);
+      begin_liveness();
+      pause_deadline_ns_.reset();
+      resume_required_ = false;
+      if (screen_locked_ || pause_after) {
+        begin_pause(false);
+      } else {
+        set_capture_intent(!screen_recording_revoked_ && !display_error_);
+        set_input_intent(!accessibility_revoked_ && !display_error_);
+        refresh_states();
+      }
+      const bool was_resuming = resuming_;
+      reconfiguration_ = ReconfigurationStatus{
+          *pending_config_id_, ReconfigurationPhase::Completed, std::nullopt,
+          was_resuming};
+      resuming_ = false;
+      highest_config_id_ = *pending_config_id_;
+      pending_config_id_.reset();
+      pending_video_stream_id_.reset();
+      pending_profile_.reset();
+      pending_committed_stream_.reset();
+      reconfiguration_ack_retry_ns_.reset();
+      return;
+    }
+    if (reconfiguration_->phase != ReconfigurationPhase::AwaitingCommitted ||
+        message.body.size() != 4) {
+      fail_with(SessionFailure::UnexpectedMessage, true);
+      return;
+    }
+
+    pending_committed_stream_ = NegotiatedStream{
+        *pending_profile_, *pending_config_id_, *pending_video_stream_id_};
+    reconfiguration_->phase = ReconfigurationPhase::AwaitingFirstIdr;
+    sent_initial_idr_ = false;
+    transition(SessionState::Reconfiguring, std::nullopt);
+    schedule_reconfiguration_commit_retry();
+    refresh_states();
+  }
+
+  void schedule_reconfiguration_commit_retry() {
+    const std::uint64_t retry_ns =
+        std::max<std::uint64_t>(1, config_.scheduler.recovery_retry_ns);
+    reconfiguration_ack_retry_ns_ = saturating_add(now_ns(), retry_ns);
+  }
+
+  void retry_reconfiguration_commit_if_due() {
+    if (!reconfiguration_ack_retry_ns_.has_value() ||
+        state() != SessionState::Reconfiguring ||
+        !pending_config_id_.has_value() ||
+        !pending_video_stream_id_.has_value() ||
+        !reconfiguration_.has_value()) {
+      return;
+    }
+    if (reconfiguration_->phase != ReconfigurationPhase::AwaitingCommitted &&
+        reconfiguration_->phase != ReconfigurationPhase::AwaitingFirstIdr) {
+      return;
+    }
+    if (now_ns() < *reconfiguration_ack_retry_ns_) {
+      return;
+    }
+    queue_control(ControlOpcode::StreamCommit, 0, *pending_config_id_,
+                  write_u32(*pending_video_stream_id_),
+                  *pending_video_stream_id_);
+    schedule_reconfiguration_commit_retry();
+  }
+
+  void abort_reconfiguration(SessionFailure failure, bool notify_peer) {
+    reconfiguration_ack_retry_ns_.reset();
+    if (!pending_config_id_.has_value()) {
+      if (state() != SessionState::Failed) {
+        fail_with(failure, false);
+      }
+      return;
+    }
+    const std::uint32_t failed_config_id = *pending_config_id_;
+    const auto failed_stream_id = pending_video_stream_id_;
+    retired_config_ids_.insert(failed_config_id);
+    const bool was_resuming = resuming_;
+    const bool pause_after = std::exchange(pause_after_reconfiguration_, false);
+    reconfiguration_ = ReconfigurationStatus{
+        failed_config_id, ReconfigurationPhase::Failed, failure, was_resuming};
+    resuming_ = false;
+    pending_config_id_.reset();
+    pending_video_stream_id_.reset();
+    pending_profile_.reset();
+    pending_committed_stream_.reset();
+    scheduler_.discard_pending_video_frames();
+    if (negotiated_stream().has_value()) {
+      reset_decoder_stream(negotiated_stream()->video_stream_id);
+      sent_initial_idr_ = false;
+    }
+    transition(reconfiguration_return_state_, std::nullopt);
+    if (reconfiguration_return_state_ == SessionState::Paused) {
+      set_capture_intent(false);
+      set_input_intent(false);
+    }
+    refresh_states();
+    if (notify_peer) {
+      queue_control(ControlOpcode::ProtocolError, 0, failed_config_id,
+                    {static_cast<std::uint8_t>(failure)}, 0);
+    }
+    if (state() == SessionState::Streaming && (screen_locked_ || pause_after)) {
+      begin_pause(false);
+    }
+    (void)failed_stream_id;
+  }
+
+  void handle_stage_timeout() override {
+    const auto failure =
+        timeout_reason().value_or(SessionFailure::UnexpectedMessage);
+    if (state() == SessionState::Reconfiguring &&
+        pending_config_id_.has_value()) {
+      abort_reconfiguration(failure, true);
+      return;
+    }
+    EndpointCore::handle_stage_timeout();
+  }
+
+  void on_terminal_begin() override {
+    end_liveness();
+    pause_deadline_ns_.reset();
+    reconfiguration_ack_retry_ns_.reset();
+    set_capture_intent(false);
+    set_input_intent(false);
+    if (failure() != SessionFailure::PeerDisconnected) {
+      scheduler_.begin_stopping();
+    }
+  }
+
+  void on_terminal_failure() override {
+    if (boundary_ != nullptr) {
+      boundary_->drain_callbacks();
+    }
+    destroy_extended_display();
+    refresh_states();
+  }
+
+  void begin_pause(bool with_grace) {
+    if (state() == SessionState::Reconfiguring) {
+      if (can_defer_reconfiguration_pause()) {
+        pause_after_reconfiguration_ = true;
+        set_capture_intent(false);
+        set_input_intent(false);
+        scheduler_.discard_unstarted_video_frames();
+        refresh_states();
+        return;
+      }
+      abort_reconfiguration(SessionFailure::UnexpectedMessage, true);
+    }
+    if (state() != SessionState::Streaming || !negotiated_stream().has_value()) {
+      return;
+    }
+    set_capture_intent(false);
+    set_input_intent(false);
+    pause_acknowledged_ = false;
+    resume_required_ = false;
+    transition(SessionState::Paused, std::nullopt);
+    queue_control(ControlOpcode::Pause, 0, negotiated_stream()->config_id, {},
+                  0);
+    if (with_grace) {
+      pause_deadline_ns_ =
+          saturating_add(now_ns(), config_.limits.pause_grace_timeout_ns);
+    } else {
+      pause_deadline_ns_.reset();
+    }
+    refresh_states();
+  }
+
+  [[nodiscard]] bool can_defer_reconfiguration_pause() const {
+    return reconfiguration_.has_value() &&
+           reconfiguration_->phase == ReconfigurationPhase::AwaitingFirstIdr &&
+           pending_video_stream_id_.has_value() &&
+           scheduler_.has_started_video_stream(*pending_video_stream_id_);
+  }
+
+  void refresh_states() {
+    if (sleeping_) {
+      video_state_ = HostVideoState::Sleeping;
+      input_state_ = HostInputState::Sleeping;
+      return;
+    }
+    if (state() == SessionState::Stopping) {
+      video_state_ = HostVideoState::Stopping;
+      input_state_ = HostInputState::Stopping;
+      return;
+    }
+    if (state() == SessionState::Stopped) {
+      video_state_ = HostVideoState::Stopped;
+      input_state_ = HostInputState::Stopped;
+      return;
+    }
+    if (screen_locked_) {
+      video_state_ = HostVideoState::ScreenLocked;
+      input_state_ = HostInputState::ScreenLocked;
+      return;
+    }
+    if (display_error_) {
+      video_state_ = HostVideoState::DisplayError;
+      input_state_ = HostInputState::DisplayError;
+      return;
+    }
+    if (state() == SessionState::Paused) {
+      video_state_ = screen_recording_revoked_
+                         ? HostVideoState::RecordingPermissionRevoked
+                         : (resume_required_ ? HostVideoState::AwaitingResume
+                                             : HostVideoState::Paused);
+      input_state_ = accessibility_revoked_
+                         ? HostInputState::AccessibilityPermissionRevoked
+                         : (resume_required_ ? HostInputState::AwaitingResume
+                                             : HostInputState::Paused);
+      return;
+    }
+    if (screen_recording_revoked_) {
+      video_state_ = HostVideoState::RecordingPermissionRevoked;
+    } else if (state() == SessionState::Streaming ||
+               state() == SessionState::Reconfiguring) {
+      video_state_ = HostVideoState::Active;
+    } else {
+      video_state_ = HostVideoState::Inactive;
+    }
+
+    if (accessibility_revoked_) {
+      input_state_ = HostInputState::AccessibilityPermissionRevoked;
+    } else if (state() == SessionState::Streaming ||
+               state() == SessionState::Reconfiguring) {
+      input_state_ = HostInputState::Active;
+    } else {
+      input_state_ = HostInputState::Inactive;
+    }
+  }
+
+  void destroy_extended_display() {
+    if (!extended_display_present_) {
+      return;
+    }
+    extended_display_present_ = false;
+    if (boundary_ != nullptr) {
+      boundary_->destroy_extended_display();
+    }
+  }
+
+  void expire_pause_grace() {
+    if (is_terminal()) {
+      return;
+    }
+    pause_deadline_ns_.reset();
+    set_capture_intent(false);
+    set_input_intent(false);
+    destroy_extended_display();
+    fail_with(SessionFailure::PauseGraceExpired, true);
+    refresh_states();
+  }
+
+  void set_capture_intent(bool enabled) {
+    enabled = enabled && !screen_locked_;
+    if (capture_encoding_intent_ == enabled) {
+      return;
+    }
+    capture_encoding_intent_ = enabled;
+    if (boundary_ != nullptr) {
+      boundary_->set_capture_encoding_intent(enabled);
+    }
+  }
+
+  void set_input_intent(bool enabled) {
+    enabled = enabled && !screen_locked_;
+    if (input_injection_intent_ == enabled) {
+      return;
+    }
+    input_injection_intent_ = enabled;
+    // Input that arrived before the intent was withdrawn must never be
+    // injected after the screen locks, the session pauses, or the stream is
+    // replaced.
+    input_events_.clear();
+    if (boundary_ != nullptr) {
+      boundary_->set_input_injection_intent(enabled);
+    }
+  }
+
+  [[nodiscard]] const std::optional<CapabilitySet>& peer_capabilities() const {
+    return peer_capabilities_;
+  }
+
+ private:
+  [[nodiscard]] bool host_allows_profile(const StreamProfile& profile) const {
+    if (!config_.accept_device_resolution) {
+      return supports_profile(config_.capabilities, profile);
+    }
+    if (!contains_value(config_.capabilities.encoders, profile.encoder) ||
+        !contains_value(config_.capabilities.pixel_formats,
+                        profile.pixel_format) ||
+        profile.resolution.width == 0 || profile.resolution.height == 0 ||
+        profile.resolution.refresh_hz == 0) {
+      return false;
+    }
+    if (peer_capabilities_.has_value()) {
+      return supports_profile(*peer_capabilities_, profile);
+    }
+    return true;
+  }
+
+  HostSessionConfig config_;
+  HostBoundary* boundary_;
+  std::optional<CapabilitySet> peer_capabilities_;
+  std::optional<StreamProfile> prepared_profile_;
+  std::optional<StreamProfile> pending_profile_;
+  std::optional<std::uint32_t> pending_config_id_;
+  std::optional<std::uint32_t> pending_video_stream_id_;
+  std::optional<StreamProfile> last_attempt_profile_;
+  std::uint32_t last_attempt_video_stream_id_{};
+  std::optional<ReconfigurationStatus> reconfiguration_;
+  std::optional<NegotiatedStream> pending_committed_stream_;
+  struct PendingClockRequest {
+    std::uint32_t seq{};
+    std::uint64_t t0_ns{};
+  };
+  std::vector<PendingClockRequest> pending_clock_requests_;
+  ClockSyncEstimator clock_estimator_;
+  std::uint32_t next_clock_seq_{1};
+  std::uint32_t highest_config_id_{};
+  bool sent_initial_idr_{};
+  bool capture_encoding_intent_{};
+  bool input_injection_intent_{};
+  bool pause_acknowledged_{};
+  bool resuming_{};
+  SessionState reconfiguration_return_state_{SessionState::Streaming};
+  HostVideoState video_state_{HostVideoState::Inactive};
+  HostInputState input_state_{HostInputState::Inactive};
+  std::optional<std::uint64_t> pause_deadline_ns_;
+  bool extended_display_present_{true};
+  bool screen_locked_{};
+  bool screen_recording_revoked_{};
+  bool accessibility_revoked_{};
+  bool display_error_{};
+  bool sleeping_{};
+  bool resume_required_{};
+  bool pause_after_reconfiguration_{};
+  std::optional<std::uint64_t> reconfiguration_ack_retry_ns_;
+  std::set<std::uint32_t> retired_config_ids_;
+  std::vector<InputEvent> input_events_;
+  std::uint64_t input_events_dropped_{};
+  HostSendScheduler scheduler_;
+};
+
+HostSession::HostSession(ByteIo& io, MonotonicClock& clock,
+                         HostSessionConfig config, HostBoundary* boundary)
+    : impl_(std::make_unique<Impl>(io, clock, std::move(config), boundary)) {}
+
+HostSession::~HostSession() = default;
+
+void HostSession::start() { impl_->start(); }
+void HostSession::pump() { impl_->pump(); }
+
+SessionState HostSession::state() const { return impl_->state(); }
+bool HostSession::is_terminal() const { return impl_->is_terminal(); }
+std::optional<SessionFailure> HostSession::failure() const {
+  return impl_->failure();
+}
+std::string_view HostSession::failure_detail() const {
+  return impl_->failure_detail();
+}
+std::uint32_t HostSession::session_nonce() const {
+  return impl_->session_nonce();
+}
+const std::optional<NegotiatedStream>& HostSession::negotiated_stream() const {
+  return impl_->negotiated_stream();
+}
+const std::optional<CapabilitySet>& HostSession::peer_capabilities() const {
+  return impl_->peer_capabilities();
+}
+const std::optional<SchedulerIdrRequest>& HostSession::pending_idr_request()
+    const {
+  return impl_->pending_idr_request();
+}
+bool HostSession::has_pending_output() const {
+  return impl_->has_pending_output();
+}
+std::size_t HostSession::pending_video_bytes() const {
+  return impl_->pending_video_bytes();
+}
+bool HostSession::capture_encoding_intent() const {
+  return impl_->capture_encoding_intent();
+}
+bool HostSession::input_injection_intent() const {
+  return impl_->input_injection_intent();
+}
+bool HostSession::pause_acknowledged() const {
+  return impl_->pause_acknowledged();
+}
+bool HostSession::extended_display_present() const {
+  return impl_->extended_display_present();
+}
+HostVideoState HostSession::video_state() const { return impl_->video_state(); }
+HostInputState HostSession::input_state() const { return impl_->input_state(); }
+SessionCommandStatus HostSession::handle_host_event(HostEvent event) {
+  return impl_->handle_host_event(event);
+}
+void HostSession::request_disconnect() { impl_->request_disconnect(); }
+void HostSession::request_stop() { impl_->request_stop(); }
+void HostSession::complete_stop() { impl_->complete_stop(); }
+void HostSession::stop() {
+  request_stop();
+  complete_stop();
+}
+SessionCommandStatus HostSession::pause() { return impl_->pause(); }
+SessionCommandStatus HostSession::resume(const StreamProfile& profile,
+                                         std::uint32_t config_id,
+                                         std::uint32_t video_stream_id) {
+  return impl_->resume(profile, config_id, video_stream_id);
+}
+SessionCommandStatus HostSession::reconfigure(const StreamProfile& profile,
+                                              std::uint32_t config_id,
+                                              std::uint32_t video_stream_id) {
+  return impl_->reconfigure(profile, config_id, video_stream_id);
+}
+SessionCommandStatus HostSession::request_clock_sync() {
+  return impl_->request_clock_sync();
+}
+const std::optional<ReconfigurationStatus>& HostSession::reconfiguration()
+    const {
+  return impl_->reconfiguration();
+}
+const std::optional<ClockEstimate>& HostSession::clock_estimate() const {
+  return impl_->clock_estimate();
+}
+VideoSendStatus HostSession::send_video_frame(
+    std::span<const std::uint8_t> payload, std::uint64_t timestamp_us,
+    bool keyframe) {
+  return impl_->send_video_frame(payload, timestamp_us, keyframe);
+}
+AudioSendStatus HostSession::send_audio_frame(const AudioFrame& frame,
+                                              std::uint64_t timestamp_us) {
+  return impl_->send_audio_frame(frame, timestamp_us);
+}
+std::vector<InputEvent> HostSession::take_input_events() {
+  return impl_->take_input_events();
+}
+
+}  // namespace deskmate::protocol

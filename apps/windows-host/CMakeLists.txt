@@ -7,6 +7,7 @@ add_library(deskmate_windows_link STATIC
     src/display_topology.cpp
     src/host_state.cpp
     src/libusb_aoa.cpp
+    src/libusb_transport.cpp
     src/virtual_display.cpp
 )
 
@@ -41,7 +42,13 @@ if(WIN32)
         src/main.cpp
         src/audio_capture.cpp
         src/capture_encoder.cpp
+        src/capture_encoder_common.cpp
+        src/capture_encoder_mft.cpp
+        src/monitor_layout.cpp
         src/host_controller.cpp
+        src/host_controller_usb.cpp
+        src/host_controller_media.cpp
+        src/host_controller_actions.cpp
         src/input_injector.cpp
         src/studio_ui.cpp
         src/studio_ui_primitives.cpp

@@ -1,6 +1,9 @@
 add_executable(deskmate-windows-contract-tests contract_tests.cpp)
 target_sources(deskmate-windows-contract-tests PRIVATE
     ../src/capture_encoder.cpp
+    ../src/capture_encoder_common.cpp
+    ../src/capture_encoder_mft.cpp
+    ../src/monitor_layout.cpp
     ../src/input_injector.cpp
     ../src/updater.cpp
 )

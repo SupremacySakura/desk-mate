@@ -1,0 +1,601 @@
+#include "deskmate/windows/host_controller.hpp"
+#include "deskmate/windows/host_session.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <unordered_set>
+
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
+namespace deskmate::windows {
+
+void HostController::ensure_capture_for_channel(
+    const std::shared_ptr<LinkChannel>& ch) {
+  bool want_video = false;
+  std::optional<deskmate::protocol::StreamProfile> profile;
+  {
+    std::lock_guard lock(mutex_);
+    want_video = video_enabled_ && ch->session->capture_requested();
+    profile = ch->session->negotiated_profile();
+  }
+  if (!want_video) {
+    stop_capture_for_channel(ch);
+    return;
+  }
+  if (!profile.has_value()) {
+    return;
+  }
+
+  const double negotiated_hz =
+      deskmate::protocol::decode_refresh_hz(profile->resolution.refresh_hz);
+  const double target_hz = resolve_effective_refresh_hz(
+      negotiated_hz, static_cast<double>(options_.refresh_hz));
+  const int target_hz_int =
+      std::max(1, static_cast<int>(std::lround(target_hz)));
+
+  double prev_hz = 0.0;
+  {
+    std::lock_guard lock(mutex_);
+    if (ch->capture != nullptr && ch->capture_profile == *profile &&
+        std::abs(ch->capture_refresh_hz - target_hz) < 0.02) {
+      return;
+    }
+    if (ch->capture_profile == *profile &&
+        std::abs(ch->capture_refresh_hz - target_hz) < 0.02 &&
+        std::chrono::steady_clock::now() < ch->retry_after) {
+      return;
+    }
+    prev_hz = ch->capture_refresh_hz;
+  }
+
+  stop_capture_for_channel(ch);
+
+  CaptureOptions cap_opts;
+  cap_opts.hevc = profile->encoder == deskmate::protocol::VideoEncoder::Hevc;
+  cap_opts.width = profile->resolution.width;
+  cap_opts.height = profile->resolution.height;
+  cap_opts.refresh_hz = target_hz;
+
+  bool need_virtual_display = false;
+  {
+    std::lock_guard lock(mutex_);
+    if (auto_virtual_display_ && !ch->owns_virtual_display) {
+      refresh_monitors_locked();
+      std::unordered_set<std::uintptr_t> used_handles;
+      for (const auto& [id, other] : channels_) {
+        if (id != ch->link_id && other->monitor_handle != 0) {
+          used_handles.insert(other->monitor_handle);
+        }
+      }
+      const bool has_unused_virtual =
+          pick_unused_virtual_monitor(monitors_, used_handles) != nullptr;
+      need_virtual_display = !has_unused_virtual;
+    }
+  }
+
+  if (auto_virtual_display_) {
+    std::string topo_log;
+    if (vdd_.ensure_extended_topology(topo_log) && !topo_log.empty()) {
+      append_log("[link " + std::to_string(ch->link_id) + "] " + topo_log);
+    }
+  }
+
+  if (need_virtual_display) {
+    std::string vdd_log;
+    const std::uintptr_t created = vdd_.create_display(
+        ch->link_id, cap_opts.width, cap_opts.height, target_hz_int, vdd_log);
+    invalidate_vdd_status();
+    if (!vdd_log.empty()) {
+      append_log("[link " + std::to_string(ch->link_id) + "] " + vdd_log);
+    }
+    if (created != 0) {
+      std::lock_guard lock(mutex_);
+      ch->owns_virtual_display = true;
+    }
+  }
+
+  std::string monitor_label = "none";
+  bool missing_virtual_display = false;
+  std::uintptr_t active_monitor_handle = 0;
+  bool active_monitor_is_virtual = false;
+  int active_monitor_w = 0;
+  int active_monitor_h = 0;
+  int active_monitor_hz = 0;
+  {
+    std::lock_guard lock(mutex_);
+    refresh_monitors_locked();
+    const auto* monitor = pick_monitor_locked(ch);
+    if (monitor != nullptr) {
+      ch->monitor_handle = monitor->handle;
+      ch->monitor_device_name = monitor->name;
+      ch->monitor_display_id = monitor->display_id;
+      monitor_label = monitor->name;
+      active_monitor_handle = monitor->handle;
+      active_monitor_is_virtual = monitor->is_virtual;
+      active_monitor_w = monitor->width;
+      active_monitor_h = monitor->height;
+      active_monitor_hz = monitor->refresh_hz;
+      if (ch->injector != nullptr) {
+        std::lock_guard ilock(ch->injector_mutex);
+        ch->injector->set_target(InjectorTarget{monitor->left, monitor->top,
+                                                monitor->width,
+                                                monitor->height});
+      }
+      cap_opts.monitor_handle = monitor->handle;
+      cap_opts.monitor_device_name = monitor->name;
+    } else {
+      ch->monitor_handle = 0;
+      ch->monitor_device_name.clear();
+      ch->monitor_display_id = 0;
+      if (auto_virtual_display_) {
+        missing_virtual_display = true;
+        ch->capture_error =
+            "无法创建独立虚拟扩展屏：未检测到 Parsec VDD 或 MttVDD "
+            "虚拟屏驱动。请安装驱动后点击「重试」，或切换到手动选择已有物理显示器。";
+        ch->retry_after =
+            std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        ch->retry_after_ns.store(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                ch->retry_after.time_since_epoch())
+                .count(),
+            std::memory_order_release);
+      }
+    }
+    ch->capture_profile = *profile;
+    ch->capture_refresh_hz = target_hz;
+  }
+  if (missing_virtual_display) {
+    append_log("[link " + std::to_string(ch->link_id) +
+               "] 未检测到虚拟屏驱动，已拒绝占用真实物理显示器，等待安装 "
+               "Parsec VDD / MttVDD 或切换模式");
+    return;
+  }
+
+  if (active_monitor_handle != 0 &&
+      should_apply_virtual_display_mode(
+          active_monitor_is_virtual, need_virtual_display, active_monitor_w,
+          active_monitor_h, cap_opts.width, cap_opts.height, active_monitor_hz,
+          target_hz_int, prev_hz, target_hz)) {
+    std::string mode_log;
+    if (vdd_.apply_display_mode(active_monitor_handle, cap_opts.width,
+                                cap_opts.height, target_hz_int, mode_log) &&
+        !mode_log.empty()) {
+      append_log("[link " + std::to_string(ch->link_id) + "] 切换虚拟屏模式" +
+                 mode_log);
+      std::lock_guard lock(mutex_);
+      refresh_monitors_locked();
+      for (const auto& m : monitors_) {
+        if (m.name == monitor_label) {
+          ch->monitor_handle = m.handle;
+          cap_opts.monitor_handle = m.handle;
+          if (ch->injector != nullptr) {
+            std::lock_guard ilock(ch->injector_mutex);
+            ch->injector->set_target(
+                InjectorTarget{m.left, m.top, m.width, m.height});
+          }
+          break;
+        }
+      }
+    }
+  }
+
+  // Arrange extended monitor positions BEFORE opening DXGI OutputDuplication:
+  // ChangeDisplaySettingsExW invalidates active duplications with ACCESS_LOST.
+  rearrange_monitors();
+  {
+    std::lock_guard lock(mutex_);
+    if (ch->monitor_handle != 0) {
+      cap_opts.monitor_handle = ch->monitor_handle;
+      cap_opts.monitor_device_name = ch->monitor_device_name;
+    }
+  }
+
+  auto capture = make_capture_encoder();
+  std::string error;
+  std::weak_ptr<LinkChannel> weak_ch = ch;
+  capture->set_congestion_probe([weak_ch]() -> bool {
+    if (auto locked = weak_ch.lock()) {
+      return locked->session != nullptr && locked->session->video_congested();
+    }
+    return false;
+  });
+  capture->set_cursor_fallback_probe([this, weak_ch]() -> bool {
+    if (touch_mode_atomic_.load(std::memory_order_acquire) ==
+        TouchInputMode::NativeTouch) {
+      return false;
+    }
+#ifdef _WIN32
+    if (GetSystemMetrics(SM_MOUSEPRESENT) == 0) {
+      return true;
+    }
+#endif
+    auto locked = weak_ch.lock();
+    if (!locked) {
+      return false;
+    }
+    const auto now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch())
+                            .count();
+    const auto last_ns = locked->last_mouse_ns.load(std::memory_order_acquire);
+    return last_ns > 0 && (now_ns - last_ns) < 10'000'000'000LL;
+  });
+  const bool ok = capture->start(
+      cap_opts,
+      [weak_ch](EncodedAccessUnit unit) {
+        if (auto locked = weak_ch.lock()) {
+          locked->session->submit_video(std::move(unit.annex_b),
+                                        unit.timestamp_us, unit.keyframe);
+          {
+            std::lock_guard wlock(locked->wake_mutex);
+            locked->wakeup = true;
+          }
+          signal_channel(locked);
+        }
+      },
+      [this, weak_ch](std::string msg) {
+        if (auto locked = weak_ch.lock()) {
+          {
+            std::lock_guard lock(mutex_);
+            locked->capture_error = msg;
+            locked->retry_after =
+                std::chrono::steady_clock::now() + std::chrono::seconds(3);
+            locked->retry_after_ns.store(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    locked->retry_after.time_since_epoch())
+                    .count(),
+                std::memory_order_release);
+          }
+          append_log("[link " + std::to_string(locked->link_id) +
+                     "] 采集异常: " + msg);
+        }
+      },
+      error);
+
+  if (!ok) {
+    {
+      std::lock_guard lock(mutex_);
+      ch->capture_error = error;
+      ch->retry_after =
+          std::chrono::steady_clock::now() + std::chrono::seconds(5);
+      ch->retry_after_ns.store(
+          std::chrono::duration_cast<std::chrono::nanoseconds>(
+              ch->retry_after.time_since_epoch())
+              .count(),
+          std::memory_order_release);
+    }
+    append_log("[link " + std::to_string(ch->link_id) +
+               "] 采集启动失败: " + error);
+    return;
+  }
+
+  {
+    std::lock_guard lock(mutex_);
+    ch->capture = std::move(capture);
+    ch->capture_active.store(true, std::memory_order_release);
+    ch->capture_error.clear();
+    ch->retry_after = {};
+    ch->retry_after_ns.store(0, std::memory_order_release);
+    const std::string res_text = ch->session->negotiated_summary();
+    store_.record_seen_device(ch->device_id, ch->device_name,
+                              ch->identity.manufacturer, ch->identity.serial,
+                              res_text, true);
+  }
+  // try_configure_mft_types silently steps the encoder down (120 -> 90 -> 60
+  // -> 30) when the hardware MFT rejects a mode. Surface the effective rate so
+  // a "90/120 Hz feels slow" report is not misdiagnosed as a transport bug.
+  const std::string encoder_summary = ch->capture->status_summary();
+  const std::string expected_hz = "@" + std::to_string(target_hz_int) + "Hz";
+  const std::string floor_hz =
+      "@" + std::to_string(std::max(1, static_cast<int>(cap_opts.refresh_hz))) +
+      "Hz";
+  if (!encoder_summary.empty() &&
+      encoder_summary.find(expected_hz) == std::string::npos &&
+      encoder_summary.find(floor_hz) == std::string::npos) {
+    append_log("[link " + std::to_string(ch->link_id) +
+               "] 警告：硬件编码器未接受 " + std::to_string(target_hz_int) +
+               "Hz，实际为 " + encoder_summary);
+  }
+  update_power_assertion();
+  // Tell the transport the negotiated rate so it can size its back-off. The
+  // async URB timeout itself stays fixed: scaling it by frame rate made every
+  // queued URB race the timer, and one expiry aborts the whole WinUSB pipe.
+  ch->session->set_stream_fps(target_hz_int);
+  append_log("[link " + std::to_string(ch->link_id) + "] 开始采集与编码 " +
+             std::to_string(cap_opts.width) + "x" +
+             std::to_string(cap_opts.height) + "@" +
+             std::to_string(target_hz_int) + "Hz (" + monitor_label +
+             (encoder_summary.empty() ? std::string{}
+                                      : (", " + encoder_summary)) +
+             ")");
+}
+
+void HostController::stop_capture_for_channel(
+    const std::shared_ptr<LinkChannel>& ch) {
+  std::unique_ptr<CaptureEncoder> cap;
+  {
+    std::lock_guard lock(mutex_);
+    cap = std::move(ch->capture);
+    ch->capture_active.store(false, std::memory_order_release);
+    ch->live_fps = 0;
+    ch->live_bitrate_mbps = 0.0;
+  }
+  if (cap != nullptr) {
+    cap->stop();
+  }
+  update_power_assertion();
+}
+
+void HostController::restart_all_captures() {
+  std::vector<std::shared_ptr<LinkChannel>> list;
+  {
+    std::lock_guard lock(mutex_);
+    for (auto& [id, ch] : channels_) {
+      (void)id;
+      list.push_back(ch);
+    }
+  }
+  for (auto& ch : list) {
+    stop_capture_for_channel(ch);
+    {
+      std::lock_guard lock(mutex_);
+      ch->capture_profile.reset();
+      ch->retry_after = {};
+      ch->retry_after_ns.store(0, std::memory_order_release);
+    }
+    {
+      std::lock_guard wlock(ch->wake_mutex);
+      ch->wakeup = true;
+    }
+    wake_channel(ch);
+  }
+}
+
+void HostController::refresh_monitors_locked() {
+  monitors_ = enumerate_monitors();
+}
+
+const MonitorInfo* HostController::pick_monitor_locked(
+    const std::shared_ptr<LinkChannel>& target) const {
+  if (monitors_.empty()) {
+    return nullptr;
+  }
+  if (!auto_virtual_display_) {
+    if (selected_monitor_ != 0) {
+      for (const auto& m : monitors_) {
+        if (m.handle == selected_monitor_) {
+          return &m;
+        }
+      }
+    }
+    return &monitors_.front();
+  }
+  const std::uintptr_t created_handle =
+      target != nullptr ? vdd_.monitor_for_link(target->link_id) : 0;
+  if (created_handle != 0) {
+    for (const auto& m : monitors_) {
+      if (m.handle == created_handle) {
+        return &m;
+      }
+    }
+  }
+  // In auto_virtual_display mode, ONLY pick an unused virtual display
+  // created by an IddCx driver; never silently hijack a real physical monitor.
+  // Prefers non-primary virtual displays first, and falls back to a primary
+  // virtual display (e.g., headless PC or user-promoted virtual primary).
+  std::unordered_set<std::uintptr_t> used_handles;
+  for (const auto& [id, ch] : channels_) {
+    if (target != nullptr && id != target->link_id && ch->monitor_handle != 0) {
+      used_handles.insert(ch->monitor_handle);
+    }
+  }
+  return pick_unused_virtual_monitor(monitors_, used_handles);
+}
+
+DisplayPosition HostController::default_position_for_new_channel_locked(
+    const std::string& device_id) const {
+  if (!device_id.empty()) {
+    if (const auto pref = store_.preferred_position_for(device_id);
+        pref.has_value()) {
+      return *pref;
+    }
+  }
+  std::unordered_set<int> used;
+  for (const auto& [id, ch] : channels_) {
+    (void)id;
+    used.insert(static_cast<int>(ch->position));
+  }
+  const DisplayPosition candidates[] = {
+      default_position_, DisplayPosition::Right, DisplayPosition::Left,
+      DisplayPosition::Bottom, DisplayPosition::Top};
+  for (DisplayPosition pos : candidates) {
+    if (used.count(static_cast<int>(pos)) == 0) {
+      return pos;
+    }
+  }
+  return default_position_;
+}
+
+void HostController::rearrange_monitors() {
+  std::vector<std::pair<std::uintptr_t, int>> placements;
+  {
+    std::lock_guard lock(mutex_);
+    for (const auto& [id, ch] : channels_) {
+      (void)id;
+      if (ch->monitor_handle != 0) {
+        placements.emplace_back(ch->monitor_handle,
+                                static_cast<int>(ch->position));
+      }
+    }
+  }
+  if (!placements.empty() && arrange_extended_monitors(placements)) {
+    std::lock_guard lock(mutex_);
+    refresh_monitors_locked();
+    for (auto& [id, ch] : channels_) {
+      (void)id;
+      const MonitorInfo* matched = nullptr;
+      if (!ch->monitor_device_name.empty()) {
+        for (const auto& m : monitors_) {
+          if (m.name == ch->monitor_device_name) {
+            matched = &m;
+            break;
+          }
+        }
+      }
+      if (matched == nullptr && ch->monitor_handle != 0) {
+        for (const auto& m : monitors_) {
+          if (m.handle == ch->monitor_handle) {
+            matched = &m;
+            break;
+          }
+        }
+      }
+      if (matched != nullptr) {
+        ch->monitor_handle = matched->handle;
+        ch->monitor_device_name = matched->name;
+        if (ch->injector != nullptr) {
+          std::lock_guard ilock(ch->injector_mutex);
+          ch->injector->set_target(InjectorTarget{
+              matched->left, matched->top, matched->width, matched->height});
+        }
+      }
+    }
+  }
+}
+
+void HostController::stop_audio_capture() {
+  std::unique_ptr<AudioCapture> cap;
+  {
+    std::lock_guard lock(mutex_);
+    cap = std::move(audio_capture_);
+    audio_active_ = false;
+  }
+  if (cap != nullptr) {
+    cap->stop();
+  }
+}
+
+void HostController::sync_audio_capture() {
+  bool should_run = false;
+  bool want_mute = false;
+  bool already_running = false;
+  bool current_mute = false;
+  {
+    std::lock_guard lock(mutex_);
+    want_mute = audio_mute_host_;
+    if (service_running_ && !audio_target_device_ids_.empty()) {
+      for (const auto& [id, ch] : channels_) {
+        (void)id;
+        if (ch->session != nullptr &&
+            ch->session->state() ==
+                deskmate::protocol::SessionState::Streaming &&
+            audio_target_device_ids_.count(ch->device_id) != 0) {
+          should_run = true;
+          break;
+        }
+      }
+    }
+    if (audio_capture_ != nullptr) {
+      already_running = audio_capture_->is_running();
+      current_mute = audio_capture_->mute_host();
+    }
+  }
+
+  if (!should_run) {
+    stop_audio_capture();
+    return;
+  }
+
+  if (already_running && current_mute == want_mute) {
+    std::lock_guard lock(mutex_);
+    audio_active_ = true;
+    return;
+  }
+
+  stop_audio_capture();
+  auto capture = std::make_unique<AudioCapture>();
+  const bool ok = capture->start(
+      want_mute,
+      [this](const uint8_t* pcm_data, size_t byte_count, uint64_t pts_us) {
+        if (pcm_data == nullptr || byte_count == 0) {
+          return;
+        }
+        std::vector<std::shared_ptr<LinkChannel>> targets;
+        {
+          std::lock_guard lock(mutex_);
+          if (!service_running_ || audio_target_device_ids_.empty()) {
+            return;
+          }
+          for (const auto& [id, ch] : channels_) {
+            (void)id;
+            if (ch->session != nullptr &&
+                ch->session->state() ==
+                    deskmate::protocol::SessionState::Streaming &&
+                audio_target_device_ids_.count(ch->device_id) != 0) {
+              targets.push_back(ch);
+            }
+          }
+        }
+        for (const auto& ch : targets) {
+          std::vector<std::uint8_t> pcm(pcm_data, pcm_data + byte_count);
+          ch->session->submit_audio(std::move(pcm), pts_us);
+          {
+            std::lock_guard wlock(ch->wake_mutex);
+            ch->wakeup = true;
+          }
+          signal_channel(ch);
+        }
+      },
+      [this](const std::string& err) {
+        {
+          std::lock_guard lock(mutex_);
+          audio_error_ = err;
+          audio_active_ = false;
+        }
+        append_log("[audio] 音频采集异常: " + err);
+      });
+  std::lock_guard lock(mutex_);
+  if (ok) {
+    audio_capture_ = std::move(capture);
+    audio_active_ = true;
+    audio_error_.clear();
+  } else {
+    audio_active_ = false;
+  }
+}
+
+void HostController::refresh_active_captures_after_resume(const char* source) {
+  (void)source;
+  std::vector<std::shared_ptr<LinkChannel>> list;
+  {
+    std::lock_guard lock(mutex_);
+    for (auto& [id, ch] : channels_) {
+      (void)id;
+      list.push_back(ch);
+    }
+  }
+  for (auto& ch : list) {
+    bool notified = false;
+    {
+      std::lock_guard lock(mutex_);
+      if (ch->capture != nullptr) {
+        ch->capture->notify_desktop_resumed();
+        notified = true;
+      } else {
+        ch->retry_after = {};
+        ch->retry_after_ns.store(0, std::memory_order_release);
+        ch->capture_dirty.store(true, std::memory_order_release);
+      }
+    }
+    if (!notified) {
+      {
+        std::lock_guard wlock(ch->wake_mutex);
+        ch->wakeup = true;
+      }
+      wake_channel(ch);
+    }
+  }
+}
+
+}  // namespace deskmate::windows

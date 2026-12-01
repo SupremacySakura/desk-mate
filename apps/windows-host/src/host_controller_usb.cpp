@@ -1,0 +1,797 @@
+#include "deskmate/windows/host_controller.hpp"
+#include "deskmate/windows/host_session.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <unordered_set>
+
+#ifdef _WIN32
+#include <windows.h>
+#include <avrt.h>
+#endif
+
+namespace deskmate::windows {
+
+void HostController::reap_finished_channels() {
+  std::vector<std::shared_ptr<LinkChannel>> to_reap;
+  {
+    std::lock_guard lock(mutex_);
+    for (auto it = channels_.begin(); it != channels_.end();) {
+      if (it->second->finished.load(std::memory_order_acquire)) {
+        to_reap.push_back(it->second);
+        it = channels_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    for (auto& ch : finished_channels_) {
+      to_reap.push_back(ch);
+    }
+    finished_channels_.clear();
+    if (selected_link_id_ != 0 && channels_.count(selected_link_id_) == 0) {
+      selected_link_id_ = channels_.empty() ? 0 : channels_.begin()->first;
+    }
+  }
+  for (auto& ch : to_reap) {
+    if (ch->worker.joinable()) {
+      ch->worker.join();
+    }
+    stop_capture_for_channel(ch);
+    if (ch->owns_virtual_display) {
+      vdd_.destroy_display(ch->link_id);
+      ch->owns_virtual_display = false;
+      append_log("[link " + std::to_string(ch->link_id) + "] 已移除虚拟扩展屏");
+    }
+    if (ch->session != nullptr) {
+      ch->session->close_transport();
+    }
+    if (ch->injector != nullptr) {
+      ch->injector->reset();
+    }
+  }
+  update_power_assertion();
+  sync_audio_capture();
+}
+
+void HostController::discovery_loop() {
+  while (!discovery_stop_.load(std::memory_order_acquire)) {
+    reap_finished_channels();
+    if (discovery_ == nullptr) {
+      break;
+    }
+
+    std::unordered_set<std::uint16_t> owned_bus_addrs;
+    std::unordered_set<std::string> active_keys;
+    std::unordered_set<std::string> active_ids;
+    bool has_active_channels = false;
+    {
+      std::lock_guard lock(mutex_);
+      has_active_channels = !channels_.empty();
+      for (const auto& [id, ch] : channels_) {
+        (void)id;
+        active_keys.insert(ch->key);
+        if (!ch->device_id.empty()) {
+          active_ids.insert(ch->device_id);
+        }
+        owned_bus_addrs.insert(static_cast<std::uint16_t>(
+            (static_cast<std::uint16_t>(ch->identity.bus) << 8U) |
+            static_cast<std::uint16_t>(ch->identity.address)));
+      }
+      for (const auto& ch : standby_channels_) {
+        active_keys.insert(ch->key);
+        if (!ch->device_id.empty()) {
+          active_ids.insert(ch->device_id);
+        }
+        owned_bus_addrs.insert(static_cast<std::uint16_t>(
+            (static_cast<std::uint16_t>(ch->identity.bus) << 8U) |
+            static_cast<std::uint16_t>(ch->identity.address)));
+      }
+    }
+
+    const auto scanned = discovery_->scan_all_devices(owned_bus_addrs);
+    std::string pnp_summary;
+    bool pnp_driver_missing = false;
+    std::string pnp_driver_hint;
+    if (!has_active_channels) {
+      discovery_->probe_pnp_aoa_status(pnp_summary, pnp_driver_missing,
+                                       pnp_driver_hint);
+    }
+
+    std::string usb_summary;
+    for (std::size_t idx = 0; idx < scanned.size(); ++idx) {
+      if (idx > 0) {
+        usb_summary += "; ";
+      }
+      char buf[64]{};
+      std::snprintf(buf, sizeof(buf), "%04x:%04x", scanned[idx].vendor_id,
+                    scanned[idx].product_id);
+      usb_summary += buf;
+      usb_summary += scanned[idx].in_accessory_mode ? "(aoa" : "(cand";
+      if (!scanned[idx].identity.port_path.empty()) {
+        usb_summary += ",port=" + scanned[idx].identity.port_path;
+      }
+      if (!scanned[idx].interfaces_summary.empty()) {
+        usb_summary += "," + scanned[idx].interfaces_summary;
+      }
+      usb_summary += ")";
+    }
+
+    bool usb_summary_changed = false;
+    bool pnp_summary_changed = false;
+    std::set<std::string> next_online;
+    std::vector<std::string> next_blocked;
+
+    {
+      std::lock_guard lock(mutex_);
+      if (usb_summary != last_usb_scan_summary_) {
+        last_usb_scan_summary_ = usb_summary;
+        usb_summary_changed = !usb_summary.empty();
+      }
+      if (pnp_summary != last_pnp_aoa_summary_) {
+        last_pnp_aoa_summary_ = pnp_summary;
+        pnp_summary_changed = !pnp_summary.empty();
+      }
+      for (const auto& dev : scanned) {
+        const std::string dev_id =
+            deskmate::platform::aoa_device_id(dev.identity);
+        const std::string dev_name =
+            deskmate::platform::aoa_display_name(dev.identity);
+        if (!dev_id.empty()) {
+          next_online.insert(dev_id);
+          store_.record_seen_device(dev_id, dev_name,
+                                    dev.identity.manufacturer,
+                                    dev.identity.serial, {}, false);
+          if (!store_.is_allowed(dev_id)) {
+            next_blocked.push_back(store_.display_name_for(dev_id));
+          }
+        }
+      }
+      for (const auto& [id, ch] : channels_) {
+        (void)id;
+        if (!ch->device_id.empty()) {
+          next_online.insert(ch->device_id);
+        }
+      }
+      for (const auto& ch : standby_channels_) {
+        if (!ch->device_id.empty()) {
+          next_online.insert(ch->device_id);
+        }
+      }
+      for (auto it = manually_disconnected_ids_.begin();
+           it != manually_disconnected_ids_.end();) {
+        if (next_online.count(*it) == 0) {
+          manually_disconnected_names_.erase(*it);
+          it = manually_disconnected_ids_.erase(it);
+        } else {
+          ++it;
+        }
+      }
+      for (auto it = passively_disconnected_reasons_.begin();
+           it != passively_disconnected_reasons_.end();) {
+        if (next_online.count(it->first) == 0) {
+          it = passively_disconnected_reasons_.erase(it);
+        } else {
+          ++it;
+        }
+      }
+      online_device_ids_ = std::move(next_online);
+      blocked_device_names_ = next_blocked;
+    }
+    if (usb_summary_changed) {
+      append_log("[discovery] USB 设备枚举: " + usb_summary);
+    }
+    if (pnp_summary_changed) {
+      append_log("[discovery] PnP 设备节点: " + pnp_summary);
+    }
+
+    bool any_driver_missing = false;
+    std::string latest_driver_hint;
+    std::string latest_error;
+
+    bool has_pending_candidate = false;
+    for (const auto& dev : scanned) {
+      if (discovery_stop_.load(std::memory_order_acquire)) {
+        break;
+      }
+      if (!dev.in_accessory_mode) {
+        has_pending_candidate = true;
+      }
+      const std::string key =
+          deskmate::platform::aoa_identity_key(dev.identity);
+      const std::string dev_id =
+          deskmate::platform::aoa_device_id(dev.identity);
+      {
+        std::lock_guard lock(mutex_);
+        if (!store_.is_allowed(dev_id)) {
+          continue;
+        }
+        if (!dev_id.empty() && manually_disconnected_ids_.count(dev_id) != 0) {
+          continue;
+        }
+        if (active_keys.count(key) != 0 ||
+            (!dev_id.empty() && active_ids.count(dev_id) != 0)) {
+          continue;
+        }
+      }
+
+      if (dev.in_accessory_mode) {
+        std::string err;
+        bool missing = false;
+        auto transport = discovery_->open_accessory(dev, err, missing);
+        if (transport == nullptr) {
+          if (missing) {
+            any_driver_missing = true;
+            latest_driver_hint = err;
+          }
+          if (!err.empty()) {
+            latest_error = err;
+            append_log("[discovery] " + key + ": " + err);
+          }
+          continue;
+        }
+
+        auto ch = std::make_shared<LinkChannel>();
+        {
+          std::lock_guard lock(mutex_);
+          ch->link_id = next_link_id_++;
+          ch->key = key;
+          ch->identity = dev.identity;
+          ch->device_id = dev_id;
+          const std::string stored = store_.display_name_for(dev_id);
+          ch->device_name = !stored.empty()
+                                ? stored
+                                : deskmate::platform::aoa_display_name(
+                                      dev.identity);
+          ch->position = default_position_for_new_channel_locked(dev_id);
+          ch->last_metric_time = std::chrono::steady_clock::now();
+
+          store_.record_seen_device(dev_id, ch->device_name,
+                                    dev.identity.manufacturer,
+                                    dev.identity.serial, {}, true);
+
+          ch->injector = std::make_unique<InputInjector>(InjectorTarget{},
+                                                         nullptr, touch_mode_);
+          const bool accept_res =
+              auto_virtual_display_ && !options_.size_explicit;
+          const std::uint16_t advertise_hz =
+              static_cast<std::uint16_t>(resolve_advertised_refresh_hz(
+                  options_.refresh_hz_explicit, options_.refresh_hz));
+          ch->session = std::make_unique<SessionLink>(
+              std::move(transport), dev.identity, ch->link_id,
+              random_nonzero_u32(), (random_nonzero_u32() & 0x3FFFFFFFU) | 1U,
+              options_.width, options_.height, advertise_hz, hevc_available_,
+              accept_res);
+          std::weak_ptr<LinkChannel> weak_ch = ch;
+          ch->session->set_rx_callback([weak_ch] {
+            if (auto locked = weak_ch.lock()) {
+              {
+                std::lock_guard wlock(locked->wake_mutex);
+                locked->wakeup = true;
+              }
+              signal_channel(locked);
+            }
+          });
+          if (!dev_id.empty()) {
+            passively_disconnected_reasons_.erase(dev_id);
+          }
+          channels_.emplace(ch->link_id, ch);
+          if (selected_link_id_ == 0) {
+            selected_link_id_ = ch->link_id;
+          }
+          active_keys.insert(key);
+          if (!dev_id.empty()) {
+            active_ids.insert(dev_id);
+          }
+        }
+        append_log("[link " + std::to_string(ch->link_id) + "] 已接入 " +
+                   ch->device_name + " (" + dev_id + ")");
+        ch->worker = std::thread([this, ch] { link_worker_loop(ch); });
+      } else {
+        if (discovery_->is_in_switch_cooldown(dev)) {
+          continue;
+        }
+        std::string err;
+        bool missing = false;
+        if (!discovery_->trigger_aoa_switch(dev, err, missing)) {
+          if (missing) {
+            any_driver_missing = true;
+            latest_driver_hint = err;
+          }
+          if (!err.empty()) {
+            latest_error = err;
+            append_log("[discovery] " + key + ": " + err);
+          }
+        }
+      }
+    }
+
+    {
+      std::lock_guard lock(mutex_);
+      if (!channels_.empty()) {
+        driver_missing_ = false;
+        driver_hint_.clear();
+        discovery_error_.clear();
+      } else {
+        if (any_driver_missing || pnp_driver_missing) {
+          driver_missing_ = true;
+          driver_hint_ = !latest_driver_hint.empty() ? latest_driver_hint
+                                                     : pnp_driver_hint;
+        } else if (scanned.empty() && !pnp_driver_missing) {
+          driver_missing_ = false;
+          driver_hint_.clear();
+        }
+        if (!latest_error.empty()) {
+          discovery_error_ = latest_error;
+        } else if (scanned.empty() && !pnp_driver_missing) {
+          discovery_error_.clear();
+        }
+      }
+    }
+
+    // WM_DEVICECHANGE wakes discovery immediately on USB plug/unplug, so while
+    // streaming with no pending candidates we only need a slow 30s safety poll.
+    const auto wait_interval =
+        (has_active_channels && !has_pending_candidate)
+            ? std::chrono::milliseconds(30000)
+            : std::chrono::milliseconds(400);
+    std::unique_lock lock(discovery_mutex_);
+    discovery_cv_.wait_for(lock, wait_interval, [this] {
+      return discovery_stop_.load(std::memory_order_acquire) ||
+             discovery_wakeup_;
+    });
+    discovery_wakeup_ = false;
+  }
+}
+
+void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
+#ifdef _WIN32
+  SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+  DWORD task_index = 0;
+  const HANDLE mmcs = AvSetMmThreadCharacteristicsW(L"Capture", &task_index);
+  if (mmcs != nullptr) {
+    (void)AvSetMmThreadPriority(mmcs, AVRT_PRIORITY_HIGH);
+  }
+  {
+    std::lock_guard lock(ch->wake_mutex);
+    // Auto-reset: a producer that calls SetEvent() between our wakeup check
+    // and WaitForSingleObject() leaves the event signaled, so the wait returns
+    // immediately instead of sleeping through a queued frame. A manual-reset
+    // event had to be cleared with ResetEvent(), which could swallow a wake
+    // that arrived in exactly that window.
+    ch->wake_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+  }
+  const HANDLE wait_event = ch->wake_event;
+#endif
+  auto next_poll_30hz = std::chrono::steady_clock::now();
+  auto next_metric_tick = std::chrono::steady_clock::now();
+  std::uint64_t handshake_rx_baseline = ch->session->rx_bytes();
+  std::optional<deskmate::protocol::SessionState> last_logged_session_state;
+  std::string last_logged_state;
+  bool logged_first_rx = false;
+  bool logged_first_frame = false;
+
+  while (!ch->stop_requested.load(std::memory_order_acquire) &&
+         !discovery_stop_.load(std::memory_order_acquire)) {
+    if (ch->disconnect_requested.exchange(false, std::memory_order_acq_rel)) {
+      append_log("[link " + std::to_string(ch->link_id) + "] 主控端主动断开");
+      if (ch->session != nullptr) {
+        ch->session->request_disconnect();
+        const auto flush_deadline =
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(150);
+        while (ch->session->has_pending_output() &&
+               std::chrono::steady_clock::now() < flush_deadline &&
+               !ch->stop_requested.load(std::memory_order_acquire) &&
+               !discovery_stop_.load(std::memory_order_acquire)) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(2));
+          ch->session->pump();
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+      }
+      bool enter_standby = false;
+      {
+        std::lock_guard lock(mutex_);
+        enter_standby =
+            !ch->device_id.empty() && store_.is_allowed(ch->device_id) &&
+            manually_disconnected_ids_.count(ch->device_id) != 0 &&
+            ch->session != nullptr && ch->session->transport_alive() &&
+            discovery_ != nullptr;
+      }
+      if (!enter_standby) {
+        break;
+      }
+
+      append_log("[link " + std::to_string(ch->link_id) +
+                 "] 保持 USB 轻量待机监听以支持设备端单边重连");
+      stop_capture_for_channel(ch);
+      if (ch->owns_virtual_display) {
+        vdd_.destroy_display(ch->link_id);
+        invalidate_vdd_status();
+        ch->owns_virtual_display = false;
+        append_log("[link " + std::to_string(ch->link_id) +
+                   "] 已移除虚拟扩展屏");
+      }
+      if (ch->injector != nullptr) {
+        std::lock_guard ilock(ch->injector_mutex);
+        ch->injector->reset();
+      }
+      ch->session->enter_standby();
+      {
+        std::lock_guard lock(mutex_);
+        ch->capture_profile.reset();
+        ch->capture_error.clear();
+        ch->last_error.clear();
+        ch->retry_after = {};
+        ch->retry_after_ns.store(0, std::memory_order_release);
+        channels_.erase(ch->link_id);
+        standby_channels_.push_back(ch);
+        if (selected_link_id_ == ch->link_id) {
+          selected_link_id_ = channels_.empty() ? 0 : channels_.begin()->first;
+        }
+      }
+      update_power_assertion();
+      sync_audio_capture();
+      notify_device_change();
+
+      const auto drain_deadline =
+          std::chrono::steady_clock::now() + std::chrono::milliseconds(200);
+      while (std::chrono::steady_clock::now() < drain_deadline &&
+             !ch->stop_requested.load(std::memory_order_acquire) &&
+             !discovery_stop_.load(std::memory_order_acquire)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      }
+      if (ch->session != nullptr) {
+        ch->session->transport_drain_rx();
+      }
+
+      bool resume_from_standby = false;
+      while (!ch->stop_requested.load(std::memory_order_acquire) &&
+             !discovery_stop_.load(std::memory_order_acquire)) {
+        bool allowed = false;
+        {
+          std::lock_guard lock(mutex_);
+          allowed = store_.is_allowed(ch->device_id);
+        }
+        if (!allowed || ch->session == nullptr ||
+            !ch->session->transport_alive() || discovery_ == nullptr ||
+            !discovery_->is_accessory_present(ch->identity)) {
+          break;
+        }
+        if (ch->reconnect_requested.exchange(false,
+                                             std::memory_order_acq_rel) ||
+            ch->session->transport_consume_until_client_hello()) {
+          resume_from_standby = true;
+          break;
+        }
+        std::unique_lock wlock(ch->wake_mutex);
+#ifdef _WIN32
+        if (ch->wakeup.exchange(false, std::memory_order_acq_rel)) {
+          wlock.unlock();
+          continue;
+        }
+        wlock.unlock();
+        (void)WaitForSingleObject(wait_event, 150U);
+#else
+        ch->wake_cv.wait_for(wlock, std::chrono::milliseconds(150), [&ch] {
+          return ch->stop_requested.load(std::memory_order_acquire) ||
+                 ch->reconnect_requested.load(std::memory_order_acquire) ||
+                 ch->wakeup.load(std::memory_order_acquire);
+        });
+        ch->wakeup.store(false, std::memory_order_release);
+#endif
+      }
+
+      if (!resume_from_standby) {
+        std::lock_guard lock(mutex_);
+        standby_channels_.erase(
+            std::remove(standby_channels_.begin(), standby_channels_.end(), ch),
+            standby_channels_.end());
+        break;
+      }
+
+      {
+        std::lock_guard lock(mutex_);
+        standby_channels_.erase(
+            std::remove(standby_channels_.begin(), standby_channels_.end(), ch),
+            standby_channels_.end());
+        ch->link_id = next_link_id_++;
+        ch->capture_dirty.store(true, std::memory_order_release);
+        channels_.emplace(ch->link_id, ch);
+        if (selected_link_id_ == 0) {
+          selected_link_id_ = ch->link_id;
+        }
+        manually_disconnected_ids_.erase(ch->device_id);
+        manually_disconnected_names_.erase(ch->device_id);
+        passively_disconnected_reasons_.erase(ch->device_id);
+      }
+      handshake_rx_baseline = ch->session->rx_bytes();
+      last_logged_session_state.reset();
+      last_logged_state.clear();
+      logged_first_rx = false;
+      logged_first_frame = false;
+      ch->session->resume_from_standby();
+      append_log("[link " + std::to_string(ch->link_id) +
+                 "] 从 USB 待机恢复连接（设备端或主控端触发重连）");
+      notify_device_change();
+      continue;
+    }
+
+    ch->session->pump();
+
+    const auto cur_session_state = ch->session->state();
+    const bool state_changed = !last_logged_session_state.has_value() ||
+                               *last_logged_session_state != cur_session_state;
+    if (state_changed) {
+      last_logged_session_state = cur_session_state;
+      const std::string cur_state(
+          deskmate::protocol::session_state_name(cur_session_state));
+      std::string note = "[link " + std::to_string(ch->link_id) + "] 状态: " +
+                         (last_logged_state.empty() ? std::string("init")
+                                                    : last_logged_state) +
+                         " -> " + cur_state;
+      const std::string neg = ch->session->negotiated_summary();
+      if (neg != "none") {
+        note += " (" + neg + ")";
+      }
+      append_log(note);
+      last_logged_state = cur_state;
+    }
+    if (!logged_first_rx && ch->session->rx_bytes() > handshake_rx_baseline) {
+      logged_first_rx = true;
+      append_log("[link " + std::to_string(ch->link_id) +
+                 "] 收到设备数据 (rx=" +
+                 std::to_string(ch->session->rx_bytes()) + "B)");
+    }
+
+    const bool terminal = ch->session->is_terminal();
+    if (terminal) {
+      const auto fail_code = ch->session->failure();
+      const std::string fail_reason = ch->session->failure_reason();
+      const bool device_answered =
+          ch->session->rx_bytes() > handshake_rx_baseline;
+      const bool same_link_restart =
+          fail_code.has_value() &&
+          deskmate::protocol::should_restart_session_on_same_link(
+              *fail_code, device_answered) &&
+          discovery_ != nullptr &&
+          discovery_->is_accessory_present(ch->identity);
+      if (same_link_restart) {
+        const bool handshake_retry =
+            !device_answered &&
+            *fail_code != deskmate::protocol::SessionFailure::PeerReconnect;
+        append_log("[link " + std::to_string(ch->link_id) + "] 会话结束（" +
+                   fail_reason + "），原链路重启握手");
+        stop_capture_for_channel(ch);
+        {
+          std::lock_guard lock(mutex_);
+          ch->capture_profile.reset();
+          if (handshake_retry) {
+            ch->last_error = "等待设备授权（" + fail_reason + "，自动重试中）";
+          } else {
+            ch->last_error.clear();
+          }
+        }
+        handshake_rx_baseline = ch->session->rx_bytes();
+        last_logged_session_state.reset();
+        last_logged_state.clear();
+        logged_first_rx = false;
+        logged_first_frame = false;
+        ch->session->restart_session();
+        if (ch->session->transport_alive()) {
+          std::unique_lock wlock(ch->wake_mutex);
+          ch->wake_cv.wait_for(wlock, std::chrono::milliseconds(200), [&ch] {
+            return ch->stop_requested.load(std::memory_order_acquire) ||
+                   ch->disconnect_requested.load(std::memory_order_acquire);
+          });
+          continue;
+        }
+        append_log("[link " + std::to_string(ch->link_id) +
+                   "] 传输层无法复用，释放链路以重新接入");
+      }
+      const std::string terr = ch->session->transport_last_error();
+      std::string full_err =
+          fail_reason.empty() ? "session_terminated" : fail_reason;
+      if (!terr.empty()) {
+        full_err += " (" + terr + ")";
+      }
+      const auto end_stats = ch->session->stats();
+      std::uint64_t end_captured = 0;
+      std::uint64_t end_encoded = 0;
+      std::uint64_t end_cap_dropped = 0;
+      std::string end_enc;
+      {
+        std::lock_guard lock(mutex_);
+        ch->last_error = full_err;
+        if (!ch->device_id.empty() && store_.is_allowed(ch->device_id) &&
+            manually_disconnected_ids_.count(ch->device_id) == 0 &&
+            !ch->stop_requested.load(std::memory_order_acquire) &&
+            !discovery_stop_.load(std::memory_order_acquire)) {
+          passively_disconnected_reasons_[ch->device_id] = full_err;
+        }
+        if (ch->capture != nullptr) {
+          end_captured = ch->capture->received_frame_count();
+          end_encoded = ch->capture->encoded_frame_count();
+          end_cap_dropped = ch->capture->dropped_frame_count();
+          end_enc = ch->capture->status_summary();
+        }
+      }
+      append_log(
+          "[link " + std::to_string(ch->link_id) +
+          "] 会话统计: sent=" + std::to_string(end_stats.frames_sent) + "/" +
+          std::to_string(end_stats.frames_submitted) +
+          " drop=" + std::to_string(end_stats.frames_dropped) +
+          " idrReject=" + std::to_string(end_stats.idr_wait_rejects) +
+          " cap=" + std::to_string(end_captured) +
+          " enc=" + std::to_string(end_encoded) +
+          " capDrop=" + std::to_string(end_cap_dropped) +
+          " tx=" + std::to_string(end_stats.tx_bytes) +
+          "B rx=" + std::to_string(end_stats.rx_bytes) +
+          "B bulkErr=" + std::to_string(end_stats.bulk_errors) +
+          " timeouts=" + std::to_string(end_stats.write_timeouts) +
+          (end_enc.empty() ? std::string{} : (" encoder=\"" + end_enc + "\"")));
+      append_log("[link " + std::to_string(ch->link_id) +
+                 "] 会话结束: " + full_err);
+      break;
+    }
+
+    // Clear transient handshake error once streaming or device answers.
+    if (cur_session_state == deskmate::protocol::SessionState::Streaming &&
+        state_changed) {
+      std::lock_guard lock(mutex_);
+      ch->last_error.clear();
+    }
+    if (state_changed) {
+      sync_audio_capture();
+    }
+
+    const auto now = std::chrono::steady_clock::now();
+    const auto now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            now.time_since_epoch())
+                            .count();
+    const bool cap_active = ch->capture_active.load(std::memory_order_acquire);
+    const bool cap_dirty =
+        ch->capture_dirty.exchange(false, std::memory_order_acq_rel);
+    const auto retry_ns = ch->retry_after_ns.load(std::memory_order_acquire);
+    if (state_changed || cap_dirty ||
+        (!cap_active && (retry_ns == 0 || now_ns >= retry_ns))) {
+      ensure_capture_for_channel(ch);
+    }
+    if (!logged_first_frame && ch->session->stats().frames_sent > 0) {
+      logged_first_frame = true;
+      append_log("[link " + std::to_string(ch->link_id) +
+                 "] 首帧视频已编码并开始发送到设备");
+    }
+
+    // Route incoming reverse touch/key events to this link's InputInjector.
+    const auto input_batch = ch->session->take_input();
+    if (!input_batch.empty()) {
+      const bool allow = allow_input_.load(std::memory_order_acquire) &&
+                         !screen_locked_.load(std::memory_order_acquire) &&
+                         ch->session->input_requested();
+      if (allow && ch->injector != nullptr) {
+        std::lock_guard ilock(ch->injector_mutex);
+        for (const auto& ev : input_batch) {
+          (void)ch->injector->inject(ev);
+        }
+        if (touch_mode_atomic_.load(std::memory_order_acquire) !=
+            TouchInputMode::NativeTouch) {
+          ch->last_mouse_ns.store(now_ns, std::memory_order_release);
+        }
+      }
+    }
+
+    // The link reports both device-requested IDRs and its own local recovery
+    // requests (after a mid-GOP drop). Both must force a fresh keyframe, or
+    // the device keeps decoding P-frames with a broken reference chain.
+    const bool peer_idr = ch->session->take_keyframe_request() != 0U;
+    const bool local_idr = ch->session->consume_local_keyframe_request();
+    if (peer_idr || local_idr) {
+      std::lock_guard lock(mutex_);
+      if (ch->capture != nullptr) {
+        ch->capture->request_keyframe();
+      }
+    }
+
+    if (now >= next_poll_30hz) {
+      next_poll_30hz = now + std::chrono::milliseconds(33);
+      const bool tick_input = allow_input_.load(std::memory_order_acquire) &&
+                              !screen_locked_.load(std::memory_order_acquire) &&
+                              ch->session->input_requested();
+      if (tick_input && ch->injector != nullptr) {
+        std::lock_guard ilock(ch->injector_mutex);
+        ch->injector->tick();
+      }
+    }
+
+    if (now >= next_metric_tick) {
+      next_metric_tick = now + std::chrono::milliseconds(500);
+      update_channel_metrics(ch);
+    }
+
+    const bool pending_out = ch->session->has_pending_output();
+    const bool write_blocked = ch->session->consume_write_blocked();
+    // A blocked transport still has data to push, so retry on the short
+    // timeout instead of idling a full 5 ms (half a 120 Hz frame).
+    const bool retry_soon = pending_out || write_blocked;
+    if (!pending_out || write_blocked) {
+      std::unique_lock wlock(ch->wake_mutex);
+#ifdef _WIN32
+      // Consume the pending wake under the lock. A wake that arrived while we
+      // were pumping must not be erased by an unconditional ResetEvent, or the
+      // worker sleeps a full timeout with a video frame already queued.
+      if (ch->wakeup.exchange(false, std::memory_order_acq_rel)) {
+        wlock.unlock();
+        continue;
+      }
+      wlock.unlock();
+      (void)WaitForSingleObject(wait_event, retry_soon ? 1U : 5U);
+#else
+      const auto wait_ms = retry_soon ? std::chrono::milliseconds(1)
+                                      : std::chrono::milliseconds(5);
+      ch->wake_cv.wait_for(wlock, wait_ms, [&ch] {
+        return ch->stop_requested.load(std::memory_order_acquire) ||
+               ch->disconnect_requested.load(std::memory_order_acquire) ||
+               ch->wakeup.load(std::memory_order_acquire);
+      });
+      ch->wakeup.store(false, std::memory_order_release);
+#endif
+    }
+  }
+
+#ifdef _WIN32
+  if (mmcs != nullptr) {
+    (void)AvRevertMmThreadCharacteristics(mmcs);
+  }
+  {
+    std::lock_guard lock(ch->wake_mutex);
+    ch->wake_event = nullptr;
+  }
+  if (wait_event != nullptr) {
+    (void)CloseHandle(wait_event);
+  }
+#endif
+  ch->finished.store(true, std::memory_order_release);
+  {
+    std::lock_guard dlock(discovery_mutex_);
+    discovery_wakeup_ = true;
+  }
+  discovery_cv_.notify_one();
+}
+
+void HostController::update_channel_metrics(
+    const std::shared_ptr<LinkChannel>& ch) {
+  const auto now = std::chrono::steady_clock::now();
+  const auto st = ch->session->stats();
+  std::lock_guard lock(mutex_);
+  const double dt =
+      std::chrono::duration<double>(now - ch->last_metric_time).count();
+  if (dt < 0.45) {
+    return;
+  }
+  const std::uint64_t sent = st.frames_sent;
+  const std::uint64_t tx = st.tx_bytes;
+  if (ch->capture != nullptr && sent >= ch->last_metric_frames) {
+    const double inst_fps =
+        static_cast<double>(sent - ch->last_metric_frames) / dt;
+    const int smoothed =
+        (ch->live_fps > 0 && inst_fps > 0.5)
+            ? static_cast<int>(
+                  std::lround(0.65 * inst_fps + 0.35 * ch->live_fps))
+            : static_cast<int>(std::lround(inst_fps));
+    ch->live_fps = smoothed;
+  } else {
+    ch->live_fps = 0;
+  }
+  if (tx >= ch->last_metric_tx_bytes) {
+    ch->live_bitrate_mbps =
+        static_cast<double>(tx - ch->last_metric_tx_bytes) * 8.0 /
+        (dt * 1'000'000.0);
+  } else {
+    ch->live_bitrate_mbps = 0.0;
+  }
+  ch->last_metric_time = now;
+  ch->last_metric_frames = sent;
+  ch->last_metric_tx_bytes = tx;
+}
+
+}  // namespace deskmate::windows

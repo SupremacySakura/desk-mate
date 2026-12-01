@@ -18,6 +18,7 @@
 ### ⚡ 体验优化与工程重构
 - **移动端设置页分类重排（HarmonyOS & Android）**：重构设备端设置页为分区布局——平板横屏与竖屏统一采用左侧分类导航 + 右侧分组卡片，手机端采用纵向手风琴折叠分组（默认展开「视频」分类），完整保留既有分辨率、帧率、安全区、触控与性能浮窗等设置项及本地持久化逻辑。
 - **四端 UI 文件模块化拆分（HarmonyOS / Android / macOS / Windows）**：在不改动界面布局与功能行为的前提下，将单文件过长的 UI 页面按页面与组件拆分为独立文件：HarmonyOS `Index.ets`（3,308 → 1,408 行，拆分出 `UiModels.ets` 与 `components/*`）、Android `MainActivity.java`（3,418 → 1,760 行，拆分出 `UiModels` / `*Section` / `DisplayHudController` / `SettingsCategoryIconView`）、macOS `HostWindow.swift`（1,934 → 136 行，拆分出 `HostWindowState` 与各页扩展文件）及 Windows `studio_ui.cpp`（4,660 → 1,067 行，拆分出 `studio_ui_internal.hpp` 与 `studio_ui_{primitives,overview,devices,settings,popover}.cpp` 并同步更新 `CMakeLists.txt`）。
+- **核心与桌面主控端大逻辑文件模块化拆分（`core/` / macOS / Windows）**：在零协议、接口与功能变更的前提下，将 6 个过长的逻辑源文件按职责拆分为独立编译单元并同步更新各端 `CMakeLists.txt`、`Makefile` 及跨平台测试脚本：共享核心 `core/src/session.cpp`（3,107 → 787 行，拆分出 `session_internal.hpp`、`host_session.cpp`、`device_session.cpp`）；macOS Host `main.swift`（2,253 → 468 行，拆分出 `AppController{StatusBar,Controls,Bridge,Capture}.swift`）与 `Bridge.cpp`（3,635 → 945 行，拆分出 `BridgeInternal.hpp`、`Bridge{UsbIo,Discovery,Session}.cpp`）；Windows Host `libusb_aoa.cpp`（1,881 → 1,204 行，拆分出 `libusb_aoa_internal.hpp`、`libusb_transport.cpp`）、`host_controller.cpp`（2,902 → 941 行，拆分出 `host_controller_{usb,media,actions}.cpp`）与 `capture_encoder.cpp`（4,193 → 3,356 行，拆分出 `capture_encoder_internal.hpp`、`capture_encoder_{common,mft}.cpp`、`monitor_layout.cpp`）。
 
 ---
 

@@ -1,0 +1,639 @@
+import AppKit
+import CoreGraphics
+import Foundation
+
+extension AppController {
+    func displayChoices() -> [DisplayChoice] {
+        DisplayInventory.onlineDisplayIDs().compactMap { id in
+            guard CGDisplayIsMain(id) == 0, CGDisplayIsActive(id) != 0,
+                  CGDisplayIsInMirrorSet(id) == 0,
+                  CGDisplayMirrorsDisplay(id) == kCGNullDirectDisplay,
+                  let mode = CGDisplayCopyDisplayMode(id) else { return nil }
+            let screen = NSScreen.screens.first {
+                ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == id
+            }
+            return DisplayChoice(id: id, title: "\(screen?.localizedName ?? "扩展显示器") · \(mode.pixelWidth)×\(mode.pixelHeight)（\(id)）")
+        }
+    }
+
+    func allActiveChannelsSorted() -> [DeviceChannel] {
+        var list = channels.values.sorted { $0.linkID < $1.linkID }
+        if let dryRunChannel {
+            list.append(dryRunChannel)
+        }
+        return list
+    }
+
+    func defaultPositionForNewChannel(deviceID: String?) -> DisplayPosition {
+        if let deviceID, !deviceID.isEmpty,
+           let preferred = pairedStore.preferredPosition(for: deviceID) {
+            return preferred
+        }
+        let occupied = Set(channels.values.map(\.position))
+        let candidates: [DisplayPosition] = [displayPosition, .right, .left, .bottom, .top]
+        for candidate in candidates where !occupied.contains(candidate) {
+            return candidate
+        }
+        return displayPosition
+    }
+
+    func getOrCreateChannel(linkID: UInt64, hint: BridgeLinkSnapshot? = nil) -> DeviceChannel {
+        if let existing = channels[linkID] {
+            return existing
+        }
+        let pos = defaultPositionForNewChannel(deviceID: hint?.deviceId)
+        let channel = DeviceChannel(
+            linkID: linkID,
+            position: pos,
+            inputEngine: InputInjector.makeEngine(mode: touchInputMode)
+        )
+        if let hint {
+            applySnapshot(hint, to: channel)
+        }
+        channels[linkID] = channel
+        if selectedLinkID == nil {
+            selectedLinkID = linkID
+        }
+        return channel
+    }
+
+    func applySnapshot(_ snap: BridgeLinkSnapshot, to channel: DeviceChannel) {
+        channel.lastBridgeLinkSnapshot = snap
+        channel.bridgeState = snap.state
+        channel.negotiated = snap.negotiated
+        channel.bridgeError = snap.error
+        channel.inputEvents = snap.inputEvents
+        channel.txBytes = snap.txBytes
+
+        if !snap.deviceId.isEmpty {
+            let now = ProcessInfo.processInfo.systemUptime
+            let isNewDevice = (channel.deviceID != snap.deviceId)
+            channel.deviceID = snap.deviceId
+            channel.deviceManufacturer = snap.deviceManufacturer
+            channel.deviceSerial = snap.deviceSerial
+
+            let activeResolution = snap.negotiated != "none" ? snap.negotiated.uppercased() : nil
+            if snap.state != "idle" && snap.state != "stopped" {
+                if isNewDevice || (now - channel.lastDeviceTouchTime) >= 15.0 || activeResolution != nil {
+                    pairedStore.recordSeenDevice(
+                        id: snap.deviceId,
+                        name: snap.deviceName,
+                        manufacturer: snap.deviceManufacturer,
+                        serial: snap.deviceSerial,
+                        resolution: activeResolution,
+                        markConnected: isNewDevice || (now - channel.lastDeviceTouchTime) >= 30.0
+                    )
+                    channel.lastDeviceTouchTime = now
+                }
+                onlineDeviceIDs.insert(snap.deviceId)
+            }
+            channel.deviceName = pairedStore.displayName(for: snap.deviceId) ??
+                (snap.deviceName.isEmpty ? "DeskMate 设备" : snap.deviceName)
+            if isNewDevice, let preferred = pairedStore.preferredPosition(for: snap.deviceId) {
+                if channel.position != preferred {
+                    channel.position = preferred
+                    if channel.displaySession?.info.createdByUs == true {
+                        Task { @MainActor in await self.rearrangeAllVirtualDisplays() }
+                    }
+                }
+            }
+        }
+    }
+
+    func refreshSnapshotFromBridge() {
+        guard let bridge, let raw = dm_bridge_snapshot(bridge) else { return }
+        lastRawSnapshot = String(cString: raw)
+        free(raw)
+        if let data = lastRawSnapshot.data(using: .utf8),
+           let decoded = try? JSONDecoder().decode(BridgeSnapshot.self, from: data) {
+            latestSnapshot = decoded
+            reconcileChannels(with: decoded)
+        }
+    }
+
+    func reconcileChannels(with snapshot: BridgeSnapshot) {
+        let activeIDs = Set(snapshot.links.map(\.linkId))
+
+        // Clean up any channel whose USB link terminated without a final intent callback.
+        let removedIDs = channels.keys.filter { !activeIDs.contains($0) }
+        for linkID in removedIDs {
+            if let removed = channels.removeValue(forKey: linkID) {
+                removed.removedFromBridge = true
+                removed.captureWanted = false
+                removed.inputWanted = false
+                removed.inputEngine.reset(displayBounds: removed.displaySession?.bounds())
+                stopCapture(for: removed, destroyAutoDisplay: true, immediate: false)
+            }
+        }
+
+        for linkSnap in snapshot.links {
+            let channel = getOrCreateChannel(linkID: linkSnap.linkId, hint: linkSnap)
+            applySnapshot(linkSnap, to: channel)
+        }
+
+        if let selectedLinkID, channels[selectedLinkID] == nil {
+            self.selectedLinkID = channels.keys.sorted().first
+        } else if selectedLinkID == nil {
+            self.selectedLinkID = channels.keys.sorted().first
+        }
+    }
+
+    func channelStatusSummary(for channel: DeviceChannel) -> (title: String, guidance: String, badge: String, linked: Bool, streaming: Bool) {
+        let streaming = (channel.bridgeState == "streaming" && videoEnabled && channel.capture != nil)
+        let name = channel.deviceName.isEmpty ? "设备 #\(channel.linkID)" : channel.deviceName
+        if let captureError = channel.captureError {
+            return ("暂时无法发送画面", captureError, "出错", channel.bridgeState != "idle", false)
+        }
+        if channel.bridgeState == "awaiting_client_hello" {
+            return ("等待「\(name)」确认", "请在设备上打开 DeskMate，并在系统提示中允许 USB 配件连接。", "USB 已连接", true, false)
+        }
+        if streaming {
+            return ("正在向「\(name)」发送画面", "正在向「\(name)」传输扩展桌面画面与反向触控。", "会话已建立", true, true)
+        }
+        if channel.bridgeState.hasPrefix("awaiting_") || channel.bridgeState == "streaming" || channel.bridgeState == "paused" {
+            let title = (channel.bridgeState == "paused" || !videoEnabled) ? "画面发送已停止" : "正在准备画面"
+            let guidance = !videoEnabled ? "需要继续时，开启画面发送。" : "保持 USB 数据线连接，并确认 Mac 未锁屏。"
+            return (title, guidance, "USB 已连接", true, false)
+        }
+        return ("正在握手 USB 通道", channel.bridgeError.isEmpty ? "等待会话建立。" : channel.bridgeError, "USB 已连接", true, false)
+    }
+
+    func syncWindow() {
+        let snapshot = latestSnapshot
+        let sortedChannels = channels.values.sorted { $0.linkID < $1.linkID }
+        let targetChannel = (selectedLinkID.flatMap { channels[$0] }) ?? sortedChannels.first ?? dryRunChannel
+
+        let activeSessions: [ActiveDisplaySessionState] = sortedChannels.map { channel in
+            let summary = channelStatusSummary(for: channel)
+            let streamText = channel.negotiated != "none" ? channel.negotiated.uppercased() : ""
+            return ActiveDisplaySessionState(
+                linkID: channel.linkID,
+                deviceID: channel.deviceID,
+                deviceName: channel.deviceName.isEmpty ? "DeskMate 设备 #\(channel.linkID)" : channel.deviceName,
+                state: channel.bridgeState,
+                badge: summary.badge,
+                linked: summary.linked,
+                streaming: summary.streaming,
+                streamSummary: streamText,
+                position: channel.position,
+                liveFps: channel.liveFps,
+                liveBitrateMbps: channel.liveBitrateMbps,
+                inputEventCount: Int(channel.inputEvents),
+                displayID: channel.displaySession?.info.displayID,
+                error: channel.captureError ?? (channel.bridgeError.isEmpty ? nil : channel.bridgeError)
+            )
+        }
+
+        let totalFps = activeSessions.reduce(0) { $0 + $1.liveFps } + (dryRunChannel?.liveFps ?? 0)
+        let totalBitrate = activeSessions.reduce(0.0) { $0 + $1.liveBitrateMbps } + (dryRunChannel?.liveBitrateMbps ?? 0.0)
+        let totalInputs = activeSessions.reduce(0) { $0 + $1.inputEventCount }
+
+        var view = HostWindowState()
+        view.screenPermission = cachedScreenPermission
+        view.inputPermission = cachedInputPermission
+        view.videoEnabled = videoEnabled
+        view.inputEnabled = allowInput && view.inputPermission
+        view.audioTargetDeviceIDs = audioTargetDeviceIDs
+        view.audioMuteHost = audioMuteHost
+        view.audioActive = audioPipeline?.isRunning ?? false
+        view.audioError = audioError
+        view.touchInputMode = touchInputMode
+        view.touchCapability = touchCapability
+        view.autoVirtualDisplay = autoVirtualDisplay
+        view.position = targetChannel?.position ?? displayPosition
+        if let targetChannel, targetChannel.linkID > 0, let bridge {
+            let rawHz = dm_bridge_negotiated_refresh_hz_for_link(bridge, targetChannel.linkID)
+            view.negotiatedRefreshLabel = Self.formatRefreshHz(Self.decodeRefreshHz(rawHz))
+        } else {
+            view.negotiatedRefreshLabel = ""
+        }
+        view.liveFps = totalFps
+        view.liveBitrateMbps = totalBitrate
+        view.inputEventCount = totalInputs
+        view.serviceRunning = serviceRunning
+        view.autoStartService = autoStartService
+        view.launchAtLogin = startupStatus.launchAtLoginEnabled
+        view.loginItemNeedsApproval = startupStatus.needsApproval
+        view.loginItemSummary = startupStatus.statusDescription
+        view.loginItemError = startupStatus.errorMessage
+        view.update = updateManager.snapshot()
+        view.pairedDevices = pairedStore.devices
+        view.activeSessions = activeSessions
+        view.topologyDisplays = DisplayInventory.snapshotTopologyDisplays(sessions: activeSessions)
+        view.selectedLinkID = selectedLinkID ?? activeSessions.first?.linkID
+        view.connectedDeviceIDs = Set(activeSessions.map(\.deviceID).filter { !$0.isEmpty })
+        view.connectedDeviceID = targetChannel?.deviceID.isEmpty == false ? targetChannel?.deviceID : nil
+        let manualIDs = Set(snapshot?.manuallyDisconnectedIds ?? [])
+        let passiveIDs = Set(snapshot?.passivelyDisconnectedIds ?? [])
+        view.manuallyDisconnectedDeviceIDs = manualIDs
+        view.manuallyDisconnectedDeviceNames = snapshot?.manuallyDisconnectedNames ?? []
+        view.passivelyDisconnectedDeviceIDs = passiveIDs
+        view.passivelyDisconnectedDeviceNames = snapshot?.passivelyDisconnectedNames ?? []
+        view.lastPassiveDisconnectError = (snapshot?.lastPassiveDisconnectError?.isEmpty == false) ? snapshot?.lastPassiveDisconnectError : nil
+        view.onlineDeviceIDs = onlineDeviceIDs.union(manualIDs).union(passiveIDs)
+        view.connectedDeviceName = targetChannel?.deviceName.isEmpty == false ? targetChannel?.deviceName : nil
+        view.blockedDeviceNames = snapshot?.blockedDevices ?? []
+        view.blockedDeviceName = view.blockedDeviceNames.first ?? (snapshot?.deviceBlocked == true ? (snapshot?.blockedDeviceName.isEmpty == false ? snapshot?.blockedDeviceName : "未允许的 USB 设备") : nil)
+
+        let activeStreamTexts = activeSessions.map(\.streamSummary).filter { !$0.isEmpty }
+        if activeStreamTexts.count == 1 {
+            view.streamSummary = activeStreamTexts[0]
+        } else if activeStreamTexts.count > 1 {
+            view.streamSummary = "\(activeStreamTexts.count) 路并发 · \(activeStreamTexts[0])"
+        } else if let targetChannel, targetChannel.negotiated != "none" {
+            view.streamSummary = targetChannel.negotiated.uppercased()
+        }
+
+        let anyInputWanted = sortedChannels.contains(where: \.inputWanted)
+        if !view.inputPermission {
+            view.input = "需授权辅助功能"
+        } else {
+            view.input = view.inputEnabled ? (anyInputWanted ? "\(touchInputMode.shortLabel) · 已启用" : "\(touchInputMode.shortLabel) · 待会话") : "未开启"
+        }
+
+        view.choices = displayChoices()
+        view.fixedSource = options.createDisplay || options.displayID != nil
+        view.selected = view.choices.contains(where: { $0.id == selectedSource }) ? selectedSource : nil
+
+        let displayReference = targetChannel?.displaySession ?? manualPreviewSession
+        if let info = displayReference?.info {
+            if info.createdByUs {
+                if activeSessions.count > 1 {
+                    let createdCount = sortedChannels.filter { $0.displaySession != nil }.count
+                    view.source = "\(createdCount) 块独立虚拟显示器"
+                } else {
+                    view.source = "虚拟显示器 · \(info.pixelWidth)×\(info.pixelHeight)（\(view.position.shortLabel)）"
+                }
+            } else {
+                view.source = view.choices.first(where: { $0.id == info.displayID })?.title ?? "扩展显示器（\(info.displayID)）"
+                view.needsRestart = !view.fixedSource && !autoVirtualDisplay && selectedSource != nil && selectedSource != info.displayID
+            }
+        } else if autoVirtualDisplay {
+            view.source = "连接时按设备分辨率自动创建（默认\(displayPosition.shortLabel)）"
+        }
+
+        let anyStreaming = activeSessions.contains(where: \.streaming) || (dryRunChannel?.capture != nil)
+        let streamingCount = activeSessions.filter(\.streaming).count
+        let anyError = fatalError ?? sortedChannels.compactMap(\.captureError).first
+        let bridgeErr = snapshot?.error ?? ""
+        let manualReady = autoVirtualDisplay || displayReference != nil || !view.choices.isEmpty
+
+        if !serviceRunning {
+            view.title = "串流服务已停止"
+            view.guidance = "当前未开启自动服务或已手动暂停；点击「启动服务」即可恢复监听 USB 设备连接。"
+            view.badge = "已停止"
+            view.canRetry = true
+        } else if !view.screenPermission {
+            (view.title, view.guidance, view.badge) = ("需要屏幕录制权限", "在系统设置中允许 DeskMate 录制屏幕，再返回重试。", "待授权")
+            view.canRetry = true
+        } else if !manualReady {
+            view.title = "需要扩展显示器"
+            view.guidance = view.choices.isEmpty ? "先在 Mac 上准备一块扩展显示器，或开启「自动创建虚拟显示器」。" : "请在设置中选择要发送的扩展显示器。"
+            view.badge = "未就绪"
+            view.canRetry = true
+        } else if anyError != nil {
+            (view.title, view.guidance, view.badge) = ("暂时无法发送画面", anyError ?? "重试或打开诊断查看原因。", "出错")
+            view.canRetry = true
+        } else if options.dryRun {
+            (view.title, view.guidance, view.badge) = ("本机采集测试", "仅在本机采集，不建立 USB 会话。", "测试模式")
+        } else if activeSessions.isEmpty && !view.blockedDeviceNames.isEmpty {
+            let blockedLabel = view.blockedDeviceName ?? "此设备"
+            view.title = "已拦截未允许的设备"
+            view.guidance = "检测到 \(blockedLabel) 接入，但该设备在「已配对设备」列表中已禁止连接。"
+            view.badge = "已拦截"
+        } else if activeSessions.isEmpty && !view.manuallyDisconnectedDeviceNames.isEmpty {
+            let names = view.manuallyDisconnectedDeviceNames.joined(separator: "、")
+            view.title = "已手动断开连接"
+            view.guidance = "已断开 \(names)，点击「重新连接」即可恢复投屏，无需拔插数据线。"
+            view.badge = "已手动断开"
+            view.canRetry = true
+        } else if activeSessions.isEmpty && !view.passivelyDisconnectedDeviceNames.isEmpty {
+            let names = view.passivelyDisconnectedDeviceNames.joined(separator: "、")
+            view.title = "连接已断开"
+            view.guidance = "与 \(names) 的连接已意外中断，点击「重新连接」重新建立连接。"
+            view.badge = "连接已断开"
+            view.canRetry = true
+        } else if activeSessions.isEmpty && !bridgeErr.isEmpty {
+            view.title = "连接已断开"
+            view.guidance = "USB 通信异常（\(bridgeErr)），点击「重新连接」重试。"
+            view.badge = "连接已断开"
+            view.canRetry = true
+        } else if activeSessions.count >= 2 {
+            view.linked = true
+            let names = activeSessions.map(\.deviceName).joined(separator: "、")
+            if streamingCount == activeSessions.count {
+                view.title = "正在向 \(activeSessions.count) 台设备输出副屏"
+                view.guidance = "当前同时连接：\(names)，每台设备拥有独立虚拟显示器与触控通道。"
+                view.badge = "\(streamingCount) 台副屏运行中"
+                view.video = "并发发送 (\(streamingCount) 路)"
+            } else if streamingCount > 0 {
+                view.title = "\(streamingCount)/\(activeSessions.count) 台副屏推流中"
+                view.guidance = "当前连接：\(names)，其余设备正在等待画面或确认授权。"
+                view.badge = "\(activeSessions.count) 台已连接"
+                view.video = "并发发送 (\(streamingCount)/\(activeSessions.count))"
+            } else {
+                view.title = "已接入 \(activeSessions.count) 台设备"
+                view.guidance = "当前连接：\(names)，请在设备上打开 DeskMate 并允许 USB 配件连接。"
+                view.badge = "\(activeSessions.count) 台已连接"
+            }
+        } else if !activeSessions.isEmpty, let firstChannel = sortedChannels.first {
+            let summary = channelStatusSummary(for: firstChannel)
+            view.title = summary.title
+            view.guidance = summary.guidance
+            view.badge = summary.badge
+            view.linked = summary.linked
+            if summary.streaming {
+                view.video = "正在发送"
+            }
+        }
+
+        if !videoEnabled { view.video = "已关闭" }
+        if anyStreaming && view.video == "等待连接" { view.video = "正在发送" }
+
+        var channelDiagnostics = ""
+        for channel in sortedChannels {
+            let boundsText = channel.displaySession.map { NSStringFromRect($0.bounds()) } ?? "none"
+            let displayIDText = channel.displaySession.map { String($0.info.displayID) } ?? "none"
+            let modeSummary = channel.displaySession?.info.summary ?? "none"
+            let capStats = channel.capture?.statsSnapshot()
+            let capDetail = capStats.map {
+                String(
+                    format: "capTarget=%.2fHz recv=%d enc=%d kf=%d encDrop=%d skip=%d winFps=%.1f gapMs=%.1f/%.1f/%.1f targetMbps=%.1f",
+                    $0.targetFrameRate, $0.receivedFrames, $0.encodedFrames, $0.keyframeCount,
+                    $0.encoderDroppedFrames, $0.skippedStatusFrames, $0.windowFps,
+                    $0.windowMinGapMs, $0.windowAvgGapMs, $0.windowMaxGapMs, $0.targetBitrateMbps
+                )
+            } ?? "capture=inactive"
+            let linkSnap = channel.lastBridgeLinkSnapshot
+            let usbDetail = linkSnap.map {
+                "usbSent=\($0.framesSent)/\($0.framesSubmitted) rej=\($0.framesRejected)(idr=\($0.idrWaitRejects ?? 0) inv=\($0.invalidRejects ?? 0) oth=\($0.otherRejects ?? 0)) backlog=\($0.framesDroppedBacklog) timeout=\($0.writeTimeouts ?? 0) pending=\($0.pendingVideoBytes ?? 0)B"
+            } ?? "usb=none"
+            channelDiagnostics += "\n- link=\(channel.linkID) device=\(channel.deviceName) (\(channel.deviceID)) state=\(channel.bridgeState) pos=\(channel.position.shortLabel) display=\(displayIDText) mode=[\(modeSummary)] bounds=\(boundsText) stream=\(channel.negotiated) fps=\(channel.liveFps) bitrate=\(String(format: "%.1f", channel.liveBitrateMbps))Mbps inputs=\(channel.inputEvents)\n  \(capDetail)\n  \(usbDetail)"
+            if let capErr = channel.captureError {
+                channelDiagnostics += " captureError=\(capErr)"
+            }
+        }
+        view.diagnostic = "服务：\(serviceRunning ? "运行中" : "已停止")（登录启动=\(view.launchAtLogin)，自动启动=\(autoStartService)，帧率=由客户端控制）\n在线连接数：\(activeSessions.count)（已记录 \(view.pairedDevices.count) 台）\n显示来源：\(view.source)\(channelDiagnostics)\n触控：mode=\(touchInputMode.rawValue) backend=\(touchCapability.activeBackendLabel) allow=\(allowInput) ax=\(cachedAXPermission) postEvent=\(cachedPostEventPermission) totalEvents=\(totalInputs)\n\(fatalError ?? "")\n\(lastRawSnapshot)"
+
+        if windowModel.state != view {
+            windowModel.state = view
+        }
+    }
+
+    func createBridge() {
+        var config = DMBridgeConfig()
+        config.device_selector = nil
+        config.width = Int32(options.width)
+        config.height = Int32(options.height)
+        if options.frameRateExplicit {
+            config.refresh_hz = Int32(options.frameRate.rounded())
+        } else {
+            config.refresh_hz = 144
+        }
+        config.prefer_hevc = options.codec == "hevc" ? 1 : 0
+        config.auto_match_device_resolution = (autoVirtualDisplay && !options.sizeExplicit) ? 1 : 0
+
+        let bridge = dm_bridge_create(&config)
+        guard let bridge else {
+            fail("failed to create USB bridge")
+            return
+        }
+        self.bridge = bridge
+        dm_bridge_set_log(bridge, { message, _ in
+            guard let message else { return }
+            NSLog("DeskMate bridge: %@", String(cString: message))
+        }, nil)
+        dm_bridge_set_link_intent_callback(bridge, { linkID, capture, input, context in
+            guard let context else { return }
+            let controller = Unmanaged<AppController>.fromOpaque(context).takeUnretainedValue()
+            controller.applyIntent(linkID: linkID, capture: capture, input: input)
+        }, Unmanaged.passUnretained(self).toOpaque())
+        dm_bridge_set_link_input_callback(bridge, { linkID, context in
+            guard let context else { return }
+            let controller = Unmanaged<AppController>.fromOpaque(context).takeUnretainedValue()
+            controller.scheduleInputDrain(linkID: linkID)
+        }, Unmanaged.passUnretained(self).toOpaque())
+
+        syncBlockedDevicesToBridge()
+
+        if dm_bridge_start(bridge) != 0 {
+            fail("failed to start USB bridge")
+            dm_bridge_destroy(bridge)
+            self.bridge = nil
+        }
+    }
+
+    func applyIntent(linkID: UInt64, capture: Int32, input: Int32) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.refreshSnapshotFromBridge()
+            let linkSnap = self.latestSnapshot?.links.first(where: { $0.linkId == linkID })
+            let channel = self.getOrCreateChannel(linkID: linkID, hint: linkSnap)
+            if capture >= 0 {
+                channel.captureWanted = capture != 0
+                if channel.captureWanted {
+                    channel.destroyDisplayTask?.cancel()
+                    channel.destroyDisplayTask = nil
+                    channel.captureRecoveryTask?.cancel()
+                    channel.captureRecoveryTask = nil
+                    channel.captureRetryCount = 0
+                    channel.captureError = nil
+                    self.fatalError = nil
+                    Task { await self.startCaptureIfNeeded(for: channel) }
+                } else {
+                    self.stopCapture(for: channel, destroyAutoDisplay: true)
+                }
+            }
+            if input >= 0 {
+                channel.inputWanted = input != 0
+                if !channel.inputWanted {
+                    channel.inputEngine.reset(displayBounds: channel.displaySession?.bounds())
+                }
+            }
+            self.syncWindow()
+            self.updateStatusIcon()
+        }
+    }
+
+    func startTimer() {
+        timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+            self?.tick()
+        }
+        let keyframeTimer = Timer(timeInterval: 1.0 / 30.0, repeats: true) { [weak self] _ in
+            self?.pollKeyframeRequest()
+        }
+        RunLoop.main.add(keyframeTimer, forMode: .common)
+        self.keyframeTimer = keyframeTimer
+    }
+
+    func pollKeyframeRequest() {
+        let now = ProcessInfo.processInfo.systemUptime
+        for channel in channels.values {
+            if channel.inputWanted && allowInput && cachedInputPermission,
+               let displaySession = channel.displaySession {
+                channel.inputEngine.tick(displayBounds: displaySession.bounds())
+            }
+            guard let bridge,
+                  let capture = channel.capture,
+                  dm_bridge_needs_keyframe_for_link(bridge, channel.linkID) != 0 else {
+                channel.nextKeyframeRetry = 0
+                continue
+            }
+            guard now >= channel.nextKeyframeRetry else { continue }
+            channel.nextKeyframeRetry = now + 0.1
+            capture.requestKeyframe()
+        }
+    }
+
+    func tick() {
+        refreshPermissions()
+        if bridge != nil {
+            refreshSnapshotFromBridge()
+            for channel in allActiveChannelsSorted() where channel.linkID > 0 {
+                if let bridge {
+                    drainInput(bridge, for: channel)
+                }
+            }
+        }
+        for channel in allActiveChannelsSorted() {
+            if channel.captureWanted && videoEnabled && channel.capture == nil &&
+               !channel.captureStarting && channel.captureRecoveryTask == nil &&
+               channel.captureError == nil && fatalError == nil && cachedScreenPermission &&
+               (autoVirtualDisplay || channel.displaySession != nil || !displayChoices().isEmpty) {
+                Task { await self.startCaptureIfNeeded(for: channel) }
+            } else if channel.capture != nil && !channel.captureStarting &&
+                      channel.captureWanted && videoEnabled && channel.linkID > 0,
+                      let bridge {
+                let negotiatedRawHz = dm_bridge_negotiated_refresh_hz_for_link(bridge, channel.linkID)
+                let desiredRate = Self.effectiveFrameRate(
+                    negotiatedRawHz: negotiatedRawHz,
+                    explicitFrameRate: options.frameRateExplicit ? options.frameRate : nil,
+                    fallbackHz: targetFrameRate(for: channel)
+                )
+                if desiredRate > 0 && channel.activeCaptureFrameRate > 0 &&
+                   abs(desiredRate - channel.activeCaptureFrameRate) > 0.02 {
+                    Task { @MainActor in
+                        await self.restartCapture(for: channel)
+                    }
+                }
+            }
+            updateLiveMetrics(for: channel)
+        }
+        syncAudioCapture()
+        syncWindow()
+        updateStatusIcon()
+        reportProgress()
+    }
+
+    func updateLiveMetrics(for channel: DeviceChannel) {
+        let now = ProcessInfo.processInfo.systemUptime
+        let dt = now - channel.lastMetricTime
+        guard dt >= 0.45 else { return }
+        let encoded = channel.capture?.encodedFrameCount ?? 0
+        if channel.capture != nil && encoded >= channel.lastMetricFrames {
+            channel.liveFps = Int((Double(encoded - channel.lastMetricFrames) / dt).rounded())
+        } else {
+            channel.liveFps = 0
+        }
+        if channel.txBytes >= channel.lastMetricTxBytes {
+            channel.liveBitrateMbps = Double(channel.txBytes - channel.lastMetricTxBytes) * 8.0 / (dt * 1_000_000.0)
+        } else {
+            channel.liveBitrateMbps = 0.0
+        }
+        channel.lastMetricTime = now
+        channel.lastMetricFrames = encoded
+        channel.lastMetricTxBytes = channel.txBytes
+    }
+
+    func reportProgress() {
+        let now = Date()
+        guard now.timeIntervalSince(lastReportTick) >= 2 else { return }
+        lastReportTick = now
+        for channel in allActiveChannelsSorted() {
+            guard let capture = channel.capture else { continue }
+            let encoded = capture.encodedFrameCount
+            guard encoded != channel.lastReportedEncoded else {
+                NSLog("DeskMate: [link %llu] capture stalled at %d encoded frames (received %d)",
+                      channel.linkID, encoded, capture.receivedFrameCount)
+                continue
+            }
+            channel.lastReportedEncoded = encoded
+            let stats = capture.statsSnapshot()
+            NSLog(
+                "DeskMate: [link %llu] target=%.2fHz captured=%d encoded=%d kf=%d encDrop=%d skip=%d fps=%d (win=%.1f) gapMs=%.1f/%.1f/%.1f bitrate=%.1fMbps",
+                channel.linkID,
+                stats.targetFrameRate,
+                stats.receivedFrames,
+                stats.encodedFrames,
+                stats.keyframeCount,
+                stats.encoderDroppedFrames,
+                stats.skippedStatusFrames,
+                channel.liveFps,
+                stats.windowFps,
+                stats.windowMinGapMs,
+                stats.windowAvgGapMs,
+                stats.windowMaxGapMs,
+                channel.liveBitrateMbps
+            )
+        }
+    }
+
+    func scheduleInputDrain(linkID: UInt64) {
+        inputDrainLock.lock()
+        pendingInputDrainLinks.insert(linkID)
+        if inputDrainScheduled {
+            inputDrainLock.unlock()
+            return
+        }
+        inputDrainScheduled = true
+        inputDrainLock.unlock()
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.inputDrainLock.lock()
+            let linkIDs = self.pendingInputDrainLinks
+            self.pendingInputDrainLinks.removeAll()
+            self.inputDrainScheduled = false
+            self.inputDrainLock.unlock()
+            guard let bridge = self.bridge else { return }
+            for id in linkIDs {
+                if let channel = self.channels[id] {
+                    self.drainInput(bridge, for: channel)
+                }
+            }
+        }
+    }
+
+    func drainInput(_ bridge: OpaquePointer, for channel: DeviceChannel) {
+        let canInject = channel.inputWanted && allowInput && cachedInputPermission
+        var buffer = [DMInputEvent](repeating: DMInputEvent(), count: 32)
+        while true {
+            let count = buffer.withUnsafeMutableBufferPointer { pointer -> Int32 in
+                guard let base = pointer.baseAddress else { return 0 }
+                return dm_bridge_take_input_for_link(bridge, channel.linkID, base, Int32(pointer.count))
+            }
+            if count <= 0 { break }
+            if canInject, let displaySession = channel.displaySession {
+                let bounds = displaySession.bounds()
+                if !channel.loggedFirstInputBatch {
+                    channel.loggedFirstInputBatch = true
+                    NSLog("DeskMate: [link %llu] injecting touch batch count=%d mode=%@ bounds=(%.0f,%.0f %.0fx%.0f)",
+                          channel.linkID, count, touchInputMode.rawValue,
+                          bounds.origin.x, bounds.origin.y, bounds.width, bounds.height)
+                }
+                for index in 0..<Int(count) {
+                    _ = channel.inputEngine.process(DMInputEventValue(buffer[index]), displayBounds: bounds)
+                }
+            } else {
+                let now = ProcessInfo.processInfo.systemUptime
+                if (now - channel.lastBlockedInputLogTime) >= 2.0 {
+                    channel.lastBlockedInputLogTime = now
+                    NSLog("DeskMate: [link %llu] dropped %d touch events (inputWanted=%d allowInput=%d ax=%d postEvent=%d hasDisplay=%d)",
+                          channel.linkID, count, channel.inputWanted ? 1 : 0, allowInput ? 1 : 0,
+                          cachedAXPermission ? 1 : 0, cachedPostEventPermission ? 1 : 0,
+                          channel.displaySession != nil ? 1 : 0)
+                }
+            }
+            if count < Int32(buffer.count) { break }
+        }
+    }
+}

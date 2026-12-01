@@ -1,0 +1,608 @@
+#include "deskmate/windows/host_controller.hpp"
+
+#include <algorithm>
+#include <cctype>
+
+namespace deskmate::windows {
+
+void HostController::set_service_running(bool enabled) {
+  if (enabled) {
+    start_service_internal();
+  } else {
+    stop_service_internal();
+  }
+}
+
+void HostController::set_video_enabled(bool enabled) {
+  {
+    std::lock_guard lock(mutex_);
+    video_enabled_ = enabled;
+    for (auto& [id, ch] : channels_) {
+      (void)id;
+      ch->capture_dirty.store(true, std::memory_order_release);
+      {
+        std::lock_guard wlock(ch->wake_mutex);
+        ch->wakeup = true;
+      }
+      wake_channel(ch);
+    }
+  }
+}
+
+void HostController::set_input_enabled(bool enabled) {
+  std::lock_guard lock(mutex_);
+  allow_input_ = enabled;
+  store_.prefs().allow_input = enabled;
+  store_.save();
+  if (!enabled) {
+    for (auto& [id, ch] : channels_) {
+      (void)id;
+      if (ch->injector != nullptr) {
+        std::lock_guard ilock(ch->injector_mutex);
+        ch->injector->reset();
+      }
+    }
+  }
+}
+
+void HostController::set_audio_device_enabled(const std::string& device_id,
+                                              bool enabled) {
+  if (device_id.empty()) {
+    return;
+  }
+  {
+    std::lock_guard lock(mutex_);
+    if (enabled) {
+      audio_target_device_ids_.insert(device_id);
+    } else {
+      audio_target_device_ids_.erase(device_id);
+    }
+    store_.prefs().audio_target_device_ids = audio_target_device_ids_;
+    store_.save();
+  }
+  sync_audio_capture();
+}
+
+void HostController::set_audio_mute_host(bool muted) {
+  {
+    std::lock_guard lock(mutex_);
+    audio_mute_host_ = muted;
+    store_.prefs().audio_mute_host = muted;
+    store_.save();
+  }
+  sync_audio_capture();
+}
+
+void HostController::set_touch_input_mode(TouchInputMode mode) {
+  std::lock_guard lock(mutex_);
+  touch_mode_ = mode;
+  touch_mode_atomic_.store(mode, std::memory_order_release);
+  store_.prefs().touch_input_mode = mode;
+  store_.save();
+  for (auto& [id, ch] : channels_) {
+    (void)id;
+    if (ch->injector != nullptr) {
+      std::lock_guard ilock(ch->injector_mutex);
+      ch->injector->set_mode(mode);
+    }
+  }
+}
+
+void HostController::set_auto_virtual_display(bool enabled) {
+  {
+    std::lock_guard lock(mutex_);
+    auto_virtual_display_ = enabled;
+    store_.prefs().auto_virtual_display = enabled;
+    store_.save();
+    for (auto& [id, ch] : channels_) {
+      (void)id;
+      ch->session->set_accept_device_resolution(enabled &&
+                                                !options_.size_explicit);
+    }
+  }
+  restart_all_captures();
+}
+
+void HostController::choose_monitor(std::uintptr_t handle) {
+  {
+    std::lock_guard lock(mutex_);
+    selected_monitor_ = handle;
+    for (const auto& m : monitors_) {
+      if (m.handle == handle) {
+        store_.prefs().preferred_monitor_name = m.name;
+        store_.save();
+        break;
+      }
+    }
+  }
+  restart_all_captures();
+}
+
+void HostController::set_default_position(DisplayPosition pos) {
+  {
+    std::lock_guard lock(mutex_);
+    default_position_ = pos;
+    store_.prefs().default_position = pos;
+    store_.save();
+    if (selected_link_id_ != 0) {
+      auto it = channels_.find(selected_link_id_);
+      if (it != channels_.end()) {
+        it->second->position = pos;
+        if (!it->second->device_id.empty()) {
+          store_.set_preferred_position(it->second->device_id, pos);
+        }
+      }
+    }
+  }
+  rearrange_monitors();
+}
+
+void HostController::select_link(std::uint64_t link_id) {
+  std::lock_guard lock(mutex_);
+  if (channels_.count(link_id) != 0) {
+    selected_link_id_ = link_id;
+  }
+}
+
+void HostController::set_link_position(std::uint64_t link_id,
+                                       DisplayPosition pos) {
+  {
+    std::lock_guard lock(mutex_);
+    auto it = channels_.find(link_id);
+    if (it != channels_.end()) {
+      it->second->position = pos;
+      selected_link_id_ = link_id;
+      if (!it->second->device_id.empty()) {
+        store_.set_preferred_position(it->second->device_id, pos);
+      }
+    } else {
+      default_position_ = pos;
+      store_.prefs().default_position = pos;
+      store_.save();
+    }
+  }
+  rearrange_monitors();
+}
+
+void HostController::apply_display_layout(
+    const std::vector<MonitorPlacement>& placements) {
+  if (placements.empty()) {
+    return;
+  }
+  if (!apply_monitor_layout(placements)) {
+    append_log("[topology] 应用多屏拓扑布局失败");
+    return;
+  }
+
+  std::lock_guard lock(mutex_);
+  refresh_monitors_locked();
+
+  const MonitorInfo* primary = nullptr;
+  for (const auto& m : monitors_) {
+    if (m.primary) {
+      primary = &m;
+      break;
+    }
+  }
+  if (primary == nullptr && !monitors_.empty()) {
+    primary = &monitors_.front();
+  }
+
+  if (primary != nullptr) {
+    TopologyDisplayItem p_item;
+    p_item.x = static_cast<double>(primary->left);
+    p_item.y = static_cast<double>(primary->top);
+    p_item.width = static_cast<double>(primary->width);
+    p_item.height = static_cast<double>(primary->height);
+
+    for (auto& [id, ch] : channels_) {
+      (void)id;
+      const MonitorInfo* matched = nullptr;
+      if (!ch->monitor_device_name.empty()) {
+        for (const auto& m : monitors_) {
+          if (m.name == ch->monitor_device_name) {
+            matched = &m;
+            break;
+          }
+        }
+      }
+      if (matched == nullptr && ch->monitor_handle != 0) {
+        for (const auto& m : monitors_) {
+          if (m.handle == ch->monitor_handle) {
+            matched = &m;
+            break;
+          }
+        }
+      }
+      if (matched != nullptr) {
+        ch->monitor_handle = matched->handle;
+        ch->monitor_device_name = matched->name;
+        if (ch->injector != nullptr) {
+          std::lock_guard ilock(ch->injector_mutex);
+          ch->injector->set_target(InjectorTarget{
+              matched->left, matched->top, matched->width, matched->height});
+        }
+        TopologyDisplayItem t_item;
+        t_item.x = static_cast<double>(matched->left);
+        t_item.y = static_cast<double>(matched->top);
+        t_item.width = static_cast<double>(matched->width);
+        t_item.height = static_cast<double>(matched->height);
+        const int code = infer_cardinal_position_code(p_item, t_item);
+        const auto pos = static_cast<DisplayPosition>(std::clamp(code, 0, 3));
+        ch->position = pos;
+        if (!ch->device_id.empty()) {
+          store_.set_preferred_position(ch->device_id, pos);
+        }
+      }
+    }
+  }
+  append_log("[topology] 已更新系统多屏拓扑排列 (" +
+             std::to_string(placements.size()) + " 块屏幕)");
+}
+
+void HostController::refresh_displays() {
+  invalidate_vdd_status();
+  auto monitors = enumerate_monitors();
+  std::lock_guard lock(mutex_);
+  monitors_ = std::move(monitors);
+}
+
+void HostController::disconnect_link(std::uint64_t link_id) {
+  std::lock_guard lock(mutex_);
+  auto it = channels_.find(link_id);
+  if (it != channels_.end()) {
+    const auto& ch = it->second;
+    if (!ch->device_id.empty()) {
+      manually_disconnected_ids_.insert(ch->device_id);
+      manually_disconnected_names_[ch->device_id] =
+          ch->device_name.empty() ? store_.display_name_for(ch->device_id)
+                                  : ch->device_name;
+      passively_disconnected_reasons_.erase(ch->device_id);
+    }
+    ch->disconnect_requested.store(true, std::memory_order_release);
+    wake_channel(ch);
+  }
+}
+
+void HostController::reconnect_device(const std::string& device_id) {
+  bool running_now = false;
+  std::vector<std::shared_ptr<LinkChannel>> to_wake;
+  {
+    std::lock_guard lock(mutex_);
+    running_now = service_running_;
+    if (device_id.empty()) {
+      manually_disconnected_ids_.clear();
+      manually_disconnected_names_.clear();
+      passively_disconnected_reasons_.clear();
+      discovery_error_.clear();
+    } else {
+      manually_disconnected_ids_.erase(device_id);
+      manually_disconnected_names_.erase(device_id);
+      passively_disconnected_reasons_.erase(device_id);
+    }
+    for (auto& ch : standby_channels_) {
+      if (device_id.empty() || ch->device_id == device_id) {
+        to_wake.push_back(ch);
+      }
+    }
+    driver_missing_ = false;
+    driver_hint_.clear();
+  }
+  if (!running_now) {
+    start_service_internal();
+    return;
+  }
+  for (auto& ch : to_wake) {
+    ch->reconnect_requested.store(true, std::memory_order_release);
+    wake_channel(ch);
+  }
+  if (discovery_ != nullptr) {
+    discovery_->clear_cooldowns();
+  }
+  append_log(device_id.empty()
+                 ? "[service] 手动触发重新连接所有设备"
+                 : ("[service] 手动触发重新连接设备: " + device_id));
+  notify_device_change();
+}
+
+void HostController::set_launch_at_login(bool enabled) {
+  std::lock_guard lock(mutex_);
+  startup_status_ = startup_manager_.set_launch_at_login(enabled);
+}
+
+void HostController::open_startup_settings() {
+  startup_manager_.open_startup_settings();
+}
+
+void HostController::set_auto_start_service(bool enabled) {
+  std::lock_guard lock(mutex_);
+  auto_start_service_ = enabled;
+  store_.prefs().auto_start_service = enabled;
+  store_.save();
+}
+
+void HostController::check_for_updates(bool manual) {
+  updater_.check_for_updates(manual);
+}
+
+void HostController::install_available_update() {
+  updater_.download_and_install([this]() {
+    append_log("[update] 正在停止后台服务并释放虚拟显示器以完成更新替换...");
+    stop_service_internal();
+  });
+}
+
+void HostController::set_auto_check_updates(bool enabled) {
+  std::string mirror;
+  {
+    std::lock_guard lock(mutex_);
+    store_.prefs().auto_check_updates = enabled;
+    store_.save();
+    mirror = store_.prefs().update_mirror_prefix;
+  }
+  updater_.set_preferences(enabled, mirror);
+}
+
+void HostController::set_update_mirror_prefix(const std::string& prefix) {
+  bool auto_check = true;
+  std::string trimmed = prefix;
+  while (!trimmed.empty() &&
+         std::isspace(static_cast<unsigned char>(trimmed.front())) != 0) {
+    trimmed.erase(trimmed.begin());
+  }
+  while (!trimmed.empty() &&
+         std::isspace(static_cast<unsigned char>(trimmed.back())) != 0) {
+    trimmed.pop_back();
+  }
+  {
+    std::lock_guard lock(mutex_);
+    store_.prefs().update_mirror_prefix = trimmed;
+    store_.save();
+    auto_check = store_.prefs().auto_check_updates;
+  }
+  updater_.set_preferences(auto_check, trimmed);
+}
+
+void HostController::cleanup_legacy_update_files() {
+  const auto summary = updater_.cleanup_legacy_artifacts();
+  if (!summary.message.empty()) {
+    append_log("[update] " + summary.message);
+  }
+}
+
+void HostController::refresh_devices() {
+  if (discovery_ == nullptr) {
+    LibusbAoaDiscovery temp;
+    if (!temp.initialized()) {
+      return;
+    }
+    const auto scanned = temp.scan_all_devices();
+    std::lock_guard lock(mutex_);
+    online_device_ids_.clear();
+    for (const auto& d : scanned) {
+      const std::string id = deskmate::platform::aoa_device_id(d.identity);
+      const std::string name = deskmate::platform::aoa_display_name(d.identity);
+      if (!id.empty()) {
+        online_device_ids_.insert(id);
+        store_.record_seen_device(id, name, d.identity.manufacturer,
+                                  d.identity.serial, {}, false);
+      }
+    }
+    return;
+  }
+  {
+    std::lock_guard lock(discovery_mutex_);
+    discovery_wakeup_ = true;
+  }
+  discovery_cv_.notify_one();
+}
+
+void HostController::set_device_allowed(const std::string& device_id,
+                                        bool allowed) {
+  std::vector<std::shared_ptr<LinkChannel>> to_disconnect;
+  {
+    std::lock_guard lock(mutex_);
+    store_.set_allowed(device_id, allowed);
+    if (!allowed) {
+      manually_disconnected_ids_.erase(device_id);
+      manually_disconnected_names_.erase(device_id);
+      passively_disconnected_reasons_.erase(device_id);
+      for (auto& [id, ch] : channels_) {
+        (void)id;
+        if (ch->device_id == device_id) {
+          to_disconnect.push_back(ch);
+        }
+      }
+      for (auto& ch : standby_channels_) {
+        if (ch->device_id == device_id) {
+          ch->stop_requested.store(true, std::memory_order_release);
+          to_disconnect.push_back(ch);
+        }
+      }
+    }
+  }
+  for (auto& ch : to_disconnect) {
+    if (!ch->stop_requested.load(std::memory_order_acquire)) {
+      ch->disconnect_requested.store(true, std::memory_order_release);
+    }
+    wake_channel(ch);
+  }
+  {
+    std::lock_guard lock(discovery_mutex_);
+    discovery_wakeup_ = true;
+  }
+  discovery_cv_.notify_one();
+}
+
+void HostController::set_device_preferred_position(
+    const std::string& device_id, std::optional<DisplayPosition> pos) {
+  bool moved = false;
+  {
+    std::lock_guard lock(mutex_);
+    store_.set_preferred_position(device_id, pos);
+    if (pos.has_value()) {
+      for (auto& [id, ch] : channels_) {
+        (void)id;
+        if (ch->device_id == device_id) {
+          ch->position = *pos;
+          moved = true;
+        }
+      }
+    }
+  }
+  if (moved) {
+    rearrange_monitors();
+  }
+}
+
+void HostController::rename_device(const std::string& device_id,
+                                   const std::string& name) {
+  std::lock_guard lock(mutex_);
+  store_.rename(device_id, name);
+  const std::string resolved = store_.display_name_for(device_id);
+  for (auto& [id, ch] : channels_) {
+    (void)id;
+    if (ch->device_id == device_id && !resolved.empty()) {
+      ch->device_name = resolved;
+    }
+  }
+}
+
+void HostController::remove_device(const std::string& device_id) {
+  std::vector<std::shared_ptr<LinkChannel>> to_disconnect;
+  {
+    std::lock_guard lock(mutex_);
+    for (auto& [id, ch] : channels_) {
+      (void)id;
+      if (ch->device_id == device_id) {
+        to_disconnect.push_back(ch);
+      }
+    }
+    for (auto& ch : standby_channels_) {
+      if (ch->device_id == device_id) {
+        ch->stop_requested.store(true, std::memory_order_release);
+        to_disconnect.push_back(ch);
+      }
+    }
+    manually_disconnected_ids_.erase(device_id);
+    manually_disconnected_names_.erase(device_id);
+    passively_disconnected_reasons_.erase(device_id);
+    audio_target_device_ids_.erase(device_id);
+    store_.prefs().audio_target_device_ids.erase(device_id);
+    store_.remove(device_id);
+  }
+  for (auto& ch : to_disconnect) {
+    if (!ch->stop_requested.load(std::memory_order_acquire)) {
+      ch->disconnect_requested.store(true, std::memory_order_release);
+    }
+    wake_channel(ch);
+  }
+  sync_audio_capture();
+}
+
+void HostController::retry() {
+  invalidate_vdd_status();
+  bool running_now = false;
+  std::vector<std::shared_ptr<LinkChannel>> to_wake;
+  {
+    std::lock_guard lock(mutex_);
+    running_now = service_running_;
+    manually_disconnected_ids_.clear();
+    manually_disconnected_names_.clear();
+    passively_disconnected_reasons_.clear();
+    discovery_error_.clear();
+    driver_missing_ = false;
+    driver_hint_.clear();
+    refresh_monitors_locked();
+    for (auto& [id, ch] : channels_) {
+      (void)id;
+      ch->capture_error.clear();
+      ch->retry_after = {};
+      ch->retry_after_ns.store(0, std::memory_order_release);
+    }
+    to_wake = standby_channels_;
+  }
+  if (!running_now) {
+    start_service_internal();
+    return;
+  }
+  for (auto& ch : to_wake) {
+    ch->reconnect_requested.store(true, std::memory_order_release);
+    wake_channel(ch);
+  }
+  if (discovery_ != nullptr) {
+    discovery_->clear_cooldowns();
+  }
+  restart_all_captures();
+  notify_device_change();
+}
+
+void HostController::notify_device_change() {
+  {
+    std::lock_guard lock(discovery_mutex_);
+    discovery_wakeup_ = true;
+  }
+  discovery_cv_.notify_one();
+}
+
+void HostController::handle_host_event(deskmate::protocol::HostEvent event) {
+  if (event == deskmate::protocol::HostEvent::WillSleep) {
+    stop_audio_capture();
+  }
+  std::vector<std::shared_ptr<LinkChannel>> list;
+  {
+    std::lock_guard lock(mutex_);
+    for (auto& [id, ch] : channels_) {
+      (void)id;
+      list.push_back(ch);
+    }
+  }
+  for (auto& ch : list) {
+    (void)ch->session->handle_host_event(event);
+    if (event == deskmate::protocol::HostEvent::WillSleep) {
+      stop_capture_for_channel(ch);
+    }
+    {
+      std::lock_guard wlock(ch->wake_mutex);
+      ch->wakeup = true;
+    }
+    wake_channel(ch);
+  }
+}
+
+void HostController::handle_screen_lock_changed(bool locked) {
+  const bool prev = screen_locked_.exchange(locked, std::memory_order_acq_rel);
+  if (prev == locked) {
+    return;
+  }
+  if (locked) {
+    append_log("[system] Windows 已锁屏，保持 USB 会话与视频保活并暂停触控注入");
+    std::vector<std::shared_ptr<LinkChannel>> list;
+    {
+      std::lock_guard lock(mutex_);
+      for (auto& [id, ch] : channels_) {
+        (void)id;
+        list.push_back(ch);
+      }
+    }
+    for (auto& ch : list) {
+      if (ch->injector != nullptr) {
+        std::lock_guard ilock(ch->injector_mutex);
+        ch->injector->reset();
+      }
+    }
+    return;
+  }
+  append_log("[system] Windows 已解锁，刷新活跃采集并请求关键帧");
+  refresh_active_captures_after_resume("unlock");
+}
+
+void HostController::handle_system_resume() {
+  screen_locked_.store(false, std::memory_order_release);
+  append_log("[system] 系统从休眠恢复，唤醒 USB 扫描并刷新活跃采集");
+  notify_device_change();
+  refresh_active_captures_after_resume("power_resume");
+  sync_audio_capture();
+}
+
+}  // namespace deskmate::windows

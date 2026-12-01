@@ -13,7 +13,8 @@ APP_ZIP := $(BUILD_DIR)/DeskMate-v$(VERSION)-macos-$(ARCH).zip
 
 CORE_SOURCES := $(wildcard $(REPO)/core/src/*.cpp)
 CORE_OBJECTS := $(patsubst $(REPO)/core/src/%.cpp,$(BUILD_DIR)/core/%.o,$(CORE_SOURCES))
-BRIDGE_OBJECT := $(BUILD_DIR)/Bridge.o
+BRIDGE_SOURCES := $(wildcard $(ROOT)/Sources/Bridge*.cpp)
+BRIDGE_OBJECTS := $(patsubst $(ROOT)/Sources/%.cpp,$(BUILD_DIR)/%.o,$(BRIDGE_SOURCES))
 OBJC_OBJECT := $(BUILD_DIR)/DMVirtualDisplay.o
 HID_OBJC_OBJECT := $(BUILD_DIR)/DMVirtualHID.o
 USB_BYTE_IO_TEST := $(BUILD_DIR)/usb-byte-io-test
@@ -70,7 +71,7 @@ $(BUILD_DIR)/core/%.o: $(REPO)/core/src/%.cpp | $(BUILD_DIR)/core
 	@printf 'Building %s\n' "$@"
 	@xcrun --sdk macosx clang++ $(CORE_FLAGS) -c "$<" -o "$@"
 
-$(BRIDGE_OBJECT): $(ROOT)/Sources/Bridge.cpp $(ROOT)/include/DMBridge.h | $(BUILD_DIR)
+$(BUILD_DIR)/%.o: $(ROOT)/Sources/%.cpp $(ROOT)/Sources/BridgeInternal.hpp $(ROOT)/include/DMBridge.h | $(BUILD_DIR)
 	@printf 'Building %s\n' "$@"
 	@xcrun --sdk macosx clang++ $(CORE_FLAGS) -c "$<" -o "$@"
 
@@ -98,7 +99,7 @@ $(HID_OBJC_OBJECT): $(ROOT)/Sources/DMVirtualHID.m $(BRIDGE_HEADER) | $(BUILD_DI
 		-c "$<" \
 		-o "$@"
 
-build: $(CORE_OBJECTS) $(BRIDGE_OBJECT) $(OBJC_OBJECT) $(HID_OBJC_OBJECT) $(ROOT)/Resources/AppIcon.icns | $(BUILD_DIR) $(MODULE_CACHE)
+build: $(CORE_OBJECTS) $(BRIDGE_OBJECTS) $(OBJC_OBJECT) $(HID_OBJC_OBJECT) $(ROOT)/Resources/AppIcon.icns | $(BUILD_DIR) $(MODULE_CACHE)
 	@rm -rf "$(APP)"
 	@mkdir -p "$(APP)/Contents/MacOS" "$(APP)/Contents/Resources"
 	@cp "$(ROOT)/Info.plist" "$(APP)/Contents/Info.plist"
@@ -122,7 +123,7 @@ build: $(CORE_OBJECTS) $(BRIDGE_OBJECT) $(OBJC_OBJECT) $(HID_OBJC_OBJECT) $(ROOT
 		-o "$(BIN)" \
 		$(SWIFT_SOURCES) \
 		$(CORE_OBJECTS) \
-		$(BRIDGE_OBJECT) \
+		$(BRIDGE_OBJECTS) \
 		$(OBJC_OBJECT) \
 		$(HID_OBJC_OBJECT)
 
@@ -137,8 +138,8 @@ dmg: app
 
 zip: dmg
 
-$(USB_BYTE_IO_TEST): $(ROOT)/tests/usb_byte_io_test.cpp $(ROOT)/Sources/Bridge.cpp $(ROOT)/include/DMBridge.h $(CORE_OBJECTS) | $(BUILD_DIR)
-	@xcrun --sdk macosx clang++ $(CORE_FLAGS) "$<" $(CORE_OBJECTS) \
+$(USB_BYTE_IO_TEST): $(ROOT)/tests/usb_byte_io_test.cpp $(BRIDGE_OBJECTS) $(ROOT)/Sources/BridgeInternal.hpp $(ROOT)/include/DMBridge.h $(CORE_OBJECTS) | $(BUILD_DIR)
+	@xcrun --sdk macosx clang++ $(CORE_FLAGS) "$<" $(BRIDGE_OBJECTS) $(CORE_OBJECTS) \
 		-L"$(LIBUSB_PREFIX)/lib" -lusb-1.0 -Wl,-rpath,"$(LIBUSB_PREFIX)/lib" -o "$@"
 
 test: app $(USB_BYTE_IO_TEST)
