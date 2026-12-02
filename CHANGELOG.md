@@ -9,12 +9,20 @@
 
 ## [Unreleased]
 
+---
+
+## [v1.13.0] - 2026-12-02
+
+相对 `v1.12.0` 的主要差异：
+
 ### ✨ 新增功能
 - **macOS Intel（`x86_64`）与 Apple Silicon（`arm64`）双架构支持与 CI 矩阵发布**：
   - `apps/macos-host/Makefile` 支持 `ARCH` 覆盖、按架构隔离中间产物目录（`build/obj-$(ARCH)/`）、`-arch $(ARCH)` 编译参数与自动探测 Homebrew `libusb` 路径（兼容 `/opt/homebrew` 与 `/usr/local`）；`package-dmg.sh` 与 `tests/contract.sh` 增加二进制与内嵌 `libusb` 的 `lipo -archs` 架构一致性校验；
   - `VideoEncoder.swift` 将 `MaximumRealTimeFrameRate` / `PrioritizeEncodingSpeedOverQuality` 改为可选属性并增加硬件→软件 VideoToolbox 编码回退，兼容不支持上述属性或缺失 HEVC 硬编的 Intel Mac；
   - `UpdateManager.swift` 将 Intel 平台 key 对齐为 `macos-x86_64`（与 `DeskMate-v*-macos-x86_64.zip` 命名一致）；
   - GitHub Actions（`.github/workflows/release-macos.yml`）升级为 `macos-15`（`arm64`）与 `macos-15-intel`（`x86_64`）双架构矩阵构建，并同步适配 `scripts/ci-release-macos-assets.sh` 的多架构产物上传、并发建 Release 重试与 `--generate-notes` 兜底。
+
+安装与驱动说明请见 [README.md](./README.md)。
 
 ---
 
