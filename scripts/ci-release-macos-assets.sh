@@ -57,7 +57,7 @@ if not changelog.exists():
 
 text = changelog.read_text(encoding="utf-8")
 pattern = re.compile(
-    rf"^## \[(?:{re.escape(tag)}|{re.escape(version)})\]\b.*?(?=\n## \[|\Z)",
+    rf"^## \[(?:{re.escape(tag)}|{re.escape(version)})\](?:\s|$).*?(?=\n## \[|\Z)",
     re.M | re.S,
 )
 match = pattern.search(text)
