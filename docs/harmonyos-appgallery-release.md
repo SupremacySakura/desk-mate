@@ -11,7 +11,7 @@
 - **上架名称**：`桌伴副屏`（原 `DeskMate` 存在应用市场重名/商标授权问题，已于 2026-12-01 统一更名为中文名 `桌伴副屏`）
 - **正式包名**：`com.supremacy.deskmate`（已从探针包名 `com.deskmate.gate3` 替换，并同步脚本与文档；`probes/gate3` 保持原包名不变）
 - **首发设备**：`tablet` + `phone`（平板与手机）
-- **版本号**：当前工程为 `versionName: "1.11.0"` / `versionCode: 1011000`（首次提审需确保 `versionCode` 高于 AGC 已传历史构建）
+- **版本号**：当前工程为 `versionName: "1.12.0"` / `versionCode: 1012000`（首次提审需确保 `versionCode` 高于 AGC 已传历史构建）
 - **合规与隐私**：已接入华为 AGC 标准化隐私声明托管服务，移除应用内自建首次启动隐私弹窗（防止双层弹窗）；设置页保留「关于与隐私」本地隐私声明页；无网络权限，本次不申请软著（提交 AGC 承诺函）且无需 APP 备案（选「单机 APP」）
 - **商店图标与演示视频**：已生成 `dist/harmonyos/store/app_icon_1024.png`（1024×1024 无透明底 PNG），并已备好 `dist/pad.mp4`（平板）与 `dist/phone.mp4`（手机）使用演示视频
 - **待在 AGC 侧手动补齐**：真实手机与平板商店截图、自测 `.docx`（附 Host 下载链接）、AGC 版权承诺函与提审填写
@@ -83,6 +83,52 @@ AGC 上传的是**已签名 Release `.app`**，不是 `.hap`，也不是未签�
    - 在「Profile 管理」为 `com.supremacy.deskmate` 申请**发布**类型 Profile，勾选上述发布证书，下载 `.p7b`。
 3. **配置签名并绑定 Product（关键坑点）**：
    - 仅在 `apps/harmonyos-client/build-profile.json5` 的 `app.signingConfigs` 中写入证书材料**不够**，还必须在 `app.products[0]`（`"name": "default"`）中显式绑定 `"signingConfig": "default"`；否则 `hvigor` 会报 `WARN: No signingConfig found for product default` 并仍输出 `-unsigned.app`。
+   - `storePassword` / `keyPassword` **不能直接填明文**：hvigor 只接受 DevEco Studio 用签名材料目录 `material/` 派生密钥加密后的密文（报错 `The length of the storePassword or keyPassword field in the signature configuration is less than 32`）。命令行打包请改用下方「命令行正式签名」流程。
+
+#### 命令行正式签名（绕开 hvigor 口令密文限制）
+
+`build-profile.json5` 保持 `"signingConfigs": []`，先产出未签名包，再用官方 `hap-sign-tool` 逐层签名：
+
+```sh
+cd apps/harmonyos-client
+APP_OUT="$(pwd)/build/outputs/default"
+
+export DEVECO_SDK_HOME=/Applications/DevEco-Studio.app/Contents/sdk
+export JAVA_HOME=/Applications/DevEco-Studio.app/Contents/jbr/Contents/Home
+export PATH="$JAVA_HOME/bin:$PATH"
+TOOL=$DEVECO_SDK_HOME/default/openharmony/toolchains/lib/hap-sign-tool.jar
+SIGN=~/deskmate-signing
+
+# 1) 未签名 .app（内含 entry-default.hap）
+/Applications/DevEco-Studio.app/Contents/tools/hvigor/bin/hvigorw \
+  assembleApp --mode project -p product=default -p buildMode=release --no-daemon
+
+# 2) 解出 hap 并签名
+rm -rf /tmp/dm-sign && mkdir -p /tmp/dm-sign && cd /tmp/dm-sign
+unzip -q "$APP_OUT/harmonyos-client-default-unsigned.app"
+java -jar $TOOL sign-app -mode localSign -keyAlias supremacy \
+  -keyPwd '<keyPassword>' -keystorePwd '<storePassword>' \
+  -appCertFile $SIGN/deskmate.cer -profileFile $SIGN/deskmateRelease.p7b -profileSigned 1 \
+  -keystoreFile $SIGN/deskmate.p12 -signAlg SHA256withECDSA -signCode 1 -compatibleVersion 24 \
+  -inFile entry-default.hap -outFile entry-default-signed.hap
+
+# 3) 用签名后的 hap 重新组包（勿用 app_packing_tool，它会剥掉 hap 签名块）
+rm -rf mk && mkdir mk
+cp entry-default-signed.hap mk/entry-default.hap
+cp "$APP_OUT"/{pack.info,pac.json} mk/
+(cd mk && zip -X -q ../unsigned.app entry-default.hap pack.info pac.json)
+
+# 4) 再签外层 .app，并逐层验签
+java -jar $TOOL sign-app -mode localSign -keyAlias supremacy \
+  -keyPwd '<keyPassword>' -keystorePwd '<storePassword>' \
+  -appCertFile $SIGN/deskmate.cer -profileFile $SIGN/deskmateRelease.p7b -profileSigned 1 \
+  -keystoreFile $SIGN/deskmate.p12 -signAlg SHA256withECDSA -inForm zip \
+  -inFile unsigned.app -outFile signed.app
+java -jar $TOOL verify-app -inFile signed.app -outCertChain c.cer -outProfile p.p7b
+```
+
+`verify-app` 输出 `verify-app success` 即通过；`outProfile` 中应含 `"type":"release"`、`"app-distribution-type":"app_gallery"` 与正确的 `bundle-name`。
+
 4. **编译并本地验签**：
 
 ```sh
@@ -102,7 +148,7 @@ export PATH="$JAVA_HOME/bin:$PATH"
 ```
 
 5. **归档与提交前清理**：
-   - 将 `harmonyos-client-default-signed.app` 归档至 `dist/harmonyos/DeskMate-v1.6.0-harmonyos-signed.app` 并上传 AGC。
+   - 将 `harmonyos-client-default-signed.app`（命令行流程产出的 `signed.app`）归档至 `dist/harmonyos/DeskMate-v<ver>-harmonyos-signed.app`，同时生成同名 `.sha256` 并上传 AGC。
    - **提交 git 前务必还原签名配置**：`git checkout -- apps/harmonyos-client/build-profile.json5`，保持仓库内 `"signingConfigs": []`，切勿将 `.p12`/`.cer`/`.p7b` 或密文口令入库。
 
 打包内 `module.json` 关键字段为：
@@ -367,11 +413,11 @@ AGC 版权信息页通常要求上传承诺函（模板由页面提供）。如�
 
 应用名称：桌伴副屏
 包名：com.supremacy.deskmate
-版本：1.11.0（versionCode 1011000）
+版本：1.12.0（versionCode 1012000）
 
 一、测试环境
 电脑：Windows 11 x64 / macOS [版本]
-Host：DeskMate Host 1.11.0，下载地址：[可访问链接]
+Host：桌伴副屏 1.12.0，下载地址：[可访问链接]
 设备：华为平板 / 华为手机，HarmonyOS [版本]
 线缆：支持数据传输的 USB-C 线
 

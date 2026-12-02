@@ -16,13 +16,23 @@ permissions:
 
 jobs:
   build-macos-dmg:
-    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runner: macos-15
+          - arch: x86_64
+            runner: macos-15-intel
+    runs-on: ${{ matrix.runner }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Install libusb
-        run: brew install libusb
+        run: |
+          brew install libusb
+          echo "LIBUSB_PREFIX=$(brew --prefix libusb)" >> "$GITHUB_ENV"
 
       - name: Import fixed macOS signing certificate (if configured)
         env:
@@ -53,7 +63,7 @@ jobs:
         run: bash apps/common/tests/run_platform_tests.sh
 
       - name: Run macOS host tests
-        run: make -C apps/macos-host test
+        run: make -C apps/macos-host test ARCH="${{ matrix.arch }}" LIBUSB_PREFIX="$LIBUSB_PREFIX"
 
       - name: Build self-contained macOS DMG & updater ZIP
         env:
@@ -63,19 +73,20 @@ jobs:
           VERSION="${TAG#v}"
           echo "RELEASE_TAG=${TAG}" >> "$GITHUB_ENV"
           echo "RELEASE_VERSION=${VERSION}" >> "$GITHUB_ENV"
-          make -C apps/macos-host dmg VERSION="$VERSION"
+          make -C apps/macos-host dmg VERSION="$VERSION" ARCH="${{ matrix.arch }}" LIBUSB_PREFIX="$LIBUSB_PREFIX"
 
       - name: Generate SHA256 checksums
         run: |
           cd apps/macos-host/build
-          DMG_FILE="DeskMate-v${RELEASE_VERSION}-macos-arm64.dmg"
-          ZIP_FILE="DeskMate-v${RELEASE_VERSION}-macos-arm64.zip"
+          DMG_FILE="DeskMate-v${RELEASE_VERSION}-macos-${{ matrix.arch }}.dmg"
+          ZIP_FILE="DeskMate-v${RELEASE_VERSION}-macos-${{ matrix.arch }}.zip"
           shasum -a 256 "$DMG_FILE" > "${DMG_FILE}.sha256"
           shasum -a 256 "$ZIP_FILE" > "${ZIP_FILE}.sha256"
 
       - name: Upload macOS assets to GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          ARCH: ${{ matrix.arch }}
         # RELEASE_TAG / RELEASE_VERSION come from $GITHUB_ENV set by the build
         # step, so they are inherited from the step environment (not the
         # `env` expression context, which only sees workflow-level values).

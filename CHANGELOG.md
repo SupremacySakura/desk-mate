@@ -9,6 +9,13 @@
 
 ## [Unreleased]
 
+### ✨ 新增功能
+- **macOS Intel（`x86_64`）与 Apple Silicon（`arm64`）双架构支持与 CI 矩阵发布**：
+  - `apps/macos-host/Makefile` 支持 `ARCH` 覆盖、按架构隔离中间产物目录（`build/obj-$(ARCH)/`）、`-arch $(ARCH)` 编译参数与自动探测 Homebrew `libusb` 路径（兼容 `/opt/homebrew` 与 `/usr/local`）；`package-dmg.sh` 与 `tests/contract.sh` 增加二进制与内嵌 `libusb` 的 `lipo -archs` 架构一致性校验；
+  - `VideoEncoder.swift` 将 `MaximumRealTimeFrameRate` / `PrioritizeEncodingSpeedOverQuality` 改为可选属性并增加硬件→软件 VideoToolbox 编码回退，兼容不支持上述属性或缺失 HEVC 硬编的 Intel Mac；
+  - `UpdateManager.swift` 将 Intel 平台 key 对齐为 `macos-x86_64`（与 `DeskMate-v*-macos-x86_64.zip` 命名一致）；
+  - GitHub Actions（`.github/workflows/release-macos.yml`）升级为 `macos-15`（`arm64`）与 `macos-15-intel`（`x86_64`）双架构矩阵构建，并同步适配 `scripts/ci-release-macos-assets.sh` 的多架构产物上传、并发建 Release 重试与 `--generate-notes` 兜底。
+
 ---
 
 ## [v1.12.0] - 2026-12-01
@@ -25,6 +32,7 @@
 - **移除鸿蒙端自建首次启动隐私弹窗**：已接入华为应用市场平台隐私托管服务，移除首次进入时的自建 `PrivacyConsentGate` 弹窗及拦截逻辑，消除首次启动弹出双层隐私弹窗的问题；设置页「关于与隐私」完整本地隐私声明入口继续保留。
 - **修复 Windows 端版本信息中文乱码**：`build-portable.ps1` 调用 `llvm-windres` 时补充 `--codepage=65001`，解决 `#pragma code_page(65001)` 被忽略、UTF-8 字节被按单字节写入 UTF-16 字符串，导致 exe 属性中「桌伴副屏 Windows 主控端」显示为乱码的问题。
 - **Windows 远程构建链路适配中文产物名**：构建机校验脚本改为按目录内 `.exe` 自动定位，不再硬编码 `DeskMateHost.exe`；`docs/windows-remote-build.md` 与 README / 各端 README 中的产物路径同步为 `桌伴副屏.exe`、`桌伴副屏.app`。
+- **鸿蒙上架包改为命令行 `hap-sign-tool` 正式签名**：hvigor 仅接受 DevEco 加密后的口令密文，命令行无法直接复用 `signingConfigs`，因此改为「未签名 `.app` → 签 hap → 重新组包 → 签外层 `.app`」流程，并在 [docs/harmonyos-appgallery-release.md](./docs/harmonyos-appgallery-release.md) 记录可复现步骤与坑点。
 
 安装与驱动说明请见 [README.md](./README.md)。
 

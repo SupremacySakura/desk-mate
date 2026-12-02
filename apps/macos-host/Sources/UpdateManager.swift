@@ -15,7 +15,7 @@ enum UpdateConfig {
         #if arch(arm64)
         return "macos-arm64"
         #else
-        return "macos-x64"
+        return "macos-x86_64"
         #endif
     }
 }

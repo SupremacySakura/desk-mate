@@ -96,7 +96,7 @@ DeskMate splits transport-agnostic protocol state from platform-native I/O, enco
 
 Download the latest artifacts from [**GitHub Releases**](https://github.com/SupremacySakura/desk-mate/releases/latest):
 
-1. **macOS Host (`DeskMate-v*-macos-arm64.dmg`)**
+1. **macOS Host (Apple Silicon: `DeskMate-v*-macos-arm64.dmg` / Intel: `DeskMate-v*-macos-x86_64.dmg`, macOS 15.0+ required)**
    - Open the `.dmg` and drag **桌伴副屏.app** into **Applications** (`libusb` is bundled inside the app — no Homebrew or Xcode required).
    - Because the build is ad-hoc signed without Apple notarization, if macOS Gatekeeper blocks first launch, clear quarantine once:
      ```bash
@@ -166,7 +166,7 @@ Windows has no built-in user-space API equivalent to macOS `CGVirtualDisplay`. W
   make app        # or `make dmg` for a self-contained .dmg
   open build/桌伴副屏.app
   ```
-  > Pass `LIBUSB_PREFIX=/usr/local make app` if `libusb` is installed outside `/opt/homebrew`. To sign local builds with a consistent self-signed certificate (`DeskMate Local Signer`, helping avoid rotating ad-hoc CDHashes across updates), run `bash apps/macos-host/scripts/create-self-signed-cert.sh` once and trust it in Keychain Access.
+  > The `Makefile` auto-detects `libusb` via `brew --prefix libusb` on both Apple Silicon (`/opt/homebrew`) and Intel (`/usr/local`); pass `LIBUSB_PREFIX=...` or `ARCH=x86_64` to override if needed. To sign local builds with a consistent self-signed certificate (`DeskMate Local Signer`, helping avoid rotating ad-hoc CDHashes across updates), run `bash apps/macos-host/scripts/create-self-signed-cert.sh` once and trust it in Keychain Access.
 
 - **Windows (`apps/windows-host`)**:
   ```powershell

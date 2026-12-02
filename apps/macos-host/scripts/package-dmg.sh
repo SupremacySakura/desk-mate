@@ -3,7 +3,16 @@ set -euo pipefail
 
 APP_PATH="${1:?usage: package-dmg.sh /path/to/DeskMate.app /path/to/output.dmg [libusb_prefix] [volume_name] [out_zip]}"
 OUT_DMG="${2:?usage: package-dmg.sh /path/to/DeskMate.app /path/to/output.dmg [libusb_prefix] [volume_name] [out_zip]}"
-LIBUSB_PREFIX="${3:-/opt/homebrew}"
+LIBUSB_PREFIX="${3:-}"
+if [[ -z "$LIBUSB_PREFIX" ]]; then
+  if command -v brew >/dev/null 2>&1 && brew_prefix="$(brew --prefix libusb 2>/dev/null)" && [[ -n "$brew_prefix" ]]; then
+    LIBUSB_PREFIX="$brew_prefix"
+  elif [[ -d /opt/homebrew ]]; then
+    LIBUSB_PREFIX="/opt/homebrew"
+  else
+    LIBUSB_PREFIX="/usr/local"
+  fi
+fi
 VOL_NAME="${4:-桌伴副屏}"
 OUT_ZIP="${5:-${OUT_ZIP:-${OUT_DMG%.dmg}.zip}}"
 
@@ -36,6 +45,15 @@ BUNDLED_DYLIB="$FRAMEWORKS_DIR/libusb-1.0.0.dylib"
 mkdir -p "$FRAMEWORKS_DIR"
 cp -f "$REAL_LIBUSB" "$BUNDLED_DYLIB"
 chmod 755 "$BUNDLED_DYLIB"
+
+BIN_ARCHS="$(lipo -archs "$BIN")"
+LIBUSB_ARCHS="$(lipo -archs "$BUNDLED_DYLIB")"
+for arch in $BIN_ARCHS; do
+  if [[ ! " $LIBUSB_ARCHS " =~ (^|[[:space:]])$arch([[:space:]]|$) ]]; then
+    echo "error: architecture mismatch: $BIN ($BIN_ARCHS) requires $arch, but $BUNDLED_DYLIB only has ($LIBUSB_ARCHS)" >&2
+    exit 1
+  fi
+done
 
 install_name_tool -id "@rpath/libusb-1.0.0.dylib" "$BUNDLED_DYLIB"
 

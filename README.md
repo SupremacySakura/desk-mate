@@ -95,7 +95,7 @@ DeskMate 将与操作系统无关的协议状态机、调度器和恢复逻辑�
 
 前往 [**GitHub Releases**](https://github.com/SupremacySakura/desk-mate/releases/latest) 下载对应平台安装包：
 
-1. **macOS 端（`DeskMate-v*-macos-arm64.dmg`）**
+1. **macOS 端（Apple Silicon：`DeskMate-v*-macos-arm64.dmg` / Intel：`DeskMate-v*-macos-x86_64.dmg`，均需 macOS 15.0+）**
    - 双击打开 `.dmg`，将 **桌伴副屏.app** 拖入 **Applications（应用程序）**（已内置 `libusb`，**无需安装 Xcode 或 Homebrew**）。
    - 由于安装包使用本地临时签名（未经 Apple 公证），首次启动如遇「已损坏 / 无法验证开发者」提示，在终端运行一次下方命令解除隔离即可：
      ```bash
@@ -166,7 +166,7 @@ Windows 没有像 macOS `CGVirtualDisplay` 那样的系统级用户态虚拟显�
   make app        # 或 `make dmg` 打出内置 libusb 的离线 .dmg
   open build/桌伴副屏.app
   ```
-  > **提示**：如果你在 Intel Mac 等环境中将 `libusb` 安装在其他路径（如 `/usr/local`），可传 `LIBUSB_PREFIX=/usr/local make app`。如需使用固定自签名代码签名证书替代临时签名（配合应用内更新减少重新授权频率），可运行一次 `bash apps/macos-host/scripts/create-self-signed-cert.sh` 并在钥匙串中信任 `DeskMate Local Signer`。
+  > **提示**：`Makefile` 会自动通过 `brew --prefix libusb` 探测路径，兼容 Apple Silicon（`/opt/homebrew`）与 Intel（`/usr/local`），必要时可用 `LIBUSB_PREFIX=...` 或 `ARCH=x86_64` 手动覆盖。如需使用固定自签名代码签名证书替代临时签名（配合应用内更新减少重新授权频率），可运行一次 `bash apps/macos-host/scripts/create-self-signed-cert.sh` 并在钥匙串中信任 `DeskMate Local Signer`。
 
 - **Windows Host（`apps/windows-host`）**：
   ```powershell

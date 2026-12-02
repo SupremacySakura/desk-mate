@@ -52,6 +52,13 @@ otool -L "$BIN" | grep -q 'ScreenCaptureKit' || fail "ScreenCaptureKit is not li
 otool -L "$BIN" | grep -q 'VideoToolbox' || fail "VideoToolbox is not linked"
 echo "PASS required frameworks"
 
+if [[ -n "${EXPECTED_ARCH:-}" ]]; then
+  bin_archs="$(lipo -archs "$BIN")"
+  grep -qw "$EXPECTED_ARCH" <<<"$bin_archs" \
+    || fail "expected architecture $EXPECTED_ARCH, got: $bin_archs"
+  echo "PASS binary architecture ($EXPECTED_ARCH)"
+fi
+
 binary_strings="$(strings "$BIN")"
 if grep -Eq 'BEGIN (RSA |EC )?PRIVATE KEY|password=' <<<"$binary_strings"; then
   fail "binary contains signing material"

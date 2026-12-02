@@ -2,16 +2,17 @@
 # Uploads the macOS DMG / updater ZIP built by CI to the matching GitHub
 # Release, creating the release from CHANGELOG.md when it does not exist yet.
 #
-# Usage: RELEASE_TAG=v1.5.0 RELEASE_VERSION=1.5.0 \
+# Usage: RELEASE_TAG=v1.5.0 RELEASE_VERSION=1.5.0 ARCH=arm64 \
 #        BUILD_DIR=apps/macos-host/build bash scripts/ci-release-macos-assets.sh
 set -euo pipefail
 
 RELEASE_TAG="${RELEASE_TAG:?RELEASE_TAG is required}"
 RELEASE_VERSION="${RELEASE_VERSION:?RELEASE_VERSION is required}"
+ARCH="${ARCH:-$(uname -m)}"
 BUILD_DIR="${BUILD_DIR:-apps/macos-host/build}"
 
-DMG_FILE="DeskMate-v${RELEASE_VERSION}-macos-arm64.dmg"
-ZIP_FILE="DeskMate-v${RELEASE_VERSION}-macos-arm64.zip"
+DMG_FILE="DeskMate-v${RELEASE_VERSION}-macos-${ARCH}.dmg"
+ZIP_FILE="DeskMate-v${RELEASE_VERSION}-macos-${ARCH}.zip"
 DMG_PATH="${BUILD_DIR}/${DMG_FILE}"
 ZIP_PATH="${BUILD_DIR}/${ZIP_FILE}"
 
@@ -22,17 +23,21 @@ for artifact in "$DMG_PATH" "${DMG_PATH}.sha256" "$ZIP_PATH" "${ZIP_PATH}.sha256
   fi
 done
 
-if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+upload_to_existing_release() {
   # The signed updater ZIP is referenced by update-manifest.json; never replace
   # it from CI, or the published hashes stop matching the manifest.
   if gh release view "$RELEASE_TAG" --json assets --jq '.assets[].name' |
       grep -qx "$ZIP_FILE"; then
     echo "Release $RELEASE_TAG already contains $ZIP_FILE; skipping upload to preserve manifest hashes."
-    exit 0
+    return 0
   fi
   gh release upload "$RELEASE_TAG" \
     "$DMG_PATH" "${DMG_PATH}.sha256" \
     "$ZIP_PATH" "${ZIP_PATH}.sha256" --clobber
+}
+
+if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+  upload_to_existing_release
   exit 0
 fi
 
@@ -48,7 +53,7 @@ import sys
 tag, version, out_path = sys.argv[1], sys.argv[2], sys.argv[3]
 changelog = pathlib.Path("CHANGELOG.md")
 if not changelog.exists():
-    sys.exit(1)
+    sys.exit(0)
 
 text = changelog.read_text(encoding="utf-8")
 pattern = re.compile(
@@ -57,7 +62,7 @@ pattern = re.compile(
 )
 match = pattern.search(text)
 if not match:
-    sys.exit(1)
+    sys.exit(0)
 
 body = match.group(0).strip()
 repo = os.environ.get("GITHUB_REPOSITORY", "")
@@ -73,14 +78,29 @@ body += (
 pathlib.Path(out_path).write_text(body, encoding="utf-8")
 PYEOF
 
+create_status=0
 if [[ -s "$NOTES_FILE" ]]; then
   gh release create "$RELEASE_TAG" \
     "$DMG_PATH" "${DMG_PATH}.sha256" \
     "$ZIP_PATH" "${ZIP_PATH}.sha256" \
-    --title "DeskMate ${RELEASE_TAG}" --notes-file "$NOTES_FILE"
+    --title "DeskMate ${RELEASE_TAG}" --notes-file "$NOTES_FILE" || create_status=$?
 else
   gh release create "$RELEASE_TAG" \
     "$DMG_PATH" "${DMG_PATH}.sha256" \
     "$ZIP_PATH" "${ZIP_PATH}.sha256" \
-    --title "DeskMate ${RELEASE_TAG}" --generate-notes
+    --title "DeskMate ${RELEASE_TAG}" --generate-notes || create_status=$?
+fi
+
+# When arm64 and x86_64 matrix jobs finish concurrently on a new tag, the
+# second `gh release create` can race with the first; fall back to uploading
+# into the release that just appeared.
+if [[ "$create_status" -ne 0 ]]; then
+  for _ in 1 2 3; do
+    if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+      upload_to_existing_release
+      exit 0
+    fi
+    sleep 2
+  done
+  exit "$create_status"
 fi

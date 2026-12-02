@@ -347,10 +347,8 @@ final class VideoEncoderCore {
             kVTCompressionPropertyKey_AllowFrameReordering as String: false,
             kVTCompressionPropertyKey_ProfileLevel as String: profileLevel,
             kVTCompressionPropertyKey_ExpectedFrameRate as String: NSNumber(value: frameRate),
-            kVTCompressionPropertyKey_MaximumRealTimeFrameRate as String: NSNumber(value: frameRate),
             kVTCompressionPropertyKey_AverageBitRate as String: NSNumber(value: bitRate),
             kVTCompressionPropertyKey_AllowTemporalCompression as String: true,
-            kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality as String: true,
             kVTCompressionPropertyKey_ColorPrimaries as String:
                 kCVImageBufferColorPrimaries_ITU_R_709_2 as String,
             kVTCompressionPropertyKey_TransferFunction as String:
@@ -358,7 +356,8 @@ final class VideoEncoderCore {
             kVTCompressionPropertyKey_YCbCrMatrix as String:
                 kCVImageBufferYCbCrMatrix_ITU_R_709_2 as String,
         ]
-        // Best-effort low-latency hints supported on Apple Silicon VideoToolbox:
+        // Best-effort low-latency hints supported on Apple Silicon VideoToolbox
+        // (some Intel QuickSync / AMD drivers return kVTPropertyNotSupportedErr):
         // - Cap 250 ms burst window so individual frames stay smooth in size and
         //   never exceed 64 USB fragments, and prevent internal frame buffering.
         // - Explicitly set a long GOP (600 s) instead of omitting
@@ -369,6 +368,8 @@ final class VideoEncoderCore {
         let burstBytes = max(400_000, Int(Double(bitRate) / 8.0 * 1.30 * burstWindowSec))
         let maxKeyFrameIntervalFrames = max(600, Int((frameRate * 600.0).rounded()))
         let optionalProperties: [(CFString, AnyObject)] = [
+            (kVTCompressionPropertyKey_MaximumRealTimeFrameRate, NSNumber(value: frameRate)),
+            (kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, kCFBooleanTrue),
             (kVTCompressionPropertyKey_DataRateLimits,
              [NSNumber(value: burstBytes), NSNumber(value: burstWindowSec)] as CFArray),
             (kVTCompressionPropertyKey_MaxFrameDelayCount, NSNumber(value: 0)),
@@ -377,8 +378,11 @@ final class VideoEncoderCore {
             (kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration,
              NSNumber(value: 600.0)),
         ]
-        let encoderSpecification: [String: Any] = [
+        let hardwareRequiredSpec: [String: Any] = [
             kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder as String: true,
+        ]
+        let hardwarePreferredSpec: [String: Any] = [
+            kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder as String: true,
         ]
         let sourceAttributes: [String: Any] = [
             kCVPixelBufferPixelFormatTypeKey as String:
@@ -389,18 +393,44 @@ final class VideoEncoderCore {
         var created: VTCompressionSession?
         callbackContext.encoder = self
         let retained = Unmanaged.passRetained(callbackContext)
-        let status = VTCompressionSessionCreate(
+        var status = VTCompressionSessionCreate(
             allocator: kCFAllocatorDefault,
             width: Int32(width),
             height: Int32(height),
             codecType: codecType,
-            encoderSpecification: encoderSpecification as CFDictionary,
+            encoderSpecification: hardwareRequiredSpec as CFDictionary,
             imageBufferAttributes: sourceAttributes as CFDictionary,
             compressedDataAllocator: kCFAllocatorDefault,
             outputCallback: deskMateCompressionCallback,
             refcon: retained.toOpaque(),
             compressionSessionOut: &created
         )
+        if status != noErr || created == nil {
+            let hwStatus = status
+            created = nil
+            // Older Intel Macs without hardware HEVC (or restricted GPUs) fail
+            // RequireHardwareAcceleratedVideoEncoder; fall back to preferring hardware
+            // with software encoding allowed.
+            status = VTCompressionSessionCreate(
+                allocator: kCFAllocatorDefault,
+                width: Int32(width),
+                height: Int32(height),
+                codecType: codecType,
+                encoderSpecification: hardwarePreferredSpec as CFDictionary,
+                imageBufferAttributes: sourceAttributes as CFDictionary,
+                compressedDataAllocator: kCFAllocatorDefault,
+                outputCallback: deskMateCompressionCallback,
+                refcon: retained.toOpaque(),
+                compressionSessionOut: &created
+            )
+            if status == noErr && created != nil {
+                NSLog(
+                    "DeskMate VideoEncoder: hardware-only %@ encoder unavailable (OSStatus %d); falling back to software-capable VideoToolbox session",
+                    codec,
+                    hwStatus
+                )
+            }
+        }
         guard status == noErr, let created else {
             retained.release()
             callbackContext.encoder = nil
