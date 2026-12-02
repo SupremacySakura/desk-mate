@@ -246,7 +246,8 @@ Session Nonce 与 Stream Epoch 的视频，并在首个 keyframe 前忽略 P 帧
 
 当前 opcode：`CLIENT_HELLO=0x01`、`STREAM_PREPARE=0x02`、`STREAM_READY=0x03`、
 `STREAM_COMMIT=0x04`、`STREAM_COMMITTED=0x05`、`PAUSE=0x06`、`PAUSE_ACK=0x07`、
-`RESUME=0x08`、`HEARTBEAT=0x09`、`REQUEST_IDR=0x0A`、`PROTOCOL_ERROR=0x0B`。
+`RESUME=0x08`、`HEARTBEAT=0x09`、`REQUEST_IDR=0x0A`、`PROTOCOL_ERROR=0x0B`、
+`SET_WORK_MODE=0x0C`（请求与确认复用同一 opcode，响应置位 `body.flags` 的 `kWorkModeFlagAck=0x01`）。
 `CLIENT_HELLO` 与 `STREAM_PREPARE` 必须携带非零 `proto_rev`；单调递增检查属于
 Session 层，本实现的握手只接受与本地 `kProtocolRevision` 相同的修订。
 `CLIENT_HELLO` 的 `config_id` 低 8 位（`config_id & 0xFFU`，高 24 位保留为 `0`）用于携带可选的客户端系统平台标识 `ClientPlatform`，由 `HostSession::peer_platform()` 在收到 `CLIENT_HELLO` 后通过 `decode_client_platform(config_id)` 解析暴露（未定义值统一解码为 `Unknown`）：
@@ -278,7 +279,7 @@ Session 层，本实现的握手只接受与本地 `kProtocolRevision` 相同的
 | ... | `resolution_count` | `uint8`，最多 8 |
 | ... | `resolutions` | 每项 `uint16 width`、`uint16 height`、`uint16 refresh_hz` |
 
-`STREAM_PREPARE` 与 `STREAM_READY` 的 body 是 9 字节 profile：
+`STREAM_READY` 的 body 是 9 字节 profile；`STREAM_PREPARE` 在保留 9 字节基准的同时，当客户端能力/配置置位 `kClientConfigFlagExtendedPrepare = 0x0100` 时扩展为 13 字节（追加 4 字节小端 `HostCapabilities` 尾部，旧端仍收发 9 字节保持兼容）：
 
 | 偏移 | 字段 |
 | ---: | --- |
@@ -288,6 +289,18 @@ Session 层，本实现的握手只接受与本地 `kProtocolRevision` 相同的
 | 3 | `width`，LE `uint16` |
 | 5 | `height`，LE `uint16` |
 | 7 | `refresh_hz`，LE `uint16` |
+| 9 | `host_os`（仅 13B 扩展），`uint8`：`0=Unknown`、`1=MacOS`、`2=Windows` |
+| 10 | `trackpad_backend`（仅 13B 扩展），`uint8`：`0=Unknown`、`1=NativeVirtualHID`、`2=QuartzCompatible`、`3=SimulatedPhysics` |
+| 11 | `input_capabilities`（仅 13B 扩展），LE `uint16`：`bit0` 标准 HID 键盘、`bit1` Consumer 多媒体键、`bit2` 独立触控板表面 |
+
+`SET_WORK_MODE` (`0x0C`) 的 body 固定为 2 字节，用于在不断开 USB/控制链路的前提下热切换工作模式（耗时 < 300 ms）：
+
+| 偏移 | 字段 | 编码 |
+| ---: | --- | --- |
+| 0 | `mode` | `uint8`：`1=ExtendedDisplay`、`2=KeyboardTrackpad`、`3=MirrorDisplay`（预留） |
+| 1 | `flags` | `uint8`，请求置 0；Host 确认响应置位 `kWorkModeFlagAck (0x01)`，其余位保留置 0 |
+
+状态机约束：在 `Streaming` 状态切入 `KeyboardTrackpad` 时保持 `Streaming` 会话与心跳/Input 通道活跃，Host 侧暂停视频采集与音视频推流（避免触发 `Pause` 30 秒超时）；切回 `ExtendedDisplay` 时立即恢复采集推流并强制首帧发送 IDR 关键帧。Host 确认后原样回复 `SET_WORK_MODE`（`0x0C`，`body.flags` 置位 `kWorkModeFlagAck = 0x01`）；不支持的模式（如预留的 `MirrorDisplay`）回复 `ProtocolError(InvalidConfiguration)`。
 
 `STREAM_COMMIT` 与 `STREAM_COMMITTED` 的 body 是 4 字节非零
 `video_stream_id`；包头 `video_stream_id` 必须与 body 相同。`PROTOCOL_ERROR`
@@ -302,22 +315,22 @@ body 是 1 字节 `SessionFailure` 数值，完整枚举见 `core/include/deskma
 | `20` | `PeerReconnect` | 对端主动发起软重连（如切换编码/帧率/安全区或副屏看门狗触发）；Host/Device 在重配期间亦优先终止当前 Session，并由外层按 `should_restart_session_on_same_link()` 原地重建新 Session |
 | `21` | `PeerDisconnected` | 主控端主动断开连接；`should_restart_session_on_same_link()` 返回 `false` 不自动重建。设备端进入断开保持态并展示「重新连接」按钮，主控端保持 USB Bulk IN 轻量待机监听，收到设备端新 `CLIENT_HELLO` 时直接单边唤醒恢复 |
 
-Input body 固定为 28 字节，全部显式小端：
+Input body 固定为 28 字节，全部显式小端（包头 32 字节的 `Header.timestamp_us` 同时承载客户端单调时钟微秒时间戳 `InputEvent::timestamp_us`，供 Host 速度与加速度计算隔离 USB 传输抖动）：
 
 | 偏移 | 字段 | 编码 |
 | ---: | --- | --- |
 | 0 | `kind` | `uint8`，`TOUCH_DOWN=1`、`TOUCH_MOVE=2`、`TOUCH_UP=3`、`TOUCH_CANCEL=4`、`SCROLL=5`、`KEY=6` |
 | 1 | `pointer_id` | `uint8` |
-| 2 | `flags` | `uint16`；bit0 为主键按下 |
-| 4 | `x` | `float32`，归一化到 Device 显示宽度 `0..1` |
-| 8 | `y` | `float32`，归一化到 Device 显示高度 `0..1` |
-| 12 | `dx` | `float32`，滚动增量（显示宽度的倍数） |
-| 16 | `dy` | `float32`，滚动增量（显示高度的倍数） |
-| 20 | `keycode` | `uint32`，仅 `KEY` 使用且必须非零 |
+| 2 | `flags` | `uint16`；触控共用：`0x0001` 主键按下、`0x0002` 多指帧、`0x0004` 帧提交、`0x0008` 独立触控板表面、`0x0F00` 触点数掩码；`KEY` 事件专属：`0x0001` KeyDown、`0x0002` KeyRepeat、`0x0004` Consumer Page (0x0C)、`0x0008` ReleaseAll、`0x00F0` 修饰键快照（Shift/Ctrl/Alt/Meta） |
+| 4 | `x` | `float32`，副屏或触控板区域归一化坐标 `0..1` |
+| 8 | `y` | `float32`，副屏或触控板区域归一化坐标 `0..1` |
+| 12 | `dx` | `float32`，滚动增量（或触控板宽高比等元信息） |
+| 16 | `dy` | `float32`，滚动增量 |
+| 20 | `keycode` | `uint32`，仅 `KEY` 使用；统一采用 USB HID Usage ID（Page `0x07` / Consumer Page `0x0C`）；常规按键非零，置位 `ReleaseAll (0x0008)` 时允许为 0 |
 | 24 | reserved | `uint32`，必须为 0 |
 
 `x`/`y`/`dx`/`dy` 必须为有限值；保留位非零、长度不符或未知 `kind` 会被丢弃而不
-终止 Session。
+终止 Session。当置位 `kInputFlagTrackpadSurface = 0x0008` 时，触点帧路由至独立触控板手势/物理引擎，不走副屏绝对屏幕触控映射。
 
 0x05 校时 body 固定为 28 字节（支持 Host 与 Device 双向发起，不改动包头与 `proto_rev`）：
 

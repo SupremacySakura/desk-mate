@@ -1225,6 +1225,61 @@ void test_input_multitouch_flags_round_trip() {
   CHECK_EQ(decoded.value().dy, 0.03125F);
 }
 
+void test_set_work_mode_and_release_all_round_trip() {
+  using namespace deskmate::protocol;
+  const SetWorkModeMessage req{WorkMode::KeyboardTrackpad, kWorkModeFlagAck};
+  const auto encoded = encode_set_work_mode(req);
+  CHECK(encoded);
+  CHECK_EQ(encoded.value().size(), 2U);
+  const auto decoded = decode_set_work_mode(encoded.value());
+  CHECK(decoded);
+  CHECK(decoded.value() == req);
+
+  ControlMessage ctrl;
+  ctrl.opcode = ControlOpcode::SetWorkMode;
+  ctrl.proto_rev = 0;
+  ctrl.config_id = 1;
+  ctrl.body = encoded.value();
+  const auto wire = encode_control_payload(ctrl);
+  CHECK(wire);
+  const auto ctrl_back = decode_control_payload(wire.value());
+  CHECK(ctrl_back);
+  CHECK(ctrl_back.value().opcode == ControlOpcode::SetWorkMode);
+  CHECK(ctrl_back.value().body == encoded.value());
+
+  InputEvent release_all;
+  release_all.kind = InputKind::Key;
+  release_all.flags = kKeyFlagReleaseAll;
+  release_all.keycode = 0;
+  const auto rel_encoded = encode_input_payload(release_all);
+  CHECK(rel_encoded);
+  const auto rel_decoded = decode_input_payload(rel_encoded.value());
+  CHECK(rel_decoded);
+  CHECK_EQ(rel_decoded.value().flags, kKeyFlagReleaseAll);
+  CHECK_EQ(rel_decoded.value().keycode, 0U);
+
+  InputEvent normal_zero;
+  normal_zero.kind = InputKind::Key;
+  normal_zero.flags = kKeyFlagDown;
+  normal_zero.keycode = 0;
+  CHECK(!encode_input_payload(normal_zero));
+
+  InputEvent trackpad_ev;
+  trackpad_ev.kind = InputKind::TouchMove;
+  trackpad_ev.pointer_id = 1;
+  trackpad_ev.flags = kInputFlagTrackpadSurface | kInputFlagMultiTouchFrame |
+                      kInputFlagFrameCommit |
+                      (2U << kInputFlagContactCountShift);
+  trackpad_ev.x = 0.5F;
+  trackpad_ev.y = 0.4F;
+  trackpad_ev.dx = 1.666F;
+  const auto tp_encoded = encode_input_payload(trackpad_ev);
+  CHECK(tp_encoded);
+  const auto tp_decoded = decode_input_payload(tp_encoded.value());
+  CHECK(tp_decoded);
+  CHECK((tp_decoded.value().flags & kInputFlagTrackpadSurface) != 0);
+}
+
 struct TestCase {
   const char* name;
   void (*run)();
@@ -1273,6 +1328,7 @@ int main(int argc, char** argv) {
       {"payload and frame length boundaries", test_payload_and_frame_length_boundaries},
       {"golden vectors", test_golden_vectors},
       {"input multitouch flags round trip", test_input_multitouch_flags_round_trip},
+      {"set work mode and release all round trip", test_set_work_mode_and_release_all_round_trip},
   };
 
   for (const auto& test : tests) {

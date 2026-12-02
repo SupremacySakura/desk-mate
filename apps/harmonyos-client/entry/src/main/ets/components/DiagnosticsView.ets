@@ -1,5 +1,4 @@
 import { DiagnosticRow } from '../deskmate/UiModels';
-import { StudioGlyph } from './StudioGlyph';
 import { WiredLinkSchematic } from './WiredLinkSchematic';
 
 @Component
@@ -25,7 +24,7 @@ export struct DiagnosticsView {
       ForEach(this.rows, (row: DiagnosticRow, index: number) => {
         Column() {
           if (index > 0) {
-            Divider().color($r('app.color.dm_soft_hairline')).strokeWidth(0.8)
+            Divider().color($r('app.color.dm_soft_hairline')).strokeWidth(0.8).margin({ left: 14, right: 14 })
           }
           Row({ space: 12 }) {
             Text(row.label)
@@ -34,10 +33,12 @@ export struct DiagnosticsView {
               .width(this.compact ? 76 : 96)
             Text(row.value)
               .fontSize(this.compact ? 12 : 12.5)
+              .lineHeight(18)
               .fontWeight(FontWeight.Medium)
               .fontColor($r('app.color.dm_ink'))
+              .fontFeature('"tnum" 1')
               .layoutWeight(1)
-          }.width('100%').padding({ top: 10, bottom: 10, left: 14, right: 14 })
+          }.width('100%').alignItems(VerticalAlign.Top).padding({ top: 10, bottom: 10, left: 14, right: 14 })
         }.width('100%')
       }, (row: DiagnosticRow) => `${row.label}:${row.value}`)
     }
@@ -65,11 +66,10 @@ export struct DiagnosticsView {
   build() {
     if (this.compact) {
       Column({ space: 12 }) {
-        Text('连接与解码诊断')
-          .fontSize(19)
+        Text('实时遥测与链路快照')
+          .fontSize(13)
           .fontWeight(FontWeight.Medium)
-          .letterSpacing(-0.3)
-          .fontColor($r('app.color.dm_ink'))
+          .fontColor($r('app.color.dm_ink_secondary'))
           .width('100%')
 
         this.diagnosticsRowsCard()
@@ -99,54 +99,20 @@ export struct DiagnosticsView {
         .alignItems(HorizontalAlign.Start)
 
         Column({ space: 12 }) {
-          Text('连接与解码诊断')
-            .fontSize(20)
+          Text('实时遥测与链路快照')
+            .fontSize(13)
             .fontWeight(FontWeight.Medium)
-            .letterSpacing(-0.3)
-            .fontColor($r('app.color.dm_ink'))
+            .fontColor($r('app.color.dm_ink_secondary'))
             .width('100%')
 
           this.diagnosticsRowsCard()
-
-          Row({ space: 10 }) {
-            Button({ type: ButtonType.Normal }) {
-              Row({ space: 4 }) {
-                StudioGlyph({
-                  name: 'back',
-                  glyphSize: 18,
-                  color: $r('app.color.dm_ink_secondary')
-                })
-                Text('返回系统设置')
-                  .fontSize(12)
-                  .fontColor($r('app.color.dm_ink_secondary'))
-              }
-              .alignItems(VerticalAlign.Center)
-            }
-              .height(38)
-              .padding({ left: 16, right: 16 })
-              .backgroundColor($r('app.color.dm_subtle'))
-              .borderRadius(12)
-              .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
-              .accessibilityText('返回系统设置')
-              .onClick(() => this.onBackSettings())
-
-            Button('返回主页', { type: ButtonType.Normal })
-              .height(38)
-              .padding({ left: 16, right: 16 })
-              .fontSize(12)
-              .fontColor($r('app.color.dm_accent'))
-              .backgroundColor($r('app.color.dm_accent_soft'))
-              .borderRadius(12)
-              .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
-              .onClick(() => this.onBackHome())
-          }
         }
         .width('65%')
         .alignItems(HorizontalAlign.Start)
       }
       .width('100%')
-      .constraintSize({ maxWidth: 1000 })
-      .padding({ left: 28, right: 28, top: 18, bottom: 24 })
+      .constraintSize({ maxWidth: 1040 })
+      .padding({ left: 24, right: 24, top: 18, bottom: 24 })
       .alignItems(VerticalAlign.Top)
     }
   }

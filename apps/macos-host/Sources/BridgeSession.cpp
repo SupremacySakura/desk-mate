@@ -214,6 +214,10 @@ void start_session(const std::shared_ptr<DeviceLink> &link) {
 
   session_config.accept_device_resolution =
       bridge->auto_match_resolution.load();
+  {
+    std::lock_guard lock(bridge->host_identity_mutex);
+    session_config.host_capabilities = bridge->host_capabilities;
+  }
   auto session = std::make_unique<deskmate::protocol::HostSession>(
       *link->io, *link->clock, session_config, link->boundary.get());
   session->start();
@@ -490,6 +494,9 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
                     link->session->pending_video_bytes()),
                 std::memory_order_relaxed);
             const bool snap_input = link->session->input_injection_intent();
+            link->cached_work_mode.store(
+                static_cast<std::int32_t>(link->session->work_mode()),
+                std::memory_order_relaxed);
             std::string snap_platform(
                 deskmate::protocol::client_platform_name(
                     link->session->peer_platform()));

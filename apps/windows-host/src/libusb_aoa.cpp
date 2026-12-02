@@ -369,6 +369,56 @@ int claim_any_interface_for_control(libusb_device_handle* handle) {
   return claimed;
 }
 
+void read_local_windows_host_identity(std::string& machine_id_out,
+                                      std::string& host_name_out) {
+  machine_id_out.clear();
+  host_name_out.clear();
+#ifdef _WIN32
+  const auto wide_to_utf8 = [](const wchar_t* wide, int len) -> std::string {
+    if (wide == nullptr || len <= 0) {
+      return "";
+    }
+    const int needed =
+        WideCharToMultiByte(CP_UTF8, 0, wide, len, nullptr, 0, nullptr, nullptr);
+    if (needed <= 0) {
+      return "";
+    }
+    std::string utf8(static_cast<std::size_t>(needed), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, wide, len, utf8.data(), needed, nullptr,
+                        nullptr);
+    while (!utf8.empty() && utf8.back() == '\0') {
+      utf8.pop_back();
+    }
+    return utf8;
+  };
+
+  wchar_t guid_buf[128]{};
+  DWORD guid_bytes = sizeof(guid_buf);
+  if (RegGetValueW(HKEY_LOCAL_MACHINE,
+                   L"SOFTWARE\\Microsoft\\Cryptography", L"MachineGuid",
+                   RRF_RT_REG_SZ | RRF_SUBKEY_WOW6464KEY, nullptr, guid_buf,
+                   &guid_bytes) == ERROR_SUCCESS) {
+    const int wchar_len = static_cast<int>(guid_bytes / sizeof(wchar_t));
+    machine_id_out = wide_to_utf8(guid_buf, wchar_len);
+  }
+
+  wchar_t name_buf[256]{};
+  DWORD name_len = static_cast<DWORD>(std::size(name_buf));
+  if (GetComputerNameExW(ComputerNameDnsHostname, name_buf, &name_len) &&
+      name_len > 0) {
+    host_name_out = wide_to_utf8(name_buf, static_cast<int>(name_len));
+  } else {
+    DWORD netbios_len = static_cast<DWORD>(std::size(name_buf));
+    if (GetComputerNameW(name_buf, &netbios_len) && netbios_len > 0) {
+      host_name_out = wide_to_utf8(name_buf, static_cast<int>(netbios_len));
+    }
+  }
+  if (machine_id_out.empty()) {
+    machine_id_out = host_name_out;
+  }
+#endif
+}
+
 bool switch_to_aoa_control(libusb_device_handle* handle, std::string& error,
                            bool& unsupported_out) {
   unsupported_out = false;
@@ -414,15 +464,30 @@ bool switch_to_aoa_control(libusb_device_handle* handle, std::string& error,
 
   // Send standard AOA identification strings matching accessory_filter.xml and
   // HarmonyOS AccessoryLink expectations (null-terminated UTF-8).
+  std::string machine_id;
+  std::string host_name;
+  read_local_windows_host_identity(machine_id, host_name);
+  const std::string description =
+      deskmate::platform::format_aoa_host_description(host_name);
+  const std::string serial =
+      deskmate::platform::format_aoa_host_serial("windows", machine_id);
+
   const std::array<std::string, 4> strings{
-      "DeskMate", "DeskMate Extended Display",
-      "Wired extended display for HarmonyOS devices", "1.0"};
+      "DeskMate", "DeskMate Extended Display", description, "1.0"};
   for (std::size_t index = 0; index < strings.size(); ++index) {
     if (!send_aoa_string(handle, static_cast<std::uint16_t>(index),
                          strings[index], error)) {
       release_claimed();
       return false;
     }
+  }
+  std::string optional_err;
+  (void)send_aoa_string(handle, 4,
+                        "https://github.com/SupremacySakura/desk-mate",
+                        optional_err);
+  if (!serial.empty()) {
+    optional_err.clear();
+    (void)send_aoa_string(handle, 5, serial, optional_err);
   }
   std::this_thread::sleep_for(std::chrono::milliseconds(10));
   std::uint8_t no_data = 0;

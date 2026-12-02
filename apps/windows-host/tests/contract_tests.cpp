@@ -6,6 +6,7 @@
 #include "deskmate/windows/host_session.hpp"
 #include "deskmate/windows/host_state.hpp"
 #include "deskmate/windows/input_injector.hpp"
+#include "deskmate/windows/trackpad_engine.hpp"
 #include "deskmate/windows/libusb_aoa.hpp"
 #include "deskmate/windows/updater.hpp"
 #include "deskmate/windows/virtual_display.hpp"
@@ -46,6 +47,16 @@ class MockTouchSink final : public deskmate::windows::TouchInputSink {
   std::vector<std::pair<int, int>> scrolls;
   std::vector<deskmate::windows::ShortcutKey> shortcuts;
   std::vector<std::vector<deskmate::windows::TouchContactSample>> native_frames;
+  std::vector<std::pair<int, int>> relative_moves;
+  std::vector<std::pair<deskmate::windows::MouseButtonKind, bool>> button_events;
+  std::vector<std::pair<int, int>> wheel_deltas;
+  struct ScancodeEvent {
+    std::uint16_t scancode{};
+    bool extended{};
+    bool down{};
+  };
+  std::vector<ScancodeEvent> scancode_events;
+  std::vector<std::pair<std::uint16_t, bool>> vk_events;
   bool native_reset_called{false};
 
   void warp_cursor(int x, int y) override {
@@ -73,6 +84,28 @@ class MockTouchSink final : public deskmate::windows::TouchInputSink {
     return true;
   }
   bool post_key(std::uint32_t, bool) override { return true; }
+  bool post_mouse_relative(int dx, int dy) override {
+    relative_moves.emplace_back(dx, dy);
+    return true;
+  }
+  bool post_mouse_button(deskmate::windows::MouseButtonKind button,
+                         bool down) override {
+    button_events.emplace_back(button, down);
+    return true;
+  }
+  bool post_wheel_delta(int dx, int dy) override {
+    wheel_deltas.emplace_back(dx, dy);
+    return true;
+  }
+  bool post_scancode_key(std::uint16_t scancode, bool extended,
+                         bool down) override {
+    scancode_events.push_back(ScancodeEvent{scancode, extended, down});
+    return true;
+  }
+  bool post_vk_key(std::uint16_t vk, bool down) override {
+    vk_events.emplace_back(vk, down);
+    return true;
+  }
   deskmate::windows::DesktopRect desktop_union_bounds(
       const deskmate::windows::InjectorTarget& fallback) override {
     return {fallback.left, fallback.top, fallback.width, fallback.height};
@@ -983,6 +1016,268 @@ void test_virtual_display_selection_and_mode_change_guard() {
                                            120, 120, 120.0, 120.0));
 }
 
+deskmate::protocol::InputEvent make_tp(
+    deskmate::protocol::InputKind kind, std::uint8_t id, float x, float y,
+    std::uint64_t ts_us, bool commit = true, std::uint8_t count = 1,
+    float aspect = 1.6667F) {
+  deskmate::protocol::InputEvent ev;
+  ev.kind = kind;
+  ev.pointer_id = id;
+  ev.x = x;
+  ev.y = y;
+  ev.dx = aspect;
+  ev.timestamp_us = ts_us;
+  ev.flags = deskmate::protocol::kInputFlagTrackpadSurface |
+             deskmate::protocol::kInputFlagMultiTouchFrame |
+             (commit ? deskmate::protocol::kInputFlagFrameCommit : 0U) |
+             (static_cast<std::uint16_t>(count)
+              << deskmate::protocol::kInputFlagContactCountShift);
+  return ev;
+}
+
+void test_windows_trackpad_engine_physics_and_hid_keyboard() {
+  using namespace deskmate::protocol;
+  using namespace deskmate::windows;
+
+  MockTouchSink sink;
+  InputInjector injector({0, 0, 1920, 1080}, &sink);
+
+  // 1. S-curve acceleration monotonicity & sub-pixel remainder accumulation.
+  const double g_slow = TrackpadEngine::pointer_gain_for_speed_mm_s(10.0);
+  const double g_mid = TrackpadEngine::pointer_gain_for_speed_mm_s(120.0);
+  const double g_fast = TrackpadEngine::pointer_gain_for_speed_mm_s(500.0);
+  CHECK(g_slow >= 0.8 && g_slow <= 1.0);
+  CHECK(g_mid > 1.0 && g_mid <= 3.2);
+  CHECK(g_fast > g_mid && g_fast <= 4.5);
+
+  CHECK(injector.inject(make_tp(InputKind::TouchDown, 1, 0.20F, 0.50F, 1'000'000)));
+  // Micro-movements that accumulate remainder before crossing integer pixel.
+  CHECK(injector.inject(make_tp(InputKind::TouchMove, 1, 0.201F, 0.50F, 1'016'000)));
+  CHECK(injector.inject(make_tp(InputKind::TouchMove, 1, 0.205F, 0.50F, 1'032'000)));
+  CHECK(injector.inject(make_tp(InputKind::TouchMove, 1, 0.35F, 0.50F, 1'048'000)));
+  CHECK(!sink.relative_moves.empty());
+  CHECK(sink.relative_moves.back().first > 0);
+  // Cancel cleanly without triggering tap.
+  CHECK(injector.inject(make_tp(InputKind::TouchCancel, 1, 0.35F, 0.50F, 1'060'000)));
+
+  // 2. Single tap -> Left click, then tap-and-drag -> LeftDown + relative drag +
+  // 150ms grace release.
+  sink.button_events.clear();
+  sink.relative_moves.clear();
+  CHECK(injector.inject(make_tp(InputKind::TouchDown, 1, 0.50F, 0.50F, 2'000'000)));
+  CHECK(injector.inject(make_tp(InputKind::TouchUp, 1, 0.501F, 0.501F, 2'080'000)));
+  CHECK(sink.button_events.size() == 2U);
+  CHECK(sink.button_events[0].first == MouseButtonKind::Left &&
+        sink.button_events[0].second == true);
+  CHECK(sink.button_events[1].first == MouseButtonKind::Left &&
+        sink.button_events[1].second == false);
+
+  sink.button_events.clear();
+  CHECK(injector.inject(make_tp(InputKind::TouchDown, 1, 0.50F, 0.50F, 2'160'000), 2.160));
+  CHECK(injector.inject(make_tp(InputKind::TouchMove, 1, 0.55F, 0.52F, 2'180'000), 2.180));
+  CHECK(sink.button_events.size() == 1U &&
+        sink.button_events[0].first == MouseButtonKind::Left &&
+        sink.button_events[0].second == true);
+  CHECK(injector.inject(make_tp(InputKind::TouchUp, 1, 0.55F, 0.52F, 2'220'000), 2.220));
+  // Within 150ms grace: left button stays held.
+  injector.tick(2.300);
+  CHECK(sink.button_events.size() == 1U);
+  // Past 150ms grace: left button releases.
+  injector.tick(2.380);
+  CHECK(sink.button_events.size() == 2U && sink.button_events[1].second == false);
+
+  // 3. Sequential 2->1->0 two-finger tap -> Right click.
+  sink.button_events.clear();
+  CHECK(injector.inject(make_tp(InputKind::TouchDown, 1, 0.40F, 0.40F, 3'000'000, false, 2)));
+  CHECK(injector.inject(make_tp(InputKind::TouchDown, 2, 0.45F, 0.40F, 3'010'000, true, 2)));
+  CHECK(injector.inject(make_tp(InputKind::TouchUp, 1, 0.40F, 0.40F, 3'080'000, false, 1)));
+  CHECK(injector.inject(make_tp(InputKind::TouchMove, 2, 0.45F, 0.40F, 3'080'000, true, 1)));
+  CHECK(injector.inject(make_tp(InputKind::TouchUp, 2, 0.45F, 0.40F, 3'100'000, true, 0)));
+  CHECK(sink.button_events.size() == 2U);
+  CHECK(sink.button_events[0].first == MouseButtonKind::Right &&
+        sink.button_events[0].second == true);
+  CHECK(sink.button_events[1].first == MouseButtonKind::Right &&
+        sink.button_events[1].second == false);
+
+  // 4. Two-finger high-res sub-120 scroll + 120Hz inertia + instant brake on TouchDown.
+  sink.wheel_deltas.clear();
+  CHECK(injector.inject(make_tp(InputKind::TouchDown, 1, 0.50F, 0.80F, 4'000'000, false, 2), 4.000));
+  CHECK(injector.inject(make_tp(InputKind::TouchDown, 2, 0.55F, 0.80F, 4'000'000, true, 2), 4.000));
+  CHECK(injector.inject(make_tp(InputKind::TouchMove, 1, 0.50F, 0.72F, 4'016'000, false, 2), 4.016));
+  CHECK(injector.inject(make_tp(InputKind::TouchMove, 2, 0.55F, 0.72F, 4'016'000, true, 2), 4.016));
+  CHECK(injector.inject(make_tp(InputKind::TouchMove, 1, 0.50F, 0.62F, 4'032'000, false, 2), 4.032));
+  CHECK(injector.inject(make_tp(InputKind::TouchMove, 2, 0.55F, 0.62F, 4'032'000, true, 2), 4.032));
+  CHECK(!sink.wheel_deltas.empty());
+  bool saw_sub_120_delta = false;
+  for (const auto& [wx, wy] : sink.wheel_deltas) {
+    (void)wx;
+    if (wy != 0 && std::abs(wy) < 120) {
+      saw_sub_120_delta = true;
+    }
+  }
+  CHECK(saw_sub_120_delta);
+  CHECK(injector.inject(make_tp(InputKind::TouchUp, 1, 0.50F, 0.62F, 4'040'000, false, 0), 4.040));
+  CHECK(injector.inject(make_tp(InputKind::TouchUp, 2, 0.55F, 0.62F, 4'040'000, true, 0), 4.040));
+  CHECK(injector.has_active_momentum());
+  const std::size_t before_inertia = sink.wheel_deltas.size();
+  injector.tick(4.060);
+  CHECK(sink.wheel_deltas.size() > before_inertia);
+  // Instant brake on any TouchDown:
+  CHECK(injector.inject(make_tp(InputKind::TouchDown, 3, 0.50F, 0.50F, 4'065'000, true, 1), 4.065));
+  CHECK(!injector.has_active_momentum());
+  CHECK(injector.inject(make_tp(InputKind::TouchCancel, 3, 0.50F, 0.50F, 4'070'000, true, 0), 4.070));
+
+  // 5. Three-finger swipe up -> TaskView (Win+Tab).
+  sink.shortcuts.clear();
+  CHECK(injector.inject(make_tp(InputKind::TouchDown, 1, 0.3F, 0.7F, 5'000'000, false, 3)));
+  CHECK(injector.inject(make_tp(InputKind::TouchDown, 2, 0.5F, 0.7F, 5'000'000, false, 3)));
+  CHECK(injector.inject(make_tp(InputKind::TouchDown, 3, 0.7F, 0.7F, 5'000'000, true, 3)));
+  CHECK(injector.inject(make_tp(InputKind::TouchMove, 1, 0.3F, 0.3F, 5'020'000, false, 3)));
+  CHECK(injector.inject(make_tp(InputKind::TouchMove, 2, 0.5F, 0.3F, 5'020'000, false, 3)));
+  CHECK(injector.inject(make_tp(InputKind::TouchMove, 3, 0.7F, 0.3F, 5'020'000, true, 3)));
+  CHECK(sink.shortcuts.size() == 1U &&
+        sink.shortcuts[0] == ShortcutKey::TaskView);
+  CHECK(injector.inject(make_tp(InputKind::TouchCancel, 1, 0.3F, 0.3F, 5'030'000, true, 0)));
+
+  // 6. HID Usage ID -> Windows ScanCode + Consumer VK + Modifier Snapshot
+  // self-healing + ReleaseAll on disconnect.
+  sink.scancode_events.clear();
+  sink.vk_events.clear();
+  InputEvent shift_down{};
+  shift_down.kind = InputKind::Key;
+  shift_down.keycode = 0xE1;  // Left Shift -> scan 0x2A, ext=false
+  shift_down.flags = kKeyFlagDown | kKeyModShift;
+  CHECK(injector.inject(shift_down));
+  CHECK(sink.scancode_events.size() == 1U &&
+        sink.scancode_events[0].scancode == 0x2AU &&
+        !sink.scancode_events[0].extended && sink.scancode_events[0].down);
+
+  // Missed Shift-Up simulated: A-Down arrives with modifier snapshot == 0!
+  // Self-healing must emit Left/Right Shift KeyUp before/alongside A.
+  InputEvent a_down{};
+  a_down.kind = InputKind::Key;
+  a_down.keycode = 0x04;  // A -> scan 0x1E
+  a_down.flags = kKeyFlagDown;
+  CHECK(injector.inject(a_down));
+  bool saw_shift_healed = false;
+  for (const auto& ev : sink.scancode_events) {
+    if (ev.scancode == 0x2AU && !ev.down) {
+      saw_shift_healed = true;
+    }
+  }
+  CHECK(saw_shift_healed);
+
+  // Consumer Volume Up (0xE9 -> VK_VOLUME_UP 0xAF).
+  InputEvent vol_up{};
+  vol_up.kind = InputKind::Key;
+  vol_up.keycode = 0xE9;
+  vol_up.flags = kKeyFlagDown | kKeyFlagConsumerPage;
+  CHECK(injector.inject(vol_up));
+  CHECK(sink.vk_events.size() == 1U && sink.vk_events[0].first == 0xAFU &&
+        sink.vk_events[0].second == true);
+
+  // ReleaseAll clears A (0x1E) and VolumeUp (0xAF).
+  sink.scancode_events.clear();
+  sink.vk_events.clear();
+  InputEvent rel_all{};
+  rel_all.kind = InputKind::Key;
+  rel_all.flags = kKeyFlagReleaseAll;
+  rel_all.keycode = 0;
+  CHECK(injector.inject(rel_all));
+  bool released_a = false;
+  for (const auto& ev : sink.scancode_events) {
+    if (ev.scancode == 0x1EU && !ev.down) {
+      released_a = true;
+    }
+  }
+  CHECK(released_a);
+  CHECK(sink.vk_events.size() == 1U && sink.vk_events[0].first == 0xAFU &&
+        sink.vk_events[0].second == false);
+
+  // 7. One-Euro position filter responsiveness: steady 120Hz motion delivers
+  // unattenuated pointer deltas within 5 frames.
+  sink.relative_moves.clear();
+  CHECK(injector.inject(
+      make_tp(InputKind::TouchDown, 1, 0.20F, 0.50F, 6'000'000), 100.0));
+  int last_dx = 0;
+  for (int step = 1; step <= 5; ++step) {
+    const float nx = 0.20F + static_cast<float>(step) * 0.01F;
+    CHECK(injector.inject(
+        make_tp(InputKind::TouchMove, 1, nx, 0.50F,
+                6'000'000ULL + static_cast<std::uint64_t>(step) * 8'333ULL),
+        100.0 + static_cast<double>(step) * 0.008333));
+    if (!sink.relative_moves.empty()) {
+      last_dx = sink.relative_moves.back().first;
+    }
+  }
+  CHECK(last_dx >= 10);
+  CHECK(injector.inject(
+      make_tp(InputKind::TouchCancel, 1, 0.25F, 0.50F, 6'050'000), 100.05));
+
+  // 8. Mismatched clock epochs: client ts (500s) vs host tick() clock (10s).
+  sink.wheel_deltas.clear();
+  CHECK(injector.inject(
+      make_tp(InputKind::TouchDown, 1, 0.50F, 0.80F, 500'000'000, false, 2),
+      10.0));
+  CHECK(injector.inject(
+      make_tp(InputKind::TouchDown, 2, 0.55F, 0.80F, 500'000'000, true, 2),
+      10.0));
+  CHECK(injector.inject(
+      make_tp(InputKind::TouchMove, 1, 0.50F, 0.65F, 500'016'000, false, 2),
+      10.016));
+  CHECK(injector.inject(
+      make_tp(InputKind::TouchMove, 2, 0.55F, 0.65F, 500'016'000, true, 2),
+      10.016));
+  CHECK(injector.inject(
+      make_tp(InputKind::TouchUp, 1, 0.50F, 0.65F, 500'025'000, false, 0),
+      10.025));
+  CHECK(injector.inject(
+      make_tp(InputKind::TouchUp, 2, 0.55F, 0.65F, 500'025'000, true, 0),
+      10.025));
+  CHECK(injector.has_active_momentum());
+  const std::size_t wheel_before_epoch_tick = sink.wheel_deltas.size();
+  injector.tick(10.045);
+  CHECK(sink.wheel_deltas.size() > wheel_before_epoch_tick);
+  CHECK(injector.inject(
+      make_tp(InputKind::TouchCancel, 1, 0.50F, 0.65F, 500'050'000, true, 0),
+      10.05));
+
+  // 9. Single-finger press-and-hold drag (~0.30s stationary): emits a single
+  // LeftDown without a preceding click (preventing WM_NCLBUTTONDBLCLK titlebar
+  // maximize on Windows), drags cleanly, and releases immediately on TouchUp.
+  sink.button_events.clear();
+  sink.relative_moves.clear();
+  CHECK(injector.inject(
+      make_tp(InputKind::TouchDown, 1, 0.40F, 0.50F, 600'000'000), 20.00));
+  injector.tick(20.15);
+  CHECK(sink.button_events.empty());
+  injector.tick(20.32);
+  CHECK(sink.button_events.size() == 1U);
+  CHECK(sink.button_events[0].first == MouseButtonKind::Left &&
+        sink.button_events[0].second == true);
+  CHECK(injector.inject(
+      make_tp(InputKind::TouchMove, 1, 0.55F, 0.52F, 600'350'000), 20.35));
+  CHECK(!sink.relative_moves.empty());
+  CHECK(sink.button_events.size() == 1U);
+  CHECK(injector.inject(
+      make_tp(InputKind::TouchUp, 1, 0.55F, 0.52F, 600'400'000), 20.40));
+  CHECK(sink.button_events.size() == 2U);
+  CHECK(sink.button_events[1].first == MouseButtonKind::Left &&
+        sink.button_events[1].second == false);
+
+  // Moving >= 2mm before 0.30s cancels hold-drag eligibility (normal cursor move).
+  sink.button_events.clear();
+  CHECK(injector.inject(
+      make_tp(InputKind::TouchDown, 2, 0.30F, 0.50F, 601'000'000), 21.00));
+  CHECK(injector.inject(
+      make_tp(InputKind::TouchMove, 2, 0.35F, 0.50F, 601'050'000), 21.05));
+  injector.tick(21.40);
+  CHECK(sink.button_events.empty());
+  CHECK(injector.inject(
+      make_tp(InputKind::TouchUp, 2, 0.35F, 0.50F, 601'420'000), 21.42));
+  CHECK(sink.button_events.empty());
+}
+
 }  // namespace
 
 int main() {
@@ -1008,6 +1303,7 @@ int main() {
   test_annex_b_vcl_detection_filters_parameter_sets();
   test_session_link_video_congestion_probe();
   test_virtual_display_selection_and_mode_change_guard();
+  test_windows_trackpad_engine_physics_and_hid_keyboard();
   if (failures != 0) {
     return 1;
   }

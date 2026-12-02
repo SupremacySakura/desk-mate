@@ -52,7 +52,12 @@ ProtocolError error(ErrorCode code, ErrorAction action, std::string_view detail)
 
 bool is_known_control_opcode(std::uint8_t value) {
   return value >= static_cast<std::uint8_t>(ControlOpcode::ClientHello) &&
-         value <= static_cast<std::uint8_t>(ControlOpcode::ProtocolError);
+         value <= static_cast<std::uint8_t>(ControlOpcode::SetWorkMode);
+}
+
+bool is_known_work_mode(std::uint8_t value) {
+  return value >= static_cast<std::uint8_t>(WorkMode::ExtendedDisplay) &&
+         value <= static_cast<std::uint8_t>(WorkMode::MirrorDisplay);
 }
 
 bool is_known_input_kind(std::uint8_t value) {
@@ -300,6 +305,72 @@ Result<ControlMessage> decode_control_payload(std::span<const std::uint8_t> payl
   return Result<ControlMessage>::success(std::move(message));
 }
 
+Result<std::vector<std::uint8_t>> encode_set_work_mode(
+    const SetWorkModeMessage& message) {
+  const auto mode = static_cast<std::uint8_t>(message.mode);
+  if (!is_known_work_mode(mode)) {
+    return Result<std::vector<std::uint8_t>>::failure(error(
+        ErrorCode::InvalidLocalArgument, ErrorAction::RejectLocalArgument,
+        "work mode is not defined in protocol revision 1"));
+  }
+  return Result<std::vector<std::uint8_t>>::success(
+      std::vector<std::uint8_t>{mode, message.flags});
+}
+
+Result<SetWorkModeMessage> decode_set_work_mode(
+    std::span<const std::uint8_t> body) {
+  if (body.size() != 2) {
+    return Result<SetWorkModeMessage>::failure(error(
+        ErrorCode::InvalidControlPayload, ErrorAction::DiscardMessage,
+        "SET_WORK_MODE body must be exactly two bytes"));
+  }
+  if (!is_known_work_mode(body[0])) {
+    return Result<SetWorkModeMessage>::failure(error(
+        ErrorCode::InvalidControlPayload, ErrorAction::DiscardMessage,
+        "SET_WORK_MODE specifies an unknown work mode"));
+  }
+  return Result<SetWorkModeMessage>::success(
+      SetWorkModeMessage{static_cast<WorkMode>(body[0]), body[1]});
+}
+
+std::string_view work_mode_name(WorkMode mode) noexcept {
+  switch (mode) {
+    case WorkMode::ExtendedDisplay:
+      return "extended_display";
+    case WorkMode::KeyboardTrackpad:
+      return "keyboard_trackpad";
+    case WorkMode::MirrorDisplay:
+      return "mirror_display";
+  }
+  return "unknown";
+}
+
+std::string_view host_os_name(HostOs os) noexcept {
+  switch (os) {
+    case HostOs::Unknown:
+      return "unknown";
+    case HostOs::MacOS:
+      return "macos";
+    case HostOs::Windows:
+      return "windows";
+  }
+  return "unknown";
+}
+
+std::string_view trackpad_backend_name(TrackpadBackend backend) noexcept {
+  switch (backend) {
+    case TrackpadBackend::Unknown:
+      return "unknown";
+    case TrackpadBackend::NativeVirtualHid:
+      return "native_virtual_hid";
+    case TrackpadBackend::QuartzCompatible:
+      return "quartz_compatible";
+    case TrackpadBackend::SimulatedPhysics:
+      return "simulated_physics";
+  }
+  return "unknown";
+}
+
 bool is_supported_message_type(std::uint8_t type) {
   return type == static_cast<std::uint8_t>(MessageType::Video) ||
          type == static_cast<std::uint8_t>(MessageType::Audio) ||
@@ -416,10 +487,11 @@ Result<std::vector<std::uint8_t>> encode_input_payload(
         error(ErrorCode::InvalidLocalArgument, ErrorAction::RejectLocalArgument,
               "input coordinates must be finite"));
   }
-  if (event.kind == InputKind::Key && event.keycode == 0) {
+  if (event.kind == InputKind::Key && event.keycode == 0 &&
+      (event.flags & kKeyFlagReleaseAll) == 0) {
     return Result<std::vector<std::uint8_t>>::failure(
         error(ErrorCode::InvalidLocalArgument, ErrorAction::RejectLocalArgument,
-              "key events require a non-zero keycode"));
+              "key events require a non-zero keycode unless ReleaseAll is set"));
   }
 
   std::vector<std::uint8_t> payload(kInputPayloadSize, 0);

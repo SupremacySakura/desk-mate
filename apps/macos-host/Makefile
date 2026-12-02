@@ -20,6 +20,7 @@ BRIDGE_OBJECTS := $(patsubst $(ROOT)/Sources/%.cpp,$(OBJ_DIR)/%.o,$(BRIDGE_SOURC
 OBJC_OBJECT := $(OBJ_DIR)/DMVirtualDisplay.o
 HID_OBJC_OBJECT := $(OBJ_DIR)/DMVirtualHID.o
 USB_BYTE_IO_TEST := $(OBJ_DIR)/usb-byte-io-test
+TRACKPAD_KEYBOARD_TEST := $(OBJ_DIR)/trackpad-keyboard-test
 
 SWIFT_SOURCES := $(wildcard $(ROOT)/Sources/*.swift)
 BRIDGE_HEADER := $(ROOT)/Sources/include/DeskMateBridge.h
@@ -152,9 +153,19 @@ $(USB_BYTE_IO_TEST): $(ROOT)/tests/usb_byte_io_test.cpp $(BRIDGE_OBJECTS) $(ROOT
 	@xcrun --sdk macosx clang++ $(CORE_FLAGS) "$<" $(BRIDGE_OBJECTS) $(CORE_OBJECTS) \
 		-L"$(LIBUSB_PREFIX)/lib" -lusb-1.0 -Wl,-rpath,"$(LIBUSB_PREFIX)/lib" -o "$@"
 
-test: app $(USB_BYTE_IO_TEST)
+$(TRACKPAD_KEYBOARD_TEST): $(ROOT)/tests/trackpad_keyboard_test.swift $(ROOT)/Sources/TrackpadKeyboardInjector.swift | $(OBJ_DIR) $(MODULE_CACHE)
+	@CLANG_MODULE_CACHE_PATH="$(MODULE_CACHE)/clang" \
+		SWIFT_MODULE_CACHE_PATH="$(MODULE_CACHE)/swift" \
+		$(SWIFTC) -sdk "$(SDK)" -target "$(SWIFT_TARGET)" -swift-version 5 \
+		-module-cache-path "$(MODULE_CACHE)/swift" -O \
+		-framework CoreGraphics -framework Foundation \
+		-parse-as-library -o "$@" \
+		"$(ROOT)/Sources/TrackpadKeyboardInjector.swift" "$<"
+
+test: app $(USB_BYTE_IO_TEST) $(TRACKPAD_KEYBOARD_TEST)
 	@EXPECTED_ARCH="$(ARCH)" bash "$(ROOT)/tests/contract.sh" "$(APP)"
 	@"$(USB_BYTE_IO_TEST)"
+	@"$(TRACKPAD_KEYBOARD_TEST)"
 
 list-displays: app
 	@"$(BIN)" --list-displays

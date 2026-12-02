@@ -5,11 +5,13 @@ import { StudioGlyph } from './StudioGlyph';
 export struct SettingsCategoryIcon {
   @Prop category: SettingsCategory = 'video';
   @Prop active: boolean = false;
-  @StorageProp('deskMateDarkMode') darkMode: boolean = false;
 
   private glyphName(): string {
     if (this.category === 'display') {
       return 'display';
+    }
+    if (this.category === 'input') {
+      return 'touch';
     }
     if (this.category === 'perf') {
       return 'performance';
@@ -21,9 +23,7 @@ export struct SettingsCategoryIcon {
   }
 
   private glyphColor(): ResourceColor {
-    return this.active
-      ? (this.darkMode ? '#4F8BFF' : '#2563EB')
-      : (this.darkMode ? '#A1A1AA' : '#5A5A60');
+    return this.active ? $r('app.color.dm_accent') : $r('app.color.dm_ink_secondary');
   }
 
   build() {

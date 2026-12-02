@@ -38,6 +38,43 @@ void dm_bridge_set_auto_match_resolution(DMBridge *bridge, int32_t enabled) {
   bridge->auto_match_resolution.store(enabled != 0);
 }
 
+void dm_bridge_set_host_name(DMBridge *bridge, const char *host_name) {
+  if (bridge == nullptr) {
+    return;
+  }
+  std::lock_guard lock(bridge->host_identity_mutex);
+  bridge->host_display_name = host_name != nullptr ? host_name : "";
+}
+
+void dm_bridge_set_host_capabilities(DMBridge *bridge, uint8_t host_os,
+                                     uint8_t trackpad_backend,
+                                     uint16_t input_capabilities) {
+  if (bridge == nullptr) {
+    return;
+  }
+  deskmate::protocol::HostCapabilities caps;
+  caps.host_os = static_cast<deskmate::protocol::HostOs>(host_os);
+  caps.trackpad_backend =
+      static_cast<deskmate::protocol::TrackpadBackend>(trackpad_backend);
+  caps.input_capabilities = input_capabilities;
+  {
+    std::lock_guard lock(bridge->host_identity_mutex);
+    bridge->host_capabilities = caps;
+  }
+  const auto links = snapshot_links(bridge);
+  for (const auto &link : links) {
+    std::lock_guard lock(link->session_mutex);
+    if (link->session != nullptr) {
+      link->session->set_host_capabilities(caps);
+    }
+  }
+}
+
+int32_t dm_bridge_link_work_mode(DMBridge *bridge, uint64_t link_id) {
+  auto link = find_link(bridge, link_id);
+  return link != nullptr ? link->cached_work_mode.load() : 1;
+}
+
 void dm_bridge_set_log(DMBridge *bridge, DMLogCallback callback, void *context) {
   if (bridge == nullptr) {
     return;
@@ -248,6 +285,7 @@ int32_t dm_bridge_take_input_for_link(DMBridge *bridge, uint64_t link_id,
     out[index].dx = event.dx;
     out[index].dy = event.dy;
     out[index].keycode = event.keycode;
+    out[index].timestamp_us = event.timestamp_us;
     link->pending_inputs.pop_front();
   }
   link->input_events.fetch_add(static_cast<std::uint64_t>(count));

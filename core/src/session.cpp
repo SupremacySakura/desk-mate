@@ -475,16 +475,29 @@ void EndpointCore::maybe_send_heartbeat() {
     return;
   }
   const std::uint64_t now = clock_.now_ns();
+  const std::uint64_t interval = heartbeat_interval_ns();
+  const std::uint64_t max_next = saturating_add(now, interval);
+  if (next_heartbeat_ns_ > max_next) {
+    next_heartbeat_ns_ = max_next;
+  }
   if (now < next_heartbeat_ns_) {
     return;
   }
   queue_control(ControlOpcode::Heartbeat, 0, 0, {}, 0);
-  next_heartbeat_ns_ = saturating_add(now, kHeartbeatIntervalNs);
+  next_heartbeat_ns_ = saturating_add(now, interval);
 }
 
 void EndpointCore::flush() {
   while (!outbound_.empty()) {
     auto& packet = outbound_.front();
+    if (write_offset_ == 0 && outbound_.size() >= 2 && packet.size() < 4096U) {
+      constexpr std::size_t kMaxCoalescedWriteBytes = 4096U;
+      while (outbound_.size() >= 2 &&
+             packet.size() + outbound_[1].size() <= kMaxCoalescedWriteBytes) {
+        packet.insert(packet.end(), outbound_[1].begin(), outbound_[1].end());
+        outbound_.erase(outbound_.begin() + 1);
+      }
+    }
     const std::span<const std::uint8_t> remaining(
         packet.data() + write_offset_, packet.size() - write_offset_);
     const IoResult result = io_.write(remaining);
@@ -782,6 +795,48 @@ Result<StreamProfile> decode_stream_profile(
                            "stream profile contains an invalid value"));
   }
   return Result<StreamProfile>::success(profile);
+}
+
+Result<std::vector<std::uint8_t>> encode_stream_prepare_body(
+    const StreamProfile& profile,
+    const std::optional<HostCapabilities>& host_capabilities) {
+  auto base = encode_stream_profile(profile);
+  if (!base) {
+    return base;
+  }
+  if (host_capabilities.has_value()) {
+    auto& bytes = base.value();
+    bytes.reserve(13);
+    bytes.push_back(static_cast<std::uint8_t>(host_capabilities->host_os));
+    bytes.push_back(
+        static_cast<std::uint8_t>(host_capabilities->trackpad_backend));
+    detail::append_u16(bytes, host_capabilities->input_capabilities);
+  }
+  return base;
+}
+
+Result<DecodedStreamPrepare> decode_stream_prepare_body(
+    std::span<const std::uint8_t> bytes) {
+  if (bytes.size() != 9 && bytes.size() != 13) {
+    return Result<DecodedStreamPrepare>::failure(
+        detail::wire_error(ErrorCode::InvalidControlPayload,
+                           "stream prepare body has an unexpected size"));
+  }
+  const auto profile = decode_stream_profile(bytes.first(9));
+  if (!profile) {
+    return Result<DecodedStreamPrepare>::failure(profile.error());
+  }
+  DecodedStreamPrepare decoded;
+  decoded.profile = profile.value();
+  if (bytes.size() == 13) {
+    HostCapabilities caps;
+    caps.host_os = static_cast<HostOs>(bytes[9]);
+    caps.trackpad_backend = static_cast<TrackpadBackend>(bytes[10]);
+    caps.input_capabilities =
+        static_cast<std::uint16_t>(detail::read_u16(bytes, 11));
+    decoded.host_capabilities = caps;
+  }
+  return Result<DecodedStreamPrepare>::success(std::move(decoded));
 }
 
 }  // namespace deskmate::protocol

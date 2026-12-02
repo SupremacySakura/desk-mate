@@ -585,6 +585,19 @@ napi_value NoteLifecycle(napi_env env, napi_callback_info info)
     return Boolean(env, true);
 }
 
+napi_value SetWorkMode(napi_env env, napi_callback_info info)
+{
+    std::size_t argc = 1;
+    napi_value argv[1] = {nullptr};
+    std::int32_t mode = 0;
+    if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) != napi_ok ||
+        argc < 1 || napi_get_value_int32(env, argv[0], &mode) != napi_ok) {
+        return Boolean(env, false);
+    }
+    return Boolean(
+        env, deskmate::device::DeviceEngine::Instance().SetWorkMode(mode));
+}
+
 napi_value SetPreferredCodec(napi_env env, napi_callback_info info)
 {
     std::size_t argc = 1;
@@ -725,6 +738,8 @@ napi_value Init(napi_env env, napi_value exports)
         {"sendInput", nullptr, SendInput, nullptr, nullptr, nullptr,
          napi_default, nullptr},
         {"noteLifecycle", nullptr, NoteLifecycle, nullptr, nullptr, nullptr,
+         napi_default, nullptr},
+        {"setWorkMode", nullptr, SetWorkMode, nullptr, nullptr, nullptr,
          napi_default, nullptr},
         {"setPreferredCodec", nullptr, SetPreferredCodec, nullptr, nullptr,
          nullptr, napi_default, nullptr},

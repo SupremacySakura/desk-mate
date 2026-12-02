@@ -34,9 +34,9 @@ macOS Host (apps/macos-host)             HarmonyOS Client (apps/harmonyos-client
 
 | 模块 | 职责与已实现行为 |
 | --- | --- |
-| **线缆编解码（`protocol.hpp/.cpp`）** | 显式小端 32 字节协议头（魔数 `DM` / `0x44 0x4D`、`version=1`、`session_nonce`、`video_stream_id`、`seq`、`timestamp_us`）；单包上限 64 KiB；控制/输入/校时消息禁止分片且载荷上限 4096 B；输入载荷固定 28 字节（支持多指触点帧标志与归一化坐标）。 |
+| **线缆编解码（`protocol.hpp/.cpp`）** | 显式小端 32 字节协议头（魔数 `DM` / `0x44 0x4D`、`version=1`、`session_nonce`、`video_stream_id`、`seq`、`timestamp_us`）；单包上限 64 KiB；控制/输入/校时消息禁止分片且载荷上限 4096 B；输入载荷固定 28 字节（支持多指触点帧标志、独立触控板标志 `kInputFlagTrackpadSurface`、USB HID 键盘/Consumer flags 与 `Header.timestamp_us` 客户端单调时间戳透传）。 |
 | **流式拆包与重组（`message_stream`）** | 支持任意切片与粘包；视频最多 64 分片（最大 4 MiB/帧），检测乱序、重复与不连续；在任何大内存分配前完成头部合法性与长度校验。 |
-| **会话状态机（`session`）** | `CLIENT_HELLO → STREAM_PREPARE → STREAM_READY → STREAM_COMMIT → STREAM_COMMITTED → 首个匹配 IDR`；按能力交集协商编码器/像素格式/分辨率；支持 `Pause/PauseAck`、`Resume`、两阶段运行中重配（失败回滚保留旧流）、1 秒心跳与 3 秒失联检测、锁屏/睡眠/权限撤销独立降级状态、以及 `0x05` 四时间戳 RTT/漂移估算。 |
+| **会话状态机（`session`）** | `CLIENT_HELLO → STREAM_PREPARE → STREAM_READY → STREAM_COMMIT → STREAM_COMMITTED → 首个匹配 IDR`；`STREAM_PREPARE` 支持 `kClientConfigFlagExtendedPrepare (0x0100)` 向后兼容扩展 4 字节 `HostCapabilities` 尾部；支持 `SetWorkMode (0x0C)` 在不断连下热切换 `ExtendedDisplay` / `KeyboardTrackpad`（保持 `Streaming` 态并暂停音视频推流，切回时强制发送 IDR）、`Pause/PauseAck`、`Resume`、两阶段运行中重配、1 秒心跳与 3 秒失联检测、锁屏/睡眠/权限撤销独立降级状态、以及 `0x05` 四时间戳 RTT/漂移估算。 |
 | **优先级发送与恢复（`scheduler` / `recovery`）** | 控制、输入与校时消息在视频分片边界优先发送；拥塞（待发字节超限或未发帧年龄超限）时仅在完整 GOP 边界丢弃尚未开始发送的旧帧并请求新 IDR；接收端 `DeviceRecoveryGate` 维护 `recovery_id` 与 150 ms 重试去抖，旧代际 P 帧不进入解码器，故障期间冻结并保留 **Last Good Frame**。 |
 
 ---
@@ -45,7 +45,7 @@ macOS Host (apps/macos-host)             HarmonyOS Client (apps/harmonyos-client
 
 ### 3.1 多设备 USB-C AOA 中心（`Bridge.cpp`）
 
-- **设备识别与切换**：后台 `discovery_main` 持续扫描多个 USB 端口上的 HDC（`12d1:5000`）与 AOA（`18d1:2d00..2d05`）设备，利用 `serial` 与 USB 物理端口路径（`port_path`）联合缓存设备身份，避免无序列号设备并发重枚举时身份冲突；对未授权或被拦截的设备在本地阻断而不影响其他端口设备。
+- **设备识别与切换**：后台 `discovery_main` 持续扫描多个 USB 端口上的 HDC（`12d1:5000`）与 AOA（`18d1:2d00..2d05`）设备，利用 `serial` 与 USB 物理端口路径（`port_path`）联合缓存设备身份，避免无序列号设备并发重枚举时身份冲突；对未授权或被拦截的设备在本地阻断而不影响其他端口设备。AOA `SEND_STRING(52)` 握手会基于 `gethostuuid` 透传确定性的主机 `serialNumber`（`dm:v1:macos:<hash16>`）与真实电脑名 `description`（`DeskMate · <主机名>`），供客户端精准区分并持久化多台电脑连接历史。
 - **独立全双工链路（`DeviceLink`）**：每台设备拥有独立的 `libusb_device_handle`、独立 `rx_loop()` 读线程（QOS `USER_INTERACTIVE`）与 `link_worker` 发送泵线程、独立 `HostSession` 与视频/输入队列。
 - **关键驱动兼容策略**：
   - 视频分片载荷上限固定为 **12 KiB**（含 32 B 头部低于 HarmonyOS 配件驱动 16 KiB 读缓冲上限，避免截断丢包）。
@@ -59,16 +59,24 @@ macOS Host (apps/macos-host)             HarmonyOS Client (apps/harmonyos-client
 - **非重叠拓扑排布**：支持**右侧、左侧、上方、下方**四个方位，并记忆每台已配对设备的默认方位；同侧接入多块副屏时通过单次原子 `CGBeginDisplayConfiguration` 自动向外顺延或并排对齐，确保副屏之间与主屏互不重叠。
 - **低延迟采集与硬编码**：按 `displayID` 隔离 `ScreenCaptureKit` 回调队列，关闭音频捕获，经 Apple `VideoToolbox`（`HEVC` / `H.264`、RealTime、禁止 B 帧、按需强制 IDR 拼装 VPS/SPS/PPS）输出 Annex-B 码流；关键帧请求轮询独立以 30 Hz 运行，避免被 UI 定时器阻塞。
 
-### 3.3 四模式反向触控与权限控制（`TouchInputMode.swift`、`InputInjector.swift`、`DMVirtualHID.m`）
+### 3.3 四模式反向触控与键鼠引擎（`TouchInputMode.swift`、`InputInjector.swift`、`TrackpadKeyboardInjector.swift`、`DMVirtualHID.m`）
 
 - 每条 `DeviceChannel` 拥有独立的 `TouchInputEngine` 状态机并映射到对应显示器的全局 CoreGraphics `bounds`，实现多台设备各自在自身扩展屏幕内的独立操作。
-- 支持四种模式：**原生屏幕触控（实验性）**、**虚拟妙控板（实验性）**、**兼容手势映射（默认）**、**仅单点触控**；前两者在签名具备 `IOHIDUserDevice` Virtual HID 权限时启用原生通路，否则自动无感回退到 CoreGraphics / 相对触控板手势映射。
+- 支持四种副屏触控模式：**原生屏幕触控（实验性）**、**虚拟妙控板（实验性）**、**兼容手势映射（默认）**、**仅单点触控**；前两者在签名具备 `IOHIDUserDevice` Virtual HID 权限时启用原生通路，否则自动无感回退到 CoreGraphics / 相对触控板手势映射。
+- **键盘与触控板模式（`TrackpadKeyboardInjector.swift`）**：收到 `kInputFlagTrackpadSurface` 帧时，具备虚拟 HID 权限优先走 `dispatchVirtualTrackpadHID` 原生妙控板管线；否则降级至 `QuartzCompatible` 相对引擎（One-Euro 滤波 + 分段 S 曲线加速度、带 `CGScrollPhase` / 120 Hz `CGMomentumScrollPhase` 的像素级滚动与落指即刹、三指 macOS 手势快捷键、轻拍/右键/双击拖移）。`InputKind::Key` 统一解码 USB HID Page `0x07`（Carbon `CGKeyCode`）与 Consumer Page `0x0C`（`NX_SYSDEFINED` 媒体键），具备修饰键快照自愈、断连/休眠/切模式自动 `ReleaseAll` 及虚拟显示器保活（暂停推流而不销毁 `CGVirtualDisplay`）。
 - 提供辅助功能「一键获取」（弹窗注册并直达系统设置）与「重置旧授权」（`tccutil reset Accessibility`）。
 
 ### 3.4 桌面工作台界面与生命周期（`HostWindow.swift`、`MenuBarPopover.swift`、`StartupServiceManager.swift`、`PairedDeviceStore.swift`）
 
 - 采用 **Alabaster Studio** 视觉体系（主窗口包含交互式多副屏拓扑布局、在线副屏列表与各自方位/FPS 卡片、已配对设备管理、启动行为/登录项设置与运行诊断日志；菜单栏提供轻量快控浮窗）。
 - 监听系统锁屏/解锁与睡眠/唤醒通知（`NSWorkspace` / `DistributedNotificationCenter`），异常或停止服务时立即停止编码并销毁由 DeskMate 创建的虚拟显示器，防止窗口滞留或残留幽灵副屏。
+
+### 3.5 Windows Host 键盘与触控板引擎（`apps/windows-host/src/trackpad_engine.cpp`、`input_injector.cpp`）
+
+- **AOA 主机身份透传**：Windows 端在 AOA 握手阶段同样基于系统 `MachineGuid` 与电脑名透传确定性 `serialNumber`（`dm:v1:windows:<hash16>`）及 `description`（`DeskMate · <主机名>`），确保多电脑接入与历史记录识别一致。
+- **纯用户态物理触控引擎（`TrackpadEngine`）**：不依赖 Windows Precision Touchpad 驱动，将 `kInputFlagTrackpadSurface` 归一化触点换算至 120×72 mm 等效物理尺寸，经 One-Euro 低通滤波（`min_cutoff=1.2, beta=0.04, d_cutoff=1.0`）与分段 S 曲线（`0.8x–4.5x` 增益 + 亚像素余数累积）输出标准 `SendInput` 相对位移。
+- **手势与 120 Hz 惯性滚动**：支持单指轻拍/双指右键、轻拍接拖拽（150 ms 宽限）与三指拖移、高精度 sub-120 `MOUSEEVENTF_WHEEL`/`HWHEEL` 滚动与 `120 Hz`（`0.93` 衰减）惯性动量、落指瞬停制动、三指上下/左右切换（`Win+Tab` / `Alt+Tab`）及双指捏合缩放（`Ctrl+Wheel`）。
+- **HID 键盘映射与安全释放**：完整映射 USB HID Page `0x07` 至 Windows Set-1 ScanCode（含扩展键 `E0` 前缀）与 Consumer Page `0x0C` 媒体/亮度键；支持修饰键快照自愈，并在工作模式退出、线程结束及心跳超时时无条件发送 `ReleaseAll` 清空所有按键与鼠标键状态。
 
 ---
 
@@ -85,10 +93,11 @@ macOS Host (apps/macos-host)             HarmonyOS Client (apps/harmonyos-client
 - **非回调线程控制**：`Flush`、`Reset`、`Stop`、`Destroy` 均从单一非回调控制线程串行调用，避免在编解码回调线程同步阻塞形成死锁；`Push()` 入队后立即触发 `PumpFrames()`，解决启动瞬间输入 buffer 池未调度导致的黑屏死锁。
 - **Surface 租约保活**：对 `OH_NativeWindow_NativeObjectReference/Unreference` 实行串行代际管理，在页面切换（首页 ⇄ 设置 ⇄ 全屏画面）期间保留已建好的解码 Surface，不意外销毁；若系统重建 Surface，自动重发关键帧恢复。
 
-### 4.3 多点触控与手机/平板自适应界面（`napi_init.cpp`、`Index.ets`、`DeviceLayout.ets`）
+### 4.3 多点触控、键鼠模式与自适应界面（`napi_init.cpp`、`Index.ets`、`KeyboardTrackpadView.ets`、`DeviceLayout.ets`）
 
 - **原生多点触控采集**：在 C++ 端注册 `XComponent` 回调，直接采集多指触点并打包为协议帧发送，在 `OnSurfaceChanged` 时保留同指针解码器并在每次触摸时动态重读 `XComponent` 尺寸，保证横竖屏切换后归一化坐标依然准确。
-- **全端响应与自动转屏**：使用 `< 600vp` 紧凑布局断点同时支持平板双栏与手机单栏底部导航；手机端接入前锁定**竖屏**，进入副屏渲染页面自动切换为**横屏自适应（`AUTO_ROTATION_LANDSCAPE`）**并适配挖孔/状态栏安全区。
+- **全键盘与多点触控板模式（`KeyboardLayout.ets`、`KeyboardTrackpadView.ets`）**：依据 `StreamPrepare` 回报的 `hostOs` 自动适配 macOS（`Cmd / Option`）与 Windows（`Ctrl / Win / Alt`）5 行笔电键盘及顶部快捷功能键；顶栏支持「键鼠 / 键盘 / 触控」三态布局切换与统一「调校」弹出抽屉（键位布局、指针/滚动倍率），键盘与触控板采用独立 `onTouch` 触点流以支持跨区和弦快捷键（如 `Cmd+点击`），修饰键支持长按与双击锁定、键盘击键 75 ms 掌压抑制（滑动 ≥ 8 vp 自动提前解除，且不中断正在拖移的光标）、9 vp 边缘防误触死区与可选柔和线性振动反馈（`ohos.permission.VIBRATE`）；支持与副屏模式的无缝热切换。
+- **统一导航、方案 A 首页与减弱动态效果适配（`HomeView.ets`、`DisplayHudOverlay.ets`、`Motion.ets`）**：首页、设置、诊断与关于页共享统一顶部导航栏，首页采用活跃主机主卡与数据驱动的 `WorkModeItem` 模式卡片架构（平板横屏采用 `1040vp` 居中多列网格，手机竖屏采用可回弹 `Scroll` 单列自适应排布）；全屏 `DisplayHudOverlay` 悬浮按钮支持 1:1 跟手拖拽吸附安全区边缘与 3.5 秒无操作自动半隐；`Motion.ets` 与 `EntryAbility` 联动 `@kit.AccessibilityKit` 订阅系统减弱动态效果状态，开启时自动将弹簧与位移动效降级为柔和淡入淡出；手机端接入前锁定**竖屏**，进入副屏渲染或键鼠触控板页面均自动切换为**横屏自适应（`AUTO_ROTATION_LANDSCAPE`）**并适配挖孔/状态栏安全区。
 
 ---
 

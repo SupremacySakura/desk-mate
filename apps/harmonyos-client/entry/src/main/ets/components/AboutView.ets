@@ -8,7 +8,6 @@ import {
   PrivacySection
 } from '../deskmate/PrivacyContent';
 import { DiagnosticRow } from '../deskmate/UiModels';
-import { StudioGlyph } from './StudioGlyph';
 
 function buildAboutInfoRows(
   appVersionName: string,
@@ -91,10 +90,12 @@ export struct AboutInfoPanel {
           Text(APP_DISPLAY_NAME)
             .fontSize(16)
             .fontWeight(FontWeight.Medium)
+            .letterSpacing(-0.2)
             .fontColor($r('app.color.dm_ink'))
           Text(`版本 v${this.appVersionName} (${this.appVersionCode})`)
             .fontSize(12)
             .fontColor($r('app.color.dm_ink_secondary'))
+            .fontFeature('"tnum" 1')
           Text(this.appBundleName)
             .fontSize(11)
             .fontColor($r('app.color.dm_ink_muted'))
@@ -130,7 +131,7 @@ export struct AboutInfoPanel {
           (row: DiagnosticRow, index: number) => {
             Column() {
               if (index > 0) {
-                Divider().color($r('app.color.dm_soft_hairline')).strokeWidth(0.8)
+                Divider().color($r('app.color.dm_soft_hairline')).strokeWidth(0.8).margin({ left: 14, right: 14 })
               }
               Row({ space: 12 }) {
                 Text(row.label)
@@ -139,11 +140,14 @@ export struct AboutInfoPanel {
                   .width(this.compact ? 74 : 84)
                 Text(row.value)
                   .fontSize(this.compact ? 12 : 12.5)
+                  .lineHeight(18)
                   .fontWeight(FontWeight.Medium)
                   .fontColor($r('app.color.dm_ink'))
+                  .fontFeature('"tnum" 1')
                   .layoutWeight(1)
               }
               .width('100%')
+              .alignItems(VerticalAlign.Top)
               .padding({ top: 10, bottom: 10, left: 14, right: 14 })
             }.width('100%')
           },
@@ -176,12 +180,6 @@ export struct AboutContentView {
   build() {
     if (this.compact) {
       Column({ space: 12 }) {
-        Text('关于与隐私')
-          .fontSize(19)
-          .fontWeight(FontWeight.Medium)
-          .fontColor($r('app.color.dm_ink'))
-          .width('100%')
-
         AboutInfoPanel({
           compact: true,
           appVersionName: this.appVersionName,
@@ -206,10 +204,12 @@ export struct AboutContentView {
               Text(APP_DISPLAY_NAME)
                 .fontSize(16)
                 .fontWeight(FontWeight.Medium)
+                .letterSpacing(-0.2)
                 .fontColor($r('app.color.dm_ink'))
               Text(`版本 v${this.appVersionName} (${this.appVersionCode})`)
                 .fontSize(12)
                 .fontColor($r('app.color.dm_ink_secondary'))
+                .fontFeature('"tnum" 1')
               Text(this.appBundleName)
                 .fontSize(11)
                 .fontColor($r('app.color.dm_ink_muted'))
@@ -229,7 +229,7 @@ export struct AboutContentView {
               (row: DiagnosticRow, index: number) => {
                 Column() {
                   if (index > 0) {
-                    Divider().color($r('app.color.dm_soft_hairline')).strokeWidth(0.8)
+                    Divider().color($r('app.color.dm_soft_hairline')).strokeWidth(0.8).margin({ left: 14, right: 14 })
                   }
                   Row({ space: 12 }) {
                     Text(row.label)
@@ -238,11 +238,14 @@ export struct AboutContentView {
                       .width(84)
                     Text(row.value)
                       .fontSize(12.5)
+                      .lineHeight(18)
                       .fontWeight(FontWeight.Medium)
                       .fontColor($r('app.color.dm_ink'))
+                      .fontFeature('"tnum" 1')
                       .layoutWeight(1)
                   }
                   .width('100%')
+                  .alignItems(VerticalAlign.Top)
                   .padding({ top: 10, bottom: 10, left: 14, right: 14 })
                 }.width('100%')
               },
@@ -254,51 +257,11 @@ export struct AboutContentView {
           .border({ width: 0.8, color: $r('app.color.dm_hairline') })
           .borderRadius(18)
           .clip(true)
-
-          Row({ space: 10 }) {
-            Button({ type: ButtonType.Normal }) {
-              Row({ space: 4 }) {
-                StudioGlyph({
-                  name: 'back',
-                  glyphSize: 18,
-                  color: $r('app.color.dm_ink_secondary')
-                })
-                Text('返回系统设置')
-                  .fontSize(12)
-                  .fontColor($r('app.color.dm_ink_secondary'))
-              }
-              .alignItems(VerticalAlign.Center)
-            }
-              .height(38)
-              .padding({ left: 16, right: 16 })
-              .backgroundColor($r('app.color.dm_subtle'))
-              .borderRadius(12)
-              .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
-              .accessibilityText('返回系统设置')
-              .onClick(() => this.onNavigateSettings())
-
-            Button('返回主页', { type: ButtonType.Normal })
-              .height(38)
-              .padding({ left: 16, right: 16 })
-              .fontSize(12)
-              .fontColor($r('app.color.dm_accent'))
-              .backgroundColor($r('app.color.dm_accent_soft'))
-              .borderRadius(12)
-              .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
-              .onClick(() => this.onNavigateHome())
-          }
         }
         .width('36%')
         .alignItems(HorizontalAlign.Start)
 
         Column({ space: 12 }) {
-          Text('关于与隐私')
-            .fontSize(20)
-            .fontWeight(FontWeight.Medium)
-            .letterSpacing(-0.3)
-            .fontColor($r('app.color.dm_ink'))
-            .width('100%')
-
           Column({ space: 6 }) {
             Text('本地隐私承诺')
               .fontSize(12.5)
@@ -321,8 +284,8 @@ export struct AboutContentView {
         .alignItems(HorizontalAlign.Start)
       }
       .width('100%')
-      .constraintSize({ maxWidth: 1000 })
-      .padding({ left: 28, right: 28, top: 18, bottom: 24 })
+      .constraintSize({ maxWidth: 1040 })
+      .padding({ left: 24, right: 24, top: 18, bottom: 24 })
       .alignItems(VerticalAlign.Top)
     }
   }

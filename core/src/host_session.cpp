@@ -10,6 +10,7 @@ struct HostSession::Impl final : EndpointCore {
       : EndpointCore(io, clock, config.limits, 0),
         config_(std::move(config)),
         boundary_(boundary),
+        host_capabilities_(config_.host_capabilities),
         scheduler_(io, clock, config_.scheduler) {
     highest_config_id_ = config_.initial_config_id;
   }
@@ -58,6 +59,14 @@ struct HostSession::Impl final : EndpointCore {
 
   void flush_outbound() override { scheduler_.pump_priority(); }
 
+  [[nodiscard]] std::uint64_t heartbeat_interval_ns() const override {
+    if (state() == SessionState::Streaming &&
+        work_mode_ == WorkMode::KeyboardTrackpad) {
+      return kKeyboardTrackpadKeepaliveIntervalNs;
+    }
+    return kHeartbeatIntervalNs;
+  }
+
   void process_control(const Header& header,
                        const ControlMessage& message) override {
     if (message.opcode == ControlOpcode::ProtocolError) {
@@ -90,6 +99,10 @@ struct HostSession::Impl final : EndpointCore {
         return;
       }
       fail_with(SessionFailure::UnexpectedMessage, true);
+      return;
+    }
+    if (message.opcode == ControlOpcode::SetWorkMode) {
+      handle_set_work_mode(header, message);
       return;
     }
     if (message.opcode == ControlOpcode::RequestIdr) {
@@ -186,7 +199,9 @@ struct HostSession::Impl final : EndpointCore {
     if (!decoded) {
       return;
     }
-    input_events_.push_back(decoded.value());
+    InputEvent event = decoded.value();
+    event.timestamp_us = header.timestamp_us;
+    input_events_.push_back(event);
     if (input_events_.size() > kMaxQueuedInputEvents) {
       input_events_.erase(input_events_.begin());
       ++input_events_dropped_;
@@ -245,7 +260,8 @@ struct HostSession::Impl final : EndpointCore {
         video_state_ == HostVideoState::Sleeping) {
       return VideoSendStatus::VideoUnavailable;
     }
-    if (state() == SessionState::Paused) {
+    if (state() == SessionState::Paused ||
+        work_mode_ == WorkMode::KeyboardTrackpad) {
       return VideoSendStatus::Paused;
     }
     if (pause_after_reconfiguration_) {
@@ -305,7 +321,8 @@ struct HostSession::Impl final : EndpointCore {
     if (state() == SessionState::Stopping) {
       return AudioSendStatus::Stopping;
     }
-    if (state() == SessionState::Paused) {
+    if (state() == SessionState::Paused ||
+        work_mode_ == WorkMode::KeyboardTrackpad) {
       return AudioSendStatus::Paused;
     }
     if ((state() != SessionState::Streaming &&
@@ -656,6 +673,8 @@ struct HostSession::Impl final : EndpointCore {
     }
     peer_capabilities_ = device_capabilities.value();
     peer_platform_ = decode_client_platform(message.config_id);
+    peer_supports_extended_prepare_ =
+        client_supports_extended_prepare(message.config_id);
     const auto selected = intersect_capabilities(
         config_.capabilities, device_capabilities.value(),
         config_.accept_device_resolution);
@@ -666,7 +685,14 @@ struct HostSession::Impl final : EndpointCore {
     }
 
     prepared_profile_ = *selected;
-    const auto body = encode_stream_profile(*selected);
+    const bool attach_caps =
+        peer_supports_extended_prepare_ &&
+        (host_capabilities_.host_os != HostOs::Unknown ||
+         host_capabilities_.trackpad_backend != TrackpadBackend::Unknown ||
+         host_capabilities_.input_capabilities != 0);
+    const auto body = encode_stream_prepare_body(
+        *selected, attach_caps ? std::optional<HostCapabilities>{host_capabilities_}
+                               : std::nullopt);
     if (!body) {
       fail_with(SessionFailure::InvalidConfiguration, true);
       return;
@@ -719,10 +745,67 @@ struct HostSession::Impl final : EndpointCore {
     if (screen_locked_) {
       begin_pause(false);
     } else {
-      set_capture_intent(!screen_recording_revoked_ && !display_error_);
+      set_capture_intent(!screen_recording_revoked_ && !display_error_ &&
+                         work_mode_ == WorkMode::ExtendedDisplay);
       set_input_intent(!accessibility_revoked_ && !display_error_);
       refresh_states();
     }
+  }
+
+  void handle_set_work_mode(const Header& header,
+                            const ControlMessage& message) {
+    if (header.video_stream_id != 0) {
+      fail_with(SessionFailure::UnexpectedMessage, true);
+      return;
+    }
+    const auto decoded = decode_set_work_mode(message.body);
+    if (!decoded) {
+      fail_with(SessionFailure::MalformedControlMessage, true);
+      return;
+    }
+    if (state() != SessionState::Streaming || !negotiated_stream().has_value()) {
+      if (state() == SessionState::Paused ||
+          state() == SessionState::Reconfiguring) {
+        return;
+      }
+      fail_with(SessionFailure::UnexpectedMessage, true);
+      return;
+    }
+    const WorkMode next_mode = decoded.value().mode;
+    if (next_mode == WorkMode::MirrorDisplay) {
+      queue_control(
+          ControlOpcode::ProtocolError, 0, negotiated_stream()->config_id,
+          {static_cast<std::uint8_t>(SessionFailure::InvalidConfiguration)}, 0);
+      return;
+    }
+    const WorkMode prev_mode = work_mode_;
+    work_mode_ = next_mode;
+    if (next_mode == WorkMode::KeyboardTrackpad) {
+      set_capture_intent(false);
+      scheduler_.discard_unstarted_video_frames();
+      scheduler_.discard_pending_audio_packets();
+    } else if (next_mode == WorkMode::ExtendedDisplay &&
+               prev_mode != WorkMode::ExtendedDisplay) {
+      sent_initial_idr_ = false;
+      scheduler_.discard_unstarted_video_frames();
+      scheduler_.discard_pending_audio_packets();
+      const std::uint32_t resume_recovery_id =
+          0x80000000U | ((++resume_idr_counter_) & 0x7FFFFFFFU);
+      scheduler_.request_idr_from_peer(resume_recovery_id);
+      set_capture_intent(!screen_recording_revoked_ && !display_error_);
+    }
+    const auto ack =
+        encode_set_work_mode(SetWorkModeMessage{work_mode_, kWorkModeFlagAck});
+    if (ack) {
+      queue_control(ControlOpcode::SetWorkMode, 0,
+                    negotiated_stream()->config_id, ack.value(), 0);
+    }
+  }
+
+  [[nodiscard]] WorkMode work_mode() const { return work_mode_; }
+
+  void set_host_capabilities(HostCapabilities capabilities) {
+    host_capabilities_ = capabilities;
   }
 
   void handle_reconfiguration_ready(const Header& header,
@@ -796,7 +879,8 @@ struct HostSession::Impl final : EndpointCore {
       if (screen_locked_ || pause_after) {
         begin_pause(false);
       } else {
-        set_capture_intent(!screen_recording_revoked_ && !display_error_);
+        set_capture_intent(!screen_recording_revoked_ && !display_error_ &&
+                           work_mode_ == WorkMode::ExtendedDisplay);
         set_input_intent(!accessibility_revoked_ && !display_error_);
         refresh_states();
       }
@@ -1094,6 +1178,10 @@ struct HostSession::Impl final : EndpointCore {
 
   HostSessionConfig config_;
   HostBoundary* boundary_;
+  HostCapabilities host_capabilities_{};
+  bool peer_supports_extended_prepare_{};
+  WorkMode work_mode_{WorkMode::ExtendedDisplay};
+  std::uint32_t resume_idr_counter_{};
   std::optional<CapabilitySet> peer_capabilities_;
   ClientPlatform peer_platform_{ClientPlatform::Unknown};
   std::optional<StreamProfile> prepared_profile_;
@@ -1186,6 +1274,10 @@ bool HostSession::pause_acknowledged() const {
 }
 bool HostSession::extended_display_present() const {
   return impl_->extended_display_present();
+}
+WorkMode HostSession::work_mode() const { return impl_->work_mode(); }
+void HostSession::set_host_capabilities(HostCapabilities capabilities) {
+  impl_->set_host_capabilities(capabilities);
 }
 HostVideoState HostSession::video_state() const { return impl_->video_state(); }
 HostInputState HostSession::input_state() const { return impl_->input_state(); }

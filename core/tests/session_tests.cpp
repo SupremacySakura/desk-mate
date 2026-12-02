@@ -4026,6 +4026,95 @@ void test_client_hello_reports_client_platform_and_defaults_to_unknown() {
   }
 }
 
+void test_host_capabilities_and_hot_work_mode_switch() {
+  using deskmate::protocol::HostCapabilities;
+  using deskmate::protocol::HostOs;
+  using deskmate::protocol::TrackpadBackend;
+  using deskmate::protocol::WorkMode;
+
+  HostSessionConfig host_cfg = default_host_config();
+  host_cfg.host_capabilities = HostCapabilities{
+      HostOs::MacOS,
+      TrackpadBackend::NativeVirtualHid,
+      deskmate::protocol::kInputCapHidKeyboard |
+          deskmate::protocol::kInputCapConsumerKeys |
+          deskmate::protocol::kInputCapTrackpadSurface};
+  DeviceSessionConfig dev_cfg = default_device_config();
+  dev_cfg.client_platform = deskmate::protocol::ClientPlatform::HarmonyOS;
+  SessionPair pair(host_cfg, dev_cfg);
+  drive_to_streaming_with_first_idr(pair);
+
+  CHECK(pair.device.host_capabilities() == host_cfg.host_capabilities);
+  CHECK(pair.host.work_mode() == WorkMode::ExtendedDisplay);
+  CHECK(pair.device.work_mode() == WorkMode::ExtendedDisplay);
+  CHECK(pair.host.capture_encoding_intent());
+  CHECK(pair.host.input_injection_intent());
+
+  // Switch to Keyboard & Trackpad mode without disconnecting.
+  CHECK_EQ(static_cast<int>(pair.device.request_work_mode(WorkMode::KeyboardTrackpad)),
+           static_cast<int>(SessionCommandStatus::Ok));
+  for (int i = 0; i < 8; ++i) {
+    pair.device.pump();
+    pair.host.pump();
+  }
+  CHECK(pair.host.work_mode() == WorkMode::KeyboardTrackpad);
+  CHECK(pair.device.work_mode() == WorkMode::KeyboardTrackpad);
+  CHECK(!pair.host.capture_encoding_intent());
+  CHECK(pair.host.input_injection_intent());
+  CHECK_EQ(static_cast<int>(pair.host.state()),
+           static_cast<int>(SessionState::Streaming));
+  CHECK_EQ(static_cast<int>(pair.host.send_video_frame(
+               std::vector<std::uint8_t>{0x00, 0x00, 0x00, 0x01, 0x41}, 1234ULL, false)),
+           static_cast<int>(VideoSendStatus::Paused));
+
+  // Verify timestamp_us and Key ReleaseAll propagate in KeyboardTrackpad mode.
+  InputEvent tp{};
+  tp.kind = InputKind::TouchMove;
+  tp.pointer_id = 1;
+  tp.flags = deskmate::protocol::kInputFlagTrackpadSurface |
+             deskmate::protocol::kInputFlagFrameCommit;
+  tp.x = 0.4F;
+  tp.y = 0.6F;
+  tp.timestamp_us = 987654321ULL;
+  CHECK_EQ(static_cast<int>(pair.device.send_input(tp)),
+           static_cast<int>(SessionCommandStatus::Ok));
+
+  InputEvent rel{};
+  rel.kind = InputKind::Key;
+  rel.flags = deskmate::protocol::kKeyFlagReleaseAll;
+  rel.keycode = 0;
+  rel.timestamp_us = 987654999ULL;
+  CHECK_EQ(static_cast<int>(pair.device.send_input(rel)),
+           static_cast<int>(SessionCommandStatus::Ok));
+
+  for (int i = 0; i < 8; ++i) {
+    pair.device.pump();
+    pair.host.pump();
+  }
+  const auto received = pair.host.take_input_events();
+  CHECK_EQ(received.size(), 2U);
+  CHECK_EQ(received[0].timestamp_us, 987654321ULL);
+  CHECK_EQ(received[1].timestamp_us, 987654999ULL);
+  CHECK((received[1].flags & deskmate::protocol::kKeyFlagReleaseAll) != 0);
+
+  // Switch back to ExtendedDisplay: requires IDR first, restores capture intent.
+  CHECK_EQ(static_cast<int>(pair.device.request_work_mode(WorkMode::ExtendedDisplay)),
+           static_cast<int>(SessionCommandStatus::Ok));
+  for (int i = 0; i < 8; ++i) {
+    pair.device.pump();
+    pair.host.pump();
+  }
+  CHECK(pair.host.work_mode() == WorkMode::ExtendedDisplay);
+  CHECK(pair.host.capture_encoding_intent());
+  CHECK(pair.host.pending_idr_request().has_value());
+  CHECK_EQ(static_cast<int>(pair.host.send_video_frame(
+               std::vector<std::uint8_t>{0x00, 0x00, 0x00, 0x01, 0x41}, 2000ULL, false)),
+           static_cast<int>(VideoSendStatus::IdrRequired));
+  CHECK_EQ(static_cast<int>(pair.host.send_video_frame(
+               std::vector<std::uint8_t>{0x00, 0x00, 0x00, 0x01, 0x65}, 2016ULL, true)),
+           static_cast<int>(VideoSendStatus::Sent));
+}
+
 struct TestCase {
   const char* name;
   void (*run)();
@@ -4209,6 +4298,8 @@ int main() {
        test_host_request_disconnect_notifies_device_and_does_not_auto_restart},
       {"client hello reports client platform and defaults to unknown",
        test_client_hello_reports_client_platform_and_defaults_to_unknown},
+      {"host capabilities and hot work mode switch",
+       test_host_capabilities_and_hot_work_mode_switch},
   };
   for (const auto& test : tests) {
     const int before = failures;

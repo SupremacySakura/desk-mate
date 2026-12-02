@@ -50,6 +50,7 @@ public:
                    std::uint32_t keycode);
 
     void NoteLifecycle(const std::string &event);
+    bool SetWorkMode(int mode);
     void SetPreferredCodec(const std::string &codec);
     void SetPreferredRefreshHz(int encoded_hz);
     void SetPreferredResolution(int width, int height);
@@ -79,6 +80,8 @@ private:
     std::atomic<bool> reconnect_requested_{false};
     std::atomic<bool> has_pending_input_{false};
     std::atomic<bool> config_dirty_{false};
+    std::atomic<int> pending_work_mode_{0};
+    std::atomic<int> desired_work_mode_{1};
     int accessory_fd_ = -1;
     std::atomic<int> wake_fd_{-1};
     std::string surface_id_;
@@ -121,6 +124,8 @@ private:
     std::string negotiated_;
     std::string active_codec_;
     std::string active_resolution_;
+    int work_mode_ = 1;
+    protocol::HostCapabilities host_capabilities_{};
     double link_rtt_ms_ = -1.0;
     std::chrono::steady_clock::time_point last_clock_sync_{};
     VideoDecoder::Stats decoder_stats_{};

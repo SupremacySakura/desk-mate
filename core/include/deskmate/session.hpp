@@ -22,6 +22,7 @@ namespace deskmate::protocol {
 
 inline constexpr std::uint64_t kHandshakeStageTimeoutNs = 2'000'000'000ULL;
 inline constexpr std::uint64_t kHeartbeatIntervalNs = 1'000'000'000ULL;
+inline constexpr std::uint64_t kKeyboardTrackpadKeepaliveIntervalNs = 8'000'000ULL;
 inline constexpr std::uint64_t kPeerSilenceTimeoutNs = 3'000'000'000ULL;
 inline constexpr std::uint64_t kMinPauseGraceTimeoutNs = 30'000'000'000ULL;
 inline constexpr std::uint64_t kMaxPauseGraceTimeoutNs = 60'000'000'000ULL;
@@ -66,6 +67,18 @@ enum class ClientPlatform : std::uint8_t {
       return "unknown";
   }
   return "unknown";
+}
+
+inline constexpr std::uint32_t kClientConfigFlagExtendedPrepare = 0x0100U;
+
+[[nodiscard]] inline std::uint32_t encode_client_platform(
+    ClientPlatform platform) noexcept {
+  return static_cast<std::uint32_t>(platform);
+}
+
+[[nodiscard]] inline bool client_supports_extended_prepare(
+    std::uint32_t raw) noexcept {
+  return (raw & kClientConfigFlagExtendedPrepare) != 0;
 }
 
 [[nodiscard]] inline ClientPlatform decode_client_platform(
@@ -453,6 +466,7 @@ struct HostSessionConfig {
   // to appear in `capabilities.resolutions` (used when Host auto-creates a
   // virtual display sized to match the connected tablet).
   bool accept_device_resolution{false};
+  HostCapabilities host_capabilities{};
 };
 
 struct DeviceSessionConfig {
@@ -509,6 +523,17 @@ class HostBoundary {
 [[nodiscard]] Result<StreamProfile> decode_stream_profile(
     std::span<const std::uint8_t> bytes);
 
+struct DecodedStreamPrepare {
+  StreamProfile profile{};
+  std::optional<HostCapabilities> host_capabilities;
+};
+
+[[nodiscard]] Result<std::vector<std::uint8_t>> encode_stream_prepare_body(
+    const StreamProfile& profile,
+    const std::optional<HostCapabilities>& host_capabilities);
+[[nodiscard]] Result<DecodedStreamPrepare> decode_stream_prepare_body(
+    std::span<const std::uint8_t> bytes);
+
 class HostSession {
  public:
   HostSession(ByteIo& io, MonotonicClock& clock, HostSessionConfig config,
@@ -537,6 +562,8 @@ class HostSession {
   [[nodiscard]] bool input_injection_intent() const;
   [[nodiscard]] bool pause_acknowledged() const;
   [[nodiscard]] bool extended_display_present() const;
+  [[nodiscard]] WorkMode work_mode() const;
+  void set_host_capabilities(HostCapabilities capabilities);
   [[nodiscard]] HostVideoState video_state() const;
   [[nodiscard]] HostInputState input_state() const;
   [[nodiscard]] SessionCommandStatus handle_host_event(HostEvent event);
@@ -599,6 +626,9 @@ class DeviceSession {
   [[nodiscard]] std::vector<ReceivedVideoFrame> take_video_frames();
   [[nodiscard]] std::vector<ReceivedAudioFrame> take_audio_frames();
   [[nodiscard]] SessionCommandStatus send_input(const InputEvent& event);
+  [[nodiscard]] SessionCommandStatus request_work_mode(WorkMode mode);
+  [[nodiscard]] WorkMode work_mode() const;
+  [[nodiscard]] HostCapabilities host_capabilities() const;
   [[nodiscard]] SessionCommandStatus request_idr();
   [[nodiscard]] SessionCommandStatus request_clock_sync();
   [[nodiscard]] const std::optional<ClockEstimate>& clock_estimate() const;

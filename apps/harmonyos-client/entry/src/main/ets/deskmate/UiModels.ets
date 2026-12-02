@@ -29,6 +29,10 @@ export interface EngineSnapshot {
   decoderOpens: number;
   inputSent: number;
   inputRejected: number;
+  workMode?: number;
+  hostOs?: string;
+  trackpadBackend?: string;
+  inputCapabilities?: number;
   error: string;
 }
 
@@ -85,13 +89,51 @@ export const SAFE_AREA_OPTIONS: Array<CodecOption> = [
   { value: 'fullscreen', title: '全屏铺满', subtitle: '无安全区内缩' }
 ];
 
+export const TRACKPAD_SPEED_MIN: number = 0.4;
+export const TRACKPAD_SPEED_MAX: number = 3.5;
+export const TRACKPAD_SPEED_STEP: number = 0.05;
+export const DEFAULT_TRACKPAD_SPEED: number = 1.8;
+
+export const TRACKPAD_SCROLL_SPEED_MIN: number = 0.3;
+export const TRACKPAD_SCROLL_SPEED_MAX: number = 3.0;
+export const TRACKPAD_SCROLL_SPEED_STEP: number = 0.05;
+export const DEFAULT_TRACKPAD_SCROLL_SPEED: number = 1.0;
+
+export function normalizeTrackpadSpeed(value: number): number {
+  if (!Number.isFinite(value)) {
+    return DEFAULT_TRACKPAD_SPEED;
+  }
+  const clamped: number = Math.min(TRACKPAD_SPEED_MAX, Math.max(TRACKPAD_SPEED_MIN, value));
+  return Math.round(clamped * 20) / 20;
+}
+
+export function formatTrackpadSpeed(value: number): string {
+  return `${normalizeTrackpadSpeed(value).toFixed(2)}×`;
+}
+
+export function normalizeTrackpadScrollSpeed(value: number): number {
+  if (!Number.isFinite(value)) {
+    return DEFAULT_TRACKPAD_SCROLL_SPEED;
+  }
+  const clamped: number = Math.min(TRACKPAD_SCROLL_SPEED_MAX, Math.max(TRACKPAD_SCROLL_SPEED_MIN, value));
+  return Math.round(clamped * 20) / 20;
+}
+
+export function formatTrackpadScrollSpeed(value: number): string {
+  return `${normalizeTrackpadScrollSpeed(value).toFixed(2)}×`;
+}
+
+export function encodeTrackpadScrollSpeedForWire(value: number): number {
+  return Math.round(normalizeTrackpadScrollSpeed(value) * 1000);
+}
+
 export interface DiagnosticRow {
   label: string;
   value: string;
 }
 
-export type Page = 'home' | 'settings' | 'diagnostics' | 'about' | 'display';
-export type SettingsCategory = 'video' | 'display' | 'perf' | 'about';
+export type Page = 'home' | 'settings' | 'diagnostics' | 'about' | 'display' | 'keyboard';
+export type SettingsCategory = 'video' | 'display' | 'input' | 'perf' | 'about';
 
 export interface SettingsCategoryItem {
   id: SettingsCategory;
@@ -101,6 +143,7 @@ export interface SettingsCategoryItem {
 export const SETTINGS_CATEGORIES: Array<SettingsCategoryItem> = [
   { id: 'video', title: '视频' },
   { id: 'display', title: '显示' },
+  { id: 'input', title: '键鼠与触控' },
   { id: 'perf', title: '性能与调试' },
   { id: 'about', title: '关于' }
 ];
@@ -162,4 +205,383 @@ export function resolutionDisplayName(
   const found: ResolutionOption | undefined =
     RESOLUTION_OPTIONS.find((item: ResolutionOption) => item.value === key);
   return found !== undefined ? found.title : '自适应';
+}
+
+export type WorkModeId = 'extend_display' | 'keyboard_trackpad';
+
+export interface WorkModeItem {
+  id: WorkModeId;
+  title: string;
+  description: string;
+  tag: string;
+  iconName: string;
+  primary: boolean;
+  available: boolean;
+  requiresLandscape: boolean;
+}
+
+export type HostOsType = 'macos' | 'windows' | 'desktop';
+export type HostChannelType = 'usb' | 'lan';
+export type HostConnectionStatus = 'online' | 'authorizing' | 'disconnected' | 'error' | 'offline';
+
+export interface HostDeviceItem {
+  id: string;
+  name: string;
+  os: HostOsType;
+  channel: HostChannelType;
+  channelLabel: string;
+  status: HostConnectionStatus;
+  metaText: string;
+  lastConnectedAt: number;
+  lastResolution: string;
+  lastCodec: string;
+}
+
+export interface RecentHostRecord {
+  id: string;
+  name: string;
+  os: HostOsType;
+  channel: HostChannelType;
+  lastConnectedAt: number;
+  lastResolution: string;
+  lastCodec: string;
+}
+
+export const PRIMARY_USB_HOST_ID: string = 'usb-host-primary';
+export const PRIMARY_USB_HOST_NAME: string = '桌伴电脑主机';
+
+export const WORK_MODE_CATALOG: Array<WorkModeItem> = [
+  {
+    id: 'extend_display',
+    title: '扩展副屏',
+    description: '独立扩展桌面 · 支持触控与音频同步',
+    tag: '默认推荐',
+    iconName: 'display',
+    primary: true,
+    available: true,
+    requiresLandscape: true
+  },
+  {
+    id: 'keyboard_trackpad',
+    title: '键盘与触控板',
+    description: '上键盘下触控板 · 低功耗键鼠输入与多指手势',
+    tag: '外设模式',
+    iconName: 'touch',
+    primary: false,
+    available: true,
+    requiresLandscape: true
+  }
+];
+
+export function findWorkModeById(id: string): WorkModeItem | undefined {
+  return WORK_MODE_CATALOG.find((item: WorkModeItem) => item.id === id);
+}
+
+export function buildWorkModesForState(
+  linkState: string,
+  frameReady: boolean,
+  disconnected: boolean,
+  isPhone: boolean
+): Array<WorkModeItem> {
+  const result: Array<WorkModeItem> = [];
+  for (let i: number = 0; i < WORK_MODE_CATALOG.length; i++) {
+    const item: WorkModeItem = WORK_MODE_CATALOG[i];
+    let tag: string = item.tag;
+    let description: string = item.description;
+    if (item.id === 'extend_display') {
+      if (linkState === 'error') {
+        tag = '需重试';
+        description = '点击重试 USB 连接并恢复扩展桌面';
+      } else if (disconnected) {
+        tag = '可重连';
+        description = '无需拔插数据线 · 点击重新连接扩展桌面';
+      } else if (frameReady) {
+        tag = isPhone ? '自动横屏' : '默认推荐';
+        description = '独立扩展桌面 · 支持触控与音频同步';
+      } else if (linkState === 'connected') {
+        tag = '准备中';
+        description = '正在同步虚拟屏分辨率与首帧画面';
+      }
+    } else if (item.id === 'keyboard_trackpad') {
+      if (linkState === 'error') {
+        tag = '需重试';
+      } else if (disconnected) {
+        tag = '重连可用';
+      } else if (linkState === 'connected') {
+        tag = isPhone ? '自动横屏' : '外设模式';
+      } else {
+        tag = '待连接';
+      }
+    }
+    result.push({
+      id: item.id,
+      title: item.title,
+      description: description,
+      tag: tag,
+      iconName: item.iconName,
+      primary: item.primary,
+      available: item.available,
+      requiresLandscape: item.requiresLandscape
+    });
+  }
+  return result;
+}
+
+interface RawRecentHost {
+  id?: string;
+  name?: string;
+  os?: string;
+  channel?: string;
+  lastConnectedAt?: number;
+  lastResolution?: string;
+  lastCodec?: string;
+}
+
+function normalizeHostOs(value: string | undefined): HostOsType {
+  if (value === 'macos' || value === 'windows') {
+    return value;
+  }
+  return 'desktop';
+}
+
+function normalizeHostChannel(value: string | undefined): HostChannelType {
+  if (value === 'lan') {
+    return 'lan';
+  }
+  return 'usb';
+}
+
+export function parseRecentHostsJson(raw: string): Array<RecentHostRecord> {
+  if (!raw || raw.trim().length === 0) {
+    return [];
+  }
+  try {
+    const parsed: Object = JSON.parse(raw) as Object;
+    if (!Array.isArray(parsed)) {
+      return [];
+    }
+    const items: Array<RawRecentHost> = parsed as Array<RawRecentHost>;
+    const out: Array<RecentHostRecord> = [];
+    for (let i: number = 0; i < items.length && out.length < 6; i++) {
+      const entry: RawRecentHost = items[i];
+      if (entry === undefined || entry === null) {
+        continue;
+      }
+      const id: string = typeof entry.id === 'string' ? entry.id.trim() : '';
+      const name: string = typeof entry.name === 'string' ? entry.name.trim() : '';
+      if (id.length === 0 || name.length === 0) {
+        continue;
+      }
+      const ts: number =
+        typeof entry.lastConnectedAt === 'number' && Number.isFinite(entry.lastConnectedAt) && entry.lastConnectedAt > 0
+          ? Math.round(entry.lastConnectedAt)
+          : 0;
+      const lastResolution: string = typeof entry.lastResolution === 'string' ? entry.lastResolution.trim() : '';
+      const lastCodec: string = typeof entry.lastCodec === 'string' ? entry.lastCodec.trim() : '';
+      out.push({
+        id: id,
+        name: name,
+        os: normalizeHostOs(entry.os),
+        channel: normalizeHostChannel(entry.channel),
+        lastConnectedAt: ts,
+        lastResolution: lastResolution,
+        lastCodec: lastCodec
+      });
+    }
+    return out;
+  } catch (error) {
+    return [];
+  }
+}
+
+export function serializeRecentHosts(records: Array<RecentHostRecord>): string {
+  return JSON.stringify(records);
+}
+
+export function upsertRecentHost(
+  records: Array<RecentHostRecord>,
+  next: RecentHostRecord,
+  maxCount: number = 6
+): Array<RecentHostRecord> {
+  const limit: number = maxCount > 0 ? maxCount : 6;
+  const out: Array<RecentHostRecord> = [next];
+  for (let i: number = 0; i < records.length && out.length < limit; i++) {
+    const item: RecentHostRecord = records[i];
+    if (item.id !== next.id) {
+      out.push(item);
+    }
+  }
+  return out;
+}
+
+export function removeRecentHost(
+  records: Array<RecentHostRecord>,
+  targetId: string
+): Array<RecentHostRecord> {
+  const out: Array<RecentHostRecord> = [];
+  for (let i: number = 0; i < records.length; i++) {
+    if (records[i].id !== targetId) {
+      out.push(records[i]);
+    }
+  }
+  return out;
+}
+
+export function hostOsDisplayName(os: HostOsType): string {
+  if (os === 'macos') {
+    return 'macOS';
+  }
+  if (os === 'windows') {
+    return 'Windows';
+  }
+  return '桌面主机';
+}
+
+export function hostChannelDisplayName(channel: HostChannelType): string {
+  return channel === 'lan' ? '局域网' : 'USB 直连';
+}
+
+function padTwoDigits(value: number): string {
+  return value < 10 ? `0${value}` : `${value}`;
+}
+
+export function formatRelativeConnectedTime(timestampMs: number, nowMs: number): string {
+  if (!Number.isFinite(timestampMs) || timestampMs <= 0) {
+    return '最近';
+  }
+  const diffMs: number = Math.max(0, nowMs - timestampMs);
+  if (diffMs < 60 * 1000) {
+    return '刚刚';
+  }
+  if (diffMs < 60 * 60 * 1000) {
+    const minutes: number = Math.max(1, Math.floor(diffMs / (60 * 1000)));
+    return `${minutes} 分钟前`;
+  }
+  const target: Date = new Date(timestampMs);
+  const nowDate: Date = new Date(nowMs);
+  const hhmm: string = `${padTwoDigits(target.getHours())}:${padTwoDigits(target.getMinutes())}`;
+  const startOfToday: number = new Date(nowDate.getFullYear(), nowDate.getMonth(), nowDate.getDate()).getTime();
+  const startOfTarget: number = new Date(target.getFullYear(), target.getMonth(), target.getDate()).getTime();
+  const dayDiff: number = Math.round((startOfToday - startOfTarget) / (24 * 60 * 60 * 1000));
+  if (dayDiff === 0) {
+    return `今天 ${hhmm}`;
+  }
+  if (dayDiff === 1) {
+    return `昨天 ${hhmm}`;
+  }
+  if (dayDiff > 1 && dayDiff <= 6) {
+    return `${dayDiff} 天前`;
+  }
+  return `${target.getMonth() + 1}月${target.getDate()}日 ${hhmm}`;
+}
+
+export interface ResolvedUsbHostIdentity {
+  id: string;
+  name: string;
+  os: HostOsType;
+}
+
+function fnv1a32Hex(input: string): string {
+  let hash: number = 0x811c9dc5;
+  for (let i: number = 0; i < input.length; i++) {
+    hash ^= input.charCodeAt(i) & 0xff;
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return hash.toString(16).padStart(8, '0');
+}
+
+function isGenericHostSerial(serial: string): boolean {
+  const lower: string = serial.toLowerCase();
+  return lower.length === 0 ||
+    lower === '1.0' ||
+    lower === '0' ||
+    lower === 'unknown' ||
+    lower === 'deskmate';
+}
+
+function isGenericHostDescription(desc: string): boolean {
+  return desc.length === 0 ||
+    desc === 'Wired extended display for HarmonyOS devices' ||
+    desc === 'DeskMate Extended Display' ||
+    desc === 'DeskMate';
+}
+
+export function resolveUsbHostIdentity(
+  serial: string | undefined,
+  description: string | undefined
+): ResolvedUsbHostIdentity {
+  const trimmedSerial: string = serial !== undefined ? serial.trim() : '';
+  const trimmedDesc: string = description !== undefined ? description.trim() : '';
+
+  let os: HostOsType = 'desktop';
+  let id: string = '';
+
+  if (trimmedSerial.startsWith('dm:v1:')) {
+    const parts: Array<string> = trimmedSerial.split(':');
+    if (parts.length >= 4 && parts[3].length > 0) {
+      const osPart: string = parts[2];
+      if (osPart === 'macos') {
+        os = 'macos';
+      } else if (osPart === 'windows') {
+        os = 'windows';
+      }
+      id = `usb:${os}:${parts[3]}`;
+    }
+  } else if (!isGenericHostSerial(trimmedSerial)) {
+    id = `usb:${trimmedSerial}`;
+  }
+
+  let parsedName: string = '';
+  if (trimmedDesc.startsWith('DeskMate · ')) {
+    parsedName = trimmedDesc.substring('DeskMate · '.length).trim();
+  } else if (trimmedDesc.startsWith('DeskMate - ')) {
+    parsedName = trimmedDesc.substring('DeskMate - '.length).trim();
+  } else if (!isGenericHostDescription(trimmedDesc)) {
+    parsedName = trimmedDesc;
+  }
+
+  if (id.length === 0 && parsedName.length > 0) {
+    id = `usb:name:${fnv1a32Hex(parsedName)}`;
+  }
+  if (id.length === 0) {
+    id = PRIMARY_USB_HOST_ID;
+  }
+
+  let name: string = parsedName;
+  if (name.length === 0) {
+    if (os === 'macos') {
+      name = 'Mac 电脑';
+    } else if (os === 'windows') {
+      name = 'Windows 电脑';
+    } else {
+      name = PRIMARY_USB_HOST_NAME;
+    }
+  }
+
+  return { id, name, os };
+}
+
+export function buildRecentHostMeta(record: RecentHostRecord, nowMs: number): string {
+  const timeText: string = formatRelativeConnectedTime(record.lastConnectedAt, nowMs);
+  const channelText: string = hostChannelDisplayName(record.channel);
+  const osPrefix: string = record.os !== 'desktop' ? `${hostOsDisplayName(record.os)} · ` : '';
+  if (record.lastResolution.length > 0) {
+    return `${osPrefix}上次连接：${timeText} · ${channelText} · ${record.lastResolution}`;
+  }
+  return `${osPrefix}上次连接：${timeText} · ${channelText}`;
+}
+
+export function recentRecordToOfflineItem(record: RecentHostRecord, nowMs: number): HostDeviceItem {
+  return {
+    id: record.id,
+    name: record.name,
+    os: record.os,
+    channel: record.channel,
+    channelLabel: '离线',
+    status: 'offline',
+    metaText: buildRecentHostMeta(record, nowMs),
+    lastConnectedAt: record.lastConnectedAt,
+    lastResolution: record.lastResolution,
+    lastCodec: record.lastCodec
+  };
 }

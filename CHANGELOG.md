@@ -9,6 +9,26 @@
 
 ## [Unreleased]
 
+### ✨ 新增功能与界面重构
+- **AGC 隐私声明托管协议上线（`docs/harmonyos-appgallery-release.md`）**：在 AGC「协议服务」中完成「桌伴副屏隐私协议」填写并生成托管链接（协议 ID `2096668525631380224`，生效日期 2026-12-02），明确不申请网络权限、不收集/上传/存储个人信息，画面与触控仅在本地 USB 连接的内存中实时处理；发布文档补充该链接与提审填写位置。
+- **全端工作模式热切换与「键盘与触控板模式」（`core/`、`apps/macos-host`、`apps/windows-host`、`apps/harmonyos-client`）**：
+  - **协议扩展与无感热切换（`core/`）**：新增 `ControlOpcode::SetWorkMode (0x0C)`（`ExtendedDisplay` / `KeyboardTrackpad` / 预留 `MirrorDisplay`）与 `kClientConfigFlagExtendedPrepare (0x0100)` 向后兼容的 13 字节 `StreamPrepare` 主机能力回传（`host_os`、`trackpad_backend`、`input_capabilities`）；新增 `kInputFlagTrackpadSurface (0x0008)` 独立触控板帧标识、`InputKind::Key` 完整 USB HID Usage ID（Page `0x07` / Consumer Page `0x0C`）+ 修饰键快照自愈/全键释放（`ReleaseAll`）位定义，以及 `PacketHeader.timestamp_us` 客户端单调时间戳透传。副屏与键鼠模式切换不断开 USB 链路且不销毁虚拟屏，切入键鼠模式暂停音视频采集推流，切回副屏立即强制首帧 IDR 快速出画。
+  - **macOS Host 原生优先 + Quartz 降级引擎（`apps/macos-host`）**：`kInputFlagTrackpadSurface` 具备 Virtual HID 权限时直通原生 `DMVirtualHID` 妙控板管线，否则自动走 `QuartzTrackpadSurfaceState`（One-Euro 滤波 + 分段 S 曲线加速度、120 Hz `CGMomentumScrollPhase` 像素级惯性滚动与落指即刹、三指手势、轻拍/右键/双击拖移）；`HidUsageKeyMap` 映射全量 HID Page `0x07` 与 Consumer 媒体键，支持断连/退后台/切换时全键释放防卡键。
+  - **Windows Host 纯用户态物理触控与 HID 注入（`apps/windows-host`）**：新增 `TrackpadEngine`，无需精密触控板驱动即可在用户态完成 120×72 mm 物理映射、One-Euro 滤波、分段 S 曲线、轻拍/右键/轻拍拖拽/三指拖移、高精度 sub-120 `WHEEL`/`HWHEEL` + 120 Hz 惯性动量滚动、三指手势与双指捏合缩放，配合 Set-1 ScanCode / Consumer VK 注入与修饰键自愈/`ReleaseAll`。
+  - **HarmonyOS 端横屏全键盘与多点触控板界面（`apps/harmonyos-client`）**：上线 `KeyboardLayout.ets` 与 `KeyboardTrackpadView.ets`，自动根据主机系统切换 macOS（`Cmd / Option`）与 Windows（`Ctrl / Win / Alt`）5 行笔电键盘及顶部快捷功能键，手机端进入自动横屏并在平板/手机上均支持「键鼠 / 键盘 / 触控」三态布局切换与顶栏统一「调校」抽屉（键位布局、指针/滚动倍率）、双区独立和弦多指触控、修饰键单击保持与双击锁定、75 ms 击键防误触冷却（滑动 ≥ 8 vp 自动提前解除）、9 vp 边缘死区与设置开关控制的柔和线性振动反馈（`ohos.permission.VIBRATE`）；全屏 HUD 新增「键鼠」快捷切换入口，首页「键盘与触控板」卡片正式启用。
+- **鸿蒙端首页架构重构与全页导航统一（方案 A：主机卡片 + 可扩展模式卡片，`apps/harmonyos-client`）**：
+  - **统一顶部导航体系**：首页、设置页、诊断页与关于页共享同一套顶部导航栏（统一边距、高度、圆角图标按钮与当前页高亮状态）；首页左侧展示品牌标识与本机设备标签（窄屏竖屏下自动隐藏设备标签），右侧收拢「+ 添加网络主机（预留）」「连接诊断」与「系统设置」，子页面左侧提供一致的返回图标按钮、页面标题与实时连接状态胶囊，移除平板端割裂的顶部三段切换栏与重复的底部返回按钮。
+  - **跨端 USB AOA 主机唯一身份识别与多电脑历史记录（macOS / Windows / HarmonyOS）**：macOS Host（`gethostuuid` + 电脑名）与 Windows Host（`MachineGuid` + 电脑名）在 AOA 握手阶段通过 `serialNumber`（`dm:v1:<os>:<hash16>`）与 `description`（`DeskMate · <主机名>`）稳定透传主机唯一标识与真实名称；鸿蒙端按不同电脑分别持久化记录「最近连接过的电脑」，连接多台不同主机后各自保留独立记录并展示系统标签与主机名（保持对 Android 与旧版主控端的完全向后兼容）。
+  - **已连接态活跃主机主卡与数据驱动模式列表**：替代原有首页连线示意图与常驻三步引导，主卡集中展示主机名称/系统标签、`USB 直连` 通道胶囊、实时编码/分辨率/FPS/码率/音频状态及快捷「断开连接 / 重新连接 / 重试连接」操作；下方以 `WorkModeItem` 数据模型渲染模式卡片（接入真实状态的「扩展副屏」与「键盘与触控板」模式），并在模式配置中通过 `requiresLandscape` 横屏切换钩子统一确保手机端进入副屏或键鼠模式时自动横屏、退出返回首页恢复原方向。
+  - **未连接/授权态轻量化与响应式适配**：顶部展示紧凑的「等待设备连接 / 正在等待 USB 授权」状态胶囊，默认收起 3 步 USB 连接指引（按需点击展开）；平板横屏采用多列网格排布（内容区统一 `1040vp` 居中对齐），手机竖屏外层采用可垂直回弹滚动的 `Scroll` 容器与单列横向紧凑模式卡片（禁用子区块被动压缩），全面复用 `dm_*` 浅/深色语义色 Token。
+
+### ⚡ 体验优化
+- **鸿蒙端界面与微动效细节及架构升级（`apps/harmonyos-client`）**：
+  - **全屏 HUD 材质、可拖动贴边与空闲淡出**：`DisplayHudOverlay` 展开按钮支持 1:1 跟手拖拽、边缘橡皮筋阻力、松手后结合速度动量投射自动吸附至左/右安全区边缘（右侧时自动避让右上角性能浮窗并改为向左展开），无操作 3.5 秒后自动淡出至低透明度半隐状态；工具栏与性能浮窗采用 `BlurStyle.BACKGROUND_THIN` 深色半透明磨砂材质，性能指标与诊断/设置/版本数值统一启用等宽数字（`tnum`）。
+  - **键鼠模式顶栏重构与统一调校抽屉**：将互斥的「收起触控板/折叠键盘」收拢为「键鼠 / 键盘 / 触控」三态分段切换器，将 Mac/Win 键位切换与指针/滚动速度滑动条统一收进顶部「调校」弹出抽屉（手机端自动双行展开），释放横向快捷功能键滚条空间；移除 `Fn` 键彩色地球 emoji，按键高亮精确匹配标准/半高方向键圆角并保持零延迟与 100% 不透明锁态指示点。
+  - **首页切换过渡与系统减弱动态效果（Reduced Motion）适配**：新增 `Motion.ets` 统一动效工具并通过 `EntryAbility` 订阅 `@kit.AccessibilityKit` 的系统减弱动态效果状态（`isAnimationReduceEnabledSync` / `onAnimationReduceStateChange`），开启时自动将弹簧与位移转场降级为柔和淡入淡出；首页在线主机卡片与待连接横幅状态切换补充平滑过渡，统一无描边状态胶囊与同心圆角（`10 / 14 / 16`），修复手机模式标题压缩与空态换行。
+  - **设置页等宽网格卡片与列表细节一致性**：将分辨率与帧率展开区升级为自适应等宽网格（手机 2/3 列、平板 4 列），消除参差留白；展开项、重连横幅与手机手风琴均采用非对称转场，分段滑块增加微弱抬升阴影，整行卡片按钮补齐按压底色反馈与无障碍标签，`SettingsCategoryIcon` 与删除弹窗改用 `dm_*` 语义色 Token。
+
 ---
 
 ## [v1.13.0] - 2026-12-02

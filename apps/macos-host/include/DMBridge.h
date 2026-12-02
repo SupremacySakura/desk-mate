@@ -18,6 +18,7 @@ typedef struct DMInputEvent {
     float dx;
     float dy;
     uint32_t keycode;
+    uint64_t timestamp_us;
 } DMInputEvent;
 
 typedef void (*DMLogCallback)(const char *message, void *context);
@@ -56,6 +57,14 @@ int32_t dm_bridge_start(DMBridge *bridge);
 void dm_bridge_stop(DMBridge *bridge);
 /* Updates whether new sessions auto-accept the connected device's resolution. */
 void dm_bridge_set_auto_match_resolution(DMBridge *bridge, int32_t enabled);
+/* Updates the host computer display name reported during AOA switching. */
+void dm_bridge_set_host_name(DMBridge *bridge, const char *host_name);
+/* Configures host OS, trackpad backend, and input capability flags advertised during handshake. */
+void dm_bridge_set_host_capabilities(DMBridge *bridge, uint8_t host_os,
+                                     uint8_t trackpad_backend,
+                                     uint16_t input_capabilities);
+/* Returns the active WorkMode (1=ExtendedDisplay, 2=KeyboardTrackpad, 3=MirrorDisplay). */
+int32_t dm_bridge_link_work_mode(DMBridge *bridge, uint64_t link_id);
 
 /* Queues one Annex-B access unit. Safe to call from any thread. */
 int32_t dm_bridge_submit_video(DMBridge *bridge, const uint8_t *data, size_t size,

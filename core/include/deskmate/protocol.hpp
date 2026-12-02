@@ -41,7 +41,48 @@ enum class ControlOpcode : std::uint8_t {
   Heartbeat = 0x09,
   RequestIdr = 0x0A,
   ProtocolError = 0x0B,
+  SetWorkMode = 0x0C,
 };
+
+enum class WorkMode : std::uint8_t {
+  ExtendedDisplay = 1,
+  KeyboardTrackpad = 2,
+  MirrorDisplay = 3,
+};
+
+enum class HostOs : std::uint8_t {
+  Unknown = 0,
+  MacOS = 1,
+  Windows = 2,
+};
+
+enum class TrackpadBackend : std::uint8_t {
+  Unknown = 0,
+  NativeVirtualHid = 1,
+  QuartzCompatible = 2,
+  SimulatedPhysics = 3,
+};
+
+inline constexpr std::uint16_t kInputCapHidKeyboard = 0x0001;
+inline constexpr std::uint16_t kInputCapConsumerKeys = 0x0002;
+inline constexpr std::uint16_t kInputCapTrackpadSurface = 0x0004;
+
+struct HostCapabilities {
+  HostOs host_os{HostOs::Unknown};
+  TrackpadBackend trackpad_backend{TrackpadBackend::Unknown};
+  std::uint16_t input_capabilities{};
+
+  friend bool operator==(const HostCapabilities&, const HostCapabilities&) = default;
+};
+
+struct SetWorkModeMessage {
+  WorkMode mode{WorkMode::ExtendedDisplay};
+  std::uint8_t flags{};
+
+  friend bool operator==(const SetWorkModeMessage&, const SetWorkModeMessage&) = default;
+};
+
+inline constexpr std::uint8_t kWorkModeFlagAck = 0x01;
 
 inline constexpr std::uint16_t kFlagKeyFrame = 0x0001;
 inline constexpr std::uint16_t kFlagRecoveryIdr = 0x0002;
@@ -146,8 +187,20 @@ enum class InputKind : std::uint8_t {
 inline constexpr std::uint16_t kInputFlagPrimaryButton = 0x0001;
 inline constexpr std::uint16_t kInputFlagMultiTouchFrame = 0x0002;
 inline constexpr std::uint16_t kInputFlagFrameCommit = 0x0004;
+inline constexpr std::uint16_t kInputFlagTrackpadSurface = 0x0008;
 inline constexpr std::uint16_t kInputFlagContactCountMask = 0x0F00;
 inline constexpr std::uint16_t kInputFlagContactCountShift = 8;
+
+// Keyboard flags when `kind == InputKind::Key`.
+inline constexpr std::uint16_t kKeyFlagDown = 0x0001;
+inline constexpr std::uint16_t kKeyFlagRepeat = 0x0002;
+inline constexpr std::uint16_t kKeyFlagConsumerPage = 0x0004;
+inline constexpr std::uint16_t kKeyFlagReleaseAll = 0x0008;
+inline constexpr std::uint16_t kKeyModShift = 0x0010;
+inline constexpr std::uint16_t kKeyModCtrl = 0x0020;
+inline constexpr std::uint16_t kKeyModAlt = 0x0040;
+inline constexpr std::uint16_t kKeyModMeta = 0x0080;
+inline constexpr std::uint16_t kKeyModMask = 0x00F0;
 
 struct InputEvent {
   InputKind kind{InputKind::TouchMove};
@@ -158,6 +211,9 @@ struct InputEvent {
   float dx{};
   float dy{};
   std::uint32_t keycode{};
+  // Monotonic client microsecond timestamp carried in `Header.timestamp_us`
+  // (not appended to the 28-byte wire payload).
+  std::uint64_t timestamp_us{};
 };
 
 struct VideoFrameToSend {
@@ -194,6 +250,15 @@ struct AudioFrame {
 [[nodiscard]] Result<std::vector<std::uint8_t>> encode_control_payload(const ControlMessage& message);
 [[nodiscard]] Result<ControlMessage> decode_control_payload(
     std::span<const std::uint8_t> payload);
+
+[[nodiscard]] Result<std::vector<std::uint8_t>> encode_set_work_mode(
+    const SetWorkModeMessage& message);
+[[nodiscard]] Result<SetWorkModeMessage> decode_set_work_mode(
+    std::span<const std::uint8_t> body);
+[[nodiscard]] std::string_view work_mode_name(WorkMode mode) noexcept;
+[[nodiscard]] std::string_view host_os_name(HostOs os) noexcept;
+[[nodiscard]] std::string_view trackpad_backend_name(
+    TrackpadBackend backend) noexcept;
 
 [[nodiscard]] Result<std::vector<std::uint8_t>> encode_input_payload(
     const InputEvent& event);

@@ -11,6 +11,8 @@ export interface LinkSnapshot {
   state: LinkState;
   message: string;
   accessoryFd: number;
+  hostSerial?: string;
+  hostDescription?: string;
 }
 
 interface NativeFailureSnapshot {
@@ -30,6 +32,8 @@ export class AccessoryLink {
   private reconnectTimer: number = -1;
   private state: LinkState = 'searching';
   private message: string = 'waiting for USB accessory';
+  private hostSerial: string = '';
+  private hostDescription: string = '';
   private onUpdate: (snapshot: LinkSnapshot) => void;
 
   constructor(onUpdate: (snapshot: LinkSnapshot) => void) {
@@ -58,12 +62,27 @@ export class AccessoryLink {
       clearInterval(this.pollTimer);
       this.pollTimer = -1;
     }
+    this.hostSerial = '';
+    this.hostDescription = '';
     this.closeAccessory();
   }
 
   retry(): void {
     this.retryRequired = false;
     this.tick();
+  }
+
+  disconnectSession(): void {
+    if (this.disposed || this.busy) {
+      return;
+    }
+    if (this.reconnectTimer >= 0) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = -1;
+    }
+    this.pendingReconnect = false;
+    this.closeAccessory();
+    this.disconnect('user_disconnected');
   }
 
   reconnect(): void {
@@ -110,7 +129,9 @@ export class AccessoryLink {
     return {
       state: this.state,
       message: this.message,
-      accessoryFd: this.handle === undefined ? -1 : this.handle.accessoryFd
+      accessoryFd: this.handle === undefined ? -1 : this.handle.accessoryFd,
+      hostSerial: this.hostSerial,
+      hostDescription: this.hostDescription
     };
   }
 
@@ -154,6 +175,8 @@ export class AccessoryLink {
         if (usbManager.getAccessoryList().length === 0) {
           this.closeAccessory();
           this.retryRequired = false;
+          this.hostSerial = '';
+          this.hostDescription = '';
           this.publish('searching', 'waiting for USB accessory');
           return;
         }
@@ -204,6 +227,8 @@ export class AccessoryLink {
     }
     if (accessories.length === 0) {
       this.retryRequired = false;
+      this.hostSerial = '';
+      this.hostDescription = '';
       this.publish('searching', 'waiting for USB accessory');
       return;
     }
@@ -212,6 +237,8 @@ export class AccessoryLink {
     }
 
     const accessory: Readonly<usbManager.USBAccessory> = accessories[0];
+    this.hostSerial = accessory.serialNumber ? accessory.serialNumber.trim() : '';
+    this.hostDescription = accessory.description ? accessory.description.trim() : '';
     this.publish('authorizing', 'requesting accessory permission');
     let granted = false;
     try {

@@ -157,6 +157,8 @@ extension AppController {
             self.timer = nil
             self.keyframeTimer?.invalidate()
             self.keyframeTimer = nil
+            self.momentumTimer?.cancel()
+            self.momentumTimer = nil
             self.serviceRunning = false
             let activeChannels = self.allActiveChannelsSorted()
             self.channels.removeAll()

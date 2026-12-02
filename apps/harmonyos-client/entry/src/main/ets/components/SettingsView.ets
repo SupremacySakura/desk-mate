@@ -1,6 +1,15 @@
 import {
+  panelExpandTransition,
+  REDUCE_MOTION_STORAGE_KEY,
+  uiSpringAnimateParam
+} from '../deskmate/Motion';
+import {
   CODEC_OPTIONS,
   CodecOption,
+  DEFAULT_TRACKPAD_SCROLL_SPEED,
+  DEFAULT_TRACKPAD_SPEED,
+  formatTrackpadScrollSpeed,
+  formatTrackpadSpeed,
   REFRESH_OPTIONS,
   RefreshOption,
   refreshDisplayName,
@@ -10,7 +19,13 @@ import {
   SAFE_AREA_OPTIONS,
   SETTINGS_CATEGORIES,
   SettingsCategory,
-  SettingsCategoryItem
+  SettingsCategoryItem,
+  TRACKPAD_SCROLL_SPEED_MAX,
+  TRACKPAD_SCROLL_SPEED_MIN,
+  TRACKPAD_SCROLL_SPEED_STEP,
+  TRACKPAD_SPEED_MAX,
+  TRACKPAD_SPEED_MIN,
+  TRACKPAD_SPEED_STEP
 } from '../deskmate/UiModels';
 import { AboutInfoPanel } from './AboutView';
 import { SettingsCategoryIcon } from './SettingsCategoryIcon';
@@ -31,12 +46,16 @@ export struct SettingsView {
   @Prop customHeightDraft: string = '1080';
   @Prop customResolutionError: string = '';
   @Prop safeAreaMode: string = 'auto';
+  @Prop keyboardHaptics: boolean = true;
+  @Prop trackpadSpeed: number = DEFAULT_TRACKPAD_SPEED;
+  @Prop trackpadScrollSpeed: number = DEFAULT_TRACKPAD_SCROLL_SPEED;
   @Prop activeCodec: string = '';
   @Prop activeResolution: string = '';
   @Prop pendingReconnect: boolean = false;
   @Prop appVersionName: string = '';
   @Prop appVersionCode: number = 0;
   @Prop appBundleName: string = '';
+  @StorageProp(REDUCE_MOTION_STORAGE_KEY) private reduceMotion: boolean = false;
 
   @State private settingsCategory: SettingsCategory = 'video';
   @State private mobileExpandedCategory: string = 'video';
@@ -44,6 +63,9 @@ export struct SettingsView {
   @State private refreshExpanded: boolean = false;
 
   onToggleShowFps: (enabled: boolean) => void = () => {};
+  onToggleKeyboardHaptics: (enabled: boolean) => void = () => {};
+  onSelectTrackpadSpeed: (speed: number) => void = () => {};
+  onSelectTrackpadScrollSpeed: (speed: number) => void = () => {};
   onSelectSafeArea: (mode: string) => void = () => {};
   onSelectCodec: (codec: string) => void = () => {};
   onSelectResolution: (key: string) => void = () => {};
@@ -56,9 +78,63 @@ export struct SettingsView {
   onReconnectUsb: () => void = () => {};
 
   private toggleMobileCategory(id: SettingsCategory): void {
-    this.getUIContext().animateTo({ duration: 180, curve: Curve.EaseOut }, () => {
+    this.getUIContext().animateTo(uiSpringAnimateParam(this.reduceMotion, 0.30, 1.0), () => {
       this.mobileExpandedCategory = this.mobileExpandedCategory === id ? '' : id;
     });
+  }
+
+  private expandTransition(): TransitionEffect {
+    return panelExpandTransition(this.reduceMotion, -6, 0.30, false);
+  }
+
+  private defaultChipTransition(): TransitionEffect {
+    if (this.reduceMotion) {
+      return TransitionEffect.OPACITY.animation({ duration: 140, curve: Curve.EaseOut });
+    }
+    return TransitionEffect.OPACITY
+      .combine(TransitionEffect.scale({ x: 0.92, y: 0.92 }))
+      .animation({ duration: 150, curve: Curve.EaseOut });
+  }
+
+  private segThumbShadow(active: boolean): ShadowOptions {
+    if (active) {
+      return { radius: 3, color: '#14000000', offsetX: 0, offsetY: 1 };
+    }
+    return { radius: 0, color: Color.Transparent, offsetX: 0, offsetY: 0 };
+  }
+
+  private resolutionGridColumns(): number {
+    return this.compact ? 2 : 4;
+  }
+
+  private resolutionGridRows(): Array<Array<ResolutionOption>> {
+    const cols: number = this.resolutionGridColumns();
+    const rows: Array<Array<ResolutionOption>> = [];
+    for (let i: number = 0; i < RESOLUTION_OPTIONS.length; i += cols) {
+      rows.push(RESOLUTION_OPTIONS.slice(i, i + cols));
+    }
+    return rows;
+  }
+
+  private refreshGridColumns(): number {
+    return this.compact ? 3 : 4;
+  }
+
+  private refreshGridRows(): Array<Array<RefreshOption>> {
+    const cols: number = this.refreshGridColumns();
+    const rows: Array<Array<RefreshOption>> = [];
+    for (let i: number = 0; i < REFRESH_OPTIONS.length; i += cols) {
+      rows.push(REFRESH_OPTIONS.slice(i, i + cols));
+    }
+    return rows;
+  }
+
+  private spacerIndexes(count: number): Array<number> {
+    const out: Array<number> = [];
+    for (let i: number = 0; i < count; i++) {
+      out.push(i);
+    }
+    return out;
   }
 
   @Builder
@@ -93,6 +169,7 @@ export struct SettingsView {
       .padding({ left: 14, right: 14, top: 10, bottom: 10 })
       .backgroundColor($r('app.color.dm_accent_soft'))
       .borderRadius(16)
+      .transition(this.expandTransition())
     }
   }
 
@@ -127,43 +204,74 @@ export struct SettingsView {
           .padding({ left: 16, right: 16, top: 14, bottom: 14 })
         }
         .width('100%')
-        .backgroundColor(Color.Transparent)
+        .stateStyles({
+          normal: {
+            .backgroundColor(Color.Transparent)
+          },
+          pressed: {
+            .backgroundColor($r('app.color.dm_subtle'))
+          }
+        })
+        .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.99 })
         .onClick(() => {
-          this.getUIContext().animateTo({ duration: 180, curve: Curve.EaseOut }, () => {
+          this.getUIContext().animateTo(uiSpringAnimateParam(this.reduceMotion, 0.30, 1.0), () => {
             this.resolutionExpanded = !this.resolutionExpanded;
           });
         })
 
         if (this.resolutionExpanded) {
           Column({ space: 10 }) {
-            Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.Start }) {
-              ForEach(RESOLUTION_OPTIONS, (option: ResolutionOption) => {
-                Button({ type: ButtonType.Normal }) {
-                  Column({ space: 2 }) {
-                    Text(option.title)
-                      .fontSize(this.compact ? 12 : 13)
-                      .fontWeight(FontWeight.Medium)
-                      .fontColor(this.preferredResolution === option.value ? $r('app.color.dm_accent') : $r('app.color.dm_ink'))
-                    Text(option.value === 'custom' && this.preferredResolution === 'custom'
-                      ? `${this.customWidth}×${this.customHeight}`
-                      : option.subtitle)
-                      .fontSize(this.compact ? 9.5 : 10.5)
-                      .fontColor(this.preferredResolution === option.value ? $r('app.color.dm_accent') : $r('app.color.dm_ink_muted'))
-                  }
-                  .padding({ top: 8, bottom: 8, left: 11, right: 11 })
-                  .backgroundColor(this.preferredResolution === option.value ? $r('app.color.dm_accent_soft') : $r('app.color.dm_subtle'))
-                  .border({
-                    width: this.preferredResolution === option.value ? 1 : 0,
-                    color: this.preferredResolution === option.value ? $r('app.color.dm_accent_border') : Color.Transparent
-                  })
-                  .borderRadius(12)
+            Column({ space: 8 }) {
+              ForEach(this.resolutionGridRows(), (row: Array<ResolutionOption>, rowIndex: number) => {
+                Row({ space: 8 }) {
+                  ForEach(row, (option: ResolutionOption) => {
+                    Button({ type: ButtonType.Normal }) {
+                      Column({ space: 2 }) {
+                        Text(option.title)
+                          .fontSize(this.compact ? 12 : 13)
+                          .fontWeight(FontWeight.Medium)
+                          .fontColor(this.preferredResolution === option.value ? $r('app.color.dm_accent') : $r('app.color.dm_ink'))
+                          .fontFeature('"tnum" 1')
+                          .maxLines(1)
+                          .textOverflow({ overflow: TextOverflow.Ellipsis })
+                        Text(option.value === 'custom' && this.preferredResolution === 'custom'
+                          ? `${this.customWidth}×${this.customHeight}`
+                          : option.subtitle)
+                          .fontSize(this.compact ? 9.5 : 10.5)
+                          .fontColor(this.preferredResolution === option.value ? $r('app.color.dm_accent') : $r('app.color.dm_ink_muted'))
+                          .fontFeature('"tnum" 1')
+                          .maxLines(1)
+                          .textOverflow({ overflow: TextOverflow.Ellipsis })
+                      }
+                      .width('100%')
+                      .alignItems(HorizontalAlign.Center)
+                      .padding({ top: 10, bottom: 10, left: 8, right: 8 })
+                      .backgroundColor(this.preferredResolution === option.value ? $r('app.color.dm_accent_soft') : $r('app.color.dm_subtle'))
+                      .border({
+                        width: this.preferredResolution === option.value ? 1 : 0,
+                        color: this.preferredResolution === option.value ? $r('app.color.dm_accent_border') : Color.Transparent
+                      })
+                      .borderRadius(12)
+                    }
+                    .layoutWeight(1)
+                    .backgroundColor(Color.Transparent)
+                    .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
+                    .onClick(() => this.onSelectResolution(option.value))
+                  }, (option: ResolutionOption) => `res:${option.value}`)
+
+                  ForEach(
+                    this.spacerIndexes(Math.max(0, this.resolutionGridColumns() - row.length)),
+                    (idx: number) => {
+                      Blank().layoutWeight(1)
+                    },
+                    (idx: number) => `res-pad-${rowIndex}-${idx}`
+                  )
                 }
-                .backgroundColor(Color.Transparent)
-                .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
-                .margin({ right: 8, bottom: 8 })
-                .onClick(() => this.onSelectResolution(option.value))
-              }, (option: ResolutionOption) => `res:${option.value}`)
-            }.width('100%')
+                .width('100%')
+                .alignItems(VerticalAlign.Top)
+              }, (_row: Array<ResolutionOption>, rowIndex: number) => `res-row-${this.compact ? 'c' : 'w'}-${rowIndex}`)
+            }
+            .width('100%')
 
             if (this.preferredResolution === 'custom') {
               Column({ space: 8 }) {
@@ -205,6 +313,7 @@ export struct SettingsView {
                     .fontColor($r('app.color.dm_accent_fg'))
                     .backgroundColor($r('app.color.dm_accent'))
                     .borderRadius(10)
+                    .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
                     .onClick(() => this.onApplyCustomResolution())
                 }
                 .width('100%')
@@ -222,11 +331,13 @@ export struct SettingsView {
               .backgroundColor($r('app.color.dm_subtle'))
               .borderRadius(12)
               .alignItems(HorizontalAlign.Start)
+              .transition(this.expandTransition())
             }
           }
           .width('100%')
           .padding({ left: 16, right: 16, bottom: 14 })
           .alignItems(HorizontalAlign.Start)
+          .transition(this.expandTransition())
         }
       }
       .width('100%')
@@ -261,42 +372,72 @@ export struct SettingsView {
           .padding({ left: 16, right: 16, top: 14, bottom: 14 })
         }
         .width('100%')
-        .backgroundColor(Color.Transparent)
+        .stateStyles({
+          normal: {
+            .backgroundColor(Color.Transparent)
+          },
+          pressed: {
+            .backgroundColor($r('app.color.dm_subtle'))
+          }
+        })
+        .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.99 })
         .onClick(() => {
-          this.getUIContext().animateTo({ duration: 180, curve: Curve.EaseOut }, () => {
+          this.getUIContext().animateTo(uiSpringAnimateParam(this.reduceMotion, 0.30, 1.0), () => {
             this.refreshExpanded = !this.refreshExpanded;
           });
         })
 
         if (this.refreshExpanded) {
-          Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.Start }) {
-            ForEach(REFRESH_OPTIONS, (option: RefreshOption) => {
-              Button({ type: ButtonType.Normal }) {
-                Column({ space: 2 }) {
-                  Text(option.title)
-                    .fontSize(this.compact ? 12 : 13)
-                    .fontWeight(FontWeight.Medium)
-                    .fontColor(this.preferredRefreshHz === option.value ? $r('app.color.dm_accent') : $r('app.color.dm_ink'))
-                  Text(option.subtitle)
-                    .fontSize(this.compact ? 9.5 : 10.5)
-                    .fontColor(this.preferredRefreshHz === option.value ? $r('app.color.dm_accent') : $r('app.color.dm_ink_muted'))
-                }
-                .padding({ top: 8, bottom: 8, left: 11, right: 11 })
-                .backgroundColor(this.preferredRefreshHz === option.value ? $r('app.color.dm_accent_soft') : $r('app.color.dm_subtle'))
-                .border({
-                  width: this.preferredRefreshHz === option.value ? 1 : 0,
-                  color: this.preferredRefreshHz === option.value ? $r('app.color.dm_accent_border') : Color.Transparent
-                })
-                .borderRadius(12)
+          Column({ space: 8 }) {
+            ForEach(this.refreshGridRows(), (row: Array<RefreshOption>, rowIndex: number) => {
+              Row({ space: 8 }) {
+                ForEach(row, (option: RefreshOption) => {
+                  Button({ type: ButtonType.Normal }) {
+                    Column({ space: 2 }) {
+                      Text(option.title)
+                        .fontSize(this.compact ? 12 : 13)
+                        .fontWeight(FontWeight.Medium)
+                        .fontColor(this.preferredRefreshHz === option.value ? $r('app.color.dm_accent') : $r('app.color.dm_ink'))
+                        .fontFeature('"tnum" 1')
+                        .maxLines(1)
+                        .textOverflow({ overflow: TextOverflow.Ellipsis })
+                      Text(option.subtitle)
+                        .fontSize(this.compact ? 9.5 : 10.5)
+                        .fontColor(this.preferredRefreshHz === option.value ? $r('app.color.dm_accent') : $r('app.color.dm_ink_muted'))
+                        .maxLines(1)
+                        .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    }
+                    .width('100%')
+                    .alignItems(HorizontalAlign.Center)
+                    .padding({ top: 10, bottom: 10, left: 8, right: 8 })
+                    .backgroundColor(this.preferredRefreshHz === option.value ? $r('app.color.dm_accent_soft') : $r('app.color.dm_subtle'))
+                    .border({
+                      width: this.preferredRefreshHz === option.value ? 1 : 0,
+                      color: this.preferredRefreshHz === option.value ? $r('app.color.dm_accent_border') : Color.Transparent
+                    })
+                    .borderRadius(12)
+                  }
+                  .layoutWeight(1)
+                  .backgroundColor(Color.Transparent)
+                  .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
+                  .onClick(() => this.onSelectRefreshHz(option.value))
+                }, (option: RefreshOption) => `fps:${option.value}`)
+
+                ForEach(
+                  this.spacerIndexes(Math.max(0, this.refreshGridColumns() - row.length)),
+                  (idx: number) => {
+                    Blank().layoutWeight(1)
+                  },
+                  (idx: number) => `fps-pad-${rowIndex}-${idx}`
+                )
               }
-              .backgroundColor(Color.Transparent)
-              .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
-              .margin({ right: 8, bottom: 8 })
-              .onClick(() => this.onSelectRefreshHz(option.value))
-            }, (option: RefreshOption) => `fps:${option.value}`)
+              .width('100%')
+              .alignItems(VerticalAlign.Top)
+            }, (_row: Array<RefreshOption>, rowIndex: number) => `fps-row-${this.compact ? 'c' : 'w'}-${rowIndex}`)
           }
           .width('100%')
           .padding({ left: 16, right: 16, bottom: 14 })
+          .transition(this.expandTransition())
         }
       }
       .width('100%')
@@ -335,6 +476,7 @@ export struct SettingsView {
             }
             .layoutWeight(1)
             .backgroundColor(this.preferredCodec === option.value ? $r('app.color.dm_seg_thumb') : Color.Transparent)
+            .shadow(this.segThumbShadow(this.preferredCodec === option.value))
             .borderRadius(999)
             .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
             .onClick(() => this.onSelectCodec(option.value))
@@ -387,6 +529,7 @@ export struct SettingsView {
             }
             .layoutWeight(1)
             .backgroundColor(this.safeAreaMode === option.value ? $r('app.color.dm_seg_thumb') : Color.Transparent)
+            .shadow(this.segThumbShadow(this.safeAreaMode === option.value))
             .borderRadius(999)
             .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
             .onClick(() => this.onSelectSafeArea(option.value))
@@ -418,6 +561,175 @@ export struct SettingsView {
         .padding({ left: 16, right: 16, top: 14, bottom: 14 })
         .alignItems(HorizontalAlign.Start)
       }
+
+    }
+    .width('100%')
+    .backgroundColor($r('app.color.dm_surface'))
+    .border({ width: 0.8, color: $r('app.color.dm_hairline') })
+    .borderRadius(18)
+    .clip(true)
+  }
+
+  @Builder
+  private inputSettingsCard() {
+    Column({ space: 0 }) {
+      Row({ space: 12 }) {
+        Column({ space: 3 }) {
+          Text('键盘触感反馈')
+            .fontSize(14)
+            .fontWeight(FontWeight.Medium)
+            .fontColor($r('app.color.dm_ink'))
+          Text('在键盘与触控板模式下按下按键时触发轻度线性震动')
+            .fontSize(12)
+            .lineHeight(17.5)
+            .fontColor($r('app.color.dm_ink_secondary'))
+        }
+        .alignItems(HorizontalAlign.Start)
+        .layoutWeight(1)
+
+        Toggle({ type: ToggleType.Switch, isOn: this.keyboardHaptics })
+          .selectedColor($r('app.color.dm_accent'))
+          .accessibilityText('键盘触感反馈')
+          .onChange((enabled: boolean) => this.onToggleKeyboardHaptics(enabled))
+      }
+      .width('100%')
+      .padding({ left: 16, right: 16, top: 14, bottom: 14 })
+
+      Divider().color($r('app.color.dm_soft_hairline')).strokeWidth(0.8).margin({ left: 16, right: 16 })
+
+      Column({ space: 8 }) {
+        Row({ space: 8 }) {
+          Column({ space: 3 }) {
+            Text('触控板指针速度')
+              .fontSize(14)
+              .fontWeight(FontWeight.Medium)
+              .fontColor($r('app.color.dm_ink'))
+            Text('无级调节光标移动倍率，实时生效，同时作用于 macOS 与 Windows')
+              .fontSize(12)
+              .lineHeight(18)
+              .fontColor($r('app.color.dm_ink_secondary'))
+          }
+          .alignItems(HorizontalAlign.Start)
+          .layoutWeight(1)
+
+          Text(formatTrackpadSpeed(this.trackpadSpeed))
+            .fontSize(13)
+            .fontWeight(FontWeight.Medium)
+            .fontColor($r('app.color.dm_accent'))
+            .fontFeature('"tnum" 1')
+
+          if (Math.abs(this.trackpadSpeed - DEFAULT_TRACKPAD_SPEED) >= 0.03) {
+            Button('默认', { type: ButtonType.Normal })
+              .height(24)
+              .padding({ left: 8, right: 8 })
+              .fontSize(11)
+              .fontColor($r('app.color.dm_ink_secondary'))
+              .backgroundColor($r('app.color.dm_subtle'))
+              .borderRadius(999)
+              .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
+              .transition(this.defaultChipTransition())
+              .onClick(() => this.onSelectTrackpadSpeed(DEFAULT_TRACKPAD_SPEED))
+          }
+        }
+        .width('100%')
+        .alignItems(VerticalAlign.Center)
+
+        Row({ space: 10 }) {
+          Text('慢')
+            .fontSize(11)
+            .fontColor($r('app.color.dm_ink_muted'))
+          Slider({
+            value: this.trackpadSpeed,
+            min: TRACKPAD_SPEED_MIN,
+            max: TRACKPAD_SPEED_MAX,
+            step: TRACKPAD_SPEED_STEP,
+            style: SliderStyle.OutSet
+          })
+            .layoutWeight(1)
+            .selectedColor($r('app.color.dm_accent'))
+            .trackColor($r('app.color.dm_subtle'))
+            .onChange((value: number) => {
+              this.onSelectTrackpadSpeed(value);
+            })
+          Text('快')
+            .fontSize(11)
+            .fontColor($r('app.color.dm_ink_muted'))
+        }
+        .width('100%')
+        .constraintSize({ maxWidth: this.compact ? 999 : 460 })
+        .alignItems(VerticalAlign.Center)
+      }
+      .width('100%')
+      .padding({ left: 16, right: 16, top: 14, bottom: 14 })
+      .alignItems(HorizontalAlign.Start)
+
+      Divider().color($r('app.color.dm_soft_hairline')).strokeWidth(0.8).margin({ left: 16, right: 16 })
+
+      Column({ space: 8 }) {
+        Row({ space: 8 }) {
+          Column({ space: 3 }) {
+            Text('触控板滚动速度')
+              .fontSize(14)
+              .fontWeight(FontWeight.Medium)
+              .fontColor($r('app.color.dm_ink'))
+            Text('无级调节双指滚轮与惯性滚动倍率，实时生效')
+              .fontSize(12)
+              .lineHeight(18)
+              .fontColor($r('app.color.dm_ink_secondary'))
+          }
+          .alignItems(HorizontalAlign.Start)
+          .layoutWeight(1)
+
+          Text(formatTrackpadScrollSpeed(this.trackpadScrollSpeed))
+            .fontSize(13)
+            .fontWeight(FontWeight.Medium)
+            .fontColor($r('app.color.dm_accent'))
+            .fontFeature('"tnum" 1')
+
+          if (Math.abs(this.trackpadScrollSpeed - DEFAULT_TRACKPAD_SCROLL_SPEED) >= 0.03) {
+            Button('默认', { type: ButtonType.Normal })
+              .height(24)
+              .padding({ left: 8, right: 8 })
+              .fontSize(11)
+              .fontColor($r('app.color.dm_ink_secondary'))
+              .backgroundColor($r('app.color.dm_subtle'))
+              .borderRadius(999)
+              .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
+              .transition(this.defaultChipTransition())
+              .onClick(() => this.onSelectTrackpadScrollSpeed(DEFAULT_TRACKPAD_SCROLL_SPEED))
+          }
+        }
+        .width('100%')
+        .alignItems(VerticalAlign.Center)
+
+        Row({ space: 10 }) {
+          Text('慢')
+            .fontSize(11)
+            .fontColor($r('app.color.dm_ink_muted'))
+          Slider({
+            value: this.trackpadScrollSpeed,
+            min: TRACKPAD_SCROLL_SPEED_MIN,
+            max: TRACKPAD_SCROLL_SPEED_MAX,
+            step: TRACKPAD_SCROLL_SPEED_STEP,
+            style: SliderStyle.OutSet
+          })
+            .layoutWeight(1)
+            .selectedColor($r('app.color.dm_accent'))
+            .trackColor($r('app.color.dm_subtle'))
+            .onChange((value: number) => {
+              this.onSelectTrackpadScrollSpeed(value);
+            })
+          Text('快')
+            .fontSize(11)
+            .fontColor($r('app.color.dm_ink_muted'))
+        }
+        .width('100%')
+        .constraintSize({ maxWidth: this.compact ? 999 : 460 })
+        .alignItems(VerticalAlign.Center)
+      }
+      .width('100%')
+      .padding({ left: 16, right: 16, top: 14, bottom: 16 })
+      .alignItems(HorizontalAlign.Start)
     }
     .width('100%')
     .backgroundColor($r('app.color.dm_surface'))
@@ -474,7 +786,15 @@ export struct SettingsView {
         .padding({ left: 16, right: 16, top: 14, bottom: 14 })
       }
       .width('100%')
-      .backgroundColor(Color.Transparent)
+      .stateStyles({
+        normal: {
+          .backgroundColor(Color.Transparent)
+        },
+        pressed: {
+          .backgroundColor($r('app.color.dm_subtle'))
+        }
+      })
+      .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.99 })
       .onClick(() => this.onOpenDiagnostics())
 
       Divider().color($r('app.color.dm_soft_hairline')).strokeWidth(0.8).margin({ left: 16, right: 16 })
@@ -504,7 +824,15 @@ export struct SettingsView {
         .padding({ left: 16, right: 16, top: 14, bottom: 14 })
       }
       .width('100%')
-      .backgroundColor(Color.Transparent)
+      .stateStyles({
+        normal: {
+          .backgroundColor(Color.Transparent)
+        },
+        pressed: {
+          .backgroundColor($r('app.color.dm_subtle'))
+        }
+      })
+      .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.99 })
       .onClick(() => this.onReconnectUsb())
     }
     .width('100%')
@@ -520,19 +848,11 @@ export struct SettingsView {
         // Left category sidebar (tablet landscape & portrait)
         Scroll() {
           Column({ space: 6 }) {
-            Column({ space: 2 }) {
-              Text('设置')
-                .fontSize(20)
-                .fontWeight(FontWeight.Bold)
-                .letterSpacing(-0.3)
-                .fontColor($r('app.color.dm_ink'))
-              Text('自定义串流体验')
-                .fontSize(11.5)
-                .fontColor($r('app.color.dm_ink_secondary'))
-            }
-            .width('100%')
-            .padding({ left: 8, right: 8, bottom: 10 })
-            .alignItems(HorizontalAlign.Start)
+            Text('自定义串流与显示体验')
+              .fontSize(12)
+              .fontColor($r('app.color.dm_ink_muted'))
+              .width('100%')
+              .padding({ left: 8, right: 8, bottom: 8 })
 
             ForEach(SETTINGS_CATEGORIES, (cat: SettingsCategoryItem) => {
               Button({ type: ButtonType.Normal }) {
@@ -571,6 +891,7 @@ export struct SettingsView {
         .width(this.windowWidthVp >= 840 ? 196 : 168)
         .height('100%')
         .align(Alignment.Top)
+        .edgeEffect(EdgeEffect.Spring)
         .scrollBar(BarState.Off)
 
         // Right detail panel (independently scrollable)
@@ -581,6 +902,8 @@ export struct SettingsView {
               this.videoSettingsCard()
             } else if (this.settingsCategory === 'display') {
               this.displaySettingsCard()
+            } else if (this.settingsCategory === 'input') {
+              this.inputSettingsCard()
             } else if (this.settingsCategory === 'perf') {
               this.perfSettingsCard()
             } else {
@@ -599,29 +922,22 @@ export struct SettingsView {
         .layoutWeight(1)
         .height('100%')
         .align(Alignment.Top)
+        .edgeEffect(EdgeEffect.Spring)
         .scrollBar(BarState.Auto)
       }
       .width('100%')
       .height('100%')
-      .constraintSize({ maxWidth: 1120 })
+      .constraintSize({ maxWidth: 1040 })
       .padding({ left: 24, right: 24, top: 18, bottom: 0 })
       .alignItems(VerticalAlign.Top)
     } else {
       // Compact / Phone vertical accordion layout (video expanded by default)
       Column({ space: 10 }) {
-        Column({ space: 2 }) {
-          Text('设置')
-            .fontSize(20)
-            .fontWeight(FontWeight.Bold)
-            .letterSpacing(-0.3)
-            .fontColor($r('app.color.dm_ink'))
-          Text('自定义串流体验')
-            .fontSize(12)
-            .fontColor($r('app.color.dm_ink_secondary'))
-        }
-        .width('100%')
-        .padding({ left: 4, bottom: 4 })
-        .alignItems(HorizontalAlign.Start)
+        Text('自定义串流与显示体验')
+          .fontSize(12)
+          .fontColor($r('app.color.dm_ink_muted'))
+          .width('100%')
+          .padding({ left: 4, bottom: 2 })
 
         this.settingsReconnectBanner()
 
@@ -668,20 +984,26 @@ export struct SettingsView {
             .onClick(() => this.toggleMobileCategory(cat.id))
 
             if (this.mobileExpandedCategory === cat.id) {
-              if (cat.id === 'video') {
-                this.videoSettingsCard()
-              } else if (cat.id === 'display') {
-                this.displaySettingsCard()
-              } else if (cat.id === 'perf') {
-                this.perfSettingsCard()
-              } else {
-                AboutInfoPanel({
-                  compact: true,
-                  appVersionName: this.appVersionName,
-                  appVersionCode: this.appVersionCode,
-                  appBundleName: this.appBundleName
-                })
+              Column() {
+                if (cat.id === 'video') {
+                  this.videoSettingsCard()
+                } else if (cat.id === 'display') {
+                  this.displaySettingsCard()
+                } else if (cat.id === 'input') {
+                  this.inputSettingsCard()
+                } else if (cat.id === 'perf') {
+                  this.perfSettingsCard()
+                } else {
+                  AboutInfoPanel({
+                    compact: true,
+                    appVersionName: this.appVersionName,
+                    appVersionCode: this.appVersionCode,
+                    appBundleName: this.appBundleName
+                  })
+                }
               }
+              .width('100%')
+              .transition(this.expandTransition())
             }
           }
           .width('100%')

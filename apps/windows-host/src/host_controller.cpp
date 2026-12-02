@@ -334,7 +334,10 @@ void HostController::update_power_assertion() {
     }
     for (const auto& [id, ch] : channels_) {
       (void)id;
-      if (ch->capture != nullptr) {
+      if (ch->capture != nullptr ||
+          (ch->session != nullptr &&
+           ch->session->state() ==
+               deskmate::protocol::SessionState::Streaming)) {
         any_streaming = true;
         break;
       }

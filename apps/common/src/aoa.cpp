@@ -115,4 +115,71 @@ std::vector<std::uint8_t> encode_aoa_string(std::string_view text) {
   return bytes;
 }
 
+std::string format_aoa_host_serial(std::string_view os_tag,
+                                  std::string_view stable_machine_id) {
+  const std::string trimmed_id = trim(std::string(stable_machine_id));
+  if (trimmed_id.empty()) {
+    return "";
+  }
+  const std::string trimmed_os = trim(std::string(os_tag));
+  std::string normalized_os = "desktop";
+  if (trimmed_os == "macos" || trimmed_os == "windows") {
+    normalized_os = trimmed_os;
+  }
+
+  std::uint64_t hash = 14695981039346656037ULL;
+  const auto mix_byte = [&](unsigned char ch) {
+    hash ^= static_cast<std::uint64_t>(ch);
+    hash *= 1099511628211ULL;
+  };
+  for (const char ch : normalized_os) {
+    mix_byte(static_cast<unsigned char>(ch));
+  }
+  mix_byte(static_cast<unsigned char>(':'));
+  for (const char ch : trimmed_id) {
+    mix_byte(static_cast<unsigned char>(ch));
+  }
+
+  std::string hex;
+  hex.reserve(16);
+  for (int shift = 60; shift >= 0; shift -= 4) {
+    constexpr char kHexDigits[] = "0123456789abcdef";
+    hex.push_back(kHexDigits[(hash >> static_cast<unsigned>(shift)) & 0x0FULL]);
+  }
+  return "dm:v1:" + normalized_os + ":" + hex;
+}
+
+std::string format_aoa_host_description(std::string_view host_name) {
+  std::string cleaned;
+  cleaned.reserve(host_name.size());
+  for (const char raw : host_name) {
+    const unsigned char ch = static_cast<unsigned char>(raw);
+    if (ch < 0x20U || ch == 0x7FU) {
+      continue;
+    }
+    cleaned.push_back(static_cast<char>(ch));
+  }
+  cleaned = trim(std::move(cleaned));
+  if (cleaned.empty()) {
+    return "Wired extended display for HarmonyOS devices";
+  }
+
+  constexpr std::string_view kPrefix = "DeskMate · ";
+  constexpr std::size_t kMaxDescriptionBytes = 96;
+  const std::size_t max_name_bytes = kMaxDescriptionBytes - kPrefix.size();
+  if (cleaned.size() > max_name_bytes) {
+    std::size_t cut = max_name_bytes;
+    while (cut > 0 &&
+           (static_cast<unsigned char>(cleaned[cut]) & 0xC0U) == 0x80U) {
+      --cut;
+    }
+    cleaned.resize(cut);
+    cleaned = trim(std::move(cleaned));
+  }
+  if (cleaned.empty()) {
+    return "Wired extended display for HarmonyOS devices";
+  }
+  return std::string(kPrefix) + cleaned;
+}
+
 }  // namespace deskmate::platform

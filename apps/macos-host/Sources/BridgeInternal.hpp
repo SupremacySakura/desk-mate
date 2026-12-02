@@ -310,6 +310,7 @@ struct DeviceLink : public std::enable_shared_from_this<DeviceLink> {
   std::atomic<std::int32_t> negotiated_refresh_hz{0};
   std::atomic<std::int32_t> negotiated_codec{0};
   std::atomic<std::int32_t> max_supported_refresh_hz{0};
+  std::atomic<std::int32_t> cached_work_mode{1};
   std::uint32_t next_config_id{0};
 
   std::atomic<int32_t> last_dispatched_capture_intent{0};
@@ -418,6 +419,15 @@ struct DMBridge {
 
   std::mutex error_mutex;
   std::string discovery_error;
+
+  std::mutex host_identity_mutex;
+  std::string host_display_name;
+  deskmate::protocol::HostCapabilities host_capabilities{
+      deskmate::protocol::HostOs::MacOS,
+      deskmate::protocol::TrackpadBackend::QuartzCompatible,
+      deskmate::protocol::kInputCapHidKeyboard |
+          deskmate::protocol::kInputCapConsumerKeys |
+          deskmate::protocol::kInputCapTrackpadSurface};
 
   DMLogCallback log_callback = nullptr;
   void *log_context = nullptr;

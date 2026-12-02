@@ -19,24 +19,50 @@ import {
   FALLBACK_VERSION_NAME
 } from '../deskmate/PrivacyContent';
 import {
+  buildWorkModesForState,
   codecDisplayName,
+  DEFAULT_TRACKPAD_SCROLL_SPEED,
+  DEFAULT_TRACKPAD_SPEED,
   DiagnosticRow,
   EngineSnapshot,
+  findWorkModeById,
+  HostDeviceItem,
+  hostOsDisplayName,
   normalizeResolutionKey,
+  normalizeTrackpadScrollSpeed,
+  normalizeTrackpadSpeed,
   Page,
+  parseRecentHostsJson,
+  RecentHostRecord,
+  recentRecordToOfflineItem,
   refreshDisplayName,
+  removeRecentHost,
+  ResolvedUsbHostIdentity,
   resolutionDisplayName,
-  resolveTargetResolutionDims
+  resolveTargetResolutionDims,
+  resolveUsbHostIdentity,
+  serializeRecentHosts,
+  upsertRecentHost,
+  WorkModeItem
 } from '../deskmate/UiModels';
 import { AboutContentView } from '../components/AboutView';
 import { DiagnosticsView } from '../components/DiagnosticsView';
 import { DisplayHudOverlay } from '../components/DisplayHudOverlay';
 import { HomeView } from '../components/HomeView';
+import { KeyboardTrackpadView } from '../components/KeyboardTrackpadView';
 import { SettingsView } from '../components/SettingsView';
 import { StudioGlyph } from '../components/StudioGlyph';
+import {
+  HID_FLAG_RELEASE_ALL,
+  KEY_KIND,
+  TP_FLAG_SURFACE,
+  TP_KIND_CANCEL,
+  trackpadBackendLabel
+} from '../deskmate/KeyboardLayout';
+import { REDUCE_MOTION_STORAGE_KEY, uiSpringAnimateParam } from '../deskmate/Motion';
 import native from 'libdeskmate_device.so';
 import { bundleManager } from '@kit.AbilityKit';
-import { batteryInfo } from '@kit.BasicServicesKit';
+import { batteryInfo, deviceInfo } from '@kit.BasicServicesKit';
 import { display, UIContext, window } from '@kit.ArkUI';
 
 PersistentStorage.persistProp('deskMateShowFps', false);
@@ -46,6 +72,10 @@ PersistentStorage.persistProp('deskMateResolution', 'auto');
 PersistentStorage.persistProp('deskMateCustomWidth', 1920);
 PersistentStorage.persistProp('deskMateCustomHeight', 1080);
 PersistentStorage.persistProp('deskMateSafeAreaMode', 'auto');
+PersistentStorage.persistProp('deskMateKeyboardHaptics', true);
+PersistentStorage.persistProp('deskMateTrackpadSpeed', DEFAULT_TRACKPAD_SPEED);
+PersistentStorage.persistProp('deskMateTrackpadScrollSpeed', DEFAULT_TRACKPAD_SCROLL_SPEED);
+PersistentStorage.persistProp('deskMateRecentHosts', '[]');
 
 @Entry
 @Component
@@ -53,6 +83,7 @@ struct Index {
   @State private link: LinkSnapshot =
     { state: 'searching', message: 'starting', accessoryFd: -1 };
   @State private engine: string = '{}';
+  private latestEngineJson: string = '{}';
   @State private page: Page = 'home';
   @State private frameReady: boolean = false;
   @State private controlsExpanded: boolean = false;
@@ -63,9 +94,18 @@ struct Index {
   @StorageLink('deskMateCustomWidth') private customWidth: number = 1920;
   @StorageLink('deskMateCustomHeight') private customHeight: number = 1080;
   @StorageLink('deskMateSafeAreaMode') private safeAreaMode: string = 'auto';
+  @StorageLink('deskMateKeyboardHaptics') private keyboardHaptics: boolean = true;
+  @StorageLink('deskMateTrackpadSpeed') private trackpadSpeed: number = DEFAULT_TRACKPAD_SPEED;
+  @StorageLink('deskMateTrackpadScrollSpeed') private trackpadScrollSpeed: number = DEFAULT_TRACKPAD_SCROLL_SPEED;
+  @StorageLink('deskMateRecentHosts') private recentHostsJson: string = '[]';
+  @StorageProp(REDUCE_MOTION_STORAGE_KEY) private reduceMotion: boolean = false;
+  @State private handshakeHostOs: string = 'unknown';
+  @State private trackpadBackend: string = 'unknown';
   @State private customWidthDraft: string = '1920';
   @State private customHeightDraft: string = '1080';
   @State private customResolutionError: string = '';
+  @State private activeWorkModeId: string = '';
+  @State private diagnosticsReturnPage: Page = 'home';
   @State private appVersionName: string = FALLBACK_VERSION_NAME;
   @State private appVersionCode: number = FALLBACK_VERSION_CODE;
   @State private appBundleName: string = FALLBACK_BUNDLE_NAME;
@@ -131,6 +171,8 @@ struct Index {
         this.linkRttMs = -1;
         this.activeCodec = '';
         this.activeResolution = '';
+        this.handshakeHostOs = 'unknown';
+        this.trackpadBackend = 'unknown';
         this.droppedFrames = 0;
         this.codecChangedWhileConnected = false;
         this.refreshChangedWhileConnected = false;
@@ -149,13 +191,37 @@ struct Index {
         this.nonStreamingSince = 0;
         this.displayReconnectPending = false;
         this.displayReconnectDeadline = 0;
+        this.recentHostRecordedSig = '';
+        this.latestEngineJson = '{}';
         this.engine = '{}';
         this.syncTouchCapture();
-        if (this.page === 'display') {
+        if (this.page === 'keyboard') {
+          this.sendReleaseAllAndCancel();
+          this.navigate('home');
+        } else if (this.page === 'display') {
           this.navigate('home');
         }
       }
-      this.link = snapshot;
+      const becameConnected: boolean =
+        snapshot.state === 'connected' && this.link.state !== 'connected';
+      const prevShowHost: boolean =
+        this.link.state === 'connected' || this.link.state === 'disconnected' || this.link.state === 'error';
+      const nextShowHost: boolean =
+        snapshot.state === 'connected' || snapshot.state === 'disconnected' || snapshot.state === 'error';
+      if (prevShowHost !== nextShowHost && this.page === 'home') {
+        try {
+          this.getUIContext().animateTo(uiSpringAnimateParam(this.reduceMotion, 0.32, 1.0), () => {
+            this.link = snapshot;
+          });
+        } catch (error) {
+          this.link = snapshot;
+        }
+      } else {
+        this.link = snapshot;
+      }
+      if (becameConnected) {
+        this.recordRecentUsbHost();
+      }
     });
   private refreshTimer: number = -1;
   private lastRendered: number = 0;
@@ -175,6 +241,7 @@ struct Index {
   private displayReconnectDeadline: number = 0;
   private enteredThisLink: boolean = false;
   private touchCaptureActive: boolean = false;
+  private recentHostRecordedSig: string = '';
 
   private syncTouchCapture(): void {
     const active: boolean =
@@ -208,6 +275,12 @@ struct Index {
       parsed.session === 'failed';
   }
 
+  private isUserDisconnected(): boolean {
+    return this.isDisconnected() &&
+      this.link.state === 'disconnected' &&
+      this.link.message === 'user_disconnected';
+  }
+
   private isPeerDisconnected(): boolean {
     if (!this.isDisconnected()) {
       return false;
@@ -219,12 +292,16 @@ struct Index {
     return parsed !== undefined && parsed.failure === 'peer_disconnected';
   }
 
+  private isCalmDisconnect(): boolean {
+    return this.isPeerDisconnected() || this.isUserDisconnected();
+  }
+
   private shortStatusLabel(): string {
     if (this.frameReady) {
       return '推流中';
     }
     if (this.isDisconnected()) {
-      return this.isPeerDisconnected() ? '已断开' : '连接中断';
+      return this.isCalmDisconnect() ? '已断开' : '连接中断';
     }
     if (this.link.state === 'connected') {
       return '协商中';
@@ -312,16 +389,47 @@ struct Index {
     this.refreshSafeAreas(appWindow);
   }
 
-  private applyWindowPresentation(appWindow: window.Window): void {
-    const bars: Array<'status' | 'navigation'> = this.page === 'display' ? [] : ['status', 'navigation'];
-    appWindow.setWindowSystemBarEnable(bars).catch(() => {});
-    if (this.isPhone) {
-      const target: window.Orientation = preferredOrientationForPage(this.isPhone, this.page === 'display');
-      if (target !== this.lastAppliedOrientation) {
-        this.lastAppliedOrientation = target;
-        appWindow.setPreferredOrientation(target).catch(() => {});
+  private shouldUseLandscapeOrientation(): boolean {
+    if (this.page === 'display' || this.page === 'keyboard') {
+      return true;
+    }
+    if (this.activeWorkModeId.length > 0) {
+      const mode: WorkModeItem | undefined = findWorkModeById(this.activeWorkModeId);
+      if (mode !== undefined && mode.requiresLandscape) {
+        return true;
       }
     }
+    return false;
+  }
+
+  private applyOrientationForMode(requiresLandscape: boolean, appWindow?: window.Window): void {
+    if (!this.isPhone) {
+      return;
+    }
+    const target: window.Orientation = preferredOrientationForPage(this.isPhone, requiresLandscape);
+    if (target === this.lastAppliedOrientation) {
+      return;
+    }
+    this.lastAppliedOrientation = target;
+    if (appWindow !== undefined) {
+      appWindow.setPreferredOrientation(target).catch(() => {});
+      return;
+    }
+    if (this.mainWindow !== undefined) {
+      this.mainWindow.setPreferredOrientation(target).catch(() => {});
+      return;
+    }
+    window.getLastWindow(this.getUIContext().getHostContext()).then((resolved: window.Window) => {
+      this.mainWindow = resolved;
+      resolved.setPreferredOrientation(target).catch(() => {});
+    }).catch(() => {});
+  }
+
+  private applyWindowPresentation(appWindow: window.Window): void {
+    const immersive: boolean = this.page === 'display' || this.page === 'keyboard';
+    const bars: Array<'status' | 'navigation'> = immersive ? [] : ['status', 'navigation'];
+    appWindow.setWindowSystemBarEnable(bars).catch(() => {});
+    this.applyOrientationForMode(this.shouldUseLandscapeOrientation(), appWindow);
   }
 
   private syncWindowPresentation(): void {
@@ -537,12 +645,18 @@ struct Index {
     }
     this.refreshTimer = setInterval(() => {
       const json: string = native.snapshotJson();
-      if (json !== this.engine) {
+      this.latestEngineJson = json;
+      const onKeyboardPage: boolean = this.page === 'keyboard';
+      if (!onKeyboardPage && json !== this.engine) {
         this.engine = json;
       }
       const parsed: EngineSnapshot | undefined = this.parseEngine();
       if (this.link.state !== 'connected') {
-        if (this.page === 'display') {
+        if (onKeyboardPage) {
+          this.sendReleaseAllAndCancel();
+          this.enteredThisLink = false;
+          this.navigate('home');
+        } else if (this.page === 'display') {
           this.frameReady = false;
           this.enteredThisLink = false;
           this.displayReconnectPending = false;
@@ -556,6 +670,31 @@ struct Index {
       if (parsed === undefined) {
         return;
       }
+      if (onKeyboardPage) {
+        if (parsed.session === 'disconnected' ||
+            parsed.session === 'stopped' ||
+            parsed.session === 'failed') {
+          this.frameReady = false;
+          this.fps = 0;
+          this.rxFps = 0;
+          this.dropRatePct = 0;
+          this.bitrateMbps = 0;
+          this.decodeAvgMs = -1;
+          this.linkRttMs = -1;
+          this.sendReleaseAllAndCancel();
+          this.enteredThisLink = false;
+          this.engine = json;
+          this.navigate('home');
+          return;
+        }
+        if (parsed.hostOs !== undefined && parsed.hostOs.length > 0 && parsed.hostOs !== this.handshakeHostOs) {
+          this.handshakeHostOs = parsed.hostOs;
+        }
+        if (parsed.trackpadBackend !== undefined && parsed.trackpadBackend.length > 0 && parsed.trackpadBackend !== this.trackpadBackend) {
+          this.trackpadBackend = parsed.trackpadBackend;
+        }
+        return;
+      }
       this.updateTelemetry(parsed);
       if (parsed.session === 'disconnected' ||
           parsed.session === 'stopped' ||
@@ -567,7 +706,11 @@ struct Index {
         this.bitrateMbps = 0;
         this.decodeAvgMs = -1;
         this.linkRttMs = -1;
-        if (this.page === 'display') {
+        if (this.page === 'keyboard') {
+          this.sendReleaseAllAndCancel();
+          this.enteredThisLink = false;
+          this.navigate('home');
+        } else if (this.page === 'display') {
           this.enteredThisLink = false;
           this.displayReconnectPending = false;
           this.displayReconnectDeadline = 0;
@@ -599,16 +742,16 @@ struct Index {
       if (parsed.session === 'streaming' && inForegroundWithSurface && renderedNow > 0) {
         const renderActive: boolean = (now - this.lastRenderProgressAt) < 2000;
         this.frameReady = true;
+        this.recordRecentUsbHost();
         if (!this.displayReconnectPending && renderActive) {
           this.nonStreamingSince = 0;
           this.autoReconnectAttempts = 0;
         }
-        if (!this.enteredThisLink) {
-          this.enteredThisLink = true;
-          this.navigate('display');
-        }
       } else if (parsed.session !== 'streaming' && parsed.session !== 'paused') {
         this.frameReady = false;
+        if (this.activeResolution.length > 0 || this.activeCodec.length > 0) {
+          this.recordRecentUsbHost();
+        }
       }
 
       if (this.page === 'display') {
@@ -757,12 +900,19 @@ struct Index {
     this.stopAccessoryServices();
   }
 
+  onPageHide(): void {
+    if (this.page === 'keyboard') {
+      this.sendReleaseAllAndCancel();
+    }
+  }
+
   private parseEngine(): EngineSnapshot | undefined {
-    if (this.engine === '{}') {
+    const raw: string = this.latestEngineJson;
+    if (raw === '{}') {
       return undefined;
     }
     try {
-      return JSON.parse(this.engine) as EngineSnapshot;
+      return JSON.parse(raw) as EngineSnapshot;
     } catch (error) {
       return undefined;
     }
@@ -783,6 +933,12 @@ struct Index {
     }
     this.activeCodec = parsed.codec || '';
     this.activeResolution = parsed.resolution || '';
+    if (parsed.hostOs !== undefined && parsed.hostOs.length > 0) {
+      this.handshakeHostOs = parsed.hostOs;
+    }
+    if (parsed.trackpadBackend !== undefined && parsed.trackpadBackend.length > 0) {
+      this.trackpadBackend = parsed.trackpadBackend;
+    }
     const totalDropped: number = (parsed.framesDropped || 0) + (parsed.decoderDropped || 0);
     this.droppedFrames = totalDropped;
     this.decodeAvgMs = (parsed.decodeAvgMs !== undefined && parsed.decodeAvgMs >= 0)
@@ -827,9 +983,182 @@ struct Index {
     this.lastSampleAt = now;
   }
 
+  private localDeviceLabel(): string {
+    try {
+      const market: string = deviceInfo.marketName ? deviceInfo.marketName.trim() : '';
+      if (market.length > 0 && market !== 'default') {
+        return market;
+      }
+    } catch (error) {
+      // Fallback to generic device category label below.
+    }
+    return this.isPhone ? '鸿蒙手机' : '鸿蒙平板';
+  }
+
+  private showToast(message: string): void {
+    try {
+      this.getUIContext().getPromptAction().showToast({
+        message: message,
+        duration: 2200
+      });
+    } catch (error) {
+      // Ignore transient UIContext lookup errors during teardown.
+    }
+  }
+
+  private activeHostIdentity(): ResolvedUsbHostIdentity {
+    return resolveUsbHostIdentity(this.link.hostSerial, this.link.hostDescription);
+  }
+
+  private recordRecentUsbHost(): void {
+    const identity: ResolvedUsbHostIdentity = this.activeHostIdentity();
+    const sig: string =
+      `${identity.id}|${identity.name}|${identity.os}|${this.activeCodec}|${this.activeResolution}|${this.frameReady ? 1 : 0}`;
+    if (sig === this.recentHostRecordedSig && this.recentHostRecordedSig.length > 0) {
+      return;
+    }
+    this.recentHostRecordedSig = sig;
+    const current: Array<RecentHostRecord> = parseRecentHostsJson(this.recentHostsJson);
+    const nextRecord: RecentHostRecord = {
+      id: identity.id,
+      name: identity.name,
+      os: identity.os,
+      channel: 'usb',
+      lastConnectedAt: Date.now(),
+      lastResolution: this.activeResolution,
+      lastCodec: this.activeCodec
+    };
+    this.recentHostsJson = serializeRecentHosts(upsertRecentHost(current, nextRecord, 6));
+  }
+
+  private visibleRecentHosts(): Array<HostDeviceItem> {
+    const records: Array<RecentHostRecord> = parseRecentHostsJson(this.recentHostsJson);
+    const hideActiveHost: boolean =
+      this.link.state === 'connected' || this.isDisconnected() || this.link.state === 'error';
+    const activeId: string = hideActiveHost ? this.activeHostIdentity().id : '';
+    const nowMs: number = Date.now();
+    const out: Array<HostDeviceItem> = [];
+    for (let i: number = 0; i < records.length; i++) {
+      const record: RecentHostRecord = records[i];
+      if (hideActiveHost && record.id === activeId) {
+        continue;
+      }
+      out.push(recentRecordToOfflineItem(record, nowMs));
+    }
+    return out;
+  }
+
+  private handleDisconnectUsb(): void {
+    this.accessoryLink.disconnectSession();
+    this.showToast('已断开 USB 会话，点击重新连接即可恢复');
+  }
+
+  private handleSelectRecentHost(host: HostDeviceItem): void {
+    this.showToast(`${host.name} 当前离线，请使用 USB-C 数据线连接电脑`);
+  }
+
+  private handleRemoveRecentHost(host: HostDeviceItem): void {
+    try {
+      this.getUIContext().getPromptAction().showDialog({
+        title: '移除历史设备',
+        message: `确定从最近连接列表中移除「${host.name}」吗？`,
+        buttons: [
+          { text: '取消', color: $r('app.color.dm_ink_secondary') },
+          { text: '删除', color: $r('app.color.dm_danger') }
+        ]
+      }).then((result) => {
+        if (result.index === 1) {
+          const current: Array<RecentHostRecord> = parseRecentHostsJson(this.recentHostsJson);
+          this.recentHostsJson = serializeRecentHosts(removeRecentHost(current, host.id));
+          this.showToast(`已移除「${host.name}」`);
+        }
+      }).catch(() => {});
+    } catch (_error) {
+      const current: Array<RecentHostRecord> = parseRecentHostsJson(this.recentHostsJson);
+      this.recentHostsJson = serializeRecentHosts(removeRecentHost(current, host.id));
+      this.showToast(`已移除「${host.name}」`);
+    }
+  }
+
+  private sendReleaseAllAndCancel(): void {
+    native.sendInput(KEY_KIND, 0, HID_FLAG_RELEASE_ALL, 0, 0, 0, 0, 0);
+    native.sendInput(TP_KIND_CANCEL, 0, TP_FLAG_SURFACE, 0, 0, 0, 0, 0);
+  }
+
+  private enterKeyboardTrackpadMode(): void {
+    this.activeWorkModeId = 'keyboard_trackpad';
+    this.enteredThisLink = true;
+    native.setWorkMode(2);
+    this.navigate('keyboard');
+  }
+
+  private switchKeyboardToDisplayMode(): void {
+    this.sendReleaseAllAndCancel();
+    this.lastRenderProgressAt = Date.now();
+    this.nonStreamingSince = 0;
+    this.displayReconnectPending = false;
+    this.reconnectSawTransition = false;
+    this.activeWorkModeId = 'extend_display';
+    native.setWorkMode(1);
+    this.navigate('display');
+  }
+
+  private exitKeyboardToHome(): void {
+    this.sendReleaseAllAndCancel();
+    native.setWorkMode(1);
+    this.navigate('home');
+  }
+
+  private handleSelectWorkMode(mode: WorkModeItem): void {
+    if (mode.id === 'extend_display') {
+      if (this.link.state === 'error') {
+        this.accessoryLink.retry();
+        return;
+      }
+      if (this.isDisconnected()) {
+        this.triggerReconnect(false);
+        return;
+      }
+      if (this.link.state === 'connected') {
+        if (this.frameReady) {
+          this.activeWorkModeId = mode.id;
+          native.setWorkMode(1);
+          this.navigate('display');
+          return;
+        }
+        this.showToast('正在准备扩展画面，请稍候…');
+        return;
+      }
+      this.showToast('请先使用 USB-C 数据线连接电脑');
+      return;
+    }
+
+    if (mode.id === 'keyboard_trackpad') {
+      if (this.link.state === 'error') {
+        this.accessoryLink.retry();
+        return;
+      }
+      if (this.isDisconnected()) {
+        this.triggerReconnect(false);
+        return;
+      }
+      if (this.link.state === 'connected') {
+        this.enterKeyboardTrackpadMode();
+        return;
+      }
+      this.showToast('请先使用 USB-C 数据线连接电脑');
+    }
+  }
+
   private navigate(page: Page): void {
     this.controlsExpanded = false;
+    if (this.latestEngineJson !== this.engine) {
+      this.engine = this.latestEngineJson;
+    }
     this.page = page;
+    if (page === 'home') {
+      this.activeWorkModeId = '';
+    }
     if (page === 'display') {
       this.refreshBatteryLevel(true);
     }
@@ -838,8 +1167,16 @@ struct Index {
   }
 
   onBackPress(): boolean {
-    if (this.page === 'diagnostics' || this.page === 'about') {
+    if (this.page === 'diagnostics') {
+      this.navigate(this.diagnosticsReturnPage);
+      return true;
+    }
+    if (this.page === 'about') {
       this.navigate('settings');
+      return true;
+    }
+    if (this.page === 'keyboard') {
+      this.exitKeyboardToHome();
       return true;
     }
     if (this.page !== 'home') {
@@ -857,7 +1194,7 @@ struct Index {
       return '等待 USB 配件授权';
     }
     if (this.isDisconnected()) {
-      return this.isPeerDisconnected() ? '连接已断开' : '连接已意外断开';
+      return this.isCalmDisconnect() ? '连接已断开' : '连接已意外断开';
     }
     if (this.link.state === 'connected') {
       if (this.frameReady) {
@@ -871,16 +1208,19 @@ struct Index {
   private statusDetail(): string {
     if (this.link.state === 'error') {
       return this.link.message.includes('permission')
-        ? '点按下方重试，并在系统提示弹窗中允许 USB 配件连接。'
+        ? '点按重试连接，并在系统提示弹窗中允许 USB 配件连接。'
         : '请检查电脑端桌伴副屏状态与 USB 数据线连接后重试。';
     }
     if (this.link.state === 'authorizing') {
       return '请在系统提示弹窗中点击允许，建立高速 USB 配件通信通道。';
     }
     if (this.isDisconnected()) {
+      if (this.isUserDisconnected()) {
+        return '已手动断开 USB 会话。无需拔插数据线，点击「重新连接」即可恢复。';
+      }
       return this.isPeerDisconnected()
-        ? '电脑端已主动断开连接。无需拔插数据线，点击下方「重新连接」即可直接恢复。'
-        : '与电脑端的有线会话已中断。无需拔插数据线，点击下方「重新连接」即可重新握手。';
+        ? '电脑端已主动断开连接。无需拔插数据线，点击「重新连接」即可直接恢复。'
+        : '与电脑端的有线会话已中断。无需拔插数据线，点击「重新连接」即可重新握手。';
     }
     if (this.link.state === 'connected') {
       if (this.frameReady) {
@@ -899,7 +1239,7 @@ struct Index {
       return $r('app.color.dm_accent');
     }
     if (this.isDisconnected()) {
-      return this.isPeerDisconnected() ? $r('app.color.dm_ink_secondary') : $r('app.color.dm_warning');
+      return this.isCalmDisconnect() ? $r('app.color.dm_ink_secondary') : $r('app.color.dm_warning');
     }
     if (this.link.state === 'connected') {
       return $r('app.color.dm_positive');
@@ -918,7 +1258,7 @@ struct Index {
       return $r('app.color.dm_accent_soft');
     }
     if (this.isDisconnected()) {
-      return this.isPeerDisconnected() ? $r('app.color.dm_subtle') : $r('app.color.dm_warning_soft');
+      return this.isCalmDisconnect() ? $r('app.color.dm_subtle') : $r('app.color.dm_warning_soft');
     }
     if (this.link.state === 'connected') {
       return $r('app.color.dm_positive_soft');
@@ -932,31 +1272,12 @@ struct Index {
     return $r('app.color.dm_subtle');
   }
 
-  private badgeBorderColor(): Resource {
-    if (this.frameReady) {
-      return $r('app.color.dm_accent_border');
-    }
-    if (this.isDisconnected()) {
-      return this.isPeerDisconnected() ? $r('app.color.dm_hairline') : $r('app.color.dm_warning_border');
-    }
-    if (this.link.state === 'connected') {
-      return $r('app.color.dm_positive_border');
-    }
-    if (this.link.state === 'authorizing') {
-      return $r('app.color.dm_warning_border');
-    }
-    if (this.link.state === 'error') {
-      return $r('app.color.dm_danger_border');
-    }
-    return $r('app.color.dm_hairline');
-  }
-
   private statusDotColor(): Resource {
     if (this.frameReady) {
       return $r('app.color.dm_accent');
     }
     if (this.isDisconnected()) {
-      return this.isPeerDisconnected() ? $r('app.color.dm_ink_muted') : $r('app.color.dm_warning');
+      return this.isCalmDisconnect() ? $r('app.color.dm_ink_muted') : $r('app.color.dm_warning');
     }
     if (this.link.state === 'connected') {
       return $r('app.color.dm_positive');
@@ -974,15 +1295,26 @@ struct Index {
     const parsed: EngineSnapshot | undefined = this.parseEngine();
     const resTargetLabel: string =
       resolutionDisplayName(this.preferredResolution, this.customWidth, this.customHeight);
+    const hasHostIdentity: boolean =
+      this.link.state === 'connected' || this.isDisconnected() || this.link.state === 'error';
+    const hostIdentity: ResolvedUsbHostIdentity = this.activeHostIdentity();
+    const hostRowValue: string =
+      `${hostIdentity.name} · ${hostOsDisplayName(hostIdentity.os)} (${hostIdentity.id})`;
     if (parsed === undefined) {
-      return [
+      const rows: Array<DiagnosticRow> = [
         { label: '连接状态', value: this.statusTitle() },
-        { label: 'USB 链路', value: this.link.message },
+        { label: 'USB 链路', value: this.link.message }
+      ];
+      if (hasHostIdentity) {
+        rows.push({ label: '当前主机', value: hostRowValue });
+      }
+      rows.push(
         { label: '偏好编码', value: codecDisplayName(this.preferredCodec) },
         { label: '目标分辨率', value: resTargetLabel },
         { label: '目标帧率', value: refreshDisplayName(this.preferredRefreshHz) },
         { label: '会话快照', value: '暂无会话数据' }
-      ];
+      );
+      return rows;
     }
     const dropped: number = (parsed.framesDropped || 0) + (parsed.decoderDropped || 0);
     const pushMax: string = (parsed.decoderPushMaxGapMs || 0).toFixed(2);
@@ -990,10 +1322,17 @@ struct Index {
     const outAvg: string = (parsed.decoderOutAvgGapMs || 0).toFixed(2);
     const outMax: string = (parsed.decoderOutMaxGapMs || 0).toFixed(2);
     const refreshLabel: string = parsed.preferredRefreshLabel || refreshDisplayName(this.preferredRefreshHz);
-    return [
+    const rows: Array<DiagnosticRow> = [
       { label: '连接状态', value: this.statusTitle() },
-      { label: 'USB 链路', value: this.link.message },
+      { label: 'USB 链路', value: this.link.message }
+    ];
+    if (hasHostIdentity) {
+      rows.push({ label: '当前主机', value: hostRowValue });
+    }
+    rows.push(
       { label: '会话阶段', value: parsed.session },
+      { label: '工作模式', value: parsed.workMode === 2 ? '键盘与触控板' : '扩展副屏' },
+      { label: '触控后端', value: trackpadBackendLabel(parsed.trackpadBackend) },
       { label: '协商编码', value: `${parsed.codec || '未协商'}（偏好：${codecDisplayName(parsed.preferredCodec || this.preferredCodec)}）` },
       { label: '输出规格', value: `${parsed.resolution || parsed.profile || '未协商'}（目标：${resTargetLabel} · ${refreshLabel} / 屏幕 ${parsed.displayResolution || ''}@${parsed.displayRefreshHz || 0}Hz）` },
       { label: '实时性能', value: `Rx ${this.rxFps} / Rd ${this.fps} FPS · ${this.bitrateMbps.toFixed(1)} Mbps · 丢帧 ${this.dropRatePct.toFixed(2)}%` },
@@ -1003,40 +1342,21 @@ struct Index {
       { label: '触控转发', value: `已发送 ${parsed.inputSent} · 丢弃 ${parsed.inputRejected}` },
       { label: '失败原因', value: parsed.failure.length > 0 ? parsed.failure : '无' },
       { label: '错误详情', value: parsed.error.length > 0 ? parsed.error : '无' }
-    ];
+    );
+    return rows;
   }
 
-  @Builder
-  private headerTab(target: Page, label: string) {
-    Button({ type: ButtonType.Normal }) {
-      Text(label)
-        .fontSize(12)
-        .fontWeight(this.page === target ? FontWeight.Medium : FontWeight.Normal)
-        .fontColor(this.page === target ? $r('app.color.dm_ink') : $r('app.color.dm_ink_secondary'))
-        .padding({ left: 14, right: 14, top: 6, bottom: 6 })
+  private subpageTitle(): string {
+    if (this.page === 'settings') {
+      return '系统设置';
     }
-    .backgroundColor(this.page === target ? $r('app.color.dm_seg_thumb') : Color.Transparent)
-    .borderRadius(999)
-    .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
-    .onClick(() => this.navigate(target))
-  }
-
-  @Builder
-  private bottomTab(target: Page, label: string) {
-    Button({ type: ButtonType.Normal }) {
-      Text(label)
-        .fontSize(12)
-        .fontWeight(this.page === target ? FontWeight.Medium : FontWeight.Normal)
-        .fontColor(this.page === target ? $r('app.color.dm_ink') : $r('app.color.dm_ink_secondary'))
-        .width('100%')
-        .textAlign(TextAlign.Center)
-        .padding({ top: 7, bottom: 7 })
+    if (this.page === 'diagnostics') {
+      return '连接诊断';
     }
-    .layoutWeight(1)
-    .backgroundColor(this.page === target ? $r('app.color.dm_seg_thumb') : Color.Transparent)
-    .borderRadius(999)
-    .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
-    .onClick(() => this.navigate(target))
+    if (this.page === 'about') {
+      return '关于与隐私';
+    }
+    return APP_DISPLAY_NAME;
   }
 
   @Builder
@@ -1055,6 +1375,9 @@ struct Index {
       customHeightDraft: this.customHeightDraft,
       customResolutionError: this.customResolutionError,
       safeAreaMode: this.safeAreaMode,
+      keyboardHaptics: this.keyboardHaptics,
+      trackpadSpeed: normalizeTrackpadSpeed(this.trackpadSpeed),
+      trackpadScrollSpeed: normalizeTrackpadScrollSpeed(this.trackpadScrollSpeed),
       activeCodec: this.activeCodec,
       activeResolution: this.activeResolution,
       pendingReconnect: this.hasPendingReconnectChange(),
@@ -1063,6 +1386,15 @@ struct Index {
       appBundleName: this.appBundleName,
       onToggleShowFps: (enabled: boolean) => {
         this.showFps = enabled;
+      },
+      onToggleKeyboardHaptics: (enabled: boolean) => {
+        this.keyboardHaptics = enabled;
+      },
+      onSelectTrackpadSpeed: (speed: number) => {
+        this.trackpadSpeed = normalizeTrackpadSpeed(speed);
+      },
+      onSelectTrackpadScrollSpeed: (speed: number) => {
+        this.trackpadScrollSpeed = normalizeTrackpadScrollSpeed(speed);
       },
       onSelectSafeArea: (mode: string) => this.selectSafeAreaMode(mode),
       onSelectCodec: (codec: string) => this.selectCodec(codec),
@@ -1078,95 +1410,95 @@ struct Index {
       onApplyCustomResolution: () => this.applyCustomResolution(),
       onSelectRefreshHz: (encodedHz: number) => this.selectRefreshHz(encodedHz),
       onReconnect: () => this.triggerReconnect(false),
-      onOpenDiagnostics: () => this.navigate('diagnostics'),
+      onOpenDiagnostics: () => {
+        this.diagnosticsReturnPage = 'settings';
+        this.navigate('diagnostics');
+      },
       onReconnectUsb: () => this.handleReconnectUsbAction()
     })
   }
 
   @Builder
+  private topActionIconButton(
+    glyphName: string,
+    active: boolean,
+    accessibilityLabel: string,
+    onTap: () => void
+  ) {
+    Button({ type: ButtonType.Normal }) {
+      StudioGlyph({
+        name: glyphName,
+        glyphSize: 17,
+        color: active ? $r('app.color.dm_accent') : $r('app.color.dm_ink_secondary')
+      })
+    }
+    .width(34)
+    .height(34)
+    .backgroundColor(active ? $r('app.color.dm_accent_soft') : $r('app.color.dm_surface'))
+    .border({
+      width: 0.8,
+      color: active ? $r('app.color.dm_accent_border') : $r('app.color.dm_hairline')
+    })
+    .borderRadius(10)
+    .flexShrink(0)
+    .accessibilityText(accessibilityLabel)
+    .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
+    .onClick(onTap)
+  }
+
+  @Builder
   private shell() {
     Column() {
-      // Top navigation header
-      if (this.isCompactLayout()) {
-        Row({ space: 12 }) {
-          if (this.page !== 'home') {
-            Button({ type: ButtonType.Normal }) {
-              Row({ space: 4 }) {
-                StudioGlyph({
-                  name: 'back',
-                  glyphSize: 18,
-                  color: $r('app.color.dm_ink_secondary')
-                })
-                Text('返回')
-                  .fontSize(12.5)
-                  .fontColor($r('app.color.dm_ink'))
-              }
-              .alignItems(VerticalAlign.Center)
+      // Unified top navigation bar shared across Home, Settings, Diagnostics, and About
+      Row({ space: 10 }) {
+        if (this.page === 'home') {
+          Row({ space: 9 }) {
+            Stack({ alignContent: Alignment.Center }) {
+              StudioGlyph({
+                name: 'display',
+                glyphSize: 16,
+                color: $r('app.color.dm_accent_fg')
+              })
             }
-            .height(32)
-            .padding({ left: 12, right: 12 })
-            .backgroundColor($r('app.color.dm_subtle'))
-            .borderRadius(999)
-            .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
-            .onClick(() => this.onBackPress())
-          } else {
+            .width(28)
+            .height(28)
+            .borderRadius(8)
+            .backgroundColor($r('app.color.dm_accent'))
+            .flexShrink(0)
+
             Text(APP_DISPLAY_NAME)
-              .fontSize(15.5)
+              .fontSize(16)
               .fontWeight(FontWeight.Medium)
               .letterSpacing(-0.2)
               .fontColor($r('app.color.dm_ink'))
-          }
+              .maxLines(1)
 
-          Blank()
-
-          Row({ space: 6 }) {
-            Row()
-              .width(6)
-              .height(6)
-              .borderRadius(3)
-              .backgroundColor(this.statusDotColor())
-            Text(this.shortStatusLabel())
-              .fontSize(11)
-              .fontWeight(FontWeight.Medium)
-              .fontColor(this.badgeFgColor())
-          }
-          .padding({ left: 10, right: 10, top: 4, bottom: 4 })
-          .backgroundColor(this.badgeBgColor())
-          .borderRadius(999)
-        }
-        .width('100%')
-        .padding({ left: 16, right: 16, top: Math.max(this.safeTopVp + 6, 14), bottom: 10 })
-        .backgroundColor($r('app.color.dm_canvas'))
-      } else {
-        Row({ space: 16 }) {
-          if (this.page !== 'home') {
-            Button({ type: ButtonType.Normal }) {
-              Row({ space: 4 }) {
-                StudioGlyph({
-                  name: 'back',
-                  glyphSize: 18,
-                  color: $r('app.color.dm_ink_secondary')
-                })
-                Text('返回')
-                  .fontSize(12.5)
-                  .fontColor($r('app.color.dm_ink'))
-              }
-              .alignItems(VerticalAlign.Center)
-            }
-            .height(34)
-            .padding({ left: 13, right: 13 })
-            .backgroundColor($r('app.color.dm_subtle'))
-            .borderRadius(999)
-            .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
-            .onClick(() => this.onBackPress())
-          } else {
-            Row({ space: 10 }) {
-              Text(APP_DISPLAY_NAME)
-                .fontSize(15.5)
+            if (!this.isCompactLayout()) {
+              Text(this.localDeviceLabel())
+                .fontSize(11.5)
                 .fontWeight(FontWeight.Medium)
-                .letterSpacing(-0.2)
-                .fontColor($r('app.color.dm_ink'))
+                .fontColor($r('app.color.dm_ink_muted'))
+                .padding({ left: 8, right: 8, top: 3, bottom: 3 })
+                .backgroundColor($r('app.color.dm_subtle'))
+                .borderRadius(999)
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+                .constraintSize({ maxWidth: 180 })
+            }
+          }
+          .alignItems(VerticalAlign.Center)
+        } else {
+          Row({ space: 10 }) {
+            this.topActionIconButton('back', false, '返回', () => this.onBackPress())
 
+            Text(this.subpageTitle())
+              .fontSize(16)
+              .fontWeight(FontWeight.Medium)
+              .letterSpacing(-0.2)
+              .fontColor($r('app.color.dm_ink'))
+              .maxLines(1)
+
+            if (!this.isCompactLayout()) {
               Row({ space: 6 }) {
                 Row()
                   .width(6)
@@ -1178,27 +1510,42 @@ struct Index {
                   .fontWeight(FontWeight.Medium)
                   .fontColor(this.badgeFgColor())
               }
-              .padding({ left: 10, right: 10, top: 4, bottom: 4 })
+              .padding({ left: 9, right: 9, top: 3.5, bottom: 3.5 })
               .backgroundColor(this.badgeBgColor())
               .borderRadius(999)
             }
           }
-
-          Blank()
-
-          Row({ space: 2 }) {
-            this.headerTab('home', '连接')
-            this.headerTab('settings', '设置')
-            this.headerTab('diagnostics', '诊断')
-          }
-          .padding(3)
-          .backgroundColor($r('app.color.dm_subtle'))
-          .borderRadius(999)
+          .alignItems(VerticalAlign.Center)
         }
-        .width('100%')
-        .padding({ left: 28, right: 28, top: Math.max(this.safeTopVp + 8, 22), bottom: 10 })
-        .backgroundColor($r('app.color.dm_canvas'))
+
+        Blank()
+
+        Row({ space: 8 }) {
+          this.topActionIconButton('diagnostics', this.page === 'diagnostics', '连接诊断', () => {
+            if (this.page !== 'diagnostics') {
+              this.diagnosticsReturnPage = this.page === 'settings' ? 'settings' : 'home';
+              this.navigate('diagnostics');
+            }
+          })
+
+          this.topActionIconButton('settings', this.page === 'settings' || this.page === 'about', '系统设置', () => {
+            if (this.page !== 'settings') {
+              this.navigate('settings');
+            }
+          })
+        }
+        .alignItems(VerticalAlign.Center)
       }
+      .width('100%')
+      .padding({
+        left: this.isCompactLayout() ? 16 : 24,
+        right: this.isCompactLayout() ? 16 : 24,
+        top: Math.max(this.safeTopVp + 6, this.isCompactLayout() ? 12 : 16),
+        bottom: 10
+      })
+      .backgroundColor($r('app.color.dm_canvas'))
+
+      Divider().color($r('app.color.dm_soft_hairline')).strokeWidth(0.8)
 
       if (!this.isCompactLayout() && this.page === 'settings') {
         Column() {
@@ -1218,6 +1565,7 @@ struct Index {
                 frameReady: this.frameReady,
                 disconnected: this.isDisconnected(),
                 peerDisconnected: this.isPeerDisconnected(),
+                userDisconnected: this.isUserDisconnected(),
                 fps: this.fps,
                 bitrateMbps: this.bitrateMbps,
                 activeCodec: this.activeCodec,
@@ -1225,11 +1573,21 @@ struct Index {
                 preferredCodec: this.preferredCodec,
                 statusTitleText: this.statusTitle(),
                 statusDetailText: this.statusDetail(),
+                activeHostName: this.activeHostIdentity().name,
+                activeHostOs: this.activeHostIdentity().os,
+                workModes: buildWorkModesForState(
+                  this.link.state,
+                  this.frameReady,
+                  this.isDisconnected(),
+                  this.isPhone
+                ),
+                recentHosts: this.visibleRecentHosts(),
+                onDisconnect: () => this.handleDisconnectUsb(),
                 onRetryUsb: () => this.accessoryLink.retry(),
                 onReconnect: () => this.triggerReconnect(false),
-                onEnterDisplay: () => this.navigate('display'),
-                onOpenSettings: () => this.navigate('settings'),
-                onOpenDiagnostics: () => this.navigate('diagnostics')
+                onSelectWorkMode: (mode: WorkModeItem) => this.handleSelectWorkMode(mode),
+                onSelectRecentHost: (host: HostDeviceItem) => this.handleSelectRecentHost(host),
+                onRemoveRecentHost: (host: HostDeviceItem) => this.handleRemoveRecentHost(host)
               })
             } else if (this.page === 'settings') {
               this.settingsViewNode(true)
@@ -1261,50 +1619,14 @@ struct Index {
             }
           }
           .width('100%')
+          .alignItems(HorizontalAlign.Center)
+          .padding({ bottom: Math.max(16, this.safeBottomVp + 8) })
         }
         .width('100%')
         .layoutWeight(1)
-        .align(!this.isCompactLayout() && this.page === 'home' ? Alignment.Center : Alignment.Top)
-      }
-
-      Divider().color($r('app.color.dm_soft_hairline')).strokeWidth(0.8)
-
-      if (this.isCompactLayout()) {
-        Row() {
-          Row({ space: 2 }) {
-            this.bottomTab('home', '连接')
-            this.bottomTab('settings', '设置')
-            this.bottomTab('diagnostics', '诊断')
-          }
-          .width('100%')
-          .padding(3)
-          .backgroundColor($r('app.color.dm_subtle'))
-          .borderRadius(999)
-        }
-        .width('100%')
-        .padding({ left: 14, right: 14, top: 8, bottom: Math.max(10, this.safeBottomVp) })
-        .backgroundColor($r('app.color.dm_surface'))
-      } else {
-        Row() {
-          Text('USB-C AOA 硬件直连 · 自动 HiDPI 虚拟屏 · 多点与双指触控')
-            .fontSize(11)
-            .fontColor($r('app.color.dm_ink_muted'))
-          Blank()
-          Row({ space: 6 }) {
-            Row()
-              .width(6)
-              .height(6)
-              .borderRadius(3)
-              .backgroundColor(this.statusDotColor())
-            Text(`${this.activeCodec.length > 0 ? this.activeCodec : this.preferredCodec.toUpperCase()} · ${this.activeResolution.length > 0 ? this.activeResolution : '待机'}`)
-              .fontSize(11)
-              .fontColor($r('app.color.dm_ink_secondary'))
-          }
-        }
-        .width('100%')
-        .constraintSize({ minHeight: 32 + this.safeBottomVp })
-        .padding({ left: 28, right: 28, top: 6, bottom: Math.max(6, this.safeBottomVp) })
-        .backgroundColor($r('app.color.dm_surface'))
+        .align(Alignment.Top)
+        .edgeEffect(EdgeEffect.Spring)
+        .scrollBar(BarState.Auto)
       }
     }
     .width('100%')
@@ -1350,7 +1672,33 @@ struct Index {
         })
         .backgroundColor('#000000')
 
-      if (this.page !== 'display') {
+      if (this.page === 'keyboard') {
+        KeyboardTrackpadView({
+          isPhone: this.isPhone,
+          hostName: this.activeHostIdentity().name,
+          hostOs: this.activeHostIdentity().os,
+          handshakeHostOs: this.handshakeHostOs,
+          trackpadBackend: this.trackpadBackend,
+          keyboardHaptics: this.keyboardHaptics,
+          trackpadSpeed: normalizeTrackpadSpeed(this.trackpadSpeed),
+          trackpadScrollSpeed: normalizeTrackpadScrollSpeed(this.trackpadScrollSpeed),
+          padLeft: Math.max(10, this.safeLeftVp, this.cutoutLeftVp),
+          padRight: Math.max(10, this.safeRightVp, this.cutoutRightVp),
+          padTop: Math.max(6, this.cutoutTopVp > 0 ? this.cutoutTopVp + 2 : 6),
+          padBottom: Math.max(8, this.safeBottomVp),
+          onReturnHome: () => this.exitKeyboardToHome(),
+          onSwitchToDisplay: () => this.switchKeyboardToDisplayMode(),
+          onChangeTrackpadSpeed: (speed: number) => {
+            this.trackpadSpeed = normalizeTrackpadSpeed(speed);
+          },
+          onChangeTrackpadScrollSpeed: (speed: number) => {
+            this.trackpadScrollSpeed = normalizeTrackpadScrollSpeed(speed);
+          }
+        })
+          .width('100%')
+          .height('100%')
+          .zIndex(2)
+      } else if (this.page !== 'display') {
         this.shell()
       } else {
         DisplayHudOverlay({
@@ -1369,9 +1717,11 @@ struct Index {
           padLeft: Math.max(14, this.currentDisplayViewport().safeLeftVp + 6),
           padRight: Math.max(14, this.currentDisplayViewport().safeRightVp + 6),
           padTop: Math.max(10, this.currentDisplayViewport().safeTopVp + 8),
+          padBottom: Math.max(10, this.currentDisplayViewport().safeBottomVp + 8),
           onReturnHome: () => this.navigate('home'),
+          onSwitchToKeyboard: () => this.enterKeyboardTrackpadMode(),
           onToggleControls: () => {
-            this.getUIContext().animateTo({ duration: 180, curve: Curve.EaseOut }, () => {
+            this.getUIContext().animateTo(uiSpringAnimateParam(this.reduceMotion, 0.28, 1.0), () => {
               this.controlsExpanded = !this.controlsExpanded;
             });
           }

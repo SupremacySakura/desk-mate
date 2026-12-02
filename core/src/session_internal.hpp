@@ -129,6 +129,9 @@ class EndpointCore {
     outbound_.push_back(std::move(bytes));
   }
   virtual void flush_outbound() { flush(); }
+  [[nodiscard]] virtual std::uint64_t heartbeat_interval_ns() const {
+    return kHeartbeatIntervalNs;
+  }
 
   virtual void process_control(const Header& header,
                                const ControlMessage& message) = 0;

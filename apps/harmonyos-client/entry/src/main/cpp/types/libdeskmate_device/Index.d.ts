@@ -16,6 +16,7 @@ export const sendInput: (
   keycode: number
 ) => boolean;
 export const noteLifecycle: (event: string) => boolean;
+export const setWorkMode: (mode: number) => boolean;
 export const setPreferredCodec: (codec: string) => boolean;
 export const setPreferredRefreshHz: (refreshHz: number) => boolean;
 export const setPreferredResolution: (width: number, height: number) => boolean;

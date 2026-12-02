@@ -1,5 +1,7 @@
 #include "deskmate/windows/input_injector.hpp"
 
+#include "deskmate/windows/trackpad_engine.hpp"
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -330,6 +332,64 @@ class Win32TouchInputSink final : public TouchInputSink {
     return SendInput(1, &input, sizeof(input)) == 1;
   }
 
+  bool post_mouse_relative(int dx, int dy) override {
+    INPUT input{};
+    input.type = INPUT_MOUSE;
+    input.mi.dx = dx;
+    input.mi.dy = dy;
+    input.mi.dwFlags = MOUSEEVENTF_MOVE;
+    return SendInput(1, &input, sizeof(input)) == 1;
+  }
+
+  bool post_mouse_button(MouseButtonKind button, bool down) override {
+    INPUT input{};
+    input.type = INPUT_MOUSE;
+    if (button == MouseButtonKind::Left) {
+      input.mi.dwFlags = down ? MOUSEEVENTF_LEFTDOWN : MOUSEEVENTF_LEFTUP;
+    } else {
+      input.mi.dwFlags = down ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_RIGHTUP;
+    }
+    return SendInput(1, &input, sizeof(input)) == 1;
+  }
+
+  bool post_wheel_delta(int delta_x, int delta_y) override {
+    bool ok = true;
+    if (delta_y != 0) {
+      INPUT v{};
+      v.type = INPUT_MOUSE;
+      v.mi.dwFlags = MOUSEEVENTF_WHEEL;
+      v.mi.mouseData = static_cast<DWORD>(delta_y);
+      ok = ok && (SendInput(1, &v, sizeof(v)) == 1);
+    }
+    if (delta_x != 0) {
+      INPUT h{};
+      h.type = INPUT_MOUSE;
+      h.mi.dwFlags = MOUSEEVENTF_HWHEEL;
+      h.mi.mouseData = static_cast<DWORD>(delta_x);
+      ok = ok && (SendInput(1, &h, sizeof(h)) == 1);
+    }
+    return ok;
+  }
+
+  bool post_scancode_key(std::uint16_t scancode, bool extended,
+                         bool down) override {
+    INPUT input{};
+    input.type = INPUT_KEYBOARD;
+    input.ki.wScan = scancode;
+    input.ki.dwFlags = KEYEVENTF_SCANCODE |
+                       (extended ? KEYEVENTF_EXTENDEDKEY : 0) |
+                       (down ? 0 : KEYEVENTF_KEYUP);
+    return SendInput(1, &input, sizeof(input)) == 1;
+  }
+
+  bool post_vk_key(std::uint16_t vk, bool down) override {
+    INPUT input{};
+    input.type = INPUT_KEYBOARD;
+    input.ki.wVk = vk;
+    input.ki.dwFlags = down ? 0 : KEYEVENTF_KEYUP;
+    return SendInput(1, &input, sizeof(input)) == 1;
+  }
+
   DesktopRect desktop_union_bounds(const InjectorTarget& fallback) override {
     const int w = GetSystemMetrics(SM_CXVIRTUALSCREEN);
     const int h = GetSystemMetrics(SM_CYVIRTUALSCREEN);
@@ -425,6 +485,11 @@ class NullTouchInputSink final : public TouchInputSink {
   bool post_scroll(int, int, int, int) override { return true; }
   bool post_shortcut(ShortcutKey) override { return true; }
   bool post_key(std::uint32_t, bool) override { return false; }
+  bool post_mouse_relative(int, int) override { return true; }
+  bool post_mouse_button(MouseButtonKind, bool) override { return true; }
+  bool post_wheel_delta(int, int) override { return true; }
+  bool post_scancode_key(std::uint16_t, bool, bool) override { return true; }
+  bool post_vk_key(std::uint16_t, bool) override { return true; }
   DesktopRect desktop_union_bounds(const InjectorTarget& fallback) override {
     return {fallback.left, fallback.top, fallback.width, fallback.height};
   }
@@ -456,9 +521,14 @@ InputInjector::InputInjector(InjectorTarget target, TouchInputSink* custom_sink,
     owned_sink_ = make_win32_touch_sink();
     sink_ = owned_sink_.get();
   }
+  trackpad_ = std::make_unique<TrackpadEngine>(sink_);
 }
 
 InputInjector::~InputInjector() = default;
+
+bool InputInjector::has_active_momentum() const {
+  return trackpad_ != nullptr && trackpad_->has_active_momentum();
+}
 
 void InputInjector::set_target(InjectorTarget target) {
   target_ = target;
@@ -502,6 +572,9 @@ TouchCapabilityStatus InputInjector::capability_status() const {
 }
 
 void InputInjector::reset() {
+  if (trackpad_ != nullptr) {
+    trackpad_->release_all();
+  }
   if (sink_ != nullptr) {
     if (single_dragging_ || trackpad_latch_dragging_ || primary_down_) {
       const int x =
@@ -544,18 +617,23 @@ bool InputInjector::inject(const deskmate::protocol::InputEvent& event,
     ++dropped_;
     return false;
   }
-  if (target_.width <= 0 || target_.height <= 0 || sink_ == nullptr) {
+  if (sink_ == nullptr) {
     ++dropped_;
     return false;
   }
   const double now = now_seconds >= 0.0 ? now_seconds : monotonic_seconds();
 
-  if (event.kind == InputKind::Key) {
-    const bool down =
-        (event.flags & deskmate::protocol::kInputFlagPrimaryButton) != 0;
-    const bool ok = sink_->post_key(event.keycode, down);
+  if (event.kind == InputKind::Key ||
+      (event.flags & deskmate::protocol::kInputFlagTrackpadSurface) != 0) {
+    const bool ok =
+        trackpad_ != nullptr && trackpad_->process_event(event, now);
     ok ? ++injected_ : ++dropped_;
     return ok;
+  }
+
+  if (target_.width <= 0 || target_.height <= 0) {
+    ++dropped_;
+    return false;
   }
 
   const bool is_multitouch =
@@ -618,13 +696,19 @@ bool InputInjector::inject(const deskmate::protocol::InputEvent& event,
 }
 
 void InputInjector::tick(double now_seconds) {
-  if (sink_ == nullptr || target_.width <= 0 || target_.height <= 0) {
+  if (sink_ == nullptr) {
+    return;
+  }
+  const double now = now_seconds >= 0.0 ? now_seconds : monotonic_seconds();
+  if (trackpad_ != nullptr) {
+    trackpad_->tick(now);
+  }
+  if (target_.width <= 0 || target_.height <= 0) {
     return;
   }
   if (gesture_cooldown_until_zero_ || contacts_.size() != 1) {
     return;
   }
-  const double now = now_seconds >= 0.0 ? now_seconds : monotonic_seconds();
 
   switch (mode_) {
     case TouchInputMode::CompatibleGestures:

@@ -60,4 +60,12 @@ struct EndpointDescriptorView {
 // AOA control requests (SEND_STRING 52) are vendor/device, null-terminated UTF-8 strings.
 [[nodiscard]] std::vector<std::uint8_t> encode_aoa_string(std::string_view text);
 
+// Formats a deterministic per-computer AOA serialNumber (`dm:v1:<os>:<hash16>`)
+// from a stable OS machine identifier, or empty string if unavailable.
+[[nodiscard]] std::string format_aoa_host_serial(std::string_view os_tag,
+                                                  std::string_view stable_machine_id);
+
+// Formats a safe, UTF-8 bounded AOA description string carrying the computer name.
+[[nodiscard]] std::string format_aoa_host_description(std::string_view host_name);
+
 }  // namespace deskmate::platform

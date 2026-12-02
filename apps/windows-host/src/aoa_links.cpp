@@ -61,12 +61,17 @@ SessionLink::~SessionLink() = default;
 
 void SessionLink::start_new_session(std::uint32_t video_stream_id,
                                     std::uint32_t config_id) {
+  auto cfg = deskmate::platform::make_host_session_config(
+      video_stream_id, config_id, width_, height_, hz_, allow_hevc_,
+      accept_device_resolution_.load(std::memory_order_acquire));
+  cfg.host_capabilities = deskmate::protocol::HostCapabilities{
+      deskmate::protocol::HostOs::Windows,
+      deskmate::protocol::TrackpadBackend::SimulatedPhysics,
+      deskmate::protocol::kInputCapHidKeyboard |
+          deskmate::protocol::kInputCapConsumerKeys |
+          deskmate::protocol::kInputCapTrackpadSurface};
   auto next = std::make_unique<deskmate::protocol::HostSession>(
-      *transport_, clock_,
-      deskmate::platform::make_host_session_config(
-          video_stream_id, config_id, width_, height_, hz_, allow_hevc_,
-          accept_device_resolution_.load(std::memory_order_acquire)),
-      boundary_.get());
+      *transport_, clock_, std::move(cfg), boundary_.get());
   next->start();
   std::lock_guard lock(session_mutex_);
   capture_intent_.store(false, std::memory_order_release);

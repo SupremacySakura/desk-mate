@@ -1,10 +1,20 @@
+import { curves } from '@kit.ArkUI';
+import {
+  projectMomentum,
+  REDUCE_MOTION_STORAGE_KEY,
+  rubberbandOffset,
+  uiSpringAnimateParam
+} from '../deskmate/Motion';
 import { StudioGlyph } from './StudioGlyph';
+
+const IDLE_DIM_DELAY_MS: number = 3500;
+const IDLE_DIM_OPACITY: number = 0.36;
 
 @Component
 export struct DisplayHudOverlay {
   @Prop isPhone: boolean = false;
-  @Prop controlsExpanded: boolean = false;
-  @Prop showFps: boolean = false;
+  @Prop @Watch('onControlsExpandedChanged') controlsExpanded: boolean = false;
+  @Prop @Watch('onBoundsChanged') showFps: boolean = false;
   @Prop rxFps: number = 0;
   @Prop fps: number = 0;
   @Prop bitrateMbps: number = 0;
@@ -14,140 +24,456 @@ export struct DisplayHudOverlay {
   @Prop linkRttMs: number = -1;
   @Prop decodeAvgMs: number = -1;
   @Prop batteryLevel: number = -1;
-  @Prop padLeft: number = 14;
-  @Prop padRight: number = 14;
-  @Prop padTop: number = 10;
+  @Prop @Watch('onBoundsChanged') padLeft: number = 14;
+  @Prop @Watch('onBoundsChanged') padRight: number = 14;
+  @Prop @Watch('onBoundsChanged') padTop: number = 10;
+  @Prop @Watch('onBoundsChanged') padBottom: number = 10;
+  @StorageProp(REDUCE_MOTION_STORAGE_KEY) private reduceMotion: boolean = false;
 
   onReturnHome: () => void = () => {};
+  onSwitchToKeyboard: () => void = () => {};
   onToggleControls: () => void = () => {};
 
-  build() {
-    Row({ space: 8 }) {
-      if (this.controlsExpanded) {
-        Button({ type: ButtonType.Normal }) {
-          Row({ space: 4 }) {
-            StudioGlyph({
-              name: 'back',
-              glyphSize: 18,
-              color: '#F4F4F6'
-            })
-            Text('返回主页')
-              .fontSize(this.isPhone ? 12 : 12.5)
-              .fontWeight(FontWeight.Medium)
-              .fontColor('#F4F4F6')
-          }
-          .alignItems(VerticalAlign.Center)
-        }
-          .height(this.isPhone ? 34 : 38)
-          .padding({ left: this.isPhone ? 12 : 14, right: this.isPhone ? 12 : 14 })
-          .backgroundColor('#D916171B')
-          .border({ width: 0.8, color: '#22FFFFFF' })
-          .borderRadius(999)
-          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
-          .transition(TransitionEffect.OPACITY
-            .combine(TransitionEffect.scale({ x: 0.95, y: 0.95, centerX: '100%', centerY: '50%' }))
-            .animation({ duration: 180, curve: Curve.EaseOut }))
-          .accessibilityText('返回主页')
-          .onClick(() => this.onReturnHome())
+  @State private dockSide: 'left' | 'right' = 'left';
+  @State private hudX: number = 14;
+  @State private hudY: number = 10;
+  @State private isDragging: boolean = false;
+  @State private isIdleDimmed: boolean = false;
+
+  private containerW: number = 0;
+  private containerH: number = 0;
+  private dragStartX: number = 14;
+  private dragStartY: number = 10;
+  private idleTimer: number = -1;
+  private suppressClickUntilMs: number = 0;
+  private positionInitialized: boolean = false;
+
+  aboutToAppear(): void {
+    this.hudX = this.padLeft;
+    this.hudY = this.padTop;
+    this.scheduleIdleDim();
+  }
+
+  aboutToDisappear(): void {
+    this.cancelIdleTimer();
+  }
+
+  onControlsExpandedChanged(): void {
+    if (this.controlsExpanded) {
+      this.wakeFromIdle();
+    } else {
+      this.scheduleIdleDim();
+    }
+  }
+
+  onBoundsChanged(): void {
+    this.reclampDockedPosition();
+  }
+
+  private pillSize(): number {
+    return this.isPhone ? 34 : 38;
+  }
+
+  private minYForSide(side: 'left' | 'right'): number {
+    if (side === 'right' && this.showFps) {
+      return this.padTop + (this.isPhone ? 52 : 58);
+    }
+    return this.padTop;
+  }
+
+  private maxY(): number {
+    return Math.max(this.padTop, this.containerH - this.padBottom - this.pillSize());
+  }
+
+  private snapXForSide(side: 'left' | 'right'): number {
+    if (side === 'left') {
+      return this.padLeft;
+    }
+    return Math.max(this.padLeft, this.containerW - this.padRight - this.pillSize());
+  }
+
+  private reclampDockedPosition(): void {
+    if (this.containerW <= 0 || this.containerH <= 0) {
+      return;
+    }
+    if (!this.positionInitialized) {
+      this.hudX = this.padLeft;
+      this.hudY = this.padTop;
+      this.positionInitialized = true;
+      return;
+    }
+    if (this.isDragging) {
+      return;
+    }
+    this.hudX = this.snapXForSide(this.dockSide);
+    this.hudY = Math.min(this.maxY(), Math.max(this.minYForSide(this.dockSide), this.hudY));
+  }
+
+  private cancelIdleTimer(): void {
+    if (this.idleTimer >= 0) {
+      clearTimeout(this.idleTimer);
+      this.idleTimer = -1;
+    }
+  }
+
+  private wakeFromIdle(): void {
+    this.cancelIdleTimer();
+    if (this.isIdleDimmed) {
+      this.isIdleDimmed = false;
+    }
+  }
+
+  private scheduleIdleDim(): void {
+    this.cancelIdleTimer();
+    if (this.controlsExpanded || this.isDragging) {
+      return;
+    }
+    this.idleTimer = setTimeout(() => {
+      this.idleTimer = -1;
+      if (!this.controlsExpanded && !this.isDragging) {
+        this.isIdleDimmed = true;
       }
-      Button({ type: ButtonType.Normal }) {
+    }, IDLE_DIM_DELAY_MS);
+  }
+
+  private finishDrag(velocityX: number, velocityY: number): void {
+    this.isDragging = false;
+    this.suppressClickUntilMs = Date.now() + 180;
+    if (this.containerW <= 0 || this.containerH <= 0) {
+      this.scheduleIdleDim();
+      return;
+    }
+    const projX: number = this.hudX + projectMomentum(velocityX);
+    const projY: number = this.hudY + projectMomentum(velocityY);
+    const nextSide: 'left' | 'right' =
+      (projX + this.pillSize() * 0.5) >= (this.containerW * 0.5) ? 'right' : 'left';
+    const targetX: number = this.snapXForSide(nextSide);
+    const targetY: number = Math.min(
+      this.maxY(),
+      Math.max(this.minYForSide(nextSide), projY)
+    );
+    this.getUIContext().animateTo(uiSpringAnimateParam(this.reduceMotion, 0.34, 0.85), () => {
+      this.dockSide = nextSide;
+      this.hudX = targetX;
+      this.hudY = targetY;
+    });
+    this.scheduleIdleDim();
+  }
+
+  private chevronRotationAngle(): number {
+    if (this.dockSide === 'left') {
+      return this.controlsExpanded ? 180 : 0;
+    }
+    return this.controlsExpanded ? 0 : 180;
+  }
+
+  private hudControlTransition(): TransitionEffect {
+    if (this.reduceMotion) {
+      return TransitionEffect.asymmetric(
+        TransitionEffect.OPACITY.animation({ duration: 150, curve: Curve.EaseOut }),
+        TransitionEffect.OPACITY.animation({ duration: 110, curve: Curve.EaseOut })
+      );
+    }
+    const enterShiftX: number = this.dockSide === 'left' ? -8 : 8;
+    const exitShiftX: number = this.dockSide === 'left' ? -6 : 6;
+    const anchorX: string = this.dockSide === 'left' ? '0%' : '100%';
+    return TransitionEffect.asymmetric(
+      TransitionEffect.OPACITY
+        .combine(TransitionEffect.translate({ x: enterShiftX }))
+        .combine(TransitionEffect.scale({ x: 0.95, y: 0.95, centerX: anchorX, centerY: '50%' }))
+        .animation({ curve: curves.springMotion(0.28, 1.0) }),
+      TransitionEffect.OPACITY
+        .combine(TransitionEffect.translate({ x: exitShiftX }))
+        .combine(TransitionEffect.scale({ x: 0.96, y: 0.96, centerX: anchorX, centerY: '50%' }))
+        .animation({ duration: 130, curve: Curve.EaseOut })
+    );
+  }
+
+  @Builder
+  private togglePillButton() {
+    Button({ type: ButtonType.Normal }) {
+      StudioGlyph({
+        name: 'chevron-right',
+        glyphSize: 18,
+        color: '#F4F4F6'
+      })
+        .rotate({ angle: this.chevronRotationAngle() })
+    }
+    .width(this.pillSize())
+    .height(this.pillSize())
+    .borderRadius(999)
+    .backgroundColor('#9914161A')
+    .backgroundBlurStyle(BlurStyle.BACKGROUND_THIN, {
+      colorMode: ThemeColorMode.DARK,
+      adaptiveColor: AdaptiveColor.DEFAULT,
+      scale: 0.85
+    })
+    .border({ width: 0.8, color: '#29FFFFFF' })
+    .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+    .accessibilityText(this.controlsExpanded ? '收起显示工具栏' : '展开显示工具栏')
+    .onTouch((event: TouchEvent) => {
+      if (event.type === TouchType.Down) {
+        this.wakeFromIdle();
+      }
+    })
+    .onClick(() => {
+      if (Date.now() < this.suppressClickUntilMs) {
+        return;
+      }
+      this.wakeFromIdle();
+      this.onToggleControls();
+    })
+    .gesture(
+      PanGesture({ fingers: 1, direction: PanDirection.All, distance: 6 })
+        .onActionStart(() => {
+          this.wakeFromIdle();
+          if (this.controlsExpanded) {
+            this.onToggleControls();
+          }
+          this.isDragging = true;
+          this.dragStartX = this.hudX;
+          this.dragStartY = this.hudY;
+        })
+        .onActionUpdate((event: GestureEvent) => {
+          if (this.containerW <= 0 || this.containerH <= 0) {
+            return;
+          }
+          const maxX: number = Math.max(this.padLeft, this.containerW - this.padRight - this.pillSize());
+          const maxY: number = this.maxY();
+          const rawX: number = this.dragStartX + event.offsetX;
+          const rawY: number = this.dragStartY + event.offsetY;
+          if (rawX < this.padLeft) {
+            this.hudX = this.padLeft + rubberbandOffset(rawX - this.padLeft, 90, 0.45);
+          } else if (rawX > maxX) {
+            this.hudX = maxX + rubberbandOffset(rawX - maxX, 90, 0.45);
+          } else {
+            this.hudX = rawX;
+          }
+          if (rawY < this.padTop) {
+            this.hudY = this.padTop + rubberbandOffset(rawY - this.padTop, 90, 0.45);
+          } else if (rawY > maxY) {
+            this.hudY = maxY + rubberbandOffset(rawY - maxY, 90, 0.45);
+          } else {
+            this.hudY = rawY;
+          }
+        })
+        .onActionEnd((event: GestureEvent) => {
+          this.finishDrag(event.velocityX, event.velocityY);
+        })
+        .onActionCancel(() => {
+          this.finishDrag(0, 0);
+        })
+    )
+  }
+
+  @Builder
+  private homePillButton() {
+    Button({ type: ButtonType.Normal }) {
+      Row({ space: 4 }) {
         StudioGlyph({
-          name: 'chevron-down',
+          name: 'back',
           glyphSize: 18,
           color: '#F4F4F6'
         })
-          .rotate({ angle: this.controlsExpanded ? 180 : 0 })
+        Text('返回主页')
+          .fontSize(this.isPhone ? 12 : 12.5)
+          .fontWeight(FontWeight.Medium)
+          .fontColor('#F4F4F6')
       }
-      .width(this.isPhone ? 34 : 38)
-      .height(this.isPhone ? 34 : 38)
-      .borderRadius(999)
-      .backgroundColor('#D916171B')
-      .border({ width: 0.8, color: '#22FFFFFF' })
-      .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
-      .accessibilityText(this.controlsExpanded ? '收起显示工具栏' : '展开显示工具栏')
-      .onClick(() => this.onToggleControls())
+      .alignItems(VerticalAlign.Center)
+    }
+    .height(this.pillSize())
+    .padding({ left: this.isPhone ? 12 : 14, right: this.isPhone ? 12 : 14 })
+    .backgroundColor('#9914161A')
+    .backgroundBlurStyle(BlurStyle.BACKGROUND_THIN, {
+      colorMode: ThemeColorMode.DARK,
+      adaptiveColor: AdaptiveColor.DEFAULT,
+      scale: 0.85
+    })
+    .border({ width: 0.8, color: '#29FFFFFF' })
+    .borderRadius(999)
+    .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+    .transition(this.hudControlTransition())
+    .accessibilityText('返回主页')
+    .onClick(() => {
+      this.wakeFromIdle();
+      this.onReturnHome();
+    })
+  }
 
-      Blank()
-
-      if (this.showFps) {
-        Column({ space: this.isPhone ? 3 : 4 }) {
-          Row({ space: this.isPhone ? 6 : 9 }) {
-            Row()
-              .width(6)
-              .height(6)
-              .borderRadius(3)
-              .backgroundColor('#4C8DFF')
-            Row({ space: 3 }) {
-              Text(`Rx ${this.rxFps} / Rd ${this.fps}`)
-                .fontSize(this.isPhone ? 11 : 12.5)
-                .fontWeight(FontWeight.Bold)
-                .fontColor('#F4F4F6')
-              Text('FPS')
-                .fontSize(this.isPhone ? 9.5 : 10.5)
-                .fontColor('#9194A0')
-            }
-            Divider().vertical(true).height(11).color('#2E313A')
-            Row({ space: 3 }) {
-              Text(`${this.bitrateMbps.toFixed(1)}`)
-                .fontSize(this.isPhone ? 11 : 12.5)
-                .fontWeight(FontWeight.Bold)
-                .fontColor('#F4F4F6')
-              Text('Mbps')
-                .fontSize(this.isPhone ? 9.5 : 10.5)
-                .fontColor('#9194A0')
-            }
-            Divider().vertical(true).height(11).color('#2E313A')
-            Text(this.activeCodec.length > 0 ? this.activeCodec : '--')
-              .fontSize(this.isPhone ? 10.5 : 11.5)
-              .fontWeight(FontWeight.Medium)
-              .fontColor('#F4F4F6')
-            if (this.activeResolution.length > 0) {
-              Divider().vertical(true).height(11).color('#2E313A')
-              Text(this.activeResolution)
-                .fontSize(this.isPhone ? 10.5 : 11.5)
-                .fontColor('#9194A0')
-            }
-          }
-          Row({ space: this.isPhone ? 6 : 9 }) {
-            Text(`丢帧 ${this.dropRatePct.toFixed(2)}%`)
-              .fontSize(this.isPhone ? 10 : 11)
-              .fontColor(this.dropRatePct > 0 ? '#F8717D' : '#A3A6B1')
-            Divider().vertical(true).height(10).color('#2E313A')
-            Text(`链路 ${this.linkRttMs >= 0 ? this.linkRttMs.toFixed(1) + ' ms' : '--'}`)
-              .fontSize(this.isPhone ? 10 : 11)
-              .fontColor('#A3A6B1')
-            Divider().vertical(true).height(10).color('#2E313A')
-            Text(`解码 ${this.decodeAvgMs >= 0 ? this.decodeAvgMs.toFixed(2) + ' ms' : '--'}`)
-              .fontSize(this.isPhone ? 10 : 11)
-              .fontColor('#A3A6B1')
-            if (this.batteryLevel >= 0) {
-              Divider().vertical(true).height(10).color('#2E313A')
-              Text(`电量 ${this.batteryLevel}%`)
-                .fontSize(this.isPhone ? 10 : 11)
-                .fontColor('#A3A6B1')
-            }
-          }
-        }
-        .alignItems(HorizontalAlign.End)
-        .padding({
-          left: this.isPhone ? 10 : 14,
-          right: this.isPhone ? 10 : 14,
-          top: this.isPhone ? 6 : 7,
-          bottom: this.isPhone ? 6 : 7
+  @Builder
+  private keyboardPillButton() {
+    Button({ type: ButtonType.Normal }) {
+      Row({ space: 4 }) {
+        StudioGlyph({
+          name: 'touch',
+          glyphSize: 16,
+          color: '#F4F4F6'
         })
-        .backgroundColor('#D916171B')
-        .borderRadius(16)
-        .border({ width: 0.8, color: '#22FFFFFF' })
-        .hitTestBehavior(HitTestMode.None)
+        Text('键鼠')
+          .fontSize(this.isPhone ? 12 : 12.5)
+          .fontWeight(FontWeight.Medium)
+          .fontColor('#F4F4F6')
+      }
+      .alignItems(VerticalAlign.Center)
+    }
+    .height(this.pillSize())
+    .padding({ left: this.isPhone ? 11 : 13, right: this.isPhone ? 11 : 13 })
+    .backgroundColor('#9914161A')
+    .backgroundBlurStyle(BlurStyle.BACKGROUND_THIN, {
+      colorMode: ThemeColorMode.DARK,
+      adaptiveColor: AdaptiveColor.DEFAULT,
+      scale: 0.85
+    })
+    .border({ width: 0.8, color: '#29FFFFFF' })
+    .borderRadius(999)
+    .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+    .transition(this.hudControlTransition())
+    .accessibilityText('切换为键盘与触控板')
+    .onClick(() => {
+      this.wakeFromIdle();
+      this.onSwitchToKeyboard();
+    })
+  }
+
+  @Builder
+  private telemetryCapsule() {
+    Column({ space: this.isPhone ? 3 : 4 }) {
+      Row({ space: this.isPhone ? 6 : 9 }) {
+        Row()
+          .width(6)
+          .height(6)
+          .borderRadius(3)
+          .backgroundColor('#3D82FF')
+        Row({ space: 3 }) {
+          Text(`Rx ${this.rxFps} / Rd ${this.fps}`)
+            .fontSize(this.isPhone ? 11 : 12.5)
+            .fontWeight(FontWeight.Bold)
+            .fontColor('#F4F4F6')
+            .fontFeature('"tnum" 1')
+          Text('FPS')
+            .fontSize(this.isPhone ? 9.5 : 10.5)
+            .fontColor('#9194A0')
+        }
+        Divider().vertical(true).height(11).color('#26FFFFFF')
+        Row({ space: 3 }) {
+          Text(`${this.bitrateMbps.toFixed(1)}`)
+            .fontSize(this.isPhone ? 11 : 12.5)
+            .fontWeight(FontWeight.Bold)
+            .fontColor('#F4F4F6')
+            .fontFeature('"tnum" 1')
+          Text('Mbps')
+            .fontSize(this.isPhone ? 9.5 : 10.5)
+            .fontColor('#9194A0')
+        }
+        Divider().vertical(true).height(11).color('#26FFFFFF')
+        Text(this.activeCodec.length > 0 ? this.activeCodec : '--')
+          .fontSize(this.isPhone ? 10.5 : 11.5)
+          .fontWeight(FontWeight.Medium)
+          .fontColor('#F4F4F6')
+        if (this.activeResolution.length > 0) {
+          Divider().vertical(true).height(11).color('#26FFFFFF')
+          Text(this.activeResolution)
+            .fontSize(this.isPhone ? 10.5 : 11.5)
+            .fontColor('#9194A0')
+            .fontFeature('"tnum" 1')
+        }
+      }
+      Row({ space: this.isPhone ? 6 : 9 }) {
+        Text(`丢帧 ${this.dropRatePct.toFixed(2)}%`)
+          .fontSize(this.isPhone ? 10 : 11)
+          .fontColor(this.dropRatePct > 0 ? '#F8717D' : '#A3A6B1')
+          .fontFeature('"tnum" 1')
+        Divider().vertical(true).height(10).color('#26FFFFFF')
+        Text(`链路 ${this.linkRttMs >= 0 ? this.linkRttMs.toFixed(1) + ' ms' : '--'}`)
+          .fontSize(this.isPhone ? 10 : 11)
+          .fontColor('#A3A6B1')
+          .fontFeature('"tnum" 1')
+        Divider().vertical(true).height(10).color('#26FFFFFF')
+        Text(`解码 ${this.decodeAvgMs >= 0 ? this.decodeAvgMs.toFixed(2) + ' ms' : '--'}`)
+          .fontSize(this.isPhone ? 10 : 11)
+          .fontColor('#A3A6B1')
+          .fontFeature('"tnum" 1')
+        if (this.batteryLevel >= 0) {
+          Divider().vertical(true).height(10).color('#26FFFFFF')
+          Text(`电量 ${this.batteryLevel}%`)
+            .fontSize(this.isPhone ? 10 : 11)
+            .fontColor('#A3A6B1')
+            .fontFeature('"tnum" 1')
+        }
       }
     }
-    .width('100%')
+    .alignItems(HorizontalAlign.End)
     .padding({
-      left: this.padLeft,
-      right: this.padRight,
-      top: this.padTop
+      left: this.isPhone ? 10 : 14,
+      right: this.isPhone ? 10 : 14,
+      top: this.isPhone ? 6 : 7,
+      bottom: this.isPhone ? 6 : 7
     })
+    .backgroundColor('#9914161A')
+    .backgroundBlurStyle(BlurStyle.BACKGROUND_THIN, {
+      colorMode: ThemeColorMode.DARK,
+      adaptiveColor: AdaptiveColor.DEFAULT,
+      scale: 0.85
+    })
+    .borderRadius(16)
+    .border({ width: 0.8, color: '#29FFFFFF' })
+    .hitTestBehavior(HitTestMode.None)
+  }
+
+  build() {
+    Stack({ alignContent: Alignment.TopStart }) {
+      if (this.showFps) {
+        Row() {
+          this.telemetryCapsule()
+        }
+        .width('100%')
+        .justifyContent(FlexAlign.End)
+        .padding({
+          top: this.padTop,
+          right: this.padRight
+        })
+        .hitTestBehavior(HitTestMode.None)
+      }
+
+      Row({ space: 8 }) {
+        if (this.dockSide === 'left') {
+          this.togglePillButton()
+          if (this.controlsExpanded) {
+            this.homePillButton()
+            this.keyboardPillButton()
+          }
+        } else {
+          if (this.controlsExpanded) {
+            this.keyboardPillButton()
+            this.homePillButton()
+          }
+          this.togglePillButton()
+        }
+      }
+      .alignItems(VerticalAlign.Center)
+      .position({
+        x: this.dockSide === 'right' ? (this.hudX + this.pillSize()) : this.hudX,
+        y: this.hudY
+      })
+      .markAnchor({ x: this.dockSide === 'right' ? '100%' : '0%', y: 0 })
+      .opacity(this.controlsExpanded || this.isDragging || !this.isIdleDimmed ? 1.0 : IDLE_DIM_OPACITY)
+      .animation({ duration: this.isIdleDimmed ? 420 : 140, curve: Curve.EaseOut })
+    }
+    .width('100%')
+    .height('100%')
     .hitTestBehavior(HitTestMode.Transparent)
     .zIndex(2)
+    .onAreaChange((_oldArea: Area, newArea: Area) => {
+      const w: number = Number(newArea.width);
+      const h: number = Number(newArea.height);
+      if (Number.isFinite(w) && w > 0) {
+        this.containerW = w;
+      }
+      if (Number.isFinite(h) && h > 0) {
+        this.containerH = h;
+      }
+      this.reclampDockedPosition();
+    })
   }
 }

@@ -49,6 +49,14 @@
       "value": "#FFFFFF"
     },
     {
+      "name": "dm_accent_fg_muted",
+      "value": "#D4FFFFFF"
+    },
+    {
+      "name": "dm_accent_overlay",
+      "value": "#2EFFFFFF"
+    },
+    {
       "name": "dm_accent_soft",
       "value": "#EBF3FF"
     },

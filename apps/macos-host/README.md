@@ -1,14 +1,14 @@
 # DeskMate Host (macOS)
 
 产品端 Host 应用：把一块 **Extended Display** 采集、硬件编码，经 AOA 有线链路
-送到 HarmonyOS 平板，并把平板回传的 Basic Input 注入回该显示器。
+送到 HarmonyOS 平板/手机，并把设备回传的触控或「键盘与触控板」（`SetWorkMode` 热切换）输入注入回系统。
 
 ## 构建
 
 ```sh
 cd apps/macos-host
 make app      # 生成 build/桌伴副屏.app
-make test     # 打包/参数/链接/脱敏契约检查
+make test     # 打包/参数/链接/脱敏契约检查、usb-byte-io-test 与 trackpad-keyboard-test
 ```
 
 依赖：Xcode 命令行工具、`libusb`（`brew install libusb`，默认自动通过
@@ -55,15 +55,14 @@ BetterDisplay 创建的 `id 41`（`1920x1280 pt / 3840x2560 px @ 120Hz`）。
 
 ## 链路
 
-1. 找到 HDC 设备 `12d1:5000`，发 AOA `GET_PROTOCOL(51)` / `SEND_STRING(52)` /
+1. 找到 HDC 设备 `12d1:5000`，发 AOA `GET_PROTOCOL(51)` / `SEND_STRING(52)`（透传基于 `gethostuuid` 生成的确定性 `serialNumber` `dm:v1:macos:<hash16>` 与电脑名 `description` `DeskMate · <主机名>`） /
    `START(53)`，等待 `18d1:2d00` 重新枚举。
 2. claim 接口 0，用 bulk IN/OUT 端点作为 `ByteIo`，交给共享核心 `HostSession`。
-3. 握手：`CLIENT_HELLO → STREAM_PREPARE → STREAM_READY → STREAM_COMMIT →
-   STREAM_COMMITTED`，之后才发送首个 IDR。
+3. 握手：`CLIENT_HELLO → STREAM_PREPARE（向后兼容 13 字节扩展回传 MacOS / NativeVirtualHID 或 QuartzCompatible / 输入能力位） → STREAM_READY → STREAM_COMMIT →
+   STREAM_COMMITTED`，之后才发送首个 IDR；流式期间支持 `SET_WORK_MODE (0x0C)` 在不断开 USB 链路与不销毁虚拟屏的前提下热切换「扩展副屏」与「键盘与触控板」模式（切入键鼠模式暂停采集推流，切回立即强制首帧 IDR）。
 4. 采集回调的每帧经 VideoToolbox 编码为 Annex-B（关键帧前拼 VPS/SPS/PPS），
    通过 `send_video_frame()` 入调度器。
-5. 平板回传的 `Input` 消息经 `take_input_events()` 取出，用 `CGEvent` 注入到该
-   显示器的 bounds。
+5. 设备回传的 `Input` 消息经 `take_input_events()` 取出：副屏触控按 `CGEvent` / `DMVirtualHID` 注入到该显示器的 bounds；带有 `kInputFlagTrackpadSurface` 标识的独立触控板帧与 `InputKind::Key` 键盘帧经 `TrackpadKeyboardInjector.swift` 处理（具 Virtual HID 权限时直通 `DMVirtualHID` 原生妙控板管线，否则降级至 `QuartzTrackpadSurfaceState` 提供 One-Euro 滤波、分段 S 曲线、120 Hz `CGMomentumScrollPhase` 惯性滚动、落指即刹、三指手势与轻拍/拖拽；`HidUsageKeyMap` 映射全量 USB HID Page `0x07` 与 Consumer Page `0x0C` 媒体键，支持修饰键快照自愈与 `ReleaseAll` 防卡键）。
 
 握手阶段给 20 秒（首次接 AOA 时平板会弹「允许访问 USB 配件」，2 秒的协议默认值
 必然不够）。超时只重建 `HostSession`，**不释放已 claim 的 USB 链路**：重新 claim
@@ -98,7 +97,7 @@ make device-foreground \
 
 ## 已知限制
 
-- V1 只承诺单指鼠标等价控制 + 双指滚动；键盘与压感尚未接入产品端。
+- 扩展副屏直触默认侧重单指鼠标等价控制 + 双指滚动（支持四模式切换）；全键盘（HID Page `0x07` / Consumer `0x0C`）与独立多点触控板手势通过「键盘与触控板」模式提供（压感仍未接入产品端）。
 - 采集尺寸与平板面板不一致时由设备端缩放，产品默认 1:1。
 - 本仓库的 Gate 1 结论仍是 `NOT EVALUATED`（经 Hub、480 Mbps）；此应用不改变
   该基准结论。

@@ -376,6 +376,7 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
   const HANDLE wait_event = ch->wake_event;
 #endif
   auto next_poll_30hz = std::chrono::steady_clock::now();
+  auto next_momentum_120hz = std::chrono::steady_clock::now();
   auto next_metric_tick = std::chrono::steady_clock::now();
   std::uint64_t handshake_rx_baseline = ch->session->rx_bytes();
   std::optional<deskmate::protocol::SessionState> last_logged_session_state;
@@ -557,6 +558,10 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
 
     const bool terminal = ch->session->is_terminal();
     if (terminal) {
+      if (ch->injector != nullptr) {
+        std::lock_guard ilock(ch->injector_mutex);
+        ch->injector->reset();
+      }
       const auto fail_code = ch->session->failure();
       const std::string fail_reason = ch->session->failure_reason();
       const bool device_answered =
@@ -661,6 +666,12 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
       }
     }
     if (state_changed) {
+      if (cur_session_state != deskmate::protocol::SessionState::Streaming &&
+          ch->injector != nullptr) {
+        std::lock_guard ilock(ch->injector_mutex);
+        ch->injector->reset();
+      }
+      update_power_assertion();
       sync_audio_capture();
     }
 
@@ -672,8 +683,10 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
     const bool cap_dirty =
         ch->capture_dirty.exchange(false, std::memory_order_acq_rel);
     const auto retry_ns = ch->retry_after_ns.load(std::memory_order_acquire);
+    const bool want_capture = ch->session->capture_requested();
     if (state_changed || cap_dirty ||
-        (!cap_active && (retry_ns == 0 || now_ns >= retry_ns))) {
+        (cap_active != want_capture &&
+         (!want_capture || retry_ns == 0 || now_ns >= retry_ns))) {
       ensure_capture_for_channel(ch);
     }
     if (!logged_first_frame && ch->session->stats().frames_sent > 0) {
@@ -712,14 +725,28 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
       }
     }
 
-    if (now >= next_poll_30hz) {
-      next_poll_30hz = now + std::chrono::milliseconds(33);
-      const bool tick_input = allow_input_.load(std::memory_order_acquire) &&
-                              !screen_locked_.load(std::memory_order_acquire) &&
-                              ch->session->input_requested();
-      if (tick_input && ch->injector != nullptr) {
+    bool momentum_active = false;
+    {
+      const bool tick_allowed =
+          allow_input_.load(std::memory_order_acquire) &&
+          !screen_locked_.load(std::memory_order_acquire) &&
+          ch->session->input_requested();
+      if (tick_allowed && ch->injector != nullptr) {
         std::lock_guard ilock(ch->injector_mutex);
-        ch->injector->tick();
+        momentum_active = ch->injector->has_active_momentum();
+        if (now >= next_poll_30hz ||
+            (momentum_active && now >= next_momentum_120hz)) {
+          if (now >= next_poll_30hz) {
+            next_poll_30hz = now + std::chrono::milliseconds(33);
+          }
+          if (momentum_active) {
+            next_momentum_120hz = now + std::chrono::milliseconds(8);
+          }
+          ch->injector->tick();
+          momentum_active = ch->injector->has_active_momentum();
+        }
+      } else if (now >= next_poll_30hz) {
+        next_poll_30hz = now + std::chrono::milliseconds(33);
       }
     }
 
@@ -744,10 +771,13 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
         continue;
       }
       wlock.unlock();
-      (void)WaitForSingleObject(wait_event, retry_soon ? 1U : 5U);
+      (void)WaitForSingleObject(
+          wait_event, retry_soon ? 1U : (momentum_active ? 4U : 5U));
 #else
-      const auto wait_ms = retry_soon ? std::chrono::milliseconds(1)
-                                      : std::chrono::milliseconds(5);
+      const auto wait_ms = retry_soon
+                               ? std::chrono::milliseconds(1)
+                               : (momentum_active ? std::chrono::milliseconds(4)
+                                                  : std::chrono::milliseconds(5));
       ch->wake_cv.wait_for(wlock, wait_ms, [&ch] {
         return ch->stop_requested.load(std::memory_order_acquire) ||
                ch->disconnect_requested.load(std::memory_order_acquire) ||
@@ -770,6 +800,10 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
     (void)CloseHandle(wait_event);
   }
 #endif
+  if (ch->injector != nullptr) {
+    std::lock_guard ilock(ch->injector_mutex);
+    ch->injector->reset();
+  }
   ch->finished.store(true, std::memory_order_release);
   {
     std::lock_guard dlock(discovery_mutex_);

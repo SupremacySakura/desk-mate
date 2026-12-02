@@ -155,6 +155,7 @@ final class AppController: NSObject, NSApplicationDelegate {
     var bridge: OpaquePointer?
     var timer: Timer?
     var keyframeTimer: Timer?
+    var momentumTimer: DispatchSourceTimer?
     var activityToken: NSObjectProtocol?
     var lastRawSnapshot = "{\"activeLinkCount\":0,\"links\":[],\"state\":\"starting\"}"
     var latestSnapshot: BridgeSnapshot?
@@ -406,6 +407,8 @@ final class AppController: NSObject, NSApplicationDelegate {
         timer = nil
         keyframeTimer?.invalidate()
         keyframeTimer = nil
+        momentumTimer?.cancel()
+        momentumTimer = nil
         if let bridge {
             dm_bridge_stop(bridge)
         }

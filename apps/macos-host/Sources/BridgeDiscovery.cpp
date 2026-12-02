@@ -2,10 +2,12 @@
 
 #ifdef __APPLE__
 #include <pthread/qos.h>
+#include <unistd.h>
 #endif
 
 #include <cstdio>
 #include <sstream>
+#include <string_view>
 
 namespace deskmate::macos_bridge {
 
@@ -266,6 +268,99 @@ void merge_expected_identity(UsbDeviceIdentity &target,
   }
 }
 
+std::string fnv1a_64_hex(std::string_view input) {
+  std::uint64_t hash = 14695981039346656037ULL;
+  for (const char ch : input) {
+    hash ^= static_cast<std::uint64_t>(static_cast<unsigned char>(ch));
+    hash *= 1099511628211ULL;
+  }
+  constexpr char kHexDigits[] = "0123456789abcdef";
+  std::string out;
+  out.reserve(16);
+  for (int shift = 60; shift >= 0; shift -= 4) {
+    out.push_back(kHexDigits[(hash >> static_cast<unsigned>(shift)) & 0x0FULL]);
+  }
+  return out;
+}
+
+std::string local_macos_hostname() {
+#ifdef __APPLE__
+  char buf[256] = {};
+  if (::gethostname(buf, sizeof(buf) - 1) == 0) {
+    std::string host = trim_ascii(buf);
+    constexpr std::string_view kLocalSuffix = ".local";
+    if (host.size() > kLocalSuffix.size() &&
+        host.compare(host.size() - kLocalSuffix.size(), kLocalSuffix.size(),
+                     kLocalSuffix) == 0) {
+      host.resize(host.size() - kLocalSuffix.size());
+    }
+    return trim_ascii(std::move(host));
+  }
+#endif
+  return "";
+}
+
+std::string local_macos_machine_id() {
+#ifdef __APPLE__
+  uuid_t uuid{};
+  const struct timespec timeout = {1, 0};
+  if (::gethostuuid(uuid, &timeout) == 0) {
+    constexpr char kHexDigits[] = "0123456789abcdef";
+    std::string hex;
+    hex.reserve(32);
+    for (int i = 0; i < 16; ++i) {
+      const unsigned char b = static_cast<unsigned char>(uuid[i]);
+      hex.push_back(kHexDigits[(b >> 4U) & 0x0FU]);
+      hex.push_back(kHexDigits[b & 0x0FU]);
+    }
+    return hex;
+  }
+#endif
+  return local_macos_hostname();
+}
+
+const std::string &local_macos_aoa_serial() {
+  static const std::string cached = []() -> std::string {
+    const std::string machine_id = local_macos_machine_id();
+    if (machine_id.empty()) {
+      return "";
+    }
+    return "dm:v1:macos:" + fnv1a_64_hex("macos:" + machine_id);
+  }();
+  return cached;
+}
+
+std::string local_macos_aoa_description(DMBridge *bridge) {
+  std::string raw_name;
+  if (bridge != nullptr) {
+    std::lock_guard lock(bridge->host_identity_mutex);
+    raw_name = bridge->host_display_name;
+  }
+  raw_name = trim_ascii(std::move(raw_name));
+  if (raw_name.empty()) {
+    raw_name = local_macos_hostname();
+  }
+  if (raw_name.empty()) {
+    return "Wired extended display for HarmonyOS devices";
+  }
+  constexpr std::string_view kPrefix = "DeskMate · ";
+  constexpr std::size_t kMaxDescriptionBytes = 96;
+  const std::size_t max_name_bytes = kMaxDescriptionBytes - kPrefix.size();
+  if (raw_name.size() > max_name_bytes) {
+    std::size_t cut = max_name_bytes;
+    while (cut > 0 &&
+           (static_cast<unsigned char>(raw_name[cut]) & 0xC0U) == 0x80U) {
+      --cut;
+    }
+    raw_name.resize(cut);
+    raw_name = trim_ascii(std::move(raw_name));
+  }
+  if (raw_name.empty()) {
+    return "Wired extended display for HarmonyOS devices";
+  }
+  return std::string(kPrefix) + raw_name;
+}
+
 bool trigger_aoa_switch(DMBridge *bridge, libusb_device *candidate_device,
                         const UsbDeviceIdentity &identity, std::string &error,
                         bool &unsupported_out, bool &open_failed_out) {
@@ -302,13 +397,28 @@ bool trigger_aoa_switch(DMBridge *bridge, libusb_device *candidate_device,
     return false;
   }
 
+  const std::string description = local_macos_aoa_description(bridge);
   const char *strings[4] = {"DeskMate", "DeskMate Extended Display",
-                            "Wired extended display for HarmonyOS devices",
-                            "1.0"};
+                            description.c_str(), "1.0"};
   for (std::uint16_t index = 0; index < 4; ++index) {
     if (!send_aoa_string(handle, index, strings[index], error)) {
       libusb_close(handle);
       return false;
+    }
+  }
+  std::string optional_err;
+  if (!send_aoa_string(handle, 4, "https://github.com/SupremacySakura/desk-mate",
+                       optional_err) &&
+      bridge != nullptr) {
+    bridge->log("[discovery] optional AOA URI string failed: " + optional_err);
+  }
+  const std::string &serial = local_macos_aoa_serial();
+  if (!serial.empty()) {
+    optional_err.clear();
+    if (!send_aoa_string(handle, 5, serial, optional_err) &&
+        bridge != nullptr) {
+      bridge->log("[discovery] optional AOA serial string failed: " +
+                  optional_err);
     }
   }
   std::this_thread::sleep_for(std::chrono::milliseconds(10));

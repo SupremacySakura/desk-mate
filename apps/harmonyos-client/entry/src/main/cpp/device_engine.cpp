@@ -323,6 +323,7 @@ void DeviceEngine::SetNativeWindow(void *window)
 void DeviceEngine::NoteLifecycle(const std::string &event)
 {
     bool wake = false;
+    bool release_on_background = false;
     {
         std::lock_guard lock(mutex_);
         const bool was_background = (lifecycle_ == "background");
@@ -331,7 +332,15 @@ void DeviceEngine::NoteLifecycle(const std::string &event)
             foreground_recovery_requested_ = true;
             config_dirty_.store(true, std::memory_order_release);
             wake = true;
+        } else if (event == "background") {
+            release_on_background = true;
         }
+    }
+    if (release_on_background) {
+        (void)SendInput(static_cast<std::uint8_t>(InputKind::Key), 0,
+                        protocol::kKeyFlagReleaseAll, 0.0F, 0.0F, 0.0F, 0.0F, 0U);
+        (void)SendInput(static_cast<std::uint8_t>(InputKind::TouchCancel), 0,
+                        protocol::kInputFlagTrackpadSurface, 0.0F, 0.0F, 0.0F, 0.0F, 0U);
     }
     if (wake) {
         const int fd = wake_fd_.load(std::memory_order_acquire);
@@ -492,6 +501,28 @@ CapabilitySet DeviceEngine::BuildDeviceCapabilities() const
     return capabilities;
 }
 
+bool DeviceEngine::SetWorkMode(int mode)
+{
+    if (mode != static_cast<int>(protocol::WorkMode::ExtendedDisplay) &&
+        mode != static_cast<int>(protocol::WorkMode::KeyboardTrackpad)) {
+        return false;
+    }
+    desired_work_mode_.store(mode, std::memory_order_release);
+    pending_work_mode_.store(mode, std::memory_order_release);
+    {
+        std::lock_guard lock(mutex_);
+        work_mode_ = mode;
+    }
+    const int fd = wake_fd_.load(std::memory_order_acquire);
+    if (fd >= 0) {
+        const std::uint64_t value = 1;
+        const ssize_t written = ::write(fd, &value, sizeof(value));
+        (void)written;
+    }
+    OH_LOG_INFO(LOG_APP, "requested work mode=%{public}d", mode);
+    return true;
+}
+
 bool DeviceEngine::SendInput(std::uint8_t kind, std::uint8_t pointer_id,
                              std::uint16_t flags, float x, float y, float dx,
                              float dy, std::uint32_t keycode)
@@ -511,6 +542,10 @@ bool DeviceEngine::SendInput(std::uint8_t kind, std::uint8_t pointer_id,
         event.dx = dx;
         event.dy = dy;
         event.keycode = keycode;
+        event.timestamp_us = static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now().time_since_epoch())
+                .count());
         input_queue_.push_back(event);
         has_pending_input_.store(true, std::memory_order_release);
     }
@@ -824,7 +859,11 @@ void DeviceEngine::WorkerMain()
         {
             std::lock_guard lock(mutex_);
             link_rtt_ms_ = -1.0;
+            work_mode_ = 1;
+            host_capabilities_ = protocol::HostCapabilities{};
         }
+        desired_work_mode_.store(1, std::memory_order_release);
+        pending_work_mode_.store(0, std::memory_order_release);
         pending_decoder_recovery_ = false;
         pending_decoder_recovery_reason_ = nullptr;
         config_dirty_.store(true, std::memory_order_release);
@@ -891,6 +930,20 @@ void DeviceEngine::WorkerMain()
                 rebuild = true;
                 break;
             }
+            const int pending_wm = pending_work_mode_.load(std::memory_order_acquire);
+            if (pending_wm != 0 && session_ != nullptr &&
+                session_->state() == SessionState::Streaming) {
+                const auto target_wm = static_cast<protocol::WorkMode>(pending_wm);
+                if (session_->request_work_mode(target_wm) == SessionCommandStatus::Ok) {
+                    pending_work_mode_.store(0, std::memory_order_release);
+                    if (target_wm == protocol::WorkMode::ExtendedDisplay) {
+                        stall_last_received_ = frames_received_;
+                        stall_last_rendered_ =
+                            decoder_ != nullptr ? decoder_->stats().frames_rendered : 0;
+                        stall_since_ = std::chrono::steady_clock::now();
+                    }
+                }
+            }
             session_->pump();
 
             if (config_dirty_.exchange(false, std::memory_order_acq_rel)) {
@@ -913,7 +966,9 @@ void DeviceEngine::WorkerMain()
                 if (dirty) {
                     (void)EnsureDecoder();
                 }
-                if (foreground_recovery && session_->state() == SessionState::Streaming) {
+                if (foreground_recovery &&
+                    session_->state() == SessionState::Streaming &&
+                    session_->work_mode() == protocol::WorkMode::ExtendedDisplay) {
                     RecoverDecoder("foreground_resume");
                 }
             }
@@ -948,6 +1003,7 @@ void DeviceEngine::WorkerMain()
                     current_lifecycle = lifecycle_;
                 }
                 if (current_state == SessionState::Streaming &&
+                    session_->work_mode() == protocol::WorkMode::ExtendedDisplay &&
                     decoder_ != nullptr && decoder_->surface_attached() &&
                     current_lifecycle != "background") {
                     const std::uint64_t rendered_now = decoder_->stats().frames_rendered;
@@ -972,9 +1028,13 @@ void DeviceEngine::WorkerMain()
                     decoder_ != nullptr ? decoder_->stats() : VideoDecoder::Stats{};
                 const auto io_snapshot = io.stats();
                 const auto clock_est = session_->clock_estimate();
+                const auto host_caps = session_->host_capabilities();
+                const int cur_wm = static_cast<int>(session_->work_mode());
                 std::lock_guard lock(mutex_);
                 decoder_stats_ = latest_decoder;
                 rx_bytes_ = io_snapshot.bytes_read;
+                work_mode_ = cur_wm;
+                host_capabilities_ = host_caps;
                 if (clock_est.has_value()) {
                     link_rtt_ms_ =
                         static_cast<double>(clock_est->rtt_ns) / 1'000'000.0;
@@ -1243,6 +1303,10 @@ std::string DeviceEngine::SnapshotJson() const
          << "\"inputRejected\":" << input_events_rejected_ << ","
          << "\"sessions\":" << sessions_started_ << ","
          << "\"workerExits\":" << worker_exits_ << ","
+         << "\"workMode\":" << work_mode_ << ","
+         << "\"hostOs\":\"" << protocol::host_os_name(host_capabilities_.host_os) << "\","
+         << "\"trackpadBackend\":\"" << protocol::trackpad_backend_name(host_capabilities_.trackpad_backend) << "\","
+         << "\"inputCapabilities\":" << host_capabilities_.input_capabilities << ","
          << "\"error\":\"" << last_error_ << "\""
          << "}";
     return json.str();

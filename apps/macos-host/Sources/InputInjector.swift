@@ -14,6 +14,13 @@ enum TouchScrollPhase: Equatable {
     case ended
 }
 
+enum TouchMomentumPhase: Equatable {
+    case none
+    case begin
+    case continuous
+    case end
+}
+
 protocol TouchInputSink: AnyObject {
     func warpCursor(to point: CGPoint)
     func currentCursorLocation() -> CGPoint?
@@ -25,12 +32,30 @@ protocol TouchInputSink: AnyObject {
         deltaY: Int64,
         clickState: Int64
     )
-    func postScroll(at point: CGPoint, deltaX: Int32, deltaY: Int32, phase: TouchScrollPhase)
+    func postScroll(
+        at point: CGPoint,
+        deltaX: Int32,
+        deltaY: Int32,
+        phase: TouchScrollPhase,
+        momentumPhase: TouchMomentumPhase
+    )
     func postShortcut(keyCode: CGKeyCode, modifiers: CGEventFlags)
+    func postKey(keyCode: CGKeyCode, down: Bool, modifiers: CGEventFlags, isRepeat: Bool)
+    func postModifierFlags(_ modifiers: CGEventFlags, keyCode: CGKeyCode)
+    func postConsumerKey(usage: UInt32, down: Bool)
     func desktopUnionBounds(fallback: CGRect) -> CGRect
     func virtualHIDAvailable(for mode: TouchInputMode) -> Bool
     func sendVirtualHID(mode: TouchInputMode, contacts: [TouchContactSample], primaryButton: Bool) -> Bool
     func resetVirtualHID()
+}
+
+extension TouchInputSink {
+    func postScroll(at point: CGPoint, deltaX: Int32, deltaY: Int32, phase: TouchScrollPhase) {
+        postScroll(at: point, deltaX: deltaX, deltaY: deltaY, phase: phase, momentumPhase: .none)
+    }
+    func postKey(keyCode: CGKeyCode, down: Bool, modifiers: CGEventFlags, isRepeat: Bool) {}
+    func postModifierFlags(_ modifiers: CGEventFlags, keyCode: CGKeyCode) {}
+    func postConsumerKey(usage: UInt32, down: Bool) {}
 }
 
 final class LiveTouchInputSink: TouchInputSink {
@@ -88,7 +113,13 @@ final class LiveTouchInputSink: TouchInputSink {
         event.post(tap: .cghidEventTap)
     }
 
-    func postScroll(at point: CGPoint, deltaX: Int32, deltaY: Int32, phase: TouchScrollPhase) {
+    func postScroll(
+        at point: CGPoint,
+        deltaX: Int32,
+        deltaY: Int32,
+        phase: TouchScrollPhase,
+        momentumPhase: TouchMomentumPhase = .none
+    ) {
         guard let scroll = CGEvent(
             scrollWheelEvent2Source: eventSource,
             units: .pixel,
@@ -101,13 +132,26 @@ final class LiveTouchInputSink: TouchInputSink {
         }
         scroll.location = point
         scroll.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
-        let cgPhase: Int64
-        switch phase {
-        case .began: cgPhase = Int64(CGScrollPhase.began.rawValue)
-        case .changed: cgPhase = Int64(CGScrollPhase.changed.rawValue)
-        case .ended: cgPhase = Int64(CGScrollPhase.ended.rawValue)
+        if momentumPhase == .none {
+            let cgPhase: Int64
+            switch phase {
+            case .began: cgPhase = Int64(CGScrollPhase.began.rawValue)
+            case .changed: cgPhase = Int64(CGScrollPhase.changed.rawValue)
+            case .ended: cgPhase = Int64(CGScrollPhase.ended.rawValue)
+            }
+            scroll.setIntegerValueField(.scrollWheelEventScrollPhase, value: cgPhase)
+            scroll.setIntegerValueField(.scrollWheelEventMomentumPhase, value: 0)
+        } else {
+            let cgMom: Int64
+            switch momentumPhase {
+            case .none: cgMom = 0
+            case .begin: cgMom = Int64(CGMomentumScrollPhase.begin.rawValue)
+            case .continuous: cgMom = Int64(CGMomentumScrollPhase.continuous.rawValue)
+            case .end: cgMom = Int64(CGMomentumScrollPhase.end.rawValue)
+            }
+            scroll.setIntegerValueField(.scrollWheelEventScrollPhase, value: 0)
+            scroll.setIntegerValueField(.scrollWheelEventMomentumPhase, value: cgMom)
         }
-        scroll.setIntegerValueField(.scrollWheelEventScrollPhase, value: cgPhase)
         scroll.post(tap: .cghidEventTap)
     }
 
@@ -120,6 +164,63 @@ final class LiveTouchInputSink: TouchInputSink {
         keyUp.flags = modifiers
         keyDown.post(tap: .cghidEventTap)
         keyUp.post(tap: .cghidEventTap)
+    }
+
+    func postKey(keyCode: CGKeyCode, down: Bool, modifiers: CGEventFlags, isRepeat: Bool) {
+        guard let keyEvent = CGEvent(keyboardEventSource: eventSource, virtualKey: keyCode, keyDown: down) else {
+            return
+        }
+        keyEvent.flags = modifiers
+        keyEvent.setIntegerValueField(.keyboardEventAutorepeat, value: isRepeat ? 1 : 0)
+        keyEvent.post(tap: .cghidEventTap)
+    }
+
+    func postModifierFlags(_ modifiers: CGEventFlags, keyCode: CGKeyCode) {
+        guard let flagEvent = CGEvent(keyboardEventSource: eventSource, virtualKey: keyCode, keyDown: true) else {
+            return
+        }
+        flagEvent.type = .flagsChanged
+        flagEvent.flags = modifiers
+        flagEvent.post(tap: .cghidEventTap)
+    }
+
+    func postConsumerKey(usage: UInt32, down: Bool) {
+        if usage == 0x20A || usage == 0x065 {
+            if down {
+                postShortcut(keyCode: 21 /* 4 */, modifiers: [.maskCommand, .maskShift])
+            }
+            return
+        }
+        let nxKeyType: Int?
+        switch usage {
+        case 0xE9: nxKeyType = 0   // NX_KEYTYPE_SOUND_UP
+        case 0xEA: nxKeyType = 1   // NX_KEYTYPE_SOUND_DOWN
+        case 0x6F: nxKeyType = 2   // NX_KEYTYPE_BRIGHTNESS_UP
+        case 0x70: nxKeyType = 3   // NX_KEYTYPE_BRIGHTNESS_DOWN
+        case 0xE2: nxKeyType = 7   // NX_KEYTYPE_MUTE
+        case 0xCD: nxKeyType = 16  // NX_KEYTYPE_PLAY
+        case 0xB5: nxKeyType = 17  // NX_KEYTYPE_NEXT
+        case 0xB6: nxKeyType = 18  // NX_KEYTYPE_PREVIOUS
+        default: nxKeyType = nil
+        }
+        guard let nxKeyType else { return }
+        let keyState = down ? 0x0A : 0x0B
+        let data1 = (nxKeyType << 16) | (keyState << 8)
+        let modFlags = NSEvent.ModifierFlags(rawValue: down ? 0x0A00 : 0x0B00)
+        guard let event = NSEvent.otherEvent(
+            with: .systemDefined,
+            location: .zero,
+            modifierFlags: modFlags,
+            timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: 0,
+            context: nil,
+            subtype: 8,
+            data1: data1,
+            data2: -1
+        ), let cgEvent = event.cgEvent else {
+            return
+        }
+        cgEvent.post(tap: .cghidEventTap)
     }
 
     func desktopUnionBounds(fallback: CGRect) -> CGRect {
@@ -263,10 +364,19 @@ final class TouchInputEngine {
     private var multiSwipeTriggered = false
 
     private var virtualHIDActive = false
+    private let quartzTrackpad = QuartzTrackpadSurfaceState()
+    private var pressedKeyCodes: Set<CGKeyCode> = []
+    private var pressedConsumerUsages: Set<UInt32> = []
+    private var heldModifierSnapshotMask: Int = 0
+    private var activeModifierFlags: CGEventFlags = []
 
     // Legacy single-pointer / pre-multitouch fallback state
     private var legacyLastPoint: CGPoint?
     private var legacyPrimaryDown = false
+
+    var hasActiveMomentum: Bool {
+        quartzTrackpad.hasActiveMomentum
+    }
 
     init(sink: TouchInputSink, mode: TouchInputMode = .compatibleGestures) {
         self.sink = sink
@@ -341,9 +451,19 @@ final class TouchInputEngine {
 
     @discardableResult
     func process(_ event: DMInputEventValue, displayBounds: CGRect, now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
+        let effectiveTime = event.timestampUs > 0 ? TimeInterval(event.timestampUs) * 1.0e-6 : now
+        if event.kind == .key {
+            return processKeyEvent(event)
+        }
+        if event.isTrackpadSurface {
+            if sink.virtualHIDAvailable(for: .virtualTrackpad) {
+                return processTrackpadVirtualHID(event, displayBounds: displayBounds, now: effectiveTime)
+            }
+            return quartzTrackpad.process(event, displayBounds: displayBounds, sink: sink, clientNow: effectiveTime, hostNow: now)
+        }
         guard displayBounds.width > 0, displayBounds.height > 0 else { return false }
         if !event.isMultiTouchFrame {
-            return processLegacyEvent(event, displayBounds: displayBounds, now: now)
+            return processLegacyEvent(event, displayBounds: displayBounds, now: effectiveTime)
         }
 
         let x = clamp(event.x)
@@ -358,7 +478,7 @@ final class TouchInputEngine {
                 normY: y,
                 downX: x,
                 downY: y,
-                downTime: now,
+                downTime: effectiveTime,
                 lastNormX: x,
                 lastNormY: y
             )
@@ -379,7 +499,7 @@ final class TouchInputEngine {
                     normY: y,
                     downX: x,
                     downY: y,
-                    downTime: now,
+                    downTime: effectiveTime,
                     lastNormX: x,
                     lastNormY: y
                 )
@@ -399,10 +519,11 @@ final class TouchInputEngine {
             return true
         }
 
-        return evaluateFrame(displayBounds: displayBounds, now: now)
+        return evaluateFrame(displayBounds: displayBounds, now: effectiveTime)
     }
 
     func tick(displayBounds: CGRect, now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        quartzTrackpad.tick(displayBounds: displayBounds, sink: sink, now: now)
         guard displayBounds.width > 0, displayBounds.height > 0 else { return }
         guard !gestureCooldownUntilZero, contacts.count == 1 else { return }
 
@@ -437,6 +558,8 @@ final class TouchInputEngine {
     }
 
     func reset(displayBounds: CGRect?) {
+        releaseAllKeys()
+        quartzTrackpad.reset(displayBounds: displayBounds, sink: sink)
         let point = lastCursorPoint ?? legacyLastPoint ?? (displayBounds.map { CGPoint(x: $0.midX, y: $0.midY) } ?? .zero)
         if twoFingerDidScroll {
             sink.postScroll(at: point, deltaX: 0, deltaY: 0, phase: .ended)
@@ -1115,6 +1238,165 @@ final class TouchInputEngine {
     private func clamp(_ value: Float) -> Float {
         min(max(value, 0), 1)
     }
+
+    // MARK: - Trackpad Surface Virtual HID & HID Keyboard Injection
+
+    private func processTrackpadVirtualHID(_ event: DMInputEventValue, displayBounds: CGRect, now: TimeInterval) -> Bool {
+        if event.kind == .touchCancel {
+            contacts.removeAll()
+            return dispatchVirtualTrackpadHID(displayBounds: displayBounds, now: now)
+        }
+        let x = clamp(event.x)
+        let y = clamp(event.y)
+        let id = event.pointerID
+        switch event.kind {
+        case .touchDown:
+            contacts[id] = ActiveContact(
+                id: id, normX: x, normY: y, downX: x, downY: y,
+                downTime: now, lastNormX: x, lastNormY: y
+            )
+        case .touchMove:
+            if var existing = contacts[id] {
+                existing.lastNormX = existing.normX
+                existing.lastNormY = existing.normY
+                existing.normX = x
+                existing.normY = y
+                contacts[id] = existing
+            } else {
+                contacts[id] = ActiveContact(
+                    id: id, normX: x, normY: y, downX: x, downY: y,
+                    downTime: now, lastNormX: x, lastNormY: y
+                )
+            }
+        case .touchUp:
+            contacts.removeValue(forKey: id)
+        case .touchCancel, .scroll, .key:
+            return false
+        }
+        maxFingersInGesture = max(maxFingersInGesture, contacts.count)
+        if event.isMultiTouchFrame && !event.isFrameCommit {
+            return true
+        }
+        return dispatchVirtualTrackpadHID(displayBounds: displayBounds, now: now)
+    }
+
+    private func processKeyEvent(_ event: DMInputEventValue) -> Bool {
+        if (event.flags & HidUsageKeyMap.keyFlagReleaseAll) != 0 {
+            releaseAllKeys()
+            return true
+        }
+        let down = (event.flags & HidUsageKeyMap.keyFlagDown) != 0
+        let isRepeat = (event.flags & HidUsageKeyMap.keyFlagRepeat) != 0
+        let isConsumer = (event.flags & HidUsageKeyMap.keyFlagConsumerPage) != 0
+
+        // Modifier snapshot self-healing (bits 4..7): release any modifier held
+        // locally whose snapshot bit in this packet is 0 (unless this event itself
+        // is pressing that modifier).
+        let snapshot = event.flags & HidUsageKeyMap.modAllMask
+        let pressingBit = (!isConsumer && down) ? HidUsageKeyMap.modifierBit(forHidUsage: event.keycode) : 0
+        for bit in [HidUsageKeyMap.modShiftMask, HidUsageKeyMap.modCtrlMask,
+                    HidUsageKeyMap.modAltMask, HidUsageKeyMap.modMetaMask] {
+            if (heldModifierSnapshotMask & bit) != 0 && (snapshot & bit) == 0 && (pressingBit & bit) == 0 {
+                releaseModifierBit(bit)
+            }
+        }
+
+        if isConsumer {
+            sink.postConsumerKey(usage: event.keycode, down: down)
+            if down {
+                pressedConsumerUsages.insert(event.keycode)
+            } else {
+                pressedConsumerUsages.remove(event.keycode)
+            }
+            return true
+        }
+
+        guard let keyCode = HidUsageKeyMap.cgKeyCode(forHidUsage: event.keycode) else {
+            return false
+        }
+        if event.keycode == 0xFF {
+            if down {
+                pressedKeyCodes.insert(keyCode)
+                activeModifierFlags.insert(.maskSecondaryFn)
+            } else {
+                pressedKeyCodes.remove(keyCode)
+                activeModifierFlags.remove(.maskSecondaryFn)
+            }
+            sink.postModifierFlags(activeModifierFlags, keyCode: keyCode)
+            return true
+        }
+        let modBit = HidUsageKeyMap.modifierBit(forHidUsage: event.keycode)
+        if modBit != 0 {
+            let flag = HidUsageKeyMap.cgFlag(forModifierBit: modBit)
+            if down {
+                pressedKeyCodes.insert(keyCode)
+                heldModifierSnapshotMask |= modBit
+                activeModifierFlags.insert(flag)
+            } else {
+                pressedKeyCodes.remove(keyCode)
+                let siblings = HidUsageKeyMap.modifierKeyCodes(forBit: modBit)
+                if siblings.allSatisfy({ !pressedKeyCodes.contains($0) }) {
+                    heldModifierSnapshotMask &= ~modBit
+                    activeModifierFlags.remove(flag)
+                }
+            }
+            sink.postModifierFlags(activeModifierFlags, keyCode: keyCode)
+            return true
+        }
+
+        if down {
+            pressedKeyCodes.insert(keyCode)
+        } else {
+            pressedKeyCodes.remove(keyCode)
+        }
+        sink.postKey(keyCode: keyCode, down: down, modifiers: activeModifierFlags, isRepeat: isRepeat)
+        return true
+    }
+
+    private func releaseModifierBit(_ bit: Int) {
+        let codes = HidUsageKeyMap.modifierKeyCodes(forBit: bit)
+        let flag = HidUsageKeyMap.cgFlag(forModifierBit: bit)
+        activeModifierFlags.remove(flag)
+        heldModifierSnapshotMask &= ~bit
+        var postedCode: CGKeyCode?
+        for code in codes {
+            if pressedKeyCodes.remove(code) != nil {
+                postedCode = code
+            }
+        }
+        if let code = postedCode {
+            sink.postModifierFlags(activeModifierFlags, keyCode: code)
+        }
+    }
+
+    func releaseAllKeys() {
+        for code in pressedKeyCodes {
+            if let modFlag = modifierFlag(forKeyCode: code) {
+                activeModifierFlags.remove(modFlag)
+                sink.postModifierFlags(activeModifierFlags, keyCode: code)
+            } else {
+                sink.postKey(keyCode: code, down: false, modifiers: [], isRepeat: false)
+            }
+        }
+        for usage in pressedConsumerUsages {
+            sink.postConsumerKey(usage: usage, down: false)
+        }
+        pressedKeyCodes.removeAll()
+        pressedConsumerUsages.removeAll()
+        heldModifierSnapshotMask = 0
+        activeModifierFlags = []
+    }
+
+    private func modifierFlag(forKeyCode code: CGKeyCode) -> CGEventFlags? {
+        switch code {
+        case 56, 60: return .maskShift
+        case 59, 62: return .maskControl
+        case 58, 61: return .maskAlternate
+        case 55, 54: return .maskCommand
+        case 63: return .maskSecondaryFn
+        default: return nil
+        }
+    }
 }
 
 /// Global facade used by `AppController` for injecting normalized Device input into macOS.
@@ -1125,6 +1407,10 @@ enum InputInjector {
 
     static func makeEngine(mode: TouchInputMode) -> TouchInputEngine {
         TouchInputEngine(sink: sink, mode: mode)
+    }
+
+    static var hasVirtualTrackpadHID: Bool {
+        sink.virtualHIDAvailable(for: .virtualTrackpad)
     }
 
     static var mode: TouchInputMode {
@@ -1168,9 +1454,11 @@ struct DMInputEventValue {
     let dx: Float
     let dy: Float
     let keycode: UInt32
+    let timestampUs: UInt64
 
     var isMultiTouchFrame: Bool { (flags & 0x0002) != 0 }
     var isFrameCommit: Bool { (flags & 0x0004) != 0 }
+    var isTrackpadSurface: Bool { (flags & 0x0008) != 0 }
     var reportedContactCount: Int { (flags & 0x0F00) >> 8 }
 
     init(_ raw: DMInputEvent) {
@@ -1189,6 +1477,7 @@ struct DMInputEventValue {
         dx = raw.dx
         dy = raw.dy
         keycode = raw.keycode
+        timestampUs = raw.timestamp_us
     }
 
     init(
@@ -1199,7 +1488,8 @@ struct DMInputEventValue {
         y: Float = 0,
         dx: Float = 0,
         dy: Float = 0,
-        keycode: UInt32 = 0
+        keycode: UInt32 = 0,
+        timestampUs: UInt64 = 0
     ) {
         self.kind = kind
         self.pointerID = pointerID
@@ -1209,5 +1499,6 @@ struct DMInputEventValue {
         self.dx = dx
         self.dy = dy
         self.keycode = keycode
+        self.timestampUs = timestampUs
     }
 }

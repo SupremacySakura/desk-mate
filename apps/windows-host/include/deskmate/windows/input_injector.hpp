@@ -12,6 +12,8 @@
 
 namespace deskmate::windows {
 
+class TrackpadEngine;
+
 enum class TouchInputMode {
   NativeTouch,
   VirtualTrackpad,
@@ -104,6 +106,29 @@ class TouchInputSink {
   virtual bool post_scroll(int x, int y, int delta_x, int delta_y) = 0;
   virtual bool post_shortcut(ShortcutKey shortcut) = 0;
   virtual bool post_key(std::uint32_t keycode, bool down) = 0;
+  virtual bool post_mouse_relative(int dx, int dy) {
+    (void)dx;
+    (void)dy;
+    return false;
+  }
+  virtual bool post_mouse_button(MouseButtonKind button, bool down) {
+    (void)button;
+    (void)down;
+    return false;
+  }
+  virtual bool post_wheel_delta(int delta_x, int delta_y) {
+    return post_scroll(0, 0, delta_x, delta_y);
+  }
+  virtual bool post_scancode_key(std::uint16_t scancode, bool extended,
+                                 bool down) {
+    (void)scancode;
+    (void)extended;
+    (void)down;
+    return false;
+  }
+  virtual bool post_vk_key(std::uint16_t vk, bool down) {
+    return post_key(static_cast<std::uint32_t>(vk), down);
+  }
   [[nodiscard]] virtual DesktopRect desktop_union_bounds(
       const InjectorTarget& fallback) = 0;
   [[nodiscard]] virtual bool native_touch_available() const = 0;
@@ -139,6 +164,7 @@ class InputInjector {
   void tick(double now_seconds = -1.0);
   void reset();
 
+  [[nodiscard]] bool has_active_momentum() const;
   [[nodiscard]] bool primary_down() const { return primary_down_; }
   [[nodiscard]] std::uint64_t injected_events() const { return injected_; }
   [[nodiscard]] std::uint64_t dropped_events() const { return dropped_; }
@@ -184,6 +210,7 @@ class InputInjector {
   InjectorTarget target_;
   std::unique_ptr<TouchInputSink> owned_sink_;
   TouchInputSink* sink_{};
+  std::unique_ptr<TrackpadEngine> trackpad_;
   TouchInputMode mode_{TouchInputMode::CompatibleGestures};
 
   std::map<int, ActiveContact> contacts_;

@@ -31,7 +31,8 @@ struct DeviceSession::Impl final : EndpointCore {
     set_session_nonce(config_.session_nonce);
     mark_started(SessionState::AwaitingPrepare, SessionFailure::PrepareTimeout);
     queue_control(ControlOpcode::ClientHello, config_.protocol_revision,
-                  static_cast<std::uint32_t>(config_.client_platform),
+                  encode_client_platform(config_.client_platform) |
+                      kClientConfigFlagExtendedPrepare,
                   capabilities.value(), 0);
   }
 
@@ -72,6 +73,10 @@ struct DeviceSession::Impl final : EndpointCore {
     }
     if (message.opcode == ControlOpcode::Resume) {
       handle_resume(header, message);
+      return;
+    }
+    if (message.opcode == ControlOpcode::SetWorkMode) {
+      handle_set_work_mode(header, message);
       return;
     }
     if (message.opcode == ControlOpcode::StreamPrepare) {
@@ -342,11 +347,16 @@ struct DeviceSession::Impl final : EndpointCore {
       fail_with(SessionFailure::UnsupportedProtocolRevision, true);
       return;
     }
-    const auto profile = decode_stream_profile(message.body);
-    if (!profile || !supports_profile(config_.capabilities, profile.value())) {
+    const auto prepared = decode_stream_prepare_body(message.body);
+    if (!prepared ||
+        !supports_profile(config_.capabilities, prepared.value().profile)) {
       fail_with(SessionFailure::NoCommonCapabilities, true);
       return;
     }
+    if (prepared.value().host_capabilities.has_value()) {
+      host_capabilities_ = *prepared.value().host_capabilities;
+    }
+    const auto profile = Result<StreamProfile>::success(prepared.value().profile);
 
     if (last_failed_config_id_ == message.config_id) {
       queue_control(ControlOpcode::ProtocolError, 0, message.config_id,
@@ -514,6 +524,20 @@ struct DeviceSession::Impl final : EndpointCore {
     transition(SessionState::Reconfiguring, SessionFailure::PrepareTimeout);
   }
 
+  void handle_set_work_mode(const Header& header,
+                            const ControlMessage& message) {
+    if (header.video_stream_id != 0) {
+      fail_with(SessionFailure::UnexpectedMessage, true);
+      return;
+    }
+    const auto decoded = decode_set_work_mode(message.body);
+    if (!decoded) {
+      fail_with(SessionFailure::MalformedControlMessage, true);
+      return;
+    }
+    work_mode_ = decoded.value().mode;
+  }
+
   void handle_stream_commit(const Header& header,
                             const ControlMessage& message) {
     const auto stream_id = decode_stream_id_body(message.body);
@@ -647,6 +671,8 @@ struct DeviceSession::Impl final : EndpointCore {
     packet.header.session_nonce = config_.session_nonce;
     packet.header.video_stream_id = *committed_stream_id_;
     packet.header.seq = next_input_seq_++;
+    packet.header.timestamp_us =
+        event.timestamp_us != 0 ? event.timestamp_us : (now_ns() / 1000ULL);
     packet.header.payload_len =
         static_cast<std::uint32_t>(payload.value().size());
     packet.payload = payload.value();
@@ -657,6 +683,30 @@ struct DeviceSession::Impl final : EndpointCore {
     queue_outbound(std::move(encoded.value()));
     ++input_events_sent_;
     return SessionCommandStatus::Ok;
+  }
+
+  SessionCommandStatus request_work_mode(WorkMode mode) {
+    if (is_terminal() || state() != SessionState::Streaming ||
+        !negotiated_stream().has_value()) {
+      return SessionCommandStatus::InvalidState;
+    }
+    if (mode != WorkMode::ExtendedDisplay &&
+        mode != WorkMode::KeyboardTrackpad) {
+      return SessionCommandStatus::InvalidArgument;
+    }
+    const auto body = encode_set_work_mode(SetWorkModeMessage{mode, 0});
+    if (!body) {
+      return SessionCommandStatus::InvalidArgument;
+    }
+    work_mode_ = mode;
+    queue_control(ControlOpcode::SetWorkMode, 0, negotiated_stream()->config_id,
+                  body.value(), 0);
+    return SessionCommandStatus::Ok;
+  }
+
+  [[nodiscard]] WorkMode work_mode() const { return work_mode_; }
+  [[nodiscard]] HostCapabilities host_capabilities() const {
+    return host_capabilities_;
   }
 
   std::uint64_t attach_surface() {
@@ -951,6 +1001,8 @@ struct DeviceSession::Impl final : EndpointCore {
   std::uint32_t next_clock_seq_{1};
   std::uint32_t next_input_seq_{1};
   std::uint64_t input_events_sent_{};
+  WorkMode work_mode_{WorkMode::ExtendedDisplay};
+  HostCapabilities host_capabilities_{};
 };
 
 DeviceSession::DeviceSession(ByteIo& io, MonotonicClock& clock,
@@ -1008,6 +1060,13 @@ std::vector<ReceivedAudioFrame> DeviceSession::take_audio_frames() {
 }
 SessionCommandStatus DeviceSession::send_input(const InputEvent& event) {
   return impl_->send_input(event);
+}
+SessionCommandStatus DeviceSession::request_work_mode(WorkMode mode) {
+  return impl_->request_work_mode(mode);
+}
+WorkMode DeviceSession::work_mode() const { return impl_->work_mode(); }
+HostCapabilities DeviceSession::host_capabilities() const {
+  return impl_->host_capabilities();
 }
 SessionCommandStatus DeviceSession::request_idr() {
   return impl_->request_idr();

@@ -224,6 +224,46 @@ void test_avcc_conversion_to_annex_b() {
   CHECK(!sets.empty());
 }
 
+void test_aoa_host_identity_formatting() {
+  using namespace deskmate::platform;
+
+  CHECK(format_aoa_host_serial("macos", "").empty());
+  CHECK(format_aoa_host_serial("windows", "   ").empty());
+
+  const std::string mac_a = format_aoa_host_serial("macos", "UUID-AAA-111");
+  const std::string mac_a_dup = format_aoa_host_serial("macos", "  UUID-AAA-111 ");
+  const std::string mac_b = format_aoa_host_serial("macos", "UUID-BBB-222");
+  const std::string win_a = format_aoa_host_serial("windows", "UUID-AAA-111");
+  const std::string other = format_aoa_host_serial("linux", "UUID-AAA-111");
+
+  CHECK(mac_a.rfind("dm:v1:macos:", 0) == 0);
+  CHECK(mac_a.size() == 12U + 16U);
+  CHECK(mac_a == mac_a_dup);
+  CHECK(mac_a != mac_b);
+  CHECK(win_a.rfind("dm:v1:windows:", 0) == 0);
+  CHECK(win_a != mac_a);
+  CHECK(other.rfind("dm:v1:desktop:", 0) == 0);
+
+  CHECK(format_aoa_host_description("") ==
+        "Wired extended display for HarmonyOS devices");
+  CHECK(format_aoa_host_description("  \t\n ") ==
+        "Wired extended display for HarmonyOS devices");
+  CHECK(format_aoa_host_description("MacBook Pro") == "DeskMate · MacBook Pro");
+  CHECK(format_aoa_host_description("  工作室\tPC\n01 ") ==
+        "DeskMate · 工作室PC01");
+
+  // Long Chinese host name (3 bytes per char) must truncate cleanly at UTF-8 boundary <= 96 bytes.
+  std::string long_zh;
+  for (int i = 0; i < 40; ++i) {
+    long_zh += "\xE7\x94\xB5";  // "电"
+  }
+  const std::string desc_zh = format_aoa_host_description(long_zh);
+  CHECK(desc_zh.size() <= 96U);
+  CHECK(desc_zh.rfind("DeskMate · ", 0) == 0);
+  const std::size_t prefix_len = std::string("DeskMate · ").size();
+  CHECK(((desc_zh.size() - prefix_len) % 3U) == 0U);
+}
+
 }  // namespace
 
 int main() {
@@ -235,6 +275,7 @@ int main() {
   test_touch_tracker_keeps_other_contacts_across_a_move();
   test_annex_b_parameter_set_collection();
   test_avcc_conversion_to_annex_b();
+  test_aoa_host_identity_formatting();
   if (failures != 0) {
     std::fprintf(stderr, "%d platform test(s) failed\n", failures);
     return 1;

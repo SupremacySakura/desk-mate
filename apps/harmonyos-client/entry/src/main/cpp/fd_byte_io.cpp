@@ -172,6 +172,9 @@ void FdByteIo::trace_incoming(std::span<const std::uint8_t> bytes)
 {
     const int opcode = control_opcode(bytes);
     if (opcode >= 0) {
+        if (opcode == 0x09) {
+            return;
+        }
         // Control traffic is rare and decides the handshake: log every packet.
         OH_LOG_INFO(LOG_APP,
                     "rx %{public}s opcode=%{public}d seq=%{public}u "
@@ -193,6 +196,9 @@ void FdByteIo::trace_outgoing(std::span<const std::uint8_t> bytes)
 {
     const int opcode = control_opcode(bytes);
     if (opcode >= 0) {
+        if (opcode == 0x09) {
+            return;
+        }
         // This is the authoritative "the kernel accepted these bytes" proof
         // that READY / COMMIT_ACK actually left the device.
         OH_LOG_INFO(LOG_APP,

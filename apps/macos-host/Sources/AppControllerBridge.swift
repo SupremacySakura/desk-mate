@@ -428,6 +428,10 @@ extension AppController {
             return
         }
         self.bridge = bridge
+        windowModel.state.hostName.withCString { dm_bridge_set_host_name(bridge, $0) }
+        let hidTrackpadAvailable = InputInjector.hasVirtualTrackpadHID
+        let trackpadBackend: UInt8 = hidTrackpadAvailable ? 1 : 2
+        dm_bridge_set_host_capabilities(bridge, 1, trackpadBackend, 0x0007)
         dm_bridge_set_log(bridge, { message, _ in
             guard let message else { return }
             NSLog("DeskMate bridge: %@", String(cString: message))
@@ -458,6 +462,13 @@ extension AppController {
             self.refreshSnapshotFromBridge()
             let linkSnap = self.latestSnapshot?.links.first(where: { $0.linkId == linkID })
             let channel = self.getOrCreateChannel(linkID: linkID, hint: linkSnap)
+            if input >= 0 {
+                channel.inputWanted = input != 0
+                if !channel.inputWanted {
+                    channel.inputEngine.reset(displayBounds: channel.displaySession?.bounds())
+                    self.syncMomentumTimer()
+                }
+            }
             if capture >= 0 {
                 channel.captureWanted = capture != 0
                 if channel.captureWanted {
@@ -470,13 +481,12 @@ extension AppController {
                     self.fatalError = nil
                     Task { await self.startCaptureIfNeeded(for: channel) }
                 } else {
-                    self.stopCapture(for: channel, destroyAutoDisplay: true)
-                }
-            }
-            if input >= 0 {
-                channel.inputWanted = input != 0
-                if !channel.inputWanted {
-                    channel.inputEngine.reset(displayBounds: channel.displaySession?.bounds())
+                    let isKeyboardTrackpadMode =
+                        (self.bridge.map { dm_bridge_link_work_mode($0, linkID) == 2 } ?? false) ||
+                        channel.inputWanted
+                    // Preserve the virtual display during Keyboard & Trackpad mode so
+                    // switching back to Extended Display completes in < 300ms.
+                    self.stopCapture(for: channel, destroyAutoDisplay: !isKeyboardTrackpadMode)
                 }
             }
             self.syncWindow()
@@ -498,9 +508,9 @@ extension AppController {
     func pollKeyframeRequest() {
         let now = ProcessInfo.processInfo.systemUptime
         for channel in channels.values {
-            if channel.inputWanted && allowInput && cachedInputPermission,
-               let displaySession = channel.displaySession {
-                channel.inputEngine.tick(displayBounds: displaySession.bounds())
+            if channel.inputWanted && allowInput && cachedInputPermission {
+                let bounds = channel.displaySession?.bounds() ?? CGDisplayBounds(CGMainDisplayID())
+                channel.inputEngine.tick(displayBounds: bounds)
             }
             guard let bridge,
                   let capture = channel.capture,
@@ -511,6 +521,32 @@ extension AppController {
             guard now >= channel.nextKeyframeRetry else { continue }
             channel.nextKeyframeRetry = now + 0.1
             capture.requestKeyframe()
+        }
+        syncMomentumTimer()
+    }
+
+    func syncMomentumTimer() {
+        let anyMomentum = channels.values.contains {
+            $0.inputWanted && allowInput && cachedInputPermission && $0.inputEngine.hasActiveMomentum
+        }
+        if anyMomentum {
+            if momentumTimer == nil {
+                let timer = DispatchSource.makeTimerSource(queue: .main)
+                timer.schedule(deadline: .now() + .milliseconds(8), repeating: .milliseconds(8), leeway: .milliseconds(1))
+                timer.setEventHandler { [weak self] in
+                    guard let self else { return }
+                    for channel in self.channels.values where channel.inputWanted && self.allowInput && self.cachedInputPermission {
+                        let bounds = channel.displaySession?.bounds() ?? CGDisplayBounds(CGMainDisplayID())
+                        channel.inputEngine.tick(displayBounds: bounds)
+                    }
+                    self.syncMomentumTimer()
+                }
+                timer.resume()
+                momentumTimer = timer
+            }
+        } else if let timer = momentumTimer {
+            timer.cancel()
+            momentumTimer = nil
         }
     }
 
@@ -641,8 +677,8 @@ extension AppController {
                 return dm_bridge_take_input_for_link(bridge, channel.linkID, base, Int32(pointer.count))
             }
             if count <= 0 { break }
-            if canInject, let displaySession = channel.displaySession {
-                let bounds = displaySession.bounds()
+            if canInject {
+                let bounds = channel.displaySession?.bounds() ?? CGDisplayBounds(CGMainDisplayID())
                 if !channel.loggedFirstInputBatch {
                     channel.loggedFirstInputBatch = true
                     NSLog("DeskMate: [link %llu] injecting touch batch count=%d mode=%@ bounds=(%.0f,%.0f %.0fx%.0f)",
@@ -652,6 +688,7 @@ extension AppController {
                 for index in 0..<Int(count) {
                     _ = channel.inputEngine.process(DMInputEventValue(buffer[index]), displayBounds: bounds)
                 }
+                syncMomentumTimer()
             } else {
                 let now = ProcessInfo.processInfo.systemUptime
                 if (now - channel.lastBlockedInputLogTime) >= 2.0 {
