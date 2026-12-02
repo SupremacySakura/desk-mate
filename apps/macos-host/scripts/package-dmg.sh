@@ -74,6 +74,63 @@ if otool -L "$BIN" | grep -E '/opt/homebrew|/usr/local' >/dev/null; then
   exit 1
 fi
 
+PLIST="$APP_PATH/Contents/Info.plist"
+MIN_MACOS_VERSION="${MIN_MACOS_VERSION:-}"
+if [[ -z "$MIN_MACOS_VERSION" && -f "$PLIST" ]]; then
+  MIN_MACOS_VERSION="$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$PLIST" 2>/dev/null || true)"
+fi
+MIN_MACOS_VERSION="${MIN_MACOS_VERSION:-15.0}"
+
+verify_minos() {
+  local target="$1"
+  local max_ver="$2"
+  python3 - "$target" "$max_ver" <<'PYEOF'
+import re, subprocess, sys
+
+path, max_ver_str = sys.argv[1], sys.argv[2]
+def parse_ver(v):
+    parts = [int(x) for x in v.split(".") if x.isdigit()]
+    while len(parts) < 3:
+        parts.append(0)
+    return tuple(parts[:3])
+
+out = subprocess.check_output(["otool", "-l", path], text=True)
+versions = []
+cur_cmd = None
+for line in out.splitlines():
+    m_cmd = re.match(r"^\s*cmd\s+(\S+)", line)
+    if m_cmd:
+        cur_cmd = m_cmd.group(1)
+        continue
+    if cur_cmd == "LC_BUILD_VERSION":
+        m = re.match(r"^\s*minos\s+([0-9]+(?:\.[0-9]+)*)\s*$", line)
+        if m:
+            versions.append(m.group(1))
+    elif cur_cmd == "LC_VERSION_MIN_MACOSX":
+        m = re.match(r"^\s*version\s+([0-9]+(?:\.[0-9]+)*)\s*$", line)
+        if m:
+            versions.append(m.group(1))
+
+if not versions:
+    print(f"error: could not determine macOS minos for {path}", file=sys.stderr)
+    sys.exit(1)
+
+max_ver = parse_ver(max_ver_str)
+bad = [v for v in versions if parse_ver(v) > max_ver]
+if bad:
+    print(
+        f"error: {path} requires macOS {', '.join(bad)}, exceeding LSMinimumSystemVersion {max_ver_str}. "
+        f"Build libusb with scripts/build-libusb.sh or run `make dmg`.",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+print(f"Verified macOS minos ({', '.join(versions)} <= {max_ver_str}): {path}")
+PYEOF
+}
+
+verify_minos "$BIN" "$MIN_MACOS_VERSION"
+verify_minos "$BUNDLED_DYLIB" "$MIN_MACOS_VERSION"
+
 SIGN_ID="${CODESIGN_IDENTITY:-}"
 if [[ -z "$SIGN_ID" ]]; then
   if security find-identity -v -p codesigning 2>/dev/null | grep -Fq '"DeskMate Local Signer"'; then

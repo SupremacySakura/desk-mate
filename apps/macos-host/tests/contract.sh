@@ -59,6 +59,31 @@ if [[ -n "${EXPECTED_ARCH:-}" ]]; then
   echo "PASS binary architecture ($EXPECTED_ARCH)"
 fi
 
+min_macos="$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$PLIST" 2>/dev/null || echo 15.0)"
+python3 - "$BIN" "$min_macos" <<'PYEOF' || fail "binary minos exceeds LSMinimumSystemVersion ($min_macos)"
+import re, subprocess, sys
+path, maxv = sys.argv[1], sys.argv[2]
+pv = lambda s: tuple(([int(x) for x in s.split(".") if x.isdigit()] + [0, 0, 0])[:3])
+out = subprocess.check_output(["otool", "-l", path], text=True)
+vers, cmd = [], None
+for line in out.splitlines():
+    m = re.match(r"^\s*cmd\s+(\S+)", line)
+    if m:
+        cmd = m.group(1)
+        continue
+    if cmd == "LC_BUILD_VERSION":
+        m = re.match(r"^\s*minos\s+([0-9]+(?:\.[0-9]+)*)\s*$", line)
+        if m:
+            vers.append(m.group(1))
+    elif cmd == "LC_VERSION_MIN_MACOSX":
+        m = re.match(r"^\s*version\s+([0-9]+(?:\.[0-9]+)*)\s*$", line)
+        if m:
+            vers.append(m.group(1))
+if not vers or any(pv(v) > pv(maxv) for v in vers):
+    sys.exit(1)
+PYEOF
+echo "PASS binary minimum macOS version (<= $min_macos)"
+
 binary_strings="$(strings "$BIN")"
 if grep -Eq 'BEGIN (RSA |EC )?PRIVATE KEY|password=' <<<"$binary_strings"; then
   fail "binary contains signing material"

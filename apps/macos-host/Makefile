@@ -26,10 +26,12 @@ SWIFT_SOURCES := $(wildcard $(ROOT)/Sources/*.swift)
 BRIDGE_HEADER := $(ROOT)/Sources/include/DeskMateBridge.h
 GLYPH_SOURCES := $(wildcard $(REPO)/shared/icons/svg/*.svg)
 
+MIN_MACOS_VERSION ?= 15.0
 SDK := $(shell xcrun --sdk macosx --show-sdk-path)
 SWIFTC := xcrun --sdk macosx swiftc
-SWIFT_TARGET := $(ARCH)-apple-macosx15.0
-DEFAULT_LIBUSB_PREFIX = $(shell brew --prefix libusb 2>/dev/null || (test -d /opt/homebrew && echo /opt/homebrew || echo /usr/local))
+SWIFT_TARGET := $(ARCH)-apple-macosx$(MIN_MACOS_VERSION)
+DIST_LIBUSB_PREFIX := $(BUILD_DIR)/libusb-$(ARCH)-macos$(MIN_MACOS_VERSION)
+DEFAULT_LIBUSB_PREFIX = $(shell if test -f "$(DIST_LIBUSB_PREFIX)/lib/libusb-1.0.0.dylib"; then echo "$(DIST_LIBUSB_PREFIX)"; else brew --prefix libusb 2>/dev/null || (test -d /opt/homebrew && echo /opt/homebrew || echo /usr/local); fi)
 LIBUSB_PREFIX ?= $(DEFAULT_LIBUSB_PREFIX)
 
 FRAMEWORKS := \
@@ -48,16 +50,17 @@ FRAMEWORKS := \
 CORE_INCLUDES := -I$(REPO)/core/include -I$(ROOT)/include -I$(ROOT)/Sources/include \
 	-I$(LIBUSB_PREFIX)/include
 CORE_FLAGS := -std=c++20 -Wall -Wextra -Wpedantic -Wno-deprecated-enum-enum-conversion \
-	-O2 -arch $(ARCH) -mmacosx-version-min=15.0 -isysroot $(SDK) $(CORE_INCLUDES)
+	-O2 -arch $(ARCH) -mmacosx-version-min=$(MIN_MACOS_VERSION) -isysroot $(SDK) $(CORE_INCLUDES)
 
-.PHONY: all build app dmg zip test clean list-displays help
+.PHONY: all build app libusb dmg zip test clean list-displays help
 
 all: app
 
 help:
 	@printf '%s\n' \
 		'make app           Build build/桌伴副屏.app' \
-		'make dmg           Bundle libusb and package DeskMate.dmg' \
+		'make libusb        Build macOS $(MIN_MACOS_VERSION)-targeted libusb into build/' \
+		'make dmg           Bundle macOS $(MIN_MACOS_VERSION)-compatible libusb and package DeskMate.dmg' \
 		'make test          Build and run host contract checks' \
 		'make list-displays Print the online display inventory' \
 		'make device-foreground HDC=... Push and start the AOA foreground helper' \
@@ -89,7 +92,7 @@ $(OBJC_OBJECT): $(ROOT)/Sources/DMVirtualDisplay.m $(BRIDGE_HEADER) | $(OBJ_DIR)
 		xcrun --sdk macosx clang \
 		-arch "$(ARCH)" \
 		-isysroot "$(SDK)" \
-		-mmacosx-version-min=15.0 \
+		-mmacosx-version-min=$(MIN_MACOS_VERSION) \
 		-fobjc-arc \
 		-fmodules \
 		-I "$(ROOT)/Sources/include" \
@@ -102,7 +105,7 @@ $(HID_OBJC_OBJECT): $(ROOT)/Sources/DMVirtualHID.m $(BRIDGE_HEADER) | $(OBJ_DIR)
 		xcrun --sdk macosx clang \
 		-arch "$(ARCH)" \
 		-isysroot "$(SDK)" \
-		-mmacosx-version-min=15.0 \
+		-mmacosx-version-min=$(MIN_MACOS_VERSION) \
 		-fobjc-arc \
 		-fmodules \
 		-I "$(ROOT)/Sources/include" \
@@ -140,8 +143,19 @@ build: $(CORE_OBJECTS) $(BRIDGE_OBJECTS) $(OBJC_OBJECT) $(HID_OBJC_OBJECT) $(ROO
 
 app: build
 
-dmg: app
-	@bash "$(ROOT)/scripts/package-dmg.sh" "$(APP)" "$(DMG)" "$(LIBUSB_PREFIX)" "桌伴副屏" "$(APP_ZIP)"
+libusb:
+	@bash "$(ROOT)/scripts/build-libusb.sh" "$(DIST_LIBUSB_PREFIX)" "$(ARCH)" "$(MIN_MACOS_VERSION)"
+
+dmg:
+	@set -euo pipefail; \
+	PKG_LIBUSB_PREFIX="$(LIBUSB_PREFIX)"; \
+	if ! bash "$(ROOT)/scripts/build-libusb.sh" --check "$$PKG_LIBUSB_PREFIX" "$(ARCH)" "$(MIN_MACOS_VERSION)"; then \
+		printf 'libusb at %s is missing or targets macOS > %s; building macOS %s-compatible libusb...\n' "$$PKG_LIBUSB_PREFIX" "$(MIN_MACOS_VERSION)" "$(MIN_MACOS_VERSION)"; \
+		bash "$(ROOT)/scripts/build-libusb.sh" "$(DIST_LIBUSB_PREFIX)" "$(ARCH)" "$(MIN_MACOS_VERSION)"; \
+		PKG_LIBUSB_PREFIX="$(DIST_LIBUSB_PREFIX)"; \
+	fi; \
+	$(MAKE) -C "$(ROOT)" app ARCH="$(ARCH)" VERSION="$(VERSION)" MIN_MACOS_VERSION="$(MIN_MACOS_VERSION)" LIBUSB_PREFIX="$$PKG_LIBUSB_PREFIX"; \
+	MIN_MACOS_VERSION="$(MIN_MACOS_VERSION)" bash "$(ROOT)/scripts/package-dmg.sh" "$(APP)" "$(DMG)" "$$PKG_LIBUSB_PREFIX" "桌伴副屏" "$(APP_ZIP)"
 	@mkdir -p "$(REPO)/dist/macos"
 	@cp -f "$(DMG)" "$(REPO)/dist/macos/"
 	@cp -f "$(APP_ZIP)" "$(REPO)/dist/macos/"

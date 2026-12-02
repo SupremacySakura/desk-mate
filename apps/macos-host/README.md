@@ -8,12 +8,18 @@
 ```sh
 cd apps/macos-host
 make app      # 生成 build/桌伴副屏.app
-make test     # 打包/参数/链接/脱敏契约检查、usb-byte-io-test 与 trackpad-keyboard-test
+make libusb   # 可选：按 MIN_MACOS_VERSION ?= 15.0 编译独立 libusb 并缓存到 build/
+make dmg      # 自动校验/补编 <= 15.0 兼容 libusb，生成并签名 .dmg/.zip 到 dist/macos/
+make test     # 打包/参数/minos/链接/脱敏契约检查、usb-byte-io-test 与 trackpad-keyboard-test
 ```
 
-依赖：Xcode 命令行工具、`libusb`（`brew install libusb`，默认自动通过
-`brew --prefix libusb` 探测，兼容 Apple Silicon `/opt/homebrew` 与 Intel
-`/usr/local`，也可用 `LIBUSB_PREFIX` / `ARCH` 覆盖）。
+依赖：Xcode 命令行工具、`libusb`（`brew install libusb`，优先复用已缓存的
+`build/libusb-$(ARCH)-macos$(MIN_MACOS_VERSION)`，否则通过 `brew --prefix libusb`
+探测 `/opt/homebrew` 或 `/usr/local`，也可用 `LIBUSB_PREFIX` / `ARCH` / `MIN_MACOS_VERSION` 覆盖）。
+当系统 Homebrew `libusb` 的 `minos` 高于 `15.0` 时，`make dmg` 会自动通过
+`scripts/build-libusb.sh` 从官方源码编译 `15.0` 兼容版本（禁用高版本 SDK 的 `_pipe2`），
+`scripts/package-dmg.sh` 与 `tests/contract.sh` 会校验主程序与内嵌 `libusb-1.0.0.dylib`
+均满足 `minos <= LSMinimumSystemVersion`（`15.0`）。
 
 UI 图标从仓库级 [`shared/icons/svg/`](../../shared/icons/svg/) 复制进
 `桌伴副屏.app/Contents/Resources/icons/`，由 `StudioGlyph` 作为 template image

@@ -29,6 +29,12 @@
   - **首页切换过渡与系统减弱动态效果（Reduced Motion）适配**：新增 `Motion.ets` 统一动效工具并通过 `EntryAbility` 订阅 `@kit.AccessibilityKit` 的系统减弱动态效果状态（`isAnimationReduceEnabledSync` / `onAnimationReduceStateChange`），开启时自动将弹簧与位移转场降级为柔和淡入淡出；首页在线主机卡片与待连接横幅状态切换补充平滑过渡，统一无描边状态胶囊与同心圆角（`10 / 14 / 16`），修复手机模式标题压缩与空态换行。
   - **设置页等宽网格卡片与列表细节一致性**：将分辨率与帧率展开区升级为自适应等宽网格（手机 2/3 列、平板 4 列），消除参差留白；展开项、重连横幅与手机手风琴均采用非对称转场，分段滑块增加微弱抬升阴影，整行卡片按钮补齐按压底色反馈与无障碍标签，`SettingsCategoryIcon` 与删除弹窗改用 `dm_*` 语义色 Token。
 
+### 🐛 问题修复
+- **修复 macOS 打包产物继承高版本 Homebrew `libusb` 导致低版本 macOS 无法启动的问题（`apps/macos-host`）**：
+  - 新增 `scripts/build-libusb.sh`（支持 `--check` 校验架构、`minos` 与符号兼容性），按 `MACOSX_DEPLOYMENT_TARGET=15.0` 从官方源码编译 `libusb 1.0.30`，并通过 `ac_cv_func_pipe2=no`、`-Werror=unguarded-availability-new` 与 `nm -u` 检查杜绝高版本 SDK 引入 `_pipe2` 导致 macOS 15 运行时崩溃；
+  - `Makefile` 统一 `MIN_MACOS_VERSION ?= 15.0` 并新增 `make libusb` 目标；执行 `make dmg` 时自动检测 `libusb` 的 `minos`，高于 `15.0`（如新系统本机 Homebrew bottle）则自动编译缓存至 `build/libusb-$(ARCH)-macos15.0` 并重链打包，已满足 `<= 15.0`（如 CI `macos-15` runner）则直接复用；
+  - `scripts/package-dmg.sh` 与 `tests/contract.sh` 增设 `LC_BUILD_VERSION` / `LC_VERSION_MIN_MACOSX` 门禁校验，确保主程序与内嵌 `libusb-1.0.0.dylib` 均不高于 `Info.plist` 中的 `LSMinimumSystemVersion`（`15.0`）。
+
 ---
 
 ## [v1.13.0] - 2026-12-02
