@@ -9,6 +9,12 @@
 
 ## [Unreleased]
 
+---
+
+## [v1.14.0] - 2026-12-04
+
+相对 `v1.13.0` 的主要差异：
+
 ### ⚡ 体验优化
 - **鸿蒙端键盘与触控界面图标统一到 Quiet Glyph（`shared/icons/`、`apps/harmonyos-client`）**：
   - **移除 Touch Bar 全部彩色 emoji 图标**：`TouchBarPanel.ets` 的亮度（`☀`）、音量（`🔊`/`🔈`）、静音（`🔇`）、截屏（`✂`）、媒体播停与切歌（`⏮`/`⏸`/`▶`/`⏭`）以及无封面时的专辑占位（`♪`），与 `TouchBarFluidSlider.ets` 滑条标签图标，全部改为 `StudioGlyph` 单色描边图标，与仓库 Quiet Glyph 视觉语言（24px 画布、1.5px 圆头描边、单色着色）保持一致，并补齐各按钮的无障碍标签。
@@ -83,6 +89,8 @@
   - 新增 `scripts/build-libusb.sh`（支持 `--check` 校验架构、`minos` 与符号兼容性），按 `MACOSX_DEPLOYMENT_TARGET=15.0` 从官方源码编译 `libusb 1.0.30`，并通过 `ac_cv_func_pipe2=no`、`-Werror=unguarded-availability-new` 与 `nm -u` 检查杜绝高版本 SDK 引入 `_pipe2` 导致 macOS 15 运行时崩溃；
   - `Makefile` 统一 `MIN_MACOS_VERSION ?= 15.0` 并新增 `make libusb` 目标；执行 `make dmg` 时自动检测 `libusb` 的 `minos`，高于 `15.0`（如新系统本机 Homebrew bottle）则自动编译缓存至 `build/libusb-$(ARCH)-macos15.0` 并重链打包，已满足 `<= 15.0`（如 CI `macos-15` runner）则直接复用；
   - `scripts/package-dmg.sh` 与 `tests/contract.sh` 增设 `LC_BUILD_VERSION` / `LC_VERSION_MIN_MACOSX` 门禁校验，确保主程序与内嵌 `libusb-1.0.0.dylib` 均不高于 `Info.plist` 中的 `LSMinimumSystemVersion`（`15.0`）。
+
+安装与驱动说明请见 [README.md](./README.md)。
 
 ---
 

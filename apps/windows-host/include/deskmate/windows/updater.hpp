@@ -10,7 +10,7 @@
 
 namespace deskmate::windows {
 
-inline constexpr const char* kWindowsHostVersion = "1.13.0";
+inline constexpr const char* kWindowsHostVersion = "1.14.0";
 
 struct LegacyUpdateArtifact {
   std::string path;
