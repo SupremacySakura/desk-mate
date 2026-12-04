@@ -59,14 +59,14 @@ bash scripts/build-windows-remote.sh --verify
 
 ## Release Notes 编写规范（发布说明规范）
 
-- **以简体中文为主**：Release 标题、分类与条目统一采用简洁清晰的中文。
-- **仅写与上个版本的变更差异**：每个版本只记录相对上一版本的**新增功能**、**性能与体验优化**、**问题修复**与**破坏性变更/迁移说明**，写清改动内容与解决的问题。
+- **以简体中文为主**：Release 标题、分类与条目统一采用简洁清晰的中文，同一版本内每个分类标题只保留唯一一份。
+- **以上一个已发布版本（Tag）为基线，仅写最终净差异**：每个版本只记录相对上一个已发布版本（`git describe --tags --abbrev=0`）的**新增功能**、**性能与体验优化**、**问题修复**与**破坏性变更/迁移说明**。严禁以「上一次提交 / 上一次任务」为基线记录开发过程中的中间迭代——凡是在本版本开发周期内新引入、又在发布前修改、重构、撤回或修复的内容，直接体现为最终形态，**不得**写入「问题修复」或并存前后矛盾的条目。
 - **禁止重复安装说明**：严禁在每次 Release 描述中重复粘贴软件安装、WinUSB / Zadig 驱动、Parsec VDD 虚拟屏、macOS 签名/权限或通用排障教程；所有安装注意事项统一维护在 [README.md](./README.md) / [README.en.md](./README.en.md)，Release 正文末尾仅保留一行指引链接即可。
-- **维护流程**：发布新版本前先更新 [CHANGELOG.md](./CHANGELOG.md)，GitHub Release 正文直接复用对应版本的 `CHANGELOG.md` 段落。
+- **维护流程（发版前一次性汇总）**：日常开发改动**不要**更新 [CHANGELOG.md](./CHANGELOG.md)；仅在准备发布新版本前，对照 `<last-tag>..HEAD` 的最终净差异一次性编写对应版本的 [CHANGELOG.md](./CHANGELOG.md) 段落，GitHub Release 正文直接复用该段落。
 
 ## Conventions
 
-- **代码改动后及时更新文档**：每次完成功能新增、行为/设置项变更、平台边界调整或重要缺陷修复后，须在同一任务中及时同步更新相关文档——包括 [CHANGELOG.md](./CHANGELOG.md)（写入 `[Unreleased]` 或对应版本）、受影响的 [README.md](./README.md) / [README.en.md](./README.en.md) 与 `apps/<platform>/README.md`，若涉及协议或架构变更则一并更新 [docs/protocol.md](./docs/protocol.md) / [docs/architecture.md](./docs/architecture.md)，避免代码与文档长期脱节。
+- **代码改动后及时更新文档**：每次完成功能新增、行为/设置项变更、平台边界调整或重要缺陷修复后，须在同一任务中及时同步更新受影响的文档——包括 [README.md](./README.md) / [README.en.md](./README.en.md) 与 `apps/<platform>/README.md`，若涉及协议或架构变更则一并更新 [docs/protocol.md](./docs/protocol.md) / [docs/architecture.md](./docs/architecture.md)，避免代码与文档长期脱节（[CHANGELOG.md](./CHANGELOG.md) 除外，按上方规范仅在发版前统一汇总）。
 - **UI 改动先参考 skills**：任何界面、动效、手势或 UI 组件选型改动，须先阅读 [docs/ui-design.md](./docs/ui-design.md)；至少查阅 [skills/emil-design-eng/SKILL.md](./skills/emil-design-eng/SKILL.md) 的相关章节，并按任务参考对应专项技能。与平台不兼容的库建议不得强行引入。
 - 修改 `core/` 线缆结构或控制 opcode 时，须同步检查 `core/tests/` 与 `testdata/golden/`。
 - 不要提交 `apps/harmonyos-client/build-profile.json5` 中的个人签名配置（`signingConfigs`）或构建产物（`build/`、`.hvigor/`、`dist/`）。
