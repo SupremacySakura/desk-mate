@@ -238,6 +238,12 @@ Configure under **Settings → 触控输入 (Touch Input)** or the tray/menu bar
 
 ---
 
+## Quit the macOS Host
+
+With DeskMate in the foreground, hold **⌘Q** for about one second to quit. A quick press keeps DeskMate running. You can also click the DeskMate icon in the macOS menu bar and select **退出 (Quit)** to exit immediately.
+
+---
+
 ## CLI Options & Automated Tests
 
 ### macOS Host CLI (`apps/macos-host/build/桌伴副屏.app/Contents/MacOS/DeskMate`)
