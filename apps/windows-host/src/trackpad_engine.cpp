@@ -307,11 +307,46 @@ bool TrackpadEngine::process_event(const deskmate::protocol::InputEvent& event,
     return false;
   }
 
+  if ((event.flags & deskmate::protocol::kInputFlagTrackpadButtonEvent) != 0) {
+    const bool down = (event.kind == InputKind::TouchDown);
+    const bool is_right = (event.pointer_id == 1U);
+    if (is_right) {
+      if (physical_right_held_ != down) {
+        physical_right_held_ = down;
+        right_button_held_ = down;
+        if (sink_ != nullptr) {
+          sink_->post_mouse_button(MouseButtonKind::Right, down);
+        }
+      }
+    } else {
+      if (down) {
+        stop_momentum();
+        drag_release_pending_ = false;
+        drag_release_deadline_s_ = 0.0;
+        tap_drag_armed_ = false;
+        hold_drag_eligible_ = false;
+      }
+      if (physical_left_held_ != down) {
+        physical_left_held_ = down;
+        set_left_button(down || tap_dragging_ || hold_dragging_ || three_dragging_);
+      }
+    }
+    return true;
+  }
+
   const double host_now_s = fallback_now_seconds;
   const double now_s = compute_event_time_seconds(event, fallback_now_seconds);
   if (event.kind == InputKind::TouchCancel) {
     stop_momentum();
     release_pinch_ctrl();
+    physical_left_held_ = false;
+    if (physical_right_held_ || right_button_held_) {
+      physical_right_held_ = false;
+      right_button_held_ = false;
+      if (sink_ != nullptr) {
+        sink_->post_mouse_button(MouseButtonKind::Right, false);
+      }
+    }
     if (left_button_held_) {
       set_left_button(false);
     }
@@ -492,13 +527,18 @@ void TrackpadEngine::handle_zero_contacts(double client_now_s,
     three_dragging_ = false;
   }
   if (hold_dragging_) {
-    set_left_button(false);
+    if (!physical_left_held_) {
+      set_left_button(false);
+    }
     hold_dragging_ = false;
     hold_drag_eligible_ = false;
   } else if (tap_dragging_) {
     // Allow 150ms relay drag grace period before releasing left button (host clock).
     drag_release_pending_ = true;
     drag_release_deadline_s_ = host_now_s + kTapDragReleaseGraceS;
+  } else if (physical_left_held_) {
+    // Physical left button is still held: keep left button down across finger
+    // lifts so users can reposition their finger while dragging.
   } else if ((two_finger_active_ && two_finger_tap_eligible_) ||
              pending_two_finger_tap_) {
     if ((client_now_s - gesture_start_time_s_) < kTwoFingerTapMaxDurationS &&
@@ -1004,6 +1044,8 @@ void TrackpadEngine::release_all() {
   stop_momentum();
   release_pinch_ctrl();
 
+  physical_left_held_ = false;
+  physical_right_held_ = false;
   if (left_button_held_) {
     set_left_button(false);
   }

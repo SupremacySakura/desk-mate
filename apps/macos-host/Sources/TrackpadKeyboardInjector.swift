@@ -230,6 +230,8 @@ final class QuartzTrackpadSurfaceState {
     private var tapDragging = false
     private var dragReleasePending = false
     private var dragReleaseDeadline: TimeInterval = 0
+    private var physicalLeftHeld = false
+    private var physicalRightHeld = false
     private var leftButtonHeld = false
     var cursorPoint: CGPoint?
 
@@ -291,6 +293,38 @@ final class QuartzTrackpadSurfaceState {
         }
         if event.keycode >= 250 && event.keycode <= 4000 {
             scrollSpeedMultiplier = Double(event.keycode) / 1000.0
+        }
+
+        if (event.flags & 0x0010) != 0 {
+            let down = (event.kind == .touchDown)
+            let isRight = (event.pointerID == 1)
+            let pt = currentCursor(in: displayBounds, sink: sink)
+            cursorPoint = pt
+            if isRight {
+                if physicalRightHeld != down {
+                    physicalRightHeld = down
+                    sink.postMouse(
+                        type: down ? .rightMouseDown : .rightMouseUp,
+                        at: pt,
+                        button: .right,
+                        deltaX: 0,
+                        deltaY: 0,
+                        clickState: 1
+                    )
+                }
+            } else {
+                if down {
+                    stopMomentum(at: pt, sink: sink)
+                    dragReleasePending = false
+                    dragReleaseDeadline = 0
+                    tapDragArmed = false
+                }
+                if physicalLeftHeld != down {
+                    physicalLeftHeld = down
+                    setLeftButton(down || tapDragging, at: pt, sink: sink)
+                }
+            }
+            return true
         }
 
         if event.kind == .touchCancel {
@@ -395,6 +429,11 @@ final class QuartzTrackpadSurfaceState {
         if twoDidScroll {
             sink.postScroll(at: pt, deltaX: 0, deltaY: 0, phase: .ended, momentumPhase: .none)
         }
+        physicalLeftHeld = false
+        if physicalRightHeld {
+            physicalRightHeld = false
+            sink.postMouse(type: .rightMouseUp, at: pt, button: .right, deltaX: 0, deltaY: 0, clickState: 1)
+        }
         if leftButtonHeld {
             setLeftButton(false, at: pt, sink: sink)
         }
@@ -433,6 +472,8 @@ final class QuartzTrackpadSurfaceState {
             if tapDragging {
                 dragReleasePending = true
                 dragReleaseDeadline = hostNow + 0.150
+            } else if physicalLeftHeld {
+                // Keep physical press held while user repositions moving finger.
             } else if (twoFingerActive && twoTapEligible) || pendingTwoTap {
                 if (clientNow - gestureStartTime) < 0.220 && maxLiftedTravelMm < 4.0 {
                     sink.postMouse(type: .rightMouseDown, at: cursor, button: .right, deltaX: 0, deltaY: 0, clickState: 1)
@@ -452,7 +493,7 @@ final class QuartzTrackpadSurfaceState {
             filterY.reset()
             remX = 0
             remY = 0
-            if !tapDragging && !momentumActive {
+            if !tapDragging && !physicalLeftHeld && !momentumActive {
                 cursorPoint = nil
             }
             twoFingerActive = false
@@ -519,8 +560,9 @@ final class QuartzTrackpadSurfaceState {
                         y: min(max(cur.y + CGFloat(iy), union.minY), max(union.minY, union.maxY - 1))
                     )
                     cursorPoint = nextPt
-                    let eventType: CGEventType = tapDragging ? .leftMouseDragged : .mouseMoved
-                    sink.postMouse(type: eventType, at: nextPt, button: .left, deltaX: ix, deltaY: iy, clickState: tapDragging ? 1 : 0)
+                    let dragging = tapDragging || physicalLeftHeld
+                    let eventType: CGEventType = dragging ? .leftMouseDragged : .mouseMoved
+                    sink.postMouse(type: eventType, at: nextPt, button: .left, deltaX: ix, deltaY: iy, clickState: dragging ? 1 : 0)
                 }
             } else {
                 filterX.reset()

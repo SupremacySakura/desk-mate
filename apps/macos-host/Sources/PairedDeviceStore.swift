@@ -93,6 +93,62 @@ final class PairedDeviceStore {
         load()
     }
 
+    private static func isTransientDeviceID(_ id: String) -> Bool {
+        let lower = id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if lower.hasPrefix("usb:port:") || lower.hasPrefix("usb:18d1:") {
+            return true
+        }
+        let parts = lower.split(separator: ":")
+        if parts.count == 3 && parts[0] == "usb" &&
+            (parts[1].count == 2 || parts[1].count == 4) &&
+            (parts[2].count == 2 || parts[2].count == 4) {
+            let isHex: (Substring) -> Bool = { s in
+                !s.isEmpty && s.allSatisfy { $0.isHexDigit }
+            }
+            return isHex(parts[1]) && isHex(parts[2])
+        }
+        return false
+    }
+
+    private static func canonicalDeviceID(id: String, serial: String) -> String {
+        let cleanID = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanSerial = serial.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanSerial.isEmpty && Self.isTransientDeviceID(cleanID) {
+            return "usb:\(cleanSerial)"
+        }
+        return cleanID
+    }
+
+    private static func matchesSamePhysicalDevice(
+        existing: PairedDevice,
+        candidateID: String,
+        candidateSerial: String,
+        candidateName: String,
+        candidateManufacturer: String
+    ) -> Bool {
+        if existing.id == candidateID {
+            return true
+        }
+        let exSerial = existing.serial.trimmingCharacters(in: .whitespacesAndNewlines)
+        let candSerial = candidateSerial.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !exSerial.isEmpty && !candSerial.isEmpty && exSerial.caseInsensitiveCompare(candSerial) == .orderedSame {
+            return true
+        }
+        let eitherTransient = Self.isTransientDeviceID(existing.id) || Self.isTransientDeviceID(candidateID)
+        if eitherTransient &&
+            !Self.isGenericName(existing.defaultName) &&
+            !Self.isGenericName(candidateName) &&
+            existing.defaultName.trimmingCharacters(in: .whitespacesAndNewlines)
+                .caseInsensitiveCompare(candidateName.trimmingCharacters(in: .whitespacesAndNewlines)) == .orderedSame {
+            let exMfg = existing.manufacturer.trimmingCharacters(in: .whitespacesAndNewlines)
+            let candMfg = candidateManufacturer.trimmingCharacters(in: .whitespacesAndNewlines)
+            if exMfg.isEmpty || candMfg.isEmpty || exMfg.caseInsensitiveCompare(candMfg) == .orderedSame {
+                return true
+            }
+        }
+        return false
+    }
+
     @discardableResult
     func recordSeenDevice(
         id: String,
@@ -103,29 +159,82 @@ final class PairedDeviceStore {
         platform: ClientPlatformKind? = nil,
         markConnected: Bool = true
     ) -> Bool {
-        let cleanID = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanSerial = serial.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanID = Self.canonicalDeviceID(id: id, serial: cleanSerial)
         guard !cleanID.isEmpty else { return false }
 
-        let fallbackName = manufacturer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let cleanMfg = manufacturer.trimmingCharacters(in: .whitespacesAndNewlines)
+        let fallbackName = cleanMfg.isEmpty
             ? "DeskMate 设备"
-            : "\(manufacturer.trimmingCharacters(in: .whitespacesAndNewlines)) 设备"
+            : "\(cleanMfg) 设备"
         let resolvedName = name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? fallbackName : name
         let knownPlatform = (platform != nil && platform != .unknown) ? platform : nil
         let now = Date()
         var changed = false
 
-        if let index = devices.firstIndex(where: { $0.id == cleanID }) {
-            var updated = devices[index]
+        let matchingIndices = devices.indices.filter { idx in
+            Self.matchesSamePhysicalDevice(
+                existing: devices[idx],
+                candidateID: cleanID,
+                candidateSerial: cleanSerial,
+                candidateName: resolvedName,
+                candidateManufacturer: cleanMfg
+            )
+        }
+
+        if let primaryIndex = matchingIndices.first {
+            var updated = devices[primaryIndex]
+            let targetID = (!Self.isTransientDeviceID(cleanID) || Self.isTransientDeviceID(updated.id))
+                ? cleanID
+                : updated.id
+            if updated.id != targetID {
+                updated = PairedDevice(
+                    id: targetID,
+                    defaultName: updated.defaultName,
+                    customName: updated.customName,
+                    serial: updated.serial,
+                    manufacturer: updated.manufacturer,
+                    allowed: updated.allowed,
+                    lastConnectedAt: updated.lastConnectedAt,
+                    firstPairedAt: updated.firstPairedAt,
+                    lastResolution: updated.lastResolution,
+                    preferredPosition: updated.preferredPosition,
+                    platform: updated.platform
+                )
+                changed = true
+            }
+            if matchingIndices.count > 1 {
+                for extraIdx in matchingIndices.dropFirst().reversed() {
+                    let dup = devices[extraIdx]
+                    if (updated.customName ?? "").isEmpty, let dupCustom = dup.customName, !dupCustom.isEmpty {
+                        updated.customName = dupCustom
+                    }
+                    if updated.preferredPosition == nil, let dupPos = dup.preferredPosition {
+                        updated.preferredPosition = dupPos
+                    }
+                    if updated.serial.isEmpty && !dup.serial.isEmpty {
+                        updated.serial = dup.serial
+                    }
+                    if updated.firstPairedAt > dup.firstPairedAt {
+                        updated.firstPairedAt = dup.firstPairedAt
+                    }
+                    if updated.lastConnectedAt < dup.lastConnectedAt {
+                        updated.lastConnectedAt = dup.lastConnectedAt
+                    }
+                    devices.remove(at: extraIdx)
+                    changed = true
+                }
+            }
             if !Self.isGenericName(resolvedName) && (Self.isGenericName(updated.defaultName) || updated.defaultName != resolvedName) {
                 updated.defaultName = resolvedName
                 changed = true
             }
-            if !serial.isEmpty && updated.serial != serial {
-                updated.serial = serial
+            if !cleanSerial.isEmpty && updated.serial != cleanSerial {
+                updated.serial = cleanSerial
                 changed = true
             }
-            if !manufacturer.isEmpty && updated.manufacturer != manufacturer {
-                updated.manufacturer = manufacturer
+            if !cleanMfg.isEmpty && updated.manufacturer != cleanMfg {
+                updated.manufacturer = cleanMfg
                 changed = true
             }
             if let resolution, !resolution.isEmpty, resolution != "NONE", updated.lastResolution != resolution {
@@ -141,7 +250,7 @@ final class PairedDeviceStore {
                 changed = true
             }
             if changed {
-                devices[index] = updated
+                devices[primaryIndex] = updated
                 sortDevices()
                 save()
             }
@@ -152,8 +261,8 @@ final class PairedDeviceStore {
             id: cleanID,
             defaultName: resolvedName,
             customName: nil,
-            serial: serial,
-            manufacturer: manufacturer,
+            serial: cleanSerial,
+            manufacturer: cleanMfg,
             allowed: true,
             lastConnectedAt: now,
             firstPairedAt: now,
@@ -255,6 +364,79 @@ final class PairedDeviceStore {
         devices.sort { $0.lastConnectedAt > $1.lastConnectedAt }
     }
 
+    private func deduplicateLoadedDevices() -> Bool {
+        var merged: [PairedDevice] = []
+        var changed = false
+        for item in devices {
+            let cleanSerial = item.serial.trimmingCharacters(in: .whitespacesAndNewlines)
+            let canonicalID = Self.canonicalDeviceID(id: item.id, serial: cleanSerial)
+            var normalized = item
+            if normalized.id != canonicalID {
+                normalized = PairedDevice(
+                    id: canonicalID,
+                    defaultName: item.defaultName,
+                    customName: item.customName,
+                    serial: cleanSerial,
+                    manufacturer: item.manufacturer,
+                    allowed: item.allowed,
+                    lastConnectedAt: item.lastConnectedAt,
+                    firstPairedAt: item.firstPairedAt,
+                    lastResolution: item.lastResolution,
+                    preferredPosition: item.preferredPosition,
+                    platform: item.platform
+                )
+                changed = true
+            }
+            if let existingIdx = merged.firstIndex(where: { existing in
+                Self.matchesSamePhysicalDevice(
+                    existing: existing,
+                    candidateID: normalized.id,
+                    candidateSerial: normalized.serial,
+                    candidateName: normalized.defaultName,
+                    candidateManufacturer: normalized.manufacturer
+                )
+            }) {
+                var primary = merged[existingIdx]
+                let preferNormalized = normalized.lastConnectedAt > primary.lastConnectedAt
+                let winner = preferNormalized ? normalized : primary
+                let loser = preferNormalized ? primary : normalized
+                let targetID = (!Self.isTransientDeviceID(winner.id) || Self.isTransientDeviceID(loser.id))
+                    ? winner.id
+                    : loser.id
+                let targetName = (!Self.isGenericName(winner.defaultName) || Self.isGenericName(loser.defaultName))
+                    ? winner.defaultName
+                    : loser.defaultName
+                let targetCustom = !(winner.customName ?? "").isEmpty ? winner.customName : loser.customName
+                let targetSerial = !winner.serial.isEmpty ? winner.serial : loser.serial
+                let targetMfg = !winner.manufacturer.isEmpty ? winner.manufacturer : loser.manufacturer
+                let targetRes = !(winner.lastResolution ?? "").isEmpty ? winner.lastResolution : loser.lastResolution
+                let targetPos = winner.preferredPosition ?? loser.preferredPosition
+                let targetPlat = (winner.platform != nil && winner.platform != .unknown) ? winner.platform : loser.platform
+                primary = PairedDevice(
+                    id: targetID,
+                    defaultName: targetName,
+                    customName: targetCustom,
+                    serial: targetSerial,
+                    manufacturer: targetMfg,
+                    allowed: winner.allowed && loser.allowed,
+                    lastConnectedAt: max(winner.lastConnectedAt, loser.lastConnectedAt),
+                    firstPairedAt: min(winner.firstPairedAt, loser.firstPairedAt),
+                    lastResolution: targetRes,
+                    preferredPosition: targetPos,
+                    platform: targetPlat
+                )
+                merged[existingIdx] = primary
+                changed = true
+            } else {
+                merged.append(normalized)
+            }
+        }
+        if changed {
+            devices = merged
+        }
+        return changed
+    }
+
     private func load() {
         guard let data = defaults.data(forKey: storageKey),
               let decoded = try? JSONDecoder().decode([PairedDevice].self, from: data) else {
@@ -262,7 +444,11 @@ final class PairedDeviceStore {
             return
         }
         devices = decoded
+        let changed = deduplicateLoadedDevices()
         sortDevices()
+        if changed {
+            save()
+        }
     }
 
     private func save() {

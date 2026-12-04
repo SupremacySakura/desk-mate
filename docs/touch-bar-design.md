@@ -266,10 +266,10 @@ Client 发给 Host 的语义化控制指令（普通组合键、F1–F12、Esc �
 
 ### 4.1 双端媒体会话采集（MediaWatcher）
 
-1. **Windows Host（C++ / WinRT，`apps/windows-host/src/touchbar_coordinator.cpp`）**
-   - 直接接入系统原生 [GlobalSystemMediaTransportControlsSessionManager（SMTC）](https://github.com/MicrosoftDocs/winrt-api/blob/docs/windows.media/systemmediatransportcontrols.md)，统一覆盖酷狗音乐、汽水音乐、网易云音乐、QQ音乐、酷我音乐、Spotify、Apple Music、foobar2000、PotPlayer、VLC 以及 Chrome/Edge/Firefox 网页播放器。
-   - 通过 SMTC `Thumbnail` 异步流读取专辑封面，经 WIC（`IWICImagingFactory`）缩放至 64×64、提取高饱和度主题色 `accent_rgb` 并自适应质量压缩为 ≤ 3.8 KB JPEG（`0x14 TouchBarMediaArt`）。
-   - 使用 WinHTTP 拉取多源同步歌词（`%LOCALAPPDATA%\DeskMate\lyrics\` 本地缓存 → LRCLIB → 网易云音乐原词 + 双语翻译 `tlyric`），并集成纯 C++ 512 点 Radix-2 FFT 16 频段对数频谱（联动 WASAPI Loopback 且不静音主机扬声器）。
+1. **Windows Host（纯 C++ 裸 WinRT COM ABI，`apps/windows-host/src/winrt_smtc_abi.hpp`、`touchbar_coordinator.cpp`）**
+   - 通过运行时动态加载 `combase.dll`（`RoGetActivationFactory` / `HSTRING`）与标准 WinRT COM vtable 接口直接接入系统原生 [GlobalSystemMediaTransportControlsSessionManager（SMTC）](https://github.com/MicrosoftDocs/winrt-api/blob/docs/windows.media/systemmediatransportcontrols.md)，零 C++/WinRT 头文件依赖、兼容 `llvm-mingw` 静态便携构建，统一覆盖酷狗音乐、汽水音乐、网易云音乐、QQ音乐、酷我音乐、Spotify、Apple Music、foobar2000、PotPlayer、VLC 以及 Chrome/Edge/Firefox 网页播放器（无 SMTC 会话时保留 `EnumWindows` 窗口标题回退）。
+   - 通过 SMTC `Thumbnail` 异步流 + `shcore.dll` `CreateStreamOverRandomAccessStream` 读取专辑封面（缺失时由网易云在线封面兜底），经 WIC（`IWICImagingFactory`）缩放至 64×64、提取高饱和度主题色 `accent_rgb` 并自适应质量压缩为 ≤ 3.8 KB JPEG（`0x14 TouchBarMediaArt`）。
+   - 使用 WinHTTP 拉取多源同步歌词（`%LOCALAPPDATA%\DeskMate\lyrics\` 本地缓存 → 网易云音乐/QQ音乐/酷狗/LRCLIB 原词 + 双语翻译 `tlyric`），并集成纯 C++ 512 点 Radix-2 FFT 16 频段对数频谱（联动 WASAPI Loopback 且不静音主机扬声器）。
 
 2. **macOS Host（Swift + Objective-C Adapter，`apps/macos-host/Sources/TouchBarCoordinator.swift`、`DMMediaRemoteAdapter.m`、`dm-mediaremote-adapter.pl`）**
    - **事件驱动 `DMMediaRemoteAdapter`（兼容 macOS 15.4+/26/27，无需关闭 SIP）**：彻底移除原有的 `AXUIElement` / Electron DOM 轮询爬虫与 `NSAppleScript` 采集；仅在有客户端订阅媒体能力时，通过系统自带 `/usr/bin/perl` 加载内置 `libDMMediaRemoteAdapter.dylib`，订阅 `MediaRemote.framework` 系统通知并将曲目元数据、原图封面、精确播放进度锚点与客户端标识以 NDJSON 事件流实时推送至主控端（后台/最小化照常有效，零轮询开销），并通过 stdin 管道直发播停、切歌与精准 Seek 指令；所有客户端退订或主进程退出时自动关闭子进程。

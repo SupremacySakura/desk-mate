@@ -14,6 +14,7 @@
   - **移除 Touch Bar 全部彩色 emoji 图标**：`TouchBarPanel.ets` 的亮度（`☀`）、音量（`🔊`/`🔈`）、静音（`🔇`）、截屏（`✂`）、媒体播停与切歌（`⏮`/`⏸`/`▶`/`⏭`）以及无封面时的专辑占位（`♪`），与 `TouchBarFluidSlider.ets` 滑条标签图标，全部改为 `StudioGlyph` 单色描边图标，与仓库 Quiet Glyph 视觉语言（24px 画布、1.5px 圆头描边、单色着色）保持一致，并补齐各按钮的无障碍标签。
   - **键盘方向键键帽图标化（`KeyboardLayout.ets`、`KeyboardTrackpadView.ets`）**：上/下/左/右方向键不再使用 `▲ ▼ ◀ ▶` Unicode 几何符号（其中 `▶`/`◀` 在部分系统会回落为彩色 emoji），改为按 `subRole` 映射的 Quiet Glyph 描边图标；键帽渲染统一走 `keycapContent`，有图标时优先绘制图标，文字仅作为无障碍回退。
   - **Quiet Glyph 新增 12 个图标（28 → 40）**：`brightness`、`screenshot`、`play`、`pause`、`skip-back`、`skip-forward`、`music`、`audio-low`（音量三态的中间档）与 `arrow-up` / `arrow-down` / `arrow-left` / `arrow-right`，同步更新 `manifest.json` 语义边界、预览页与 HarmonyOS / Windows / Android 三端生成数据。
+- **精简鸿蒙端「关于」页面信息行（`apps/harmonyos-client`）**：移除 `AboutView.ets` 信息列表中的「应用名称」「应用包名」「支持设备」「开发者」四项，仅保留「当前版本」「联系邮箱」与「联网与权限」。
 
 ### ✨ 新增功能与界面重构
 - **触控板键盘页面与 Touch Bar 流体视觉及粒子滑条升级（`apps/harmonyos-client`、`docs/touch-bar-design.md`）**：
@@ -23,9 +24,31 @@
     - macOS 副屏 `virtualTrackpad` 模式统一复用 `QuartzTrackpadSurfaceState`（具备 Virtual HID 权限时仍优先走原生妙控板 HID），直接支持 One-Euro 滤波、分段 S 曲线加速、120 Hz 惯性滚动与落指即刹、双击轻拍拖拽、双指右键/捏合缩放与三指系统手势；
     - Windows 副屏 `VirtualTrackpad` 模式统一复用 `TrackpadEngine`，并移除旧版 0.36 秒长按锁拖冲突分支；
     - 鸿蒙端新增 `setDisplayTrackpadTuning` NAPI 接口，在副屏触控帧 `keycode` 高/低 16 位中向后兼容透传指针与滚动速度倍率，使客户端「触控板指针/滚动速度」调校同时作用于键鼠模式与副屏虚拟妙控板模式。
-  - **键盘与触控板细节打磨（`KeyboardTrackpadView.ets`）**：在不触发 `StaticKeyboardGrid` / `TrackpadPanel` 额外重绘的前提下，为标准键帽增加微弱物理投影，增强按下/锁态发光高亮，为触控板新增激活态柔光描边与多指计数胶囊，并柔化顶栏浮动阴影与连接光晕；单键盘模式保持歌词条与 Touch Bar 位于屏幕顶部，键盘维持与键鼠分屏模式一致的高度并贴底排布，切换至单键盘模式时默认展开双行歌词条。
+  - **键盘与触控板细节打磨（`KeyboardTrackpadView.ets`）**：在不触发 `StaticKeyboardGrid` / `TrackpadPanel` 额外重绘的前提下，为标准键帽增加微弱物理投影，增强按下/锁态发光高亮，为触控板新增激活态柔光描边与多指计数胶囊，并柔化顶栏浮动阴影与连接光晕；单键盘模式保持歌词条与 Touch Bar 位于屏幕顶部，键盘启用完整 6 行布局（新增顶部 `Esc` 与 `F1–F12` 功能键行）并按 6 行比例等比补偿高度以维持与键鼠分屏模式一致的单行键帽高度（平板默认展开双行歌词条，收起/展开歌词条时键盘贴底高度保持稳定）。
 
 ### 🐛 问题修复
+- **修复 Windows 端 `llvm-mingw` 构建下 SMTC 被跳过导致 Touch Bar 无法读取歌词与封面的问题（`apps/windows-host`、`docs/touch-bar-design.md`）**：
+  - 新增纯 C++ 裸 WinRT COM ABI 封装 `winrt_smtc_abi.hpp`，运行时动态加载 `combase.dll`（`RoInitialize` / `RoGetActivationFactory` / `HSTRING`）与 `shcore.dll`（`CreateStreamOverRandomAccessStream`），移除 `DESKMATE_HAVE_CPPWINRT` 条件编译限制，在不改动 `build-portable.ps1` 静态链接策略的前提下让 `llvm-mingw` 便携版原生支持 Windows SMTC。
+  - 重构 `touchbar_coordinator.cpp` 媒体采集线程：统一通过 SMTC 读取曲目元数据、真实播停状态、播放速率、`LastUpdatedTime` 精确时间轴、专辑缩略图（经 WIC 压缩为 64×64 JPEG + 主色提取）以及播停/切歌/Seek 控制，采样间隔收敛至 150ms；同时针对稀疏时间轴播放器保留本地时钟外推与歌词时长补齐，为缺失 SMTC 缩略图的曲目补充网易云在线封面兜底，并保留 `EnumWindows` 窗口标题探测作为无 SMTC 会话时的最后回退。
+- **修复 Windows 端播放音乐时 Touch Bar 音乐律动不跳动的问题（`apps/windows-host`）**：
+  - `audio_capture.cpp` 解除仅在「本机静音」时才启用 Windows 10/11 进程环回（`VAD\Process_Loopback`）的限制，使 Touch Bar 频谱采集在不静音本机扬声器的情况下同样可跨输出设备、免受系统主音量/静音衰减地采集真实系统音频；进程环回不可用时优先回退 `eMultimedia` 端点再回退 `eConsole`。
+  - `touchbar_coordinator.cpp` 的 `AudioSpectrumAnalyzer` 放宽低音量静音门限（`0.0008 → 0.0003`），并对齐 macOS 端补充播放态多频段律动兜底（仅在 SMTC 确认处于播放态且真实 WASAPI 音频流持续静音/不可用超过 450ms 时平滑接管，恢复真实 PCM 后立即切回实时 512 点 FFT）。
+- **修复 Windows 端 Touch Bar 亮度调节无效果的问题（`apps/windows-host`）**：
+  - 在 `touchbar_coordinator.cpp` 补齐 `SetBrightnessAbsolute` 动作执行与 `SystemState` 亮度上报（`kTbSysFlagBrightnessValid`），通过独立后台线程异步合并拖拽事件（避免阻塞 120Hz USB 链路），优先使用 WMI `root\WMI`（`WmiMonitorBrightness` / `WmiMonitorBrightnessMethods`，内置本地 GUID 无需额外链接 `wbemuuid`）调节笔记本内置屏，并动态加载 `dxva2.dll` 通过 DDC/CI 调节外接台式机显示器亮度。
+- **修复鸿蒙端 Touch Bar IDE / 网页 / 效率组合快捷键无效并精简效率快捷项（`apps/harmonyos-client`）**：
+  - `TouchBarPanel.ets` 的 `sendHidTap` 此前仅在主键帧的 `flags` 中附带修饰键快照位、未实际发送修饰键（`0xE0`–`0xE3`）的按下与抬起事件，且零延迟同帧发包会被 macOS WindowServer / Windows `GetAsyncKeyState` 吞掉组合态；现已改为 **修饰键按下（0ms）→ 主键按下（22ms）→ 主键抬起（58ms）→ 修饰键逆序抬起（82ms）** 分段时序（含连点与离页自动释放保护），同时在 `KeyboardTrackpadView.ets` 为 `hostOs`/`handshakeHostOs` 补充 `@Watch` 自动同步，并强化快捷按钮点击时的强调色高亮、缩放与 14ms 震动反馈。
+  - 将 Touch Bar「效率」分组中的「重做」替换为「全选」（`⌘A` / `Ctrl+A`）并移除「搜索」按钮；将「IDE」分组中的「继续」「单步」替换为「页内搜索」（`⌘F` / `Ctrl+F`）、「全局搜索」（`⇧⌘F` / `Ctrl+Shift+F`）与「运行」（`F5`）。
+- **触控板新增模拟物理按压区（`core/`、`apps/macos-host`、`apps/windows-host`、`apps/harmonyos-client`）**：
+  - 核心协议新增 `kInputFlagTrackpadButtonEvent (0x0010)`，支持与触点追踪完全解耦的物理左键/右键按下与抬起事件；
+  - 鸿蒙端 `TrackpadPanel` 底部新增「左键按压 / 拖拽」与「右键」实体按压区（支持单指按住左键的同时用另一指在上方触控区精细滑动，或松指换位继续拖拽，适配 VS Code 内部窗格分割线调整、框选文本与窗口缩放）；
+  - macOS `QuartzTrackpadSurfaceState` 与 Windows `TrackpadEngine` 同步支持物理左键保持期间持续输出拖拽事件（`leftMouseDragged` / 左键保持态相对移动），并在离页或取消时自动释放防卡键。
+- **键盘与触控板模式断连自动重连、Touch Bar Windows 端隐藏中英文切换及设备历史唯一 ID 去重（`apps/harmonyos-client`、`apps/macos-host`、`apps/windows-host`）**：
+  - **键盘与触控板模式断连自动重试**：`Index.ets` 与 `KeyboardTrackpadView.ets` 在非手动退出且非电脑端主动断开（`peer_disconnected`）时不再直接踢回首页，先发送全键/触控释放保护，留在当前页面并在顶部显示重连进度横幅，按阶梯退避自动重试最多 5 次（覆盖原生会话软重连与 USB 链路重试），恢复后自动切回 `WorkMode = 2` 并通知 `TouchBarPanel` 重新订阅，超限后提供手动重连与返回首页入口。
+  - **键盘与触控板模式支持音频串流（`core/`）**：`HostSession::send_audio_frame` 解除对 `WorkMode::KeyboardTrackpad` 的暂停限制，并在副屏与键鼠模式热切换时不再丢弃待发音频队列，使键盘触控板模式的音频输出路由与本机静音行为与扩展副屏模式完全一致且切模式无断音。
+  - **鸿蒙端合规后台音频保活（`apps/harmonyos-client`）**：在 `module.json5` 声明 `ohos.permission.KEEP_BACKGROUND_RUNNING` 与 `audioPlayback` 后台模式，新增 `BackgroundAudioKeeper.ets` 串行管理 `AVSession` 媒体会话与 `AUDIO_PLAYBACK` 长时任务；原生层 `DeviceEngine` 实时上报 `audioActive` 并在主机停止音频路由超过 3 秒后自动关闭 `OHAudio` 渲染器，确保仅在开启电脑音频路由期间（含副屏与键鼠模式）维持后台与熄屏播放，断开或关闭路由后立即释放后台任务。
+  - **Windows 模式隐藏 Touch Bar 中英文切换按钮**：`TouchBarPanel.ets` 在 `osLayout === 'windows'` 时隐藏右侧输入法中英文切换按钮，避免 Windows 上触发异常。
+  - **Mac 键盘布局 Caps Lock 改为中英文切换**：`KeyboardLayout.ets` 与 `KeyboardTrackpadView.ets` 将 Mac 布局的 `caps lock` 键帽改为「中/英」，轻按直接触发 macOS 输入法切换（`TB_ACTION_SWITCH_IME`），按住 `fn + 中/英` 仍保留原大写锁定（`0x39`）；Windows 布局 `Caps` 键保持不变。
+  - **修复设备历史记录升级重复条目**：鸿蒙端 `UiModels.ets` 在解析与写入最近主机记录时统一归一化并按主机名与兼容系统合并旧版占位/非规范 ID 与新版 `dm:v1:<os>:<hash16>` ID；macOS `PairedDeviceStore.swift` 与 Windows `host_state.cpp` 同步将临时端口/VID:PID ID（`usb:port:` / `usb:18d1:`）向规范 `usb:<serial>` 归一并在加载与接入时自动合并重复记录。
 - **macOS Touch Bar 媒体采集重构为 `DMMediaRemoteAdapter` 事件流，彻底移除 AX/DOM 爬虫（`apps/macos-host`、`docs/touch-bar-design.md`）**：
   - 新增原生轻量适配器 `DMMediaRemoteAdapter.m`（编译为 `libDMMediaRemoteAdapter.dylib`）与 `dm-mediaremote-adapter.pl`（由系统 `/usr/bin/perl` 按需拉起，无需关闭 SIP），接入 `Makefile` 与 `package-dmg.sh` 的 `minos` 校验及签名流程；
   - 彻底删除 `TouchBarCoordinator.swift` 中约 2,000 行 `AXUIElement` / Electron DOM 轮询、窗口标题解析与 `NSAppleScript` 逻辑，改为监听 `MediaRemote` 系统通知事件流（零轮询开销、播放器最小化或切到后台仍实时同步封面、歌名、播停状态与精确时间戳），并通过 stdin 管道执行播停、切歌与精准 Seek；在线多源 LRC 歌词降级为可选增强项，匹配不到时优雅展示歌曲信息与精准进度条。

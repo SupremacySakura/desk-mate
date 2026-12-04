@@ -541,7 +541,7 @@ void AudioCapture::worker_loop() {
     bool using_process_loopback = false;
 
     const bool want_mute = mute_host_.load(std::memory_order_acquire);
-    if (want_mute && !disable_process_loopback) {
+    if (!disable_process_loopback) {
       audio_client = try_activate_process_loopback(&local_process_format);
       if (audio_client != nullptr) {
         mix_format = &local_process_format;
@@ -551,7 +551,10 @@ void AudioCapture::worker_loop() {
 
     if (audio_client == nullptr) {
       IMMDevice* render_device = nullptr;
-      hr = enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &render_device);
+      hr = enumerator->GetDefaultAudioEndpoint(eRender, eMultimedia, &render_device);
+      if (FAILED(hr) || render_device == nullptr) {
+        hr = enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &render_device);
+      }
       if (FAILED(hr) || render_device == nullptr) {
         enumerator->Release();
         report_error("No default Windows audio playback device found.");

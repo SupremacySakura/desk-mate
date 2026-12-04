@@ -19,9 +19,11 @@ import {
   KeyboardKeyDef,
   KeyboardOsLayout,
   resolveFnComboUsage,
+  TP_FLAG_BUTTON_EVENT,
   TP_FLAG_COUNT_SHIFT,
   TP_FLAG_FRAME_COMMIT,
   TP_FLAG_MULTI_TOUCH,
+  TP_FLAG_PRIMARY_BUTTON,
   TP_FLAG_SURFACE,
   TP_KIND_CANCEL,
   TP_KIND_DOWN,
@@ -46,7 +48,7 @@ import {
   TRACKPAD_SPEED_STEP
 } from '../deskmate/UiModels';
 import { StudioGlyph } from './StudioGlyph';
-import { TouchBarPanel } from './TouchBarPanel';
+import { TB_ACTION_SWITCH_IME, TouchBarPanel } from './TouchBarPanel';
 
 interface ActiveKeyboardTouch {
   touchId: number;
@@ -130,7 +132,7 @@ function triggerSoftKeyHaptic(enabled: boolean): void {
 }
 
 /**
- * Pure static 5-row MacBook Air keyboard grid with zero pressed-key state.
+ * Pure static 5/6-row MacBook Air keyboard grid with zero pressed-key state.
  * Never re-renders during typing or trackpad motion.
  */
 @Component
@@ -501,6 +503,11 @@ struct KeyboardPanel {
       return;
     }
 
+    if (entry.sentUsage === 0) {
+      this.refreshHighlights();
+      return;
+    }
+
     let sameUsageStillHeld: boolean = false;
     this.activeTouches.forEach((other: ActiveKeyboardTouch) => {
       if (other.sentUsage === entry.sentUsage) {
@@ -532,8 +539,9 @@ struct KeyboardPanel {
         const wasLocked: boolean =
           (hit.isModifier && (this.lockedModBits & hit.modBit) !== 0) ||
           (hit.isFn === true && this.fnLocked);
-        let resolvedUsage: number = hit.hidUsage;
-        if (!hit.isFn && !hit.isModifier && this.isFnActive()) {
+        const triggerImeSwitch: boolean = hit.isImeSwitch === true && !this.isFnActive();
+        let resolvedUsage: number = triggerImeSwitch ? 0 : hit.hidUsage;
+        if (!triggerImeSwitch && !hit.isFn && !hit.isModifier && this.isFnActive()) {
           const fnMapped: number | undefined = resolveFnComboUsage(hit.hidUsage);
           if (fnMapped !== undefined) {
             resolvedUsage = fnMapped;
@@ -548,7 +556,9 @@ struct KeyboardPanel {
         });
         this.palmClock.lastKeyDownAtMs = nowMs;
         // Send HID packet IMMEDIATELY before any UI highlight update or vibrator IPC.
-        if ((!hit.isModifier && !hit.isFn) || !wasLocked) {
+        if (triggerImeSwitch) {
+          native.touchBarAction(TB_ACTION_SWITCH_IME, 0, '');
+        } else if ((!hit.isModifier && !hit.isFn) || !wasLocked) {
           this.sendStandardKey(resolvedUsage, true);
         }
         this.refreshHighlights();
@@ -617,16 +627,21 @@ struct KeyboardPanel {
 @Component
 struct TrackpadPanel {
   @Prop isPhone: boolean = false;
+  @Prop keyboardHaptics: boolean = true;
   @Prop trackpadSpeed: number = DEFAULT_TRACKPAD_SPEED;
   @Prop trackpadScrollSpeed: number = DEFAULT_TRACKPAD_SCROLL_SPEED;
   palmClock: KeyboardPalmClock = new KeyboardPalmClock();
 
   @State private activeCount: number = 0;
+  @State private leftBtnPressed: boolean = false;
+  @State private rightBtnPressed: boolean = false;
 
   private widthVp: number = 500;
   private heightVp: number = 280;
   private activeTouches: Map<number, TrackpadTouchSample> = new Map<number, TrackpadTouchSample>();
   private pendingPalmTouches: Map<number, PendingPalmTouch> = new Map<number, PendingPalmTouch>();
+  private leftBtnTouchId: number = -1;
+  private rightBtnTouchId: number = -1;
 
   // Pre-allocated scratch buffers reused on multi-touch frames.
   private readonly scratchChangedIds: Array<number> = [];
@@ -638,8 +653,56 @@ struct TrackpadPanel {
   private readonly scratchFrameY: Array<number> = [];
 
   aboutToDisappear(): void {
+    if (this.leftBtnPressed) { this.emitPhysicalButton(false, false); }
+    if (this.rightBtnPressed) { this.emitPhysicalButton(true, false); }
     this.activeTouches.clear();
     this.pendingPalmTouches.clear();
+  }
+
+  private emitPhysicalButton(isRight: boolean, down: boolean): void {
+    const pointerId: number = isRight ? 1 : 0;
+    const flags: number = TP_FLAG_SURFACE | TP_FLAG_BUTTON_EVENT | (isRight ? 0 : TP_FLAG_PRIMARY_BUTTON);
+    native.sendInput(down ? TP_KIND_DOWN : TP_KIND_UP, pointerId, flags, 0, 0, 0, 0, 0);
+    if (isRight) {
+      this.rightBtnPressed = down;
+    } else {
+      this.leftBtnPressed = down;
+    }
+    if (down) {
+      triggerSoftKeyHaptic(this.keyboardHaptics);
+    }
+  }
+
+  private handlePhysicalButtonTouch(isRight: boolean, event: TouchEvent): void {
+    const changed: Array<TouchObject> = event.changedTouches;
+    for (let i: number = 0; i < changed.length; i++) {
+      const t: TouchObject = changed[i];
+      if (t.type === TouchType.Down) {
+        if (isRight) {
+          if (!this.rightBtnPressed) {
+            this.rightBtnTouchId = t.id;
+            this.emitPhysicalButton(true, true);
+          }
+        } else {
+          if (!this.leftBtnPressed) {
+            this.leftBtnTouchId = t.id;
+            this.emitPhysicalButton(false, true);
+          }
+        }
+      } else if (t.type === TouchType.Up || t.type === TouchType.Cancel) {
+        if (isRight) {
+          if (this.rightBtnPressed && (this.rightBtnTouchId < 0 || this.rightBtnTouchId === t.id)) {
+            this.rightBtnTouchId = -1;
+            this.emitPhysicalButton(true, false);
+          }
+        } else {
+          if (this.leftBtnPressed && (this.leftBtnTouchId < 0 || this.leftBtnTouchId === t.id)) {
+            this.leftBtnTouchId = -1;
+            this.emitPhysicalButton(false, false);
+          }
+        }
+      }
+    }
   }
 
   private clamp01(val: number): number {
@@ -830,57 +893,111 @@ struct TrackpadPanel {
   }
 
   build() {
-    Stack({ alignContent: Alignment.Center }) {
-      Column({ space: 6 }) {
-        StudioGlyph({
-          name: 'touch',
-          glyphSize: 18,
-          color: this.activeCount > 0 ? $r('app.color.dm_accent') : $r('app.color.dm_ink_muted')
-        })
-        if (this.activeCount > 0) {
-          Text(`${this.activeCount} 指触控中`)
-            .fontSize(this.isPhone ? 10.5 : 11.5)
-            .fontWeight(FontWeight.Medium)
-            .fontColor($r('app.color.dm_accent'))
-            .fontFeature('"tnum" 1')
-            .padding({ left: 10, right: 10, top: 3, bottom: 3 })
-            .backgroundColor($r('app.color.dm_accent_soft'))
-            .border({ width: 0.7, color: $r('app.color.dm_accent_border') })
-            .borderRadius(99)
-        } else {
-          Text(this.isPhone ? '单指移动 · 双指滚轮 · 三指手势' : '单指移动/轻点 · 双指滚轮/右键 · 三指系统手势')
-            .fontSize(this.isPhone ? 10.5 : 11.5)
-            .fontWeight(FontWeight.Medium)
-            .fontColor($r('app.color.dm_ink_muted'))
+    Column() {
+      Stack({ alignContent: Alignment.Center }) {
+        Column({ space: 6 }) {
+          StudioGlyph({
+            name: 'touch',
+            glyphSize: 18,
+            color: (this.activeCount > 0 || this.leftBtnPressed || this.rightBtnPressed)
+              ? $r('app.color.dm_accent')
+              : $r('app.color.dm_ink_muted')
+          })
+          if (this.leftBtnPressed) {
+            Text('左键按压中 · 滑动可拖拽')
+              .fontSize(this.isPhone ? 10.5 : 11.5)
+              .fontWeight(FontWeight.Medium)
+              .fontColor($r('app.color.dm_accent'))
+              .padding({ left: 10, right: 10, top: 3, bottom: 3 })
+              .backgroundColor($r('app.color.dm_accent_soft'))
+              .border({ width: 0.7, color: $r('app.color.dm_accent_border') })
+              .borderRadius(99)
+          } else if (this.activeCount > 0) {
+            Text(`${this.activeCount} 指触控中`)
+              .fontSize(this.isPhone ? 10.5 : 11.5)
+              .fontWeight(FontWeight.Medium)
+              .fontColor($r('app.color.dm_accent'))
+              .fontFeature('"tnum" 1')
+              .padding({ left: 10, right: 10, top: 3, bottom: 3 })
+              .backgroundColor($r('app.color.dm_accent_soft'))
+              .border({ width: 0.7, color: $r('app.color.dm_accent_border') })
+              .borderRadius(99)
+          } else {
+            Text(this.isPhone ? '单指移动 · 双指滚轮 · 底部按压拖拽' : '单指移动/轻点 · 双指滚轮/右键 · 底部支持物理按压拖拽')
+              .fontSize(this.isPhone ? 10.5 : 11.5)
+              .fontWeight(FontWeight.Medium)
+              .fontColor($r('app.color.dm_ink_muted'))
+          }
         }
+        .alignItems(HorizontalAlign.Center)
+        .hitTestBehavior(HitTestMode.None)
       }
-      .alignItems(HorizontalAlign.Center)
-      .hitTestBehavior(HitTestMode.None)
+      .width('100%')
+      .layoutWeight(1)
+      .hitTestBehavior(HitTestMode.Block)
+      .onAreaChange((_oldArea: Area, newArea: Area) => {
+        const w: number = Number(newArea.width);
+        const h: number = Number(newArea.height);
+        if (Number.isFinite(w) && w > 0) {
+          this.widthVp = w;
+        }
+        if (Number.isFinite(h) && h > 0) {
+          this.heightVp = h;
+        }
+      })
+      .onTouch((event: TouchEvent) => this.handleTouch(event))
+
+      Divider().color($r('app.color.dm_soft_hairline')).strokeWidth(0.8)
+
+      Row() {
+        Row() {
+          Text(this.leftBtnPressed ? '左键已按下' : '左键按压 / 拖拽')
+            .fontSize(this.isPhone ? 10.5 : 11.5)
+            .fontWeight(this.leftBtnPressed ? FontWeight.Medium : FontWeight.Normal)
+            .fontColor(this.leftBtnPressed ? $r('app.color.dm_accent') : $r('app.color.dm_ink_secondary'))
+        }
+        .layoutWeight(68)
+        .height('100%')
+        .justifyContent(FlexAlign.Center)
+        .alignItems(VerticalAlign.Center)
+        .backgroundColor(this.leftBtnPressed ? $r('app.color.dm_accent_soft') : $r('app.color.dm_subtle'))
+        .hitTestBehavior(HitTestMode.Block)
+        .onTouch((event: TouchEvent) => this.handlePhysicalButtonTouch(false, event))
+
+        Divider().vertical(true).height('60%').color($r('app.color.dm_hairline'))
+
+        Row() {
+          Text('右键')
+            .fontSize(this.isPhone ? 10.5 : 11.5)
+            .fontWeight(this.rightBtnPressed ? FontWeight.Medium : FontWeight.Normal)
+            .fontColor(this.rightBtnPressed ? $r('app.color.dm_accent') : $r('app.color.dm_ink_secondary'))
+        }
+        .layoutWeight(32)
+        .height('100%')
+        .justifyContent(FlexAlign.Center)
+        .alignItems(VerticalAlign.Center)
+        .backgroundColor(this.rightBtnPressed ? $r('app.color.dm_accent_soft') : $r('app.color.dm_subtle'))
+        .hitTestBehavior(HitTestMode.Block)
+        .onTouch((event: TouchEvent) => this.handlePhysicalButtonTouch(true, event))
+      }
+      .width('100%')
+      .height(this.isPhone ? 32 : 38)
+      .alignItems(VerticalAlign.Center)
     }
     .width('100%')
     .height('100%')
     .backgroundColor($r('app.color.dm_surface'))
     .border({
-      width: this.activeCount > 0 ? 1.3 : 0.85,
-      color: this.activeCount > 0 ? $r('app.color.dm_accent_border') : $r('app.color.dm_hairline')
+      width: (this.activeCount > 0 || this.leftBtnPressed || this.rightBtnPressed) ? 1.3 : 0.85,
+      color: (this.activeCount > 0 || this.leftBtnPressed || this.rightBtnPressed)
+        ? $r('app.color.dm_accent_border')
+        : $r('app.color.dm_hairline')
     })
     .borderRadius(14)
-    .shadow(this.activeCount > 0
+    .shadow((this.activeCount > 0 || this.leftBtnPressed || this.rightBtnPressed)
       ? { radius: 14, color: '#263D82FF', offsetX: 0, offsetY: 2 }
       : { radius: 8, color: '#0D000000', offsetX: 0, offsetY: 2 })
     .clip(true)
-    .hitTestBehavior(HitTestMode.Block)
-    .onAreaChange((_oldArea: Area, newArea: Area) => {
-      const w: number = Number(newArea.width);
-      const h: number = Number(newArea.height);
-      if (Number.isFinite(w) && w > 0) {
-        this.widthVp = w;
-      }
-      if (Number.isFinite(h) && h > 0) {
-        this.heightVp = h;
-      }
-    })
-    .onTouch((event: TouchEvent) => this.handleTouch(event))
   }
 }
 
@@ -901,8 +1018,8 @@ const PERIPHERAL_LAYOUT_OPTIONS: Array<PeripheralLayoutOption> = [
 export struct KeyboardTrackpadView {
   @Prop isPhone: boolean = false;
   @Prop hostName: string = 'Mac 电脑';
-  @Prop hostOs: HostOsType = 'desktop';
-  @Prop handshakeHostOs: string = 'unknown';
+  @Prop @Watch('syncDefaultOsLayout') hostOs: HostOsType = 'desktop';
+  @Prop @Watch('syncDefaultOsLayout') handshakeHostOs: string = 'unknown';
   @Prop trackpadBackend: string = 'unknown';
   @Prop keyboardHaptics: boolean = true;
   @Prop trackpadSpeed: number = DEFAULT_TRACKPAD_SPEED;
@@ -911,10 +1028,15 @@ export struct KeyboardTrackpadView {
   @Prop padRight: number = 16;
   @Prop padTop: number = 6;
   @Prop padBottom: number = 8;
+  @Prop reconnectState: string = 'connected';
+  @Prop reconnectAttempt: number = 0;
+  @Prop reconnectMaxAttempts: number = 5;
+  @Prop reconnectToken: number = 0;
   @StorageProp(REDUCE_MOTION_STORAGE_KEY) private reduceMotion: boolean = false;
 
   onReturnHome: () => void = () => {};
   onSwitchToDisplay: () => void = () => {};
+  onRetryReconnect: () => void = () => {};
   onChangeTrackpadSpeed: (speed: number) => void = () => {};
   onChangeTrackpadScrollSpeed: (speed: number) => void = () => {};
 
@@ -1238,8 +1360,14 @@ export struct KeyboardTrackpadView {
           .width(6.5)
           .height(6.5)
           .borderRadius(3.25)
-          .backgroundColor($r('app.color.dm_positive'))
-          .shadow({ radius: 5, color: '#6636CF8E', offsetX: 0, offsetY: 0 })
+          .backgroundColor(this.reconnectState === 'failed'
+            ? $r('app.color.dm_danger')
+            : (this.reconnectState === 'reconnecting'
+              ? $r('app.color.dm_warning')
+              : $r('app.color.dm_positive')))
+          .shadow({ radius: 5, color: this.reconnectState === 'failed'
+            ? '#66FF4D6D'
+            : (this.reconnectState === 'reconnecting' ? '#66FFB020' : '#6636CF8E'), offsetX: 0, offsetY: 0 })
         Text(this.isPhone ? hostOsDisplayName(this.hostOs) : `${this.hostName} · ${trackpadBackendLabel(this.trackpadBackend)}`)
           .fontSize(this.isPhone ? 11 : 11.5)
           .fontWeight(FontWeight.Medium)
@@ -1369,9 +1497,74 @@ export struct KeyboardTrackpadView {
     .alignItems(VerticalAlign.Center)
   }
 
+  @Builder
+  private reconnectBanner() {
+    Row({ space: 8 }) {
+      Row()
+        .width(7)
+        .height(7)
+        .borderRadius(3.5)
+        .backgroundColor(this.reconnectState === 'failed' ? $r('app.color.dm_danger') : $r('app.color.dm_warning'))
+        .flexShrink(0)
+      Text(this.reconnectState === 'failed'
+        ? '自动重连失败，请检查数据线或电脑端状态'
+        : (this.reconnectAttempt > 0
+          ? `连接已断开，正在自动重连（第 ${this.reconnectAttempt}/${this.reconnectMaxAttempts} 次）…`
+          : '连接已断开，正在自动重连…'))
+        .fontSize(this.isPhone ? 11 : 12)
+        .fontWeight(FontWeight.Medium)
+        .fontColor(this.reconnectState === 'failed' ? $r('app.color.dm_danger') : $r('app.color.dm_warning'))
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+        .layoutWeight(1)
+
+      Button(this.reconnectState === 'failed' ? '重新连接' : '立即重试', { type: ButtonType.Normal })
+        .height(this.isPhone ? 24 : 26)
+        .padding({ left: 10, right: 10 })
+        .fontSize(this.isPhone ? 10.5 : 11.5)
+        .fontWeight(FontWeight.Medium)
+        .fontColor($r('app.color.dm_accent_fg'))
+        .backgroundColor($r('app.color.dm_accent'))
+        .borderRadius(7)
+        .flexShrink(0)
+        .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+        .onClick(() => this.onRetryReconnect())
+
+      Button('返回首页', { type: ButtonType.Normal })
+        .height(this.isPhone ? 24 : 26)
+        .padding({ left: 9, right: 9 })
+        .fontSize(this.isPhone ? 10.5 : 11.5)
+        .fontWeight(FontWeight.Medium)
+        .fontColor($r('app.color.dm_ink_secondary'))
+        .backgroundColor($r('app.color.dm_subtle'))
+        .border({ width: 0.7, color: $r('app.color.dm_hairline') })
+        .borderRadius(7)
+        .flexShrink(0)
+        .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+        .onClick(() => {
+          this.emitSafetyReleaseAll();
+          this.onReturnHome();
+        })
+    }
+    .width('100%')
+    .padding({ left: 12, right: 10, top: 6, bottom: 6 })
+    .backgroundColor(this.reconnectState === 'failed' ? $r('app.color.dm_danger_soft') : $r('app.color.dm_warning_soft'))
+    .border({
+      width: 0.8,
+      color: this.reconnectState === 'failed' ? $r('app.color.dm_danger_border') : $r('app.color.dm_warning_border')
+    })
+    .borderRadius(11)
+    .alignItems(VerticalAlign.Center)
+    .flexShrink(0)
+  }
+
   build() {
     Column({ space: this.isPhone ? 6 : 8 }) {
       this.topToolbar()
+
+      if (this.reconnectState !== 'connected') {
+        this.reconnectBanner()
+      }
 
       if (this.tuningPanelExpanded) {
         this.tuningDrawer()
@@ -1383,6 +1576,7 @@ export struct KeyboardTrackpadView {
         keyboardHaptics: this.keyboardHaptics,
         fnActive: this.fnActive,
         expandedDeck: this.layoutMode === 'keyboard' && this.touchBarExpanded,
+        reconnectToken: this.reconnectToken,
         onTouchBarActivity: () => {
           this.palmClock.lastKeyDownAtMs = Date.now();
         }
@@ -1391,12 +1585,12 @@ export struct KeyboardTrackpadView {
       if (this.layoutMode === 'keyboard') {
         Column()
           .width('100%')
-          .layoutWeight(this.touchBarExpanded && !this.isPhone ? 36 : 44)
+          .layoutWeight(this.isPhone ? 22 : (this.touchBarExpanded ? 25 : 33))
 
         Column() {
           KeyboardPanel({
             osLayout: this.osLayout,
-            includeFunctionRow: false,
+            includeFunctionRow: true,
             isPhone: this.isPhone,
             keyboardHaptics: this.keyboardHaptics,
             palmClock: this.palmClock,
@@ -1406,7 +1600,7 @@ export struct KeyboardTrackpadView {
           })
         }
         .width('100%')
-        .layoutWeight(56)
+        .layoutWeight(this.isPhone ? 78 : 67)
       } else if (this.layoutMode === 'split') {
         Column() {
           KeyboardPanel({
@@ -1433,6 +1627,7 @@ export struct KeyboardTrackpadView {
           Column() {
             TrackpadPanel({
               isPhone: this.isPhone,
+              keyboardHaptics: this.keyboardHaptics,
               trackpadSpeed: this.trackpadSpeed,
               trackpadScrollSpeed: this.trackpadScrollSpeed,
               palmClock: this.palmClock
@@ -1453,6 +1648,7 @@ export struct KeyboardTrackpadView {
         Column() {
           TrackpadPanel({
             isPhone: this.isPhone,
+            keyboardHaptics: this.keyboardHaptics,
             trackpadSpeed: this.trackpadSpeed,
             trackpadScrollSpeed: this.trackpadScrollSpeed,
             palmClock: this.palmClock

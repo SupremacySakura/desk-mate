@@ -1,7 +1,6 @@
 import {
   APP_DISPLAY_NAME,
   CONTACT_EMAIL,
-  DEVELOPER_NAME,
   PRIVACY_ONE_LINE_COMMITMENT,
   PRIVACY_POLICY_SECTIONS,
   PRIVACY_UPDATED_DATE,
@@ -11,15 +10,10 @@ import { DiagnosticRow } from '../deskmate/UiModels';
 
 function buildAboutInfoRows(
   appVersionName: string,
-  appVersionCode: number,
-  appBundleName: string
+  appVersionCode: number
 ): Array<DiagnosticRow> {
   return [
-    { label: '应用名称', value: APP_DISPLAY_NAME },
     { label: '当前版本', value: `v${appVersionName} (${appVersionCode})` },
-    { label: '应用包名', value: appBundleName },
-    { label: '支持设备', value: 'HarmonyOS 手机 / 平板' },
-    { label: '开发者', value: DEVELOPER_NAME },
     { label: '联系邮箱', value: CONTACT_EMAIL },
     { label: '联网与权限', value: '无网络权限 · 仅使用本地 USB 配件接口' }
   ];
@@ -127,7 +121,7 @@ export struct AboutInfoPanel {
 
       Column() {
         ForEach(
-          buildAboutInfoRows(this.appVersionName, this.appVersionCode, this.appBundleName),
+          buildAboutInfoRows(this.appVersionName, this.appVersionCode),
           (row: DiagnosticRow, index: number) => {
             Column() {
               if (index > 0) {
@@ -225,7 +219,7 @@ export struct AboutContentView {
 
           Column() {
             ForEach(
-              buildAboutInfoRows(this.appVersionName, this.appVersionCode, this.appBundleName),
+              buildAboutInfoRows(this.appVersionName, this.appVersionCode),
               (row: DiagnosticRow, index: number) => {
                 Column() {
                   if (index > 0) {

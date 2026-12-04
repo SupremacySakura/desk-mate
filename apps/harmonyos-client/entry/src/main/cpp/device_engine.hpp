@@ -99,6 +99,8 @@ private:
     std::unique_ptr<protocol::DeviceSession> session_;
     std::unique_ptr<VideoDecoder> decoder_;
     std::unique_ptr<AudioPlayer> audio_player_;
+    std::chrono::steady_clock::time_point last_audio_frame_at_{};
+    bool audio_active_ = false;
     std::optional<protocol::StreamProfile> pending_profile_;
     bool profile_dirty_ = false;
     bool release_requested_ = false;

@@ -357,8 +357,7 @@ struct HostSession::Impl final : EndpointCore {
     if (state() == SessionState::Stopping) {
       return AudioSendStatus::Stopping;
     }
-    if (state() == SessionState::Paused ||
-        work_mode_ == WorkMode::KeyboardTrackpad) {
+    if (state() == SessionState::Paused) {
       return AudioSendStatus::Paused;
     }
     if ((state() != SessionState::Streaming &&
@@ -819,12 +818,10 @@ struct HostSession::Impl final : EndpointCore {
     if (next_mode == WorkMode::KeyboardTrackpad) {
       set_capture_intent(false);
       scheduler_.discard_unstarted_video_frames();
-      scheduler_.discard_pending_audio_packets();
     } else if (next_mode == WorkMode::ExtendedDisplay &&
                prev_mode != WorkMode::ExtendedDisplay) {
       sent_initial_idr_ = false;
       scheduler_.discard_unstarted_video_frames();
-      scheduler_.discard_pending_audio_packets();
       const std::uint32_t resume_recovery_id =
           0x80000000U | ((++resume_idr_counter_) & 0x7FFFFFFFU);
       scheduler_.request_idr_from_peer(resume_recovery_id);

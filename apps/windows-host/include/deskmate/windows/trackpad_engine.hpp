@@ -176,6 +176,8 @@ class TrackpadEngine {
   double single_down_host_time_s_{0.0};
   bool hold_drag_eligible_{false};
   bool hold_dragging_{false};
+  bool physical_left_held_{false};
+  bool physical_right_held_{false};
   bool left_button_held_{false};
   bool right_button_held_{false};
 

@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cmath>
 #include <complex>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <deque>
@@ -30,18 +31,13 @@
 #include <endpointvolume.h>
 #include <imm.h>
 #include <mmdeviceapi.h>
+#include <oleauto.h>
 #include <shlobj.h>
+#include <wbemidl.h>
 #include <wincodec.h>
 #include <winhttp.h>
 
-#if defined(__has_include) && __has_include(<winrt/Windows.Media.Control.h>)
-#define DESKMATE_HAVE_CPPWINRT 1
-#include <winrt/Windows.Foundation.h>
-#include <winrt/Windows.Media.Control.h>
-#include <winrt/Windows.Storage.Streams.h>
-#else
-#define DESKMATE_HAVE_CPPWINRT 0
-#endif
+#include "winrt_smtc_abi.hpp"
 #endif
 
 namespace deskmate::windows {
@@ -274,15 +270,17 @@ class AudioSpectrumAnalyzer {
   }
 
   // Returns nullopt if already silent and silent frame was already emitted.
-  std::optional<TouchBarSpectrumMessage> compute_frame(std::uint8_t band_count) {
+  std::optional<TouchBarSpectrumMessage> compute_frame(std::uint8_t band_count,
+                                                       std::uint32_t track_id,
+                                                       bool is_playing) {
     const std::size_t out_bands =
         std::clamp<std::size_t>(band_count == 0 ? kNumBands : band_count, 4,
                                 deskmate::protocol::kTbMaxSpectrumBands);
+    const std::uint64_t now_us = steady_now_us();
     std::array<float, kFftSize> samples{};
     bool stale = false;
     {
       std::lock_guard lock(mutex_);
-      const std::uint64_t now_us = steady_now_us();
       stale = !has_samples_ || (now_us > last_ingest_us_ &&
                                 (now_us - last_ingest_us_) > 400'000ULL);
       if (!stale) {
@@ -292,18 +290,29 @@ class AudioSpectrumAnalyzer {
       }
     }
 
-    TouchBarSpectrumMessage msg;
-    msg.bands.assign(out_bands, 0);
-    if (stale) {
+    auto emit_silent_or_fallback = [&]() -> std::optional<TouchBarSpectrumMessage> {
+      const bool no_recent_real_audio =
+          last_non_silent_us_ == 0ULL ||
+          (now_us > last_non_silent_us_ &&
+           (now_us - last_non_silent_us_) > 450'000ULL);
+      if (is_playing && no_recent_real_audio) {
+        return synthesize_fallback(now_us, out_bands, track_id);
+      }
       if (sent_silent_) {
         return std::nullopt;
       }
       sent_silent_ = true;
       smoothed_.fill(0.0f);
+      TouchBarSpectrumMessage msg;
+      msg.bands.assign(out_bands, 0);
       msg.peak_level = 0;
       msg.flags = deskmate::protocol::kTbSpectrumFlagSilent;
       msg.frame_seq = ++frame_seq_;
       return msg;
+    };
+
+    if (stale) {
+      return emit_silent_or_fallback();
     }
 
     float rms_acc = 0.0f;
@@ -313,21 +322,16 @@ class AudioSpectrumAnalyzer {
       buf[i] = std::complex<float>(samples[i] * hann_[i], 0.0f);
     }
     const float rms = std::sqrt(rms_acc / static_cast<float>(kFftSize));
-    if (rms < 0.0008f) {
-      if (sent_silent_) {
-        return std::nullopt;
-      }
-      sent_silent_ = true;
-      smoothed_.fill(0.0f);
-      msg.peak_level = 0;
-      msg.flags = deskmate::protocol::kTbSpectrumFlagSilent;
-      msg.frame_seq = ++frame_seq_;
-      return msg;
+    if (rms < 0.0003f) {
+      return emit_silent_or_fallback();
     }
     sent_silent_ = false;
+    last_non_silent_us_ = now_us;
 
     fft_in_place(buf);
 
+    TouchBarSpectrumMessage msg;
+    msg.bands.assign(out_bands, 0);
     std::uint8_t peak = 0;
     for (std::size_t b = 0; b < kNumBands; ++b) {
       const std::size_t start_bin = band_edges_[b];
@@ -357,6 +361,56 @@ class AudioSpectrumAnalyzer {
           std::min<std::size_t>(kNumBands - 1, (i * kNumBands) / out_bands);
       const auto val = static_cast<std::uint8_t>(
           std::clamp(std::lround(smoothed_[src] * 255.0f), 0L, 255L));
+      msg.bands[i] = val;
+      peak = std::max(peak, val);
+    }
+    msg.peak_level = peak;
+    msg.flags = 0;
+    msg.frame_seq = ++frame_seq_;
+    return msg;
+  }
+
+  // Graceful multi-band musical groove used ONLY when WASAPI loopback returns
+  // silence/unavailable while SMTC confirms active music playback.
+  TouchBarSpectrumMessage synthesize_fallback(std::uint64_t now_us,
+                                              std::size_t out_bands,
+                                              std::uint32_t track_id) {
+    sent_silent_ = false;
+    const double now_sec = static_cast<double>(now_us) / 1'000'000.0;
+    const double seed_phase = static_cast<double>(track_id % 997U) * 0.013;
+    const double t = now_sec + seed_phase;
+    const double beat_raw = 0.5 + 0.5 * std::sin(t * 7.8);
+    const double kick = std::pow(beat_raw, 2.4);
+    const double snare = std::pow(0.5 + 0.5 * std::sin(t * 3.9 + 1.57), 3.0);
+
+    for (std::size_t b = 0; b < kNumBands; ++b) {
+      const double bf =
+          static_cast<double>(b) / static_cast<double>(kNumBands - 1);
+      const double wave1 =
+          0.5 + 0.5 * std::sin(t * (5.2 + bf * 6.4) + static_cast<double>(b) * 0.72);
+      const double wave2 =
+          0.5 + 0.5 * std::cos(t * (8.9 - bf * 3.1) + static_cast<double>(b) * 1.19);
+      const double bass_w = std::max(0.0, 1.0 - bf * 1.8);
+      const double mid_w = std::max(0.0, 1.0 - std::abs(bf - 0.45) * 2.2);
+      const double high_w = std::max(0.0, (bf - 0.4) * 1.4);
+      const double raw_level = 0.14 + 0.46 * kick * bass_w +
+                               0.34 * wave1 * (0.45 + 0.55 * mid_w) +
+                               0.24 * snare * mid_w +
+                               0.26 * wave2 * (0.35 + 0.65 * high_w);
+      const float target = static_cast<float>(std::clamp(raw_level, 0.08, 0.94));
+      const float prev = smoothed_[b];
+      smoothed_[b] = target > prev ? (prev + (target - prev) * 0.62f)
+                                   : (prev + (target - prev) * 0.30f);
+    }
+
+    TouchBarSpectrumMessage msg;
+    msg.bands.assign(out_bands, 0);
+    std::uint8_t peak = 0;
+    for (std::size_t i = 0; i < out_bands; ++i) {
+      const std::size_t src =
+          std::min<std::size_t>(kNumBands - 1, (i * kNumBands) / out_bands);
+      const auto val = static_cast<std::uint8_t>(
+          std::clamp(std::lround(smoothed_[src] * 255.0f), 12L, 245L));
       msg.bands[i] = val;
       peak = std::max(peak, val);
     }
@@ -404,6 +458,7 @@ class AudioSpectrumAnalyzer {
   std::array<float, kNumBands> smoothed_{};
   std::size_t write_pos_{0};
   std::uint64_t last_ingest_us_{0};
+  std::uint64_t last_non_silent_us_{0};
   bool has_samples_{false};
   bool sent_silent_{true};
   std::uint32_t frame_seq_{0};
@@ -981,6 +1036,76 @@ std::string http_get_utf8(const std::wstring& host, const std::wstring& path,
   return response;
 }
 
+bool http_get_url_bytes(const std::string& url,
+                        std::vector<std::uint8_t>& out_bytes) {
+  out_bytes.clear();
+  const std::wstring wurl = utf8_to_wide(url);
+  if (wurl.empty()) {
+    return false;
+  }
+  URL_COMPONENTS uc{};
+  uc.dwStructSize = sizeof(uc);
+  wchar_t host_buf[256]{};
+  wchar_t path_buf[2048]{};
+  uc.lpszHostName = host_buf;
+  uc.dwHostNameLength = static_cast<DWORD>(std::size(host_buf));
+  uc.lpszUrlPath = path_buf;
+  uc.dwUrlPathLength = static_cast<DWORD>(std::size(path_buf));
+  if (!WinHttpCrackUrl(wurl.c_str(), static_cast<DWORD>(wurl.size()), 0, &uc) ||
+      uc.dwHostNameLength == 0) {
+    return false;
+  }
+  const bool is_https = (uc.nScheme == INTERNET_SCHEME_HTTPS);
+  HINTERNET session = WinHttpOpen(
+      L"DeskMate-TouchBar/1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+      WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+  if (session == nullptr) {
+    return false;
+  }
+  WinHttpSetTimeouts(session, 3000, 3000, 3000, 4000);
+  HINTERNET connect = WinHttpConnect(session, host_buf, uc.nPort, 0);
+  if (connect != nullptr) {
+    HINTERNET request = WinHttpOpenRequest(
+        connect, L"GET", uc.dwUrlPathLength > 0 ? path_buf : L"/", nullptr,
+        WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
+        is_https ? WINHTTP_FLAG_SECURE : 0);
+    if (request != nullptr) {
+      if (WinHttpSendRequest(request, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
+                             WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
+          WinHttpReceiveResponse(request, nullptr)) {
+        DWORD status_code = 0;
+        DWORD status_size = sizeof(status_code);
+        WinHttpQueryHeaders(
+            request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            WINHTTP_HEADER_NAME_BY_INDEX, &status_code, &status_size,
+            WINHTTP_NO_HEADER_INDEX);
+        if (status_code == 200) {
+          DWORD avail = 0;
+          while (WinHttpQueryDataAvailable(request, &avail) && avail > 0) {
+            if (out_bytes.size() + avail > 2 * 1024 * 1024) {
+              break;
+            }
+            const std::size_t old_size = out_bytes.size();
+            out_bytes.resize(old_size + avail);
+            DWORD read = 0;
+            if (!WinHttpReadData(request, out_bytes.data() + old_size, avail,
+                                 &read) ||
+                read == 0) {
+              out_bytes.resize(old_size);
+              break;
+            }
+            out_bytes.resize(old_size + read);
+          }
+        }
+      }
+      WinHttpCloseHandle(request);
+    }
+    WinHttpCloseHandle(connect);
+  }
+  WinHttpCloseHandle(session);
+  return !out_bytes.empty();
+}
+
 bool compress_thumbnail_to_64px_jpeg(const std::vector<std::uint8_t>& raw_bytes,
                                      std::uint16_t max_px,
                                      TouchBarMediaArtMessage& out) {
@@ -1236,6 +1361,372 @@ void toggle_master_mute() {
   }
 }
 
+// Local WMI GUID copies so llvm-mingw portable builds do not require -lwbemuuid.
+constexpr GUID kClsidWbemLocator = {
+    0x4590f811, 0x1d3a, 0x11d0, {0x89, 0x1f, 0x00, 0xaa, 0x00, 0x4b, 0x2e, 0x24}};
+constexpr GUID kIidWbemLocator = {
+    0xdc12a687, 0x737f, 0x11cf, {0x88, 0x4d, 0x00, 0xaa, 0x00, 0x4b, 0x2e, 0x24}};
+
+// Dynamic dxva2.dll DDC/CI brightness controller + WMI internal-panel controller.
+// Runs exclusively on the background brightness thread so slow I2C/WMI calls
+// never stall the USB link worker.
+class WindowsBrightnessBackend {
+ public:
+  WindowsBrightnessBackend() = default;
+  ~WindowsBrightnessBackend() { shutdown(); }
+
+  void shutdown() {
+    wmi_services_.reset();
+    if (dxva2_ != nullptr) {
+      FreeLibrary(dxva2_);
+      dxva2_ = nullptr;
+    }
+    get_num_pm_ = nullptr;
+    get_pm_ = nullptr;
+    get_bright_ = nullptr;
+    set_bright_ = nullptr;
+    destroy_pm_ = nullptr;
+  }
+
+  bool read(std::uint8_t& out_pct) {
+    if (read_wmi(out_pct)) {
+      has_wmi_ = true;
+      if (!probed_ddcci_) {
+        probed_ddcci_ = true;
+        std::uint8_t dummy = 0;
+        has_ddcci_ = read_ddcci(dummy);
+      }
+      return true;
+    }
+    probed_ddcci_ = true;
+    if (read_ddcci(out_pct)) {
+      has_ddcci_ = true;
+      return true;
+    }
+    return false;
+  }
+
+  bool set(std::uint8_t pct) {
+    const std::uint8_t clamped = std::min<std::uint8_t>(100U, pct);
+    bool any_ok = false;
+    if (set_wmi(clamped)) {
+      has_wmi_ = true;
+      any_ok = true;
+    }
+    if (!has_wmi_ || has_ddcci_) {
+      if (set_ddcci(clamped)) {
+        has_ddcci_ = true;
+        any_ok = true;
+      }
+    }
+    return any_ok;
+  }
+
+ private:
+  struct LocalPhysicalMonitor {
+    HANDLE hPhysicalMonitor;
+    WCHAR szPhysicalMonitorDescription[128];
+  };
+
+  using GetNumPmFn = BOOL(WINAPI*)(HMONITOR, LPDWORD);
+  using GetPmFn = BOOL(WINAPI*)(HMONITOR, DWORD, LocalPhysicalMonitor*);
+  using GetBrightFn = BOOL(WINAPI*)(HANDLE, LPDWORD, LPDWORD, LPDWORD);
+  using SetBrightFn = BOOL(WINAPI*)(HANDLE, DWORD);
+  using DestroyPmFn = BOOL(WINAPI*)(DWORD, LocalPhysicalMonitor*);
+
+  struct BstrGuard {
+    BSTR value{nullptr};
+    explicit BstrGuard(const wchar_t* s) : value(s ? SysAllocString(s) : nullptr) {}
+    ~BstrGuard() {
+      if (value != nullptr) {
+        SysFreeString(value);
+      }
+    }
+    BstrGuard(const BstrGuard&) = delete;
+    BstrGuard& operator=(const BstrGuard&) = delete;
+  };
+
+  bool ensure_wmi() {
+    if (wmi_services_) {
+      return true;
+    }
+    ComRef<IWbemLocator> locator;
+    if (FAILED(CoCreateInstance(kClsidWbemLocator, nullptr, CLSCTX_INPROC_SERVER,
+                                kIidWbemLocator,
+                                reinterpret_cast<void**>(locator.put()))) ||
+        !locator) {
+      return false;
+    }
+    BstrGuard ns(L"ROOT\\WMI");
+    if (ns.value == nullptr) {
+      return false;
+    }
+    if (FAILED(locator->ConnectServer(ns.value, nullptr, nullptr, nullptr, 0,
+                                      nullptr, nullptr, wmi_services_.put())) ||
+        !wmi_services_) {
+      return false;
+    }
+    (void)CoSetProxyBlanket(wmi_services_.get(), RPC_C_AUTHN_WINNT,
+                            RPC_C_AUTHZ_NONE, nullptr, RPC_C_AUTHN_LEVEL_CALL,
+                            RPC_C_IMP_LEVEL_IMPERSONATE, nullptr, EOAC_NONE);
+    return true;
+  }
+
+  bool read_wmi(std::uint8_t& out_pct) {
+    if (!ensure_wmi()) {
+      return false;
+    }
+    BstrGuard lang(L"WQL");
+    BstrGuard query(
+        L"SELECT CurrentBrightness FROM WmiMonitorBrightness WHERE Active=TRUE");
+    ComRef<IEnumWbemClassObject> enumerator;
+    const HRESULT hr = wmi_services_->ExecQuery(
+        lang.value, query.value,
+        WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY, nullptr,
+        enumerator.put());
+    if (FAILED(hr) || !enumerator) {
+      if (hr == WBEM_E_TRANSPORT_FAILURE) {
+        wmi_services_.reset();
+      }
+      return false;
+    }
+    ComRef<IWbemClassObject> obj;
+    ULONG returned = 0;
+    if (enumerator->Next(1500, 1, obj.put(), &returned) == S_OK && returned > 0 &&
+        obj) {
+      VARIANT val;
+      VariantInit(&val);
+      if (SUCCEEDED(obj->Get(L"CurrentBrightness", 0, &val, nullptr, nullptr))) {
+        int pct = -1;
+        switch (val.vt) {
+          case VT_UI1: pct = static_cast<int>(val.bVal); break;
+          case VT_I2: pct = static_cast<int>(val.iVal); break;
+          case VT_UI2: pct = static_cast<int>(val.uiVal); break;
+          case VT_I4: pct = static_cast<int>(val.lVal); break;
+          case VT_UI4: pct = static_cast<int>(val.ulVal); break;
+          default: break;
+        }
+        VariantClear(&val);
+        if (pct >= 0) {
+          out_pct = static_cast<std::uint8_t>(std::clamp(pct, 0, 100));
+          return true;
+        }
+      } else {
+        VariantClear(&val);
+      }
+    }
+    return false;
+  }
+
+  bool set_wmi(std::uint8_t pct) {
+    if (!ensure_wmi()) {
+      return false;
+    }
+    BstrGuard cls_name(L"WmiMonitorBrightnessMethods");
+    BstrGuard method_name(L"WmiSetBrightness");
+    ComRef<IWbemClassObject> cls;
+    const HRESULT obj_hr = wmi_services_->GetObject(cls_name.value, 0, nullptr,
+                                                    cls.put(), nullptr);
+    if (FAILED(obj_hr) || !cls) {
+      if (obj_hr == WBEM_E_TRANSPORT_FAILURE) {
+        wmi_services_.reset();
+      }
+      return false;
+    }
+    ComRef<IWbemClassObject> in_sig;
+    if (FAILED(cls->GetMethod(method_name.value, 0, in_sig.put(), nullptr)) ||
+        !in_sig) {
+      return false;
+    }
+    ComRef<IWbemClassObject> in_params;
+    if (FAILED(in_sig->SpawnInstance(0, in_params.put())) || !in_params) {
+      return false;
+    }
+    VARIANT v_timeout;
+    VariantInit(&v_timeout);
+    v_timeout.vt = VT_I4;
+    v_timeout.lVal = 0;
+    (void)in_params->Put(L"Timeout", 0, &v_timeout, CIM_UINT32);
+    VariantClear(&v_timeout);
+
+    VARIANT v_bright;
+    VariantInit(&v_bright);
+    v_bright.vt = VT_UI1;
+    v_bright.bVal = pct;
+    (void)in_params->Put(L"Brightness", 0, &v_bright, CIM_UINT8);
+    VariantClear(&v_bright);
+
+    BstrGuard lang(L"WQL");
+    BstrGuard query(
+        L"SELECT __RELPATH FROM WmiMonitorBrightnessMethods WHERE Active=TRUE");
+    ComRef<IEnumWbemClassObject> enumerator;
+    if (FAILED(wmi_services_->ExecQuery(
+            lang.value, query.value,
+            WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY, nullptr,
+            enumerator.put())) ||
+        !enumerator) {
+      return false;
+    }
+    bool ok = false;
+    while (true) {
+      ComRef<IWbemClassObject> inst;
+      ULONG returned = 0;
+      if (enumerator->Next(1500, 1, inst.put(), &returned) != S_OK ||
+          returned == 0 || !inst) {
+        break;
+      }
+      VARIANT v_path;
+      VariantInit(&v_path);
+      if (SUCCEEDED(inst->Get(L"__RELPATH", 0, &v_path, nullptr, nullptr)) &&
+          v_path.vt == VT_BSTR && v_path.bstrVal != nullptr) {
+        if (SUCCEEDED(wmi_services_->ExecMethod(
+                v_path.bstrVal, method_name.value, 0, nullptr, in_params.get(),
+                nullptr, nullptr))) {
+          ok = true;
+        }
+      }
+      VariantClear(&v_path);
+    }
+    return ok;
+  }
+
+  bool ensure_dxva2() {
+    if (get_bright_ != nullptr && set_bright_ != nullptr) {
+      return true;
+    }
+    if (dxva2_attempted_) {
+      return false;
+    }
+    dxva2_attempted_ = true;
+    dxva2_ = LoadLibraryW(L"dxva2.dll");
+    if (dxva2_ == nullptr) {
+      return false;
+    }
+    get_num_pm_ = reinterpret_cast<GetNumPmFn>(
+        GetProcAddress(dxva2_, "GetNumberOfPhysicalMonitorsFromHMONITOR"));
+    get_pm_ = reinterpret_cast<GetPmFn>(
+        GetProcAddress(dxva2_, "GetPhysicalMonitorsFromHMONITOR"));
+    get_bright_ = reinterpret_cast<GetBrightFn>(
+        GetProcAddress(dxva2_, "GetMonitorBrightness"));
+    set_bright_ = reinterpret_cast<SetBrightFn>(
+        GetProcAddress(dxva2_, "SetMonitorBrightness"));
+    destroy_pm_ = reinterpret_cast<DestroyPmFn>(
+        GetProcAddress(dxva2_, "DestroyPhysicalMonitors"));
+    return get_num_pm_ != nullptr && get_pm_ != nullptr &&
+           get_bright_ != nullptr && set_bright_ != nullptr &&
+           destroy_pm_ != nullptr;
+  }
+
+  static std::vector<HMONITOR> enumerate_monitors_primary_first() {
+    struct Entry {
+      HMONITOR hmon;
+      bool primary;
+    };
+    std::vector<Entry> entries;
+    EnumDisplayMonitors(
+        nullptr, nullptr,
+        [](HMONITOR hmon, HDC, LPRECT, LPARAM lparam) -> BOOL {
+          MONITORINFO info{};
+          info.cbSize = sizeof(info);
+          bool is_primary = false;
+          if (GetMonitorInfoW(hmon, &info)) {
+            is_primary = (info.dwFlags & MONITORINFOF_PRIMARY) != 0;
+          }
+          auto* out = reinterpret_cast<std::vector<Entry>*>(lparam);
+          out->push_back(Entry{hmon, is_primary});
+          return TRUE;
+        },
+        reinterpret_cast<LPARAM>(&entries));
+    std::stable_sort(entries.begin(), entries.end(),
+                     [](const Entry& a, const Entry& b) {
+                       return a.primary && !b.primary;
+                     });
+    std::vector<HMONITOR> result;
+    result.reserve(entries.size());
+    for (const auto& e : entries) {
+      result.push_back(e.hmon);
+    }
+    return result;
+  }
+
+  bool read_ddcci(std::uint8_t& out_pct) {
+    if (!ensure_dxva2()) {
+      return false;
+    }
+    for (HMONITOR hmon : enumerate_monitors_primary_first()) {
+      DWORD count = 0;
+      if (!get_num_pm_(hmon, &count) || count == 0 || count > 16) {
+        continue;
+      }
+      std::vector<LocalPhysicalMonitor> pms(count);
+      if (!get_pm_(hmon, count, pms.data())) {
+        continue;
+      }
+      bool found = false;
+      for (DWORD i = 0; i < count; ++i) {
+        DWORD min_b = 0, cur_b = 0, max_b = 0;
+        if (get_bright_(pms[i].hPhysicalMonitor, &min_b, &cur_b, &max_b) &&
+            max_b > min_b) {
+          const double ratio = static_cast<double>(cur_b - min_b) /
+                               static_cast<double>(max_b - min_b);
+          out_pct = static_cast<std::uint8_t>(
+              std::clamp(std::lround(ratio * 100.0), 0L, 100L));
+          found = true;
+          break;
+        }
+      }
+      destroy_pm_(count, pms.data());
+      if (found) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  bool set_ddcci(std::uint8_t pct) {
+    if (!ensure_dxva2()) {
+      return false;
+    }
+    bool any_ok = false;
+    for (HMONITOR hmon : enumerate_monitors_primary_first()) {
+      DWORD count = 0;
+      if (!get_num_pm_(hmon, &count) || count == 0 || count > 16) {
+        continue;
+      }
+      std::vector<LocalPhysicalMonitor> pms(count);
+      if (!get_pm_(hmon, count, pms.data())) {
+        continue;
+      }
+      for (DWORD i = 0; i < count; ++i) {
+        DWORD min_b = 0, cur_b = 0, max_b = 0;
+        if (get_bright_(pms[i].hPhysicalMonitor, &min_b, &cur_b, &max_b) &&
+            max_b > min_b) {
+          const DWORD target = static_cast<DWORD>(
+              min_b + std::lround(static_cast<double>(max_b - min_b) *
+                                  static_cast<double>(pct) / 100.0));
+          if (set_bright_(pms[i].hPhysicalMonitor, target)) {
+            any_ok = true;
+          }
+        }
+      }
+      destroy_pm_(count, pms.data());
+    }
+    return any_ok;
+  }
+
+  ComRef<IWbemServices> wmi_services_;
+  HMODULE dxva2_{nullptr};
+  bool dxva2_attempted_{false};
+  bool probed_ddcci_{false};
+  bool has_wmi_{false};
+  bool has_ddcci_{false};
+  GetNumPmFn get_num_pm_{nullptr};
+  GetPmFn get_pm_{nullptr};
+  GetBrightFn get_bright_{nullptr};
+  SetBrightFn set_bright_{nullptr};
+  DestroyPmFn destroy_pm_{nullptr};
+};
+
 #endif  // _WIN32
 
 }  // namespace
@@ -1265,6 +1756,7 @@ struct TouchBarCoordinator::Impl {
     std::uint32_t track_id{0};
     std::vector<LyricLine> lines;
     std::uint32_t matched_duration_ms{0};
+    std::string cover_url;
     bool is_plain_fallback{false};
     bool fetched{false};
   };
@@ -1274,11 +1766,15 @@ struct TouchBarCoordinator::Impl {
 
   void stop() {
     stop_flag_.store(true, std::memory_order_release);
+    brightness_cv_.notify_all();
     if (smtc_thread_.joinable()) {
       smtc_thread_.join();
     }
     if (lyrics_thread_.joinable()) {
       lyrics_thread_.join();
+    }
+    if (brightness_thread_.joinable()) {
+      brightness_thread_.join();
     }
   }
 
@@ -1290,6 +1786,7 @@ struct TouchBarCoordinator::Impl {
       workers_started_ = true;
       smtc_thread_ = std::thread([this] { smtc_worker_loop(); });
       lyrics_thread_ = std::thread([this] { lyrics_worker_loop(); });
+      brightness_thread_ = std::thread([this] { brightness_worker_loop(); });
     }
 #endif
   }
@@ -1329,16 +1826,108 @@ struct TouchBarCoordinator::Impl {
   }
 
 #ifdef _WIN32
-  void smtc_worker_loop() {
-#if DESKMATE_HAVE_CPPWINRT
-    try {
-      winrt::init_apartment(winrt::apartment_type::multi_threaded);
-    } catch (...) {
-    }
-    (void)CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+  static bool probe_window_title_fallback(TouchBarMediaStateMessage& out_next) {
+    struct PlayerProbe {
+      std::string exe_name;
+      std::string window_title;
+    };
+    std::vector<PlayerProbe> probes;
+    EnumWindows(
+        [](HWND hwnd, LPARAM lparam) -> BOOL {
+          if (!IsWindowVisible(hwnd)) {
+            return TRUE;
+          }
+          wchar_t title_buf[512] = {};
+          const int title_len = GetWindowTextW(hwnd, title_buf, 512);
+          if (title_len <= 0) {
+            return TRUE;
+          }
+          DWORD pid = 0;
+          GetWindowThreadProcessId(hwnd, &pid);
+          if (pid == 0) {
+            return TRUE;
+          }
+          HANDLE proc =
+              OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+          if (proc == nullptr) {
+            return TRUE;
+          }
+          wchar_t exe_buf[MAX_PATH] = {};
+          DWORD exe_len = MAX_PATH;
+          const BOOL ok = QueryFullProcessImageNameW(proc, 0, exe_buf, &exe_len);
+          CloseHandle(proc);
+          if (!ok || exe_len == 0) {
+            return TRUE;
+          }
+          std::filesystem::path p(exe_buf);
+          std::string exe = to_lower_ascii(wide_to_utf8(p.filename().c_str()));
+          static constexpr const char* kKnownExes[] = {
+              "sodamusic.exe", "cloudmusic.exe", "qqmusic.exe", "kugou.exe",
+              "kwmusic.exe", "spotify.exe", "applemusic.exe", "foobar2000.exe",
+              "vlc.exe", "lx-music-desktop.exe", "yesplaymusic.exe"};
+          bool is_player = false;
+          for (const char* known : kKnownExes) {
+            if (exe == known) {
+              is_player = true;
+              break;
+            }
+          }
+          if (!is_player) {
+            return TRUE;
+          }
+          auto* out = reinterpret_cast<std::vector<PlayerProbe>*>(lparam);
+          out->push_back(
+              PlayerProbe{std::move(exe), trim_utf8(wide_to_utf8(title_buf))});
+          return TRUE;
+        },
+        reinterpret_cast<LPARAM>(&probes));
 
-    winrt::Windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager
-        manager{nullptr};
+    for (const auto& probe : probes) {
+      std::string cleaned = probe.window_title;
+      const std::string friendly = friendly_media_source_name(probe.exe_name);
+      for (const char* sep : {" - ", " \xe2\x80\x94 ", " | "}) {
+        const std::string suffix = std::string(sep) + friendly;
+        if (cleaned.size() > suffix.size() &&
+            cleaned.compare(cleaned.size() - suffix.size(), suffix.size(),
+                            suffix) == 0) {
+          cleaned.resize(cleaned.size() - suffix.size());
+          cleaned = trim_utf8(cleaned);
+        }
+      }
+      if (cleaned.empty() || cleaned == friendly) {
+        continue;
+      }
+      std::string title = cleaned;
+      std::string artist;
+      for (const char* sep : {" - ", " \xe2\x80\x94 ", " \xc2\xb7 "}) {
+        const std::size_t pos = cleaned.find(sep);
+        if (pos != std::string::npos && pos > 0) {
+          title = trim_utf8(std::string_view(cleaned).substr(0, pos));
+          artist = trim_utf8(
+              std::string_view(cleaned).substr(pos + std::strlen(sep)));
+          break;
+        }
+      }
+      if (!title.empty()) {
+        out_next = TouchBarMediaStateMessage{};
+        out_next.playback_state = TouchBarPlaybackState::Playing;
+        out_next.playback_rate_x1000 = 1000U;
+        out_next.title = std::move(title);
+        out_next.artist = std::move(artist);
+        out_next.source_app = friendly;
+        out_next.anchor_host_us = steady_now_us();
+        out_next.track_id = fnv1a_32(out_next.title + "|" + out_next.artist + "|0");
+        return true;
+      }
+    }
+    return false;
+  }
+
+  void smtc_worker_loop() {
+    (void)CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    smtc_abi::WinRtRuntime rt;
+    const bool winrt_ready = rt.load();
+    smtc_abi::DmSessionManager* manager = nullptr;
     std::uint32_t last_thumb_track_id = 0;
 
     while (!stop_flag_.load(std::memory_order_acquire)) {
@@ -1347,17 +1936,8 @@ struct TouchBarCoordinator::Impl {
         continue;
       }
 
-      if (manager == nullptr) {
-        try {
-          manager =
-              winrt::Windows::Media::Control::
-                  GlobalSystemMediaTransportControlsSessionManager::
-                      RequestAsync()
-                          .get();
-        } catch (...) {
-          std::this_thread::sleep_for(std::chrono::milliseconds(800));
-          continue;
-        }
+      if (winrt_ready && manager == nullptr) {
+        manager = smtc_abi::request_session_manager(rt, stop_flag_);
       }
 
       // Execute any queued SMTC media actions first.
@@ -1367,89 +1947,148 @@ struct TouchBarCoordinator::Impl {
         actions.swap(pending_smtc_actions_);
       }
 
-      try {
-        auto session = manager.GetCurrentSession();
-        if (session == nullptr) {
-          // Fallback to media keys if user pressed a media action with no SMTC
-          // session active.
-          for (const auto& act : actions) {
-            execute_media_key_fallback(act.kind);
-          }
-          std::lock_guard lock(media_mutex_);
-          if (media_state_.playback_state != TouchBarPlaybackState::Stopped) {
-            media_state_ = TouchBarMediaStateMessage{};
-            media_state_.playback_state = TouchBarPlaybackState::Stopped;
-            media_version_++;
-          }
-          std::this_thread::sleep_for(std::chrono::milliseconds(350));
-          continue;
+      smtc_abi::DmSession* session = nullptr;
+      if (manager != nullptr) {
+        if (FAILED(manager->GetCurrentSession(&session))) {
+          session = nullptr;
+          manager->Release();
+          manager = nullptr;
         }
+      }
 
+      if (session != nullptr) {
         for (const auto& act : actions) {
           bool handled = false;
-          try {
-            switch (act.kind) {
-              case TouchBarActionKind::MediaPlayPause:
-                handled = session.TryTogglePlayPauseAsync().get();
-                break;
-              case TouchBarActionKind::MediaNext:
-                handled = session.TrySkipNextAsync().get();
-                break;
-              case TouchBarActionKind::MediaPrev:
-                handled = session.TrySkipPreviousAsync().get();
-                break;
-              case TouchBarActionKind::MediaSeekMs: {
-                const std::int64_t ticks =
-                    static_cast<std::int64_t>(std::max(0, act.param_i32)) *
-                    10000LL;
-                handled = session.TryChangePlaybackPositionAsync(ticks).get();
-                break;
-              }
-              default:
-                break;
+          smtc_abi::DmIAsyncOperation<unsigned char>* op = nullptr;
+          HRESULT ahr = E_FAIL;
+          switch (act.kind) {
+            case TouchBarActionKind::MediaPlayPause:
+              ahr = session->TryTogglePlayPauseAsync(&op);
+              break;
+            case TouchBarActionKind::MediaNext:
+              ahr = session->TrySkipNextAsync(&op);
+              break;
+            case TouchBarActionKind::MediaPrev:
+              ahr = session->TrySkipPreviousAsync(&op);
+              break;
+            case TouchBarActionKind::MediaSeekMs: {
+              const std::int64_t ticks =
+                  static_cast<std::int64_t>(std::max(0, act.param_i32)) *
+                  10000LL;
+              ahr = session->TryChangePlaybackPositionAsync(ticks, &op);
+              break;
             }
-          } catch (...) {
-            handled = false;
+            default:
+              break;
+          }
+          if (SUCCEEDED(ahr) && op != nullptr) {
+            unsigned char res_bool = 0;
+            if (smtc_abi::await_async_operation(op, res_bool, stop_flag_,
+                                                1200)) {
+              handled = (res_bool != 0);
+            }
+            op->Release();
           }
           if (!handled) {
             execute_media_key_fallback(act.kind);
           }
         }
 
-        auto props = session.TryGetMediaPropertiesAsync().get();
-        auto pb = session.GetPlaybackInfo();
-        auto tl = session.GetTimelineProperties();
-
         TouchBarMediaStateMessage next{};
-        const std::string title =
-            trim_utf8(wide_to_utf8(props.Title().c_str()));
-        const std::string artist =
-            trim_utf8(wide_to_utf8(props.Artist().c_str()));
-        const std::string album =
-            trim_utf8(wide_to_utf8(props.AlbumTitle().c_str()));
-        const std::string raw_src =
-            wide_to_utf8(session.SourceAppUserModelId().c_str());
-        next.title = title;
-        next.artist = artist;
-        next.album = album;
+        std::string raw_src;
+        {
+          smtc_abi::DmHString hs = nullptr;
+          if (SUCCEEDED(session->get_SourceAppUserModelId(&hs)) &&
+              hs != nullptr) {
+            raw_src = wide_to_utf8(rt.hstring_to_wstring_and_delete(hs));
+          }
+        }
         next.source_app = friendly_media_source_name(raw_src);
 
-        using SmtcStatus =
-            winrt::Windows::Media::Control::GlobalSystemMediaTransportControlsSessionPlaybackStatus;
-        const auto status = pb.PlaybackStatus();
-        if (status == SmtcStatus::Playing) {
-          next.playback_state = TouchBarPlaybackState::Playing;
-        } else if (status == SmtcStatus::Paused) {
-          next.playback_state = TouchBarPlaybackState::Paused;
-        } else if (status == SmtcStatus::Changing) {
-          next.playback_state = TouchBarPlaybackState::Buffering;
-        } else {
-          next.playback_state = TouchBarPlaybackState::Stopped;
+        // Media properties (Title, Artist, AlbumTitle, Thumbnail)
+        smtc_abi::DmIRandomAccessStreamReference* thumb_ref = nullptr;
+        {
+          smtc_abi::DmIAsyncOperation<smtc_abi::DmSessionMediaProperties*>*
+              props_op = nullptr;
+          if (SUCCEEDED(session->TryGetMediaPropertiesAsync(&props_op)) &&
+              props_op != nullptr) {
+            smtc_abi::DmSessionMediaProperties* props = nullptr;
+            if (smtc_abi::await_async_operation(props_op, props, stop_flag_,
+                                                1200) &&
+                props != nullptr) {
+              auto read_hstr =
+                  [&](HRESULT (STDMETHODCALLTYPE smtc_abi::DmSessionMediaProperties::*fn)(
+                      smtc_abi::DmHString*)) -> std::string {
+                smtc_abi::DmHString hs = nullptr;
+                if (SUCCEEDED((props->*fn)(&hs)) && hs != nullptr) {
+                  return trim_utf8(
+                      wide_to_utf8(rt.hstring_to_wstring_and_delete(hs)));
+                }
+                return {};
+              };
+              next.title =
+                  read_hstr(&smtc_abi::DmSessionMediaProperties::get_Title);
+              next.artist =
+                  read_hstr(&smtc_abi::DmSessionMediaProperties::get_Artist);
+              next.album = read_hstr(
+                  &smtc_abi::DmSessionMediaProperties::get_AlbumTitle);
+              if (next.artist.empty()) {
+                next.artist = read_hstr(
+                    &smtc_abi::DmSessionMediaProperties::get_AlbumArtist);
+              }
+              (void)props->get_Thumbnail(&thumb_ref);
+              props->Release();
+            }
+            props_op->Release();
+          }
         }
 
+        // Playback info (status, rate, controls)
         double rate = 1.0;
-        if (auto opt_rate = pb.PlaybackRate()) {
-          rate = opt_rate.Value();
+        {
+          smtc_abi::DmSessionPlaybackInfo* pb = nullptr;
+          if (SUCCEEDED(session->GetPlaybackInfo(&pb)) && pb != nullptr) {
+            std::int32_t status = 3;
+            if (SUCCEEDED(pb->get_PlaybackStatus(&status))) {
+              if (status == 4) {
+                next.playback_state = TouchBarPlaybackState::Playing;
+              } else if (status == 5) {
+                next.playback_state = TouchBarPlaybackState::Paused;
+              } else if (status == 2) {
+                next.playback_state = TouchBarPlaybackState::Buffering;
+              } else {
+                next.playback_state = TouchBarPlaybackState::Stopped;
+              }
+            }
+            smtc_abi::DmIReferenceDouble* rate_ref = nullptr;
+            if (SUCCEEDED(pb->get_PlaybackRate(&rate_ref)) &&
+                rate_ref != nullptr) {
+              double val = 1.0;
+              if (SUCCEEDED(rate_ref->get_Value(&val)) && val > 0.01) {
+                rate = val;
+              }
+              rate_ref->Release();
+            }
+            smtc_abi::DmSessionPlaybackControls* controls = nullptr;
+            if (SUCCEEDED(pb->get_Controls(&controls)) && controls != nullptr) {
+              unsigned char flag = 0;
+              if (SUCCEEDED(controls->get_IsNextEnabled(&flag)) && flag != 0) {
+                next.media_flags |= deskmate::protocol::kTbMediaFlagCanNext;
+              }
+              flag = 0;
+              if (SUCCEEDED(controls->get_IsPreviousEnabled(&flag)) &&
+                  flag != 0) {
+                next.media_flags |= deskmate::protocol::kTbMediaFlagCanPrev;
+              }
+              flag = 0;
+              if (SUCCEEDED(controls->get_IsPlaybackPositionEnabled(&flag)) &&
+                  flag != 0) {
+                next.media_flags |= deskmate::protocol::kTbMediaFlagCanSeek;
+              }
+              controls->Release();
+            }
+            pb->Release();
+          }
         }
         next.playback_rate_x1000 =
             (next.playback_state == TouchBarPlaybackState::Playing)
@@ -1457,34 +2096,42 @@ struct TouchBarCoordinator::Impl {
                       std::clamp(std::lround(rate * 1000.0), 0L, 4000L))
                 : 0U;
 
-        auto controls = pb.Controls();
-        if (controls.IsNextEnabled()) {
-          next.media_flags |= deskmate::protocol::kTbMediaFlagCanNext;
+        // Timeline properties (Position, EndTime, LastUpdatedTime)
+        std::int64_t end_ticks = 0;
+        std::int64_t pos_ticks = 0;
+        std::int64_t last_upd_ticks = 0;
+        {
+          smtc_abi::DmSessionTimelineProperties* tl = nullptr;
+          if (SUCCEEDED(session->GetTimelineProperties(&tl)) && tl != nullptr) {
+            (void)tl->get_EndTime(&end_ticks);
+            (void)tl->get_Position(&pos_ticks);
+            (void)tl->get_LastUpdatedTime(&last_upd_ticks);
+            tl->Release();
+          }
         }
-        if (controls.IsPreviousEnabled()) {
-          next.media_flags |= deskmate::protocol::kTbMediaFlagCanPrev;
-        }
-        if (controls.IsPlaybackPositionEnabled()) {
-          next.media_flags |= deskmate::protocol::kTbMediaFlagCanSeek;
-        }
+        session->Release();
 
-        const auto end_ticks = tl.EndTime().count();
-        const auto pos_ticks = tl.Position().count();
+        const bool has_smtc_timeline = (end_ticks > 0 || pos_ticks > 0);
         const std::uint32_t duration_ms =
-            end_ticks > 0 ? static_cast<std::uint32_t>(end_ticks / 10000LL) : 0U;
+            end_ticks > 0 ? static_cast<std::uint32_t>(end_ticks / 10000LL)
+                          : 0U;
         std::uint32_t pos_ms =
-            pos_ticks > 0 ? static_cast<std::uint32_t>(pos_ticks / 10000LL) : 0U;
+            pos_ticks > 0 ? static_cast<std::uint32_t>(pos_ticks / 10000LL)
+                          : 0U;
 
         // Extrapolate from SMTC LastUpdatedTime (Windows FILETIME 100ns ticks).
-        if (next.playback_state == TouchBarPlaybackState::Playing) {
-          const auto last_upd = tl.LastUpdatedTime();
-          const auto now_winrt = winrt::clock::now();
-          if (now_winrt > last_upd) {
-            const auto elapsed_ms =
-                std::chrono::duration_cast<std::chrono::milliseconds>(
-                    now_winrt - last_upd)
-                    .count();
-            if (elapsed_ms > 0 && elapsed_ms < 3'600'000) {
+        if (has_smtc_timeline &&
+            next.playback_state == TouchBarPlaybackState::Playing &&
+            last_upd_ticks > 0) {
+          FILETIME now_ft{};
+          GetSystemTimeAsFileTime(&now_ft);
+          const std::int64_t now_ticks =
+              static_cast<std::int64_t>(
+                  (static_cast<std::uint64_t>(now_ft.dwHighDateTime) << 32U) |
+                  static_cast<std::uint64_t>(now_ft.dwLowDateTime));
+          if (now_ticks > last_upd_ticks) {
+            const std::int64_t elapsed_ms = (now_ticks - last_upd_ticks) / 10000LL;
+            if (elapsed_ms > 0 && elapsed_ms < 3'600'000LL) {
               pos_ms = static_cast<std::uint32_t>(
                   pos_ms +
                   static_cast<std::int64_t>(
@@ -1500,252 +2147,188 @@ struct TouchBarCoordinator::Impl {
         next.anchor_host_us = steady_now_us();
 
         const std::string track_key =
-            title + "|" + artist + "|" + std::to_string(duration_ms / 1000U);
-        next.track_id = title.empty() ? 0U : fnv1a_32(track_key);
+            next.title + "|" + next.artist + "|" +
+            std::to_string(duration_ms / 1000U);
+        next.track_id = next.title.empty() ? 0U : fnv1a_32(track_key);
 
-        // Fetch thumbnail once per track_id.
-        if (next.track_id != 0U && next.track_id != last_thumb_track_id) {
-          last_thumb_track_id = next.track_id;
-          try {
-            auto thumb_ref = props.Thumbnail();
-            if (thumb_ref != nullptr) {
-              auto stream = thumb_ref.OpenReadAsync().get();
-              const auto sz = stream.Size();
-              if (sz > 0 && sz < 8 * 1024 * 1024) {
-                winrt::Windows::Storage::Streams::Buffer buf(
-                    static_cast<std::uint32_t>(sz));
-                stream
-                    .ReadAsync(
-                        buf, static_cast<std::uint32_t>(sz),
-                        winrt::Windows::Storage::Streams::InputStreamOptions::
-                            None)
-                    .get();
-                std::vector<std::uint8_t> raw(buf.Length());
-                std::memcpy(raw.data(), buf.data(), buf.Length());
-                TouchBarMediaArtMessage art{};
-                art.track_id = next.track_id;
-                if (compress_thumbnail_to_64px_jpeg(raw, 64, art)) {
-                  std::lock_guard lock(media_mutex_);
-                  media_art_ = std::move(art);
-                }
+        // Fetch SMTC thumbnail once per track_id.
+        if (thumb_ref != nullptr) {
+          if (next.track_id != 0U && next.track_id != last_thumb_track_id) {
+            last_thumb_track_id = next.track_id;
+            std::vector<std::uint8_t> raw;
+            if (smtc_abi::read_thumbnail_bytes(rt, thumb_ref, stop_flag_,
+                                               raw)) {
+              TouchBarMediaArtMessage art{};
+              art.track_id = next.track_id;
+              if (compress_thumbnail_to_64px_jpeg(raw, 64, art)) {
+                std::lock_guard lock(media_mutex_);
+                media_art_ = std::move(art);
               }
             }
-          } catch (...) {
           }
+          thumb_ref->Release();
         }
 
-        // Trigger async lyrics lookup when track changes.
-        bool request_lyrics = false;
         {
           std::lock_guard lock(media_mutex_);
-          if (media_art_.has_value() && media_art_->track_id == next.track_id) {
+          const bool track_changed = (media_state_.track_id != next.track_id);
+          if (track_changed) {
+            if (media_art_.has_value() &&
+                media_art_->track_id != next.track_id) {
+              media_art_.reset();
+            }
+            if (lyrics_.track_id != next.track_id) {
+              lyrics_ = LyricsResult{};
+            }
+            if (next.track_id == 0U) {
+              last_thumb_track_id = 0;
+              pending_lyrics_track_id_ = 0;
+              last_fetched_lyrics_id_ = 0;
+            }
+          } else if (!has_smtc_timeline && next.track_id != 0U) {
+            // Sparse-timeline SMTC player fallback: preserve local clock
+            // extrapolation and lyrics-matched duration.
+            if (media_state_.playback_state == TouchBarPlaybackState::Playing &&
+                next.playback_state == TouchBarPlaybackState::Playing &&
+                media_state_.anchor_host_us > 0U &&
+                next.anchor_host_us >= media_state_.anchor_host_us) {
+              const std::uint64_t elapsed_ms =
+                  (next.anchor_host_us - media_state_.anchor_host_us) / 1000ULL;
+              const std::uint64_t est_pos =
+                  static_cast<std::uint64_t>(media_state_.position_ms) +
+                  elapsed_ms;
+              next.position_ms =
+                  media_state_.duration_ms > 0U
+                      ? static_cast<std::uint32_t>(std::min<std::uint64_t>(
+                            media_state_.duration_ms, est_pos))
+                      : static_cast<std::uint32_t>(est_pos);
+            } else {
+              next.position_ms = media_state_.position_ms;
+            }
+            next.duration_ms = media_state_.duration_ms;
+          }
+
+          if (media_art_.has_value() &&
+              media_art_->track_id == next.track_id) {
             next.media_flags |= deskmate::protocol::kTbMediaFlagHasArt;
           }
-          if (lyrics_.track_id == next.track_id && !lyrics_.lines.empty()) {
-            next.media_flags |= deskmate::protocol::kTbMediaFlagHasLyrics;
+          if (lyrics_.track_id == next.track_id) {
+            if (!lyrics_.lines.empty()) {
+              next.media_flags |= deskmate::protocol::kTbMediaFlagHasLyrics;
+            }
+            if (next.duration_ms == 0U && lyrics_.matched_duration_ms > 0U) {
+              next.duration_ms = lyrics_.matched_duration_ms;
+            }
           }
-          const bool changed =
-              media_state_.track_id != next.track_id ||
-              media_state_.playback_state != next.playback_state ||
-              media_state_.media_flags != next.media_flags ||
-              media_state_.title != next.title ||
-              media_state_.artist != next.artist ||
+          const bool pos_jumped =
+              has_smtc_timeline &&
               std::abs(static_cast<std::int64_t>(media_state_.position_ms) -
                        static_cast<std::int64_t>(next.position_ms)) > 600;
+          const bool changed =
+              track_changed ||
+              media_state_.playback_state != next.playback_state ||
+              media_state_.media_flags != next.media_flags ||
+              media_state_.duration_ms != next.duration_ms ||
+              media_state_.title != next.title ||
+              media_state_.artist != next.artist || pos_jumped;
           if (next.track_id != 0U && next.track_id != pending_lyrics_track_id_ &&
               next.track_id != lyrics_.track_id) {
             pending_lyrics_track_id_ = next.track_id;
             pending_lyrics_title_ = next.title;
             pending_lyrics_artist_ = next.artist;
             pending_lyrics_duration_ms_ = next.duration_ms;
-            request_lyrics = true;
           }
           media_state_ = std::move(next);
           if (changed) {
             media_version_++;
           }
         }
-        (void)request_lyrics;
-      } catch (...) {
-        manager = nullptr;
+      } else {
+        // No active SMTC session: forward media actions via VK_MEDIA_* and
+        // fall back to window-title probing for legacy non-SMTC players.
+        for (const auto& act : actions) {
+          execute_media_key_fallback(act.kind);
+        }
+        TouchBarMediaStateMessage next{};
+        next.playback_state = TouchBarPlaybackState::Stopped;
+        const bool found = probe_window_title_fallback(next);
+        {
+          std::lock_guard lock(media_mutex_);
+          const bool track_changed = (media_state_.track_id != next.track_id);
+          if (track_changed) {
+            media_art_.reset();
+            lyrics_ = LyricsResult{};
+            last_thumb_track_id = 0;
+            if (!found) {
+              pending_lyrics_track_id_ = 0;
+              last_fetched_lyrics_id_ = 0;
+            }
+          } else if (found && next.track_id != 0U) {
+            if (media_state_.playback_state == TouchBarPlaybackState::Playing &&
+                media_state_.anchor_host_us > 0U &&
+                next.anchor_host_us >= media_state_.anchor_host_us) {
+              const std::uint64_t elapsed_ms =
+                  (next.anchor_host_us - media_state_.anchor_host_us) / 1000ULL;
+              const std::uint64_t est_pos =
+                  static_cast<std::uint64_t>(media_state_.position_ms) +
+                  elapsed_ms;
+              next.position_ms =
+                  media_state_.duration_ms > 0U
+                      ? static_cast<std::uint32_t>(std::min<std::uint64_t>(
+                            media_state_.duration_ms, est_pos))
+                      : static_cast<std::uint32_t>(est_pos);
+            } else {
+              next.position_ms = media_state_.position_ms;
+            }
+            next.duration_ms = media_state_.duration_ms;
+          }
+          if (lyrics_.track_id == next.track_id) {
+            if (!lyrics_.lines.empty()) {
+              next.media_flags |= deskmate::protocol::kTbMediaFlagHasLyrics;
+            }
+            if (next.duration_ms == 0U && lyrics_.matched_duration_ms > 0U) {
+              next.duration_ms = lyrics_.matched_duration_ms;
+            }
+          }
+          if (media_art_.has_value() &&
+              media_art_->track_id == next.track_id) {
+            next.media_flags |= deskmate::protocol::kTbMediaFlagHasArt;
+          }
+          const bool changed =
+              track_changed ||
+              media_state_.playback_state != next.playback_state ||
+              media_state_.media_flags != next.media_flags ||
+              media_state_.duration_ms != next.duration_ms ||
+              media_state_.title != next.title ||
+              media_state_.artist != next.artist;
+          if (found && next.track_id != 0U &&
+              next.track_id != pending_lyrics_track_id_ &&
+              next.track_id != lyrics_.track_id) {
+            pending_lyrics_track_id_ = next.track_id;
+            pending_lyrics_title_ = next.title;
+            pending_lyrics_artist_ = next.artist;
+            pending_lyrics_duration_ms_ = 0;
+          }
+          media_state_ = std::move(next);
+          if (changed) {
+            media_version_++;
+          }
+        }
       }
 
-      std::this_thread::sleep_for(std::chrono::milliseconds(300));
+      std::this_thread::sleep_for(std::chrono::milliseconds(150));
     }
 
-    CoUninitialize();
-#else
-    (void)CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-
-    struct PlayerProbe {
-      std::string exe_name;
-      std::string window_title;
-    };
-
-    while (!stop_flag_.load(std::memory_order_acquire)) {
-      if (!any_subscribed_.load(std::memory_order_acquire)) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(300));
-        continue;
-      }
-
-      std::deque<SmtcAction> actions;
-      {
-        std::lock_guard lock(action_mutex_);
-        actions.swap(pending_smtc_actions_);
-      }
-      for (const auto& act : actions) {
-        execute_media_key_fallback(act.kind);
-      }
-
-      std::vector<PlayerProbe> probes;
-      EnumWindows(
-          [](HWND hwnd, LPARAM lparam) -> BOOL {
-            if (!IsWindowVisible(hwnd)) {
-              return TRUE;
-            }
-            wchar_t title_buf[512] = {};
-            const int title_len = GetWindowTextW(hwnd, title_buf, 512);
-            if (title_len <= 0) {
-              return TRUE;
-            }
-            DWORD pid = 0;
-            GetWindowThreadProcessId(hwnd, &pid);
-            if (pid == 0) {
-              return TRUE;
-            }
-            HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-            if (proc == nullptr) {
-              return TRUE;
-            }
-            wchar_t exe_buf[MAX_PATH] = {};
-            DWORD exe_len = MAX_PATH;
-            const BOOL ok = QueryFullProcessImageNameW(proc, 0, exe_buf, &exe_len);
-            CloseHandle(proc);
-            if (!ok || exe_len == 0) {
-              return TRUE;
-            }
-            std::filesystem::path p(exe_buf);
-            std::string exe = to_lower_ascii(wide_to_utf8(p.filename().c_str()));
-            static constexpr const char* kKnownExes[] = {
-                "sodamusic.exe", "cloudmusic.exe", "qqmusic.exe", "kugou.exe",
-                "kwmusic.exe", "spotify.exe", "applemusic.exe", "foobar2000.exe",
-                "vlc.exe", "lx-music-desktop.exe", "yesplaymusic.exe"
-            };
-            bool is_player = false;
-            for (const char* known : kKnownExes) {
-              if (exe == known) {
-                is_player = true;
-                break;
-              }
-            }
-            if (!is_player) {
-              return TRUE;
-            }
-            auto* out = reinterpret_cast<std::vector<PlayerProbe>*>(lparam);
-            out->push_back(PlayerProbe{std::move(exe), trim_utf8(wide_to_utf8(title_buf))});
-            return TRUE;
-          },
-          reinterpret_cast<LPARAM>(&probes));
-
-      TouchBarMediaStateMessage next{};
-      next.playback_state = TouchBarPlaybackState::Stopped;
-      for (const auto& probe : probes) {
-        std::string cleaned = probe.window_title;
-        const std::string friendly = friendly_media_source_name(probe.exe_name);
-        for (const char* sep : {" - ", " \xe2\x80\x94 ", " | "}) {
-          const std::string suffix = std::string(sep) + friendly;
-          if (cleaned.size() > suffix.size() &&
-              cleaned.compare(cleaned.size() - suffix.size(), suffix.size(), suffix) == 0) {
-            cleaned.resize(cleaned.size() - suffix.size());
-            cleaned = trim_utf8(cleaned);
-          }
-        }
-        if (cleaned.empty() || cleaned == friendly) {
-          continue;
-        }
-        std::string title = cleaned;
-        std::string artist;
-        for (const char* sep : {" - ", " \xe2\x80\x94 ", " \xc2\xb7 "}) {
-          const std::size_t pos = cleaned.find(sep);
-          if (pos != std::string::npos && pos > 0) {
-            title = trim_utf8(std::string_view(cleaned).substr(0, pos));
-            artist = trim_utf8(std::string_view(cleaned).substr(pos + std::strlen(sep)));
-            break;
-          }
-        }
-        if (!title.empty()) {
-          next.playback_state = TouchBarPlaybackState::Playing;
-          next.playback_rate_x1000 = 1000U;
-          next.title = std::move(title);
-          next.artist = std::move(artist);
-          next.source_app = friendly;
-          next.anchor_host_us = steady_now_us();
-          next.track_id = fnv1a_32(next.title + "|" + next.artist + "|0");
-          break;
-        }
-      }
-
-      {
-        std::lock_guard lock(media_mutex_);
-        const bool track_changed = (media_state_.track_id != next.track_id);
-        if (track_changed) {
-          media_art_.reset();
-        } else if (next.track_id != 0U) {
-          if (media_state_.playback_state == TouchBarPlaybackState::Playing &&
-              media_state_.anchor_host_us > 0U &&
-              next.anchor_host_us >= media_state_.anchor_host_us) {
-            const std::uint64_t elapsed_ms =
-                (next.anchor_host_us - media_state_.anchor_host_us) / 1000ULL;
-            const std::uint64_t est_pos =
-                static_cast<std::uint64_t>(media_state_.position_ms) + elapsed_ms;
-            next.position_ms = media_state_.duration_ms > 0U
-                                   ? static_cast<std::uint32_t>(std::min<std::uint64_t>(
-                                         media_state_.duration_ms, est_pos))
-                                   : static_cast<std::uint32_t>(est_pos);
-          } else {
-            next.position_ms = media_state_.position_ms;
-          }
-          next.duration_ms = media_state_.duration_ms;
-        }
-        if (lyrics_.track_id == next.track_id) {
-          if (!lyrics_.lines.empty()) {
-            next.media_flags |= deskmate::protocol::kTbMediaFlagHasLyrics;
-          }
-          if (next.duration_ms == 0U && lyrics_.matched_duration_ms > 0U) {
-            next.duration_ms = lyrics_.matched_duration_ms;
-          }
-        }
-        if (media_art_.has_value() && media_art_->track_id == next.track_id) {
-          next.media_flags |= deskmate::protocol::kTbMediaFlagHasArt;
-        }
-        const bool changed =
-            track_changed ||
-            media_state_.playback_state != next.playback_state ||
-            media_state_.media_flags != next.media_flags ||
-            media_state_.duration_ms != next.duration_ms ||
-            media_state_.title != next.title ||
-            media_state_.artist != next.artist;
-        if (next.track_id != 0U && next.track_id != pending_lyrics_track_id_ &&
-            next.track_id != lyrics_.track_id) {
-          pending_lyrics_track_id_ = next.track_id;
-          pending_lyrics_title_ = next.title;
-          pending_lyrics_artist_ = next.artist;
-          pending_lyrics_duration_ms_ = 0;
-        }
-        media_state_ = std::move(next);
-        if (changed) {
-          media_version_++;
-        }
-      }
-
-      std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    if (manager != nullptr) {
+      manager->Release();
+      manager = nullptr;
     }
-
+    rt.unload();
     CoUninitialize();
-#endif
   }
 
   void lyrics_worker_loop() {
+    (void)CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     while (!stop_flag_.load(std::memory_order_acquire)) {
       std::uint32_t target_id = 0;
       std::string title;
@@ -1769,6 +2352,8 @@ struct TouchBarCoordinator::Impl {
 
       LyricsResult result = fetch_lyrics_multi_source(target_id, title, artist,
                                                       duration_ms);
+      bool need_art_fallback = false;
+      std::string fallback_cover_url = result.cover_url;
       {
         std::lock_guard lock(media_mutex_);
         if (media_state_.track_id == target_id) {
@@ -1781,9 +2366,34 @@ struct TouchBarCoordinator::Impl {
             media_state_.media_flags |= deskmate::protocol::kTbMediaFlagHasLyrics;
             media_version_++;
           }
+          need_art_fallback = !fallback_cover_url.empty() &&
+                              (!media_art_.has_value() ||
+                               media_art_->track_id != target_id);
+        }
+      }
+      if (need_art_fallback) {
+        std::string fetch_url = fallback_cover_url;
+        if (fetch_url.find('?') == std::string::npos) {
+          fetch_url += "?param=128y128";
+        }
+        std::vector<std::uint8_t> raw;
+        if (http_get_url_bytes(fetch_url, raw)) {
+          TouchBarMediaArtMessage art{};
+          art.track_id = target_id;
+          if (compress_thumbnail_to_64px_jpeg(raw, 64, art)) {
+            std::lock_guard lock(media_mutex_);
+            if (media_state_.track_id == target_id &&
+                (!media_art_.has_value() ||
+                 media_art_->track_id != target_id)) {
+              media_art_ = std::move(art);
+              media_state_.media_flags |= deskmate::protocol::kTbMediaFlagHasArt;
+              media_version_++;
+            }
+          }
         }
       }
     }
+    CoUninitialize();
   }
 
   LyricsResult fetch_lyrics_multi_source(std::uint32_t track_id,
@@ -1931,7 +2541,12 @@ struct TouchBarCoordinator::Impl {
             headers);
       }
 
-      struct NetEaseCand { std::uint64_t id; int score; std::uint32_t dur_ms; };
+      struct NetEaseCand {
+        std::uint64_t id;
+        int score;
+        std::uint32_t dur_ms;
+        std::string cover_url;
+      };
       std::vector<NetEaseCand> cands;
       std::size_t pos = search_body.find("\"songs\"");
       while (pos != std::string::npos && cands.size() < 8) {
@@ -1941,9 +2556,16 @@ struct TouchBarCoordinator::Impl {
         const std::string ct = extract_json_string(search_body, "name", id_key).value_or("");
         auto dt_ms = extract_json_uint(search_body, "dt", id_key);
         if (!dt_ms.has_value()) dt_ms = extract_json_uint(search_body, "duration", id_key);
+        std::string pic_url;
+        const std::size_t next_slice_end = std::min(search_body.size(), id_key + 2048);
+        const std::string_view slice(search_body.data() + id_key, next_slice_end - id_key);
+        if (auto pu = extract_json_string(slice, "picUrl"); pu.has_value() && !pu->empty()) {
+          pic_url = *pu;
+        }
         if (song_id.has_value() && *song_id > 0) {
           cands.push_back(NetEaseCand{*song_id, score_candidate(ct, "", dt_ms.value_or(0)),
-                                      static_cast<std::uint32_t>(dt_ms.value_or(0))});
+                                      static_cast<std::uint32_t>(dt_ms.value_or(0)),
+                                      std::move(pic_url)});
         }
         pos = id_key + 4;
       }
@@ -1961,6 +2583,9 @@ struct TouchBarCoordinator::Impl {
               lrc.has_value() && parse_lrc(*lrc).size() >= 2) {
             found_lrc = *lrc;
             res.matched_duration_ms = cands[i].dur_ms;
+            if (res.cover_url.empty() && !cands[i].cover_url.empty()) {
+              res.cover_url = cands[i].cover_url;
+            }
             const std::size_t tlrc_pos = lyric_body.find("\"tlyric\"");
             if (tlrc_pos != std::string::npos) {
               if (auto tlrc = extract_json_string(lyric_body, "lyric", tlrc_pos);
@@ -2093,6 +2718,61 @@ struct TouchBarCoordinator::Impl {
     }
   }
 
+  void brightness_worker_loop() {
+    (void)CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    WindowsBrightnessBackend backend;
+    std::uint64_t next_poll_us = 0;
+
+    while (!stop_flag_.load(std::memory_order_acquire)) {
+      std::optional<std::uint8_t> target_pct;
+      {
+        std::unique_lock lock(brightness_mutex_);
+        if (!has_pending_brightness_) {
+          const auto wait_ms = any_subscribed_.load(std::memory_order_acquire)
+                                   ? std::chrono::milliseconds(500)
+                                   : std::chrono::milliseconds(1000);
+          brightness_cv_.wait_for(lock, wait_ms, [this] {
+            return stop_flag_.load(std::memory_order_acquire) ||
+                   has_pending_brightness_;
+          });
+        }
+        if (stop_flag_.load(std::memory_order_acquire)) {
+          break;
+        }
+        if (has_pending_brightness_) {
+          target_pct = pending_brightness_pct_;
+          has_pending_brightness_ = false;
+        }
+      }
+
+      if (target_pct.has_value()) {
+        if (backend.set(*target_pct)) {
+          cached_brightness_pct_.store(*target_pct, std::memory_order_release);
+          cached_brightness_valid_.store(true, std::memory_order_release);
+        }
+        next_poll_us = steady_now_us() + 2'000'000ULL;
+        continue;
+      }
+
+      if (!any_subscribed_.load(std::memory_order_acquire)) {
+        continue;
+      }
+      const std::uint64_t now_us = steady_now_us();
+      if (now_us >= next_poll_us &&
+          now_us >= brightness_holdoff_until_us_.load(std::memory_order_acquire)) {
+        std::uint8_t pct = 0;
+        if (backend.read(pct)) {
+          cached_brightness_pct_.store(pct, std::memory_order_release);
+          cached_brightness_valid_.store(true, std::memory_order_release);
+        }
+        next_poll_us = steady_now_us() + 3'000'000ULL;
+      }
+    }
+
+    backend.shutdown();
+    CoUninitialize();
+  }
+
   TouchBarSystemStateMessage collect_system_state() {
     TouchBarSystemStateMessage msg{};
     msg.host_epoch_ms = epoch_now_ms();
@@ -2160,6 +2840,12 @@ struct TouchBarCoordinator::Impl {
       if (muted) {
         msg.state_flags |= deskmate::protocol::kTbSysFlagMuted;
       }
+    }
+
+    // Display brightness (cached asynchronously by brightness_worker_loop)
+    if (cached_brightness_valid_.load(std::memory_order_acquire)) {
+      msg.brightness_pct = cached_brightness_pct_.load(std::memory_order_acquire);
+      msg.state_flags |= deskmate::protocol::kTbSysFlagBrightnessValid;
     }
 
     // CPU usage delta
@@ -2239,7 +2925,22 @@ struct TouchBarCoordinator::Impl {
       case TouchBarActionKind::TriggerScreenshot:
         send_virtual_key_combo({VK_LWIN, VK_LSHIFT, 'S'});
         break;
-      case TouchBarActionKind::SetBrightnessAbsolute:
+      case TouchBarActionKind::SetBrightnessAbsolute: {
+        const auto pct = static_cast<std::uint8_t>(
+            std::clamp<std::int32_t>(act.param_i32, 0, 100));
+        {
+          std::lock_guard lock(brightness_mutex_);
+          pending_brightness_pct_ = pct;
+          has_pending_brightness_ = true;
+        }
+        if (cached_brightness_valid_.load(std::memory_order_acquire)) {
+          cached_brightness_pct_.store(pct, std::memory_order_release);
+        }
+        brightness_holdoff_until_us_.store(steady_now_us() + 1'500'000ULL,
+                                           std::memory_order_release);
+        brightness_cv_.notify_one();
+        break;
+      }
       case TouchBarActionKind::ActivateApp:
       default:
         break;
@@ -2267,6 +2968,15 @@ struct TouchBarCoordinator::Impl {
   std::atomic<bool> stop_flag_{false};
   std::thread smtc_thread_;
   std::thread lyrics_thread_;
+  std::thread brightness_thread_;
+
+  std::mutex brightness_mutex_;
+  std::condition_variable brightness_cv_;
+  bool has_pending_brightness_{false};
+  std::uint8_t pending_brightness_pct_{0};
+  std::atomic<bool> cached_brightness_valid_{false};
+  std::atomic<std::uint8_t> cached_brightness_pct_{0xFF};
+  std::atomic<std::uint64_t> brightness_holdoff_until_us_{0};
 
   std::mutex action_mutex_;
   std::deque<SmtcAction> pending_smtc_actions_;
@@ -2533,8 +3243,16 @@ void TouchBarCoordinator::tick(std::uint64_t link_id, const SendFn& send) {
     if (sub_copy.last_spectrum_send_us == 0 ||
         (now_us >= sub_copy.last_spectrum_send_us &&
          (now_us - sub_copy.last_spectrum_send_us) >= interval_us)) {
+      std::uint32_t spec_track_id = 0;
+      bool spec_playing = false;
+      {
+        std::lock_guard lock(impl_->media_mutex_);
+        spec_track_id = impl_->media_state_.track_id;
+        spec_playing =
+            (impl_->media_state_.playback_state == TouchBarPlaybackState::Playing);
+      }
       if (auto spec = impl_->spectrum_.compute_frame(
-              sub_copy.config.spectrum_bands)) {
+              sub_copy.config.spectrum_bands, spec_track_id, spec_playing)) {
         if (auto encoded =
                 deskmate::protocol::encode_touch_bar_spectrum(*spec)) {
           send(ControlOpcode::TouchBarSpectrum, std::move(encoded.value()));

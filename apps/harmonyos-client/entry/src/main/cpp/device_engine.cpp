@@ -894,16 +894,31 @@ void DeviceEngine::DrainAudio()
     if (session_ == nullptr) {
         return;
     }
+    const auto now = std::chrono::steady_clock::now();
     auto frames = session_->take_audio_frames();
-    if (frames.empty()) {
-        return;
-    }
     if (session_->state() == SessionState::Paused) {
         if (audio_player_ != nullptr) {
-            audio_player_->ResetBuffer();
+            audio_player_->Close();
+            audio_player_.reset();
+        }
+        last_audio_frame_at_ = {};
+        std::lock_guard lock(mutex_);
+        audio_active_ = false;
+        return;
+    }
+    if (frames.empty()) {
+        if (audio_player_ != nullptr && audio_player_->IsOpen() &&
+            last_audio_frame_at_.time_since_epoch().count() != 0 &&
+            (now - last_audio_frame_at_) >= std::chrono::milliseconds(3000)) {
+            audio_player_->Close();
+            audio_player_.reset();
+            last_audio_frame_at_ = {};
+            std::lock_guard lock(mutex_);
+            audio_active_ = false;
         }
         return;
     }
+    bool pushed_any = false;
     for (const auto &received : frames) {
         if (received.frame.codec != protocol::AudioCodec::PcmS16Le ||
             received.frame.data.empty()) {
@@ -922,6 +937,12 @@ void DeviceEngine::DrainAudio()
         }
         audio_player_->Push(received.frame.data.data(),
                             received.frame.data.size());
+        pushed_any = true;
+    }
+    if (pushed_any) {
+        last_audio_frame_at_ = now;
+        std::lock_guard lock(mutex_);
+        audio_active_ = true;
     }
 }
 
@@ -1404,6 +1425,11 @@ void DeviceEngine::WorkerMain()
             audio_player_->Close();
             audio_player_.reset();
         }
+        last_audio_frame_at_ = {};
+        {
+            std::lock_guard lock(mutex_);
+            audio_active_ = false;
+        }
         session_.reset();
         if (rebuild && is_io_failure && (rebuilds + 1 > kMaxSessionRebuilds) &&
             !hung_up && !stop_requested_.load()) {
@@ -1479,6 +1505,11 @@ void DeviceEngine::WorkerMain()
         audio_player_->Close();
         audio_player_.reset();
     }
+    last_audio_frame_at_ = {};
+    {
+        std::lock_guard lock(mutex_);
+        audio_active_ = false;
+    }
     session_.reset();
     const int old_wake_fd = wake_fd_.exchange(-1, std::memory_order_acq_rel);
     if (old_wake_fd >= 0) {
@@ -1548,6 +1579,7 @@ std::string DeviceEngine::SnapshotJson() const
          << "\"hostOs\":\"" << protocol::host_os_name(host_capabilities_.host_os) << "\","
          << "\"trackpadBackend\":\"" << protocol::trackpad_backend_name(host_capabilities_.trackpad_backend) << "\","
          << "\"inputCapabilities\":" << host_capabilities_.input_capabilities << ","
+         << "\"audioActive\":" << (audio_active_ ? "true" : "false") << ","
          << "\"error\":\"" << last_error_ << "\""
          << "}";
     return json.str();

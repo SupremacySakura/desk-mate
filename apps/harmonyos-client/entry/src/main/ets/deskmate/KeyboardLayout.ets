@@ -15,9 +15,11 @@ export const TP_KIND_UP: number = 3;
 export const TP_KIND_CANCEL: number = 4;
 export const KEY_KIND: number = 6;
 
+export const TP_FLAG_PRIMARY_BUTTON: number = 0x0001;
 export const TP_FLAG_MULTI_TOUCH: number = 0x0002;
 export const TP_FLAG_FRAME_COMMIT: number = 0x0004;
 export const TP_FLAG_SURFACE: number = 0x0008;
+export const TP_FLAG_BUTTON_EVENT: number = 0x0010;
 export const TP_FLAG_COUNT_SHIFT: number = 8;
 
 export type KeyboardOsLayout = 'macos' | 'windows';
@@ -32,6 +34,7 @@ export interface KeyboardKeyDef {
   modBit: number;
   isFn?: boolean;
   isAction?: boolean;
+  isImeSwitch?: boolean;
   subRole?: 'up' | 'down' | 'left' | 'right';
   glyph?: string;
   splitBottomKey?: KeyboardKeyDef;
@@ -90,7 +93,8 @@ function k(
   isAction: boolean = false,
   isFn: boolean = false,
   subRole?: 'up' | 'down' | 'left' | 'right',
-  splitBottomKey?: KeyboardKeyDef
+  splitBottomKey?: KeyboardKeyDef,
+  isImeSwitch: boolean = false
 ): KeyboardKeyDef {
   return {
     id: id,
@@ -102,6 +106,7 @@ function k(
     modBit: modBit,
     isFn: isFn,
     isAction: isAction,
+    isImeSwitch: isImeSwitch,
     subRole: subRole,
     glyph: arrowGlyphForSubRole(subRole),
     splitBottomKey: splitBottomKey,
@@ -207,7 +212,7 @@ function createKeyboardRows(
   ];
 
   const row3: Array<KeyboardKeyDef> = [
-    k('caps', isMac ? 'caps lock' : 'Caps', 0x39, 1.75, '', false, 0, true),
+    k('caps', isMac ? '中/英' : 'Caps', 0x39, 1.75, '', false, 0, true, false, undefined, undefined, isMac),
     k('a', 'A', 0x04, 1.0),
     k('s', 'S', 0x16, 1.0),
     k('d', 'D', 0x07, 1.0),

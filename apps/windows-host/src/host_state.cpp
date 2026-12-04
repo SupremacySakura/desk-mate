@@ -673,12 +673,94 @@ bool SettingsStore::save() const {
   return file.good();
 }
 
+namespace {
+
+bool is_hex_str(const std::string& s) {
+  if (s.empty()) return false;
+  for (unsigned char ch : s) {
+    if (!std::isxdigit(ch)) return false;
+  }
+  return true;
+}
+
+std::string lower_ascii_copy(std::string s) {
+  for (char& ch : s) {
+    ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+  }
+  return s;
+}
+
+bool is_transient_device_id(const std::string& id) {
+  const std::string low = lower_ascii_copy(trim_ws(id));
+  if (low.rfind("usb:port:", 0) == 0 || low.rfind("usb:18d1:", 0) == 0) {
+    return true;
+  }
+  if (low.rfind("usb:", 0) == 0) {
+    const auto first = low.find(':');
+    const auto second = low.find(':', first + 1);
+    if (second != std::string::npos &&
+        low.find(':', second + 1) == std::string::npos) {
+      const std::string p1 = low.substr(first + 1, second - first - 1);
+      const std::string p2 = low.substr(second + 1);
+      if ((p1.size() == 2 || p1.size() == 4) &&
+          (p2.size() == 2 || p2.size() == 4) &&
+          is_hex_str(p1) && is_hex_str(p2)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+std::string canonical_device_id(const std::string& id,
+                                const std::string& serial) {
+  const std::string clean_id = trim_ws(id);
+  const std::string clean_serial = trim_ws(serial);
+  if (!clean_serial.empty() && is_transient_device_id(clean_id)) {
+    return "usb:" + clean_serial;
+  }
+  return clean_id;
+}
+
+bool matches_same_physical_device(const PairedDevice& existing,
+                                  const std::string& candidate_id,
+                                  const std::string& candidate_serial,
+                                  const std::string& candidate_name,
+                                  const std::string& candidate_mfg) {
+  if (existing.id == candidate_id) {
+    return true;
+  }
+  const std::string ex_serial = trim_ws(existing.serial);
+  const std::string cand_serial = trim_ws(candidate_serial);
+  if (!ex_serial.empty() && !cand_serial.empty() &&
+      lower_ascii_copy(ex_serial) == lower_ascii_copy(cand_serial)) {
+    return true;
+  }
+  const bool either_transient =
+      is_transient_device_id(existing.id) || is_transient_device_id(candidate_id);
+  if (either_transient && !PairedDevice::is_generic_name(existing.default_name) &&
+      !PairedDevice::is_generic_name(candidate_name) &&
+      lower_ascii_copy(trim_ws(existing.default_name)) ==
+          lower_ascii_copy(trim_ws(candidate_name))) {
+    const std::string ex_mfg = trim_ws(existing.manufacturer);
+    const std::string cand_mfg = trim_ws(candidate_mfg);
+    if (ex_mfg.empty() || cand_mfg.empty() ||
+        lower_ascii_copy(ex_mfg) == lower_ascii_copy(cand_mfg)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+}  // namespace
+
 bool SettingsStore::record_seen_device(
     const std::string& id, const std::string& name,
     const std::string& manufacturer, const std::string& serial,
     const std::string& resolution, bool mark_connected,
     deskmate::protocol::ClientPlatform platform) {
-  const std::string clean_id = trim_ws(id);
+  const std::string clean_serial = trim_ws(serial);
+  const std::string clean_id = canonical_device_id(id, clean_serial);
   if (clean_id.empty()) {
     return false;
   }
@@ -689,37 +771,79 @@ bool SettingsStore::record_seen_device(
   const std::string resolved_name = clean_name.empty() ? fallback : clean_name;
   const std::int64_t now = now_epoch_seconds();
 
-  for (auto& existing : prefs_.paired_devices) {
-    if (existing.id != clean_id) {
-      continue;
+  std::vector<std::size_t> matched_indices;
+  for (std::size_t i = 0; i < prefs_.paired_devices.size(); ++i) {
+    if (matches_same_physical_device(prefs_.paired_devices[i], clean_id,
+                                     clean_serial, resolved_name, mfg)) {
+      matched_indices.push_back(i);
     }
+  }
+
+  if (!matched_indices.empty()) {
+    const std::size_t primary_idx = matched_indices.front();
+    auto& existing = prefs_.paired_devices[primary_idx];
     bool changed = false;
+    const std::string target_id =
+        (!is_transient_device_id(clean_id) || is_transient_device_id(existing.id))
+            ? clean_id
+            : existing.id;
+    if (existing.id != target_id) {
+      existing.id = target_id;
+      changed = true;
+    }
+    if (matched_indices.size() > 1) {
+      for (std::size_t k = matched_indices.size(); k-- > 1;) {
+        const auto& dup = prefs_.paired_devices[matched_indices[k]];
+        if (existing.custom_name.empty() && !dup.custom_name.empty()) {
+          existing.custom_name = dup.custom_name;
+        }
+        if (!existing.preferred_position.has_value() &&
+            dup.preferred_position.has_value()) {
+          existing.preferred_position = dup.preferred_position;
+        }
+        if (existing.serial.empty() && !dup.serial.empty()) {
+          existing.serial = dup.serial;
+        }
+        if (dup.first_paired_epoch_s > 0 &&
+            (existing.first_paired_epoch_s == 0 ||
+             dup.first_paired_epoch_s < existing.first_paired_epoch_s)) {
+          existing.first_paired_epoch_s = dup.first_paired_epoch_s;
+        }
+        if (dup.last_connected_epoch_s > existing.last_connected_epoch_s) {
+          existing.last_connected_epoch_s = dup.last_connected_epoch_s;
+        }
+        prefs_.paired_devices.erase(prefs_.paired_devices.begin() +
+                                    static_cast<std::ptrdiff_t>(matched_indices[k]));
+        changed = true;
+      }
+    }
+    auto& updated = prefs_.paired_devices[primary_idx];
     if (!PairedDevice::is_generic_name(resolved_name) &&
-        (PairedDevice::is_generic_name(existing.default_name) ||
-         existing.default_name != resolved_name)) {
-      existing.default_name = resolved_name;
+        (PairedDevice::is_generic_name(updated.default_name) ||
+         updated.default_name != resolved_name)) {
+      updated.default_name = resolved_name;
       changed = true;
     }
-    if (!serial.empty() && existing.serial != serial) {
-      existing.serial = serial;
+    if (!clean_serial.empty() && updated.serial != clean_serial) {
+      updated.serial = clean_serial;
       changed = true;
     }
-    if (!mfg.empty() && existing.manufacturer != mfg) {
-      existing.manufacturer = mfg;
+    if (!mfg.empty() && updated.manufacturer != mfg) {
+      updated.manufacturer = mfg;
       changed = true;
     }
     if (platform != deskmate::protocol::ClientPlatform::Unknown &&
-        existing.platform != platform) {
-      existing.platform = platform;
+        updated.platform != platform) {
+      updated.platform = platform;
       changed = true;
     }
     if (!resolution.empty() && resolution != "NONE" &&
-        resolution != "none" && existing.last_resolution != resolution) {
-      existing.last_resolution = resolution;
+        resolution != "none" && updated.last_resolution != resolution) {
+      updated.last_resolution = resolution;
       changed = true;
     }
-    if (mark_connected && now - existing.last_connected_epoch_s >= 1) {
-      existing.last_connected_epoch_s = now;
+    if (mark_connected && now - updated.last_connected_epoch_s >= 1) {
+      updated.last_connected_epoch_s = now;
       changed = true;
     }
     if (changed) {
@@ -732,7 +856,7 @@ bool SettingsStore::record_seen_device(
   PairedDevice created;
   created.id = clean_id;
   created.default_name = resolved_name;
-  created.serial = serial;
+  created.serial = clean_serial;
   created.manufacturer = mfg;
   created.platform = platform;
   created.allowed = true;

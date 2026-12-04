@@ -1,4 +1,5 @@
 import { AccessoryLink, LinkSnapshot } from '../deskmate/AccessoryLink';
+import { BackgroundAudioKeeper } from '../deskmate/BackgroundAudioKeeper';
 import {
   computeDisplayViewport,
   computeLandscapeDisplayMetricsPx,
@@ -28,6 +29,7 @@ import {
   findWorkModeById,
   HostDeviceItem,
   hostOsDisplayName,
+  isSameRecentHost,
   normalizeResolutionKey,
   normalizeTrackpadScrollSpeed,
   normalizeTrackpadSpeed,
@@ -61,7 +63,7 @@ import {
 } from '../deskmate/KeyboardLayout';
 import { REDUCE_MOTION_STORAGE_KEY, uiSpringAnimateParam } from '../deskmate/Motion';
 import native from 'libdeskmate_device.so';
-import { bundleManager } from '@kit.AbilityKit';
+import { bundleManager, common } from '@kit.AbilityKit';
 import { batteryInfo, deviceInfo } from '@kit.BasicServicesKit';
 import { display, UIContext, window } from '@kit.ArkUI';
 
@@ -194,10 +196,22 @@ struct Index {
         this.recentHostRecordedSig = '';
         this.latestEngineJson = '{}';
         this.engine = '{}';
+        this.syncBackgroundAudioKeepAlive(false);
         this.syncTouchCapture();
         if (this.page === 'keyboard') {
-          this.sendReleaseAllAndCancel();
-          this.navigate('home');
+          const calmDisconnect: boolean =
+            snapshot.state === 'disconnected' &&
+            (snapshot.message === 'peer_disconnected' || snapshot.message === 'user_disconnected');
+          if (calmDisconnect) {
+            this.clearKeyboardReconnectState();
+            this.sendReleaseAllAndCancel();
+            this.navigate('home');
+            if (snapshot.message === 'peer_disconnected') {
+              this.showToast('电脑端已主动断开连接');
+            }
+          } else {
+            this.beginKeyboardAutoReconnect(false);
+          }
         } else if (this.page === 'display') {
           this.navigate('home');
         }
@@ -242,6 +256,31 @@ struct Index {
   private enteredThisLink: boolean = false;
   private touchCaptureActive: boolean = false;
   private recentHostRecordedSig: string = '';
+  @State private keyboardReconnectState: string = 'connected';
+  @State private keyboardReconnectAttempt: number = 0;
+  @State private keyboardReconnectToken: number = 0;
+  private readonly keyboardReconnectDelaysMs: Array<number> = [800, 1500, 2500, 4000, 6000];
+  private keyboardReconnectTimer: number = -1;
+  private keyboardWorkModeLastSentAt: number = 0;
+  private backgroundAudioKeeper: BackgroundAudioKeeper = new BackgroundAudioKeeper();
+
+  private resolveAbilityContext(): common.UIAbilityContext | undefined {
+    try {
+      return this.getUIContext().getHostContext() as common.UIAbilityContext;
+    } catch (_err) {
+      return undefined;
+    }
+  }
+
+  private syncBackgroundAudioKeepAlive(active: boolean): void {
+    const hostName: string = active ? this.activeHostIdentity().name : '';
+    this.backgroundAudioKeeper.sync(
+      this.resolveAbilityContext(),
+      active,
+      hostName,
+      this.appBundleName
+    );
+  }
 
   private syncDisplayTrackpadTuning(): void {
     try {
@@ -666,10 +705,19 @@ struct Index {
       }
       const parsed: EngineSnapshot | undefined = this.parseEngine();
       if (this.link.state !== 'connected') {
+        this.syncBackgroundAudioKeepAlive(false);
         if (onKeyboardPage) {
-          this.sendReleaseAllAndCancel();
-          this.enteredThisLink = false;
-          this.navigate('home');
+          const calmLinkDrop: boolean =
+            this.link.state === 'disconnected' &&
+            (this.link.message === 'peer_disconnected' || this.link.message === 'user_disconnected');
+          if (calmLinkDrop) {
+            this.clearKeyboardReconnectState();
+            this.sendReleaseAllAndCancel();
+            this.enteredThisLink = false;
+            this.navigate('home');
+          } else if (this.keyboardReconnectState === 'connected') {
+            this.beginKeyboardAutoReconnect(false);
+          }
         } else if (this.page === 'display') {
           this.frameReady = false;
           this.enteredThisLink = false;
@@ -684,6 +732,9 @@ struct Index {
       if (parsed === undefined) {
         return;
       }
+      const audioKeepAliveWanted: boolean =
+        parsed.session === 'streaming' && parsed.audioActive === true;
+      this.syncBackgroundAudioKeepAlive(audioKeepAliveWanted);
       if (onKeyboardPage) {
         if (parsed.session === 'disconnected' ||
             parsed.session === 'stopped' ||
@@ -695,10 +746,18 @@ struct Index {
           this.bitrateMbps = 0;
           this.decodeAvgMs = -1;
           this.linkRttMs = -1;
-          this.sendReleaseAllAndCancel();
-          this.enteredThisLink = false;
-          this.engine = json;
-          this.navigate('home');
+          if (parsed.failure === 'peer_disconnected') {
+            this.clearKeyboardReconnectState();
+            this.sendReleaseAllAndCancel();
+            this.enteredThisLink = false;
+            this.engine = json;
+            this.navigate('home');
+            this.showToast('电脑端已主动断开连接');
+            return;
+          }
+          if (this.keyboardReconnectState === 'connected') {
+            this.beginKeyboardAutoReconnect(false);
+          }
           return;
         }
         if (parsed.hostOs !== undefined && parsed.hostOs.length > 0 && parsed.hostOs !== this.handshakeHostOs) {
@@ -706,6 +765,14 @@ struct Index {
         }
         if (parsed.trackpadBackend !== undefined && parsed.trackpadBackend.length > 0 && parsed.trackpadBackend !== this.trackpadBackend) {
           this.trackpadBackend = parsed.trackpadBackend;
+        }
+        if (parsed.session === 'streaming') {
+          if (this.keyboardReconnectState !== 'connected') {
+            this.completeKeyboardReconnectRecovery();
+          } else if (parsed.workMode !== 2 && (Date.now() - this.keyboardWorkModeLastSentAt) >= 1200) {
+            native.setWorkMode(2);
+            this.keyboardWorkModeLastSentAt = Date.now();
+          }
         }
         return;
       }
@@ -898,6 +965,8 @@ struct Index {
 
   aboutToDisappear(): void {
     this.isDisappeared = true;
+    this.clearKeyboardReconnectState();
+    this.backgroundAudioKeeper.dispose(this.resolveAbilityContext());
     if (this.mainWindow !== undefined) {
       try {
         this.mainWindow.off('windowSizeChange', this.handleWindowSizeChange);
@@ -1021,7 +1090,7 @@ struct Index {
   }
 
   private activeHostIdentity(): ResolvedUsbHostIdentity {
-    return resolveUsbHostIdentity(this.link.hostSerial, this.link.hostDescription);
+    return resolveUsbHostIdentity(this.link.hostSerial, this.link.hostDescription, this.handshakeHostOs);
   }
 
   private recordRecentUsbHost(): void {
@@ -1049,12 +1118,21 @@ struct Index {
     const records: Array<RecentHostRecord> = parseRecentHostsJson(this.recentHostsJson);
     const hideActiveHost: boolean =
       this.link.state === 'connected' || this.isDisconnected() || this.link.state === 'error';
-    const activeId: string = hideActiveHost ? this.activeHostIdentity().id : '';
+    const activeIdentity: ResolvedUsbHostIdentity = this.activeHostIdentity();
+    const activeStub: RecentHostRecord = {
+      id: activeIdentity.id,
+      name: activeIdentity.name,
+      os: activeIdentity.os,
+      channel: 'usb',
+      lastConnectedAt: 0,
+      lastResolution: '',
+      lastCodec: ''
+    };
     const nowMs: number = Date.now();
     const out: Array<HostDeviceItem> = [];
     for (let i: number = 0; i < records.length; i++) {
       const record: RecentHostRecord = records[i];
-      if (hideActiveHost && record.id === activeId) {
+      if (hideActiveHost && isSameRecentHost(record, activeStub)) {
         continue;
       }
       out.push(recentRecordToOfflineItem(record, nowMs));
@@ -1099,14 +1177,91 @@ struct Index {
     native.sendInput(TP_KIND_CANCEL, 0, TP_FLAG_SURFACE, 0, 0, 0, 0, 0);
   }
 
-  private enterKeyboardTrackpadMode(): void {
+  private clearKeyboardReconnectState(): void {
+    if (this.keyboardReconnectTimer >= 0) {
+      clearTimeout(this.keyboardReconnectTimer);
+      this.keyboardReconnectTimer = -1;
+    }
+    this.keyboardReconnectState = 'connected';
+    this.keyboardReconnectAttempt = 0;
+  }
+
+  private beginKeyboardAutoReconnect(immediate: boolean = false): void {
+    if (this.isDisappeared || this.page !== 'keyboard') {
+      return;
+    }
+    this.sendReleaseAllAndCancel();
+    if (!immediate && this.keyboardReconnectState === 'reconnecting') {
+      return;
+    }
+    if (this.keyboardReconnectTimer >= 0) {
+      clearTimeout(this.keyboardReconnectTimer);
+      this.keyboardReconnectTimer = -1;
+    }
+    this.keyboardReconnectState = 'reconnecting';
+    this.keyboardReconnectAttempt = 0;
+    if (immediate) {
+      this.runKeyboardReconnectStep();
+    } else {
+      this.keyboardReconnectTimer = setTimeout(() => {
+        this.keyboardReconnectTimer = -1;
+        this.runKeyboardReconnectStep();
+      }, this.keyboardReconnectDelaysMs[0]);
+    }
+  }
+
+  private runKeyboardReconnectStep(): void {
+    if (this.isDisappeared || this.page !== 'keyboard') {
+      this.clearKeyboardReconnectState();
+      return;
+    }
+    if (this.keyboardReconnectState !== 'reconnecting') {
+      return;
+    }
+    const maxAttempts: number = this.keyboardReconnectDelaysMs.length;
+    if (this.keyboardReconnectAttempt >= maxAttempts) {
+      this.keyboardReconnectState = 'failed';
+      return;
+    }
+    this.keyboardReconnectAttempt += 1;
+    if (this.link.state === 'connected' && native.isRunning()) {
+      this.triggerReconnect(false);
+    } else {
+      this.accessoryLink.retry();
+    }
+    const nextDelayMs: number = this.keyboardReconnectAttempt < maxAttempts
+      ? this.keyboardReconnectDelaysMs[this.keyboardReconnectAttempt]
+      : 4000;
+    this.keyboardReconnectTimer = setTimeout(() => {
+      this.keyboardReconnectTimer = -1;
+      this.runKeyboardReconnectStep();
+    }, nextDelayMs);
+  }
+
+  private completeKeyboardReconnectRecovery(): void {
+    const wasReconnecting: boolean = this.keyboardReconnectState !== 'connected';
+    this.clearKeyboardReconnectState();
     this.activeWorkModeId = 'keyboard_trackpad';
     this.enteredThisLink = true;
     native.setWorkMode(2);
+    this.keyboardWorkModeLastSentAt = Date.now();
+    if (wasReconnecting) {
+      this.keyboardReconnectToken += 1;
+      this.showToast('键盘与触控板已自动重连');
+    }
+  }
+
+  private enterKeyboardTrackpadMode(): void {
+    this.clearKeyboardReconnectState();
+    this.activeWorkModeId = 'keyboard_trackpad';
+    this.enteredThisLink = true;
+    native.setWorkMode(2);
+    this.keyboardWorkModeLastSentAt = Date.now();
     this.navigate('keyboard');
   }
 
   private switchKeyboardToDisplayMode(): void {
+    this.clearKeyboardReconnectState();
     this.sendReleaseAllAndCancel();
     this.lastRenderProgressAt = Date.now();
     this.nonStreamingSince = 0;
@@ -1118,6 +1273,7 @@ struct Index {
   }
 
   private exitKeyboardToHome(): void {
+    this.clearKeyboardReconnectState();
     this.sendReleaseAllAndCancel();
     native.setWorkMode(1);
     this.navigate('home');
@@ -1702,8 +1858,13 @@ struct Index {
           padRight: Math.max(10, this.safeRightVp, this.cutoutRightVp),
           padTop: Math.max(6, this.cutoutTopVp > 0 ? this.cutoutTopVp + 2 : 6),
           padBottom: Math.max(8, this.safeBottomVp),
+          reconnectState: this.keyboardReconnectState,
+          reconnectAttempt: this.keyboardReconnectAttempt,
+          reconnectMaxAttempts: this.keyboardReconnectDelaysMs.length,
+          reconnectToken: this.keyboardReconnectToken,
           onReturnHome: () => this.exitKeyboardToHome(),
           onSwitchToDisplay: () => this.switchKeyboardToDisplayMode(),
+          onRetryReconnect: () => this.beginKeyboardAutoReconnect(true),
           onChangeTrackpadSpeed: (speed: number) => {
             this.trackpadSpeed = normalizeTrackpadSpeed(speed);
             this.syncDisplayTrackpadTuning();

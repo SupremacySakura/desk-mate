@@ -33,6 +33,7 @@ export interface EngineSnapshot {
   hostOs?: string;
   trackpadBackend?: string;
   inputCapabilities?: number;
+  audioActive?: boolean;
   error: string;
 }
 
@@ -351,6 +352,65 @@ function normalizeHostChannel(value: string | undefined): HostChannelType {
   return 'usb';
 }
 
+function isCanonicalUsbHostId(id: string): boolean {
+  return id.startsWith('usb:macos:') || id.startsWith('usb:windows:') || id.startsWith('usb:desktop:');
+}
+
+function isGenericHostDisplayName(name: string): boolean {
+  const trimmed: string = name.trim();
+  return trimmed.length === 0 ||
+    trimmed === PRIMARY_USB_HOST_NAME ||
+    trimmed === 'Mac 电脑' ||
+    trimmed === 'Windows 电脑' ||
+    trimmed === 'DeskMate' ||
+    trimmed === 'DeskMate Extended Display';
+}
+
+function normalizeHostNameKey(name: string): string {
+  return name.trim().toLowerCase();
+}
+
+function areCompatibleHostOs(a: HostOsType, b: HostOsType): boolean {
+  return a === b || a === 'desktop' || b === 'desktop';
+}
+
+export function isSameRecentHost(a: RecentHostRecord, b: RecentHostRecord): boolean {
+  if (a.id === b.id) {
+    return true;
+  }
+  if (a.channel !== b.channel) {
+    return false;
+  }
+  if (!areCompatibleHostOs(a.os, b.os)) {
+    return false;
+  }
+  const aGenericName: boolean = isGenericHostDisplayName(a.name);
+  const bGenericName: boolean = isGenericHostDisplayName(b.name);
+  if (!aGenericName && !bGenericName &&
+      normalizeHostNameKey(a.name) === normalizeHostNameKey(b.name)) {
+    return true;
+  }
+  if ((a.id === PRIMARY_USB_HOST_ID && aGenericName) ||
+      (b.id === PRIMARY_USB_HOST_ID && bGenericName)) {
+    return true;
+  }
+  return false;
+}
+
+function mergeRecentHostRecords(preferred: RecentHostRecord, fallback: RecentHostRecord): RecentHostRecord {
+  const usePreferredId: boolean = isCanonicalUsbHostId(preferred.id) || !isCanonicalUsbHostId(fallback.id);
+  const usePreferredName: boolean = !isGenericHostDisplayName(preferred.name) || isGenericHostDisplayName(fallback.name);
+  return {
+    id: usePreferredId ? preferred.id : fallback.id,
+    name: usePreferredName ? preferred.name : fallback.name,
+    os: preferred.os !== 'desktop' ? preferred.os : fallback.os,
+    channel: preferred.channel,
+    lastConnectedAt: Math.max(preferred.lastConnectedAt, fallback.lastConnectedAt),
+    lastResolution: preferred.lastResolution.length > 0 ? preferred.lastResolution : fallback.lastResolution,
+    lastCodec: preferred.lastCodec.length > 0 ? preferred.lastCodec : fallback.lastCodec
+  };
+}
+
 export function parseRecentHostsJson(raw: string): Array<RecentHostRecord> {
   if (!raw || raw.trim().length === 0) {
     return [];
@@ -362,7 +422,7 @@ export function parseRecentHostsJson(raw: string): Array<RecentHostRecord> {
     }
     const items: Array<RawRecentHost> = parsed as Array<RawRecentHost>;
     const out: Array<RecentHostRecord> = [];
-    for (let i: number = 0; i < items.length && out.length < 6; i++) {
+    for (let i: number = 0; i < items.length; i++) {
       const entry: RawRecentHost = items[i];
       if (entry === undefined || entry === null) {
         continue;
@@ -378,7 +438,7 @@ export function parseRecentHostsJson(raw: string): Array<RecentHostRecord> {
           : 0;
       const lastResolution: string = typeof entry.lastResolution === 'string' ? entry.lastResolution.trim() : '';
       const lastCodec: string = typeof entry.lastCodec === 'string' ? entry.lastCodec.trim() : '';
-      out.push({
+      const candidate: RecentHostRecord = {
         id: id,
         name: name,
         os: normalizeHostOs(entry.os),
@@ -386,7 +446,20 @@ export function parseRecentHostsJson(raw: string): Array<RecentHostRecord> {
         lastConnectedAt: ts,
         lastResolution: lastResolution,
         lastCodec: lastCodec
-      });
+      };
+      let merged: boolean = false;
+      for (let j: number = 0; j < out.length; j++) {
+        if (isSameRecentHost(out[j], candidate)) {
+          out[j] = candidate.lastConnectedAt > out[j].lastConnectedAt
+            ? mergeRecentHostRecords(candidate, out[j])
+            : mergeRecentHostRecords(out[j], candidate);
+          merged = true;
+          break;
+        }
+      }
+      if (!merged && out.length < 6) {
+        out.push(candidate);
+      }
     }
     return out;
   } catch (error) {
@@ -404,12 +477,19 @@ export function upsertRecentHost(
   maxCount: number = 6
 ): Array<RecentHostRecord> {
   const limit: number = maxCount > 0 ? maxCount : 6;
-  const out: Array<RecentHostRecord> = [next];
-  for (let i: number = 0; i < records.length && out.length < limit; i++) {
+  let mergedNext: RecentHostRecord = next;
+  const rest: Array<RecentHostRecord> = [];
+  for (let i: number = 0; i < records.length; i++) {
     const item: RecentHostRecord = records[i];
-    if (item.id !== next.id) {
-      out.push(item);
+    if (isSameRecentHost(item, mergedNext)) {
+      mergedNext = mergeRecentHostRecords(mergedNext, item);
+    } else {
+      rest.push(item);
     }
+  }
+  const out: Array<RecentHostRecord> = [mergedNext];
+  for (let i: number = 0; i < rest.length && out.length < limit; i++) {
+    out.push(rest[i]);
   }
   return out;
 }
@@ -508,7 +588,8 @@ function isGenericHostDescription(desc: string): boolean {
 
 export function resolveUsbHostIdentity(
   serial: string | undefined,
-  description: string | undefined
+  description: string | undefined,
+  fallbackOs?: string
 ): ResolvedUsbHostIdentity {
   const trimmedSerial: string = serial !== undefined ? serial.trim() : '';
   const trimmedDesc: string = description !== undefined ? description.trim() : '';
@@ -531,6 +612,14 @@ export function resolveUsbHostIdentity(
     id = `usb:${trimmedSerial}`;
   }
 
+  if (os === 'desktop' && fallbackOs !== undefined) {
+    if (fallbackOs === 'macos') {
+      os = 'macos';
+    } else if (fallbackOs === 'windows') {
+      os = 'windows';
+    }
+  }
+
   let parsedName: string = '';
   if (trimmedDesc.startsWith('DeskMate · ')) {
     parsedName = trimmedDesc.substring('DeskMate · '.length).trim();
@@ -541,7 +630,7 @@ export function resolveUsbHostIdentity(
   }
 
   if (id.length === 0 && parsedName.length > 0) {
-    id = `usb:name:${fnv1a32Hex(parsedName)}`;
+    id = `usb:name:${fnv1a32Hex(parsedName.toLowerCase())}`;
   }
   if (id.length === 0) {
     id = PRIMARY_USB_HOST_ID;

@@ -4067,6 +4067,22 @@ void test_host_capabilities_and_hot_work_mode_switch() {
                std::vector<std::uint8_t>{0x00, 0x00, 0x00, 0x01, 0x41}, 1234ULL, false)),
            static_cast<int>(VideoSendStatus::Paused));
 
+  // Verify audio continues streaming in KeyboardTrackpad mode (consistent with ExtendedDisplay).
+  deskmate::protocol::AudioFrame audio_frame{};
+  audio_frame.codec = deskmate::protocol::AudioCodec::PcmS16Le;
+  audio_frame.channels = deskmate::protocol::kDefaultAudioChannels;
+  audio_frame.sample_rate_hz = deskmate::protocol::kDefaultAudioSampleRateHz;
+  audio_frame.data = {0x11, 0x22, 0x33, 0x44};
+  CHECK_EQ(static_cast<int>(pair.host.send_audio_frame(audio_frame, 1235ULL)),
+           static_cast<int>(deskmate::protocol::AudioSendStatus::Sent));
+  for (int i = 0; i < 4; ++i) {
+    pair.host.pump();
+    pair.device.pump();
+  }
+  const auto received_audio = pair.device.take_audio_frames();
+  CHECK_EQ(received_audio.size(), 1U);
+  CHECK_EQ(received_audio[0].frame.data, audio_frame.data);
+
   // Verify timestamp_us and Key ReleaseAll propagate in KeyboardTrackpad mode.
   InputEvent tp{};
   tp.kind = InputKind::TouchMove;

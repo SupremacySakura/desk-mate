@@ -143,8 +143,9 @@ const F_KEYS: Array<FKeyDef> = [
 
 const IDE_MACROS: Array<TouchBarMacroItem> = [
   { id: 'cmd_p', label: '命令面板', macHint: '⇧⌘P', winHint: 'Ctrl+Shift+P', macMods: HID_MOD_META | HID_MOD_SHIFT, winMods: HID_MOD_CTRL | HID_MOD_SHIFT, macUsage: 0x13, winUsage: 0x13 },
-  { id: 'debug_go', label: '继续', macHint: 'F5', winHint: 'F5', macMods: 0, winMods: 0, macUsage: 0x3E, winUsage: 0x3E },
-  { id: 'step_over', label: '单步', macHint: 'F10', winHint: 'F10', macMods: 0, winMods: 0, macUsage: 0x43, winUsage: 0x43 },
+  { id: 'ide_find', label: '页内搜索', macHint: '⌘F', winHint: 'Ctrl+F', macMods: HID_MOD_META, winMods: HID_MOD_CTRL, macUsage: 0x09, winUsage: 0x09 },
+  { id: 'ide_search', label: '全局搜索', macHint: '⇧⌘F', winHint: 'Ctrl+Shift+F', macMods: HID_MOD_META | HID_MOD_SHIFT, winMods: HID_MOD_CTRL | HID_MOD_SHIFT, macUsage: 0x09, winUsage: 0x09 },
+  { id: 'ide_run', label: '运行', macHint: 'F5', winHint: 'F5', macMods: 0, winMods: 0, macUsage: 0x3E, winUsage: 0x3E },
   { id: 'term', label: '终端', macHint: '⌃`', winHint: 'Ctrl+`', macMods: HID_MOD_CTRL, winMods: HID_MOD_CTRL, macUsage: 0x35, winUsage: 0x35 },
   { id: 'fmt', label: '格式化', macHint: '⌥⇧F', winHint: 'Alt+Shift+F', macMods: HID_MOD_ALT | HID_MOD_SHIFT, winMods: HID_MOD_ALT | HID_MOD_SHIFT, macUsage: 0x09, winUsage: 0x09 },
   { id: 'comment', label: '注释', macHint: '⌘/', winHint: 'Ctrl+/', macMods: HID_MOD_META, winMods: HID_MOD_CTRL, macUsage: 0x38, winUsage: 0x38 }
@@ -161,10 +162,9 @@ const BROWSER_MACROS: Array<TouchBarMacroItem> = [
 
 const GENERAL_MACROS: Array<TouchBarMacroItem> = [
   { id: 'undo', label: '撤销', macHint: '⌘Z', winHint: 'Ctrl+Z', macMods: HID_MOD_META, winMods: HID_MOD_CTRL, macUsage: 0x1D, winUsage: 0x1D },
-  { id: 'redo', label: '重做', macHint: '⇧⌘Z', winHint: 'Ctrl+Y', macMods: HID_MOD_META | HID_MOD_SHIFT, winMods: HID_MOD_CTRL, macUsage: 0x1D, winUsage: 0x1C },
+  { id: 'select_all', label: '全选', macHint: '⌘A', winHint: 'Ctrl+A', macMods: HID_MOD_META, winMods: HID_MOD_CTRL, macUsage: 0x04, winUsage: 0x04 },
   { id: 'copy', label: '复制', macHint: '⌘C', winHint: 'Ctrl+C', macMods: HID_MOD_META, winMods: HID_MOD_CTRL, macUsage: 0x06, winUsage: 0x06 },
-  { id: 'paste', label: '粘贴', macHint: '⌘V', winHint: 'Ctrl+V', macMods: HID_MOD_META, winMods: HID_MOD_CTRL, macUsage: 0x19, winUsage: 0x19 },
-  { id: 'search', label: '搜索', macHint: '⌘Space', winHint: 'Win+S', macMods: HID_MOD_META, winMods: HID_MOD_META, macUsage: 0x2C, winUsage: 0x16 }
+  { id: 'paste', label: '粘贴', macHint: '⌘V', winHint: 'Ctrl+V', macMods: HID_MOD_META, winMods: HID_MOD_CTRL, macUsage: 0x19, winUsage: 0x19 }
 ];
 
 const DEFAULT_SPECTRUM: Array<number> = [18, 28, 40, 56, 72, 64, 52, 44, 36, 28, 22, 16];
@@ -186,14 +186,14 @@ function argbHex(alpha: number, r: number, g: number, b: number): string {
   return `#${aHex}${rHex}${gHex}${bHex}`;
 }
 
-function triggerTouchBarHaptic(enabled: boolean): void {
+function triggerTouchBarHaptic(enabled: boolean, strong: boolean = false): void {
   if (!enabled) {
     return;
   }
   setTimeout(() => {
     try {
       vibrator.startVibration(
-        { type: 'time', duration: 6 },
+        { type: 'time', duration: strong ? 14 : 8 },
         { usage: 'touch' }
       ).catch(() => {});
     } catch (_err) {
@@ -358,6 +358,7 @@ export struct TouchBarPanel {
   @Prop keyboardHaptics: boolean = true;
   @Prop fnActive: boolean = false;
   @Prop expandedDeck: boolean = false;
+  @Prop @Watch('onReconnectTokenChanged') reconnectToken: number = 0;
   onTouchBarActivity: () => void = () => {};
   @StorageProp(REDUCE_MOTION_STORAGE_KEY) private reduceMotion: boolean = false;
 
@@ -400,6 +401,7 @@ export struct TouchBarPanel {
   @State private copiedBanner: boolean = false;
   @State private isScrubbingMedia: boolean = false;
   @State private scrubPreviewMs: number = 0;
+  @State private activeMacroId: string = '';
 
   private pollTimerId: number = -1;
   private lastWireVersion: number = -1;
@@ -414,6 +416,11 @@ export struct TouchBarPanel {
   private lastPlaybackRate: number = 0;
   private mediaScrubWidthVp: number = 240;
   private copiedTimerId: number = -1;
+  private macroFlashTimerId: number = -1;
+  private pendingMacroTimers: Array<number> = [];
+  private heldMacroMainUsage: number = 0;
+  private heldMacroModBits: Array<number> = [];
+  private heldMacroModUsages: Array<number> = [];
   private lyricSwipeStartX: number = -1;
   private lyricSwipeTriggered: boolean = false;
 
@@ -425,6 +432,14 @@ export struct TouchBarPanel {
     }, 45);
   }
 
+  onReconnectTokenChanged(): void {
+    this.lastWireVersion = -1;
+    this.lastMediaVersion = -1;
+    this.lastSpectrumVersion = -1;
+    native.touchBarSubscribe(TB_FEAT_ALL_DEFAULT, TB_SUB_FLAGS_DEFAULT, 24, 16);
+    this.pollState();
+  }
+
   aboutToDisappear(): void {
     if (this.pollTimerId >= 0) {
       clearInterval(this.pollTimerId);
@@ -434,6 +449,11 @@ export struct TouchBarPanel {
       clearTimeout(this.copiedTimerId);
       this.copiedTimerId = -1;
     }
+    if (this.macroFlashTimerId >= 0) {
+      clearTimeout(this.macroFlashTimerId);
+      this.macroFlashTimerId = -1;
+    }
+    this.flushPendingMacroTap();
     this.clearArtwork();
     native.touchBarSubscribe(0, 0, 0, 0);
   }
@@ -685,15 +705,115 @@ export struct TouchBarPanel {
     }
   }
 
+  private flushPendingMacroTap(): void {
+    for (let i: number = 0; i < this.pendingMacroTimers.length; i++) {
+      clearTimeout(this.pendingMacroTimers[i]);
+    }
+    this.pendingMacroTimers = [];
+
+    let activeMask: number = 0;
+    for (let i: number = 0; i < this.heldMacroModBits.length; i++) {
+      activeMask |= this.heldMacroModBits[i];
+    }
+    if (this.heldMacroMainUsage !== 0) {
+      native.sendInput(KEY_KIND, 0, activeMask, 0, 0, 0, 0, this.heldMacroMainUsage);
+      this.heldMacroMainUsage = 0;
+    }
+    for (let i: number = this.heldMacroModUsages.length - 1; i >= 0; i--) {
+      activeMask &= ~this.heldMacroModBits[i];
+      native.sendInput(KEY_KIND, 0, activeMask, 0, 0, 0, 0, this.heldMacroModUsages[i]);
+    }
+    this.heldMacroModBits = [];
+    this.heldMacroModUsages = [];
+  }
+
+  private flashMacroFeedback(macroId: string): void {
+    this.activeMacroId = macroId;
+    if (this.macroFlashTimerId >= 0) {
+      clearTimeout(this.macroFlashTimerId);
+    }
+    this.macroFlashTimerId = setTimeout(() => {
+      this.activeMacroId = '';
+      this.macroFlashTimerId = -1;
+    }, 180);
+  }
+
   private sendHidTap(usage: number, modMask: number = 0, consumerPage: boolean = false): void {
     this.onTouchBarActivity();
-    const baseFlags: number = (consumerPage ? HID_FLAG_CONSUMER_PAGE : 0) | modMask;
-    native.sendInput(KEY_KIND, 0, baseFlags | HID_FLAG_KEY_DOWN, 0, 0, 0, 0, usage);
-    native.sendInput(KEY_KIND, 0, baseFlags, 0, 0, 0, 0, usage);
-    triggerTouchBarHaptic(this.keyboardHaptics);
+    this.flushPendingMacroTap();
+
+    const modBits: Array<number> = [];
+    const modUsages: Array<number> = [];
+    if (!consumerPage && modMask !== 0) {
+      if ((modMask & HID_MOD_CTRL) !== 0) {
+        modBits.push(HID_MOD_CTRL);
+        modUsages.push(0xE0);
+      }
+      if ((modMask & HID_MOD_SHIFT) !== 0) {
+        modBits.push(HID_MOD_SHIFT);
+        modUsages.push(0xE1);
+      }
+      if ((modMask & HID_MOD_ALT) !== 0) {
+        modBits.push(HID_MOD_ALT);
+        modUsages.push(0xE2);
+      }
+      if ((modMask & HID_MOD_META) !== 0) {
+        modBits.push(HID_MOD_META);
+        modUsages.push(0xE3);
+      }
+    }
+
+    if (modUsages.length === 0) {
+      const baseFlags: number = consumerPage ? HID_FLAG_CONSUMER_PAGE : 0;
+      native.sendInput(KEY_KIND, 0, baseFlags | HID_FLAG_KEY_DOWN, 0, 0, 0, 0, usage);
+      this.heldMacroMainUsage = consumerPage ? 0 : usage;
+      const tUp: number = setTimeout(() => {
+        native.sendInput(KEY_KIND, 0, baseFlags, 0, 0, 0, 0, usage);
+        this.heldMacroMainUsage = 0;
+      }, 28);
+      this.pendingMacroTimers.push(tUp);
+      triggerTouchBarHaptic(this.keyboardHaptics, true);
+      return;
+    }
+
+    // Stagger modifier down -> key down -> key up -> modifier up so macOS
+    // WindowServer/AppKit and Windows GetAsyncKeyState/Electron apps observe
+    // the modifier solidly held across the main key press.
+    let fullMask: number = 0;
+    for (let i: number = 0; i < modUsages.length; i++) {
+      fullMask |= modBits[i];
+      native.sendInput(KEY_KIND, 0, fullMask | HID_FLAG_KEY_DOWN, 0, 0, 0, 0, modUsages[i]);
+    }
+    this.heldMacroModBits = modBits;
+    this.heldMacroModUsages = modUsages;
+
+    const tKeyDown: number = setTimeout(() => {
+      native.sendInput(KEY_KIND, 0, fullMask | HID_FLAG_KEY_DOWN, 0, 0, 0, 0, usage);
+      this.heldMacroMainUsage = usage;
+    }, 22);
+
+    const tKeyUp: number = setTimeout(() => {
+      native.sendInput(KEY_KIND, 0, fullMask, 0, 0, 0, 0, usage);
+      this.heldMacroMainUsage = 0;
+    }, 58);
+
+    const tModUp: number = setTimeout(() => {
+      let releaseMask: number = fullMask;
+      for (let i: number = modUsages.length - 1; i >= 0; i--) {
+        releaseMask &= ~modBits[i];
+        native.sendInput(KEY_KIND, 0, releaseMask, 0, 0, 0, 0, modUsages[i]);
+      }
+      this.heldMacroModBits = [];
+      this.heldMacroModUsages = [];
+      this.pendingMacroTimers = [];
+    }, 82);
+
+    this.pendingMacroTimers.push(tKeyDown, tKeyUp, tModUp);
+    triggerTouchBarHaptic(this.keyboardHaptics, true);
   }
 
   private sendMacro(item: TouchBarMacroItem): void {
+    this.flashMacroFeedback(item.id);
     const isMac: boolean = this.osLayout === 'macos';
     this.sendHidTap(
       isMac ? item.macUsage : item.winUsage,
@@ -1304,22 +1424,29 @@ export struct TouchBarPanel {
               Text(item.label)
                 .fontSize(this.isPhone ? 10.5 : 11)
                 .fontWeight(FontWeight.Medium)
-                .fontColor('#F4F5F9')
+                .fontColor(this.activeMacroId === item.id ? '#FFFFFF' : '#F4F5F9')
               if (!this.isPhone) {
                 Text(this.osLayout === 'macos' ? item.macHint : item.winHint)
                   .fontSize(9.5)
-                  .fontColor('#78FFFFFF')
+                  .fontColor(this.activeMacroId === item.id ? '#D8FFFFFF' : '#78FFFFFF')
               }
             }
             .alignItems(VerticalAlign.Center)
           }
           .height(this.isPhone ? 26 : 30)
           .padding({ left: 9, right: 9 })
-          .backgroundColor('#17FFFFFF')
-          .border({ width: 0.7, color: '#1AFFFFFF' })
+          .backgroundColor(this.activeMacroId === item.id ? '#663D82FF' : '#17FFFFFF')
+          .border({
+            width: this.activeMacroId === item.id ? 1.1 : 0.7,
+            color: this.activeMacroId === item.id ? '#CC74A8FF' : '#1AFFFFFF'
+          })
+          .shadow(this.activeMacroId === item.id
+            ? { radius: 10, color: '#663D82FF', offsetX: 0, offsetY: 0 }
+            : { radius: 0, color: Color.Transparent, offsetX: 0, offsetY: 0 })
+          .scale(this.activeMacroId === item.id ? { x: 0.93, y: 0.93 } : { x: 1, y: 1 })
           .borderRadius(8)
           .flexShrink(0)
-          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+          .clickEffect({ level: ClickEffectLevel.MIDDLE, scale: 0.92 })
           .onClick(() => this.sendMacro(item))
         }, (item: TouchBarMacroItem) => `${this.centerMode}-${item.id}`)
       }
@@ -1472,7 +1599,7 @@ export struct TouchBarPanel {
               .color('#26FFFFFF')
 
             Row({ space: 4 }) {
-              if (!this.isPhone) {
+              if (!this.isPhone && this.osLayout !== 'windows') {
                 Button(this.imeLabel, { type: ButtonType.Normal })
                   .height(30)
                   .padding({ left: 8, right: 8 })

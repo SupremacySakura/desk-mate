@@ -418,6 +418,7 @@ inline constexpr std::uint16_t kInputFlagPrimaryButton = 0x0001;
 inline constexpr std::uint16_t kInputFlagMultiTouchFrame = 0x0002;
 inline constexpr std::uint16_t kInputFlagFrameCommit = 0x0004;
 inline constexpr std::uint16_t kInputFlagTrackpadSurface = 0x0008;
+inline constexpr std::uint16_t kInputFlagTrackpadButtonEvent = 0x0010;
 inline constexpr std::uint16_t kInputFlagContactCountMask = 0x0F00;
 inline constexpr std::uint16_t kInputFlagContactCountShift = 8;
 
