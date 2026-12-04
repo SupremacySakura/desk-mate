@@ -601,11 +601,11 @@ final class TouchBarCoordinator {
         }
     }
 
-    private func makeTrackId(title: String, artist: String) -> UInt32 {
+    private func makeTrackId(title: String, artist: String, durationMs: UInt32) -> UInt32 {
         let t = title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !t.isEmpty else { return 0 }
         let a = artist.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return fnv1a32("\(t)|\(a)")
+        return fnv1a32("\(t)|\(a)|\(durationMs / 1000)")
     }
 
     private static let friendlyAppNames: [(match: String, name: String)] = [
@@ -655,7 +655,8 @@ final class TouchBarCoordinator {
             return
         }
 
-        let trackId = makeTrackId(title: ev.title, artist: ev.artist)
+        let durationMs = UInt32(max(0.0, ev.durationSec * 1000.0))
+        let trackId = makeTrackId(title: ev.title, artist: ev.artist, durationMs: durationMs)
         let rate = ev.playing ? (ev.playbackRate > 0.01 ? ev.playbackRate : 1.0) : 0.0
         var liveElapsedSec = ev.elapsedSec
         if ev.playing && ev.timestampEpoch > 0 {
@@ -664,7 +665,6 @@ final class TouchBarCoordinator {
                 liveElapsedSec += delta * rate
             }
         }
-        let durationMs = UInt32(max(0.0, ev.durationSec * 1000.0))
         let rawPosMs = max(0.0, liveElapsedSec * 1000.0)
         let posMs = durationMs > 0 ? UInt32(min(Double(durationMs), rawPosMs)) : UInt32(rawPosMs)
         let sourceApp = resolveSourceAppName(bundleId: ev.bundleId, appName: ev.appName)
@@ -872,7 +872,7 @@ final class TouchBarCoordinator {
         }()
 
         let estPosMs = currentMedia.estimatedPositionMs(now: now)
-        let evalPosMs = currentMedia.playbackState == 1 ? (estPosMs + 100) : estPosMs
+        let evalPosMs = currentMedia.playbackState == 1 ? (estPosMs + 220) : estPosMs
 
         if let lines = cachedLines, !lines.isEmpty {
             if let idx = findActiveLyricIndex(lines: lines, positionMs: evalPosMs) {
@@ -1260,7 +1260,22 @@ final class TouchBarCoordinator {
         return (cpuPct, memPct)
     }
 
-    // MARK: - Optional Async Synced Lyrics Pipeline (NetEase -> QQ -> KuGou -> LRCLIB)
+    // MARK: - Optional Async Synced Lyrics Pipeline (Parallel Multi-Source Best-Match)
+
+    private enum LyricSource {
+        case lrclib
+        case netEase
+        case qqMusic
+        case kuGou
+    }
+
+    private struct ScoredLyricCandidate {
+        let source: LyricSource
+        let score: Int
+        let mainLrc: String
+        let transLrc: String
+        let artUrl: String?
+    }
 
     private static let prefersSimplifiedChinese: Bool = {
         for lang in Locale.preferredLanguages {
@@ -1288,6 +1303,118 @@ final class TouchBarCoordinator {
             }
         }
         return false
+    }
+
+    private func normalizeForMatch(_ text: String) -> String {
+        let simplified = text.applyingTransform(StringTransform("Traditional-Simplified"), reverse: false) ?? text
+        var out = ""
+        out.reserveCapacity(simplified.count)
+        var prevSpace = true
+        for scalar in simplified.lowercased().unicodeScalars {
+            if CharacterSet.alphanumerics.contains(scalar) {
+                out.unicodeScalars.append(scalar)
+                prevSpace = false
+            } else if !prevSpace {
+                out.append(" ")
+                prevSpace = true
+            }
+        }
+        return out.trimmingCharacters(in: .whitespaces)
+    }
+
+    private func splitArtists(_ artist: String) -> [String] {
+        let replaced = artist
+            .replacingOccurrences(of: " feat. ", with: " / ", options: .caseInsensitive)
+            .replacingOccurrences(of: " ft. ", with: " / ", options: .caseInsensitive)
+            .replacingOccurrences(of: "、", with: "/")
+            .replacingOccurrences(of: ",", with: "/")
+            .replacingOccurrences(of: "&", with: "/")
+            .replacingOccurrences(of: "×", with: "/")
+        let parts = replaced.split(separator: "/").map { normalizeForMatch(String($0)) }.filter { !$0.isEmpty }
+        return parts.isEmpty ? [normalizeForMatch(artist)].filter { !$0.isEmpty } : parts
+    }
+
+    private func extractVersionTags(_ rawTitle: String) -> Set<String> {
+        let norm = (rawTitle.applyingTransform(StringTransform("Traditional-Simplified"), reverse: false) ?? rawTitle).lowercased()
+        var tags = Set<String>()
+        let rules: [(String, [String])] = [
+            ("live", ["(live", "（live", "[live", "- live", " live", "现场"]),
+            ("remix", ["remix", "混音"]),
+            ("dj", ["dj版", "(dj", "（dj", " dj", "dj "]),
+            ("cover", ["cover", "翻唱"]),
+            ("acoustic", ["acoustic", "木吉他", "不插电", "unplugged"]),
+            ("instrumental", ["instrumental", "伴奏", "纯音乐", "off vocal", "karaoke"]),
+            ("spedup", ["sped up", "speed up", "nightcore", "加速版"]),
+            ("slowed", ["slowed", "降速版"]),
+            ("demo", ["(demo", "（demo", " demo", "- demo"]),
+            ("cantonese", ["粤语", "(粤)", "（粤）", "cantonese"]),
+            ("mandarin", ["国语", "(国)", "（国）", "mandarin"])
+        ]
+        for (tag, needles) in rules {
+            if needles.contains(where: { norm.contains($0) }) {
+                tags.insert(tag)
+            }
+        }
+        return tags
+    }
+
+    private func stringSimilarity(_ aRaw: String, _ bRaw: String) -> Double {
+        let a = normalizeForMatch(aRaw)
+        let b = normalizeForMatch(bRaw)
+        if a.isEmpty || b.isEmpty { return 0.0 }
+        if a == b { return 1.0 }
+
+        let aCompact = a.replacingOccurrences(of: " ", with: "")
+        let bCompact = b.replacingOccurrences(of: " ", with: "")
+        if aCompact == bCompact { return 0.98 }
+
+        if aCompact.contains(bCompact) || bCompact.contains(aCompact) {
+            let minLen = min(aCompact.count, bCompact.count)
+            let maxLen = max(aCompact.count, bCompact.count)
+            let ratio = Double(minLen) / Double(max(1, maxLen))
+            if ratio < 0.35 {
+                return min(0.35, ratio * 0.9)
+            }
+            return 0.55 + 0.40 * ratio
+        }
+
+        let aChars = Array(aCompact)
+        let bChars = Array(bCompact)
+        guard aChars.count >= 2 && bChars.count >= 2 else { return 0.0 }
+        var aBigrams: [String: Int] = [:]
+        for i in 0..<(aChars.count - 1) {
+            let bg = String([aChars[i], aChars[i + 1]])
+            aBigrams[bg, default: 0] += 1
+        }
+        var inter = 0
+        for i in 0..<(bChars.count - 1) {
+            let bg = String([bChars[i], bChars[i + 1]])
+            if let c = aBigrams[bg], c > 0 {
+                inter += 1
+                aBigrams[bg] = c - 1
+            }
+        }
+        return (2.0 * Double(inter)) / Double((aChars.count - 1) + (bChars.count - 1))
+    }
+
+    private func sourceAffinityBonus(source: LyricSource, sourceApp: String, preferChinese: Bool) -> Int {
+        switch sourceApp {
+        case "网易云音乐":
+            return source == .netEase ? 15 : 0
+        case "QQ音乐":
+            return source == .qqMusic ? 15 : 0
+        case "酷狗音乐":
+            return source == .kuGou ? 15 : 0
+        case "Apple Music", "Spotify", "Cider", "Chrome", "Safari", "Edge", "Arc":
+            if !preferChinese { return source == .lrclib ? 12 : 0 }
+            return source == .lrclib ? 4 : 5
+        default:
+            if preferChinese {
+                return source == .lrclib ? 0 : 5
+            } else {
+                return source == .lrclib ? 6 : 0
+            }
+        }
     }
 
     private func ensureLyricsFetched(for media: MediaSnapshot) {
@@ -1361,7 +1488,78 @@ final class TouchBarCoordinator {
         guard let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else { return nil }
         let dir = caches.appendingPathComponent("DeskMate/lyrics", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir.appendingPathComponent("v3_\(trackId).json")
+        return dir.appendingPathComponent("v4_\(trackId).json")
+    }
+
+    private func fetchBestCandidateParallel(
+        queryTitle: String,
+        queryArtist: String,
+        media: MediaSnapshot,
+        preferChinese: Bool
+    ) -> ScoredLyricCandidate? {
+        let group = DispatchGroup()
+        let resultsLock = NSLock()
+        var results: [ScoredLyricCandidate] = []
+        let concurrentQueue = DispatchQueue.global(qos: .utility)
+        let durSec = Int(media.durationMs / 1000)
+
+        let record: (ScoredLyricCandidate?) -> Void = { cand in
+            guard let cand else { return }
+            resultsLock.lock()
+            results.append(cand)
+            resultsLock.unlock()
+        }
+
+        group.enter()
+        concurrentQueue.async {
+            defer { group.leave() }
+            record(self.fetchFromLrclib(
+                queryTitle: queryTitle,
+                queryArtist: queryArtist,
+                targetMedia: media,
+                durationSec: durSec,
+                preferChinese: preferChinese
+            ))
+        }
+
+        group.enter()
+        concurrentQueue.async {
+            defer { group.leave() }
+            record(self.fetchFromNetEase(
+                queryTitle: queryTitle,
+                queryArtist: queryArtist,
+                targetMedia: media,
+                preferChinese: preferChinese
+            ))
+        }
+
+        group.enter()
+        concurrentQueue.async {
+            defer { group.leave() }
+            record(self.fetchFromQQMusic(
+                queryTitle: queryTitle,
+                queryArtist: queryArtist,
+                targetMedia: media,
+                preferChinese: preferChinese
+            ))
+        }
+
+        group.enter()
+        concurrentQueue.async {
+            defer { group.leave() }
+            record(self.fetchFromKuGou(
+                queryTitle: queryTitle,
+                queryArtist: queryArtist,
+                targetMedia: media,
+                preferChinese: preferChinese
+            ))
+        }
+
+        _ = group.wait(timeout: .now() + 4.5)
+        resultsLock.lock()
+        let best = results.max(by: { $0.score < $1.score })
+        resultsLock.unlock()
+        return best
     }
 
     private func loadOrFetchLyrics(for media: MediaSnapshot) -> LyricsResolution {
@@ -1375,52 +1573,34 @@ final class TouchBarCoordinator {
             }
         }
 
-        let cleanTitle = sanitizeTrackTitle(media.title)
+        let rawTitle = media.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanTitle = sanitizeTrackTitle(rawTitle)
         let mainArtist = primaryArtist(media.artist)
-        let durSec = Int(media.durationMs / 1000)
-        let preferChineseSources = containsCJK(cleanTitle) || containsCJK(mainArtist)
+        let preferChinese = containsCJK(rawTitle) || containsCJK(mainArtist)
 
-        if !preferChineseSources {
-            if let lrc = fetchFromLrclib(title: cleanTitle, artist: mainArtist, durationSec: durSec) {
-                let lines = parseLrcWithTranslation(mainLrc: lrc, transLrc: "")
-                if lines.count >= 2 {
-                    saveLyricCache(trackId: media.trackId, mainLrc: lrc, transLrc: "", fallbackArtUrl: nil)
-                    return LyricsResolution(lines: lines, fallbackArtUrl: nil)
-                }
-            }
+        // Stage 1: preserve original title qualifiers (Live/Remix/Cover/etc.) + album for exact version match.
+        var winner = fetchBestCandidateParallel(
+            queryTitle: rawTitle,
+            queryArtist: mainArtist,
+            media: media,
+            preferChinese: preferChinese
+        )
+
+        // Stage 2: if no high-confidence hit and sanitized title differs, retry with sanitized title.
+        if winner == nil && cleanTitle.lowercased() != rawTitle.lowercased() {
+            winner = fetchBestCandidateParallel(
+                queryTitle: cleanTitle,
+                queryArtist: mainArtist,
+                media: media,
+                preferChinese: preferChinese
+            )
         }
 
-        if let (lrc, tlrc, artUrl) = fetchFromNetEase(title: cleanTitle, artist: mainArtist, durationMs: media.durationMs) {
-            let lines = parseLrcWithTranslation(mainLrc: lrc, transLrc: tlrc)
+        if let winner {
+            let lines = parseLrcWithTranslation(mainLrc: winner.mainLrc, transLrc: winner.transLrc)
             if lines.count >= 2 {
-                saveLyricCache(trackId: media.trackId, mainLrc: lrc, transLrc: tlrc, fallbackArtUrl: artUrl)
-                return LyricsResolution(lines: lines, fallbackArtUrl: artUrl)
-            }
-        }
-
-        if let (lrc, tlrc, artUrl) = fetchFromQQMusic(title: cleanTitle, artist: mainArtist, durationMs: media.durationMs) {
-            let lines = parseLrcWithTranslation(mainLrc: lrc, transLrc: tlrc)
-            if lines.count >= 2 {
-                saveLyricCache(trackId: media.trackId, mainLrc: lrc, transLrc: tlrc, fallbackArtUrl: artUrl)
-                return LyricsResolution(lines: lines, fallbackArtUrl: artUrl)
-            }
-        }
-
-        if let lrc = fetchFromKuGou(title: cleanTitle, artist: mainArtist, durationMs: media.durationMs) {
-            let lines = parseLrcWithTranslation(mainLrc: lrc, transLrc: "")
-            if lines.count >= 2 {
-                saveLyricCache(trackId: media.trackId, mainLrc: lrc, transLrc: "", fallbackArtUrl: nil)
-                return LyricsResolution(lines: lines, fallbackArtUrl: nil)
-            }
-        }
-
-        if preferChineseSources {
-            if let lrc = fetchFromLrclib(title: cleanTitle, artist: mainArtist, durationSec: durSec) {
-                let lines = parseLrcWithTranslation(mainLrc: lrc, transLrc: "")
-                if lines.count >= 2 {
-                    saveLyricCache(trackId: media.trackId, mainLrc: lrc, transLrc: "", fallbackArtUrl: nil)
-                    return LyricsResolution(lines: lines, fallbackArtUrl: nil)
-                }
+                saveLyricCache(trackId: media.trackId, mainLrc: winner.mainLrc, transLrc: winner.transLrc, fallbackArtUrl: winner.artUrl)
+                return LyricsResolution(lines: lines, fallbackArtUrl: winner.artUrl)
             }
         }
 
@@ -1451,7 +1631,7 @@ final class TouchBarCoordinator {
     }
 
     private func httpGetJson(url: URL, headers: [String: String] = [:]) -> Any? {
-        var req = URLRequest(url: url, timeoutInterval: 4.0)
+        var req = URLRequest(url: url, timeoutInterval: 3.2)
         for (k, v) in headers {
             req.setValue(v, forHTTPHeaderField: k)
         }
@@ -1462,97 +1642,185 @@ final class TouchBarCoordinator {
             guard let http = resp as? HTTPURLResponse, http.statusCode == 200, let data else { return }
             parsed = try? JSONSerialization.jsonObject(with: data)
         }.resume()
-        _ = sem.wait(timeout: .now() + 4.5)
+        _ = sem.wait(timeout: .now() + 3.6)
         return parsed
     }
 
     private func scoreTrackCandidate(
         candTitle: String,
         candArtist: String,
+        candAlbum: String,
         candDurationMs: Int,
-        targetTitle: String,
-        targetArtist: String,
-        targetDurationMs: UInt32
-    ) -> Int {
-        var score = 0
-        let ct = candTitle.lowercased()
-        let tt = targetTitle.lowercased()
-        if ct == tt { score += 50 }
-        else if ct.contains(tt) || tt.contains(ct) { score += 25 }
+        targetMedia: MediaSnapshot,
+        source: LyricSource,
+        preferChinese: Bool
+    ) -> Int? {
+        let targetRawTitle = targetMedia.title
+        let targetCleanTitle = sanitizeTrackTitle(targetRawTitle)
+        let candCleanTitle = sanitizeTrackTitle(candTitle)
 
-        let ca = candArtist.lowercased()
-        let ta = targetArtist.lowercased()
-        if !ta.isEmpty {
-            if ca == ta { score += 45 }
-            else if ca.contains(ta) || ta.contains(ca) { score += 25 }
+        let titleSim = max(
+            stringSimilarity(candTitle, targetRawTitle),
+            stringSimilarity(candCleanTitle, targetCleanTitle)
+        )
+        guard titleSim >= 0.55 else { return nil }
+
+        var artistSim = 0.0
+        let targetArtists = splitArtists(targetMedia.artist)
+        let candArtists = splitArtists(candArtist)
+        if !targetArtists.isEmpty && !candArtists.isEmpty {
+            artistSim = stringSimilarity(candArtist, targetMedia.artist)
+            for ta in targetArtists {
+                for ca in candArtists {
+                    artistSim = max(artistSim, stringSimilarity(ca, ta))
+                }
+            }
+            guard artistSim >= 0.45 else { return nil }
         }
 
+        var durBonus = 0
+        let targetDurationMs = targetMedia.durationMs
         if targetDurationMs > 0 && candDurationMs > 0 {
-            let diffSec = abs(candDurationMs - Int(targetDurationMs)) / 1000
-            if diffSec <= 2 { score += 40 }
-            else if diffSec <= 5 { score += 20 }
-            else if diffSec <= 12 { score += 5 }
-            else { score -= min(60, diffSec) }
+            let diffSec = abs(Double(candDurationMs) - Double(targetDurationMs)) / 1000.0
+            if diffSec > 10.0 {
+                return nil
+            } else if diffSec <= 1.5 {
+                durBonus = 45
+            } else if diffSec <= 3.0 {
+                durBonus = 30
+            } else if diffSec <= 5.0 {
+                durBonus = 10
+            } else if diffSec <= 8.0 {
+                durBonus = -10
+            } else {
+                durBonus = -25
+            }
         }
-        return score
+
+        var score = Int((titleSim * 55.0).rounded())
+        if titleSim >= 0.98 { score += 5 }
+        if !targetArtists.isEmpty {
+            score += Int((artistSim * 45.0).rounded())
+            if artistSim >= 0.98 { score += 5 }
+        }
+        score += durBonus
+
+        if !targetMedia.album.isEmpty && !candAlbum.isEmpty {
+            let albumSim = stringSimilarity(candAlbum, targetMedia.album)
+            if albumSim >= 0.95 { score += 20 }
+            else if albumSim >= 0.65 { score += 10 }
+        }
+
+        let targetTags = extractVersionTags(targetRawTitle)
+        let candTags = extractVersionTags(candTitle)
+        let variantTags: Set<String> = ["live", "remix", "dj", "cover", "acoustic", "instrumental", "spedup", "slowed", "demo"]
+        let extraCandVariants = candTags.intersection(variantTags).subtracting(targetTags)
+        let missingTargetVariants = targetTags.intersection(variantTags).subtracting(candTags)
+        if !extraCandVariants.isEmpty { score -= 35 }
+        if !missingTargetVariants.isEmpty { score -= 20 }
+        if (targetTags.contains("cantonese") && candTags.contains("mandarin")) ||
+           (targetTags.contains("mandarin") && candTags.contains("cantonese")) {
+            score -= 35
+        }
+
+        score += sourceAffinityBonus(source: source, sourceApp: targetMedia.sourceApp, preferChinese: preferChinese)
+
+        let minScore = (targetDurationMs > 0) ? 78 : 68
+        return score >= minScore ? score : nil
     }
 
-    private func fetchFromLrclib(title: String, artist: String, durationSec: Int) -> String? {
+    private func fetchFromLrclib(
+        queryTitle: String,
+        queryArtist: String,
+        targetMedia: MediaSnapshot,
+        durationSec: Int,
+        preferChinese: Bool
+    ) -> ScoredLyricCandidate? {
+        let headers = ["User-Agent": "DeskMate/1.14 (https://github.com/SupremacySakura/desk-mate)"]
         var components = URLComponents(string: "https://lrclib.net/api/get")
-        var items = [URLQueryItem(name: "track_name", value: title)]
-        if !artist.isEmpty { items.append(URLQueryItem(name: "artist_name", value: artist)) }
+        var items = [URLQueryItem(name: "track_name", value: queryTitle)]
+        if !queryArtist.isEmpty { items.append(URLQueryItem(name: "artist_name", value: queryArtist)) }
+        if !targetMedia.album.isEmpty { items.append(URLQueryItem(name: "album_name", value: targetMedia.album)) }
         if durationSec > 0 { items.append(URLQueryItem(name: "duration", value: String(durationSec))) }
         components?.queryItems = items
         if let url = components?.url,
-           let json = httpGetJson(url: url, headers: ["User-Agent": "DeskMate/1.13"]) as? [String: Any],
-           let lrc = json["syncedLyrics"] as? String, !lrc.isEmpty {
-            return lrc
+           let json = httpGetJson(url: url, headers: headers) as? [String: Any],
+           let lrc = json["syncedLyrics"] as? String, !lrc.isEmpty,
+           parseRawLrc(lrc).count >= 2 {
+            let cTitle = json["trackName"] as? String ?? queryTitle
+            let cArtist = json["artistName"] as? String ?? queryArtist
+            let cAlbum = json["albumName"] as? String ?? targetMedia.album
+            let cDurMs = Int(((json["duration"] as? NSNumber)?.doubleValue ?? Double(durationSec)) * 1000.0)
+            if let score = scoreTrackCandidate(
+                candTitle: cTitle,
+                candArtist: cArtist,
+                candAlbum: cAlbum,
+                candDurationMs: cDurMs,
+                targetMedia: targetMedia,
+                source: .lrclib,
+                preferChinese: preferChinese
+            ) {
+                return ScoredLyricCandidate(source: .lrclib, score: score + 10, mainLrc: lrc, transLrc: "", artUrl: nil)
+            }
         }
 
         var searchQueries: [[URLQueryItem]] = []
-        var q1 = [URLQueryItem(name: "track_name", value: title)]
-        if !artist.isEmpty { q1.append(URLQueryItem(name: "artist_name", value: artist)) }
+        var q1 = [URLQueryItem(name: "track_name", value: queryTitle)]
+        if !queryArtist.isEmpty { q1.append(URLQueryItem(name: "artist_name", value: queryArtist)) }
+        if !targetMedia.album.isEmpty { q1.append(URLQueryItem(name: "album_name", value: targetMedia.album)) }
         searchQueries.append(q1)
-        if !artist.isEmpty {
-            searchQueries.append([URLQueryItem(name: "q", value: "\(title) \(artist)")])
+        if !targetMedia.album.isEmpty {
+            var q2 = [URLQueryItem(name: "track_name", value: queryTitle)]
+            if !queryArtist.isEmpty { q2.append(URLQueryItem(name: "artist_name", value: queryArtist)) }
+            searchQueries.append(q2)
+        }
+        if !queryArtist.isEmpty {
+            searchQueries.append([URLQueryItem(name: "q", value: "\(queryTitle) \(queryArtist)")])
         }
 
+        var bestCand: ScoredLyricCandidate? = nil
         for queryItems in searchQueries {
             var sc = URLComponents(string: "https://lrclib.net/api/search")
             sc?.queryItems = queryItems
             guard let sUrl = sc?.url,
-                  let list = httpGetJson(url: sUrl, headers: ["User-Agent": "DeskMate/1.13"]) as? [[String: Any]] else {
+                  let list = httpGetJson(url: sUrl, headers: headers) as? [[String: Any]] else {
                 continue
             }
-            var bestLrc: String? = nil
-            var bestScore = Int.min
-            for entry in list.prefix(8) {
+            for entry in list.prefix(10) {
                 guard let synced = entry["syncedLyrics"] as? String, !synced.isEmpty else { continue }
                 let cTitle = entry["trackName"] as? String ?? (entry["name"] as? String ?? "")
                 let cArtist = entry["artistName"] as? String ?? ""
+                let cAlbum = entry["albumName"] as? String ?? ""
                 let cDurMs = Int(((entry["duration"] as? NSNumber)?.doubleValue ?? 0) * 1000.0)
-                let score = scoreTrackCandidate(
+                guard let score = scoreTrackCandidate(
                     candTitle: cTitle,
                     candArtist: cArtist,
+                    candAlbum: cAlbum,
                     candDurationMs: cDurMs,
-                    targetTitle: title,
-                    targetArtist: artist,
-                    targetDurationMs: UInt32(max(0, durationSec) * 1000)
-                )
-                if score > bestScore {
-                    bestScore = score
-                    bestLrc = synced
+                    targetMedia: targetMedia,
+                    source: .lrclib,
+                    preferChinese: preferChinese
+                ) else {
+                    continue
+                }
+                if bestCand == nil || score > bestCand!.score {
+                    if parseRawLrc(synced).count >= 2 {
+                        bestCand = ScoredLyricCandidate(source: .lrclib, score: score, mainLrc: synced, transLrc: "", artUrl: nil)
+                    }
                 }
             }
-            if let bestLrc {
-                return bestLrc
-            }
+            if bestCand != nil { break }
         }
-        return nil
+        return bestCand
     }
 
-    private func fetchFromNetEase(title: String, artist: String, durationMs: UInt32) -> (String, String, String?)? {
-        let query = artist.isEmpty ? title : "\(title) \(artist)"
+    private func fetchFromNetEase(
+        queryTitle: String,
+        queryArtist: String,
+        targetMedia: MediaSnapshot,
+        preferChinese: Bool
+    ) -> ScoredLyricCandidate? {
+        let query = queryArtist.isEmpty ? queryTitle : "\(queryTitle) \(queryArtist)"
         let headers = ["User-Agent": "Mozilla/5.0", "Referer": "https://music.163.com"]
 
         var candidates: [(id: Int64, score: Int, artUrl: String?)] = []
@@ -1561,7 +1829,7 @@ final class TouchBarCoordinator {
             sc?.queryItems = [
                 URLQueryItem(name: "s", value: query),
                 URLQueryItem(name: "type", value: "1"),
-                URLQueryItem(name: "limit", value: "8")
+                URLQueryItem(name: "limit", value: "10")
             ]
             guard let url = sc?.url,
                   let root = httpGetJson(url: url, headers: headers) as? [String: Any],
@@ -1575,27 +1843,31 @@ final class TouchBarCoordinator {
                 let cTitle = song["name"] as? String ?? ""
                 let durVal = (song["dt"] as? NSNumber)?.intValue ?? ((song["duration"] as? NSNumber)?.intValue ?? 0)
                 let artistsArr = (song["ar"] as? [[String: Any]]) ?? (song["artists"] as? [[String: Any]]) ?? []
-                let cArtist = artistsArr.compactMap { $0["name"] as? String }.joined(separator: " ")
+                let cArtist = artistsArr.compactMap { $0["name"] as? String }.joined(separator: " / ")
                 let alObj = (song["al"] as? [String: Any]) ?? (song["album"] as? [String: Any])
+                let cAlbum = alObj?["name"] as? String ?? ""
                 var artUrl = alObj?["picUrl"] as? String
                 if let u = artUrl, !u.isEmpty, !u.contains("param=") {
                     artUrl = "\(u)?param=128y128"
                 }
-                let score = scoreTrackCandidate(
+                guard let score = scoreTrackCandidate(
                     candTitle: cTitle,
                     candArtist: cArtist,
+                    candAlbum: cAlbum,
                     candDurationMs: durVal,
-                    targetTitle: title,
-                    targetArtist: artist,
-                    targetDurationMs: durationMs
-                )
+                    targetMedia: targetMedia,
+                    source: .netEase,
+                    preferChinese: preferChinese
+                ) else {
+                    continue
+                }
                 candidates.append((idNum.int64Value, score, artUrl))
             }
             if !candidates.isEmpty { break }
         }
 
         candidates.sort { $0.score > $1.score }
-        for cand in candidates.prefix(4) {
+        for cand in candidates.prefix(3) {
             var lrcComp = URLComponents(string: "https://music.163.com/api/song/lyric")
             lrcComp?.queryItems = [
                 URLQueryItem(name: "id", value: String(cand.id)),
@@ -1609,20 +1881,25 @@ final class TouchBarCoordinator {
             let mainLrc = (root["lrc"] as? [String: Any])?["lyric"] as? String ?? ""
             let transLrc = (root["tlyric"] as? [String: Any])?["lyric"] as? String ?? ""
             if !mainLrc.isEmpty && parseRawLrc(mainLrc).count >= 2 {
-                return (mainLrc, transLrc, cand.artUrl)
+                return ScoredLyricCandidate(source: .netEase, score: cand.score, mainLrc: mainLrc, transLrc: transLrc, artUrl: cand.artUrl)
             }
         }
         return nil
     }
 
-    private func fetchFromQQMusic(title: String, artist: String, durationMs: UInt32) -> (String, String, String?)? {
-        let query = artist.isEmpty ? title : "\(title) \(artist)"
+    private func fetchFromQQMusic(
+        queryTitle: String,
+        queryArtist: String,
+        targetMedia: MediaSnapshot,
+        preferChinese: Bool
+    ) -> ScoredLyricCandidate? {
+        let query = queryArtist.isEmpty ? queryTitle : "\(queryTitle) \(queryArtist)"
         let headers = ["User-Agent": "Mozilla/5.0", "Referer": "https://y.qq.com/"]
         var sc = URLComponents(string: "https://c.y.qq.com/soso/fcgi-bin/client_search_cp")
         sc?.queryItems = [
             URLQueryItem(name: "w", value: query),
             URLQueryItem(name: "format", value: "json"),
-            URLQueryItem(name: "n", value: "6")
+            URLQueryItem(name: "n", value: "8")
         ]
         guard let url = sc?.url,
               let root = httpGetJson(url: url, headers: headers) as? [String: Any],
@@ -1638,19 +1915,23 @@ final class TouchBarCoordinator {
             guard let mid = item["songmid"] as? String, !mid.isEmpty else { continue }
             let cTitle = item["songname"] as? String ?? ""
             let singers = item["singer"] as? [[String: Any]] ?? []
-            let cArtist = singers.compactMap { $0["name"] as? String }.joined(separator: " ")
+            let cArtist = singers.compactMap { $0["name"] as? String }.joined(separator: " / ")
+            let cAlbum = item["albumname"] as? String ?? ""
             let intervalSec = (item["interval"] as? NSNumber)?.intValue ?? 0
             let albummid = item["albummid"] as? String ?? ""
             let artUrl = albummid.isEmpty ? nil : "https://y.gtimg.cn/music/photo_new/T002R150x150M000\(albummid).jpg"
             let durMsVal = max(0, intervalSec * 1000)
-            let score = scoreTrackCandidate(
+            guard let score = scoreTrackCandidate(
                 candTitle: cTitle,
                 candArtist: cArtist,
+                candAlbum: cAlbum,
                 candDurationMs: durMsVal,
-                targetTitle: title,
-                targetArtist: artist,
-                targetDurationMs: durationMs
-            )
+                targetMedia: targetMedia,
+                source: .qqMusic,
+                preferChinese: preferChinese
+            ) else {
+                continue
+            }
             candidates.append((mid, score, artUrl))
         }
         candidates.sort { $0.score > $1.score }
@@ -1669,14 +1950,19 @@ final class TouchBarCoordinator {
             let rawMain = unescapeHtmlEntities(root["lyric"] as? String ?? "")
             let rawTrans = unescapeHtmlEntities(root["trans"] as? String ?? "")
             if !rawMain.isEmpty && parseRawLrc(rawMain).count >= 2 {
-                return (rawMain, rawTrans, cand.artUrl)
+                return ScoredLyricCandidate(source: .qqMusic, score: cand.score, mainLrc: rawMain, transLrc: rawTrans, artUrl: cand.artUrl)
             }
         }
         return nil
     }
 
-    private func fetchFromKuGou(title: String, artist: String, durationMs: UInt32) -> String? {
-        let query = artist.isEmpty ? title : "\(title) \(artist)"
+    private func fetchFromKuGou(
+        queryTitle: String,
+        queryArtist: String,
+        targetMedia: MediaSnapshot,
+        preferChinese: Bool
+    ) -> ScoredLyricCandidate? {
+        let query = queryArtist.isEmpty ? queryTitle : "\(queryTitle) \(queryArtist)"
         var sc = URLComponents(string: "https://lyrics.kugou.com/search")
         var qItems = [
             URLQueryItem(name: "ver", value: "1"),
@@ -1684,8 +1970,8 @@ final class TouchBarCoordinator {
             URLQueryItem(name: "client", value: "pc"),
             URLQueryItem(name: "keyword", value: query)
         ]
-        if durationMs > 0 {
-            qItems.append(URLQueryItem(name: "duration", value: String(durationMs)))
+        if targetMedia.durationMs > 0 {
+            qItems.append(URLQueryItem(name: "duration", value: String(targetMedia.durationMs)))
         }
         sc?.queryItems = qItems
         guard let url = sc?.url,
@@ -1696,20 +1982,23 @@ final class TouchBarCoordinator {
         }
 
         var scored: [(id: String, key: String, score: Int)] = []
-        for c in candidates.prefix(6) {
+        for c in candidates.prefix(8) {
             guard let id = c["id"] as? String,
                   let key = c["accesskey"] as? String else { continue }
             let cTitle = c["song"] as? String ?? ""
             let cArtist = c["singer"] as? String ?? ""
             let cDur = (c["duration"] as? NSNumber)?.intValue ?? 0
-            let score = scoreTrackCandidate(
+            guard let score = scoreTrackCandidate(
                 candTitle: cTitle,
                 candArtist: cArtist,
+                candAlbum: "",
                 candDurationMs: cDur,
-                targetTitle: title,
-                targetArtist: artist,
-                targetDurationMs: durationMs
-            )
+                targetMedia: targetMedia,
+                source: .kuGou,
+                preferChinese: preferChinese
+            ) else {
+                continue
+            }
             scored.append((id, key, score))
         }
         scored.sort { $0.score > $1.score }
@@ -1732,7 +2021,7 @@ final class TouchBarCoordinator {
                   parseRawLrc(lrc).count >= 2 else {
                 continue
             }
-            return lrc
+            return ScoredLyricCandidate(source: .kuGou, score: cand.score, mainLrc: lrc, transLrc: "", artUrl: nil)
         }
         return nil
     }

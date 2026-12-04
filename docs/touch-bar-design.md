@@ -273,15 +273,15 @@ Client 发给 Host 的语义化控制指令（普通组合键、F1–F12、Esc �
 
 2. **macOS Host（Swift + Objective-C Adapter，`apps/macos-host/Sources/TouchBarCoordinator.swift`、`DMMediaRemoteAdapter.m`、`dm-mediaremote-adapter.pl`）**
    - **事件驱动 `DMMediaRemoteAdapter`（兼容 macOS 15.4+/26/27，无需关闭 SIP）**：彻底移除原有的 `AXUIElement` / Electron DOM 轮询爬虫与 `NSAppleScript` 采集；仅在有客户端订阅媒体能力时，通过系统自带 `/usr/bin/perl` 加载内置 `libDMMediaRemoteAdapter.dylib`，订阅 `MediaRemote.framework` 系统通知并将曲目元数据、原图封面、精确播放进度锚点与客户端标识以 NDJSON 事件流实时推送至主控端（后台/最小化照常有效，零轮询开销），并通过 stdin 管道直发播停、切歌与精准 Seek 指令；所有客户端退订或主进程退出时自动关闭子进程。
-   - **亮度与可选同步歌词**：通过 `DisplayServices`（配合媒体键降级）读写内置显示器亮度（`0x11` + `action_kind = 2`）；在精准 `MediaRemote` 时间轴驱动下，异步拉取多源 LRC 歌词作为增强项（中日韩曲目优先网易云 → QQ音乐 → 酷狗 → LRCLIB，非中日韩优先 LRCLIB，自动繁简归一与本地 `v3_` 缓存），未匹配到歌词时优雅展示「歌名 · 歌手 + 封面 + 精准进度条」。
+   - **亮度与可选同步歌词**：通过 `DisplayServices`（配合媒体键降级）读写内置显示器亮度（`0x11` + `action_kind = 2`）；在精准 `MediaRemote` 时间轴驱动下，异步并行拉取多源 LRC 歌词作为增强项（结合播放源 App 亲和加权、`album` 与时长评分、版本冲突惩罚、硬拒识阈值、繁简自动归一与本地 `v4_` 缓存），未达置信度阈值时宁缺毋滥，优雅展示「歌名 · 歌手 + 封面 + 精准进度条」。
    - **实时频谱**：基于 `Accelerate` (`vDSP`) 512 点 Hann 窗 FFT 计算 16 频段对数能量（24Hz 推送 `0x15 TouchBarSpectrum`），与 `AudioCapturePipeline` 联动且单独开启频谱时不静音 Mac 本地扬声器。
 
-### 4.2 歌名清洗、多源匹配与本地缓存（LyricPipeline）
+### 4.2 多源并发竞优、精准匹配与本地缓存（LyricPipeline）
 
-1. **智能歌名清洗与时长打分**：匹配前自动剥离半角/全角括号后缀（如 `(Live)`、`[feat. ...]`、`(国)`、`(粤)`、`（完整版）`、` - Single` 等）并提取主歌手，同时对搜索候选按标题/歌手相似度与**曲目时长差**综合打分，避免误命中翻唱或串烧版本。
-2. **本地磁盘缓存与简繁归一**：在 Host 应用缓存目录存 `v3_<track_id>`（含翻译副行与兜底封面链接），命中缓存 < 1 ms 响应，离线可用；兼容解析标准 LRC `[offset:±ms]` 全局偏移标签，并在简体中文系统环境下统一将繁体词源转换为简体中文。
-3. **四源在线拉取优先级**：中日韩曲目按「网易云音乐 → QQ 音乐 → 酷狗音乐 → LRCLIB」顺序拉取（外文曲目优先 LRCLIB）；仅在 MediaRemote/SMTC 未提供封面图时使用在线专辑缩略图作为 `0x14 TouchBarMediaArt` 兜底。
-   - **降级策略**：未匹配到时间轴歌词时，`media_flags.has_lyrics = 0`，客户端自然展示 `封面 + 歌名 · 歌手 + 精准进度条 + 音频频谱` 并清除上一首残留歌词。
+1. **两阶段检索与综合打分**：第一阶段保留原始曲名中的版本修饰词（如 `(Live)`、`Remix`、`Cover`、`Acoustic`、`粤语`）并携带 `album` 与曲目时长并发检索四源；仅在第一阶段无达标候选且清洗后歌名不同时，才触发第二阶段去修饰词降级检索。候选评分统一在繁转简与去标点归一后计算标题/全歌手字符 bigram 相似度、专辑匹配度、曲目时长差（`≤1.5s` 最高加权、`>10s` 直接否决）以及版本/语种冲突重罚。
+2. **播放源感知路由与严格拒识（宁缺毋滥）**：按当前 `sourceApp` 为对应同源词库加权（如网易云音乐→网易云、QQ音乐→QQ、酷狗音乐→酷狗、Apple Music/Spotify 外文曲目→LRCLIB），四源并发竞优取最高分；若标题/歌手相似度或总分未达最低置信度门槛（有时长 ≥78、无时长 ≥68），直接返回空歌词且不写缓存，避免冷门歌误命中错词并污染本地缓存。
+3. **本地磁盘缓存、简繁归一与前瞻补偿**：双端统一以 `title|artist|duration_s` 生成 `track_id`，在 Host 缓存目录持久化 `v4_<track_id>`（含双语翻译副行与兜底封面链接），命中缓存 < 1 ms 响应；兼容标准 LRC `[offset:±ms]` 偏移标签，播放态默认叠加 `220ms` 端到端链路前瞻补偿，并在简体中文系统下自动统一繁体词源为简体。
+   - **降级策略**：未匹配到高置信度时间轴歌词时，`media_flags.has_lyrics = 0`，客户端自然展示 `封面 + 歌名 · 歌手 + 精准进度条 + 音频频谱` 并清除上一首残留歌词。
 
 ### 4.3 时间轴同步与 120Hz 插值（解决漂移）
 

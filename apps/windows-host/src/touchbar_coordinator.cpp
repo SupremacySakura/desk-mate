@@ -2236,6 +2236,8 @@ struct TouchBarCoordinator::Impl {
             pending_lyrics_track_id_ = next.track_id;
             pending_lyrics_title_ = next.title;
             pending_lyrics_artist_ = next.artist;
+            pending_lyrics_album_ = next.album;
+            pending_lyrics_source_app_ = next.source_app;
             pending_lyrics_duration_ms_ = next.duration_ms;
           }
           media_state_ = std::move(next);
@@ -2307,6 +2309,8 @@ struct TouchBarCoordinator::Impl {
             pending_lyrics_track_id_ = next.track_id;
             pending_lyrics_title_ = next.title;
             pending_lyrics_artist_ = next.artist;
+            pending_lyrics_album_ = next.album;
+            pending_lyrics_source_app_ = next.source_app;
             pending_lyrics_duration_ms_ = 0;
           }
           media_state_ = std::move(next);
@@ -2333,6 +2337,8 @@ struct TouchBarCoordinator::Impl {
       std::uint32_t target_id = 0;
       std::string title;
       std::string artist;
+      std::string album;
+      std::string source_app;
       std::uint32_t duration_ms = 0;
       {
         std::lock_guard lock(media_mutex_);
@@ -2341,6 +2347,8 @@ struct TouchBarCoordinator::Impl {
           target_id = pending_lyrics_track_id_;
           title = pending_lyrics_title_;
           artist = pending_lyrics_artist_;
+          album = pending_lyrics_album_;
+          source_app = pending_lyrics_source_app_;
           duration_ms = pending_lyrics_duration_ms_;
           last_fetched_lyrics_id_ = target_id;
         }
@@ -2350,8 +2358,8 @@ struct TouchBarCoordinator::Impl {
         continue;
       }
 
-      LyricsResult result = fetch_lyrics_multi_source(target_id, title, artist,
-                                                      duration_ms);
+      LyricsResult result = fetch_lyrics_multi_source(
+          target_id, title, artist, album, source_app, duration_ms);
       bool need_art_fallback = false;
       std::string fallback_cover_url = result.cover_url;
       {
@@ -2396,9 +2404,298 @@ struct TouchBarCoordinator::Impl {
     CoUninitialize();
   }
 
+  enum class LyricSource { Lrclib, NetEase, QQMusic, KuGou };
+
+  struct ScoredLyricCandidate {
+    LyricSource source{LyricSource::Lrclib};
+    int score{-10000};
+    std::string main_lrc;
+    std::string trans_lrc;
+    std::uint32_t dur_ms{0};
+    std::string cover_url;
+  };
+
+  static std::string_view extract_balanced_slice(std::string_view json,
+                                                 std::size_t open_pos,
+                                                 char open_ch,
+                                                 char close_ch) {
+    if (open_pos >= json.size() || json[open_pos] != open_ch) {
+      return {};
+    }
+    int depth = 0;
+    bool in_str = false;
+    for (std::size_t i = open_pos; i < json.size(); ++i) {
+      const char c = json[i];
+      if (in_str) {
+        if (c == '\\') {
+          ++i;
+        } else if (c == '"') {
+          in_str = false;
+        }
+        continue;
+      }
+      if (c == '"') {
+        in_str = true;
+      } else if (c == open_ch) {
+        ++depth;
+      } else if (c == close_ch) {
+        --depth;
+        if (depth == 0) {
+          return json.substr(open_pos, i - open_pos + 1);
+        }
+      }
+    }
+    return {};
+  }
+
+  static std::vector<std::string_view> extract_array_objects(
+      std::string_view arr_json, std::size_t max_items) {
+    std::vector<std::string_view> out;
+    if (arr_json.empty() || arr_json.front() != '[') {
+      return out;
+    }
+    std::size_t pos = 1;
+    while (pos < arr_json.size() && out.size() < max_items) {
+      const std::size_t obj_start = arr_json.find('{', pos);
+      if (obj_start == std::string_view::npos) {
+        break;
+      }
+      const std::string_view obj =
+          extract_balanced_slice(arr_json, obj_start, '{', '}');
+      if (obj.empty()) {
+        break;
+      }
+      out.push_back(obj);
+      pos = obj_start + obj.size();
+    }
+    return out;
+  }
+
+  static std::string_view extract_key_container(std::string_view json,
+                                                std::string_view key,
+                                                char open_ch,
+                                                char close_ch) {
+    const std::string needle = "\"" + std::string(key) + "\"";
+    std::size_t pos = json.find(needle);
+    if (pos == std::string_view::npos) {
+      return {};
+    }
+    pos += needle.size();
+    while (pos < json.size() &&
+           (json[pos] == ' ' || json[pos] == '\t' || json[pos] == '\r' ||
+            json[pos] == '\n' || json[pos] == ':')) {
+      ++pos;
+    }
+    if (pos >= json.size() || json[pos] != open_ch) {
+      return {};
+    }
+    return extract_balanced_slice(json, pos, open_ch, close_ch);
+  }
+
+  static std::string extract_artists_from_array(std::string_view arr_json) {
+    std::string joined;
+    for (std::string_view obj : extract_array_objects(arr_json, 8)) {
+      if (auto name = extract_json_string(obj, "name");
+          name.has_value() && !name->empty()) {
+        if (!joined.empty()) joined += " / ";
+        joined += *name;
+      }
+    }
+    return joined;
+  }
+
+  static std::vector<std::uint32_t> decode_utf8_codepoints(
+      std::string_view s) {
+    std::vector<std::uint32_t> cps;
+    cps.reserve(s.size());
+    for (std::size_t i = 0; i < s.size();) {
+      const auto b0 = static_cast<unsigned char>(s[i]);
+      if (b0 < 0x80U) {
+        cps.push_back(b0);
+        ++i;
+      } else if ((b0 & 0xE0U) == 0xC0U && i + 1 < s.size()) {
+        const std::uint32_t cp =
+            ((static_cast<std::uint32_t>(b0 & 0x1FU)) << 6U) |
+            (static_cast<unsigned char>(s[i + 1]) & 0x3FU);
+        cps.push_back(cp);
+        i += 2;
+      } else if ((b0 & 0xF0U) == 0xE0U && i + 2 < s.size()) {
+        const std::uint32_t cp =
+            ((static_cast<std::uint32_t>(b0 & 0x0FU)) << 12U) |
+            ((static_cast<std::uint32_t>(static_cast<unsigned char>(s[i + 1]) &
+                                         0x3FU))
+             << 6U) |
+            (static_cast<unsigned char>(s[i + 2]) & 0x3FU);
+        cps.push_back(cp);
+        i += 3;
+      } else if ((b0 & 0xF8U) == 0xF0U && i + 3 < s.size()) {
+        const std::uint32_t cp =
+            ((static_cast<std::uint32_t>(b0 & 0x07U)) << 18U) |
+            ((static_cast<std::uint32_t>(static_cast<unsigned char>(s[i + 1]) &
+                                         0x3FU))
+             << 12U) |
+            ((static_cast<std::uint32_t>(static_cast<unsigned char>(s[i + 2]) &
+                                         0x3FU))
+             << 6U) |
+            (static_cast<unsigned char>(s[i + 3]) & 0x3FU);
+        cps.push_back(cp);
+        i += 4;
+      } else {
+        ++i;
+      }
+    }
+    return cps;
+  }
+
+  static std::vector<std::uint32_t> normalize_for_match_cps(
+      const std::string& raw) {
+    const std::string simp = to_lower_ascii(normalize_lyrics_script_utf8(raw));
+    const auto raw_cps = decode_utf8_codepoints(simp);
+    std::vector<std::uint32_t> out;
+    out.reserve(raw_cps.size());
+    for (std::uint32_t cp : raw_cps) {
+      if ((cp >= 'a' && cp <= 'z') || (cp >= '0' && cp <= '9') ||
+          (cp >= 0x4E00U && cp <= 0x9FFFU) ||
+          (cp >= 0x3400U && cp <= 0x4DBFU) ||
+          (cp >= 0x3040U && cp <= 0x30FFU) ||
+          (cp >= 0xAC00U && cp <= 0xD7AFU) ||
+          (cp >= 0x00C0U && cp <= 0x024FU)) {
+        out.push_back(cp);
+      }
+    }
+    return out;
+  }
+
+  static double string_similarity_utf8(const std::string& a_raw,
+                                       const std::string& b_raw) {
+    const auto a = normalize_for_match_cps(a_raw);
+    const auto b = normalize_for_match_cps(b_raw);
+    if (a.empty() || b.empty()) return 0.0;
+    if (a == b) return 1.0;
+
+    auto contains_seq = [](const std::vector<std::uint32_t>& hay,
+                           const std::vector<std::uint32_t>& needle) {
+      if (needle.empty() || needle.size() > hay.size()) return false;
+      return std::search(hay.begin(), hay.end(), needle.begin(), needle.end()) !=
+             hay.end();
+    };
+    if (contains_seq(a, b) || contains_seq(b, a)) {
+      const double min_len = static_cast<double>(std::min(a.size(), b.size()));
+      const double max_len = static_cast<double>(std::max(a.size(), b.size()));
+      const double ratio = min_len / std::max(1.0, max_len);
+      if (ratio < 0.35) {
+        return std::min(0.35, ratio * 0.9);
+      }
+      return 0.55 + 0.40 * ratio;
+    }
+
+    if (a.size() < 2 || b.size() < 2) return 0.0;
+    std::unordered_map<std::uint64_t, int> a_bigrams;
+    for (std::size_t i = 0; i + 1 < a.size(); ++i) {
+      const std::uint64_t key =
+          (static_cast<std::uint64_t>(a[i]) << 32U) | a[i + 1];
+      a_bigrams[key]++;
+    }
+    int inter = 0;
+    for (std::size_t i = 0; i + 1 < b.size(); ++i) {
+      const std::uint64_t key =
+          (static_cast<std::uint64_t>(b[i]) << 32U) | b[i + 1];
+      auto it = a_bigrams.find(key);
+      if (it != a_bigrams.end() && it->second > 0) {
+        ++inter;
+        --(it->second);
+      }
+    }
+    return (2.0 * static_cast<double>(inter)) /
+           static_cast<double>((a.size() - 1) + (b.size() - 1));
+  }
+
+  static std::vector<std::string> split_artists_utf8(const std::string& artist) {
+    std::string s = artist;
+    auto replace_all = [&](std::string_view from, std::string_view to) {
+      std::size_t pos = 0;
+      while ((pos = s.find(from, pos)) != std::string::npos) {
+        s.replace(pos, from.size(), to);
+        pos += to.size();
+      }
+    };
+    replace_all(" feat. ", " / ");
+    replace_all(" ft. ", " / ");
+    replace_all(" FEAT. ", " / ");
+    replace_all(" FT. ", " / ");
+    replace_all("\xe3\x80\x81", "/"); // 、
+    replace_all("\xc3\x97", "/");     // ×
+    replace_all(",", "/");
+    replace_all("&", "/");
+
+    std::vector<std::string> parts;
+    std::size_t start = 0;
+    while (start <= s.size()) {
+      const std::size_t slash = s.find('/', start);
+      const std::string piece = trim_utf8(
+          slash == std::string::npos
+              ? std::string_view(s).substr(start)
+              : std::string_view(s).substr(start, slash - start));
+      if (!piece.empty()) parts.push_back(piece);
+      if (slash == std::string::npos) break;
+      start = slash + 1;
+    }
+    return parts;
+  }
+
+  static std::uint32_t extract_version_mask(const std::string& raw_title) {
+    const std::string norm =
+        to_lower_ascii(normalize_lyrics_script_utf8(raw_title));
+    auto has_any = [&](std::initializer_list<const char*> needles) {
+      for (const char* n : needles) {
+        if (norm.find(n) != std::string::npos) return true;
+      }
+      return false;
+    };
+    std::uint32_t mask = 0;
+    if (has_any({"(live", "\xef\xbc\x88live", "[live", "- live", " live", "\xe7\x8e\xb0\xe5\x9c\xba"})) mask |= (1U << 0U);
+    if (has_any({"remix", "\xe6\xb7\xb7\xe9\x9f\xb3"})) mask |= (1U << 1U);
+    if (has_any({"dj\xe7\x89\x88", "(dj", "\xef\xbc\x88dj", " dj", "dj "})) mask |= (1U << 2U);
+    if (has_any({"cover", "\xe7\xbf\xbb\xe5\x94\xb1"})) mask |= (1U << 3U);
+    if (has_any({"acoustic", "\xe6\x9c\xa8\xe5\x90\x89\xe4\xbb\x96", "\xe4\xb8\x8d\xe6\x8f\x92\xe7\x94\xb5", "unplugged"})) mask |= (1U << 4U);
+    if (has_any({"instrumental", "\xe4\xbc\xb4\xe5\xa5\x8f", "\xe7\xba\xaf\xe9\x9f\xb3\xe4\xb9\x90", "off vocal", "karaoke"})) mask |= (1U << 5U);
+    if (has_any({"sped up", "speed up", "nightcore", "\xe5\x8a\xa0\xe9\x80\x9f\xe7\x89\x88"})) mask |= (1U << 6U);
+    if (has_any({"slowed", "\xe9\x99\x8d\xe9\x80\x9f\xe7\x89\x88"})) mask |= (1U << 7U);
+    if (has_any({"(demo", "\xef\xbc\x88demo", " demo", "- demo"})) mask |= (1U << 8U);
+    if (has_any({"\xe7\xb2\xa4\xe8\xaf\xad", "(\xe7\xb2\xa4)", "\xef\xbc\x88\xe7\xb2\xa4\xef\xbc\x89", "cantonese"})) mask |= (1U << 9U);
+    if (has_any({"\xe5\x9b\xbd\xe8\xaf\xad", "(\xe5\x9b\xbd)", "\xef\xbc\x88\xe5\x9b\xbd\xef\xbc\x89", "mandarin"})) mask |= (1U << 10U);
+    return mask;
+  }
+
+  static int source_affinity_bonus(LyricSource src,
+                                   const std::string& source_app,
+                                   bool prefer_chinese) {
+    if (source_app == "\xe7\xbd\x91\xe6\x98\x93\xe4\xba\x91\xe9\x9f\xb3\xe4\xb9\x90") {
+      return src == LyricSource::NetEase ? 15 : 0;
+    }
+    if (source_app == "QQ\xe9\x9f\xb3\xe4\xb9\x90") {
+      return src == LyricSource::QQMusic ? 15 : 0;
+    }
+    if (source_app == "\xe9\x85\xb7\xe7\x8b\x97\xe9\x9f\xb3\xe4\xb9\x90") {
+      return src == LyricSource::KuGou ? 15 : 0;
+    }
+    if (source_app == "Apple Music" || source_app == "Spotify" ||
+        source_app == "Chrome" || source_app == "Edge" ||
+        source_app == "Firefox") {
+      if (!prefer_chinese) return src == LyricSource::Lrclib ? 12 : 0;
+      return src == LyricSource::Lrclib ? 4 : 5;
+    }
+    if (prefer_chinese) {
+      return src == LyricSource::Lrclib ? 0 : 5;
+    }
+    return src == LyricSource::Lrclib ? 6 : 0;
+  }
+
   LyricsResult fetch_lyrics_multi_source(std::uint32_t track_id,
                                          const std::string& title,
                                          const std::string& artist,
+                                         const std::string& album,
+                                         const std::string& source_app,
                                          std::uint32_t duration_ms) {
     LyricsResult res;
     res.track_id = track_id;
@@ -2414,7 +2711,7 @@ struct TouchBarCoordinator::Impl {
     };
 
     const auto cache_file =
-        lyrics_cache_dir() / (L"v3_" + std::to_wstring(track_id) + L".lrc");
+        lyrics_cache_dir() / (L"v4_" + std::to_wstring(track_id) + L".lrc");
     // 1. Local disk cache
     {
       std::ifstream in(cache_file, std::ios::binary);
@@ -2442,105 +2739,198 @@ struct TouchBarCoordinator::Impl {
       }
     }
 
-    const std::string clean_title = sanitize_track_title(title);
+    const std::string raw_title = trim_utf8(title);
+    const std::string clean_title = sanitize_track_title(raw_title);
     const std::string main_artist = primary_artist(artist);
-    const bool prefer_chinese_sources =
-        contains_cjk(clean_title) || contains_cjk(main_artist);
-    std::string found_lrc;
-    std::string found_tlrc;
+    const std::string clean_album = trim_utf8(album);
+    const bool prefer_chinese =
+        contains_cjk(raw_title) || contains_cjk(main_artist);
+    const auto target_artists = split_artists_utf8(artist);
+    const std::uint32_t target_tags = extract_version_mask(raw_title);
 
     auto score_candidate = [&](const std::string& cand_title,
                                const std::string& cand_artist,
-                               std::uint64_t cand_dur_ms) -> int {
-      int score = 0;
-      const std::string ct = to_lower_ascii(cand_title);
-      const std::string tt = to_lower_ascii(clean_title);
-      if (ct == tt) score += 50;
-      else if (ct.find(tt) != std::string::npos || tt.find(ct) != std::string::npos) score += 25;
-      const std::string ca = to_lower_ascii(cand_artist);
-      const std::string ta = to_lower_ascii(main_artist);
-      if (!ta.empty()) {
-        if (ca == ta) score += 45;
-        else if (ca.find(ta) != std::string::npos || ta.find(ca) != std::string::npos) score += 25;
+                               const std::string& cand_album,
+                               std::uint64_t cand_dur_ms,
+                               LyricSource src) -> std::optional<int> {
+      const std::string cand_clean = sanitize_track_title(cand_title);
+      const double title_sim = std::max(
+          string_similarity_utf8(cand_title, raw_title),
+          string_similarity_utf8(cand_clean, clean_title));
+      if (title_sim < 0.55) {
+        return std::nullopt;
       }
+
+      double artist_sim = 0.0;
+      const auto cand_artists = split_artists_utf8(cand_artist);
+      if (!target_artists.empty() && !cand_artists.empty()) {
+        artist_sim = string_similarity_utf8(cand_artist, artist);
+        for (const auto& ta : target_artists) {
+          for (const auto& ca : cand_artists) {
+            artist_sim = std::max(artist_sim, string_similarity_utf8(ca, ta));
+          }
+        }
+        if (artist_sim < 0.45) {
+          return std::nullopt;
+        }
+      }
+
+      int dur_bonus = 0;
       if (duration_ms > 0 && cand_dur_ms > 0) {
-        const std::int64_t diff_s =
-            std::llabs(static_cast<std::int64_t>(cand_dur_ms) - static_cast<std::int64_t>(duration_ms)) / 1000LL;
-        if (diff_s <= 2) score += 40;
-        else if (diff_s <= 5) score += 20;
-        else if (diff_s <= 12) score += 5;
-        else score -= static_cast<int>(std::min<std::int64_t>(60, diff_s));
+        const double diff_s =
+            std::abs(static_cast<double>(cand_dur_ms) -
+                     static_cast<double>(duration_ms)) /
+            1000.0;
+        if (diff_s > 10.0) {
+          return std::nullopt;
+        } else if (diff_s <= 1.5) {
+          dur_bonus = 45;
+        } else if (diff_s <= 3.0) {
+          dur_bonus = 30;
+        } else if (diff_s <= 5.0) {
+          dur_bonus = 10;
+        } else if (diff_s <= 8.0) {
+          dur_bonus = -10;
+        } else {
+          dur_bonus = -25;
+        }
+      }
+
+      int score = static_cast<int>(std::lround(title_sim * 55.0));
+      if (title_sim >= 0.98) score += 5;
+      if (!target_artists.empty()) {
+        score += static_cast<int>(std::lround(artist_sim * 45.0));
+        if (artist_sim >= 0.98) score += 5;
+      }
+      score += dur_bonus;
+
+      if (!clean_album.empty() && !cand_album.empty()) {
+        const double album_sim = string_similarity_utf8(cand_album, clean_album);
+        if (album_sim >= 0.95) score += 20;
+        else if (album_sim >= 0.65) score += 10;
+      }
+
+      constexpr std::uint32_t kVariantBits = 0x1FFU; // bits 0..8
+      const std::uint32_t cand_tags = extract_version_mask(cand_title);
+      if (((cand_tags & kVariantBits) & ~target_tags) != 0U) score -= 35;
+      if (((target_tags & kVariantBits) & ~cand_tags) != 0U) score -= 20;
+      constexpr std::uint32_t kCantoneseBit = (1U << 9U);
+      constexpr std::uint32_t kMandarinBit = (1U << 10U);
+      if (((target_tags & kCantoneseBit) && (cand_tags & kMandarinBit)) ||
+          ((target_tags & kMandarinBit) && (cand_tags & kCantoneseBit))) {
+        score -= 35;
+      }
+
+      score += source_affinity_bonus(src, source_app, prefer_chinese);
+
+      const int min_score = (duration_ms > 0) ? 78 : 68;
+      if (score < min_score) {
+        return std::nullopt;
       }
       return score;
     };
 
-    auto try_lrclib = [&]() {
-      std::string q = "/api/get?track_name=" + url_encode(clean_title);
-      if (!main_artist.empty()) {
-        q += "&artist_name=" + url_encode(main_artist);
-      }
+    auto query_lrclib = [&](const std::string& q_title,
+                            const std::string& q_artist)
+        -> std::optional<ScoredLyricCandidate> {
+      const std::wstring headers =
+          L"User-Agent: DeskMate/1.14 (https://github.com/SupremacySakura/desk-mate)\r\n";
+      std::string q = "/api/get?track_name=" + url_encode(q_title);
+      if (!q_artist.empty()) q += "&artist_name=" + url_encode(q_artist);
+      if (!clean_album.empty()) q += "&album_name=" + url_encode(clean_album);
       if (duration_ms >= 1000U) {
         q += "&duration=" + std::to_string(duration_ms / 1000U);
       }
-      const std::string body = http_get_utf8(L"lrclib.net", utf8_to_wide(q));
+      const std::string body =
+          http_get_utf8(L"lrclib.net", utf8_to_wide(q), headers);
       if (!body.empty()) {
         if (auto synced = extract_json_string(body, "syncedLyrics");
             synced.has_value() && parse_lrc(*synced).size() >= 2) {
-          found_lrc = *synced;
+          const std::string ct =
+              extract_json_string(body, "trackName").value_or(q_title);
+          const std::string ca =
+              extract_json_string(body, "artistName").value_or(q_artist);
+          const std::string cal =
+              extract_json_string(body, "albumName").value_or(clean_album);
+          const std::uint64_t dur_s =
+              extract_json_uint(body, "duration").value_or(duration_ms / 1000U);
+          if (auto sc = score_candidate(ct, ca, cal, dur_s * 1000ULL,
+                                        LyricSource::Lrclib)) {
+            return ScoredLyricCandidate{LyricSource::Lrclib, *sc + 10, *synced,
+                                        {}, static_cast<std::uint32_t>(dur_s * 1000ULL), {}};
+          }
         }
       }
-      if (found_lrc.empty()) {
-        std::string sq = "/api/search?track_name=" + url_encode(clean_title);
-        if (!main_artist.empty()) {
-          sq += "&artist_name=" + url_encode(main_artist);
-        }
-        const std::string sbody = http_get_utf8(L"lrclib.net", utf8_to_wide(sq));
-        std::size_t cursor = 0;
-        int best_score = -10000;
-        for (int i = 0; i < 8; ++i) {
-          const std::size_t key_pos = sbody.find("\"syncedLyrics\"", cursor);
-          if (key_pos == std::string::npos) break;
-          const std::size_t obj_start = sbody.rfind('{', key_pos);
-          if (obj_start != std::string::npos) {
-            if (auto synced = extract_json_string(sbody, "syncedLyrics", obj_start);
-                synced.has_value() && parse_lrc(*synced).size() >= 2) {
-              const std::string ct = extract_json_string(sbody, "trackName", obj_start).value_or("");
-              const std::string ca = extract_json_string(sbody, "artistName", obj_start).value_or("");
-              const std::uint64_t dur_s = extract_json_uint(sbody, "duration", obj_start).value_or(0);
-              const int sc = score_candidate(ct, ca, dur_s * 1000ULL);
-              if (sc > best_score) {
-                best_score = sc;
-                found_lrc = *synced;
-              }
+
+      std::vector<std::string> search_paths;
+      {
+        std::string sq = "/api/search?track_name=" + url_encode(q_title);
+        if (!q_artist.empty()) sq += "&artist_name=" + url_encode(q_artist);
+        if (!clean_album.empty()) sq += "&album_name=" + url_encode(clean_album);
+        search_paths.push_back(std::move(sq));
+      }
+      if (!clean_album.empty()) {
+        std::string sq = "/api/search?track_name=" + url_encode(q_title);
+        if (!q_artist.empty()) sq += "&artist_name=" + url_encode(q_artist);
+        search_paths.push_back(std::move(sq));
+      }
+      if (!q_artist.empty()) {
+        search_paths.push_back("/api/search?q=" +
+                               url_encode(q_title + " " + q_artist));
+      }
+
+      std::optional<ScoredLyricCandidate> best;
+      for (const auto& spath : search_paths) {
+        const std::string sbody =
+            http_get_utf8(L"lrclib.net", utf8_to_wide(spath), headers);
+        for (std::string_view obj : extract_array_objects(sbody, 10)) {
+          auto synced = extract_json_string(obj, "syncedLyrics");
+          if (!synced.has_value() || synced->empty()) continue;
+          const std::string ct =
+              extract_json_string(obj, "trackName").value_or("");
+          const std::string ca =
+              extract_json_string(obj, "artistName").value_or("");
+          const std::string cal =
+              extract_json_string(obj, "albumName").value_or("");
+          const std::uint64_t dur_s =
+              extract_json_uint(obj, "duration").value_or(0);
+          auto sc = score_candidate(ct, ca, cal, dur_s * 1000ULL,
+                                    LyricSource::Lrclib);
+          if (!sc.has_value()) continue;
+          if (!best.has_value() || *sc > best->score) {
+            if (parse_lrc(*synced).size() >= 2) {
+              best = ScoredLyricCandidate{
+                  LyricSource::Lrclib, *sc, *synced, {},
+                  static_cast<std::uint32_t>(dur_s * 1000ULL), {}};
             }
           }
-          cursor = key_pos + 14;
         }
+        if (best.has_value()) break;
       }
+      return best;
     };
 
-    // 2a. Non-CJK tracks query LRCLIB first; CJK tracks prioritize native Simplified Chinese sources first.
-    if (!prefer_chinese_sources) {
-      try_lrclib();
-    }
-
-    // 3. NetEase Cloud Music (duration-scored + bilingual translation)
-    if (found_lrc.empty()) {
+    auto query_netease = [&](const std::string& q_title,
+                             const std::string& q_artist)
+        -> std::optional<ScoredLyricCandidate> {
       const std::string query_str =
-          main_artist.empty() ? clean_title : (clean_title + " " + main_artist);
+          q_artist.empty() ? q_title : (q_title + " " + q_artist);
       const std::wstring headers =
           L"Referer: https://music.163.com/\r\nUser-Agent: Mozilla/5.0\r\n";
       std::string search_body = http_get_utf8(
           L"music.163.com",
-          utf8_to_wide("/api/cloudsearch/pc?s=" + url_encode(query_str) + "&type=1&limit=8"),
+          utf8_to_wide("/api/cloudsearch/pc?s=" + url_encode(query_str) +
+                       "&type=1&limit=10"),
           headers);
       if (search_body.find("\"songs\"") == std::string::npos) {
         search_body = http_get_utf8(
             L"music.163.com",
-            utf8_to_wide("/api/search/get?s=" + url_encode(query_str) + "&type=1&limit=8"),
+            utf8_to_wide("/api/search/get?s=" + url_encode(query_str) +
+                         "&type=1&limit=10"),
             headers);
       }
-
+      const std::string_view songs_arr =
+          extract_key_container(search_body, "songs", '[', ']');
       struct NetEaseCand {
         std::uint64_t id;
         int score;
@@ -2548,31 +2938,33 @@ struct TouchBarCoordinator::Impl {
         std::string cover_url;
       };
       std::vector<NetEaseCand> cands;
-      std::size_t pos = search_body.find("\"songs\"");
-      while (pos != std::string::npos && cands.size() < 8) {
-        const std::size_t id_key = search_body.find("\"id\"", pos);
-        if (id_key == std::string::npos) break;
-        const auto song_id = extract_json_uint(search_body, "id", id_key);
-        const std::string ct = extract_json_string(search_body, "name", id_key).value_or("");
-        auto dt_ms = extract_json_uint(search_body, "dt", id_key);
-        if (!dt_ms.has_value()) dt_ms = extract_json_uint(search_body, "duration", id_key);
-        std::string pic_url;
-        const std::size_t next_slice_end = std::min(search_body.size(), id_key + 2048);
-        const std::string_view slice(search_body.data() + id_key, next_slice_end - id_key);
-        if (auto pu = extract_json_string(slice, "picUrl"); pu.has_value() && !pu->empty()) {
-          pic_url = *pu;
-        }
-        if (song_id.has_value() && *song_id > 0) {
-          cands.push_back(NetEaseCand{*song_id, score_candidate(ct, "", dt_ms.value_or(0)),
-                                      static_cast<std::uint32_t>(dt_ms.value_or(0)),
-                                      std::move(pic_url)});
-        }
-        pos = id_key + 4;
+      for (std::string_view song : extract_array_objects(songs_arr, 10)) {
+        const auto song_id = extract_json_uint(song, "id");
+        if (!song_id.has_value() || *song_id == 0) continue;
+        const std::string ct = extract_json_string(song, "name").value_or("");
+        auto dt_ms = extract_json_uint(song, "dt");
+        if (!dt_ms.has_value()) dt_ms = extract_json_uint(song, "duration");
+        std::string_view ar_arr = extract_key_container(song, "ar", '[', ']');
+        if (ar_arr.empty()) ar_arr = extract_key_container(song, "artists", '[', ']');
+        const std::string ca = extract_artists_from_array(ar_arr);
+        std::string_view al_obj = extract_key_container(song, "al", '{', '}');
+        if (al_obj.empty()) al_obj = extract_key_container(song, "album", '{', '}');
+        const std::string cal =
+            al_obj.empty() ? std::string{} : extract_json_string(al_obj, "name").value_or("");
+        const std::string pic_url =
+            al_obj.empty() ? std::string{} : extract_json_string(al_obj, "picUrl").value_or("");
+        auto sc = score_candidate(ct, ca, cal, dt_ms.value_or(0),
+                                  LyricSource::NetEase);
+        if (!sc.has_value()) continue;
+        cands.push_back(NetEaseCand{*song_id, *sc,
+                                    static_cast<std::uint32_t>(dt_ms.value_or(0)),
+                                    pic_url});
       }
-      std::sort(cands.begin(), cands.end(), [](const NetEaseCand& a, const NetEaseCand& b) {
-        return a.score > b.score;
-      });
-      for (std::size_t i = 0; i < std::min<std::size_t>(4, cands.size()); ++i) {
+      std::sort(cands.begin(), cands.end(),
+                [](const NetEaseCand& a, const NetEaseCand& b) {
+                  return a.score > b.score;
+                });
+      for (std::size_t i = 0; i < std::min<std::size_t>(3, cands.size()); ++i) {
         const std::string lyric_path =
             "/api/song/lyric?id=" + std::to_string(cands[i].id) + "&lv=1&tv=1";
         const std::string lyric_body =
@@ -2581,51 +2973,69 @@ struct TouchBarCoordinator::Impl {
         if (lrc_pos != std::string::npos) {
           if (auto lrc = extract_json_string(lyric_body, "lyric", lrc_pos);
               lrc.has_value() && parse_lrc(*lrc).size() >= 2) {
-            found_lrc = *lrc;
-            res.matched_duration_ms = cands[i].dur_ms;
-            if (res.cover_url.empty() && !cands[i].cover_url.empty()) {
-              res.cover_url = cands[i].cover_url;
-            }
+            std::string tlrc;
             const std::size_t tlrc_pos = lyric_body.find("\"tlyric\"");
             if (tlrc_pos != std::string::npos) {
-              if (auto tlrc = extract_json_string(lyric_body, "lyric", tlrc_pos);
-                  tlrc.has_value() && !tlrc->empty()) {
-                found_tlrc = *tlrc;
-              }
+              tlrc = extract_json_string(lyric_body, "lyric", tlrc_pos).value_or("");
             }
-            break;
+            return ScoredLyricCandidate{LyricSource::NetEase, cands[i].score,
+                                        *lrc, std::move(tlrc), cands[i].dur_ms,
+                                        cands[i].cover_url};
           }
         }
       }
-    }
+      return std::nullopt;
+    };
 
-    // 4. QQ Music fallback (duration-scored + translation)
-    if (found_lrc.empty()) {
+    auto query_qq = [&](const std::string& q_title,
+                        const std::string& q_artist)
+        -> std::optional<ScoredLyricCandidate> {
       const std::string query_str =
-          main_artist.empty() ? clean_title : (clean_title + " " + main_artist);
+          q_artist.empty() ? q_title : (q_title + " " + q_artist);
       const std::wstring headers =
           L"Referer: https://y.qq.com/\r\nUser-Agent: Mozilla/5.0\r\n";
       const std::string sbody = http_get_utf8(
           L"c.y.qq.com",
-          utf8_to_wide("/soso/fcgi-bin/client_search_cp?w=" + url_encode(query_str) + "&format=json&n=6"),
+          utf8_to_wide("/soso/fcgi-bin/client_search_cp?w=" +
+                       url_encode(query_str) + "&format=json&n=8"),
           headers);
-      struct QQCand { std::string mid; int score; };
+      const std::string_view list_arr =
+          extract_key_container(sbody, "list", '[', ']');
+      struct QQCand {
+        std::string mid;
+        int score;
+        std::uint32_t dur_ms;
+        std::string cover_url;
+      };
       std::vector<QQCand> cands;
-      std::size_t cursor = sbody.find("\"list\"");
-      while (cursor != std::string::npos && cands.size() < 6) {
-        const std::size_t mid_key = sbody.find("\"songmid\"", cursor);
-        if (mid_key == std::string::npos) break;
-        const auto mid = extract_json_string(sbody, "songmid", mid_key);
-        const std::string ct = extract_json_string(sbody, "songname", cursor).value_or("");
-        const std::uint64_t interval_s = extract_json_uint(sbody, "interval", cursor).value_or(0);
-        if (mid.has_value() && !mid->empty()) {
-          cands.push_back(QQCand{*mid, score_candidate(ct, "", interval_s * 1000ULL)});
-        }
-        cursor = mid_key + 9;
+      for (std::string_view item : extract_array_objects(list_arr, 8)) {
+        const auto mid = extract_json_string(item, "songmid");
+        if (!mid.has_value() || mid->empty()) continue;
+        const std::string ct = extract_json_string(item, "songname").value_or("");
+        const std::string_view singer_arr =
+            extract_key_container(item, "singer", '[', ']');
+        const std::string ca = extract_artists_from_array(singer_arr);
+        const std::string cal = extract_json_string(item, "albumname").value_or("");
+        const std::uint64_t interval_s =
+            extract_json_uint(item, "interval").value_or(0);
+        const std::string albummid =
+            extract_json_string(item, "albummid").value_or("");
+        const std::string cover =
+            albummid.empty()
+                ? std::string{}
+                : ("https://y.gtimg.cn/music/photo_new/T002R150x150M000" +
+                   albummid + ".jpg");
+        auto sc = score_candidate(ct, ca, cal, interval_s * 1000ULL,
+                                  LyricSource::QQMusic);
+        if (!sc.has_value()) continue;
+        cands.push_back(QQCand{*mid, *sc,
+                               static_cast<std::uint32_t>(interval_s * 1000ULL),
+                               cover});
       }
-      std::sort(cands.begin(), cands.end(), [](const QQCand& a, const QQCand& b) {
-        return a.score > b.score;
-      });
+      std::sort(cands.begin(), cands.end(),
+                [](const QQCand& a, const QQCand& b) {
+                  return a.score > b.score;
+                });
       for (std::size_t i = 0; i < std::min<std::size_t>(3, cands.size()); ++i) {
         const std::string lbody = http_get_utf8(
             L"c.y.qq.com",
@@ -2636,65 +3046,130 @@ struct TouchBarCoordinator::Impl {
             lrc.has_value() && !lrc->empty()) {
           std::string unescaped = unescape_html_entities(*lrc);
           if (parse_lrc(unescaped).size() >= 2) {
-            found_lrc = std::move(unescaped);
-            if (auto tlrc = extract_json_string(lbody, "trans");
-                tlrc.has_value() && !tlrc->empty()) {
-              found_tlrc = unescape_html_entities(*tlrc);
+            std::string tlrc;
+            if (auto t = extract_json_string(lbody, "trans");
+                t.has_value() && !t->empty()) {
+              tlrc = unescape_html_entities(*t);
             }
-            break;
+            return ScoredLyricCandidate{LyricSource::QQMusic, cands[i].score,
+                                        std::move(unescaped), std::move(tlrc),
+                                        cands[i].dur_ms, cands[i].cover_url};
           }
         }
       }
-    }
+      return std::nullopt;
+    };
 
-    // 5. KuGou fallback
-    if (found_lrc.empty()) {
+    auto query_kugou = [&](const std::string& q_title,
+                           const std::string& q_artist)
+        -> std::optional<ScoredLyricCandidate> {
       const std::string query_str =
-          main_artist.empty() ? clean_title : (clean_title + " " + main_artist);
-      std::string spath = "/search?ver=1&man=yes&client=pc&keyword=" + url_encode(query_str);
+          q_artist.empty() ? q_title : (q_title + " " + q_artist);
+      std::string spath =
+          "/search?ver=1&man=yes&client=pc&keyword=" + url_encode(query_str);
       if (duration_ms > 0) {
         spath += "&duration=" + std::to_string(duration_ms);
       }
-      const std::string sbody = http_get_utf8(L"lyrics.kugou.com", utf8_to_wide(spath));
-      const std::size_t cand_pos = sbody.find("\"candidates\"");
-      if (cand_pos != std::string::npos) {
-        const auto kid = extract_json_string(sbody, "id", cand_pos);
-        const auto akey = extract_json_string(sbody, "accesskey", cand_pos);
-        if (kid.has_value() && akey.has_value() && !kid->empty() && !akey->empty()) {
-          const std::string dpath = "/download?ver=1&client=pc&id=" + url_encode(*kid) +
-                                    "&accesskey=" + url_encode(*akey) + "&fmt=lrc&charset=utf8";
-          const std::string dbody = http_get_utf8(L"lyrics.kugou.com", utf8_to_wide(dpath));
-          if (auto b64 = extract_json_string(dbody, "content");
-              b64.has_value() && !b64->empty()) {
-            std::string decoded = base64_decode_utf8(*b64);
-            if (parse_lrc(decoded).size() >= 2) {
-              found_lrc = std::move(decoded);
-            }
+      const std::string sbody =
+          http_get_utf8(L"lyrics.kugou.com", utf8_to_wide(spath));
+      const std::string_view cands_arr =
+          extract_key_container(sbody, "candidates", '[', ']');
+      struct KgCand {
+        std::string id;
+        std::string key;
+        int score;
+        std::uint32_t dur_ms;
+      };
+      std::vector<KgCand> cands;
+      for (std::string_view item : extract_array_objects(cands_arr, 8)) {
+        const auto kid = extract_json_string(item, "id");
+        const auto akey = extract_json_string(item, "accesskey");
+        if (!kid.has_value() || !akey.has_value() || kid->empty() ||
+            akey->empty()) {
+          continue;
+        }
+        const std::string ct = extract_json_string(item, "song").value_or("");
+        const std::string ca = extract_json_string(item, "singer").value_or("");
+        const std::uint64_t cdur = extract_json_uint(item, "duration").value_or(0);
+        auto sc = score_candidate(ct, ca, "", cdur, LyricSource::KuGou);
+        if (!sc.has_value()) continue;
+        cands.push_back(KgCand{*kid, *akey, *sc, static_cast<std::uint32_t>(cdur)});
+      }
+      std::sort(cands.begin(), cands.end(),
+                [](const KgCand& a, const KgCand& b) {
+                  return a.score > b.score;
+                });
+      for (std::size_t i = 0; i < std::min<std::size_t>(2, cands.size()); ++i) {
+        const std::string dpath =
+            "/download?ver=1&client=pc&id=" + url_encode(cands[i].id) +
+            "&accesskey=" + url_encode(cands[i].key) +
+            "&fmt=lrc&charset=utf8";
+        const std::string dbody =
+            http_get_utf8(L"lyrics.kugou.com", utf8_to_wide(dpath));
+        if (auto b64 = extract_json_string(dbody, "content");
+            b64.has_value() && !b64->empty()) {
+          std::string decoded = base64_decode_utf8(*b64);
+          if (parse_lrc(decoded).size() >= 2) {
+            return ScoredLyricCandidate{LyricSource::KuGou, cands[i].score,
+                                        std::move(decoded), {}, cands[i].dur_ms,
+                                        {}};
           }
         }
       }
+      return std::nullopt;
+    };
+
+    auto run_parallel_stage = [&](const std::string& q_title,
+                                  const std::string& q_artist)
+        -> std::optional<ScoredLyricCandidate> {
+      std::array<std::optional<ScoredLyricCandidate>, 4> slot;
+      std::thread t0([&] { slot[0] = query_lrclib(q_title, q_artist); });
+      std::thread t1([&] { slot[1] = query_netease(q_title, q_artist); });
+      std::thread t2([&] { slot[2] = query_qq(q_title, q_artist); });
+      std::thread t3([&] { slot[3] = query_kugou(q_title, q_artist); });
+      t0.join();
+      t1.join();
+      t2.join();
+      t3.join();
+
+      std::optional<ScoredLyricCandidate> best;
+      for (auto& cand : slot) {
+        if (cand.has_value() &&
+            (!best.has_value() || cand->score > best->score)) {
+          best = std::move(cand);
+        }
+      }
+      return best;
+    };
+
+    // Stage 1: preserve raw title version qualifiers + album for exact match.
+    auto winner = run_parallel_stage(raw_title, main_artist);
+
+    // Stage 2: fallback to sanitized title only if Stage 1 had no passing match.
+    if (!winner.has_value() &&
+        to_lower_ascii(clean_title) != to_lower_ascii(raw_title)) {
+      winner = run_parallel_stage(clean_title, main_artist);
     }
 
-    // 6. LRCLIB fallback for CJK tracks (normalized to Simplified Chinese below)
-    if (prefer_chinese_sources && found_lrc.empty()) {
-      try_lrclib();
-    }
-
-    if (!found_lrc.empty()) {
-      res.lines = parse_lrc(found_lrc);
-      if (!found_tlrc.empty()) {
-        merge_translated_lrc(res.lines, found_tlrc);
+    if (winner.has_value() && !winner->main_lrc.empty()) {
+      res.lines = parse_lrc(winner->main_lrc);
+      if (!winner->trans_lrc.empty()) {
+        merge_translated_lrc(res.lines, winner->trans_lrc);
       }
       normalize_lines(res.lines);
+      res.matched_duration_ms = winner->dur_ms;
       if (res.matched_duration_ms == 0U && !res.lines.empty()) {
         res.matched_duration_ms = res.lines.back().time_ms + 6000U;
+      }
+      if (!winner->cover_url.empty()) {
+        res.cover_url = winner->cover_url;
       }
       if (res.lines.size() >= 2) {
         std::ofstream out(cache_file, std::ios::binary | std::ios::trunc);
         if (out.is_open()) {
-          out << found_lrc;
-          if (!found_tlrc.empty()) {
-            out << "\n===TLRC===\n" << found_tlrc;
+          out << winner->main_lrc;
+          if (!winner->trans_lrc.empty()) {
+            out << "\n===TLRC===\n" << winner->trans_lrc;
           }
         }
       }
@@ -2991,6 +3466,8 @@ struct TouchBarCoordinator::Impl {
   std::uint32_t last_fetched_lyrics_id_{0};
   std::string pending_lyrics_title_;
   std::string pending_lyrics_artist_;
+  std::string pending_lyrics_album_;
+  std::string pending_lyrics_source_app_;
   std::uint32_t pending_lyrics_duration_ms_{0};
 
   AudioSpectrumAnalyzer spectrum_;
@@ -3151,7 +3628,7 @@ void TouchBarCoordinator::tick(std::uint64_t link_id, const SendFn& send) {
 
         const std::uint32_t eval_pos_ms =
             (media_snap.playback_state == TouchBarPlaybackState::Playing)
-                ? (cur_pos_ms + 120U)
+                ? (cur_pos_ms + 220U)
                 : cur_pos_ms;
 
         const auto& lines = impl_->lyrics_.lines;
