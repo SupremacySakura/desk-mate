@@ -1014,9 +1014,14 @@ const PERIPHERAL_LAYOUT_OPTIONS: Array<PeripheralLayoutOption> = [
   { id: 'trackpad', label: '触控' }
 ];
 
+const PHONE_PERIPHERAL_LAYOUT_OPTIONS: Array<PeripheralLayoutOption> = [
+  { id: 'keyboard', label: '键盘' },
+  { id: 'trackpad', label: '触控' }
+];
+
 @Component
 export struct KeyboardTrackpadView {
-  @Prop isPhone: boolean = false;
+  @Prop @Watch('onDeviceFormChanged') isPhone: boolean = false;
   @Prop hostName: string = 'Mac 电脑';
   @Prop @Watch('syncDefaultOsLayout') hostOs: HostOsType = 'desktop';
   @Prop @Watch('syncDefaultOsLayout') handshakeHostOs: string = 'unknown';
@@ -1051,6 +1056,14 @@ export struct KeyboardTrackpadView {
 
   aboutToAppear(): void {
     this.syncDefaultOsLayout();
+    this.onDeviceFormChanged();
+  }
+
+  private onDeviceFormChanged(): void {
+    if (this.isPhone && this.layoutMode === 'split') {
+      this.layoutMode = 'keyboard';
+      this.touchBarExpanded = false;
+    }
   }
 
   aboutToDisappear(): void {
@@ -1109,6 +1122,9 @@ export struct KeyboardTrackpadView {
   }
 
   private setLayoutMode(nextMode: PeripheralLayoutMode): void {
+    if (this.isPhone && nextMode === 'split') {
+      return;
+    }
     if (nextMode === this.layoutMode) {
       return;
     }
@@ -1405,7 +1421,7 @@ export struct KeyboardTrackpadView {
       }
 
       Row({ space: 2 }) {
-        ForEach(PERIPHERAL_LAYOUT_OPTIONS, (item: PeripheralLayoutOption) => {
+        ForEach(this.isPhone ? PHONE_PERIPHERAL_LAYOUT_OPTIONS : PERIPHERAL_LAYOUT_OPTIONS, (item: PeripheralLayoutOption) => {
           Button(item.label, { type: ButtonType.Normal })
             .height(this.isPhone ? 25 : 27)
             .padding({ left: this.isPhone ? 7.5 : 10, right: this.isPhone ? 7.5 : 10 })
@@ -1582,10 +1598,12 @@ export struct KeyboardTrackpadView {
         }
       })
 
-      if (this.layoutMode === 'keyboard') {
-        Column()
-          .width('100%')
-          .layoutWeight(this.isPhone ? 22 : (this.touchBarExpanded ? 25 : 33))
+      if (this.layoutMode === 'keyboard' || (this.isPhone && this.layoutMode === 'split')) {
+        if (!this.isPhone) {
+          Column()
+            .width('100%')
+            .layoutWeight(this.touchBarExpanded ? 25 : 33)
+        }
 
         Column() {
           KeyboardPanel({
@@ -1600,7 +1618,7 @@ export struct KeyboardTrackpadView {
           })
         }
         .width('100%')
-        .layoutWeight(this.isPhone ? 78 : 67)
+        .layoutWeight(this.isPhone ? 1 : 67)
       } else if (this.layoutMode === 'split') {
         Column() {
           KeyboardPanel({

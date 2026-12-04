@@ -48,6 +48,7 @@
   - **鸿蒙端合规后台音频保活（`apps/harmonyos-client`）**：在 `module.json5` 声明 `ohos.permission.KEEP_BACKGROUND_RUNNING` 与 `audioPlayback` 后台模式，新增 `BackgroundAudioKeeper.ets` 串行管理 `AVSession` 媒体会话与 `AUDIO_PLAYBACK` 长时任务；原生层 `DeviceEngine` 实时上报 `audioActive` 并在主机停止音频路由超过 3 秒后自动关闭 `OHAudio` 渲染器，确保仅在开启电脑音频路由期间（含副屏与键鼠模式）维持后台与熄屏播放，断开或关闭路由后立即释放后台任务。
   - **Windows 模式隐藏 Touch Bar 中英文切换按钮**：`TouchBarPanel.ets` 在 `osLayout === 'windows'` 时隐藏右侧输入法中英文切换按钮，避免 Windows 上触发异常。
   - **Mac 键盘布局 Caps Lock 改为中英文切换**：`KeyboardLayout.ets` 与 `KeyboardTrackpadView.ets` 将 Mac 布局的 `caps lock` 键帽改为「中/英」，轻按直接触发 macOS 输入法切换（`TB_ACTION_SWITCH_IME`），按住 `fn + 中/英` 仍保留原大写锁定（`0x39`）；Windows 布局 `Caps` 键保持不变。
+  - **鸿蒙手机端键盘模式全屏优化**：`KeyboardTrackpadView.ets` 在手机形态下移除空间过小的「键鼠」分屏模式，顶栏仅保留「键盘 / 触控」二态切换并默认进入键盘模式，同时移除键盘上方留白占位，使键盘面板完整填满顶部工具栏与 Touch Bar 之外的全部剩余屏幕高度（平板端保持三态与原有比例不变）。
   - **修复设备历史记录升级重复条目**：鸿蒙端 `UiModels.ets` 在解析与写入最近主机记录时统一归一化并按主机名与兼容系统合并旧版占位/非规范 ID 与新版 `dm:v1:<os>:<hash16>` ID；macOS `PairedDeviceStore.swift` 与 Windows `host_state.cpp` 同步将临时端口/VID:PID ID（`usb:port:` / `usb:18d1:`）向规范 `usb:<serial>` 归一并在加载与接入时自动合并重复记录。
 - **macOS Touch Bar 媒体采集重构为 `DMMediaRemoteAdapter` 事件流，彻底移除 AX/DOM 爬虫（`apps/macos-host`、`docs/touch-bar-design.md`）**：
   - 新增原生轻量适配器 `DMMediaRemoteAdapter.m`（编译为 `libDMMediaRemoteAdapter.dylib`）与 `dm-mediaremote-adapter.pl`（由系统 `/usr/bin/perl` 按需拉起，无需关闭 SIP），接入 `Makefile` 与 `package-dmg.sh` 的 `minos` 校验及签名流程；
