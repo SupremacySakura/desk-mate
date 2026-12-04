@@ -75,6 +75,9 @@ class TrackpadEngine {
 
   void set_sink(TouchInputSink* sink) noexcept { sink_ = sink; }
   void set_config(TrackpadEngineConfig config);
+  void set_surface_width_mm(double width_mm) noexcept {
+    surface_width_mm_ = std::max(40.0, width_mm);
+  }
   [[nodiscard]] const TrackpadEngineConfig& config() const noexcept {
     return config_;
   }
@@ -141,6 +144,7 @@ class TrackpadEngine {
 
   TouchInputSink* sink_{};
   TrackpadEngineConfig config_{};
+  double surface_width_mm_{120.0};
   double active_width_mm_{120.0};
   double active_height_mm_{72.0};
   double pointer_speed_multiplier_{1.8};

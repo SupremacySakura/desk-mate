@@ -122,6 +122,7 @@ final class AppController: NSObject, NSApplicationDelegate {
     var audioMuteHost = false
     var audioError: String? = nil
     var audioPipeline: AudioCapturePipeline?
+    var audioRetryAfterUptime: TimeInterval = 0
     let audioRoutingLock = NSLock()
     var activeAudioLinkIDs: [UInt64] = []
     var touchInputMode: TouchInputMode = .compatibleGestures

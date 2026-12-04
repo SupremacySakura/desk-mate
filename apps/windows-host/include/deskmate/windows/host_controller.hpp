@@ -6,6 +6,7 @@
 #include "deskmate/windows/host_state.hpp"
 #include "deskmate/windows/input_injector.hpp"
 #include "deskmate/windows/libusb_aoa.hpp"
+#include "deskmate/windows/touchbar_coordinator.hpp"
 #include "deskmate/windows/updater.hpp"
 #include "deskmate/windows/virtual_display.hpp"
 
@@ -198,6 +199,7 @@ class HostController {
   bool audio_active_{false};
   std::string audio_error_;
   std::unique_ptr<AudioCapture> audio_capture_;
+  TouchBarCoordinator touch_bar_;
   TouchInputMode touch_mode_{TouchInputMode::CompatibleGestures};
   std::atomic<TouchInputMode> touch_mode_atomic_{
       TouchInputMode::CompatibleGestures};

@@ -43,8 +43,12 @@ class SessionLink final : public LinkSession {
                     bool keyframe) override;
   void submit_audio(std::vector<std::uint8_t> pcm,
                     std::uint64_t pts_us) override;
+  void submit_touch_bar(deskmate::protocol::ControlOpcode opcode,
+                        std::vector<std::uint8_t> body) override;
   [[nodiscard]] std::vector<deskmate::protocol::InputEvent> take_input()
       override;
+  [[nodiscard]] std::vector<deskmate::protocol::ReceivedTouchBarMessage>
+  take_touch_bar_messages() override;
   [[nodiscard]] std::uint32_t take_keyframe_request() override;
   [[nodiscard]] bool consume_local_keyframe_request() override;
   [[nodiscard]] bool capture_requested() const override {
@@ -101,6 +105,7 @@ class SessionLink final : public LinkSession {
 
   static constexpr std::size_t kMaxPendingVideoFrames = 16;
   static constexpr std::size_t kMaxPendingAudioFrames = 8;
+  static constexpr std::size_t kMaxPendingTouchBarMessages = 32;
 
   std::uint64_t link_id_;
   deskmate::platform::AoaIdentity identity_;
@@ -122,6 +127,8 @@ class SessionLink final : public LinkSession {
   mutable std::mutex audio_mutex_;
   std::deque<PendingAudio> audio_queue_;
   std::atomic<std::size_t> queued_audio_frames_{0};
+  mutable std::mutex touch_bar_mutex_;
+  std::deque<PendingTouchBar> touch_bar_queue_;
   std::atomic<bool> scheduler_congested_{false};
   std::atomic<std::size_t> pending_video_bytes_{0};
   std::atomic<std::uint64_t> submitted_{0};

@@ -243,11 +243,25 @@ struct Index {
   private touchCaptureActive: boolean = false;
   private recentHostRecordedSig: string = '';
 
+  private syncDisplayTrackpadTuning(): void {
+    try {
+      native.setDisplayTrackpadTuning(
+        normalizeTrackpadSpeed(this.trackpadSpeed),
+        normalizeTrackpadScrollSpeed(this.trackpadScrollSpeed)
+      );
+    } catch (_err) {
+      // Ignore if native helper is unavailable.
+    }
+  }
+
   private syncTouchCapture(): void {
     const active: boolean =
       this.page === 'display' && this.link.state === 'connected' && this.frameReady;
     if (active !== this.touchCaptureActive) {
       this.touchCaptureActive = active;
+      if (active) {
+        this.syncDisplayTrackpadTuning();
+      }
       native.setTouchEnabled(active);
     }
   }
@@ -1392,9 +1406,11 @@ struct Index {
       },
       onSelectTrackpadSpeed: (speed: number) => {
         this.trackpadSpeed = normalizeTrackpadSpeed(speed);
+        this.syncDisplayTrackpadTuning();
       },
       onSelectTrackpadScrollSpeed: (speed: number) => {
         this.trackpadScrollSpeed = normalizeTrackpadScrollSpeed(speed);
+        this.syncDisplayTrackpadTuning();
       },
       onSelectSafeArea: (mode: string) => this.selectSafeAreaMode(mode),
       onSelectCodec: (codec: string) => this.selectCodec(codec),
@@ -1690,9 +1706,11 @@ struct Index {
           onSwitchToDisplay: () => this.switchKeyboardToDisplayMode(),
           onChangeTrackpadSpeed: (speed: number) => {
             this.trackpadSpeed = normalizeTrackpadSpeed(speed);
+            this.syncDisplayTrackpadTuning();
           },
           onChangeTrackpadScrollSpeed: (speed: number) => {
             this.trackpadScrollSpeed = normalizeTrackpadScrollSpeed(speed);
+            this.syncDisplayTrackpadTuning();
           }
         })
           .width('100%')

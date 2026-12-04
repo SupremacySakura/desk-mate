@@ -288,6 +288,10 @@ struct DeviceLink : public std::enable_shared_from_this<DeviceLink> {
   std::mutex input_mutex;
   std::deque<deskmate::protocol::InputEvent> pending_inputs;
 
+  std::mutex touch_bar_mutex;
+  std::deque<deskmate::protocol::ReceivedTouchBarMessage> pending_touch_bar_tx;
+  std::deque<deskmate::protocol::ReceivedTouchBarMessage> pending_touch_bar_rx;
+
   std::mutex snapshot_mutex;
   std::string cached_state{"idle"};
   std::string cached_negotiated{"none"};
@@ -427,7 +431,8 @@ struct DMBridge {
       deskmate::protocol::TrackpadBackend::QuartzCompatible,
       deskmate::protocol::kInputCapHidKeyboard |
           deskmate::protocol::kInputCapConsumerKeys |
-          deskmate::protocol::kInputCapTrackpadSurface};
+          deskmate::protocol::kInputCapTrackpadSurface |
+          deskmate::protocol::kInputCapTouchBar};
 
   DMLogCallback log_callback = nullptr;
   void *log_context = nullptr;

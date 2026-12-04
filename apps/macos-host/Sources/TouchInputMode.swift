@@ -12,7 +12,7 @@ enum TouchInputMode: String, CaseIterable, Identifiable {
     var displayName: String {
         switch self {
         case .nativeTouch: return "原生屏幕触控 (实验性)"
-        case .virtualTrackpad: return "虚拟妙控板 (实验性)"
+        case .virtualTrackpad: return "虚拟妙控板"
         case .compatibleGestures: return "兼容手势映射"
         case .singleTouchOnly: return "仅单点触控"
         }
@@ -32,7 +32,7 @@ enum TouchInputMode: String, CaseIterable, Identifiable {
         case .nativeTouch:
             return "将客户端触点直接传给 Mac 应用，支持最多 10 个独立触点。不可用时采用兼容手势映射。"
         case .virtualTrackpad:
-            return "将客户端触控作为妙控板输入，用于操作指针和执行 macOS 触控板手势。不可用时采用兼容手势映射。"
+            return "与键鼠模式同款物理触控板引擎：支持单指精准移动/轻拍拖拽、双指 120 Hz 惯性滚动/右键/捏合与三指系统手势。"
         case .compatibleGestures:
             return "将客户端触控映射为鼠标操作和系统快捷键。"
         case .singleTouchOnly:
@@ -52,8 +52,8 @@ enum TouchInputMode: String, CaseIterable, Identifiable {
     var trackpadGuidanceLines: [String] {
         guard self == .virtualTrackpad else { return [] }
         return [
-            "推荐在 Mac「系统设置 → 触控板 → 光标与点按」中开启「轻点以点按」，并将「辅助点按」设为「双指点按或轻点」。",
-            "单指长按后移动可拖拽，抬手松开。不支持用力点按和触觉反馈。"
+            "单指相对移动/轻点左键/双击轻拍拖拽，双指轻点右键、惯性滚动与捏合缩放，三指滑动触发空间/调度中心手势。",
+            "可在平板端「系统设置 → 触控板指针/滚动速度」中实时调校灵敏度。"
         ]
     }
 

@@ -49,6 +49,7 @@ void HostController::reap_finished_channels() {
     if (ch->injector != nullptr) {
       ch->injector->reset();
     }
+    touch_bar_.on_link_disconnected(ch->link_id);
   }
   update_power_assertion();
   sync_audio_capture();
@@ -428,6 +429,7 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
         std::lock_guard ilock(ch->injector_mutex);
         ch->injector->reset();
       }
+      touch_bar_.on_link_disconnected(ch->link_id);
       ch->session->enter_standby();
       {
         std::lock_guard lock(mutex_);
@@ -711,6 +713,19 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
           ch->last_mouse_ns.store(now_ns, std::memory_order_release);
         }
       }
+    }
+
+    // Route Touch Bar messages (subscribe / actions) and drive collectors.
+    if (ch->session != nullptr) {
+      auto send_tb = [&ch](deskmate::protocol::ControlOpcode op,
+                           std::vector<std::uint8_t> body) {
+        ch->session->submit_touch_bar(op, std::move(body));
+      };
+      const auto tb_batch = ch->session->take_touch_bar_messages();
+      for (const auto& tb_msg : tb_batch) {
+        touch_bar_.handle_incoming(ch->link_id, tb_msg, send_tb);
+      }
+      touch_bar_.tick(ch->link_id, send_tb);
     }
 
     // The link reports both device-requested IDRs and its own local recovery

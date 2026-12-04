@@ -19,8 +19,6 @@ import {
   KeyboardKeyDef,
   KeyboardOsLayout,
   resolveFnComboUsage,
-  TOOLBAR_FUNCTION_KEYS,
-  ToolbarActionKey,
   TP_FLAG_COUNT_SHIFT,
   TP_FLAG_FRAME_COMMIT,
   TP_FLAG_MULTI_TOUCH,
@@ -48,6 +46,7 @@ import {
   TRACKPAD_SPEED_STEP
 } from '../deskmate/UiModels';
 import { StudioGlyph } from './StudioGlyph';
+import { TouchBarPanel } from './TouchBarPanel';
 
 interface ActiveKeyboardTouch {
   touchId: number;
@@ -140,6 +139,23 @@ struct StaticKeyboardGrid {
   @Prop isPhone: boolean = false;
   @Prop includeFunctionRow: boolean = false;
 
+  @Builder
+  private keycapContent(key: KeyboardKeyDef, fontSize: number) {
+    if (key.glyph !== undefined) {
+      StudioGlyph({
+        name: key.glyph,
+        glyphSize: fontSize + 2,
+        color: $r('app.color.dm_ink')
+      })
+    } else {
+      Text(key.label)
+        .fontSize(fontSize)
+        .fontWeight(FontWeight.Medium)
+        .fontColor($r('app.color.dm_ink'))
+        .maxLines(1)
+    }
+  }
+
   build() {
     Column({ space: this.isPhone ? 4 : 6 }) {
       ForEach(buildLaptopKeyboardRows(this.osLayout, this.includeFunctionRow), (row: Array<KeyboardKeyDef>) => {
@@ -148,10 +164,7 @@ struct StaticKeyboardGrid {
             if (key.splitBottomKey !== undefined) {
               Column({ space: this.isPhone ? 2 : 3 }) {
                 Stack({ alignContent: Alignment.Center }) {
-                  Text(key.label)
-                    .fontSize(this.isPhone ? 8.5 : 9.5)
-                    .fontWeight(FontWeight.Medium)
-                    .fontColor($r('app.color.dm_ink'))
+                  this.keycapContent(key, this.isPhone ? 8.5 : 9.5)
                 }
                 .width('100%')
                 .layoutWeight(1)
@@ -160,10 +173,7 @@ struct StaticKeyboardGrid {
                 .borderRadius(this.isPhone ? 5 : 6)
 
                 Stack({ alignContent: Alignment.Center }) {
-                  Text(key.splitBottomKey.label)
-                    .fontSize(this.isPhone ? 8.5 : 9.5)
-                    .fontWeight(FontWeight.Medium)
-                    .fontColor($r('app.color.dm_ink'))
+                  this.keycapContent(key.splitBottomKey, this.isPhone ? 8.5 : 9.5)
                 }
                 .width('100%')
                 .layoutWeight(1)
@@ -187,15 +197,12 @@ struct StaticKeyboardGrid {
                   }
                   .alignItems(HorizontalAlign.Center)
                 } else {
-                  Text(key.label)
-                    .fontSize(
-                      key.isAction || key.isModifier || key.isFn
-                        ? (this.isPhone ? 10 : 11.5)
-                        : (this.isPhone ? 12 : 13.5)
-                    )
-                    .fontWeight(FontWeight.Medium)
-                    .fontColor($r('app.color.dm_ink'))
-                    .maxLines(1)
+                  this.keycapContent(
+                    key,
+                    key.isAction || key.isModifier || key.isFn
+                      ? (this.isPhone ? 10 : 11.5)
+                      : (this.isPhone ? 12 : 13.5)
+                  )
                 }
               }
               .height('100%')
@@ -207,6 +214,11 @@ struct StaticKeyboardGrid {
               )
               .border({ width: 0.8, color: $r('app.color.dm_hairline') })
               .borderRadius(this.isPhone ? 7 : 9)
+              .shadow(
+                key.isAction || key.isModifier || key.isFn
+                  ? { radius: 0, color: Color.Transparent, offsetX: 0, offsetY: 0 }
+                  : { radius: 2, color: '#14000000', offsetX: 0, offsetY: 1 }
+              )
             }
           }, (key: KeyboardKeyDef) => `${this.osLayout}-${this.includeFunctionRow ? 1 : 0}-${key.id}`)
         }
@@ -233,6 +245,7 @@ struct KeyboardPanel {
   @Prop keyboardHaptics: boolean = true;
   palmClock: KeyboardPalmClock = new KeyboardPalmClock();
   resetToken: number = 0;
+  onFnActiveChange: (active: boolean) => void = () => {};
 
   @State private highlights: Array<KeyHighlightRect> = [];
 
@@ -253,6 +266,16 @@ struct KeyboardPanel {
     this.clearAllState();
   }
 
+  private lastNotifiedFnActive: boolean = false;
+
+  private notifyFnState(): void {
+    const active: boolean = this.isFnActive();
+    if (active !== this.lastNotifiedFnActive) {
+      this.lastNotifiedFnActive = active;
+      this.onFnActiveChange(active);
+    }
+  }
+
   private clearAllState(): void {
     this.activeTouches.clear();
     this.lockedModBits = 0;
@@ -262,6 +285,7 @@ struct KeyboardPanel {
     if (this.highlights.length > 0) {
       this.highlights = [];
     }
+    this.notifyFnState();
   }
 
   private isFnActive(): boolean {
@@ -361,6 +385,7 @@ struct KeyboardPanel {
       }
     }
     this.highlights = next;
+    this.notifyFnState();
   }
 
   private sendStandardKey(usage: number, down: boolean): void {
@@ -558,9 +583,10 @@ struct KeyboardPanel {
         .position({ x: hl.x, y: hl.y })
         .width(hl.w)
         .height(hl.h)
-        .backgroundColor(hl.locked ? '#422E7BFF' : '#302E7BFF')
-        .border({ width: hl.locked ? 1.4 : 1.1, color: $r('app.color.dm_accent') })
+        .backgroundColor(hl.locked ? '#4A2E7BFF' : '#362E7BFF')
+        .border({ width: hl.locked ? 1.5 : 1.15, color: $r('app.color.dm_accent') })
         .borderRadius(hl.isSplitArrow ? (this.isPhone ? 5 : 6) : (this.isPhone ? 7 : 9))
+        .shadow({ radius: hl.locked ? 8 : 6, color: '#442E7BFF', offsetX: 0, offsetY: 0 })
         .hitTestBehavior(HitTestMode.None)
       }, (hl: KeyHighlightRect) => hl.id)
     }
@@ -805,19 +831,28 @@ struct TrackpadPanel {
 
   build() {
     Stack({ alignContent: Alignment.Center }) {
-      Column({ space: 4 }) {
+      Column({ space: 6 }) {
         StudioGlyph({
           name: 'touch',
           glyphSize: 18,
           color: this.activeCount > 0 ? $r('app.color.dm_accent') : $r('app.color.dm_ink_muted')
         })
-        Text(this.activeCount > 0
-          ? `${this.activeCount} 指触控中`
-          : (this.isPhone ? '单指移动 · 双指滚轮 · 三指手势' : '单指移动/轻点 · 双指滚轮/右键 · 三指系统手势'))
-          .fontSize(this.isPhone ? 10.5 : 11.5)
-          .fontWeight(FontWeight.Medium)
-          .fontColor(this.activeCount > 0 ? $r('app.color.dm_accent') : $r('app.color.dm_ink_muted'))
-          .fontFeature('"tnum" 1')
+        if (this.activeCount > 0) {
+          Text(`${this.activeCount} 指触控中`)
+            .fontSize(this.isPhone ? 10.5 : 11.5)
+            .fontWeight(FontWeight.Medium)
+            .fontColor($r('app.color.dm_accent'))
+            .fontFeature('"tnum" 1')
+            .padding({ left: 10, right: 10, top: 3, bottom: 3 })
+            .backgroundColor($r('app.color.dm_accent_soft'))
+            .border({ width: 0.7, color: $r('app.color.dm_accent_border') })
+            .borderRadius(99)
+        } else {
+          Text(this.isPhone ? '单指移动 · 双指滚轮 · 三指手势' : '单指移动/轻点 · 双指滚轮/右键 · 三指系统手势')
+            .fontSize(this.isPhone ? 10.5 : 11.5)
+            .fontWeight(FontWeight.Medium)
+            .fontColor($r('app.color.dm_ink_muted'))
+        }
       }
       .alignItems(HorizontalAlign.Center)
       .hitTestBehavior(HitTestMode.None)
@@ -826,10 +861,13 @@ struct TrackpadPanel {
     .height('100%')
     .backgroundColor($r('app.color.dm_surface'))
     .border({
-      width: this.activeCount > 0 ? 1.2 : 0.8,
+      width: this.activeCount > 0 ? 1.3 : 0.85,
       color: this.activeCount > 0 ? $r('app.color.dm_accent_border') : $r('app.color.dm_hairline')
     })
     .borderRadius(14)
+    .shadow(this.activeCount > 0
+      ? { radius: 14, color: '#263D82FF', offsetX: 0, offsetY: 2 }
+      : { radius: 8, color: '#0D000000', offsetX: 0, offsetY: 2 })
     .clip(true)
     .hitTestBehavior(HitTestMode.Block)
     .onAreaChange((_oldArea: Area, newArea: Area) => {
@@ -884,6 +922,8 @@ export struct KeyboardTrackpadView {
   @State private osLayoutPinnedByUser: boolean = false;
   @State private layoutMode: PeripheralLayoutMode = 'split';
   @State private tuningPanelExpanded: boolean = false;
+  @State private fnActive: boolean = false;
+  @State private touchBarExpanded: boolean = false;
 
   private readonly palmClock: KeyboardPalmClock = new KeyboardPalmClock();
 
@@ -913,12 +953,10 @@ export struct KeyboardTrackpadView {
     native.sendInput(TP_KIND_CANCEL, 0, TP_FLAG_SURFACE, 0, 0, 0, 0, 0);
   }
 
-  private tapToolbarKey(item: ToolbarActionKey): void {
-    this.palmClock.lastKeyDownAtMs = Date.now();
-    const baseFlags: number = item.consumerPage ? HID_FLAG_CONSUMER_PAGE : 0;
-    native.sendInput(KEY_KIND, 0, baseFlags | HID_FLAG_KEY_DOWN, 0, 0, 0, 0, item.hidUsage);
-    native.sendInput(KEY_KIND, 0, baseFlags, 0, 0, 0, 0, item.hidUsage);
-    triggerSoftKeyHaptic(this.keyboardHaptics);
+  private toggleTouchBarExpanded(): void {
+    this.getUIContext().animateTo(uiSpringAnimateParam(this.reduceMotion, 0.28, 1.0), () => {
+      this.touchBarExpanded = !this.touchBarExpanded;
+    });
   }
 
   private selectOsLayout(target: KeyboardOsLayout): void {
@@ -958,6 +996,11 @@ export struct KeyboardTrackpadView {
     }
     this.getUIContext().animateTo(uiSpringAnimateParam(this.reduceMotion, 0.30, 1.0), () => {
       this.layoutMode = nextMode;
+      if (nextMode === 'keyboard') {
+        this.touchBarExpanded = !this.isPhone;
+      } else {
+        this.touchBarExpanded = false;
+      }
     });
   }
 
@@ -976,9 +1019,10 @@ export struct KeyboardTrackpadView {
     .justifyContent(FlexAlign.Center)
     .alignItems(HorizontalAlign.Center)
     .backgroundColor($r('app.color.dm_subtle'))
-    .opacity(0.62)
-    .border({ width: 0.6, color: $r('app.color.dm_soft_hairline') })
+    .opacity(0.68)
+    .border({ width: 0.7, color: $r('app.color.dm_soft_hairline') })
     .borderRadius(14)
+    .shadow({ radius: 4, color: '#08000000', offsetX: 0, offsetY: 1 })
     .hitTestBehavior(HitTestMode.Block)
     .onTouch((_event: TouchEvent) => {
       // Intentionally absorb resting palm touches so typing feels natural.
@@ -1180,6 +1224,7 @@ export struct KeyboardTrackpadView {
       .backgroundColor($r('app.color.dm_surface'))
       .border({ width: 0.8, color: $r('app.color.dm_hairline') })
       .borderRadius(this.isPhone ? 9 : 10)
+      .shadow({ radius: 5, color: '#0C000000', offsetX: 0, offsetY: 1 })
       .flexShrink(0)
       .accessibilityText('返回主页')
       .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
@@ -1188,12 +1233,13 @@ export struct KeyboardTrackpadView {
         this.onReturnHome();
       })
 
-      Row({ space: 5 }) {
+      Row({ space: 6 }) {
         Row()
-          .width(6)
-          .height(6)
-          .borderRadius(3)
+          .width(6.5)
+          .height(6.5)
+          .borderRadius(3.25)
           .backgroundColor($r('app.color.dm_positive'))
+          .shadow({ radius: 5, color: '#6636CF8E', offsetX: 0, offsetY: 0 })
         Text(this.isPhone ? hostOsDisplayName(this.hostOs) : `${this.hostName} · ${trackpadBackendLabel(this.trackpadBackend)}`)
           .fontSize(this.isPhone ? 11 : 11.5)
           .fontWeight(FontWeight.Medium)
@@ -1202,37 +1248,33 @@ export struct KeyboardTrackpadView {
           .textOverflow({ overflow: TextOverflow.Ellipsis })
       }
       .height(this.isPhone ? 30 : 32)
-      .padding({ left: 8, right: 9 })
+      .padding({ left: 9, right: 10 })
       .backgroundColor($r('app.color.dm_surface'))
       .border({ width: 0.8, color: $r('app.color.dm_hairline') })
       .borderRadius(this.isPhone ? 9 : 10)
+      .shadow({ radius: 5, color: '#0C000000', offsetX: 0, offsetY: 1 })
       .constraintSize({ maxWidth: this.isPhone ? 96 : 240 })
       .flexShrink(0)
 
-      Scroll() {
-        Row({ space: 5 }) {
-          ForEach(TOOLBAR_FUNCTION_KEYS, (item: ToolbarActionKey) => {
-            Button(item.label, { type: ButtonType.Normal })
-              .height(this.isPhone ? 28 : 30)
-              .padding({ left: this.isPhone ? 8 : 10, right: this.isPhone ? 8 : 10 })
-              .fontSize(this.isPhone ? 11 : 11.5)
-              .fontWeight(FontWeight.Medium)
-              .fontColor($r('app.color.dm_ink_secondary'))
-              .backgroundColor($r('app.color.dm_surface'))
-              .border({ width: 0.8, color: $r('app.color.dm_hairline') })
-              .borderRadius(this.isPhone ? 8 : 9)
-              .flexShrink(0)
-              .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
-              .onClick(() => this.tapToolbarKey(item))
-          }, (item: ToolbarActionKey) => item.id)
-        }
-        .alignItems(VerticalAlign.Center)
+      Blank()
+
+      if (this.layoutMode === 'keyboard' && !this.isPhone) {
+        Button(this.touchBarExpanded ? '收起歌词条' : '展开歌词条', { type: ButtonType.Normal })
+          .height(32)
+          .padding({ left: 10, right: 10 })
+          .fontSize(11.5)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(this.touchBarExpanded ? $r('app.color.dm_accent') : $r('app.color.dm_ink_secondary'))
+          .backgroundColor(this.touchBarExpanded ? $r('app.color.dm_accent_soft') : $r('app.color.dm_surface'))
+          .border({
+            width: 0.8,
+            color: this.touchBarExpanded ? $r('app.color.dm_accent_border') : $r('app.color.dm_hairline')
+          })
+          .borderRadius(10)
+          .flexShrink(0)
+          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+          .onClick(() => this.toggleTouchBarExpanded())
       }
-      .scrollable(ScrollDirection.Horizontal)
-      .scrollBar(BarState.Off)
-      .edgeEffect(EdgeEffect.Spring)
-      .layoutWeight(1)
-      .height(this.isPhone ? 30 : 32)
 
       Row({ space: 2 }) {
         ForEach(PERIPHERAL_LAYOUT_OPTIONS, (item: PeripheralLayoutOption) => {
@@ -1313,6 +1355,7 @@ export struct KeyboardTrackpadView {
         .fontColor($r('app.color.dm_accent_fg'))
         .backgroundColor($r('app.color.dm_accent'))
         .borderRadius(this.isPhone ? 9 : 10)
+        .shadow({ radius: 8, color: '#382E7BFF', offsetX: 0, offsetY: 2 })
         .flexShrink(0)
         .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
         .onClick(() => {
@@ -1334,22 +1377,36 @@ export struct KeyboardTrackpadView {
         this.tuningDrawer()
       }
 
+      TouchBarPanel({
+        osLayout: this.osLayout,
+        isPhone: this.isPhone,
+        keyboardHaptics: this.keyboardHaptics,
+        fnActive: this.fnActive,
+        expandedDeck: this.layoutMode === 'keyboard' && this.touchBarExpanded,
+        onTouchBarActivity: () => {
+          this.palmClock.lastKeyDownAtMs = Date.now();
+        }
+      })
+
       if (this.layoutMode === 'keyboard') {
         Column()
           .width('100%')
-          .layoutWeight(this.isPhone ? 22 : 32)
+          .layoutWeight(this.touchBarExpanded && !this.isPhone ? 36 : 44)
 
         Column() {
           KeyboardPanel({
             osLayout: this.osLayout,
-            includeFunctionRow: true,
+            includeFunctionRow: false,
             isPhone: this.isPhone,
             keyboardHaptics: this.keyboardHaptics,
-            palmClock: this.palmClock
+            palmClock: this.palmClock,
+            onFnActiveChange: (active: boolean) => {
+              this.fnActive = active;
+            }
           })
         }
         .width('100%')
-        .layoutWeight(this.isPhone ? 78 : 68)
+        .layoutWeight(56)
       } else if (this.layoutMode === 'split') {
         Column() {
           KeyboardPanel({
@@ -1357,7 +1414,10 @@ export struct KeyboardTrackpadView {
             includeFunctionRow: false,
             isPhone: this.isPhone,
             keyboardHaptics: this.keyboardHaptics,
-            palmClock: this.palmClock
+            palmClock: this.palmClock,
+            onFnActiveChange: (active: boolean) => {
+              this.fnActive = active;
+            }
           })
         }
         .width('100%')

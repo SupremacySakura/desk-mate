@@ -9,7 +9,32 @@
 
 ## [Unreleased]
 
+### ⚡ 体验优化
+- **鸿蒙端键盘与触控界面图标统一到 Quiet Glyph（`shared/icons/`、`apps/harmonyos-client`）**：
+  - **移除 Touch Bar 全部彩色 emoji 图标**：`TouchBarPanel.ets` 的亮度（`☀`）、音量（`🔊`/`🔈`）、静音（`🔇`）、截屏（`✂`）、媒体播停与切歌（`⏮`/`⏸`/`▶`/`⏭`）以及无封面时的专辑占位（`♪`），与 `TouchBarFluidSlider.ets` 滑条标签图标，全部改为 `StudioGlyph` 单色描边图标，与仓库 Quiet Glyph 视觉语言（24px 画布、1.5px 圆头描边、单色着色）保持一致，并补齐各按钮的无障碍标签。
+  - **键盘方向键键帽图标化（`KeyboardLayout.ets`、`KeyboardTrackpadView.ets`）**：上/下/左/右方向键不再使用 `▲ ▼ ◀ ▶` Unicode 几何符号（其中 `▶`/`◀` 在部分系统会回落为彩色 emoji），改为按 `subRole` 映射的 Quiet Glyph 描边图标；键帽渲染统一走 `keycapContent`，有图标时优先绘制图标，文字仅作为无障碍回退。
+  - **Quiet Glyph 新增 12 个图标（28 → 40）**：`brightness`、`screenshot`、`play`、`pause`、`skip-back`、`skip-forward`、`music`、`audio-low`（音量三态的中间档）与 `arrow-up` / `arrow-down` / `arrow-left` / `arrow-right`，同步更新 `manifest.json` 语义边界、预览页与 HarmonyOS / Windows / Android 三端生成数据。
+
 ### ✨ 新增功能与界面重构
+- **触控板键盘页面与 Touch Bar 流体视觉及粒子滑条升级（`apps/harmonyos-client`、`docs/touch-bar-design.md`）**：
+  - **独立 Canvas 粒子流光音量/亮度条（`TouchBarFluidSlider.ets`）**：参考 `apple-design` 流体交互原则构建，支持按压即响应、1:1 跟手追踪与 0%/100% 边缘橡皮筋回弹；音量条采用青→电蓝→紫罗兰→洋红多段渐变配合声波 shimmer 线（静音自动切换珊瑚红），亮度条采用日落橙→暖金→日光白渐变配合光线扫描；拖拽时在滑条前沿动态喷发粒子火花、轨道内漂浮微光粒子，并在 0%/25%/50%/75%/100% 里程碑同帧爆发粒子与触觉反馈（完整适配系统减弱动态效果，且计时器仅在滑条展开期间运行）。
+  - **Touch Bar 绚彩氛围与交互质感升级（`TouchBarPanel.ets`）**：新增封面主色+互补色多段极光底纹、12 频段彩虹渐变音频频谱、逐句进度细条、切句微弹入场动画、歌词区左右轻扫切歌、模式胶囊彩色状态点与各控制键语义着色（暖琥珀亮度 / 霓虹青音量 / 珊瑚红静音 / 紫光截屏）。
+  - **副屏「虚拟妙控板 / 虚拟触控板」统一升级为键鼠同款物理触控板引擎（`apps/macos-host`、`apps/windows-host`、`apps/harmonyos-client`）**：
+    - macOS 副屏 `virtualTrackpad` 模式统一复用 `QuartzTrackpadSurfaceState`（具备 Virtual HID 权限时仍优先走原生妙控板 HID），直接支持 One-Euro 滤波、分段 S 曲线加速、120 Hz 惯性滚动与落指即刹、双击轻拍拖拽、双指右键/捏合缩放与三指系统手势；
+    - Windows 副屏 `VirtualTrackpad` 模式统一复用 `TrackpadEngine`，并移除旧版 0.36 秒长按锁拖冲突分支；
+    - 鸿蒙端新增 `setDisplayTrackpadTuning` NAPI 接口，在副屏触控帧 `keycode` 高/低 16 位中向后兼容透传指针与滚动速度倍率，使客户端「触控板指针/滚动速度」调校同时作用于键鼠模式与副屏虚拟妙控板模式。
+  - **键盘与触控板细节打磨（`KeyboardTrackpadView.ets`）**：在不触发 `StaticKeyboardGrid` / `TrackpadPanel` 额外重绘的前提下，为标准键帽增加微弱物理投影，增强按下/锁态发光高亮，为触控板新增激活态柔光描边与多指计数胶囊，并柔化顶栏浮动阴影与连接光晕；单键盘模式保持歌词条与 Touch Bar 位于屏幕顶部，键盘维持与键鼠分屏模式一致的高度并贴底排布，切换至单键盘模式时默认展开双行歌词条。
+
+### 🐛 问题修复
+- **macOS Touch Bar 媒体采集重构为 `DMMediaRemoteAdapter` 事件流，彻底移除 AX/DOM 爬虫（`apps/macos-host`、`docs/touch-bar-design.md`）**：
+  - 新增原生轻量适配器 `DMMediaRemoteAdapter.m`（编译为 `libDMMediaRemoteAdapter.dylib`）与 `dm-mediaremote-adapter.pl`（由系统 `/usr/bin/perl` 按需拉起，无需关闭 SIP），接入 `Makefile` 与 `package-dmg.sh` 的 `minos` 校验及签名流程；
+  - 彻底删除 `TouchBarCoordinator.swift` 中约 2,000 行 `AXUIElement` / Electron DOM 轮询、窗口标题解析与 `NSAppleScript` 逻辑，改为监听 `MediaRemote` 系统通知事件流（零轮询开销、播放器最小化或切到后台仍实时同步封面、歌名、播停状态与精确时间戳），并通过 stdin 管道执行播停、切歌与精准 Seek；在线多源 LRC 歌词降级为可选增强项，匹配不到时优雅展示歌曲信息与精准进度条。
+- **修复鸿蒙端 Touch Bar 封面不刷新、进度条不同步与音乐律动只渲染一次的问题（`apps/harmonyos-client`）**：
+  - **封面强制刷新与原生解码**：在 `DeviceEngine` 为媒体、封面与频谱拆分独立版本号（`mediaVersion` / `artVersion` / `spectrumVersion`），切歌时立即释放旧封面；`TouchBarPanel.ets` 改用 `@kit.ArkTS` + `@kit.ImageKit` 将封面 base64 解码为原生 `PixelMap`（含乱序丢弃与资源释放），并通过 `ForEach` 键控真正重建 `Image` 节点（替代在 ArkUI 中不触发重建的 `.key()`），彻底解决切歌封面残留。
+  - **进度条精准同步与防回弹**：鸿蒙端仅在 `mediaVersion` 更新或切歌时重锚 `positionMs` 与 `rxDeviceUs`，避免 24Hz 频谱帧覆盖本地插值与拖动位置，并补齐 `playbackRateX1000 == 0` 的 `1.0x` 兜底、800ms 拖动防回弹窗口与胶囊底部整曲进度条。
+  - **音乐律动持续重绘与全频段映射**：`TouchBarSpectrumCanvas` 增加标量 `spectrumSeq` 与 `reduceMotion` 的 `@Watch` 触发、`onReady()` 自动恢复 30fps 绘制循环并读取画布真实尺寸，同时将主机 16 频段均匀重采样至 12 根柱状条，避免截断高频。
+  - **全播放器合法采集与汽水音乐深度适配（macOS）**：针对 macOS 15.4+ 限制第三方二进制直接调用 `MediaRemote.framework` 及汽水音乐（Electron 36）隐藏窗口标题与播放进度节点的特点，新增官方 `NSAppleScript`（精确读取 Apple Music / Spotify / VLC 播放进度与封面）、`CoreAudio` 进程音频流状态检测（`kAudioHardwarePropertyProcessObjectList` + `kAudioProcessPropertyIsRunningOutput`，精准判定含 `com.soda.music.helper` 在内的后台真实播停）与 `AXUIElement`（启用 `AXEnhancedUserInterface` + `AXDOMClassList` 精准提取汽水音乐 `.audio-info` / `.bottom-player` 曲目信息及 `.lyrics-view .paragraph.active` 原生逐句实时歌词与双语翻译，过滤跑马灯重复节点与按钮噪声），通用覆盖汽水音乐、QQ 音乐、网易云音乐、酷狗、酷我、洛雪音乐、YesPlayMusic、Cider、IINA 及浏览器网页播放器，并支持桌面歌词/菜单栏歌词兜底与 `DisplayServices` 屏幕亮度读写。
+  - **歌词精准同步、中文词源优先与简繁自动归一（macOS & Windows）**：修复 Apple Music `playerInfo` 通知及无精确时间节点切页时进度锚点被重置归零的问题，将同步漂移阈值收紧至 600ms、macOS 歌词推送提频至 80ms 并引入 120ms 管线超前补偿；中日韩曲目调整为「网易云（`cloudsearch` + 双语翻译 + 封面兜底）→ QQ 音乐（`trans` 翻译 + 封面兜底）→ 酷狗 → LRCLIB」顺序检索（升级缓存版本至 `v3_` 以淘汰旧繁体缓存），并在非繁体系统语言环境下自动执行繁体转简体（macOS `StringTransform("Traditional-Simplified")` / Windows `LCMapStringEx`），切歌或前奏阶段及时清空客户端上一首残留歌词与封面。
 - **AGC 隐私声明托管协议上线（`docs/harmonyos-appgallery-release.md`）**：在 AGC「协议服务」中完成「桌伴副屏隐私协议」填写并生成托管链接（协议 ID `2096668525631380224`，生效日期 2026-12-02），明确不申请网络权限、不收集/上传/存储个人信息，画面与触控仅在本地 USB 连接的内存中实时处理；发布文档补充该链接与提审填写位置。
 - **全端工作模式热切换与「键盘与触控板模式」（`core/`、`apps/macos-host`、`apps/windows-host`、`apps/harmonyos-client`）**：
   - **协议扩展与无感热切换（`core/`）**：新增 `ControlOpcode::SetWorkMode (0x0C)`（`ExtendedDisplay` / `KeyboardTrackpad` / 预留 `MirrorDisplay`）与 `kClientConfigFlagExtendedPrepare (0x0100)` 向后兼容的 13 字节 `StreamPrepare` 主机能力回传（`host_os`、`trackpad_backend`、`input_capabilities`）；新增 `kInputFlagTrackpadSurface (0x0008)` 独立触控板帧标识、`InputKind::Key` 完整 USB HID Usage ID（Page `0x07` / Consumer Page `0x0C`）+ 修饰键快照自愈/全键释放（`ReleaseAll`）位定义，以及 `PacketHeader.timestamp_us` 客户端单调时间戳透传。副屏与键鼠模式切换不断开 USB 链路且不销毁虚拟屏，切入键鼠模式暂停音视频采集推流，切回副屏立即强制首帧 IDR 快速出画。

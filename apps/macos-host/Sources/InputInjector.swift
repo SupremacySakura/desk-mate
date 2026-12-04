@@ -428,9 +428,9 @@ final class TouchInputEngine {
             }
             return TouchCapabilityStatus(
                 virtualHIDAvailable: false,
-                fallbackActive: true,
-                activeBackendLabel: "相对触控板手势映射（回退）",
-                statusDetail: probeDetail.isEmpty ? "未取得 virtual HID 授权，已自动使用相对移动 + 触控板手势模拟。" : probeDetail
+                fallbackActive: false,
+                activeBackendLabel: "Quartz 物理触控板引擎",
+                statusDetail: "与键鼠模式同款物理触控板引擎（One-Euro 滤波、分段加速、120 Hz 惯性滚动、轻拍拖拽与多指手势）。"
             )
         case .compatibleGestures:
             return TouchCapabilityStatus(
@@ -462,6 +462,21 @@ final class TouchInputEngine {
             return quartzTrackpad.process(event, displayBounds: displayBounds, sink: sink, clientNow: effectiveTime, hostNow: now)
         }
         guard displayBounds.width > 0, displayBounds.height > 0 else { return false }
+        if currentMode == .virtualTrackpad {
+            if sink.virtualHIDAvailable(for: .virtualTrackpad) {
+                return processTrackpadVirtualHID(event, displayBounds: displayBounds, now: effectiveTime)
+            }
+            let adapted = adaptDisplayEventForTrackpad(event, displayBounds: displayBounds)
+            // Full-screen tablet display is ~1.9x wider than the half-width keyboard trackpad box.
+            return quartzTrackpad.process(
+                adapted,
+                displayBounds: displayBounds,
+                sink: sink,
+                clientNow: effectiveTime,
+                hostNow: now,
+                surfaceWidthMm: 230.0
+            )
+        }
         if !event.isMultiTouchFrame {
             return processLegacyEvent(event, displayBounds: displayBounds, now: effectiveTime)
         }
@@ -538,20 +553,8 @@ final class TouchInputEngine {
                 commitSinglePressIfNeeded(now: now)
             }
         case .virtualTrackpad:
-            if let pending = pendingSingle, !trackpadLatchDragging, !pending.movedExceedsTap,
-               (now - pending.startTime) >= 0.36 {
-                trackpadLatchDragging = true
-                if virtualHIDActive && sink.virtualHIDAvailable(for: .virtualTrackpad) {
-                    _ = dispatchVirtualTrackpadHID(displayBounds: displayBounds, now: now)
-                } else {
-                    let cursor = currentTrackpadCursor(in: displayBounds)
-                    trackpadCursor = cursor
-                    clickCount = nextClickCount(at: cursor, now: now)
-                    sink.postMouse(type: .leftMouseDown, at: cursor, button: .left, deltaX: 0, deltaY: 0, clickState: clickCount)
-                    singleDragging = true
-                    lastCursorPoint = cursor
-                }
-            }
+            // Handled by quartzTrackpad.tick(...) above.
+            break
         case .singleTouchOnly:
             break
         }
@@ -589,6 +592,25 @@ final class TouchInputEngine {
         multiSwipeTriggered = false
         scrollRemainderX = 0
         scrollRemainderY = 0
+    }
+
+    private func adaptDisplayEventForTrackpad(_ event: DMInputEventValue, displayBounds: CGRect) -> DMInputEventValue {
+        let aspect: Float = displayBounds.height > 0 ? Float(displayBounds.width / displayBounds.height) : 1.6
+        let pointerWire = (event.keycode >> 16) & 0xFFFF
+        let scrollWire = event.keycode & 0xFFFF
+        let pointerSpeed: Float = (pointerWire >= 400 && pointerWire <= 4000) ? (Float(pointerWire) / 1000.0) : 0
+        let scrollCode: UInt32 = (scrollWire >= 250 && scrollWire <= 4000) ? scrollWire : 0
+        return DMInputEventValue(
+            kind: event.kind,
+            pointerID: event.pointerID,
+            flags: event.flags | 0x0008,
+            x: event.x,
+            y: event.y,
+            dx: aspect,
+            dy: pointerSpeed,
+            keycode: scrollCode,
+            timestampUs: event.timestampUs
+        )
     }
 
     // MARK: - Frame Evaluation Dispatch

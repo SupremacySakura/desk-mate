@@ -130,6 +130,10 @@ PYEOF
 
 verify_minos "$BIN" "$MIN_MACOS_VERSION"
 verify_minos "$BUNDLED_DYLIB" "$MIN_MACOS_VERSION"
+MR_DYLIB="$FRAMEWORKS_DIR/libDMMediaRemoteAdapter.dylib"
+if [[ -f "$MR_DYLIB" ]]; then
+  verify_minos "$MR_DYLIB" "$MIN_MACOS_VERSION"
+fi
 
 SIGN_ID="${CODESIGN_IDENTITY:-}"
 if [[ -z "$SIGN_ID" ]]; then
@@ -142,6 +146,9 @@ fi
 
 echo "Signing $(basename "$APP_PATH") with identity: $SIGN_ID"
 codesign --force --sign "$SIGN_ID" "$BUNDLED_DYLIB"
+if [[ -f "$MR_DYLIB" ]]; then
+  codesign --force --sign "$SIGN_ID" "$MR_DYLIB"
+fi
 codesign --force --deep --sign "$SIGN_ID" "$APP_PATH"
 codesign --verify --deep --strict "$APP_PATH"
 

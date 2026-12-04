@@ -34,5 +34,7 @@
 	<string>桌伴副屏需要采集系统音频以便在您选择的平板或手机上播放。</string>
 	<key>NSAccessibilityUsageDescription</key>
 	<string>桌伴副屏需要辅助功能权限以将平板或手机的触控与滚动操作注入扩展屏。</string>
+	<key>NSAppleEventsUsageDescription</key>
+	<string>桌伴副屏需要读取正在播放的音乐信息与进度，以便在平板 Touch Bar 同步展示歌词与控制播放。</string>
 </dict>
 </plist>

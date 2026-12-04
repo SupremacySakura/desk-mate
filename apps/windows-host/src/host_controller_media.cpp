@@ -477,25 +477,33 @@ void HostController::stop_audio_capture() {
 }
 
 void HostController::sync_audio_capture() {
+  bool has_audio_route = false;
+  bool want_spectrum = false;
   bool should_run = false;
   bool want_mute = false;
   bool already_running = false;
   bool current_mute = false;
   {
     std::lock_guard lock(mutex_);
-    want_mute = audio_mute_host_;
-    if (service_running_ && !audio_target_device_ids_.empty()) {
+    if (service_running_) {
       for (const auto& [id, ch] : channels_) {
         (void)id;
         if (ch->session != nullptr &&
             ch->session->state() ==
                 deskmate::protocol::SessionState::Streaming &&
             audio_target_device_ids_.count(ch->device_id) != 0) {
-          should_run = true;
+          has_audio_route = true;
           break;
         }
       }
+      if (!channels_.empty() && touch_bar_.wants_audio_spectrum()) {
+        want_spectrum = true;
+      }
     }
+    should_run = has_audio_route || want_spectrum;
+    // Only mute local PC speakers when audio routing is active; Touch Bar
+    // spectrum visualization alone keeps host speakers unmuted.
+    want_mute = has_audio_route && audio_mute_host_;
     if (audio_capture_ != nullptr) {
       already_running = audio_capture_->is_running();
       current_mute = audio_capture_->mute_host();
@@ -509,7 +517,7 @@ void HostController::sync_audio_capture() {
 
   if (already_running && current_mute == want_mute) {
     std::lock_guard lock(mutex_);
-    audio_active_ = true;
+    audio_active_ = has_audio_route;
     return;
   }
 
@@ -521,6 +529,7 @@ void HostController::sync_audio_capture() {
         if (pcm_data == nullptr || byte_count == 0) {
           return;
         }
+        touch_bar_.ingest_audio_pcm(pcm_data, byte_count);
         std::vector<std::shared_ptr<LinkChannel>> targets;
         {
           std::lock_guard lock(mutex_);
@@ -558,7 +567,7 @@ void HostController::sync_audio_capture() {
   std::lock_guard lock(mutex_);
   if (ok) {
     audio_capture_ = std::move(capture);
-    audio_active_ = true;
+    audio_active_ = has_audio_route;
     audio_error_.clear();
   } else {
     audio_active_ = false;

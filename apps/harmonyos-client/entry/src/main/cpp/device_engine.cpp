@@ -84,6 +84,67 @@ const char *EncoderName(VideoEncoder encoder)
     return encoder == VideoEncoder::Hevc ? "hevc" : "h264";
 }
 
+std::string JsonEscape(std::string_view input)
+{
+    std::string out;
+    out.reserve(input.size() + 8);
+    for (unsigned char ch : input) {
+        switch (ch) {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\b': out += "\\b"; break;
+            case '\f': out += "\\f"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (ch < 0x20) {
+                    char buf[8];
+                    std::snprintf(buf, sizeof(buf), "\\u%04x", ch);
+                    out += buf;
+                } else {
+                    out.push_back(static_cast<char>(ch));
+                }
+                break;
+        }
+    }
+    return out;
+}
+
+std::string Base64Encode(std::span<const std::uint8_t> data)
+{
+    static constexpr char kTable[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.reserve(((data.size() + 2) / 3) * 4);
+    std::size_t i = 0;
+    while (i + 2 < data.size()) {
+        const std::uint32_t n = (static_cast<std::uint32_t>(data[i]) << 16) |
+                                (static_cast<std::uint32_t>(data[i + 1]) << 8) |
+                                static_cast<std::uint32_t>(data[i + 2]);
+        out.push_back(kTable[(n >> 18) & 0x3F]);
+        out.push_back(kTable[(n >> 12) & 0x3F]);
+        out.push_back(kTable[(n >> 6) & 0x3F]);
+        out.push_back(kTable[n & 0x3F]);
+        i += 3;
+    }
+    if (i < data.size()) {
+        std::uint32_t n = static_cast<std::uint32_t>(data[i]) << 16;
+        out.push_back(kTable[(n >> 18) & 0x3F]);
+        if (i + 1 < data.size()) {
+            n |= static_cast<std::uint32_t>(data[i + 1]) << 8;
+            out.push_back(kTable[(n >> 12) & 0x3F]);
+            out.push_back(kTable[(n >> 6) & 0x3F]);
+            out.push_back('=');
+        } else {
+            out.push_back(kTable[(n >> 12) & 0x3F]);
+            out.push_back('=');
+            out.push_back('=');
+        }
+    }
+    return out;
+}
+
 // Timer thread: poll() on the accessory descriptor ignores its timeout on this
 // platform (probes/gate1/RUNBOOK.md 5.1 item 3), so periodic work is driven by
 // an explicit eventfd tick instead of relying on a poll timeout.
@@ -523,6 +584,71 @@ bool DeviceEngine::SetWorkMode(int mode)
     return true;
 }
 
+bool DeviceEngine::SendTouchBarSubscribe(std::uint16_t feature_mask,
+                                         std::uint8_t flags,
+                                         std::uint8_t spectrum_hz,
+                                         std::uint8_t spectrum_bands)
+{
+    protocol::TouchBarSubscribeMessage msg;
+    msg.flags = flags;
+    msg.feature_mask = feature_mask;
+    msg.spectrum_hz = spectrum_hz;
+    msg.spectrum_bands = spectrum_bands;
+    msg.art_max_px = 64;
+    msg.system_stats_hz = 1;
+    const auto encoded = protocol::encode_touch_bar_subscribe(msg);
+    if (!encoded) {
+        return false;
+    }
+    {
+        std::lock_guard lock(mutex_);
+        if (touchbar_outbound_queue_.size() >= 32) {
+            touchbar_outbound_queue_.pop_front();
+        }
+        touchbar_outbound_queue_.push_back(protocol::ReceivedTouchBarMessage{
+            ControlOpcode::TouchBarSubscribe, encoded.value()});
+        has_pending_touchbar_.store(true, std::memory_order_release);
+    }
+    const int fd = wake_fd_.load(std::memory_order_acquire);
+    if (fd >= 0) {
+        const std::uint64_t value = 1;
+        const ssize_t written = ::write(fd, &value, sizeof(value));
+        (void)written;
+    }
+    return true;
+}
+
+bool DeviceEngine::SendTouchBarAction(std::uint8_t action_kind,
+                                      std::int32_t param_i32,
+                                      const std::string &payload)
+{
+    protocol::TouchBarActionMessage msg;
+    msg.action_kind = static_cast<protocol::TouchBarActionKind>(action_kind);
+    msg.flags = 0;
+    msg.param_i32 = param_i32;
+    msg.payload = payload;
+    const auto encoded = protocol::encode_touch_bar_action(msg);
+    if (!encoded) {
+        return false;
+    }
+    {
+        std::lock_guard lock(mutex_);
+        if (touchbar_outbound_queue_.size() >= 32) {
+            touchbar_outbound_queue_.pop_front();
+        }
+        touchbar_outbound_queue_.push_back(protocol::ReceivedTouchBarMessage{
+            ControlOpcode::TouchBarAction, encoded.value()});
+        has_pending_touchbar_.store(true, std::memory_order_release);
+    }
+    const int fd = wake_fd_.load(std::memory_order_acquire);
+    if (fd >= 0) {
+        const std::uint64_t value = 1;
+        const ssize_t written = ::write(fd, &value, sizeof(value));
+        (void)written;
+    }
+    return true;
+}
+
 bool DeviceEngine::SendInput(std::uint8_t kind, std::uint8_t pointer_id,
                              std::uint16_t flags, float x, float y, float dx,
                              float dy, std::uint32_t keycode)
@@ -799,6 +925,94 @@ void DeviceEngine::DrainAudio()
     }
 }
 
+void DeviceEngine::DrainTouchBar()
+{
+    if (session_ == nullptr) {
+        return;
+    }
+    auto messages = session_->take_touch_bar_messages();
+    if (messages.empty()) {
+        return;
+    }
+    std::lock_guard lock(mutex_);
+    for (const auto &msg : messages) {
+        switch (msg.opcode) {
+            case ControlOpcode::TouchBarSubscribe: {
+                const auto dec = protocol::decode_touch_bar_subscribe(msg.body);
+                if (dec) {
+                    touchbar_granted_mask_ = dec.value().feature_mask;
+                    ++touchbar_version_;
+                }
+                break;
+            }
+            case ControlOpcode::TouchBarSystemState: {
+                const auto dec = protocol::decode_touch_bar_system_state(msg.body);
+                if (dec) {
+                    tb_system_ = dec.value();
+                    ++touchbar_version_;
+                }
+                break;
+            }
+            case ControlOpcode::TouchBarMediaState: {
+                const auto dec = protocol::decode_touch_bar_media_state(msg.body);
+                if (dec) {
+                    if (tb_media_.has_value() && tb_media_->track_id != dec.value().track_id) {
+                        tb_lyric_.reset();
+                        tb_art_.reset();
+                        tb_art_base64_.clear();
+                        ++tb_art_version_;
+                    }
+                    tb_media_ = dec.value();
+                    tb_media_rx_us_ = static_cast<std::uint64_t>(
+                        std::chrono::duration_cast<std::chrono::microseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch())
+                            .count());
+                    ++tb_media_version_;
+                    ++touchbar_version_;
+                }
+                break;
+            }
+            case ControlOpcode::TouchBarLyricState: {
+                const auto dec = protocol::decode_touch_bar_lyric_state(msg.body);
+                if (dec) {
+                    tb_lyric_ = dec.value();
+                    ++touchbar_version_;
+                }
+                break;
+            }
+            case ControlOpcode::TouchBarMediaArt: {
+                const auto dec = protocol::decode_touch_bar_media_art(msg.body);
+                if (dec) {
+                    if (!tb_media_.has_value() || tb_media_->track_id == 0 ||
+                        tb_media_->track_id == dec.value().track_id) {
+                        if (dec.value().image_bytes.empty()) {
+                            tb_art_.reset();
+                            tb_art_base64_.clear();
+                        } else {
+                            tb_art_base64_ = Base64Encode(dec.value().image_bytes);
+                            tb_art_ = dec.value();
+                        }
+                        ++tb_art_version_;
+                        ++touchbar_version_;
+                    }
+                }
+                break;
+            }
+            case ControlOpcode::TouchBarSpectrum: {
+                const auto dec = protocol::decode_touch_bar_spectrum(msg.body);
+                if (dec) {
+                    tb_spectrum_ = dec.value();
+                    ++tb_spectrum_version_;
+                    ++touchbar_version_;
+                }
+                break;
+            }
+            default:
+                break;
+        }
+    }
+}
+
 void DeviceEngine::PumpTimer()
 {
     // Drain the eventfd counter so the next tick blocks again.
@@ -859,8 +1073,21 @@ void DeviceEngine::WorkerMain()
         {
             std::lock_guard lock(mutex_);
             link_rtt_ms_ = -1.0;
+            clock_offset_us_ = 0;
             work_mode_ = 1;
             host_capabilities_ = protocol::HostCapabilities{};
+            touchbar_granted_mask_ = 0;
+            tb_system_.reset();
+            tb_media_.reset();
+            tb_media_rx_us_ = 0;
+            tb_lyric_.reset();
+            tb_art_.reset();
+            tb_art_base64_.clear();
+            tb_spectrum_.reset();
+            ++tb_media_version_;
+            ++tb_art_version_;
+            ++tb_spectrum_version_;
+            ++touchbar_version_;
         }
         desired_work_mode_.store(1, std::memory_order_release);
         pending_work_mode_.store(0, std::memory_order_release);
@@ -944,6 +1171,18 @@ void DeviceEngine::WorkerMain()
                     }
                 }
             }
+            if (has_pending_touchbar_.exchange(false, std::memory_order_acq_rel)) {
+                std::deque<protocol::ReceivedTouchBarMessage> pending_tb;
+                {
+                    std::lock_guard lock(mutex_);
+                    pending_tb.swap(touchbar_outbound_queue_);
+                }
+                for (const auto &tb_msg : pending_tb) {
+                    if (session_ != nullptr) {
+                        (void)session_->send_touch_bar_message(tb_msg.opcode, tb_msg.body);
+                    }
+                }
+            }
             session_->pump();
 
             if (config_dirty_.exchange(false, std::memory_order_acq_rel)) {
@@ -974,6 +1213,7 @@ void DeviceEngine::WorkerMain()
             }
             DrainVideo();
             DrainAudio();
+            DrainTouchBar();
             if (decoder_ != nullptr && decoder_->consume_recovery_request()) {
                 RecoverDecoder("decoder_error");
             } else if (pending_decoder_recovery_) {
@@ -1038,6 +1278,7 @@ void DeviceEngine::WorkerMain()
                 if (clock_est.has_value()) {
                     link_rtt_ms_ =
                         static_cast<double>(clock_est->rtt_ns) / 1'000'000.0;
+                    clock_offset_us_ = clock_est->offset_ns / 1000LL;
                 }
                 session_state_ = StateName(current_state);
                 if (current_state == SessionState::Streaming) {
@@ -1309,6 +1550,128 @@ std::string DeviceEngine::SnapshotJson() const
          << "\"inputCapabilities\":" << host_capabilities_.input_capabilities << ","
          << "\"error\":\"" << last_error_ << "\""
          << "}";
+    return json.str();
+}
+
+std::string DeviceEngine::TouchBarStateJson() const
+{
+    std::lock_guard lock(mutex_);
+    const std::uint64_t now_us = static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+    std::ostringstream json;
+    json << "{"
+         << "\"version\":" << touchbar_version_ << ","
+         << "\"mediaVersion\":" << tb_media_version_ << ","
+         << "\"artVersion\":" << tb_art_version_ << ","
+         << "\"spectrumVersion\":" << tb_spectrum_version_ << ","
+         << "\"supported\":" << ((host_capabilities_.input_capabilities & protocol::kInputCapTouchBar) != 0 ? "true" : "false") << ","
+         << "\"grantedMask\":" << touchbar_granted_mask_ << ","
+         << "\"deviceNowUs\":" << now_us << ","
+         << "\"clockOffsetUs\":" << clock_offset_us_ << ",";
+
+    if (tb_system_.has_value()) {
+        const auto &s = *tb_system_;
+        json << "\"system\":{"
+             << "\"appCategory\":" << static_cast<int>(s.app_category) << ","
+             << "\"stateFlags\":" << s.state_flags << ","
+             << "\"volumePct\":" << static_cast<int>(s.volume_pct) << ","
+             << "\"brightnessPct\":" << static_cast<int>(s.brightness_pct) << ","
+             << "\"cpuPct\":" << static_cast<int>(s.cpu_pct) << ","
+             << "\"memPct\":" << static_cast<int>(s.mem_pct) << ","
+             << "\"batteryPct\":" << static_cast<int>(s.battery_pct) << ","
+             << "\"imeMode\":" << static_cast<int>(s.ime_mode) << ","
+             << "\"hostEpochMs\":" << s.host_epoch_ms << ","
+             << "\"appId\":\"" << JsonEscape(s.app_id) << "\","
+             << "\"appName\":\"" << JsonEscape(s.app_name) << "\","
+             << "\"imeLabel\":\"" << JsonEscape(s.ime_label) << "\""
+             << "},";
+    } else {
+        json << "\"system\":null,";
+    }
+
+    if (tb_media_.has_value()) {
+        const auto &m = *tb_media_;
+        json << "\"media\":{"
+             << "\"version\":" << tb_media_version_ << ","
+             << "\"playbackState\":" << static_cast<int>(m.playback_state) << ","
+             << "\"mediaFlags\":" << m.media_flags << ","
+             << "\"trackId\":" << m.track_id << ","
+             << "\"durationMs\":" << m.duration_ms << ","
+             << "\"positionMs\":" << m.position_ms << ","
+             << "\"playbackRateX1000\":" << m.playback_rate_x1000 << ","
+             << "\"anchorHostUs\":" << m.anchor_host_us << ","
+             << "\"rxDeviceUs\":" << tb_media_rx_us_ << ","
+             << "\"title\":\"" << JsonEscape(m.title) << "\","
+             << "\"artist\":\"" << JsonEscape(m.artist) << "\","
+             << "\"album\":\"" << JsonEscape(m.album) << "\","
+             << "\"sourceApp\":\"" << JsonEscape(m.source_app) << "\""
+             << "},";
+    } else {
+        json << "\"media\":null,";
+    }
+
+    if (tb_lyric_.has_value()) {
+        const auto &l = *tb_lyric_;
+        json << "\"lyric\":{"
+             << "\"flags\":" << static_cast<int>(l.lyric_flags) << ","
+             << "\"trackId\":" << l.track_id << ","
+             << "\"lineIndex\":" << l.line_index << ","
+             << "\"startMs\":" << l.line_start_ms << ","
+             << "\"endMs\":" << l.line_end_ms << ","
+             << "\"text\":\"" << JsonEscape(l.text) << "\","
+             << "\"sub\":\"" << JsonEscape(l.sub_text) << "\","
+             << "\"next\":\"" << JsonEscape(l.next_text) << "\","
+             << "\"words\":[";
+        for (std::size_t i = 0; i < l.word_spans.size(); ++i) {
+            if (i > 0) json << ",";
+            json << "[" << l.word_spans[i].offset_ms << ","
+                 << static_cast<int>(l.word_spans[i].duration_x10_ms) << ","
+                 << static_cast<int>(l.word_spans[i].utf8_byte_len) << "]";
+        }
+        json << "]},";
+    } else {
+        json << "\"lyric\":null,";
+    }
+
+    if (tb_art_.has_value()) {
+        const auto &a = *tb_art_;
+        const char *mime = a.image_format == protocol::TouchBarArtFormat::WebP
+                               ? "image/webp"
+                               : (a.image_format == protocol::TouchBarArtFormat::Png
+                                      ? "image/png"
+                                      : "image/jpeg");
+        json << "\"art\":{"
+             << "\"version\":" << tb_art_version_ << ","
+             << "\"trackId\":" << a.track_id << ","
+             << "\"r\":" << static_cast<int>(a.accent_r) << ","
+             << "\"g\":" << static_cast<int>(a.accent_g) << ","
+             << "\"b\":" << static_cast<int>(a.accent_b) << ","
+             << "\"dataUri\":\"data:" << mime << ";base64," << tb_art_base64_ << "\""
+             << "},";
+    } else {
+        json << "\"art\":null,";
+    }
+
+    if (tb_spectrum_.has_value()) {
+        const auto &sp = *tb_spectrum_;
+        json << "\"spectrum\":{"
+             << "\"version\":" << tb_spectrum_version_ << ","
+             << "\"seq\":" << sp.frame_seq << ","
+             << "\"peak\":" << static_cast<int>(sp.peak_level) << ","
+             << "\"silent\":" << ((sp.flags & protocol::kTbSpectrumFlagSilent) != 0 ? "true" : "false") << ","
+             << "\"bands\":[";
+        for (std::size_t i = 0; i < sp.bands.size(); ++i) {
+            if (i > 0) json << ",";
+            json << static_cast<int>(sp.bands[i]);
+        }
+        json << "]}";
+    } else {
+        json << "\"spectrum\":null";
+    }
+
+    json << "}";
     return json.str();
 }
 

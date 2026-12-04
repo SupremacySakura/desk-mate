@@ -118,6 +118,7 @@ HostController::HostController(HostOptions options, std::string settings_path)
       }
     }
   }
+  touch_bar_.set_spectrum_interest_callback([this] { sync_audio_capture(); });
 }
 
 HostController::~HostController() { stop(); }
@@ -158,6 +159,7 @@ void HostController::stop() {
     started_ = false;
   }
   stop_service_internal();
+  touch_bar_.stop();
 }
 
 void HostController::start_service_internal() {
@@ -284,6 +286,7 @@ void HostController::stop_service_internal() {
     if (ch->injector != nullptr) {
       ch->injector->reset();
     }
+    touch_bar_.on_link_disconnected(ch->link_id);
   }
   vdd_.destroy_all();
   invalidate_vdd_status();

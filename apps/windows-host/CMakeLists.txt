@@ -50,6 +50,7 @@ if(WIN32)
         src/host_controller_media.cpp
         src/host_controller_actions.cpp
         src/input_injector.cpp
+        src/touchbar_coordinator.cpp
         src/trackpad_engine.cpp
         src/studio_ui.cpp
         src/studio_ui_glyph.cpp
@@ -88,6 +89,8 @@ if(WIN32)
         winhttp
         setupapi
         cfgmgr32
+        imm32
+        windowscodecs
         ole32
         oleaut32
         user32

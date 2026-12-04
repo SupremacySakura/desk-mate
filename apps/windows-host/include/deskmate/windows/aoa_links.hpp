@@ -67,6 +67,12 @@ struct PendingAudio {
   std::uint64_t pts_us{};
 };
 
+struct PendingTouchBar {
+  deskmate::protocol::ControlOpcode opcode{
+      deskmate::protocol::ControlOpcode::TouchBarSystemState};
+  std::vector<std::uint8_t> body;
+};
+
 class LinkSession {
  public:
   virtual ~LinkSession() = default;
@@ -85,8 +91,17 @@ class LinkSession {
     (void)pcm;
     (void)pts_us;
   }
+  virtual void submit_touch_bar(deskmate::protocol::ControlOpcode opcode,
+                                std::vector<std::uint8_t> body) {
+    (void)opcode;
+    (void)body;
+  }
   [[nodiscard]] virtual std::vector<deskmate::protocol::InputEvent>
   take_input() = 0;
+  [[nodiscard]] virtual std::vector<deskmate::protocol::ReceivedTouchBarMessage>
+  take_touch_bar_messages() {
+    return {};
+  }
   [[nodiscard]] virtual std::uint32_t take_keyframe_request() = 0;
   // True when a frame was dropped mid-GOP and the capture side must emit a
   // fresh IDR before any further P-frame can be decoded by the device.

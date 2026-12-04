@@ -51,6 +51,12 @@ public:
 
     void NoteLifecycle(const std::string &event);
     bool SetWorkMode(int mode);
+    bool SendTouchBarSubscribe(std::uint16_t feature_mask, std::uint8_t flags,
+                               std::uint8_t spectrum_hz,
+                               std::uint8_t spectrum_bands);
+    bool SendTouchBarAction(std::uint8_t action_kind, std::int32_t param_i32,
+                            const std::string &payload);
+    std::string TouchBarStateJson() const;
     void SetPreferredCodec(const std::string &codec);
     void SetPreferredRefreshHz(int encoded_hz);
     void SetPreferredResolution(int width, int height);
@@ -71,6 +77,7 @@ private:
     void RecoverDecoder(const char *reason);
     void DrainVideo();
     void DrainAudio();
+    void DrainTouchBar();
     void PumpTimer();
 
     mutable std::mutex mutex_;
@@ -127,8 +134,24 @@ private:
     int work_mode_ = 1;
     protocol::HostCapabilities host_capabilities_{};
     double link_rtt_ms_ = -1.0;
+    std::int64_t clock_offset_us_ = 0;
     std::chrono::steady_clock::time_point last_clock_sync_{};
     VideoDecoder::Stats decoder_stats_{};
+
+    std::atomic<bool> has_pending_touchbar_{false};
+    std::deque<protocol::ReceivedTouchBarMessage> touchbar_outbound_queue_;
+    std::uint64_t touchbar_version_ = 0;
+    std::uint64_t tb_media_version_ = 0;
+    std::uint64_t tb_art_version_ = 0;
+    std::uint64_t tb_spectrum_version_ = 0;
+    std::uint16_t touchbar_granted_mask_ = 0;
+    std::optional<protocol::TouchBarSystemStateMessage> tb_system_;
+    std::optional<protocol::TouchBarMediaStateMessage> tb_media_;
+    std::uint64_t tb_media_rx_us_ = 0;
+    std::optional<protocol::TouchBarLyricStateMessage> tb_lyric_;
+    std::optional<protocol::TouchBarMediaArtMessage> tb_art_;
+    std::string tb_art_base64_;
+    std::optional<protocol::TouchBarSpectrumMessage> tb_spectrum_;
 };
 
 }  // namespace deskmate::device

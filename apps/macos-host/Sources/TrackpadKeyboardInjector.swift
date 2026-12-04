@@ -278,12 +278,13 @@ final class QuartzTrackpadSurfaceState {
         displayBounds: CGRect,
         sink: TouchInputSink,
         clientNow: TimeInterval,
-        hostNow: TimeInterval? = nil
+        hostNow: TimeInterval? = nil,
+        surfaceWidthMm: Double = 120.0
     ) -> Bool {
         let effectiveHostNow = hostNow ?? clientNow
         if event.dx > 0.25 && event.dx < 4.5 {
-            activeWidthMm = 120.0
-            activeHeightMm = min(max(120.0 / Double(event.dx), 40.0), 140.0)
+            activeWidthMm = max(40.0, surfaceWidthMm)
+            activeHeightMm = min(max(activeWidthMm / Double(event.dx), 40.0), activeWidthMm * 1.2)
         }
         if event.dy >= 0.4 && event.dy <= 4.0 {
             pointerSpeedMultiplier = Double(event.dy)

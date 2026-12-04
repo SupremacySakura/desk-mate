@@ -22,4 +22,17 @@ export const setPreferredRefreshHz: (refreshHz: number) => boolean;
 export const setPreferredResolution: (width: number, height: number) => boolean;
 export const setDisplayMetrics: (width: number, height: number, refreshHz: number) => boolean;
 export const setTouchEnabled: (enabled: boolean) => boolean;
+export const setDisplayTrackpadTuning: (pointerSpeed: number, scrollSpeed: number) => boolean;
 export const snapshotJson: () => string;
+export const touchBarSubscribe: (
+  featureMask: number,
+  flags: number,
+  spectrumHz: number,
+  spectrumBands: number
+) => boolean;
+export const touchBarAction: (
+  actionKind: number,
+  paramI32: number,
+  payload: string
+) => boolean;
+export const touchBarStateJson: () => string;

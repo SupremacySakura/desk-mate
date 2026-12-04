@@ -105,6 +105,10 @@ struct HostSession::Impl final : EndpointCore {
       handle_set_work_mode(header, message);
       return;
     }
+    if (is_touch_bar_opcode(message.opcode)) {
+      handle_touch_bar_control(message);
+      return;
+    }
     if (message.opcode == ControlOpcode::RequestIdr) {
       const auto recovery_id = decode_recovery_id(message.body);
       const auto stream = negotiated_stream();
@@ -212,6 +216,38 @@ struct HostSession::Impl final : EndpointCore {
     std::vector<InputEvent> events;
     events.swap(input_events_);
     return events;
+  }
+
+  void handle_touch_bar_control(const ControlMessage& message) {
+    if (state() != SessionState::Streaming) {
+      return;
+    }
+    constexpr std::size_t kMaxQueuedTouchBarMessages = 64;
+    if (received_touch_bar_messages_.size() >= kMaxQueuedTouchBarMessages) {
+      received_touch_bar_messages_.erase(received_touch_bar_messages_.begin());
+    }
+    received_touch_bar_messages_.push_back(
+        ReceivedTouchBarMessage{message.opcode, message.body});
+  }
+
+  SessionCommandStatus send_touch_bar_message(
+      ControlOpcode opcode, std::span<const std::uint8_t> body) {
+    if (is_terminal() || state() != SessionState::Streaming ||
+        !negotiated_stream().has_value()) {
+      return SessionCommandStatus::InvalidState;
+    }
+    if (!is_touch_bar_opcode(opcode) || body.size() > kMaxNonVideoPayload - 10) {
+      return SessionCommandStatus::InvalidArgument;
+    }
+    queue_control(opcode, 0, negotiated_stream()->config_id,
+                  std::vector<std::uint8_t>(body.begin(), body.end()), 0);
+    return SessionCommandStatus::Ok;
+  }
+
+  std::vector<ReceivedTouchBarMessage> take_touch_bar_messages() {
+    std::vector<ReceivedTouchBarMessage> messages;
+    messages.swap(received_touch_bar_messages_);
+    return messages;
   }
 
   void process_clock(const Header& header,
@@ -1221,6 +1257,7 @@ struct HostSession::Impl final : EndpointCore {
   std::set<std::uint32_t> retired_config_ids_;
   std::vector<InputEvent> input_events_;
   std::uint64_t input_events_dropped_{};
+  std::vector<ReceivedTouchBarMessage> received_touch_bar_messages_;
   HostSendScheduler scheduler_;
 };
 
@@ -1323,6 +1360,13 @@ AudioSendStatus HostSession::send_audio_frame(const AudioFrame& frame,
 }
 std::vector<InputEvent> HostSession::take_input_events() {
   return impl_->take_input_events();
+}
+SessionCommandStatus HostSession::send_touch_bar_message(
+    ControlOpcode opcode, std::span<const std::uint8_t> body) {
+  return impl_->send_touch_bar_message(opcode, body);
+}
+std::vector<ReceivedTouchBarMessage> HostSession::take_touch_bar_messages() {
+  return impl_->take_touch_bar_messages();
 }
 
 }  // namespace deskmate::protocol

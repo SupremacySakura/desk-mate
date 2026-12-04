@@ -301,6 +301,71 @@ int32_t dm_bridge_take_input(DMBridge *bridge, DMInputEvent *out,
   return dm_bridge_take_input_for_link(bridge, link->link_id, out, capacity);
 }
 
+int32_t dm_bridge_send_touch_bar_for_link(DMBridge *bridge, uint64_t link_id,
+                                          uint8_t opcode, const uint8_t *body,
+                                          size_t body_len) {
+  if (bridge == nullptr || body_len > deskmate::protocol::kMaxNonVideoPayload - 10) {
+    return -1;
+  }
+  const auto op = static_cast<deskmate::protocol::ControlOpcode>(opcode);
+  if (!deskmate::protocol::is_touch_bar_opcode(op)) {
+    return -1;
+  }
+  auto link = find_link(bridge, link_id);
+  if (link == nullptr) {
+    return -1;
+  }
+  {
+    std::lock_guard lock(link->touch_bar_mutex);
+    if (op == deskmate::protocol::ControlOpcode::TouchBarSpectrum) {
+      for (auto &existing : link->pending_touch_bar_tx) {
+        if (existing.opcode == op) {
+          existing.body.assign(body, body + body_len);
+          link->wake_cv.notify_one();
+          return 0;
+        }
+      }
+    }
+    if (link->pending_touch_bar_tx.size() >= 64) {
+      link->pending_touch_bar_tx.pop_front();
+    }
+    deskmate::protocol::ReceivedTouchBarMessage msg;
+    msg.opcode = op;
+    if (body != nullptr && body_len > 0) {
+      msg.body.assign(body, body + body_len);
+    }
+    link->pending_touch_bar_tx.push_back(std::move(msg));
+  }
+  link->wake_cv.notify_one();
+  return 0;
+}
+
+int32_t dm_bridge_take_touch_bar_for_link(DMBridge *bridge, uint64_t link_id,
+                                          uint8_t *opcode_out,
+                                          uint8_t *body_out, size_t body_cap,
+                                          size_t *body_len_out) {
+  if (bridge == nullptr || opcode_out == nullptr || body_len_out == nullptr) {
+    return 0;
+  }
+  auto link = find_link(bridge, link_id);
+  if (link == nullptr) {
+    return 0;
+  }
+  std::lock_guard lock(link->touch_bar_mutex);
+  if (link->pending_touch_bar_rx.empty()) {
+    return 0;
+  }
+  const auto msg = std::move(link->pending_touch_bar_rx.front());
+  link->pending_touch_bar_rx.pop_front();
+  *opcode_out = static_cast<uint8_t>(msg.opcode);
+  const size_t copy_len = std::min(body_cap, msg.body.size());
+  if (body_out != nullptr && copy_len > 0) {
+    std::memcpy(body_out, msg.body.data(), copy_len);
+  }
+  *body_len_out = copy_len;
+  return 1;
+}
+
 int32_t dm_bridge_needs_keyframe_for_link(DMBridge *bridge, uint64_t link_id) {
   auto link = find_link(bridge, link_id);
   return link != nullptr && link->needs_keyframe.load() ? 1 : 0;

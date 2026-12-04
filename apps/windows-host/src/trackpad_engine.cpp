@@ -231,6 +231,7 @@ double OneEuroFilter1D::filter(double value, double dt_seconds) noexcept {
 TrackpadEngine::TrackpadEngine(TouchInputSink* sink, TrackpadEngineConfig config)
     : sink_(sink),
       config_(config),
+      surface_width_mm_(std::max(40.0, config.width_mm)),
       active_width_mm_(std::max(40.0, config.width_mm)),
       active_height_mm_(std::max(30.0, config.height_mm)),
       filter_x_(config.one_euro_min_cutoff, config.one_euro_beta,
@@ -240,6 +241,7 @@ TrackpadEngine::TrackpadEngine(TouchInputSink* sink, TrackpadEngineConfig config
 
 void TrackpadEngine::set_config(TrackpadEngineConfig config) {
   config_ = config;
+  surface_width_mm_ = std::max(40.0, config.width_mm);
   active_width_mm_ = std::max(40.0, config.width_mm);
   active_height_mm_ = std::max(30.0, config.height_mm);
   filter_x_ = OneEuroFilter1D(config.one_euro_min_cutoff, config.one_euro_beta,
@@ -269,9 +271,10 @@ double TrackpadEngine::mm_distance(float x1, float y1, float x2,
 
 void TrackpadEngine::update_aspect_if_present(float dx_field) noexcept {
   if (dx_field > 0.25F && dx_field < 4.5F) {
-    active_width_mm_ = std::max(40.0, config_.width_mm);
-    active_height_mm_ = std::clamp(
-        active_width_mm_ / static_cast<double>(dx_field), 40.0, 140.0);
+    active_width_mm_ = std::max(40.0, surface_width_mm_);
+    active_height_mm_ =
+        std::clamp(active_width_mm_ / static_cast<double>(dx_field), 40.0,
+                   active_width_mm_ * 1.2);
   }
 }
 

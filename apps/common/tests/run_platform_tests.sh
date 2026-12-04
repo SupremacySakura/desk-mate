@@ -52,6 +52,7 @@ build "$BUILD/windows-contract-tests" \
   "$ROOT/apps/windows-host/src/display_topology.cpp" \
   "$ROOT/apps/windows-host/src/host_state.cpp" \
   "$ROOT/apps/windows-host/src/input_injector.cpp" \
+  "$ROOT/apps/windows-host/src/touchbar_coordinator.cpp" \
   "$ROOT/apps/windows-host/src/trackpad_engine.cpp" \
   "$ROOT/apps/windows-host/src/virtual_display.cpp" \
   "$ROOT/apps/windows-host/src/updater.cpp" \
@@ -75,6 +76,7 @@ build "$BUILD/windows-host-smoke" \
   "$ROOT/apps/windows-host/src/host_controller_actions.cpp" \
   "$ROOT/apps/windows-host/src/host_state.cpp" \
   "$ROOT/apps/windows-host/src/input_injector.cpp" \
+  "$ROOT/apps/windows-host/src/touchbar_coordinator.cpp" \
   "$ROOT/apps/windows-host/src/trackpad_engine.cpp" \
   "$ROOT/apps/windows-host/src/libusb_aoa.cpp" \
   "$ROOT/apps/windows-host/src/libusb_transport.cpp" \

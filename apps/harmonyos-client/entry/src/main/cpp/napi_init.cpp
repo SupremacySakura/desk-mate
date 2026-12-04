@@ -4,6 +4,7 @@
 #include "napi/native_api.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <mutex>
@@ -96,6 +97,7 @@ struct NativeTouchTracker {
 
 std::mutex g_touch_mutex;
 NativeTouchTracker g_touch_tracker;
+std::atomic<std::uint32_t> g_display_trackpad_tuning{0};
 
 void OnSurfaceCreated(OH_NativeXComponent *component, void *window)
 {
@@ -193,9 +195,11 @@ std::vector<QueuedNativeTouch> BuildReleaseAllTouchesLocked(bool cancel)
 void FlushNativeTouchPackets(const std::vector<QueuedNativeTouch> &packets)
 {
     auto &engine = deskmate::device::DeviceEngine::Instance();
+    const std::uint32_t tuning =
+        g_display_trackpad_tuning.load(std::memory_order_relaxed);
     for (const auto &pkt : packets) {
         (void)engine.SendInput(pkt.kind, pkt.slot, pkt.flags, pkt.x, pkt.y,
-                               pkt.dx, pkt.dy, 0);
+                               pkt.dx, pkt.dy, tuning);
     }
 }
 
@@ -661,10 +665,86 @@ napi_value SetDisplayMetrics(napi_env env, napi_callback_info info)
     return Boolean(env, true);
 }
 
+napi_value SetDisplayTrackpadTuning(napi_env env, napi_callback_info info)
+{
+    std::size_t argc = 2;
+    napi_value argv[2] = {nullptr};
+    if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) != napi_ok ||
+        argc < 2) {
+        return Boolean(env, false);
+    }
+    double pointer_speed = 0.0;
+    double scroll_speed = 0.0;
+    if (napi_get_value_double(env, argv[0], &pointer_speed) != napi_ok ||
+        napi_get_value_double(env, argv[1], &scroll_speed) != napi_ok) {
+        return Boolean(env, false);
+    }
+    const double clamped_ptr = std::clamp(pointer_speed, 0.4, 4.0);
+    const double clamped_scroll = std::clamp(scroll_speed, 0.25, 4.0);
+    const auto ptr_u16 = static_cast<std::uint32_t>(std::lround(clamped_ptr * 1000.0));
+    const auto scroll_u16 = static_cast<std::uint32_t>(std::lround(clamped_scroll * 1000.0));
+    g_display_trackpad_tuning.store((ptr_u16 << 16) | (scroll_u16 & 0xFFFFU),
+                                    std::memory_order_relaxed);
+    return Boolean(env, true);
+}
+
 napi_value SnapshotJson(napi_env env, napi_callback_info)
 {
     return String(env,
                   deskmate::device::DeviceEngine::Instance().SnapshotJson());
+}
+
+napi_value TouchBarSubscribe(napi_env env, napi_callback_info info)
+{
+    std::size_t argc = 4;
+    napi_value argv[4] = {nullptr};
+    if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) != napi_ok ||
+        argc < 4) {
+        return Boolean(env, false);
+    }
+    std::int32_t feature_mask = 0;
+    std::int32_t flags = 0;
+    std::int32_t spectrum_hz = 24;
+    std::int32_t spectrum_bands = 16;
+    if (napi_get_value_int32(env, argv[0], &feature_mask) != napi_ok ||
+        napi_get_value_int32(env, argv[1], &flags) != napi_ok ||
+        napi_get_value_int32(env, argv[2], &spectrum_hz) != napi_ok ||
+        napi_get_value_int32(env, argv[3], &spectrum_bands) != napi_ok) {
+        return Boolean(env, false);
+    }
+    return Boolean(
+        env, deskmate::device::DeviceEngine::Instance().SendTouchBarSubscribe(
+                 static_cast<std::uint16_t>(feature_mask),
+                 static_cast<std::uint8_t>(flags),
+                 static_cast<std::uint8_t>(spectrum_hz),
+                 static_cast<std::uint8_t>(spectrum_bands)));
+}
+
+napi_value TouchBarAction(napi_env env, napi_callback_info info)
+{
+    std::size_t argc = 3;
+    napi_value argv[3] = {nullptr};
+    if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) != napi_ok ||
+        argc < 3) {
+        return Boolean(env, false);
+    }
+    std::int32_t action_kind = 0;
+    std::int32_t param_i32 = 0;
+    std::string payload;
+    if (napi_get_value_int32(env, argv[0], &action_kind) != napi_ok ||
+        napi_get_value_int32(env, argv[1], &param_i32) != napi_ok ||
+        !ReadString(env, argv[2], payload)) {
+        return Boolean(env, false);
+    }
+    return Boolean(
+        env, deskmate::device::DeviceEngine::Instance().SendTouchBarAction(
+                 static_cast<std::uint8_t>(action_kind), param_i32, payload));
+}
+
+napi_value TouchBarStateJson(napi_env env, napi_callback_info)
+{
+    return String(
+        env, deskmate::device::DeviceEngine::Instance().TouchBarStateJson());
 }
 
 napi_value SetTouchEnabled(napi_env env, napi_callback_info info)
@@ -751,8 +831,16 @@ napi_value Init(napi_env env, napi_value exports)
          nullptr, napi_default, nullptr},
         {"setTouchEnabled", nullptr, SetTouchEnabled, nullptr, nullptr, nullptr,
          napi_default, nullptr},
+        {"setDisplayTrackpadTuning", nullptr, SetDisplayTrackpadTuning, nullptr,
+         nullptr, nullptr, napi_default, nullptr},
         {"snapshotJson", nullptr, SnapshotJson, nullptr, nullptr, nullptr,
          napi_default, nullptr},
+        {"touchBarSubscribe", nullptr, TouchBarSubscribe, nullptr, nullptr,
+         nullptr, napi_default, nullptr},
+        {"touchBarAction", nullptr, TouchBarAction, nullptr, nullptr, nullptr,
+         napi_default, nullptr},
+        {"touchBarStateJson", nullptr, TouchBarStateJson, nullptr, nullptr,
+         nullptr, napi_default, nullptr},
     };
     if (napi_define_properties(env, exports,
                                sizeof(properties) / sizeof(properties[0]),

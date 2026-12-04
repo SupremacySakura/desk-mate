@@ -79,6 +79,10 @@ struct DeviceSession::Impl final : EndpointCore {
       handle_set_work_mode(header, message);
       return;
     }
+    if (is_touch_bar_opcode(message.opcode)) {
+      handle_touch_bar_control(message);
+      return;
+    }
     if (message.opcode == ControlOpcode::StreamPrepare) {
       handle_stream_prepare(header, message);
       return;
@@ -709,6 +713,44 @@ struct DeviceSession::Impl final : EndpointCore {
     return host_capabilities_;
   }
 
+  void handle_touch_bar_control(const ControlMessage& message) {
+    if (state() != SessionState::Streaming) {
+      return;
+    }
+    if (message.opcode == ControlOpcode::TouchBarSpectrum) {
+      for (auto& existing : received_touch_bar_messages_) {
+        if (existing.opcode == ControlOpcode::TouchBarSpectrum) {
+          existing.body = message.body;
+          return;
+        }
+      }
+    }
+    constexpr std::size_t kMaxQueuedTouchBarMessages = 64;
+    if (received_touch_bar_messages_.size() >= kMaxQueuedTouchBarMessages) {
+      received_touch_bar_messages_.erase(received_touch_bar_messages_.begin());
+    }
+    received_touch_bar_messages_.push_back(
+        ReceivedTouchBarMessage{message.opcode, message.body});
+  }
+
+  SessionCommandStatus send_touch_bar_message(
+      ControlOpcode opcode, std::span<const std::uint8_t> body) {
+    if (is_terminal() || state() != SessionState::Streaming ||
+        !negotiated_stream().has_value()) {
+      return SessionCommandStatus::InvalidState;
+    }
+    if (!is_touch_bar_opcode(opcode) || body.size() > kMaxNonVideoPayload - 10) {
+      return SessionCommandStatus::InvalidArgument;
+    }
+    queue_control(opcode, 0, negotiated_stream()->config_id,
+                  std::vector<std::uint8_t>(body.begin(), body.end()), 0);
+    return SessionCommandStatus::Ok;
+  }
+
+  std::vector<ReceivedTouchBarMessage> take_touch_bar_messages() {
+    return std::exchange(received_touch_bar_messages_, {});
+  }
+
   std::uint64_t attach_surface() {
     if (surface_ == nullptr) {
       return 0;
@@ -1003,6 +1045,7 @@ struct DeviceSession::Impl final : EndpointCore {
   std::uint64_t input_events_sent_{};
   WorkMode work_mode_{WorkMode::ExtendedDisplay};
   HostCapabilities host_capabilities_{};
+  std::vector<ReceivedTouchBarMessage> received_touch_bar_messages_;
 };
 
 DeviceSession::DeviceSession(ByteIo& io, MonotonicClock& clock,
@@ -1063,6 +1106,13 @@ SessionCommandStatus DeviceSession::send_input(const InputEvent& event) {
 }
 SessionCommandStatus DeviceSession::request_work_mode(WorkMode mode) {
   return impl_->request_work_mode(mode);
+}
+SessionCommandStatus DeviceSession::send_touch_bar_message(
+    ControlOpcode opcode, std::span<const std::uint8_t> body) {
+  return impl_->send_touch_bar_message(opcode, body);
+}
+std::vector<ReceivedTouchBarMessage> DeviceSession::take_touch_bar_messages() {
+  return impl_->take_touch_bar_messages();
 }
 WorkMode DeviceSession::work_mode() const { return impl_->work_mode(); }
 HostCapabilities DeviceSession::host_capabilities() const {

@@ -271,6 +271,11 @@ void teardown_link(const std::shared_ptr<DeviceLink> &link) {
     link->pending_inputs.clear();
   }
   {
+    std::lock_guard lock(link->touch_bar_mutex);
+    link->pending_touch_bar_tx.clear();
+    link->pending_touch_bar_rx.clear();
+  }
+  {
     std::lock_guard lock(link->video_mutex);
     link->video_queue.clear();
     link->audio_queue.clear();
@@ -373,6 +378,15 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
             audio_batch.swap(link->audio_queue);
             link->rx_wakeup = false;
           }
+          std::deque<deskmate::protocol::ReceivedTouchBarMessage> tb_tx_batch;
+          {
+            std::lock_guard tb_lock(link->touch_bar_mutex);
+            tb_tx_batch.swap(link->pending_touch_bar_tx);
+          }
+          for (const auto &tb_msg : tb_tx_batch) {
+            (void)link->session->send_touch_bar_message(tb_msg.opcode,
+                                                        tb_msg.body);
+          }
           for (const DeviceLink::PendingAudio &audio : audio_batch) {
             (void)link->session->send_audio_frame(audio.frame, audio.pts_us);
           }
@@ -422,6 +436,16 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
               link->pending_inputs.push_back(event);
             }
             got_new_input = true;
+          }
+          auto tb_rx_batch = link->session->take_touch_bar_messages();
+          if (!tb_rx_batch.empty()) {
+            std::lock_guard tb_lock(link->touch_bar_mutex);
+            for (auto &tb_msg : tb_rx_batch) {
+              if (link->pending_touch_bar_rx.size() >= 64) {
+                link->pending_touch_bar_rx.pop_front();
+              }
+              link->pending_touch_bar_rx.push_back(std::move(tb_msg));
+            }
           }
           if (!terminal) {
             std::uint32_t keyframe_id = 0;

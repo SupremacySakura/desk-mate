@@ -83,6 +83,15 @@ int32_t dm_bridge_take_input(DMBridge *bridge, DMInputEvent *out, int32_t capaci
 int32_t dm_bridge_take_input_for_link(DMBridge *bridge, uint64_t link_id,
                                       DMInputEvent *out, int32_t capacity);
 
+/* Sends or receives a Touch Bar control payload (opcode 0x10..0x17) for a link. */
+int32_t dm_bridge_send_touch_bar_for_link(DMBridge *bridge, uint64_t link_id,
+                                          uint8_t opcode, const uint8_t *body,
+                                          size_t body_len);
+int32_t dm_bridge_take_touch_bar_for_link(DMBridge *bridge, uint64_t link_id,
+                                          uint8_t *opcode_out,
+                                          uint8_t *body_out, size_t body_cap,
+                                          size_t *body_len_out);
+
 /* Non-zero when the scheduler asked for a fresh IDR. */
 int32_t dm_bridge_needs_keyframe(DMBridge *bridge);
 int32_t dm_bridge_needs_keyframe_for_link(DMBridge *bridge, uint64_t link_id);

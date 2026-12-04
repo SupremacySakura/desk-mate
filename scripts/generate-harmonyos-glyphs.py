@@ -34,6 +34,7 @@ OUTPUT_PATH = (
 )
 
 VIEWBOX = (0.0, 0.0, 24.0, 24.0)
+EXPECTED_ICON_COUNT = 40
 STYLE_KEYS = (
     "fill",
     "stroke",
@@ -302,8 +303,8 @@ def load_manifest() -> List[str]:
         fail(f"manifest stroke changed: expected {expected_stroke}, got {stroke}")
 
     names = [icon["name"] for icon in manifest.get("icons", [])]
-    if len(names) != 28:
-        fail(f"expected 28 icons in manifest, found {len(names)}")
+    if len(names) != EXPECTED_ICON_COUNT:
+        fail(f"expected {EXPECTED_ICON_COUNT} icons in manifest, found {len(names)}")
     if len(set(names)) != len(names):
         fail("manifest contains duplicate icon names")
     return names

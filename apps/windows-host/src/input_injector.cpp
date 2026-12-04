@@ -46,7 +46,7 @@ std::string touch_mode_display_name(TouchInputMode mode) {
     case TouchInputMode::NativeTouch:
       return "原生屏幕触控 (实验性)";
     case TouchInputMode::VirtualTrackpad:
-      return "虚拟触控板 (实验性)";
+      return "虚拟触控板";
     case TouchInputMode::CompatibleGestures:
       return "兼容手势映射";
     case TouchInputMode::SingleTouchOnly:
@@ -74,7 +74,7 @@ std::string touch_mode_summary_text(TouchInputMode mode) {
     case TouchInputMode::NativeTouch:
       return "将客户端触点通过 Windows 触摸注入传给应用，支持最多 10 个独立触点；不可用时自动采用兼容手势映射。";
     case TouchInputMode::VirtualTrackpad:
-      return "将客户端触控作为相对触控板输入，用于操作指针、拖拽和执行 Windows 桌面手势。";
+      return "与键鼠模式同款物理触控板引擎：支持单指精准移动/轻拍拖拽、双指 120 Hz 惯性滚动/右键/捏合与三指拖移手势。";
     case TouchInputMode::CompatibleGestures:
       return "将客户端触控映射为鼠标操作与 Windows 系统快捷键。";
     case TouchInputMode::SingleTouchOnly:
@@ -99,8 +99,8 @@ std::vector<std::string> touch_mode_trackpad_guidance(TouchInputMode mode) {
     return {};
   }
   return {
-      "单指快速轻点为左键点击，双指轻点为右键，双指滑动可上下/水平滚动。",
-      "单指长按约 0.36 秒后移动即可锁存左键拖拽，抬手自动松开。",
+      "单指相对移动/轻点左键/双击轻拍拖拽，双指轻点右键、惯性滚动与捏合缩放，三指拖移与系统手势。",
+      "可在平板端「系统设置 → 触控板指针/滚动速度」中实时调校灵敏度。",
   };
 }
 
@@ -535,6 +535,11 @@ void InputInjector::set_target(InjectorTarget target) {
   reset();
 }
 
+bool InputInjector::primary_down() const {
+  return primary_down_ ||
+         (trackpad_ != nullptr && trackpad_->left_button_held());
+}
+
 void InputInjector::set_mode(TouchInputMode mode) {
   if (mode == mode_) {
     return;
@@ -625,6 +630,9 @@ bool InputInjector::inject(const deskmate::protocol::InputEvent& event,
 
   if (event.kind == InputKind::Key ||
       (event.flags & deskmate::protocol::kInputFlagTrackpadSurface) != 0) {
+    if (trackpad_ != nullptr && event.kind != InputKind::Key) {
+      trackpad_->set_surface_width_mm(120.0);
+    }
     const bool ok =
         trackpad_ != nullptr && trackpad_->process_event(event, now);
     ok ? ++injected_ : ++dropped_;
@@ -634,6 +642,29 @@ bool InputInjector::inject(const deskmate::protocol::InputEvent& event,
   if (target_.width <= 0 || target_.height <= 0) {
     ++dropped_;
     return false;
+  }
+
+  if (mode_ == TouchInputMode::VirtualTrackpad) {
+    deskmate::protocol::InputEvent adapted = event;
+    adapted.flags = static_cast<std::uint16_t>(
+        adapted.flags | deskmate::protocol::kInputFlagTrackpadSurface);
+    adapted.dx = static_cast<float>(target_.width) /
+                 static_cast<float>(std::max(1, target_.height));
+    const std::uint32_t pointer_wire = (event.keycode >> 16) & 0xFFFFU;
+    const std::uint32_t scroll_wire = event.keycode & 0xFFFFU;
+    adapted.dy = (pointer_wire >= 400U && pointer_wire <= 4000U)
+                     ? (static_cast<float>(pointer_wire) / 1000.0F)
+                     : 0.0F;
+    adapted.keycode =
+        (scroll_wire >= 250U && scroll_wire <= 4000U) ? scroll_wire : 0U;
+    if (trackpad_ != nullptr) {
+      // Full-screen tablet display is ~1.9x wider than the half-width keyboard trackpad box.
+      trackpad_->set_surface_width_mm(230.0);
+    }
+    const bool ok =
+        trackpad_ != nullptr && trackpad_->process_event(adapted, now);
+    ok ? ++injected_ : ++dropped_;
+    return ok;
   }
 
   const bool is_multitouch =
@@ -723,23 +754,7 @@ void InputInjector::tick(double now_seconds) {
       }
       break;
     case TouchInputMode::VirtualTrackpad:
-      if (has_pending_single_ && !trackpad_latch_dragging_ &&
-          !pending_single_.moved_exceeds_tap &&
-          (now - pending_single_.start_time) >= 0.36) {
-        trackpad_latch_dragging_ = true;
-        int cx = 0;
-        int cy = 0;
-        current_trackpad_cursor(cx, cy);
-        trackpad_cursor_x_ = cx;
-        trackpad_cursor_y_ = cy;
-        has_trackpad_cursor_ = true;
-        sink_->post_mouse(MouseActionKind::LeftDown, cx, cy);
-        single_dragging_ = true;
-        primary_down_ = true;
-        last_cursor_x_ = cx;
-        last_cursor_y_ = cy;
-        has_last_cursor_ = true;
-      }
+      // Handled by trackpad_->tick(now) above.
       break;
     case TouchInputMode::SingleTouchOnly:
       break;

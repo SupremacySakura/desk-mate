@@ -431,7 +431,7 @@ extension AppController {
         windowModel.state.hostName.withCString { dm_bridge_set_host_name(bridge, $0) }
         let hidTrackpadAvailable = InputInjector.hasVirtualTrackpadHID
         let trackpadBackend: UInt8 = hidTrackpadAvailable ? 1 : 2
-        dm_bridge_set_host_capabilities(bridge, 1, trackpadBackend, 0x0007)
+        dm_bridge_set_host_capabilities(bridge, 1, trackpadBackend, 0x000F)
         dm_bridge_set_log(bridge, { message, _ in
             guard let message else { return }
             NSLog("DeskMate bridge: %@", String(cString: message))
@@ -512,8 +512,15 @@ extension AppController {
                 let bounds = channel.displaySession?.bounds() ?? CGDisplayBounds(CGMainDisplayID())
                 channel.inputEngine.tick(displayBounds: bounds)
             }
-            guard let bridge,
-                  let capture = channel.capture,
+            guard let bridge else {
+                channel.nextKeyframeRetry = 0
+                continue
+            }
+            if channel.linkID > 0 {
+                TouchBarCoordinator.shared.tickLyricsIfDue(bridge: bridge, linkID: channel.linkID)
+                TouchBarCoordinator.shared.tickSpectrumFallbackIfDue(bridge: bridge, linkID: channel.linkID)
+            }
+            guard let capture = channel.capture,
                   dm_bridge_needs_keyframe_for_link(bridge, channel.linkID) != 0 else {
                 channel.nextKeyframeRetry = 0
                 continue
@@ -552,13 +559,13 @@ extension AppController {
 
     func tick() {
         refreshPermissions()
-        if bridge != nil {
+        if let bridge {
             refreshSnapshotFromBridge()
-            for channel in allActiveChannelsSorted() where channel.linkID > 0 {
-                if let bridge {
-                    drainInput(bridge, for: channel)
-                }
+            let activeLinks = allActiveChannelsSorted().filter { $0.linkID > 0 }
+            for channel in activeLinks {
+                drainInput(bridge, for: channel)
             }
+            TouchBarCoordinator.shared.tick(bridge: bridge, linkIDs: activeLinks.map(\.linkID))
         }
         for channel in allActiveChannelsSorted() {
             if channel.captureWanted && videoEnabled && channel.capture == nil &&

@@ -49,6 +49,9 @@ DeskMate 四端统一 UI 图标集。目标不是“画一套华为图标”，�
 | `display` | 通用显示器、屏幕布局 | 多屏切换、投屏 |
 | `touch` | 触控/点按输入 | 手势密码、指纹识别 |
 | `audio` / `audio-off` | 声音输出、静音 | 麦克风、录音 |
+| `audio-low` | 音量三态的中间档（单道声波） | 麦克风、录音 |
+| `brightness` | 屏幕亮度调节 | 屏幕色温、夜览、护眼模式 |
+| `music` | 音频内容占位（无封面时的回退） | 音量、音频输出 |
 | `permissions` | 权限、锁定 | 加密、密码 |
 | `update` | 检查更新、下载安装 | 云同步 |
 | `diagnostics` | 诊断、健康波形 | 心电图医疗语义 |
@@ -57,6 +60,10 @@ DeskMate 四端统一 UI 图标集。目标不是“画一套华为图标”，�
 | `link` | 抽象连接/链路 | USB、蓝牙、Wi-Fi |
 | `usb` | USB / Type-C 有线链路 | 网络、无线连接 |
 | `power` | 退出、关机、明确的启停开关 | 暂停、休眠 |
+| `screenshot` | 截取当前画面 | 屏幕录制、视频采集 |
+| `play` / `pause` | 媒体播放、媒体暂停 | 启动服务、开始串流、退出关机 |
+| `skip-back` / `skip-forward` | 切换上一首 / 下一首 | 撤销、返回、进入、展开 |
+| `arrow-up` / `arrow-down` / `arrow-left` / `arrow-right` | 键盘方向键键帽 | 展开/收起（chevron）、返回（back）、进入（chevron-right） |
 
 ## 与现有四端的映射
 
@@ -66,6 +73,12 @@ DeskMate 四端统一 UI 图标集。目标不是“画一套华为图标”，�
 | `display` | 设置页「显示与布局」 | 设置页「显示」 | 设置分类「显示」 | 设置分类「显示」 |
 | `touch` | 本机设备行、设置页「触控输入」 | 本机设备行、设置页「触控输入」 | — | — |
 | `audio` / `audio-off` | 设备行、菜单栏弹层、设置页「音频」 | 设备行、设置页「音频」 | — | — |
+| `audio-low` | — | — | Touch Bar 静音键（未静音态） | — |
+| `brightness` | — | — | Touch Bar 亮度键与亮度滑条标签 | — |
+| `screenshot` | — | — | Touch Bar 截屏键 | — |
+| `music` | — | — | Touch Bar 无封面时的专辑占位 | — |
+| `play` / `pause` | — | — | Touch Bar 媒体播停键 | — |
+| `skip-back` / `skip-forward` | — | — | Touch Bar 上一首 / 下一首 | — |
 | `permissions` | 设置页「权限」 | 设置页「环境与驱动」（系统访问隐喻） | — | — |
 | `update` | 设置页「软件更新」 | 设置页「软件更新」 | — | — |
 | `diagnostics` | 设置页「诊断」 | 设置页「诊断」 | — | — |
@@ -74,6 +87,7 @@ DeskMate 四端统一 UI 图标集。目标不是“画一套华为图标”，�
 | `info` | — | — | 设置分类「关于」 | 未知分类回退 |
 | `back` | 设置返回 | 设置返回 | 页面返回、HUD 返回 | 页面返回、HUD 返回 |
 | `chevron-down` / `chevron-up` / `chevron-right` | — | 下拉与弹层；展开/收起 | HUD 展开/收起、主按钮进入 | HUD 展开/收起、设置折叠、主按钮进入 |
+| `arrow-up` / `arrow-down` / `arrow-left` / `arrow-right` | — | — | 键盘方向键键帽 | — |
 | `close` / `more` | 菜单栏弹层关闭、设备 `⋯` | 清除、弹层关闭、设备 `⋯` | — | — |
 | `refresh` / `reconnect` | 侧栏刷新、离线重连 | 侧栏与拓扑刷新、离线重连 | — | — |
 | `power` | 侧栏串流服务启停 | 侧栏串流服务启停 | — | — |

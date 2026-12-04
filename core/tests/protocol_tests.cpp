@@ -1280,6 +1280,146 @@ void test_set_work_mode_and_release_all_round_trip() {
   CHECK((tp_decoded.value().flags & kInputFlagTrackpadSurface) != 0);
 }
 
+void test_touch_bar_protocol_messages_round_trip_and_validation() {
+  using namespace deskmate::protocol;
+
+  const TouchBarSubscribeMessage sub{
+      static_cast<std::uint8_t>(kTouchBarFlagPreferSub | kTouchBarFlagPreferWords),
+      static_cast<std::uint16_t>(kTbFeatSystemState | kTbFeatMediaState |
+                                 kTbFeatLyrics | kTbFeatMediaArt | kTbFeatSpectrum),
+      24, 16, 64, 1};
+  const auto sub_enc = encode_touch_bar_subscribe(sub);
+  CHECK(sub_enc);
+  CHECK_EQ(sub_enc.value().size(), 12U);
+  const auto sub_dec = decode_touch_bar_subscribe(sub_enc.value());
+  CHECK(sub_dec);
+  CHECK(sub_dec.value() == sub);
+
+  ControlMessage ctrl;
+  ctrl.opcode = ControlOpcode::TouchBarSubscribe;
+  ctrl.config_id = 1;
+  ctrl.body = sub_enc.value();
+  const auto ctrl_wire = encode_control_payload(ctrl);
+  CHECK(ctrl_wire);
+  const auto ctrl_dec = decode_control_payload(ctrl_wire.value());
+  CHECK(ctrl_dec);
+  CHECK(ctrl_dec.value().opcode == ControlOpcode::TouchBarSubscribe);
+
+  TouchBarSystemStateMessage sys;
+  sys.app_category = TouchBarAppCategory::Ide;
+  sys.state_flags = kTbSysFlagVolumeValid | kTbSysFlagBrightnessValid | kTbSysFlagBatteryValid;
+  sys.volume_pct = 68;
+  sys.brightness_pct = 82;
+  sys.cpu_pct = 25;
+  sys.mem_pct = 61;
+  sys.battery_pct = 90;
+  sys.ime_mode = TouchBarImeMode::Zh;
+  sys.host_epoch_ms = 1796265000000ULL;
+  sys.app_id = "com.microsoft.VSCode";
+  sys.app_name = "Visual Studio Code";
+  sys.ime_label = "中";
+  const auto sys_enc = encode_touch_bar_system_state(sys);
+  CHECK(sys_enc);
+  const auto sys_dec = decode_touch_bar_system_state(sys_enc.value());
+  CHECK(sys_dec);
+  CHECK(sys_dec.value() == sys);
+
+  TouchBarMediaStateMessage media;
+  media.playback_state = TouchBarPlaybackState::Playing;
+  media.media_flags = kTbMediaFlagHasLyrics | kTbMediaFlagHasArt | kTbMediaFlagCanSeek;
+  media.track_id = 0x12345678U;
+  media.duration_ms = 269000U;
+  media.position_ms = 62400U;
+  media.playback_rate_x1000 = 1000U;
+  media.anchor_host_us = 9876543210ULL;
+  media.title = "晴天";
+  media.artist = "周杰伦";
+  media.album = "叶惠美";
+  media.source_app = "网易云音乐";
+  const auto media_enc = encode_touch_bar_media_state(media);
+  CHECK(media_enc);
+  const auto media_dec = decode_touch_bar_media_state(media_enc.value());
+  CHECK(media_dec);
+  CHECK(media_dec.value() == media);
+
+  TouchBarLyricStateMessage lyric;
+  lyric.lyric_flags = kTbLyricFlagHasWordTiming;
+  lyric.track_id = media.track_id;
+  lyric.line_index = 14;
+  lyric.line_start_ms = 62400;
+  lyric.line_end_ms = 66100;
+  lyric.text = "故事的小黄花 从出生那年就飘着";
+  lyric.sub_text = "";
+  lyric.next_text = "童年的荡秋千 随记忆一直晃到现在";
+  lyric.word_spans = {
+      TouchBarLyricWordSpan{0, 60, 6},
+      TouchBarLyricWordSpan{650, 45, 3},
+      TouchBarLyricWordSpan{1100, 90, 9},
+  };
+  const auto lyric_enc = encode_touch_bar_lyric_state(lyric);
+  CHECK(lyric_enc);
+  const auto lyric_dec = decode_touch_bar_lyric_state(lyric_enc.value());
+  CHECK(lyric_dec);
+  CHECK(lyric_dec.value() == lyric);
+
+  TouchBarLyricStateMessage bad_lyric = lyric;
+  bad_lyric.line_end_ms = 100;
+  CHECK(!encode_touch_bar_lyric_state(bad_lyric));
+
+  TouchBarMediaArtMessage art;
+  art.image_format = TouchBarArtFormat::WebP;
+  art.width = 64;
+  art.height = 64;
+  art.accent_r = 78;
+  art.accent_g = 162;
+  art.accent_b = 255;
+  art.track_id = media.track_id;
+  art.image_bytes = {0x52, 0x49, 0x46, 0x46, 0x10, 0x20, 0x30};
+  const auto art_enc = encode_touch_bar_media_art(art);
+  CHECK(art_enc);
+  const auto art_dec = decode_touch_bar_media_art(art_enc.value());
+  CHECK(art_dec);
+  CHECK(art_dec.value() == art);
+
+  TouchBarMediaArtMessage huge_art = art;
+  huge_art.image_bytes.assign(kTbMaxMediaArtBytes + 1, 0xFF);
+  CHECK(!encode_touch_bar_media_art(huge_art));
+
+  TouchBarSpectrumMessage spec;
+  spec.peak_level = 210;
+  spec.flags = 0;
+  spec.frame_seq = 42;
+  spec.bands = {10, 30, 80, 120, 200, 180, 140, 90, 60, 40, 25, 20, 15, 10, 8, 5};
+  const auto spec_enc = encode_touch_bar_spectrum(spec);
+  CHECK(spec_enc);
+  CHECK_EQ(spec_enc.value().size(), 28U);
+  const auto spec_dec = decode_touch_bar_spectrum(spec_enc.value());
+  CHECK(spec_dec);
+  CHECK(spec_dec.value() == spec);
+
+  TouchBarActionMessage act;
+  act.action_kind = TouchBarActionKind::CopyTextToClipboard;
+  act.flags = 0;
+  act.param_i32 = 0;
+  act.payload = lyric.text;
+  const auto act_enc = encode_touch_bar_action(act);
+  CHECK(act_enc);
+  const auto act_dec = decode_touch_bar_action(act_enc.value());
+  CHECK(act_dec);
+  CHECK(act_dec.value() == act);
+
+  TouchBarAppListMessage apps;
+  apps.apps = {
+      TouchBarAppEntry{kTbAppFlagActive, 0, "com.microsoft.VSCode", "VS Code"},
+      TouchBarAppEntry{kTbAppFlagHasBadge, 3, "com.tencent.xinWeChat", "微信"},
+  };
+  const auto apps_enc = encode_touch_bar_app_list(apps);
+  CHECK(apps_enc);
+  const auto apps_dec = decode_touch_bar_app_list(apps_enc.value());
+  CHECK(apps_dec);
+  CHECK(apps_dec.value() == apps);
+}
+
 struct TestCase {
   const char* name;
   void (*run)();
@@ -1329,6 +1469,8 @@ int main(int argc, char** argv) {
       {"golden vectors", test_golden_vectors},
       {"input multitouch flags round trip", test_input_multitouch_flags_round_trip},
       {"set work mode and release all round trip", test_set_work_mode_and_release_all_round_trip},
+      {"touch bar protocol messages round trip and validation",
+       test_touch_bar_protocol_messages_round_trip_and_validation},
   };
 
   for (const auto& test : tests) {

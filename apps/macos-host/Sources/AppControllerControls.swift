@@ -52,6 +52,7 @@ extension AppController {
         }
         UserDefaults.standard.set(Array(audioTargetDeviceIDs).sorted(), forKey: Self.audioTargetsPreference)
         audioError = nil
+        audioRetryAfterUptime = 0
         syncAudioCapture()
         syncWindow()
     }
@@ -60,6 +61,7 @@ extension AppController {
         audioMuteHost = muted
         UserDefaults.standard.set(muted, forKey: Self.audioMuteHostPreference)
         audioError = nil
+        audioRetryAfterUptime = 0
         syncAudioCapture()
         syncWindow()
     }
@@ -81,12 +83,18 @@ extension AppController {
             .filter { $0.bridgeState == "streaming" && !$0.removedFromBridge && !$0.deviceID.isEmpty && audioTargetDeviceIDs.contains($0.deviceID) }
             .map(\.linkID)
             .sorted()
+        let needsSpectrum = TouchBarCoordinator.shared.wantsAudioSpectrum
         audioRoutingLock.lock()
         activeAudioLinkIDs = targetLinks
         audioRoutingLock.unlock()
 
-        guard !targetLinks.isEmpty else {
+        guard !targetLinks.isEmpty || needsSpectrum else {
             stopAudioCapture()
+            return
+        }
+
+        let now = ProcessInfo.processInfo.systemUptime
+        if audioPipeline == nil && now < audioRetryAfterUptime {
             return
         }
 
@@ -94,6 +102,12 @@ extension AppController {
             audioPipeline = AudioCapturePipeline(
                 onPacket: { [weak self] pcm, sampleRate, channels, ptsUs in
                     guard let self, let bridge = self.bridge else { return }
+                    TouchBarCoordinator.shared.ingestAudioPCM(
+                        pcm,
+                        sampleRate: sampleRate,
+                        channels: channels,
+                        bridge: bridge
+                    )
                     self.audioRoutingLock.lock()
                     let links = self.activeAudioLinkIDs
                     self.audioRoutingLock.unlock()
@@ -107,14 +121,26 @@ extension AppController {
                 },
                 onError: { [weak self] message in
                     DispatchQueue.main.async {
-                        self?.audioError = message
-                        self?.syncWindow()
+                        guard let self else { return }
+                        // Only surface audio error banner when user explicitly enabled tablet audio forwarding;
+                        // Touch Bar spectrum gracefully falls back without nagging.
+                        if !self.activeAudioLinkIDs.isEmpty {
+                            self.audioError = message
+                        }
+                        self.syncWindow()
                     }
                 }
             )
         }
-        if let pipeline = audioPipeline, !pipeline.isRunning || pipeline.isMutingLocalSpeakers != audioMuteHost {
-            pipeline.start(muteLocalSpeakers: audioMuteHost)
+        let shouldMuteLocal = !targetLinks.isEmpty && audioMuteHost
+        if let pipeline = audioPipeline, !pipeline.isRunning || pipeline.isMutingLocalSpeakers != shouldMuteLocal {
+            pipeline.start(muteLocalSpeakers: shouldMuteLocal)
+            if !pipeline.isRunning {
+                audioPipeline = nil
+                audioRetryAfterUptime = now + 15.0
+            } else {
+                audioRetryAfterUptime = 0
+            }
         }
     }
 
@@ -250,6 +276,7 @@ extension AppController {
     func reconnectDevice(_ deviceID: String?) {
         refreshPermissions(force: true)
         fatalError = nil
+        audioRetryAfterUptime = 0
         for channel in channels.values {
             channel.captureError = nil
             channel.captureRecoveryTask?.cancel()

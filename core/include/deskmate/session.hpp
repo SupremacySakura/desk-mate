@@ -192,6 +192,11 @@ struct ReceivedAudioFrame {
   AudioFrame frame{};
 };
 
+struct ReceivedTouchBarMessage {
+  ControlOpcode opcode{ControlOpcode::TouchBarSubscribe};
+  std::vector<std::uint8_t> body;
+};
+
 class SurfaceReferenceOps {
  public:
   SurfaceReferenceOps() = default;
@@ -589,6 +594,9 @@ class HostSession {
   // Returns only events accepted while `Streaming` and while input injection is
   // permitted by the current Host state.
   [[nodiscard]] std::vector<InputEvent> take_input_events();
+  [[nodiscard]] SessionCommandStatus send_touch_bar_message(
+      ControlOpcode opcode, std::span<const std::uint8_t> body);
+  [[nodiscard]] std::vector<ReceivedTouchBarMessage> take_touch_bar_messages();
 
  private:
   struct Impl;
@@ -627,6 +635,9 @@ class DeviceSession {
   [[nodiscard]] std::vector<ReceivedAudioFrame> take_audio_frames();
   [[nodiscard]] SessionCommandStatus send_input(const InputEvent& event);
   [[nodiscard]] SessionCommandStatus request_work_mode(WorkMode mode);
+  [[nodiscard]] SessionCommandStatus send_touch_bar_message(
+      ControlOpcode opcode, std::span<const std::uint8_t> body);
+  [[nodiscard]] std::vector<ReceivedTouchBarMessage> take_touch_bar_messages();
   [[nodiscard]] WorkMode work_mode() const;
   [[nodiscard]] HostCapabilities host_capabilities() const;
   [[nodiscard]] SessionCommandStatus request_idr();

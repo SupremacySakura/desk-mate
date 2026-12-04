@@ -19,6 +19,8 @@ BRIDGE_SOURCES := $(wildcard $(ROOT)/Sources/Bridge*.cpp)
 BRIDGE_OBJECTS := $(patsubst $(ROOT)/Sources/%.cpp,$(OBJ_DIR)/%.o,$(BRIDGE_SOURCES))
 OBJC_OBJECT := $(OBJ_DIR)/DMVirtualDisplay.o
 HID_OBJC_OBJECT := $(OBJ_DIR)/DMVirtualHID.o
+MR_ADAPTER_DYLIB := $(OBJ_DIR)/libDMMediaRemoteAdapter.dylib
+MR_ADAPTER_SCRIPT := $(ROOT)/Resources/dm-mediaremote-adapter.pl
 USB_BYTE_IO_TEST := $(OBJ_DIR)/usb-byte-io-test
 TRACKPAD_KEYBOARD_TEST := $(OBJ_DIR)/trackpad-keyboard-test
 
@@ -35,6 +37,7 @@ DEFAULT_LIBUSB_PREFIX = $(shell if test -f "$(DIST_LIBUSB_PREFIX)/lib/libusb-1.0
 LIBUSB_PREFIX ?= $(DEFAULT_LIBUSB_PREFIX)
 
 FRAMEWORKS := \
+	-framework Accelerate \
 	-framework AppKit \
 	-framework AudioToolbox \
 	-framework CoreAudio \
@@ -112,12 +115,30 @@ $(HID_OBJC_OBJECT): $(ROOT)/Sources/DMVirtualHID.m $(BRIDGE_HEADER) | $(OBJ_DIR)
 		-c "$<" \
 		-o "$@"
 
-build: $(CORE_OBJECTS) $(BRIDGE_OBJECTS) $(OBJC_OBJECT) $(HID_OBJC_OBJECT) $(ROOT)/Resources/AppIcon.icns $(GLYPH_SOURCES) | $(BUILD_DIR) $(MODULE_CACHE)
+$(MR_ADAPTER_DYLIB): $(ROOT)/Sources/DMMediaRemoteAdapter.m | $(OBJ_DIR)
+	@printf 'Building %s\n' "$@"
+	@xcrun --sdk macosx clang \
+		-dynamiclib \
+		-fobjc-arc \
+		-O2 \
+		-arch "$(ARCH)" \
+		-isysroot "$(SDK)" \
+		-mmacosx-version-min=$(MIN_MACOS_VERSION) \
+		-framework Foundation \
+		-framework CoreFoundation \
+		-install_name "@rpath/libDMMediaRemoteAdapter.dylib" \
+		"$<" \
+		-o "$@"
+
+build: $(CORE_OBJECTS) $(BRIDGE_OBJECTS) $(OBJC_OBJECT) $(HID_OBJC_OBJECT) $(MR_ADAPTER_DYLIB) $(MR_ADAPTER_SCRIPT) $(ROOT)/Resources/AppIcon.icns $(GLYPH_SOURCES) | $(BUILD_DIR) $(MODULE_CACHE)
 	@rm -rf "$(APP)"
-	@mkdir -p "$(APP)/Contents/MacOS" "$(APP)/Contents/Resources/icons"
+	@mkdir -p "$(APP)/Contents/MacOS" "$(APP)/Contents/Frameworks" "$(APP)/Contents/Resources/icons"
 	@cp "$(ROOT)/Info.plist" "$(APP)/Contents/Info.plist"
 	@cp "$(ROOT)/Resources/AppIcon.icns" "$(APP)/Contents/Resources/AppIcon.icns"
 	@cp "$(REPO)/shared/icons/svg/"*.svg "$(APP)/Contents/Resources/icons/"
+	@cp "$(MR_ADAPTER_DYLIB)" "$(APP)/Contents/Frameworks/libDMMediaRemoteAdapter.dylib"
+	@cp "$(MR_ADAPTER_SCRIPT)" "$(APP)/Contents/Resources/dm-mediaremote-adapter.pl"
+	@chmod 755 "$(APP)/Contents/Frameworks/libDMMediaRemoteAdapter.dylib" "$(APP)/Contents/Resources/dm-mediaremote-adapter.pl"
 	@printf 'Linking %s\n' "$(BIN)"
 	@CLANG_MODULE_CACHE_PATH="$(MODULE_CACHE)/clang" \
 		SWIFT_MODULE_CACHE_PATH="$(MODULE_CACHE)/swift" \

@@ -33,6 +33,7 @@ export interface KeyboardKeyDef {
   isFn?: boolean;
   isAction?: boolean;
   subRole?: 'up' | 'down' | 'left' | 'right';
+  glyph?: string;
   splitBottomKey?: KeyboardKeyDef;
   rowIndex: number;
   colIndex: number;
@@ -58,6 +59,26 @@ export const TOOLBAR_FUNCTION_KEYS: Array<ToolbarActionKey> = [
   { id: 'tb_shot', label: '截屏', hidUsage: 0x20A, consumerPage: true }
 ];
 
+/**
+ * Maps a directional key role to its Quiet Glyph name so arrow keycaps render
+ * as outlined monochrome glyphs instead of Unicode geometric shapes.
+ */
+function arrowGlyphForSubRole(subRole?: 'up' | 'down' | 'left' | 'right'): string | undefined {
+  if (subRole === 'up') {
+    return 'arrow-up';
+  }
+  if (subRole === 'down') {
+    return 'arrow-down';
+  }
+  if (subRole === 'left') {
+    return 'arrow-left';
+  }
+  if (subRole === 'right') {
+    return 'arrow-right';
+  }
+  return undefined;
+}
+
 function k(
   id: string,
   label: string,
@@ -82,6 +103,7 @@ function k(
     isFn: isFn,
     isAction: isAction,
     subRole: subRole,
+    glyph: arrowGlyphForSubRole(subRole),
     splitBottomKey: splitBottomKey,
     rowIndex: 0,
     colIndex: 0,
@@ -215,8 +237,8 @@ function createKeyboardRows(
     k('rshift', isMac ? 'shift ⇧' : 'Shift', 0xE5, 2.25, '', true, HID_MOD_SHIFT, true)
   ];
 
-  const downArrow: KeyboardKeyDef = k('down', '▼', 0x51, 1.0, '', false, 0, true, false, 'down');
-  const upDownCluster: KeyboardKeyDef = k('up', '▲', 0x52, 1.0, '', false, 0, true, false, 'up', downArrow);
+  const downArrow: KeyboardKeyDef = k('down', '下', 0x51, 1.0, '', false, 0, true, false, 'down');
+  const upDownCluster: KeyboardKeyDef = k('up', '上', 0x52, 1.0, '', false, 0, true, false, 'up', downArrow);
 
   const row5: Array<KeyboardKeyDef> = isMac
     ? [
@@ -227,9 +249,9 @@ function createKeyboardRows(
         k('space', '', 0x2C, 5.0),
         k('rcmd', '⌘', 0xE7, 1.25, '', true, HID_MOD_META, true),
         k('ropt', '⌥', 0xE6, 1.0, '', true, HID_MOD_ALT, true),
-        k('left', '◀', 0x50, 1.0, '', false, 0, true, false, 'left'),
+        k('left', '左', 0x50, 1.0, '', false, 0, true, false, 'left'),
         upDownCluster,
-        k('right', '▶', 0x4F, 1.0, '', false, 0, true, false, 'right')
+        k('right', '右', 0x4F, 1.0, '', false, 0, true, false, 'right')
       ]
     : [
         k('fn', 'Fn', HID_USAGE_FN, 1.0, '', false, 0, true, true),
@@ -239,9 +261,9 @@ function createKeyboardRows(
         k('space', '', 0x2C, 5.0),
         k('ralt', 'Alt', 0xE6, 1.25, '', true, HID_MOD_ALT, true),
         k('rctrl', 'Ctrl', 0xE4, 1.0, '', true, HID_MOD_CTRL, true),
-        k('left', '◀', 0x50, 1.0, '', false, 0, true, false, 'left'),
+        k('left', '左', 0x50, 1.0, '', false, 0, true, false, 'left'),
         upDownCluster,
-        k('right', '▶', 0x4F, 1.0, '', false, 0, true, false, 'right')
+        k('right', '右', 0x4F, 1.0, '', false, 0, true, false, 'right')
       ];
 
   return finalizeRows(

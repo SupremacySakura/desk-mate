@@ -52,6 +52,38 @@
       "rtlMirror": true
     },
     {
+      "name": "arrow-up",
+      "label": "上方向键",
+      "category": "Navigation",
+      "keywords": ["arrow", "up", "key", "cursor"],
+      "rtlMirror": false,
+      "note": "键盘方向键键帽；不要用于展开/收起（那是 chevron-up）。"
+    },
+    {
+      "name": "arrow-down",
+      "label": "下方向键",
+      "category": "Navigation",
+      "keywords": ["arrow", "down", "key", "cursor"],
+      "rtlMirror": false,
+      "note": "键盘方向键键帽；不要用于展开/收起（那是 chevron-down）。"
+    },
+    {
+      "name": "arrow-left",
+      "label": "左方向键",
+      "category": "Navigation",
+      "keywords": ["arrow", "left", "key", "cursor"],
+      "rtlMirror": false,
+      "note": "键盘方向键键帽；不要用于返回（那是 back）。"
+    },
+    {
+      "name": "arrow-right",
+      "label": "右方向键",
+      "category": "Navigation",
+      "keywords": ["arrow", "right", "key", "cursor"],
+      "rtlMirror": false,
+      "note": "键盘方向键键帽；不要用于进入（那是 chevron-right）。"
+    },
+    {
       "name": "close",
       "label": "关闭",
       "category": "Navigation",
@@ -103,6 +135,14 @@
       "rtlMirror": false
     },
     {
+      "name": "audio-low",
+      "label": "低音量",
+      "category": "Sections",
+      "keywords": ["audio", "sound", "speaker", "volume-low", "quiet"],
+      "rtlMirror": false,
+      "note": "单道声波的中间档；与 audio / audio-off 组成音量三态。"
+    },
+    {
       "name": "audio-off",
       "label": "静音",
       "category": "Sections",
@@ -144,6 +184,22 @@
       "category": "Sections",
       "keywords": ["video", "play", "stream"],
       "rtlMirror": false
+    },
+    {
+      "name": "brightness",
+      "label": "亮度",
+      "category": "Sections",
+      "keywords": ["brightness", "sun", "display", "light"],
+      "rtlMirror": false,
+      "note": "屏幕亮度调节；不要用于屏幕色温、夜览或护眼模式。"
+    },
+    {
+      "name": "music",
+      "label": "音乐",
+      "category": "Sections",
+      "keywords": ["music", "note", "song", "track"],
+      "rtlMirror": false,
+      "note": "音频内容占位（无封面时的回退）；不要用于音量或音频输出。"
     },
 
     {
@@ -211,6 +267,46 @@
       "keywords": ["usb", "type-c", "cable"],
       "rtlMirror": false,
       "note": "仅用于 USB / Type-C 有线链路。"
+    },
+    {
+      "name": "screenshot",
+      "label": "截屏",
+      "category": "Actions",
+      "keywords": ["screenshot", "capture", "snapshot", "frame"],
+      "rtlMirror": false,
+      "note": "截取当前画面；不要用于屏幕录制或视频采集。"
+    },
+    {
+      "name": "play",
+      "label": "播放",
+      "category": "Actions",
+      "keywords": ["play", "start", "resume"],
+      "rtlMirror": false,
+      "note": "媒体播放；不要用于启动服务或开始串流。"
+    },
+    {
+      "name": "pause",
+      "label": "暂停",
+      "category": "Actions",
+      "keywords": ["pause", "hold", "suspend"],
+      "rtlMirror": false,
+      "note": "媒体暂停；不要用于退出、关机或启停开关（那是 power）。"
+    },
+    {
+      "name": "skip-back",
+      "label": "上一首",
+      "category": "Actions",
+      "keywords": ["previous", "skip-back", "rewind", "track"],
+      "rtlMirror": false,
+      "note": "切换到上一首；不要用于撤销或返回。"
+    },
+    {
+      "name": "skip-forward",
+      "label": "下一首",
+      "category": "Actions",
+      "keywords": ["next", "skip-forward", "forward", "track"],
+      "rtlMirror": false,
+      "note": "切换到下一首；不要用于进入或展开（那是 chevron-right）。"
     },
 
     {

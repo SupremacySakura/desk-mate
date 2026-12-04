@@ -69,7 +69,8 @@ void SessionLink::start_new_session(std::uint32_t video_stream_id,
       deskmate::protocol::TrackpadBackend::SimulatedPhysics,
       deskmate::protocol::kInputCapHidKeyboard |
           deskmate::protocol::kInputCapConsumerKeys |
-          deskmate::protocol::kInputCapTrackpadSurface};
+          deskmate::protocol::kInputCapTrackpadSurface |
+          deskmate::protocol::kInputCapTouchBar};
   auto next = std::make_unique<deskmate::protocol::HostSession>(
       *transport_, clock_, std::move(cfg), boundary_.get());
   next->start();
@@ -81,6 +82,10 @@ void SessionLink::start_new_session(std::uint32_t video_stream_id,
     std::lock_guard audio_lock(audio_mutex_);
     audio_queue_.clear();
     queued_audio_frames_.store(0, std::memory_order_release);
+  }
+  {
+    std::lock_guard tb_lock(touch_bar_mutex_);
+    touch_bar_queue_.clear();
   }
   scheduler_congested_.store(false, std::memory_order_release);
   pending_video_bytes_.store(0, std::memory_order_release);
@@ -232,6 +237,12 @@ LinkStats SessionLink::stats() const {
 
 bool SessionLink::has_pending_output() const {
   {
+    std::lock_guard lock(touch_bar_mutex_);
+    if (!touch_bar_queue_.empty()) {
+      return true;
+    }
+  }
+  {
     std::lock_guard lock(audio_mutex_);
     if (!audio_queue_.empty()) {
       return true;
@@ -322,6 +333,10 @@ void SessionLink::set_accept_device_resolution(bool enabled) {
 
 void SessionLink::restart_session() {
   {
+    std::lock_guard lock(touch_bar_mutex_);
+    touch_bar_queue_.clear();
+  }
+  {
     std::lock_guard lock(audio_mutex_);
     audio_queue_.clear();
     queued_audio_frames_.store(0, std::memory_order_release);
@@ -342,6 +357,10 @@ void SessionLink::restart_session() {
 }
 
 void SessionLink::request_disconnect() {
+  {
+    std::lock_guard lock(touch_bar_mutex_);
+    touch_bar_queue_.clear();
+  }
   {
     std::lock_guard lock(audio_mutex_);
     audio_queue_.clear();
@@ -373,6 +392,10 @@ void SessionLink::transport_drain_rx() {
 
 void SessionLink::enter_standby() {
   {
+    std::lock_guard lock(touch_bar_mutex_);
+    touch_bar_queue_.clear();
+  }
+  {
     std::lock_guard lock(audio_mutex_);
     audio_queue_.clear();
     queued_audio_frames_.store(0, std::memory_order_release);
@@ -391,6 +414,10 @@ void SessionLink::enter_standby() {
 }
 
 void SessionLink::resume_from_standby() {
+  {
+    std::lock_guard lock(touch_bar_mutex_);
+    touch_bar_queue_.clear();
+  }
   {
     std::lock_guard lock(audio_mutex_);
     audio_queue_.clear();
@@ -469,6 +496,27 @@ void SessionLink::submit_audio(std::vector<std::uint8_t> pcm,
   queued_audio_frames_.store(audio_queue_.size(), std::memory_order_release);
 }
 
+void SessionLink::submit_touch_bar(deskmate::protocol::ControlOpcode opcode,
+                                   std::vector<std::uint8_t> body) {
+  if (!deskmate::protocol::is_touch_bar_opcode(opcode)) {
+    return;
+  }
+  std::lock_guard lock(touch_bar_mutex_);
+  if (opcode == deskmate::protocol::ControlOpcode::TouchBarSpectrum) {
+    for (auto& existing : touch_bar_queue_) {
+      if (existing.opcode ==
+          deskmate::protocol::ControlOpcode::TouchBarSpectrum) {
+        existing.body = std::move(body);
+        return;
+      }
+    }
+  }
+  while (touch_bar_queue_.size() >= kMaxPendingTouchBarMessages) {
+    touch_bar_queue_.pop_front();
+  }
+  touch_bar_queue_.push_back(PendingTouchBar{opcode, std::move(body)});
+}
+
 bool SessionLink::consume_local_keyframe_request() {
   const std::uint64_t now_ns = clock_.now_ns();
   if (local_keyframe_pending_.exchange(false, std::memory_order_acq_rel)) {
@@ -495,6 +543,15 @@ std::vector<deskmate::protocol::InputEvent> SessionLink::take_input() {
   auto events = session_->take_input_events();
   input_events_.fetch_add(events.size(), std::memory_order_relaxed);
   return events;
+}
+
+std::vector<deskmate::protocol::ReceivedTouchBarMessage>
+SessionLink::take_touch_bar_messages() {
+  std::lock_guard lock(session_mutex_);
+  if (session_ == nullptr) {
+    return {};
+  }
+  return session_->take_touch_bar_messages();
 }
 
 std::uint32_t SessionLink::take_keyframe_request() {
@@ -546,6 +603,11 @@ void SessionLink::pump() {
     return;
   }
   const bool transport_ok = transport_->alive();
+  std::deque<PendingTouchBar> touch_bar_batch;
+  if (transport_ok) {
+    std::lock_guard lock(touch_bar_mutex_);
+    touch_bar_batch.swap(touch_bar_queue_);
+  }
   std::deque<PendingAudio> audio_batch;
   if (transport_ok) {
     std::lock_guard lock(audio_mutex_);
@@ -563,6 +625,9 @@ void SessionLink::pump() {
   std::lock_guard lock(session_mutex_);
   if (session_ == nullptr) {
     return;
+  }
+  for (const auto& tb : touch_bar_batch) {
+    (void)session_->send_touch_bar_message(tb.opcode, tb.body);
   }
   for (const auto& audio : audio_batch) {
     deskmate::protocol::AudioFrame frame;
@@ -603,6 +668,10 @@ void SessionLink::pump() {
 }
 
 void SessionLink::stop() {
+  {
+    std::lock_guard lock(touch_bar_mutex_);
+    touch_bar_queue_.clear();
+  }
   {
     std::lock_guard lock(audio_mutex_);
     audio_queue_.clear();

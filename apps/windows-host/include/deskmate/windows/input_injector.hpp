@@ -165,7 +165,7 @@ class InputInjector {
   void reset();
 
   [[nodiscard]] bool has_active_momentum() const;
-  [[nodiscard]] bool primary_down() const { return primary_down_; }
+  [[nodiscard]] bool primary_down() const;
   [[nodiscard]] std::uint64_t injected_events() const { return injected_; }
   [[nodiscard]] std::uint64_t dropped_events() const { return dropped_; }
 

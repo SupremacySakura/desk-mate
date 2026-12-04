@@ -38,6 +38,34 @@ export const STUDIO_GLYPHS: Array<StudioGlyphDefinition> = [
     fillPaths: []
   },
   {
+    name: 'arrow-up',
+    strokePaths: [
+      'M12 5.5L18.5 16.5L5.5 16.5Z',
+    ],
+    fillPaths: []
+  },
+  {
+    name: 'arrow-down',
+    strokePaths: [
+      'M12 18.5L18.5 7.5L5.5 7.5Z',
+    ],
+    fillPaths: []
+  },
+  {
+    name: 'arrow-left',
+    strokePaths: [
+      'M5.5 12L16.5 18.5L16.5 5.5Z',
+    ],
+    fillPaths: []
+  },
+  {
+    name: 'arrow-right',
+    strokePaths: [
+      'M18.5 12L7.5 18.5L7.5 5.5Z',
+    ],
+    fillPaths: []
+  },
+  {
     name: 'close',
     strokePaths: [
       'M6.5 6.5l11 11',
@@ -97,6 +125,14 @@ export const STUDIO_GLYPHS: Array<StudioGlyphDefinition> = [
     fillPaths: []
   },
   {
+    name: 'audio-low',
+    strokePaths: [
+      'M4.5 9.5h3l3.5-3v11l-3.5-3h-3z',
+      'M14.5 9.25a4 4 0 0 1 0 5.5',
+    ],
+    fillPaths: []
+  },
+  {
     name: 'audio-off',
     strokePaths: [
       'M4.5 9.5h3l3.5-3v11l-3.5-3h-3z',
@@ -148,6 +184,30 @@ export const STUDIO_GLYPHS: Array<StudioGlyphDefinition> = [
     fillPaths: [
       'M10 9.5l5 2.5-5 2.5z',
     ]
+  },
+  {
+    name: 'brightness',
+    strokePaths: [
+      'M8 12A4 4 0 1 0 16 12A4 4 0 1 0 8 12Z',
+      'M12 3v2',
+      'M12 19v2',
+      'M3 12h2',
+      'M19 12h2',
+      'M5.64 5.64l1.41 1.41',
+      'M16.95 16.95l1.41 1.41',
+      'M5.64 18.36l1.41-1.41',
+      'M16.95 7.05l1.41-1.41',
+    ],
+    fillPaths: []
+  },
+  {
+    name: 'music',
+    strokePaths: [
+      'M9 17.5V6.2l10-2.2v11.3',
+      'M4 17.5A2.5 2.5 0 1 0 9 17.5A2.5 2.5 0 1 0 4 17.5Z',
+      'M14 15.3A2.5 2.5 0 1 0 19 15.3A2.5 2.5 0 1 0 14 15.3Z',
+    ],
+    fillPaths: []
   },
   {
     name: 'refresh',
@@ -236,6 +296,48 @@ export const STUDIO_GLYPHS: Array<StudioGlyphDefinition> = [
     fillPaths: [
       'M10.6 20A1.4 1.4 0 1 0 13.4 20A1.4 1.4 0 1 0 10.6 20Z',
     ]
+  },
+  {
+    name: 'screenshot',
+    strokePaths: [
+      'M4 8.5V7a3 3 0 0 1 3-3h1.5',
+      'M15.5 4H17a3 3 0 0 1 3 3v1.5',
+      'M20 15.5V17a3 3 0 0 1-3 3h-1.5',
+      'M8.5 20H7a3 3 0 0 1-3-3v-1.5',
+      'M9.5 12A2.5 2.5 0 1 0 14.5 12A2.5 2.5 0 1 0 9.5 12Z',
+    ],
+    fillPaths: []
+  },
+  {
+    name: 'play',
+    strokePaths: [
+      'M7.5 5.2v13.6a1 1 0 0 0 1.53.85l10.6-6.8a1 1 0 0 0 0-1.7L9.03 4.35A1 1 0 0 0 7.5 5.2z',
+    ],
+    fillPaths: []
+  },
+  {
+    name: 'pause',
+    strokePaths: [
+      'M8 4.5H9A1.5 1.5 0 0 1 10.5 6V18A1.5 1.5 0 0 1 9 19.5H8A1.5 1.5 0 0 1 6.5 18V6A1.5 1.5 0 0 1 8 4.5Z',
+      'M15 4.5H16A1.5 1.5 0 0 1 17.5 6V18A1.5 1.5 0 0 1 16 19.5H15A1.5 1.5 0 0 1 13.5 18V6A1.5 1.5 0 0 1 15 4.5Z',
+    ],
+    fillPaths: []
+  },
+  {
+    name: 'skip-back',
+    strokePaths: [
+      'M6 5.5v13',
+      'M18 6.6v10.8a1 1 0 0 1-1.53.85L8.47 13.6a1 1 0 0 1 0-1.7l8-4.65A1 1 0 0 1 18 6.6z',
+    ],
+    fillPaths: []
+  },
+  {
+    name: 'skip-forward',
+    strokePaths: [
+      'M18 5.5v13',
+      'M6 6.6v10.8a1 1 0 0 0 1.53.85l8-4.65a1 1 0 0 0 0-1.7l-8-4.65A1 1 0 0 0 6 6.6z',
+    ],
+    fillPaths: []
   },
   {
     name: 'warning',
