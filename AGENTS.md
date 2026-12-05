@@ -73,30 +73,29 @@ bash scripts/build-windows-remote.sh --verify
 
 ## Agent-Native 工作流路由
 
-本仓库已接入 Agent-Native 文件契约工作流。**每个新需求 / Bug / 重构的第一站是 `00-任务分流`**，不要直接开工写代码。
+本仓库已接入 Agent-Native 文件契约工作流。**每个新需求 / Bug / 重构的第一站是 `00-task-triage`**，不要直接开工写代码。
 
-**唯一事实来源**：[.workflow/config.md](./.workflow/config.md) —— 标准验证命令（Lint / Typecheck / 单测 / 构建）、设计资产与 Design Tokens 路径、文档与 Changelog 规则、产物目录约定、权限隔离红线、各端模块地图。`04-研发计划` / `05-按计划执行` / `06-独立验收` 必须引用其中的命令，**禁止自造验证命令**。
+**唯一事实来源**：[.workflow/config.md](./.workflow/config.md) —— 标准验证命令（Lint / Typecheck / 单测 / 构建）、设计资产与 Design Tokens 路径、文档与 Changelog 规则、产物目录与 `<feature-slug>` 唯一性约定、权限隔离红线、各端模块地图。`04-dev-plan` / `05-execute-plan` / `06-independent-qa` 必须引用其中的命令，**禁止自造验证命令**。
 
 ### 车道与 Skill 衔接
 
 | 车道 | 判定特征 | 路线 |
 | --- | --- | --- |
-| **S（快车道）** | 局部 Bugfix、文案/样式微调、明确单点改动、无技术未知项 | `00-任务分流` → `04-研发计划`（轻量）→ `05-按计划执行` → `06-独立验收` |
-| **M（标准车道）** | 常规新功能、多文件联动、需对齐交互或边界条件 | `00-任务分流` → `02-需求红队` →（涉 UI 走 `03-交互原型`）→ `04-研发计划` → `05-按计划执行` → `06-独立验收` → `07-发布复盘` |
-| **L（全链路）** | 核心架构调整、全新模块、跨平台/第三方 API 强依赖、破坏性变更 | `00-任务分流` → `01-需求调研` → `02-需求红队` →（涉 UI 走 `03-交互原型`）→ `04-研发计划` → `05-按计划执行` → `06-独立验收` → `07-发布复盘` |
+| **S（快车道）** | 局部 Bugfix、文案/样式微调、明确单点改动、无技术未知项 | `00-task-triage` → `04-dev-plan`（轻量）→ `05-execute-plan` → `06-independent-qa` |
+| **M（标准车道）** | 常规新功能、多文件联动、需对齐交互或边界条件 | `00-task-triage` → `02-requirement-redteam` →（涉 UI 走 `03-ui-prototype`）→ `04-dev-plan` → `05-execute-plan` → `06-independent-qa` |
+| **L（全链路）** | 核心架构调整、全新模块、跨平台/第三方 API 强依赖、破坏性变更 | `00-task-triage` → `01-requirement-research` → `02-requirement-redteam` →（涉 UI 走 `03-ui-prototype`）→ `04-dev-plan` → `05-execute-plan` → `06-independent-qa` |
 
 每个阶段在**新会话**中启动，上一阶段的落盘文档即下一阶段的输入契约。
 
 ### 产物约定
 
-- 阶段产物统一落 `.workflow/<feature-slug>/`：`00-triage.md`、`01-research.md`、`02-spec.md`、`03-ui-spec.md`、`04-plan.md`、`06-qa-report.md`、`07-release.md`（`05-按计划执行` 无独立产物，记录体现在 `04-plan.md` 勾选状态与 commit）。
-- `feature-slug`：英文 kebab-case、动词开头、≤ 4 个词（如 `fix-usb-reconnect`）。
-- `.workflow/` **纳入 Git 追踪**（团队协作与 review 需要留痕）。
+- 阶段产物统一落 `.workflow/<feature-slug>/`：`00-triage.md`、`01-research.md`、`02-spec.md`、`03-ui-spec.md`、`04-plan.md`、`06-qa-report.md`（`05-execute-plan` 无独立产物，记录体现在 `04-plan.md` 勾选状态与 commit）。
+- `feature-slug`：英文 kebab-case、动词开头、≤ 4 个词（如 `fix-usb-reconnect`）。**同一次需求的第 1 期（含红队瘦身后的 MVP）严格沿用同一目录，严禁中途改 slug 或新建目录**（详见 `.workflow/config.md` §6.1）。
+- `.workflow/` **已加入 `.gitignore`**（本地保留工作流契约与草稿，不纳入 Git 追踪）。
 
 ### 权限隔离红线
 
-- `04-研发计划` **严格只读**（仅写 `04-plan.md`）；`06-独立验收` 只写测试与 `06-qa-report.md`，**不修业务实现**；`05-按计划执行` 只改 `04-plan.md` 列出的文件，遇计划外变更或需求歧义**必须挂起等待人类**。
-- `07-发布复盘` 在人类确认前**禁止** `git push --tags`、发版上传与对外推送。
+- `04-dev-plan` **严格只读**（仅写 `04-plan.md`）；`06-independent-qa` 只写测试与 `06-qa-report.md`，**不修业务实现**；`05-execute-plan` 只改 `04-plan.md` 列出的文件，遇计划外变更或需求歧义**必须挂起等待人类**。
 - 构建/打包产物只能落 `dist/<platform>/`，**严禁落仓库根目录**（见上文「Local Build & Packaging Output Convention」）。
 
 ### 本仓库特有约束（工作流必须遵守）
