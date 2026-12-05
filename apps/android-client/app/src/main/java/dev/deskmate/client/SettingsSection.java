@@ -32,6 +32,7 @@ final class SettingsSection {
         void onToggleRefreshExpanded();
         void onToggleShowFps(boolean enabled);
         void onSelectSafeArea(String mode);
+        void onSelectDisplayOrientation(String mode);
         void onSelectCodec(String codec);
         void onSelectResolution(String key);
         void onApplyCustomResolution(String rawWidth, String rawHeight);
@@ -48,6 +49,7 @@ final class SettingsSection {
     private TextView settingsRefreshHintView;
 
     private final List<TextView> safeAreaOptionTitles = new ArrayList<>();
+    private final List<TextView> orientationOptionTitles = new ArrayList<>();
     private final List<TextView> codecOptionTitles = new ArrayList<>();
     private final List<LinearLayout> resolutionOptionCards = new ArrayList<>();
     private final List<TextView> resolutionOptionTitles = new ArrayList<>();
@@ -57,6 +59,7 @@ final class SettingsSection {
     private final List<TextView> refreshOptionSubtitles = new ArrayList<>();
 
     private String lastSelectedSafeAreaCard;
+    private String lastSelectedOrientationCard;
     private String lastSelectedCodecCard;
     private String lastSelectedResolutionCard;
     private String lastSelectedRefreshCard;
@@ -69,6 +72,7 @@ final class SettingsSection {
         customResolutionErrorView = null;
         settingsRefreshHintView = null;
         safeAreaOptionTitles.clear();
+        orientationOptionTitles.clear();
         codecOptionTitles.clear();
         resolutionOptionCards.clear();
         resolutionOptionTitles.clear();
@@ -77,6 +81,7 @@ final class SettingsSection {
         refreshOptionTitles.clear();
         refreshOptionSubtitles.clear();
         lastSelectedSafeAreaCard = null;
+        lastSelectedOrientationCard = null;
         lastSelectedCodecCard = null;
         lastSelectedResolutionCard = null;
         lastSelectedRefreshCard = null;
@@ -301,6 +306,7 @@ final class SettingsSection {
                           String activeCodec,
                           String activeResolution,
                           String safeAreaMode,
+                          String displayOrientation,
                           String preferredCodec,
                           String preferredResolution,
                           int customWidth,
@@ -321,6 +327,19 @@ final class SettingsSection {
             for (int index = 0; index < safeAreaOptionTitles.size() && index < UiModels.SAFE_AREA_VALUES.length; index++) {
                 final boolean selected = safeAreaMode.equals(UiModels.SAFE_AREA_VALUES[index]);
                 final TextView seg = safeAreaOptionTitles.get(index);
+                seg.setBackground(selected
+                    ? StudioDrawables.pill(activity, palette.segThumb, Color.TRANSPARENT, 0f)
+                    : null);
+                seg.setTypeface(selected ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+                seg.setTextColor(selected ? palette.ink : palette.inkSecondary);
+            }
+        }
+        final String orientRenderKey = palette.dark + "|" + displayOrientation;
+        if (!orientRenderKey.equals(lastSelectedOrientationCard)) {
+            lastSelectedOrientationCard = orientRenderKey;
+            for (int index = 0; index < orientationOptionTitles.size() && index < UiModels.ORIENTATION_VALUES.length; index++) {
+                final boolean selected = displayOrientation.equals(UiModels.ORIENTATION_VALUES[index]);
+                final TextView seg = orientationOptionTitles.get(index);
                 seg.setBackground(selected
                     ? StudioDrawables.pill(activity, palette.segThumb, Color.TRANSPARENT, 0f)
                     : null);
@@ -780,29 +799,53 @@ final class SettingsSection {
             ViewGroup.LayoutParams.WRAP_CONTENT));
         card.addView(safeSection);
 
-        if (isPhone) {
-            card.addView(makeSettingsRowDivider(activity, palette));
-            final LinearLayout oriRow = new LinearLayout(activity);
-            oriRow.setOrientation(LinearLayout.VERTICAL);
-            oriRow.setPadding(
-                UiModels.dp(activity, 16f), UiModels.dp(activity, 14f),
-                UiModels.dp(activity, 16f), UiModels.dp(activity, 14f));
+        card.addView(makeSettingsRowDivider(activity, palette));
+        final LinearLayout oriSection = new LinearLayout(activity);
+        oriSection.setOrientation(LinearLayout.VERTICAL);
+        oriSection.setPadding(
+            UiModels.dp(activity, 16f), UiModels.dp(activity, 14f),
+            UiModels.dp(activity, 16f), UiModels.dp(activity, 16f));
 
-            final TextView oriTitle = new TextView(activity);
-            oriTitle.setText("横竖屏自动切换");
-            oriTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
-            oriTitle.setTypeface(Typeface.DEFAULT_BOLD);
-            oriTitle.setTextColor(palette.ink);
-            oriRow.addView(oriTitle, UiModels.bottomMarginLp(activity, 3f));
+        final TextView oriTitle = new TextView(activity);
+        oriTitle.setText("副屏方向");
+        oriTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
+        oriTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        oriTitle.setTextColor(palette.ink);
+        oriSection.addView(oriTitle, UiModels.bottomMarginLp(activity, 3f));
 
-            final TextView oriSub = new TextView(activity);
-            oriSub.setText("连接前保持竖屏便于配置，进入扩展画面后自动切换横屏并支持左右翻转");
-            oriSub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
-            oriSub.setLineSpacing(UiModels.dp(activity, 2f), 1.0f);
-            oriSub.setTextColor(palette.inkSecondary);
-            oriRow.addView(oriSub);
-            card.addView(oriRow);
+        final TextView oriSub = new TextView(activity);
+        oriSub.setText("设置扩展副屏默认方向；全屏画面中也可在悬浮栏一键翻转，自动旋转模式会随设备握持自动重连切换");
+        oriSub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        oriSub.setLineSpacing(UiModels.dp(activity, 2f), 1.0f);
+        oriSub.setTextColor(palette.inkSecondary);
+        oriSection.addView(oriSub, UiModels.bottomMarginLp(activity, 10f));
+
+        final LinearLayout oriTrack = new LinearLayout(activity);
+        oriTrack.setOrientation(LinearLayout.HORIZONTAL);
+        oriTrack.setPadding(
+            UiModels.dp(activity, 3f), UiModels.dp(activity, 3f),
+            UiModels.dp(activity, 3f), UiModels.dp(activity, 3f));
+        oriTrack.setBackground(StudioDrawables.pill(
+            activity, palette.subtle, Color.TRANSPARENT, 0f));
+        for (int index = 0; index < UiModels.ORIENTATION_VALUES.length; index++) {
+            final String val = UiModels.ORIENTATION_VALUES[index];
+            final TextView seg = new TextView(activity);
+            seg.setText(UiModels.ORIENTATION_TITLES[index]);
+            seg.setTextSize(TypedValue.COMPLEX_UNIT_SP, compact ? 12f : 13f);
+            seg.setGravity(Gravity.CENTER);
+            seg.setPadding(
+                UiModels.dp(activity, 6f), UiModels.dp(activity, 7f),
+                UiModels.dp(activity, 6f), UiModels.dp(activity, 7f));
+            UiModels.attachPressScale(seg);
+            seg.setOnClickListener(v -> callbacks.onSelectDisplayOrientation(val));
+            orientationOptionTitles.add(seg);
+            oriTrack.addView(seg, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         }
+        oriSection.addView(oriTrack, new LinearLayout.LayoutParams(
+            compact ? ViewGroup.LayoutParams.MATCH_PARENT : UiModels.dp(activity, 380f),
+            ViewGroup.LayoutParams.WRAP_CONTENT));
+        card.addView(oriSection);
 
         return card;
     }

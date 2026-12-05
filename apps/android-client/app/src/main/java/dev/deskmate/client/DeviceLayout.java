@@ -29,6 +29,10 @@ final class DeviceLayout {
     static final String SAFE_AREA_SYMMETRIC = "symmetric";
     static final String SAFE_AREA_FULLSCREEN = "fullscreen";
 
+    static final String ORIENTATION_LANDSCAPE = "landscape";
+    static final String ORIENTATION_PORTRAIT = "portrait";
+    static final String ORIENTATION_AUTO = "auto";
+
     private static final float DEFAULT_PHONE_CORNER_RADIUS_DP = 28f;
     private static final float MIN_PHONE_CORNER_RADIUS_DP = 24f;
     private static final float MAX_PHONE_CORNER_RADIUS_DP = 56f;
@@ -91,6 +95,13 @@ final class DeviceLayout {
         return SAFE_AREA_AUTO;
     }
 
+    static String normalizeOrientationMode(String value) {
+        if (ORIENTATION_PORTRAIT.equals(value) || ORIENTATION_AUTO.equals(value)) {
+            return value;
+        }
+        return ORIENTATION_LANDSCAPE;
+    }
+
     static boolean isDarkMode(Context context) {
         final int nightMode = context.getResources().getConfiguration().uiMode
             & Configuration.UI_MODE_NIGHT_MASK;
@@ -137,13 +148,24 @@ final class DeviceLayout {
         return activity.getResources().getConfiguration().screenWidthDp;
     }
 
-    static int preferredOrientationForPage(boolean isPhone, boolean inDisplay) {
-        if (!isPhone) {
-            return ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED;
+    static int preferredOrientationForPage(boolean isPhone, boolean inDisplay, String orientationMode) {
+        if (!inDisplay) {
+            return isPhone
+                ? ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                : ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED;
         }
-        return inDisplay
-            ? ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-            : ActivityInfo.SCREEN_ORIENTATION_PORTRAIT;
+        final String normalized = normalizeOrientationMode(orientationMode);
+        if (ORIENTATION_PORTRAIT.equals(normalized)) {
+            return ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT;
+        }
+        if (ORIENTATION_AUTO.equals(normalized)) {
+            return ActivityInfo.SCREEN_ORIENTATION_FULL_USER;
+        }
+        return ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE;
+    }
+
+    static int preferredOrientationForPage(boolean isPhone, boolean inDisplay) {
+        return preferredOrientationForPage(isPhone, inDisplay, ORIENTATION_LANDSCAPE);
     }
 
     static SafeInsets readSafeInsets(WindowInsets insets) {
@@ -283,14 +305,23 @@ final class DeviceLayout {
         final SafeInsets cut = cutoutPx != null ? cutoutPx : new SafeInsets(0, 0, 0, 0);
         final String normalizedMode = normalizeSafeAreaMode(mode);
 
+        final boolean isPortraitViewport = safeWinH > safeWinW;
         final int pad4Px = Math.round(4f * safeDens);
         final int pad2Px = Math.round(2f * safeDens);
         final int cornerSafePx = isPhone ? Math.round(cornerRadiusPx * 1.05f) + pad2Px : 0;
 
-        int safeLeft = Math.max(cut.left > 0 ? cut.left + pad4Px : 0, cornerSafePx);
-        int safeRight = Math.max(cut.right > 0 ? cut.right + pad4Px : 0, cornerSafePx);
-        int safeTop = cut.top > 0 ? cut.top + pad2Px : 0;
-        int safeBottom = cut.bottom > 0 ? cut.bottom + pad2Px : 0;
+        int safeLeft = Math.max(
+            cut.left > 0 ? cut.left + (isPortraitViewport ? pad2Px : pad4Px) : 0,
+            isPortraitViewport ? 0 : cornerSafePx);
+        int safeRight = Math.max(
+            cut.right > 0 ? cut.right + (isPortraitViewport ? pad2Px : pad4Px) : 0,
+            isPortraitViewport ? 0 : cornerSafePx);
+        int safeTop = Math.max(
+            cut.top > 0 ? cut.top + (isPortraitViewport ? pad4Px : pad2Px) : 0,
+            isPortraitViewport ? cornerSafePx : 0);
+        int safeBottom = Math.max(
+            cut.bottom > 0 ? cut.bottom + (isPortraitViewport ? pad4Px : pad2Px) : 0,
+            isPortraitViewport ? cornerSafePx : 0);
 
         if (SAFE_AREA_SYMMETRIC.equals(normalizedMode)) {
             final int horiz = Math.max(safeLeft, safeRight);
@@ -371,12 +402,13 @@ final class DeviceLayout {
     }
 
     @SuppressWarnings("deprecation")
-    static DisplayMetricsPx computeLandscapeDisplayMetricsPx(
+    static DisplayMetricsPx computeDisplayMetricsPx(
         Activity activity,
         WindowInsets insets,
         boolean isPhone,
         String mode,
-        int refreshHz
+        int refreshHz,
+        boolean targetPortrait
     ) {
         int rawW = 0;
         int rawH = 0;
@@ -399,15 +431,19 @@ final class DeviceLayout {
             rawH = Math.max(480, dm.heightPixels);
         }
 
-        final int landscapeW = Math.max(rawW, rawH);
-        final int landscapeH = Math.min(rawW, rawH);
+        final int longEdge = Math.max(rawW, rawH);
+        final int shortEdge = Math.min(rawW, rawH);
+        final int targetW = targetPortrait ? shortEdge : longEdge;
+        final int targetH = targetPortrait ? longEdge : shortEdge;
+        final int minW = targetPortrait ? 480 : 640;
+        final int minH = targetPortrait ? 640 : 480;
         final int safeRefreshHz = refreshHz > 0 ? refreshHz : 60;
         final String normalizedMode = normalizeSafeAreaMode(mode);
 
         if (SAFE_AREA_FULLSCREEN.equals(normalizedMode)) {
             return new DisplayMetricsPx(
-                Math.max(640, landscapeW & ~1),
-                Math.max(480, landscapeH & ~1),
+                Math.max(minW, targetW & ~1),
+                Math.max(minH, targetH & ~1),
                 safeRefreshHz);
         }
 
@@ -437,8 +473,6 @@ final class DeviceLayout {
                         if (r.width() <= 0 || r.height() <= 0) {
                             continue;
                         }
-                        // Assign each punch-hole/notch rect to its single closest edge so a
-                        // portrait top-corner hole only counts as a horizontal side inset in landscape.
                         final int distTop = Math.max(0, r.top);
                         final int distBottom = Math.max(0, rawH - r.bottom);
                         final int distLeft = Math.max(0, r.left);
@@ -472,19 +506,32 @@ final class DeviceLayout {
             }
         }
 
-        // Project portrait cutouts (top/bottom edges) to landscape side edges.
         final boolean isCurrentlyPortrait = rawW < rawH;
-        final int cutLeftPx = isCurrentlyPortrait ? curTop : curLeft;
-        final int cutRightPx = isCurrentlyPortrait ? curBottom : curRight;
-        final int cutTopPx = isCurrentlyPortrait ? curLeft : curTop;
-        final int cutBottomPx = isCurrentlyPortrait ? curRight : curBottom;
-
         final int pad4Px = Math.round(4f * density);
         final int pad2Px = Math.round(2f * density);
-        int leftPx = Math.max(cutLeftPx > 0 ? cutLeftPx + pad4Px : 0, cornerSafePx);
-        int rightPx = Math.max(cutRightPx > 0 ? cutRightPx + pad4Px : 0, cornerSafePx);
-        int topPx = cutTopPx > 0 ? cutTopPx + pad2Px : 0;
-        int bottomPx = cutBottomPx > 0 ? cutBottomPx + pad2Px : 0;
+        int leftPx;
+        int rightPx;
+        int topPx;
+        int bottomPx;
+        if (targetPortrait) {
+            final int cutLeftPx = isCurrentlyPortrait ? curLeft : curBottom;
+            final int cutRightPx = isCurrentlyPortrait ? curRight : curTop;
+            final int cutTopPx = isCurrentlyPortrait ? curTop : curLeft;
+            final int cutBottomPx = isCurrentlyPortrait ? curBottom : curRight;
+            leftPx = cutLeftPx > 0 ? cutLeftPx + pad2Px : 0;
+            rightPx = cutRightPx > 0 ? cutRightPx + pad2Px : 0;
+            topPx = Math.max(cutTopPx > 0 ? cutTopPx + pad4Px : 0, cornerSafePx);
+            bottomPx = Math.max(cutBottomPx > 0 ? cutBottomPx + pad4Px : 0, cornerSafePx);
+        } else {
+            final int cutLeftPx = isCurrentlyPortrait ? curTop : curLeft;
+            final int cutRightPx = isCurrentlyPortrait ? curBottom : curRight;
+            final int cutTopPx = isCurrentlyPortrait ? curLeft : curTop;
+            final int cutBottomPx = isCurrentlyPortrait ? curRight : curBottom;
+            leftPx = Math.max(cutLeftPx > 0 ? cutLeftPx + pad4Px : 0, cornerSafePx);
+            rightPx = Math.max(cutRightPx > 0 ? cutRightPx + pad4Px : 0, cornerSafePx);
+            topPx = cutTopPx > 0 ? cutTopPx + pad2Px : 0;
+            bottomPx = cutBottomPx > 0 ? cutBottomPx + pad2Px : 0;
+        }
 
         if (SAFE_AREA_SYMMETRIC.equals(normalizedMode)) {
             final int horizPx = Math.max(leftPx, rightPx);
@@ -495,13 +542,27 @@ final class DeviceLayout {
             bottomPx = vertPx;
         }
 
-        final int widthPx = Math.max(640, (landscapeW - leftPx - rightPx) & ~7);
-        final int heightPx = Math.max(480, (landscapeH - topPx - bottomPx) & ~7);
+        final int widthPx = Math.max(minW, (targetW - leftPx - rightPx) & ~7);
+        final int heightPx = Math.max(minH, (targetH - topPx - bottomPx) & ~7);
         return new DisplayMetricsPx(widthPx, heightPx, safeRefreshHz);
     }
 
-    @SuppressWarnings("deprecation")
+    static DisplayMetricsPx computeLandscapeDisplayMetricsPx(
+        Activity activity,
+        WindowInsets insets,
+        boolean isPhone,
+        String mode,
+        int refreshHz
+    ) {
+        return computeDisplayMetricsPx(activity, insets, isPhone, mode, refreshHz, false);
+    }
+
     static void applyWindowPresentation(Activity activity, boolean isPhone, boolean inDisplay) {
+        applyWindowPresentation(activity, isPhone, inDisplay, ORIENTATION_LANDSCAPE);
+    }
+
+    @SuppressWarnings("deprecation")
+    static void applyWindowPresentation(Activity activity, boolean isPhone, boolean inDisplay, String orientationMode) {
         final Window window = activity.getWindow();
         if (window == null) {
             return;
@@ -562,11 +623,9 @@ final class DeviceLayout {
             }
         }
 
-        if (isPhone) {
-            final int targetOrientation = preferredOrientationForPage(true, inDisplay);
-            if (activity.getRequestedOrientation() != targetOrientation) {
-                activity.setRequestedOrientation(targetOrientation);
-            }
+        final int targetOrientation = preferredOrientationForPage(isPhone, inDisplay, orientationMode);
+        if (activity.getRequestedOrientation() != targetOrientation) {
+            activity.setRequestedOrientation(targetOrientation);
         }
     }
 

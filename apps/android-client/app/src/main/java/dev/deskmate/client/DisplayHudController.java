@@ -24,6 +24,7 @@ final class DisplayHudController {
     private final LinearLayout container;
 
     private TextView hudReturnBtn;
+    private TextView hudRotateBtn;
     private ImageButton hudToggleBtn;
     private LinearLayout hudMetricsPill;
     private TextView hudFpsValue;
@@ -39,6 +40,7 @@ final class DisplayHudController {
 
     private boolean hudStateInitialized;
     private boolean lastHudExpanded;
+    private boolean lastHudPortrait;
     private boolean lastHudShowFps;
     private int lastHudFps = -1;
     private int lastHudRxFps = -1;
@@ -57,7 +59,7 @@ final class DisplayHudController {
         this.container = container;
     }
 
-    void init(Runnable onReturnHome, Runnable onToggleControls) {
+    void init(Runnable onReturnHome, Runnable onToggleOrientation, Runnable onToggleControls) {
         hudStateInitialized = false;
         container.removeAllViews();
         container.setOrientation(LinearLayout.HORIZONTAL);
@@ -80,6 +82,24 @@ final class DisplayHudController {
         UiModels.attachPressScale(hudReturnBtn);
         hudReturnBtn.setOnClickListener(v -> onReturnHome.run());
         container.addView(hudReturnBtn, retLp);
+
+        hudRotateBtn = new TextView(context);
+        hudRotateBtn.setText("竖屏");
+        hudRotateBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, isPhone ? 12f : 12.5f);
+        hudRotateBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        hudRotateBtn.setTextColor(StudioDrawables.COLOR_HUD_INK);
+        hudRotateBtn.setGravity(Gravity.CENTER);
+        hudRotateBtn.setBackground(StudioDrawables.pill(
+            context, StudioDrawables.COLOR_HUD_BG, StudioDrawables.COLOR_HUD_BORDER, 0.8f));
+        hudRotateBtn.setPadding(dp(isPhone ? 11f : 13f), 0, dp(isPhone ? 11f : 13f), 0);
+        UiIcons.setLeadingCompoundIcon(
+            hudRotateBtn, R.drawable.ic_quiet_refresh, StudioDrawables.COLOR_HUD_INK, 16f, 5f);
+        final LinearLayout.LayoutParams rotLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, dp(isPhone ? 34f : 38f));
+        rotLp.rightMargin = dp(8f);
+        UiModels.attachPressScale(hudRotateBtn);
+        hudRotateBtn.setOnClickListener(v -> onToggleOrientation.run());
+        container.addView(hudRotateBtn, rotLp);
 
         hudToggleBtn = new ImageButton(context);
         hudToggleBtn.setImageResource(R.drawable.ic_quiet_chevron_down);
@@ -175,6 +195,7 @@ final class DisplayHudController {
     }
 
     void update(boolean controlsExpanded,
+                boolean isPortrait,
                 boolean showFps,
                 int fps,
                 int rxFps,
@@ -198,6 +219,7 @@ final class DisplayHudController {
         final String batteryText = batteryLevel >= 0 ? ("电量 " + batteryLevel + "%") : "";
         if (hudStateInitialized &&
             controlsExpanded == lastHudExpanded &&
+            isPortrait == lastHudPortrait &&
             showFps == lastHudShowFps &&
             fps == lastHudFps &&
             rxFps == lastHudRxFps &&
@@ -211,45 +233,54 @@ final class DisplayHudController {
             batteryText.equals(lastHudBatteryText)) {
             return;
         }
+        if (!hudStateInitialized || isPortrait != lastHudPortrait) {
+            hudRotateBtn.setText(isPortrait ? "横屏" : "竖屏");
+            hudRotateBtn.setContentDescription(isPortrait ? "切换为横屏副屏" : "切换为竖屏副屏");
+        }
         if (!hudStateInitialized || controlsExpanded != lastHudExpanded) {
             final boolean animate = hudStateInitialized && UiModels.areAnimationsEnabled(context);
             final float targetRotation = controlsExpanded ? 180f : 0f;
             hudToggleBtn.setContentDescription(controlsExpanded ? "收起控制栏" : "展开控制栏");
+            final View[] expandableBtns = new View[] { hudReturnBtn, hudRotateBtn };
             if (animate) {
                 hudToggleBtn.animate().rotation(targetRotation)
                     .setDuration(180L)
                     .setInterpolator(new DecelerateInterpolator())
                     .start();
-                if (controlsExpanded) {
-                    hudReturnBtn.setVisibility(View.VISIBLE);
-                    hudReturnBtn.setAlpha(0f);
-                    hudReturnBtn.setScaleX(0.94f);
-                    hudReturnBtn.setScaleY(0.94f);
-                    hudReturnBtn.animate().alpha(1f).scaleX(1f).scaleY(1f)
-                        .setDuration(180L)
-                        .setInterpolator(new DecelerateInterpolator())
-                        .withEndAction(null)
-                        .start();
-                } else {
-                    hudReturnBtn.animate().alpha(0f).scaleX(0.94f).scaleY(0.94f)
-                        .setDuration(140L)
-                        .setInterpolator(new DecelerateInterpolator())
-                        .withEndAction(() -> {
-                            if (!lastHudExpanded) {
-                                hudReturnBtn.setVisibility(View.GONE);
-                                hudReturnBtn.setAlpha(1f);
-                                hudReturnBtn.setScaleX(1f);
-                                hudReturnBtn.setScaleY(1f);
-                            }
-                        })
-                        .start();
+                for (final View btn : expandableBtns) {
+                    if (controlsExpanded) {
+                        btn.setVisibility(View.VISIBLE);
+                        btn.setAlpha(0f);
+                        btn.setScaleX(0.94f);
+                        btn.setScaleY(0.94f);
+                        btn.animate().alpha(1f).scaleX(1f).scaleY(1f)
+                            .setDuration(180L)
+                            .setInterpolator(new DecelerateInterpolator())
+                            .withEndAction(null)
+                            .start();
+                    } else {
+                        btn.animate().alpha(0f).scaleX(0.94f).scaleY(0.94f)
+                            .setDuration(140L)
+                            .setInterpolator(new DecelerateInterpolator())
+                            .withEndAction(() -> {
+                                if (!lastHudExpanded) {
+                                    btn.setVisibility(View.GONE);
+                                    btn.setAlpha(1f);
+                                    btn.setScaleX(1f);
+                                    btn.setScaleY(1f);
+                                }
+                            })
+                            .start();
+                    }
                 }
             } else {
                 hudToggleBtn.setRotation(targetRotation);
-                hudReturnBtn.setAlpha(1f);
-                hudReturnBtn.setScaleX(1f);
-                hudReturnBtn.setScaleY(1f);
-                hudReturnBtn.setVisibility(controlsExpanded ? View.VISIBLE : View.GONE);
+                for (final View btn : expandableBtns) {
+                    btn.setAlpha(1f);
+                    btn.setScaleX(1f);
+                    btn.setScaleY(1f);
+                    btn.setVisibility(controlsExpanded ? View.VISIBLE : View.GONE);
+                }
             }
         }
         if (!hudStateInitialized || showFps != lastHudShowFps) {
@@ -301,6 +332,7 @@ final class DisplayHudController {
         }
         hudStateInitialized = true;
         lastHudExpanded = controlsExpanded;
+        lastHudPortrait = isPortrait;
         lastHudShowFps = showFps;
         lastHudFps = fps;
         lastHudRxFps = rxFps;

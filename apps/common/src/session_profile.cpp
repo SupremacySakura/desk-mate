@@ -64,10 +64,17 @@ CapabilitySet make_device_capabilities(std::uint16_t width,
       prefer_hevc ? std::vector<VideoEncoder>{VideoEncoder::Hevc,
                                               VideoEncoder::H264}
                   : std::vector<VideoEncoder>{VideoEncoder::H264};
-  append_resolution_unique(capabilities, 2800, 1840, 120);
-  append_resolution_unique(capabilities, 2800, 1840, 60);
-  append_resolution_unique(capabilities, 1920, 1200, 60);
-  append_resolution_unique(capabilities, 1280, 800, 60);
+  if (height > width) {
+    append_resolution_unique(capabilities, 1840, 2800, 120);
+    append_resolution_unique(capabilities, 1840, 2800, 60);
+    append_resolution_unique(capabilities, 1200, 1920, 60);
+    append_resolution_unique(capabilities, 800, 1280, 60);
+  } else {
+    append_resolution_unique(capabilities, 2800, 1840, 120);
+    append_resolution_unique(capabilities, 2800, 1840, 60);
+    append_resolution_unique(capabilities, 1920, 1200, 60);
+    append_resolution_unique(capabilities, 1280, 800, 60);
+  }
   return capabilities;
 }
 

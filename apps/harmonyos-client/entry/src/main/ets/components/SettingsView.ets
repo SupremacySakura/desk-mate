@@ -13,6 +13,7 @@ import {
   REFRESH_OPTIONS,
   RefreshOption,
   refreshDisplayName,
+  DISPLAY_ORIENTATION_OPTIONS,
   RESOLUTION_OPTIONS,
   ResolutionOption,
   resolutionDisplayName,
@@ -46,6 +47,7 @@ export struct SettingsView {
   @Prop customHeightDraft: string = '1080';
   @Prop customResolutionError: string = '';
   @Prop safeAreaMode: string = 'auto';
+  @Prop displayOrientation: string = 'landscape';
   @Prop keyboardHaptics: boolean = true;
   @Prop trackpadSpeed: number = DEFAULT_TRACKPAD_SPEED;
   @Prop trackpadScrollSpeed: number = DEFAULT_TRACKPAD_SCROLL_SPEED;
@@ -67,6 +69,7 @@ export struct SettingsView {
   onSelectTrackpadSpeed: (speed: number) => void = () => {};
   onSelectTrackpadScrollSpeed: (speed: number) => void = () => {};
   onSelectSafeArea: (mode: string) => void = () => {};
+  onSelectDisplayOrientation: (mode: string) => void = () => {};
   onSelectCodec: (codec: string) => void = () => {};
   onSelectResolution: (key: string) => void = () => {};
   onCustomWidthChange: (val: string) => void = () => {};
@@ -545,22 +548,49 @@ export struct SettingsView {
       .padding({ left: 16, right: 16, top: 14, bottom: 16 })
       .alignItems(HorizontalAlign.Start)
 
-      if (this.isPhone) {
-        Divider().color($r('app.color.dm_soft_hairline')).strokeWidth(0.8).margin({ left: 16, right: 16 })
+      Divider().color($r('app.color.dm_soft_hairline')).strokeWidth(0.8).margin({ left: 16, right: 16 })
+      Column({ space: 10 }) {
         Column({ space: 3 }) {
-          Text('横竖屏自动切换')
+          Text('副屏方向')
             .fontSize(14)
             .fontWeight(FontWeight.Medium)
             .fontColor($r('app.color.dm_ink'))
-          Text('连接前保持竖屏便于配置，进入扩展画面后自动切换横屏并支持左右翻转')
+          Text('设置扩展副屏默认方向；全屏画面中也可在悬浮栏一键翻转，自动旋转模式会随设备握持自动重连切换')
             .fontSize(12)
             .lineHeight(18)
             .fontColor($r('app.color.dm_ink_secondary'))
         }
         .width('100%')
-        .padding({ left: 16, right: 16, top: 14, bottom: 14 })
         .alignItems(HorizontalAlign.Start)
+
+        Row({ space: 2 }) {
+          ForEach(DISPLAY_ORIENTATION_OPTIONS, (option: CodecOption) => {
+            Button({ type: ButtonType.Normal }) {
+              Text(option.title)
+                .fontSize(this.compact ? 12 : 13)
+                .fontWeight(this.displayOrientation === option.value ? FontWeight.Medium : FontWeight.Normal)
+                .fontColor(this.displayOrientation === option.value ? $r('app.color.dm_ink') : $r('app.color.dm_ink_secondary'))
+                .width('100%')
+                .textAlign(TextAlign.Center)
+                .padding({ top: 7, bottom: 7 })
+            }
+            .layoutWeight(1)
+            .backgroundColor(this.displayOrientation === option.value ? $r('app.color.dm_seg_thumb') : Color.Transparent)
+            .shadow(this.segThumbShadow(this.displayOrientation === option.value))
+            .borderRadius(999)
+            .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
+            .onClick(() => this.onSelectDisplayOrientation(option.value))
+          }, (option: CodecOption) => `orient-seg:${option.value}`)
+        }
+        .width('100%')
+        .constraintSize({ maxWidth: this.compact ? 999 : 420 })
+        .padding(3)
+        .backgroundColor($r('app.color.dm_subtle'))
+        .borderRadius(999)
       }
+      .width('100%')
+      .padding({ left: 16, right: 16, top: 14, bottom: 16 })
+      .alignItems(HorizontalAlign.Start)
 
     }
     .width('100%')

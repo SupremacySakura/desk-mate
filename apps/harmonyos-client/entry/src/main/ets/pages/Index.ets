@@ -1,11 +1,13 @@
 import { AccessoryLink, LinkSnapshot } from '../deskmate/AccessoryLink';
 import { BackgroundAudioKeeper } from '../deskmate/BackgroundAudioKeeper';
 import {
+  computeDisplayMetricsPx,
   computeDisplayViewport,
-  computeLandscapeDisplayMetricsPx,
   DisplayMetricsPx,
+  DisplayOrientationMode,
   DisplayViewport,
   isPhoneDevice,
+  normalizeDisplayOrientationMode,
   normalizeSafeAreaMode,
   preferredOrientationForPage,
   readCutoutInsets,
@@ -74,6 +76,7 @@ PersistentStorage.persistProp('deskMateResolution', 'auto');
 PersistentStorage.persistProp('deskMateCustomWidth', 1920);
 PersistentStorage.persistProp('deskMateCustomHeight', 1080);
 PersistentStorage.persistProp('deskMateSafeAreaMode', 'auto');
+PersistentStorage.persistProp('deskMateDisplayOrientation', 'landscape');
 PersistentStorage.persistProp('deskMateKeyboardHaptics', true);
 PersistentStorage.persistProp('deskMateTrackpadSpeed', DEFAULT_TRACKPAD_SPEED);
 PersistentStorage.persistProp('deskMateTrackpadScrollSpeed', DEFAULT_TRACKPAD_SCROLL_SPEED);
@@ -96,11 +99,13 @@ struct Index {
   @StorageLink('deskMateCustomWidth') private customWidth: number = 1920;
   @StorageLink('deskMateCustomHeight') private customHeight: number = 1080;
   @StorageLink('deskMateSafeAreaMode') private safeAreaMode: string = 'auto';
+  @StorageLink('deskMateDisplayOrientation') private displayOrientation: string = 'landscape';
   @StorageLink('deskMateKeyboardHaptics') private keyboardHaptics: boolean = true;
   @StorageLink('deskMateTrackpadSpeed') private trackpadSpeed: number = DEFAULT_TRACKPAD_SPEED;
   @StorageLink('deskMateTrackpadScrollSpeed') private trackpadScrollSpeed: number = DEFAULT_TRACKPAD_SCROLL_SPEED;
   @StorageLink('deskMateRecentHosts') private recentHostsJson: string = '[]';
   @StorageProp(REDUCE_MOTION_STORAGE_KEY) private reduceMotion: boolean = false;
+  @State private sessionPortraitOverride: boolean | undefined = undefined;
   @State private handshakeHostOs: string = 'unknown';
   @State private trackpadBackend: string = 'unknown';
   @State private customWidthDraft: string = '1920';
@@ -125,6 +130,7 @@ struct Index {
   @State private refreshChangedWhileConnected: boolean = false;
   @State private resolutionChangedWhileConnected: boolean = false;
   @State private safeAreaChangedWhileConnected: boolean = false;
+  @State private orientationChangedWhileConnected: boolean = false;
   private readonly isPhone: boolean = isPhoneDevice();
   @State private windowWidthVp: number = isPhoneDevice() ? 390 : 1024;
   @State private windowHeightVp: number = isPhoneDevice() ? 844 : 768;
@@ -140,6 +146,8 @@ struct Index {
   private isDisappeared: boolean = false;
   private mainWindow: window.Window | undefined = undefined;
   private lastAppliedOrientation: window.Orientation | undefined = undefined;
+  private lastReportedPortrait: boolean = false;
+  private autoRotateTimer: number = -1;
   private readonly handleWindowSizeChange = (size: window.Size): void => {
     try {
       const uiContext: UIContext = this.getUIContext();
@@ -152,6 +160,16 @@ struct Index {
     }
     if (this.mainWindow !== undefined) {
       this.refreshSafeAreas(this.mainWindow);
+    }
+    if (this.page === 'display' && this.sessionPortraitOverride === undefined &&
+        normalizeDisplayOrientationMode(this.displayOrientation) === 'auto' &&
+        size.width > 0 && size.height > 0) {
+      const nowPortrait: boolean = size.height > size.width;
+      if (nowPortrait !== this.lastReportedPortrait) {
+        this.scheduleAutoRotateSwitch(nowPortrait);
+      } else {
+        this.clearAutoRotateTimer();
+      }
     }
   };
   private readonly handleAvoidAreaChange = (_options: window.AvoidAreaOptions): void => {
@@ -180,6 +198,9 @@ struct Index {
         this.refreshChangedWhileConnected = false;
         this.resolutionChangedWhileConnected = false;
         this.safeAreaChangedWhileConnected = false;
+        this.orientationChangedWhileConnected = false;
+        this.sessionPortraitOverride = undefined;
+        this.clearAutoRotateTimer();
         this.lastRendered = 0;
         this.lastReceived = 0;
         this.lastDropped = 0;
@@ -373,8 +394,47 @@ struct Index {
       this.codecChangedWhileConnected ||
       this.refreshChangedWhileConnected ||
       this.resolutionChangedWhileConnected ||
-      this.safeAreaChangedWhileConnected
+      this.safeAreaChangedWhileConnected ||
+      this.orientationChangedWhileConnected
     );
+  }
+
+  private clearAutoRotateTimer(): void {
+    if (this.autoRotateTimer >= 0) {
+      clearTimeout(this.autoRotateTimer);
+      this.autoRotateTimer = -1;
+    }
+  }
+
+  private resolveEffectivePortrait(): boolean {
+    if (this.sessionPortraitOverride !== undefined) {
+      return this.sessionPortraitOverride;
+    }
+    const mode: DisplayOrientationMode = normalizeDisplayOrientationMode(this.displayOrientation);
+    if (mode === 'portrait') {
+      return true;
+    }
+    if (mode === 'auto') {
+      return this.windowHeightVp > this.windowWidthVp;
+    }
+    return false;
+  }
+
+  private scheduleAutoRotateSwitch(targetPortrait: boolean): void {
+    this.clearAutoRotateTimer();
+    this.autoRotateTimer = setTimeout(() => {
+      this.autoRotateTimer = -1;
+      if (this.isDisappeared || this.page !== 'display' || this.sessionPortraitOverride !== undefined) {
+        return;
+      }
+      if (normalizeDisplayOrientationMode(this.displayOrientation) !== 'auto') {
+        return;
+      }
+      const currentPortrait: boolean = this.windowHeightVp > this.windowWidthVp;
+      if (currentPortrait === targetPortrait && currentPortrait !== this.lastReportedPortrait) {
+        this.applyDisplayOrientationSwitch(targetPortrait);
+      }
+    }, 600);
   }
 
   private refreshSafeAreas(appWindow: window.Window): void {
@@ -442,24 +502,21 @@ struct Index {
     this.refreshSafeAreas(appWindow);
   }
 
-  private shouldUseLandscapeOrientation(): boolean {
-    if (this.page === 'display' || this.page === 'keyboard') {
-      return true;
+  private resolveTargetWindowOrientation(): window.Orientation {
+    if (this.page === 'keyboard') {
+      return preferredOrientationForPage(this.isPhone, true, 'landscape', true);
     }
-    if (this.activeWorkModeId.length > 0) {
-      const mode: WorkModeItem | undefined = findWorkModeById(this.activeWorkModeId);
-      if (mode !== undefined && mode.requiresLandscape) {
-        return true;
-      }
+    if (this.page === 'display') {
+      const mode: DisplayOrientationMode = this.sessionPortraitOverride !== undefined
+        ? (this.sessionPortraitOverride ? 'portrait' : 'landscape')
+        : normalizeDisplayOrientationMode(this.displayOrientation);
+      return preferredOrientationForPage(this.isPhone, true, mode, false);
     }
-    return false;
+    return preferredOrientationForPage(this.isPhone, false, 'landscape', false);
   }
 
-  private applyOrientationForMode(requiresLandscape: boolean, appWindow?: window.Window): void {
-    if (!this.isPhone) {
-      return;
-    }
-    const target: window.Orientation = preferredOrientationForPage(this.isPhone, requiresLandscape);
+  private applyOrientationForPage(appWindow?: window.Window): void {
+    const target: window.Orientation = this.resolveTargetWindowOrientation();
     if (target === this.lastAppliedOrientation) {
       return;
     }
@@ -482,7 +539,7 @@ struct Index {
     const immersive: boolean = this.page === 'display' || this.page === 'keyboard';
     const bars: Array<'status' | 'navigation'> = immersive ? [] : ['status', 'navigation'];
     appWindow.setWindowSystemBarEnable(bars).catch(() => {});
-    this.applyOrientationForMode(this.shouldUseLandscapeOrientation(), appWindow);
+    this.applyOrientationForPage(appWindow);
   }
 
   private syncWindowPresentation(): void {
@@ -500,11 +557,14 @@ struct Index {
     try {
       const info: display.Display = display.getDefaultDisplaySync();
       if (info.width > 0 && info.height > 0) {
-        const metrics: DisplayMetricsPx = computeLandscapeDisplayMetricsPx(
+        const targetPortrait: boolean = this.resolveEffectivePortrait();
+        this.lastReportedPortrait = targetPortrait;
+        const metrics: DisplayMetricsPx = computeDisplayMetricsPx(
           info,
           undefined,
           this.isPhone,
-          normalizeSafeAreaMode(this.safeAreaMode)
+          normalizeSafeAreaMode(this.safeAreaMode),
+          targetPortrait
         );
         native.setDisplayMetrics(metrics.widthPx, metrics.heightPx, metrics.refreshHz);
       }
@@ -525,11 +585,14 @@ struct Index {
       } catch (error) {
         cutoutInfo = undefined;
       }
-      const metrics: DisplayMetricsPx = computeLandscapeDisplayMetricsPx(
+      const targetPortrait: boolean = this.resolveEffectivePortrait();
+      this.lastReportedPortrait = targetPortrait;
+      const metrics: DisplayMetricsPx = computeDisplayMetricsPx(
         info,
         cutoutInfo,
         this.isPhone,
-        normalizeSafeAreaMode(this.safeAreaMode)
+        normalizeSafeAreaMode(this.safeAreaMode),
+        targetPortrait
       );
       native.setDisplayMetrics(metrics.widthPx, metrics.heightPx, metrics.refreshHz);
     } catch (error) {
@@ -547,6 +610,46 @@ struct Index {
     if (this.link.state === 'connected') {
       this.safeAreaChangedWhileConnected = true;
     }
+  }
+
+  private selectDisplayOrientation(mode: string): void {
+    const normalized: DisplayOrientationMode = normalizeDisplayOrientationMode(mode);
+    if (this.displayOrientation === normalized && this.sessionPortraitOverride === undefined) {
+      return;
+    }
+    this.displayOrientation = normalized;
+    this.sessionPortraitOverride = undefined;
+    this.reportDisplayMetricsSync();
+    void this.reportDisplayMetricsAsync();
+    this.syncPreferredResolutionToNative();
+    if (this.link.state === 'connected') {
+      this.orientationChangedWhileConnected = true;
+    }
+  }
+
+  private applyDisplayOrientationSwitch(targetPortrait: boolean): void {
+    this.clearAutoRotateTimer();
+    this.lastReportedPortrait = targetPortrait;
+    this.reportDisplayMetricsSync();
+    void this.reportDisplayMetricsAsync();
+    this.syncPreferredResolutionToNative();
+    if (this.link.state === 'connected' && native.isRunning()) {
+      const parsed: EngineSnapshot | undefined = this.parseEngine();
+      this.displayReconnectPending = true;
+      this.displayReconnectDeadline = Date.now() + 6000;
+      this.reconnectBaselineRendered = parsed !== undefined ? (parsed.decoderRendered || 0) : this.lastRenderedObserved;
+      this.reconnectSawTransition = false;
+      this.triggerReconnect(false);
+      this.showToast(targetPortrait ? '正在切换为竖屏副屏…' : '正在切换为横屏副屏…');
+    }
+  }
+
+  private toggleDisplayOrientationInSession(): void {
+    const nextPortrait: boolean = !this.resolveEffectivePortrait();
+    this.sessionPortraitOverride = nextPortrait;
+    this.controlsExpanded = false;
+    this.syncWindowPresentation();
+    this.applyDisplayOrientationSwitch(nextPortrait);
   }
 
   private selectCodec(codec: string): void {
@@ -575,7 +678,8 @@ struct Index {
     const dims: Array<number> = resolveTargetResolutionDims(
       this.preferredResolution,
       this.customWidth,
-      this.customHeight
+      this.customHeight,
+      this.resolveEffectivePortrait()
     );
     native.setPreferredResolution(dims[0], dims[1]);
   }
@@ -653,6 +757,8 @@ struct Index {
     this.refreshChangedWhileConnected = false;
     this.resolutionChangedWhileConnected = false;
     this.safeAreaChangedWhileConnected = false;
+    this.orientationChangedWhileConnected = false;
+    this.reportDisplayMetricsSync();
     this.syncPreferredResolutionToNative();
     this.frameReady = false;
     this.fps = 0;
@@ -965,6 +1071,7 @@ struct Index {
 
   aboutToDisappear(): void {
     this.isDisappeared = true;
+    this.clearAutoRotateTimer();
     this.clearKeyboardReconnectState();
     this.backgroundAudioKeeper.dispose(this.resolveAbilityContext());
     if (this.mainWindow !== undefined) {
@@ -1322,6 +1429,9 @@ struct Index {
 
   private navigate(page: Page): void {
     this.controlsExpanded = false;
+    if (page !== 'display') {
+      this.clearAutoRotateTimer();
+    }
     if (this.latestEngineJson !== this.engine) {
       this.engine = this.latestEngineJson;
     }
@@ -1545,6 +1655,7 @@ struct Index {
       customHeightDraft: this.customHeightDraft,
       customResolutionError: this.customResolutionError,
       safeAreaMode: this.safeAreaMode,
+      displayOrientation: this.displayOrientation,
       keyboardHaptics: this.keyboardHaptics,
       trackpadSpeed: normalizeTrackpadSpeed(this.trackpadSpeed),
       trackpadScrollSpeed: normalizeTrackpadScrollSpeed(this.trackpadScrollSpeed),
@@ -1569,6 +1680,7 @@ struct Index {
         this.syncDisplayTrackpadTuning();
       },
       onSelectSafeArea: (mode: string) => this.selectSafeAreaMode(mode),
+      onSelectDisplayOrientation: (mode: string) => this.selectDisplayOrientation(mode),
       onSelectCodec: (codec: string) => this.selectCodec(codec),
       onSelectResolution: (key: string) => this.selectResolution(key),
       onCustomWidthChange: (val: string) => {
@@ -1882,6 +1994,7 @@ struct Index {
       } else {
         DisplayHudOverlay({
           isPhone: this.isPhone,
+          isPortrait: this.resolveEffectivePortrait(),
           controlsExpanded: this.controlsExpanded,
           showFps: this.showFps,
           rxFps: this.rxFps,
@@ -1899,6 +2012,7 @@ struct Index {
           padBottom: Math.max(10, this.currentDisplayViewport().safeBottomVp + 8),
           onReturnHome: () => this.navigate('home'),
           onSwitchToKeyboard: () => this.enterKeyboardTrackpadMode(),
+          onToggleOrientation: () => this.toggleDisplayOrientationInSession(),
           onToggleControls: () => {
             this.getUIContext().animateTo(uiSpringAnimateParam(this.reduceMotion, 0.28, 1.0), () => {
               this.controlsExpanded = !this.controlsExpanded;

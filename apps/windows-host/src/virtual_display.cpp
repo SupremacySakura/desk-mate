@@ -371,54 +371,118 @@ int apply_best_mode_for_monitor(std::uintptr_t monitor_handle, int target_w,
     log_out += " [已拒绝修改物理显示器分辨率]";
     return 0;
   }
-  std::vector<DisplayModeCandidate> candidates;
+  const bool want_portrait = target_h > target_w;
+  const DWORD desired_orientation = want_portrait ? DMDO_90 : DMDO_DEFAULT;
+
+  // EnumDisplaySettingsExW with EDS_ROTATEDMODE enumerates modes across all
+  // orientations, so switching from DMDO_90 back to DMDO_DEFAULT (or vice
+  // versa) always finds the target orientation's modes.
+  std::vector<DisplayModeCandidate> oriented_candidates;
+  std::vector<DisplayModeCandidate> landscape_candidates;
+  std::vector<DisplayModeCandidate> all_candidates;
   DEVMODEW dm{};
   dm.dmSize = sizeof(dm);
-  for (DWORD idx = 0; EnumDisplaySettingsW(mi.szDevice, idx, &dm); ++idx) {
+  for (DWORD idx = 0;
+       EnumDisplaySettingsExW(mi.szDevice, idx, &dm, EDS_ROTATEDMODE);
+       ++idx) {
     if (dm.dmPelsWidth > 0 && dm.dmPelsHeight > 0) {
-      candidates.push_back(DisplayModeCandidate{
+      const DisplayModeCandidate cand{
           static_cast<int>(dm.dmPelsWidth), static_cast<int>(dm.dmPelsHeight),
           dm.dmDisplayFrequency > 1 ? static_cast<int>(dm.dmDisplayFrequency)
-                                    : 60});
+                                    : 60};
+      all_candidates.push_back(cand);
+      if (dm.dmDisplayOrientation == desired_orientation) {
+        oriented_candidates.push_back(cand);
+      }
+      if (dm.dmDisplayOrientation == DMDO_DEFAULT &&
+          cand.width >= cand.height) {
+        landscape_candidates.push_back(cand);
+      }
     }
     ZeroMemory(&dm, sizeof(dm));
     dm.dmSize = sizeof(dm);
   }
-  const auto picked =
-      pick_best_display_mode(candidates, target_w, target_h, target_hz);
-  if (!picked.has_value()) {
-    return 0;
+  if (all_candidates.empty()) {
+    ZeroMemory(&dm, sizeof(dm));
+    dm.dmSize = sizeof(dm);
+    for (DWORD idx = 0; EnumDisplaySettingsW(mi.szDevice, idx, &dm); ++idx) {
+      if (dm.dmPelsWidth > 0 && dm.dmPelsHeight > 0) {
+        const DisplayModeCandidate cand{
+            static_cast<int>(dm.dmPelsWidth), static_cast<int>(dm.dmPelsHeight),
+            dm.dmDisplayFrequency > 1 ? static_cast<int>(dm.dmDisplayFrequency)
+                                      : 60};
+        all_candidates.push_back(cand);
+        if (cand.width >= cand.height) {
+          landscape_candidates.push_back(cand);
+        }
+      }
+      ZeroMemory(&dm, sizeof(dm));
+      dm.dmSize = sizeof(dm);
+    }
   }
+
+  std::optional<DisplayModeCandidate> picked =
+      pick_best_display_mode(oriented_candidates, target_w, target_h, target_hz);
+  DWORD target_orientation = desired_orientation;
+  if (!picked.has_value()) {
+    const int land_w = std::max(target_w, target_h);
+    const int land_h = std::min(target_w, target_h);
+    const auto& fallback_pool =
+        !landscape_candidates.empty() ? landscape_candidates : all_candidates;
+    const auto land_pick =
+        pick_best_display_mode(fallback_pool, land_w, land_h, target_hz);
+    if (!land_pick.has_value()) {
+      return 0;
+    }
+    const int mode_long = std::max(land_pick->width, land_pick->height);
+    const int mode_short = std::min(land_pick->width, land_pick->height);
+    picked = DisplayModeCandidate{
+        want_portrait ? mode_short : mode_long,
+        want_portrait ? mode_long : mode_short,
+        land_pick->refresh_hz};
+  }
+  const DisplayModeCandidate chosen = *picked;
+
   DEVMODEW cur{};
   cur.dmSize = sizeof(cur);
-  if (EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &cur) &&
-      static_cast<int>(cur.dmPelsWidth) == picked->width &&
-      static_cast<int>(cur.dmPelsHeight) == picked->height &&
-      static_cast<int>(cur.dmDisplayFrequency) == picked->refresh_hz) {
-    return picked->refresh_hz;
+  const bool has_cur =
+      EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &cur) != FALSE;
+  if (has_cur &&
+      static_cast<int>(cur.dmPelsWidth) == chosen.width &&
+      static_cast<int>(cur.dmPelsHeight) == chosen.height &&
+      static_cast<int>(cur.dmDisplayFrequency) == chosen.refresh_hz &&
+      cur.dmDisplayOrientation == target_orientation) {
+    return chosen.refresh_hz;
   }
   DEVMODEW apply{};
+  if (has_cur) {
+    apply = cur;
+  }
   apply.dmSize = sizeof(apply);
-  apply.dmPelsWidth = static_cast<DWORD>(picked->width);
-  apply.dmPelsHeight = static_cast<DWORD>(picked->height);
-  apply.dmDisplayFrequency = static_cast<DWORD>(picked->refresh_hz);
-  apply.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
+  apply.dmDriverExtra = 0;
+  apply.dmPelsWidth = static_cast<DWORD>(chosen.width);
+  apply.dmPelsHeight = static_cast<DWORD>(chosen.height);
+  apply.dmDisplayFrequency = static_cast<DWORD>(chosen.refresh_hz);
+  apply.dmDisplayOrientation = target_orientation;
+  apply.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY |
+                   DM_DISPLAYORIENTATION;
   const LONG chg =
       ChangeDisplaySettingsExW(mi.szDevice, &apply, nullptr, CDS_UPDATEREGISTRY,
                                nullptr);
-  log_out += " mode=" + std::to_string(picked->width) + "x" +
-             std::to_string(picked->height) + "@" +
-             std::to_string(picked->refresh_hz) + " (rc=" +
-             std::to_string(chg) + ")";
+  log_out += " mode=" + std::to_string(chosen.width) + "x" +
+             std::to_string(chosen.height) + "@" +
+             std::to_string(chosen.refresh_hz) +
+             (target_orientation == DMDO_90 ? " [DMDO_90]" : " [DMDO_DEFAULT]") +
+             " (rc=" + std::to_string(chg) + ")";
   if (chg != DISP_CHANGE_SUCCESSFUL) {
     log_out += " [模式切换失败]";
     return 0;
   }
-  if (picked->refresh_hz < target_hz) {
+  if (chosen.refresh_hz < target_hz) {
     log_out += " [驱动不支持 " + std::to_string(target_hz) + "Hz，实际 " +
-               std::to_string(picked->refresh_hz) + "Hz]";
+               std::to_string(chosen.refresh_hz) + "Hz]";
   }
-  return picked->refresh_hz;
+  return chosen.refresh_hz;
 }
 #endif
 
@@ -765,10 +829,14 @@ std::uintptr_t VirtualDisplayManager::create_display(std::uint64_t link_id,
         pinned_slots.insert(other_md.parsec_mode_slot);
       }
     }
+    // Parsec VDD custom modes are landscape-native; portrait display is
+    // applied via Windows' built-in DMDO_90 display orientation.
+    const int reg_w = std::max(width, height);
+    const int reg_h = std::min(width, height);
     int mode_slot = -1;
     std::string reg_error;
     const bool registered = register_parsec_custom_resolution(
-        width, height, refresh_hz, pinned_slots, mode_slot, reg_error);
+        reg_w, reg_h, refresh_hz, pinned_slots, mode_slot, reg_error);
     int vdd_index = -1;
     if (!parsec_vdd_ioctl(parsec, kVddIoctlAdd, nullptr, 0, &vdd_index) ||
         vdd_index < 0) {
@@ -972,23 +1040,31 @@ bool VirtualDisplayManager::apply_display_mode(std::uintptr_t monitor_handle,
       }
     }
     if (vdd_index >= 0) {
-      int mode_slot = -1;
-      std::string reg_error;
-      if (!register_parsec_custom_resolution(width, height, refresh_hz,
-                                             pinned_slots, mode_slot,
-                                             reg_error)) {
-        log_out = reg_error + "；";
-      } else if (mode_slot >= 0 && matched_link_id != 0) {
-        std::lock_guard lock(mutex_);
-        auto it = managed_.find(matched_link_id);
-        if (it != managed_.end()) {
-          it->second.parsec_mode_slot = mode_slot;
+      // Always register landscape dimensions in Parsec VDD; orientation flips
+      // reuse the existing mode slot and only rotate via ChangeDisplaySettingsExW.
+      const int reg_w = std::max(width, height);
+      const int reg_h = std::min(width, height);
+      const int existing_slot =
+          find_parsec_custom_resolution_slot(reg_w, reg_h, refresh_hz);
+      if (existing_slot < 0) {
+        int mode_slot = -1;
+        std::string reg_error;
+        if (!register_parsec_custom_resolution(reg_w, reg_h, refresh_hz,
+                                               pinned_slots, mode_slot,
+                                               reg_error)) {
+          log_out = reg_error + "；";
+        } else if (mode_slot >= 0 && matched_link_id != 0) {
+          std::lock_guard lock(mutex_);
+          auto it = managed_.find(matched_link_id);
+          if (it != managed_.end()) {
+            it->second.parsec_mode_slot = mode_slot;
+          }
         }
+        // The driver only re-reads the registry custom-mode table on
+        // VDD_IOCTL_UPDATE, so a hot resolution/refresh change needs both calls.
+        (void)parsec_vdd_ioctl(static_cast<HANDLE>(parsec_handle_),
+                               kVddIoctlUpdate, nullptr, 0, nullptr);
       }
-      // The driver only re-reads the registry custom-mode table on
-      // VDD_IOCTL_UPDATE, so a hot refresh change needs both calls.
-      (void)parsec_vdd_ioctl(static_cast<HANDLE>(parsec_handle_),
-                             kVddIoctlUpdate, nullptr, 0, nullptr);
     }
   }
   const int applied_hz = apply_best_mode_for_monitor(

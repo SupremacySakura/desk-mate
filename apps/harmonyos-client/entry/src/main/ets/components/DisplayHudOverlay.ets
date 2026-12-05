@@ -13,6 +13,7 @@ const IDLE_DIM_OPACITY: number = 0.36;
 @Component
 export struct DisplayHudOverlay {
   @Prop isPhone: boolean = false;
+  @Prop isPortrait: boolean = false;
   @Prop @Watch('onControlsExpandedChanged') controlsExpanded: boolean = false;
   @Prop @Watch('onBoundsChanged') showFps: boolean = false;
   @Prop rxFps: number = 0;
@@ -32,6 +33,7 @@ export struct DisplayHudOverlay {
 
   onReturnHome: () => void = () => {};
   onSwitchToKeyboard: () => void = () => {};
+  onToggleOrientation: () => void = () => {};
   onToggleControls: () => void = () => {};
 
   @State private dockSide: 'left' | 'right' = 'left';
@@ -337,6 +339,41 @@ export struct DisplayHudOverlay {
   }
 
   @Builder
+  private orientationPillButton() {
+    Button({ type: ButtonType.Normal }) {
+      Row({ space: 4 }) {
+        StudioGlyph({
+          name: 'refresh',
+          glyphSize: 15,
+          color: '#F4F4F6'
+        })
+        Text(this.isPortrait ? '横屏' : '竖屏')
+          .fontSize(this.isPhone ? 12 : 12.5)
+          .fontWeight(FontWeight.Medium)
+          .fontColor('#F4F4F6')
+      }
+      .alignItems(VerticalAlign.Center)
+    }
+    .height(this.pillSize())
+    .padding({ left: this.isPhone ? 11 : 13, right: this.isPhone ? 11 : 13 })
+    .backgroundColor('#9914161A')
+    .backgroundBlurStyle(BlurStyle.BACKGROUND_THIN, {
+      colorMode: ThemeColorMode.DARK,
+      adaptiveColor: AdaptiveColor.DEFAULT,
+      scale: 0.85
+    })
+    .border({ width: 0.8, color: '#29FFFFFF' })
+    .borderRadius(999)
+    .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+    .transition(this.hudControlTransition())
+    .accessibilityText(this.isPortrait ? '切换为横屏副屏' : '切换为竖屏副屏')
+    .onClick(() => {
+      this.wakeFromIdle();
+      this.onToggleOrientation();
+    })
+  }
+
+  @Builder
   private telemetryCapsule() {
     Column({ space: this.isPhone ? 3 : 4 }) {
       Row({ space: this.isPhone ? 6 : 9 }) {
@@ -441,11 +478,13 @@ export struct DisplayHudOverlay {
           this.togglePillButton()
           if (this.controlsExpanded) {
             this.homePillButton()
+            this.orientationPillButton()
             this.keyboardPillButton()
           }
         } else {
           if (this.controlsExpanded) {
             this.keyboardPillButton()
+            this.orientationPillButton()
             this.homePillButton()
           }
           this.togglePillButton()

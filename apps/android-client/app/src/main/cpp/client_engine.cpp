@@ -125,10 +125,13 @@ bool ClientEngine::start(int accessory_fd, ANativeWindow* window, int width,
   }
   const int safe_w = width > 0 ? width : 1920;
   const int safe_h = height > 0 ? height : 1200;
+  const bool portrait = safe_h > safe_w;
+  const int long_edge = std::max(640, std::max(safe_w, safe_h) & ~1);
+  const int short_edge = std::max(480, std::min(safe_w, safe_h) & ~1);
   {
     std::lock_guard lock(mutex_);
-    width_ = std::max(640, std::max(safe_w, safe_h) & ~1);
-    height_ = std::max(480, std::min(safe_w, safe_h) & ~1);
+    width_ = portrait ? short_edge : long_edge;
+    height_ = portrait ? long_edge : short_edge;
     refresh_hz_ = refresh_hz > 0 ? refresh_hz : 60;
   }
   {
@@ -260,9 +263,12 @@ void ClientEngine::set_display_metrics(int width, int height, int refresh_hz) {
   if (width <= 0 || height <= 0) {
     return;
   }
+  const bool portrait = height > width;
+  const int long_edge = std::max(640, std::max(width, height) & ~1);
+  const int short_edge = std::max(480, std::min(width, height) & ~1);
   std::lock_guard lock(mutex_);
-  width_ = std::max(640, std::max(width, height) & ~1);
-  height_ = std::max(480, std::min(width, height) & ~1);
+  width_ = portrait ? short_edge : long_edge;
+  height_ = portrait ? long_edge : short_edge;
   if (refresh_hz > 0) {
     refresh_hz_ = refresh_hz;
   }
@@ -303,11 +309,13 @@ void ClientEngine::set_preferred_resolution(int width, int height) {
   int norm_w = 0;
   int norm_h = 0;
   if (width > 0 && height > 0) {
-    const int w = std::clamp(std::max(width, height), 640, 3840) & ~1;
-    const int h = std::clamp(std::min(width, height), 480, 2160) & ~1;
-    if (h > 0 && static_cast<double>(w) / static_cast<double>(h) <= 3.5) {
-      norm_w = w;
-      norm_h = h;
+    const bool portrait = height > width;
+    const int long_edge = std::clamp(std::max(width, height), 640, 3840) & ~1;
+    const int short_edge = std::clamp(std::min(width, height), 480, 2160) & ~1;
+    if (short_edge > 0 &&
+        static_cast<double>(long_edge) / static_cast<double>(short_edge) <= 3.5) {
+      norm_w = portrait ? short_edge : long_edge;
+      norm_h = portrait ? long_edge : short_edge;
     }
   }
   std::lock_guard lock(mutex_);
