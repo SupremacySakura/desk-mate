@@ -117,20 +117,14 @@ DeskMate 将与操作系统无关的协议状态机、调度器和恢复逻辑�
 
 Windows 系统与 macOS 的底层机制不同，首次使用 `桌伴副屏.exe` 前请务必完成以下 **两步驱动安装**（只需配置一次）：
 
-### 步骤 1：使用 Zadig 安装 USB AOA（WinUSB）驱动
+### 步骤 1：一键绑定 USB AOA（WinUSB）驱动与排查端口占用
 
 Windows 默认不会为手机切换至 Android Open Accessory（AOA）配件模式后的接口绑定 `WinUSB` 驱动，导致 `libusb` 无法读取 USB Bulk 通道（常见症状：手机端点击「允许访问 USB 配件」后，Windows 端仍一直停在「等待 USB 接入」或卡在协商）。
 
-1. 直接双击压缩包内置的 **`drivers\zadig-2.9.exe`**（或在 DeskMate 工作台点击 **「启动 Zadig」**；若单独拷贝了 exe，也可前往 [**Zadig 官网**](https://zadig.akeo.ie/) 下载），**以管理员身份运行**。
-2. 用 USB-C 数据线连接手机/平板，打开 Windows 版 `桌伴副屏.exe` 与手机端 `DeskMate`，触发一次 AOA 切换（手机弹出配件权限时点**允许**）。
-3. 在 Zadig 顶部菜单勾选 **`Options` → `List All Devices`**。
-4. 在设备下拉列表中找到并选中手机切换后的 **USB AOA / Android Accessory 接口**（USB ID 为 **`18D1:2D00`** 或 **`18D1:2D01`**，通常为 **`Interface 0`**）。
-   > ⚠️ **注意**：切勿误选 `12D1:5000`（HDC）或 MTP 接口，请确认左下角 USB ID 显示为 `18D1` 开头后再替换驱动。
-5. 将目标驱动选框保持为 **`WinUSB`**，点击 **`Install Driver`**（或 **`Replace Driver`**）等待安装完成。
-6. **补充提示**：
-   - （可选替代）如果你不想逐台设备绑定 WinUSB，也可以安装 [**UsbDk**](https://github.com/daynix/UsbDk/releases) 过滤驱动。
-   - 使用 DeskMate 期间，请退出电脑后台可能抢占手机 USB 接口的 **`hdc.exe`**、**`adb.exe`** 或 **华为手机助手** 进程。
-7. 安装完毕后打开 DeskMate **「设置 → 系统环境与驱动」**，确认 **USB / WinUSB 驱动**状态显示为绿色就绪。
+1. **推荐（工作台一键绑定）**：用 USB-C 数据线连接手机/平板，打开 Windows 版 `桌伴副屏.exe` 与设备端 `桌伴副屏`（设备弹出配件权限时点**允许**）。工作台检测到 `18D1:2D0x` 缺少 WinUSB 时会自动弹出提示条，直接点击 **「一键绑定 WinUSB」** 并确认管理员授权即可通过内置独立助手 **`drivers\wdi-bind.exe`**（基于 `libwdi`，LGPL-3.0）静默完成绑定（严格限定 `18D1:2D00..2D05` / `Interface 0` 白名单，不误改 `12D1:5000` HDC 或 MTP 接口）。
+2. **USB 端口冲突自动检测与一键关闭**：若后台存在 **`adb.exe`**、**`hdc.exe`** 或 **华为手机助手（`HiSuite` 等）** 占用 USB 接口，工作台会在连接受阻时直接指明冲突进程名并提供 **「一键关闭」** 按钮（优先优雅停服，关闭后自动复检 IDE 是否重启进程）。
+3. **高级手动兜底（Zadig / UsbDk）**：压缩包仍保留 **`drivers\zadig-2.9.exe`**（可在「设置 → 环境与驱动」点击 `Zadig` 打开），手动勾选 `Options → List All Devices` 后仅为 **`18D1:2D00` / `18D1:2D01`（Interface 0）** 安装 **WinUSB**；也可安装 [**UsbDk**](https://github.com/daynix/UsbDk/releases) 过滤驱动。
+4. 配置完成后在 DeskMate **「设置 → 环境与驱动」** 确认 **USB AOA 驱动** 与 **USB 端口占用** 状态均为绿色就绪。
 
 ### 步骤 2：安装 Parsec VDD 创建独立虚拟扩展屏
 

@@ -54,6 +54,7 @@ build "$BUILD/windows-contract-tests" \
   "$ROOT/apps/windows-host/src/input_injector.cpp" \
   "$ROOT/apps/windows-host/src/touchbar_coordinator.cpp" \
   "$ROOT/apps/windows-host/src/trackpad_engine.cpp" \
+  "$ROOT/apps/windows-host/src/usb_onboarding.cpp" \
   "$ROOT/apps/windows-host/src/virtual_display.cpp" \
   "$ROOT/apps/windows-host/src/updater.cpp" \
   "${COMMON_SOURCES[@]}" "${CORE_SOURCES[@]}"
@@ -82,6 +83,7 @@ build "$BUILD/windows-host-smoke" \
   "$ROOT/apps/windows-host/src/libusb_transport.cpp" \
   "$ROOT/apps/windows-host/src/studio_ui.cpp" \
   "$ROOT/apps/windows-host/src/updater.cpp" \
+  "$ROOT/apps/windows-host/src/usb_onboarding.cpp" \
   "$ROOT/apps/windows-host/src/virtual_display.cpp" \
   "${COMMON_SOURCES[@]}" "${CORE_SOURCES[@]}"
 

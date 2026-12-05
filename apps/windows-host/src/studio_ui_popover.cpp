@@ -41,13 +41,16 @@ void StudioWindowController::toggle_tray_popover() {
 
 float StudioWindowController::compute_popover_height() const {
   float h = 348.0F;
+  const bool has_conflict_banner =
+      state_.service_running && !state_.driver_missing &&
+      state_.active_sessions.empty() && !state_.usb_conflicts.empty();
   const bool has_disconnected_banner =
       state_.service_running && !state_.driver_missing &&
-      state_.active_sessions.empty() &&
+      !has_conflict_banner && state_.active_sessions.empty() &&
       (!state_.manually_disconnected_device_ids.empty() ||
        !state_.passively_disconnected_device_ids.empty());
   if (!state_.service_running || state_.driver_missing ||
-      has_disconnected_banner) {
+      has_conflict_banner || has_disconnected_banner) {
     h += 48.0F;
   }
   if (!state_.active_sessions.empty()) {
@@ -142,6 +145,7 @@ void StudioWindowController::paint_popover() {
                         }, 80.0F);
     y += 48.0F;
   } else if (state_.driver_missing) {
+    const bool has_helper = state_.has_wdi_bind_helper;
     const bool bundled_zadig = has_bundled_zadig();
     const D2D1_RECT_F call = D2D1::RectF(pad, y, pad + w, y + 38.0F);
     t.fill_round(call, 12.0F, p.warning_wash);
@@ -149,10 +153,41 @@ void StudioWindowController::paint_popover() {
                 D2D1::RectF(pad + 12.0F, y, pad + w - 104.0F, y + 38.0F),
                 f_ui_11_b_.Get(), p.ink, DWRITE_TEXT_ALIGNMENT_LEADING,
                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-    draw_secondary_button(t, pad + w - 98.0F, y + 4.0F,
-                          bundled_zadig ? "启动 Zadig" : "获取 Zadig",
-                          f_ui_10_b_.Get(), [] { launch_zadig_or_web(); },
+    if (has_helper) {
+      draw_primary_button(t, pad + w - 96.0F, y + 3.0F,
+                          state_.winusb_binding ? "绑定中…" : "一键绑定",
+                          f_ui_10_b_.Get(),
+                          [this] {
+                            if (!state_.winusb_binding) {
+                              controller_.bind_winusb_driver();
+                              refresh_now();
+                            }
+                          },
                           88.0F);
+    } else {
+      draw_secondary_button(t, pad + w - 98.0F, y + 4.0F,
+                            bundled_zadig ? "启动 Zadig" : "获取 Zadig",
+                            f_ui_10_b_.Get(), [] { launch_zadig_or_web(); },
+                            88.0F);
+    }
+    y += 48.0F;
+  } else if (state_.active_sessions.empty() && !state_.usb_conflicts.empty()) {
+    const D2D1_RECT_F call = D2D1::RectF(pad, y, pad + w, y + 38.0F);
+    t.fill_round(call, 12.0F, p.warning_wash);
+    t.draw_text("USB 端口可能被占用",
+                D2D1::RectF(pad + 12.0F, y, pad + w - 104.0F, y + 38.0F),
+                f_ui_11_b_.Get(), p.ink, DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    draw_primary_button(t, pad + w - 96.0F, y + 3.0F,
+                        state_.usb_conflicts_resolving ? "关闭中…" : "一键关闭",
+                        f_ui_10_b_.Get(),
+                        [this] {
+                          if (!state_.usb_conflicts_resolving) {
+                            controller_.resolve_usb_conflicts();
+                            refresh_now();
+                          }
+                        },
+                        88.0F);
     y += 48.0F;
   } else if (state_.active_sessions.empty() &&
              (!state_.manually_disconnected_device_ids.empty() ||

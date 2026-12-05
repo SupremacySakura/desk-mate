@@ -4,6 +4,7 @@
 #include "deskmate/windows/display_topology.hpp"
 #include "deskmate/windows/input_injector.hpp"
 #include "deskmate/windows/updater.hpp"
+#include "deskmate/windows/usb_onboarding.hpp"
 
 #include <cstdint>
 #include <optional>
@@ -206,6 +207,12 @@ struct HostUiState {
   bool native_touch_available{false};
   bool driver_missing{false};
   std::string driver_hint;
+  bool has_wdi_bind_helper{false};
+  bool winusb_binding{false};
+  std::string winusb_bind_message;
+  std::vector<UsbConflictInfo> usb_conflicts;
+  bool usb_conflicts_resolving{false};
+  std::string usb_conflicts_message;
   bool vdd_installed{false};
   bool vdd_active{false};
   bool mirroring_primary{false};

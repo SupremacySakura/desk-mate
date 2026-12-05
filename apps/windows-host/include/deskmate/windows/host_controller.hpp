@@ -81,6 +81,11 @@ class HostController {
   void handle_screen_lock_changed(bool locked);
   void handle_system_resume();
 
+  void bind_winusb_driver();
+  void resolve_usb_conflicts();
+  void scan_usb_conflicts_now();
+  void dismiss_usb_conflicts();
+
   void check_for_updates(bool manual = true);
   void install_available_update();
   void set_auto_check_updates(bool enabled);
@@ -235,6 +240,13 @@ class HostController {
   std::string last_pnp_aoa_summary_;
   bool driver_missing_{false};
   std::string driver_hint_;
+  bool winusb_binding_{false};
+  std::string winusb_bind_message_;
+  std::vector<UsbConflictInfo> usb_conflicts_;
+  bool usb_conflicts_resolving_{false};
+  bool usb_conflicts_dismissed_{false};
+  std::string usb_conflicts_message_;
+  std::chrono::steady_clock::time_point last_conflict_scan_at_{};
   [[maybe_unused]] bool power_boost_active_{false};
 
   mutable std::mutex log_mutex_;

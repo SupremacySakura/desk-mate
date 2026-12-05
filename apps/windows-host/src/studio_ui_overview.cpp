@@ -512,36 +512,65 @@ float StudioWindowController::draw_home_canvas_pane(const RenderTarget& t,
                         }, 94.0F);
     y += 72.0F;
   } else if (state_.driver_missing && state_.active_sessions.empty()) {
+    const bool has_helper = state_.has_wdi_bind_helper;
     const bool bundled_zadig = has_bundled_zadig();
-    const std::string hint =
-        !state_.driver_hint.empty()
-            ? state_.driver_hint
-            : "请用 Zadig 为 Android Accessory (18D1:2D0x) 接口安装 WinUSB 驱动，或安装 UsbDk 后重试。";
+    std::string hint;
+    if (!state_.winusb_bind_message.empty()) {
+      hint = state_.winusb_bind_message;
+    } else if (has_helper) {
+      hint =
+          "检测到设备已进入 AOA 模式但缺少 WinUSB 驱动，点击「一键绑定 WinUSB」即可自动完成配置（仅作用于 18D1:2D0x 配件接口）。";
+    } else if (!state_.driver_hint.empty()) {
+      hint = state_.driver_hint;
+    } else {
+      hint =
+          "请用 Zadig 为 Android Accessory (18D1:2D0x) 接口安装 WinUSB 驱动，或安装 UsbDk 后重试。";
+    }
+    const float btn_reserve = has_helper ? 236.0F : 216.0F;
     const float hint_h = std::max(
         22.0F,
         std::ceil(res_.measure(hint, f_ui_11_.Get(),
-                               std::max(160.0F, w - 230.0F))
+                               std::max(160.0F, w - btn_reserve - 16.0F))
                       .height));
     const float card_h = std::max(68.0F, 38.0F + hint_h);
     const D2D1_RECT_F c = D2D1::RectF(x, y, x + w, y + card_h);
     t.fill_round(c, 18.0F, p.warning_wash);
-    t.draw_text("需要安装 WinUSB 驱动以接管 AOA 接口",
-                D2D1::RectF(x + 16.0F, y + 10.0F, x + w - 216.0F, y + 28.0F),
+    t.draw_text("需要绑定 WinUSB 驱动以接管 AOA 接口",
+                D2D1::RectF(x + 16.0F, y + 10.0F, x + w - btn_reserve, y + 28.0F),
                 f_ui_12_b_.Get(), p.ink);
-    t.draw_text(
-        hint,
-        D2D1::RectF(x + 16.0F, y + 30.0F, x + w - 216.0F, y + card_h - 8.0F),
-        f_ui_11_.Get(), p.ink_secondary);
+    t.draw_text(hint,
+                D2D1::RectF(x + 16.0F, y + 30.0F, x + w - btn_reserve,
+                            y + card_h - 8.0F),
+                f_ui_11_.Get(), p.ink_secondary);
     const float btn_y = y + (card_h - 30.0F) * 0.5F;
-    draw_secondary_button(t, x + w - 202.0F, btn_y,
-                          bundled_zadig ? "启动 Zadig" : "获取 Zadig",
-                          f_ui_11_b_.Get(), [] { launch_zadig_or_web(); },
-                          96.0F);
-    draw_primary_button(t, x + w - 96.0F, btn_y - 1.0F, "重试", f_ui_12_.Get(),
-                        [this] {
-                          controller_.retry();
-                          refresh_now();
-                        }, 80.0F);
+    if (has_helper) {
+      draw_secondary_button(t, x + w - 222.0F, btn_y, "重试", f_ui_11_.Get(),
+                            [this] {
+                              controller_.retry();
+                              refresh_now();
+                            }, 62.0F);
+      draw_primary_button(
+          t, x + w - 152.0F, btn_y - 1.0F,
+          state_.winusb_binding ? "绑定中…" : "一键绑定 WinUSB",
+          f_ui_11_b_.Get(),
+          [this] {
+            if (!state_.winusb_binding) {
+              controller_.bind_winusb_driver();
+              refresh_now();
+            }
+          },
+          136.0F);
+    } else {
+      draw_secondary_button(t, x + w - 202.0F, btn_y,
+                            bundled_zadig ? "启动 Zadig" : "获取 Zadig",
+                            f_ui_11_b_.Get(), [] { launch_zadig_or_web(); },
+                            96.0F);
+      draw_primary_button(t, x + w - 96.0F, btn_y - 1.0F, "重试",
+                          f_ui_12_.Get(), [this] {
+                            controller_.retry();
+                            refresh_now();
+                          }, 80.0F);
+    }
     y += card_h + 12.0F;
   } else if (state_.auto_virtual_display && !state_.vdd_installed) {
     const bool bundled_vdd = has_bundled_parsec_vdd();
@@ -599,6 +628,62 @@ float StudioWindowController::draw_home_canvas_pane(const RenderTarget& t,
                           refresh_now();
                         }, 94.0F);
     y += 70.0F;
+  }
+
+  // USB Conflict Process Callout (when adb / hdc / phone assistant may hold USB)
+  if (state_.service_running && state_.active_sessions.empty() &&
+      (!state_.usb_conflicts.empty() || !state_.usb_conflicts_message.empty())) {
+    const bool has_conflicts = !state_.usb_conflicts.empty();
+    const std::string title =
+        has_conflicts ? "检测到进程可能正在占用 USB 端口" : "USB 端口冲突处理结果";
+    const std::string detail =
+        !state_.usb_conflicts_message.empty()
+            ? state_.usb_conflicts_message
+            : ("正在运行：" + format_usb_conflict_names(state_.usb_conflicts) +
+               "。关闭后即可由桌伴副屏接管设备。");
+    const float btn_reserve = has_conflicts ? 196.0F : 96.0F;
+    const float detail_h = std::max(
+        22.0F,
+        std::ceil(res_.measure(detail, f_ui_11_.Get(),
+                               std::max(160.0F, w - btn_reserve - 16.0F))
+                      .height));
+    const float card_h = std::max(64.0F, 36.0F + detail_h);
+    const D2D1_RECT_F cc = D2D1::RectF(x, y, x + w, y + card_h);
+    t.fill_round(cc, 18.0F, has_conflicts ? p.warning_wash : p.subtle);
+    t.draw_text(title,
+                D2D1::RectF(x + 16.0F, y + 10.0F, x + w - btn_reserve, y + 28.0F),
+                f_ui_12_b_.Get(), p.ink, DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_NEAR, true);
+    t.draw_text(detail,
+                D2D1::RectF(x + 16.0F, y + 30.0F, x + w - btn_reserve,
+                            y + card_h - 8.0F),
+                f_ui_11_.Get(), p.ink_secondary);
+    const float btn_y = y + (card_h - 30.0F) * 0.5F;
+    if (has_conflicts) {
+      draw_secondary_button(t, x + w - 184.0F, btn_y, "忽略", f_ui_11_.Get(),
+                            [this] {
+                              controller_.dismiss_usb_conflicts();
+                              refresh_now();
+                            }, 58.0F);
+      draw_primary_button(
+          t, x + w - 118.0F, btn_y - 1.0F,
+          state_.usb_conflicts_resolving ? "关闭中…" : "一键关闭",
+          f_ui_11_b_.Get(),
+          [this] {
+            if (!state_.usb_conflicts_resolving) {
+              controller_.resolve_usb_conflicts();
+              refresh_now();
+            }
+          },
+          102.0F);
+    } else {
+      draw_secondary_button(t, x + w - 84.0F, btn_y, "知道了", f_ui_11_.Get(),
+                            [this] {
+                              controller_.dismiss_usb_conflicts();
+                              refresh_now();
+                            }, 68.0F);
+    }
+    y += card_h + 12.0F;
   }
 
   // Update Banner (when update is available / in progress)

@@ -321,6 +321,105 @@ void HostController::set_auto_start_service(bool enabled) {
   store_.save();
 }
 
+void HostController::bind_winusb_driver() {
+  {
+    std::lock_guard lock(mutex_);
+    if (winusb_binding_) {
+      return;
+    }
+    winusb_binding_ = true;
+    winusb_bind_message_ = "正在请求管理员权限并绑定 WinUSB 驱动…";
+  }
+  append_log("[driver] 启动内置 wdi-bind 助手绑定 AOA WinUSB 驱动");
+  std::thread([this]() {
+    const WinUsbBindResult res = run_wdi_bind_helper();
+    if (res.ok) {
+      // Allow Windows PnP a brief settle window after WinUSB binding before
+      // resuming discovery scans.
+      std::this_thread::sleep_for(std::chrono::milliseconds(600));
+    }
+    {
+      std::lock_guard lock(mutex_);
+      winusb_binding_ = false;
+      winusb_bind_message_ = res.message;
+      if (res.ok) {
+        driver_missing_ = false;
+        driver_hint_.clear();
+      }
+    }
+    append_log("[driver] " + res.message);
+    if (res.ok) {
+      if (discovery_ != nullptr) {
+        discovery_->clear_cooldowns();
+      }
+      notify_device_change();
+    }
+  }).detach();
+}
+
+void HostController::resolve_usb_conflicts() {
+  std::vector<UsbConflictInfo> snapshot;
+  {
+    std::lock_guard lock(mutex_);
+    if (usb_conflicts_resolving_) {
+      return;
+    }
+    snapshot = usb_conflicts_;
+    usb_conflicts_resolving_ = true;
+    usb_conflicts_dismissed_ = false;
+    usb_conflicts_message_ = "正在关闭冲突进程…";
+  }
+  if (snapshot.empty()) {
+    snapshot = scan_usb_conflicts();
+  }
+  if (snapshot.empty()) {
+    std::lock_guard lock(mutex_);
+    usb_conflicts_resolving_ = false;
+    usb_conflicts_.clear();
+    usb_conflicts_message_ = "当前未检测到冲突进程。";
+    return;
+  }
+  append_log("[usb] 一键关闭冲突进程: " + format_usb_conflict_names(snapshot));
+  std::thread([this, snapshot = std::move(snapshot)]() {
+    const ConflictResolveResult res =
+        deskmate::windows::resolve_usb_conflicts(snapshot);
+    auto refreshed = scan_usb_conflicts();
+    {
+      std::lock_guard lock(mutex_);
+      usb_conflicts_resolving_ = false;
+      usb_conflicts_ = std::move(refreshed);
+      usb_conflicts_message_ = res.message;
+      last_conflict_scan_at_ = std::chrono::steady_clock::now();
+    }
+    append_log("[usb] " + res.message);
+    if (res.ok) {
+      if (discovery_ != nullptr) {
+        discovery_->clear_cooldowns();
+      }
+      notify_device_change();
+    }
+  }).detach();
+}
+
+void HostController::scan_usb_conflicts_now() {
+  auto detected = scan_usb_conflicts();
+  std::lock_guard lock(mutex_);
+  usb_conflicts_ = std::move(detected);
+  usb_conflicts_dismissed_ = false;
+  last_conflict_scan_at_ = std::chrono::steady_clock::now();
+  if (usb_conflicts_.empty()) {
+    usb_conflicts_message_ = "未检测到 adb / hdc / 手机助手等冲突进程。";
+  } else {
+    usb_conflicts_message_.clear();
+  }
+}
+
+void HostController::dismiss_usb_conflicts() {
+  std::lock_guard lock(mutex_);
+  usb_conflicts_dismissed_ = true;
+  usb_conflicts_message_.clear();
+}
+
 void HostController::check_for_updates(bool manual) {
   updater_.check_for_updates(manual);
 }

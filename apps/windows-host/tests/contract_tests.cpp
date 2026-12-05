@@ -9,6 +9,7 @@
 #include "deskmate/windows/trackpad_engine.hpp"
 #include "deskmate/windows/libusb_aoa.hpp"
 #include "deskmate/windows/updater.hpp"
+#include "deskmate/windows/usb_onboarding.hpp"
 #include "deskmate/windows/virtual_display.hpp"
 
 #include <algorithm>
@@ -1278,6 +1279,39 @@ void test_windows_trackpad_engine_physics_and_hid_keyboard() {
   CHECK(sink.button_events.empty());
 }
 
+void test_usb_onboarding_classifiers_and_aoa_whitelist() {
+  using namespace deskmate::windows;
+
+  // 1. Whitelist strictly matches 18D1:2D00..2D05 (and MI_00 for composite),
+  //    and NEVER matches Huawei HDC (12D1:5000) or non-MI_00 interfaces.
+  CHECK(is_whitelisted_aoa_hardware_id("USB\\VID_18D1&PID_2D00\\SN123"));
+  CHECK(is_whitelisted_aoa_hardware_id("USB\\VID_18D1&PID_2D01&MI_00\\7&1A"));
+  CHECK(is_whitelisted_aoa_hardware_id("usb\\vid_18d1&pid_2d05\\abc"));
+  CHECK(!is_whitelisted_aoa_hardware_id("USB\\VID_18D1&PID_2D01&MI_01\\7&1A"));
+  CHECK(!is_whitelisted_aoa_hardware_id("USB\\VID_18D1&PID_2D06\\SN123"));
+  CHECK(!is_whitelisted_aoa_hardware_id("USB\\VID_12D1&PID_5000\\SN123"));
+  CHECK(!is_whitelisted_aoa_hardware_id("USB\\VID_12D1&PID_107E&MI_00\\7&2B"));
+
+  // 2. Known USB-occupying process & service classification.
+  const auto adb = classify_usb_conflict_process("ADB.EXE");
+  CHECK(adb.has_value() && adb->kind == UsbConflictKind::Adb);
+  const auto hdc = classify_usb_conflict_process("hdc.exe");
+  CHECK(hdc.has_value() && hdc->kind == UsbConflictKind::Hdc);
+  const auto hisuite = classify_usb_conflict_process("HiSuite.exe");
+  CHECK(hisuite.has_value() && hisuite->kind == UsbConflictKind::HuaweiAssistant);
+  CHECK(!classify_usb_conflict_process("explorer.exe").has_value());
+  CHECK(!classify_usb_conflict_process("chrome.exe").has_value());
+
+  const auto hsvc = classify_usb_conflict_service("HwOs2ex", "Huawei Service");
+  CHECK(hsvc.has_value() && hsvc->is_service &&
+        hsvc->kind == UsbConflictKind::HuaweiAssistant);
+  CHECK(!classify_usb_conflict_service("Spooler", "Print Spooler").has_value());
+
+  const std::string joined = format_usb_conflict_names({*hdc, *adb});
+  CHECK(joined.find("hdc.exe") != std::string::npos);
+  CHECK(joined.find("adb.exe") != std::string::npos);
+}
+
 }  // namespace
 
 int main() {
@@ -1304,6 +1338,7 @@ int main() {
   test_session_link_video_congestion_probe();
   test_virtual_display_selection_and_mode_change_guard();
   test_windows_trackpad_engine_physics_and_hid_keyboard();
+  test_usb_onboarding_classifiers_and_aoa_whitelist();
   if (failures != 0) {
     return 1;
   }
