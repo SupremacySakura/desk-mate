@@ -134,7 +134,7 @@ Windows does not automatically attach a `WinUSB` driver when a phone switches to
 
 ### Step 2: Install Parsec VDD for Standalone Virtual Extended Displays
 
-Windows has no built-in user-space API equivalent to macOS `CGVirtualDisplay`. Without a virtual display driver installed, Windows cannot create a brand-new extended monitor out of thin air (on multi-monitor PCs it would only mirror or borrow an existing physical screen).
+Windows has no built-in user-space API equivalent to macOS `CGVirtualDisplay`. Without a virtual display driver installed, Windows cannot create a brand-new extended monitor out of thin air (DeskMate never silently hijacks or mirrors your primary display; you can only manually select an existing physical monitor).
 
 1. Run the bundled **`drivers/parsec-vdd-0.45.0.0-setup.exe`** directly (or click **Install Driver** inside DeskMate; upstream releases are also at [**Parsec VDD Releases**](https://github.com/nomi-san/parsec-vdd/releases)) to install **Parsec Virtual Display Driver** (Microsoft WHQL-signed — **no Windows Test Mode required**; **MttVDD / Virtual Display Driver** is also supported).
 2. After installing the driver, **do not keep the standalone `ParsecVDisplay` GUI tray app open** — let DeskMate talk to the driver directly so there is no contention over display indices.
@@ -318,7 +318,7 @@ desk-mate/
 
 - **Windows: Stays stuck on "Waiting for USB connection" or negotiation after tapping Allow**:
   Bind **WinUSB** in **[Zadig](#step-1-install-usb-aoa-winusb-driver-via-zadig)** to the device's `18D1:2D00` / `18D1:2D01` (`Interface 0`) endpoint (or install **UsbDk**), and close any running `hdc`, `adb`, or vendor phone-assistant process.
-- **Windows: Phone mirrors/shows an existing physical monitor or black screen instead of creating a new extended display**:
+- **Windows: No new extended display is created (or only a manually selected physical monitor is shown)**:
   Install **[Parsec VDD](#step-2-install-parsec-vdd-for-standalone-virtual-extended-displays)** and verify **Virtual Display Driver** is green in DeskMate **Settings**. Also close any manually opened `ParsecVDisplay` tray window and reconnect the cable.
 - **Device stays in "Waiting for confirmation" (`awaiting_client_hello`)**:
   Make sure **DeskMate** is open in the foreground on your phone/tablet and tap **Allow** on the USB accessory permission dialog.

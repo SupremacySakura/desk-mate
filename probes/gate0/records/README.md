@@ -1,4 +1,6 @@
-# Gate 0 records
+# Gate 0 records（2026-11-24 早期历史探针快照）
+
+> **历史归档说明**：本目录记录的是 2026-11-24 早期独立探针 `probes/gate0`（当时采用 110 PPI 与单 mode 注册）的测试快照，**不代表当前正式版 `apps/macos-host/Sources/DMVirtualDisplay.m`（250 PPI + 像素/逻辑双 mode）的实现状态**。
 
 这些 JSON 是本地环境快照，不是 Gate 0 通过证明。
 

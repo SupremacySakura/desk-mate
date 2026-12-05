@@ -25,8 +25,8 @@ macOS Host (apps/macos-host)             HarmonyOS Client (apps/harmonyos-client
 
 1. **有线直连优先**：基于 USB-C AOA（Android Open Accessory）全双工 Bulk 传输，不依赖 Wi-Fi 或云端中继。
 2. **零第三方依赖的跨端接缝**：`core/` 只依赖标准 C++20，通过 `ByteIo`、`MonotonicClock`、`HostBoundary` 与 `DeviceBoundary` 四组抽象接口接入两端平台代码，并以此作为唯一确定性契约测试接缝。
-3. **不采集、不传输音频**：V1 显式关闭 `ScreenCaptureKit` 音频捕获，不申请麦克风权限；协议头保留音频消息类型（`0x02`）并在解码阶段明确拒绝且不中断健康会话。
-4. **独立扩展桌面，不做静默主屏回退**：Host 端绝不将主屏静默冒充为扩展屏输出，也不销毁非自身创建的外部显示器。
+3. **按需低延迟系统音频路由**：支持将 macOS（Core Audio Process Tap）与 Windows（WASAPI / Process Loopback）系统音频通过 `MessageType::Audio (0x02)`（48 kHz 立体声 S16LE PCM，10 ms 切片）按需路由至 HarmonyOS（OHAudio）与 Android（AAudio）设备播放，不申请麦克风权限，且在设备断开、休眠或退出时自动恢复本机扬声器。
+4. **独立扩展桌面，不做静默主屏回退**：扩展副屏模式下 Host 端绝不将主屏静默冒充为扩展屏输出，也不销毁非自身创建的外部显示器。
 
 ---
 
