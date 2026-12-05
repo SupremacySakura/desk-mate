@@ -1,7 +1,6 @@
 build/
 .DS_Store
 .hvigor/
-.workflow/
 probes/gate3/.build/
 
 # Android client
