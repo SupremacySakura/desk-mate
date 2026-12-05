@@ -107,6 +107,7 @@ enum CLI {
 
 final class AppController: NSObject, NSApplicationDelegate {
     let options: HostOptions
+    private var terminationPending = false
     private lazy var quitHint = HoldToQuitHint()
     private lazy var holdToQuit = HoldToQuitShortcut(
         onHoldChanged: { [weak self] holding in
@@ -416,7 +417,9 @@ final class AppController: NSObject, NSApplicationDelegate {
         quitHint.hide()
     }
 
-    func applicationWillTerminate(_ notification: Notification) {
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard !terminationPending else { return .terminateLater }
+        terminationPending = true
         holdToQuit.cancel()
         quitHint.hide()
         (NSApp as? DeskMateApplication)?.holdToQuitShortcut = nil
@@ -435,15 +438,41 @@ final class AppController: NSObject, NSApplicationDelegate {
             dm_bridge_stop(bridge)
         }
         let allChannels = Array(channels.values) + (dryRunChannel.map { [$0] } ?? [])
-        let semaphore = DispatchSemaphore(value: 0)
-        Task {
-            for channel in allChannels {
+        for channel in allChannels {
+            channel.captureWanted = false
+            channel.captureRecoveryTask?.cancel()
+            channel.destroyDisplayTask?.cancel()
+        }
+        let activeChannels = allChannels.filter {
+            $0.capture != nil || $0.captureStarting || $0.captureStopTask != nil
+        }
+        guard !activeChannels.isEmpty else { return .terminateNow }
+
+        // AppKit keeps the main run loop available while ScreenCaptureKit stops.
+        var replied = false
+        func finish() {
+            guard !replied else { return }
+            replied = true
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        // Preserve the shutdown deadline if a system capture request never returns.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5) { finish() }
+        Task { @MainActor in
+            for channel in activeChannels {
+                if channel.captureStarting {
+                    await withCheckedContinuation { channel.startFinishedOnQuit = $0 }
+                }
+                await channel.captureStopTask?.value
                 await channel.capture?.stop()
                 channel.capture = nil
             }
-            semaphore.signal()
+            finish()
         }
-        _ = semaphore.wait(timeout: .now() + 5)
+        return .terminateLater
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        let allChannels = Array(channels.values) + (dryRunChannel.map { [$0] } ?? [])
         for channel in allChannels {
             channel.displaySession?.destroy()
             channel.displaySession = nil

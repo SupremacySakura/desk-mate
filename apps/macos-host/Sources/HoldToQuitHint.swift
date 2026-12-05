@@ -3,25 +3,40 @@ import AppKit
 final class HoldToQuitHint {
     private lazy var panel: NSPanel = {
         let panel = NSPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 240, height: 52),
-            styleMask: [.titled, .fullSizeContentView, .nonactivatingPanel],
+            contentRect: NSRect(x: 0, y: 0, width: 240, height: 40),
+            styleMask: [.borderless, .hudWindow, .nonactivatingPanel],
             backing: .buffered,
             defer: false
         )
-        panel.titleVisibility = .hidden
-        panel.titlebarAppearsTransparent = true
         panel.isFloatingPanel = true
+        panel.becomesKeyOnlyIfNeeded = true
         panel.ignoresMouseEvents = true
         panel.hidesOnDeactivate = true
+        panel.isMovable = false
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = true
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+
         let label = NSTextField(labelWithString: "长按 ⌘Q 1秒退出")
         label.font = .systemFont(ofSize: NSFont.systemFontSize, weight: .medium)
         label.alignment = .center
+        label.textColor = .white
         label.translatesAutoresizingMaskIntoConstraints = false
-        let content = NSView()
+
+        let content = NSVisualEffectView()
+        content.material = .hudWindow
+        content.blendingMode = .behindWindow
+        content.state = .active
+        content.wantsLayer = true
+        content.layer?.cornerRadius = 10
+        content.layer?.masksToBounds = true
         content.addSubview(label)
         NSLayoutConstraint.activate([
             label.centerXAnchor.constraint(equalTo: content.centerXAnchor),
             label.centerYAnchor.constraint(equalTo: content.centerYAnchor),
+            label.leadingAnchor.constraint(greaterThanOrEqualTo: content.leadingAnchor, constant: 16),
+            label.trailingAnchor.constraint(lessThanOrEqualTo: content.trailingAnchor, constant: -16),
         ])
         panel.contentView = content
         return panel

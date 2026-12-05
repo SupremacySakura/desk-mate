@@ -18,6 +18,7 @@
 
 运行命令：`make -C apps/macos-host test`
 
+- **前台长按 ⌘Q**：短按后等待超过 1 秒，应用应继续运行。持续按住 1 秒即可退出，即使主线程稍后才处理松键事件。排查时分别测量快捷键和菜单退出到进程结束的耗时。未连接设备时，两条路径都不应产生额外的 5 秒采集清理等待。
 - **应用包契约校验（`apps/macos-host/tests/contract.sh`）**：校验 `Info.plist` 元数据、CLI 参数合法性、必须链接框架（`libusb-1.0`、`ScreenCaptureKit`、`VideoToolbox`）、无探针/私有符号与密钥材料泄漏、禁止 AOA 退出阶段使用 `set_configuration`。
 - **USB 桥接与多设备单元测试（`apps/macos-host/tests/usb_byte_io_test.cpp`，6 项）**：
   - `UsbByteIo` 写入超时部分发送进度保留与后缀续传
