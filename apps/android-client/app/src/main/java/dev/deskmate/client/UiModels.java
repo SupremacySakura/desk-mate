@@ -55,6 +55,13 @@ final class UiModels {
     static final String[] SAFE_AREA_TITLES = { "自动避让", "对称居中", "全屏铺满" };
     static final String[] SAFE_AREA_SUBTITLES = { "避开挖孔与四角", "左右对称留边", "无安全区内缩" };
 
+    static final String[] ORIENTATION_VALUES = {
+        DeviceLayout.ORIENTATION_LANDSCAPE,
+        DeviceLayout.ORIENTATION_PORTRAIT,
+        DeviceLayout.ORIENTATION_AUTO
+    };
+    static final String[] ORIENTATION_TITLES = { "横屏", "竖屏", "自动旋转" };
+
     static final String[] CODEC_VALUES = { "auto", "hevc", "h264" };
     static final String[] CODEC_TITLES = { "自动", "HEVC", "H.264" };
     static final String[] CODEC_SUBTITLES = { "优先 HEVC", "H.265", "AVC" };
@@ -219,21 +226,32 @@ final class UiModels {
     }
 
     static int[] resolveTargetResolutionDims(String preferredResolution, int customWidth, int customHeight) {
+        return resolveTargetResolutionDims(preferredResolution, customWidth, customHeight, false);
+    }
+
+    static int[] resolveTargetResolutionDims(String preferredResolution, int customWidth, int customHeight, boolean portrait) {
         final String key = normalizeResolutionKey(preferredResolution);
         if ("auto".equals(key)) {
             return new int[] { 0, 0 };
         }
+        int landW = 0;
+        int landH = 0;
         if ("custom".equals(key)) {
-            final int w = clampCustomWidth(Math.max(customWidth, customHeight));
-            final int h = clampCustomHeight(Math.min(customWidth, customHeight));
-            return new int[] { w, h };
-        }
-        for (int i = 0; i < RESOLUTION_VALUES.length; i++) {
-            if (RESOLUTION_VALUES[i].equals(key)) {
-                return new int[] { RESOLUTION_WIDTHS[i], RESOLUTION_HEIGHTS[i] };
+            landW = clampCustomWidth(Math.max(customWidth, customHeight));
+            landH = clampCustomHeight(Math.min(customWidth, customHeight));
+        } else {
+            for (int i = 0; i < RESOLUTION_VALUES.length; i++) {
+                if (RESOLUTION_VALUES[i].equals(key)) {
+                    landW = RESOLUTION_WIDTHS[i];
+                    landH = RESOLUTION_HEIGHTS[i];
+                    break;
+                }
             }
         }
-        return new int[] { 0, 0 };
+        if (landW <= 0 || landH <= 0) {
+            return new int[] { 0, 0 };
+        }
+        return portrait ? new int[] { landH, landW } : new int[] { landW, landH };
     }
 
     static String resolutionDisplayName(String preferredResolution, int customWidth, int customHeight) {

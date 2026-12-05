@@ -54,7 +54,7 @@ DeskMate 只需一根 USB 数据线，即可把闲置或手边的鸿蒙 / Androi
 | **四模式反向触控输入** | 直接在平板 / 手机屏幕上操作电脑：支持 **兼容手势映射**、**仅单点触控**、**虚拟妙控板 / 触控板**、**原生屏幕触控**，并适配桌面端四向拓扑映射。 |
 | **键盘与触控板模式（热切换）** | 鸿蒙端支持切换为独立「上键盘 + 下多点触控板」无感操控台，顶栏支持「键鼠 / 键盘 / 触控」三态布局切换与统一「调校」抽屉（键位布局、指针/滚动倍率）：握手自动识别 macOS（`Cmd / Option`）与 Windows（`Ctrl / Win / Alt`）键帽及顶部功能快捷键，手机端自动横屏并内置 75 ms 击键掌压抑制、9 vp 边缘防误触与可选按键轻振反馈；与「扩展副屏」模式之间不断开 USB 链路 **< 300 ms** 热切换，macOS 优先直通原生 `Virtual HID` 并兼容降级至 `Quartz` 120 Hz 惯性滚动，Windows 内置纯用户态 `TrackpadEngine` 与 ScanCode/Consumer 注入引擎。 |
 | **电脑音频多设备路由** | 通过 USB 通道将 macOS（Core Audio Process Tap）或 Windows（WASAPI Loopback）系统音频低延迟传输到 HarmonyOS（OHAudio）与 Android（AAudio）设备播放；在桌面端左侧设备列表中直接点击本机或在线设备下方的扬声器图标即可一键切换输出目标或本机静音（断线/休眠/退出自动恢复扬声器）。 |
-| **平板 & 手机全端适配** | 手机端在连接前自动保持**竖屏**浏览，进入副屏画面后自动切换为**横屏自适应**；鸿蒙端首页采用**活跃主机主卡 + 可扩展工作模式卡片**与**折叠连接指引 / 最近主机记录**架构（平板横屏多列网格、手机竖屏独立垂直滚动），鸿蒙与 Android 双端均支持**画面安全区**（自动避让挖孔与手机四角 R 角、横屏 180° 翻转自动切换避让边，提供 **自动避让 / 对称居中 / 全屏铺满** 三档切换，并保持异比例分辨率等比居中显示），并支持设备授权控制、自定义备注名、方位记忆与 Windows 系统托盘控制。 |
+| **平板 & 手机全端适配** | 手机端在连接前自动保持**竖屏**浏览，进入副屏画面后支持**横屏 / 竖屏 / 自动旋转**三档方向设置（默认横屏，全屏 HUD 悬浮栏支持一键翻转并自动同链路软重连，自动旋转带 600 ms 防抖）；鸿蒙端首页采用**活跃主机主卡 + 可扩展工作模式卡片**与**折叠连接指引 / 最近主机记录**架构（平板横屏多列网格、手机竖屏独立垂直滚动），鸿蒙与 Android 双端均支持**画面安全区**（横竖屏自动避让挖孔与手机四角 R 角，提供 **自动避让 / 对称居中 / 全屏铺满** 三档切换，并保持异比例分辨率等比居中显示），并支持设备授权控制、自定义备注名、方位记忆与 Windows 系统托盘控制。 |
 | **应用内签名自动更新** | macOS 与 Windows 主控端支持直接从 GitHub Releases 检查更新（基于 `update-manifest.json` 的 **SHA-256 + Ed25519** 双重校验），支持可选 GitHub 加速前缀；Windows 原地替换免重装驱动，macOS 免触发 Quarantine 隔离。 |
 
 ---
@@ -117,24 +117,18 @@ DeskMate 将与操作系统无关的协议状态机、调度器和恢复逻辑�
 
 Windows 系统与 macOS 的底层机制不同，首次使用 `桌伴副屏.exe` 前请务必完成以下 **两步驱动安装**（只需配置一次）：
 
-### 步骤 1：使用 Zadig 安装 USB AOA（WinUSB）驱动
+### 步骤 1：一键绑定 USB AOA（WinUSB）驱动与排查端口占用
 
 Windows 默认不会为手机切换至 Android Open Accessory（AOA）配件模式后的接口绑定 `WinUSB` 驱动，导致 `libusb` 无法读取 USB Bulk 通道（常见症状：手机端点击「允许访问 USB 配件」后，Windows 端仍一直停在「等待 USB 接入」或卡在协商）。
 
-1. 直接双击压缩包内置的 **`drivers\zadig-2.9.exe`**（或在 DeskMate 工作台点击 **「启动 Zadig」**；若单独拷贝了 exe，也可前往 [**Zadig 官网**](https://zadig.akeo.ie/) 下载），**以管理员身份运行**。
-2. 用 USB-C 数据线连接手机/平板，打开 Windows 版 `桌伴副屏.exe` 与手机端 `DeskMate`，触发一次 AOA 切换（手机弹出配件权限时点**允许**）。
-3. 在 Zadig 顶部菜单勾选 **`Options` → `List All Devices`**。
-4. 在设备下拉列表中找到并选中手机切换后的 **USB AOA / Android Accessory 接口**（USB ID 为 **`18D1:2D00`** 或 **`18D1:2D01`**，通常为 **`Interface 0`**）。
-   > ⚠️ **注意**：切勿误选 `12D1:5000`（HDC）或 MTP 接口，请确认左下角 USB ID 显示为 `18D1` 开头后再替换驱动。
-5. 将目标驱动选框保持为 **`WinUSB`**，点击 **`Install Driver`**（或 **`Replace Driver`**）等待安装完成。
-6. **补充提示**：
-   - （可选替代）如果你不想逐台设备绑定 WinUSB，也可以安装 [**UsbDk**](https://github.com/daynix/UsbDk/releases) 过滤驱动。
-   - 使用 DeskMate 期间，请退出电脑后台可能抢占手机 USB 接口的 **`hdc.exe`**、**`adb.exe`** 或 **华为手机助手** 进程。
-7. 安装完毕后打开 DeskMate **「设置 → 系统环境与驱动」**，确认 **USB / WinUSB 驱动**状态显示为绿色就绪。
+1. **推荐（工作台一键绑定）**：用 USB-C 数据线连接手机/平板，打开 Windows 版 `桌伴副屏.exe` 与设备端 `桌伴副屏`（设备弹出配件权限时点**允许**）。工作台检测到 `18D1:2D0x` 缺少 WinUSB 时会自动弹出提示条，直接点击 **「一键绑定 WinUSB」** 并确认管理员授权即可通过内置独立助手 **`drivers\wdi-bind.exe`**（基于 `libwdi`，LGPL-3.0）静默完成绑定（严格限定 `18D1:2D00..2D05` / `Interface 0` 白名单，不误改 `12D1:5000` HDC 或 MTP 接口）。
+2. **USB 端口冲突自动检测与一键关闭**：若后台存在 **`adb.exe`**、**`hdc.exe`** 或 **华为手机助手（`HiSuite` 等）** 占用 USB 接口，工作台会在连接受阻时直接指明冲突进程名并提供 **「一键关闭」** 按钮（优先优雅停服，关闭后自动复检 IDE 是否重启进程）。
+3. **高级手动兜底（Zadig / UsbDk）**：压缩包仍保留 **`drivers\zadig-2.9.exe`**（可在「设置 → 环境与驱动」点击 `Zadig` 打开），手动勾选 `Options → List All Devices` 后仅为 **`18D1:2D00` / `18D1:2D01`（Interface 0）** 安装 **WinUSB**；也可安装 [**UsbDk**](https://github.com/daynix/UsbDk/releases) 过滤驱动。
+4. 配置完成后在 DeskMate **「设置 → 环境与驱动」** 确认 **USB AOA 驱动** 与 **USB 端口占用** 状态均为绿色就绪。
 
 ### 步骤 2：安装 Parsec VDD 创建独立虚拟扩展屏
 
-Windows 没有像 macOS `CGVirtualDisplay` 那样的系统级用户态虚拟显示器接口；若系统缺少虚拟显示器驱动，DeskMate 无法“凭空变出”新屏幕（在双屏物理显示器电脑上只能复用或镜像已有屏幕）。
+Windows 没有像 macOS `CGVirtualDisplay` 那样的系统级用户态虚拟显示器接口；若系统缺少虚拟显示器驱动，DeskMate 无法“凭空变出”新屏幕（不会静默劫持或镜像主屏，仅支持手动选择电脑已有的物理显示器）。
 
 1. 直接双击压缩包内置的 **`drivers\parsec-vdd-0.45.0.0-setup.exe`**（或在 DeskMate 工作台点击 **「安装驱动」**；也可前往 [**Parsec VDD Releases**](https://github.com/nomi-san/parsec-vdd/releases) 下载安装最新版）安装 **Parsec Virtual Display Driver**（具备微软 WHQL 正式签名，**无需开启 Windows 测试模式**；同时也兼容 **MttVDD / Virtual Display Driver**）。
 2. 安装完成后，**不需要手动打开或常驻 `ParsecVDisplay` 界面程序**（请关闭手动打开的 ParsecVDisplay 托盘，避免与 DeskMate 争抢虚拟屏索引）。

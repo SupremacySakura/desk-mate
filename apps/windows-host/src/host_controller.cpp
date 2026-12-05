@@ -498,6 +498,14 @@ HostUiState HostController::snapshot_ui_state() {
   view.native_touch_available = native_touch_available_;
   view.driver_missing = driver_missing_ && channels_.empty();
   view.driver_hint = view.driver_missing ? driver_hint_ : std::string{};
+  view.has_wdi_bind_helper = has_wdi_bind_helper();
+  view.winusb_binding = winusb_binding_;
+  view.winusb_bind_message = winusb_bind_message_;
+  if (channels_.empty() && !usb_conflicts_dismissed_) {
+    view.usb_conflicts = usb_conflicts_;
+  }
+  view.usb_conflicts_resolving = usb_conflicts_resolving_;
+  view.usb_conflicts_message = usb_conflicts_message_;
   view.selected_monitor = selected_monitor_;
 
   for (const auto& m : monitors_) {
@@ -911,6 +919,13 @@ std::string HostController::build_diagnostic_locked() const {
   }
   if (driver_missing_) {
     ss << "驱动提示：" << driver_hint_ << "\n";
+  }
+  if (!winusb_bind_message_.empty()) {
+    ss << "WinUSB 绑定状态：" << winusb_bind_message_ << "\n";
+  }
+  if (!usb_conflicts_.empty()) {
+    ss << "疑似占用 USB 的进程：" << format_usb_conflict_names(usb_conflicts_)
+       << "\n";
   }
   if (!discovery_error_.empty()) {
     ss << "发现状态：" << discovery_error_ << "\n";

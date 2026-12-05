@@ -43,10 +43,12 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private static final String KEY_CUSTOM_WIDTH = "deskMateCustomWidth";
     private static final String KEY_CUSTOM_HEIGHT = "deskMateCustomHeight";
     private static final String KEY_SAFE_AREA_MODE = "deskMateSafeAreaMode";
+    private static final String KEY_DISPLAY_ORIENTATION = "deskMateDisplayOrientation";
 
     private static final long DISPLAY_STALL_TIMEOUT_MS = 4000L;
     private static final long DISPLAY_DISCONNECTED_TIMEOUT_MS = 2000L;
     private static final long DISPLAY_RECONNECT_FALLBACK_MS = 5000L;
+    private static final long AUTO_ROTATE_DEBOUNCE_MS = 600L;
 
     private StudioDrawables.Palette palette;
 
@@ -126,10 +128,14 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private int customHeight = 1080;
     private String customResolutionError = "";
     private String safeAreaMode = DeviceLayout.SAFE_AREA_AUTO;
+    private String displayOrientation = DeviceLayout.ORIENTATION_LANDSCAPE;
+    private Boolean sessionPortraitOverride;
+    private boolean lastReportedPortrait;
     private boolean codecChangedWhileConnected;
     private boolean refreshChangedWhileConnected;
     private boolean resolutionChangedWhileConnected;
     private boolean safeAreaChangedWhileConnected;
+    private boolean orientationChangedWhileConnected;
     private UiModels.SettingsCategory settingsCategory = UiModels.SettingsCategory.VIDEO;
     private String mobileExpandedCategory = UiModels.SettingsCategory.VIDEO.name();
     private boolean resolutionExpanded;
@@ -193,6 +199,22 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         }
     };
 
+    private final Runnable autoRotateReconnect = new Runnable() {
+        @Override
+        public void run() {
+            if (page == UiModels.Page.DISPLAY
+                && DeviceLayout.ORIENTATION_AUTO.equals(displayOrientation)
+                && sessionPortraitOverride == null
+                && link.state == AccessoryLink.State.CONNECTED
+                && started && nativeHandle != 0L) {
+                final boolean currentPortrait = isCurrentConfigurationPortrait();
+                if (currentPortrait != lastReportedPortrait) {
+                    applyDisplayOrientationSwitch();
+                }
+            }
+        }
+    };
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
@@ -209,6 +231,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         customHeight = UiModels.clampCustomHeight(prefs.getInt(KEY_CUSTOM_HEIGHT, 1080));
         safeAreaMode = DeviceLayout.normalizeSafeAreaMode(
             prefs.getString(KEY_SAFE_AREA_MODE, DeviceLayout.SAFE_AREA_AUTO));
+        displayOrientation = DeviceLayout.normalizeOrientationMode(
+            prefs.getString(KEY_DISPLAY_ORIENTATION, DeviceLayout.ORIENTATION_LANDSCAPE));
         isPhone = DeviceLayout.isPhoneDevice(this);
         compactLayout = DeviceLayout.isCompactLayout(this);
         cornerRadiusPx = DeviceLayout.readRoundedCornerRadiusPx(this, null, isPhone);
@@ -227,6 +251,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         displayHudController = new DisplayHudController(this, isPhone, displayHudContainer);
         displayHudController.init(
             () -> navigate(UiModels.Page.HOME),
+            this::toggleDisplayOrientationInSession,
             () -> {
                 controlsExpanded = !controlsExpanded;
                 updateDisplayHudState();
@@ -294,7 +319,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             }
         });
 
-        DeviceLayout.applyWindowPresentation(this, isPhone, false);
+        DeviceLayout.applyWindowPresentation(this, isPhone, false, effectiveOrientationMode());
         renderAll();
         accessoryLink.start();
         handler.post(refreshTick);
@@ -336,11 +361,27 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         if (bottomDivider != null) {
             bottomDivider.setBackgroundColor(palette.hairline);
         }
-        DeviceLayout.applyWindowPresentation(this, isPhone, page == UiModels.Page.DISPLAY);
+        DeviceLayout.applyWindowPresentation(
+            this, isPhone, page == UiModels.Page.DISPLAY, effectiveOrientationMode());
         if (rootView != null) {
             rootView.requestApplyInsets();
         }
-        reportDisplayMetrics();
+        if (page == UiModels.Page.DISPLAY
+            && DeviceLayout.ORIENTATION_AUTO.equals(displayOrientation)
+            && sessionPortraitOverride == null
+            && link.state == AccessoryLink.State.CONNECTED
+            && started) {
+            final boolean currentPortrait = isCurrentConfigurationPortrait();
+            if (currentPortrait != lastReportedPortrait) {
+                handler.removeCallbacks(autoRotateReconnect);
+                handler.postDelayed(autoRotateReconnect, AUTO_ROTATE_DEBOUNCE_MS);
+            } else {
+                handler.removeCallbacks(autoRotateReconnect);
+            }
+        } else {
+            handler.removeCallbacks(autoRotateReconnect);
+            reportDisplayMetrics();
+        }
         renderAll();
         applyChromeInsets();
         applyDisplayViewport();
@@ -423,6 +464,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         refreshChangedWhileConnected = false;
         resolutionChangedWhileConnected = false;
         safeAreaChangedWhileConnected = false;
+        orientationChangedWhileConnected = false;
         reportDisplayMetrics();
         syncPreferredResolutionToNative();
         if (link.state == AccessoryLink.State.CONNECTED && started && nativeHandle != 0L) {
@@ -470,6 +512,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         refreshChangedWhileConnected = false;
         resolutionChangedWhileConnected = false;
         safeAreaChangedWhileConnected = false;
+        orientationChangedWhileConnected = false;
+        sessionPortraitOverride = null;
+        handler.removeCallbacks(autoRotateReconnect);
         lastRendered = 0L;
         lastReceived = 0L;
         lastDropped = 0L;
@@ -689,13 +734,18 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private void navigate(UiModels.Page target) {
         final boolean leavingDisplay = (page == UiModels.Page.DISPLAY && target != UiModels.Page.DISPLAY);
         controlsExpanded = false;
+        if (leavingDisplay) {
+            handler.removeCallbacks(autoRotateReconnect);
+            sessionPortraitOverride = null;
+        }
         resetDisplayStallWatchdog();
         page = target;
         if (target == UiModels.Page.DISPLAY) {
             refreshBatteryLevel(true);
         }
         syncTouchCapture();
-        DeviceLayout.applyWindowPresentation(this, isPhone, page == UiModels.Page.DISPLAY);
+        DeviceLayout.applyWindowPresentation(
+            this, isPhone, page == UiModels.Page.DISPLAY, effectiveOrientationMode());
         lastStructureKey = "";
         renderAll();
         applyChromeInsets();
@@ -754,7 +804,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             return;
         }
         final int[] dims = UiModels.resolveTargetResolutionDims(
-            preferredResolution, customWidth, customHeight);
+            preferredResolution, customWidth, customHeight, resolveEffectivePortrait());
         NativeBridge.setPreferredResolution(nativeHandle, dims[0], dims[1]);
     }
 
@@ -836,6 +886,89 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         renderAll();
     }
 
+    private boolean isCurrentConfigurationPortrait() {
+        final int orientation = getResources().getConfiguration().orientation;
+        if (orientation == Configuration.ORIENTATION_PORTRAIT) {
+            return true;
+        }
+        if (orientation == Configuration.ORIENTATION_LANDSCAPE) {
+            return false;
+        }
+        final int w = rootView != null && rootView.getWidth() > 0
+            ? rootView.getWidth()
+            : getResources().getDisplayMetrics().widthPixels;
+        final int h = rootView != null && rootView.getHeight() > 0
+            ? rootView.getHeight()
+            : getResources().getDisplayMetrics().heightPixels;
+        return h > w;
+    }
+
+    private String effectiveOrientationMode() {
+        if (sessionPortraitOverride != null) {
+            return sessionPortraitOverride
+                ? DeviceLayout.ORIENTATION_PORTRAIT
+                : DeviceLayout.ORIENTATION_LANDSCAPE;
+        }
+        return displayOrientation;
+    }
+
+    private boolean resolveEffectivePortrait() {
+        if (sessionPortraitOverride != null) {
+            return sessionPortraitOverride;
+        }
+        if (DeviceLayout.ORIENTATION_PORTRAIT.equals(displayOrientation)) {
+            return true;
+        }
+        if (DeviceLayout.ORIENTATION_AUTO.equals(displayOrientation)) {
+            return isCurrentConfigurationPortrait();
+        }
+        return false;
+    }
+
+    private void selectDisplayOrientation(String mode) {
+        final String normalized = DeviceLayout.normalizeOrientationMode(mode);
+        if (displayOrientation.equals(normalized) && sessionPortraitOverride == null) {
+            return;
+        }
+        displayOrientation = normalized;
+        sessionPortraitOverride = null;
+        handler.removeCallbacks(autoRotateReconnect);
+        prefs.edit().putString(KEY_DISPLAY_ORIENTATION, normalized).apply();
+        reportDisplayMetrics();
+        syncPreferredResolutionToNative();
+        DeviceLayout.applyWindowPresentation(
+            this, isPhone, page == UiModels.Page.DISPLAY, effectiveOrientationMode());
+        if (link.state == AccessoryLink.State.CONNECTED) {
+            orientationChangedWhileConnected = true;
+        }
+        renderAll();
+    }
+
+    private void applyDisplayOrientationSwitch() {
+        handler.removeCallbacks(autoRotateReconnect);
+        DeviceLayout.applyWindowPresentation(
+            this, isPhone, page == UiModels.Page.DISPLAY, effectiveOrientationMode());
+        reportDisplayMetrics();
+        syncPreferredResolutionToNative();
+        if (link.state == AccessoryLink.State.CONNECTED && started && nativeHandle != 0L) {
+            displayAutoReconnectAttempted = true;
+            displayAutoReconnectAt = System.currentTimeMillis();
+            displayReconnectBaselineRendered = engine != null ? engine.decoderRendered : lastRendered;
+            displayReconnectSawTransition = false;
+            displayStallSince = 0L;
+            triggerReconnect();
+        } else {
+            renderAll();
+        }
+    }
+
+    private void toggleDisplayOrientationInSession() {
+        final boolean nextPortrait = !resolveEffectivePortrait();
+        sessionPortraitOverride = nextPortrait;
+        controlsExpanded = false;
+        applyDisplayOrientationSwitch();
+    }
+
     private DeviceLayout.DisplayViewport currentDisplayViewport() {
         int winW = rootView != null ? rootView.getWidth() : 0;
         int winH = rootView != null ? rootView.getHeight() : 0;
@@ -904,9 +1037,12 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         if (nativeHandle == 0L) {
             return;
         }
+        final boolean targetPortrait = resolveEffectivePortrait();
+        lastReportedPortrait = targetPortrait;
         final DeviceLayout.DisplayMetricsPx metrics =
-            DeviceLayout.computeLandscapeDisplayMetricsPx(
-                this, lastWindowInsets, isPhone, safeAreaMode, Math.round(currentRefreshHz()));
+            DeviceLayout.computeDisplayMetricsPx(
+                this, lastWindowInsets, isPhone, safeAreaMode,
+                Math.round(currentRefreshHz()), targetPortrait);
         NativeBridge.setDisplayMetrics(
             nativeHandle, metrics.widthPx, metrics.heightPx, metrics.refreshHz);
     }
@@ -967,6 +1103,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             + "|" + refreshChangedWhileConnected + "|" + resolutionChangedWhileConnected
             + "|" + preferredResolution.equals("custom")
             + "|" + safeAreaChangedWhileConnected
+            + "|" + orientationChangedWhileConnected
             + "|" + settingsCategory.name() + "|" + mobileExpandedCategory
             + "|" + resolutionExpanded + "|" + refreshExpanded
             + "|" + isPhone;
@@ -981,7 +1118,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private void updateDisplayHudState() {
         if (displayHudController != null) {
             displayHudController.update(
-                controlsExpanded, showFps, fps, rxFps, bitrateMbps,
+                controlsExpanded, resolveEffectivePortrait(), showFps, fps, rxFps, bitrateMbps,
                 activeCodec, activeResolution, dropRatePct,
                 linkRttMs, decodeAvgMs, batteryLevel);
         }
@@ -1153,6 +1290,11 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             }
 
             @Override
+            public void onSelectDisplayOrientation(String mode) {
+                selectDisplayOrientation(mode);
+            }
+
+            @Override
             public void onSelectCodec(String codec) {
                 selectCodec(codec);
             }
@@ -1190,6 +1332,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 || refreshChangedWhileConnected
                 || resolutionChangedWhileConnected
                 || safeAreaChangedWhileConnected
+                || orientationChangedWhileConnected
         );
     }
 
@@ -1397,7 +1540,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
 
         settingsSection.updateLiveValues(
             this, palette, activeCodec, activeResolution,
-            safeAreaMode, preferredCodec, preferredResolution,
+            safeAreaMode, displayOrientation, preferredCodec, preferredResolution,
             customWidth, customHeight, customResolutionError, preferredRefreshHz);
 
         diagnosticsSection.updateValues(diagnosticValues());
@@ -1546,9 +1689,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             return "USB 已连接，正在协商编码格式与虚拟显示器首帧画面。";
         }
         if (isPhone) {
-            return "连接电脑后将自动匹配手机比例创建虚拟扩展屏，出画后自动切换横屏，支持低延迟画面与反向触控。";
+            return "连接电脑后将自动匹配手机比例创建虚拟扩展屏，支持横屏与竖屏副屏、低延迟画面与反向触控。";
         }
-        return "连接电脑后将自动匹配平板比例创建虚拟扩展屏，支持低延迟画面与反向触控。";
+        return "连接电脑后将自动匹配平板比例创建虚拟扩展屏，支持横屏与竖屏副屏、低延迟画面与反向触控。";
     }
 
     private int statusAccentColor() {
@@ -1583,9 +1726,12 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         if (surfaceWidth <= 0 || surfaceHeight <= 0) {
             return;
         }
+        final boolean targetPortrait = resolveEffectivePortrait();
+        lastReportedPortrait = targetPortrait;
         final DeviceLayout.DisplayMetricsPx metrics =
-            DeviceLayout.computeLandscapeDisplayMetricsPx(
-                this, lastWindowInsets, isPhone, safeAreaMode, Math.round(currentRefreshHz()));
+            DeviceLayout.computeDisplayMetricsPx(
+                this, lastWindowInsets, isPhone, safeAreaMode,
+                Math.round(currentRefreshHz()), targetPortrait);
         NativeBridge.setPreferredCodec(nativeHandle, preferredCodec);
         NativeBridge.setPreferredRefreshHz(nativeHandle, preferredRefreshHz);
         syncPreferredResolutionToNative();
@@ -1745,6 +1891,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     protected void onDestroy() {
         handler.removeCallbacks(refreshTick);
         handler.removeCallbacks(retryAccessory);
+        handler.removeCallbacks(autoRotateReconnect);
         if (displayManager != null) {
             displayManager.unregisterDisplayListener(displayListener);
             displayManager = null;

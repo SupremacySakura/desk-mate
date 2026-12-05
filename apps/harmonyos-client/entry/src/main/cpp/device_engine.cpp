@@ -458,11 +458,13 @@ void DeviceEngine::SetPreferredResolution(int width, int height)
     int norm_w = 0;
     int norm_h = 0;
     if (width > 0 && height > 0) {
-        int w = std::clamp(std::max(width, height), 640, 3840) & ~1;
-        int h = std::clamp(std::min(width, height), 480, 2160) & ~1;
-        if (h > 0 && static_cast<double>(w) / static_cast<double>(h) <= 3.5) {
-            norm_w = w;
-            norm_h = h;
+        const bool portrait = height > width;
+        int long_edge = std::clamp(std::max(width, height), 640, 3840) & ~1;
+        int short_edge = std::clamp(std::min(width, height), 480, 2160) & ~1;
+        if (short_edge > 0 &&
+            static_cast<double>(long_edge) / static_cast<double>(short_edge) <= 3.5) {
+            norm_w = portrait ? short_edge : long_edge;
+            norm_h = portrait ? long_edge : short_edge;
         }
     }
     std::lock_guard lock(mutex_);
@@ -476,15 +478,15 @@ void DeviceEngine::SetPreferredResolution(int width, int height)
 void DeviceEngine::SetDisplayMetrics(int pixel_width, int pixel_height,
                                      int refresh_hz)
 {
-    if (pixel_width < 640 || pixel_height < 480) {
+    const int long_edge = std::max(pixel_width, pixel_height);
+    const int short_edge = std::min(pixel_width, pixel_height);
+    if (long_edge < 640 || short_edge < 480) {
         return;
     }
-    // Always advertise landscape dimensions (wider edge first).
-    int w = std::max(pixel_width, pixel_height);
-    int h = std::min(pixel_width, pixel_height);
-    // Keep dimensions even for 4:2:0 NV12 / HiDPI 2x compatibility.
-    w &= ~1;
-    h &= ~1;
+    // Preserve requested orientation (landscape or portrait) and keep dimensions
+    // even for 4:2:0 NV12 / HiDPI 2x compatibility.
+    const int w = pixel_width & ~1;
+    const int h = pixel_height & ~1;
     int hz = 60;
     if (refresh_hz >= 140) {
         hz = 144;
@@ -536,6 +538,7 @@ CapabilitySet DeviceEngine::BuildDeviceCapabilities() const
     const auto target_h = static_cast<std::uint16_t>(has_custom ? pref_h : height);
     const auto native_w = static_cast<std::uint16_t>(width);
     const auto native_h = static_cast<std::uint16_t>(height);
+    const bool target_portrait = target_h > target_w;
     const auto primary_hz = static_cast<std::uint16_t>(
         preferred_hz > 0 ? preferred_hz : refresh_hz);
     const double primary_fps = protocol::decode_refresh_hz(primary_hz);
@@ -553,12 +556,20 @@ CapabilitySet DeviceEngine::BuildDeviceCapabilities() const
         AppendResolutionUnique(capabilities.resolutions, native_w, native_h, primary_hz);
         AppendResolutionUnique(capabilities.resolutions, native_w, native_h, 60);
     }
-    // Standard fallback presets (total capped at kMaxCapabilityItems = 8).
-    AppendResolutionUnique(capabilities.resolutions, 2800, 1840, 120);
-    AppendResolutionUnique(capabilities.resolutions, 2800, 1840, 60);
-    AppendResolutionUnique(capabilities.resolutions, 1920, 1280, 120);
-    AppendResolutionUnique(capabilities.resolutions, 1920, 1280, 60);
-    AppendResolutionUnique(capabilities.resolutions, 1280, 800, 60);
+    // Standard fallback presets matched to target orientation (capped at kMaxCapabilityItems = 8).
+    if (target_portrait) {
+        AppendResolutionUnique(capabilities.resolutions, 1840, 2800, 120);
+        AppendResolutionUnique(capabilities.resolutions, 1840, 2800, 60);
+        AppendResolutionUnique(capabilities.resolutions, 1280, 1920, 120);
+        AppendResolutionUnique(capabilities.resolutions, 1280, 1920, 60);
+        AppendResolutionUnique(capabilities.resolutions, 800, 1280, 60);
+    } else {
+        AppendResolutionUnique(capabilities.resolutions, 2800, 1840, 120);
+        AppendResolutionUnique(capabilities.resolutions, 2800, 1840, 60);
+        AppendResolutionUnique(capabilities.resolutions, 1920, 1280, 120);
+        AppendResolutionUnique(capabilities.resolutions, 1920, 1280, 60);
+        AppendResolutionUnique(capabilities.resolutions, 1280, 800, 60);
+    }
     return capabilities;
 }
 

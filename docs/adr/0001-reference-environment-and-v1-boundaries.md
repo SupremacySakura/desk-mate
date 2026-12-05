@@ -1,6 +1,6 @@
 # 以单一基准环境约束 V1 范围
 
-Status: accepted
+Status: superseded（历史早期决策，当前已演进为 macOS / Windows / HarmonyOS / Android 四端生产实现，最新范围见 [README.md](../../README.md) 与 [docs/architecture.md](../architecture.md)）
 
 DeskMate V1 只在一台明确的 MatePad、其指定 HarmonyOS 版本和一台明确的 Mac 上承诺扩展显示、Basic Input 及 USB 有线传输；其他设备、120Hz 和专业手写笔能力均为未验证或后续预研。AOA 是首选传输，USB 网络共享仅作为必须通过同一真机验证的有线备选，Wi-Fi 不满足产品核心约束。此取舍避免在硬件和系统能力未知时扩大兼容性及输入承诺。
 

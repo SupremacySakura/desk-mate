@@ -92,6 +92,17 @@ void test_host_profile_keeps_12k_fragment_budget() {
   CHECK(device.capabilities.encoders.size() == 2);
   CHECK(device.capabilities.resolutions.size() <=
         deskmate::protocol::kMaxCapabilityItems);
+  CHECK(device.capabilities.resolutions.front().width == 2800);
+  CHECK(device.capabilities.resolutions.front().height == 1840);
+
+  const auto portrait = make_device_session_config(0x55667789U, 1260, 2600, 120,
+                                                   true);
+  CHECK(!portrait.capabilities.resolutions.empty());
+  CHECK(portrait.capabilities.resolutions.front().width == 1260);
+  CHECK(portrait.capabilities.resolutions.front().height == 2600);
+  for (const auto& res : portrait.capabilities.resolutions) {
+    CHECK(res.height > res.width);
+  }
 }
 
 void test_touch_tracker_emits_committed_multitouch_frames() {

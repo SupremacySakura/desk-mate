@@ -9,6 +9,7 @@ export interface SafeAreaInsets {
 }
 
 export type SafeAreaMode = 'auto' | 'symmetric' | 'fullscreen';
+export type DisplayOrientationMode = 'landscape' | 'portrait' | 'auto';
 
 export interface DisplayViewport {
   leftVp: number;
@@ -38,15 +39,36 @@ export function normalizeSafeAreaMode(value: string): SafeAreaMode {
   return 'auto';
 }
 
+export function normalizeDisplayOrientationMode(value: string): DisplayOrientationMode {
+  if (value === 'portrait' || value === 'auto') {
+    return value;
+  }
+  return 'landscape';
+}
+
 export function isPhoneDevice(): boolean {
   return deviceInfo.deviceType === 'phone' || deviceInfo.deviceType === 'default';
 }
 
-export function preferredOrientationForPage(isPhone: boolean, inDisplay: boolean): window.Orientation {
-  if (!isPhone) {
-    return window.Orientation.UNSPECIFIED;
+export function preferredOrientationForPage(
+  isPhone: boolean,
+  inDisplay: boolean,
+  orientationMode: DisplayOrientationMode = 'landscape',
+  isKeyboardMode: boolean = false
+): window.Orientation {
+  if (isKeyboardMode) {
+    return isPhone ? window.Orientation.AUTO_ROTATION_LANDSCAPE : window.Orientation.UNSPECIFIED;
   }
-  return inDisplay ? window.Orientation.AUTO_ROTATION_LANDSCAPE : window.Orientation.PORTRAIT;
+  if (!inDisplay) {
+    return isPhone ? window.Orientation.PORTRAIT : window.Orientation.UNSPECIFIED;
+  }
+  if (orientationMode === 'portrait') {
+    return window.Orientation.AUTO_ROTATION_PORTRAIT;
+  }
+  if (orientationMode === 'auto') {
+    return window.Orientation.AUTO_ROTATION_RESTRICTED;
+  }
+  return window.Orientation.AUTO_ROTATION_LANDSCAPE;
 }
 
 function safePxToVp(uiContext: UIContext, px: number): number {
@@ -180,12 +202,25 @@ export function computeDisplayViewport(
 ): DisplayViewport {
   const safeWinW: number = windowWidthVp > 1 ? windowWidthVp : 1;
   const safeWinH: number = windowHeightVp > 1 ? windowHeightVp : 1;
+  const isPortraitViewport: boolean = safeWinH > safeWinW;
 
   const cornerSafeVp: number = isPhone ? Math.round(cornerRadiusVp * 1.05) + 2 : 0;
-  let safeLeft: number = Math.max(cutout.left > 0 ? cutout.left + 4 : 0, cornerSafeVp);
-  let safeRight: number = Math.max(cutout.right > 0 ? cutout.right + 4 : 0, cornerSafeVp);
-  let safeTop: number = cutout.top > 0 ? cutout.top + 2 : 0;
-  let safeBottom: number = cutout.bottom > 0 ? cutout.bottom + 2 : 0;
+  let safeLeft: number = Math.max(
+    cutout.left > 0 ? cutout.left + (isPortraitViewport ? 2 : 4) : 0,
+    isPortraitViewport ? 0 : cornerSafeVp
+  );
+  let safeRight: number = Math.max(
+    cutout.right > 0 ? cutout.right + (isPortraitViewport ? 2 : 4) : 0,
+    isPortraitViewport ? 0 : cornerSafeVp
+  );
+  let safeTop: number = Math.max(
+    cutout.top > 0 ? cutout.top + (isPortraitViewport ? 4 : 2) : 0,
+    isPortraitViewport ? cornerSafeVp : 0
+  );
+  let safeBottom: number = Math.max(
+    cutout.bottom > 0 ? cutout.bottom + (isPortraitViewport ? 4 : 2) : 0,
+    isPortraitViewport ? cornerSafeVp : 0
+  );
 
   if (mode === 'symmetric') {
     const horiz: number = Math.max(safeLeft, safeRight);
@@ -265,22 +300,25 @@ export function computeDisplayViewport(
   };
 }
 
-export function computeLandscapeDisplayMetricsPx(
+export function computeDisplayMetricsPx(
   info: display.Display,
   cutoutInfo: display.CutoutInfo | undefined,
   isPhone: boolean,
-  mode: SafeAreaMode
+  mode: SafeAreaMode,
+  targetPortrait: boolean = false
 ): DisplayMetricsPx {
   const rawW: number = info.width;
   const rawH: number = info.height;
-  const landscapeW: number = Math.max(rawW, rawH);
-  const landscapeH: number = Math.min(rawW, rawH);
+  const longEdge: number = Math.max(rawW, rawH);
+  const shortEdge: number = Math.min(rawW, rawH);
+  const targetW: number = targetPortrait ? shortEdge : longEdge;
+  const targetH: number = targetPortrait ? longEdge : shortEdge;
   const refreshHz: number = info.refreshRate > 0 ? Math.round(info.refreshRate) : 60;
 
   if (mode === 'fullscreen') {
     return {
-      widthPx: landscapeW & ~1,
-      heightPx: landscapeH & ~1,
+      widthPx: targetW & ~1,
+      heightPx: targetH & ~1,
       refreshHz
     };
   }
@@ -302,7 +340,7 @@ export function computeLandscapeDisplayMetricsPx(
         continue;
       }
       // Assign each punch-hole/notch rect to its single closest edge so a
-      // portrait top-corner hole only counts as a horizontal side inset in landscape.
+      // portrait top-corner hole only counts on its true edge after rotation.
       const distTop: number = Math.max(0, r.top);
       const distBottom: number = Math.max(0, rawH - (r.top + r.height));
       const distLeft: number = Math.max(0, r.left);
@@ -326,19 +364,33 @@ export function computeLandscapeDisplayMetricsPx(
     curBottom = Math.max(curBottom, wf.bottom.height);
   }
 
-  // Project portrait cutouts (top/bottom edges) to landscape side edges.
   const isCurrentlyPortrait: boolean = rawW < rawH;
-  const cutLeftPx: number = isCurrentlyPortrait ? curTop : curLeft;
-  const cutRightPx: number = isCurrentlyPortrait ? curBottom : curRight;
-  const cutTopPx: number = isCurrentlyPortrait ? curLeft : curTop;
-  const cutBottomPx: number = isCurrentlyPortrait ? curRight : curBottom;
-
   const pad4Px: number = Math.round(4 * density);
   const pad2Px: number = Math.round(2 * density);
-  let leftPx: number = Math.max(cutLeftPx > 0 ? cutLeftPx + pad4Px : 0, cornerSafePx);
-  let rightPx: number = Math.max(cutRightPx > 0 ? cutRightPx + pad4Px : 0, cornerSafePx);
-  let topPx: number = cutTopPx > 0 ? cutTopPx + pad2Px : 0;
-  let bottomPx: number = cutBottomPx > 0 ? cutBottomPx + pad2Px : 0;
+  let leftPx: number = 0;
+  let rightPx: number = 0;
+  let topPx: number = 0;
+  let bottomPx: number = 0;
+
+  if (targetPortrait) {
+    const cutLeftPx: number = isCurrentlyPortrait ? curLeft : curBottom;
+    const cutRightPx: number = isCurrentlyPortrait ? curRight : curTop;
+    const cutTopPx: number = isCurrentlyPortrait ? curTop : curLeft;
+    const cutBottomPx: number = isCurrentlyPortrait ? curBottom : curRight;
+    leftPx = cutLeftPx > 0 ? cutLeftPx + pad2Px : 0;
+    rightPx = cutRightPx > 0 ? cutRightPx + pad2Px : 0;
+    topPx = Math.max(cutTopPx > 0 ? cutTopPx + pad4Px : 0, cornerSafePx);
+    bottomPx = Math.max(cutBottomPx > 0 ? cutBottomPx + pad4Px : 0, cornerSafePx);
+  } else {
+    const cutLeftPx: number = isCurrentlyPortrait ? curTop : curLeft;
+    const cutRightPx: number = isCurrentlyPortrait ? curBottom : curRight;
+    const cutTopPx: number = isCurrentlyPortrait ? curLeft : curTop;
+    const cutBottomPx: number = isCurrentlyPortrait ? curRight : curBottom;
+    leftPx = Math.max(cutLeftPx > 0 ? cutLeftPx + pad4Px : 0, cornerSafePx);
+    rightPx = Math.max(cutRightPx > 0 ? cutRightPx + pad4Px : 0, cornerSafePx);
+    topPx = cutTopPx > 0 ? cutTopPx + pad2Px : 0;
+    bottomPx = cutBottomPx > 0 ? cutBottomPx + pad2Px : 0;
+  }
 
   if (mode === 'symmetric') {
     const horizPx: number = Math.max(leftPx, rightPx);
@@ -349,7 +401,18 @@ export function computeLandscapeDisplayMetricsPx(
     bottomPx = vertPx;
   }
 
-  const widthPx: number = Math.max(640, (landscapeW - leftPx - rightPx) & ~7);
-  const heightPx: number = Math.max(480, (landscapeH - topPx - bottomPx) & ~7);
+  const minW: number = targetPortrait ? 480 : 640;
+  const minH: number = targetPortrait ? 640 : 480;
+  const widthPx: number = Math.max(minW, (targetW - leftPx - rightPx) & ~7);
+  const heightPx: number = Math.max(minH, (targetH - topPx - bottomPx) & ~7);
   return { widthPx, heightPx, refreshHz };
+}
+
+export function computeLandscapeDisplayMetricsPx(
+  info: display.Display,
+  cutoutInfo: display.CutoutInfo | undefined,
+  isPhone: boolean,
+  mode: SafeAreaMode
+): DisplayMetricsPx {
+  return computeDisplayMetricsPx(info, cutoutInfo, isPhone, mode, false);
 }

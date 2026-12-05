@@ -298,10 +298,13 @@ final class DisplaySession {
         displayName: String = "DeskMate Extended Display",
         serialNum: UInt32 = 0x0001
     ) throws -> DisplaySession {
-        let useHiDPI = (pixelWidth % 2 == 0) && (pixelHeight % 2 == 0) && pixelWidth >= 1600
+        let isPortrait = pixelHeight > pixelWidth
+        let useHiDPI = (pixelWidth % 2 == 0) && (pixelHeight % 2 == 0) && max(pixelWidth, pixelHeight) >= 1600
         let scale = useHiDPI ? 2 : 1
-        let logicalWidth = max(640, pixelWidth / scale)
-        let logicalHeight = max(480, pixelHeight / scale)
+        let minLogicalWidth = isPortrait ? 480 : 640
+        let minLogicalHeight = isPortrait ? 640 : 480
+        let logicalWidth = max(minLogicalWidth, pixelWidth / scale)
+        let logicalHeight = max(minLogicalHeight, pixelHeight / scale)
         do {
             return try create(
                 logicalWidth: logicalWidth,

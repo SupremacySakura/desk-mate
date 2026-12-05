@@ -90,6 +90,22 @@ export const SAFE_AREA_OPTIONS: Array<CodecOption> = [
   { value: 'fullscreen', title: '全屏铺满', subtitle: '无安全区内缩' }
 ];
 
+export const DISPLAY_ORIENTATION_OPTIONS: Array<CodecOption> = [
+  { value: 'landscape', title: '横屏', subtitle: '默认横向扩展' },
+  { value: 'portrait', title: '竖屏', subtitle: '纵向阅读与代码' },
+  { value: 'auto', title: '自动旋转', subtitle: '跟随设备方向' }
+];
+
+export function orientationDisplayName(value: string): string {
+  if (value === 'portrait') {
+    return '竖屏';
+  }
+  if (value === 'auto') {
+    return '自动旋转';
+  }
+  return '横屏';
+}
+
 export const TRACKPAD_SPEED_MIN: number = 0.4;
 export const TRACKPAD_SPEED_MAX: number = 3.5;
 export const TRACKPAD_SPEED_STEP: number = 0.05;
@@ -174,20 +190,32 @@ export function normalizeResolutionKey(value: string): string {
 export function resolveTargetResolutionDims(
   preferredResolution: string,
   customWidth: number,
-  customHeight: number
+  customHeight: number,
+  portrait: boolean = false
 ): Array<number> {
   const key: string = normalizeResolutionKey(preferredResolution);
   if (key === 'auto') {
     return [0, 0];
   }
+  let landW: number = 0;
+  let landH: number = 0;
   if (key === 'custom') {
     const w: number = Math.min(3840, Math.max(640, Math.round(customWidth))) & ~1;
     const h: number = Math.min(2160, Math.max(480, Math.round(customHeight))) & ~1;
-    return [Math.max(w, h), Math.min(w, h)];
+    landW = Math.max(w, h);
+    landH = Math.min(w, h);
+  } else {
+    const found: ResolutionOption | undefined =
+      RESOLUTION_OPTIONS.find((item: ResolutionOption) => item.value === key);
+    if (found !== undefined) {
+      landW = found.width;
+      landH = found.height;
+    }
   }
-  const found: ResolutionOption | undefined =
-    RESOLUTION_OPTIONS.find((item: ResolutionOption) => item.value === key);
-  return found !== undefined ? [found.width, found.height] : [0, 0];
+  if (landW <= 0 || landH <= 0) {
+    return [0, 0];
+  }
+  return portrait ? [landH, landW] : [landW, landH];
 }
 
 export function resolutionDisplayName(

@@ -1,4 +1,4 @@
-# DeskMate
+# 桌伴副屏（DeskMate）
 
 <!-- impeccable:product-schema 1 -->
 
@@ -6,28 +6,23 @@
 
 adaptive
 
-客户端分别运行于 macOS 和 HarmonyOS NEXT，按各自平台的操作习惯呈现。
+跨平台四端原生应用：桌面主控端运行于 **macOS**（SwiftUI）与 **Windows**（Direct2D），移动接收端运行于 **HarmonyOS NEXT**（ArkTS + C++ N-API）与 **Android**（Java + C++ JNI），按各自平台的操作习惯与深浅色系统主题呈现。
 
 ## Users
 
-需要把鸿蒙平板用作 Mac 扩展显示器的人。首要任务是打开两端应用、通过 USB 数据线连接，并在平板上看到且使用 Mac 的扩展桌面。
+需要通过 USB 有线连接将鸿蒙或 Android 平板/手机变成 Mac 或 Windows 电脑独立扩展副屏、键鼠触控台与外接音频设备的开发者和办公用户。
 
 ## Product Purpose
 
-DeskMate 让平板承载一块独立的 Mac 桌面区域，而不是复制 Mac 主屏。Mac 管理扩展显示会话、画面发送和反向输入权限；平板引导连接、显示画面，并提供平板侧的使用设置。
+DeskMate 通过一根 USB-C 数据线为电脑提供独立虚拟扩展桌面、低延迟硬件编解码画面、四模式反向触控、热切换「键盘与触控板 + Touch Bar」以及系统音频多设备有线路由，不依赖 Wi-Fi 或云端中继。
 
 ## Capabilities and Constraints
 
-- 当前优先打磨已跑通的有线扩展显示：真实连接状态、权限入口、可操作的故障提示和实际生效的设置。
-- 无线发现与多设备管理不在本轮范围。可拖动的显示器排列和运行中调整画质不作为本轮承诺。
-- USB 配件已打开、会话已协商与平板已经出画是不同阶段，面向用户的状态需要保持这个区别。
-- 本轮将无需终端完成连接作为真机验收目标；Mac 可以借用已有的扩展显示器。
-- 平板在首帧实际呈现后自动进入全屏。Mac 设置聚焦显示来源、反向输入和系统权限；平板设置聚焦帧率显示和连接诊断。
+- **多设备有线扩展屏**：支持多台平板/手机同时通过 USB AOA 接入，macOS（`CGVirtualDisplay`）与 Windows（Parsec VDD / MttVDD）自动创建并管理独立虚拟扩展屏，支持可视化多屏空间拓扑排布与 60/90/120 Hz 硬件编解码。
+- **工作模式热切换**：支持在「扩展副屏」与「键盘与触控板（含 Touch Bar）」模式之间不断开 USB `< 300 ms` 热切换，并支持按需系统音频有线路由。
+- **状态清晰可诊断**：明确区分 USB 等待、授权、协商、推流、主动断开与异常状态，提供实时性能浮窗（Rx/Rd FPS、丢帧率、码率、USB RTT、硬解耗时、电量）与连接诊断页。
+- **本地隐私边界**：移动端零网络权限，画面、音频与触控数据仅在本地 USB 链路中实时处理，不上传、不落盘。
 
 ## Brand Commitments
 
-使用 DeskMate 自身的名称和标识。Oink 是本轮界面设计参考，不改变 DeskMate 的有线连接方式及双端职责。
-
-## Evidence on Hand
-
-根目录 `README.md` 记录了指定 Mac 和 MatePad 上的 USB AOA 真机上屏及反向触控结果。这是能力已跑通的证据，不是帧率目标或更广泛设备兼容性已达标的证据。
+对外可见应用名称统一为「桌伴副屏（DeskMate）」，视觉体系遵循 Quiet Squircle（Apple Design × Oink 极简双栏融合）与统一 Quiet Glyph 图标源（`shared/icons/svg/`）。

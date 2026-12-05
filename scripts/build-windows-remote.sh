@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Builds dist/windows/DeskMateHost.exe on the LAN Windows machine over SSH.
+# Builds dist/windows/DeskMateHost.exe and dist/windows/drivers/wdi-bind.exe
+# on the LAN Windows machine over SSH.
 #
 # The Windows host is a dedicated build box that only needs SSH + the portable
 # llvm-mingw toolchain; see docs/windows-remote-build.md for the environment
@@ -13,6 +14,7 @@
 #   DM_WIN_HOST       Administrator@192.168.43.4
 #   DM_WIN_TOOLCHAIN  C:\dm\llvm-mingw-20261117-ucrt-x86_64
 #   DM_WIN_LIBUSB     C:\dm\libusb-1.0.30
+#   DM_WIN_LIBWDI     C:\dm\libwdi-1.5.1
 #   DM_WIN_WORKDIR    C:\dm\buildwork
 #   DM_WIN_SRC        C:\dm\src
 #   DM_WIN_UPLOAD     C:\Users\Administrator\dm-src.zip
@@ -24,6 +26,7 @@ DIST="$REPO/dist/windows"
 HOST="${DM_WIN_HOST:-Administrator@192.168.43.4}"
 TOOLCHAIN="${DM_WIN_TOOLCHAIN:-C:\\dm\\llvm-mingw-20261117-ucrt-x86_64}"
 LIBUSB="${DM_WIN_LIBUSB:-C:\\dm\\libusb-1.0.30}"
+LIBWDI="${DM_WIN_LIBWDI:-C:\\dm\\libwdi-1.5.1}"
 WORKDIR="${DM_WIN_WORKDIR:-C:\\dm\\buildwork}"
 SRC="${DM_WIN_SRC:-C:\\dm\\src}"
 UPLOAD="${DM_WIN_UPLOAD:-C:\\Users\\Administrator\\dm-src.zip}"
@@ -36,7 +39,7 @@ for arg in "$@"; do
   case "$arg" in
     --verify) VERIFY=1 ;;
     -h|--help)
-      sed -n '2,20p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+      sed -n '2,22p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *)
@@ -54,6 +57,9 @@ if [[ -z "$VERSION" ]]; then
 fi
 echo "==> Windows host version: $VERSION"
 
+echo "==> Staging bundled drivers (Parsec VDD + Zadig + libwdi source)"
+bash "$REPO/scripts/fetch-windows-drivers.sh" "$DIST/drivers"
+
 echo "==> Packaging sources"
 rm -f "$ARCHIVE"
 ( cd "$REPO" && zip -q -r "$ARCHIVE" core apps/common apps/windows-host CMakeLists.txt \
@@ -62,20 +68,31 @@ rm -f "$ARCHIVE"
 echo "==> Uploading to $HOST"
 scp "${SSH_OPTS[@]}" "$ARCHIVE" "$HOST:C:/Users/Administrator/dm-src.zip"
 
+# Ensure libwdi-1.5.1 source tree is staged on the Windows build machine.
+LIBWDI_TARBALL="$REPO/build/windows-drivers/libwdi-1.5.1.tar.gz"
+if ! ssh "${SSH_OPTS[@]}" "$HOST" "cmd /c \"if exist $LIBWDI\\libwdi\\libwdi.c (exit 0) else (exit 1)\""; then
+  echo "==> Uploading libwdi-1.5.1 source to $HOST"
+  scp "${SSH_OPTS[@]}" "$LIBWDI_TARBALL" "$HOST:C:/Users/Administrator/libwdi-1.5.1.tar.gz"
+  ssh "${SSH_OPTS[@]}" "$HOST" \
+    "cmd /c \"if not exist C:\\dm mkdir C:\\dm & tar -xzf C:\\Users\\Administrator\\libwdi-1.5.1.tar.gz -C C:\\dm\""
+fi
+
 echo "==> Rebuilding on Windows (full clean, ~30-60s)"
 ssh "${SSH_OPTS[@]}" "$HOST" \
   "cmd /c \"rmdir /s /q $SRC 2>nul & mkdir $SRC & tar -xf $UPLOAD -C $SRC\" && powershell -NoProfile -ExecutionPolicy Bypass -File $SRC\\apps\\windows-host\\build-portable.ps1 -ToolchainDir $TOOLCHAIN -LibusbSource $LIBUSB -WorkDir $WORKDIR 2>&1 | Select-Object -Last 14"
 
+echo "==> Building standalone LGPL-3.0 wdi-bind.exe on Windows"
+ssh "${SSH_OPTS[@]}" "$HOST" \
+  "powershell -NoProfile -ExecutionPolicy Bypass -File $SRC\\apps\\windows-host\\tools\\wdi-bind\\build-wdi-bind.ps1 -ToolchainDir $TOOLCHAIN -LibwdiSource $LIBWDI -OutputExe $SRC\\dist\\windows\\drivers\\wdi-bind.exe -WorkDir $WORKDIR\\wdi-bind 2>&1 | Select-Object -Last 14"
+
 EXE_NAME="桌伴副屏.exe"
 
-echo "==> Fetching $EXE_NAME"
-mkdir -p "$DIST"
+echo "==> Fetching $EXE_NAME and drivers/wdi-bind.exe"
+mkdir -p "$DIST/drivers"
 rm -f "$DIST/DeskMateHost.exe" "$DIST/DeskMateHost.exe.sha256"
 scp "${SSH_OPTS[@]}" "$HOST:C:/dm/src/dist/windows/$EXE_NAME" "$DIST/$EXE_NAME"
-chmod 755 "$DIST/$EXE_NAME"
-
-echo "==> Staging bundled drivers (Parsec VDD + Zadig)"
-bash "$REPO/scripts/fetch-windows-drivers.sh" "$DIST/drivers"
+scp "${SSH_OPTS[@]}" "$HOST:C:/dm/src/dist/windows/drivers/wdi-bind.exe" "$DIST/drivers/wdi-bind.exe"
+chmod 755 "$DIST/$EXE_NAME" "$DIST/drivers/wdi-bind.exe"
 
 cat > "$DIST/README.txt" <<EOF
 桌伴副屏（DeskMate）Windows Host ${VERSION}
@@ -87,12 +104,16 @@ cat > "$DIST/README.txt" <<EOF
 快速开始
 --------
 1. 双击 桌伴副屏.exe 打开工作台窗口
-2. 首次使用建议按需安装内置驱动（也可直接点击工作台内的按钮一键启动）：
-   - drivers\\parsec-vdd-0.45.0.0-setup.exe
+2. 首次使用建议按需完成以下配置（可直接在工作台内一键触发）：
+   - WinUSB 驱动一键绑定（内置 drivers\\wdi-bind.exe）：
+     连接手机并允许 USB 配件授权后，若工作台提示「需要绑定 WinUSB 驱动」，
+     点击「一键绑定 WinUSB」并确认管理员授权即可自动完成（仅作用于
+     18D1:2D00..2D05 配件接口；高级手动兜底仍保留 drivers\\zadig-2.9.exe）
+   - 虚拟扩展屏驱动（内置 drivers\\parsec-vdd-0.45.0.0-setup.exe）：
      安装 Parsec VDD 虚拟扩展屏驱动（微软 WHQL 签名，可自动创建独立副屏）
-   - drivers\\zadig-2.9.exe
-     连接手机并允许 USB 配件授权后，勾选 Options -> List All Devices，
-     为 Android Accessory (18D1:2D00 / 18D1:2D01, Interface 0) 安装 WinUSB 驱动
+   - USB 端口冲突检测：
+     若后台运行着 adb.exe / hdc.exe / 华为手机助手占用端口，工作台会自动
+     指明进程名并提供「一键关闭」按钮
 3. 手机/平板端打开 桌伴副屏，工作台自动握手并开启扩展屏与反向触控
 
 常用参数

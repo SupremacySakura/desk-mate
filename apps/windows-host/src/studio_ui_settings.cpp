@@ -800,20 +800,29 @@ float StudioWindowController::draw_settings_system(const RenderTarget& t,
                                                    float x, float y, float w) {
   const ThemePalette& p = *t.theme;
   const float top = y;
-  const float card_h = 208.0F;
+  const float card_h = 260.0F;
   t.fill_round(D2D1::RectF(x, top, x + w, top + card_h), 18.0F, p.surface);
   auto sys_row = [&](int idx, const char* title, const char* badge, Tone tone,
                      const std::string& detail, const char* btn_label,
-                     std::function<void()> on_btn) {
+                     std::function<void()> on_btn,
+                     const char* secondary_btn_label = nullptr,
+                     std::function<void()> on_secondary_btn = {}) {
     const float ry = top + idx * 52.0F;
     if (idx > 0) t.line(x, ry, x + w, ry, p.soft_hairline, 1.0F);
     t.draw_text(title, D2D1::RectF(x + 16.0F, ry + 8.0F, x + 132.0F, ry + 26.0F),
                 f_ui_12_b_.Get(), p.ink);
     draw_status_badge(t, x + 130.0F, ry + 6.0F, badge, tone, f_ui_10_b_.Get());
-    t.draw_text(detail,
-                D2D1::RectF(x + 16.0F, ry + 29.0F, x + w - 126.0F, ry + 47.0F),
-                f_ui_11_.Get(), p.ink_muted, DWRITE_TEXT_ALIGNMENT_LEADING,
-                DWRITE_PARAGRAPH_ALIGNMENT_NEAR, true);
+    const float right_reserve =
+        (secondary_btn_label != nullptr && on_secondary_btn) ? 204.0F : 126.0F;
+    t.draw_text(
+        detail,
+        D2D1::RectF(x + 16.0F, ry + 29.0F, x + w - right_reserve, ry + 47.0F),
+        f_ui_11_.Get(), p.ink_muted, DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_NEAR, true);
+    if (secondary_btn_label != nullptr && on_secondary_btn) {
+      draw_secondary_button(t, x + w - 196.0F, ry + 11.0F, secondary_btn_label,
+                            f_ui_11_.Get(), std::move(on_secondary_btn), 72.0F);
+    }
     if (btn_label != nullptr && on_btn) {
       draw_secondary_button(t, x + w - 116.0F, ry + 11.0F, btn_label,
                             f_ui_11_.Get(), std::move(on_btn), 100.0F);
@@ -853,20 +862,70 @@ float StudioWindowController::draw_settings_system(const RenderTarget& t,
               ? "支持 Win32 多点触摸注入 (InitializeTouchInjection) 与键鼠映射"
               : "支持 SendInput 全桌面鼠标、滚轮与手势快捷键映射",
           nullptr, {});
+
+  const bool use_auto_bind = state_.has_wdi_bind_helper;
+  const std::string usb_detail =
+      !state_.winusb_bind_message.empty()
+          ? state_.winusb_bind_message
+          : (state_.driver_missing
+                 ? (!state_.driver_hint.empty()
+                        ? state_.driver_hint
+                        : "请为 18D1:2D0x AOA 接口绑定 WinUSB 驱动或安装 UsbDk")
+                 : "libusb + WinUSB / UsbDk 配件枚举通道已启用");
+  const char* usb_primary_lbl =
+      state_.driver_missing
+          ? (use_auto_bind
+                 ? (state_.winusb_binding ? "绑定中…" : "一键绑定")
+                 : (bundled_zadig ? "启动 Zadig" : "获取 Zadig"))
+          : (use_auto_bind
+                 ? (state_.winusb_binding ? "绑定中…" : "重新绑定")
+                 : "设备管理器");
   sys_row(3, "USB AOA 驱动", state_.driver_missing ? "待绑定 WinUSB" : "就绪",
-          state_.driver_missing ? Tone::Warning : Tone::Positive,
-          state_.driver_missing
-              ? (!state_.driver_hint.empty()
-                     ? state_.driver_hint
-                     : "请使用 Zadig 为 18D1:2D0x AOA 接口绑定 WinUSB 或安装 UsbDk")
-              : "libusb + WinUSB / UsbDk 配件枚举通道已启用",
-          state_.driver_missing ? (bundled_zadig ? "启动 Zadig" : "获取 Zadig")
-                                : "设备管理器",
-          [missing = state_.driver_missing] {
-            if (missing) {
+          state_.driver_missing ? Tone::Warning : Tone::Positive, usb_detail,
+          usb_primary_lbl,
+          [this, use_auto_bind, missing = state_.driver_missing] {
+            if (use_auto_bind) {
+              if (!state_.winusb_binding) {
+                controller_.bind_winusb_driver();
+                refresh_now();
+              }
+            } else if (missing) {
               launch_zadig_or_web();
             } else {
               open_shell_target(L"devmgmt.msc");
+            }
+          },
+          (use_auto_bind && bundled_zadig) ? "Zadig" : nullptr,
+          (use_auto_bind && bundled_zadig)
+              ? std::function<void()>([] { launch_zadig_or_web(); })
+              : std::function<void()>{});
+
+  const bool has_conflicts = !state_.usb_conflicts.empty();
+  const std::string conflict_badge =
+      has_conflicts
+          ? ("发现 " + std::to_string(state_.usb_conflicts.size()) + " 项冲突")
+          : "无冲突";
+  const std::string conflict_detail =
+      !state_.usb_conflicts_message.empty()
+          ? state_.usb_conflicts_message
+          : (has_conflicts
+                 ? ("疑似占用 USB：" +
+                    format_usb_conflict_names(state_.usb_conflicts))
+                 : "自动检测 adb / hdc / 华为手机助手等可能抢占 USB 端口的进程");
+  sys_row(4, "USB 端口占用", conflict_badge.c_str(),
+          has_conflicts ? Tone::Warning : Tone::Positive, conflict_detail,
+          has_conflicts
+              ? (state_.usb_conflicts_resolving ? "关闭中…" : "一键关闭")
+              : "立即检测",
+          [this, has_conflicts] {
+            if (has_conflicts) {
+              if (!state_.usb_conflicts_resolving) {
+                controller_.resolve_usb_conflicts();
+                refresh_now();
+              }
+            } else {
+              controller_.scan_usb_conflicts_now();
+              refresh_now();
             }
           });
 

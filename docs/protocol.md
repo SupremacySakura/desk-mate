@@ -1,16 +1,13 @@
-# DeskMate
+# DeskMate 协议与共享核心规范
 
-DeskMate 是 macOS Host 与 HarmonyOS NEXT Device 之间的有线 Extended Display 与
-Reverse Input 项目。当前仓库处于 **Design / Pending Hardware Verification**；
-本目录中的协议与 Session 实现是 proposed V1 共享核心，不是已完成硬件验证的产品
-协议。
+DeskMate 是 macOS / Windows Host 与 HarmonyOS NEXT / Android Client 之间的有线 Extended Display、系统音频路由与反向输入项目。本文档描述共享 C++20 核心（`core/`）的 V1 线缆格式、Session 状态机与调度契约。
 
 ## 当前范围
 
-- 显式小端序列化的 32 字节候选协议头与 V1 消息类型。
+- 显式小端序列化的 32 字节协议头与 V1 消息类型（Video / Audio / Input / Control / Clock）。
 - 流式拆包、粘包处理，以及在任何载荷分配前的头部与长度校验。
-- 测试视频分片重组、分片乱序补齐、帧序号不连续检测和 Recovery IDR 前缀。
-- 控制、输入与校时消息的非分片约束；音频与未知顶层类型被明确拒绝并丢弃。
+- 视频分片重组（最多 64 片）、分片乱序补齐、帧序号不连续检测和 Recovery IDR 前缀。
+- 音频（48 kHz 立体声 S16LE PCM）、控制、输入与校时消息的非分片约束；未知顶层类型被明确拒绝并丢弃。
 - 基于 `ByteIo` 接缝的 Host/Device 控制回声与测试视频端到端契约测试。
 - Host/Device 从 `CLIENT_HELLO` 到 `STREAM_COMMITTED` 和首个匹配 Stream Epoch
   的 IDR 的两端握手状态机。
@@ -212,9 +209,8 @@ Session Nonce 与 Stream Epoch 的视频，并在首个 keyframe 前忽略 P 帧
 
 约束如下：
 
-- 单包载荷最多 `65536` 字节；控制、输入与时钟载荷最多 `4096` 字节。音频属于
-  不受支持类型，接收端仍先执行通用头校验，然后丢弃整个包。
-- 只有视频可分片；视频单帧最多 64 片，每片至少 1 字节，整帧最多 4 MiB。
+- 单包载荷最多 `65536` 字节；控制、输入与时钟载荷最多 `4096` 字节；音频为 Session 级非分片消息（`video_stream_id = 0`），采用 8 字节音频头 + PCM 数据。
+- 只有视频可分片；视频单帧最多 64 片，每片至少 1 字节，整帧最多 4 MiB（受 HarmonyOS 配件 16 KiB 读缓冲约束，产品端固定单分片载荷上限 12 KiB，即单帧有效上限 768 KiB）。
 - 控制、输入与时钟必须 `frag_idx = 0`、`frag_total = 1` 且 `flags = 0`。
 - 视频允许 `keyframe`（`0x0001`）与 `recovery IDR`（`0x0002`）标志；其他位非法。
 - Recovery IDR 的帧载荷前 4 字节是 `recovery_id` 的小端回显；重组后由解码事件
@@ -361,72 +357,13 @@ name | expectation | expected-payload-hex | packet-hex
 `error:<ErrorCode>`。测试逐字节喂入解码器，因此 golden 同时覆盖部分头、部分载荷、
 粘包与错误发生时机。向量字节由协议字段独立构造，测试不会用被测编码器生成期望值。
 
-## 已知限制
+## 已知边界与约定
 
-- 协议仍为 proposed；Gate 0–4A 与真实两端互操作通过前不得转为 accepted。
-- 控制 opcode 与载荷前缀是本任务为后续实现定义的草案契约；若真机或 Session
-  设计需要调整，必须先修订 proposed 协议与 `proto_rev`。
-- 本仓库不证明 AOA、`accessoryFd`、AVCodec、虚拟显示器或任何性能指标。
-- `ByteIo` 只有接口；测试中的 Host/Device 内存管道是契约 harness，不是生产传输层。
-- 分片不连续产生 `RequestRecovery` 事件；本仓库验证 Host 调度、Recovery IDR
-  请求重试与 Last Good Frame 的软件契约，但不证明真实链路吞吐或硬件解码器在
-  高负载下的表现。
-- Pause/resume、心跳、重配与系统事件只验证 Session 状态机和资源契约，不证明真实
-  `accessoryFd` 可被唤醒、后台心跳可维持或 AVCodec 的 Flush/Reconfigure 行为。
-- `SurfaceOwner`/`SurfaceLease` 与 `BorrowedAccessoryFd` 是可注入的资源边界桩；
-  `BorrowedAccessoryFd` 只借出 fd，不提供任何关闭路径（ArkTS 独占
-  `USBAccessoryHandle`）。HarmonyOS NativeWindow 引用和真实 USB 句柄生命周期
-  仍由 Gate 1/3 验证。
-- Device 是否能在 Gate 3 条件下保留旧流、恢复旧配置或无损切换 Surface 尚未实证；
-  本实现的回退仅是控制面契约，回滚后仍要求旧流重新提供 IDR。
-- 重配最终确认与初始确认共用 `STREAM_COMMITTED` opcode，靠 body 长度区分：4 字节
-  为初始确认，5 字节且末尾 stage byte 为 `2` 为候选首个 keyframe 后的最终确认。
-  两种确认都可重传；Host 在候选 IDR 前收到重复的初始 `STREAM_COMMIT` 只回初始
-  确认，不回最终确认。
+- `core/` 仅验证与平台无关的协议编解码、状态机、调度与恢复契约；真实 USB AOA 异步传输、硬编硬解与虚拟屏行为由各平台适配层（`apps/*`）承担。
+- 重配最终确认与初始确认共用 `STREAM_COMMITTED` opcode，靠 body 长度区分：4 字节为初始确认，5 字节且末尾 stage byte 为 `2` 为候选首个 keyframe 后的最终确认。两种确认都可重传；Host 在候选 IDR 前收到重复的初始 `STREAM_COMMIT` 只回初始确认，不回最终确认。
+- 音频流、扩展 `STREAM_PREPARE`（13 字节）与 `CLIENT_HELLO.config_id` 平台标识均在不改动 32 字节包头与 `proto_rev = 1` 的前提下保持向后兼容。
 
-## 验证状态
+## 验证与演进记录
 
-2026-11-24 实测结果（Host 为 MacBook Air `Mac16,12`，Device 为 MatePad Pro
-`MRDI-W00`）：
-
-- 根 `make clean && make test`：协议、Session、调度全部通过。
-- Gate 0：探针 `make test` 通过；live 在真机上 **failed**。Screen Recording 预检
-  通过、虚拟屏可创建可销毁（无幽灵副屏），但 macOS 27.3 不再为该私有 API 发布
-  2x 模式，HiDPI 校验失败，采集与编码从未启动。详见
-  `probes/gate0/records/README.md`。
-- Gate 1：Host 真实 libusb 构建与 CTest 通过，Device unsigned HAP 编译通过。
-  真机 AOA 授权、重枚举、持续双向 Bulk、取消清理均实测通过，两端字节数逐字节
-  相等；`eventfd` 与官方 `closeAccessory` 唤醒通过，定向 `SIGUSR1` 实测失败。
-  **结论 `NOT EVALUATED`**：链路为 USB2.1 Hub / 480 Mbps，不是 Reference Link。
-  详见 `probes/gate1/evidence/2026-11-24-device-run/REPORT.md`。
-- Gate 2A：`make test` 39/39、`validate` 与 `SHA256SUMS` 校验通过。真机只做了
-  只读拓扑识别，没有启用 USB 网络共享，也没有吞吐测量，结论 `pending`。
-- Gate 3：Host 侧检查与记录校验通过；真机 AVCodec 解码 640x360 彩条、Last Good
-  Frame 冻结/恢复、注入卡顿 `69.58 ms` 均有记录。Annex-B Host 样本互操作已由
-  下方产品端到端实测确认（功能层面可解码上屏），但 Gate 3 整体仍因缺 Reference
-  Link 保持 `needs-info`。
-- 产品端到端（`apps/macos-host` + `apps/harmonyos-client`，非探针）：2026-11-24 真机实测
-  **平板成功显示 Mac 画面**，HEVC 与 H.264 均可上屏；反向触控在 Mac 上生效。
-  这一条只证明「成品链路能出画面」，不改变上面任何硬件门禁的结论。
-  - 卡点一：设备端 `read()` 在无消息时会阻塞在驱动内（`O_NONBLOCK` 不生效），
-    必须以 `POLLIN` 作为「一次消息读取」的许可，否则 worker 发完 `CLIENT_HELLO`
-    就冻住。见 `apps/harmonyos-client/entry/src/main/cpp/fd_byte_io.hpp`。
-  - 卡点二：Host 视频分片原为 32 KiB，超过设备 16 KiB 读缓冲上限，超出部分被驱动
-    丢弃，表现为流起来 2–3 秒后 `invalid_wire_data`。现固定 12 KiB。
-  - 卡点三（黑屏根因）：解码器 `Start()` 后立即把整个输入 buffer 池交给回调，此时
-    首帧往往还没到；这些 buffer 被暂存，而喂帧只在 `OnNeedInputBuffer` 里触发。
-    池被扣住后编解码器不再回调，形成死锁——HEVC 与 H.264 都表现为「会话
-    `streaming`、Surface 已绑定、但一帧都没解码」。修复：`Push()` 入队后立即
-    `PumpFrames()`。见 `apps/harmonyos-client/entry/src/main/cpp/video_decoder.cpp`。
-  - 已知未解决：帧率偏低（Host 编码约 25 fps，实际送出约 9 fps、约 470 KB/s，
-    `bulkErrors=0`、`framesDroppedBacklog=0`）。瓶颈在发送/消费速率，不在丢包或
-    解码；未做性能优化，也不构成性能结论。
-
-仍未执行、因此不得声称通过的硬件门禁：
-
-- Gate 0：HiDPI Extended Display 创建、持续采集、编码、锁屏/睡眠清理、
-  Developer ID 签名与公证。
-- Gate 1：Reference Link 直连拓扑、受控拔线重连、受控后台冻结、心跳丢失注入。
-- Gate 2A：Reference Link 上的 Device 用户入口、NCM/ECM 识别、ping 与双向
-  iperf3 原始证据。
-- Gate 4A：跨端时钟校准、软件打点和高速摄影光学延迟基线。
+- 当前自动化契约测试、macOS / Windows 异步 8 槽位 USB AOA 流水线与 90/120 Hz 高刷真机排障汇总见 [docs/verification-notes.md](./verification-notes.md)，各版本演进见 [CHANGELOG.md](../CHANGELOG.md)。
+- `probes/` 目录保留了 2026-11-24 早期独立验证探针与原始快照（Gate 0–4A），仅作历史归档参考，不代表当前生产端实现或吞吐状态。

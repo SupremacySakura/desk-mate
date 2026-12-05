@@ -4,16 +4,13 @@ Windows 主控端：提供 **Alabaster Studio** 自绘工作台界面（Direct2D
 
 ## 前置驱动配置（Windows 真机必读）
 
-### 1. 使用 Zadig 安装 USB AOA（WinUSB）驱动
+### 1. USB AOA（WinUSB）驱动一键绑定与冲突进程清理
 
 Windows 默认不会为切换到 AOA 配件模式的手机/平板绑定 WinUSB 驱动，导致 `libusb` 无法打开 Bulk 通道：
 
-1. 运行发行压缩包内置的 `drivers\zadig-2.9.exe`（或点击工作台「启动 Zadig」，也可从 [**Zadig**](https://zadig.akeo.ie/) 下载），以管理员身份运行。
-2. 用 USB-C 数据线连接手机/平板，打开两端 DeskMate 触发一次 AOA 切换（设备重枚举为 `18D1:2D00` 或 `18D1:2D01`）。
-3. 在 Zadig 菜单勾选 **Options → List All Devices**。
-4. 选择设备对应的 **Android Accessory / USB AOA 接口（`18D1:2D00` 或 `18D1:2D01`，Interface 0）**。
-5. 将右侧目标驱动选为 **WinUSB**，点击 **Install Driver / Replace Driver**。
-6. （可选替代）也可直接安装 [**UsbDk**](https://github.com/daynix/UsbDk/releases) 驱动；连接时请确认没有 `hdc` / `adb` / 厂商手机助手抢占接口。
+1. **工作台内一键绑定（推荐）**：连接手机/平板并在设备端点击「允许访问 USB 配件」后，若工作台提示「需要绑定 WinUSB 驱动」，直接点击 **「一键绑定 WinUSB」** 并确认管理员授权即可。程序会调用随附的独立 LGPL-3.0 助手 `drivers\wdi-bind.exe`（基于 `libwdi`）静默绑定 WinUSB，**仅作用于 `18D1:2D00..2D05`（及复合设备 `MI_00`）白名单接口**，绝不覆盖 `12D1:5000`（HDC）或 MTP 接口。
+2. **USB 端口冲突检测**：连接受阻时工作台会自动扫描正在运行的 `adb.exe`、`hdc.exe`、华为手机助手（`HiSuite` 及后台服务）等进程并指明进程名，支持 **「一键关闭」**（优先执行 `adb kill-server` / `hdc kill` / 优雅退出与临时停服，关闭后复检并提示 IDE 自动拉起情况）；也可在 **「设置 → 环境与驱动 → USB 端口占用」** 手动扫描。
+3. **手动兜底**：发行包仍保留 `drivers\zadig-2.9.exe`（在 **「设置 → 环境与驱动」** 提供快捷入口）或可选安装 [**UsbDk**](https://github.com/daynix/UsbDk/releases) 作为高级兜底方案。
 
 ### 2. 安装 Parsec VDD 创建独立虚拟扩展屏
 

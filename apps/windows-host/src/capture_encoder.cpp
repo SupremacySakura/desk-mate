@@ -198,6 +198,7 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     need_input_count_.store(0, std::memory_order_release);
     prev_cursor_patch_rect_ = {};
     has_prev_cursor_patch_ = false;
+    output_rotation_ = DXGI_MODE_ROTATION_IDENTITY;
     target_device_name_w_.clear();
 
     if (FAILED(MFStartup(MF_VERSION, MFSTARTUP_LITE))) {
@@ -370,6 +371,15 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     cursor_raster_.Reset();
     cursor_cb_.Reset();
     cursor_shader_failed_ = false;
+    rot_vs_.Reset();
+    rot_ps_.Reset();
+    rot_sampler_.Reset();
+    rot_raster_.Reset();
+    rot_cb_.Reset();
+    rot_src_srv_.Reset();
+    rot_src_tex_.Reset();
+    rot_shader_failed_ = false;
+    output_rotation_ = DXGI_MODE_ROTATION_IDENTITY;
     cached_cursor_handle_ = nullptr;
     cached_cursor_hotspot_ = {};
     cached_cursor_valid_ = false;
@@ -532,6 +542,7 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
       return false;
     }
     hr = output1->DuplicateOutput(device_.Get(), &duplication_);
+    output_rotation_ = matched_desc.Rotation;
     if (FAILED(hr)) {
       // Hybrid GPUs / remote desktop / certain IddCx drivers return
       // DXGI_ERROR_UNSUPPORTED or E_ACCESSDENIED for DXGI duplication; fall
@@ -539,6 +550,12 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
       duplication_.Reset();
       gdi_fallback_mode_ = true;
       gdi_active_.store(true, std::memory_order_relaxed);
+    } else if (duplication_ != nullptr) {
+      DXGI_OUTDUPL_DESC dupl_desc{};
+      duplication_->GetDesc(&dupl_desc);
+      if (dupl_desc.Rotation != DXGI_MODE_ROTATION_UNSPECIFIED) {
+        output_rotation_ = dupl_desc.Rotation;
+      }
     }
     dupl_null_.store(duplication_ == nullptr, std::memory_order_relaxed);
     output_ = matched_output;
@@ -590,6 +607,13 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
       dup_hr = output1->DuplicateOutput(device_.Get(), &next_dup);
       if (FAILED(dup_hr) || next_dup == nullptr) {
         return false;
+      }
+      DXGI_OUTDUPL_DESC dupl_desc{};
+      next_dup->GetDesc(&dupl_desc);
+      if (dupl_desc.Rotation != DXGI_MODE_ROTATION_UNSPECIFIED) {
+        output_rotation_ = dupl_desc.Rotation;
+      } else if (desc.Rotation != DXGI_MODE_ROTATION_UNSPECIFIED) {
+        output_rotation_ = desc.Rotation;
       }
       duplication_ = std::move(next_dup);
       access_denied_streak_ = 0;
@@ -2353,18 +2377,224 @@ float4 main_ps(VSOut i) : SV_Target {
     return encode_copied_frame(last_vp_src_desc_, true, now_us);
   }
 
+  bool ensure_rotation_pipeline() {
+    if (rot_shader_failed_) {
+      return false;
+    }
+    if (rot_vs_ != nullptr && rot_ps_ != nullptr && rot_sampler_ != nullptr &&
+        rot_raster_ != nullptr && rot_cb_ != nullptr) {
+      return true;
+    }
+    static constexpr char kRotHlsl[] = R"(
+cbuffer RotParams : register(b0) { uint mode; uint3 pad; };
+struct VSOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
+VSOut main_vs(uint id : SV_VertexID) {
+  float2 p = float2((id & 1u) ? 1.0 : 0.0, (id & 2u) ? 1.0 : 0.0);
+  VSOut o;
+  o.pos = float4(p.x * 2.0 - 1.0, 1.0 - p.y * 2.0, 0.0, 1.0);
+  if (mode == 1u) {
+    o.uv = float2(p.y, 1.0 - p.x);
+  } else if (mode == 2u) {
+    o.uv = float2(1.0 - p.x, 1.0 - p.y);
+  } else if (mode == 3u) {
+    o.uv = float2(1.0 - p.y, p.x);
+  } else {
+    o.uv = p;
+  }
+  return o;
+}
+Texture2D srcTex : register(t0);
+SamplerState samp : register(s0);
+float4 main_ps(VSOut i) : SV_Target {
+  return srcTex.Sample(samp, i.uv);
+}
+)";
+    ComPtr<ID3DBlob> vs_blob;
+    ComPtr<ID3DBlob> ps_blob;
+    if (FAILED(D3DCompile(kRotHlsl, sizeof(kRotHlsl) - 1, nullptr, nullptr,
+                          nullptr, "main_vs", "vs_4_0", 0, 0, &vs_blob,
+                          nullptr)) ||
+        FAILED(D3DCompile(kRotHlsl, sizeof(kRotHlsl) - 1, nullptr, nullptr,
+                          nullptr, "main_ps", "ps_4_0", 0, 0, &ps_blob,
+                          nullptr))) {
+      rot_shader_failed_ = true;
+      return false;
+    }
+    if (FAILED(device_->CreateVertexShader(vs_blob->GetBufferPointer(),
+                                           vs_blob->GetBufferSize(), nullptr,
+                                           &rot_vs_)) ||
+        FAILED(device_->CreatePixelShader(ps_blob->GetBufferPointer(),
+                                          ps_blob->GetBufferSize(), nullptr,
+                                          &rot_ps_))) {
+      rot_shader_failed_ = true;
+      return false;
+    }
+    D3D11_SAMPLER_DESC samp{};
+    samp.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
+    samp.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP;
+    samp.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP;
+    samp.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+    if (FAILED(device_->CreateSamplerState(&samp, &rot_sampler_))) {
+      rot_shader_failed_ = true;
+      return false;
+    }
+    D3D11_RASTERIZER_DESC rast{};
+    rast.FillMode = D3D11_FILL_SOLID;
+    rast.CullMode = D3D11_CULL_NONE;
+    if (FAILED(device_->CreateRasterizerState(&rast, &rot_raster_))) {
+      rot_shader_failed_ = true;
+      return false;
+    }
+    D3D11_BUFFER_DESC cb_desc{};
+    cb_desc.ByteWidth = 16;
+    cb_desc.Usage = D3D11_USAGE_DYNAMIC;
+    cb_desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    cb_desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+    if (FAILED(device_->CreateBuffer(&cb_desc, nullptr, &rot_cb_))) {
+      rot_shader_failed_ = true;
+      return false;
+    }
+    return true;
+  }
+
+  bool blit_rotated_to_vp_input(ID3D11Texture2D* source,
+                                const D3D11_TEXTURE2D_DESC& src_desc,
+                                const D3D11_TEXTURE2D_DESC& upright_desc) {
+    if (vp_input_rtv_ == nullptr || !ensure_rotation_pipeline()) {
+      return false;
+    }
+    ComPtr<ID3D11ShaderResourceView> src_srv;
+    if (FAILED(device_->CreateShaderResourceView(source, nullptr, &src_srv)) ||
+        src_srv == nullptr) {
+      if (rot_src_tex_ == nullptr || rot_src_srv_ == nullptr) {
+        D3D11_TEXTURE2D_DESC copy_desc = src_desc;
+        copy_desc.Usage = D3D11_USAGE_DEFAULT;
+        copy_desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        copy_desc.CPUAccessFlags = 0;
+        copy_desc.MiscFlags = 0;
+        if (FAILED(device_->CreateTexture2D(&copy_desc, nullptr,
+                                            &rot_src_tex_)) ||
+            FAILED(device_->CreateShaderResourceView(rot_src_tex_.Get(),
+                                                     nullptr, &rot_src_srv_))) {
+          rot_src_tex_.Reset();
+          rot_src_srv_.Reset();
+          return false;
+        }
+      } else {
+        D3D11_TEXTURE2D_DESC cached_desc{};
+        rot_src_tex_->GetDesc(&cached_desc);
+        if (cached_desc.Width != src_desc.Width ||
+            cached_desc.Height != src_desc.Height ||
+            cached_desc.Format != src_desc.Format) {
+          rot_src_tex_.Reset();
+          rot_src_srv_.Reset();
+          D3D11_TEXTURE2D_DESC copy_desc = src_desc;
+          copy_desc.Usage = D3D11_USAGE_DEFAULT;
+          copy_desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+          copy_desc.CPUAccessFlags = 0;
+          copy_desc.MiscFlags = 0;
+          if (FAILED(device_->CreateTexture2D(&copy_desc, nullptr,
+                                              &rot_src_tex_)) ||
+              FAILED(device_->CreateShaderResourceView(
+                  rot_src_tex_.Get(), nullptr, &rot_src_srv_))) {
+            rot_src_tex_.Reset();
+            rot_src_srv_.Reset();
+            return false;
+          }
+        }
+      }
+      device_context_->CopyResource(rot_src_tex_.Get(), source);
+      src_srv = rot_src_srv_;
+    }
+
+    UINT rot_mode = 0U;
+    if (output_rotation_ == DXGI_MODE_ROTATION_ROTATE90) {
+      rot_mode = 1U;
+    } else if (output_rotation_ == DXGI_MODE_ROTATION_ROTATE180) {
+      rot_mode = 2U;
+    } else if (output_rotation_ == DXGI_MODE_ROTATION_ROTATE270) {
+      rot_mode = 3U;
+    }
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    if (SUCCEEDED(device_context_->Map(rot_cb_.Get(), 0,
+                                       D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+      auto* params = static_cast<UINT*>(mapped.pData);
+      params[0] = rot_mode;
+      params[1] = 0U;
+      params[2] = 0U;
+      params[3] = 0U;
+      device_context_->Unmap(rot_cb_.Get(), 0);
+    }
+
+    ID3D11RenderTargetView* rtv = vp_input_rtv_.Get();
+    ID3D11ShaderResourceView* srv = src_srv.Get();
+    ID3D11Buffer* cb = rot_cb_.Get();
+    ID3D11SamplerState* samp = rot_sampler_.Get();
+    D3D11_VIEWPORT vp{
+        0.0F,
+        0.0F,
+        static_cast<FLOAT>(upright_desc.Width),
+        static_cast<FLOAT>(upright_desc.Height),
+        0.0F,
+        1.0F,
+    };
+    const float blend_factor[4]{0.0F, 0.0F, 0.0F, 0.0F};
+    device_context_->IASetInputLayout(nullptr);
+    device_context_->IASetPrimitiveTopology(
+        D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+    device_context_->VSSetShader(rot_vs_.Get(), nullptr, 0);
+    device_context_->VSSetConstantBuffers(0, 1, &cb);
+    device_context_->RSSetViewports(1, &vp);
+    device_context_->RSSetState(rot_raster_.Get());
+    device_context_->PSSetShader(rot_ps_.Get(), nullptr, 0);
+    device_context_->PSSetShaderResources(0, 1, &srv);
+    device_context_->PSSetSamplers(0, 1, &samp);
+    device_context_->OMSetRenderTargets(1, &rtv, nullptr);
+    device_context_->OMSetBlendState(nullptr, blend_factor, 0xFFFFFFFFU);
+    device_context_->Draw(4, 0);
+
+    ID3D11RenderTargetView* null_rtv = nullptr;
+    ID3D11ShaderResourceView* null_srv = nullptr;
+    device_context_->OMSetRenderTargets(1, &null_rtv, nullptr);
+    device_context_->PSSetShaderResources(0, 1, &null_srv);
+    return true;
+  }
+
   bool copy_source_for_readback(ID3D11Texture2D* source,
                                 D3D11_TEXTURE2D_DESC& desc_out,
                                 bool& used_gpu_vp) {
     source->GetDesc(&desc_out);
-    if (!gpu_processor_failed_ && ensure_processor(desc_out)) {
-      device_context_->CopyResource(vp_input_.Get(), source);
-      last_vp_src_desc_ = desc_out;
-      has_valid_vp_input_ = true;
-      has_prev_cursor_patch_ = false;
-      draw_cursor_on_vp_input();
-      used_gpu_vp = true;
-      return true;
+    const LONG mon_w = monitor_rect_.right - monitor_rect_.left;
+    const LONG mon_h = monitor_rect_.bottom - monitor_rect_.top;
+    const bool mon_portrait = (mon_w > 0 && mon_h > 0 && mon_h > mon_w);
+    const bool src_portrait = (desc_out.Height > desc_out.Width);
+    const bool need_90_270_rot =
+        (output_rotation_ == DXGI_MODE_ROTATION_ROTATE90 ||
+         output_rotation_ == DXGI_MODE_ROTATION_ROTATE270) &&
+        (mon_w <= 0 || mon_h <= 0 || mon_portrait != src_portrait);
+    const bool is_rotated =
+        need_90_270_rot || (output_rotation_ == DXGI_MODE_ROTATION_ROTATE180);
+    D3D11_TEXTURE2D_DESC upright_desc = desc_out;
+    if (need_90_270_rot) {
+      std::swap(upright_desc.Width, upright_desc.Height);
+    }
+    if (!gpu_processor_failed_ && ensure_processor(upright_desc)) {
+      bool copied = false;
+      if (is_rotated) {
+        copied = blit_rotated_to_vp_input(source, desc_out, upright_desc);
+      } else {
+        device_context_->CopyResource(vp_input_.Get(), source);
+        copied = true;
+      }
+      if (copied) {
+        desc_out = upright_desc;
+        last_vp_src_desc_ = upright_desc;
+        has_valid_vp_input_ = true;
+        has_prev_cursor_patch_ = false;
+        draw_cursor_on_vp_input();
+        used_gpu_vp = true;
+        return true;
+      }
     }
 
     used_gpu_vp = false;
@@ -3273,6 +3503,15 @@ float4 main_ps(VSOut i) : SV_Target {
   ComPtr<ID3D11RasterizerState> cursor_raster_;
   ComPtr<ID3D11Buffer> cursor_cb_;
   bool cursor_shader_failed_{false};
+  DXGI_MODE_ROTATION output_rotation_{DXGI_MODE_ROTATION_IDENTITY};
+  ComPtr<ID3D11VertexShader> rot_vs_;
+  ComPtr<ID3D11PixelShader> rot_ps_;
+  ComPtr<ID3D11SamplerState> rot_sampler_;
+  ComPtr<ID3D11RasterizerState> rot_raster_;
+  ComPtr<ID3D11Buffer> rot_cb_;
+  ComPtr<ID3D11Texture2D> rot_src_tex_;
+  ComPtr<ID3D11ShaderResourceView> rot_src_srv_;
+  bool rot_shader_failed_{false};
   HCURSOR cached_cursor_handle_{nullptr};
   POINT cached_cursor_hotspot_{};
   bool cached_cursor_valid_{false};

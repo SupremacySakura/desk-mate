@@ -8,6 +8,41 @@
 
 ---
 
+## [v1.15.0] - 2026-12-05
+
+相对 `v1.14.0` 的主要差异：
+
+### ✨ 新增功能
+- **全端竖屏（Portrait）扩展副屏（`apps/harmonyos-client`、`apps/android-client`、`apps/macos-host`、`apps/windows-host`、`apps/common`）**：
+  - **设备端横 / 竖 / 自动旋转三档方向（鸿蒙 + Android）**：「扩展副屏」新增 `landscape`（默认）/ `portrait` / `auto` 三档方向设置，全屏 `DisplayHudOverlay` 悬浮栏提供一键横竖屏翻转（翻转后按真实宽高重新上报并触发 `PeerReconnect` 同链路软重连，自动旋转带 600 ms 防抖）；「键盘与触控板」保持横屏自适应，接入前手机仍锁定竖屏；竖屏安全区按上下挖孔与四角圆角重新计算（横屏改为左右挖孔 + 圆角避让），预设与自定义分辨率按方向自动转置，异比例画面继续等比居中。
+  - **共享核心竖屏能力集（`apps/common`）**：`make_device_capabilities` 在 `height > width` 时改为上报竖屏分辨率（`1840×2800@120/60`、`1200×1920@60`、`800×1280@60`），横屏保持原集合，平台契约测试同步覆盖竖屏候选与方向一致性。
+  - **macOS Host 竖屏虚拟屏（`apps/macos-host`）**：`DisplaySession` 按 `height > width` 判定竖屏并放宽逻辑尺寸下限（竖屏 `480×640`、横屏 `640×480`），HiDPI 判定改用 `max(pixelWidth, pixelHeight) >= 1600`，竖屏同样可发布 2x 模式。
+  - **Windows Host 竖屏采集与旋转（`apps/windows-host`）**：`capture_encoder.cpp` 新增 DXGI 输出旋转感知与旋转着色器管线（按 `DXGI_OUTDUPL_DESC.Rotation` / 输出描述校正采集方向），`virtual_display.cpp` 改用 `EnumDisplaySettingsExW(..., EDS_ROTATEDMODE)` 枚举全方向模式并支持 `DMDO_90` 竖屏兜底旋转，横竖屏切换始终命中目标方向的最佳模式。
+- **Windows 工作台一键绑定 WinUSB 与 USB 端口冲突处理（`apps/windows-host`）**：
+  - **内置 `libwdi` 独立助手一键绑定**：新增 `usb_onboarding.cpp` 与随包分发的 `drivers\wdi-bind.exe`（LGPL-3.0，基于 `libwdi 1.5.1`，由 `tools/wdi-bind/build-wdi-bind.ps1` 在远程构建机编译），工作台检测到 AOA 接口缺少 WinUSB 时直接弹出「一键绑定 WinUSB」，确认管理员授权后静默完成绑定；白名单严格限定 `18D1:2D00..2D05`（含复合设备 `MI_00`），绝不覆盖 `12D1:5000`（HDC）或 MTP 接口。
+  - **USB 占用进程检测与一键关闭**：自动扫描并指明占用 USB 接口的 `adb.exe`、`hdc.exe`、华为手机助手（`HiSuite` 及后台服务）等进程与 PIDs，提供「一键关闭」（优先 `adb kill-server` / `hdc kill` / 优雅停服，关闭后自动复检并提示 IDE 是否重新拉起），并在「设置 → 环境与驱动 → USB 端口占用」提供手动扫描入口。
+  - **构建与契约测试**：`scripts/build-windows-remote.sh` 同步构建并取回 `drivers\wdi-bind.exe`、按需上传 `libwdi-1.5.1` 源码；`tests/contract_tests.cpp` 新增 AOA 硬件 ID 白名单与冲突进程 / 服务分类的跨平台单元测试。
+- **macOS 长按 ⌘Q 退出（`apps/macos-host`）**：新增 `HoldToQuitShortcut.swift`，DeskMate 在前台时需持续按住 **⌘Q** 约 1 秒才会退出，短按不再误退；菜单栏图标「退出」仍可立即退出。附带 `tests/hold_to_quit_test.swift` 单元测试并接入 `make -C apps/macos-host test`。
+
+### ⚡ 体验优化与界面重构
+- **Touch Bar 歌词匹配升级为多源并发竞优与严格拒识（`apps/macos-host`、`apps/windows-host`、`docs/touch-bar-design.md`）**：
+  - **两阶段检索与综合打分**：第一阶段保留原始曲名中的版本修饰词（`(Live)`、`Remix`、`Cover`、`Acoustic`、`粤语` 等）并携带 `album` 与曲目时长并发检索四源，仅在无达标候选时才触发去修饰词降级检索；评分统一在繁转简与去标点归一后计算标题 / 全歌手 bigram 相似度、专辑匹配度、时长差（`≤1.5s` 最高加权、`>10s` 直接否决）与版本 / 语种冲突重罚。
+  - **播放源感知路由与宁缺毋滥**：按当前 `sourceApp` 为同源词库加权（网易云 / QQ 音乐 / 酷狗 / LRCLIB），四源并发竞优取最高分；相似度或总分未达置信度门槛（有时长 ≥78、无时长 ≥68）时直接返回空歌词且不写缓存，避免冷门歌误命中错词污染缓存。
+  - **缓存与前瞻补偿**：双端统一以 `title|artist|duration_s` 生成 `track_id` 并持久化 `v4_<track_id>`（含双语翻译副行与兜底封面），命中缓存 < 1 ms；播放态默认叠加 `220 ms` 端到端链路前瞻补偿。
+- **鸿蒙端副屏方向与键盘模式的方向解耦（`apps/harmonyos-client`）**：`preferredOrientationForPage` 区分接入前 / 键盘模式 / 副屏三态，副屏按方向设置走 `AUTO_ROTATION_PORTRAIT` / `AUTO_ROTATION_RESTRICTED` / `AUTO_ROTATION_LANDSCAPE`，`computeDisplayMetricsPx` 支持按目标方向转置分辨率上报；设置页与 HUD 新增方向选择与一键翻转入口。
+- **Android 端方向与安全区同步（`apps/android-client`）**：`DeviceLayout` 新增 `landscape / portrait / auto` 方向归一化与 `SENSOR_PORTRAIT` / `FULL_USER` / `SENSOR_LANDSCAPE` 映射，`MainActivity`、`SettingsSection`、`DisplayHudController` 与 `client_engine.cpp` 同步支持竖屏视口、安全区与翻转软重连。
+- **文档与验证口径收敛（`docs/protocol.md`、`docs/architecture.md`、`docs/harmonyos-appgallery-release.md`、`apps/macos-host/README.md`、`apps/windows-host/README.md`、`README.md`、`README.en.md`）**：协议文档改为描述当前 V1 实现与向后兼容边界，历史 Gate 0–4A 探针与实测记录统一归档到 `docs/verification-notes.md` 与 `probes/`；架构文档补齐系统音频路由与竖屏副屏；Windows 驱动章节改写为一键绑定 + 冲突检测 + Zadig / UsbDk 兜底；应用市场上架文档的帧率与延迟表述改为与实机一致；macOS 文档补充自动虚拟扩展屏与长按 ⌘Q 说明。
+
+### 🐛 问题修复
+- **修复 Windows 虚拟屏在竖屏目标下只能命中横屏模式的问题（`apps/windows-host`）**：`apply_best_mode_for_monitor` 改为按目标方向（`DMDO_90` / `DMDO_DEFAULT`）筛选候选并在缺失时回退枚举，横竖屏切换不再出现方向错配。
+- **修复 Windows 采集在输出旋转变化后画面方向错误的问题（`apps/windows-host`）**：采集管线显式跟踪 `DXGI_MODE_ROTATION`，在输出重建与 duplication 切换时刷新旋转状态，避免竖屏输出下画面被错误裁剪或倒置。
+- **修复 macOS 竖屏虚拟屏因逻辑尺寸下限被放大到横屏比例的问题（`apps/macos-host`）**：竖屏使用独立的逻辑宽高下限，避免小尺寸竖屏副屏被拉伸为横屏逻辑分辨率。
+- **修复 Windows 无虚拟显示器驱动时会静默镜像 / 劫持主屏的表述与行为口径（`README.md`、`README.en.md`、`apps/windows-host/README.md`）**：明确 DeskMate 不会静默劫持或镜像主屏，仅支持手动选择电脑已有的物理显示器。
+
+安装与驱动说明请见 [README.md](./README.md)。
+
+---
+
 ## [v1.14.0] - 2026-12-04
 
 相对 `v1.13.0` 的主要差异：

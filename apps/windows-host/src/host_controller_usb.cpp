@@ -66,8 +66,10 @@ void HostController::discovery_loop() {
     std::unordered_set<std::string> active_keys;
     std::unordered_set<std::string> active_ids;
     bool has_active_channels = false;
+    bool is_binding_driver = false;
     {
       std::lock_guard lock(mutex_);
+      is_binding_driver = winusb_binding_;
       has_active_channels = !channels_.empty();
       for (const auto& [id, ch] : channels_) {
         (void)id;
@@ -88,6 +90,15 @@ void HostController::discovery_loop() {
             (static_cast<std::uint16_t>(ch->identity.bus) << 8U) |
             static_cast<std::uint16_t>(ch->identity.address)));
       }
+    }
+    if (is_binding_driver) {
+      std::unique_lock dlock(discovery_mutex_);
+      discovery_cv_.wait_for(dlock, std::chrono::milliseconds(300), [this] {
+        return discovery_stop_.load(std::memory_order_acquire) ||
+               discovery_wakeup_;
+      });
+      discovery_wakeup_ = false;
+      continue;
     }
 
     const auto scanned = discovery_->scan_all_devices(owned_bus_addrs);
@@ -319,12 +330,16 @@ void HostController::discovery_loop() {
       }
     }
 
+    bool need_conflict_scan = false;
     {
       std::lock_guard lock(mutex_);
       if (!channels_.empty()) {
         driver_missing_ = false;
         driver_hint_.clear();
         discovery_error_.clear();
+        usb_conflicts_.clear();
+        usb_conflicts_dismissed_ = false;
+        usb_conflicts_message_.clear();
       } else {
         if (any_driver_missing || pnp_driver_missing) {
           driver_missing_ = true;
@@ -338,6 +353,50 @@ void HostController::discovery_loop() {
           discovery_error_ = latest_error;
         } else if (scanned.empty() && !pnp_driver_missing) {
           discovery_error_.clear();
+        }
+        const bool usb_blocked =
+            any_driver_missing || pnp_driver_missing || !latest_error.empty() ||
+            has_pending_candidate || !passively_disconnected_reasons_.empty();
+        if (usb_blocked) {
+          const auto now = std::chrono::steady_clock::now();
+          if (last_conflict_scan_at_.time_since_epoch().count() == 0 ||
+              now - last_conflict_scan_at_ >= std::chrono::seconds(2)) {
+            last_conflict_scan_at_ = now;
+            need_conflict_scan = true;
+          }
+        } else if (scanned.empty()) {
+          usb_conflicts_.clear();
+          usb_conflicts_dismissed_ = false;
+        }
+      }
+    }
+    if (need_conflict_scan) {
+      auto detected = scan_usb_conflicts();
+      bool conflicts_changed = false;
+      {
+        std::lock_guard lock(mutex_);
+        if (channels_.empty()) {
+          if (detected.size() != usb_conflicts_.size()) {
+            conflicts_changed = true;
+          } else {
+            for (std::size_t i = 0; i < detected.size(); ++i) {
+              if (detected[i].process_name != usb_conflicts_[i].process_name) {
+                conflicts_changed = true;
+                break;
+              }
+            }
+          }
+          if (conflicts_changed && !detected.empty()) {
+            usb_conflicts_dismissed_ = false;
+          }
+          usb_conflicts_ = std::move(detected);
+        }
+      }
+      if (conflicts_changed) {
+        std::lock_guard lock(mutex_);
+        if (!usb_conflicts_.empty()) {
+          append_log("[discovery] 检测到可能占用 USB 的进程: " +
+                     format_usb_conflict_names(usb_conflicts_));
         }
       }
     }

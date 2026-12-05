@@ -1,6 +1,6 @@
 # 以虚拟显示器门禁和保守测量约束 V1
 
-Status: proposed
+Status: partially superseded（历史早期决策：其中的「不做静默主屏回退」原则仍保留；无音频限制已于 v1.10.0 被按需 USB 音频路由替代，生产端 `DMVirtualDisplay.m` 实现亦已演进，最新架构见 [docs/architecture.md](../architecture.md)）
 
 Gate 0 最先独立验证 Reference Environment 中 `CGVirtualDisplay` 的自定义分辨率、HiDPI、ScreenCaptureKit 持续采集、锁屏/睡眠后的销毁重建，以及 Developer ID 签名、Apple 公证和 Gatekeeper 启动。分发仅限独立 Developer ID 应用，不进入 Mac App Store；公证通过不代表私有 API 的稳定性或未来许可。Gate 0 失败即停止当前 Extended Display 路线，不以主屏镜像或硬件显示欺骗器静默替代。
 

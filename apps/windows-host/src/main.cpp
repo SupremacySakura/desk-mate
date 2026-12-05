@@ -2,6 +2,7 @@
 #include "deskmate/windows/host_controller.hpp"
 #include "deskmate/windows/studio_ui.hpp"
 #include "deskmate/windows/updater.hpp"
+#include "deskmate/windows/usb_onboarding.hpp"
 #include "deskmate/windows/virtual_display.hpp"
 
 #include <chrono>
@@ -85,6 +86,9 @@ int run_deskmate_host(int argc, char** argv) {
                                                                 slot)
                  ? 0
                  : 1;
+    }
+    if (std::string(argv[index]) == "--stop-usb-conflicts") {
+      return deskmate::windows::run_elevated_stop_conflicts_cli(argc, argv);
     }
   }
   bool show_help = false;

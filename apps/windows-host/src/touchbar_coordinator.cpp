@@ -2655,13 +2655,13 @@ struct TouchBarCoordinator::Impl {
     std::uint32_t mask = 0;
     if (has_any({"(live", "\xef\xbc\x88live", "[live", "- live", " live", "\xe7\x8e\xb0\xe5\x9c\xba"})) mask |= (1U << 0U);
     if (has_any({"remix", "\xe6\xb7\xb7\xe9\x9f\xb3"})) mask |= (1U << 1U);
-    if (has_any({"dj\xe7\x89\x88", "(dj", "\xef\xbc\x88dj", " dj", "dj "})) mask |= (1U << 2U);
+    if (has_any({"dj\xe7\x89\x88", "(dj", "\xef\xbc\x88" "dj", " dj", "dj "})) mask |= (1U << 2U);
     if (has_any({"cover", "\xe7\xbf\xbb\xe5\x94\xb1"})) mask |= (1U << 3U);
     if (has_any({"acoustic", "\xe6\x9c\xa8\xe5\x90\x89\xe4\xbb\x96", "\xe4\xb8\x8d\xe6\x8f\x92\xe7\x94\xb5", "unplugged"})) mask |= (1U << 4U);
     if (has_any({"instrumental", "\xe4\xbc\xb4\xe5\xa5\x8f", "\xe7\xba\xaf\xe9\x9f\xb3\xe4\xb9\x90", "off vocal", "karaoke"})) mask |= (1U << 5U);
     if (has_any({"sped up", "speed up", "nightcore", "\xe5\x8a\xa0\xe9\x80\x9f\xe7\x89\x88"})) mask |= (1U << 6U);
     if (has_any({"slowed", "\xe9\x99\x8d\xe9\x80\x9f\xe7\x89\x88"})) mask |= (1U << 7U);
-    if (has_any({"(demo", "\xef\xbc\x88demo", " demo", "- demo"})) mask |= (1U << 8U);
+    if (has_any({"(demo", "\xef\xbc\x88" "demo", " demo", "- demo"})) mask |= (1U << 8U);
     if (has_any({"\xe7\xb2\xa4\xe8\xaf\xad", "(\xe7\xb2\xa4)", "\xef\xbc\x88\xe7\xb2\xa4\xef\xbc\x89", "cantonese"})) mask |= (1U << 9U);
     if (has_any({"\xe5\x9b\xbd\xe8\xaf\xad", "(\xe5\x9b\xbd)", "\xef\xbc\x88\xe5\x9b\xbd\xef\xbc\x89", "mandarin"})) mask |= (1U << 10U);
     return mask;

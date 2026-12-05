@@ -25,8 +25,8 @@ macOS Host (apps/macos-host)             HarmonyOS Client (apps/harmonyos-client
 
 1. **有线直连优先**：基于 USB-C AOA（Android Open Accessory）全双工 Bulk 传输，不依赖 Wi-Fi 或云端中继。
 2. **零第三方依赖的跨端接缝**：`core/` 只依赖标准 C++20，通过 `ByteIo`、`MonotonicClock`、`HostBoundary` 与 `DeviceBoundary` 四组抽象接口接入两端平台代码，并以此作为唯一确定性契约测试接缝。
-3. **不采集、不传输音频**：V1 显式关闭 `ScreenCaptureKit` 音频捕获，不申请麦克风权限；协议头保留音频消息类型（`0x02`）并在解码阶段明确拒绝且不中断健康会话。
-4. **独立扩展桌面，不做静默主屏回退**：Host 端绝不将主屏静默冒充为扩展屏输出，也不销毁非自身创建的外部显示器。
+3. **按需低延迟系统音频路由**：支持将 macOS（Core Audio Process Tap）与 Windows（WASAPI / Process Loopback）系统音频通过 `MessageType::Audio (0x02)`（48 kHz 立体声 S16LE PCM，10 ms 切片）按需路由至 HarmonyOS（OHAudio）与 Android（AAudio）设备播放，不申请麦克风权限，且在设备断开、休眠或退出时自动恢复本机扬声器。
+4. **独立扩展桌面，不做静默主屏回退**：扩展副屏模式下 Host 端绝不将主屏静默冒充为扩展屏输出，也不销毁非自身创建的外部显示器。
 
 ---
 
@@ -97,7 +97,7 @@ macOS Host (apps/macos-host)             HarmonyOS Client (apps/harmonyos-client
 
 - **原生多点触控采集**：在 C++ 端注册 `XComponent` 回调，直接采集多指触点并打包为协议帧发送，在 `OnSurfaceChanged` 时保留同指针解码器并在每次触摸时动态重读 `XComponent` 尺寸，保证横竖屏切换后归一化坐标依然准确。
 - **全键盘与多点触控板模式（`KeyboardLayout.ets`、`KeyboardTrackpadView.ets`）**：依据 `StreamPrepare` 回报的 `hostOs` 自动适配 macOS（`Cmd / Option`）与 Windows（`Ctrl / Win / Alt`）5 行笔电键盘及顶部快捷功能键；顶栏支持「键鼠 / 键盘 / 触控」三态布局切换与统一「调校」弹出抽屉（键位布局、指针/滚动倍率），键盘与触控板采用独立 `onTouch` 触点流以支持跨区和弦快捷键（如 `Cmd+点击`），修饰键支持长按与双击锁定、键盘击键 75 ms 掌压抑制（滑动 ≥ 8 vp 自动提前解除，且不中断正在拖移的光标）、9 vp 边缘防误触死区与可选柔和线性振动反馈（`ohos.permission.VIBRATE`）；支持与副屏模式的无缝热切换。
-- **统一导航、方案 A 首页与减弱动态效果适配（`HomeView.ets`、`DisplayHudOverlay.ets`、`Motion.ets`）**：首页、设置、诊断与关于页共享统一顶部导航栏，首页采用活跃主机主卡与数据驱动的 `WorkModeItem` 模式卡片架构（平板横屏采用 `1040vp` 居中多列网格，手机竖屏采用可回弹 `Scroll` 单列自适应排布）；全屏 `DisplayHudOverlay` 悬浮按钮支持 1:1 跟手拖拽吸附安全区边缘与 3.5 秒无操作自动半隐；`Motion.ets` 与 `EntryAbility` 联动 `@kit.AccessibilityKit` 订阅系统减弱动态效果状态，开启时自动将弹簧与位移动效降级为柔和淡入淡出；手机端接入前锁定**竖屏**，进入副屏渲染或键鼠触控板页面均自动切换为**横屏自适应（`AUTO_ROTATION_LANDSCAPE`）**并适配挖孔/状态栏安全区。
+- **统一导航、方案 A 首页、竖屏副屏与减弱动态效果适配（`HomeView.ets`、`DisplayHudOverlay.ets`、`DeviceLayout.ets`、`Motion.ets`）**：首页、设置、诊断与关于页共享统一顶部导航栏，首页采用活跃主机主卡与数据驱动的 `WorkModeItem` 模式卡片架构（平板横屏采用 `1040vp` 居中多列网格，手机竖屏采用可回弹 `Scroll` 单列自适应排布）；全屏 `DisplayHudOverlay` 悬浮按钮支持 1:1 跟手拖拽吸附安全区边缘、3.5 秒无操作自动半隐以及一键横竖屏翻转；`Motion.ets` 与 `EntryAbility` 联动 `@kit.AccessibilityKit` 订阅系统减弱动态效果状态，开启时自动将弹簧与位移动效降级为柔和淡入淡出；手机端接入前锁定**竖屏**，进入「键盘与触控板」保持**横屏自适应（`AUTO_ROTATION_LANDSCAPE`）**，进入「扩展副屏」支持**横屏（默认）/ 竖屏（`AUTO_ROTATION_PORTRAIT`）/ 自动旋转（`AUTO_ROTATION_RESTRICTED`）**三档模式，竖屏时按真实宽高上报并适配上下挖孔与圆角安全区（预设/自定义分辨率自动按方向转置，副屏内翻转自动触发 `PeerReconnect` 同链路软重连，macOS `DisplaySession` 与 Windows `VirtualDisplayManager` 分别提供竖屏 HiDPI 判定与 `DMDO_90` 兜底旋转支持）。
 
 ---
 
