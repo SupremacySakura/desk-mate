@@ -4,19 +4,28 @@ import AppKit
 struct HoldToQuitTests {
     static func main() {
         var quits = 0
-        var chordStillHeld = true
+        var active = true
+        var holdChanges: [Bool] = []
         var releases: UInt32 = 0
         var modifierChanges: UInt32 = 0
         let shortcut = HoldToQuitShortcut(
             holdDuration: 0.05,
-            isChordHeld: { _ in chordStillHeld },
-            releaseCounts: { (releases, modifierChanges) }
+            isActive: { active },
+            releaseCounts: { (releases, modifierChanges) },
+            onHoldChanged: { holdChanges.append($0) }
         ) {
             quits += 1
         }
 
-        expect(shortcut.handle(key(.keyDown)) == nil, "consume Command-Q before AppKit dispatches it")
-        _ = shortcut.handle(key(.keyUp))
+        guard let application = DeskMateApplication.shared as? DeskMateApplication else {
+            expect(false, "the running application must use the custom event dispatcher")
+            return
+        }
+        application.holdToQuitShortcut = shortcut
+        application.sendEvent(key(.keyDown))
+        expect(holdChanges == [true], "show the hint immediately when the chord starts")
+        application.sendEvent(key(.keyUp))
+        expect(holdChanges == [true, false], "end the hold feedback when Q is released")
         waitForHold()
         expect(quits == 0, "tapping the shortcut must keep DeskMate running")
 
@@ -39,10 +48,10 @@ struct HoldToQuitTests {
         expect(quits == 0, "losing activation cancels the hold")
 
         _ = shortcut.handle(key(.keyDown))
-        chordStillHeld = false
+        active = false
         waitForHold()
-        expect(quits == 0, "avoid quitting on a delayed timer after the chord has been released")
-        chordStillHeld = true
+        expect(quits == 0, "avoid quitting if the app is no longer active at the deadline")
+        active = true
 
         _ = shortcut.handle(key(.keyDown))
         releases += 1
@@ -71,7 +80,7 @@ struct HoldToQuitTests {
         NSEvent.keyEvent(
             with: type, location: .zero, modifierFlags: modifiers,
             timestamp: 0, windowNumber: 0, context: nil,
-            characters: "q", charactersIgnoringModifiers: "q", isARepeat: repeatEvent, keyCode: 12
+            characters: "й", charactersIgnoringModifiers: "q", isARepeat: repeatEvent, keyCode: 12
         )!
     }
 

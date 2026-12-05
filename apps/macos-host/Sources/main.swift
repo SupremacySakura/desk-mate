@@ -107,8 +107,18 @@ enum CLI {
 
 final class AppController: NSObject, NSApplicationDelegate {
     let options: HostOptions
-    private lazy var holdToQuit = HoldToQuitShortcut { [weak self] in self?.quit() }
-    private var quitShortcutMonitor: Any?
+    private lazy var quitHint = HoldToQuitHint()
+    private lazy var holdToQuit = HoldToQuitShortcut(
+        onHoldChanged: { [weak self] holding in
+            guard let self else { return }
+            if holding {
+                self.quitHint.show(on: NSApp.keyWindow?.screen ?? self.window?.screen)
+            } else {
+                self.quitHint.dismissAfterRelease()
+            }
+        },
+        onQuit: { [weak self] in self?.quit() }
+    )
     var statusItem: NSStatusItem?
     var popover: NSPopover?
     var lastIconLinked = false
@@ -222,11 +232,7 @@ final class AppController: NSObject, NSApplicationDelegate {
             reason: "DeskMate real-time extended display streaming"
         )
         NSApp.setActivationPolicy(.regular)
-        quitShortcutMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp, .flagsChanged]) {
-            [weak self] event in
-            guard let self else { return event }
-            return self.holdToQuit.handle(event)
-        }
+        (NSApp as? DeskMateApplication)?.holdToQuitShortcut = holdToQuit
         startupStatus = startupManager.currentStatus()
         installStatusItem()
         installWindow()
@@ -407,14 +413,13 @@ final class AppController: NSObject, NSApplicationDelegate {
 
     func applicationDidResignActive(_ notification: Notification) {
         holdToQuit.cancel()
+        quitHint.hide()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
         holdToQuit.cancel()
-        if let quitShortcutMonitor {
-            NSEvent.removeMonitor(quitShortcutMonitor)
-            self.quitShortcutMonitor = nil
-        }
+        quitHint.hide()
+        (NSApp as? DeskMateApplication)?.holdToQuitShortcut = nil
         stopAudioCapture()
         if let activityToken {
             ProcessInfo.processInfo.endActivity(activityToken)
@@ -482,7 +487,7 @@ if options.listDisplays {
     exit(0)
 }
 
-let application = NSApplication.shared
+let application = DeskMateApplication.shared
 let controller = AppController(options: options)
 application.delegate = controller
 application.run()
