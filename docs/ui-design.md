@@ -71,7 +71,7 @@ DeskMate 的界面覆盖 macOS SwiftUI、Windows Direct2D、HarmonyOS ArkTS 与 
 - 默认使用 outlined、单色、`currentColor`；24px 画布、20px live area、1.5px 圆头描边。
 - 选中态用父级按钮的底色/描边表达，不维护第二套 filled 图标。
 - **禁止用 emoji 或 Unicode 符号充当 UI 图标**：`☀` `🔊` `🔇` `✂` `⏮` `⏸` `▶` `⏭` `♪` 等会按系统彩色 emoji 字形渲染，`▲ ▼ ◀ ▶` 等 Unicode 几何形状同样无法与 Quiet Glyph 的描边与视觉重量对齐（其中 `▶`/`◀` 在部分系统还会回落为彩色 emoji），必须改为 `StudioGlyph` / 对应平台图标组件。键盘键帽上的 `⌘` `⌥` `⇧` `⌃` `⌫` `⊞` 与快捷键提示（`⇧⌘P`）属于文字图例，不受此限制。
-- 应用图标、菜单栏/托盘图标、系统品牌符号与原生菜单勾选保留各平台原生实现，不纳入通用图标替换。
+- 应用图标、系统托盘图标、系统品牌符号与原生菜单勾选保留各平台原生实现，不纳入通用图标替换。
 - 华为官方图标库在取得明确的 macOS / Windows / Android 跨平台书面许可前，不作为非 HarmonyOS 端的正式资产；不得把“免费下载”直接理解为跨平台商用授权。
 - 新增或修改图标时，必须同步更新 `shared/icons/manifest.json`、预览页与本文档的语义边界。
 

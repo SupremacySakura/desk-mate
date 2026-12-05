@@ -107,12 +107,7 @@ enum CLI {
 
 final class AppController: NSObject, NSApplicationDelegate {
     let options: HostOptions
-    private lazy var holdToQuit = HoldToQuitShortcut { [weak self] in self?.quit() }
-    private var quitShortcutMonitor: Any?
-    var statusItem: NSStatusItem?
-    var popover: NSPopover?
-    var lastIconLinked = false
-    var lastIconStreaming = false
+    private var terminationPending = false
     var window: NSWindow?
     let windowModel = HostWindowModel()
     var selectedSource: UInt32?
@@ -222,13 +217,8 @@ final class AppController: NSObject, NSApplicationDelegate {
             reason: "DeskMate real-time extended display streaming"
         )
         NSApp.setActivationPolicy(.regular)
-        quitShortcutMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp, .flagsChanged]) {
-            [weak self] event in
-            guard let self else { return event }
-            return self.holdToQuit.handle(event)
-        }
+        MainMenu.install()
         startupStatus = startupManager.currentStatus()
-        installStatusItem()
         installWindow()
         NSApp.activate(ignoringOtherApps: true)
 
@@ -270,6 +260,11 @@ final class AppController: NSObject, NSApplicationDelegate {
             syncWindow()
         }
         refreshPairedDevices()
+    }
+
+    func applicationShouldHandleReopen(_: NSApplication, hasVisibleWindows _: Bool) -> Bool {
+        showWindow()
+        return false
     }
 
     func refreshPermissions(force: Bool = false) {
@@ -405,16 +400,9 @@ final class AppController: NSObject, NSApplicationDelegate {
         }
     }
 
-    func applicationDidResignActive(_ notification: Notification) {
-        holdToQuit.cancel()
-    }
-
-    func applicationWillTerminate(_ notification: Notification) {
-        holdToQuit.cancel()
-        if let quitShortcutMonitor {
-            NSEvent.removeMonitor(quitShortcutMonitor)
-            self.quitShortcutMonitor = nil
-        }
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard !terminationPending else { return .terminateLater }
+        terminationPending = true
         stopAudioCapture()
         if let activityToken {
             ProcessInfo.processInfo.endActivity(activityToken)
@@ -430,15 +418,41 @@ final class AppController: NSObject, NSApplicationDelegate {
             dm_bridge_stop(bridge)
         }
         let allChannels = Array(channels.values) + (dryRunChannel.map { [$0] } ?? [])
-        let semaphore = DispatchSemaphore(value: 0)
-        Task {
-            for channel in allChannels {
+        for channel in allChannels {
+            channel.captureWanted = false
+            channel.captureRecoveryTask?.cancel()
+            channel.destroyDisplayTask?.cancel()
+        }
+        let activeChannels = allChannels.filter {
+            $0.capture != nil || $0.captureStarting || $0.captureStopTask != nil
+        }
+        guard !activeChannels.isEmpty else { return .terminateNow }
+
+        // AppKit keeps the main run loop available while ScreenCaptureKit stops.
+        var replied = false
+        func finish() {
+            guard !replied else { return }
+            replied = true
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        // Preserve the shutdown deadline if a system capture request never returns.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5) { finish() }
+        Task { @MainActor in
+            for channel in activeChannels {
+                if channel.captureStarting {
+                    await withCheckedContinuation { channel.startFinishedOnQuit = $0 }
+                }
+                await channel.captureStopTask?.value
                 await channel.capture?.stop()
                 channel.capture = nil
             }
-            semaphore.signal()
+            finish()
         }
-        _ = semaphore.wait(timeout: .now() + 5)
+        return .terminateLater
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        let allChannels = Array(channels.values) + (dryRunChannel.map { [$0] } ?? [])
         for channel in allChannels {
             channel.displaySession?.destroy()
             channel.displaySession = nil
@@ -460,7 +474,6 @@ final class AppController: NSObject, NSApplicationDelegate {
         NSLog("DeskMate error: %@", message)
         DispatchQueue.main.async { [weak self] in
             self?.syncWindow()
-            self?.updateStatusIcon()
         }
     }
 }

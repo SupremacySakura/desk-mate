@@ -259,7 +259,6 @@ extension AppController {
                     } else {
                         channel.captureError = reason
                         syncWindow()
-                        updateStatusIcon()
                     }
                     return
                 }
@@ -340,7 +339,6 @@ extension AppController {
                   channel.linkID, displaySession.info.displayID, displaySession.info.summary,
                   captureWidth, captureHeight, captureFrameRate, captureCodec)
             syncWindow()
-            updateStatusIcon()
         } catch {
             let reason = "capture start failed: \(error)"
             if channel.captureWanted && videoEnabled && !channel.removedFromBridge && cachedScreenPermission {
@@ -386,7 +384,6 @@ extension AppController {
             await self.startCaptureIfNeeded(for: channel)
         }
         syncWindow()
-        updateStatusIcon()
     }
 
     @MainActor
@@ -404,7 +401,6 @@ extension AppController {
             }
             await self?.rearrangeAllVirtualDisplays()
             self?.syncWindow()
-            self?.updateStatusIcon()
         }
     }
 
@@ -441,7 +437,6 @@ extension AppController {
                 self.scheduleDestroyDisplay(for: channel)
             }
             self.syncWindow()
-            self.updateStatusIcon()
         }
     }
 

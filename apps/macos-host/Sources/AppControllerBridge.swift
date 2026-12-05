@@ -490,7 +490,6 @@ extension AppController {
                 }
             }
             self.syncWindow()
-            self.updateStatusIcon()
         }
     }
 
@@ -593,7 +592,6 @@ extension AppController {
         }
         syncAudioCapture()
         syncWindow()
-        updateStatusIcon()
         reportProgress()
     }
 
