@@ -47,7 +47,10 @@ struct SchedulerIdrRequest {
 struct ScheduledVideoFrame {
   std::vector<std::vector<std::uint8_t>> fragments;
   bool keyframe{};
-  std::optional<std::uint32_t> recovery_id;
+  // Default-initialized so a designated initializer that omits it stays
+  // warning-free under -Wmissing-designated-field-initializers while keeping
+  // the previous "no recovery id" semantics.
+  std::optional<std::uint32_t> recovery_id{};
   std::uint32_t video_stream_id{};
 };
 

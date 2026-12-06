@@ -20,6 +20,15 @@ DeskMate 是 macOS / Windows Host 与 HarmonyOS NEXT / Android Client 之间的�
 - Android 配件 fd 契约测试：`bash apps/common/tests/run_android_io_test.sh`
 - Windows Host 打包（局域网远程构建）：`bash scripts/build-windows-remote.sh [--verify]`
 
+## PR 门禁 CI
+
+每个 PR 与 `main` 推送都会跑 [`.github/workflows/ci.yml`](./.github/workflows/ci.yml)：
+
+- `core-and-contracts`（`ubuntu-latest` + `macos-15`）：`make test`、`run_platform_tests.sh`、更新清单自测与三个图标生成器 `--check`
+- `macos-host`（`macos-15`）：`make -C apps/macos-host test` 与 `app`
+- `android-apk`（`ubuntu-latest`）：`package_apk.sh` 离线打包 + `zipalign` / `apksigner` / `aapt2` 校验
+- `windows-host`（`windows-latest`）：用原生 MSVC `cl.exe` + Ninja 编译 `apps/windows-host` 并运行 CTest（`core/src/lifecycle.cpp` 已改用可移植 C++20 的 128 位 limb 算术，不再依赖 `__int128` 编译器扩展）
+
 ## Remote Windows Build（Windows 端必须远程编译）
 
 `桌伴副屏.exe` 只能在 Windows 上编译（`build-portable.ps1` 依赖 llvm-mingw 的 Windows SDK 头与 UCRT，macOS 无法交叉产出可用二进制）。仓库所在的 Mac 通过局域网 SSH 使用专用构建机，**无需用户再提供地址或密码**：

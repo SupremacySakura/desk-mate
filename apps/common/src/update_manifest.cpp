@@ -6,6 +6,9 @@
 #include <array>
 #include <cctype>
 #include <cstdlib>
+#include <memory>
+#include <string>
+#include <utility>
 #include <vector>
 
 namespace deskmate::platform {
@@ -61,7 +64,11 @@ struct JsonVal {
   bool valid_uint{false};
   std::string str_val;
   std::vector<JsonVal> arr_val;
-  std::vector<std::pair<std::string, JsonVal>> obj_val;
+  // The members are held by pointer: `std::pair<std::string, JsonVal>` would
+  // instantiate pair with an incomplete JsonVal, which libstdc++ 15 rejects
+  // ("arithmetic on a pointer to an incomplete type"). std::vector<JsonVal>
+  // itself stays legal because vector supports incomplete types.
+  std::vector<std::pair<std::string, std::unique_ptr<JsonVal>>> obj_val;
 
   const JsonVal* find(std::string_view key) const {
     if (type != Type::Object) {
@@ -69,7 +76,7 @@ struct JsonVal {
     }
     for (const auto& [k, v] : obj_val) {
       if (k == key) {
-        return &v;
+        return v.get();
       }
     }
     return nullptr;
@@ -362,7 +369,7 @@ class MiniJsonParser {
       if (!parse_value(val)) {
         return false;
       }
-      out.obj_val.emplace_back(std::move(key), std::move(val));
+      out.obj_val.emplace_back(std::move(key), std::make_unique<JsonVal>(std::move(val)));
       if (consume('}')) {
         return true;
       }

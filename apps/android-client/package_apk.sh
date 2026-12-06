@@ -9,37 +9,116 @@
 # Usage:
 #   ANDROID_HOME=~/Library/Android/sdk NDK=~/Library/Android/sdk/ndk/27.2.12479018 \
 #     bash apps/android-client/package_apk.sh
+#
+# Works on macOS and Linux hosts (GitHub Actions ubuntu-latest included): the
+# NDK prebuilt toolchain directory is picked from `uname -s`, and the JDK comes
+# from `JAVA_HOME`, `javac` on PATH, or Android Studio's bundled JBR.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "$ROOT/../.." && pwd)"
 
-ANDROID_HOME="${ANDROID_HOME:-$HOME/Library/Android/sdk}"
+# ANDROID_SDK_ROOT / ANDROID_HOME both point at the SDK; fall back to the
+# per-platform default install location.
+ANDROID_HOME="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-$HOME/Library/Android/sdk}}"
+# Fail early with an actionable message: without this the probing below yields
+# empty paths and the dependency check reports a misleading "missing build
+# dependency: /aapt2".
+if [[ ! -d "$ANDROID_HOME" ]]; then
+  echo "Android SDK directory not found: $ANDROID_HOME" >&2
+  echo "set ANDROID_SDK_ROOT or ANDROID_HOME to an installed Android SDK" >&2
+  exit 1
+fi
 BUILD_TOOLS="${BUILD_TOOLS:-$(ls -d "$ANDROID_HOME"/build-tools/* 2>/dev/null | sort -V | tail -1)}"
 PLATFORM_JAR="${PLATFORM_JAR:-$(ls -d "$ANDROID_HOME"/platforms/*/android.jar 2>/dev/null | sort -V | tail -1)}"
 NDK="${NDK:-$(ls -d "$ANDROID_HOME"/ndk/* 2>/dev/null | sort -V | tail -1)}"
-JAVA_HOME="${JAVA_HOME:-/Applications/Android Studio.app/Contents/jbr/Contents/Home}"
+
+# The NDK ships one prebuilt host toolchain per directory name; pick the one
+# matching this machine instead of hardcoding the macOS layout.
+case "$(uname -s)" in
+  Darwin) NDK_HOST_TAG="darwin-x86_64" ;;
+  Linux)  NDK_HOST_TAG="linux-x86_64" ;;
+  *)
+    echo "unsupported host OS for the NDK prebuilt toolchain: $(uname -s)" >&2
+    echo "supported hosts: macOS (darwin-x86_64), Linux (linux-x86_64)" >&2
+    exit 1
+    ;;
+esac
+TOOLCHAIN="$NDK/toolchains/llvm/prebuilt/$NDK_HOST_TAG"
+CXX="$TOOLCHAIN/bin/clang++"
+
+# d8/apksigner are JVM launchers, so a JDK is required. Prefer an explicit
+# JAVA_HOME, then Android Studio's bundled JBR on macOS, then whatever javac
+# is already on PATH (GitHub Actions images and most Linux distros).
+#
+# `/usr/bin/javac` on macOS is a stub that only prints "Unable to locate a Java
+# Runtime", so a candidate is accepted only when javac actually reports a
+# version.
+jdk_usable() {
+  [[ -n "${1:-}" && -x "$1/bin/javac" ]] && "$1/bin/javac" -version >/dev/null 2>&1
+}
+
+# Resolves a symlink chain without `readlink -f`, which BSD readlink (macOS
+# before 12) does not support.
+resolve_path() {
+  local target="$1"
+  local depth=0
+  while [[ -L "$target" && $depth -lt 32 ]]; do
+    local link
+    link="$(readlink "$target")"
+    case "$link" in
+      /*) target="$link" ;;
+      *)  target="$(dirname "$target")/$link" ;;
+    esac
+    depth=$((depth + 1))
+  done
+  printf '%s\n' "$target"
+}
+
+if ! jdk_usable "${JAVA_HOME:-}"; then
+  JAVA_HOME=""
+  for candidate in "/Applications/Android Studio.app/Contents/jbr/Contents/Home" \
+                   "$(/usr/libexec/java_home 2>/dev/null || true)"; do
+    if jdk_usable "$candidate"; then
+      JAVA_HOME="$candidate"
+      break
+    fi
+  done
+fi
+if [[ -z "$JAVA_HOME" ]]; then
+  JAVAC_ON_PATH="$(command -v javac || true)"
+  # Resolve symlinked /usr/bin shims before deriving JAVA_HOME from them.
+  JAVAC_REAL="$(resolve_path "$JAVAC_ON_PATH")"
+  CANDIDATE_HOME="$(cd "$(dirname "$JAVAC_REAL")/.." 2>/dev/null && pwd || true)"
+  if jdk_usable "$CANDIDATE_HOME"; then
+    JAVA_HOME="$CANDIDATE_HOME"
+  fi
+fi
+if [[ -z "$JAVA_HOME" ]]; then
+  echo "missing a working JDK: set JAVA_HOME to a JDK that provides javac" >&2
+  echo "(Android Studio's bundled JBR, or a Temurin/OpenJDK install, both work)" >&2
+  exit 1
+fi
 export JAVA_HOME
 # d8/apksigner are JVM launchers that need java on PATH.
 export PATH="$JAVA_HOME/bin:$PATH"
 
-# core/lifecycle.cpp uses __int128, which 32-bit ARM lacks; 64-bit ABIs only.
+# core/src/lifecycle.cpp needs 128-bit intermediate values; they are computed
+# with portable 64-bit limbs, so 32-bit ARM would still work, but only 64-bit
+# ABIs are packaged.
 ABIS="${ABIS:-arm64-v8a x86_64}"
 API="${API:-26}"
 OUT="$ROOT/app/build/outputs/apk/debug"
 WORK="$ROOT/app/build/manual"
 
 for required in "$BUILD_TOOLS/aapt2" "$BUILD_TOOLS/d8" "$BUILD_TOOLS/zipalign" \
-                "$BUILD_TOOLS/apksigner" "$PLATFORM_JAR" "$NDK/toolchains/llvm/prebuilt/darwin-x86_64/bin/clang++"; do
+                "$BUILD_TOOLS/apksigner" "$PLATFORM_JAR" "$CXX"; do
   if [[ ! -e "$required" ]]; then
     echo "missing build dependency: $required" >&2
-    echo "set ANDROID_HOME / NDK / PLATFORM_JAR or install the SDK NDK" >&2
+    echo "set ANDROID_SDK_ROOT / ANDROID_HOME / NDK / PLATFORM_JAR / BUILD_TOOLS or install the SDK NDK" >&2
     exit 1
   fi
 done
-
-TOOLCHAIN="$NDK/toolchains/llvm/prebuilt/darwin-x86_64"
-CXX="$TOOLCHAIN/bin/clang++"
 
 abi_target() {
   case "$1" in

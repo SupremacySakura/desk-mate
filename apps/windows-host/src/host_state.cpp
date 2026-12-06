@@ -9,6 +9,7 @@
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <sstream>
 
 #ifdef _WIN32
@@ -133,7 +134,10 @@ struct JsonValue {
   double num_val{0.0};
   std::string str_val;
   std::vector<JsonValue> arr_val;
-  std::vector<std::pair<std::string, JsonValue>> obj_val;
+  // Held by pointer: `std::pair<std::string, JsonValue>` would instantiate
+  // pair with an incomplete JsonValue, which libstdc++ 15 rejects
+  // ("arithmetic on a pointer to an incomplete type").
+  std::vector<std::pair<std::string, std::unique_ptr<JsonValue>>> obj_val;
 
   const JsonValue* find(const std::string& key) const {
     if (type != Type::Object) {
@@ -141,7 +145,7 @@ struct JsonValue {
     }
     for (const auto& [k, v] : obj_val) {
       if (k == key) {
-        return &v;
+        return v.get();
       }
     }
     return nullptr;
@@ -402,7 +406,8 @@ class JsonParser {
       if (!parse_value(val)) {
         return false;
       }
-      out.obj_val.emplace_back(std::move(key), std::move(val));
+      out.obj_val.emplace_back(std::move(key),
+                               std::make_unique<JsonValue>(std::move(val)));
       if (consume('}')) {
         return true;
       }
