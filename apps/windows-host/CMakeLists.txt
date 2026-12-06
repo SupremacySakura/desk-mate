@@ -39,6 +39,20 @@ endif()
 
 if(WIN32)
     enable_language(RC)
+    # DeskMateHost.rc keeps its Chinese version strings as UTF-8 and declares
+    # `#pragma code_page(65001)`. MSVC's rc.exe honors that pragma, but llvm-rc
+    # (what CMake falls back to when rc.exe is not on PATH, e.g. under
+    # clang-cl + Ninja) defaults to code page 1252 and then rejects the file
+    # with "Non-ASCII 8-bit codepoint can't be interpreted in the current
+    # codepage".
+    #
+    # The flag must be spelled with an uppercase `/C`: CMake's internal
+    # `cmake_llvm_rc` wrapper forwards compiler args through a filter that
+    # strips lowercase `/c` (and `--codepage`) before invoking llvm-rc.
+    get_filename_component(_deskmate_rc_name "${CMAKE_RC_COMPILER}" NAME_WE)
+    if(_deskmate_rc_name STREQUAL "llvm-rc")
+        string(APPEND CMAKE_RC_FLAGS " /C 65001")
+    endif()
     add_executable(DeskMateHost WIN32
         src/main.cpp
         src/audio_capture.cpp

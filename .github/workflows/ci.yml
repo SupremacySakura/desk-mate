@@ -1,0 +1,170 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+# Superseded PR runs are cancelled so a pushed fix is verified immediately;
+# `main` pushes always run to completion.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  core-and-contracts:
+    name: Core & contracts (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install clang (Ubuntu)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang
+          clang++ --version
+
+      - name: Run shared C++20 core tests
+        run: make test
+
+      - name: Run platform, Windows contract and Android fd tests
+        run: bash apps/common/tests/run_platform_tests.sh
+
+      - name: Run update manifest crypto self-test
+        run: python3 scripts/release-manifest.py self-test
+
+      - name: Verify generated icons are in sync
+        run: |
+          python3 scripts/generate-android-icons.py --check
+          python3 scripts/generate-harmonyos-glyphs.py --check
+          python3 scripts/generate-windows-glyphs.py --check
+
+  macos-host:
+    name: macOS Host
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install libusb
+        run: |
+          brew install libusb
+          echo "LIBUSB_PREFIX=$(brew --prefix libusb)" >> "$GITHUB_ENV"
+
+      - name: Run macOS host tests
+        run: make -C apps/macos-host test LIBUSB_PREFIX="$LIBUSB_PREFIX"
+
+      # `make test` already builds the .app as a prerequisite; rebuild it
+      # explicitly so the full bundle is compile-checked on its own.
+      - name: Compile-check the macOS .app bundle
+        run: make -C apps/macos-host app LIBUSB_PREFIX="$LIBUSB_PREFIX"
+
+  android-apk:
+    name: Android APK (offline packaging)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Locate Android SDK and NDK
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
+          SDKMANAGER=""
+          if [[ -n "$SDK_ROOT" && -d "$SDK_ROOT" ]]; then
+            SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+            [[ -x "$SDKMANAGER" ]] || SDKMANAGER="$(command -v sdkmanager || true)"
+          fi
+          if [[ -z "$SDK_ROOT" || ! -d "$SDK_ROOT" || -z "$SDKMANAGER" ]]; then
+            echo "installing Android cmdline-tools into a fresh SDK" >&2
+            SDK_ROOT="$RUNNER_TEMP/android-sdk"
+            mkdir -p "$SDK_ROOT/cmdline-tools"
+            curl -fsSL -o "$RUNNER_TEMP/cmdline-tools.zip" \
+              https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip
+            unzip -q "$RUNNER_TEMP/cmdline-tools.zip" -d "$RUNNER_TEMP/cmdline-tools"
+            mv "$RUNNER_TEMP/cmdline-tools/cmdline-tools" "$SDK_ROOT/cmdline-tools/latest"
+            SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          fi
+          export ANDROID_SDK_ROOT="$SDK_ROOT"
+          export ANDROID_HOME="$SDK_ROOT"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+
+          # The runner image already ships NDK 27 and platform 35; only install
+          # what is genuinely missing.
+          NEEDED=()
+          compgen -G "$SDK_ROOT/ndk/27.*" >/dev/null || NEEDED+=("ndk;27.3.13750724")
+          compgen -G "$SDK_ROOT/platforms/android-35" >/dev/null || NEEDED+=("platforms;android-35")
+          compgen -G "$SDK_ROOT/build-tools/35.*" >/dev/null || NEEDED+=("build-tools;35.0.0")
+          if (( ${#NEEDED[@]} > 0 )); then
+            echo "installing: ${NEEDED[*]}"
+            yes | "$SDKMANAGER" --licenses >/dev/null || true
+            yes | "$SDKMANAGER" "${NEEDED[@]}"
+          else
+            echo "NDK 27, platform 35 and build-tools 35 are already installed"
+          fi
+
+      - name: Build the offline debug APK
+        run: bash apps/android-client/package_apk.sh
+
+      - name: Verify the packaged APK
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_SDK_ROOT}"
+          BUILD_TOOLS="$(ls -d "$SDK_ROOT"/build-tools/* | sort -V | tail -1)"
+          APK="apps/android-client/app/build/outputs/apk/debug/app-debug.apk"
+          test -f "$APK"
+          echo "==> zipalign -c -P 16"
+          "$BUILD_TOOLS/zipalign" -c -P 16 4 "$APK"
+          echo "==> apksigner verify"
+          "$BUILD_TOOLS/apksigner" verify --verbose "$APK"
+          echo "==> aapt2 dump badging"
+          "$BUILD_TOOLS/aapt2" dump badging "$APK" | head -5
+
+  windows-host:
+    name: Windows Host (compile check)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # core/src/lifecycle.cpp uses __int128, which MSVC's cl.exe does not
+      # support, so the compile check runs on clang-cl. It still exercises the
+      # real `#ifdef _WIN32` Win32/D2D/DXGI/Media Foundation/TouchBar code.
+      - name: Configure with clang-cl
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cmake -S . -B build/ci -G Ninja `
+            -DCMAKE_C_COMPILER=clang-cl `
+            -DCMAKE_CXX_COMPILER=clang-cl `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DDESKMATE_BUILD_WINDOWS_HOST=ON `
+            -DDESKMATE_BUILD_PLATFORM_TESTS=ON
+
+      - name: Build the Windows host
+        shell: pwsh
+        run: cmake --build build/ci --parallel
+
+      - name: Run the Windows CTest suites
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          ctest --test-dir build/ci --output-on-failure
