@@ -39,5 +39,9 @@ if(DESKMATE_BUILD_ANDROID_CLIENT AND ANDROID)
 endif()
 
 if(DESKMATE_BUILD_PLATFORM_TESTS AND NOT ANDROID)
+    # Without enable_testing() the add_test() calls in apps/common/tests never
+    # reach CTestTestfile.cmake, so `ctest` reports "No tests were found!!!"
+    # and still exits 0 — a silently green CI run.
+    enable_testing()
     add_subdirectory(apps/common/tests)
 endif()

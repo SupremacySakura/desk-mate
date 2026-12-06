@@ -37,7 +37,7 @@ ANDROID_HOME=~/Library/Android/sdk NDK=~/Library/Android/sdk/ndk/27.2.12479018 \
 `android-apk` 任务在 `ubuntu-latest` 上运行）：NDK 预编译工具链目录按 `uname -s`
 自动选择 `darwin-x86_64` / `linux-x86_64`，其他宿主会直接报错退出；SDK 位置优先取
 `ANDROID_SDK_ROOT`，其次 `ANDROID_HOME`；JDK 优先取 `JAVA_HOME`，其次 macOS 上
-Android Studio 自带的 JBR，最后回退到 PATH 上可用的 `javac`。其他宿主系统不受支持。
+Android Studio 自带的 JBR，最后回退到 PATH 上可用的 `javac`。
 
 注意：`core/lifecycle.cpp` 使用 `__int128`，32 位 ARM 无法编译，因此默认
 只打 `arm64-v8a` 与 `x86_64`（真机用前者，模拟器用后者）。

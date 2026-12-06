@@ -115,8 +115,12 @@ jobs:
           compgen -G "$SDK_ROOT/build-tools/35.*" >/dev/null || NEEDED+=("build-tools;35.0.0")
           if (( ${#NEEDED[@]} > 0 )); then
             echo "installing: ${NEEDED[*]}"
-            yes | "$SDKMANAGER" --licenses >/dev/null || true
-            yes | "$SDKMANAGER" "${NEEDED[@]}"
+            # Under `set -o pipefail` a bare `yes | sdkmanager` fails with
+            # SIGPIPE (141) as soon as sdkmanager stops reading stdin, even
+            # when the install succeeded. Tolerate `yes` exiting early and let
+            # sdkmanager's own exit code decide.
+            { yes || true; } | "$SDKMANAGER" --licenses >/dev/null
+            { yes || true; } | "$SDKMANAGER" "${NEEDED[@]}"
           else
             echo "NDK 27, platform 35 and build-tools 35 are already installed"
           fi
@@ -145,6 +149,54 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      # Only the Visual Studio generators auto-locate MSVC; with Ninja + clang-cl
+      # the Windows SDK / MSVC INCLUDE, LIB and PATH must be exported first, or
+      # configure and link fail on missing <windows.h> and unresolved symbols.
+      - name: Load the x64 MSVC developer environment
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          if (-not (Test-Path $vswhere)) { throw "vswhere.exe not found at $vswhere" }
+          $vsPath = & $vswhere -latest -products * `
+            -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 `
+            -property installationPath
+          if (-not $vsPath) { throw 'no Visual Studio installation with the C++ toolset found' }
+          $devCmd = Join-Path $vsPath 'Common7\Tools\VsDevCmd.bat'
+          if (-not (Test-Path $devCmd)) { throw "VsDevCmd.bat not found at $devCmd" }
+          Write-Host "Using $devCmd"
+
+          # VsDevCmd only mutates the environment of the cmd.exe it runs in, so
+          # dump `set` afterwards and forward it to the job environment.
+          $envLines = & cmd.exe /c "`"$devCmd`" -arch=amd64 -host_arch=amd64 >nul && set"
+          if ($LASTEXITCODE -ne 0) { throw "VsDevCmd.bat failed with exit code $LASTEXITCODE" }
+          $exported = 0
+          foreach ($line in $envLines) {
+            if ($line -match '^([^=]+)=(.*)$') {
+              $name = $Matches[1]
+              $value = $Matches[2]
+              # Skip the read-only shell pseudo-variables.
+              if ($name -in @('PWD', 'PROMPT', 'ERRORLEVEL', 'CMDCMDLINE')) { continue }
+              Set-Item -Path "Env:$name" -Value $value
+              "$name=$value" >> $env:GITHUB_ENV
+              $exported++
+            }
+          }
+          Write-Host "exported $exported environment variables"
+          if (-not $env:INCLUDE) { throw 'MSVC developer environment did not set INCLUDE' }
+          if (-not $env:LIB) { throw 'MSVC developer environment did not set LIB' }
+
+      - name: Verify clang-cl and ninja
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($tool in @('clang-cl', 'ninja', 'cmake', 'ctest')) {
+            $found = Get-Command $tool -ErrorAction SilentlyContinue
+            if (-not $found) { throw "$tool is not available on PATH" }
+            Write-Host "$tool => $($found.Source)"
+          }
+          clang-cl --version
+
       # core/src/lifecycle.cpp uses __int128, which MSVC's cl.exe does not
       # support, so the compile check runs on clang-cl. It still exercises the
       # real `#ifdef _WIN32` Win32/D2D/DXGI/Media Foundation/TouchBar code.
@@ -167,4 +219,6 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          ctest --test-dir build/ci --output-on-failure
+          # --no-tests=error turns a 0-test run into a failure instead of a
+          # silently green job.
+          ctest --test-dir build/ci --output-on-failure --no-tests=error
