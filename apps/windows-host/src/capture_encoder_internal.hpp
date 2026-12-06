@@ -4,7 +4,10 @@
 
 #ifdef _WIN32
 #include <windows.h>
-#include <d3d10.h>
+// d3d10_1.h includes d3d10.h in the SAL-correct order; including d3d10.h
+// first trips the Windows SDK guard
+// "#error: d3d10.h is included before d3d10_1.h" (MSVC C1189).
+#include <d3d10_1.h>
 #include <d3d11.h>
 #include <d3dcompiler.h>
 #include <dxgi1_2.h>

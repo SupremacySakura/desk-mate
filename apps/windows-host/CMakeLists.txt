@@ -86,6 +86,8 @@ if(WIN32)
         d2d1
         dwrite
         dwmapi
+        # ID3D10Multithread (capture_encoder.cpp) resolves its IID from d3d10.lib.
+        d3d10
         d3d11
         dxgi
         windowsapp
