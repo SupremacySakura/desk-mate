@@ -107,8 +107,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private SharedPreferences prefs;
     private boolean isPhone;
     private boolean compactLayout;
-    private String appVersionName = "1.15.0";
-    private int appVersionCode = 17;
+    private String appVersionName = "1.16.0";
+    private int appVersionCode = 18;
     private String appPackageName = "dev.deskmate.client";
 
     private WindowInsets lastWindowInsets;

@@ -8,6 +8,35 @@
 
 ---
 
+## [v1.16.0] - 2026-12-06
+
+相对 `v1.15.0` 的主要差异：
+
+### ✨ 新增功能
+- **镜像主屏模式（四端热切换）**：激活协议中预留的 `WorkMode::MirrorDisplay = 3`，四端同步支持「扩展副屏 / 镜像主屏 / 键盘与触控板」不断链热切换。切入镜像后自动销毁虚拟扩展屏、把窗口回收至主屏并等比镜像物理显示器；多物理屏主机可在桌面端指定镜像源，无物理屏主机优雅拒绝；镜像态提供黑边防误触与物理屏坐标精确反向触控。
+- **文字清晰度模式与最高码率上限（设备端单一控制源）**：新增 `ControlOpcode 0x0D`（`SetStreamQuality`），移动端设置页提供**画质模式（标准 / 文字清晰）**与**最高码率（自动 / 15–80 Mbps）**两项不断流热更新配置，桌面端只读展示当前生效档位与实时码率；能力位 `kInputCapStreamQuality` 协商保证旧版主机 / 客户端自动降级不报错，全程维持 4:2:0 硬解 100% 兼容。
+- **HiDPI 快捷缩放（桌面端）**：屏蔽 macOS 逻辑分辨率与 Windows DPI 缩放的平台差异，在拓扑画布左下角状态胶囊与设备 `⋯` 菜单提供统一 3 档语义缩放（**较大文字 / 默认 / 更多空间**）并按设备记忆；macOS 预发布 3 档真 2x HiDPI 模式秒切不断流，Windows 通过 Win32 `DisplayConfig` 仅对虚拟屏调节 DPI。
+- **Windows 原生光标缩放与 UsbDk 一键兜底（`apps/windows-host`）**：新增与 DPI 档位联动的原生光标缩放；新增随包分发的 UsbDk 安装器与界面引导，AOA 链路改为 **WinUSB 优先 + 一次性 UsbDk 切换兜底**（跨后端按 VID:PID 匹配）。
+- **Android 端功能与界面全面对齐鸿蒙（`apps/android-client`）**：
+  - **键盘与触控板模式**：新增 `KeyboardLayout` 与 Canvas 渲染的 `KeyboardTrackpadView`（macOS / Windows 双键位布局、掌压抑制、物理左右键），以及 `TouchBarPanelView` / `TouchBarFluidSliderView`（实时歌词、12 频段频谱、快捷宏、`fn` 瞬切 `F1–F12`、粒子流光滑条）。
+  - **工作模式热切换与 Touch Bar 桥接**：native / JNI 侧补齐 `SetWorkMode` 热切换、原始 HID / 触控板透传与 Touch Bar `0x10..0x17` 状态订阅 / 动作桥；新增独立 `AccessoryIo` 异步读线程与 250 ms 键鼠模式保活。
+  - **后台音频保活**：新增 `BackgroundAudioService`，与鸿蒙 `BackgroundAudioKeeper` 行为对齐，仅在开启电脑音频路由期间维持后台播放，空闲 3 秒后自动释放播放器。
+  - **首页 / 设置 / 诊断 / 关于页重构**：统一顶部导航外壳、活跃主机主卡 + 工作模式卡片、最近主机记录、5 分类设置页（带原地弹簧转场）、15 行诊断页与可拖拽贴边的 `DisplayHudController`。
+
+### ⚡ 体验优化与界面重构
+- **macOS 改用标准应用菜单（`apps/macos-host`）**：按 Apple HIG 安装「应用 / 文件 / 编辑 / 显示 / 窗口」标准菜单，退出统一走应用菜单的 `terminate:`（⌘Q），移除菜单栏状态图标，点击 Dock 图标可重新打开主窗口；采集停止改到主 run loop，退出不再卡死。
+- **连接后停留在 Android 首页（`apps/android-client`）**：接入成功后不再自动跳入副屏画面，停留在首页由用户显式选择工作模式。
+- **协议与文档同步（`core/`、`docs/`）**：新增镜像模式、画质 / 码率控制与能力位的线缆契约并补齐单元测试；新增 [docs/pro-display-design.md](./docs/pro-display-design.md)，同步更新 `docs/protocol.md`、`docs/architecture.md`、`docs/touch-bar-design.md`、`docs/ui-design.md` 与 `docs/verification-notes.md`。
+- **Quiet Glyph 图标扩展至 Android（`shared/icons/`、`scripts/generate-android-icons.py`）**：新增 13 个单色描边 drawable（含四向箭头、亮度、截图、播放控制与音量），与鸿蒙 / macOS / Windows 保持同一图标集。
+
+### 🐛 问题修复
+- **修复 macOS 退出时界面卡死的问题（`apps/macos-host`）**：长按 ⌘Q 的自定义快捷键改回系统标准 `terminate:` 菜单项，并在主 run loop 上停止采集，退出路径不再冻结。
+- **修复 Android 会话重置后配件读线程停摆的问题（`apps/android-client`）**：会话重置时重启 `AccessoryIo` 读线程，避免键鼠模式与 Touch Bar 事件不再送达。
+
+安装与驱动说明请见 [README.md](./README.md)。
+
+---
+
 ## [v1.15.0] - 2026-12-05
 
 相对 `v1.14.0` 的主要差异：

@@ -69,7 +69,7 @@ sed 's|<manifest xmlns:android="http://schemas.android.com/apk/res/android">|&|'
   --java "$WORK/gen" \
   --min-sdk-version "$API" \
   --target-sdk-version 35 \
-  --version-code "${VERSION_CODE:-17}" --version-name "${VERSION_NAME:-1.15.0}" \
+  --version-code "${VERSION_CODE:-18}" --version-name "${VERSION_NAME:-1.16.0}" \
   "$WORK/res.zip"
 
 echo "==> javac"
@@ -132,7 +132,7 @@ fi
   --out "$OUT/app-debug.apk" "$WORK/aligned.apk"
 
 DIST_ANDROID="$REPO/dist/android"
-DIST_APK="$DIST_ANDROID/DeskMate-v${VERSION_NAME:-1.15.0}-android-debug.apk"
+DIST_APK="$DIST_ANDROID/DeskMate-v${VERSION_NAME:-1.16.0}-android-debug.apk"
 mkdir -p "$DIST_ANDROID"
 cp -f "$OUT/app-debug.apk" "$DIST_APK"
 
