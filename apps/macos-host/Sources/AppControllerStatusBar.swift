@@ -3,82 +3,30 @@ import Foundation
 import SwiftUI
 
 extension AppController {
-    func installStatusItem() {
-        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        if let button = item.button {
-            button.image = MenuBarIcon.makeImage(connected: false, streaming: false)
-            button.imagePosition = .imageOnly
-            button.title = ""
-            button.toolTip = "桌伴副屏"
-            button.target = self
-            button.action = #selector(togglePopover(_:))
-            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
-        }
-        let popover = NSPopover()
-        popover.behavior = .transient
-        popover.animates = true
-        popover.contentViewController = NSHostingController(rootView: MenuBarPopoverView(
-            model: windowModel,
-            setVideo: { [weak self] enabled in self?.setVideo(enabled) },
-            setInput: { [weak self] enabled in self?.setInput(enabled) },
-            setAudioDeviceEnabled: { [weak self] deviceID, enabled in self?.setAudioDeviceEnabled(deviceID, enabled) },
-            setAudioMuteHost: { [weak self] muted in self?.setAudioMuteHost(muted) },
-            setTouchInputMode: { [weak self] mode in self?.setTouchInputMode(mode) },
-            setPosition: { [weak self] pos in self?.setPosition(pos, for: self?.activeTargetLinkID()) },
-            selectLink: { [weak self] linkID in self?.selectLink(linkID) },
-            disconnectLink: { [weak self] linkID in self?.disconnectLink(linkID) },
-            reconnectDevice: { [weak self] deviceID in self?.reconnectDevice(deviceID) },
-            setServiceRunning: { [weak self] enabled in self?.setServiceRunning(enabled) },
-            openPermission: { [weak self] screen in
-                self?.popover?.performClose(nil)
-                self?.openPermission(screen: screen)
-            },
-            requestAccessibility: { [weak self] resetStale in
-                self?.popover?.performClose(nil)
-                self?.requestAccessibilityPermission(resetStale: resetStale)
-            },
-            showWindow: { [weak self] in
-                self?.popover?.performClose(nil)
-                self?.showWindow()
-            },
-            copyStatus: { [weak self] in
-                self?.copyStatus()
-                self?.popover?.performClose(nil)
-            },
-            quit: { [weak self] in
-                self?.popover?.performClose(nil)
-                self?.quit()
-            }
-        ))
-        self.popover = popover
-        self.statusItem = item
-    }
-
-    @objc func togglePopover(_ sender: AnyObject?) {
-        guard let popover, let button = statusItem?.button else { return }
-        if popover.isShown {
-            popover.performClose(sender)
-        } else {
-            refreshPermissions(force: true)
-            syncWindow()
-            NSApp.activate(ignoringOtherApps: true)
-            popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
-            popover.contentViewController?.view.window?.makeKey()
-        }
-    }
-
     @objc func copyStatus() {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(windowModel.state.diagnostic, forType: .string)
     }
 
-    @objc func quit() {
-        NSApp.terminate(nil)
+    @objc func showWindow() {
+        guard let window else { return }
+        if window.isMiniaturized {
+            window.deminiaturize(nil)
+        }
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
     }
 
-    @objc func showWindow() {
-        window?.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+    @objc func showSettings(_ sender: Any?) {
+        windowModel.rootMode = .settings
+        showWindow()
+    }
+
+    @objc func checkForUpdates(_ sender: Any?) {
+        windowModel.rootMode = .settings
+        windowModel.settingsSection = .updates
+        showWindow()
+        updateManager.checkForUpdates(manual: true)
     }
 
     func installWindow() {
@@ -202,17 +150,5 @@ extension AppController {
         if let bridgeRaw = state.1, let ptr = OpaquePointer(bitPattern: bridgeRaw) {
             dm_bridge_destroy(ptr)
         }
-    }
-
-    func updateStatusIcon() {
-        guard let button = statusItem?.button else { return }
-        let linked = windowModel.state.linked
-        let streaming = allActiveChannelsSorted().contains { $0.capture != nil && $0.captureWanted && videoEnabled }
-        if linked != lastIconLinked || streaming != lastIconStreaming {
-            lastIconLinked = linked
-            lastIconStreaming = streaming
-            button.image = MenuBarIcon.makeImage(connected: linked, streaming: streaming)
-        }
-        button.toolTip = fatalError ?? (windowModel.state.streamSummary.isEmpty ? "桌伴副屏" : "桌伴副屏 · \(windowModel.state.streamSummary)")
     }
 }

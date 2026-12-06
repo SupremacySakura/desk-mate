@@ -219,7 +219,6 @@ extension AppController {
             }
             await self.rearrangeAllVirtualDisplays()
             self.syncWindow()
-            self.updateStatusIcon()
         }
     }
 
@@ -379,7 +378,6 @@ extension AppController {
             syncBlockedDevicesToBridge()
             refreshPairedDevices()
             syncWindow()
-            updateStatusIcon()
         } else {
             guard serviceRunning else { return }
             serviceTransitioning = true
@@ -410,7 +408,6 @@ extension AppController {
             lastRawSnapshot = "{\"activeLinkCount\":0,\"links\":[],\"state\":\"stopped\"}"
             latestSnapshot = nil
             syncWindow()
-            updateStatusIcon()
 
             Task.detached(priority: .userInitiated) { [weak self, bridgeRaw, activeChannels] in
                 for channel in activeChannels {
@@ -435,7 +432,6 @@ extension AppController {
                     guard let self else { return }
                     self.serviceTransitioning = false
                     self.syncWindow()
-                    self.updateStatusIcon()
                 }
             }
         }
