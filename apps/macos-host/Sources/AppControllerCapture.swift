@@ -171,7 +171,6 @@ extension AppController {
             await startCaptureIfNeeded(for: channel)
         }
         syncWindow()
-        updateStatusIcon()
     }
 
     @MainActor
