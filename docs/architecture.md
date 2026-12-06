@@ -58,6 +58,9 @@ macOS Host (apps/macos-host)             HarmonyOS Client (apps/harmonyos-client
 - **多虚拟屏实例**：每台设备连接时根据 `device_id` 生成唯一非零 `serialNum` 与显示名称（`DeskMate · <设备名>`），通过 `DisplayConfigCoordinator` 串行执行 `CGVirtualDisplay` 创建、销毁与全局布局事务。
 - **非重叠拓扑排布**：支持**右侧、左侧、上方、下方**四个方位，并记忆每台已配对设备的默认方位；同侧接入多块副屏时通过单次原子 `CGBeginDisplayConfiguration` 自动向外顺延或并排对齐，确保副屏之间与主屏互不重叠。
 - **低延迟采集与硬编码**：按 `displayID` 隔离 `ScreenCaptureKit` 回调队列，关闭音频捕获，经 Apple `VideoToolbox`（`HEVC` / `H.264`、RealTime、禁止 B 帧、按需强制 IDR 拼装 VPS/SPS/PPS）输出 Annex-B 码流；关键帧请求轮询独立以 30 Hz 运行，避免被 UI 定时器阻塞。
+- **HiDPI 缩放 3 档（`DisplayScalePreset`）**：虚拟屏满足 HiDPI 条件时可在**较大文字 / 默认 / 更多空间**三档之间热切换（逻辑尺寸按 `0.8×` / `1.0×` / `1.2×` 换算后重新 `selectHiDPIMode`），切换后统一重排虚拟屏拓扑；档位按设备持久化并在下次连接恢复。
+- **镜像主屏采集（`WorkMode::MirrorDisplay = 3`）**：切入镜像模式时销毁该设备的虚拟屏，改由 `DisplayInventory.physicalDisplays()` 选定的物理显示器作为采集源（默认跟随主屏，可按设备记忆指定镜像源），并按源屏像素尺寸等比协商输出分辨率后重建采集管线；主机无可用物理显示器时拒绝切换并保持原模式。线缆格式与确认/拒绝标志见 [protocol.md](./protocol.md)。
+- **画质与码率热更新（`ControlOpcode::SetStreamQuality = 0x0D`）**：`CapturePipeline.updateStreamQuality(preset:maxBitrateMbps:)` 在采集队列内重建 `VideoEncoderCore` 并立即请求关键帧，切换**标准 / 文字清晰**档位与最高码率上限（显式上限按 `5–120 Mbps` 钳制，`0` 表示按档位自适应）而不中断 USB 会话；主机在握手阶段回报 `kInputCapStreamQuality` 能力位供客户端判断是否可实时调节。
 
 ### 3.3 四模式反向触控与键鼠引擎（`TouchInputMode.swift`、`InputInjector.swift`、`TrackpadKeyboardInjector.swift`、`DMVirtualHID.m`）
 
@@ -69,6 +72,7 @@ macOS Host (apps/macos-host)             HarmonyOS Client (apps/harmonyos-client
 ### 3.4 桌面工作台界面与生命周期（`HostWindow.swift`、`MainMenu.swift`、`StartupServiceManager.swift`、`PairedDeviceStore.swift`）
 
 - 采用 **Alabaster Studio** 视觉体系（主窗口包含交互式多副屏拓扑布局、在线副屏列表与各自方位/FPS 卡片、已配对设备管理、启动行为/登录项设置与运行诊断日志；应用菜单提供设置、检查更新与 ⌘Q 退出）。
+- 设备更多操作菜单按当前工作模式提供 **扩展 / 镜像 / 键鼠** 三态切换（无物理显示器时隐藏镜像入口）、**副屏方位**、**HiDPI 缩放 3 档**与**镜像源显示器**选择；缩放档位与镜像源分别持久化到 `PairedDeviceStore` 的 `preferredScalePreset` 与 `mirrorSourceDisplayID`，拓扑卡片在推流期间同步展示当前 **画质档位与最高码率** 摘要。
 - 监听系统锁屏/解锁与睡眠/唤醒通知（`NSWorkspace` / `DistributedNotificationCenter`），异常或停止服务时立即停止编码并销毁由 DeskMate 创建的虚拟显示器，防止窗口滞留或残留幽灵副屏。
 
 ### 3.5 Windows Host 键盘与触控板引擎（`apps/windows-host/src/trackpad_engine.cpp`、`input_injector.cpp`）
@@ -98,6 +102,8 @@ macOS Host (apps/macos-host)             HarmonyOS Client (apps/harmonyos-client
 - **原生多点触控采集**：在 C++ 端注册 `XComponent` 回调，直接采集多指触点并打包为协议帧发送，在 `OnSurfaceChanged` 时保留同指针解码器并在每次触摸时动态重读 `XComponent` 尺寸，保证横竖屏切换后归一化坐标依然准确。
 - **全键盘与多点触控板模式（`KeyboardLayout.ets`、`KeyboardTrackpadView.ets`）**：依据 `StreamPrepare` 回报的 `hostOs` 自动适配 macOS（`Cmd / Option`）与 Windows（`Ctrl / Win / Alt`）5 行笔电键盘及顶部快捷功能键；顶栏支持「键鼠 / 键盘 / 触控」三态布局切换与统一「调校」弹出抽屉（键位布局、指针/滚动倍率），键盘与触控板采用独立 `onTouch` 触点流以支持跨区和弦快捷键（如 `Cmd+点击`），修饰键支持长按与双击锁定、键盘击键 75 ms 掌压抑制（滑动 ≥ 8 vp 自动提前解除，且不中断正在拖移的光标）、9 vp 边缘防误触死区与可选柔和线性振动反馈（`ohos.permission.VIBRATE`）；支持与副屏模式的无缝热切换。
 - **统一导航、方案 A 首页、竖屏副屏与减弱动态效果适配（`HomeView.ets`、`DisplayHudOverlay.ets`、`DeviceLayout.ets`、`Motion.ets`）**：首页、设置、诊断与关于页共享统一顶部导航栏，首页采用活跃主机主卡与数据驱动的 `WorkModeItem` 模式卡片架构（平板横屏采用 `1040vp` 居中多列网格，手机竖屏采用可回弹 `Scroll` 单列自适应排布）；全屏 `DisplayHudOverlay` 悬浮按钮支持 1:1 跟手拖拽吸附安全区边缘、3.5 秒无操作自动半隐以及一键横竖屏翻转；`Motion.ets` 与 `EntryAbility` 联动 `@kit.AccessibilityKit` 订阅系统减弱动态效果状态，开启时自动将弹簧与位移动效降级为柔和淡入淡出；手机端接入前锁定**竖屏**，进入「键盘与触控板」保持**横屏自适应（`AUTO_ROTATION_LANDSCAPE`）**，进入「扩展副屏」支持**横屏（默认）/ 竖屏（`AUTO_ROTATION_PORTRAIT`）/ 自动旋转（`AUTO_ROTATION_RESTRICTED`）**三档模式，竖屏时按真实宽高上报并适配上下挖孔与圆角安全区（预设/自定义分辨率自动按方向转置，副屏内翻转自动触发 `PeerReconnect` 同链路软重连，macOS `DisplaySession` 与 Windows `VirtualDisplayManager` 分别提供竖屏 HiDPI 判定与 `DMDO_90` 兜底旋转支持）。
+- **镜像主屏模式（`WorkMode::MirrorDisplay = 3`）**：`WORK_MODE_CATALOG` 除「扩展副屏」「键盘与触控板」外还提供「镜像主屏」卡片，依据 `StreamPrepare` 回报的 `kInputCapMirrorDisplay` 能力位置灰或启用；`handleSelectWorkMode()` 与全屏 HUD 均支持在不断开 USB 链路的前提下热切换 `extend_display` / `mirror_display`，主机未回报镜像能力时点击仅提示升级电脑端而不切换模式。
+- **画质与最高码率设置（`SettingsView.ets`）**：设置页提供「画质模式」（标准 / 文字清晰）与「最高码率」（自动或具体 Mbps 档位），选择后经 `native.setStreamQuality()` 下发 `SetStreamQuality`（`0x0D`）热更新，**实时生效、无需重连**；`normalizeMaxBitrateMbps()` 把取值钳制到 `5–120 Mbps`（`0` 表示自动）。诊断页同步展示**工作模式**、**画质与码率**与**主机能力**（含镜像 / 画质能力位）三行，便于核对当前生效档位与主机支持情况。
 
 ---
 

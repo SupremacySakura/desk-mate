@@ -56,6 +56,10 @@ open ./build/桌伴副屏.app
 
 默认启用自动虚拟扩展屏：`DisplaySession.createMatchingDevice()` 通过 `DMVirtualDisplay.m`（250 PPI + 像素/逻辑双 mode 发布）为每台接入设备创建独立的 `CGVirtualDisplay`（优先 2x HiDPI，若特定系统版本无法发布 2x 则自动降级为 1x）；同时也支持在设置或 CLI（`--display-id N`）中手动附着已有的外部扩展显示器。
 
+**HiDPI 缩放 3 档**：扩展副屏模式下若虚拟屏满足 HiDPI 条件（`isHiDPICapable`），设备更多操作菜单提供 **较大文字（`largerText`）/ 默认（`standard`）/ 更多空间（`moreSpace`）** 三档 `DisplayScalePreset` 选择（短标签「大字 / 默认 / 紧凑」，逻辑尺寸分别按 `0.8×` / `1.0×` / `1.2×` 换算后重新 `selectHiDPIMode` 并重排虚拟屏拓扑），选择结果按设备持久化到 `PairedDeviceStore.preferredScalePreset`，下次连接自动恢复。
+
+**镜像源显示器**：切入镜像主屏（`WorkMode::MirrorDisplay`）后，菜单提供 **镜像源显示器** 选择器，默认「跟随主屏（默认）」，也可指定任意在线物理显示器作为采集源（选择器在物理显示器不少于 2 块时出现），选择结果按设备持久化到 `PairedDeviceStore.mirrorSourceDisplayID`；切换镜像源会销毁该设备的虚拟屏、按源屏像素尺寸等比协商输出分辨率后重建采集。主机没有可用物理显示器时无法切入镜像主屏。
+
 **应用绝不销毁不是自己创建的显示器**：手动附着模式下退出只做在线检查，不销毁外部显示器。
 
 ## 链路
