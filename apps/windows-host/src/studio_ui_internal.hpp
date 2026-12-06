@@ -125,6 +125,9 @@ struct DeviceMenuState {
   deskmate::protocol::WorkMode work_mode{
       deskmate::protocol::WorkMode::ExtendedDisplay};
   DisplayScalePreset scale_preset{DisplayScalePreset::Standard};
+  int scale_percent{0};
+  int current_dpi_scale_percent{100};
+  std::vector<int> available_dpi_scale_percents;
   std::string mirror_source_device_name;
   deskmate::protocol::StreamQualityPreset quality_preset{
       deskmate::protocol::StreamQualityPreset::Standard};

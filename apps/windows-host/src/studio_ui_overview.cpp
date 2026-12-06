@@ -411,7 +411,7 @@ float StudioWindowController::draw_topology_card(const RenderTarget& t, float x,
         sel_session->work_mode ==
             deskmate::protocol::WorkMode::ExtendedDisplay &&
         w >= 460.0F;
-    const float scale_pill_w = show_scale_pill ? 196.0F : 0.0F;
+    const float scale_pill_w = show_scale_pill ? 136.0F : 0.0F;
     const float max_pw = std::max(
         140.0F, w - 28.0F - (show_scale_pill ? (scale_pill_w + 8.0F) : 0.0F));
     const float pill_w = std::min(
@@ -451,29 +451,75 @@ float StudioWindowController::draw_topology_card(const RenderTarget& t, float x,
                    D2D1::ColorF(0.0F, 0.0F, 0.0F, p.dark ? 0.28F : 0.05F));
       t.fill_round(sc_r, pill_h * 0.5F, p.surface);
       t.stroke_round(sc_r, pill_h * 0.5F, p.hairline, 1.0F);
-      const DisplayScalePreset presets[3] = {DisplayScalePreset::LargerText,
-                                             DisplayScalePreset::Standard,
-                                             DisplayScalePreset::MoreSpace};
-      const char* labels[3] = {"较大文字", "默认", "更多空间"};
-      const float inner_w = (scale_pill_w - 8.0F) / 3.0F;
-      for (int i = 0; i < 3; ++i) {
-        const D2D1_RECT_F seg =
-            D2D1::RectF(sc_r.left + 4.0F + inner_w * static_cast<float>(i),
-                        sc_r.top + 3.0F,
-                        sc_r.left + 4.0F + inner_w * static_cast<float>(i + 1),
-                        sc_r.bottom - 3.0F);
-        const bool active = (sel_session->scale_preset == presets[i]);
-        if (active) {
-          t.fill_round(seg, (pill_h - 6.0F) * 0.5F, p.accent_soft);
-        } else if (t.is_hovered(seg)) {
-          t.fill_round(seg, (pill_h - 6.0F) * 0.5F, p.row_hover);
+
+      std::vector<int> avail = sel_session->available_dpi_scale_percents;
+      if (avail.empty()) {
+        avail = {100, 125, 150, 175, 200, 225, 250, 300};
+      }
+      const int cur_pct = sel_session->current_dpi_scale_percent > 0
+                              ? sel_session->current_dpi_scale_percent
+                              : 100;
+      int cur_idx = 0;
+      int best_diff = std::abs(avail[0] - cur_pct);
+      for (int i = 1; i < static_cast<int>(avail.size()); ++i) {
+        const int diff = std::abs(avail[static_cast<std::size_t>(i)] - cur_pct);
+        if (diff < best_diff) {
+          best_diff = diff;
+          cur_idx = i;
         }
-        t.draw_text(labels[i], seg, active ? f_ui_10_b_.Get() : f_ui_10_.Get(),
-                    active ? p.accent : p.ink_secondary,
-                    DWRITE_TEXT_ALIGNMENT_CENTER,
-                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        t.add_hit(seg, [this, lid = sel_session->link_id, pr = presets[i]] {
-          controller_.set_link_scale_preset(lid, pr);
+      }
+      const bool can_dec = (cur_idx > 0);
+      const bool can_inc = (cur_idx + 1 < static_cast<int>(avail.size()));
+      const float btn_w = 28.0F;
+      const D2D1_RECT_F dec_r =
+          D2D1::RectF(sc_r.left + 3.0F, sc_r.top + 3.0F,
+                      sc_r.left + 3.0F + btn_w, sc_r.bottom - 3.0F);
+      const D2D1_RECT_F inc_r =
+          D2D1::RectF(sc_r.right - 3.0F - btn_w, sc_r.top + 3.0F,
+                      sc_r.right - 3.0F, sc_r.bottom - 3.0F);
+      const D2D1_RECT_F mid_r =
+          D2D1::RectF(dec_r.right + 2.0F, sc_r.top + 3.0F,
+                      inc_r.left - 2.0F, sc_r.bottom - 3.0F);
+      const float r_btn = (pill_h - 6.0F) * 0.5F;
+
+      if (can_dec && t.is_hovered(dec_r)) {
+        t.fill_round(dec_r, r_btn, p.row_hover);
+      }
+      t.draw_text("-", dec_r, f_ui_12_b_.Get(),
+                  can_dec ? p.ink : p.hairline,
+                  DWRITE_TEXT_ALIGNMENT_CENTER,
+                  DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+      if (can_dec) {
+        const int prev_pct = avail[static_cast<std::size_t>(cur_idx - 1)];
+        t.add_hit(dec_r, [this, lid = sel_session->link_id, prev_pct] {
+          controller_.set_link_scale_percent(lid, prev_pct);
+          refresh_now();
+        });
+      }
+
+      if (t.is_hovered(mid_r)) {
+        t.fill_round(mid_r, r_btn, p.row_hover);
+      }
+      t.draw_text("缩放 " + std::to_string(cur_pct) + "%", mid_r,
+                  f_mono_10_.Get(), p.accent,
+                  DWRITE_TEXT_ALIGNMENT_CENTER,
+                  DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
+      t.add_hit(mid_r, [this, lid = sel_session->link_id] {
+        controller_.set_link_scale_percent(lid, 0);
+        refresh_now();
+      });
+
+      if (can_inc && t.is_hovered(inc_r)) {
+        t.fill_round(inc_r, r_btn, p.row_hover);
+      }
+      t.draw_text("+", inc_r, f_ui_12_b_.Get(),
+                  can_inc ? p.ink : p.hairline,
+                  DWRITE_TEXT_ALIGNMENT_CENTER,
+                  DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+      if (can_inc) {
+        const int next_pct = avail[static_cast<std::size_t>(cur_idx + 1)];
+        t.add_hit(inc_r, [this, lid = sel_session->link_id, next_pct] {
+          controller_.set_link_scale_percent(lid, next_pct);
           refresh_now();
         });
       }

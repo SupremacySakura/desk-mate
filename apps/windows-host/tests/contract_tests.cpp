@@ -1343,14 +1343,62 @@ void test_pro_display_quality_mirror_and_dpi_scaling() {
   const auto [m2_w, m2_h] = compute_mirror_output_size(1920, 1080, 2800, 1840);
   CHECK(m2_w == 1920 && m2_h == 1080);
 
-  // 4. Relative DPI step calculation clamps safely within driver range.
+  // 4. Relative DPI step and native percentage mapping clamp safely within driver range.
   CHECK(compute_dpi_relative_step(DisplayScalePreset::Standard, -2, 3) == 0);
   CHECK(compute_dpi_relative_step(DisplayScalePreset::LargerText, -2, 3) == 1);
   CHECK(compute_dpi_relative_step(DisplayScalePreset::MoreSpace, -2, 3) == -1);
   CHECK(compute_dpi_relative_step(DisplayScalePreset::MoreSpace, 0, 2) == 0);
   CHECK(compute_dpi_relative_step(DisplayScalePreset::LargerText, -2, 0) == 0);
 
-  // 5. SettingsStore persists scale_preset and mirror_source_device_name.
+  CHECK(normalize_dpi_scale_percent(0) == 0);
+  CHECK(normalize_dpi_scale_percent(148) == 150);
+  CHECK(normalize_dpi_scale_percent(200) == 200);
+  CHECK(normalize_dpi_scale_percent(290) == 300);
+
+  // Typical Parsec VDD virtual monitor: recommended=100% (min_rel=0), max=300% (max_rel=7).
+  const auto vdd_dpi = build_monitor_dpi_scale_info(0, 2, 7);
+  CHECK(vdd_dpi.min_percent == 100);
+  CHECK(vdd_dpi.recommended_percent == 100);
+  CHECK(vdd_dpi.current_percent == 150);
+  CHECK(vdd_dpi.max_percent == 300);
+  CHECK(vdd_dpi.available_percents.size() == 8U);
+  CHECK(compute_dpi_relative_for_percent(0, 0, 7) == 0);
+  CHECK(compute_dpi_relative_for_percent(150, 0, 7) == 2);
+  CHECK(compute_dpi_relative_for_percent(200, 0, 7) == 4);
+  CHECK(compute_dpi_relative_for_percent(300, 0, 7) == 7);
+  CHECK(compute_dpi_relative_for_percent(400, 0, 7) == 7);
+
+  // Monitor with recommended=150% (min_rel=-2, max_rel=3 -> 100%..225%).
+  const auto hidpi_info = build_monitor_dpi_scale_info(-2, 0, 3);
+  CHECK(hidpi_info.recommended_percent == 150);
+  CHECK(hidpi_info.current_percent == 150);
+  CHECK(hidpi_info.min_percent == 100);
+  CHECK(hidpi_info.max_percent == 225);
+  CHECK(compute_dpi_relative_for_percent(100, -2, 3) == -2);
+  CHECK(compute_dpi_relative_for_percent(200, -2, 3) == 2);
+
+  // 5. Cursor DPI scaling metrics (handles primary != virtual DPI without double-scaling).
+  const auto cur_100 = compute_scaled_cursor_metrics(32, 32, 0, 0, 96, 96, 192);
+  CHECK(cur_100.draw_width == 32 && cur_100.draw_height == 32);
+  const auto cur_200 = compute_scaled_cursor_metrics(32, 32, 6, 10, 96, 192, 192);
+  CHECK(cur_200.draw_width == 64 && cur_200.draw_height == 64);
+  CHECK(cur_200.hotspot_x == 12 && cur_200.hotspot_y == 20);
+  // Primary 150% (144) & virtual 150% (144) -> icon already 48px, must NOT double-scale.
+  const auto cur_same_150 = compute_scaled_cursor_metrics(48, 48, 9, 9, 144, 144, 192);
+  CHECK(cur_same_150.draw_width == 48 && cur_same_150.draw_height == 48);
+  // Primary 150% (144) & virtual 200% (192) -> 48 * (192/144) = 64px.
+  const auto cur_150_to_200 = compute_scaled_cursor_metrics(48, 48, 9, 12, 144, 192, 192);
+  CHECK(cur_150_to_200.draw_width == 64 && cur_150_to_200.draw_height == 64);
+  CHECK(cur_150_to_200.hotspot_x == 12 && cur_150_to_200.hotspot_y == 16);
+  // Primary 150% (144) & virtual 100% (96) -> downscale 48 -> 32px.
+  const auto cur_150_to_100 = compute_scaled_cursor_metrics(48, 48, 9, 9, 144, 96, 192);
+  CHECK(cur_150_to_100.draw_width == 32 && cur_150_to_100.draw_height == 32);
+  // Clamping within max_patch_size preserves aspect & hotspot bounds.
+  const auto cur_clamped = compute_scaled_cursor_metrics(64, 64, 32, 32, 96, 384, 192);
+  CHECK(cur_clamped.draw_width == 192 && cur_clamped.draw_height == 192);
+  CHECK(cur_clamped.hotspot_x == 96 && cur_clamped.hotspot_y == 96);
+
+  // 6. SettingsStore persists scale_preset, scale_percent, default_virtual_scale_percent, and mirror_source.
 #ifdef _WIN32
   const std::string tmp =
       (std::filesystem::temp_directory_path() / "deskmate_pro_display.json")
@@ -1362,15 +1410,19 @@ void test_pro_display_quality_mirror_and_dpi_scaling() {
   std::filesystem::remove(tmp, ec);
   {
     SettingsStore store(tmp);
+    store.prefs().default_virtual_scale_percent = 175;
     store.record_seen_device("usb:SN999", "MatePad Pro", "HUAWEI", "SN999");
     store.set_scale_preset("usb:SN999", DisplayScalePreset::LargerText);
+    store.set_scale_percent("usb:SN999", 200);
     store.set_mirror_source("usb:SN999", "\\\\.\\DISPLAY2");
     CHECK(store.save());
   }
   {
     SettingsStore reloaded(tmp);
+    CHECK(reloaded.prefs().default_virtual_scale_percent == 175);
     CHECK(reloaded.scale_preset_for("usb:SN999") ==
           DisplayScalePreset::LargerText);
+    CHECK(reloaded.scale_percent_for("usb:SN999") == 200);
     CHECK(reloaded.mirror_source_for("usb:SN999") == "\\\\.\\DISPLAY2");
   }
   std::filesystem::remove(tmp, ec);

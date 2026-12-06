@@ -255,7 +255,8 @@ bool is_standard_system_cursor(HCURSOR cursor) {
   return false;
 }
 
-void build_fallback_arrow_premul(std::vector<std::uint32_t>& premul, int size) {
+void build_fallback_arrow_premul(std::vector<std::uint32_t>& premul, int size,
+                                 float dpi_scale) {
   premul.assign(static_cast<std::size_t>(size) * size, 0U);
   static constexpr const char* kShape[] = {
       "X...........",
@@ -277,13 +278,25 @@ void build_fallback_arrow_premul(std::vector<std::uint32_t>& premul, int size) {
       "......XX....",
   };
   constexpr int kRows = static_cast<int>(std::size(kShape));
-  for (int y = 0; y < kRows && y < size; ++y) {
-    const char* row = kShape[y];
-    for (int x = 0; row[x] != '\0' && x < size; ++x) {
-      if (row[x] == 'X') {
+  constexpr int kCols = 12;
+  const float scale = std::clamp(dpi_scale, 0.5F, 5.0F);
+  const int out_h =
+      std::min(size, std::max(1, static_cast<int>(std::lround(kRows * scale))));
+  const int out_w =
+      std::min(size, std::max(1, static_cast<int>(std::lround(kCols * scale))));
+  for (int y = 0; y < out_h; ++y) {
+    const int sy = std::clamp(
+        static_cast<int>(std::floor(static_cast<float>(y) / scale)), 0,
+        kRows - 1);
+    const char* row = kShape[sy];
+    for (int x = 0; x < out_w; ++x) {
+      const int sx = std::clamp(
+          static_cast<int>(std::floor(static_cast<float>(x) / scale)), 0,
+          kCols - 1);
+      if (row[sx] == 'X') {
         premul[static_cast<std::size_t>(y) * size + x] =
             (255U << 24U) | (20U << 16U) | (20U << 8U) | 20U;
-      } else if (row[x] == 'W') {
+      } else if (row[sx] == 'W') {
         premul[static_cast<std::size_t>(y) * size + x] =
             (255U << 24U) | (255U << 16U) | (255U << 8U) | 255U;
       }

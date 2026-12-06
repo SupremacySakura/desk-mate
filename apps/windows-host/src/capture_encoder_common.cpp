@@ -121,6 +121,35 @@ std::pair<std::uint16_t, std::uint16_t> compute_mirror_output_size(
           static_cast<std::uint16_t>(out_h)};
 }
 
+ScaledCursorMetrics compute_scaled_cursor_metrics(
+    int icon_width, int icon_height, int hotspot_x, int hotspot_y,
+    int system_dpi, int monitor_dpi, int max_patch_size) noexcept {
+  const int base_w = std::max(1, icon_width);
+  const int base_h = std::max(1, icon_height);
+  const int sys_dpi = std::clamp(system_dpi > 0 ? system_dpi : 96, 48, 576);
+  const int mon_dpi = std::clamp(monitor_dpi > 0 ? monitor_dpi : 96, 48, 576);
+  const int limit = std::max(32, max_patch_size);
+  const double scale =
+      static_cast<double>(mon_dpi) / static_cast<double>(sys_dpi);
+  int dst_w = std::max(1, static_cast<int>(std::lround(base_w * scale)));
+  int dst_h = std::max(1, static_cast<int>(std::lround(base_h * scale)));
+  if (dst_w > limit || dst_h > limit) {
+    const double fit = std::min(static_cast<double>(limit) / dst_w,
+                                static_cast<double>(limit) / dst_h);
+    dst_w = std::max(1, static_cast<int>(std::lround(dst_w * fit)));
+    dst_h = std::max(1, static_cast<int>(std::lround(dst_h * fit)));
+  }
+  const int hs_x = std::clamp(
+      static_cast<int>(
+          std::lround(static_cast<double>(hotspot_x) * dst_w / base_w)),
+      0, dst_w - 1);
+  const int hs_y = std::clamp(
+      static_cast<int>(
+          std::lround(static_cast<double>(hotspot_y) * dst_h / base_h)),
+      0, dst_h - 1);
+  return ScaledCursorMetrics{dst_w, dst_h, hs_x, hs_y};
+}
+
 bool annex_b_has_vcl_nal(std::span<const std::uint8_t> annex_b,
                          bool hevc) noexcept {
   for (const auto& unit : deskmate::platform::split_annex_b(annex_b)) {

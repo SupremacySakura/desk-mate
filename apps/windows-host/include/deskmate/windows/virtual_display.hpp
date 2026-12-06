@@ -41,6 +41,14 @@ enum class DisplayScalePreset {
   MoreSpace = 2,
 };
 
+struct MonitorDpiScaleInfo {
+  int current_percent{100};
+  int recommended_percent{100};
+  int min_percent{100};
+  int max_percent{100};
+  std::vector<int> available_percents;
+};
+
 [[nodiscard]] const char* display_scale_preset_id(
     DisplayScalePreset preset) noexcept;
 [[nodiscard]] std::optional<DisplayScalePreset> display_scale_preset_from_id(
@@ -49,6 +57,12 @@ enum class DisplayScalePreset {
 [[nodiscard]] int compute_dpi_relative_step(DisplayScalePreset preset,
                                             int min_relative,
                                             int max_relative) noexcept;
+[[nodiscard]] int normalize_dpi_scale_percent(int percent) noexcept;
+[[nodiscard]] MonitorDpiScaleInfo build_monitor_dpi_scale_info(
+    int min_relative, int current_relative, int max_relative);
+[[nodiscard]] int compute_dpi_relative_for_percent(int target_percent,
+                                                   int min_relative,
+                                                   int max_relative) noexcept;
 
 // Case-insensitive match for common Windows virtual display adapter/driver names
 // (Parsec VDD, MttVDD / Virtual Display Driver, IddSampleDriver, SudoMaker, etc.).
@@ -121,8 +135,12 @@ class VirtualDisplayManager {
                                               std::string& log_out);
   bool apply_display_mode(std::uintptr_t monitor_handle, int width, int height,
                           int refresh_hz, std::string& log_out);
+  [[nodiscard]] std::optional<MonitorDpiScaleInfo> query_dpi_scale(
+      std::uintptr_t monitor_handle) const;
   bool apply_dpi_scale_preset(std::uintptr_t monitor_handle,
                               DisplayScalePreset preset, std::string& log_out);
+  bool apply_dpi_scale_percent(std::uintptr_t monitor_handle,
+                               int target_percent, std::string& log_out);
 
   void destroy_display(std::uint64_t link_id);
   void destroy_all();

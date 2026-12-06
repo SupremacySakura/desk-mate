@@ -114,7 +114,8 @@ void convert_bgra_to_nv12(const std::uint8_t* src, int src_pitch, int src_w,
                           int src_h, int dst_w, int dst_h,
                           std::vector<std::uint8_t>& dst);
 bool is_standard_system_cursor(HCURSOR cursor);
-void build_fallback_arrow_premul(std::vector<std::uint32_t>& premul, int size);
+void build_fallback_arrow_premul(std::vector<std::uint32_t>& premul, int size,
+                                 float dpi_scale = 1.0F);
 
 }  // namespace deskmate::windows::capture_detail
 #endif  // _WIN32

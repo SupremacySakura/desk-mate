@@ -283,6 +283,9 @@ float StudioWindowController::draw_home_sidebar(const RenderTarget& t, float x,
               : std::optional<DisplayPosition>(s.position);
       mstate.work_mode = s.work_mode;
       mstate.scale_preset = s.scale_preset;
+      mstate.scale_percent = s.scale_percent;
+      mstate.current_dpi_scale_percent = s.current_dpi_scale_percent;
+      mstate.available_dpi_scale_percents = s.available_dpi_scale_percents;
       mstate.mirror_source_device_name = s.mirror_source_device_name;
       mstate.quality_preset = s.quality_preset;
       mstate.max_bitrate_mbps = s.max_bitrate_mbps;
@@ -534,7 +537,7 @@ void StudioWindowController::draw_device_dropdown_overlay(const RenderTarget& t,
       }
     } else {
       est_h += 54.0F + 9.0F;  // pos pills + div
-      est_h += 54.0F + 9.0F;  // HiDPI scale pills + div
+      est_h += 88.0F + 9.0F;  // Native Windows DPI scale grid + div
     }
     est_h += 24.0F + 9.0F;  // read-only quality badge + div
     est_h += 30.0F;         // disconnect
@@ -712,40 +715,62 @@ void StudioWindowController::draw_device_dropdown_overlay(const RenderTarget& t,
                      });
       draw_divider();
 
-      // HiDPI quick scale pills
-      t.draw_text("文字缩放", D2D1::RectF(ix + 6.0F, cy, ix + iw, cy + 16.0F),
+      // Native Windows DPI scale percentage grid (100%..300%)
+      const int cur_pct = m.current_dpi_scale_percent > 0
+                              ? m.current_dpi_scale_percent
+                              : 100;
+      t.draw_text("屏幕缩放", D2D1::RectF(ix + 6.0F, cy, ix + 86.0F, cy + 16.0F),
                   f_ui_10_.Get(), p.ink_muted);
+      t.draw_text(std::to_string(cur_pct) + "%",
+                  D2D1::RectF(ix + 88.0F, cy, ix + iw - 6.0F, cy + 16.0F),
+                  f_mono_10_.Get(), p.accent, DWRITE_TEXT_ALIGNMENT_TRAILING);
       cy += 20.0F;
-      const D2D1_RECT_F sc_track =
-          D2D1::RectF(ix + 4.0F, cy, ix + iw - 4.0F, cy + 30.0F);
-      t.fill_round(sc_track, 8.0F, p.subtle);
-      const float sc_pw = (iw - 8.0F - 10.0F) / 3.0F;
-      const DisplayScalePreset sc_presets[3] = {
-          DisplayScalePreset::LargerText, DisplayScalePreset::Standard,
-          DisplayScalePreset::MoreSpace};
-      const char* sc_labels[3] = {"较大", "默认", "更多"};
-      for (int i = 0; i < 3; ++i) {
-        const float bx = ix + 7.0F + static_cast<float>(i) * (sc_pw + 2.0F);
-        const D2D1_RECT_F pr =
-            D2D1::RectF(bx, cy + 3.0F, bx + sc_pw, cy + 27.0F);
-        const bool active = (m.scale_preset == sc_presets[i]);
-        if (active) {
-          t.fill_round(pr, 6.0F, p.seg_thumb);
-        } else if (t.is_hovered(pr)) {
-          t.fill_round(pr, 6.0F, p.row_hover);
+      static constexpr int kScaleChoices[2][4] = {
+          {100, 125, 150, 175},
+          {200, 225, 250, 300},
+      };
+      auto is_supported_scale = [&](int pct) -> bool {
+        if (m.available_dpi_scale_percents.empty()) {
+          return true;
         }
-        t.draw_text(sc_labels[i], pr,
-                    active ? f_ui_10_b_.Get() : f_ui_10_.Get(),
-                    active ? p.ink : p.ink_secondary,
-                    DWRITE_TEXT_ALIGNMENT_CENTER,
-                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        t.add_hit(pr, [this, lid = m.active_link_id, pr_val = sc_presets[i]] {
-          controller_.set_link_scale_preset(lid, pr_val);
-          close_device_dropdown();
-          refresh_now();
-        });
+        return std::find(m.available_dpi_scale_percents.begin(),
+                         m.available_dpi_scale_percents.end(),
+                         pct) != m.available_dpi_scale_percents.end();
+      };
+      const float sc_pw = (iw - 8.0F - 12.0F) / 4.0F;
+      for (int row = 0; row < 2; ++row) {
+        const D2D1_RECT_F sc_track =
+            D2D1::RectF(ix + 4.0F, cy, ix + iw - 4.0F, cy + 30.0F);
+        t.fill_round(sc_track, 8.0F, p.subtle);
+        for (int col = 0; col < 4; ++col) {
+          const int pct = kScaleChoices[row][col];
+          const bool supported = is_supported_scale(pct);
+          const float bx =
+              ix + 7.0F + static_cast<float>(col) * (sc_pw + 2.0F);
+          const D2D1_RECT_F pr =
+              D2D1::RectF(bx, cy + 3.0F, bx + sc_pw, cy + 27.0F);
+          const bool active = (cur_pct == pct);
+          if (active) {
+            t.fill_round(pr, 6.0F, p.seg_thumb);
+          } else if (supported && t.is_hovered(pr)) {
+            t.fill_round(pr, 6.0F, p.row_hover);
+          }
+          const D2D1_COLOR_F txt_col =
+              active ? p.ink : (supported ? p.ink_secondary : p.hairline);
+          t.draw_text(std::to_string(pct) + "%", pr,
+                      active ? f_ui_10_b_.Get() : f_ui_10_.Get(), txt_col,
+                      DWRITE_TEXT_ALIGNMENT_CENTER,
+                      DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+          if (supported) {
+            t.add_hit(pr, [this, lid = m.active_link_id, pct] {
+              controller_.set_link_scale_percent(lid, pct);
+              close_device_dropdown();
+              refresh_now();
+            });
+          }
+        }
+        cy += 34.0F;
       }
-      cy += 34.0F;
       draw_divider();
     }
 

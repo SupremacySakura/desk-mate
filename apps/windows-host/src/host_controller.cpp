@@ -76,6 +76,7 @@ HostController::HostController(HostOptions options, std::string settings_path)
   auto_virtual_display_ =
       options_.auto_match ? prefs.auto_virtual_display : false;
   default_position_ = prefs.default_position;
+  default_virtual_scale_percent_ = prefs.default_virtual_scale_percent;
   allow_input_ = prefs.allow_input;
   touch_mode_ = prefs.touch_input_mode;
   touch_mode_atomic_.store(touch_mode_, std::memory_order_relaxed);
@@ -448,7 +449,7 @@ HostUiState HostController::snapshot_ui_state() {
   HostUiState view;
   static const std::string kHostName = detect_local_host_name();
   view.host_name = kHostName;
-  std::lock_guard lock(mutex_);
+  std::unique_lock lock(mutex_);
 
   view.vdd_installed = vdd_status.driver_installed;
   view.vdd_backend_name = vdd_status.backend_name;
@@ -497,6 +498,7 @@ HostUiState HostController::snapshot_ui_state() {
   view.touch_capability =
       describe_touch_capability(touch_mode_, native_touch_available_);
   view.auto_virtual_display = auto_virtual_display_;
+  view.default_virtual_scale_percent = default_virtual_scale_percent_;
   view.hevc_available = hevc_available_;
   view.native_touch_available = native_touch_available_;
   view.driver_missing = driver_missing_ && channels_.empty();
@@ -686,6 +688,7 @@ HostUiState HostController::snapshot_ui_state() {
     sv.position = ch->position;
     sv.work_mode = ch->session->work_mode();
     sv.scale_preset = ch->scale_preset;
+    sv.scale_percent = ch->scale_percent;
     sv.mirror_source_device_name = ch->mirror_source_device_name;
     const auto sq = ch->session->stream_quality();
     sv.quality_preset = sq.preset;
@@ -919,11 +922,34 @@ HostUiState HostController::snapshot_ui_state() {
     view.video = "已关闭";
   }
 
+  std::vector<std::pair<std::size_t, std::uintptr_t>> dpi_queries;
+  for (std::size_t i = 0; i < sorted.size(); ++i) {
+    if (sorted[i]->monitor_handle != 0 &&
+        sorted[i]->session->work_mode() ==
+            deskmate::protocol::WorkMode::ExtendedDisplay) {
+      dpi_queries.emplace_back(i, sorted[i]->monitor_handle);
+    }
+  }
+
   view.diagnostic = build_diagnostic_locked();
   view.update = updater_.snapshot();
   {
     std::lock_guard llock(log_mutex_);
     view.recent_logs.assign(logs_.begin(), logs_.end());
+  }
+  lock.unlock();
+  for (const auto& [idx, mon_handle] : dpi_queries) {
+    if (idx < view.active_sessions.size()) {
+      if (const auto info = vdd_.query_dpi_scale(mon_handle);
+          info.has_value()) {
+        view.active_sessions[idx].current_dpi_scale_percent =
+            info->current_percent;
+        view.active_sessions[idx].recommended_dpi_scale_percent =
+            info->recommended_percent;
+        view.active_sessions[idx].available_dpi_scale_percents =
+            info->available_percents;
+      }
+    }
   }
   return view;
 }

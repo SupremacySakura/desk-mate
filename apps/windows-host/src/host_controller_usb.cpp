@@ -300,6 +300,7 @@ void HostController::discovery_loop() {
             ch->position =
                 default_position_for_new_channel_locked(final_dev_id);
             ch->scale_preset = store_.scale_preset_for(final_dev_id);
+            ch->scale_percent = store_.scale_percent_for(final_dev_id);
             ch->mirror_source_device_name =
                 store_.mirror_source_for(final_dev_id);
             ch->last_metric_time = std::chrono::steady_clock::now();

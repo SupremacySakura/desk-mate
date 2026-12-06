@@ -517,7 +517,8 @@ float StudioWindowController::draw_settings_display(const RenderTarget& t,
       (!state_.auto_virtual_display && !state_.choices.empty())
           ? (38.0F + static_cast<float>(state_.choices.size()) * 38.0F)
           : 0.0F;
-  const float card_h = 56.0F + 56.0F + 74.0F + 52.0F + choices_h + 52.0F;
+  const float card_h =
+      56.0F + 56.0F + 74.0F + 74.0F + 52.0F + choices_h + 52.0F;
   t.fill_round(D2D1::RectF(x, top, x + w, top + card_h), 18.0F, p.surface);
 
   y = draw_toggle_row(t, x, y, w, "画面推流",
@@ -549,6 +550,43 @@ float StudioWindowController::draw_settings_display(const RenderTarget& t,
                               controller_.set_default_position(pos);
                               refresh_now();
                             });
+  y += 74.0F;
+  t.line(x, y, x + w, y, p.soft_hairline, 1.0F);
+
+  t.draw_text("虚拟屏默认缩放",
+              D2D1::RectF(x + 16.0F, y + 10.0F, x + 160.0F, y + 28.0F),
+              f_ui_12_b_.Get(), p.ink);
+  t.draw_text("调用 Windows 原生缩放，小屏建议 150%–200%",
+              D2D1::RectF(x + 170.0F, y + 11.0F, x + w - 16.0F, y + 28.0F),
+              f_ui_10_.Get(), p.ink_muted, DWRITE_TEXT_ALIGNMENT_TRAILING);
+  {
+    static constexpr int kDefaultScales[8] = {0,   100, 125, 150,
+                                              175, 200, 250, 300};
+    const float bar_x = x + 16.0F;
+    const float bar_y = y + 34.0F;
+    const float bar_w = w - 32.0F;
+    const float bar_h = 30.0F;
+    t.fill_round(D2D1::RectF(bar_x, bar_y, bar_x + bar_w, bar_y + bar_h),
+                 8.0F, p.subtle);
+    const float inset = 3.0F;
+    const float gap = 2.0F;
+    const float seg_w = (bar_w - inset * 2.0F - gap * 7.0F) / 8.0F;
+    for (int i = 0; i < 8; ++i) {
+      const int pct = kDefaultScales[i];
+      const float sx = bar_x + inset + static_cast<float>(i) * (seg_w + gap);
+      const D2D1_RECT_F sr =
+          D2D1::RectF(sx, bar_y + inset, sx + seg_w, bar_y + bar_h - inset);
+      const bool active = (state_.default_virtual_scale_percent == pct);
+      const std::string lbl =
+          (pct == 0) ? std::string("自动") : (std::to_string(pct) + "%");
+      draw_segment_option(t, sr, lbl, active,
+                          active ? f_ui_10_b_.Get() : f_ui_10_.Get(),
+                          [this, pct] {
+                            controller_.set_default_virtual_scale_percent(pct);
+                            refresh_now();
+                          });
+    }
+  }
   y += 74.0F;
   t.line(x, y, x + w, y, p.soft_hairline, 1.0F);
 

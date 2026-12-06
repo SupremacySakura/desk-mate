@@ -550,6 +550,8 @@ bool SettingsStore::load() {
       pos.has_value()) {
     prefs_.default_position = *pos;
   }
+  prefs_.default_virtual_scale_percent = normalize_dpi_scale_percent(
+      static_cast<int>(root.get_i64("default_virtual_scale_percent", 0)));
   prefs_.allow_input = root.get_bool("allow_input", prefs_.allow_input);
   prefs_.touch_input_mode =
       touch_mode_from_id(root.get_string("touch_input_mode", "compatible_gestures"));
@@ -598,6 +600,8 @@ bool SettingsStore::load() {
           sp.has_value()) {
         dev.scale_preset = *sp;
       }
+      dev.scale_percent = normalize_dpi_scale_percent(
+          static_cast<int>(item.get_i64("scale_percent", 0)));
       dev.mirror_source_device_name =
           item.get_string("mirror_source_device_name");
       prefs_.paired_devices.push_back(std::move(dev));
@@ -619,6 +623,8 @@ bool SettingsStore::save() const {
       << (prefs_.auto_virtual_display ? "true" : "false") << ",\n";
   out << "  \"default_position\": \""
       << display_position_id(prefs_.default_position) << "\",\n";
+  out << "  \"default_virtual_scale_percent\": "
+      << prefs_.default_virtual_scale_percent << ",\n";
   out << "  \"allow_input\": " << (prefs_.allow_input ? "true" : "false")
       << ",\n";
   out << "  \"touch_input_mode\": \""
@@ -669,6 +675,7 @@ bool SettingsStore::save() const {
     }
     out << "      \"scale_preset\": \""
         << display_scale_preset_id(d.scale_preset) << "\",\n";
+    out << "      \"scale_percent\": " << d.scale_percent << ",\n";
     out << "      \"mirror_source_device_name\": \""
         << json_escape(d.mirror_source_device_name) << "\"\n";
     out << "    }" << (i + 1 < prefs_.paired_devices.size() ? "," : "") << "\n";
@@ -979,6 +986,26 @@ void SettingsStore::set_scale_preset(const std::string& id,
   for (auto& d : prefs_.paired_devices) {
     if (d.id == id && d.scale_preset != preset) {
       d.scale_preset = preset;
+      save();
+      return;
+    }
+  }
+}
+
+int SettingsStore::scale_percent_for(const std::string& id) const {
+  for (const auto& d : prefs_.paired_devices) {
+    if (d.id == id) {
+      return d.scale_percent;
+    }
+  }
+  return 0;
+}
+
+void SettingsStore::set_scale_percent(const std::string& id, int percent) {
+  const int norm = normalize_dpi_scale_percent(percent);
+  for (auto& d : prefs_.paired_devices) {
+    if (d.id == id && d.scale_percent != norm) {
+      d.scale_percent = norm;
       save();
       return;
     }

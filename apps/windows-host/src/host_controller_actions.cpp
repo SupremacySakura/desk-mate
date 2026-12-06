@@ -137,6 +137,43 @@ void HostController::set_default_position(DisplayPosition pos) {
   rearrange_monitors();
 }
 
+void HostController::set_default_virtual_scale_percent(int scale_percent) {
+  const int norm = normalize_dpi_scale_percent(scale_percent);
+  std::vector<std::pair<std::uint64_t, std::uintptr_t>> active_targets;
+  {
+    std::lock_guard lock(mutex_);
+    default_virtual_scale_percent_ = norm;
+    store_.prefs().default_virtual_scale_percent = norm;
+    store_.save();
+    for (auto& [id, ch] : channels_) {
+      ch->scale_percent = 0;
+      ch->scale_preset = DisplayScalePreset::Standard;
+      ch->dpi_scale_applied = false;
+      if (!ch->device_id.empty()) {
+        store_.set_scale_percent(ch->device_id, 0);
+        store_.set_scale_preset(ch->device_id, DisplayScalePreset::Standard);
+      }
+      if (ch->monitor_handle != 0 && ch->session != nullptr &&
+          ch->session->work_mode() ==
+              deskmate::protocol::WorkMode::ExtendedDisplay) {
+        active_targets.emplace_back(id, ch->monitor_handle);
+      }
+    }
+  }
+  for (const auto& [lid, handle] : active_targets) {
+    std::string log_out;
+    if (vdd_.apply_dpi_scale_percent(handle, norm, log_out)) {
+      std::lock_guard lock(mutex_);
+      if (auto it = channels_.find(lid); it != channels_.end()) {
+        it->second->dpi_scale_applied = true;
+      }
+    }
+    if (!log_out.empty()) {
+      append_log("[link " + std::to_string(lid) + "] 屏幕缩放: " + log_out);
+    }
+  }
+}
+
 void HostController::select_link(std::uint64_t link_id) {
   std::lock_guard lock(mutex_);
   if (channels_.count(link_id) != 0) {
@@ -210,9 +247,11 @@ void HostController::set_link_scale_preset(std::uint64_t link_id,
     }
     auto& ch = it->second;
     ch->scale_preset = preset;
+    ch->scale_percent = 0;
     ch->dpi_scale_applied = false;
     if (!ch->device_id.empty()) {
       store_.set_scale_preset(ch->device_id, preset);
+      store_.set_scale_percent(ch->device_id, 0);
     }
     handle = ch->monitor_handle;
     is_extended = ch->session != nullptr &&
@@ -229,6 +268,44 @@ void HostController::set_link_scale_preset(std::uint64_t link_id,
     }
     if (!log_out.empty()) {
       append_log("[link " + std::to_string(link_id) + "] 快捷缩放: " + log_out);
+    }
+  }
+}
+
+void HostController::set_link_scale_percent(std::uint64_t link_id,
+                                            int scale_percent) {
+  const int norm = normalize_dpi_scale_percent(scale_percent);
+  std::uintptr_t handle = 0;
+  bool is_extended = false;
+  {
+    std::lock_guard lock(mutex_);
+    auto it = channels_.find(link_id);
+    if (it == channels_.end()) {
+      return;
+    }
+    auto& ch = it->second;
+    ch->scale_percent = norm;
+    ch->scale_preset = DisplayScalePreset::Standard;
+    ch->dpi_scale_applied = false;
+    if (!ch->device_id.empty()) {
+      store_.set_scale_percent(ch->device_id, norm);
+      store_.set_scale_preset(ch->device_id, DisplayScalePreset::Standard);
+    }
+    handle = ch->monitor_handle;
+    is_extended = ch->session != nullptr &&
+                  ch->session->work_mode() ==
+                      deskmate::protocol::WorkMode::ExtendedDisplay;
+  }
+  if (is_extended && handle != 0) {
+    std::string log_out;
+    if (vdd_.apply_dpi_scale_percent(handle, norm, log_out)) {
+      std::lock_guard lock(mutex_);
+      if (auto it = channels_.find(link_id); it != channels_.end()) {
+        it->second->dpi_scale_applied = true;
+      }
+    }
+    if (!log_out.empty()) {
+      append_log("[link " + std::to_string(link_id) + "] 屏幕缩放: " + log_out);
     }
   }
 }

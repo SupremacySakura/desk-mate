@@ -47,6 +47,8 @@ struct PairedDevice {
   std::string last_resolution;
   std::optional<DisplayPosition> preferred_position;
   DisplayScalePreset scale_preset{DisplayScalePreset::Standard};
+  // 0 = Auto (Windows recommended scale); otherwise native % (100..500).
+  int scale_percent{0};
   std::string mirror_source_device_name;
 
   [[nodiscard]] std::string display_name() const;
@@ -57,6 +59,8 @@ struct PairedDevice {
 struct HostPreferences {
   bool auto_virtual_display{true};
   DisplayPosition default_position{DisplayPosition::Right};
+  // 0 = Auto (Windows recommended scale); otherwise native % (100..500).
+  int default_virtual_scale_percent{0};
   bool allow_input{true};
   TouchInputMode touch_input_mode{TouchInputMode::CompatibleGestures};
   bool auto_start_service{true};
@@ -98,6 +102,8 @@ class SettingsStore {
   [[nodiscard]] DisplayScalePreset scale_preset_for(
       const std::string& id) const;
   void set_scale_preset(const std::string& id, DisplayScalePreset preset);
+  [[nodiscard]] int scale_percent_for(const std::string& id) const;
+  void set_scale_percent(const std::string& id, int percent);
   [[nodiscard]] std::string mirror_source_for(const std::string& id) const;
   void set_mirror_source(const std::string& id,
                          const std::string& device_name);
@@ -156,6 +162,10 @@ struct ActiveSessionView {
   deskmate::protocol::WorkMode work_mode{
       deskmate::protocol::WorkMode::ExtendedDisplay};
   DisplayScalePreset scale_preset{DisplayScalePreset::Standard};
+  int scale_percent{0};
+  int current_dpi_scale_percent{100};
+  int recommended_dpi_scale_percent{100};
+  std::vector<int> available_dpi_scale_percents;
   std::string mirror_source_device_name;
   deskmate::protocol::StreamQualityPreset quality_preset{
       deskmate::protocol::StreamQualityPreset::Standard};
@@ -211,6 +221,7 @@ struct HostUiState {
 
   bool auto_virtual_display{true};
   DisplayPosition position{DisplayPosition::Right};
+  int default_virtual_scale_percent{0};
   int negotiated_refresh_hz{0};
   std::string negotiated_refresh_label;
   int live_fps{0};

@@ -60,11 +60,13 @@ class HostController {
   void set_auto_virtual_display(bool enabled);
   void choose_monitor(std::uintptr_t handle);
   void set_default_position(DisplayPosition pos);
+  void set_default_virtual_scale_percent(int scale_percent);
   void select_link(std::uint64_t link_id);
   void set_link_position(std::uint64_t link_id, DisplayPosition pos);
   void set_link_work_mode(std::uint64_t link_id,
                           deskmate::protocol::WorkMode mode);
   void set_link_scale_preset(std::uint64_t link_id, DisplayScalePreset preset);
+  void set_link_scale_percent(std::uint64_t link_id, int scale_percent);
   void set_link_mirror_source(std::uint64_t link_id,
                               const std::string& monitor_device_name);
   void apply_display_layout(const std::vector<MonitorPlacement>& placements);
@@ -110,6 +112,7 @@ class HostController {
     std::string device_name;
     DisplayPosition position{DisplayPosition::Right};
     DisplayScalePreset scale_preset{DisplayScalePreset::Standard};
+    int scale_percent{0};
     std::string mirror_source_device_name;
 
     std::shared_ptr<LinkSession> session;
@@ -225,6 +228,7 @@ class HostController {
       TouchInputMode::CompatibleGestures};
   bool auto_virtual_display_{true};
   DisplayPosition default_position_{DisplayPosition::Right};
+  int default_virtual_scale_percent_{0};
   bool auto_start_service_{true};
   std::uintptr_t selected_monitor_{0};
   std::uint64_t selected_link_id_{0};

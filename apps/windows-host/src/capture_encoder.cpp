@@ -33,6 +33,44 @@ namespace {
 using Microsoft::WRL::ComPtr;
 using namespace capture_detail;
 
+UINT query_system_dpi() {
+  using GetDpiForSystemFn = UINT(WINAPI*)();
+  static const auto fn = reinterpret_cast<GetDpiForSystemFn>(
+      GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetDpiForSystem"));
+  if (fn != nullptr) {
+    const UINT dpi = fn();
+    if (dpi >= 48U && dpi <= 576U) {
+      return dpi;
+    }
+  }
+  return 96U;
+}
+
+UINT query_monitor_effective_dpi(HMONITOR monitor) {
+  if (monitor == nullptr) {
+    return 96U;
+  }
+  using GetDpiForMonitorFn = HRESULT(WINAPI*)(HMONITOR, int, UINT*, UINT*);
+  static const auto fn = []() -> GetDpiForMonitorFn {
+    HMODULE mod = LoadLibraryW(L"Shcore.dll");
+    if (mod == nullptr) {
+      return nullptr;
+    }
+    return reinterpret_cast<GetDpiForMonitorFn>(
+        GetProcAddress(mod, "GetDpiForMonitor"));
+  }();
+  if (fn != nullptr) {
+    UINT dpi_x = 96U;
+    UINT dpi_y = 96U;
+    // MDT_EFFECTIVE_DPI == 0
+    if (SUCCEEDED(fn(monitor, 0, &dpi_x, &dpi_y)) && dpi_x >= 48U &&
+        dpi_x <= 576U) {
+      return dpi_x;
+    }
+  }
+  return 96U;
+}
+
 class DxgiCaptureEncoder final : public CaptureEncoder {
   struct PendingFrame {
     Microsoft::WRL::ComPtr<IMFSample> sample;
@@ -183,9 +221,11 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     last_polled_cursor_handle_ = nullptr;
     last_monitor_rect_check_ = {};
     cached_cursor_handle_ = nullptr;
+    cached_cursor_dpi_ = 0U;
     cached_cursor_hotspot_ = {};
     cached_cursor_valid_ = false;
     fallback_cursor_uploaded_ = false;
+    monitor_dpi_ = 96U;
     last_cursor_retry_ = {};
     has_valid_vp_input_ = false;
     vp_frame_unencoded_ = false;
@@ -381,9 +421,11 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     rot_shader_failed_ = false;
     output_rotation_ = DXGI_MODE_ROTATION_IDENTITY;
     cached_cursor_handle_ = nullptr;
+    cached_cursor_dpi_ = 0U;
     cached_cursor_hotspot_ = {};
     cached_cursor_valid_ = false;
     fallback_cursor_uploaded_ = false;
+    monitor_dpi_ = 96U;
     last_cursor_retry_ = {};
     prev_cursor_patch_rect_ = {};
     has_prev_cursor_patch_ = false;
@@ -561,6 +603,7 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     output_ = matched_output;
     target_monitor_ =
         matched_desc.Monitor != nullptr ? matched_desc.Monitor : target;
+    monitor_dpi_ = query_monitor_effective_dpi(target_monitor_);
     return true;
   }
 
@@ -1437,14 +1480,34 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
         if (query_effective_cursor(cur_pos, cur_handle)) {
           ICONINFO ii{};
           if (GetIconInfo(cur_handle, &ii)) {
-            const int cx =
-                cur_pos.x - monitor_rect_.left - static_cast<int>(ii.xHotspot);
-            const int cy =
-                cur_pos.y - monitor_rect_.top - static_cast<int>(ii.yHotspot);
-            (void)DrawIconEx(mem_dc, cx, cy, cur_handle, 0, 0, 0, nullptr,
-                             DI_NORMAL);
+            int icon_w = GetSystemMetrics(SM_CXCURSOR);
+            int icon_h = GetSystemMetrics(SM_CYCURSOR);
+            BITMAP bm{};
+            if (ii.hbmColor != nullptr &&
+                GetObjectW(ii.hbmColor, sizeof(bm), &bm) > 0 && bm.bmWidth > 0 &&
+                bm.bmHeight != 0) {
+              icon_w = bm.bmWidth;
+              icon_h = std::abs(bm.bmHeight);
+            } else if (ii.hbmMask != nullptr &&
+                       GetObjectW(ii.hbmMask, sizeof(bm), &bm) > 0 &&
+                       bm.bmWidth > 0 && bm.bmHeight != 0) {
+              icon_w = bm.bmWidth;
+              icon_h =
+                  std::max(1, static_cast<int>(std::abs(bm.bmHeight)) / 2);
+            }
             if (ii.hbmMask != nullptr) DeleteObject(ii.hbmMask);
             if (ii.hbmColor != nullptr) DeleteObject(ii.hbmColor);
+            monitor_dpi_ = query_monitor_effective_dpi(target_monitor_);
+            const auto metrics = compute_scaled_cursor_metrics(
+                icon_w, icon_h, static_cast<int>(ii.xHotspot),
+                static_cast<int>(ii.yHotspot),
+                static_cast<int>(query_system_dpi()),
+                static_cast<int>(monitor_dpi_),
+                static_cast<int>(kCursorPatchSize));
+            const int cx = cur_pos.x - monitor_rect_.left - metrics.hotspot_x;
+            const int cy = cur_pos.y - monitor_rect_.top - metrics.hotspot_y;
+            (void)DrawIconEx(mem_dc, cx, cy, cur_handle, metrics.draw_width,
+                             metrics.draw_height, 0, nullptr, DI_NORMAL);
           }
         }
         convert_bgra_to_nv12(static_cast<const std::uint8_t*>(bits), src_w * 4,
@@ -1484,6 +1547,7 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     cursor_cb_.Reset();
     cursor_shader_failed_ = false;
     cached_cursor_handle_ = nullptr;
+    cached_cursor_dpi_ = 0U;
     cached_cursor_hotspot_ = {};
     cached_cursor_valid_ = false;
     fallback_cursor_uploaded_ = false;
@@ -1945,6 +2009,7 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
 
   bool poll_cursor_changed() {
     const auto now = std::chrono::steady_clock::now();
+    bool dpi_changed = false;
     if (last_monitor_rect_check_.time_since_epoch().count() == 0 ||
         (now - last_monitor_rect_check_) >= std::chrono::milliseconds(250)) {
       last_monitor_rect_check_ = now;
@@ -1987,6 +2052,13 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
           monitor_rect_ = ctx.rect;
         }
       }
+      const UINT next_dpi = query_monitor_effective_dpi(target_monitor_);
+      if (next_dpi != monitor_dpi_) {
+        monitor_dpi_ = next_dpi;
+        cached_cursor_valid_ = false;
+        fallback_cursor_uploaded_ = false;
+        dpi_changed = true;
+      }
     }
 
     POINT pos{};
@@ -1995,7 +2067,8 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     const bool changed =
         (on_monitor != last_cursor_on_monitor_) ||
         (on_monitor &&
-         (pos.x != last_cursor_pos_.x || pos.y != last_cursor_pos_.y ||
+         (dpi_changed || pos.x != last_cursor_pos_.x ||
+          pos.y != last_cursor_pos_.y ||
           cur != last_polled_cursor_handle_));
     last_cursor_on_monitor_ = on_monitor;
     last_polled_cursor_handle_ = on_monitor ? cur : nullptr;
@@ -2125,27 +2198,44 @@ float4 main_ps(VSOut i) : SV_Target {
     if (cursor == nullptr || cursor_sprite_ == nullptr) {
       return false;
     }
-    if (cursor == cached_cursor_handle_ && cached_cursor_valid_) {
+    if (cursor == cached_cursor_handle_ && cached_cursor_dpi_ == monitor_dpi_ &&
+        cached_cursor_valid_) {
       return true;
     }
     const auto now = std::chrono::steady_clock::now();
     if (!cached_cursor_valid_ && fallback_cursor_uploaded_ &&
+        cached_cursor_dpi_ == monitor_dpi_ &&
         (now - last_cursor_retry_) < std::chrono::milliseconds(250)) {
       return true;
     }
 
     constexpr int kSize = static_cast<int>(kCursorPatchSize);
     cursor_premul_buf_.assign(static_cast<std::size_t>(kSize) * kSize, 0U);
-    LONG hotspot_x = 0;
-    LONG hotspot_y = 0;
+    ScaledCursorMetrics scaled_metrics{};
 
     ICONINFO ii{};
     const bool ii_ok = (GetIconInfo(cursor, &ii) != FALSE);
     if (ii_ok) {
-      hotspot_x = static_cast<LONG>(ii.xHotspot);
-      hotspot_y = static_cast<LONG>(ii.yHotspot);
+      int icon_w = GetSystemMetrics(SM_CXCURSOR);
+      int icon_h = GetSystemMetrics(SM_CYCURSOR);
+      BITMAP bm{};
+      if (ii.hbmColor != nullptr &&
+          GetObjectW(ii.hbmColor, sizeof(bm), &bm) > 0 && bm.bmWidth > 0 &&
+          bm.bmHeight != 0) {
+        icon_w = bm.bmWidth;
+        icon_h = std::abs(bm.bmHeight);
+      } else if (ii.hbmMask != nullptr &&
+                 GetObjectW(ii.hbmMask, sizeof(bm), &bm) > 0 &&
+                 bm.bmWidth > 0 && bm.bmHeight != 0) {
+        icon_w = bm.bmWidth;
+        icon_h = std::max(1, static_cast<int>(std::abs(bm.bmHeight)) / 2);
+      }
       if (ii.hbmMask != nullptr) DeleteObject(ii.hbmMask);
       if (ii.hbmColor != nullptr) DeleteObject(ii.hbmColor);
+      scaled_metrics = compute_scaled_cursor_metrics(
+          icon_w, icon_h, static_cast<int>(ii.xHotspot),
+          static_cast<int>(ii.yHotspot), static_cast<int>(query_system_dpi()),
+          static_cast<int>(monitor_dpi_), kSize);
     }
 
     bool draw_ok = false;
@@ -2185,10 +2275,15 @@ float4 main_ps(VSOut i) : SV_Target {
               static_cast<std::size_t>(kSize) * kSize;
           std::memset(black_bits, 0x00, pixel_count * 4U);
           std::memset(white_bits, 0xFF, pixel_count * 4U);
-          const BOOL d_black = DrawIconEx(black_dc, 0, 0, cursor, 0, 0, 0,
-                                          nullptr, DI_NORMAL);
-          const BOOL d_white = DrawIconEx(white_dc, 0, 0, cursor, 0, 0, 0,
-                                          nullptr, DI_NORMAL);
+          // Pass explicit target dimensions scaled to target_monitor_'s DPI so
+          // Windows selects the matching multi-resolution cursor frame instead
+          // of drawing at the primary monitor's system DPI.
+          const BOOL d_black = DrawIconEx(
+              black_dc, 0, 0, cursor, scaled_metrics.draw_width,
+              scaled_metrics.draw_height, 0, nullptr, DI_NORMAL);
+          const BOOL d_white = DrawIconEx(
+              white_dc, 0, 0, cursor, scaled_metrics.draw_width,
+              scaled_metrics.draw_height, 0, nullptr, DI_NORMAL);
           GdiFlush();
 
           if (d_black != FALSE && d_white != FALSE) {
@@ -2249,12 +2344,15 @@ float4 main_ps(VSOut i) : SV_Target {
 
     if (!draw_ok || (!any_visible && is_standard_system_cursor(cursor))) {
       last_cursor_retry_ = now;
-      if (!fallback_cursor_uploaded_) {
-        build_fallback_arrow_premul(cursor_premul_buf_, kSize);
+      if (!fallback_cursor_uploaded_ || cached_cursor_dpi_ != monitor_dpi_) {
+        build_fallback_arrow_premul(
+            cursor_premul_buf_, kSize,
+            static_cast<float>(monitor_dpi_) / 96.0F);
         device_context_->UpdateSubresource(cursor_sprite_.Get(), 0, nullptr,
                                            cursor_premul_buf_.data(),
                                            kSize * 4U, 0);
         fallback_cursor_uploaded_ = true;
+        cached_cursor_dpi_ = monitor_dpi_;
       }
       cached_cursor_hotspot_ = {0, 0};
       cached_cursor_handle_ = nullptr;
@@ -2266,7 +2364,10 @@ float4 main_ps(VSOut i) : SV_Target {
                                        cursor_premul_buf_.data(), kSize * 4U,
                                        0);
     cached_cursor_handle_ = cursor;
-    cached_cursor_hotspot_ = {hotspot_x, hotspot_y};
+    cached_cursor_dpi_ = monitor_dpi_;
+    cached_cursor_hotspot_ =
+        POINT{static_cast<LONG>(scaled_metrics.hotspot_x),
+              static_cast<LONG>(scaled_metrics.hotspot_y)};
     cached_cursor_valid_ = true;
     fallback_cursor_uploaded_ = false;
     return true;
@@ -3499,7 +3600,7 @@ float4 main_ps(VSOut i) : SV_Target {
   D3D11_TEXTURE2D_DESC last_vp_src_desc_{};
   bool has_valid_vp_input_{false};
   bool vp_frame_unencoded_{false};
-  static constexpr UINT kCursorPatchSize = 128;
+  static constexpr UINT kCursorPatchSize = 192;
   ComPtr<ID3D11Texture2D> cursor_backup_;
   ComPtr<ID3D11Texture2D> cursor_sprite_;
   ComPtr<ID3D11ShaderResourceView> cursor_sprite_srv_;
@@ -3519,6 +3620,8 @@ float4 main_ps(VSOut i) : SV_Target {
   ComPtr<ID3D11Texture2D> rot_src_tex_;
   ComPtr<ID3D11ShaderResourceView> rot_src_srv_;
   bool rot_shader_failed_{false};
+  UINT monitor_dpi_{96U};
+  UINT cached_cursor_dpi_{0U};
   HCURSOR cached_cursor_handle_{nullptr};
   POINT cached_cursor_hotspot_{};
   bool cached_cursor_valid_{false};

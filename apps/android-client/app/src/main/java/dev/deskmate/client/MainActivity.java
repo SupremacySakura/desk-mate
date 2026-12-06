@@ -142,7 +142,6 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private String rawEngineJson = "{}";
 
     private boolean frameReady;
-    private boolean enteredThisLink;
     private boolean controlsExpanded;
     private boolean showFps;
     private String preferredCodec = "auto";
@@ -748,7 +747,6 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private void completeKeyboardReconnectRecovery() {
         final boolean wasReconnecting = !"connected".equals(keyboardReconnectState);
         clearKeyboardReconnectState();
-        enteredThisLink = true;
         if (nativeHandle != 0L) {
             NativeBridge.setWorkMode(nativeHandle, 2);
             keyboardWorkModeLastSentAt = System.currentTimeMillis();
@@ -762,7 +760,6 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
 
     private void enterKeyboardTrackpadMode() {
         clearKeyboardReconnectState();
-        enteredThisLink = true;
         if (nativeHandle != 0L) {
             NativeBridge.setWorkMode(nativeHandle, 2);
             keyboardWorkModeLastSentAt = System.currentTimeMillis();
@@ -905,7 +902,6 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     }
 
     private void resetSessionUiState() {
-        enteredThisLink = false;
         codecChangedWhileConnected = false;
         refreshChangedWhileConnected = false;
         resolutionChangedWhileConnected = false;
@@ -944,7 +940,6 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                     if ("peer_disconnected".equals(engine.failure)) {
                         clearKeyboardReconnectState();
                         sendReleaseAllAndCancel();
-                        enteredThisLink = false;
                         navigate(UiModels.Page.HOME);
                         showToast("电脑端已主动断开连接");
                         return;
@@ -986,7 +981,6 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 linkRttMs = -1.0;
                 applyWindowPreferredRefreshRate(0.0f);
                 if (page == UiModels.Page.DISPLAY) {
-                    enteredThisLink = false;
                     resetDisplayStallWatchdog();
                     syncTouchCapture();
                     navigate(UiModels.Page.HOME);
@@ -1002,11 +996,6 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 frameReady = true;
                 recordRecentUsbHost();
                 applyWindowPreferredRefreshRate(UiModels.parseNegotiatedRefreshHz(activeResolution));
-                if (!enteredThisLink) {
-                    enteredThisLink = true;
-                    navigate(UiModels.Page.DISPLAY);
-                    return;
-                }
             } else if (!"streaming".equals(engine.session)
                     && !"paused".equals(engine.session)
                     && !"reconfiguring".equals(engine.session)
@@ -1067,7 +1056,6 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                         if (!sessionStreaming) {
                             resetDisplayStallWatchdog();
                             frameReady = false;
-                            enteredThisLink = false;
                             applyWindowPreferredRefreshRate(0.0f);
                             syncTouchCapture();
                             navigate(UiModels.Page.HOME);

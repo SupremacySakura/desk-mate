@@ -204,6 +204,7 @@ void HostController::ensure_capture_for_channel(
     }
 
     DisplayScalePreset desired_scale = DisplayScalePreset::Standard;
+    int desired_scale_percent = 0;
     bool need_dpi_scale = false;
     {
       std::lock_guard lock(mutex_);
@@ -221,6 +222,9 @@ void HostController::ensure_capture_for_channel(
         active_monitor_h = monitor->height;
         active_monitor_hz = monitor->refresh_hz;
         desired_scale = ch->scale_preset;
+        desired_scale_percent = ch->scale_percent > 0
+                                    ? ch->scale_percent
+                                    : default_virtual_scale_percent_;
         need_dpi_scale =
             monitor->is_virtual &&
             (!ch->dpi_scale_applied || need_virtual_display);
@@ -293,13 +297,22 @@ void HostController::ensure_capture_for_channel(
 
     if (need_dpi_scale && active_monitor_handle != 0) {
       std::string scale_log;
-      if (vdd_.apply_dpi_scale_preset(active_monitor_handle, desired_scale,
-                                      scale_log)) {
+      bool applied = false;
+      if (desired_scale_percent > 0) {
+        applied = vdd_.apply_dpi_scale_percent(active_monitor_handle,
+                                               desired_scale_percent, scale_log);
+      } else if (desired_scale != DisplayScalePreset::Standard) {
+        applied = vdd_.apply_dpi_scale_preset(active_monitor_handle,
+                                              desired_scale, scale_log);
+      } else {
+        applied = true;
+      }
+      if (applied) {
         std::lock_guard lock(mutex_);
         ch->dpi_scale_applied = true;
       }
       if (!scale_log.empty()) {
-        append_log("[link " + std::to_string(ch->link_id) + "] 快捷缩放: " +
+        append_log("[link " + std::to_string(ch->link_id) + "] 屏幕缩放: " +
                    scale_log);
       }
     }

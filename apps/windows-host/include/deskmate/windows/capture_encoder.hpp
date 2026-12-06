@@ -251,6 +251,19 @@ class LatestFrameQueue {
 compute_mirror_output_size(int source_w, int source_h, int max_w,
                            int max_h) noexcept;
 
+// Computes cursor draw dimensions and hotspot scaled from the process's system
+// DPI to the target monitor's effective DPI, clamped within `max_patch_size`.
+struct ScaledCursorMetrics {
+  int draw_width{32};
+  int draw_height{32};
+  int hotspot_x{0};
+  int hotspot_y{0};
+};
+
+[[nodiscard]] ScaledCursorMetrics compute_scaled_cursor_metrics(
+    int icon_width, int icon_height, int hotspot_x, int hotspot_y,
+    int system_dpi, int monitor_dpi, int max_patch_size) noexcept;
+
 // Returns true when an Annex-B access unit contains at least one coded slice
 // (VCL NAL unit), distinguishing real frames from parameter-set-only packets.
 [[nodiscard]] bool annex_b_has_vcl_nal(std::span<const std::uint8_t> annex_b,
