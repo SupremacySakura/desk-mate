@@ -39,6 +39,8 @@ Gate 4A 依据 [ADR 0006](../../docs/adr/0006-handshake-security-host-lifecycle-
   `HostSendScheduler`、`ClockSyncEstimator`、`protocol`、`message_stream`）的
   C++20 微基准。60 / 90 / 120 Hz 三个 profile × {40 KiB P 帧，600 KiB VBV 封顶 IDR}，
   固定 **12 KiB 视频分片载荷**（32 B 头 + 12 KiB < HarmonyOS 配件 16 KiB 读缓冲）。
+  `kVbvCapBytes = 600000` 是**标称 ~600 KiB 的单帧码控预算上限**（600 000 B / 12 288 B
+  = 48.8 → 49 分片，仍在 64 分片线上预算内），不是精确的 600 KiB（614 400 B）。
 - `bench/bench_common.hpp`：确定性 `SplitMix64`、nearest-rank 分位数、JSON 转义。
 - `target/optical-target.html`：零依赖 Canvas 伪随机非同步跳变靶（默认 120 次跳变，
   可配置 ≥100），拒绝 60/120/240 Hz 谐波间隔，导出 JSON 调度表供分析器交叉校验。
@@ -56,7 +58,7 @@ Gate 4A 依据 [ADR 0006](../../docs/adr/0006-handshake-security-host-lifecycle-
 ## 本机命令
 
 ```sh
-make -C probes/gate4a test     # C++ 自检 + 80 项 Python 单测 + 记录校验
+make -C probes/gate4a test     # C++ 自检 + 全部 Python 单测 + 记录校验
 make -C probes/gate4a bench    # 真实执行软件基线并重写 records/local-software-baseline.json
 python3 probes/gate4a/scripts/validate_records.py probes/gate4a/records/local-software-baseline.json
 ```
@@ -76,6 +78,7 @@ python3 probes/gate4a/scripts/analyze_optical.py \
   --host-roi 120,180,260,260 --device-roi 1400,200,260,260 \
   --camera-fps 240 --exposure-ms 2.0 \
   --host-refresh-hz 60 --device-refresh-hz 120 \
+  --schedule-json evidence/<run>/gate4a-optical-schedule-seed20261130.json \
   --json-out evidence/<run>/optical.json \
   --markdown-out evidence/<run>/optical.md
 
@@ -86,6 +89,37 @@ python3 probes/gate4a/scripts/analyze_optical.py \
 # 3) 同上，JSON 形式（可带 camera_fps）
 python3 probes/gate4a/scripts/analyze_optical.py --luminance-json evidence/<run>/luma.json
 ```
+
+### 输入来源与证据等级（`source_kind` / `evidence_class`）
+
+**只有真实相机录像才能作为 Gate 4A 的光学证据。** 分析器按输入路径强制区分：
+
+| 输入 | `source_kind` | `evidence_class` | `gate_4a_qualifies` | 可否产出权威 `PASS` |
+| --- | --- | --- | --- | --- |
+| `--video` | `video` | `real-optical-capture` | `true` | **是** |
+| `--luminance-csv` | `luminance-csv` | `synthetic-luminance-series` | `false` | **否** |
+| `--luminance-json` | `luminance-json` | `synthetic-luminance-series` | `false` | **否** |
+
+`--video` 路径还会把真实录像来源写进 `video` 字段：文件路径、`sha256`、探测到的
+`width` / `height`、`probed_camera_fps`（必须 ≥ 240）、`frame_count` 以及
+`host_roi` / `device_roi`（必须落在画面内）。
+
+CSV / JSON 亮度序列没有相机来源、没有画面几何、没有校验和，因此即使数值落在通过区间，
+`verdict` 也会被降级为 **`NON_AUTHORITATIVE_SYNTHETIC`**，永远不会输出 `PASS`。
+校验器 `scripts/validate_records.py` 会对任何声称
+`evidence_class == "real-optical-capture"` 的记录强制要求 `source_kind == "video"`
+与完整 `video` 来源字段，并对 `synthetic-luminance-series` 一律拒绝官方 `PASS`。
+
+### 物理参数护栏（防止压低 `epsilon` 凑出 `PASS`）
+
+分析器与校验器**两端**都拒绝物理上不可能的参数：
+
+- `--exposure-ms` 必须 `> 0`（真实相机曝光不可能为 0），且不得超过一个相机帧间隔
+  （`1000 / camera_fps`）；
+- `--host-refresh-hz` / `--device-refresh-hz` 必须落在 `[24, 500]` Hz
+  （例如 `--host-refresh-hz 1000` 会被直接拒绝）；
+- `--camera-fps` 必须 ≥ 240；
+- `--max-latency-ms` 必须满足 `0 < 值 <= 1000.0`（拒绝 `5000` 这类放宽配对窗口的值）。
 
 ### 保守误差上界 `epsilon`
 
@@ -115,6 +149,27 @@ L_p95 - epsilon >  40.0 ms     -> FAIL
 或找不到同极性跳变的主机跳变直接丢弃。丢弃只会把结论推向
 `INSUFFICIENT_SAMPLES` / `INCONCLUSIVE`，永远不会伪造出 `PASS`。
 
+每个主机跳变**只能**匹配「早于同极性下一个主机跳变时刻」的设备跳变，
+因此设备漏边时前一个主机边沿不会跨边借用到后一个主机边沿的设备响应。
+未配对数量会写进报告的 `unpaired_host_transitions` / `unpaired_device_transitions`。
+
+### 检测阈值与 `--min-dwell-frames`
+
+- `--threshold` 未给出时 `threshold_mode = "auto"`（阈值取序列全幅摆动的一半），
+  给出时为 `"explicit"`；报告的 `threshold_value` 记录实际生效值。
+- `--min-dwell-frames`（默认 2）是防抖窗口：一次跳变之后至少隔这么多帧才允许再记一次。
+  **调大它会减少检测到的跳变数，从而直接降低样本量 `N`**；`N < 100` 会让结论变成
+  `INSUFFICIENT_SAMPLES`。调小则可能把卷帘快门造成的半亮帧或抖动记成伪跳变。
+  除非明确知道相机/面板特性，否则保持默认 2。
+
+### 与靶调度表交叉校验（`--schedule-json`）
+
+`target/optical-target.html` 的 `export schedule` 会导出
+`deskmate.gate4a.optical-schedule.v1` JSON。把它传给 `--schedule-json` 后，
+报告的 `schedule_check` 会记录声明跳变数、检测到的主机跳变数、`count_matches`
+以及调度间隔 / 实测间隔的分位分布。检测数明显少于调度表通常意味着 ROI 压到 HUD
+或相机丢帧，必须先排查再谈结论。
+
 ## 浸泡 / 分阶段打点解析器用法
 
 ```sh
@@ -138,7 +193,19 @@ python3 probes/gate4a/scripts/analyze_soak.py \
   以及 `framesReceived` / `decoderRendered` / `framesDropped` / `decoderDropped` /
   `rxBytes` 计数器（无 FPS 字段时按计数器差分回推）。
 - Host CPU/RSS：`cpu=<x>% rss=<y>KB` 文本行，或
-  `{"ts":…, "cpu_pct":…, "rss_kb":…}` JSON 列表。
+  `{"ts":…, "cpu_pct":…, "rss_kb":…}` JSON 列表。`ts` 可以是 ISO-8601 字符串
+  （`2026-12-06T12:00:00Z` / `+08:00`）或**数值秒**时间戳；同一份日志必须统一格式。
+  `memory_trend.rss_slope_kb_per_min` 按「相对首样本的经过秒数」做最小二乘再换算成
+  KiB/min；时间戳缺失、无法解析、格式混杂或总跨度为 0 时该字段为 `null` 并在 `notes`
+  写明原因，**绝不静默假定 1 sample/s**。
+
+`rej=` / `backlog=` / `usbTimeout=` / `bulkErrors=` 是 `BridgeSession.cpp` 打印的
+**自会话起的单调累加计数器**，所以每行都重复了整段历史。`drop_rate` 里的
+`host_frames_rejected_total` / `host_frames_dropped_backlog_total` /
+`host_write_timeouts_total` / `host_bulk_errors_total` 都按**增量求和**
+（相邻行 `curr >= prev` 累加 `curr - prev`，`curr < prev` 视为重连复位并累加 `curr`），
+例如 3 行 `rej=5,10,15` 的总量是 **15** 而不是 30。这些字段是**计数器终值/累计总量**，
+不再对原始累计值计算 P50/P95（那只会描述计数器自身的增长）。
 
 覆盖时长不足 `--required-seconds` 时状态固定为 `NOT_EVALUATED`，不会把短跑写成 1h 浸泡。
 
@@ -152,7 +219,13 @@ python3 probes/gate4a/scripts/analyze_soak.py \
 - 光学记录：相机帧率必须 ≥ 240fps；`min_required_samples` 必须是 100；`threshold_ms` 必须是
   40.0；`epsilon_ms` 必须等于各分项之和且严格大于 `1000 / fps`；`PASS` / `FAIL` /
   `INCONCLUSIVE` / `INSUFFICIENT_SAMPLES` 各自复核阈值与样本量；`NOT_EVALUATED` 必须带
-  `reason` 且不得携带样本。
+  `reason` 且不得携带样本；`real-optical-capture` 必须 `source_kind == "video"` 且带完整
+  `video` 来源字段（`sha256` 64 位十六进制、`width`/`height`、`frame_count` 与
+  `frame_count` 一致、`probed_camera_fps >= 240`、ROI 在画面内）；
+  `synthetic-luminance-series` 必须 `gate_4a_qualifies == false` 且不得为 `PASS`；
+  `epsilon_inputs` 必须存在且各物理项合法（`exposure_ms > 0` 且不超过一帧间隔、
+  刷新率落在 `[24, 500]` Hz、`max_latency_ms` 在 `0 < 值 <= 1000`）；
+  `threshold_mode` 必须是 `auto` / `explicit` 且与 `threshold_value` 一致。
 - 浸泡记录：`EVALUATED` 必须 `duration_satisfied = true`。
 
 完整操作顺序见 [RUNBOOK.md](./RUNBOOK.md)。

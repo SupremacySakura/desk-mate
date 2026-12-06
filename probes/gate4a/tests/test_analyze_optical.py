@@ -63,9 +63,33 @@ class ErrorBoundTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             optical.compute_error_bound(240.0, 1.0, 0.0, 120.0)
         with self.assertRaises(ValueError):
+            optical.compute_error_bound(240.0, 0.0, 60.0, 120.0)
+        with self.assertRaises(ValueError):
             optical.compute_error_bound(240.0, -1.0, 60.0, 120.0)
         with self.assertRaises(ValueError):
             optical.compute_error_bound(240.0, 1.0, 60.0, 120.0, subframe_fraction=1.5)
+
+    def test_zero_exposure_is_rejected(self):
+        """A real camera exposure is never 0 ms; charging 0 would shrink epsilon."""
+        with self.assertRaises(ValueError) as context:
+            optical.compute_error_bound(240.0, 0.0, 60.0, 120.0)
+        self.assertIn("exposure_ms must be > 0", str(context.exception))
+
+    def test_exposure_longer_than_one_frame_is_rejected(self):
+        with self.assertRaises(ValueError) as context:
+            optical.compute_error_bound(240.0, 5.0, 60.0, 120.0)
+        self.assertIn("must not exceed one camera frame interval", str(context.exception))
+
+    def test_unphysical_refresh_rates_are_rejected(self):
+        for host_hz, device_hz in ((1000.0, 1000.0), (1000.0, 120.0), (60.0, 1000.0)):
+            with self.assertRaises(ValueError) as context:
+                optical.compute_error_bound(240.0, 1.0, host_hz, device_hz)
+            self.assertIn("physical", str(context.exception))
+
+    def test_sub_240fps_camera_is_rejected(self):
+        with self.assertRaises(ValueError) as context:
+            optical.compute_error_bound(120.0, 1.0, 60.0, 120.0)
+        self.assertIn("240 fps", str(context.exception))
 
 
 class VerdictTests(unittest.TestCase):
@@ -158,6 +182,9 @@ class TransitionDetectionTests(unittest.TestCase):
 
 
 class PairingTests(unittest.TestCase):
+    def pair(self, host, device, max_latency_ms=250.0):
+        return optical.pair_transitions(host, device, 240.0, max_latency_ms)
+
     def test_pairs_same_polarity_only(self):
         host = [
             optical.Transition(10, 10 * 1000 / 240, True),
@@ -167,25 +194,35 @@ class PairingTests(unittest.TestCase):
             optical.Transition(12, 12 * 1000 / 240, True),
             optical.Transition(41, 41 * 1000 / 240, False),
         ]
-        latencies = optical.pair_transitions(host, device, 240.0, 250.0)
-        self.assertEqual(len(latencies), 2)
-        self.assertAlmostEqual(latencies[0], 2 * 1000 / 240, places=6)
-        self.assertAlmostEqual(latencies[1], 1 * 1000 / 240, places=6)
+        result = self.pair(host, device)
+        self.assertEqual(len(result.latencies_ms), 2)
+        self.assertAlmostEqual(result.latencies_ms[0], 2 * 1000 / 240, places=6)
+        self.assertAlmostEqual(result.latencies_ms[1], 1 * 1000 / 240, places=6)
+        self.assertEqual(result.unpaired_host_transitions, 0)
+        self.assertEqual(result.unpaired_device_transitions, 0)
 
     def test_opposite_polarity_is_not_paired(self):
         host = [optical.Transition(10, 10 * 1000 / 240, True)]
         device = [optical.Transition(12, 12 * 1000 / 240, False)]
-        self.assertEqual(optical.pair_transitions(host, device, 240.0, 250.0), [])
+        result = self.pair(host, device)
+        self.assertEqual(result.latencies_ms, [])
+        self.assertEqual(result.unpaired_host_transitions, 1)
+        self.assertEqual(result.unpaired_device_transitions, 1)
 
     def test_latency_window_drops_far_transitions(self):
         host = [optical.Transition(10, 10 * 1000 / 240, True)]
         device = [optical.Transition(200, 200 * 1000 / 240, True)]
-        self.assertEqual(optical.pair_transitions(host, device, 240.0, 100.0), [])
+        result = self.pair(host, device, max_latency_ms=100.0)
+        self.assertEqual(result.latencies_ms, [])
+        self.assertEqual(result.unpaired_host_transitions, 1)
+        self.assertEqual(result.unpaired_device_transitions, 1)
 
     def test_device_transition_before_host_is_ignored(self):
         host = [optical.Transition(50, 50 * 1000 / 240, True)]
         device = [optical.Transition(10, 10 * 1000 / 240, True)]
-        self.assertEqual(optical.pair_transitions(host, device, 240.0, 250.0), [])
+        result = self.pair(host, device)
+        self.assertEqual(result.latencies_ms, [])
+        self.assertEqual(result.unpaired_host_transitions, 1)
 
     def test_device_transition_is_consumed_once(self):
         host = [
@@ -193,8 +230,39 @@ class PairingTests(unittest.TestCase):
             optical.Transition(11, 11 * 1000 / 240, True),
         ]
         device = [optical.Transition(12, 12 * 1000 / 240, True)]
-        latencies = optical.pair_transitions(host, device, 240.0, 250.0)
-        self.assertEqual(len(latencies), 1)
+        result = self.pair(host, device)
+        self.assertEqual(len(result.latencies_ms), 1)
+        self.assertEqual(result.unpaired_host_transitions, 1)
+
+    def test_missed_device_edge_does_not_borrow_the_next_host_edge(self):
+        """host#1@10, host#2@60, device@80 -> host#1 must stay unpaired.
+
+        The device missed host#1's response, so the only device edge belongs to
+        host#2. Without the "earlier than the next same-polarity host edge"
+        bound, host#1 would silently borrow it and report a latency that never
+        happened.
+        """
+        host = [
+            optical.Transition(10, 10.0, True),
+            optical.Transition(60, 60.0, True),
+        ]
+        device = [optical.Transition(80, 80.0, True)]
+        result = optical.pair_transitions(host, device, 240.0, 250.0)
+        self.assertEqual(result.latencies_ms, [20.0])
+        self.assertEqual(result.unpaired_host_transitions, 1)
+        self.assertEqual(result.unpaired_device_transitions, 0)
+
+    def test_cross_edge_bound_ignores_opposite_polarity_host_edges(self):
+        """Only the next *same-polarity* host edge bounds the search window."""
+        host = [
+            optical.Transition(10, 10.0, True),
+            optical.Transition(20, 20.0, False),  # opposite polarity: no bound
+            optical.Transition(90, 90.0, True),
+        ]
+        device = [optical.Transition(30, 30.0, True)]
+        result = optical.pair_transitions(host, device, 240.0, 250.0)
+        self.assertEqual(result.latencies_ms, [20.0])
+        self.assertEqual(result.unpaired_host_transitions, 2)
 
 
 class Synthetic240FpsTests(unittest.TestCase):
@@ -223,7 +291,22 @@ class Synthetic240FpsTests(unittest.TestCase):
     def test_pass_path_with_120_transitions(self):
         host, device = self.build(240.0, 12.0, 120, 14_000.0)
         series = optical.LuminanceSeries(
-            host=host, device=device, source="synthetic", camera_fps=240.0
+            host=host,
+            device=device,
+            source="synthetic",
+            camera_fps=240.0,
+            source_kind=optical.SOURCE_KIND_VIDEO,
+            video={
+                "path": "capture.mp4",
+                "sha256": "0" * 64,
+                "width": 1920,
+                "height": 1080,
+                "probed_camera_fps": 240.0,
+                "camera_fps": 240.0,
+                "frame_count": len(host),
+                "host_roi": {"x": 0, "y": 0, "width": 10, "height": 10},
+                "device_roi": {"x": 100, "y": 100, "width": 10, "height": 10},
+            },
         )
         report = optical.analyze(
             series,
@@ -235,12 +318,19 @@ class Synthetic240FpsTests(unittest.TestCase):
         )
         self.assertGreaterEqual(report["paired_samples"], 100)
         self.assertEqual(report["verdict"], optical.VERDICT_PASS)
+        self.assertEqual(report["evidence_class"], optical.EVIDENCE_REAL)
+        self.assertEqual(report["source_kind"], optical.SOURCE_KIND_VIDEO)
+        self.assertTrue(report["gate_4a_qualifies"])
         self.assertGreater(report["error_bound"]["epsilon_ms"], 1000.0 / 240.0)
 
     def test_fail_path_with_large_latency(self):
         host, device = self.build(240.0, 90.0, 120, 14_000.0)
         series = optical.LuminanceSeries(
-            host=host, device=device, source="synthetic", camera_fps=240.0
+            host=host,
+            device=device,
+            source="synthetic",
+            camera_fps=240.0,
+            source_kind=optical.SOURCE_KIND_VIDEO,
         )
         report = optical.analyze(
             series,
@@ -254,7 +344,11 @@ class Synthetic240FpsTests(unittest.TestCase):
     def test_insufficient_samples_path(self):
         host, device = self.build(240.0, 12.0, 20, 2_000.0)
         series = optical.LuminanceSeries(
-            host=host, device=device, source="synthetic", camera_fps=240.0
+            host=host,
+            device=device,
+            source="synthetic",
+            camera_fps=240.0,
+            source_kind=optical.SOURCE_KIND_VIDEO,
         )
         report = optical.analyze(
             series,
@@ -268,7 +362,11 @@ class Synthetic240FpsTests(unittest.TestCase):
 
     def test_camera_fps_mismatch_is_rejected(self):
         series = optical.LuminanceSeries(
-            host=[0.0, 255.0], device=[0.0, 255.0], source="x", camera_fps=240.0
+            host=[0.0, 255.0],
+            device=[0.0, 255.0],
+            source="x",
+            camera_fps=240.0,
+            source_kind=optical.SOURCE_KIND_VIDEO,
         )
         with self.assertRaises(ValueError):
             optical.analyze(
@@ -278,6 +376,80 @@ class Synthetic240FpsTests(unittest.TestCase):
                 host_refresh_hz=60.0,
                 device_refresh_hz=120.0,
             )
+
+    def test_synthetic_series_never_reports_a_pass(self):
+        host, device = self.build(240.0, 12.0, 120, 14_000.0)
+        series = optical.LuminanceSeries(
+            host=host,
+            device=device,
+            source="luma.csv",
+            camera_fps=240.0,
+            source_kind=optical.SOURCE_KIND_CSV,
+        )
+        report = optical.analyze(
+            series,
+            camera_fps=240.0,
+            exposure_ms=0.5,
+            host_refresh_hz=120.0,
+            device_refresh_hz=120.0,
+        )
+        self.assertEqual(report["evidence_class"], optical.EVIDENCE_SYNTHETIC)
+        self.assertEqual(report["source_kind"], optical.SOURCE_KIND_CSV)
+        self.assertFalse(report["gate_4a_qualifies"])
+        self.assertNotEqual(report["verdict"], optical.VERDICT_PASS)
+        self.assertEqual(report["verdict"], optical.VERDICT_NON_AUTHORITATIVE)
+
+    def test_max_latency_window_is_bounded(self):
+        series = optical.LuminanceSeries(
+            host=[0.0, 255.0],
+            device=[0.0, 255.0],
+            source="x",
+            camera_fps=240.0,
+            source_kind=optical.SOURCE_KIND_VIDEO,
+        )
+        for bad in (0.0, -1.0, 5000.0, 1000.5):
+            with self.assertRaises(ValueError) as context:
+                optical.analyze(
+                    series,
+                    camera_fps=240.0,
+                    exposure_ms=1.0,
+                    host_refresh_hz=60.0,
+                    device_refresh_hz=120.0,
+                    max_latency_ms=bad,
+                )
+            self.assertIn("max_latency_ms", str(context.exception))
+
+    def test_threshold_mode_is_recorded(self):
+        host, device = self.build(240.0, 12.0, 120, 14_000.0)
+        series = optical.LuminanceSeries(
+            host=host,
+            device=device,
+            source="x",
+            camera_fps=240.0,
+            source_kind=optical.SOURCE_KIND_VIDEO,
+        )
+        auto = optical.analyze(
+            series,
+            camera_fps=240.0,
+            exposure_ms=1.0,
+            host_refresh_hz=60.0,
+            device_refresh_hz=120.0,
+        )
+        self.assertEqual(auto["threshold_mode"], "auto")
+        self.assertIsNone(auto["threshold_value"])
+
+        explicit = optical.analyze(
+            series,
+            camera_fps=240.0,
+            exposure_ms=1.0,
+            host_refresh_hz=60.0,
+            device_refresh_hz=120.0,
+            threshold=100.0,
+        )
+        self.assertEqual(explicit["threshold_mode"], "explicit")
+        self.assertEqual(explicit["threshold_value"], 100.0)
+        self.assertIn("threshold_mode", optical.render_markdown(explicit))
+        self.assertIn("explicit", optical.render_markdown(explicit))
 
 
 class LoaderTests(unittest.TestCase):
@@ -423,7 +595,193 @@ class CliTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             report = json.loads(json_out.read_text(encoding="utf-8"))
             self.assertEqual(report["schema"], optical.SCHEMA)
+            self.assertEqual(report["source_kind"], optical.SOURCE_KIND_CSV)
+            self.assertEqual(report["evidence_class"], optical.EVIDENCE_SYNTHETIC)
+            self.assertFalse(report["gate_4a_qualifies"])
+            self.assertNotEqual(report["verdict"], optical.VERDICT_PASS)
             self.assertIn("Verdict", markdown_out.read_text(encoding="utf-8"))
+
+
+class ScheduleCrossCheckTests(unittest.TestCase):
+    @staticmethod
+    def write_schedule(path, transitions=120, seed=7):
+        schedule = []
+        elapsed = 0.0
+        for index in range(transitions):
+            interval = 97.123 + index * 3.7
+            elapsed += interval
+            schedule.append(
+                {
+                    "index": index + 1,
+                    "intervalMs": interval,
+                    "atMs": elapsed,
+                    "polarity": "white" if index % 2 == 0 else "black",
+                    "attempts": 1,
+                }
+            )
+        path.write_text(
+            json.dumps(
+                {
+                    "schema": optical.SCHEDULE_SCHEMA,
+                    "transitions": transitions,
+                    "seed": seed,
+                    "schedule": schedule,
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    def test_matching_count_is_reported(self):
+        host, _ = Synthetic240FpsTests.build(240.0, 12.0, 120, 14_000.0)
+        series = optical.LuminanceSeries(
+            host=host,
+            device=host,
+            source="x",
+            camera_fps=240.0,
+            source_kind=optical.SOURCE_KIND_VIDEO,
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "schedule.json"
+            self.write_schedule(path, transitions=120)
+            report = optical.analyze(
+                series,
+                camera_fps=240.0,
+                exposure_ms=1.0,
+                host_refresh_hz=60.0,
+                device_refresh_hz=120.0,
+                schedule_path=path,
+            )
+        check = report["schedule_check"]
+        self.assertIsNotNone(check)
+        self.assertEqual(check["declared_transitions"], 120)
+        self.assertEqual(check["detected_host_transitions"], 120)
+        self.assertTrue(check["count_matches"])
+        self.assertEqual(check["notes"], [])
+        self.assertIn("Target schedule cross-check", optical.render_markdown(report))
+
+    def test_shortfall_is_flagged(self):
+        host, _ = Synthetic240FpsTests.build(240.0, 12.0, 40, 5_000.0)
+        series = optical.LuminanceSeries(
+            host=host,
+            device=host,
+            source="x",
+            camera_fps=240.0,
+            source_kind=optical.SOURCE_KIND_VIDEO,
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "schedule.json"
+            self.write_schedule(path, transitions=120)
+            report = optical.analyze(
+                series,
+                camera_fps=240.0,
+                exposure_ms=1.0,
+                host_refresh_hz=60.0,
+                device_refresh_hz=120.0,
+                schedule_path=path,
+            )
+        check = report["schedule_check"]
+        self.assertFalse(check["count_matches"])
+        self.assertTrue(any("frame drops" in note for note in check["notes"]))
+
+    def test_unknown_schedule_schema_is_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "schedule.json"
+            path.write_text(
+                json.dumps({"schema": "nope", "schedule": [{"intervalMs": 1.0}]}),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError) as context:
+                optical.cross_check_schedule(path, [], 240.0)
+            self.assertIn("schema", str(context.exception))
+
+
+class SyntheticLuminanceAttackTests(unittest.TestCase):
+    """Regression for the PR #10 blocker.
+
+    A pre-extracted luminance CSV combined with `--exposure-ms 0` and
+    `--host-refresh-hz 1000 --device-refresh-hz 1000` used to be reported as
+    `evidence_class: real-optical-capture`, `verdict: PASS`,
+    `epsilon: 8.25 ms` -- a fabricated Gate 4A pass with no camera behind it.
+    """
+
+    @staticmethod
+    def write_luma_csv(path):
+        host, device = Synthetic240FpsTests.build(240.0, 12.0, 120, 14_000.0)
+        rows = ["frame,host,device"]
+        for index, (host_value, device_value) in enumerate(zip(host, device)):
+            rows.append(f"{index},{host_value},{device_value}")
+        path.write_text("\n".join(rows) + "\n", encoding="utf-8")
+        return len(host)
+
+    def test_analyzer_blocks_the_attack(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            csv_path = root / "luma.csv"
+            self.write_luma_csv(csv_path)
+            json_out = root / "optical.json"
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    str(PROBE_ROOT / "scripts" / "analyze_optical.py"),
+                    "--luminance-csv",
+                    str(csv_path),
+                    "--camera-fps",
+                    "240",
+                    "--exposure-ms",
+                    "0",
+                    "--host-refresh-hz",
+                    "1000",
+                    "--device-refresh-hz",
+                    "1000",
+                    "--max-latency-ms",
+                    "40",
+                    "--json-out",
+                    str(json_out),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(result.returncode, 1, result.stdout)
+            self.assertIn("optical analysis failed", result.stderr)
+            self.assertFalse(json_out.exists())
+
+    def test_analyzer_never_labels_a_csv_as_a_real_capture(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            csv_path = root / "luma.csv"
+            self.write_luma_csv(csv_path)
+            json_out = root / "optical.json"
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    str(PROBE_ROOT / "scripts" / "analyze_optical.py"),
+                    "--luminance-csv",
+                    str(csv_path),
+                    "--camera-fps",
+                    "240",
+                    "--exposure-ms",
+                    "0.5",
+                    "--host-refresh-hz",
+                    "120",
+                    "--device-refresh-hz",
+                    "120",
+                    "--json-out",
+                    str(json_out),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            report = json.loads(json_out.read_text(encoding="utf-8"))
+        self.assertEqual(report["source_kind"], "luminance-csv")
+        self.assertEqual(report["evidence_class"], "synthetic-luminance-series")
+        self.assertNotEqual(report["evidence_class"], "real-optical-capture")
+        self.assertFalse(report["gate_4a_qualifies"])
+        self.assertNotEqual(report["verdict"], "PASS")
+        self.assertEqual(report["verdict"], "NON_AUTHORITATIVE_SYNTHETIC")
+        self.assertIsNone(report["video"])
 
 
 if __name__ == "__main__":

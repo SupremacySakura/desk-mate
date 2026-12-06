@@ -144,7 +144,9 @@ class SummarizeTests(unittest.TestCase):
         self.assertEqual(metrics["link_rtt_ms"]["max"], 3.4)
         self.assertEqual(metrics["decode_avg_ms"]["min"], 1.9)
         self.assertEqual(metrics["battery_pct"]["max"], 88.0)
-        self.assertEqual(metrics["host_bulk_errors"]["max"], 2.0)
+        # Raw cumulative counters must not be reported as a distribution.
+        self.assertNotIn("host_bulk_errors", metrics)
+        self.assertNotIn("host_write_timeouts", metrics)
         self.assertEqual(summary["fps_stability"]["host_state_streaming_ratio"], 1.0)
         self.assertEqual(
             summary["fps_stability"]["host_last_profile"], "h264 1920x1200@120"
@@ -252,6 +254,154 @@ class CliTests(unittest.TestCase):
             summary = json.loads(json_out.read_text(encoding="utf-8"))
             self.assertEqual(summary["schema"], soak.SCHEMA)
             self.assertIn("Gate 4A soak", markdown_out.read_text(encoding="utf-8"))
+
+
+class CumulativeCounterTests(unittest.TestCase):
+    """`rej=` / `backlog=` / `usbTimeout=` / `bulkErrors=` are session counters.
+
+    `BridgeSession.cpp` prints them accumulated since the session started, so
+    summing the raw values reports 5 + 10 + 15 = 30 for a session that only
+    ever rejected 15 frames.
+    """
+
+    @staticmethod
+    def host_line(rejected, backlog, timeouts=0, bulk_errors=0):
+        return (
+            f"[link 1] state=streaming rx=1024B tx=4096B sent=100/100 "
+            f"rej={rejected}(idr=0 inv=0 oth=0) backlog={backlog} "
+            f"usbTimeout={timeouts} pending=0B bulkErrors={bulk_errors} "
+            f"profile=h264 1920x1200@120"
+        )
+
+    def test_increasing_counters_are_delta_summed(self):
+        self.assertEqual(soak.cumulative_counter_total([5, 10, 15]), 15.0)
+        self.assertEqual(soak.cumulative_counter_total([7, 14, 21]), 21.0)
+
+    def test_raw_sum_would_have_been_wrong(self):
+        self.assertNotEqual(soak.cumulative_counter_total([5, 10, 15]), 30.0)
+        self.assertNotEqual(soak.cumulative_counter_total([7, 14, 21]), 42.0)
+
+    def test_reconnect_reset_counts_the_new_session(self):
+        # 0 -> 5 -> 10, then a reconnect restarts at 2 -> 3.
+        self.assertEqual(soak.cumulative_counter_total([0, 5, 10, 2, 3]), 13.0)
+
+    def test_single_sample_is_its_own_total(self):
+        self.assertEqual(soak.cumulative_counter_total([15]), 15.0)
+        self.assertEqual(soak.cumulative_counter_total([]), 0.0)
+
+    def test_summary_totals_from_three_increasing_log_lines(self):
+        text = "\n".join(
+            self.host_line(rejected, backlog)
+            for rejected, backlog in ((5, 7), (10, 14), (15, 21))
+        )
+        result = soak.SoakResult()
+        result.host_samples = soak.parse_host_log(text)
+        self.assertEqual(len(result.host_samples), 3)
+        summary = soak.summarize(result)
+        self.assertEqual(summary["drop_rate"]["host_frames_rejected_total"], 15.0)
+        self.assertEqual(
+            summary["drop_rate"]["host_frames_dropped_backlog_total"], 21.0
+        )
+        self.assertIn("cumulative", summary["drop_rate"]["counter_semantics"])
+
+
+class RssSlopeTimestampTests(unittest.TestCase):
+    """The RSS slope must use real elapsed time, never "1 sample per second"."""
+
+    @staticmethod
+    def cpu_result(samples):
+        result = soak.SoakResult()
+        result.cpu_samples = samples
+        return result
+
+    def test_iso8601_timestamps_span_four_minutes(self):
+        samples = [
+            {"ts": "2026-12-06T12:00:00Z", "cpu_pct": 10.0, "rss_kb": 100.0},
+            {"ts": "2026-12-06T12:01:00Z", "cpu_pct": 10.0, "rss_kb": 200.0},
+            {"ts": "2026-12-06T12:02:00Z", "cpu_pct": 10.0, "rss_kb": 300.0},
+            {"ts": "2026-12-06T12:03:00Z", "cpu_pct": 10.0, "rss_kb": 400.0},
+            {"ts": "2026-12-06T12:04:00Z", "cpu_pct": 10.0, "rss_kb": 500.0},
+        ]
+        summary = soak.summarize(self.cpu_result(samples))
+        self.assertAlmostEqual(
+            summary["memory_trend"]["rss_slope_kb_per_min"], 100.0, places=6
+        )
+
+    def test_iso8601_with_offset_is_normalised(self):
+        samples = [
+            {"ts": "2026-12-06T20:00:00+08:00", "cpu_pct": 1.0, "rss_kb": 100.0},
+            {"ts": "2026-12-06T20:02:00+08:00", "cpu_pct": 1.0, "rss_kb": 300.0},
+        ]
+        summary = soak.summarize(self.cpu_result(samples))
+        self.assertAlmostEqual(
+            summary["memory_trend"]["rss_slope_kb_per_min"], 100.0, places=6
+        )
+
+    def test_numeric_seconds_timestamps(self):
+        samples = [
+            {"ts": 0.0, "cpu_pct": 1.0, "rss_kb": 1000.0},
+            {"ts": 60.0, "cpu_pct": 1.0, "rss_kb": 1100.0},
+            {"ts": 120.0, "cpu_pct": 1.0, "rss_kb": 1200.0},
+        ]
+        summary = soak.summarize(self.cpu_result(samples))
+        self.assertAlmostEqual(
+            summary["memory_trend"]["rss_slope_kb_per_min"], 100.0, places=6
+        )
+
+    def test_numeric_seconds_are_not_treated_as_minutes(self):
+        """100 KiB over 60 s must be 100 KiB/min, not 360000 KiB/min."""
+        samples = [
+            {"ts": 0.0, "cpu_pct": 1.0, "rss_kb": 500.0},
+            {"ts": 60.0, "cpu_pct": 1.0, "rss_kb": 600.0},
+        ]
+        summary = soak.summarize(self.cpu_result(samples))
+        slope = summary["memory_trend"]["rss_slope_kb_per_min"]
+        self.assertAlmostEqual(slope, 100.0, places=6)
+        self.assertNotAlmostEqual(slope, 360000.0, places=3)
+
+    def test_unparseable_timestamps_yield_null_and_a_note(self):
+        samples = [
+            {"ts": "not-a-timestamp", "cpu_pct": 1.0, "rss_kb": 100.0},
+            {"ts": "also-not", "cpu_pct": 1.0, "rss_kb": 200.0},
+        ]
+        summary = soak.summarize(self.cpu_result(samples))
+        self.assertIsNone(summary["memory_trend"]["rss_slope_kb_per_min"])
+        self.assertTrue(
+            any("unparseable" in note for note in summary["notes"]), summary["notes"]
+        )
+
+    def test_missing_timestamps_yield_null_and_a_note(self):
+        samples = [
+            {"ts": None, "cpu_pct": 1.0, "rss_kb": 100.0},
+            {"ts": None, "cpu_pct": 1.0, "rss_kb": 200.0},
+        ]
+        summary = soak.summarize(self.cpu_result(samples))
+        self.assertIsNone(summary["memory_trend"]["rss_slope_kb_per_min"])
+        self.assertTrue(any("rss slope" in note for note in summary["notes"]))
+
+    def test_mixed_timestamp_formats_yield_null_and_a_note(self):
+        samples = [
+            {"ts": "2026-12-06T12:00:00Z", "cpu_pct": 1.0, "rss_kb": 100.0},
+            {"ts": 60.0, "cpu_pct": 1.0, "rss_kb": 200.0},
+        ]
+        summary = soak.summarize(self.cpu_result(samples))
+        self.assertIsNone(summary["memory_trend"]["rss_slope_kb_per_min"])
+        self.assertTrue(any("mix" in note for note in summary["notes"]))
+
+    def test_zero_span_yields_null_and_a_note(self):
+        samples = [
+            {"ts": 100.0, "cpu_pct": 1.0, "rss_kb": 100.0},
+            {"ts": 100.0, "cpu_pct": 1.0, "rss_kb": 200.0},
+        ]
+        summary = soak.summarize(self.cpu_result(samples))
+        self.assertIsNone(summary["memory_trend"]["rss_slope_kb_per_min"])
+        self.assertTrue(any("zero-second" in note for note in summary["notes"]))
+
+    def test_single_sample_yields_null_and_a_note(self):
+        samples = [{"ts": 0.0, "cpu_pct": 1.0, "rss_kb": 100.0}]
+        summary = soak.summarize(self.cpu_result(samples))
+        self.assertIsNone(summary["memory_trend"]["rss_slope_kb_per_min"])
+        self.assertTrue(any("at least 2" in note for note in summary["notes"]))
 
 
 if __name__ == "__main__":

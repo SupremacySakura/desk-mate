@@ -31,13 +31,14 @@ as ``NOT_EVALUATED`` rather than silently shortened.
 from __future__ import annotations
 
 import argparse
+import datetime as _datetime
 import json
 import math
 import re
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Iterable, Sequence
+from typing import Iterable, Optional, Sequence
 
 SCHEMA = "deskmate.gate4a.soak.v1"
 STATE_NOT_EVALUATED = "NOT_EVALUATED"
@@ -217,7 +218,8 @@ def parse_cpu_log(text: str) -> list[dict]:
     return samples
 
 
-def _rate_from_counters(samples: Sequence[dict], counter: str, elapsed_key: str = "elapsed_ms"):
+def _rate_from_counters(samples: Sequence[dict], counter: str,
+                        elapsed_key: str = "elapsed_ms") -> list[float]:
     """Derive a per-second rate from monotonic counters when FPS is absent."""
     rates: list[float] = []
     previous = None
@@ -238,7 +240,10 @@ def _rate_from_counters(samples: Sequence[dict], counter: str, elapsed_key: str 
     return rates
 
 
-def _linear_slope_per_minute(points: Sequence[tuple[float, float]]) -> float | None:
+def _linear_slope_per_minute(
+    points: Sequence[tuple[float, float]]
+) -> Optional[float]:
+    """Least-squares slope in ``y`` units per minute, given ``x`` in **seconds**."""
     if len(points) < 2:
         return None
     mean_x = sum(x for x, _ in points) / len(points)
@@ -250,8 +255,107 @@ def _linear_slope_per_minute(points: Sequence[tuple[float, float]]) -> float | N
     return numerator / denominator * 60.0
 
 
-def summarize(result: SoakResult, required_seconds: float | None = None,
-              observed_seconds: float | None = None) -> dict:
+def cumulative_counter_total(values: Sequence[float]) -> float:
+    """Total events from a monotonically increasing session counter series.
+
+    ``BridgeSession.cpp`` prints ``rej=`` / ``backlog=`` / ``usbTimeout=`` /
+    ``bulkErrors=`` as counters accumulated since the session started, so every
+    log line repeats the whole history. Summing the raw values would report
+    ``5 + 10 + 15 = 30`` for a session that only ever rejected 15 frames.
+
+    A reconnect resets the counters to zero, so a decrease is treated as a
+    reset and the new session's value is counted from zero again.
+    """
+    total = 0.0
+    previous: Optional[float] = None
+    for raw in values:
+        value = float(raw)
+        if previous is None or value < previous:
+            # First sample, or the counter restarted after a reconnect.
+            total += value
+        else:
+            total += value - previous
+        previous = value
+    return total
+
+
+def _parse_timestamp_seconds(value: object) -> Optional[float]:
+    """Parse a timestamp into POSIX seconds, or ``None`` when unusable.
+
+    Accepts ISO-8601 strings (``2026-12-06T12:00:00Z``,
+    ``2026-12-06T20:00:00+08:00``, ``2026-12-06 12:00:00``) and plain numeric
+    timestamps, which the ``--cpu-log`` contract defines as **seconds**.
+    """
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        seconds = float(value)
+        return seconds if math.isfinite(seconds) else None
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    try:
+        return float(text)
+    except ValueError:
+        pass
+    candidate = text.replace(",", ".")
+    if candidate.endswith(("Z", "z")):
+        candidate = candidate[:-1] + "+00:00"
+    try:
+        parsed = _datetime.datetime.fromisoformat(candidate)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=_datetime.timezone.utc)
+    return parsed.timestamp()
+
+
+def _rss_trend_points(
+    cpu_samples: Sequence[dict], notes: list[str]
+) -> tuple[list[tuple[float, float]], Optional[str]]:
+    """Build ``(elapsed_seconds, rss_kb)`` points, or explain why it is unusable.
+
+    The timestamps are converted to elapsed seconds relative to the first
+    sample before the per-minute slope is taken. Falling back to "one sample
+    per second" would silently invent a sampling rate and report a slope that
+    is off by the real sampling period.
+    """
+    if len(cpu_samples) < 2:
+        return [], "rss slope needs at least 2 cpu/rss samples"
+    parsed = [_parse_timestamp_seconds(sample.get("ts")) for sample in cpu_samples]
+    if any(value is None for value in parsed):
+        return [], (
+            "rss slope not computed: at least one cpu/rss timestamp is missing "
+            "or unparseable (expected ISO-8601 or numeric seconds)"
+        )
+    if any(isinstance(sample.get("ts"), str) for sample in cpu_samples) and any(
+        isinstance(sample.get("ts"), (int, float))
+        and not isinstance(sample.get("ts"), bool)
+        for sample in cpu_samples
+    ):
+        return [], (
+            "rss slope not computed: cpu/rss timestamps mix ISO-8601 strings and "
+            "numeric seconds; use one format for the whole run"
+        )
+    base = parsed[0]
+    assert base is not None
+    points = [
+        (float(value) - base, float(sample.get("rss_kb", 0.0)))
+        for value, sample in zip(parsed, cpu_samples)
+    ]
+    span = points[-1][0] - points[0][0]
+    if span <= 0:
+        return [], (
+            "rss slope not computed: the cpu/rss timestamps cover a zero-second "
+            "span"
+        )
+    return points, None
+
+
+def summarize(result: SoakResult, required_seconds: Optional[float] = None,
+              observed_seconds: Optional[float] = None) -> dict:
     host = result.host_samples
     device = result.device_samples
 
@@ -268,8 +372,6 @@ def summarize(result: SoakResult, required_seconds: float | None = None,
             "host_cpu_pct",
             "host_rss_kb",
             "host_pending_video_bytes",
-            "host_write_timeouts",
-            "host_bulk_errors",
         )
     }
 
@@ -308,8 +410,17 @@ def summarize(result: SoakResult, required_seconds: float | None = None,
         metrics["host_rss_kb"].add(float(sample.get("rss_kb", 0.0)))
     for sample in host:
         metrics["host_pending_video_bytes"].add(float(sample.pending_video_bytes))
-        metrics["host_write_timeouts"].add(float(sample.write_timeouts))
-        metrics["host_bulk_errors"].add(float(sample.bulk_errors))
+
+    # `rej=` / `backlog=` / `usbTimeout=` / `bulkErrors=` are session-cumulative
+    # counters, so percentiles over the raw values are meaningless: they would
+    # describe the counter's own growth, not per-interval behaviour. Only the
+    # delta-summed totals are reported.
+    host_write_timeouts_total = cumulative_counter_total(
+        [sample.write_timeouts for sample in host]
+    )
+    host_bulk_errors_total = cumulative_counter_total(
+        [sample.bulk_errors for sample in host]
+    )
 
     states = [sample.state for sample in host]
     streaming = sum(1 for state in states if state == "streaming")
@@ -328,14 +439,14 @@ def summarize(result: SoakResult, required_seconds: float | None = None,
         if received > 0:
             drop_rate_from_counters = round(dropped * 100.0 / received, 6)
 
-    rss_points: list[tuple[float, float]] = []
-    for index, sample in enumerate(result.cpu_samples):
-        ts = sample.get("ts")
-        minutes = index / 60.0
-        if isinstance(ts, (int, float)):
-            minutes = float(ts) / 60.0
-        rss_points.append((minutes, float(sample.get("rss_kb", 0.0))))
+    notes = list(result.notes)
+    rss_points, slope_note = _rss_trend_points(result.cpu_samples, notes)
+    if slope_note is not None:
+        notes.append(slope_note)
     rss_slope = _linear_slope_per_minute(rss_points)
+    # first / last / peak RSS come from the raw samples, so an unusable
+    # timestamp only disables the slope, never the observed RSS values.
+    rss_values = [float(sample.get("rss_kb", 0.0)) for sample in result.cpu_samples]
 
     duration_ok = True
     if required_seconds is not None:
@@ -363,20 +474,31 @@ def summarize(result: SoakResult, required_seconds: float | None = None,
         "drop_rate": {
             "reported_p95_pct": metrics["drop_rate_pct"].to_json().get("p95"),
             "from_counters_pct": drop_rate_from_counters,
-            "host_frames_rejected_total": sum(
-                sample.frames_rejected for sample in host
+            "counter_semantics": (
+                "host bridge rej=/backlog=/usbTimeout=/bulkErrors= are "
+                "session-cumulative counters; the totals below are "
+                "delta-summed (a decrease is treated as a reconnect reset)"
             ),
-            "host_frames_dropped_backlog_total": sum(
-                sample.frames_dropped_backlog for sample in host
+            "host_frames_rejected_total": cumulative_counter_total(
+                [sample.frames_rejected for sample in host]
             ),
+            "host_frames_dropped_backlog_total": cumulative_counter_total(
+                [sample.frames_dropped_backlog for sample in host]
+            ),
+            "host_write_timeouts_total": host_write_timeouts_total,
+            "host_bulk_errors_total": host_bulk_errors_total,
         },
         "memory_trend": {
-            "rss_first_kb": rss_points[0][1] if rss_points else None,
-            "rss_last_kb": rss_points[-1][1] if rss_points else None,
-            "rss_peak_kb": max((point[1] for point in rss_points), default=None),
+            "rss_first_kb": rss_values[0] if rss_values else None,
+            "rss_last_kb": rss_values[-1] if rss_values else None,
+            "rss_peak_kb": max(rss_values, default=None),
             "rss_slope_kb_per_min": round(rss_slope, 6) if rss_slope is not None else None,
+            "slope_basis": (
+                "least squares over elapsed seconds from the first sample, "
+                "converted to KiB/min"
+            ),
         },
-        "notes": result.notes,
+        "notes": notes,
     }
     return summary
 
@@ -412,7 +534,14 @@ def render_markdown(summary: dict) -> str:
         f"- Host states seen: `{', '.join(summary['fps_stability']['host_states'])}`",
         f"- Last negotiated profile: `{summary['fps_stability']['host_last_profile']}`",
         f"- Drop rate from counters: `{summary['drop_rate']['from_counters_pct']}` %",
-        f"- Host frames rejected total: `{summary['drop_rate']['host_frames_rejected_total']}`",
+        f"- Host frames rejected (cumulative total): "
+        f"`{summary['drop_rate']['host_frames_rejected_total']}`",
+        f"- Host frames dropped by backlog (cumulative total): "
+        f"`{summary['drop_rate']['host_frames_dropped_backlog_total']}`",
+        f"- Host write timeouts (cumulative total): "
+        f"`{summary['drop_rate']['host_write_timeouts_total']}`",
+        f"- Host bulk errors (cumulative total): "
+        f"`{summary['drop_rate']['host_bulk_errors_total']}`",
         "",
         "## Memory trend",
         "",
@@ -430,9 +559,9 @@ def render_markdown(summary: dict) -> str:
 
 
 def load_inputs(
-    host_log: Path | None,
-    device_log: Path | None,
-    cpu_log: Path | None,
+    host_log: Optional[Path],
+    device_log: Optional[Path],
+    cpu_log: Optional[Path],
 ) -> SoakResult:
     result = SoakResult()
     if host_log is not None:
@@ -452,7 +581,7 @@ def load_inputs(
     return result
 
 
-def main(argv: Sequence[str] | None = None) -> int:
+def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--host-log", type=Path)
     parser.add_argument("--device-log", type=Path)

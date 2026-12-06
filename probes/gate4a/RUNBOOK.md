@@ -100,6 +100,7 @@ python3 probes/gate4a/scripts/analyze_optical.py \
   --device-refresh-hz 120 \
   --device-response-ms 0.0 \
   --max-latency-ms 250 \
+  --schedule-json "$RUN/gate4a-optical-schedule-seed20261130.json" \
   --json-out "$RUN/optical.json" \
   --markdown-out "$RUN/optical.md"
 ```
@@ -107,10 +108,26 @@ python3 probes/gate4a/scripts/analyze_optical.py \
 读结果：
 
 - `paired_samples` 必须 ≥ 100，否则结论是 `INSUFFICIENT_SAMPLES`，**不得**改成通过。
+- `source_kind` 必须是 `video`、`evidence_class` 必须是 `real-optical-capture`、
+  `gate_4a_qualifies` 必须是 `true`，并且 `video` 字段里要有真实的 `sha256`、
+  `width`/`height`、`probed_camera_fps >= 240`、`frame_count` 与 ROI 坐标。
 - `verdict` 为 `INCONCLUSIVE` 时，按 ADR 0007 必须用**更高帧率相机或光电二极管**复测，
   不能靠放宽 `--exposure-ms` / 刷新率参数把结论凑成 `PASS`。
-- 与靶导出的调度表交叉校验：跳变次数应与 `schedule.length` 一致；
+- `unpaired_host_transitions` / `unpaired_device_transitions` 明显非零时，先排查设备漏边
+  或 ROI 遮挡；配对不会跨同极性主机边沿借用设备响应，漏边只会减少 N。
+- 与靶导出的调度表交叉校验（`--schedule-json`）：`schedule_check.count_matches` 应为
+  `true`，`detected_host_transitions` 应等于 `declared_transitions`；
   若检测到的跳变数明显少于调度表，先检查 ROI 是否压到 HUD 或相机是否丢帧。
+
+参数护栏（分析器与校验器都会拒绝，改参数凑不出 `PASS`）：
+
+- `--exposure-ms` 必须 `> 0` 且不超过一个相机帧间隔（`1000 / camera_fps`）；
+- `--host-refresh-hz` / `--device-refresh-hz` 必须落在 `[24, 500]` Hz；
+- `--camera-fps` 必须 ≥ 240；
+- `--max-latency-ms` 必须 `0 < 值 <= 1000.0`；
+- `--min-dwell-frames`（默认 2）是防抖窗口：**调大它会减少检测到的跳变数、降低 N**，
+  `N < 100` 直接变成 `INSUFFICIENT_SAMPLES`；调小可能把卷帘快门半亮帧记成伪跳变。
+  除非明确知道相机 / 面板特性，否则保持默认 2。
 
 ### 1.5 无 ffmpeg 的确定性复算路径
 
@@ -122,6 +139,11 @@ python3 probes/gate4a/scripts/analyze_optical.py \
   --exposure-ms 1.0 --host-refresh-hz 60 --device-refresh-hz 120 \
   --json-out "$RUN/optical.json" --markdown-out "$RUN/optical.md"
 ```
+
+> **注意**：这条路径的 `source_kind` 是 `luminance-csv`、
+> `evidence_class` 是 `synthetic-luminance-series`、`gate_4a_qualifies` 是 `false`，
+> 即使数值落在通过区间，`verdict` 也只会被降级为 `NON_AUTHORITATIVE_SYNTHETIC`，
+> **永远不会产出 Gate 4A 的权威 `PASS`**。正式结论必须回到 1.4 的 `--video` 路径。
 
 ---
 
@@ -138,6 +160,8 @@ python3 probes/gate4a/scripts/validate_records.py \
 它覆盖 60 / 90 / 120 Hz × {40 KiB P 帧, 600 KiB VBV 封顶 IDR} 的分片 / 调度 / 重组
 端到端软件耗时与吞吐，以及 `0x05` 四时间戳校时在对称 / 不对称时延与漂移下的
 偏移 / RTT / 漂移 / `RTT/2` 误差上界。**不含** USB、编码、解码、渲染与光学项。
+其中 `kVbvCapBytes = 600000` 是**标称 ~600 KiB 的单帧码控预算上限**
+（600 000 B / 12 288 B = 48.8 → 49 分片），不是精确的 600 KiB（614 400 B）。
 
 真机分阶段耗时来自设备诊断快照与 Host 桥接日志，用第 3 节的解析器汇总。
 
@@ -197,8 +221,15 @@ python3 probes/gate4a/scripts/analyze_soak.py \
 - `state` 是否为 `EVALUATED`（`duration_satisfied` 必须为 true）；
 - `metrics.rx_fps` / `metrics.render_fps` 的 P50 / P95 是否贴近 120；
 - `drop_rate.from_counters_pct` 与 `drop_rate.reported_p95_pct`；
+- `drop_rate.host_frames_rejected_total` / `host_frames_dropped_backlog_total` /
+  `host_write_timeouts_total` / `host_bulk_errors_total` 是**计数器累计总量**（按增量求和，
+  `curr < prev` 视为重连复位），不是每行相加；不要期待它们有 P50/P95。
 - `memory_trend.rss_slope_kb_per_min`（持续增长说明有泄漏）；
 - `fps_stability.host_state_streaming_ratio`（应为 1.0）。
+
+`--cpu-log` 的 `ts` 必须是 ISO-8601 字符串或**数值秒**，且整份日志格式统一；
+时间戳缺失 / 无法解析 / 格式混杂 / 跨度为 0 时 `rss_slope_kb_per_min` 为 `null`
+并在 `notes` 写明原因（不会静默假定 1 sample/s）。
 
 ---
 

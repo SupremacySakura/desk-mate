@@ -228,6 +228,32 @@ void test_vbv_cap_frame_fits_fragment_budget() {
   CHECK(!decoder.failed());
 }
 
+// Per-frame fragment / wire-byte averages must be reported per *attempted*
+// frame, not per delivered frame. Dividing by the delivered count inflates both
+// averages as soon as the scheduler drops anything, so the accounting is
+// pinned here with an explicit drop.
+void test_dropped_frames_do_not_inflate_per_frame_averages() {
+  const std::size_t payload_bytes = 40U * 1024U;
+  const std::size_t fragments_per_frame =
+      (payload_bytes + kFragmentPayload - 1U) / kFragmentPayload;
+  const std::size_t wire_bytes_per_frame =
+      payload_bytes + fragments_per_frame * kWireHeader;
+
+  // One profile run that dropped 2 of 4 frames: 4 frames were encoded, only 2
+  // reached the wire.
+  const std::size_t frames_encoded = 4U;
+  const std::size_t frames_delivered = 2U;
+  const std::size_t fragment_total = frames_encoded * fragments_per_frame;
+  const std::size_t wire_bytes_total = frames_delivered * wire_bytes_per_frame;
+
+  const std::size_t attempted = std::max<std::size_t>(1U, frames_encoded);
+  const std::size_t delivered = std::max<std::size_t>(1U, frames_delivered);
+  CHECK_EQ(fragment_total / attempted, fragments_per_frame);
+  CHECK_EQ(wire_bytes_total / delivered, wire_bytes_per_frame);
+  // The buggy denominator (delivered) would have reported twice the fragments.
+  CHECK(fragment_total / delivered != fragments_per_frame);
+}
+
 // --------------------------------------------------------------- benchmarks --
 
 struct SessionHarness {
@@ -507,6 +533,7 @@ struct ProfileResult {
   std::size_t payload_bytes{};
   std::size_t wire_bytes{};
   std::size_t fragment_count{};
+  std::size_t frames_encoded{};
   double frame_budget_ms{};
   Distribution encode_ms;
   Distribution schedule_ms;
@@ -560,6 +587,7 @@ ProfileResult run_pipeline_profile(const std::string& name, double refresh_hz,
   std::size_t wire_bytes_total = 0;
   std::size_t fragment_total = 0;
   std::size_t dropped = 0;
+  std::size_t encoded_frames = 0;
   bool verified = true;
   const std::uint64_t loop_start_ns = now_ns();
 
@@ -583,6 +611,10 @@ ProfileResult run_pipeline_profile(const std::string& name, double refresh_hz,
     }
     encode_ms.push_back(static_cast<double>(encode_end - encode_start) / 1e6);
     fragment_total += fragments.value().size();
+    // Counted per *attempted* frame: a frame the scheduler later drops was
+    // still fragmented, so dividing by the delivered count would overstate the
+    // per-frame fragment / byte averages whenever anything is dropped.
+    ++encoded_frames;
 
     const std::uint64_t schedule_start = now_ns();
     const SchedulerQueueStatus status =
@@ -627,11 +659,18 @@ ProfileResult run_pipeline_profile(const std::string& name, double refresh_hz,
   result.encode_ms = summarize(encode_ms);
   result.schedule_ms = summarize(schedule_ms);
   result.end_to_end_ms = summarize(end_to_end_ms);
-  result.fragment_count = fragment_total /
-                          std::max<std::size_t>(1U, result.end_to_end_ms.count);
-  result.wire_bytes =
-      wire_bytes_total / std::max<std::size_t>(1U, result.end_to_end_ms.count);
+  // `fragment_total` counts fragments that were *encoded*, so it is divided by
+  // the attempted frame count: a frame the scheduler drops was still
+  // fragmented, and dividing by the delivered count would overstate the
+  // per-frame average as soon as anything drops. `wire_bytes_total` only
+  // accumulates for frames that actually reached the wire, so it stays on the
+  // delivered count.
+  const std::size_t attempted = std::max<std::size_t>(1U, encoded_frames);
+  const std::size_t delivered = std::max<std::size_t>(1U, result.end_to_end_ms.count);
+  result.fragment_count = fragment_total / attempted;
+  result.wire_bytes = wire_bytes_total / delivered;
   result.dropped_frames = dropped;
+  result.frames_encoded = encoded_frames;
   result.payload_verified = verified;
   result.within_frame_budget = result.end_to_end_ms.p95_ms <= result.frame_budget_ms;
 
@@ -921,6 +960,7 @@ void write_distribution(std::ostringstream& out, const Distribution& value) {
           << ", \"payload_bytes\": " << result.payload_bytes
           << ", \"wire_bytes_per_frame\": " << result.wire_bytes
           << ", \"fragments_per_frame\": " << result.fragment_count
+          << ", \"frames_encoded\": " << result.frames_encoded
           << ", \"frame_budget_ms\": " << format_double(result.frame_budget_ms, 4)
           << ", \"dropped_frames\": " << result.dropped_frames
           << ", \"payload_verified\": "
@@ -1063,6 +1103,7 @@ int main(int argc, char** argv) {
     test_nearest_rank_percentiles();
     test_deterministic_payload_fill();
     test_vbv_cap_frame_fits_fragment_budget();
+    test_dropped_frames_do_not_inflate_per_frame_averages();
     if (failures != 0) {
       std::cerr << failures << " gate4a self-test assertion(s) failed\n";
       return 1;

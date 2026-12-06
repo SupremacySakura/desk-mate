@@ -36,6 +36,7 @@ def profile(name: str, refresh_hz: float, payload_bytes: int, fragments: int) ->
         "payload_bytes": payload_bytes,
         "wire_bytes_per_frame": payload_bytes + fragments * 32,
         "fragments_per_frame": fragments,
+        "frames_encoded": 360,
         "frame_budget_ms": 1000.0 / refresh_hz,
         "dropped_frames": 0,
         "payload_verified": True,
@@ -151,9 +152,28 @@ def software_record() -> dict:
     }
 
 
+def video_provenance(camera_fps: float = 240.0, frame_count: int = 5000,
+                     width: int = 1920, height: int = 1080) -> dict:
+    return {
+        "path": "evidence/run/capture.mp4",
+        "sha256": "a" * 64,
+        "width": width,
+        "height": height,
+        "probed_camera_fps": camera_fps,
+        "camera_fps": camera_fps,
+        "frame_count": frame_count,
+        "host_roi": {"x": 120, "y": 180, "width": 260, "height": 260},
+        "device_roi": {"x": 1400, "y": 200, "width": 260, "height": 260},
+    }
+
+
 def optical_record(verdict: str = "PASS", samples: int = 120,
                    p95: float = 20.0, epsilon: Optional[float] = None,
-                   camera_fps: float = 240.0) -> dict:
+                   camera_fps: float = 240.0,
+                   source_kind: str = "video",
+                   evidence_class: str = "real-optical-capture",
+                   gate_4a_qualifies: bool = True,
+                   include_video: bool = True) -> dict:
     terms = {
         "camera_frame_quantization_ms": 1000.0 / camera_fps,
         "exposure_and_rolling_shutter_ms": 2.0,
@@ -165,13 +185,18 @@ def optical_record(verdict: str = "PASS", samples: int = 120,
         epsilon = sum(terms.values())
     return {
         "schema": validator.OPTICAL_SCHEMA,
-        "evidence_class": "real-optical-capture",
+        "source_kind": source_kind,
+        "evidence_class": evidence_class,
+        "gate_4a_qualifies": gate_4a_qualifies,
         "source": "evidence/run/capture.mp4",
+        "video": video_provenance(camera_fps) if include_video else None,
         "camera_fps": camera_fps,
         "frame_count": 5000,
         "capture_duration_ms": 5000 * 1000.0 / camera_fps,
         "host_transitions": samples,
         "device_transitions": samples,
+        "unpaired_host_transitions": 0,
+        "unpaired_device_transitions": 0,
         "paired_samples": samples,
         "min_required_samples": 100,
         "latency": {
@@ -184,7 +209,19 @@ def optical_record(verdict: str = "PASS", samples: int = 120,
             "mean_ms": p95 * 0.9,
         },
         "error_bound": {**terms, "epsilon_ms": epsilon},
+        "epsilon_inputs": {
+            "camera_fps": camera_fps,
+            "exposure_ms": 2.0,
+            "host_refresh_hz": 60.0,
+            "device_refresh_hz": 120.0,
+            "device_response_ms": 0.0,
+        },
+        "max_latency_ms": 250.0,
+        "min_dwell_frames": 2,
+        "threshold_mode": "auto",
+        "threshold_value": None,
         "threshold_ms": 40.0,
+        "schedule_check": None,
         "verdict": verdict,
         "verdict_rule": "N<100 -> INSUFFICIENT_SAMPLES; ...",
     }
@@ -301,6 +338,19 @@ class SoftwareBaselineTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 validator.validate_file(path)
 
+    def test_missing_frames_encoded_is_rejected(self):
+        record = software_record()
+        del record["pipeline_profiles"][0]["frames_encoded"]
+        with self.assertRaises(ValueError) as context:
+            validator.validate_software_baseline(record, Path("record.json"))
+        self.assertIn("frames_encoded", str(context.exception))
+
+    def test_frames_encoded_above_attempted_is_rejected(self):
+        record = software_record()
+        record["pipeline_profiles"][0]["frames_encoded"] = 999
+        with self.assertRaises(ValueError):
+            validator.validate_software_baseline(record, Path("record.json"))
+
 
 class OpticalRecordTests(unittest.TestCase):
     # The default terms sum to 31.75 ms, so the PASS band is L_p95 <= 8.25 ms
@@ -359,7 +409,15 @@ class OpticalRecordTests(unittest.TestCase):
         record = optical_record("PASS", 120, 5.0, camera_fps=120.0)
         with self.assertRaises(ValueError) as context:
             validator.validate_optical(record, Path("r"))
-        self.assertIn("240 fps", str(context.exception))
+        self.assertIn("240.0 fps", str(context.exception))
+
+    def test_sub_240fps_declared_camera_fps_is_rejected(self):
+        """The record's own camera_fps is checked even with a 240 fps probe."""
+        record = optical_record("PASS", 120, 5.0, camera_fps=120.0)
+        record["video"]["probed_camera_fps"] = 240.0
+        with self.assertRaises(ValueError) as context:
+            validator.validate_optical(record, Path("r"))
+        self.assertIn("240 fps+ camera", str(context.exception))
 
     def test_epsilon_equal_to_camera_frame_is_rejected(self):
         record = optical_record("PASS", 120, 20.0)
@@ -393,6 +451,250 @@ class OpticalRecordTests(unittest.TestCase):
         record["verdict"] = "MAYBE"
         with self.assertRaises(ValueError):
             validator.validate_optical(record, Path("r"))
+
+    def test_synthetic_series_record_is_accepted_as_non_authoritative(self):
+        record = optical_record(
+            "NON_AUTHORITATIVE_SYNTHETIC",
+            120,
+            5.0,
+            source_kind="luminance-csv",
+            evidence_class="synthetic-luminance-series",
+            gate_4a_qualifies=False,
+            include_video=False,
+        )
+        validator.validate_optical(record, Path("r"))
+
+    def test_synthetic_series_claiming_pass_is_rejected(self):
+        record = optical_record(
+            "PASS",
+            120,
+            5.0,
+            source_kind="luminance-csv",
+            evidence_class="synthetic-luminance-series",
+            gate_4a_qualifies=False,
+            include_video=False,
+        )
+        with self.assertRaises(ValueError) as context:
+            validator.validate_optical(record, Path("r"))
+        self.assertIn("never claim an authoritative Gate 4A PASS", str(context.exception))
+
+    def test_synthetic_series_must_not_claim_gate_qualification(self):
+        record = optical_record(
+            "NON_AUTHORITATIVE_SYNTHETIC",
+            120,
+            5.0,
+            source_kind="luminance-json",
+            evidence_class="synthetic-luminance-series",
+            gate_4a_qualifies=True,
+            include_video=False,
+        )
+        with self.assertRaises(ValueError) as context:
+            validator.validate_optical(record, Path("r"))
+        self.assertIn("gate_4a_qualifies", str(context.exception))
+
+    def test_csv_relabelled_as_a_real_capture_is_rejected(self):
+        record = optical_record(
+            "PASS",
+            120,
+            5.0,
+            source_kind="luminance-csv",
+            evidence_class="real-optical-capture",
+            include_video=False,
+        )
+        with self.assertRaises(ValueError) as context:
+            validator.validate_optical(record, Path("r"))
+        self.assertIn("source_kind 'video'", str(context.exception))
+
+    def test_real_capture_without_video_provenance_is_rejected(self):
+        record = optical_record("PASS", 120, 5.0, include_video=False)
+        with self.assertRaises(ValueError) as context:
+            validator.validate_optical(record, Path("r"))
+        self.assertIn("video", str(context.exception))
+
+    def test_real_capture_without_sha256_is_rejected(self):
+        record = optical_record("PASS", 120, 5.0)
+        del record["video"]["sha256"]
+        with self.assertRaises(ValueError) as context:
+            validator.validate_optical(record, Path("r"))
+        self.assertIn("sha256", str(context.exception))
+
+    def test_real_capture_with_short_sha256_is_rejected(self):
+        record = optical_record("PASS", 120, 5.0)
+        record["video"]["sha256"] = "abc"
+        with self.assertRaises(ValueError):
+            validator.validate_optical(record, Path("r"))
+
+    def test_real_capture_with_roi_outside_the_frame_is_rejected(self):
+        record = optical_record("PASS", 120, 5.0)
+        record["video"]["device_roi"] = {
+            "x": 1900, "y": 1000, "width": 260, "height": 260,
+        }
+        with self.assertRaises(ValueError) as context:
+            validator.validate_optical(record, Path("r"))
+        self.assertIn("does not fit", str(context.exception))
+
+    def test_real_capture_with_sub_240fps_probe_is_rejected(self):
+        record = optical_record("PASS", 120, 5.0)
+        record["video"]["probed_camera_fps"] = 120.0
+        with self.assertRaises(ValueError) as context:
+            validator.validate_optical(record, Path("r"))
+        self.assertIn("probed camera frame rate", str(context.exception))
+
+    def test_video_frame_count_must_match_the_analysis(self):
+        record = optical_record("PASS", 120, 5.0)
+        record["video"]["frame_count"] = 1234
+        with self.assertRaises(ValueError) as context:
+            validator.validate_optical(record, Path("r"))
+        self.assertIn("frame_count", str(context.exception))
+
+    def test_zero_exposure_is_rejected(self):
+        record = optical_record("PASS", 120, 5.0)
+        record["epsilon_inputs"]["exposure_ms"] = 0.0
+        with self.assertRaises(ValueError) as context:
+            validator.validate_optical(record, Path("r"))
+        self.assertIn("exposure_ms must be > 0", str(context.exception))
+
+    def test_unphysical_refresh_rate_is_rejected(self):
+        for key in ("host_refresh_hz", "device_refresh_hz"):
+            record = optical_record("PASS", 120, 5.0)
+            record["epsilon_inputs"][key] = 1000.0
+            with self.assertRaises(ValueError) as context:
+                validator.validate_optical(record, Path("r"))
+            self.assertIn(key, str(context.exception))
+
+    def test_missing_epsilon_inputs_is_rejected(self):
+        record = optical_record("PASS", 120, 5.0)
+        del record["epsilon_inputs"]
+        with self.assertRaises(ValueError) as context:
+            validator.validate_optical(record, Path("r"))
+        self.assertIn("epsilon_inputs", str(context.exception))
+
+    def test_oversized_latency_window_is_rejected(self):
+        record = optical_record("PASS", 120, 5.0)
+        record["max_latency_ms"] = 5000.0
+        with self.assertRaises(ValueError) as context:
+            validator.validate_optical(record, Path("r"))
+        self.assertIn("max_latency_ms", str(context.exception))
+
+    def test_threshold_mode_must_be_declared(self):
+        record = optical_record("PASS", 120, 5.0)
+        record["threshold_mode"] = "guess"
+        with self.assertRaises(ValueError) as context:
+            validator.validate_optical(record, Path("r"))
+        self.assertIn("threshold_mode", str(context.exception))
+
+    def test_auto_threshold_must_not_carry_a_value(self):
+        record = optical_record("PASS", 120, 5.0)
+        record["threshold_value"] = 10.0
+        with self.assertRaises(ValueError):
+            validator.validate_optical(record, Path("r"))
+
+    def test_explicit_threshold_must_carry_a_value(self):
+        record = optical_record("PASS", 120, 5.0)
+        record["threshold_mode"] = "explicit"
+        with self.assertRaises(ValueError):
+            validator.validate_optical(record, Path("r"))
+
+    def test_unknown_source_kind_is_rejected(self):
+        record = optical_record("PASS", 120, 5.0)
+        record["source_kind"] = "telepathy"
+        with self.assertRaises(ValueError) as context:
+            validator.validate_optical(record, Path("r"))
+        self.assertIn("source_kind", str(context.exception))
+
+
+class SyntheticLuminanceAttackTests(unittest.TestCase):
+    """Regression for the PR #10 blocker.
+
+    The analyzer used to label a `--luminance-csv` run as
+    `real-optical-capture` with `verdict: PASS` and `epsilon: 8.25 ms`, and the
+    validator waved it through. Both halves must now be blocked.
+    """
+
+    def test_validator_blocks_the_attack_record(self):
+        record = optical_record(
+            "PASS",
+            120,
+            5.0,
+            source_kind="luminance-csv",
+            evidence_class="real-optical-capture",
+            gate_4a_qualifies=True,
+            include_video=False,
+        )
+        with self.assertRaises(ValueError):
+            validator.validate_optical(record, Path("r"))
+
+    def test_validator_cli_blocks_the_attack_record(self):
+        record = optical_record(
+            "PASS",
+            120,
+            5.0,
+            source_kind="luminance-csv",
+            evidence_class="real-optical-capture",
+            gate_4a_qualifies=True,
+            include_video=False,
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "attack.json"
+            path.write_text(json.dumps(record), encoding="utf-8")
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    str(PROBE_ROOT / "scripts" / "validate_records.py"),
+                    str(path),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("record validation failed", result.stderr)
+
+    def test_end_to_end_analyzer_then_validator_is_blocked(self):
+        """The full attack chain: analyzer CLI output fed into the validator."""
+        analyzer = PROBE_ROOT / "scripts" / "analyze_optical.py"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            csv_path = root / "luma.csv"
+            rows = ["frame,host,device"]
+            host = []
+            device = []
+            frames = int(14_000.0 * 240.0 / 1000.0) + 1
+            for frame in range(frames):
+                time_ms = frame * 1000.0 / 240.0
+                host_level = int(time_ms // 150.0) % 2
+                device_level = int((time_ms - 12.0) // 150.0) % 2
+                host.append(255.0 * host_level)
+                device.append(255.0 * device_level)
+            for index, (host_value, device_value) in enumerate(zip(host, device)):
+                rows.append(f"{index},{host_value},{device_value}")
+            csv_path.write_text("\n".join(rows) + "\n", encoding="utf-8")
+            json_out = root / "optical.json"
+            analysis = subprocess.run(
+                [
+                    sys.executable,
+                    str(analyzer),
+                    "--luminance-csv",
+                    str(csv_path),
+                    "--camera-fps",
+                    "240",
+                    "--exposure-ms",
+                    "0",
+                    "--host-refresh-hz",
+                    "1000",
+                    "--device-refresh-hz",
+                    "1000",
+                    "--max-latency-ms",
+                    "40",
+                    "--json-out",
+                    str(json_out),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(analysis.returncode, 1, analysis.stdout)
+            self.assertFalse(json_out.exists())
 
 
 class SoakRecordTests(unittest.TestCase):

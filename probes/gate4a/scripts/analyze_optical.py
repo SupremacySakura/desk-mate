@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import json
 import math
 import shutil
@@ -43,17 +44,38 @@ import subprocess
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Iterable, Sequence
+from typing import Iterable, Optional, Sequence
 
 SCHEMA = "deskmate.gate4a.optical.v1"
 THRESHOLD_MS = 40.0
 MIN_SAMPLES = 100
+MIN_CAMERA_FPS = 240.0
+
+# Physical plausibility windows. They exist so that a caller cannot shrink
+# `epsilon` (and therefore manufacture a `PASS`) by feeding the analyzer a
+# physically impossible capture setup such as `--exposure-ms 0` or
+# `--host-refresh-hz 1000`.
+MIN_REFRESH_HZ = 24.0
+MAX_REFRESH_HZ = 500.0
+MAX_LATENCY_MS_LIMIT = 1000.0
+
+SOURCE_KIND_VIDEO = "video"
+SOURCE_KIND_CSV = "luminance-csv"
+SOURCE_KIND_JSON = "luminance-json"
+SOURCE_KIND_NONE = "none"
+
+EVIDENCE_REAL = "real-optical-capture"
+EVIDENCE_SYNTHETIC = "synthetic-luminance-series"
+EVIDENCE_UNAVAILABLE = "unavailable"
 
 VERDICT_PASS = "PASS"
 VERDICT_FAIL = "FAIL"
 VERDICT_INCONCLUSIVE = "INCONCLUSIVE"
 VERDICT_INSUFFICIENT = "INSUFFICIENT_SAMPLES"
 VERDICT_NOT_EVALUATED = "NOT_EVALUATED"
+# A pre-extracted luminance series can never close Gate 4A, so a would-be PASS
+# is downgraded to this non-authoritative verdict instead of `PASS`.
+VERDICT_NON_AUTHORITATIVE = "NON_AUTHORITATIVE_SYNTHETIC"
 
 
 # --------------------------------------------------------------------- stats --
@@ -173,13 +195,42 @@ def compute_error_bound(
 
     ``subframe_fraction`` must be in ``[0, 1]``; ``0.5`` charges half a camera
     frame, which is the largest residual after the frame quantization term.
+
+    The physical windows are enforced here rather than only in the CLI so that
+    no caller -- library, CLI or test -- can shrink ``epsilon`` with an
+    impossible setup. A real camera exposure is strictly positive and can never
+    exceed one frame interval (``1000 / fps``); a display refresh rate outside
+    ``[24, 500]`` Hz does not describe a panel.
     """
     if camera_fps <= 0:
         raise ValueError("camera_fps must be positive")
-    if host_refresh_hz <= 0 or device_refresh_hz <= 0:
-        raise ValueError("display refresh rates must be positive")
-    if exposure_ms < 0 or device_response_ms < 0:
-        raise ValueError("exposure and response allowances must be non-negative")
+    if camera_fps < MIN_CAMERA_FPS:
+        raise ValueError(
+            f"ADR 0007 requires a {MIN_CAMERA_FPS:.0f} fps+ camera, got {camera_fps}"
+        )
+    for label, refresh_hz in (
+        ("host_refresh_hz", host_refresh_hz),
+        ("device_refresh_hz", device_refresh_hz),
+    ):
+        if not MIN_REFRESH_HZ <= refresh_hz <= MAX_REFRESH_HZ:
+            raise ValueError(
+                f"{label} must be within the physical "
+                f"[{MIN_REFRESH_HZ:.0f}, {MAX_REFRESH_HZ:.0f}] Hz window, "
+                f"got {refresh_hz}"
+            )
+    if exposure_ms <= 0:
+        raise ValueError(
+            "exposure_ms must be > 0: a real camera exposure cannot be zero, "
+            "and charging 0 ms would understate epsilon"
+        )
+    max_exposure_ms = 1000.0 / camera_fps
+    if exposure_ms > max_exposure_ms + 1e-9:
+        raise ValueError(
+            f"exposure_ms must not exceed one camera frame interval "
+            f"({max_exposure_ms:.6f} ms at {camera_fps} fps), got {exposure_ms}"
+        )
+    if device_response_ms < 0:
+        raise ValueError("device_response_ms must be non-negative")
     if not 0.0 <= subframe_fraction <= 1.0:
         raise ValueError("subframe_fraction must be in [0, 1]")
 
@@ -269,19 +320,44 @@ def detect_transitions(
     return transitions
 
 
+@dataclass(frozen=True)
+class PairingResult:
+    """Paired latencies plus the counts that did **not** pair.
+
+    ``unpaired_host_transitions`` / ``unpaired_device_transitions`` are reported
+    because a silently dropped transition is exactly how a missed device edge
+    turns into a wrong latency sample.
+    """
+
+    latencies_ms: list[float]
+    unpaired_host_transitions: int
+    unpaired_device_transitions: int
+
+    @property
+    def paired(self) -> int:
+        return len(self.latencies_ms)
+
+
 def pair_transitions(
     host: Sequence[Transition],
     device: Sequence[Transition],
     camera_fps: float,
     max_latency_ms: float,
-) -> list[float]:
+) -> PairingResult:
     """Pair each host transition with the next same-polarity device transition.
 
     Pairing is strictly forward in time and same-polarity: a host white->black
     step must be matched with the device's white->black step, never with the
-    opposite edge. An unpaired host transition is dropped, which reduces N and
-    can only move the verdict towards ``INSUFFICIENT_SAMPLES`` /
-    ``INCONCLUSIVE`` -- never towards a false ``PASS``.
+    opposite edge.
+
+    A host transition may only claim a device transition that happens *before
+    the next same-polarity host transition*. Without that bound a missed device
+    edge lets host edge #1 borrow host edge #2's device response and silently
+    report a latency that never happened.
+
+    An unpaired host transition is dropped, which reduces N and can only move
+    the verdict towards ``INSUFFICIENT_SAMPLES`` / ``INCONCLUSIVE`` -- never
+    towards a false ``PASS``.
     """
     if camera_fps <= 0:
         raise ValueError("camera_fps must be positive")
@@ -294,9 +370,22 @@ def pair_transitions(
     for bucket in device_by_polarity.values():
         bucket.sort(key=lambda item: item.frame_index)
 
+    ordered_host = sorted(host, key=lambda item: item.frame_index)
+    # Upper bound per host transition: the next same-polarity host edge. A
+    # device edge at or after it belongs to that later host transition.
+    next_same_polarity: list[Optional[int]] = []
+    for index in range(len(ordered_host)):
+        limit: Optional[int] = None
+        for follower in ordered_host[index + 1 :]:
+            if follower.rising == ordered_host[index].rising:
+                limit = follower.frame_index
+                break
+        next_same_polarity.append(limit)
+
     latencies: list[float] = []
     used: dict[bool, set[int]] = {True: set(), False: set()}
-    for host_transition in sorted(host, key=lambda item: item.frame_index):
+    for position, host_transition in enumerate(ordered_host):
+        limit_frame = next_same_polarity[position]
         bucket = device_by_polarity[host_transition.rising]
         consumed = used[host_transition.rising]
         for candidate in bucket:
@@ -304,13 +393,22 @@ def pair_transitions(
                 continue
             if candidate.frame_index in consumed:
                 continue
+            if limit_frame is not None and candidate.frame_index >= limit_frame:
+                # Would borrow the next host transition's device response.
+                break
             latency_ms = candidate.time_ms - host_transition.time_ms
             if latency_ms > max_latency_ms:
                 break
             consumed.add(candidate.frame_index)
             latencies.append(latency_ms)
             break
-    return latencies
+
+    paired_device = len(used[True]) + len(used[False])
+    return PairingResult(
+        latencies_ms=latencies,
+        unpaired_host_transitions=len(ordered_host) - len(latencies),
+        unpaired_device_transitions=len(device) - paired_device,
+    )
 
 
 # ------------------------------------------------------------------- loading --
@@ -318,15 +416,26 @@ def pair_transitions(
 
 @dataclass
 class LuminanceSeries:
+    """Two ROI mean-luminance series plus how they were obtained.
+
+    ``source_kind`` is the security-relevant field: only ``"video"`` may ever
+    be reported as ``real-optical-capture``. A CSV / JSON series is a
+    pre-extracted -- and therefore synthetic or unverified -- input.
+    """
+
     host: list[float] = field(default_factory=list)
     device: list[float] = field(default_factory=list)
     source: str = ""
-    camera_fps: float | None = None
+    camera_fps: Optional[float] = None
+    source_kind: str = SOURCE_KIND_NONE
+    video: Optional[dict] = None
 
 
 def load_luminance_csv(path: Path, camera_fps: float) -> LuminanceSeries:
     """Load ``frame,host,device`` (or ``frame,host`` / ``host,device``) rows."""
-    series = LuminanceSeries(source=str(path), camera_fps=camera_fps)
+    series = LuminanceSeries(
+        source=str(path), camera_fps=camera_fps, source_kind=SOURCE_KIND_CSV
+    )
     with path.open(newline="", encoding="utf-8") as handle:
         reader = csv.DictReader(handle)
         if reader.fieldnames is None:
@@ -352,7 +461,7 @@ def load_luminance_csv(path: Path, camera_fps: float) -> LuminanceSeries:
     return series
 
 
-def load_luminance_json(path: Path, camera_fps: float | None) -> LuminanceSeries:
+def load_luminance_json(path: Path, camera_fps: Optional[float]) -> LuminanceSeries:
     """Load ``{"camera_fps": ..., "host": [...], "device": [...]}``."""
     payload = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(payload, dict):
@@ -360,7 +469,9 @@ def load_luminance_json(path: Path, camera_fps: float | None) -> LuminanceSeries
     fps = payload.get("camera_fps", camera_fps)
     if fps is None:
         raise ValueError(f"{path}: camera_fps missing and not supplied on the CLI")
-    series = LuminanceSeries(source=str(path), camera_fps=float(fps))
+    series = LuminanceSeries(
+        source=str(path), camera_fps=float(fps), source_kind=SOURCE_KIND_JSON
+    )
     for key, target in (("host", series.host), ("device", series.device)):
         values = payload.get(key)
         if not isinstance(values, list):
@@ -383,7 +494,7 @@ def _parse_roi(text: str) -> tuple[int, int, int, int]:
     return x, y, width, height
 
 
-def _probe_video_geometry(binary: str, path: Path) -> tuple[int, int, float | None]:
+def _probe_video_geometry(binary: str, path: Path) -> tuple[int, int, Optional[float]]:
     """Read the real coded width/height (and frame rate) with ``ffprobe``.
 
     The ROI cannot be used to infer the frame size: any pixel outside the ROI
@@ -423,7 +534,7 @@ def _probe_video_geometry(binary: str, path: Path) -> tuple[int, int, float | No
     stream = streams[0]
     width = int(stream["width"])
     height = int(stream["height"])
-    fps: float | None = None
+    fps: Optional[float] = None
     rate = stream.get("avg_frame_rate")
     if isinstance(rate, str) and "/" in rate:
         numerator, denominator = rate.split("/", 1)
@@ -436,12 +547,25 @@ def _probe_video_geometry(binary: str, path: Path) -> tuple[int, int, float | No
     return width, height, fps
 
 
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _roi_json(roi: tuple[int, int, int, int]) -> dict:
+    x, y, width, height = roi
+    return {"x": x, "y": y, "width": width, "height": height}
+
+
 def load_video_luminance(
     path: Path,
     host_roi: tuple[int, int, int, int],
     device_roi: tuple[int, int, int, int],
-    camera_fps: float | None,
-    ffmpeg: str | None = None,
+    camera_fps: Optional[float],
+    ffmpeg: Optional[str] = None,
 ) -> LuminanceSeries:
     """Decode a 240 fps+ recording into two ROI mean-luminance series.
 
@@ -462,7 +586,12 @@ def load_video_luminance(
     fps = camera_fps if camera_fps is not None else probed_fps
     if fps is None or fps <= 0:
         raise ValueError(
- f"{path}: could not determine the camera frame rate; pass --camera-fps"
+            f"{path}: could not determine the camera frame rate; pass --camera-fps"
+        )
+    if fps < MIN_CAMERA_FPS:
+        raise ValueError(
+            f"{path}: ADR 0007 requires a {MIN_CAMERA_FPS:.0f} fps+ recording, "
+            f"got {fps} fps"
         )
 
     for label, roi in (("host", host_roi), ("device", device_roi)):
@@ -493,7 +622,9 @@ def load_video_luminance(
     process = subprocess.Popen(command, stdout=subprocess.PIPE)
     assert process.stdout is not None
 
-    series = LuminanceSeries(source=str(path), camera_fps=fps)
+    series = LuminanceSeries(
+        source=str(path), camera_fps=fps, source_kind=SOURCE_KIND_VIDEO
+    )
     frame_bytes = width * height
     try:
         while True:
@@ -507,6 +638,17 @@ def load_video_luminance(
         process.wait()
     if not series.host:
         raise ValueError(f"{path}: no frames decoded")
+    series.video = {
+        "path": str(path),
+        "sha256": _sha256_file(path),
+        "width": width,
+        "height": height,
+        "probed_camera_fps": probed_fps,
+        "camera_fps": fps,
+        "frame_count": len(series.host),
+        "host_roi": _roi_json(host_roi),
+        "device_roi": _roi_json(device_roi),
+    }
     return series
 
 
@@ -525,6 +667,80 @@ def _roi_mean(frame: bytes, stride: int, roi: tuple[int, int, int, int]) -> floa
 # ------------------------------------------------------------------ analysis --
 
 
+SCHEDULE_SCHEMA = "deskmate.gate4a.optical-schedule.v1"
+
+
+def cross_check_schedule(path: Path, host_transitions: Sequence[Transition],
+                         camera_fps: float) -> dict:
+    """Compare the detected host transitions with the exported target schedule.
+
+    The schedule is produced by ``target/optical-target.html``. A large shortfall
+    in the detected count usually means the ROI clipped the HUD or the camera
+    dropped frames, and the report must say so instead of quietly reporting a
+    smaller N.
+    """
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(payload, dict):
+        raise ValueError(f"{path}: schedule root must be an object")
+    schema = payload.get("schema")
+    if schema != SCHEDULE_SCHEMA:
+        raise ValueError(
+            f"{path}: schedule schema must be {SCHEDULE_SCHEMA!r}, got {schema!r}"
+        )
+    schedule = payload.get("schedule")
+    if not isinstance(schedule, list) or not schedule:
+        raise ValueError(f"{path}: schedule must be a non-empty list")
+
+    intervals = []
+    for index, entry in enumerate(schedule):
+        if not isinstance(entry, dict):
+            raise ValueError(f"{path}: schedule[{index}] must be an object")
+        value = entry.get("intervalMs")
+        if not isinstance(value, (int, float)) or isinstance(value, bool):
+            raise ValueError(f"{path}: schedule[{index}].intervalMs must be a number")
+        intervals.append(float(value))
+
+    declared = payload.get("transitions")
+    expected_count = int(declared) if isinstance(declared, int) else len(schedule)
+    detected = len(host_transitions)
+
+    detected_intervals = [
+        later.time_ms - earlier.time_ms
+        for earlier, later in zip(host_transitions, host_transitions[1:])
+    ]
+    camera_frame_ms = 1000.0 / camera_fps
+    notes = []
+    if detected < expected_count:
+        notes.append(
+            f"detected {detected} host transitions but the schedule declares "
+            f"{expected_count}; check the ROI for HUD/text overlap or camera "
+            "frame drops"
+        )
+    if detected > expected_count:
+        notes.append(
+            f"detected {detected} host transitions, more than the {expected_count} "
+            "declared by the schedule; check the ROI for reflections or "
+            "rolling-shutter double edges"
+        )
+    return {
+        "path": str(path),
+        "schema": schema,
+        "seed": payload.get("seed"),
+        "declared_transitions": expected_count,
+        "schedule_entries": len(schedule),
+        "detected_host_transitions": detected,
+        "count_matches": detected == expected_count,
+        "schedule_interval_ms": summarize(intervals).to_json()
+        if intervals
+        else None,
+        "detected_interval_ms": summarize(detected_intervals).to_json()
+        if detected_intervals
+        else None,
+        "camera_frame_ms": round(camera_frame_ms, 6),
+        "notes": notes,
+    }
+
+
 def analyze(
     series: LuminanceSeries,
     camera_fps: float,
@@ -533,10 +749,17 @@ def analyze(
     device_refresh_hz: float,
     device_response_ms: float = 0.0,
     max_latency_ms: float = 250.0,
-    threshold: float | None = None,
+    threshold: Optional[float] = None,
     min_dwell_frames: int = 2,
+    schedule_path: Optional[Path] = None,
 ) -> dict:
     """Full optical analysis: transitions -> pairing -> percentiles -> verdict."""
+    if not 0.0 < max_latency_ms <= MAX_LATENCY_MS_LIMIT:
+        raise ValueError(
+            f"max_latency_ms must satisfy 0 < value <= {MAX_LATENCY_MS_LIMIT} ms "
+            f"(a wider window would let a transition pair across an unrelated "
+            f"frame), got {max_latency_ms}"
+        )
     if series.camera_fps is not None and abs(series.camera_fps - camera_fps) > 1e-6:
         raise ValueError(
             f"camera_fps mismatch: series says {series.camera_fps}, CLI says {camera_fps}"
@@ -548,10 +771,10 @@ def analyze(
     device_transitions = detect_transitions(
         series.device, camera_fps, threshold=threshold, min_dwell_frames=min_dwell_frames
     )
-    latencies = pair_transitions(
+    pairing = pair_transitions(
         host_transitions, device_transitions, camera_fps, max_latency_ms
     )
-    distribution = summarize(latencies)
+    distribution = summarize(pairing.latencies_ms)
     error_bound = compute_error_bound(
         camera_fps=camera_fps,
         exposure_ms=exposure_ms,
@@ -559,31 +782,65 @@ def analyze(
         device_refresh_hz=device_refresh_hz,
         device_response_ms=device_response_ms,
     )
+    threshold_mode = "explicit" if threshold is not None else "auto"
+    threshold_value = float(threshold) if threshold is not None else None
     verdict = evaluate_verdict(
         latency_p95_ms=distribution.p95_ms,
         epsilon_ms=error_bound.total_ms,
         sample_count=distribution.count,
     )
+
+    source_kind = series.source_kind or SOURCE_KIND_NONE
+    real_capture = source_kind == SOURCE_KIND_VIDEO
+    evidence_class = EVIDENCE_REAL if real_capture else EVIDENCE_SYNTHETIC
+    # A pre-extracted luminance series can never close Gate 4A: it has no
+    # camera provenance, no frame geometry and no checksum. Never emit `PASS`.
+    gate_4a_qualifies = real_capture
+    if not gate_4a_qualifies and verdict == VERDICT_PASS:
+        verdict = VERDICT_NON_AUTHORITATIVE
+
+    schedule_check = (
+        cross_check_schedule(schedule_path, host_transitions, camera_fps)
+        if schedule_path is not None
+        else None
+    )
+
     return {
         "schema": SCHEMA,
-        "evidence_class": "real-optical-capture"
-        if series.source
-        else "unavailable",
+        "source_kind": source_kind,
+        "evidence_class": evidence_class,
+        "gate_4a_qualifies": gate_4a_qualifies,
         "source": series.source,
+        "video": series.video,
         "camera_fps": camera_fps,
         "frame_count": len(series.host),
         "capture_duration_ms": round(len(series.host) * 1000.0 / camera_fps, 3),
         "host_transitions": len(host_transitions),
         "device_transitions": len(device_transitions),
+        "unpaired_host_transitions": pairing.unpaired_host_transitions,
+        "unpaired_device_transitions": pairing.unpaired_device_transitions,
         "paired_samples": distribution.count,
         "min_required_samples": MIN_SAMPLES,
         "latency": distribution.to_json(),
         "error_bound": error_bound.to_json(),
+        "epsilon_inputs": {
+            "camera_fps": camera_fps,
+            "exposure_ms": exposure_ms,
+            "host_refresh_hz": host_refresh_hz,
+            "device_refresh_hz": device_refresh_hz,
+            "device_response_ms": device_response_ms,
+        },
+        "max_latency_ms": max_latency_ms,
+        "min_dwell_frames": min_dwell_frames,
+        "threshold_mode": threshold_mode,
+        "threshold_value": threshold_value,
         "threshold_ms": THRESHOLD_MS,
+        "schedule_check": schedule_check,
         "verdict": verdict,
         "verdict_rule": (
             "N<100 -> INSUFFICIENT_SAMPLES; L_p95+epsilon<=40ms -> PASS; "
-            "L_p95-epsilon>40ms -> FAIL; otherwise INCONCLUSIVE"
+            "L_p95-epsilon>40ms -> FAIL; otherwise INCONCLUSIVE; a non-video "
+            "source never yields an authoritative PASS"
         ),
     }
 
@@ -595,14 +852,22 @@ def render_markdown(report: dict) -> str:
         "# Gate 4A optical latency report",
         "",
         f"- Source: `{report['source']}`",
+        f"- Source kind: `{report['source_kind']}`",
         f"- Evidence class: `{report['evidence_class']}`",
+        f"- Gate 4A qualifies: `{report['gate_4a_qualifies']}`",
         f"- Camera frame rate: `{report['camera_fps']} fps`",
         f"- Frames analysed: `{report['frame_count']}` "
         f"(`{report['capture_duration_ms']} ms`)",
         f"- Host transitions: `{report['host_transitions']}`",
         f"- Device transitions: `{report['device_transitions']}`",
+        f"- Unpaired host transitions: `{report['unpaired_host_transitions']}`",
+        f"- Unpaired device transitions: `{report['unpaired_device_transitions']}`",
         f"- Paired samples N: `{report['paired_samples']}` "
         f"(required `>= {report['min_required_samples']}`)",
+        f"- Pairing window: `{report['max_latency_ms']} ms`",
+        f"- threshold_mode: `{report['threshold_mode']}`",
+        f"- threshold_value: `{report['threshold_value']}`",
+        f"- min_dwell_frames: `{report['min_dwell_frames']}`",
         "",
         "## Photon latency",
         "",
@@ -625,6 +890,35 @@ def render_markdown(report: dict) -> str:
         f"| sub-frame uncertainty | {bound['subframe_uncertainty_ms']:.3f} |",
         f"| **epsilon** | **{bound['epsilon_ms']:.3f}** |",
         "",
+    ]
+    video = report.get("video")
+    if video:
+        lines += [
+            "## Camera recording provenance",
+            "",
+            f"- Path: `{video['path']}`",
+            f"- SHA-256: `{video['sha256']}`",
+            f"- Frame geometry: `{video['width']}x{video['height']}`",
+            f"- Probed camera fps: `{video['probed_camera_fps']}`",
+            f"- Frames decoded: `{video['frame_count']}`",
+            f"- Host ROI: `{video['host_roi']}`",
+            f"- Device ROI: `{video['device_roi']}`",
+            "",
+        ]
+    schedule = report.get("schedule_check")
+    if schedule:
+        lines += [
+            "## Target schedule cross-check",
+            "",
+            f"- Schedule: `{schedule['path']}` (seed `{schedule['seed']}`)",
+            f"- Declared transitions: `{schedule['declared_transitions']}`",
+            f"- Detected host transitions: `{schedule['detected_host_transitions']}`",
+            f"- Count matches: `{schedule['count_matches']}`",
+        ]
+        for note in schedule["notes"]:
+            lines.append(f"- Note: {note}")
+        lines.append("")
+    lines += [
         "## Verdict",
         "",
         f"- Threshold: `{report['threshold_ms']} ms`",
@@ -632,27 +926,44 @@ def render_markdown(report: dict) -> str:
         f"- **Verdict: `{report['verdict']}`**",
         "",
     ]
+    if not report["gate_4a_qualifies"]:
+        lines += [
+            "> This report came from a pre-extracted luminance series, not a "
+            "camera recording. It is a synthetic / unverified trial run and "
+            "cannot produce an authoritative Gate 4A `PASS`.",
+            "",
+        ]
     return "\n".join(lines)
 
 
 def build_not_evaluated(reason: str) -> dict:
     return {
         "schema": SCHEMA,
+        "source_kind": SOURCE_KIND_NONE,
         "evidence_class": "not-evaluated",
+        "gate_4a_qualifies": False,
         "source": "",
+        "video": None,
         "verdict": VERDICT_NOT_EVALUATED,
         "reason": reason,
         "paired_samples": 0,
         "min_required_samples": MIN_SAMPLES,
+        "threshold_mode": "auto",
+        "threshold_value": None,
         "threshold_ms": THRESHOLD_MS,
     }
 
 
-def main(argv: Sequence[str] | None = None) -> int:
+def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--video", type=Path, help="240 fps+ camera recording")
     parser.add_argument("--luminance-csv", type=Path)
     parser.add_argument("--luminance-json", type=Path)
+    parser.add_argument(
+        "--schedule-json",
+        type=Path,
+        help="schedule exported by target/optical-target.html for cross-checking",
+    )
     parser.add_argument("--host-roi", help="'x,y,w,h' ROI on the host display")
     parser.add_argument("--device-roi", help="'x,y,w,h' ROI on the device panel")
     parser.add_argument("--camera-fps", type=float, default=None)
@@ -703,6 +1014,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             max_latency_ms=args.max_latency_ms,
             threshold=args.threshold,
             min_dwell_frames=args.min_dwell_frames,
+            schedule_path=args.schedule_json,
         )
     except (OSError, ValueError, RuntimeError, json.JSONDecodeError) as error:
         print(f"optical analysis failed: {error}", file=sys.stderr)
