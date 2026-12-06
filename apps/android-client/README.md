@@ -55,6 +55,8 @@ app/src/main/cpp/accessory_io.cpp               fd 借用 + POLLIN 门控 + 无�
 app/src/main/cpp/client_engine.cpp              DeviceSession、工作模式热切换、原始 HID/触控板直通、Touch Bar 协议与音频空闲回收
 app/src/main/cpp/video_decoder.cpp              AMediaCodec 双线程低延迟解码 → Surface
 app/src/main/java/.../AccessoryLink.java        USB 权限、主机序列号识别、主动断开与 handle 所有权
+app/src/main/java/.../BackgroundAudioKeeper.java 后台音频保活状态协调器（仅音频串流期间激活，对齐鸿蒙端）
+app/src/main/java/.../BackgroundAudioService.java mediaPlayback 前台服务、MediaSession 媒体通知与 PARTIAL_WAKE_LOCK
 app/src/main/java/.../DeviceLayout.java         平板/手机形态判断、竖屏/自动横屏、键鼠模式沉浸横屏与安全区视口计算
 app/src/main/java/.../UiModels.java             UI 状态、工作模式与主机历史模型、指针/滚动倍率编码与橡皮筋阻尼工具
 app/src/main/java/.../MainActivity.java         统一顶栏导航、副屏/键鼠热切换、主机历史持久化与 5 级退避自动重连
@@ -99,6 +101,7 @@ SVG 保持 24 × 24 viewBox 与 1.5 描边；生成器按实际显示尺寸补�
 - 全屏可拖拽 HUD 与诊断遥测：全屏 HUD 支持 1:1 跟手拖拽、橡皮筋越界阻尼、`VelocityTracker` 惯性吸附左右边缘（自动避让右上角遥测胶囊）与 3.5 秒闲置淡出，展开后可一键返回主页、切换横竖屏或热切至键鼠模式；双行遥测胶囊与 15 项诊断页实时展示 **Rx / Rd FPS**、**实时丢帧率（%）**、**码率**、**USB 链路 RTT（ms）**、**硬解耗时（ms）**、**协商分辨率**、**工作模式**、**触控后端**与**本机电量（%）**。
 - 统一首页与最近主机记录：顶部导航统一为 4 页（首页 / 设置 / 诊断 / 关于），连接后首页展示活跃主机主卡与工作模式选择卡（扩展副屏 / 键盘与触控板），等待连接时折叠展示 3 步连接指引；本地自动去重持久化最近连接主机（含 `dm:v1:<os>:<hash16>` 稳定身份标识），支持长按删除。
 - 键盘与触控板模式（对齐鸿蒙版）：通过 `NativeBridge.setWorkMode()` 与扩展副屏不断开 USB 热切换，支持平板「键鼠 / 键盘 / 触控」三态与手机「键盘 / 触控」二态布局、顶栏调校抽屉（Mac/Win 键位 + 指针/滚动倍率）、Canvas 自绘键盘（零 View 树 diff、双击锁定修饰键/`fn`）、75 ms 击键掌压抑制与 9 dp 边缘防误触多点触控板，以及独立隔离渲染的深色 OLED 跨平台 Touch Bar（45 ms 状态轮询、后台封面解码与流光配色、30 fps 12 频段频谱、60 fps 粒子流光滑条与 5%/25% 棘轮触觉反馈）。
+- 后台音频保活（对齐鸿蒙版）：在 `AndroidManifest.xml` 声明 `FOREGROUND_SERVICE_MEDIA_PLAYBACK`、`WAKE_LOCK` 与 `mediaPlayback` 类型 `BackgroundAudioService`，并由 `BackgroundAudioKeeper` 绑定 `engine.audioActive` 状态；仅在电脑音频路由处于活跃推流期间（含副屏与键鼠模式）启动前台服务、`MediaSession` 媒体通知与 `PARTIAL_WAKE_LOCK` 以维持后台及熄屏播放，音频空闲 3 秒关闭 `AAudio` 或断开 USB 时自动停止服务并释放唤醒锁（Android 13+ 首次开启音频路由时按需申请通知权限，Android 12+ 后台限制触发时于返回前台自动补启）。
 
 ## 已知边界
 

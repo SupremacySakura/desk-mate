@@ -1,11 +1,13 @@
 package dev.deskmate.client;
 
+import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageInfo;
+import android.content.pm.PackageManager;
 import android.content.res.Configuration;
 import android.graphics.Color;
 import android.graphics.Typeface;
@@ -57,6 +59,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private static final String KEY_TRACKPAD_SPEED = "deskMateTrackpadSpeed";
     private static final String KEY_TRACKPAD_SCROLL_SPEED = "deskMateTrackpadScrollSpeed";
     private static final String KEY_RECENT_HOSTS = "deskMateRecentHosts";
+    private static final String KEY_ASKED_NOTIF_PERMISSION = "deskMateAskedNotifPermission";
+    private static final int REQ_POST_NOTIFICATIONS = 1001;
 
     private static final long DISPLAY_STALL_TIMEOUT_MS = 4000L;
     private static final long DISPLAY_DISCONNECTED_TIMEOUT_MS = 2000L;
@@ -87,6 +91,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private final DiagnosticsSection diagnosticsSection = new DiagnosticsSection();
 
     private AccessoryLink accessoryLink;
+    private final BackgroundAudioKeeper backgroundAudioKeeper = new BackgroundAudioKeeper();
+    private boolean askedNotificationPermission;
     private long nativeHandle;
     private Surface surface;
     private ParcelFileDescriptor pendingDescriptor;
@@ -426,6 +432,12 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         super.onResume();
         activityResumed = true;
         displayStallSince = 0L;
+        if (link.state == AccessoryLink.State.CONNECTED
+                && engine != null
+                && "streaming".equals(engine.session)
+                && engine.audioActive) {
+            syncBackgroundAudioKeepAlive(true);
+        }
     }
 
     @Override
@@ -670,6 +682,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         engine = null;
         rawEngineJson = "{}";
         applyWindowPreferredRefreshRate(0.0f);
+        syncBackgroundAudioKeepAlive(false);
         syncTouchCapture();
     }
 
@@ -918,6 +931,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         }
         final boolean onKeyboardPage = (page == UiModels.Page.KEYBOARD);
         if (link.state == AccessoryLink.State.CONNECTED && engine != null) {
+            final boolean audioKeepAliveWanted =
+                "streaming".equals(engine.session) && engine.audioActive;
+            syncBackgroundAudioKeepAlive(audioKeepAliveWanted);
             if (onKeyboardPage) {
                 if ("disconnected".equals(engine.session)
                         || "stopped".equals(engine.session)
@@ -1067,12 +1083,37 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 }
             }
             syncTouchCapture();
-        } else if (page == UiModels.Page.DISPLAY) {
-            resetDisplayStallWatchdog();
-            navigate(UiModels.Page.HOME);
-            return;
+        } else {
+            syncBackgroundAudioKeepAlive(false);
+            if (page == UiModels.Page.DISPLAY) {
+                resetDisplayStallWatchdog();
+                navigate(UiModels.Page.HOME);
+                return;
+            }
         }
         renderAll();
+    }
+
+    private void syncBackgroundAudioKeepAlive(boolean active) {
+        if (active && activityResumed && Build.VERSION.SDK_INT >= 33 && !askedNotificationPermission) {
+            if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+                    != PackageManager.PERMISSION_GRANTED) {
+                askedNotificationPermission = true;
+                if (prefs != null && !prefs.getBoolean(KEY_ASKED_NOTIF_PERMISSION, false)) {
+                    prefs.edit().putBoolean(KEY_ASKED_NOTIF_PERMISSION, true).apply();
+                    try {
+                        requestPermissions(
+                            new String[] { Manifest.permission.POST_NOTIFICATIONS },
+                            REQ_POST_NOTIFICATIONS);
+                    } catch (Exception ignored) {
+                    }
+                }
+            } else {
+                askedNotificationPermission = true;
+            }
+        }
+        final String hostName = active ? activeHostIdentity().name : "";
+        backgroundAudioKeeper.sync(this, active, hostName, activityResumed);
     }
 
     private void refreshBatteryLevel(boolean force) {
@@ -2232,6 +2273,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     }
 
     private void stopSession() {
+        syncBackgroundAudioKeepAlive(false);
         if (nativeHandle == 0L) return;
         pendingDescriptor = null;
         NativeBridge.requestStop(nativeHandle);
@@ -2324,6 +2366,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         handler.removeCallbacks(retryAccessory);
         handler.removeCallbacks(autoRotateReconnect);
         clearKeyboardReconnectState();
+        backgroundAudioKeeper.dispose(this);
         if (displayHudController != null) {
             displayHudController.dispose();
         }
