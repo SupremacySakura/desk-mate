@@ -98,12 +98,41 @@ void test_cancel_wakes_eventfd() {
   CHECK(::read(io.wake_fd(), &value, sizeof(value)) == sizeof(value));
 }
 
+void test_async_reader_decouples_read_from_write() {
+  Pipe pipe;
+  CHECK(pipe.read_fd >= 0);
+  deskmate::android::AccessoryIo io(pipe.read_fd);
+  io.start_async_reader();
+
+  // With no inbound data staged, read() must return WouldBlock immediately
+  // without blocking the caller.
+  std::array<std::uint8_t, 64> buffer{};
+  const auto empty = io.read(buffer);
+  CHECK(empty.status == deskmate::protocol::IoStatus::WouldBlock);
+
+  // Pushing inbound data wakes wake_fd() and delivers exact bytes.
+  const std::array<std::uint8_t, 6> payload{10, 20, 30, 40, 50, 60};
+  CHECK(::write(pipe.write_fd, payload.data(), payload.size()) == 6);
+  pollfd wfd{io.wake_fd(), POLLIN, 0};
+  CHECK(::poll(&wfd, 1, 1000) > 0);
+  std::uint64_t wake_val = 0;
+  while (::read(io.wake_fd(), &wake_val, sizeof(wake_val)) > 0) {
+  }
+  const auto got = io.read(buffer);
+  CHECK(got.status == deskmate::protocol::IoStatus::Ok);
+  CHECK(got.bytes == payload.size());
+  CHECK(std::equal(payload.begin(), payload.end(), buffer.begin()));
+
+  io.stop_async_reader();
+}
+
 }  // namespace
 
 int main() {
   test_pollin_gates_read();
   test_partial_write_reports_exact_prefix();
   test_cancel_wakes_eventfd();
+  test_async_reader_decouples_read_from_write();
   if (failures != 0) {
     std::fprintf(stderr, "%d Android I/O test(s) failed\n", failures);
     return 1;

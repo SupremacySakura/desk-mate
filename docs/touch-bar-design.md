@@ -1,6 +1,6 @@
 # DeskMate Touch Bar 协议与架构设计文档
 
-> 状态：**Implemented（Phase 1–4 共享协议、鸿蒙端 UI/NAPI、macOS Host 全播放器 MediaRemote + 16 频段 vDSP FFT、Windows Host SMTC + WinHTTP 多源歌词 + 16 频段 FFT 均已落地）**
+> 状态：**Implemented（Phase 1–4 共享协议、鸿蒙端 UI/NAPI、Android 端纯原生 View/Canvas + JNI、macOS Host 全播放器 MediaRemote + 16 频段 vDSP FFT、Windows Host SMTC + WinHTTP 多源歌词 + 16 频段 FFT 均已落地）**
 > 适用范围：`core/` 共享协议层、`apps/macos-host/`、`apps/windows-host/`、`apps/harmonyos-client/`、`apps/android-client/`
 > 关联文档：[docs/protocol.md](./protocol.md)、[docs/architecture.md](./architecture.md)、[docs/ui-design.md](./ui-design.md)
 
@@ -321,9 +321,9 @@ DeskMate v1.11.0 已在 macOS（ScreenCaptureKit / CoreAudio）与 Windows（WAS
 
 ### 6.3 性能与防误触红线
 
-- **组件隔离**：`TouchBarPanel` 必须是独立的 `@Component`（HarmonyOS）/ Composable（Android），其高频 `@State`（频谱数组、逐字扫光进度）绝不提升到 `KeyboardTrackpadView` 父组件，确保打字时 `StaticKeyboardGrid` 与 `TrackpadPanel` 零重绘。
+- **组件隔离**：`TouchBarPanel` 必须是独立的 `@Component`（HarmonyOS）/ 独立 `FrameLayout` + 自绘 `SpectrumCanvasView` / `TouchBarFluidSliderView`（Android，零第三方依赖），其高频状态（频谱数组、逐字扫光进度）绝不提升到 `KeyboardTrackpadView` 父容器，确保打字时键盘面板与触控板零重绘。
 - **独立触觉反馈**：参考 [HapticKey](https://github.com/niw/HapticKey)，Touch Bar 按钮点击使用比普通键帽更清脆的短震动，滑动滑条使用棘轮步进震动。
-- **上下边缘缓冲**：Touch Bar 与数字行（`1..0`）之间保留 `6–8vp` 间距，避免快速盲打数字行时误触歌词或滑条。
+- **上下边缘缓冲**：Touch Bar 与数字行（`1..0`）之间保留 `6–8vp/dp` 间距，避免快速盲打数字行时误触歌词或滑条。
 
 ---
 
@@ -332,7 +332,7 @@ DeskMate v1.11.0 已在 macOS（ScreenCaptureKit / CoreAudio）与 Windows（WAS
 | 阶段 | 范围与核心交付 | 涉及主要文件 |
 | :--- | :--- | :--- |
 | **Phase 1：协议层与单测** | `kInputCapTouchBar`、`ControlOpcode::0x10..0x17` 结构体、显式小端编解码、Golden Vectors 与 `protocol_tests` 全覆盖 | `core/include/deskmate/protocol.hpp`<br>`core/src/protocol.cpp`<br>`core/tests/protocol_tests.cpp`<br>`core/tests/session_tests.cpp` |
-| **Phase 2：客户端 UI 与本地能力** | `TouchBarPanel` 独立组件、深色 OLED 视觉、手势滑条 Control Strip、`fn` 瞬切 `F1..F12`、多套内置宏页、歌词/频谱渲染器（含 Mock 预览）及 NAPI/JNI 桥接 | `apps/harmonyos-client/entry/src/main/ets/components/TouchBarPanel.ets`（新增）<br>`apps/harmonyos-client/entry/src/main/ets/components/KeyboardTrackpadView.ets`<br>`apps/harmonyos-client/entry/src/main/cpp/device_engine.{hpp,cpp}`<br>`apps/android-client/...`（对等实现） |
+| **Phase 2：客户端 UI 与本地能力** | `TouchBarPanel` 独立组件、深色 OLED 视觉、手势滑条 Control Strip、`fn` 瞬切 `F1..F12`、多套内置宏页、歌词/频谱渲染器（含 Mock 预览）及 NAPI/JNI 桥接 | `apps/harmonyos-client/entry/src/main/ets/components/TouchBarPanel.ets`<br>`apps/harmonyos-client/entry/src/main/ets/components/KeyboardTrackpadView.ets`<br>`apps/harmonyos-client/entry/src/main/cpp/device_engine.{hpp,cpp}`<br>`apps/android-client/app/src/main/java/dev/deskmate/client/TouchBarPanelView.java`<br>`apps/android-client/app/src/main/java/dev/deskmate/client/TouchBarFluidSliderView.java`<br>`apps/android-client/app/src/main/java/dev/deskmate/client/KeyboardTrackpadView.java`<br>`apps/android-client/app/src/main/cpp/client_engine.{hpp,cpp}` |
 | **Phase 3：Host 媒体 + 歌词 + 系统状态** | macOS & Windows 分别实现 `MediaWatcher`、`LyricPipeline`（LRCLIB + 网易云/QQ音乐 + 本地缓存）、`SystemWatcher`（前台 App / IME / 真实音量亮度）与 `ActionExecutor` | `apps/macos-host/Sources/TouchBarCoordinator.swift`（新增）<br>`apps/windows-host/src/touchbar_coordinator.cpp`（新增） |
 | **Phase 4：音频频谱与 V3 扩展** | 复用 Host 音频管线输出 16-band FFT；实现 `TouchBarAppList` 迷你 Dock 与桌面端自定义预设编辑器 | `apps/macos-host/`、`apps/windows-host/`、`apps/harmonyos-client/`、`apps/android-client/` |
 

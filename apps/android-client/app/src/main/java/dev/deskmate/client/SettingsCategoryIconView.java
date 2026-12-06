@@ -18,12 +18,19 @@ final class SettingsCategoryIconView extends ImageView {
         setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
     }
 
+    void setTintColor(int color) {
+        UiIcons.tint(this, color);
+    }
+
     private static int iconResource(UiModels.SettingsCategory category) {
         if (category == UiModels.SettingsCategory.VIDEO) {
             return R.drawable.ic_quiet_video;
         }
         if (category == UiModels.SettingsCategory.DISPLAY) {
             return R.drawable.ic_quiet_display;
+        }
+        if (category == UiModels.SettingsCategory.INPUT) {
+            return R.drawable.ic_quiet_touch;
         }
         if (category == UiModels.SettingsCategory.PERF) {
             return R.drawable.ic_quiet_performance;

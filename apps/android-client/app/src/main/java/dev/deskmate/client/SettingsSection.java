@@ -12,17 +12,27 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.widget.EditText;
 import android.widget.FrameLayout;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
+import android.widget.SeekBar;
 import android.widget.Switch;
 import android.widget.TextView;
 
 import java.util.ArrayList;
+import java.util.EnumMap;
 import java.util.List;
+import java.util.Map;
 
 /**
  * Builds and updates the Settings page: left-right split layout on tablets
  * (landscape & portrait) and vertical accordion layout on phones.
+ * Mirrors HarmonyOS SettingsView.ets with 5 categories:
+ * Video / Display / Input (Keyboard & Trackpad) / Perf / About.
+ *
+ * All option selections, expand/collapse panels, reconnect banners, and
+ * category switches mutate views in-place with bounds-only / spring animations
+ * so options never blink or vanish.
  */
 final class SettingsSection {
     interface Callbacks {
@@ -31,6 +41,9 @@ final class SettingsSection {
         void onToggleResolutionExpanded();
         void onToggleRefreshExpanded();
         void onToggleShowFps(boolean enabled);
+        void onToggleKeyboardHaptics(boolean enabled);
+        void onSelectTrackpadSpeed(float speed);
+        void onSelectTrackpadScrollSpeed(float speed);
         void onSelectSafeArea(String mode);
         void onSelectDisplayOrientation(String mode);
         void onSelectCodec(String codec);
@@ -41,12 +54,47 @@ final class SettingsSection {
         void onOpenDiagnostics();
     }
 
+    // Persistent structural containers for in-place updates
+    private ViewGroup reconnectBannerContainer;
+    private View reconnectBannerView;
+    private FrameLayout splitDetailCardSlot;
+    private final Map<UiModels.SettingsCategory, LinearLayout> splitSidebarItems =
+        new EnumMap<>(UiModels.SettingsCategory.class);
+    private final Map<UiModels.SettingsCategory, SettingsCategoryIconView> splitSidebarIcons =
+        new EnumMap<>(UiModels.SettingsCategory.class);
+    private final Map<UiModels.SettingsCategory, TextView> splitSidebarLabels =
+        new EnumMap<>(UiModels.SettingsCategory.class);
+
+    private LinearLayout compactRootCol;
+    private final Map<UiModels.SettingsCategory, LinearLayout> compactHeaders =
+        new EnumMap<>(UiModels.SettingsCategory.class);
+    private final Map<UiModels.SettingsCategory, SettingsCategoryIconView> compactIcons =
+        new EnumMap<>(UiModels.SettingsCategory.class);
+    private final Map<UiModels.SettingsCategory, ImageView> compactChevrons =
+        new EnumMap<>(UiModels.SettingsCategory.class);
+    private final Map<UiModels.SettingsCategory, View> compactBodies =
+        new EnumMap<>(UiModels.SettingsCategory.class);
+
+    // Video card in-place expandable sections
+    private LinearLayout videoCardView;
+    private View resBodyView;
+    private ImageView resChevronView;
+    private View customBoxView;
+    private View fpsBodyView;
+    private ImageView fpsChevronView;
+
     private TextView settingsCodecHintView;
     private TextView settingsResolutionHintView;
     private EditText customWidthInput;
     private EditText customHeightInput;
     private TextView customResolutionErrorView;
     private TextView settingsRefreshHintView;
+    private TextView trackpadSpeedValueView;
+    private TextView trackpadSpeedResetView;
+    private SeekBar trackpadSpeedSeekBar;
+    private TextView trackpadScrollValueView;
+    private TextView trackpadScrollResetView;
+    private SeekBar trackpadScrollSeekBar;
 
     private final List<TextView> safeAreaOptionTitles = new ArrayList<>();
     private final List<TextView> orientationOptionTitles = new ArrayList<>();
@@ -65,12 +113,39 @@ final class SettingsSection {
     private String lastSelectedRefreshCard;
 
     void clear() {
+        reconnectBannerContainer = null;
+        reconnectBannerView = null;
+        splitDetailCardSlot = null;
+        splitSidebarItems.clear();
+        splitSidebarIcons.clear();
+        splitSidebarLabels.clear();
+        compactRootCol = null;
+        compactHeaders.clear();
+        compactIcons.clear();
+        compactChevrons.clear();
+        compactBodies.clear();
+        clearCategoryRefs();
+    }
+
+    private void clearCategoryRefs() {
+        videoCardView = null;
+        resBodyView = null;
+        resChevronView = null;
+        customBoxView = null;
+        fpsBodyView = null;
+        fpsChevronView = null;
         settingsCodecHintView = null;
         settingsResolutionHintView = null;
         customWidthInput = null;
         customHeightInput = null;
         customResolutionErrorView = null;
         settingsRefreshHintView = null;
+        trackpadSpeedValueView = null;
+        trackpadSpeedResetView = null;
+        trackpadSpeedSeekBar = null;
+        trackpadScrollValueView = null;
+        trackpadScrollResetView = null;
+        trackpadScrollSeekBar = null;
         safeAreaOptionTitles.clear();
         orientationOptionTitles.clear();
         codecOptionTitles.clear();
@@ -96,18 +171,164 @@ final class SettingsSection {
         }
     }
 
+    void setPendingReconnect(boolean pending) {
+        if (reconnectBannerView == null) return;
+        final int targetVis = pending ? View.VISIBLE : View.GONE;
+        if (reconnectBannerView.getVisibility() == targetVis) return;
+        UiModels.beginBoundsTransition(reconnectBannerContainer);
+        reconnectBannerView.setVisibility(targetVis);
+        if (pending) {
+            UiModels.animatePanelEnter(reconnectBannerView, -6f, false);
+        }
+    }
+
+    void setResolutionExpanded(boolean expanded) {
+        if (resBodyView == null) return;
+        final int targetVis = expanded ? View.VISIBLE : View.GONE;
+        if (resBodyView.getVisibility() == targetVis) return;
+        final ViewGroup animRoot = videoCardView != null && videoCardView.getParent() instanceof ViewGroup
+            ? (ViewGroup) videoCardView.getParent()
+            : videoCardView;
+        UiModels.beginBoundsTransition(animRoot);
+        resBodyView.setVisibility(targetVis);
+        if (expanded) {
+            UiModels.animatePanelEnter(resBodyView, -6f, false);
+        }
+        UiModels.animateChevron(resChevronView, expanded, 90f);
+    }
+
+    void setRefreshExpanded(boolean expanded) {
+        if (fpsBodyView == null) return;
+        final int targetVis = expanded ? View.VISIBLE : View.GONE;
+        if (fpsBodyView.getVisibility() == targetVis) return;
+        final ViewGroup animRoot = videoCardView != null && videoCardView.getParent() instanceof ViewGroup
+            ? (ViewGroup) videoCardView.getParent()
+            : videoCardView;
+        UiModels.beginBoundsTransition(animRoot);
+        fpsBodyView.setVisibility(targetVis);
+        if (expanded) {
+            UiModels.animatePanelEnter(fpsBodyView, -6f, false);
+        }
+        UiModels.animateChevron(fpsChevronView, expanded, 90f);
+    }
+
+    void setCustomBoxVisible(boolean visible) {
+        if (customBoxView == null) return;
+        final int targetVis = visible ? View.VISIBLE : View.GONE;
+        if (customBoxView.getVisibility() == targetVis) return;
+        final ViewGroup animRoot = videoCardView != null && videoCardView.getParent() instanceof ViewGroup
+            ? (ViewGroup) videoCardView.getParent()
+            : videoCardView;
+        UiModels.beginBoundsTransition(animRoot);
+        customBoxView.setVisibility(targetVis);
+        if (visible) {
+            UiModels.animatePanelEnter(customBoxView, -6f, false);
+        }
+    }
+
+    boolean selectSplitCategoryInPlace(Activity activity,
+                                       StudioDrawables.Palette palette,
+                                       UiModels.SettingsCategory settingsCategory,
+                                       boolean isPhone,
+                                       boolean showFps,
+                                       boolean keyboardHaptics,
+                                       float trackpadSpeed,
+                                       float trackpadScrollSpeed,
+                                       String preferredResolution,
+                                       int customWidth,
+                                       int customHeight,
+                                       boolean resolutionExpanded,
+                                       boolean refreshExpanded,
+                                       String appVersionName,
+                                       int appVersionCode,
+                                       String appPackageName,
+                                       Callbacks callbacks) {
+        if (splitDetailCardSlot == null) return false;
+        for (final UiModels.SettingsCategory cat : UiModels.SettingsCategory.values()) {
+            final boolean active = (settingsCategory == cat);
+            final LinearLayout item = splitSidebarItems.get(cat);
+            if (item != null) {
+                item.setBackground(active
+                    ? StudioDrawables.card(activity, palette.surface, palette.hairline, 12f, 0.8f)
+                    : null);
+            }
+            final SettingsCategoryIconView icon = splitSidebarIcons.get(cat);
+            if (icon != null) {
+                icon.setTintColor(active ? palette.ink : palette.inkSecondary);
+            }
+            final TextView lbl = splitSidebarLabels.get(cat);
+            if (lbl != null) {
+                lbl.setTypeface(active ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+                lbl.setTextColor(active ? palette.ink : palette.inkSecondary);
+            }
+        }
+        clearCategoryRefs();
+        splitDetailCardSlot.removeAllViews();
+        final View card = buildCategoryCard(
+            activity, palette, settingsCategory, false, isPhone, showFps,
+            keyboardHaptics, trackpadSpeed, trackpadScrollSpeed,
+            preferredResolution, customWidth, customHeight,
+            resolutionExpanded, refreshExpanded,
+            appVersionName, appVersionCode, appPackageName, callbacks);
+        splitDetailCardSlot.addView(card, new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        UiModels.animateCardSwap(card);
+        return true;
+    }
+
+    boolean selectCompactCategoryInPlace(Activity activity,
+                                         StudioDrawables.Palette palette,
+                                         String expandedCategoryName) {
+        if (compactRootCol == null || compactBodies.isEmpty()) return false;
+        UiModels.beginBoundsTransition(compactRootCol);
+        for (final UiModels.SettingsCategory cat : UiModels.SettingsCategory.values()) {
+            final boolean expanded = cat.name().equals(expandedCategoryName);
+            final LinearLayout header = compactHeaders.get(cat);
+            if (header != null) {
+                header.setBackground(expanded
+                    ? StudioDrawables.card(activity, palette.surface, palette.hairline, 14f, 0.8f)
+                    : null);
+                final LinearLayout.LayoutParams hLp = (LinearLayout.LayoutParams) header.getLayoutParams();
+                if (hLp != null) {
+                    hLp.bottomMargin = UiModels.dp(activity, expanded ? 8f : 10f);
+                    header.setLayoutParams(hLp);
+                }
+            }
+            final SettingsCategoryIconView icon = compactIcons.get(cat);
+            if (icon != null) {
+                icon.setTintColor(expanded ? palette.accent : palette.inkSecondary);
+            }
+            UiModels.animateChevron(compactChevrons.get(cat), expanded, 90f);
+            final View body = compactBodies.get(cat);
+            if (body != null) {
+                final boolean wasVisible = body.getVisibility() == View.VISIBLE;
+                body.setVisibility(expanded ? View.VISIBLE : View.GONE);
+                if (expanded && !wasVisible) {
+                    UiModels.animatePanelEnter(body, -6f, false);
+                }
+            }
+        }
+        return true;
+    }
+
     void buildSplit(Activity activity,
                     StudioDrawables.Palette palette,
                     LinearLayout splitContainer,
                     UiModels.SettingsCategory settingsCategory,
                     boolean isPhone,
                     boolean showFps,
+                    boolean keyboardHaptics,
+                    float trackpadSpeed,
+                    float trackpadScrollSpeed,
                     String preferredResolution,
                     int customWidth,
                     int customHeight,
                     boolean resolutionExpanded,
                     boolean refreshExpanded,
                     boolean pendingReconnect,
+                    String appVersionName,
+                    int appVersionCode,
+                    String appPackageName,
                     Callbacks callbacks) {
         clear();
         final LinearLayout splitRow = new LinearLayout(activity);
@@ -116,31 +337,18 @@ final class SettingsSection {
             UiModels.dp(activity, 24f), UiModels.dp(activity, 18f),
             UiModels.dp(activity, 24f), 0);
 
-        // Left category sidebar (tablet landscape & portrait)
         final ScrollView sidebarScroll = new ScrollView(activity);
         sidebarScroll.setVerticalScrollBarEnabled(false);
         final LinearLayout sidebarCol = new LinearLayout(activity);
         sidebarCol.setOrientation(LinearLayout.VERTICAL);
         sidebarCol.setPadding(0, 0, 0, UiModels.dp(activity, 20f));
 
-        final LinearLayout titleBlock = new LinearLayout(activity);
-        titleBlock.setOrientation(LinearLayout.VERTICAL);
-        titleBlock.setPadding(
-            UiModels.dp(activity, 8f), 0,
-            UiModels.dp(activity, 8f), UiModels.dp(activity, 12f));
-        final TextView titleTv = new TextView(activity);
-        titleTv.setText("设置");
-        titleTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f);
-        titleTv.setTypeface(Typeface.DEFAULT_BOLD);
-        titleTv.setLetterSpacing(-0.02f);
-        titleTv.setTextColor(palette.ink);
-        titleBlock.addView(titleTv, UiModels.bottomMarginLp(activity, 2f));
         final TextView subTv = new TextView(activity);
-        subTv.setText("自定义串流体验");
-        subTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
-        subTv.setTextColor(palette.inkSecondary);
-        titleBlock.addView(subTv);
-        sidebarCol.addView(titleBlock);
+        subTv.setText("自定义串流与显示体验");
+        subTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        subTv.setTextColor(palette.inkMuted);
+        subTv.setPadding(UiModels.dp(activity, 8f), 0, UiModels.dp(activity, 8f), UiModels.dp(activity, 10f));
+        sidebarCol.addView(subTv);
 
         for (final UiModels.SettingsCategory cat : UiModels.SettingsCategory.values()) {
             final boolean active = (settingsCategory == cat);
@@ -173,6 +381,9 @@ final class SettingsSection {
 
             UiModels.attachPressScale(item);
             item.setOnClickListener(v -> callbacks.onSelectCategory(cat));
+            splitSidebarItems.put(cat, item);
+            splitSidebarIcons.put(cat, icon);
+            splitSidebarLabels.put(cat, lbl);
             sidebarCol.addView(item, UiModels.bottomMarginLp(activity, 6f));
         }
         sidebarScroll.addView(sidebarCol, new FrameLayout.LayoutParams(
@@ -186,21 +397,29 @@ final class SettingsSection {
         sideLp.rightMargin = UiModels.dp(activity, 20f);
         splitRow.addView(sidebarScroll, sideLp);
 
-        // Right detail panel (independently scrollable)
         final ScrollView detailScroll = new ScrollView(activity);
         detailScroll.setVerticalScrollBarEnabled(true);
         final LinearLayout detailCol = new LinearLayout(activity);
         detailCol.setOrientation(LinearLayout.VERTICAL);
         detailCol.setPadding(0, 0, 0, UiModels.dp(activity, 24f));
 
-        if (pendingReconnect) {
-            detailCol.addView(makeSettingsReconnectBanner(activity, palette, callbacks::onReconnect),
-                UiModels.bottomMarginLp(activity, 12f));
-        }
-        detailCol.addView(buildCategoryCard(
+        reconnectBannerContainer = detailCol;
+        reconnectBannerView = makeSettingsReconnectBanner(activity, palette, callbacks::onReconnect);
+        reconnectBannerView.setVisibility(pendingReconnect ? View.VISIBLE : View.GONE);
+        detailCol.addView(reconnectBannerView, UiModels.bottomMarginLp(activity, 12f));
+
+        splitDetailCardSlot = new FrameLayout(activity);
+        final View card = buildCategoryCard(
             activity, palette, settingsCategory, false, isPhone, showFps,
+            keyboardHaptics, trackpadSpeed, trackpadScrollSpeed,
             preferredResolution, customWidth, customHeight,
-            resolutionExpanded, refreshExpanded, callbacks));
+            resolutionExpanded, refreshExpanded,
+            appVersionName, appVersionCode, appPackageName, callbacks);
+        splitDetailCardSlot.addView(card, new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        detailCol.addView(splitDetailCardSlot, new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
         detailScroll.addView(detailCol, new FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         splitRow.addView(detailScroll, new LinearLayout.LayoutParams(
@@ -208,7 +427,7 @@ final class SettingsSection {
 
         splitContainer.addView(splitRow, new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        UiModels.clampMaxWidth(activity, splitRow, 1120);
+        UiModels.clampMaxWidth(activity, splitRow, 1040);
     }
 
     void buildCompact(Activity activity,
@@ -217,12 +436,18 @@ final class SettingsSection {
                       String mobileExpandedCategory,
                       boolean isPhone,
                       boolean showFps,
+                      boolean keyboardHaptics,
+                      float trackpadSpeed,
+                      float trackpadScrollSpeed,
                       String preferredResolution,
                       int customWidth,
                       int customHeight,
                       boolean resolutionExpanded,
                       boolean refreshExpanded,
                       boolean pendingReconnect,
+                      String appVersionName,
+                      int appVersionCode,
+                      String appPackageName,
                       Callbacks callbacks) {
         clear();
         final LinearLayout col = new LinearLayout(activity);
@@ -230,25 +455,18 @@ final class SettingsSection {
         col.setPadding(
             UiModels.dp(activity, 16f), UiModels.dp(activity, 14f),
             UiModels.dp(activity, 16f), UiModels.dp(activity, 24f));
-
-        final TextView titleTv = new TextView(activity);
-        titleTv.setText("设置");
-        titleTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f);
-        titleTv.setTypeface(Typeface.DEFAULT_BOLD);
-        titleTv.setLetterSpacing(-0.02f);
-        titleTv.setTextColor(palette.ink);
-        col.addView(titleTv, UiModels.bottomMarginLp(activity, 2f));
+        compactRootCol = col;
 
         final TextView subTv = new TextView(activity);
-        subTv.setText("自定义串流体验");
+        subTv.setText("自定义串流与显示体验");
         subTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
-        subTv.setTextColor(palette.inkSecondary);
-        col.addView(subTv, UiModels.bottomMarginLp(activity, 12f));
+        subTv.setTextColor(palette.inkMuted);
+        col.addView(subTv, UiModels.bottomMarginLp(activity, 10f));
 
-        if (pendingReconnect) {
-            col.addView(makeSettingsReconnectBanner(activity, palette, callbacks::onReconnect),
-                UiModels.bottomMarginLp(activity, 12f));
-        }
+        reconnectBannerContainer = col;
+        reconnectBannerView = makeSettingsReconnectBanner(activity, palette, callbacks::onReconnect);
+        reconnectBannerView.setVisibility(pendingReconnect ? View.VISIBLE : View.GONE);
+        col.addView(reconnectBannerView, UiModels.bottomMarginLp(activity, 12f));
 
         for (final UiModels.SettingsCategory cat : UiModels.SettingsCategory.values()) {
             final boolean expanded = cat.name().equals(mobileExpandedCategory);
@@ -283,18 +501,25 @@ final class SettingsSection {
             headerRow.addView(catTitle, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-            headerRow.addView(UiModels.makeChevronView(activity, palette, expanded));
+            final ImageView chevron = UiModels.makeChevronView(activity, palette, expanded);
+            headerRow.addView(chevron);
             UiModels.attachPressScale(headerRow);
             headerRow.setOnClickListener(v -> callbacks.onToggleMobileCategory(cat.name()));
             col.addView(headerRow, UiModels.bottomMarginLp(activity, expanded ? 8f : 10f));
 
-            if (expanded) {
-                col.addView(buildCategoryCard(
-                    activity, palette, cat, true, isPhone, showFps,
-                    preferredResolution, customWidth, customHeight,
-                    resolutionExpanded, refreshExpanded, callbacks),
-                    UiModels.bottomMarginLp(activity, 12f));
-            }
+            final View body = buildCategoryCard(
+                activity, palette, cat, true, isPhone, showFps,
+                keyboardHaptics, trackpadSpeed, trackpadScrollSpeed,
+                preferredResolution, customWidth, customHeight,
+                resolutionExpanded, refreshExpanded,
+                appVersionName, appVersionCode, appPackageName, callbacks);
+            body.setVisibility(expanded ? View.VISIBLE : View.GONE);
+            col.addView(body, UiModels.bottomMarginLp(activity, 12f));
+
+            compactHeaders.put(cat, headerRow);
+            compactIcons.put(cat, icon);
+            compactChevrons.put(cat, chevron);
+            compactBodies.put(cat, body);
         }
 
         contentContainer.addView(col, new LinearLayout.LayoutParams(
@@ -312,7 +537,9 @@ final class SettingsSection {
                           int customWidth,
                           int customHeight,
                           String customResolutionError,
-                          int preferredRefreshHz) {
+                          int preferredRefreshHz,
+                          float trackpadSpeed,
+                          float trackpadScrollSpeed) {
         if (settingsCodecHintView != null) {
             if (!activeCodec.isEmpty()) {
                 UiModels.setTextIfChanged(settingsCodecHintView, "当前协商：" + activeCodec +
@@ -391,6 +618,7 @@ final class SettingsSection {
                 }
             }
         }
+        setCustomBoxVisible("custom".equals(preferredResolution));
         if (settingsRefreshHintView != null) {
             UiModels.setTextIfChanged(settingsRefreshHintView,
                 UiModels.refreshDisplayName(preferredRefreshHz) + " · 支持 59.94 / 119.88 / 144 Hz");
@@ -410,6 +638,41 @@ final class SettingsSection {
                 refreshOptionSubtitles.get(index).setTextColor(selected ? palette.accent : palette.inkMuted);
             }
         }
+        updateTrackpadSpeedUi(trackpadSpeed, trackpadScrollSpeed);
+    }
+
+    private void updateTrackpadSpeedUi(float trackpadSpeed, float trackpadScrollSpeed) {
+        final float normPtr = UiModels.normalizeTrackpadSpeed(trackpadSpeed);
+        if (trackpadSpeedValueView != null) {
+            UiModels.setTextIfChanged(trackpadSpeedValueView, UiModels.formatTrackpadSpeed(normPtr));
+        }
+        if (trackpadSpeedResetView != null) {
+            trackpadSpeedResetView.setVisibility(
+                Math.abs(normPtr - UiModels.DEFAULT_TRACKPAD_SPEED) >= 0.03f
+                    ? View.VISIBLE : View.GONE);
+        }
+        if (trackpadSpeedSeekBar != null) {
+            final int prog = Math.round((normPtr - UiModels.TRACKPAD_SPEED_MIN) / UiModels.TRACKPAD_SPEED_STEP);
+            if (trackpadSpeedSeekBar.getProgress() != prog) {
+                trackpadSpeedSeekBar.setProgress(prog);
+            }
+        }
+
+        final float normScr = UiModels.normalizeTrackpadScrollSpeed(trackpadScrollSpeed);
+        if (trackpadScrollValueView != null) {
+            UiModels.setTextIfChanged(trackpadScrollValueView, UiModels.formatTrackpadScrollSpeed(normScr));
+        }
+        if (trackpadScrollResetView != null) {
+            trackpadScrollResetView.setVisibility(
+                Math.abs(normScr - UiModels.DEFAULT_TRACKPAD_SCROLL_SPEED) >= 0.03f
+                    ? View.VISIBLE : View.GONE);
+        }
+        if (trackpadScrollSeekBar != null) {
+            final int prog = Math.round((normScr - UiModels.TRACKPAD_SCROLL_SPEED_MIN) / UiModels.TRACKPAD_SCROLL_SPEED_STEP);
+            if (trackpadScrollSeekBar.getProgress() != prog) {
+                trackpadScrollSeekBar.setProgress(prog);
+            }
+        }
     }
 
     private View buildCategoryCard(Activity activity,
@@ -418,20 +681,34 @@ final class SettingsSection {
                                    boolean compact,
                                    boolean isPhone,
                                    boolean showFps,
+                                   boolean keyboardHaptics,
+                                   float trackpadSpeed,
+                                   float trackpadScrollSpeed,
                                    String preferredResolution,
                                    int customWidth,
                                    int customHeight,
                                    boolean resolutionExpanded,
                                    boolean refreshExpanded,
+                                   String appVersionName,
+                                   int appVersionCode,
+                                   String appPackageName,
                                    Callbacks callbacks) {
         if (category == UiModels.SettingsCategory.VIDEO) {
             return buildVideoCard(activity, palette, compact, preferredResolution,
                 customWidth, customHeight, resolutionExpanded, refreshExpanded, callbacks);
         }
         if (category == UiModels.SettingsCategory.DISPLAY) {
-            return buildDisplayCard(activity, palette, compact, isPhone, callbacks);
+            return buildDisplayCard(activity, palette, compact, callbacks);
         }
-        return buildPerfCard(activity, palette, showFps, callbacks);
+        if (category == UiModels.SettingsCategory.INPUT) {
+            return buildInputCard(activity, palette, compact, keyboardHaptics,
+                trackpadSpeed, trackpadScrollSpeed, callbacks);
+        }
+        if (category == UiModels.SettingsCategory.PERF) {
+            return buildPerfCard(activity, palette, showFps, callbacks);
+        }
+        return AboutSection.buildInfoPanel(
+            activity, palette, compact, appVersionName, appVersionCode, appPackageName);
     }
 
     private View buildVideoCard(Activity activity,
@@ -447,8 +724,9 @@ final class SettingsSection {
         card.setOrientation(LinearLayout.VERTICAL);
         card.setBackground(StudioDrawables.card(
             activity, palette.surface, palette.hairline, 18f, 0.8f));
+        videoCardView = card;
 
-        // 1. 分辨率（默认折叠，点击行内展开）
+        // 1. 分辨率
         final LinearLayout resHeader = new LinearLayout(activity);
         resHeader.setOrientation(LinearLayout.HORIZONTAL);
         resHeader.setGravity(Gravity.CENTER_VERTICAL);
@@ -471,42 +749,48 @@ final class SettingsSection {
         resLabels.addView(settingsResolutionHintView);
         resHeader.addView(resLabels, new LinearLayout.LayoutParams(
             0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        resHeader.addView(UiModels.makeChevronView(activity, palette, resolutionExpanded));
+        resChevronView = UiModels.makeChevronView(activity, palette, resolutionExpanded);
+        resHeader.addView(resChevronView);
         resHeader.setOnClickListener(v -> callbacks.onToggleResolutionExpanded());
         card.addView(resHeader);
 
-        if (resolutionExpanded) {
-            final LinearLayout resBody = new LinearLayout(activity);
-            resBody.setOrientation(LinearLayout.VERTICAL);
-            resBody.setPadding(
-                UiModels.dp(activity, 16f), 0,
-                UiModels.dp(activity, 16f), UiModels.dp(activity, 14f));
+        final LinearLayout resBody = new LinearLayout(activity);
+        resBody.setOrientation(LinearLayout.VERTICAL);
+        resBody.setPadding(
+            UiModels.dp(activity, 16f), 0,
+            UiModels.dp(activity, 16f), UiModels.dp(activity, 14f));
 
-            final int[][] resolutionRows = { { 0, 1, 2, 3 }, { 4, 5, 6, 7 } };
-            for (int rowIdx = 0; rowIdx < resolutionRows.length; rowIdx++) {
-                final int[] indices = resolutionRows[rowIdx];
-                final LinearLayout row = new LinearLayout(activity);
-                row.setOrientation(LinearLayout.HORIZONTAL);
-                for (int col = 0; col < indices.length; col++) {
-                    final int idx = indices[col];
+        final int resCols = compact ? 2 : 4;
+        for (int start = 0; start < UiModels.RESOLUTION_VALUES.length; start += resCols) {
+            final LinearLayout row = new LinearLayout(activity);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            for (int col = 0; col < resCols; col++) {
+                final int idx = start + col;
+                if (idx < UiModels.RESOLUTION_VALUES.length) {
                     final String val = UiModels.RESOLUTION_VALUES[idx];
                     final LinearLayout chip = new LinearLayout(activity);
                     chip.setOrientation(LinearLayout.VERTICAL);
                     chip.setGravity(Gravity.CENTER_HORIZONTAL);
                     chip.setPadding(
-                        UiModels.dp(activity, compact ? 4f : 8f), UiModels.dp(activity, 8f),
-                        UiModels.dp(activity, compact ? 4f : 8f), UiModels.dp(activity, 8f));
+                        UiModels.dp(activity, 8f), UiModels.dp(activity, 10f),
+                        UiModels.dp(activity, 8f), UiModels.dp(activity, 10f));
 
                     final TextView titleTv = new TextView(activity);
                     titleTv.setText(UiModels.RESOLUTION_TITLES[idx]);
-                    titleTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, compact ? 11.5f : 12.5f);
+                    titleTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, compact ? 12f : 13f);
                     titleTv.setGravity(Gravity.CENTER_HORIZONTAL);
+                    titleTv.setFontFeatureSettings("tnum");
+                    titleTv.setMaxLines(1);
+                    titleTv.setEllipsize(TextUtils.TruncateAt.END);
                     chip.addView(titleTv, UiModels.bottomMarginLp(activity, 2f));
 
                     final TextView subTv = new TextView(activity);
                     subTv.setText(UiModels.RESOLUTION_SUBTITLES[idx]);
                     subTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, compact ? 9.5f : 10.5f);
                     subTv.setGravity(Gravity.CENTER_HORIZONTAL);
+                    subTv.setFontFeatureSettings("tnum");
+                    subTv.setMaxLines(1);
+                    subTv.setEllipsize(TextUtils.TruncateAt.END);
                     chip.addView(subTv, new LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
@@ -518,99 +802,112 @@ final class SettingsSection {
 
                     final LinearLayout.LayoutParams chipLp = new LinearLayout.LayoutParams(
                         0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-                    if (col + 1 < indices.length) {
-                        chipLp.rightMargin = UiModels.dp(activity, compact ? 6f : 8f);
+                    if (col + 1 < resCols) {
+                        chipLp.rightMargin = UiModels.dp(activity, 8f);
                     }
                     row.addView(chip, chipLp);
+                } else {
+                    final LinearLayout.LayoutParams spacerLp = new LinearLayout.LayoutParams(0, 1, 1f);
+                    if (col + 1 < resCols) {
+                        spacerLp.rightMargin = UiModels.dp(activity, 8f);
+                    }
+                    row.addView(new View(activity), spacerLp);
                 }
-                resBody.addView(row, UiModels.bottomMarginLp(activity,
-                    (rowIdx + 1 < resolutionRows.length || "custom".equals(preferredResolution)) ? 8f : 0f));
             }
-
-            if ("custom".equals(preferredResolution)) {
-                final LinearLayout customBox = new LinearLayout(activity);
-                customBox.setOrientation(LinearLayout.VERTICAL);
-                customBox.setPadding(
-                    UiModels.dp(activity, 10f), UiModels.dp(activity, 10f),
-                    UiModels.dp(activity, 10f), UiModels.dp(activity, 10f));
-                customBox.setBackground(StudioDrawables.card(
-                    activity, palette.subtle, Color.TRANSPARENT, 12f, 0f));
-
-                final LinearLayout customRow = new LinearLayout(activity);
-                customRow.setOrientation(LinearLayout.HORIZONTAL);
-                customRow.setGravity(Gravity.CENTER_VERTICAL);
-
-                customWidthInput = new EditText(activity);
-                customWidthInput.setInputType(InputType.TYPE_CLASS_NUMBER);
-                customWidthInput.setHint("宽 (640-3840)");
-                customWidthInput.setText(String.valueOf(customWidth));
-                customWidthInput.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
-                customWidthInput.setTextColor(palette.ink);
-                customWidthInput.setHintTextColor(palette.inkMuted);
-                customWidthInput.setSingleLine(true);
-                customWidthInput.setPadding(
-                    UiModels.dp(activity, 10f), UiModels.dp(activity, 6f),
-                    UiModels.dp(activity, 10f), UiModels.dp(activity, 6f));
-                customWidthInput.setBackground(StudioDrawables.card(
-                    activity, palette.surface, palette.hairline, 10f, 0.8f));
-                customRow.addView(customWidthInput, new LinearLayout.LayoutParams(
-                    0, UiModels.dp(activity, 36f), 1f));
-
-                final TextView mulTv = new TextView(activity);
-                mulTv.setText("×");
-                mulTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
-                mulTv.setTypeface(Typeface.DEFAULT_BOLD);
-                mulTv.setTextColor(palette.inkMuted);
-                mulTv.setPadding(UiModels.dp(activity, 8f), 0, UiModels.dp(activity, 8f), 0);
-                customRow.addView(mulTv);
-
-                customHeightInput = new EditText(activity);
-                customHeightInput.setInputType(InputType.TYPE_CLASS_NUMBER);
-                customHeightInput.setHint("高 (480-2160)");
-                customHeightInput.setText(String.valueOf(customHeight));
-                customHeightInput.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
-                customHeightInput.setTextColor(palette.ink);
-                customHeightInput.setHintTextColor(palette.inkMuted);
-                customHeightInput.setSingleLine(true);
-                customHeightInput.setPadding(
-                    UiModels.dp(activity, 10f), UiModels.dp(activity, 6f),
-                    UiModels.dp(activity, 10f), UiModels.dp(activity, 6f));
-                customHeightInput.setBackground(StudioDrawables.card(
-                    activity, palette.surface, palette.hairline, 10f, 0.8f));
-                final LinearLayout.LayoutParams hLp = new LinearLayout.LayoutParams(
-                    0, UiModels.dp(activity, 36f), 1f);
-                hLp.rightMargin = UiModels.dp(activity, 8f);
-                customRow.addView(customHeightInput, hLp);
-
-                final TextView applyBtn = new TextView(activity);
-                applyBtn.setText("应用");
-                applyBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
-                applyBtn.setTypeface(Typeface.DEFAULT_BOLD);
-                applyBtn.setTextColor(palette.accentFg);
-                applyBtn.setGravity(Gravity.CENTER);
-                applyBtn.setPadding(UiModels.dp(activity, 14f), 0, UiModels.dp(activity, 14f), 0);
-                applyBtn.setBackground(StudioDrawables.card(
-                    activity, palette.accent, Color.TRANSPARENT, 10f, 0f));
-                UiModels.attachPressScale(applyBtn);
-                applyBtn.setOnClickListener(v -> callbacks.onApplyCustomResolution(
-                    customWidthInput != null ? customWidthInput.getText().toString().trim() : "",
-                    customHeightInput != null ? customHeightInput.getText().toString().trim() : ""));
-                customRow.addView(applyBtn, new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, UiModels.dp(activity, 36f)));
-
-                customBox.addView(customRow, UiModels.bottomMarginLp(activity, 8f));
-
-                customResolutionErrorView = new TextView(activity);
-                customResolutionErrorView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
-                customBox.addView(customResolutionErrorView);
-                resBody.addView(customBox);
-            }
-            card.addView(resBody);
+            resBody.addView(row, UiModels.bottomMarginLp(activity,
+                start + resCols < UiModels.RESOLUTION_VALUES.length ? 8f : 0f));
         }
+
+        final LinearLayout customBox = new LinearLayout(activity);
+        customBox.setOrientation(LinearLayout.VERTICAL);
+        customBox.setPadding(
+            UiModels.dp(activity, 10f), UiModels.dp(activity, 10f),
+            UiModels.dp(activity, 10f), UiModels.dp(activity, 10f));
+        customBox.setBackground(StudioDrawables.card(
+            activity, palette.subtle, Color.TRANSPARENT, 12f, 0f));
+
+        final LinearLayout customRow = new LinearLayout(activity);
+        customRow.setOrientation(LinearLayout.HORIZONTAL);
+        customRow.setGravity(Gravity.CENTER_VERTICAL);
+
+        customWidthInput = new EditText(activity);
+        customWidthInput.setInputType(InputType.TYPE_CLASS_NUMBER);
+        customWidthInput.setHint("宽 (640-3840)");
+        customWidthInput.setText(String.valueOf(customWidth));
+        customWidthInput.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+        customWidthInput.setTextColor(palette.ink);
+        customWidthInput.setHintTextColor(palette.inkMuted);
+        customWidthInput.setSingleLine(true);
+        customWidthInput.setPadding(
+            UiModels.dp(activity, 10f), UiModels.dp(activity, 6f),
+            UiModels.dp(activity, 10f), UiModels.dp(activity, 6f));
+        customWidthInput.setBackground(StudioDrawables.card(
+            activity, palette.surface, palette.hairline, 10f, 0.8f));
+        customRow.addView(customWidthInput, new LinearLayout.LayoutParams(
+            0, UiModels.dp(activity, 36f), 1f));
+
+        final TextView mulTv = new TextView(activity);
+        mulTv.setText("×");
+        mulTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
+        mulTv.setTypeface(Typeface.DEFAULT_BOLD);
+        mulTv.setTextColor(palette.inkMuted);
+        mulTv.setPadding(UiModels.dp(activity, 8f), 0, UiModels.dp(activity, 8f), 0);
+        customRow.addView(mulTv);
+
+        customHeightInput = new EditText(activity);
+        customHeightInput.setInputType(InputType.TYPE_CLASS_NUMBER);
+        customHeightInput.setHint("高 (480-2160)");
+        customHeightInput.setText(String.valueOf(customHeight));
+        customHeightInput.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+        customHeightInput.setTextColor(palette.ink);
+        customHeightInput.setHintTextColor(palette.inkMuted);
+        customHeightInput.setSingleLine(true);
+        customHeightInput.setPadding(
+            UiModels.dp(activity, 10f), UiModels.dp(activity, 6f),
+            UiModels.dp(activity, 10f), UiModels.dp(activity, 6f));
+        customHeightInput.setBackground(StudioDrawables.card(
+            activity, palette.surface, palette.hairline, 10f, 0.8f));
+        final LinearLayout.LayoutParams hLp = new LinearLayout.LayoutParams(
+            0, UiModels.dp(activity, 36f), 1f);
+        hLp.rightMargin = UiModels.dp(activity, 8f);
+        customRow.addView(customHeightInput, hLp);
+
+        final TextView applyBtn = new TextView(activity);
+        applyBtn.setText("应用");
+        applyBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        applyBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        applyBtn.setTextColor(palette.accentFg);
+        applyBtn.setGravity(Gravity.CENTER);
+        applyBtn.setPadding(UiModels.dp(activity, 14f), 0, UiModels.dp(activity, 14f), 0);
+        applyBtn.setBackground(StudioDrawables.card(
+            activity, palette.accent, Color.TRANSPARENT, 10f, 0f));
+        UiModels.attachPressScale(applyBtn);
+        applyBtn.setOnClickListener(v -> callbacks.onApplyCustomResolution(
+            customWidthInput != null ? customWidthInput.getText().toString().trim() : "",
+            customHeightInput != null ? customHeightInput.getText().toString().trim() : ""));
+        customRow.addView(applyBtn, new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, UiModels.dp(activity, 36f)));
+
+        customBox.addView(customRow, UiModels.bottomMarginLp(activity, 8f));
+
+        customResolutionErrorView = new TextView(activity);
+        customResolutionErrorView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+        customBox.addView(customResolutionErrorView);
+
+        final LinearLayout.LayoutParams cbLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        cbLp.topMargin = UiModels.dp(activity, 8f);
+        customBox.setVisibility("custom".equals(preferredResolution) ? View.VISIBLE : View.GONE);
+        customBoxView = customBox;
+        resBody.addView(customBox, cbLp);
+
+        resBody.setVisibility(resolutionExpanded ? View.VISIBLE : View.GONE);
+        resBodyView = resBody;
+        card.addView(resBody);
 
         card.addView(makeSettingsRowDivider(activity, palette));
 
-        // 2. 帧率（默认折叠，点击行内展开）
+        // 2. 帧率
         final LinearLayout fpsHeader = new LinearLayout(activity);
         fpsHeader.setOrientation(LinearLayout.HORIZONTAL);
         fpsHeader.setGravity(Gravity.CENTER_VERTICAL);
@@ -633,42 +930,47 @@ final class SettingsSection {
         fpsLabels.addView(settingsRefreshHintView);
         fpsHeader.addView(fpsLabels, new LinearLayout.LayoutParams(
             0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        fpsHeader.addView(UiModels.makeChevronView(activity, palette, refreshExpanded));
+        fpsChevronView = UiModels.makeChevronView(activity, palette, refreshExpanded);
+        fpsHeader.addView(fpsChevronView);
         fpsHeader.setOnClickListener(v -> callbacks.onToggleRefreshExpanded());
         card.addView(fpsHeader);
 
-        if (refreshExpanded) {
-            final LinearLayout fpsBody = new LinearLayout(activity);
-            fpsBody.setOrientation(LinearLayout.VERTICAL);
-            fpsBody.setPadding(
-                UiModels.dp(activity, 16f), 0,
-                UiModels.dp(activity, 16f), UiModels.dp(activity, 14f));
+        final LinearLayout fpsBody = new LinearLayout(activity);
+        fpsBody.setOrientation(LinearLayout.VERTICAL);
+        fpsBody.setPadding(
+            UiModels.dp(activity, 16f), 0,
+            UiModels.dp(activity, 16f), UiModels.dp(activity, 14f));
 
-            final int[][] refreshRows = { { 0, 1, 2, 3 }, { 4, 5, 6 } };
-            for (int rowIdx = 0; rowIdx < refreshRows.length; rowIdx++) {
-                final int[] indices = refreshRows[rowIdx];
-                final LinearLayout row = new LinearLayout(activity);
-                row.setOrientation(LinearLayout.HORIZONTAL);
-                for (int col = 0; col < indices.length; col++) {
-                    final int idx = indices[col];
+        final int fpsCols = compact ? 3 : 4;
+        for (int start = 0; start < UiModels.REFRESH_VALUES.length; start += fpsCols) {
+            final LinearLayout row = new LinearLayout(activity);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            for (int col = 0; col < fpsCols; col++) {
+                final int idx = start + col;
+                if (idx < UiModels.REFRESH_VALUES.length) {
                     final int val = UiModels.REFRESH_VALUES[idx];
                     final LinearLayout chip = new LinearLayout(activity);
                     chip.setOrientation(LinearLayout.VERTICAL);
                     chip.setGravity(Gravity.CENTER_HORIZONTAL);
                     chip.setPadding(
-                        UiModels.dp(activity, compact ? 4f : 8f), UiModels.dp(activity, 8f),
-                        UiModels.dp(activity, compact ? 4f : 8f), UiModels.dp(activity, 8f));
+                        UiModels.dp(activity, 8f), UiModels.dp(activity, 10f),
+                        UiModels.dp(activity, 8f), UiModels.dp(activity, 10f));
 
                     final TextView titleTv = new TextView(activity);
                     titleTv.setText(UiModels.REFRESH_TITLES[idx]);
                     titleTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, compact ? 12f : 13f);
                     titleTv.setGravity(Gravity.CENTER_HORIZONTAL);
+                    titleTv.setFontFeatureSettings("tnum");
+                    titleTv.setMaxLines(1);
+                    titleTv.setEllipsize(TextUtils.TruncateAt.END);
                     chip.addView(titleTv, UiModels.bottomMarginLp(activity, 2f));
 
                     final TextView subTv = new TextView(activity);
                     subTv.setText(UiModels.REFRESH_SUBTITLES[idx]);
                     subTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, compact ? 9.5f : 10.5f);
                     subTv.setGravity(Gravity.CENTER_HORIZONTAL);
+                    subTv.setMaxLines(1);
+                    subTv.setEllipsize(TextUtils.TruncateAt.END);
                     chip.addView(subTv, new LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
@@ -680,20 +982,28 @@ final class SettingsSection {
 
                     final LinearLayout.LayoutParams chipLp = new LinearLayout.LayoutParams(
                         0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-                    if (col + 1 < indices.length) {
-                        chipLp.rightMargin = UiModels.dp(activity, compact ? 6f : 8f);
+                    if (col + 1 < fpsCols) {
+                        chipLp.rightMargin = UiModels.dp(activity, 8f);
                     }
                     row.addView(chip, chipLp);
+                } else {
+                    final LinearLayout.LayoutParams spacerLp = new LinearLayout.LayoutParams(0, 1, 1f);
+                    if (col + 1 < fpsCols) {
+                        spacerLp.rightMargin = UiModels.dp(activity, 8f);
+                    }
+                    row.addView(new View(activity), spacerLp);
                 }
-                fpsBody.addView(row, UiModels.bottomMarginLp(activity,
-                    rowIdx + 1 < refreshRows.length ? 8f : 0f));
             }
-            card.addView(fpsBody);
+            fpsBody.addView(row, UiModels.bottomMarginLp(activity,
+                start + fpsCols < UiModels.REFRESH_VALUES.length ? 8f : 0f));
         }
+        fpsBody.setVisibility(refreshExpanded ? View.VISIBLE : View.GONE);
+        fpsBodyView = fpsBody;
+        card.addView(fpsBody);
 
         card.addView(makeSettingsRowDivider(activity, palette));
 
-        // 3. 视频格式（Moonlight 风格分段胶囊条）
+        // 3. 视频格式
         final LinearLayout codecSection = new LinearLayout(activity);
         codecSection.setOrientation(LinearLayout.VERTICAL);
         codecSection.setPadding(
@@ -735,7 +1045,7 @@ final class SettingsSection {
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         }
         codecSection.addView(codecTrack, new LinearLayout.LayoutParams(
-            compact ? ViewGroup.LayoutParams.MATCH_PARENT : UiModels.dp(activity, 380f),
+            compact ? ViewGroup.LayoutParams.MATCH_PARENT : UiModels.dp(activity, 420f),
             ViewGroup.LayoutParams.WRAP_CONTENT));
         card.addView(codecSection);
 
@@ -745,7 +1055,6 @@ final class SettingsSection {
     private View buildDisplayCard(Activity activity,
                                   StudioDrawables.Palette palette,
                                   boolean compact,
-                                  boolean isPhone,
                                   Callbacks callbacks) {
         final LinearLayout card = new LinearLayout(activity);
         card.setOrientation(LinearLayout.VERTICAL);
@@ -795,7 +1104,7 @@ final class SettingsSection {
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         }
         safeSection.addView(safeTrack, new LinearLayout.LayoutParams(
-            compact ? ViewGroup.LayoutParams.MATCH_PARENT : UiModels.dp(activity, 380f),
+            compact ? ViewGroup.LayoutParams.MATCH_PARENT : UiModels.dp(activity, 420f),
             ViewGroup.LayoutParams.WRAP_CONTENT));
         card.addView(safeSection);
 
@@ -843,11 +1152,234 @@ final class SettingsSection {
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         }
         oriSection.addView(oriTrack, new LinearLayout.LayoutParams(
-            compact ? ViewGroup.LayoutParams.MATCH_PARENT : UiModels.dp(activity, 380f),
+            compact ? ViewGroup.LayoutParams.MATCH_PARENT : UiModels.dp(activity, 420f),
             ViewGroup.LayoutParams.WRAP_CONTENT));
         card.addView(oriSection);
 
         return card;
+    }
+
+    private View buildInputCard(Activity activity,
+                                StudioDrawables.Palette palette,
+                                boolean compact,
+                                boolean keyboardHaptics,
+                                float trackpadSpeed,
+                                float trackpadScrollSpeed,
+                                Callbacks callbacks) {
+        final LinearLayout card = new LinearLayout(activity);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setBackground(StudioDrawables.card(
+            activity, palette.surface, palette.hairline, 18f, 0.8f));
+
+        // 1. 键盘触感反馈
+        final LinearLayout hapticsRow = new LinearLayout(activity);
+        hapticsRow.setOrientation(LinearLayout.HORIZONTAL);
+        hapticsRow.setGravity(Gravity.CENTER_VERTICAL);
+        hapticsRow.setPadding(
+            UiModels.dp(activity, 16f), UiModels.dp(activity, 14f),
+            UiModels.dp(activity, 16f), UiModels.dp(activity, 14f));
+
+        final LinearLayout hapticsLabels = new LinearLayout(activity);
+        hapticsLabels.setOrientation(LinearLayout.VERTICAL);
+        final TextView hapticsTitle = new TextView(activity);
+        hapticsTitle.setText("键盘触感反馈");
+        hapticsTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
+        hapticsTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        hapticsTitle.setTextColor(palette.ink);
+        hapticsLabels.addView(hapticsTitle, UiModels.bottomMarginLp(activity, 3f));
+
+        final TextView hapticsSub = new TextView(activity);
+        hapticsSub.setText("在键盘与触控板模式下按下按键时触发轻度线性震动");
+        hapticsSub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        hapticsSub.setLineSpacing(UiModels.dp(activity, 2f), 1.0f);
+        hapticsSub.setTextColor(palette.inkSecondary);
+        hapticsLabels.addView(hapticsSub);
+
+        final LinearLayout.LayoutParams hLblLp = new LinearLayout.LayoutParams(
+            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        hLblLp.rightMargin = UiModels.dp(activity, 12f);
+        hapticsRow.addView(hapticsLabels, hLblLp);
+
+        final Switch hapticsSwitch = new Switch(activity);
+        hapticsSwitch.setShowText(false);
+        hapticsSwitch.setChecked(keyboardHaptics);
+        styleSwitch(hapticsSwitch, palette, keyboardHaptics);
+        hapticsSwitch.setOnCheckedChangeListener((btn, checked) -> {
+            styleSwitch(hapticsSwitch, palette, checked);
+            callbacks.onToggleKeyboardHaptics(checked);
+        });
+        hapticsRow.addView(hapticsSwitch);
+        card.addView(hapticsRow);
+
+        card.addView(makeSettingsRowDivider(activity, palette));
+
+        // 2. 触控板指针速度
+        final LinearLayout ptrSec = new LinearLayout(activity);
+        ptrSec.setOrientation(LinearLayout.VERTICAL);
+        ptrSec.setPadding(
+            UiModels.dp(activity, 16f), UiModels.dp(activity, 14f),
+            UiModels.dp(activity, 16f), UiModels.dp(activity, 14f));
+
+        final LinearLayout ptrHdr = new LinearLayout(activity);
+        ptrHdr.setOrientation(LinearLayout.HORIZONTAL);
+        ptrHdr.setGravity(Gravity.CENTER_VERTICAL);
+        final LinearLayout ptrLabels = new LinearLayout(activity);
+        ptrLabels.setOrientation(LinearLayout.VERTICAL);
+        final TextView ptrTitle = new TextView(activity);
+        ptrTitle.setText("触控板指针速度");
+        ptrTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
+        ptrTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        ptrTitle.setTextColor(palette.ink);
+        ptrLabels.addView(ptrTitle, UiModels.bottomMarginLp(activity, 3f));
+        final TextView ptrSub = new TextView(activity);
+        ptrSub.setText("无级调节光标移动倍率，实时生效，同时作用于 macOS 与 Windows");
+        ptrSub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        ptrSub.setTextColor(palette.inkSecondary);
+        ptrLabels.addView(ptrSub);
+        ptrHdr.addView(ptrLabels, new LinearLayout.LayoutParams(
+            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        trackpadSpeedValueView = new TextView(activity);
+        trackpadSpeedValueView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+        trackpadSpeedValueView.setTypeface(Typeface.DEFAULT_BOLD);
+        trackpadSpeedValueView.setTextColor(palette.accent);
+        trackpadSpeedValueView.setFontFeatureSettings("tnum");
+        ptrHdr.addView(trackpadSpeedValueView, UiModels.rightMarginLp(activity, 8f));
+
+        trackpadSpeedResetView = makeDefaultResetChip(activity, palette,
+            () -> callbacks.onSelectTrackpadSpeed(UiModels.DEFAULT_TRACKPAD_SPEED));
+        ptrHdr.addView(trackpadSpeedResetView);
+        ptrSec.addView(ptrHdr, UiModels.bottomMarginLp(activity, 8f));
+
+        final LinearLayout ptrSliderRow = new LinearLayout(activity);
+        ptrSliderRow.setOrientation(LinearLayout.HORIZONTAL);
+        ptrSliderRow.setGravity(Gravity.CENTER_VERTICAL);
+        ptrSliderRow.addView(makeSlowFastLabel(activity, palette, "慢"));
+        trackpadSpeedSeekBar = new SeekBar(activity);
+        trackpadSpeedSeekBar.setMax(Math.round(
+            (UiModels.TRACKPAD_SPEED_MAX - UiModels.TRACKPAD_SPEED_MIN) / UiModels.TRACKPAD_SPEED_STEP));
+        styleSeekBar(trackpadSpeedSeekBar, palette);
+        trackpadSpeedSeekBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override
+            public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
+                if (fromUser) {
+                    final float val = UiModels.TRACKPAD_SPEED_MIN + progress * UiModels.TRACKPAD_SPEED_STEP;
+                    callbacks.onSelectTrackpadSpeed(val);
+                }
+            }
+            @Override public void onStartTrackingTouch(SeekBar seekBar) {}
+            @Override public void onStopTrackingTouch(SeekBar seekBar) {}
+        });
+        ptrSliderRow.addView(trackpadSpeedSeekBar, new LinearLayout.LayoutParams(
+            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        ptrSliderRow.addView(makeSlowFastLabel(activity, palette, "快"));
+        ptrSec.addView(ptrSliderRow, new LinearLayout.LayoutParams(
+            compact ? ViewGroup.LayoutParams.MATCH_PARENT : UiModels.dp(activity, 460f),
+            ViewGroup.LayoutParams.WRAP_CONTENT));
+        card.addView(ptrSec);
+
+        card.addView(makeSettingsRowDivider(activity, palette));
+
+        // 3. 触控板滚动速度
+        final LinearLayout scrSec = new LinearLayout(activity);
+        scrSec.setOrientation(LinearLayout.VERTICAL);
+        scrSec.setPadding(
+            UiModels.dp(activity, 16f), UiModels.dp(activity, 14f),
+            UiModels.dp(activity, 16f), UiModels.dp(activity, 16f));
+
+        final LinearLayout scrHdr = new LinearLayout(activity);
+        scrHdr.setOrientation(LinearLayout.HORIZONTAL);
+        scrHdr.setGravity(Gravity.CENTER_VERTICAL);
+        final LinearLayout scrLabels = new LinearLayout(activity);
+        scrLabels.setOrientation(LinearLayout.VERTICAL);
+        final TextView scrTitle = new TextView(activity);
+        scrTitle.setText("触控板滚动速度");
+        scrTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
+        scrTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        scrTitle.setTextColor(palette.ink);
+        scrLabels.addView(scrTitle, UiModels.bottomMarginLp(activity, 3f));
+        final TextView scrSub = new TextView(activity);
+        scrSub.setText("无级调节双指滚轮与惯性滚动倍率，实时生效");
+        scrSub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        scrSub.setTextColor(palette.inkSecondary);
+        scrLabels.addView(scrSub);
+        scrHdr.addView(scrLabels, new LinearLayout.LayoutParams(
+            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        trackpadScrollValueView = new TextView(activity);
+        trackpadScrollValueView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+        trackpadScrollValueView.setTypeface(Typeface.DEFAULT_BOLD);
+        trackpadScrollValueView.setTextColor(palette.accent);
+        trackpadScrollValueView.setFontFeatureSettings("tnum");
+        scrHdr.addView(trackpadScrollValueView, UiModels.rightMarginLp(activity, 8f));
+
+        trackpadScrollResetView = makeDefaultResetChip(activity, palette,
+            () -> callbacks.onSelectTrackpadScrollSpeed(UiModels.DEFAULT_TRACKPAD_SCROLL_SPEED));
+        scrHdr.addView(trackpadScrollResetView);
+        scrSec.addView(scrHdr, UiModels.bottomMarginLp(activity, 8f));
+
+        final LinearLayout scrSliderRow = new LinearLayout(activity);
+        scrSliderRow.setOrientation(LinearLayout.HORIZONTAL);
+        scrSliderRow.setGravity(Gravity.CENTER_VERTICAL);
+        scrSliderRow.addView(makeSlowFastLabel(activity, palette, "慢"));
+        trackpadScrollSeekBar = new SeekBar(activity);
+        trackpadScrollSeekBar.setMax(Math.round(
+            (UiModels.TRACKPAD_SCROLL_SPEED_MAX - UiModels.TRACKPAD_SCROLL_SPEED_MIN)
+                / UiModels.TRACKPAD_SCROLL_SPEED_STEP));
+        styleSeekBar(trackpadScrollSeekBar, palette);
+        trackpadScrollSeekBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override
+            public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
+                if (fromUser) {
+                    final float val = UiModels.TRACKPAD_SCROLL_SPEED_MIN
+                        + progress * UiModels.TRACKPAD_SCROLL_SPEED_STEP;
+                    callbacks.onSelectTrackpadScrollSpeed(val);
+                }
+            }
+            @Override public void onStartTrackingTouch(SeekBar seekBar) {}
+            @Override public void onStopTrackingTouch(SeekBar seekBar) {}
+        });
+        scrSliderRow.addView(trackpadScrollSeekBar, new LinearLayout.LayoutParams(
+            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        scrSliderRow.addView(makeSlowFastLabel(activity, palette, "快"));
+        scrSec.addView(scrSliderRow, new LinearLayout.LayoutParams(
+            compact ? ViewGroup.LayoutParams.MATCH_PARENT : UiModels.dp(activity, 460f),
+            ViewGroup.LayoutParams.WRAP_CONTENT));
+        card.addView(scrSec);
+
+        updateTrackpadSpeedUi(trackpadSpeed, trackpadScrollSpeed);
+        return card;
+    }
+
+    private TextView makeDefaultResetChip(Activity activity, StudioDrawables.Palette palette,
+                                          Runnable onTap) {
+        final TextView chip = new TextView(activity);
+        chip.setText("默认");
+        chip.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+        chip.setTextColor(palette.inkSecondary);
+        chip.setGravity(Gravity.CENTER);
+        chip.setPadding(UiModels.dp(activity, 8f), 0, UiModels.dp(activity, 8f), 0);
+        chip.setBackground(StudioDrawables.pill(activity, palette.subtle, Color.TRANSPARENT, 0f));
+        chip.setLayoutParams(new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, UiModels.dp(activity, 24f)));
+        UiModels.attachPressScale(chip);
+        chip.setOnClickListener(v -> onTap.run());
+        return chip;
+    }
+
+    private TextView makeSlowFastLabel(Activity activity, StudioDrawables.Palette palette, String text) {
+        final TextView tv = new TextView(activity);
+        tv.setText(text);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+        tv.setTextColor(palette.inkMuted);
+        tv.setPadding(UiModels.dp(activity, 4f), 0, UiModels.dp(activity, 4f), 0);
+        return tv;
+    }
+
+    private static void styleSeekBar(SeekBar sb, StudioDrawables.Palette palette) {
+        sb.setProgressTintList(ColorStateList.valueOf(palette.accent));
+        sb.setThumbTintList(ColorStateList.valueOf(palette.accent));
+        sb.setProgressBackgroundTintList(ColorStateList.valueOf(palette.hairline));
     }
 
     private View buildPerfCard(Activity activity,
@@ -859,7 +1391,6 @@ final class SettingsSection {
         card.setBackground(StudioDrawables.card(
             activity, palette.surface, palette.hairline, 18f, 0.8f));
 
-        // 1. 性能参数浮窗开关
         final LinearLayout hudRow = new LinearLayout(activity);
         hudRow.setOrientation(LinearLayout.HORIZONTAL);
         hudRow.setGravity(Gravity.CENTER_VERTICAL);
@@ -901,7 +1432,6 @@ final class SettingsSection {
 
         card.addView(makeSettingsRowDivider(activity, palette));
 
-        // 2. 连接与解码诊断入口
         final LinearLayout diagRow = new LinearLayout(activity);
         diagRow.setOrientation(LinearLayout.HORIZONTAL);
         diagRow.setGravity(Gravity.CENTER_VERTICAL);
@@ -931,7 +1461,6 @@ final class SettingsSection {
 
         card.addView(makeSettingsRowDivider(activity, palette));
 
-        // 3. 重新握手 USB 连接
         final LinearLayout reconnRow = new LinearLayout(activity);
         reconnRow.setOrientation(LinearLayout.HORIZONTAL);
         reconnRow.setGravity(Gravity.CENTER_VERTICAL);

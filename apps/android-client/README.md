@@ -1,8 +1,7 @@
 # DeskMate Android Client
 
-Android 副屏客户端：通过 `UsbManager.openAccessory()` 接入 AOA，NDK 侧复用
-`core/` 的 `DeviceSession`，MediaCodec 直接解码到 `SurfaceView`，并把
-`MotionEvent` 多点触控归一化为 28 字节 Basic Input。
+Android 副屏客户端（零第三方依赖，纯 Android Framework + NDK）：通过 `UsbManager.openAccessory()` 接入 AOA，NDK 侧复用
+`core/` 的 `DeviceSession`，`AMediaCodec` 直接解码到 `SurfaceView`、`AAudio` 播放主机系统音频，支持多点触控反控与「键盘与触控板 + 跨平台 Touch Bar」热切换。
 
 ## 构建
 
@@ -52,17 +51,21 @@ bash apps/common/tests/run_android_io_test.sh
 ## 结构
 
 ```text
-app/src/main/cpp/accessory_io.cpp          fd 借用 + POLLIN 门控 + 无锁原子计数
-app/src/main/cpp/client_engine.cpp         DeviceSession、输入队列、Surface 生命周期
-app/src/main/cpp/video_decoder.cpp         AMediaCodec 双线程低延迟解码 → Surface
-app/src/main/java/.../AccessoryLink.java   USB 权限与 handle 所有权
-app/src/main/java/.../DeviceLayout.java    平板/手机形态判断、竖屏/自动横屏、挖孔/R 角安全区视口与异比例等比适配计算
-app/src/main/java/.../UiModels.java        UI 状态、调色板与设置分类模型
-app/src/main/java/.../MainActivity.java    活动生命周期、导航框架、SurfaceView 与 MotionEvent
-app/src/main/java/.../*Section.java        首页（HomeSection）、分类设置页（SettingsSection）、诊断页（DiagnosticsSection）
-app/src/main/java/.../DisplayHudController.java  全屏双行性能浮窗与工具栏控制器
+app/src/main/cpp/accessory_io.cpp               fd 借用 + POLLIN 门控 + 无锁原子计数
+app/src/main/cpp/client_engine.cpp              DeviceSession、工作模式热切换、原始 HID/触控板直通、Touch Bar 协议与音频空闲回收
+app/src/main/cpp/video_decoder.cpp              AMediaCodec 双线程低延迟解码 → Surface
+app/src/main/java/.../AccessoryLink.java        USB 权限、主机序列号识别、主动断开与 handle 所有权
+app/src/main/java/.../DeviceLayout.java         平板/手机形态判断、竖屏/自动横屏、键鼠模式沉浸横屏与安全区视口计算
+app/src/main/java/.../UiModels.java             UI 状态、工作模式与主机历史模型、指针/滚动倍率编码与橡皮筋阻尼工具
+app/src/main/java/.../MainActivity.java         统一顶栏导航、副屏/键鼠热切换、主机历史持久化与 5 级退避自动重连
+app/src/main/java/.../*Section.java             首页（HomeSection）、分类设置页（SettingsSection）、关于页（AboutSection）、诊断页（DiagnosticsSection）
+app/src/main/java/.../DisplayHudController.java 全屏可拖拽停靠 HUD 浮窗与双行性能遥测胶囊
+app/src/main/java/.../KeyboardLayout.java       HID/触控板/Touch Bar 协议常量、Mac/Win 14.5u 键位表与分级触觉反馈
+app/src/main/java/.../KeyboardTrackpadView.java 键盘与触控板工作台（Canvas 零 Diff 键盘、掌压抑制多点触控板、顶栏与调校抽屉）
+app/src/main/java/.../TouchBarPanelView.java    跨平台 OLED Touch Bar（实时歌词/频谱/封面流光、5 模式中栏、fn F1-F12 与 Control Strip）
+app/src/main/java/.../TouchBarFluidSliderView.java  60fps 粒子流光亮度/音量滑条（棘轮触觉与橡皮筋回弹）
 app/src/main/java/.../SettingsCategoryIconView.java  设置分类共享图标视图
-app/src/main/java/.../UiIcons.java         Quiet Glyph framework tint / compound drawable 辅助
+app/src/main/java/.../UiIcons.java              Quiet Glyph framework tint / compound drawable 辅助
 ```
 
 ## UI 图标
@@ -93,7 +96,9 @@ SVG 保持 24 × 24 viewBox 与 1.5 描边；生成器按实际显示尺寸补�
   `TouchTracker` 通过快照差分生成 down/move/up，避免逐指转发把其他触点误判为抬起。
 - 输出分辨率：在「系统设置 → 输出分辨率」提供 **自适应**（默认跟随屏幕/安全区净像素）、6 档常用预设（`1280×720`、`1920×1080`、`1920×1200`、`2560×1440`、`2560×1600`、`2160×1440`）与 **自定义** 宽高输入（校验范围 `640–3840 × 480–2160`、宽高比 `≤ 3.5:1`、横屏偶数对齐），通过 `NativeBridge.setPreferredResolution()` 同步给 `ClientEngine` 并在重连后生效。
 - 画面安全区（对齐鸿蒙版）：在「系统设置 → 画面安全区」支持 **自动避让 / 对称居中 / 全屏铺满** 三档切换；自动读取 `DisplayCutout`（含瀑布屏边缘与竖屏挖孔投影）与 `RoundedCorner`（Android 12+，低版本手机默认回退 28dp），横屏 180° 翻转时通过 `DisplayListener` 自动切换左右避让边，并通过 `NativeBridge.setDisplayMetrics()` 将安全区净像素同步给握手与软重连协商；「全屏铺满」仅清零安全区边距，仍按协商分辨率（`activeResolution`）等比居中显示以避免异比例拉伸。
-- 全屏性能浮窗与诊断遥测：全屏双行悬浮胶囊与诊断页实时展示 **Rx / Rd FPS**（接收/渲染帧率）、**实时丢帧率（%）**、**码率**、**USB 链路往返延迟（RTT，ms）**、**硬件解码耗时（ms）**、**协商分辨率**与**本机电量（%）**。`video_decoder.cpp` 按 `presentationTimeUs` 统计 `AMediaCodec` 输入至输出的 EMA 平均解码耗时，`client_engine.cpp` 每秒调用 `DeviceSession::request_clock_sync()` 探测链路 RTT 并经 JNI 快照导出 `decodeAvgMs` / `linkRttMs`，Java 侧通过 `BatteryManager.BATTERY_PROPERTY_CAPACITY` 每 15 秒轮询设备电量。
+- 全屏可拖拽 HUD 与诊断遥测：全屏 HUD 支持 1:1 跟手拖拽、橡皮筋越界阻尼、`VelocityTracker` 惯性吸附左右边缘（自动避让右上角遥测胶囊）与 3.5 秒闲置淡出，展开后可一键返回主页、切换横竖屏或热切至键鼠模式；双行遥测胶囊与 15 项诊断页实时展示 **Rx / Rd FPS**、**实时丢帧率（%）**、**码率**、**USB 链路 RTT（ms）**、**硬解耗时（ms）**、**协商分辨率**、**工作模式**、**触控后端**与**本机电量（%）**。
+- 统一首页与最近主机记录：顶部导航统一为 4 页（首页 / 设置 / 诊断 / 关于），连接后首页展示活跃主机主卡与工作模式选择卡（扩展副屏 / 键盘与触控板），等待连接时折叠展示 3 步连接指引；本地自动去重持久化最近连接主机（含 `dm:v1:<os>:<hash16>` 稳定身份标识），支持长按删除。
+- 键盘与触控板模式（对齐鸿蒙版）：通过 `NativeBridge.setWorkMode()` 与扩展副屏不断开 USB 热切换，支持平板「键鼠 / 键盘 / 触控」三态与手机「键盘 / 触控」二态布局、顶栏调校抽屉（Mac/Win 键位 + 指针/滚动倍率）、Canvas 自绘键盘（零 View 树 diff、双击锁定修饰键/`fn`）、75 ms 击键掌压抑制与 9 dp 边缘防误触多点触控板，以及独立隔离渲染的深色 OLED 跨平台 Touch Bar（45 ms 状态轮询、后台封面解码与流光配色、30 fps 12 频段频谱、60 fps 粒子流光滑条与 5%/25% 棘轮触觉反馈）。
 
 ## 已知边界
 

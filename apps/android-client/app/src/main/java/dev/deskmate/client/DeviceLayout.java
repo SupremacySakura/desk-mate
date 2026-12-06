@@ -149,6 +149,14 @@ final class DeviceLayout {
     }
 
     static int preferredOrientationForPage(boolean isPhone, boolean inDisplay, String orientationMode) {
+        return preferredOrientationForPage(isPhone, inDisplay, orientationMode, false);
+    }
+
+    static int preferredOrientationForPage(boolean isPhone, boolean inDisplay,
+                                           String orientationMode, boolean inKeyboard) {
+        if (inKeyboard) {
+            return ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE;
+        }
         if (!inDisplay) {
             return isPhone
                 ? ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
@@ -165,7 +173,7 @@ final class DeviceLayout {
     }
 
     static int preferredOrientationForPage(boolean isPhone, boolean inDisplay) {
-        return preferredOrientationForPage(isPhone, inDisplay, ORIENTATION_LANDSCAPE);
+        return preferredOrientationForPage(isPhone, inDisplay, ORIENTATION_LANDSCAPE, false);
     }
 
     static SafeInsets readSafeInsets(WindowInsets insets) {
@@ -558,29 +566,37 @@ final class DeviceLayout {
     }
 
     static void applyWindowPresentation(Activity activity, boolean isPhone, boolean inDisplay) {
-        applyWindowPresentation(activity, isPhone, inDisplay, ORIENTATION_LANDSCAPE);
+        applyWindowPresentation(activity, isPhone, inDisplay, ORIENTATION_LANDSCAPE, false);
+    }
+
+    static void applyWindowPresentation(Activity activity, boolean isPhone,
+                                        boolean inDisplay, String orientationMode) {
+        applyWindowPresentation(activity, isPhone, inDisplay, orientationMode, false);
     }
 
     @SuppressWarnings("deprecation")
-    static void applyWindowPresentation(Activity activity, boolean isPhone, boolean inDisplay, String orientationMode) {
+    static void applyWindowPresentation(Activity activity, boolean isPhone,
+                                        boolean inDisplay, String orientationMode,
+                                        boolean inKeyboard) {
         final Window window = activity.getWindow();
         if (window == null) {
             return;
         }
+        final boolean immersive = inDisplay || inKeyboard;
         final StudioDrawables.Palette p = StudioDrawables.palette(activity);
         if (Build.VERSION.SDK_INT >= 30) {
             window.setDecorFitsSystemWindows(false);
             final WindowInsetsController controller = window.getInsetsController();
             if (controller != null) {
-                if (inDisplay) {
+                if (immersive) {
                     controller.hide(WindowInsets.Type.systemBars());
                     controller.setSystemBarsBehavior(
                         WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
                     controller.setSystemBarsAppearance(0,
                         WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
                             | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS);
-                    window.setStatusBarColor(Color.BLACK);
-                    window.setNavigationBarColor(Color.BLACK);
+                    window.setStatusBarColor(inKeyboard ? p.canvas : Color.BLACK);
+                    window.setNavigationBarColor(inKeyboard ? p.canvas : Color.BLACK);
                 } else {
                     controller.show(WindowInsets.Type.systemBars());
                     final int lightAppearance = p.dark
@@ -591,13 +607,13 @@ final class DeviceLayout {
                         lightAppearance,
                         WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
                             | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS);
-                    window.setStatusBarColor(p.surface);
-                    window.setNavigationBarColor(p.surface);
+                    window.setStatusBarColor(p.canvas);
+                    window.setNavigationBarColor(p.canvas);
                 }
             }
         } else {
             final View decor = window.getDecorView();
-            if (inDisplay) {
+            if (immersive) {
                 decor.setSystemUiVisibility(
                     View.SYSTEM_UI_FLAG_LAYOUT_STABLE
                         | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
@@ -605,8 +621,8 @@ final class DeviceLayout {
                         | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
                         | View.SYSTEM_UI_FLAG_FULLSCREEN
                         | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
-                window.setStatusBarColor(Color.BLACK);
-                window.setNavigationBarColor(Color.BLACK);
+                window.setStatusBarColor(inKeyboard ? p.canvas : Color.BLACK);
+                window.setNavigationBarColor(inKeyboard ? p.canvas : Color.BLACK);
             } else {
                 int flags = View.SYSTEM_UI_FLAG_LAYOUT_STABLE
                     | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
@@ -618,12 +634,13 @@ final class DeviceLayout {
                     }
                 }
                 decor.setSystemUiVisibility(flags);
-                window.setStatusBarColor(p.surface);
-                window.setNavigationBarColor(p.surface);
+                window.setStatusBarColor(p.canvas);
+                window.setNavigationBarColor(p.canvas);
             }
         }
 
-        final int targetOrientation = preferredOrientationForPage(isPhone, inDisplay, orientationMode);
+        final int targetOrientation = preferredOrientationForPage(
+            isPhone, inDisplay, orientationMode, inKeyboard);
         if (activity.getRequestedOrientation() != targetOrientation) {
             activity.setRequestedOrientation(targetOrientation);
         }

@@ -17,7 +17,8 @@ import java.io.IOException;
 
 /**
  * Owns the UsbManager accessory handle. Native code only borrows accessoryFd.
- * Mirrors HarmonyOS AccessoryLink states: searching, authorizing, connected, error.
+ * Mirrors HarmonyOS AccessoryLink states: searching, authorizing, connected,
+ * disconnected, error.
  */
 final class AccessoryLink {
     private static final String TAG = "DeskMateLink";
@@ -28,6 +29,7 @@ final class AccessoryLink {
         SEARCHING,
         AUTHORIZING,
         CONNECTED,
+        DISCONNECTED,
         ERROR
     }
 
@@ -35,11 +37,20 @@ final class AccessoryLink {
         final State state;
         final String message;
         final int accessoryFd;
+        final String hostSerial;
+        final String hostDescription;
 
         Snapshot(State state, String message, int accessoryFd) {
+            this(state, message, accessoryFd, "", "");
+        }
+
+        Snapshot(State state, String message, int accessoryFd,
+                 String hostSerial, String hostDescription) {
             this.state = state;
             this.message = message;
             this.accessoryFd = accessoryFd;
+            this.hostSerial = hostSerial != null ? hostSerial : "";
+            this.hostDescription = hostDescription != null ? hostDescription : "";
         }
     }
 
@@ -59,6 +70,9 @@ final class AccessoryLink {
     private boolean started;
     private boolean receiverRegistered;
     private boolean permissionPending;
+    private boolean retryRequired;
+    private String hostSerial = "";
+    private String hostDescription = "";
     private Snapshot currentSnapshot = new Snapshot(State.SEARCHING, "waiting for USB host", -1);
 
     private final Runnable pollScan = new Runnable() {
@@ -67,9 +81,18 @@ final class AccessoryLink {
             if (!started) {
                 return;
             }
-            if (descriptor == null && !permissionPending &&
-                currentSnapshot.state != State.ERROR) {
+            if (descriptor == null && !permissionPending && !retryRequired &&
+                currentSnapshot.state != State.ERROR &&
+                currentSnapshot.state != State.DISCONNECTED) {
                 openAccessory();
+            } else if (retryRequired && manager != null) {
+                final UsbAccessory[] accessories = manager.getAccessoryList();
+                if (accessories == null || accessories.length == 0) {
+                    retryRequired = false;
+                    hostSerial = "";
+                    hostDescription = "";
+                    emit(State.SEARCHING, "waiting for USB accessory", -1);
+                }
             }
             handler.postDelayed(this, 1000L);
         }
@@ -88,17 +111,23 @@ final class AccessoryLink {
                     final boolean granted = intent.getBooleanExtra(
                         UsbManager.EXTRA_PERMISSION_GRANTED, false);
                     if (granted) {
+                        retryRequired = false;
                         emit(State.SEARCHING, "permission granted, opening accessory", -1);
                         openAccessory();
                     } else {
+                        retryRequired = true;
                         emit(State.ERROR, "USB accessory permission denied", -1);
                     }
                 } else if (UsbManager.ACTION_USB_ACCESSORY_DETACHED.equals(action)) {
                     close();
                     permissionPending = false;
+                    retryRequired = false;
+                    hostSerial = "";
+                    hostDescription = "";
                     emit(State.SEARCHING, "accessory detached, waiting for USB", -1);
                     listener.onDetached();
                 } else if (UsbManager.ACTION_USB_ACCESSORY_ATTACHED.equals(action)) {
+                    retryRequired = false;
                     openAccessory();
                 }
             }
@@ -111,10 +140,13 @@ final class AccessoryLink {
 
     void start() {
         if (started) {
-            openAccessory();
+            if (!retryRequired) {
+                openAccessory();
+            }
             return;
         }
         started = true;
+        retryRequired = false;
         if (!receiverRegistered) {
             final IntentFilter filter = new IntentFilter();
             filter.addAction(ACTION_USB_PERMISSION);
@@ -136,13 +168,22 @@ final class AccessoryLink {
 
     void retry() {
         permissionPending = false;
+        retryRequired = false;
         close();
         emit(State.SEARCHING, "retrying USB accessory connection", -1);
         openAccessory();
     }
 
+    void disconnectSession() {
+        permissionPending = false;
+        retryRequired = true;
+        close();
+        emit(State.DISCONNECTED, "user_disconnected", -1);
+    }
+
     void reconnect() {
         permissionPending = false;
+        retryRequired = false;
         close();
         emit(State.SEARCHING, "reconnecting USB accessory", -1);
         listener.onDetached();
@@ -155,13 +196,21 @@ final class AccessoryLink {
         }
         final UsbAccessory[] accessories = manager.getAccessoryList();
         if (accessories == null || accessories.length == 0) {
+            retryRequired = false;
+            hostSerial = "";
+            hostDescription = "";
             if (currentSnapshot.state != State.SEARCHING &&
                 currentSnapshot.state != State.ERROR) {
                 emit(State.SEARCHING, "waiting for USB accessory", -1);
             }
             return;
         }
+        if (retryRequired) {
+            return;
+        }
         final UsbAccessory accessory = accessories[0];
+        hostSerial = accessory.getSerial() != null ? accessory.getSerial().trim() : "";
+        hostDescription = accessory.getDescription() != null ? accessory.getDescription().trim() : "";
         if (!manager.hasPermission(accessory)) {
             if (permissionPending) {
                 return;
@@ -179,11 +228,13 @@ final class AccessoryLink {
         try {
             descriptor = manager.openAccessory(accessory);
         } catch (SecurityException error) {
+            retryRequired = true;
             emit(State.ERROR, "openAccessory permission failed: " + error.getMessage(), -1);
             return;
         }
         if (descriptor == null || descriptor.getFd() <= 0) {
             close();
+            retryRequired = true;
             emit(State.ERROR, "accessory descriptor is invalid", -1);
             return;
         }
@@ -219,7 +270,7 @@ final class AccessoryLink {
     }
 
     private void emit(State state, String message, int fd) {
-        currentSnapshot = new Snapshot(state, message, fd);
+        currentSnapshot = new Snapshot(state, message, fd, hostSerial, hostDescription);
         listener.onStateChanged(currentSnapshot);
     }
 }

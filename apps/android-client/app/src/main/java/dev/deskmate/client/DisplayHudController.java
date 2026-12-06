@@ -1,12 +1,18 @@
 package dev.deskmate.client;
 
+import android.annotation.SuppressLint;
 import android.content.Context;
 import android.graphics.Typeface;
+import android.os.Handler;
+import android.os.Looper;
 import android.util.TypedValue;
 import android.view.Gravity;
+import android.view.MotionEvent;
+import android.view.VelocityTracker;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.animation.DecelerateInterpolator;
+import android.widget.FrameLayout;
 import android.widget.ImageButton;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
@@ -15,17 +21,27 @@ import android.widget.TextView;
 import java.util.Locale;
 
 /**
- * Manages the full-screen display HUD (top-left return/toggle buttons and
- * top-right two-row telemetry capsule) with incremental diff updates.
+ * Full-screen display HUD mirroring HarmonyOS DisplayHudOverlay.ets:
+ * - Draggable toggle pill with 1:1 tracking, rubberband overscroll, momentum
+ *   edge snap (left/right), and 3.5s idle dimming
+ * - Expandable pills: 返回主页 / 横竖屏翻转 / 键鼠
+ * - Top-right two-row telemetry capsule with incremental diff updates
  */
 final class DisplayHudController {
+    private static final long IDLE_DIM_DELAY_MS = 3500L;
+    private static final float IDLE_DIM_OPACITY = 0.36f;
+
     private final Context context;
     private final boolean isPhone;
-    private final LinearLayout container;
+    private final FrameLayout container;
+    private final Handler handler = new Handler(Looper.getMainLooper());
 
+    private LinearLayout controlCluster;
+    private ImageButton hudToggleBtn;
     private TextView hudReturnBtn;
     private TextView hudRotateBtn;
-    private ImageButton hudToggleBtn;
+    private TextView hudKeyboardBtn;
+
     private LinearLayout hudMetricsPill;
     private TextView hudFpsValue;
     private TextView hudBitrateValue;
@@ -37,6 +53,25 @@ final class DisplayHudController {
     private TextView hudDecodeValue;
     private View hudBatteryDivider;
     private TextView hudBatteryValue;
+
+    private boolean dockRight;
+    private float hudX;
+    private float hudY;
+    private boolean positionInitialized;
+    private boolean isDragging;
+    private boolean isIdleDimmed;
+    private float dragDownRawX;
+    private float dragDownRawY;
+    private float dragStartX;
+    private float dragStartY;
+    private VelocityTracker velocityTracker;
+
+    private int padLeftPx;
+    private int padTopPx;
+    private int padRightPx;
+    private int padBottomPx;
+
+    private Runnable onToggleControlsCallback;
 
     private boolean hudStateInitialized;
     private boolean lastHudExpanded;
@@ -53,145 +88,113 @@ final class DisplayHudController {
     private String lastHudDecodeText = "";
     private String lastHudBatteryText = "";
 
-    DisplayHudController(Context context, boolean isPhone, LinearLayout container) {
+    private final Runnable idleDimTask = () -> {
+        if (!lastHudExpanded && !isDragging) {
+            isIdleDimmed = true;
+            applyClusterAlpha();
+        }
+    };
+
+    DisplayHudController(Context context, boolean isPhone, FrameLayout container) {
         this.context = context;
         this.isPhone = isPhone;
         this.container = container;
+        this.padLeftPx = dp(14f);
+        this.padTopPx = dp(10f);
+        this.padRightPx = dp(14f);
+        this.padBottomPx = dp(10f);
     }
 
-    void init(Runnable onReturnHome, Runnable onToggleOrientation, Runnable onToggleControls) {
+    @SuppressLint("ClickableViewAccessibility")
+    void init(Runnable onReturnHome,
+              Runnable onSwitchToKeyboard,
+              Runnable onToggleOrientation,
+              Runnable onToggleControls) {
+        this.onToggleControlsCallback = onToggleControls;
         hudStateInitialized = false;
+        positionInitialized = false;
+        dockRight = false;
+        isDragging = false;
+        isIdleDimmed = false;
+        handler.removeCallbacks(idleDimTask);
         container.removeAllViews();
-        container.setOrientation(LinearLayout.HORIZONTAL);
-        container.setGravity(Gravity.CENTER_VERTICAL);
 
-        hudReturnBtn = new TextView(context);
-        hudReturnBtn.setText("返回主页");
-        hudReturnBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, isPhone ? 12f : 12.5f);
-        hudReturnBtn.setTypeface(Typeface.DEFAULT_BOLD);
-        hudReturnBtn.setTextColor(StudioDrawables.COLOR_HUD_INK);
-        hudReturnBtn.setGravity(Gravity.CENTER);
-        hudReturnBtn.setBackground(StudioDrawables.pill(
-            context, StudioDrawables.COLOR_HUD_BG, StudioDrawables.COLOR_HUD_BORDER, 0.8f));
-        hudReturnBtn.setPadding(dp(isPhone ? 12f : 14f), 0, dp(isPhone ? 12f : 14f), 0);
-        UiIcons.setLeadingCompoundIcon(
-            hudReturnBtn, R.drawable.ic_quiet_back, StudioDrawables.COLOR_HUD_INK, 18f, 5f);
-        final LinearLayout.LayoutParams retLp = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, dp(isPhone ? 34f : 38f));
-        retLp.rightMargin = dp(8f);
-        UiModels.attachPressScale(hudReturnBtn);
-        hudReturnBtn.setOnClickListener(v -> onReturnHome.run());
-        container.addView(hudReturnBtn, retLp);
+        // 1. Top-right two-row telemetry capsule
+        hudMetricsPill = buildTelemetryCapsule();
+        final FrameLayout.LayoutParams metricsLp = new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            Gravity.TOP | Gravity.END);
+        metricsLp.topMargin = padTopPx;
+        metricsLp.rightMargin = padRightPx;
+        container.addView(hudMetricsPill, metricsLp);
 
-        hudRotateBtn = new TextView(context);
-        hudRotateBtn.setText("竖屏");
-        hudRotateBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, isPhone ? 12f : 12.5f);
-        hudRotateBtn.setTypeface(Typeface.DEFAULT_BOLD);
-        hudRotateBtn.setTextColor(StudioDrawables.COLOR_HUD_INK);
-        hudRotateBtn.setGravity(Gravity.CENTER);
-        hudRotateBtn.setBackground(StudioDrawables.pill(
-            context, StudioDrawables.COLOR_HUD_BG, StudioDrawables.COLOR_HUD_BORDER, 0.8f));
-        hudRotateBtn.setPadding(dp(isPhone ? 11f : 13f), 0, dp(isPhone ? 11f : 13f), 0);
-        UiIcons.setLeadingCompoundIcon(
-            hudRotateBtn, R.drawable.ic_quiet_refresh, StudioDrawables.COLOR_HUD_INK, 16f, 5f);
-        final LinearLayout.LayoutParams rotLp = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, dp(isPhone ? 34f : 38f));
-        rotLp.rightMargin = dp(8f);
-        UiModels.attachPressScale(hudRotateBtn);
-        hudRotateBtn.setOnClickListener(v -> onToggleOrientation.run());
-        container.addView(hudRotateBtn, rotLp);
+        // 2. Draggable control cluster
+        controlCluster = new LinearLayout(context);
+        controlCluster.setOrientation(LinearLayout.HORIZONTAL);
+        controlCluster.setGravity(Gravity.CENTER_VERTICAL);
 
         hudToggleBtn = new ImageButton(context);
-        hudToggleBtn.setImageResource(R.drawable.ic_quiet_chevron_down);
+        hudToggleBtn.setImageResource(R.drawable.ic_quiet_chevron_right);
         hudToggleBtn.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
         hudToggleBtn.setPadding(0, 0, 0, 0);
-        hudToggleBtn.setContentDescription("展开控制栏");
+        hudToggleBtn.setContentDescription("展开显示工具栏");
         UiIcons.tint(hudToggleBtn, StudioDrawables.COLOR_HUD_INK);
         hudToggleBtn.setBackground(StudioDrawables.pill(
             context, StudioDrawables.COLOR_HUD_BG, StudioDrawables.COLOR_HUD_BORDER, 0.8f));
-        UiModels.attachPressScale(hudToggleBtn);
-        hudToggleBtn.setOnClickListener(v -> onToggleControls.run());
-        container.addView(hudToggleBtn, new LinearLayout.LayoutParams(
-            dp(isPhone ? 34f : 38f), dp(isPhone ? 34f : 38f)));
 
-        final View spacer = new View(context);
-        container.addView(spacer, new LinearLayout.LayoutParams(0, 1, 1f));
+        final int pillPx = pillSizePx();
+        hudToggleBtn.setLayoutParams(new LinearLayout.LayoutParams(pillPx, pillPx));
+        hudToggleBtn.setOnTouchListener((v, event) -> handleToggleTouch(event));
 
-        hudMetricsPill = new LinearLayout(context);
-        hudMetricsPill.setOrientation(LinearLayout.VERTICAL);
-        hudMetricsPill.setGravity(Gravity.END);
-        hudMetricsPill.setClickable(false);
-        hudMetricsPill.setFocusable(false);
-        hudMetricsPill.setBackground(StudioDrawables.card(
-            context, StudioDrawables.COLOR_HUD_BG, StudioDrawables.COLOR_HUD_BORDER, 16f, 0.8f));
-        hudMetricsPill.setPadding(
-            dp(isPhone ? 10f : 14f), dp(isPhone ? 6f : 7f),
-            dp(isPhone ? 10f : 14f), dp(isPhone ? 6f : 7f));
+        hudReturnBtn = makeActionPill("返回主页", R.drawable.ic_quiet_back, 18f, () -> {
+            wakeFromIdle();
+            onReturnHome.run();
+        });
+        hudRotateBtn = makeActionPill("竖屏", R.drawable.ic_quiet_refresh, 15f, () -> {
+            wakeFromIdle();
+            onToggleOrientation.run();
+        });
+        hudKeyboardBtn = makeActionPill("键鼠", R.drawable.ic_quiet_touch, 16f, () -> {
+            wakeFromIdle();
+            onSwitchToKeyboard.run();
+        });
 
-        final LinearLayout row1 = new LinearLayout(context);
-        row1.setOrientation(LinearLayout.HORIZONTAL);
-        row1.setGravity(Gravity.CENTER_VERTICAL);
+        rebuildClusterOrder();
+        container.addView(controlCluster, new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            Gravity.TOP | Gravity.START));
 
-        final View pillDot = new View(context);
-        pillDot.setBackground(StudioDrawables.circleDot(StudioDrawables.COLOR_HUD_ACCENT));
-        final LinearLayout.LayoutParams pillDotLp = new LinearLayout.LayoutParams(dp(6f), dp(6f));
-        pillDotLp.rightMargin = dp(isPhone ? 6f : 8f);
-        row1.addView(pillDot, pillDotLp);
+        container.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or_, ob) -> {
+            if ((r - l) != (or_ - ol) || (b - t) != (ob - ot)) {
+                reclampDockedPosition();
+            }
+        });
+        scheduleIdleDim();
+    }
 
-        hudFpsValue = makeHudText("Rx 0 / Rd 0", StudioDrawables.COLOR_HUD_INK, isPhone ? 11f : 12.5f, true);
-        final TextView fpsUnit = makeHudText("FPS", StudioDrawables.COLOR_HUD_MUTED, isPhone ? 9.5f : 10.5f, false);
-        row1.addView(hudFpsValue, UiModels.rightMarginLp(context, 3f));
-        row1.addView(fpsUnit);
+    void setSafePadding(int leftPx, int topPx, int rightPx, int bottomPx) {
+        padLeftPx = Math.max(dp(14f), leftPx);
+        padTopPx = Math.max(dp(10f), topPx);
+        padRightPx = Math.max(dp(14f), rightPx);
+        padBottomPx = Math.max(dp(10f), bottomPx);
+        if (hudMetricsPill != null) {
+            final FrameLayout.LayoutParams lp =
+                (FrameLayout.LayoutParams) hudMetricsPill.getLayoutParams();
+            if (lp != null) {
+                lp.topMargin = padTopPx;
+                lp.rightMargin = padRightPx;
+                hudMetricsPill.setLayoutParams(lp);
+            }
+        }
+        reclampDockedPosition();
+    }
 
-        row1.addView(makeHudDivider());
-
-        hudBitrateValue = makeHudText("0.0", StudioDrawables.COLOR_HUD_INK, isPhone ? 11f : 12.5f, true);
-        final TextView mbpsUnit = makeHudText("Mbps", StudioDrawables.COLOR_HUD_MUTED, isPhone ? 9.5f : 10.5f, false);
-        row1.addView(hudBitrateValue, UiModels.rightMarginLp(context, 3f));
-        row1.addView(mbpsUnit);
-
-        row1.addView(makeHudDivider());
-
-        hudCodecValue = makeHudText("--", StudioDrawables.COLOR_HUD_INK, isPhone ? 10.5f : 11.5f, true);
-        row1.addView(hudCodecValue);
-
-        hudResDivider = makeHudDivider();
-        row1.addView(hudResDivider);
-        hudResValue = makeHudText("", StudioDrawables.COLOR_HUD_MUTED, isPhone ? 10.5f : 11.5f, false);
-        row1.addView(hudResValue);
-
-        final LinearLayout.LayoutParams row1Lp = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        row1Lp.bottomMargin = dp(isPhone ? 3f : 4f);
-        hudMetricsPill.addView(row1, row1Lp);
-
-        final LinearLayout row2 = new LinearLayout(context);
-        row2.setOrientation(LinearLayout.HORIZONTAL);
-        row2.setGravity(Gravity.CENTER_VERTICAL);
-
-        hudDropValue = makeHudText("丢帧 0.00%", StudioDrawables.COLOR_HUD_SECONDARY, isPhone ? 10f : 11f, false);
-        row2.addView(hudDropValue);
-
-        row2.addView(makeHudDivider());
-
-        hudRttValue = makeHudText("链路 --", StudioDrawables.COLOR_HUD_SECONDARY, isPhone ? 10f : 11f, false);
-        row2.addView(hudRttValue);
-
-        row2.addView(makeHudDivider());
-
-        hudDecodeValue = makeHudText("解码 --", StudioDrawables.COLOR_HUD_SECONDARY, isPhone ? 10f : 11f, false);
-        row2.addView(hudDecodeValue);
-
-        hudBatteryDivider = makeHudDivider();
-        row2.addView(hudBatteryDivider);
-        hudBatteryValue = makeHudText("", StudioDrawables.COLOR_HUD_SECONDARY, isPhone ? 10f : 11f, false);
-        row2.addView(hudBatteryValue);
-
-        hudMetricsPill.addView(row2, new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-
-        container.addView(hudMetricsPill, new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+    void dispose() {
+        handler.removeCallbacks(idleDimTask);
+        if (velocityTracker != null) {
+            velocityTracker.recycle();
+            velocityTracker = null;
+        }
     }
 
     void update(boolean controlsExpanded,
@@ -238,10 +241,16 @@ final class DisplayHudController {
             hudRotateBtn.setContentDescription(isPortrait ? "切换为横屏副屏" : "切换为竖屏副屏");
         }
         if (!hudStateInitialized || controlsExpanded != lastHudExpanded) {
+            lastHudExpanded = controlsExpanded;
+            if (controlsExpanded) {
+                wakeFromIdle();
+            } else {
+                scheduleIdleDim();
+            }
             final boolean animate = hudStateInitialized && UiModels.areAnimationsEnabled(context);
-            final float targetRotation = controlsExpanded ? 180f : 0f;
-            hudToggleBtn.setContentDescription(controlsExpanded ? "收起控制栏" : "展开控制栏");
-            final View[] expandableBtns = new View[] { hudReturnBtn, hudRotateBtn };
+            final float targetRotation = chevronRotationAngle();
+            hudToggleBtn.setContentDescription(controlsExpanded ? "收起显示工具栏" : "展开显示工具栏");
+            final View[] expandableBtns = new View[] { hudReturnBtn, hudRotateBtn, hudKeyboardBtn };
             if (animate) {
                 hudToggleBtn.animate().rotation(targetRotation)
                     .setDuration(180L)
@@ -260,7 +269,7 @@ final class DisplayHudController {
                             .start();
                     } else {
                         btn.animate().alpha(0f).scaleX(0.94f).scaleY(0.94f)
-                            .setDuration(140L)
+                            .setDuration(130L)
                             .setInterpolator(new DecelerateInterpolator())
                             .withEndAction(() -> {
                                 if (!lastHudExpanded) {
@@ -268,6 +277,7 @@ final class DisplayHudController {
                                     btn.setAlpha(1f);
                                     btn.setScaleX(1f);
                                     btn.setScaleY(1f);
+                                    applyClusterPosition();
                                 }
                             })
                             .start();
@@ -282,9 +292,12 @@ final class DisplayHudController {
                     btn.setVisibility(controlsExpanded ? View.VISIBLE : View.GONE);
                 }
             }
+            controlCluster.post(this::applyClusterPosition);
         }
         if (!hudStateInitialized || showFps != lastHudShowFps) {
+            lastHudShowFps = showFps;
             hudMetricsPill.setVisibility(showFps ? View.VISIBLE : View.GONE);
+            reclampDockedPosition();
         }
         if (showFps) {
             if (!hudStateInitialized || !lastHudShowFps || fps != lastHudFps || rxFps != lastHudRxFps) {
@@ -344,6 +357,335 @@ final class DisplayHudController {
         lastHudRttText = rttText;
         lastHudDecodeText = decodeText;
         lastHudBatteryText = batteryText;
+    }
+
+    private boolean handleToggleTouch(MotionEvent event) {
+        final int action = event.getActionMasked();
+        switch (action) {
+            case MotionEvent.ACTION_DOWN:
+                wakeFromIdle();
+                dragDownRawX = event.getRawX();
+                dragDownRawY = event.getRawY();
+                dragStartX = hudX;
+                dragStartY = hudY;
+                isDragging = false;
+                if (velocityTracker != null) {
+                    velocityTracker.recycle();
+                }
+                velocityTracker = VelocityTracker.obtain();
+                velocityTracker.addMovement(event);
+                return true;
+
+            case MotionEvent.ACTION_MOVE:
+                if (velocityTracker != null) {
+                    velocityTracker.addMovement(event);
+                }
+                final float dx = event.getRawX() - dragDownRawX;
+                final float dy = event.getRawY() - dragDownRawY;
+                if (!isDragging && Math.hypot(dx, dy) >= dp(6f)) {
+                    isDragging = true;
+                    if (lastHudExpanded && onToggleControlsCallback != null) {
+                        onToggleControlsCallback.run();
+                    }
+                }
+                if (isDragging) {
+                    final int w = container.getWidth();
+                    final int h = container.getHeight();
+                    if (w > 0 && h > 0) {
+                        final float maxX = Math.max(padLeftPx, w - padRightPx - pillSizePx());
+                        final float maxY = Math.max(padTopPx, h - padBottomPx - pillSizePx());
+                        final float rawX = dragStartX + dx;
+                        final float rawY = dragStartY + dy;
+                        final float rbDim = dp(90f);
+                        if (rawX < padLeftPx) {
+                            hudX = padLeftPx + UiModels.rubberbandOffset(rawX - padLeftPx, rbDim, 0.45f);
+                        } else if (rawX > maxX) {
+                            hudX = maxX + UiModels.rubberbandOffset(rawX - maxX, rbDim, 0.45f);
+                        } else {
+                            hudX = rawX;
+                        }
+                        if (rawY < padTopPx) {
+                            hudY = padTopPx + UiModels.rubberbandOffset(rawY - padTopPx, rbDim, 0.45f);
+                        } else if (rawY > maxY) {
+                            hudY = maxY + UiModels.rubberbandOffset(rawY - maxY, rbDim, 0.45f);
+                        } else {
+                            hudY = rawY;
+                        }
+                        applyClusterPosition();
+                    }
+                }
+                return true;
+
+            case MotionEvent.ACTION_UP:
+            case MotionEvent.ACTION_CANCEL:
+                float vx = 0f;
+                float vy = 0f;
+                if (velocityTracker != null) {
+                    velocityTracker.addMovement(event);
+                    velocityTracker.computeCurrentVelocity(1000);
+                    vx = velocityTracker.getXVelocity();
+                    vy = velocityTracker.getYVelocity();
+                    velocityTracker.recycle();
+                    velocityTracker = null;
+                }
+                if (isDragging) {
+                    finishDrag(vx, vy);
+                } else if (action == MotionEvent.ACTION_UP && onToggleControlsCallback != null) {
+                    onToggleControlsCallback.run();
+                } else {
+                    scheduleIdleDim();
+                }
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    private void finishDrag(float vxPxPerSec, float vyPxPerSec) {
+        isDragging = false;
+        final int w = container.getWidth();
+        final int h = container.getHeight();
+        if (w <= 0 || h <= 0) {
+            scheduleIdleDim();
+            return;
+        }
+        // Momentum projection (~140ms)
+        final float projX = hudX + vxPxPerSec * 0.14f;
+        final float projY = hudY + vyPxPerSec * 0.14f;
+        final boolean nextRight = (projX + pillSizePx() * 0.5f) >= (w * 0.5f);
+        final float targetX = nextRight
+            ? Math.max(padLeftPx, w - padRightPx - pillSizePx())
+            : padLeftPx;
+        final float minY = minYForSide(nextRight);
+        final float maxY = Math.max(padTopPx, h - padBottomPx - pillSizePx());
+        final float targetY = Math.min(maxY, Math.max(minY, projY));
+
+        final boolean sideChanged = (nextRight != dockRight);
+        dockRight = nextRight;
+        if (sideChanged) {
+            rebuildClusterOrder();
+            hudToggleBtn.setRotation(chevronRotationAngle());
+        }
+        hudX = targetX;
+        hudY = targetY;
+
+        if (UiModels.areAnimationsEnabled(context)) {
+            final float endTx = targetTranslationX();
+            controlCluster.animate()
+                .translationX(endTx)
+                .translationY(hudY)
+                .setDuration(240L)
+                .setInterpolator(new DecelerateInterpolator(1.6f))
+                .start();
+        } else {
+            applyClusterPosition();
+        }
+        scheduleIdleDim();
+    }
+
+    private void rebuildClusterOrder() {
+        if (controlCluster == null) {
+            return;
+        }
+        controlCluster.removeAllViews();
+        final int gap = dp(8f);
+        if (!dockRight) {
+            controlCluster.addView(hudToggleBtn, withRightMargin(pillSizePx(), pillSizePx(), gap));
+            controlCluster.addView(hudReturnBtn, withRightMargin(ViewGroup.LayoutParams.WRAP_CONTENT, pillSizePx(), gap));
+            controlCluster.addView(hudRotateBtn, withRightMargin(ViewGroup.LayoutParams.WRAP_CONTENT, pillSizePx(), gap));
+            controlCluster.addView(hudKeyboardBtn, withRightMargin(ViewGroup.LayoutParams.WRAP_CONTENT, pillSizePx(), 0));
+        } else {
+            controlCluster.addView(hudKeyboardBtn, withRightMargin(ViewGroup.LayoutParams.WRAP_CONTENT, pillSizePx(), gap));
+            controlCluster.addView(hudRotateBtn, withRightMargin(ViewGroup.LayoutParams.WRAP_CONTENT, pillSizePx(), gap));
+            controlCluster.addView(hudReturnBtn, withRightMargin(ViewGroup.LayoutParams.WRAP_CONTENT, pillSizePx(), gap));
+            controlCluster.addView(hudToggleBtn, withRightMargin(pillSizePx(), pillSizePx(), 0));
+        }
+    }
+
+    private LinearLayout.LayoutParams withRightMargin(int w, int h, int marginPx) {
+        final LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(w, h);
+        lp.rightMargin = marginPx;
+        return lp;
+    }
+
+    private float targetTranslationX() {
+        if (!dockRight) {
+            return hudX;
+        }
+        final int clusterW = controlCluster.getWidth() > 0 ? controlCluster.getWidth() : pillSizePx();
+        return hudX + pillSizePx() - clusterW;
+    }
+
+    private void applyClusterPosition() {
+        if (controlCluster == null) {
+            return;
+        }
+        controlCluster.setTranslationX(targetTranslationX());
+        controlCluster.setTranslationY(hudY);
+    }
+
+    private void reclampDockedPosition() {
+        final int w = container.getWidth();
+        final int h = container.getHeight();
+        if (w <= 0 || h <= 0) {
+            return;
+        }
+        if (!positionInitialized) {
+            hudX = padLeftPx;
+            hudY = padTopPx;
+            positionInitialized = true;
+            applyClusterPosition();
+            return;
+        }
+        if (isDragging) {
+            return;
+        }
+        hudX = dockRight ? Math.max(padLeftPx, w - padRightPx - pillSizePx()) : padLeftPx;
+        final float maxY = Math.max(padTopPx, h - padBottomPx - pillSizePx());
+        hudY = Math.min(maxY, Math.max(minYForSide(dockRight), hudY));
+        applyClusterPosition();
+    }
+
+    private float minYForSide(boolean right) {
+        if (right && lastHudShowFps) {
+            return padTopPx + dp(isPhone ? 52f : 58f);
+        }
+        return padTopPx;
+    }
+
+    private float chevronRotationAngle() {
+        if (!dockRight) {
+            return lastHudExpanded ? 180f : 0f;
+        }
+        return lastHudExpanded ? 0f : 180f;
+    }
+
+    private void wakeFromIdle() {
+        handler.removeCallbacks(idleDimTask);
+        if (isIdleDimmed) {
+            isIdleDimmed = false;
+            applyClusterAlpha();
+        }
+    }
+
+    private void scheduleIdleDim() {
+        handler.removeCallbacks(idleDimTask);
+        if (lastHudExpanded || isDragging) {
+            return;
+        }
+        handler.postDelayed(idleDimTask, IDLE_DIM_DELAY_MS);
+    }
+
+    private void applyClusterAlpha() {
+        if (controlCluster == null) {
+            return;
+        }
+        final float target = (lastHudExpanded || isDragging || !isIdleDimmed) ? 1.0f : IDLE_DIM_OPACITY;
+        if (UiModels.areAnimationsEnabled(context)) {
+            controlCluster.animate()
+                .alpha(target)
+                .setDuration(isIdleDimmed ? 420L : 140L)
+                .setInterpolator(new DecelerateInterpolator())
+                .start();
+        } else {
+            controlCluster.setAlpha(target);
+        }
+    }
+
+    private TextView makeActionPill(String text, int iconRes, float iconDp, Runnable onClick) {
+        final TextView tv = new TextView(context);
+        tv.setText(text);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, isPhone ? 12f : 12.5f);
+        tv.setTypeface(Typeface.DEFAULT_BOLD);
+        tv.setTextColor(StudioDrawables.COLOR_HUD_INK);
+        tv.setGravity(Gravity.CENTER);
+        tv.setBackground(StudioDrawables.pill(
+            context, StudioDrawables.COLOR_HUD_BG, StudioDrawables.COLOR_HUD_BORDER, 0.8f));
+        tv.setPadding(dp(isPhone ? 11f : 13f), 0, dp(isPhone ? 11f : 13f), 0);
+        UiIcons.setLeadingCompoundIcon(tv, iconRes, StudioDrawables.COLOR_HUD_INK, iconDp, 5f);
+        UiModels.attachPressScale(tv);
+        tv.setOnClickListener(v -> onClick.run());
+        return tv;
+    }
+
+    private LinearLayout buildTelemetryCapsule() {
+        final LinearLayout pill = new LinearLayout(context);
+        pill.setOrientation(LinearLayout.VERTICAL);
+        pill.setGravity(Gravity.END);
+        pill.setClickable(false);
+        pill.setFocusable(false);
+        pill.setBackground(StudioDrawables.card(
+            context, StudioDrawables.COLOR_HUD_BG, StudioDrawables.COLOR_HUD_BORDER, 16f, 0.8f));
+        pill.setPadding(
+            dp(isPhone ? 10f : 14f), dp(isPhone ? 6f : 7f),
+            dp(isPhone ? 10f : 14f), dp(isPhone ? 6f : 7f));
+
+        final LinearLayout row1 = new LinearLayout(context);
+        row1.setOrientation(LinearLayout.HORIZONTAL);
+        row1.setGravity(Gravity.CENTER_VERTICAL);
+
+        final View pillDot = new View(context);
+        pillDot.setBackground(StudioDrawables.circleDot(StudioDrawables.COLOR_HUD_ACCENT));
+        final LinearLayout.LayoutParams pillDotLp = new LinearLayout.LayoutParams(dp(6f), dp(6f));
+        pillDotLp.rightMargin = dp(isPhone ? 6f : 8f);
+        row1.addView(pillDot, pillDotLp);
+
+        hudFpsValue = makeHudText("Rx 0 / Rd 0", StudioDrawables.COLOR_HUD_INK, isPhone ? 11f : 12.5f, true);
+        final TextView fpsUnit = makeHudText("FPS", StudioDrawables.COLOR_HUD_MUTED, isPhone ? 9.5f : 10.5f, false);
+        row1.addView(hudFpsValue, UiModels.rightMarginLp(context, 3f));
+        row1.addView(fpsUnit);
+
+        row1.addView(makeHudDivider());
+
+        hudBitrateValue = makeHudText("0.0", StudioDrawables.COLOR_HUD_INK, isPhone ? 11f : 12.5f, true);
+        final TextView mbpsUnit = makeHudText("Mbps", StudioDrawables.COLOR_HUD_MUTED, isPhone ? 9.5f : 10.5f, false);
+        row1.addView(hudBitrateValue, UiModels.rightMarginLp(context, 3f));
+        row1.addView(mbpsUnit);
+
+        row1.addView(makeHudDivider());
+
+        hudCodecValue = makeHudText("--", StudioDrawables.COLOR_HUD_INK, isPhone ? 10.5f : 11.5f, true);
+        row1.addView(hudCodecValue);
+
+        hudResDivider = makeHudDivider();
+        row1.addView(hudResDivider);
+        hudResValue = makeHudText("", StudioDrawables.COLOR_HUD_MUTED, isPhone ? 10.5f : 11.5f, false);
+        row1.addView(hudResValue);
+
+        final LinearLayout.LayoutParams row1Lp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        row1Lp.bottomMargin = dp(isPhone ? 3f : 4f);
+        pill.addView(row1, row1Lp);
+
+        final LinearLayout row2 = new LinearLayout(context);
+        row2.setOrientation(LinearLayout.HORIZONTAL);
+        row2.setGravity(Gravity.CENTER_VERTICAL);
+
+        hudDropValue = makeHudText("丢帧 0.00%", StudioDrawables.COLOR_HUD_SECONDARY, isPhone ? 10f : 11f, false);
+        row2.addView(hudDropValue);
+
+        row2.addView(makeHudDivider());
+
+        hudRttValue = makeHudText("链路 --", StudioDrawables.COLOR_HUD_SECONDARY, isPhone ? 10f : 11f, false);
+        row2.addView(hudRttValue);
+
+        row2.addView(makeHudDivider());
+
+        hudDecodeValue = makeHudText("解码 --", StudioDrawables.COLOR_HUD_SECONDARY, isPhone ? 10f : 11f, false);
+        row2.addView(hudDecodeValue);
+
+        hudBatteryDivider = makeHudDivider();
+        row2.addView(hudBatteryDivider);
+        hudBatteryValue = makeHudText("", StudioDrawables.COLOR_HUD_SECONDARY, isPhone ? 10f : 11f, false);
+        row2.addView(hudBatteryValue);
+
+        pill.addView(row2, new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        return pill;
+    }
+
+    private int pillSizePx() {
+        return dp(isPhone ? 34f : 38f);
     }
 
     private TextView makeHudText(String text, int color, float sp, boolean bold) {

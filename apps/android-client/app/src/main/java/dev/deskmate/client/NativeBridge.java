@@ -19,6 +19,8 @@ final class NativeBridge {
     static native boolean start(long handle, int accessoryFd, Surface surface,
                                 int width, int height, int refreshHz);
 
+    static native boolean isRunning(long handle);
+
     static native boolean reconnectSession(long handle);
 
     static native void requestStop(long handle);
@@ -41,6 +43,24 @@ final class NativeBridge {
     static native void setPreferredResolution(long handle, int width, int height);
 
     static native void setTouchEnabled(long handle, boolean enabled);
+
+    static native void setDisplayTrackpadTuning(long handle, float pointerSpeed,
+                                                float scrollSpeed);
+
+    static native boolean setWorkMode(long handle, int mode);
+
+    static native boolean sendInput(long handle, int kind, int pointerId,
+                                    int flags, float x, float y, float dx,
+                                    float dy, int keycode);
+
+    static native boolean touchBarSubscribe(long handle, int featureMask,
+                                            int flags, int spectrumHz,
+                                            int spectrumBands);
+
+    static native boolean touchBarAction(long handle, int actionKind,
+                                         int paramI32, String payload);
+
+    static native String touchBarStateJson(long handle);
 
     static native void touch(long handle, int action, int pointerId, float x,
                              float y);

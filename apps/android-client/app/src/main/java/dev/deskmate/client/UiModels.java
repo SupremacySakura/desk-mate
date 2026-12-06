@@ -21,24 +21,35 @@ import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
+import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.util.ArrayList;
+import java.util.Calendar;
+import java.util.List;
+import java.util.Locale;
+
 /**
- * Shared UI models, option tables, snapshot parser, and lightweight layout
- * helpers used by MainActivity and its section controllers.
+ * Shared UI models, option tables, host identity/history helpers, trackpad
+ * tuning helpers, snapshot parser, and lightweight layout utilities mirroring
+ * HarmonyOS UiModels.ets.
  */
 final class UiModels {
     enum Page {
         HOME,
         SETTINGS,
         DIAGNOSTICS,
-        DISPLAY
+        ABOUT,
+        DISPLAY,
+        KEYBOARD
     }
 
     enum SettingsCategory {
         VIDEO("视频"),
         DISPLAY("显示"),
-        PERF("性能与调试");
+        INPUT("键鼠与触控"),
+        PERF("性能与调试"),
+        ABOUT("关于");
 
         final String title;
 
@@ -93,6 +104,95 @@ final class UiModels {
         "跟随屏幕", "标准", "NTSC", "流畅", "高刷", "高刷 NTSC", "极速"
     };
 
+    static final float TRACKPAD_SPEED_MIN = 0.4f;
+    static final float TRACKPAD_SPEED_MAX = 3.5f;
+    static final float TRACKPAD_SPEED_STEP = 0.05f;
+    static final float DEFAULT_TRACKPAD_SPEED = 1.8f;
+
+    static final float TRACKPAD_SCROLL_SPEED_MIN = 0.3f;
+    static final float TRACKPAD_SCROLL_SPEED_MAX = 3.0f;
+    static final float TRACKPAD_SCROLL_SPEED_STEP = 0.05f;
+    static final float DEFAULT_TRACKPAD_SCROLL_SPEED = 1.0f;
+
+    static final String PRIMARY_USB_HOST_ID = "usb-host-primary";
+    static final String PRIMARY_USB_HOST_NAME = "桌伴电脑主机";
+
+    static final String WORK_MODE_EXTEND_DISPLAY = "extend_display";
+    static final String WORK_MODE_KEYBOARD_TRACKPAD = "keyboard_trackpad";
+
+    static final class WorkModeItem {
+        final String id;
+        final String title;
+        final String description;
+        final String tag;
+        final int iconRes;
+        final boolean primary;
+        final boolean available;
+
+        WorkModeItem(String id, String title, String description, String tag,
+                     int iconRes, boolean primary, boolean available) {
+            this.id = id;
+            this.title = title;
+            this.description = description;
+            this.tag = tag;
+            this.iconRes = iconRes;
+            this.primary = primary;
+            this.available = available;
+        }
+    }
+
+    static final class ResolvedUsbHostIdentity {
+        final String id;
+        final String name;
+        final String os; // "macos" | "windows" | "desktop"
+
+        ResolvedUsbHostIdentity(String id, String name, String os) {
+            this.id = id;
+            this.name = name;
+            this.os = os;
+        }
+    }
+
+    static final class RecentHostRecord {
+        final String id;
+        final String name;
+        final String os;
+        final String channel;
+        final long lastConnectedAt;
+        final String lastResolution;
+        final String lastCodec;
+
+        RecentHostRecord(String id, String name, String os, String channel,
+                         long lastConnectedAt, String lastResolution, String lastCodec) {
+            this.id = id;
+            this.name = name;
+            this.os = os;
+            this.channel = channel;
+            this.lastConnectedAt = lastConnectedAt;
+            this.lastResolution = lastResolution != null ? lastResolution : "";
+            this.lastCodec = lastCodec != null ? lastCodec : "";
+        }
+    }
+
+    static final class HostDeviceItem {
+        final String id;
+        final String name;
+        final String os;
+        final String channelLabel;
+        final String metaText;
+        final long lastConnectedAt;
+
+        HostDeviceItem(String id, String name, String os, String channelLabel,
+                       String metaText, long lastConnectedAt) {
+            this.id = id;
+            this.name = name;
+            this.os = os;
+            this.channelLabel = channelLabel;
+            this.metaText = metaText;
+            this.lastConnectedAt = lastConnectedAt;
+        }
+    }
+
     static final class EngineSnapshot {
         String session = "idle";
         String failure = "";
@@ -122,6 +222,11 @@ final class UiModels {
         double linkRttMs = -1.0;
         long inputSent;
         long inputRejected;
+        int workMode = 1;
+        String hostOs = "unknown";
+        String trackpadBackend = "unknown";
+        long inputCapabilities;
+        boolean audioActive;
         String error = "";
     }
 
@@ -162,11 +267,389 @@ final class UiModels {
             snap.linkRttMs = obj.optDouble("linkRttMs", -1.0);
             snap.inputSent = obj.optLong("inputSent", obj.optLong("input", 0L));
             snap.inputRejected = obj.optLong("inputRejected", 0L);
+            snap.workMode = obj.optInt("workMode", 1);
+            snap.hostOs = obj.optString("hostOs", "unknown");
+            snap.trackpadBackend = obj.optString("trackpadBackend", "unknown");
+            snap.inputCapabilities = obj.optLong("inputCapabilities", 0L);
+            snap.audioActive = obj.optBoolean("audioActive", false);
             snap.error = obj.optString("error", "");
             return snap;
         } catch (Exception ignored) {
             return null;
         }
+    }
+
+    static float normalizeTrackpadSpeed(float value) {
+        if (!Float.isFinite(value)) {
+            return DEFAULT_TRACKPAD_SPEED;
+        }
+        final float clamped = Math.min(TRACKPAD_SPEED_MAX, Math.max(TRACKPAD_SPEED_MIN, value));
+        return Math.round(clamped * 20f) / 20f;
+    }
+
+    static String formatTrackpadSpeed(float value) {
+        return String.format(Locale.US, "%.2f×", normalizeTrackpadSpeed(value));
+    }
+
+    static float normalizeTrackpadScrollSpeed(float value) {
+        if (!Float.isFinite(value)) {
+            return DEFAULT_TRACKPAD_SCROLL_SPEED;
+        }
+        final float clamped = Math.min(
+            TRACKPAD_SCROLL_SPEED_MAX, Math.max(TRACKPAD_SCROLL_SPEED_MIN, value));
+        return Math.round(clamped * 20f) / 20f;
+    }
+
+    static String formatTrackpadScrollSpeed(float value) {
+        return String.format(Locale.US, "%.2f×", normalizeTrackpadScrollSpeed(value));
+    }
+
+    static int encodeTrackpadScrollSpeedForWire(float value) {
+        return Math.round(normalizeTrackpadScrollSpeed(value) * 1000f);
+    }
+
+    static List<WorkModeItem> buildWorkModesForState(
+            AccessoryLink.State linkState,
+            boolean frameReady,
+            boolean disconnected,
+            boolean isPhone) {
+        final List<WorkModeItem> list = new ArrayList<>(2);
+        String dispTag = "默认推荐";
+        String dispDesc = "独立扩展桌面 · 支持触控与音频同步";
+        if (linkState == AccessoryLink.State.ERROR) {
+            dispTag = "需重试";
+            dispDesc = "点击重试 USB 连接并恢复扩展桌面";
+        } else if (disconnected) {
+            dispTag = "可重连";
+            dispDesc = "无需拔插数据线 · 点击重新连接扩展桌面";
+        } else if (frameReady) {
+            dispTag = isPhone ? "自动横屏" : "默认推荐";
+        } else if (linkState == AccessoryLink.State.CONNECTED) {
+            dispTag = "准备中";
+            dispDesc = "正在同步虚拟屏分辨率与首帧画面";
+        }
+        list.add(new WorkModeItem(
+            WORK_MODE_EXTEND_DISPLAY, "扩展副屏", dispDesc, dispTag,
+            R.drawable.ic_quiet_display, true, true));
+
+        String kbTag = "待连接";
+        if (linkState == AccessoryLink.State.ERROR) {
+            kbTag = "需重试";
+        } else if (disconnected) {
+            kbTag = "重连可用";
+        } else if (linkState == AccessoryLink.State.CONNECTED) {
+            kbTag = isPhone ? "自动横屏" : "外设模式";
+        }
+        list.add(new WorkModeItem(
+            WORK_MODE_KEYBOARD_TRACKPAD, "键盘与触控板",
+            "上键盘下触控板 · 低功耗键鼠输入与多指手势", kbTag,
+            R.drawable.ic_quiet_touch, false, true));
+        return list;
+    }
+
+    static String hostOsDisplayName(String os) {
+        if ("macos".equals(os)) {
+            return "macOS";
+        }
+        if ("windows".equals(os)) {
+            return "Windows";
+        }
+        return "桌面主机";
+    }
+
+    private static String normalizeHostOs(String value) {
+        if ("macos".equals(value) || "windows".equals(value)) {
+            return value;
+        }
+        return "desktop";
+    }
+
+    private static String normalizeHostChannel(String value) {
+        return "lan".equals(value) ? "lan" : "usb";
+    }
+
+    private static boolean isCanonicalUsbHostId(String id) {
+        return id != null && (id.startsWith("usb:macos:")
+            || id.startsWith("usb:windows:")
+            || id.startsWith("usb:desktop:"));
+    }
+
+    private static boolean isGenericHostDisplayName(String name) {
+        final String trimmed = name != null ? name.trim() : "";
+        return trimmed.isEmpty()
+            || PRIMARY_USB_HOST_NAME.equals(trimmed)
+            || "Mac 电脑".equals(trimmed)
+            || "Windows 电脑".equals(trimmed)
+            || "DeskMate".equals(trimmed)
+            || "DeskMate Extended Display".equals(trimmed);
+    }
+
+    private static boolean areCompatibleHostOs(String a, String b) {
+        return TextUtils.equals(a, b) || "desktop".equals(a) || "desktop".equals(b);
+    }
+
+    static boolean isSameRecentHost(RecentHostRecord a, RecentHostRecord b) {
+        if (TextUtils.equals(a.id, b.id)) {
+            return true;
+        }
+        if (!TextUtils.equals(a.channel, b.channel)) {
+            return false;
+        }
+        if (!areCompatibleHostOs(a.os, b.os)) {
+            return false;
+        }
+        final boolean aGeneric = isGenericHostDisplayName(a.name);
+        final boolean bGeneric = isGenericHostDisplayName(b.name);
+        if (!aGeneric && !bGeneric
+                && a.name.trim().toLowerCase(Locale.US)
+                    .equals(b.name.trim().toLowerCase(Locale.US))) {
+            return true;
+        }
+        return (PRIMARY_USB_HOST_ID.equals(a.id) && aGeneric)
+            || (PRIMARY_USB_HOST_ID.equals(b.id) && bGeneric);
+    }
+
+    private static RecentHostRecord mergeRecentHostRecords(RecentHostRecord preferred,
+                                                           RecentHostRecord fallback) {
+        final boolean usePrefId = isCanonicalUsbHostId(preferred.id)
+            || !isCanonicalUsbHostId(fallback.id);
+        final boolean usePrefName = !isGenericHostDisplayName(preferred.name)
+            || isGenericHostDisplayName(fallback.name);
+        return new RecentHostRecord(
+            usePrefId ? preferred.id : fallback.id,
+            usePrefName ? preferred.name : fallback.name,
+            !"desktop".equals(preferred.os) ? preferred.os : fallback.os,
+            preferred.channel,
+            Math.max(preferred.lastConnectedAt, fallback.lastConnectedAt),
+            !preferred.lastResolution.isEmpty() ? preferred.lastResolution : fallback.lastResolution,
+            !preferred.lastCodec.isEmpty() ? preferred.lastCodec : fallback.lastCodec);
+    }
+
+    static List<RecentHostRecord> parseRecentHostsJson(String raw) {
+        final List<RecentHostRecord> out = new ArrayList<>();
+        if (raw == null || raw.trim().isEmpty()) {
+            return out;
+        }
+        try {
+            final JSONArray arr = new JSONArray(raw);
+            for (int i = 0; i < arr.length(); i++) {
+                final JSONObject obj = arr.optJSONObject(i);
+                if (obj == null) {
+                    continue;
+                }
+                final String id = obj.optString("id", "").trim();
+                final String name = obj.optString("name", "").trim();
+                if (id.isEmpty() || name.isEmpty()) {
+                    continue;
+                }
+                final long ts = Math.max(0L, obj.optLong("lastConnectedAt", 0L));
+                final RecentHostRecord candidate = new RecentHostRecord(
+                    id, name,
+                    normalizeHostOs(obj.optString("os", "desktop")),
+                    normalizeHostChannel(obj.optString("channel", "usb")),
+                    ts,
+                    obj.optString("lastResolution", "").trim(),
+                    obj.optString("lastCodec", "").trim());
+                boolean merged = false;
+                for (int j = 0; j < out.size(); j++) {
+                    if (isSameRecentHost(out.get(j), candidate)) {
+                        out.set(j, candidate.lastConnectedAt > out.get(j).lastConnectedAt
+                            ? mergeRecentHostRecords(candidate, out.get(j))
+                            : mergeRecentHostRecords(out.get(j), candidate));
+                        merged = true;
+                        break;
+                    }
+                }
+                if (!merged && out.size() < 6) {
+                    out.add(candidate);
+                }
+            }
+        } catch (Exception ignored) {
+            return new ArrayList<>();
+        }
+        return out;
+    }
+
+    static String serializeRecentHosts(List<RecentHostRecord> records) {
+        final JSONArray arr = new JSONArray();
+        for (final RecentHostRecord r : records) {
+            try {
+                final JSONObject obj = new JSONObject();
+                obj.put("id", r.id);
+                obj.put("name", r.name);
+                obj.put("os", r.os);
+                obj.put("channel", r.channel);
+                obj.put("lastConnectedAt", r.lastConnectedAt);
+                obj.put("lastResolution", r.lastResolution);
+                obj.put("lastCodec", r.lastCodec);
+                arr.put(obj);
+            } catch (Exception ignored) {
+            }
+        }
+        return arr.toString();
+    }
+
+    static List<RecentHostRecord> upsertRecentHost(List<RecentHostRecord> records,
+                                                   RecentHostRecord next, int maxCount) {
+        final int limit = maxCount > 0 ? maxCount : 6;
+        RecentHostRecord mergedNext = next;
+        final List<RecentHostRecord> rest = new ArrayList<>();
+        for (final RecentHostRecord item : records) {
+            if (isSameRecentHost(item, mergedNext)) {
+                mergedNext = mergeRecentHostRecords(mergedNext, item);
+            } else {
+                rest.add(item);
+            }
+        }
+        final List<RecentHostRecord> out = new ArrayList<>(limit);
+        out.add(mergedNext);
+        for (int i = 0; i < rest.size() && out.size() < limit; i++) {
+            out.add(rest.get(i));
+        }
+        return out;
+    }
+
+    static List<RecentHostRecord> removeRecentHost(List<RecentHostRecord> records, String targetId) {
+        final List<RecentHostRecord> out = new ArrayList<>();
+        for (final RecentHostRecord r : records) {
+            if (!TextUtils.equals(r.id, targetId)) {
+                out.add(r);
+            }
+        }
+        return out;
+    }
+
+    private static String fnv1a32Hex(String input) {
+        int hash = 0x811c9dc5;
+        for (int i = 0; i < input.length(); i++) {
+            hash ^= (input.charAt(i) & 0xff);
+            hash *= 0x01000193;
+        }
+        return String.format(Locale.US, "%08x", hash);
+    }
+
+    private static boolean isGenericHostSerial(String serial) {
+        final String lower = serial.toLowerCase(Locale.US);
+        return lower.isEmpty() || "1.0".equals(lower) || "0".equals(lower)
+            || "unknown".equals(lower) || "deskmate".equals(lower);
+    }
+
+    private static boolean isGenericHostDescription(String desc) {
+        return desc.isEmpty()
+            || "Wired extended display for HarmonyOS devices".equals(desc)
+            || "DeskMate Extended Display".equals(desc)
+            || "DeskMate".equals(desc);
+    }
+
+    static ResolvedUsbHostIdentity resolveUsbHostIdentity(
+            String serial, String description, String fallbackOs) {
+        final String trimmedSerial = serial != null ? serial.trim() : "";
+        final String trimmedDesc = description != null ? description.trim() : "";
+        String os = "desktop";
+        String id = "";
+
+        if (trimmedSerial.startsWith("dm:v1:")) {
+            final String[] parts = trimmedSerial.split(":");
+            if (parts.length >= 4 && !parts[3].isEmpty()) {
+                if ("macos".equals(parts[2])) {
+                    os = "macos";
+                } else if ("windows".equals(parts[2])) {
+                    os = "windows";
+                }
+                id = "usb:" + os + ":" + parts[3];
+            }
+        } else if (!isGenericHostSerial(trimmedSerial)) {
+            id = "usb:" + trimmedSerial;
+        }
+
+        if ("desktop".equals(os) && fallbackOs != null) {
+            if ("macos".equals(fallbackOs)) {
+                os = "macos";
+            } else if ("windows".equals(fallbackOs)) {
+                os = "windows";
+            }
+        }
+
+        String parsedName = "";
+        if (trimmedDesc.startsWith("DeskMate · ")) {
+            parsedName = trimmedDesc.substring("DeskMate · ".length()).trim();
+        } else if (trimmedDesc.startsWith("DeskMate - ")) {
+            parsedName = trimmedDesc.substring("DeskMate - ".length()).trim();
+        } else if (!isGenericHostDescription(trimmedDesc)) {
+            parsedName = trimmedDesc;
+        }
+
+        if (id.isEmpty() && !parsedName.isEmpty()) {
+            id = "usb:name:" + fnv1a32Hex(parsedName.toLowerCase(Locale.US));
+        }
+        if (id.isEmpty()) {
+            id = PRIMARY_USB_HOST_ID;
+        }
+
+        String name = parsedName;
+        if (name.isEmpty()) {
+            if ("macos".equals(os)) {
+                name = "Mac 电脑";
+            } else if ("windows".equals(os)) {
+                name = "Windows 电脑";
+            } else {
+                name = PRIMARY_USB_HOST_NAME;
+            }
+        }
+        return new ResolvedUsbHostIdentity(id, name, os);
+    }
+
+    static String formatRelativeConnectedTime(long timestampMs, long nowMs) {
+        if (timestampMs <= 0L) {
+            return "最近";
+        }
+        final long diffMs = Math.max(0L, nowMs - timestampMs);
+        if (diffMs < 60_000L) {
+            return "刚刚";
+        }
+        if (diffMs < 3_600_000L) {
+            return Math.max(1L, diffMs / 60_000L) + " 分钟前";
+        }
+        final Calendar target = Calendar.getInstance();
+        target.setTimeInMillis(timestampMs);
+        final Calendar now = Calendar.getInstance();
+        now.setTimeInMillis(nowMs);
+        final String hhmm = String.format(Locale.US, "%02d:%02d",
+            target.get(Calendar.HOUR_OF_DAY), target.get(Calendar.MINUTE));
+        final Calendar startNow = (Calendar) now.clone();
+        startNow.set(Calendar.HOUR_OF_DAY, 0);
+        startNow.set(Calendar.MINUTE, 0);
+        startNow.set(Calendar.SECOND, 0);
+        startNow.set(Calendar.MILLISECOND, 0);
+        final Calendar startTarget = (Calendar) target.clone();
+        startTarget.set(Calendar.HOUR_OF_DAY, 0);
+        startTarget.set(Calendar.MINUTE, 0);
+        startTarget.set(Calendar.SECOND, 0);
+        startTarget.set(Calendar.MILLISECOND, 0);
+        final long dayDiff = Math.round(
+            (double) (startNow.getTimeInMillis() - startTarget.getTimeInMillis()) / 86_400_000.0);
+        if (dayDiff == 0L) {
+            return "今天 " + hhmm;
+        }
+        if (dayDiff == 1L) {
+            return "昨天 " + hhmm;
+        }
+        if (dayDiff > 1L && dayDiff <= 6L) {
+            return dayDiff + " 天前";
+        }
+        return (target.get(Calendar.MONTH) + 1) + "月" + target.get(Calendar.DAY_OF_MONTH) + "日 " + hhmm;
+    }
+
+    static HostDeviceItem recentRecordToOfflineItem(RecentHostRecord record, long nowMs) {
+        final String timeText = formatRelativeConnectedTime(record.lastConnectedAt, nowMs);
+        final String channelText = "lan".equals(record.channel) ? "局域网" : "USB 直连";
+        final String osPrefix = !"desktop".equals(record.os)
+            ? (hostOsDisplayName(record.os) + " · ")
+            : "";
+        final String meta = !record.lastResolution.isEmpty()
+            ? (osPrefix + "上次连接：" + timeText + " · " + channelText + " · " + record.lastResolution)
+            : (osPrefix + "上次连接：" + timeText + " · " + channelText);
+        return new HostDeviceItem(record.id, record.name, record.os, "离线", meta, record.lastConnectedAt);
     }
 
     static String normalizeCodec(String value) {
@@ -331,6 +814,18 @@ final class UiModels {
         }
     }
 
+    static float rubberbandOffset(float overscroll, float dimension, float coeff) {
+        if (dimension <= 0f || overscroll == 0f) {
+            return 0f;
+        }
+        final float sign = overscroll < 0f ? -1f : 1f;
+        final float abs = Math.abs(overscroll);
+        return sign * ((1.0f - (1.0f / ((abs * coeff / dimension) + 1.0f))) * dimension);
+    }
+
+    static final android.view.animation.Interpolator UI_SPRING_INTERPOLATOR =
+        new android.view.animation.PathInterpolator(0.22f, 1.0f, 0.36f, 1.0f);
+
     @SuppressLint("ClickableViewAccessibility")
     static void attachPressScale(View view) {
         view.setOnTouchListener((v, event) -> {
@@ -339,28 +834,119 @@ final class UiModels {
             }
             final int action = event.getActionMasked();
             if (action == MotionEvent.ACTION_DOWN) {
+                v.animate().cancel();
                 v.animate().scaleX(0.97f).scaleY(0.97f)
-                    .setDuration(90L)
-                    .setInterpolator(new DecelerateInterpolator())
+                    .setDuration(85L)
+                    .setInterpolator(UI_SPRING_INTERPOLATOR)
                     .start();
             } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                v.animate().cancel();
                 v.animate().scaleX(1f).scaleY(1f)
-                    .setDuration(140L)
-                    .setInterpolator(new DecelerateInterpolator())
+                    .setDuration(180L)
+                    .setInterpolator(UI_SPRING_INTERPOLATOR)
                     .start();
             }
             return false;
         });
     }
 
-    static void beginGentleTransition(ViewGroup container) {
+    /**
+     * Bounds-only layout transition (mirrors HarmonyOS uiSpringAnimateParam):
+     * smoothly reflows sibling positions/sizes without Fade-Out blanking.
+     */
+    static void beginBoundsTransition(ViewGroup container) {
+        beginBoundsTransition(container, 260L);
+    }
+
+    static void beginBoundsTransition(ViewGroup container, long durationMs) {
         if (container == null || !areAnimationsEnabled(container.getContext())) {
             return;
         }
-        final AutoTransition transition = new AutoTransition();
-        transition.setDuration(180L);
-        transition.setInterpolator(new DecelerateInterpolator());
-        TransitionManager.beginDelayedTransition(container, transition);
+        final android.transition.ChangeBounds changeBounds = new android.transition.ChangeBounds();
+        changeBounds.setDuration(durationMs);
+        changeBounds.setInterpolator(UI_SPRING_INTERPOLATOR);
+        TransitionManager.beginDelayedTransition(container, changeBounds);
+    }
+
+    static void beginGentleTransition(ViewGroup container) {
+        beginBoundsTransition(container, 260L);
+    }
+
+    /**
+     * Mirrors HarmonyOS Motion.ets panelExpandTransition:
+     * animates only the expanding panel (opacity + subtle Y slide + optional scale).
+     */
+    static void animatePanelEnter(View view, float offsetYDp, boolean withScale) {
+        if (view == null) return;
+        view.animate().cancel();
+        if (!areAnimationsEnabled(view.getContext())) {
+            view.setAlpha(1f);
+            view.setTranslationY(0f);
+            view.setScaleX(1f);
+            view.setScaleY(1f);
+            return;
+        }
+        view.setAlpha(0f);
+        view.setTranslationY(dp(view.getContext(), offsetYDp));
+        if (withScale) {
+            view.setPivotX(view.getWidth() > 0 ? view.getWidth() * 0.5f : 0f);
+            view.setPivotY(0f);
+            view.setScaleX(0.98f);
+            view.setScaleY(0.98f);
+        }
+        final android.view.ViewPropertyAnimator anim = view.animate()
+            .alpha(1f)
+            .translationY(0f)
+            .setDuration(260L)
+            .setInterpolator(UI_SPRING_INTERPOLATOR);
+        if (withScale) {
+            anim.scaleX(1f).scaleY(1f);
+        }
+        anim.start();
+    }
+
+    /**
+     * Mirrors HarmonyOS Motion.ets cardSwapTransition:
+     * subtle opacity + 0.98->1.0 scale entrance anchored at top-center.
+     */
+    static void animateCardSwap(View view) {
+        if (view == null) return;
+        view.animate().cancel();
+        if (!areAnimationsEnabled(view.getContext())) {
+            view.setAlpha(1f);
+            view.setScaleX(1f);
+            view.setScaleY(1f);
+            return;
+        }
+        view.setAlpha(0f);
+        view.setScaleX(0.985f);
+        view.setScaleY(0.985f);
+        view.post(() -> {
+            view.setPivotX(view.getWidth() * 0.5f);
+            view.setPivotY(0f);
+            view.animate()
+                .alpha(1f)
+                .scaleX(1f)
+                .scaleY(1f)
+                .setDuration(260L)
+                .setInterpolator(UI_SPRING_INTERPOLATOR)
+                .start();
+        });
+    }
+
+    static void animateChevron(View chevron, boolean expanded, float expandedDeg) {
+        if (chevron == null) return;
+        final float target = expanded ? expandedDeg : 0f;
+        chevron.animate().cancel();
+        if (!areAnimationsEnabled(chevron.getContext())) {
+            chevron.setRotation(target);
+            return;
+        }
+        chevron.animate()
+            .rotation(target)
+            .setDuration(240L)
+            .setInterpolator(UI_SPRING_INTERPOLATOR)
+            .start();
     }
 
     static TextView makePageHeader(Context context, StudioDrawables.Palette palette,
@@ -372,36 +958,6 @@ final class UiModels {
         title.setLetterSpacing(-0.02f);
         title.setTextColor(palette.ink);
         return title;
-    }
-
-    static View makePrimaryButton(Context context, StudioDrawables.Palette palette,
-                                  String label, boolean fullWidth, Runnable onTap) {
-        final LinearLayout btn = new LinearLayout(context);
-        btn.setOrientation(LinearLayout.HORIZONTAL);
-        btn.setGravity(Gravity.CENTER);
-        btn.setBackground(StudioDrawables.primaryButton(context, palette));
-        btn.setPadding(
-            dp(context, fullWidth ? 18f : 22f), dp(context, fullWidth ? 12f : 10f),
-            dp(context, fullWidth ? 18f : 22f), dp(context, fullWidth ? 12f : 10f));
-        btn.setLayoutParams(new LinearLayout.LayoutParams(
-            fullWidth ? ViewGroup.LayoutParams.MATCH_PARENT : ViewGroup.LayoutParams.WRAP_CONTENT,
-            ViewGroup.LayoutParams.WRAP_CONTENT));
-
-        final TextView tv = new TextView(context);
-        tv.setText(label);
-        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
-        tv.setTypeface(Typeface.DEFAULT_BOLD);
-        tv.setTextColor(palette.accentFg);
-        btn.addView(tv, rightMarginLp(context, 8f));
-
-        final ImageView arrow = UiIcons.decorativeImage(
-            context, R.drawable.ic_quiet_chevron_right, palette.accentFg, 18f);
-        arrow.setLayoutParams(new LinearLayout.LayoutParams(dp(context, 18f), dp(context, 18f)));
-        btn.addView(arrow);
-
-        attachPressScale(btn);
-        btn.setOnClickListener(v -> onTap.run());
-        return btn;
     }
 
     static View makeSmallActionButton(Context context, StudioDrawables.Palette palette,

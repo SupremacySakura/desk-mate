@@ -8,6 +8,7 @@
 #include "deskmate/session.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <deque>
 #include <memory>
@@ -48,6 +49,17 @@ class ClientEngine {
   void set_preferred_refresh_hz(int encoded_hz);
   void set_preferred_resolution(int width, int height);
   void set_touch_enabled(bool enabled);
+  void set_display_trackpad_tuning(float pointer_speed, float scroll_speed);
+  bool set_work_mode(int mode);
+  bool send_input(std::uint8_t kind, std::uint8_t pointer_id,
+                  std::uint16_t flags, float x, float y, float dx, float dy,
+                  std::uint32_t keycode);
+  bool send_touchbar_subscribe(std::uint16_t feature_mask, std::uint8_t flags,
+                               std::uint8_t spectrum_hz,
+                               std::uint8_t spectrum_bands);
+  bool send_touchbar_action(std::uint8_t action_kind, std::int32_t param_i32,
+                            const std::string& payload);
+  [[nodiscard]] std::string touchbar_state_json() const;
 
   // A full MotionEvent snapshot. TouchTracker diffs against the previous
   // snapshot, so sending one pointer at a time would report the other contacts
@@ -92,6 +104,11 @@ class ClientEngine {
     std::uint64_t input_rejected{};
     std::uint64_t rx_bytes{};
     std::uint64_t tx_bytes{};
+    int work_mode{1};
+    std::string host_os{"unknown"};
+    std::string trackpad_backend{"unknown"};
+    std::uint32_t input_capabilities{0};
+    bool audio_active{false};
   };
   [[nodiscard]] Snapshot snapshot() const;
 
@@ -103,7 +120,9 @@ class ClientEngine {
   void worker_main();
   void drain_video();
   void drain_audio();
+  void drain_touchbar();
   void flush_input();
+  void flush_touchbar();
   bool ensure_decoder();
 
   std::unique_ptr<Boundary> boundary_;
@@ -162,6 +181,31 @@ class ClientEngine {
   std::atomic<std::uint64_t> rx_bytes_{0};
   std::atomic<std::uint64_t> tx_bytes_{0};
   std::atomic<std::int64_t> link_rtt_us_{-1};
+  std::atomic<std::int64_t> clock_offset_us_{0};
+  std::atomic<std::uint32_t> display_trackpad_tuning_{0};
+  std::atomic<int> pending_work_mode_{0};
+  std::atomic<int> desired_work_mode_{1};
+  int work_mode_{1};
+  deskmate::protocol::HostCapabilities host_capabilities_{};
+  std::chrono::steady_clock::time_point last_audio_frame_at_{};
+  bool audio_active_{false};
+
+  std::atomic<bool> has_pending_touchbar_{false};
+  std::deque<deskmate::protocol::ReceivedTouchBarMessage>
+      touchbar_outbound_queue_;
+  std::uint64_t touchbar_version_{0};
+  std::uint64_t tb_media_version_{0};
+  std::uint64_t tb_art_version_{0};
+  std::uint64_t tb_spectrum_version_{0};
+  std::uint16_t touchbar_granted_mask_{0};
+  std::optional<deskmate::protocol::TouchBarSystemStateMessage> tb_system_;
+  std::optional<deskmate::protocol::TouchBarMediaStateMessage> tb_media_;
+  std::uint64_t tb_media_rx_us_{0};
+  std::optional<deskmate::protocol::TouchBarLyricStateMessage> tb_lyric_;
+  std::optional<deskmate::protocol::TouchBarMediaArtMessage> tb_art_;
+  std::string tb_art_base64_;
+  std::optional<deskmate::protocol::TouchBarSpectrumMessage> tb_spectrum_;
+
   std::deque<deskmate::protocol::InputEvent> input_queue_;
   std::mutex input_mutex_;
   deskmate::platform::TouchTracker touches_;

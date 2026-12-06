@@ -17,11 +17,15 @@
         android:layout_height="match_parent"
         android:orientation="vertical" />
 
-    <LinearLayout
+    <FrameLayout
+        android:id="@+id/keyboard_container"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:visibility="gone" />
+
+    <FrameLayout
         android:id="@+id/display_hud"
         android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_gravity="top"
-        android:orientation="horizontal"
+        android:layout_height="match_parent"
         android:visibility="gone" />
 </FrameLayout>

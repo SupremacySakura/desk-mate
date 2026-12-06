@@ -101,8 +101,8 @@ final class DiagnosticsSection {
     }
 
     void updateValues(String[] vals) {
-        if (diagnosticValueViews.size() == 12 && vals != null && vals.length >= 12) {
-            for (int i = 0; i < 12; i++) {
+        if (vals != null && diagnosticValueViews.size() == vals.length) {
+            for (int i = 0; i < vals.length; i++) {
                 UiModels.setTextIfChanged(diagnosticValueViews.get(i), vals[i]);
             }
         }
@@ -110,7 +110,7 @@ final class DiagnosticsSection {
 
     private View buildDiagnosticsCard(Activity activity, StudioDrawables.Palette palette, boolean compact) {
         final String[] labels = {
-            "连接状态", "USB 链路", "会话阶段", "协商编码",
+            "连接状态", "USB 链路", "当前主机", "会话阶段", "工作模式", "触控后端", "协商编码",
             "输出规格", "实时性能", "链路与解码延迟", "解码抖动(5s)", "帧统计",
             "触控转发", "失败原因", "错误详情"
         };

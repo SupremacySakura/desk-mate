@@ -69,6 +69,13 @@ void append_json_u64_field(std::string& out, const char* key,
   out += std::to_string(value);
 }
 
+void append_json_bool_field(std::string& out, const char* key, bool value) {
+  out += ",\"";
+  out += key;
+  out += "\":";
+  out += value ? "true" : "false";
+}
+
 void append_json_double_field(std::string& out, const char* key, double value) {
   char buf[32]{};
   std::snprintf(buf, sizeof(buf), "%.2f", value);
@@ -108,6 +115,13 @@ Java_dev_deskmate_client_NativeBridge_start(JNIEnv* env, jobject, jlong handle,
   }
   // ClientEngine owns the acquired ANativeWindow reference until stop().
   return ok ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_dev_deskmate_client_NativeBridge_isRunning(JNIEnv*, jobject,
+                                                jlong handle) {
+  auto* engine = from_handle(handle);
+  return (engine != nullptr && engine->running()) ? JNI_TRUE : JNI_FALSE;
 }
 
 JNIEXPORT jboolean JNICALL
@@ -211,6 +225,95 @@ Java_dev_deskmate_client_NativeBridge_setTouchEnabled(JNIEnv*, jobject,
   if (auto* engine = from_handle(handle); engine != nullptr) {
     engine->set_touch_enabled(enabled == JNI_TRUE);
   }
+}
+
+JNIEXPORT void JNICALL
+Java_dev_deskmate_client_NativeBridge_setDisplayTrackpadTuning(
+    JNIEnv*, jobject, jlong handle, jfloat pointer_speed, jfloat scroll_speed) {
+  if (auto* engine = from_handle(handle); engine != nullptr) {
+    engine->set_display_trackpad_tuning(pointer_speed, scroll_speed);
+  }
+}
+
+JNIEXPORT jboolean JNICALL
+Java_dev_deskmate_client_NativeBridge_setWorkMode(JNIEnv*, jobject,
+                                                  jlong handle, jint mode) {
+  auto* engine = from_handle(handle);
+  return (engine != nullptr && engine->set_work_mode(mode)) ? JNI_TRUE
+                                                            : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_dev_deskmate_client_NativeBridge_sendInput(JNIEnv*, jobject, jlong handle,
+                                                jint kind, jint pointer_id,
+                                                jint flags, jfloat x, jfloat y,
+                                                jfloat dx, jfloat dy,
+                                                jint keycode) {
+  auto* engine = from_handle(handle);
+  if (engine == nullptr) {
+    return JNI_FALSE;
+  }
+  return engine->send_input(static_cast<std::uint8_t>(kind),
+                            static_cast<std::uint8_t>(pointer_id),
+                            static_cast<std::uint16_t>(flags), x, y, dx, dy,
+                            static_cast<std::uint32_t>(keycode))
+             ? JNI_TRUE
+             : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_dev_deskmate_client_NativeBridge_touchBarSubscribe(JNIEnv*, jobject,
+                                                        jlong handle,
+                                                        jint feature_mask,
+                                                        jint flags,
+                                                        jint spectrum_hz,
+                                                        jint spectrum_bands) {
+  auto* engine = from_handle(handle);
+  if (engine == nullptr) {
+    return JNI_FALSE;
+  }
+  return engine->send_touchbar_subscribe(
+             static_cast<std::uint16_t>(feature_mask),
+             static_cast<std::uint8_t>(flags),
+             static_cast<std::uint8_t>(spectrum_hz),
+             static_cast<std::uint8_t>(spectrum_bands))
+             ? JNI_TRUE
+             : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_dev_deskmate_client_NativeBridge_touchBarAction(JNIEnv* env, jobject,
+                                                     jlong handle,
+                                                     jint action_kind,
+                                                     jint param_i32,
+                                                     jstring payload) {
+  auto* engine = from_handle(handle);
+  if (engine == nullptr) {
+    return JNI_FALSE;
+  }
+  std::string body;
+  if (payload != nullptr) {
+    const char* raw = env->GetStringUTFChars(payload, nullptr);
+    if (raw != nullptr) {
+      body = raw;
+      env->ReleaseStringUTFChars(payload, raw);
+    }
+  }
+  return engine->send_touchbar_action(static_cast<std::uint8_t>(action_kind),
+                                      static_cast<std::int32_t>(param_i32),
+                                      body)
+             ? JNI_TRUE
+             : JNI_FALSE;
+}
+
+JNIEXPORT jstring JNICALL
+Java_dev_deskmate_client_NativeBridge_touchBarStateJson(JNIEnv* env, jobject,
+                                                        jlong handle) {
+  auto* engine = from_handle(handle);
+  if (engine == nullptr) {
+    return env->NewStringUTF("{}");
+  }
+  return env->NewStringUTF(engine->touchbar_state_json().c_str());
 }
 
 JNIEXPORT void JNICALL
@@ -321,7 +424,7 @@ Java_dev_deskmate_client_NativeBridge_snapshot(JNIEnv* env, jobject,
   }
   const auto snapshot = engine->snapshot();
   std::string json;
-  json.reserve(512);
+  json.reserve(640);
   json.push_back('{');
   append_json_str_field(json, "session", snapshot.state, true);
   append_json_str_field(json, "state", snapshot.state);
@@ -361,6 +464,12 @@ Java_dev_deskmate_client_NativeBridge_snapshot(JNIEnv* env, jobject,
   append_json_u64_field(json, "rx", snapshot.rx_bytes);
   append_json_u64_field(json, "txBytes", snapshot.tx_bytes);
   append_json_u64_field(json, "tx", snapshot.tx_bytes);
+  append_json_u64_field(json, "workMode",
+                        static_cast<std::uint64_t>(std::max(1, snapshot.work_mode)));
+  append_json_str_field(json, "hostOs", snapshot.host_os);
+  append_json_str_field(json, "trackpadBackend", snapshot.trackpad_backend);
+  append_json_u64_field(json, "inputCapabilities", snapshot.input_capabilities);
+  append_json_bool_field(json, "audioActive", snapshot.audio_active);
   json.push_back('}');
   return env->NewStringUTF(json.c_str());
 }

@@ -12,7 +12,10 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
+#include <cstdio>
 #include <random>
+#include <sstream>
 
 #define LOG_TAG "DeskMateClient"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
@@ -22,6 +25,7 @@ namespace deskmate::android {
 namespace {
 
 constexpr int kMaxSessionRebuilds = 5;
+constexpr std::size_t kMaxQueuedInput = 256;
 
 std::uint32_t random_nonzero_u32() {
   std::random_device device;
@@ -37,6 +41,86 @@ std::string normalize_codec_preference(const std::string& codec) {
     return codec;
   }
   return "auto";
+}
+
+std::string json_escape(std::string_view input) {
+  std::string out;
+  out.reserve(input.size() + 8);
+  for (unsigned char ch : input) {
+    switch (ch) {
+      case '"':
+        out += "\\\"";
+        break;
+      case '\\':
+        out += "\\\\";
+        break;
+      case '\b':
+        out += "\\b";
+        break;
+      case '\f':
+        out += "\\f";
+        break;
+      case '\n':
+        out += "\\n";
+        break;
+      case '\r':
+        out += "\\r";
+        break;
+      case '\t':
+        out += "\\t";
+        break;
+      default:
+        if (ch < 0x20) {
+          char buf[8];
+          std::snprintf(buf, sizeof(buf), "\\u%04x", ch);
+          out += buf;
+        } else {
+          out.push_back(static_cast<char>(ch));
+        }
+        break;
+    }
+  }
+  return out;
+}
+
+std::string base64_encode(std::span<const std::uint8_t> data) {
+  static constexpr char kTable[] =
+      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  std::string out;
+  out.reserve(((data.size() + 2) / 3) * 4);
+  std::size_t i = 0;
+  while (i + 2 < data.size()) {
+    const std::uint32_t n = (static_cast<std::uint32_t>(data[i]) << 16U) |
+                            (static_cast<std::uint32_t>(data[i + 1]) << 8U) |
+                            static_cast<std::uint32_t>(data[i + 2]);
+    out.push_back(kTable[(n >> 18U) & 0x3FU]);
+    out.push_back(kTable[(n >> 12U) & 0x3FU]);
+    out.push_back(kTable[(n >> 6U) & 0x3FU]);
+    out.push_back(kTable[n & 0x3FU]);
+    i += 3;
+  }
+  if (i < data.size()) {
+    std::uint32_t n = static_cast<std::uint32_t>(data[i]) << 16U;
+    out.push_back(kTable[(n >> 18U) & 0x3FU]);
+    if (i + 1 < data.size()) {
+      n |= static_cast<std::uint32_t>(data[i + 1]) << 8U;
+      out.push_back(kTable[(n >> 12U) & 0x3FU]);
+      out.push_back(kTable[(n >> 6U) & 0x3FU]);
+      out.push_back('=');
+    } else {
+      out.push_back(kTable[(n >> 12U) & 0x3FU]);
+      out.push_back('=');
+      out.push_back('=');
+    }
+  }
+  return out;
+}
+
+std::uint64_t steady_now_us() {
+  return static_cast<std::uint64_t>(
+      std::chrono::duration_cast<std::chrono::microseconds>(
+          std::chrono::steady_clock::now().time_since_epoch())
+          .count());
 }
 
 }  // namespace
@@ -141,6 +225,7 @@ bool ClientEngine::start(int accessory_fd, ANativeWindow* window, int width,
     input_queue_.clear();
   }
   has_pending_input_.store(false, std::memory_order_release);
+  has_pending_touchbar_.store(false, std::memory_order_release);
   surface_attached_.store(false, std::memory_order_release);
   frames_.store(0, std::memory_order_relaxed);
   frames_received_.store(0, std::memory_order_relaxed);
@@ -151,6 +236,7 @@ bool ClientEngine::start(int accessory_fd, ANativeWindow* window, int width,
   rx_bytes_.store(0, std::memory_order_relaxed);
   tx_bytes_.store(0, std::memory_order_relaxed);
   link_rtt_us_.store(-1, std::memory_order_relaxed);
+  clock_offset_us_.store(0, std::memory_order_relaxed);
   {
     std::lock_guard lock(mutex_);
     decoder_counters_ = std::make_shared<VideoDecoder::Counters>();
@@ -160,7 +246,25 @@ bool ClientEngine::start(int accessory_fd, ANativeWindow* window, int width,
     active_codec_.clear();
     active_resolution_.clear();
     decoder_config_.reset();
+    work_mode_ = 1;
+    host_capabilities_ = deskmate::protocol::HostCapabilities{};
+    audio_active_ = false;
+    touchbar_outbound_queue_.clear();
+    touchbar_granted_mask_ = 0;
+    tb_system_.reset();
+    tb_media_.reset();
+    tb_media_rx_us_ = 0;
+    tb_lyric_.reset();
+    tb_art_.reset();
+    tb_art_base64_.clear();
+    tb_spectrum_.reset();
+    ++tb_media_version_;
+    ++tb_art_version_;
+    ++tb_spectrum_version_;
+    ++touchbar_version_;
   }
+  desired_work_mode_.store(1, std::memory_order_release);
+  pending_work_mode_.store(0, std::memory_order_release);
   stop_requested_.store(false, std::memory_order_release);
   reconnect_requested_.store(false, std::memory_order_release);
   running_.store(true, std::memory_order_release);
@@ -203,6 +307,7 @@ void ClientEngine::stop() {
     audio_player_->close();
     audio_player_.reset();
   }
+  last_audio_frame_at_ = {};
   decoder_open_profile_.reset();
   surface_attached_.store(false, std::memory_order_release);
   {
@@ -226,6 +331,7 @@ void ClientEngine::stop() {
   {
     std::lock_guard lock(mutex_);
     state_ = "idle";
+    audio_active_ = false;
   }
 }
 
@@ -332,15 +438,135 @@ void ClientEngine::set_touch_enabled(bool enabled) {
   }
 }
 
+void ClientEngine::set_display_trackpad_tuning(float pointer_speed,
+                                               float scroll_speed) {
+  const double clamped_ptr =
+      std::clamp(static_cast<double>(pointer_speed), 0.4, 4.0);
+  const double clamped_scroll =
+      std::clamp(static_cast<double>(scroll_speed), 0.25, 4.0);
+  const auto ptr_u16 =
+      static_cast<std::uint32_t>(std::lround(clamped_ptr * 1000.0));
+  const auto scroll_u16 =
+      static_cast<std::uint32_t>(std::lround(clamped_scroll * 1000.0));
+  display_trackpad_tuning_.store((ptr_u16 << 16U) | (scroll_u16 & 0xFFFFU),
+                                 std::memory_order_relaxed);
+}
+
+bool ClientEngine::set_work_mode(int mode) {
+  if (mode != static_cast<int>(deskmate::protocol::WorkMode::ExtendedDisplay) &&
+      mode !=
+          static_cast<int>(deskmate::protocol::WorkMode::KeyboardTrackpad)) {
+    return false;
+  }
+  desired_work_mode_.store(mode, std::memory_order_release);
+  pending_work_mode_.store(mode, std::memory_order_release);
+  {
+    std::lock_guard lock(mutex_);
+    work_mode_ = mode;
+  }
+  wake_worker();
+  LOGI("requested work mode=%d", mode);
+  return true;
+}
+
+bool ClientEngine::send_input(std::uint8_t kind, std::uint8_t pointer_id,
+                              std::uint16_t flags, float x, float y, float dx,
+                              float dy, std::uint32_t keycode) {
+  {
+    std::lock_guard lock(input_mutex_);
+    if (input_queue_.size() >= kMaxQueuedInput) {
+      input_queue_.pop_front();
+      input_rejected_.fetch_add(1, std::memory_order_relaxed);
+    }
+    deskmate::protocol::InputEvent event;
+    event.kind = static_cast<deskmate::protocol::InputKind>(kind);
+    event.pointer_id = pointer_id;
+    event.flags = flags;
+    event.x = x;
+    event.y = y;
+    event.dx = dx;
+    event.dy = dy;
+    event.keycode = keycode;
+    event.timestamp_us = steady_now_us();
+    input_queue_.push_back(event);
+  }
+  has_pending_input_.store(true, std::memory_order_release);
+  wake_worker();
+  return true;
+}
+
+bool ClientEngine::send_touchbar_subscribe(std::uint16_t feature_mask,
+                                           std::uint8_t flags,
+                                           std::uint8_t spectrum_hz,
+                                           std::uint8_t spectrum_bands) {
+  deskmate::protocol::TouchBarSubscribeMessage msg;
+  msg.flags = flags;
+  msg.feature_mask = feature_mask;
+  msg.spectrum_hz = spectrum_hz;
+  msg.spectrum_bands = spectrum_bands;
+  msg.art_max_px = 64;
+  msg.system_stats_hz = 1;
+  const auto encoded = deskmate::protocol::encode_touch_bar_subscribe(msg);
+  if (!encoded) {
+    return false;
+  }
+  {
+    std::lock_guard lock(mutex_);
+    if (touchbar_outbound_queue_.size() >= 32) {
+      touchbar_outbound_queue_.pop_front();
+    }
+    touchbar_outbound_queue_.push_back(
+        deskmate::protocol::ReceivedTouchBarMessage{
+            deskmate::protocol::ControlOpcode::TouchBarSubscribe,
+            encoded.value()});
+    has_pending_touchbar_.store(true, std::memory_order_release);
+  }
+  wake_worker();
+  return true;
+}
+
+bool ClientEngine::send_touchbar_action(std::uint8_t action_kind,
+                                        std::int32_t param_i32,
+                                        const std::string& payload) {
+  deskmate::protocol::TouchBarActionMessage msg;
+  msg.action_kind =
+      static_cast<deskmate::protocol::TouchBarActionKind>(action_kind);
+  msg.flags = 0;
+  msg.param_i32 = param_i32;
+  msg.payload = payload;
+  const auto encoded = deskmate::protocol::encode_touch_bar_action(msg);
+  if (!encoded) {
+    return false;
+  }
+  {
+    std::lock_guard lock(mutex_);
+    if (touchbar_outbound_queue_.size() >= 32) {
+      touchbar_outbound_queue_.pop_front();
+    }
+    touchbar_outbound_queue_.push_back(
+        deskmate::protocol::ReceivedTouchBarMessage{
+            deskmate::protocol::ControlOpcode::TouchBarAction,
+            encoded.value()});
+    has_pending_touchbar_.store(true, std::memory_order_release);
+  }
+  wake_worker();
+  return true;
+}
+
 void ClientEngine::touch_snapshot(
     std::span<const deskmate::platform::TouchSample> samples, bool cancel) {
   if (!touch_enabled_.load(std::memory_order_acquire) && !cancel) {
     return;
   }
+  const std::uint32_t tuning =
+      display_trackpad_tuning_.load(std::memory_order_relaxed);
+  const std::uint64_t now_us = steady_now_us();
   bool queued = false;
   {
     std::lock_guard lock(input_mutex_);
     for (auto& event : touches_.update(samples, cancel)) {
+      event.keycode = tuning;
+      event.timestamp_us = now_us;
       input_queue_.push_back(event);
       queued = true;
     }
@@ -370,10 +596,15 @@ void ClientEngine::touch_up(int pointer_id, float x, float y) {
 }
 
 void ClientEngine::touch_cancel() {
+  const std::uint32_t tuning =
+      display_trackpad_tuning_.load(std::memory_order_relaxed);
+  const std::uint64_t now_us = steady_now_us();
   bool queued = false;
   {
     std::lock_guard lock(input_mutex_);
     for (auto& event : touches_.release_all(true)) {
+      event.keycode = tuning;
+      event.timestamp_us = now_us;
       input_queue_.push_back(event);
       queued = true;
     }
@@ -408,6 +639,20 @@ void ClientEngine::flush_input() {
   }
   if (rejected > 0) {
     input_rejected_.fetch_add(rejected, std::memory_order_relaxed);
+  }
+}
+
+void ClientEngine::flush_touchbar() {
+  std::deque<deskmate::protocol::ReceivedTouchBarMessage> pending;
+  {
+    std::lock_guard lock(mutex_);
+    pending.swap(touchbar_outbound_queue_);
+  }
+  if (pending.empty() || session_ == nullptr) {
+    return;
+  }
+  for (const auto& msg : pending) {
+    (void)session_->send_touch_bar_message(msg.opcode, msg.body);
   }
 }
 
@@ -558,16 +803,30 @@ void ClientEngine::drain_audio() {
   if (session_ == nullptr) {
     return;
   }
+  const auto now = std::chrono::steady_clock::now();
   auto frames = session_->take_audio_frames();
-  if (frames.empty()) {
-    return;
-  }
   if (session_->state() == deskmate::protocol::SessionState::Paused) {
     if (audio_player_ != nullptr) {
       audio_player_->reset_buffer();
     }
+    last_audio_frame_at_ = {};
+    std::lock_guard lock(mutex_);
+    audio_active_ = false;
     return;
   }
+  if (frames.empty()) {
+    if (audio_player_ != nullptr && audio_player_->is_open() &&
+        last_audio_frame_at_.time_since_epoch().count() != 0 &&
+        (now - last_audio_frame_at_) >= std::chrono::milliseconds(3000)) {
+      audio_player_->close();
+      audio_player_.reset();
+      last_audio_frame_at_ = {};
+      std::lock_guard lock(mutex_);
+      audio_active_ = false;
+    }
+    return;
+  }
+  bool pushed_any = false;
   for (const auto& received : frames) {
     if (received.frame.codec != deskmate::protocol::AudioCodec::PcmS16Le ||
         received.frame.data.empty()) {
@@ -585,12 +844,122 @@ void ClientEngine::drain_audio() {
       }
     }
     audio_player_->push(received.frame.data.data(), received.frame.data.size());
+    pushed_any = true;
+  }
+  if (pushed_any) {
+    last_audio_frame_at_ = now;
+    std::lock_guard lock(mutex_);
+    audio_active_ = true;
+  }
+}
+
+void ClientEngine::drain_touchbar() {
+  if (session_ == nullptr) {
+    return;
+  }
+  auto messages = session_->take_touch_bar_messages();
+  if (messages.empty()) {
+    return;
+  }
+  std::lock_guard lock(mutex_);
+  for (const auto& msg : messages) {
+    switch (msg.opcode) {
+      case deskmate::protocol::ControlOpcode::TouchBarSubscribe: {
+        const auto dec =
+            deskmate::protocol::decode_touch_bar_subscribe(msg.body);
+        if (dec) {
+          touchbar_granted_mask_ = dec.value().feature_mask;
+          ++touchbar_version_;
+        }
+        break;
+      }
+      case deskmate::protocol::ControlOpcode::TouchBarSystemState: {
+        const auto dec =
+            deskmate::protocol::decode_touch_bar_system_state(msg.body);
+        if (dec) {
+          tb_system_ = dec.value();
+          ++touchbar_version_;
+        }
+        break;
+      }
+      case deskmate::protocol::ControlOpcode::TouchBarMediaState: {
+        const auto dec =
+            deskmate::protocol::decode_touch_bar_media_state(msg.body);
+        if (dec) {
+          if (tb_media_.has_value() &&
+              tb_media_->track_id != dec.value().track_id) {
+            tb_lyric_.reset();
+            tb_art_.reset();
+            tb_art_base64_.clear();
+            ++tb_art_version_;
+          }
+          tb_media_ = dec.value();
+          tb_media_rx_us_ = steady_now_us();
+          ++tb_media_version_;
+          ++touchbar_version_;
+        }
+        break;
+      }
+      case deskmate::protocol::ControlOpcode::TouchBarLyricState: {
+        const auto dec =
+            deskmate::protocol::decode_touch_bar_lyric_state(msg.body);
+        if (dec) {
+          tb_lyric_ = dec.value();
+          ++touchbar_version_;
+        }
+        break;
+      }
+      case deskmate::protocol::ControlOpcode::TouchBarMediaArt: {
+        const auto dec =
+            deskmate::protocol::decode_touch_bar_media_art(msg.body);
+        if (dec) {
+          if (!tb_media_.has_value() || tb_media_->track_id == 0 ||
+              tb_media_->track_id == dec.value().track_id) {
+            if (dec.value().image_bytes.empty()) {
+              tb_art_.reset();
+              tb_art_base64_.clear();
+            } else {
+              tb_art_base64_ = base64_encode(dec.value().image_bytes);
+              tb_art_ = dec.value();
+            }
+            ++tb_art_version_;
+            ++touchbar_version_;
+          }
+        }
+        break;
+      }
+      case deskmate::protocol::ControlOpcode::TouchBarSpectrum: {
+        const auto dec =
+            deskmate::protocol::decode_touch_bar_spectrum(msg.body);
+        if (dec) {
+          tb_spectrum_ = dec.value();
+          ++tb_spectrum_version_;
+          ++touchbar_version_;
+        }
+        break;
+      }
+      default:
+        break;
+    }
   }
 }
 
 void ClientEngine::pump_session_step() {
   if (has_pending_input_.exchange(false, std::memory_order_acq_rel)) {
     flush_input();
+  }
+  const int pending_wm = pending_work_mode_.load(std::memory_order_acquire);
+  if (pending_wm != 0 && session_ != nullptr &&
+      session_->state() == deskmate::protocol::SessionState::Streaming) {
+    const auto target_wm =
+        static_cast<deskmate::protocol::WorkMode>(pending_wm);
+    if (session_->request_work_mode(target_wm) ==
+        deskmate::protocol::SessionCommandStatus::Ok) {
+      pending_work_mode_.store(0, std::memory_order_release);
+    }
+  }
+  if (has_pending_touchbar_.exchange(false, std::memory_order_acq_rel)) {
+    flush_touchbar();
   }
   session_->pump();
   if (decoder_release_.exchange(false, std::memory_order_acq_rel)) {
@@ -606,6 +975,7 @@ void ClientEngine::pump_session_step() {
   }
   drain_video();
   drain_audio();
+  drain_touchbar();
 }
 
 void ClientEngine::worker_main() {
@@ -615,6 +985,7 @@ void ClientEngine::worker_main() {
   {
     std::lock_guard lock(io_mutex_);
     io_ = std::make_unique<AccessoryIo>(accessory_fd_);
+    io_->start_async_reader();
   }
   wake_fd_.store(io_->wake_fd(), std::memory_order_release);
   deskmate::protocol::SteadyClock clock;
@@ -639,7 +1010,29 @@ void ClientEngine::worker_main() {
       disp_h = height_;
       disp_hz = refresh_hz_;
       decoder_config_.reset();
+      work_mode_ = 1;
+      host_capabilities_ = deskmate::protocol::HostCapabilities{};
+      touchbar_granted_mask_ = 0;
+      tb_system_.reset();
+      tb_media_.reset();
+      tb_media_rx_us_ = 0;
+      tb_lyric_.reset();
+      tb_art_.reset();
+      tb_art_base64_.clear();
+      tb_spectrum_.reset();
+      ++tb_media_version_;
+      ++tb_art_version_;
+      ++tb_spectrum_version_;
+      ++touchbar_version_;
     }
+    const int desired_wm = desired_work_mode_.load(std::memory_order_acquire);
+    if (desired_wm ==
+        static_cast<int>(deskmate::protocol::WorkMode::KeyboardTrackpad)) {
+      pending_work_mode_.store(desired_wm, std::memory_order_release);
+    } else {
+      pending_work_mode_.store(0, std::memory_order_release);
+    }
+
     const bool prefer_hevc = (codec_pref != "h264");
     const std::uint16_t target_hz = static_cast<std::uint16_t>(
         preferred_hz > 0 ? preferred_hz : std::clamp(disp_hz, 60, 144));
@@ -686,23 +1079,30 @@ void ClientEngine::worker_main() {
     bool enter_disconnected_hold = false;
     std::chrono::steady_clock::time_point last_clock_sync{};
     link_rtt_us_.store(-1, std::memory_order_relaxed);
+    clock_offset_us_.store(0, std::memory_order_relaxed);
 
     while (!stop_requested_.load(std::memory_order_acquire)) {
+      // AccessoryIo runs blocking ::read() on a dedicated reader thread so
+      // outbound keyboard/trackpad writes never stall waiting for host packets.
+      // Watch accessory_fd_ with events=0 (hangup/error only) and wake_fd_ for
+      // instant (<0.1 ms) wakeups on input or inbound USB chunks.
+      const bool kb_mode =
+          session_->work_mode() == deskmate::protocol::WorkMode::KeyboardTrackpad;
       pollfd fds[2] = {
-          {accessory_fd_, POLLIN, 0},
+          {accessory_fd_, 0, 0},
           {io_->wake_fd(), POLLIN, 0},
       };
-      const int ready = ::poll(fds, 2, 16);
+      const int ready = ::poll(fds, 2, kb_mode ? 8 : 16);
       if (ready < 0 && errno != EINTR) {
         is_io_failure = true;
         break;
       }
-      if ((fds[0].revents & (POLLHUP | POLLERR | POLLNVAL)) != 0) {
+      if ((fds[0].revents & (POLLHUP | POLLERR | POLLNVAL)) != 0 ||
+          io_->hung_up()) {
         io_->note_poll(fds[0].revents);
         is_io_failure = true;
         break;
       }
-      io_->note_poll(fds[0].revents);
       if ((fds[1].revents & POLLIN) != 0) {
         std::uint64_t value = 0;
         while (::read(fds[1].fd, &value, sizeof(value)) > 0) {
@@ -719,10 +1119,17 @@ void ClientEngine::worker_main() {
         break;
       }
 
-      // Single pass per poll(): /dev/usb_accessory has no .poll handler and
-      // always reports POLLIN, so zero-timeout burst polling would call read()
-      // synchronously with no message staged and block inside the kernel.
-      pump_session_step();
+      // Drain queued input, control, and inbound chunks without blocking.
+      for (int pass = 0; pass < 8; ++pass) {
+        pump_session_step();
+        if (session_->is_terminal() ||
+            stop_requested_.load(std::memory_order_acquire) ||
+            (!io_->has_queued_read() &&
+             !has_pending_input_.load(std::memory_order_acquire) &&
+             !has_pending_touchbar_.load(std::memory_order_acquire))) {
+          break;
+        }
+      }
 
       const auto io_stats = io_->stats();
       rx_bytes_.store(io_stats.bytes_read, std::memory_order_relaxed);
@@ -733,8 +1140,13 @@ void ClientEngine::worker_main() {
         was_streaming_on_link = true;
         rebuilds = 0;
         const auto sync_now = std::chrono::steady_clock::now();
+        const auto sync_interval =
+            (session_->work_mode() ==
+             deskmate::protocol::WorkMode::KeyboardTrackpad)
+                ? std::chrono::milliseconds(250)
+                : std::chrono::milliseconds(1000);
         if (last_clock_sync.time_since_epoch().count() == 0 ||
-            sync_now - last_clock_sync >= std::chrono::seconds(1)) {
+            sync_now - last_clock_sync >= sync_interval) {
           (void)session_->request_clock_sync();
           last_clock_sync = sync_now;
         }
@@ -744,6 +1156,15 @@ void ClientEngine::worker_main() {
         link_rtt_us_.store(
             static_cast<std::int64_t>(clock_est->rtt_ns / 1000ULL),
             std::memory_order_relaxed);
+        clock_offset_us_.store(clock_est->offset_ns / 1000LL,
+                               std::memory_order_relaxed);
+      }
+      const auto host_caps = session_->host_capabilities();
+      const int cur_wm = static_cast<int>(session_->work_mode());
+      {
+        std::lock_guard lock(mutex_);
+        work_mode_ = cur_wm;
+        host_capabilities_ = host_caps;
       }
       const bool terminal = session_->is_terminal();
       const std::string dec_error =
@@ -806,6 +1227,11 @@ void ClientEngine::worker_main() {
     if (audio_player_ != nullptr) {
       audio_player_->close();
       audio_player_->reset_buffer();
+    }
+    last_audio_frame_at_ = {};
+    {
+      std::lock_guard lock(mutex_);
+      audio_active_ = false;
     }
     surface_attached_.store(false, std::memory_order_release);
     session_.reset();
@@ -888,12 +1314,15 @@ void ClientEngine::worker_main() {
     audio_player_->close();
     audio_player_->reset_buffer();
   }
+  last_audio_frame_at_ = {};
   surface_attached_.store(false, std::memory_order_release);
   session_.reset();
+  io_->stop_async_reader();
   wake_fd_.store(-1, std::memory_order_release);
   {
     std::lock_guard lock(mutex_);
     state_ = "stopped";
+    audio_active_ = false;
   }
   running_.store(false, std::memory_order_release);
 }
@@ -925,6 +1354,14 @@ ClientEngine::Snapshot ClientEngine::snapshot() const {
         std::to_string(width_) + "x" + std::to_string(height_);
     copy.display_refresh_hz = refresh_hz_;
     copy.error = last_error_;
+    copy.work_mode = work_mode_;
+    copy.host_os =
+        std::string(deskmate::protocol::host_os_name(host_capabilities_.host_os));
+    copy.trackpad_backend = std::string(
+        deskmate::protocol::trackpad_backend_name(
+            host_capabilities_.trackpad_backend));
+    copy.input_capabilities = host_capabilities_.input_capabilities;
+    copy.audio_active = audio_active_;
     counters = decoder_counters_;
   }
   copy.surface =
@@ -939,16 +1376,26 @@ ClientEngine::Snapshot ClientEngine::snapshot() const {
     copy.decoder_dropped = counters->dropped.load(std::memory_order_relaxed);
     copy.decoder_errors = counters->errors.load(std::memory_order_relaxed);
     copy.decoder_push_max_gap_ms =
-        static_cast<double>(counters->push_max_gap_us.load(std::memory_order_relaxed)) / 1000.0;
+        static_cast<double>(
+            counters->push_max_gap_us.load(std::memory_order_relaxed)) /
+        1000.0;
     copy.decoder_out_min_gap_ms =
-        static_cast<double>(counters->out_min_gap_us.load(std::memory_order_relaxed)) / 1000.0;
+        static_cast<double>(
+            counters->out_min_gap_us.load(std::memory_order_relaxed)) /
+        1000.0;
     copy.decoder_out_avg_gap_ms =
-        static_cast<double>(counters->out_avg_gap_us.load(std::memory_order_relaxed)) / 1000.0;
+        static_cast<double>(
+            counters->out_avg_gap_us.load(std::memory_order_relaxed)) /
+        1000.0;
     copy.decoder_out_max_gap_ms =
-        static_cast<double>(counters->out_max_gap_us.load(std::memory_order_relaxed)) / 1000.0;
+        static_cast<double>(
+            counters->out_max_gap_us.load(std::memory_order_relaxed)) /
+        1000.0;
     copy.decoder_frames_5s = counters->frames_5s.load(std::memory_order_relaxed);
-    const std::int64_t decode_us = counters->decode_avg_us.load(std::memory_order_relaxed);
-    copy.decode_avg_ms = decode_us >= 0 ? static_cast<double>(decode_us) / 1000.0 : -1.0;
+    const std::int64_t decode_us =
+        counters->decode_avg_us.load(std::memory_order_relaxed);
+    copy.decode_avg_ms =
+        decode_us >= 0 ? static_cast<double>(decode_us) / 1000.0 : -1.0;
   }
   const std::int64_t rtt_us = link_rtt_us_.load(std::memory_order_relaxed);
   copy.link_rtt_ms = rtt_us >= 0 ? static_cast<double>(rtt_us) / 1000.0 : -1.0;
@@ -958,6 +1405,137 @@ ClientEngine::Snapshot ClientEngine::snapshot() const {
   copy.rx_bytes = rx_bytes_.load(std::memory_order_relaxed);
   copy.tx_bytes = tx_bytes_.load(std::memory_order_relaxed);
   return copy;
+}
+
+std::string ClientEngine::touchbar_state_json() const {
+  std::lock_guard lock(mutex_);
+  const std::uint64_t now_us = steady_now_us();
+  const std::int64_t clock_offset_us =
+      clock_offset_us_.load(std::memory_order_relaxed);
+  std::ostringstream json;
+  json << "{"
+       << "\"version\":" << touchbar_version_ << ","
+       << "\"mediaVersion\":" << tb_media_version_ << ","
+       << "\"artVersion\":" << tb_art_version_ << ","
+       << "\"spectrumVersion\":" << tb_spectrum_version_ << ","
+       << "\"supported\":"
+       << ((host_capabilities_.input_capabilities &
+            deskmate::protocol::kInputCapTouchBar) != 0
+               ? "true"
+               : "false")
+       << ","
+       << "\"grantedMask\":" << touchbar_granted_mask_ << ","
+       << "\"deviceNowUs\":" << now_us << ","
+       << "\"clockOffsetUs\":" << clock_offset_us << ",";
+
+  if (tb_system_.has_value()) {
+    const auto& s = *tb_system_;
+    json << "\"system\":{"
+         << "\"appCategory\":" << static_cast<int>(s.app_category) << ","
+         << "\"stateFlags\":" << s.state_flags << ","
+         << "\"volumePct\":" << static_cast<int>(s.volume_pct) << ","
+         << "\"brightnessPct\":" << static_cast<int>(s.brightness_pct) << ","
+         << "\"cpuPct\":" << static_cast<int>(s.cpu_pct) << ","
+         << "\"memPct\":" << static_cast<int>(s.mem_pct) << ","
+         << "\"batteryPct\":" << static_cast<int>(s.battery_pct) << ","
+         << "\"imeMode\":" << static_cast<int>(s.ime_mode) << ","
+         << "\"hostEpochMs\":" << s.host_epoch_ms << ","
+         << "\"appId\":\"" << json_escape(s.app_id) << "\","
+         << "\"appName\":\"" << json_escape(s.app_name) << "\","
+         << "\"imeLabel\":\"" << json_escape(s.ime_label) << "\""
+         << "},";
+  } else {
+    json << "\"system\":null,";
+  }
+
+  if (tb_media_.has_value()) {
+    const auto& m = *tb_media_;
+    json << "\"media\":{"
+         << "\"version\":" << tb_media_version_ << ","
+         << "\"playbackState\":" << static_cast<int>(m.playback_state) << ","
+         << "\"mediaFlags\":" << m.media_flags << ","
+         << "\"trackId\":" << m.track_id << ","
+         << "\"durationMs\":" << m.duration_ms << ","
+         << "\"positionMs\":" << m.position_ms << ","
+         << "\"playbackRateX1000\":" << m.playback_rate_x1000 << ","
+         << "\"anchorHostUs\":" << m.anchor_host_us << ","
+         << "\"rxDeviceUs\":" << tb_media_rx_us_ << ","
+         << "\"title\":\"" << json_escape(m.title) << "\","
+         << "\"artist\":\"" << json_escape(m.artist) << "\","
+         << "\"album\":\"" << json_escape(m.album) << "\","
+         << "\"sourceApp\":\"" << json_escape(m.source_app) << "\""
+         << "},";
+  } else {
+    json << "\"media\":null,";
+  }
+
+  if (tb_lyric_.has_value()) {
+    const auto& l = *tb_lyric_;
+    json << "\"lyric\":{"
+         << "\"flags\":" << static_cast<int>(l.lyric_flags) << ","
+         << "\"trackId\":" << l.track_id << ","
+         << "\"lineIndex\":" << l.line_index << ","
+         << "\"startMs\":" << l.line_start_ms << ","
+         << "\"endMs\":" << l.line_end_ms << ","
+         << "\"text\":\"" << json_escape(l.text) << "\","
+         << "\"sub\":\"" << json_escape(l.sub_text) << "\","
+         << "\"next\":\"" << json_escape(l.next_text) << "\","
+         << "\"words\":[";
+    for (std::size_t i = 0; i < l.word_spans.size(); ++i) {
+      if (i > 0) json << ",";
+      json << "[" << l.word_spans[i].offset_ms << ","
+           << static_cast<int>(l.word_spans[i].duration_x10_ms) << ","
+           << static_cast<int>(l.word_spans[i].utf8_byte_len) << "]";
+    }
+    json << "]},";
+  } else {
+    json << "\"lyric\":null,";
+  }
+
+  if (tb_art_.has_value()) {
+    const auto& a = *tb_art_;
+    const char* mime =
+        a.image_format == deskmate::protocol::TouchBarArtFormat::WebP
+            ? "image/webp"
+            : (a.image_format == deskmate::protocol::TouchBarArtFormat::Png
+                   ? "image/png"
+                   : "image/jpeg");
+    json << "\"art\":{"
+         << "\"version\":" << tb_art_version_ << ","
+         << "\"trackId\":" << a.track_id << ","
+         << "\"r\":" << static_cast<int>(a.accent_r) << ","
+         << "\"g\":" << static_cast<int>(a.accent_g) << ","
+         << "\"b\":" << static_cast<int>(a.accent_b) << ","
+         << "\"dataUri\":\"data:" << mime << ";base64," << tb_art_base64_
+         << "\""
+         << "},";
+  } else {
+    json << "\"art\":null,";
+  }
+
+  if (tb_spectrum_.has_value()) {
+    const auto& sp = *tb_spectrum_;
+    json << "\"spectrum\":{"
+         << "\"version\":" << tb_spectrum_version_ << ","
+         << "\"seq\":" << sp.frame_seq << ","
+         << "\"peak\":" << static_cast<int>(sp.peak_level) << ","
+         << "\"silent\":"
+         << ((sp.flags & deskmate::protocol::kTbSpectrumFlagSilent) != 0
+                 ? "true"
+                 : "false")
+         << ","
+         << "\"bands\":[";
+    for (std::size_t i = 0; i < sp.bands.size(); ++i) {
+      if (i > 0) json << ",";
+      json << static_cast<int>(sp.bands[i]);
+    }
+    json << "]}";
+  } else {
+    json << "\"spectrum\":null";
+  }
+
+  json << "}";
+  return json.str();
 }
 
 }  // namespace deskmate::android

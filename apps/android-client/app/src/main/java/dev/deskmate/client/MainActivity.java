@@ -1,9 +1,11 @@
 package dev.deskmate.client;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.pm.PackageInfo;
 import android.content.res.Configuration;
 import android.graphics.Color;
 import android.graphics.Typeface;
@@ -28,10 +30,15 @@ import android.view.ViewGroup;
 import android.view.WindowInsets;
 import android.view.WindowManager;
 import android.widget.FrameLayout;
+import android.widget.ImageButton;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
+import android.widget.Toast;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Locale;
 
 public final class MainActivity extends Activity implements SurfaceHolder.Callback {
@@ -44,11 +51,18 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private static final String KEY_CUSTOM_HEIGHT = "deskMateCustomHeight";
     private static final String KEY_SAFE_AREA_MODE = "deskMateSafeAreaMode";
     private static final String KEY_DISPLAY_ORIENTATION = "deskMateDisplayOrientation";
+    private static final String KEY_KEYBOARD_HAPTICS = "deskMateKeyboardHaptics";
+    private static final String KEY_TRACKPAD_SPEED = "deskMateTrackpadSpeed";
+    private static final String KEY_TRACKPAD_SCROLL_SPEED = "deskMateTrackpadScrollSpeed";
+    private static final String KEY_RECENT_HOSTS = "deskMateRecentHosts";
 
     private static final long DISPLAY_STALL_TIMEOUT_MS = 4000L;
     private static final long DISPLAY_DISCONNECTED_TIMEOUT_MS = 2000L;
     private static final long DISPLAY_RECONNECT_FALLBACK_MS = 5000L;
     private static final long AUTO_ROTATE_DEBOUNCE_MS = 600L;
+    private static final long[] KEYBOARD_RECONNECT_DELAYS_MS = {
+        800L, 1500L, 2500L, 4000L, 6000L
+    };
 
     private StudioDrawables.Palette palette;
 
@@ -61,11 +75,11 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private ScrollView scrollView;
     private LinearLayout contentContainer;
     private LinearLayout settingsSplitContainer;
-    private View bottomDivider;
-    private LinearLayout bottomContainer;
-    private LinearLayout displayHudContainer;
+    private FrameLayout keyboardContainer;
+    private FrameLayout displayHudContainer;
 
     private DisplayHudController displayHudController;
+    private KeyboardTrackpadView keyboardTrackpadView;
     private final HomeSection homeSection = new HomeSection();
     private final SettingsSection settingsSection = new SettingsSection();
     private final DiagnosticsSection diagnosticsSection = new DiagnosticsSection();
@@ -85,17 +99,18 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private SharedPreferences prefs;
     private boolean isPhone;
     private boolean compactLayout;
+    private String appVersionName = "1.15.0";
+    private int appVersionCode = 17;
+    private String appPackageName = "dev.deskmate.client";
+
     private WindowInsets lastWindowInsets;
     private DeviceLayout.SafeInsets safeInsets = new DeviceLayout.SafeInsets(0, 0, 0, 0);
     private DeviceLayout.SafeInsets cutoutInsets = new DeviceLayout.SafeInsets(0, 0, 0, 0);
     private int cornerRadiusPx;
     private DisplayManager displayManager;
     private final DisplayManager.DisplayListener displayListener = new DisplayManager.DisplayListener() {
-        @Override
-        public void onDisplayAdded(int displayId) {}
-
-        @Override
-        public void onDisplayRemoved(int displayId) {}
+        @Override public void onDisplayAdded(int displayId) {}
+        @Override public void onDisplayRemoved(int displayId) {}
 
         @Override
         public void onDisplayChanged(int displayId) {
@@ -112,6 +127,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     };
 
     private UiModels.Page page = UiModels.Page.HOME;
+    private UiModels.Page diagnosticsReturnPage = UiModels.Page.HOME;
     private AccessoryLink.Snapshot link =
         new AccessoryLink.Snapshot(AccessoryLink.State.SEARCHING, "starting", -1);
     private UiModels.EngineSnapshot engine;
@@ -122,13 +138,21 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private boolean controlsExpanded;
     private boolean showFps;
     private String preferredCodec = "auto";
-    private int preferredRefreshHz = 0;
+    private int preferredRefreshHz;
     private String preferredResolution = "auto";
     private int customWidth = 1920;
     private int customHeight = 1080;
     private String customResolutionError = "";
     private String safeAreaMode = DeviceLayout.SAFE_AREA_AUTO;
     private String displayOrientation = DeviceLayout.ORIENTATION_LANDSCAPE;
+    private boolean keyboardHaptics = true;
+    private float trackpadSpeed = UiModels.DEFAULT_TRACKPAD_SPEED;
+    private float trackpadScrollSpeed = UiModels.DEFAULT_TRACKPAD_SCROLL_SPEED;
+    private String recentHostsJson = "[]";
+    private String recentHostRecordedSig = "";
+    private String handshakeHostOs = "unknown";
+    private String trackpadBackend = "unknown";
+
     private Boolean sessionPortraitOverride;
     private boolean lastReportedPortrait;
     private boolean codecChangedWhileConnected;
@@ -150,7 +174,6 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private int batteryLevel = -1;
     private String activeCodec = "";
     private String activeResolution = "";
-    private long droppedFrames;
     private long lastRendered;
     private long lastReceived;
     private long lastDropped;
@@ -166,12 +189,14 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private boolean displayAutoReconnectAttempted;
     private long displayAutoReconnectAt;
 
+    private String keyboardReconnectState = "connected";
+    private int keyboardReconnectAttempt;
+    private long keyboardWorkModeLastSentAt;
+
     private String lastStructureKey = "";
     private TextView topStatusTextView;
     private View topStatusDotView;
     private LinearLayout topStatusBadgeView;
-    private TextView whisperCodecView;
-    private View whisperDotView;
 
     private float lastPreferredRefreshHz = -1.0f;
     private String lastBadgeStateKey = "";
@@ -215,12 +240,15 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         }
     };
 
+    private final Runnable keyboardReconnectStep = this::runKeyboardReconnectStep;
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         setContentView(R.layout.activity_main);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
 
+        loadAppMetadata();
         palette = StudioDrawables.palette(this);
         prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
         showFps = prefs.getBoolean(KEY_SHOW_FPS, false);
@@ -233,6 +261,13 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             prefs.getString(KEY_SAFE_AREA_MODE, DeviceLayout.SAFE_AREA_AUTO));
         displayOrientation = DeviceLayout.normalizeOrientationMode(
             prefs.getString(KEY_DISPLAY_ORIENTATION, DeviceLayout.ORIENTATION_LANDSCAPE));
+        keyboardHaptics = prefs.getBoolean(KEY_KEYBOARD_HAPTICS, true);
+        trackpadSpeed = UiModels.normalizeTrackpadSpeed(
+            prefs.getFloat(KEY_TRACKPAD_SPEED, UiModels.DEFAULT_TRACKPAD_SPEED));
+        trackpadScrollSpeed = UiModels.normalizeTrackpadScrollSpeed(
+            prefs.getFloat(KEY_TRACKPAD_SCROLL_SPEED, UiModels.DEFAULT_TRACKPAD_SCROLL_SPEED));
+        recentHostsJson = prefs.getString(KEY_RECENT_HOSTS, "[]");
+
         isPhone = DeviceLayout.isPhoneDevice(this);
         compactLayout = DeviceLayout.isCompactLayout(this);
         cornerRadiusPx = DeviceLayout.readRoundedCornerRadiusPx(this, null, isPhone);
@@ -240,6 +275,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         rootView = findViewById(R.id.root);
         surfaceView = findViewById(R.id.video_surface);
         shellContainer = findViewById(R.id.shell_container);
+        keyboardContainer = findViewById(R.id.keyboard_container);
         displayHudContainer = findViewById(R.id.display_hud);
 
         shellContainer.setBackgroundColor(palette.canvas);
@@ -251,6 +287,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         displayHudController = new DisplayHudController(this, isPhone, displayHudContainer);
         displayHudController.init(
             () -> navigate(UiModels.Page.HOME),
+            this::enterKeyboardTrackpadMode,
             this::toggleDisplayOrientationInSession,
             () -> {
                 controlsExpanded = !controlsExpanded;
@@ -288,16 +325,41 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         NativeBridge.setPreferredCodec(nativeHandle, preferredCodec);
         NativeBridge.setPreferredRefreshHz(nativeHandle, preferredRefreshHz);
         syncPreferredResolutionToNative();
+        syncDisplayTrackpadTuning();
         NativeBridge.setTouchEnabled(nativeHandle, false);
+
+        keyboardTrackpadView = new KeyboardTrackpadView(this, nativeHandle, isPhone,
+            new KeyboardTrackpadView.Callbacks() {
+                @Override public void onReturnHome() { exitKeyboardToHome(); }
+                @Override public void onSwitchToDisplay() { switchKeyboardToDisplayMode(); }
+                @Override public void onRetryReconnect() { beginKeyboardAutoReconnect(true); }
+
+                @Override
+                public void onChangeTrackpadSpeed(float speed) {
+                    selectTrackpadSpeed(speed);
+                }
+
+                @Override
+                public void onChangeTrackpadScrollSpeed(float speed) {
+                    selectTrackpadScrollSpeed(speed);
+                }
+            });
+        keyboardContainer.addView(keyboardTrackpadView, new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
         accessoryLink = new AccessoryLink(this, new AccessoryLink.Listener() {
             @Override
             public void onStateChanged(AccessoryLink.Snapshot snapshot) {
-                if (snapshot.state != AccessoryLink.State.CONNECTED &&
-                    link.state == AccessoryLink.State.CONNECTED) {
-                    resetSessionUiState();
+                final boolean wasConnected = (link.state == AccessoryLink.State.CONNECTED);
+                final boolean becameConnected =
+                    (snapshot.state == AccessoryLink.State.CONNECTED && !wasConnected);
+                if (snapshot.state != AccessoryLink.State.CONNECTED && wasConnected) {
+                    handleLinkLost(snapshot);
                 }
                 link = snapshot;
+                if (becameConnected) {
+                    recordRecentUsbHost();
+                }
                 renderAll();
             }
 
@@ -312,17 +374,38 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             public void onDetached() {
                 pendingDescriptor = null;
                 stopSession();
-                resetSessionUiState();
+                if (page == UiModels.Page.KEYBOARD) {
+                    beginKeyboardAutoReconnect(false);
+                } else {
+                    resetSessionUiState();
+                }
                 renderAll();
                 handler.removeCallbacks(retryAccessory);
                 handler.postDelayed(retryAccessory, 500L);
             }
         });
 
-        DeviceLayout.applyWindowPresentation(this, isPhone, false, effectiveOrientationMode());
+        DeviceLayout.applyWindowPresentation(this, isPhone, false, effectiveOrientationMode(), false);
         renderAll();
         accessoryLink.start();
         handler.post(refreshTick);
+    }
+
+    @SuppressWarnings("deprecation")
+    private void loadAppMetadata() {
+        appPackageName = getPackageName();
+        try {
+            final PackageInfo info = getPackageManager().getPackageInfo(appPackageName, 0);
+            if (info.versionName != null && !info.versionName.isEmpty()) {
+                appVersionName = info.versionName;
+            }
+            if (Build.VERSION.SDK_INT >= 28) {
+                appVersionCode = (int) info.getLongVersionCode();
+            } else {
+                appVersionCode = info.versionCode;
+            }
+        } catch (Exception ignored) {
+        }
     }
 
     @Override
@@ -336,6 +419,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     protected void onPause() {
         activityResumed = false;
         displayStallSince = 0L;
+        if (page == UiModels.Page.KEYBOARD) {
+            sendReleaseAllAndCancel();
+        }
         super.onPause();
     }
 
@@ -356,13 +442,11 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         lastStructureKey = "";
         shellContainer.setBackgroundColor(palette.canvas);
         if (headerDivider != null) {
-            headerDivider.setBackgroundColor(palette.hairline);
-        }
-        if (bottomDivider != null) {
-            bottomDivider.setBackgroundColor(palette.hairline);
+            headerDivider.setBackgroundColor(palette.softHairline);
         }
         DeviceLayout.applyWindowPresentation(
-            this, isPhone, page == UiModels.Page.DISPLAY, effectiveOrientationMode());
+            this, isPhone, page == UiModels.Page.DISPLAY,
+            effectiveOrientationMode(), page == UiModels.Page.KEYBOARD);
         if (rootView != null) {
             rootView.requestApplyInsets();
         }
@@ -391,7 +475,15 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     @SuppressWarnings("deprecation")
     public void onBackPressed() {
         if (page == UiModels.Page.DIAGNOSTICS) {
+            navigate(diagnosticsReturnPage);
+            return;
+        }
+        if (page == UiModels.Page.ABOUT) {
             navigate(UiModels.Page.SETTINGS);
+            return;
+        }
+        if (page == UiModels.Page.KEYBOARD) {
+            exitKeyboardToHome();
             return;
         }
         if (page != UiModels.Page.HOME) {
@@ -412,8 +504,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         shellContainer.addView(headerContainer, new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        headerDivider = UiModels.makeHairlineDivider(this, palette.hairline, 0.8f);
-        headerDivider.setVisibility(View.GONE);
+        headerDivider = UiModels.makeHairlineDivider(this, palette.softHairline, 0.8f);
         shellContainer.addView(headerDivider);
 
         bodyHost = new FrameLayout(this);
@@ -438,15 +529,272 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
 
         shellContainer.addView(bodyHost, new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+    }
 
-        bottomDivider = UiModels.makeHairlineDivider(this, palette.hairline, 0.8f);
-        shellContainer.addView(bottomDivider);
+    private void showToast(String msg) {
+        Toast.makeText(this, msg, Toast.LENGTH_SHORT).show();
+    }
 
-        bottomContainer = new LinearLayout(this);
-        bottomContainer.setOrientation(LinearLayout.HORIZONTAL);
-        bottomContainer.setGravity(Gravity.CENTER_VERTICAL);
-        shellContainer.addView(bottomContainer, new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+    private String localDeviceLabel() {
+        final String model = Build.MODEL != null ? Build.MODEL.trim() : "";
+        if (!model.isEmpty()) {
+            return model;
+        }
+        return isPhone ? "安卓手机" : "安卓平板";
+    }
+
+    private UiModels.ResolvedUsbHostIdentity activeHostIdentity() {
+        return UiModels.resolveUsbHostIdentity(
+            link.hostSerial, link.hostDescription, handshakeHostOs);
+    }
+
+    private void recordRecentUsbHost() {
+        final UiModels.ResolvedUsbHostIdentity identity = activeHostIdentity();
+        final String sig = identity.id + "|" + identity.name + "|" + identity.os
+            + "|" + activeCodec + "|" + activeResolution + "|" + (frameReady ? 1 : 0);
+        if (sig.equals(recentHostRecordedSig) && !recentHostRecordedSig.isEmpty()) {
+            return;
+        }
+        recentHostRecordedSig = sig;
+        final List<UiModels.RecentHostRecord> current = UiModels.parseRecentHostsJson(recentHostsJson);
+        final UiModels.RecentHostRecord nextRecord = new UiModels.RecentHostRecord(
+            identity.id, identity.name, identity.os, "usb",
+            System.currentTimeMillis(), activeResolution, activeCodec);
+        recentHostsJson = UiModels.serializeRecentHosts(
+            UiModels.upsertRecentHost(current, nextRecord, 6));
+        prefs.edit().putString(KEY_RECENT_HOSTS, recentHostsJson).apply();
+    }
+
+    private List<UiModels.HostDeviceItem> visibleRecentHosts() {
+        final List<UiModels.RecentHostRecord> records = UiModels.parseRecentHostsJson(recentHostsJson);
+        final boolean hideActive = link.state == AccessoryLink.State.CONNECTED
+            || isDisconnected()
+            || link.state == AccessoryLink.State.ERROR;
+        final UiModels.ResolvedUsbHostIdentity active = activeHostIdentity();
+        final UiModels.RecentHostRecord activeStub = new UiModels.RecentHostRecord(
+            active.id, active.name, active.os, "usb", 0L, "", "");
+        final long nowMs = System.currentTimeMillis();
+        final List<UiModels.HostDeviceItem> out = new ArrayList<>();
+        for (final UiModels.RecentHostRecord r : records) {
+            if (hideActive && UiModels.isSameRecentHost(r, activeStub)) {
+                continue;
+            }
+            out.add(UiModels.recentRecordToOfflineItem(r, nowMs));
+        }
+        return out;
+    }
+
+    private void handleDisconnectUsb() {
+        stopSession();
+        if (accessoryLink != null) {
+            accessoryLink.disconnectSession();
+        }
+        showToast("已断开 USB 会话，点击重新连接即可恢复");
+    }
+
+    private void handleRemoveRecentHost(UiModels.HostDeviceItem host) {
+        new AlertDialog.Builder(this)
+            .setTitle("移除历史设备")
+            .setMessage("确定从最近连接列表中移除「" + host.name + "」吗？")
+            .setNegativeButton("取消", null)
+            .setPositiveButton("删除", (dialog, which) -> {
+                final List<UiModels.RecentHostRecord> current =
+                    UiModels.parseRecentHostsJson(recentHostsJson);
+                recentHostsJson = UiModels.serializeRecentHosts(
+                    UiModels.removeRecentHost(current, host.id));
+                prefs.edit().putString(KEY_RECENT_HOSTS, recentHostsJson).apply();
+                lastStructureKey = "";
+                renderAll();
+                showToast("已移除「" + host.name + "」");
+            })
+            .show();
+    }
+
+    private void handleLinkLost(AccessoryLink.Snapshot nextSnapshot) {
+        final boolean calm = nextSnapshot.state == AccessoryLink.State.DISCONNECTED
+            && ("peer_disconnected".equals(nextSnapshot.message)
+                || "user_disconnected".equals(nextSnapshot.message));
+        if (page == UiModels.Page.KEYBOARD) {
+            resetTelemetryOnly();
+            if (calm) {
+                clearKeyboardReconnectState();
+                sendReleaseAllAndCancel();
+                navigate(UiModels.Page.HOME);
+                if ("peer_disconnected".equals(nextSnapshot.message)) {
+                    showToast("电脑端已主动断开连接");
+                }
+            } else {
+                beginKeyboardAutoReconnect(false);
+            }
+        } else {
+            resetSessionUiState();
+        }
+    }
+
+    private void resetTelemetryOnly() {
+        frameReady = false;
+        fps = 0;
+        rxFps = 0;
+        dropRatePct = 0.0;
+        bitrateMbps = 0.0;
+        decodeAvgMs = -1.0;
+        linkRttMs = -1.0;
+        activeCodec = "";
+        activeResolution = "";
+        handshakeHostOs = "unknown";
+        trackpadBackend = "unknown";
+        recentHostRecordedSig = "";
+        lastRendered = 0L;
+        lastReceived = 0L;
+        lastDropped = 0L;
+        lastRxBytes = 0L;
+        lastSampleAt = 0L;
+        engine = null;
+        rawEngineJson = "{}";
+        applyWindowPreferredRefreshRate(0.0f);
+        syncTouchCapture();
+    }
+
+    private void sendReleaseAllAndCancel() {
+        if (nativeHandle != 0L) {
+            NativeBridge.sendInput(nativeHandle, KeyboardLayout.KEY_KIND, 0,
+                KeyboardLayout.HID_FLAG_RELEASE_ALL, 0f, 0f, 0f, 0f, 0);
+            NativeBridge.sendInput(nativeHandle, KeyboardLayout.TP_KIND_CANCEL, 0,
+                KeyboardLayout.TP_FLAG_SURFACE, 0f, 0f, 0f, 0f, 0);
+        }
+    }
+
+    private void clearKeyboardReconnectState() {
+        handler.removeCallbacks(keyboardReconnectStep);
+        keyboardReconnectState = "connected";
+        keyboardReconnectAttempt = 0;
+    }
+
+    private void beginKeyboardAutoReconnect(boolean immediate) {
+        if (page != UiModels.Page.KEYBOARD) {
+            return;
+        }
+        sendReleaseAllAndCancel();
+        if (!immediate && "reconnecting".equals(keyboardReconnectState)) {
+            return;
+        }
+        handler.removeCallbacks(keyboardReconnectStep);
+        keyboardReconnectState = "reconnecting";
+        keyboardReconnectAttempt = 0;
+        updateKeyboardViewState();
+        if (immediate) {
+            runKeyboardReconnectStep();
+        } else {
+            handler.postDelayed(keyboardReconnectStep, KEYBOARD_RECONNECT_DELAYS_MS[0]);
+        }
+    }
+
+    private void runKeyboardReconnectStep() {
+        if (page != UiModels.Page.KEYBOARD || !"reconnecting".equals(keyboardReconnectState)) {
+            clearKeyboardReconnectState();
+            return;
+        }
+        final int maxAttempts = KEYBOARD_RECONNECT_DELAYS_MS.length;
+        if (keyboardReconnectAttempt >= maxAttempts) {
+            keyboardReconnectState = "failed";
+            updateKeyboardViewState();
+            return;
+        }
+        keyboardReconnectAttempt += 1;
+        updateKeyboardViewState();
+        if (link.state == AccessoryLink.State.CONNECTED && started && nativeHandle != 0L
+                && NativeBridge.isRunning(nativeHandle)) {
+            triggerReconnect();
+        } else if (accessoryLink != null) {
+            accessoryLink.retry();
+        }
+        final long nextDelay = keyboardReconnectAttempt < maxAttempts
+            ? KEYBOARD_RECONNECT_DELAYS_MS[keyboardReconnectAttempt]
+            : 4000L;
+        handler.postDelayed(keyboardReconnectStep, nextDelay);
+    }
+
+    private void completeKeyboardReconnectRecovery() {
+        final boolean wasReconnecting = !"connected".equals(keyboardReconnectState);
+        clearKeyboardReconnectState();
+        enteredThisLink = true;
+        if (nativeHandle != 0L) {
+            NativeBridge.setWorkMode(nativeHandle, 2);
+            keyboardWorkModeLastSentAt = System.currentTimeMillis();
+        }
+        if (wasReconnecting && keyboardTrackpadView != null) {
+            keyboardTrackpadView.onReconnected();
+            showToast("键盘与触控板已自动重连");
+        }
+        updateKeyboardViewState();
+    }
+
+    private void enterKeyboardTrackpadMode() {
+        clearKeyboardReconnectState();
+        enteredThisLink = true;
+        if (nativeHandle != 0L) {
+            NativeBridge.setWorkMode(nativeHandle, 2);
+            keyboardWorkModeLastSentAt = System.currentTimeMillis();
+        }
+        navigate(UiModels.Page.KEYBOARD);
+    }
+
+    private void switchKeyboardToDisplayMode() {
+        clearKeyboardReconnectState();
+        sendReleaseAllAndCancel();
+        resetDisplayStallWatchdog();
+        if (nativeHandle != 0L) {
+            NativeBridge.setWorkMode(nativeHandle, 1);
+        }
+        navigate(UiModels.Page.DISPLAY);
+    }
+
+    private void exitKeyboardToHome() {
+        clearKeyboardReconnectState();
+        sendReleaseAllAndCancel();
+        if (nativeHandle != 0L) {
+            NativeBridge.setWorkMode(nativeHandle, 1);
+        }
+        navigate(UiModels.Page.HOME);
+    }
+
+    private void handleSelectWorkMode(UiModels.WorkModeItem mode) {
+        if (UiModels.WORK_MODE_EXTEND_DISPLAY.equals(mode.id)) {
+            if (link.state == AccessoryLink.State.ERROR) {
+                accessoryLink.retry();
+                return;
+            }
+            if (isDisconnected()) {
+                triggerReconnect();
+                return;
+            }
+            if (link.state == AccessoryLink.State.CONNECTED) {
+                if (frameReady) {
+                    if (nativeHandle != 0L) NativeBridge.setWorkMode(nativeHandle, 1);
+                    navigate(UiModels.Page.DISPLAY);
+                    return;
+                }
+                showToast("正在准备扩展画面，请稍候…");
+                return;
+            }
+            showToast("请先使用 USB-C 数据线连接电脑");
+            return;
+        }
+        if (UiModels.WORK_MODE_KEYBOARD_TRACKPAD.equals(mode.id)) {
+            if (link.state == AccessoryLink.State.ERROR) {
+                accessoryLink.retry();
+                return;
+            }
+            if (isDisconnected()) {
+                triggerReconnect();
+                return;
+            }
+            if (link.state == AccessoryLink.State.CONNECTED) {
+                enterKeyboardTrackpadMode();
+                return;
+            }
+            showToast("请先使用 USB-C 数据线连接电脑");
+        }
     }
 
     private void resetDisplayStallWatchdog() {
@@ -497,17 +845,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     }
 
     private void resetSessionUiState() {
-        frameReady = false;
         enteredThisLink = false;
-        fps = 0;
-        rxFps = 0;
-        dropRatePct = 0.0;
-        bitrateMbps = 0.0;
-        decodeAvgMs = -1.0;
-        linkRttMs = -1.0;
-        activeCodec = "";
-        activeResolution = "";
-        droppedFrames = 0L;
         codecChangedWhileConnected = false;
         refreshChangedWhileConnected = false;
         resolutionChangedWhileConnected = false;
@@ -515,16 +853,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         orientationChangedWhileConnected = false;
         sessionPortraitOverride = null;
         handler.removeCallbacks(autoRotateReconnect);
-        lastRendered = 0L;
-        lastReceived = 0L;
-        lastDropped = 0L;
-        lastRxBytes = 0L;
-        lastSampleAt = 0L;
         resetDisplayStallWatchdog();
-        engine = null;
-        rawEngineJson = "{}";
-        applyWindowPreferredRefreshRate(0.0f);
-        syncTouchCapture();
+        resetTelemetryOnly();
         if (page == UiModels.Page.DISPLAY) {
             navigate(UiModels.Page.HOME);
         }
@@ -539,11 +869,51 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             rawEngineJson = json;
             engine = UiModels.parseEngine(json);
         }
+        final boolean onKeyboardPage = (page == UiModels.Page.KEYBOARD);
         if (link.state == AccessoryLink.State.CONNECTED && engine != null) {
+            if (onKeyboardPage) {
+                if ("disconnected".equals(engine.session)
+                        || "stopped".equals(engine.session)
+                        || "failed".equals(engine.session)) {
+                    frameReady = false;
+                    fps = 0;
+                    rxFps = 0;
+                    if ("peer_disconnected".equals(engine.failure)) {
+                        clearKeyboardReconnectState();
+                        sendReleaseAllAndCancel();
+                        enteredThisLink = false;
+                        navigate(UiModels.Page.HOME);
+                        showToast("电脑端已主动断开连接");
+                        return;
+                    }
+                    if ("connected".equals(keyboardReconnectState)) {
+                        beginKeyboardAutoReconnect(false);
+                    }
+                    return;
+                }
+                if (engine.hostOs != null && !engine.hostOs.isEmpty()) {
+                    handshakeHostOs = engine.hostOs;
+                }
+                if (engine.trackpadBackend != null && !engine.trackpadBackend.isEmpty()) {
+                    trackpadBackend = engine.trackpadBackend;
+                }
+                if ("streaming".equals(engine.session)) {
+                    if (!"connected".equals(keyboardReconnectState)) {
+                        completeKeyboardReconnectRecovery();
+                    } else if (engine.workMode != 2
+                            && (System.currentTimeMillis() - keyboardWorkModeLastSentAt) >= 1200L) {
+                        NativeBridge.setWorkMode(nativeHandle, 2);
+                        keyboardWorkModeLastSentAt = System.currentTimeMillis();
+                    }
+                }
+                updateKeyboardViewState();
+                return;
+            }
+
             updateTelemetry(engine);
-            if ("disconnected".equals(engine.session) ||
-                "stopped".equals(engine.session) ||
-                "failed".equals(engine.session)) {
+            if ("disconnected".equals(engine.session)
+                    || "stopped".equals(engine.session)
+                    || "failed".equals(engine.session)) {
                 frameReady = false;
                 fps = 0;
                 rxFps = 0;
@@ -563,18 +933,19 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 renderAll();
                 return;
             }
-            if ("streaming".equals(engine.session) &&
-                "attached".equals(engine.surface) &&
-                engine.decoderRendered > 0L) {
+            if ("streaming".equals(engine.session)
+                    && "attached".equals(engine.surface)
+                    && engine.decoderRendered > 0L) {
                 frameReady = true;
+                recordRecentUsbHost();
                 applyWindowPreferredRefreshRate(UiModels.parseNegotiatedRefreshHz(activeResolution));
                 if (!enteredThisLink) {
                     enteredThisLink = true;
                     navigate(UiModels.Page.DISPLAY);
                     return;
                 }
-            } else if (!"streaming".equals(engine.session) &&
-                       !"paused".equals(engine.session)) {
+            } else if (!"streaming".equals(engine.session)
+                    && !"paused".equals(engine.session)) {
                 frameReady = false;
                 applyWindowPreferredRefreshRate(0.0f);
             }
@@ -668,7 +1039,6 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 }
             }
         } catch (Exception ignored) {
-            // Keep previous battery level if query fails.
         }
     }
 
@@ -682,14 +1052,18 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             linkRttMs = -1.0;
             activeCodec = "";
             activeResolution = "";
-            droppedFrames = 0L;
             return;
         }
         final String prevResolution = activeResolution;
         activeCodec = parsed.codec != null ? parsed.codec : "";
         activeResolution = parsed.resolution != null ? parsed.resolution : "";
+        if (parsed.hostOs != null && !parsed.hostOs.isEmpty()) {
+            handshakeHostOs = parsed.hostOs;
+        }
+        if (parsed.trackpadBackend != null && !parsed.trackpadBackend.isEmpty()) {
+            trackpadBackend = parsed.trackpadBackend;
+        }
         final long totalDropped = parsed.framesDropped + parsed.decoderDropped;
-        droppedFrames = totalDropped;
         decodeAvgMs = parsed.decodeAvgMs >= 0.0 ? parsed.decodeAvgMs : -1.0;
         linkRttMs = parsed.linkRttMs >= 0.0 ? parsed.linkRttMs : -1.0;
         refreshBatteryLevel(false);
@@ -733,26 +1107,50 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
 
     private void navigate(UiModels.Page target) {
         final boolean leavingDisplay = (page == UiModels.Page.DISPLAY && target != UiModels.Page.DISPLAY);
+        final boolean leavingKeyboard = (page == UiModels.Page.KEYBOARD && target != UiModels.Page.KEYBOARD);
+        final boolean enteringKeyboard = (page != UiModels.Page.KEYBOARD && target == UiModels.Page.KEYBOARD);
         controlsExpanded = false;
         if (leavingDisplay) {
             handler.removeCallbacks(autoRotateReconnect);
             sessionPortraitOverride = null;
+        }
+        if (leavingKeyboard && keyboardTrackpadView != null) {
+            keyboardTrackpadView.onDeactivated();
         }
         resetDisplayStallWatchdog();
         page = target;
         if (target == UiModels.Page.DISPLAY) {
             refreshBatteryLevel(true);
         }
+        if (enteringKeyboard && keyboardTrackpadView != null) {
+            keyboardTrackpadView.onActivated();
+        }
         syncTouchCapture();
         DeviceLayout.applyWindowPresentation(
-            this, isPhone, page == UiModels.Page.DISPLAY, effectiveOrientationMode());
+            this, isPhone, page == UiModels.Page.DISPLAY,
+            effectiveOrientationMode(), page == UiModels.Page.KEYBOARD);
+        final boolean shellPageSwap = (target == UiModels.Page.HOME
+            || target == UiModels.Page.SETTINGS
+            || target == UiModels.Page.DIAGNOSTICS
+            || target == UiModels.Page.ABOUT);
         lastStructureKey = "";
         renderAll();
         applyChromeInsets();
         applyDisplayViewport();
-        if (leavingDisplay) {
+        if (shellPageSwap) {
+            UiModels.animateCardSwap(
+                (target == UiModels.Page.SETTINGS && !compactLayout)
+                    ? settingsSplitContainer : scrollView);
+        }
+        if (leavingDisplay || leavingKeyboard) {
             handler.removeCallbacks(refreshTick);
             handler.post(refreshTick);
+        }
+    }
+
+    private void syncDisplayTrackpadTuning() {
+        if (nativeHandle != 0L) {
+            NativeBridge.setDisplayTrackpadTuning(nativeHandle, trackpadSpeed, trackpadScrollSpeed);
         }
     }
 
@@ -761,10 +1159,37 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             (page == UiModels.Page.DISPLAY && link.state == AccessoryLink.State.CONNECTED && frameReady);
         if (active != touchCaptureActive) {
             touchCaptureActive = active;
+            if (active) {
+                syncDisplayTrackpadTuning();
+            }
             if (nativeHandle != 0L) {
                 NativeBridge.setTouchEnabled(nativeHandle, active);
             }
         }
+    }
+
+    private void selectTrackpadSpeed(float speed) {
+        final float norm = UiModels.normalizeTrackpadSpeed(speed);
+        if (Math.abs(trackpadSpeed - norm) < 0.001f) {
+            return;
+        }
+        trackpadSpeed = norm;
+        prefs.edit().putFloat(KEY_TRACKPAD_SPEED, norm).apply();
+        syncDisplayTrackpadTuning();
+        updateKeyboardViewState();
+        updateShellLiveValues();
+    }
+
+    private void selectTrackpadScrollSpeed(float speed) {
+        final float norm = UiModels.normalizeTrackpadScrollSpeed(speed);
+        if (Math.abs(trackpadScrollSpeed - norm) < 0.001f) {
+            return;
+        }
+        trackpadScrollSpeed = norm;
+        prefs.edit().putFloat(KEY_TRACKPAD_SCROLL_SPEED, norm).apply();
+        syncDisplayTrackpadTuning();
+        updateKeyboardViewState();
+        updateShellLiveValues();
     }
 
     private void selectCodec(String codec) {
@@ -888,18 +1313,12 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
 
     private boolean isCurrentConfigurationPortrait() {
         final int orientation = getResources().getConfiguration().orientation;
-        if (orientation == Configuration.ORIENTATION_PORTRAIT) {
-            return true;
-        }
-        if (orientation == Configuration.ORIENTATION_LANDSCAPE) {
-            return false;
-        }
+        if (orientation == Configuration.ORIENTATION_PORTRAIT) return true;
+        if (orientation == Configuration.ORIENTATION_LANDSCAPE) return false;
         final int w = rootView != null && rootView.getWidth() > 0
-            ? rootView.getWidth()
-            : getResources().getDisplayMetrics().widthPixels;
+            ? rootView.getWidth() : getResources().getDisplayMetrics().widthPixels;
         final int h = rootView != null && rootView.getHeight() > 0
-            ? rootView.getHeight()
-            : getResources().getDisplayMetrics().heightPixels;
+            ? rootView.getHeight() : getResources().getDisplayMetrics().heightPixels;
         return h > w;
     }
 
@@ -913,23 +1332,15 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     }
 
     private boolean resolveEffectivePortrait() {
-        if (sessionPortraitOverride != null) {
-            return sessionPortraitOverride;
-        }
-        if (DeviceLayout.ORIENTATION_PORTRAIT.equals(displayOrientation)) {
-            return true;
-        }
-        if (DeviceLayout.ORIENTATION_AUTO.equals(displayOrientation)) {
-            return isCurrentConfigurationPortrait();
-        }
+        if (sessionPortraitOverride != null) return sessionPortraitOverride;
+        if (DeviceLayout.ORIENTATION_PORTRAIT.equals(displayOrientation)) return true;
+        if (DeviceLayout.ORIENTATION_AUTO.equals(displayOrientation)) return isCurrentConfigurationPortrait();
         return false;
     }
 
     private void selectDisplayOrientation(String mode) {
         final String normalized = DeviceLayout.normalizeOrientationMode(mode);
-        if (displayOrientation.equals(normalized) && sessionPortraitOverride == null) {
-            return;
-        }
+        if (displayOrientation.equals(normalized) && sessionPortraitOverride == null) return;
         displayOrientation = normalized;
         sessionPortraitOverride = null;
         handler.removeCallbacks(autoRotateReconnect);
@@ -937,7 +1348,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         reportDisplayMetrics();
         syncPreferredResolutionToNative();
         DeviceLayout.applyWindowPresentation(
-            this, isPhone, page == UiModels.Page.DISPLAY, effectiveOrientationMode());
+            this, isPhone, page == UiModels.Page.DISPLAY,
+            effectiveOrientationMode(), page == UiModels.Page.KEYBOARD);
         if (link.state == AccessoryLink.State.CONNECTED) {
             orientationChangedWhileConnected = true;
         }
@@ -947,7 +1359,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private void applyDisplayOrientationSwitch() {
         handler.removeCallbacks(autoRotateReconnect);
         DeviceLayout.applyWindowPresentation(
-            this, isPhone, page == UiModels.Page.DISPLAY, effectiveOrientationMode());
+            this, isPhone, page == UiModels.Page.DISPLAY,
+            effectiveOrientationMode(), page == UiModels.Page.KEYBOARD);
         reportDisplayMetrics();
         syncPreferredResolutionToNative();
         if (link.state == AccessoryLink.State.CONNECTED && started && nativeHandle != 0L) {
@@ -982,20 +1395,12 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 safeInsets.left, safeInsets.right, safeInsets.top, safeInsets.bottom);
         }
         return DeviceLayout.computeDisplayViewport(
-            winW,
-            winH,
-            cutoutInsets,
-            cornerRadiusPx,
-            DeviceLayout.safeDensity(this),
-            isPhone,
-            safeAreaMode,
-            activeResolution);
+            winW, winH, cutoutInsets, cornerRadiusPx,
+            DeviceLayout.safeDensity(this), isPhone, safeAreaMode, activeResolution);
     }
 
     private void applyDisplayViewport() {
-        if (surfaceView == null) {
-            return;
-        }
+        if (surfaceView == null) return;
         final int targetLeft;
         final int targetTop;
         final int targetWidth;
@@ -1024,19 +1429,17 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             lp.topMargin = targetTop;
             surfaceView.setLayoutParams(lp);
         }
-        if (displayHudContainer != null) {
-            displayHudContainer.setPadding(
+        if (displayHudController != null) {
+            displayHudController.setSafePadding(
                 Math.max(dp(14f), vp.safeLeftPx + dp(6f)),
                 Math.max(dp(10f), vp.safeTopPx + dp(8f)),
                 Math.max(dp(14f), vp.safeRightPx + dp(6f)),
-                0);
+                Math.max(dp(10f), vp.safeBottomPx + dp(8f)));
         }
     }
 
     private void reportDisplayMetrics() {
-        if (nativeHandle == 0L) {
-            return;
-        }
+        if (nativeHandle == 0L) return;
         final boolean targetPortrait = resolveEffectivePortrait();
         lastReportedPortrait = targetPortrait;
         final DeviceLayout.DisplayMetricsPx metrics =
@@ -1049,63 +1452,70 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
 
     private void applyChromeInsets() {
         if (headerContainer != null) {
-            if (compactLayout) {
-                headerContainer.setPadding(
-                    dp(16f) + safeInsets.left,
-                    Math.max(safeInsets.top + dp(6f), dp(14f)),
-                    dp(16f) + safeInsets.right,
-                    dp(10f));
-            } else {
-                headerContainer.setPadding(
-                    dp(28f) + safeInsets.left,
-                    Math.max(safeInsets.top + dp(8f), dp(18f)),
-                    dp(28f) + safeInsets.right,
-                    dp(10f));
-            }
+            headerContainer.setPadding(
+                dp(compactLayout ? 16f : 24f) + safeInsets.left,
+                Math.max(safeInsets.top + dp(6f), dp(compactLayout ? 12f : 16f)),
+                dp(compactLayout ? 16f : 24f) + safeInsets.right,
+                dp(10f));
         }
-        if (bottomContainer != null) {
-            if (compactLayout) {
-                bottomContainer.setPadding(
-                    dp(12f) + safeInsets.left, dp(6f),
-                    dp(12f) + safeInsets.right, Math.max(dp(8f), safeInsets.bottom));
-            } else {
-                bottomContainer.setMinimumHeight(dp(32f) + safeInsets.bottom);
-                bottomContainer.setPadding(
-                    dp(28f) + safeInsets.left, dp(6f),
-                    dp(28f) + safeInsets.right, Math.max(dp(6f), safeInsets.bottom));
-            }
+        if (contentContainer != null) {
+            contentContainer.setPadding(0, 0, 0, Math.max(dp(16f), safeInsets.bottom + dp(8f)));
         }
-        if (displayHudContainer != null) {
+        if (keyboardTrackpadView != null) {
+            keyboardTrackpadView.applyThemeAndSafeInsets(
+                palette,
+                Math.max(dp(10f), Math.max(safeInsets.left, cutoutInsets.left)),
+                Math.max(dp(6f), cutoutInsets.top > 0 ? cutoutInsets.top + dp(2f) : dp(6f)),
+                Math.max(dp(10f), Math.max(safeInsets.right, cutoutInsets.right)),
+                Math.max(dp(8f), safeInsets.bottom));
+        }
+        if (displayHudController != null) {
             final DeviceLayout.DisplayViewport vp = currentDisplayViewport();
-            displayHudContainer.setPadding(
+            displayHudController.setSafePadding(
                 Math.max(dp(14f), vp.safeLeftPx + dp(6f)),
                 Math.max(dp(10f), vp.safeTopPx + dp(8f)),
                 Math.max(dp(14f), vp.safeRightPx + dp(6f)),
-                0);
+                Math.max(dp(10f), vp.safeBottomPx + dp(8f)));
         }
+    }
+
+    private void updateKeyboardViewState() {
+        if (keyboardTrackpadView == null) return;
+        final UiModels.ResolvedUsbHostIdentity host = activeHostIdentity();
+        keyboardTrackpadView.updateState(
+            host.name, host.os, handshakeHostOs, trackpadBackend,
+            keyboardHaptics, trackpadSpeed, trackpadScrollSpeed,
+            keyboardReconnectState, keyboardReconnectAttempt,
+            KEYBOARD_RECONNECT_DELAYS_MS.length);
     }
 
     private void renderAll() {
         if (page == UiModels.Page.DISPLAY) {
             shellContainer.setVisibility(View.GONE);
+            keyboardContainer.setVisibility(View.GONE);
             displayHudContainer.setVisibility(View.VISIBLE);
             applyDisplayViewport();
             updateDisplayHudState();
             return;
         }
+        if (page == UiModels.Page.KEYBOARD) {
+            shellContainer.setVisibility(View.GONE);
+            displayHudContainer.setVisibility(View.GONE);
+            keyboardContainer.setVisibility(View.VISIBLE);
+            updateKeyboardViewState();
+            return;
+        }
 
         displayHudContainer.setVisibility(View.GONE);
+        keyboardContainer.setVisibility(View.GONE);
         shellContainer.setVisibility(View.VISIBLE);
 
+        final UiModels.ResolvedUsbHostIdentity host = activeHostIdentity();
         final String structureKey = palette.dark + "|" + compactLayout + "|" + page.name()
             + "|" + link.state.name() + "|" + frameReady + "|" + isDisconnected()
-            + "|" + isPeerDisconnected() + "|" + codecChangedWhileConnected
-            + "|" + refreshChangedWhileConnected + "|" + resolutionChangedWhileConnected
-            + "|" + preferredResolution.equals("custom")
-            + "|" + safeAreaChangedWhileConnected
-            + "|" + orientationChangedWhileConnected
-            + "|" + settingsCategory.name() + "|" + mobileExpandedCategory
-            + "|" + resolutionExpanded + "|" + refreshExpanded
+            + "|" + isPeerDisconnected() + "|" + isUserDisconnected()
+            + "|" + host.id + "|" + host.name + "|" + host.os
+            + "|" + recentHostsJson.hashCode()
             + "|" + isPhone;
         if (!structureKey.equals(lastStructureKey)) {
             lastStructureKey = structureKey;
@@ -1129,60 +1539,125 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         topStatusTextView = null;
         topStatusDotView = null;
         topStatusBadgeView = null;
-        whisperCodecView = null;
-        whisperDotView = null;
         homeSection.clear();
         settingsSection.clear();
         diagnosticsSection.clear();
 
-        buildHeader();
+        buildUnifiedHeader();
         buildScrollBody();
-        buildBottomBar();
     }
 
-    private void buildHeader() {
+    private String subpageTitle() {
+        if (page == UiModels.Page.SETTINGS) return "系统设置";
+        if (page == UiModels.Page.DIAGNOSTICS) return "连接诊断";
+        if (page == UiModels.Page.ABOUT) return "关于与隐私";
+        return AboutSection.APP_DISPLAY_NAME;
+    }
+
+    private View makeTopActionIconButton(int iconRes, boolean active, String desc, Runnable onTap) {
+        final ImageButton btn = new ImageButton(this);
+        btn.setImageResource(iconRes);
+        btn.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+        btn.setPadding(dp(8f), dp(8f), dp(8f), dp(8f));
+        btn.setContentDescription(desc);
+        UiIcons.tint(btn, active ? palette.accent : palette.inkSecondary);
+        btn.setBackground(StudioDrawables.card(
+            this,
+            active ? palette.accentSoft : palette.surface,
+            active ? palette.accentBorder : palette.hairline,
+            10f, 0.8f));
+        UiModels.attachPressScale(btn);
+        btn.setOnClickListener(v -> onTap.run());
+        btn.setLayoutParams(new LinearLayout.LayoutParams(dp(34f), dp(34f)));
+        return btn;
+    }
+
+    private void buildUnifiedHeader() {
         headerContainer.removeAllViews();
         headerContainer.setBackgroundColor(palette.canvas);
 
-        if (compactLayout) {
-            if (page != UiModels.Page.HOME) {
-                headerContainer.addView(makeBackHeaderButton(dp(32f), dp(12f)));
-            } else {
-                headerContainer.addView(makeBrandTitle());
+        if (page == UiModels.Page.HOME) {
+            final FrameLayout brandBadge = new FrameLayout(this);
+            brandBadge.setBackground(StudioDrawables.card(
+                this, palette.accent, Color.TRANSPARENT, 8f, 0f));
+            final ImageView icon = UiIcons.decorativeImage(
+                this, R.drawable.ic_quiet_display, palette.accentFg, 16f);
+            brandBadge.addView(icon, new FrameLayout.LayoutParams(dp(16f), dp(16f), Gravity.CENTER));
+            final LinearLayout.LayoutParams bLp = new LinearLayout.LayoutParams(dp(28f), dp(28f));
+            bLp.rightMargin = dp(9f);
+            headerContainer.addView(brandBadge, bLp);
+
+            final TextView brand = new TextView(this);
+            brand.setText(AboutSection.APP_DISPLAY_NAME);
+            brand.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f);
+            brand.setTypeface(Typeface.DEFAULT_BOLD);
+            brand.setLetterSpacing(-0.02f);
+            brand.setTextColor(palette.ink);
+            headerContainer.addView(brand, UiModels.rightMarginLp(this, 9f));
+
+            if (!compactLayout) {
+                final TextView devTag = new TextView(this);
+                devTag.setText(localDeviceLabel());
+                devTag.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+                devTag.setTypeface(Typeface.DEFAULT_BOLD);
+                devTag.setTextColor(palette.inkMuted);
+                devTag.setMaxLines(1);
+                devTag.setEllipsize(TextUtils.TruncateAt.END);
+                devTag.setMaxWidth(dp(180f));
+                devTag.setPadding(dp(8f), dp(3f), dp(8f), dp(3f));
+                devTag.setBackground(StudioDrawables.pill(
+                    this, palette.subtle, Color.TRANSPARENT, 0f));
+                headerContainer.addView(devTag);
             }
-            final View spacer = new View(this);
-            headerContainer.addView(spacer, new LinearLayout.LayoutParams(0, 1, 1f));
-            headerContainer.addView(makeStatusBadge());
-            return;
-        }
-
-        if (page != UiModels.Page.HOME) {
-            headerContainer.addView(makeBackHeaderButton(dp(34f), dp(13f)));
         } else {
-            headerContainer.addView(makeBrandTitle(), UiModels.rightMarginLp(this, 10f));
-            headerContainer.addView(makeStatusBadge());
+            final View backBtn = makeTopActionIconButton(
+                R.drawable.ic_quiet_back, false, "返回", this::onBackPressed);
+            final LinearLayout.LayoutParams bLp = (LinearLayout.LayoutParams) backBtn.getLayoutParams();
+            bLp.rightMargin = dp(10f);
+            headerContainer.addView(backBtn, bLp);
+
+            final TextView title = new TextView(this);
+            title.setText(subpageTitle());
+            title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f);
+            title.setTypeface(Typeface.DEFAULT_BOLD);
+            title.setLetterSpacing(-0.02f);
+            title.setTextColor(palette.ink);
+            headerContainer.addView(title, UiModels.rightMarginLp(this, 10f));
+
+            if (!compactLayout) {
+                headerContainer.addView(makeStatusBadge());
+            }
         }
 
-        final View spacer = new View(this);
-        headerContainer.addView(spacer, new LinearLayout.LayoutParams(0, 1, 1f));
+        headerContainer.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1f));
 
-        final LinearLayout pillGroup = new LinearLayout(this);
-        pillGroup.setOrientation(LinearLayout.HORIZONTAL);
-        pillGroup.setGravity(Gravity.CENTER_VERTICAL);
-        pillGroup.setPadding(dp(3f), dp(3f), dp(3f), dp(3f));
-        pillGroup.setBackground(StudioDrawables.pill(
-            this, palette.subtle, Color.TRANSPARENT, 0f));
-        pillGroup.addView(makeHeaderTab(UiModels.Page.HOME, "连接"));
-        pillGroup.addView(makeHeaderTab(UiModels.Page.SETTINGS, "设置"));
-        pillGroup.addView(makeHeaderTab(UiModels.Page.DIAGNOSTICS, "诊断"));
-        headerContainer.addView(pillGroup);
+        final View diagBtn = makeTopActionIconButton(
+            R.drawable.ic_quiet_diagnostics, page == UiModels.Page.DIAGNOSTICS, "连接诊断", () -> {
+                if (page != UiModels.Page.DIAGNOSTICS) {
+                    diagnosticsReturnPage = page == UiModels.Page.SETTINGS
+                        ? UiModels.Page.SETTINGS : UiModels.Page.HOME;
+                    navigate(UiModels.Page.DIAGNOSTICS);
+                }
+            });
+        final LinearLayout.LayoutParams dLp = (LinearLayout.LayoutParams) diagBtn.getLayoutParams();
+        dLp.rightMargin = dp(8f);
+        headerContainer.addView(diagBtn, dLp);
+
+        headerContainer.addView(makeTopActionIconButton(
+            R.drawable.ic_quiet_settings,
+            page == UiModels.Page.SETTINGS || page == UiModels.Page.ABOUT,
+            "系统设置", () -> {
+                if (page != UiModels.Page.SETTINGS) {
+                    navigate(UiModels.Page.SETTINGS);
+                }
+            }));
     }
 
     private View makeStatusBadge() {
         topStatusBadgeView = new LinearLayout(this);
         topStatusBadgeView.setOrientation(LinearLayout.HORIZONTAL);
         topStatusBadgeView.setGravity(Gravity.CENTER_VERTICAL);
-        topStatusBadgeView.setPadding(dp(10f), dp(4f), dp(10f), dp(4f));
+        topStatusBadgeView.setPadding(dp(9f), dp(3.5f), dp(9f), dp(3.5f));
 
         topStatusDotView = new View(this);
         final LinearLayout.LayoutParams dotLp = new LinearLayout.LayoutParams(dp(6f), dp(6f));
@@ -1196,86 +1671,47 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         return topStatusBadgeView;
     }
 
-    private View makeBrandTitle() {
-        final TextView brand = new TextView(this);
-        brand.setText("桌伴副屏");
-        brand.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f);
-        brand.setTypeface(Typeface.DEFAULT_BOLD);
-        brand.setTextColor(palette.ink);
-        return brand;
-    }
-
-    private View makeBackHeaderButton(int heightPx, int padHPx) {
-        final LinearLayout btn = new LinearLayout(this);
-        btn.setOrientation(LinearLayout.HORIZONTAL);
-        btn.setGravity(Gravity.CENTER_VERTICAL);
-        btn.setPadding(padHPx, 0, padHPx, 0);
-        btn.setBackground(StudioDrawables.pill(
-            this, palette.subtle, Color.TRANSPARENT, 0f));
-        btn.setLayoutParams(new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, heightPx));
-
-        final TextView label = new TextView(this);
-        label.setText("返回");
-        label.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
-        label.setTextColor(palette.ink);
-        label.setGravity(Gravity.CENTER_VERTICAL);
-        UiIcons.setLeadingCompoundIcon(label, R.drawable.ic_quiet_back, palette.inkSecondary, 18f, 5f);
-        btn.addView(label);
-
-        UiModels.attachPressScale(btn);
-        btn.setOnClickListener(v -> onBackPressed());
-        return btn;
-    }
-
-    private View makeHeaderTab(UiModels.Page target, String labelText) {
-        final boolean active = (page == target);
-        final TextView tv = new TextView(this);
-        tv.setText(labelText);
-        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
-        tv.setTypeface(active ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
-        tv.setTextColor(active ? palette.ink : palette.inkSecondary);
-        tv.setGravity(Gravity.CENTER);
-        tv.setPadding(dp(14f), dp(6f), dp(14f), dp(6f));
-        if (active) {
-            tv.setBackground(StudioDrawables.pill(this, palette.segThumb, Color.TRANSPARENT, 0f));
-        }
-        UiModels.attachPressScale(tv);
-        tv.setOnClickListener(v -> navigate(target));
-        return tv;
-    }
-
     private SettingsSection.Callbacks settingsCallbacks() {
         return new SettingsSection.Callbacks() {
             @Override
             public void onSelectCategory(UiModels.SettingsCategory category) {
                 if (settingsCategory != category) {
                     settingsCategory = category;
-                    renderAll();
+                    if (settingsSection.selectSplitCategoryInPlace(
+                            MainActivity.this, palette, settingsCategory, isPhone, showFps,
+                            keyboardHaptics, trackpadSpeed, trackpadScrollSpeed,
+                            preferredResolution, customWidth, customHeight,
+                            resolutionExpanded, refreshExpanded,
+                            appVersionName, appVersionCode, appPackageName,
+                            settingsCallbacks())) {
+                        updateShellLiveValues();
+                    } else {
+                        lastStructureKey = "";
+                        renderAll();
+                    }
                 }
             }
 
             @Override
             public void onToggleMobileCategory(String categoryName) {
-                UiModels.beginGentleTransition(contentContainer);
                 mobileExpandedCategory = categoryName.equals(mobileExpandedCategory) ? "" : categoryName;
-                renderAll();
+                if (!settingsSection.selectCompactCategoryInPlace(
+                        MainActivity.this, palette, mobileExpandedCategory)) {
+                    lastStructureKey = "";
+                    renderAll();
+                }
             }
 
             @Override
             public void onToggleResolutionExpanded() {
-                UiModels.beginGentleTransition(
-                    compactLayout ? contentContainer : settingsSplitContainer);
                 resolutionExpanded = !resolutionExpanded;
-                renderAll();
+                settingsSection.setResolutionExpanded(resolutionExpanded);
             }
 
             @Override
             public void onToggleRefreshExpanded() {
-                UiModels.beginGentleTransition(
-                    compactLayout ? contentContainer : settingsSplitContainer);
                 refreshExpanded = !refreshExpanded;
-                renderAll();
+                settingsSection.setRefreshExpanded(refreshExpanded);
             }
 
             @Override
@@ -1285,42 +1721,38 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             }
 
             @Override
-            public void onSelectSafeArea(String mode) {
-                selectSafeAreaMode(mode);
+            public void onToggleKeyboardHaptics(boolean enabled) {
+                keyboardHaptics = enabled;
+                prefs.edit().putBoolean(KEY_KEYBOARD_HAPTICS, enabled).apply();
+                updateKeyboardViewState();
             }
 
             @Override
-            public void onSelectDisplayOrientation(String mode) {
-                selectDisplayOrientation(mode);
+            public void onSelectTrackpadSpeed(float speed) {
+                selectTrackpadSpeed(speed);
             }
 
             @Override
-            public void onSelectCodec(String codec) {
-                selectCodec(codec);
+            public void onSelectTrackpadScrollSpeed(float speed) {
+                selectTrackpadScrollSpeed(speed);
             }
 
-            @Override
-            public void onSelectResolution(String key) {
-                selectResolution(key);
-            }
+            @Override public void onSelectSafeArea(String mode) { selectSafeAreaMode(mode); }
+            @Override public void onSelectDisplayOrientation(String mode) { selectDisplayOrientation(mode); }
+            @Override public void onSelectCodec(String codec) { selectCodec(codec); }
+            @Override public void onSelectResolution(String key) { selectResolution(key); }
 
             @Override
             public void onApplyCustomResolution(String rawWidth, String rawHeight) {
                 applyCustomResolution(rawWidth, rawHeight);
             }
 
-            @Override
-            public void onSelectRefreshHz(int encodedHz) {
-                selectRefreshHz(encodedHz);
-            }
-
-            @Override
-            public void onReconnect() {
-                triggerReconnect();
-            }
+            @Override public void onSelectRefreshHz(int encodedHz) { selectRefreshHz(encodedHz); }
+            @Override public void onReconnect() { triggerReconnect(); }
 
             @Override
             public void onOpenDiagnostics() {
+                diagnosticsReturnPage = UiModels.Page.SETTINGS;
                 navigate(UiModels.Page.DIAGNOSTICS);
             }
         };
@@ -1332,8 +1764,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 || refreshChangedWhileConnected
                 || resolutionChangedWhileConnected
                 || safeAreaChangedWhileConnected
-                || orientationChangedWhileConnected
-        );
+                || orientationChangedWhileConnected);
     }
 
     private void buildScrollBody() {
@@ -1344,136 +1775,65 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             settingsSplitContainer.setVisibility(View.VISIBLE);
             settingsSection.buildSplit(
                 this, palette, settingsSplitContainer, settingsCategory, isPhone, showFps,
+                keyboardHaptics, trackpadSpeed, trackpadScrollSpeed,
                 preferredResolution, customWidth, customHeight,
                 resolutionExpanded, refreshExpanded, hasPendingReconnectChange(),
-                settingsCallbacks());
+                appVersionName, appVersionCode, appPackageName, settingsCallbacks());
             return;
         }
         settingsSplitContainer.setVisibility(View.GONE);
         scrollView.setVisibility(View.VISIBLE);
-        contentContainer.setGravity((!compactLayout && page == UiModels.Page.HOME)
-            ? Gravity.CENTER
-            : (Gravity.TOP | Gravity.CENTER_HORIZONTAL));
+        contentContainer.setGravity(Gravity.TOP | Gravity.CENTER_HORIZONTAL);
 
         if (page == UiModels.Page.HOME) {
+            final UiModels.ResolvedUsbHostIdentity host = activeHostIdentity();
             homeSection.build(
                 this, palette, contentContainer, compactLayout, isPhone,
-                link.state, frameReady, isDisconnected(),
+                link.state, frameReady, isDisconnected(), isPeerDisconnected(), isUserDisconnected(),
+                host.name, host.os,
+                UiModels.buildWorkModesForState(link.state, frameReady, isDisconnected(), isPhone),
+                visibleRecentHosts(),
                 new HomeSection.Callbacks() {
+                    @Override public void onDisconnect() { handleDisconnectUsb(); }
+                    @Override public void onRetryUsb() { accessoryLink.retry(); }
+                    @Override public void onReconnect() { triggerReconnect(); }
+                    @Override public void onSelectWorkMode(UiModels.WorkModeItem mode) { handleSelectWorkMode(mode); }
+
                     @Override
-                    public void onRetryUsb() {
-                        accessoryLink.retry();
+                    public void onSelectRecentHost(UiModels.HostDeviceItem item) {
+                        showToast(item.name + " 当前离线，请使用 USB-C 数据线连接电脑");
                     }
 
                     @Override
-                    public void onReconnect() {
-                        triggerReconnect();
+                    public void onRemoveRecentHost(UiModels.HostDeviceItem item) {
+                        handleRemoveRecentHost(item);
                     }
 
                     @Override
-                    public void onEnterDisplay() {
-                        navigate(UiModels.Page.DISPLAY);
-                    }
-
-                    @Override
-                    public void onOpenSettings() {
-                        navigate(UiModels.Page.SETTINGS);
-                    }
-
-                    @Override
-                    public void onOpenDiagnostics() {
-                        navigate(UiModels.Page.DIAGNOSTICS);
+                    public void onToggleGuide() {
+                        homeSection.toggleGuide();
                     }
                 });
         } else if (page == UiModels.Page.SETTINGS) {
             settingsSection.buildCompact(
                 this, palette, contentContainer, mobileExpandedCategory, isPhone, showFps,
+                keyboardHaptics, trackpadSpeed, trackpadScrollSpeed,
                 preferredResolution, customWidth, customHeight,
                 resolutionExpanded, refreshExpanded, hasPendingReconnectChange(),
-                settingsCallbacks());
+                appVersionName, appVersionCode, appPackageName, settingsCallbacks());
+        } else if (page == UiModels.Page.ABOUT) {
+            AboutSection.buildStandalone(
+                this, palette, contentContainer, compactLayout,
+                appVersionName, appVersionCode, appPackageName);
         } else {
             diagnosticsSection.build(
                 this, palette, contentContainer, compactLayout,
                 new DiagnosticsSection.Callbacks() {
-                    @Override
-                    public void onReconnectUsb() {
-                        triggerReconnect();
-                    }
-
-                    @Override
-                    public void onBackSettings() {
-                        navigate(UiModels.Page.SETTINGS);
-                    }
-
-                    @Override
-                    public void onBackHome() {
-                        navigate(UiModels.Page.HOME);
-                    }
+                    @Override public void onReconnectUsb() { triggerReconnect(); }
+                    @Override public void onBackSettings() { navigate(UiModels.Page.SETTINGS); }
+                    @Override public void onBackHome() { navigate(UiModels.Page.HOME); }
                 });
         }
-    }
-
-    private void buildBottomBar() {
-        bottomContainer.removeAllViews();
-        bottomContainer.setBackgroundColor(palette.surface);
-
-        if (compactLayout) {
-            final LinearLayout track = new LinearLayout(this);
-            track.setOrientation(LinearLayout.HORIZONTAL);
-            track.setGravity(Gravity.CENTER_VERTICAL);
-            track.setPadding(dp(3f), dp(3f), dp(3f), dp(3f));
-            track.setBackground(StudioDrawables.pill(
-                this, palette.subtle, Color.TRANSPARENT, 0f));
-            track.addView(makeBottomTab(UiModels.Page.HOME, "连接"));
-            track.addView(makeBottomTab(UiModels.Page.SETTINGS, "设置"));
-            track.addView(makeBottomTab(UiModels.Page.DIAGNOSTICS, "诊断"));
-            bottomContainer.addView(track, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-            return;
-        }
-
-        final TextView leftNote = new TextView(this);
-        leftNote.setText("USB-C AOA 硬件直连 · 自动 HiDPI 虚拟屏 · 多点与双指触控");
-        leftNote.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
-        leftNote.setTextColor(palette.inkMuted);
-        bottomContainer.addView(leftNote, new LinearLayout.LayoutParams(
-            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-
-        final LinearLayout rightGroup = new LinearLayout(this);
-        rightGroup.setOrientation(LinearLayout.HORIZONTAL);
-        rightGroup.setGravity(Gravity.CENTER_VERTICAL);
-
-        whisperDotView = new View(this);
-        final LinearLayout.LayoutParams dotLp = new LinearLayout.LayoutParams(dp(6f), dp(6f));
-        dotLp.rightMargin = dp(6f);
-        rightGroup.addView(whisperDotView, dotLp);
-
-        whisperCodecView = new TextView(this);
-        whisperCodecView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
-        whisperCodecView.setTextColor(palette.inkSecondary);
-        rightGroup.addView(whisperCodecView);
-
-        bottomContainer.addView(rightGroup);
-    }
-
-    private View makeBottomTab(UiModels.Page target, String labelText) {
-        final boolean active = (page == target);
-        final TextView tv = new TextView(this);
-        tv.setText(labelText);
-        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
-        tv.setGravity(Gravity.CENTER);
-        tv.setTypeface(active ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
-        tv.setTextColor(active ? palette.ink : palette.inkSecondary);
-        tv.setPadding(dp(8f), dp(7f), dp(8f), dp(7f));
-        if (active) {
-            tv.setBackground(StudioDrawables.pill(
-                this, palette.segThumb, Color.TRANSPARENT, 0f));
-        }
-        UiModels.attachPressScale(tv);
-        tv.setOnClickListener(v -> navigate(target));
-        tv.setLayoutParams(new LinearLayout.LayoutParams(
-            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        return tv;
     }
 
     private void updateShellLiveValues() {
@@ -1483,103 +1843,78 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         }
         if (topStatusBadgeView != null && topStatusTextView != null) {
             final String badgeKey = palette.dark + "|" + shortStatusLabel() + "|" + link.state.name()
-                + "|" + frameReady + "|" + isDisconnected() + "|" + isPeerDisconnected();
+                + "|" + frameReady + "|" + isDisconnected() + "|" + isCalmDisconnect();
             UiModels.setTextIfChanged(topStatusTextView, shortStatusLabel());
             if (!badgeKey.equals(lastBadgeStateKey)) {
                 lastBadgeStateKey = badgeKey;
                 final int fg;
                 final int bg;
                 if (frameReady) {
-                    fg = palette.accent;
-                    bg = palette.accentSoft;
+                    fg = palette.accent; bg = palette.accentSoft;
                 } else if (isDisconnected()) {
-                    if (isPeerDisconnected()) {
-                        fg = palette.inkSecondary;
-                        bg = palette.subtle;
-                    } else {
-                        fg = palette.warning;
-                        bg = palette.warningSoft;
-                    }
+                    fg = isCalmDisconnect() ? palette.inkSecondary : palette.warning;
+                    bg = isCalmDisconnect() ? palette.subtle : palette.warningSoft;
                 } else if (link.state == AccessoryLink.State.CONNECTED) {
-                    fg = palette.positive;
-                    bg = palette.positiveSoft;
+                    fg = palette.positive; bg = palette.positiveSoft;
                 } else if (link.state == AccessoryLink.State.AUTHORIZING) {
-                    fg = palette.warning;
-                    bg = palette.warningSoft;
+                    fg = palette.warning; bg = palette.warningSoft;
                 } else if (link.state == AccessoryLink.State.ERROR) {
-                    fg = palette.danger;
-                    bg = palette.dangerSoft;
+                    fg = palette.danger; bg = palette.dangerSoft;
                 } else {
-                    fg = palette.inkSecondary;
-                    bg = palette.subtle;
+                    fg = palette.inkSecondary; bg = palette.subtle;
                 }
                 topStatusTextView.setTextColor(fg);
                 topStatusBadgeView.setBackground(StudioDrawables.pill(this, bg, Color.TRANSPARENT, 0f));
             }
         }
 
-        final WiredLinkSchematicView schematic = page == UiModels.Page.HOME
-            ? homeSection.getSchematicView()
-            : diagnosticsSection.getSchematicView();
+        final WiredLinkSchematicView schematic = diagnosticsSection.getSchematicView();
         if (schematic != null) {
             schematic.updateState(
-                link.state == AccessoryLink.State.CONNECTED,
-                frameReady,
-                isDisconnected(),
-                isPeerDisconnected(),
-                fps,
-                activeCodec,
-                activeResolution,
-                page != UiModels.Page.HOME || compactLayout,
-                isPhone);
+                link.state == AccessoryLink.State.CONNECTED, frameReady,
+                isDisconnected(), isCalmDisconnect(), fps, activeCodec, activeResolution,
+                true, isPhone);
         }
 
         homeSection.updateLiveValues(
-            statusTitle(), statusDetail(), activeCodec, activeResolution,
+            compactLayout, link.state, frameReady, isDisconnected(), statusDetail(),
+            activeHostIdentity().os, activeCodec, activeResolution,
             preferredCodec, fps, bitrateMbps);
 
+        settingsSection.setPendingReconnect(hasPendingReconnectChange());
         settingsSection.updateLiveValues(
             this, palette, activeCodec, activeResolution,
             safeAreaMode, displayOrientation, preferredCodec, preferredResolution,
-            customWidth, customHeight, customResolutionError, preferredRefreshHz);
+            customWidth, customHeight, customResolutionError, preferredRefreshHz,
+            trackpadSpeed, trackpadScrollSpeed);
 
         diagnosticsSection.updateValues(diagnosticValues());
-
-        if (whisperDotView != null) {
-            whisperDotView.setBackground(StudioDrawables.circleDot(dotColor));
-        }
-        if (whisperCodecView != null) {
-            final String codecPart = !activeCodec.isEmpty()
-                ? activeCodec
-                : preferredCodec.toUpperCase(Locale.US);
-            final String resPart = !activeResolution.isEmpty() ? activeResolution : "待机";
-            UiModels.setTextIfChanged(whisperCodecView, codecPart + " · " + resPart);
-        }
     }
 
     private String[] diagnosticValues() {
         final String rttLabel = linkRttMs >= 0.0
-            ? String.format(Locale.US, "%.1f ms", linkRttMs)
-            : "--";
+            ? String.format(Locale.US, "%.1f ms", linkRttMs) : "--";
         final String decodeLabel = decodeAvgMs >= 0.0
-            ? String.format(Locale.US, "%.2f ms", decodeAvgMs)
-            : "--";
+            ? String.format(Locale.US, "%.2f ms", decodeAvgMs) : "--";
         final String resTarget = UiModels.resolutionDisplayName(
             preferredResolution, customWidth, customHeight);
+        final UiModels.ResolvedUsbHostIdentity host = activeHostIdentity();
+        final boolean hasHost = link.state == AccessoryLink.State.CONNECTED
+            || isDisconnected() || link.state == AccessoryLink.State.ERROR;
+        final String hostRow = hasHost
+            ? (host.name + " · " + UiModels.hostOsDisplayName(host.os) + " (" + host.id + ")")
+            : "尚未连接";
         if (engine == null) {
             return new String[] {
-                statusTitle(),
-                link.message,
-                "尚未建立",
+                statusTitle(), link.message, hostRow, "尚未建立",
+                "扩展副屏", KeyboardLayout.trackpadBackendLabel(trackpadBackend),
                 "未协商（偏好：" + UiModels.codecDisplayName(preferredCodec) + "）",
                 "未协商（目标：" + resTarget + " · " + UiModels.refreshDisplayName(preferredRefreshHz) + "）",
                 "Rx 0 / Rd 0 FPS · 0.0 Mbps · 丢帧 0.00%",
                 "USB RTT -- · 解码 --",
                 "pushMax 0.00ms · out 0.00/0.00/0.00ms",
                 "收 0 · 交 0 · 渲 0 · 丢 0 · 错 0",
-                "已发送 0 · 丢弃 0",
-                "无",
-                "暂无会话数据"
+                "已发送 0 · 丢弃 0", "无", "暂无会话数据"
             };
         }
         final long totalDrop = engine.framesDropped + engine.decoderDropped;
@@ -1590,12 +1925,14 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             ? engine.preferredRefreshLabel
             : UiModels.refreshDisplayName(preferredRefreshHz);
         final String dispResPart = (engine.displayResolution != null && !engine.displayResolution.isEmpty())
-            ? (engine.displayResolution + "@")
-            : "";
+            ? (engine.displayResolution + "@") : "";
         return new String[] {
             statusTitle(),
             link.message,
+            hostRow,
             engine.session,
+            engine.workMode == 2 ? "键盘与触控板" : "扩展副屏",
+            KeyboardLayout.trackpadBackendLabel(engine.trackpadBackend),
             (!engine.codec.isEmpty() ? engine.codec : "未协商")
                 + "（偏好：" + UiModels.codecDisplayName(engine.preferredCodec) + "）",
             spec + "（目标：" + resTarget + " · " + targetLabel
@@ -1618,34 +1955,37 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     }
 
     private boolean isDisconnected() {
-        if (link.state != AccessoryLink.State.CONNECTED || frameReady || engine == null) {
-            return false;
-        }
+        if (frameReady) return false;
+        if (link.state == AccessoryLink.State.DISCONNECTED) return true;
+        if (link.state != AccessoryLink.State.CONNECTED || engine == null) return false;
         return "disconnected".equals(engine.session)
             || "stopped".equals(engine.session)
             || "failed".equals(engine.session);
     }
 
+    private boolean isUserDisconnected() {
+        return isDisconnected() && link.state == AccessoryLink.State.DISCONNECTED
+            && "user_disconnected".equals(link.message);
+    }
+
     private boolean isPeerDisconnected() {
-        return isDisconnected() && engine != null && "peer_disconnected".equals(engine.failure);
+        if (!isDisconnected()) return false;
+        if (link.state == AccessoryLink.State.DISCONNECTED && "peer_disconnected".equals(link.message)) {
+            return true;
+        }
+        return engine != null && "peer_disconnected".equals(engine.failure);
+    }
+
+    private boolean isCalmDisconnect() {
+        return isPeerDisconnected() || isUserDisconnected();
     }
 
     private String shortStatusLabel() {
-        if (frameReady) {
-            return "推流中";
-        }
-        if (isDisconnected()) {
-            return isPeerDisconnected() ? "已断开" : "连接中断";
-        }
-        if (link.state == AccessoryLink.State.CONNECTED) {
-            return "协商中";
-        }
-        if (link.state == AccessoryLink.State.AUTHORIZING) {
-            return "待授权";
-        }
-        if (link.state == AccessoryLink.State.ERROR) {
-            return "异常";
-        }
+        if (frameReady) return "推流中";
+        if (isDisconnected()) return isCalmDisconnect() ? "已断开" : "连接中断";
+        if (link.state == AccessoryLink.State.CONNECTED) return "协商中";
+        if (link.state == AccessoryLink.State.AUTHORIZING) return "待授权";
+        if (link.state == AccessoryLink.State.ERROR) return "异常";
         return "待机";
     }
 
@@ -1653,17 +1993,10 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         if (link.state == AccessoryLink.State.ERROR) {
             return link.message.contains("permission") ? "需要 USB 配件授权" : "暂时无法连接";
         }
-        if (link.state == AccessoryLink.State.AUTHORIZING) {
-            return "等待 USB 配件授权";
-        }
+        if (link.state == AccessoryLink.State.AUTHORIZING) return "等待 USB 配件授权";
+        if (isDisconnected()) return isCalmDisconnect() ? "连接已断开" : "连接已意外断开";
         if (link.state == AccessoryLink.State.CONNECTED) {
-            if (frameReady) {
-                return "扩展桌面已就绪";
-            }
-            if (isDisconnected()) {
-                return isPeerDisconnected() ? "连接已断开" : "连接已意外断开";
-            }
-            return "正在准备画面";
+            return frameReady ? "扩展桌面已就绪" : "正在准备画面";
         }
         return "连接数据线即可扩展";
     }
@@ -1671,45 +2004,37 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private String statusDetail() {
         if (link.state == AccessoryLink.State.ERROR) {
             return link.message.contains("permission")
-                ? "点按下方重试，并在系统提示弹窗中允许 USB 配件连接。"
+                ? "点按重试连接，并在系统提示弹窗中允许 USB 配件连接。"
                 : "请检查电脑端桌伴副屏状态与 USB 数据线连接后重试。";
         }
         if (link.state == AccessoryLink.State.AUTHORIZING) {
             return "请在系统提示弹窗中点击允许，建立高速 USB 配件通信通道。";
         }
+        if (isDisconnected()) {
+            if (isUserDisconnected()) {
+                return "已手动断开 USB 会话。无需拔插数据线，点击「重新连接」即可恢复。";
+            }
+            return isPeerDisconnected()
+                ? "电脑端已主动断开连接。无需拔插数据线，点击「重新连接」即可直接恢复。"
+                : "与电脑端的有线会话已中断。无需拔插数据线，点击「重新连接」即可重新握手。";
+        }
         if (link.state == AccessoryLink.State.CONNECTED) {
             if (frameReady) {
                 return "已建立低延迟有线扩展桌面，可随时进入全屏画面与反向触控。";
             }
-            if (isDisconnected()) {
-                return isPeerDisconnected()
-                    ? "电脑端已主动断开连接。无需拔插数据线，点击下方「重新连接」即可直接恢复。"
-                    : "与电脑端的有线会话已中断。无需拔插数据线，点击下方「重新连接」即可重新握手。";
-            }
             return "USB 已连接，正在协商编码格式与虚拟显示器首帧画面。";
         }
-        if (isPhone) {
-            return "连接电脑后将自动匹配手机比例创建虚拟扩展屏，支持横屏与竖屏副屏、低延迟画面与反向触控。";
-        }
-        return "连接电脑后将自动匹配平板比例创建虚拟扩展屏，支持横屏与竖屏副屏、低延迟画面与反向触控。";
+        return isPhone
+            ? "连接电脑后将自动匹配手机比例创建虚拟扩展屏，支持横屏与竖屏副屏、低延迟画面与反向触控。"
+            : "连接电脑后将自动匹配平板比例创建虚拟扩展屏，支持横屏与竖屏副屏、低延迟画面与反向触控。";
     }
 
     private int statusAccentColor() {
-        if (frameReady) {
-            return palette.accent;
-        }
-        if (isDisconnected()) {
-            return isPeerDisconnected() ? palette.inkMuted : palette.warning;
-        }
-        if (link.state == AccessoryLink.State.CONNECTED) {
-            return palette.positive;
-        }
-        if (link.state == AccessoryLink.State.AUTHORIZING) {
-            return palette.warning;
-        }
-        if (link.state == AccessoryLink.State.ERROR) {
-            return palette.danger;
-        }
+        if (frameReady) return palette.accent;
+        if (isDisconnected()) return isCalmDisconnect() ? palette.inkMuted : palette.warning;
+        if (link.state == AccessoryLink.State.CONNECTED) return palette.positive;
+        if (link.state == AccessoryLink.State.AUTHORIZING) return palette.warning;
+        if (link.state == AccessoryLink.State.ERROR) return palette.danger;
         return palette.inkMuted;
     }
 
@@ -1735,10 +2060,11 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         NativeBridge.setPreferredCodec(nativeHandle, preferredCodec);
         NativeBridge.setPreferredRefreshHz(nativeHandle, preferredRefreshHz);
         syncPreferredResolutionToNative();
+        syncDisplayTrackpadTuning();
         NativeBridge.setDisplayMetrics(
             nativeHandle, metrics.widthPx, metrics.heightPx, metrics.refreshHz);
         started = NativeBridge.start(nativeHandle, pendingDescriptor.getFd(),
-                                     surface, metrics.widthPx, metrics.heightPx, metrics.refreshHz);
+            surface, metrics.widthPx, metrics.heightPx, metrics.refreshHz);
         NativeBridge.setViewport(nativeHandle, surfaceWidth, surfaceHeight);
         if (!started) {
             link = new AccessoryLink.Snapshot(
@@ -1746,14 +2072,16 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             renderAll();
         } else {
             pendingDescriptor = null;
+            if (page == UiModels.Page.KEYBOARD) {
+                NativeBridge.setWorkMode(nativeHandle, 2);
+                keyboardWorkModeLastSentAt = System.currentTimeMillis();
+            }
         }
     }
 
     @SuppressWarnings("deprecation")
     private Display currentDisplay() {
-        if (Build.VERSION.SDK_INT >= 30) {
-            return getDisplay();
-        }
+        if (Build.VERSION.SDK_INT >= 30) return getDisplay();
         final WindowManager wm = (WindowManager) getSystemService(Context.WINDOW_SERVICE);
         return wm != null ? wm.getDefaultDisplay() : null;
     }
@@ -1761,9 +2089,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     @SuppressWarnings("deprecation")
     private float currentRefreshHz() {
         final Display display = currentDisplay();
-        if (display == null) {
-            return 60.0f;
-        }
+        if (display == null) return 60.0f;
         float bestHz = display.getRefreshRate();
         final Display.Mode current = display.getMode();
         final Display.Mode[] modes = display.getSupportedModes();
@@ -1783,9 +2109,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
 
     private void applyWindowPreferredRefreshRate(float hz) {
         final float target = hz > 0.0f ? hz : 0.0f;
-        if (Math.abs(target - lastPreferredRefreshHz) < 0.1f) {
-            return;
-        }
+        if (Math.abs(target - lastPreferredRefreshHz) < 0.1f) return;
         lastPreferredRefreshHz = target;
         final WindowManager.LayoutParams params = getWindow().getAttributes();
         params.preferredRefreshRate = target;
@@ -1793,9 +2117,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     }
 
     private void stopSession() {
-        if (nativeHandle == 0L) {
-            return;
-        }
+        if (nativeHandle == 0L) return;
         pendingDescriptor = null;
         NativeBridge.requestStop(nativeHandle);
         if (accessoryLink != null) {
@@ -1806,9 +2128,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     }
 
     private boolean handleTouch(MotionEvent event) {
-        if (!started || !touchCaptureActive) {
-            return false;
-        }
+        if (!started || !touchCaptureActive) return false;
         switch (event.getActionMasked()) {
             case MotionEvent.ACTION_DOWN:
             case MotionEvent.ACTION_POINTER_DOWN:
@@ -1844,9 +2164,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         ensureCapacity(count);
         int written = 0;
         for (int index = 0; index < count; ++index) {
-            if (index == skipIndex) {
-                continue;
-            }
+            if (index == skipIndex) continue;
             pointerIds[written] = event.getPointerId(index);
             pointerXs[written] = event.getX(index);
             pointerYs[written] = event.getY(index);
@@ -1856,9 +2174,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     }
 
     private void ensureCapacity(int count) {
-        if (pointerIds.length >= count) {
-            return;
-        }
+        if (pointerIds.length >= count) return;
         pointerIds = new int[count];
         pointerXs = new float[count];
         pointerYs = new float[count];
@@ -1892,6 +2208,13 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         handler.removeCallbacks(refreshTick);
         handler.removeCallbacks(retryAccessory);
         handler.removeCallbacks(autoRotateReconnect);
+        clearKeyboardReconnectState();
+        if (displayHudController != null) {
+            displayHudController.dispose();
+        }
+        if (keyboardTrackpadView != null) {
+            keyboardTrackpadView.dispose();
+        }
         if (displayManager != null) {
             displayManager.unregisterDisplayListener(displayListener);
             displayManager = null;
