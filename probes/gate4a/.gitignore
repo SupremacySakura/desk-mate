@@ -1,0 +1,9 @@
+# Local build output of `make -C probes/gate4a test|bench`.
+build/
+
+# Python bytecode caches from the analyzer / validator unit tests.
+__pycache__/
+*.pyc
+
+# Local, unredacted captures. Commit curated evidence under evidence/ instead.
+evidence/local/

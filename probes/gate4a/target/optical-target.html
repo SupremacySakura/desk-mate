@@ -1,0 +1,322 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DeskMate Gate 4A optical transition target</title>
+<style>
+  :root { color-scheme: dark; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    background: #000;
+    color: #e8e8e8;
+    font: 13px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace;
+    overflow: hidden;
+  }
+  #stage {
+    position: fixed;
+    inset: 0;
+    display: block;
+    width: 100vw;
+    height: 100vh;
+  }
+  #hud {
+    position: fixed;
+    left: 12px;
+    bottom: 12px;
+    padding: 8px 10px;
+    background: rgba(0, 0, 0, 0.72);
+    border: 1px solid #2a2a2a;
+    border-radius: 6px;
+    white-space: pre;
+    pointer-events: none;
+  }
+  #controls {
+    position: fixed;
+    right: 12px;
+    bottom: 12px;
+    display: flex;
+    gap: 6px;
+    align-items: center;
+  }
+  button {
+    font: inherit;
+    padding: 4px 9px;
+    background: #161616;
+    color: #e8e8e8;
+    border: 1px solid #333;
+    border-radius: 5px;
+    cursor: pointer;
+  }
+  button:hover { background: #202020; }
+  input[type="number"] {
+    width: 64px;
+    font: inherit;
+    padding: 3px 5px;
+    background: #101010;
+    color: #e8e8e8;
+    border: 1px solid #333;
+    border-radius: 5px;
+  }
+</style>
+</head>
+<body>
+<canvas id="stage"></canvas>
+<div id="hud">initialising…</div>
+<div id="controls">
+  <label>transitions <input id="count" type="number" min="100" max="2000" value="120"></label>
+  <label>seed <input id="seed" type="number" min="1" value="20261130"></label>
+  <button id="start" type="button">start</button>
+  <button id="export" type="button">export schedule</button>
+</div>
+
+<script>
+// DeskMate Gate 4A optical transition target.
+//
+// ADR 0007 requires at least 100 valid transitions per latency load, sampled
+// with pseudorandom, non-synchronous intervals so the camera and both displays
+// cannot phase-lock on 60 / 120 / 240 Hz harmonics. This page therefore:
+//
+//   * derives every interval from a deterministic seeded PRNG, rejecting
+//     intervals that are a near-integer multiple of the 16.667 ms (60 Hz),
+//     8.333 ms (120 Hz) or 4.167 ms (240 Hz) grid;
+//   * flips a large high-contrast black/white ROI patch, so a 240 fps camera
+//     can localise the transition inside one frame;
+//   * paints the monotonic transition index and the Host monotonic timestamp
+//     next to the patch so a human can cross-check the video;
+//   * exports the full schedule as JSON for the analyzer to cross-check
+//     against the detected device transitions.
+//
+// Zero dependencies: plain HTML + Canvas + Math.
+'use strict';
+
+const DEFAULTS = {
+  transitions: 120,
+  seed: 20261130,
+  minIntervalMs: 61,
+  maxIntervalMs: 389,
+};
+
+// Rejected sub-multiples: any interval within `toleranceMs` of a 60/120/240 Hz
+// grid multiple is discarded so the camera cannot lock onto the display.
+const HARMONIC_GRID_MS = [1000 / 60, 1000 / 120, 1000 / 240];
+const HARMONIC_TOLERANCE_MS = 1.7;
+
+function splitmix64(seed) {
+  let state = BigInt.asUintN(64, BigInt(seed));
+  return function next() {
+    state = BigInt.asUintN(64, state + 0x9E3779B97F4A7C15n);
+    let z = state;
+    z = BigInt.asUintN(64, (z ^ (z >> 30n)) * 0xBF58476D1CE4E5B9n);
+    z = BigInt.asUintN(64, (z ^ (z >> 27n)) * 0x94D049BB133111EBn);
+    return Number(BigInt.asUintN(64, z ^ (z >> 31n)) >> 11n) / 9007199254740992;
+  };
+}
+
+function isHarmonic(intervalMs) {
+  // Compare against the *published* (3-decimal) interval, not the raw draw:
+  // rounding after the check can land exactly on the tolerance boundary and
+  // let a phase-locked interval into the exported schedule.
+  const rounded = Math.round(intervalMs * 1000) / 1000;
+  for (const grid of HARMONIC_GRID_MS) {
+    const multiples = Math.round(rounded / grid);
+    if (multiples >= 1 &&
+        Math.abs(rounded - multiples * grid) <= HARMONIC_TOLERANCE_MS) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function buildSchedule(count, seed) {
+  const random = splitmix64(seed);
+  const schedule = [];
+  let elapsedMs = 0;
+  for (let index = 0; index < count; index += 1) {
+    let intervalMs = 0;
+    let attempts = 0;
+    let found = false;
+    do {
+      // Round before the harmonic test so the exported value is exactly the
+      // value that was checked.
+      intervalMs = Math.round(
+        (DEFAULTS.minIntervalMs +
+          random() * (DEFAULTS.maxIntervalMs - DEFAULTS.minIntervalMs)) * 1000
+      ) / 1000;
+      attempts += 1;
+      found = !isHarmonic(intervalMs);
+    } while (!found && attempts < 256);
+    if (!found) {
+      // ADR 0007 forbids phase lock with the 60/120/240 Hz grids. Silently
+      // accepting a harmonic interval would invalidate the whole capture, so
+      // fail loudly instead of emitting a poisoned schedule.
+      throw new Error(
+        `gate4a: no non-harmonic interval found after ${attempts} attempts ` +
+        `(seed ${seed}, transition ${index + 1}); widen the interval range`
+      );
+    }
+    elapsedMs += intervalMs;
+    schedule.push({
+      index: index + 1,
+      intervalMs: Math.round(intervalMs * 1000) / 1000,
+      atMs: Math.round(elapsedMs * 1000) / 1000,
+      // Alternate polarity so a pairing bug (host edge matched to the wrong
+      // device edge) shows up as a missing pair, not as a plausible latency.
+      polarity: index % 2 === 0 ? 'white' : 'black',
+      attempts,
+    });
+  }
+  return schedule;
+}
+
+const canvas = document.getElementById('stage');
+const context = canvas.getContext('2d', { alpha: false });
+const hud = document.getElementById('hud');
+const countInput = document.getElementById('count');
+const seedInput = document.getElementById('seed');
+
+let schedule = [];
+let startedAtMs = 0;
+let running = false;
+let currentIndex = -1;
+let rafHandle = 0;
+
+function resize() {
+  const ratio = window.devicePixelRatio || 1;
+  canvas.width = Math.max(1, Math.floor(window.innerWidth * ratio));
+  canvas.height = Math.max(1, Math.floor(window.innerHeight * ratio));
+  paint();
+}
+
+function roiRect() {
+  // The ROI is a large, flat patch in the upper-left third: big enough for a
+  // 240 fps camera to localise the transition inside a single frame, and away
+  // from the HUD so the text never contaminates the luminance series.
+  const size = Math.round(Math.min(canvas.width, canvas.height) * 0.34);
+  return { x: Math.round(canvas.width * 0.06), y: Math.round(canvas.height * 0.10), size };
+}
+
+function paint() {
+  const white = currentIndex >= 0 && schedule[currentIndex] &&
+    schedule[currentIndex].polarity === 'white';
+  context.fillStyle = '#000';
+  context.fillRect(0, 0, canvas.width, canvas.height);
+
+  const roi = roiRect();
+  context.fillStyle = white ? '#fff' : '#000';
+  context.fillRect(roi.x, roi.y, roi.size, roi.size);
+  context.strokeStyle = '#3a3a3a';
+  context.lineWidth = 2;
+  context.strokeRect(roi.x - 1, roi.y - 1, roi.size + 2, roi.size + 2);
+
+  // Reference strip: a second, smaller patch on the opposite side so a single
+  // camera frame shows both the ROI and a stable reference for exposure checks.
+  const refSize = Math.round(roi.size * 0.25);
+  context.fillStyle = '#808080';
+  context.fillRect(canvas.width - refSize - Math.round(canvas.width * 0.06),
+    Math.round(canvas.height * 0.10), refSize, refSize);
+
+  const fontSize = Math.max(14, Math.round(canvas.height * 0.035));
+  context.font = `${fontSize}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+  context.textBaseline = 'top';
+  context.fillStyle = '#e8e8e8';
+  const label = [
+    `transition ${currentIndex + 1}/${schedule.length}`,
+    `t_host ${performance.now().toFixed(3)} ms`,
+    `polarity ${white ? 'white' : 'black'}`,
+  ].join('\n');
+  const lines = label.split('\n');
+  const textX = roi.x;
+  let textY = roi.y + roi.size + Math.round(fontSize * 0.8);
+  for (const line of lines) {
+    context.fillText(line, textX, textY);
+    textY += Math.round(fontSize * 1.35);
+  }
+}
+
+function tick() {
+  if (!running) {
+    return;
+  }
+  const elapsed = performance.now() - startedAtMs;
+  let index = -1;
+  for (let cursor = 0; cursor < schedule.length; cursor += 1) {
+    if (elapsed >= schedule[cursor].atMs) {
+      index = cursor;
+    } else {
+      break;
+    }
+  }
+  if (index !== currentIndex) {
+    currentIndex = index;
+    paint();
+  }
+  hud.textContent =
+    `transition ${currentIndex + 1}/${schedule.length}\n` +
+    `elapsed ${elapsed.toFixed(3)} ms\n` +
+    `seed ${seedInput.value}`;
+  if (index + 1 >= schedule.length) {
+    running = false;
+    hud.textContent += '\ncomplete';
+    return;
+  }
+  rafHandle = requestAnimationFrame(tick);
+}
+
+function start() {
+  cancelAnimationFrame(rafHandle);
+  const count = Math.max(100, Math.min(2000, Number(countInput.value) || DEFAULTS.transitions));
+  countInput.value = String(count);
+  schedule = buildSchedule(count, Number(seedInput.value) || DEFAULTS.seed);
+  currentIndex = -1;
+  startedAtMs = performance.now();
+  running = true;
+  paint();
+  rafHandle = requestAnimationFrame(tick);
+}
+
+function exportSchedule() {
+  const count = Math.max(100, Math.min(2000, Number(countInput.value) || DEFAULTS.transitions));
+  const seed = Number(seedInput.value) || DEFAULTS.seed;
+  const payload = {
+    schema: 'deskmate.gate4a.optical-schedule.v1',
+    transitions: count,
+    seed,
+    intervalRangeMs: [DEFAULTS.minIntervalMs, DEFAULTS.maxIntervalMs],
+    harmonicGridMs: HARMONIC_GRID_MS,
+    harmonicToleranceMs: HARMONIC_TOLERANCE_MS,
+    schedule: buildSchedule(count, seed),
+  };
+  const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement('a');
+  anchor.href = url;
+  anchor.download = `gate4a-optical-schedule-seed${seed}.json`;
+  anchor.click();
+  URL.revokeObjectURL(url);
+}
+
+document.getElementById('start').addEventListener('click', start);
+document.getElementById('export').addEventListener('click', exportSchedule);
+window.addEventListener('resize', resize);
+window.addEventListener('keydown', (event) => {
+  if (event.key === ' ') {
+    event.preventDefault();
+    start();
+  }
+});
+
+// Expose the schedule builder for the Python unit tests / manual verification.
+window.gate4a = { buildSchedule, isHarmonic, DEFAULTS };
+
+resize();
+schedule = buildSchedule(DEFAULTS.transitions, DEFAULTS.seed);
+currentIndex = -1;
+paint();
+hud.textContent = 'ready — press start or space';
+</script>
+</body>
+</html>
