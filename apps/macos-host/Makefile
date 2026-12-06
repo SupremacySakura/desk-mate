@@ -82,11 +82,13 @@ $(OBJ_DIR):
 $(CORE_OBJ_DIR):
 	@mkdir -p "$@"
 
-$(CORE_OBJ_DIR)/%.o: $(REPO)/core/src/%.cpp | $(CORE_OBJ_DIR)
+CORE_HEADERS := $(wildcard $(REPO)/core/include/deskmate/*.hpp)
+
+$(CORE_OBJ_DIR)/%.o: $(REPO)/core/src/%.cpp $(CORE_HEADERS) | $(CORE_OBJ_DIR)
 	@printf 'Building %s\n' "$@"
 	@xcrun --sdk macosx clang++ $(CORE_FLAGS) -c "$<" -o "$@"
 
-$(OBJ_DIR)/%.o: $(ROOT)/Sources/%.cpp $(ROOT)/Sources/BridgeInternal.hpp $(ROOT)/include/DMBridge.h | $(OBJ_DIR)
+$(OBJ_DIR)/%.o: $(ROOT)/Sources/%.cpp $(ROOT)/Sources/BridgeInternal.hpp $(ROOT)/include/DMBridge.h $(CORE_HEADERS) | $(OBJ_DIR)
 	@printf 'Building %s\n' "$@"
 	@xcrun --sdk macosx clang++ $(CORE_FLAGS) -c "$<" -o "$@"
 

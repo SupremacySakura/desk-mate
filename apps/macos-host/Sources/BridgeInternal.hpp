@@ -315,6 +315,9 @@ struct DeviceLink : public std::enable_shared_from_this<DeviceLink> {
   std::atomic<std::int32_t> negotiated_codec{0};
   std::atomic<std::int32_t> max_supported_refresh_hz{0};
   std::atomic<std::int32_t> cached_work_mode{1};
+  std::atomic<std::int32_t> cached_quality_preset{0};
+  std::atomic<std::int32_t> cached_max_bitrate_mbps{0};
+  std::atomic<std::uint64_t> cached_quality_revision{0};
   std::uint32_t next_config_id{0};
 
   std::atomic<int32_t> last_dispatched_capture_intent{0};
@@ -391,6 +394,7 @@ struct DMBridge {
   bool discovery_wakeup{false};
   std::atomic<bool> stop_requested{false};
   std::atomic<bool> auto_match_resolution{false};
+  std::atomic<bool> mirror_available{true};
 
   std::mutex device_policy_mutex;
   std::unordered_set<std::string> blocked_device_ids;
@@ -432,7 +436,9 @@ struct DMBridge {
       deskmate::protocol::kInputCapHidKeyboard |
           deskmate::protocol::kInputCapConsumerKeys |
           deskmate::protocol::kInputCapTrackpadSurface |
-          deskmate::protocol::kInputCapTouchBar};
+          deskmate::protocol::kInputCapTouchBar |
+          deskmate::protocol::kInputCapMirrorDisplay |
+          deskmate::protocol::kInputCapStreamQuality};
 
   DMLogCallback log_callback = nullptr;
   void *log_context = nullptr;

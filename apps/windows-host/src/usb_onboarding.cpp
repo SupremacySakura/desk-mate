@@ -714,4 +714,143 @@ WinUsbBindResult run_wdi_bind_helper() {
   return out;
 }
 
+bool is_usbdk_installed() {
+#ifdef _WIN32
+  // 1. Check if UsbDkHelper.dll is present and loadable (fast, no UAC).
+  HMODULE helper = LoadLibraryExW(L"UsbDkHelper.dll", nullptr,
+                                  LOAD_LIBRARY_SEARCH_SYSTEM32);
+  if (helper != nullptr) {
+    FreeLibrary(helper);
+    return true;
+  }
+  // 2. Fallback: check whether the UsbDk kernel service is registered in SCM.
+  SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+  if (scm != nullptr) {
+    SC_HANDLE svc = OpenServiceW(scm, L"UsbDk", SERVICE_QUERY_STATUS);
+    const bool exists = (svc != nullptr);
+    if (svc != nullptr) {
+      CloseServiceHandle(svc);
+    }
+    CloseServiceHandle(scm);
+    if (exists) {
+      return true;
+    }
+  }
+#endif
+  return false;
+}
+
+std::string find_bundled_usbdk_installer_path() {
+#ifdef _WIN32
+  const std::filesystem::path base = current_exe_dir_local();
+  if (base.empty()) {
+    return {};
+  }
+  std::error_code ec;
+  const std::filesystem::path dirs[2]{base / L"drivers", base};
+  for (const auto& dir : dirs) {
+    if (!std::filesystem::is_directory(dir, ec)) {
+      continue;
+    }
+    const auto exact = dir / L"UsbDk_1.0.22_x64.msi";
+    if (std::filesystem::is_regular_file(exact, ec)) {
+      return wide_to_utf8_local(exact.wstring().c_str());
+    }
+    for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+      if (!entry.is_regular_file(ec)) {
+        continue;
+      }
+      const std::string name = to_lower_ascii(
+          wide_to_utf8_local(entry.path().filename().wstring().c_str()));
+      if (name.rfind("usbdk", 0) == 0 && name.size() > 4 &&
+          name.compare(name.size() - 4, 4, ".msi") == 0) {
+        return wide_to_utf8_local(entry.path().wstring().c_str());
+      }
+    }
+  }
+#endif
+  return {};
+}
+
+bool has_bundled_usbdk_installer() {
+  return !find_bundled_usbdk_installer_path().empty();
+}
+
+UsbDkInstallResult run_usbdk_installer() {
+  UsbDkInstallResult out;
+#ifdef _WIN32
+  if (is_usbdk_installed()) {
+    out.ok = true;
+    out.message = "系统已安装 UsbDk 驱动，正在启用免调试 USB 通道…";
+    return out;
+  }
+  const std::string msi_utf8 = find_bundled_usbdk_installer_path();
+  if (msi_utf8.empty()) {
+    out.installer_missing = true;
+    out.message =
+        "未找到随附安装包 drivers\\UsbDk_1.0.22_x64.msi，请从 GitHub 下载安装 UsbDk 后重试。";
+    return out;
+  }
+
+  const std::wstring msi_w = utf8_to_wide_local(msi_utf8);
+  const std::wstring dir_w =
+      std::filesystem::path(msi_w).parent_path().wstring();
+  const std::wstring params =
+      L"/i " + quote_arg_w(msi_w) + L" /passive /norestart";
+
+  SHELLEXECUTEINFOW sei{};
+  sei.cbSize = sizeof(sei);
+  sei.fMask = SEE_MASK_NOCLOSEPROCESS;
+  sei.lpVerb = L"runas";
+  sei.lpFile = L"msiexec.exe";
+  sei.lpParameters = params.c_str();
+  sei.lpDirectory = dir_w.c_str();
+  sei.nShow = SW_SHOWNORMAL;
+
+  if (!ShellExecuteExW(&sei)) {
+    const DWORD err = GetLastError();
+    if (err == ERROR_CANCELLED) {
+      out.cancelled = true;
+      out.message = "已取消管理员授权，未安装 UsbDk 驱动。";
+    } else {
+      out.message =
+          "无法启动 UsbDk 安装程序（错误码 " + std::to_string(err) + "）。";
+    }
+    return out;
+  }
+
+  DWORD exit_code = 1;
+  if (sei.hProcess != nullptr) {
+    const DWORD wait = WaitForSingleObject(sei.hProcess, 120000);
+    if (wait == WAIT_TIMEOUT) {
+      CloseHandle(sei.hProcess);
+      out.message = "UsbDk 安装超时（120 秒），请在完成系统安装向导后点击重试。";
+      return out;
+    }
+    (void)GetExitCodeProcess(sei.hProcess, &exit_code);
+    CloseHandle(sei.hProcess);
+  }
+
+  if (exit_code == 0 || exit_code == 3010) {
+    out.ok = true;
+    out.reboot_required = (exit_code == 3010);
+    out.message =
+        out.reboot_required
+            ? "UsbDk 安装完成（部分系统可能需要重启生效），正在尝试自动连接…"
+            : "已安装 UsbDk 驱动，正在切换至免调试 USB 通道并重连…";
+  } else if (exit_code == 1602) {
+    out.cancelled = true;
+    out.message = "已取消 UsbDk 安装。";
+  } else {
+    out.message = "UsbDk 安装失败（msiexec 退出码 " +
+                  std::to_string(exit_code) +
+                  "），可从 GitHub 手动下载安装或开启手机 USB 调试。";
+  }
+#else
+  out.installer_missing = true;
+  out.message = "non-Windows stub";
+#endif
+  return out;
+}
+
 }  // namespace deskmate::windows

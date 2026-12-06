@@ -730,7 +730,9 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     };
 
     const UINT32 bitrate = compute_target_bitrate_bps(
-        options_.width, options_.height, options_.refresh_hz, options_.hevc);
+        options_.width, options_.height,
+        static_cast<int>(std::lround(options_.refresh_hz)), options_.hevc,
+        options_.quality_preset, options_.max_bitrate_mbps);
 
     ComPtr<IMFAttributes> attrs;
     if (SUCCEEDED(encoder_->GetAttributes(&attrs)) && attrs != nullptr) {
@@ -795,21 +797,26 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
         (void)codec_api_->SetValue(&kCodecApiCommonRateControlMode, &v);
       }
 
+      const bool text_sharp =
+          options_.quality_preset ==
+          deskmate::protocol::StreamQualityPreset::TextSharp;
+      const bool high_fps = options_.refresh_hz > 65.0;
       VariantInit(&v);
       v.vt = VT_UI4;
-      v.ulVal = 0;
+      // Keep speed-priority at >60 Hz so TextSharp never drops high-refresh FPS.
+      v.ulVal = (text_sharp && !high_fps) ? 20U : 0U;
       (void)codec_api_->SetValue(&kCodecApiCommonQualityVsSpeed, &v);
 
       VariantInit(&v);
       v.vt = VT_UI4;
       v.ulVal = static_cast<ULONG>(
-          static_cast<std::uint64_t>(target_bitrate) * 130ULL / 100ULL);
+          static_cast<std::uint64_t>(target_bitrate) *
+          (text_sharp ? 135ULL : 130ULL) / 100ULL);
       (void)codec_api_->SetValue(&kCodecApiCommonMaxBitRate, &v);
 
       VariantInit(&v);
       v.vt = VT_UI4;
-      v.ulVal = static_cast<ULONG>(
-          static_cast<std::uint64_t>(target_bitrate) / 32ULL);
+      v.ulVal = static_cast<ULONG>(compute_vbv_buffer_bytes(target_bitrate));
       (void)codec_api_->SetValue(&kCodecApiCommonBufferSize, &v);
 
       VariantInit(&v);

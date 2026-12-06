@@ -1425,6 +1425,55 @@ struct TestCase {
   void (*run)();
 };
 
+void test_stream_quality_protocol_round_trip_and_validation() {
+  using deskmate::protocol::StreamChromaHint;
+  using deskmate::protocol::StreamQualityMessage;
+  using deskmate::protocol::StreamQualityPreset;
+
+  const StreamQualityMessage msg{
+      StreamQualityPreset::TextSharp,
+      StreamChromaHint::Prefer444,
+      60,
+      deskmate::protocol::kStreamQualityFlagAck,
+  };
+  const auto encoded = deskmate::protocol::encode_stream_quality(msg);
+  CHECK(encoded);
+  CHECK_EQ(encoded.value().size(), 12U);
+  const auto decoded = deskmate::protocol::decode_stream_quality(encoded.value());
+  CHECK(decoded);
+  CHECK(decoded.value() == msg);
+
+  deskmate::protocol::ControlMessage ctrl{};
+  ctrl.opcode = deskmate::protocol::ControlOpcode::SetStreamQuality;
+  ctrl.config_id = 1;
+  ctrl.body = encoded.value();
+  const auto ctrl_bytes = deskmate::protocol::encode_control_payload(ctrl);
+  CHECK(ctrl_bytes);
+  const auto ctrl_back = deskmate::protocol::decode_control_payload(ctrl_bytes.value());
+  CHECK(ctrl_back);
+  CHECK(ctrl_back.value().opcode == deskmate::protocol::ControlOpcode::SetStreamQuality);
+
+  // Auto bitrate (0) is valid; out-of-range bitrate (4 or 121) is rejected.
+  StreamQualityMessage auto_msg{};
+  auto_msg.preset = StreamQualityPreset::Standard;
+  auto_msg.max_bitrate_mbps = 0;
+  CHECK(deskmate::protocol::encode_stream_quality(auto_msg));
+  auto_msg.max_bitrate_mbps = 4;
+  CHECK(!deskmate::protocol::encode_stream_quality(auto_msg));
+  auto_msg.max_bitrate_mbps = 121;
+  CHECK(!deskmate::protocol::encode_stream_quality(auto_msg));
+
+  // Corrupted version / reserved bytes / short buffer fail cleanly.
+  auto bad_ver = encoded.value();
+  bad_ver[0] = 9;
+  CHECK(!deskmate::protocol::decode_stream_quality(bad_ver));
+  auto bad_res = encoded.value();
+  bad_res[6] = 1;
+  CHECK(!deskmate::protocol::decode_stream_quality(bad_res));
+  CHECK(!deskmate::protocol::decode_stream_quality(
+      std::span<const std::uint8_t>(encoded.value()).first(11)));
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1471,6 +1520,8 @@ int main(int argc, char** argv) {
       {"set work mode and release all round trip", test_set_work_mode_and_release_all_round_trip},
       {"touch bar protocol messages round trip and validation",
        test_touch_bar_protocol_messages_round_trip_and_validation},
+      {"stream quality protocol round trip and validation",
+       test_stream_quality_protocol_round_trip_and_validation},
   };
 
   for (const auto& test : tests) {

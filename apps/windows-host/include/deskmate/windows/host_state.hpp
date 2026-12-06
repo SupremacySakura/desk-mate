@@ -5,6 +5,7 @@
 #include "deskmate/windows/input_injector.hpp"
 #include "deskmate/windows/updater.hpp"
 #include "deskmate/windows/usb_onboarding.hpp"
+#include "deskmate/windows/virtual_display.hpp"
 
 #include <cstdint>
 #include <optional>
@@ -45,6 +46,8 @@ struct PairedDevice {
   std::int64_t first_paired_epoch_s{};
   std::string last_resolution;
   std::optional<DisplayPosition> preferred_position;
+  DisplayScalePreset scale_preset{DisplayScalePreset::Standard};
+  std::string mirror_source_device_name;
 
   [[nodiscard]] std::string display_name() const;
   [[nodiscard]] deskmate::protocol::ClientPlatform resolved_platform() const;
@@ -92,6 +95,12 @@ class SettingsStore {
       const std::string& id) const;
   void set_preferred_position(const std::string& id,
                               std::optional<DisplayPosition> pos);
+  [[nodiscard]] DisplayScalePreset scale_preset_for(
+      const std::string& id) const;
+  void set_scale_preset(const std::string& id, DisplayScalePreset preset);
+  [[nodiscard]] std::string mirror_source_for(const std::string& id) const;
+  void set_mirror_source(const std::string& id,
+                         const std::string& device_name);
 
   [[nodiscard]] static std::string relative_time_text(
       std::int64_t epoch_s, std::int64_t now_epoch_s = 0);
@@ -144,6 +153,13 @@ struct ActiveSessionView {
   bool streaming{};
   std::string stream_summary;
   DisplayPosition position{DisplayPosition::Right};
+  deskmate::protocol::WorkMode work_mode{
+      deskmate::protocol::WorkMode::ExtendedDisplay};
+  DisplayScalePreset scale_preset{DisplayScalePreset::Standard};
+  std::string mirror_source_device_name;
+  deskmate::protocol::StreamQualityPreset quality_preset{
+      deskmate::protocol::StreamQualityPreset::Standard};
+  std::uint16_t max_bitrate_mbps{0};
   int live_fps{};
   double live_bitrate_mbps{};
   std::uint64_t input_event_count{};
@@ -202,14 +218,21 @@ struct HostUiState {
   std::uint64_t input_event_count{0};
 
   std::vector<DisplayChoice> choices;
+  std::vector<DisplayChoice> physical_displays;
   std::uintptr_t selected_monitor{0};
   bool hevc_available{true};
   bool native_touch_available{false};
   bool driver_missing{false};
+  bool candidate_driver_missing{false};
   std::string driver_hint;
   bool has_wdi_bind_helper{false};
   bool winusb_binding{false};
   std::string winusb_bind_message;
+  bool usbdk_installed{false};
+  bool usbdk_active{false};
+  bool has_bundled_usbdk{false};
+  bool usbdk_installing{false};
+  std::string usbdk_install_message;
   std::vector<UsbConflictInfo> usb_conflicts;
   bool usb_conflicts_resolving{false};
   std::string usb_conflicts_message;

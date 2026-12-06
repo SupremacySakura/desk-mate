@@ -79,6 +79,10 @@ struct DeviceSession::Impl final : EndpointCore {
       handle_set_work_mode(header, message);
       return;
     }
+    if (message.opcode == ControlOpcode::SetStreamQuality) {
+      handle_set_stream_quality(header, message);
+      return;
+    }
     if (is_touch_bar_opcode(message.opcode)) {
       handle_touch_bar_control(message);
       return;
@@ -352,8 +356,13 @@ struct DeviceSession::Impl final : EndpointCore {
       return;
     }
     const auto prepared = decode_stream_prepare_body(message.body);
-    if (!prepared ||
-        !supports_profile(config_.capabilities, prepared.value().profile)) {
+    const bool profile_supported =
+        prepared &&
+        (supports_profile(config_.capabilities, prepared.value().profile) ||
+         (work_mode_ == WorkMode::MirrorDisplay &&
+          supports_mirror_profile(config_.capabilities,
+                                  prepared.value().profile)));
+    if (!profile_supported) {
       fail_with(SessionFailure::NoCommonCapabilities, true);
       return;
     }
@@ -540,6 +549,26 @@ struct DeviceSession::Impl final : EndpointCore {
       return;
     }
     work_mode_ = decoded.value().mode;
+    if ((decoded.value().flags & kWorkModeFlagRejected) != 0) {
+      last_work_mode_rejected_ = true;
+      ++work_mode_rejection_count_;
+    } else {
+      last_work_mode_rejected_ = false;
+    }
+  }
+
+  void handle_set_stream_quality(const Header& header,
+                                 const ControlMessage& message) {
+    if (header.video_stream_id != 0) {
+      return;
+    }
+    const auto decoded = decode_stream_quality(message.body);
+    if (!decoded) {
+      return;
+    }
+    StreamQualityMessage ack = decoded.value();
+    ack.flags = 0;
+    stream_quality_ = ack;
   }
 
   void handle_stream_commit(const Header& header,
@@ -695,17 +724,48 @@ struct DeviceSession::Impl final : EndpointCore {
       return SessionCommandStatus::InvalidState;
     }
     if (mode != WorkMode::ExtendedDisplay &&
-        mode != WorkMode::KeyboardTrackpad) {
+        mode != WorkMode::KeyboardTrackpad &&
+        mode != WorkMode::MirrorDisplay) {
       return SessionCommandStatus::InvalidArgument;
     }
     const auto body = encode_set_work_mode(SetWorkModeMessage{mode, 0});
     if (!body) {
       return SessionCommandStatus::InvalidArgument;
     }
+    last_work_mode_rejected_ = false;
     work_mode_ = mode;
     queue_control(ControlOpcode::SetWorkMode, 0, negotiated_stream()->config_id,
                   body.value(), 0);
     return SessionCommandStatus::Ok;
+  }
+
+  [[nodiscard]] bool last_work_mode_rejected() const {
+    return last_work_mode_rejected_;
+  }
+  [[nodiscard]] std::uint64_t work_mode_rejection_count() const {
+    return work_mode_rejection_count_;
+  }
+
+  SessionCommandStatus request_stream_quality(
+      const StreamQualityMessage& message) {
+    if (is_terminal() || state() != SessionState::Streaming ||
+        !negotiated_stream().has_value()) {
+      return SessionCommandStatus::InvalidState;
+    }
+    StreamQualityMessage req = message;
+    req.flags = 0;
+    const auto body = encode_stream_quality(req);
+    if (!body) {
+      return SessionCommandStatus::InvalidArgument;
+    }
+    stream_quality_ = req;
+    queue_control(ControlOpcode::SetStreamQuality, 0,
+                  negotiated_stream()->config_id, body.value(), 0);
+    return SessionCommandStatus::Ok;
+  }
+
+  [[nodiscard]] StreamQualityMessage stream_quality() const {
+    return stream_quality_;
   }
 
   [[nodiscard]] WorkMode work_mode() const { return work_mode_; }
@@ -1044,6 +1104,9 @@ struct DeviceSession::Impl final : EndpointCore {
   std::uint32_t next_input_seq_{1};
   std::uint64_t input_events_sent_{};
   WorkMode work_mode_{WorkMode::ExtendedDisplay};
+  bool last_work_mode_rejected_{};
+  std::uint64_t work_mode_rejection_count_{};
+  StreamQualityMessage stream_quality_{};
   HostCapabilities host_capabilities_{};
   std::vector<ReceivedTouchBarMessage> received_touch_bar_messages_;
 };
@@ -1106,6 +1169,19 @@ SessionCommandStatus DeviceSession::send_input(const InputEvent& event) {
 }
 SessionCommandStatus DeviceSession::request_work_mode(WorkMode mode) {
   return impl_->request_work_mode(mode);
+}
+bool DeviceSession::last_work_mode_rejected() const {
+  return impl_->last_work_mode_rejected();
+}
+std::uint64_t DeviceSession::work_mode_rejection_count() const {
+  return impl_->work_mode_rejection_count();
+}
+SessionCommandStatus DeviceSession::request_stream_quality(
+    const StreamQualityMessage& message) {
+  return impl_->request_stream_quality(message);
+}
+StreamQualityMessage DeviceSession::stream_quality() const {
+  return impl_->stream_quality();
 }
 SessionCommandStatus DeviceSession::send_touch_bar_message(
     ControlOpcode opcode, std::span<const std::uint8_t> body) {

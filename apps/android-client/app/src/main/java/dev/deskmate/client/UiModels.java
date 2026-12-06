@@ -77,6 +77,17 @@ final class UiModels {
     static final String[] CODEC_TITLES = { "自动", "HEVC", "H.264" };
     static final String[] CODEC_SUBTITLES = { "优先 HEVC", "H.265", "AVC" };
 
+    static final int[] STREAM_QUALITY_VALUES = { 0, 1 };
+    static final String[] STREAM_QUALITY_TITLES = { "标准", "文字清晰" };
+
+    static final int[] MAX_BITRATE_VALUES = { 0, 15, 25, 45, 60, 80 };
+    static final String[] MAX_BITRATE_TITLES = {
+        "自动", "15 Mbps", "25 Mbps", "45 Mbps", "60 Mbps", "80 Mbps"
+    };
+    static final String[] MAX_BITRATE_SUBTITLES = {
+        "按画质自适应", "省流", "均衡", "高清", "超清", "极清"
+    };
+
     static final String[] RESOLUTION_VALUES = {
         "auto", "1280x720", "1920x1080", "1920x1200",
         "2560x1440", "2560x1600", "2160x1440", "custom"
@@ -118,6 +129,7 @@ final class UiModels {
     static final String PRIMARY_USB_HOST_NAME = "桌伴电脑主机";
 
     static final String WORK_MODE_EXTEND_DISPLAY = "extend_display";
+    static final String WORK_MODE_MIRROR_DISPLAY = "mirror_display";
     static final String WORK_MODE_KEYBOARD_TRACKPAD = "keyboard_trackpad";
 
     static final class WorkModeItem {
@@ -223,6 +235,11 @@ final class UiModels {
         long inputSent;
         long inputRejected;
         int workMode = 1;
+        long workModeRejectionCount;
+        int streamQualityPreset;
+        int maxBitrateMbps;
+        boolean hostSupportsMirrorDisplay;
+        boolean hostSupportsStreamQuality;
         String hostOs = "unknown";
         String trackpadBackend = "unknown";
         long inputCapabilities;
@@ -268,6 +285,11 @@ final class UiModels {
             snap.inputSent = obj.optLong("inputSent", obj.optLong("input", 0L));
             snap.inputRejected = obj.optLong("inputRejected", 0L);
             snap.workMode = obj.optInt("workMode", 1);
+            snap.workModeRejectionCount = obj.optLong("workModeRejectionCount", 0L);
+            snap.streamQualityPreset = obj.optInt("streamQualityPreset", 0);
+            snap.maxBitrateMbps = obj.optInt("maxBitrateMbps", 0);
+            snap.hostSupportsMirrorDisplay = obj.optBoolean("hostSupportsMirrorDisplay", false);
+            snap.hostSupportsStreamQuality = obj.optBoolean("hostSupportsStreamQuality", false);
             snap.hostOs = obj.optString("hostOs", "unknown");
             snap.trackpadBackend = obj.optString("trackpadBackend", "unknown");
             snap.inputCapabilities = obj.optLong("inputCapabilities", 0L);
@@ -308,12 +330,33 @@ final class UiModels {
         return Math.round(normalizeTrackpadScrollSpeed(value) * 1000f);
     }
 
+    static int normalizeStreamQualityPreset(int value) {
+        return value == 1 ? 1 : 0;
+    }
+
+    static String streamQualityDisplayName(int preset) {
+        return normalizeStreamQualityPreset(preset) == 1 ? "文字清晰" : "标准";
+    }
+
+    static int normalizeMaxBitrateMbps(int value) {
+        if (value <= 0) {
+            return 0;
+        }
+        return Math.min(120, Math.max(5, value));
+    }
+
+    static String maxBitrateDisplayName(int mbps) {
+        final int normalized = normalizeMaxBitrateMbps(mbps);
+        return normalized == 0 ? "自动" : (normalized + " Mbps");
+    }
+
     static List<WorkModeItem> buildWorkModesForState(
             AccessoryLink.State linkState,
             boolean frameReady,
             boolean disconnected,
-            boolean isPhone) {
-        final List<WorkModeItem> list = new ArrayList<>(2);
+            boolean isPhone,
+            boolean hostSupportsMirrorDisplay) {
+        final List<WorkModeItem> list = new ArrayList<>(3);
         String dispTag = "默认推荐";
         String dispDesc = "独立扩展桌面 · 支持触控与音频同步";
         if (linkState == AccessoryLink.State.ERROR) {
@@ -331,6 +374,26 @@ final class UiModels {
         list.add(new WorkModeItem(
             WORK_MODE_EXTEND_DISPLAY, "扩展副屏", dispDesc, dispTag,
             R.drawable.ic_quiet_display, true, true));
+
+        String mirrorTag = "待连接";
+        String mirrorDesc = "同步显示电脑主屏画面 · 适合演示与共享";
+        boolean mirrorAvail = true;
+        if (linkState == AccessoryLink.State.ERROR) {
+            mirrorTag = "需重试";
+        } else if (disconnected) {
+            mirrorTag = "重连可用";
+        } else if (linkState == AccessoryLink.State.CONNECTED && !hostSupportsMirrorDisplay) {
+            mirrorTag = "需更新主机";
+            mirrorDesc = "请升级电脑端桌伴至最新版本以启用镜像主屏";
+            mirrorAvail = false;
+        } else if (frameReady) {
+            mirrorTag = isPhone ? "自动横屏" : "镜像模式";
+        } else if (linkState == AccessoryLink.State.CONNECTED) {
+            mirrorTag = "准备中";
+        }
+        list.add(new WorkModeItem(
+            WORK_MODE_MIRROR_DISPLAY, "镜像主屏", mirrorDesc, mirrorTag,
+            R.drawable.ic_quiet_display, false, mirrorAvail));
 
         String kbTag = "待连接";
         if (linkState == AccessoryLink.State.ERROR) {

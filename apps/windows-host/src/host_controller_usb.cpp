@@ -69,7 +69,7 @@ void HostController::discovery_loop() {
     bool is_binding_driver = false;
     {
       std::lock_guard lock(mutex_);
-      is_binding_driver = winusb_binding_;
+      is_binding_driver = winusb_binding_ || usbdk_installing_;
       has_active_channels = !channels_.empty();
       for (const auto& [id, ch] : channels_) {
         (void)id;
@@ -99,6 +99,18 @@ void HostController::discovery_loop() {
       });
       discovery_wakeup_ = false;
       continue;
+    }
+
+    if (discovery_reload_requested_.exchange(false,
+                                             std::memory_order_acq_rel)) {
+      auto reloaded = std::make_unique<LibusbAoaDiscovery>();
+      reloaded->set_log_callback([this](std::string msg) { append_log(msg); });
+      if (reloaded->initialized()) {
+        const bool usbdk_on = reloaded->using_usbdk();
+        discovery_ = std::move(reloaded);
+        append_log(std::string("[discovery] 已热重载 USB 发现服务（后端=") +
+                   (usbdk_on ? "WinUSB+UsbDk兜底）" : "WinUSB）"));
+      }
     }
 
     const auto scanned = discovery_->scan_all_devices(owned_bus_addrs);
@@ -160,9 +172,13 @@ void HostController::discovery_loop() {
             deskmate::platform::aoa_display_name(dev.identity);
         if (!dev_id.empty()) {
           next_online.insert(dev_id);
-          store_.record_seen_device(dev_id, dev_name,
-                                    dev.identity.manufacturer,
-                                    dev.identity.serial, {}, false);
+          // Avoid polluting saved devices with temporary port-based IDs when
+          // UsbDk skips libusb_open() during polling before AOA switch.
+          if (!dev.identity.serial.empty()) {
+            store_.record_seen_device(dev_id, dev_name,
+                                      dev.identity.manufacturer,
+                                      dev.identity.serial, {}, false);
+          }
           if (!store_.is_allowed(dev_id)) {
             next_blocked.push_back(store_.display_name_for(dev_id));
           }
@@ -207,6 +223,8 @@ void HostController::discovery_loop() {
     }
 
     bool any_driver_missing = false;
+    bool any_candidate_driver_missing = false;
+    bool any_aoa_driver_missing = false;
     std::string latest_driver_hint;
     std::string latest_error;
 
@@ -239,10 +257,13 @@ void HostController::discovery_loop() {
       if (dev.in_accessory_mode) {
         std::string err;
         bool missing = false;
-        auto transport = discovery_->open_accessory(dev, err, missing);
+        deskmate::platform::AoaIdentity resolved_id = dev.identity;
+        auto transport =
+            discovery_->open_accessory(dev, err, missing, &resolved_id);
         if (transport == nullptr) {
           if (missing) {
             any_driver_missing = true;
+            any_aoa_driver_missing = true;
             latest_driver_hint = err;
           }
           if (!err.empty()) {
@@ -252,64 +273,85 @@ void HostController::discovery_loop() {
           continue;
         }
 
+        const std::string final_key =
+            deskmate::platform::aoa_identity_key(resolved_id);
+        const std::string final_dev_id =
+            deskmate::platform::aoa_device_id(resolved_id);
+        bool skip_channel = false;
         auto ch = std::make_shared<LinkChannel>();
         {
           std::lock_guard lock(mutex_);
-          ch->link_id = next_link_id_++;
-          ch->key = key;
-          ch->identity = dev.identity;
-          ch->device_id = dev_id;
-          const std::string stored = store_.display_name_for(dev_id);
-          ch->device_name = !stored.empty()
-                                ? stored
-                                : deskmate::platform::aoa_display_name(
-                                      dev.identity);
-          ch->position = default_position_for_new_channel_locked(dev_id);
-          ch->last_metric_time = std::chrono::steady_clock::now();
+          if (!store_.is_allowed(final_dev_id) ||
+              (!final_dev_id.empty() &&
+               (manually_disconnected_ids_.count(final_dev_id) != 0 ||
+                active_ids.count(final_dev_id) != 0)) ||
+              active_keys.count(final_key) != 0) {
+            skip_channel = true;
+          } else {
+            ch->link_id = next_link_id_++;
+            ch->key = final_key;
+            ch->identity = resolved_id;
+            ch->device_id = final_dev_id;
+            const std::string stored = store_.display_name_for(final_dev_id);
+            ch->device_name = !stored.empty()
+                                  ? stored
+                                  : deskmate::platform::aoa_display_name(
+                                        resolved_id);
+            ch->position =
+                default_position_for_new_channel_locked(final_dev_id);
+            ch->scale_preset = store_.scale_preset_for(final_dev_id);
+            ch->mirror_source_device_name =
+                store_.mirror_source_for(final_dev_id);
+            ch->last_metric_time = std::chrono::steady_clock::now();
 
-          store_.record_seen_device(dev_id, ch->device_name,
-                                    dev.identity.manufacturer,
-                                    dev.identity.serial, {}, true);
+            store_.record_seen_device(final_dev_id, ch->device_name,
+                                      resolved_id.manufacturer,
+                                      resolved_id.serial, {}, true);
 
-          ch->injector = std::make_unique<InputInjector>(InjectorTarget{},
-                                                         nullptr, touch_mode_);
-          const bool accept_res =
-              auto_virtual_display_ && !options_.size_explicit;
-          const std::uint16_t advertise_hz =
-              static_cast<std::uint16_t>(resolve_advertised_refresh_hz(
-                  options_.refresh_hz_explicit, options_.refresh_hz));
-          ch->session = std::make_unique<SessionLink>(
-              std::move(transport), dev.identity, ch->link_id,
-              random_nonzero_u32(), (random_nonzero_u32() & 0x3FFFFFFFU) | 1U,
-              options_.width, options_.height, advertise_hz, hevc_available_,
-              accept_res);
-          std::weak_ptr<LinkChannel> weak_ch = ch;
-          ch->session->set_rx_callback([weak_ch] {
-            if (auto locked = weak_ch.lock()) {
-              {
-                std::lock_guard wlock(locked->wake_mutex);
-                locked->wakeup = true;
+            ch->injector = std::make_unique<InputInjector>(
+                InjectorTarget{}, nullptr, touch_mode_);
+            const bool accept_res =
+                auto_virtual_display_ && !options_.size_explicit;
+            const std::uint16_t advertise_hz =
+                static_cast<std::uint16_t>(resolve_advertised_refresh_hz(
+                    options_.refresh_hz_explicit, options_.refresh_hz));
+            ch->session = std::make_unique<SessionLink>(
+                std::move(transport), resolved_id, ch->link_id,
+                random_nonzero_u32(),
+                (random_nonzero_u32() & 0x3FFFFFFFU) | 1U, options_.width,
+                options_.height, advertise_hz, hevc_available_, accept_res);
+            ch->session->set_mirror_available(has_physical_monitor_locked());
+            std::weak_ptr<LinkChannel> weak_ch = ch;
+            ch->session->set_rx_callback([weak_ch] {
+              if (auto locked = weak_ch.lock()) {
+                {
+                  std::lock_guard wlock(locked->wake_mutex);
+                  locked->wakeup = true;
+                }
+                signal_channel(locked);
               }
-              signal_channel(locked);
+            });
+            if (!final_dev_id.empty()) {
+              passively_disconnected_reasons_.erase(final_dev_id);
             }
-          });
-          if (!dev_id.empty()) {
-            passively_disconnected_reasons_.erase(dev_id);
-          }
-          channels_.emplace(ch->link_id, ch);
-          driver_missing_ = false;
-          driver_hint_.clear();
-          discovery_error_.clear();
-          if (selected_link_id_ == 0) {
-            selected_link_id_ = ch->link_id;
-          }
-          active_keys.insert(key);
-          if (!dev_id.empty()) {
-            active_ids.insert(dev_id);
+            channels_.emplace(ch->link_id, ch);
+            driver_missing_ = false;
+            driver_hint_.clear();
+            discovery_error_.clear();
+            if (selected_link_id_ == 0) {
+              selected_link_id_ = ch->link_id;
+            }
+            active_keys.insert(final_key);
+            if (!final_dev_id.empty()) {
+              active_ids.insert(final_dev_id);
+            }
           }
         }
+        if (skip_channel) {
+          continue;
+        }
         append_log("[link " + std::to_string(ch->link_id) + "] 已接入 " +
-                   ch->device_name + " (" + dev_id + ")");
+                   ch->device_name + " (" + final_dev_id + ")");
         ch->worker = std::thread([this, ch] { link_worker_loop(ch); });
       } else {
         if (discovery_->is_in_switch_cooldown(dev)) {
@@ -320,6 +362,7 @@ void HostController::discovery_loop() {
         if (!discovery_->trigger_aoa_switch(dev, err, missing)) {
           if (missing) {
             any_driver_missing = true;
+            any_candidate_driver_missing = true;
             latest_driver_hint = err;
           }
           if (!err.empty()) {
@@ -335,6 +378,7 @@ void HostController::discovery_loop() {
       std::lock_guard lock(mutex_);
       if (!channels_.empty()) {
         driver_missing_ = false;
+        candidate_driver_missing_ = false;
         driver_hint_.clear();
         discovery_error_.clear();
         usb_conflicts_.clear();
@@ -343,10 +387,14 @@ void HostController::discovery_loop() {
       } else {
         if (any_driver_missing || pnp_driver_missing) {
           driver_missing_ = true;
+          candidate_driver_missing_ =
+              any_candidate_driver_missing && !any_aoa_driver_missing &&
+              !pnp_driver_missing;
           driver_hint_ = !latest_driver_hint.empty() ? latest_driver_hint
                                                      : pnp_driver_hint;
         } else if (!pnp_driver_missing && !any_driver_missing) {
           driver_missing_ = false;
+          candidate_driver_missing_ = false;
           driver_hint_.clear();
         }
         if (!latest_error.empty()) {
@@ -443,6 +491,9 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
   std::string last_logged_state;
   bool logged_first_rx = false;
   bool logged_first_frame = false;
+  deskmate::protocol::WorkMode last_work_mode =
+      deskmate::protocol::WorkMode::ExtendedDisplay;
+  std::uint64_t last_quality_rev = 0;
 
   while (!ch->stop_requested.load(std::memory_order_acquire) &&
          !discovery_stop_.load(std::memory_order_acquire)) {
@@ -740,12 +791,21 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
     const auto now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
                             now.time_since_epoch())
                             .count();
+    const auto cur_work_mode = ch->session->work_mode();
+    const auto cur_quality_rev = ch->session->stream_quality_revision();
+    const bool mode_or_quality_changed =
+        (cur_work_mode != last_work_mode) ||
+        (cur_quality_rev != last_quality_rev);
+    if (mode_or_quality_changed) {
+      last_work_mode = cur_work_mode;
+      last_quality_rev = cur_quality_rev;
+    }
     const bool cap_active = ch->capture_active.load(std::memory_order_acquire);
     const bool cap_dirty =
         ch->capture_dirty.exchange(false, std::memory_order_acq_rel);
     const auto retry_ns = ch->retry_after_ns.load(std::memory_order_acquire);
     const bool want_capture = ch->session->capture_requested();
-    if (state_changed || cap_dirty ||
+    if (state_changed || cap_dirty || mode_or_quality_changed ||
         (cap_active != want_capture &&
          (!want_capture || retry_ns == 0 || now_ns >= retry_ns))) {
       ensure_capture_for_channel(ch);

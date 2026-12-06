@@ -90,11 +90,25 @@ private let deskMateCompressionCallback: VTCompressionOutputCallback = {
     encoder.handleOutput(status: status, infoFlags: infoFlags, sampleBuffer: sampleBuffer)
 }
 
+enum StreamQualityPreset: Int32, Codable, Equatable {
+    case standard = 0
+    case textSharp = 1
+
+    var displayLabel: String {
+        switch self {
+        case .standard: return "标准流畅"
+        case .textSharp: return "文字清晰"
+        }
+    }
+}
+
 final class VideoEncoderCore {
     let codec: String
     let width: Int
     let height: Int
     let frameRate: Double
+    let qualityPreset: StreamQualityPreset
+    let maxBitrateMbps: Int
     let onFrame: (EncodedFrame) -> Void
     let onFailure: (String) -> Void
 
@@ -111,11 +125,40 @@ final class VideoEncoderCore {
     private var lastInputPTS = CMTime.invalid
     private var nalUnitHeaderLength = 4
 
+    static func computeTargetBitRate(
+        width: Int,
+        height: Int,
+        frameRate: Double,
+        codec: String,
+        qualityPreset: StreamQualityPreset,
+        maxBitrateMbps: Int
+    ) -> Int {
+        if maxBitrateMbps > 0 {
+            let clampedMbps = min(120, max(5, maxBitrateMbps))
+            return clampedMbps * 1_000_000
+        }
+        let pixels = Double(max(1, width) * max(1, height))
+        let clampedFps = min(240.0, max(1.0, frameRate))
+        let effectiveFps = clampedFps <= 60.0 ? clampedFps : (60.0 + (clampedFps - 60.0) * 0.5)
+        let bitsPerPixel: Double
+        switch qualityPreset {
+        case .standard:
+            bitsPerPixel = codec == "hevc" ? 0.065 : 0.09
+        case .textSharp:
+            bitsPerPixel = codec == "hevc" ? 0.125 : 0.165
+        }
+        let autoCapBps = (qualityPreset == .textSharp ? 75 : 45) * 1_000_000
+        let floorBps = min(autoCapBps, 8_000_000)
+        return min(autoCapBps, max(floorBps, Int(pixels * effectiveFps * bitsPerPixel)))
+    }
+
     init(
         codec: String,
         width: Int,
         height: Int,
         frameRate: Double,
+        qualityPreset: StreamQualityPreset = .standard,
+        maxBitrateMbps: Int = 0,
         onFrame: @escaping (EncodedFrame) -> Void,
         onFailure: @escaping (String) -> Void
     ) throws {
@@ -126,6 +169,8 @@ final class VideoEncoderCore {
         self.width = width
         self.height = height
         self.frameRate = frameRate
+        self.qualityPreset = qualityPreset
+        self.maxBitrateMbps = maxBitrateMbps
         self.onFrame = onFrame
         self.onFailure = onFailure
         try createSession()
@@ -335,10 +380,14 @@ final class VideoEncoderCore {
         // - Use infinite GOP (omit periodic MaxKeyFrameInterval) over the
         //   reliable USB link so periodic IDR bursts never cause 1% low FPS
         //   dips; recovery still forces an immediate IDR on demand.
-        let pixels = Double(width * height)
-        let effectiveFps = frameRate <= 60.0 ? frameRate : (60.0 + (frameRate - 60.0) * 0.5)
-        let bitsPerPixel = codec == "hevc" ? 0.065 : 0.09
-        let bitRate = min(45_000_000, max(8_000_000, Int(pixels * effectiveFps * bitsPerPixel)))
+        let bitRate = Self.computeTargetBitRate(
+            width: width,
+            height: height,
+            frameRate: frameRate,
+            codec: codec,
+            qualityPreset: qualityPreset,
+            maxBitrateMbps: maxBitrateMbps
+        )
         lock.lock()
         configuredBitRate = bitRate
         lock.unlock()
@@ -356,18 +405,18 @@ final class VideoEncoderCore {
             kVTCompressionPropertyKey_YCbCrMatrix as String:
                 kCVImageBufferYCbCrMatrix_ITU_R_709_2 as String,
         ]
-        // Best-effort low-latency hints supported on Apple Silicon VideoToolbox
-        // (some Intel QuickSync / AMD drivers return kVTPropertyNotSupportedErr):
-        // - Cap 250 ms burst window so individual frames stay smooth in size and
-        //   never exceed 64 USB fragments, and prevent internal frame buffering.
-        // - Explicitly set a long GOP (600 s) instead of omitting
-        //   MaxKeyFrameInterval, because Apple Silicon VideoToolbox in RealTime
-        //   mode otherwise falls back to an internal ~1 s keyframe interval that
-        //   triggers periodic USB bursts. Recovery still forces an IDR on demand.
+        // Best-effort low-latency hints supported on Apple Silicon VideoToolbox.
+        // Keep single-frame peak budget safely below 64 x 12 KiB = 768 KiB (~600 KiB ceiling).
         let burstWindowSec = 0.25
-        let burstBytes = max(400_000, Int(Double(bitRate) / 8.0 * 1.30 * burstWindowSec))
+        let burstMultiplier = (qualityPreset == .textSharp) ? 1.35 : 1.25
+        let rawBurstBytes = Int(Double(bitRate) / 8.0 * burstMultiplier * burstWindowSec)
+        let safeFrameCeilingBytes = max(400_000, Int(600_000.0 * max(1.0, frameRate * burstWindowSec * 0.45)))
+        let burstBytes = min(safeFrameCeilingBytes, max(400_000, rawBurstBytes))
         let maxKeyFrameIntervalFrames = max(600, Int((frameRate * 600.0).rounded()))
-        let optionalProperties: [(CFString, AnyObject)] = [
+        // Always keep PrioritizeEncodingSpeedOverQuality = true so 120 Hz
+        // never stalls captureQueue; TextSharp achieves crisper glyphs via
+        // higher bitrate, wider burst headroom, and a higher Quality hint.
+        var optionalProperties: [(CFString, AnyObject)] = [
             (kVTCompressionPropertyKey_MaximumRealTimeFrameRate, NSNumber(value: frameRate)),
             (kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, kCFBooleanTrue),
             (kVTCompressionPropertyKey_DataRateLimits,
@@ -378,6 +427,9 @@ final class VideoEncoderCore {
             (kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration,
              NSNumber(value: 600.0)),
         ]
+        if qualityPreset == .textSharp {
+            optionalProperties.append((kVTCompressionPropertyKey_Quality, NSNumber(value: 0.85)))
+        }
         let hardwareRequiredSpec: [String: Any] = [
             kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder as String: true,
         ]

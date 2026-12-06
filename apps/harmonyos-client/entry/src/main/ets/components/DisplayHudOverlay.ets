@@ -14,6 +14,8 @@ const IDLE_DIM_OPACITY: number = 0.36;
 export struct DisplayHudOverlay {
   @Prop isPhone: boolean = false;
   @Prop isPortrait: boolean = false;
+  @Prop isMirrorMode: boolean = false;
+  @Prop hostSupportsMirrorDisplay: boolean = true;
   @Prop @Watch('onControlsExpandedChanged') controlsExpanded: boolean = false;
   @Prop @Watch('onBoundsChanged') showFps: boolean = false;
   @Prop rxFps: number = 0;
@@ -33,6 +35,7 @@ export struct DisplayHudOverlay {
 
   onReturnHome: () => void = () => {};
   onSwitchToKeyboard: () => void = () => {};
+  onToggleMirrorMode: () => void = () => {};
   onToggleOrientation: () => void = () => {};
   onToggleControls: () => void = () => {};
 
@@ -374,6 +377,41 @@ export struct DisplayHudOverlay {
   }
 
   @Builder
+  private mirrorPillButton() {
+    Button({ type: ButtonType.Normal }) {
+      Row({ space: 4 }) {
+        StudioGlyph({
+          name: 'display',
+          glyphSize: 15,
+          color: this.isMirrorMode ? '#3D82FF' : '#F4F4F6'
+        })
+        Text(this.isMirrorMode ? '扩展' : '镜像')
+          .fontSize(this.isPhone ? 12 : 12.5)
+          .fontWeight(FontWeight.Medium)
+          .fontColor('#F4F4F6')
+      }
+      .alignItems(VerticalAlign.Center)
+    }
+    .height(this.pillSize())
+    .padding({ left: this.isPhone ? 11 : 13, right: this.isPhone ? 11 : 13 })
+    .backgroundColor('#9914161A')
+    .backgroundBlurStyle(BlurStyle.BACKGROUND_THIN, {
+      colorMode: ThemeColorMode.DARK,
+      adaptiveColor: AdaptiveColor.DEFAULT,
+      scale: 0.85
+    })
+    .border({ width: 0.8, color: this.isMirrorMode ? '#663D82FF' : '#29FFFFFF' })
+    .borderRadius(999)
+    .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+    .transition(this.hudControlTransition())
+    .accessibilityText(this.isMirrorMode ? '切换为扩展副屏' : '切换为镜像主屏')
+    .onClick(() => {
+      this.wakeFromIdle();
+      this.onToggleMirrorMode();
+    })
+  }
+
+  @Builder
   private telemetryCapsule() {
     Column({ space: this.isPhone ? 3 : 4 }) {
       Row({ space: this.isPhone ? 6 : 9 }) {
@@ -478,13 +516,23 @@ export struct DisplayHudOverlay {
           this.togglePillButton()
           if (this.controlsExpanded) {
             this.homePillButton()
-            this.orientationPillButton()
+            if (this.hostSupportsMirrorDisplay) {
+              this.mirrorPillButton()
+            }
+            if (!this.isMirrorMode) {
+              this.orientationPillButton()
+            }
             this.keyboardPillButton()
           }
         } else {
           if (this.controlsExpanded) {
             this.keyboardPillButton()
-            this.orientationPillButton()
+            if (!this.isMirrorMode) {
+              this.orientationPillButton()
+            }
+            if (this.hostSupportsMirrorDisplay) {
+              this.mirrorPillButton()
+            }
             this.homePillButton()
           }
           this.togglePillButton()

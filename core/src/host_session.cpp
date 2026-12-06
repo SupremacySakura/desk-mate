@@ -105,6 +105,10 @@ struct HostSession::Impl final : EndpointCore {
       handle_set_work_mode(header, message);
       return;
     }
+    if (message.opcode == ControlOpcode::SetStreamQuality) {
+      handle_set_stream_quality(header, message);
+      return;
+    }
     if (is_touch_bar_opcode(message.opcode)) {
       handle_touch_bar_control(message);
       return;
@@ -781,9 +785,25 @@ struct HostSession::Impl final : EndpointCore {
       begin_pause(false);
     } else {
       set_capture_intent(!screen_recording_revoked_ && !display_error_ &&
-                         work_mode_ == WorkMode::ExtendedDisplay);
+                         work_mode_ != WorkMode::KeyboardTrackpad);
       set_input_intent(!accessibility_revoked_ && !display_error_);
       refresh_states();
+    }
+  }
+
+  void apply_work_mode_transition(WorkMode next_mode) {
+    const WorkMode prev_mode = work_mode_;
+    work_mode_ = next_mode;
+    if (next_mode == WorkMode::KeyboardTrackpad) {
+      set_capture_intent(false);
+      scheduler_.discard_unstarted_video_frames();
+    } else if (next_mode != prev_mode) {
+      sent_initial_idr_ = false;
+      scheduler_.discard_unstarted_video_frames();
+      const std::uint32_t resume_recovery_id =
+          0x80000000U | ((++resume_idr_counter_) & 0x7FFFFFFFU);
+      scheduler_.request_idr_from_peer(resume_recovery_id);
+      set_capture_intent(!screen_recording_revoked_ && !display_error_);
     }
   }
 
@@ -807,26 +827,17 @@ struct HostSession::Impl final : EndpointCore {
       return;
     }
     const WorkMode next_mode = decoded.value().mode;
-    if (next_mode == WorkMode::MirrorDisplay) {
-      queue_control(
-          ControlOpcode::ProtocolError, 0, negotiated_stream()->config_id,
-          {static_cast<std::uint8_t>(SessionFailure::InvalidConfiguration)}, 0);
+    if (next_mode == WorkMode::MirrorDisplay && !mirror_available_) {
+      const auto rejected = encode_set_work_mode(SetWorkModeMessage{
+          work_mode_,
+          static_cast<std::uint8_t>(kWorkModeFlagAck | kWorkModeFlagRejected)});
+      if (rejected) {
+        queue_control(ControlOpcode::SetWorkMode, 0,
+                      negotiated_stream()->config_id, rejected.value(), 0);
+      }
       return;
     }
-    const WorkMode prev_mode = work_mode_;
-    work_mode_ = next_mode;
-    if (next_mode == WorkMode::KeyboardTrackpad) {
-      set_capture_intent(false);
-      scheduler_.discard_unstarted_video_frames();
-    } else if (next_mode == WorkMode::ExtendedDisplay &&
-               prev_mode != WorkMode::ExtendedDisplay) {
-      sent_initial_idr_ = false;
-      scheduler_.discard_unstarted_video_frames();
-      const std::uint32_t resume_recovery_id =
-          0x80000000U | ((++resume_idr_counter_) & 0x7FFFFFFFU);
-      scheduler_.request_idr_from_peer(resume_recovery_id);
-      set_capture_intent(!screen_recording_revoked_ && !display_error_);
-    }
+    apply_work_mode_transition(next_mode);
     const auto ack =
         encode_set_work_mode(SetWorkModeMessage{work_mode_, kWorkModeFlagAck});
     if (ack) {
@@ -835,7 +846,66 @@ struct HostSession::Impl final : EndpointCore {
     }
   }
 
+  SessionCommandStatus set_work_mode(WorkMode mode) {
+    if (is_terminal() || state() != SessionState::Streaming ||
+        !negotiated_stream().has_value()) {
+      return SessionCommandStatus::InvalidState;
+    }
+    if (mode != WorkMode::ExtendedDisplay &&
+        mode != WorkMode::KeyboardTrackpad &&
+        mode != WorkMode::MirrorDisplay) {
+      return SessionCommandStatus::InvalidArgument;
+    }
+    if (mode == WorkMode::MirrorDisplay && !mirror_available_) {
+      return SessionCommandStatus::DisplayUnavailable;
+    }
+    if (mode == work_mode_) {
+      return SessionCommandStatus::Duplicate;
+    }
+    apply_work_mode_transition(mode);
+    const auto ack =
+        encode_set_work_mode(SetWorkModeMessage{work_mode_, kWorkModeFlagAck});
+    if (ack) {
+      queue_control(ControlOpcode::SetWorkMode, 0,
+                    negotiated_stream()->config_id, ack.value(), 0);
+    }
+    return SessionCommandStatus::Ok;
+  }
+
+  void handle_set_stream_quality(const Header& header,
+                                 const ControlMessage& message) {
+    if (header.video_stream_id != 0 || state() != SessionState::Streaming ||
+        !negotiated_stream().has_value()) {
+      return;
+    }
+    const auto decoded = decode_stream_quality(message.body);
+    if (!decoded) {
+      return;
+    }
+    StreamQualityMessage next = decoded.value();
+    next.flags = 0;
+    if (!(next == stream_quality_)) {
+      stream_quality_ = next;
+      ++stream_quality_revision_;
+    }
+    StreamQualityMessage ack = stream_quality_;
+    ack.flags = kStreamQualityFlagAck;
+    const auto encoded = encode_stream_quality(ack);
+    if (encoded) {
+      queue_control(ControlOpcode::SetStreamQuality, 0,
+                    negotiated_stream()->config_id, encoded.value(), 0);
+    }
+  }
+
   [[nodiscard]] WorkMode work_mode() const { return work_mode_; }
+  void set_mirror_available(bool available) { mirror_available_ = available; }
+  [[nodiscard]] bool mirror_available() const { return mirror_available_; }
+  [[nodiscard]] StreamQualityMessage stream_quality() const {
+    return stream_quality_;
+  }
+  [[nodiscard]] std::uint64_t stream_quality_revision() const {
+    return stream_quality_revision_;
+  }
 
   void set_host_capabilities(HostCapabilities capabilities) {
     host_capabilities_ = capabilities;
@@ -913,7 +983,7 @@ struct HostSession::Impl final : EndpointCore {
         begin_pause(false);
       } else {
         set_capture_intent(!screen_recording_revoked_ && !display_error_ &&
-                           work_mode_ == WorkMode::ExtendedDisplay);
+                           work_mode_ != WorkMode::KeyboardTrackpad);
         set_input_intent(!accessibility_revoked_ && !display_error_);
         refresh_states();
       }
@@ -1185,6 +1255,12 @@ struct HostSession::Impl final : EndpointCore {
     }
   }
 
+  [[nodiscard]] const std::optional<NegotiatedStream>& active_video_stream()
+      const {
+    return pending_committed_stream_.has_value() ? pending_committed_stream_
+                                                 : negotiated_stream();
+  }
+
   [[nodiscard]] const std::optional<CapabilitySet>& peer_capabilities() const {
     return peer_capabilities_;
   }
@@ -1194,6 +1270,9 @@ struct HostSession::Impl final : EndpointCore {
  private:
   [[nodiscard]] bool host_allows_profile(const StreamProfile& profile) const {
     if (!config_.accept_device_resolution) {
+      if (work_mode_ == WorkMode::MirrorDisplay) {
+        return supports_mirror_profile(config_.capabilities, profile);
+      }
       return supports_profile(config_.capabilities, profile);
     }
     if (!contains_value(config_.capabilities.encoders, profile.encoder) ||
@@ -1204,6 +1283,9 @@ struct HostSession::Impl final : EndpointCore {
       return false;
     }
     if (peer_capabilities_.has_value()) {
+      if (work_mode_ == WorkMode::MirrorDisplay) {
+        return supports_mirror_profile(*peer_capabilities_, profile);
+      }
       return supports_profile(*peer_capabilities_, profile);
     }
     return true;
@@ -1214,6 +1296,9 @@ struct HostSession::Impl final : EndpointCore {
   HostCapabilities host_capabilities_{};
   bool peer_supports_extended_prepare_{};
   WorkMode work_mode_{WorkMode::ExtendedDisplay};
+  bool mirror_available_{true};
+  StreamQualityMessage stream_quality_{};
+  std::uint64_t stream_quality_revision_{};
   std::uint32_t resume_idr_counter_{};
   std::optional<CapabilitySet> peer_capabilities_;
   ClientPlatform peer_platform_{ClientPlatform::Unknown};
@@ -1281,6 +1366,10 @@ std::uint32_t HostSession::session_nonce() const {
 const std::optional<NegotiatedStream>& HostSession::negotiated_stream() const {
   return impl_->negotiated_stream();
 }
+const std::optional<NegotiatedStream>& HostSession::active_video_stream()
+    const {
+  return impl_->active_video_stream();
+}
 const std::optional<CapabilitySet>& HostSession::peer_capabilities() const {
   return impl_->peer_capabilities();
 }
@@ -1310,6 +1399,19 @@ bool HostSession::extended_display_present() const {
   return impl_->extended_display_present();
 }
 WorkMode HostSession::work_mode() const { return impl_->work_mode(); }
+void HostSession::set_mirror_available(bool available) {
+  impl_->set_mirror_available(available);
+}
+bool HostSession::mirror_available() const { return impl_->mirror_available(); }
+SessionCommandStatus HostSession::set_work_mode(WorkMode mode) {
+  return impl_->set_work_mode(mode);
+}
+StreamQualityMessage HostSession::stream_quality() const {
+  return impl_->stream_quality();
+}
+std::uint64_t HostSession::stream_quality_revision() const {
+  return impl_->stream_quality_revision();
+}
 void HostSession::set_host_capabilities(HostCapabilities capabilities) {
   impl_->set_host_capabilities(capabilities);
 }

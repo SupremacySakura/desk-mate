@@ -38,11 +38,13 @@ struct CaptureStatsSnapshot {
 }
 
 final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
-    private let displayID: UInt32
-    private let width: Int
-    private let height: Int
-    private let frameRate: Double
+    let displayID: UInt32
+    let width: Int
+    let height: Int
+    let frameRate: Double
     private let codec: String
+    private var qualityPreset: StreamQualityPreset
+    private var maxBitrateMbps: Int
     private let captureQueue: DispatchQueue
     private let stateLock = NSLock()
     private var encoder: VideoEncoderCore?
@@ -77,6 +79,8 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
         height: Int,
         frameRate: Double,
         codec: String,
+        qualityPreset: StreamQualityPreset = .standard,
+        maxBitrateMbps: Int = 0,
         keyframeRequestIDProvider: (() -> UInt32)? = nil,
         onFrame: @escaping (EncodedFrame) -> Void,
         onFailure: @escaping (_ message: String, _ recoverable: Bool) -> Void
@@ -86,6 +90,8 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
         self.height = height
         self.frameRate = frameRate
         self.codec = codec
+        self.qualityPreset = qualityPreset
+        self.maxBitrateMbps = maxBitrateMbps
         self.captureQueue = DispatchQueue(
             label: "dev.deskmate.host.capture.\(displayID)",
             qos: .userInteractive
@@ -137,13 +143,59 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
         encoder?.requestKeyframe()
     }
 
+    func updateStreamQuality(preset: StreamQualityPreset, maxBitrateMbps: Int) {
+        captureQueue.async { [weak self] in
+            guard let self else { return }
+            let shouldRebuild = self.locked { () -> Bool in
+                guard !self.stopping, self.started else {
+                    self.qualityPreset = preset
+                    self.maxBitrateMbps = maxBitrateMbps
+                    return false
+                }
+                if self.qualityPreset == preset && self.maxBitrateMbps == maxBitrateMbps {
+                    return false
+                }
+                self.qualityPreset = preset
+                self.maxBitrateMbps = maxBitrateMbps
+                return true
+            }
+            guard shouldRebuild else { return }
+            do {
+                let nextEncoder = try VideoEncoderCore(
+                    codec: self.codec,
+                    width: self.width,
+                    height: self.height,
+                    frameRate: self.frameRate,
+                    qualityPreset: preset,
+                    maxBitrateMbps: maxBitrateMbps,
+                    onFrame: self.onFrame,
+                    onFailure: { [weak self] message in
+                        self?.recordFailure(message)
+                    }
+                )
+                nextEncoder.requestKeyframe()
+                let oldEncoder = self.locked { () -> VideoEncoderCore? in
+                    let prev = self.encoder
+                    self.encoder = nextEncoder
+                    return prev
+                }
+                oldEncoder?.stop()
+            } catch {
+                NSLog("DeskMate: hot encoder quality rebuild failed: %@", "\(error)")
+            }
+        }
+    }
+
     func start() async throws {
+        let (preset, maxMbps) = locked { (qualityPreset, maxBitrateMbps) }
         do {
             encoder = try VideoEncoderCore(
                 codec: codec,
                 width: width,
                 height: height,
                 frameRate: frameRate,
+                qualityPreset: preset,
+                maxBitrateMbps: maxMbps,
                 onFrame: onFrame,
                 onFailure: { [weak self] message in
                     self?.recordFailure(message)

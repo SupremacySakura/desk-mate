@@ -217,8 +217,11 @@ void HostController::start_service_internal() {
   }
   discovery_ = std::move(disc);
   discovery_stop_.store(false, std::memory_order_release);
+  discovery_reload_requested_.store(false, std::memory_order_release);
+  const bool usbdk_on = discovery_->using_usbdk();
   discovery_thread_ = std::thread([this] { discovery_loop(); });
-  append_log("[service] USB AOA 发现服务已启动");
+  append_log(std::string("[service] USB AOA 发现服务已启动（后端=") +
+             (usbdk_on ? "WinUSB+UsbDk兜底）" : "WinUSB）"));
 }
 
 void HostController::stop_service_internal() {
@@ -497,10 +500,17 @@ HostUiState HostController::snapshot_ui_state() {
   view.hevc_available = hevc_available_;
   view.native_touch_available = native_touch_available_;
   view.driver_missing = driver_missing_ && channels_.empty();
+  view.candidate_driver_missing =
+      candidate_driver_missing_ && view.driver_missing;
   view.driver_hint = view.driver_missing ? driver_hint_ : std::string{};
   view.has_wdi_bind_helper = has_wdi_bind_helper();
   view.winusb_binding = winusb_binding_;
   view.winusb_bind_message = winusb_bind_message_;
+  view.usbdk_installed = is_usbdk_installed();
+  view.usbdk_active = (discovery_ != nullptr && discovery_->using_usbdk());
+  view.has_bundled_usbdk = has_bundled_usbdk_installer();
+  view.usbdk_installing = usbdk_installing_;
+  view.usbdk_install_message = usbdk_install_message_;
   if (channels_.empty() && !usb_conflicts_dismissed_) {
     view.usb_conflicts = usb_conflicts_;
   }
@@ -522,6 +532,9 @@ HostUiState HostController::snapshot_ui_state() {
                    " · " + std::to_string(m.width) + "×" +
                    std::to_string(m.height) + "@" +
                    std::to_string(m.refresh_hz) + "Hz";
+    if (!m.is_virtual) {
+      view.physical_displays.push_back(choice);
+    }
     view.choices.push_back(std::move(choice));
   }
 
@@ -539,7 +552,9 @@ HostUiState HostController::snapshot_ui_state() {
   for (const auto& m : monitors_) {
     std::shared_ptr<LinkChannel> matched;
     for (const auto& ch : sorted) {
-      if (ch->monitor_handle == m.handle) {
+      if (ch->monitor_handle == m.handle &&
+          ch->capture_work_mode !=
+              deskmate::protocol::WorkMode::MirrorDisplay) {
         matched = ch;
         break;
       }
@@ -669,6 +684,12 @@ HostUiState HostController::snapshot_ui_state() {
       }
     }
     sv.position = ch->position;
+    sv.work_mode = ch->session->work_mode();
+    sv.scale_preset = ch->scale_preset;
+    sv.mirror_source_device_name = ch->mirror_source_device_name;
+    const auto sq = ch->session->stream_quality();
+    sv.quality_preset = sq.preset;
+    sv.max_bitrate_mbps = sq.max_bitrate_mbps;
     sv.live_fps = ch->live_fps;
     sv.live_bitrate_mbps = ch->live_bitrate_mbps;
     sv.input_event_count = stats.input_events;
@@ -711,11 +732,18 @@ HostUiState HostController::snapshot_ui_state() {
                       (any_input_wanted ? " · 已启用" : " · 待会话"))
                    : "未开启";
 
+  const bool target_is_mirror =
+      target != nullptr &&
+      target->session->work_mode() ==
+          deskmate::protocol::WorkMode::MirrorDisplay;
   const auto* target_mon =
-      target != nullptr ? pick_monitor_locked(target) : nullptr;
+      target != nullptr
+          ? (target_is_mirror ? pick_physical_mirror_monitor_locked(target)
+                              : pick_monitor_locked(target))
+          : nullptr;
   view.vdd_active = (target_mon != nullptr && target_mon->is_virtual) ||
                     vdd_status.active_virtual_display;
-  view.mirroring_primary = false;
+  view.mirroring_primary = target_is_mirror;
   if (target_mon != nullptr) {
     if (target_mon->is_virtual) {
       view.source = "虚拟扩展屏 · " + std::to_string(target_mon->width) + "×" +
@@ -804,7 +832,9 @@ HostUiState HostController::snapshot_ui_state() {
     view.video = "连接已断开";
     view.can_retry = true;
   } else if (view.active_sessions.empty() && driver_missing_) {
-    view.title = "需要安装 WinUSB 驱动";
+    view.title = (candidate_driver_missing_ && !view.usbdk_installed)
+                     ? "需要开启 USB 调试或安装 UsbDk 驱动"
+                     : "需要安装 WinUSB 驱动";
     view.guidance = driver_hint_;
     view.badge = "待驱动";
     view.can_retry = true;
@@ -910,6 +940,11 @@ std::string HostController::build_diagnostic_locked() const {
   ss << "编码器能力：HEVC=" << (hevc_available_ ? "true" : "false")
      << "，原生触控注入=" << (native_touch_available_ ? "true" : "false")
      << "，触控模式=" << touch_mode_id(touch_mode_)
+     << "，USB 后端="
+     << ((discovery_ != nullptr && discovery_->using_usbdk())
+             ? "WinUSB+UsbDk兜底"
+             : "WinUSB")
+     << "（UsbDk=" << (is_usbdk_installed() ? "已安装" : "未安装") << "）"
      << "，帧率模式=由客户端设备控制\n";
   for (const auto& m : monitors_) {
     ss << "- monitor " << m.name << " (" << m.friendly_name << ") " << m.width

@@ -46,6 +46,32 @@ bool supports_profile(const CapabilitySet& capabilities,
          contains_value(capabilities.resolutions, profile.resolution);
 }
 
+bool supports_mirror_profile(const CapabilitySet& capabilities,
+                             const StreamProfile& profile) {
+  if (!contains_value(capabilities.encoders, profile.encoder) ||
+      !contains_value(capabilities.pixel_formats, profile.pixel_format) ||
+      profile.resolution.width < 320 || profile.resolution.height < 240 ||
+      profile.resolution.refresh_hz == 0 || capabilities.resolutions.empty()) {
+    return false;
+  }
+  std::uint16_t max_w = 0;
+  std::uint16_t max_h = 0;
+  bool refresh_supported = false;
+  for (const auto& res : capabilities.resolutions) {
+    max_w = std::max(max_w, res.width);
+    max_h = std::max(max_h, res.height);
+    if (res.refresh_hz == profile.resolution.refresh_hz) {
+      refresh_supported = true;
+    }
+  }
+  if (!refresh_supported) {
+    return false;
+  }
+  const std::uint16_t max_dim = std::max(max_w, max_h);
+  return profile.resolution.width <= max_dim &&
+         profile.resolution.height <= max_dim;
+}
+
 std::optional<StreamProfile> intersect_capabilities(
     const CapabilitySet& host, const CapabilitySet& device,
     bool accept_device_resolution) {

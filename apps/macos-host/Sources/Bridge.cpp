@@ -70,9 +70,134 @@ void dm_bridge_set_host_capabilities(DMBridge *bridge, uint8_t host_os,
   }
 }
 
+void dm_bridge_set_mirror_available(DMBridge *bridge, int32_t available) {
+  if (bridge == nullptr) {
+    return;
+  }
+  const bool next = available != 0;
+  bridge->mirror_available.store(next);
+  const auto links = snapshot_links(bridge);
+  for (const auto &link : links) {
+    std::lock_guard lock(link->session_mutex);
+    if (link->session != nullptr) {
+      link->session->set_mirror_available(next);
+    }
+  }
+}
+
 int32_t dm_bridge_link_work_mode(DMBridge *bridge, uint64_t link_id) {
   auto link = find_link(bridge, link_id);
   return link != nullptr ? link->cached_work_mode.load() : 1;
+}
+
+int32_t dm_bridge_set_link_work_mode(DMBridge *bridge, uint64_t link_id,
+                                     int32_t mode) {
+  auto link = find_link(bridge, link_id);
+  if (link == nullptr || mode < 1 || mode > 3) {
+    return -1;
+  }
+  int32_t result = -1;
+  int32_t dispatch_capture = -1;
+  int32_t dispatch_input = -1;
+  {
+    std::lock_guard lock(link->session_mutex);
+    if (link->session == nullptr) {
+      return -1;
+    }
+    const auto status = link->session->set_work_mode(
+        static_cast<deskmate::protocol::WorkMode>(mode));
+    if (status == deskmate::protocol::SessionCommandStatus::Ok) {
+      link->cached_work_mode.store(mode, std::memory_order_relaxed);
+      result = 0;
+    } else if (status == deskmate::protocol::SessionCommandStatus::Duplicate) {
+      result = 1;
+    } else if (status ==
+               deskmate::protocol::SessionCommandStatus::DisplayUnavailable) {
+      result = -2;
+    }
+    dispatch_capture = link->pending_capture_intent;
+    dispatch_input = link->pending_input_intent;
+    link->pending_capture_intent = -1;
+    link->pending_input_intent = -1;
+  }
+  if (dispatch_capture >= 0 || dispatch_input >= 0) {
+    if (dispatch_capture >= 0) {
+      link->last_dispatched_capture_intent.store(dispatch_capture);
+    }
+    dispatch_intent(bridge, link->link_id, dispatch_capture, dispatch_input);
+  }
+  if (result == 0) {
+    link->wake_cv.notify_one();
+  }
+  return result;
+}
+
+int32_t dm_bridge_link_stream_quality(DMBridge *bridge, uint64_t link_id,
+                                      int32_t *preset_out,
+                                      int32_t *max_bitrate_mbps_out,
+                                      uint64_t *revision_out) {
+  auto link = find_link(bridge, link_id);
+  if (link == nullptr) {
+    return 0;
+  }
+  if (preset_out != nullptr) {
+    *preset_out = link->cached_quality_preset.load(std::memory_order_relaxed);
+  }
+  if (max_bitrate_mbps_out != nullptr) {
+    *max_bitrate_mbps_out =
+        link->cached_max_bitrate_mbps.load(std::memory_order_relaxed);
+  }
+  if (revision_out != nullptr) {
+    *revision_out =
+        link->cached_quality_revision.load(std::memory_order_relaxed);
+  }
+  return 1;
+}
+
+int32_t dm_bridge_request_resolution_for_link(DMBridge *bridge,
+                                              uint64_t link_id, int32_t width,
+                                              int32_t height,
+                                              int32_t refresh_hz) {
+  auto link = find_link(bridge, link_id);
+  if (link == nullptr || width <= 0 || height <= 0) {
+    return 0;
+  }
+  int32_t initiated = 0;
+  {
+    std::lock_guard lock(link->session_mutex);
+    if (link->session == nullptr ||
+        link->session->state() != deskmate::protocol::SessionState::Streaming) {
+      return 0;
+    }
+    const auto &negotiated = link->session->negotiated_stream();
+    if (!negotiated.has_value()) {
+      return 0;
+    }
+    deskmate::protocol::StreamProfile next_profile = negotiated->profile;
+    next_profile.resolution.width = static_cast<std::uint16_t>(width);
+    next_profile.resolution.height = static_cast<std::uint16_t>(height);
+    if (refresh_hz > 0) {
+      next_profile.resolution.refresh_hz =
+          static_cast<std::uint16_t>(refresh_hz);
+    }
+    if (next_profile.resolution == negotiated->profile.resolution) {
+      return 0;
+    }
+    std::uint32_t next_stream_id = random_nonzero_u32();
+    if (next_stream_id == negotiated->video_stream_id) {
+      next_stream_id = (next_stream_id ^ 0x5A5A5A5AU) | 1U;
+    }
+    const std::uint32_t next_config_id = ++link->next_config_id;
+    if (link->session->reconfigure(next_profile, next_config_id,
+                                   next_stream_id) ==
+        deskmate::protocol::SessionCommandStatus::Ok) {
+      initiated = 1;
+    }
+  }
+  if (initiated != 0) {
+    link->wake_cv.notify_one();
+  }
+  return initiated;
 }
 
 void dm_bridge_set_log(DMBridge *bridge, DMLogCallback callback, void *context) {
@@ -704,6 +829,9 @@ char *dm_bridge_snapshot(DMBridge *bridge) {
                << json_escape(has_device ? device.serial : "") << "\""
                << ",\"clientPlatform\":\""
                << json_escape(client_platform) << "\""
+               << ",\"workMode\":" << link->cached_work_mode.load()
+               << ",\"qualityPreset\":" << link->cached_quality_preset.load()
+               << ",\"maxBitrateMbps\":" << link->cached_max_bitrate_mbps.load()
                << ",\"error\":\"" << json_escape(error) << "\"}";
   }
   links_json << "]";

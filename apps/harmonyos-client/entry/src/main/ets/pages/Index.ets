@@ -32,7 +32,10 @@ import {
   HostDeviceItem,
   hostOsDisplayName,
   isSameRecentHost,
+  maxBitrateDisplayName,
+  normalizeMaxBitrateMbps,
   normalizeResolutionKey,
+  normalizeStreamQualityPreset,
   normalizeTrackpadScrollSpeed,
   normalizeTrackpadSpeed,
   Page,
@@ -46,6 +49,7 @@ import {
   resolveTargetResolutionDims,
   resolveUsbHostIdentity,
   serializeRecentHosts,
+  streamQualityDisplayName,
   upsertRecentHost,
   WorkModeItem
 } from '../deskmate/UiModels';
@@ -71,6 +75,8 @@ import { display, UIContext, window } from '@kit.ArkUI';
 
 PersistentStorage.persistProp('deskMateShowFps', false);
 PersistentStorage.persistProp('deskMateCodec', 'auto');
+PersistentStorage.persistProp('deskMateStreamQuality', 0);
+PersistentStorage.persistProp('deskMateMaxBitrateMbps', 0);
 PersistentStorage.persistProp('deskMateRefreshHz', 0);
 PersistentStorage.persistProp('deskMateResolution', 'auto');
 PersistentStorage.persistProp('deskMateCustomWidth', 1920);
@@ -94,6 +100,8 @@ struct Index {
   @State private controlsExpanded: boolean = false;
   @StorageLink('deskMateShowFps') private showFps: boolean = false;
   @StorageLink('deskMateCodec') private preferredCodec: string = 'auto';
+  @StorageLink('deskMateStreamQuality') private streamQualityPreset: number = 0;
+  @StorageLink('deskMateMaxBitrateMbps') private maxBitrateMbps: number = 0;
   @StorageLink('deskMateRefreshHz') private preferredRefreshHz: number = 0;
   @StorageLink('deskMateResolution') private preferredResolution: string = 'auto';
   @StorageLink('deskMateCustomWidth') private customWidth: number = 1920;
@@ -106,6 +114,11 @@ struct Index {
   @StorageLink('deskMateRecentHosts') private recentHostsJson: string = '[]';
   @StorageProp(REDUCE_MOTION_STORAGE_KEY) private reduceMotion: boolean = false;
   @State private sessionPortraitOverride: boolean | undefined = undefined;
+  @State private currentWorkMode: number = 1;
+  @State private hostSupportsMirrorDisplay: boolean = true;
+  @State private hostSupportsStreamQuality: boolean = true;
+  private lastDisplayWorkMode: number = 1;
+  private lastWorkModeRejectionCount: number = 0;
   @State private handshakeHostOs: string = 'unknown';
   @State private trackpadBackend: string = 'unknown';
   @State private customWidthDraft: string = '1920';
@@ -193,6 +206,11 @@ struct Index {
         this.activeResolution = '';
         this.handshakeHostOs = 'unknown';
         this.trackpadBackend = 'unknown';
+        this.currentWorkMode = 1;
+        this.lastDisplayWorkMode = 1;
+        this.hostSupportsMirrorDisplay = true;
+        this.hostSupportsStreamQuality = true;
+        this.lastWorkModeRejectionCount = 0;
         this.droppedFrames = 0;
         this.codecChangedWhileConnected = false;
         this.refreshChangedWhileConnected = false;
@@ -663,6 +681,40 @@ struct Index {
     }
   }
 
+  private selectStreamQuality(preset: number): void {
+    const normalized: number = normalizeStreamQualityPreset(preset);
+    if (this.streamQualityPreset === normalized) {
+      return;
+    }
+    this.streamQualityPreset = normalized;
+    native.setStreamQuality(normalized, normalizeMaxBitrateMbps(this.maxBitrateMbps));
+    const parsed: EngineSnapshot | undefined = this.parseEngine();
+    const sessionEstablished: boolean = parsed !== undefined && (
+      parsed.session === 'streaming' || parsed.session === 'paused' ||
+      parsed.session === 'reconfiguring' || parsed.session === 'awaiting_first_idr'
+    );
+    if (this.link.state === 'connected' && sessionEstablished && !this.hostSupportsStreamQuality) {
+      this.showToast('当前电脑端版本暂不支持实时画质切换');
+    }
+  }
+
+  private selectMaxBitrateMbps(mbps: number): void {
+    const normalized: number = normalizeMaxBitrateMbps(mbps);
+    if (this.maxBitrateMbps === normalized) {
+      return;
+    }
+    this.maxBitrateMbps = normalized;
+    native.setStreamQuality(normalizeStreamQualityPreset(this.streamQualityPreset), normalized);
+    const parsed: EngineSnapshot | undefined = this.parseEngine();
+    const sessionEstablished: boolean = parsed !== undefined && (
+      parsed.session === 'streaming' || parsed.session === 'paused' ||
+      parsed.session === 'reconfiguring' || parsed.session === 'awaiting_first_idr'
+    );
+    if (this.link.state === 'connected' && sessionEstablished && !this.hostSupportsStreamQuality) {
+      this.showToast('当前电脑端版本暂不支持最高码率调节');
+    }
+  }
+
   private selectRefreshHz(encodedHz: number): void {
     if (this.preferredRefreshHz === encodedHz) {
       return;
@@ -926,6 +978,8 @@ struct Index {
         this.lastRenderProgressAt = now;
       }
 
+      const inLiveReconfigure: boolean =
+        parsed.session === 'reconfiguring' || parsed.session === 'awaiting_first_idr';
       if (parsed.session === 'streaming' && inForegroundWithSurface && renderedNow > 0) {
         const renderActive: boolean = (now - this.lastRenderProgressAt) < 2000;
         this.frameReady = true;
@@ -934,7 +988,7 @@ struct Index {
           this.nonStreamingSince = 0;
           this.autoReconnectAttempts = 0;
         }
-      } else if (parsed.session !== 'streaming' && parsed.session !== 'paused') {
+      } else if (parsed.session !== 'streaming' && parsed.session !== 'paused' && !inLiveReconfigure) {
         this.frameReady = false;
         if (this.activeResolution.length > 0 || this.activeCodec.length > 0) {
           this.recordRecentUsbHost();
@@ -980,8 +1034,9 @@ struct Index {
           const renderDead: boolean =
             parsed.session === 'streaming' && this.fps === 0 &&
             (now - this.lastRenderProgressAt) >= 4000;
+          const nonStreamingGraceMs: number = inLiveReconfigure ? 6000 : 2000;
           const sessionDead: boolean =
-            this.nonStreamingSince > 0 && (now - this.nonStreamingSince) >= 2000;
+            this.nonStreamingSince > 0 && (now - this.nonStreamingSince) >= nonStreamingGraceMs;
 
           if (sessionDead) {
             this.frameReady = false;
@@ -1046,6 +1101,10 @@ struct Index {
     this.customWidthDraft = `${this.customWidth}`;
     this.customHeightDraft = `${this.customHeight}`;
     native.setPreferredCodec(this.preferredCodec);
+    native.setStreamQuality(
+      normalizeStreamQualityPreset(this.streamQualityPreset),
+      normalizeMaxBitrateMbps(this.maxBitrateMbps)
+    );
     native.setPreferredRefreshHz(this.preferredRefreshHz);
     this.syncPreferredResolutionToNative();
     window.getLastWindow(this.getUIContext().getHostContext()).then((appWindow: window.Window) => {
@@ -1123,6 +1182,28 @@ struct Index {
     }
     this.activeCodec = parsed.codec || '';
     this.activeResolution = parsed.resolution || '';
+    if (parsed.workMode !== undefined && parsed.workMode > 0) {
+      this.currentWorkMode = parsed.workMode;
+      if (parsed.workMode === 1 || parsed.workMode === 3) {
+        this.lastDisplayWorkMode = parsed.workMode;
+      }
+    }
+    const handshakeEstablished: boolean =
+      parsed.session === 'streaming' || parsed.session === 'paused' ||
+      parsed.session === 'reconfiguring' || parsed.session === 'awaiting_first_idr';
+    if (handshakeEstablished) {
+      if (parsed.hostSupportsMirrorDisplay !== undefined) {
+        this.hostSupportsMirrorDisplay = parsed.hostSupportsMirrorDisplay;
+      }
+      if (parsed.hostSupportsStreamQuality !== undefined) {
+        this.hostSupportsStreamQuality = parsed.hostSupportsStreamQuality;
+      }
+    }
+    const rejCount: number = parsed.workModeRejectionCount || 0;
+    if (rejCount > this.lastWorkModeRejectionCount) {
+      this.lastWorkModeRejectionCount = rejCount;
+      this.showToast('当前电脑无物理显示器，无法启用镜像主屏');
+    }
     if (parsed.hostOs !== undefined && parsed.hostOs.length > 0) {
       this.handshakeHostOs = parsed.hostOs;
     }
@@ -1374,20 +1455,38 @@ struct Index {
     this.nonStreamingSince = 0;
     this.displayReconnectPending = false;
     this.reconnectSawTransition = false;
-    this.activeWorkModeId = 'extend_display';
-    native.setWorkMode(1);
+    const restoreMode: number = (this.lastDisplayWorkMode === 3 && this.hostSupportsMirrorDisplay) ? 3 : 1;
+    this.currentWorkMode = restoreMode;
+    this.activeWorkModeId = restoreMode === 3 ? 'mirror_display' : 'extend_display';
+    native.setWorkMode(restoreMode);
     this.navigate('display');
   }
 
   private exitKeyboardToHome(): void {
     this.clearKeyboardReconnectState();
     this.sendReleaseAllAndCancel();
-    native.setWorkMode(1);
+    const restoreMode: number = (this.lastDisplayWorkMode === 3 && this.hostSupportsMirrorDisplay) ? 3 : 1;
+    this.currentWorkMode = restoreMode;
+    native.setWorkMode(restoreMode);
     this.navigate('home');
   }
 
+  private toggleMirrorModeInSession(): void {
+    if (!this.hostSupportsMirrorDisplay) {
+      this.showToast('请将电脑端升级至最新版本以启用镜像主屏');
+      return;
+    }
+    const nextMode: number = this.currentWorkMode === 3 ? 1 : 3;
+    this.currentWorkMode = nextMode;
+    this.lastDisplayWorkMode = nextMode;
+    this.activeWorkModeId = nextMode === 3 ? 'mirror_display' : 'extend_display';
+    this.controlsExpanded = false;
+    native.setWorkMode(nextMode);
+    this.showToast(nextMode === 3 ? '已切换为镜像主屏' : '已切换为扩展副屏');
+  }
+
   private handleSelectWorkMode(mode: WorkModeItem): void {
-    if (mode.id === 'extend_display') {
+    if (mode.id === 'extend_display' || mode.id === 'mirror_display') {
       if (this.link.state === 'error') {
         this.accessoryLink.retry();
         return;
@@ -1397,13 +1496,20 @@ struct Index {
         return;
       }
       if (this.link.state === 'connected') {
+        if (mode.id === 'mirror_display' && !this.hostSupportsMirrorDisplay) {
+          this.showToast('请将电脑端升级至最新版本以启用镜像主屏');
+          return;
+        }
         if (this.frameReady) {
+          const targetMode: number = mode.id === 'mirror_display' ? 3 : 1;
+          this.currentWorkMode = targetMode;
+          this.lastDisplayWorkMode = targetMode;
           this.activeWorkModeId = mode.id;
-          native.setWorkMode(1);
+          native.setWorkMode(targetMode);
           this.navigate('display');
           return;
         }
-        this.showToast('正在准备扩展画面，请稍候…');
+        this.showToast(mode.id === 'mirror_display' ? '正在准备镜像画面，请稍候…' : '正在准备扩展画面，请稍候…');
         return;
       }
       this.showToast('请先使用 USB-C 数据线连接电脑');
@@ -1611,7 +1717,9 @@ struct Index {
     }
     rows.push(
       { label: '会话阶段', value: parsed.session },
-      { label: '工作模式', value: parsed.workMode === 2 ? '键盘与触控板' : '扩展副屏' },
+      { label: '工作模式', value: parsed.workMode === 3 ? '镜像主屏' : (parsed.workMode === 2 ? '键盘与触控板' : '扩展副屏') },
+      { label: '画质与码率', value: `${streamQualityDisplayName(this.streamQualityPreset)} · 上限 ${maxBitrateDisplayName(this.maxBitrateMbps)}` },
+      { label: '主机能力', value: `0x${(parsed.inputCapabilities || 0).toString(16).toUpperCase().padStart(4, '0')} · 镜像=${parsed.hostSupportsMirrorDisplay ? '支持' : '否'} · 画质=${parsed.hostSupportsStreamQuality ? '支持' : '否'}` },
       { label: '触控后端', value: trackpadBackendLabel(parsed.trackpadBackend) },
       { label: '协商编码', value: `${parsed.codec || '未协商'}（偏好：${codecDisplayName(parsed.preferredCodec || this.preferredCodec)}）` },
       { label: '输出规格', value: `${parsed.resolution || parsed.profile || '未协商'}（目标：${resTargetLabel} · ${refreshLabel} / 屏幕 ${parsed.displayResolution || ''}@${parsed.displayRefreshHz || 0}Hz）` },
@@ -1647,6 +1755,8 @@ struct Index {
       isPhone: this.isPhone,
       showFps: this.showFps,
       preferredCodec: this.preferredCodec,
+      streamQualityPreset: normalizeStreamQualityPreset(this.streamQualityPreset),
+      maxBitrateMbps: normalizeMaxBitrateMbps(this.maxBitrateMbps),
       preferredRefreshHz: this.preferredRefreshHz,
       preferredResolution: this.preferredResolution,
       customWidth: this.customWidth,
@@ -1682,6 +1792,8 @@ struct Index {
       onSelectSafeArea: (mode: string) => this.selectSafeAreaMode(mode),
       onSelectDisplayOrientation: (mode: string) => this.selectDisplayOrientation(mode),
       onSelectCodec: (codec: string) => this.selectCodec(codec),
+      onSelectStreamQuality: (preset: number) => this.selectStreamQuality(preset),
+      onSelectMaxBitrateMbps: (mbps: number) => this.selectMaxBitrateMbps(mbps),
       onSelectResolution: (key: string) => this.selectResolution(key),
       onCustomWidthChange: (val: string) => {
         this.customWidthDraft = val;
@@ -1863,7 +1975,8 @@ struct Index {
                   this.link.state,
                   this.frameReady,
                   this.isDisconnected(),
-                  this.isPhone
+                  this.isPhone,
+                  this.hostSupportsMirrorDisplay
                 ),
                 recentHosts: this.visibleRecentHosts(),
                 onDisconnect: () => this.handleDisconnectUsb(),
@@ -1995,6 +2108,8 @@ struct Index {
         DisplayHudOverlay({
           isPhone: this.isPhone,
           isPortrait: this.resolveEffectivePortrait(),
+          isMirrorMode: this.currentWorkMode === 3,
+          hostSupportsMirrorDisplay: this.hostSupportsMirrorDisplay,
           controlsExpanded: this.controlsExpanded,
           showFps: this.showFps,
           rxFps: this.rxFps,
@@ -2012,6 +2127,7 @@ struct Index {
           padBottom: Math.max(10, this.currentDisplayViewport().safeBottomVp + 8),
           onReturnHome: () => this.navigate('home'),
           onSwitchToKeyboard: () => this.enterKeyboardTrackpadMode(),
+          onToggleMirrorMode: () => this.toggleMirrorModeInSession(),
           onToggleOrientation: () => this.toggleDisplayOrientationInSession(),
           onToggleControls: () => {
             this.getUIContext().animateTo(uiSpringAnimateParam(this.reduceMotion, 0.28, 1.0), () => {

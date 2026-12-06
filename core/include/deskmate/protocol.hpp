@@ -43,7 +43,8 @@ enum class ControlOpcode : std::uint8_t {
   RequestIdr = 0x0A,
   ProtocolError = 0x0B,
   SetWorkMode = 0x0C,
-  // 0x0D..0x0F reserved for core stream control.
+  SetStreamQuality = 0x0D,
+  // 0x0E..0x0F reserved for core stream control.
   TouchBarSubscribe = 0x10,
   TouchBarSystemState = 0x11,
   TouchBarMediaState = 0x12,
@@ -83,6 +84,8 @@ inline constexpr std::uint16_t kInputCapHidKeyboard = 0x0001;
 inline constexpr std::uint16_t kInputCapConsumerKeys = 0x0002;
 inline constexpr std::uint16_t kInputCapTrackpadSurface = 0x0004;
 inline constexpr std::uint16_t kInputCapTouchBar = 0x0008;
+inline constexpr std::uint16_t kInputCapMirrorDisplay = 0x0010;
+inline constexpr std::uint16_t kInputCapStreamQuality = 0x0020;
 
 struct HostCapabilities {
   HostOs host_os{HostOs::Unknown};
@@ -100,6 +103,31 @@ struct SetWorkModeMessage {
 };
 
 inline constexpr std::uint8_t kWorkModeFlagAck = 0x01;
+inline constexpr std::uint8_t kWorkModeFlagRejected = 0x02;
+
+inline constexpr std::uint8_t kStreamQualityEncodingVersion = 1;
+inline constexpr std::uint8_t kStreamQualityFlagAck = 0x01;
+inline constexpr std::uint16_t kStreamQualityMinBitrateMbps = 5;
+inline constexpr std::uint16_t kStreamQualityMaxBitrateMbps = 120;
+
+enum class StreamQualityPreset : std::uint8_t {
+  Standard = 0,
+  TextSharp = 1,
+};
+
+enum class StreamChromaHint : std::uint8_t {
+  Auto420 = 0,
+  Prefer444 = 1,
+};
+
+struct StreamQualityMessage {
+  StreamQualityPreset preset{StreamQualityPreset::Standard};
+  StreamChromaHint chroma_hint{StreamChromaHint::Auto420};
+  std::uint16_t max_bitrate_mbps{0};
+  std::uint8_t flags{0};
+
+  friend bool operator==(const StreamQualityMessage&, const StreamQualityMessage&) = default;
+};
 
 inline constexpr std::uint8_t kTouchBarEncodingVersion = 1;
 inline constexpr std::uint8_t kTouchBarFlagAck = 0x01;
@@ -486,6 +514,13 @@ struct AudioFrame {
     const SetWorkModeMessage& message);
 [[nodiscard]] Result<SetWorkModeMessage> decode_set_work_mode(
     std::span<const std::uint8_t> body);
+
+[[nodiscard]] Result<std::vector<std::uint8_t>> encode_stream_quality(
+    const StreamQualityMessage& message);
+[[nodiscard]] Result<StreamQualityMessage> decode_stream_quality(
+    std::span<const std::uint8_t> body);
+[[nodiscard]] std::string_view stream_quality_preset_name(
+    StreamQualityPreset preset) noexcept;
 
 [[nodiscard]] Result<std::vector<std::uint8_t>> encode_touch_bar_subscribe(
     const TouchBarSubscribeMessage& message);

@@ -47,6 +47,8 @@ final class SettingsSection {
         void onSelectSafeArea(String mode);
         void onSelectDisplayOrientation(String mode);
         void onSelectCodec(String codec);
+        void onSelectStreamQuality(int preset);
+        void onSelectMaxBitrateMbps(int mbps);
         void onSelectResolution(String key);
         void onApplyCustomResolution(String rawWidth, String rawHeight);
         void onSelectRefreshHz(int encodedHz);
@@ -84,6 +86,8 @@ final class SettingsSection {
     private ImageView fpsChevronView;
 
     private TextView settingsCodecHintView;
+    private TextView settingsQualityHintView;
+    private TextView settingsBitrateHintView;
     private TextView settingsResolutionHintView;
     private EditText customWidthInput;
     private EditText customHeightInput;
@@ -99,6 +103,10 @@ final class SettingsSection {
     private final List<TextView> safeAreaOptionTitles = new ArrayList<>();
     private final List<TextView> orientationOptionTitles = new ArrayList<>();
     private final List<TextView> codecOptionTitles = new ArrayList<>();
+    private final List<TextView> qualityOptionTitles = new ArrayList<>();
+    private final List<LinearLayout> bitrateOptionCards = new ArrayList<>();
+    private final List<TextView> bitrateOptionTitles = new ArrayList<>();
+    private final List<TextView> bitrateOptionSubtitles = new ArrayList<>();
     private final List<LinearLayout> resolutionOptionCards = new ArrayList<>();
     private final List<TextView> resolutionOptionTitles = new ArrayList<>();
     private final List<TextView> resolutionOptionSubtitles = new ArrayList<>();
@@ -109,6 +117,8 @@ final class SettingsSection {
     private String lastSelectedSafeAreaCard;
     private String lastSelectedOrientationCard;
     private String lastSelectedCodecCard;
+    private String lastSelectedQualityCard;
+    private String lastSelectedBitrateCard;
     private String lastSelectedResolutionCard;
     private String lastSelectedRefreshCard;
 
@@ -135,6 +145,8 @@ final class SettingsSection {
         fpsBodyView = null;
         fpsChevronView = null;
         settingsCodecHintView = null;
+        settingsQualityHintView = null;
+        settingsBitrateHintView = null;
         settingsResolutionHintView = null;
         customWidthInput = null;
         customHeightInput = null;
@@ -149,6 +161,10 @@ final class SettingsSection {
         safeAreaOptionTitles.clear();
         orientationOptionTitles.clear();
         codecOptionTitles.clear();
+        qualityOptionTitles.clear();
+        bitrateOptionCards.clear();
+        bitrateOptionTitles.clear();
+        bitrateOptionSubtitles.clear();
         resolutionOptionCards.clear();
         resolutionOptionTitles.clear();
         resolutionOptionSubtitles.clear();
@@ -158,6 +174,8 @@ final class SettingsSection {
         lastSelectedSafeAreaCard = null;
         lastSelectedOrientationCard = null;
         lastSelectedCodecCard = null;
+        lastSelectedQualityCard = null;
+        lastSelectedBitrateCard = null;
         lastSelectedResolutionCard = null;
         lastSelectedRefreshCard = null;
     }
@@ -533,6 +551,8 @@ final class SettingsSection {
                           String safeAreaMode,
                           String displayOrientation,
                           String preferredCodec,
+                          int streamQualityPreset,
+                          int maxBitrateMbps,
                           String preferredResolution,
                           int customWidth,
                           int customHeight,
@@ -585,6 +605,46 @@ final class SettingsSection {
                     : null);
                 seg.setTypeface(selected ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
                 seg.setTextColor(selected ? palette.ink : palette.inkSecondary);
+            }
+        }
+        final int normQuality = UiModels.normalizeStreamQualityPreset(streamQualityPreset);
+        if (settingsQualityHintView != null) {
+            UiModels.setTextIfChanged(settingsQualityHintView, normQuality == 1
+                ? "文字清晰：提升编码画质与码率预算，代码与小字更锐利（实时生效）"
+                : "标准模式：兼顾清晰度与低功耗，日常办公与视频播放推荐（实时生效）");
+        }
+        final String qualityRenderKey = palette.dark + "|" + normQuality;
+        if (!qualityRenderKey.equals(lastSelectedQualityCard)) {
+            lastSelectedQualityCard = qualityRenderKey;
+            for (int index = 0; index < qualityOptionTitles.size() && index < UiModels.STREAM_QUALITY_VALUES.length; index++) {
+                final boolean selected = normQuality == UiModels.STREAM_QUALITY_VALUES[index];
+                final TextView seg = qualityOptionTitles.get(index);
+                seg.setBackground(selected
+                    ? StudioDrawables.pill(activity, palette.segThumb, Color.TRANSPARENT, 0f)
+                    : null);
+                seg.setTypeface(selected ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+                seg.setTextColor(selected ? palette.ink : palette.inkSecondary);
+            }
+        }
+        final int normBitrate = UiModels.normalizeMaxBitrateMbps(maxBitrateMbps);
+        if (settingsBitrateHintView != null) {
+            UiModels.setTextIfChanged(settingsBitrateHintView,
+                "当前上限：" + UiModels.maxBitrateDisplayName(normBitrate)
+                    + "（" + UiModels.streamQualityDisplayName(normQuality) + " · 实时生效）");
+        }
+        final String bitrateRenderKey = palette.dark + "|" + normBitrate;
+        if (!bitrateRenderKey.equals(lastSelectedBitrateCard)) {
+            lastSelectedBitrateCard = bitrateRenderKey;
+            for (int index = 0; index < bitrateOptionCards.size() && index < UiModels.MAX_BITRATE_VALUES.length; index++) {
+                final boolean selected = normBitrate == UiModels.MAX_BITRATE_VALUES[index];
+                bitrateOptionCards.get(index).setBackground(StudioDrawables.card(
+                    activity,
+                    selected ? palette.accentSoft : palette.subtle,
+                    selected ? palette.accentBorder : Color.TRANSPARENT,
+                    12f, selected ? 1.0f : 0f));
+                bitrateOptionTitles.get(index).setTypeface(selected ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+                bitrateOptionTitles.get(index).setTextColor(selected ? palette.accent : palette.ink);
+                bitrateOptionSubtitles.get(index).setTextColor(selected ? palette.accent : palette.inkMuted);
             }
         }
         if (settingsResolutionHintView != null) {
@@ -1048,6 +1108,133 @@ final class SettingsSection {
             compact ? ViewGroup.LayoutParams.MATCH_PARENT : UiModels.dp(activity, 420f),
             ViewGroup.LayoutParams.WRAP_CONTENT));
         card.addView(codecSection);
+
+        card.addView(makeSettingsRowDivider(activity, palette));
+
+        // 4. 画质模式（实时生效）
+        final LinearLayout qualitySection = new LinearLayout(activity);
+        qualitySection.setOrientation(LinearLayout.VERTICAL);
+        qualitySection.setPadding(
+            UiModels.dp(activity, 16f), UiModels.dp(activity, 14f),
+            UiModels.dp(activity, 16f), UiModels.dp(activity, 16f));
+
+        final TextView qualityTitle = new TextView(activity);
+        qualityTitle.setText("画质模式");
+        qualityTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
+        qualityTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        qualityTitle.setTextColor(palette.ink);
+        qualitySection.addView(qualityTitle, UiModels.bottomMarginLp(activity, 3f));
+
+        settingsQualityHintView = new TextView(activity);
+        settingsQualityHintView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        settingsQualityHintView.setLineSpacing(UiModels.dp(activity, 2f), 1.0f);
+        settingsQualityHintView.setTextColor(palette.inkSecondary);
+        qualitySection.addView(settingsQualityHintView, UiModels.bottomMarginLp(activity, 10f));
+
+        final LinearLayout qualityTrack = new LinearLayout(activity);
+        qualityTrack.setOrientation(LinearLayout.HORIZONTAL);
+        qualityTrack.setPadding(
+            UiModels.dp(activity, 3f), UiModels.dp(activity, 3f),
+            UiModels.dp(activity, 3f), UiModels.dp(activity, 3f));
+        qualityTrack.setBackground(StudioDrawables.pill(
+            activity, palette.subtle, Color.TRANSPARENT, 0f));
+        for (int index = 0; index < UiModels.STREAM_QUALITY_VALUES.length; index++) {
+            final int val = UiModels.STREAM_QUALITY_VALUES[index];
+            final TextView seg = new TextView(activity);
+            seg.setText(UiModels.STREAM_QUALITY_TITLES[index]);
+            seg.setTextSize(TypedValue.COMPLEX_UNIT_SP, compact ? 12.5f : 13f);
+            seg.setGravity(Gravity.CENTER);
+            seg.setPadding(
+                UiModels.dp(activity, 8f), UiModels.dp(activity, 7f),
+                UiModels.dp(activity, 8f), UiModels.dp(activity, 7f));
+            UiModels.attachPressScale(seg);
+            seg.setOnClickListener(v -> callbacks.onSelectStreamQuality(val));
+            qualityOptionTitles.add(seg);
+            qualityTrack.addView(seg, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        }
+        qualitySection.addView(qualityTrack, new LinearLayout.LayoutParams(
+            compact ? ViewGroup.LayoutParams.MATCH_PARENT : UiModels.dp(activity, 420f),
+            ViewGroup.LayoutParams.WRAP_CONTENT));
+        card.addView(qualitySection);
+
+        card.addView(makeSettingsRowDivider(activity, palette));
+
+        // 5. 最高码率上限（实时生效）
+        final LinearLayout bitrateSection = new LinearLayout(activity);
+        bitrateSection.setOrientation(LinearLayout.VERTICAL);
+        bitrateSection.setPadding(
+            UiModels.dp(activity, 16f), UiModels.dp(activity, 14f),
+            UiModels.dp(activity, 16f), UiModels.dp(activity, 16f));
+
+        final TextView bitrateTitle = new TextView(activity);
+        bitrateTitle.setText("最高码率");
+        bitrateTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
+        bitrateTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        bitrateTitle.setTextColor(palette.ink);
+        bitrateSection.addView(bitrateTitle, UiModels.bottomMarginLp(activity, 3f));
+
+        settingsBitrateHintView = new TextView(activity);
+        settingsBitrateHintView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        settingsBitrateHintView.setTextColor(palette.inkSecondary);
+        bitrateSection.addView(settingsBitrateHintView, UiModels.bottomMarginLp(activity, 10f));
+
+        final LinearLayout bitrateGrid = new LinearLayout(activity);
+        bitrateGrid.setOrientation(LinearLayout.VERTICAL);
+        final int brCols = 3;
+        for (int start = 0; start < UiModels.MAX_BITRATE_VALUES.length; start += brCols) {
+            final LinearLayout row = new LinearLayout(activity);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            for (int col = 0; col < brCols; col++) {
+                final int idx = start + col;
+                if (idx < UiModels.MAX_BITRATE_VALUES.length) {
+                    final int val = UiModels.MAX_BITRATE_VALUES[idx];
+                    final LinearLayout chip = new LinearLayout(activity);
+                    chip.setOrientation(LinearLayout.VERTICAL);
+                    chip.setGravity(Gravity.CENTER_HORIZONTAL);
+                    chip.setPadding(
+                        UiModels.dp(activity, 6f), UiModels.dp(activity, 9f),
+                        UiModels.dp(activity, 6f), UiModels.dp(activity, 9f));
+
+                    final TextView titleTv = new TextView(activity);
+                    titleTv.setText(UiModels.MAX_BITRATE_TITLES[idx]);
+                    titleTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, compact ? 12f : 12.5f);
+                    titleTv.setGravity(Gravity.CENTER_HORIZONTAL);
+                    titleTv.setFontFeatureSettings("tnum");
+                    titleTv.setMaxLines(1);
+                    titleTv.setEllipsize(TextUtils.TruncateAt.END);
+                    chip.addView(titleTv, UiModels.bottomMarginLp(activity, 2f));
+
+                    final TextView subTv = new TextView(activity);
+                    subTv.setText(UiModels.MAX_BITRATE_SUBTITLES[idx]);
+                    subTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, compact ? 9.5f : 10.5f);
+                    subTv.setGravity(Gravity.CENTER_HORIZONTAL);
+                    subTv.setMaxLines(1);
+                    subTv.setEllipsize(TextUtils.TruncateAt.END);
+                    chip.addView(subTv, new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+                    UiModels.attachPressScale(chip);
+                    chip.setOnClickListener(v -> callbacks.onSelectMaxBitrateMbps(val));
+                    bitrateOptionCards.add(chip);
+                    bitrateOptionTitles.add(titleTv);
+                    bitrateOptionSubtitles.add(subTv);
+
+                    final LinearLayout.LayoutParams chipLp = new LinearLayout.LayoutParams(
+                        0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                    if (col + 1 < brCols) {
+                        chipLp.rightMargin = UiModels.dp(activity, 8f);
+                    }
+                    row.addView(chip, chipLp);
+                }
+            }
+            bitrateGrid.addView(row, UiModels.bottomMarginLp(activity,
+                start + brCols < UiModels.MAX_BITRATE_VALUES.length ? 8f : 0f));
+        }
+        bitrateSection.addView(bitrateGrid, new LinearLayout.LayoutParams(
+            compact ? ViewGroup.LayoutParams.MATCH_PARENT : UiModels.dp(activity, 460f),
+            ViewGroup.LayoutParams.WRAP_CONTENT));
+        card.addView(bitrateSection);
 
         return card;
     }

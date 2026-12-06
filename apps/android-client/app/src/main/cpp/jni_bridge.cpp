@@ -244,6 +244,16 @@ Java_dev_deskmate_client_NativeBridge_setWorkMode(JNIEnv*, jobject,
 }
 
 JNIEXPORT jboolean JNICALL
+Java_dev_deskmate_client_NativeBridge_setStreamQuality(
+    JNIEnv*, jobject, jlong handle, jint preset, jint max_bitrate_mbps) {
+  auto* engine = from_handle(handle);
+  return (engine != nullptr &&
+          engine->set_stream_quality(preset, max_bitrate_mbps))
+             ? JNI_TRUE
+             : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
 Java_dev_deskmate_client_NativeBridge_sendInput(JNIEnv*, jobject, jlong handle,
                                                 jint kind, jint pointer_id,
                                                 jint flags, jfloat x, jfloat y,
@@ -466,6 +476,16 @@ Java_dev_deskmate_client_NativeBridge_snapshot(JNIEnv* env, jobject,
   append_json_u64_field(json, "tx", snapshot.tx_bytes);
   append_json_u64_field(json, "workMode",
                         static_cast<std::uint64_t>(std::max(1, snapshot.work_mode)));
+  append_json_u64_field(json, "workModeRejectionCount",
+                        snapshot.work_mode_rejection_count);
+  append_json_u64_field(json, "streamQualityPreset",
+                        static_cast<std::uint64_t>(std::max(0, snapshot.stream_quality_preset)));
+  append_json_u64_field(json, "maxBitrateMbps",
+                        static_cast<std::uint64_t>(std::max(0, snapshot.max_bitrate_mbps)));
+  append_json_bool_field(json, "hostSupportsMirrorDisplay",
+                         snapshot.host_supports_mirror_display);
+  append_json_bool_field(json, "hostSupportsStreamQuality",
+                         snapshot.host_supports_stream_quality);
   append_json_str_field(json, "hostOs", snapshot.host_os);
   append_json_str_field(json, "trackpadBackend", snapshot.trackpad_backend);
   append_json_u64_field(json, "inputCapabilities", snapshot.input_capabilities);

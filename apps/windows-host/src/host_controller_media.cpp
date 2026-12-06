@@ -15,10 +15,17 @@ void HostController::ensure_capture_for_channel(
     const std::shared_ptr<LinkChannel>& ch) {
   bool want_video = false;
   std::optional<deskmate::protocol::StreamProfile> profile;
+  deskmate::protocol::WorkMode work_mode =
+      deskmate::protocol::WorkMode::ExtendedDisplay;
+  deskmate::protocol::StreamQualityMessage quality{};
+  std::uint64_t quality_rev = 0;
   {
     std::lock_guard lock(mutex_);
     want_video = video_enabled_ && ch->session->capture_requested();
     profile = ch->session->negotiated_profile();
+    work_mode = ch->session->work_mode();
+    quality = ch->session->stream_quality();
+    quality_rev = ch->session->stream_quality_revision();
   }
   if (!want_video) {
     stop_capture_for_channel(ch);
@@ -28,6 +35,8 @@ void HostController::ensure_capture_for_channel(
     return;
   }
 
+  const bool is_mirror =
+      work_mode == deskmate::protocol::WorkMode::MirrorDisplay;
   const double negotiated_hz =
       deskmate::protocol::decode_refresh_hz(profile->resolution.refresh_hz);
   const double target_hz = resolve_effective_refresh_hz(
@@ -38,13 +47,23 @@ void HostController::ensure_capture_for_channel(
   double prev_hz = 0.0;
   {
     std::lock_guard lock(mutex_);
-    if (ch->capture != nullptr && ch->capture_profile == *profile &&
-        std::abs(ch->capture_refresh_hz - target_hz) < 0.02) {
+    bool mirror_source_changed = false;
+    if (is_mirror && ch->capture != nullptr) {
+      const auto* desired_phys = pick_physical_mirror_monitor_locked(ch);
+      if (desired_phys != nullptr &&
+          desired_phys->name != ch->monitor_device_name) {
+        mirror_source_changed = true;
+      }
+    }
+    const bool same_config =
+        !mirror_source_changed && ch->capture_work_mode == work_mode &&
+        ch->capture_quality_revision == quality_rev &&
+        ch->capture_profile == *profile &&
+        std::abs(ch->capture_refresh_hz - target_hz) < 0.02;
+    if (ch->capture != nullptr && same_config) {
       return;
     }
-    if (ch->capture_profile == *profile &&
-        std::abs(ch->capture_refresh_hz - target_hz) < 0.02 &&
-        std::chrono::steady_clock::now() < ch->retry_after) {
+    if (same_config && std::chrono::steady_clock::now() < ch->retry_after) {
       return;
     }
     prev_hz = ch->capture_refresh_hz;
@@ -57,44 +76,8 @@ void HostController::ensure_capture_for_channel(
   cap_opts.width = profile->resolution.width;
   cap_opts.height = profile->resolution.height;
   cap_opts.refresh_hz = target_hz;
-
-  bool need_virtual_display = false;
-  {
-    std::lock_guard lock(mutex_);
-    if (auto_virtual_display_ && !ch->owns_virtual_display) {
-      refresh_monitors_locked();
-      std::unordered_set<std::uintptr_t> used_handles;
-      for (const auto& [id, other] : channels_) {
-        if (id != ch->link_id && other->monitor_handle != 0) {
-          used_handles.insert(other->monitor_handle);
-        }
-      }
-      const bool has_unused_virtual =
-          pick_unused_virtual_monitor(monitors_, used_handles) != nullptr;
-      need_virtual_display = !has_unused_virtual;
-    }
-  }
-
-  if (auto_virtual_display_) {
-    std::string topo_log;
-    if (vdd_.ensure_extended_topology(topo_log) && !topo_log.empty()) {
-      append_log("[link " + std::to_string(ch->link_id) + "] " + topo_log);
-    }
-  }
-
-  if (need_virtual_display) {
-    std::string vdd_log;
-    const std::uintptr_t created = vdd_.create_display(
-        ch->link_id, cap_opts.width, cap_opts.height, target_hz_int, vdd_log);
-    invalidate_vdd_status();
-    if (!vdd_log.empty()) {
-      append_log("[link " + std::to_string(ch->link_id) + "] " + vdd_log);
-    }
-    if (created != 0) {
-      std::lock_guard lock(mutex_);
-      ch->owns_virtual_display = true;
-    }
-  }
+  cap_opts.quality_preset = quality.preset;
+  cap_opts.max_bitrate_mbps = quality.max_bitrate_mbps;
 
   std::string monitor_label = "none";
   bool missing_virtual_display = false;
@@ -103,92 +86,233 @@ void HostController::ensure_capture_for_channel(
   int active_monitor_w = 0;
   int active_monitor_h = 0;
   int active_monitor_hz = 0;
-  {
-    std::lock_guard lock(mutex_);
-    refresh_monitors_locked();
-    const auto* monitor = pick_monitor_locked(ch);
-    if (monitor != nullptr) {
-      ch->monitor_handle = monitor->handle;
-      ch->monitor_device_name = monitor->name;
-      ch->monitor_display_id = monitor->display_id;
-      monitor_label = monitor->name;
-      active_monitor_handle = monitor->handle;
-      active_monitor_is_virtual = monitor->is_virtual;
-      active_monitor_w = monitor->width;
-      active_monitor_h = monitor->height;
-      active_monitor_hz = monitor->refresh_hz;
-      if (ch->injector != nullptr) {
-        std::lock_guard ilock(ch->injector_mutex);
-        ch->injector->set_target(InjectorTarget{monitor->left, monitor->top,
-                                                monitor->width,
-                                                monitor->height});
-      }
-      cap_opts.monitor_handle = monitor->handle;
-      cap_opts.monitor_device_name = monitor->name;
-    } else {
-      ch->monitor_handle = 0;
-      ch->monitor_device_name.clear();
-      ch->monitor_display_id = 0;
-      if (auto_virtual_display_) {
-        missing_virtual_display = true;
-        ch->capture_error =
-            "无法创建独立虚拟扩展屏：未检测到 Parsec VDD 或 MttVDD "
-            "虚拟屏驱动。请安装驱动后点击「重试」，或切换到手动选择已有物理显示器。";
+  bool need_virtual_display = false;
+
+  if (is_mirror) {
+    // MirrorDisplay destroys this device's virtual extended display
+    // immediately so open windows return to the physical desktop.
+    bool had_vdd = false;
+    {
+      std::lock_guard lock(mutex_);
+      had_vdd = ch->owns_virtual_display;
+      ch->owns_virtual_display = false;
+      ch->dpi_scale_applied = false;
+    }
+    if (had_vdd) {
+      vdd_.destroy_display(ch->link_id);
+      invalidate_vdd_status();
+      append_log("[link " + std::to_string(ch->link_id) +
+                 "] 切换至镜像主屏模式，已移除独立虚拟扩展屏");
+    }
+
+    int phys_w = 0;
+    int phys_h = 0;
+    bool has_physical = false;
+    {
+      std::lock_guard lock(mutex_);
+      refresh_monitors_locked();
+      has_physical = has_physical_monitor_locked();
+      ch->session->set_mirror_available(has_physical);
+      const auto* phys = pick_physical_mirror_monitor_locked(ch);
+      if (phys != nullptr) {
+        ch->monitor_handle = phys->handle;
+        ch->monitor_device_name = phys->name;
+        ch->monitor_display_id = phys->display_id;
+        monitor_label = phys->name + " (镜像)";
+        phys_w = phys->width;
+        phys_h = phys->height;
+        if (ch->injector != nullptr) {
+          std::lock_guard ilock(ch->injector_mutex);
+          ch->injector->set_target(
+              InjectorTarget{phys->left, phys->top, phys->width, phys->height});
+        }
+        cap_opts.monitor_handle = phys->handle;
+        cap_opts.monitor_device_name = phys->name;
+      } else {
+        ch->monitor_handle = 0;
+        ch->monitor_device_name.clear();
+        ch->monitor_display_id = 0;
+        ch->capture_error = "当前宿主机没有可用的物理显示器，无法进入镜像模式。";
         ch->retry_after =
-            std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            std::chrono::steady_clock::now() + std::chrono::seconds(3);
         ch->retry_after_ns.store(
             std::chrono::duration_cast<std::chrono::nanoseconds>(
                 ch->retry_after.time_since_epoch())
                 .count(),
             std::memory_order_release);
       }
+      ch->capture_work_mode = work_mode;
+      ch->capture_quality_revision = quality_rev;
+      ch->capture_profile = *profile;
+      ch->capture_refresh_hz = target_hz;
     }
-    ch->capture_profile = *profile;
-    ch->capture_refresh_hz = target_hz;
-  }
-  if (missing_virtual_display) {
-    append_log("[link " + std::to_string(ch->link_id) +
-               "] 未检测到虚拟屏驱动，已拒绝占用真实物理显示器，等待安装 "
-               "Parsec VDD / MttVDD 或切换模式");
-    return;
-  }
+    if (!has_physical || phys_w < 2 || phys_h < 2) {
+      append_log("[link " + std::to_string(ch->link_id) +
+                 "] 无可用物理显示器，镜像采集暂挂");
+      return;
+    }
+    const auto [max_w, max_h] = ch->session->peer_max_resolution();
+    const auto [mirror_w, mirror_h] = compute_mirror_output_size(
+        phys_w, phys_h, static_cast<int>(max_w), static_cast<int>(max_h));
+    if (profile->resolution.width != mirror_w ||
+        profile->resolution.height != mirror_h) {
+      if (ch->session->request_resolution_reconfigure(
+              mirror_w, mirror_h, profile->resolution.refresh_hz)) {
+        append_log("[link " + std::to_string(ch->link_id) +
+                   "] 镜像模式协商等比输出分辨率 " +
+                   std::to_string(mirror_w) + "x" + std::to_string(mirror_h));
+        return;
+      }
+    }
+  } else {
+    {
+      std::lock_guard lock(mutex_);
+      if (auto_virtual_display_ && !ch->owns_virtual_display) {
+        refresh_monitors_locked();
+        std::unordered_set<std::uintptr_t> used_handles;
+        for (const auto& [id, other] : channels_) {
+          if (id != ch->link_id && other->monitor_handle != 0) {
+            used_handles.insert(other->monitor_handle);
+          }
+        }
+        const bool has_unused_virtual =
+            pick_unused_virtual_monitor(monitors_, used_handles) != nullptr;
+        need_virtual_display = !has_unused_virtual;
+      }
+    }
 
-  if (active_monitor_handle != 0 &&
-      should_apply_virtual_display_mode(
-          active_monitor_is_virtual, need_virtual_display, active_monitor_w,
-          active_monitor_h, cap_opts.width, cap_opts.height, active_monitor_hz,
-          target_hz_int, prev_hz, target_hz)) {
-    std::string mode_log;
-    if (vdd_.apply_display_mode(active_monitor_handle, cap_opts.width,
-                                cap_opts.height, target_hz_int, mode_log) &&
-        !mode_log.empty()) {
-      append_log("[link " + std::to_string(ch->link_id) + "] 切换虚拟屏模式" +
-                 mode_log);
+    if (auto_virtual_display_) {
+      std::string topo_log;
+      if (vdd_.ensure_extended_topology(topo_log) && !topo_log.empty()) {
+        append_log("[link " + std::to_string(ch->link_id) + "] " + topo_log);
+      }
+    }
+
+    if (need_virtual_display) {
+      std::string vdd_log;
+      const std::uintptr_t created = vdd_.create_display(
+          ch->link_id, cap_opts.width, cap_opts.height, target_hz_int, vdd_log);
+      invalidate_vdd_status();
+      if (!vdd_log.empty()) {
+        append_log("[link " + std::to_string(ch->link_id) + "] " + vdd_log);
+      }
+      if (created != 0) {
+        std::lock_guard lock(mutex_);
+        ch->owns_virtual_display = true;
+        ch->dpi_scale_applied = false;
+      }
+    }
+
+    DisplayScalePreset desired_scale = DisplayScalePreset::Standard;
+    bool need_dpi_scale = false;
+    {
       std::lock_guard lock(mutex_);
       refresh_monitors_locked();
-      for (const auto& m : monitors_) {
-        if (m.name == monitor_label) {
-          ch->monitor_handle = m.handle;
-          cap_opts.monitor_handle = m.handle;
-          if (ch->injector != nullptr) {
-            std::lock_guard ilock(ch->injector_mutex);
-            ch->injector->set_target(
-                InjectorTarget{m.left, m.top, m.width, m.height});
+      ch->session->set_mirror_available(has_physical_monitor_locked());
+      const auto* monitor = pick_monitor_locked(ch);
+      if (monitor != nullptr) {
+        ch->monitor_handle = monitor->handle;
+        ch->monitor_device_name = monitor->name;
+        ch->monitor_display_id = monitor->display_id;
+        monitor_label = monitor->name;
+        active_monitor_handle = monitor->handle;
+        active_monitor_is_virtual = monitor->is_virtual;
+        active_monitor_w = monitor->width;
+        active_monitor_h = monitor->height;
+        active_monitor_hz = monitor->refresh_hz;
+        desired_scale = ch->scale_preset;
+        need_dpi_scale =
+            monitor->is_virtual &&
+            (!ch->dpi_scale_applied || need_virtual_display);
+        if (ch->injector != nullptr) {
+          std::lock_guard ilock(ch->injector_mutex);
+          ch->injector->set_target(InjectorTarget{monitor->left, monitor->top,
+                                                  monitor->width,
+                                                  monitor->height});
+        }
+        cap_opts.monitor_handle = monitor->handle;
+        cap_opts.monitor_device_name = monitor->name;
+      } else {
+        ch->monitor_handle = 0;
+        ch->monitor_device_name.clear();
+        ch->monitor_display_id = 0;
+        if (auto_virtual_display_) {
+          missing_virtual_display = true;
+          ch->capture_error =
+              "无法创建独立虚拟扩展屏：未检测到 Parsec VDD 或 MttVDD "
+              "虚拟屏驱动。请安装驱动后点击「重试」，或切换到手动选择已有物理显示器。";
+          ch->retry_after =
+              std::chrono::steady_clock::now() + std::chrono::seconds(5);
+          ch->retry_after_ns.store(
+              std::chrono::duration_cast<std::chrono::nanoseconds>(
+                  ch->retry_after.time_since_epoch())
+                  .count(),
+              std::memory_order_release);
+        }
+      }
+      ch->capture_work_mode = work_mode;
+      ch->capture_quality_revision = quality_rev;
+      ch->capture_profile = *profile;
+      ch->capture_refresh_hz = target_hz;
+    }
+    if (missing_virtual_display) {
+      append_log("[link " + std::to_string(ch->link_id) +
+                 "] 未检测到虚拟屏驱动，已拒绝占用真实物理显示器，等待安装 "
+                 "Parsec VDD / MttVDD 或切换模式");
+      return;
+    }
+
+    if (active_monitor_handle != 0 &&
+        should_apply_virtual_display_mode(
+            active_monitor_is_virtual, need_virtual_display, active_monitor_w,
+            active_monitor_h, cap_opts.width, cap_opts.height,
+            active_monitor_hz, target_hz_int, prev_hz, target_hz)) {
+      std::string mode_log;
+      if (vdd_.apply_display_mode(active_monitor_handle, cap_opts.width,
+                                  cap_opts.height, target_hz_int, mode_log) &&
+          !mode_log.empty()) {
+        append_log("[link " + std::to_string(ch->link_id) + "] 切换虚拟屏模式" +
+                   mode_log);
+        std::lock_guard lock(mutex_);
+        refresh_monitors_locked();
+        for (const auto& m : monitors_) {
+          if (m.name == monitor_label) {
+            ch->monitor_handle = m.handle;
+            active_monitor_handle = m.handle;
+            cap_opts.monitor_handle = m.handle;
+            if (ch->injector != nullptr) {
+              std::lock_guard ilock(ch->injector_mutex);
+              ch->injector->set_target(
+                  InjectorTarget{m.left, m.top, m.width, m.height});
+            }
+            break;
           }
-          break;
         }
       }
     }
-  }
 
-  // Arrange extended monitor positions BEFORE opening DXGI OutputDuplication:
-  // ChangeDisplaySettingsExW invalidates active duplications with ACCESS_LOST.
-  rearrange_monitors();
-  {
-    std::lock_guard lock(mutex_);
-    if (ch->monitor_handle != 0) {
-      cap_opts.monitor_handle = ch->monitor_handle;
-      cap_opts.monitor_device_name = ch->monitor_device_name;
+    if (need_dpi_scale && active_monitor_handle != 0) {
+      std::string scale_log;
+      if (vdd_.apply_dpi_scale_preset(active_monitor_handle, desired_scale,
+                                      scale_log)) {
+        std::lock_guard lock(mutex_);
+        ch->dpi_scale_applied = true;
+      }
+      if (!scale_log.empty()) {
+        append_log("[link " + std::to_string(ch->link_id) + "] 快捷缩放: " +
+                   scale_log);
+      }
+    }
+
+    // Arrange extended monitor positions BEFORE opening DXGI OutputDuplication:
+    // ChangeDisplaySettingsExW invalidates active duplications with ACCESS_LOST.
+    rearrange_monitors();
+    {
+      std::lock_guard lock(mutex_);
+      if (ch->monitor_handle != 0) {
+        cap_opts.monitor_handle = ch->monitor_handle;
+        cap_opts.monitor_device_name = ch->monitor_device_name;
+      }
     }
   }
 
@@ -393,6 +517,40 @@ const MonitorInfo* HostController::pick_monitor_locked(
   return pick_unused_virtual_monitor(monitors_, used_handles);
 }
 
+const MonitorInfo* HostController::pick_physical_mirror_monitor_locked(
+    const std::shared_ptr<LinkChannel>& target) const {
+  if (monitors_.empty()) {
+    return nullptr;
+  }
+  if (target != nullptr && !target->mirror_source_device_name.empty()) {
+    for (const auto& m : monitors_) {
+      if (!m.is_virtual && m.name == target->mirror_source_device_name) {
+        return &m;
+      }
+    }
+  }
+  for (const auto& m : monitors_) {
+    if (!m.is_virtual && m.primary) {
+      return &m;
+    }
+  }
+  for (const auto& m : monitors_) {
+    if (!m.is_virtual) {
+      return &m;
+    }
+  }
+  return nullptr;
+}
+
+bool HostController::has_physical_monitor_locked() const {
+  for (const auto& m : monitors_) {
+    if (!m.is_virtual) {
+      return true;
+    }
+  }
+  return false;
+}
+
 DisplayPosition HostController::default_position_for_new_channel_locked(
     const std::string& device_id) const {
   if (!device_id.empty()) {
@@ -423,7 +581,9 @@ void HostController::rearrange_monitors() {
     std::lock_guard lock(mutex_);
     for (const auto& [id, ch] : channels_) {
       (void)id;
-      if (ch->monitor_handle != 0) {
+      if (ch->monitor_handle != 0 &&
+          ch->capture_work_mode !=
+              deskmate::protocol::WorkMode::MirrorDisplay) {
         placements.emplace_back(ch->monitor_handle,
                                 static_cast<int>(ch->position));
       }

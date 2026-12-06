@@ -164,6 +164,104 @@ void HostController::set_link_position(std::uint64_t link_id,
   rearrange_monitors();
 }
 
+void HostController::set_link_work_mode(std::uint64_t link_id,
+                                        deskmate::protocol::WorkMode mode) {
+  std::shared_ptr<LinkChannel> ch;
+  {
+    std::lock_guard lock(mutex_);
+    auto it = channels_.find(link_id);
+    if (it == channels_.end()) {
+      return;
+    }
+    ch = it->second;
+    refresh_monitors_locked();
+    if (ch->session != nullptr) {
+      ch->session->set_mirror_available(has_physical_monitor_locked());
+    }
+  }
+  if (ch == nullptr || ch->session == nullptr) {
+    return;
+  }
+  const auto status = ch->session->set_work_mode(mode);
+  if (status == deskmate::protocol::SessionCommandStatus::Ok) {
+    ch->capture_dirty.store(true, std::memory_order_release);
+    {
+      std::lock_guard wlock(ch->wake_mutex);
+      ch->wakeup = true;
+    }
+    wake_channel(ch);
+    append_log("[link " + std::to_string(link_id) + "] 切换工作模式 -> " +
+               std::string(deskmate::protocol::work_mode_name(mode)));
+  } else {
+    append_log("[link " + std::to_string(link_id) + "] 切换工作模式失败 (" +
+               std::string(deskmate::protocol::work_mode_name(mode)) + ")");
+  }
+}
+
+void HostController::set_link_scale_preset(std::uint64_t link_id,
+                                           DisplayScalePreset preset) {
+  std::uintptr_t handle = 0;
+  bool is_extended = false;
+  {
+    std::lock_guard lock(mutex_);
+    auto it = channels_.find(link_id);
+    if (it == channels_.end()) {
+      return;
+    }
+    auto& ch = it->second;
+    ch->scale_preset = preset;
+    ch->dpi_scale_applied = false;
+    if (!ch->device_id.empty()) {
+      store_.set_scale_preset(ch->device_id, preset);
+    }
+    handle = ch->monitor_handle;
+    is_extended = ch->session != nullptr &&
+                  ch->session->work_mode() ==
+                      deskmate::protocol::WorkMode::ExtendedDisplay;
+  }
+  if (is_extended && handle != 0) {
+    std::string log_out;
+    if (vdd_.apply_dpi_scale_preset(handle, preset, log_out)) {
+      std::lock_guard lock(mutex_);
+      if (auto it = channels_.find(link_id); it != channels_.end()) {
+        it->second->dpi_scale_applied = true;
+      }
+    }
+    if (!log_out.empty()) {
+      append_log("[link " + std::to_string(link_id) + "] 快捷缩放: " + log_out);
+    }
+  }
+}
+
+void HostController::set_link_mirror_source(
+    std::uint64_t link_id, const std::string& monitor_device_name) {
+  std::shared_ptr<LinkChannel> ch;
+  bool in_mirror = false;
+  {
+    std::lock_guard lock(mutex_);
+    auto it = channels_.find(link_id);
+    if (it == channels_.end()) {
+      return;
+    }
+    ch = it->second;
+    ch->mirror_source_device_name = monitor_device_name;
+    if (!ch->device_id.empty()) {
+      store_.set_mirror_source(ch->device_id, monitor_device_name);
+    }
+    in_mirror = ch->session != nullptr &&
+                ch->session->work_mode() ==
+                    deskmate::protocol::WorkMode::MirrorDisplay;
+  }
+  if (ch != nullptr && in_mirror) {
+    ch->capture_dirty.store(true, std::memory_order_release);
+    {
+      std::lock_guard wlock(ch->wake_mutex);
+      ch->wakeup = true;
+    }
+    wake_channel(ch);
+  }
+}
+
 void HostController::apply_display_layout(
     const std::vector<MonitorPlacement>& placements) {
   if (placements.empty()) {
@@ -352,6 +450,41 @@ void HostController::bind_winusb_driver() {
       if (discovery_ != nullptr) {
         discovery_->clear_cooldowns();
       }
+      notify_device_change();
+    }
+  }).detach();
+}
+
+void HostController::install_usbdk_driver() {
+  {
+    std::lock_guard lock(mutex_);
+    if (usbdk_installing_) {
+      return;
+    }
+    usbdk_installing_ = true;
+    usbdk_install_message_ = "正在请求管理员权限并安装 UsbDk 驱动…";
+  }
+  append_log("[driver] 启动随附 UsbDk MSI 安装程序");
+  std::thread([this]() {
+    const UsbDkInstallResult res = run_usbdk_installer();
+    if (res.ok) {
+      // Allow the UsbDk kernel service a brief settle window before hot-reloading
+      // the libusb discovery context with LIBUSB_OPTION_USE_USBDK.
+      std::this_thread::sleep_for(std::chrono::milliseconds(800));
+    }
+    {
+      std::lock_guard lock(mutex_);
+      usbdk_installing_ = false;
+      usbdk_install_message_ = res.message;
+      if (res.ok) {
+        driver_missing_ = false;
+        candidate_driver_missing_ = false;
+        driver_hint_.clear();
+      }
+    }
+    append_log("[driver] " + res.message);
+    if (res.ok) {
+      discovery_reload_requested_.store(true, std::memory_order_release);
       notify_device_change();
     }
   }).detach();

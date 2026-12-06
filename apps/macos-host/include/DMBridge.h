@@ -63,8 +63,21 @@ void dm_bridge_set_host_name(DMBridge *bridge, const char *host_name);
 void dm_bridge_set_host_capabilities(DMBridge *bridge, uint8_t host_os,
                                      uint8_t trackpad_backend,
                                      uint16_t input_capabilities);
+/* Updates whether MirrorDisplay is available (i.e. at least one physical display is online). */
+void dm_bridge_set_mirror_available(DMBridge *bridge, int32_t available);
 /* Returns the active WorkMode (1=ExtendedDisplay, 2=KeyboardTrackpad, 3=MirrorDisplay). */
 int32_t dm_bridge_link_work_mode(DMBridge *bridge, uint64_t link_id);
+/* Host-initiated work mode switch on `link_id`. Returns 0 on success, 1 if duplicate, negative on error/unavailable. */
+int32_t dm_bridge_set_link_work_mode(DMBridge *bridge, uint64_t link_id, int32_t mode);
+/* Reads the latest client-configured stream quality preset (0=Standard, 1=TextSharp), max bitrate Mbps (0=Auto), and monotonic revision. */
+int32_t dm_bridge_link_stream_quality(DMBridge *bridge, uint64_t link_id,
+                                      int32_t *preset_out,
+                                      int32_t *max_bitrate_mbps_out,
+                                      uint64_t *revision_out);
+/* Requests a live session resolution/refresh reconfiguration on `link_id` (e.g. for MirrorDisplay proportional fit). Returns 1 if initiated, 0 otherwise. */
+int32_t dm_bridge_request_resolution_for_link(DMBridge *bridge, uint64_t link_id,
+                                              int32_t width, int32_t height,
+                                              int32_t refresh_hz);
 
 /* Queues one Annex-B access unit. Safe to call from any thread. */
 int32_t dm_bridge_submit_video(DMBridge *bridge, const uint8_t *data, size_t size,

@@ -63,6 +63,18 @@ class SessionLink final : public LinkSession {
       const override;
   [[nodiscard]] int max_supported_refresh_hz() const override;
   [[nodiscard]] int request_refresh_hz_reconfigure(int target_hz) override;
+  [[nodiscard]] deskmate::protocol::WorkMode work_mode() const override;
+  void set_mirror_available(bool available) override;
+  [[nodiscard]] deskmate::protocol::SessionCommandStatus set_work_mode(
+      deskmate::protocol::WorkMode mode) override;
+  [[nodiscard]] deskmate::protocol::StreamQualityMessage stream_quality()
+      const override;
+  [[nodiscard]] std::uint64_t stream_quality_revision() const override;
+  [[nodiscard]] bool request_resolution_reconfigure(
+      std::uint16_t width, std::uint16_t height,
+      std::uint16_t refresh_hz) override;
+  [[nodiscard]] std::pair<std::uint16_t, std::uint16_t> peer_max_resolution()
+      const override;
 
   [[nodiscard]] bool has_pending_output() const override;
   [[nodiscard]] bool video_congested() const override;
@@ -114,6 +126,7 @@ class SessionLink final : public LinkSession {
   std::uint16_t hz_;
   bool allow_hevc_;
   std::atomic<bool> accept_device_resolution_;
+  std::atomic<bool> mirror_available_{true};
   std::unique_ptr<LinkTransport> transport_;
   deskmate::protocol::SteadyClock clock_;
   std::unique_ptr<Boundary> boundary_;

@@ -365,8 +365,17 @@ float StudioWindowController::draw_topology_card(const RenderTarget& t, float x,
     refresh_now();
   });
 
-  // Floating bottom-left status capsule inside the topology stage (Optional A)
+  // Floating bottom-left status capsule + HiDPI quick scale pill
   if (active_sel != nullptr) {
+    const ActiveSessionView* sel_session = nullptr;
+    if (active_sel->link_id != 0) {
+      for (const auto& s : state_.active_sessions) {
+        if (s.link_id == active_sel->link_id) {
+          sel_session = &s;
+          break;
+        }
+      }
+    }
     std::string spec_txt;
     if (topo_dragging_group_) {
       spec_txt = "正在整体移动 " + std::to_string(topo_drag_group_ids_.size()) +
@@ -382,11 +391,29 @@ float StudioWindowController::draw_topology_card(const RenderTarget& t, float x,
       spec_txt = std::to_string(active_sel->pixel_width) + "×" +
                  std::to_string(active_sel->pixel_height) + " @ " +
                  std::to_string(active_sel->refresh_hz) + "Hz";
+      if (sel_session != nullptr) {
+        if (sel_session->quality_preset ==
+            deskmate::protocol::StreamQualityPreset::TextSharp) {
+          spec_txt += " · 文字清晰";
+        }
+        if (sel_session->max_bitrate_mbps > 0) {
+          spec_txt +=
+              " · " + std::to_string(sel_session->max_bitrate_mbps) + "M";
+        }
+      }
     }
     const std::string pill_txt =
         "#" + std::to_string(active_sel->index_number) + " " +
         active_sel->name + " · " + spec_txt;
-    const float max_pw = std::max(140.0F, w - 28.0F);
+    const bool show_scale_pill =
+        sel_session != nullptr && active_sel->is_deskmate_virtual &&
+        !active_sel->is_ghost_preview &&
+        sel_session->work_mode ==
+            deskmate::protocol::WorkMode::ExtendedDisplay &&
+        w >= 460.0F;
+    const float scale_pill_w = show_scale_pill ? 196.0F : 0.0F;
+    const float max_pw = std::max(
+        140.0F, w - 28.0F - (show_scale_pill ? (scale_pill_w + 8.0F) : 0.0F));
     const float pill_w = std::min(
         max_pw, std::ceil(res_.measure(pill_txt, f_ui_11_.Get()).width) + 34.0F);
     const float pill_h = 28.0F;
@@ -413,6 +440,44 @@ float StudioWindowController::draw_topology_card(const RenderTarget& t, float x,
         f_ui_11_.Get(),
         (topo_dragging_group_ || topo_swap_preview_) ? p.accent : p.ink,
         DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
+
+    if (show_scale_pill) {
+      const D2D1_RECT_F sc_r =
+          D2D1::RectF(sp_r.right + 8.0F, py,
+                      sp_r.right + 8.0F + scale_pill_w, py + pill_h);
+      t.fill_round(D2D1::RectF(sc_r.left, sc_r.top + 2.0F, sc_r.right,
+                               sc_r.bottom + 3.0F),
+                   pill_h * 0.5F,
+                   D2D1::ColorF(0.0F, 0.0F, 0.0F, p.dark ? 0.28F : 0.05F));
+      t.fill_round(sc_r, pill_h * 0.5F, p.surface);
+      t.stroke_round(sc_r, pill_h * 0.5F, p.hairline, 1.0F);
+      const DisplayScalePreset presets[3] = {DisplayScalePreset::LargerText,
+                                             DisplayScalePreset::Standard,
+                                             DisplayScalePreset::MoreSpace};
+      const char* labels[3] = {"较大文字", "默认", "更多空间"};
+      const float inner_w = (scale_pill_w - 8.0F) / 3.0F;
+      for (int i = 0; i < 3; ++i) {
+        const D2D1_RECT_F seg =
+            D2D1::RectF(sc_r.left + 4.0F + inner_w * static_cast<float>(i),
+                        sc_r.top + 3.0F,
+                        sc_r.left + 4.0F + inner_w * static_cast<float>(i + 1),
+                        sc_r.bottom - 3.0F);
+        const bool active = (sel_session->scale_preset == presets[i]);
+        if (active) {
+          t.fill_round(seg, (pill_h - 6.0F) * 0.5F, p.accent_soft);
+        } else if (t.is_hovered(seg)) {
+          t.fill_round(seg, (pill_h - 6.0F) * 0.5F, p.row_hover);
+        }
+        t.draw_text(labels[i], seg, active ? f_ui_10_b_.Get() : f_ui_10_.Get(),
+                    active ? p.accent : p.ink_secondary,
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        t.add_hit(seg, [this, lid = sel_session->link_id, pr = presets[i]] {
+          controller_.set_link_scale_preset(lid, pr);
+          refresh_now();
+        });
+      }
+    }
   }
 
   main_rt_->PopAxisAlignedClip();
@@ -512,21 +577,37 @@ float StudioWindowController::draw_home_canvas_pane(const RenderTarget& t,
                         }, 94.0F);
     y += 72.0F;
   } else if (state_.driver_missing && state_.active_sessions.empty()) {
+    const bool suggest_usbdk =
+        state_.candidate_driver_missing && !state_.usbdk_installed;
+    const bool bundled_usbdk = state_.has_bundled_usbdk || has_bundled_usbdk();
     const bool has_helper = state_.has_wdi_bind_helper;
     const bool bundled_zadig = has_bundled_zadig();
+    std::string title;
     std::string hint;
-    if (!state_.winusb_bind_message.empty()) {
-      hint = state_.winusb_bind_message;
-    } else if (has_helper) {
-      hint =
-          "检测到设备已进入 AOA 模式但缺少 WinUSB 驱动，点击「一键绑定 WinUSB」即可自动完成配置（仅作用于 18D1:2D0x 配件接口）。";
-    } else if (!state_.driver_hint.empty()) {
-      hint = state_.driver_hint;
+    if (suggest_usbdk) {
+      title = "需要开启 USB 调试或安装 UsbDk 驱动";
+      if (!state_.usbdk_install_message.empty()) {
+        hint = state_.usbdk_install_message;
+      } else {
+        hint =
+            "检测到安卓设备处于常规 USB 模式（如 MIDI/MTP/仅充电）。可在手机上打开「USB 调试」立即连接，或点击「一键安装 UsbDk」实现免调试即插即用。";
+      }
     } else {
-      hint =
-          "请用 Zadig 为 Android Accessory (18D1:2D0x) 接口安装 WinUSB 驱动，或安装 UsbDk 后重试。";
+      title = "需要绑定 WinUSB 驱动以接管 AOA 接口";
+      if (!state_.winusb_bind_message.empty()) {
+        hint = state_.winusb_bind_message;
+      } else if (has_helper) {
+        hint =
+            "检测到设备已进入 AOA 模式但缺少 WinUSB 驱动，点击「一键绑定 WinUSB」即可自动完成配置（仅作用于 18D1:2D0x 配件接口）。";
+      } else if (!state_.driver_hint.empty()) {
+        hint = state_.driver_hint;
+      } else {
+        hint =
+            "请用 Zadig 为 Android Accessory (18D1:2D0x) 接口安装 WinUSB 驱动，或安装 UsbDk 后重试。";
+      }
     }
-    const float btn_reserve = has_helper ? 236.0F : 216.0F;
+    const float btn_reserve =
+        (suggest_usbdk || has_helper) ? 236.0F : 216.0F;
     const float hint_h = std::max(
         22.0F,
         std::ceil(res_.measure(hint, f_ui_11_.Get(),
@@ -535,7 +616,7 @@ float StudioWindowController::draw_home_canvas_pane(const RenderTarget& t,
     const float card_h = std::max(68.0F, 38.0F + hint_h);
     const D2D1_RECT_F c = D2D1::RectF(x, y, x + w, y + card_h);
     t.fill_round(c, 18.0F, p.warning_wash);
-    t.draw_text("需要绑定 WinUSB 驱动以接管 AOA 接口",
+    t.draw_text(title,
                 D2D1::RectF(x + 16.0F, y + 10.0F, x + w - btn_reserve, y + 28.0F),
                 f_ui_12_b_.Get(), p.ink);
     t.draw_text(hint,
@@ -543,7 +624,30 @@ float StudioWindowController::draw_home_canvas_pane(const RenderTarget& t,
                             y + card_h - 8.0F),
                 f_ui_11_.Get(), p.ink_secondary);
     const float btn_y = y + (card_h - 30.0F) * 0.5F;
-    if (has_helper) {
+    if (suggest_usbdk) {
+      draw_secondary_button(t, x + w - 222.0F, btn_y, "重试", f_ui_11_.Get(),
+                            [this] {
+                              controller_.retry();
+                              refresh_now();
+                            }, 62.0F);
+      draw_primary_button(
+          t, x + w - 152.0F, btn_y - 1.0F,
+          state_.usbdk_installing
+              ? "安装中…"
+              : (bundled_usbdk ? "一键安装 UsbDk" : "获取 UsbDk"),
+          f_ui_11_b_.Get(),
+          [this, bundled_usbdk] {
+            if (bundled_usbdk) {
+              if (!state_.usbdk_installing) {
+                controller_.install_usbdk_driver();
+                refresh_now();
+              }
+            } else {
+              launch_usbdk_web();
+            }
+          },
+          136.0F);
+    } else if (has_helper) {
       draw_secondary_button(t, x + w - 222.0F, btn_y, "重试", f_ui_11_.Get(),
                             [this] {
                               controller_.retry();

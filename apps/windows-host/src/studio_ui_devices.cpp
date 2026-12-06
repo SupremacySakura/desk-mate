@@ -247,7 +247,11 @@ float StudioWindowController::draw_home_sidebar(const RenderTarget& t, float x,
       }
 
       const std::string sub_txt =
-          s.streaming ? display_position_short_label(s.position) : s.badge;
+          s.streaming
+              ? (s.work_mode == deskmate::protocol::WorkMode::MirrorDisplay
+                     ? std::string("镜像主屏")
+                     : display_position_short_label(s.position))
+              : s.badge;
       t.draw_text(sub_txt,
                   D2D1::RectF(sub_x, y + 30.0F, row_x + row_w - right_reserve,
                               y + 48.0F),
@@ -277,6 +281,11 @@ float StudioWindowController::draw_home_sidebar(const RenderTarget& t, float x,
           (paired != nullptr && paired->preferred_position.has_value())
               ? paired->preferred_position
               : std::optional<DisplayPosition>(s.position);
+      mstate.work_mode = s.work_mode;
+      mstate.scale_preset = s.scale_preset;
+      mstate.mirror_source_device_name = s.mirror_source_device_name;
+      mstate.quality_preset = s.quality_preset;
+      mstate.max_bitrate_mbps = s.max_bitrate_mbps;
       mstate.active_link_id = s.link_id;
       mstate.can_reconnect = false;
       mstate.anchor_rect = menu_r;
@@ -508,11 +517,27 @@ void StudioWindowController::draw_device_dropdown_overlay(const RenderTarget& t,
   const DeviceMenuState m = *open_device_menu_;
   const bool is_online = (m.active_link_id != 0);
   const bool has_id = !m.device_id.empty();
+  const bool is_mirror =
+      m.work_mode == deskmate::protocol::WorkMode::MirrorDisplay;
+  const bool show_mirror_sources =
+      is_online && is_mirror && state_.physical_displays.size() >= 2;
 
-  const float panel_w = 204.0F;
+  const float panel_w = 216.0F;
   float est_h = 12.0F;
   if (is_online) {
-    est_h += 54.0F + 9.0F + 30.0F;  // pos pills + div + disconnect
+    est_h += 54.0F + 9.0F;  // work mode pills + div
+    if (is_mirror) {
+      if (show_mirror_sources) {
+        est_h += 20.0F +
+                 30.0F * static_cast<float>(state_.physical_displays.size()) +
+                 9.0F;
+      }
+    } else {
+      est_h += 54.0F + 9.0F;  // pos pills + div
+      est_h += 54.0F + 9.0F;  // HiDPI scale pills + div
+    }
+    est_h += 24.0F + 9.0F;  // read-only quality badge + div
+    est_h += 30.0F;         // disconnect
     if (has_id) est_h += 9.0F;
   } else {
     if (m.can_reconnect) est_h += 30.0F + 9.0F;
@@ -614,7 +639,7 @@ void StudioWindowController::draw_device_dropdown_overlay(const RenderTarget& t,
                 D2D1::RectF(ix + 22.0F, cy, ix + iw - 8.0F, cy + 28.0F),
                 f_ui_11_.Get(), tone == Tone::Danger ? p.danger : p.ink,
                 DWRITE_TEXT_ALIGNMENT_LEADING,
-                DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
     t.add_hit(rr, [this, on_click] {
       close_device_dropdown();
       on_click();
@@ -623,15 +648,124 @@ void StudioWindowController::draw_device_dropdown_overlay(const RenderTarget& t,
   };
 
   if (is_online) {
-    draw_pos_pills("副屏方位", false, m.preferred_position,
-                   [this, lid = m.active_link_id](
-                       std::optional<DisplayPosition> pos) {
-                     if (pos.has_value()) {
-                       controller_.set_link_position(lid, *pos);
-                       refresh_now();
-                     }
-                   });
+    // Work mode switcher: 扩展副屏 / 镜像主屏
+    t.draw_text("显示模式", D2D1::RectF(ix + 6.0F, cy, ix + iw, cy + 16.0F),
+                f_ui_10_.Get(), p.ink_muted);
+    cy += 20.0F;
+    const D2D1_RECT_F wm_track =
+        D2D1::RectF(ix + 4.0F, cy, ix + iw - 4.0F, cy + 30.0F);
+    t.fill_round(wm_track, 8.0F, p.subtle);
+    const float wm_pw = (iw - 8.0F - 8.0F) * 0.5F;
+    const deskmate::protocol::WorkMode modes[2] = {
+        deskmate::protocol::WorkMode::ExtendedDisplay,
+        deskmate::protocol::WorkMode::MirrorDisplay};
+    const char* mode_labels[2] = {"扩展副屏", "镜像主屏"};
+    for (int i = 0; i < 2; ++i) {
+      const float bx = ix + 7.0F + static_cast<float>(i) * (wm_pw + 2.0F);
+      const D2D1_RECT_F pr =
+          D2D1::RectF(bx, cy + 3.0F, bx + wm_pw, cy + 27.0F);
+      const bool active = (m.work_mode == modes[i]);
+      if (active) {
+        t.fill_round(pr, 6.0F, p.seg_thumb);
+      } else if (t.is_hovered(pr)) {
+        t.fill_round(pr, 6.0F, p.row_hover);
+      }
+      t.draw_text(mode_labels[i], pr, active ? f_ui_10_b_.Get() : f_ui_10_.Get(),
+                  active ? p.ink : p.ink_secondary,
+                  DWRITE_TEXT_ALIGNMENT_CENTER,
+                  DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+      t.add_hit(pr, [this, lid = m.active_link_id, md = modes[i]] {
+        controller_.set_link_work_mode(lid, md);
+        close_device_dropdown();
+        refresh_now();
+      });
+    }
+    cy += 34.0F;
     draw_divider();
+
+    if (is_mirror) {
+      if (show_mirror_sources) {
+        t.draw_text("镜像源屏幕", D2D1::RectF(ix + 6.0F, cy, ix + iw, cy + 16.0F),
+                    f_ui_10_.Get(), p.ink_muted);
+        cy += 20.0F;
+        for (const auto& phys : state_.physical_displays) {
+          const bool picked =
+              (!m.mirror_source_device_name.empty()
+                   ? (phys.name == m.mirror_source_device_name)
+                   : phys.primary);
+          draw_row(phys.title, picked ? Tone::Accent : Tone::Neutral,
+                   [this, lid = m.active_link_id, name = phys.name] {
+                     controller_.set_link_mirror_source(lid, name);
+                     refresh_now();
+                   });
+        }
+        draw_divider();
+      }
+    } else {
+      draw_pos_pills("副屏方位", false, m.preferred_position,
+                     [this, lid = m.active_link_id](
+                         std::optional<DisplayPosition> pos) {
+                       if (pos.has_value()) {
+                         controller_.set_link_position(lid, *pos);
+                         refresh_now();
+                       }
+                     });
+      draw_divider();
+
+      // HiDPI quick scale pills
+      t.draw_text("文字缩放", D2D1::RectF(ix + 6.0F, cy, ix + iw, cy + 16.0F),
+                  f_ui_10_.Get(), p.ink_muted);
+      cy += 20.0F;
+      const D2D1_RECT_F sc_track =
+          D2D1::RectF(ix + 4.0F, cy, ix + iw - 4.0F, cy + 30.0F);
+      t.fill_round(sc_track, 8.0F, p.subtle);
+      const float sc_pw = (iw - 8.0F - 10.0F) / 3.0F;
+      const DisplayScalePreset sc_presets[3] = {
+          DisplayScalePreset::LargerText, DisplayScalePreset::Standard,
+          DisplayScalePreset::MoreSpace};
+      const char* sc_labels[3] = {"较大", "默认", "更多"};
+      for (int i = 0; i < 3; ++i) {
+        const float bx = ix + 7.0F + static_cast<float>(i) * (sc_pw + 2.0F);
+        const D2D1_RECT_F pr =
+            D2D1::RectF(bx, cy + 3.0F, bx + sc_pw, cy + 27.0F);
+        const bool active = (m.scale_preset == sc_presets[i]);
+        if (active) {
+          t.fill_round(pr, 6.0F, p.seg_thumb);
+        } else if (t.is_hovered(pr)) {
+          t.fill_round(pr, 6.0F, p.row_hover);
+        }
+        t.draw_text(sc_labels[i], pr,
+                    active ? f_ui_10_b_.Get() : f_ui_10_.Get(),
+                    active ? p.ink : p.ink_secondary,
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        t.add_hit(pr, [this, lid = m.active_link_id, pr_val = sc_presets[i]] {
+          controller_.set_link_scale_preset(lid, pr_val);
+          close_device_dropdown();
+          refresh_now();
+        });
+      }
+      cy += 34.0F;
+      draw_divider();
+    }
+
+    // Read-only stream quality indicator (configured on mobile client)
+    const std::string q_label =
+        std::string("画质：") +
+        (m.quality_preset == deskmate::protocol::StreamQualityPreset::TextSharp
+             ? "文字清晰"
+             : "标准") +
+        " · " +
+        (m.max_bitrate_mbps > 0
+             ? (std::to_string(m.max_bitrate_mbps) + " Mbps")
+             : std::string("自动码率"));
+    t.draw_text(q_label,
+                D2D1::RectF(ix + 8.0F, cy, ix + iw - 8.0F, cy + 22.0F),
+                f_ui_10_.Get(), p.ink_muted, DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
+    cy += 24.0F;
+    draw_divider();
+
     draw_row("断开当前连接", Tone::Neutral, [this, lid = m.active_link_id] {
       controller_.disconnect_link(lid);
       refresh_now();

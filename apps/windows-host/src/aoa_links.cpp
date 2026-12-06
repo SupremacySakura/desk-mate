@@ -70,9 +70,13 @@ void SessionLink::start_new_session(std::uint32_t video_stream_id,
       deskmate::protocol::kInputCapHidKeyboard |
           deskmate::protocol::kInputCapConsumerKeys |
           deskmate::protocol::kInputCapTrackpadSurface |
-          deskmate::protocol::kInputCapTouchBar};
+          deskmate::protocol::kInputCapTouchBar |
+          deskmate::protocol::kInputCapMirrorDisplay |
+          deskmate::protocol::kInputCapStreamQuality};
   auto next = std::make_unique<deskmate::protocol::HostSession>(
       *transport_, clock_, std::move(cfg), boundary_.get());
+  next->set_mirror_available(
+      mirror_available_.load(std::memory_order_acquire));
   next->start();
   std::lock_guard lock(session_mutex_);
   capture_intent_.store(false, std::memory_order_release);
@@ -110,7 +114,7 @@ std::string SessionLink::negotiated_summary() const {
   if (session_ == nullptr) {
     return "none";
   }
-  const auto& stream = session_->negotiated_stream();
+  const auto& stream = session_->active_video_stream();
   if (!stream.has_value()) {
     return "none";
   }
@@ -131,7 +135,7 @@ SessionLink::negotiated_profile() const {
   if (session_ == nullptr) {
     return std::nullopt;
   }
-  const auto& stream = session_->negotiated_stream();
+  const auto& stream = session_->active_video_stream();
   if (!stream.has_value()) {
     return std::nullopt;
   }
@@ -214,6 +218,96 @@ int SessionLink::request_refresh_hz_reconfigure(int target_hz) {
     return static_cast<int>(best_hz);
   }
   return 0;
+}
+
+deskmate::protocol::WorkMode SessionLink::work_mode() const {
+  std::lock_guard lock(session_mutex_);
+  return session_ != nullptr ? session_->work_mode()
+                             : deskmate::protocol::WorkMode::ExtendedDisplay;
+}
+
+void SessionLink::set_mirror_available(bool available) {
+  mirror_available_.store(available, std::memory_order_release);
+  std::lock_guard lock(session_mutex_);
+  if (session_ != nullptr) {
+    session_->set_mirror_available(available);
+  }
+}
+
+deskmate::protocol::SessionCommandStatus SessionLink::set_work_mode(
+    deskmate::protocol::WorkMode mode) {
+  std::lock_guard lock(session_mutex_);
+  if (session_ == nullptr) {
+    return deskmate::protocol::SessionCommandStatus::InvalidState;
+  }
+  return session_->set_work_mode(mode);
+}
+
+deskmate::protocol::StreamQualityMessage SessionLink::stream_quality() const {
+  std::lock_guard lock(session_mutex_);
+  return session_ != nullptr ? session_->stream_quality()
+                             : deskmate::protocol::StreamQualityMessage{};
+}
+
+std::uint64_t SessionLink::stream_quality_revision() const {
+  std::lock_guard lock(session_mutex_);
+  return session_ != nullptr ? session_->stream_quality_revision() : 0;
+}
+
+bool SessionLink::request_resolution_reconfigure(std::uint16_t width,
+                                                 std::uint16_t height,
+                                                 std::uint16_t refresh_hz) {
+  if (width < 2 || height < 2) {
+    return false;
+  }
+  std::lock_guard lock(session_mutex_);
+  if (session_ == nullptr ||
+      session_->state() != deskmate::protocol::SessionState::Streaming) {
+    return false;
+  }
+  const auto& negotiated = session_->negotiated_stream();
+  if (!negotiated.has_value()) {
+    return false;
+  }
+  deskmate::protocol::StreamProfile next_profile = negotiated->profile;
+  next_profile.resolution.width = width;
+  next_profile.resolution.height = height;
+  if (refresh_hz > 0) {
+    next_profile.resolution.refresh_hz = refresh_hz;
+  }
+  if (next_profile == negotiated->profile) {
+    return true;
+  }
+  std::uint32_t next_stream_id = random_nonzero_u32();
+  if (next_stream_id == negotiated->video_stream_id) {
+    next_stream_id = (next_stream_id ^ 0x5A5A5A5AU) | 1U;
+  }
+  const std::uint32_t next_config_id = ++next_config_id_;
+  return session_->reconfigure(next_profile, next_config_id, next_stream_id) ==
+         deskmate::protocol::SessionCommandStatus::Ok;
+}
+
+std::pair<std::uint16_t, std::uint16_t> SessionLink::peer_max_resolution()
+    const {
+  std::lock_guard lock(session_mutex_);
+  if (session_ == nullptr) {
+    return {0, 0};
+  }
+  std::uint16_t max_w = 0;
+  std::uint16_t max_h = 0;
+  if (const auto& peer = session_->peer_capabilities(); peer.has_value()) {
+    for (const auto& res : peer->resolutions) {
+      if (res.width > max_w) max_w = res.width;
+      if (res.height > max_h) max_h = res.height;
+    }
+  }
+  if (max_w == 0 || max_h == 0) {
+    if (const auto& neg = session_->negotiated_stream(); neg.has_value()) {
+      max_w = neg->profile.resolution.width;
+      max_h = neg->profile.resolution.height;
+    }
+  }
+  return {max_w, max_h};
 }
 
 LinkStats SessionLink::stats() const {

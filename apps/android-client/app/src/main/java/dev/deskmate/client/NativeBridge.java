@@ -49,6 +49,9 @@ final class NativeBridge {
 
     static native boolean setWorkMode(long handle, int mode);
 
+    static native boolean setStreamQuality(long handle, int preset,
+                                           int maxBitrateMbps);
+
     static native boolean sendInput(long handle, int kind, int pointerId,
                                     int flags, float x, float y, float dx,
                                     float dy, int keycode);

@@ -81,6 +81,7 @@ class AccessoryIo final : public deskmate::protocol::ByteIo {
   std::atomic<bool> hung_up_{false};
   std::atomic<bool> async_reader_{false};
   std::atomic<bool> stop_reader_{false};
+  std::atomic<bool> reader_exited_{false};
   std::atomic<int> read_permits_{0};
   std::atomic<std::size_t> read_size_{16U * 1024U};
   std::atomic<std::uint64_t> bytes_read_{0};

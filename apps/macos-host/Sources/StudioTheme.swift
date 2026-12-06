@@ -577,7 +577,6 @@ struct PlatformGlyph: View {
 struct SpatialDisplayArrangerView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ObservedObject var interaction: TopologyInteractionModel
-    @State private var refreshHovered = false
     let linked: Bool
     let streaming: Bool
     let position: DisplayPosition
@@ -592,6 +591,7 @@ struct SpatialDisplayArrangerView: View {
     var expandVertically: Bool = false
     let onSelectPosition: (DisplayPosition) -> Void
     var onSelectSession: (UInt64) -> Void = { _ in }
+    var onSelectScalePreset: (UInt64, DisplayScalePreset) -> Void = { _, _ in }
     var onApplyLayout: ([(displayID: UInt32, origin: CGPoint)]) -> Void = { _ in }
     var onRefreshDisplays: () -> Void = {}
 
@@ -942,12 +942,12 @@ struct SpatialDisplayArrangerView: View {
                             Text("刷新拓扑")
                                 .font(.system(size: 11.5, weight: .medium))
                         }
-                        .foregroundStyle(refreshHovered ? StudioPalette.ink : StudioPalette.inkSecondary)
+                        .foregroundStyle(interaction.refreshHovered ? StudioPalette.ink : StudioPalette.inkSecondary)
                         .padding(.horizontal, 12)
                         .padding(.vertical, 6.5)
                         .background(
                             Capsule()
-                                .fill(refreshHovered ? StudioPalette.subtleSurface : StudioPalette.cardSurface.opacity(0.94))
+                                .fill(interaction.refreshHovered ? StudioPalette.subtleSurface : StudioPalette.cardSurface.opacity(0.94))
                                 .shadow(color: Color.black.opacity(0.05), radius: 6, x: 0, y: 2)
                         )
                         .overlay(
@@ -958,7 +958,7 @@ struct SpatialDisplayArrangerView: View {
                     }
                     .buttonStyle(StudioPressScaleStyle(reduceMotion: reduceMotion))
                     .onHover { hovering in
-                        refreshHovered = hovering
+                        interaction.refreshHovered = hovering
                     }
                     .help("刷新当前连接的显示器拓扑")
                 }
@@ -986,50 +986,116 @@ struct SpatialDisplayArrangerView: View {
         let isSpecialDrag = !interaction.draggedGroupIDs.isEmpty || interaction.isSwapPreview
         let isVirtualFocus = activeSelectedItem?.isDeskMateVirtual == true
         let dotColor: Color = (isSpecialDrag || isVirtualFocus) ? StudioPalette.accent : StudioPalette.inkMuted
+        let selectedSession: ActiveDisplaySessionState? = {
+            if let lid = activeSelectedItem?.linkID {
+                return sessions.first(where: { $0.linkID == lid })
+            }
+            return nil
+        }()
+        let showScaleControls = (activeSelectedItem?.isDeskMateVirtual == true) &&
+            (activeSelectedItem?.isGhostPreview == false) &&
+            (selectedSession?.workMode == 1)
 
-        HStack(spacing: 7) {
-            Circle()
-                .fill(dotColor)
-                .frame(width: 6, height: 6)
+        HStack(spacing: 8) {
+            HStack(spacing: 7) {
+                Circle()
+                    .fill(dotColor)
+                    .frame(width: 6, height: 6)
 
-            if let sel = activeSelectedItem {
-                Text("#\(sel.indexNumber)")
-                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                    .monospacedDigit()
-                    .foregroundStyle(sel.isDeskMateVirtual ? StudioPalette.accent : StudioPalette.inkMuted)
-
-                Text(sel.name)
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundStyle(StudioPalette.ink)
-                    .lineLimit(1)
-
-                Text("·")
-                    .font(.system(size: 11))
-                    .foregroundStyle(StudioPalette.inkMuted)
-
-                if !interaction.draggedGroupIDs.isEmpty {
-                    Text("正在整体移动 \(interaction.draggedGroupIDs.count) 块屏幕")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(StudioPalette.accent)
-                } else if interaction.isSwapPreview {
-                    Text("松手将交换两块屏幕顺序")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(StudioPalette.accent)
-                } else {
-                    Text(sel.isGhostPreview ? specSummary : sel.resolutionLabel)
-                        .font(.system(size: 11, design: .monospaced))
+                if let sel = activeSelectedItem {
+                    Text("#\(sel.indexNumber)")
+                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
                         .monospacedDigit()
-                        .foregroundStyle(StudioPalette.inkSecondary)
+                        .foregroundStyle(sel.isDeskMateVirtual ? StudioPalette.accent : StudioPalette.inkMuted)
+
+                    Text(sel.name)
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(StudioPalette.ink)
                         .lineLimit(1)
+
+                    Text("·")
+                        .font(.system(size: 11))
+                        .foregroundStyle(StudioPalette.inkMuted)
+
+                    if !interaction.draggedGroupIDs.isEmpty {
+                        Text("正在整体移动 \(interaction.draggedGroupIDs.count) 块屏幕")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(StudioPalette.accent)
+                    } else if interaction.isSwapPreview {
+                        Text("松手将交换两块屏幕顺序")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(StudioPalette.accent)
+                    } else {
+                        Text(sel.isGhostPreview ? specSummary : sel.resolutionLabel)
+                            .font(.system(size: 11, design: .monospaced))
+                            .monospacedDigit()
+                            .foregroundStyle(StudioPalette.inkSecondary)
+                            .lineLimit(1)
+                    }
+                } else {
+                    Text("主屏\(position.shortLabel)")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(StudioPalette.ink)
                 }
-            } else {
-                Text("主屏\(position.shortLabel)")
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(StudioPalette.ink)
+            }
+            .allowsHitTesting(false)
+
+            if let session = selectedSession, session.streaming {
+                let qualityText: String = {
+                    let base = session.qualityPreset == .textSharp ? "文字清晰" : "标准"
+                    if session.maxBitrateMbps > 0 {
+                        return "\(base) · \(session.maxBitrateMbps)M"
+                    }
+                    return base
+                }()
+                Text(qualityText)
+                    .font(.system(size: 10, weight: .medium, design: .monospaced))
+                    .foregroundStyle(session.qualityPreset == .textSharp ? StudioPalette.accent : StudioPalette.inkMuted)
+                    .padding(.horizontal, 6.5)
+                    .padding(.vertical, 2.5)
+                    .background(Capsule().fill(session.qualityPreset == .textSharp ? StudioPalette.accentSoft : StudioPalette.subtleSurface))
+                    .allowsHitTesting(false)
+            }
+
+            if showScaleControls, let session = selectedSession {
+                Rectangle()
+                    .fill(StudioPalette.hairline)
+                    .frame(width: 1, height: 14)
+
+                if session.hiDPICapable {
+                    HStack(spacing: 2) {
+                        ForEach(DisplayScalePreset.allCases) { preset in
+                            let active = (session.scalePreset == preset)
+                            Button {
+                                onSelectScalePreset(session.linkID, preset)
+                            } label: {
+                                Text(preset.shortLabel)
+                                    .font(.system(size: 10.5, weight: active ? .semibold : .medium))
+                                    .foregroundStyle(active ? StudioPalette.ink : StudioPalette.inkSecondary)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 3)
+                                    .background(
+                                        Capsule()
+                                            .fill(active ? StudioPalette.segmentThumb : Color.clear)
+                                    )
+                                    .contentShape(Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .help("HiDPI 缩放：\(preset.label)")
+                        }
+                    }
+                    .padding(2)
+                    .background(Capsule().fill(StudioPalette.subtleSurface))
+                } else {
+                    Text("非 HiDPI")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(StudioPalette.inkMuted)
+                        .help("当前分辨率不支持 HiDPI 缩放")
+                }
             }
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 6.5)
+        .padding(.vertical, 5.5)
         .background(
             Capsule()
                 .fill(StudioPalette.cardSurface.opacity(0.94))
@@ -1039,7 +1105,6 @@ struct SpatialDisplayArrangerView: View {
             Capsule()
                 .stroke(StudioPalette.hairline, lineWidth: 1.0)
         )
-        .allowsHitTesting(false)
     }
 
     @ViewBuilder
@@ -1108,13 +1173,16 @@ struct SpatialDisplayArrangerView: View {
                         if item.isGhostPreview { return "拖动设定方位" }
                         if item.streaming && item.liveFps > 0 { return "\(item.liveFps) FPS" }
                         if item.isDeskMateVirtual { return "USB-C 副屏" }
+                        if !item.mirroredByNames.isEmpty {
+                            return "镜像至 \(item.mirroredByNames.joined(separator: "、"))"
+                        }
                         if item.isPrimary { return "主屏 · \(item.pixelWidth)×\(item.pixelHeight)" }
                         return "\(item.pixelWidth)×\(item.pixelHeight)"
                     }()
                     Text(sub)
                         .font(.system(size: 9.5, weight: .medium, design: .monospaced))
                         .monospacedDigit()
-                        .foregroundStyle((item.isDeskMateVirtual && !item.isGhostPreview && item.streaming) ? StudioPalette.accent : StudioPalette.inkMuted)
+                        .foregroundStyle(((item.isDeskMateVirtual && !item.isGhostPreview && item.streaming) || !item.mirroredByNames.isEmpty) ? StudioPalette.accent : StudioPalette.inkMuted)
                         .lineLimit(1)
                 }
             }

@@ -53,7 +53,7 @@ ProtocolError error(ErrorCode code, ErrorAction action, std::string_view detail)
 bool is_known_control_opcode(std::uint8_t value) {
   const bool core_opcode =
       value >= static_cast<std::uint8_t>(ControlOpcode::ClientHello) &&
-      value <= static_cast<std::uint8_t>(ControlOpcode::SetWorkMode);
+      value <= static_cast<std::uint8_t>(ControlOpcode::SetStreamQuality);
   const bool touch_bar_opcode =
       value >= static_cast<std::uint8_t>(ControlOpcode::TouchBarSubscribe) &&
       value <= static_cast<std::uint8_t>(ControlOpcode::TouchBarAppList);
@@ -404,6 +404,83 @@ Result<SetWorkModeMessage> decode_set_work_mode(
   }
   return Result<SetWorkModeMessage>::success(
       SetWorkModeMessage{static_cast<WorkMode>(body[0]), body[1]});
+}
+
+Result<std::vector<std::uint8_t>> encode_stream_quality(
+    const StreamQualityMessage& message) {
+  const auto preset = static_cast<std::uint8_t>(message.preset);
+  const auto chroma = static_cast<std::uint8_t>(message.chroma_hint);
+  if (preset > static_cast<std::uint8_t>(StreamQualityPreset::TextSharp) ||
+      chroma > static_cast<std::uint8_t>(StreamChromaHint::Prefer444)) {
+    return Result<std::vector<std::uint8_t>>::failure(error(
+        ErrorCode::InvalidLocalArgument, ErrorAction::RejectLocalArgument,
+        "SET_STREAM_QUALITY preset or chroma_hint out of range"));
+  }
+  if (message.max_bitrate_mbps != 0 &&
+      (message.max_bitrate_mbps < kStreamQualityMinBitrateMbps ||
+       message.max_bitrate_mbps > kStreamQualityMaxBitrateMbps)) {
+    return Result<std::vector<std::uint8_t>>::failure(error(
+        ErrorCode::InvalidLocalArgument, ErrorAction::RejectLocalArgument,
+        "SET_STREAM_QUALITY max_bitrate_mbps out of range"));
+  }
+  std::vector<std::uint8_t> out;
+  out.reserve(12);
+  out.push_back(kStreamQualityEncodingVersion);
+  out.push_back(message.flags);
+  out.push_back(preset);
+  out.push_back(chroma);
+  append_u16(out, message.max_bitrate_mbps);
+  append_u16(out, 0);
+  append_u32(out, 0);
+  return Result<std::vector<std::uint8_t>>::success(std::move(out));
+}
+
+Result<StreamQualityMessage> decode_stream_quality(
+    std::span<const std::uint8_t> body) {
+  if (body.size() != 12) {
+    return Result<StreamQualityMessage>::failure(error(
+        ErrorCode::InvalidControlPayload, ErrorAction::DiscardMessage,
+        "SET_STREAM_QUALITY body must be 12 bytes"));
+  }
+  if (body[0] != kStreamQualityEncodingVersion || read_u16(body, 6) != 0 ||
+      read_u32(body, 8) != 0) {
+    return Result<StreamQualityMessage>::failure(error(
+        ErrorCode::InvalidControlPayload, ErrorAction::DiscardMessage,
+        "SET_STREAM_QUALITY invalid version or reserved bytes"));
+  }
+  const std::uint8_t preset = body[2];
+  const std::uint8_t chroma = body[3];
+  const std::uint16_t max_bitrate = read_u16(body, 4);
+  if (preset > static_cast<std::uint8_t>(StreamQualityPreset::TextSharp) ||
+      chroma > static_cast<std::uint8_t>(StreamChromaHint::Prefer444)) {
+    return Result<StreamQualityMessage>::failure(error(
+        ErrorCode::InvalidControlPayload, ErrorAction::DiscardMessage,
+        "SET_STREAM_QUALITY unknown preset or chroma_hint"));
+  }
+  if (max_bitrate != 0 &&
+      (max_bitrate < kStreamQualityMinBitrateMbps ||
+       max_bitrate > kStreamQualityMaxBitrateMbps)) {
+    return Result<StreamQualityMessage>::failure(error(
+        ErrorCode::InvalidControlPayload, ErrorAction::DiscardMessage,
+        "SET_STREAM_QUALITY max_bitrate_mbps out of range"));
+  }
+  StreamQualityMessage msg;
+  msg.flags = body[1];
+  msg.preset = static_cast<StreamQualityPreset>(preset);
+  msg.chroma_hint = static_cast<StreamChromaHint>(chroma);
+  msg.max_bitrate_mbps = max_bitrate;
+  return Result<StreamQualityMessage>::success(msg);
+}
+
+std::string_view stream_quality_preset_name(
+    StreamQualityPreset preset) noexcept {
+  switch (preset) {
+    case StreamQualityPreset::Standard:
+      return "standard";
+    case StreamQualityPreset::TextSharp:
+      return "text_sharp";
+  }
+  return "unknown";
 }
 
 Result<std::vector<std::uint8_t>> encode_touch_bar_subscribe(

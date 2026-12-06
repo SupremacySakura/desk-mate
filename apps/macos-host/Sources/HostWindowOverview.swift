@@ -109,6 +109,7 @@ extension HostWindow {
                 expandVertically: true,
                 onSelectPosition: setPosition,
                 onSelectSession: selectLink,
+                onSelectScalePreset: setLinkScalePreset,
                 onApplyLayout: applyDisplayLayout,
                 onRefreshDisplays: refreshDisplays
             )

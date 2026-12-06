@@ -35,6 +35,21 @@ struct DisplayModeCandidate {
   int refresh_hz{};
 };
 
+enum class DisplayScalePreset {
+  LargerText = 0,
+  Standard = 1,
+  MoreSpace = 2,
+};
+
+[[nodiscard]] const char* display_scale_preset_id(
+    DisplayScalePreset preset) noexcept;
+[[nodiscard]] std::optional<DisplayScalePreset> display_scale_preset_from_id(
+    const std::string& id) noexcept;
+[[nodiscard]] std::string display_scale_preset_label(DisplayScalePreset preset);
+[[nodiscard]] int compute_dpi_relative_step(DisplayScalePreset preset,
+                                            int min_relative,
+                                            int max_relative) noexcept;
+
 // Case-insensitive match for common Windows virtual display adapter/driver names
 // (Parsec VDD, MttVDD / Virtual Display Driver, IddSampleDriver, SudoMaker, etc.).
 [[nodiscard]] bool is_virtual_display_adapter_name(
@@ -106,6 +121,8 @@ class VirtualDisplayManager {
                                               std::string& log_out);
   bool apply_display_mode(std::uintptr_t monitor_handle, int width, int height,
                           int refresh_hz, std::string& log_out);
+  bool apply_dpi_scale_preset(std::uintptr_t monitor_handle,
+                              DisplayScalePreset preset, std::string& log_out);
 
   void destroy_display(std::uint64_t link_id);
   void destroy_all();

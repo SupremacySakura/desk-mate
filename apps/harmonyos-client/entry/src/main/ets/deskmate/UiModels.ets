@@ -30,6 +30,11 @@ export interface EngineSnapshot {
   inputSent: number;
   inputRejected: number;
   workMode?: number;
+  workModeRejectionCount?: number;
+  streamQualityPreset?: number;
+  maxBitrateMbps?: number;
+  hostSupportsMirrorDisplay?: boolean;
+  hostSupportsStreamQuality?: boolean;
   hostOs?: string;
   trackpadBackend?: string;
   inputCapabilities?: number;
@@ -83,6 +88,40 @@ export const CODEC_OPTIONS: Array<CodecOption> = [
   { value: 'hevc', title: 'HEVC', subtitle: 'H.265' },
   { value: 'h264', title: 'H.264', subtitle: 'AVC' }
 ];
+
+export const STREAM_QUALITY_OPTIONS: Array<RefreshOption> = [
+  { value: 0, title: '标准', subtitle: '低负载流畅' },
+  { value: 1, title: '文字清晰', subtitle: '高码率锐利' }
+];
+
+export const MAX_BITRATE_OPTIONS: Array<RefreshOption> = [
+  { value: 0, title: '自动', subtitle: '按画质自适应' },
+  { value: 15, title: '15 Mbps', subtitle: '省流' },
+  { value: 25, title: '25 Mbps', subtitle: '均衡' },
+  { value: 45, title: '45 Mbps', subtitle: '高清' },
+  { value: 60, title: '60 Mbps', subtitle: '超清' },
+  { value: 80, title: '80 Mbps', subtitle: '极清' }
+];
+
+export function normalizeStreamQualityPreset(value: number): number {
+  return value === 1 ? 1 : 0;
+}
+
+export function streamQualityDisplayName(preset: number): string {
+  return normalizeStreamQualityPreset(preset) === 1 ? '文字清晰' : '标准';
+}
+
+export function normalizeMaxBitrateMbps(value: number): number {
+  if (!Number.isFinite(value) || value <= 0) {
+    return 0;
+  }
+  return Math.min(120, Math.max(5, Math.round(value)));
+}
+
+export function maxBitrateDisplayName(mbps: number): string {
+  const normalized: number = normalizeMaxBitrateMbps(mbps);
+  return normalized === 0 ? '自动' : `${normalized} Mbps`;
+}
 
 export const SAFE_AREA_OPTIONS: Array<CodecOption> = [
   { value: 'auto', title: '自动避让', subtitle: '避开挖孔与四角' },
@@ -236,7 +275,7 @@ export function resolutionDisplayName(
   return found !== undefined ? found.title : '自适应';
 }
 
-export type WorkModeId = 'extend_display' | 'keyboard_trackpad';
+export type WorkModeId = 'extend_display' | 'mirror_display' | 'keyboard_trackpad';
 
 export interface WorkModeItem {
   id: WorkModeId;
@@ -291,6 +330,16 @@ export const WORK_MODE_CATALOG: Array<WorkModeItem> = [
     requiresLandscape: true
   },
   {
+    id: 'mirror_display',
+    title: '镜像主屏',
+    description: '同步显示电脑主屏画面 · 适合演示与共享',
+    tag: '镜像模式',
+    iconName: 'display',
+    primary: false,
+    available: true,
+    requiresLandscape: true
+  },
+  {
     id: 'keyboard_trackpad',
     title: '键盘与触控板',
     description: '上键盘下触控板 · 低功耗键鼠输入与多指手势',
@@ -310,13 +359,15 @@ export function buildWorkModesForState(
   linkState: string,
   frameReady: boolean,
   disconnected: boolean,
-  isPhone: boolean
+  isPhone: boolean,
+  hostSupportsMirrorDisplay: boolean = true
 ): Array<WorkModeItem> {
   const result: Array<WorkModeItem> = [];
   for (let i: number = 0; i < WORK_MODE_CATALOG.length; i++) {
     const item: WorkModeItem = WORK_MODE_CATALOG[i];
     let tag: string = item.tag;
     let description: string = item.description;
+    let available: boolean = item.available;
     if (item.id === 'extend_display') {
       if (linkState === 'error') {
         tag = '需重试';
@@ -330,6 +381,22 @@ export function buildWorkModesForState(
       } else if (linkState === 'connected') {
         tag = '准备中';
         description = '正在同步虚拟屏分辨率与首帧画面';
+      }
+    } else if (item.id === 'mirror_display') {
+      if (linkState === 'error') {
+        tag = '需重试';
+      } else if (disconnected) {
+        tag = '重连可用';
+      } else if (linkState === 'connected' && !hostSupportsMirrorDisplay) {
+        tag = '需更新主机';
+        description = '请升级电脑端桌伴至最新版本以启用镜像主屏';
+        available = false;
+      } else if (frameReady) {
+        tag = isPhone ? '自动横屏' : '镜像模式';
+      } else if (linkState === 'connected') {
+        tag = '准备中';
+      } else {
+        tag = '待连接';
       }
     } else if (item.id === 'keyboard_trackpad') {
       if (linkState === 'error') {
@@ -349,7 +416,7 @@ export function buildWorkModesForState(
       tag: tag,
       iconName: item.iconName,
       primary: item.primary,
-      available: item.available,
+      available: available,
       requiresLandscape: item.requiresLandscape
     });
   }

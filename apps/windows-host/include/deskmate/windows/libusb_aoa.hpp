@@ -226,7 +226,8 @@ class LibusbAoaDiscovery final : public AoaDiscovery {
       bool& driver_missing_out);
   [[nodiscard]] std::unique_ptr<LinkTransport> open_accessory(
       const ScannedUsbDevice& accessory, std::string& error,
-      bool& driver_missing_out);
+      bool& driver_missing_out,
+      deskmate::platform::AoaIdentity* resolved_identity = nullptr);
   [[nodiscard]] bool is_accessory_present(std::uint8_t bus,
                                           std::uint8_t address) const;
   [[nodiscard]] bool is_accessory_present(
@@ -238,6 +239,7 @@ class LibusbAoaDiscovery final : public AoaDiscovery {
                             std::string& driver_hint_out) const;
 
   [[nodiscard]] bool initialized() const { return context_ != nullptr; }
+  [[nodiscard]] bool using_usbdk() const { return using_usbdk_; }
   [[nodiscard]] const std::string& last_error() const { return last_error_; }
 
  private:
@@ -254,6 +256,7 @@ class LibusbAoaDiscovery final : public AoaDiscovery {
       deskmate::platform::AoaIdentity& identity) const;
 
   libusb_context* context_{};
+  bool using_usbdk_{false};
   std::string last_error_;
   mutable std::mutex log_mutex_;
   std::function<void(std::string)> log_callback_;

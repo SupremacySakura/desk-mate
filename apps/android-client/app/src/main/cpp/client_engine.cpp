@@ -140,8 +140,8 @@ class ClientEngine::Boundary final : public deskmate::protocol::DeviceBoundary {
   }
 
   deskmate::protocol::BoundaryResult commit_stream(
-      const deskmate::protocol::StreamProfile& profile, std::uint32_t,
-      std::uint32_t) override {
+      const deskmate::protocol::StreamProfile& profile, std::uint32_t config_id,
+      std::uint32_t video_stream_id) override {
     const std::string codec_label =
         profile.encoder == deskmate::protocol::VideoEncoder::Hevc ? "HEVC"
                                                                   : "H.264";
@@ -155,16 +155,86 @@ class ClientEngine::Boundary final : public deskmate::protocol::DeviceBoundary {
         res_label;
     {
       std::lock_guard lock(owner_.mutex_);
+      if (owner_.active_stream_.has_value() &&
+          (owner_.active_stream_->config_id != config_id ||
+           owner_.active_stream_->video_stream_id != video_stream_id)) {
+        owner_.previous_stream_ = owner_.active_stream_;
+      }
+      owner_.active_stream_ = deskmate::protocol::NegotiatedStream{
+          profile, config_id, video_stream_id};
       owner_.profile_ = prof_label;
       owner_.active_codec_ = codec_label;
       owner_.active_resolution_ = res_label;
       owner_.decoder_config_ = profile;
     }
+    owner_.decoder_release_.store(false, std::memory_order_release);
     owner_.decoder_dirty_.store(true, std::memory_order_release);
     return deskmate::protocol::BoundaryResult::Ok;
   }
 
-  void release_stream(std::uint32_t, std::uint32_t) override {
+  void rollback_stream(std::uint32_t config_id,
+                       std::uint32_t video_stream_id) override {
+    bool restore_previous = false;
+    {
+      std::lock_guard lock(owner_.mutex_);
+      if (!owner_.active_stream_.has_value() ||
+          owner_.active_stream_->config_id != config_id ||
+          owner_.active_stream_->video_stream_id != video_stream_id) {
+        return;
+      }
+      if (owner_.previous_stream_.has_value()) {
+        owner_.active_stream_ = owner_.previous_stream_;
+        owner_.previous_stream_.reset();
+        const auto& prev = owner_.active_stream_->profile;
+        const std::string codec_label =
+            prev.encoder == deskmate::protocol::VideoEncoder::Hevc ? "HEVC"
+                                                                   : "H.264";
+        const std::string res_label =
+            std::to_string(prev.resolution.width) + "x" +
+            std::to_string(prev.resolution.height) + "@" +
+            deskmate::protocol::format_refresh_hz(prev.resolution.refresh_hz);
+        owner_.profile_ =
+            (prev.encoder == deskmate::protocol::VideoEncoder::Hevc ? "hevc "
+                                                                    : "h264 ") +
+            res_label;
+        owner_.active_codec_ = codec_label;
+        owner_.active_resolution_ = res_label;
+        owner_.decoder_config_ = prev;
+        restore_previous = true;
+      } else {
+        owner_.active_stream_.reset();
+        owner_.decoder_config_.reset();
+      }
+    }
+    if (restore_previous) {
+      owner_.decoder_release_.store(false, std::memory_order_release);
+      owner_.decoder_dirty_.store(true, std::memory_order_release);
+    } else {
+      owner_.decoder_release_.store(true, std::memory_order_release);
+    }
+  }
+
+  void release_stream(std::uint32_t config_id,
+                      std::uint32_t video_stream_id) override {
+    {
+      std::lock_guard lock(owner_.mutex_);
+      if (owner_.previous_stream_.has_value() &&
+          owner_.previous_stream_->config_id == config_id &&
+          owner_.previous_stream_->video_stream_id == video_stream_id) {
+        owner_.previous_stream_.reset();
+      }
+      if (owner_.active_stream_.has_value() &&
+          (owner_.active_stream_->config_id != config_id ||
+           owner_.active_stream_->video_stream_id != video_stream_id)) {
+        LOGI("ignoring superseded release_stream config=%u stream=%u (active config=%u stream=%u)",
+             config_id, video_stream_id, owner_.active_stream_->config_id,
+             owner_.active_stream_->video_stream_id);
+        return;
+      }
+      owner_.active_stream_.reset();
+      owner_.previous_stream_.reset();
+      owner_.decoder_config_.reset();
+    }
     owner_.decoder_release_.store(true, std::memory_order_release);
   }
 
@@ -246,7 +316,11 @@ bool ClientEngine::start(int accessory_fd, ANativeWindow* window, int width,
     active_codec_.clear();
     active_resolution_.clear();
     decoder_config_.reset();
+    active_stream_.reset();
+    previous_stream_.reset();
+    decoder_stream_id_ = 0;
     work_mode_ = 1;
+    work_mode_rejection_count_ = 0;
     host_capabilities_ = deskmate::protocol::HostCapabilities{};
     audio_active_ = false;
     touchbar_outbound_queue_.clear();
@@ -455,7 +529,8 @@ void ClientEngine::set_display_trackpad_tuning(float pointer_speed,
 bool ClientEngine::set_work_mode(int mode) {
   if (mode != static_cast<int>(deskmate::protocol::WorkMode::ExtendedDisplay) &&
       mode !=
-          static_cast<int>(deskmate::protocol::WorkMode::KeyboardTrackpad)) {
+          static_cast<int>(deskmate::protocol::WorkMode::KeyboardTrackpad) &&
+      mode != static_cast<int>(deskmate::protocol::WorkMode::MirrorDisplay)) {
     return false;
   }
   desired_work_mode_.store(mode, std::memory_order_release);
@@ -466,6 +541,20 @@ bool ClientEngine::set_work_mode(int mode) {
   }
   wake_worker();
   LOGI("requested work mode=%d", mode);
+  return true;
+}
+
+bool ClientEngine::set_stream_quality(int preset, int max_bitrate_mbps) {
+  const int normalized_preset = (preset == 1) ? 1 : 0;
+  const int normalized_bitrate =
+      max_bitrate_mbps <= 0 ? 0 : std::clamp(max_bitrate_mbps, 5, 120);
+  desired_quality_preset_.store(normalized_preset, std::memory_order_release);
+  desired_max_bitrate_mbps_.store(normalized_bitrate,
+                                  std::memory_order_release);
+  pending_stream_quality_.store(true, std::memory_order_release);
+  wake_worker();
+  LOGI("requested stream quality preset=%d max_bitrate_mbps=%d",
+       normalized_preset, normalized_bitrate);
   return true;
 }
 
@@ -658,10 +747,13 @@ void ClientEngine::flush_touchbar() {
 
 bool ClientEngine::ensure_decoder() {
   std::optional<deskmate::protocol::StreamProfile> profile;
+  std::uint32_t target_stream_id = 0;
   std::shared_ptr<VideoDecoder::Counters> counters;
   {
     std::lock_guard lock(mutex_);
     profile = decoder_config_;
+    target_stream_id =
+        active_stream_.has_value() ? active_stream_->video_stream_id : 0;
     counters = decoder_counters_;
   }
   if (surface_detached_.exchange(false, std::memory_order_acq_rel)) {
@@ -722,6 +814,10 @@ bool ClientEngine::ensure_decoder() {
   // profile must be torn down instead of silently decoding the new bitstream.
   if (decoder_ != nullptr && decoder_->open() &&
       decoder_open_profile_ == profile) {
+    {
+      std::lock_guard lock(mutex_);
+      decoder_stream_id_ = target_stream_id;
+    }
     surface_attached_.store(true, std::memory_order_release);
     return true;
   }
@@ -754,6 +850,7 @@ bool ClientEngine::ensure_decoder() {
   decoder_opens_.fetch_add(1, std::memory_order_relaxed);
   {
     std::lock_guard lock(mutex_);
+    decoder_stream_id_ = target_stream_id;
     last_error_.clear();
   }
   decoder_open_profile_ = profile;
@@ -769,6 +866,11 @@ void ClientEngine::drain_video() {
   if (frames.empty()) {
     return;
   }
+  std::uint32_t expected_stream_id = 0;
+  {
+    std::lock_guard lock(mutex_);
+    expected_stream_id = decoder_stream_id_;
+  }
   const bool paused =
       session_->state() == deskmate::protocol::SessionState::Paused;
   std::uint64_t received = 0;
@@ -777,7 +879,9 @@ void ClientEngine::drain_video() {
 
   for (auto& frame : frames) {
     ++received;
-    if (paused || decoder_ == nullptr) {
+    if (paused || decoder_ == nullptr ||
+        (expected_stream_id != 0 &&
+         frame.header.video_stream_id != expected_stream_id)) {
       ++pre_dropped;
       continue;
     }
@@ -958,6 +1062,29 @@ void ClientEngine::pump_session_step() {
       pending_work_mode_.store(0, std::memory_order_release);
     }
   }
+  if (pending_stream_quality_.load(std::memory_order_acquire) &&
+      session_ != nullptr &&
+      session_->state() == deskmate::protocol::SessionState::Streaming) {
+    const bool host_supports_quality =
+        (session_->host_capabilities().input_capabilities &
+         deskmate::protocol::kInputCapStreamQuality) != 0;
+    if (!host_supports_quality) {
+      pending_stream_quality_.store(false, std::memory_order_release);
+    } else {
+      deskmate::protocol::StreamQualityMessage quality;
+      quality.preset =
+          desired_quality_preset_.load(std::memory_order_acquire) == 1
+              ? deskmate::protocol::StreamQualityPreset::TextSharp
+              : deskmate::protocol::StreamQualityPreset::Standard;
+      quality.chroma_hint = deskmate::protocol::StreamChromaHint::Auto420;
+      quality.max_bitrate_mbps = static_cast<std::uint16_t>(
+          desired_max_bitrate_mbps_.load(std::memory_order_acquire));
+      if (session_->request_stream_quality(quality) ==
+          deskmate::protocol::SessionCommandStatus::Ok) {
+        pending_stream_quality_.store(false, std::memory_order_release);
+      }
+    }
+  }
   if (has_pending_touchbar_.exchange(false, std::memory_order_acq_rel)) {
     flush_touchbar();
   }
@@ -968,6 +1095,8 @@ void ClientEngine::pump_session_step() {
       decoder_.reset();
       decoder_open_profile_.reset();
       surface_attached_.store(false, std::memory_order_release);
+      std::lock_guard lock(mutex_);
+      decoder_stream_id_ = 0;
     }
   }
   if (decoder_dirty_.exchange(false, std::memory_order_acq_rel)) {
@@ -1010,7 +1139,11 @@ void ClientEngine::worker_main() {
       disp_h = height_;
       disp_hz = refresh_hz_;
       decoder_config_.reset();
+      active_stream_.reset();
+      previous_stream_.reset();
+      decoder_stream_id_ = 0;
       work_mode_ = 1;
+      work_mode_rejection_count_ = 0;
       host_capabilities_ = deskmate::protocol::HostCapabilities{};
       touchbar_granted_mask_ = 0;
       tb_system_.reset();
@@ -1027,10 +1160,16 @@ void ClientEngine::worker_main() {
     }
     const int desired_wm = desired_work_mode_.load(std::memory_order_acquire);
     if (desired_wm ==
-        static_cast<int>(deskmate::protocol::WorkMode::KeyboardTrackpad)) {
+            static_cast<int>(deskmate::protocol::WorkMode::KeyboardTrackpad) ||
+        desired_wm ==
+            static_cast<int>(deskmate::protocol::WorkMode::MirrorDisplay)) {
       pending_work_mode_.store(desired_wm, std::memory_order_release);
     } else {
       pending_work_mode_.store(0, std::memory_order_release);
+    }
+    if (desired_quality_preset_.load(std::memory_order_acquire) != 0 ||
+        desired_max_bitrate_mbps_.load(std::memory_order_acquire) != 0) {
+      pending_stream_quality_.store(true, std::memory_order_release);
     }
 
     const bool prefer_hevc = (codec_pref != "h264");
@@ -1161,9 +1300,11 @@ void ClientEngine::worker_main() {
       }
       const auto host_caps = session_->host_capabilities();
       const int cur_wm = static_cast<int>(session_->work_mode());
+      const std::uint64_t wm_rej = session_->work_mode_rejection_count();
       {
         std::lock_guard lock(mutex_);
         work_mode_ = cur_wm;
+        work_mode_rejection_count_ = wm_rej;
         host_capabilities_ = host_caps;
       }
       const bool terminal = session_->is_terminal();
@@ -1355,6 +1496,17 @@ ClientEngine::Snapshot ClientEngine::snapshot() const {
     copy.display_refresh_hz = refresh_hz_;
     copy.error = last_error_;
     copy.work_mode = work_mode_;
+    copy.work_mode_rejection_count = work_mode_rejection_count_;
+    copy.stream_quality_preset =
+        desired_quality_preset_.load(std::memory_order_acquire);
+    copy.max_bitrate_mbps =
+        desired_max_bitrate_mbps_.load(std::memory_order_acquire);
+    copy.host_supports_mirror_display =
+        (host_capabilities_.input_capabilities &
+         deskmate::protocol::kInputCapMirrorDisplay) != 0;
+    copy.host_supports_stream_quality =
+        (host_capabilities_.input_capabilities &
+         deskmate::protocol::kInputCapStreamQuality) != 0;
     copy.host_os =
         std::string(deskmate::protocol::host_os_name(host_capabilities_.host_os));
     copy.trackpad_backend = std::string(

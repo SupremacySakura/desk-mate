@@ -557,6 +557,8 @@ class HostSession {
   [[nodiscard]] std::string_view failure_detail() const;
   [[nodiscard]] std::uint32_t session_nonce() const;
   [[nodiscard]] const std::optional<NegotiatedStream>& negotiated_stream() const;
+  [[nodiscard]] const std::optional<NegotiatedStream>& active_video_stream()
+      const;
   [[nodiscard]] const std::optional<CapabilitySet>& peer_capabilities() const;
   [[nodiscard]] ClientPlatform peer_platform() const;
   [[nodiscard]] const std::optional<SchedulerIdrRequest>& pending_idr_request()
@@ -568,6 +570,11 @@ class HostSession {
   [[nodiscard]] bool pause_acknowledged() const;
   [[nodiscard]] bool extended_display_present() const;
   [[nodiscard]] WorkMode work_mode() const;
+  void set_mirror_available(bool available);
+  [[nodiscard]] bool mirror_available() const;
+  [[nodiscard]] SessionCommandStatus set_work_mode(WorkMode mode);
+  [[nodiscard]] StreamQualityMessage stream_quality() const;
+  [[nodiscard]] std::uint64_t stream_quality_revision() const;
   void set_host_capabilities(HostCapabilities capabilities);
   [[nodiscard]] HostVideoState video_state() const;
   [[nodiscard]] HostInputState input_state() const;
@@ -635,6 +642,11 @@ class DeviceSession {
   [[nodiscard]] std::vector<ReceivedAudioFrame> take_audio_frames();
   [[nodiscard]] SessionCommandStatus send_input(const InputEvent& event);
   [[nodiscard]] SessionCommandStatus request_work_mode(WorkMode mode);
+  [[nodiscard]] bool last_work_mode_rejected() const;
+  [[nodiscard]] std::uint64_t work_mode_rejection_count() const;
+  [[nodiscard]] SessionCommandStatus request_stream_quality(
+      const StreamQualityMessage& message);
+  [[nodiscard]] StreamQualityMessage stream_quality() const;
   [[nodiscard]] SessionCommandStatus send_touch_bar_message(
       ControlOpcode opcode, std::span<const std::uint8_t> body);
   [[nodiscard]] std::vector<ReceivedTouchBarMessage> take_touch_bar_messages();

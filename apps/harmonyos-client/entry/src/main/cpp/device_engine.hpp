@@ -51,6 +51,7 @@ public:
 
     void NoteLifecycle(const std::string &event);
     bool SetWorkMode(int mode);
+    bool SetStreamQuality(int preset, int max_bitrate_mbps);
     bool SendTouchBarSubscribe(std::uint16_t feature_mask, std::uint8_t flags,
                                std::uint8_t spectrum_hz,
                                std::uint8_t spectrum_bands);
@@ -64,8 +65,13 @@ public:
     std::string SnapshotJson() const;
 
     // Called by the session boundary on the worker thread.
-    bool CommitProfile(const protocol::StreamProfile &profile);
-    void ReleaseDecoder();
+    bool CommitProfile(const protocol::StreamProfile &profile,
+                       std::uint32_t config_id,
+                       std::uint32_t video_stream_id);
+    void RollbackStream(std::uint32_t config_id,
+                        std::uint32_t video_stream_id);
+    void ReleaseDecoder(std::uint32_t config_id,
+                        std::uint32_t video_stream_id);
 
 private:
     DeviceEngine();
@@ -87,8 +93,11 @@ private:
     std::atomic<bool> reconnect_requested_{false};
     std::atomic<bool> has_pending_input_{false};
     std::atomic<bool> config_dirty_{false};
+    std::atomic<bool> quality_dirty_{false};
     std::atomic<int> pending_work_mode_{0};
     std::atomic<int> desired_work_mode_{1};
+    std::atomic<int> stream_quality_preset_{0};
+    std::atomic<int> max_bitrate_mbps_{0};
     int accessory_fd_ = -1;
     std::atomic<int> wake_fd_{-1};
     std::string surface_id_;
@@ -102,6 +111,9 @@ private:
     std::chrono::steady_clock::time_point last_audio_frame_at_{};
     bool audio_active_ = false;
     std::optional<protocol::StreamProfile> pending_profile_;
+    std::optional<protocol::NegotiatedStream> active_stream_;
+    std::optional<protocol::NegotiatedStream> previous_stream_;
+    std::uint32_t decoder_stream_id_ = 0;
     bool profile_dirty_ = false;
     bool release_requested_ = false;
     bool foreground_recovery_requested_ = false;
@@ -134,6 +146,7 @@ private:
     std::string active_codec_;
     std::string active_resolution_;
     int work_mode_ = 1;
+    std::uint64_t work_mode_rejection_count_ = 0;
     protocol::HostCapabilities host_capabilities_{};
     double link_rtt_ms_ = -1.0;
     std::int64_t clock_offset_us_ = 0;

@@ -225,8 +225,22 @@ static BOOL DMAnyBackingScale2Mode(uint32_t displayID) {
     descriptor.serialNum = resolvedSerial;
     const uint32_t pixelWidth = logicalWidth * scale;
     const uint32_t pixelHeight = logicalHeight * scale;
-    descriptor.maxPixelsWide = pixelWidth;
-    descriptor.maxPixelsHigh = pixelHeight;
+    const BOOL isPortrait = logicalHeight > logicalWidth;
+    const uint32_t minLogicalW = isPortrait ? 480 : 640;
+    const uint32_t minLogicalH = isPortrait ? 640 : 480;
+    uint32_t largerW = (uint32_t)(floor((double)logicalWidth * 0.8));
+    uint32_t largerH = (uint32_t)(floor((double)logicalHeight * 0.8));
+    largerW = MAX(minLogicalW, largerW & ~1u);
+    largerH = MAX(minLogicalH, largerH & ~1u);
+    uint32_t moreW = (uint32_t)(floor((double)logicalWidth * 1.2)) & ~1u;
+    uint32_t moreH = (uint32_t)(floor((double)logicalHeight * 1.2)) & ~1u;
+    if (moreW < logicalWidth) { moreW = logicalWidth; }
+    if (moreH < logicalHeight) { moreH = logicalHeight; }
+
+    const uint32_t maxPixelW = (scale == 2) ? (moreW * 2) : pixelWidth;
+    const uint32_t maxPixelH = (scale == 2) ? (moreH * 2) : pixelHeight;
+    descriptor.maxPixelsWide = maxPixelW;
+    descriptor.maxPixelsHigh = maxPixelH;
     // Use realistic Retina tablet PPI (~250 PPI) so macOS publishes 2x HiDPI modes.
     const double ppi = scale == 2 ? 250.0 : 120.0;
     const double widthMM = ((double)pixelWidth / ppi) * 25.4;
@@ -239,6 +253,21 @@ static BOOL DMAnyBackingScale2Mode(uint32_t displayID) {
     descriptor.queue = session->_queue;
 
     NSMutableArray *modes = [NSMutableArray array];
+    NSMutableSet<NSString *> *seenModes = [NSMutableSet set];
+    void (^addMode)(uint32_t, uint32_t, double) = ^(uint32_t w, uint32_t h, double rate) {
+        if (w == 0 || h == 0) { return; }
+        NSString *key = [NSString stringWithFormat:@"%ux%u@%.2f", w, h, rate];
+        if ([seenModes containsObject:key]) { return; }
+        [seenModes addObject:key];
+        id<DMCGVirtualDisplayMode> m =
+            [(id<DMCGVirtualDisplayMode>)[(id)modeClass alloc] initWithWidth:w
+                                                                      height:h
+                                                                 refreshRate:rate];
+        if (m != nil) {
+            [modes addObject:m];
+        }
+    };
+
     NSMutableArray<NSNumber *> *rates = [NSMutableArray arrayWithObject:@(refreshRate)];
     if (fabs(refreshRate - 60.0) > 1.0) {
         [rates addObject:@(60.0)];
@@ -246,20 +275,16 @@ static BOOL DMAnyBackingScale2Mode(uint32_t displayID) {
     for (NSNumber *rateNum in rates) {
         const double rate = rateNum.doubleValue;
         if (scale == 2) {
-            id<DMCGVirtualDisplayMode> pixelMode =
-                [(id<DMCGVirtualDisplayMode>)[(id)modeClass alloc] initWithWidth:pixelWidth
-                                                                          height:pixelHeight
-                                                                     refreshRate:rate];
-            if (pixelMode != nil) {
-                [modes addObject:pixelMode];
-            }
-        }
-        id<DMCGVirtualDisplayMode> logicalMode =
-            [(id<DMCGVirtualDisplayMode>)[(id)modeClass alloc] initWithWidth:logicalWidth
-                                                                      height:logicalHeight
-                                                                 refreshRate:rate];
-        if (logicalMode != nil) {
-            [modes addObject:logicalMode];
+            // Publish all three 2x HiDPI tiers (largerText / default / moreSpace)
+            // so desktop quick scaling switches via CGDisplaySetDisplayMode without teardown.
+            addMode(moreW * 2, moreH * 2, rate);
+            addMode(moreW, moreH, rate);
+            addMode(pixelWidth, pixelHeight, rate);
+            addMode(logicalWidth, logicalHeight, rate);
+            addMode(largerW * 2, largerH * 2, rate);
+            addMode(largerW, largerH, rate);
+        } else {
+            addMode(logicalWidth, logicalHeight, rate);
         }
     }
 
@@ -484,6 +509,23 @@ static BOOL DMAnyBackingScale2Mode(uint32_t displayID) {
         @"isMirroring": @(CGDisplayIsInMirrorSet(_displayID) ||
                           CGDisplayMirrorsDisplay(_displayID) != kCGNullDirectDisplay),
     };
+}
+
+- (NSDictionary<NSString *, id> *)selectHiDPIModeWithLogicalWidth:(uint32_t)logicalWidth
+                                                    logicalHeight:(uint32_t)logicalHeight
+                                                      refreshRate:(double)refreshRate {
+    if (_display == nil || _displayID == kCGNullDirectDisplay) {
+        return DMFailure(@"no live virtual display");
+    }
+    if (logicalWidth == 0 || logicalHeight == 0) {
+        return DMFailure(@"logical dimensions must be positive");
+    }
+    _logicalWidth = logicalWidth;
+    _logicalHeight = logicalHeight;
+    if (refreshRate > 0) {
+        _refreshRate = refreshRate;
+    }
+    return [self applyAndSelectHiDPIMode];
 }
 
 - (NSDictionary<NSString *, id> *)destroyAndWait {

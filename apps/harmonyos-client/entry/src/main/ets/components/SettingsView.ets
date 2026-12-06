@@ -10,6 +10,8 @@ import {
   DEFAULT_TRACKPAD_SPEED,
   formatTrackpadScrollSpeed,
   formatTrackpadSpeed,
+  MAX_BITRATE_OPTIONS,
+  maxBitrateDisplayName,
   REFRESH_OPTIONS,
   RefreshOption,
   refreshDisplayName,
@@ -21,6 +23,8 @@ import {
   SETTINGS_CATEGORIES,
   SettingsCategory,
   SettingsCategoryItem,
+  STREAM_QUALITY_OPTIONS,
+  streamQualityDisplayName,
   TRACKPAD_SCROLL_SPEED_MAX,
   TRACKPAD_SCROLL_SPEED_MIN,
   TRACKPAD_SCROLL_SPEED_STEP,
@@ -41,6 +45,8 @@ export struct SettingsView {
   @Prop preferredCodec: string = 'auto';
   @Prop preferredRefreshHz: number = 0;
   @Prop preferredResolution: string = 'auto';
+  @Prop streamQualityPreset: number = 0;
+  @Prop maxBitrateMbps: number = 0;
   @Prop customWidth: number = 1920;
   @Prop customHeight: number = 1080;
   @Prop customWidthDraft: string = '1920';
@@ -71,6 +77,8 @@ export struct SettingsView {
   onSelectSafeArea: (mode: string) => void = () => {};
   onSelectDisplayOrientation: (mode: string) => void = () => {};
   onSelectCodec: (codec: string) => void = () => {};
+  onSelectStreamQuality: (preset: number) => void = () => {};
+  onSelectMaxBitrateMbps: (mbps: number) => void = () => {};
   onSelectResolution: (key: string) => void = () => {};
   onCustomWidthChange: (val: string) => void = () => {};
   onCustomHeightChange: (val: string) => void = () => {};
@@ -128,6 +136,15 @@ export struct SettingsView {
     const rows: Array<Array<RefreshOption>> = [];
     for (let i: number = 0; i < REFRESH_OPTIONS.length; i += cols) {
       rows.push(REFRESH_OPTIONS.slice(i, i + cols));
+    }
+    return rows;
+  }
+
+  private bitrateGridRows(): Array<Array<RefreshOption>> {
+    const cols: number = 3;
+    const rows: Array<Array<RefreshOption>> = [];
+    for (let i: number = 0; i < MAX_BITRATE_OPTIONS.length; i += cols) {
+      rows.push(MAX_BITRATE_OPTIONS.slice(i, i + cols));
     }
     return rows;
   }
@@ -490,6 +507,118 @@ export struct SettingsView {
         .padding(3)
         .backgroundColor($r('app.color.dm_subtle'))
         .borderRadius(999)
+      }
+      .width('100%')
+      .padding({ left: 16, right: 16, top: 14, bottom: 16 })
+      .alignItems(HorizontalAlign.Start)
+
+      Divider().color($r('app.color.dm_soft_hairline')).strokeWidth(0.8).margin({ left: 16, right: 16 })
+
+      // 4. 画质模式（实时生效）
+      Column({ space: 10 }) {
+        Column({ space: 3 }) {
+          Text('画质模式')
+            .fontSize(14)
+            .fontWeight(FontWeight.Medium)
+            .fontColor($r('app.color.dm_ink'))
+          Text(this.streamQualityPreset === 1
+            ? '文字清晰：提升编码画质与码率预算，代码与小字更锐利（实时生效）'
+            : '标准模式：兼顾清晰度与低功耗，日常办公与视频播放推荐（实时生效）')
+            .fontSize(12)
+            .lineHeight(18)
+            .fontColor($r('app.color.dm_ink_secondary'))
+        }
+        .width('100%')
+        .alignItems(HorizontalAlign.Start)
+
+        Row({ space: 2 }) {
+          ForEach(STREAM_QUALITY_OPTIONS, (option: RefreshOption) => {
+            Button({ type: ButtonType.Normal }) {
+              Text(option.title)
+                .fontSize(this.compact ? 12.5 : 13)
+                .fontWeight(this.streamQualityPreset === option.value ? FontWeight.Medium : FontWeight.Normal)
+                .fontColor(this.streamQualityPreset === option.value ? $r('app.color.dm_ink') : $r('app.color.dm_ink_secondary'))
+                .width('100%')
+                .textAlign(TextAlign.Center)
+                .padding({ top: 7, bottom: 7 })
+            }
+            .layoutWeight(1)
+            .backgroundColor(this.streamQualityPreset === option.value ? $r('app.color.dm_seg_thumb') : Color.Transparent)
+            .shadow(this.segThumbShadow(this.streamQualityPreset === option.value))
+            .borderRadius(999)
+            .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
+            .onClick(() => this.onSelectStreamQuality(option.value))
+          }, (option: RefreshOption) => `qual-seg:${option.value}`)
+        }
+        .width('100%')
+        .constraintSize({ maxWidth: this.compact ? 999 : 420 })
+        .padding(3)
+        .backgroundColor($r('app.color.dm_subtle'))
+        .borderRadius(999)
+      }
+      .width('100%')
+      .padding({ left: 16, right: 16, top: 14, bottom: 16 })
+      .alignItems(HorizontalAlign.Start)
+
+      Divider().color($r('app.color.dm_soft_hairline')).strokeWidth(0.8).margin({ left: 16, right: 16 })
+
+      // 5. 最高码率上限（实时生效）
+      Column({ space: 10 }) {
+        Row({ space: 8 }) {
+          Column({ space: 3 }) {
+            Text('最高码率')
+              .fontSize(14)
+              .fontWeight(FontWeight.Medium)
+              .fontColor($r('app.color.dm_ink'))
+            Text(`当前上限：${maxBitrateDisplayName(this.maxBitrateMbps)}（${streamQualityDisplayName(this.streamQualityPreset)} · 实时生效）`)
+              .fontSize(12)
+              .fontColor($r('app.color.dm_ink_secondary'))
+          }
+          .alignItems(HorizontalAlign.Start)
+          .layoutWeight(1)
+        }
+        .width('100%')
+
+        Column({ space: 8 }) {
+          ForEach(this.bitrateGridRows(), (row: Array<RefreshOption>, rowIndex: number) => {
+            Row({ space: 8 }) {
+              ForEach(row, (option: RefreshOption) => {
+                Button({ type: ButtonType.Normal }) {
+                  Column({ space: 2 }) {
+                    Text(option.title)
+                      .fontSize(this.compact ? 12 : 12.5)
+                      .fontWeight(FontWeight.Medium)
+                      .fontColor(this.maxBitrateMbps === option.value ? $r('app.color.dm_accent') : $r('app.color.dm_ink'))
+                      .fontFeature('"tnum" 1')
+                      .maxLines(1)
+                      .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    Text(option.subtitle)
+                      .fontSize(this.compact ? 9.5 : 10.5)
+                      .fontColor(this.maxBitrateMbps === option.value ? $r('app.color.dm_accent') : $r('app.color.dm_ink_muted'))
+                      .maxLines(1)
+                      .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  }
+                  .width('100%')
+                  .alignItems(HorizontalAlign.Center)
+                  .padding({ top: 9, bottom: 9, left: 6, right: 6 })
+                  .backgroundColor(this.maxBitrateMbps === option.value ? $r('app.color.dm_accent_soft') : $r('app.color.dm_subtle'))
+                  .border({
+                    width: this.maxBitrateMbps === option.value ? 1 : 0,
+                    color: this.maxBitrateMbps === option.value ? $r('app.color.dm_accent_border') : Color.Transparent
+                  })
+                  .borderRadius(12)
+                }
+                .layoutWeight(1)
+                .backgroundColor(Color.Transparent)
+                .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
+                .onClick(() => this.onSelectMaxBitrateMbps(option.value))
+              }, (option: RefreshOption) => `br:${option.value}`)
+            }
+            .width('100%')
+          }, (_row: Array<RefreshOption>, rowIndex: number) => `br-row-${rowIndex}`)
+        }
+        .width('100%')
+        .constraintSize({ maxWidth: this.compact ? 999 : 460 })
       }
       .width('100%')
       .padding({ left: 16, right: 16, top: 14, bottom: 16 })

@@ -22,6 +22,9 @@ NS_ASSUME_NONNULL_BEGIN
                                                serialNum:(uint32_t)serialNum;
 
 - (NSDictionary<NSString *, id> *)applyAndSelectHiDPIMode;
+- (NSDictionary<NSString *, id> *)selectHiDPIModeWithLogicalWidth:(uint32_t)logicalWidth
+                                                    logicalHeight:(uint32_t)logicalHeight
+                                                      refreshRate:(double)refreshRate;
 - (NSDictionary<NSString *, id> *)destroyAndWait;
 
 @end

@@ -122,6 +122,13 @@ struct DeviceMenuState {
   std::string display_name;
   bool allowed{true};
   std::optional<DisplayPosition> preferred_position;
+  deskmate::protocol::WorkMode work_mode{
+      deskmate::protocol::WorkMode::ExtendedDisplay};
+  DisplayScalePreset scale_preset{DisplayScalePreset::Standard};
+  std::string mirror_source_device_name;
+  deskmate::protocol::StreamQualityPreset quality_preset{
+      deskmate::protocol::StreamQualityPreset::Standard};
+  std::uint16_t max_bitrate_mbps{0};
   std::uint64_t active_link_id{0};
   bool can_reconnect{false};
   D2D1_RECT_F anchor_rect{};
@@ -139,8 +146,10 @@ void open_shell_target(const wchar_t* target);
 void open_shell_target_utf8(const std::string& target);
 bool has_bundled_parsec_vdd();
 bool has_bundled_zadig();
+bool has_bundled_usbdk();
 void launch_parsec_vdd_or_web();
 void launch_zadig_or_web();
+void launch_usbdk_web();
 std::string format_bitrate_mbps(double mbps);
 Tone tone_for_badge(const std::string& badge);
 D2D1_COLOR_F tone_fg(const ThemePalette& p, Tone t);

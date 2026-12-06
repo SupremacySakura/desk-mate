@@ -122,6 +122,33 @@ class LinkSession {
     (void)target_hz;
     return 0;
   }
+  [[nodiscard]] virtual deskmate::protocol::WorkMode work_mode() const {
+    return deskmate::protocol::WorkMode::ExtendedDisplay;
+  }
+  virtual void set_mirror_available(bool available) { (void)available; }
+  [[nodiscard]] virtual deskmate::protocol::SessionCommandStatus set_work_mode(
+      deskmate::protocol::WorkMode mode) {
+    (void)mode;
+    return deskmate::protocol::SessionCommandStatus::InvalidState;
+  }
+  [[nodiscard]] virtual deskmate::protocol::StreamQualityMessage
+  stream_quality() const {
+    return {};
+  }
+  [[nodiscard]] virtual std::uint64_t stream_quality_revision() const {
+    return 0;
+  }
+  [[nodiscard]] virtual bool request_resolution_reconfigure(
+      std::uint16_t width, std::uint16_t height, std::uint16_t refresh_hz) {
+    (void)width;
+    (void)height;
+    (void)refresh_hz;
+    return false;
+  }
+  [[nodiscard]] virtual std::pair<std::uint16_t, std::uint16_t>
+  peer_max_resolution() const {
+    return {0, 0};
+  }
 
   [[nodiscard]] virtual bool has_pending_output() const { return false; }
   [[nodiscard]] virtual bool video_congested() const { return false; }

@@ -145,15 +145,36 @@ void StudioWindowController::paint_popover() {
                         }, 80.0F);
     y += 48.0F;
   } else if (state_.driver_missing) {
+    const bool suggest_usbdk =
+        state_.candidate_driver_missing && !state_.usbdk_installed;
+    const bool bundled_usbdk = state_.has_bundled_usbdk || has_bundled_usbdk();
     const bool has_helper = state_.has_wdi_bind_helper;
     const bool bundled_zadig = has_bundled_zadig();
     const D2D1_RECT_F call = D2D1::RectF(pad, y, pad + w, y + 38.0F);
     t.fill_round(call, 12.0F, p.warning_wash);
-    t.draw_text("需要 WinUSB 驱动",
+    t.draw_text(suggest_usbdk ? "需开启调试或装 UsbDk" : "需要 WinUSB 驱动",
                 D2D1::RectF(pad + 12.0F, y, pad + w - 104.0F, y + 38.0F),
                 f_ui_11_b_.Get(), p.ink, DWRITE_TEXT_ALIGNMENT_LEADING,
                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-    if (has_helper) {
+    if (suggest_usbdk) {
+      draw_primary_button(
+          t, pad + w - 96.0F, y + 3.0F,
+          state_.usbdk_installing
+              ? "安装中…"
+              : (bundled_usbdk ? "安装 UsbDk" : "获取 UsbDk"),
+          f_ui_10_b_.Get(),
+          [this, bundled_usbdk] {
+            if (bundled_usbdk) {
+              if (!state_.usbdk_installing) {
+                controller_.install_usbdk_driver();
+                refresh_now();
+              }
+            } else {
+              launch_usbdk_web();
+            }
+          },
+          88.0F);
+    } else if (has_helper) {
       draw_primary_button(t, pad + w - 96.0F, y + 3.0F,
                           state_.winusb_binding ? "绑定中…" : "一键绑定",
                           f_ui_10_b_.Get(),

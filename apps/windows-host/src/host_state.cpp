@@ -593,6 +593,13 @@ bool SettingsStore::load() {
       dev.last_resolution = item.get_string("last_resolution");
       dev.preferred_position =
           display_position_from_id(item.get_string("preferred_position"));
+      if (const auto sp = display_scale_preset_from_id(
+              item.get_string("scale_preset", "standard"));
+          sp.has_value()) {
+        dev.scale_preset = *sp;
+      }
+      dev.mirror_source_device_name =
+          item.get_string("mirror_source_device_name");
       prefs_.paired_devices.push_back(std::move(dev));
     }
   }
@@ -656,10 +663,14 @@ bool SettingsStore::save() const {
         << "\",\n";
     if (d.preferred_position.has_value()) {
       out << "      \"preferred_position\": \""
-          << display_position_id(*d.preferred_position) << "\"\n";
+          << display_position_id(*d.preferred_position) << "\",\n";
     } else {
-      out << "      \"preferred_position\": null\n";
+      out << "      \"preferred_position\": null,\n";
     }
+    out << "      \"scale_preset\": \""
+        << display_scale_preset_id(d.scale_preset) << "\",\n";
+    out << "      \"mirror_source_device_name\": \""
+        << json_escape(d.mirror_source_device_name) << "\"\n";
     out << "    }" << (i + 1 < prefs_.paired_devices.size() ? "," : "") << "\n";
   }
   out << "  ]\n}\n";
@@ -947,6 +958,47 @@ void SettingsStore::set_preferred_position(
   for (auto& d : prefs_.paired_devices) {
     if (d.id == id && d.preferred_position != pos) {
       d.preferred_position = pos;
+      save();
+      return;
+    }
+  }
+}
+
+DisplayScalePreset SettingsStore::scale_preset_for(
+    const std::string& id) const {
+  for (const auto& d : prefs_.paired_devices) {
+    if (d.id == id) {
+      return d.scale_preset;
+    }
+  }
+  return DisplayScalePreset::Standard;
+}
+
+void SettingsStore::set_scale_preset(const std::string& id,
+                                     DisplayScalePreset preset) {
+  for (auto& d : prefs_.paired_devices) {
+    if (d.id == id && d.scale_preset != preset) {
+      d.scale_preset = preset;
+      save();
+      return;
+    }
+  }
+}
+
+std::string SettingsStore::mirror_source_for(const std::string& id) const {
+  for (const auto& d : prefs_.paired_devices) {
+    if (d.id == id) {
+      return d.mirror_source_device_name;
+    }
+  }
+  return {};
+}
+
+void SettingsStore::set_mirror_source(const std::string& id,
+                                      const std::string& device_name) {
+  for (auto& d : prefs_.paired_devices) {
+    if (d.id == id && d.mirror_source_device_name != device_name) {
+      d.mirror_source_device_name = device_name;
       save();
       return;
     }

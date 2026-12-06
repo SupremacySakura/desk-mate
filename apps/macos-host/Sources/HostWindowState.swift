@@ -17,6 +17,12 @@ struct ActiveDisplaySessionState: Identifiable, Equatable {
     let streaming: Bool
     let streamSummary: String
     let position: DisplayPosition
+    let workMode: Int32
+    let scalePreset: DisplayScalePreset
+    let hiDPICapable: Bool
+    let mirrorSourceDisplayID: UInt32?
+    let qualityPreset: StreamQualityPreset
+    let maxBitrateMbps: Int
     let liveFps: Int
     let liveBitrateMbps: Double
     let inputEventCount: Int
@@ -79,6 +85,7 @@ struct HostWindowState: Equatable {
     var liveBitrateMbps = 0.0
     var inputEventCount = 0
     var choices: [DisplayChoice] = []
+    var physicalDisplays: [PhysicalDisplayChoice] = []
     var selected: UInt32?
     var fixedSource = false
     var needsRestart = false

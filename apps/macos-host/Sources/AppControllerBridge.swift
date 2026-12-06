@@ -102,11 +102,39 @@ extension AppController {
             }
             channel.deviceName = pairedStore.displayName(for: snap.deviceId) ??
                 (snap.deviceName.isEmpty ? "桌伴副屏设备" : snap.deviceName)
-            if isNewDevice, let preferred = pairedStore.preferredPosition(for: snap.deviceId) {
-                if channel.position != preferred {
+            if isNewDevice {
+                channel.scalePreset = pairedStore.preferredScalePreset(for: snap.deviceId)
+                channel.mirrorSourceDisplayID = pairedStore.mirrorSourceDisplayID(for: snap.deviceId)
+                if let preferred = pairedStore.preferredPosition(for: snap.deviceId),
+                   channel.position != preferred {
                     channel.position = preferred
                     if channel.displaySession?.info.createdByUs == true {
                         Task { @MainActor in await self.rearrangeAllVirtualDisplays() }
+                    }
+                }
+            }
+        }
+
+        if let bridge, channel.linkID > 0 {
+            var presetRaw: Int32 = 0
+            var maxMbpsRaw: Int32 = 0
+            var revision: UInt64 = 0
+            if dm_bridge_link_stream_quality(bridge, channel.linkID, &presetRaw, &maxMbpsRaw, &revision) != 0,
+               revision != channel.lastQualityRevision {
+                channel.lastQualityRevision = revision
+                channel.qualityPreset = StreamQualityPreset(rawValue: presetRaw) ?? .standard
+                channel.maxBitrateMbps = Int(max(0, maxMbpsRaw))
+                channel.capture?.updateStreamQuality(preset: channel.qualityPreset, maxBitrateMbps: channel.maxBitrateMbps)
+            }
+            let liveMode = snap.workMode ?? dm_bridge_link_work_mode(bridge, channel.linkID)
+            if liveMode != channel.workMode {
+                let prevMode = channel.workMode
+                channel.workMode = liveMode
+                let needsMirrorTransition = (liveMode == 3) || (prevMode == 3 && liveMode == 1) ||
+                    (liveMode == 1 && autoVirtualDisplay && channel.displaySession?.info.createdByUs == false)
+                if needsMirrorTransition {
+                    Task { @MainActor in
+                        await self.handleWorkModeChanged(for: channel, previousMode: prevMode, newMode: liveMode)
                     }
                 }
             }
@@ -161,6 +189,9 @@ extension AppController {
             return ("等待「\(name)」确认", "请在设备上打开桌伴副屏，并在系统提示中允许 USB 配件连接。", "USB 已连接", true, false)
         }
         if streaming {
+            if channel.workMode == 3 {
+                return ("正在向「\(name)」镜像主屏", "正在将主屏画面等比镜像传输至「\(name)」并支持反向触控。", "镜像中", true, true)
+            }
             return ("正在向「\(name)」发送画面", "正在向「\(name)」传输扩展桌面画面与反向触控。", "会话已建立", true, true)
         }
         if channel.bridgeState.hasPrefix("awaiting_") || channel.bridgeState == "streaming" || channel.bridgeState == "paused" {
@@ -205,6 +236,12 @@ extension AppController {
                 streaming: summary.streaming,
                 streamSummary: streamText,
                 position: channel.position,
+                workMode: channel.workMode,
+                scalePreset: channel.scalePreset,
+                hiDPICapable: channel.displaySession?.isHiDPICapable ?? false,
+                mirrorSourceDisplayID: channel.mirrorSourceDisplayID,
+                qualityPreset: channel.qualityPreset,
+                maxBitrateMbps: channel.maxBitrateMbps,
                 liveFps: channel.liveFps,
                 liveBitrateMbps: channel.liveBitrateMbps,
                 inputEventCount: Int(channel.inputEvents),
@@ -281,14 +318,18 @@ extension AppController {
         }
 
         view.choices = displayChoices()
+        view.physicalDisplays = DisplayInventory.physicalDisplays()
         view.fixedSource = options.createDisplay || options.displayID != nil
         view.selected = view.choices.contains(where: { $0.id == selectedSource }) ? selectedSource : nil
 
         let displayReference = targetChannel?.displaySession ?? manualPreviewSession
         if let info = displayReference?.info {
-            if info.createdByUs {
+            if targetChannel?.workMode == 3 {
+                let physName = view.physicalDisplays.first(where: { $0.id == info.displayID })?.name ?? "Mac 主屏"
+                view.source = "镜像 \(physName) · \(info.pixelWidth)×\(info.pixelHeight)"
+            } else if info.createdByUs {
                 if activeSessions.count > 1 {
-                    let createdCount = sortedChannels.filter { $0.displaySession != nil }.count
+                    let createdCount = sortedChannels.filter { $0.displaySession != nil && $0.workMode != 3 }.count
                     view.source = "\(createdCount) 块独立虚拟显示器"
                 } else {
                     view.source = "虚拟显示器 · \(info.pixelWidth)×\(info.pixelHeight)（\(view.position.shortLabel)）"
@@ -431,7 +472,8 @@ extension AppController {
         windowModel.state.hostName.withCString { dm_bridge_set_host_name(bridge, $0) }
         let hidTrackpadAvailable = InputInjector.hasVirtualTrackpadHID
         let trackpadBackend: UInt8 = hidTrackpadAvailable ? 1 : 2
-        dm_bridge_set_host_capabilities(bridge, 1, trackpadBackend, 0x000F)
+        dm_bridge_set_host_capabilities(bridge, 1, trackpadBackend, 0x003F)
+        dm_bridge_set_mirror_available(bridge, DisplayInventory.physicalDisplays().isEmpty ? 0 : 1)
         dm_bridge_set_log(bridge, { message, _ in
             guard let message else { return }
             NSLog("DeskMate bridge: %@", String(cString: message))
@@ -560,6 +602,7 @@ extension AppController {
     func tick() {
         refreshPermissions()
         if let bridge {
+            dm_bridge_set_mirror_available(bridge, DisplayInventory.physicalDisplays().isEmpty ? 0 : 1)
             refreshSnapshotFromBridge()
             let activeLinks = allActiveChannelsSorted().filter { $0.linkID > 0 }
             for channel in activeLinks {
@@ -571,19 +614,24 @@ extension AppController {
             if channel.captureWanted && videoEnabled && channel.capture == nil &&
                !channel.captureStarting && channel.captureRecoveryTask == nil &&
                channel.captureError == nil && fatalError == nil && cachedScreenPermission &&
-               (autoVirtualDisplay || channel.displaySession != nil || !displayChoices().isEmpty) {
+               (autoVirtualDisplay || channel.workMode == 3 || channel.displaySession != nil || !displayChoices().isEmpty) {
                 Task { await self.startCaptureIfNeeded(for: channel) }
-            } else if channel.capture != nil && !channel.captureStarting &&
+            } else if let capture = channel.capture, !channel.captureStarting &&
                       channel.captureWanted && videoEnabled && channel.linkID > 0,
                       let bridge {
+                let negotiatedW = Int(dm_bridge_negotiated_width_for_link(bridge, channel.linkID))
+                let negotiatedH = Int(dm_bridge_negotiated_height_for_link(bridge, channel.linkID))
                 let negotiatedRawHz = dm_bridge_negotiated_refresh_hz_for_link(bridge, channel.linkID)
                 let desiredRate = Self.effectiveFrameRate(
                     negotiatedRawHz: negotiatedRawHz,
                     explicitFrameRate: options.frameRateExplicit ? options.frameRate : nil,
                     fallbackHz: targetFrameRate(for: channel)
                 )
-                if desiredRate > 0 && channel.activeCaptureFrameRate > 0 &&
-                   abs(desiredRate - channel.activeCaptureFrameRate) > 0.02 {
+                let sizeChanged = (negotiatedW > 0 && negotiatedH > 0) &&
+                    (capture.width != negotiatedW || capture.height != negotiatedH)
+                let rateChanged = desiredRate > 0 && channel.activeCaptureFrameRate > 0 &&
+                    abs(desiredRate - channel.activeCaptureFrameRate) > 0.02
+                if sizeChanged || rateChanged {
                     Task { @MainActor in
                         await self.restartCapture(for: channel)
                     }

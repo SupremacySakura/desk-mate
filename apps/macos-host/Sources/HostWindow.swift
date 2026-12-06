@@ -38,6 +38,9 @@ struct HostWindow: View {
     let setDefaultPosition: (DisplayPosition) -> Void
     let selectLink: (UInt64) -> Void
     let setLinkPosition: (UInt64, DisplayPosition) -> Void
+    let setLinkScalePreset: (UInt64, DisplayScalePreset) -> Void
+    let setLinkWorkMode: (UInt64, Int32) -> Void
+    let setLinkMirrorSource: (UInt64, UInt32?) -> Void
     let disconnectLink: (UInt64) -> Void
     let reconnectDevice: (String?) -> Void
     let applyDisplayLayout: ([(displayID: UInt32, origin: CGPoint)]) -> Void

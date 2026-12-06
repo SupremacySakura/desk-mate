@@ -65,4 +65,18 @@ struct WinUsbBindResult {
 [[nodiscard]] bool has_wdi_bind_helper();
 [[nodiscard]] WinUsbBindResult run_wdi_bind_helper();
 
+struct UsbDkInstallResult {
+  bool ok{false};
+  bool cancelled{false};
+  bool installer_missing{false};
+  bool reboot_required{false};
+  std::string message;
+};
+
+// UsbDk (Apache-2.0) runtime detection & one-click MSI installer.
+[[nodiscard]] bool is_usbdk_installed();
+[[nodiscard]] std::string find_bundled_usbdk_installer_path();
+[[nodiscard]] bool has_bundled_usbdk_installer();
+[[nodiscard]] UsbDkInstallResult run_usbdk_installer();
+
 }  // namespace deskmate::windows

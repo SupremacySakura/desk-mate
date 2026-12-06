@@ -20,6 +20,7 @@ struct TopologyDisplayItem: Identifiable, Equatable {
     var linkID: UInt64? = nil
     var streaming: Bool = false
     var liveFps: Int = 0
+    var mirroredByNames: [String] = []
 
     var midX: Double { x + width * 0.5 }
     var midY: Double { y + height * 0.5 }
@@ -491,6 +492,7 @@ final class TopologyInteractionModel: ObservableObject {
     @Published var previewItems: [TopologyDisplayItem] = []
     @Published var activeGuides: [TopologyGuideLine] = []
     @Published var isSwapPreview: Bool = false
+    @Published var refreshHovered: Bool = false
 }
 
 /// Prevents NSWindow.isMovableByWindowBackground from hijacking drag gestures inside the topology canvas.

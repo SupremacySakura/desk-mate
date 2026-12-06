@@ -78,6 +78,156 @@ extension AppController {
         return 60.0
     }
 
+    func resolveMirrorPhysicalDisplay(for channel: DeviceChannel) -> PhysicalDisplayChoice? {
+        let physical = DisplayInventory.physicalDisplays()
+        if let preferredID = channel.mirrorSourceDisplayID,
+           let match = physical.first(where: { $0.id == preferredID }) {
+            return match
+        }
+        return physical.first
+    }
+
+    @MainActor
+    private func waitForTargetResolution(_ bridge: OpaquePointer, linkID: UInt64, width: Int, height: Int) async {
+        for _ in 0..<60 {
+            let w = Int(dm_bridge_negotiated_width_for_link(bridge, linkID))
+            let h = Int(dm_bridge_negotiated_height_for_link(bridge, linkID))
+            if w == width && h == height {
+                return
+            }
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
+    }
+
+    @MainActor
+    func handleWorkModeChanged(for channel: DeviceChannel, previousMode: Int32, newMode: Int32) async {
+        channel.workMode = newMode
+        if newMode == 2 {
+            return
+        }
+        for _ in 0..<60 where channel.captureStarting {
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
+        if newMode == 3 {
+            let oldPipeline = channel.capture
+            channel.capture = nil
+            channel.activeCaptureFrameRate = 0
+            if let oldPipeline {
+                await oldPipeline.stop()
+            }
+            if let oldSession = channel.displaySession {
+                channel.displaySession = nil
+                if oldSession.info.createdByUs {
+                    await DisplayConfigCoordinator.shared.run { oldSession.destroy() }
+                    await rearrangeAllVirtualDisplays()
+                }
+            }
+            if let mirrorTarget = resolveMirrorPhysicalDisplay(for: channel),
+               let bridge, channel.linkID > 0 {
+                let maxW = channel.extendedNativeWidth > 0 ? channel.extendedNativeWidth : Int(dm_bridge_negotiated_width_for_link(bridge, channel.linkID))
+                let maxH = channel.extendedNativeHeight > 0 ? channel.extendedNativeHeight : Int(dm_bridge_negotiated_height_for_link(bridge, channel.linkID))
+                if maxW > 0 && maxH > 0 {
+                    let mirrorSize = DisplaySession.mirrorOutputSize(
+                        sourceWidth: mirrorTarget.pixelWidth,
+                        sourceHeight: mirrorTarget.pixelHeight,
+                        maxWidth: maxW,
+                        maxHeight: maxH
+                    )
+                    let startedReconfig = dm_bridge_request_resolution_for_link(
+                        bridge, channel.linkID,
+                        Int32(mirrorSize.width), Int32(mirrorSize.height), 0
+                    )
+                    if startedReconfig != 0 {
+                        await waitForTargetResolution(bridge, linkID: channel.linkID, width: mirrorSize.width, height: mirrorSize.height)
+                    }
+                }
+            }
+            await startCaptureIfNeeded(for: channel)
+        } else if newMode == 1 && (previousMode == 3 || (autoVirtualDisplay && channel.displaySession?.info.createdByUs == false)) {
+            let oldPipeline = channel.capture
+            channel.capture = nil
+            channel.activeCaptureFrameRate = 0
+            if let oldPipeline {
+                await oldPipeline.stop()
+            }
+            channel.displaySession = nil
+            if let bridge, channel.linkID > 0,
+               channel.extendedNativeWidth > 0 && channel.extendedNativeHeight > 0 {
+                let startedReconfig = dm_bridge_request_resolution_for_link(
+                    bridge, channel.linkID,
+                    Int32(channel.extendedNativeWidth),
+                    Int32(channel.extendedNativeHeight),
+                    channel.extendedNativeRefreshRaw
+                )
+                if startedReconfig != 0 {
+                    await waitForTargetResolution(
+                        bridge,
+                        linkID: channel.linkID,
+                        width: channel.extendedNativeWidth,
+                        height: channel.extendedNativeHeight
+                    )
+                }
+            }
+            await startCaptureIfNeeded(for: channel)
+        }
+        syncWindow()
+        updateStatusIcon()
+    }
+
+    @MainActor
+    func setScalePreset(_ preset: DisplayScalePreset, for linkID: UInt64) {
+        guard let channel = channels[linkID] else { return }
+        channel.scalePreset = preset
+        if !channel.deviceID.isEmpty {
+            pairedStore.setPreferredScalePreset(id: channel.deviceID, preset: preset)
+        }
+        guard channel.workMode == 1, let session = channel.displaySession, session.isHiDPICapable else {
+            syncWindow()
+            return
+        }
+        Task { @MainActor in
+            let ok = (try? await DisplayConfigCoordinator.shared.run {
+                session.applyScalePreset(preset)
+            }) ?? false
+            if ok {
+                await self.rearrangeAllVirtualDisplays()
+            }
+            self.syncWindow()
+        }
+    }
+
+    @MainActor
+    func setWorkMode(_ mode: Int32, for linkID: UInt64) {
+        guard let bridge, let channel = channels[linkID] else { return }
+        let rc = dm_bridge_set_link_work_mode(bridge, linkID, mode)
+        if rc == 0 {
+            let prevMode = channel.workMode
+            channel.workMode = mode
+            Task { @MainActor in
+                await self.handleWorkModeChanged(for: channel, previousMode: prevMode, newMode: mode)
+            }
+        } else if rc == -2 {
+            channel.captureError = "当前电脑无可用物理显示器，无法切入镜像主屏"
+            syncWindow()
+        }
+    }
+
+    @MainActor
+    func setMirrorSourceDisplay(_ displayID: UInt32?, for linkID: UInt64) {
+        guard let channel = channels[linkID] else { return }
+        channel.mirrorSourceDisplayID = displayID
+        if !channel.deviceID.isEmpty {
+            pairedStore.setMirrorSourceDisplayID(id: channel.deviceID, displayID: displayID)
+        }
+        if channel.workMode == 3 && channel.captureWanted {
+            Task { @MainActor in
+                await self.handleWorkModeChanged(for: channel, previousMode: 3, newMode: 3)
+            }
+        } else {
+            syncWindow()
+        }
+    }
+
     @MainActor
     func restartCapture(for channel: DeviceChannel) async {
         guard !channel.captureStarting else { return }
@@ -189,12 +339,41 @@ extension AppController {
         default: captureCodec = options.codec
         }
 
-        if autoVirtualDisplay {
+        let isMirrorMode = (channel.workMode == 3)
+        if !isMirrorMode && negotiatedW > 0 && negotiatedH > 0 {
+            channel.extendedNativeWidth = negotiatedW
+            channel.extendedNativeHeight = negotiatedH
+            if negotiatedRawHz > 0 {
+                channel.extendedNativeRefreshRaw = negotiatedRawHz
+            }
+        }
+
+        if isMirrorMode {
+            if let old = channel.displaySession, old.info.createdByUs {
+                channel.displaySession = nil
+                await DisplayConfigCoordinator.shared.run { old.destroy() }
+                await rearrangeAllVirtualDisplays()
+            }
+            guard let mirrorTarget = resolveMirrorPhysicalDisplay(for: channel) else {
+                channel.captureError = "当前电脑无可用物理显示器，无法镜像"
+                syncWindow()
+                return
+            }
+            if channel.displaySession?.info.displayID != mirrorTarget.id {
+                do {
+                    channel.displaySession = try DisplaySession.attachMirror(displayID: mirrorTarget.id)
+                } catch {
+                    channel.captureError = "\(error)"
+                    syncWindow()
+                    return
+                }
+            }
+        } else if autoVirtualDisplay {
             let needsCreate: Bool
             if let existing = channel.displaySession {
                 needsCreate = !existing.info.createdByUs ||
-                    existing.info.pixelWidth != captureWidth ||
-                    existing.info.pixelHeight != captureHeight ||
+                    existing.targetPixelWidth != captureWidth ||
+                    existing.targetPixelHeight != captureHeight ||
                     abs(existing.info.refreshRate - captureFrameRate) > 0.02
             } else {
                 needsCreate = true
@@ -227,6 +406,7 @@ extension AppController {
                 let serialNum = DisplaySession.stableSerialNumber(for: seed, avoiding: usedSerials)
                 let displayName = virtualDisplayName(for: channel)
                 let positionSnapshot = channel.position
+                let scalePresetSnapshot = channel.scalePreset
 
                 do {
                     let created = try await DisplayConfigCoordinator.shared.run {
@@ -235,6 +415,7 @@ extension AppController {
                             pixelHeight: captureHeight,
                             refreshRate: captureFrameRate,
                             position: positionSnapshot,
+                            scalePreset: scalePresetSnapshot,
                             displayName: displayName,
                             serialNum: serialNum
                         )
@@ -248,8 +429,8 @@ extension AppController {
                     channel.virtualSerial = serialNum
                     channel.displaySession = created
                     await rearrangeAllVirtualDisplays()
-                    NSLog("DeskMate: [link %llu] created virtual display %u (%@ serial=0x%08X) at %@",
-                          channel.linkID, created.info.displayID, created.info.summary, serialNum, positionSnapshot.rawValue)
+                    NSLog("DeskMate: [link %llu] created virtual display %u (%@ serial=0x%08X) at %@ scale=%@",
+                          channel.linkID, created.info.displayID, created.info.summary, serialNum, positionSnapshot.rawValue, scalePresetSnapshot.rawValue)
                 } catch {
                     let maxVirtualDisplayRetries = 3
                     let reason = "DISPLAY_CREATE_FAILED: 虚拟显示器创建失败：\(error)"
@@ -289,6 +470,8 @@ extension AppController {
             height: captureHeight,
             frameRate: captureFrameRate,
             codec: captureCodec,
+            qualityPreset: channel.qualityPreset,
+            maxBitrateMbps: channel.maxBitrateMbps,
             keyframeRequestIDProvider: isDryRun ? nil : { [weak self] in
                 guard let bridge = self?.bridge else { return 0 }
                 return dm_bridge_keyframe_request_id_for_link(bridge, channel.linkID)

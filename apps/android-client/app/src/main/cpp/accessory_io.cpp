@@ -75,6 +75,7 @@ void AccessoryIo::start_async_reader() {
     return;
   }
   stop_reader_.store(false, std::memory_order_release);
+  reader_exited_.store(false, std::memory_order_release);
   async_reader_.store(true, std::memory_order_release);
   reader_thread_ = std::thread([this] { reader_loop(); });
 }
@@ -114,6 +115,16 @@ void AccessoryIo::reset_for_new_session() noexcept {
     rx_fatal_error_ = false;
   }
   rx_cv_.notify_all();
+  if (async_reader_.load(std::memory_order_acquire) &&
+      reader_exited_.load(std::memory_order_acquire) &&
+      !stop_reader_.load(std::memory_order_acquire) &&
+      !hung_up_.load(std::memory_order_acquire) && descriptor_ >= 0) {
+    if (reader_thread_.joinable()) {
+      reader_thread_.join();
+    }
+    reader_exited_.store(false, std::memory_order_release);
+    reader_thread_ = std::thread([this] { reader_loop(); });
+  }
 }
 
 void AccessoryIo::wake() {
@@ -239,6 +250,7 @@ void AccessoryIo::reader_loop() {
     wake();
     break;
   }
+  reader_exited_.store(true, std::memory_order_release);
 }
 
 deskmate::protocol::IoResult AccessoryIo::read(

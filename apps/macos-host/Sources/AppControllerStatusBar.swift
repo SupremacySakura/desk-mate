@@ -111,6 +111,15 @@ extension AppController {
             setDefaultPosition: { [weak self] pos in self?.setDefaultPosition(pos) },
             selectLink: { [weak self] linkID in self?.selectLink(linkID) },
             setLinkPosition: { [weak self] linkID, pos in self?.setPosition(pos, for: linkID) },
+            setLinkScalePreset: { [weak self] linkID, preset in
+                Task { @MainActor in self?.setScalePreset(preset, for: linkID) }
+            },
+            setLinkWorkMode: { [weak self] linkID, mode in
+                Task { @MainActor in self?.setWorkMode(mode, for: linkID) }
+            },
+            setLinkMirrorSource: { [weak self] linkID, displayID in
+                Task { @MainActor in self?.setMirrorSourceDisplay(displayID, for: linkID) }
+            },
             disconnectLink: { [weak self] linkID in self?.disconnectLink(linkID) },
             reconnectDevice: { [weak self] deviceID in self?.reconnectDevice(deviceID) },
             applyDisplayLayout: { [weak self] origins in self?.applyDisplayLayout(origins) },

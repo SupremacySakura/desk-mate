@@ -62,19 +62,63 @@ std::int64_t FramePacer::next_deadline_us(
 
 std::uint32_t compute_target_bitrate_bps(int width, int height, int fps,
                                          bool hevc) noexcept {
+  return compute_target_bitrate_bps(
+      width, height, fps, hevc,
+      deskmate::protocol::StreamQualityPreset::Standard, 0);
+}
+
+std::uint32_t compute_target_bitrate_bps(
+    int width, int height, int fps, bool hevc,
+    deskmate::protocol::StreamQualityPreset preset,
+    std::uint16_t max_bitrate_mbps) noexcept {
+  if (max_bitrate_mbps > 0) {
+    const std::int64_t manual_bps =
+        static_cast<std::int64_t>(std::clamp<int>(max_bitrate_mbps, 5, 120)) *
+        1'000'000LL;
+    return static_cast<std::uint32_t>(manual_bps);
+  }
   const double safe_w = static_cast<double>(std::max(1, width));
   const double safe_h = static_cast<double>(std::max(1, height));
   const double clamped_fps = static_cast<double>(std::clamp(fps, 1, 144));
-  // Match macOS VideoEncoder sublinear FPS scaling and USB 2.0 headroom so
-  // periodic keyframes stay well under the 64 x 12 KiB = 768 KiB cap.
   const double effective_fps =
       clamped_fps <= 60.0 ? clamped_fps : (60.0 + (clamped_fps - 60.0) * 0.5);
-  const double bpp = hevc ? 0.065 : 0.09;
+  const bool text_sharp =
+      preset == deskmate::protocol::StreamQualityPreset::TextSharp;
+  const double bpp =
+      text_sharp ? (hevc ? 0.125 : 0.165) : (hevc ? 0.065 : 0.09);
   const double raw = safe_w * safe_h * effective_fps * bpp;
-  // Clamp to [8M, 24M] so high-refresh streams stay well inside the USB 2.0
-  // AOA budget without bursty oversized IDR/P-frames saturating the scheduler.
+  const std::int64_t ceiling_bps = text_sharp ? 60'000'000LL : 24'000'000LL;
+  const std::int64_t floor_bps = std::min<std::int64_t>(8'000'000LL, ceiling_bps);
   return static_cast<std::uint32_t>(
-      std::clamp<std::int64_t>(std::llround(raw), 8'000'000LL, 24'000'000LL));
+      std::clamp<std::int64_t>(std::llround(raw), floor_bps, ceiling_bps));
+}
+
+std::uint32_t compute_vbv_buffer_bytes(
+    std::uint32_t target_bitrate_bps) noexcept {
+  // Keep single-frame burst safely below 64 * 12 KiB = 768 KiB (~600 KiB cap).
+  constexpr std::uint32_t kMaxFrameBurstBytes = 600'000U;
+  const std::uint32_t proportional =
+      static_cast<std::uint32_t>(static_cast<std::uint64_t>(target_bitrate_bps) /
+                                 32ULL);
+  return std::clamp(proportional, 128'000U, kMaxFrameBurstBytes);
+}
+
+std::pair<std::uint16_t, std::uint16_t> compute_mirror_output_size(
+    int source_w, int source_h, int max_w, int max_h) noexcept {
+  if (source_w < 2 || source_h < 2) {
+    return {1920, 1080};
+  }
+  const int box_w = max_w >= 2 ? max_w : source_w;
+  const int box_h = max_h >= 2 ? max_h : source_h;
+  const double scale =
+      std::min({1.0, static_cast<double>(box_w) / static_cast<double>(source_w),
+                static_cast<double>(box_h) / static_cast<double>(source_h)});
+  int out_w = std::max(2, static_cast<int>(std::floor(source_w * scale)) & ~1);
+  int out_h = std::max(2, static_cast<int>(std::floor(source_h * scale)) & ~1);
+  if (out_w > box_w) out_w = std::max(2, box_w & ~1);
+  if (out_h > box_h) out_h = std::max(2, box_h & ~1);
+  return {static_cast<std::uint16_t>(out_w),
+          static_cast<std::uint16_t>(out_h)};
 }
 
 bool annex_b_has_vcl_nal(std::span<const std::uint8_t> annex_b,

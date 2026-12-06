@@ -602,6 +602,22 @@ napi_value SetWorkMode(napi_env env, napi_callback_info info)
         env, deskmate::device::DeviceEngine::Instance().SetWorkMode(mode));
 }
 
+napi_value SetStreamQuality(napi_env env, napi_callback_info info)
+{
+    std::size_t argc = 2;
+    napi_value argv[2] = {nullptr};
+    std::int32_t preset = 0;
+    std::int32_t max_bitrate_mbps = 0;
+    if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) != napi_ok ||
+        argc < 2 || napi_get_value_int32(env, argv[0], &preset) != napi_ok ||
+        napi_get_value_int32(env, argv[1], &max_bitrate_mbps) != napi_ok) {
+        return Boolean(env, false);
+    }
+    return Boolean(
+        env, deskmate::device::DeviceEngine::Instance().SetStreamQuality(
+                 preset, max_bitrate_mbps));
+}
+
 napi_value SetPreferredCodec(napi_env env, napi_callback_info info)
 {
     std::size_t argc = 1;
@@ -820,6 +836,8 @@ napi_value Init(napi_env env, napi_value exports)
         {"noteLifecycle", nullptr, NoteLifecycle, nullptr, nullptr, nullptr,
          napi_default, nullptr},
         {"setWorkMode", nullptr, SetWorkMode, nullptr, nullptr, nullptr,
+         napi_default, nullptr},
+        {"setStreamQuality", nullptr, SetStreamQuality, nullptr, nullptr, nullptr,
          napi_default, nullptr},
         {"setPreferredCodec", nullptr, SetPreferredCodec, nullptr, nullptr,
          nullptr, napi_default, nullptr},

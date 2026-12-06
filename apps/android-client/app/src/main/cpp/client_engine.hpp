@@ -51,6 +51,7 @@ class ClientEngine {
   void set_touch_enabled(bool enabled);
   void set_display_trackpad_tuning(float pointer_speed, float scroll_speed);
   bool set_work_mode(int mode);
+  bool set_stream_quality(int preset, int max_bitrate_mbps);
   bool send_input(std::uint8_t kind, std::uint8_t pointer_id,
                   std::uint16_t flags, float x, float y, float dx, float dy,
                   std::uint32_t keycode);
@@ -105,6 +106,11 @@ class ClientEngine {
     std::uint64_t rx_bytes{};
     std::uint64_t tx_bytes{};
     int work_mode{1};
+    std::uint64_t work_mode_rejection_count{0};
+    int stream_quality_preset{0};
+    int max_bitrate_mbps{0};
+    bool host_supports_mirror_display{false};
+    bool host_supports_stream_quality{false};
     std::string host_os{"unknown"};
     std::string trackpad_backend{"unknown"};
     std::uint32_t input_capabilities{0};
@@ -153,6 +159,9 @@ class ClientEngine {
   std::atomic<bool> surface_changed_{false};
   std::atomic<bool> surface_attached_{false};
   std::optional<deskmate::protocol::StreamProfile> decoder_config_;
+  std::optional<deskmate::protocol::NegotiatedStream> active_stream_;
+  std::optional<deskmate::protocol::NegotiatedStream> previous_stream_;
+  std::uint32_t decoder_stream_id_{0};
   // Profile the currently open decoder was configured for.
   std::optional<deskmate::protocol::StreamProfile> decoder_open_profile_;
   int accessory_fd_{-1};
@@ -185,7 +194,11 @@ class ClientEngine {
   std::atomic<std::uint32_t> display_trackpad_tuning_{0};
   std::atomic<int> pending_work_mode_{0};
   std::atomic<int> desired_work_mode_{1};
+  std::atomic<bool> pending_stream_quality_{false};
+  std::atomic<int> desired_quality_preset_{0};
+  std::atomic<int> desired_max_bitrate_mbps_{0};
   int work_mode_{1};
+  std::uint64_t work_mode_rejection_count_{0};
   deskmate::protocol::HostCapabilities host_capabilities_{};
   std::chrono::steady_clock::time_point last_audio_frame_at_{};
   bool audio_active_{false};

@@ -62,6 +62,11 @@ class HostController {
   void set_default_position(DisplayPosition pos);
   void select_link(std::uint64_t link_id);
   void set_link_position(std::uint64_t link_id, DisplayPosition pos);
+  void set_link_work_mode(std::uint64_t link_id,
+                          deskmate::protocol::WorkMode mode);
+  void set_link_scale_preset(std::uint64_t link_id, DisplayScalePreset preset);
+  void set_link_mirror_source(std::uint64_t link_id,
+                              const std::string& monitor_device_name);
   void apply_display_layout(const std::vector<MonitorPlacement>& placements);
   void refresh_displays();
   void disconnect_link(std::uint64_t link_id);
@@ -82,6 +87,7 @@ class HostController {
   void handle_system_resume();
 
   void bind_winusb_driver();
+  void install_usbdk_driver();
   void resolve_usb_conflicts();
   void scan_usb_conflicts_now();
   void dismiss_usb_conflicts();
@@ -103,6 +109,8 @@ class HostController {
     std::string device_id;
     std::string device_name;
     DisplayPosition position{DisplayPosition::Right};
+    DisplayScalePreset scale_preset{DisplayScalePreset::Standard};
+    std::string mirror_source_device_name;
 
     std::shared_ptr<LinkSession> session;
     mutable std::mutex capture_mutex;
@@ -115,6 +123,10 @@ class HostController {
     std::string monitor_device_name;
     std::uint32_t monitor_display_id{};
     bool owns_virtual_display{false};
+    bool dpi_scale_applied{false};
+    deskmate::protocol::WorkMode capture_work_mode{
+        deskmate::protocol::WorkMode::ExtendedDisplay};
+    std::uint64_t capture_quality_revision{0};
     std::optional<deskmate::protocol::StreamProfile> capture_profile;
     double capture_refresh_hz{0.0};
     std::string capture_error;
@@ -168,6 +180,9 @@ class HostController {
   void invalidate_vdd_status();
   const MonitorInfo* pick_monitor_locked(
       const std::shared_ptr<LinkChannel>& target) const;
+  const MonitorInfo* pick_physical_mirror_monitor_locked(
+      const std::shared_ptr<LinkChannel>& target) const;
+  [[nodiscard]] bool has_physical_monitor_locked() const;
   DisplayPosition default_position_for_new_channel_locked(
       const std::string& device_id) const;
   void update_channel_metrics(const std::shared_ptr<LinkChannel>& ch);
@@ -239,9 +254,13 @@ class HostController {
   std::string last_usb_scan_summary_;
   std::string last_pnp_aoa_summary_;
   bool driver_missing_{false};
+  bool candidate_driver_missing_{false};
   std::string driver_hint_;
   bool winusb_binding_{false};
   std::string winusb_bind_message_;
+  bool usbdk_installing_{false};
+  std::string usbdk_install_message_;
+  std::atomic<bool> discovery_reload_requested_{false};
   std::vector<UsbConflictInfo> usb_conflicts_;
   bool usb_conflicts_resolving_{false};
   bool usb_conflicts_dismissed_{false};

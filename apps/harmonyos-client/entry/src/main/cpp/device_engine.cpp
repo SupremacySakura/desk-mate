@@ -225,7 +225,7 @@ public:
                                  std::uint32_t config_id,
                                  std::uint32_t video_stream_id) override
     {
-        const bool ok = engine_->CommitProfile(profile);
+        const bool ok = engine_->CommitProfile(profile, config_id, video_stream_id);
         OH_LOG_INFO(LOG_APP,
                     "commit_stream config=%{public}u stream=%{public}u "
                     "encoder=%{public}s %{public}dx%{public}d@%{public}u ok=%{public}d",
@@ -235,13 +235,22 @@ public:
         return ok ? BoundaryResult::Ok : BoundaryResult::Failed;
     }
 
+    void rollback_stream(std::uint32_t config_id,
+                         std::uint32_t video_stream_id) override
+    {
+        OH_LOG_INFO(LOG_APP,
+                    "rollback_stream config=%{public}u stream=%{public}u",
+                    config_id, video_stream_id);
+        engine_->RollbackStream(config_id, video_stream_id);
+    }
+
     void release_stream(std::uint32_t config_id,
                         std::uint32_t video_stream_id) override
     {
         OH_LOG_INFO(LOG_APP,
                     "release_stream config=%{public}u stream=%{public}u",
                     config_id, video_stream_id);
-        engine_->ReleaseDecoder();
+        engine_->ReleaseDecoder(config_id, video_stream_id);
     }
 
 private:
@@ -576,7 +585,8 @@ CapabilitySet DeviceEngine::BuildDeviceCapabilities() const
 bool DeviceEngine::SetWorkMode(int mode)
 {
     if (mode != static_cast<int>(protocol::WorkMode::ExtendedDisplay) &&
-        mode != static_cast<int>(protocol::WorkMode::KeyboardTrackpad)) {
+        mode != static_cast<int>(protocol::WorkMode::KeyboardTrackpad) &&
+        mode != static_cast<int>(protocol::WorkMode::MirrorDisplay)) {
         return false;
     }
     desired_work_mode_.store(mode, std::memory_order_release);
@@ -592,6 +602,27 @@ bool DeviceEngine::SetWorkMode(int mode)
         (void)written;
     }
     OH_LOG_INFO(LOG_APP, "requested work mode=%{public}d", mode);
+    return true;
+}
+
+bool DeviceEngine::SetStreamQuality(int preset, int max_bitrate_mbps)
+{
+    const int norm_preset = (preset == static_cast<int>(protocol::StreamQualityPreset::TextSharp))
+                                ? static_cast<int>(protocol::StreamQualityPreset::TextSharp)
+                                : static_cast<int>(protocol::StreamQualityPreset::Standard);
+    const int norm_bitrate =
+        max_bitrate_mbps <= 0 ? 0 : std::clamp(max_bitrate_mbps, 5, 120);
+    stream_quality_preset_.store(norm_preset, std::memory_order_release);
+    max_bitrate_mbps_.store(norm_bitrate, std::memory_order_release);
+    quality_dirty_.store(true, std::memory_order_release);
+    const int fd = wake_fd_.load(std::memory_order_acquire);
+    if (fd >= 0) {
+        const std::uint64_t value = 1;
+        const ssize_t written = ::write(fd, &value, sizeof(value));
+        (void)written;
+    }
+    OH_LOG_INFO(LOG_APP, "requested stream quality preset=%{public}d maxBitrate=%{public}d",
+                norm_preset, norm_bitrate);
     return true;
 }
 
@@ -695,18 +726,76 @@ bool DeviceEngine::SendInput(std::uint8_t kind, std::uint8_t pointer_id,
     return true;
 }
 
-bool DeviceEngine::CommitProfile(const StreamProfile &profile)
+bool DeviceEngine::CommitProfile(const StreamProfile &profile,
+                                 std::uint32_t config_id,
+                                 std::uint32_t video_stream_id)
 {
     std::lock_guard lock(mutex_);
+    if (active_stream_.has_value() &&
+        (active_stream_->config_id != config_id ||
+         active_stream_->video_stream_id != video_stream_id)) {
+        previous_stream_ = active_stream_;
+    }
+    active_stream_ = protocol::NegotiatedStream{profile, config_id, video_stream_id};
     pending_profile_ = profile;
     profile_dirty_ = true;
+    release_requested_ = false;
     config_dirty_.store(true, std::memory_order_release);
     return true;
 }
 
-void DeviceEngine::ReleaseDecoder()
+void DeviceEngine::RollbackStream(std::uint32_t config_id,
+                                  std::uint32_t video_stream_id)
 {
     std::lock_guard lock(mutex_);
+    if (!active_stream_.has_value() ||
+        active_stream_->config_id != config_id ||
+        active_stream_->video_stream_id != video_stream_id) {
+        return;
+    }
+    if (previous_stream_.has_value()) {
+        active_stream_ = previous_stream_;
+        previous_stream_.reset();
+        pending_profile_ = active_stream_->profile;
+        profile_dirty_ = true;
+        release_requested_ = false;
+        config_dirty_.store(true, std::memory_order_release);
+    } else {
+        active_stream_.reset();
+        pending_profile_.reset();
+        profile_dirty_ = false;
+        release_requested_ = true;
+        config_dirty_.store(true, std::memory_order_release);
+    }
+}
+
+void DeviceEngine::ReleaseDecoder(std::uint32_t config_id,
+                                  std::uint32_t video_stream_id)
+{
+    std::lock_guard lock(mutex_);
+    if (previous_stream_.has_value() &&
+        previous_stream_->config_id == config_id &&
+        previous_stream_->video_stream_id == video_stream_id) {
+        previous_stream_.reset();
+    }
+    // During live reconfiguration (e.g. ExtendedDisplay <-> MirrorDisplay),
+    // DeviceSession commits the new stream first and only releases the
+    // previous stream when the first IDR of the new stream arrives. Ignore
+    // releases for superseded stream IDs so the newly opened decoder stays alive.
+    if (active_stream_.has_value() &&
+        (active_stream_->config_id != config_id ||
+         active_stream_->video_stream_id != video_stream_id)) {
+        OH_LOG_INFO(LOG_APP,
+                    "ignoring superseded release_stream config=%{public}u stream=%{public}u "
+                    "(active config=%{public}u stream=%{public}u)",
+                    config_id, video_stream_id,
+                    active_stream_->config_id, active_stream_->video_stream_id);
+        return;
+    }
+    active_stream_.reset();
+    previous_stream_.reset();
+    pending_profile_.reset();
+    profile_dirty_ = false;
     release_requested_ = true;
     config_dirty_.store(true, std::memory_order_release);
 }
@@ -714,6 +803,7 @@ void DeviceEngine::ReleaseDecoder()
 bool DeviceEngine::EnsureDecoder()
 {
     std::optional<StreamProfile> profile;
+    std::uint32_t target_stream_id = 0;
     void *window = nullptr;
     {
         std::lock_guard lock(mutex_);
@@ -722,6 +812,7 @@ bool DeviceEngine::EnsureDecoder()
             return decoder_ != nullptr;
         }
         profile = pending_profile_;
+        target_stream_id = active_stream_.has_value() ? active_stream_->video_stream_id : 0;
         window = native_window_;
     }
     if (!profile.has_value()) {
@@ -744,6 +835,7 @@ bool DeviceEngine::EnsureDecoder()
         std::lock_guard lock(mutex_);
         profile_dirty_ = false;
         if (ok) {
+            decoder_stream_id_ = target_stream_id;
             ++decoder_opens_;
             active_codec_ = profile->encoder == VideoEncoder::Hevc ? "HEVC" : "H.264";
             active_resolution_ =
@@ -875,9 +967,16 @@ void DeviceEngine::DrainVideo()
     // A paused stream keeps the last rendered frame on screen: the frames that
     // keep arriving are consumed from the session but never pushed, otherwise
     // the surface would keep advancing while the host believes it is frozen.
+    std::uint32_t expected_stream_id = 0;
+    {
+        std::lock_guard lock(mutex_);
+        expected_stream_id = decoder_stream_id_;
+    }
     const bool paused = session_->state() == SessionState::Paused;
     for (auto &frame : frames) {
-        if (paused) {
+        if (paused ||
+            (expected_stream_id != 0 &&
+             frame.header.video_stream_id != expected_stream_id)) {
             std::lock_guard lock(mutex_);
             ++frames_dropped_;
             continue;
@@ -1104,9 +1203,16 @@ void DeviceEngine::WorkerMain()
         last_clock_sync_ = {};
         {
             std::lock_guard lock(mutex_);
+            active_stream_.reset();
+            previous_stream_.reset();
+            pending_profile_.reset();
+            decoder_stream_id_ = 0;
+            profile_dirty_ = false;
+            release_requested_ = false;
             link_rtt_ms_ = -1.0;
             clock_offset_us_ = 0;
             work_mode_ = 1;
+            work_mode_rejection_count_ = 0;
             host_capabilities_ = protocol::HostCapabilities{};
             touchbar_granted_mask_ = 0;
             tb_system_.reset();
@@ -1123,6 +1229,10 @@ void DeviceEngine::WorkerMain()
         }
         desired_work_mode_.store(1, std::memory_order_release);
         pending_work_mode_.store(0, std::memory_order_release);
+        quality_dirty_.store(
+            stream_quality_preset_.load(std::memory_order_acquire) != 0 ||
+                max_bitrate_mbps_.load(std::memory_order_acquire) != 0,
+            std::memory_order_release);
         pending_decoder_recovery_ = false;
         pending_decoder_recovery_reason_ = nullptr;
         config_dirty_.store(true, std::memory_order_release);
@@ -1195,11 +1305,33 @@ void DeviceEngine::WorkerMain()
                 const auto target_wm = static_cast<protocol::WorkMode>(pending_wm);
                 if (session_->request_work_mode(target_wm) == SessionCommandStatus::Ok) {
                     pending_work_mode_.store(0, std::memory_order_release);
-                    if (target_wm == protocol::WorkMode::ExtendedDisplay) {
+                    if (target_wm == protocol::WorkMode::ExtendedDisplay ||
+                        target_wm == protocol::WorkMode::MirrorDisplay) {
                         stall_last_received_ = frames_received_;
                         stall_last_rendered_ =
                             decoder_ != nullptr ? decoder_->stats().frames_rendered : 0;
                         stall_since_ = std::chrono::steady_clock::now();
+                    }
+                }
+            }
+            if (quality_dirty_.load(std::memory_order_acquire) &&
+                session_ != nullptr &&
+                session_->state() == SessionState::Streaming) {
+                const bool host_supports_quality =
+                    (session_->host_capabilities().input_capabilities &
+                     protocol::kInputCapStreamQuality) != 0;
+                if (!host_supports_quality) {
+                    quality_dirty_.store(false, std::memory_order_release);
+                } else {
+                    protocol::StreamQualityMessage qmsg;
+                    qmsg.preset = static_cast<protocol::StreamQualityPreset>(
+                        stream_quality_preset_.load(std::memory_order_acquire));
+                    qmsg.chroma_hint = protocol::StreamChromaHint::Auto420;
+                    qmsg.max_bitrate_mbps = static_cast<std::uint16_t>(
+                        max_bitrate_mbps_.load(std::memory_order_acquire));
+                    if (session_->request_stream_quality(qmsg) ==
+                        SessionCommandStatus::Ok) {
+                        quality_dirty_.store(false, std::memory_order_release);
                     }
                 }
             }
@@ -1232,6 +1364,8 @@ void DeviceEngine::WorkerMain()
                 if (release && decoder_ != nullptr) {
                     decoder_->Close();
                     decoder_.reset();
+                    std::lock_guard lock(mutex_);
+                    decoder_stream_id_ = 0;
                 }
                 ApplyPendingSurface();
                 if (dirty) {
@@ -1239,7 +1373,7 @@ void DeviceEngine::WorkerMain()
                 }
                 if (foreground_recovery &&
                     session_->state() == SessionState::Streaming &&
-                    session_->work_mode() == protocol::WorkMode::ExtendedDisplay) {
+                    session_->work_mode() != protocol::WorkMode::KeyboardTrackpad) {
                     RecoverDecoder("foreground_resume");
                 }
             }
@@ -1275,7 +1409,7 @@ void DeviceEngine::WorkerMain()
                     current_lifecycle = lifecycle_;
                 }
                 if (current_state == SessionState::Streaming &&
-                    session_->work_mode() == protocol::WorkMode::ExtendedDisplay &&
+                    session_->work_mode() != protocol::WorkMode::KeyboardTrackpad &&
                     decoder_ != nullptr && decoder_->surface_attached() &&
                     current_lifecycle != "background") {
                     const std::uint64_t rendered_now = decoder_->stats().frames_rendered;
@@ -1302,10 +1436,12 @@ void DeviceEngine::WorkerMain()
                 const auto clock_est = session_->clock_estimate();
                 const auto host_caps = session_->host_capabilities();
                 const int cur_wm = static_cast<int>(session_->work_mode());
+                const auto rej_count = session_->work_mode_rejection_count();
                 std::lock_guard lock(mutex_);
                 decoder_stats_ = latest_decoder;
                 rx_bytes_ = io_snapshot.bytes_read;
                 work_mode_ = cur_wm;
+                work_mode_rejection_count_ = rej_count;
                 host_capabilities_ = host_caps;
                 if (clock_est.has_value()) {
                     link_rtt_ms_ =
@@ -1587,9 +1723,14 @@ std::string DeviceEngine::SnapshotJson() const
          << "\"sessions\":" << sessions_started_ << ","
          << "\"workerExits\":" << worker_exits_ << ","
          << "\"workMode\":" << work_mode_ << ","
+         << "\"workModeRejectionCount\":" << work_mode_rejection_count_ << ","
+         << "\"streamQualityPreset\":" << stream_quality_preset_.load(std::memory_order_acquire) << ","
+         << "\"maxBitrateMbps\":" << max_bitrate_mbps_.load(std::memory_order_acquire) << ","
          << "\"hostOs\":\"" << protocol::host_os_name(host_capabilities_.host_os) << "\","
          << "\"trackpadBackend\":\"" << protocol::trackpad_backend_name(host_capabilities_.trackpad_backend) << "\","
          << "\"inputCapabilities\":" << host_capabilities_.input_capabilities << ","
+         << "\"hostSupportsMirrorDisplay\":" << ((host_capabilities_.input_capabilities & protocol::kInputCapMirrorDisplay) != 0 ? "true" : "false") << ","
+         << "\"hostSupportsStreamQuality\":" << ((host_capabilities_.input_capabilities & protocol::kInputCapStreamQuality) != 0 ? "true" : "false") << ","
          << "\"audioActive\":" << (audio_active_ ? "true" : "false") << ","
          << "\"error\":\"" << last_error_ << "\""
          << "}";

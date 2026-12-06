@@ -48,6 +48,8 @@ bool has_valid_tags(const std::vector<T>& values, std::uint8_t maximum) {
 
 bool supports_profile(const CapabilitySet& capabilities,
                       const StreamProfile& profile);
+bool supports_mirror_profile(const CapabilitySet& capabilities,
+                             const StreamProfile& profile);
 std::optional<StreamProfile> intersect_capabilities(
     const CapabilitySet& host, const CapabilitySet& device,
     bool accept_device_resolution = false);

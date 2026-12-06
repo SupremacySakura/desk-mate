@@ -1,5 +1,7 @@
 #pragma once
 
+#include "deskmate/protocol.hpp"
+
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -20,6 +22,9 @@ struct CaptureOptions {
   std::uint16_t height{1200};
   double refresh_hz{60.0};
   bool hevc{true};
+  deskmate::protocol::StreamQualityPreset quality_preset{
+      deskmate::protocol::StreamQualityPreset::Standard};
+  std::uint16_t max_bitrate_mbps{0};
   // Empty selects the primary monitor. A monitor handle from the Win32
   // enumeration is used when the host needs a dedicated virtual display.
   std::uintptr_t monitor_handle{};
@@ -227,6 +232,24 @@ class LatestFrameQueue {
 [[nodiscard]] std::uint32_t compute_target_bitrate_bps(int width, int height,
                                                        int fps,
                                                        bool hevc) noexcept;
+
+// Extended bitrate computation honoring client-side quality preset and max
+// bitrate cap (0 = Auto: 24 Mbps for Standard, 40 Mbps for TextSharp).
+[[nodiscard]] std::uint32_t compute_target_bitrate_bps(
+    int width, int height, int fps, bool hevc,
+    deskmate::protocol::StreamQualityPreset preset,
+    std::uint16_t max_bitrate_mbps) noexcept;
+
+// Computes Media Foundation VBV buffer size capped safely below the
+// 64 x 12 KiB = 768 KiB single-frame USB fragmentation limit.
+[[nodiscard]] std::uint32_t compute_vbv_buffer_bytes(
+    std::uint32_t target_bitrate_bps) noexcept;
+
+// Scales a physical display's pixel dimensions proportionally into the client's
+// max allowed box without upscaling, aligned to even dimensions.
+[[nodiscard]] std::pair<std::uint16_t, std::uint16_t>
+compute_mirror_output_size(int source_w, int source_h, int max_w,
+                           int max_h) noexcept;
 
 // Returns true when an Annex-B access unit contains at least one coded slice
 // (VCL NAL unit), distinguishing real frames from parameter-set-only packets.

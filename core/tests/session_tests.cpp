@@ -4136,6 +4136,113 @@ struct TestCase {
   void (*run)();
 };
 
+void test_mirror_display_work_mode_rejection_and_proportional_reconfigure() {
+  using deskmate::protocol::WorkMode;
+
+  HostSessionConfig host_cfg = default_host_config();
+  host_cfg.accept_device_resolution = true;
+  host_cfg.host_capabilities.input_capabilities =
+      deskmate::protocol::kInputCapMirrorDisplay |
+      deskmate::protocol::kInputCapStreamQuality;
+  SessionPair pair(host_cfg, default_device_config());
+  drive_to_streaming_with_first_idr(pair);
+
+  // Headless host rejects MirrorDisplay cleanly without terminating.
+  pair.host.set_mirror_available(false);
+  CHECK_EQ(static_cast<int>(pair.device.request_work_mode(WorkMode::MirrorDisplay)),
+           static_cast<int>(SessionCommandStatus::Ok));
+  for (int i = 0; i < 6; ++i) {
+    pair.device.pump();
+    pair.host.pump();
+  }
+  CHECK(!pair.host.is_terminal());
+  CHECK(!pair.device.is_terminal());
+  CHECK(pair.host.work_mode() == WorkMode::ExtendedDisplay);
+  CHECK(pair.device.work_mode() == WorkMode::ExtendedDisplay);
+  CHECK(pair.device.last_work_mode_rejected());
+  CHECK_EQ(pair.device.work_mode_rejection_count(), 1U);
+  CHECK_EQ(static_cast<int>(pair.host.set_work_mode(WorkMode::MirrorDisplay)),
+           static_cast<int>(SessionCommandStatus::DisplayUnavailable));
+
+  // Enable mirror availability and switch to MirrorDisplay.
+  pair.host.set_mirror_available(true);
+  CHECK_EQ(static_cast<int>(pair.device.request_work_mode(WorkMode::MirrorDisplay)),
+           static_cast<int>(SessionCommandStatus::Ok));
+  for (int i = 0; i < 6; ++i) {
+    pair.device.pump();
+    pair.host.pump();
+  }
+  CHECK(pair.host.work_mode() == WorkMode::MirrorDisplay);
+  CHECK(pair.device.work_mode() == WorkMode::MirrorDisplay);
+  CHECK(!pair.device.last_work_mode_rejected());
+  CHECK(pair.host.capture_encoding_intent());
+
+  // Reconfigure to a proportional 16:9 mirror size (1600x900) inside 1920x1200.
+  const StreamProfile mirror_profile{
+      VideoEncoder::H264, PixelFormat::Nv12, DisplayResolution{1600, 900, 60}};
+  drive_to_reconfiguration_pending_idr(pair, mirror_profile, 2, 0x55AA0001);
+  // Before the first IDR is confirmed, active_video_stream() must already expose
+  // the newly committed mirror target resolution so Host encoders match the
+  // Device decoder immediately.
+  CHECK(pair.host.active_video_stream().has_value());
+  CHECK_EQ(pair.host.active_video_stream()->profile.resolution,
+           (DisplayResolution{1600, 900, 60}));
+  CHECK_EQ(pair.host.send_video_frame(std::vector<std::uint8_t>{0x65}, 9000, true),
+           VideoSendStatus::Sent);
+  pair.host.pump();
+  pair.device.pump();
+  pair.host.pump();
+  CHECK_EQ(static_cast<int>(pair.host.state()),
+           static_cast<int>(SessionState::Streaming));
+  CHECK_EQ(pair.host.negotiated_stream()->profile.resolution,
+           (DisplayResolution{1600, 900, 60}));
+  CHECK_EQ(pair.device.negotiated_stream()->profile.resolution,
+           (DisplayResolution{1600, 900, 60}));
+  CHECK((pair.device.host_capabilities().input_capabilities &
+         (deskmate::protocol::kInputCapMirrorDisplay |
+          deskmate::protocol::kInputCapStreamQuality)) ==
+        (deskmate::protocol::kInputCapMirrorDisplay |
+         deskmate::protocol::kInputCapStreamQuality));
+
+  // Host-initiated switch back to ExtendedDisplay syncs Device cleanly.
+  CHECK_EQ(static_cast<int>(pair.host.set_work_mode(WorkMode::ExtendedDisplay)),
+           static_cast<int>(SessionCommandStatus::Ok));
+  for (int i = 0; i < 6; ++i) {
+    pair.host.pump();
+    pair.device.pump();
+  }
+  CHECK(pair.host.work_mode() == WorkMode::ExtendedDisplay);
+  CHECK(pair.device.work_mode() == WorkMode::ExtendedDisplay);
+}
+
+void test_stream_quality_hot_update_over_session() {
+  using deskmate::protocol::StreamChromaHint;
+  using deskmate::protocol::StreamQualityMessage;
+  using deskmate::protocol::StreamQualityPreset;
+
+  SessionPair pair(default_host_config(), default_device_config());
+  drive_to_streaming_with_first_idr(pair);
+  CHECK_EQ(pair.host.stream_quality_revision(), 0U);
+
+  StreamQualityMessage req{};
+  req.preset = StreamQualityPreset::TextSharp;
+  req.chroma_hint = StreamChromaHint::Auto420;
+  req.max_bitrate_mbps = 60;
+  CHECK_EQ(static_cast<int>(pair.device.request_stream_quality(req)),
+           static_cast<int>(SessionCommandStatus::Ok));
+  for (int i = 0; i < 6; ++i) {
+    pair.device.pump();
+    pair.host.pump();
+  }
+  CHECK(!pair.host.is_terminal());
+  CHECK(!pair.device.is_terminal());
+  CHECK_EQ(pair.host.stream_quality_revision(), 1U);
+  CHECK(pair.host.stream_quality().preset == StreamQualityPreset::TextSharp);
+  CHECK_EQ(pair.host.stream_quality().max_bitrate_mbps, 60U);
+  CHECK(pair.device.stream_quality().preset == StreamQualityPreset::TextSharp);
+  CHECK_EQ(pair.device.stream_quality().max_bitrate_mbps, 60U);
+}
+
 }  // namespace
 
 int main() {
@@ -4316,6 +4423,10 @@ int main() {
        test_client_hello_reports_client_platform_and_defaults_to_unknown},
       {"host capabilities and hot work mode switch",
        test_host_capabilities_and_hot_work_mode_switch},
+      {"mirror display work mode rejection and proportional reconfigure",
+       test_mirror_display_work_mode_rejection_and_proportional_reconfigure},
+      {"stream quality hot update over session",
+       test_stream_quality_hot_update_over_session},
   };
   for (const auto& test : tests) {
     const int before = failures;

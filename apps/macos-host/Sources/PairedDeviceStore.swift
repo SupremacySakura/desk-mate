@@ -60,6 +60,8 @@ struct PairedDevice: Identifiable, Codable, Equatable {
     var firstPairedAt: Date
     var lastResolution: String?
     var preferredPosition: DisplayPosition? = nil
+    var preferredScalePreset: DisplayScalePreset? = nil
+    var mirrorSourceDisplayID: UInt32? = nil
     var platform: ClientPlatformKind? = nil
 
     var displayName: String {
@@ -321,6 +323,28 @@ final class PairedDeviceStore {
         guard let index = devices.firstIndex(where: { $0.id == id }) else { return }
         guard devices[index].preferredPosition != position else { return }
         devices[index].preferredPosition = position
+        save()
+    }
+
+    func preferredScalePreset(for id: String) -> DisplayScalePreset {
+        devices.first(where: { $0.id == id })?.preferredScalePreset ?? .standard
+    }
+
+    func setPreferredScalePreset(id: String, preset: DisplayScalePreset) {
+        guard let index = devices.firstIndex(where: { $0.id == id }) else { return }
+        guard devices[index].preferredScalePreset != preset else { return }
+        devices[index].preferredScalePreset = preset
+        save()
+    }
+
+    func mirrorSourceDisplayID(for id: String) -> UInt32? {
+        devices.first(where: { $0.id == id })?.mirrorSourceDisplayID
+    }
+
+    func setMirrorSourceDisplayID(id: String, displayID: UInt32?) {
+        guard let index = devices.firstIndex(where: { $0.id == id }) else { return }
+        guard devices[index].mirrorSourceDisplayID != displayID else { return }
+        devices[index].mirrorSourceDisplayID = displayID
         save()
     }
 

@@ -1312,6 +1312,70 @@ void test_usb_onboarding_classifiers_and_aoa_whitelist() {
   CHECK(joined.find("adb.exe") != std::string::npos);
 }
 
+void test_pro_display_quality_mirror_and_dpi_scaling() {
+  using namespace deskmate::windows;
+  using deskmate::protocol::StreamQualityPreset;
+
+  // 1. TextSharp increases auto bitrate over Standard, and manual bitrate
+  //    targets take direct effect without being clipped by the auto bpp formula.
+  const auto std_auto = compute_target_bitrate_bps(
+      2800, 1840, 60, true, StreamQualityPreset::Standard, 0);
+  const auto sharp_auto = compute_target_bitrate_bps(
+      2800, 1840, 60, true, StreamQualityPreset::TextSharp, 0);
+  CHECK(std_auto <= 24'000'000U);
+  CHECK(sharp_auto > std_auto && sharp_auto <= 60'000'000U);
+
+  const auto capped_15 = compute_target_bitrate_bps(
+      2800, 1840, 60, true, StreamQualityPreset::TextSharp, 15);
+  CHECK(capped_15 == 15'000'000U);
+  const auto manual_80 = compute_target_bitrate_bps(
+      2800, 1840, 120, true, StreamQualityPreset::TextSharp, 80);
+  CHECK(manual_80 == 80'000'000U);
+
+  // 2. VBV buffer ceiling stays safely below 64 * 12 KiB = 768 KiB (~600 KiB).
+  CHECK(compute_vbv_buffer_bytes(80'000'000U) <= 600'000U);
+  CHECK(compute_vbv_buffer_bytes(8'000'000U) >= 128'000U);
+
+  // 3. Proportional mirror output size (even-aligned, no upscaling).
+  const auto [m1_w, m1_h] = compute_mirror_output_size(3840, 2160, 2800, 1840);
+  CHECK(m1_w == 2800 && m1_h == 1574);
+  CHECK((m1_w % 2) == 0 && (m1_h % 2) == 0);
+  const auto [m2_w, m2_h] = compute_mirror_output_size(1920, 1080, 2800, 1840);
+  CHECK(m2_w == 1920 && m2_h == 1080);
+
+  // 4. Relative DPI step calculation clamps safely within driver range.
+  CHECK(compute_dpi_relative_step(DisplayScalePreset::Standard, -2, 3) == 0);
+  CHECK(compute_dpi_relative_step(DisplayScalePreset::LargerText, -2, 3) == 1);
+  CHECK(compute_dpi_relative_step(DisplayScalePreset::MoreSpace, -2, 3) == -1);
+  CHECK(compute_dpi_relative_step(DisplayScalePreset::MoreSpace, 0, 2) == 0);
+  CHECK(compute_dpi_relative_step(DisplayScalePreset::LargerText, -2, 0) == 0);
+
+  // 5. SettingsStore persists scale_preset and mirror_source_device_name.
+#ifdef _WIN32
+  const std::string tmp =
+      (std::filesystem::temp_directory_path() / "deskmate_pro_display.json")
+          .string();
+#else
+  const std::string tmp = "/tmp/deskmate_pro_display.json";
+#endif
+  std::error_code ec;
+  std::filesystem::remove(tmp, ec);
+  {
+    SettingsStore store(tmp);
+    store.record_seen_device("usb:SN999", "MatePad Pro", "HUAWEI", "SN999");
+    store.set_scale_preset("usb:SN999", DisplayScalePreset::LargerText);
+    store.set_mirror_source("usb:SN999", "\\\\.\\DISPLAY2");
+    CHECK(store.save());
+  }
+  {
+    SettingsStore reloaded(tmp);
+    CHECK(reloaded.scale_preset_for("usb:SN999") ==
+          DisplayScalePreset::LargerText);
+    CHECK(reloaded.mirror_source_for("usb:SN999") == "\\\\.\\DISPLAY2");
+  }
+  std::filesystem::remove(tmp, ec);
+}
+
 }  // namespace
 
 int main() {
@@ -1339,6 +1403,7 @@ int main() {
   test_virtual_display_selection_and_mode_change_guard();
   test_windows_trackpad_engine_physics_and_hid_keyboard();
   test_usb_onboarding_classifiers_and_aoa_whitelist();
+  test_pro_display_quality_mirror_and_dpi_scaling();
   if (failures != 0) {
     return 1;
   }

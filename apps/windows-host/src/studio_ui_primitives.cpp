@@ -271,6 +271,8 @@ bool has_bundled_parsec_vdd() {
 
 bool has_bundled_zadig() { return !cached_bundled_zadig().empty(); }
 
+bool has_bundled_usbdk() { return has_bundled_usbdk_installer(); }
+
 void launch_parsec_vdd_or_web() {
   const auto path = cached_bundled_parsec_vdd();
   if (!path.empty()) {
@@ -287,6 +289,10 @@ void launch_zadig_or_web() {
     return;
   }
   open_shell_target(L"https://zadig.akeo.ie/");
+}
+
+void launch_usbdk_web() {
+  open_shell_target(L"https://github.com/daynix/UsbDk/releases");
 }
 
 std::string format_bitrate_mbps(double mbps) {

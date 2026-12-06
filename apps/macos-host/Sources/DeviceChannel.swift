@@ -28,6 +28,9 @@ struct BridgeLinkSnapshot: Decodable {
     let deviceManufacturer: String
     let deviceSerial: String
     let clientPlatform: String?
+    let workMode: Int32?
+    let qualityPreset: Int32?
+    let maxBitrateMbps: Int32?
     let error: String
 }
 
@@ -75,6 +78,15 @@ final class DeviceChannel {
     var removedFromBridge: Bool = false
 
     var position: DisplayPosition
+    var scalePreset: DisplayScalePreset = .standard
+    var workMode: Int32 = 1 // 1=ExtendedDisplay, 2=KeyboardTrackpad, 3=MirrorDisplay
+    var mirrorSourceDisplayID: UInt32? = nil
+    var extendedNativeWidth: Int = 0
+    var extendedNativeHeight: Int = 0
+    var extendedNativeRefreshRaw: Int32 = 0
+    var qualityPreset: StreamQualityPreset = .standard
+    var maxBitrateMbps: Int = 0
+    var lastQualityRevision: UInt64 = 0
     var virtualSerial: UInt32 = 0
     var manualDisplayID: UInt32? = nil
     var displaySession: DisplaySession? = nil

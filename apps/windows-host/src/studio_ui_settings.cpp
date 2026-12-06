@@ -800,7 +800,7 @@ float StudioWindowController::draw_settings_system(const RenderTarget& t,
                                                    float x, float y, float w) {
   const ThemePalette& p = *t.theme;
   const float top = y;
-  const float card_h = 260.0F;
+  const float card_h = 312.0F;
   t.fill_round(D2D1::RectF(x, top, x + w, top + card_h), 18.0F, p.surface);
   auto sys_row = [&](int idx, const char* title, const char* badge, Tone tone,
                      const std::string& detail, const char* btn_label,
@@ -900,6 +900,37 @@ float StudioWindowController::draw_settings_system(const RenderTarget& t,
               ? std::function<void()>([] { launch_zadig_or_web(); })
               : std::function<void()>{});
 
+  const bool bundled_usbdk = state_.has_bundled_usbdk || has_bundled_usbdk();
+  const char* usbdk_badge =
+      state_.usbdk_active
+          ? "已启用"
+          : (state_.usbdk_installed ? "已安装" : "未安装");
+  const std::string usbdk_detail =
+      !state_.usbdk_install_message.empty()
+          ? state_.usbdk_install_message
+          : (state_.usbdk_installed
+                 ? "支持免开安卓 USB 调试、在 MIDI/MTP/仅充电等任意模式下直接切换 AOA"
+                 : "可选安装：支持免开安卓 USB 调试、在任意 USB 模式下直连，且不替换手机原有驱动");
+  sys_row(4, "UsbDk 免调试", usbdk_badge,
+          state_.usbdk_installed ? Tone::Positive : Tone::Neutral, usbdk_detail,
+          state_.usbdk_installed
+              ? nullptr
+              : (state_.usbdk_installing
+                     ? "安装中…"
+                     : (bundled_usbdk ? "一键安装" : "获取 UsbDk")),
+          state_.usbdk_installed
+              ? std::function<void()>{}
+              : std::function<void()>([this, bundled_usbdk] {
+                  if (bundled_usbdk) {
+                    if (!state_.usbdk_installing) {
+                      controller_.install_usbdk_driver();
+                      refresh_now();
+                    }
+                  } else {
+                    launch_usbdk_web();
+                  }
+                }));
+
   const bool has_conflicts = !state_.usb_conflicts.empty();
   const std::string conflict_badge =
       has_conflicts
@@ -912,7 +943,7 @@ float StudioWindowController::draw_settings_system(const RenderTarget& t,
                  ? ("疑似占用 USB：" +
                     format_usb_conflict_names(state_.usb_conflicts))
                  : "自动检测 adb / hdc / 华为手机助手等可能抢占 USB 端口的进程");
-  sys_row(4, "USB 端口占用", conflict_badge.c_str(),
+  sys_row(5, "USB 端口占用", conflict_badge.c_str(),
           has_conflicts ? Tone::Warning : Tone::Positive, conflict_detail,
           has_conflicts
               ? (state_.usb_conflicts_resolving ? "关闭中…" : "一键关闭")

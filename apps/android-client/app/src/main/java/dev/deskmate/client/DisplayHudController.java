@@ -39,6 +39,7 @@ final class DisplayHudController {
     private LinearLayout controlCluster;
     private ImageButton hudToggleBtn;
     private TextView hudReturnBtn;
+    private TextView hudMirrorBtn;
     private TextView hudRotateBtn;
     private TextView hudKeyboardBtn;
 
@@ -76,6 +77,8 @@ final class DisplayHudController {
     private boolean hudStateInitialized;
     private boolean lastHudExpanded;
     private boolean lastHudPortrait;
+    private boolean lastHudMirrorMode;
+    private boolean lastHudSupportsMirror = true;
     private boolean lastHudShowFps;
     private int lastHudFps = -1;
     private int lastHudRxFps = -1;
@@ -108,6 +111,7 @@ final class DisplayHudController {
     @SuppressLint("ClickableViewAccessibility")
     void init(Runnable onReturnHome,
               Runnable onSwitchToKeyboard,
+              Runnable onToggleMirrorMode,
               Runnable onToggleOrientation,
               Runnable onToggleControls) {
         this.onToggleControlsCallback = onToggleControls;
@@ -149,6 +153,10 @@ final class DisplayHudController {
         hudReturnBtn = makeActionPill("返回主页", R.drawable.ic_quiet_back, 18f, () -> {
             wakeFromIdle();
             onReturnHome.run();
+        });
+        hudMirrorBtn = makeActionPill("镜像", R.drawable.ic_quiet_display, 15f, () -> {
+            wakeFromIdle();
+            onToggleMirrorMode.run();
         });
         hudRotateBtn = makeActionPill("竖屏", R.drawable.ic_quiet_refresh, 15f, () -> {
             wakeFromIdle();
@@ -199,6 +207,8 @@ final class DisplayHudController {
 
     void update(boolean controlsExpanded,
                 boolean isPortrait,
+                boolean isMirrorMode,
+                boolean hostSupportsMirrorDisplay,
                 boolean showFps,
                 int fps,
                 int rxFps,
@@ -223,6 +233,8 @@ final class DisplayHudController {
         if (hudStateInitialized &&
             controlsExpanded == lastHudExpanded &&
             isPortrait == lastHudPortrait &&
+            isMirrorMode == lastHudMirrorMode &&
+            hostSupportsMirrorDisplay == lastHudSupportsMirror &&
             showFps == lastHudShowFps &&
             fps == lastHudFps &&
             rxFps == lastHudRxFps &&
@@ -240,7 +252,12 @@ final class DisplayHudController {
             hudRotateBtn.setText(isPortrait ? "横屏" : "竖屏");
             hudRotateBtn.setContentDescription(isPortrait ? "切换为横屏副屏" : "切换为竖屏副屏");
         }
-        if (!hudStateInitialized || controlsExpanded != lastHudExpanded) {
+        if (!hudStateInitialized || isMirrorMode != lastHudMirrorMode) {
+            hudMirrorBtn.setText(isMirrorMode ? "扩展" : "镜像");
+            hudMirrorBtn.setContentDescription(isMirrorMode ? "切换为扩展副屏" : "切换为镜像主屏");
+        }
+        if (!hudStateInitialized || controlsExpanded != lastHudExpanded ||
+            isMirrorMode != lastHudMirrorMode || hostSupportsMirrorDisplay != lastHudSupportsMirror) {
             lastHudExpanded = controlsExpanded;
             if (controlsExpanded) {
                 wakeFromIdle();
@@ -250,14 +267,19 @@ final class DisplayHudController {
             final boolean animate = hudStateInitialized && UiModels.areAnimationsEnabled(context);
             final float targetRotation = chevronRotationAngle();
             hudToggleBtn.setContentDescription(controlsExpanded ? "收起显示工具栏" : "展开显示工具栏");
-            final View[] expandableBtns = new View[] { hudReturnBtn, hudRotateBtn, hudKeyboardBtn };
+            final View[] expandableBtns = new View[] { hudReturnBtn, hudMirrorBtn, hudRotateBtn, hudKeyboardBtn };
+            final boolean[] btnAllowed = new boolean[] {
+                true, hostSupportsMirrorDisplay, !isMirrorMode, true
+            };
             if (animate) {
                 hudToggleBtn.animate().rotation(targetRotation)
                     .setDuration(180L)
                     .setInterpolator(new DecelerateInterpolator())
                     .start();
-                for (final View btn : expandableBtns) {
-                    if (controlsExpanded) {
+                for (int idx = 0; idx < expandableBtns.length; idx++) {
+                    final View btn = expandableBtns[idx];
+                    final boolean showBtn = controlsExpanded && btnAllowed[idx];
+                    if (showBtn) {
                         btn.setVisibility(View.VISIBLE);
                         btn.setAlpha(0f);
                         btn.setScaleX(0.94f);
@@ -272,24 +294,23 @@ final class DisplayHudController {
                             .setDuration(130L)
                             .setInterpolator(new DecelerateInterpolator())
                             .withEndAction(() -> {
-                                if (!lastHudExpanded) {
-                                    btn.setVisibility(View.GONE);
-                                    btn.setAlpha(1f);
-                                    btn.setScaleX(1f);
-                                    btn.setScaleY(1f);
-                                    applyClusterPosition();
-                                }
+                                btn.setVisibility(View.GONE);
+                                btn.setAlpha(1f);
+                                btn.setScaleX(1f);
+                                btn.setScaleY(1f);
+                                applyClusterPosition();
                             })
                             .start();
                     }
                 }
             } else {
                 hudToggleBtn.setRotation(targetRotation);
-                for (final View btn : expandableBtns) {
+                for (int idx = 0; idx < expandableBtns.length; idx++) {
+                    final View btn = expandableBtns[idx];
                     btn.setAlpha(1f);
                     btn.setScaleX(1f);
                     btn.setScaleY(1f);
-                    btn.setVisibility(controlsExpanded ? View.VISIBLE : View.GONE);
+                    btn.setVisibility((controlsExpanded && btnAllowed[idx]) ? View.VISIBLE : View.GONE);
                 }
             }
             controlCluster.post(this::applyClusterPosition);
@@ -346,6 +367,8 @@ final class DisplayHudController {
         hudStateInitialized = true;
         lastHudExpanded = controlsExpanded;
         lastHudPortrait = isPortrait;
+        lastHudMirrorMode = isMirrorMode;
+        lastHudSupportsMirror = hostSupportsMirrorDisplay;
         lastHudShowFps = showFps;
         lastHudFps = fps;
         lastHudRxFps = rxFps;
@@ -492,11 +515,13 @@ final class DisplayHudController {
         if (!dockRight) {
             controlCluster.addView(hudToggleBtn, withRightMargin(pillSizePx(), pillSizePx(), gap));
             controlCluster.addView(hudReturnBtn, withRightMargin(ViewGroup.LayoutParams.WRAP_CONTENT, pillSizePx(), gap));
+            controlCluster.addView(hudMirrorBtn, withRightMargin(ViewGroup.LayoutParams.WRAP_CONTENT, pillSizePx(), gap));
             controlCluster.addView(hudRotateBtn, withRightMargin(ViewGroup.LayoutParams.WRAP_CONTENT, pillSizePx(), gap));
             controlCluster.addView(hudKeyboardBtn, withRightMargin(ViewGroup.LayoutParams.WRAP_CONTENT, pillSizePx(), 0));
         } else {
             controlCluster.addView(hudKeyboardBtn, withRightMargin(ViewGroup.LayoutParams.WRAP_CONTENT, pillSizePx(), gap));
             controlCluster.addView(hudRotateBtn, withRightMargin(ViewGroup.LayoutParams.WRAP_CONTENT, pillSizePx(), gap));
+            controlCluster.addView(hudMirrorBtn, withRightMargin(ViewGroup.LayoutParams.WRAP_CONTENT, pillSizePx(), gap));
             controlCluster.addView(hudReturnBtn, withRightMargin(ViewGroup.LayoutParams.WRAP_CONTENT, pillSizePx(), gap));
             controlCluster.addView(hudToggleBtn, withRightMargin(pillSizePx(), pillSizePx(), 0));
         }

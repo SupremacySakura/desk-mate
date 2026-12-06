@@ -155,6 +155,7 @@ extension HostWindow {
                     allowed: paired?.allowed ?? true,
                     preferredPosition: paired?.preferredPosition ?? session.position,
                     activeLinkID: session.linkID,
+                    activeSession: session,
                     canReconnect: false
                 )
             }
@@ -265,6 +266,7 @@ extension HostWindow {
                     allowed: device.allowed,
                     preferredPosition: device.preferredPosition,
                     activeLinkID: nil,
+                    activeSession: nil,
                     canReconnect: canReconnectThis
                 )
             }
@@ -294,6 +296,7 @@ extension HostWindow {
         allowed: Bool,
         preferredPosition: DisplayPosition?,
         activeLinkID: UInt64?,
+        activeSession: ActiveDisplaySessionState?,
         canReconnect: Bool
     ) -> some View {
         let menuKey = activeLinkID.map { "link:\($0)" } ?? "dev:\(deviceID)"
@@ -305,8 +308,13 @@ extension HostWindow {
             allowed: allowed,
             preferredPosition: preferredPosition,
             activeLinkID: activeLinkID,
+            activeSession: activeSession,
+            physicalDisplays: state.physicalDisplays,
             canReconnect: canReconnect,
             onSetLinkPosition: { linkID, pos in setLinkPosition(linkID, pos) },
+            onSetLinkScalePreset: { linkID, preset in setLinkScalePreset(linkID, preset) },
+            onSetLinkWorkMode: { linkID, mode in setLinkWorkMode(linkID, mode) },
+            onSetLinkMirrorSource: { linkID, displayID in setLinkMirrorSource(linkID, displayID) },
             onDisconnectLink: { linkID in disconnectLink(linkID) },
             onReconnectDevice: { id in reconnectDevice(id) },
             onSetPreferredPosition: { id, pos in setDevicePreferredPosition(id, pos) },
@@ -366,8 +374,13 @@ private struct DeviceActionDropdownButton: View {
     let allowed: Bool
     let preferredPosition: DisplayPosition?
     let activeLinkID: UInt64?
+    let activeSession: ActiveDisplaySessionState?
+    let physicalDisplays: [PhysicalDisplayChoice]
     let canReconnect: Bool
     let onSetLinkPosition: (UInt64, DisplayPosition) -> Void
+    let onSetLinkScalePreset: (UInt64, DisplayScalePreset) -> Void
+    let onSetLinkWorkMode: (UInt64, Int32) -> Void
+    let onSetLinkMirrorSource: (UInt64, UInt32?) -> Void
     let onDisconnectLink: (UInt64) -> Void
     let onReconnectDevice: (String) -> Void
     let onSetPreferredPosition: (String, DisplayPosition?) -> Void
@@ -440,17 +453,50 @@ private struct DeviceActionDropdownButton: View {
     private var dropdownContent: some View {
         VStack(alignment: .leading, spacing: 2) {
             if let linkID = activeLinkID {
-                positionSection(
-                    title: "副屏方位",
-                    includeAuto: false,
-                    current: preferredPosition,
-                    onSelect: { pos in
-                        if let pos {
-                            onSetLinkPosition(linkID, pos)
+                if let activeSession {
+                    workModeSection(
+                        currentMode: activeSession.workMode,
+                        mirrorAvailable: !physicalDisplays.isEmpty,
+                        onSelect: { mode in
+                            onSetLinkWorkMode(linkID, mode)
+                            closeMenu()
                         }
-                        closeMenu()
+                    )
+                    menuDivider
+                }
+
+                if activeSession?.workMode != 3 {
+                    positionSection(
+                        title: "副屏方位",
+                        includeAuto: false,
+                        current: preferredPosition,
+                        onSelect: { pos in
+                            if let pos {
+                                onSetLinkPosition(linkID, pos)
+                            }
+                            closeMenu()
+                        }
+                    )
+
+                    if let activeSession, activeSession.workMode == 1, activeSession.hiDPICapable {
+                        scaleSection(
+                            current: activeSession.scalePreset,
+                            onSelect: { preset in
+                                onSetLinkScalePreset(linkID, preset)
+                                closeMenu()
+                            }
+                        )
                     }
-                )
+                } else if physicalDisplays.count >= 2 {
+                    mirrorSourceSection(
+                        currentID: activeSession?.mirrorSourceDisplayID,
+                        displays: physicalDisplays,
+                        onSelect: { did in
+                            onSetLinkMirrorSource(linkID, did)
+                            closeMenu()
+                        }
+                    )
+                }
 
                 menuDivider
 
@@ -590,6 +636,97 @@ private struct DeviceActionDropdownButton: View {
                     .fill(StudioPalette.subtleSurface)
             )
             .padding(.horizontal, 4)
+        }
+        .padding(.vertical, 4)
+    }
+
+    private func workModeSection(
+        currentMode: Int32,
+        mirrorAvailable: Bool,
+        onSelect: @escaping (Int32) -> Void
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("工作模式")
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundStyle(StudioPalette.inkMuted)
+                .padding(.horizontal, 6)
+
+            HStack(spacing: 2) {
+                positionPill(label: "扩展", active: currentMode == 1) { onSelect(1) }
+                if mirrorAvailable {
+                    positionPill(label: "镜像", active: currentMode == 3) { onSelect(3) }
+                }
+                positionPill(label: "键鼠", active: currentMode == 2) { onSelect(2) }
+            }
+            .padding(3)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(StudioPalette.subtleSurface)
+            )
+            .padding(.horizontal, 4)
+        }
+        .padding(.vertical, 4)
+    }
+
+    private func scaleSection(
+        current: DisplayScalePreset,
+        onSelect: @escaping (DisplayScalePreset) -> Void
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("HiDPI 缩放")
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundStyle(StudioPalette.inkMuted)
+                .padding(.horizontal, 6)
+
+            HStack(spacing: 2) {
+                ForEach(DisplayScalePreset.allCases) { preset in
+                    positionPill(label: preset.shortLabel, active: current == preset) {
+                        onSelect(preset)
+                    }
+                }
+            }
+            .padding(3)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(StudioPalette.subtleSurface)
+            )
+            .padding(.horizontal, 4)
+        }
+        .padding(.vertical, 4)
+    }
+
+    private func mirrorSourceSection(
+        currentID: UInt32?,
+        displays: [PhysicalDisplayChoice],
+        onSelect: @escaping (UInt32?) -> Void
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text("镜像源显示器")
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundStyle(StudioPalette.inkMuted)
+                .padding(.horizontal, 6)
+
+            DeviceDropdownRow(
+                model: model,
+                rowID: "\(menuKey):mirror:auto",
+                title: currentID == nil ? "✓ 跟随主屏（默认）" : "跟随主屏（默认）",
+                icon: .glyph("display"),
+                tone: currentID == nil ? .accent : .neutral
+            ) {
+                onSelect(nil)
+            }
+            ForEach(displays) { disp in
+                let selected = (currentID == disp.id)
+                DeviceDropdownRow(
+                    model: model,
+                    rowID: "\(menuKey):mirror:\(disp.id)",
+                    title: selected ? "✓ \(disp.name)" : disp.name,
+                    icon: .glyph("display"),
+                    tone: selected ? .accent : .neutral
+                ) {
+                    onSelect(disp.id)
+                }
+            }
         }
         .padding(.vertical, 4)
     }

@@ -243,7 +243,8 @@ Session Nonce 与 Stream Epoch 的视频，并在首个 keyframe 前忽略 P 帧
 当前 opcode：`CLIENT_HELLO=0x01`、`STREAM_PREPARE=0x02`、`STREAM_READY=0x03`、
 `STREAM_COMMIT=0x04`、`STREAM_COMMITTED=0x05`、`PAUSE=0x06`、`PAUSE_ACK=0x07`、
 `RESUME=0x08`、`HEARTBEAT=0x09`、`REQUEST_IDR=0x0A`、`PROTOCOL_ERROR=0x0B`、
-`SET_WORK_MODE=0x0C`（请求与确认复用同一 opcode，响应置位 `body.flags` 的 `kWorkModeFlagAck=0x01`）。
+`SET_WORK_MODE=0x0C`（请求与确认复用同一 opcode，响应置位 `body.flags` 的 `kWorkModeFlagAck=0x01`，无物理屏拒绝镜像时附加 `kWorkModeFlagRejected=0x02`）、
+`SET_STREAM_QUALITY=0x0D`（12 字节定长画质与最高码率上限热更新，响应置位 `kStreamQualityFlagAck=0x01`）。
 `CLIENT_HELLO` 与 `STREAM_PREPARE` 必须携带非零 `proto_rev`；单调递增检查属于
 Session 层，本实现的握手只接受与本地 `kProtocolRevision` 相同的修订。
 `CLIENT_HELLO` 的 `config_id` 低 8 位（`config_id & 0xFFU`，高 24 位保留为 `0`）用于携带可选的客户端系统平台标识 `ClientPlatform`，由 `HostSession::peer_platform()` 在收到 `CLIENT_HELLO` 后通过 `decode_client_platform(config_id)` 解析暴露（未定义值统一解码为 `Unknown`）：
@@ -287,16 +288,28 @@ Session 层，本实现的握手只接受与本地 `kProtocolRevision` 相同的
 | 7 | `refresh_hz`，LE `uint16` |
 | 9 | `host_os`（仅 13B 扩展），`uint8`：`0=Unknown`、`1=MacOS`、`2=Windows` |
 | 10 | `trackpad_backend`（仅 13B 扩展），`uint8`：`0=Unknown`、`1=NativeVirtualHID`、`2=QuartzCompatible`、`3=SimulatedPhysics` |
-| 11 | `input_capabilities`（仅 13B 扩展），LE `uint16`：`bit0` 标准 HID 键盘、`bit1` Consumer 多媒体键、`bit2` 独立触控板表面、`bit3` Touch Bar 控制协议（`0x10..0x17`，详见 `docs/touch-bar-design.md`） |
+| 11 | `input_capabilities`（仅 13B 扩展），LE `uint16`：`bit0` 标准 HID 键盘、`bit1` Consumer 多媒体键、`bit2` 独立触控板表面、`bit3` Touch Bar 控制协议（`0x10..0x17`，详见 `docs/touch-bar-design.md`）、`bit4` (`0x0010`) 镜像主屏模式（`MirrorDisplay`）、`bit5` (`0x0020`) 实时画质与码率控制（`SetStreamQuality`） |
 
 `SET_WORK_MODE` (`0x0C`) 的 body 固定为 2 字节，用于在不断开 USB/控制链路的前提下热切换工作模式（耗时 < 300 ms）：
 
 | 偏移 | 字段 | 编码 |
 | ---: | --- | --- |
-| 0 | `mode` | `uint8`：`1=ExtendedDisplay`、`2=KeyboardTrackpad`、`3=MirrorDisplay`（预留） |
-| 1 | `flags` | `uint8`，请求置 0；Host 确认响应置位 `kWorkModeFlagAck (0x01)`，其余位保留置 0 |
+| 0 | `mode` | `uint8`：`1=ExtendedDisplay`、`2=KeyboardTrackpad`、`3=MirrorDisplay` |
+| 1 | `flags` | `uint8`，请求置 0；Host 确认响应置位 `kWorkModeFlagAck (0x01)`，无物理显示器拒绝镜像时附加 `kWorkModeFlagRejected (0x02)`，其余位保留置 0 |
 
-状态机约束：在 `Streaming` 状态切入 `KeyboardTrackpad` 时保持 `Streaming` 会话与心跳/Input 通道活跃，Host 侧暂停视频采集与音视频推流（避免触发 `Pause` 30 秒超时）；切回 `ExtendedDisplay` 时立即恢复采集推流并强制首帧发送 IDR 关键帧。Host 确认后原样回复 `SET_WORK_MODE`（`0x0C`，`body.flags` 置位 `kWorkModeFlagAck = 0x01`）；不支持的模式（如预留的 `MirrorDisplay`）回复 `ProtocolError(InvalidConfiguration)`。
+状态机约束：在 `Streaming` 状态切入 `KeyboardTrackpad` 时保持 `Streaming` 会话与心跳/Input 通道活跃，Host 侧暂停视频采集与音视频推流（避免触发 `Pause` 30 秒超时）；切回画面时恢复切入键鼠前的显示模式（`ExtendedDisplay` 或 `MirrorDisplay`）并强制首帧发送 IDR 关键帧。切入 `MirrorDisplay` 时 Host 销毁该设备虚拟屏并等比镜像选定物理显示器（不改动物理屏分辨率，必要时通过 `reconfigure()` 协商尺寸）；若主机无物理显示器，Host 保持原模式并回复 `kWorkModeFlagAck | kWorkModeFlagRejected`（不中断会话）。
+
+`SET_STREAM_QUALITY` (`0x0D`) 的 body 固定为 12 字节显式小端，用于客户端在不断流的前提下热更新画质档位与最高码率上限（详见 `docs/pro-display-design.md`）：
+
+| 偏移 | 字段 | 编码 |
+| ---: | --- | --- |
+| 0 | `encoding_version` | `uint8`，当前为 `1` |
+| 1 | `flags` | `uint8`，请求置 0；Host 确认响应置位 `kStreamQualityFlagAck (0x01)` |
+| 2 | `quality_preset` | `uint8`：`0=Standard`（标准流畅）、`1=TextSharp`（文字清晰） |
+| 3 | `chroma_hint` | `uint8`：`0=Auto420`（默认）、`1=Prefer444`（预留） |
+| 4 | `max_bitrate_mbps` | LE `uint16`：`0=自动`，非零有效范围 `5..120` Mbps |
+| 6 | `reserved` | LE `uint16`，必须为 0 |
+| 8 | `reserved2` | LE `uint32`，必须为 0 |
 
 `STREAM_COMMIT` 与 `STREAM_COMMITTED` 的 body 是 4 字节非零
 `video_stream_id`；包头 `video_stream_id` 必须与 body 相同。`PROTOCOL_ERROR`

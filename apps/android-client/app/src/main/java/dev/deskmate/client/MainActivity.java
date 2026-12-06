@@ -45,6 +45,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private static final String PREFS_NAME = "deskmate_prefs";
     private static final String KEY_SHOW_FPS = "deskMateShowFps";
     private static final String KEY_CODEC = "deskMateCodec";
+    private static final String KEY_STREAM_QUALITY = "deskMateStreamQuality";
+    private static final String KEY_MAX_BITRATE_MBPS = "deskMateMaxBitrateMbps";
     private static final String KEY_REFRESH_HZ = "deskMateRefreshHz";
     private static final String KEY_RESOLUTION = "deskMateResolution";
     private static final String KEY_CUSTOM_WIDTH = "deskMateCustomWidth";
@@ -138,6 +140,13 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private boolean controlsExpanded;
     private boolean showFps;
     private String preferredCodec = "auto";
+    private int streamQualityPreset;
+    private int maxBitrateMbps;
+    private int currentWorkMode = 1;
+    private int lastDisplayWorkMode = 1;
+    private boolean hostSupportsMirrorDisplay = true;
+    private boolean hostSupportsStreamQuality = true;
+    private long lastWorkModeRejectionCount;
     private int preferredRefreshHz;
     private String preferredResolution = "auto";
     private int customWidth = 1920;
@@ -253,6 +262,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
         showFps = prefs.getBoolean(KEY_SHOW_FPS, false);
         preferredCodec = UiModels.normalizeCodec(prefs.getString(KEY_CODEC, "auto"));
+        streamQualityPreset = UiModels.normalizeStreamQualityPreset(prefs.getInt(KEY_STREAM_QUALITY, 0));
+        maxBitrateMbps = UiModels.normalizeMaxBitrateMbps(prefs.getInt(KEY_MAX_BITRATE_MBPS, 0));
         preferredRefreshHz = UiModels.normalizeRefreshHz(prefs.getInt(KEY_REFRESH_HZ, 0));
         preferredResolution = UiModels.normalizeResolutionKey(prefs.getString(KEY_RESOLUTION, "auto"));
         customWidth = UiModels.clampCustomWidth(prefs.getInt(KEY_CUSTOM_WIDTH, 1920));
@@ -288,6 +299,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         displayHudController.init(
             () -> navigate(UiModels.Page.HOME),
             this::enterKeyboardTrackpadMode,
+            this::toggleMirrorModeInSession,
             this::toggleDisplayOrientationInSession,
             () -> {
                 controlsExpanded = !controlsExpanded;
@@ -323,6 +335,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         nativeHandle = NativeBridge.create();
         reportDisplayMetrics();
         NativeBridge.setPreferredCodec(nativeHandle, preferredCodec);
+        NativeBridge.setStreamQuality(nativeHandle, streamQualityPreset, maxBitrateMbps);
         NativeBridge.setPreferredRefreshHz(nativeHandle, preferredRefreshHz);
         syncPreferredResolutionToNative();
         syncDisplayTrackpadTuning();
@@ -643,6 +656,11 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         activeResolution = "";
         handshakeHostOs = "unknown";
         trackpadBackend = "unknown";
+        currentWorkMode = 1;
+        lastDisplayWorkMode = 1;
+        hostSupportsMirrorDisplay = true;
+        hostSupportsStreamQuality = true;
+        lastWorkModeRejectionCount = 0L;
         recentHostRecordedSig = "";
         lastRendered = 0L;
         lastReceived = 0L;
@@ -743,8 +761,10 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         clearKeyboardReconnectState();
         sendReleaseAllAndCancel();
         resetDisplayStallWatchdog();
+        final int restoreMode = (lastDisplayWorkMode == 3 && hostSupportsMirrorDisplay) ? 3 : 1;
+        currentWorkMode = restoreMode;
         if (nativeHandle != 0L) {
-            NativeBridge.setWorkMode(nativeHandle, 1);
+            NativeBridge.setWorkMode(nativeHandle, restoreMode);
         }
         navigate(UiModels.Page.DISPLAY);
     }
@@ -752,14 +772,33 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private void exitKeyboardToHome() {
         clearKeyboardReconnectState();
         sendReleaseAllAndCancel();
+        final int restoreMode = (lastDisplayWorkMode == 3 && hostSupportsMirrorDisplay) ? 3 : 1;
+        currentWorkMode = restoreMode;
         if (nativeHandle != 0L) {
-            NativeBridge.setWorkMode(nativeHandle, 1);
+            NativeBridge.setWorkMode(nativeHandle, restoreMode);
         }
         navigate(UiModels.Page.HOME);
     }
 
+    private void toggleMirrorModeInSession() {
+        if (!hostSupportsMirrorDisplay) {
+            showToast("请将电脑端升级至最新版本以启用镜像主屏");
+            return;
+        }
+        final int nextMode = (currentWorkMode == 3) ? 1 : 3;
+        currentWorkMode = nextMode;
+        lastDisplayWorkMode = nextMode;
+        controlsExpanded = false;
+        if (nativeHandle != 0L) {
+            NativeBridge.setWorkMode(nativeHandle, nextMode);
+        }
+        updateDisplayHudState();
+        showToast(nextMode == 3 ? "已切换为镜像主屏" : "已切换为扩展副屏");
+    }
+
     private void handleSelectWorkMode(UiModels.WorkModeItem mode) {
-        if (UiModels.WORK_MODE_EXTEND_DISPLAY.equals(mode.id)) {
+        if (UiModels.WORK_MODE_EXTEND_DISPLAY.equals(mode.id)
+                || UiModels.WORK_MODE_MIRROR_DISPLAY.equals(mode.id)) {
             if (link.state == AccessoryLink.State.ERROR) {
                 accessoryLink.retry();
                 return;
@@ -769,12 +808,20 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 return;
             }
             if (link.state == AccessoryLink.State.CONNECTED) {
+                final boolean mirror = UiModels.WORK_MODE_MIRROR_DISPLAY.equals(mode.id);
+                if (mirror && !hostSupportsMirrorDisplay) {
+                    showToast("请将电脑端升级至最新版本以启用镜像主屏");
+                    return;
+                }
                 if (frameReady) {
-                    if (nativeHandle != 0L) NativeBridge.setWorkMode(nativeHandle, 1);
+                    final int targetMode = mirror ? 3 : 1;
+                    currentWorkMode = targetMode;
+                    lastDisplayWorkMode = targetMode;
+                    if (nativeHandle != 0L) NativeBridge.setWorkMode(nativeHandle, targetMode);
                     navigate(UiModels.Page.DISPLAY);
                     return;
                 }
-                showToast("正在准备扩展画面，请稍候…");
+                showToast(mirror ? "正在准备镜像画面，请稍候…" : "正在准备扩展画面，请稍候…");
                 return;
             }
             showToast("请先使用 USB-C 数据线连接电脑");
@@ -945,7 +992,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                     return;
                 }
             } else if (!"streaming".equals(engine.session)
-                    && !"paused".equals(engine.session)) {
+                    && !"paused".equals(engine.session)
+                    && !"reconfiguring".equals(engine.session)
+                    && !"awaiting_first_idr".equals(engine.session)) {
                 frameReady = false;
                 applyWindowPreferredRefreshRate(0.0f);
             }
@@ -953,6 +1002,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 final long nowMs = System.currentTimeMillis();
                 final boolean sessionStreaming = "streaming".equals(engine.session);
                 final boolean sessionPaused = "paused".equals(engine.session);
+                final boolean sessionReconfiguring =
+                    "reconfiguring".equals(engine.session) || "awaiting_first_idr".equals(engine.session);
                 final boolean surfaceAttached = "attached".equals(engine.surface);
                 final long renderedNow = engine.decoderRendered;
                 final long receivedNow = engine.framesReceived;
@@ -995,7 +1046,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                     }
                     final long stallLimit = sessionStreaming
                         ? DISPLAY_STALL_TIMEOUT_MS
-                        : DISPLAY_DISCONNECTED_TIMEOUT_MS;
+                        : (sessionReconfiguring ? 6000L : DISPLAY_DISCONNECTED_TIMEOUT_MS);
                     if (nowMs - displayStallSince >= stallLimit) {
                         if (!sessionStreaming) {
                             resetDisplayStallWatchdog();
@@ -1057,6 +1108,23 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         final String prevResolution = activeResolution;
         activeCodec = parsed.codec != null ? parsed.codec : "";
         activeResolution = parsed.resolution != null ? parsed.resolution : "";
+        if (parsed.workMode > 0) {
+            currentWorkMode = parsed.workMode;
+            if (parsed.workMode == 1 || parsed.workMode == 3) {
+                lastDisplayWorkMode = parsed.workMode;
+            }
+        }
+        final boolean handshakeEstablished =
+            "streaming".equals(parsed.session) || "paused".equals(parsed.session)
+            || "reconfiguring".equals(parsed.session) || "awaiting_first_idr".equals(parsed.session);
+        if (handshakeEstablished) {
+            hostSupportsMirrorDisplay = parsed.hostSupportsMirrorDisplay;
+            hostSupportsStreamQuality = parsed.hostSupportsStreamQuality;
+        }
+        if (parsed.workModeRejectionCount > lastWorkModeRejectionCount) {
+            lastWorkModeRejectionCount = parsed.workModeRejectionCount;
+            showToast("当前电脑无物理显示器，无法启用镜像主屏");
+        }
         if (parsed.hostOs != null && !parsed.hostOs.isEmpty()) {
             handshakeHostOs = parsed.hostOs;
         }
@@ -1206,6 +1274,44 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             codecChangedWhileConnected = true;
         }
         renderAll();
+    }
+
+    private void selectStreamQuality(int preset) {
+        final int normalized = UiModels.normalizeStreamQualityPreset(preset);
+        if (streamQualityPreset == normalized) {
+            return;
+        }
+        streamQualityPreset = normalized;
+        prefs.edit().putInt(KEY_STREAM_QUALITY, normalized).apply();
+        if (nativeHandle != 0L) {
+            NativeBridge.setStreamQuality(nativeHandle, normalized, maxBitrateMbps);
+        }
+        final boolean established = engine != null && (
+            "streaming".equals(engine.session) || "paused".equals(engine.session)
+            || "reconfiguring".equals(engine.session) || "awaiting_first_idr".equals(engine.session));
+        if (link.state == AccessoryLink.State.CONNECTED && established && !hostSupportsStreamQuality) {
+            showToast("当前电脑端版本暂不支持实时画质切换");
+        }
+        updateShellLiveValues();
+    }
+
+    private void selectMaxBitrateMbps(int mbps) {
+        final int normalized = UiModels.normalizeMaxBitrateMbps(mbps);
+        if (maxBitrateMbps == normalized) {
+            return;
+        }
+        maxBitrateMbps = normalized;
+        prefs.edit().putInt(KEY_MAX_BITRATE_MBPS, normalized).apply();
+        if (nativeHandle != 0L) {
+            NativeBridge.setStreamQuality(nativeHandle, streamQualityPreset, normalized);
+        }
+        final boolean established = engine != null && (
+            "streaming".equals(engine.session) || "paused".equals(engine.session)
+            || "reconfiguring".equals(engine.session) || "awaiting_first_idr".equals(engine.session));
+        if (link.state == AccessoryLink.State.CONNECTED && established && !hostSupportsStreamQuality) {
+            showToast("当前电脑端版本暂不支持最高码率调节");
+        }
+        updateShellLiveValues();
     }
 
     private void selectRefreshHz(int encodedHz) {
@@ -1514,6 +1620,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         final String structureKey = palette.dark + "|" + compactLayout + "|" + page.name()
             + "|" + link.state.name() + "|" + frameReady + "|" + isDisconnected()
             + "|" + isPeerDisconnected() + "|" + isUserDisconnected()
+            + "|" + hostSupportsMirrorDisplay
             + "|" + host.id + "|" + host.name + "|" + host.os
             + "|" + recentHostsJson.hashCode()
             + "|" + isPhone;
@@ -1528,7 +1635,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private void updateDisplayHudState() {
         if (displayHudController != null) {
             displayHudController.update(
-                controlsExpanded, resolveEffectivePortrait(), showFps, fps, rxFps, bitrateMbps,
+                controlsExpanded, resolveEffectivePortrait(),
+                currentWorkMode == 3, hostSupportsMirrorDisplay,
+                showFps, fps, rxFps, bitrateMbps,
                 activeCodec, activeResolution, dropRatePct,
                 linkRttMs, decodeAvgMs, batteryLevel);
         }
@@ -1740,6 +1849,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             @Override public void onSelectSafeArea(String mode) { selectSafeAreaMode(mode); }
             @Override public void onSelectDisplayOrientation(String mode) { selectDisplayOrientation(mode); }
             @Override public void onSelectCodec(String codec) { selectCodec(codec); }
+            @Override public void onSelectStreamQuality(int preset) { selectStreamQuality(preset); }
+            @Override public void onSelectMaxBitrateMbps(int mbps) { selectMaxBitrateMbps(mbps); }
             @Override public void onSelectResolution(String key) { selectResolution(key); }
 
             @Override
@@ -1791,7 +1902,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 this, palette, contentContainer, compactLayout, isPhone,
                 link.state, frameReady, isDisconnected(), isPeerDisconnected(), isUserDisconnected(),
                 host.name, host.os,
-                UiModels.buildWorkModesForState(link.state, frameReady, isDisconnected(), isPhone),
+                UiModels.buildWorkModesForState(link.state, frameReady, isDisconnected(), isPhone, hostSupportsMirrorDisplay),
                 visibleRecentHosts(),
                 new HomeSection.Callbacks() {
                     @Override public void onDisconnect() { handleDisconnectUsb(); }
@@ -1884,7 +1995,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         settingsSection.setPendingReconnect(hasPendingReconnectChange());
         settingsSection.updateLiveValues(
             this, palette, activeCodec, activeResolution,
-            safeAreaMode, displayOrientation, preferredCodec, preferredResolution,
+            safeAreaMode, displayOrientation, preferredCodec,
+            streamQualityPreset, maxBitrateMbps, preferredResolution,
             customWidth, customHeight, customResolutionError, preferredRefreshHz,
             trackpadSpeed, trackpadScrollSpeed);
 
@@ -1931,10 +2043,12 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             link.message,
             hostRow,
             engine.session,
-            engine.workMode == 2 ? "键盘与触控板" : "扩展副屏",
+            engine.workMode == 3 ? "镜像主屏" : (engine.workMode == 2 ? "键盘与触控板" : "扩展副屏"),
             KeyboardLayout.trackpadBackendLabel(engine.trackpadBackend),
             (!engine.codec.isEmpty() ? engine.codec : "未协商")
-                + "（偏好：" + UiModels.codecDisplayName(engine.preferredCodec) + "）",
+                + "（偏好：" + UiModels.codecDisplayName(engine.preferredCodec)
+                + " · " + UiModels.streamQualityDisplayName(streamQualityPreset)
+                + " / " + UiModels.maxBitrateDisplayName(maxBitrateMbps) + "）",
             spec + "（目标：" + resTarget + " · " + targetLabel
                 + " / 屏幕 " + dispResPart + engine.displayRefreshHz + "Hz）",
             "Rx " + rxFps + " / Rd " + fps + " FPS · "
@@ -2058,6 +2172,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 this, lastWindowInsets, isPhone, safeAreaMode,
                 Math.round(currentRefreshHz()), targetPortrait);
         NativeBridge.setPreferredCodec(nativeHandle, preferredCodec);
+        NativeBridge.setStreamQuality(nativeHandle, streamQualityPreset, maxBitrateMbps);
         NativeBridge.setPreferredRefreshHz(nativeHandle, preferredRefreshHz);
         syncPreferredResolutionToNative();
         syncDisplayTrackpadTuning();

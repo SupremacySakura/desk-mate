@@ -18,6 +18,10 @@ ZADIG_NAME="zadig-2.9.exe"
 ZADIG_URL="https://github.com/pbatard/libwdi/releases/download/v1.5.1/zadig-2.9.exe"
 ZADIG_SHA256="4ecaa95df3da3621486a043aef8b3050b8bafe7c901402871e816229ef82039b"
 
+USBDK_NAME="UsbDk_1.0.22_x64.msi"
+USBDK_URL="https://github.com/daynix/UsbDk/releases/download/v1.00-22/UsbDk_1.0.22_x64.msi"
+USBDK_SHA256="91f6f695e1e13c656024e6d3b55620bf08d8835ef05ee0496935ba6bb62466a5"
+
 GPL_NAME="GPL-3.0.txt"
 GPL_URL="https://www.gnu.org/licenses/gpl-3.0.txt"
 
@@ -79,22 +83,25 @@ fetch_gpl_text() {
 
 fetch_and_verify "$PARSEC_NAME" "$PARSEC_URL" "$PARSEC_SHA256"
 fetch_and_verify "$ZADIG_NAME" "$ZADIG_URL" "$ZADIG_SHA256"
+fetch_and_verify "$USBDK_NAME" "$USBDK_URL" "$USBDK_SHA256"
 fetch_gpl_text
 
 mkdir -p "$TARGET_DIR"
 cp "$CACHE_DIR/$PARSEC_NAME" "$TARGET_DIR/$PARSEC_NAME"
 cp "$CACHE_DIR/$ZADIG_NAME" "$TARGET_DIR/$ZADIG_NAME"
+cp "$CACHE_DIR/$USBDK_NAME" "$TARGET_DIR/$USBDK_NAME"
 cp "$CACHE_DIR/$GPL_NAME" "$TARGET_DIR/$GPL_NAME"
 chmod 755 "$TARGET_DIR/$PARSEC_NAME" "$TARGET_DIR/$ZADIG_NAME"
+chmod 644 "$TARGET_DIR/$USBDK_NAME"
 
 cat > "$TARGET_DIR/THIRD_PARTY_LICENSES.txt" <<'EOF'
 Third-Party Windows Driver Utilities Bundled with DeskMate
 ==========================================================
 
-The unmodified standalone executables in this directory are aggregated
-alongside DeskMateHost.exe for user convenience ("mere aggregation"; not
-linked with or compiled into DeskMateHost.exe). Each utility remains governed
-by its own upstream license below.
+The unmodified standalone executables and installers in this directory are
+aggregated alongside DeskMateHost.exe for user convenience ("mere aggregation";
+not linked with or compiled into DeskMateHost.exe). Each utility remains
+governed by its own upstream license below.
 
 1. Zadig 2.9 (zadig-2.9.exe)
    - Role: Binds the Microsoft WinUSB driver to Android Open Accessory (AOA)
@@ -106,7 +113,17 @@ by its own upstream license below.
      https://github.com/pbatard/libwdi/releases/tag/v1.5.1
      (Built on libwdi, licensed under LGPL-3.0-or-later)
 
-2. Parsec Virtual Display Driver 0.45.0.0 (parsec-vdd-0.45.0.0-setup.exe)
+2. UsbDk 1.0.22 x64 (UsbDk_1.0.22_x64.msi)
+   - Role: WHQL-signed USB Development Kit filter driver enabling libusb on
+     Windows to send Android Open Accessory (AOA) control transfers directly
+     without requiring Android USB Debugging or replacing device drivers.
+   - Copyright (c) Daynix Computing Ltd. <https://github.com/daynix/UsbDk>
+   - License: Apache License, Version 2.0 (Apache-2.0)
+     https://www.apache.org/licenses/LICENSE-2.0
+   - Corresponding Source Code:
+     https://github.com/daynix/UsbDk/releases/tag/v1.00-22
+
+3. Parsec Virtual Display Driver 0.45.0.0 (parsec-vdd-0.45.0.0-setup.exe)
    - Role: WHQL-signed virtual display adapter driver used by DeskMateHost.exe
      to create standalone virtual extended monitors on Windows.
    - Driver Copyright (c) Parsec Cloud, Inc. <https://parsec.app/>

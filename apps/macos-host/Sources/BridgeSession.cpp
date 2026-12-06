@@ -220,6 +220,7 @@ void start_session(const std::shared_ptr<DeviceLink> &link) {
   }
   auto session = std::make_unique<deskmate::protocol::HostSession>(
       *link->io, *link->clock, session_config, link->boundary.get());
+  session->set_mirror_available(bridge->mirror_available.load());
   session->start();
   {
     std::lock_guard video_lock(link->video_mutex);
@@ -470,7 +471,7 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
             }
             std::string snap_state = state_name(link->session->state());
             std::string snap_negotiated = "none";
-            if (const auto &stream = link->session->negotiated_stream();
+            if (const auto &stream = link->session->active_video_stream();
                 stream.has_value()) {
               link->negotiated_width.store(
                   static_cast<std::int32_t>(stream->profile.resolution.width));
@@ -520,6 +521,16 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
             const bool snap_input = link->session->input_injection_intent();
             link->cached_work_mode.store(
                 static_cast<std::int32_t>(link->session->work_mode()),
+                std::memory_order_relaxed);
+            const auto quality = link->session->stream_quality();
+            link->cached_quality_preset.store(
+                static_cast<std::int32_t>(quality.preset),
+                std::memory_order_relaxed);
+            link->cached_max_bitrate_mbps.store(
+                static_cast<std::int32_t>(quality.max_bitrate_mbps),
+                std::memory_order_relaxed);
+            link->cached_quality_revision.store(
+                link->session->stream_quality_revision(),
                 std::memory_order_relaxed);
             std::string snap_platform(
                 deskmate::protocol::client_platform_name(
@@ -598,7 +609,7 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
           std::lock_guard lock(link->session_mutex);
           if (link->session != nullptr) {
             state = state_name(link->session->state());
-            if (const auto &stream = link->session->negotiated_stream();
+            if (const auto &stream = link->session->active_video_stream();
                 stream.has_value()) {
               std::ostringstream summary;
               summary << (stream->profile.encoder ==

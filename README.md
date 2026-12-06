@@ -49,8 +49,9 @@ DeskMate 只需一根 USB 数据线，即可把闲置或手边的鸿蒙 / Androi
 | --- | --- |
 | **USB-C AOA 有线直连** | 全双工 USB Bulk 传输（`usb_byte_io` + `fd_byte_io`），零无线干扰、无网络环境也能随时开双屏甚至多屏办公。 |
 | **macOS & Windows 双主控支持** | 提供原生 SwiftUI 工作台（`apps/macos-host`）与轻量单文件 Direct2D 工作台（`apps/windows-host`），采用统一 **Quiet Squircle** 浅/深双色风格与极简双栏布局：左侧「本机 / 在线 / 离线」设备栏（握手精准识别并展示对应系统图标、实时 FPS、方位与自定义操作菜单，底部常驻刷新 / 设置 / 启停工具栏），右侧为无标题栏全出血多屏空间拓扑画布（支持屏幕卡片点选、整组拖动、实时 FPS 标注与悬浮「刷新拓扑」胶囊，左下角状态胶囊显示选中屏幕的分辨率与刷新率），点击设置进入居中双栏分类设置页。 |
-| **多设备独立虚拟扩展屏** | 支持 **2 台及以上平板 / 手机同时接入**：macOS 自动创建独立 `CGVirtualDisplay`，Windows 结合 **Parsec VDD** 自动创建独立虚拟扩展屏（不占用电脑已有物理副屏，亦不修改物理屏分辨率），在主屏四周无重叠排布。 |
-| **最高 120 Hz 硬件编解码** | 基于 `VideoToolbox` / `Media Foundation` 硬编与 `AVCodec` / `MediaCodec` 硬解 **HEVC / H.264**，支持设备端选择**输出分辨率**（自适应、常用预设 `720p–1600p` 与自定义宽高）与刷新率（`60 / 90 / 120 Hz`）；客户端全屏性能浮窗与诊断页实时展示 **Rx/Rd FPS、丢帧率、码率、USB 链路 RTT、硬解耗时与本机电量**。 |
+| **多设备独立虚拟扩展屏 & HiDPI 快捷缩放** | 支持 **2 台及以上平板 / 手机同时接入**：macOS 自动创建独立 `CGVirtualDisplay`（预发布 3 档真 2x HiDPI 模式秒切不断流），Windows 结合 **Parsec VDD** 自动创建独立虚拟扩展屏并通过 Win32 `DisplayConfig` 仅对虚拟屏调节 DPI（绝不修改物理屏分辨率/DPI）；桌面端拓扑画布左下角胶囊与设备 `⋯` 菜单均支持 **较大文字 / 默认 / 更多空间** 3 档缩放并按设备记忆。 |
+| **镜像主屏模式（热切换）** | 四端同步支持 **扩展副屏 / 镜像主屏 / 键盘与触控板** 不断链热切换：切入镜像后自动销毁虚拟扩展屏、将窗口回收至主屏并等比镜像物理显示器（多物理屏主机可在桌面端指定镜像源，无物理屏主机优雅拒绝），支持黑边防误触与物理屏坐标精确反向触控。 |
+| **最高 120 Hz 硬件编解码 · 文字清晰与最高码率** | 基于 `VideoToolbox` / `Media Foundation` 硬编与 `AVCodec` / `MediaCodec` 硬解 **HEVC / H.264**，支持设备端选择**输出分辨率**（自适应、常用预设 `720p–1600p` 与自定义宽高）、刷新率（`60 / 90 / 120 Hz`），以及不断流热更新的**画质模式（标准 / 文字清晰）**与**最高码率上限（自动 / 15–80 Mbps）**（内置 `≤ 600 KiB` 单帧 VBV 封顶防 USB 分片溢出）；客户端全屏性能浮窗与诊断页实时展示 **Rx/Rd FPS、丢帧率、码率、USB 链路 RTT、硬解耗时与本机电量**。 |
 | **四模式反向触控输入** | 直接在平板 / 手机屏幕上操作电脑：支持 **兼容手势映射**、**仅单点触控**、**虚拟妙控板 / 触控板**、**原生屏幕触控**，并适配桌面端四向拓扑映射。 |
 | **键盘与触控板模式（热切换）** | 鸿蒙与 Android 双端均支持切换为独立「上键盘 + 下多点触控板」无感操控台与跨平台深色 OLED **Touch Bar**（支持实时歌词同步、12 频段频谱、多场景快捷宏、粒子流光亮度/音量滑条与 `fn` 瞬切 `F1–F12`），顶栏支持「键鼠 / 键盘 / 触控」布局切换与统一「调校」抽屉（键位布局、指针/滚动倍率）：握手自动识别 macOS（`Cmd / Option`）与 Windows（`Ctrl / Win / Alt`）键帽及顶部功能快捷键，手机端自动横屏并内置 75 ms 击键掌压抑制、边缘防误触与可选按键轻振反馈；与「扩展副屏」模式之间不断开 USB 链路 **< 300 ms** 热切换，macOS 优先直通原生 `Virtual HID` 并兼容降级至 `Quartz` 120 Hz 惯性滚动，Windows 内置纯用户态 `TrackpadEngine` 与 ScanCode/Consumer 注入引擎。 |
 | **电脑音频多设备路由** | 通过 USB 通道将 macOS（Core Audio Process Tap）或 Windows（WASAPI Loopback）系统音频低延迟传输到 HarmonyOS（OHAudio）与 Android（AAudio）设备播放；在桌面端左侧设备列表中直接点击本机或在线设备下方的扬声器图标即可一键切换输出目标或本机静音（断线/休眠/退出自动恢复扬声器）。 |
@@ -330,6 +331,7 @@ desk-mate/
 
 - 工程架构与双端平台说明：[docs/architecture.md](./docs/architecture.md)
 - 协议与线缆格式规范：[docs/protocol.md](./docs/protocol.md)
+- Pro 显示体验设计文档（镜像主屏 / 文字清晰度 / HiDPI 快捷缩放）：[docs/pro-display-design.md](./docs/pro-display-design.md)
 - UI 设计与动效 skills 使用规范：[docs/ui-design.md](./docs/ui-design.md)
 - 自动化测试与真机排障总结：[docs/verification-notes.md](./docs/verification-notes.md)
 - macOS Host 开发与调试说明：[apps/macos-host/README.md](./apps/macos-host/README.md)
