@@ -18,6 +18,7 @@
 
 运行命令：`make -C apps/macos-host test`
 
+- **⌘Q 与应用菜单「退出 桌伴副屏」**：二者都调用 `terminate:`。未连接设备时，退出不应额外等待 5 秒采集清理；正在采集时，退出会先停采集，最多等待 5 秒。
 - **应用包契约校验（`apps/macos-host/tests/contract.sh`）**：校验 `Info.plist` 元数据、CLI 参数合法性、必须链接框架（`libusb-1.0`、`ScreenCaptureKit`、`VideoToolbox`）、无探针/私有符号与密钥材料泄漏、禁止 AOA 退出阶段使用 `set_configuration`。
 - **USB 桥接与多设备单元测试（`apps/macos-host/tests/usb_byte_io_test.cpp`，6 项）**：
   - `UsbByteIo` 写入超时部分发送进度保留与后缀续传

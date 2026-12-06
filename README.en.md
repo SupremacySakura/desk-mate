@@ -228,7 +228,7 @@ All locally packaged deliverables should be placed under `dist/<platform>/` (nev
 
 ## Reverse Touch Input Modes
 
-Configure under **Settings → 触控输入 (Touch Input)** or the tray/menu bar controls:
+Configure under **Settings → 触控输入 (Touch Input)** or the Windows tray:
 
 | Mode | Behavior |
 | --- | --- |
@@ -241,7 +241,7 @@ Configure under **Settings → 触控输入 (Touch Input)** or the tray/menu bar
 
 ## Quit the macOS Host
 
-With DeskMate in the foreground, hold **⌘Q** for about one second to quit. A quick press keeps DeskMate running. You can also click the DeskMate icon in the macOS menu bar and select **退出 (Quit)** to exit immediately.
+Choose **退出 桌伴副屏 (Quit)** from the application menu, or press **⌘Q**.
 
 ---
 

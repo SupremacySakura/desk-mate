@@ -74,7 +74,15 @@ final class DeviceChannel {
 
     var captureWanted: Bool = false
     var inputWanted: Bool = false
-    var captureStarting: Bool = false
+    var startFinishedOnQuit: CheckedContinuation<Void, Never>?
+    var captureStarting: Bool = false {
+        didSet {
+            if !captureStarting {
+                startFinishedOnQuit?.resume()
+                startFinishedOnQuit = nil
+            }
+        }
+    }
     var removedFromBridge: Bool = false
 
     var position: DisplayPosition

@@ -72,7 +72,7 @@ DeskMate 四端统一 UI 图标集。目标不是“画一套华为图标”，�
 | `settings` | 设置入口、设置页「通用」 | 设置入口、设置页「通用」 | — | — |
 | `display` | 设置页「显示与布局」 | 设置页「显示」 | 设置分类「显示」 | 设置分类「显示」 |
 | `touch` | 本机设备行、设置页「触控输入」 | 本机设备行、设置页「触控输入」 | — | — |
-| `audio` / `audio-off` | 设备行、菜单栏弹层、设置页「音频」 | 设备行、设置页「音频」 | — | — |
+| `audio` / `audio-off` | 设备行、设置页「音频」 | 设备行、设置页「音频」 | — | — |
 | `audio-low` | — | — | Touch Bar 静音键（未静音态） | — |
 | `brightness` | — | — | Touch Bar 亮度键与亮度滑条标签 | — |
 | `screenshot` | — | — | Touch Bar 截屏键 | — |
@@ -88,7 +88,7 @@ DeskMate 四端统一 UI 图标集。目标不是“画一套华为图标”，�
 | `back` | 设置返回 | 设置返回 | 页面返回、HUD 返回 | 页面返回、HUD 返回 |
 | `chevron-down` / `chevron-up` / `chevron-right` | — | 下拉与弹层；展开/收起 | HUD 展开/收起、主按钮进入 | HUD 展开/收起、设置折叠、主按钮进入 |
 | `arrow-up` / `arrow-down` / `arrow-left` / `arrow-right` | — | — | 键盘方向键键帽 | — |
-| `close` / `more` | 菜单栏弹层关闭、设备 `⋯` | 清除、弹层关闭、设备 `⋯` | — | — |
+| `close` / `more` | 设备 `⋯` | 清除、弹层关闭、设备 `⋯` | — | — |
 | `refresh` / `reconnect` | 侧栏刷新、离线重连 | 侧栏与拓扑刷新、离线重连 | — | — |
 | `power` | 侧栏串流服务启停 | 侧栏串流服务启停 | — | — |
 | `copy` / `edit` / `trash` | 设备菜单 | — | — | — |
@@ -103,7 +103,7 @@ DeskMate 四端统一 UI 图标集。目标不是“画一套华为图标”，�
 - **Windows**：SVG 在开发机上预生成为 `apps/windows-host/src/studio_ui_glyph_data.{hpp,cpp}`，由 `studio_ui_glyph.cpp` 使用 Direct2D `ID2D1PathGeometry` 缓存绘制。生成的 C++ 数据必须提交，因为远程 Windows 构建包不包含 `shared/`。
 - **HarmonyOS**：SVG 预生成为 `apps/harmonyos-client/entry/src/main/ets/components/StudioGlyphData.ets`，由 `StudioGlyph.ets` 使用 `Stack + Path` 并通过 `UIContext.vp2px` 将 24×24 路径坐标按目标 `vp` 尺寸等比换算为物理 `px` 渲染，配合 `ResourceColor` 着色。`circle` / `rect` / `line` 等基础图元在生成时展开为 path。
 - **Android**：SVG 预生成为 `apps/android-client/app/src/main/res/drawable/ic_quiet_*.xml`，由 `UiIcons.java` 使用 framework tint（`ColorStateList`）着色；`SettingsCategoryIconView` 是普通 `ImageView`，不引入第三方图标依赖。
-- **保留原生资产**：应用图标（`.icns` / `.ico` / launcher PNG）、macOS 菜单栏 `NSImage`、Windows 托盘 `HICON`、系统/品牌 glyph、原生菜单勾选与分辨率分隔符 `×` 不纳入 Quiet Glyph。
+- **保留原生资产**：应用图标（`.icns` / `.ico` / launcher PNG）、Windows 托盘 `HICON`、系统/品牌 glyph、原生菜单勾选与分辨率分隔符 `×` 不纳入 Quiet Glyph。
 
 ## 修改与验证
 

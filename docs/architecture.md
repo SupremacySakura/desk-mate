@@ -10,7 +10,7 @@ DeskMate 将**传输与平台无关的协议核心（`core/`）**与**双端原�
 
 ```text
 macOS Host (apps/macos-host)             HarmonyOS Client (apps/harmonyos-client)
-├─ SwiftUI Studio UI & 菜单栏浮窗               ├─ ArkTS 自适应 UI（平板 / 手机竖转横）
+├─ SwiftUI Studio UI & 应用菜单                 ├─ ArkTS 自适应 UI（平板 / 手机竖转横）
 ├─ DisplaySession / CGVirtualDisplay           ├─ UsbManager (USBAccessoryHandle 所有权)
 ├─ ScreenCaptureKit + VideoToolbox             ├─ XComponent 原生多点触控采集
 ├─ InputInjector（四模式触控状态机）            ├─ N-API + DeviceEngine (AVCodec HW 解码)
@@ -66,9 +66,9 @@ macOS Host (apps/macos-host)             HarmonyOS Client (apps/harmonyos-client
 - **键盘与触控板模式（`TrackpadKeyboardInjector.swift`）**：收到 `kInputFlagTrackpadSurface` 帧时，具备虚拟 HID 权限优先走 `dispatchVirtualTrackpadHID` 原生妙控板管线；否则降级至 `QuartzCompatible` 相对引擎（One-Euro 滤波 + 分段 S 曲线加速度、带 `CGScrollPhase` / 120 Hz `CGMomentumScrollPhase` 的像素级滚动与落指即刹、三指 macOS 手势快捷键、轻拍/右键/双击拖移）。`InputKind::Key` 统一解码 USB HID Page `0x07`（Carbon `CGKeyCode`）与 Consumer Page `0x0C`（`NX_SYSDEFINED` 媒体键），具备修饰键快照自愈、断连/休眠/切模式自动 `ReleaseAll` 及虚拟显示器保活（暂停推流而不销毁 `CGVirtualDisplay`）。
 - 提供辅助功能「一键获取」（弹窗注册并直达系统设置）与「重置旧授权」（`tccutil reset Accessibility`）。
 
-### 3.4 桌面工作台界面与生命周期（`HostWindow.swift`、`MenuBarPopover.swift`、`StartupServiceManager.swift`、`PairedDeviceStore.swift`）
+### 3.4 桌面工作台界面与生命周期（`HostWindow.swift`、`MainMenu.swift`、`StartupServiceManager.swift`、`PairedDeviceStore.swift`）
 
-- 采用 **Alabaster Studio** 视觉体系（主窗口包含交互式多副屏拓扑布局、在线副屏列表与各自方位/FPS 卡片、已配对设备管理、启动行为/登录项设置与运行诊断日志；菜单栏提供轻量快控浮窗）。
+- 采用 **Alabaster Studio** 视觉体系（主窗口包含交互式多副屏拓扑布局、在线副屏列表与各自方位/FPS 卡片、已配对设备管理、启动行为/登录项设置与运行诊断日志；应用菜单提供设置、检查更新与 ⌘Q 退出）。
 - 监听系统锁屏/解锁与睡眠/唤醒通知（`NSWorkspace` / `DistributedNotificationCenter`），异常或停止服务时立即停止编码并销毁由 DeskMate 创建的虚拟显示器，防止窗口滞留或残留幽灵副屏。
 
 ### 3.5 Windows Host 键盘与触控板引擎（`apps/windows-host/src/trackpad_engine.cpp`、`input_injector.cpp`）
