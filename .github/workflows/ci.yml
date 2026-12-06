@@ -87,14 +87,21 @@ jobs:
         run: |
           set -euo pipefail
           SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
+          # A preinstalled SDK that only lacks sdkmanager must keep its NDK 27
+          # / platform 35 / build-tools 35, so cmdline-tools is dropped into the
+          # existing root instead of replacing it with a fresh empty SDK.
           SDKMANAGER=""
-          if [[ -n "$SDK_ROOT" && -d "$SDK_ROOT" ]]; then
+          if [[ -z "$SDK_ROOT" || ! -d "$SDK_ROOT" ]]; then
+            echo "no preinstalled Android SDK; creating one under \$RUNNER_TEMP" >&2
+            SDK_ROOT="$RUNNER_TEMP/android-sdk"
+            mkdir -p "$SDK_ROOT"
+          else
+            echo "using preinstalled Android SDK at $SDK_ROOT"
             SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
             [[ -x "$SDKMANAGER" ]] || SDKMANAGER="$(command -v sdkmanager || true)"
           fi
-          if [[ -z "$SDK_ROOT" || ! -d "$SDK_ROOT" || -z "$SDKMANAGER" ]]; then
-            echo "installing Android cmdline-tools into a fresh SDK" >&2
-            SDK_ROOT="$RUNNER_TEMP/android-sdk"
+          if [[ -z "$SDKMANAGER" ]]; then
+            echo "installing Android cmdline-tools into $SDK_ROOT" >&2
             mkdir -p "$SDK_ROOT/cmdline-tools"
             curl -fsSL -o "$RUNNER_TEMP/cmdline-tools.zip" \
               https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip
@@ -118,8 +125,9 @@ jobs:
             # Under `set -o pipefail` a bare `yes | sdkmanager` fails with
             # SIGPIPE (141) as soon as sdkmanager stops reading stdin, even
             # when the install succeeded. Tolerate `yes` exiting early and let
-            # sdkmanager's own exit code decide.
-            { yes || true; } | "$SDKMANAGER" --licenses >/dev/null
+            # sdkmanager's own exit code decide. The license output is kept so
+            # a rejected license is visible in the job log.
+            { yes || true; } | "$SDKMANAGER" --licenses
             { yes || true; } | "$SDKMANAGER" "${NEEDED[@]}"
           else
             echo "NDK 27, platform 35 and build-tools 35 are already installed"
@@ -149,8 +157,8 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      # Only the Visual Studio generators auto-locate MSVC; with Ninja + clang-cl
-      # the Windows SDK / MSVC INCLUDE, LIB and PATH must be exported first, or
+      # Only the Visual Studio generators auto-locate MSVC; with Ninja + cl the
+      # Windows SDK / MSVC INCLUDE, LIB and PATH must be exported first, or
       # configure and link fail on missing <windows.h> and unresolved symbols.
       - name: Load the x64 MSVC developer environment
         shell: pwsh
@@ -186,27 +194,28 @@ jobs:
           if (-not $env:INCLUDE) { throw 'MSVC developer environment did not set INCLUDE' }
           if (-not $env:LIB) { throw 'MSVC developer environment did not set LIB' }
 
-      - name: Verify clang-cl and ninja
+      - name: Verify cl and ninja
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          foreach ($tool in @('clang-cl', 'ninja', 'cmake', 'ctest')) {
+          foreach ($tool in @('cl', 'ninja', 'cmake', 'ctest')) {
             $found = Get-Command $tool -ErrorAction SilentlyContinue
             if (-not $found) { throw "$tool is not available on PATH" }
             Write-Host "$tool => $($found.Source)"
           }
-          clang-cl --version
+          cl 2>&1 | Select-Object -First 2
 
-      # core/src/lifecycle.cpp uses __int128, which MSVC's cl.exe does not
-      # support, so the compile check runs on clang-cl. It still exercises the
-      # real `#ifdef _WIN32` Win32/D2D/DXGI/Media Foundation/TouchBar code.
-      - name: Configure with clang-cl
+      # `core/src/lifecycle.cpp` no longer uses the `__int128` compiler
+      # extension, so the host is compiled with the native MSVC `cl.exe`. That
+      # keeps the real `#ifdef _WIN32` Win32/D2D/DXGI/Media Foundation/TouchBar
+      # code compile-checked against the exact toolchain that ships releases.
+      - name: Configure with MSVC cl
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           cmake -S . -B build/ci -G Ninja `
-            -DCMAKE_C_COMPILER=clang-cl `
-            -DCMAKE_CXX_COMPILER=clang-cl `
+            -DCMAKE_C_COMPILER=cl `
+            -DCMAKE_CXX_COMPILER=cl `
             -DCMAKE_BUILD_TYPE=Release `
             -DDESKMATE_BUILD_WINDOWS_HOST=ON `
             -DDESKMATE_BUILD_PLATFORM_TESTS=ON

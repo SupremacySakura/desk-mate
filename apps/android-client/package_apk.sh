@@ -21,6 +21,14 @@ REPO="$(cd "$ROOT/../.." && pwd)"
 # ANDROID_SDK_ROOT / ANDROID_HOME both point at the SDK; fall back to the
 # per-platform default install location.
 ANDROID_HOME="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-$HOME/Library/Android/sdk}}"
+# Fail early with an actionable message: without this the probing below yields
+# empty paths and the dependency check reports a misleading "missing build
+# dependency: /aapt2".
+if [[ ! -d "$ANDROID_HOME" ]]; then
+  echo "Android SDK directory not found: $ANDROID_HOME" >&2
+  echo "set ANDROID_SDK_ROOT or ANDROID_HOME to an installed Android SDK" >&2
+  exit 1
+fi
 BUILD_TOOLS="${BUILD_TOOLS:-$(ls -d "$ANDROID_HOME"/build-tools/* 2>/dev/null | sort -V | tail -1)}"
 PLATFORM_JAR="${PLATFORM_JAR:-$(ls -d "$ANDROID_HOME"/platforms/*/android.jar 2>/dev/null | sort -V | tail -1)}"
 NDK="${NDK:-$(ls -d "$ANDROID_HOME"/ndk/* 2>/dev/null | sort -V | tail -1)}"
@@ -50,6 +58,23 @@ jdk_usable() {
   [[ -n "${1:-}" && -x "$1/bin/javac" ]] && "$1/bin/javac" -version >/dev/null 2>&1
 }
 
+# Resolves a symlink chain without `readlink -f`, which BSD readlink (macOS
+# before 12) does not support.
+resolve_path() {
+  local target="$1"
+  local depth=0
+  while [[ -L "$target" && $depth -lt 32 ]]; do
+    local link
+    link="$(readlink "$target")"
+    case "$link" in
+      /*) target="$link" ;;
+      *)  target="$(dirname "$target")/$link" ;;
+    esac
+    depth=$((depth + 1))
+  done
+  printf '%s\n' "$target"
+}
+
 if ! jdk_usable "${JAVA_HOME:-}"; then
   JAVA_HOME=""
   for candidate in "/Applications/Android Studio.app/Contents/jbr/Contents/Home" \
@@ -63,7 +88,7 @@ fi
 if [[ -z "$JAVA_HOME" ]]; then
   JAVAC_ON_PATH="$(command -v javac || true)"
   # Resolve symlinked /usr/bin shims before deriving JAVA_HOME from them.
-  JAVAC_REAL="$(readlink -f "$JAVAC_ON_PATH" 2>/dev/null || echo "$JAVAC_ON_PATH")"
+  JAVAC_REAL="$(resolve_path "$JAVAC_ON_PATH")"
   CANDIDATE_HOME="$(cd "$(dirname "$JAVAC_REAL")/.." 2>/dev/null && pwd || true)"
   if jdk_usable "$CANDIDATE_HOME"; then
     JAVA_HOME="$CANDIDATE_HOME"
@@ -78,7 +103,9 @@ export JAVA_HOME
 # d8/apksigner are JVM launchers that need java on PATH.
 export PATH="$JAVA_HOME/bin:$PATH"
 
-# core/lifecycle.cpp uses __int128, which 32-bit ARM lacks; 64-bit ABIs only.
+# core/src/lifecycle.cpp needs 128-bit intermediate values; they are computed
+# with portable 64-bit limbs, so 32-bit ARM would still work, but only 64-bit
+# ABIs are packaged.
 ABIS="${ABIS:-arm64-v8a x86_64}"
 API="${API:-26}"
 OUT="$ROOT/app/build/outputs/apk/debug"

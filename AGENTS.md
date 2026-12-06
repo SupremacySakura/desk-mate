@@ -27,7 +27,7 @@ DeskMate 是 macOS / Windows Host 与 HarmonyOS NEXT / Android Client 之间的�
 - `core-and-contracts`（`ubuntu-latest` + `macos-15`）：`make test`、`run_platform_tests.sh`、更新清单自测与三个图标生成器 `--check`
 - `macos-host`（`macos-15`）：`make -C apps/macos-host test` 与 `app`
 - `android-apk`（`ubuntu-latest`）：`package_apk.sh` 离线打包 + `zipalign` / `apksigner` / `aapt2` 校验
-- `windows-host`（`windows-latest`）：用 `clang-cl` + Ninja 编译 `apps/windows-host`（MSVC `cl.exe` 不支持 `core/src/lifecycle.cpp` 的 `__int128`）并运行 CTest
+- `windows-host`（`windows-latest`）：用原生 MSVC `cl.exe` + Ninja 编译 `apps/windows-host` 并运行 CTest（`core/src/lifecycle.cpp` 已改用可移植 C++20 的 128 位 limb 算术，不再依赖 `__int128` 编译器扩展）
 
 ## Remote Windows Build（Windows 端必须远程编译）
 

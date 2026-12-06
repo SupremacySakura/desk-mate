@@ -6,6 +6,14 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+# core/ and apps/common/ carry UTF-8 Chinese string literals (update manifest
+# errors, host UI copy). MSVC otherwise assumes the system code page and
+# mis-decodes them, so pin the source and execution charset to UTF-8 for every
+# target in the tree.
+if(MSVC)
+    add_compile_options(/utf-8)
+endif()
+
 add_library(deskmate_protocol STATIC
     core/src/lifecycle.cpp
     core/src/message_stream.cpp

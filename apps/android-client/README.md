@@ -39,8 +39,9 @@ ANDROID_HOME=~/Library/Android/sdk NDK=~/Library/Android/sdk/ndk/27.2.12479018 \
 `ANDROID_SDK_ROOT`，其次 `ANDROID_HOME`；JDK 优先取 `JAVA_HOME`，其次 macOS 上
 Android Studio 自带的 JBR，最后回退到 PATH 上可用的 `javac`。
 
-注意：`core/lifecycle.cpp` 使用 `__int128`，32 位 ARM 无法编译，因此默认
-只打 `arm64-v8a` 与 `x86_64`（真机用前者，模拟器用后者）。
+注意：`core/lifecycle.cpp` 的 128 位中间值已改用可移植 C++20 limb 算术
+（不再依赖 `__int128` 扩展），但默认仍只打 `arm64-v8a` 与 `x86_64`
+（真机用前者，模拟器用后者）。
 
 调试密钥保存在 `app/build/debug.keystore` 并跨构建复用；删除它会导致新包
 无法覆盖安装已安装的旧版本，需先卸载。

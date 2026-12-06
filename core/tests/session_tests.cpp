@@ -2149,6 +2149,83 @@ void test_four_timestamp_clock_estimator_reports_offset_rtt_drift_and_bound() {
   CHECK_EQ(decoded.value().t2_ns, 3U);
 }
 
+// The clock estimator used to rely on __int128; it now runs portable 128-bit
+// limb arithmetic. These cases pin the exact values at the boundaries where
+// 64-bit math would overflow or silently lose precision.
+void test_clock_estimator_wide_arithmetic_boundaries() {
+  const std::uint64_t kU64Max = std::numeric_limits<std::uint64_t>::max();
+  const std::int64_t kI64Max = std::numeric_limits<std::int64_t>::max();
+  const std::int64_t kI64Min = std::numeric_limits<std::int64_t>::min();
+
+  // Large 64-bit host/device timestamps stay exact.
+  {
+    ClockSyncEstimator estimator;
+    CHECK(estimator.observe(
+        ClockSample{kU64Max - 1000, kU64Max - 500, kU64Max - 400, kU64Max - 200}));
+    CHECK_EQ(estimator.estimate()->offset_ns, 150);
+  }
+
+  // Negative offsets survive the widening.
+  {
+    ClockSyncEstimator estimator;
+    CHECK(estimator.observe(ClockSample{1000, 500, 600, 1100}));
+    CHECK_EQ(estimator.estimate()->offset_ns, -500);
+  }
+
+  // Offset clamps to INT64_MAX / INT64_MIN instead of wrapping.
+  {
+    ClockSyncEstimator estimator;
+    CHECK(estimator.observe(ClockSample{0, kU64Max, kU64Max, kU64Max}));
+    CHECK_EQ(estimator.estimate()->offset_ns, kI64Max);
+  }
+  {
+    ClockSyncEstimator estimator;
+    CHECK(estimator.observe(ClockSample{kU64Max, 0, 0, kU64Max}));
+    CHECK_EQ(estimator.estimate()->offset_ns, kI64Min);
+  }
+
+  // drift_ppb computes `offset_delta * 1e9 / elapsed_host`. The helpers below
+  // build a first sample with offset `delta` at midpoint 1 and a second sample
+  // with offset 0 at midpoint `midpoint`, so the expected drift is exactly
+  // `-delta * 1e9 / (midpoint - 1)`.
+  const auto expect_drift = [](std::int64_t delta, std::uint64_t midpoint,
+                               std::int64_t expected) {
+    ClockSyncEstimator estimator;
+    const std::uint64_t t1 = static_cast<std::uint64_t>(delta) + 1;
+    CHECK(estimator.observe(ClockSample{0, t1, t1, 2}));
+    CHECK_EQ(estimator.estimate()->offset_ns, delta);
+    CHECK(estimator.observe(
+        ClockSample{midpoint - 1, midpoint, midpoint, midpoint + 1}));
+    CHECK_EQ(estimator.estimate()->offset_ns, 0);
+    CHECK_EQ(estimator.estimate()->drift_ppb, expected);
+  };
+
+  // Small delta over a large span: exact division.
+  expect_drift(1'000, 1'000'000'001ULL, -1'000);
+  expect_drift(1'000'000'000LL, 1'000'000'001ULL, -1'000'000'000LL);
+  // delta * 1e9 already exceeds 64 bits here (2^40 * 1e9 ~ 2^70).
+  expect_drift(1'099'511'627'776LL, 1'073'741'825ULL, -1'024'000'000'000LL);
+  // delta * 1e9 needs ~92 bits: only a real 128-bit product stays exact.
+  expect_drift(4'611'686'018'427'387'904LL, 1'073'741'825ULL,
+               -4'294'967'296'000'000'000LL);
+
+  // A saturated offset delta over a tiny span clamps instead of wrapping.
+  {
+    ClockSyncEstimator estimator;
+    CHECK(estimator.observe(ClockSample{0, kU64Max - 1, kU64Max - 1, 2}));
+    CHECK_EQ(estimator.estimate()->offset_ns, kI64Max);
+    CHECK(estimator.observe(ClockSample{10, 10, 10, 10}));
+    CHECK_EQ(estimator.estimate()->drift_ppb, kI64Min);
+  }
+  {
+    ClockSyncEstimator estimator;
+    CHECK(estimator.observe(ClockSample{0, kU64Max - 1, kU64Max - 1, 2}));
+    CHECK_EQ(estimator.estimate()->offset_ns, kI64Max);
+    CHECK(estimator.observe(ClockSample{10, 9, 9, 10}));
+    CHECK_EQ(estimator.estimate()->drift_ppb, kI64Min);
+  }
+}
+
 void test_clock_exchange_over_session_messages_produces_estimate() {
   SessionPair pair(default_host_config(), default_device_config());
   drive_to_streaming_with_first_idr(pair);
@@ -4321,6 +4398,8 @@ int main() {
        test_each_running_reconfiguration_stage_timeout_or_failure_preserves_old_stream},
       {"four timestamp clock estimator reports offset rtt drift and bound",
        test_four_timestamp_clock_estimator_reports_offset_rtt_drift_and_bound},
+      {"clock estimator wide arithmetic boundaries",
+       test_clock_estimator_wide_arithmetic_boundaries},
       {"clock exchange over session messages produces estimate",
        test_clock_exchange_over_session_messages_produces_estimate},
       {"device initiated clock sync reports rtt",

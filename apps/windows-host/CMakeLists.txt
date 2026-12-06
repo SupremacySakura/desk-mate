@@ -50,7 +50,7 @@ if(WIN32)
     # `cmake_llvm_rc` wrapper forwards compiler args through a filter that
     # strips lowercase `/c` (and `--codepage`) before invoking llvm-rc.
     get_filename_component(_deskmate_rc_name "${CMAKE_RC_COMPILER}" NAME_WE)
-    if(_deskmate_rc_name STREQUAL "llvm-rc")
+    if(_deskmate_rc_name STREQUAL "llvm-rc" AND NOT CMAKE_RC_FLAGS MATCHES "/C[ \t]+65001")
         string(APPEND CMAKE_RC_FLAGS " /C 65001")
     endif()
     add_executable(DeskMateHost WIN32
