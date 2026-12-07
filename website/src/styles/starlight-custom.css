@@ -130,16 +130,29 @@
   border-spacing: 0;
   border: 1px solid var(--dm-hairline);
   border-radius: var(--dm-radius-md);
-  overflow: hidden;
+  /*
+   * Starlight 默认把表格设为 `display: block; overflow: auto` 以便窄屏横向滚动。
+   * 这里必须保持 `auto`：若改成 `hidden`，窄屏下超出内容会被直接裁掉而无法滚动。
+   */
+  overflow: auto;
 }
 .sl-markdown-content th {
   background-color: var(--dm-subtle);
   color: var(--dm-ink);
   font-weight: 600;
+  /* 表头标签（平台 / 角色 / 状态 / 项 …）永不逐字竖排折断 */
+  white-space: nowrap;
+  word-break: keep-all;
 }
 .sl-markdown-content th,
 .sl-markdown-content td {
   border-bottom: 1px solid var(--dm-hairline);
+  /*
+   * `auto` 表格布局会把窄列压到 1 个汉字宽，导致「主控端」「客户端」等短标签
+   * 被逐字竖排（角/色）。给单元格一个约 3.5 个汉字的下限即可消除竖排，
+   * 同时不改动 `display`，超出容器宽度时由上面的 `overflow: auto` 横向滚动。
+   */
+  min-width: 5.5em;
 }
 .sl-markdown-content tr:last-child td {
   border-bottom: 0;

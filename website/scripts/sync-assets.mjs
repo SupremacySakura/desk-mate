@@ -194,6 +194,22 @@ async function writeOgCard() {
 	writeFileSync(paths.ogSvg, OG_SVG, 'utf8');
 	log('og-card.svg 已写入');
 
+	/*
+	 * 只在 macOS 上重新渲染 og-card.png。
+	 *
+	 * OG 卡片里的中文依赖 macOS 自带字体（PingFang SC / Hiragino Sans GB）。
+	 * Ubuntu CI runner 虽然随 Astro 装上了 sharp，却没有这些字体，
+	 * `sharp(Buffer.from(OG_SVG))` 会把中文渲染成缺字方框（tofu），
+	 * 并覆盖仓库里已经渲染好的清晰 `public/og-card.png`。
+	 * 因此非 macOS 环境一律跳过渲染，保留已提交的 PNG。
+	 * 需要在别的宿主上强制重渲时传 `--force-og`。
+	 */
+	const forceOg = process.argv.includes('--force-og');
+	if (!forceOg && process.platform !== 'darwin' && existsSync(paths.ogPng)) {
+		log(`非 macOS 环境（${process.platform}）且 og-card.png 已存在，跳过 PNG 渲染，保留已提交版本`);
+		return;
+	}
+
 	// 尝试用 sharp 渲染（仓库已随 Astro 依赖安装）；失败则保留 SVG 兜底。
 	// 只有当渲染结果与已提交文件不一致时才覆盖，避免产生无意义的 git 噪音。
 	try {
