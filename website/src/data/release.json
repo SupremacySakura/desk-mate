@@ -98,7 +98,7 @@
 				"signature": "e24b64d5a36061a809b0c60b88cfb48f3a519dd2bd8eb4733886c9dc5d02caa85ba9da50aa0ecc3f7e865885ab4aab88ff61434b63676af3efdcdd5f0b9d3504"
 			},
 			"extras": [],
-			"notes": "HarmonyOS NEXT 不支持直接安装未签名 .hap：请用你自己的华为调试证书（绑定设备 UDID）通过 hap-sign-tool 重签后 hdc install，或直接在 DevEco Studio 中按「方式二」一键运行安装。仓库内 build-profile.json5 保持 signingConfigs 为空，签名材料不入库。"
+			"notes": "推荐直接在华为应用市场搜索「桌伴副屏」安装（v1.16.0 已上架，无需重签或安装 DevEco Studio）。若需离线重签或源码定制，可下载下方未签名 .hap 用个人华为调试证书重签后 hdc install，或使用 DevEco Studio 直接运行。仓库内 build-profile.json5 保持 signingConfigs 为空，签名材料不入库。"
 		}
 	}
 }
