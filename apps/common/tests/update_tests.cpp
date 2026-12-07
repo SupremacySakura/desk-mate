@@ -1,6 +1,7 @@
 #include "deskmate/platform/update_crypto.hpp"
 #include "deskmate/platform/update_manifest.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstdio>
 #include <cstdlib>
