@@ -86,4 +86,53 @@
 | **Gate 1** | USB AOA 直连拓扑（非 Hub）、持续双向吞吐、拔线重连与后台冻结注入 | `probes/gate1` 完成真机 AOA 重枚举、双向 Bulk 与 `eventfd` 唤醒实测；因实测经 USB 2.1 Hub，正式基准结论暂记为 `NOT EVALUATED` |
 | **Gate 2A / 2B** | USB Network Fallback（NCM/ECM）备选通道 | Gate 2A 探针校验通过；AOA 主路线已跑通，Plan B（Gate 2B）标记为 `wontfix` |
 | **Gate 3** | `AVCodec` 低延迟、Flush/Reset、Last Good Frame 独立基准探针 | 探针已完成 640×360 解码与冻结恢复记录；Annex-B 硬解已在产品端 `apps/harmonyos-client` 跑通 |
-| **Gate 4A** | 跨端四时间戳与 240fps+ 高速摄影光学延迟基线 | 尚未执行正式高速摄影光学打点采集，目前暂不宣称光学延迟数值达标 |
+| **Gate 4A** | 跨端四时间戳与 240fps+ 高速摄影光学延迟基线 | 探针 `probes/gate4a` 已就绪：本机软件基线（四时间戳校时 + 软件分阶段打点）已**真实执行**并落盘 `probes/gate4a/records/local-software-baseline.json`；240fps 光学采集仍为 `PENDING_HARDWARE_CAPTURE`、1h 120Hz 浸泡仍为 `NOT_EVALUATED`，因此**不宣称任何光学延迟数值达标**（详见下方「Gate 4A 探针」） |
+
+### Gate 4A 探针（`probes/gate4a/`）
+
+Gate 4A 依据 [ADR 0006](./adr/0006-handshake-security-host-lifecycle-and-perf-gates.md)
+（只验证四时间戳校准、软件分阶段打点与 ≥240fps 摄影测量可复现，**不设性能通过阈值**）与
+[ADR 0007](./adr/0007-virtual-display-gate-perf-methodology-and-no-audio.md)（每种负载 ≥100 个
+有效跳变、伪随机非同步间隔、P50/P95/P99 + 样本量 N + 保守误差上界 `epsilon`、三态判定
+`L+epsilon<=40ms` 通过 / `L-epsilon>40ms` 不达标 / 其余不确定）。
+
+本机已**真实执行**并落盘的软件基线（`probes/gate4a/records/local-software-baseline.json`，
+`make -C probes/gate4a bench`）：
+
+| 项 | 实测（本机 Apple M4 / macOS 27.3 / arm64） |
+| --- | --- |
+| 12 KiB 分片策略下 40 KiB P 帧端到端软件耗时（60/90/120 Hz，4 分片） | P50 0.0077–0.0078 ms、P95 0.0083–0.0084 ms、P99 0.0087–0.0094 ms |
+| 12 KiB 分片策略下 600 KiB VBV 封顶 IDR（49 分片）端到端软件耗时（60/90/120 Hz） | P50 0.1005–0.1017 ms、P95 0.1049–0.1068 ms、P99 0.1129–0.1164 ms |
+| `HostSession → DeviceSession` 会话级交付（同上两种帧型） | P50 0.0077–0.0983 ms、P95 0.0079–0.1018 ms、P99 0.0086–0.1109 ms，360/360 帧载荷逐字节校验通过 |
+| 纯软件流水线吞吐（内存 `ByteIo`，非线上） | 35–43 Gbps |
+| `0x05` 四时间戳校时（对称 2 ms/2 ms） | RTT 4.000 ms、误差上界 `RTT/2` = 2.000 ms、偏移误差 P95 0.000 ms |
+| `0x05` 四时间戳校时（不对称 2 ms/6 ms） | RTT 8.000 ms、误差上界 4.000 ms、偏移误差 P95 2.000 ms（上界覆盖） |
+| 双向 `0x05` 会话内交换 | Host 发起 RTT 7833 ns / 误差上界 3916 ns；Device 发起 RTT 2833 ns / 误差上界 1416 ns（均观测到估计） |
+
+**证据边界**：以上仅为共享 C++20 核心的协议分片 / 调度 / 重组与校时软件耗时，
+**不含** USB AOA 真实 Bulk 吞吐与线上时序、VideoToolbox / Media Foundation 编码、
+HarmonyOS / Android 解码与渲染、面板响应与光子延迟。真实 USB 链路、编码器与设备侧
+分阶段耗时仍需真机诊断快照（`probes/gate4a/scripts/analyze_soak.py`）。
+
+光学采集与浸泡状态（**未执行，不得据此宣称任何数值达标**）：
+
+| 项 | 状态 | 原因 |
+| --- | --- | --- |
+| 240fps+ 光学相对光子延迟 | `PENDING_HARDWARE_CAPTURE` | 未拍摄相机录像；`scripts/analyze_optical.py` 与 `target/optical-target.html` 已就绪，待真机 + 相机 |
+| 1h 120Hz 浸泡稳定性 | `NOT_EVALUATED` | 未采集真机 1h 桥接日志 / 设备快照 / Host CPU+RSS |
+| `gate_4a_conclusion` | `not_evaluated` | 上述两项未执行，Gate 4A 不产生通过结论 |
+
+**光学证据等级**：`scripts/analyze_optical.py` 按输入来源强制区分 `source_kind` 与
+`evidence_class`——只有 `--video` 真实相机录像会输出 `source_kind: "video"` /
+`evidence_class: "real-optical-capture"` / `gate_4a_qualifies: true`，并写入真实录像
+来源（`sha256`、`width`/`height`、`probed_camera_fps >= 240`、`frame_count`、
+host/device ROI）；`--luminance-csv` / `--luminance-json` 一律为
+`synthetic-luminance-series` / `gate_4a_qualifies: false`，即使数值落在通过区间也只会被
+降级为 `NON_AUTHORITATIVE_SYNTHETIC`，**永远不会产出权威 `PASS`**。
+`scripts/validate_records.py` 对任何 `real-optical-capture` 记录强制要求 `source_kind == "video"`
+与完整 `video` 来源字段，并对 `synthetic-luminance-series` 一律拒绝官方 `PASS`；
+分析器与校验器两端都拒绝 `--exposure-ms <= 0`、超过一帧间隔的曝光、`[24, 500]` Hz 之外的
+刷新率与 `> 1000 ms` 的配对窗口。
+
+操作顺序见 [probes/gate4a/RUNBOOK.md](../probes/gate4a/RUNBOOK.md)，证据模板见
+[probes/gate4a/evidence/TEMPLATE.md](../probes/gate4a/evidence/TEMPLATE.md)。
