@@ -157,21 +157,25 @@ const steps = [
 	description="桌伴副屏（DeskMate）通过 USB-C AOA 有线直连，把 HarmonyOS NEXT 与 Android 平板/手机变成 macOS / Windows 的 120Hz 独立扩展副屏：多设备并接、四模式反向触控、键鼠台 + Touch Bar、系统音频有线路由，移动端零网络权限。"
 >
 	<!-- ============================ Header ============================ -->
-	<header class="dm-header">
+	<header class="dm-header" data-header data-scrolled="false">
 		<div class="dm-container dm-header__inner">
 			<a class="dm-brand" href={`${base}/`}>
 				<img src={`${base}/icon-256.png`} width="28" height="28" alt="桌伴副屏应用图标" />
 				<span class="dm-brand__text">桌伴副屏 <span class="dm-brand__sub">DeskMate</span></span>
 			</a>
 
-			<nav class="dm-nav" aria-label="页面导航">
-				<a href="#features">核心特性</a>
-				<a href="#measured">实测与架构</a>
-				<a href="#download">下载</a>
+			<nav class="dm-nav" aria-label="页面导航" data-nav>
+				<a href="#features" data-nav-section="features">核心特性</a>
+				<a href="#measured" data-nav-section="measured">实测与架构</a>
+				<a href="#download" data-nav-section="download">下载</a>
 				<a href={docs('')}>文档</a>
 			</nav>
 
 			<div class="dm-header__actions">
+				<a class="dm-icon-btn dm-mobile-docs" href={docs('')}>
+					<Glyph name="info" size={15} />
+					<span>文档</span>
+				</a>
 				<button
 					class="dm-icon-btn dm-theme-toggle"
 					type="button"
@@ -243,7 +247,8 @@ const steps = [
 				<div class="dm-workbench" data-workbench>
 					<div class="dm-workbench__bar">
 						<span class="dm-workbench__dots" aria-hidden="true"><i></i><i></i><i></i></span>
-						<span class="dm-workbench__title">桌伴副屏 · 多屏空间拓扑（可交互演示）</span>
+						<span class="dm-workbench__title">桌伴副屏 · 多屏空间拓扑</span>
+						<span class="dm-workbench__gesture-hint">支持拖动 / 甩动副屏</span>
 					</div>
 
 					<div class="dm-workbench__body">
@@ -276,7 +281,8 @@ const steps = [
 
 						<div class="dm-canvas">
 							<div class="dm-canvas__toolbar">
-								<div class="dm-seg" role="group" aria-label="副屏方位">
+								<div class="dm-seg" role="group" aria-label="副屏方位" data-seg>
+									<span class="dm-seg__thumb" aria-hidden="true"></span>
 									<span class="dm-seg__label">方位</span>
 									<button type="button" data-dir="right" aria-pressed="true">右侧</button>
 									<button type="button" data-dir="left" aria-pressed="false">左侧</button>
@@ -284,7 +290,8 @@ const steps = [
 									<button type="button" data-dir="bottom" aria-pressed="false">下方</button>
 								</div>
 
-								<div class="dm-seg" role="group" aria-label="工作模式">
+								<div class="dm-seg" role="group" aria-label="工作模式" data-seg>
+									<span class="dm-seg__thumb" aria-hidden="true"></span>
 									<span class="dm-seg__label">模式</span>
 									<button type="button" data-mode="extend" aria-pressed="true">扩展副屏</button>
 									<button type="button" data-mode="mirror" aria-pressed="false">镜像主屏</button>
@@ -293,15 +300,16 @@ const steps = [
 							</div>
 
 							<div class="dm-stage" data-stage>
+								<div class="dm-stage__ghost" data-ghost aria-hidden="true"></div>
 								<button class="dm-screen dm-screen--host" type="button" data-screen="host" data-mode="extend">
 									<span class="dm-screen__name">Mac 主屏</span>
 									<span class="dm-screen__fps">2560×1664</span>
 								</button>
-								<button class="dm-screen" type="button" data-screen="pad" data-active="true" data-mode="extend">
+								<button class="dm-screen" type="button" data-screen="pad" data-active="true" data-draggable="true" data-mode="extend">
 									<span class="dm-screen__name">MatePad Pro 12.2</span>
 									<span class="dm-screen__fps" data-screen-fps="pad">120 FPS</span>
 								</button>
-								<button class="dm-screen" type="button" data-screen="phone" data-mode="extend">
+								<button class="dm-screen" type="button" data-screen="phone" data-draggable="true" data-mode="extend">
 									<span class="dm-screen__name">手机</span>
 									<span class="dm-screen__fps" data-screen-fps="phone">60 FPS</span>
 								</button>
@@ -586,9 +594,13 @@ const steps = [
 										<Glyph name="check" size={14} />
 										<span data-sha-copy-label>复制 SHA-256</span>
 									</button>
-									<code class="dm-sha__value" data-sha-value>
-										{platform.primary.sha256}
-									</code>
+									<div class="dm-sha__drawer">
+										<div class="dm-sha__drawer-inner">
+											<code class="dm-sha__value" data-sha-value>
+												{platform.primary.sha256}
+											</code>
+										</div>
+									</div>
 								</div>
 
 								<div class="dm-dl__actions">
@@ -639,19 +651,28 @@ const steps = [
 
 	<script is:inline>
 		(async () => {
-			/* ---------- 主题切换：与 Starlight 共享 starlight-theme 键 ---------- */
+			const reducedMotionQuery = window.matchMedia('(prefers-reduced-motion: reduce)');
+			const isReducedMotion = () => reducedMotionQuery.matches;
+
+			/* ---------- 主题切换：与 Starlight 共享 starlight-theme 键，带柔和亮度过渡 ---------- */
 			const root = document.documentElement;
 			const themeBtn = document.querySelector('[data-theme-toggle]');
 			const prefersLight = () => window.matchMedia('(prefers-color-scheme: light)').matches;
-			const applyTheme = (theme) => {
+			let themeTimer = 0;
+			const applyTheme = (theme, animate = false) => {
 				const resolved = theme === 'auto' ? (prefersLight() ? 'light' : 'dark') : theme;
+				if (animate && !isReducedMotion()) {
+					root.classList.add('dm-theme-transitioning');
+					window.clearTimeout(themeTimer);
+					themeTimer = window.setTimeout(() => root.classList.remove('dm-theme-transitioning'), 240);
+				}
 				root.dataset.theme = resolved;
 				try {
 					localStorage.setItem('starlight-theme', theme === 'auto' ? '' : theme);
 				} catch {}
 			};
 			themeBtn?.addEventListener('click', () => {
-				applyTheme(root.dataset.theme === 'dark' ? 'light' : 'dark');
+				applyTheme(root.dataset.theme === 'dark' ? 'light' : 'dark', true);
 			});
 			window.matchMedia('(prefers-color-scheme: light)').addEventListener('change', () => {
 				const stored = (() => {
@@ -661,8 +682,56 @@ const steps = [
 						return null;
 					}
 				})();
-				if (!stored) applyTheme('auto');
+				if (!stored) applyTheme('auto', true);
 			});
+
+			/* ---------- 顶栏滚动边缘浮起 + 导航 Scroll-Spy（Wayfinding） ---------- */
+			const header = document.querySelector('[data-header]');
+			if (header) {
+				let scrollRaf = 0;
+				const syncHeader = () => {
+					scrollRaf = 0;
+					header.setAttribute('data-scrolled', window.scrollY > 12 ? 'true' : 'false');
+				};
+				syncHeader();
+				window.addEventListener(
+					'scroll',
+					() => {
+						if (!scrollRaf) scrollRaf = window.requestAnimationFrame(syncHeader);
+					},
+					{ passive: true }
+				);
+			}
+
+			const navLinks = Array.from(document.querySelectorAll('[data-nav-section]'));
+			if (navLinks.length && 'IntersectionObserver' in window) {
+				const sections = navLinks
+					.map((link) => document.getElementById(link.dataset.navSection || ''))
+					.filter(Boolean);
+				const setActiveNav = (id) => {
+					navLinks.forEach((link) => {
+						if (link.dataset.navSection === id) {
+							link.setAttribute('aria-current', 'true');
+						} else {
+							link.removeAttribute('aria-current');
+						}
+					});
+				};
+				const observer = new IntersectionObserver(
+					(entries) => {
+						const visible = entries
+							.filter((e) => e.isIntersecting)
+							.sort((a, b) => b.intersectionRatio - a.intersectionRatio);
+						if (visible[0]?.target?.id) {
+							setActiveNav(visible[0].target.id);
+						} else if (window.scrollY < 260) {
+							setActiveNav('');
+						}
+					},
+					{ rootMargin: '-25% 0px -55% 0px', threshold: [0, 0.25, 0.6] }
+				);
+				sections.forEach((sec) => observer.observe(sec));
+			}
 
 			/* ---------- OS 感知下载 CTA ---------- */
 			const detectPlatform = async () => {
@@ -673,15 +742,12 @@ const steps = [
 				if (/HarmonyOS|HuaweiBrowser|HBPC/i.test(ua)) return 'harmonyos';
 				if (/iPhone|iPad|iPod/i.test(ua)) return 'ios';
 				if (/Mac/i.test(platform) || /Macintosh/i.test(ua)) {
-					// `navigator.platform` 在 Chrome（含 headless）下会一律报 `MacIntel`，
-					// 因此优先用 User-Agent Client Hints 的 architecture 判断真实架构。
 					try {
 						const hints = await navigator.userAgentData?.getHighEntropyValues?.(['architecture', 'bitness']);
 						if (hints?.architecture) {
 							return hints.architecture === 'arm' ? 'macos-arm64' : 'macos-x86_64';
 						}
 					} catch {}
-					// 回退：只有 UA 明确带 Intel 时才判为 Intel，否则按 Apple Silicon 处理。
 					return /Intel/i.test(ua) ? 'macos-x86_64' : 'macos-arm64';
 				}
 				return 'macos-arm64';
@@ -754,7 +820,24 @@ const steps = [
 				});
 			});
 
-			/* ---------- 交互式多屏拓扑 ---------- */
+			/* ---------- 分段控制器滑动胶囊 ---------- */
+			const segGroups = Array.from(document.querySelectorAll('[data-seg]'));
+			const syncSegThumb = (seg, immediate = false) => {
+				const thumb = seg.querySelector('.dm-seg__thumb');
+				const active = seg.querySelector('button[aria-pressed="true"]');
+				if (!thumb || !active) return;
+				if (immediate) thumb.style.transition = 'none';
+				thumb.style.width = `${active.offsetWidth}px`;
+				thumb.style.transform = `translate3d(${active.offsetLeft}px, 0, 0)`;
+				thumb.setAttribute('data-ready', 'true');
+				seg.setAttribute('data-thumb-ready', 'true');
+				if (immediate) {
+					void thumb.offsetWidth;
+					thumb.style.transition = '';
+				}
+			};
+
+			/* ---------- 交互式物理多屏拓扑（Apple Fluid Interfaces） ---------- */
 			const stage = document.querySelector('[data-stage]');
 			if (stage) {
 				const screens = {
@@ -762,6 +845,7 @@ const steps = [
 					pad: stage.querySelector('[data-screen="pad"]'),
 					phone: stage.querySelector('[data-screen="phone"]'),
 				};
+				const ghost = stage.querySelector('[data-ghost]');
 				const hud = document.querySelector('[data-hud]');
 				const hudNote = document.querySelector('[data-hud-note]');
 				const deviceButtons = Array.from(document.querySelectorAll('[data-device]'));
@@ -772,7 +856,51 @@ const steps = [
 				const modeLabel = { extend: '扩展副屏', mirror: '镜像主屏', keys: '键鼠 + Touch Bar' };
 				const dirLabel = { right: '右侧', left: '左侧', top: '上方', bottom: '下方' };
 
-				const place = () => {
+				// Apple 精确动量投射公式（WWDC 2018 Designing Fluid Interfaces）
+				const project = (velocityPxPerSec, decelerationRate = 0.996) =>
+					((velocityPxPerSec / 1000) * decelerationRate) / (1 - decelerationRate);
+
+				// Apple 精确边缘橡皮筋阻力公式
+				const rubberband = (overshoot, dimension, constant = 0.55) =>
+					(overshoot * dimension * constant) / (dimension + constant * Math.abs(overshoot));
+
+				// 独立 X/Y/W/H 弹簧物理状态（可随时打断，保留速度）
+				const createSpring = () => ({
+					x: 0,
+					y: 0,
+					w: 0,
+					h: 0,
+					vx: 0,
+					vy: 0,
+					vw: 0,
+					vh: 0,
+					tx: 0,
+					ty: 0,
+					tw: 0,
+					th: 0,
+					damping: 1.0,
+					response: 0.36,
+					scale: 1,
+					initialized: false,
+					dragging: false,
+				});
+
+				const springs = {
+					host: createSpring(),
+					pad: createSpring(),
+					phone: createSpring(),
+				};
+
+				const applyScreenFrame = (key) => {
+					const el = screens[key];
+					const s = springs[key];
+					if (!el || !s) return;
+					el.style.width = `${Math.max(48, s.w)}px`;
+					el.style.height = `${Math.max(36, s.h)}px`;
+					el.style.transform = `translate3d(${s.x.toFixed(2)}px, ${s.y.toFixed(2)}px, 0) scale(${s.scale})`;
+				};
+
+				const computeLayout = (dir) => {
 					const w = stage.clientWidth;
 					const h = stage.clientHeight;
 					const gap = 8;
@@ -780,23 +908,29 @@ const steps = [
 					const hostH = Math.round(h * 0.56);
 					const hostX = Math.round((w - hostW) / 2);
 					const hostY = Math.round((h - hostH) / 2);
-
-					const setBox = (el, x, y, width, height) => {
-						if (!el) return;
-						el.style.left = `${Math.max(4, Math.min(x, w - width - 4))}px`;
-						el.style.top = `${Math.max(4, Math.min(y, h - height - 4))}px`;
-						el.style.width = `${width}px`;
-						el.style.height = `${height}px`;
-					};
-
-					setBox(screens.host, hostX, hostY, hostW, hostH);
-
 					const padW = Math.round(w * 0.24);
 					const padH = Math.round(h * 0.34);
 					const phoneW = Math.round(w * 0.15);
 					const phoneH = Math.round(h * 0.3);
 
-					// 纵向（上方 / 下方）时把两块副屏并排放在同一行，避免越界。
+					const clampBox = (x, y, width, height) => ({
+						x: Math.max(4, Math.min(x, w - width - 4)),
+						y: Math.max(4, Math.min(y, h - height - 4)),
+						w: width,
+						h: height,
+					});
+
+					if (dir === 'top' || dir === 'bottom') {
+						const band = Math.max(40, Math.min(padH, Math.floor((h - hostH) / 2) - gap * 2));
+						const hostTop = dir === 'top' ? band + gap : hostY;
+						const bandY = dir === 'top' ? 4 : hostTop + hostH + gap;
+						return {
+							host: clampBox(hostX, hostTop, hostW, hostH),
+							pad: clampBox(hostX, bandY, padW, band),
+							phone: clampBox(hostX + padW + gap, bandY, phoneW, Math.min(phoneH, band)),
+						};
+					}
+
 					const offsets = {
 						right: {
 							pad: [hostX + hostW + gap, hostY],
@@ -806,33 +940,145 @@ const steps = [
 							pad: [hostX - padW - gap, hostY],
 							phone: [hostX - phoneW - gap, hostY + padH + gap],
 						},
-						top: {
-							pad: [hostX, hostY - padH - gap],
-							phone: [hostX + padW + gap, hostY - phoneH - gap],
-						},
-						bottom: {
-							pad: [hostX, hostY + hostH + gap],
-							phone: [hostX + padW + gap, hostY + hostH + gap],
-						},
-					}[state.dir];
+					}[dir];
 
-					// 舞台高度有限：上下方位时把副屏高度压到能放进舞台的范围内，
-					// 主屏同步收窄，保证「上方 / 下方」既不越界也不与主屏重叠。
-					if (state.dir === 'top' || state.dir === 'bottom') {
-						const band = Math.max(40, Math.min(padH, Math.floor((h - hostH) / 2) - gap * 2));
-						const hostTop = state.dir === 'top' ? band + gap : hostY;
-						setBox(screens.host, hostX, hostTop, hostW, hostH);
-						const bandY = state.dir === 'top' ? 4 : hostTop + hostH + gap;
-						setBox(screens.pad, hostX, bandY, padW, band);
-						setBox(screens.phone, hostX + padW + gap, bandY, phoneW, Math.min(phoneH, band));
-						return;
-					}
-
-					setBox(screens.pad, offsets.pad[0], offsets.pad[1], padW, padH);
-					setBox(screens.phone, offsets.phone[0], offsets.phone[1], phoneW, phoneH);
+					return {
+						host: clampBox(hostX, hostY, hostW, hostH),
+						pad: clampBox(offsets.pad[0], offsets.pad[1], padW, padH),
+						phone: clampBox(offsets.phone[0], offsets.phone[1], phoneW, phoneH),
+					};
 				};
 
-				const render = () => {
+				// 独立维度半隐式欧拉弹簧步进（4ms 子步长保证高刚度与低帧率下同样稳定）
+				const stepAxis = (pos, vel, target, stiffness, damping, dt) => {
+					const subSteps = Math.max(1, Math.ceil(dt / 0.004));
+					const subDt = dt / subSteps;
+					let p = pos;
+					let v = vel;
+					for (let i = 0; i < subSteps; i++) {
+						const acc = stiffness * (target - p) - damping * v;
+						v += acc * subDt;
+						p += v * subDt;
+					}
+					return [p, v];
+				};
+
+				let springRaf = 0;
+				let lastFrameTime = 0;
+
+				const tickSprings = (now) => {
+					if (!lastFrameTime) lastFrameTime = now;
+					const dt = Math.min((now - lastFrameTime) / 1000, 1 / 30);
+					lastFrameTime = now;
+
+					let anyMoving = false;
+					for (const key of ['host', 'pad', 'phone']) {
+						const s = springs[key];
+						if (!s.initialized || s.dragging) continue;
+						const omega = (2 * Math.PI) / s.response;
+						const stiffness = omega * omega;
+						const damping = 2 * s.damping * omega;
+
+						[s.x, s.vx] = stepAxis(s.x, s.vx, s.tx, stiffness, damping, dt);
+						[s.y, s.vy] = stepAxis(s.y, s.vy, s.ty, stiffness, damping, dt);
+						[s.w, s.vw] = stepAxis(s.w, s.vw, s.tw, stiffness, damping, dt);
+						[s.h, s.vh] = stepAxis(s.h, s.vh, s.th, stiffness, damping, dt);
+
+						const settled =
+							Math.abs(s.tx - s.x) < 0.15 &&
+							Math.abs(s.ty - s.y) < 0.15 &&
+							Math.abs(s.tw - s.w) < 0.15 &&
+							Math.abs(s.th - s.h) < 0.15 &&
+							Math.abs(s.vx) < 0.8 &&
+							Math.abs(s.vy) < 0.8;
+
+						if (settled) {
+							s.x = s.tx;
+							s.y = s.ty;
+							s.w = s.tw;
+							s.h = s.th;
+							s.vx = s.vy = s.vw = s.vh = 0;
+						} else {
+							anyMoving = true;
+						}
+						applyScreenFrame(key);
+					}
+
+					if (anyMoving) {
+						springRaf = window.requestAnimationFrame(tickSprings);
+					} else {
+						springRaf = 0;
+						lastFrameTime = 0;
+					}
+				};
+
+				const ensureSpringLoop = () => {
+					if (!springRaf) {
+						lastFrameTime = 0;
+						springRaf = window.requestAnimationFrame(tickSprings);
+					}
+				};
+
+				const place = (opts = {}) => {
+					const { immediate = false, overrides = {} } = opts;
+					const layout = computeLayout(state.dir);
+					const snap = immediate || isReducedMotion();
+
+					for (const key of ['host', 'pad', 'phone']) {
+						const s = springs[key];
+						const box = layout[key];
+						const ov = overrides[key] || {};
+						s.tx = box.x;
+						s.ty = box.y;
+						s.tw = box.w;
+						s.th = box.h;
+						s.damping = ov.damping ?? 1.0;
+						s.response = ov.response ?? 0.36;
+						s.scale = 1;
+
+						if (!s.initialized || snap) {
+							s.x = box.x;
+							s.y = box.y;
+							s.w = box.w;
+							s.h = box.h;
+							s.vx = s.vy = s.vw = s.vh = 0;
+							s.initialized = true;
+							applyScreenFrame(key);
+						} else {
+							if (typeof ov.vx === 'number') s.vx = ov.vx;
+							if (typeof ov.vy === 'number') s.vy = ov.vy;
+						}
+					}
+
+					if (!snap) ensureSpringLoop();
+				};
+
+				const showGhost = (dir, key) => {
+					if (!ghost) return;
+					const box = computeLayout(dir)[key];
+					ghost.style.width = `${box.w}px`;
+					ghost.style.height = `${box.h}px`;
+					ghost.style.transform = `translate3d(${box.x}px, ${box.y}px, 0)`;
+					ghost.setAttribute('data-visible', 'true');
+				};
+
+				const hideGhost = () => {
+					ghost?.setAttribute('data-visible', 'false');
+				};
+
+				const pickDirection = (centerX, centerY) => {
+					const host = springs.host;
+					const hostCx = host.x + host.w / 2;
+					const hostCy = host.y + host.h / 2;
+					const nx = (centerX - hostCx) / Math.max(host.w * 0.55, 1);
+					const ny = (centerY - hostCy) / Math.max(host.h * 0.55, 1);
+					if (Math.abs(nx) >= Math.abs(ny)) {
+						return nx >= 0 ? 'right' : 'left';
+					}
+					return ny >= 0 ? 'bottom' : 'top';
+				};
+
+				const render = (opts = {}) => {
 					deviceButtons.forEach((btn) => {
 						btn.setAttribute('aria-pressed', btn.dataset.device === state.active ? 'true' : 'false');
 					});
@@ -870,8 +1116,138 @@ const steps = [
 					if (padFps) padFps.textContent = state.mode === 'keys' ? '键鼠台' : '120 FPS';
 					if (phoneFps) phoneFps.textContent = state.mode === 'keys' ? '键鼠台' : '60 FPS';
 
-					place();
+					segGroups.forEach((seg) => syncSegThumb(seg, Boolean(opts.immediate)));
+					place(opts);
 				};
+
+				// 1:1 指针直操（支持中途打断、边缘橡皮筋阻力、动量投射与速度无缝交接）
+				for (const key of ['pad', 'phone']) {
+					const el = screens[key];
+					if (!el) continue;
+					let pointerId = null;
+					let startClientX = 0;
+					let startClientY = 0;
+					let grabOffsetX = 0;
+					let grabOffsetY = 0;
+					let moved = false;
+					let samples = [];
+
+					el.addEventListener('pointerdown', (e) => {
+						if (e.button !== 0 && e.pointerType === 'mouse') return;
+						pointerId = e.pointerId;
+						el.setPointerCapture(pointerId);
+						const s = springs[key];
+						const stageRect = stage.getBoundingClientRect();
+
+						// 立即选中并在当前屏幕实时位置接管，杜绝跳变（§1 + §3）
+						state.active = key;
+						s.dragging = true;
+						s.vx = 0;
+						s.vy = 0;
+						startClientX = e.clientX;
+						startClientY = e.clientY;
+						grabOffsetX = e.clientX - stageRect.left - s.x;
+						grabOffsetY = e.clientY - stageRect.top - s.y;
+						moved = false;
+						samples = [{ x: s.x, y: s.y, t: performance.now() }];
+
+						deviceButtons.forEach((btn) => {
+							btn.setAttribute('aria-pressed', btn.dataset.device === key ? 'true' : 'false');
+						});
+						Object.entries(screens).forEach(([k, node]) => {
+							node?.setAttribute('data-active', k === key ? 'true' : 'false');
+						});
+					});
+
+					el.addEventListener('pointermove', (e) => {
+						if (pointerId !== e.pointerId) return;
+						const s = springs[key];
+						if (!s.dragging) return;
+
+						const dist = Math.hypot(e.clientX - startClientX, e.clientY - startClientY);
+						if (!moved && dist > 6) {
+							moved = true;
+							el.setAttribute('data-dragging', 'true');
+							s.scale = isReducedMotion() ? 1 : 1.03;
+						}
+						if (!moved) return;
+
+						const stageRect = stage.getBoundingClientRect();
+						const rawX = e.clientX - stageRect.left - grabOffsetX;
+						const rawY = e.clientY - stageRect.top - grabOffsetY;
+						const minX = 4;
+						const maxX = stage.clientWidth - s.w - 4;
+						const minY = 4;
+						const maxY = stage.clientHeight - s.h - 4;
+
+						// 越过画布边缘时施加橡皮筋渐进阻力（§9）
+						let nextX = rawX;
+						if (rawX < minX) nextX = minX + rubberband(rawX - minX, stage.clientWidth * 0.45);
+						else if (rawX > maxX) nextX = maxX + rubberband(rawX - maxX, stage.clientWidth * 0.45);
+
+						let nextY = rawY;
+						if (rawY < minY) nextY = minY + rubberband(rawY - minY, stage.clientHeight * 0.45);
+						else if (rawY > maxY) nextY = maxY + rubberband(rawY - maxY, stage.clientHeight * 0.45);
+
+						s.x = nextX;
+						s.y = nextY;
+						applyScreenFrame(key);
+
+						const now = performance.now();
+						samples.push({ x: nextX, y: nextY, t: now });
+						while (samples.length > 2 && now - samples[0].t > 90) samples.shift();
+
+						// 实时方向预测虚影（§8）
+						const previewDir = pickDirection(nextX + s.w / 2, nextY + s.h / 2);
+						showGhost(previewDir, key);
+					});
+
+					const finishDrag = (e) => {
+						if (pointerId !== e.pointerId) return;
+						pointerId = null;
+						const s = springs[key];
+						s.dragging = false;
+						s.scale = 1;
+						el.removeAttribute('data-dragging');
+						hideGhost();
+
+						if (!moved) {
+							render();
+							return;
+						}
+
+						// 计算松手瞬时速度（px/s）并投射落点（§5 + §6）
+						let vx = 0;
+						let vy = 0;
+						if (samples.length >= 2) {
+							const first = samples[0];
+							const last = samples[samples.length - 1];
+							const dtSec = Math.max((last.t - first.t) / 1000, 0.012);
+							vx = Math.max(-2600, Math.min(2600, (last.x - first.x) / dtSec));
+							vy = Math.max(-2600, Math.min(2600, (last.y - first.y) / dtSec));
+						}
+
+						const projCx = s.x + s.w / 2 + project(vx, 0.996);
+						const projCy = s.y + s.h / 2 + project(vy, 0.996);
+						state.dir = pickDirection(projCx, projCy);
+
+						// 甩动携带明显动量时启用轻回弹（damping 0.82），轻放则临界阻尼（1.0）
+						const speed = Math.hypot(vx, vy);
+						render({
+							overrides: {
+								[key]: {
+									vx,
+									vy,
+									damping: speed > 220 ? 0.82 : 1.0,
+									response: speed > 220 ? 0.34 : 0.36,
+								},
+							},
+						});
+					};
+
+					el.addEventListener('pointerup', finishDrag);
+					el.addEventListener('pointercancel', finishDrag);
+				}
 
 				deviceButtons.forEach((btn) => {
 					btn.addEventListener('click', () => {
@@ -879,11 +1255,9 @@ const steps = [
 						render();
 					});
 				});
-				Object.entries(screens).forEach(([key, el]) => {
-					el?.addEventListener('click', () => {
-						state.active = key;
-						render();
-					});
+				screens.host?.addEventListener('click', () => {
+					state.active = 'host';
+					render();
 				});
 				dirButtons.forEach((btn) => {
 					btn.addEventListener('click', () => {
@@ -899,12 +1273,20 @@ const steps = [
 				});
 
 				let resizeRaf = 0;
-				window.addEventListener('resize', () => {
+				const onResize = () => {
 					window.cancelAnimationFrame(resizeRaf);
-					resizeRaf = window.requestAnimationFrame(place);
-				});
+					resizeRaf = window.requestAnimationFrame(() => {
+						segGroups.forEach((seg) => syncSegThumb(seg, true));
+						place({ immediate: true });
+					});
+				};
+				window.addEventListener('resize', onResize);
+				if ('ResizeObserver' in window) {
+					const ro = new ResizeObserver(onResize);
+					ro.observe(stage);
+				}
 
-				render();
+				render({ immediate: true });
 			}
 		})();
 	</script>

@@ -1,5 +1,5 @@
 /*
- * 落地页样式：Quiet Squircle（Scheme A）。
+ * 落地页样式：Quiet Squircle × Apple Fluid Interfaces。
  * 只使用 tokens.css 中的变量；所有交互过渡显式声明属性，绝不使用 `transition: all`。
  */
 
@@ -13,6 +13,21 @@ html {
   -webkit-text-size-adjust: 100%;
   scroll-behavior: smooth;
   scroll-padding-top: 5.5rem;
+}
+
+/* 主题切换缓动：避免浅/深色突变带来的亮度冲击，仅在手动切换瞬间启用 */
+html.dm-theme-transitioning body,
+html.dm-theme-transitioning .dm-header,
+html.dm-theme-transitioning .dm-section--alt,
+html.dm-theme-transitioning .dm-workbench,
+html.dm-theme-transitioning .dm-bento__card,
+html.dm-theme-transitioning .dm-dl,
+html.dm-theme-transitioning .dm-telemetry,
+html.dm-theme-transitioning .dm-footer {
+  transition:
+    background-color 220ms ease,
+    border-color 220ms ease,
+    color 220ms ease;
 }
 
 body {
@@ -30,6 +45,7 @@ body {
 a {
   color: inherit;
   text-decoration: none;
+  touch-action: manipulation;
 }
 
 img,
@@ -45,6 +61,7 @@ button {
   border: 0;
   padding: 0;
   cursor: pointer;
+  touch-action: manipulation;
 }
 
 :focus-visible {
@@ -84,17 +101,29 @@ button {
 }
 
 /* ------------------------------------------------------------------ */
-/* Header                                                             */
+/* Header — 半透明浮动材质 + 滚动边缘过渡                              */
 /* ------------------------------------------------------------------ */
 
 .dm-header {
   position: sticky;
   top: 0;
   z-index: 40;
-  border-bottom: 1px solid var(--dm-hairline);
-  background-color: color-mix(in srgb, var(--dm-canvas) 86%, transparent);
-  backdrop-filter: saturate(160%) blur(14px);
-  -webkit-backdrop-filter: saturate(160%) blur(14px);
+  border-bottom: 1px solid transparent;
+  background-color: var(--dm-glass-bg);
+  backdrop-filter: saturate(180%) blur(20px);
+  -webkit-backdrop-filter: saturate(180%) blur(20px);
+  box-shadow: inset 0 -1px 0 transparent;
+  transition:
+    border-color 200ms var(--dm-ease-out),
+    box-shadow 200ms var(--dm-ease-out),
+    background-color 200ms var(--dm-ease-out);
+}
+
+.dm-header[data-scrolled="true"] {
+  border-bottom-color: var(--dm-hairline);
+  box-shadow:
+    var(--dm-shadow-xs),
+    inset 0 1px 0 var(--dm-glass-highlight);
 }
 
 .dm-header__inner {
@@ -110,8 +139,13 @@ button {
   gap: 0.6rem;
   min-width: 0;
   font-weight: 650;
-  letter-spacing: -0.01em;
+  letter-spacing: -0.015em;
   color: var(--dm-ink);
+  transition: opacity var(--dm-press-duration) var(--dm-press-ease);
+}
+
+.dm-brand:active {
+  opacity: 0.75;
 }
 
 .dm-brand img {
@@ -119,6 +153,7 @@ button {
   height: 1.75rem;
   border-radius: 8px;
   flex: none;
+  box-shadow: 0 1px 3px rgb(0 0 0 / 12%);
 }
 
 .dm-brand__text {
@@ -146,18 +181,30 @@ button {
 }
 
 .dm-nav a {
-  padding: 0.4rem 0.75rem;
+  padding: 0.38rem 0.8rem;
   border-radius: var(--dm-radius-pill);
   font-size: 0.9375rem;
+  font-weight: 500;
   color: var(--dm-ink-secondary);
   transition:
     color 160ms var(--dm-ease-out),
-    background-color 160ms var(--dm-ease-out);
+    background-color 160ms var(--dm-ease-out),
+    transform var(--dm-press-duration) var(--dm-press-ease);
 }
 
 .dm-nav a:hover {
   color: var(--dm-ink);
   background-color: var(--dm-subtle);
+}
+
+.dm-nav a:active {
+  transform: scale(0.97);
+}
+
+.dm-nav a[aria-current="true"] {
+  color: var(--dm-ink);
+  background-color: var(--dm-surface);
+  box-shadow: var(--dm-shadow-xs);
 }
 
 .dm-header__actions {
@@ -170,6 +217,16 @@ button {
 @media (min-width: 900px) {
   .dm-header__actions {
     margin-inline-start: 0;
+  }
+}
+
+.dm-mobile-docs {
+  display: inline-flex;
+}
+
+@media (min-width: 900px) {
+  .dm-mobile-docs {
+    display: none;
   }
 }
 
@@ -187,10 +244,12 @@ button {
   color: var(--dm-ink-secondary);
   font-size: 0.875rem;
   font-weight: 500;
+  box-shadow: var(--dm-shadow-xs);
   transition:
     color 160ms var(--dm-ease-out),
     border-color 160ms var(--dm-ease-out),
-    transform 160ms var(--dm-ease-out);
+    background-color 160ms var(--dm-ease-out),
+    transform var(--dm-press-duration) var(--dm-press-ease);
 }
 
 .dm-icon-btn:hover {
@@ -199,7 +258,7 @@ button {
 }
 
 .dm-icon-btn:active {
-  transform: scale(0.97);
+  transform: scale(0.96);
 }
 
 .dm-theme-toggle .dm-icon-sun,
@@ -213,7 +272,7 @@ button {
 }
 
 /* ------------------------------------------------------------------ */
-/* Section scaffolding                                                */
+/* Section scaffolding — 光学字号、字距与行高层级                      */
 /* ------------------------------------------------------------------ */
 
 .dm-section {
@@ -234,15 +293,15 @@ button {
 .dm-eyebrow {
   display: inline-flex;
   align-items: center;
-  gap: 0.5rem;
-  padding: 0.3rem 0.7rem;
+  gap: 0.45rem;
+  padding: 0.3rem 0.72rem;
   border-radius: var(--dm-radius-pill);
   background-color: var(--dm-accent-soft);
   border: 1px solid var(--dm-accent-border);
   color: var(--dm-accent);
   font-size: 0.8125rem;
   font-weight: 600;
-  letter-spacing: 0.01em;
+  letter-spacing: 0.02em;
 }
 
 .dm-section__head {
@@ -253,20 +312,23 @@ button {
 .dm-section__title {
   margin: 0.85rem 0 0;
   font-size: clamp(1.75rem, 1.25rem + 1.8vw, 2.5rem);
-  line-height: 1.2;
-  letter-spacing: -0.02em;
+  line-height: 1.16;
+  letter-spacing: -0.024em;
   font-weight: 680;
+  font-optical-sizing: auto;
   color: var(--dm-ink);
+  text-wrap: balance;
 }
 
 .dm-section__lede {
   margin: 0.85rem 0 0;
   color: var(--dm-ink-secondary);
   font-size: 1.0625rem;
+  line-height: 1.65;
 }
 
 /* ------------------------------------------------------------------ */
-/* Buttons                                                            */
+/* Buttons — 按下即响应（100ms ease-out）                              */
 /* ------------------------------------------------------------------ */
 
 .dm-btn {
@@ -280,12 +342,14 @@ button {
   border-radius: var(--dm-radius-pill);
   font-size: 0.9375rem;
   font-weight: 600;
+  letter-spacing: -0.005em;
   white-space: nowrap;
   transition:
     background-color 160ms var(--dm-ease-out),
     border-color 160ms var(--dm-ease-out),
     color 160ms var(--dm-ease-out),
-    transform 160ms var(--dm-ease-out);
+    box-shadow 160ms var(--dm-ease-out),
+    transform var(--dm-press-duration) var(--dm-press-ease);
 }
 
 .dm-btn:active {
@@ -295,6 +359,9 @@ button {
 .dm-btn--primary {
   background-color: var(--dm-accent);
   color: var(--dm-accent-fg);
+  box-shadow:
+    0 1px 2px rgb(15 23 42 / 14%),
+    inset 0 1px 0 rgb(255 255 255 / 22%);
 }
 
 .dm-btn svg {
@@ -302,13 +369,17 @@ button {
 }
 
 .dm-btn--primary:hover {
-  background-color: color-mix(in srgb, var(--dm-accent) 88%, #000);
+  background-color: color-mix(in srgb, var(--dm-accent) 90%, #000);
+  box-shadow:
+    0 4px 14px -4px color-mix(in srgb, var(--dm-accent) 55%, transparent),
+    inset 0 1px 0 rgb(255 255 255 / 24%);
 }
 
 .dm-btn--secondary {
   background-color: var(--dm-surface);
   border: 1px solid var(--dm-hairline);
   color: var(--dm-ink);
+  box-shadow: var(--dm-shadow-xs);
 }
 
 .dm-btn--secondary:hover {
@@ -366,7 +437,9 @@ button {
   border-radius: var(--dm-radius-pill);
   background-color: var(--dm-surface);
   border: 1px solid var(--dm-hairline);
+  box-shadow: var(--dm-shadow-xs);
   font-size: 0.8125rem;
+  letter-spacing: 0.01em;
   color: var(--dm-ink-secondary);
 }
 
@@ -378,15 +451,17 @@ button {
   background-color: var(--dm-accent-soft);
   color: var(--dm-accent);
   font-family: var(--dm-font-mono);
+  font-variant-numeric: tabular-nums;
   font-weight: 600;
 }
 
 .dm-hero__title {
   margin: 1.1rem 0 0;
   font-size: clamp(2.1rem, 1.4rem + 2.6vw, 3.35rem);
-  line-height: 1.14;
-  letter-spacing: -0.03em;
+  line-height: 1.1;
+  letter-spacing: -0.032em;
   font-weight: 700;
+  font-optical-sizing: auto;
   color: var(--dm-ink);
   text-wrap: balance;
 }
@@ -400,6 +475,7 @@ button {
   margin: 1.15rem 0 0;
   max-width: 34rem;
   font-size: 1.0625rem;
+  line-height: 1.65;
   color: var(--dm-ink-secondary);
 }
 
@@ -436,6 +512,7 @@ button {
   color: var(--dm-ink-secondary);
   font-size: 0.8125rem;
   font-weight: 500;
+  letter-spacing: 0.01em;
 }
 
 .dm-pill svg {
@@ -451,9 +528,9 @@ button {
 }
 
 @media (min-width: 1080px) {
-	.dm-cta {
-		flex-wrap: nowrap;
-	}
+  .dm-cta {
+    flex-wrap: nowrap;
+  }
 }
 
 .dm-cta__hint {
@@ -469,41 +546,68 @@ button {
 }
 
 /* ------------------------------------------------------------------ */
-/* Workbench (signature interactive showcase)                         */
+/* Workbench — 物理直操多屏拓扑工作台                                  */
 /* ------------------------------------------------------------------ */
 
 .dm-workbench {
   border: 1px solid var(--dm-hairline);
   border-radius: var(--dm-radius-xl);
   background-color: var(--dm-surface);
+  box-shadow: var(--dm-shadow-lg);
   overflow: hidden;
 }
 
 .dm-workbench__bar {
   display: flex;
   align-items: center;
-  gap: 0.5rem;
+  gap: 0.6rem;
   padding: 0.7rem 1rem;
   border-bottom: 1px solid var(--dm-hairline);
   background-color: var(--dm-subtle);
+  box-shadow: inset 0 1px 0 var(--dm-glass-highlight);
 }
 
 .dm-workbench__dots {
   display: inline-flex;
-  gap: 0.35rem;
+  gap: 0.4rem;
 }
 
 .dm-workbench__dots i {
-  width: 0.6rem;
-  height: 0.6rem;
+  width: 0.65rem;
+  height: 0.65rem;
   border-radius: 50%;
-  background-color: var(--dm-hairline);
+  background-color: color-mix(in srgb, var(--dm-ink-muted) 32%, transparent);
+  transition: background-color 200ms var(--dm-ease-out);
+}
+
+.dm-workbench:hover .dm-workbench__dots i:nth-child(1) {
+  background-color: #ff5f57;
+}
+.dm-workbench:hover .dm-workbench__dots i:nth-child(2) {
+  background-color: #febc2e;
+}
+.dm-workbench:hover .dm-workbench__dots i:nth-child(3) {
+  background-color: #28c840;
 }
 
 .dm-workbench__title {
   font-size: 0.8125rem;
   font-weight: 600;
+  letter-spacing: 0.005em;
   color: var(--dm-ink-secondary);
+}
+
+.dm-workbench__gesture-hint {
+  margin-inline-start: auto;
+  padding: 0.16rem 0.55rem;
+  border-radius: var(--dm-radius-pill);
+  background-color: var(--dm-surface);
+  border: 1px solid var(--dm-hairline);
+  font-size: 0.6875rem;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--dm-ink-muted);
+  white-space: nowrap;
 }
 
 .dm-workbench__body {
@@ -513,7 +617,7 @@ button {
 
 @media (min-width: 720px) {
   .dm-workbench__body {
-    grid-template-columns: 15.5rem minmax(0, 1fr);
+    grid-template-columns: 13.75rem minmax(0, 1fr);
   }
 }
 
@@ -521,7 +625,7 @@ button {
 .dm-devices {
   display: flex;
   flex-direction: column;
-  gap: 0.5rem;
+  gap: 0.45rem;
   padding: 0.9rem;
   border-bottom: 1px solid var(--dm-hairline);
 }
@@ -557,7 +661,7 @@ button {
   transition:
     background-color 160ms var(--dm-ease-out),
     border-color 160ms var(--dm-ease-out),
-    transform 160ms var(--dm-ease-out);
+    transform var(--dm-press-duration) var(--dm-press-ease);
 }
 
 .dm-device:hover {
@@ -583,11 +687,15 @@ button {
   background-color: var(--dm-subtle);
   color: var(--dm-ink-secondary);
   flex: none;
+  transition:
+    background-color 160ms var(--dm-ease-out),
+    color 160ms var(--dm-ease-out);
 }
 
 .dm-device[aria-pressed="true"] .dm-device__icon {
   background-color: var(--dm-surface);
   color: var(--dm-accent);
+  box-shadow: var(--dm-shadow-xs);
 }
 
 .dm-device__meta {
@@ -608,6 +716,7 @@ button {
   display: block;
   margin-top: 0.1rem;
   font-family: var(--dm-font-mono);
+  font-variant-numeric: tabular-nums;
   font-size: 0.6875rem;
   color: var(--dm-ink-muted);
   overflow-wrap: anywhere;
@@ -632,18 +741,46 @@ button {
   gap: 0.5rem;
 }
 
+/* 分段控制器：物理滑动胶囊（Thumb） */
 .dm-seg {
+  position: relative;
   display: inline-flex;
   align-items: center;
   gap: 0.15rem;
   padding: 0.2rem;
   border-radius: var(--dm-radius-pill);
   background-color: var(--dm-subtle);
-  /* 凹槽轨道 + 凸起滑块 */
   max-width: 100%;
+  isolation: isolate;
+}
+
+.dm-seg__thumb {
+  position: absolute;
+  top: 0.2rem;
+  left: 0;
+  height: 1.9rem;
+  border-radius: var(--dm-radius-pill);
+  background-color: var(--dm-surface);
+  box-shadow:
+    0 1px 3px rgb(15 23 42 / 10%),
+    0 0 0 1px color-mix(in srgb, var(--dm-hairline) 70%, transparent);
+  z-index: 0;
+  pointer-events: none;
+  opacity: 0;
+  transform: translate3d(0, 0, 0);
+  transition:
+    transform 280ms var(--dm-ease-out),
+    width 280ms var(--dm-ease-out),
+    opacity 160ms ease;
+}
+
+.dm-seg__thumb[data-ready="true"] {
+  opacity: 1;
 }
 
 .dm-seg button {
+  position: relative;
+  z-index: 1;
   display: inline-flex;
   align-items: center;
   gap: 0.35rem;
@@ -655,9 +792,8 @@ button {
   color: var(--dm-ink-secondary);
   white-space: nowrap;
   transition:
-    background-color 160ms var(--dm-ease-out),
     color 160ms var(--dm-ease-out),
-    transform 160ms var(--dm-ease-out);
+    transform var(--dm-press-duration) var(--dm-press-ease);
 }
 
 .dm-seg button:hover {
@@ -665,16 +801,22 @@ button {
 }
 
 .dm-seg button:active {
-  transform: scale(0.97);
+  transform: scale(0.96);
 }
 
 .dm-seg button[aria-pressed="true"] {
-  background-color: var(--dm-surface);
   color: var(--dm-ink);
+}
+
+/* 无 JS 回退：未初始化 thumb 时仍显示选中底色 */
+.dm-seg:not([data-thumb-ready="true"]) button[aria-pressed="true"] {
+  background-color: var(--dm-surface);
   box-shadow: 0 1px 2px rgb(0 0 0 / 8%);
 }
 
 .dm-seg__label {
+  position: relative;
+  z-index: 1;
   font-size: 0.6875rem;
   font-weight: 600;
   letter-spacing: 0.05em;
@@ -691,48 +833,85 @@ button {
   height: 18.5rem;
   border-radius: var(--dm-radius-lg);
   border: 1px solid var(--dm-hairline);
-  background-color: color-mix(in srgb, var(--dm-surface) 82%, transparent);
+  background-color: color-mix(in srgb, var(--dm-surface) 84%, transparent);
   overflow: hidden;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+/* 拖动方向预览虚影（Apple §8 Hint in the direction of the gesture） */
+.dm-stage__ghost {
+  position: absolute;
+  top: 0;
+  left: 0;
+  border-radius: 10px;
+  border: 1.5px dashed var(--dm-accent);
+  background-color: color-mix(in srgb, var(--dm-accent) 10%, transparent);
+  pointer-events: none;
+  opacity: 0;
+  transform: translate3d(0, 0, 0) scale(0.96);
+  transition:
+    opacity 160ms var(--dm-ease-out),
+    transform 220ms var(--dm-ease-out),
+    width 220ms var(--dm-ease-out),
+    height 220ms var(--dm-ease-out);
+  z-index: 1;
+}
+
+.dm-stage__ghost[data-visible="true"] {
+  opacity: 1;
 }
 
 .dm-screen {
   position: absolute;
+  top: 0;
+  left: 0;
   display: flex;
   flex-direction: column;
   justify-content: space-between;
   gap: 0.25rem;
   min-width: 3.75rem;
-  padding: 0.45rem 0.5rem;
+  padding: 0.45rem 0.55rem;
   border-radius: 10px;
   border: 1px solid var(--dm-hairline);
   background-color: var(--dm-surface);
   color: var(--dm-ink-secondary);
   text-align: start;
   overflow: hidden;
+  z-index: 2;
+  /* 位移由 JS 物理弹簧通过 transform: translate3d 驱动，不设 CSS transform 过渡以免与弹簧打架 */
   transition:
-    transform 320ms var(--dm-ease-in-out),
-    width 320ms var(--dm-ease-in-out),
-    height 320ms var(--dm-ease-in-out),
     border-color 160ms var(--dm-ease-out),
-    background-color 160ms var(--dm-ease-out);
+    background-color 160ms var(--dm-ease-out),
+    box-shadow 180ms var(--dm-ease-out);
+}
+
+.dm-screen[data-draggable="true"] {
+  cursor: grab;
+  touch-action: none;
 }
 
 .dm-screen:hover {
   border-color: var(--dm-accent-border);
 }
 
-.dm-screen:active {
-  transform: scale(0.97);
-}
-
 .dm-screen[data-active="true"] {
   border-color: var(--dm-accent);
   background-color: var(--dm-accent-soft);
   color: var(--dm-ink);
+  z-index: 3;
   /* Oink 式双环选中光晕 */
   box-shadow:
     0 0 0 2px color-mix(in srgb, var(--dm-accent) 22%, transparent),
     0 0 0 5px color-mix(in srgb, var(--dm-accent) 10%, transparent);
+}
+
+.dm-screen[data-dragging="true"] {
+  cursor: grabbing;
+  z-index: 10;
+  box-shadow:
+    var(--dm-shadow-md),
+    0 0 0 2px color-mix(in srgb, var(--dm-accent) 32%, transparent);
 }
 
 .dm-screen__name {
@@ -749,6 +928,7 @@ button {
 
 .dm-screen__fps {
   font-family: var(--dm-font-mono);
+  font-variant-numeric: tabular-nums;
   font-size: 0.5625rem;
   color: var(--dm-ink-muted);
   white-space: nowrap;
@@ -791,17 +971,24 @@ button {
   opacity: 0.9;
 }
 
+/* 浮动半透明 HUD 胶囊 */
 .dm-hud {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 0.35rem 0.75rem;
-  padding: 0.55rem 0.75rem;
+  padding: 0.55rem 0.8rem;
   border-radius: var(--dm-radius-md);
-  background-color: var(--dm-subtle);
+  background-color: var(--dm-glass-elevated);
+  backdrop-filter: blur(14px) saturate(160%);
+  -webkit-backdrop-filter: blur(14px) saturate(160%);
   border: 1px solid var(--dm-hairline);
+  box-shadow:
+    var(--dm-shadow-xs),
+    inset 0 1px 0 var(--dm-glass-highlight);
   font-family: var(--dm-font-mono);
+  font-variant-numeric: tabular-nums;
   font-size: 0.65625rem;
   color: var(--dm-ink-secondary);
 }
@@ -817,7 +1004,6 @@ button {
 
 .dm-hud__telemetry {
   min-width: 0;
-  /* 「0 Drop」等短词组不应在词中间断开 */
   word-break: keep-all;
   overflow-wrap: break-word;
 }
@@ -827,6 +1013,7 @@ button {
   height: 0.45rem;
   border-radius: 50%;
   background-color: var(--dm-positive);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--dm-positive) 22%, transparent);
   flex: none;
 }
 
@@ -857,11 +1044,14 @@ button {
   border-radius: var(--dm-radius-lg);
   border: 1px solid var(--dm-hairline);
   background-color: var(--dm-surface);
+  box-shadow: var(--dm-shadow-xs);
 }
 
 .dm-eco__card h3 {
   margin: 0.85rem 0 0.35rem;
   font-size: 1.0625rem;
+  line-height: 1.3;
+  letter-spacing: -0.012em;
   font-weight: 650;
 }
 
@@ -885,6 +1075,7 @@ button {
   color: var(--dm-ink-secondary);
   font-size: 0.75rem;
   font-weight: 600;
+  letter-spacing: 0.01em;
 }
 
 .dm-chip--accent {
@@ -907,6 +1098,7 @@ button {
   font-family: var(--dm-font-mono);
   font-size: 0.75rem;
   font-weight: 600;
+  letter-spacing: 0.02em;
   color: var(--dm-ink-muted);
 }
 
@@ -934,6 +1126,7 @@ button {
   border-radius: var(--dm-radius-lg);
   border: 1px solid var(--dm-hairline);
   background-color: var(--dm-surface);
+  box-shadow: var(--dm-shadow-xs);
 }
 
 .dm-step__num {
@@ -947,6 +1140,7 @@ button {
   border: 1px solid var(--dm-accent-border);
   color: var(--dm-accent);
   font-family: var(--dm-font-mono);
+  font-variant-numeric: tabular-nums;
   font-size: 0.8125rem;
   font-weight: 700;
 }
@@ -954,6 +1148,8 @@ button {
 .dm-step h3 {
   margin: 0.85rem 0 0.35rem;
   font-size: 1rem;
+  line-height: 1.3;
+  letter-spacing: -0.01em;
   font-weight: 650;
 }
 
@@ -1012,13 +1208,17 @@ button {
   border-radius: var(--dm-radius-lg);
   border: 1px solid var(--dm-hairline);
   background-color: var(--dm-surface);
+  box-shadow: var(--dm-shadow-xs);
   transition:
     border-color 200ms var(--dm-ease-out),
-    transform 200ms var(--dm-ease-out);
+    box-shadow 220ms var(--dm-ease-out),
+    transform 220ms var(--dm-ease-out);
 }
 
 .dm-bento__card:hover {
   border-color: var(--dm-accent-border);
+  box-shadow: var(--dm-shadow-sm);
+  transform: translateY(-1px);
 }
 
 .dm-bento__icon {
@@ -1036,8 +1236,9 @@ button {
 .dm-bento__card h3 {
   margin: 0;
   font-size: 1.0625rem;
+  line-height: 1.28;
   font-weight: 650;
-  letter-spacing: -0.01em;
+  letter-spacing: -0.012em;
 }
 
 .dm-bento__card p {
@@ -1051,6 +1252,7 @@ button {
   padding-top: 0.35rem;
   font-family: var(--dm-font-mono);
   font-size: 0.75rem;
+  letter-spacing: 0.01em;
   color: var(--dm-ink-muted);
 }
 
@@ -1112,6 +1314,7 @@ button {
   border-radius: var(--dm-radius-xl);
   border: 1px solid var(--dm-hairline);
   background-color: var(--dm-surface);
+  box-shadow: var(--dm-shadow-md);
   overflow: hidden;
 }
 
@@ -1154,12 +1357,15 @@ button {
   border-radius: var(--dm-radius-md);
   border: 1px solid var(--dm-hairline);
   background-color: var(--dm-surface);
+  box-shadow: var(--dm-shadow-xs);
 }
 
 .dm-pipe__step {
   font-family: var(--dm-font-mono);
+  font-variant-numeric: tabular-nums;
   font-size: 0.6875rem;
   font-weight: 700;
+  letter-spacing: 0.04em;
   color: var(--dm-accent);
 }
 
@@ -1194,6 +1400,7 @@ button {
   border-radius: var(--dm-radius-xl);
   border: 1px solid var(--dm-hairline);
   background-color: var(--dm-surface);
+  box-shadow: var(--dm-shadow-sm);
   overflow: hidden;
 }
 
@@ -1222,6 +1429,7 @@ button {
 
 .dm-telemetry__run {
   font-family: var(--dm-font-mono);
+  font-variant-numeric: tabular-nums;
   font-size: 0.75rem;
   color: var(--dm-ink-muted);
 }
@@ -1252,9 +1460,10 @@ button {
 .dm-metric__value {
   display: block;
   font-family: var(--dm-font-mono);
+  font-variant-numeric: tabular-nums;
   font-size: 1.5rem;
   font-weight: 700;
-  letter-spacing: -0.02em;
+  letter-spacing: -0.025em;
   color: var(--dm-ink);
 }
 
@@ -1327,9 +1536,9 @@ button {
   border-radius: var(--dm-radius-lg);
   border: 1px solid var(--dm-hairline);
   background-color: var(--dm-surface);
+  box-shadow: var(--dm-shadow-xs);
   overflow-x: auto;
   max-width: 100%;
-  /* 让表格在容器内独立横向滚动，而不是撑宽整页 */
   overscroll-behavior-x: contain;
 }
 
@@ -1352,6 +1561,7 @@ button {
   background-color: var(--dm-subtle);
   color: var(--dm-ink);
   font-weight: 650;
+  letter-spacing: 0.01em;
   white-space: nowrap;
 }
 
@@ -1405,14 +1615,23 @@ button {
   border-radius: var(--dm-radius-lg);
   border: 1px solid var(--dm-hairline);
   background-color: var(--dm-surface);
+  box-shadow: var(--dm-shadow-xs);
   transition:
     border-color 200ms var(--dm-ease-out),
-    transform 200ms var(--dm-ease-out);
+    box-shadow 220ms var(--dm-ease-out),
+    transform 220ms var(--dm-ease-out);
+}
+
+.dm-dl:hover {
+  border-color: var(--dm-accent-border);
+  box-shadow: var(--dm-shadow-sm);
 }
 
 .dm-dl[data-recommended="true"] {
   border-color: var(--dm-accent);
-  box-shadow: 0 0 0 4px color-mix(in srgb, var(--dm-accent) 12%, transparent);
+  box-shadow:
+    var(--dm-shadow-sm),
+    0 0 0 4px color-mix(in srgb, var(--dm-accent) 12%, transparent);
 }
 
 .dm-dl__head {
@@ -1449,6 +1668,7 @@ button {
 .dm-dl h3 {
   margin: 0;
   font-size: 1rem;
+  letter-spacing: -0.01em;
   font-weight: 650;
 }
 
@@ -1467,6 +1687,7 @@ button {
   color: var(--dm-accent-fg);
   font-size: 0.6875rem;
   font-weight: 600;
+  letter-spacing: 0.02em;
   white-space: nowrap;
 }
 
@@ -1483,6 +1704,7 @@ button {
   border-radius: var(--dm-radius-md);
   background-color: var(--dm-subtle);
   font-family: var(--dm-font-mono);
+  font-variant-numeric: tabular-nums;
   font-size: 0.75rem;
   color: var(--dm-ink-secondary);
   min-width: 0;
@@ -1542,7 +1764,8 @@ button {
   transition:
     color 160ms var(--dm-ease-out),
     border-color 160ms var(--dm-ease-out),
-    transform 160ms var(--dm-ease-out);
+    background-color 160ms var(--dm-ease-out),
+    transform var(--dm-press-duration) var(--dm-press-ease);
 }
 
 .dm-sha__btn:hover {
@@ -1551,7 +1774,7 @@ button {
 }
 
 .dm-sha__btn:active {
-  transform: scale(0.97);
+  transform: scale(0.96);
 }
 
 .dm-sha__btn[data-copied="true"] {
@@ -1560,23 +1783,42 @@ button {
   background-color: var(--dm-positive-soft);
 }
 
-.dm-sha__value {
-  display: none;
+/* SHA-256 展开抽屉：从触发处平滑物化展开（§7 + §12） */
+.dm-sha__drawer {
+  display: grid;
+  grid-template-rows: 0fr;
   flex-basis: 100%;
+  width: 100%;
+  opacity: 0;
+  transform: translateY(-4px);
+  transition:
+    grid-template-rows 240ms var(--dm-ease-out),
+    opacity 200ms var(--dm-ease-out),
+    transform 240ms var(--dm-ease-out);
+}
+
+.dm-sha[data-open="true"] .dm-sha__drawer {
+  grid-template-rows: 1fr;
+  opacity: 1;
+  transform: translateY(0);
+}
+
+.dm-sha__drawer-inner {
+  overflow: hidden;
+}
+
+.dm-sha__value {
+  display: block;
   width: 100%;
   margin-top: 0.35rem;
   padding: 0.5rem 0.6rem;
   border-radius: 8px;
-  background-color: var(--dm-surface);
+  background-color: var(--dm-subtle);
   border: 1px solid var(--dm-hairline);
   font-family: var(--dm-font-mono);
   font-size: 0.6875rem;
   color: var(--dm-ink-secondary);
   word-break: break-all;
-}
-
-.dm-sha[data-open="true"] .dm-sha__value {
-  display: block;
 }
 
 .dm-license {
@@ -1653,7 +1895,7 @@ button {
 }
 
 /* ------------------------------------------------------------------ */
-/* Reduced motion                                                     */
+/* Accessibility — Reduced motion / Reduced transparency / Contrast   */
 /* ------------------------------------------------------------------ */
 
 @media (prefers-reduced-motion: reduce) {
@@ -1661,18 +1903,48 @@ button {
     scroll-behavior: auto;
   }
 
-  *,
-  *::before,
-  *::after {
-    animation-duration: 0.01ms !important;
-    animation-iteration-count: 1 !important;
-    transition-duration: 0.01ms !important;
+  /* 保留温和的透明度与色彩反馈，移除位移、缩放与弹性过渡（Apple §14） */
+  .dm-btn:active,
+  .dm-icon-btn:active,
+  .dm-device:active,
+  .dm-seg button:active,
+  .dm-sha__btn:active,
+  .dm-nav a:active,
+  .dm-bento__card:hover {
+    transform: none !important;
   }
 
-  /* 拓扑重排是唯一涉及位移的交互：直接取消位移，只保留边框 / 底色状态 */
-  .dm-screen {
-    transition:
-      border-color 160ms var(--dm-ease-out),
-      background-color 160ms var(--dm-ease-out);
+  .dm-seg__thumb {
+    transition: opacity 150ms ease;
+  }
+
+  .dm-stage__ghost {
+    transform: none;
+    transition: opacity 150ms ease;
+  }
+
+  .dm-sha__drawer {
+    transform: none;
+    transition: opacity 180ms ease;
+  }
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  .dm-header,
+  .dm-hud {
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+}
+
+@media (prefers-contrast: more) {
+  .dm-header[data-scrolled="true"],
+  .dm-workbench,
+  .dm-bento__card,
+  .dm-dl,
+  .dm-telemetry,
+  .dm-shot,
+  .dm-hud {
+    border-width: 1.5px;
   }
 }

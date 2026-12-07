@@ -39,10 +39,12 @@ const homeHref = `${import.meta.env.BASE_URL.replace(/\/$/, '')}/`;
 			font-size: var(--sl-text-xs);
 			font-weight: 500;
 			text-decoration: none;
+			box-shadow: var(--dm-shadow-xs);
+			touch-action: manipulation;
 			transition:
 				color 160ms var(--dm-ease-out),
 				border-color 160ms var(--dm-ease-out),
-				transform 160ms var(--dm-ease-out);
+				transform var(--dm-press-duration) var(--dm-press-ease);
 		}
 		.dm-sidebar-home:hover {
 			color: var(--dm-ink);
@@ -50,6 +52,11 @@ const homeHref = `${import.meta.env.BASE_URL.replace(/\/$/, '')}/`;
 		}
 		.dm-sidebar-home:active {
 			transform: scale(0.97);
+		}
+		@media (prefers-reduced-motion: reduce) {
+			.dm-sidebar-home:active {
+				transform: none;
+			}
 		}
 	}
 </style>

@@ -16,9 +16,11 @@
 	--dm-radius-xl: 20px;
 	--dm-radius-pill: 999px;
 
-	/* 动效曲线：emil-design-eng 推荐的自定义曲线 */
+	/* 动效曲线与按压即时反馈（Apple Fluid Interfaces） */
 	--dm-ease-out: cubic-bezier(0.23, 1, 0.32, 1);
 	--dm-ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
+	--dm-press-duration: 100ms;
+	--dm-press-ease: ease-out;
 
 	/* 字体：原生高质感字体栈，中国大陆网络友好（无外部阻塞字体 / CDN） */
 	--dm-font-sans:
@@ -50,6 +52,15 @@
 	--dm-danger-soft: #fdeeef;
 	--dm-danger-border: #fac7cc;
 
+	/* 半透明材质与分层深度（Apple Materials & Depth） */
+	--dm-glass-bg: rgb(243 244 246 / 74%);
+	--dm-glass-elevated: rgb(255 255 255 / 78%);
+	--dm-glass-highlight: rgb(255 255 255 / 72%);
+	--dm-shadow-xs: 0 1px 2px rgb(15 23 42 / 4%), 0 0 0 1px rgb(15 23 42 / 2%);
+	--dm-shadow-sm: 0 2px 8px -2px rgb(15 23 42 / 6%), 0 1px 2px rgb(15 23 42 / 4%);
+	--dm-shadow-md: 0 12px 30px -10px rgb(15 23 42 / 10%), 0 2px 6px -1px rgb(15 23 42 / 5%);
+	--dm-shadow-lg: 0 24px 56px -16px rgb(15 23 42 / 14%), 0 4px 12px -2px rgb(15 23 42 / 6%);
+
 	color-scheme: light;
 }
 
@@ -75,6 +86,14 @@
 	--dm-danger: #f8717d;
 	--dm-danger-soft: #30191d;
 	--dm-danger-border: #5c2830;
+
+	--dm-glass-bg: rgb(20 21 24 / 74%);
+	--dm-glass-elevated: rgb(35 37 43 / 78%);
+	--dm-glass-highlight: rgb(255 255 255 / 7%);
+	--dm-shadow-xs: 0 1px 2px rgb(0 0 0 / 24%), inset 0 1px 0 rgb(255 255 255 / 4%);
+	--dm-shadow-sm: 0 4px 12px -2px rgb(0 0 0 / 32%), inset 0 1px 0 rgb(255 255 255 / 5%);
+	--dm-shadow-md: 0 16px 36px -12px rgb(0 0 0 / 48%), inset 0 1px 0 rgb(255 255 255 / 6%);
+	--dm-shadow-lg: 0 28px 64px -16px rgb(0 0 0 / 58%), inset 0 1px 0 rgb(255 255 255 / 7%);
 
 	color-scheme: dark;
 }
@@ -103,6 +122,41 @@
 		--dm-danger-soft: #30191d;
 		--dm-danger-border: #5c2830;
 
+		--dm-glass-bg: rgb(20 21 24 / 74%);
+		--dm-glass-elevated: rgb(35 37 43 / 78%);
+		--dm-glass-highlight: rgb(255 255 255 / 7%);
+		--dm-shadow-xs: 0 1px 2px rgb(0 0 0 / 24%), inset 0 1px 0 rgb(255 255 255 / 4%);
+		--dm-shadow-sm: 0 4px 12px -2px rgb(0 0 0 / 32%), inset 0 1px 0 rgb(255 255 255 / 5%);
+		--dm-shadow-md: 0 16px 36px -12px rgb(0 0 0 / 48%), inset 0 1px 0 rgb(255 255 255 / 6%);
+		--dm-shadow-lg: 0 28px 64px -16px rgb(0 0 0 / 58%), inset 0 1px 0 rgb(255 255 255 / 7%);
+
 		color-scheme: dark;
+	}
+}
+
+/* 降低透明度：改为实底，保障阅读清晰度 */
+@media (prefers-reduced-transparency: reduce) {
+	:root,
+	:root[data-theme='dark'] {
+		--dm-glass-bg: var(--dm-canvas);
+		--dm-glass-elevated: var(--dm-surface);
+	}
+}
+
+/* 增强对比度：强化边框与次级文本对比 */
+@media (prefers-contrast: more) {
+	:root {
+		--dm-hairline: #b8bcc8;
+		--dm-ink-secondary: #34363f;
+		--dm-ink-muted: #525563;
+		--dm-accent: #0f5be0;
+		--dm-accent-border: #5e98ff;
+	}
+	:root[data-theme='dark'] {
+		--dm-hairline: #545968;
+		--dm-ink-secondary: #d4d7e0;
+		--dm-ink-muted: #a9adba;
+		--dm-accent: #6aa1ff;
+		--dm-accent-border: #6aa1ff;
 	}
 }
