@@ -7,10 +7,12 @@
 #include <complex>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
 #include <mutex>
 #include <optional>
 #include <sstream>
@@ -1485,7 +1487,7 @@ class WindowsBrightnessBackend {
         WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY, nullptr,
         enumerator.put());
     if (FAILED(hr) || !enumerator) {
-      if (hr == WBEM_E_TRANSPORT_FAILURE) {
+      if (hr == static_cast<HRESULT>(WBEM_E_TRANSPORT_FAILURE)) {
         wmi_services_.reset();
       }
       return false;
@@ -1528,7 +1530,7 @@ class WindowsBrightnessBackend {
     const HRESULT obj_hr = wmi_services_->GetObject(cls_name.value, 0, nullptr,
                                                     cls.put(), nullptr);
     if (FAILED(obj_hr) || !cls) {
-      if (obj_hr == WBEM_E_TRANSPORT_FAILURE) {
+      if (obj_hr == static_cast<HRESULT>(WBEM_E_TRANSPORT_FAILURE)) {
         wmi_services_.reset();
       }
       return false;

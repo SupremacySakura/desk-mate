@@ -6,8 +6,10 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <iostream>
 #include <limits>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -144,6 +146,7 @@ void test_pending_bytes_drop_only_unstarted_frames_and_request_idr() {
                                  {0x20, 0x21, 0x22, 0x23},
                                  {0x30, 0x31, 0x32, 0x33}},
                    .keyframe = true,
+                   .recovery_id = std::nullopt,
                }),
            deskmate::protocol::SchedulerQueueStatus::Queued);
   scheduler.pump();
@@ -153,11 +156,13 @@ void test_pending_bytes_drop_only_unstarted_frames_and_request_idr() {
 
   CHECK_EQ(scheduler.enqueue_video_frame(deskmate::protocol::ScheduledVideoFrame{
                .fragments = {{0x40, 0x41, 0x42, 0x43},
-                             {0x50, 0x51, 0x52, 0x53}}}),
+                             {0x50, 0x51, 0x52, 0x53}},
+               .recovery_id = std::nullopt}),
            deskmate::protocol::SchedulerQueueStatus::Queued);
   CHECK_EQ(scheduler.enqueue_video_frame(deskmate::protocol::ScheduledVideoFrame{
                .fragments = {{0x60, 0x61, 0x62, 0x63},
-                             {0x70, 0x71, 0x72, 0x73}}}),
+                             {0x70, 0x71, 0x72, 0x73}},
+               .recovery_id = std::nullopt}),
            deskmate::protocol::SchedulerQueueStatus::IdrRequired);
   CHECK(scheduler.idr_request().has_value());
   CHECK_EQ(scheduler.idr_request()->recovery_id, 1U);
@@ -172,6 +177,7 @@ void test_pending_bytes_drop_only_unstarted_frames_and_request_idr() {
   CHECK_EQ(scheduler.enqueue_video_frame(deskmate::protocol::ScheduledVideoFrame{
                .fragments = keyframe,
                .keyframe = true,
+               .recovery_id = std::nullopt,
            }),
            deskmate::protocol::SchedulerQueueStatus::Queued);
   CHECK(scheduler.idr_request().has_value());
@@ -199,12 +205,14 @@ void test_oldest_unsent_frame_age_drops_unstarted_frames() {
   CHECK_EQ(scheduler.enqueue_video_frame(deskmate::protocol::ScheduledVideoFrame{
                .fragments = {{0x10}, {0x11}},
                .keyframe = true,
+               .recovery_id = std::nullopt,
            }),
            deskmate::protocol::SchedulerQueueStatus::Queued);
   scheduler.pump();
   CHECK_EQ(io.bytes, std::vector<std::uint8_t>({0x10}));
   CHECK_EQ(scheduler.enqueue_video_frame(deskmate::protocol::ScheduledVideoFrame{
                .fragments = {{0x20}, {0x21}},
+               .recovery_id = std::nullopt,
            }),
            deskmate::protocol::SchedulerQueueStatus::Queued);
 
@@ -229,20 +237,23 @@ void test_recovery_id_is_stable_within_a_cycle_and_increments_after_idr() {
       });
 
   CHECK_EQ(scheduler.enqueue_video_frame(deskmate::protocol::ScheduledVideoFrame{
-               .fragments = {{0x10}}}),
+               .fragments = {{0x10}},
+               .recovery_id = std::nullopt}),
            deskmate::protocol::SchedulerQueueStatus::IdrRequired);
   CHECK(scheduler.idr_request().has_value());
   CHECK_EQ(scheduler.idr_request()->recovery_id, 1U);
 
   clock.advance_ns(deskmate::protocol::kDefaultRecoveryRetryNs);
   CHECK_EQ(scheduler.enqueue_video_frame(deskmate::protocol::ScheduledVideoFrame{
-               .fragments = {{0x20}}}),
+               .fragments = {{0x20}},
+               .recovery_id = std::nullopt}),
            deskmate::protocol::SchedulerQueueStatus::IdrRequired);
   CHECK_EQ(scheduler.idr_request()->recovery_id, 1U);
 
   CHECK_EQ(scheduler.enqueue_video_frame(deskmate::protocol::ScheduledVideoFrame{
                .fragments = encoded_keyframe(100, {0x30}),
                .keyframe = true,
+               .recovery_id = std::nullopt,
            }),
            deskmate::protocol::SchedulerQueueStatus::Queued);
   CHECK(scheduler.idr_request().has_value());
@@ -250,7 +261,8 @@ void test_recovery_id_is_stable_within_a_cycle_and_increments_after_idr() {
   CHECK(!scheduler.idr_request().has_value());
 
   CHECK_EQ(scheduler.enqueue_video_frame(deskmate::protocol::ScheduledVideoFrame{
-               .fragments = {{0x40}}}),
+               .fragments = {{0x40}},
+               .recovery_id = std::nullopt}),
            deskmate::protocol::SchedulerQueueStatus::IdrRequired);
   CHECK_EQ(scheduler.idr_request()->recovery_id, 2U);
 
@@ -259,6 +271,7 @@ void test_recovery_id_is_stable_within_a_cycle_and_increments_after_idr() {
   CHECK_EQ(scheduler.enqueue_video_frame(deskmate::protocol::ScheduledVideoFrame{
                .fragments = encoded_keyframe(101, {0x50}),
                .keyframe = true,
+               .recovery_id = std::nullopt,
            }),
            deskmate::protocol::SchedulerQueueStatus::Queued);
   CHECK(scheduler.idr_request().has_value());
@@ -266,7 +279,8 @@ void test_recovery_id_is_stable_within_a_cycle_and_increments_after_idr() {
   CHECK(!scheduler.idr_request().has_value());
 
   CHECK_EQ(scheduler.enqueue_video_frame(deskmate::protocol::ScheduledVideoFrame{
-               .fragments = {{0x60}}}),
+               .fragments = {{0x60}},
+               .recovery_id = std::nullopt}),
            deskmate::protocol::SchedulerQueueStatus::IdrRequired);
   CHECK_EQ(scheduler.idr_request()->recovery_id, 8U);
 }
@@ -342,6 +356,7 @@ void test_scheduled_recovery_keyframe_marks_wire_before_clearing_request() {
   CHECK_EQ(scheduler.enqueue_video_frame(deskmate::protocol::ScheduledVideoFrame{
                .fragments = fragments.value(),
                .keyframe = true,
+               .recovery_id = std::nullopt,
            }),
            deskmate::protocol::SchedulerQueueStatus::Queued);
   CHECK(scheduler.idr_request().has_value());
@@ -371,6 +386,7 @@ void test_peer_retry_does_not_restart_in_flight_recovery() {
   CHECK_EQ(scheduler.enqueue_video_frame(ScheduledVideoFrame{
                .fragments = encoded_keyframe(1, std::vector<std::uint8_t>(70, 0xAA)),
                .keyframe = true,
+               .recovery_id = std::nullopt,
            }), SchedulerQueueStatus::Queued);
   scheduler.pump();
   CHECK(!scheduler.idr_request().has_value());
@@ -378,6 +394,7 @@ void test_peer_retry_does_not_restart_in_flight_recovery() {
   CHECK(!scheduler.idr_request().has_value());
   CHECK_EQ(scheduler.enqueue_video_frame(ScheduledVideoFrame{
                .fragments = encoded_video_frame(2, {0xBB}),
+               .recovery_id = std::nullopt,
            }), SchedulerQueueStatus::Queued);
   scheduler.pump();
   scheduler.pump();
@@ -403,6 +420,7 @@ void test_recovery_request_marks_already_queued_keyframe() {
   CHECK_EQ(scheduler.enqueue_video_frame(deskmate::protocol::ScheduledVideoFrame{
                .fragments = encoded_keyframe(77, payload),
                .keyframe = true,
+               .recovery_id = std::nullopt,
            }),
            deskmate::protocol::SchedulerQueueStatus::Queued);
   CHECK(!scheduler.idr_request().has_value());
@@ -427,6 +445,7 @@ void test_recovery_request_marks_already_queued_keyframe() {
 
   CHECK_EQ(scheduler.enqueue_video_frame(deskmate::protocol::ScheduledVideoFrame{
                .fragments = {{0x99}},
+               .recovery_id = std::nullopt,
            }),
            deskmate::protocol::SchedulerQueueStatus::Queued);
 }
@@ -439,6 +458,7 @@ void test_recovery_request_drops_unstarted_p_frames() {
 
   CHECK_EQ(scheduler.enqueue_video_frame(deskmate::protocol::ScheduledVideoFrame{
                .fragments = encoded_video_frame(50, {0x40, 0x41}),
+               .recovery_id = std::nullopt,
            }),
            deskmate::protocol::SchedulerQueueStatus::Queued);
   scheduler.request_idr_from_peer(7);
@@ -449,6 +469,7 @@ void test_recovery_request_drops_unstarted_p_frames() {
   CHECK_EQ(scheduler.enqueue_video_frame(deskmate::protocol::ScheduledVideoFrame{
                .fragments = encoded_keyframe(51, payload),
                .keyframe = true,
+               .recovery_id = std::nullopt,
            }),
            deskmate::protocol::SchedulerQueueStatus::Queued);
   CHECK(scheduler.idr_request().has_value());

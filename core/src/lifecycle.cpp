@@ -9,6 +9,137 @@
 namespace deskmate::protocol {
 namespace {
 
+// Portable 128-bit signed integer for the clock estimator.
+//
+// The estimator needs `offset_delta * 1e9 / elapsed_host` without overflow:
+// the product reaches ~2^94, so 64 bits are not enough. `__int128` is a
+// compiler extension that MSVC does not provide, so the arithmetic is done on
+// explicit 64-bit limbs instead — no extensions, no undefined behaviour and no
+// floating point, so results stay bit-identical to the previous `__int128`
+// implementation on every target (including 32-bit ones).
+struct WideInt {
+  std::uint64_t lo{};
+  std::uint64_t hi{};  // two's complement high limb
+  bool negative{};
+};
+
+constexpr bool magnitude_less(std::uint64_t a_lo, std::uint64_t a_hi,
+                              std::uint64_t b_lo, std::uint64_t b_hi) {
+  return a_hi != b_hi ? a_hi < b_hi : a_lo < b_lo;
+}
+
+// Exact 64x64 -> 128 unsigned multiply.
+constexpr void mul_u64_u64(std::uint64_t a, std::uint64_t b,
+                           std::uint64_t& out_lo, std::uint64_t& out_hi) {
+  const std::uint64_t a_lo = a & 0xFFFFFFFFULL;
+  const std::uint64_t a_hi = a >> 32U;
+  const std::uint64_t b_lo = b & 0xFFFFFFFFULL;
+  const std::uint64_t b_hi = b >> 32U;
+  const std::uint64_t p0 = a_lo * b_lo;
+  const std::uint64_t p1 = a_lo * b_hi;
+  const std::uint64_t p2 = a_hi * b_lo;
+  const std::uint64_t p3 = a_hi * b_hi;
+  const std::uint64_t mid =
+      (p0 >> 32U) + (p1 & 0xFFFFFFFFULL) + (p2 & 0xFFFFFFFFULL);
+  out_lo = (p0 & 0xFFFFFFFFULL) | (mid << 32U);
+  out_hi = p3 + (p1 >> 32U) + (p2 >> 32U) + (mid >> 32U);
+}
+
+// Unsigned 128-bit / 64-bit long division; quotient stays within 128 bits.
+constexpr void divmod_u128_u64(std::uint64_t n_lo, std::uint64_t n_hi,
+                               std::uint64_t divisor, std::uint64_t& q_lo,
+                               std::uint64_t& q_hi, std::uint64_t& remainder) {
+  q_lo = 0;
+  q_hi = 0;
+  std::uint64_t rem = 0;
+  for (int bit = 127; bit >= 0; --bit) {
+    const std::uint64_t limb = bit >= 64 ? n_hi : n_lo;
+    const unsigned shift = bit >= 64 ? static_cast<unsigned>(bit - 64)
+                                     : static_cast<unsigned>(bit);
+    const std::uint64_t carry = rem >> 63U;
+    rem = (rem << 1U) | ((limb >> shift) & 1U);
+    if (carry != 0 || rem >= divisor) {
+      rem -= divisor;
+      std::uint64_t& quotient = bit >= 64 ? q_hi : q_lo;
+      quotient |= 1ULL << shift;
+    }
+  }
+  remainder = rem;
+}
+
+// Widens an unsigned 64-bit value; always non-negative.
+constexpr WideInt widen_unsigned(std::uint64_t value) {
+  return WideInt{value, 0, false};
+}
+
+// Widens a signed 64-bit value; |INT64_MIN| is taken without overflow.
+constexpr WideInt widen_signed(std::int64_t value) {
+  if (value >= 0) {
+    return WideInt{static_cast<std::uint64_t>(value), 0, false};
+  }
+  return WideInt{0ULL - static_cast<std::uint64_t>(value), 0, true};
+}
+
+constexpr WideInt wide_add(WideInt a, WideInt b) {
+  if (a.negative == b.negative) {
+    const std::uint64_t lo = a.lo + b.lo;
+    const std::uint64_t carry = lo < a.lo ? 1U : 0U;
+    return WideInt{lo, a.hi + b.hi + carry, a.negative};
+  }
+  if (!magnitude_less(a.lo, a.hi, b.lo, b.hi)) {
+    const std::uint64_t lo = a.lo - b.lo;
+    const std::uint64_t borrow = a.lo < b.lo ? 1U : 0U;
+    return WideInt{lo, a.hi - b.hi - borrow, a.negative};
+  }
+  const std::uint64_t lo = b.lo - a.lo;
+  const std::uint64_t borrow = b.lo < a.lo ? 1U : 0U;
+  return WideInt{lo, b.hi - a.hi - borrow, b.negative};
+}
+
+constexpr WideInt wide_sub(WideInt a, WideInt b) {
+  return wide_add(a, WideInt{b.lo, b.hi, !b.negative});
+}
+
+// Exact (signed 64-bit magnitude) * (unsigned 64-bit) product.
+constexpr WideInt wide_mul_u64(WideInt a, std::uint64_t factor) {
+  std::uint64_t lo = 0;
+  std::uint64_t hi = 0;
+  mul_u64_u64(a.lo, factor, lo, hi);
+  return WideInt{lo, hi, a.negative};
+}
+
+// Truncating division by a positive 64-bit divisor.
+constexpr WideInt wide_div_u64(WideInt a, std::uint64_t divisor) {
+  std::uint64_t q_lo = 0;
+  std::uint64_t q_hi = 0;
+  std::uint64_t remainder = 0;
+  divmod_u128_u64(a.lo, a.hi, divisor, q_lo, q_hi, remainder);
+  return WideInt{q_lo, q_hi, a.negative};
+}
+
+constexpr bool wide_less(WideInt a, WideInt b) {
+  if (a.negative != b.negative) {
+    return a.negative;
+  }
+  return a.negative ? magnitude_less(b.lo, b.hi, a.lo, a.hi)
+                    : magnitude_less(a.lo, a.hi, b.lo, b.hi);
+}
+
+// Clamps a wide value into the int64 range, mirroring the previous
+// `clamp_i64(__int128)` behaviour exactly.
+constexpr std::int64_t clamp_i64(WideInt value) {
+  constexpr std::int64_t kMin = std::numeric_limits<std::int64_t>::min();
+  constexpr std::int64_t kMax = std::numeric_limits<std::int64_t>::max();
+  if (wide_less(value, widen_signed(kMin))) {
+    return kMin;
+  }
+  if (wide_less(widen_signed(kMax), value)) {
+    return kMax;
+  }
+  return value.negative ? -static_cast<std::int64_t>(value.lo)
+                        : static_cast<std::int64_t>(value.lo);
+}
+
 constexpr std::uint8_t kClockEncodingVersion = 1;
 constexpr std::size_t kClockPayloadSize = 28;
 
@@ -32,20 +163,6 @@ std::uint64_t read_u64(std::span<const std::uint8_t> bytes,
 ProtocolError clock_error(std::string_view detail) {
   return ProtocolError{ErrorCode::InvalidControlPayload,
                        ErrorAction::DiscardMessage, detail};
-}
-
-std::int64_t clamp_i64(__int128 value) {
-  constexpr __int128 minimum =
-      static_cast<__int128>(std::numeric_limits<std::int64_t>::min());
-  constexpr __int128 maximum =
-      static_cast<__int128>(std::numeric_limits<std::int64_t>::max());
-  if (value < minimum) {
-    return std::numeric_limits<std::int64_t>::min();
-  }
-  if (value > maximum) {
-    return std::numeric_limits<std::int64_t>::max();
-  }
-  return static_cast<std::int64_t>(value);
 }
 
 }  // namespace
@@ -278,22 +395,29 @@ bool ClockSyncEstimator::observe(const ClockSample& sample) {
   }
   const std::uint64_t rtt_ns = host_elapsed - device_elapsed;
 
-  const __int128 forward =
-      static_cast<__int128>(sample.t1_device_ns) - sample.t0_host_ns;
-  const __int128 reverse =
-      static_cast<__int128>(sample.t2_device_ns) - sample.t3_host_ns;
-  const std::int64_t offset_ns = clamp_i64((forward + reverse) / 2);
+  const WideInt forward =
+      wide_sub(widen_unsigned(sample.t1_device_ns),
+               widen_unsigned(sample.t0_host_ns));
+  const WideInt reverse =
+      wide_sub(widen_unsigned(sample.t2_device_ns),
+               widen_unsigned(sample.t3_host_ns));
+  const std::int64_t offset_ns =
+      clamp_i64(wide_div_u64(wide_add(forward, reverse), 2));
   const std::uint64_t host_midpoint_ns =
       sample.t0_host_ns + host_elapsed / 2;
 
   std::int64_t drift_ppb = 0;
   if (first_host_midpoint_ns_.has_value() && first_offset_ns_.has_value() &&
       host_midpoint_ns > *first_host_midpoint_ns_) {
-    const __int128 elapsed_host =
-        static_cast<__int128>(host_midpoint_ns) - *first_host_midpoint_ns_;
-    const __int128 offset_delta =
-        static_cast<__int128>(offset_ns) - *first_offset_ns_;
-    drift_ppb = clamp_i64((offset_delta * 1'000'000'000) / elapsed_host);
+    const WideInt elapsed_host =
+        wide_sub(widen_unsigned(host_midpoint_ns),
+                 widen_unsigned(*first_host_midpoint_ns_));
+    const WideInt offset_delta =
+        wide_sub(widen_signed(offset_ns), widen_signed(*first_offset_ns_));
+    // elapsed_host is positive and fits in 64 bits because host_midpoint_ns
+    // is greater than the first midpoint.
+    drift_ppb = clamp_i64(wide_div_u64(
+        wide_mul_u64(offset_delta, 1'000'000'000ULL), elapsed_host.lo));
   } else if (!first_host_midpoint_ns_.has_value()) {
     first_host_midpoint_ns_ = host_midpoint_ns;
     first_offset_ns_ = offset_ns;

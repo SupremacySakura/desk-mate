@@ -130,7 +130,7 @@ $Exe = Join-Path $OutputDir $ExeName
 # Windows GUI subsystem (WinMain): attaches console automatically for --headless/--list-monitors.
 & $ClangPP -std=c++20 -O2 -mwindows -o $Exe @Objs @ResObjs $LibusbLib `
     -ld2d1 -ldwrite -ldwmapi `
-    -ld3d11 -ldxgi -ld3dcompiler -ldxguid `
+    -ld3d10 -ld3d11 -ldxgi -ld3dcompiler -ldxguid `
     -lmfplat -lmfreadwrite -lmfuuid -lwmcodecdspuuid `
     -lshcore -lshell32 -ladvapi32 -lwtsapi32 -lwinmm -lavrt -lwinhttp `
     -limm32 -lwindowscodecs `

@@ -1,10 +1,12 @@
 #include "deskmate/platform/update_crypto.hpp"
 #include "deskmate/platform/update_manifest.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <string>
 #include <vector>
@@ -64,7 +66,10 @@ void test_sha256_and_sha512() {
         "2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f");
 
   // File hashing check
-  const std::string tmp = "/tmp/deskmate_update_sha_test.bin";
+  const std::string tmp =
+      (std::filesystem::temp_directory_path() /
+       "deskmate_update_sha_test.bin")
+          .string();
   {
     std::ofstream f(tmp, std::ios::binary);
     f.write("abc", 3);
