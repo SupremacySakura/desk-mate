@@ -1,0 +1,332 @@
+/*
+ * Starlight 定制：把文档门户对齐到 DeskMate Quiet Squircle × Apple Design 视觉体系。
+ * 只覆盖颜色 / 材质 / 字体 / 圆角 / 细线与反馈，不改变 Starlight 的布局与可访问性结构。
+ */
+
+@import "./tokens.css";
+
+/*
+ * 注意：本文件**故意不使用 `@layer`**。
+ *
+ * Starlight 的全部自带样式都声明在 `starlight.*` 级联层里，而 `customCss`
+ * 会被注入到这些层的 `@layer` 顺序声明**之前**。若把覆写也写进同名层，
+ * 同层内「后出现者胜」会让 Starlight 的默认规则反向覆盖本文件 —— 实测
+ * 表现为链接色变成默认蓝紫、tip 提示块渲染成紫色、侧栏底色丢失。
+ * 未分层（unlayered）样式在级联中永远优先于任何分层样式，因此这里保持
+ * 未分层，确保 Quiet Squircle 调色板 100% 生效。
+ */
+
+:root,
+::backdrop {
+  /* 字体 */
+  --sl-font: var(--dm-font-sans);
+  --sl-font-mono: var(--dm-font-mono);
+  --sl-line-height: 1.75;
+
+  /* 圆角 */
+  --sl-border-radius: 10px;
+
+  /* 颜色：把 Starlight 语义色映射到 Quiet Squircle */
+  --sl-color-accent-low: var(--dm-accent-soft);
+  --sl-color-accent: var(--dm-accent);
+  --sl-color-accent-high: var(--dm-accent);
+  --sl-color-text-accent: var(--dm-accent);
+  --sl-color-text: var(--dm-ink-secondary);
+  --sl-color-text-invert: var(--dm-accent-fg);
+  --sl-color-bg: var(--dm-canvas);
+  --sl-color-bg-nav: var(--dm-glass-bg);
+  --sl-color-bg-sidebar: var(--dm-canvas);
+  --sl-color-bg-inline-code: var(--dm-subtle);
+  --sl-color-bg-accent: var(--dm-accent);
+  --sl-color-hairline-light: var(--dm-hairline);
+  --sl-color-hairline: var(--dm-hairline);
+  --sl-color-hairline-shade: var(--dm-hairline);
+
+  --sl-color-white: var(--dm-ink);
+  --sl-color-gray-1: var(--dm-ink);
+  --sl-color-gray-2: var(--dm-ink-secondary);
+  --sl-color-gray-3: var(--dm-ink-muted);
+  --sl-color-gray-4: var(--dm-ink-muted);
+  --sl-color-gray-5: var(--dm-hairline);
+  --sl-color-gray-6: var(--dm-subtle);
+  --sl-color-gray-7: var(--dm-surface);
+  --sl-color-black: var(--dm-surface);
+
+  --sl-color-green: var(--dm-positive);
+  --sl-color-green-low: var(--dm-positive-soft);
+  --sl-color-green-high: var(--dm-positive);
+  --sl-color-orange: var(--dm-warning);
+  --sl-color-orange-low: var(--dm-warning-soft);
+  --sl-color-orange-high: var(--dm-warning);
+  --sl-color-red: var(--dm-danger);
+  --sl-color-red-low: var(--dm-danger-soft);
+  --sl-color-red-high: var(--dm-danger);
+  --sl-color-blue: var(--dm-accent);
+  --sl-color-blue-low: var(--dm-accent-soft);
+  --sl-color-blue-high: var(--dm-accent);
+
+  --sl-shadow-sm: var(--dm-shadow-xs);
+  --sl-shadow-md: var(--dm-shadow-sm);
+  --sl-shadow-lg: var(--dm-shadow-lg);
+}
+
+:root[data-theme="light"] {
+  --sl-color-text-accent: var(--dm-accent);
+  --sl-color-text-invert: var(--dm-accent-fg);
+  --sl-color-bg-accent: var(--dm-accent);
+  --sl-color-hairline-light: var(--dm-hairline);
+  --sl-color-hairline: var(--dm-hairline);
+  --sl-color-hairline-shade: var(--dm-hairline);
+}
+
+/* 顶栏：Apple 半透明玻璃层，内容在其下方自然滚动（§12） */
+header.header {
+  border-bottom: 1px solid var(--dm-hairline);
+  background-color: var(--dm-glass-bg);
+  backdrop-filter: saturate(180%) blur(20px);
+  -webkit-backdrop-filter: saturate(180%) blur(20px);
+  box-shadow: inset 0 1px 0 var(--dm-glass-highlight);
+}
+
+.site-title {
+  color: var(--dm-ink);
+  font-weight: 650;
+  letter-spacing: -0.015em;
+}
+.site-title img {
+  height: 1.5rem;
+  width: 1.5rem;
+  border-radius: 6px;
+  box-shadow: 0 1px 2px rgb(0 0 0 / 12%);
+}
+
+/* 侧栏 */
+.sidebar-pane {
+  background-color: var(--dm-canvas);
+  border-inline-end: 1px solid var(--dm-hairline);
+}
+.sidebar-content {
+  padding-top: 1.25rem;
+}
+
+/* 标题层级：光学字号 + 按字号收紧字距（Apple §15） */
+.sl-markdown-content h1,
+.sl-markdown-content h2,
+.sl-markdown-content h3,
+.sl-markdown-content h4 {
+  color: var(--dm-ink);
+  font-optical-sizing: auto;
+  font-weight: 660;
+}
+.sl-markdown-content h1 {
+  font-size: clamp(1.75rem, 1.2rem + 1.4vw, 2.35rem);
+  line-height: 1.14;
+  letter-spacing: -0.028em;
+}
+.sl-markdown-content h2 {
+  line-height: 1.22;
+  letter-spacing: -0.02em;
+}
+.sl-markdown-content h3,
+.sl-markdown-content h4 {
+  line-height: 1.3;
+  letter-spacing: -0.012em;
+}
+
+/* 正文链接 */
+.sl-markdown-content a {
+  color: var(--dm-accent);
+  text-underline-offset: 3px;
+}
+
+/* 表格：细线 + 表面色，数字等宽（tabular-nums） */
+.sl-markdown-content table {
+  border-collapse: separate;
+  border-spacing: 0;
+  border: 1px solid var(--dm-hairline);
+  border-radius: var(--dm-radius-md);
+  background-color: var(--dm-surface);
+  box-shadow: var(--dm-shadow-xs);
+  font-variant-numeric: tabular-nums;
+  /*
+   * Starlight 默认把表格设为 `display: block; overflow: auto` 以便窄屏横向滚动。
+   * 这里必须保持 `auto`：若改成 `hidden`，窄屏下超出内容会被直接裁掉而无法滚动。
+   */
+  overflow: auto;
+}
+.sl-markdown-content th {
+  background-color: var(--dm-subtle);
+  color: var(--dm-ink);
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  /* 表头标签（平台 / 角色 / 状态 / 项 …）永不逐字竖排折断 */
+  white-space: nowrap;
+  word-break: keep-all;
+}
+.sl-markdown-content th,
+.sl-markdown-content td {
+  border-bottom: 1px solid var(--dm-hairline);
+  /*
+   * `auto` 表格布局会把窄列压到 1 个汉字宽，导致「主控端」「客户端」等短标签
+   * 被逐字竖排（角/色）。给单元格一个约 3.5 个汉字的下限即可消除竖排，
+   * 同时不改动 `display`，超出容器宽度时由上面的 `overflow: auto` 横向滚动。
+   */
+  min-width: 5.5em;
+}
+.sl-markdown-content tr:last-child td {
+  border-bottom: 0;
+}
+
+/* 行内代码 */
+.sl-markdown-content code:not(pre code) {
+  background-color: var(--dm-subtle);
+  border: 1px solid var(--dm-hairline);
+  border-radius: 6px;
+  padding: 0.1em 0.35em;
+  color: var(--dm-ink);
+  font-family: var(--dm-font-mono);
+}
+
+/* 分页按钮：即时按压反馈（100ms ease-out） + 分层深度 */
+.pagination-links a {
+  border: 1px solid var(--dm-hairline);
+  border-radius: var(--dm-radius-md);
+  background-color: var(--dm-surface);
+  box-shadow: var(--dm-shadow-xs);
+  touch-action: manipulation;
+  transition:
+    border-color 160ms var(--dm-ease-out),
+    box-shadow 180ms var(--dm-ease-out),
+    transform var(--dm-press-duration) var(--dm-press-ease);
+}
+.pagination-links a:hover {
+  border-color: var(--dm-accent-border);
+  box-shadow: var(--dm-shadow-sm);
+}
+.pagination-links a:active {
+  transform: scale(0.98);
+}
+
+/* 侧栏当前页：柔和强调底色 + 即时响应 */
+.sidebar-content a {
+  border-radius: 8px;
+  touch-action: manipulation;
+  transition:
+    color 140ms var(--dm-ease-out),
+    background-color 140ms var(--dm-ease-out),
+    transform var(--dm-press-duration) var(--dm-press-ease);
+}
+.sidebar-content a:active {
+  transform: scale(0.98);
+}
+.sidebar-content a[aria-current="page"],
+.sidebar-content a[aria-current="true"] {
+  background-color: var(--dm-accent-soft);
+  color: var(--dm-accent);
+  border-radius: 8px;
+  font-weight: 600;
+}
+
+/* 提示块：细线 + 语义柔和底色 */
+.starlight-aside {
+  border-radius: var(--dm-radius-md);
+  border: 1px solid var(--dm-hairline);
+  border-inline-start-width: 1px;
+  background-color: var(--dm-surface);
+  color: var(--dm-ink-secondary);
+}
+.starlight-aside--note {
+  --sl-color-asides-text-accent: var(--dm-accent);
+  --sl-color-asides-border: var(--dm-accent-border);
+  border-color: var(--dm-accent-border);
+  background-color: var(--dm-accent-soft);
+}
+.starlight-aside--tip {
+  --sl-color-asides-text-accent: var(--dm-positive);
+  --sl-color-asides-border: var(--dm-positive-border);
+  border-color: var(--dm-positive-border);
+  background-color: var(--dm-positive-soft);
+}
+.starlight-aside--caution {
+  --sl-color-asides-text-accent: var(--dm-warning);
+  --sl-color-asides-border: var(--dm-warning-border);
+  border-color: var(--dm-warning-border);
+  background-color: var(--dm-warning-soft);
+}
+.starlight-aside--danger {
+  --sl-color-asides-text-accent: var(--dm-danger);
+  --sl-color-asides-border: var(--dm-danger-border);
+  border-color: var(--dm-danger-border);
+  background-color: var(--dm-danger-soft);
+}
+.starlight-aside__title {
+  color: var(--sl-color-asides-text-accent);
+}
+.starlight-aside__content a {
+  color: var(--dm-accent);
+}
+
+/* 搜索框：胶囊 + 细线 + 即时按压 */
+button[data-open-modal] {
+  border: 1px solid var(--dm-hairline);
+  border-radius: var(--dm-radius-pill);
+  background-color: var(--dm-surface);
+  color: var(--dm-ink-secondary);
+  box-shadow: var(--dm-shadow-xs);
+  touch-action: manipulation;
+  transition:
+    border-color 160ms var(--dm-ease-out),
+    color 160ms var(--dm-ease-out),
+    transform var(--dm-press-duration) var(--dm-press-ease);
+}
+button[data-open-modal]:hover {
+  border-color: var(--dm-accent-border);
+  color: var(--dm-ink);
+}
+button[data-open-modal]:active {
+  transform: scale(0.98);
+}
+
+/* 主题选择器 */
+.starlight-select select {
+  border: 1px solid var(--dm-hairline);
+  border-radius: var(--dm-radius-pill);
+  background-color: var(--dm-surface);
+  color: var(--dm-ink-secondary);
+}
+
+/* 移动端菜单按钮 */
+button[aria-expanded] {
+  border-radius: 10px;
+  touch-action: manipulation;
+}
+
+/* 尊重无障碍三项独立偏好（Apple §14） */
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+
+  .pagination-links a:active,
+  .sidebar-content a:active,
+  button[data-open-modal]:active {
+    transform: none !important;
+  }
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  header.header {
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+    background-color: var(--dm-canvas);
+  }
+}
+
+@media (prefers-contrast: more) {
+  header.header,
+  .pagination-links a,
+  button[data-open-modal],
+  .sl-markdown-content table {
+    border-width: 1.5px;
+  }
+}

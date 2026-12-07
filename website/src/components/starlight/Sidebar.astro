@@ -1,0 +1,62 @@
+---
+/**
+ * Starlight 侧栏覆盖：在原生导航顶部加入一个指向落地页的固定入口，
+ * 让文档门户始终能回到 `/desk-mate/`。
+ */
+import MobileMenuFooter from 'virtual:starlight/components/MobileMenuFooter';
+import SidebarPersister from '@astrojs/starlight/components/SidebarPersister.astro';
+import SidebarSublist from '@astrojs/starlight/components/SidebarSublist.astro';
+import Glyph from '../Glyph.astro';
+
+const { sidebar } = Astro.locals.starlightRoute;
+const homeHref = `${import.meta.env.BASE_URL.replace(/\/$/, '')}/`;
+---
+
+<SidebarPersister>
+	<a class="dm-sidebar-home" href={homeHref}>
+		<Glyph name="back" size={16} />
+		<span>返回桌伴副屏官网</span>
+	</a>
+	<SidebarSublist sublist={sidebar} />
+</SidebarPersister>
+
+<div class="md:sl-hidden">
+	<MobileMenuFooter />
+</div>
+
+<style>
+	@layer starlight.components {
+		.dm-sidebar-home {
+			display: flex;
+			align-items: center;
+			gap: 0.5rem;
+			margin: 0 0 0.75rem;
+			padding: 0.5rem 0.7rem;
+			border-radius: 10px;
+			border: 1px solid var(--dm-hairline);
+			background-color: var(--dm-surface);
+			color: var(--dm-ink-secondary);
+			font-size: var(--sl-text-xs);
+			font-weight: 500;
+			text-decoration: none;
+			box-shadow: var(--dm-shadow-xs);
+			touch-action: manipulation;
+			transition:
+				color 160ms var(--dm-ease-out),
+				border-color 160ms var(--dm-ease-out),
+				transform var(--dm-press-duration) var(--dm-press-ease);
+		}
+		.dm-sidebar-home:hover {
+			color: var(--dm-ink);
+			border-color: var(--dm-accent-border);
+		}
+		.dm-sidebar-home:active {
+			transform: scale(0.97);
+		}
+		@media (prefers-reduced-motion: reduce) {
+			.dm-sidebar-home:active {
+				transform: none;
+			}
+		}
+	}
+</style>

@@ -1,0 +1,1340 @@
+---
+import LandingLayout from '../layouts/LandingLayout.astro';
+import Glyph from '../components/Glyph.astro';
+import release from '../data/release.json';
+import hostUi from '../assets/screenshot-host-ui.png';
+
+const base = import.meta.env.BASE_URL.replace(/\/$/, '');
+const docs = (path: string) => `${base}/docs/${path}`;
+const repo = 'https://github.com/SupremacySakura/desk-mate';
+const releasesUrl = `${repo}/releases`;
+
+const formatSize = (bytes: number) => {
+	if (!bytes) return '—';
+	const mb = bytes / 1024 / 1024;
+	return `${mb.toFixed(mb >= 10 ? 1 : 2)} MB`;
+};
+
+const platformOrder = ['macos-arm64', 'macos-x86_64', 'windows-x64', 'android', 'harmonyos'] as const;
+type PlatformKey = (typeof platformOrder)[number];
+
+const platformIcons: Record<PlatformKey, 'display' | 'video' | 'touch' | 'usb' | 'settings'> = {
+	'macos-arm64': 'display',
+	'macos-x86_64': 'display',
+	'windows-x64': 'display',
+	android: 'touch',
+	harmonyos: 'touch',
+};
+
+const platforms = platformOrder.map((key) => ({ key, ...release.platforms[key] }));
+
+const telemetry = {
+	source: 'probes/gate4a/records/local-software-baseline.json · make test',
+	metrics: [
+		{ value: '0.008 ms', label: '40 KiB P 帧软件分片 / 重组 P50（12 KiB 策略，4 分片）' },
+		{ value: '0.101 ms', label: '600 KiB VBV 封顶 IDR 软件耗时 P50（49 分片）' },
+		{ value: '35–43 Gbps', label: 'C++20 核心纯软件内存流水线吞吐（非线上）' },
+		{
+			value: '132 PASS',
+			label: '共享 C++20 核心 make test 契约断言：协议 25 / 会话 91 / 调度 16',
+		},
+	],
+	baseline: [
+		{
+			key: '记录',
+			value: 'probes/gate4a/records/local-software-baseline.json（make -C probes/gate4a bench）',
+		},
+		{
+			key: '环境',
+			value: 'Apple M4 / macOS 27.3 / arm64（evidence_class: real-local-software-measurement）',
+		},
+		{
+			key: '会话交付',
+			value: 'HostSession → DeviceSession 360/360 帧载荷逐字节校验通过',
+		},
+		{
+			key: '0x05 对称',
+			value: '四时间戳校时 2 ms / 2 ms：RTT 4.000 ms，偏移误差 P95 0.000 ms',
+		},
+		{
+			key: '0x05 不对称',
+			value: '四时间戳校时 2 ms / 6 ms：RTT 8.000 ms，误差上界 4.000 ms 覆盖',
+		},
+	],
+	gates: [
+		{
+			key: '光学延迟',
+			value: '240fps+ 光学相对光子延迟：PENDING_HARDWARE_CAPTURE',
+		},
+		{
+			key: '浸泡稳定性',
+			value: '1h 120Hz 真机浸泡稳定性：NOT_EVALUATED（仓库内尚未入库真机浸泡日志与设备快照）',
+		},
+		{
+			key: 'Gate 4A',
+			value: 'gate_4a_conclusion：not_evaluated',
+		},
+		{
+			key: '工具链',
+			value: 'probes/gate4a 分析与防伪造校验套件（analyze_optical.py / analyze_soak.py / validate_records.py）已就绪',
+		},
+	],
+};
+
+const comparison = [
+	{
+		dim: '链路',
+		deskmate: 'USB-C AOA 全双工 Bulk，USB-C 有线连接（不经网络）',
+		wireless: 'Wi-Fi / 局域网，受干扰与带宽波动影响',
+	},
+	{
+		dim: '网络权限',
+		deskmate: '移动端零网络权限，画面 / 音频 / 触控只走本地 USB',
+		wireless: '通常需要联网与局域网发现',
+	},
+	{
+		dim: '副屏形态',
+		deskmate: '系统级独立虚拟扩展屏（macOS CGVirtualDisplay / Windows Parsec VDD）',
+		wireless: '多为镜像投屏或第三方窗口',
+	},
+	{
+		dim: '帧率与编码',
+		deskmate: '60 / 90 / 120 Hz 硬件编解码（HEVC / H.264）',
+		wireless: '常见 30–60 fps，编码与码率策略不透明',
+	},
+	{
+		dim: '多设备',
+		deskmate: '平板 + 手机并接，各自独立虚拟屏与独立链路',
+		wireless: '多设备并发通常需要额外服务',
+	},
+	{
+		dim: '反向触控',
+		deskmate: '四模式触控 + 键鼠台与 Touch Bar（< 300 ms 热切换）',
+		wireless: '普遍只读，少数方案支持有限反控',
+	},
+];
+
+const pipeline = [
+	{ step: '01', title: '采集', detail: 'ScreenCaptureKit / DXGI Desktop Duplication' },
+	{ step: '02', title: '硬件编码', detail: 'VideoToolbox / Media Foundation · HEVC · H.264' },
+	{ step: '03', title: '共享核心与链路', detail: 'C++20 core/ · 12 KiB 分片 · USB AOA Bulk IN/OUT' },
+	{ step: '04', title: '设备硬解直出', detail: 'AVCodec / MediaCodec → Surface 零拷贝' },
+];
+
+const features = [
+	{
+		icon: 'display' as const,
+		title: '多设备自由拓扑',
+		body: '平板 + 手机同时接入，每台设备拥有独立虚拟扩展屏与独立 USB 链路；桌面端拓扑画布可点选或拖动屏幕卡片，按右 / 左 / 上 / 下方位无重叠排布并按设备记忆。',
+		meta: 'CGVirtualDisplay · Parsec VDD · 方位记忆',
+		span: 'wide',
+		diagram: ['Mac 主屏', 'MatePad 12.2', 'Android 手机'],
+	},
+	{
+		icon: 'video' as const,
+		title: '120Hz 硬编硬解 & Pro 显示',
+		body: '全链路硬件编解码 HEVC / H.264，支持 60 / 90 / 120 Hz；镜像主屏、文字清晰模式与最高码率上限（0x0D 热更新）、HiDPI 三档快捷缩放都在不断流的前提下切换。',
+		meta: '≤ 600 KiB 单帧 VBV 封顶 · 4:2:0 全端兼容',
+		span: 'wide',
+		diagram: ['标准 / 文字清晰', '自动 / 15–80 Mbps', '较大文字 / 默认 / 更多空间'],
+	},
+	{
+		icon: 'touch' as const,
+		title: '四模式反向触控',
+		body: '兼容手势映射（默认）、仅单点触控、虚拟触控板、原生屏幕触控；每台设备按自身扩展屏 bounds 独立映射，多指在 C++ 原生层采集。',
+		meta: 'CGEvent / Virtual HID · SendInput / TouchInject',
+		span: 'third',
+	},
+	{
+		icon: 'reconnect' as const,
+		title: '< 300 ms 热切换键鼠台 + Touch Bar',
+		body: '「扩展副屏 / 镜像主屏 / 键盘与触控板」三态在不断开 USB 的前提下热切换；键鼠模式提供全键盘、多点触控板与深色 OLED Touch Bar（歌词、12 频段频谱、快捷宏）。',
+		meta: 'SetWorkMode 0x0C · 切回强制首帧 IDR',
+		span: 'third',
+	},
+	{
+		icon: 'audio' as const,
+		title: '系统音频有线多设备路由',
+		body: 'macOS Core Audio Process Tap 与 Windows WASAPI Loopback 采集系统音频，经 48 kHz 立体声 S16LE PCM 10 ms 切片送到 HarmonyOS OHAudio / Android AAudio 播放，可多选设备并支持路由时本机静音。',
+		meta: '不申请麦克风权限 · 断线自动恢复扬声器',
+		span: 'third',
+	},
+	{
+		icon: 'diagnostics' as const,
+		title: '本地隐私边界与实时可诊断',
+		body: '移动端零网络权限，数据只在本地 USB 链路实时处理、不上传不落盘；客户端性能浮窗与诊断页实时展示 Rx/Rd FPS、丢帧率、码率、USB RTT、硬解耗时与电量。',
+		meta: '无 INTERNET 权限 · 诊断快照可导出',
+		span: 'half',
+	},
+	{
+		icon: 'update' as const,
+		title: '应用内签名自动更新',
+		body: 'macOS 与 Windows 主控端直接从 GitHub Releases 检查更新，基于 update-manifest.json 的 SHA-256 + Ed25519 双重校验；Windows 原地替换免重装驱动，macOS 免触发 Quarantine 隔离。',
+		meta: 'update-manifest.json · SHA-256 + Ed25519',
+		span: 'half',
+	},
+];
+
+const steps = [
+	{
+		num: '1',
+		title: '插线连接',
+		body: '用支持数据传输的 USB-C 线把平板或手机接到电脑，并在设备上打开「桌伴副屏」。',
+	},
+	{
+		num: '2',
+		title: '允许 USB 配件',
+		body: '设备弹出「是否允许访问 USB 配件」时点击允许，AOA 双向 Bulk 通道随即建立。',
+	},
+	{
+		num: '3',
+		title: '自动创建虚拟扩展屏',
+		body: '桌面端握手完成后为每台设备自动创建匹配分辨率与刷新率的独立虚拟显示器，并按空闲方位排布。',
+	},
+];
+---
+
+<LandingLayout
+	title="桌伴副屏 DeskMate — 一根 USB-C 线，把鸿蒙 / Android 平板变成 macOS / Windows 的 120Hz 独立扩展副屏"
+	description="桌伴副屏（DeskMate）通过 USB-C AOA 有线连接（不经网络），把 HarmonyOS NEXT 与 Android 平板/手机变成 macOS / Windows 的 120Hz 独立扩展副屏：多设备并接、四模式反向触控、键鼠台 + Touch Bar、系统音频有线路由，移动端零网络权限。"
+>
+	<!-- ============================ Header ============================ -->
+	<header class="dm-header" data-header data-scrolled="false">
+		<div class="dm-container dm-header__inner">
+			<a class="dm-brand" href={`${base}/`}>
+				<img src={`${base}/icon-256.png`} width="28" height="28" alt="桌伴副屏应用图标" />
+				<span class="dm-brand__text">桌伴副屏 <span class="dm-brand__sub">DeskMate</span></span>
+			</a>
+
+			<nav class="dm-nav" aria-label="页面导航" data-nav>
+				<a href="#features" data-nav-section="features">核心特性</a>
+				<a href="#measured" data-nav-section="measured">实测与架构</a>
+				<a href="#download" data-nav-section="download">下载</a>
+				<a href={docs('')}>文档</a>
+			</nav>
+
+			<div class="dm-header__actions">
+				<a class="dm-icon-btn dm-mobile-docs" href={docs('')}>
+					<Glyph name="info" size={15} />
+					<span>文档</span>
+				</a>
+				<button
+					class="dm-icon-btn dm-theme-toggle"
+					type="button"
+					data-theme-toggle
+					aria-label="切换浅色 / 深色主题"
+					title="切换浅色 / 深色主题"
+				>
+					<span class="dm-icon-sun"><Glyph name="brightness" size={16} /></span>
+					<span class="dm-icon-moon"><Glyph name="display" size={16} /></span>
+				</button>
+				<a class="dm-icon-btn" href={repo} target="_blank" rel="noopener noreferrer">
+					<Glyph name="link" size={16} />
+					<span>GitHub</span>
+				</a>
+			</div>
+		</div>
+	</header>
+
+	<main>
+		<!-- ============================ Hero ============================ -->
+		<section class="dm-hero">
+			<div class="dm-container dm-hero__grid">
+				<div>
+					<p class="dm-hero__badge">
+						<span>当前发布</span>
+						<b data-version-badge>{release.tag}</b>
+						<span class="dm-mono">{release.publishedAt.slice(0, 10)}</span>
+					</p>
+
+					<h1 class="dm-hero__title">
+						一根 USB-C 线，把鸿蒙 / Android 平板变成 <em>120Hz 独立扩展副屏</em>
+					</h1>
+
+					<p class="dm-hero__lede">
+						不靠 Wi-Fi、零网络权限、多屏并接。桌伴副屏在 USB-C AOA 双向 Bulk 通道上自研低延迟流式协议，为
+						macOS 与 Windows 创建系统级独立虚拟扩展屏，并回传四模式反向触控与系统音频。
+					</p>
+
+					<ul class="dm-hero__pills">
+						<li class="dm-pill"><Glyph name="usb" size={14} />USB-C AOA 有线</li>
+						<li class="dm-pill"><Glyph name="display" size={14} />多设备独立虚拟屏</li>
+						<li class="dm-pill"><Glyph name="touch" size={14} />四模式反向触控</li>
+						<li class="dm-pill"><Glyph name="permissions" size={14} />移动端零网络权限</li>
+					</ul>
+
+					<div class="dm-cta" data-download-primary>
+						<a
+							class="dm-btn dm-btn--primary"
+							data-cta-key="macos-arm64"
+							href={release.platforms['macos-arm64'].primary.url}
+						>
+							<Glyph name="update" size={18} />
+							<span data-cta-label>下载 macOS 版</span>
+						</a>
+						<a class="dm-btn dm-btn--secondary" href="#download">全部平台</a>
+						<a class="dm-btn dm-btn--ghost" href={docs('')}>
+							<Glyph name="info" size={16} />
+							<span>在线文档</span>
+						</a>
+					</div>
+
+					<p class="dm-cta__hint" data-cta-hint>
+						已按你的系统高亮推荐版本；其余平台见 <a href="#download">下载中心</a>，源码见
+						<a href={repo} target="_blank" rel="noopener noreferrer">GitHub 仓库</a>。
+					</p>
+				</div>
+
+				<!-- Signature interactive workbench -->
+				<div class="dm-workbench" data-workbench>
+					<div class="dm-workbench__bar">
+						<span class="dm-workbench__dots" aria-hidden="true"><i></i><i></i><i></i></span>
+						<span class="dm-workbench__title">桌伴副屏 · 多屏空间拓扑</span>
+						<span class="dm-workbench__gesture-hint">支持拖动 / 甩动副屏</span>
+					</div>
+
+					<div class="dm-workbench__body">
+						<div class="dm-devices" role="group" aria-label="设备列表">
+							<span class="dm-devices__group">本机</span>
+							<button class="dm-device" type="button" data-device="host" aria-pressed="false">
+								<span class="dm-device__icon"><Glyph name="display" size={18} /></span>
+								<span class="dm-device__meta">
+									<span class="dm-device__name">Mac 主屏</span>
+									<span class="dm-device__spec">2560×1664 · 内建</span>
+								</span>
+							</button>
+
+							<span class="dm-devices__group">在线</span>
+							<button class="dm-device" type="button" data-device="pad" aria-pressed="true">
+								<span class="dm-device__icon"><Glyph name="touch" size={18} /></span>
+								<span class="dm-device__meta">
+									<span class="dm-device__name">MatePad Pro 12.2</span>
+									<span class="dm-device__spec">2800×1840 · 120Hz</span>
+								</span>
+							</button>
+							<button class="dm-device" type="button" data-device="phone" aria-pressed="false">
+								<span class="dm-device__icon"><Glyph name="touch" size={18} /></span>
+								<span class="dm-device__meta">
+									<span class="dm-device__name">Android 手机</span>
+									<span class="dm-device__spec">2152×1080 · 60Hz</span>
+								</span>
+							</button>
+						</div>
+
+						<div class="dm-canvas">
+							<div class="dm-canvas__toolbar">
+								<div class="dm-seg" role="group" aria-label="副屏方位" data-seg>
+									<span class="dm-seg__thumb" aria-hidden="true"></span>
+									<span class="dm-seg__label">方位</span>
+									<button type="button" data-dir="right" aria-pressed="true">右侧</button>
+									<button type="button" data-dir="left" aria-pressed="false">左侧</button>
+									<button type="button" data-dir="top" aria-pressed="false">上方</button>
+									<button type="button" data-dir="bottom" aria-pressed="false">下方</button>
+								</div>
+
+								<div class="dm-seg" role="group" aria-label="工作模式" data-seg>
+									<span class="dm-seg__thumb" aria-hidden="true"></span>
+									<span class="dm-seg__label">模式</span>
+									<button type="button" data-mode="extend" aria-pressed="true">扩展副屏</button>
+									<button type="button" data-mode="mirror" aria-pressed="false">镜像主屏</button>
+									<button type="button" data-mode="keys" aria-pressed="false">键鼠 + Touch Bar</button>
+								</div>
+							</div>
+
+							<div class="dm-stage" data-stage>
+								<div class="dm-stage__ghost" data-ghost aria-hidden="true"></div>
+								<button class="dm-screen dm-screen--host" type="button" data-screen="host" data-mode="extend">
+									<span class="dm-screen__name">Mac 主屏</span>
+									<span class="dm-screen__fps">2560×1664</span>
+								</button>
+								<button class="dm-screen" type="button" data-screen="pad" data-active="true" data-draggable="true" data-mode="extend">
+									<span class="dm-screen__name">MatePad Pro 12.2</span>
+									<span class="dm-screen__fps" data-screen-fps="pad">120 FPS</span>
+								</button>
+								<button class="dm-screen" type="button" data-screen="phone" data-draggable="true" data-mode="extend">
+									<span class="dm-screen__name">手机</span>
+									<span class="dm-screen__fps" data-screen-fps="phone">60 FPS</span>
+								</button>
+							</div>
+
+							<div class="dm-hud" aria-live="polite">
+								<span class="dm-hud__pill">
+									<span class="dm-hud__dot" aria-hidden="true"></span>
+									<span class="dm-hud__telemetry" data-hud>120 FPS · HEVC · 2800×1840 · USB AOA · 0 Drop</span>
+								</span>
+								<span class="dm-hud__note" data-hud-note>扩展副屏 · 右侧</span>
+							</div>
+						</div>
+					</div>
+				</div>
+			</div>
+		</section>
+
+		<!-- ==================== Ecosystem + 3 steps ==================== -->
+		<section class="dm-section dm-section--alt" id="ecosystem">
+			<div class="dm-container">
+				<div class="dm-section__head">
+					<span class="dm-eyebrow"><Glyph name="usb" size={14} />四端生态</span>
+					<h2 class="dm-section__title">
+						<span>macOS + Windows</span>
+						<Glyph name="arrow-right" size={22} class="dm-section__title-arrow" />
+						<span>USB-C AOA</span>
+						<Glyph name="arrow-right" size={22} class="dm-section__title-arrow" />
+						<span>HarmonyOS NEXT + Android</span>
+					</h2>
+					<p class="dm-section__lede">
+						桌面主控端用 SwiftUI 与 Direct2D 各写一套原生工作台，移动接收端用 ArkTS 与 Android 原生视图，协议与调度沉淀在零第三方依赖的
+						C++20 共享核心里。
+					</p>
+				</div>
+
+				<div class="dm-eco">
+					<div class="dm-eco__card">
+						<Glyph name="display" size={22} />
+						<h3>桌面主控端</h3>
+						<p>采集 + 硬编 + 虚拟屏生命周期 + 反向输入注入。</p>
+						<div class="dm-eco__chips">
+							<span class="dm-chip">macOS 15.0+</span>
+							<span class="dm-chip">Windows 10 / 11 x64</span>
+							<span class="dm-chip">ScreenCaptureKit · DXGI</span>
+							<span class="dm-chip">VideoToolbox · Media Foundation</span>
+						</div>
+					</div>
+
+					<div class="dm-eco__link">
+						<Glyph name="usb" size={26} />
+						<span>USB-C AOA · Bulk IN / OUT</span>
+					</div>
+
+					<div class="dm-eco__card">
+						<Glyph name="touch" size={22} />
+						<h3>移动接收端</h3>
+						<p>硬解直出 Surface + 原生多点触控采集 + 音频播放。</p>
+						<div class="dm-eco__chips">
+							<span class="dm-chip dm-chip--accent">HarmonyOS NEXT USB-C 有线支持</span>
+							<span class="dm-chip">Android 8.0+</span>
+							<span class="dm-chip">AVCodec · MediaCodec</span>
+							<span class="dm-chip">OHAudio · AAudio</span>
+						</div>
+					</div>
+				</div>
+
+				<div class="dm-steps">
+					{
+						steps.map((step) => (
+							<div class="dm-step">
+								<span class="dm-step__num">{step.num}</span>
+								<h3>{step.title}</h3>
+								<p>{step.body}</p>
+							</div>
+						))
+					}
+				</div>
+			</div>
+		</section>
+
+		<!-- ============================ Bento ============================ -->
+		<section class="dm-section" id="features">
+			<div class="dm-container">
+				<div class="dm-section__head">
+					<span class="dm-eyebrow"><Glyph name="performance" size={14} />核心特性</span>
+					<h2 class="dm-section__title">有线扩展屏该有的样子：独立、跟手、可诊断</h2>
+					<p class="dm-section__lede">
+						每一项都对应仓库里已落地的实现，而不是概念演示；数字与能力边界直接取自
+						<code>README.md</code>、<code>docs/architecture.md</code> 与 <code>docs/pro-display-design.md</code>。
+					</p>
+				</div>
+
+				<div class="dm-bento">
+					{
+						features.map((feature) => (
+							<article class={`dm-bento__card dm-bento__card--${feature.span}`}>
+								<span class="dm-bento__icon">
+									<Glyph name={feature.icon} size={20} />
+								</span>
+								<h3>{feature.title}</h3>
+								<p>{feature.body}</p>
+								{feature.diagram && (
+									<div class={feature.diagram.length > 2 ? 'dm-diagram' : 'dm-diagram dm-diagram--grid'}>
+										{feature.diagram.map((cell, index) => (
+											<span class:list={['dm-diagram__cell', index === 0 && 'dm-diagram__cell--accent']}>
+												{cell}
+											</span>
+										))}
+									</div>
+								)}
+								<span class="dm-bento__meta">{feature.meta}</span>
+							</article>
+						))
+					}
+				</div>
+			</div>
+		</section>
+
+		<!-- ============ Screenshot + pipeline + telemetry ============ -->
+		<section class="dm-section dm-section--alt" id="measured">
+			<div class="dm-container">
+				<div class="dm-section__head">
+					<span class="dm-eyebrow"><Glyph name="diagnostics" size={14} />实测与架构</span>
+					<h2 class="dm-section__title">真实界面、真实链路、诚实口径的实测数据</h2>
+					<p class="dm-section__lede">
+						下面展示的界面截图来自 macOS 原生 Quiet Squircle 工作台；指标全部取自仓库已入库的共享 C++20 核心契约测试与
+						Gate 4A 本机软件基线记录（<code>probes/gate4a/records/local-software-baseline.json</code>），硬件门禁仍待执行的部分已如实标注。
+					</p>
+				</div>
+
+				<figure class="dm-shot">
+					<img
+						src={hostUi.src}
+						width={hostUi.width}
+						height={hostUi.height}
+						alt="桌伴副屏 macOS 主控端界面：左侧本机 / 在线 / 离线设备列表，右侧多屏空间拓扑画布"
+						loading="lazy"
+						decoding="async"
+					/>
+					<figcaption>
+						<Glyph name="info" size={16} />
+						<span>
+							macOS 主控端实拍界面：Quiet Squircle 配色 + 类 Oink 极简双栏布局。左侧按「本机 / 在线 / 离线」分组展示设备与音频路由入口，
+							右侧为全出血多屏空间拓扑画布，左下角状态胶囊显示选中屏幕的分辨率与刷新率。界面随系统浅 / 深色自适应。
+						</span>
+					</figcaption>
+				</figure>
+
+				<div class="dm-pipeline">
+					{
+						pipeline.map((stage) => (
+							<div class="dm-pipe">
+								<span class="dm-pipe__step">{stage.step}</span>
+								<h3>{stage.title}</h3>
+								<p>{stage.detail}</p>
+							</div>
+						))
+					}
+				</div>
+
+				<div class="dm-telemetry">
+					<div class="dm-telemetry__head">
+						<span class="dm-telemetry__title">
+							<Glyph name="performance" size={18} />
+							<span>共享 C++20 核心软件基线与契约测试（已入库证据）</span>
+						</span>
+						<span class="dm-telemetry__run">{telemetry.source}</span>
+					</div>
+
+					<div class="dm-metrics">
+						{
+							telemetry.metrics.map((metric) => (
+								<div class="dm-metric">
+									<span class="dm-metric__value">{metric.value}</span>
+									<span class="dm-metric__label">{metric.label}</span>
+								</div>
+							))
+						}
+					</div>
+
+					<div class="dm-telemetry__body">
+						<div class="dm-telemetry__col">
+							<h4>已入库实测基线</h4>
+							<ul>
+								{
+									telemetry.baseline.map((item) => (
+										<li>
+											<b>{item.key}</b>
+											<span>{item.value}</span>
+										</li>
+									))
+								}
+							</ul>
+						</div>
+						<div class="dm-telemetry__col">
+							<h4>硬件门禁现状</h4>
+							<ul>
+								{
+									telemetry.gates.map((item) => (
+										<li>
+											<b>{item.key}</b>
+											<span>{item.value}</span>
+										</li>
+									))
+								}
+							</ul>
+						</div>
+					</div>
+
+					<p class="dm-telemetry__foot">
+						<b>证据边界：</b>以上数字仅覆盖共享 C++20 核心的软件基线与契约测试，
+						<strong>不含</strong> USB AOA 真实 Bulk 吞吐与线上时序、硬件视频编码 / 解码、设备渲染与光子延迟。仓库内尚未入库 1h 真机浸泡日志与
+						240fps 光学采集记录，因此本页不宣称任何光学延迟或 1h 浸泡达标结论。
+					</p>
+				</div>
+
+				<div class="dm-table-wrap">
+					<table class="dm-table">
+						<caption class="dm-sr-only">USB-C 有线连接（DeskMate）与常见无线投屏方案对比</caption>
+						<thead>
+							<tr>
+								<th scope="col">对比维度</th>
+								<th scope="col">USB-C 有线连接（DeskMate）</th>
+								<th scope="col">常见无线投屏方案</th>
+							</tr>
+						</thead>
+						<tbody>
+							{
+								comparison.map((row) => (
+									<tr>
+										<td>{row.dim}</td>
+										<td class="dm-table__win">{row.deskmate}</td>
+										<td>{row.wireless}</td>
+									</tr>
+								))
+							}
+						</tbody>
+					</table>
+				</div>
+			</div>
+		</section>
+
+		<!-- ============================ Download ============================ -->
+		<section class="dm-section" id="download">
+			<div class="dm-container">
+				<div class="dm-section__head">
+					<span class="dm-eyebrow"><Glyph name="update" size={14} />下载中心</span>
+					<h2 class="dm-section__title">四端安装包 · {release.tag}</h2>
+					<p class="dm-section__lede">
+						所有产物来自 GitHub Releases（<a href={releasesUrl} target="_blank" rel="noopener noreferrer"
+							>查看全部版本</a
+						>）。每个安装包都附带 SHA-256 校验值，可点击「校验值」展开并一键复制。
+					</p>
+				</div>
+
+				<div class="dm-downloads" data-downloads>
+					{
+						platforms.map((platform) => (
+							<article class="dm-dl" data-platform={platform.key} data-recommended="false">
+								<div class="dm-dl__head">
+									<div>
+										<h3>{platform.label}</h3>
+										<p class="dm-dl__os">{platform.os}</p>
+									</div>
+									<span class="dm-dl__aside">
+										<span class="dm-dl__badge">推荐</span>
+										<span class="dm-dl__icon">
+											<Glyph name={platformIcons[platform.key]} size={18} />
+										</span>
+									</span>
+								</div>
+
+								<div class="dm-dl__file">
+									<span title={platform.primary.file}>{platform.primary.file}</span>
+									<b>{formatSize(platform.primary.size)}</b>
+								</div>
+
+								<p class="dm-dl__note">{platform.notes}</p>
+
+								<div class="dm-sha" data-sha>
+									<button class="dm-sha__btn" type="button" data-sha-toggle aria-expanded="false">
+										<Glyph name="copy" size={14} />
+										<span>校验值</span>
+									</button>
+									<button class="dm-sha__btn" type="button" data-sha-copy data-value={platform.primary.sha256}>
+										<Glyph name="check" size={14} />
+										<span data-sha-copy-label>复制 SHA-256</span>
+									</button>
+									<div class="dm-sha__drawer">
+										<div class="dm-sha__drawer-inner">
+											<code class="dm-sha__value" data-sha-value>
+												{platform.primary.sha256}
+											</code>
+										</div>
+									</div>
+								</div>
+
+								<div class="dm-dl__actions">
+									<a class="dm-btn dm-btn--primary" href={platform.primary.url} data-dl-primary>
+										<Glyph name="update" size={16} />
+										<span>下载 {platform.primary.format}</span>
+									</a>
+									{platform.extras?.map((extra) => (
+										<a class="dm-btn dm-btn--secondary" href={extra.url}>
+											<span>{extra.format}</span>
+										</a>
+									))}
+								</div>
+							</article>
+						))
+					}
+				</div>
+
+				<div class="dm-license">
+					<h3><Glyph name="permissions" size={18} />PolyForm Noncommercial License 1.0.0</h3>
+					<p>
+						个人自用与非商业用途免费：允许在个人学习、自用及非商业场景下免费使用、研究、修改与非商业分发。任何商业用途（商业软件分发、商业产品集成、SaaS
+						服务或企业商业经营使用）均须事先获得作者（SupremacySakura）的书面授权。完整条款见仓库
+						<a href={`${repo}/blob/main/LICENSE`} target="_blank" rel="noopener noreferrer">LICENSE</a>。
+					</p>
+				</div>
+			</div>
+		</section>
+	</main>
+
+	<!-- ============================ Footer ============================ -->
+	<footer class="dm-footer">
+		<div class="dm-container">
+			<div class="dm-footer__inner">
+				<span>桌伴副屏（DeskMate）· 四端原生有线扩展副屏</span>
+				<div class="dm-footer__links">
+					<a href={docs('')}>在线文档</a>
+					<a href={docs('guides/troubleshooting/')}>常见问题</a>
+					<a href={releasesUrl} target="_blank" rel="noopener noreferrer">GitHub Releases</a>
+					<a href={repo} target="_blank" rel="noopener noreferrer">GitHub 仓库</a>
+				</div>
+			</div>
+			<p class="dm-footer__legal">
+				Copyright (c) 2026 SupremacySakura · PolyForm Noncommercial License 1.0.0 · 个人自用与非商用免费，商用需作者书面授权。
+			</p>
+		</div>
+	</footer>
+
+	<script is:inline>
+		(async () => {
+			const reducedMotionQuery = window.matchMedia('(prefers-reduced-motion: reduce)');
+			const isReducedMotion = () => reducedMotionQuery.matches;
+
+			/* ---------- 主题切换：与 Starlight 共享 starlight-theme 键，带柔和亮度过渡 ---------- */
+			const root = document.documentElement;
+			const themeBtn = document.querySelector('[data-theme-toggle]');
+			const prefersLight = () => window.matchMedia('(prefers-color-scheme: light)').matches;
+			let themeTimer = 0;
+			const applyTheme = (theme, animate = false) => {
+				const resolved = theme === 'auto' ? (prefersLight() ? 'light' : 'dark') : theme;
+				if (animate && !isReducedMotion()) {
+					root.classList.add('dm-theme-transitioning');
+					window.clearTimeout(themeTimer);
+					themeTimer = window.setTimeout(() => root.classList.remove('dm-theme-transitioning'), 240);
+				}
+				root.dataset.theme = resolved;
+				try {
+					localStorage.setItem('starlight-theme', theme === 'auto' ? '' : theme);
+				} catch {}
+			};
+			themeBtn?.addEventListener('click', () => {
+				applyTheme(root.dataset.theme === 'dark' ? 'light' : 'dark', true);
+			});
+			window.matchMedia('(prefers-color-scheme: light)').addEventListener('change', () => {
+				const stored = (() => {
+					try {
+						return localStorage.getItem('starlight-theme');
+					} catch {
+						return null;
+					}
+				})();
+				if (!stored) applyTheme('auto', true);
+			});
+
+			/* ---------- 顶栏滚动边缘浮起 + 导航 Scroll-Spy（Wayfinding） ---------- */
+			const header = document.querySelector('[data-header]');
+			if (header) {
+				let scrollRaf = 0;
+				const syncHeader = () => {
+					scrollRaf = 0;
+					header.setAttribute('data-scrolled', window.scrollY > 12 ? 'true' : 'false');
+				};
+				syncHeader();
+				window.addEventListener(
+					'scroll',
+					() => {
+						if (!scrollRaf) scrollRaf = window.requestAnimationFrame(syncHeader);
+					},
+					{ passive: true }
+				);
+			}
+
+			const navLinks = Array.from(document.querySelectorAll('[data-nav-section]'));
+			if (navLinks.length && 'IntersectionObserver' in window) {
+				const sections = navLinks
+					.map((link) => document.getElementById(link.dataset.navSection || ''))
+					.filter(Boolean);
+				const setActiveNav = (id) => {
+					navLinks.forEach((link) => {
+						if (link.dataset.navSection === id) {
+							link.setAttribute('aria-current', 'true');
+						} else {
+							link.removeAttribute('aria-current');
+						}
+					});
+				};
+				const observer = new IntersectionObserver(
+					(entries) => {
+						const visible = entries
+							.filter((e) => e.isIntersecting)
+							.sort((a, b) => b.intersectionRatio - a.intersectionRatio);
+						if (visible[0]?.target?.id) {
+							setActiveNav(visible[0].target.id);
+						} else if (window.scrollY < 260) {
+							setActiveNav('');
+						}
+					},
+					{ rootMargin: '-25% 0px -55% 0px', threshold: [0, 0.25, 0.6] }
+				);
+				sections.forEach((sec) => observer.observe(sec));
+			}
+
+			/* ---------- OS 感知下载 CTA ---------- */
+			const detectPlatform = async () => {
+				const ua = navigator.userAgent || '';
+				const platform = navigator.userAgentData?.platform || navigator.platform || '';
+				if (/Windows/i.test(platform) || /Windows/i.test(ua)) return 'windows-x64';
+				if (/Android/i.test(ua)) return 'android';
+				if (/HarmonyOS|HuaweiBrowser|HBPC/i.test(ua)) return 'harmonyos';
+				if (/iPhone|iPad|iPod/i.test(ua)) return 'ios';
+				if (/Mac/i.test(platform) || /Macintosh/i.test(ua)) {
+					try {
+						const hints = await navigator.userAgentData?.getHighEntropyValues?.(['architecture', 'bitness']);
+						if (hints?.architecture) {
+							return hints.architecture === 'arm' ? 'macos-arm64' : 'macos-x86_64';
+						}
+					} catch {}
+					return /Intel/i.test(ua) ? 'macos-x86_64' : 'macos-arm64';
+				}
+				return 'macos-arm64';
+			};
+
+			const cta = document.querySelector('[data-download-primary]');
+			const hint = document.querySelector('[data-cta-hint]');
+			const detected = await detectPlatform();
+			const labels = {
+				'macos-arm64': '下载 macOS 版',
+				'macos-x86_64': '下载 macOS 版',
+				'windows-x64': '下载 Windows 版',
+				android: '下载 Android 版',
+				harmonyos: '下载 HarmonyOS 版',
+				ios: 'iOS 暂不支持',
+			};
+			const archNote = {
+				'macos-arm64': '（Apple Silicon）',
+				'macos-x86_64': '（Intel）',
+			};
+
+			if (detected === 'ios') {
+				const link = cta?.querySelector('[data-cta-key]');
+				if (link) {
+					link.setAttribute('aria-disabled', 'true');
+					link.removeAttribute('href');
+					const label = link.querySelector('[data-cta-label]');
+					if (label) label.textContent = labels.ios;
+				}
+			} else {
+				const link = cta?.querySelector('[data-cta-key]');
+				const label = link?.querySelector('[data-cta-label]');
+				if (link && label) {
+					const card = document.querySelector(`[data-platform="${detected}"] [data-dl-primary]`);
+					if (card) link.setAttribute('href', card.getAttribute('href'));
+					label.textContent = labels[detected] || labels['macos-arm64'];
+				}
+				document.querySelectorAll('[data-platform]').forEach((card) => {
+					card.setAttribute('data-recommended', card.dataset.platform === detected ? 'true' : 'false');
+				});
+			}
+			if (hint && detected !== 'ios') {
+				hint.firstChild.textContent = `已按你的系统${archNote[detected] ?? ''}高亮推荐版本；`;
+			}
+
+			/* ---------- SHA-256 展开 / 复制 ---------- */
+			document.querySelectorAll('[data-sha]').forEach((group) => {
+				const toggle = group.querySelector('[data-sha-toggle]');
+				const copy = group.querySelector('[data-sha-copy]');
+				const label = group.querySelector('[data-sha-copy-label]');
+				toggle?.addEventListener('click', () => {
+					const open = group.getAttribute('data-open') === 'true';
+					group.setAttribute('data-open', open ? 'false' : 'true');
+					toggle.setAttribute('aria-expanded', open ? 'false' : 'true');
+				});
+				copy?.addEventListener('click', async () => {
+					const value = copy.getAttribute('data-value') || '';
+					try {
+						await navigator.clipboard.writeText(value);
+						copy.setAttribute('data-copied', 'true');
+						if (label) label.textContent = '已复制';
+						window.setTimeout(() => {
+							copy.removeAttribute('data-copied');
+							if (label) label.textContent = '复制 SHA-256';
+						}, 1800);
+					} catch {
+						group.setAttribute('data-open', 'true');
+						toggle?.setAttribute('aria-expanded', 'true');
+					}
+				});
+			});
+
+			/* ---------- 分段控制器滑动胶囊 ---------- */
+			const segGroups = Array.from(document.querySelectorAll('[data-seg]'));
+			const syncSegThumb = (seg, immediate = false) => {
+				const thumb = seg.querySelector('.dm-seg__thumb');
+				const active = seg.querySelector('button[aria-pressed="true"]');
+				if (!thumb || !active) return;
+				if (immediate) thumb.style.transition = 'none';
+				thumb.style.width = `${active.offsetWidth}px`;
+				thumb.style.transform = `translate3d(${active.offsetLeft}px, 0, 0)`;
+				thumb.setAttribute('data-ready', 'true');
+				seg.setAttribute('data-thumb-ready', 'true');
+				if (immediate) {
+					void thumb.offsetWidth;
+					thumb.style.transition = '';
+				}
+			};
+
+			/* ---------- 交互式物理多屏拓扑（Apple Fluid Interfaces） ---------- */
+			const stage = document.querySelector('[data-stage]');
+			if (stage) {
+				const screens = {
+					host: stage.querySelector('[data-screen="host"]'),
+					pad: stage.querySelector('[data-screen="pad"]'),
+					phone: stage.querySelector('[data-screen="phone"]'),
+				};
+				const ghost = stage.querySelector('[data-ghost]');
+				const hud = document.querySelector('[data-hud]');
+				const hudNote = document.querySelector('[data-hud-note]');
+				const deviceButtons = Array.from(document.querySelectorAll('[data-device]'));
+				const dirButtons = Array.from(document.querySelectorAll('[data-dir]'));
+				const modeButtons = Array.from(document.querySelectorAll('[data-mode]'));
+
+				const state = { active: 'pad', dir: 'right', mode: 'extend' };
+				const modeLabel = { extend: '扩展副屏', mirror: '镜像主屏', keys: '键鼠 + Touch Bar' };
+				const dirLabel = { right: '右侧', left: '左侧', top: '上方', bottom: '下方' };
+
+				// Apple 精确动量投射公式（WWDC 2018 Designing Fluid Interfaces）
+				const project = (velocityPxPerSec, decelerationRate = 0.996) =>
+					((velocityPxPerSec / 1000) * decelerationRate) / (1 - decelerationRate);
+
+				// Apple 精确边缘橡皮筋阻力公式
+				const rubberband = (overshoot, dimension, constant = 0.55) =>
+					(overshoot * dimension * constant) / (dimension + constant * Math.abs(overshoot));
+
+				// 独立 X/Y/W/H 弹簧物理状态（可随时打断，保留速度）
+				const createSpring = () => ({
+					x: 0,
+					y: 0,
+					w: 0,
+					h: 0,
+					vx: 0,
+					vy: 0,
+					vw: 0,
+					vh: 0,
+					tx: 0,
+					ty: 0,
+					tw: 0,
+					th: 0,
+					damping: 1.0,
+					response: 0.36,
+					scale: 1,
+					initialized: false,
+					dragging: false,
+				});
+
+				const springs = {
+					host: createSpring(),
+					pad: createSpring(),
+					phone: createSpring(),
+				};
+
+				const applyScreenFrame = (key) => {
+					const el = screens[key];
+					const s = springs[key];
+					if (!el || !s) return;
+					el.style.width = `${Math.max(48, s.w)}px`;
+					el.style.height = `${Math.max(36, s.h)}px`;
+					el.style.transform = `translate3d(${s.x.toFixed(2)}px, ${s.y.toFixed(2)}px, 0) scale(${s.scale})`;
+				};
+
+				const computeLayout = (dir) => {
+					const w = stage.clientWidth;
+					const h = stage.clientHeight;
+					const gap = 8;
+					const hostW = Math.round(w * 0.42);
+					const hostH = Math.round(h * 0.56);
+					const hostX = Math.round((w - hostW) / 2);
+					const hostY = Math.round((h - hostH) / 2);
+					const padW = Math.round(w * 0.24);
+					const padH = Math.round(h * 0.34);
+					const phoneW = Math.round(w * 0.15);
+					const phoneH = Math.round(h * 0.3);
+
+					const clampBox = (x, y, width, height) => ({
+						x: Math.max(4, Math.min(x, w - width - 4)),
+						y: Math.max(4, Math.min(y, h - height - 4)),
+						w: width,
+						h: height,
+					});
+
+					if (dir === 'top' || dir === 'bottom') {
+						const band = Math.max(40, Math.min(padH, Math.floor((h - hostH) / 2) - gap * 2));
+						const hostTop = dir === 'top' ? band + gap : hostY;
+						const bandY = dir === 'top' ? 4 : hostTop + hostH + gap;
+						return {
+							host: clampBox(hostX, hostTop, hostW, hostH),
+							pad: clampBox(hostX, bandY, padW, band),
+							phone: clampBox(hostX + padW + gap, bandY, phoneW, Math.min(phoneH, band)),
+						};
+					}
+
+					const offsets = {
+						right: {
+							pad: [hostX + hostW + gap, hostY],
+							phone: [hostX + hostW + gap, hostY + padH + gap],
+						},
+						left: {
+							pad: [hostX - padW - gap, hostY],
+							phone: [hostX - phoneW - gap, hostY + padH + gap],
+						},
+					}[dir];
+
+					return {
+						host: clampBox(hostX, hostY, hostW, hostH),
+						pad: clampBox(offsets.pad[0], offsets.pad[1], padW, padH),
+						phone: clampBox(offsets.phone[0], offsets.phone[1], phoneW, phoneH),
+					};
+				};
+
+				// 独立维度半隐式欧拉弹簧步进（4ms 子步长保证高刚度与低帧率下同样稳定）
+				const stepAxis = (pos, vel, target, stiffness, damping, dt) => {
+					const subSteps = Math.max(1, Math.ceil(dt / 0.004));
+					const subDt = dt / subSteps;
+					let p = pos;
+					let v = vel;
+					for (let i = 0; i < subSteps; i++) {
+						const acc = stiffness * (target - p) - damping * v;
+						v += acc * subDt;
+						p += v * subDt;
+					}
+					return [p, v];
+				};
+
+				let springRaf = 0;
+				let lastFrameTime = 0;
+
+				const tickSprings = (now) => {
+					if (!lastFrameTime) lastFrameTime = now;
+					const dt = Math.min((now - lastFrameTime) / 1000, 1 / 30);
+					lastFrameTime = now;
+
+					let anyMoving = false;
+					for (const key of ['host', 'pad', 'phone']) {
+						const s = springs[key];
+						if (!s.initialized || s.dragging) continue;
+						const omega = (2 * Math.PI) / s.response;
+						const stiffness = omega * omega;
+						const damping = 2 * s.damping * omega;
+
+						[s.x, s.vx] = stepAxis(s.x, s.vx, s.tx, stiffness, damping, dt);
+						[s.y, s.vy] = stepAxis(s.y, s.vy, s.ty, stiffness, damping, dt);
+						[s.w, s.vw] = stepAxis(s.w, s.vw, s.tw, stiffness, damping, dt);
+						[s.h, s.vh] = stepAxis(s.h, s.vh, s.th, stiffness, damping, dt);
+
+						const settled =
+							Math.abs(s.tx - s.x) < 0.15 &&
+							Math.abs(s.ty - s.y) < 0.15 &&
+							Math.abs(s.tw - s.w) < 0.15 &&
+							Math.abs(s.th - s.h) < 0.15 &&
+							Math.abs(s.vx) < 0.8 &&
+							Math.abs(s.vy) < 0.8;
+
+						if (settled) {
+							s.x = s.tx;
+							s.y = s.ty;
+							s.w = s.tw;
+							s.h = s.th;
+							s.vx = s.vy = s.vw = s.vh = 0;
+						} else {
+							anyMoving = true;
+						}
+						applyScreenFrame(key);
+					}
+
+					if (anyMoving) {
+						springRaf = window.requestAnimationFrame(tickSprings);
+					} else {
+						springRaf = 0;
+						lastFrameTime = 0;
+					}
+				};
+
+				const ensureSpringLoop = () => {
+					if (!springRaf) {
+						lastFrameTime = 0;
+						springRaf = window.requestAnimationFrame(tickSprings);
+					}
+				};
+
+				const place = (opts = {}) => {
+					const { immediate = false, overrides = {} } = opts;
+					const layout = computeLayout(state.dir);
+					const snap = immediate || isReducedMotion();
+
+					for (const key of ['host', 'pad', 'phone']) {
+						const s = springs[key];
+						const box = layout[key];
+						const ov = overrides[key] || {};
+						s.tx = box.x;
+						s.ty = box.y;
+						s.tw = box.w;
+						s.th = box.h;
+						s.damping = ov.damping ?? 1.0;
+						s.response = ov.response ?? 0.36;
+						s.scale = 1;
+
+						if (!s.initialized || snap) {
+							s.x = box.x;
+							s.y = box.y;
+							s.w = box.w;
+							s.h = box.h;
+							s.vx = s.vy = s.vw = s.vh = 0;
+							s.initialized = true;
+							applyScreenFrame(key);
+						} else {
+							if (typeof ov.vx === 'number') s.vx = ov.vx;
+							if (typeof ov.vy === 'number') s.vy = ov.vy;
+						}
+					}
+
+					if (!snap) ensureSpringLoop();
+				};
+
+				const showGhost = (dir, key) => {
+					if (!ghost) return;
+					const box = computeLayout(dir)[key];
+					ghost.style.width = `${box.w}px`;
+					ghost.style.height = `${box.h}px`;
+					ghost.style.transform = `translate3d(${box.x}px, ${box.y}px, 0)`;
+					ghost.setAttribute('data-visible', 'true');
+				};
+
+				const hideGhost = () => {
+					ghost?.setAttribute('data-visible', 'false');
+				};
+
+				const pickDirection = (centerX, centerY) => {
+					const host = springs.host;
+					const hostCx = host.x + host.w / 2;
+					const hostCy = host.y + host.h / 2;
+					const nx = (centerX - hostCx) / Math.max(host.w * 0.55, 1);
+					const ny = (centerY - hostCy) / Math.max(host.h * 0.55, 1);
+					if (Math.abs(nx) >= Math.abs(ny)) {
+						return nx >= 0 ? 'right' : 'left';
+					}
+					return ny >= 0 ? 'bottom' : 'top';
+				};
+
+				const render = (opts = {}) => {
+					deviceButtons.forEach((btn) => {
+						btn.setAttribute('aria-pressed', btn.dataset.device === state.active ? 'true' : 'false');
+					});
+					Object.entries(screens).forEach(([key, el]) => {
+						if (!el) return;
+						el.setAttribute('data-active', key === state.active ? 'true' : 'false');
+					});
+					dirButtons.forEach((btn) => {
+						btn.setAttribute('aria-pressed', btn.dataset.dir === state.dir ? 'true' : 'false');
+					});
+					modeButtons.forEach((btn) => {
+						btn.setAttribute('aria-pressed', btn.dataset.mode === state.mode ? 'true' : 'false');
+					});
+
+					const activeScreen = screens[state.active];
+					if (activeScreen) activeScreen.setAttribute('data-mode', state.mode);
+
+					const spec = {
+						host: { fps: '—', codec: '内建', res: '2560×1664', link: '本机' },
+						pad: { fps: '120 FPS', codec: 'HEVC', res: '2800×1840', link: 'USB AOA' },
+						phone: { fps: '60 FPS', codec: 'HEVC', res: '2152×1080', link: 'USB AOA' },
+					}[state.active];
+
+					const modeTelemetry = {
+						extend: `${spec.fps} · ${spec.codec} · ${spec.res} · ${spec.link} · 0 Drop`,
+						mirror: `${spec.fps} · ${spec.codec} · ${spec.res} · 镜像 · 0 Drop`,
+						keys: `键鼠 + Touch Bar · ${spec.link} · 0 Drop`,
+					}[state.mode];
+
+					if (hud) hud.textContent = modeTelemetry;
+					if (hudNote) hudNote.textContent = `${modeLabel[state.mode]} · ${dirLabel[state.dir]}`;
+
+					const padFps = stage.querySelector('[data-screen-fps="pad"]');
+					const phoneFps = stage.querySelector('[data-screen-fps="phone"]');
+					if (padFps) padFps.textContent = state.mode === 'keys' ? '键鼠台' : '120 FPS';
+					if (phoneFps) phoneFps.textContent = state.mode === 'keys' ? '键鼠台' : '60 FPS';
+
+					segGroups.forEach((seg) => syncSegThumb(seg, Boolean(opts.immediate)));
+					place(opts);
+				};
+
+				// 1:1 指针直操（支持中途打断、边缘橡皮筋阻力、动量投射与速度无缝交接）
+				for (const key of ['pad', 'phone']) {
+					const el = screens[key];
+					if (!el) continue;
+					let pointerId = null;
+					let startClientX = 0;
+					let startClientY = 0;
+					let grabOffsetX = 0;
+					let grabOffsetY = 0;
+					let moved = false;
+					let samples = [];
+
+					el.addEventListener('pointerdown', (e) => {
+						if (e.button !== 0 && e.pointerType === 'mouse') return;
+						pointerId = e.pointerId;
+						el.setPointerCapture(pointerId);
+						const s = springs[key];
+						const stageRect = stage.getBoundingClientRect();
+
+						// 立即选中并在当前屏幕实时位置接管，杜绝跳变（§1 + §3）
+						state.active = key;
+						s.dragging = true;
+						s.vx = 0;
+						s.vy = 0;
+						startClientX = e.clientX;
+						startClientY = e.clientY;
+						grabOffsetX = e.clientX - stageRect.left - s.x;
+						grabOffsetY = e.clientY - stageRect.top - s.y;
+						moved = false;
+						samples = [{ x: s.x, y: s.y, t: performance.now() }];
+
+						deviceButtons.forEach((btn) => {
+							btn.setAttribute('aria-pressed', btn.dataset.device === key ? 'true' : 'false');
+						});
+						Object.entries(screens).forEach(([k, node]) => {
+							node?.setAttribute('data-active', k === key ? 'true' : 'false');
+						});
+					});
+
+					el.addEventListener('pointermove', (e) => {
+						if (pointerId !== e.pointerId) return;
+						const s = springs[key];
+						if (!s.dragging) return;
+
+						const dist = Math.hypot(e.clientX - startClientX, e.clientY - startClientY);
+						if (!moved && dist > 6) {
+							moved = true;
+							el.setAttribute('data-dragging', 'true');
+							s.scale = isReducedMotion() ? 1 : 1.03;
+						}
+						if (!moved) return;
+
+						const stageRect = stage.getBoundingClientRect();
+						const rawX = e.clientX - stageRect.left - grabOffsetX;
+						const rawY = e.clientY - stageRect.top - grabOffsetY;
+						const minX = 4;
+						const maxX = stage.clientWidth - s.w - 4;
+						const minY = 4;
+						const maxY = stage.clientHeight - s.h - 4;
+
+						// 越过画布边缘时施加橡皮筋渐进阻力（§9）
+						let nextX = rawX;
+						if (rawX < minX) nextX = minX + rubberband(rawX - minX, stage.clientWidth * 0.45);
+						else if (rawX > maxX) nextX = maxX + rubberband(rawX - maxX, stage.clientWidth * 0.45);
+
+						let nextY = rawY;
+						if (rawY < minY) nextY = minY + rubberband(rawY - minY, stage.clientHeight * 0.45);
+						else if (rawY > maxY) nextY = maxY + rubberband(rawY - maxY, stage.clientHeight * 0.45);
+
+						s.x = nextX;
+						s.y = nextY;
+						applyScreenFrame(key);
+
+						const now = performance.now();
+						samples.push({ x: nextX, y: nextY, t: now });
+						while (samples.length > 2 && now - samples[0].t > 90) samples.shift();
+
+						// 实时方向预测虚影（§8）
+						const previewDir = pickDirection(nextX + s.w / 2, nextY + s.h / 2);
+						showGhost(previewDir, key);
+					});
+
+					const finishDrag = (e) => {
+						if (pointerId !== e.pointerId) return;
+						pointerId = null;
+						const s = springs[key];
+						s.dragging = false;
+						s.scale = 1;
+						el.removeAttribute('data-dragging');
+						hideGhost();
+
+						if (!moved) {
+							render();
+							return;
+						}
+
+						// 计算松手瞬时速度（px/s）并投射落点（§5 + §6）
+						let vx = 0;
+						let vy = 0;
+						if (samples.length >= 2) {
+							const first = samples[0];
+							const last = samples[samples.length - 1];
+							const dtSec = Math.max((last.t - first.t) / 1000, 0.012);
+							vx = Math.max(-2600, Math.min(2600, (last.x - first.x) / dtSec));
+							vy = Math.max(-2600, Math.min(2600, (last.y - first.y) / dtSec));
+						}
+
+						const projCx = s.x + s.w / 2 + project(vx, 0.996);
+						const projCy = s.y + s.h / 2 + project(vy, 0.996);
+						state.dir = pickDirection(projCx, projCy);
+
+						// 甩动携带明显动量时启用轻回弹（damping 0.82），轻放则临界阻尼（1.0）
+						const speed = Math.hypot(vx, vy);
+						render({
+							overrides: {
+								[key]: {
+									vx,
+									vy,
+									damping: speed > 220 ? 0.82 : 1.0,
+									response: speed > 220 ? 0.34 : 0.36,
+								},
+							},
+						});
+					};
+
+					el.addEventListener('pointerup', finishDrag);
+					el.addEventListener('pointercancel', finishDrag);
+				}
+
+				deviceButtons.forEach((btn) => {
+					btn.addEventListener('click', () => {
+						state.active = btn.dataset.device;
+						render();
+					});
+				});
+				screens.host?.addEventListener('click', () => {
+					state.active = 'host';
+					render();
+				});
+				dirButtons.forEach((btn) => {
+					btn.addEventListener('click', () => {
+						state.dir = btn.dataset.dir;
+						render();
+					});
+				});
+				modeButtons.forEach((btn) => {
+					btn.addEventListener('click', () => {
+						state.mode = btn.dataset.mode;
+						render();
+					});
+				});
+
+				let resizeRaf = 0;
+				const onResize = () => {
+					window.cancelAnimationFrame(resizeRaf);
+					resizeRaf = window.requestAnimationFrame(() => {
+						segGroups.forEach((seg) => syncSegThumb(seg, true));
+						place({ immediate: true });
+					});
+				};
+				window.addEventListener('resize', onResize);
+				if ('ResizeObserver' in window) {
+					const ro = new ResizeObserver(onResize);
+					ro.observe(stage);
+				}
+
+				render({ immediate: true });
+			}
+		})();
+	</script>
+</LandingLayout>

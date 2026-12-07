@@ -1,0 +1,162 @@
+/*
+ * DeskMate Quiet Squircle 设计令牌（单一来源）。
+ *
+ * 数值与 `apps/harmonyos-client/entry/src/main/resources/{base,dark}/element/color.json`
+ * 以及 `docs/ui-design.md` 完全一致：三层中性冷调表面色阶、#2E7BFF / #3D82FF
+ * 高对比主色、同心圆角体系 10 / 14 / 18 / 20。
+ *
+ * 落地页与 Starlight 文档页共用同一套变量，因此主题切换天然同步。
+ */
+
+:root {
+	/* 圆角：同心圆角体系 */
+	--dm-radius-sm: 10px;
+	--dm-radius-md: 14px;
+	--dm-radius-lg: 18px;
+	--dm-radius-xl: 20px;
+	--dm-radius-pill: 999px;
+
+	/* 动效曲线与按压即时反馈（Apple Fluid Interfaces） */
+	--dm-ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+	--dm-ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
+	--dm-press-duration: 100ms;
+	--dm-press-ease: ease-out;
+
+	/* 字体：原生高质感字体栈，中国大陆网络友好（无外部阻塞字体 / CDN） */
+	--dm-font-sans:
+		-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Inter',
+		sans-serif;
+	--dm-font-mono:
+		ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, monospace;
+
+	/* 浅色（默认） */
+	--dm-canvas: #f3f4f6;
+	--dm-surface: #ffffff;
+	--dm-subtle: #eceef2;
+	--dm-hairline: #e6e7ec;
+	--dm-soft-hairline: #efeff3;
+	--dm-ink: #1b1c22;
+	--dm-ink-secondary: #5f616b;
+	--dm-ink-muted: #9194a0;
+	--dm-accent: #2e7bff;
+	--dm-accent-fg: #ffffff;
+	--dm-accent-soft: #ebf3ff;
+	--dm-accent-border: #c7dfff;
+	--dm-positive: #17804c;
+	--dm-positive-soft: #eaf8f1;
+	--dm-positive-border: #bcead3;
+	--dm-warning: #b25e09;
+	--dm-warning-soft: #fef6e7;
+	--dm-warning-border: #f9dfa8;
+	--dm-danger: #d93848;
+	--dm-danger-soft: #fdeeef;
+	--dm-danger-border: #fac7cc;
+
+	/* 半透明材质与分层深度（Apple Materials & Depth） */
+	--dm-glass-bg: rgb(243 244 246 / 74%);
+	--dm-glass-elevated: rgb(255 255 255 / 78%);
+	--dm-glass-highlight: rgb(255 255 255 / 72%);
+	--dm-shadow-xs: 0 1px 2px rgb(15 23 42 / 4%), 0 0 0 1px rgb(15 23 42 / 2%);
+	--dm-shadow-sm: 0 2px 8px -2px rgb(15 23 42 / 6%), 0 1px 2px rgb(15 23 42 / 4%);
+	--dm-shadow-md: 0 12px 30px -10px rgb(15 23 42 / 10%), 0 2px 6px -1px rgb(15 23 42 / 5%);
+	--dm-shadow-lg: 0 24px 56px -16px rgb(15 23 42 / 14%), 0 4px 12px -2px rgb(15 23 42 / 6%);
+
+	color-scheme: light;
+}
+
+:root[data-theme='dark'] {
+	--dm-canvas: #141518;
+	--dm-surface: #23252b;
+	--dm-subtle: #2b2e36;
+	--dm-hairline: #2e313a;
+	--dm-soft-hairline: #272a32;
+	--dm-ink: #f4f4f6;
+	--dm-ink-secondary: #a3a6b1;
+	--dm-ink-muted: #727580;
+	--dm-accent: #3d82ff;
+	--dm-accent-fg: #ffffff;
+	--dm-accent-soft: #1d2b45;
+	--dm-accent-border: #2d4775;
+	--dm-positive: #36cf8e;
+	--dm-positive-soft: #162b23;
+	--dm-positive-border: #234a3b;
+	--dm-warning: #f5b238;
+	--dm-warning-soft: #2d2415;
+	--dm-warning-border: #54411f;
+	--dm-danger: #f8717d;
+	--dm-danger-soft: #30191d;
+	--dm-danger-border: #5c2830;
+
+	--dm-glass-bg: rgb(20 21 24 / 74%);
+	--dm-glass-elevated: rgb(35 37 43 / 78%);
+	--dm-glass-highlight: rgb(255 255 255 / 7%);
+	--dm-shadow-xs: 0 1px 2px rgb(0 0 0 / 24%), inset 0 1px 0 rgb(255 255 255 / 4%);
+	--dm-shadow-sm: 0 4px 12px -2px rgb(0 0 0 / 32%), inset 0 1px 0 rgb(255 255 255 / 5%);
+	--dm-shadow-md: 0 16px 36px -12px rgb(0 0 0 / 48%), inset 0 1px 0 rgb(255 255 255 / 6%);
+	--dm-shadow-lg: 0 28px 64px -16px rgb(0 0 0 / 58%), inset 0 1px 0 rgb(255 255 255 / 7%);
+
+	color-scheme: dark;
+}
+
+@media (prefers-color-scheme: dark) {
+	:root:not([data-theme='light']) {
+		--dm-canvas: #141518;
+		--dm-surface: #23252b;
+		--dm-subtle: #2b2e36;
+		--dm-hairline: #2e313a;
+		--dm-soft-hairline: #272a32;
+		--dm-ink: #f4f4f6;
+		--dm-ink-secondary: #a3a6b1;
+		--dm-ink-muted: #727580;
+		--dm-accent: #3d82ff;
+		--dm-accent-fg: #ffffff;
+		--dm-accent-soft: #1d2b45;
+		--dm-accent-border: #2d4775;
+		--dm-positive: #36cf8e;
+		--dm-positive-soft: #162b23;
+		--dm-positive-border: #234a3b;
+		--dm-warning: #f5b238;
+		--dm-warning-soft: #2d2415;
+		--dm-warning-border: #54411f;
+		--dm-danger: #f8717d;
+		--dm-danger-soft: #30191d;
+		--dm-danger-border: #5c2830;
+
+		--dm-glass-bg: rgb(20 21 24 / 74%);
+		--dm-glass-elevated: rgb(35 37 43 / 78%);
+		--dm-glass-highlight: rgb(255 255 255 / 7%);
+		--dm-shadow-xs: 0 1px 2px rgb(0 0 0 / 24%), inset 0 1px 0 rgb(255 255 255 / 4%);
+		--dm-shadow-sm: 0 4px 12px -2px rgb(0 0 0 / 32%), inset 0 1px 0 rgb(255 255 255 / 5%);
+		--dm-shadow-md: 0 16px 36px -12px rgb(0 0 0 / 48%), inset 0 1px 0 rgb(255 255 255 / 6%);
+		--dm-shadow-lg: 0 28px 64px -16px rgb(0 0 0 / 58%), inset 0 1px 0 rgb(255 255 255 / 7%);
+
+		color-scheme: dark;
+	}
+}
+
+/* 降低透明度：改为实底，保障阅读清晰度 */
+@media (prefers-reduced-transparency: reduce) {
+	:root,
+	:root[data-theme='dark'] {
+		--dm-glass-bg: var(--dm-canvas);
+		--dm-glass-elevated: var(--dm-surface);
+	}
+}
+
+/* 增强对比度：强化边框与次级文本对比 */
+@media (prefers-contrast: more) {
+	:root {
+		--dm-hairline: #b8bcc8;
+		--dm-ink-secondary: #34363f;
+		--dm-ink-muted: #525563;
+		--dm-accent: #0f5be0;
+		--dm-accent-border: #5e98ff;
+	}
+	:root[data-theme='dark'] {
+		--dm-hairline: #545968;
+		--dm-ink-secondary: #d4d7e0;
+		--dm-ink-muted: #a9adba;
+		--dm-accent: #6aa1ff;
+		--dm-accent-border: #6aa1ff;
+	}
+}

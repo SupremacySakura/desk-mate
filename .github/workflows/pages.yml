@@ -1,0 +1,90 @@
+name: Deploy DeskMate website to GitHub Pages
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'website/**'
+      - '.github/workflows/pages.yml'
+      - 'shared/icons/svg/**'
+  pull_request:
+    paths:
+      - 'website/**'
+      - '.github/workflows/pages.yml'
+      - 'shared/icons/svg/**'
+  release:
+    types: [published]
+  workflow_dispatch:
+
+# Pages deployments are serialized and never cancelled mid-flight so a
+# published release is always reflected by the last completed deployment.
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build website
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: website/package-lock.json
+
+      - name: Verify Quiet Glyph sync
+        run: |
+          python3 scripts/generate-android-icons.py --check
+          python3 scripts/generate-harmonyos-glyphs.py --check
+          python3 scripts/generate-windows-glyphs.py --check
+
+      - name: Install dependencies
+        working-directory: website
+        run: npm ci
+
+      - name: Sync brand assets and icons
+        working-directory: website
+        run: node scripts/sync-assets.mjs
+
+      - name: Sync latest release data
+        working-directory: website
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        # Best-effort: the script never fails the build and falls back to
+        # website/src/data/release-fallback.json when the API is unavailable.
+        run: node scripts/sync-release-data.mjs
+
+      - name: Build site
+        working-directory: website
+        run: npm run build
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: website/dist
+
+  deploy:
+    name: Deploy to GitHub Pages
+    needs: build
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy Pages artifact
+        id: deployment
+        uses: actions/deploy-pages@v4
