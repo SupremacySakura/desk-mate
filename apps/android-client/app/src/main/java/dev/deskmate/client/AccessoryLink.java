@@ -209,7 +209,7 @@ final class AccessoryLink {
             return;
         }
         final UsbAccessory accessory = accessories[0];
-        hostSerial = accessory.getSerial() != null ? accessory.getSerial().trim() : "";
+        hostSerial = "";
         hostDescription = accessory.getDescription() != null ? accessory.getDescription().trim() : "";
         if (!manager.hasPermission(accessory)) {
             if (permissionPending) {
@@ -226,6 +226,8 @@ final class AccessoryLink {
             return;
         }
         try {
+            final String serial = accessory.getSerial();
+            hostSerial = serial != null ? serial.trim() : "";
             descriptor = manager.openAccessory(accessory);
         } catch (SecurityException error) {
             retryRequired = true;
