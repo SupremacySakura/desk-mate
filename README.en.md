@@ -15,6 +15,9 @@
 
 [简体中文](./README.md) | English
 
+  <br />
+  <b>📱 The HarmonyOS NEXT client <code>v1.16.0</code> is now live on Huawei AppGallery — HarmonyOS tablet/phone users can search for <code>桌伴副屏</code> in AppGallery and install it directly, no re-signing or DevEco Studio required.</b>
+
 </div>
 
 ---
@@ -93,6 +96,8 @@ DeskMate splits transport-agnostic protocol state from platform-native I/O, enco
 
 > **💡 Prefer ready-to-run binaries?**
 > Download prebuilt packages directly from GitHub Releases below. If you'd like to build or customize from source with an AI coding agent (**Antigravity**, **Claude Code**, **Cursor**, **Codex**), simply point it to `https://github.com/SupremacySakura/desk-mate`.
+>
+> **📱 HarmonyOS users**: the HarmonyOS NEXT client **`v1.16.0` is now available on Huawei AppGallery** — just search **`桌伴副屏`** in AppGallery and install it directly, with no manual re-signing and no DevEco Studio setup.
 
 ### Option A: Download Prebuilt Releases (Fastest)
 
@@ -109,8 +114,9 @@ Download the latest artifacts from [**GitHub Releases**](https://github.com/Supr
    - ⚠️ **Required First-Time Setup on Windows**: Complete both **[Step 1: Zadig WinUSB Driver](#step-1-install-usb-aoa-winusb-driver-via-zadig)** and **[Step 2: Parsec VDD Virtual Display Driver](#step-2-install-parsec-vdd-for-standalone-virtual-extended-displays)** below (you can also launch both bundled tools directly from the **Launch Zadig / Install Driver** buttons in DeskMate's UI).
 3. **Android Client (`DeskMate-v*-android.apk`)** *(Ready to install)*
    - Download `DeskMate-v*-android.apk` directly onto your Android 8.0+ tablet or phone and install it (supports `arm64-v8a` hardware & `x86_64` emulators; no USB debugging or Android Studio required).
-4. **HarmonyOS Client (`DeskMate-v*-harmonyos-unsigned.hap`)**
-   - HarmonyOS NEXT does **not** allow installing unsigned `.hap` packages directly. Download `-unsigned.hap` to skip DevEco Studio compilation, **re-sign it with your Huawei debug certificate** bound to your device UDID (`hap-sign-tool` or community re-signing tools), and install via `hdc install`, or build directly in DevEco Studio (Option B).
+4. **HarmonyOS Client (HarmonyOS NEXT)**
+   - **Huawei AppGallery (Recommended)**: the HarmonyOS NEXT client **`v1.16.0` is now available on Huawei AppGallery** under the name **`桌伴副屏`**. HarmonyOS NEXT tablet and phone users can simply open **Huawei AppGallery**, search **`桌伴副屏`**, and install it directly — no manual re-signing and no DevEco Studio required.
+   - **Developer / offline alternative (`DeskMate-v*-harmonyos-unsigned.hap`)**: HarmonyOS NEXT does **not** allow installing unsigned `.hap` packages directly. Download `-unsigned.hap` to skip DevEco Studio compilation, **re-sign it with your Huawei debug certificate** bound to your device UDID (`hap-sign-tool` or community re-signing tools), and install via `hdc install`, or build directly in DevEco Studio (Option B).
 
 ---
 
@@ -154,7 +160,8 @@ Windows has no built-in user-space API equivalent to macOS `CGVirtualDisplay`. W
 - **Mac Host**: macOS 15.0+, Xcode Command Line Tools (`xcode-select --install`), Homebrew [`libusb`](https://formulae.brew.sh/formula/libusb)
 - **Windows Host**: Windows 10/11 (x64), Visual Studio 2022 (Desktop C++ & Windows SDK 10.0.22621+) + CMake 3.20+ + `vcpkg install libusb:x64-windows` (or `apps/windows-host/build-portable.ps1` with portable `llvm-mingw` + `libusb-1.0.30`)
 - **Android Client**: Android SDK 35 & NDK 27+ (offline script needs no Gradle/Maven network access), USB-C data cable
-- **HarmonyOS Client**: HarmonyOS NEXT (`compatibleSdkVersion 6.1.1(24)` / `targetSdkVersion 26.0.0`), **DevEco Studio** (for building & signing the `.hap`), USB-C data cable
+- **HarmonyOS Client**: HarmonyOS NEXT (`compatibleSdkVersion 6.1.1(24)` / `targetSdkVersion 26.0.0`), **DevEco Studio** (only needed for building & signing the `.hap` from source), USB-C data cable
+  > Regular users do not need DevEco Studio: just search **`桌伴副屏`** in **Huawei AppGallery** to install the live `v1.16.0` client (see Option A above).
 
 #### 1. Clone & Build Desktop Host
 

@@ -12,7 +12,15 @@ HarmonyOS NEXT 客户端以 USB Accessory（AOA）接收 macOS / Windows 主机�
 
 ## 安装方式
 
-### 方式一：重签 Release 提供的未签名 HAP
+### 方式一：华为应用市场直接安装（推荐）
+
+`v1.16.0` 已上架 **华为应用市场**：在鸿蒙平板或手机上打开 **华为应用市场**，搜索 **「桌伴副屏」** 直接安装即可。
+
+- 支持 **平板与手机**（`tablet` + `phone`），应用名称 `桌伴副屏`，包名 `com.supremacy.deskmate`
+- **无需重签、无需安装 DevEco Studio**，也无需开启 USB 调试
+- 应用**不申请任何网络权限**：画面与触控仅在本地 USB 连接中实时处理
+
+### 方式二：重签 Release 提供的未签名 HAP
 
 HarmonyOS NEXT **不支持直接安装未签名 `.hap`**。Release 提供的 `DeskMate-v*-harmonyos-unsigned.hap` 目的是省去安装 DevEco Studio 与编译 C++ 原生代码的步骤：
 
@@ -23,7 +31,7 @@ $HDC install entry-default-signed.hap
 
 重签需要你自己的华为调试证书（绑定设备 UDID），可用 `hap-sign-tool` 或常用鸿蒙重签工具。
 
-### 方式二：DevEco Studio 直接运行
+### 方式三：DevEco Studio 直接运行
 
 1. 用 DevEco Studio 打开 `apps/harmonyos-client`。
 2. 用 USB 数据线连接鸿蒙平板或手机（确保设备已开启开发者模式 / USB 调试）。

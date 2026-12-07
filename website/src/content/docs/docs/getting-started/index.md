@@ -31,7 +31,7 @@ description: 桌伴副屏（DeskMate）四端系统要求、下载选择与三�
 | macOS Intel | `DeskMate-v*-macos-x86_64.dmg`（另有同名 `.zip`） | 缺失 HEVC 硬编的机型会自动回退到 H.264 |
 | Windows | `DeskMate-v*-windows-x64.zip` | 解压后直接运行静态链接的 `桌伴副屏.exe` |
 | Android | `DeskMate-v*-android.apk` | 下载即装，无需开启 USB 调试 |
-| HarmonyOS NEXT | `DeskMate-v*-harmonyos-unsigned.hap` | 需用你自己的调试证书重签后安装，或用 DevEco Studio 直接运行 |
+| HarmonyOS NEXT | **华为应用市场搜索「桌伴副屏」直接安装（`v1.16.0` 已上架，推荐）**；另有 `DeskMate-v*-harmonyos-unsigned.hap` | 应用市场一键安装，无需重签或 DevEco Studio；未签名 `.hap` 仅供需要离线重签 / 源码定制的开发者 |
 
 每个产物都附带 `.sha256` 校验文件；落地页的下载中心可以直接展开并复制 SHA-256。
 
@@ -43,9 +43,15 @@ description: 桌伴副屏（DeskMate）四端系统要求、下载选择与三�
 xattr -dr com.apple.quarantine "/Applications/桌伴副屏.app"
 ```
 
-### HarmonyOS NEXT 未签名包
+### HarmonyOS NEXT 安装方式
 
-HarmonyOS NEXT **不支持直接安装未签名的 `.hap`**。提供未签名包是为了省去安装 DevEco Studio 与编译 C++ 原生代码的步骤：
+**华为应用市场搜索「桌伴副屏」直接安装（`v1.16.0` 已上架，推荐）**
+
+鸿蒙平板与手机用户直接打开设备上的 **华为应用市场**，搜索 **「桌伴副屏」** 一键安装即可（应用名称 `桌伴副屏`，包名 `com.supremacy.deskmate`），无需手动重签，也无需安装 DevEco Studio。
+
+**未签名 `.hap` 重签安装（开发者 / 离线备选）**
+
+HarmonyOS NEXT **不支持直接安装未签名的 `.hap`**。Release 提供的 `DeskMate-v*-harmonyos-unsigned.hap` 是为了省去安装 DevEco Studio 与编译 C++ 原生代码的步骤：
 
 1. 用你自己的华为调试证书（绑定设备 UDID），通过 `hap-sign-tool` 或常用鸿蒙重签工具重签；
 2. `hdc install` 安装到设备；

@@ -3,6 +3,8 @@
 产品端设备应用（华为应用市场上架名称：**桌伴副屏**）：以 USB Accessory（AOA）接收 Mac / Windows 主机发来的视频分片，解码到
 `XComponent` Surface 显示，并把触控事件回传给 Host。
 
+> **✅ `v1.16.0` 已上架华为应用市场**：日常使用推荐直接在 **华为应用市场** 搜索 **「桌伴副屏」** 安装（支持 HarmonyOS NEXT 平板与手机）。下文的 `hvigorw` / `hdc install` / DevEco Studio 仅用于本地开发、调试与自定义构建。
+
 - Bundle：`com.supremacy.deskmate`
 - 目标设备：`tablet`、`phone`（首发支持平板与手机；平板实测 MatePad Pro `MRDI-W00`，OpenHarmony 7.0.0.111 / API 26）
 
@@ -27,6 +29,10 @@ export PATH="$JAVA_HOME/bin:$PATH"
 装真机时请在 DevEco Studio 里用自己的签名配置构建，或用本地临时配置签名后再安装。
 
 ## 安装与运行
+
+**日常使用（推荐）**：打开设备上的 **华为应用市场**，搜索 **「桌伴副屏」** 直接安装已上架的 `v1.16.0` 客户端，无需重签，也无需安装 DevEco Studio。
+
+**本地开发 / 调试 / 自定义构建**（需自行签名安装）：
 
 ```sh
 HDC=/Applications/DevEco-Studio.app/Contents/sdk/default/openharmony/toolchains/hdc

@@ -15,6 +15,9 @@
 
 简体中文 | [English](./README.en.md)
 
+  <br />
+  <b>📱 HarmonyOS NEXT 客户端 <code>v1.16.0</code> 已上架华为应用市场 —— 鸿蒙平板 / 手机用户可直接在华为应用市场搜索「桌伴副屏」安装，无需重签或安装 DevEco Studio。</b>
+
 </div>
 
 ---
@@ -92,6 +95,8 @@ DeskMate 将与操作系统无关的协议状态机、调度器和恢复逻辑�
 
 > **💡 觉得手动编译太复杂？**
 > 推荐直接下载下方对应平台的预编译安装包；若需从源码定制，也可以把本仓库地址（`https://github.com/SupremacySakura/desk-mate`）交给你的 AI 编程助手（如 **Antigravity**、**Claude Code**、**Cursor**、**Codex**）协助拉取构建。
+>
+> **📱 鸿蒙用户看这里**：HarmonyOS NEXT 客户端 **`v1.16.0` 已上架华为应用市场**，直接在 **华为应用市场** 搜索 **「桌伴副屏」** 即可一键安装，无需手动重签，也无需安装 DevEco Studio。
 
 ### 方式一：直接下载预编译安装包（推荐）
 
@@ -108,9 +113,10 @@ DeskMate 将与操作系统无关的协议状态机、调度器和恢复逻辑�
    - ⚠️ **Windows 首次使用必看**：请按下方 **[Windows 端首次配置指南（Zadig + Parsec VDD）](#windows-端首次配置指南必读)** 完成 **Zadig 安装 WinUSB 驱动** 与 **Parsec VDD 虚拟屏驱动安装**（也可直接在工作台界面点击 **「启动 Zadig」/「安装驱动」** 一键调起内置工具）。
 3. **Android 端（`DeskMate-v*-android.apk`）** *（下载即装）*
    - 直接下载 `.apk` 到 Android 8.0+ 平板或手机安装即可使用（内置 `arm64-v8a` 真机与 `x86_64` 架构，无需配置 Android Studio 或开启 USB 调试）。
-4. **鸿蒙端（`DeskMate-v*-harmonyos-unsigned.hap`）**
-   - HarmonyOS NEXT 系统**不支持直接安装未签名的 `.hap`**；提供未签名包是为了省去安装 DevEco Studio 与编译 C++ 原生代码的步骤。
-   - 下载后请使用你自己的华为调试证书（绑定设备 UDID），通过 `hap-sign-tool` 或常用鸿蒙重签工具重签后 `hdc install` 安装，或直接按下方「方式二」在 DevEco Studio 中一键运行安装。
+4. **鸿蒙端（HarmonyOS NEXT）**
+   - **华为应用市场直接安装（推荐）**：HarmonyOS NEXT 客户端 **`v1.16.0` 已上架华为应用市场**。鸿蒙平板 / 手机用户可直接前往 **华为应用市场** 搜索 **「桌伴副屏」** 一键安装，无需手动重签，也无需安装或配置 DevEco Studio。
+   - **开发者 / 离线备选（`DeskMate-v*-harmonyos-unsigned.hap`）**：HarmonyOS NEXT 系统**不支持直接安装未签名的 `.hap`**；提供未签名包是为了省去安装 DevEco Studio 与编译 C++ 原生代码的步骤。
+   - 需要重签时，请使用你自己的华为调试证书（绑定设备 UDID），通过 `hap-sign-tool` 或常用鸿蒙重签工具重签后 `hdc install` 安装，或直接按下方「方式二」在 DevEco Studio 中一键运行安装。
 
 ---
 
@@ -148,7 +154,8 @@ Windows 没有像 macOS `CGVirtualDisplay` 那样的系统级用户态虚拟显�
 - **Mac 端**：macOS 15.0+、Xcode 命令行工具（`xcode-select --install`）、Homebrew 安装 [`libusb`](https://formulae.brew.sh/formula/libusb)
 - **Windows 端**：Windows 10/11 (x64)、Visual Studio 2022（Desktop C++ & Windows SDK 10.0.22621+）+ CMake 3.20+ + `vcpkg install libusb:x64-windows`（或无 VS 环境直接使用 `apps/windows-host/build-portable.ps1` + `llvm-mingw` + `libusb-1.0.30`）
 - **Android 设备端**：Android SDK 35 与 NDK 27+（离线脚本不依赖 Gradle / Maven 网络），支持数据传输的 USB-C 数据线
-- **鸿蒙设备端**：HarmonyOS NEXT（`compatibleSdkVersion 6.1.1(24)` / `targetSdkVersion 26.0.0`）、**DevEco Studio**（用于签名安装客户端 `.hap`）、支持数据传输的 USB-C 数据线
+- **鸿蒙设备端**：HarmonyOS NEXT（`compatibleSdkVersion 6.1.1(24)` / `targetSdkVersion 26.0.0`）、**DevEco Studio**（仅从源码构建与签名安装客户端 `.hap` 时需要）、支持数据传输的 USB-C 数据线
+  > 普通用户无需安装 DevEco Studio：直接在 **华为应用市场** 搜索 **「桌伴副屏」** 即可安装已上架的 `v1.16.0` 客户端（见上方「方式一」）。
 
 #### 第一步：克隆仓库并构建桌面主控端
 
