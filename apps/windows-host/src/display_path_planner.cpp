@@ -98,29 +98,12 @@ DisplayPathPlan plan_display_path_activation(
     return plan;
   }
 
-  // QDC_ALL_PATHS returns the Cartesian product of (sourceId x targetId), so a
-  // single virtual target appears multiple times (including inactive rows for a
-  // target that is already active on another source). Track active targets so
-  // each inactive virtual target is activated at most once.
-  std::unordered_set<std::string> active_targets;
-  for (const auto& path : plan.paths) {
-    if (path.active) {
-      active_targets.insert(adapter_text(path.address) + "|" +
-                            std::to_string(path.address.target_id));
-    }
-  }
-
   // Activate only inactive virtual targets. Inactive physical panels (for
   // example the laptop panel the user turned off with "Second screen only")
   // are left exactly as they are.
   for (auto& path : plan.paths) {
     if (path.active || !path.target_available ||
         path.kind != DisplayPathKind::Virtual) {
-      continue;
-    }
-    const std::string target_key = adapter_text(path.address) + "|" +
-                                   std::to_string(path.address.target_id);
-    if (active_targets.count(target_key) != 0) {
       continue;
     }
     // QDC_ALL_PATHS reports garbage source ids/adapters for inactive paths.
@@ -145,7 +128,6 @@ DisplayPathPlan plan_display_path_activation(
     path.active = true;
     path.source_mode_index = kDisplayPathModeIndexInvalid;
     path.target_mode_index = kDisplayPathModeIndexInvalid;
-    active_targets.insert(target_key);
     plan.changed = true;
     plan.log.push_back("激活虚拟屏目标 target=" +
                        std::to_string(path.address.target_id) + " adapter=" +

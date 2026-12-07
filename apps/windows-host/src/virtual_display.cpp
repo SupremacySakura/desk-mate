@@ -1215,16 +1215,12 @@ std::uintptr_t VirtualDisplayManager::create_display(std::uint64_t link_id,
         std::string topo_post;
         if (ensure_extended_topology(topo_post, false) && !topo_post.empty()) {
           log_out += "；" + topo_post;
-          if (const auto refreshed = enumerate_monitors();
-              !refreshed.empty()) {
-            if (const MonitorInfo* resolved = find_monitor_by_identity(
-                    refreshed, created_info.adapter_low,
-                    created_info.adapter_high, created_info.target_id, new_name,
-                    new_handle);
-                resolved != nullptr && resolved->is_virtual) {
-              new_handle = resolved->handle;
-              new_name = resolved->name;
-              created_info = *resolved;
+          if (!new_name.empty()) {
+            for (const auto& m : enumerate_monitors()) {
+              if (m.is_virtual && m.name == new_name) {
+                new_handle = m.handle;
+                break;
+              }
             }
           }
         }
@@ -1315,16 +1311,12 @@ std::uintptr_t VirtualDisplayManager::create_display(std::uint64_t link_id,
         std::string topo_post;
         if (ensure_extended_topology(topo_post, false) && !topo_post.empty()) {
           log_out += "；" + topo_post;
-          if (const auto refreshed = enumerate_monitors();
-              !refreshed.empty()) {
-            if (const MonitorInfo* resolved = find_monitor_by_identity(
-                    refreshed, created_info.adapter_low,
-                    created_info.adapter_high, created_info.target_id, new_name,
-                    new_handle);
-                resolved != nullptr && resolved->is_virtual) {
-              new_handle = resolved->handle;
-              new_name = resolved->name;
-              created_info = *resolved;
+          if (!new_name.empty()) {
+            for (const auto& m : enumerate_monitors()) {
+              if (m.is_virtual && m.name == new_name) {
+                new_handle = m.handle;
+                break;
+              }
             }
           }
         }
