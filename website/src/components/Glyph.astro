@@ -1,0 +1,44 @@
+---
+/**
+ * Quiet Glyph 图标组件。
+ *
+ * 几何数据来自 `shared/icons/svg/*.svg`，由 `scripts/sync-assets.mjs`
+ * 同步到 `glyphs.json`。这里只渲染 inner markup，因此颜色永远是
+ * `currentColor`，描边固定 1.5px 圆头 —— 与四端原生实现保持一致。
+ *
+ * 绝不使用 emoji 或 Unicode 符号充当 UI 图标。
+ */
+import glyphs from './icons/glyphs.json';
+
+interface Props {
+	name: keyof typeof glyphs;
+	size?: number | string;
+	class?: string;
+	label?: string;
+	strokeWidth?: number;
+}
+
+const { name, size = 20, class: className, label, strokeWidth = 1.5 } = Astro.props;
+const markup = glyphs[name];
+
+if (!markup) {
+	throw new Error(`[Glyph] 未找到 Quiet Glyph 图标：${String(name)}`);
+}
+const dimension = typeof size === 'number' ? `${size}` : size;
+---
+
+<svg
+	class={className}
+	width={dimension}
+	height={dimension}
+	viewBox="0 0 24 24"
+	fill="none"
+	stroke="currentColor"
+	stroke-width={strokeWidth}
+	stroke-linecap="round"
+	stroke-linejoin="round"
+	aria-hidden={label ? undefined : 'true'}
+	role={label ? 'img' : undefined}
+	aria-label={label}
+	set:html={markup}
+/>

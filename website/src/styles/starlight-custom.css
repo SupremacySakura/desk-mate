@@ -1,0 +1,262 @@
+/*
+ * Starlight 定制：把文档门户对齐到 DeskMate Quiet Squircle 视觉体系。
+ * 只覆盖颜色 / 字体 / 圆角 / 细线，不改变 Starlight 的布局与可访问性结构。
+ */
+
+@import "./tokens.css";
+
+/*
+ * 注意：本文件**故意不使用 `@layer`**。
+ *
+ * Starlight 的全部自带样式都声明在 `starlight.*` 级联层里，而 `customCss`
+ * 会被注入到这些层的 `@layer` 顺序声明**之前**。若把覆写也写进同名层，
+ * 同层内「后出现者胜」会让 Starlight 的默认规则反向覆盖本文件 —— 实测
+ * 表现为链接色变成默认蓝紫、tip 提示块渲染成紫色、侧栏底色丢失。
+ * 未分层（unlayered）样式在级联中永远优先于任何分层样式，因此这里保持
+ * 未分层，确保 Quiet Squircle 调色板 100% 生效。
+ */
+
+:root,
+::backdrop {
+  /* 字体 */
+  --sl-font: var(--dm-font-sans);
+  --sl-font-mono: var(--dm-font-mono);
+  --sl-line-height: 1.75;
+
+  /* 圆角 */
+  --sl-border-radius: 10px;
+
+  /* 颜色：把 Starlight 语义色映射到 Quiet Squircle */
+  --sl-color-accent-low: var(--dm-accent-soft);
+  --sl-color-accent: var(--dm-accent);
+  --sl-color-accent-high: var(--dm-accent);
+  --sl-color-text-accent: var(--dm-accent);
+  --sl-color-text: var(--dm-ink-secondary);
+  --sl-color-text-invert: var(--dm-accent-fg);
+  --sl-color-bg: var(--dm-canvas);
+  --sl-color-bg-nav: var(--dm-canvas);
+  --sl-color-bg-sidebar: var(--dm-canvas);
+  --sl-color-bg-inline-code: var(--dm-subtle);
+  --sl-color-bg-accent: var(--dm-accent);
+  --sl-color-hairline-light: var(--dm-hairline);
+  --sl-color-hairline: var(--dm-hairline);
+  --sl-color-hairline-shade: var(--dm-hairline);
+
+  --sl-color-white: var(--dm-ink);
+  --sl-color-gray-1: var(--dm-ink);
+  --sl-color-gray-2: var(--dm-ink-secondary);
+  --sl-color-gray-3: var(--dm-ink-muted);
+  --sl-color-gray-4: var(--dm-ink-muted);
+  --sl-color-gray-5: var(--dm-hairline);
+  --sl-color-gray-6: var(--dm-subtle);
+  --sl-color-gray-7: var(--dm-surface);
+  --sl-color-black: var(--dm-surface);
+
+  --sl-color-green: var(--dm-positive);
+  --sl-color-green-low: var(--dm-positive-soft);
+  --sl-color-green-high: var(--dm-positive);
+  --sl-color-orange: var(--dm-warning);
+  --sl-color-orange-low: var(--dm-warning-soft);
+  --sl-color-orange-high: var(--dm-warning);
+  --sl-color-red: var(--dm-danger);
+  --sl-color-red-low: var(--dm-danger-soft);
+  --sl-color-red-high: var(--dm-danger);
+  --sl-color-blue: var(--dm-accent);
+  --sl-color-blue-low: var(--dm-accent-soft);
+  --sl-color-blue-high: var(--dm-accent);
+
+  --sl-shadow-sm: none;
+  --sl-shadow-md: none;
+  --sl-shadow-lg: 0 25px 60px -20px rgb(0 0 0 / 35%);
+}
+
+:root[data-theme="light"] {
+  --sl-color-text-accent: var(--dm-accent);
+  --sl-color-text-invert: var(--dm-accent-fg);
+  --sl-color-bg-accent: var(--dm-accent);
+  --sl-color-hairline-light: var(--dm-hairline);
+  --sl-color-hairline: var(--dm-hairline);
+  --sl-color-hairline-shade: var(--dm-hairline);
+}
+
+/* 顶栏：Quiet Squircle 无阴影、细线分隔 */
+.header {
+  border-bottom: 1px solid var(--dm-hairline);
+  background-color: var(--dm-canvas);
+}
+
+.site-title {
+  color: var(--dm-ink);
+  font-weight: 650;
+  letter-spacing: -0.01em;
+}
+.site-title img {
+  height: 1.5rem;
+  width: 1.5rem;
+  border-radius: 6px;
+}
+
+/* 侧栏 */
+.sidebar-pane {
+  background-color: var(--dm-canvas);
+  border-inline-end: 1px solid var(--dm-hairline);
+}
+.sidebar-content {
+  padding-top: 1.25rem;
+}
+
+/* 标题层级：微紧缩字距，克制不花哨 */
+.sl-markdown-content h1,
+.sl-markdown-content h2,
+.sl-markdown-content h3,
+.sl-markdown-content h4 {
+  color: var(--dm-ink);
+  letter-spacing: -0.015em;
+  font-weight: 650;
+}
+.sl-markdown-content h1 {
+  font-size: clamp(1.75rem, 1.2rem + 1.4vw, 2.35rem);
+}
+
+/* 正文链接 */
+.sl-markdown-content a {
+  color: var(--dm-accent);
+  text-underline-offset: 3px;
+}
+
+/* 表格：细线 + 表面色，数字等宽 */
+.sl-markdown-content table {
+  border-collapse: separate;
+  border-spacing: 0;
+  border: 1px solid var(--dm-hairline);
+  border-radius: var(--dm-radius-md);
+  overflow: hidden;
+}
+.sl-markdown-content th {
+  background-color: var(--dm-subtle);
+  color: var(--dm-ink);
+  font-weight: 600;
+}
+.sl-markdown-content th,
+.sl-markdown-content td {
+  border-bottom: 1px solid var(--dm-hairline);
+}
+.sl-markdown-content tr:last-child td {
+  border-bottom: 0;
+}
+
+/* 行内代码 */
+.sl-markdown-content code:not(pre code) {
+  background-color: var(--dm-subtle);
+  border: 1px solid var(--dm-hairline);
+  border-radius: 6px;
+  padding: 0.1em 0.35em;
+  color: var(--dm-ink);
+  font-family: var(--dm-font-mono);
+}
+
+/* 分页按钮 */
+.pagination-links a {
+  border: 1px solid var(--dm-hairline);
+  border-radius: var(--dm-radius-md);
+  background-color: var(--dm-surface);
+  transition:
+    border-color 160ms var(--dm-ease-out),
+    transform 160ms var(--dm-ease-out);
+}
+.pagination-links a:hover {
+  border-color: var(--dm-accent-border);
+}
+.pagination-links a:active {
+  transform: scale(0.97);
+}
+
+/* 侧栏当前页：凹槽轨道 + 强调色文字（Quiet Squircle 无描边选中） */
+.sidebar-content a[aria-current="page"],
+.sidebar-content a[aria-current="true"] {
+  background-color: var(--dm-accent-soft);
+  color: var(--dm-accent);
+  border-radius: 8px;
+  font-weight: 600;
+}
+
+/*
+	 * 提示块：细线 + 语义柔和底色。
+	 */
+.starlight-aside {
+  border-radius: var(--dm-radius-md);
+  border: 1px solid var(--dm-hairline);
+  border-inline-start-width: 1px;
+  background-color: var(--dm-surface);
+  color: var(--dm-ink-secondary);
+}
+.starlight-aside--note {
+  --sl-color-asides-text-accent: var(--dm-accent);
+  --sl-color-asides-border: var(--dm-accent-border);
+  border-color: var(--dm-accent-border);
+  background-color: var(--dm-accent-soft);
+}
+.starlight-aside--tip {
+  --sl-color-asides-text-accent: var(--dm-positive);
+  --sl-color-asides-border: var(--dm-positive-border);
+  border-color: var(--dm-positive-border);
+  background-color: var(--dm-positive-soft);
+}
+.starlight-aside--caution {
+  --sl-color-asides-text-accent: var(--dm-warning);
+  --sl-color-asides-border: var(--dm-warning-border);
+  border-color: var(--dm-warning-border);
+  background-color: var(--dm-warning-soft);
+}
+.starlight-aside--danger {
+  --sl-color-asides-text-accent: var(--dm-danger);
+  --sl-color-asides-border: var(--dm-danger-border);
+  border-color: var(--dm-danger-border);
+  background-color: var(--dm-danger-soft);
+}
+.starlight-aside__title {
+  color: var(--sl-color-asides-text-accent);
+}
+.starlight-aside__content a {
+  color: var(--dm-accent);
+}
+
+/* 搜索框：胶囊 + 细线 */
+button[data-open-modal] {
+  border: 1px solid var(--dm-hairline);
+  border-radius: var(--dm-radius-pill);
+  background-color: var(--dm-surface);
+  color: var(--dm-ink-secondary);
+  transition:
+    border-color 160ms var(--dm-ease-out),
+    color 160ms var(--dm-ease-out);
+}
+button[data-open-modal]:hover {
+  border-color: var(--dm-accent-border);
+  color: var(--dm-ink);
+}
+
+/* 主题选择器 */
+.starlight-select select {
+  border: 1px solid var(--dm-hairline);
+  border-radius: var(--dm-radius-pill);
+  background-color: var(--dm-surface);
+  color: var(--dm-ink-secondary);
+}
+
+/* 移动端菜单按钮 */
+button[aria-expanded] {
+  border-radius: 10px;
+}
+
+/* 尊重「减弱动态效果」：只保留不涉及位移的透明度过渡 */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

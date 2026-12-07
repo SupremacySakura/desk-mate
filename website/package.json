@@ -1,0 +1,21 @@
+{
+  "name": "deskmate-website",
+  "type": "module",
+  "version": "1.0.0",
+  "private": true,
+  "description": "桌伴副屏（DeskMate）官方中文宣传站与在线文档门户（Astro + Starlight）",
+  "scripts": {
+    "sync:assets": "node scripts/sync-assets.mjs",
+    "sync:release": "node scripts/sync-release-data.mjs",
+    "predev": "node scripts/sync-assets.mjs",
+    "dev": "astro dev",
+    "prebuild": "node scripts/sync-assets.mjs",
+    "build": "astro build",
+    "preview": "astro preview",
+    "astro": "astro"
+  },
+  "dependencies": {
+    "@astrojs/starlight": "^0.34.4",
+    "astro": "^5.6.1"
+  }
+}

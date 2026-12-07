@@ -1,0 +1,82 @@
+---
+title: 快速上手
+description: 桌伴副屏（DeskMate）四端系统要求、下载选择与三步连接流程。
+---
+
+桌伴副屏（DeskMate）通过一根 USB-C 数据线，把 HarmonyOS NEXT 与 Android 平板 / 手机变成 macOS 与 Windows 的独立扩展副屏。
+全链路走 **USB-C AOA（Android Open Accessory）双向 Bulk 通道**：不依赖 Wi-Fi、不需要联网，移动端也不申请任何网络权限。
+
+:::tip[最快路径]
+先在 [下载中心](/desk-mate/#download) 取对应平台的预编译安装包，再按下文三步连接即可；只有需要定制或二次开发时才需要从源码编译。
+:::
+
+## 1. 系统要求
+
+| 平台 | 角色 | 最低要求 | 备注 |
+| --- | --- | --- | --- |
+| **macOS** | 主控端 | macOS 15.0+（Apple Silicon `arm64` / Intel `x86_64` 双架构） | 安装包已内置 `libusb`，无需安装 Xcode 或 Homebrew |
+| **Windows** | 主控端 | Windows 10 / 11（x64） | 压缩包内置 `zadig-2.9.exe`、`parsec-vdd-0.45.0.0-setup.exe` 与 `wdi-bind.exe` |
+| **HarmonyOS NEXT** | 客户端 | `compatibleSdkVersion 6.1.1(24)` / `targetSdkVersion 26.0.0` | 平板与手机均可；平板实测 MatePad Pro `MRDI-W00` |
+| **Android** | 客户端 | Android 8.0+（`minSdk 26` / `targetSdk 35`） | APK 内置 `arm64-v8a` 真机与 `x86_64` 架构 |
+
+线材要求：**支持数据传输的 USB-C 数据线**（仅充电线无法建立 AOA 链路）。多设备并接时建议直接接主机 USB 口，或使用供电充足的 USB 3.0 Hub。
+
+## 2. 下载选择
+
+所有产物都发布在 [GitHub Releases](https://github.com/SupremacySakura/desk-mate/releases/latest)。
+
+| 平台 | 产物 | 说明 |
+| --- | --- | --- |
+| macOS Apple Silicon | `DeskMate-v*-macos-arm64.dmg`（另有同名 `.zip` 自动更新包） | 双击 `.dmg` 后把 **桌伴副屏.app** 拖入「应用程序」 |
+| macOS Intel | `DeskMate-v*-macos-x86_64.dmg`（另有同名 `.zip`） | 缺失 HEVC 硬编的机型会自动回退到 H.264 |
+| Windows | `DeskMate-v*-windows-x64.zip` | 解压后直接运行静态链接的 `桌伴副屏.exe` |
+| Android | `DeskMate-v*-android.apk` | 下载即装，无需开启 USB 调试 |
+| HarmonyOS NEXT | `DeskMate-v*-harmonyos-unsigned.hap` | 需用你自己的调试证书重签后安装，或用 DevEco Studio 直接运行 |
+
+每个产物都附带 `.sha256` 校验文件；落地页的下载中心可以直接展开并复制 SHA-256。
+
+### macOS 首次启动解除隔离
+
+安装包使用本地临时签名（未经 Apple 公证）。首次启动如果提示「已损坏 / 无法验证开发者」，在终端执行一次：
+
+```bash
+xattr -dr com.apple.quarantine "/Applications/桌伴副屏.app"
+```
+
+### HarmonyOS NEXT 未签名包
+
+HarmonyOS NEXT **不支持直接安装未签名的 `.hap`**。提供未签名包是为了省去安装 DevEco Studio 与编译 C++ 原生代码的步骤：
+
+1. 用你自己的华为调试证书（绑定设备 UDID），通过 `hap-sign-tool` 或常用鸿蒙重签工具重签；
+2. `hdc install` 安装到设备；
+3. 或者直接按 [HarmonyOS 客户端指南](/desk-mate/docs/guides/harmonyos/) 在 DevEco Studio 中一键运行安装。
+
+仓库内 `apps/harmonyos-client/build-profile.json5` 保持 `"signingConfigs": []`，**签名材料与口令不入库**。
+
+## 3. 三步连接
+
+1. **插线连接** — 用 USB-C 数据线把平板 / 手机接到电脑，并在设备上打开「桌伴副屏」。
+2. **允许 USB 配件** — 设备弹出「是否允许访问 USB 配件」时点击 **允许**，AOA 双向 Bulk 通道随即建立。
+3. **自动创建虚拟扩展屏** — 桌面端握手完成后，为每台设备自动创建匹配其分辨率与刷新率的独立虚拟显示器，并按空闲方向无重叠排布（右 / 左 / 下 / 上）。
+
+将窗口拖入副屏即可使用。点击左侧 **拓扑布局图** 或设备卡片上的「右侧 / 左侧 / 上方 / 下方」按钮可随时调整屏幕位置。
+
+## 4. 系统权限与驱动
+
+- **macOS**：按界面引导授予 **屏幕录制权限**（`ScreenCaptureKit` 必需）与 **辅助功能权限**（反向触控必需）。详见 [macOS 主控端指南](/desk-mate/docs/guides/macos/)。
+- **Windows**：首次使用必须完成 **WinUSB 驱动绑定** 与 **Parsec VDD 虚拟屏驱动安装**。详见 [Windows 主控端指南](/desk-mate/docs/guides/windows/)。
+
+## 5. 连接后的常见入口
+
+- 桌面端左侧设备列表按「本机 / 在线 / 离线」分组；设备 `⋯` 菜单提供 **扩展 / 镜像 / 键鼠** 三态切换、**副屏方位**、**HiDPI 缩放 3 档** 与 **镜像源显示器**。
+- 设备端首页提供 **扩展副屏 / 镜像主屏 / 键盘与触控板** 三张工作模式卡片；全屏 HUD 可一键横竖屏翻转或热切到键鼠模式。
+- 客户端「设置」里可调输出分辨率、刷新率、画质模式与最高码率；全屏性能浮窗实时显示 Rx / Rd FPS、丢帧率、码率、USB RTT、硬解耗时与电量。
+
+## 下一步
+
+- [macOS 主控端指南](/desk-mate/docs/guides/macos/)
+- [Windows 主控端指南](/desk-mate/docs/guides/windows/)
+- [HarmonyOS NEXT 客户端指南](/desk-mate/docs/guides/harmonyos/)
+- [Android 客户端指南](/desk-mate/docs/guides/android/)
+- [显示与多屏拓扑](/desk-mate/docs/features/display-and-topology/)
+- [常见问题排查](/desk-mate/docs/guides/troubleshooting/)

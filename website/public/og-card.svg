@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630" role="img" aria-label="桌伴副屏 DeskMate">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#141518"/>
+      <stop offset="55%" stop-color="#1B1D23"/>
+      <stop offset="100%" stop-color="#23252B"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#2E7BFF"/>
+      <stop offset="100%" stop-color="#3D82FF"/>
+    </linearGradient>
+  </defs>
+  <rect width="1200" height="630" fill="url(#bg)"/>
+  <g opacity="0.5">
+    <circle cx="1060" cy="96" r="220" fill="none" stroke="#2E313A" stroke-width="1.5"/>
+    <circle cx="1060" cy="96" r="150" fill="none" stroke="#2E313A" stroke-width="1.5"/>
+  </g>
+  <g transform="translate(88 96)">
+    <rect x="0" y="0" width="96" height="96" rx="26" fill="#23252B" stroke="#2E313A" stroke-width="1.5"/>
+    <g transform="translate(24 24) scale(2)" fill="none" stroke="#F4F4F6" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+      <rect x="3" y="4.5" width="18" height="13" rx="2.5"/>
+      <path d="M12 17.5v3"/>
+      <path d="M9 20.5h6"/>
+    </g>
+  </g>
+  <text x="88" y="272" font-family="-apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="76" font-weight="700" fill="#F4F4F6">桌伴副屏 DeskMate</text>
+  <text x="88" y="344" font-family="-apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="34" font-weight="500" fill="#A3A6B1">一根 USB-C 线 · 把鸿蒙 / Android 平板变成 120Hz 独立扩展副屏</text>
+  <g transform="translate(88 402)">
+    <rect x="0" y="0" width="424" height="64" rx="18" fill="#1D2B45" stroke="#2D4775" stroke-width="1.5"/>
+    <text x="28" y="41" font-family="ui-monospace, 'SF Mono', Menlo, monospace" font-size="24" font-weight="600" fill="#3D82FF">120 FPS · HEVC · USB AOA</text>
+  </g>
+  <g transform="translate(536 402)">
+    <rect x="0" y="0" width="336" height="64" rx="18" fill="#162B23" stroke="#234A3B" stroke-width="1.5"/>
+    <text x="28" y="41" font-family="ui-monospace, 'SF Mono', Menlo, monospace" font-size="24" font-weight="600" fill="#36CF8E">零网络权限 · 本地链路</text>
+  </g>
+  <rect x="88" y="528" width="1024" height="3" rx="1.5" fill="url(#accent)"/>
+  <text x="88" y="578" font-family="ui-monospace, 'SF Mono', Menlo, monospace" font-size="24" fill="#727580">macOS · Windows  ⇄  HarmonyOS NEXT · Android</text>
+</svg>
