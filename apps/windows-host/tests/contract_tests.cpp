@@ -1080,6 +1080,36 @@ void test_display_path_activation_planner() {
   };
   plan = plan_display_path_activation(extended, true);
   CHECK(!plan.changed);
+
+  // QDC_ALL_PATHS returns Cartesian (source x target) rows for each adapter.
+  // An inactive virtual target listed across multiple sources must only be
+  // activated once, and an already-active virtual target must not be activated
+  // a second time via its other inactive source rows.
+  std::vector<DisplayPathState> cartesian_inactive{
+      make_path(1, 10, 0, true, DisplayPathKind::Physical),
+      make_path(2, 20, 0, false, DisplayPathKind::Virtual),
+      make_path(2, 20, 1, false, DisplayPathKind::Virtual),
+      make_path(2, 20, 2, false, DisplayPathKind::Virtual),
+  };
+  plan = plan_display_path_activation(cartesian_inactive, true);
+  CHECK(plan.changed);
+  int active_virtuals = 0;
+  for (const auto& p : plan.paths) {
+    if (p.kind == DisplayPathKind::Virtual && p.active) {
+      ++active_virtuals;
+    }
+  }
+  CHECK(active_virtuals == 1);
+
+  std::vector<DisplayPathState> cartesian_already_active{
+      make_path(1, 10, 0, true, DisplayPathKind::Physical),
+      make_path(2, 20, 0, true, DisplayPathKind::Virtual),
+      make_path(2, 20, 1, false, DisplayPathKind::Virtual),
+  };
+  plan = plan_display_path_activation(cartesian_already_active, true);
+  CHECK(!plan.changed);
+  CHECK(plan.paths[1].active);
+  CHECK(!plan.paths[2].active);
 }
 
 void test_monitor_identity_resolution() {
