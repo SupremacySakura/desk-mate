@@ -1,4 +1,5 @@
 #include "capture_encoder_internal.hpp"
+#include "deskmate/windows/color_convert.hpp"
 
 #ifdef _WIN32
 
@@ -12,6 +13,46 @@ namespace deskmate::windows {
 namespace capture_detail {
 
 using Microsoft::WRL::ComPtr;
+
+namespace {
+
+// Every media type the host produces is BT.709 limited-range (studio swing).
+// Declaring it explicitly stops the decoder from guessing "full range" and
+// expanding 16-235 samples to 0-255, which is what washed the Windows stream
+// out to lifted blacks and low contrast on the tablet.
+constexpr UINT32 kVideoNominalRange16_235 = MFNominalRange_16_235;
+constexpr UINT32 kVideoTransferMatrixBt709 = MFVideoTransferMatrix_BT709;
+constexpr UINT32 kVideoPrimariesBt709 = MFVideoPrimaries_BT709;
+constexpr UINT32 kVideoTransFunc709 = MFVideoTransFunc_709;
+
+void set_bt709_limited_color_attributes(IMFMediaType* type) {
+  type->SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, kVideoNominalRange16_235);
+  type->SetUINT32(MF_MT_YUV_MATRIX, kVideoTransferMatrixBt709);
+  type->SetUINT32(MF_MT_VIDEO_PRIMARIES, kVideoPrimariesBt709);
+  type->SetUINT32(MF_MT_TRANSFER_FUNCTION, kVideoTransFunc709);
+}
+
+// Some vendor MFTs reject media types carrying extended colour metadata on
+// SetOutputType / SetInputType even though the NV12 pixel layout is identical.
+// Clearing just the optional colour keys keeps encoder startup working; the
+// stream is still encoded from BT.709 limited NV12, only the in-band VUI hint
+// is lost, so log it loudly instead of silently degrading.
+void clear_bt709_color_attributes(IMFMediaType* type) {
+  type->DeleteItem(MF_MT_VIDEO_NOMINAL_RANGE);
+  type->DeleteItem(MF_MT_YUV_MATRIX);
+  type->DeleteItem(MF_MT_VIDEO_PRIMARIES);
+  type->DeleteItem(MF_MT_TRANSFER_FUNCTION);
+}
+
+void log_color_attribute_fallback(const char* direction, HRESULT hr) {
+  std::fprintf(stderr,
+               "[capture] %s SetType with BT.709 limited colour metadata "
+               "failed (%s); retrying without optional colour attributes\n",
+               direction, hex_hr(hr).c_str());
+  std::fflush(stderr);
+}
+
+}  // namespace
 
 bool try_configure_mft_types(IMFTransform* encoder, int width, int height,
                              double requested_fps, bool hevc, UINT32 bitrate,
@@ -66,8 +107,14 @@ bool try_configure_mft_types(IMFTransform* encoder, int width, int height,
                          static_cast<UINT32>(height));
       MFSetAttributeRatio(output.Get(), MF_MT_FRAME_RATE, fps_num, fps_den);
       MFSetAttributeRatio(output.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
+      set_bt709_limited_color_attributes(output.Get());
 
       last_out_hr = encoder->SetOutputType(0, output.Get(), 0);
+      if (FAILED(last_out_hr)) {
+        log_color_attribute_fallback("output", last_out_hr);
+        clear_bt709_color_attributes(output.Get());
+        last_out_hr = encoder->SetOutputType(0, output.Get(), 0);
+      }
       if (FAILED(last_out_hr)) {
         continue;
       }
@@ -84,7 +131,13 @@ bool try_configure_mft_types(IMFTransform* encoder, int width, int height,
                            static_cast<UINT32>(height));
         MFSetAttributeRatio(input.Get(), MF_MT_FRAME_RATE, fps_num, fps_den);
         MFSetAttributeRatio(input.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
+        set_bt709_limited_color_attributes(input.Get());
         last_in_hr = encoder->SetInputType(0, input.Get(), 0);
+        if (FAILED(last_in_hr)) {
+          log_color_attribute_fallback("input", last_in_hr);
+          clear_bt709_color_attributes(input.Get());
+          last_in_hr = encoder->SetInputType(0, input.Get(), 0);
+        }
         if (SUCCEEDED(last_in_hr)) {
           chosen_fps_out = fps;
           return true;
@@ -92,6 +145,9 @@ bool try_configure_mft_types(IMFTransform* encoder, int width, int height,
       }
 
       for (DWORD type_idx = 0;; ++type_idx) {
+        // Enumerated types are driver-owned; configure a private copy per
+        // attempt so the "without colour metadata" retry starts from the
+        // driver's pristine description.
         ComPtr<IMFMediaType> avail;
         const HRESULT enum_hr =
             encoder->GetInputAvailableType(0, type_idx, &avail);
@@ -103,17 +159,35 @@ bool try_configure_mft_types(IMFTransform* encoder, int width, int height,
             subtype != MFVideoFormat_NV12) {
           continue;
         }
-        avail->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
-        MFSetAttributeSize(avail.Get(), MF_MT_FRAME_SIZE,
-                           static_cast<UINT32>(width),
-                           static_cast<UINT32>(height));
-        MFSetAttributeRatio(avail.Get(), MF_MT_FRAME_RATE,
-                            static_cast<UINT32>(fps), 1);
-        MFSetAttributeRatio(avail.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
-        last_in_hr = encoder->SetInputType(0, avail.Get(), 0);
-        if (SUCCEEDED(last_in_hr)) {
-          chosen_fps_out = fps;
-          return true;
+        for (int pass = 0; pass < 2; ++pass) {
+          ComPtr<IMFMediaType> candidate;
+          if (FAILED(MFCreateMediaType(&candidate)) || candidate == nullptr) {
+            break;
+          }
+          if (FAILED(avail->CopyAllItems(candidate.Get()))) {
+            break;
+          }
+          candidate->SetUINT32(MF_MT_INTERLACE_MODE,
+                               MFVideoInterlace_Progressive);
+          MFSetAttributeSize(candidate.Get(), MF_MT_FRAME_SIZE,
+                             static_cast<UINT32>(width),
+                             static_cast<UINT32>(height));
+          MFSetAttributeRatio(candidate.Get(), MF_MT_FRAME_RATE,
+                              static_cast<UINT32>(fps), 1);
+          MFSetAttributeRatio(candidate.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
+          if (pass == 0) {
+            set_bt709_limited_color_attributes(candidate.Get());
+          } else {
+            clear_bt709_color_attributes(candidate.Get());
+          }
+          last_in_hr = encoder->SetInputType(0, candidate.Get(), 0);
+          if (SUCCEEDED(last_in_hr)) {
+            chosen_fps_out = fps;
+            return true;
+          }
+          if (pass == 0) {
+            log_color_attribute_fallback("input", last_in_hr);
+          }
         }
       }
     }
@@ -189,43 +263,10 @@ void disable_thread_power_throttling() {
 void convert_bgra_to_nv12(const std::uint8_t* src, int src_pitch, int src_w,
                           int src_h, int dst_w, int dst_h,
                           std::vector<std::uint8_t>& dst) {
-  dst.resize(static_cast<std::size_t>(dst_w) * static_cast<std::size_t>(dst_h) *
-             3U / 2U);
-  std::uint8_t* y_plane = dst.data();
-  std::uint8_t* uv_plane = dst.data() + static_cast<std::size_t>(dst_w) * dst_h;
-
-  // BT.601 limited-range integer matrix matching MF NV12 expectations.
-  for (int y = 0; y < dst_h; ++y) {
-    const int sy = (y * src_h) / std::max(1, dst_h);
-    const std::uint8_t* row = src + static_cast<std::size_t>(sy) * src_pitch;
-    std::uint8_t* y_row = y_plane + static_cast<std::size_t>(y) * dst_w;
-    for (int x = 0; x < dst_w; ++x) {
-      const int sx = (x * src_w) / std::max(1, dst_w);
-      const std::uint8_t* px = row + static_cast<std::size_t>(sx) * 4U;
-      const int b = px[0];
-      const int g = px[1];
-      const int r = px[2];
-      const int luma = ((66 * r + 129 * g + 25 * b + 128) >> 8) + 16;
-      y_row[x] = static_cast<std::uint8_t>(std::clamp(luma, 0, 255));
-    }
-  }
-
-  for (int y = 0; y < dst_h; y += 2) {
-    const int sy = (y * src_h) / std::max(1, dst_h);
-    const std::uint8_t* row = src + static_cast<std::size_t>(sy) * src_pitch;
-    std::uint8_t* uv_row = uv_plane + static_cast<std::size_t>(y / 2) * dst_w;
-    for (int x = 0; x < dst_w; x += 2) {
-      const int sx = (x * src_w) / std::max(1, dst_w);
-      const std::uint8_t* px = row + static_cast<std::size_t>(sx) * 4U;
-      const int b = px[0];
-      const int g = px[1];
-      const int r = px[2];
-      const int u = ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
-      const int v = ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128;
-      uv_row[x] = static_cast<std::uint8_t>(std::clamp(u, 0, 255));
-      uv_row[x + 1] = static_cast<std::uint8_t>(std::clamp(v, 0, 255));
-    }
-  }
+  // BT.709 limited range, identical to the GPU VideoProcessor output and the
+  // VUI advertised on the MFT media types.
+  convert_bgra_to_nv12_bt709_limited(src, src_pitch, src_w, src_h, dst_w,
+                                     dst_h, dst);
 }
 
 bool is_standard_system_cursor(HCURSOR cursor) {

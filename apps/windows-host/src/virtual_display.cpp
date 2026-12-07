@@ -1,6 +1,7 @@
 #include "deskmate/windows/virtual_display.hpp"
 
 #include "deskmate/windows/capture_encoder.hpp"
+#include "deskmate/windows/display_path_planner.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -308,6 +309,20 @@ bool mtt_vdd_pipe_available() {
   return WaitNamedPipeW(kMttVddPipeName, 50) != FALSE;
 }
 
+std::wstring utf8_to_wide_local(const std::string& text) {
+  if (text.empty()) {
+    return {};
+  }
+  const int needed = MultiByteToWideChar(CP_UTF8, 0, text.c_str(), -1, nullptr,
+                                         0);
+  if (needed <= 1) {
+    return {};
+  }
+  std::wstring out(static_cast<std::size_t>(needed - 1), L'\0');
+  MultiByteToWideChar(CP_UTF8, 0, text.c_str(), -1, out.data(), needed);
+  return out;
+}
+
 std::string wide_to_utf8_local(const wchar_t* text) {
   if (text == nullptr || text[0] == L'\0') {
     return {};
@@ -353,6 +368,138 @@ bool is_display_device_virtual(const wchar_t* device_name) {
     }
   }
   return false;
+}
+
+// True when the DisplayConfig target belongs to a virtual display driver. The
+// target device path (e.g. \\?\DISPLAY#PSCN0001#...) and the friendly name are
+// checked against the same token list used for GDI adapters, so Parsec VDD,
+// MttVDD, IddSampleDriver, SudoMaker etc. are recognised without enumerating
+// every inactive physical panel's friendly name as a virtual one.
+bool display_target_is_virtual(const DISPLAYCONFIG_PATH_INFO& path) {
+  DISPLAYCONFIG_TARGET_DEVICE_NAME target_name{};
+  target_name.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
+  target_name.header.size = sizeof(target_name);
+  target_name.header.adapterId = path.targetInfo.adapterId;
+  target_name.header.id = path.targetInfo.id;
+  if (DisplayConfigGetDeviceInfo(&target_name.header) == ERROR_SUCCESS) {
+    if (is_virtual_display_adapter_name(
+            wide_to_utf8_local(target_name.monitorFriendlyDeviceName)) ||
+        is_virtual_display_adapter_name(
+            wide_to_utf8_local(target_name.monitorDevicePath))) {
+      return true;
+    }
+  }
+  // Only *active* paths have a trustworthy GDI source name. Inactive paths
+  // report an arbitrary/zero source id, so resolving that id to \\.\DISPLAYn
+  // would happily return an unrelated virtual adapter and misclassify a
+  // disabled laptop panel as virtual.
+  if ((path.flags & DISPLAYCONFIG_PATH_ACTIVE) == 0) {
+    return false;
+  }
+  DISPLAYCONFIG_SOURCE_DEVICE_NAME src_name{};
+  src_name.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+  src_name.header.size = sizeof(src_name);
+  src_name.header.adapterId = path.sourceInfo.adapterId;
+  src_name.header.id = path.sourceInfo.id;
+  if (DisplayConfigGetDeviceInfo(&src_name.header) == ERROR_SUCCESS) {
+    if (is_display_device_virtual(src_name.viewGdiDeviceName)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+DisplayPathState to_path_state(const DISPLAYCONFIG_PATH_INFO& path) {
+  DisplayPathState state;
+  state.address.adapter_low = path.targetInfo.adapterId.LowPart;
+  state.address.adapter_high = path.targetInfo.adapterId.HighPart;
+  state.address.target_id = path.targetInfo.id;
+  state.source_adapter_low = path.sourceInfo.adapterId.LowPart;
+  state.source_adapter_high = path.sourceInfo.adapterId.HighPart;
+  state.source_id = path.sourceInfo.id;
+  state.active = (path.flags & DISPLAYCONFIG_PATH_ACTIVE) != 0;
+  state.target_available = path.targetInfo.targetAvailable != 0;
+  state.kind = display_target_is_virtual(path) ? DisplayPathKind::Virtual
+                                               : DisplayPathKind::Physical;
+  state.source_mode_index = path.sourceInfo.modeInfoIdx;
+  state.target_mode_index = path.targetInfo.modeInfoIdx;
+  return state;
+}
+
+void apply_path_state(const DisplayPathState& state, DISPLAYCONFIG_PATH_INFO& path) {
+  // Only the ACTIVE bit is ours to change; BOOT_PERSISTENT and other flags
+  // come from the driver/database and must survive a supplied-config apply.
+  if (state.active) {
+    path.flags |= DISPLAYCONFIG_PATH_ACTIVE;
+  } else {
+    path.flags &= ~static_cast<UINT32>(DISPLAYCONFIG_PATH_ACTIVE);
+  }
+  // The planner re-points newly activated paths at their target adapter
+  // (inactive paths report an arbitrary source adapter), and leaves the
+  // queried source adapter of already-active paths untouched. Inactive paths
+  // keep the adapter the driver reported so validation never sees a
+  // half-rewritten path.
+  if (state.active) {
+    path.sourceInfo.adapterId.LowPart = state.source_adapter_low;
+    path.sourceInfo.adapterId.HighPart = state.source_adapter_high;
+  }
+  path.sourceInfo.id = state.source_id;
+  path.sourceInfo.modeInfoIdx = state.source_mode_index;
+  path.targetInfo.modeInfoIdx = state.target_mode_index;
+  // Supplied paths are validated against the mode database; clearing clone
+  // group ids avoids Windows refusing the array with ERROR_INVALID_PARAMETER.
+  path.sourceInfo.cloneGroupId = 0;
+}
+
+void annotate_monitors_with_display_config_impl(
+    std::vector<MonitorInfo>& monitors) {
+  if (monitors.empty()) {
+    return;
+  }
+  for (int attempt = 0; attempt < 4; ++attempt) {
+    UINT32 path_count = 0;
+    UINT32 mode_count = 0;
+    if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &path_count,
+                                    &mode_count) != ERROR_SUCCESS) {
+      return;
+    }
+    if (path_count == 0) {
+      return;
+    }
+    std::vector<DISPLAYCONFIG_PATH_INFO> paths(path_count);
+    std::vector<DISPLAYCONFIG_MODE_INFO> modes(mode_count);
+    const LONG rc = QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &path_count,
+                                       paths.data(), &mode_count, modes.data(),
+                                       nullptr);
+    if (rc == ERROR_INSUFFICIENT_BUFFER) {
+      continue;
+    }
+    if (rc != ERROR_SUCCESS) {
+      return;
+    }
+    for (UINT32 i = 0; i < path_count; ++i) {
+      DISPLAYCONFIG_SOURCE_DEVICE_NAME src_name{};
+      src_name.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+      src_name.header.size = sizeof(src_name);
+      src_name.header.adapterId = paths[i].sourceInfo.adapterId;
+      src_name.header.id = paths[i].sourceInfo.id;
+      if (DisplayConfigGetDeviceInfo(&src_name.header) != ERROR_SUCCESS) {
+        continue;
+      }
+      for (auto& monitor : monitors) {
+        if (monitor.name.empty() ||
+            _wcsicmp(src_name.viewGdiDeviceName,
+                     utf8_to_wide_local(monitor.name).c_str()) != 0) {
+          continue;
+        }
+        monitor.adapter_low = paths[i].targetInfo.adapterId.LowPart;
+        monitor.adapter_high = paths[i].targetInfo.adapterId.HighPart;
+        monitor.target_id = paths[i].targetInfo.id;
+        break;
+      }
+    }
+    return;
+  }
 }
 
 // Returns the refresh rate actually applied, or 0 when nothing changed.
@@ -709,6 +856,47 @@ const MonitorInfo* pick_unused_virtual_monitor(
   return primary_fallback;
 }
 
+void annotate_monitors_with_display_config(
+    std::vector<MonitorInfo>& monitors) {
+#ifdef _WIN32
+  annotate_monitors_with_display_config_impl(monitors);
+#else
+  (void)monitors;
+#endif
+}
+
+const MonitorInfo* find_monitor_by_identity(
+    const std::vector<MonitorInfo>& monitors, std::uint32_t adapter_low,
+    std::int32_t adapter_high, std::uint32_t target_id,
+    const std::string& device_name, std::uintptr_t handle) {
+  // Resolution order: stable DisplayConfig identity, then the (possibly
+  // refreshed) GDI device name, then the (possibly stale) HMONITOR.
+  if (target_id != 0) {
+    for (const auto& m : monitors) {
+      if (m.target_id == target_id && m.adapter_low == adapter_low &&
+          m.adapter_high == adapter_high) {
+        return &m;
+      }
+    }
+  }
+  if (!device_name.empty()) {
+    const std::string wanted = to_lower_ascii(device_name);
+    for (const auto& m : monitors) {
+      if (to_lower_ascii(m.name) == wanted) {
+        return &m;
+      }
+    }
+  }
+  if (handle != 0) {
+    for (const auto& m : monitors) {
+      if (m.handle == handle) {
+        return &m;
+      }
+    }
+  }
+  return nullptr;
+}
+
 bool should_apply_virtual_display_mode(bool monitor_is_virtual,
                                        bool newly_created, int current_w,
                                        int current_h, int target_w,
@@ -834,71 +1022,86 @@ bool VirtualDisplayManager::ensure_extended_topology(
     std::string& log_out, bool activate_inactive_targets) {
   log_out.clear();
 #ifdef _WIN32
-  UINT32 path_count = 0;
-  UINT32 mode_count = 0;
-  if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &path_count,
-                                  &mode_count) != ERROR_SUCCESS ||
-      path_count == 0) {
-    return false;
-  }
-  std::vector<DISPLAYCONFIG_PATH_INFO> paths(path_count);
-  std::vector<DISPLAYCONFIG_MODE_INFO> modes(mode_count);
-  if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &path_count, paths.data(),
-                         &mode_count, modes.data(), nullptr) != ERROR_SUCCESS) {
-    return false;
-  }
-
-  // Clone/Duplicate mode shows >= 2 active paths sharing the exact same source
-  // (adapterId + sourceInfo.id). Switch to SDC_TOPOLOGY_EXTEND automatically.
-  bool cloned = false;
-  for (UINT32 i = 0; i < path_count && !cloned; ++i) {
-    for (UINT32 j = i + 1; j < path_count; ++j) {
-      if (paths[i].sourceInfo.adapterId.LowPart ==
-              paths[j].sourceInfo.adapterId.LowPart &&
-          paths[i].sourceInfo.adapterId.HighPart ==
-              paths[j].sourceInfo.adapterId.HighPart &&
-          paths[i].sourceInfo.id == paths[j].sourceInfo.id) {
-        cloned = true;
-        break;
-      }
+  // Everything below operates on an explicit path array. SDC_TOPOLOGY_EXTEND
+  // would light up *every* available display, which silently overrides the
+  // user's "Second screen only" setup by re-enabling e.g. the disabled laptop
+  // panel. Only inactive targets that belong to a virtual display driver are
+  // ever activated here.
+  std::vector<DISPLAYCONFIG_PATH_INFO> paths;
+  std::vector<DISPLAYCONFIG_MODE_INFO> modes;
+  LONG query_rc = ERROR_SUCCESS;
+  for (int attempt = 0; attempt < 4; ++attempt) {
+    UINT32 path_count = 0;
+    UINT32 mode_count = 0;
+    query_rc =
+        GetDisplayConfigBufferSizes(QDC_ALL_PATHS, &path_count, &mode_count);
+    if (query_rc != ERROR_SUCCESS) {
+      break;
+    }
+    if (path_count == 0) {
+      return false;
+    }
+    paths.assign(path_count, DISPLAYCONFIG_PATH_INFO{});
+    modes.assign(mode_count, DISPLAYCONFIG_MODE_INFO{});
+    query_rc = QueryDisplayConfig(QDC_ALL_PATHS, &path_count, paths.data(),
+                                  &mode_count, modes.data(), nullptr);
+    if (query_rc == ERROR_SUCCESS) {
+      paths.resize(path_count);
+      modes.resize(mode_count);
+      break;
+    }
+    // The display database changes underneath us while a VDD attaches.
+    if (query_rc != ERROR_INSUFFICIENT_BUFFER) {
+      break;
     }
   }
-
-  // Also if Windows kept a freshly attached virtual monitor disabled while
-  // QDC_ALL_PATHS knows about an inactive available target, extend it.
-  bool inactive_target_exists = false;
-  if (!cloned && (activate_inactive_targets || path_count == 1)) {
-    UINT32 all_paths = 0;
-    UINT32 all_modes = 0;
-    if (GetDisplayConfigBufferSizes(QDC_ALL_PATHS, &all_paths, &all_modes) ==
-            ERROR_SUCCESS &&
-        all_paths > 1) {
-      std::vector<DISPLAYCONFIG_PATH_INFO> ap(all_paths);
-      std::vector<DISPLAYCONFIG_MODE_INFO> am(all_modes);
-      if (QueryDisplayConfig(QDC_ALL_PATHS, &all_paths, ap.data(), &all_modes,
-                             am.data(), nullptr) == ERROR_SUCCESS) {
-        for (UINT32 i = 0; i < all_paths; ++i) {
-          if ((ap[i].flags & DISPLAYCONFIG_PATH_ACTIVE) == 0 &&
-              ap[i].targetInfo.targetAvailable) {
-            inactive_target_exists = true;
-            break;
-          }
-        }
-      }
-    }
-  }
-
-  if (!cloned && !inactive_target_exists) {
+  if (query_rc != ERROR_SUCCESS) {
+    log_out = "查询显示配置失败 (Win32=" + std::to_string(query_rc) + ")";
     return false;
   }
 
-  const LONG rc = SetDisplayConfig(0, nullptr, 0, nullptr,
-                                   SDC_TOPOLOGY_EXTEND | SDC_APPLY);
-  log_out = cloned ? "检测到复制模式，已切换为扩展屏幕 (rc=" +
-                         std::to_string(rc) + ")"
-                   : "检测到未激活显示输出，已尝试启用扩展模式 (rc=" +
-                         std::to_string(rc) + ")";
-  return rc == ERROR_SUCCESS;
+  std::vector<DisplayPathState> states;
+  states.reserve(paths.size());
+  for (const auto& path : paths) {
+    states.push_back(to_path_state(path));
+  }
+
+  const DisplayPathPlan plan =
+      plan_display_path_activation(states, activate_inactive_targets);
+  if (!plan.changed) {
+    // Nothing to do; keep callers' logs quiet instead of reporting the
+    // "N active paths" summary on every capture restart.
+    log_out.clear();
+    return false;
+  }
+
+  // The planner preserves order and size; write the planned flags/source ids
+  // back onto the queried paths and keep the queried mode database so the
+  // untouched active paths still resolve their existing modes.
+  for (std::size_t i = 0; i < paths.size() && i < plan.paths.size(); ++i) {
+    apply_path_state(plan.paths[i], paths[i]);
+  }
+
+  const LONG rc = SetDisplayConfig(
+      static_cast<UINT32>(paths.size()), paths.data(),
+      static_cast<UINT32>(modes.size()), modes.empty() ? nullptr : modes.data(),
+      SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES |
+          SDC_SAVE_TO_DATABASE);
+  for (const auto& line : plan.log) {
+    if (!log_out.empty()) {
+      log_out += "；";
+    }
+    log_out += line;
+  }
+  if (rc != ERROR_SUCCESS) {
+    // Never fall back to a blind topology call: the only safe outcome of a
+    // rejected explicit configuration is "leave the user's displays alone".
+    log_out += "；显式激活显示路径失败 (Win32=" + std::to_string(rc) +
+               ")，已保持现有显示器拓扑不变";
+    return false;
+  }
+  log_out += "；已按显式路径应用扩展拓扑";
+  return true;
 #else
   (void)activate_inactive_targets;
   return false;
@@ -980,7 +1183,9 @@ std::uintptr_t VirtualDisplayManager::create_display(std::uint64_t link_id,
 
     std::uintptr_t new_handle = 0;
     std::string new_name;
+    MonitorInfo created_info;
     bool tried_extend = false;
+    std::string topology_error;
     for (int step = 0; step < 20; ++step) {
       std::this_thread::sleep_for(std::chrono::milliseconds(150));
       if (const auto found = find_newly_created_virtual_monitor(
@@ -988,17 +1193,23 @@ std::uintptr_t VirtualDisplayManager::create_display(std::uint64_t link_id,
           found.has_value()) {
         new_handle = found->handle;
         new_name = found->name;
+        created_info = *found;
         break;
       }
       if (!tried_extend && step >= 3) {
         tried_extend = true;
         std::string topo;
-        (void)ensure_extended_topology(topo, true);
+        if (!ensure_extended_topology(topo, true) && !topo.empty()) {
+          topology_error = topo;
+        }
       }
     }
 
     log_out += "已通过 Parsec VDD 创建虚拟显示器 (idx=" +
                std::to_string(vdd_index) + ")";
+    if (!topology_error.empty()) {
+      log_out += "；" + topology_error;
+    }
     if (new_handle != 0) {
       if (enumerate_monitors().size() > 1) {
         std::string topo_post;
@@ -1020,12 +1231,20 @@ std::uintptr_t VirtualDisplayManager::create_display(std::uint64_t link_id,
         log_out += " [警告：虚拟屏未能应用 " + std::to_string(refresh_hz) +
                    "Hz 模式]";
       }
-      if (!new_name.empty()) {
-        for (const auto& m : enumerate_monitors()) {
-          if (m.is_virtual && m.name == new_name) {
-            new_handle = m.handle;
-            break;
-          }
+      // ChangeDisplaySettingsExW re-assigns both HMONITOR and \\.\DISPLAYn.
+      // Re-resolve the same physical target through its stable DisplayConfig
+      // identity (falling back to the refreshed GDI name) so the capture is
+      // never pointed at the pre-mode handle.
+      if (const auto refreshed = enumerate_monitors();
+          !refreshed.empty()) {
+        if (const MonitorInfo* resolved = find_monitor_by_identity(
+                refreshed, created_info.adapter_low,
+                created_info.adapter_high, created_info.target_id, new_name,
+                new_handle);
+            resolved != nullptr && resolved->is_virtual) {
+          new_handle = resolved->handle;
+          new_name = resolved->name;
+          created_info = *resolved;
         }
       }
     } else {
@@ -1036,6 +1255,10 @@ std::uintptr_t VirtualDisplayManager::create_display(std::uint64_t link_id,
     auto it = managed_.find(link_id);
     if (it != managed_.end()) {
       it->second.monitor_handle = new_handle;
+      it->second.adapter_low = created_info.adapter_low;
+      it->second.adapter_high = created_info.adapter_high;
+      it->second.target_id = created_info.target_id;
+      it->second.device_name = created_info.name;
     }
     return new_handle;
   }
@@ -1056,7 +1279,9 @@ std::uintptr_t VirtualDisplayManager::create_display(std::uint64_t link_id,
 
     std::uintptr_t new_handle = 0;
     std::string new_name;
+    MonitorInfo created_info;
     bool tried_extend = false;
+    std::string topology_error;
     for (int step = 0; step < 20; ++step) {
       std::this_thread::sleep_for(std::chrono::milliseconds(150));
       if (const auto found = find_newly_created_virtual_monitor(
@@ -1064,17 +1289,23 @@ std::uintptr_t VirtualDisplayManager::create_display(std::uint64_t link_id,
           found.has_value()) {
         new_handle = found->handle;
         new_name = found->name;
+        created_info = *found;
         break;
       }
       if (!tried_extend && step >= 3) {
         tried_extend = true;
         std::string topo;
-        (void)ensure_extended_topology(topo, true);
+        if (!ensure_extended_topology(topo, true) && !topo.empty()) {
+          topology_error = topo;
+        }
       }
     }
 
     log_out = "已通过 MttVDD 创建虚拟显示器 (count=" +
               std::to_string(target_count) + ")";
+    if (!topology_error.empty()) {
+      log_out += "；" + topology_error;
+    }
     if (new_handle != 0) {
       if (enumerate_monitors().size() > 1) {
         std::string topo_post;
@@ -1096,12 +1327,16 @@ std::uintptr_t VirtualDisplayManager::create_display(std::uint64_t link_id,
         log_out += " [警告：虚拟屏未能应用 " + std::to_string(refresh_hz) +
                    "Hz 模式]";
       }
-      if (!new_name.empty()) {
-        for (const auto& m : enumerate_monitors()) {
-          if (m.is_virtual && m.name == new_name) {
-            new_handle = m.handle;
-            break;
-          }
+      if (const auto refreshed = enumerate_monitors();
+          !refreshed.empty()) {
+        if (const MonitorInfo* resolved = find_monitor_by_identity(
+                refreshed, created_info.adapter_low,
+                created_info.adapter_high, created_info.target_id, new_name,
+                new_handle);
+            resolved != nullptr && resolved->is_virtual) {
+          new_handle = resolved->handle;
+          new_name = resolved->name;
+          created_info = *resolved;
         }
       }
     }
@@ -1110,6 +1345,10 @@ std::uintptr_t VirtualDisplayManager::create_display(std::uint64_t link_id,
     auto it = managed_.find(link_id);
     if (it != managed_.end()) {
       it->second.monitor_handle = new_handle;
+      it->second.adapter_low = created_info.adapter_low;
+      it->second.adapter_high = created_info.adapter_high;
+      it->second.target_id = created_info.target_id;
+      it->second.device_name = created_info.name;
     }
     return new_handle;
   }
@@ -1520,6 +1759,32 @@ std::uintptr_t VirtualDisplayManager::monitor_for_link(
   std::lock_guard lock(mutex_);
   const auto it = managed_.find(link_id);
   return it != managed_.end() ? it->second.monitor_handle : 0;
+}
+
+std::uintptr_t VirtualDisplayManager::refresh_link_monitor(
+    std::uint64_t link_id, const std::vector<MonitorInfo>& monitors,
+    std::string* out_device_name) const {
+  std::lock_guard lock(mutex_);
+  const auto it = managed_.find(link_id);
+  if (it == managed_.end()) {
+    return 0;
+  }
+  const ManagedDisplay& md = it->second;
+  const MonitorInfo* matched =
+      find_monitor_by_identity(monitors, md.adapter_low, md.adapter_high,
+                               md.target_id, md.device_name, md.monitor_handle);
+  if (matched == nullptr || !matched->is_virtual) {
+    return md.monitor_handle;
+  }
+  md.monitor_handle = matched->handle;
+  md.adapter_low = matched->adapter_low;
+  md.adapter_high = matched->adapter_high;
+  md.target_id = matched->target_id;
+  md.device_name = matched->name;
+  if (out_device_name != nullptr) {
+    *out_device_name = matched->name;
+  }
+  return matched->handle;
 }
 
 bool VirtualDisplayManager::has_created_display(std::uint64_t link_id) const {

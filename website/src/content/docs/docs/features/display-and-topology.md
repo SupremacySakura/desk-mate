@@ -64,8 +64,8 @@ description: 自动排布、镜像主屏、文字清晰与最高码率、HiDPI �
 
 ### 编码器参数
 
-1. **基础目标码率**：`effectiveFps = fps <= 60 ? fps : 60 + (fps - 60) * 0.5`；`Standard` 档 `bpp = hevc ? 0.065 : 0.09`，`TextSharp` 档 `bpp = hevc ? 0.105 : 0.14`（约 1.6× 目标码率密度）。
-2. **最高码率封顶**：`max_bitrate_mbps == 0`（自动）时 macOS 上限为 `Standard 45 Mbps` / `TextSharp 60 Mbps`，Windows 为 `Standard 24 Mbps` / `TextSharp 40 Mbps`；手动指定时以 `max_bitrate_mbps * 1_000_000` 为上限（下限保留 `8 Mbps`）。
+1. **基础目标码率**：`effectiveFps = fps <= 60 ? fps : 60 + (fps - 60) * 0.5`；`Standard` 档 `bpp = hevc ? 0.065 : 0.09`，`TextSharp` 档 `bpp = hevc ? 0.125 : 0.165`（HEVC 约 1.9×、H.264 约 1.8× 目标码率密度）。
+2. **最高码率封顶**：`max_bitrate_mbps == 0`（自动）时 macOS 上限为 `Standard 45 Mbps` / `TextSharp 75 Mbps`，Windows 为 `Standard 24 Mbps` / `TextSharp 60 Mbps`；手动指定时以 `max_bitrate_mbps * 1_000_000` 为上限（下限保留 `8 Mbps`）。
 3. **质量权重**：macOS `Standard` 走 `PrioritizeEncodingSpeedOverQuality = true` + `DataRateLimits` 1.30× 突发；`TextSharp` 关闭该属性并允许更优量化分配。Windows `Standard` 用 `AVEncCommonQualityVsSpeed = 0` + `PeakConstrainedVBR` 1.30×；`TextSharp` 适度提升 `QualityVsSpeed`（35–50）与 `AVEncCommonQuality`（如 85）。
 4. **硬安全边界**：单帧硬件协议上限为 `64 × 12 KiB = 768 KiB`，两端强制把单帧等效峰值预算钳制在 `<= 600 KiB`，防止高码率突发大 IDR 帧超过 64 分片。
 5. **热生效**：收到 `0x0D` 且参数变化时桌面端重建编码器实例并立即 `requestKeyframe()`，画面无黑屏闪烁、不断链。

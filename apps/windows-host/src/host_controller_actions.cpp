@@ -372,26 +372,15 @@ void HostController::apply_display_layout(
 
     for (auto& [id, ch] : channels_) {
       (void)id;
-      const MonitorInfo* matched = nullptr;
-      if (!ch->monitor_device_name.empty()) {
-        for (const auto& m : monitors_) {
-          if (m.name == ch->monitor_device_name) {
-            matched = &m;
-            break;
-          }
-        }
-      }
-      if (matched == nullptr && ch->monitor_handle != 0) {
-        for (const auto& m : monitors_) {
-          if (m.handle == ch->monitor_handle) {
-            matched = &m;
-            break;
-          }
-        }
-      }
+      const MonitorInfo* matched = find_monitor_by_identity(
+          monitors_, ch->monitor_adapter_low, ch->monitor_adapter_high,
+          ch->monitor_target_id, ch->monitor_device_name, ch->monitor_handle);
       if (matched != nullptr) {
         ch->monitor_handle = matched->handle;
         ch->monitor_device_name = matched->name;
+        ch->monitor_adapter_low = matched->adapter_low;
+        ch->monitor_adapter_high = matched->adapter_high;
+        ch->monitor_target_id = matched->target_id;
         if (ch->injector != nullptr) {
           std::lock_guard ilock(ch->injector_mutex);
           ch->injector->set_target(InjectorTarget{

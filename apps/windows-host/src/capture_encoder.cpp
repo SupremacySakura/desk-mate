@@ -1,5 +1,7 @@
 #include "capture_encoder_internal.hpp"
 #include "deskmate/platform/annex_b.hpp"
+#include "deskmate/windows/color_convert.hpp"
+#include "deskmate/windows/virtual_display.hpp"
 
 #include <algorithm>
 #include <array>
@@ -489,13 +491,24 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     ComPtr<IDXGIAdapter1> matched_adapter;
     ComPtr<IDXGIOutput> matched_output;
     DXGI_OUTPUT_DESC matched_desc{};
-    auto search_output = [&](bool by_name) {
+    // Match in order of decreasing reliability:
+    //   1. stable DisplayConfig (adapterLuid, targetId) -> DXGI output device
+    //      name, because both HMONITOR and \\.\DISPLAYn are re-assigned by
+    //      SetDisplayConfig / ChangeDisplaySettingsEx;
+    //   2. GDI device name (\\.\DISPLAYn);
+    //   3. HMONITOR (only valid if the topology has not changed since);
+    //   4. adapter LUID + desktop rectangle, as a last resort for virtual
+    //      displays whose device name was renumbered.
+    auto search_output = [&](int strategy) {
       for (UINT adapter_idx = 0;; ++adapter_idx) {
         ComPtr<IDXGIAdapter1> adapter;
         if (factory->EnumAdapters1(adapter_idx, &adapter) ==
             DXGI_ERROR_NOT_FOUND) {
           break;
         }
+        DXGI_ADAPTER_DESC1 adapter_desc{};
+        const bool have_adapter_desc =
+            SUCCEEDED(adapter->GetDesc1(&adapter_desc));
         for (UINT out_idx = 0;; ++out_idx) {
           ComPtr<IDXGIOutput> output;
           if (adapter->EnumOutputs(out_idx, &output) == DXGI_ERROR_NOT_FOUND) {
@@ -503,11 +516,34 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
           }
           DXGI_OUTPUT_DESC desc{};
           if (SUCCEEDED(output->GetDesc(&desc))) {
-            const bool match =
-                by_name ? (!target_device_name_w_.empty() &&
-                           _wcsicmp(desc.DeviceName,
-                                    target_device_name_w_.c_str()) == 0)
-                        : (desc.Monitor == target);
+            bool match = false;
+            switch (strategy) {
+              case 0:
+                match = !resolved_device_name_w_.empty() &&
+                        _wcsicmp(desc.DeviceName,
+                                 resolved_device_name_w_.c_str()) == 0;
+                break;
+              case 1:
+                match = !target_device_name_w_.empty() &&
+                        _wcsicmp(desc.DeviceName,
+                                 target_device_name_w_.c_str()) == 0;
+                break;
+              case 2:
+                match = desc.Monitor != nullptr && desc.Monitor == target;
+                break;
+              case 3:
+                match = options_.monitor_target_id != 0 && have_adapter_desc &&
+                        adapter_desc.AdapterLuid.LowPart ==
+                            static_cast<DWORD>(
+                                options_.monitor_adapter_low) &&
+                        adapter_desc.AdapterLuid.HighPart ==
+                            options_.monitor_adapter_high &&
+                        desc.DesktopCoordinates.left == monitor_rect_hint_.left &&
+                        desc.DesktopCoordinates.top == monitor_rect_hint_.top;
+                break;
+              default:
+                break;
+            }
             if (match) {
               matched_adapter = adapter;
               matched_output = output;
@@ -520,12 +556,39 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
       return false;
     };
 
-    if (!search_output(true)) {
-      (void)search_output(false);
+    // Resolve the stable identity to a *current* GDI name first. Doing this
+    // before touching DXGI means a display that was renumbered by the just
+    // applied topology still matches by target id.
+    resolved_device_name_w_.clear();
+    if (options_.monitor_target_id != 0) {
+      auto monitors = enumerate_monitors();
+      if (const MonitorInfo* resolved = find_monitor_by_identity(
+              monitors, options_.monitor_adapter_low,
+              options_.monitor_adapter_high, options_.monitor_target_id,
+              options_.monitor_device_name, options_.monitor_handle);
+          resolved != nullptr) {
+        resolved_device_name_w_ = utf8_to_wide(resolved->name);
+        monitor_rect_hint_ = RECT{resolved->left, resolved->top,
+                                  resolved->left + resolved->width,
+                                  resolved->top + resolved->height};
+      }
+    }
+
+    bool found = false;
+    for (int strategy = 0; strategy < 4 && !found; ++strategy) {
+      if (strategy == 3 && options_.monitor_target_id == 0) {
+        break;
+      }
+      found = search_output(strategy);
     }
 
     if (matched_adapter == nullptr || matched_output == nullptr) {
-      error = "target monitor is not exposed by DXGI";
+      error = "target monitor is not exposed by DXGI (name=" +
+              std::string(target_device_name_w_.empty()
+                              ? "<unknown>"
+                              : wide_to_utf8(target_device_name_w_.c_str())) +
+              ", target=" +
+              std::to_string(options_.monitor_target_id) + ")";
       return false;
     }
     target_device_name_w_ = matched_desc.DeviceName;
@@ -700,9 +763,13 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
             const bool name_match =
                 !target_device_name_w_.empty() &&
                 _wcsicmp(desc.DeviceName, target_device_name_w_.c_str()) == 0;
+            const bool resolved_name_match =
+                !resolved_device_name_w_.empty() &&
+                _wcsicmp(desc.DeviceName,
+                         resolved_device_name_w_.c_str()) == 0;
             const bool mon_match =
                 target_monitor_ != nullptr && desc.Monitor == target_monitor_;
-            if (name_match || mon_match) {
+            if (name_match || resolved_name_match || mon_match) {
               refreshed = out;
               break;
             }
@@ -1510,9 +1577,9 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
                              metrics.draw_height, 0, nullptr, DI_NORMAL);
           }
         }
-        convert_bgra_to_nv12(static_cast<const std::uint8_t*>(bits), src_w * 4,
-                             src_w, src_h, options_.width, options_.height,
-                             last_nv12_);
+        convert_bgra_to_nv12_bt709_limited(
+            static_cast<const std::uint8_t*>(bits), src_w * 4, src_w, src_h,
+            options_.width, options_.height, last_nv12_);
       }
       SelectObject(mem_dc, prev);
       DeleteObject(bmp);
@@ -1612,6 +1679,42 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
                                                     &dst_rc);
     video_context_->VideoProcessorSetOutputTargetRect(processor_.Get(), TRUE,
                                                       &dst_rc);
+
+    // Desktop BGRA is full-range sRGB (BT.709 primaries) and the NV12 output is
+    // consumed as BT.709 limited ("studio") range. Without these calls the
+    // VideoProcessor keeps driver-default ranges, so the encoder receives
+    // full-range samples and the decoder expands them a second time - the
+    // washed-out / lifted-black Windows picture.
+    D3D11_VIDEO_PROCESSOR_COLOR_SPACE input_color_space{};
+    input_color_space.Usage = 0;         // playback
+    input_color_space.RGB_Range = 0;     // full 0-255 RGB input
+    input_color_space.YCbCr_Matrix = 1;  // BT.709
+    input_color_space.YCbCr_xvYCC = 0;
+    input_color_space.Nominal_Range =
+        D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_0_255;
+    video_context_->VideoProcessorSetStreamColorSpace(processor_.Get(), 0,
+                                                      &input_color_space);
+
+    D3D11_VIDEO_PROCESSOR_COLOR_SPACE output_color_space{};
+    output_color_space.Usage = 0;
+    output_color_space.RGB_Range = 0;
+    output_color_space.YCbCr_Matrix = 1;  // BT.709
+    output_color_space.YCbCr_xvYCC = 0;
+    output_color_space.Nominal_Range =
+        D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235;
+    video_context_->VideoProcessorSetOutputColorSpace(processor_.Get(),
+                                                      &output_color_space);
+
+    // Prefer the typed DXGI colour-space API (Win10 1703+) because it also
+    // pins the transfer function; fall back silently on older drivers.
+    ComPtr<ID3D11VideoContext1> video_context1;
+    if (SUCCEEDED(video_context_.As(&video_context1)) &&
+        video_context1 != nullptr) {
+      video_context1->VideoProcessorSetStreamColorSpace1(
+          processor_.Get(), 0, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
+      video_context1->VideoProcessorSetOutputColorSpace1(
+          processor_.Get(), DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709);
+    }
 
     D3D11_TEXTURE2D_DESC in_desc{};
     in_desc.Width = desc.Width;
@@ -2933,11 +3036,11 @@ float4 main_ps(VSOut i) : SV_Target {
                                     &mapped))) {
       return false;
     }
-    convert_bgra_to_nv12(static_cast<const std::uint8_t*>(mapped.pData),
-                         static_cast<int>(mapped.RowPitch),
-                         static_cast<int>(desc.Width),
-                         static_cast<int>(desc.Height), options_.width,
-                         options_.height, last_nv12_);
+    convert_bgra_to_nv12_bt709_limited(
+        static_cast<const std::uint8_t*>(mapped.pData),
+        static_cast<int>(mapped.RowPitch), static_cast<int>(desc.Width),
+        static_cast<int>(desc.Height), options_.width, options_.height,
+        last_nv12_);
     device_context_->Unmap(bgra_staging_.Get(), 0);
     submit_nv12(last_nv12_, timestamp_us);
     return true;
@@ -3560,6 +3663,8 @@ float4 main_ps(VSOut i) : SV_Target {
   std::string last_encode_error_;
   HMONITOR target_monitor_{nullptr};
   std::wstring target_device_name_w_;
+  std::wstring resolved_device_name_w_;
+  RECT monitor_rect_hint_{};
   RECT monitor_rect_{};
   std::thread capture_thread_;
   std::thread encoder_thread_;

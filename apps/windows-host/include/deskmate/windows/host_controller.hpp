@@ -125,6 +125,12 @@ class HostController {
     std::uintptr_t monitor_handle{};
     std::string monitor_device_name;
     std::uint32_t monitor_display_id{};
+    // Stable DisplayConfig identity of the monitor this link captures.
+    // HMONITOR and \\.\DISPLAYn are re-assigned by topology/mode changes, so
+    // every re-resolve goes through these ids first.
+    std::uint32_t monitor_adapter_low{};
+    std::int32_t monitor_adapter_high{};
+    std::uint32_t monitor_target_id{};
     bool owns_virtual_display{false};
     bool dpi_scale_applied{false};
     deskmate::protocol::WorkMode capture_work_mode{

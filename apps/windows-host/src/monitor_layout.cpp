@@ -81,6 +81,9 @@ std::vector<MonitorInfo> enumerate_monitors() {
         return TRUE;
       },
       reinterpret_cast<LPARAM>(&monitors));
+  // Attach the stable DisplayConfig (adapterId, targetId) identity so callers
+  // can re-resolve a monitor after HMONITOR / \\.\DISPLAYn churn.
+  annotate_monitors_with_display_config(monitors);
   return monitors;
 }
 

@@ -45,6 +45,8 @@ build "$BUILD/windows-contract-tests" \
   -I"$ROOT/apps/windows-host/include" \
   "$ROOT/apps/windows-host/tests/contract_tests.cpp" \
   "$ROOT/apps/windows-host/src/aoa_links.cpp" \
+  "$ROOT/apps/windows-host/src/color_convert.cpp" \
+  "$ROOT/apps/windows-host/src/display_path_planner.cpp" \
   "$ROOT/apps/windows-host/src/capture_encoder.cpp" \
   "$ROOT/apps/windows-host/src/capture_encoder_common.cpp" \
   "$ROOT/apps/windows-host/src/capture_encoder_mft.cpp" \
