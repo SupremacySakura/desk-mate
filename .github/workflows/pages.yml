@@ -25,8 +25,6 @@ concurrency:
 
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
 jobs:
   build:
@@ -42,6 +40,12 @@ jobs:
           node-version: '22'
           cache: npm
           cache-dependency-path: website/package-lock.json
+
+      - name: Verify Quiet Glyph sync
+        run: |
+          python3 scripts/generate-android-icons.py --check
+          python3 scripts/generate-harmonyos-glyphs.py --check
+          python3 scripts/generate-windows-glyphs.py --check
 
       - name: Install dependencies
         working-directory: website
@@ -73,6 +77,10 @@ jobs:
     needs: build
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}

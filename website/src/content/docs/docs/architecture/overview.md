@@ -20,7 +20,7 @@ macOS Host (apps/macos-host)             HarmonyOS Client (apps/harmonyos-client
 
 ## 核心设计原则
 
-1. **有线直连优先**：基于 USB-C AOA 全双工 Bulk 传输，不依赖 Wi-Fi 或云端中继。
+1. **USB-C 有线优先**：基于 USB-C AOA 全双工 Bulk 传输，不依赖 Wi-Fi 或云端中继。
 2. **零第三方依赖的跨端接缝**：`core/` 只依赖标准 C++20。
 3. **按需低延迟系统音频路由**：`MessageType::Audio (0x02)`（48 kHz 立体声 S16LE PCM，10 ms 切片），不申请麦克风权限，断开 / 休眠 / 退出时自动恢复本机扬声器。
 4. **独立扩展桌面，不做静默主屏回退**：扩展副屏模式下 Host 端绝不将主屏静默冒充为扩展屏输出，也不销毁非自身创建的外部显示器。

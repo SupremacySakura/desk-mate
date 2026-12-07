@@ -29,20 +29,62 @@ const platformIcons: Record<PlatformKey, 'display' | 'video' | 'touch' | 'usb' |
 const platforms = platformOrder.map((key) => ({ key, ...release.platforms[key] }));
 
 const telemetry = {
-	run: '20261207-093043-gate4a-soak-120hz',
-	date: '2026-12-07 09:33–10:33 (+08:00)',
+	source: 'probes/gate4a/records/local-software-baseline.json · make test',
 	metrics: [
-		{ value: '3600 s', label: '双屏并发浸泡时长（required = observed = 3600.01 s）' },
-		{ value: '0', label: '断链 / 重连次数（3600 s 窗口内）' },
-		{ value: '0', label: 'USB 超时 · Bulk 错误 · backlog · 编码丢帧' },
-		{ value: '22.9%', label: 'M4 Host CPU 中位数（双屏并发总占用，P95 30.0%）' },
+		{ value: '0.008 ms', label: '40 KiB P 帧软件分片 / 重组 P50（12 KiB 策略，4 分片）' },
+		{ value: '0.101 ms', label: '600 KiB VBV 封顶 IDR 软件耗时 P50（49 分片）' },
+		{ value: '35–43 Gbps', label: 'C++20 核心纯软件内存流水线吞吐（非线上）' },
+		{
+			value: '132 PASS',
+			label: '共享 C++20 核心 make test 契约断言：协议 25 / 会话 91 / 调度 16',
+		},
+	],
+	baseline: [
+		{
+			key: '记录',
+			value: 'probes/gate4a/records/local-software-baseline.json（make -C probes/gate4a bench）',
+		},
+		{
+			key: '环境',
+			value: 'Apple M4 / macOS 27.3 / arm64（evidence_class: real-local-software-measurement）',
+		},
+		{
+			key: '会话交付',
+			value: 'HostSession → DeviceSession 360/360 帧载荷逐字节校验通过',
+		},
+		{
+			key: '0x05 对称',
+			value: '四时间戳校时 2 ms / 2 ms：RTT 4.000 ms，偏移误差 P95 0.000 ms',
+		},
+		{
+			key: '0x05 不对称',
+			value: '四时间戳校时 2 ms / 6 ms：RTT 8.000 ms，误差上界 4.000 ms 覆盖',
+		},
+	],
+	gates: [
+		{
+			key: '光学延迟',
+			value: '240fps+ 光学相对光子延迟：PENDING_HARDWARE_CAPTURE',
+		},
+		{
+			key: '浸泡稳定性',
+			value: '1h 120Hz 真机浸泡稳定性：NOT_EVALUATED（仓库内尚未入库真机浸泡日志与设备快照）',
+		},
+		{
+			key: 'Gate 4A',
+			value: 'gate_4a_conclusion：not_evaluated',
+		},
+		{
+			key: '工具链',
+			value: 'probes/gate4a 分析与防伪造校验套件（analyze_optical.py / analyze_soak.py / validate_records.py）已就绪',
+		},
 	],
 };
 
 const comparison = [
 	{
 		dim: '链路',
-		deskmate: 'USB-C AOA 全双工 Bulk，有线直连',
+		deskmate: 'USB-C AOA 全双工 Bulk，USB-C 有线连接（不经网络）',
 		wireless: 'Wi-Fi / 局域网，受干扰与带宽波动影响',
 	},
 	{
@@ -154,7 +196,7 @@ const steps = [
 
 <LandingLayout
 	title="桌伴副屏 DeskMate — 一根 USB-C 线，把鸿蒙 / Android 平板变成 macOS / Windows 的 120Hz 独立扩展副屏"
-	description="桌伴副屏（DeskMate）通过 USB-C AOA 有线直连，把 HarmonyOS NEXT 与 Android 平板/手机变成 macOS / Windows 的 120Hz 独立扩展副屏：多设备并接、四模式反向触控、键鼠台 + Touch Bar、系统音频有线路由，移动端零网络权限。"
+	description="桌伴副屏（DeskMate）通过 USB-C AOA 有线连接（不经网络），把 HarmonyOS NEXT 与 Android 平板/手机变成 macOS / Windows 的 120Hz 独立扩展副屏：多设备并接、四模式反向触控、键鼠台 + Touch Bar、系统音频有线路由，移动端零网络权限。"
 >
 	<!-- ============================ Header ============================ -->
 	<header class="dm-header" data-header data-scrolled="false">
@@ -215,7 +257,7 @@ const steps = [
 					</p>
 
 					<ul class="dm-hero__pills">
-						<li class="dm-pill"><Glyph name="usb" size={14} />USB-C AOA 有线直连</li>
+						<li class="dm-pill"><Glyph name="usb" size={14} />USB-C AOA 有线</li>
 						<li class="dm-pill"><Glyph name="display" size={14} />多设备独立虚拟屏</li>
 						<li class="dm-pill"><Glyph name="touch" size={14} />四模式反向触控</li>
 						<li class="dm-pill"><Glyph name="permissions" size={14} />移动端零网络权限</li>
@@ -369,7 +411,7 @@ const steps = [
 						<h3>移动接收端</h3>
 						<p>硬解直出 Surface + 原生多点触控采集 + 音频播放。</p>
 						<div class="dm-eco__chips">
-							<span class="dm-chip dm-chip--accent">HarmonyOS NEXT 直连有线支持</span>
+							<span class="dm-chip dm-chip--accent">HarmonyOS NEXT USB-C 有线支持</span>
 							<span class="dm-chip">Android 8.0+</span>
 							<span class="dm-chip">AVCodec · MediaCodec</span>
 							<span class="dm-chip">OHAudio · AAudio</span>
@@ -436,8 +478,8 @@ const steps = [
 					<span class="dm-eyebrow"><Glyph name="diagnostics" size={14} />实测与架构</span>
 					<h2 class="dm-section__title">真实界面、真实链路、诚实口径的实测数据</h2>
 					<p class="dm-section__lede">
-						下面展示的界面截图来自 macOS 原生 Quiet Squircle 工作台；遥测数据来自 2026-12-07 的 1 小时双屏真机浸泡记录，
-						并明确标注了未覆盖的部分。
+						下面展示的界面截图来自 macOS 原生 Quiet Squircle 工作台；指标全部取自仓库已入库的共享 C++20 核心契约测试与
+						Gate 4A 本机软件基线记录（<code>probes/gate4a/records/local-software-baseline.json</code>），硬件门禁仍待执行的部分已如实标注。
 					</p>
 				</div>
 
@@ -475,9 +517,9 @@ const steps = [
 					<div class="dm-telemetry__head">
 						<span class="dm-telemetry__title">
 							<Glyph name="performance" size={18} />
-							<span>1 小时双屏 120Hz 浸泡实测（Host 侧遥测）</span>
+							<span>共享 C++20 核心软件基线与契约测试（已入库证据）</span>
 						</span>
-						<span class="dm-telemetry__run">{telemetry.date}</span>
+						<span class="dm-telemetry__run">{telemetry.source}</span>
 					</div>
 
 					<div class="dm-metrics">
@@ -493,42 +535,47 @@ const steps = [
 
 					<div class="dm-telemetry__body">
 						<div class="dm-telemetry__col">
-							<h4>测试条件</h4>
+							<h4>已入库实测基线</h4>
 							<ul>
-								<li><b>主机</b><span>Apple M4（10 核 / 16 GiB）· macOS 27.3 · 桌伴副屏 v1.16.0</span></li>
-								<li><b>主测设备</b><span>HUAWEI MatePad Pro 12.2 · 2800×1840 @ 120 Hz（HEVC）</span></li>
-								<li><b>并发设备</b><span>OPPO · 2152×1080 @ 60 Hz（HEVC）</span></li>
-								<li><b>链路</b><span>USB 3.0 Hub 5 Gbps（非直连 Reference Link）</span></li>
-								<li><b>负载</b><span>双屏 TestUFO 持续高帧动态负载（约 55.8 min / 3341 s）</span></li>
+								{
+									telemetry.baseline.map((item) => (
+										<li>
+											<b>{item.key}</b>
+											<span>{item.value}</span>
+										</li>
+									))
+								}
 							</ul>
 						</div>
 						<div class="dm-telemetry__col">
-							<h4>Host 侧实测口径</h4>
+							<h4>硬件门禁现状</h4>
 							<ul>
-								<li><b>MatePad</b><span>发送 407,419 / 408,057 帧 · 16.82 GB · 丢帧率计数器 encDrop = 0</span></li>
-								<li><b>OPPO</b><span>发送 200,353 / 200,361 帧 · 2.29 GB · 累加错误计数器全为 0</span></li>
-								<li><b>帧率</b><span>MatePad 瞬时 P50 116.0 / P95 120.0 fps；OPPO P50 60.0 / P95 62.0 fps</span></li>
-								<li><b>流状态</b><span>MatePad 720/720、OPPO 720/720 样本均为 streaming</span></li>
-								<li><b>会话拒绝</b><span>MatePad 638 帧（0.156%）、OPPO 8 帧（0.0040%），全部与关键帧恢复跳变并发</span></li>
+								{
+									telemetry.gates.map((item) => (
+										<li>
+											<b>{item.key}</b>
+											<span>{item.value}</span>
+										</li>
+									))
+								}
 							</ul>
 						</div>
 					</div>
 
 					<p class="dm-telemetry__foot">
-						<b>证据边界：</b>以上均为 Host 侧遥测。设备侧 <code>rxFps</code> / <code>renderFps</code> / <code>linkRttMs</code> /{' '}
-						<code>decodeAvgMs</code> 在本轮未采集；240fps 光学相对光子延迟仍为 <code>PENDING_HARDWARE_CAPTURE</code>；Gate 4A
-						整体结论维持 <code>NOT EVALUATED</code>，本页面不宣称任何光学延迟数值达标。运行 ID：
-						<code>{telemetry.run}</code>。
+						<b>证据边界：</b>以上数字仅覆盖共享 C++20 核心的软件基线与契约测试，
+						<strong>不含</strong> USB AOA 真实 Bulk 吞吐与线上时序、硬件视频编码 / 解码、设备渲染与光子延迟。仓库内尚未入库 1h 真机浸泡日志与
+						240fps 光学采集记录，因此本页不宣称任何光学延迟或 1h 浸泡达标结论。
 					</p>
 				</div>
 
 				<div class="dm-table-wrap">
 					<table class="dm-table">
-						<caption class="dm-sr-only">USB 有线直连（DeskMate）与常见无线投屏方案对比</caption>
+						<caption class="dm-sr-only">USB-C 有线连接（DeskMate）与常见无线投屏方案对比</caption>
 						<thead>
 							<tr>
 								<th scope="col">对比维度</th>
-								<th scope="col">USB 有线直连（DeskMate）</th>
+								<th scope="col">USB-C 有线连接（DeskMate）</th>
 								<th scope="col">常见无线投屏方案</th>
 							</tr>
 						</thead>

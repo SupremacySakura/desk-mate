@@ -157,6 +157,17 @@ python3 scripts/generate-android-icons.py --check
 
 站点本身由 [`.github/workflows/pages.yml`](https://github.com/SupremacySakura/desk-mate/blob/main/.github/workflows/pages.yml) 构建并部署到 GitHub Pages；`pull_request` 只跑构建校验，不发布。
 
+### 站点本地预览与构建
+
+```bash
+cd website
+npm ci
+npm run dev            # 本地预览（predev 只同步品牌与图标资产）
+npm run build          # 离线确定性构建（prebuild 只同步品牌与图标资产）
+```
+
+`npm run build` 不会联网刷新版本数据，下载区会沿用仓库内已提交的 `src/data/release-fallback.json` / `release.json`。如需在本地预览或构建前刷新 GitHub Release 元数据（`update-manifest.json`、安装包体积与 SHA-256），请先执行 `npm run sync:release`（best-effort，失败时自动回退到已提交快照），或直接用 `npm run build:release` 一步完成「同步 + 构建」。
+
 ## 贡献约定
 
 - 修改 `core/` 线缆结构或控制 opcode 时，须同步检查 `core/tests/` 与 `testdata/golden/`。

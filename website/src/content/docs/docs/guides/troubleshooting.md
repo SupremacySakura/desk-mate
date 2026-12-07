@@ -101,7 +101,7 @@ state=… rx=…B tx=…B frames=… bulkErrors=… profile=…
 | **主机能力** | 输入能力位十六进制值 + 镜像 / 画质是否支持 |
 | **电量（%）** | 本机电量（鸿蒙每 15 秒轮询 `batteryInfo`） |
 
-Host 侧遥测（`telemetry-breakdown.json` / 桥接日志）包含：瞬时与 5 s 窗帧率、编码码率、帧间隔 `gapMs.avg` / `gapMs.max`、`host_pending_video_bytes`、`backlog` / `usbTimeout` / `bulkErrors` / `encDrop` 累加计数器、协议会话拒绝 `rej`（`idr` / `inv` / `oth`）、流状态占比与 Host CPU / RSS。
+Host 侧桥接日志与运行诊断包含：瞬时与 5 s 窗帧率、编码码率、帧间隔 `gapMs.avg` / `gapMs.max`、`host_pending_video_bytes`、`backlog` / `usbTimeout` / `bulkErrors` / `encDrop` 累加计数器、协议会话拒绝 `rej`（`idr` / `inv` / `oth`）、流状态占比与 Host CPU / RSS。
 
 ## 采集诊断信息
 

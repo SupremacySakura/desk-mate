@@ -11,6 +11,7 @@
     "dev": "astro dev",
     "prebuild": "node scripts/sync-assets.mjs",
     "build": "astro build",
+    "build:release": "npm run sync:release && npm run build",
     "preview": "astro preview",
     "astro": "astro"
   },
