@@ -285,11 +285,14 @@ func postTabletPoint(
   - `buildWorkModesForState(..., isPhone, hostSupportsMirrorDisplay, hostSupportsStylusPen)`：
     - 当 `isPhone === true` 时直接过滤隐藏 `drawing_tablet` 卡片；
     - 当已连接但 `!hostSupportsStylusPen` 时卡片置灰，标签显示「需更新主机」。
-- **纯数位板界面布局（`components/DrawingTabletView.ets`，遵循 Quiet Squircle 极简深色视觉）**：
-  - **主画布区**：纯深灰/近黑底色（降低 OLED 功耗与屏幕眩光，防止烧屏），居中显示有效感应区淡边框与极小角标（如 `16:9 · 主显示器`），悬停/落笔时在笔尖下方渲染轻量局部反馈点（可选关闭，默认极淡不干扰视觉）。
-  - **顶部极简浮动胶囊（自动弱化防误触）**：返回首页/切换模式按钮、映射模式切换（「等比 / 铺满」）、左/右手模式切换、快捷栏折叠开关。
+- **纯数位板界面布局（`components/DrawingTabletView.ets` + `deskmate/Motion.ets`，遵循 Apple Fluid Interfaces 与 Quiet Squircle 极简深色视觉）**：
+  - **三层冷调暗色材质与克制层级**：
+    - 摒弃高噪点硬灰描边，建立「OLED 深空画布底面（`#07090D`）→ 有效感应区微抬面（`#0D1017`）→ 半透明磨砂浮动控件（`BlurStyle.BACKGROUND_THIN` / `BACKGROUND_REGULAR` + `0.6–0.7 vp` 极细内高光 `#14FFFFFF–#1FFFFFFF`）」三层材质与同心圆角体系；遵循「不将两层半透明玻璃直接叠放」原则，侧栏内的键帽采用实色深灰微抬面（`#1A1F2B`）保证文本与 `tnum` 快捷键标签高可读性。
+  - **主画布区**：深邃 OLED 暗色底面，有效感应区采用极细框 + 四角柔和 L 形定位角标 + 极低干扰比例标注（如 `16:10 · 等比映射`）；切换「等比 ↔ 铺满」或折叠/左右切换侧栏时，感应区矩形尺寸与位置通过临界阻尼弹簧曲线（`curves.springMotion(0.32, 1.0)`）可中断平滑插值；软橡皮激活时边框与状态点平滑过渡为暖琥珀色调。笔尖悬停/落笔光标刻意**不挂位置动画**，保证 1:1 零延迟跟手光晕反馈。
+  - **顶部浮动工具栏**：按信息层级分组为左侧「退出 + 目标主机与等宽分辨率胶囊」与右侧「等比/铺满分段胶囊 + 快捷栏位置/折叠/自定义胶囊 + 切回副屏胶囊」，并支持 `TouchType.Down` 即时微缩与响应弹簧回弹。
   - **可折叠单侧 ExpressKeys 快捷栏（`deskmate/TabletExpressKeys.ets` + `components/ExpressKeysEditorModal.ets`，默认靠左）**：
     - **纯客户端零协议改动**：全部键盘动作复用现有 `native.sendInput(KEY_KIND, ...)`（USB HID Usage Page `0x07`），笔辅助动作复用 `PenInputRouter` 的 `PEN_FLAG_ERASER`（`setSoftwareEraser`）与 `PEN_FLAG_BARREL_SECONDARY`（`setSoftwareBarrelSecondary`）。
+    - **流体按压与空间一致性**：ExpressKeys 键帽在 `TouchType.Down` 瞬间触发物理按压微缩（`0.95`）与高亮（`curves.responsiveSpringMotion`），长按连发（`repeatOnHold`）时附带克制脉冲指示；侧栏折叠/展开沿所处边缘同路径进出（`sidebarEdgeTransition`）；快速切换 Popover 从触发的方案胶囊附近锚定展开/收回（`anchoredPopoverTransition`）；编辑器弹窗采用居中对称弹簧缩放与背景柔暗转场（`modalScaleTransition` / `backdropScrimTransition`）。全链路遵守 `REDUCE_MOTION_STORAGE_KEY`，系统开启「减弱动态效果」时自动退化为温和淡入淡出。
     - **多场景预设方案（Profile）**：内置 3 套默认方案（每套按 `handshakeHostOs` / `hostOs` 自动适配 macOS `⌘` 与 Windows `Ctrl`，其中内置「重做」通过 `winOverride` 实现 macOS 默认 `⇧⌘Z`、Windows 默认 `Ctrl+Y`，一旦用户自定义键位即按自定义配置发送）：
       1. **通用绘画**（默认，适配 PS / Krita / CSP，9 键）：撤销、重做、抓手（按住 `Space`）、缩笔（`[`，支持长按连发）、扩笔（`]`，支持长按连发）、软橡皮（切换）、Shift（按住）、吸色（按住 `Opt/Alt`）、笔右键（按住 `pen_secondary_hold`）。
       2. **笔记批注**（适配 OneNote / 无边记 / PDF，7 键）：撤销、重做、软橡皮（切换）、笔右键（按住）、缩小（主修饰+`-`）、放大（主修饰+`=`）、抓手（按住 `Space`）。
@@ -299,8 +302,11 @@ func postTabletPoint(
       - `key_hold`（按住保持）：按下发 `KeyDown`、松开/取消发 `KeyUp`；若为主修饰键（含自动主修饰键）同步维护 `heldModMask`；支持多键同时按住及离页 `releaseAllInputs()` 全释放。
       - `eraser_toggle`（软橡皮开关）：切换 `PenInputRouter.setSoftwareEraser(...)`。
       - `pen_secondary_hold`（笔右键/侧键按住）：通过 `PenInputRouter.setSoftwareBarrelSecondary(...)` 在按住期间置位 `PEN_FLAG_BARREL_SECONDARY`，松手/取消/离页立即复位。
-    - **交互与编辑器**：侧栏顶部方案胶囊一键弹出切换浮层，底部提供「编辑模式」（开启后轻点侧栏任意按键直接编辑该键）与「自定义方案」入口；居中深色编辑弹窗提供方案复制新建/重命名/删除/恢复默认、槽位列表与分组可视化按键选择面板（常用与导航、常用符号、A–Z、0–9、F1–F12 及按住模式修饰键，点选即绑定），实时预览当前主机快捷键标签；≤8 键等分自适应排布，>8 键或窄屏时平滑滚动。
-    - **本地持久化（`Index.ets` `PersistentStorage`）**：持久化当前方案与全部自定义配置 JSON（`deskMateTabletExpressKeysConfig`，含 `schemaVersion = 1` 与严格反序列化容错校验），以及数位板 UI 偏好（`deskMateTabletForceProportions`、`deskMateTabletExpressKeysOnRight`、`deskMateTabletExpressKeysCollapsed`）。
+    - **全部场景可重命名与显眼新增场景体验**：
+      - **全部场景支持重命名（含 3 套内置方案）**：取消 `isBuiltIn` 对重命名的限制，用户可将「通用绘画」等内置方案直接改名为「Photoshop」「Krita」等并持久化；点击「恢复默认」（单方案或全部）时，内置方案恢复回原始默认名称与默认按键。
+      - **显眼「+ 新增场景」入口**：侧栏快速切换 Popover 与编辑器顶部方案栏均提供醒目的「+ 新增场景」入口（支持最多 `MAX_EXPRESS_KEY_PROFILES = 12` 套并实时显示计数）；在编辑器中可清晰选择「空白场景」（1 个起始按键，从零自定义）或「基于当前方案复制」，创建后自动切换至新场景并立即展开并聚焦重命名输入框，方便第一时间命名（如 `Blender`、`CSP`）。
+      - **交互与编辑器**：侧栏底部提供「编辑模式」（开启后轻点侧栏任意按键直接编辑该键）与设置按钮；居中深色编辑弹窗提供槽位列表与分组可视化按键选择面板（常用与导航、常用符号、A–Z、0–9、F1–F12 及按住模式修饰键，点选即绑定），分段选择器支持弹簧切换动画并实时预览当前主机快捷键标签；≤8 键等分自适应排布，>8 键或窄屏时平滑滚动。
+    - **本地持久化（`Index.ets` `PersistentStorage`）**：持久化当前方案（含内置方案自定义名称）与全部自定义配置 JSON（`deskMateTabletExpressKeysConfig`，含 `schemaVersion = 1` 与严格反序列化容错校验），以及数位板 UI 偏好（`deskMateTabletForceProportions`、`deskMateTabletExpressKeysOnRight`、`deskMateTabletExpressKeysCollapsed`）。
 
 - **N-API 桥接（`entry/src/main/cpp/device_engine.{hpp,cpp}`）**：
   - 新增 `sendPenInput(phase, flags, x, y, pressure, tiltX, tiltY, twist, timestampUs)` 零拷贝直通 `DeviceSession::send_pen_input()`；

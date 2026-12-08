@@ -708,25 +708,75 @@ export function createNewExpressKeySlot(existingSlots: Array<ExpressKeySlot>): E
   };
 }
 
+function allocateUniqueCustomProfileId(config: ExpressKeysConfig): string {
+  const baseMs: number = Date.now();
+  let newId: string = `custom_${baseMs}`;
+  let suffix: number = 1;
+  while (findProfileIndexById(config, newId) >= 0) {
+    suffix += 1;
+    newId = `custom_${baseMs}_${suffix}`;
+  }
+  return newId;
+}
+
+export function generateUniqueProfileName(config: ExpressKeysConfig, baseName: string): string {
+  const cleanBase: string = sanitizeProfileName(baseName, '新场景');
+  const hasName = (candidate: string): boolean =>
+    config.profiles.some((p: ExpressKeyProfile) => p.name === candidate);
+  if (!hasName(cleanBase)) {
+    return cleanBase;
+  }
+  for (let i: number = 2; i <= MAX_EXPRESS_KEY_PROFILES + 2; i++) {
+    const suffix: string = ` ${i}`;
+    const trimmedBase: string = cleanBase.slice(0, Math.max(1, MAX_PROFILE_NAME_LEN - suffix.length)).trim();
+    const candidate: string = sanitizeProfileName(`${trimmedBase}${suffix}`, cleanBase);
+    if (!hasName(candidate)) {
+      return candidate;
+    }
+  }
+  return cleanBase;
+}
+
+export function createBlankProfileInConfig(
+  config: ExpressKeysConfig,
+  customName?: string
+): ExpressKeysConfig {
+  if (config.profiles.length >= MAX_EXPRESS_KEY_PROFILES) {
+    return config;
+  }
+  const newId: string = allocateUniqueCustomProfileId(config);
+  const name: string = customName !== undefined && customName.trim().length > 0
+    ? sanitizeProfileName(customName, '新场景')
+    : generateUniqueProfileName(config, '新场景');
+  const created: ExpressKeyProfile = {
+    id: newId,
+    name: name,
+    isBuiltIn: false,
+    keys: [makeUndoSlot('undo')]
+  };
+  const next: ExpressKeysConfig = cloneExpressKeysConfig(config);
+  next.profiles.push(created);
+  next.activeProfileId = created.id;
+  return next;
+}
+
 export function duplicateProfileInConfig(
   config: ExpressKeysConfig,
-  sourceProfileId: string
+  sourceProfileId: string,
+  customName?: string
 ): ExpressKeysConfig {
   if (config.profiles.length >= MAX_EXPRESS_KEY_PROFILES) {
     return config;
   }
   const srcIdx: number = findProfileIndexById(config, sourceProfileId);
   const src: ExpressKeyProfile = srcIdx >= 0 ? config.profiles[srcIdx] : config.profiles[0];
-  let newId: string = `custom_${Date.now()}`;
-  let suffix: number = 1;
-  while (findProfileIndexById(config, newId) >= 0) {
-    suffix += 1;
-    newId = `custom_${Date.now()}_${suffix}`;
-  }
+  const newId: string = allocateUniqueCustomProfileId(config);
   const copied: ExpressKeyProfile = cloneExpressKeyProfile(src);
   copied.id = newId;
   copied.isBuiltIn = false;
-  copied.name = sanitizeProfileName(`${src.name} 副本`, '自定义方案');
+  copied.name = customName !== undefined && customName.trim().length > 0
+    ? sanitizeProfileName(customName, '自定义方案')
+    : generateUniqueProfileName(config, `${src.name} 副本`);
   const next: ExpressKeysConfig = cloneExpressKeysConfig(config);
   next.profiles.push(copied);
   next.activeProfileId = copied.id;

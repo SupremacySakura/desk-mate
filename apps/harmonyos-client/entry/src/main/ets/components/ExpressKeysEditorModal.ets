@@ -5,11 +5,15 @@ import {
   HID_MOD_SHIFT
 } from '../deskmate/KeyboardLayout';
 import {
+  backdropScrimTransition,
+  modalScaleTransition,
+  panelExpandTransition,
   REDUCE_MOTION_STORAGE_KEY,
   uiSpringAnimateParam
 } from '../deskmate/Motion';
 import {
   cloneExpressKeysConfig,
+  createBlankProfileInConfig,
   createDefaultExpressKeysConfig,
   createNewExpressKeySlot,
   duplicateProfileInConfig,
@@ -49,11 +53,14 @@ const ACTION_TYPE_OPTIONS: Array<ActionTypeOption> = [
   { type: 'pen_secondary_hold', label: '笔右键' }
 ];
 
+const PROFILE_RENAME_INPUT_ID: string = 'expressKeyProfileRenameInput';
+
 @Component
 export struct ExpressKeysEditorModal {
   @Prop config: ExpressKeysConfig = createDefaultExpressKeysConfig();
   @Prop isMac: boolean = true;
   @Prop initialSlotIndex: number = 0;
+  @Prop initialAction: 'none' | 'new_profile' = 'none';
   @StorageProp(REDUCE_MOTION_STORAGE_KEY) private reduceMotion: boolean = false;
 
   onChangeConfig: (next: ExpressKeysConfig) => void = () => {};
@@ -61,7 +68,9 @@ export struct ExpressKeysEditorModal {
 
   @State private selectedSlotIndex: number = 0;
   @State private labelDraft: string = '';
+  @State private creatingProfile: boolean = false;
   @State private renamingProfile: boolean = false;
+  @State private renamePlaceholderName: string = '';
   @State private profileNameDraft: string = '';
   @State private confirmDeleteProfile: boolean = false;
   @State private confirmResetMenu: boolean = false;
@@ -77,6 +86,10 @@ export struct ExpressKeysEditorModal {
       this.labelDraft = profile.keys[clampedIndex].label;
     }
     this.profileNameDraft = profile.name;
+    this.renamePlaceholderName = profile.name;
+    if (this.initialAction === 'new_profile' && this.config.profiles.length < MAX_EXPRESS_KEY_PROFILES) {
+      this.creatingProfile = true;
+    }
   }
 
   private activeProfile(): ExpressKeyProfile {
@@ -89,6 +102,16 @@ export struct ExpressKeysEditorModal {
     return profile.keys[idx];
   }
 
+  private focusRenameInput(): void {
+    setTimeout(() => {
+      try {
+        this.getUIContext().getFocusController().requestFocus(PROFILE_RENAME_INPUT_ID);
+      } catch (_err) {
+        // Ignore if input is already unmounted.
+      }
+    }, 80);
+  }
+
   private commitConfig(next: ExpressKeysConfig, nextSlotIndex?: number): void {
     const profile: ExpressKeyProfile = getActiveProfile(next);
     const idx: number = nextSlotIndex !== undefined
@@ -99,6 +122,7 @@ export struct ExpressKeysEditorModal {
       this.labelDraft = profile.keys[idx].label;
     }
     this.profileNameDraft = profile.name;
+    this.renamePlaceholderName = profile.name;
     this.onChangeConfig(next);
   }
 
@@ -106,6 +130,7 @@ export struct ExpressKeysEditorModal {
     if (profileId === this.config.activeProfileId) {
       return;
     }
+    this.creatingProfile = false;
     this.renamingProfile = false;
     this.confirmDeleteProfile = false;
     this.confirmResetMenu = false;
@@ -189,28 +214,61 @@ export struct ExpressKeysEditorModal {
     this.commitConfig(next, nextSelected);
   }
 
+  private createBlankProfile(): void {
+    if (this.config.profiles.length >= MAX_EXPRESS_KEY_PROFILES) {
+      return;
+    }
+    this.creatingProfile = false;
+    this.confirmDeleteProfile = false;
+    this.confirmResetMenu = false;
+    const next: ExpressKeysConfig = createBlankProfileInConfig(this.config);
+    this.commitConfig(next, 0);
+    const created: ExpressKeyProfile = getActiveProfile(next);
+    this.renamePlaceholderName = created.name;
+    this.profileNameDraft = '';
+    this.renamingProfile = true;
+    this.focusRenameInput();
+  }
+
   private duplicateCurrentProfile(): void {
     if (this.config.profiles.length >= MAX_EXPRESS_KEY_PROFILES) {
       return;
     }
-    this.renamingProfile = false;
+    this.creatingProfile = false;
     this.confirmDeleteProfile = false;
     this.confirmResetMenu = false;
     const next: ExpressKeysConfig = duplicateProfileInConfig(this.config, this.activeProfile().id);
     this.commitConfig(next, 0);
+    const created: ExpressKeyProfile = getActiveProfile(next);
+    this.renamePlaceholderName = created.name;
+    this.profileNameDraft = '';
+    this.renamingProfile = true;
+    this.focusRenameInput();
+  }
+
+  private toggleRenameBar(): void {
+    this.creatingProfile = false;
+    this.confirmDeleteProfile = false;
+    this.confirmResetMenu = false;
+    if (this.renamingProfile) {
+      this.renamingProfile = false;
+      return;
+    }
+    const active: ExpressKeyProfile = this.activeProfile();
+    this.renamePlaceholderName = active.name;
+    this.profileNameDraft = active.name;
+    this.renamingProfile = true;
+    this.focusRenameInput();
   }
 
   private saveProfileRename(): void {
     const active: ExpressKeyProfile = this.activeProfile();
-    if (active.isBuiltIn) {
-      this.renamingProfile = false;
-      return;
-    }
     const next: ExpressKeysConfig = cloneExpressKeysConfig(this.config);
     const pIdx: number = findProfileIndexById(next, next.activeProfileId);
     if (pIdx >= 0) {
       next.profiles[pIdx].name = sanitizeProfileName(this.profileNameDraft, active.name);
       this.profileNameDraft = next.profiles[pIdx].name;
+      this.renamePlaceholderName = next.profiles[pIdx].name;
       this.onChangeConfig(next);
     }
     this.renamingProfile = false;
@@ -240,12 +298,14 @@ export struct ExpressKeysEditorModal {
     }
     const next: ExpressKeysConfig = restoreSingleBuiltInProfile(this.config, active.id);
     this.confirmResetMenu = false;
+    this.renamingProfile = false;
     this.commitConfig(next, 0);
   }
 
   private restoreAllDefault(): void {
     const next: ExpressKeysConfig = createDefaultExpressKeysConfig();
     this.confirmResetMenu = false;
+    this.creatingProfile = false;
     this.renamingProfile = false;
     this.confirmDeleteProfile = false;
     this.commitConfig(next, 0);
@@ -342,20 +402,39 @@ export struct ExpressKeysEditorModal {
   }
 
   @Builder
+  private plusIcon(color: ResourceColor) {
+    Stack({ alignContent: Alignment.Center }) {
+      Row()
+        .width(9.5)
+        .height(1.5)
+        .borderRadius(1)
+        .backgroundColor(color)
+      Column()
+        .width(1.5)
+        .height(9.5)
+        .borderRadius(1)
+        .backgroundColor(color)
+    }
+    .width(12)
+    .height(12)
+    .hitTestBehavior(HitTestMode.None)
+  }
+
+  @Builder
   private modifierChip(label: string, active: boolean, onTap: () => void) {
     Button({ type: ButtonType.Normal }) {
       Text(label)
         .fontSize(12)
         .fontWeight(FontWeight.Medium)
-        .fontColor(active ? '#FFFFFF' : '#B8C0CF')
+        .fontColor(active ? '#FFFFFF' : '#C2CAD9')
         .maxLines(1)
     }
     .height(30)
     .padding({ left: 11, right: 11 })
     .borderRadius(999)
-    .backgroundColor(active ? '#2E7BFF' : '#1E222C')
-    .border({ width: 0.8, color: active ? '#5C92FF' : '#2E3442' })
-    .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
+    .backgroundColor(active ? '#2E7BFF' : '#1B202C')
+    .border({ width: 0.6, color: active ? '#70A8FF' : '#14FFFFFF' })
+    .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
     .onClick(onTap)
   }
 
@@ -371,29 +450,29 @@ export struct ExpressKeysEditorModal {
                   Text(profile.name)
                     .fontSize(12)
                     .fontWeight(profile.id === this.config.activeProfileId ? FontWeight.Medium : FontWeight.Normal)
-                    .fontColor(profile.id === this.config.activeProfileId ? '#FFFFFF' : '#B4BCCB')
+                    .fontColor(profile.id === this.config.activeProfileId ? '#FFFFFF' : '#C0C8D6')
                     .maxLines(1)
                     .textOverflow({ overflow: TextOverflow.Ellipsis })
                     .constraintSize({ maxWidth: 132 })
                   if (!profile.isBuiltIn) {
                     Text('自定义')
                       .fontSize(9.5)
-                      .fontColor(profile.id === this.config.activeProfileId ? '#DCE8FF' : '#7C8596')
+                      .fontColor(profile.id === this.config.activeProfileId ? '#DBEAFE' : '#8590A3')
                       .padding({ left: 5, right: 5, top: 1, bottom: 1 })
                       .borderRadius(4)
-                      .backgroundColor(profile.id === this.config.activeProfileId ? '#28FFFFFF' : '#252A36')
+                      .backgroundColor(profile.id === this.config.activeProfileId ? '#28FFFFFF' : '#12FFFFFF')
                   }
                 }
               }
               .height(30)
               .padding({ left: 11, right: 11 })
               .borderRadius(999)
-              .backgroundColor(profile.id === this.config.activeProfileId ? '#2E7BFF' : '#1D212B')
+              .backgroundColor(profile.id === this.config.activeProfileId ? '#2E7BFF' : '#1B202C')
               .border({
-                width: 0.8,
-                color: profile.id === this.config.activeProfileId ? '#5C92FF' : '#2D3340'
+                width: 0.6,
+                color: profile.id === this.config.activeProfileId ? '#70A8FF' : '#14FFFFFF'
               })
-              .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
+              .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
               .onClick(() => this.selectProfile(profile.id))
             }, (profile: ExpressKeyProfile) => `${profile.id}_${profile.name}_${profile.id === this.config.activeProfileId ? 1 : 0}`)
           }
@@ -403,83 +482,100 @@ export struct ExpressKeysEditorModal {
         .layoutWeight(1)
 
         Row({ space: 6 }) {
+          // Prominent "+ 新增场景" button
+          Button({ type: ButtonType.Normal }) {
+            Row({ space: 5 }) {
+              this.plusIcon(this.config.profiles.length < MAX_EXPRESS_KEY_PROFILES ? '#FFFFFF' : '#8590A3')
+              Text('新增场景')
+                .fontSize(11.5)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(this.config.profiles.length < MAX_EXPRESS_KEY_PROFILES ? '#FFFFFF' : '#8590A3')
+                .maxLines(1)
+              Text(`${this.config.profiles.length}/${MAX_EXPRESS_KEY_PROFILES}`)
+                .fontSize(10)
+                .fontFeature('"tnum" 1')
+                .fontColor(this.config.profiles.length < MAX_EXPRESS_KEY_PROFILES ? '#DBEAFE' : '#747E91')
+            }
+          }
+          .height(30)
+          .padding({ left: 10, right: 10 })
+          .borderRadius(9)
+          .backgroundColor(
+            this.config.profiles.length < MAX_EXPRESS_KEY_PROFILES
+              ? (this.creatingProfile ? '#2E7BFF' : '#244A94')
+              : '#191D26'
+          )
+          .border({
+            width: 0.6,
+            color: this.config.profiles.length < MAX_EXPRESS_KEY_PROFILES
+              ? (this.creatingProfile ? '#78ADFF' : '#4D60A5FA')
+              : '#12FFFFFF'
+          })
+          .enabled(this.config.profiles.length < MAX_EXPRESS_KEY_PROFILES)
+          .opacity(this.config.profiles.length < MAX_EXPRESS_KEY_PROFILES ? 1 : 0.6)
+          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+          .onClick(() => {
+            this.renamingProfile = false;
+            this.confirmDeleteProfile = false;
+            this.confirmResetMenu = false;
+            this.creatingProfile = !this.creatingProfile;
+          })
+
+          // Rename button — available for ALL profiles (built-in & custom)
           Button({ type: ButtonType.Normal }) {
             Row({ space: 4 }) {
-              StudioGlyph({ name: 'copy', glyphSize: 13, color: '#D6DBE5' })
-              Text('复制新建')
+              StudioGlyph({ name: 'edit', glyphSize: 12.5, color: this.renamingProfile ? '#FFFFFF' : '#D6DCE7' })
+              Text('重命名')
                 .fontSize(11.5)
-                .fontColor('#D6DBE5')
+                .fontWeight(FontWeight.Medium)
+                .fontColor(this.renamingProfile ? '#FFFFFF' : '#D6DCE7')
                 .maxLines(1)
             }
           }
           .height(30)
           .padding({ left: 10, right: 10 })
-          .borderRadius(8)
-          .backgroundColor('#1E222C')
-          .border({ width: 0.8, color: '#2E3442' })
-          .enabled(this.config.profiles.length < MAX_EXPRESS_KEY_PROFILES)
-          .opacity(this.config.profiles.length < MAX_EXPRESS_KEY_PROFILES ? 1 : 0.45)
-          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
-          .onClick(() => this.duplicateCurrentProfile())
+          .borderRadius(9)
+          .backgroundColor(this.renamingProfile ? '#243659' : '#1B202C')
+          .border({ width: 0.6, color: this.renamingProfile ? '#665C92FF' : '#14FFFFFF' })
+          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+          .onClick(() => this.toggleRenameBar())
 
-          if (!this.activeProfile().isBuiltIn) {
+          if (!this.activeProfile().isBuiltIn && this.config.profiles.length > 1) {
             Button({ type: ButtonType.Normal }) {
-              Row({ space: 4 }) {
-                StudioGlyph({ name: 'edit', glyphSize: 13, color: '#D6DBE5' })
-                Text('重命名')
-                  .fontSize(11.5)
-                  .fontColor('#D6DBE5')
-                  .maxLines(1)
-              }
+              StudioGlyph({ name: 'trash', glyphSize: 13.5, color: '#F8717D' })
             }
+            .width(30)
             .height(30)
-            .padding({ left: 10, right: 10 })
-            .borderRadius(8)
-            .backgroundColor(this.renamingProfile ? '#1D2B45' : '#1E222C')
-            .border({ width: 0.8, color: this.renamingProfile ? '#3D82FF' : '#2E3442' })
-            .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
+            .borderRadius(9)
+            .backgroundColor(this.confirmDeleteProfile ? '#331B20' : '#1B202C')
+            .border({ width: 0.6, color: this.confirmDeleteProfile ? '#66F8717D' : '#14FFFFFF' })
+            .accessibilityText('删除自定义方案')
+            .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
             .onClick(() => {
-              this.confirmDeleteProfile = false;
+              this.creatingProfile = false;
+              this.renamingProfile = false;
               this.confirmResetMenu = false;
-              this.profileNameDraft = this.activeProfile().name;
-              this.renamingProfile = !this.renamingProfile;
+              this.confirmDeleteProfile = !this.confirmDeleteProfile;
             })
-
-            if (this.config.profiles.length > 1) {
-              Button({ type: ButtonType.Normal }) {
-                StudioGlyph({ name: 'trash', glyphSize: 14, color: '#F8717D' })
-              }
-              .width(30)
-              .height(30)
-              .borderRadius(8)
-              .backgroundColor(this.confirmDeleteProfile ? '#30191D' : '#1E222C')
-              .border({ width: 0.8, color: this.confirmDeleteProfile ? '#5C2830' : '#2E3442' })
-              .accessibilityText('删除自定义方案')
-              .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
-              .onClick(() => {
-                this.renamingProfile = false;
-                this.confirmResetMenu = false;
-                this.confirmDeleteProfile = !this.confirmDeleteProfile;
-              })
-            }
           }
 
           Button({ type: ButtonType.Normal }) {
             Row({ space: 4 }) {
-              StudioGlyph({ name: 'refresh', glyphSize: 13, color: '#D6DBE5' })
+              StudioGlyph({ name: 'refresh', glyphSize: 12.5, color: this.confirmResetMenu ? '#FCD34D' : '#D6DCE7' })
               Text('恢复默认')
                 .fontSize(11.5)
-                .fontColor('#D6DBE5')
+                .fontColor(this.confirmResetMenu ? '#FCD34D' : '#D6DCE7')
                 .maxLines(1)
             }
           }
           .height(30)
           .padding({ left: 10, right: 10 })
-          .borderRadius(8)
-          .backgroundColor(this.confirmResetMenu ? '#2D2415' : '#1E222C')
-          .border({ width: 0.8, color: this.confirmResetMenu ? '#54411F' : '#2E3442' })
-          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
+          .borderRadius(9)
+          .backgroundColor(this.confirmResetMenu ? '#2D2415' : '#1B202C')
+          .border({ width: 0.6, color: this.confirmResetMenu ? '#66F5B238' : '#14FFFFFF' })
+          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
           .onClick(() => {
+            this.creatingProfile = false;
             this.renamingProfile = false;
             this.confirmDeleteProfile = false;
             this.confirmResetMenu = !this.confirmResetMenu;
@@ -490,19 +586,91 @@ export struct ExpressKeysEditorModal {
       .width('100%')
       .alignItems(VerticalAlign.Center)
 
-      if (this.renamingProfile && !this.activeProfile().isBuiltIn) {
+      if (this.creatingProfile) {
         Row({ space: 8 }) {
-          Text('方案名称')
+          Text(`新增场景 (${this.config.profiles.length}/${MAX_EXPRESS_KEY_PROFILES})`)
             .fontSize(12)
-            .fontColor('#A3A6B1')
+            .fontWeight(FontWeight.Medium)
+            .fontFeature('"tnum" 1')
+            .fontColor('#9DC0FF')
+            .layoutWeight(1)
+            .maxLines(1)
+
+          Button({ type: ButtonType.Normal }) {
+            Row({ space: 5 }) {
+              this.plusIcon('#FFFFFF')
+              Text('空白场景')
+                .fontSize(11.5)
+                .fontWeight(FontWeight.Medium)
+                .fontColor('#FFFFFF')
+            }
+          }
+          .height(30)
+          .padding({ left: 12, right: 12 })
+          .backgroundColor('#2E7BFF')
+          .border({ width: 0.6, color: '#78ADFF' })
+          .borderRadius(8)
+          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+          .onClick(() => this.createBlankProfile())
+
+          Button({ type: ButtonType.Normal }) {
+            Row({ space: 5 }) {
+              StudioGlyph({ name: 'copy', glyphSize: 12.5, color: '#E2E7F0' })
+              Text(`基于「${this.activeProfile().name}」复制`)
+                .fontSize(11.5)
+                .fontWeight(FontWeight.Medium)
+                .fontColor('#E2E7F0')
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+                .constraintSize({ maxWidth: 190 })
+            }
+          }
+          .height(30)
+          .padding({ left: 11, right: 11 })
+          .backgroundColor('#1E2432')
+          .border({ width: 0.6, color: '#24FFFFFF' })
+          .borderRadius(8)
+          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+          .onClick(() => this.duplicateCurrentProfile())
+
+          Button('取消', { type: ButtonType.Normal })
+            .height(30)
+            .padding({ left: 10, right: 10 })
+            .fontSize(11.5)
+            .fontColor('#B4BCCB')
+            .backgroundColor('#1B202C')
+            .border({ width: 0.6, color: '#14FFFFFF' })
+            .borderRadius(8)
+            .onClick(() => {
+              this.creatingProfile = false;
+            })
+        }
+        .width('100%')
+        .padding({ left: 11, right: 10, top: 8, bottom: 8 })
+        .backgroundColor('#161D2C')
+        .borderRadius(11)
+        .border({ width: 0.6, color: '#4560A5FA' })
+        .transition(panelExpandTransition(this.reduceMotion, -6, 0.26, false))
+      } else if (this.renamingProfile) {
+        Row({ space: 8 }) {
+          Text('场景名称')
+            .fontSize(12)
+            .fontWeight(FontWeight.Medium)
+            .fontColor('#B4BCCB')
             .flexShrink(0)
-          TextInput({ text: this.profileNameDraft, placeholder: '输入方案名称' })
+          TextInput({
+            text: this.profileNameDraft,
+            placeholder: `输入名称，如 Blender、CSP（留空用「${this.renamePlaceholderName}」）`
+          })
+            .id(PROFILE_RENAME_INPUT_ID)
+            .defaultFocus(true)
             .maxLength(MAX_PROFILE_NAME_LEN)
+            .enterKeyType(EnterKeyType.Done)
             .fontSize(12.5)
             .fontColor('#F4F4F6')
-            .placeholderColor('#727580')
-            .backgroundColor('#12141A')
-            .border({ width: 0.8, color: '#2E3442' })
+            .placeholderColor('#72798A')
+            .backgroundColor('#0F1218')
+            .border({ width: 0.6, color: '#24FFFFFF' })
             .borderRadius(8)
             .height(32)
             .layoutWeight(1)
@@ -512,33 +680,37 @@ export struct ExpressKeysEditorModal {
             .onSubmit(() => this.saveProfileRename())
           Button('保存', { type: ButtonType.Normal })
             .height(30)
-            .padding({ left: 12, right: 12 })
+            .padding({ left: 13, right: 13 })
             .fontSize(12)
+            .fontWeight(FontWeight.Medium)
             .fontColor('#FFFFFF')
             .backgroundColor('#2E7BFF')
             .borderRadius(8)
+            .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
             .onClick(() => this.saveProfileRename())
           Button('取消', { type: ButtonType.Normal })
             .height(30)
             .padding({ left: 10, right: 10 })
             .fontSize(12)
             .fontColor('#B4BCCB')
-            .backgroundColor('#1E222C')
+            .backgroundColor('#1B202C')
+            .border({ width: 0.6, color: '#14FFFFFF' })
             .borderRadius(8)
             .onClick(() => {
               this.renamingProfile = false;
             })
         }
         .width('100%')
-        .padding({ left: 10, right: 10, top: 7, bottom: 7 })
-        .backgroundColor('#191D26')
-        .borderRadius(10)
-        .border({ width: 0.8, color: '#2D4775' })
+        .padding({ left: 11, right: 10, top: 8, bottom: 8 })
+        .backgroundColor('#161D2C')
+        .borderRadius(11)
+        .border({ width: 0.6, color: '#4560A5FA' })
+        .transition(panelExpandTransition(this.reduceMotion, -6, 0.26, false))
       } else if (this.confirmDeleteProfile && !this.activeProfile().isBuiltIn) {
         Row({ space: 8 }) {
-          Text(`确认删除自定义方案「${this.activeProfile().name}」？`)
+          Text(`确认删除自定义场景「${this.activeProfile().name}」？删除后无法撤销`)
             .fontSize(12)
-            .fontColor('#F8717D')
+            .fontColor('#FCA5A5')
             .layoutWeight(1)
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -546,41 +718,48 @@ export struct ExpressKeysEditorModal {
             .height(28)
             .padding({ left: 12, right: 12 })
             .fontSize(11.5)
+            .fontWeight(FontWeight.Medium)
             .fontColor('#FFFFFF')
             .backgroundColor('#D93B4B')
             .borderRadius(8)
+            .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
             .onClick(() => this.deleteCurrentCustomProfile())
           Button('取消', { type: ButtonType.Normal })
             .height(28)
             .padding({ left: 10, right: 10 })
             .fontSize(11.5)
             .fontColor('#B4BCCB')
-            .backgroundColor('#1E222C')
+            .backgroundColor('#1B202C')
+            .border({ width: 0.6, color: '#14FFFFFF' })
             .borderRadius(8)
             .onClick(() => {
               this.confirmDeleteProfile = false;
             })
         }
         .width('100%')
-        .padding({ left: 10, right: 10, top: 7, bottom: 7 })
-        .backgroundColor('#30191D')
-        .borderRadius(10)
-        .border({ width: 0.8, color: '#5C2830' })
+        .padding({ left: 11, right: 10, top: 8, bottom: 8 })
+        .backgroundColor('#2D171C')
+        .borderRadius(11)
+        .border({ width: 0.6, color: '#55F8717D' })
+        .transition(panelExpandTransition(this.reduceMotion, -6, 0.26, false))
       } else if (this.confirmResetMenu) {
         Row({ space: 8 }) {
-          Text('选择恢复默认范围：')
+          Text('选择恢复默认范围（将还原默认名称与按键）：')
             .fontSize(12)
             .fontColor('#F5B238')
             .layoutWeight(1)
             .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
           if (this.activeProfile().isBuiltIn) {
             Button(`恢复「${this.activeProfile().name}」`, { type: ButtonType.Normal })
               .height(28)
               .padding({ left: 11, right: 11 })
               .fontSize(11.5)
+              .fontWeight(FontWeight.Medium)
               .fontColor('#FFFFFF')
               .backgroundColor('#2E7BFF')
               .borderRadius(8)
+              .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
               .onClick(() => this.restoreCurrentProfileDefault())
           }
           Button('全部恢复默认', { type: ButtonType.Normal })
@@ -589,25 +768,28 @@ export struct ExpressKeysEditorModal {
             .fontSize(11.5)
             .fontColor('#F5B238')
             .backgroundColor('#2D2415')
-            .border({ width: 0.8, color: '#54411F' })
+            .border({ width: 0.6, color: '#55F5B238' })
             .borderRadius(8)
+            .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
             .onClick(() => this.restoreAllDefault())
           Button('取消', { type: ButtonType.Normal })
             .height(28)
             .padding({ left: 10, right: 10 })
             .fontSize(11.5)
             .fontColor('#B4BCCB')
-            .backgroundColor('#1E222C')
+            .backgroundColor('#1B202C')
+            .border({ width: 0.6, color: '#14FFFFFF' })
             .borderRadius(8)
             .onClick(() => {
               this.confirmResetMenu = false;
             })
         }
         .width('100%')
-        .padding({ left: 10, right: 10, top: 7, bottom: 7 })
-        .backgroundColor('#231E15')
-        .borderRadius(10)
-        .border({ width: 0.8, color: '#54411F' })
+        .padding({ left: 11, right: 10, top: 8, bottom: 8 })
+        .backgroundColor('#231D14')
+        .borderRadius(11)
+        .border({ width: 0.6, color: '#55F5B238' })
+        .transition(panelExpandTransition(this.reduceMotion, -6, 0.26, false))
       }
     }
     .width('100%')
@@ -620,7 +802,7 @@ export struct ExpressKeysEditorModal {
         Text(`按键列表 (${this.activeProfile().keys.length}/${MAX_EXPRESS_KEY_SLOTS})`)
           .fontSize(12)
           .fontWeight(FontWeight.Medium)
-          .fontColor('#A3A6B1')
+          .fontColor('#A3AAB8')
           .fontFeature('"tnum" 1')
           .layoutWeight(1)
         Button('+ 添加', { type: ButtonType.Normal })
@@ -633,7 +815,7 @@ export struct ExpressKeysEditorModal {
           .borderRadius(7)
           .enabled(this.activeProfile().keys.length < MAX_EXPRESS_KEY_SLOTS)
           .opacity(this.activeProfile().keys.length < MAX_EXPRESS_KEY_SLOTS ? 1 : 0.45)
-          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
+          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
           .onClick(() => this.addSlot())
       }
       .width('100%')
@@ -647,24 +829,25 @@ export struct ExpressKeysEditorModal {
                 .fontSize(10.5)
                 .fontWeight(FontWeight.Medium)
                 .fontFeature('"tnum" 1')
-                .fontColor(index === this.selectedSlotIndex ? '#FFFFFF' : '#7E8696')
-                .width(18)
-                .height(18)
+                .fontColor(index === this.selectedSlotIndex ? '#FFFFFF' : '#858E9F')
+                .width(19)
+                .height(19)
                 .textAlign(TextAlign.Center)
                 .borderRadius(5)
-                .backgroundColor(index === this.selectedSlotIndex ? '#2E7BFF' : '#252935')
+                .backgroundColor(index === this.selectedSlotIndex ? '#2E7BFF' : '#16FFFFFF')
                 .flexShrink(0)
 
               Column({ space: 2 }) {
                 Text(slot.label)
                   .fontSize(12.5)
                   .fontWeight(FontWeight.Medium)
-                  .fontColor(index === this.selectedSlotIndex ? '#FFFFFF' : '#E2E6EE')
+                  .fontColor(index === this.selectedSlotIndex ? '#FFFFFF' : '#E3E7F0')
                   .maxLines(1)
                   .textOverflow({ overflow: TextOverflow.Ellipsis })
                 Text(formatExpressKeyShortcut(slot, this.isMac))
                   .fontSize(10.5)
-                  .fontColor(index === this.selectedSlotIndex ? '#B6D0FF' : '#858D9D')
+                  .fontFeature('"tnum" 1')
+                  .fontColor(index === this.selectedSlotIndex ? '#B8D2FF' : '#858D9D')
                   .maxLines(1)
                   .textOverflow({ overflow: TextOverflow.Ellipsis })
               }
@@ -676,7 +859,7 @@ export struct ExpressKeysEditorModal {
                   StudioGlyph({
                     name: 'chevron-up',
                     glyphSize: 13,
-                    color: index > 0 ? '#B4BCCB' : '#434957'
+                    color: index > 0 ? '#B8C0CF' : '#434957'
                   })
                 }
                 .width(24)
@@ -691,7 +874,7 @@ export struct ExpressKeysEditorModal {
                   StudioGlyph({
                     name: 'chevron-down',
                     glyphSize: 13,
-                    color: index < this.activeProfile().keys.length - 1 ? '#B4BCCB' : '#434957'
+                    color: index < this.activeProfile().keys.length - 1 ? '#B8C0CF' : '#434957'
                   })
                 }
                 .width(24)
@@ -722,10 +905,10 @@ export struct ExpressKeysEditorModal {
             .width('100%')
             .padding({ left: 8, right: 6, top: 8, bottom: 8 })
             .borderRadius(10)
-            .backgroundColor(index === this.selectedSlotIndex ? '#1C273D' : '#1A1D26')
+            .backgroundColor(index === this.selectedSlotIndex ? '#1E2C45' : '#181C26')
             .border({
-              width: 0.8,
-              color: index === this.selectedSlotIndex ? '#3D82FF' : '#282D3A'
+              width: 0.6,
+              color: index === this.selectedSlotIndex ? '#665C92FF' : '#10FFFFFF'
             })
             .onClick(() => this.selectSlot(index))
           }, (slot: ExpressKeySlot, index: number) => `${this.config.activeProfileId}_${index}_${slot.id}_${slot.label}_${slot.actionType}_${slot.usePrimaryMod ? 1 : 0}_${slot.modMask}_${slot.hidUsage}_${slot.repeatOnHold ? 1 : 0}_${slot.winOverride !== undefined ? 1 : 0}`)
@@ -737,12 +920,12 @@ export struct ExpressKeysEditorModal {
       .edgeEffect(EdgeEffect.Spring)
       .scrollBar(BarState.Auto)
     }
-    .width(246)
+    .width(248)
     .height('100%')
     .padding(10)
     .borderRadius(14)
-    .backgroundColor('#13161D')
-    .border({ width: 0.8, color: '#242936' })
+    .backgroundColor('#10131A')
+    .border({ width: 0.6, color: '#10FFFFFF' })
   }
 
   @Builder
@@ -761,18 +944,19 @@ export struct ExpressKeysEditorModal {
                 .textOverflow({ overflow: TextOverflow.Ellipsis })
               Text(formatExpressKeyShortcut(this.activeSlot(), this.isMac))
                 .fontSize(9.5)
+                .fontFeature('"tnum" 1')
                 .fontColor('#A8C4FF')
                 .maxLines(1)
                 .textOverflow({ overflow: TextOverflow.Ellipsis })
             }
-            .width(78)
+            .width(80)
             .height(52)
             .padding({ left: 4, right: 4 })
             .justifyContent(FlexAlign.Center)
             .alignItems(HorizontalAlign.Center)
             .borderRadius(10)
-            .backgroundColor('#1A202D')
-            .border({ width: 0.8, color: '#3D82FF' })
+            .backgroundColor('#192235')
+            .border({ width: 0.7, color: '#665C92FF' })
             .flexShrink(0)
 
             Column({ space: 6 }) {
@@ -785,6 +969,7 @@ export struct ExpressKeysEditorModal {
                 Text(`预览：${formatExpressKeyShortcut(this.activeSlot(), this.isMac)}`)
                   .fontSize(11.5)
                   .fontWeight(FontWeight.Medium)
+                  .fontFeature('"tnum" 1')
                   .fontColor('#8AB4FF')
                   .maxLines(1)
                   .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -796,8 +981,8 @@ export struct ExpressKeysEditorModal {
                 .fontSize(13)
                 .fontColor('#F4F4F6')
                 .placeholderColor('#6E7485')
-                .backgroundColor('#12141A')
-                .border({ width: 0.8, color: '#2E3442' })
+                .backgroundColor('#0B0E14')
+                .border({ width: 0.6, color: '#18FFFFFF' })
                 .borderRadius(9)
                 .height(34)
                 .width('100%')
@@ -850,15 +1035,20 @@ export struct ExpressKeysEditorModal {
                 .layoutWeight(1)
                 .borderRadius(8)
                 .backgroundColor(this.activeSlot().actionType === opt.type ? '#2E7BFF' : Color.Transparent)
-                .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.98 })
+                .border({
+                  width: this.activeSlot().actionType === opt.type ? 0.6 : 0,
+                  color: '#669CFF'
+                })
+                .animation(uiSpringAnimateParam(this.reduceMotion, 0.24, 1.0))
+                .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
                 .onClick(() => this.setSlotActionType(opt.type))
               }, (opt: ActionTypeOption) => opt.type)
             }
             .width('100%')
             .padding(3)
             .borderRadius(11)
-            .backgroundColor('#101319')
-            .border({ width: 0.8, color: '#242936' })
+            .backgroundColor('#0B0E14')
+            .border({ width: 0.6, color: '#10FFFFFF' })
           }
           .width('100%')
           .alignItems(HorizontalAlign.Start)
@@ -927,6 +1117,7 @@ export struct ExpressKeysEditorModal {
                     .fontColor('#E2E6EE')
                   Text('按住约 320ms 后每 85ms 连续触发（适合缩笔 / 扩笔）')
                     .fontSize(11)
+                    .fontFeature('"tnum" 1')
                     .fontColor('#828A9B')
                 }
                 .alignItems(HorizontalAlign.Start)
@@ -945,8 +1136,8 @@ export struct ExpressKeysEditorModal {
               .width('100%')
               .padding({ left: 12, right: 12, top: 9, bottom: 9 })
               .borderRadius(10)
-              .backgroundColor('#181C24')
-              .border({ width: 0.8, color: '#272C39' })
+              .backgroundColor('#171B25')
+              .border({ width: 0.6, color: '#12FFFFFF' })
             }
             .width('100%')
             .alignItems(HorizontalAlign.Start)
@@ -961,8 +1152,8 @@ export struct ExpressKeysEditorModal {
             .width('100%')
             .padding({ left: 12, right: 12, top: 9, bottom: 9 })
             .borderRadius(10)
-            .backgroundColor('#172033')
-            .border({ width: 0.8, color: '#2A416B' })
+            .backgroundColor('#161F31')
+            .border({ width: 0.6, color: '#4060A5FA' })
           } else if (this.activeSlot().actionType === 'eraser_toggle') {
             Row({ space: 10 }) {
               StudioGlyph({ name: 'info', glyphSize: 16, color: '#F5B238' })
@@ -982,8 +1173,8 @@ export struct ExpressKeysEditorModal {
             .width('100%')
             .padding(12)
             .borderRadius(12)
-            .backgroundColor('#1B1D24')
-            .border({ width: 0.8, color: '#453821' })
+            .backgroundColor('#1D1913')
+            .border({ width: 0.6, color: '#45F5B238' })
           } else {
             Row({ space: 10 }) {
               StudioGlyph({ name: 'info', glyphSize: 16, color: '#60A5FA' })
@@ -1003,8 +1194,8 @@ export struct ExpressKeysEditorModal {
             .width('100%')
             .padding(12)
             .borderRadius(12)
-            .backgroundColor('#172033')
-            .border({ width: 0.8, color: '#2A416B' })
+            .backgroundColor('#161F31')
+            .border({ width: 0.6, color: '#4060A5FA' })
           }
 
           // 4. Grouped Visual Key Picker (for key_tap & key_hold)
@@ -1027,6 +1218,7 @@ export struct ExpressKeysEditorModal {
                       Button({ type: ButtonType.Normal }) {
                         Text(this.choiceDisplayLabel(choice))
                           .fontSize(11.5)
+                          .fontFeature('"tnum" 1')
                           .fontWeight(this.isKeyChoiceSelected(this.activeSlot(), choice) ? FontWeight.Medium : FontWeight.Normal)
                           .fontColor(this.isKeyChoiceSelected(this.activeSlot(), choice) ? '#FFFFFF' : '#CBD1DD')
                           .maxLines(1)
@@ -1036,10 +1228,10 @@ export struct ExpressKeysEditorModal {
                       .padding({ left: 10, right: 10 })
                       .margin({ right: 6, bottom: 6 })
                       .borderRadius(8)
-                      .backgroundColor(this.isKeyChoiceSelected(this.activeSlot(), choice) ? '#2E7BFF' : '#1A1E28')
+                      .backgroundColor(this.isKeyChoiceSelected(this.activeSlot(), choice) ? '#2E7BFF' : '#1B202C')
                       .border({
-                        width: 0.8,
-                        color: this.isKeyChoiceSelected(this.activeSlot(), choice) ? '#5C92FF' : '#2A303E'
+                        width: 0.6,
+                        color: this.isKeyChoiceSelected(this.activeSlot(), choice) ? '#70A8FF' : '#14FFFFFF'
                       })
                       .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
                       .onClick(() => this.selectKeyChoice(choice))
@@ -1067,37 +1259,21 @@ export struct ExpressKeysEditorModal {
     .height('100%')
     .padding(14)
     .borderRadius(14)
-    .backgroundColor('#13161D')
-    .border({ width: 0.8, color: '#242936' })
-  }
-
-  private modalTransition(): TransitionEffect {
-    if (this.reduceMotion) {
-      return TransitionEffect.asymmetric(
-        TransitionEffect.OPACITY.animation({ duration: 160, curve: Curve.EaseOut }),
-        TransitionEffect.OPACITY.animation({ duration: 120, curve: Curve.EaseOut })
-      );
-    }
-    return TransitionEffect.asymmetric(
-      TransitionEffect.OPACITY
-        .combine(TransitionEffect.scale({ x: 0.96, y: 0.96, centerX: '50%', centerY: '50%' }))
-        .animation(uiSpringAnimateParam(false, 0.28, 1.0)),
-      TransitionEffect.OPACITY
-        .combine(TransitionEffect.scale({ x: 0.96, y: 0.96, centerX: '50%', centerY: '50%' }))
-        .animation({ duration: 150, curve: Curve.EaseOut })
-    );
+    .backgroundColor('#10131A')
+    .border({ width: 0.6, color: '#10FFFFFF' })
   }
 
   build() {
     Stack({ alignContent: Alignment.Center }) {
-      // Scrim
+      // Dimming Scrim
       Row()
         .width('100%')
         .height('100%')
-        .backgroundColor('#99000000')
+        .backgroundColor('#8C000000')
+        .transition(backdropScrimTransition(this.reduceMotion))
         .onClick(() => this.onClose())
 
-      // Centered Dark Modal Card
+      // Centered Dark Translucent Modal Card
       Column({ space: 12 }) {
         // Header
         Row({ space: 10 }) {
@@ -1109,11 +1285,11 @@ export struct ExpressKeysEditorModal {
           Text(this.isMac ? '当前主机：macOS (⌘)' : '当前主机：Windows (Ctrl)')
             .fontSize(11)
             .fontWeight(FontWeight.Medium)
-            .fontColor('#8AB4FF')
+            .fontColor('#9DC0FF')
             .padding({ left: 9, right: 9, top: 3, bottom: 3 })
             .borderRadius(999)
-            .backgroundColor('#1D2B45')
-            .border({ width: 0.8, color: '#2D4775' })
+            .backgroundColor('#1F2D49')
+            .border({ width: 0.6, color: '#4060A5FA' })
 
           Blank()
 
@@ -1124,8 +1300,9 @@ export struct ExpressKeysEditorModal {
             .fontWeight(FontWeight.Medium)
             .fontColor('#FFFFFF')
             .backgroundColor('#2E7BFF')
+            .border({ width: 0.6, color: '#78ADFF' })
             .borderRadius(999)
-            .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
+            .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
             .onClick(() => this.onClose())
         }
         .width('100%')
@@ -1147,10 +1324,15 @@ export struct ExpressKeysEditorModal {
       .constraintSize({ maxWidth: 880, maxHeight: 600 })
       .padding(16)
       .borderRadius(18)
-      .backgroundColor('#171A22')
-      .border({ width: 0.8, color: '#2B313F' })
-      .shadow({ radius: 28, color: '#66000000', offsetX: 0, offsetY: 12 })
-      .transition(this.modalTransition())
+      .backgroundColor('#E6151922')
+      .backgroundBlurStyle(BlurStyle.BACKGROUND_REGULAR, {
+        colorMode: ThemeColorMode.DARK,
+        adaptiveColor: AdaptiveColor.DEFAULT,
+        scale: 0.9
+      })
+      .border({ width: 0.7, color: '#1AFFFFFF' })
+      .shadow({ radius: 32, color: '#77000000', offsetX: 0, offsetY: 14 })
+      .transition(modalScaleTransition(this.reduceMotion))
       .onClick(() => {
         // Absorb clicks inside modal card so scrim doesn't close it
       })
