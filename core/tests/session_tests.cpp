@@ -4457,6 +4457,54 @@ void test_unknown_work_mode_rejects_without_terminating_and_bad_len_fails() {
            static_cast<int>(SessionFailure::MalformedControlMessage));
 }
 
+void test_coalesced_outbound_flush_preserves_three_or_more_small_packets() {
+  using deskmate::protocol::PenInputEvent;
+  using deskmate::protocol::PenPhase;
+
+  SessionPair pair(default_host_config(), default_device_config());
+  drive_to_streaming_with_first_idr(pair);
+
+  const std::vector<PenPhase> phases = {
+      PenPhase::HoverEnter, PenPhase::Down, PenPhase::Move,
+      PenPhase::Up,         PenPhase::HoverExit,
+  };
+  for (std::size_t i = 0; i < phases.size(); ++i) {
+    PenInputEvent pen{};
+    pen.phase = phases[i];
+    pen.flags = deskmate::protocol::kPenFlagInRange;
+    if (phases[i] == PenPhase::Down || phases[i] == PenPhase::Move) {
+      pen.flags |= deskmate::protocol::kPenFlagTipDown;
+      pen.pressure = 0.5F + 0.1F * static_cast<float>(i);
+    }
+    pen.x = 0.1F * static_cast<float>(i + 1);
+    pen.y = 0.2F * static_cast<float>(i + 1);
+    pen.timestamp_us = 1000ULL + i;
+    CHECK_EQ(static_cast<int>(pair.device.send_pen_input(pen)),
+             static_cast<int>(SessionCommandStatus::Ok));
+  }
+
+  InputEvent key{};
+  key.kind = InputKind::Key;
+  key.flags = deskmate::protocol::kKeyFlagDown;
+  key.keycode = 0x1DU;
+  key.timestamp_us = 2000ULL;
+  CHECK_EQ(static_cast<int>(pair.device.send_input(key)),
+           static_cast<int>(SessionCommandStatus::Ok));
+
+  // Flush all 6 queued outbound packets in a single pump before pumping host.
+  pair.device.pump();
+  pair.host.pump();
+
+  const auto pens = pair.host.take_pen_input_events();
+  CHECK_EQ(pens.size(), phases.size());
+  for (std::size_t i = 0; i < phases.size() && i < pens.size(); ++i) {
+    CHECK_EQ(static_cast<int>(pens[i].phase), static_cast<int>(phases[i]));
+  }
+  const auto inputs = pair.host.take_input_events();
+  CHECK_EQ(inputs.size(), 1U);
+  CHECK_EQ(inputs[0].keycode, 0x1DU);
+}
+
 }  // namespace
 
 int main() {
@@ -4647,6 +4695,8 @@ int main() {
        test_drawing_tablet_mode_pen_input_and_target_info_over_session},
       {"unknown work mode rejects without terminating and bad len fails",
        test_unknown_work_mode_rejects_without_terminating_and_bad_len_fails},
+      {"coalesced outbound flush preserves three or more small packets",
+       test_coalesced_outbound_flush_preserves_three_or_more_small_packets},
   };
   for (const auto& test : tests) {
     const int before = failures;
