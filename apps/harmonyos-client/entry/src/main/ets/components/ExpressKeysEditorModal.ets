@@ -35,6 +35,7 @@ import {
   MAX_EXPRESS_KEY_SLOTS,
   MAX_PROFILE_NAME_LEN,
   MIN_EXPRESS_KEY_SLOTS,
+  restoreAllBuiltInProfiles,
   restoreSingleBuiltInProfile,
   sanitizeKeyLabel,
   sanitizeProfileName
@@ -74,6 +75,9 @@ export struct ExpressKeysEditorModal {
   @State private profileNameDraft: string = '';
   @State private confirmDeleteProfile: boolean = false;
   @State private confirmResetMenu: boolean = false;
+  private focusRenameTimer: number = -1;
+  private labelCommitTimer: number = -1;
+  private labelDirty: boolean = false;
 
   aboutToAppear(): void {
     const profile: ExpressKeyProfile = getActiveProfile(this.config);
@@ -92,6 +96,14 @@ export struct ExpressKeysEditorModal {
     }
   }
 
+  aboutToDisappear(): void {
+    if (this.focusRenameTimer !== -1) {
+      clearTimeout(this.focusRenameTimer);
+      this.focusRenameTimer = -1;
+    }
+    this.flushLabelDraft();
+  }
+
   private activeProfile(): ExpressKeyProfile {
     return getActiveProfile(this.config);
   }
@@ -103,7 +115,12 @@ export struct ExpressKeysEditorModal {
   }
 
   private focusRenameInput(): void {
-    setTimeout(() => {
+    if (this.focusRenameTimer !== -1) {
+      clearTimeout(this.focusRenameTimer);
+      this.focusRenameTimer = -1;
+    }
+    this.focusRenameTimer = setTimeout(() => {
+      this.focusRenameTimer = -1;
       try {
         this.getUIContext().getFocusController().requestFocus(PROFILE_RENAME_INPUT_ID);
       } catch (_err) {
@@ -112,7 +129,58 @@ export struct ExpressKeysEditorModal {
     }, 80);
   }
 
+  private clearLabelCommitTimer(): void {
+    if (this.labelCommitTimer !== -1) {
+      clearTimeout(this.labelCommitTimer);
+      this.labelCommitTimer = -1;
+    }
+  }
+
+  private flushLabelDraft(): void {
+    this.clearLabelCommitTimer();
+    if (!this.labelDirty) {
+      return;
+    }
+    this.labelDirty = false;
+    const currentSlot: ExpressKeySlot = this.activeSlot();
+    const normalized: string = sanitizeKeyLabel(this.labelDraft, currentSlot.label);
+    this.labelDraft = normalized;
+    if (normalized !== currentSlot.label) {
+      this.mutateSelectedSlot((slot: ExpressKeySlot) => {
+        slot.label = normalized;
+      });
+    }
+  }
+
+  private scheduleLabelCommit(): void {
+    this.clearLabelCommitTimer();
+    this.labelCommitTimer = setTimeout(() => {
+      this.labelCommitTimer = -1;
+      if (!this.labelDirty) {
+        return;
+      }
+      const trimmed: string = this.labelDraft.trim();
+      if (trimmed.length === 0) {
+        return;
+      }
+      this.labelDirty = false;
+      const sanitized: string = trimmed.slice(0, MAX_EXPRESS_KEY_LABEL_LEN);
+      if (sanitized !== this.activeSlot().label) {
+        this.mutateSelectedSlot((slot: ExpressKeySlot) => {
+          slot.label = sanitized;
+        });
+      }
+    }, 280);
+  }
+
+  private closeModal(): void {
+    this.flushLabelDraft();
+    this.onClose();
+  }
+
   private commitConfig(next: ExpressKeysConfig, nextSlotIndex?: number): void {
+    this.clearLabelCommitTimer();
+    this.labelDirty = false;
     const profile: ExpressKeyProfile = getActiveProfile(next);
     const idx: number = nextSlotIndex !== undefined
       ? Math.min(Math.max(0, nextSlotIndex), profile.keys.length - 1)
@@ -130,6 +198,7 @@ export struct ExpressKeysEditorModal {
     if (profileId === this.config.activeProfileId) {
       return;
     }
+    this.flushLabelDraft();
     this.creatingProfile = false;
     this.renamingProfile = false;
     this.confirmDeleteProfile = false;
@@ -144,8 +213,11 @@ export struct ExpressKeysEditorModal {
     if (index < 0 || index >= profile.keys.length) {
       return;
     }
+    if (index !== this.selectedSlotIndex) {
+      this.flushLabelDraft();
+    }
     this.selectedSlotIndex = index;
-    this.labelDraft = profile.keys[index].label;
+    this.labelDraft = this.activeProfile().keys[index].label;
   }
 
   private mutateSelectedSlot(mutator: (slot: ExpressKeySlot) => void): void {
@@ -156,11 +228,19 @@ export struct ExpressKeysEditorModal {
     }
     const keys: Array<ExpressKeySlot> = next.profiles[pIdx].keys;
     const sIdx: number = Math.min(Math.max(0, this.selectedSlotIndex), keys.length - 1);
+    if (this.labelDirty) {
+      this.clearLabelCommitTimer();
+      this.labelDirty = false;
+      const normalized: string = sanitizeKeyLabel(this.labelDraft, keys[sIdx].label);
+      this.labelDraft = normalized;
+      keys[sIdx].label = normalized;
+    }
     mutator(keys[sIdx]);
     this.onChangeConfig(next);
   }
 
   private addSlot(): void {
+    this.flushLabelDraft();
     const profile: ExpressKeyProfile = this.activeProfile();
     if (profile.keys.length >= MAX_EXPRESS_KEY_SLOTS) {
       return;
@@ -176,6 +256,7 @@ export struct ExpressKeysEditorModal {
   }
 
   private deleteSlot(index: number): void {
+    this.flushLabelDraft();
     const profile: ExpressKeyProfile = this.activeProfile();
     if (profile.keys.length <= MIN_EXPRESS_KEY_SLOTS || index < 0 || index >= profile.keys.length) {
       return;
@@ -185,12 +266,21 @@ export struct ExpressKeysEditorModal {
     if (pIdx < 0) {
       return;
     }
+    const prevSelected: number = this.selectedSlotIndex;
     next.profiles[pIdx].keys.splice(index, 1);
-    const nextIdx: number = Math.min(index, next.profiles[pIdx].keys.length - 1);
+    const remaining: number = next.profiles[pIdx].keys.length;
+    let nextIdx: number = prevSelected;
+    if (index < prevSelected) {
+      nextIdx = prevSelected - 1;
+    } else if (index === prevSelected) {
+      nextIdx = Math.min(index, remaining - 1);
+    }
+    nextIdx = Math.min(Math.max(0, nextIdx), remaining - 1);
     this.commitConfig(next, nextIdx);
   }
 
   private moveSlot(index: number, delta: number): void {
+    this.flushLabelDraft();
     const profile: ExpressKeyProfile = this.activeProfile();
     const target: number = index + delta;
     if (target < 0 || target >= profile.keys.length) {
@@ -215,6 +305,7 @@ export struct ExpressKeysEditorModal {
   }
 
   private createBlankProfile(): void {
+    this.flushLabelDraft();
     if (this.config.profiles.length >= MAX_EXPRESS_KEY_PROFILES) {
       return;
     }
@@ -231,6 +322,7 @@ export struct ExpressKeysEditorModal {
   }
 
   private duplicateCurrentProfile(): void {
+    this.flushLabelDraft();
     if (this.config.profiles.length >= MAX_EXPRESS_KEY_PROFILES) {
       return;
     }
@@ -292,6 +384,7 @@ export struct ExpressKeysEditorModal {
   }
 
   private restoreCurrentProfileDefault(): void {
+    this.flushLabelDraft();
     const active: ExpressKeyProfile = this.activeProfile();
     if (!active.isBuiltIn) {
       return;
@@ -302,8 +395,9 @@ export struct ExpressKeysEditorModal {
     this.commitConfig(next, 0);
   }
 
-  private restoreAllDefault(): void {
-    const next: ExpressKeysConfig = createDefaultExpressKeysConfig();
+  private restoreAllBuiltInDefaults(): void {
+    this.flushLabelDraft();
+    const next: ExpressKeysConfig = restoreAllBuiltInProfiles(this.config);
     this.confirmResetMenu = false;
     this.creatingProfile = false;
     this.renamingProfile = false;
@@ -744,7 +838,7 @@ export struct ExpressKeysEditorModal {
         .transition(panelExpandTransition(this.reduceMotion, -6, 0.26, false))
       } else if (this.confirmResetMenu) {
         Row({ space: 8 }) {
-          Text('选择恢复默认范围（将还原默认名称与按键）：')
+          Text('重置内置方案默认名称与按键：')
             .fontSize(12)
             .fontColor('#F5B238')
             .layoutWeight(1)
@@ -762,7 +856,7 @@ export struct ExpressKeysEditorModal {
               .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
               .onClick(() => this.restoreCurrentProfileDefault())
           }
-          Button('全部恢复默认', { type: ButtonType.Normal })
+          Button('重置全部内置方案（保留自定义方案）', { type: ButtonType.Normal })
             .height(28)
             .padding({ left: 11, right: 11 })
             .fontSize(11.5)
@@ -771,7 +865,7 @@ export struct ExpressKeysEditorModal {
             .border({ width: 0.6, color: '#55F5B238' })
             .borderRadius(8)
             .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
-            .onClick(() => this.restoreAllDefault())
+            .onClick(() => this.restoreAllBuiltInDefaults())
           Button('取消', { type: ButtonType.Normal })
             .height(28)
             .padding({ left: 10, right: 10 })
@@ -825,34 +919,39 @@ export struct ExpressKeysEditorModal {
         Column({ space: 6 }) {
           ForEach(this.activeProfile().keys, (slot: ExpressKeySlot, index: number) => {
             Row({ space: 6 }) {
-              Text(`${index + 1}`)
-                .fontSize(10.5)
-                .fontWeight(FontWeight.Medium)
-                .fontFeature('"tnum" 1')
-                .fontColor(index === this.selectedSlotIndex ? '#FFFFFF' : '#858E9F')
-                .width(19)
-                .height(19)
-                .textAlign(TextAlign.Center)
-                .borderRadius(5)
-                .backgroundColor(index === this.selectedSlotIndex ? '#2E7BFF' : '#16FFFFFF')
-                .flexShrink(0)
-
-              Column({ space: 2 }) {
-                Text(slot.label)
-                  .fontSize(12.5)
-                  .fontWeight(FontWeight.Medium)
-                  .fontColor(index === this.selectedSlotIndex ? '#FFFFFF' : '#E3E7F0')
-                  .maxLines(1)
-                  .textOverflow({ overflow: TextOverflow.Ellipsis })
-                Text(formatExpressKeyShortcut(slot, this.isMac))
+              Row({ space: 6 }) {
+                Text(`${index + 1}`)
                   .fontSize(10.5)
+                  .fontWeight(FontWeight.Medium)
                   .fontFeature('"tnum" 1')
-                  .fontColor(index === this.selectedSlotIndex ? '#B8D2FF' : '#858D9D')
-                  .maxLines(1)
-                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  .fontColor(index === this.selectedSlotIndex ? '#FFFFFF' : '#858E9F')
+                  .width(19)
+                  .height(19)
+                  .textAlign(TextAlign.Center)
+                  .borderRadius(5)
+                  .backgroundColor(index === this.selectedSlotIndex ? '#2E7BFF' : '#16FFFFFF')
+                  .flexShrink(0)
+
+                Column({ space: 2 }) {
+                  Text(slot.label)
+                    .fontSize(12.5)
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor(index === this.selectedSlotIndex ? '#FFFFFF' : '#E3E7F0')
+                    .maxLines(1)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  Text(formatExpressKeyShortcut(slot, this.isMac))
+                    .fontSize(10.5)
+                    .fontFeature('"tnum" 1')
+                    .fontColor(index === this.selectedSlotIndex ? '#B8D2FF' : '#858D9D')
+                    .maxLines(1)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                }
+                .alignItems(HorizontalAlign.Start)
+                .layoutWeight(1)
               }
-              .alignItems(HorizontalAlign.Start)
               .layoutWeight(1)
+              .alignItems(VerticalAlign.Center)
+              .onClick(() => this.selectSlot(index))
 
               Row({ space: 2 }) {
                 Button({ type: ButtonType.Normal }) {
@@ -910,7 +1009,6 @@ export struct ExpressKeysEditorModal {
               width: 0.6,
               color: index === this.selectedSlotIndex ? '#665C92FF' : '#10FFFFFF'
             })
-            .onClick(() => this.selectSlot(index))
           }, (slot: ExpressKeySlot, index: number) => `${this.config.activeProfileId}_${index}_${slot.id}_${slot.label}_${slot.actionType}_${slot.usePrimaryMod ? 1 : 0}_${slot.modMask}_${slot.hidUsage}_${slot.repeatOnHold ? 1 : 0}_${slot.winOverride !== undefined ? 1 : 0}`)
         }
         .width('100%')
@@ -978,6 +1076,7 @@ export struct ExpressKeysEditorModal {
 
               TextInput({ text: this.labelDraft, placeholder: '例如：撤销、抓手、扩笔' })
                 .maxLength(MAX_EXPRESS_KEY_LABEL_LEN)
+                .enterKeyType(EnterKeyType.Done)
                 .fontSize(13)
                 .fontColor('#F4F4F6')
                 .placeholderColor('#6E7485')
@@ -988,26 +1087,16 @@ export struct ExpressKeysEditorModal {
                 .width('100%')
                 .onChange((val: string) => {
                   this.labelDraft = val;
-                  const trimmed: string = val.trim();
-                  if (trimmed.length > 0) {
-                    const sanitized: string = trimmed.slice(0, MAX_EXPRESS_KEY_LABEL_LEN);
-                    if (sanitized !== this.activeSlot().label) {
-                      this.mutateSelectedSlot((slot: ExpressKeySlot) => {
-                        slot.label = sanitized;
-                      });
-                    }
-                  }
+                  this.labelDirty = true;
+                  this.scheduleLabelCommit();
                 })
                 .onEditChange((isEditing: boolean) => {
                   if (!isEditing) {
-                    const normalized: string = sanitizeKeyLabel(this.labelDraft, this.activeSlot().label);
-                    this.labelDraft = normalized;
-                    if (normalized !== this.activeSlot().label) {
-                      this.mutateSelectedSlot((slot: ExpressKeySlot) => {
-                        slot.label = normalized;
-                      });
-                    }
+                    this.flushLabelDraft();
                   }
+                })
+                .onSubmit(() => {
+                  this.flushLabelDraft();
                 })
             }
             .layoutWeight(1)
@@ -1271,7 +1360,7 @@ export struct ExpressKeysEditorModal {
         .height('100%')
         .backgroundColor('#8C000000')
         .transition(backdropScrimTransition(this.reduceMotion))
-        .onClick(() => this.onClose())
+        .onClick(() => this.closeModal())
 
       // Centered Dark Translucent Modal Card
       Column({ space: 12 }) {
@@ -1303,7 +1392,7 @@ export struct ExpressKeysEditorModal {
             .border({ width: 0.6, color: '#78ADFF' })
             .borderRadius(999)
             .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
-            .onClick(() => this.onClose())
+            .onClick(() => this.closeModal())
         }
         .width('100%')
         .alignItems(VerticalAlign.Center)

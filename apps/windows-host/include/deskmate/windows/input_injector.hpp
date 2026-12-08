@@ -179,6 +179,7 @@ class InputInjector {
   void set_mode(TouchInputMode mode);
   [[nodiscard]] TouchInputMode mode() const { return mode_; }
   [[nodiscard]] TouchCapabilityStatus capability_status() const;
+  [[nodiscard]] bool pen_injection_available() const;
 
   bool inject(const deskmate::protocol::InputEvent& event,
               double now_seconds = -1.0);

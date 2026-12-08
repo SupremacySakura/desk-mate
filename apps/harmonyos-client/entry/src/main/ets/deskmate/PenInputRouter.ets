@@ -15,7 +15,7 @@ export const PEN_FLAG_BARREL_SECONDARY: number = 0x0008;
 export const PEN_FLAG_ERASER: number = 0x0010;
 export const PEN_FLAG_DRAWING_TABLET_SURFACE: number = 0x0020;
 
-export const PALM_REJECTION_DEBOUNCE_MS: number = 150;
+// 150 ms 防误触防抖状态机在 native 层（napi_init.cpp）执行，此处仅导出笔事件路由。
 
 export interface PenSurfaceRect {
   leftVp: number;
@@ -99,7 +99,6 @@ export function computeTabletActiveRect(
 export class PenInputRouter {
   private penInRange: boolean = false;
   private penDown: boolean = false;
-  private lastPenInactiveAtMs: number = 0;
   private lastNormX: number = 0.5;
   private lastNormY: number = 0.5;
   private softwareEraser: boolean = false;
@@ -119,11 +118,6 @@ export class PenInputRouter {
 
   isSoftwareBarrelSecondaryEnabled(): boolean {
     return this.softwareBarrelSecondary;
-  }
-
-  shouldRejectFingerTouch(nowMs: number = Date.now()): boolean {
-    return this.penInRange || this.penDown ||
-      (this.lastPenInactiveAtMs > 0 && (nowMs - this.lastPenInactiveAtMs) < PALM_REJECTION_DEBOUNCE_MS);
   }
 
   handleTouchEvent(
@@ -183,13 +177,11 @@ export class PenInputRouter {
     } else if (event.type === TouchType.Up) {
       phase = PEN_PHASE_UP;
       this.penDown = false;
-      this.lastPenInactiveAtMs = Date.now();
     } else {
       phase = PEN_PHASE_CANCEL;
       flags &= ~PEN_FLAG_IN_RANGE;
       this.penDown = false;
       this.penInRange = false;
-      this.lastPenInactiveAtMs = Date.now();
     }
 
     native.sendPenInput(
@@ -250,10 +242,12 @@ export class PenInputRouter {
       this.penInRange = true;
       native.sendPenInput(PEN_PHASE_HOVER_ENTER, flags, nx, ny, 0, 0, 0, 0);
     } else {
-      this.penInRange = false;
-      this.penDown = false;
-      this.lastPenInactiveAtMs = Date.now();
+      if (this.penDown) {
+        native.sendPenInput(PEN_PHASE_UP, flags | PEN_FLAG_IN_RANGE, nx, ny, 0, 0, 0, 0);
+      }
       native.sendPenInput(PEN_PHASE_HOVER_EXIT, flags, nx, ny, 0, 0, 0, 0);
+      this.penDown = false;
+      this.penInRange = false;
     }
 
     if (onFeedback !== undefined) {
@@ -328,6 +322,5 @@ export class PenInputRouter {
     }
     this.penDown = false;
     this.penInRange = false;
-    this.lastPenInactiveAtMs = Date.now();
   }
 }

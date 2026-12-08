@@ -34,7 +34,7 @@ macOS Host (apps/macos-host)             HarmonyOS Client (apps/harmonyos-client
 
 | 模块 | 职责与已实现行为 |
 | --- | --- |
-| **线缆编解码（`protocol.hpp/.cpp`）** | 显式小端 32 字节协议头（魔数 `DM` / `0x44 0x4D`、`version=1`、`session_nonce`、`video_stream_id`、`seq`、`timestamp_us`）；单包上限 64 KiB；控制/输入/校时消息禁止分片且载荷上限 4096 B；输入载荷固定 28 字节（支持多指触点帧标志、独立触控板标志 `kInputFlagTrackpadSurface`、USB HID 键盘/Consumer flags 与 `Header.timestamp_us` 客户端单调时间戳透传）。 |
+| **线缆编解码（`protocol.hpp/.cpp`）** | 显式小端 32 字节协议头（魔数 `DM` / `0x44 0x4D`、`version=1`、`session_nonce`、`video_stream_id`、`seq`、`timestamp_us`）；单包上限 64 KiB；控制/输入/校时消息禁止分片且载荷上限 4096 B；输入载荷为 28 字节触点/键鼠或 32 字节手写笔载荷，按 `kind` 区分（支持多指触点帧标志、独立触控板标志 `kInputFlagTrackpadSurface`、USB HID 键盘/Consumer flags 与 `Header.timestamp_us` 客户端单调时间戳透传）。 |
 | **流式拆包与重组（`message_stream`）** | 支持任意切片与粘包；视频最多 64 分片（最大 4 MiB/帧），检测乱序、重复与不连续；在任何大内存分配前完成头部合法性与长度校验。 |
 | **会话状态机（`session`）** | `CLIENT_HELLO → STREAM_PREPARE → STREAM_READY → STREAM_COMMIT → STREAM_COMMITTED → 首个匹配 IDR`；`STREAM_PREPARE` 支持 `kClientConfigFlagExtendedPrepare (0x0100)` 向后兼容扩展 4 字节 `HostCapabilities` 尾部；支持 `SetWorkMode (0x0C)` 在不断连下热切换 `ExtendedDisplay` / `KeyboardTrackpad`（保持 `Streaming` 态并暂停音视频推流，切回时强制发送 IDR）、`Pause/PauseAck`、`Resume`、两阶段运行中重配、1 秒心跳与 3 秒失联检测、锁屏/睡眠/权限撤销独立降级状态、以及 `0x05` 四时间戳 RTT/漂移估算。 |
 | **优先级发送与恢复（`scheduler` / `recovery`）** | 控制、输入与校时消息在视频分片边界优先发送；拥塞（待发字节超限或未发帧年龄超限）时仅在完整 GOP 边界丢弃尚未开始发送的旧帧并请求新 IDR；接收端 `DeviceRecoveryGate` 维护 `recovery_id` 与 150 ms 重试去抖，旧代际 P 帧不进入解码器，故障期间冻结并保留 **Last Good Frame**。 |

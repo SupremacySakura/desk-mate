@@ -897,6 +897,45 @@ const MonitorInfo* find_monitor_by_identity(
   return nullptr;
 }
 
+void clear_mirror_source_identity_cache(
+    std::uintptr_t& monitor_handle, std::uint32_t& monitor_adapter_low,
+    std::int32_t& monitor_adapter_high,
+    std::uint32_t& monitor_target_id) noexcept {
+  monitor_handle = 0;
+  monitor_adapter_low = 0;
+  monitor_adapter_high = 0;
+  monitor_target_id = 0;
+}
+
+const MonitorInfo* select_physical_mirror_monitor(
+    const std::vector<MonitorInfo>& monitors,
+    const std::string& mirror_source_device_name,
+    std::uint32_t cached_adapter_low, std::int32_t cached_adapter_high,
+    std::uint32_t cached_target_id, std::uintptr_t cached_handle) {
+  if (monitors.empty()) {
+    return nullptr;
+  }
+  if (!mirror_source_device_name.empty()) {
+    if (const MonitorInfo* matched = find_monitor_by_identity(
+            monitors, cached_adapter_low, cached_adapter_high,
+            cached_target_id, mirror_source_device_name, cached_handle);
+        matched != nullptr && !matched->is_virtual) {
+      return matched;
+    }
+  }
+  for (const auto& m : monitors) {
+    if (!m.is_virtual && m.primary) {
+      return &m;
+    }
+  }
+  for (const auto& m : monitors) {
+    if (!m.is_virtual) {
+      return &m;
+    }
+  }
+  return nullptr;
+}
+
 bool should_apply_virtual_display_mode(bool monitor_is_virtual,
                                        bool newly_created, int current_w,
                                        int current_h, int target_w,

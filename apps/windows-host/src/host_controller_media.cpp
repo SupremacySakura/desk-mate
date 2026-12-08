@@ -642,29 +642,13 @@ const MonitorInfo* HostController::pick_monitor_locked(
 
 const MonitorInfo* HostController::pick_physical_mirror_monitor_locked(
     const std::shared_ptr<LinkChannel>& target) const {
-  if (monitors_.empty()) {
-    return nullptr;
+  if (target == nullptr) {
+    return select_physical_mirror_monitor(monitors_, {}, 0, 0, 0, 0);
   }
-  if (target != nullptr && !target->mirror_source_device_name.empty()) {
-    if (const MonitorInfo* matched = find_monitor_by_identity(
-            monitors_, target->monitor_adapter_low,
-            target->monitor_adapter_high, target->monitor_target_id,
-            target->mirror_source_device_name, target->monitor_handle);
-        matched != nullptr && !matched->is_virtual) {
-      return matched;
-    }
-  }
-  for (const auto& m : monitors_) {
-    if (!m.is_virtual && m.primary) {
-      return &m;
-    }
-  }
-  for (const auto& m : monitors_) {
-    if (!m.is_virtual) {
-      return &m;
-    }
-  }
-  return nullptr;
+  return select_physical_mirror_monitor(
+      monitors_, target->mirror_source_device_name,
+      target->monitor_adapter_low, target->monitor_adapter_high,
+      target->monitor_target_id, target->monitor_handle);
 }
 
 bool HostController::has_physical_monitor_locked() const {

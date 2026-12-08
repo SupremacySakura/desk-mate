@@ -4344,8 +4344,8 @@ void test_drawing_tablet_mode_pen_input_and_target_info_over_session() {
     pair.host.pump();
   }
   CHECK(!pair.host.is_terminal());
-  CHECK(pair.host.work_mode() == WorkMode::ExtendedDisplay);
-  CHECK(pair.device.work_mode() == WorkMode::ExtendedDisplay);
+  CHECK(pair.host.work_mode() == deskmate::protocol::WorkMode::ExtendedDisplay);
+  CHECK(pair.device.work_mode() == deskmate::protocol::WorkMode::ExtendedDisplay);
   CHECK(pair.device.last_work_mode_rejected());
 
   // Enable physical monitor and switch to DrawingTablet.
@@ -4420,6 +4420,41 @@ void test_drawing_tablet_mode_pen_input_and_target_info_over_session() {
   CHECK(pair.host.work_mode() == WorkMode::ExtendedDisplay);
   CHECK(pair.host.capture_encoding_intent());
   CHECK(pair.host.pending_idr_request().has_value());
+}
+
+void test_unknown_work_mode_rejects_without_terminating_and_bad_len_fails() {
+  SessionPair pair(default_host_config(), default_device_config());
+  drive_to_streaming_with_first_idr(pair);
+
+  // Send a 2-byte SET_WORK_MODE with an unknown future mode (5).
+  ControlMessage unknown_mode_ctrl{};
+  unknown_mode_ctrl.opcode = ControlOpcode::SetWorkMode;
+  unknown_mode_ctrl.config_id = pair.host.negotiated_stream()->config_id;
+  unknown_mode_ctrl.body = {5, 0};
+  const auto wire = deskmate::protocol::encode_control_payload(unknown_mode_ctrl);
+  CHECK(wire);
+  append_packet(pair.device_to_host, 0x88888888, 0, 100,
+                deskmate::protocol::MessageType::Control, wire.value());
+  for (int i = 0; i < 4; ++i) {
+    pair.host.pump();
+    pair.device.pump();
+  }
+  CHECK(!pair.host.is_terminal());
+  CHECK(pair.host.work_mode() == deskmate::protocol::WorkMode::ExtendedDisplay);
+  CHECK(pair.device.work_mode() == deskmate::protocol::WorkMode::ExtendedDisplay);
+  CHECK(pair.device.last_work_mode_rejected());
+
+  // A truncated 1-byte SET_WORK_MODE body still fails with MalformedControlMessage.
+  ControlMessage malformed_ctrl = unknown_mode_ctrl;
+  malformed_ctrl.body = {5};
+  const auto bad_wire = deskmate::protocol::encode_control_payload(malformed_ctrl);
+  CHECK(bad_wire);
+  append_packet(pair.device_to_host, 0x88888888, 0, 101,
+                deskmate::protocol::MessageType::Control, bad_wire.value());
+  pair.host.pump();
+  CHECK(pair.host.is_terminal());
+  CHECK_EQ(static_cast<int>(*pair.host.failure()),
+           static_cast<int>(SessionFailure::MalformedControlMessage));
 }
 
 }  // namespace
@@ -4610,6 +4645,8 @@ int main() {
        test_stream_quality_hot_update_over_session},
       {"drawing tablet mode pen input and target info over session",
        test_drawing_tablet_mode_pen_input_and_target_info_over_session},
+      {"unknown work mode rejects without terminating and bad len fails",
+       test_unknown_work_mode_rejects_without_terminating_and_bad_len_fails},
   };
   for (const auto& test : tests) {
     const int before = failures;

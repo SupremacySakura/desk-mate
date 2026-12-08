@@ -218,7 +218,7 @@ func postTabletPoint(
   - 若当前系统不支持或创建失败，`kInputCapStylusPen` 自动置 `0` 并记录诊断日志，绝不崩溃。
   - 在 `TouchInputSink` 中新增 `pen_injection_available()`、`send_pen_input(const PenContactSample&)` 与 `reset_pen_input()`，支持离线单元测试模拟验证。
 - **`POINTER_TYPE_INFO` 字段映射**：
-  - 设备创建：`CreateSyntheticPointerDevice(PT_PEN, 1, POINTER_FEEDBACK_DEFAULT)`（懒加载创建，在 `reset()` / 析构时安全释放）。
+  - 设备创建：`CreateSyntheticPointerDevice(PT_PEN, 1, POINTER_FEEDBACK_DEFAULT)`（进程级 `std::call_once` 懒加载创建，在 `reset_pen_input()` 中通过 `Cancel` + `HoverExit` 安全清理状态）。
   - 坐标映射：将归一化 `(x, y)` 映射至目标显示器虚拟桌面物理像素矩形 `rcMonitor`（数位屏为虚拟屏或被镜像屏，纯数位板为选定物理屏），填入 `penInfo.pointerInfo.ptPixelLocation`。
   - 传感器字段：
     - `penInfo.penMask = PEN_MASK_PRESSURE | PEN_MASK_TILT_X | PEN_MASK_TILT_Y`
@@ -231,7 +231,7 @@ func postTabletPoint(
     - `Down`：`POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_FIRSTBUTTON | POINTER_FLAG_DOWN`
     - `Move`（落笔中）：`POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_FIRSTBUTTON | POINTER_FLAG_UPDATE`
     - `Up`（抬笔但仍在悬停范围）：`POINTER_FLAG_INRANGE | POINTER_FLAG_UP`
-    - `HoverExit`：`POINTER_FLAG_UPDATE`（不带 `INRANGE` 与 `INCONTACT`；若此前处于 `tipDown`，先补一帧 `POINTER_FLAG_UP` 再发离开帧）
+    - `HoverExit`：`POINTER_FLAG_UPDATE`（不带 `INRANGE` 与 `INCONTACT`；若此前处于 `tipDown`，先补一帧 `POINTER_FLAG_INRANGE | POINTER_FLAG_UP` 再发离开帧）
     - `Cancel`：`POINTER_FLAG_CANCELED | POINTER_FLAG_UP`（若曾落笔）或清除 `INRANGE`
 - **高优路由与权限边界**：
   - `InputInjector::inject_pen()` 独立高优路由，旁路 4 种触控模式并重置未完成的手指交互状态。
@@ -303,7 +303,7 @@ func postTabletPoint(
       - `eraser_toggle`（软橡皮开关）：切换 `PenInputRouter.setSoftwareEraser(...)`。
       - `pen_secondary_hold`（笔右键/侧键按住）：通过 `PenInputRouter.setSoftwareBarrelSecondary(...)` 在按住期间置位 `PEN_FLAG_BARREL_SECONDARY`，松手/取消/离页立即复位。
     - **全部场景可重命名与显眼新增场景体验**：
-      - **全部场景支持重命名（含 3 套内置方案）**：取消 `isBuiltIn` 对重命名的限制，用户可将「通用绘画」等内置方案直接改名为「Photoshop」「Krita」等并持久化；点击「恢复默认」（单方案或全部）时，内置方案恢复回原始默认名称与默认按键。
+      - **全部场景支持重命名（含 3 套内置方案）**：取消 `isBuiltIn` 对重命名的限制，用户可将「通用绘画」等内置方案直接改名为「Photoshop」「Krita」等并持久化；点击单方案恢复默认时还原该内置方案的名称与按键，点击「重置全部内置方案（保留自定义方案）」时仅重置 3 套内置方案的名称与按键，完整保留用户自建的自定义方案。
       - **显眼「+ 新增场景」入口**：侧栏快速切换 Popover 与编辑器顶部方案栏均提供醒目的「+ 新增场景」入口（支持最多 `MAX_EXPRESS_KEY_PROFILES = 12` 套并实时显示计数）；在编辑器中可清晰选择「空白场景」（1 个起始按键，从零自定义）或「基于当前方案复制」，创建后自动切换至新场景并立即展开并聚焦重命名输入框，方便第一时间命名（如 `Blender`、`CSP`）。
       - **交互与编辑器**：侧栏底部提供「编辑模式」（开启后轻点侧栏任意按键直接编辑该键）与设置按钮；居中深色编辑弹窗提供槽位列表与分组可视化按键选择面板（常用与导航、常用符号、A–Z、0–9、F1–F12 及按住模式修饰键，点选即绑定），分段选择器支持弹簧切换动画并实时预览当前主机快捷键标签；≤8 键等分自适应排布，>8 键或窄屏时平滑滚动。
     - **本地持久化（`Index.ets` `PersistentStorage`）**：持久化当前方案（含内置方案自定义名称）与全部自定义配置 JSON（`deskMateTabletExpressKeysConfig`，含 `schemaVersion = 1` 与严格反序列化容错校验），以及数位板 UI 偏好（`deskMateTabletForceProportions`、`deskMateTabletExpressKeysOnRight`、`deskMateTabletExpressKeysCollapsed`）。

@@ -801,6 +801,29 @@ export function restoreSingleBuiltInProfile(
   return next;
 }
 
+export function restoreAllBuiltInProfiles(config: ExpressKeysConfig): ExpressKeysConfig {
+  const builtInIds: Array<string> = ['general_drawing', 'notes_annotation', 'design_general'];
+  const restored: Array<ExpressKeyProfile> = [];
+  for (let i: number = 0; i < builtInIds.length; i++) {
+    const factory: ExpressKeyProfile | undefined = createBuiltInProfileById(builtInIds[i]);
+    if (factory !== undefined) {
+      restored.push(factory);
+    }
+  }
+  for (let i: number = 0; i < config.profiles.length && restored.length < MAX_EXPRESS_KEY_PROFILES; i++) {
+    const profile: ExpressKeyProfile = config.profiles[i];
+    if (!profile.isBuiltIn && !builtInIds.includes(profile.id)) {
+      restored.push(cloneExpressKeyProfile(profile));
+    }
+  }
+  const hasActive: boolean = restored.some((p: ExpressKeyProfile) => p.id === config.activeProfileId);
+  return {
+    schemaVersion: EXPRESS_KEYS_SCHEMA_VERSION,
+    activeProfileId: hasActive ? config.activeProfileId : restored[0].id,
+    profiles: restored
+  };
+}
+
 export function serializeExpressKeysConfig(config: ExpressKeysConfig): string {
   return JSON.stringify(config);
 }

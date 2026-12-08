@@ -314,6 +314,9 @@ void HostController::set_link_mirror_source(
     std::uint64_t link_id, const std::string& monitor_device_name) {
   std::shared_ptr<LinkChannel> ch;
   bool in_mirror = false;
+  bool in_tablet = false;
+  std::uint32_t target_w = 0;
+  std::uint32_t target_h = 0;
   {
     std::lock_guard lock(mutex_);
     auto it = channels_.find(link_id);
@@ -322,16 +325,54 @@ void HostController::set_link_mirror_source(
     }
     ch = it->second;
     ch->mirror_source_device_name = monitor_device_name;
+    clear_mirror_source_identity_cache(
+        ch->monitor_handle, ch->monitor_adapter_low, ch->monitor_adapter_high,
+        ch->monitor_target_id);
+    ch->monitor_display_id = 0;
     if (!ch->device_id.empty()) {
       store_.set_mirror_source(ch->device_id, monitor_device_name);
     }
-    in_mirror = ch->session != nullptr &&
-                (ch->session->work_mode() ==
-                     deskmate::protocol::WorkMode::MirrorDisplay ||
-                 ch->session->work_mode() ==
-                     deskmate::protocol::WorkMode::DrawingTablet);
+    if (ch->session != nullptr) {
+      const auto wm = ch->session->work_mode();
+      in_mirror = (wm == deskmate::protocol::WorkMode::MirrorDisplay);
+      in_tablet = (wm == deskmate::protocol::WorkMode::DrawingTablet);
+    }
+    if (in_tablet) {
+      refresh_monitors_locked();
+      ch->session->set_mirror_available(has_physical_monitor_locked());
+      if (const auto* phys = pick_physical_mirror_monitor_locked(ch);
+          phys != nullptr) {
+        ch->monitor_handle = phys->handle;
+        ch->monitor_device_name = phys->name;
+        ch->monitor_display_id = phys->display_id;
+        ch->monitor_adapter_low = phys->adapter_low;
+        ch->monitor_adapter_high = phys->adapter_high;
+        ch->monitor_target_id = phys->target_id;
+        target_w = static_cast<std::uint32_t>(std::max(0, phys->width));
+        target_h = static_cast<std::uint32_t>(std::max(0, phys->height));
+        if (ch->injector != nullptr) {
+          std::lock_guard ilock(ch->injector_mutex);
+          ch->injector->set_target(InjectorTarget{phys->left, phys->top,
+                                                  phys->width, phys->height});
+        }
+        ch->capture_error.clear();
+      } else {
+        ch->monitor_device_name.clear();
+        ch->capture_error =
+            "当前宿主机没有可用的物理显示器，无法进入数位板模式。";
+      }
+    }
   }
-  if (ch != nullptr && in_mirror) {
+  if (ch != nullptr && in_tablet) {
+    if (target_w > 0 && target_h > 0 && ch->session != nullptr) {
+      ch->session->send_tablet_target_info(target_w, target_h);
+    }
+    {
+      std::lock_guard wlock(ch->wake_mutex);
+      ch->wakeup = true;
+    }
+    wake_channel(ch);
+  } else if (ch != nullptr && in_mirror) {
     ch->capture_dirty.store(true, std::memory_order_release);
     {
       std::lock_guard wlock(ch->wake_mutex);
@@ -409,8 +450,72 @@ void HostController::apply_display_layout(
 void HostController::refresh_displays() {
   invalidate_vdd_status();
   auto monitors = enumerate_monitors();
-  std::lock_guard lock(mutex_);
-  monitors_ = std::move(monitors);
+  struct TabletTargetUpdate {
+    std::shared_ptr<LinkChannel> ch;
+    std::uint32_t width;
+    std::uint32_t height;
+  };
+  std::vector<TabletTargetUpdate> tablet_updates;
+  {
+    std::lock_guard lock(mutex_);
+    monitors_ = std::move(monitors);
+    const bool has_phys = has_physical_monitor_locked();
+    for (auto& [id, ch] : channels_) {
+      (void)id;
+      if (ch->session == nullptr) {
+        continue;
+      }
+      ch->session->set_mirror_available(has_phys);
+      if (ch->session->work_mode() !=
+          deskmate::protocol::WorkMode::DrawingTablet) {
+        continue;
+      }
+      const auto* phys = pick_physical_mirror_monitor_locked(ch);
+      if (phys == nullptr) {
+        continue;
+      }
+      const InjectorTarget next_target{phys->left, phys->top, phys->width,
+                                       phys->height};
+      bool bounds_changed = true;
+      bool size_changed = true;
+      if (ch->injector != nullptr) {
+        std::lock_guard ilock(ch->injector_mutex);
+        const InjectorTarget cur = ch->injector->target();
+        bounds_changed =
+            (cur.left != next_target.left || cur.top != next_target.top ||
+             cur.width != next_target.width || cur.height != next_target.height);
+        size_changed = (cur.width != next_target.width ||
+                        cur.height != next_target.height);
+        if (bounds_changed) {
+          ch->injector->set_target(next_target);
+        }
+      }
+      if (ch->monitor_handle != phys->handle ||
+          ch->monitor_device_name != phys->name || bounds_changed) {
+        ch->monitor_handle = phys->handle;
+        ch->monitor_device_name = phys->name;
+        ch->monitor_display_id = phys->display_id;
+        ch->monitor_adapter_low = phys->adapter_low;
+        ch->monitor_adapter_high = phys->adapter_high;
+        ch->monitor_target_id = phys->target_id;
+      }
+      const std::uint32_t next_w =
+          static_cast<std::uint32_t>(std::max(0, phys->width));
+      const std::uint32_t next_h =
+          static_cast<std::uint32_t>(std::max(0, phys->height));
+      if (size_changed && next_w > 0 && next_h > 0) {
+        tablet_updates.push_back(TabletTargetUpdate{ch, next_w, next_h});
+      }
+    }
+  }
+  for (const auto& update : tablet_updates) {
+    update.ch->session->send_tablet_target_info(update.width, update.height);
+    {
+      std::lock_guard wlock(update.ch->wake_mutex);
+      update.ch->wakeup = true;
+    }
+    wake_channel(update.ch);
+  }
 }
 
 void HostController::disconnect_link(std::uint64_t link_id) {

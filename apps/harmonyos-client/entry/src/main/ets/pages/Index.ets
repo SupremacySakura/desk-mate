@@ -129,9 +129,10 @@ struct Index {
   @State private currentWorkMode: number = 1;
   @State private hostSupportsMirrorDisplay: boolean = true;
   @State private hostSupportsStreamQuality: boolean = true;
-  @State private hostSupportsStylusPen: boolean = true;
+  @State private hostSupportsStylusPen: boolean = false;
   @State private tabletTargetWidth: number = 0;
   @State private tabletTargetHeight: number = 0;
+  @State private drawingTabletHideToken: number = 0;
   private displayPenRouter: PenInputRouter = new PenInputRouter();
   private lastDisplayWorkMode: number = 1;
   private lastWorkModeRejectionCount: number = 0;
@@ -226,7 +227,7 @@ struct Index {
         this.lastDisplayWorkMode = 1;
         this.hostSupportsMirrorDisplay = true;
         this.hostSupportsStreamQuality = true;
-        this.hostSupportsStylusPen = true;
+        this.hostSupportsStylusPen = false;
         this.tabletTargetWidth = 0;
         this.tabletTargetHeight = 0;
         this.displayPenRouter.cancelIfActive(false);
@@ -272,6 +273,9 @@ struct Index {
             this.beginKeyboardAutoReconnect(false);
           }
         } else if (this.page === 'display' || this.page === 'drawing_tablet') {
+          if (this.page === 'drawing_tablet') {
+            this.drawingTabletHideToken += 1;
+          }
           this.navigate('home');
         }
       }
@@ -1176,7 +1180,11 @@ struct Index {
     if (this.page === 'keyboard' || this.page === 'drawing_tablet') {
       this.sendReleaseAllAndCancel();
     }
-    this.displayPenRouter.cancelIfActive(this.page === 'drawing_tablet');
+    if (this.page === 'drawing_tablet') {
+      this.drawingTabletHideToken += 1;
+    } else {
+      this.displayPenRouter.cancelIfActive(false);
+    }
   }
 
   private parseEngine(): EngineSnapshot | undefined {
@@ -1239,6 +1247,7 @@ struct Index {
         this.nonStreamingSince = 0;
         this.navigate('drawing_tablet');
       } else if ((parsed.workMode === 1 || parsed.workMode === 3) && this.page === 'drawing_tablet') {
+        this.drawingTabletHideToken += 1;
         this.sendReleaseAllAndCancel();
         this.lastRenderProgressAt = Date.now();
         this.nonStreamingSince = 0;
@@ -1634,6 +1643,9 @@ struct Index {
 
   private navigate(page: Page): void {
     this.controlsExpanded = false;
+    if (this.page === 'drawing_tablet' && page !== 'drawing_tablet') {
+      this.drawingTabletHideToken += 1;
+    }
     if (page !== 'display') {
       this.clearAutoRotateTimer();
       this.displayPenRouter.cancelIfActive(false);
@@ -2206,6 +2218,7 @@ struct Index {
           handshakeHostOs: this.handshakeHostOs,
           targetWidthPx: this.tabletTargetWidth,
           targetHeightPx: this.tabletTargetHeight,
+          pageHideToken: this.drawingTabletHideToken,
           padLeft: Math.max(10, this.safeLeftVp, this.cutoutLeftVp),
           padRight: Math.max(10, this.safeRightVp, this.cutoutRightVp),
           padTop: Math.max(8, this.cutoutTopVp > 0 ? this.cutoutTopVp + 2 : 8),

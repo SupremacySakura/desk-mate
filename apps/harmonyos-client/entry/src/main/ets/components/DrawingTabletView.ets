@@ -57,6 +57,7 @@ export struct DrawingTabletView {
   @Prop handshakeHostOs: string = 'unknown';
   @Prop targetWidthPx: number = 0;
   @Prop targetHeightPx: number = 0;
+  @Prop @Watch('onPageHideTokenChanged') pageHideToken: number = 0;
   @Prop padLeft: number = 12;
   @Prop padRight: number = 12;
   @Prop padTop: number = 10;
@@ -102,13 +103,34 @@ export struct DrawingTabletView {
   private heldSlotUsageMap: Map<string, number> = new Map<string, number>();
   private repeatInitialTimer: number = -1;
   private repeatIntervalTimer: number = -1;
+  private isDisappeared: boolean = false;
+  private expressTouchSlotId: string = '';
+  private expressTouchStartX: number = 0;
+  private expressTouchStartY: number = 0;
+  private expressTouchMoved: boolean = false;
+  private expressTouchDidRepeat: boolean = false;
+  private readonly EXPRESS_KEY_SCROLL_SLOP_VP: number = 10;
 
   aboutToAppear(): void {
+    this.isDisappeared = false;
     this.expressKeysConfig = parseExpressKeysConfigJson(this.expressKeysConfigJson);
   }
 
   aboutToDisappear(): void {
+    this.isDisappeared = true;
     this.releaseAllInputs();
+  }
+
+  private onPageHideTokenChanged(): void {
+    this.releaseAllInputs();
+    this.penFeedback = {
+      active: false,
+      inContact: false,
+      xVp: this.penFeedback.xVp,
+      yVp: this.penFeedback.yVp,
+      pressure: 0,
+      eraser: this.softwareEraser
+    };
   }
 
   private isMacHost(): boolean {
@@ -192,6 +214,9 @@ export struct DrawingTabletView {
     this.clearRepeatTimers();
     this.pressedSlotId = '';
     this.pressedToolbarId = '';
+    this.expressTouchSlotId = '';
+    this.expressTouchMoved = false;
+    this.expressTouchDidRepeat = false;
     if (this.heldSlotUsageMap.size > 0 || this.heldModMask !== 0) {
       this.heldSlotUsageMap.clear();
       this.heldModMask = 0;
@@ -277,9 +302,40 @@ export struct DrawingTabletView {
     }
   }
 
+  private touchPointForScrollSlop(event: TouchEvent): Array<number> {
+    if (event.touches !== undefined && event.touches.length > 0) {
+      const t: TouchObject = event.touches[0];
+      const px: number = Number.isFinite(t.windowX) ? t.windowX : t.x;
+      const py: number = Number.isFinite(t.windowY) ? t.windowY : t.y;
+      return [px, py];
+    }
+    return [0, 0];
+  }
+
   private handleExpressKeyTouch(slot: ExpressKeySlot, index: number, event: TouchEvent): void {
     if (event.type === TouchType.Down) {
       this.pressedSlotId = slot.id;
+      this.expressTouchSlotId = slot.id;
+      const pt: Array<number> = this.touchPointForScrollSlop(event);
+      this.expressTouchStartX = pt[0];
+      this.expressTouchStartY = pt[1];
+      this.expressTouchMoved = false;
+      this.expressTouchDidRepeat = false;
+    } else if (event.type === TouchType.Move) {
+      if (this.expressTouchSlotId === slot.id && !this.expressTouchMoved) {
+        const pt: Array<number> = this.touchPointForScrollSlop(event);
+        const dist: number = Math.hypot(pt[0] - this.expressTouchStartX, pt[1] - this.expressTouchStartY);
+        if (dist >= this.EXPRESS_KEY_SCROLL_SLOP_VP) {
+          this.expressTouchMoved = true;
+          if (this.pressedSlotId === slot.id) {
+            this.pressedSlotId = '';
+          }
+          if (this.activeTapSlotId === slot.id || this.repeatingSlotId === slot.id) {
+            this.clearRepeatTimers();
+          }
+        }
+      }
+      return;
     } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
       if (this.pressedSlotId === slot.id) {
         this.pressedSlotId = '';
@@ -287,8 +343,14 @@ export struct DrawingTabletView {
     }
 
     if (this.editMode) {
-      if (event.type === TouchType.Up) {
+      if (event.type === TouchType.Up && this.expressTouchSlotId === slot.id && !this.expressTouchMoved) {
         this.openEditor(index, 'none');
+      }
+      if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+        if (this.expressTouchSlotId === slot.id) {
+          this.expressTouchSlotId = '';
+          this.expressTouchMoved = false;
+        }
       }
       return;
     }
@@ -308,30 +370,42 @@ export struct DrawingTabletView {
     } else if (slot.actionType === 'eraser_toggle') {
       if (event.type === TouchType.Down) {
         this.activeTapSlotId = slot.id;
-        this.softwareEraser = !this.softwareEraser;
-        this.penRouter.setSoftwareEraser(this.softwareEraser);
-      } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+      } else if (event.type === TouchType.Up) {
+        if (this.expressTouchSlotId === slot.id && !this.expressTouchMoved) {
+          this.softwareEraser = !this.softwareEraser;
+          this.penRouter.setSoftwareEraser(this.softwareEraser);
+        }
+        if (this.activeTapSlotId === slot.id) {
+          this.activeTapSlotId = '';
+        }
+      } else if (event.type === TouchType.Cancel) {
         if (this.activeTapSlotId === slot.id) {
           this.activeTapSlotId = '';
         }
       }
     } else if (slot.actionType === 'key_tap') {
+      const scrollableSidebar: boolean = this.shouldScrollSidebarKeys();
       if (event.type === TouchType.Down) {
         this.clearRepeatTimers();
         this.activeTapSlotId = slot.id;
-        this.sendTapExpressKey(slot);
+        if (!scrollableSidebar && slot.repeatOnHold) {
+          // 非滚动侧栏中可连发按键按下即响，提升缩笔/扩笔即时手感；滚动侧栏或普通点按则在 Up / 延迟阈值后触发防误触。
+          this.sendTapExpressKey(slot);
+          this.expressTouchDidRepeat = true;
+        }
         if (slot.repeatOnHold) {
           const targetSlotId: string = slot.id;
           this.repeatingSlotId = targetSlotId;
           this.repeatInitialTimer = setTimeout(() => {
             this.repeatInitialTimer = -1;
-            if (this.repeatingSlotId !== targetSlotId) {
+            if (this.isDisappeared || this.repeatingSlotId !== targetSlotId || this.expressTouchMoved) {
               return;
             }
             this.repeatPulseOn = true;
+            this.expressTouchDidRepeat = true;
             this.sendTapExpressKey(slot);
             this.repeatIntervalTimer = setInterval(() => {
-              if (this.repeatingSlotId !== targetSlotId) {
+              if (this.isDisappeared || this.repeatingSlotId !== targetSlotId || this.expressTouchMoved) {
                 this.clearRepeatTimers();
                 return;
               }
@@ -340,10 +414,29 @@ export struct DrawingTabletView {
             }, REPEAT_ON_HOLD_INTERVAL_MS);
           }, REPEAT_ON_HOLD_INITIAL_DELAY_MS);
         }
-      } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+      } else if (event.type === TouchType.Up) {
+        const shouldFireOnUp: boolean =
+          this.expressTouchSlotId === slot.id &&
+          !this.expressTouchMoved &&
+          !this.expressTouchDidRepeat;
         if (this.activeTapSlotId === slot.id || this.repeatingSlotId === slot.id) {
           this.clearRepeatTimers();
         }
+        if (shouldFireOnUp) {
+          this.sendTapExpressKey(slot);
+        }
+      } else if (event.type === TouchType.Cancel) {
+        if (this.activeTapSlotId === slot.id || this.repeatingSlotId === slot.id) {
+          this.clearRepeatTimers();
+        }
+      }
+    }
+
+    if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+      if (this.expressTouchSlotId === slot.id) {
+        this.expressTouchSlotId = '';
+        this.expressTouchMoved = false;
+        this.expressTouchDidRepeat = false;
       }
     }
   }

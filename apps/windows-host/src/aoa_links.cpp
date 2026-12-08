@@ -44,13 +44,15 @@ SessionLink::SessionLink(std::unique_ptr<LinkTransport> transport,
                          std::uint32_t video_stream_id,
                          std::uint32_t config_id, std::uint16_t width,
                          std::uint16_t height, std::uint16_t hz,
-                         bool allow_hevc, bool accept_device_resolution)
+                         bool allow_hevc, bool accept_device_resolution,
+                         bool stylus_pen_available)
     : link_id_(link_id),
       identity_(std::move(identity)),
       width_(width),
       height_(height),
       hz_(hz),
       allow_hevc_(allow_hevc),
+      stylus_pen_available_(stylus_pen_available),
       accept_device_resolution_(accept_device_resolution),
       transport_(std::move(transport)),
       boundary_(std::make_unique<Boundary>(*this)) {
@@ -64,16 +66,20 @@ void SessionLink::start_new_session(std::uint32_t video_stream_id,
   auto cfg = deskmate::platform::make_host_session_config(
       video_stream_id, config_id, width_, height_, hz_, allow_hevc_,
       accept_device_resolution_.load(std::memory_order_acquire));
+  std::uint16_t input_caps =
+      deskmate::protocol::kInputCapHidKeyboard |
+      deskmate::protocol::kInputCapConsumerKeys |
+      deskmate::protocol::kInputCapTrackpadSurface |
+      deskmate::protocol::kInputCapTouchBar |
+      deskmate::protocol::kInputCapMirrorDisplay |
+      deskmate::protocol::kInputCapStreamQuality;
+  if (stylus_pen_available_) {
+    input_caps = static_cast<std::uint16_t>(
+        input_caps | deskmate::protocol::kInputCapStylusPen);
+  }
   cfg.host_capabilities = deskmate::protocol::HostCapabilities{
       deskmate::protocol::HostOs::Windows,
-      deskmate::protocol::TrackpadBackend::SimulatedPhysics,
-      deskmate::protocol::kInputCapHidKeyboard |
-          deskmate::protocol::kInputCapConsumerKeys |
-          deskmate::protocol::kInputCapTrackpadSurface |
-          deskmate::protocol::kInputCapTouchBar |
-          deskmate::protocol::kInputCapMirrorDisplay |
-          deskmate::protocol::kInputCapStreamQuality |
-          deskmate::protocol::kInputCapStylusPen};
+      deskmate::protocol::TrackpadBackend::SimulatedPhysics, input_caps};
   auto next = std::make_unique<deskmate::protocol::HostSession>(
       *transport_, clock_, std::move(cfg), boundary_.get());
   next->set_mirror_available(

@@ -861,6 +861,19 @@ struct HostSession::Impl final : EndpointCore {
     }
     const auto decoded = decode_set_work_mode(message.body);
     if (!decoded) {
+      if (message.body.size() == 2 && state() == SessionState::Streaming &&
+          negotiated_stream().has_value()) {
+        // Unknown future WorkMode value: preserve current mode and reject
+        // gracefully instead of terminating an active session.
+        const auto rejected = encode_set_work_mode(SetWorkModeMessage{
+            work_mode_,
+            static_cast<std::uint8_t>(kWorkModeFlagAck | kWorkModeFlagRejected)});
+        if (rejected) {
+          queue_control(ControlOpcode::SetWorkMode, 0,
+                        negotiated_stream()->config_id, rejected.value(), 0);
+        }
+        return;
+      }
       fail_with(SessionFailure::MalformedControlMessage, true);
       return;
     }
