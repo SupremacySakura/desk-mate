@@ -465,7 +465,7 @@ private struct DeviceActionDropdownButton: View {
                     menuDivider
                 }
 
-                if activeSession?.workMode != 3 {
+                if activeSession?.workMode != 3 && activeSession?.workMode != 4 {
                     positionSection(
                         title: "副屏方位",
                         includeAuto: false,
@@ -489,6 +489,7 @@ private struct DeviceActionDropdownButton: View {
                     }
                 } else if physicalDisplays.count >= 2 {
                     mirrorSourceSection(
+                        title: activeSession?.workMode == 4 ? "数位板映射屏" : "镜像源显示器",
                         currentID: activeSession?.mirrorSourceDisplayID,
                         displays: physicalDisplays,
                         onSelect: { did in
@@ -657,6 +658,9 @@ private struct DeviceActionDropdownButton: View {
                     positionPill(label: "镜像", active: currentMode == 3) { onSelect(3) }
                 }
                 positionPill(label: "键鼠", active: currentMode == 2) { onSelect(2) }
+                if mirrorAvailable {
+                    positionPill(label: "数位板", active: currentMode == 4) { onSelect(4) }
+                }
             }
             .padding(3)
             .background(
@@ -696,12 +700,13 @@ private struct DeviceActionDropdownButton: View {
     }
 
     private func mirrorSourceSection(
+        title: String = "镜像源显示器",
         currentID: UInt32?,
         displays: [PhysicalDisplayChoice],
         onSelect: @escaping (UInt32?) -> Void
     ) -> some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text("镜像源显示器")
+            Text(title)
                 .font(.system(size: 10.5, weight: .medium))
                 .foregroundStyle(StudioPalette.inkMuted)
                 .padding(.horizontal, 6)

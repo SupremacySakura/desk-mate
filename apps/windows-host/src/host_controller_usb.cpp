@@ -311,6 +311,12 @@ void HostController::discovery_loop() {
 
             ch->injector = std::make_unique<InputInjector>(
                 InjectorTarget{}, nullptr, touch_mode_);
+            const bool stylus_pen_ok = ch->injector->pen_injection_available();
+            if (!stylus_pen_ok) {
+              append_log("[link " + std::to_string(ch->link_id) +
+                         "] 当前系统不支持 Windows Ink 合成笔 API，"
+                         "已关闭 kInputCapStylusPen 能力位");
+            }
             const bool accept_res =
                 auto_virtual_display_ && !options_.size_explicit;
             const std::uint16_t advertise_hz =
@@ -320,7 +326,8 @@ void HostController::discovery_loop() {
                 std::move(transport), resolved_id, ch->link_id,
                 random_nonzero_u32(),
                 (random_nonzero_u32() & 0x3FFFFFFFU) | 1U, options_.width,
-                options_.height, advertise_hz, hevc_available_, accept_res);
+                options_.height, advertise_hz, hevc_available_, accept_res,
+                stylus_pen_ok);
             ch->session->set_mirror_available(has_physical_monitor_locked());
             std::weak_ptr<LinkChannel> weak_ch = ch;
             ch->session->set_rx_callback([weak_ch] {
@@ -819,14 +826,28 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
 
     // Route incoming reverse touch/key events to this link's InputInjector.
     const auto input_batch = ch->session->take_input();
-    if (!input_batch.empty()) {
+    const auto pen_batch = ch->session->take_pen_input();
+    if (!input_batch.empty() || !pen_batch.empty()) {
       const bool allow = allow_input_.load(std::memory_order_acquire) &&
                          !screen_locked_.load(std::memory_order_acquire) &&
                          ch->session->input_requested();
       if (allow && ch->injector != nullptr) {
         std::lock_guard ilock(ch->injector_mutex);
-        for (const auto& ev : input_batch) {
-          (void)ch->injector->inject(ev);
+        std::size_t in_idx = 0;
+        std::size_t pen_idx = 0;
+        while (in_idx < input_batch.size() && pen_idx < pen_batch.size()) {
+          if (input_batch[in_idx].timestamp_us <=
+              pen_batch[pen_idx].timestamp_us) {
+            (void)ch->injector->inject(input_batch[in_idx++]);
+          } else {
+            (void)ch->injector->inject_pen(pen_batch[pen_idx++]);
+          }
+        }
+        while (in_idx < input_batch.size()) {
+          (void)ch->injector->inject(input_batch[in_idx++]);
+        }
+        while (pen_idx < pen_batch.size()) {
+          (void)ch->injector->inject_pen(pen_batch[pen_idx++]);
         }
         if (touch_mode_atomic_.load(std::memory_order_acquire) !=
             TouchInputMode::NativeTouch) {

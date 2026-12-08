@@ -21,6 +21,18 @@ typedef struct DMInputEvent {
     uint64_t timestamp_us;
 } DMInputEvent;
 
+typedef struct DMPenInputEvent {
+    int32_t phase;
+    int32_t flags;
+    float x;
+    float y;
+    float pressure;
+    float tilt_x;
+    float tilt_y;
+    float twist;
+    uint64_t timestamp_us;
+} DMPenInputEvent;
+
 typedef void (*DMLogCallback)(const char *message, void *context);
 typedef void (*DMIntentCallback)(int32_t capture, int32_t input, void *context);
 typedef void (*DMInputCallback)(void *context);
@@ -65,10 +77,14 @@ void dm_bridge_set_host_capabilities(DMBridge *bridge, uint8_t host_os,
                                      uint16_t input_capabilities);
 /* Updates whether MirrorDisplay is available (i.e. at least one physical display is online). */
 void dm_bridge_set_mirror_available(DMBridge *bridge, int32_t available);
-/* Returns the active WorkMode (1=ExtendedDisplay, 2=KeyboardTrackpad, 3=MirrorDisplay). */
+/* Returns the active WorkMode (1=ExtendedDisplay, 2=KeyboardTrackpad, 3=MirrorDisplay, 4=DrawingTablet). */
 int32_t dm_bridge_link_work_mode(DMBridge *bridge, uint64_t link_id);
 /* Host-initiated work mode switch on `link_id`. Returns 0 on success, 1 if duplicate, negative on error/unavailable. */
 int32_t dm_bridge_set_link_work_mode(DMBridge *bridge, uint64_t link_id, int32_t mode);
+/* Sends the target physical display dimensions for DrawingTablet proportional mapping. Returns 0 on success. */
+int32_t dm_bridge_send_tablet_target_info_for_link(DMBridge *bridge, uint64_t link_id,
+                                                   uint32_t target_width_px,
+                                                   uint32_t target_height_px);
 /* Reads the latest client-configured stream quality preset (0=Standard, 1=TextSharp), max bitrate Mbps (0=Auto), and monotonic revision. */
 int32_t dm_bridge_link_stream_quality(DMBridge *bridge, uint64_t link_id,
                                       int32_t *preset_out,
@@ -95,6 +111,8 @@ int32_t dm_bridge_submit_audio_for_link(DMBridge *bridge, uint64_t link_id,
 int32_t dm_bridge_take_input(DMBridge *bridge, DMInputEvent *out, int32_t capacity);
 int32_t dm_bridge_take_input_for_link(DMBridge *bridge, uint64_t link_id,
                                       DMInputEvent *out, int32_t capacity);
+int32_t dm_bridge_take_pen_input_for_link(DMBridge *bridge, uint64_t link_id,
+                                          DMPenInputEvent *out, int32_t capacity);
 
 /* Sends or receives a Touch Bar control payload (opcode 0x10..0x17) for a link. */
 int32_t dm_bridge_send_touch_bar_for_link(DMBridge *bridge, uint64_t link_id,

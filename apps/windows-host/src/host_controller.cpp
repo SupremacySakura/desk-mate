@@ -565,7 +565,9 @@ HostUiState HostController::snapshot_ui_state() {
     for (const auto& ch : sorted) {
       if (ch->monitor_handle == m.handle &&
           ch->capture_work_mode !=
-              deskmate::protocol::WorkMode::MirrorDisplay) {
+              deskmate::protocol::WorkMode::MirrorDisplay &&
+          ch->capture_work_mode !=
+              deskmate::protocol::WorkMode::DrawingTablet) {
         matched = ch;
         break;
       }
@@ -748,16 +750,26 @@ HostUiState HostController::snapshot_ui_state() {
       target != nullptr &&
       target->session->work_mode() ==
           deskmate::protocol::WorkMode::MirrorDisplay;
+  const bool target_is_tablet =
+      target != nullptr &&
+      target->session->work_mode() ==
+          deskmate::protocol::WorkMode::DrawingTablet;
   const auto* target_mon =
       target != nullptr
-          ? (target_is_mirror ? pick_physical_mirror_monitor_locked(target)
-                              : pick_monitor_locked(target))
+          ? ((target_is_mirror || target_is_tablet)
+                 ? pick_physical_mirror_monitor_locked(target)
+                 : pick_monitor_locked(target))
           : nullptr;
   view.vdd_active = (target_mon != nullptr && target_mon->is_virtual) ||
                     vdd_status.active_virtual_display;
   view.mirroring_primary = target_is_mirror;
   if (target_mon != nullptr) {
-    if (target_mon->is_virtual) {
+    if (target_is_tablet) {
+      view.source = std::string("数位板映射 · ") +
+                    (target_mon->primary ? "主显示器 " : "物理副屏 ") +
+                    std::to_string(target_mon->width) + "×" +
+                    std::to_string(target_mon->height);
+    } else if (target_mon->is_virtual) {
       view.source = "虚拟扩展屏 · " + std::to_string(target_mon->width) + "×" +
                     std::to_string(target_mon->height) + "（" +
                     display_position_short_label(view.position) + "）";
@@ -904,6 +916,13 @@ HostUiState HostController::snapshot_ui_state() {
       view.title = "正在与「" + s.device_name + "」协商画面";
       view.guidance = "USB 配件已连通，正在协商分辨率与编码格式…";
       view.badge = "协商中";
+    } else if (s.work_mode == deskmate::protocol::WorkMode::DrawingTablet &&
+               s.state == "streaming") {
+      view.title = "「" + s.device_name + "」数位板模式运行中";
+      view.guidance =
+          "已暂停视频流并通过 Windows Ink 注入压感笔迹（操作管理员窗口需以管理员身份运行）。";
+      view.badge = "数位板";
+      view.video = "已暂停（数位板）";
     } else if (s.streaming) {
       if (view.mirroring_primary) {
         view.title = "正在向「" + s.device_name + "」镜像主屏";

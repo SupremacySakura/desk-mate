@@ -243,8 +243,9 @@ Session Nonce 与 Stream Epoch 的视频，并在首个 keyframe 前忽略 P 帧
 当前 opcode：`CLIENT_HELLO=0x01`、`STREAM_PREPARE=0x02`、`STREAM_READY=0x03`、
 `STREAM_COMMIT=0x04`、`STREAM_COMMITTED=0x05`、`PAUSE=0x06`、`PAUSE_ACK=0x07`、
 `RESUME=0x08`、`HEARTBEAT=0x09`、`REQUEST_IDR=0x0A`、`PROTOCOL_ERROR=0x0B`、
-`SET_WORK_MODE=0x0C`（请求与确认复用同一 opcode，响应置位 `body.flags` 的 `kWorkModeFlagAck=0x01`，无物理屏拒绝镜像时附加 `kWorkModeFlagRejected=0x02`）、
-`SET_STREAM_QUALITY=0x0D`（12 字节定长画质与最高码率上限热更新，响应置位 `kStreamQualityFlagAck=0x01`）。
+`SET_WORK_MODE=0x0C`（请求与确认复用同一 opcode，响应置位 `body.flags` 的 `kWorkModeFlagAck=0x01`，无物理屏拒绝镜像/数位板时附加 `kWorkModeFlagRejected=0x02`）、
+`SET_STREAM_QUALITY=0x0D`（12 字节定长画质与最高码率上限热更新，响应置位 `kStreamQualityFlagAck=0x01`）、
+`TABLET_TARGET_INFO=0x0E`（12 字节定长，Host → Device 下发纯数位板模式映射目标物理显示器的像素宽高）。
 `CLIENT_HELLO` 与 `STREAM_PREPARE` 必须携带非零 `proto_rev`；单调递增检查属于
 Session 层，本实现的握手只接受与本地 `kProtocolRevision` 相同的修订。
 `CLIENT_HELLO` 的 `config_id` 低 8 位（`config_id & 0xFFU`，高 24 位保留为 `0`）用于携带可选的客户端系统平台标识 `ClientPlatform`，由 `HostSession::peer_platform()` 在收到 `CLIENT_HELLO` 后通过 `decode_client_platform(config_id)` 解析暴露（未定义值统一解码为 `Unknown`）：
@@ -288,16 +289,16 @@ Session 层，本实现的握手只接受与本地 `kProtocolRevision` 相同的
 | 7 | `refresh_hz`，LE `uint16` |
 | 9 | `host_os`（仅 13B 扩展），`uint8`：`0=Unknown`、`1=MacOS`、`2=Windows` |
 | 10 | `trackpad_backend`（仅 13B 扩展），`uint8`：`0=Unknown`、`1=NativeVirtualHID`、`2=QuartzCompatible`、`3=SimulatedPhysics` |
-| 11 | `input_capabilities`（仅 13B 扩展），LE `uint16`：`bit0` 标准 HID 键盘、`bit1` Consumer 多媒体键、`bit2` 独立触控板表面、`bit3` Touch Bar 控制协议（`0x10..0x17`，详见 `docs/touch-bar-design.md`）、`bit4` (`0x0010`) 镜像主屏模式（`MirrorDisplay`）、`bit5` (`0x0020`) 实时画质与码率控制（`SetStreamQuality`） |
+| 11 | `input_capabilities`（仅 13B 扩展），LE `uint16`：`bit0` 标准 HID 键盘、`bit1` Consumer 多媒体键、`bit2` 独立触控板表面、`bit3` Touch Bar 控制协议（`0x10..0x17`，详见 `docs/touch-bar-design.md`）、`bit4` (`0x0010`) 镜像主屏模式（`MirrorDisplay`）、`bit5` (`0x0020`) 实时画质与码率控制（`SetStreamQuality`）、`bit6` (`0x0040`) 手写笔与数位板模式（`kInputCapStylusPen`） |
 
 `SET_WORK_MODE` (`0x0C`) 的 body 固定为 2 字节，用于在不断开 USB/控制链路的前提下热切换工作模式（耗时 < 300 ms）：
 
 | 偏移 | 字段 | 编码 |
 | ---: | --- | --- |
-| 0 | `mode` | `uint8`：`1=ExtendedDisplay`、`2=KeyboardTrackpad`、`3=MirrorDisplay` |
-| 1 | `flags` | `uint8`，请求置 0；Host 确认响应置位 `kWorkModeFlagAck (0x01)`，无物理显示器拒绝镜像时附加 `kWorkModeFlagRejected (0x02)`，其余位保留置 0 |
+| 0 | `mode` | `uint8`：`1=ExtendedDisplay`、`2=KeyboardTrackpad`、`3=MirrorDisplay`、`4=DrawingTablet` |
+| 1 | `flags` | `uint8`，请求置 0；Host 确认响应置位 `kWorkModeFlagAck (0x01)`，无物理显示器拒绝镜像或数位板时附加 `kWorkModeFlagRejected (0x02)`，其余位保留置 0 |
 
-状态机约束：在 `Streaming` 状态切入 `KeyboardTrackpad` 时保持 `Streaming` 会话与心跳/Input 通道活跃，Host 侧暂停视频采集与音视频推流（避免触发 `Pause` 30 秒超时）；切回画面时恢复切入键鼠前的显示模式（`ExtendedDisplay` 或 `MirrorDisplay`）并强制首帧发送 IDR 关键帧。切入 `MirrorDisplay` 时 Host 销毁该设备虚拟屏并等比镜像选定物理显示器（不改动物理屏分辨率，必要时通过 `reconfigure()` 协商尺寸）；若主机无物理显示器，Host 保持原模式并回复 `kWorkModeFlagAck | kWorkModeFlagRejected`（不中断会话）。
+状态机约束：在 `Streaming` 状态切入 `KeyboardTrackpad` 或 `DrawingTablet` 时保持 `Streaming` 会话、8 ms USB 轻保活与心跳/Input 通道活跃，Host 侧暂停视频采集与推流（避免触发 `Pause` 30 秒超时）；其中 `DrawingTablet` 与 `MirrorDisplay` 一样在切入时立即销毁该设备虚拟屏，切回 `ExtendedDisplay` 时自动重建并强制首帧发送 IDR 关键帧。若主机无物理显示器，请求切入 `MirrorDisplay` 或 `DrawingTablet` 时 Host 保持原模式并回复 `kWorkModeFlagAck | kWorkModeFlagRejected`（不中断会话）。
 
 `SET_STREAM_QUALITY` (`0x0D`) 的 body 固定为 12 字节显式小端，用于客户端在不断流的前提下热更新画质档位与最高码率上限（详见 `docs/pro-display-design.md`）：
 
@@ -310,6 +311,16 @@ Session 层，本实现的握手只接受与本地 `kProtocolRevision` 相同的
 | 4 | `max_bitrate_mbps` | LE `uint16`：`0=自动`，非零有效范围 `5..120` Mbps |
 | 6 | `reserved` | LE `uint16`，必须为 0 |
 | 8 | `reserved2` | LE `uint32`，必须为 0 |
+
+`TABLET_TARGET_INFO` (`0x0E`) 的 body 固定为 12 字节显式小端（Host → Device），用于在切入 `DrawingTablet` 或切换映射物理屏时同步目标物理显示器像素尺寸，供客户端计算等比居中感应区（详见 `docs/drawing-tablet-design.md`）：
+
+| 偏移 | 字段 | 编码 |
+| ---: | --- | --- |
+| 0 | `encoding_version` | `uint8`，当前为 `1` |
+| 1 | `flags` | `uint8`，保留置 0 |
+| 2 | `reserved1` | LE `uint16`，必须为 0 |
+| 4 | `target_width_px` | LE `uint32`，目标物理显示器像素宽度（需 `> 0`） |
+| 8 | `target_height_px` | LE `uint32`，目标物理显示器像素高度（需 `> 0`） |
 
 `STREAM_COMMIT` 与 `STREAM_COMMITTED` 的 body 是 4 字节非零
 `video_stream_id`；包头 `video_stream_id` 必须与 body 相同。`PROTOCOL_ERROR`
@@ -340,6 +351,19 @@ Input body 固定为 28 字节，全部显式小端（包头 32 字节的 `Heade
 
 `x`/`y`/`dx`/`dy` 必须为有限值；保留位非零、长度不符或未知 `kind` 会被丢弃而不
 终止 Session。当置位 `kInputFlagTrackpadSurface = 0x0008` 时，触点帧路由至独立触控板手势/物理引擎，不走副屏绝对屏幕触控映射。
+
+当 `Input` 首字节 `kind = 7`（`InputKind::Pen`）时，载荷采用独立的 **32 字节**显式小端 `PenInputEvent` 格式，承载手写笔悬停、压感、倾角与橡皮擦状态：
+
+| 偏移 | 字段 | 编码 |
+| ---: | --- | --- |
+| 0 | `kind` | `uint8`，固定 `7`（`InputKind::Pen`） |
+| 1 | `phase` | `uint8`：`1=HoverEnter`、`2=HoverMove`、`3=HoverExit`、`4=Down`、`5=Move`、`6=Up`、`7=Cancel` |
+| 2 | `flags` | LE `uint16`：`0x0001` InRange、`0x0002` TipDown、`0x0004` BarrelPrimary、`0x0008` BarrelSecondary、`0x0010` Eraser、`0x0020` DrawingTabletSurface（有效掩码 `0x003F`） |
+| 4 | `x` / `y` | 2×`float32`，归一化坐标 `[0.0, 1.0]` |
+| 12 | `pressure` | `float32`，归一化压感 `[0.0, 1.0]` |
+| 16 | `tilt_x` / `tilt_y` | 2×`float32`，笔杆倾角 `[-90.0, 90.0]` 度 |
+| 24 | `twist` | `float32`，笔杆自转角 `[0.0, 360.0]` 度 |
+| 28 | `reserved` | LE `uint32`，必须为 0 |
 
 0x05 校时 body 固定为 28 字节（支持 Host 与 Device 双向发起，不改动包头与 `proto_rev`）：
 

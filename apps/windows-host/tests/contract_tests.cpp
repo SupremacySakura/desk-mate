@@ -45,6 +45,11 @@ int failures = 0;
 class MockTouchSink final : public deskmate::windows::TouchInputSink {
  public:
   bool native_available{false};
+  bool pen_available{false};
+  bool pen_send_ok{true};
+  bool mouse_post_ok{true};
+  std::vector<deskmate::windows::PenContactSample> pen_samples;
+  bool pen_reset_called{false};
   std::vector<std::pair<deskmate::windows::MouseActionKind, std::pair<int, int>>>
       mouse_events;
   std::vector<std::pair<int, int>> scrolls;
@@ -73,6 +78,9 @@ class MockTouchSink final : public deskmate::windows::TouchInputSink {
   }
   bool post_mouse(deskmate::windows::MouseActionKind action, int x,
                   int y) override {
+    if (!mouse_post_ok) {
+      return false;
+    }
     mouse_events.push_back({action, {x, y}});
     cursor_x = x;
     cursor_y = y;
@@ -123,6 +131,20 @@ class MockTouchSink final : public deskmate::windows::TouchInputSink {
     return native_available;
   }
   void reset_native_touch() override { native_reset_called = true; }
+  [[nodiscard]] bool pen_injection_available() const override {
+    return pen_available;
+  }
+  bool send_pen_input(const deskmate::windows::PenContactSample& sample)
+      override {
+    if (!pen_available || !pen_send_ok) {
+      return false;
+    }
+    pen_samples.push_back(sample);
+    cursor_x = sample.screen_x;
+    cursor_y = sample.screen_y;
+    return true;
+  }
+  void reset_pen_input() override { pen_reset_called = true; }
 
   int cursor_x{500};
   int cursor_y{500};
@@ -1621,6 +1643,220 @@ void test_pro_display_quality_mirror_and_dpi_scaling() {
   std::filesystem::remove(tmp, ec);
 }
 
+void test_windows_pen_input_injection_bypasses_touch_modes() {
+  using namespace deskmate::protocol;
+  using namespace deskmate::windows;
+  MockTouchSink sink;
+  sink.pen_available = true;
+  InputInjector inj({100, 200, 1000, 800}, &sink,
+                    TouchInputMode::VirtualTrackpad);
+  CHECK(inj.inject(make_mt(InputKind::TouchDown, 0, 0.5F, 0.5F, true), 1.0));
+  inj.tick(1.40);
+  CHECK(inj.primary_down());
+
+  PenInputEvent down{};
+  down.phase = PenPhase::Down;
+  down.flags = kPenFlagInRange | kPenFlagTipDown | kPenFlagBarrelPrimary;
+  down.x = 0.25F;
+  down.y = 0.50F;
+  down.pressure = 0.5F;
+  down.tilt_x = -15.0F;
+  down.tilt_y = 20.0F;
+  down.twist = 45.0F;
+  CHECK(inj.inject_pen(down));
+  CHECK(!inj.primary_down());
+  CHECK(sink.pen_samples.size() == 1U);
+  CHECK(sink.pen_samples[0].screen_x == 350);
+  CHECK(sink.pen_samples[0].screen_y == 600);
+  CHECK(sink.pen_samples[0].pressure == 512U);
+  CHECK(sink.pen_samples[0].tilt_x == -15);
+  CHECK(sink.pen_samples[0].tilt_y == 20);
+  CHECK(sink.pen_samples[0].rotation == 45U);
+  CHECK(sink.pen_samples[0].barrel);
+  CHECK(sink.pen_samples[0].in_contact);
+
+  inj.reset();
+  CHECK(sink.pen_reset_called);
+}
+
+void test_windows_pen_state_machine_fallback_and_mirror_cache() {
+  using namespace deskmate::protocol;
+  using namespace deskmate::windows;
+
+  // 1. PT_PEN contact -> HoverExit must synthesize Up before HoverExit.
+  {
+    MockTouchSink sink;
+    sink.pen_available = true;
+    InputInjector inj({0, 0, 1000, 1000}, &sink,
+                      TouchInputMode::CompatibleGestures);
+    PenInputEvent down{};
+    down.phase = PenPhase::Down;
+    down.flags = kPenFlagInRange | kPenFlagTipDown;
+    down.x = 0.5F;
+    down.y = 0.5F;
+    down.pressure = 0.6F;
+    CHECK(inj.inject_pen(down));
+
+    PenInputEvent exit_ev{};
+    exit_ev.phase = PenPhase::HoverExit;
+    exit_ev.x = 0.5F;
+    exit_ev.y = 0.5F;
+    CHECK(inj.inject_pen(exit_ev));
+    CHECK(sink.pen_samples.size() == 3U);
+    CHECK(sink.pen_samples[1].phase == PenPhase::Up);
+    CHECK(sink.pen_samples[1].in_range);
+    CHECK(!sink.pen_samples[1].in_contact);
+    CHECK(sink.pen_samples[1].pressure == 0U);
+    CHECK(sink.pen_samples[2].phase == PenPhase::HoverExit);
+    CHECK(!sink.pen_samples[2].in_range);
+    CHECK(!sink.pen_samples[2].in_contact);
+
+    // After clean HoverExit, reset() must not double-reset.
+    sink.pen_reset_called = false;
+    inj.reset();
+    CHECK(!sink.pen_reset_called);
+  }
+
+  // 2. PT_PEN failed release preserves contact state so reset() cleans up.
+  {
+    MockTouchSink sink;
+    sink.pen_available = true;
+    InputInjector inj({0, 0, 1000, 1000}, &sink,
+                      TouchInputMode::CompatibleGestures);
+    PenInputEvent down{};
+    down.phase = PenPhase::Down;
+    down.flags = kPenFlagInRange | kPenFlagTipDown;
+    down.x = 0.4F;
+    down.y = 0.4F;
+    down.pressure = 0.8F;
+    CHECK(inj.inject_pen(down));
+
+    sink.pen_send_ok = false;
+    PenInputEvent exit_ev{};
+    exit_ev.phase = PenPhase::HoverExit;
+    exit_ev.x = 0.4F;
+    exit_ev.y = 0.4F;
+    CHECK(!inj.inject_pen(exit_ev));
+    CHECK(inj.dropped_events() == 1U);
+
+    sink.pen_send_ok = true;
+    sink.pen_reset_called = false;
+    inj.reset();
+    CHECK(sink.pen_reset_called);
+  }
+
+  // 3. Mouse fallback (no PT_PEN): HoverExit, Cancel, and reset() emit LeftUp,
+  //    and failed LeftUp keeps contact marked so reset() still releases it.
+  {
+    MockTouchSink sink;
+    sink.pen_available = false;
+    InputInjector inj({0, 0, 1000, 1000}, &sink,
+                      TouchInputMode::CompatibleGestures);
+
+    PenInputEvent down{};
+    down.phase = PenPhase::Down;
+    down.flags = kPenFlagInRange | kPenFlagTipDown;
+    down.x = 0.3F;
+    down.y = 0.3F;
+    CHECK(inj.inject_pen(down));
+    CHECK(sink.mouse_events.size() == 1U &&
+          sink.mouse_events[0].first == MouseActionKind::LeftDown);
+
+    PenInputEvent exit_ev{};
+    exit_ev.phase = PenPhase::HoverExit;
+    exit_ev.x = 0.3F;
+    exit_ev.y = 0.3F;
+    CHECK(inj.inject_pen(exit_ev));
+    CHECK(sink.mouse_events.size() == 2U &&
+          sink.mouse_events[1].first == MouseActionKind::LeftUp);
+
+    sink.mouse_events.clear();
+    CHECK(inj.inject_pen(down));
+    PenInputEvent cancel_ev{};
+    cancel_ev.phase = PenPhase::Cancel;
+    cancel_ev.x = 0.3F;
+    cancel_ev.y = 0.3F;
+    CHECK(inj.inject_pen(cancel_ev));
+    CHECK(sink.mouse_events.size() == 2U &&
+          sink.mouse_events[1].first == MouseActionKind::LeftUp);
+
+    sink.mouse_events.clear();
+    CHECK(inj.inject_pen(down));
+    sink.mouse_post_ok = false;
+    CHECK(!inj.inject_pen(exit_ev));
+    sink.mouse_post_ok = true;
+    inj.reset();
+    CHECK(sink.mouse_events.size() == 2U &&
+          sink.mouse_events[1].first == MouseActionKind::LeftUp);
+  }
+
+  // 4. Mirror / DrawingTablet physical monitor cache clear allows switching
+  //    away from a previously resolved monitor whose target_id was cached.
+  {
+    MonitorInfo disp1{};
+    disp1.handle = 0x1001;
+    disp1.name = "\\\\.\\DISPLAY1";
+    disp1.adapter_low = 0xAAAA;
+    disp1.target_id = 101;
+    disp1.width = 2560;
+    disp1.height = 1440;
+    disp1.primary = true;
+    disp1.is_virtual = false;
+
+    MonitorInfo disp2{};
+    disp2.handle = 0x2002;
+    disp2.name = "\\\\.\\DISPLAY2";
+    disp2.adapter_low = 0xAAAA;
+    disp2.target_id = 202;
+    disp2.width = 3840;
+    disp2.height = 2160;
+    disp2.primary = false;
+    disp2.is_virtual = false;
+
+    const std::vector<MonitorInfo> monitors{disp1, disp2};
+    std::uintptr_t cached_handle = disp1.handle;
+    std::uint32_t cached_adapter_low = disp1.adapter_low;
+    std::int32_t cached_adapter_high = disp1.adapter_high;
+    std::uint32_t cached_target_id = disp1.target_id;
+
+    // Without clearing, target_id=101 wins over name="\\\\.\\DISPLAY2".
+    const MonitorInfo* sticky = select_physical_mirror_monitor(
+        monitors, "\\\\.\\DISPLAY2", cached_adapter_low, cached_adapter_high,
+        cached_target_id, cached_handle);
+    CHECK(sticky != nullptr && sticky->name == "\\\\.\\DISPLAY1");
+
+    clear_mirror_source_identity_cache(cached_handle, cached_adapter_low,
+                                       cached_adapter_high, cached_target_id);
+    const MonitorInfo* switched = select_physical_mirror_monitor(
+        monitors, "\\\\.\\DISPLAY2", cached_adapter_low, cached_adapter_high,
+        cached_target_id, cached_handle);
+    CHECK(switched != nullptr && switched->name == "\\\\.\\DISPLAY2" &&
+          switched->width == 3840);
+  }
+
+  // 5. SessionLink capability advertisement respects stylus_pen_available=false.
+  {
+    deskmate::platform::AoaIdentity id{};
+    id.serial = "test-no-pen";
+    class InertTransport final : public deskmate::windows::LinkTransport {
+     public:
+      [[nodiscard]] bool alive() const override { return false; }
+      deskmate::protocol::IoResult read(std::span<std::uint8_t>) override {
+        return {deskmate::protocol::IoStatus::Closed, 0};
+      }
+      deskmate::protocol::IoResult write(
+          std::span<const std::uint8_t>) override {
+        return {deskmate::protocol::IoStatus::Closed, 0};
+      }
+      void cancel() override {}
+    };
+    deskmate::windows::SessionLink link(
+        std::make_unique<InertTransport>(), id, 99U, 10U, 1U, 1920, 1200, 60,
+        true, true, false);
+    CHECK(link.state() == deskmate::protocol::SessionState::AwaitingClientHello);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1652,6 +1888,8 @@ int main() {
   test_windows_trackpad_engine_physics_and_hid_keyboard();
   test_usb_onboarding_classifiers_and_aoa_whitelist();
   test_pro_display_quality_mirror_and_dpi_scaling();
+  test_windows_pen_input_injection_bypasses_touch_modes();
+  test_windows_pen_state_machine_fallback_and_mirror_cache();
   if (failures != 0) {
     return 1;
   }

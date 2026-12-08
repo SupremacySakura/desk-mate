@@ -23,6 +23,7 @@ MR_ADAPTER_DYLIB := $(OBJ_DIR)/libDMMediaRemoteAdapter.dylib
 MR_ADAPTER_SCRIPT := $(ROOT)/Resources/dm-mediaremote-adapter.pl
 USB_BYTE_IO_TEST := $(OBJ_DIR)/usb-byte-io-test
 TRACKPAD_KEYBOARD_TEST := $(OBJ_DIR)/trackpad-keyboard-test
+PEN_INPUT_TEST := $(OBJ_DIR)/pen-input-test
 MAIN_MENU_TEST := $(OBJ_DIR)/main-menu-test
 
 SWIFT_SOURCES := $(wildcard $(ROOT)/Sources/*.swift)
@@ -200,13 +201,28 @@ $(TRACKPAD_KEYBOARD_TEST): $(ROOT)/tests/trackpad_keyboard_test.swift $(ROOT)/So
 		-parse-as-library -o "$@" \
 		"$(ROOT)/Sources/TrackpadKeyboardInjector.swift" "$<"
 
+$(PEN_INPUT_TEST): $(ROOT)/tests/pen_input_test.swift $(ROOT)/Sources/InputInjector.swift $(ROOT)/Sources/TouchInputMode.swift $(ROOT)/Sources/TrackpadKeyboardInjector.swift $(HID_OBJC_OBJECT) $(BRIDGE_HEADER) | $(OBJ_DIR) $(MODULE_CACHE)
+	@CLANG_MODULE_CACHE_PATH="$(MODULE_CACHE)/clang" \
+		SWIFT_MODULE_CACHE_PATH="$(MODULE_CACHE)/swift" \
+		$(SWIFTC) -sdk "$(SDK)" -target "$(SWIFT_TARGET)" -swift-version 5 \
+		-module-cache-path "$(MODULE_CACHE)/swift" \
+		-import-objc-header "$(BRIDGE_HEADER)" -O \
+		-framework AppKit -framework CoreGraphics -framework Foundation -framework IOKit \
+		-Xcc -I$(ROOT)/include \
+		-parse-as-library -o "$@" \
+		"$(ROOT)/Sources/TouchInputMode.swift" \
+		"$(ROOT)/Sources/TrackpadKeyboardInjector.swift" \
+		"$(ROOT)/Sources/InputInjector.swift" \
+		"$(HID_OBJC_OBJECT)" "$<"
+
 $(MAIN_MENU_TEST): $(ROOT)/tests/main_menu_test.swift $(ROOT)/Sources/MainMenu.swift | $(OBJ_DIR)
 	@$(SWIFTC) -sdk "$(SDK)" -target "$(SWIFT_TARGET)" -swift-version 5 $^ -o "$@"
 
-test: app $(USB_BYTE_IO_TEST) $(TRACKPAD_KEYBOARD_TEST) $(MAIN_MENU_TEST)
+test: app $(USB_BYTE_IO_TEST) $(TRACKPAD_KEYBOARD_TEST) $(PEN_INPUT_TEST) $(MAIN_MENU_TEST)
 	@EXPECTED_ARCH="$(ARCH)" bash "$(ROOT)/tests/contract.sh" "$(APP)"
 	@"$(USB_BYTE_IO_TEST)"
 	@"$(TRACKPAD_KEYBOARD_TEST)"
+	@"$(PEN_INPUT_TEST)"
 	@"$(MAIN_MENU_TEST)"
 
 list-displays: app

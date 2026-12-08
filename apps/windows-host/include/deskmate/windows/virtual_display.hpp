@@ -83,6 +83,22 @@ void annotate_monitors_with_display_config(std::vector<MonitorInfo>& monitors);
     std::int32_t adapter_high, std::uint32_t target_id,
     const std::string& device_name, std::uintptr_t handle);
 
+// Clears cached DisplayConfig / HMONITOR identifiers before resolving a newly
+// selected mirror or drawing-tablet target monitor so `target_id` priority in
+// `find_monitor_by_identity` cannot stick to the previous display.
+void clear_mirror_source_identity_cache(std::uintptr_t& monitor_handle,
+                                        std::uint32_t& monitor_adapter_low,
+                                        std::int32_t& monitor_adapter_high,
+                                        std::uint32_t& monitor_target_id) noexcept;
+
+// Resolves the physical monitor for MirrorDisplay / DrawingTablet from the
+// preferred device name (or falls back to the primary physical display).
+[[nodiscard]] const MonitorInfo* select_physical_mirror_monitor(
+    const std::vector<MonitorInfo>& monitors,
+    const std::string& mirror_source_device_name,
+    std::uint32_t cached_adapter_low, std::int32_t cached_adapter_high,
+    std::uint32_t cached_target_id, std::uintptr_t cached_handle);
+
 // Identifies a newly attached virtual display after VDD_IOCTL_ADD / MttVDD
 // creation by diffing device names (\\.\DISPLAYn) rather than volatile HMONITOR
 // handles and requiring `is_virtual == true`. Allows `primary == true` so

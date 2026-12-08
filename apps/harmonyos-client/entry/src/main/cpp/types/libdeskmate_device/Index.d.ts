@@ -15,6 +15,16 @@ export const sendInput: (
   dy: number,
   keycode: number
 ) => boolean;
+export const sendPenInput: (
+  phase: number,
+  flags: number,
+  x: number,
+  y: number,
+  pressure: number,
+  tiltX: number,
+  tiltY: number,
+  twist: number
+) => boolean;
 export const noteLifecycle: (event: string) => boolean;
 export const setWorkMode: (mode: number) => boolean;
 export const setStreamQuality: (preset: number, maxBitrateMbps: number) => boolean;

@@ -44,7 +44,8 @@ enum class ControlOpcode : std::uint8_t {
   ProtocolError = 0x0B,
   SetWorkMode = 0x0C,
   SetStreamQuality = 0x0D,
-  // 0x0E..0x0F reserved for core stream control.
+  TabletTargetInfo = 0x0E,
+  // 0x0F reserved for core stream control.
   TouchBarSubscribe = 0x10,
   TouchBarSystemState = 0x11,
   TouchBarMediaState = 0x12,
@@ -65,6 +66,7 @@ enum class WorkMode : std::uint8_t {
   ExtendedDisplay = 1,
   KeyboardTrackpad = 2,
   MirrorDisplay = 3,
+  DrawingTablet = 4,
 };
 
 enum class HostOs : std::uint8_t {
@@ -86,6 +88,7 @@ inline constexpr std::uint16_t kInputCapTrackpadSurface = 0x0004;
 inline constexpr std::uint16_t kInputCapTouchBar = 0x0008;
 inline constexpr std::uint16_t kInputCapMirrorDisplay = 0x0010;
 inline constexpr std::uint16_t kInputCapStreamQuality = 0x0020;
+inline constexpr std::uint16_t kInputCapStylusPen = 0x0040;
 
 struct HostCapabilities {
   HostOs host_os{HostOs::Unknown};
@@ -127,6 +130,17 @@ struct StreamQualityMessage {
   std::uint8_t flags{0};
 
   friend bool operator==(const StreamQualityMessage&, const StreamQualityMessage&) = default;
+};
+
+inline constexpr std::uint8_t kTabletTargetInfoEncodingVersion = 1;
+
+struct TabletTargetInfoMessage {
+  std::uint8_t flags{0};
+  std::uint32_t target_width_px{0};
+  std::uint32_t target_height_px{0};
+
+  friend bool operator==(const TabletTargetInfoMessage&,
+                         const TabletTargetInfoMessage&) = default;
 };
 
 inline constexpr std::uint8_t kTouchBarEncodingVersion = 1;
@@ -437,7 +451,26 @@ enum class InputKind : std::uint8_t {
   TouchCancel = 4,
   Scroll = 5,
   Key = 6,
+  Pen = 7,
 };
+
+enum class PenPhase : std::uint8_t {
+  HoverEnter = 1,
+  HoverMove = 2,
+  HoverExit = 3,
+  Down = 4,
+  Move = 5,
+  Up = 6,
+  Cancel = 7,
+};
+
+inline constexpr std::uint16_t kPenFlagInRange = 0x0001;
+inline constexpr std::uint16_t kPenFlagTipDown = 0x0002;
+inline constexpr std::uint16_t kPenFlagBarrelPrimary = 0x0004;
+inline constexpr std::uint16_t kPenFlagBarrelSecondary = 0x0008;
+inline constexpr std::uint16_t kPenFlagEraser = 0x0010;
+inline constexpr std::uint16_t kPenFlagDrawingTabletSurface = 0x0020;
+inline constexpr std::uint16_t kPenFlagValidMask = 0x003F;
 
 // Bit 0 of `flags` is the primary-button state for pointer events. `x` and `y`
 // are normalized to the Device display (0..1); `dx`/`dy` carry scroll deltas in
@@ -473,6 +506,22 @@ struct InputEvent {
   // Monotonic client microsecond timestamp carried in `Header.timestamp_us`
   // (not appended to the 28-byte wire payload).
   std::uint64_t timestamp_us{};
+};
+
+struct PenInputEvent {
+  PenPhase phase{PenPhase::HoverMove};
+  std::uint16_t flags{};
+  float x{};
+  float y{};
+  float pressure{};
+  float tilt_x{};
+  float tilt_y{};
+  float twist{};
+  // Monotonic client microsecond timestamp carried in `Header.timestamp_us`
+  // (not appended to the 32-byte wire payload).
+  std::uint64_t timestamp_us{};
+
+  friend bool operator==(const PenInputEvent&, const PenInputEvent&) = default;
 };
 
 struct VideoFrameToSend {
@@ -522,6 +571,11 @@ struct AudioFrame {
 [[nodiscard]] std::string_view stream_quality_preset_name(
     StreamQualityPreset preset) noexcept;
 
+[[nodiscard]] Result<std::vector<std::uint8_t>> encode_tablet_target_info(
+    const TabletTargetInfoMessage& message);
+[[nodiscard]] Result<TabletTargetInfoMessage> decode_tablet_target_info(
+    std::span<const std::uint8_t> body);
+
 [[nodiscard]] Result<std::vector<std::uint8_t>> encode_touch_bar_subscribe(
     const TouchBarSubscribeMessage& message);
 [[nodiscard]] Result<TouchBarSubscribeMessage> decode_touch_bar_subscribe(
@@ -569,6 +623,13 @@ struct AudioFrame {
 [[nodiscard]] Result<std::vector<std::uint8_t>> encode_input_payload(
     const InputEvent& event);
 [[nodiscard]] Result<InputEvent> decode_input_payload(
+    std::span<const std::uint8_t> payload);
+
+[[nodiscard]] bool is_pen_input_payload(
+    std::span<const std::uint8_t> payload) noexcept;
+[[nodiscard]] Result<std::vector<std::uint8_t>> encode_pen_input_payload(
+    const PenInputEvent& event);
+[[nodiscard]] Result<PenInputEvent> decode_pen_input_payload(
     std::span<const std::uint8_t> payload);
 
 [[nodiscard]] Result<std::vector<std::uint8_t>> encode_audio_payload(

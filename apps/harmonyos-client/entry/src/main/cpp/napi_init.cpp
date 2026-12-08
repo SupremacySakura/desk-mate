@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <mutex>
@@ -98,6 +99,15 @@ struct NativeTouchTracker {
 std::mutex g_touch_mutex;
 NativeTouchTracker g_touch_tracker;
 std::atomic<std::uint32_t> g_display_trackpad_tuning{0};
+std::atomic<bool> g_pen_active{false};
+std::atomic<std::int64_t> g_pen_suppress_touch_until_ns{0};
+
+std::int64_t MonotonicNowNs()
+{
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
 
 void OnSurfaceCreated(OH_NativeXComponent *component, void *window)
 {
@@ -225,6 +235,19 @@ void DispatchTouchEvent(OH_NativeXComponent *component, void *window)
     OH_NativeXComponent_TouchEvent event{};
     if (OH_NativeXComponent_GetTouchEvent(component, window, &event) !=
         OH_NATIVEXCOMPONENT_RESULT_SUCCESS) {
+        return;
+    }
+    // Stylus events are handled in ArkTS PenInputRouter (with pressure/tilt/hover).
+    // Also reject finger/palm touches while pen is active or within 150ms debounce.
+    OH_NativeXComponent_TouchPointToolType tool_type = OH_NATIVEXCOMPONENT_TOOL_TYPE_UNKNOWN;
+    if (OH_NativeXComponent_GetTouchPointToolType(component, 0, &tool_type) ==
+            OH_NATIVEXCOMPONENT_RESULT_SUCCESS &&
+        (tool_type == OH_NATIVEXCOMPONENT_TOOL_TYPE_PEN ||
+         tool_type == OH_NATIVEXCOMPONENT_TOOL_TYPE_RUBBER)) {
+        return;
+    }
+    if (g_pen_active.load(std::memory_order_acquire) ||
+        MonotonicNowNs() < g_pen_suppress_touch_until_ns.load(std::memory_order_acquire)) {
         return;
     }
 
@@ -576,6 +599,61 @@ napi_value SendInput(napi_env env, napi_callback_info info)
                  static_cast<float>(dy), static_cast<std::uint32_t>(keycode)));
 }
 
+napi_value SendPenInput(napi_env env, napi_callback_info info)
+{
+    std::size_t argc = 8;
+    napi_value argv[8] = {nullptr};
+    if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) != napi_ok ||
+        argc < 8) {
+        return Boolean(env, false);
+    }
+    std::int32_t phase = 0;
+    std::int32_t flags = 0;
+    double x = 0;
+    double y = 0;
+    double pressure = 0;
+    double tilt_x = 0;
+    double tilt_y = 0;
+    double twist = 0;
+    if (napi_get_value_int32(env, argv[0], &phase) != napi_ok ||
+        napi_get_value_int32(env, argv[1], &flags) != napi_ok ||
+        napi_get_value_double(env, argv[2], &x) != napi_ok ||
+        napi_get_value_double(env, argv[3], &y) != napi_ok ||
+        napi_get_value_double(env, argv[4], &pressure) != napi_ok ||
+        napi_get_value_double(env, argv[5], &tilt_x) != napi_ok ||
+        napi_get_value_double(env, argv[6], &tilt_y) != napi_ok ||
+        napi_get_value_double(env, argv[7], &twist) != napi_ok) {
+        return Boolean(env, false);
+    }
+    const auto phase_u8 = static_cast<std::uint8_t>(phase);
+    const bool active_phase =
+        phase_u8 == static_cast<std::uint8_t>(deskmate::protocol::PenPhase::HoverEnter) ||
+        phase_u8 == static_cast<std::uint8_t>(deskmate::protocol::PenPhase::HoverMove) ||
+        phase_u8 == static_cast<std::uint8_t>(deskmate::protocol::PenPhase::Down) ||
+        phase_u8 == static_cast<std::uint8_t>(deskmate::protocol::PenPhase::Move);
+    g_pen_active.store(active_phase, std::memory_order_release);
+    g_pen_suppress_touch_until_ns.store(
+        MonotonicNowNs() + 150'000'000LL, std::memory_order_release);
+    if (active_phase) {
+        std::vector<QueuedNativeTouch> cancel_touches;
+        {
+            std::lock_guard lock(g_touch_mutex);
+            if (!g_touch_tracker.slots.empty()) {
+                cancel_touches = BuildReleaseAllTouchesLocked(true);
+            }
+        }
+        if (!cancel_touches.empty()) {
+            FlushNativeTouchPackets(cancel_touches);
+        }
+    }
+    return Boolean(
+        env, deskmate::device::DeviceEngine::Instance().SendPenInput(
+                 phase_u8, static_cast<std::uint16_t>(flags),
+                 static_cast<float>(x), static_cast<float>(y),
+                 static_cast<float>(pressure), static_cast<float>(tilt_x),
+                 static_cast<float>(tilt_y), static_cast<float>(twist)));
+}
+
 napi_value NoteLifecycle(napi_env env, napi_callback_info info)
 {
     std::size_t argc = 1;
@@ -832,6 +910,8 @@ napi_value Init(napi_env env, napi_value exports)
         {"surfaceDestroyed", nullptr, SurfaceDestroyed, nullptr, nullptr,
          nullptr, napi_default, nullptr},
         {"sendInput", nullptr, SendInput, nullptr, nullptr, nullptr,
+         napi_default, nullptr},
+        {"sendPenInput", nullptr, SendPenInput, nullptr, nullptr, nullptr,
          napi_default, nullptr},
         {"noteLifecycle", nullptr, NoteLifecycle, nullptr, nullptr, nullptr,
          napi_default, nullptr},

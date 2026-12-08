@@ -27,7 +27,8 @@ class SessionLink final : public LinkSession {
               deskmate::platform::AoaIdentity identity, std::uint64_t link_id,
               std::uint32_t video_stream_id, std::uint32_t config_id,
               std::uint16_t width, std::uint16_t height, std::uint16_t hz,
-              bool allow_hevc, bool accept_device_resolution = true);
+              bool allow_hevc, bool accept_device_resolution = true,
+              bool stylus_pen_available = true);
   ~SessionLink() override;
 
   [[nodiscard]] std::uint64_t id() const override { return link_id_; }
@@ -47,6 +48,10 @@ class SessionLink final : public LinkSession {
                         std::vector<std::uint8_t> body) override;
   [[nodiscard]] std::vector<deskmate::protocol::InputEvent> take_input()
       override;
+  [[nodiscard]] std::vector<deskmate::protocol::PenInputEvent> take_pen_input()
+      override;
+  void send_tablet_target_info(std::uint32_t width_px,
+                               std::uint32_t height_px) override;
   [[nodiscard]] std::vector<deskmate::protocol::ReceivedTouchBarMessage>
   take_touch_bar_messages() override;
   [[nodiscard]] std::uint32_t take_keyframe_request() override;
@@ -125,6 +130,7 @@ class SessionLink final : public LinkSession {
   std::uint16_t height_;
   std::uint16_t hz_;
   bool allow_hevc_;
+  bool stylus_pen_available_{true};
   std::atomic<bool> accept_device_resolution_;
   std::atomic<bool> mirror_available_{true};
   std::unique_ptr<LinkTransport> transport_;

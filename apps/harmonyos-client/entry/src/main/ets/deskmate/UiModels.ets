@@ -35,6 +35,9 @@ export interface EngineSnapshot {
   maxBitrateMbps?: number;
   hostSupportsMirrorDisplay?: boolean;
   hostSupportsStreamQuality?: boolean;
+  hostSupportsStylusPen?: boolean;
+  tabletTargetWidth?: number;
+  tabletTargetHeight?: number;
   hostOs?: string;
   trackpadBackend?: string;
   inputCapabilities?: number;
@@ -188,7 +191,7 @@ export interface DiagnosticRow {
   value: string;
 }
 
-export type Page = 'home' | 'settings' | 'diagnostics' | 'about' | 'display' | 'keyboard';
+export type Page = 'home' | 'settings' | 'diagnostics' | 'about' | 'display' | 'keyboard' | 'drawing_tablet';
 export type SettingsCategory = 'video' | 'display' | 'input' | 'perf' | 'about';
 
 export interface SettingsCategoryItem {
@@ -275,7 +278,7 @@ export function resolutionDisplayName(
   return found !== undefined ? found.title : '自适应';
 }
 
-export type WorkModeId = 'extend_display' | 'mirror_display' | 'keyboard_trackpad';
+export type WorkModeId = 'extend_display' | 'mirror_display' | 'keyboard_trackpad' | 'drawing_tablet';
 
 export interface WorkModeItem {
   id: WorkModeId;
@@ -348,6 +351,16 @@ export const WORK_MODE_CATALOG: Array<WorkModeItem> = [
     primary: false,
     available: true,
     requiresLandscape: true
+  },
+  {
+    id: 'drawing_tablet',
+    title: '数位板',
+    description: '压感与倾斜手写画板 · 暗色画布与侧边快捷键',
+    tag: '绘画模式',
+    iconName: 'touch',
+    primary: false,
+    available: true,
+    requiresLandscape: true
   }
 ];
 
@@ -360,11 +373,15 @@ export function buildWorkModesForState(
   frameReady: boolean,
   disconnected: boolean,
   isPhone: boolean,
-  hostSupportsMirrorDisplay: boolean = true
+  hostSupportsMirrorDisplay: boolean = true,
+  hostSupportsStylusPen: boolean = true
 ): Array<WorkModeItem> {
   const result: Array<WorkModeItem> = [];
   for (let i: number = 0; i < WORK_MODE_CATALOG.length; i++) {
     const item: WorkModeItem = WORK_MODE_CATALOG[i];
+    if (item.id === 'drawing_tablet' && isPhone) {
+      continue;
+    }
     let tag: string = item.tag;
     let description: string = item.description;
     let available: boolean = item.available;
@@ -405,6 +422,20 @@ export function buildWorkModesForState(
         tag = '重连可用';
       } else if (linkState === 'connected') {
         tag = isPhone ? '自动横屏' : '外设模式';
+      } else {
+        tag = '待连接';
+      }
+    } else if (item.id === 'drawing_tablet') {
+      if (linkState === 'error') {
+        tag = '需重试';
+      } else if (disconnected) {
+        tag = '重连可用';
+      } else if (linkState === 'connected' && !hostSupportsStylusPen) {
+        tag = '需更新主机';
+        description = '请升级电脑端桌伴至最新版本以启用数位板模式';
+        available = false;
+      } else if (linkState === 'connected') {
+        tag = '绘画模式';
       } else {
         tag = '待连接';
       }

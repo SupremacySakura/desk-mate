@@ -1,0 +1,1469 @@
+import native from 'libdeskmate_device.so';
+import {
+  HID_FLAG_KEY_DOWN,
+  HID_FLAG_RELEASE_ALL,
+  HID_MOD_ALT,
+  HID_MOD_CTRL,
+  HID_MOD_META,
+  HID_MOD_SHIFT,
+  KEY_KIND
+} from '../deskmate/KeyboardLayout';
+import {
+  anchoredPopoverTransition,
+  REDUCE_MOTION_STORAGE_KEY,
+  responsiveSpringAnimateParam,
+  sidebarEdgeTransition,
+  uiSpringAnimateParam
+} from '../deskmate/Motion';
+import {
+  computeTabletActiveRect,
+  PenInputRouter,
+  PenSurfaceRect,
+  PenVisualFeedback
+} from '../deskmate/PenInputRouter';
+import {
+  createDefaultExpressKeysConfig,
+  EXPRESS_KEYS_STORAGE_KEY_COLLAPSED,
+  EXPRESS_KEYS_STORAGE_KEY_CONFIG,
+  EXPRESS_KEYS_STORAGE_KEY_ON_RIGHT,
+  EXPRESS_KEYS_STORAGE_KEY_PROPORTIONS,
+  ExpressKeyProfile,
+  ExpressKeysConfig,
+  ExpressKeySlot,
+  formatExpressKeySidebarSubLabel,
+  getActiveProfile,
+  HID_KEY_LALT,
+  HID_KEY_LCTRL,
+  HID_KEY_LMETA,
+  HID_KEY_LSHIFT,
+  MAX_EXPRESS_KEY_PROFILES,
+  modBitForExpressUsage,
+  parseExpressKeysConfigJson,
+  REPEAT_ON_HOLD_INITIAL_DELAY_MS,
+  REPEAT_ON_HOLD_INTERVAL_MS,
+  ResolvedTapCombo,
+  resolveExpressKeyEffectiveTap,
+  resolveExpressKeyHoldUsage,
+  serializeExpressKeysConfig
+} from '../deskmate/TabletExpressKeys';
+import { HostOsType } from '../deskmate/UiModels';
+import { ExpressKeysEditorModal } from './ExpressKeysEditorModal';
+import { StudioGlyph } from './StudioGlyph';
+
+@Component
+export struct DrawingTabletView {
+  @Prop hostName: string = '电脑主机';
+  @Prop hostOs: HostOsType = 'desktop';
+  @Prop handshakeHostOs: string = 'unknown';
+  @Prop targetWidthPx: number = 0;
+  @Prop targetHeightPx: number = 0;
+  @Prop @Watch('onPageHideTokenChanged') pageHideToken: number = 0;
+  @Prop padLeft: number = 12;
+  @Prop padRight: number = 12;
+  @Prop padTop: number = 10;
+  @Prop padBottom: number = 10;
+  onReturnHome: () => void = () => {};
+  onSwitchToDisplay: () => void = () => {};
+
+  @StorageLink(EXPRESS_KEYS_STORAGE_KEY_PROPORTIONS) private forceProportions: boolean = true;
+  @StorageLink(EXPRESS_KEYS_STORAGE_KEY_ON_RIGHT) private expressKeysOnRight: boolean = false;
+  @StorageLink(EXPRESS_KEYS_STORAGE_KEY_COLLAPSED) private expressKeysCollapsed: boolean = false;
+  @StorageLink(EXPRESS_KEYS_STORAGE_KEY_CONFIG) private expressKeysConfigJson: string = '';
+  @StorageProp(REDUCE_MOTION_STORAGE_KEY) private reduceMotion: boolean = false;
+
+  @State private expressKeysConfig: ExpressKeysConfig = createDefaultExpressKeysConfig();
+  @State private softwareEraser: boolean = false;
+  @State private canvasWidthVp: number = 800;
+  @State private canvasHeightVp: number = 500;
+  @State private sidebarKeysHeightVp: number = 500;
+  @State private surfaceLayoutReady: boolean = false;
+  @State private activeHoldKeyIds: Array<string> = [];
+  @State private activeSecondaryPenIds: Array<string> = [];
+  @State private activeTapSlotId: string = '';
+  @State private pressedSlotId: string = '';
+  @State private repeatingSlotId: string = '';
+  @State private repeatPulseOn: boolean = false;
+  @State private pressedToolbarId: string = '';
+  @State private editMode: boolean = false;
+  @State private profilePopoverOpen: boolean = false;
+  @State private editorOpen: boolean = false;
+  @State private editorInitialSlotIndex: number = 0;
+  @State private editorInitialAction: 'none' | 'new_profile' = 'none';
+  @State private penFeedback: PenVisualFeedback = {
+    active: false,
+    inContact: false,
+    xVp: 0,
+    yVp: 0,
+    pressure: 0,
+    eraser: false
+  };
+
+  private penRouter: PenInputRouter = new PenInputRouter();
+  private heldModMask: number = 0;
+  private heldSlotUsageMap: Map<string, number> = new Map<string, number>();
+  private repeatInitialTimer: number = -1;
+  private repeatIntervalTimer: number = -1;
+  private isDisappeared: boolean = false;
+  private expressTouchSlotId: string = '';
+  private expressTouchStartX: number = 0;
+  private expressTouchStartY: number = 0;
+  private expressTouchMoved: boolean = false;
+  private expressTouchDidRepeat: boolean = false;
+  private readonly EXPRESS_KEY_SCROLL_SLOP_VP: number = 10;
+
+  aboutToAppear(): void {
+    this.isDisappeared = false;
+    this.expressKeysConfig = parseExpressKeysConfigJson(this.expressKeysConfigJson);
+  }
+
+  aboutToDisappear(): void {
+    this.isDisappeared = true;
+    this.releaseAllInputs();
+  }
+
+  private onPageHideTokenChanged(): void {
+    this.releaseAllInputs();
+    this.penFeedback = {
+      active: false,
+      inContact: false,
+      xVp: this.penFeedback.xVp,
+      yVp: this.penFeedback.yVp,
+      pressure: 0,
+      eraser: this.softwareEraser
+    };
+  }
+
+  private isMacHost(): boolean {
+    if (this.handshakeHostOs === 'macos') {
+      return true;
+    }
+    if (this.handshakeHostOs === 'windows') {
+      return false;
+    }
+    return this.hostOs === 'macos';
+  }
+
+  private activeProfile(): ExpressKeyProfile {
+    return getActiveProfile(this.expressKeysConfig);
+  }
+
+  private applyExpressKeysConfig(next: ExpressKeysConfig): void {
+    this.expressKeysConfig = next;
+    this.expressKeysConfigJson = serializeExpressKeysConfig(next);
+  }
+
+  private selectProfileById(profileId: string): void {
+    this.profilePopoverOpen = false;
+    if (profileId === this.expressKeysConfig.activeProfileId) {
+      return;
+    }
+    this.releaseTransientExpressInputs();
+    const next: ExpressKeysConfig = {
+      schemaVersion: this.expressKeysConfig.schemaVersion,
+      activeProfileId: profileId,
+      profiles: this.expressKeysConfig.profiles
+    };
+    this.applyExpressKeysConfig(next);
+  }
+
+  private openEditor(slotIndex: number = 0, initialAction: 'none' | 'new_profile' = 'none'): void {
+    this.releaseTransientExpressInputs();
+    this.profilePopoverOpen = false;
+    this.editMode = false;
+    this.editorInitialSlotIndex = slotIndex;
+    this.editorInitialAction = initialAction;
+    this.editorOpen = true;
+  }
+
+  private activeSurfaceRect(): PenSurfaceRect {
+    const effectiveW: number = this.targetWidthPx > 0 ? this.targetWidthPx : 16;
+    const effectiveH: number = this.targetHeightPx > 0 ? this.targetHeightPx : 10;
+    return computeTabletActiveRect(
+      this.canvasWidthVp,
+      this.canvasHeightVp,
+      effectiveW,
+      effectiveH,
+      this.forceProportions,
+      14
+    );
+  }
+
+  private clearRepeatTimers(): void {
+    if (this.repeatInitialTimer !== -1) {
+      clearTimeout(this.repeatInitialTimer);
+      this.repeatInitialTimer = -1;
+    }
+    if (this.repeatIntervalTimer !== -1) {
+      clearInterval(this.repeatIntervalTimer);
+      this.repeatIntervalTimer = -1;
+    }
+    this.repeatingSlotId = '';
+    this.repeatPulseOn = false;
+    this.activeTapSlotId = '';
+  }
+
+  private recomputeHeldModMask(): void {
+    let mask: number = 0;
+    this.heldSlotUsageMap.forEach((usage: number) => {
+      mask |= modBitForExpressUsage(usage);
+    });
+    this.heldModMask = mask;
+  }
+
+  private releaseTransientExpressInputs(): void {
+    this.clearRepeatTimers();
+    this.pressedSlotId = '';
+    this.pressedToolbarId = '';
+    this.expressTouchSlotId = '';
+    this.expressTouchMoved = false;
+    this.expressTouchDidRepeat = false;
+    if (this.heldSlotUsageMap.size > 0 || this.heldModMask !== 0) {
+      this.heldSlotUsageMap.clear();
+      this.heldModMask = 0;
+      this.activeHoldKeyIds = [];
+      native.sendInput(KEY_KIND, 0, HID_FLAG_RELEASE_ALL, 0, 0, 0, 0, 0);
+    }
+    if (this.activeSecondaryPenIds.length > 0) {
+      this.activeSecondaryPenIds = [];
+      this.penRouter.setSoftwareBarrelSecondary(false);
+    }
+  }
+
+  private releaseAllInputs(): void {
+    this.releaseTransientExpressInputs();
+    this.penRouter.cancelIfActive(true);
+    native.sendInput(KEY_KIND, 0, HID_FLAG_RELEASE_ALL, 0, 0, 0, 0, 0);
+  }
+
+  private sendTapExpressKey(slot: ExpressKeySlot): void {
+    const resolved: ResolvedTapCombo = resolveExpressKeyEffectiveTap(slot, this.isMacHost());
+    if (resolved.hidUsage === 0) {
+      return;
+    }
+    const extraModUsages: Array<number> = [];
+    const extraModBits: Array<number> = [];
+    if ((resolved.modMask & HID_MOD_CTRL) !== 0 && (this.heldModMask & HID_MOD_CTRL) === 0) {
+      extraModUsages.push(HID_KEY_LCTRL);
+      extraModBits.push(HID_MOD_CTRL);
+    }
+    if ((resolved.modMask & HID_MOD_ALT) !== 0 && (this.heldModMask & HID_MOD_ALT) === 0) {
+      extraModUsages.push(HID_KEY_LALT);
+      extraModBits.push(HID_MOD_ALT);
+    }
+    if ((resolved.modMask & HID_MOD_SHIFT) !== 0 && (this.heldModMask & HID_MOD_SHIFT) === 0) {
+      extraModUsages.push(HID_KEY_LSHIFT);
+      extraModBits.push(HID_MOD_SHIFT);
+    }
+    if ((resolved.modMask & HID_MOD_META) !== 0 && (this.heldModMask & HID_MOD_META) === 0) {
+      extraModUsages.push(HID_KEY_LMETA);
+      extraModBits.push(HID_MOD_META);
+    }
+
+    let runningMask: number = this.heldModMask;
+    for (let i: number = 0; i < extraModUsages.length; i++) {
+      runningMask |= extraModBits[i];
+      native.sendInput(KEY_KIND, 0, runningMask | HID_FLAG_KEY_DOWN, 0, 0, 0, 0, extraModUsages[i]);
+    }
+    native.sendInput(KEY_KIND, 0, runningMask | HID_FLAG_KEY_DOWN, 0, 0, 0, 0, resolved.hidUsage);
+    native.sendInput(KEY_KIND, 0, runningMask, 0, 0, 0, 0, resolved.hidUsage);
+    for (let i: number = extraModUsages.length - 1; i >= 0; i--) {
+      runningMask &= ~extraModBits[i];
+      native.sendInput(KEY_KIND, 0, runningMask, 0, 0, 0, 0, extraModUsages[i]);
+    }
+  }
+
+  private setHoldExpressKey(slot: ExpressKeySlot, down: boolean): void {
+    if (down && !this.heldSlotUsageMap.has(slot.id)) {
+      const usage: number = resolveExpressKeyHoldUsage(slot, this.isMacHost());
+      if (usage === 0) {
+        return;
+      }
+      this.heldSlotUsageMap.set(slot.id, usage);
+      this.recomputeHeldModMask();
+      this.activeHoldKeyIds = [...this.activeHoldKeyIds, slot.id];
+      native.sendInput(KEY_KIND, 0, this.heldModMask | HID_FLAG_KEY_DOWN, 0, 0, 0, 0, usage);
+    } else if (!down && this.heldSlotUsageMap.has(slot.id)) {
+      const usage: number = this.heldSlotUsageMap.get(slot.id) as number;
+      this.heldSlotUsageMap.delete(slot.id);
+      this.recomputeHeldModMask();
+      this.activeHoldKeyIds = this.activeHoldKeyIds.filter((id: string) => id !== slot.id);
+      native.sendInput(KEY_KIND, 0, this.heldModMask, 0, 0, 0, 0, usage);
+    }
+  }
+
+  private setPenSecondaryHold(slot: ExpressKeySlot, down: boolean): void {
+    const alreadyHeld: boolean = this.activeSecondaryPenIds.includes(slot.id);
+    if (down && !alreadyHeld) {
+      this.activeSecondaryPenIds = [...this.activeSecondaryPenIds, slot.id];
+      this.penRouter.setSoftwareBarrelSecondary(true);
+    } else if (!down && alreadyHeld) {
+      this.activeSecondaryPenIds = this.activeSecondaryPenIds.filter((id: string) => id !== slot.id);
+      this.penRouter.setSoftwareBarrelSecondary(this.activeSecondaryPenIds.length > 0);
+    }
+  }
+
+  private touchPointForScrollSlop(event: TouchEvent): Array<number> {
+    if (event.touches !== undefined && event.touches.length > 0) {
+      const t: TouchObject = event.touches[0];
+      const px: number = Number.isFinite(t.windowX) ? t.windowX : t.x;
+      const py: number = Number.isFinite(t.windowY) ? t.windowY : t.y;
+      return [px, py];
+    }
+    return [0, 0];
+  }
+
+  private handleExpressKeyTouch(slot: ExpressKeySlot, index: number, event: TouchEvent): void {
+    if (event.type === TouchType.Down) {
+      this.pressedSlotId = slot.id;
+      this.expressTouchSlotId = slot.id;
+      const pt: Array<number> = this.touchPointForScrollSlop(event);
+      this.expressTouchStartX = pt[0];
+      this.expressTouchStartY = pt[1];
+      this.expressTouchMoved = false;
+      this.expressTouchDidRepeat = false;
+    } else if (event.type === TouchType.Move) {
+      if (this.expressTouchSlotId === slot.id && !this.expressTouchMoved) {
+        const pt: Array<number> = this.touchPointForScrollSlop(event);
+        const dist: number = Math.hypot(pt[0] - this.expressTouchStartX, pt[1] - this.expressTouchStartY);
+        if (dist >= this.EXPRESS_KEY_SCROLL_SLOP_VP) {
+          this.expressTouchMoved = true;
+          if (this.pressedSlotId === slot.id) {
+            this.pressedSlotId = '';
+          }
+          if (this.activeTapSlotId === slot.id || this.repeatingSlotId === slot.id) {
+            this.clearRepeatTimers();
+          }
+        }
+      }
+      return;
+    } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+      if (this.pressedSlotId === slot.id) {
+        this.pressedSlotId = '';
+      }
+    }
+
+    if (this.editMode) {
+      if (event.type === TouchType.Up && this.expressTouchSlotId === slot.id && !this.expressTouchMoved) {
+        this.openEditor(index, 'none');
+      }
+      if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+        if (this.expressTouchSlotId === slot.id) {
+          this.expressTouchSlotId = '';
+          this.expressTouchMoved = false;
+        }
+      }
+      return;
+    }
+
+    if (slot.actionType === 'key_hold') {
+      if (event.type === TouchType.Down) {
+        this.setHoldExpressKey(slot, true);
+      } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+        this.setHoldExpressKey(slot, false);
+      }
+    } else if (slot.actionType === 'pen_secondary_hold') {
+      if (event.type === TouchType.Down) {
+        this.setPenSecondaryHold(slot, true);
+      } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+        this.setPenSecondaryHold(slot, false);
+      }
+    } else if (slot.actionType === 'eraser_toggle') {
+      if (event.type === TouchType.Down) {
+        this.activeTapSlotId = slot.id;
+      } else if (event.type === TouchType.Up) {
+        if (this.expressTouchSlotId === slot.id && !this.expressTouchMoved) {
+          this.softwareEraser = !this.softwareEraser;
+          this.penRouter.setSoftwareEraser(this.softwareEraser);
+        }
+        if (this.activeTapSlotId === slot.id) {
+          this.activeTapSlotId = '';
+        }
+      } else if (event.type === TouchType.Cancel) {
+        if (this.activeTapSlotId === slot.id) {
+          this.activeTapSlotId = '';
+        }
+      }
+    } else if (slot.actionType === 'key_tap') {
+      const scrollableSidebar: boolean = this.shouldScrollSidebarKeys();
+      if (event.type === TouchType.Down) {
+        this.clearRepeatTimers();
+        this.activeTapSlotId = slot.id;
+        if (!scrollableSidebar && slot.repeatOnHold) {
+          // 非滚动侧栏中可连发按键按下即响，提升缩笔/扩笔即时手感；滚动侧栏或普通点按则在 Up / 延迟阈值后触发防误触。
+          this.sendTapExpressKey(slot);
+          this.expressTouchDidRepeat = true;
+        }
+        if (slot.repeatOnHold) {
+          const targetSlotId: string = slot.id;
+          this.repeatingSlotId = targetSlotId;
+          this.repeatInitialTimer = setTimeout(() => {
+            this.repeatInitialTimer = -1;
+            if (this.isDisappeared || this.repeatingSlotId !== targetSlotId || this.expressTouchMoved) {
+              return;
+            }
+            this.repeatPulseOn = true;
+            this.expressTouchDidRepeat = true;
+            this.sendTapExpressKey(slot);
+            this.repeatIntervalTimer = setInterval(() => {
+              if (this.isDisappeared || this.repeatingSlotId !== targetSlotId || this.expressTouchMoved) {
+                this.clearRepeatTimers();
+                return;
+              }
+              this.repeatPulseOn = !this.repeatPulseOn;
+              this.sendTapExpressKey(slot);
+            }, REPEAT_ON_HOLD_INTERVAL_MS);
+          }, REPEAT_ON_HOLD_INITIAL_DELAY_MS);
+        }
+      } else if (event.type === TouchType.Up) {
+        const shouldFireOnUp: boolean =
+          this.expressTouchSlotId === slot.id &&
+          !this.expressTouchMoved &&
+          !this.expressTouchDidRepeat;
+        if (this.activeTapSlotId === slot.id || this.repeatingSlotId === slot.id) {
+          this.clearRepeatTimers();
+        }
+        if (shouldFireOnUp) {
+          this.sendTapExpressKey(slot);
+        }
+      } else if (event.type === TouchType.Cancel) {
+        if (this.activeTapSlotId === slot.id || this.repeatingSlotId === slot.id) {
+          this.clearRepeatTimers();
+        }
+      }
+    }
+
+    if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+      if (this.expressTouchSlotId === slot.id) {
+        this.expressTouchSlotId = '';
+        this.expressTouchMoved = false;
+        this.expressTouchDidRepeat = false;
+      }
+    }
+  }
+
+  private handleToolbarTouch(id: string, event: TouchEvent): void {
+    if (event.type === TouchType.Down) {
+      this.pressedToolbarId = id;
+    } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+      if (this.pressedToolbarId === id) {
+        this.pressedToolbarId = '';
+      }
+    }
+  }
+
+  private targetResolutionLabel(): string {
+    if (this.targetWidthPx > 0 && this.targetHeightPx > 0) {
+      return `${this.targetWidthPx}×${this.targetHeightPx}`;
+    }
+    return '主显示器';
+  }
+
+  private aspectRatioText(): string {
+    if (this.targetWidthPx <= 0 || this.targetHeightPx <= 0) {
+      return '16:10';
+    }
+    const w: number = Math.round(this.targetWidthPx);
+    const h: number = Math.round(this.targetHeightPx);
+    let a: number = w;
+    let b: number = h;
+    while (b !== 0) {
+      const t: number = a % b;
+      a = b;
+      b = t;
+    }
+    const rw: number = Math.round(w / Math.max(1, a));
+    const rh: number = Math.round(h / Math.max(1, a));
+    if (rw <= 32 && rh <= 32) {
+      return `${rw}:${rh}`;
+    }
+    return `${w}×${h}`;
+  }
+
+  private isExpressKeyActive(slot: ExpressKeySlot): boolean {
+    if (this.editMode) {
+      return false;
+    }
+    return (slot.actionType === 'eraser_toggle' && this.softwareEraser) ||
+      (slot.actionType === 'key_hold' && this.activeHoldKeyIds.includes(slot.id)) ||
+      (slot.actionType === 'pen_secondary_hold' && this.activeSecondaryPenIds.includes(slot.id)) ||
+      (this.activeTapSlotId === slot.id);
+  }
+
+  private isExpressKeyPressed(slot: ExpressKeySlot): boolean {
+    return this.pressedSlotId === slot.id;
+  }
+
+  private keycapScale(slot: ExpressKeySlot): number {
+    if (this.isExpressKeyPressed(slot)) {
+      if (this.repeatingSlotId === slot.id && !this.reduceMotion) {
+        return this.repeatPulseOn ? 0.94 : 0.965;
+      }
+      return 0.95;
+    }
+    if (this.isExpressKeyActive(slot)) {
+      return 0.97;
+    }
+    return 1.0;
+  }
+
+  private keycapBackground(slot: ExpressKeySlot): string {
+    const active: boolean = this.isExpressKeyActive(slot);
+    const pressed: boolean = this.isExpressKeyPressed(slot);
+    if (slot.actionType === 'eraser_toggle' && active) {
+      return pressed ? '#A86214' : '#B96D16';
+    }
+    if (active) {
+      return pressed ? '#2567DB' : '#2E7BFF';
+    }
+    if (this.editMode) {
+      return pressed ? '#23314C' : '#1A2438';
+    }
+    return pressed ? '#252C3B' : '#1A1F2B';
+  }
+
+  private keycapBorderColor(slot: ExpressKeySlot): string {
+    const active: boolean = this.isExpressKeyActive(slot);
+    if (slot.actionType === 'eraser_toggle' && active) {
+      return '#99FBBF24';
+    }
+    if (active) {
+      return '#758AB4FF';
+    }
+    if (this.editMode) {
+      return '#523D82FF';
+    }
+    if (this.isExpressKeyPressed(slot)) {
+      return '#26FFFFFF';
+    }
+    return '#14FFFFFF';
+  }
+
+  private slotSubLabel(slot: ExpressKeySlot): string {
+    if (this.editMode) {
+      return '轻点编辑';
+    }
+    const held: boolean = this.activeSecondaryPenIds.includes(slot.id);
+    return formatExpressKeySidebarSubLabel(slot, this.isMacHost(), this.softwareEraser, held);
+  }
+
+  private shouldScrollSidebarKeys(): boolean {
+    const count: number = this.activeProfile().keys.length;
+    return count > 8 || this.sidebarKeysHeightVp < count * 46;
+  }
+
+  private frameCornerColor(): string {
+    if (this.softwareEraser) {
+      return '#99F59E0B';
+    }
+    if (this.editMode) {
+      return '#8060A5FA';
+    }
+    return this.forceProportions ? '#668AB4FF' : '#2EFFFFFF';
+  }
+
+  @Builder
+  private expressKeyButton(slot: ExpressKeySlot, index: number, scrollable: boolean) {
+    Stack({ alignContent: Alignment.TopEnd }) {
+      Column({ space: 2 }) {
+        Row({ space: 3 }) {
+          Text(slot.label)
+            .fontSize(11.5)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(
+              this.isExpressKeyActive(slot)
+                ? '#FFFFFF'
+                : (this.isExpressKeyPressed(slot) ? '#F4F7FC' : '#E3E7F0')
+            )
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .flexShrink(1)
+          if (this.editMode) {
+            StudioGlyph({ name: 'edit', glyphSize: 10, color: '#60A5FA' })
+          }
+        }
+        .justifyContent(FlexAlign.Center)
+        .alignItems(VerticalAlign.Center)
+        .width('100%')
+
+        Text(this.slotSubLabel(slot))
+          .fontSize(9.5)
+          .fontFeature('"tnum" 1')
+          .letterSpacing(0.2)
+          .fontColor(
+            this.editMode
+              ? '#8AB4FF'
+              : (this.isExpressKeyActive(slot)
+                ? (slot.actionType === 'eraser_toggle' ? '#FEF3C7' : '#DBEAFE')
+                : '#7F889B')
+          )
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+      }
+      .width('100%')
+      .height('100%')
+      .padding({ left: 5, right: 5 })
+      .justifyContent(FlexAlign.Center)
+      .alignItems(HorizontalAlign.Center)
+
+      if (this.repeatingSlotId === slot.id) {
+        Row()
+          .width(5)
+          .height(5)
+          .borderRadius(99)
+          .margin({ top: 5, right: 5 })
+          .backgroundColor(this.repeatPulseOn ? '#FFFFFF' : '#93C5FD')
+          .opacity(this.repeatPulseOn ? 1.0 : 0.45)
+          .hitTestBehavior(HitTestMode.None)
+      }
+    }
+    .width('100%')
+    .height(scrollable ? 50 : undefined)
+    .layoutWeight(scrollable ? 0 : 1)
+    .constraintSize(scrollable ? {} : { minHeight: 40, maxHeight: 74 })
+    .borderRadius(10)
+    .backgroundColor(this.keycapBackground(slot))
+    .border({
+      width: this.isExpressKeyActive(slot) || this.editMode ? 0.8 : 0.6,
+      color: this.keycapBorderColor(slot)
+    })
+    .shadow(
+      this.isExpressKeyActive(slot)
+        ? {
+            radius: 10,
+            color: slot.actionType === 'eraser_toggle' ? '#40F59E0B' : '#402E7BFF',
+            offsetX: 0,
+            offsetY: 2
+          }
+        : { radius: 0, color: Color.Transparent, offsetX: 0, offsetY: 0 }
+    )
+    .scale({ x: this.keycapScale(slot), y: this.keycapScale(slot) })
+    .animation(responsiveSpringAnimateParam(this.reduceMotion, 0.16, 0.90))
+    .onTouch((event: TouchEvent) => {
+      this.handleExpressKeyTouch(slot, index, event);
+    })
+  }
+
+  @Builder
+  private expressKeysSidebar() {
+    Column({ space: 6 }) {
+      // Top active profile capsule
+      Button({ type: ButtonType.Normal }) {
+        Row({ space: 3 }) {
+          Text(this.activeProfile().name)
+            .fontSize(10.5)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(this.profilePopoverOpen ? '#FFFFFF' : '#E2E7F0')
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .layoutWeight(1)
+            .textAlign(TextAlign.Center)
+          StudioGlyph({
+            name: 'chevron-down',
+            glyphSize: 10.5,
+            color: this.profilePopoverOpen ? '#93C5FD' : '#8C95A8'
+          })
+            .rotate({ angle: this.profilePopoverOpen ? 180 : 0 })
+            .animation(uiSpringAnimateParam(this.reduceMotion, 0.24, 1.0))
+        }
+        .width('100%')
+        .padding({ left: 7, right: 6 })
+        .alignItems(VerticalAlign.Center)
+      }
+      .width('100%')
+      .height(31)
+      .borderRadius(10)
+      .backgroundColor(this.profilePopoverOpen ? '#243659' : '#1E2430')
+      .border({
+        width: 0.6,
+        color: this.profilePopoverOpen ? '#665C92FF' : '#16FFFFFF'
+      })
+      .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+      .onClick(() => {
+        this.releaseTransientExpressInputs();
+        this.profilePopoverOpen = !this.profilePopoverOpen;
+      })
+
+      // Adaptive ExpressKeys slot area
+      Stack() {
+        if (this.shouldScrollSidebarKeys()) {
+          Scroll() {
+            Column({ space: 6 }) {
+              ForEach(
+                this.activeProfile().keys,
+                (slot: ExpressKeySlot, index: number) => {
+                  this.expressKeyButton(slot, index, true)
+                },
+                (slot: ExpressKeySlot, index: number) => `${this.activeProfile().id}_${index}_${slot.id}_${slot.label}_${slot.actionType}_${slot.usePrimaryMod ? 1 : 0}_${slot.modMask}_${slot.hidUsage}_${slot.repeatOnHold ? 1 : 0}_${slot.winOverride !== undefined ? 1 : 0}`
+              )
+            }
+            .width('100%')
+          }
+          .width('100%')
+          .height('100%')
+          .align(Alignment.Top)
+          .edgeEffect(EdgeEffect.Spring)
+          .scrollBar(BarState.Off)
+        } else {
+          Column({ space: 6 }) {
+            ForEach(
+              this.activeProfile().keys,
+              (slot: ExpressKeySlot, index: number) => {
+                this.expressKeyButton(slot, index, false)
+              },
+              (slot: ExpressKeySlot, index: number) => `${this.activeProfile().id}_${index}_${slot.id}_${slot.label}_${slot.actionType}_${slot.usePrimaryMod ? 1 : 0}_${slot.modMask}_${slot.hidUsage}_${slot.repeatOnHold ? 1 : 0}_${slot.winOverride !== undefined ? 1 : 0}`
+            )
+          }
+          .width('100%')
+          .height('100%')
+        }
+      }
+      .width('100%')
+      .layoutWeight(1)
+      .onAreaChange((_oldVal: Area, newVal: Area) => {
+        const h: number = Number(newVal.height);
+        if (Number.isFinite(h) && h > 0) {
+          this.sidebarKeysHeightVp = h;
+        }
+      })
+
+      // Sidebar Footer: Edit Mode toggle + Customizer button
+      Row({ space: 4 }) {
+        Button({ type: ButtonType.Normal }) {
+          Text(this.editMode ? '完成' : '编辑')
+            .fontSize(10.5)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(this.editMode ? '#FFFFFF' : '#C4CCD9')
+            .maxLines(1)
+        }
+        .layoutWeight(1)
+        .height(29)
+        .borderRadius(9)
+        .backgroundColor(this.editMode ? '#2E7BFF' : '#1E2430')
+        .border({ width: 0.6, color: this.editMode ? '#669CFF' : '#14FFFFFF' })
+        .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+        .onClick(() => {
+          this.releaseTransientExpressInputs();
+          this.profilePopoverOpen = false;
+          this.editMode = !this.editMode;
+        })
+
+        Button({ type: ButtonType.Normal }) {
+          StudioGlyph({ name: 'settings', glyphSize: 13.5, color: '#CBD1DD' })
+        }
+        .width(30)
+        .height(29)
+        .borderRadius(9)
+        .backgroundColor('#1E2430')
+        .border({ width: 0.6, color: '#14FFFFFF' })
+        .accessibilityText('自定义快捷键方案')
+        .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+        .onClick(() => this.openEditor(0, 'none'))
+      }
+      .width('100%')
+    }
+    .width(88)
+    .height('100%')
+    .padding(6)
+    .borderRadius(16)
+    .backgroundColor('#A8131720')
+    .backgroundBlurStyle(BlurStyle.BACKGROUND_THIN, {
+      colorMode: ThemeColorMode.DARK,
+      adaptiveColor: AdaptiveColor.DEFAULT,
+      scale: 0.85
+    })
+    .border({ width: 0.6, color: '#16FFFFFF' })
+    .transition(sidebarEdgeTransition(this.reduceMotion, this.expressKeysOnRight))
+  }
+
+  @Builder
+  private plusIcon(color: ResourceColor) {
+    Stack({ alignContent: Alignment.Center }) {
+      Row()
+        .width(10)
+        .height(1.5)
+        .borderRadius(1)
+        .backgroundColor(color)
+      Column()
+        .width(1.5)
+        .height(10)
+        .borderRadius(1)
+        .backgroundColor(color)
+    }
+    .width(13)
+    .height(13)
+    .hitTestBehavior(HitTestMode.None)
+  }
+
+  @Builder
+  private profileQuickPopover() {
+    Stack({ alignContent: this.expressKeysOnRight ? Alignment.TopEnd : Alignment.TopStart }) {
+      // Transparent click-away backdrop
+      Row()
+        .width('100%')
+        .height('100%')
+        .backgroundColor('#01000000')
+        .onClick(() => {
+          this.profilePopoverOpen = false;
+        })
+
+      Column({ space: 4 }) {
+        Row() {
+          Text('快捷键场景')
+            .fontSize(11)
+            .fontWeight(FontWeight.Medium)
+            .fontColor('#8C95A8')
+          Blank()
+          Text(`${this.expressKeysConfig.profiles.length}/${MAX_EXPRESS_KEY_PROFILES}`)
+            .fontSize(10)
+            .fontFeature('"tnum" 1')
+            .fontColor('#6E7789')
+        }
+        .width('100%')
+        .padding({ left: 8, right: 8, top: 4, bottom: 4 })
+
+        ForEach(this.expressKeysConfig.profiles, (profile: ExpressKeyProfile) => {
+          Button({ type: ButtonType.Normal }) {
+            Row({ space: 8 }) {
+              Text(profile.name)
+                .fontSize(12.5)
+                .fontWeight(profile.id === this.expressKeysConfig.activeProfileId ? FontWeight.Medium : FontWeight.Normal)
+                .fontColor(profile.id === this.expressKeysConfig.activeProfileId ? '#FFFFFF' : '#D0D6E2')
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+                .layoutWeight(1)
+                .textAlign(TextAlign.Start)
+
+              Text(`${profile.keys.length}键`)
+                .fontSize(10)
+                .fontFeature('"tnum" 1')
+                .fontColor(profile.id === this.expressKeysConfig.activeProfileId ? '#9DC0FF' : '#7A8396')
+
+              if (profile.id === this.expressKeysConfig.activeProfileId) {
+                StudioGlyph({ name: 'check', glyphSize: 13, color: '#60A5FA' })
+              }
+            }
+            .width('100%')
+            .padding({ left: 8, right: 8 })
+            .alignItems(VerticalAlign.Center)
+          }
+          .width('100%')
+          .height(34)
+          .borderRadius(9)
+          .backgroundColor(profile.id === this.expressKeysConfig.activeProfileId ? '#26395E' : Color.Transparent)
+          .border({
+            width: profile.id === this.expressKeysConfig.activeProfileId ? 0.6 : 0,
+            color: '#4060A5FA'
+          })
+          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
+          .onClick(() => this.selectProfileById(profile.id))
+        }, (profile: ExpressKeyProfile) => `${profile.id}_${profile.name}_${profile.keys.length}_${profile.id === this.expressKeysConfig.activeProfileId ? 1 : 0}`)
+
+        Divider().color('#16FFFFFF').strokeWidth(0.6).margin({ top: 3, bottom: 3 })
+
+        // Quick "+ 新增场景" entry
+        Button({ type: ButtonType.Normal }) {
+          Row({ space: 7 }) {
+            this.plusIcon(this.expressKeysConfig.profiles.length < MAX_EXPRESS_KEY_PROFILES ? '#FFFFFF' : '#7A8396')
+            Text(
+              this.expressKeysConfig.profiles.length < MAX_EXPRESS_KEY_PROFILES
+                ? '新增场景…'
+                : `已达上限 (${MAX_EXPRESS_KEY_PROFILES}/${MAX_EXPRESS_KEY_PROFILES})`
+            )
+              .fontSize(12)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(this.expressKeysConfig.profiles.length < MAX_EXPRESS_KEY_PROFILES ? '#FFFFFF' : '#7A8396')
+              .layoutWeight(1)
+              .textAlign(TextAlign.Start)
+          }
+          .width('100%')
+          .padding({ left: 8, right: 8 })
+          .alignItems(VerticalAlign.Center)
+        }
+        .width('100%')
+        .height(34)
+        .borderRadius(9)
+        .backgroundColor(this.expressKeysConfig.profiles.length < MAX_EXPRESS_KEY_PROFILES ? '#2A5EC7' : '#18FFFFFF')
+        .border({
+          width: 0.6,
+          color: this.expressKeysConfig.profiles.length < MAX_EXPRESS_KEY_PROFILES ? '#5C92FF' : '#12FFFFFF'
+        })
+        .enabled(this.expressKeysConfig.profiles.length < MAX_EXPRESS_KEY_PROFILES)
+        .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
+        .onClick(() => this.openEditor(0, 'new_profile'))
+
+        Button({ type: ButtonType.Normal }) {
+          Row({ space: 7 }) {
+            StudioGlyph({ name: 'edit', glyphSize: 13, color: '#9DC0FF' })
+            Text('管理与编辑按键…')
+              .fontSize(12)
+              .fontWeight(FontWeight.Medium)
+              .fontColor('#9DC0FF')
+              .layoutWeight(1)
+              .textAlign(TextAlign.Start)
+          }
+          .width('100%')
+          .padding({ left: 8, right: 8 })
+          .alignItems(VerticalAlign.Center)
+        }
+        .width('100%')
+        .height(34)
+        .borderRadius(9)
+        .backgroundColor(Color.Transparent)
+        .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
+        .onClick(() => this.openEditor(0, 'none'))
+      }
+      .width(228)
+      .padding(7)
+      .margin({
+        top: this.padTop + 44,
+        left: this.expressKeysOnRight ? 0 : (this.padLeft + 96),
+        right: this.expressKeysOnRight ? (this.padRight + 96) : 0
+      })
+      .borderRadius(15)
+      .backgroundColor('#DC151A23')
+      .backgroundBlurStyle(BlurStyle.BACKGROUND_REGULAR, {
+        colorMode: ThemeColorMode.DARK,
+        adaptiveColor: AdaptiveColor.DEFAULT,
+        scale: 0.9
+      })
+      .border({ width: 0.7, color: '#1FFFFFFF' })
+      .shadow({ radius: 28, color: '#66000000', offsetX: 0, offsetY: 12 })
+      .transition(
+        anchoredPopoverTransition(
+          this.reduceMotion,
+          this.expressKeysOnRight ? '100%' : '0%',
+          '0%',
+          this.expressKeysOnRight ? 8 : -8,
+          -4
+        )
+      )
+    }
+    .width('100%')
+    .height('100%')
+  }
+
+  @Builder
+  private topToolbar() {
+    Row({ space: 8 }) {
+      // Left Navigation + Target Status Capsule
+      Row({ space: 8 }) {
+        Button({ type: ButtonType.Normal }) {
+          Row({ space: 4 }) {
+            StudioGlyph({ name: 'back', glyphSize: 13.5, color: '#E2E6F0' })
+            Text('退出')
+              .fontSize(12)
+              .fontWeight(FontWeight.Medium)
+              .fontColor('#E2E6F0')
+          }
+        }
+        .height(28)
+        .padding({ left: 8, right: 9 })
+        .borderRadius(999)
+        .backgroundColor(this.pressedToolbarId === 'exit' ? '#24FFFFFF' : Color.Transparent)
+        .scale({
+          x: this.pressedToolbarId === 'exit' ? 0.96 : 1,
+          y: this.pressedToolbarId === 'exit' ? 0.96 : 1
+        })
+        .animation(responsiveSpringAnimateParam(this.reduceMotion, 0.18, 0.92))
+        .onTouch((event: TouchEvent) => this.handleToolbarTouch('exit', event))
+        .onClick(() => {
+          this.releaseAllInputs();
+          this.onReturnHome();
+        })
+
+        Row()
+          .width(0.8)
+          .height(14)
+          .backgroundColor('#1AFFFFFF')
+
+        Row({ space: 6 }) {
+          Row()
+            .width(6)
+            .height(6)
+            .borderRadius(99)
+            .backgroundColor(this.softwareEraser ? '#F59E0B' : '#3D82FF')
+            .animation(uiSpringAnimateParam(this.reduceMotion, 0.28, 1.0))
+
+          Text(this.hostName)
+            .fontSize(12)
+            .fontWeight(FontWeight.Medium)
+            .fontColor('#E2E6F0')
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .constraintSize({ maxWidth: 160 })
+
+          Text(this.targetResolutionLabel())
+            .fontSize(10.5)
+            .fontFeature('"tnum" 1')
+            .fontColor('#929CB0')
+            .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+            .borderRadius(999)
+            .backgroundColor('#12FFFFFF')
+        }
+        .alignItems(VerticalAlign.Center)
+        .padding({ right: 4 })
+      }
+      .height(36)
+      .padding({ left: 4, right: 8 })
+      .borderRadius(999)
+      .backgroundColor('#B3141821')
+      .backgroundBlurStyle(BlurStyle.BACKGROUND_THIN, {
+        colorMode: ThemeColorMode.DARK,
+        adaptiveColor: AdaptiveColor.DEFAULT,
+        scale: 0.85
+      })
+      .border({ width: 0.6, color: '#16FFFFFF' })
+      .flexShrink(1)
+      .alignItems(VerticalAlign.Center)
+
+      Blank()
+
+      // Right Segmented & Action Controls Cluster
+      Row({ space: 8 }) {
+        // Mapping Mode Segmented Control: 等比 | 铺满
+        Row({ space: 2 }) {
+          Button({ type: ButtonType.Normal }) {
+            Text('等比')
+              .fontSize(11.5)
+              .fontWeight(this.forceProportions ? FontWeight.Medium : FontWeight.Normal)
+              .fontColor(this.forceProportions ? '#FFFFFF' : '#8E97AA')
+              .maxLines(1)
+          }
+          .height(28)
+          .padding({ left: 10, right: 10 })
+          .borderRadius(999)
+          .backgroundColor(this.forceProportions ? '#28354E' : Color.Transparent)
+          .border({
+            width: this.forceProportions ? 0.6 : 0,
+            color: '#30FFFFFF'
+          })
+          .scale({
+            x: this.pressedToolbarId === 'prop_on' ? 0.96 : 1,
+            y: this.pressedToolbarId === 'prop_on' ? 0.96 : 1
+          })
+          .animation(responsiveSpringAnimateParam(this.reduceMotion, 0.20, 0.92))
+          .onTouch((event: TouchEvent) => this.handleToolbarTouch('prop_on', event))
+          .onClick(() => {
+            if (!this.forceProportions) {
+              this.getUIContext().animateTo(uiSpringAnimateParam(this.reduceMotion, 0.32, 1.0), () => {
+                this.forceProportions = true;
+              });
+            }
+          })
+
+          Button({ type: ButtonType.Normal }) {
+            Text('铺满')
+              .fontSize(11.5)
+              .fontWeight(!this.forceProportions ? FontWeight.Medium : FontWeight.Normal)
+              .fontColor(!this.forceProportions ? '#FFFFFF' : '#8E97AA')
+              .maxLines(1)
+          }
+          .height(28)
+          .padding({ left: 10, right: 10 })
+          .borderRadius(999)
+          .backgroundColor(!this.forceProportions ? '#28354E' : Color.Transparent)
+          .border({
+            width: !this.forceProportions ? 0.6 : 0,
+            color: '#30FFFFFF'
+          })
+          .scale({
+            x: this.pressedToolbarId === 'prop_off' ? 0.96 : 1,
+            y: this.pressedToolbarId === 'prop_off' ? 0.96 : 1
+          })
+          .animation(responsiveSpringAnimateParam(this.reduceMotion, 0.20, 0.92))
+          .onTouch((event: TouchEvent) => this.handleToolbarTouch('prop_off', event))
+          .onClick(() => {
+            if (this.forceProportions) {
+              this.getUIContext().animateTo(uiSpringAnimateParam(this.reduceMotion, 0.32, 1.0), () => {
+                this.forceProportions = false;
+              });
+            }
+          })
+        }
+        .height(36)
+        .padding(4)
+        .borderRadius(999)
+        .backgroundColor('#B3141821')
+        .backgroundBlurStyle(BlurStyle.BACKGROUND_THIN, {
+          colorMode: ThemeColorMode.DARK,
+          adaptiveColor: AdaptiveColor.DEFAULT,
+          scale: 0.85
+        })
+        .border({ width: 0.6, color: '#16FFFFFF' })
+        .flexShrink(0)
+        .alignItems(VerticalAlign.Center)
+
+        // ExpressKeys Toolbar Capsule (Side + Collapse + Customize)
+        Row({ space: 2 }) {
+          Button({ type: ButtonType.Normal }) {
+            Text(this.expressKeysOnRight ? '栏·右' : '栏·左')
+              .fontSize(11.5)
+              .fontColor('#D6DCE7')
+              .maxLines(1)
+          }
+          .height(28)
+          .padding({ left: 10, right: 10 })
+          .borderRadius(999)
+          .backgroundColor(this.pressedToolbarId === 'side' ? '#20FFFFFF' : Color.Transparent)
+          .scale({
+            x: this.pressedToolbarId === 'side' ? 0.96 : 1,
+            y: this.pressedToolbarId === 'side' ? 0.96 : 1
+          })
+          .animation(responsiveSpringAnimateParam(this.reduceMotion, 0.18, 0.92))
+          .onTouch((event: TouchEvent) => this.handleToolbarTouch('side', event))
+          .onClick(() => {
+            this.releaseTransientExpressInputs();
+            this.profilePopoverOpen = false;
+            this.getUIContext().animateTo(uiSpringAnimateParam(this.reduceMotion, 0.32, 1.0), () => {
+              this.expressKeysOnRight = !this.expressKeysOnRight;
+            });
+          })
+
+          Button({ type: ButtonType.Normal }) {
+            Text(this.expressKeysCollapsed ? '展开按键' : '收起')
+              .fontSize(11.5)
+              .fontColor(this.expressKeysCollapsed ? '#9DC0FF' : '#D6DCE7')
+              .maxLines(1)
+          }
+          .height(28)
+          .padding({ left: 10, right: 10 })
+          .borderRadius(999)
+          .backgroundColor(
+            this.pressedToolbarId === 'collapse'
+              ? '#20FFFFFF'
+              : (this.expressKeysCollapsed ? '#243554' : Color.Transparent)
+          )
+          .scale({
+            x: this.pressedToolbarId === 'collapse' ? 0.96 : 1,
+            y: this.pressedToolbarId === 'collapse' ? 0.96 : 1
+          })
+          .animation(responsiveSpringAnimateParam(this.reduceMotion, 0.18, 0.92))
+          .onTouch((event: TouchEvent) => this.handleToolbarTouch('collapse', event))
+          .onClick(() => {
+            this.releaseTransientExpressInputs();
+            this.profilePopoverOpen = false;
+            this.getUIContext().animateTo(uiSpringAnimateParam(this.reduceMotion, 0.32, 1.0), () => {
+              this.expressKeysCollapsed = !this.expressKeysCollapsed;
+            });
+          })
+
+          Button({ type: ButtonType.Normal }) {
+            Row({ space: 4 }) {
+              StudioGlyph({ name: 'settings', glyphSize: 12.5, color: '#9DC0FF' })
+              Text('自定义')
+                .fontSize(11.5)
+                .fontWeight(FontWeight.Medium)
+                .fontColor('#9DC0FF')
+                .maxLines(1)
+            }
+          }
+          .height(28)
+          .padding({ left: 10, right: 10 })
+          .borderRadius(999)
+          .backgroundColor(this.pressedToolbarId === 'customize' ? '#24FFFFFF' : Color.Transparent)
+          .scale({
+            x: this.pressedToolbarId === 'customize' ? 0.96 : 1,
+            y: this.pressedToolbarId === 'customize' ? 0.96 : 1
+          })
+          .animation(responsiveSpringAnimateParam(this.reduceMotion, 0.18, 0.92))
+          .onTouch((event: TouchEvent) => this.handleToolbarTouch('customize', event))
+          .onClick(() => this.openEditor(0, 'none'))
+        }
+        .height(36)
+        .padding(4)
+        .borderRadius(999)
+        .backgroundColor('#B3141821')
+        .backgroundBlurStyle(BlurStyle.BACKGROUND_THIN, {
+          colorMode: ThemeColorMode.DARK,
+          adaptiveColor: AdaptiveColor.DEFAULT,
+          scale: 0.85
+        })
+        .border({ width: 0.6, color: '#16FFFFFF' })
+        .flexShrink(0)
+        .alignItems(VerticalAlign.Center)
+
+        // Switch Back to Display Mode
+        Button({ type: ButtonType.Normal }) {
+          Row({ space: 5 }) {
+            StudioGlyph({ name: 'display', glyphSize: 13.5, color: '#D6E4FF' })
+            Text('切回副屏')
+              .fontSize(11.5)
+              .fontWeight(FontWeight.Medium)
+              .fontColor('#D6E4FF')
+              .maxLines(1)
+          }
+        }
+        .height(36)
+        .padding({ left: 12, right: 13 })
+        .borderRadius(999)
+        .backgroundColor(this.pressedToolbarId === 'display' ? '#CC223659' : '#B3182438')
+        .backgroundBlurStyle(BlurStyle.BACKGROUND_THIN, {
+          colorMode: ThemeColorMode.DARK,
+          adaptiveColor: AdaptiveColor.DEFAULT,
+          scale: 0.85
+        })
+        .border({ width: 0.6, color: '#385C92FF' })
+        .flexShrink(0)
+        .scale({
+          x: this.pressedToolbarId === 'display' ? 0.96 : 1,
+          y: this.pressedToolbarId === 'display' ? 0.96 : 1
+        })
+        .animation(responsiveSpringAnimateParam(this.reduceMotion, 0.18, 0.92))
+        .onTouch((event: TouchEvent) => this.handleToolbarTouch('display', event))
+        .onClick(() => {
+          this.releaseAllInputs();
+          this.onSwitchToDisplay();
+        })
+      }
+      .flexShrink(0)
+      .alignItems(VerticalAlign.Center)
+    }
+    .width('100%')
+    .alignItems(VerticalAlign.Center)
+  }
+
+  @Builder
+  private cornerRegistrationBrackets() {
+    Stack({ alignContent: Alignment.TopStart }) {
+      // Top-left L bracket
+      Row()
+        .width(14)
+        .height(14)
+        .position({ x: 8, y: 8 })
+        .border({
+          width: { left: 1.5, top: 1.5, right: 0, bottom: 0 },
+          color: this.frameCornerColor(),
+          radius: { topLeft: 4 }
+        })
+        .hitTestBehavior(HitTestMode.None)
+
+      // Top-right L bracket
+      Row()
+        .width(14)
+        .height(14)
+        .position({ x: Math.max(8, this.activeSurfaceRect().widthVp - 22), y: 8 })
+        .border({
+          width: { right: 1.5, top: 1.5, left: 0, bottom: 0 },
+          color: this.frameCornerColor(),
+          radius: { topRight: 4 }
+        })
+        .hitTestBehavior(HitTestMode.None)
+
+      // Bottom-left L bracket
+      Row()
+        .width(14)
+        .height(14)
+        .position({ x: 8, y: Math.max(8, this.activeSurfaceRect().heightVp - 22) })
+        .border({
+          width: { left: 1.5, bottom: 1.5, right: 0, top: 0 },
+          color: this.frameCornerColor(),
+          radius: { bottomLeft: 4 }
+        })
+        .hitTestBehavior(HitTestMode.None)
+
+      // Bottom-right L bracket
+      Row()
+        .width(14)
+        .height(14)
+        .position({
+          x: Math.max(8, this.activeSurfaceRect().widthVp - 22),
+          y: Math.max(8, this.activeSurfaceRect().heightVp - 22)
+        })
+        .border({
+          width: { right: 1.5, bottom: 1.5, left: 0, top: 0 },
+          color: this.frameCornerColor(),
+          radius: { bottomRight: 4 }
+        })
+        .hitTestBehavior(HitTestMode.None)
+    }
+    .width('100%')
+    .height('100%')
+    .hitTestBehavior(HitTestMode.None)
+  }
+
+  @Builder
+  private drawingSurface() {
+    Stack({ alignContent: Alignment.TopStart }) {
+      // Minimalist centered active mapping surface with spring interpolation
+      Stack({ alignContent: Alignment.Bottom }) {
+        this.cornerRegistrationBrackets()
+
+        Text(
+          this.editMode
+            ? '快捷键编辑模式已开启 · 轻触侧栏按键可直接修改，点「完成」恢复绘画'
+            : (this.softwareEraser
+              ? '软橡皮已开启 · 再次轻触橡皮按键切回画笔'
+              : (this.forceProportions
+                ? `${this.aspectRatioText()} · 等比映射`
+                : '铺满画布'))
+        )
+          .fontSize(10.5)
+          .fontFeature('"tnum" 1')
+          .letterSpacing(0.3)
+          .fontColor(
+            this.editMode
+              ? '#8AB4FF'
+              : (this.softwareEraser ? '#E5A93B' : '#535D70')
+          )
+          .margin({ bottom: 10 })
+          .hitTestBehavior(HitTestMode.None)
+      }
+      .width(this.activeSurfaceRect().widthVp)
+      .height(this.activeSurfaceRect().heightVp)
+      .margin({
+        left: this.activeSurfaceRect().leftVp,
+        top: this.activeSurfaceRect().topVp
+      })
+      .borderRadius(14)
+      .backgroundColor(this.softwareEraser ? '#14100A' : '#0D1017')
+      .border({
+        width: 0.7,
+        color: this.softwareEraser
+          ? '#52F59E0B'
+          : (this.editMode ? '#4D3D82FF' : '#18FFFFFF')
+      })
+      .animation(this.surfaceLayoutReady ? uiSpringAnimateParam(this.reduceMotion, 0.32, 1.0) : undefined)
+
+      // Zero-latency stylus hover/contact reticle (strictly no position animation)
+      if (this.penFeedback.active) {
+        Stack({ alignContent: Alignment.Center }) {
+          Row()
+            .width(this.penFeedback.inContact ? (26 + this.penFeedback.pressure * 20) : 24)
+            .height(this.penFeedback.inContact ? (26 + this.penFeedback.pressure * 20) : 24)
+            .borderRadius(99)
+            .backgroundColor(
+              this.penFeedback.inContact
+                ? (this.penFeedback.eraser ? '#26F59E0B' : '#243B82F6')
+                : (this.penFeedback.eraser ? '#12F59E0B' : '#128AB4FF')
+            )
+            .border({
+              width: 0.6,
+              color: this.penFeedback.eraser ? '#55FBBF24' : '#4060A5FA'
+            })
+
+          Row()
+            .width(this.penFeedback.inContact ? (7 + this.penFeedback.pressure * 7) : 7)
+            .height(this.penFeedback.inContact ? (7 + this.penFeedback.pressure * 7) : 7)
+            .borderRadius(99)
+            .backgroundColor(
+              this.penFeedback.inContact
+                ? (this.penFeedback.eraser ? '#FBBF24' : '#60A5FA')
+                : '#448AB4FF'
+            )
+            .border({
+              width: 1,
+              color: this.penFeedback.eraser ? '#FCD34D' : '#93C5FD'
+            })
+        }
+        .width(48)
+        .height(48)
+        .position({
+          x: this.penFeedback.xVp - 24,
+          y: this.penFeedback.yVp - 24
+        })
+        .hitTestBehavior(HitTestMode.None)
+      }
+    }
+    .layoutWeight(1)
+    .height('100%')
+    .borderRadius(16)
+    .backgroundColor('#07090D')
+    .border({ width: 0.6, color: '#0EFFFFFF' })
+    .onAreaChange((_oldVal: Area, newVal: Area) => {
+      const w: number = Number(newVal.width);
+      const h: number = Number(newVal.height);
+      if (Number.isFinite(w) && w > 0 && Number.isFinite(h) && h > 0) {
+        this.canvasWidthVp = w;
+        this.canvasHeightVp = h;
+        if (!this.surfaceLayoutReady) {
+          this.surfaceLayoutReady = true;
+        }
+      }
+    })
+    .onTouch((event: TouchEvent) => {
+      this.penRouter.handleTouchEvent(
+        event,
+        this.activeSurfaceRect(),
+        true,
+        (fb: PenVisualFeedback) => {
+          this.penFeedback = fb;
+        }
+      );
+    })
+    .onHover((isHover: boolean, event: HoverEvent) => {
+      this.penRouter.handleHover(
+        isHover,
+        event,
+        this.activeSurfaceRect(),
+        true,
+        (fb: PenVisualFeedback) => {
+          this.penFeedback = fb;
+        }
+      );
+    })
+    .onHoverMove((event: HoverEvent) => {
+      this.penRouter.handleHoverMove(
+        event,
+        this.activeSurfaceRect(),
+        true,
+        (fb: PenVisualFeedback) => {
+          this.penFeedback = fb;
+        }
+      );
+    })
+  }
+
+  build() {
+    Stack({ alignContent: Alignment.TopStart }) {
+      Column({ space: 8 }) {
+        this.topToolbar()
+
+        Row({ space: 10 }) {
+          if (!this.expressKeysCollapsed && !this.expressKeysOnRight) {
+            this.expressKeysSidebar()
+          }
+          this.drawingSurface()
+          if (!this.expressKeysCollapsed && this.expressKeysOnRight) {
+            this.expressKeysSidebar()
+          }
+        }
+        .width('100%')
+        .layoutWeight(1)
+      }
+      .width('100%')
+      .height('100%')
+      .padding({
+        left: this.padLeft,
+        right: this.padRight,
+        top: this.padTop,
+        bottom: this.padBottom
+      })
+      .backgroundColor('#07090D')
+
+      if (this.profilePopoverOpen && !this.expressKeysCollapsed && !this.editorOpen) {
+        this.profileQuickPopover()
+      }
+
+      if (this.editorOpen) {
+        ExpressKeysEditorModal({
+          config: this.expressKeysConfig,
+          isMac: this.isMacHost(),
+          initialSlotIndex: this.editorInitialSlotIndex,
+          initialAction: this.editorInitialAction,
+          onChangeConfig: (next: ExpressKeysConfig) => {
+            this.applyExpressKeysConfig(next);
+          },
+          onClose: () => {
+            this.editorOpen = false;
+            this.editorInitialAction = 'none';
+          }
+        })
+          .width('100%')
+          .height('100%')
+          .zIndex(10)
+      }
+    }
+    .width('100%')
+    .height('100%')
+  }
+}

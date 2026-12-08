@@ -270,6 +270,7 @@ void teardown_link(const std::shared_ptr<DeviceLink> &link) {
   {
     std::lock_guard lock(link->input_mutex);
     link->pending_inputs.clear();
+    link->pending_pen_inputs.clear();
   }
   {
     std::lock_guard lock(link->touch_bar_mutex);
@@ -428,13 +429,20 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
             write_blocked = link->io->consume_write_blocked();
           }
           auto input_batch = link->session->take_input_events();
-          if (!input_batch.empty()) {
+          auto pen_batch = link->session->take_pen_input_events();
+          if (!input_batch.empty() || !pen_batch.empty()) {
             std::lock_guard input_lock(link->input_mutex);
             for (const auto &event : input_batch) {
               if (link->pending_inputs.size() >= 512) {
                 link->pending_inputs.pop_front();
               }
               link->pending_inputs.push_back(event);
+            }
+            for (const auto &pen : pen_batch) {
+              if (link->pending_pen_inputs.size() >= 512) {
+                link->pending_pen_inputs.pop_front();
+              }
+              link->pending_pen_inputs.push_back(pen);
             }
             got_new_input = true;
           }
@@ -733,6 +741,7 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
       {
         std::lock_guard lock(link->input_mutex);
         link->pending_inputs.clear();
+        link->pending_pen_inputs.clear();
       }
       {
         std::lock_guard lock(link->video_mutex);

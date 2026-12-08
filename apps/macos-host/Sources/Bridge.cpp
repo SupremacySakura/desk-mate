@@ -93,7 +93,7 @@ int32_t dm_bridge_link_work_mode(DMBridge *bridge, uint64_t link_id) {
 int32_t dm_bridge_set_link_work_mode(DMBridge *bridge, uint64_t link_id,
                                      int32_t mode) {
   auto link = find_link(bridge, link_id);
-  if (link == nullptr || mode < 1 || mode > 3) {
+  if (link == nullptr || mode < 1 || mode > 4) {
     return -1;
   }
   int32_t result = -1;
@@ -125,6 +125,35 @@ int32_t dm_bridge_set_link_work_mode(DMBridge *bridge, uint64_t link_id,
       link->last_dispatched_capture_intent.store(dispatch_capture);
     }
     dispatch_intent(bridge, link->link_id, dispatch_capture, dispatch_input);
+  }
+  if (result == 0) {
+    link->wake_cv.notify_one();
+  }
+  return result;
+}
+
+int32_t dm_bridge_send_tablet_target_info_for_link(DMBridge *bridge,
+                                                   uint64_t link_id,
+                                                   uint32_t target_width_px,
+                                                   uint32_t target_height_px) {
+  auto link = find_link(bridge, link_id);
+  if (link == nullptr || target_width_px == 0 || target_height_px == 0) {
+    return -1;
+  }
+  int32_t result = -1;
+  {
+    std::lock_guard lock(link->session_mutex);
+    if (link->session == nullptr) {
+      return -1;
+    }
+    deskmate::protocol::TabletTargetInfoMessage info{};
+    info.flags = 0;
+    info.target_width_px = target_width_px;
+    info.target_height_px = target_height_px;
+    if (link->session->send_tablet_target_info(info) ==
+        deskmate::protocol::SessionCommandStatus::Ok) {
+      result = 0;
+    }
   }
   if (result == 0) {
     link->wake_cv.notify_one();
@@ -424,6 +453,36 @@ int32_t dm_bridge_take_input(DMBridge *bridge, DMInputEvent *out,
     return 0;
   }
   return dm_bridge_take_input_for_link(bridge, link->link_id, out, capacity);
+}
+
+int32_t dm_bridge_take_pen_input_for_link(DMBridge *bridge, uint64_t link_id,
+                                          DMPenInputEvent *out,
+                                          int32_t capacity) {
+  if (bridge == nullptr || out == nullptr || capacity <= 0) {
+    return 0;
+  }
+  auto link = find_link(bridge, link_id);
+  if (link == nullptr) {
+    return 0;
+  }
+  std::lock_guard lock(link->input_mutex);
+  const int32_t count = std::min<int32_t>(
+      capacity, static_cast<int32_t>(link->pending_pen_inputs.size()));
+  for (int32_t index = 0; index < count; ++index) {
+    const auto &pen = link->pending_pen_inputs.front();
+    out[index].phase = static_cast<int32_t>(pen.phase);
+    out[index].flags = pen.flags;
+    out[index].x = pen.x;
+    out[index].y = pen.y;
+    out[index].pressure = pen.pressure;
+    out[index].tilt_x = pen.tilt_x;
+    out[index].tilt_y = pen.tilt_y;
+    out[index].twist = pen.twist;
+    out[index].timestamp_us = pen.timestamp_us;
+    link->pending_pen_inputs.pop_front();
+  }
+  link->input_events.fetch_add(static_cast<std::uint64_t>(count));
+  return count;
 }
 
 int32_t dm_bridge_send_touch_bar_for_link(DMBridge *bridge, uint64_t link_id,
