@@ -69,6 +69,20 @@ struct MonitorDpiScaleInfo {
 [[nodiscard]] bool is_virtual_display_adapter_name(
     const std::string& friendly_name);
 
+// Fills MonitorInfo::adapter_low/adapter_high/target_id from the active
+// DisplayConfig paths. Those ids stay stable across HMONITOR and
+// \\.\DISPLAYn re-assignment, which is what breaks capture right after a
+// topology/mode transition.
+void annotate_monitors_with_display_config(std::vector<MonitorInfo>& monitors);
+
+// Resolves a monitor by stable DisplayConfig identity first, then by the
+// refreshed GDI device name, then by the (possibly stale) HMONITOR.
+// Returns nullptr when nothing matches.
+[[nodiscard]] const MonitorInfo* find_monitor_by_identity(
+    const std::vector<MonitorInfo>& monitors, std::uint32_t adapter_low,
+    std::int32_t adapter_high, std::uint32_t target_id,
+    const std::string& device_name, std::uintptr_t handle);
+
 // Identifies a newly attached virtual display after VDD_IOCTL_ADD / MttVDD
 // creation by diffing device names (\\.\DISPLAYn) rather than volatile HMONITOR
 // handles and requiring `is_virtual == true`. Allows `primary == true` so
@@ -148,12 +162,28 @@ class VirtualDisplayManager {
   [[nodiscard]] std::uintptr_t monitor_for_link(std::uint64_t link_id) const;
   [[nodiscard]] bool has_created_display(std::uint64_t link_id) const;
 
+  // Re-resolves the HMONITOR and GDI name of a managed virtual display from
+  // stable DisplayConfig identity, so a topology or mode change cannot leave
+  // the link pointing at a dead HMONITOR. Returns the refreshed handle (0 if
+  // the display is gone). `out_device_name` receives the refreshed name.
+  [[nodiscard]] std::uintptr_t refresh_link_monitor(
+      std::uint64_t link_id, const std::vector<MonitorInfo>& monitors,
+      std::string* out_device_name = nullptr) const;
+
  private:
   struct ManagedDisplay {
     VirtualDisplayBackend backend{VirtualDisplayBackend::None};
     int parsec_index{-1};
     int parsec_mode_slot{-1};
-    std::uintptr_t monitor_handle{0};
+    // The cached identity is refreshed lazily by const lookups; the map
+    // itself stays guarded by mutex_.
+    mutable std::uintptr_t monitor_handle{0};
+    // Stable DisplayConfig identity + last known GDI name of the virtual
+    // display this link owns, refreshed whenever the monitor list changes.
+    mutable std::uint32_t adapter_low{0};
+    mutable std::int32_t adapter_high{0};
+    mutable std::uint32_t target_id{0};
+    mutable std::string device_name;
   };
 
   mutable std::mutex mutex_;

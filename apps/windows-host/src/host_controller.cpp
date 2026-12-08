@@ -187,6 +187,15 @@ void HostController::start_service_internal() {
     {
       std::lock_guard lock(mutex_);
       cap_opts.monitor_handle = selected_monitor_;
+      for (const auto& m : monitors_) {
+        if (m.handle == selected_monitor_) {
+          cap_opts.monitor_device_name = m.name;
+          cap_opts.monitor_adapter_low = m.adapter_low;
+          cap_opts.monitor_adapter_high = m.adapter_high;
+          cap_opts.monitor_target_id = m.target_id;
+          break;
+        }
+      }
     }
     std::string err;
     if (!capture->start(

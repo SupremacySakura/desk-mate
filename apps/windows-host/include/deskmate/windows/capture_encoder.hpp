@@ -29,6 +29,12 @@ struct CaptureOptions {
   // enumeration is used when the host needs a dedicated virtual display.
   std::uintptr_t monitor_handle{};
   std::string monitor_device_name;
+  // Stable DisplayConfig identity of the target, captured from MonitorInfo.
+  // HMONITOR and \\.\DISPLAYn are both re-assigned when the topology or a
+  // display mode changes, so DXGI output matching prefers this identity.
+  std::uint32_t monitor_adapter_low{};
+  std::int32_t monitor_adapter_high{};
+  std::uint32_t monitor_target_id{};
 };
 
 struct EncodedAccessUnit {
@@ -51,6 +57,12 @@ struct MonitorInfo {
   int refresh_hz{};
   bool primary{};
   bool is_virtual{false};
+  // DisplayConfig (adapterId, targetId); survives HMONITOR / \\.\DISPLAYn
+  // churn caused by topology transitions. All zero when the display is not
+  // reported by DisplayConfig.
+  std::uint32_t adapter_low{};
+  std::int32_t adapter_high{};
+  std::uint32_t target_id{};
 };
 
 // One capture+encoder instance per virtual display/device link. The callback is

@@ -118,6 +118,9 @@ void HostController::ensure_capture_for_channel(
         ch->monitor_handle = phys->handle;
         ch->monitor_device_name = phys->name;
         ch->monitor_display_id = phys->display_id;
+        ch->monitor_adapter_low = phys->adapter_low;
+        ch->monitor_adapter_high = phys->adapter_high;
+        ch->monitor_target_id = phys->target_id;
         monitor_label = phys->name + " (镜像)";
         phys_w = phys->width;
         phys_h = phys->height;
@@ -128,10 +131,16 @@ void HostController::ensure_capture_for_channel(
         }
         cap_opts.monitor_handle = phys->handle;
         cap_opts.monitor_device_name = phys->name;
+        cap_opts.monitor_adapter_low = phys->adapter_low;
+        cap_opts.monitor_adapter_high = phys->adapter_high;
+        cap_opts.monitor_target_id = phys->target_id;
       } else {
         ch->monitor_handle = 0;
         ch->monitor_device_name.clear();
         ch->monitor_display_id = 0;
+        ch->monitor_adapter_low = 0;
+        ch->monitor_adapter_high = 0;
+        ch->monitor_target_id = 0;
         ch->capture_error = "当前宿主机没有可用的物理显示器，无法进入镜像模式。";
         ch->retry_after =
             std::chrono::steady_clock::now() + std::chrono::seconds(3);
@@ -183,7 +192,12 @@ void HostController::ensure_capture_for_channel(
 
     if (auto_virtual_display_) {
       std::string topo_log;
-      if (vdd_.ensure_extended_topology(topo_log) && !topo_log.empty()) {
+      // Split clone paths only; create_display() below activates its own
+      // virtual target explicitly. Log both success and the explicit-path
+      // failure diagnostic: a rejected DisplayConfig apply leaves the
+      // topology untouched and must not be silent.
+      (void)vdd_.ensure_extended_topology(topo_log);
+      if (!topo_log.empty()) {
         append_log("[link " + std::to_string(ch->link_id) + "] " + topo_log);
       }
     }
@@ -200,6 +214,12 @@ void HostController::ensure_capture_for_channel(
         std::lock_guard lock(mutex_);
         ch->owns_virtual_display = true;
         ch->dpi_scale_applied = false;
+        // create_display() already resolved the post-mode handle, but the
+        // monitor list still predates it. Re-resolve through the managed
+        // display's stable identity so the capture never opens a dead
+        // HMONITOR from the cold-start topology transition.
+        refresh_monitors_locked();
+        (void)vdd_.refresh_link_monitor(ch->link_id, monitors_);
       }
     }
 
@@ -215,6 +235,9 @@ void HostController::ensure_capture_for_channel(
         ch->monitor_handle = monitor->handle;
         ch->monitor_device_name = monitor->name;
         ch->monitor_display_id = monitor->display_id;
+        ch->monitor_adapter_low = monitor->adapter_low;
+        ch->monitor_adapter_high = monitor->adapter_high;
+        ch->monitor_target_id = monitor->target_id;
         monitor_label = monitor->name;
         active_monitor_handle = monitor->handle;
         active_monitor_is_virtual = monitor->is_virtual;
@@ -236,10 +259,16 @@ void HostController::ensure_capture_for_channel(
         }
         cap_opts.monitor_handle = monitor->handle;
         cap_opts.monitor_device_name = monitor->name;
+        cap_opts.monitor_adapter_low = monitor->adapter_low;
+        cap_opts.monitor_adapter_high = monitor->adapter_high;
+        cap_opts.monitor_target_id = monitor->target_id;
       } else {
         ch->monitor_handle = 0;
         ch->monitor_device_name.clear();
         ch->monitor_display_id = 0;
+        ch->monitor_adapter_low = 0;
+        ch->monitor_adapter_high = 0;
+        ch->monitor_target_id = 0;
         if (auto_virtual_display_) {
           missing_virtual_display = true;
           ch->capture_error =
@@ -279,17 +308,33 @@ void HostController::ensure_capture_for_channel(
                    mode_log);
         std::lock_guard lock(mutex_);
         refresh_monitors_locked();
-        for (const auto& m : monitors_) {
-          if (m.name == monitor_label) {
-            ch->monitor_handle = m.handle;
-            active_monitor_handle = m.handle;
-            cap_opts.monitor_handle = m.handle;
-            if (ch->injector != nullptr) {
-              std::lock_guard ilock(ch->injector_mutex);
-              ch->injector->set_target(
-                  InjectorTarget{m.left, m.top, m.width, m.height});
-            }
-            break;
+        // ChangeDisplaySettingsEx re-assigns HMONITOR and \\.\DISPLAYn; the
+        // managed display's stable identity is the only reliable anchor.
+        std::string refreshed_name;
+        const std::uintptr_t refreshed = vdd_.refresh_link_monitor(
+            ch->link_id, monitors_, &refreshed_name);
+        if (const MonitorInfo* matched = find_monitor_by_identity(
+                monitors_, ch->monitor_adapter_low, ch->monitor_adapter_high,
+                ch->monitor_target_id,
+                refreshed_name.empty() ? ch->monitor_device_name
+                                       : refreshed_name,
+                refreshed != 0 ? refreshed : active_monitor_handle);
+            matched != nullptr) {
+          ch->monitor_handle = matched->handle;
+          ch->monitor_device_name = matched->name;
+          ch->monitor_adapter_low = matched->adapter_low;
+          ch->monitor_adapter_high = matched->adapter_high;
+          ch->monitor_target_id = matched->target_id;
+          active_monitor_handle = matched->handle;
+          cap_opts.monitor_handle = matched->handle;
+          cap_opts.monitor_device_name = matched->name;
+          cap_opts.monitor_adapter_low = matched->adapter_low;
+          cap_opts.monitor_adapter_high = matched->adapter_high;
+          cap_opts.monitor_target_id = matched->target_id;
+          if (ch->injector != nullptr) {
+            std::lock_guard ilock(ch->injector_mutex);
+            ch->injector->set_target(InjectorTarget{
+                matched->left, matched->top, matched->width, matched->height});
           }
         }
       }
@@ -325,6 +370,9 @@ void HostController::ensure_capture_for_channel(
       if (ch->monitor_handle != 0) {
         cap_opts.monitor_handle = ch->monitor_handle;
         cap_opts.monitor_device_name = ch->monitor_device_name;
+        cap_opts.monitor_adapter_low = ch->monitor_adapter_low;
+        cap_opts.monitor_adapter_high = ch->monitor_adapter_high;
+        cap_opts.monitor_target_id = ch->monitor_target_id;
       }
     }
   }
@@ -500,10 +548,14 @@ const MonitorInfo* HostController::pick_monitor_locked(
   }
   if (!auto_virtual_display_) {
     if (selected_monitor_ != 0) {
-      for (const auto& m : monitors_) {
-        if (m.handle == selected_monitor_) {
-          return &m;
-        }
+      if (const MonitorInfo* matched = find_monitor_by_identity(
+              monitors_, target != nullptr ? target->monitor_adapter_low : 0,
+              target != nullptr ? target->monitor_adapter_high : 0,
+              target != nullptr ? target->monitor_target_id : 0,
+              target != nullptr ? target->monitor_device_name : std::string(),
+              selected_monitor_);
+          matched != nullptr) {
+        return matched;
       }
     }
     return &monitors_.front();
@@ -511,10 +563,18 @@ const MonitorInfo* HostController::pick_monitor_locked(
   const std::uintptr_t created_handle =
       target != nullptr ? vdd_.monitor_for_link(target->link_id) : 0;
   if (created_handle != 0) {
-    for (const auto& m : monitors_) {
-      if (m.handle == created_handle) {
-        return &m;
-      }
+    // The managed display remembers its stable DisplayConfig identity, which
+    // survives the HMONITOR churn of a fresh create + mode switch.
+    std::string created_name;
+    const std::uintptr_t refreshed = vdd_.refresh_link_monitor(
+        target->link_id, monitors_, &created_name);
+    if (const MonitorInfo* matched = find_monitor_by_identity(
+            monitors_, target->monitor_adapter_low,
+            target->monitor_adapter_high, target->monitor_target_id,
+            created_name.empty() ? target->monitor_device_name : created_name,
+            refreshed != 0 ? refreshed : created_handle);
+        matched != nullptr && matched->is_virtual) {
+      return matched;
     }
   }
   // In auto_virtual_display mode, ONLY pick an unused virtual display
@@ -536,10 +596,12 @@ const MonitorInfo* HostController::pick_physical_mirror_monitor_locked(
     return nullptr;
   }
   if (target != nullptr && !target->mirror_source_device_name.empty()) {
-    for (const auto& m : monitors_) {
-      if (!m.is_virtual && m.name == target->mirror_source_device_name) {
-        return &m;
-      }
+    if (const MonitorInfo* matched = find_monitor_by_identity(
+            monitors_, target->monitor_adapter_low,
+            target->monitor_adapter_high, target->monitor_target_id,
+            target->mirror_source_device_name, target->monitor_handle);
+        matched != nullptr && !matched->is_virtual) {
+      return matched;
     }
   }
   for (const auto& m : monitors_) {
@@ -607,26 +669,15 @@ void HostController::rearrange_monitors() {
     refresh_monitors_locked();
     for (auto& [id, ch] : channels_) {
       (void)id;
-      const MonitorInfo* matched = nullptr;
-      if (!ch->monitor_device_name.empty()) {
-        for (const auto& m : monitors_) {
-          if (m.name == ch->monitor_device_name) {
-            matched = &m;
-            break;
-          }
-        }
-      }
-      if (matched == nullptr && ch->monitor_handle != 0) {
-        for (const auto& m : monitors_) {
-          if (m.handle == ch->monitor_handle) {
-            matched = &m;
-            break;
-          }
-        }
-      }
+      const MonitorInfo* matched = find_monitor_by_identity(
+          monitors_, ch->monitor_adapter_low, ch->monitor_adapter_high,
+          ch->monitor_target_id, ch->monitor_device_name, ch->monitor_handle);
       if (matched != nullptr) {
         ch->monitor_handle = matched->handle;
         ch->monitor_device_name = matched->name;
+        ch->monitor_adapter_low = matched->adapter_low;
+        ch->monitor_adapter_high = matched->adapter_high;
+        ch->monitor_target_id = matched->target_id;
         if (ch->injector != nullptr) {
           std::lock_guard ilock(ch->injector_mutex);
           ch->injector->set_target(InjectorTarget{

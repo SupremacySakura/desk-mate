@@ -152,11 +152,11 @@ $$W_{\text{out}} = \max\left(640,\ \lfloor W_{\text{src}} \cdot s \rfloor_{\text
 1. **基础目标码率计算**：
    - `effectiveFps = fps <= 60 ? fps : 60 + (fps - 60) * 0.5`
    - `Standard` 档：`bpp = hevc ? 0.065 : 0.09`
-   - `TextSharp` 档：`bpp = hevc ? 0.105 : 0.14`（提升约 1.6× 目标码率密度，显著减少小号彩色代码字体块效应）
+   - `TextSharp` 档：`bpp = hevc ? 0.125 : 0.165`（HEVC 提升约 1.9×、H.264 提升约 1.8× 目标码率密度，显著减少小号彩色代码字体块效应）
 2. **最高码率封顶策略**：
    - 当 `max_bitrate_mbps == 0`（自动）：
-     - macOS 上限：`Standard = 45 Mbps`，`TextSharp = 60 Mbps`；
-     - Windows 上限：`Standard = 24 Mbps`（保持既有 USB 2.0 稳态），`TextSharp = 40 Mbps`；
+     - macOS 上限：`Standard = 45 Mbps`，`TextSharp = 75 Mbps`；
+     - Windows 上限：`Standard = 24 Mbps`（保持既有 USB 2.0 稳态），`TextSharp = 60 Mbps`；
    - 当 `max_bitrate_mbps > 0`（用户手动指定 `15 / 25 / 45 / 60 / 80`）：
      - 桌面端直接以 `max_bitrate_mbps * 1_000_000` 作为上限（下限保留 `8 Mbps`）；
      - 若用户手动选了高于默认计算的档位且处于 `TextSharp` 模式，允许目标码率随分辨率/帧率上浮至该封顶值。

@@ -4,6 +4,8 @@ project(deskmate_windows_host LANGUAGES CXX)
 
 add_library(deskmate_windows_link STATIC
     src/aoa_links.cpp
+    src/color_convert.cpp
+    src/display_path_planner.cpp
     src/display_topology.cpp
     src/host_state.cpp
     src/libusb_aoa.cpp

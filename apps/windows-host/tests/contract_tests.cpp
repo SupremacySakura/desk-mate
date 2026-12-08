@@ -2,6 +2,8 @@
 #include "deskmate/platform/session_profile.hpp"
 #include "deskmate/windows/aoa_links.hpp"
 #include "deskmate/windows/capture_encoder.hpp"
+#include "deskmate/windows/color_convert.hpp"
+#include "deskmate/windows/display_path_planner.hpp"
 #include "deskmate/windows/display_topology.hpp"
 #include "deskmate/windows/host_session.hpp"
 #include "deskmate/windows/host_state.hpp"
@@ -925,6 +927,197 @@ void test_session_link_video_congestion_probe() {
   link.stop();
 }
 
+void test_bt709_limited_bgra_to_nv12() {
+  using deskmate::windows::convert_bgra_to_nv12_bt709_limited;
+
+  // 2x2 BGRA frame; the converter must emit studio-swing BT.709.
+  auto convert = [](std::uint8_t b, std::uint8_t g, std::uint8_t r,
+                    std::vector<std::uint8_t>& nv12) {
+    const std::uint8_t bgra[4] = {b, g, r, 255};
+    convert_bgra_to_nv12_bt709_limited(bgra, 4, 1, 1, 2, 2, nv12);
+  };
+
+  std::vector<std::uint8_t> nv12;
+  convert(0, 0, 0, nv12);
+  CHECK(nv12.size() == 2U * 2U * 3U / 2U);
+  CHECK(nv12[0] == 16 && nv12[1] == 16);
+  CHECK(nv12[4] == 128 && nv12[5] == 128);
+
+  convert(255, 255, 255, nv12);
+  CHECK(nv12[0] == 235);
+  CHECK(nv12[4] == 128 && nv12[5] == 128);
+
+  // Pure primaries exercise both the luma and the chroma matrices.
+  convert(0, 0, 255, nv12);  // red
+  CHECK(nv12[0] == 63);
+  CHECK(nv12[4] == 102);
+  CHECK(nv12[5] == 240);
+  convert(0, 255, 0, nv12);  // green
+  CHECK(nv12[0] == 172);
+  CHECK(nv12[4] == 42);
+  CHECK(nv12[5] == 26);
+  convert(255, 0, 0, nv12);  // blue
+  CHECK(nv12[0] == 32);
+  CHECK(nv12[4] == 240);
+  CHECK(nv12[5] == 118);
+
+  // Every sample must stay inside the declared limited ranges.
+  for (int b = 0; b <= 255; b += 15) {
+    for (int g = 0; g <= 255; g += 15) {
+      for (int r = 0; r <= 255; r += 15) {
+        convert(static_cast<std::uint8_t>(b), static_cast<std::uint8_t>(g),
+                static_cast<std::uint8_t>(r), nv12);
+        CHECK(nv12[0] >= 16 && nv12[0] <= 235);
+        CHECK(nv12[4] >= 16 && nv12[4] <= 240);
+        CHECK(nv12[5] >= 16 && nv12[5] <= 240);
+      }
+    }
+  }
+
+  // Invalid input clears the destination instead of producing garbage.
+  convert_bgra_to_nv12_bt709_limited(nullptr, 4, 1, 1, 2, 2, nv12);
+  CHECK(nv12.empty());
+  const std::uint8_t bgra[4] = {0, 0, 0, 255};
+  convert_bgra_to_nv12_bt709_limited(bgra, 4, 0, 1, 2, 2, nv12);
+  CHECK(nv12.empty());
+}
+
+void test_display_path_activation_planner() {
+  using namespace deskmate::windows;
+
+  auto make_path = [](std::uint32_t adapter_low, std::uint32_t target,
+                      std::uint32_t source, bool active, DisplayPathKind kind) {
+    DisplayPathState path;
+    path.address.adapter_low = adapter_low;
+    path.address.target_id = target;
+    path.source_adapter_low = adapter_low;
+    path.source_id = source;
+    path.active = active;
+    path.target_available = true;
+    path.kind = kind;
+    return path;
+  };
+
+  // "Second screen only": one active physical HDMI monitor, the laptop panel
+  // and the virtual display are both inactive/available. A blind
+  // SDC_TOPOLOGY_EXTEND would light up the laptop panel.
+  std::vector<DisplayPathState> paths{
+      make_path(1, 10, 0, true, DisplayPathKind::Physical),
+      make_path(1, 11, 0, false, DisplayPathKind::Physical),
+      make_path(2, 20, 0, false, DisplayPathKind::Virtual),
+  };
+  DisplayPathPlan plan = plan_display_path_activation(paths, false);
+  CHECK(!plan.changed);
+  CHECK(plan.paths[0].active);
+  CHECK(!plan.paths[1].active);
+  CHECK(!plan.paths[2].active);
+
+  plan = plan_display_path_activation(paths, true);
+  CHECK(plan.changed);
+  CHECK(plan.paths[0].active);
+  CHECK(!plan.paths[1].active);
+  CHECK(plan.paths[2].active);
+  CHECK(plan.paths[2].source_mode_index == kDisplayPathModeIndexInvalid);
+  CHECK(plan.paths[2].target_mode_index == kDisplayPathModeIndexInvalid);
+  // Inactive paths report an unreliable source adapter; activation must
+  // re-point the new path at the adapter that owns its target.
+  CHECK(plan.paths[2].source_adapter_low == 2);
+
+  // Cloned topology: physical + virtual share adapter 1/source 0. The split
+  // must keep the physical path as source owner and give the virtual path a
+  // free source id, without touching inactive physical panels.
+  std::vector<DisplayPathState> clone{
+      make_path(1, 10, 0, true, DisplayPathKind::Physical),
+      make_path(1, 20, 0, true, DisplayPathKind::Virtual),
+      make_path(1, 11, 0, false, DisplayPathKind::Physical),
+  };
+  plan = plan_display_path_activation(clone, false);
+  CHECK(plan.changed);
+  CHECK(plan.paths[0].source_id == 0);
+  CHECK(plan.paths[1].active);
+  CHECK(plan.paths[1].source_id != 0);
+  CHECK(plan.paths[1].source_mode_index == kDisplayPathModeIndexInvalid);
+  CHECK(!plan.paths[2].active);
+
+  // Source-id collision on an inactive virtual target gets re-allocated
+  // instead of silently mirroring an existing active path.
+  std::vector<DisplayPathState> collision{
+      make_path(1, 10, 0, true, DisplayPathKind::Physical),
+      make_path(1, 20, 0, false, DisplayPathKind::Virtual),
+  };
+  plan = plan_display_path_activation(collision, true);
+  CHECK(plan.changed);
+  CHECK(plan.paths[1].active);
+  CHECK(plan.paths[1].source_id != plan.paths[0].source_id);
+
+  // Clone detection uses the *source* adapter, not the target adapter: a
+  // multi-GPU path can be sourced from adapter 1 while its target sits on
+  // adapter 2.
+  std::vector<DisplayPathState> cross_adapter{
+      make_path(1, 10, 0, true, DisplayPathKind::Physical),
+      make_path(2, 20, 0, true, DisplayPathKind::Virtual),
+  };
+  cross_adapter[1].source_adapter_low = 1;
+  plan = plan_display_path_activation(cross_adapter, false);
+  CHECK(plan.changed);
+  CHECK(plan.paths[1].source_adapter_low == 1);
+  CHECK(plan.paths[1].source_id != plan.paths[0].source_id);
+
+  // An unavailable virtual target must never be activated.
+  std::vector<DisplayPathState> unavailable{
+      make_path(1, 10, 0, true, DisplayPathKind::Physical),
+      make_path(2, 20, 0, false, DisplayPathKind::Virtual),
+  };
+  unavailable[1].target_available = false;
+  plan = plan_display_path_activation(unavailable, true);
+  CHECK(!plan.changed);
+  CHECK(!plan.paths[1].active);
+
+  // Already-extended topology is a no-op.
+  std::vector<DisplayPathState> extended{
+      make_path(1, 10, 0, true, DisplayPathKind::Physical),
+      make_path(2, 20, 0, true, DisplayPathKind::Virtual),
+  };
+  plan = plan_display_path_activation(extended, true);
+  CHECK(!plan.changed);
+}
+
+void test_monitor_identity_resolution() {
+  using namespace deskmate::windows;
+
+  MonitorInfo physical;
+  physical.handle = 0x1001;
+  physical.name = "\\\\.\\DISPLAY1";
+  physical.adapter_low = 0xAAAA;
+  physical.adapter_high = 0;
+  physical.target_id = 4352;
+  physical.is_virtual = false;
+
+  // After create_display() + mode change Windows renumbered the virtual
+  // display and gave it a new HMONITOR; only the stable ids survive.
+  MonitorInfo virtual_renumbered;
+  virtual_renumbered.handle = 0x7777;
+  virtual_renumbered.name = "\\\\.\\DISPLAY3";
+  virtual_renumbered.adapter_low = 0xBBBB;
+  virtual_renumbered.adapter_high = 0;
+  virtual_renumbered.target_id = 65000;
+  virtual_renumbered.is_virtual = true;
+
+  const std::vector<MonitorInfo> monitors{physical, virtual_renumbered};
+  const MonitorInfo* resolved =
+      find_monitor_by_identity(monitors, 0xBBBB, 0, 65000, "\\\\.\\DISPLAY2",
+                               0x2001);
+  CHECK(resolved != nullptr && resolved->handle == 0x7777);
+
+  // No identity (e.g. older cached link) still falls back to the refreshed
+  // device name, and then to the handle.
+  resolved = find_monitor_by_identity(monitors, 0, 0, 0, "\\\\.\\display3", 0);
+  CHECK(resolved != nullptr && resolved->handle == 0x7777);
+  resolved = find_monitor_by_identity(monitors, 0, 0, 0, "", 0x1001);
+  CHECK(resolved != nullptr && resolved->name == "\\\\.\\DISPLAY1");
+  CHECK(find_monitor_by_identity(monitors, 0, 0, 0, "", 0xDEAD) == nullptr);
+}
+
 void test_virtual_display_selection_and_mode_change_guard() {
   using namespace deskmate::windows;
 
@@ -1452,6 +1645,9 @@ int main() {
   test_idle_keepalive_60hz_pacing();
   test_annex_b_vcl_detection_filters_parameter_sets();
   test_session_link_video_congestion_probe();
+  test_bt709_limited_bgra_to_nv12();
+  test_display_path_activation_planner();
+  test_monitor_identity_resolution();
   test_virtual_display_selection_and_mode_change_guard();
   test_windows_trackpad_engine_physics_and_hid_keyboard();
   test_usb_onboarding_classifiers_and_aoa_whitelist();
