@@ -56,6 +56,10 @@ final class NativeBridge {
                                     int flags, float x, float y, float dx,
                                     float dy, int keycode);
 
+    static native boolean sendPenInput(long handle, int phase, int flags,
+                                       float x, float y, float pressure,
+                                       float tiltX, float tiltY, float twist);
+
     static native boolean touchBarSubscribe(long handle, int featureMask,
                                             int flags, int spectrumHz,
                                             int spectrumBands);

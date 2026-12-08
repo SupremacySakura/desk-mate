@@ -240,6 +240,9 @@ final class UiModels {
         int maxBitrateMbps;
         boolean hostSupportsMirrorDisplay;
         boolean hostSupportsStreamQuality;
+        boolean hostSupportsStylusPen;
+        int tabletTargetWidth;
+        int tabletTargetHeight;
         String hostOs = "unknown";
         String trackpadBackend = "unknown";
         long inputCapabilities;
@@ -290,6 +293,9 @@ final class UiModels {
             snap.maxBitrateMbps = obj.optInt("maxBitrateMbps", 0);
             snap.hostSupportsMirrorDisplay = obj.optBoolean("hostSupportsMirrorDisplay", false);
             snap.hostSupportsStreamQuality = obj.optBoolean("hostSupportsStreamQuality", false);
+            snap.hostSupportsStylusPen = obj.optBoolean("hostSupportsStylusPen", false);
+            snap.tabletTargetWidth = obj.optInt("tabletTargetWidth", 0);
+            snap.tabletTargetHeight = obj.optInt("tabletTargetHeight", 0);
             snap.hostOs = obj.optString("hostOs", "unknown");
             snap.trackpadBackend = obj.optString("trackpadBackend", "unknown");
             snap.inputCapabilities = obj.optLong("inputCapabilities", 0L);

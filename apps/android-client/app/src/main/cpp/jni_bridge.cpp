@@ -272,6 +272,24 @@ Java_dev_deskmate_client_NativeBridge_sendInput(JNIEnv*, jobject, jlong handle,
 }
 
 JNIEXPORT jboolean JNICALL
+Java_dev_deskmate_client_NativeBridge_sendPenInput(JNIEnv*, jobject, jlong handle,
+                                                   jint phase, jint flags,
+                                                   jfloat x, jfloat y,
+                                                   jfloat pressure,
+                                                   jfloat tilt_x, jfloat tilt_y,
+                                                   jfloat twist) {
+  auto* engine = from_handle(handle);
+  if (engine == nullptr) {
+    return JNI_FALSE;
+  }
+  return engine->send_pen_input(static_cast<std::uint8_t>(phase),
+                                static_cast<std::uint16_t>(flags), x, y,
+                                pressure, tilt_x, tilt_y, twist)
+             ? JNI_TRUE
+             : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
 Java_dev_deskmate_client_NativeBridge_touchBarSubscribe(JNIEnv*, jobject,
                                                         jlong handle,
                                                         jint feature_mask,
@@ -486,6 +504,10 @@ Java_dev_deskmate_client_NativeBridge_snapshot(JNIEnv* env, jobject,
                          snapshot.host_supports_mirror_display);
   append_json_bool_field(json, "hostSupportsStreamQuality",
                          snapshot.host_supports_stream_quality);
+  append_json_bool_field(json, "hostSupportsStylusPen",
+                         snapshot.host_supports_stylus_pen);
+  append_json_u64_field(json, "tabletTargetWidth", snapshot.tablet_target_width);
+  append_json_u64_field(json, "tabletTargetHeight", snapshot.tablet_target_height);
   append_json_str_field(json, "hostOs", snapshot.host_os);
   append_json_str_field(json, "trackpadBackend", snapshot.trackpad_backend);
   append_json_u64_field(json, "inputCapabilities", snapshot.input_capabilities);

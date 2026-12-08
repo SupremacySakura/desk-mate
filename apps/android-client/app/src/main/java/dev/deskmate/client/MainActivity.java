@@ -19,6 +19,7 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.ParcelFileDescriptor;
+import android.os.SystemClock;
 import android.text.TextUtils;
 import android.util.TypedValue;
 import android.view.Display;
@@ -85,6 +86,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private FrameLayout displayHudContainer;
 
     private DisplayHudController displayHudController;
+    private final PenInputRouter displayPenInputRouter = new PenInputRouter();
+    private boolean hadActiveFingerContacts;
     private KeyboardTrackpadView keyboardTrackpadView;
     private final HomeSection homeSection = new HomeSection();
     private final SettingsSection settingsSection = new SettingsSection();
@@ -336,6 +339,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
 
         surfaceView.getHolder().addCallback(this);
         surfaceView.setOnTouchListener((view, event) -> handleTouch(event));
+        surfaceView.setOnHoverListener((view, event) -> handleSurfaceHover(event));
 
         nativeHandle = NativeBridge.create();
         reportDisplayMetrics();
@@ -443,6 +447,11 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     protected void onPause() {
         activityResumed = false;
         displayStallSince = 0L;
+        displayPenInputRouter.cancelIfActive(nativeHandle, false, null);
+        if (hadActiveFingerContacts && nativeHandle != 0L) {
+            NativeBridge.touchFrame(nativeHandle, true, 0, null, null, null);
+            hadActiveFingerContacts = false;
+        }
         if (page == UiModels.Page.KEYBOARD) {
             sendReleaseAllAndCancel();
         }
@@ -680,6 +689,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         lastSampleAt = 0L;
         engine = null;
         rawEngineJson = "{}";
+        displayPenInputRouter.cancelIfActive(nativeHandle, false, null);
+        displayPenInputRouter.resetPalmRejectionState();
+        hadActiveFingerContacts = false;
         applyWindowPreferredRefreshRate(0.0f);
         syncBackgroundAudioKeepAlive(false);
         syncTouchCapture();
@@ -1256,6 +1268,10 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             (page == UiModels.Page.DISPLAY && link.state == AccessoryLink.State.CONNECTED && frameReady);
         if (active != touchCaptureActive) {
             touchCaptureActive = active;
+            if (!active) {
+                displayPenInputRouter.cancelIfActive(nativeHandle, false, null);
+                hadActiveFingerContacts = false;
+            }
             if (active) {
                 syncDisplayTrackpadTuning();
             }
@@ -2262,6 +2278,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
 
     private void stopSession() {
         syncBackgroundAudioKeepAlive(false);
+        displayPenInputRouter.cancelIfActive(nativeHandle, false, null);
+        displayPenInputRouter.resetPalmRejectionState();
+        hadActiveFingerContacts = false;
         if (nativeHandle == 0L) return;
         pendingDescriptor = null;
         NativeBridge.requestStop(nativeHandle);
@@ -2272,19 +2291,52 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         started = false;
     }
 
+    private PenRoutingLogic.SurfaceRect surfaceViewRect() {
+        final int w = surfaceView != null ? surfaceView.getWidth() : 0;
+        final int h = surfaceView != null ? surfaceView.getHeight() : 0;
+        return new PenRoutingLogic.SurfaceRect(
+            0f, 0f, Math.max(1f, (float) w), Math.max(1f, (float) h));
+    }
+
+    private boolean handleSurfaceHover(MotionEvent event) {
+        if (!started || !touchCaptureActive || nativeHandle == 0L) {
+            return false;
+        }
+        return displayPenInputRouter.handleHoverEvent(
+            nativeHandle, event, surfaceViewRect(), false, null);
+    }
+
     private boolean handleTouch(MotionEvent event) {
         if (!started || !touchCaptureActive) return false;
+        if (PenInputRouter.hasStylusPointer(event)) {
+            if (hadActiveFingerContacts) {
+                NativeBridge.touchFrame(nativeHandle, true, 0, null, null, null);
+                hadActiveFingerContacts = false;
+            }
+            return displayPenInputRouter.handleTouchEvent(
+                nativeHandle, event, surfaceViewRect(), false, null);
+        }
+        if (displayPenInputRouter.shouldSuppressFingerTouch(SystemClock.uptimeMillis())) {
+            if (hadActiveFingerContacts) {
+                NativeBridge.touchFrame(nativeHandle, true, 0, null, null, null);
+                hadActiveFingerContacts = false;
+            }
+            return true;
+        }
         switch (event.getActionMasked()) {
             case MotionEvent.ACTION_DOWN:
             case MotionEvent.ACTION_POINTER_DOWN:
             case MotionEvent.ACTION_MOVE:
+                hadActiveFingerContacts = event.getPointerCount() > 0;
                 sendPointerFrame(event);
                 break;
             case MotionEvent.ACTION_UP:
             case MotionEvent.ACTION_POINTER_UP:
+                hadActiveFingerContacts = (event.getPointerCount() - 1) > 0;
                 sendPointerFrameExcluding(event, event.getActionIndex());
                 break;
             case MotionEvent.ACTION_CANCEL:
+                hadActiveFingerContacts = false;
                 NativeBridge.touchFrame(nativeHandle, true, 0, null, null, null);
                 break;
             default:
