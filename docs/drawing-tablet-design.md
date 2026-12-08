@@ -1,7 +1,7 @@
 # DeskMate 数位板与数位屏模式设计文档（Drawing Tablet & Stylus Pen）
 
-> 状态：**一期已实现（Core / macOS Host / Windows Host / HarmonyOS NEXT 客户端代码已落地；待真机手写笔验收与二期 Android 端对齐）**
-> 适用范围：一期覆盖 `core/` 共享协议层、`apps/macos-host/`、`apps/windows-host/`、`apps/harmonyos-client/`；二期补齐 `apps/android-client/` 与进阶能力
+> 状态：**一期已实现（Core / macOS Host / Windows Host / HarmonyOS NEXT / Android 客户端代码已全端对齐落地；待真机手写笔验收，二期保留压感曲线与手笔并行双指画布手势）**
+> 适用范围：一期覆盖 `core/` 共享协议层、`apps/macos-host/`、`apps/windows-host/`、`apps/harmonyos-client/` 与 `apps/android-client/`；二期规划压感曲线自定义与双指并行手势
 > 关联文档：[docs/protocol.md](./protocol.md)、[docs/architecture.md](./architecture.md)、[docs/pro-display-design.md](./pro-display-design.md)、[docs/ui-design.md](./ui-design.md)
 
 ---
@@ -24,7 +24,7 @@
 - **手写笔最高优先级**：在扩展/镜像屏中，无论当前选择何种触控模式（包括虚拟妙控板相对模式），只要检测到手写笔即强制旁路走绝对坐标数位笔注入，并在笔活跃期间及抬笔后 **150 ms** 防抖窗口内屏蔽手指触控（基础防误触）。
 - **虚拟屏零残留**：切入纯数位板模式时主动销毁该设备虚拟扩展屏（与 `MirrorDisplay` 一致），确保原副屏窗口自动回收至物理主屏、光标不会滑入不可见区域；切回扩展副屏时按既有机制自动重建。
 - **物理屏保护与等比不畸变**：纯数位板模式绝不修改物理显示器分辨率；平板画布默认采用**等比居中映射（Force Proportions）**并绘出有效感应区淡边框，确保画圆不变椭圆，同时提供「铺满全屏（Stretch）」切换项。
-- **平板专属形态**：手机形态隐藏纯数位板模式入口（保留扩展屏/镜像/键鼠模式）；二期再补齐 Android 客户端、压感曲线自定义与笔手并行双指画布手势。
+- **平板专属形态**：手机形态隐藏纯数位板模式入口（保留扩展屏/镜像/键鼠模式）；二期再补齐压感曲线自定义与笔手并行双指画布手势（Android 端已在一期框架下完成 1:1 能力对齐）。
 
 ---
 

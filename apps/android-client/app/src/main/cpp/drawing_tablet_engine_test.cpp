@@ -1,0 +1,343 @@
+// Host-side contract test for Android ClientEngine DrawingTablet work mode,
+// TabletTargetInfo snapshot exposure, and PenInputEvent queuing / delivery.
+// Compiled with stub NDK headers by apps/common/tests/run_android_io_test.sh.
+
+#include "client_engine.hpp"
+
+#include "deskmate/clock.hpp"
+#include "deskmate/session.hpp"
+
+#include <android/native_window.h>
+
+#include <algorithm>
+#include <array>
+#include <cerrno>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <fcntl.h>
+#include <sys/socket.h>
+#include <thread>
+#include <unistd.h>
+#include <vector>
+
+struct ANativeWindow {
+  int dummy{0};
+};
+
+extern "C" void ANativeWindow_release(ANativeWindow*) {}
+
+namespace deskmate::android {
+
+AudioPlayer::~AudioPlayer() = default;
+bool AudioPlayer::open(std::uint32_t sample_rate_hz, std::uint8_t channels) {
+  sample_rate_hz_ = sample_rate_hz;
+  channels_ = channels;
+  return true;
+}
+void AudioPlayer::push(const std::uint8_t*, std::size_t) {}
+void AudioPlayer::reset_buffer() {}
+void AudioPlayer::close() {}
+
+VideoDecoder::VideoDecoder(int wake_fd) : wake_fd_(wake_fd) {}
+VideoDecoder::~VideoDecoder() = default;
+bool VideoDecoder::open(const DecoderConfig& config, ANativeWindow* window,
+                        std::string&, std::shared_ptr<Counters> counters) {
+  config_ = config;
+  window_ = window;
+  counters_ = std::move(counters);
+  width_.store(config.width, std::memory_order_relaxed);
+  height_.store(config.height, std::memory_order_relaxed);
+  open_.store(true, std::memory_order_release);
+  return true;
+}
+void VideoDecoder::close() {
+  open_.store(false, std::memory_order_release);
+  window_ = nullptr;
+}
+bool VideoDecoder::push(std::vector<std::uint8_t>, std::int64_t, bool keyframe) {
+  if (counters_ != nullptr) {
+    counters_->submitted.fetch_add(1, std::memory_order_relaxed);
+    if (keyframe || awaiting_keyframe_.load(std::memory_order_acquire)) {
+      awaiting_keyframe_.store(false, std::memory_order_release);
+      counters_->rendered.fetch_add(1, std::memory_order_relaxed);
+    }
+  }
+  return true;
+}
+VideoDecoder::Stats VideoDecoder::stats() const {
+  Stats s;
+  s.width = width_.load(std::memory_order_relaxed);
+  s.height = height_.load(std::memory_order_relaxed);
+  if (counters_ != nullptr) {
+    s.submitted = counters_->submitted.load(std::memory_order_relaxed);
+    s.rendered = counters_->rendered.load(std::memory_order_relaxed);
+    s.dropped = counters_->dropped.load(std::memory_order_relaxed);
+    s.errors = counters_->errors.load(std::memory_order_relaxed);
+  }
+  return s;
+}
+std::string VideoDecoder::last_error() const { return {}; }
+
+}  // namespace deskmate::android
+
+namespace {
+
+int failures = 0;
+
+#define CHECK(condition)                                                       \
+  do {                                                                         \
+    if (!(condition)) {                                                        \
+      std::fprintf(stderr, "%s:%d: CHECK failed: %s\n", __FILE__, __LINE__,    \
+                   #condition);                                                \
+      ++failures;                                                              \
+      return;                                                                  \
+    }                                                                          \
+  } while (false)
+
+class NonBlockingSocketIo final : public deskmate::protocol::ByteIo {
+ public:
+  explicit NonBlockingSocketIo(int fd) : fd_(fd) {
+    const int flags = ::fcntl(fd_, F_GETFL, 0);
+    if (flags >= 0) {
+      (void)::fcntl(fd_, F_SETFL, flags | O_NONBLOCK);
+    }
+  }
+
+  deskmate::protocol::IoResult read(
+      std::span<std::uint8_t> destination) override {
+    if (cancelled_.load(std::memory_order_acquire)) {
+      return {deskmate::protocol::IoStatus::Closed, 0};
+    }
+    const ssize_t n = ::read(fd_, destination.data(), destination.size());
+    if (n > 0) {
+      return {deskmate::protocol::IoStatus::Ok, static_cast<std::size_t>(n)};
+    }
+    if (n == 0) {
+      return {deskmate::protocol::IoStatus::Closed, 0};
+    }
+    if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+      return {deskmate::protocol::IoStatus::WouldBlock, 0};
+    }
+    return {deskmate::protocol::IoStatus::Error, 0};
+  }
+
+  deskmate::protocol::IoResult write(
+      std::span<const std::uint8_t> source) override {
+    if (cancelled_.load(std::memory_order_acquire)) {
+      return {deskmate::protocol::IoStatus::Closed, 0};
+    }
+    const ssize_t n = ::write(fd_, source.data(), source.size());
+    if (n >= 0) {
+      return {deskmate::protocol::IoStatus::Ok, static_cast<std::size_t>(n)};
+    }
+    if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+      return {deskmate::protocol::IoStatus::WouldBlock, 0};
+    }
+    return {deskmate::protocol::IoStatus::Error, 0};
+  }
+
+  void cancel() override { cancelled_.store(true, std::memory_order_release); }
+
+ private:
+  int fd_{-1};
+  std::atomic<bool> cancelled_{false};
+};
+
+bool approx(float a, float b, float eps = 1e-4F) {
+  return std::fabs(a - b) <= eps;
+}
+
+template <typename Pred>
+bool pump_until(deskmate::protocol::HostSession& host, Pred&& pred,
+                int timeout_ms = 3000) {
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+  while (std::chrono::steady_clock::now() < deadline) {
+    host.pump();
+    if (pred()) {
+      return true;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  return pred();
+}
+
+void test_work_mode_validation() {
+  deskmate::android::ClientEngine engine;
+  CHECK(!engine.set_work_mode(0));
+  CHECK(!engine.set_work_mode(5));
+  CHECK(!engine.set_work_mode(-1));
+  CHECK(engine.set_work_mode(1));
+  CHECK(engine.set_work_mode(2));
+  CHECK(engine.set_work_mode(3));
+  CHECK(engine.set_work_mode(4));
+}
+
+void test_pen_queue_overflow_accounting() {
+  deskmate::android::ClientEngine engine;
+  for (int i = 0; i < 260; ++i) {
+    const float coord = static_cast<float>(i) / 260.0F;
+    CHECK(engine.send_pen_input(
+        static_cast<std::uint8_t>(deskmate::protocol::PenPhase::Move),
+        static_cast<std::uint16_t>(deskmate::protocol::kPenFlagInRange |
+                                   deskmate::protocol::kPenFlagTipDown),
+        coord, coord, 0.5F, 5.0F, -5.0F, 0.0F));
+  }
+  const auto snap = engine.snapshot();
+  CHECK(snap.input_rejected == 4ULL);
+  CHECK(snap.input_events == 0ULL);
+}
+
+void test_live_engine_drawing_tablet_and_pen_flow() {
+  int sv[2]{-1, -1};
+  CHECK(::socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+  CHECK(sv[0] > 0 && sv[1] > 0);
+  const int cflags = ::fcntl(sv[0], F_GETFL, 0);
+  CHECK(cflags >= 0);
+  CHECK(::fcntl(sv[0], F_SETFL, cflags | O_NONBLOCK) == 0);
+
+  NonBlockingSocketIo host_io(sv[1]);
+  deskmate::protocol::SteadyClock clock;
+  deskmate::protocol::HostSessionConfig host_cfg;
+  host_cfg.video_stream_id = 1;
+  host_cfg.accept_device_resolution = true;
+  host_cfg.capabilities.encoders = {deskmate::protocol::VideoEncoder::H264};
+  host_cfg.capabilities.pixel_formats = {deskmate::protocol::PixelFormat::Nv12};
+  host_cfg.capabilities.resolutions = {{1920, 1200, 60}};
+  host_cfg.host_capabilities = deskmate::protocol::HostCapabilities{
+      deskmate::protocol::HostOs::MacOS,
+      deskmate::protocol::TrackpadBackend::NativeVirtualHid,
+      static_cast<std::uint16_t>(
+          deskmate::protocol::kInputCapHidKeyboard |
+          deskmate::protocol::kInputCapMirrorDisplay |
+          deskmate::protocol::kInputCapStylusPen)};
+
+  deskmate::protocol::HostSession host(host_io, clock, host_cfg);
+  host.set_mirror_available(true);
+  host.start();
+
+  ANativeWindow fake_window;
+  deskmate::android::ClientEngine engine;
+  std::string start_err;
+  CHECK(engine.start(sv[0], &fake_window, 1920, 1200, 60, start_err));
+
+  // Drive handshake to AwaitingInitialIdr / Streaming.
+  bool sent_idr = false;
+  const bool streaming = pump_until(host, [&]() {
+    if (!sent_idr &&
+        host.state() == deskmate::protocol::SessionState::Streaming) {
+      const std::array<std::uint8_t, 8> idr{0x00, 0x00, 0x00, 0x01,
+                                            0x65, 0x88, 0x80, 0x20};
+      (void)host.send_video_frame(idr, 1000ULL, true);
+      sent_idr = true;
+    }
+    return host.state() == deskmate::protocol::SessionState::Streaming &&
+           engine.snapshot().state == "streaming";
+  });
+  CHECK(streaming);
+  CHECK(host.peer_platform() == deskmate::protocol::ClientPlatform::Android);
+
+  const auto initial_snap = engine.snapshot();
+  CHECK(initial_snap.host_supports_stylus_pen);
+  CHECK(initial_snap.host_supports_mirror_display);
+  CHECK((initial_snap.input_capabilities &
+         deskmate::protocol::kInputCapStylusPen) != 0U);
+  CHECK(initial_snap.host_os == "macos");
+
+  // Host publishes target physical display dimensions for DrawingTablet mapping.
+  CHECK(host.send_tablet_target_info({0, 2560U, 1440U}) ==
+        deskmate::protocol::SessionCommandStatus::Ok);
+  CHECK(pump_until(host, [&]() {
+    const auto s = engine.snapshot();
+    return s.tablet_target_width == 2560U && s.tablet_target_height == 1440U;
+  }));
+
+  // Client switches into WorkMode::DrawingTablet (4).
+  CHECK(engine.set_work_mode(4));
+  CHECK(pump_until(host, [&]() {
+    return host.work_mode() == deskmate::protocol::WorkMode::DrawingTablet &&
+           engine.snapshot().work_mode == 4;
+  }));
+  CHECK(!host.capture_encoding_intent());
+
+  // Send a full pen lifecycle: HoverEnter -> Down -> Move -> Up -> HoverExit.
+  const std::uint16_t kHoverFlags = deskmate::protocol::kPenFlagInRange |
+                                    deskmate::protocol::kPenFlagDrawingTabletSurface;
+  const std::uint16_t kDrawFlags = kHoverFlags |
+                                   deskmate::protocol::kPenFlagTipDown |
+                                   deskmate::protocol::kPenFlagBarrelSecondary;
+  CHECK(engine.send_pen_input(
+      static_cast<std::uint8_t>(deskmate::protocol::PenPhase::HoverEnter),
+      kHoverFlags, 0.25F, 0.50F, 0.0F, 0.0F, 0.0F, 0.0F));
+  CHECK(engine.send_pen_input(
+      static_cast<std::uint8_t>(deskmate::protocol::PenPhase::Down),
+      kDrawFlags, 0.30F, 0.55F, 0.75F, 15.5F, -12.0F, 45.0F));
+  CHECK(engine.send_pen_input(
+      static_cast<std::uint8_t>(deskmate::protocol::PenPhase::Move),
+      kDrawFlags, 0.60F, 0.65F, 0.90F, 20.0F, -8.5F, 90.0F));
+  CHECK(engine.send_pen_input(
+      static_cast<std::uint8_t>(deskmate::protocol::PenPhase::Up),
+      kHoverFlags, 0.60F, 0.65F, 0.0F, 0.0F, 0.0F, 0.0F));
+  CHECK(engine.send_pen_input(
+      static_cast<std::uint8_t>(deskmate::protocol::PenPhase::HoverExit),
+      deskmate::protocol::kPenFlagDrawingTabletSurface, 0.60F, 0.65F, 0.0F,
+      0.0F, 0.0F, 0.0F));
+
+  std::vector<deskmate::protocol::PenInputEvent> received;
+  const bool got_all = pump_until(host, [&]() {
+    auto batch = host.take_pen_input_events();
+    received.insert(received.end(), batch.begin(), batch.end());
+    return received.size() >= 5;
+  });
+  CHECK(got_all);
+  CHECK(received.size() == 5U);
+  CHECK(received[0].phase == deskmate::protocol::PenPhase::HoverEnter);
+  CHECK(received[0].flags == kHoverFlags);
+  CHECK(approx(received[0].x, 0.25F) && approx(received[0].y, 0.50F));
+
+  CHECK(received[1].phase == deskmate::protocol::PenPhase::Down);
+  CHECK(received[1].flags == kDrawFlags);
+  CHECK(approx(received[1].pressure, 0.75F));
+  CHECK(approx(received[1].tilt_x, 15.5F));
+  CHECK(approx(received[1].tilt_y, -12.0F));
+  CHECK(approx(received[1].twist, 45.0F));
+
+  CHECK(received[2].phase == deskmate::protocol::PenPhase::Move);
+  CHECK(approx(received[2].pressure, 0.90F));
+  CHECK(received[3].phase == deskmate::protocol::PenPhase::Up);
+  CHECK(received[4].phase == deskmate::protocol::PenPhase::HoverExit);
+  CHECK(engine.snapshot().input_events >= 5ULL);
+
+  // Switch back to ExtendedDisplay.
+  CHECK(engine.set_work_mode(1));
+  CHECK(pump_until(host, [&]() {
+    return host.work_mode() == deskmate::protocol::WorkMode::ExtendedDisplay &&
+           engine.snapshot().work_mode == 1;
+  }));
+
+  engine.request_stop();
+  host_io.cancel();
+  ::shutdown(sv[0], SHUT_RDWR);
+  ::shutdown(sv[1], SHUT_RDWR);
+  engine.stop();
+  host.stop();
+  ::close(sv[0]);
+  ::close(sv[1]);
+}
+
+}  // namespace
+
+int main() {
+  test_work_mode_validation();
+  test_pen_queue_overflow_accounting();
+  test_live_engine_drawing_tablet_and_pen_flow();
+  if (failures != 0) {
+    std::fprintf(stderr, "%d Android drawing tablet engine test(s) failed\n",
+                 failures);
+    return 1;
+  }
+  std::puts("all Android drawing tablet engine tests passed");
+  return 0;
+}

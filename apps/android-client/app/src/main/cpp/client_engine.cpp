@@ -1180,7 +1180,11 @@ void ClientEngine::pump_session_step() {
 }
 
 void ClientEngine::worker_main() {
+#ifdef __APPLE__
+  (void)pthread_setname_np("dm-usb-worker");
+#else
   (void)pthread_setname_np(pthread_self(), "dm-usb-worker");
+#endif
   (void)setpriority(PRIO_PROCESS, 0, -8);
 
   {
