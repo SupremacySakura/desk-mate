@@ -835,7 +835,8 @@ bool ClientEngine::ensure_decoder() {
   config.height = profile->resolution.height;
   config.frame_rate =
       deskmate::protocol::decode_refresh_hz(profile->resolution.refresh_hz);
-  decoder_ = std::make_unique<VideoDecoder>();
+  decoder_ = std::make_unique<VideoDecoder>(
+      wake_fd_.load(std::memory_order_acquire));
   std::string error;
   if (!decoder_->open(config, window, error, std::move(counters))) {
     LOGE("decoder open failed: %s", error.c_str());
@@ -863,43 +864,52 @@ void ClientEngine::drain_video() {
     return;
   }
   auto frames = session_->take_video_frames();
-  if (frames.empty()) {
-    return;
-  }
-  std::uint32_t expected_stream_id = 0;
-  {
-    std::lock_guard lock(mutex_);
-    expected_stream_id = decoder_stream_id_;
-  }
-  const bool paused =
-      session_->state() == deskmate::protocol::SessionState::Paused;
-  std::uint64_t received = 0;
-  std::uint64_t pre_dropped = 0;
-  std::uint64_t pushed = 0;
+  if (!frames.empty()) {
+    std::uint32_t expected_stream_id = 0;
+    {
+      std::lock_guard lock(mutex_);
+      expected_stream_id = decoder_stream_id_;
+    }
+    const bool paused =
+        session_->state() == deskmate::protocol::SessionState::Paused;
+    std::uint64_t received = 0;
+    std::uint64_t pre_dropped = 0;
+    std::uint64_t pushed = 0;
 
-  for (auto& frame : frames) {
-    ++received;
-    if (paused || decoder_ == nullptr ||
-        (expected_stream_id != 0 &&
-         frame.header.video_stream_id != expected_stream_id)) {
-      ++pre_dropped;
-      continue;
+    for (auto& frame : frames) {
+      ++received;
+      if (paused || decoder_ == nullptr ||
+          (expected_stream_id != 0 &&
+           frame.header.video_stream_id != expected_stream_id)) {
+        ++pre_dropped;
+        continue;
+      }
+      const bool keyframe =
+          (frame.header.flags & deskmate::protocol::kFlagKeyFrame) != 0;
+      // VideoDecoder::push counts decoder-side drops in its own counters.
+      if (decoder_->push(std::move(frame.payload),
+                         static_cast<std::int64_t>(frame.header.timestamp_us),
+                         keyframe)) {
+        ++pushed;
+      }
     }
-    const bool keyframe =
-        (frame.header.flags & deskmate::protocol::kFlagKeyFrame) != 0;
-    // VideoDecoder::push counts decoder-side drops in its own counters.
-    if (decoder_->push(std::move(frame.payload),
-                       static_cast<std::int64_t>(frame.header.timestamp_us),
-                       keyframe)) {
-      ++pushed;
+    frames_received_.fetch_add(received, std::memory_order_relaxed);
+    if (pre_dropped > 0) {
+      frames_dropped_.fetch_add(pre_dropped, std::memory_order_relaxed);
+    }
+    if (pushed > 0) {
+      frames_.fetch_add(pushed, std::memory_order_relaxed);
     }
   }
-  frames_received_.fetch_add(received, std::memory_order_relaxed);
-  if (pre_dropped > 0) {
-    frames_dropped_.fetch_add(pre_dropped, std::memory_order_relaxed);
-  }
-  if (pushed > 0) {
-    frames_.fetch_add(pushed, std::memory_order_relaxed);
+  if (decoder_ != nullptr && decoder_->consume_keyframe_request() &&
+      session_->state() == deskmate::protocol::SessionState::Streaming &&
+      session_->work_mode() !=
+          deskmate::protocol::WorkMode::KeyboardTrackpad &&
+      session_->work_mode() != deskmate::protocol::WorkMode::DrawingTablet) {
+    if (session_->request_idr() ==
+        deskmate::protocol::SessionCommandStatus::Ok) {
+      wake_worker();
+    }
   }
 }
 

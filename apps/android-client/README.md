@@ -52,9 +52,9 @@ Android Studio 自带的 JBR，最后回退到 PATH 上可用的 `javac`。
 bash apps/common/tests/run_android_io_test.sh
 ```
 
-其中 `run_android_io_test.sh` 用宿主编译器验证配件 fd 语义：`POLLIN` 单次许可门控、单线程先 `write()`
+其中 `run_android_io_test.sh` 用宿主编译器验证配件 fd 语义（`POLLIN` 单次许可门控、单线程先 `write()`
 后单次 `read()` 顺序契约、大包 staging 切分、非阻塞部分写返回精确前缀、`POLLHUP` 挂断感知、
-会话重置与停止/取消快速唤醒（同时保留对可选异步读模式的契约覆盖）。NDK 编译仍需在装有 NDK 的机器上执行。
+会话重置与停止/取消快速唤醒，同时保留对可选异步读模式的契约覆盖）以及 `VideoDecoder` 的活跃 GOP 溢出保护、2 秒冷却 `request_idr` 触发与输入失败恢复契约。NDK 编译仍需在装有 NDK 的机器上执行。
 
 ## 结构
 
@@ -109,7 +109,7 @@ SVG 保持 24 × 24 viewBox 与 1.5 描边；生成器按实际显示尺寸补�
   `POLLIN`），且华为卓易通容器底层鸿蒙 `f_accessory` 驱动在无数据时忽略 `O_NONBLOCK` 阻塞
   `::read()`，双线程并发读写会互锁随后的 `::write(CLIENT_HELLO)`，导致会话卡死在
   `awaiting_prepare`。
-- 视频按协议最多 64 片、每片 12 KiB；解码器只在 `Streaming` 且收到首帧 IDR 后工作。
+- 视频按协议最多 64 片、每片 12 KiB；解码器只在 `Streaming` 且收到首帧 IDR 后工作。`VideoDecoder` 输入队列上限提升至 32 帧以平滑吸收突发包，队列满时禁止 `pop_front()` 破坏活跃 GOP 参考链，而是置位 `awaiting_keyframe_` 并丢弃后续 P 帧，同时按 2 秒冷却通过 `consume_keyframe_request()` 驱动 `ClientEngine` 在 `Streaming`（非键鼠模式）下按需调用 `DeviceSession::request_idr()` 并唤醒发送；`AMediaCodec_queueInputBuffer` 失败或输入缓冲异常时同样触发该冷却恢复，避免长 GOP 下画面冻结或花屏。
 - `ANativeWindow_fromSurface` 的引用由 `ClientEngine` 在 worker 线程接管；Surface
   重建时先关闭解码器再释放旧窗口，USB 会话保持不断开。
 - 触控按整个 `MotionEvent` 快照转发（`NativeBridge.touchFrame`），
