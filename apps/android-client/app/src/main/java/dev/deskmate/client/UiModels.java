@@ -41,7 +41,8 @@ final class UiModels {
         DIAGNOSTICS,
         ABOUT,
         DISPLAY,
-        KEYBOARD
+        KEYBOARD,
+        DRAWING_TABLET
     }
 
     enum SettingsCategory {
@@ -131,6 +132,7 @@ final class UiModels {
     static final String WORK_MODE_EXTEND_DISPLAY = "extend_display";
     static final String WORK_MODE_MIRROR_DISPLAY = "mirror_display";
     static final String WORK_MODE_KEYBOARD_TRACKPAD = "keyboard_trackpad";
+    static final String WORK_MODE_DRAWING_TABLET = "drawing_tablet";
 
     static final class WorkModeItem {
         final String id;
@@ -362,7 +364,18 @@ final class UiModels {
             boolean disconnected,
             boolean isPhone,
             boolean hostSupportsMirrorDisplay) {
-        final List<WorkModeItem> list = new ArrayList<>(3);
+        return buildWorkModesForState(
+            linkState, frameReady, disconnected, isPhone, hostSupportsMirrorDisplay, true);
+    }
+
+    static List<WorkModeItem> buildWorkModesForState(
+            AccessoryLink.State linkState,
+            boolean frameReady,
+            boolean disconnected,
+            boolean isPhone,
+            boolean hostSupportsMirrorDisplay,
+            boolean hostSupportsStylusPen) {
+        final List<WorkModeItem> list = new ArrayList<>(4);
         String dispTag = "默认推荐";
         String dispDesc = "独立扩展桌面 · 支持触控与音频同步";
         if (linkState == AccessoryLink.State.ERROR) {
@@ -413,6 +426,27 @@ final class UiModels {
             WORK_MODE_KEYBOARD_TRACKPAD, "键盘与触控板",
             "上键盘下触控板 · 低功耗键鼠输入与多指手势", kbTag,
             R.drawable.ic_quiet_touch, false, true));
+
+        if (!isPhone) {
+            String tabTag = "待连接";
+            String tabDesc = "压感与倾斜手写画板 · 暗色画布与侧边快捷键";
+            boolean tabAvail = true;
+            if (linkState == AccessoryLink.State.ERROR) {
+                tabTag = "需重试";
+            } else if (disconnected) {
+                tabTag = "重连可用";
+            } else if (linkState == AccessoryLink.State.CONNECTED && !hostSupportsStylusPen) {
+                tabTag = "需更新主机";
+                tabDesc = "请升级电脑端桌伴至最新版本以启用数位板模式";
+                tabAvail = false;
+            } else if (linkState == AccessoryLink.State.CONNECTED) {
+                tabTag = "绘画模式";
+            }
+            list.add(new WorkModeItem(
+                WORK_MODE_DRAWING_TABLET, "数位板",
+                tabDesc, tabTag,
+                R.drawable.ic_quiet_touch, false, tabAvail));
+        }
         return list;
     }
 

@@ -154,8 +154,19 @@ final class DeviceLayout {
 
     static int preferredOrientationForPage(boolean isPhone, boolean inDisplay,
                                            String orientationMode, boolean inKeyboard) {
+        return preferredOrientationForPage(isPhone, inDisplay, orientationMode, inKeyboard, false);
+    }
+
+    static int preferredOrientationForPage(boolean isPhone, boolean inDisplay,
+                                           String orientationMode, boolean inKeyboard,
+                                           boolean inDrawingTablet) {
         if (inKeyboard) {
             return ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE;
+        }
+        if (inDrawingTablet) {
+            return isPhone
+                ? ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                : ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED;
         }
         if (!inDisplay) {
             return isPhone
@@ -574,15 +585,24 @@ final class DeviceLayout {
         applyWindowPresentation(activity, isPhone, inDisplay, orientationMode, false);
     }
 
-    @SuppressWarnings("deprecation")
     static void applyWindowPresentation(Activity activity, boolean isPhone,
                                         boolean inDisplay, String orientationMode,
                                         boolean inKeyboard) {
+        applyWindowPresentation(activity, isPhone, inDisplay, orientationMode, inKeyboard, false);
+    }
+
+    @SuppressWarnings("deprecation")
+    static void applyWindowPresentation(Activity activity, boolean isPhone,
+                                        boolean inDisplay, String orientationMode,
+                                        boolean inKeyboard, boolean inDrawingTablet) {
         final Window window = activity.getWindow();
         if (window == null) {
             return;
         }
-        final boolean immersive = inDisplay || inKeyboard;
+        final boolean immersive = inDisplay || inKeyboard || inDrawingTablet;
+        final int immersiveBarColor = inDrawingTablet
+            ? 0xFF07090D
+            : (inKeyboard ? StudioDrawables.palette(activity).canvas : Color.BLACK);
         final StudioDrawables.Palette p = StudioDrawables.palette(activity);
         if (Build.VERSION.SDK_INT >= 30) {
             window.setDecorFitsSystemWindows(false);
@@ -595,8 +615,8 @@ final class DeviceLayout {
                     controller.setSystemBarsAppearance(0,
                         WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
                             | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS);
-                    window.setStatusBarColor(inKeyboard ? p.canvas : Color.BLACK);
-                    window.setNavigationBarColor(inKeyboard ? p.canvas : Color.BLACK);
+                    window.setStatusBarColor(immersiveBarColor);
+                    window.setNavigationBarColor(immersiveBarColor);
                 } else {
                     controller.show(WindowInsets.Type.systemBars());
                     final int lightAppearance = p.dark
@@ -621,8 +641,8 @@ final class DeviceLayout {
                         | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
                         | View.SYSTEM_UI_FLAG_FULLSCREEN
                         | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
-                window.setStatusBarColor(inKeyboard ? p.canvas : Color.BLACK);
-                window.setNavigationBarColor(inKeyboard ? p.canvas : Color.BLACK);
+                window.setStatusBarColor(immersiveBarColor);
+                window.setNavigationBarColor(immersiveBarColor);
             } else {
                 int flags = View.SYSTEM_UI_FLAG_LAYOUT_STABLE
                     | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
@@ -640,7 +660,7 @@ final class DeviceLayout {
         }
 
         final int targetOrientation = preferredOrientationForPage(
-            isPhone, inDisplay, orientationMode, inKeyboard);
+            isPhone, inDisplay, orientationMode, inKeyboard, inDrawingTablet);
         if (activity.getRequestedOrientation() != targetOrientation) {
             activity.setRequestedOrientation(targetOrientation);
         }

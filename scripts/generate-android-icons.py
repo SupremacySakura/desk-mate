@@ -67,6 +67,10 @@ DEFAULT_ICONS = (
     "more",
     "power",
     "touch",
+    "check",
+    "copy",
+    "edit",
+    "trash",
 )
 
 # Settings categories are the primary navigation hierarchy on tablets and
