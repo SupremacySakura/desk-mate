@@ -379,6 +379,66 @@ void test_sync_staging_splits_large_packet_without_extra_read() {
   CHECK(blocked.status == deskmate::protocol::IoStatus::WouldBlock);
 }
 
+void test_cancel_blocks_sync_read_even_with_pollin_permit() {
+  Pipe pipe;
+  CHECK(pipe.read_fd >= 0);
+  deskmate::android::AccessoryIo io(pipe.read_fd);
+
+  const std::array<std::uint8_t, 4> payload{0x11, 0x22, 0x33, 0x44};
+  CHECK(::write(pipe.write_fd, payload.data(), payload.size()) == 4);
+
+  pollfd fd{pipe.read_fd, POLLIN, 0};
+  CHECK(::poll(&fd, 1, 1000) > 0);
+  io.note_poll(fd.revents);
+  io.cancel();
+
+  std::array<std::uint8_t, 16> buffer{};
+  const auto res = io.read(buffer);
+  CHECK(res.status == deskmate::protocol::IoStatus::Closed);
+  CHECK(res.bytes == 0U);
+  const auto stats = io.stats();
+  CHECK(stats.bytes_read == 0U);
+  CHECK(stats.read_would_block == 0U);
+  CHECK(stats.read_errors == 0U);
+
+  // note_poll(POLLIN) after cancel() must still return Closed without reading.
+  io.note_poll(POLLIN);
+  const auto after_repoll = io.read(buffer);
+  CHECK(after_repoll.status == deskmate::protocol::IoStatus::Closed);
+  CHECK(after_repoll.bytes == 0U);
+
+  // Confirm the underlying fd was never read by AccessoryIo::read().
+  std::array<std::uint8_t, 4> raw{};
+  CHECK(::read(pipe.read_fd, raw.data(), raw.size()) == 4);
+  CHECK(std::equal(payload.begin(), payload.end(), raw.begin()));
+}
+
+void test_sync_eof_zero_bytes_updates_stats() {
+  Pipe pipe;
+  CHECK(pipe.read_fd >= 0);
+  deskmate::android::AccessoryIo io(pipe.read_fd);
+
+  pipe.close_write();
+  // Simulate POLLIN-only permit without POLLHUP while ::read() returns 0.
+  io.note_poll(POLLIN);
+  std::array<std::uint8_t, 16> buffer{};
+  const auto wb = io.read(buffer);
+  CHECK(wb.status == deskmate::protocol::IoStatus::WouldBlock);
+  CHECK(wb.bytes == 0U);
+  CHECK(io.stats().read_would_block == 1U);
+  CHECK(io.stats().bytes_read == 0U);
+  CHECK(io.stats().read_errors == 0U);
+
+  // When hung_up() is set via POLLHUP, ::read() == 0 reports Closed without
+  // incrementing read_would_block.
+  io.note_poll(POLLIN | POLLHUP);
+  CHECK(io.hung_up());
+  const auto closed = io.read(buffer);
+  CHECK(closed.status == deskmate::protocol::IoStatus::Closed);
+  CHECK(closed.bytes == 0U);
+  CHECK(io.stats().read_would_block == 1U);
+}
+
 }  // namespace
 
 int main() {
@@ -391,6 +451,8 @@ int main() {
   test_async_reader_reset_for_new_session();
   test_sync_write_before_single_read_and_permit_exhaustion();
   test_sync_staging_splits_large_packet_without_extra_read();
+  test_cancel_blocks_sync_read_even_with_pollin_permit();
+  test_sync_eof_zero_bytes_updates_stats();
   if (failures != 0) {
     std::fprintf(stderr, "%d Android I/O test(s) failed\n", failures);
     return 1;

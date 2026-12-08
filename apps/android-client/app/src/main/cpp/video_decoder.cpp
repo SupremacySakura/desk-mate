@@ -224,12 +224,18 @@ bool VideoDecoder::push(std::vector<std::uint8_t> access_unit,
   if (!keyframe && awaiting_keyframe_.load(std::memory_order_acquire)) {
     // Feeding a P-frame before the first IDR produces no output and can
     // wedge some decoders; drop it instead.
+    if (last_idr_request_ns_.load(std::memory_order_relaxed) != 0) {
+      request_keyframe_if_cooled(now_ns);
+    }
     counters_->dropped.fetch_add(1, std::memory_order_relaxed);
     return false;
   }
   {
     std::lock_guard lock(mutex_);
     if (!keyframe && awaiting_keyframe_.load(std::memory_order_acquire)) {
+      if (last_idr_request_ns_.load(std::memory_order_relaxed) != 0) {
+        request_keyframe_if_cooled(now_ns);
+      }
       counters_->dropped.fetch_add(1, std::memory_order_relaxed);
       return false;
     }
@@ -323,6 +329,8 @@ void VideoDecoder::input_loop() {
       }
       counters_->errors.fetch_add(1, std::memory_order_relaxed);
       counters_->dropped.fetch_add(1, std::memory_order_relaxed);
+      awaiting_keyframe_.store(true, std::memory_order_release);
+      request_keyframe_if_cooled(monotonic_now_ns());
       set_error("AMediaCodec_dequeueInputBuffer failed: " +
                 std::to_string(index));
       std::this_thread::sleep_for(std::chrono::milliseconds(2));

@@ -901,11 +901,13 @@ void ClientEngine::drain_video() {
       frames_.fetch_add(pushed, std::memory_order_relaxed);
     }
   }
-  if (decoder_ != nullptr && decoder_->consume_keyframe_request() &&
+  if (decoder_ != nullptr &&
+      session_ != nullptr &&
       session_->state() == deskmate::protocol::SessionState::Streaming &&
       session_->work_mode() !=
           deskmate::protocol::WorkMode::KeyboardTrackpad &&
-      session_->work_mode() != deskmate::protocol::WorkMode::DrawingTablet) {
+      session_->work_mode() != deskmate::protocol::WorkMode::DrawingTablet &&
+      decoder_->consume_keyframe_request()) {
     if (session_->request_idr() ==
         deskmate::protocol::SessionCommandStatus::Ok) {
       wake_worker();
@@ -1247,6 +1249,9 @@ void ClientEngine::worker_main() {
           {io_->wake_fd(), POLLIN, 0},
       };
       const int ready = ::poll(fds, 2, kb_mode ? 8 : 16);
+      if (stop_requested_.load(std::memory_order_acquire)) {
+        break;
+      }
       if (ready < 0 && errno != EINTR) {
         is_io_failure = true;
         break;

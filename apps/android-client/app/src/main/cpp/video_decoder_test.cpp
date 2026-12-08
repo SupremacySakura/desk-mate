@@ -41,6 +41,7 @@ struct RecordedInput {
 
 struct FakeCodecState {
   std::atomic<bool> stall_input{false};
+  std::atomic<bool> fail_next_dequeue{false};
   std::atomic<bool> fail_next_queue{false};
   std::atomic<bool> small_next_buffer{false};
   std::atomic<int> emit_output_count{0};
@@ -52,6 +53,7 @@ struct FakeCodecState {
 
   void reset() {
     stall_input.store(false);
+    fail_next_dequeue.store(false);
     fail_next_queue.store(false);
     small_next_buffer.store(false);
     emit_output_count.store(0);
@@ -132,6 +134,9 @@ media_status_t AMediaCodec_delete(AMediaCodec* codec) {
 
 ssize_t AMediaCodec_dequeueInputBuffer(AMediaCodec*, int64_t timeoutUs) {
   g_codec.dequeue_calls.fetch_add(1, std::memory_order_acq_rel);
+  if (g_codec.fail_next_dequeue.exchange(false, std::memory_order_acq_rel)) {
+    return -10000;
+  }
   if (g_codec.stall_input.load(std::memory_order_acquire)) {
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
     return AMEDIACODEC_INFO_TRY_AGAIN_LATER;
@@ -420,12 +425,108 @@ void test_input_error_triggers_keyframe_request_and_close_resets() {
   CHECK(!decoder.consume_keyframe_request());
 }
 
+void test_dequeue_error_triggers_awaiting_keyframe_and_idr_request() {
+  g_codec.reset();
+  WakePipe wake;
+  CHECK(wake.write_fd >= 0);
+
+  deskmate::android::VideoDecoder decoder(wake.write_fd);
+  deskmate::android::DecoderConfig cfg{"video/avc", 1920, 1080, 60.0};
+  ANativeWindow window;
+  std::string error;
+  CHECK(decoder.open(cfg, &window, error));
+
+  CHECK(decoder.push(make_au(0x01), 10, true));
+  CHECK(wait_until([] { return input_count() == 1; }));
+
+  // Non-TRY_AGAIN negative return from dequeueInputBuffer drops the frame,
+  // sets awaiting_keyframe_, and triggers a cooled IDR request.
+  g_codec.fail_next_dequeue.store(true, std::memory_order_release);
+  CHECK(decoder.push(make_au(0x02), 11, false));
+  CHECK(wait_until([&] { return decoder.stats().errors == 1; }));
+  CHECK(decoder.stats().dropped == 1);
+  CHECK(wake.drain());
+  CHECK(decoder.consume_keyframe_request());
+
+  // Subsequent P-frame while awaiting_keyframe_ must be dropped without sending
+  // a duplicate IDR request during the 2s cooldown.
+  CHECK(!decoder.push(make_au(0x03), 12, false));
+  CHECK(decoder.stats().dropped == 2);
+  CHECK(!decoder.consume_keyframe_request());
+
+  // Recovery keyframe clears awaiting_keyframe_ and resumes decoding.
+  CHECK(decoder.push(make_au(0x04), 20, true));
+  CHECK(decoder.push(make_au(0x05), 21, false));
+  CHECK(wait_until([] { return input_count() == 3; }));
+
+  decoder.close();
+}
+
+void test_recovery_pframe_retries_idr_request_after_cooldown() {
+  g_codec.reset();
+  WakePipe wake;
+  CHECK(wake.write_fd >= 0);
+
+  deskmate::android::VideoDecoder decoder(wake.write_fd);
+  deskmate::android::DecoderConfig cfg{"video/avc", 1920, 1080, 60.0};
+  ANativeWindow window;
+  std::string error;
+  CHECK(decoder.open(cfg, &window, error));
+
+  // Initial open() before any IDR/recovery must NOT emit keyframe requests.
+  CHECK(!decoder.push(make_au(0x10), 1, false));
+  CHECK(!decoder.consume_keyframe_request());
+  CHECK(!wake.drain());
+
+  // Decode I0, stall input_loop, and fill the 32-frame queue to trigger overflow.
+  CHECK(decoder.push(make_au(0x01), 100, true));
+  CHECK(wait_until([] { return input_count() == 1; }));
+  g_codec.dequeue_calls.store(0, std::memory_order_release);
+  g_codec.stall_input.store(true, std::memory_order_release);
+  CHECK(decoder.push(make_au(0x01), 101, false));
+  CHECK(wait_until([] {
+    return g_codec.dequeue_calls.load(std::memory_order_acquire) >= 1;
+  }));
+  for (int i = 2; i <= 33; ++i) {
+    CHECK(decoder.push(make_au(static_cast<std::uint8_t>(i)), 100 + i, false));
+  }
+
+  // Overflow sets awaiting_keyframe_ and emits the initial recovery IDR request.
+  CHECK(!decoder.push(make_au(0x70), 134, false));
+  CHECK(wake.drain());
+  CHECK(decoder.consume_keyframe_request());
+
+  // Un-stall so queued GOP finishes; decoder remains awaiting_keyframe_.
+  g_codec.stall_input.store(false, std::memory_order_release);
+  CHECK(wait_until([] { return input_count() == 34; }));
+
+  // Within the 2s cooldown, incoming P-frames must not re-trigger IDR request.
+  CHECK(!decoder.push(make_au(0x71), 135, false));
+  CHECK(!decoder.consume_keyframe_request());
+  CHECK(!wake.drain());
+
+  // After the 2s cooldown elapses without an IDR arriving, the next P-frame
+  // while awaiting_keyframe_ must trigger a fallback IDR request retry.
+  std::this_thread::sleep_for(std::chrono::milliseconds(2050));
+  CHECK(!decoder.push(make_au(0x72), 136, false));
+  CHECK(wake.drain());
+  CHECK(decoder.consume_keyframe_request());
+
+  // Subsequent P-frame within the new cooldown window does not duplicate.
+  CHECK(!decoder.push(make_au(0x73), 137, false));
+  CHECK(!decoder.consume_keyframe_request());
+
+  decoder.close();
+}
+
 }  // namespace
 
 int main() {
   test_overflow_preserves_gop_and_requests_idr_with_cooldown();
   test_keyframe_clears_long_backlog_and_pending_idr_request();
   test_input_error_triggers_keyframe_request_and_close_resets();
+  test_dequeue_error_triggers_awaiting_keyframe_and_idr_request();
+  test_recovery_pframe_retries_idr_request_after_cooldown();
   if (failures != 0) {
     std::fprintf(stderr, "%d video decoder test(s) failed\n", failures);
     return 1;

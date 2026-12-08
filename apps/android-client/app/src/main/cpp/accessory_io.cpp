@@ -382,6 +382,9 @@ deskmate::protocol::IoResult AccessoryIo::read(
     return {deskmate::protocol::IoStatus::WouldBlock, 0};
   }
 
+  if (cancelled_.load(std::memory_order_acquire)) {
+    return {deskmate::protocol::IoStatus::Closed, 0};
+  }
   {
     std::lock_guard lock(mutex_);
     if (staged_offset_ < staged_length_) {
@@ -406,6 +409,9 @@ deskmate::protocol::IoResult AccessoryIo::read(
   read_permits_.fetch_sub(1, std::memory_order_acq_rel);
 
   for (;;) {
+    if (cancelled_.load(std::memory_order_acquire)) {
+      return {deskmate::protocol::IoStatus::Closed, 0};
+    }
     const std::size_t attempt = read_size_.load(std::memory_order_relaxed);
     const bool direct = destination.size() >= attempt;
     if (!direct) {
@@ -439,6 +445,7 @@ deskmate::protocol::IoResult AccessoryIo::read(
       if (hung_up_.load(std::memory_order_acquire)) {
         return {deskmate::protocol::IoStatus::Closed, 0};
       }
+      read_would_block_.fetch_add(1, std::memory_order_relaxed);
       return {deskmate::protocol::IoStatus::WouldBlock, 0};
     }
     const int error = errno;

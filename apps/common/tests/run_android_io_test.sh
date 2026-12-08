@@ -91,7 +91,7 @@ AMediaFormat* AMediaCodec_getOutputFormat(AMediaCodec*);
 #endif
 EOF
 
-clang++ -std=c++20 -Wall -Wextra -Wpedantic -Werror \
+clang++ -std=c++20 -Wall -Wextra -Wpedantic -Werror -pthread \
   -I"$ROOT/core/include" \
   -I"$ROOT/apps/common/include" \
   -I"$ROOT/apps/android-client/app/src/main/cpp" \
@@ -102,7 +102,7 @@ clang++ -std=c++20 -Wall -Wextra -Wpedantic -Werror \
 
 "$BUILD/android-io-tests"
 
-clang++ -std=c++20 -Wall -Wextra -Wpedantic -Werror \
+clang++ -std=c++20 -Wall -Wextra -Wpedantic -Werror -pthread \
   -I"$ROOT/core/include" \
   -I"$ROOT/apps/common/include" \
   -I"$ROOT/apps/android-client/app/src/main/cpp" \
