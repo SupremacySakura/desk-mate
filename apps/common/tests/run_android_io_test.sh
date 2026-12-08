@@ -8,16 +8,90 @@ mkdir -p "$BUILD"
 cat > "$BUILD/android_log_stub.h" <<'EOF'
 #pragma once
 #define ANDROID_LOG_INFO 4
+#define ANDROID_LOG_WARN 5
 #define ANDROID_LOG_ERROR 6
 static inline int __android_log_print(int, const char*, const char*, ...) {
   return 0;
 }
 EOF
 
-mkdir -p "$BUILD/android_stub/android"
+mkdir -p "$BUILD/android_stub/android" "$BUILD/android_stub/media"
 cp "$BUILD/android_log_stub.h" "$BUILD/android_stub/android/log.h"
 
-clang++ -std=c++20 -Wall -Wextra -Wpedantic -Werror \
+cat > "$BUILD/android_stub/android/native_window.h" <<'EOF'
+#pragma once
+struct ANativeWindow;
+EOF
+
+cat > "$BUILD/android_stub/media/NdkMediaCodec.h" <<'EOF'
+#pragma once
+#include <cstddef>
+#include <cstdint>
+#include <sys/types.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+struct ANativeWindow;
+struct AMediaCodec;
+struct AMediaFormat;
+
+typedef int media_status_t;
+constexpr media_status_t AMEDIA_OK = 0;
+
+struct AMediaCodecBufferInfo {
+  int32_t offset;
+  int32_t size;
+  int64_t presentationTimeUs;
+  uint32_t flags;
+};
+
+constexpr const char* AMEDIAFORMAT_KEY_MIME = "mime";
+constexpr const char* AMEDIAFORMAT_KEY_WIDTH = "width";
+constexpr const char* AMEDIAFORMAT_KEY_HEIGHT = "height";
+constexpr const char* AMEDIAFORMAT_KEY_MAX_INPUT_SIZE = "max-input-size";
+constexpr const char* AMEDIAFORMAT_KEY_FRAME_RATE = "frame-rate";
+
+constexpr uint32_t AMEDIACODEC_BUFFER_FLAG_KEY_FRAME = 1;
+constexpr uint32_t AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM = 4;
+
+constexpr ssize_t AMEDIACODEC_INFO_TRY_AGAIN_LATER = -1;
+constexpr ssize_t AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED = -2;
+constexpr ssize_t AMEDIACODEC_INFO_OUTPUT_BUFFERS_CHANGED = -3;
+
+AMediaFormat* AMediaFormat_new();
+void AMediaFormat_delete(AMediaFormat*);
+void AMediaFormat_setString(AMediaFormat*, const char*, const char*);
+void AMediaFormat_setInt32(AMediaFormat*, const char*, int32_t);
+bool AMediaFormat_getInt32(AMediaFormat*, const char*, int32_t*);
+
+AMediaCodec* AMediaCodec_createDecoderByType(const char*);
+media_status_t AMediaCodec_configure(AMediaCodec*, const AMediaFormat*,
+                                     ANativeWindow*, void*, uint32_t);
+media_status_t AMediaCodec_start(AMediaCodec*);
+media_status_t AMediaCodec_stop(AMediaCodec*);
+media_status_t AMediaCodec_delete(AMediaCodec*);
+ssize_t AMediaCodec_dequeueInputBuffer(AMediaCodec*, int64_t timeoutUs);
+uint8_t* AMediaCodec_getInputBuffer(AMediaCodec*, size_t idx, size_t* out_size);
+media_status_t AMediaCodec_queueInputBuffer(AMediaCodec*, size_t idx,
+                                          off_t offset, size_t size,
+                                          uint64_t time, uint32_t flags);
+ssize_t AMediaCodec_dequeueOutputBuffer(AMediaCodec*,
+                                        AMediaCodecBufferInfo* info,
+                                        int64_t timeoutUs);
+media_status_t AMediaCodec_releaseOutputBufferAtTime(AMediaCodec*, size_t idx,
+                                                     int64_t timestampNs);
+media_status_t AMediaCodec_releaseOutputBuffer(AMediaCodec*, size_t idx,
+                                               bool render);
+AMediaFormat* AMediaCodec_getOutputFormat(AMediaCodec*);
+
+#ifdef __cplusplus
+}
+#endif
+EOF
+
+clang++ -std=c++20 -Wall -Wextra -Wpedantic -Werror -pthread \
   -I"$ROOT/core/include" \
   -I"$ROOT/apps/common/include" \
   -I"$ROOT/apps/android-client/app/src/main/cpp" \
@@ -27,3 +101,14 @@ clang++ -std=c++20 -Wall -Wextra -Wpedantic -Werror \
   -o "$BUILD/android-io-tests"
 
 "$BUILD/android-io-tests"
+
+clang++ -std=c++20 -Wall -Wextra -Wpedantic -Werror -pthread \
+  -I"$ROOT/core/include" \
+  -I"$ROOT/apps/common/include" \
+  -I"$ROOT/apps/android-client/app/src/main/cpp" \
+  -I"$BUILD/android_stub" \
+  "$ROOT/apps/android-client/app/src/main/cpp/video_decoder_test.cpp" \
+  "$ROOT/apps/android-client/app/src/main/cpp/video_decoder.cpp" \
+  -o "$BUILD/android-video-decoder-tests"
+
+"$BUILD/android-video-decoder-tests"

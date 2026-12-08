@@ -41,7 +41,7 @@ class VideoDecoder {
     std::atomic<std::int64_t> decode_avg_us{-1};
   };
 
-  VideoDecoder();
+  explicit VideoDecoder(int wake_fd = -1);
   ~VideoDecoder();
 
   VideoDecoder(const VideoDecoder&) = delete;
@@ -53,6 +53,9 @@ class VideoDecoder {
   void close();
   bool push(std::vector<std::uint8_t> access_unit, std::int64_t pts_us,
             bool keyframe);
+  [[nodiscard]] bool consume_keyframe_request() {
+    return needs_keyframe_request_.exchange(false, std::memory_order_acq_rel);
+  }
 
   struct Stats {
     std::uint64_t submitted{};
@@ -85,8 +88,10 @@ class VideoDecoder {
                  std::string& error);
   void input_loop();
   void output_loop();
+  void request_keyframe_if_cooled(std::int64_t now_ns);
   void set_error(std::string message);
 
+  int wake_fd_{-1};
   mutable std::mutex mutex_;
   std::condition_variable cv_;
   std::thread input_thread_;
@@ -104,6 +109,8 @@ class VideoDecoder {
   std::deque<std::pair<std::int64_t, std::int64_t>> inflight_pts_ns_;
   // MediaCodec emits nothing until it sees an IDR after configure/flush.
   std::atomic<bool> awaiting_keyframe_{true};
+  std::atomic<bool> needs_keyframe_request_{false};
+  std::atomic<std::int64_t> last_idr_request_ns_{0};
   std::shared_ptr<Counters> counters_;
   std::atomic<std::int32_t> width_{0};
   std::atomic<std::int32_t> height_{0};

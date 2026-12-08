@@ -3,6 +3,7 @@
 #include <android/log.h>
 #include <pthread.h>
 #include <sys/resource.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <chrono>
@@ -18,7 +19,23 @@
 namespace deskmate::android {
 namespace {
 
-constexpr std::size_t kMaxQueued = 12;
+constexpr std::size_t kMaxQueued = 32;
+constexpr std::int64_t kMinIdrRequestIntervalNs = 2'000'000'000LL;
+
+std::int64_t monotonic_now_ns() {
+  struct timespec ts{};
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return static_cast<std::int64_t>(ts.tv_sec) * 1'000'000'000LL +
+         static_cast<std::int64_t>(ts.tv_nsec);
+}
+
+void set_thread_name(const char* name) {
+#if defined(__APPLE__)
+  (void)pthread_setname_np(name);
+#else
+  (void)pthread_setname_np(pthread_self(), name);
+#endif
+}
 
 AMediaFormat* build_format(const DecoderConfig& config,
                            bool low_latency_hints) {
@@ -46,14 +63,32 @@ AMediaFormat* build_format(const DecoderConfig& config,
 
 }  // namespace
 
-VideoDecoder::VideoDecoder()
-    : counters_(std::make_shared<Counters>()) {}
+VideoDecoder::VideoDecoder(int wake_fd)
+    : wake_fd_(wake_fd), counters_(std::make_shared<Counters>()) {}
 
 VideoDecoder::~VideoDecoder() { close(); }
 
 void VideoDecoder::set_error(std::string message) {
   std::lock_guard lock(error_mutex_);
   error_ = std::move(message);
+}
+
+void VideoDecoder::request_keyframe_if_cooled(std::int64_t now_ns) {
+  const std::int64_t stamp = std::max<std::int64_t>(1, now_ns);
+  std::int64_t last = last_idr_request_ns_.load(std::memory_order_relaxed);
+  while (last == 0 || stamp - last >= kMinIdrRequestIntervalNs) {
+    if (last_idr_request_ns_.compare_exchange_weak(
+            last, stamp, std::memory_order_acq_rel,
+            std::memory_order_relaxed)) {
+      needs_keyframe_request_.store(true, std::memory_order_release);
+      if (wake_fd_ >= 0) {
+        const std::uint64_t value = 1;
+        const ssize_t written = ::write(wake_fd_, &value, sizeof(value));
+        (void)written;
+      }
+      break;
+    }
+  }
 }
 
 bool VideoDecoder::open(const DecoderConfig& config, ANativeWindow* window,
@@ -70,6 +105,8 @@ bool VideoDecoder::open(const DecoderConfig& config, ANativeWindow* window,
     return false;
   }
   awaiting_keyframe_.store(true, std::memory_order_release);
+  needs_keyframe_request_.store(false, std::memory_order_release);
+  last_idr_request_ns_.store(0, std::memory_order_release);
   stop_.store(false, std::memory_order_release);
   open_.store(true, std::memory_order_release);
   input_thread_ = std::thread([this] { input_loop(); });
@@ -122,6 +159,8 @@ bool VideoDecoder::configure(const DecoderConfig& config, ANativeWindow* window,
   last_render_target_ns_ = 0;
   last_push_ns_.store(0, std::memory_order_relaxed);
   win_push_max_ns_.store(0, std::memory_order_relaxed);
+  needs_keyframe_request_.store(false, std::memory_order_release);
+  last_idr_request_ns_.store(0, std::memory_order_release);
   {
     std::lock_guard lock(timing_mutex_);
     inflight_pts_ns_.clear();
@@ -162,6 +201,8 @@ void VideoDecoder::close() {
   }
   window_ = nullptr;
   last_render_target_ns_ = 0;
+  needs_keyframe_request_.store(false, std::memory_order_release);
+  last_idr_request_ns_.store(0, std::memory_order_release);
 }
 
 bool VideoDecoder::push(std::vector<std::uint8_t> access_unit,
@@ -169,12 +210,8 @@ bool VideoDecoder::push(std::vector<std::uint8_t> access_unit,
   if (!open_.load(std::memory_order_acquire) || access_unit.empty()) {
     return false;
   }
+  const std::int64_t now_ns = monotonic_now_ns();
   {
-    struct timespec ts{};
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    const std::int64_t now_ns =
-        static_cast<std::int64_t>(ts.tv_sec) * 1'000'000'000LL +
-        static_cast<std::int64_t>(ts.tv_nsec);
     const std::int64_t prev = last_push_ns_.exchange(now_ns, std::memory_order_relaxed);
     if (prev > 0 && now_ns > prev) {
       const std::int64_t gap = now_ns - prev;
@@ -187,24 +224,40 @@ bool VideoDecoder::push(std::vector<std::uint8_t> access_unit,
   if (!keyframe && awaiting_keyframe_.load(std::memory_order_acquire)) {
     // Feeding a P-frame before the first IDR produces no output and can
     // wedge some decoders; drop it instead.
+    if (last_idr_request_ns_.load(std::memory_order_relaxed) != 0) {
+      request_keyframe_if_cooled(now_ns);
+    }
     counters_->dropped.fetch_add(1, std::memory_order_relaxed);
     return false;
   }
   {
     std::lock_guard lock(mutex_);
     if (!keyframe && awaiting_keyframe_.load(std::memory_order_acquire)) {
+      if (last_idr_request_ns_.load(std::memory_order_relaxed) != 0) {
+        request_keyframe_if_cooled(now_ns);
+      }
       counters_->dropped.fetch_add(1, std::memory_order_relaxed);
       return false;
     }
     if (keyframe) {
-      awaiting_keyframe_.store(false, std::memory_order_release);
-      if (queued_.size() > 2) {
+      const bool was_awaiting =
+          awaiting_keyframe_.exchange(false, std::memory_order_acq_rel);
+      needs_keyframe_request_.store(false, std::memory_order_release);
+      if (queued_.size() > 2 || (was_awaiting && !queued_.empty())) {
+        // A fresh keyframe supersedes stale queued frames without breaking
+        // GOP reference order.
         counters_->dropped.fetch_add(queued_.size(), std::memory_order_relaxed);
         queued_.clear();
       }
     } else if (queued_.size() >= kMaxQueued) {
-      queued_.pop_front();
+      // Never pop from the front of an active GOP: dropping a reference
+      // frame breaks all subsequent P-frames. Drop incoming P-frames and
+      // request a recovery IDR with a cooldown so long-GOP streams recover
+      // quickly without triggering an IDR storm.
+      awaiting_keyframe_.store(true, std::memory_order_release);
+      request_keyframe_if_cooled(now_ns);
       counters_->dropped.fetch_add(1, std::memory_order_relaxed);
+      return false;
     }
     queued_.push_back(Pending{std::move(access_unit), pts_us, keyframe});
   }
@@ -214,7 +267,7 @@ bool VideoDecoder::push(std::vector<std::uint8_t> access_unit,
 }
 
 void VideoDecoder::input_loop() {
-  (void)pthread_setname_np(pthread_self(), "dm-dec-in");
+  set_thread_name("dm-dec-in");
   (void)setpriority(PRIO_PROCESS, 0, -8);
 
   for (;;) {
@@ -244,11 +297,7 @@ void VideoDecoder::input_loop() {
           std::memcpy(buffer, frame.bytes.data(), frame.bytes.size());
           const std::uint32_t flags =
               frame.keyframe ? AMEDIACODEC_BUFFER_FLAG_KEY_FRAME : 0;
-          struct timespec push_ts{};
-          clock_gettime(CLOCK_MONOTONIC, &push_ts);
-          const std::int64_t push_ns =
-              static_cast<std::int64_t>(push_ts.tv_sec) * 1'000'000'000LL +
-              static_cast<std::int64_t>(push_ts.tv_nsec);
+          const std::int64_t push_ns = monotonic_now_ns();
           const media_status_t queued = AMediaCodec_queueInputBuffer(
               codec_, static_cast<std::size_t>(index), 0, frame.bytes.size(),
               static_cast<std::uint64_t>(frame.pts_us), flags);
@@ -256,6 +305,7 @@ void VideoDecoder::input_loop() {
             counters_->errors.fetch_add(1, std::memory_order_relaxed);
             counters_->dropped.fetch_add(1, std::memory_order_relaxed);
             awaiting_keyframe_.store(true, std::memory_order_release);
+            request_keyframe_if_cooled(push_ns);
             set_error("AMediaCodec_queueInputBuffer failed: " +
                       std::to_string(queued));
           } else {
@@ -269,6 +319,7 @@ void VideoDecoder::input_loop() {
           counters_->errors.fetch_add(1, std::memory_order_relaxed);
           counters_->dropped.fetch_add(1, std::memory_order_relaxed);
           awaiting_keyframe_.store(true, std::memory_order_release);
+          request_keyframe_if_cooled(monotonic_now_ns());
           set_error("decoder input buffer unavailable or too small");
         }
         break;
@@ -278,6 +329,8 @@ void VideoDecoder::input_loop() {
       }
       counters_->errors.fetch_add(1, std::memory_order_relaxed);
       counters_->dropped.fetch_add(1, std::memory_order_relaxed);
+      awaiting_keyframe_.store(true, std::memory_order_release);
+      request_keyframe_if_cooled(monotonic_now_ns());
       set_error("AMediaCodec_dequeueInputBuffer failed: " +
                 std::to_string(index));
       std::this_thread::sleep_for(std::chrono::milliseconds(2));
@@ -287,7 +340,7 @@ void VideoDecoder::input_loop() {
 }
 
 void VideoDecoder::output_loop() {
-  (void)pthread_setname_np(pthread_self(), "dm-dec-out");
+  set_thread_name("dm-dec-out");
   (void)setpriority(PRIO_PROCESS, 0, -8);
 
   std::int64_t win_start_ns = 0;
@@ -307,11 +360,7 @@ void VideoDecoder::output_loop() {
         AMediaCodec_dequeueOutputBuffer(codec_, &info, 10000);
     if (output >= 0) {
       if ((info.flags & AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM) == 0) {
-        struct timespec ts{};
-        clock_gettime(CLOCK_MONOTONIC, &ts);
-        const std::int64_t now_ns =
-            static_cast<std::int64_t>(ts.tv_sec) * 1'000'000'000LL +
-            static_cast<std::int64_t>(ts.tv_nsec);
+        const std::int64_t now_ns = monotonic_now_ns();
         const std::int64_t period_ns = static_cast<std::int64_t>(
             std::llround(1'000'000'000.0 / std::max(30.0, config_.frame_rate)));
         const std::int64_t min_step_ns = (period_ns * 65) / 100;
@@ -326,7 +375,6 @@ void VideoDecoder::output_loop() {
             codec_, static_cast<std::size_t>(output), target_ns);
         const std::uint64_t rendered =
             counters_->rendered.fetch_add(1, std::memory_order_relaxed) + 1;
-        awaiting_keyframe_.store(false, std::memory_order_release);
         {
           std::lock_guard lock(timing_mutex_);
           for (auto it = inflight_pts_ns_.begin(); it != inflight_pts_ns_.end();

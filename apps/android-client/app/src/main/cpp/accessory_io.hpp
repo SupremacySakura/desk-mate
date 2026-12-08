@@ -19,15 +19,17 @@ namespace deskmate::android {
 // class only borrows the integer fd.
 //
 // Two read modes are supported:
-//   1. Default synchronous mode (used by host POSIX pipe contract tests):
-//      reads are gated by poll(POLLIN) via note_poll().
-//   2. Async reader mode (start_async_reader(), used by ClientEngine on
-//      Android): a dedicated reader thread runs blocking read() on
-//      /dev/usb_accessory and pushes chunks into a bounded queue while waking
-//      wake_fd(). Because Android's f_accessory driver lacks .poll() and blocks
-//      inside read() even with O_NONBLOCK, isolating read() on its own thread
-//      ensures outbound keyboard/trackpad writes are never stalled waiting for
-//      host-to-device traffic.
+//   1. Default synchronous mode (used by ClientEngine on Android and host
+//      POSIX contract tests, aligned with HarmonyOS FdByteIo): reads are gated
+//      by poll(POLLIN) via note_poll(), which grants a single read permit per
+//      poll cycle, and ClientEngine always flushes outbound packets before
+//      issuing at most one read(). /dev/usb_accessory has no .poll handler and
+//      always reports POLLIN, while HarmonyOS/ZhuoYiTong f_accessory blocks in
+//      read() ignoring O_NONBLOCK and can interlock write() if a background
+//      reader thread calls read() before CLIENT_HELLO is written.
+//   2. Optional async reader mode (start_async_reader(), covered by host
+//      contract tests): a dedicated reader thread polls for POLLIN + stop fd
+//      before each single read() and buffers into a bounded queue.
 class AccessoryIo final : public deskmate::protocol::ByteIo {
  public:
   explicit AccessoryIo(int descriptor);
@@ -71,12 +73,17 @@ class AccessoryIo final : public deskmate::protocol::ByteIo {
 
  private:
   void reader_loop();
+  void drain_reader_stop();
+  void signal_reader_stop();
 
   int descriptor_ = -1;
   int wake_fd_ = -1;
   // eventfd is Linux-only; the host contract test and any POSIX fallback use a
   // pipe, so the write side is tracked separately.
   int wake_write_fd_ = -1;
+  // Wakes the async reader out of poll() on stop_async_reader().
+  int reader_stop_fd_ = -1;
+  int reader_stop_write_fd_ = -1;
   std::atomic<bool> cancelled_{false};
   std::atomic<bool> hung_up_{false};
   std::atomic<bool> async_reader_{false};
