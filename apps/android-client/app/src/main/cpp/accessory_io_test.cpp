@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <fcntl.h>
@@ -41,14 +42,38 @@ struct Pipe {
     }
   }
   ~Pipe() {
+    close_read();
+    close_write();
+  }
+  void close_read() {
     if (read_fd >= 0) {
       ::close(read_fd);
+      read_fd = -1;
     }
+  }
+  void close_write() {
     if (write_fd >= 0) {
       ::close(write_fd);
+      write_fd = -1;
     }
   }
 };
+
+void drain_wake_fd(int wake_fd) {
+  std::uint64_t value = 0;
+  while (::read(wake_fd, &value, sizeof(value)) > 0) {
+  }
+}
+
+bool wait_wake_fd(int wake_fd, int timeout_ms) {
+  pollfd fd{wake_fd, POLLIN, 0};
+  const int ready = ::poll(&fd, 1, timeout_ms);
+  if (ready > 0 && (fd.revents & POLLIN) != 0) {
+    drain_wake_fd(wake_fd);
+    return true;
+  }
+  return false;
+}
 
 void test_pollin_gates_read() {
   Pipe pipe;
@@ -113,15 +138,134 @@ void test_async_reader_decouples_read_from_write() {
   // Pushing inbound data wakes wake_fd() and delivers exact bytes.
   const std::array<std::uint8_t, 6> payload{10, 20, 30, 40, 50, 60};
   CHECK(::write(pipe.write_fd, payload.data(), payload.size()) == 6);
-  pollfd wfd{io.wake_fd(), POLLIN, 0};
-  CHECK(::poll(&wfd, 1, 1000) > 0);
-  std::uint64_t wake_val = 0;
-  while (::read(io.wake_fd(), &wake_val, sizeof(wake_val)) > 0) {
-  }
+  CHECK(wait_wake_fd(io.wake_fd(), 1000));
   const auto got = io.read(buffer);
   CHECK(got.status == deskmate::protocol::IoStatus::Ok);
   CHECK(got.bytes == payload.size());
   CHECK(std::equal(payload.begin(), payload.end(), buffer.begin()));
+
+  io.stop_async_reader();
+}
+
+void test_async_reader_gates_on_pollin_and_stops_fast() {
+  Pipe pipe;
+  CHECK(pipe.read_fd >= 0);
+  deskmate::android::AccessoryIo io(pipe.read_fd);
+  io.start_async_reader();
+  CHECK(io.async_reader_active());
+
+  // With no inbound data, reader_loop() must remain blocked in poll(POLLIN)
+  // rather than calling ::read() or signaling wake_fd().
+  std::this_thread::sleep_for(std::chrono::milliseconds(120));
+  const auto stats = io.stats();
+  CHECK(stats.read_would_block == 0U);
+  CHECK(stats.bytes_read == 0U);
+  CHECK(!io.has_queued_read());
+  CHECK(!io.hung_up());
+  CHECK(!wait_wake_fd(io.wake_fd(), 0));
+
+  const auto stop_begin = std::chrono::steady_clock::now();
+  io.stop_async_reader();
+  const auto stop_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                           std::chrono::steady_clock::now() - stop_begin)
+                           .count();
+  CHECK(!io.async_reader_active());
+  CHECK(stop_ms < 500);
+}
+
+void test_async_reader_reports_pollhup_and_wakes() {
+  {
+    Pipe pipe;
+    CHECK(pipe.read_fd >= 0);
+    deskmate::android::AccessoryIo io(pipe.read_fd);
+    io.start_async_reader();
+
+    pipe.close_write();
+    CHECK(wait_wake_fd(io.wake_fd(), 1000));
+    CHECK(io.hung_up());
+    std::array<std::uint8_t, 16> buffer{};
+    const auto closed = io.read(buffer);
+    CHECK(closed.status == deskmate::protocol::IoStatus::Closed);
+    io.stop_async_reader();
+  }
+
+  // Buffered data written before peer close must still be drained before Closed.
+  {
+    Pipe pipe;
+    CHECK(pipe.read_fd >= 0);
+    deskmate::android::AccessoryIo io(pipe.read_fd);
+    io.start_async_reader();
+
+    const std::array<std::uint8_t, 5> payload{9, 8, 7, 6, 5};
+    CHECK(::write(pipe.write_fd, payload.data(), payload.size()) == 5);
+    pipe.close_write();
+
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(1000);
+    while (!io.hung_up() && std::chrono::steady_clock::now() < deadline) {
+      (void)wait_wake_fd(io.wake_fd(), 100);
+    }
+    CHECK(io.hung_up());
+
+    std::vector<std::uint8_t> received;
+    std::array<std::uint8_t, 16> buffer{};
+    for (;;) {
+      const auto res = io.read(buffer);
+      if (res.status == deskmate::protocol::IoStatus::Ok) {
+        received.insert(received.end(), buffer.begin(),
+                        buffer.begin() + static_cast<std::ptrdiff_t>(res.bytes));
+        continue;
+      }
+      CHECK(res.status == deskmate::protocol::IoStatus::Closed);
+      break;
+    }
+    CHECK(received.size() == payload.size());
+    CHECK(std::equal(payload.begin(), payload.end(), received.begin()));
+    io.stop_async_reader();
+  }
+}
+
+void test_async_reader_reset_for_new_session() {
+  Pipe pipe;
+  CHECK(pipe.read_fd >= 0);
+  deskmate::android::AccessoryIo io(pipe.read_fd);
+  io.start_async_reader();
+
+  // Queue stale bytes, reset, and confirm stale bytes are discarded while new
+  // traffic continues arriving on the same async reader.
+  const std::array<std::uint8_t, 4> stale{1, 2, 3, 4};
+  CHECK(::write(pipe.write_fd, stale.data(), stale.size()) == 4);
+  CHECK(wait_wake_fd(io.wake_fd(), 1000));
+  CHECK(io.has_queued_read());
+
+  io.reset_for_new_session();
+  CHECK(!io.has_queued_read());
+  std::array<std::uint8_t, 16> buffer{};
+  CHECK(io.read(buffer).status == deskmate::protocol::IoStatus::WouldBlock);
+
+  const std::array<std::uint8_t, 3> fresh{5, 6, 7};
+  CHECK(::write(pipe.write_fd, fresh.data(), fresh.size()) == 3);
+  CHECK(wait_wake_fd(io.wake_fd(), 1000));
+  const auto got_fresh = io.read(buffer);
+  CHECK(got_fresh.status == deskmate::protocol::IoStatus::Ok);
+  CHECK(got_fresh.bytes == fresh.size());
+  CHECK(std::equal(fresh.begin(), fresh.end(), buffer.begin()));
+
+  // Restarting after stop_async_reader() must drain reader_stop_fd_ so the
+  // reader thread stays alive and receives subsequent data.
+  io.stop_async_reader();
+  io.reset_for_new_session();
+  io.start_async_reader();
+  CHECK(io.async_reader_active());
+
+  const std::array<std::uint8_t, 2> after_restart{42, 43};
+  CHECK(::write(pipe.write_fd, after_restart.data(), after_restart.size()) ==
+        2);
+  CHECK(wait_wake_fd(io.wake_fd(), 1000));
+  const auto got_restarted = io.read(buffer);
+  CHECK(got_restarted.status == deskmate::protocol::IoStatus::Ok);
+  CHECK(got_restarted.bytes == after_restart.size());
+  CHECK(std::equal(after_restart.begin(), after_restart.end(), buffer.begin()));
 
   io.stop_async_reader();
 }
@@ -133,6 +277,9 @@ int main() {
   test_partial_write_reports_exact_prefix();
   test_cancel_wakes_eventfd();
   test_async_reader_decouples_read_from_write();
+  test_async_reader_gates_on_pollin_and_stops_fast();
+  test_async_reader_reports_pollhup_and_wakes();
+  test_async_reader_reset_for_new_session();
   if (failures != 0) {
     std::fprintf(stderr, "%d Android I/O test(s) failed\n", failures);
     return 1;

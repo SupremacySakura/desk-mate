@@ -22,12 +22,13 @@ namespace deskmate::android {
 //   1. Default synchronous mode (used by host POSIX pipe contract tests):
 //      reads are gated by poll(POLLIN) via note_poll().
 //   2. Async reader mode (start_async_reader(), used by ClientEngine on
-//      Android): a dedicated reader thread runs blocking read() on
-//      /dev/usb_accessory and pushes chunks into a bounded queue while waking
-//      wake_fd(). Because Android's f_accessory driver lacks .poll() and blocks
-//      inside read() even with O_NONBLOCK, isolating read() on its own thread
-//      ensures outbound keyboard/trackpad writes are never stalled waiting for
-//      host-to-device traffic.
+//      Android): a dedicated reader thread polls /dev/usb_accessory for POLLIN
+//      (plus a private stop eventfd/pipe) before each single read(), then
+//      pushes chunks into a bounded queue while waking wake_fd(). HarmonyOS'
+//      f_accessory driver (used by Huawei's ZhuoYiTong container) ignores
+//      O_NONBLOCK and blocks inside read() when no data is pending, so read()
+//      must never be issued without a POLLIN gate. Isolating read() on its own
+//      thread also ensures outbound keyboard/trackpad writes are never stalled.
 class AccessoryIo final : public deskmate::protocol::ByteIo {
  public:
   explicit AccessoryIo(int descriptor);
@@ -71,12 +72,17 @@ class AccessoryIo final : public deskmate::protocol::ByteIo {
 
  private:
   void reader_loop();
+  void drain_reader_stop();
+  void signal_reader_stop();
 
   int descriptor_ = -1;
   int wake_fd_ = -1;
   // eventfd is Linux-only; the host contract test and any POSIX fallback use a
   // pipe, so the write side is tracked separately.
   int wake_write_fd_ = -1;
+  // Wakes the async reader out of poll() on stop_async_reader().
+  int reader_stop_fd_ = -1;
+  int reader_stop_write_fd_ = -1;
   std::atomic<bool> cancelled_{false};
   std::atomic<bool> hung_up_{false};
   std::atomic<bool> async_reader_{false};

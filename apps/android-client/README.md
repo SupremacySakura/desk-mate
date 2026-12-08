@@ -52,8 +52,8 @@ Android Studio 自带的 JBR，最后回退到 PATH 上可用的 `javac`。
 bash apps/common/tests/run_android_io_test.sh
 ```
 
-其中 `run_android_io_test.sh` 用宿主编译器验证配件 fd 语义：`POLLIN` 门控、
-非阻塞部分写返回精确前缀、取消唤醒。NDK 编译仍需在装有 NDK 的机器上执行。
+其中 `run_android_io_test.sh` 用宿主编译器验证配件 fd 语义：`POLLIN` 门控（含异步读线程）、
+非阻塞部分写返回精确前缀、`POLLHUP` 挂断感知、会话重置与停止/取消快速唤醒。NDK 编译仍需在装有 NDK 的机器上执行。
 
 ## 结构
 
@@ -97,7 +97,11 @@ SVG 保持 24 × 24 viewBox 与 1.5 描边；生成器按实际显示尺寸补�
 ## 约束
 
 - Java 独占 `ParcelFileDescriptor`；停止顺序是 `requestStop()` → `close()` →
-  `stop()`，用 `POLLHUP` 唤醒阻塞读。
+  `stop()`，用 `POLLHUP` 唤醒读线程。
+- 异步读线程（`AccessoryIo::reader_loop()`）每次 `::read()` 前须保持 `poll(POLLIN)`
+  门控并配合独立 `reader_stop_fd_`（`eventfd`/管道）唤醒退出，避免在鸿蒙内核
+  `f_accessory`（含华为平板卓易通容器）等无数据时忽略 `O_NONBLOCK` 的驱动上阻塞 `read()`
+  导致握手或 `stop_async_reader()` 挂死。
 - 视频按协议最多 64 片、每片 12 KiB；解码器只在 `Streaming` 且收到首帧 IDR 后工作。
 - `ANativeWindow_fromSurface` 的引用由 `ClientEngine` 在 worker 线程接管；Surface
   重建时先关闭解码器再释放旧窗口，USB 会话保持不断开。

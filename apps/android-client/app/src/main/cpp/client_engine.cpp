@@ -1221,10 +1221,12 @@ void ClientEngine::worker_main() {
     clock_offset_us_.store(0, std::memory_order_relaxed);
 
     while (!stop_requested_.load(std::memory_order_acquire)) {
-      // AccessoryIo runs blocking ::read() on a dedicated reader thread so
-      // outbound keyboard/trackpad writes never stall waiting for host packets.
-      // Watch accessory_fd_ with events=0 (hangup/error only) and wake_fd_ for
-      // instant (<0.1 ms) wakeups on input or inbound USB chunks.
+      // AccessoryIo polls for POLLIN before ::read() on a dedicated reader
+      // thread so outbound keyboard/trackpad writes never stall waiting for
+      // host packets, while remaining compatible with f_accessory drivers that
+      // block on ::read() without POLLIN. Watch accessory_fd_ with events=0
+      // (hangup/error only) and wake_fd_ for instant (<0.1 ms) wakeups on
+      // input or inbound USB chunks.
       const bool kb_mode =
           session_->work_mode() == deskmate::protocol::WorkMode::KeyboardTrackpad;
       pollfd fds[2] = {

@@ -30,6 +30,39 @@ namespace {
 
 constexpr std::size_t kMinReadSize = 1024;
 constexpr std::size_t kMaxRxBufferedBytes = 4U * 1024U * 1024U;
+constexpr int kReaderPollTimeoutMs = 50;
+
+void close_fd(int& fd) {
+  if (fd >= 0) {
+    ::close(fd);
+    fd = -1;
+  }
+}
+
+void write_signal_fd(int fd) {
+  if (fd >= 0) {
+    const std::uint64_t value = 1;
+    const ssize_t written = ::write(fd, &value, sizeof(value));
+    (void)written;
+  }
+}
+
+#if !DESKMATE_HAS_EVENTFD
+void create_signal_pipe(int& read_fd, int& write_fd) {
+  int fds[2]{-1, -1};
+  if (::pipe(fds) == 0) {
+    for (int& fd : fds) {
+      const int flags = fcntl(fd, F_GETFL, 0);
+      if (flags >= 0) {
+        (void)fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+      }
+      (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+    }
+    read_fd = fds[0];
+    write_fd = fds[1];
+  }
+}
+#endif
 
 }  // namespace
 
@@ -42,39 +75,30 @@ AccessoryIo::AccessoryIo(int descriptor) : descriptor_(descriptor) {
   }
 #if DESKMATE_HAS_EVENTFD
   wake_fd_ = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+  reader_stop_fd_ = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
 #else
-  int wake_pipe[2]{-1, -1};
-  if (::pipe(wake_pipe) == 0) {
-    for (int& fd : wake_pipe) {
-      const int flags = fcntl(fd, F_GETFL, 0);
-      if (flags >= 0) {
-        (void)fcntl(fd, F_SETFL, flags | O_NONBLOCK);
-      }
-      (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
-    }
-    wake_fd_ = wake_pipe[0];
-    wake_write_fd_ = wake_pipe[1];
-  }
+  create_signal_pipe(wake_fd_, wake_write_fd_);
+  create_signal_pipe(reader_stop_fd_, reader_stop_write_fd_);
 #endif
   staging_.resize(read_size_.load(std::memory_order_relaxed));
 }
 
 AccessoryIo::~AccessoryIo() {
   stop_async_reader();
-  if (wake_fd_ >= 0) {
-    close(wake_fd_);
-    wake_fd_ = -1;
-  }
-  if (wake_write_fd_ >= 0) {
-    close(wake_write_fd_);
-    wake_write_fd_ = -1;
-  }
+  close_fd(wake_fd_);
+  close_fd(wake_write_fd_);
+  close_fd(reader_stop_fd_);
+  close_fd(reader_stop_write_fd_);
 }
 
 void AccessoryIo::start_async_reader() {
   if (descriptor_ < 0 || async_reader_.load(std::memory_order_acquire)) {
     return;
   }
+  if (reader_thread_.joinable()) {
+    reader_thread_.join();
+  }
+  drain_reader_stop();
   stop_reader_.store(false, std::memory_order_release);
   reader_exited_.store(false, std::memory_order_release);
   async_reader_.store(true, std::memory_order_release);
@@ -84,11 +108,35 @@ void AccessoryIo::start_async_reader() {
 void AccessoryIo::stop_async_reader() {
   stop_reader_.store(true, std::memory_order_release);
   cancelled_.store(true, std::memory_order_release);
+  signal_reader_stop();
   rx_cv_.notify_all();
   if (reader_thread_.joinable()) {
     reader_thread_.join();
   }
   async_reader_.store(false, std::memory_order_release);
+}
+
+void AccessoryIo::signal_reader_stop() {
+#if DESKMATE_HAS_EVENTFD
+  write_signal_fd(reader_stop_fd_);
+#else
+  write_signal_fd(reader_stop_write_fd_);
+#endif
+}
+
+void AccessoryIo::drain_reader_stop() {
+  if (reader_stop_fd_ < 0) {
+    return;
+  }
+#if DESKMATE_HAS_EVENTFD
+  std::uint64_t value = 0;
+  while (::read(reader_stop_fd_, &value, sizeof(value)) > 0) {
+  }
+#else
+  std::uint8_t scratch[64];
+  while (::read(reader_stop_fd_, scratch, sizeof(scratch)) > 0) {
+  }
+#endif
 }
 
 bool AccessoryIo::has_queued_read() const {
@@ -123,6 +171,7 @@ void AccessoryIo::reset_for_new_session() noexcept {
     if (reader_thread_.joinable()) {
       reader_thread_.join();
     }
+    drain_reader_stop();
     reader_exited_.store(false, std::memory_order_release);
     reader_thread_ = std::thread([this] { reader_loop(); });
   }
@@ -130,17 +179,9 @@ void AccessoryIo::reset_for_new_session() noexcept {
 
 void AccessoryIo::wake() {
 #if DESKMATE_HAS_EVENTFD
-  if (wake_fd_ >= 0) {
-    const std::uint64_t value = 1;
-    const ssize_t written = ::write(wake_fd_, &value, sizeof(value));
-    (void)written;
-  }
+  write_signal_fd(wake_fd_);
 #else
-  if (wake_write_fd_ >= 0) {
-    const std::uint64_t value = 1;
-    const ssize_t written = ::write(wake_write_fd_, &value, sizeof(value));
-    (void)written;
-  }
+  write_signal_fd(wake_write_fd_);
 #endif
 }
 
@@ -185,6 +226,50 @@ void AccessoryIo::reader_loop() {
       buffer.resize(attempt);
     }
 
+    // HarmonyOS f_accessory (also used by Huawei ZhuoYiTong) blocks inside
+    // read() when no data is pending, even with O_NONBLOCK. Gate every read()
+    // on poll(POLLIN) and include reader_stop_fd_ so stop_async_reader() wakes
+    // immediately without waiting on a blocked read().
+    pollfd fds[2] = {
+        {descriptor_, POLLIN, 0},
+        {reader_stop_fd_, POLLIN, 0},
+    };
+    const nfds_t nfds = reader_stop_fd_ >= 0 ? 2 : 1;
+    const int pr = ::poll(fds, nfds, kReaderPollTimeoutMs);
+    if (stop_reader_.load(std::memory_order_acquire) ||
+        (nfds == 2 && (fds[1].revents & POLLIN) != 0)) {
+      drain_reader_stop();
+      break;
+    }
+    if (pr < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      const int error = errno;
+      read_errors_.fetch_add(1, std::memory_order_relaxed);
+      LOGE("async poll failed errno=%d (%s)", error, std::strerror(error));
+      {
+        std::lock_guard lock(rx_mutex_);
+        rx_fatal_error_ = true;
+      }
+      reader_exited_.store(true, std::memory_order_release);
+      wake();
+      break;
+    }
+    if (pr == 0) {
+      continue;
+    }
+    if ((fds[0].revents & (POLLHUP | POLLERR | POLLNVAL)) != 0 &&
+        (fds[0].revents & POLLIN) == 0) {
+      hung_up_.store(true, std::memory_order_release);
+      reader_exited_.store(true, std::memory_order_release);
+      wake();
+      break;
+    }
+    if ((fds[0].revents & POLLIN) == 0) {
+      continue;
+    }
+
     const ssize_t bytes = ::read(descriptor_, buffer.data(), attempt);
     if (bytes > 0) {
       const auto count = static_cast<std::size_t>(bytes);
@@ -200,13 +285,9 @@ void AccessoryIo::reader_loop() {
     }
 
     if (bytes == 0) {
-      if (stop_reader_.load(std::memory_order_acquire)) {
-        break;
-      }
-      pollfd pfd{descriptor_, 0, 0};
-      const int pr = ::poll(&pfd, 1, 10);
-      if (pr > 0 && (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) != 0) {
+      if ((fds[0].revents & (POLLHUP | POLLERR | POLLNVAL)) != 0) {
         hung_up_.store(true, std::memory_order_release);
+        reader_exited_.store(true, std::memory_order_release);
         wake();
         break;
       }
@@ -216,13 +297,6 @@ void AccessoryIo::reader_loop() {
     const int error = errno;
     if (error == EAGAIN || error == EWOULDBLOCK) {
       read_would_block_.fetch_add(1, std::memory_order_relaxed);
-      pollfd pfd{descriptor_, POLLIN, 0};
-      const int pr = ::poll(&pfd, 1, 20);
-      if (pr > 0 && (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) != 0) {
-        hung_up_.store(true, std::memory_order_release);
-        wake();
-        break;
-      }
       continue;
     }
     if (error == EINTR) {
@@ -248,6 +322,7 @@ void AccessoryIo::reader_loop() {
       std::lock_guard lock(rx_mutex_);
       rx_fatal_error_ = true;
     }
+    reader_exited_.store(true, std::memory_order_release);
     wake();
     break;
   }
