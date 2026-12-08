@@ -288,18 +288,19 @@ func postTabletPoint(
 - **纯数位板界面布局（`components/DrawingTabletView.ets`，遵循 Quiet Squircle 极简深色视觉）**：
   - **主画布区**：纯深灰/近黑底色（降低 OLED 功耗与屏幕眩光，防止烧屏），居中显示有效感应区淡边框与极小角标（如 `16:9 · 主显示器`），悬停/落笔时在笔尖下方渲染轻量局部反馈点（可选关闭，默认极淡不干扰视觉）。
   - **顶部极简浮动胶囊（自动弱化防误触）**：返回首页/切换模式按钮、映射模式切换（「等比 / 铺满」）、左/右手模式切换、快捷栏折叠开关。
-  - **可折叠单侧 ExpressKeys 快捷栏（默认靠左，右手握笔左手按）**：
-    - 全部按键直接复用现有 `native.sendKeyInput`（USB HID Usage Page `0x07`），**不新增控制协议**，并根据 `hostOs`（macOS / Windows）自动切换 `Cmd` / `Ctrl` 修饰键：
-
-| 按键 | macOS 映射 | Windows 映射 | 交互方式 |
-| :--- | :--- | :--- | :--- |
-| 撤销 | `Cmd + Z` | `Ctrl + Z` | 点按触发 |
-| 重做 | `Cmd + Shift + Z` | `Ctrl + Y` | 点按触发 |
-| 抓手平移 | `Space` | `Space` | 按住保持，松开释放 |
-| 笔刷放大 / 缩小 | `]` / `[` | `]` / `[` | 点按 / 长按连发 |
-| 橡皮擦 | `E` | `E` | 点按触发（兜底笔身切换） |
-| 鼠标右键 / 取色 | 临时置位 `kPenFlagBarrelSecondary` 或发送 `Alt` | 同左 | 按住保持，松开释放 |
-| 修饰键组 | `Shift` / `Option` / `Cmd` | `Shift` / `Alt` / `Ctrl` | 独立按住保持，松开释放 |
+  - **可折叠单侧 ExpressKeys 快捷栏（`deskmate/TabletExpressKeys.ets` + `components/ExpressKeysEditorModal.ets`，默认靠左）**：
+    - **纯客户端零协议改动**：全部键盘动作复用现有 `native.sendInput(KEY_KIND, ...)`（USB HID Usage Page `0x07`），笔辅助动作复用 `PenInputRouter` 的 `PEN_FLAG_ERASER`（`setSoftwareEraser`）与 `PEN_FLAG_BARREL_SECONDARY`（`setSoftwareBarrelSecondary`）。
+    - **多场景预设方案（Profile）**：内置 3 套默认方案（每套按 `handshakeHostOs` / `hostOs` 自动适配 macOS `⌘` 与 Windows `Ctrl`，其中内置「重做」通过 `winOverride` 实现 macOS 默认 `⇧⌘Z`、Windows 默认 `Ctrl+Y`，一旦用户自定义键位即按自定义配置发送）：
+      1. **通用绘画**（默认，适配 PS / Krita / CSP，9 键）：撤销、重做、抓手（按住 `Space`）、缩笔（`[`，支持长按连发）、扩笔（`]`，支持长按连发）、软橡皮（切换）、Shift（按住）、吸色（按住 `Opt/Alt`）、笔右键（按住 `pen_secondary_hold`）。
+      2. **笔记批注**（适配 OneNote / 无边记 / PDF，7 键）：撤销、重做、软橡皮（切换）、笔右键（按住）、缩小（主修饰+`-`）、放大（主修饰+`=`）、抓手（按住 `Space`）。
+      3. **设计 / 通用**（适配 Figma / 办公，8 键）：撤销、重做、复制、粘贴、抓手（按住 `Space`）、Shift（按住）、Alt（按住）、主修饰键（按住）。
+    - **单按键槽位配置（1–10 槽位，支持增删、编辑与上移/下移调序）与 4 种动作类型**：
+      - `key_tap`（组合键点按）：支持「自动主修饰键（macOS=`⌘` / Windows=`Ctrl`）」及显式修饰键开关（`Ctrl` / `Shift` / `Alt/Opt` / `Cmd/Win`）、主键 `hidUsage`、可选 `repeatOnHold`（初始延迟 ~320 ms、连发间隔 ~85 ms，`Up`/`Cancel`/离页立即清理定时器）。
+      - `key_hold`（按住保持）：按下发 `KeyDown`、松开/取消发 `KeyUp`；若为主修饰键（含自动主修饰键）同步维护 `heldModMask`；支持多键同时按住及离页 `releaseAllInputs()` 全释放。
+      - `eraser_toggle`（软橡皮开关）：切换 `PenInputRouter.setSoftwareEraser(...)`。
+      - `pen_secondary_hold`（笔右键/侧键按住）：通过 `PenInputRouter.setSoftwareBarrelSecondary(...)` 在按住期间置位 `PEN_FLAG_BARREL_SECONDARY`，松手/取消/离页立即复位。
+    - **交互与编辑器**：侧栏顶部方案胶囊一键弹出切换浮层，底部提供「编辑模式」（开启后轻点侧栏任意按键直接编辑该键）与「自定义方案」入口；居中深色编辑弹窗提供方案复制新建/重命名/删除/恢复默认、槽位列表与分组可视化按键选择面板（常用与导航、常用符号、A–Z、0–9、F1–F12 及按住模式修饰键，点选即绑定），实时预览当前主机快捷键标签；≤8 键等分自适应排布，>8 键或窄屏时平滑滚动。
+    - **本地持久化（`Index.ets` `PersistentStorage`）**：持久化当前方案与全部自定义配置 JSON（`deskMateTabletExpressKeysConfig`，含 `schemaVersion = 1` 与严格反序列化容错校验），以及数位板 UI 偏好（`deskMateTabletForceProportions`、`deskMateTabletExpressKeysOnRight`、`deskMateTabletExpressKeysCollapsed`）。
 
 - **N-API 桥接（`entry/src/main/cpp/device_engine.{hpp,cpp}`）**：
   - 新增 `sendPenInput(phase, flags, x, y, pressure, tiltX, tiltY, twist, timestampUs)` 零拷贝直通 `DeviceSession::send_pen_input()`；
@@ -326,7 +327,7 @@ func postTabletPoint(
 | **Stage 1：共享协议与核心状态机** | 新增 `kInputCapStylusPen (0x0040)`、`WorkMode::DrawingTablet (4)`、`ControlOpcode::TabletTargetInfo (0x0E)`、`PenInputEvent (32B)` 编解码与校验、`HostSession`/`DeviceSession` 状态机与 8 ms 保活、契约测试与 Golden 向量 | `core/include/deskmate/protocol.hpp`<br>`core/include/deskmate/session.hpp`<br>`core/src/protocol.cpp`<br>`core/src/host_session.cpp`<br>`core/src/device_session.cpp`<br>`core/tests/protocol_tests.cpp`<br>`core/tests/session_tests.cpp`<br>`testdata/golden/manifest.txt` |
 | **Stage 2：macOS 主控端** | 声明 `kInputCapStylusPen`、桥接 `DMPenInputEvent` 与 `TabletTargetInfo`、`LiveTouchInputSink` `CGEvent` proximity + tabletPoint 压感/倾角注入、`TouchInputEngine` 笔高优旁路、`DrawingTablet` 销毁虚拟屏与目标物理屏下拉选择器、Swift 单测 | `apps/macos-host/Sources/Bridge*.{hpp,cpp}`<br>`apps/macos-host/Sources/InputInjector.swift`<br>`apps/macos-host/Sources/DeviceChannel.swift`<br>`apps/macos-host/Sources/AppController*.swift`<br>`apps/macos-host/Sources/HostWindow*.swift`<br>`apps/macos-host/Tests/` |
 | **Stage 3：Windows 主控端** | 声明 `kInputCapStylusPen`、`CreateSyntheticPointerDevice(PT_PEN)` + `InjectSyntheticPointerInput` 注入器、`InputInjector::inject_pen()` 高优旁路、`DrawingTablet` 销毁 Parsec 虚拟屏与目标物理屏选择、UI 提示条与单测 | `apps/windows-host/include/deskmate/windows/input_injector.hpp`<br>`apps/windows-host/src/input_injector.cpp`<br>`apps/windows-host/src/host_controller*.cpp`<br>`apps/windows-host/src/studio_ui_*.cpp`<br>`apps/windows-host/tests/` |
-| **Stage 4：HarmonyOS NEXT 客户端** | N-API `sendPenInput` 与 `TabletTargetInfo` 暴露、`PenInputRouter.ets` 笔采集与 150 ms 防误触、扩展/镜像屏直画接入、`HomeView` 2×2 卡片与手机隐藏、`DrawingTabletView.ets` 深色画布 + 等比边框 + 左右手可折叠 ExpressKeys | `apps/harmonyos-client/entry/src/main/cpp/device_engine.{hpp,cpp}`<br>`apps/harmonyos-client/entry/src/main/cpp/napi_init.cpp`<br>`apps/harmonyos-client/entry/src/main/ets/deskmate/UiModels.ets`<br>`apps/harmonyos-client/entry/src/main/ets/deskmate/PenInputRouter.ets`<br>`apps/harmonyos-client/entry/src/main/ets/components/DrawingTabletView.ets`<br>`apps/harmonyos-client/entry/src/main/ets/components/HomeView.ets`<br>`apps/harmonyos-client/entry/src/main/ets/pages/Index.ets` |
+| **Stage 4：HarmonyOS NEXT 客户端** | N-API `sendPenInput` 与 `TabletTargetInfo` 暴露、`PenInputRouter.ets` 笔采集/150 ms 防误触/软橡皮与笔侧键、`HomeView` 2×2 卡片与手机隐藏、`DrawingTabletView.ets` 深色画布 + 等比边框 + 可自定义多方案 ExpressKeys（`TabletExpressKeys.ets`、`ExpressKeysEditorModal.ets`）与 `PersistentStorage` 持久化 | `apps/harmonyos-client/entry/src/main/cpp/device_engine.{hpp,cpp}`<br>`apps/harmonyos-client/entry/src/main/cpp/napi_init.cpp`<br>`apps/harmonyos-client/entry/src/main/ets/deskmate/UiModels.ets`<br>`apps/harmonyos-client/entry/src/main/ets/deskmate/PenInputRouter.ets`<br>`apps/harmonyos-client/entry/src/main/ets/deskmate/TabletExpressKeys.ets`<br>`apps/harmonyos-client/entry/src/main/ets/components/DrawingTabletView.ets`<br>`apps/harmonyos-client/entry/src/main/ets/components/ExpressKeysEditorModal.ets`<br>`apps/harmonyos-client/entry/src/main/ets/components/HomeView.ets`<br>`apps/harmonyos-client/entry/src/main/ets/pages/Index.ets` |
 | **Stage 5：真机联调与文档同步** | MatePad Pro 12.2 + M-Pencil 跨双桌面端真机全链路验收；更新协议文档、架构文档与中英文 README（按项目约定，不提前修改 `CHANGELOG.md`） | `docs/protocol.md`<br>`docs/architecture.md`<br>`README.md`<br>`README.en.md` |
 
 ---

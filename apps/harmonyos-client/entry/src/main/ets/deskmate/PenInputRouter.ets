@@ -103,6 +103,7 @@ export class PenInputRouter {
   private lastNormX: number = 0.5;
   private lastNormY: number = 0.5;
   private softwareEraser: boolean = false;
+  private softwareBarrelSecondary: boolean = false;
 
   setSoftwareEraser(enabled: boolean): void {
     this.softwareEraser = enabled;
@@ -110,6 +111,14 @@ export class PenInputRouter {
 
   isSoftwareEraserEnabled(): boolean {
     return this.softwareEraser;
+  }
+
+  setSoftwareBarrelSecondary(enabled: boolean): void {
+    this.softwareBarrelSecondary = enabled;
+  }
+
+  isSoftwareBarrelSecondaryEnabled(): boolean {
+    return this.softwareBarrelSecondary;
   }
 
   shouldRejectFingerTouch(nowMs: number = Date.now()): boolean {
@@ -156,6 +165,9 @@ export class PenInputRouter {
     }
     if (isRubber) {
       flags |= PEN_FLAG_ERASER;
+    }
+    if (this.softwareBarrelSecondary) {
+      flags |= PEN_FLAG_BARREL_SECONDARY;
     }
 
     if (event.type === TouchType.Down) {
@@ -229,6 +241,9 @@ export class PenInputRouter {
     if (isRubber) {
       flags |= PEN_FLAG_ERASER;
     }
+    if (this.softwareBarrelSecondary) {
+      flags |= PEN_FLAG_BARREL_SECONDARY;
+    }
 
     if (isHover) {
       flags |= PEN_FLAG_IN_RANGE;
@@ -281,6 +296,9 @@ export class PenInputRouter {
     if (isRubber) {
       flags |= PEN_FLAG_ERASER;
     }
+    if (this.softwareBarrelSecondary) {
+      flags |= PEN_FLAG_BARREL_SECONDARY;
+    }
     this.penInRange = true;
     native.sendPenInput(PEN_PHASE_HOVER_MOVE, flags, nx, ny, 0, 0, 0, 0);
 
@@ -298,6 +316,7 @@ export class PenInputRouter {
   }
 
   cancelIfActive(isDrawingTabletSurface: boolean): void {
+    this.softwareBarrelSecondary = false;
     if (!this.penInRange && !this.penDown) {
       return;
     }

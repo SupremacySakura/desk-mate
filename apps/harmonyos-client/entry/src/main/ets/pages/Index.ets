@@ -70,6 +70,12 @@ import {
   trackpadBackendLabel
 } from '../deskmate/KeyboardLayout';
 import { REDUCE_MOTION_STORAGE_KEY, uiSpringAnimateParam } from '../deskmate/Motion';
+import {
+  EXPRESS_KEYS_STORAGE_KEY_COLLAPSED,
+  EXPRESS_KEYS_STORAGE_KEY_CONFIG,
+  EXPRESS_KEYS_STORAGE_KEY_ON_RIGHT,
+  EXPRESS_KEYS_STORAGE_KEY_PROPORTIONS
+} from '../deskmate/TabletExpressKeys';
 import native from 'libdeskmate_device.so';
 import { bundleManager, common } from '@kit.AbilityKit';
 import { batteryInfo, deviceInfo } from '@kit.BasicServicesKit';
@@ -89,6 +95,10 @@ PersistentStorage.persistProp('deskMateKeyboardHaptics', true);
 PersistentStorage.persistProp('deskMateTrackpadSpeed', DEFAULT_TRACKPAD_SPEED);
 PersistentStorage.persistProp('deskMateTrackpadScrollSpeed', DEFAULT_TRACKPAD_SCROLL_SPEED);
 PersistentStorage.persistProp('deskMateRecentHosts', '[]');
+PersistentStorage.persistProp(EXPRESS_KEYS_STORAGE_KEY_CONFIG, '');
+PersistentStorage.persistProp(EXPRESS_KEYS_STORAGE_KEY_PROPORTIONS, true);
+PersistentStorage.persistProp(EXPRESS_KEYS_STORAGE_KEY_ON_RIGHT, false);
+PersistentStorage.persistProp(EXPRESS_KEYS_STORAGE_KEY_COLLAPSED, false);
 
 @Entry
 @Component
