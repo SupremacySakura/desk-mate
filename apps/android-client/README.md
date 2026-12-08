@@ -61,7 +61,7 @@ bash apps/common/tests/run_android_io_test.sh
 app/src/main/cpp/accessory_io.cpp               fd 借用 + POLLIN 门控 + 无锁原子计数
 app/src/main/cpp/client_engine.cpp              DeviceSession、工作模式热切换、原始 HID/触控板直通、Touch Bar 协议与音频空闲回收
 app/src/main/cpp/video_decoder.cpp              AMediaCodec 双线程低延迟解码 → Surface
-app/src/main/java/.../AccessoryLink.java        USB 权限、主机序列号识别、主动断开与 handle 所有权
+app/src/main/java/.../AccessoryLink.java        USB 授权、授权后读取主机序列号、主动断开与 handle 所有权
 app/src/main/java/.../BackgroundAudioKeeper.java 后台音频保活状态协调器（仅音频串流期间激活，对齐鸿蒙端）
 app/src/main/java/.../BackgroundAudioService.java mediaPlayback 前台服务、MediaSession 媒体通知与 PARTIAL_WAKE_LOCK
 app/src/main/java/.../DeviceLayout.java         平板/手机形态判断、竖屏/自动横屏、键鼠模式沉浸横屏与安全区视口计算
