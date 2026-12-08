@@ -10,6 +10,7 @@
 #include <fstream>
 #include <initializer_list>
 #include <iostream>
+#include <limits>
 #include <optional>
 #include <span>
 #include <string>
@@ -1475,6 +1476,93 @@ void test_stream_quality_protocol_round_trip_and_validation() {
       std::span<const std::uint8_t>(encoded.value()).first(11)));
 }
 
+void test_pen_input_and_tablet_target_info_round_trip_and_validation() {
+  using namespace deskmate::protocol;
+
+  const SetWorkModeMessage wm{WorkMode::DrawingTablet, kWorkModeFlagAck};
+  const auto wm_enc = encode_set_work_mode(wm);
+  CHECK(wm_enc);
+  const auto wm_dec = decode_set_work_mode(wm_enc.value());
+  CHECK(wm_dec);
+  CHECK(wm_dec.value() == wm);
+  CHECK_EQ(work_mode_name(WorkMode::DrawingTablet),
+           std::string_view("drawing_tablet"));
+
+  const TabletTargetInfoMessage info{0, 3840, 2160};
+  const auto info_enc = encode_tablet_target_info(info);
+  CHECK(info_enc);
+  CHECK_EQ(info_enc.value().size(), 12U);
+  const auto info_dec = decode_tablet_target_info(info_enc.value());
+  CHECK(info_dec);
+  CHECK(info_dec.value() == info);
+
+  ControlMessage ctrl{};
+  ctrl.opcode = ControlOpcode::TabletTargetInfo;
+  ctrl.config_id = 1;
+  ctrl.body = info_enc.value();
+  const auto ctrl_wire = encode_control_payload(ctrl);
+  CHECK(ctrl_wire);
+  const auto ctrl_dec = decode_control_payload(ctrl_wire.value());
+  CHECK(ctrl_dec);
+  CHECK(ctrl_dec.value().opcode == ControlOpcode::TabletTargetInfo);
+
+  CHECK(!encode_tablet_target_info(TabletTargetInfoMessage{0, 0, 1080}));
+  CHECK(!encode_tablet_target_info(TabletTargetInfoMessage{1, 1920, 1080}));
+  auto bad_info = info_enc.value();
+  bad_info[0] = 2;
+  CHECK(!decode_tablet_target_info(bad_info));
+  bad_info = info_enc.value();
+  bad_info[2] = 1;
+  CHECK(!decode_tablet_target_info(bad_info));
+  CHECK(!decode_tablet_target_info(
+      std::span<const std::uint8_t>(info_enc.value()).first(11)));
+
+  PenInputEvent pen{};
+  pen.phase = PenPhase::Move;
+  pen.flags = static_cast<std::uint16_t>(kPenFlagInRange | kPenFlagTipDown |
+                                         kPenFlagEraser |
+                                         kPenFlagDrawingTabletSurface);
+  pen.x = 0.375F;
+  pen.y = 0.625F;
+  pen.pressure = 0.85F;
+  pen.tilt_x = -24.5F;
+  pen.tilt_y = 31.25F;
+  pen.twist = 120.0F;
+  const auto pen_enc = encode_pen_input_payload(pen);
+  CHECK(pen_enc);
+  CHECK_EQ(pen_enc.value().size(), 32U);
+  CHECK(is_pen_input_payload(pen_enc.value()));
+  CHECK(!decode_input_payload(pen_enc.value()));
+  const auto pen_dec = decode_pen_input_payload(pen_enc.value());
+  CHECK(pen_dec);
+  CHECK(pen_dec.value() == pen);
+
+  PenInputEvent bad_pen = pen;
+  bad_pen.pressure = 1.1F;
+  CHECK(!encode_pen_input_payload(bad_pen));
+  bad_pen = pen;
+  bad_pen.tilt_x = -91.0F;
+  CHECK(!encode_pen_input_payload(bad_pen));
+  bad_pen = pen;
+  bad_pen.twist = 361.0F;
+  CHECK(!encode_pen_input_payload(bad_pen));
+  bad_pen = pen;
+  bad_pen.flags = 0x0040;
+  CHECK(!encode_pen_input_payload(bad_pen));
+  bad_pen = pen;
+  bad_pen.x = std::numeric_limits<float>::quiet_NaN();
+  CHECK(!encode_pen_input_payload(bad_pen));
+
+  auto bad_wire = pen_enc.value();
+  bad_wire[28] = 1;
+  CHECK(!decode_pen_input_payload(bad_wire));
+  bad_wire = pen_enc.value();
+  bad_wire[1] = 0;
+  CHECK(!decode_pen_input_payload(bad_wire));
+  CHECK(!decode_pen_input_payload(
+      std::span<const std::uint8_t>(pen_enc.value()).first(31)));
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1523,6 +1611,8 @@ int main(int argc, char** argv) {
        test_touch_bar_protocol_messages_round_trip_and_validation},
       {"stream quality protocol round trip and validation",
        test_stream_quality_protocol_round_trip_and_validation},
+      {"pen input and tablet target info round trip and validation",
+       test_pen_input_and_tablet_target_info_round_trip_and_validation},
   };
 
   for (const auto& test : tests) {

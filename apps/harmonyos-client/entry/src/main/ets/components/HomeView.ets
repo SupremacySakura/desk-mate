@@ -159,8 +159,15 @@ export struct HomeView {
     return '准备就绪后进入';
   }
 
+  private modeColumnCount(): number {
+    if (this.workModes.length === 4) {
+      return 2;
+    }
+    return Math.min(3, Math.max(2, this.workModes.length));
+  }
+
   private modeRows(): Array<Array<WorkModeItem>> {
-    const columns: number = Math.min(3, Math.max(2, this.workModes.length));
+    const columns: number = this.modeColumnCount();
     const rows: Array<Array<WorkModeItem>> = [];
     for (let i: number = 0; i < this.workModes.length; i += columns) {
       rows.push(this.workModes.slice(i, i + columns));
@@ -401,13 +408,13 @@ export struct HomeView {
                 this.tabletModeCard(mode)
               }, (mode: WorkModeItem) => `${mode.id}:${mode.tag}:${mode.description}`)
 
-              if (row.length < Math.min(3, Math.max(2, this.workModes.length))) {
-                Blank().layoutWeight(1)
+              if (row.length < this.modeColumnCount()) {
+                Blank().layoutWeight(this.modeColumnCount() - row.length)
               }
             }
             .width('100%')
             .alignItems(VerticalAlign.Top)
-          }, (_row: Array<WorkModeItem>, rowIndex: number) => `mode-row-${rowIndex}`)
+          }, (_row: Array<WorkModeItem>, rowIndex: number) => `mode-row-${rowIndex}-${this.workModes.length}`)
         }
         .width('100%')
       }

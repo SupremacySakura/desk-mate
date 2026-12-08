@@ -819,12 +819,16 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
 
     // Route incoming reverse touch/key events to this link's InputInjector.
     const auto input_batch = ch->session->take_input();
-    if (!input_batch.empty()) {
+    const auto pen_batch = ch->session->take_pen_input();
+    if (!input_batch.empty() || !pen_batch.empty()) {
       const bool allow = allow_input_.load(std::memory_order_acquire) &&
                          !screen_locked_.load(std::memory_order_acquire) &&
                          ch->session->input_requested();
       if (allow && ch->injector != nullptr) {
         std::lock_guard ilock(ch->injector_mutex);
+        for (const auto& pen_ev : pen_batch) {
+          (void)ch->injector->inject_pen(pen_ev);
+        }
         for (const auto& ev : input_batch) {
           (void)ch->injector->inject(ev);
         }

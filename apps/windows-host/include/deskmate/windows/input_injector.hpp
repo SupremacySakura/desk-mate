@@ -64,6 +64,21 @@ struct TouchContactSample {
   int screen_y{};
 };
 
+struct PenContactSample {
+  deskmate::protocol::PenPhase phase{deskmate::protocol::PenPhase::HoverMove};
+  int screen_x{};
+  int screen_y{};
+  std::uint32_t pressure{};  // 0..1024 (Win32 POINTER_PEN_INFO range)
+  std::int32_t tilt_x{};     // -90..90 degrees
+  std::int32_t tilt_y{};     // -90..90 degrees
+  std::uint32_t rotation{};  // 0..359 degrees
+  bool in_contact{false};
+  bool in_range{false};
+  bool barrel{false};
+  bool inverted{false};
+  bool eraser{false};
+};
+
 enum class MouseButtonKind {
   Left,
   Right,
@@ -135,6 +150,12 @@ class TouchInputSink {
   virtual bool send_native_touch(
       const std::vector<TouchContactSample>& contacts) = 0;
   virtual void reset_native_touch() = 0;
+  [[nodiscard]] virtual bool pen_injection_available() const { return false; }
+  virtual bool send_pen_input(const PenContactSample& sample) {
+    (void)sample;
+    return false;
+  }
+  virtual void reset_pen_input() {}
 };
 
 [[nodiscard]] std::unique_ptr<TouchInputSink> make_win32_touch_sink();
@@ -161,6 +182,7 @@ class InputInjector {
 
   bool inject(const deskmate::protocol::InputEvent& event,
               double now_seconds = -1.0);
+  bool inject_pen(const deskmate::protocol::PenInputEvent& event);
   void tick(double now_seconds = -1.0);
   void reset();
 
@@ -202,6 +224,7 @@ class InputInjector {
   void commit_single_press_if_needed(double now);
   void perform_left_click(int x, int y, double now);
   void perform_right_click(int x, int y);
+  void reset_touch_state_only();
   void reset_gesture_tracking_only();
   void current_trackpad_cursor(int& x, int& y);
   void map_point(float nx, float ny, int& x, int& y) const;
@@ -254,6 +277,8 @@ class InputInjector {
   bool multi_swipe_triggered_{false};
 
   bool native_touch_active_{false};
+  bool pen_active_{false};
+  bool pen_contact_down_{false};
 
   // Legacy non-multitouch wire fallback state.
   bool primary_down_{false};

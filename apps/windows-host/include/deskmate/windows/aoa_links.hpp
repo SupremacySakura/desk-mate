@@ -98,6 +98,15 @@ class LinkSession {
   }
   [[nodiscard]] virtual std::vector<deskmate::protocol::InputEvent>
   take_input() = 0;
+  [[nodiscard]] virtual std::vector<deskmate::protocol::PenInputEvent>
+  take_pen_input() {
+    return {};
+  }
+  virtual void send_tablet_target_info(std::uint32_t width_px,
+                                       std::uint32_t height_px) {
+    (void)width_px;
+    (void)height_px;
+  }
   [[nodiscard]] virtual std::vector<deskmate::protocol::ReceivedTouchBarMessage>
   take_touch_bar_messages() {
     return {};

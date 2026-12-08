@@ -48,6 +48,8 @@ public:
     bool SendInput(std::uint8_t kind, std::uint8_t pointer_id,
                    std::uint16_t flags, float x, float y, float dx, float dy,
                    std::uint32_t keycode);
+    bool SendPenInput(std::uint8_t phase, std::uint16_t flags, float x, float y,
+                      float pressure, float tilt_x, float tilt_y, float twist);
 
     void NoteLifecycle(const std::string &event);
     bool SetWorkMode(int mode);
@@ -92,6 +94,7 @@ private:
     std::atomic<bool> stop_requested_{false};
     std::atomic<bool> reconnect_requested_{false};
     std::atomic<bool> has_pending_input_{false};
+    std::atomic<bool> has_pending_pen_input_{false};
     std::atomic<bool> config_dirty_{false};
     std::atomic<bool> quality_dirty_{false};
     std::atomic<int> pending_work_mode_{0};
@@ -120,6 +123,7 @@ private:
     bool pending_decoder_recovery_ = false;
     const char *pending_decoder_recovery_reason_ = nullptr;
     std::deque<protocol::InputEvent> input_queue_;
+    std::deque<protocol::PenInputEvent> pen_input_queue_;
     std::uint64_t frames_received_ = 0;
     std::uint64_t frames_dropped_ = 0;
     std::uint64_t rx_bytes_ = 0;
@@ -148,6 +152,8 @@ private:
     int work_mode_ = 1;
     std::uint64_t work_mode_rejection_count_ = 0;
     protocol::HostCapabilities host_capabilities_{};
+    std::uint32_t tablet_target_width_ = 0;
+    std::uint32_t tablet_target_height_ = 0;
     double link_rtt_ms_ = -1.0;
     std::int64_t clock_offset_us_ = 0;
     std::chrono::steady_clock::time_point last_clock_sync_{};

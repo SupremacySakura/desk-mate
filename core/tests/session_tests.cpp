@@ -4320,6 +4320,108 @@ void test_stream_quality_hot_update_over_session() {
   CHECK_EQ(pair.device.stream_quality().max_bitrate_mbps, 60U);
 }
 
+void test_drawing_tablet_mode_pen_input_and_target_info_over_session() {
+  using deskmate::protocol::PenInputEvent;
+  using deskmate::protocol::PenPhase;
+  using deskmate::protocol::TabletTargetInfoMessage;
+  using deskmate::protocol::WorkMode;
+
+  HostSessionConfig host_cfg = default_host_config();
+  host_cfg.host_capabilities.input_capabilities =
+      deskmate::protocol::kInputCapHidKeyboard |
+      deskmate::protocol::kInputCapStylusPen;
+  SessionPair pair(host_cfg, default_device_config());
+  drive_to_streaming_with_first_idr(pair);
+  CHECK((pair.device.host_capabilities().input_capabilities &
+         deskmate::protocol::kInputCapStylusPen) != 0);
+
+  // Headless host rejects DrawingTablet cleanly.
+  pair.host.set_mirror_available(false);
+  CHECK_EQ(static_cast<int>(pair.device.request_work_mode(WorkMode::DrawingTablet)),
+           static_cast<int>(SessionCommandStatus::Ok));
+  for (int i = 0; i < 6; ++i) {
+    pair.device.pump();
+    pair.host.pump();
+  }
+  CHECK(!pair.host.is_terminal());
+  CHECK(pair.host.work_mode() == WorkMode::ExtendedDisplay);
+  CHECK(pair.device.work_mode() == WorkMode::ExtendedDisplay);
+  CHECK(pair.device.last_work_mode_rejected());
+
+  // Enable physical monitor and switch to DrawingTablet.
+  pair.host.set_mirror_available(true);
+  CHECK_EQ(static_cast<int>(pair.device.request_work_mode(WorkMode::DrawingTablet)),
+           static_cast<int>(SessionCommandStatus::Ok));
+  for (int i = 0; i < 6; ++i) {
+    pair.device.pump();
+    pair.host.pump();
+  }
+  CHECK(pair.host.work_mode() == WorkMode::DrawingTablet);
+  CHECK(pair.device.work_mode() == WorkMode::DrawingTablet);
+  CHECK(!pair.host.capture_encoding_intent());
+  CHECK(pair.host.input_injection_intent());
+  CHECK_EQ(static_cast<int>(pair.host.send_video_frame(
+               std::vector<std::uint8_t>{0x01, 0x02}, 1000ULL, false)),
+           static_cast<int>(VideoSendStatus::Paused));
+
+  // Host sends TabletTargetInfo to Device.
+  const TabletTargetInfoMessage target{0, 2560, 1440};
+  CHECK_EQ(static_cast<int>(pair.host.send_tablet_target_info(target)),
+           static_cast<int>(SessionCommandStatus::Ok));
+  for (int i = 0; i < 6; ++i) {
+    pair.host.pump();
+    pair.device.pump();
+  }
+  CHECK(pair.device.tablet_target_info().has_value());
+  CHECK(*pair.device.tablet_target_info() == target);
+  CHECK_EQ(pair.device.tablet_target_info_revision(), 1U);
+
+  // Device sends PenInputEvent + ExpressKey HID InputEvent.
+  PenInputEvent pen{};
+  pen.phase = PenPhase::Down;
+  pen.flags = static_cast<std::uint16_t>(
+      deskmate::protocol::kPenFlagInRange | deskmate::protocol::kPenFlagTipDown |
+      deskmate::protocol::kPenFlagDrawingTabletSurface);
+  pen.x = 0.5F;
+  pen.y = 0.25F;
+  pen.pressure = 0.72F;
+  pen.tilt_x = 12.0F;
+  pen.tilt_y = -18.5F;
+  pen.timestamp_us = 12345678ULL;
+  CHECK_EQ(static_cast<int>(pair.device.send_pen_input(pen)),
+           static_cast<int>(SessionCommandStatus::Ok));
+
+  InputEvent key{};
+  key.kind = InputKind::Key;
+  key.flags = deskmate::protocol::kKeyFlagDown;
+  key.keycode = 0x1D;  // HID Z
+  key.timestamp_us = 12345999ULL;
+  CHECK_EQ(static_cast<int>(pair.device.send_input(key)),
+           static_cast<int>(SessionCommandStatus::Ok));
+
+  for (int i = 0; i < 6; ++i) {
+    pair.device.pump();
+    pair.host.pump();
+  }
+  const auto pens = pair.host.take_pen_input_events();
+  CHECK_EQ(pens.size(), 1U);
+  CHECK(pens[0] == pen);
+  const auto inputs = pair.host.take_input_events();
+  CHECK_EQ(inputs.size(), 1U);
+  CHECK_EQ(inputs[0].keycode, 0x1DU);
+
+  // Switching back to ExtendedDisplay restores capture intent and requires IDR.
+  CHECK_EQ(static_cast<int>(pair.device.request_work_mode(WorkMode::ExtendedDisplay)),
+           static_cast<int>(SessionCommandStatus::Ok));
+  for (int i = 0; i < 6; ++i) {
+    pair.device.pump();
+    pair.host.pump();
+  }
+  CHECK(pair.host.work_mode() == WorkMode::ExtendedDisplay);
+  CHECK(pair.host.capture_encoding_intent());
+  CHECK(pair.host.pending_idr_request().has_value());
+}
+
 }  // namespace
 
 int main() {
@@ -4506,6 +4608,8 @@ int main() {
        test_mirror_display_work_mode_rejection_and_proportional_reconfigure},
       {"stream quality hot update over session",
        test_stream_quality_hot_update_over_session},
+      {"drawing tablet mode pen input and target info over session",
+       test_drawing_tablet_mode_pen_input_and_target_info_over_session},
   };
   for (const auto& test : tests) {
     const int before = failures;

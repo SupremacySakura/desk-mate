@@ -56,8 +56,10 @@ import {
 import { AboutContentView } from '../components/AboutView';
 import { DiagnosticsView } from '../components/DiagnosticsView';
 import { DisplayHudOverlay } from '../components/DisplayHudOverlay';
+import { DrawingTabletView } from '../components/DrawingTabletView';
 import { HomeView } from '../components/HomeView';
 import { KeyboardTrackpadView } from '../components/KeyboardTrackpadView';
+import { PenInputRouter, PenSurfaceRect } from '../deskmate/PenInputRouter';
 import { SettingsView } from '../components/SettingsView';
 import { StudioGlyph } from '../components/StudioGlyph';
 import {
@@ -117,6 +119,10 @@ struct Index {
   @State private currentWorkMode: number = 1;
   @State private hostSupportsMirrorDisplay: boolean = true;
   @State private hostSupportsStreamQuality: boolean = true;
+  @State private hostSupportsStylusPen: boolean = true;
+  @State private tabletTargetWidth: number = 0;
+  @State private tabletTargetHeight: number = 0;
+  private displayPenRouter: PenInputRouter = new PenInputRouter();
   private lastDisplayWorkMode: number = 1;
   private lastWorkModeRejectionCount: number = 0;
   @State private handshakeHostOs: string = 'unknown';
@@ -210,6 +216,10 @@ struct Index {
         this.lastDisplayWorkMode = 1;
         this.hostSupportsMirrorDisplay = true;
         this.hostSupportsStreamQuality = true;
+        this.hostSupportsStylusPen = true;
+        this.tabletTargetWidth = 0;
+        this.tabletTargetHeight = 0;
+        this.displayPenRouter.cancelIfActive(false);
         this.lastWorkModeRejectionCount = 0;
         this.droppedFrames = 0;
         this.codecChangedWhileConnected = false;
@@ -251,7 +261,7 @@ struct Index {
           } else {
             this.beginKeyboardAutoReconnect(false);
           }
-        } else if (this.page === 'display') {
+        } else if (this.page === 'display' || this.page === 'drawing_tablet') {
           this.navigate('home');
         }
       }
@@ -521,7 +531,7 @@ struct Index {
   }
 
   private resolveTargetWindowOrientation(): window.Orientation {
-    if (this.page === 'keyboard') {
+    if (this.page === 'keyboard' || this.page === 'drawing_tablet') {
       return preferredOrientationForPage(this.isPhone, true, 'landscape', true);
     }
     if (this.page === 'display') {
@@ -554,7 +564,7 @@ struct Index {
   }
 
   private applyWindowPresentation(appWindow: window.Window): void {
-    const immersive: boolean = this.page === 'display' || this.page === 'keyboard';
+    const immersive: boolean = this.page === 'display' || this.page === 'keyboard' || this.page === 'drawing_tablet';
     const bars: Array<'status' | 'navigation'> = immersive ? [] : ['status', 'navigation'];
     appWindow.setWindowSystemBarEnable(bars).catch(() => {});
     this.applyOrientationForPage(appWindow);
@@ -876,7 +886,10 @@ struct Index {
           } else if (this.keyboardReconnectState === 'connected') {
             this.beginKeyboardAutoReconnect(false);
           }
-        } else if (this.page === 'display') {
+        } else if (this.page === 'display' || this.page === 'drawing_tablet') {
+          if (this.page === 'drawing_tablet') {
+            this.sendReleaseAllAndCancel();
+          }
           this.frameReady = false;
           this.enteredThisLink = false;
           this.displayReconnectPending = false;
@@ -945,7 +958,7 @@ struct Index {
         this.bitrateMbps = 0;
         this.decodeAvgMs = -1;
         this.linkRttMs = -1;
-        if (this.page === 'keyboard') {
+        if (this.page === 'keyboard' || this.page === 'drawing_tablet') {
           this.sendReleaseAllAndCancel();
           this.enteredThisLink = false;
           this.navigate('home');
@@ -1150,9 +1163,10 @@ struct Index {
   }
 
   onPageHide(): void {
-    if (this.page === 'keyboard') {
+    if (this.page === 'keyboard' || this.page === 'drawing_tablet') {
       this.sendReleaseAllAndCancel();
     }
+    this.displayPenRouter.cancelIfActive(this.page === 'drawing_tablet');
   }
 
   private parseEngine(): EngineSnapshot | undefined {
@@ -1198,11 +1212,36 @@ struct Index {
       if (parsed.hostSupportsStreamQuality !== undefined) {
         this.hostSupportsStreamQuality = parsed.hostSupportsStreamQuality;
       }
+      if (parsed.hostSupportsStylusPen !== undefined) {
+        this.hostSupportsStylusPen = parsed.hostSupportsStylusPen;
+      }
+    }
+    if (parsed.tabletTargetWidth !== undefined && parsed.tabletTargetWidth > 0) {
+      this.tabletTargetWidth = parsed.tabletTargetWidth;
+    }
+    if (parsed.tabletTargetHeight !== undefined && parsed.tabletTargetHeight > 0) {
+      this.tabletTargetHeight = parsed.tabletTargetHeight;
+    }
+    if (parsed.session === 'streaming') {
+      if (parsed.workMode === 4 && !this.isPhone && this.page === 'display') {
+        this.activeWorkModeId = 'drawing_tablet';
+        this.displayReconnectPending = false;
+        this.nonStreamingSince = 0;
+        this.navigate('drawing_tablet');
+      } else if ((parsed.workMode === 1 || parsed.workMode === 3) && this.page === 'drawing_tablet') {
+        this.sendReleaseAllAndCancel();
+        this.lastRenderProgressAt = Date.now();
+        this.nonStreamingSince = 0;
+        this.displayReconnectPending = false;
+        this.reconnectSawTransition = false;
+        this.activeWorkModeId = parsed.workMode === 3 ? 'mirror_display' : 'extend_display';
+        this.navigate('display');
+      }
     }
     const rejCount: number = parsed.workModeRejectionCount || 0;
     if (rejCount > this.lastWorkModeRejectionCount) {
       this.lastWorkModeRejectionCount = rejCount;
-      this.showToast('当前电脑无物理显示器，无法启用镜像主屏');
+      this.showToast('当前电脑无物理显示器，无法切换该模式');
     }
     if (parsed.hostOs !== undefined && parsed.hostOs.length > 0) {
       this.handshakeHostOs = parsed.hostOs;
@@ -1471,6 +1510,35 @@ struct Index {
     this.navigate('home');
   }
 
+  private enterDrawingTabletMode(): void {
+    this.activeWorkModeId = 'drawing_tablet';
+    this.enteredThisLink = true;
+    this.currentWorkMode = 4;
+    native.setWorkMode(4);
+    this.navigate('drawing_tablet');
+  }
+
+  private switchDrawingTabletToDisplayMode(): void {
+    this.sendReleaseAllAndCancel();
+    this.lastRenderProgressAt = Date.now();
+    this.nonStreamingSince = 0;
+    this.displayReconnectPending = false;
+    this.reconnectSawTransition = false;
+    const restoreMode: number = (this.lastDisplayWorkMode === 3 && this.hostSupportsMirrorDisplay) ? 3 : 1;
+    this.currentWorkMode = restoreMode;
+    this.activeWorkModeId = restoreMode === 3 ? 'mirror_display' : 'extend_display';
+    native.setWorkMode(restoreMode);
+    this.navigate('display');
+  }
+
+  private exitDrawingTabletToHome(): void {
+    this.sendReleaseAllAndCancel();
+    const restoreMode: number = (this.lastDisplayWorkMode === 3 && this.hostSupportsMirrorDisplay) ? 3 : 1;
+    this.currentWorkMode = restoreMode;
+    native.setWorkMode(restoreMode);
+    this.navigate('home');
+  }
+
   private toggleMirrorModeInSession(): void {
     if (!this.hostSupportsMirrorDisplay) {
       this.showToast('请将电脑端升级至最新版本以启用镜像主屏');
@@ -1530,6 +1598,27 @@ struct Index {
         return;
       }
       this.showToast('请先使用 USB-C 数据线连接电脑');
+      return;
+    }
+
+    if (mode.id === 'drawing_tablet') {
+      if (this.link.state === 'error') {
+        this.accessoryLink.retry();
+        return;
+      }
+      if (this.isDisconnected()) {
+        this.triggerReconnect(false);
+        return;
+      }
+      if (this.link.state === 'connected') {
+        if (!this.hostSupportsStylusPen) {
+          this.showToast('请将电脑端升级至最新版本以启用数位板模式');
+          return;
+        }
+        this.enterDrawingTabletMode();
+        return;
+      }
+      this.showToast('请先使用 USB-C 数据线连接电脑');
     }
   }
 
@@ -1537,6 +1626,7 @@ struct Index {
     this.controlsExpanded = false;
     if (page !== 'display') {
       this.clearAutoRotateTimer();
+      this.displayPenRouter.cancelIfActive(false);
     }
     if (this.latestEngineJson !== this.engine) {
       this.engine = this.latestEngineJson;
@@ -1563,6 +1653,10 @@ struct Index {
     }
     if (this.page === 'keyboard') {
       this.exitKeyboardToHome();
+      return true;
+    }
+    if (this.page === 'drawing_tablet') {
+      this.exitDrawingTabletToHome();
       return true;
     }
     if (this.page !== 'home') {
@@ -1717,9 +1811,9 @@ struct Index {
     }
     rows.push(
       { label: '会话阶段', value: parsed.session },
-      { label: '工作模式', value: parsed.workMode === 3 ? '镜像主屏' : (parsed.workMode === 2 ? '键盘与触控板' : '扩展副屏') },
+      { label: '工作模式', value: parsed.workMode === 4 ? '数位板' : (parsed.workMode === 3 ? '镜像主屏' : (parsed.workMode === 2 ? '键盘与触控板' : '扩展副屏')) },
       { label: '画质与码率', value: `${streamQualityDisplayName(this.streamQualityPreset)} · 上限 ${maxBitrateDisplayName(this.maxBitrateMbps)}` },
-      { label: '主机能力', value: `0x${(parsed.inputCapabilities || 0).toString(16).toUpperCase().padStart(4, '0')} · 镜像=${parsed.hostSupportsMirrorDisplay ? '支持' : '否'} · 画质=${parsed.hostSupportsStreamQuality ? '支持' : '否'}` },
+      { label: '主机能力', value: `0x${(parsed.inputCapabilities || 0).toString(16).toUpperCase().padStart(4, '0')} · 镜像=${parsed.hostSupportsMirrorDisplay ? '支持' : '否'} · 画质=${parsed.hostSupportsStreamQuality ? '支持' : '否'} · 压感笔=${parsed.hostSupportsStylusPen ? '支持' : '否'}` },
       { label: '触控后端', value: trackpadBackendLabel(parsed.trackpadBackend) },
       { label: '协商编码', value: `${parsed.codec || '未协商'}（偏好：${codecDisplayName(parsed.preferredCodec || this.preferredCodec)}）` },
       { label: '输出规格', value: `${parsed.resolution || parsed.profile || '未协商'}（目标：${resTargetLabel} · ${refreshLabel} / 屏幕 ${parsed.displayResolution || ''}@${parsed.displayRefreshHz || 0}Hz）` },
@@ -1976,7 +2070,8 @@ struct Index {
                   this.frameReady,
                   this.isDisconnected(),
                   this.isPhone,
-                  this.hostSupportsMirrorDisplay
+                  this.hostSupportsMirrorDisplay,
+                  this.hostSupportsStylusPen
                 ),
                 recentHosts: this.visibleRecentHosts(),
                 onDisconnect: () => this.handleDisconnectUsb(),
@@ -2054,6 +2149,16 @@ struct Index {
     return this.page === 'display' ? this.currentDisplayViewport().topVp : 0;
   }
 
+  private displayPenSurfaceRect(): PenSurfaceRect {
+    const vp: DisplayViewport = this.currentDisplayViewport();
+    return {
+      leftVp: 0,
+      topVp: 0,
+      widthVp: vp.widthVp,
+      heightVp: vp.heightVp
+    };
+  }
+
   build() {
     Stack({ alignContent: Alignment.TopStart }) {
       XComponent({
@@ -2068,8 +2173,40 @@ struct Index {
           top: this.xComponentMarginTop()
         })
         .backgroundColor('#000000')
+        .onTouch((event: TouchEvent) => {
+          if (this.page === 'display' && this.link.state === 'connected' && this.frameReady && this.hostSupportsStylusPen) {
+            this.displayPenRouter.handleTouchEvent(event, this.displayPenSurfaceRect(), false);
+          }
+        })
+        .onHover((isHover: boolean, event: HoverEvent) => {
+          if (this.page === 'display' && this.link.state === 'connected' && this.frameReady && this.hostSupportsStylusPen) {
+            this.displayPenRouter.handleHover(isHover, event, this.displayPenSurfaceRect(), false);
+          }
+        })
+        .onHoverMove((event: HoverEvent) => {
+          if (this.page === 'display' && this.link.state === 'connected' && this.frameReady && this.hostSupportsStylusPen) {
+            this.displayPenRouter.handleHoverMove(event, this.displayPenSurfaceRect(), false);
+          }
+        })
 
-      if (this.page === 'keyboard') {
+      if (this.page === 'drawing_tablet') {
+        DrawingTabletView({
+          hostName: this.activeHostIdentity().name,
+          hostOs: this.activeHostIdentity().os,
+          handshakeHostOs: this.handshakeHostOs,
+          targetWidthPx: this.tabletTargetWidth,
+          targetHeightPx: this.tabletTargetHeight,
+          padLeft: Math.max(10, this.safeLeftVp, this.cutoutLeftVp),
+          padRight: Math.max(10, this.safeRightVp, this.cutoutRightVp),
+          padTop: Math.max(8, this.cutoutTopVp > 0 ? this.cutoutTopVp + 2 : 8),
+          padBottom: Math.max(8, this.safeBottomVp),
+          onReturnHome: () => this.exitDrawingTabletToHome(),
+          onSwitchToDisplay: () => this.switchDrawingTabletToDisplayMode()
+        })
+          .width('100%')
+          .height('100%')
+          .zIndex(2)
+      } else if (this.page === 'keyboard') {
         KeyboardTrackpadView({
           isPhone: this.isPhone,
           hostName: this.activeHostIdentity().name,

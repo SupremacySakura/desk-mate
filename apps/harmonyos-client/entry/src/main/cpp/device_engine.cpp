@@ -586,7 +586,8 @@ bool DeviceEngine::SetWorkMode(int mode)
 {
     if (mode != static_cast<int>(protocol::WorkMode::ExtendedDisplay) &&
         mode != static_cast<int>(protocol::WorkMode::KeyboardTrackpad) &&
-        mode != static_cast<int>(protocol::WorkMode::MirrorDisplay)) {
+        mode != static_cast<int>(protocol::WorkMode::MirrorDisplay) &&
+        mode != static_cast<int>(protocol::WorkMode::DrawingTablet)) {
         return false;
     }
     desired_work_mode_.store(mode, std::memory_order_release);
@@ -716,6 +717,41 @@ bool DeviceEngine::SendInput(std::uint8_t kind, std::uint8_t pointer_id,
                 .count());
         input_queue_.push_back(event);
         has_pending_input_.store(true, std::memory_order_release);
+    }
+    const int fd = wake_fd_.load(std::memory_order_acquire);
+    if (fd >= 0) {
+        const std::uint64_t value = 1;
+        const ssize_t written = ::write(fd, &value, sizeof(value));
+        (void)written;
+    }
+    return true;
+}
+
+bool DeviceEngine::SendPenInput(std::uint8_t phase, std::uint16_t flags,
+                                float x, float y, float pressure,
+                                float tilt_x, float tilt_y, float twist)
+{
+    {
+        std::lock_guard lock(mutex_);
+        if (pen_input_queue_.size() >= kMaxQueuedInput) {
+            pen_input_queue_.pop_front();
+            ++input_events_rejected_;
+        }
+        protocol::PenInputEvent event{};
+        event.phase = static_cast<protocol::PenPhase>(phase);
+        event.flags = flags;
+        event.x = x;
+        event.y = y;
+        event.pressure = pressure;
+        event.tilt_x = tilt_x;
+        event.tilt_y = tilt_y;
+        event.twist = twist;
+        event.timestamp_us = static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now().time_since_epoch())
+                .count());
+        pen_input_queue_.push_back(event);
+        has_pending_pen_input_.store(true, std::memory_order_release);
     }
     const int fd = wake_fd_.load(std::memory_order_acquire);
     if (fd >= 0) {
@@ -1214,6 +1250,8 @@ void DeviceEngine::WorkerMain()
             work_mode_ = 1;
             work_mode_rejection_count_ = 0;
             host_capabilities_ = protocol::HostCapabilities{};
+            tablet_target_width_ = 0;
+            tablet_target_height_ = 0;
             touchbar_granted_mask_ = 0;
             tb_system_.reset();
             tb_media_.reset();
@@ -1279,6 +1317,28 @@ void DeviceEngine::WorkerMain()
                 for (const InputEvent &event : pending_input) {
                     if (session_ != nullptr &&
                         session_->send_input(event) == SessionCommandStatus::Ok) {
+                        ++sent;
+                    } else {
+                        ++rejected;
+                    }
+                }
+                if (sent > 0 || rejected > 0) {
+                    std::lock_guard lock(mutex_);
+                    input_events_sent_ += sent;
+                    input_events_rejected_ += rejected;
+                }
+            }
+            if (has_pending_pen_input_.exchange(false, std::memory_order_acq_rel)) {
+                std::deque<protocol::PenInputEvent> pending_pen;
+                {
+                    std::lock_guard lock(mutex_);
+                    pending_pen.swap(pen_input_queue_);
+                }
+                std::uint64_t sent = 0;
+                std::uint64_t rejected = 0;
+                for (const protocol::PenInputEvent &event : pending_pen) {
+                    if (session_ != nullptr &&
+                        session_->send_pen_input(event) == SessionCommandStatus::Ok) {
                         ++sent;
                     } else {
                         ++rejected;
@@ -1373,7 +1433,8 @@ void DeviceEngine::WorkerMain()
                 }
                 if (foreground_recovery &&
                     session_->state() == SessionState::Streaming &&
-                    session_->work_mode() != protocol::WorkMode::KeyboardTrackpad) {
+                    session_->work_mode() != protocol::WorkMode::KeyboardTrackpad &&
+                    session_->work_mode() != protocol::WorkMode::DrawingTablet) {
                     RecoverDecoder("foreground_resume");
                 }
             }
@@ -1410,6 +1471,7 @@ void DeviceEngine::WorkerMain()
                 }
                 if (current_state == SessionState::Streaming &&
                     session_->work_mode() != protocol::WorkMode::KeyboardTrackpad &&
+                    session_->work_mode() != protocol::WorkMode::DrawingTablet &&
                     decoder_ != nullptr && decoder_->surface_attached() &&
                     current_lifecycle != "background") {
                     const std::uint64_t rendered_now = decoder_->stats().frames_rendered;
@@ -1435,6 +1497,7 @@ void DeviceEngine::WorkerMain()
                 const auto io_snapshot = io.stats();
                 const auto clock_est = session_->clock_estimate();
                 const auto host_caps = session_->host_capabilities();
+                const auto tablet_info = session_->tablet_target_info();
                 const int cur_wm = static_cast<int>(session_->work_mode());
                 const auto rej_count = session_->work_mode_rejection_count();
                 std::lock_guard lock(mutex_);
@@ -1443,6 +1506,10 @@ void DeviceEngine::WorkerMain()
                 work_mode_ = cur_wm;
                 work_mode_rejection_count_ = rej_count;
                 host_capabilities_ = host_caps;
+                tablet_target_width_ =
+                    tablet_info.has_value() ? tablet_info->target_width_px : 0;
+                tablet_target_height_ =
+                    tablet_info.has_value() ? tablet_info->target_height_px : 0;
                 if (clock_est.has_value()) {
                     link_rtt_ms_ =
                         static_cast<double>(clock_est->rtt_ns) / 1'000'000.0;
@@ -1731,6 +1798,9 @@ std::string DeviceEngine::SnapshotJson() const
          << "\"inputCapabilities\":" << host_capabilities_.input_capabilities << ","
          << "\"hostSupportsMirrorDisplay\":" << ((host_capabilities_.input_capabilities & protocol::kInputCapMirrorDisplay) != 0 ? "true" : "false") << ","
          << "\"hostSupportsStreamQuality\":" << ((host_capabilities_.input_capabilities & protocol::kInputCapStreamQuality) != 0 ? "true" : "false") << ","
+         << "\"hostSupportsStylusPen\":" << ((host_capabilities_.input_capabilities & protocol::kInputCapStylusPen) != 0 ? "true" : "false") << ","
+         << "\"tabletTargetWidth\":" << tablet_target_width_ << ","
+         << "\"tabletTargetHeight\":" << tablet_target_height_ << ","
          << "\"audioActive\":" << (audio_active_ ? "true" : "false") << ","
          << "\"error\":\"" << last_error_ << "\""
          << "}";

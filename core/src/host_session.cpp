@@ -59,9 +59,14 @@ struct HostSession::Impl final : EndpointCore {
 
   void flush_outbound() override { scheduler_.pump_priority(); }
 
+  [[nodiscard]] static bool is_video_paused_work_mode(WorkMode mode) noexcept {
+    return mode == WorkMode::KeyboardTrackpad ||
+           mode == WorkMode::DrawingTablet;
+  }
+
   [[nodiscard]] std::uint64_t heartbeat_interval_ns() const override {
     if (state() == SessionState::Streaming &&
-        work_mode_ == WorkMode::KeyboardTrackpad) {
+        is_video_paused_work_mode(work_mode_)) {
       return kKeyboardTrackpadKeepaliveIntervalNs;
     }
     return kHeartbeatIntervalNs;
@@ -203,6 +208,20 @@ struct HostSession::Impl final : EndpointCore {
     if (!input_injection_intent_) {
       return;
     }
+    if (is_pen_input_payload(payload)) {
+      const auto decoded = decode_pen_input_payload(payload);
+      if (!decoded) {
+        return;
+      }
+      PenInputEvent event = decoded.value();
+      event.timestamp_us = header.timestamp_us;
+      pen_input_events_.push_back(event);
+      if (pen_input_events_.size() > kMaxQueuedInputEvents) {
+        pen_input_events_.erase(pen_input_events_.begin());
+        ++pen_input_events_dropped_;
+      }
+      return;
+    }
     const auto decoded = decode_input_payload(payload);
     if (!decoded) {
       return;
@@ -220,6 +239,33 @@ struct HostSession::Impl final : EndpointCore {
     std::vector<InputEvent> events;
     events.swap(input_events_);
     return events;
+  }
+
+  std::vector<PenInputEvent> take_pen_input_events() {
+    std::vector<PenInputEvent> events;
+    events.swap(pen_input_events_);
+    return events;
+  }
+
+  SessionCommandStatus send_tablet_target_info(
+      const TabletTargetInfoMessage& info) {
+    if (is_terminal() || state() != SessionState::Streaming ||
+        !negotiated_stream().has_value()) {
+      return SessionCommandStatus::InvalidState;
+    }
+    const auto body = encode_tablet_target_info(info);
+    if (!body) {
+      return SessionCommandStatus::InvalidArgument;
+    }
+    tablet_target_info_ = info;
+    queue_control(ControlOpcode::TabletTargetInfo, 0,
+                  negotiated_stream()->config_id, body.value(), 0);
+    return SessionCommandStatus::Ok;
+  }
+
+  [[nodiscard]] const std::optional<TabletTargetInfoMessage>&
+  tablet_target_info() const {
+    return tablet_target_info_;
   }
 
   void handle_touch_bar_control(const ControlMessage& message) {
@@ -301,7 +347,7 @@ struct HostSession::Impl final : EndpointCore {
       return VideoSendStatus::VideoUnavailable;
     }
     if (state() == SessionState::Paused ||
-        work_mode_ == WorkMode::KeyboardTrackpad) {
+        is_video_paused_work_mode(work_mode_)) {
       return VideoSendStatus::Paused;
     }
     if (pause_after_reconfiguration_) {
@@ -785,7 +831,7 @@ struct HostSession::Impl final : EndpointCore {
       begin_pause(false);
     } else {
       set_capture_intent(!screen_recording_revoked_ && !display_error_ &&
-                         work_mode_ != WorkMode::KeyboardTrackpad);
+                         !is_video_paused_work_mode(work_mode_));
       set_input_intent(!accessibility_revoked_ && !display_error_);
       refresh_states();
     }
@@ -794,7 +840,7 @@ struct HostSession::Impl final : EndpointCore {
   void apply_work_mode_transition(WorkMode next_mode) {
     const WorkMode prev_mode = work_mode_;
     work_mode_ = next_mode;
-    if (next_mode == WorkMode::KeyboardTrackpad) {
+    if (is_video_paused_work_mode(next_mode)) {
       set_capture_intent(false);
       scheduler_.discard_unstarted_video_frames();
     } else if (next_mode != prev_mode) {
@@ -827,7 +873,10 @@ struct HostSession::Impl final : EndpointCore {
       return;
     }
     const WorkMode next_mode = decoded.value().mode;
-    if (next_mode == WorkMode::MirrorDisplay && !mirror_available_) {
+    const bool needs_physical_display =
+        next_mode == WorkMode::MirrorDisplay ||
+        next_mode == WorkMode::DrawingTablet;
+    if (needs_physical_display && !mirror_available_) {
       const auto rejected = encode_set_work_mode(SetWorkModeMessage{
           work_mode_,
           static_cast<std::uint8_t>(kWorkModeFlagAck | kWorkModeFlagRejected)});
@@ -853,10 +902,13 @@ struct HostSession::Impl final : EndpointCore {
     }
     if (mode != WorkMode::ExtendedDisplay &&
         mode != WorkMode::KeyboardTrackpad &&
-        mode != WorkMode::MirrorDisplay) {
+        mode != WorkMode::MirrorDisplay &&
+        mode != WorkMode::DrawingTablet) {
       return SessionCommandStatus::InvalidArgument;
     }
-    if (mode == WorkMode::MirrorDisplay && !mirror_available_) {
+    if ((mode == WorkMode::MirrorDisplay ||
+         mode == WorkMode::DrawingTablet) &&
+        !mirror_available_) {
       return SessionCommandStatus::DisplayUnavailable;
     }
     if (mode == work_mode_) {
@@ -983,7 +1035,7 @@ struct HostSession::Impl final : EndpointCore {
         begin_pause(false);
       } else {
         set_capture_intent(!screen_recording_revoked_ && !display_error_ &&
-                           work_mode_ != WorkMode::KeyboardTrackpad);
+                           !is_video_paused_work_mode(work_mode_));
         set_input_intent(!accessibility_revoked_ && !display_error_);
         refresh_states();
       }
@@ -1250,6 +1302,7 @@ struct HostSession::Impl final : EndpointCore {
     // injected after the screen locks, the session pauses, or the stream is
     // replaced.
     input_events_.clear();
+    pen_input_events_.clear();
     if (boundary_ != nullptr) {
       boundary_->set_input_injection_intent(enabled);
     }
@@ -1339,6 +1392,9 @@ struct HostSession::Impl final : EndpointCore {
   std::set<std::uint32_t> retired_config_ids_;
   std::vector<InputEvent> input_events_;
   std::uint64_t input_events_dropped_{};
+  std::vector<PenInputEvent> pen_input_events_;
+  std::uint64_t pen_input_events_dropped_{};
+  std::optional<TabletTargetInfoMessage> tablet_target_info_;
   std::vector<ReceivedTouchBarMessage> received_touch_bar_messages_;
   HostSendScheduler scheduler_;
 };
@@ -1459,6 +1515,17 @@ AudioSendStatus HostSession::send_audio_frame(const AudioFrame& frame,
 }
 std::vector<InputEvent> HostSession::take_input_events() {
   return impl_->take_input_events();
+}
+std::vector<PenInputEvent> HostSession::take_pen_input_events() {
+  return impl_->take_pen_input_events();
+}
+SessionCommandStatus HostSession::send_tablet_target_info(
+    const TabletTargetInfoMessage& info) {
+  return impl_->send_tablet_target_info(info);
+}
+const std::optional<TabletTargetInfoMessage>&
+HostSession::tablet_target_info() const {
+  return impl_->tablet_target_info();
 }
 SessionCommandStatus HostSession::send_touch_bar_message(
     ControlOpcode opcode, std::span<const std::uint8_t> body) {

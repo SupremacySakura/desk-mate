@@ -27,6 +27,56 @@ void HostController::ensure_capture_for_channel(
     quality = ch->session->stream_quality();
     quality_rev = ch->session->stream_quality_revision();
   }
+  if (work_mode == deskmate::protocol::WorkMode::DrawingTablet) {
+    stop_capture_for_channel(ch);
+    bool had_vdd = false;
+    { 
+      std::lock_guard lock(mutex_);
+      had_vdd = ch->owns_virtual_display;
+      ch->owns_virtual_display = false;
+      ch->dpi_scale_applied = false;
+    }
+    if (had_vdd) {
+      vdd_.destroy_display(ch->link_id);
+      invalidate_vdd_status();
+      append_log("[link " + std::to_string(ch->link_id) +
+                 "] 切换至数位板模式，已移除独立虚拟扩展屏");
+    }
+    std::uint32_t target_w = 0;
+    std::uint32_t target_h = 0;
+    {
+      std::lock_guard lock(mutex_);
+      refresh_monitors_locked();
+      ch->session->set_mirror_available(has_physical_monitor_locked());
+      const auto* phys = pick_physical_mirror_monitor_locked(ch);
+      if (phys != nullptr) {
+        ch->monitor_handle = phys->handle;
+        ch->monitor_device_name = phys->name;
+        ch->monitor_display_id = phys->display_id;
+        ch->monitor_adapter_low = phys->adapter_low;
+        ch->monitor_adapter_high = phys->adapter_high;
+        ch->monitor_target_id = phys->target_id;
+        target_w = static_cast<std::uint32_t>(std::max(0, phys->width));
+        target_h = static_cast<std::uint32_t>(std::max(0, phys->height));
+        if (ch->injector != nullptr) {
+          std::lock_guard ilock(ch->injector_mutex);
+          ch->injector->set_target(
+              InjectorTarget{phys->left, phys->top, phys->width, phys->height});
+        }
+        ch->capture_error.clear();
+      } else {
+        ch->monitor_handle = 0;
+        ch->monitor_device_name.clear();
+        ch->monitor_display_id = 0;
+        ch->capture_error = "当前宿主机没有可用的物理显示器，无法进入数位板模式。";
+      }
+      ch->capture_work_mode = work_mode;
+    }
+    if (target_w > 0 && target_h > 0 && ch->session != nullptr) {
+      ch->session->send_tablet_target_info(target_w, target_h);
+    }
+    return;
+  }
   if (!want_video) {
     stop_capture_for_channel(ch);
     return;
@@ -658,7 +708,9 @@ void HostController::rearrange_monitors() {
       (void)id;
       if (ch->monitor_handle != 0 &&
           ch->capture_work_mode !=
-              deskmate::protocol::WorkMode::MirrorDisplay) {
+              deskmate::protocol::WorkMode::MirrorDisplay &&
+          ch->capture_work_mode !=
+              deskmate::protocol::WorkMode::DrawingTablet) {
         placements.emplace_back(ch->monitor_handle,
                                 static_cast<int>(ch->position));
       }

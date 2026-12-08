@@ -47,6 +47,10 @@ class SessionLink final : public LinkSession {
                         std::vector<std::uint8_t> body) override;
   [[nodiscard]] std::vector<deskmate::protocol::InputEvent> take_input()
       override;
+  [[nodiscard]] std::vector<deskmate::protocol::PenInputEvent> take_pen_input()
+      override;
+  void send_tablet_target_info(std::uint32_t width_px,
+                               std::uint32_t height_px) override;
   [[nodiscard]] std::vector<deskmate::protocol::ReceivedTouchBarMessage>
   take_touch_bar_messages() override;
   [[nodiscard]] std::uint32_t take_keyframe_request() override;

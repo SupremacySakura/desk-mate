@@ -130,9 +130,10 @@ extension AppController {
             if liveMode != channel.workMode {
                 let prevMode = channel.workMode
                 channel.workMode = liveMode
-                let needsMirrorTransition = (liveMode == 3) || (prevMode == 3 && liveMode == 1) ||
+                let needsModeTransition = (liveMode == 3) || (liveMode == 4) ||
+                    ((prevMode == 3 || prevMode == 4) && liveMode == 1) ||
                     (liveMode == 1 && autoVirtualDisplay && channel.displaySession?.info.createdByUs == false)
-                if needsMirrorTransition {
+                if needsModeTransition {
                     Task { @MainActor in
                         await self.handleWorkModeChanged(for: channel, previousMode: prevMode, newMode: liveMode)
                     }
@@ -187,6 +188,9 @@ extension AppController {
         }
         if channel.bridgeState == "awaiting_client_hello" {
             return ("等待「\(name)」确认", "请在设备上打开桌伴副屏，并在系统提示中允许 USB 配件连接。", "USB 已连接", true, false)
+        }
+        if channel.bridgeState == "streaming" && channel.workMode == 4 {
+            return ("「\(name)」处于数位板模式", "已暂停视频流并释放虚拟屏，直接将压感笔坐标映射到选定物理显示器。", "数位板", true, false)
         }
         if streaming {
             if channel.workMode == 3 {
@@ -472,7 +476,7 @@ extension AppController {
         windowModel.state.hostName.withCString { dm_bridge_set_host_name(bridge, $0) }
         let hidTrackpadAvailable = InputInjector.hasVirtualTrackpadHID
         let trackpadBackend: UInt8 = hidTrackpadAvailable ? 1 : 2
-        dm_bridge_set_host_capabilities(bridge, 1, trackpadBackend, 0x003F)
+        dm_bridge_set_host_capabilities(bridge, 1, trackpadBackend, 0x007F)
         dm_bridge_set_mirror_available(bridge, DisplayInventory.physicalDisplays().isEmpty ? 0 : 1)
         dm_bridge_set_log(bridge, { message, _ in
             guard let message else { return }
@@ -523,12 +527,12 @@ extension AppController {
                     self.fatalError = nil
                     Task { await self.startCaptureIfNeeded(for: channel) }
                 } else {
-                    let isKeyboardTrackpadMode =
-                        (self.bridge.map { dm_bridge_link_work_mode($0, linkID) == 2 } ?? false) ||
-                        channel.inputWanted
-                    // Preserve the virtual display during Keyboard & Trackpad mode so
-                    // switching back to Extended Display completes in < 300ms.
-                    self.stopCapture(for: channel, destroyAutoDisplay: !isKeyboardTrackpadMode)
+                    let activeMode = self.bridge.map { dm_bridge_link_work_mode($0, linkID) } ?? channel.workMode
+                    let isDrawingTabletMode = (activeMode == 4)
+                    let isKeyboardTrackpadMode = !isDrawingTabletMode && ((activeMode == 2) || channel.inputWanted)
+                    // Preserve the virtual display during Keyboard & Trackpad mode (<300ms return),
+                    // but destroy it immediately in DrawingTablet mode so windows return to the physical screen.
+                    self.stopCapture(for: channel, destroyAutoDisplay: !isKeyboardTrackpadMode, immediate: isDrawingTabletMode)
                 }
             }
             self.syncWindow()
@@ -721,6 +725,16 @@ extension AppController {
         }
     }
 
+    func targetBoundsForPen(channel: DeviceChannel, isDrawingTabletSurface: Bool) -> CGRect {
+        if channel.workMode == 4 || isDrawingTabletSurface {
+            if let physical = resolveMirrorPhysicalDisplay(for: channel) {
+                return CGDisplayBounds(physical.id)
+            }
+            return CGDisplayBounds(CGMainDisplayID())
+        }
+        return channel.displaySession?.bounds() ?? CGDisplayBounds(CGMainDisplayID())
+    }
+
     func drainInput(_ bridge: OpaquePointer, for channel: DeviceChannel) {
         let canInject = channel.inputWanted && allowInput && cachedInputPermission
         var buffer = [DMInputEvent](repeating: DMInputEvent(), count: 32)
@@ -753,6 +767,23 @@ extension AppController {
                 }
             }
             if count < Int32(buffer.count) { break }
+        }
+
+        var penBuffer = [DMPenInputEvent](repeating: DMPenInputEvent(), count: 64)
+        while true {
+            let penCount = penBuffer.withUnsafeMutableBufferPointer { pointer -> Int32 in
+                guard let base = pointer.baseAddress else { return 0 }
+                return dm_bridge_take_pen_input_for_link(bridge, channel.linkID, base, Int32(pointer.count))
+            }
+            if penCount <= 0 { break }
+            if canInject {
+                for index in 0..<Int(penCount) {
+                    let event = DMPenInputEventValue(penBuffer[index])
+                    let bounds = targetBoundsForPen(channel: channel, isDrawingTabletSurface: event.isDrawingTabletSurface)
+                    _ = channel.inputEngine.processPen(event, displayBounds: bounds)
+                }
+            }
+            if penCount < Int32(penBuffer.count) { break }
         }
     }
 }

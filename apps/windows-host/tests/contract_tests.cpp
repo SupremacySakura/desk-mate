@@ -45,6 +45,9 @@ int failures = 0;
 class MockTouchSink final : public deskmate::windows::TouchInputSink {
  public:
   bool native_available{false};
+  bool pen_available{false};
+  std::vector<deskmate::windows::PenContactSample> pen_samples;
+  bool pen_reset_called{false};
   std::vector<std::pair<deskmate::windows::MouseActionKind, std::pair<int, int>>>
       mouse_events;
   std::vector<std::pair<int, int>> scrolls;
@@ -123,6 +126,17 @@ class MockTouchSink final : public deskmate::windows::TouchInputSink {
     return native_available;
   }
   void reset_native_touch() override { native_reset_called = true; }
+  [[nodiscard]] bool pen_injection_available() const override {
+    return pen_available;
+  }
+  bool send_pen_input(const deskmate::windows::PenContactSample& sample)
+      override {
+    pen_samples.push_back(sample);
+    cursor_x = sample.screen_x;
+    cursor_y = sample.screen_y;
+    return pen_available;
+  }
+  void reset_pen_input() override { pen_reset_called = true; }
 
   int cursor_x{500};
   int cursor_y{500};
@@ -1621,6 +1635,42 @@ void test_pro_display_quality_mirror_and_dpi_scaling() {
   std::filesystem::remove(tmp, ec);
 }
 
+void test_windows_pen_input_injection_bypasses_touch_modes() {
+  using namespace deskmate::protocol;
+  using namespace deskmate::windows;
+  MockTouchSink sink;
+  sink.pen_available = true;
+  InputInjector inj({100, 200, 1000, 800}, &sink,
+                    TouchInputMode::VirtualTrackpad);
+  CHECK(inj.inject(make_mt(InputKind::TouchDown, 0, 0.5F, 0.5F, true), 1.0));
+  inj.tick(1.40);
+  CHECK(inj.primary_down());
+
+  PenInputEvent down{};
+  down.phase = PenPhase::Down;
+  down.flags = kPenFlagInRange | kPenFlagTipDown | kPenFlagBarrelPrimary;
+  down.x = 0.25F;
+  down.y = 0.50F;
+  down.pressure = 0.5F;
+  down.tilt_x = -15.0F;
+  down.tilt_y = 20.0F;
+  down.twist = 45.0F;
+  CHECK(inj.inject_pen(down));
+  CHECK(!inj.primary_down());
+  CHECK(sink.pen_samples.size() == 1U);
+  CHECK(sink.pen_samples[0].screen_x == 350);
+  CHECK(sink.pen_samples[0].screen_y == 600);
+  CHECK(sink.pen_samples[0].pressure == 512U);
+  CHECK(sink.pen_samples[0].tilt_x == -15);
+  CHECK(sink.pen_samples[0].tilt_y == 20);
+  CHECK(sink.pen_samples[0].rotation == 45U);
+  CHECK(sink.pen_samples[0].barrel);
+  CHECK(sink.pen_samples[0].in_contact);
+
+  inj.reset();
+  CHECK(sink.pen_reset_called);
+}
+
 }  // namespace
 
 int main() {
@@ -1652,6 +1702,7 @@ int main() {
   test_windows_trackpad_engine_physics_and_hid_keyboard();
   test_usb_onboarding_classifiers_and_aoa_whitelist();
   test_pro_display_quality_mirror_and_dpi_scaling();
+  test_windows_pen_input_injection_bypasses_touch_modes();
   if (failures != 0) {
     return 1;
   }

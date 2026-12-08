@@ -326,8 +326,10 @@ void HostController::set_link_mirror_source(
       store_.set_mirror_source(ch->device_id, monitor_device_name);
     }
     in_mirror = ch->session != nullptr &&
-                ch->session->work_mode() ==
-                    deskmate::protocol::WorkMode::MirrorDisplay;
+                (ch->session->work_mode() ==
+                     deskmate::protocol::WorkMode::MirrorDisplay ||
+                 ch->session->work_mode() ==
+                     deskmate::protocol::WorkMode::DrawingTablet);
   }
   if (ch != nullptr && in_mirror) {
     ch->capture_dirty.store(true, std::memory_order_release);

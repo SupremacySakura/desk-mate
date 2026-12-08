@@ -72,7 +72,8 @@ void SessionLink::start_new_session(std::uint32_t video_stream_id,
           deskmate::protocol::kInputCapTrackpadSurface |
           deskmate::protocol::kInputCapTouchBar |
           deskmate::protocol::kInputCapMirrorDisplay |
-          deskmate::protocol::kInputCapStreamQuality};
+          deskmate::protocol::kInputCapStreamQuality |
+          deskmate::protocol::kInputCapStylusPen};
   auto next = std::make_unique<deskmate::protocol::HostSession>(
       *transport_, clock_, std::move(cfg), boundary_.get());
   next->set_mirror_available(
@@ -637,6 +638,28 @@ std::vector<deskmate::protocol::InputEvent> SessionLink::take_input() {
   auto events = session_->take_input_events();
   input_events_.fetch_add(events.size(), std::memory_order_relaxed);
   return events;
+}
+
+std::vector<deskmate::protocol::PenInputEvent> SessionLink::take_pen_input() {
+  std::lock_guard lock(session_mutex_);
+  if (session_ == nullptr) {
+    return {};
+  }
+  auto events = session_->take_pen_input_events();
+  input_events_.fetch_add(events.size(), std::memory_order_relaxed);
+  return events;
+}
+
+void SessionLink::send_tablet_target_info(std::uint32_t width_px,
+                                          std::uint32_t height_px) {
+  std::lock_guard lock(session_mutex_);
+  if (session_ == nullptr) {
+    return;
+  }
+  deskmate::protocol::TabletTargetInfoMessage info{};
+  info.target_width_px = width_px;
+  info.target_height_px = height_px;
+  (void)session_->send_tablet_target_info(info);
 }
 
 std::vector<deskmate::protocol::ReceivedTouchBarMessage>

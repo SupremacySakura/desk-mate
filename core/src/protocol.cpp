@@ -53,7 +53,7 @@ ProtocolError error(ErrorCode code, ErrorAction action, std::string_view detail)
 bool is_known_control_opcode(std::uint8_t value) {
   const bool core_opcode =
       value >= static_cast<std::uint8_t>(ControlOpcode::ClientHello) &&
-      value <= static_cast<std::uint8_t>(ControlOpcode::SetStreamQuality);
+      value <= static_cast<std::uint8_t>(ControlOpcode::TabletTargetInfo);
   const bool touch_bar_opcode =
       value >= static_cast<std::uint8_t>(ControlOpcode::TouchBarSubscribe) &&
       value <= static_cast<std::uint8_t>(ControlOpcode::TouchBarAppList);
@@ -130,7 +130,12 @@ bool read_str_u16(std::span<const std::uint8_t> body, std::size_t& offset,
 
 bool is_known_work_mode(std::uint8_t value) {
   return value >= static_cast<std::uint8_t>(WorkMode::ExtendedDisplay) &&
-         value <= static_cast<std::uint8_t>(WorkMode::MirrorDisplay);
+         value <= static_cast<std::uint8_t>(WorkMode::DrawingTablet);
+}
+
+bool is_known_pen_phase(std::uint8_t value) {
+  return value >= static_cast<std::uint8_t>(PenPhase::HoverEnter) &&
+         value <= static_cast<std::uint8_t>(PenPhase::Cancel);
 }
 
 bool is_known_input_kind(std::uint8_t value) {
@@ -481,6 +486,51 @@ std::string_view stream_quality_preset_name(
       return "text_sharp";
   }
   return "unknown";
+}
+
+Result<std::vector<std::uint8_t>> encode_tablet_target_info(
+    const TabletTargetInfoMessage& message) {
+  if (message.flags != 0 || message.target_width_px == 0 ||
+      message.target_height_px == 0) {
+    return Result<std::vector<std::uint8_t>>::failure(error(
+        ErrorCode::InvalidLocalArgument, ErrorAction::RejectLocalArgument,
+        "TABLET_TARGET_INFO requires non-zero dimensions and zero flags"));
+  }
+  std::vector<std::uint8_t> out;
+  out.reserve(12);
+  out.push_back(kTabletTargetInfoEncodingVersion);
+  out.push_back(message.flags);
+  append_u16(out, 0);
+  append_u32(out, message.target_width_px);
+  append_u32(out, message.target_height_px);
+  return Result<std::vector<std::uint8_t>>::success(std::move(out));
+}
+
+Result<TabletTargetInfoMessage> decode_tablet_target_info(
+    std::span<const std::uint8_t> body) {
+  if (body.size() != 12) {
+    return Result<TabletTargetInfoMessage>::failure(error(
+        ErrorCode::InvalidControlPayload, ErrorAction::DiscardMessage,
+        "TABLET_TARGET_INFO body must be 12 bytes"));
+  }
+  if (body[0] != kTabletTargetInfoEncodingVersion || body[1] != 0 ||
+      read_u16(body, 2) != 0) {
+    return Result<TabletTargetInfoMessage>::failure(error(
+        ErrorCode::InvalidControlPayload, ErrorAction::DiscardMessage,
+        "TABLET_TARGET_INFO invalid version, flags, or reserved bytes"));
+  }
+  const std::uint32_t width = read_u32(body, 4);
+  const std::uint32_t height = read_u32(body, 8);
+  if (width == 0 || height == 0) {
+    return Result<TabletTargetInfoMessage>::failure(error(
+        ErrorCode::InvalidControlPayload, ErrorAction::DiscardMessage,
+        "TABLET_TARGET_INFO dimensions must be non-zero"));
+  }
+  TabletTargetInfoMessage msg;
+  msg.flags = body[1];
+  msg.target_width_px = width;
+  msg.target_height_px = height;
+  return Result<TabletTargetInfoMessage>::success(msg);
 }
 
 Result<std::vector<std::uint8_t>> encode_touch_bar_subscribe(
@@ -984,6 +1034,8 @@ std::string_view work_mode_name(WorkMode mode) noexcept {
       return "keyboard_trackpad";
     case WorkMode::MirrorDisplay:
       return "mirror_display";
+    case WorkMode::DrawingTablet:
+      return "drawing_tablet";
   }
   return "unknown";
 }
@@ -1185,6 +1237,107 @@ Result<InputEvent> decode_input_payload(std::span<const std::uint8_t> payload) {
               "input payload carries a non-finite coordinate"));
   }
   return Result<InputEvent>::success(event);
+}
+
+bool is_pen_input_payload(std::span<const std::uint8_t> payload) noexcept {
+  return !payload.empty() &&
+         payload[0] == static_cast<std::uint8_t>(InputKind::Pen);
+}
+
+Result<std::vector<std::uint8_t>> encode_pen_input_payload(
+    const PenInputEvent& event) {
+  constexpr std::size_t kPenPayloadSize = 32;
+  const auto phase = static_cast<std::uint8_t>(event.phase);
+  if (!is_known_pen_phase(phase)) {
+    return Result<std::vector<std::uint8_t>>::failure(
+        error(ErrorCode::InvalidLocalArgument, ErrorAction::RejectLocalArgument,
+              "pen phase is not defined in protocol revision 1"));
+  }
+  if ((event.flags & static_cast<std::uint16_t>(~kPenFlagValidMask)) != 0) {
+    return Result<std::vector<std::uint8_t>>::failure(
+        error(ErrorCode::InvalidLocalArgument, ErrorAction::RejectLocalArgument,
+              "pen input flags contain unknown bits"));
+  }
+  if (!is_finite_input(event.x) || !is_finite_input(event.y) ||
+      !is_finite_input(event.pressure) || !is_finite_input(event.tilt_x) ||
+      !is_finite_input(event.tilt_y) || !is_finite_input(event.twist)) {
+    return Result<std::vector<std::uint8_t>>::failure(
+        error(ErrorCode::InvalidLocalArgument, ErrorAction::RejectLocalArgument,
+              "pen input values must be finite"));
+  }
+  if (event.x < 0.0F || event.x > 1.0F || event.y < 0.0F || event.y > 1.0F ||
+      event.pressure < 0.0F || event.pressure > 1.0F ||
+      event.tilt_x < -90.0F || event.tilt_x > 90.0F ||
+      event.tilt_y < -90.0F || event.tilt_y > 90.0F ||
+      event.twist < 0.0F || event.twist > 360.0F) {
+    return Result<std::vector<std::uint8_t>>::failure(
+        error(ErrorCode::InvalidLocalArgument, ErrorAction::RejectLocalArgument,
+              "pen input values out of valid range"));
+  }
+
+  std::vector<std::uint8_t> payload(kPenPayloadSize, 0);
+  const std::span<std::uint8_t> out(payload);
+  out[0] = static_cast<std::uint8_t>(InputKind::Pen);
+  out[1] = phase;
+  write_u16(out, 2, event.flags);
+  write_f32(out, 4, event.x);
+  write_f32(out, 8, event.y);
+  write_f32(out, 12, event.pressure);
+  write_f32(out, 16, event.tilt_x);
+  write_f32(out, 20, event.tilt_y);
+  write_f32(out, 24, event.twist);
+  write_u32(out, 28, 0);
+  return Result<std::vector<std::uint8_t>>::success(std::move(payload));
+}
+
+Result<PenInputEvent> decode_pen_input_payload(
+    std::span<const std::uint8_t> payload) {
+  constexpr std::size_t kPenPayloadSize = 32;
+  if (payload.size() != kPenPayloadSize) {
+    return Result<PenInputEvent>::failure(
+        error(ErrorCode::InvalidControlPayload, ErrorAction::DiscardMessage,
+              "pen input payload must be exactly 32 bytes"));
+  }
+  if (payload[0] != static_cast<std::uint8_t>(InputKind::Pen)) {
+    return Result<PenInputEvent>::failure(
+        error(ErrorCode::UnsupportedMessageType, ErrorAction::DiscardMessage,
+              "pen input payload kind must be Pen (7)"));
+  }
+  if (!is_known_pen_phase(payload[1])) {
+    return Result<PenInputEvent>::failure(
+        error(ErrorCode::InvalidControlPayload, ErrorAction::DiscardMessage,
+              "pen input payload carries an unknown phase"));
+  }
+  const std::uint16_t flags = read_u16(payload, 2);
+  if ((flags & static_cast<std::uint16_t>(~kPenFlagValidMask)) != 0 ||
+      read_u32(payload, 28) != 0) {
+    return Result<PenInputEvent>::failure(
+        error(ErrorCode::InvalidControlPayload, ErrorAction::DiscardMessage,
+              "pen input payload flags or reserved bytes are invalid"));
+  }
+
+  PenInputEvent event;
+  event.phase = static_cast<PenPhase>(payload[1]);
+  event.flags = flags;
+  event.x = read_f32(payload, 4);
+  event.y = read_f32(payload, 8);
+  event.pressure = read_f32(payload, 12);
+  event.tilt_x = read_f32(payload, 16);
+  event.tilt_y = read_f32(payload, 20);
+  event.twist = read_f32(payload, 24);
+  if (!is_finite_input(event.x) || !is_finite_input(event.y) ||
+      !is_finite_input(event.pressure) || !is_finite_input(event.tilt_x) ||
+      !is_finite_input(event.tilt_y) || !is_finite_input(event.twist) ||
+      event.x < 0.0F || event.x > 1.0F || event.y < 0.0F || event.y > 1.0F ||
+      event.pressure < 0.0F || event.pressure > 1.0F ||
+      event.tilt_x < -90.0F || event.tilt_x > 90.0F ||
+      event.tilt_y < -90.0F || event.tilt_y > 90.0F ||
+      event.twist < 0.0F || event.twist > 360.0F) {
+    return Result<PenInputEvent>::failure(
+        error(ErrorCode::InvalidControlPayload, ErrorAction::DiscardMessage,
+              "pen input payload carries out-of-range or non-finite values"));
+  }
+  return Result<PenInputEvent>::success(event);
 }
 
 bool is_session_level_message(std::uint8_t type) {

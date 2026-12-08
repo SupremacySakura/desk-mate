@@ -99,6 +99,24 @@ extension AppController {
         }
     }
 
+    func sendTabletTargetInfo(for channel: DeviceChannel) {
+        guard let bridge, channel.linkID > 0 else { return }
+        if let target = resolveMirrorPhysicalDisplay(for: channel),
+           target.pixelWidth > 0, target.pixelHeight > 0 {
+            _ = dm_bridge_send_tablet_target_info_for_link(
+                bridge,
+                channel.linkID,
+                UInt32(target.pixelWidth),
+                UInt32(target.pixelHeight)
+            )
+        } else {
+            let mainID = CGMainDisplayID()
+            let w = UInt32(max(1, CGDisplayPixelsWide(mainID)))
+            let h = UInt32(max(1, CGDisplayPixelsHigh(mainID)))
+            _ = dm_bridge_send_tablet_target_info_for_link(bridge, channel.linkID, w, h)
+        }
+    }
+
     @MainActor
     func handleWorkModeChanged(for channel: DeviceChannel, previousMode: Int32, newMode: Int32) async {
         channel.workMode = newMode
@@ -108,7 +126,22 @@ extension AppController {
         for _ in 0..<60 where channel.captureStarting {
             try? await Task.sleep(nanoseconds: 25_000_000)
         }
-        if newMode == 3 {
+        if newMode == 4 {
+            let oldPipeline = channel.capture
+            channel.capture = nil
+            channel.activeCaptureFrameRate = 0
+            if let oldPipeline {
+                await oldPipeline.stop()
+            }
+            if let oldSession = channel.displaySession {
+                channel.displaySession = nil
+                if oldSession.info.createdByUs {
+                    await DisplayConfigCoordinator.shared.run { oldSession.destroy() }
+                    await rearrangeAllVirtualDisplays()
+                }
+            }
+            sendTabletTargetInfo(for: channel)
+        } else if newMode == 3 {
             let oldPipeline = channel.capture
             channel.capture = nil
             channel.activeCaptureFrameRate = 0
@@ -143,7 +176,7 @@ extension AppController {
                 }
             }
             await startCaptureIfNeeded(for: channel)
-        } else if newMode == 1 && (previousMode == 3 || (autoVirtualDisplay && channel.displaySession?.info.createdByUs == false)) {
+        } else if newMode == 1 && (previousMode == 3 || previousMode == 4 || (autoVirtualDisplay && channel.displaySession?.info.createdByUs == false)) {
             let oldPipeline = channel.capture
             channel.capture = nil
             channel.activeCaptureFrameRate = 0
@@ -206,7 +239,7 @@ extension AppController {
                 await self.handleWorkModeChanged(for: channel, previousMode: prevMode, newMode: mode)
             }
         } else if rc == -2 {
-            channel.captureError = "当前电脑无可用物理显示器，无法切入镜像主屏"
+            channel.captureError = mode == 4 ? "当前电脑无可用物理显示器，无法切入数位板模式" : "当前电脑无可用物理显示器，无法切入镜像主屏"
             syncWindow()
         }
     }
@@ -222,6 +255,9 @@ extension AppController {
             Task { @MainActor in
                 await self.handleWorkModeChanged(for: channel, previousMode: 3, newMode: 3)
             }
+        } else if channel.workMode == 4 {
+            sendTabletTargetInfo(for: channel)
+            syncWindow()
         } else {
             syncWindow()
         }

@@ -1,0 +1,350 @@
+# DeskMate 数位板与数位屏模式设计文档（Drawing Tablet & Stylus Pen）
+
+> 状态：**一期已实现（Core / macOS Host / Windows Host / HarmonyOS NEXT 客户端代码已落地；待真机手写笔验收与二期 Android 端对齐）**
+> 适用范围：一期覆盖 `core/` 共享协议层、`apps/macos-host/`、`apps/windows-host/`、`apps/harmonyos-client/`；二期补齐 `apps/android-client/` 与进阶能力
+> 关联文档：[docs/protocol.md](./protocol.md)、[docs/architecture.md](./architecture.md)、[docs/pro-display-design.md](./pro-display-design.md)、[docs/ui-design.md](./ui-design.md)
+
+---
+
+## 1. 背景与设计目标
+
+截至 `v1.16.0`，DeskMate 已具备有线扩展副屏、镜像主屏、键盘与触控板（含 Touch Bar）、有线音频路由以及文字清晰度/HiDPI 快捷缩放能力。但在手写笔记、批注、修图与插画绘制场景中，现有触控通道仅能以鼠标/普通触点形式注入，缺少压感（Pressure）、倾角（Tilt）、悬停（Hover）、橡皮擦与防误触支持。
+
+本设计规划一套**纯用户态、免额外内核驱动**的跨平台手写笔与数位板体系，共用同一套底层协议与主控端注入引擎，同时满足两种使用形态：
+
+1. **数位屏直画（Screen Tablet）**：在现有的「扩展副屏（`ExtendedDisplay`）」与「镜像主屏（`MirrorDisplay`）」画面上直接用笔绘制，自动透传压感、倾角、悬停与橡皮擦状态。
+2. **纯数位板模式（`WorkMode::DrawingTablet = 4`）**：类似独立无屏 Wacom 数位板，切入后暂停视频采集推流（零编码功耗、极低输入延迟）并销毁虚拟扩展屏，平板呈现极简深色感应画布 + 左右手可折叠 ExpressKeys 快捷栏，将笔坐标绝对映射到电脑指定物理显示器。
+
+### 核心共识与红线
+
+- **零破坏性兼容**：维持 `proto_rev = 1` 与 32 字节固定包头不变；通过 `HostCapabilities.input_capabilities` 新增能力位协商，旧版主控端/客户端自动降级不报错、不中断会话。
+- **纯用户态免驱路线**：
+  - **macOS**：在现有辅助功能权限下通过 `CGEvent`（`.tabletProximity` + `tabletPoint` 字段）注入原生 Cocoa 数位笔事件，不依赖受限的 `IOHIDUserDevice` entitlement 或 DriverKit。
+  - **Windows**：采用 Windows 10 1809+ 原生 Win32 `CreateSyntheticPointerDevice(PT_PEN)` + `InjectSyntheticPointerInput`（Windows Ink / `WM_POINTER` 通路），不引入第三方内核驱动，也不兼容仅认旧版 Wintab 的老软件（在 UI/文档中明确指引开启 Windows Ink / Tablet PC 模式）。
+- **手写笔最高优先级**：在扩展/镜像屏中，无论当前选择何种触控模式（包括虚拟妙控板相对模式），只要检测到手写笔即强制旁路走绝对坐标数位笔注入，并在笔活跃期间及抬笔后 **150 ms** 防抖窗口内屏蔽手指触控（基础防误触）。
+- **虚拟屏零残留**：切入纯数位板模式时主动销毁该设备虚拟扩展屏（与 `MirrorDisplay` 一致），确保原副屏窗口自动回收至物理主屏、光标不会滑入不可见区域；切回扩展副屏时按既有机制自动重建。
+- **物理屏保护与等比不畸变**：纯数位板模式绝不修改物理显示器分辨率；平板画布默认采用**等比居中映射（Force Proportions）**并绘出有效感应区淡边框，确保画圆不变椭圆，同时提供「铺满全屏（Stretch）」切换项。
+- **平板专属形态**：手机形态隐藏纯数位板模式入口（保留扩展屏/镜像/键鼠模式）；二期再补齐 Android 客户端、压感曲线自定义与笔手并行双指画布手势。
+
+---
+
+## 2. 线上协议与共享核心层设计（`core/`）
+
+### 2.1 能力位、工作模式与控制指令扩展
+
+在 `core/include/deskmate/protocol.hpp` 中进行向后兼容扩展：
+
+```cpp
+// HostCapabilities::input_capabilities（13 字节 STREAM_PREPARE 扩展尾部）
+inline constexpr std::uint16_t kInputCapHidKeyboard     = 0x0001;
+inline constexpr std::uint16_t kInputCapConsumerKeys    = 0x0002;
+inline constexpr std::uint16_t kInputCapTrackpadSurface = 0x0004;
+inline constexpr std::uint16_t kInputCapTouchBar        = 0x0008;
+inline constexpr std::uint16_t kInputCapMirrorDisplay   = 0x0010;
+inline constexpr std::uint16_t kInputCapStreamQuality   = 0x0020;
+inline constexpr std::uint16_t kInputCapStylusPen       = 0x0040;  // 新增：支持 PenInputEvent (kind=7) 与 DrawingTablet 模式
+
+enum class WorkMode : std::uint8_t {
+  ExtendedDisplay = 1,
+  KeyboardTrackpad = 2,
+  MirrorDisplay = 3,
+  DrawingTablet = 4,  // 新增：纯数位板模式（无视频流）
+};
+
+enum class ControlOpcode : std::uint8_t {
+  // ... 0x01..0x0D 保持不变
+  TabletTargetInfo = 0x0E,  // 新增：Host -> Device 同步纯数位板映射目标物理屏像素尺寸
+  // 0x0F 仍保留
+};
+```
+
+**兼容规则**：
+- 客户端仅在检测到 `kInputCapStylusPen` 置位时发送 `InputKind::Pen` 数据包并启用首页「数位板模式」卡片；若连接旧版主控端，首页卡片置灰并提示「需更新电脑端」，扩展屏内手写笔回退走现有普通触控路径。
+- 当主机无可用物理显示器时，若客户端请求切入 `WorkMode::DrawingTablet`，Host 与 `MirrorDisplay` 保持一致，返回 `SetWorkMode(current_mode, kWorkModeFlagAck | kWorkModeFlagRejected)` 优雅拒绝，不中断会话。
+
+### 2.2 新增 `ControlOpcode::TabletTargetInfo (0x0E)`
+
+纯数位板模式下无视频帧下发，客户端需要知道主控端目标物理显示器的实际宽高比，才能在平板画布上精确框出等比有效感应区。
+
+**二进制载荷格式（12 字节显式小端，Host → Device）**：
+
+| 偏移 | 字段 | 类型 | 说明 |
+| ---: | :--- | :--- | :--- |
+| 0 | `encoding_version` | `uint8` | 当前为 `1` |
+| 1 | `flags` | `uint8` | 保留置 `0` |
+| 2 | `reserved1` | `uint16` | 必须为 `0` |
+| 4 | `target_width_px` | `uint32` | 目标物理显示器像素宽度（需 `> 0`） |
+| 8 | `target_height_px` | `uint32` | 目标物理显示器像素高度（需 `> 0`） |
+
+**发送时机**：
+1. Host 确认切入 `WorkMode::DrawingTablet` 时，紧随 `SetWorkMode(DrawingTablet, Ack)` 下发一次 `TabletTargetInfo`。
+2. 处于 `DrawingTablet` 期间，用户在桌面主控端切换目标物理显示器、或目标显示器分辨率/横竖屏发生变化时，立即重新下发 `TabletTargetInfo`。
+
+### 2.3 独立定长手写笔输入载荷（`PenInputEvent`，32 字节小端）
+
+复用 `MessageType::Input (0x03)`（不可分片，要求匹配非零 `video_stream_id`，包头 `Header.timestamp_us` 承载客户端单调微秒时间戳），在 `InputKind` 中新增 `Pen = 7`，采用独立 32 字节定长载荷（与既有 28 字节 `InputEvent` 按首字节 `payload[0]` 严格区分）：
+
+```cpp
+enum class InputKind : std::uint8_t {
+  TouchDown = 1,
+  TouchMove = 2,
+  TouchUp = 3,
+  TouchCancel = 4,
+  Scroll = 5,
+  Key = 6,
+  Pen = 7,
+};
+
+enum class PenPhase : std::uint8_t {
+  HoverEnter = 1,
+  HoverMove = 2,
+  HoverExit = 3,
+  Down = 4,
+  Move = 5,
+  Up = 6,
+  Cancel = 7,
+};
+
+inline constexpr std::uint16_t kPenFlagInRange             = 0x0001;
+inline constexpr std::uint16_t kPenFlagTipDown             = 0x0002;
+inline constexpr std::uint16_t kPenFlagBarrelPrimary       = 0x0004;
+inline constexpr std::uint16_t kPenFlagBarrelSecondary     = 0x0008;
+inline constexpr std::uint16_t kPenFlagEraser              = 0x0010;
+inline constexpr std::uint16_t kPenFlagDrawingTabletSurface = 0x0020;
+```
+
+**二进制载荷格式（32 字节显式小端）**：
+
+| 偏移 | 字段 | 类型 | 合法范围与校验规则 |
+| ---: | :--- | :--- | :--- |
+| 0 | `kind` | `uint8` | 必须为 `7`（`InputKind::Pen`） |
+| 1 | `phase` | `uint8` | `1..7`（对应 `PenPhase`） |
+| 2 | `flags` | `uint16` | 仅允许 `0x0001..0x003F`，其余未定义位必须为 `0` |
+| 4 | `x` | `float32` | 有限值，归一化坐标 `[0.0, 1.0]` |
+| 8 | `y` | `float32` | 有限值，归一化坐标 `[0.0, 1.0]` |
+| 12 | `pressure` | `float32` | 有限值，`[0.0, 1.0]`（悬停阶段建议为 `0.0`） |
+| 16 | `tilt_x` | `float32` | 有限值，角度 `[-90.0, 90.0]`（右倾为正） |
+| 20 | `tilt_y` | `float32` | 有限值，角度 `[-90.0, 90.0]`（下倾为正） |
+| 24 | `twist` | `float32` | 有限值，笔杆旋转角 `[0.0, 360.0]`（一期客户端可填 `0.0`） |
+| 28 | `reserved` | `uint32` | 必须为 `0` |
+
+**校验与容错**：
+- 长度不为 32 字节、浮点字段为 NaN/Inf 或越界、未知 `phase`、保留位非零时，解码器返回 `ErrorAction::DiscardMessage` 丢弃单包，不终止健康 Session。
+- `HostSession` 新增 `take_pen_input_events()` 与 `DeviceSession::send_pen_input(const PenInputEvent&)`（或由 `HostSession` 统一队列暴露），与既有 `InputEvent` 零耦合，避免破坏所有现有调用点。
+
+### 2.4 `WorkMode::DrawingTablet` 状态机语义（`core/src/host_session.cpp` & `device_session.cpp`）
+
+- **切入 `DrawingTablet`**：
+  - 保持 `SessionState::Streaming`、心跳与 Input/HID 键盘通道活跃；
+  - `capture_encoding_intent()` 置为 `false`（与 `KeyboardTrackpad` 一致，暂停视频推流且不触发 30 秒 Pause Grace 超时）；
+  - 与 `KeyboardTrackpad` 保持同款 **8 ms 轻量 USB 保活节拍**（`kKeyboardTrackpadKeepaliveIntervalNs`），避免无视频流时 USB Bulk 链路进入节能挂起导致起笔首点延迟。
+- **退出 `DrawingTablet`**：
+  - 切回 `ExtendedDisplay` 或 `MirrorDisplay` 时，恢复 `capture_encoding_intent()`、按上层显示状态重建虚拟屏（或挂载物理镜像源）并强制首帧发送 IDR 关键帧；
+  - 在 `Streaming` 期间客户端同样记录 `lastDisplayMode`（`ExtendedDisplay` / `MirrorDisplay`），从纯数位板点击「返回画面」时恢复至上次显示模式。
+
+---
+
+## 3. 模块一：macOS 主控端设计（`apps/macos-host/`）
+
+### 3.1 `CGEvent` 数位笔注入器（`Sources/InputInjector.swift`）
+
+在 `TouchInputSink` 协议中新增两个原子方法，保持完整可单测性：
+
+```swift
+func postTabletProximity(
+    entering: Bool,
+    isEraser: Bool,
+    deviceID: UInt64
+)
+
+func postTabletPoint(
+    phase: DMPenPhase,
+    at point: CGPoint,
+    pressure: Double,
+    tiltX: Double,
+    tiltY: Double,
+    buttons: UInt32,
+    isEraser: Bool,
+    deviceID: UInt64
+)
+```
+
+**`LiveTouchInputSink` 注入细节**：
+
+1. **Proximity 成对状态机**：
+   - 维护 `penInProximity: Bool` 与 `penIsEraser: Bool`。
+   - 首次收到 `HoverEnter` / `HoverMove` / `Down` 时（或橡皮擦与笔尖切换时），若尚未进入 proximity，先发送 `CGEvent(source: eventSource)` 且 `type = .tabletProximity`：
+     - `tabletProximityEventEnterProximity = 1`
+     - `tabletProximityEventPointingDeviceType = isEraser ? 3 /* eraser */ : 1 /* pen */`
+     - `tabletProximityEventSystemTabletID = 1`
+     - `tabletProximityEventDeviceID = Int64(deviceID)`
+     - `tabletProximityEventCapabilityMask = 0x0FFF`（声明支持压感、X/Y 倾角与按钮）
+   - 收到 `HoverExit`、`Cancel` 或会话 `reset()` 时，若 `penInProximity == true`，先确保若处于 `tipDown` 则补发 `.leftMouseUp`（压感 `0.0`），再补发 `tabletProximityEventEnterProximity = 0` 的离开事件，防止目标软件卡在笔刷状态。
+2. **鼠标复合事件 + Tablet Point 字段**：
+   - 依据 `phase` 映射 `CGEventType`：
+     - `HoverEnter` / `HoverMove` → `.mouseMoved`（同步更新光标位置）
+     - `Down` → `.leftMouseDown`（若 `kPenFlagBarrelSecondary` 置位则映射 `.rightMouseDown`）
+     - `Move` → `.leftMouseDragged`（若处于悬停移动则 `.mouseMoved`）
+     - `Up` / `Cancel` → `.leftMouseUp`
+   - 在生成的 `CGEvent` 上写入 Cocoa 数位板识别所需的全部关键字段：
+     - `event.setIntegerValueField(.mouseEventSubtype, value: Int64(NX_SUBTYPE_TABLET_POINT))`（即 `1`）
+     - `event.setDoubleValueField(.mouseEventPressure, value: pressure)`
+     - `event.setDoubleValueField(.tabletEventPointPressure, value: pressure)`
+     - `event.setDoubleValueField(.tabletEventTiltX, value: clamp(tiltX / 90.0, -1.0, 1.0))`
+     - `event.setDoubleValueField(.tabletEventTiltY, value: clamp(tiltY / 90.0, -1.0, 1.0))`
+     - `event.setIntegerValueField(.tabletEventPointButtons, value: Int64(buttons))`
+     - `event.setIntegerValueField(.tabletEventDeviceID, value: Int64(deviceID))`
+   - 通过 `event.post(tap: .cghidEventTap)` 投递；压感/倾角事件不经 `QuartzTrackpadSurfaceState` 平滑滤波，保持原始高频采样直通。
+3. **高优旁路与手指冲突清理**：
+   - `TouchInputEngine.processPen(_:displayBounds:)` 直接绕过 `currentMode`（无论当前为 `nativeTouch` / `virtualTrackpad` / `compatibleGestures` / `singleTouchOnly`），将 `(x, y)` 绝对映射至 `displayBounds`（数位屏模式为当前扩展/镜像屏矩形；纯数位板模式为选定目标物理屏 `CGDisplayBounds(targetDisplayID)`）。
+   - 若笔介入时存在未结束的手指拖拽或双指滚动，先温和收尾手指状态（抬起/结束滚动），避免鼠标按键状态卡死。
+
+### 3.2 纯数位板模式与目标物理屏管理
+
+- **虚拟屏销毁与恢复**：在 `DeviceChannel.swift` / `AppController.swift` 处理 `WorkMode::DrawingTablet` 时，调用与 `MirrorDisplay` 相同的虚拟屏清理逻辑（停止 `ScreenCaptureKit` 与 `VideoEncoder`，销毁该设备的 `DisplaySession` 虚拟扩展屏），但**不启动物理屏采集**。
+- **目标物理显示器选择**：
+  - 每台设备持久化 `drawingTabletTargetDisplayKey`（默认为空 = 主显示器 `CGMainDisplayID()`）。
+  - 复用 `MirrorDisplay` 的物理显示器枚举逻辑（过滤 DeskMate 自身虚拟屏）；在主控端界面设备卡片处于「数位板模式」时，于状态栏/菜单中展示「映射显示器」下拉选择器。
+  - 切入 `DrawingTablet` 或切换目标显示器时，读取目标屏像素尺寸并发送 `ControlOpcode::TabletTargetInfo (0x0E)`。
+
+---
+
+## 4. 模块二：Windows 主控端设计（`apps/windows-host/`）
+
+### 4.1 Windows Ink 合成笔注入器（`include/deskmate/windows/input_injector.hpp` & `src/input_injector.cpp`）
+
+- **动态加载 Win32 API**：
+  - 从 `user32.dll` 通过 `GetProcAddress` 加载 `CreateSyntheticPointerDevice`、`InjectSyntheticPointerInput`、`DestroySyntheticPointerDevice`（要求 Windows 10 1809+）。
+  - 若当前系统不支持或创建失败，`kInputCapStylusPen` 自动置 `0` 并记录诊断日志，绝不崩溃。
+  - 在 `TouchInputSink` 中新增 `pen_injection_available()`、`send_pen_input(const PenContactSample&)` 与 `reset_pen_input()`，支持离线单元测试模拟验证。
+- **`POINTER_TYPE_INFO` 字段映射**：
+  - 设备创建：`CreateSyntheticPointerDevice(PT_PEN, 1, POINTER_FEEDBACK_DEFAULT)`（懒加载创建，在 `reset()` / 析构时安全释放）。
+  - 坐标映射：将归一化 `(x, y)` 映射至目标显示器虚拟桌面物理像素矩形 `rcMonitor`（数位屏为虚拟屏或被镜像屏，纯数位板为选定物理屏），填入 `penInfo.pointerInfo.ptPixelLocation`。
+  - 传感器字段：
+    - `penInfo.penMask = PEN_MASK_PRESSURE | PEN_MASK_TILT_X | PEN_MASK_TILT_Y`
+    - `penInfo.pressure = static_cast<UINT32>(std::lround(std::clamp(pressure, 0.0f, 1.0f) * 1024.0f))`（Windows Ink 标准 `0..1024`）
+    - `penInfo.tiltX = static_cast<INT32>(std::lround(std::clamp(tilt_x, -90.0f, 90.0f)))`
+    - `penInfo.tiltY = static_cast<INT32>(std::lround(std::clamp(tilt_y, -90.0f, 90.0f)))`
+    - `penInfo.penFlags`：按需置位 `PEN_FLAG_BARREL`（`kPenFlagBarrelPrimary`）、`PEN_FLAG_ERASER`（`kPenFlagEraser`）。
+  - 状态标志位（`pointerInfo.pointerFlags`）严格遵循 Win32 指针状态机：
+    - `HoverEnter` / `HoverMove`：`POINTER_FLAG_INRANGE | POINTER_FLAG_UPDATE`
+    - `Down`：`POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_FIRSTBUTTON | POINTER_FLAG_DOWN`
+    - `Move`（落笔中）：`POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_FIRSTBUTTON | POINTER_FLAG_UPDATE`
+    - `Up`（抬笔但仍在悬停范围）：`POINTER_FLAG_INRANGE | POINTER_FLAG_UP`
+    - `HoverExit`：`POINTER_FLAG_UPDATE`（不带 `INRANGE` 与 `INCONTACT`；若此前处于 `tipDown`，先补一帧 `POINTER_FLAG_UP` 再发离开帧）
+    - `Cancel`：`POINTER_FLAG_CANCELED | POINTER_FLAG_UP`（若曾落笔）或清除 `INRANGE`
+- **高优路由与权限边界**：
+  - `InputInjector::inject_pen()` 独立高优路由，旁路 4 种触控模式并重置未完成的手指交互状态。
+  - **UIPI 与 Windows Ink 提示**：在 Windows 主控端「数位板模式」状态区与文档中明确提示：
+    1. 请在绘画软件中启用 **Windows Ink / Tablet PC** 模式（如 Krita 设置 → 数位板 → Windows Ink；CSP 偏好设置 → 数位板 → Tablet PC）；
+    2. 若目标绘画软件以管理员身份运行，桌伴主控端也需以管理员身份运行才能注入。
+
+### 4.2 纯数位板模式与目标物理屏管理
+
+- 切入 `WorkMode::DrawingTablet` 时，停止 DXGI Desktop Duplication 与 Media Foundation 编码器，调用 `VirtualDisplayManager::remove()` 销毁该设备的 Parsec VDD 虚拟扩展屏。
+- 复用现有物理显示器枚举（`EnumDisplayMonitors` 排除 Parsec 虚拟屏），默认映射主屏，并在 Direct2D 主控端设备菜单/工具区提供「映射显示器」下拉选择；切换或进入模式时同步发送 `ControlOpcode::TabletTargetInfo`。
+
+---
+
+## 5. 模块三：HarmonyOS NEXT 客户端设计（`apps/harmonyos-client/`）
+
+### 5.1 底层手写笔采集与 150 ms 防误触状态机
+
+鉴于社区已确认 ArkUI 高层 `Gesture` 在手写笔 hover/touch 时会被打断，手写笔与手指分流**全部下沉到容器底层回调**（视频画布层与 `DrawingTabletView` 共用同一套分流工具模块 `PenInputRouter.ets`）：
+
+1. **事件来源判定**：
+   - `.onHover((isHover: boolean, event: HoverEvent) => ...)` 与 `.onHoverMove((event: HoverEvent) => ...)`：
+     - 仅处理 `event.sourceTool === SourceTool.Pen || event.sourceTool === SourceTool.RUBBER`。
+     - `isHover == true` 发 `HoverEnter`，移动发 `HoverMove`（`pressure = 0`），`isHover == false` 发 `HoverExit`。
+   - `.onTouch((event: TouchEvent) => ...)`:
+     - 若 `event.sourceTool === SourceTool.Pen || event.sourceTool === SourceTool.RUBBER`：
+       - 提取首触点坐标 `(touch.x, touch.y)`、`event.pressure`（钳制 `[0, 1]`）、`event.tiltX`、`event.tiltY`（若接口返回未定义则回退 `0`）、`isEraser = (event.sourceTool === SourceTool.RUBBER)`；
+       - 按 `TouchType.Down / Move / Up / Cancel` 分别发送 `PenPhase.Down / Move / Up / Cancel`；
+       - 调用 `event.stopPropagation()`，避免向上层冒泡误触发手指手势。
+2. **150 ms 防误触（Palm Rejection）**：
+   - 维护状态：`isPenInRange: boolean`、`isPenDown: boolean`、`lastPenInactiveAtMs: number`。
+   - 规则：只要 `isPenInRange || isPenDown || (nowMs - lastPenInactiveAtMs < 150)`，所有 `SourceTool.Finger` 触控事件一律直接丢弃（若丢弃瞬间手指正处于未结束拖拽，则向主机补发一次 `TouchCancel` 释放手指状态）。
+   - `HoverExit` 与 `Cancel` 时更新 `lastPenInactiveAtMs = nowMs`；`Up` 时如已不在悬停范围同步更新 `lastPenInactiveAtMs`。
+
+### 5.2 纯数位板坐标等比居中映射算法
+
+设平板深色画布区域尺寸为 $(W_c, H_c)$，主控端通过 `TabletTargetInfo (0x0E)` 下发的目标物理显示器像素尺寸为 $(W_t, H_t)$（未收到时默认取 `16:9`）：
+
+- **等比居中模式（Force Proportions，默认）**：
+  $$r_c = \frac{W_c}{H_c},\quad r_t = \frac{W_t}{H_t}$$
+  - 若 $r_c > r_t$（画布更宽）：有效感应区高度 $H_a = H_c$，宽度 $W_a = H_c \cdot r_t$，水平居中偏移 $X_0 = (W_c - W_a)/2,\ Y_0 = 0$；
+  - 否则（画布更高，如 3:2 映射 16:9）：有效感应区宽度 $W_a = W_c$，高度 $H_a = W_c / r_t$，垂直居中偏移 $X_0 = 0,\ Y_0 = (H_c - H_a)/2$。
+  - 在画布上以极低对比度细边框（如 `1 vp`、`rgba(255,255,255,0.16)`、圆角 `12 vp`）标出 $(X_0, Y_0, W_a, H_a)$ 有效感应区；笔坐标归一化为：
+    $$u = \text{clamp}\left(\frac{x - X_0}{W_a}, 0, 1\right),\quad v = \text{clamp}\left(\frac{y - Y_0}{H_a}, 0, 1\right)$$
+- **铺满全屏模式（Stretch）**：直接令 $(X_0, Y_0, W_a, H_a) = (0, 0, W_c, H_c)$，适合追求最大书写面积的笔记批注用户。
+
+### 5.3 平板端工作模式入口与 `DrawingTabletView.ets` UI 设计
+
+- **首页工作模式卡（`UiModels.ets` & `HomeView.ets`）**：
+  - `WorkModeId` 新增 `'drawing_tablet'`，在 `WORK_MODE_CATALOG` 中追加「数位板模式」卡片（平板端自动排布为规整的 **2×2 网格**）。
+  - `buildWorkModesForState(..., isPhone, hostSupportsMirrorDisplay, hostSupportsStylusPen)`：
+    - 当 `isPhone === true` 时直接过滤隐藏 `drawing_tablet` 卡片；
+    - 当已连接但 `!hostSupportsStylusPen` 时卡片置灰，标签显示「需更新主机」。
+- **纯数位板界面布局（`components/DrawingTabletView.ets`，遵循 Quiet Squircle 极简深色视觉）**：
+  - **主画布区**：纯深灰/近黑底色（降低 OLED 功耗与屏幕眩光，防止烧屏），居中显示有效感应区淡边框与极小角标（如 `16:9 · 主显示器`），悬停/落笔时在笔尖下方渲染轻量局部反馈点（可选关闭，默认极淡不干扰视觉）。
+  - **顶部极简浮动胶囊（自动弱化防误触）**：返回首页/切换模式按钮、映射模式切换（「等比 / 铺满」）、左/右手模式切换、快捷栏折叠开关。
+  - **可折叠单侧 ExpressKeys 快捷栏（默认靠左，右手握笔左手按）**：
+    - 全部按键直接复用现有 `native.sendKeyInput`（USB HID Usage Page `0x07`），**不新增控制协议**，并根据 `hostOs`（macOS / Windows）自动切换 `Cmd` / `Ctrl` 修饰键：
+
+| 按键 | macOS 映射 | Windows 映射 | 交互方式 |
+| :--- | :--- | :--- | :--- |
+| 撤销 | `Cmd + Z` | `Ctrl + Z` | 点按触发 |
+| 重做 | `Cmd + Shift + Z` | `Ctrl + Y` | 点按触发 |
+| 抓手平移 | `Space` | `Space` | 按住保持，松开释放 |
+| 笔刷放大 / 缩小 | `]` / `[` | `]` / `[` | 点按 / 长按连发 |
+| 橡皮擦 | `E` | `E` | 点按触发（兜底笔身切换） |
+| 鼠标右键 / 取色 | 临时置位 `kPenFlagBarrelSecondary` 或发送 `Alt` | 同左 | 按住保持，松开释放 |
+| 修饰键组 | `Shift` / `Option` / `Cmd` | `Shift` / `Alt` / `Ctrl` | 独立按住保持，松开释放 |
+
+- **N-API 桥接（`entry/src/main/cpp/device_engine.{hpp,cpp}`）**：
+  - 新增 `sendPenInput(phase, flags, x, y, pressure, tiltX, tiltY, twist, timestampUs)` 零拷贝直通 `DeviceSession::send_pen_input()`；
+  - `EngineSnapshot` JSON 新增 `hostSupportsStylusPen: boolean`、`tabletTargetWidth: number`、`tabletTargetHeight: number`，驱动 ArkTS 响应式更新。
+
+---
+
+## 6. 二期演进路线（一期之后）
+
+1. **Android 客户端对齐（`apps/android-client/`）**：
+   - 在视频层与 `DrawingTabletView.java` 中通过 `onTouchEvent` / `onGenericMotionEvent` 采集 `TOOL_TYPE_STYLUS` / `TOOL_TYPE_ERASER`、`AXIS_PRESSURE`、`AXIS_TILT` + `AXIS_ORIENTATION` 与 `BUTTON_STYLUS_PRIMARY`；
+   - 按三角公式换算倾角：
+     $$\text{tilt}_x = \text{atan2}(\sin(\text{tilt}) \cdot \sin(\text{orientation}),\ \cos(\text{tilt})),\quad \text{tilt}_y = \text{atan2}(-\sin(\text{tilt}) \cdot \cos(\text{orientation}),\ \cos(\text{tilt}))$$
+   - 同步补齐 Android 端 `DrawingTablet` 首页入口与 ExpressKeys 快捷栏（以及 Android 无视频流模式下的 8 ms 保活）。
+2. **压感曲线自定义**：在客户端提供 `轻柔 / 线性（默认）/ 偏硬` 预设与贝塞尔压感曲线编辑器（在客户端归一化 `pressure` 后发送，主控端零改动）。
+3. **笔手并行双指手势**：在防误触状态机基础上，区分手掌大面积接触与双指捏合/平移/双指轻点撤销，支持绘画时左手直接缩放旋转画布。
+
+---
+
+## 7. 分阶段实施计划与代码落点
+
+| 阶段 | 核心交付内容 | 主要涉及文件 |
+| :--- | :--- | :--- |
+| **Stage 1：共享协议与核心状态机** | 新增 `kInputCapStylusPen (0x0040)`、`WorkMode::DrawingTablet (4)`、`ControlOpcode::TabletTargetInfo (0x0E)`、`PenInputEvent (32B)` 编解码与校验、`HostSession`/`DeviceSession` 状态机与 8 ms 保活、契约测试与 Golden 向量 | `core/include/deskmate/protocol.hpp`<br>`core/include/deskmate/session.hpp`<br>`core/src/protocol.cpp`<br>`core/src/host_session.cpp`<br>`core/src/device_session.cpp`<br>`core/tests/protocol_tests.cpp`<br>`core/tests/session_tests.cpp`<br>`testdata/golden/manifest.txt` |
+| **Stage 2：macOS 主控端** | 声明 `kInputCapStylusPen`、桥接 `DMPenInputEvent` 与 `TabletTargetInfo`、`LiveTouchInputSink` `CGEvent` proximity + tabletPoint 压感/倾角注入、`TouchInputEngine` 笔高优旁路、`DrawingTablet` 销毁虚拟屏与目标物理屏下拉选择器、Swift 单测 | `apps/macos-host/Sources/Bridge*.{hpp,cpp}`<br>`apps/macos-host/Sources/InputInjector.swift`<br>`apps/macos-host/Sources/DeviceChannel.swift`<br>`apps/macos-host/Sources/AppController*.swift`<br>`apps/macos-host/Sources/HostWindow*.swift`<br>`apps/macos-host/Tests/` |
+| **Stage 3：Windows 主控端** | 声明 `kInputCapStylusPen`、`CreateSyntheticPointerDevice(PT_PEN)` + `InjectSyntheticPointerInput` 注入器、`InputInjector::inject_pen()` 高优旁路、`DrawingTablet` 销毁 Parsec 虚拟屏与目标物理屏选择、UI 提示条与单测 | `apps/windows-host/include/deskmate/windows/input_injector.hpp`<br>`apps/windows-host/src/input_injector.cpp`<br>`apps/windows-host/src/host_controller*.cpp`<br>`apps/windows-host/src/studio_ui_*.cpp`<br>`apps/windows-host/tests/` |
+| **Stage 4：HarmonyOS NEXT 客户端** | N-API `sendPenInput` 与 `TabletTargetInfo` 暴露、`PenInputRouter.ets` 笔采集与 150 ms 防误触、扩展/镜像屏直画接入、`HomeView` 2×2 卡片与手机隐藏、`DrawingTabletView.ets` 深色画布 + 等比边框 + 左右手可折叠 ExpressKeys | `apps/harmonyos-client/entry/src/main/cpp/device_engine.{hpp,cpp}`<br>`apps/harmonyos-client/entry/src/main/cpp/napi_init.cpp`<br>`apps/harmonyos-client/entry/src/main/ets/deskmate/UiModels.ets`<br>`apps/harmonyos-client/entry/src/main/ets/deskmate/PenInputRouter.ets`<br>`apps/harmonyos-client/entry/src/main/ets/components/DrawingTabletView.ets`<br>`apps/harmonyos-client/entry/src/main/ets/components/HomeView.ets`<br>`apps/harmonyos-client/entry/src/main/ets/pages/Index.ets` |
+| **Stage 5：真机联调与文档同步** | MatePad Pro 12.2 + M-Pencil 跨双桌面端真机全链路验收；更新协议文档、架构文档与中英文 README（按项目约定，不提前修改 `CHANGELOG.md`） | `docs/protocol.md`<br>`docs/architecture.md`<br>`README.md`<br>`README.en.md` |
+
+---
+
+## 8. 测试与真机验收清单
+
+### 自动化单测与契约测试
+- `make test`：覆盖 `PenInputEvent` 32B 编解码（合法值、NaN/Inf、压感/倾角越界、未知 phase、保留位非零）、`TabletTargetInfo (0x0E)`、`WorkMode::DrawingTablet` 切换及无物理屏拒绝、旧端未置位 `kInputCapStylusPen` 兼容。
+- `make -C apps/macos-host test`：覆盖 `TouchInputEngine` 笔输入旁路虚拟妙控板、proximity 成对进入/离开、橡皮擦切换重发 proximity、异常断连/reset 自动抬笔与离开 proximity。
+- Windows 远端构建测试：覆盖 `InputInjector::inject_pen()` 状态机转换（`HoverEnter → Down → Move → Up → HoverExit`、异常 `Cancel`）、压力 `0..1024` 与倾角 `-90..90` 映射边界。
+
+### 核心真机验收矩阵（HUAWEI MatePad Pro 12.2 + M-Pencil）
+1. **macOS 数位屏 & 数位板实测**（Apple 无边记 / Krita / Photoshop）：
+   - 悬停光标在笔尖悬空时流畅跟手；落笔后线条粗细/不透明度随压感线性变化；倾斜笔杆时铅笔/炭笔刷倾角生效。
+   - 在扩展副屏开启「虚拟妙控板」模式时，直接拿笔落屏仍精准绝对定位绘画，且手掌贴屏无误触跳点。
+2. **Windows 数位屏 & 数位板实测**（OneNote / Krita Windows Ink 模式 / Photoshop）：
+   - 压感、倾角、悬停、橡皮擦均可正常识别，无起笔粘滞或抬笔拖尾。
+3. **纯数位板模式生命周期与映射**：
+   - 从「扩展副屏」切入「数位板模式」后，电脑虚拟屏立即销毁、窗口回归主屏，平板出现深色画布与准确比例的淡边框；在画布上沿等比边框画正圆，电脑屏幕输出正圆无拉伸。
+   - 多屏主机切换目标物理显示器后，平板感应区边框比例即时更新、坐标落入新选显示器。
+   - ExpressKeys 快捷键栏（撤销/重做/空格抓手/画笔大小/修饰键）在 macOS 与 Windows 上均正常触发，左/右手切换与折叠流畅；切回「扩展副屏」后虚拟屏自动重建恢复画面。

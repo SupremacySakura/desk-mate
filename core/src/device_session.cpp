@@ -83,6 +83,10 @@ struct DeviceSession::Impl final : EndpointCore {
       handle_set_stream_quality(header, message);
       return;
     }
+    if (message.opcode == ControlOpcode::TabletTargetInfo) {
+      handle_tablet_target_info(header, message);
+      return;
+    }
     if (is_touch_bar_opcode(message.opcode)) {
       handle_touch_bar_control(message);
       return;
@@ -571,6 +575,22 @@ struct DeviceSession::Impl final : EndpointCore {
     stream_quality_ = ack;
   }
 
+  void handle_tablet_target_info(const Header& header,
+                                 const ControlMessage& message) {
+    if (header.video_stream_id != 0) {
+      return;
+    }
+    const auto decoded = decode_tablet_target_info(message.body);
+    if (!decoded) {
+      return;
+    }
+    if (!tablet_target_info_.has_value() ||
+        !(*tablet_target_info_ == decoded.value())) {
+      tablet_target_info_ = decoded.value();
+      ++tablet_target_info_revision_;
+    }
+  }
+
   void handle_stream_commit(const Header& header,
                             const ControlMessage& message) {
     const auto stream_id = decode_stream_id_body(message.body);
@@ -718,6 +738,37 @@ struct DeviceSession::Impl final : EndpointCore {
     return SessionCommandStatus::Ok;
   }
 
+  SessionCommandStatus send_pen_input(const PenInputEvent& event) {
+    if (is_terminal()) {
+      return SessionCommandStatus::InvalidState;
+    }
+    if (state() != SessionState::Streaming ||
+        !committed_stream_id_.has_value()) {
+      return SessionCommandStatus::InvalidState;
+    }
+    const auto payload = encode_pen_input_payload(event);
+    if (!payload) {
+      return SessionCommandStatus::InvalidArgument;
+    }
+    Packet packet;
+    packet.header.type = static_cast<std::uint8_t>(MessageType::Input);
+    packet.header.session_nonce = config_.session_nonce;
+    packet.header.video_stream_id = *committed_stream_id_;
+    packet.header.seq = next_input_seq_++;
+    packet.header.timestamp_us =
+        event.timestamp_us != 0 ? event.timestamp_us : (now_ns() / 1000ULL);
+    packet.header.payload_len =
+        static_cast<std::uint32_t>(payload.value().size());
+    packet.payload = payload.value();
+    const auto encoded = encode_packet(packet);
+    if (!encoded) {
+      return SessionCommandStatus::InvalidArgument;
+    }
+    queue_outbound(std::move(encoded.value()));
+    ++input_events_sent_;
+    return SessionCommandStatus::Ok;
+  }
+
   SessionCommandStatus request_work_mode(WorkMode mode) {
     if (is_terminal() || state() != SessionState::Streaming ||
         !negotiated_stream().has_value()) {
@@ -725,7 +776,8 @@ struct DeviceSession::Impl final : EndpointCore {
     }
     if (mode != WorkMode::ExtendedDisplay &&
         mode != WorkMode::KeyboardTrackpad &&
-        mode != WorkMode::MirrorDisplay) {
+        mode != WorkMode::MirrorDisplay &&
+        mode != WorkMode::DrawingTablet) {
       return SessionCommandStatus::InvalidArgument;
     }
     const auto body = encode_set_work_mode(SetWorkModeMessage{mode, 0});
@@ -766,6 +818,13 @@ struct DeviceSession::Impl final : EndpointCore {
 
   [[nodiscard]] StreamQualityMessage stream_quality() const {
     return stream_quality_;
+  }
+  [[nodiscard]] const std::optional<TabletTargetInfoMessage>&
+  tablet_target_info() const {
+    return tablet_target_info_;
+  }
+  [[nodiscard]] std::uint64_t tablet_target_info_revision() const {
+    return tablet_target_info_revision_;
   }
 
   [[nodiscard]] WorkMode work_mode() const { return work_mode_; }
@@ -1107,6 +1166,8 @@ struct DeviceSession::Impl final : EndpointCore {
   bool last_work_mode_rejected_{};
   std::uint64_t work_mode_rejection_count_{};
   StreamQualityMessage stream_quality_{};
+  std::optional<TabletTargetInfoMessage> tablet_target_info_;
+  std::uint64_t tablet_target_info_revision_{};
   HostCapabilities host_capabilities_{};
   std::vector<ReceivedTouchBarMessage> received_touch_bar_messages_;
 };
@@ -1167,6 +1228,9 @@ std::vector<ReceivedAudioFrame> DeviceSession::take_audio_frames() {
 SessionCommandStatus DeviceSession::send_input(const InputEvent& event) {
   return impl_->send_input(event);
 }
+SessionCommandStatus DeviceSession::send_pen_input(const PenInputEvent& event) {
+  return impl_->send_pen_input(event);
+}
 SessionCommandStatus DeviceSession::request_work_mode(WorkMode mode) {
   return impl_->request_work_mode(mode);
 }
@@ -1182,6 +1246,13 @@ SessionCommandStatus DeviceSession::request_stream_quality(
 }
 StreamQualityMessage DeviceSession::stream_quality() const {
   return impl_->stream_quality();
+}
+const std::optional<TabletTargetInfoMessage>&
+DeviceSession::tablet_target_info() const {
+  return impl_->tablet_target_info();
+}
+std::uint64_t DeviceSession::tablet_target_info_revision() const {
+  return impl_->tablet_target_info_revision();
 }
 SessionCommandStatus DeviceSession::send_touch_bar_message(
     ControlOpcode opcode, std::span<const std::uint8_t> body) {

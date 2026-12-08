@@ -47,6 +47,19 @@ protocol TouchInputSink: AnyObject {
     func virtualHIDAvailable(for mode: TouchInputMode) -> Bool
     func sendVirtualHID(mode: TouchInputMode, contacts: [TouchContactSample], primaryButton: Bool) -> Bool
     func resetVirtualHID()
+    func postTabletProximity(entering: Bool, isEraser: Bool, deviceID: UInt64)
+    func postTabletPoint(
+        phase: DMPenPhase,
+        at point: CGPoint,
+        pressure: Double,
+        tiltX: Double,
+        tiltY: Double,
+        buttons: UInt32,
+        isEraser: Bool,
+        useSecondaryButton: Bool,
+        clickState: Int64,
+        deviceID: UInt64
+    )
 }
 
 extension TouchInputSink {
@@ -56,6 +69,19 @@ extension TouchInputSink {
     func postKey(keyCode: CGKeyCode, down: Bool, modifiers: CGEventFlags, isRepeat: Bool) {}
     func postModifierFlags(_ modifiers: CGEventFlags, keyCode: CGKeyCode) {}
     func postConsumerKey(usage: UInt32, down: Bool) {}
+    func postTabletProximity(entering: Bool, isEraser: Bool, deviceID: UInt64) {}
+    func postTabletPoint(
+        phase: DMPenPhase,
+        at point: CGPoint,
+        pressure: Double,
+        tiltX: Double,
+        tiltY: Double,
+        buttons: UInt32,
+        isEraser: Bool,
+        useSecondaryButton: Bool,
+        clickState: Int64,
+        deviceID: UInt64
+    ) {}
 }
 
 final class LiveTouchInputSink: TouchInputSink {
@@ -287,6 +313,82 @@ final class LiveTouchInputSink: TouchInputSink {
         hidSessionMode = nil
     }
 
+    func postTabletProximity(entering: Bool, isEraser: Bool, deviceID: UInt64) {
+        guard let event = CGEvent(source: eventSource) else { return }
+        event.type = .tabletProximity
+        event.setIntegerValueField(.tabletProximityEventVendorID, value: 0x056A)
+        event.setIntegerValueField(.tabletProximityEventTabletID, value: 1)
+        event.setIntegerValueField(.tabletProximityEventPointerID, value: 1)
+        event.setIntegerValueField(.tabletProximityEventDeviceID, value: Int64(bitPattern: deviceID))
+        event.setIntegerValueField(.tabletProximityEventSystemTabletID, value: 1)
+        event.setIntegerValueField(.tabletProximityEventVendorPointerType, value: isEraser ? 0x080A : 0x0802)
+        event.setIntegerValueField(.tabletProximityEventCapabilityMask, value: 0x0FFF)
+        event.setIntegerValueField(.tabletProximityEventEnterProximity, value: entering ? 1 : 0)
+        event.setIntegerValueField(.tabletProximityEventPointerType, value: isEraser ? 3 : 1)
+        event.post(tap: .cghidEventTap)
+    }
+
+    func postTabletPoint(
+        phase: DMPenPhase,
+        at point: CGPoint,
+        pressure: Double,
+        tiltX: Double,
+        tiltY: Double,
+        buttons: UInt32,
+        isEraser: Bool,
+        useSecondaryButton: Bool,
+        clickState: Int64,
+        deviceID: UInt64
+    ) {
+        let mouseType: CGEventType
+        let button: CGMouseButton = useSecondaryButton ? .right : .left
+        switch phase {
+        case .hoverEnter, .hoverMove, .hoverExit:
+            mouseType = .mouseMoved
+        case .down:
+            mouseType = useSecondaryButton ? .rightMouseDown : .leftMouseDown
+        case .move:
+            mouseType = useSecondaryButton ? .rightMouseDragged : .leftMouseDragged
+        case .up, .cancel:
+            mouseType = useSecondaryButton ? .rightMouseUp : .leftMouseUp
+        }
+        guard let event = CGEvent(
+            mouseEventSource: eventSource,
+            mouseType: mouseType,
+            mouseCursorPosition: point,
+            mouseButton: button
+        ) else {
+            return
+        }
+        if mouseType == .leftMouseDown || mouseType == .rightMouseDown {
+            mouseEventNumber &+= 1
+        }
+        if mouseType != .mouseMoved {
+            event.setIntegerValueField(.mouseEventNumber, value: mouseEventNumber)
+        }
+        if clickState > 0 && mouseType != .mouseMoved {
+            event.setIntegerValueField(.mouseEventClickState, value: clickState)
+        }
+        let clampedPressure = min(max(pressure, 0.0), 1.0)
+        let normTiltX = min(max(tiltX / 90.0, -1.0), 1.0)
+        let normTiltY = min(max(tiltY / 90.0, -1.0), 1.0)
+        // NX_SUBTYPE_TABLET_POINT == 1
+        event.setIntegerValueField(.mouseEventSubtype, value: 1)
+        event.setDoubleValueField(.mouseEventPressure, value: clampedPressure)
+        event.setDoubleValueField(.tabletEventPointPressure, value: clampedPressure)
+        event.setDoubleValueField(.tabletEventTiltX, value: normTiltX)
+        event.setDoubleValueField(.tabletEventTiltY, value: normTiltY)
+        event.setIntegerValueField(.tabletEventPointButtons, value: Int64(buttons))
+        event.setIntegerValueField(.tabletEventDeviceID, value: Int64(bitPattern: deviceID))
+        event.setIntegerValueField(.tabletEventPointX, value: Int64(point.x.rounded()))
+        event.setIntegerValueField(.tabletEventPointY, value: Int64(point.y.rounded()))
+        event.setIntegerValueField(.tabletEventPointZ, value: 0)
+        if isEraser {
+            event.setIntegerValueField(.tabletProximityEventPointerType, value: 3)
+        }
+        event.post(tap: .cghidEventTap)
+    }
+
     static func probeCapabilityDetail() -> (available: Bool, detail: String) {
         let info = DMVirtualHIDSession.probeCapability()
         let available = (info["available"] as? Bool) ?? false
@@ -369,6 +471,14 @@ final class TouchInputEngine {
     private var pressedConsumerUsages: Set<UInt32> = []
     private var heldModifierSnapshotMask: Int = 0
     private var activeModifierFlags: CGEventFlags = []
+
+    // Stylus / Pen high-priority absolute routing state
+    private var penInProximity = false
+    private var penIsEraser = false
+    private var penTipDown = false
+    private var penUsingSecondaryButton = false
+    private var penLastPoint: CGPoint?
+    private let penDeviceID: UInt64 = 1
 
     // Legacy single-pointer / pre-multitouch fallback state
     private var legacyLastPoint: CGPoint?
@@ -560,10 +670,195 @@ final class TouchInputEngine {
         }
     }
 
+    @discardableResult
+    func processPen(
+        _ event: DMPenInputEventValue,
+        displayBounds: CGRect,
+        now: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) -> Bool {
+        guard displayBounds.width > 0, displayBounds.height > 0 else { return false }
+        let effectiveTime = event.timestampUs > 0 ? TimeInterval(event.timestampUs) * 1.0e-6 : now
+        if twoFingerDidScroll {
+            let pt = lastCursorPoint ?? CGPoint(x: displayBounds.midX, y: displayBounds.midY)
+            sink.postScroll(at: pt, deltaX: 0, deltaY: 0, phase: .ended)
+            twoFingerDidScroll = false
+        }
+        if singleDragging || trackpadLatchDragging || legacyPrimaryDown {
+            let pt = lastCursorPoint ?? CGPoint(x: displayBounds.midX, y: displayBounds.midY)
+            sink.postMouse(type: .leftMouseUp, at: pt, button: .left, deltaX: 0, deltaY: 0, clickState: clickCount)
+            singleDragging = false
+            trackpadLatchDragging = false
+            legacyPrimaryDown = false
+        }
+        contacts.removeAll()
+        pendingSingle = nil
+
+        let point = mapPoint(event.x, event.y, in: displayBounds)
+        let isEraser = event.isEraser
+        let buttons = event.tabletButtonsMask
+
+        if event.phase == .hoverExit || event.phase == .cancel {
+            if penTipDown {
+                sink.postTabletPoint(
+                    phase: event.phase == .cancel ? .cancel : .up,
+                    at: point,
+                    pressure: 0.0,
+                    tiltX: Double(event.tiltX),
+                    tiltY: Double(event.tiltY),
+                    buttons: 0,
+                    isEraser: penIsEraser,
+                    useSecondaryButton: penUsingSecondaryButton,
+                    clickState: clickCount,
+                    deviceID: penDeviceID
+                )
+                penTipDown = false
+                penUsingSecondaryButton = false
+            }
+            if penInProximity {
+                sink.postTabletProximity(entering: false, isEraser: penIsEraser, deviceID: penDeviceID)
+                penInProximity = false
+            }
+            penLastPoint = point
+            lastCursorPoint = point
+            return true
+        }
+
+        if !penInProximity || penIsEraser != isEraser {
+            if penInProximity {
+                sink.postTabletProximity(entering: false, isEraser: penIsEraser, deviceID: penDeviceID)
+            }
+            sink.postTabletProximity(entering: true, isEraser: isEraser, deviceID: penDeviceID)
+            penInProximity = true
+            penIsEraser = isEraser
+        }
+
+        switch event.phase {
+        case .hoverEnter, .hoverMove:
+            if penTipDown {
+                sink.postTabletPoint(
+                    phase: .up,
+                    at: point,
+                    pressure: 0.0,
+                    tiltX: Double(event.tiltX),
+                    tiltY: Double(event.tiltY),
+                    buttons: buttons & ~1,
+                    isEraser: isEraser,
+                    useSecondaryButton: penUsingSecondaryButton,
+                    clickState: clickCount,
+                    deviceID: penDeviceID
+                )
+                penTipDown = false
+                penUsingSecondaryButton = false
+            }
+            sink.postTabletPoint(
+                phase: event.phase,
+                at: point,
+                pressure: 0.0,
+                tiltX: Double(event.tiltX),
+                tiltY: Double(event.tiltY),
+                buttons: buttons,
+                isEraser: isEraser,
+                useSecondaryButton: false,
+                clickState: 0,
+                deviceID: penDeviceID
+            )
+        case .down:
+            clickCount = nextClickCount(at: point, now: effectiveTime)
+            penUsingSecondaryButton = event.barrelSecondary
+            penTipDown = true
+            sink.postTabletPoint(
+                phase: .down,
+                at: point,
+                pressure: Double(event.pressure),
+                tiltX: Double(event.tiltX),
+                tiltY: Double(event.tiltY),
+                buttons: buttons | 1,
+                isEraser: isEraser,
+                useSecondaryButton: penUsingSecondaryButton,
+                clickState: clickCount,
+                deviceID: penDeviceID
+            )
+        case .move:
+            let effectivePhase: DMPenPhase = (penTipDown || event.tipDown) ? .move : .hoverMove
+            if !penTipDown && event.tipDown {
+                clickCount = nextClickCount(at: point, now: effectiveTime)
+                penUsingSecondaryButton = event.barrelSecondary
+                penTipDown = true
+                sink.postTabletPoint(
+                    phase: .down,
+                    at: point,
+                    pressure: Double(event.pressure),
+                    tiltX: Double(event.tiltX),
+                    tiltY: Double(event.tiltY),
+                    buttons: buttons | 1,
+                    isEraser: isEraser,
+                    useSecondaryButton: penUsingSecondaryButton,
+                    clickState: clickCount,
+                    deviceID: penDeviceID
+                )
+            } else {
+                sink.postTabletPoint(
+                    phase: effectivePhase,
+                    at: point,
+                    pressure: effectivePhase == .move ? Double(event.pressure) : 0.0,
+                    tiltX: Double(event.tiltX),
+                    tiltY: Double(event.tiltY),
+                    buttons: effectivePhase == .move ? (buttons | 1) : buttons,
+                    isEraser: isEraser,
+                    useSecondaryButton: penUsingSecondaryButton,
+                    clickState: effectivePhase == .move ? clickCount : 0,
+                    deviceID: penDeviceID
+                )
+            }
+        case .up:
+            sink.postTabletPoint(
+                phase: .up,
+                at: point,
+                pressure: 0.0,
+                tiltX: Double(event.tiltX),
+                tiltY: Double(event.tiltY),
+                buttons: buttons & ~1,
+                isEraser: isEraser,
+                useSecondaryButton: penUsingSecondaryButton,
+                clickState: clickCount,
+                deviceID: penDeviceID
+            )
+            penTipDown = false
+            penUsingSecondaryButton = false
+        case .hoverExit, .cancel:
+            break
+        }
+        penLastPoint = point
+        lastCursorPoint = point
+        return true
+    }
+
     func reset(displayBounds: CGRect?) {
         releaseAllKeys()
         quartzTrackpad.reset(displayBounds: displayBounds, sink: sink)
-        let point = lastCursorPoint ?? legacyLastPoint ?? (displayBounds.map { CGPoint(x: $0.midX, y: $0.midY) } ?? .zero)
+        let point = penLastPoint ?? lastCursorPoint ?? legacyLastPoint ?? (displayBounds.map { CGPoint(x: $0.midX, y: $0.midY) } ?? .zero)
+        if penTipDown {
+            sink.postTabletPoint(
+                phase: .up,
+                at: point,
+                pressure: 0.0,
+                tiltX: 0.0,
+                tiltY: 0.0,
+                buttons: 0,
+                isEraser: penIsEraser,
+                useSecondaryButton: penUsingSecondaryButton,
+                clickState: clickCount,
+                deviceID: penDeviceID
+            )
+            penTipDown = false
+            penUsingSecondaryButton = false
+        }
+        if penInProximity {
+            sink.postTabletProximity(entering: false, isEraser: penIsEraser, deviceID: penDeviceID)
+            penInProximity = false
+        }
+        penIsEraser = false
+        penLastPoint = nil
         if twoFingerDidScroll {
             sink.postScroll(at: point, deltaX: 0, deltaY: 0, phase: .ended)
             twoFingerDidScroll = false
@@ -1521,6 +1816,77 @@ struct DMInputEventValue {
         self.dx = dx
         self.dy = dy
         self.keycode = keycode
+        self.timestampUs = timestampUs
+    }
+}
+
+enum DMPenPhase: Int32, Equatable {
+    case hoverEnter = 1
+    case hoverMove = 2
+    case hoverExit = 3
+    case down = 4
+    case move = 5
+    case up = 6
+    case cancel = 7
+}
+
+struct DMPenInputEventValue: Equatable {
+    let phase: DMPenPhase
+    let flags: Int
+    let x: Float
+    let y: Float
+    let pressure: Float
+    let tiltX: Float
+    let tiltY: Float
+    let twist: Float
+    let timestampUs: UInt64
+
+    var inRange: Bool { (flags & 0x0001) != 0 }
+    var tipDown: Bool { (flags & 0x0002) != 0 }
+    var barrelPrimary: Bool { (flags & 0x0004) != 0 }
+    var barrelSecondary: Bool { (flags & 0x0008) != 0 }
+    var isEraser: Bool { (flags & 0x0010) != 0 }
+    var isDrawingTabletSurface: Bool { (flags & 0x0020) != 0 }
+
+    var tabletButtonsMask: UInt32 {
+        var mask: UInt32 = 0
+        if tipDown { mask |= 0x0001 }
+        if barrelPrimary { mask |= 0x0002 }
+        if barrelSecondary { mask |= 0x0004 }
+        return mask
+    }
+
+    init(_ raw: DMPenInputEvent) {
+        phase = DMPenPhase(rawValue: raw.phase) ?? .hoverMove
+        flags = Int(raw.flags)
+        x = raw.x
+        y = raw.y
+        pressure = raw.pressure
+        tiltX = raw.tilt_x
+        tiltY = raw.tilt_y
+        twist = raw.twist
+        timestampUs = raw.timestamp_us
+    }
+
+    init(
+        phase: DMPenPhase,
+        flags: Int = 0,
+        x: Float = 0,
+        y: Float = 0,
+        pressure: Float = 0,
+        tiltX: Float = 0,
+        tiltY: Float = 0,
+        twist: Float = 0,
+        timestampUs: UInt64 = 0
+    ) {
+        self.phase = phase
+        self.flags = flags
+        self.x = x
+        self.y = y
+        self.pressure = pressure
+        self.tiltX = tiltX
+        self.tiltY = tiltY
+        self.twist = twist
         self.timestampUs = timestampUs
     }
 }

@@ -247,11 +247,14 @@ float StudioWindowController::draw_home_sidebar(const RenderTarget& t, float x,
       }
 
       const std::string sub_txt =
-          s.streaming
-              ? (s.work_mode == deskmate::protocol::WorkMode::MirrorDisplay
-                     ? std::string("镜像主屏")
-                     : display_position_short_label(s.position))
-              : s.badge;
+          (s.work_mode == deskmate::protocol::WorkMode::DrawingTablet &&
+           s.state == "streaming")
+              ? std::string("数位板")
+              : (s.streaming
+                     ? (s.work_mode == deskmate::protocol::WorkMode::MirrorDisplay
+                            ? std::string("镜像主屏")
+                            : display_position_short_label(s.position))
+                     : s.badge);
       t.draw_text(sub_txt,
                   D2D1::RectF(sub_x, y + 30.0F, row_x + row_w - right_reserve,
                               y + 48.0F),
@@ -522,18 +525,23 @@ void StudioWindowController::draw_device_dropdown_overlay(const RenderTarget& t,
   const bool has_id = !m.device_id.empty();
   const bool is_mirror =
       m.work_mode == deskmate::protocol::WorkMode::MirrorDisplay;
+  const bool is_tablet =
+      m.work_mode == deskmate::protocol::WorkMode::DrawingTablet;
   const bool show_mirror_sources =
-      is_online && is_mirror && state_.physical_displays.size() >= 2;
+      is_online && (is_mirror || is_tablet) && state_.physical_displays.size() >= 2;
 
-  const float panel_w = 216.0F;
+  const float panel_w = 228.0F;
   float est_h = 12.0F;
   if (is_online) {
     est_h += 54.0F + 9.0F;  // work mode pills + div
-    if (is_mirror) {
+    if (is_mirror || is_tablet) {
       if (show_mirror_sources) {
         est_h += 20.0F +
                  30.0F * static_cast<float>(state_.physical_displays.size()) +
                  9.0F;
+      }
+      if (is_tablet) {
+        est_h += 22.0F + 9.0F;  // Windows Ink note + div
       }
     } else {
       est_h += 54.0F + 9.0F;  // pos pills + div
@@ -651,19 +659,20 @@ void StudioWindowController::draw_device_dropdown_overlay(const RenderTarget& t,
   };
 
   if (is_online) {
-    // Work mode switcher: 扩展副屏 / 镜像主屏
-    t.draw_text("显示模式", D2D1::RectF(ix + 6.0F, cy, ix + iw, cy + 16.0F),
+    // Work mode switcher: 扩展副屏 / 镜像主屏 / 数位板
+    t.draw_text("工作模式", D2D1::RectF(ix + 6.0F, cy, ix + iw, cy + 16.0F),
                 f_ui_10_.Get(), p.ink_muted);
     cy += 20.0F;
     const D2D1_RECT_F wm_track =
         D2D1::RectF(ix + 4.0F, cy, ix + iw - 4.0F, cy + 30.0F);
     t.fill_round(wm_track, 8.0F, p.subtle);
-    const float wm_pw = (iw - 8.0F - 8.0F) * 0.5F;
-    const deskmate::protocol::WorkMode modes[2] = {
+    const float wm_pw = (iw - 8.0F - 10.0F) / 3.0F;
+    const deskmate::protocol::WorkMode modes[3] = {
         deskmate::protocol::WorkMode::ExtendedDisplay,
-        deskmate::protocol::WorkMode::MirrorDisplay};
-    const char* mode_labels[2] = {"扩展副屏", "镜像主屏"};
-    for (int i = 0; i < 2; ++i) {
+        deskmate::protocol::WorkMode::MirrorDisplay,
+        deskmate::protocol::WorkMode::DrawingTablet};
+    const char* mode_labels[3] = {"扩展", "镜像", "数位板"};
+    for (int i = 0; i < 3; ++i) {
       const float bx = ix + 7.0F + static_cast<float>(i) * (wm_pw + 2.0F);
       const D2D1_RECT_F pr =
           D2D1::RectF(bx, cy + 3.0F, bx + wm_pw, cy + 27.0F);
@@ -686,9 +695,10 @@ void StudioWindowController::draw_device_dropdown_overlay(const RenderTarget& t,
     cy += 34.0F;
     draw_divider();
 
-    if (is_mirror) {
+    if (is_mirror || is_tablet) {
       if (show_mirror_sources) {
-        t.draw_text("镜像源屏幕", D2D1::RectF(ix + 6.0F, cy, ix + iw, cy + 16.0F),
+        t.draw_text(is_tablet ? "数位板映射屏" : "镜像源屏幕",
+                    D2D1::RectF(ix + 6.0F, cy, ix + iw, cy + 16.0F),
                     f_ui_10_.Get(), p.ink_muted);
         cy += 20.0F;
         for (const auto& phys : state_.physical_displays) {
@@ -702,6 +712,14 @@ void StudioWindowController::draw_device_dropdown_overlay(const RenderTarget& t,
                      refresh_now();
                    });
         }
+        draw_divider();
+      }
+      if (is_tablet) {
+        t.draw_text("Windows Ink 压感 · 管理员窗口需提权",
+                    D2D1::RectF(ix + 8.0F, cy, ix + iw - 8.0F, cy + 20.0F),
+                    f_ui_10_.Get(), p.ink_muted, DWRITE_TEXT_ALIGNMENT_LEADING,
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
+        cy += 22.0F;
         draw_divider();
       }
     } else {

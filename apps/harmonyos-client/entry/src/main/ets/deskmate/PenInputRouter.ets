@@ -1,0 +1,314 @@
+import native from 'libdeskmate_device.so';
+
+export const PEN_PHASE_HOVER_ENTER: number = 1;
+export const PEN_PHASE_HOVER_MOVE: number = 2;
+export const PEN_PHASE_HOVER_EXIT: number = 3;
+export const PEN_PHASE_DOWN: number = 4;
+export const PEN_PHASE_MOVE: number = 5;
+export const PEN_PHASE_UP: number = 6;
+export const PEN_PHASE_CANCEL: number = 7;
+
+export const PEN_FLAG_IN_RANGE: number = 0x0001;
+export const PEN_FLAG_TIP_DOWN: number = 0x0002;
+export const PEN_FLAG_BARREL_PRIMARY: number = 0x0004;
+export const PEN_FLAG_BARREL_SECONDARY: number = 0x0008;
+export const PEN_FLAG_ERASER: number = 0x0010;
+export const PEN_FLAG_DRAWING_TABLET_SURFACE: number = 0x0020;
+
+export const PALM_REJECTION_DEBOUNCE_MS: number = 150;
+
+export interface PenSurfaceRect {
+  leftVp: number;
+  topVp: number;
+  widthVp: number;
+  heightVp: number;
+}
+
+export interface PenVisualFeedback {
+  active: boolean;
+  inContact: boolean;
+  xVp: number;
+  yVp: number;
+  pressure: number;
+  eraser: boolean;
+}
+
+function clamp01(value: number): number {
+  if (!Number.isFinite(value)) {
+    return 0;
+  }
+  return Math.min(1, Math.max(0, value));
+}
+
+function clampRange(value: number, minVal: number, maxVal: number): number {
+  if (!Number.isFinite(value)) {
+    return 0;
+  }
+  return Math.min(maxVal, Math.max(minVal, value));
+}
+
+// SourceTool.RUBBER 只存在于 native 头文件（OH_NATIVEXCOMPONENT_SOURCETOOL_RUBBER = 3），
+// ArkTS 的 SourceTool 声明里没有该成员，只能按数值判断。
+const SOURCE_TOOL_RUBBER: number = 3;
+
+function isRubberSourceTool(tool: SourceTool | undefined): boolean {
+  return tool !== undefined && (tool as number) === SOURCE_TOOL_RUBBER;
+}
+
+export function isStylusSourceTool(tool: SourceTool | undefined): boolean {
+  return tool === SourceTool.Pen || isRubberSourceTool(tool);
+}
+
+export function computeTabletActiveRect(
+  canvasWidthVp: number,
+  canvasHeightVp: number,
+  targetWidthPx: number,
+  targetHeightPx: number,
+  forceProportions: boolean,
+  insetVp: number = 14
+): PenSurfaceRect {
+  const usableW: number = Math.max(1, canvasWidthVp - insetVp * 2);
+  const usableH: number = Math.max(1, canvasHeightVp - insetVp * 2);
+  if (!forceProportions || targetWidthPx <= 0 || targetHeightPx <= 0) {
+    return {
+      leftVp: insetVp,
+      topVp: insetVp,
+      widthVp: usableW,
+      heightVp: usableH
+    };
+  }
+  const targetAspect: number = targetWidthPx / targetHeightPx;
+  const canvasAspect: number = usableW / usableH;
+  let activeW: number = usableW;
+  let activeH: number = usableH;
+  if (canvasAspect > targetAspect) {
+    activeH = usableH;
+    activeW = Math.max(1, activeH * targetAspect);
+  } else {
+    activeW = usableW;
+    activeH = Math.max(1, activeW / targetAspect);
+  }
+  return {
+    leftVp: insetVp + (usableW - activeW) * 0.5,
+    topVp: insetVp + (usableH - activeH) * 0.5,
+    widthVp: activeW,
+    heightVp: activeH
+  };
+}
+
+export class PenInputRouter {
+  private penInRange: boolean = false;
+  private penDown: boolean = false;
+  private lastPenInactiveAtMs: number = 0;
+  private lastNormX: number = 0.5;
+  private lastNormY: number = 0.5;
+  private softwareEraser: boolean = false;
+
+  setSoftwareEraser(enabled: boolean): void {
+    this.softwareEraser = enabled;
+  }
+
+  isSoftwareEraserEnabled(): boolean {
+    return this.softwareEraser;
+  }
+
+  shouldRejectFingerTouch(nowMs: number = Date.now()): boolean {
+    return this.penInRange || this.penDown ||
+      (this.lastPenInactiveAtMs > 0 && (nowMs - this.lastPenInactiveAtMs) < PALM_REJECTION_DEBOUNCE_MS);
+  }
+
+  handleTouchEvent(
+    event: TouchEvent,
+    surfaceRect: PenSurfaceRect,
+    isDrawingTabletSurface: boolean,
+    onFeedback?: (fb: PenVisualFeedback) => void
+  ): boolean {
+    if (!isStylusSourceTool(event.sourceTool)) {
+      return false;
+    }
+    if (surfaceRect.widthVp <= 0 || surfaceRect.heightVp <= 0) {
+      return true;
+    }
+    const touches: Array<TouchObject> = event.touches;
+    if (touches === undefined || touches.length === 0) {
+      return true;
+    }
+    const primary: TouchObject = touches[0];
+    const localX: number = primary.x;
+    const localY: number = primary.y;
+    const nx: number = clamp01((localX - surfaceRect.leftVp) / surfaceRect.widthVp);
+    const ny: number = clamp01((localY - surfaceRect.topVp) / surfaceRect.heightVp);
+    this.lastNormX = nx;
+    this.lastNormY = ny;
+
+    const isRubber: boolean = isRubberSourceTool(event.sourceTool) || this.softwareEraser;
+    const rawPressure: number = event.pressure !== undefined ? event.pressure : 0.5;
+    const pressure: number = clamp01(rawPressure);
+    const tiltX: number = clampRange(event.tiltX !== undefined ? event.tiltX : 0, -90, 90);
+    const tiltY: number = clampRange(event.tiltY !== undefined ? event.tiltY : 0, -90, 90);
+    const rawTwist: number = event.rollAngle !== undefined ? event.rollAngle : 0;
+    const twist: number = Number.isFinite(rawTwist) ? (((rawTwist % 360) + 360) % 360) : 0;
+
+    let phase: number = PEN_PHASE_MOVE;
+    let flags: number = PEN_FLAG_IN_RANGE;
+    if (isDrawingTabletSurface) {
+      flags |= PEN_FLAG_DRAWING_TABLET_SURFACE;
+    }
+    if (isRubber) {
+      flags |= PEN_FLAG_ERASER;
+    }
+
+    if (event.type === TouchType.Down) {
+      phase = PEN_PHASE_DOWN;
+      flags |= PEN_FLAG_TIP_DOWN;
+      this.penInRange = true;
+      this.penDown = true;
+    } else if (event.type === TouchType.Move) {
+      phase = PEN_PHASE_MOVE;
+      flags |= PEN_FLAG_TIP_DOWN;
+      this.penInRange = true;
+      this.penDown = true;
+    } else if (event.type === TouchType.Up) {
+      phase = PEN_PHASE_UP;
+      this.penDown = false;
+      this.lastPenInactiveAtMs = Date.now();
+    } else {
+      phase = PEN_PHASE_CANCEL;
+      flags &= ~PEN_FLAG_IN_RANGE;
+      this.penDown = false;
+      this.penInRange = false;
+      this.lastPenInactiveAtMs = Date.now();
+    }
+
+    native.sendPenInput(
+      phase,
+      flags,
+      nx,
+      ny,
+      (phase === PEN_PHASE_DOWN || phase === PEN_PHASE_MOVE) ? pressure : 0,
+      tiltX,
+      tiltY,
+      twist
+    );
+
+    if (onFeedback !== undefined) {
+      onFeedback({
+        active: this.penInRange || this.penDown,
+        inContact: this.penDown,
+        xVp: localX,
+        yVp: localY,
+        pressure: this.penDown ? pressure : 0,
+        eraser: isRubber
+      });
+    }
+    return true;
+  }
+
+  handleHover(
+    isHover: boolean,
+    event: HoverEvent,
+    surfaceRect: PenSurfaceRect,
+    isDrawingTabletSurface: boolean,
+    onFeedback?: (fb: PenVisualFeedback) => void
+  ): boolean {
+    if (!isStylusSourceTool(event.sourceTool)) {
+      return false;
+    }
+    if (surfaceRect.widthVp <= 0 || surfaceRect.heightVp <= 0) {
+      return true;
+    }
+    const localX: number = event.x !== undefined ? event.x : (surfaceRect.leftVp + this.lastNormX * surfaceRect.widthVp);
+    const localY: number = event.y !== undefined ? event.y : (surfaceRect.topVp + this.lastNormY * surfaceRect.heightVp);
+    const nx: number = clamp01((localX - surfaceRect.leftVp) / surfaceRect.widthVp);
+    const ny: number = clamp01((localY - surfaceRect.topVp) / surfaceRect.heightVp);
+    this.lastNormX = nx;
+    this.lastNormY = ny;
+
+    const isRubber: boolean = isRubberSourceTool(event.sourceTool) || this.softwareEraser;
+    let flags: number = isDrawingTabletSurface ? PEN_FLAG_DRAWING_TABLET_SURFACE : 0;
+    if (isRubber) {
+      flags |= PEN_FLAG_ERASER;
+    }
+
+    if (isHover) {
+      flags |= PEN_FLAG_IN_RANGE;
+      this.penInRange = true;
+      native.sendPenInput(PEN_PHASE_HOVER_ENTER, flags, nx, ny, 0, 0, 0, 0);
+    } else {
+      this.penInRange = false;
+      this.penDown = false;
+      this.lastPenInactiveAtMs = Date.now();
+      native.sendPenInput(PEN_PHASE_HOVER_EXIT, flags, nx, ny, 0, 0, 0, 0);
+    }
+
+    if (onFeedback !== undefined) {
+      onFeedback({
+        active: isHover,
+        inContact: false,
+        xVp: localX,
+        yVp: localY,
+        pressure: 0,
+        eraser: isRubber
+      });
+    }
+    return true;
+  }
+
+  handleHoverMove(
+    event: HoverEvent,
+    surfaceRect: PenSurfaceRect,
+    isDrawingTabletSurface: boolean,
+    onFeedback?: (fb: PenVisualFeedback) => void
+  ): boolean {
+    if (!isStylusSourceTool(event.sourceTool)) {
+      return false;
+    }
+    if (surfaceRect.widthVp <= 0 || surfaceRect.heightVp <= 0) {
+      return true;
+    }
+    const localX: number = event.x !== undefined ? event.x : (surfaceRect.leftVp + this.lastNormX * surfaceRect.widthVp);
+    const localY: number = event.y !== undefined ? event.y : (surfaceRect.topVp + this.lastNormY * surfaceRect.heightVp);
+    const nx: number = clamp01((localX - surfaceRect.leftVp) / surfaceRect.widthVp);
+    const ny: number = clamp01((localY - surfaceRect.topVp) / surfaceRect.heightVp);
+    this.lastNormX = nx;
+    this.lastNormY = ny;
+
+    const isRubber: boolean = isRubberSourceTool(event.sourceTool) || this.softwareEraser;
+    let flags: number = PEN_FLAG_IN_RANGE;
+    if (isDrawingTabletSurface) {
+      flags |= PEN_FLAG_DRAWING_TABLET_SURFACE;
+    }
+    if (isRubber) {
+      flags |= PEN_FLAG_ERASER;
+    }
+    this.penInRange = true;
+    native.sendPenInput(PEN_PHASE_HOVER_MOVE, flags, nx, ny, 0, 0, 0, 0);
+
+    if (onFeedback !== undefined) {
+      onFeedback({
+        active: true,
+        inContact: false,
+        xVp: localX,
+        yVp: localY,
+        pressure: 0,
+        eraser: isRubber
+      });
+    }
+    return true;
+  }
+
+  cancelIfActive(isDrawingTabletSurface: boolean): void {
+    if (!this.penInRange && !this.penDown) {
+      return;
+    }
+    const flags: number = isDrawingTabletSurface ? PEN_FLAG_DRAWING_TABLET_SURFACE : 0;
+    if (this.penDown) {
+      native.sendPenInput(PEN_PHASE_CANCEL, flags, this.lastNormX, this.lastNormY, 0, 0, 0, 0);
+    } else {
+      native.sendPenInput(PEN_PHASE_HOVER_EXIT, flags, this.lastNormX, this.lastNormY, 0, 0, 0, 0);
+    }
+    this.penDown = false;
+    this.penInRange = false;
+    this.lastPenInactiveAtMs = Date.now();
+  }
+}

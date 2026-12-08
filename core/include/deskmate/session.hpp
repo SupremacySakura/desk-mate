@@ -601,6 +601,11 @@ class HostSession {
   // Returns only events accepted while `Streaming` and while input injection is
   // permitted by the current Host state.
   [[nodiscard]] std::vector<InputEvent> take_input_events();
+  [[nodiscard]] std::vector<PenInputEvent> take_pen_input_events();
+  [[nodiscard]] SessionCommandStatus send_tablet_target_info(
+      const TabletTargetInfoMessage& info);
+  [[nodiscard]] const std::optional<TabletTargetInfoMessage>&
+  tablet_target_info() const;
   [[nodiscard]] SessionCommandStatus send_touch_bar_message(
       ControlOpcode opcode, std::span<const std::uint8_t> body);
   [[nodiscard]] std::vector<ReceivedTouchBarMessage> take_touch_bar_messages();
@@ -641,12 +646,16 @@ class DeviceSession {
   [[nodiscard]] std::vector<ReceivedVideoFrame> take_video_frames();
   [[nodiscard]] std::vector<ReceivedAudioFrame> take_audio_frames();
   [[nodiscard]] SessionCommandStatus send_input(const InputEvent& event);
+  [[nodiscard]] SessionCommandStatus send_pen_input(const PenInputEvent& event);
   [[nodiscard]] SessionCommandStatus request_work_mode(WorkMode mode);
   [[nodiscard]] bool last_work_mode_rejected() const;
   [[nodiscard]] std::uint64_t work_mode_rejection_count() const;
   [[nodiscard]] SessionCommandStatus request_stream_quality(
       const StreamQualityMessage& message);
   [[nodiscard]] StreamQualityMessage stream_quality() const;
+  [[nodiscard]] const std::optional<TabletTargetInfoMessage>&
+  tablet_target_info() const;
+  [[nodiscard]] std::uint64_t tablet_target_info_revision() const;
   [[nodiscard]] SessionCommandStatus send_touch_bar_message(
       ControlOpcode opcode, std::span<const std::uint8_t> body);
   [[nodiscard]] std::vector<ReceivedTouchBarMessage> take_touch_bar_messages();
