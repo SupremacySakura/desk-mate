@@ -1114,7 +1114,6 @@ void ClientEngine::worker_main() {
   {
     std::lock_guard lock(io_mutex_);
     io_ = std::make_unique<AccessoryIo>(accessory_fd_);
-    io_->start_async_reader();
   }
   wake_fd_.store(io_->wake_fd(), std::memory_order_release);
   deskmate::protocol::SteadyClock clock;
@@ -1202,6 +1201,9 @@ void ClientEngine::worker_main() {
     session_ = std::make_unique<deskmate::protocol::DeviceSession>(
         *io_, clock, std::move(config), boundary_.get());
     session_->start();
+    // Ensure the first loop iteration flushes CLIENT_HELLO immediately even on
+    // drivers whose poll() sleeps until inbound data arrives.
+    io_->wake();
     deskmate::protocol::SessionState last_state = session_->state();
     {
       std::lock_guard lock(mutex_);
@@ -1221,16 +1223,17 @@ void ClientEngine::worker_main() {
     clock_offset_us_.store(0, std::memory_order_relaxed);
 
     while (!stop_requested_.load(std::memory_order_acquire)) {
-      // AccessoryIo polls for POLLIN before ::read() on a dedicated reader
-      // thread so outbound keyboard/trackpad writes never stall waiting for
-      // host packets, while remaining compatible with f_accessory drivers that
-      // block on ::read() without POLLIN. Watch accessory_fd_ with events=0
-      // (hangup/error only) and wake_fd_ for instant (<0.1 ms) wakeups on
-      // input or inbound USB chunks.
+      // Single-threaded sequential model aligned with HarmonyOS DeviceEngine:
+      // /dev/usb_accessory has no .poll handler and always reports POLLIN, so
+      // an async reader thread calling ::read() before CLIENT_HELLO is sent
+      // interlocks ::write() in Huawei ZhuoYiTong / HarmonyOS f_accessory.
+      // Poll accessory_fd_ for POLLIN + hangup/error and wake_fd_ for instant
+      // input/control wakeups, grant at most 1 read permit per poll, and run
+      // one pump_session_step() (which flushes outbound before reading once).
       const bool kb_mode =
           session_->work_mode() == deskmate::protocol::WorkMode::KeyboardTrackpad;
       pollfd fds[2] = {
-          {accessory_fd_, 0, 0},
+          {accessory_fd_, POLLIN, 0},
           {io_->wake_fd(), POLLIN, 0},
       };
       const int ready = ::poll(fds, 2, kb_mode ? 8 : 16);
@@ -1244,6 +1247,7 @@ void ClientEngine::worker_main() {
         is_io_failure = true;
         break;
       }
+      io_->note_poll(fds[0].revents);
       if ((fds[1].revents & POLLIN) != 0) {
         std::uint64_t value = 0;
         while (::read(fds[1].fd, &value, sizeof(value)) > 0) {
@@ -1260,17 +1264,11 @@ void ClientEngine::worker_main() {
         break;
       }
 
-      // Drain queued input, control, and inbound chunks without blocking.
-      for (int pass = 0; pass < 8; ++pass) {
-        pump_session_step();
-        if (session_->is_terminal() ||
-            stop_requested_.load(std::memory_order_acquire) ||
-            (!io_->has_queued_read() &&
-             !has_pending_input_.load(std::memory_order_acquire) &&
-             !has_pending_touchbar_.load(std::memory_order_acquire))) {
-          break;
-        }
-      }
+      const auto io_before = io_->stats();
+      // Single pass per poll(): EndpointCore::pump() calls flush_outbound()
+      // first, then at most one permit-gated io_->read(). Never loop multiple
+      // passes here without a fresh poll() permit.
+      pump_session_step();
 
       const auto io_stats = io_->stats();
       rx_bytes_.store(io_stats.bytes_read, std::memory_order_relaxed);
@@ -1359,6 +1357,23 @@ void ClientEngine::worker_main() {
           rebuild = !io_->hung_up() && !stop_requested_.load();
         }
         break;
+      }
+
+      // When /dev/usb_accessory returns false POLLIN and obeys O_NONBLOCK
+      // (EAGAIN with zero bytes read and zero bytes written), yield briefly on
+      // wake_fd_ to prevent 100% CPU spinning while still waking immediately
+      // on touch/input/control events.
+      if ((fds[0].revents & POLLIN) != 0 &&
+          io_stats.bytes_read == io_before.bytes_read &&
+          io_stats.bytes_written == io_before.bytes_written &&
+          io_stats.read_would_block > io_before.read_would_block &&
+          !io_->has_queued_read() &&
+          !has_pending_input_.load(std::memory_order_acquire) &&
+          !has_pending_touchbar_.load(std::memory_order_acquire) &&
+          !reconnect_requested_.load(std::memory_order_acquire) &&
+          !stop_requested_.load(std::memory_order_acquire)) {
+        pollfd wake_pfd{io_->wake_fd(), POLLIN, 0};
+        (void)::poll(&wake_pfd, 1, 2);
       }
     }
 
@@ -1460,7 +1475,6 @@ void ClientEngine::worker_main() {
   last_audio_frame_at_ = {};
   surface_attached_.store(false, std::memory_order_release);
   session_.reset();
-  io_->stop_async_reader();
   wake_fd_.store(-1, std::memory_order_release);
   {
     std::lock_guard lock(mutex_);

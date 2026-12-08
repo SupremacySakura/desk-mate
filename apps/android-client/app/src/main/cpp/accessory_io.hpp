@@ -19,16 +19,17 @@ namespace deskmate::android {
 // class only borrows the integer fd.
 //
 // Two read modes are supported:
-//   1. Default synchronous mode (used by host POSIX pipe contract tests):
-//      reads are gated by poll(POLLIN) via note_poll().
-//   2. Async reader mode (start_async_reader(), used by ClientEngine on
-//      Android): a dedicated reader thread polls /dev/usb_accessory for POLLIN
-//      (plus a private stop eventfd/pipe) before each single read(), then
-//      pushes chunks into a bounded queue while waking wake_fd(). HarmonyOS'
-//      f_accessory driver (used by Huawei's ZhuoYiTong container) ignores
-//      O_NONBLOCK and blocks inside read() when no data is pending, so read()
-//      must never be issued without a POLLIN gate. Isolating read() on its own
-//      thread also ensures outbound keyboard/trackpad writes are never stalled.
+//   1. Default synchronous mode (used by ClientEngine on Android and host
+//      POSIX contract tests, aligned with HarmonyOS FdByteIo): reads are gated
+//      by poll(POLLIN) via note_poll(), which grants a single read permit per
+//      poll cycle, and ClientEngine always flushes outbound packets before
+//      issuing at most one read(). /dev/usb_accessory has no .poll handler and
+//      always reports POLLIN, while HarmonyOS/ZhuoYiTong f_accessory blocks in
+//      read() ignoring O_NONBLOCK and can interlock write() if a background
+//      reader thread calls read() before CLIENT_HELLO is written.
+//   2. Optional async reader mode (start_async_reader(), covered by host
+//      contract tests): a dedicated reader thread polls for POLLIN + stop fd
+//      before each single read() and buffers into a bounded queue.
 class AccessoryIo final : public deskmate::protocol::ByteIo {
  public:
   explicit AccessoryIo(int descriptor);

@@ -13,6 +13,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <string>
+#include <sys/socket.h>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -270,6 +271,114 @@ void test_async_reader_reset_for_new_session() {
   io.stop_async_reader();
 }
 
+void test_sync_write_before_single_read_and_permit_exhaustion() {
+  int sv[2]{-1, -1};
+  CHECK(::socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+  deskmate::android::AccessoryIo io(sv[0]);
+  CHECK(!io.async_reader_active());
+
+  // 1. Outbound write must succeed immediately before any note_poll/read.
+  const std::array<std::uint8_t, 5> hello{0x44, 0x4D, 0x01, 0x02, 0x03};
+  const auto wr = io.write(hello);
+  CHECK(wr.status == deskmate::protocol::IoStatus::Ok);
+  CHECK(wr.bytes == hello.size());
+
+  std::array<std::uint8_t, 16> host_rx{};
+  CHECK(::read(sv[1], host_rx.data(), hello.size()) ==
+        static_cast<ssize_t>(hello.size()));
+  CHECK(std::equal(hello.begin(), hello.end(), host_rx.begin()));
+
+  // 2. Host sends first message; one note_poll(POLLIN) authorizes one read().
+  const std::array<std::uint8_t, 4> pkt1{11, 22, 33, 44};
+  CHECK(::write(sv[1], pkt1.data(), pkt1.size()) ==
+        static_cast<ssize_t>(pkt1.size()));
+  pollfd fd{sv[0], POLLIN, 0};
+  CHECK(::poll(&fd, 1, 1000) > 0);
+  io.note_poll(fd.revents);
+
+  std::array<std::uint8_t, 64> buf{};
+  const auto r1 = io.read(buf);
+  CHECK(r1.status == deskmate::protocol::IoStatus::Ok);
+  CHECK(r1.bytes == pkt1.size());
+  CHECK(std::equal(pkt1.begin(), pkt1.end(), buf.begin()));
+
+  // 3. Even when a second packet is already pending in the kernel fd, a second
+  // consecutive read() without a fresh note_poll() MUST return WouldBlock so
+  // EndpointCore::pump() never blocks in the kernel on /dev/usb_accessory.
+  const std::array<std::uint8_t, 4> pkt2{55, 66, 77, 88};
+  CHECK(::write(sv[1], pkt2.data(), pkt2.size()) ==
+        static_cast<ssize_t>(pkt2.size()));
+  const auto r2_blocked = io.read(buf);
+  CHECK(r2_blocked.status == deskmate::protocol::IoStatus::WouldBlock);
+  CHECK(r2_blocked.bytes == 0U);
+
+  // 4. After a fresh poll() + note_poll(POLLIN), the second packet is read.
+  fd.revents = 0;
+  CHECK(::poll(&fd, 1, 1000) > 0);
+  io.note_poll(fd.revents);
+  const auto r2 = io.read(buf);
+  CHECK(r2.status == deskmate::protocol::IoStatus::Ok);
+  CHECK(r2.bytes == pkt2.size());
+  CHECK(std::equal(pkt2.begin(), pkt2.end(), buf.begin()));
+
+  ::close(sv[0]);
+  ::close(sv[1]);
+}
+
+void test_sync_staging_splits_large_packet_without_extra_read() {
+  Pipe pipe;
+  CHECK(pipe.read_fd >= 0);
+  deskmate::android::AccessoryIo io(pipe.read_fd);
+
+  std::vector<std::uint8_t> pkt(100);
+  for (std::size_t i = 0; i < pkt.size(); ++i) {
+    pkt[i] = static_cast<std::uint8_t>(i & 0xFFU);
+  }
+  CHECK(::write(pipe.write_fd, pkt.data(), pkt.size()) ==
+        static_cast<ssize_t>(pkt.size()));
+
+  pollfd fd{pipe.read_fd, POLLIN, 0};
+  CHECK(::poll(&fd, 1, 1000) > 0);
+  io.note_poll(fd.revents);
+
+  std::array<std::uint8_t, 32> small_buf{};
+  std::vector<std::uint8_t> collected;
+
+  // First read consumes the single permit and stages the remainder.
+  const auto c1 = io.read(small_buf);
+  CHECK(c1.status == deskmate::protocol::IoStatus::Ok);
+  CHECK(c1.bytes == 32U);
+  collected.insert(collected.end(), small_buf.begin(), small_buf.begin() + 32);
+  CHECK(io.has_queued_read());
+
+  // note_poll(POLLIN) while staging is non-empty must NOT grant a new permit.
+  io.note_poll(POLLIN);
+
+  const auto c2 = io.read(small_buf);
+  CHECK(c2.status == deskmate::protocol::IoStatus::Ok);
+  CHECK(c2.bytes == 32U);
+  collected.insert(collected.end(), small_buf.begin(), small_buf.begin() + 32);
+
+  const auto c3 = io.read(small_buf);
+  CHECK(c3.status == deskmate::protocol::IoStatus::Ok);
+  CHECK(c3.bytes == 32U);
+  collected.insert(collected.end(), small_buf.begin(), small_buf.begin() + 32);
+
+  const auto c4 = io.read(small_buf);
+  CHECK(c4.status == deskmate::protocol::IoStatus::Ok);
+  CHECK(c4.bytes == 4U);
+  collected.insert(collected.end(), small_buf.begin(), small_buf.begin() + 4);
+  CHECK(!io.has_queued_read());
+  CHECK(collected == pkt);
+
+  // Even with new bytes pending in the pipe, the next read() without a fresh
+  // note_poll() after staging drained must return WouldBlock.
+  const std::array<std::uint8_t, 8> next_pkt{1, 2, 3, 4, 5, 6, 7, 8};
+  CHECK(::write(pipe.write_fd, next_pkt.data(), next_pkt.size()) == 8);
+  const auto blocked = io.read(small_buf);
+  CHECK(blocked.status == deskmate::protocol::IoStatus::WouldBlock);
+}
+
 }  // namespace
 
 int main() {
@@ -280,6 +389,8 @@ int main() {
   test_async_reader_gates_on_pollin_and_stops_fast();
   test_async_reader_reports_pollhup_and_wakes();
   test_async_reader_reset_for_new_session();
+  test_sync_write_before_single_read_and_permit_exhaustion();
+  test_sync_staging_splits_large_packet_without_extra_read();
   if (failures != 0) {
     std::fprintf(stderr, "%d Android I/O test(s) failed\n", failures);
     return 1;

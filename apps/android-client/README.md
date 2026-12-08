@@ -52,14 +52,15 @@ Android Studio 自带的 JBR，最后回退到 PATH 上可用的 `javac`。
 bash apps/common/tests/run_android_io_test.sh
 ```
 
-其中 `run_android_io_test.sh` 用宿主编译器验证配件 fd 语义：`POLLIN` 门控（含异步读线程）、
-非阻塞部分写返回精确前缀、`POLLHUP` 挂断感知、会话重置与停止/取消快速唤醒。NDK 编译仍需在装有 NDK 的机器上执行。
+其中 `run_android_io_test.sh` 用宿主编译器验证配件 fd 语义：`POLLIN` 单次许可门控、单线程先 `write()`
+后单次 `read()` 顺序契约、大包 staging 切分、非阻塞部分写返回精确前缀、`POLLHUP` 挂断感知、
+会话重置与停止/取消快速唤醒（同时保留对可选异步读模式的契约覆盖）。NDK 编译仍需在装有 NDK 的机器上执行。
 
 ## 结构
 
 ```text
-app/src/main/cpp/accessory_io.cpp               fd 借用 + POLLIN 门控 + 无锁原子计数
-app/src/main/cpp/client_engine.cpp              DeviceSession、工作模式热切换、原始 HID/触控板直通、Touch Bar 协议与音频空闲回收
+app/src/main/cpp/accessory_io.cpp               fd 借用 + POLLIN 单次许可门控 + staging 缓冲 + 无锁原子计数
+app/src/main/cpp/client_engine.cpp              单线程顺序 DeviceSession 驱动、工作模式热切换、原始 HID/触控板直通、Touch Bar 协议与音频空闲回收
 app/src/main/cpp/video_decoder.cpp              AMediaCodec 双线程低延迟解码 → Surface
 app/src/main/java/.../AccessoryLink.java        USB 授权、授权后读取主机序列号、主动断开与 handle 所有权
 app/src/main/java/.../BackgroundAudioKeeper.java 后台音频保活状态协调器（仅音频串流期间激活，对齐鸿蒙端）
@@ -97,11 +98,17 @@ SVG 保持 24 × 24 viewBox 与 1.5 描边；生成器按实际显示尺寸补�
 ## 约束
 
 - Java 独占 `ParcelFileDescriptor`；停止顺序是 `requestStop()` → `close()` →
-  `stop()`，用 `POLLHUP` 唤醒读线程。
-- 异步读线程（`AccessoryIo::reader_loop()`）每次 `::read()` 前须保持 `poll(POLLIN)`
-  门控并配合独立 `reader_stop_fd_`（`eventfd`/管道）唤醒退出，避免在鸿蒙内核
-  `f_accessory`（含华为平板卓易通容器）等无数据时忽略 `O_NONBLOCK` 的驱动上阻塞 `read()`
-  导致握手或 `stop_async_reader()` 挂死。
+  `stop()`，用 `POLLHUP` 唤醒 worker 线程。
+- `ClientEngine::worker_main()` 采用与鸿蒙端一致的**单线程顺序模式**（`write-before-read` +
+  单次 `POLLIN` 许可门控）：每轮 `::poll({accessory_fd_, wake_fd_})` 仅在 `POLLIN` 时通过
+  `AccessoryIo::note_poll()` 授予 `read_permits_ = 1`，随后执行单次 `pump_session_step()`
+  （在 `EndpointCore::pump()` 内先 `flush_outbound()` 写出 `CLIENT_HELLO` / 键鼠输入 / 控制消息，
+  再执行至多一次受门控的 `::read()`；若驱动遵守 `O_NONBLOCK` 返回 `EAGAIN` 且本轮无读写进展，
+  则仅在 `wake_fd_` 上短让出 2 ms 防空转）。不得在 `worker_main()` 中开启后台异步读线程抢先
+  `::read()`：`/dev/usb_accessory` 字符设备未实现 `.poll` handler（`poll()` 恒立即返回假
+  `POLLIN`），且华为卓易通容器底层鸿蒙 `f_accessory` 驱动在无数据时忽略 `O_NONBLOCK` 阻塞
+  `::read()`，双线程并发读写会互锁随后的 `::write(CLIENT_HELLO)`，导致会话卡死在
+  `awaiting_prepare`。
 - 视频按协议最多 64 片、每片 12 KiB；解码器只在 `Streaming` 且收到首帧 IDR 后工作。
 - `ANativeWindow_fromSurface` 的引用由 `ClientEngine` 在 worker 线程接管；Surface
   重建时先关闭解码器再释放旧窗口，USB 会话保持不断开。

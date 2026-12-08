@@ -192,10 +192,14 @@ void AccessoryIo::cancel() {
 }
 
 void AccessoryIo::note_poll(int revents) {
-  // POLLIN authorizes exactly one message read in synchronous mode.
+  // POLLIN authorizes exactly one message read in synchronous mode when no
+  // staged bytes remain.
   if (!async_reader_.load(std::memory_order_acquire) &&
-      (revents & POLLIN) != 0 && staged_offset_ == staged_length_) {
-    read_permits_.store(1, std::memory_order_release);
+      (revents & POLLIN) != 0) {
+    std::lock_guard lock(mutex_);
+    if (staged_offset_ == staged_length_) {
+      read_permits_.store(1, std::memory_order_release);
+    }
   }
   if ((revents & (POLLHUP | POLLERR | POLLNVAL)) != 0) {
     hung_up_.store(true, std::memory_order_release);
@@ -378,18 +382,24 @@ deskmate::protocol::IoResult AccessoryIo::read(
     return {deskmate::protocol::IoStatus::WouldBlock, 0};
   }
 
-  if (staged_offset_ < staged_length_) {
-    const std::size_t take =
-        std::min(destination.size(), staged_length_ - staged_offset_);
-    std::memcpy(destination.data(), staging_.data() + staged_offset_, take);
-    staged_offset_ += take;
-    if (staged_offset_ == staged_length_) {
-      staged_offset_ = 0;
-      staged_length_ = 0;
+  {
+    std::lock_guard lock(mutex_);
+    if (staged_offset_ < staged_length_) {
+      const std::size_t take =
+          std::min(destination.size(), staged_length_ - staged_offset_);
+      std::memcpy(destination.data(), staging_.data() + staged_offset_, take);
+      staged_offset_ += take;
+      if (staged_offset_ == staged_length_) {
+        staged_offset_ = 0;
+        staged_length_ = 0;
+      }
+      return {deskmate::protocol::IoStatus::Ok, take};
     }
-    return {deskmate::protocol::IoStatus::Ok, take};
   }
   if (read_permits_.load(std::memory_order_acquire) <= 0) {
+    if (hung_up_.load(std::memory_order_acquire)) {
+      return {deskmate::protocol::IoStatus::Closed, 0};
+    }
     read_would_block_.fetch_add(1, std::memory_order_relaxed);
     return {deskmate::protocol::IoStatus::WouldBlock, 0};
   }
@@ -398,8 +408,11 @@ deskmate::protocol::IoResult AccessoryIo::read(
   for (;;) {
     const std::size_t attempt = read_size_.load(std::memory_order_relaxed);
     const bool direct = destination.size() >= attempt;
-    if (!direct && staging_.size() != attempt) {
-      staging_.resize(attempt);
+    if (!direct) {
+      std::lock_guard lock(mutex_);
+      if (staging_.size() != attempt) {
+        staging_.resize(attempt);
+      }
     }
     std::uint8_t* target = direct ? destination.data() : staging_.data();
     const ssize_t bytes = ::read(descriptor_, target, attempt);
@@ -410,6 +423,7 @@ deskmate::protocol::IoResult AccessoryIo::read(
         return {deskmate::protocol::IoStatus::Ok,
                 static_cast<std::size_t>(bytes)};
       }
+      std::lock_guard lock(mutex_);
       staged_length_ = static_cast<std::size_t>(bytes);
       const std::size_t take =
           std::min(staged_length_, destination.size());
@@ -422,6 +436,9 @@ deskmate::protocol::IoResult AccessoryIo::read(
       return {deskmate::protocol::IoStatus::Ok, take};
     }
     if (bytes == 0) {
+      if (hung_up_.load(std::memory_order_acquire)) {
+        return {deskmate::protocol::IoStatus::Closed, 0};
+      }
       return {deskmate::protocol::IoStatus::WouldBlock, 0};
     }
     const int error = errno;
@@ -439,6 +456,7 @@ deskmate::protocol::IoResult AccessoryIo::read(
       const std::size_t next =
           std::max(kMinReadSize, read_size_.load(std::memory_order_relaxed) / 2U);
       read_size_.store(next, std::memory_order_release);
+      std::lock_guard lock(mutex_);
       if (staging_.size() != next) {
         staging_.resize(next);
       }
