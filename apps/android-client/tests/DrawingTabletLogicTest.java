@@ -423,12 +423,69 @@ public final class DrawingTabletLogicTest {
             "H4: editing Windows Redo mutates Ctrl+Y into Ctrl+Shift+Y");
     }
 
+    private static void testPenCoordinateStabilization() {
+        final PenRoutingLogic logic = new PenRoutingLogic();
+        logic.resolveAndTrackNorm(PenRoutingLogic.PEN_PHASE_HOVER_ENTER, 0.62f, 0.38f);
+        logic.onPenPhaseTransition(PenRoutingLogic.PEN_PHASE_HOVER_ENTER, 100L);
+
+        // HoverExit with bogus (0, 0) must ignore incoming coordinates and preserve (0.62, 0.38)
+        final PenRoutingLogic.ResolvedNorm exitNorm =
+            logic.resolveAndTrackNorm(PenRoutingLogic.PEN_PHASE_HOVER_EXIT, 0f, 0f);
+        check(exitNorm.reusedLast, "HoverExit reuses last valid norm");
+        checkApprox(exitNorm.nx, 0.62f, 1e-4f, "HoverExit preserves lastNormX");
+        checkApprox(exitNorm.ny, 0.38f, 1e-4f, "HoverExit preserves lastNormY");
+        checkApprox(logic.getLastNormX(), 0.62f, 1e-4f, "HoverExit does not overwrite lastNormX");
+        checkApprox(logic.getLastNormY(), 0.38f, 1e-4f, "HoverExit does not overwrite lastNormY");
+
+        // Cancel with bogus (0, 0) must also preserve last valid coordinates
+        logic.resolveAndTrackNorm(PenRoutingLogic.PEN_PHASE_DOWN, 0.62f, 0.38f);
+        logic.onPenPhaseTransition(PenRoutingLogic.PEN_PHASE_DOWN, 110L);
+        final PenRoutingLogic.ResolvedNorm cancelNorm =
+            logic.resolveAndTrackNorm(PenRoutingLogic.PEN_PHASE_CANCEL, 0f, 0f);
+        check(cancelNorm.reusedLast, "Cancel reuses last valid norm");
+        checkApprox(cancelNorm.nx, 0.62f, 1e-4f, "Cancel preserves lastNormX");
+        checkApprox(cancelNorm.ny, 0.38f, 1e-4f, "Cancel preserves lastNormY");
+        logic.onPenPhaseTransition(PenRoutingLogic.PEN_PHASE_CANCEL, 120L);
+
+        // Active stroke: normal small slide on Up is preserved
+        logic.resolveAndTrackNorm(PenRoutingLogic.PEN_PHASE_DOWN, 0.50f, 0.50f);
+        logic.onPenPhaseTransition(PenRoutingLogic.PEN_PHASE_DOWN, 200L);
+        logic.resolveAndTrackNorm(PenRoutingLogic.PEN_PHASE_MOVE, 0.60f, 0.40f);
+        logic.onPenPhaseTransition(PenRoutingLogic.PEN_PHASE_MOVE, 210L);
+        final PenRoutingLogic.ResolvedNorm smallSlideUp =
+            logic.resolveAndTrackNorm(PenRoutingLogic.PEN_PHASE_UP, 0.63f, 0.42f);
+        check(!smallSlideUp.reusedLast, "Normal small Up slide is allowed");
+        checkApprox(smallSlideUp.nx, 0.63f, 1e-4f, "Small Up slide nx");
+        checkApprox(smallSlideUp.ny, 0.42f, 1e-4f, "Small Up slide ny");
+        logic.onPenPhaseTransition(PenRoutingLogic.PEN_PHASE_UP, 220L);
+
+        // Active stroke: large jump on Up (e.g. to (0, 0) or far corner) reuses last Move point
+        logic.resolveAndTrackNorm(PenRoutingLogic.PEN_PHASE_DOWN, 0.60f, 0.40f);
+        logic.onPenPhaseTransition(PenRoutingLogic.PEN_PHASE_DOWN, 300L);
+        final PenRoutingLogic.ResolvedNorm largeJumpUp =
+            logic.resolveAndTrackNorm(PenRoutingLogic.PEN_PHASE_UP, 0.0f, 0.0f);
+        check(largeJumpUp.reusedLast, "Large jump Up is stabilized to last valid norm");
+        checkApprox(largeJumpUp.nx, 0.60f, 1e-4f, "Large jump Up preserves x");
+        checkApprox(largeJumpUp.ny, 0.40f, 1e-4f, "Large jump Up preserves y");
+        logic.onPenPhaseTransition(PenRoutingLogic.PEN_PHASE_UP, 310L);
+
+        // Active stroke near top-left: origin corner snap (0.04, 0.04) -> (0, 0) is also caught
+        logic.resolveAndTrackNorm(PenRoutingLogic.PEN_PHASE_DOWN, 0.04f, 0.04f);
+        logic.onPenPhaseTransition(PenRoutingLogic.PEN_PHASE_DOWN, 400L);
+        final PenRoutingLogic.ResolvedNorm cornerSnapUp =
+            logic.resolveAndTrackNorm(PenRoutingLogic.PEN_PHASE_UP, 0.0f, 0.0f);
+        check(cornerSnapUp.reusedLast, "Origin corner snap Up is stabilized");
+        checkApprox(cornerSnapUp.nx, 0.04f, 1e-4f, "Origin corner snap Up preserves x");
+        checkApprox(cornerSnapUp.ny, 0.04f, 1e-4f, "Origin corner snap Up preserves y");
+    }
+
     public static void main(String[] args) {
         testTiltConversion();
         testActiveRectAndNormalization();
         testPalmRejectionAndFlags();
         testExpressKeysProfilesAndJsonRepair();
         testHardeningAndBindingsRegression();
+        testPenCoordinateStabilization();
         if (failures != 0) {
             System.err.println(failures + " Android drawing tablet logic test(s) failed");
             System.exit(1);

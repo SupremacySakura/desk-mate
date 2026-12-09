@@ -22,6 +22,21 @@ final class PenRoutingLogic {
     static final int PEN_FLAG_DRAWING_TABLET_SURFACE = 0x0020;
 
     static final long PALM_REJECTION_WINDOW_MS = 150L;
+    static final float UP_JUMP_THRESHOLD_NORM = 0.08f;
+    static final float UP_ORIGIN_SNAP_THRESHOLD_NORM = 0.02f;
+    static final float ORIGIN_EPS_NORM = 1e-4f;
+
+    static final class ResolvedNorm {
+        final float nx;
+        final float ny;
+        final boolean reusedLast;
+
+        ResolvedNorm(float nx, float ny, boolean reusedLast) {
+            this.nx = nx;
+            this.ny = ny;
+            this.reusedLast = reusedLast;
+        }
+    }
 
     interface PenPacketSink {
         void send(int phase, int flags, float nx, float ny,
@@ -77,6 +92,7 @@ final class PenRoutingLogic {
     private long lastPenActivityAtMs = -1L;
     private float lastNormX = 0.5f;
     private float lastNormY = 0.5f;
+    private boolean hasValidLastNorm = false;
     private boolean softwareEraser;
     private boolean softwareBarrelSecondary;
     private final PressureCurve pressureCurve = new PressureCurve();
@@ -245,6 +261,45 @@ final class PenRoutingLogic {
     void updateLastNorm(float nx, float ny) {
         this.lastNormX = clamp01(nx);
         this.lastNormY = clamp01(ny);
+        this.hasValidLastNorm = true;
+    }
+
+    static ResolvedNorm resolvePenPhaseNorm(
+            int phase,
+            float rawNx,
+            float rawNy,
+            float lastNormX,
+            float lastNormY,
+            boolean penDown,
+            boolean hasValidLastNorm) {
+        final float safeLastX = clamp01(lastNormX);
+        final float safeLastY = clamp01(lastNormY);
+        if (phase == PEN_PHASE_HOVER_EXIT || phase == PEN_PHASE_CANCEL) {
+            return new ResolvedNorm(safeLastX, safeLastY, true);
+        }
+        final float clampedX = clamp01(rawNx);
+        final float clampedY = clamp01(rawNy);
+        if (phase == PEN_PHASE_UP && penDown && hasValidLastNorm) {
+            final float dist = (float) Math.hypot(clampedX - safeLastX, clampedY - safeLastY);
+            final boolean isOriginSnap = clampedX <= ORIGIN_EPS_NORM
+                && clampedY <= ORIGIN_EPS_NORM
+                && dist > UP_ORIGIN_SNAP_THRESHOLD_NORM;
+            if (dist > UP_JUMP_THRESHOLD_NORM || isOriginSnap) {
+                return new ResolvedNorm(safeLastX, safeLastY, true);
+            }
+        }
+        return new ResolvedNorm(clampedX, clampedY, false);
+    }
+
+    ResolvedNorm resolveAndTrackNorm(int phase, float rawNx, float rawNy) {
+        final ResolvedNorm resolved = resolvePenPhaseNorm(
+            phase, rawNx, rawNy, lastNormX, lastNormY, penDown, hasValidLastNorm);
+        if (!resolved.reusedLast) {
+            lastNormX = resolved.nx;
+            lastNormY = resolved.ny;
+            hasValidLastNorm = true;
+        }
+        return resolved;
     }
 
     int buildFlags(
@@ -387,5 +442,6 @@ final class PenRoutingLogic {
         penDown = false;
         lastPenInactiveAtMs = -1L;
         lastPenActivityAtMs = -1L;
+        hasValidLastNorm = false;
     }
 }

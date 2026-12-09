@@ -11,6 +11,7 @@ final class MockPenSink: TouchInputSink {
         let entering: Bool
         let isEraser: Bool
         let deviceID: UInt64
+        let point: CGPoint
     }
     struct TabletPointCall: Equatable {
         let phase: DMPenPhase
@@ -94,8 +95,8 @@ final class MockPenSink: TouchInputSink {
         virtualHIDCalls.append((.virtualTrackpad, 0))
     }
 
-    func postTabletProximity(entering: Bool, isEraser: Bool, deviceID: UInt64) {
-        proximityCalls.append(ProximityCall(entering: entering, isEraser: isEraser, deviceID: deviceID))
+    func postTabletProximity(entering: Bool, isEraser: Bool, deviceID: UInt64, at point: CGPoint) {
+        proximityCalls.append(ProximityCall(entering: entering, isEraser: isEraser, deviceID: deviceID, point: point))
         timeline.append(.proximity(entering: entering, isEraser: isEraser))
     }
 
@@ -134,6 +135,11 @@ func assertTrue(_ cond: Bool, _ msg: String) {
     }
 }
 
+func approxPoint(_ a: CGPoint?, _ b: CGPoint, tol: CGFloat = 0.01) -> Bool {
+    guard let a else { return false }
+    return abs(a.x - b.x) < tol && abs(a.y - b.y) < tol
+}
+
 @main
 struct PenInputTestMain {
     static func main() {
@@ -166,7 +172,7 @@ struct PenInputTestMain {
                 timestampUs: 1_450_000
             )
             assertTrue(engine.processPen(penDown, displayBounds: bounds, now: 1.45), "Stylus bypasses virtualTrackpad")
-            assertTrue(sink.proximityCalls == [MockPenSink.ProximityCall(entering: true, isEraser: false, deviceID: 1)], "Proximity enter emitted")
+            assertTrue(sink.proximityCalls == [MockPenSink.ProximityCall(entering: true, isEraser: false, deviceID: 1, point: CGPoint(x: 350.0, y: 600.0))], "Proximity enter emitted at mapped point")
             assertTrue(sink.tabletPointCalls.count == 1, "Tablet point emitted")
             let pt = sink.tabletPointCalls[0]
             assertTrue(pt.phase == .down && abs(pt.point.x - 350.0) < 0.5 && abs(pt.point.y - 600.0) < 0.5, "Absolute displayBounds mapping")
@@ -185,9 +191,9 @@ struct PenInputTestMain {
             assertTrue(engine.processPen(DMPenInputEventValue(phase: .hoverEnter, flags: 0x0001, x: 0.2, y: 0.2), displayBounds: bounds, now: 2.0), "HoverEnter pen")
             assertTrue(engine.processPen(DMPenInputEventValue(phase: .hoverMove, flags: 0x0001 | 0x0010, x: 0.3, y: 0.3), displayBounds: bounds, now: 2.02), "Switch to eraser")
             assertTrue(sink.proximityCalls.count == 3, "Expected enter(pen), exit(pen), enter(eraser)")
-            assertTrue(sink.proximityCalls[0] == MockPenSink.ProximityCall(entering: true, isEraser: false, deviceID: 1), "Enter pen")
-            assertTrue(sink.proximityCalls[1] == MockPenSink.ProximityCall(entering: false, isEraser: false, deviceID: 1), "Exit pen")
-            assertTrue(sink.proximityCalls[2] == MockPenSink.ProximityCall(entering: true, isEraser: true, deviceID: 1), "Enter eraser")
+            assertTrue(sink.proximityCalls[0].entering == true && sink.proximityCalls[0].isEraser == false && sink.proximityCalls[0].deviceID == 1 && approxPoint(sink.proximityCalls[0].point, CGPoint(x: 300.0, y: 360.0)), "Enter pen")
+            assertTrue(sink.proximityCalls[1].entering == false && sink.proximityCalls[1].isEraser == false && sink.proximityCalls[1].deviceID == 1 && approxPoint(sink.proximityCalls[1].point, CGPoint(x: 300.0, y: 360.0)), "Exit pen")
+            assertTrue(sink.proximityCalls[2].entering == true && sink.proximityCalls[2].isEraser == true && sink.proximityCalls[2].deviceID == 1 && approxPoint(sink.proximityCalls[2].point, CGPoint(x: 400.0, y: 440.0)), "Enter eraser")
         }
 
         // 3. Contact-active HoverExit, Cancel, and reset() all release tip (up/cancel, pressure 0) BEFORE proximity exit.
@@ -338,6 +344,40 @@ struct PenInputTestMain {
             assertTrue(compatEngine.process(DMInputEventValue(kind: .touchMove, pointerID: 2, flags: mtFlags | 0x0004, x: 0.35, y: 0.36, timestampUs: 7_030_000), displayBounds: bounds, now: 7.03), "Compat scroll continues after hover 2")
             assertTrue(compatEngine.processPen(DMPenInputEventValue(phase: .down, flags: 0x0001 | 0x0002, x: 0.6, y: 0.6, pressure: 0.5, timestampUs: 7_040_000), displayBounds: bounds, now: 7.04), "Compat tip contact")
             assertTrue(compatSink.scrollCalls.contains { $0.phase == .ended }, "Compat tip contact ends scroll")
+        }
+
+        // 6. HoverExit & Cancel carrying bogus (0, 0) coordinates MUST preserve last valid pen/cursor position
+        //    and postTabletProximity must carry that point instead of (0, 0).
+        do {
+            let sink = MockPenSink()
+            let engine = TouchInputEngine(sink: sink, mode: .compatibleGestures)
+            let expectedPoint = CGPoint(x: 700.0, y: 520.0) // 0.6 * 1000 + 100, 0.4 * 800 + 200
+
+            assertTrue(engine.processPen(DMPenInputEventValue(phase: .hoverMove, flags: 0x0001, x: 0.6, y: 0.4), displayBounds: bounds, now: 8.0), "HoverMove to (0.6, 0.4)")
+            assertTrue(approxPoint(sink.cursor, expectedPoint), "Cursor moved to expectedPoint")
+            let mappedCursor = sink.cursor!
+            assertTrue(sink.proximityCalls.last?.point == mappedCursor, "Proximity enter carries entry point")
+
+            // HoverExit with bogus (0, 0)
+            assertTrue(engine.processPen(DMPenInputEventValue(phase: .hoverExit, flags: 0, x: 0.0, y: 0.0), displayBounds: bounds, now: 8.02), "HoverExit with (0, 0)")
+            assertTrue(sink.cursor == mappedCursor, "HoverExit with (0, 0) does not move cursor")
+            assertTrue(sink.proximityCalls.last == MockPenSink.ProximityCall(entering: false, isEraser: false, deviceID: 1, point: mappedCursor), "Proximity exit carries last valid point")
+
+            // Down at (0.6, 0.4) followed by HoverExit with (0, 0) releases tip at mappedCursor
+            assertTrue(engine.processPen(DMPenInputEventValue(phase: .down, flags: 0x0003, x: 0.6, y: 0.4, pressure: 0.7), displayBounds: bounds, now: 8.1), "Down at (0.6, 0.4)")
+            assertTrue(engine.processPen(DMPenInputEventValue(phase: .hoverExit, flags: 0, x: 0.0, y: 0.0), displayBounds: bounds, now: 8.12), "HoverExit while down with (0, 0)")
+            assertTrue(sink.tabletPointCalls.last?.phase == .up, "HoverExit while down emits .up")
+            assertTrue(sink.tabletPointCalls.last?.point == mappedCursor, "Synthesized .up stays at mappedCursor")
+            assertTrue(sink.cursor == mappedCursor, "Cursor remains at mappedCursor after tip-down HoverExit")
+            assertTrue(sink.proximityCalls.last?.point == mappedCursor, "Proximity exit carries mappedCursor after tip-down HoverExit")
+
+            // Down at (0.6, 0.4) followed by Cancel with (0, 0) emits .cancel at mappedCursor
+            assertTrue(engine.processPen(DMPenInputEventValue(phase: .down, flags: 0x0003, x: 0.6, y: 0.4, pressure: 0.5), displayBounds: bounds, now: 8.2), "Down 2 at (0.6, 0.4)")
+            assertTrue(engine.processPen(DMPenInputEventValue(phase: .cancel, flags: 0, x: 0.0, y: 0.0), displayBounds: bounds, now: 8.22), "Cancel with (0, 0)")
+            assertTrue(sink.tabletPointCalls.last?.phase == .cancel, "Cancel emits .cancel")
+            assertTrue(sink.tabletPointCalls.last?.point == mappedCursor, "Cancel stays at mappedCursor")
+            assertTrue(sink.cursor == mappedCursor, "Cursor remains at mappedCursor after Cancel")
+            assertTrue(sink.proximityCalls.last?.point == mappedCursor, "Proximity exit carries mappedCursor after Cancel")
         }
 
         print("PASS macOS stylus pen input unit tests")

@@ -830,6 +830,7 @@ export struct PressureCurveModal {
         .backgroundColor('#8C000000')
         .hitTestBehavior(HitTestMode.Block)
         .transition(backdropScrimTransition(this.reduceMotion))
+        .onHover(() => {})
         .onClick(() => this.closeModal())
 
       // Centered Dark Studio Modal Card
@@ -976,7 +977,6 @@ export struct PressureCurveModal {
       })
       .border({ width: 0.7, color: '#1AFFFFFF' })
       .shadow({ radius: 28, color: '#66000000', offsetX: 0, offsetY: 12 })
-      .hitTestBehavior(HitTestMode.Block)
       .transition(modalScaleTransition(this.reduceMotion))
       .onAreaChange((_oldVal: Area, newVal: Area) => {
         const w: number = Number(newVal.width);
@@ -984,12 +984,12 @@ export struct PressureCurveModal {
           this.modalWidthVp = w;
         }
       })
+      .onHover(() => {})
       .onClick(() => {
         // Consume clicks on modal card so scrim does not close it.
       })
     }
     .width('100%')
     .height('100%')
-    .hitTestBehavior(HitTestMode.Block)
   }
 }

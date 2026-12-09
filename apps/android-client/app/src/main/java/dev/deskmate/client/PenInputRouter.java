@@ -169,39 +169,49 @@ final class PenInputRouter {
                 final float tiltRad = event.getHistoricalAxisValue(MotionEvent.AXIS_TILT, pointerIndex, h);
                 final float orientRad = event.getHistoricalAxisValue(MotionEvent.AXIS_ORIENTATION, pointerIndex, h);
                 final PenRoutingLogic.TiltXY tilt = PenRoutingLogic.androidTiltToTiltXY(tiltRad, orientRad);
-                logic.updateLastNorm(nx, ny);
+                final PenRoutingLogic.ResolvedNorm resolvedHist =
+                    logic.resolveAndTrackNorm(phase, nx, ny);
                 logic.onPenPhaseTransition(phase, nowMs);
                 if (nativeHandle != 0L) {
                     NativeBridge.sendPenInput(
-                        nativeHandle, phase, flags, nx, ny, pressure, tilt.tiltX, tilt.tiltY, 0f);
+                        nativeHandle, phase, flags, resolvedHist.nx, resolvedHist.ny,
+                        pressure, tilt.tiltX, tilt.tiltY, 0f);
                 }
             }
         }
 
-        final float localX = event.getX(pointerIndex);
-        final float localY = event.getY(pointerIndex);
-        final float nx = PenRoutingLogic.normalizeCoord(localX, surfaceRect.left, surfaceRect.width);
-        final float ny = PenRoutingLogic.normalizeCoord(localY, surfaceRect.top, surfaceRect.height);
+        final PenRoutingLogic.ResolvedNorm resolved;
+        if (phase == PenRoutingLogic.PEN_PHASE_CANCEL) {
+            resolved = logic.resolveAndTrackNorm(phase, 0f, 0f);
+        } else {
+            final float localX = event.getX(pointerIndex);
+            final float localY = event.getY(pointerIndex);
+            final float rawNx = PenRoutingLogic.normalizeCoord(localX, surfaceRect.left, surfaceRect.width);
+            final float rawNy = PenRoutingLogic.normalizeCoord(localY, surfaceRect.top, surfaceRect.height);
+            resolved = logic.resolveAndTrackNorm(phase, rawNx, rawNy);
+        }
         final float rawPressure = isTipDown ? PenRoutingLogic.clamp01(event.getPressure(pointerIndex)) : 0f;
         final float mappedPressure = logic.mapTouchPressure(phase, rawPressure);
         final PenRoutingLogic.TiltXY tilt = PenRoutingLogic.androidTiltToTiltXY(
             event.getAxisValue(MotionEvent.AXIS_TILT, pointerIndex),
             event.getAxisValue(MotionEvent.AXIS_ORIENTATION, pointerIndex));
 
-        logic.updateLastNorm(nx, ny);
         logic.onPenPhaseTransition(phase, nowMs);
         if (nativeHandle != 0L) {
             NativeBridge.sendPenInput(
-                nativeHandle, phase, flags, nx, ny, mappedPressure, tilt.tiltX, tilt.tiltY, 0f);
+                nativeHandle, phase, flags, resolved.nx, resolved.ny,
+                mappedPressure, tilt.tiltX, tilt.tiltY, 0f);
         }
 
         if (onFeedback != null) {
+            final float feedbackX = surfaceRect.left + resolved.nx * surfaceRect.width;
+            final float feedbackY = surfaceRect.top + resolved.ny * surfaceRect.height;
             final boolean isEraser = hwEraser || logic.isSoftwareEraserEnabled();
             onFeedback.onFeedback(new PenRoutingLogic.VisualFeedback(
                 logic.isPenInRange() || logic.isPenDown(),
                 logic.isPenDown(),
-                localX,
-                localY,
+                feedbackX,
+                feedbackY,
                 logic.isPenDown() ? mappedPressure : 0f,
                 isEraser));
         }
@@ -251,62 +261,75 @@ final class PenInputRouter {
                 final float tiltRad = event.getHistoricalAxisValue(MotionEvent.AXIS_TILT, pointerIndex, h);
                 final float orientRad = event.getHistoricalAxisValue(MotionEvent.AXIS_ORIENTATION, pointerIndex, h);
                 final PenRoutingLogic.TiltXY tilt = PenRoutingLogic.androidTiltToTiltXY(tiltRad, orientRad);
-                logic.recoverStalePenDownForHover(
-                    isDrawingTabletSurface, hwPrimary, hwSecondary, hwEraser,
-                    nx, ny, tilt.tiltX, tilt.tiltY, nowMs, sink);
-                logic.updateLastNorm(nx, ny);
+                final PenRoutingLogic.ResolvedNorm histStaleUp = logic.isPenDown()
+                    ? logic.resolveAndTrackNorm(PenRoutingLogic.PEN_PHASE_UP, nx, ny)
+                    : null;
+                if (histStaleUp != null) {
+                    logic.recoverStalePenDownForHover(
+                        isDrawingTabletSurface, hwPrimary, hwSecondary, hwEraser,
+                        histStaleUp.nx, histStaleUp.ny, tilt.tiltX, tilt.tiltY, nowMs, sink);
+                }
+                final PenRoutingLogic.ResolvedNorm histResolved =
+                    logic.resolveAndTrackNorm(PenRoutingLogic.PEN_PHASE_HOVER_MOVE, nx, ny);
                 logic.onPenPhaseTransition(PenRoutingLogic.PEN_PHASE_HOVER_MOVE, nowMs);
                 if (sink != null) {
                     sink.send(PenRoutingLogic.PEN_PHASE_HOVER_MOVE,
-                        flags, nx, ny, 0f, tilt.tiltX, tilt.tiltY, 0f);
+                        flags, histResolved.nx, histResolved.ny, 0f, tilt.tiltX, tilt.tiltY, 0f);
                 }
             }
         }
 
-        final float localX = event.getX(pointerIndex);
-        final float localY = event.getY(pointerIndex);
-        final float nx = PenRoutingLogic.normalizeCoord(localX, surfaceRect.left, surfaceRect.width);
-        final float ny = PenRoutingLogic.normalizeCoord(localY, surfaceRect.top, surfaceRect.height);
-        final PenRoutingLogic.TiltXY tilt = PenRoutingLogic.androidTiltToTiltXY(
-            event.getAxisValue(MotionEvent.AXIS_TILT, pointerIndex),
-            event.getAxisValue(MotionEvent.AXIS_ORIENTATION, pointerIndex));
-
         if (action == MotionEvent.ACTION_HOVER_EXIT) {
+            final PenRoutingLogic.ResolvedNorm exitNorm = logic.resolveAndTrackNorm(
+                PenRoutingLogic.PEN_PHASE_HOVER_EXIT, 0f, 0f);
             if (logic.isPenDown()) {
                 final int upFlags = logic.buildFlags(
                     isDrawingTabletSurface, true, false, hwPrimary, hwSecondary, hwEraser);
                 if (sink != null) {
                     sink.send(PenRoutingLogic.PEN_PHASE_UP,
-                        upFlags, nx, ny, 0f, tilt.tiltX, tilt.tiltY, 0f);
+                        upFlags, exitNorm.nx, exitNorm.ny, 0f, 0f, 0f, 0f);
                 }
             }
             final int exitFlags = logic.buildFlags(
                 isDrawingTabletSurface, false, false, hwPrimary, hwSecondary, hwEraser);
-            logic.updateLastNorm(nx, ny);
             logic.onPenPhaseTransition(PenRoutingLogic.PEN_PHASE_HOVER_EXIT, nowMs);
             if (sink != null) {
                 sink.send(PenRoutingLogic.PEN_PHASE_HOVER_EXIT,
-                    exitFlags, nx, ny, 0f, tilt.tiltX, tilt.tiltY, 0f);
+                    exitFlags, exitNorm.nx, exitNorm.ny, 0f, 0f, 0f, 0f);
             }
             if (onFeedback != null) {
+                final float feedbackX = surfaceRect.left + exitNorm.nx * surfaceRect.width;
+                final float feedbackY = surfaceRect.top + exitNorm.ny * surfaceRect.height;
                 onFeedback.onFeedback(new PenRoutingLogic.VisualFeedback(
-                    false, false, localX, localY, 0f, hwEraser || logic.isSoftwareEraserEnabled()));
+                    false, false, feedbackX, feedbackY, 0f, hwEraser || logic.isSoftwareEraserEnabled()));
             }
             return true;
         }
 
-        logic.recoverStalePenDownForHover(
-            isDrawingTabletSurface, hwPrimary, hwSecondary, hwEraser,
-            nx, ny, tilt.tiltX, tilt.tiltY, nowMs, sink);
+        final float localX = event.getX(pointerIndex);
+        final float localY = event.getY(pointerIndex);
+        final float rawNx = PenRoutingLogic.normalizeCoord(localX, surfaceRect.left, surfaceRect.width);
+        final float rawNy = PenRoutingLogic.normalizeCoord(localY, surfaceRect.top, surfaceRect.height);
+        final PenRoutingLogic.TiltXY tilt = PenRoutingLogic.androidTiltToTiltXY(
+            event.getAxisValue(MotionEvent.AXIS_TILT, pointerIndex),
+            event.getAxisValue(MotionEvent.AXIS_ORIENTATION, pointerIndex));
+
+        if (logic.isPenDown()) {
+            final PenRoutingLogic.ResolvedNorm staleUp =
+                logic.resolveAndTrackNorm(PenRoutingLogic.PEN_PHASE_UP, rawNx, rawNy);
+            logic.recoverStalePenDownForHover(
+                isDrawingTabletSurface, hwPrimary, hwSecondary, hwEraser,
+                staleUp.nx, staleUp.ny, tilt.tiltX, tilt.tiltY, nowMs, sink);
+        }
         final int phase = (action == MotionEvent.ACTION_HOVER_ENTER)
             ? PenRoutingLogic.PEN_PHASE_HOVER_ENTER
             : PenRoutingLogic.PEN_PHASE_HOVER_MOVE;
         final int flags = logic.buildFlags(
             isDrawingTabletSurface, true, false, hwPrimary, hwSecondary, hwEraser);
-        logic.updateLastNorm(nx, ny);
+        final PenRoutingLogic.ResolvedNorm resolved = logic.resolveAndTrackNorm(phase, rawNx, rawNy);
         logic.onPenPhaseTransition(phase, nowMs);
         if (sink != null) {
-            sink.send(phase, flags, nx, ny, 0f, tilt.tiltX, tilt.tiltY, 0f);
+            sink.send(phase, flags, resolved.nx, resolved.ny, 0f, tilt.tiltX, tilt.tiltY, 0f);
         }
         if (onFeedback != null) {
             onFeedback.onFeedback(new PenRoutingLogic.VisualFeedback(

@@ -47,7 +47,7 @@ protocol TouchInputSink: AnyObject {
     func virtualHIDAvailable(for mode: TouchInputMode) -> Bool
     func sendVirtualHID(mode: TouchInputMode, contacts: [TouchContactSample], primaryButton: Bool) -> Bool
     func resetVirtualHID()
-    func postTabletProximity(entering: Bool, isEraser: Bool, deviceID: UInt64)
+    func postTabletProximity(entering: Bool, isEraser: Bool, deviceID: UInt64, at point: CGPoint)
     func postTabletPoint(
         phase: DMPenPhase,
         at point: CGPoint,
@@ -69,7 +69,7 @@ extension TouchInputSink {
     func postKey(keyCode: CGKeyCode, down: Bool, modifiers: CGEventFlags, isRepeat: Bool) {}
     func postModifierFlags(_ modifiers: CGEventFlags, keyCode: CGKeyCode) {}
     func postConsumerKey(usage: UInt32, down: Bool) {}
-    func postTabletProximity(entering: Bool, isEraser: Bool, deviceID: UInt64) {}
+    func postTabletProximity(entering: Bool, isEraser: Bool, deviceID: UInt64, at point: CGPoint) {}
     func postTabletPoint(
         phase: DMPenPhase,
         at point: CGPoint,
@@ -313,9 +313,10 @@ final class LiveTouchInputSink: TouchInputSink {
         hidSessionMode = nil
     }
 
-    func postTabletProximity(entering: Bool, isEraser: Bool, deviceID: UInt64) {
+    func postTabletProximity(entering: Bool, isEraser: Bool, deviceID: UInt64, at point: CGPoint) {
         guard let event = CGEvent(source: eventSource) else { return }
         event.type = .tabletProximity
+        event.location = point
         event.setIntegerValueField(.tabletProximityEventVendorID, value: 0x056A)
         event.setIntegerValueField(.tabletProximityEventTabletID, value: 1)
         event.setIntegerValueField(.tabletProximityEventPointerID, value: 1)
@@ -727,15 +728,15 @@ final class TouchInputEngine {
             pendingSingle = nil
         }
 
-        let point = mapPoint(event.x, event.y, in: displayBounds)
         let isEraser = event.isEraser
         let buttons = event.tabletButtonsMask
 
         if event.phase == .hoverExit || event.phase == .cancel {
+            let exitPoint = penLastPoint ?? lastCursorPoint ?? mapPoint(event.x, event.y, in: displayBounds)
             if penTipDown {
                 sink.postTabletPoint(
                     phase: event.phase == .cancel ? .cancel : .up,
-                    at: point,
+                    at: exitPoint,
                     pressure: 0.0,
                     tiltX: Double(event.tiltX),
                     tiltY: Double(event.tiltY),
@@ -749,19 +750,35 @@ final class TouchInputEngine {
                 penUsingSecondaryButton = false
             }
             if penInProximity {
-                sink.postTabletProximity(entering: false, isEraser: penIsEraser, deviceID: penDeviceID)
+                sink.postTabletProximity(
+                    entering: false,
+                    isEraser: penIsEraser,
+                    deviceID: penDeviceID,
+                    at: exitPoint
+                )
                 penInProximity = false
             }
-            penLastPoint = point
-            lastCursorPoint = point
             return true
         }
 
+        let point = mapPoint(event.x, event.y, in: displayBounds)
+
         if !penInProximity || penIsEraser != isEraser {
             if penInProximity {
-                sink.postTabletProximity(entering: false, isEraser: penIsEraser, deviceID: penDeviceID)
+                let exitPoint = penLastPoint ?? lastCursorPoint ?? point
+                sink.postTabletProximity(
+                    entering: false,
+                    isEraser: penIsEraser,
+                    deviceID: penDeviceID,
+                    at: exitPoint
+                )
             }
-            sink.postTabletProximity(entering: true, isEraser: isEraser, deviceID: penDeviceID)
+            sink.postTabletProximity(
+                entering: true,
+                isEraser: isEraser,
+                deviceID: penDeviceID,
+                at: point
+            )
             penInProximity = true
             penIsEraser = isEraser
         }
@@ -888,7 +905,7 @@ final class TouchInputEngine {
             penUsingSecondaryButton = false
         }
         if penInProximity {
-            sink.postTabletProximity(entering: false, isEraser: penIsEraser, deviceID: penDeviceID)
+            sink.postTabletProximity(entering: false, isEraser: penIsEraser, deviceID: penDeviceID, at: point)
             penInProximity = false
         }
         penIsEraser = false
