@@ -12,7 +12,11 @@ import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.text.TextUtils;
+import android.transition.ChangeBounds;
+import android.transition.Transition;
+import android.transition.TransitionManager;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.MotionEvent;
@@ -54,7 +58,7 @@ final class DrawingTabletView extends FrameLayout {
     private static final float EXPRESS_KEY_SCROLL_SLOP_DP = 10f;
     private static final int COLOR_BG_OLED = 0xFF07090D;
 
-    private final long nativeHandle;
+    private volatile long nativeHandle;
     private final Callbacks callbacks;
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final PenInputRouter penRouter = new PenInputRouter();
@@ -75,6 +79,7 @@ final class DrawingTabletView extends FrameLayout {
     private boolean profilePopoverOpen;
     private boolean editorOpen;
     private boolean isDisposed;
+    private long workspaceTransitionUntilMs;
 
     private int padLeftPx;
     private int padRightPx;
@@ -86,18 +91,28 @@ final class DrawingTabletView extends FrameLayout {
     private final Map<String, Integer> heldSlotUsageMap = new HashMap<>();
     private int heldModMask;
 
-    private String activeTapSlotId = "";
-    private String pressedSlotId = "";
-    private String repeatingSlotId = "";
-    private boolean repeatPulseOn;
+    private final Set<String> activeTapSlotIds = new HashSet<>();
+    private final Map<String, ExpressTouchSession> expressTouchSessions = new HashMap<>();
 
-    private String expressTouchSlotId = "";
-    private float expressTouchStartRawX;
-    private float expressTouchStartRawY;
-    private boolean expressTouchMoved;
-    private boolean expressTouchDidRepeat;
-    private Runnable repeatInitialTask;
-    private Runnable repeatIntervalTask;
+    private static final class ExpressTouchSession {
+        final String slotId;
+        float startRawX;
+        float startRawY;
+        boolean moved;
+        boolean didRepeat;
+        boolean pressed;
+        boolean repeatActive;
+        boolean repeatPulseOn;
+        Runnable repeatInitialTask;
+        Runnable repeatIntervalTask;
+
+        ExpressTouchSession(String slotId, float startRawX, float startRawY) {
+            this.slotId = slotId;
+            this.startRawX = startRawX;
+            this.startRawY = startRawY;
+            this.pressed = true;
+        }
+    }
 
     private final LinearLayout mainColumn;
     private final LinearLayout toolbarRow;
@@ -202,6 +217,7 @@ final class DrawingTabletView extends FrameLayout {
 
     void loadPreferences(String configJson, boolean proportions,
                          boolean onRight, boolean collapsed) {
+        if (isDisposed) return;
         this.expressKeysConfig = TabletExpressKeys.parseConfigJson(configJson);
         this.forceProportions = proportions;
         this.expressKeysOnRight = onRight;
@@ -214,6 +230,7 @@ final class DrawingTabletView extends FrameLayout {
 
     void updateState(String hostName, String hostOs, String handshakeHostOs,
                      int targetWidthPx, int targetHeightPx) {
+        if (isDisposed) return;
         this.hostName = (hostName != null && !hostName.isEmpty()) ? hostName : "电脑主机";
         this.hostOs = (hostOs != null && !hostOs.isEmpty()) ? hostOs : "desktop";
         this.handshakeHostOs = (handshakeHostOs != null && !handshakeHostOs.isEmpty())
@@ -231,6 +248,7 @@ final class DrawingTabletView extends FrameLayout {
     }
 
     void applySafeInsets(int leftPx, int topPx, int rightPx, int bottomPx) {
+        if (isDisposed) return;
         if (this.padLeftPx == leftPx && this.padTopPx == topPx
                 && this.padRightPx == rightPx && this.padBottomPx == bottomPx) {
             return;
@@ -246,21 +264,56 @@ final class DrawingTabletView extends FrameLayout {
     }
 
     void onActivated() {
+        if (isDisposed) return;
         syncToolbarVisuals();
         canvasView.syncTargetRect(false);
         refreshAllSlotVisuals();
     }
 
     void onDeactivated() {
+        if (isDisposed) return;
+        closeProfilePopover();
+        if (editorOpen) {
+            editorModal.closeModal();
+        }
         releaseAllInputs();
         canvasView.clearPenFeedback();
     }
 
     void dispose() {
-        isDisposed = true;
+        if (isDisposed) return;
         releaseAllInputs();
+        closeProfilePopover();
+        if (editorOpen) {
+            editorOpen = false;
+            editorModal.setVisibility(View.GONE);
+        }
+        workspaceTransitionUntilMs = 0L;
+        isDisposed = true;
+        nativeHandle = 0L;
+        handler.removeCallbacksAndMessages(null);
         canvasView.dispose();
         editorModal.dispose();
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasWindowFocus) {
+        super.onWindowFocusChanged(hasWindowFocus);
+        if (!hasWindowFocus && !isDisposed) {
+            releaseAllInputs();
+            canvasView.clearPenFeedback();
+        }
+    }
+
+    @Override
+    protected void onDetachedFromWindow() {
+        if (!isDisposed) {
+            releaseAllInputs();
+            canvasView.dispose();
+            canvasView.clearPenFeedback();
+            editorModal.dispose();
+        }
+        super.onDetachedFromWindow();
     }
 
     boolean handleBackPressed() {
@@ -313,7 +366,9 @@ final class DrawingTabletView extends FrameLayout {
     }
 
     private void openEditor(int slotIndex, String initialAction) {
+        if (isDisposed || nativeHandle == 0L) return;
         releaseTransientExpressInputs();
+        penRouter.cancelIfActive(nativeHandle, true, canvasView::onPenFeedback);
         closeProfilePopover();
         editMode = false;
         syncSidebarHeaderFooterVisuals();
@@ -341,7 +396,9 @@ final class DrawingTabletView extends FrameLayout {
     }
 
     private void toggleProfilePopover() {
+        if (isDisposed || nativeHandle == 0L) return;
         releaseTransientExpressInputs();
+        penRouter.cancelIfActive(nativeHandle, true, canvasView::onPenFeedback);
         if (profilePopoverOpen) {
             closeProfilePopover();
         } else {
@@ -351,9 +408,33 @@ final class DrawingTabletView extends FrameLayout {
         }
     }
 
+    private boolean isWorkspaceTransitioning() {
+        return workspaceTransitionUntilMs > 0L
+            && SystemClock.uptimeMillis() < workspaceTransitionUntilMs;
+    }
+
     private void layoutWorkspaceChildren(boolean animate) {
-        if (animate) {
-            UiModels.beginBoundsTransition(workspaceRow, 320L);
+        workspaceTransitionUntilMs = 0L;
+        if (animate && UiModels.areAnimationsEnabled(getContext())) {
+            final ChangeBounds changeBounds = new ChangeBounds();
+            changeBounds.setDuration(320L);
+            changeBounds.setInterpolator(UiModels.UI_SPRING_INTERPOLATOR);
+            changeBounds.addListener(new Transition.TransitionListener() {
+                @Override public void onTransitionStart(Transition transition) {}
+                @Override public void onTransitionEnd(Transition transition) {
+                    workspaceTransitionUntilMs = 0L;
+                    if (!isDisposed) {
+                        canvasView.syncTargetRect(false);
+                    }
+                }
+                @Override public void onTransitionCancel(Transition transition) {
+                    workspaceTransitionUntilMs = 0L;
+                }
+                @Override public void onTransitionPause(Transition transition) {}
+                @Override public void onTransitionResume(Transition transition) {}
+            });
+            workspaceTransitionUntilMs = SystemClock.uptimeMillis() + 350L;
+            TransitionManager.beginDelayedTransition(workspaceRow, changeBounds);
         }
         workspaceRow.removeAllViews();
         final LinearLayout.LayoutParams canvasLp = new LinearLayout.LayoutParams(
@@ -381,22 +462,20 @@ final class DrawingTabletView extends FrameLayout {
     // HID ExpressKeys Dispatch & Lifecycle Safety
     // -------------------------------------------------------------------------
 
-    private void clearRepeatTimers() {
-        if (repeatInitialTask != null) {
-            handler.removeCallbacks(repeatInitialTask);
-            repeatInitialTask = null;
+    private void clearSlotRepeatTimers(ExpressTouchSession session) {
+        if (session == null) {
+            return;
         }
-        if (repeatIntervalTask != null) {
-            handler.removeCallbacks(repeatIntervalTask);
-            repeatIntervalTask = null;
+        if (session.repeatInitialTask != null) {
+            handler.removeCallbacks(session.repeatInitialTask);
+            session.repeatInitialTask = null;
         }
-        final String prevRep = repeatingSlotId;
-        final String prevTap = activeTapSlotId;
-        repeatingSlotId = "";
-        repeatPulseOn = false;
-        activeTapSlotId = "";
-        if (!prevRep.isEmpty()) refreshSlotVisual(prevRep);
-        if (!prevTap.isEmpty() && !prevTap.equals(prevRep)) refreshSlotVisual(prevTap);
+        if (session.repeatIntervalTask != null) {
+            handler.removeCallbacks(session.repeatIntervalTask);
+            session.repeatIntervalTask = null;
+        }
+        session.repeatActive = false;
+        session.repeatPulseOn = false;
     }
 
     private void recomputeHeldModMask() {
@@ -410,13 +489,21 @@ final class DrawingTabletView extends FrameLayout {
     }
 
     private void releaseTransientExpressInputs() {
-        clearRepeatTimers();
-        final String prevPressed = pressedSlotId;
-        pressedSlotId = "";
-        expressTouchSlotId = "";
-        expressTouchMoved = false;
-        expressTouchDidRepeat = false;
-        if (!prevPressed.isEmpty()) refreshSlotVisual(prevPressed);
+        final List<String> touchedIds = new ArrayList<>(expressTouchSessions.keySet());
+        for (ExpressTouchSession session : expressTouchSessions.values()) {
+            clearSlotRepeatTimers(session);
+            session.pressed = false;
+        }
+        expressTouchSessions.clear();
+
+        final List<String> prevTapIds = new ArrayList<>(activeTapSlotIds);
+        activeTapSlotIds.clear();
+        for (String id : touchedIds) refreshSlotVisual(id);
+        for (String id : prevTapIds) {
+            if (!touchedIds.contains(id)) {
+                refreshSlotVisual(id);
+            }
+        }
 
         if (!heldSlotUsageMap.isEmpty() || heldModMask != 0) {
             heldSlotUsageMap.clear();
@@ -424,7 +511,7 @@ final class DrawingTabletView extends FrameLayout {
             final List<String> prevHoldIds = new ArrayList<>(activeHoldKeyIds);
             activeHoldKeyIds.clear();
             for (String id : prevHoldIds) refreshSlotVisual(id);
-            if (nativeHandle != 0L) {
+            if (!isDisposed && nativeHandle != 0L) {
                 NativeBridge.sendInput(nativeHandle, TabletExpressKeys.KEY_KIND, 0,
                     TabletExpressKeys.HID_FLAG_RELEASE_ALL, 0f, 0f, 0f, 0f, 0);
             }
@@ -440,14 +527,14 @@ final class DrawingTabletView extends FrameLayout {
     private void releaseAllInputs() {
         releaseTransientExpressInputs();
         penRouter.cancelIfActive(nativeHandle, true, canvasView::onPenFeedback);
-        if (nativeHandle != 0L) {
+        if (!isDisposed && nativeHandle != 0L) {
             NativeBridge.sendInput(nativeHandle, TabletExpressKeys.KEY_KIND, 0,
                 TabletExpressKeys.HID_FLAG_RELEASE_ALL, 0f, 0f, 0f, 0f, 0);
         }
     }
 
     private void sendTapExpressKey(TabletExpressKeys.KeySlot slot) {
-        if (nativeHandle == 0L) return;
+        if (isDisposed || nativeHandle == 0L) return;
         final TabletExpressKeys.ResolvedTapCombo resolved =
             TabletExpressKeys.resolveEffectiveTap(slot, isMacHost());
         if (resolved.hidUsage == 0) {
@@ -495,28 +582,34 @@ final class DrawingTabletView extends FrameLayout {
     }
 
     private void setHoldExpressKey(TabletExpressKeys.KeySlot slot, boolean down) {
-        if (nativeHandle == 0L) return;
+        if (isDisposed || nativeHandle == 0L) return;
         if (down && !heldSlotUsageMap.containsKey(slot.id)) {
             final int usage = TabletExpressKeys.resolveHoldUsage(slot, isMacHost());
             if (usage == 0) return;
+            final boolean alreadyHeldUsage = heldSlotUsageMap.containsValue(usage);
             heldSlotUsageMap.put(slot.id, usage);
             recomputeHeldModMask();
             activeHoldKeyIds.add(slot.id);
             refreshSlotVisual(slot.id);
-            NativeBridge.sendInput(nativeHandle, TabletExpressKeys.KEY_KIND, 0,
-                heldModMask | TabletExpressKeys.HID_FLAG_KEY_DOWN, 0f, 0f, 0f, 0f, usage);
+            if (!alreadyHeldUsage) {
+                NativeBridge.sendInput(nativeHandle, TabletExpressKeys.KEY_KIND, 0,
+                    heldModMask | TabletExpressKeys.HID_FLAG_KEY_DOWN, 0f, 0f, 0f, 0f, usage);
+            }
         } else if (!down && heldSlotUsageMap.containsKey(slot.id)) {
             final Integer usageObj = heldSlotUsageMap.remove(slot.id);
             final int usage = usageObj != null ? usageObj : 0;
             recomputeHeldModMask();
             activeHoldKeyIds.remove(slot.id);
             refreshSlotVisual(slot.id);
-            NativeBridge.sendInput(nativeHandle, TabletExpressKeys.KEY_KIND, 0,
-                heldModMask, 0f, 0f, 0f, 0f, usage);
+            if (usage != 0 && !heldSlotUsageMap.containsValue(usage)) {
+                NativeBridge.sendInput(nativeHandle, TabletExpressKeys.KEY_KIND, 0,
+                    heldModMask, 0f, 0f, 0f, 0f, usage);
+            }
         }
     }
 
     private void setPenSecondaryHold(TabletExpressKeys.KeySlot slot, boolean down) {
+        if (isDisposed || nativeHandle == 0L) return;
         final boolean alreadyHeld = activeSecondaryPenIds.contains(slot.id);
         if (down && !alreadyHeld) {
             activeSecondaryPenIds.add(slot.id);
@@ -530,49 +623,46 @@ final class DrawingTabletView extends FrameLayout {
     }
 
     private void handleExpressKeyTouch(TabletExpressKeys.KeySlot slot, int index, MotionEvent event) {
+        if (isDisposed || nativeHandle == 0L) {
+            return;
+        }
         final int action = event.getActionMasked();
+        ExpressTouchSession session = expressTouchSessions.get(slot.id);
         if (action == MotionEvent.ACTION_DOWN) {
-            pressedSlotId = slot.id;
-            expressTouchSlotId = slot.id;
-            expressTouchStartRawX = event.getRawX();
-            expressTouchStartRawY = event.getRawY();
-            expressTouchMoved = false;
-            expressTouchDidRepeat = false;
+            clearSlotRepeatTimers(session);
+            session = new ExpressTouchSession(slot.id, event.getRawX(), event.getRawY());
+            expressTouchSessions.put(slot.id, session);
             refreshSlotVisual(slot.id);
         } else if (action == MotionEvent.ACTION_MOVE) {
-            if (expressTouchSlotId.equals(slot.id) && !expressTouchMoved) {
+            if (session != null && !session.moved) {
                 final double dist = Math.hypot(
-                    event.getRawX() - expressTouchStartRawX,
-                    event.getRawY() - expressTouchStartRawY);
+                    event.getRawX() - session.startRawX,
+                    event.getRawY() - session.startRawY);
                 if (dist >= dp(EXPRESS_KEY_SCROLL_SLOP_DP)) {
-                    expressTouchMoved = true;
-                    if (pressedSlotId.equals(slot.id)) {
-                        pressedSlotId = "";
-                    }
-                    if (activeTapSlotId.equals(slot.id) || repeatingSlotId.equals(slot.id)) {
-                        clearRepeatTimers();
-                    }
+                    session.moved = true;
+                    session.pressed = false;
+                    clearSlotRepeatTimers(session);
+                    activeTapSlotIds.remove(slot.id);
                     refreshSlotVisual(slot.id);
                 }
             }
             return;
         } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
-            if (pressedSlotId.equals(slot.id)) {
-                pressedSlotId = "";
-                refreshSlotVisual(slot.id);
+            if (session != null) {
+                session.pressed = false;
             }
         }
 
         if (editMode) {
-            if (action == MotionEvent.ACTION_UP
-                    && expressTouchSlotId.equals(slot.id) && !expressTouchMoved) {
+            if (action == MotionEvent.ACTION_UP && session != null && !session.moved) {
+                expressTouchSessions.remove(slot.id);
+                refreshSlotVisual(slot.id);
                 openEditor(index, "none");
+                return;
             }
             if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
-                if (expressTouchSlotId.equals(slot.id)) {
-                    expressTouchSlotId = "";
-                    expressTouchMoved = false;
-                }
+                expressTouchSessions.remove(slot.id);
+                refreshSlotVisual(slot.id);
             }
             return;
         }
@@ -591,88 +681,80 @@ final class DrawingTabletView extends FrameLayout {
             }
         } else if (TabletExpressKeys.ACTION_ERASER_TOGGLE.equals(slot.actionType)) {
             if (action == MotionEvent.ACTION_DOWN) {
-                activeTapSlotId = slot.id;
+                activeTapSlotIds.add(slot.id);
                 refreshSlotVisual(slot.id);
             } else if (action == MotionEvent.ACTION_UP) {
-                if (expressTouchSlotId.equals(slot.id) && !expressTouchMoved) {
+                if (session != null && !session.moved) {
                     softwareEraser = !softwareEraser;
                     penRouter.setSoftwareEraser(softwareEraser);
                     syncToolbarVisuals();
                     canvasView.invalidate();
                 }
-                if (activeTapSlotId.equals(slot.id)) {
-                    activeTapSlotId = "";
-                }
-                refreshSlotVisual(slot.id);
+                activeTapSlotIds.remove(slot.id);
             } else if (action == MotionEvent.ACTION_CANCEL) {
-                if (activeTapSlotId.equals(slot.id)) {
-                    activeTapSlotId = "";
-                }
-                refreshSlotVisual(slot.id);
+                activeTapSlotIds.remove(slot.id);
             }
         } else if (TabletExpressKeys.ACTION_KEY_TAP.equals(slot.actionType)) {
             final boolean scrollableSidebar = shouldScrollSidebarKeys();
             if (action == MotionEvent.ACTION_DOWN) {
-                clearRepeatTimers();
-                activeTapSlotId = slot.id;
+                activeTapSlotIds.add(slot.id);
                 if (!scrollableSidebar && slot.repeatOnHold) {
                     sendTapExpressKey(slot);
-                    expressTouchDidRepeat = true;
+                    session.didRepeat = true;
                 }
                 refreshSlotVisual(slot.id);
                 if (slot.repeatOnHold) {
-                    final String targetId = slot.id;
-                    repeatingSlotId = targetId;
-                    repeatInitialTask = () -> {
-                        repeatInitialTask = null;
-                        if (isDisposed || !repeatingSlotId.equals(targetId) || expressTouchMoved) {
+                    final ExpressTouchSession activeSession = session;
+                    activeSession.repeatInitialTask = () -> {
+                        activeSession.repeatInitialTask = null;
+                        if (isDisposed || nativeHandle == 0L
+                                || expressTouchSessions.get(slot.id) != activeSession
+                                || activeSession.moved) {
                             return;
                         }
-                        repeatPulseOn = true;
-                        expressTouchDidRepeat = true;
+                        activeSession.repeatActive = true;
+                        activeSession.repeatPulseOn = true;
+                        activeSession.didRepeat = true;
                         sendTapExpressKey(slot);
-                        refreshSlotVisual(targetId);
-                        repeatIntervalTask = new Runnable() {
+                        refreshSlotVisual(slot.id);
+                        activeSession.repeatIntervalTask = new Runnable() {
                             @Override
                             public void run() {
-                                if (isDisposed || !repeatingSlotId.equals(targetId) || expressTouchMoved) {
-                                    clearRepeatTimers();
+                                if (isDisposed || nativeHandle == 0L
+                                        || expressTouchSessions.get(slot.id) != activeSession
+                                        || activeSession.moved) {
+                                    clearSlotRepeatTimers(activeSession);
                                     return;
                                 }
-                                repeatPulseOn = !repeatPulseOn;
+                                activeSession.repeatPulseOn = !activeSession.repeatPulseOn;
                                 sendTapExpressKey(slot);
-                                refreshSlotVisual(targetId);
+                                refreshSlotVisual(slot.id);
                                 handler.postDelayed(this, TabletExpressKeys.REPEAT_INTERVAL_MS);
                             }
                         };
-                        handler.postDelayed(repeatIntervalTask, TabletExpressKeys.REPEAT_INTERVAL_MS);
+                        handler.postDelayed(
+                            activeSession.repeatIntervalTask, TabletExpressKeys.REPEAT_INTERVAL_MS);
                     };
-                    handler.postDelayed(repeatInitialTask, TabletExpressKeys.REPEAT_INITIAL_DELAY_MS);
+                    handler.postDelayed(
+                        activeSession.repeatInitialTask, TabletExpressKeys.REPEAT_INITIAL_DELAY_MS);
                 }
             } else if (action == MotionEvent.ACTION_UP) {
-                final boolean shouldFireOnUp =
-                    expressTouchSlotId.equals(slot.id) && !expressTouchMoved && !expressTouchDidRepeat;
-                if (activeTapSlotId.equals(slot.id) || repeatingSlotId.equals(slot.id)) {
-                    clearRepeatTimers();
-                }
+                final boolean shouldFireOnUp = session != null && !session.moved && !session.didRepeat;
+                clearSlotRepeatTimers(session);
+                activeTapSlotIds.remove(slot.id);
                 if (shouldFireOnUp) {
                     sendTapExpressKey(slot);
                 }
-                refreshSlotVisual(slot.id);
             } else if (action == MotionEvent.ACTION_CANCEL) {
-                if (activeTapSlotId.equals(slot.id) || repeatingSlotId.equals(slot.id)) {
-                    clearRepeatTimers();
-                }
-                refreshSlotVisual(slot.id);
+                clearSlotRepeatTimers(session);
+                activeTapSlotIds.remove(slot.id);
             }
         }
 
         if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
-            if (expressTouchSlotId.equals(slot.id)) {
-                expressTouchSlotId = "";
-                expressTouchMoved = false;
-                expressTouchDidRepeat = false;
-            }
+            clearSlotRepeatTimers(session);
+            expressTouchSessions.remove(slot.id);
+            refreshSlotVisual(slot.id);
         }
     }
 
@@ -1089,6 +1171,7 @@ final class DrawingTabletView extends FrameLayout {
 
     @SuppressLint("ClickableViewAccessibility")
     private void rebuildSidebarSlots() {
+        releaseTransientExpressInputs();
         final Context ctx = getContext();
         sidebarKeysHost.removeAllViews();
         slotVisualMap.clear();
@@ -1215,7 +1298,7 @@ final class DrawingTabletView extends FrameLayout {
         return (TabletExpressKeys.ACTION_ERASER_TOGGLE.equals(slot.actionType) && softwareEraser)
             || (TabletExpressKeys.ACTION_KEY_HOLD.equals(slot.actionType) && activeHoldKeyIds.contains(slot.id))
             || (TabletExpressKeys.ACTION_PEN_SECONDARY_HOLD.equals(slot.actionType) && activeSecondaryPenIds.contains(slot.id))
-            || activeTapSlotId.equals(slot.id);
+            || activeTapSlotIds.contains(slot.id);
     }
 
     private void refreshAllSlotVisuals() {
@@ -1236,10 +1319,12 @@ final class DrawingTabletView extends FrameLayout {
         }
         if (slot == null) return;
 
+        final ExpressTouchSession session = expressTouchSessions.get(slotId);
         final boolean active = isExpressKeyActive(slot);
-        final boolean pressed = pressedSlotId.equals(slot.id);
+        final boolean pressed = session != null && session.pressed;
         final boolean isEraser = TabletExpressKeys.ACTION_ERASER_TOGGLE.equals(slot.actionType);
-        final boolean isRepeating = repeatingSlotId.equals(slot.id);
+        final boolean isRepeating = session != null && session.repeatActive;
+        final boolean repeatPulse = isRepeating && session.repeatPulseOn;
 
         final int bg;
         if (isEraser && active) {
@@ -1272,7 +1357,7 @@ final class DrawingTabletView extends FrameLayout {
         float targetScale = 1f;
         if (pressed) {
             targetScale = (isRepeating && UiModels.areAnimationsEnabled(getContext()))
-                ? (repeatPulseOn ? 0.94f : 0.965f) : 0.95f;
+                ? (repeatPulse ? 0.94f : 0.965f) : 0.95f;
         } else if (active) {
             targetScale = 0.97f;
         }
@@ -1295,8 +1380,8 @@ final class DrawingTabletView extends FrameLayout {
         if (isRepeating) {
             refs.repeatDotView.setVisibility(View.VISIBLE);
             refs.repeatDotView.setBackground(StudioDrawables.circleDot(
-                repeatPulseOn ? Color.WHITE : 0xFF93C5FD));
-            refs.repeatDotView.setAlpha(repeatPulseOn ? 1f : 0.45f);
+                repeatPulse ? Color.WHITE : 0xFF93C5FD));
+            refs.repeatDotView.setAlpha(repeatPulse ? 1f : 0.45f);
         } else {
             refs.repeatDotView.setVisibility(View.GONE);
         }
@@ -1346,6 +1431,23 @@ final class DrawingTabletView extends FrameLayout {
         hdr.addView(hdrCount);
         card.addView(hdr, UiModels.bottomMarginLp(ctx, 4f));
 
+        final int hostH = getHeight() > 0
+            ? getHeight()
+            : getResources().getDisplayMetrics().heightPixels;
+        final int maxListHeightPx = Math.min(
+            dp(260f), Math.max(dp(76f), hostH - padTopPx - padBottomPx - dp(196f)));
+        final ScrollView profileScroll = new ScrollView(ctx) {
+            @Override
+            protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+                super.onMeasure(
+                    widthMeasureSpec,
+                    MeasureSpec.makeMeasureSpec(maxListHeightPx, MeasureSpec.AT_MOST));
+            }
+        };
+        profileScroll.setVerticalScrollBarEnabled(true);
+        final LinearLayout profileListCol = new LinearLayout(ctx);
+        profileListCol.setOrientation(LinearLayout.VERTICAL);
+
         for (TabletExpressKeys.Profile profile : expressKeysConfig.profiles) {
             final boolean isActive = profile.id.equals(expressKeysConfig.activeProfileId);
             final LinearLayout item = new LinearLayout(ctx);
@@ -1387,8 +1489,12 @@ final class DrawingTabletView extends FrameLayout {
             final LinearLayout.LayoutParams itemLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(34f));
             itemLp.bottomMargin = dp(4f);
-            card.addView(item, itemLp);
+            profileListCol.addView(item, itemLp);
         }
+        profileScroll.addView(profileListCol, new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        card.addView(profileScroll, new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         final View div = UiModels.makeHairlineDivider(ctx, 0x16FFFFFF, 0.6f);
         final LinearLayout.LayoutParams dLp = (LinearLayout.LayoutParams) div.getLayoutParams();
@@ -1505,6 +1611,10 @@ final class DrawingTabletView extends FrameLayout {
         private float curTop;
         private float curWidth = 400f;
         private float curHeight = 250f;
+        private float animTargetLeft;
+        private float animTargetTop;
+        private float animTargetWidth;
+        private float animTargetHeight;
         private ValueAnimator boundsAnimator;
 
         private PenRoutingLogic.VisualFeedback penFeedback =
@@ -1557,11 +1667,12 @@ final class DrawingTabletView extends FrameLayout {
         }
 
         void syncTargetRect(boolean animate) {
-            if (getWidth() <= 0 || getHeight() <= 0) {
+            if (isDisposed || getWidth() <= 0 || getHeight() <= 0) {
                 return;
             }
             final PenRoutingLogic.SurfaceRect target = targetSurfaceRect();
-            if (!surfaceLayoutReady || !animate || !UiModels.areAnimationsEnabled(getContext())) {
+            if (!surfaceLayoutReady || !animate || isWorkspaceTransitioning()
+                    || !UiModels.areAnimationsEnabled(getContext())) {
                 surfaceLayoutReady = true;
                 if (boundsAnimator != null) {
                     boundsAnimator.cancel();
@@ -1571,6 +1682,13 @@ final class DrawingTabletView extends FrameLayout {
                 curWidth = target.width;
                 curHeight = target.height;
                 invalidate();
+                return;
+            }
+            if (boundsAnimator != null && boundsAnimator.isRunning()
+                    && Math.abs(animTargetLeft - target.left) < 0.5f
+                    && Math.abs(animTargetTop - target.top) < 0.5f
+                    && Math.abs(animTargetWidth - target.width) < 0.5f
+                    && Math.abs(animTargetHeight - target.height) < 0.5f) {
                 return;
             }
             final float startL = curLeft;
@@ -1584,6 +1702,10 @@ final class DrawingTabletView extends FrameLayout {
             if (boundsAnimator != null) {
                 boundsAnimator.cancel();
             }
+            animTargetLeft = target.left;
+            animTargetTop = target.top;
+            animTargetWidth = target.width;
+            animTargetHeight = target.height;
             boundsAnimator = ValueAnimator.ofFloat(0f, 1f);
             boundsAnimator.setDuration(320L);
             boundsAnimator.setInterpolator(UiModels.UI_SPRING_INTERPOLATOR);
@@ -1602,26 +1724,27 @@ final class DrawingTabletView extends FrameLayout {
         protected void onSizeChanged(int w, int h, int oldw, int oldh) {
             super.onSizeChanged(w, h, oldw, oldh);
             if (w > 0 && h > 0) {
-                syncTargetRect(surfaceLayoutReady);
+                syncTargetRect(surfaceLayoutReady && !isWorkspaceTransitioning());
             }
         }
 
         @Override
         public boolean onTouchEvent(MotionEvent event) {
-            if (nativeHandle != 0L && getWidth() > 0 && getHeight() > 0) {
-                penRouter.handleTouchEvent(
-                    nativeHandle, event, targetSurfaceRect(), true, this::onPenFeedback);
+            if (isDisposed || nativeHandle == 0L || getWidth() <= 0 || getHeight() <= 0) {
+                return false;
             }
+            penRouter.handleTouchEvent(
+                nativeHandle, event, targetSurfaceRect(), true, this::onPenFeedback);
             return true;
         }
 
         @Override
         public boolean onHoverEvent(MotionEvent event) {
-            if (nativeHandle != 0L && getWidth() > 0 && getHeight() > 0) {
-                return penRouter.handleHoverEvent(
-                    nativeHandle, event, targetSurfaceRect(), true, this::onPenFeedback);
+            if (isDisposed || nativeHandle == 0L || getWidth() <= 0 || getHeight() <= 0) {
+                return false;
             }
-            return false;
+            return penRouter.handleHoverEvent(
+                nativeHandle, event, targetSurfaceRect(), true, this::onPenFeedback);
         }
 
         @Override

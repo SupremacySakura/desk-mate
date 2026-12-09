@@ -23,6 +23,11 @@ final class PenRoutingLogic {
 
     static final long PALM_REJECTION_WINDOW_MS = 150L;
 
+    interface PenPacketSink {
+        void send(int phase, int flags, float nx, float ny,
+                  float pressure, float tiltX, float tiltY, float twist);
+    }
+
     static final class SurfaceRect {
         final float left;
         final float top;
@@ -106,15 +111,32 @@ final class PenRoutingLogic {
         if (!Float.isFinite(tiltRad) || !Float.isFinite(orientationRad)) {
             return new TiltXY(0f, 0f);
         }
-        final double sinT = Math.sin(tiltRad);
-        final double cosT = Math.cos(tiltRad);
+        final double clampedTilt = Math.min(Math.PI / 2.0, Math.max(0.0, (double) tiltRad));
+        final double sinT = Math.sin(clampedTilt);
+        final double cosT = Math.cos(clampedTilt);
+        final double rawSinO = Math.sin(orientationRad);
+        final double rawCosO = Math.cos(orientationRad);
+        final double sinO = Math.abs(rawSinO) < 1e-6 ? 0.0 : rawSinO;
+        final double cosO = Math.abs(rawCosO) < 1e-6 ? 0.0 : rawCosO;
         final float tiltX = clampRange(
-            (float) Math.toDegrees(Math.atan2(sinT * Math.sin(orientationRad), cosT)),
+            (float) Math.toDegrees(Math.atan2(sinT * sinO, cosT)),
             -90f, 90f);
         final float tiltY = clampRange(
-            (float) Math.toDegrees(Math.atan2(-sinT * Math.cos(orientationRad), cosT)),
+            (float) Math.toDegrees(Math.atan2(-sinT * cosO, cosT)),
             -90f, 90f);
         return new TiltXY(tiltX, tiltY);
+    }
+
+    static boolean isValidSurfaceRect(SurfaceRect rect) {
+        return rect != null
+            && Float.isFinite(rect.left)
+            && Float.isFinite(rect.top)
+            && Float.isFinite(rect.width) && rect.width > 0f
+            && Float.isFinite(rect.height) && rect.height > 0f;
+    }
+
+    static int buildSurfaceOnlyFlags(boolean isDrawingTabletSurface) {
+        return isDrawingTabletSurface ? PEN_FLAG_DRAWING_TABLET_SURFACE : 0;
     }
 
     static SurfaceRect computeTabletActiveRect(
@@ -226,6 +248,7 @@ final class PenRoutingLogic {
             case PEN_PHASE_HOVER_ENTER:
             case PEN_PHASE_HOVER_MOVE:
                 penInRange = true;
+                penDown = false;
                 break;
             case PEN_PHASE_DOWN:
             case PEN_PHASE_MOVE:
@@ -261,6 +284,53 @@ final class PenRoutingLogic {
             return elapsed >= 0L && elapsed < PALM_REJECTION_WINDOW_MS;
         }
         return false;
+    }
+
+    boolean recoverStalePenDownForHover(
+            boolean isDrawingTabletSurface,
+            boolean hardwareBarrelPrimary,
+            boolean hardwareBarrelSecondary,
+            boolean hardwareEraser,
+            float nx,
+            float ny,
+            float tiltX,
+            float tiltY,
+            long nowMs,
+            PenPacketSink sink) {
+        if (!penDown) {
+            return false;
+        }
+        final int upFlags = buildFlags(
+            isDrawingTabletSurface, true, false,
+            hardwareBarrelPrimary, hardwareBarrelSecondary, hardwareEraser);
+        onPenPhaseTransition(PEN_PHASE_UP, nowMs);
+        if (sink != null) {
+            sink.send(PEN_PHASE_UP, upFlags, nx, ny, 0f, tiltX, tiltY, 0f);
+        }
+        return true;
+    }
+
+    boolean cancelIfActive(boolean isDrawingTabletSurface, long nowMs, PenPacketSink sink) {
+        softwareBarrelSecondary = false;
+        final boolean wasDown = penDown;
+        final boolean wasInRange = penInRange;
+        if (!wasDown && !wasInRange) {
+            return false;
+        }
+        final float nx = lastNormX;
+        final float ny = lastNormY;
+        final int surfaceOnlyFlags = buildSurfaceOnlyFlags(isDrawingTabletSurface);
+        if (sink != null) {
+            if (wasDown) {
+                sink.send(
+                    PEN_PHASE_UP,
+                    surfaceOnlyFlags | PEN_FLAG_IN_RANGE,
+                    nx, ny, 0f, 0f, 0f, 0f);
+            }
+            sink.send(PEN_PHASE_CANCEL, surfaceOnlyFlags, nx, ny, 0f, 0f, 0f, 0f);
+        }
+        onPenPhaseTransition(PEN_PHASE_CANCEL, nowMs);
+        return true;
     }
 
     void resetState() {

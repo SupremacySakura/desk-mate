@@ -332,6 +332,19 @@ final class ExpressKeysEditorModal extends FrameLayout {
         final TabletExpressKeys.KeySlot current = activeSlot();
         final String normalized = TabletExpressKeys.sanitizeKeyLabel(labelDraft, current.label);
         labelDraft = normalized;
+        if (labelEditText != null) {
+            final String visibleText =
+                labelEditText.getText() != null ? labelEditText.getText().toString() : "";
+            if (!normalized.equals(visibleText)) {
+                suppressLabelWatcher = true;
+                labelEditText.setText(normalized);
+                labelEditText.setSelection(normalized.length());
+                suppressLabelWatcher = false;
+            }
+        }
+        if (previewCapLabelView != null) {
+            previewCapLabelView.setText(normalized);
+        }
         if (!normalized.equals(current.label)) {
             mutateSelectedSlotWithoutEditorRebuild(slot -> slot.label = normalized);
         }
@@ -354,8 +367,10 @@ final class ExpressKeysEditorModal extends FrameLayout {
         if (!profile.keys.isEmpty()) {
             this.labelDraft = profile.keys.get(idx).label;
         }
-        this.profileNameDraft = profile.name;
-        this.renamePlaceholderName = profile.name;
+        if (!renamingProfile) {
+            this.profileNameDraft = profile.name;
+            this.renamePlaceholderName = profile.name;
+        }
         if (callbacks != null) {
             callbacks.onChangeConfig(next);
         }
@@ -421,8 +436,9 @@ final class ExpressKeysEditorModal extends FrameLayout {
         if (index < 0 || index >= profile.keys.size()) {
             return;
         }
-        if (index != selectedSlotIndex) {
-            flushLabelDraft();
+        flushLabelDraft();
+        if (index == selectedSlotIndex) {
+            return;
         }
         selectedSlotIndex = index;
         labelDraft = activeProfile().keys.get(index).label;
@@ -588,6 +604,7 @@ final class ExpressKeysEditorModal extends FrameLayout {
         final TabletExpressKeys.Config next =
             TabletExpressKeys.deleteCustomProfileInConfig(config, active.id);
         confirmDeleteProfile = false;
+        renamingProfile = false;
         commitConfig(next, 0);
     }
 
@@ -615,49 +632,30 @@ final class ExpressKeysEditorModal extends FrameLayout {
     }
 
     private void setSlotActionType(String actionType) {
-        mutateSelectedSlot(slot -> {
-            slot.actionType = actionType;
-            slot.winOverride = null;
-            if (TabletExpressKeys.ACTION_ERASER_TOGGLE.equals(actionType)
-                    || TabletExpressKeys.ACTION_PEN_SECONDARY_HOLD.equals(actionType)) {
-                slot.usePrimaryMod = false;
-                slot.modMask = 0;
-                slot.hidUsage = 0;
-                slot.repeatOnHold = false;
-            } else if (TabletExpressKeys.ACTION_KEY_HOLD.equals(actionType)) {
-                slot.modMask = 0;
-                slot.repeatOnHold = false;
-                if (!slot.usePrimaryMod && slot.hidUsage == 0) {
-                    slot.hidUsage = TabletExpressKeys.HID_KEY_SPACE;
-                }
-            } else {
-                if (slot.hidUsage == 0) {
-                    slot.hidUsage = TabletExpressKeys.HID_KEY_Z;
-                }
-            }
-        });
+        mutateSelectedSlot(slot -> TabletExpressKeys.applyActionTypeChange(slot, actionType));
     }
 
     private void togglePrimaryMod() {
         mutateSelectedSlot(slot -> {
+            TabletExpressKeys.materializeWinOverrideIfNeeded(slot, isMac);
             slot.usePrimaryMod = !slot.usePrimaryMod;
-            slot.winOverride = null;
         });
     }
 
     private void toggleModBit(int bit) {
         mutateSelectedSlot(slot -> {
+            TabletExpressKeys.materializeWinOverrideIfNeeded(slot, isMac);
             if ((slot.modMask & bit) != 0) {
                 slot.modMask &= ~bit;
             } else {
                 slot.modMask |= bit;
             }
-            slot.winOverride = null;
         });
     }
 
     private void selectKeyChoice(TabletExpressKeys.KeyChoice choice) {
         mutateSelectedSlot(slot -> {
+            TabletExpressKeys.materializeWinOverrideIfNeeded(slot, isMac);
             if (TabletExpressKeys.ACTION_KEY_HOLD.equals(slot.actionType) && choice.usePrimaryMod) {
                 slot.usePrimaryMod = true;
                 slot.hidUsage = 0;
@@ -667,7 +665,6 @@ final class ExpressKeysEditorModal extends FrameLayout {
                 }
                 slot.hidUsage = choice.usage;
             }
-            slot.winOverride = null;
         });
     }
 
@@ -680,10 +677,7 @@ final class ExpressKeysEditorModal extends FrameLayout {
             }
             return !slot.usePrimaryMod && slot.hidUsage == choice.usage;
         }
-        if (!isMacHost && slot.winOverride != null) {
-            return slot.winOverride.hidUsage == choice.usage;
-        }
-        return slot.hidUsage == choice.usage;
+        return TabletExpressKeys.effectiveTapHidUsage(slot, isMacHost) == choice.usage;
     }
 
     private void rebuildAllSections(boolean resetEditorScroll) {
@@ -1031,34 +1025,34 @@ final class ExpressKeysEditorModal extends FrameLayout {
             profileBarHost.addView(bar, topMargin8Lp());
             UiModels.animatePanelEnter(bar, -6f, false);
         } else if (confirmResetMenu) {
-            final LinearLayout bar = makeInlineActionBar(ctx, 0xFF231D14, 0x55F5B238);
+            final LinearLayout bar = new LinearLayout(ctx);
+            bar.setOrientation(LinearLayout.VERTICAL);
+            bar.setPadding(dp(11f), dp(9f), dp(10f), dp(9f));
+            bar.setBackground(StudioDrawables.card(ctx, 0xFF231D14, 0x55F5B238, 11f, 0.6f));
+
             final TextView msg = new TextView(ctx);
             msg.setText("重置内置方案默认名称与按键：");
             msg.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
             msg.setTextColor(0xFFF5B238);
-            msg.setMaxLines(1);
-            msg.setEllipsize(TextUtils.TruncateAt.END);
-            bar.addView(msg, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            bar.addView(msg, UiModels.bottomMarginLp(ctx, 8f));
 
+            final WrapFlowLayout resetFlow = new WrapFlowLayout(ctx, dp(8f), dp(6f));
             if (active.isBuiltIn) {
-                final View oneBtn = makeBarButton(
-                    ctx, "恢复「" + active.name + "」", true, Color.WHITE, COLOR_ACCENT, Color.TRANSPARENT,
-                    28f, this::restoreCurrentProfileDefault);
-                final LinearLayout.LayoutParams oneLp = (LinearLayout.LayoutParams) oneBtn.getLayoutParams();
-                oneLp.rightMargin = dp(8f);
-                bar.addView(oneBtn, oneLp);
+                resetFlow.addView(makeBarButton(
+                    ctx, "恢复「" + active.name + "」", true, Color.WHITE, COLOR_ACCENT,
+                    Color.TRANSPARENT, 32f, this::restoreCurrentProfileDefault));
             }
-            final View allBtn = makeBarButton(
-                ctx, "重置全部内置方案（保留自定义方案）", false, 0xFFF5B238, 0xFF2D2415, 0x55F5B238,
-                28f, this::restoreAllBuiltInDefaults);
-            final LinearLayout.LayoutParams allLp = (LinearLayout.LayoutParams) allBtn.getLayoutParams();
-            allLp.rightMargin = dp(8f);
-            bar.addView(allBtn, allLp);
+            resetFlow.addView(makeBarButton(
+                ctx, "重置全部内置方案（保留自定义方案）", false, 0xFFF5B238, 0xFF2D2415,
+                0x55F5B238, 32f, this::restoreAllBuiltInDefaults));
+            resetFlow.addView(makeBarButton(
+                ctx, "取消", false, 0xFFB4BCCB, 0xFF1B202C, 0x14FFFFFF, 32f, () -> {
+                    confirmResetMenu = false;
+                    rebuildProfileBar();
+                }));
+            bar.addView(resetFlow, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-            bar.addView(makeBarButton(ctx, "取消", false, 0xFFB4BCCB, 0xFF1B202C, 0x14FFFFFF, 28f, () -> {
-                confirmResetMenu = false;
-                rebuildProfileBar();
-            }));
             profileBarHost.addView(bar, topMargin8Lp());
             UiModels.animatePanelEnter(bar, -6f, false);
         }
@@ -1081,7 +1075,7 @@ final class ExpressKeysEditorModal extends FrameLayout {
     }
 
     private TextView makeBarButton(Context ctx, String text, boolean bold, int textColor,
-                                   int bgColor, int borderColor, float heightDp, Runnable onTap) {
+                                   int bgColor, int borderColor, float minHeightDp, Runnable onTap) {
         final TextView btn = new TextView(ctx);
         btn.setText(text);
         btn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
@@ -1090,11 +1084,12 @@ final class ExpressKeysEditorModal extends FrameLayout {
         }
         btn.setTextColor(textColor);
         btn.setGravity(Gravity.CENTER);
-        btn.setPadding(dp(11f), 0, dp(11f), 0);
+        btn.setMinHeight(dp(Math.max(32f, minHeightDp)));
+        btn.setPadding(dp(11f), dp(6f), dp(11f), dp(6f));
         btn.setBackground(StudioDrawables.card(
             ctx, bgColor, borderColor, 8f, borderColor != Color.TRANSPARENT ? 0.6f : 0f));
         btn.setLayoutParams(new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, dp(heightDp)));
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         UiModels.attachPressScale(btn);
         btn.setOnClickListener(v -> onTap.run());
         return btn;
@@ -1442,21 +1437,25 @@ final class ExpressKeysEditorModal extends FrameLayout {
             modHdr.setTextColor(COLOR_INK_SECONDARY);
             body.addView(modHdr, UiModels.bottomMarginLp(ctx, 10f));
 
+            final boolean effectivePrimaryMod =
+                TabletExpressKeys.effectiveTapUsePrimaryMod(slot, isMac);
+            final int effectiveModMask =
+                TabletExpressKeys.effectiveTapModMask(slot, isMac);
             final WrapFlowLayout modFlow = new WrapFlowLayout(ctx, dp(6f), dp(6f));
             modFlow.addView(makeModifierChip(
                 ctx, "自动主修饰 (" + (isMac ? "⌘" : "Ctrl") + ")",
-                slot.usePrimaryMod, this::togglePrimaryMod));
+                effectivePrimaryMod, this::togglePrimaryMod));
             modFlow.addView(makeModifierChip(
-                ctx, "Ctrl", (slot.modMask & TabletExpressKeys.HID_MOD_CTRL) != 0,
+                ctx, "Ctrl", (effectiveModMask & TabletExpressKeys.HID_MOD_CTRL) != 0,
                 () -> toggleModBit(TabletExpressKeys.HID_MOD_CTRL)));
             modFlow.addView(makeModifierChip(
-                ctx, "Shift", (slot.modMask & TabletExpressKeys.HID_MOD_SHIFT) != 0,
+                ctx, "Shift", (effectiveModMask & TabletExpressKeys.HID_MOD_SHIFT) != 0,
                 () -> toggleModBit(TabletExpressKeys.HID_MOD_SHIFT)));
             modFlow.addView(makeModifierChip(
-                ctx, isMac ? "Opt" : "Alt", (slot.modMask & TabletExpressKeys.HID_MOD_ALT) != 0,
+                ctx, isMac ? "Opt" : "Alt", (effectiveModMask & TabletExpressKeys.HID_MOD_ALT) != 0,
                 () -> toggleModBit(TabletExpressKeys.HID_MOD_ALT)));
             modFlow.addView(makeModifierChip(
-                ctx, isMac ? "Cmd" : "Win", (slot.modMask & TabletExpressKeys.HID_MOD_META) != 0,
+                ctx, isMac ? "Cmd" : "Win", (effectiveModMask & TabletExpressKeys.HID_MOD_META) != 0,
                 () -> toggleModBit(TabletExpressKeys.HID_MOD_META)));
             body.addView(modFlow, UiModels.bottomMarginLp(ctx, 10f));
 

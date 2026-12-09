@@ -85,7 +85,7 @@ final class PenInputRouter {
         if (pointerIndex < 0) {
             return false;
         }
-        if (surfaceRect == null || surfaceRect.width <= 0f || surfaceRect.height <= 0f) {
+        if (!PenRoutingLogic.isValidSurfaceRect(surfaceRect)) {
             return true;
         }
 
@@ -180,7 +180,7 @@ final class PenInputRouter {
         if (pointerIndex < 0) {
             return false;
         }
-        if (surfaceRect == null || surfaceRect.width <= 0f || surfaceRect.height <= 0f) {
+        if (!PenRoutingLogic.isValidSurfaceRect(surfaceRect)) {
             return true;
         }
 
@@ -196,6 +196,10 @@ final class PenInputRouter {
         final boolean hwPrimary = (buttons & MotionEvent.BUTTON_STYLUS_PRIMARY) != 0;
         final boolean hwSecondary = (buttons & MotionEvent.BUTTON_STYLUS_SECONDARY) != 0;
         final long nowMs = SystemClock.uptimeMillis();
+        final PenRoutingLogic.PenPacketSink sink = nativeHandle != 0L
+            ? (p, f, x, y, pr, tx, ty, tw) ->
+                NativeBridge.sendPenInput(nativeHandle, p, f, x, y, pr, tx, ty, tw)
+            : null;
 
         if (action == MotionEvent.ACTION_HOVER_MOVE) {
             final int flags = logic.buildFlags(
@@ -209,11 +213,13 @@ final class PenInputRouter {
                 final float tiltRad = event.getHistoricalAxisValue(MotionEvent.AXIS_TILT, pointerIndex, h);
                 final float orientRad = event.getHistoricalAxisValue(MotionEvent.AXIS_ORIENTATION, pointerIndex, h);
                 final PenRoutingLogic.TiltXY tilt = PenRoutingLogic.androidTiltToTiltXY(tiltRad, orientRad);
+                logic.recoverStalePenDownForHover(
+                    isDrawingTabletSurface, hwPrimary, hwSecondary, hwEraser,
+                    nx, ny, tilt.tiltX, tilt.tiltY, nowMs, sink);
                 logic.updateLastNorm(nx, ny);
                 logic.onPenPhaseTransition(PenRoutingLogic.PEN_PHASE_HOVER_MOVE, nowMs);
-                if (nativeHandle != 0L) {
-                    NativeBridge.sendPenInput(
-                        nativeHandle, PenRoutingLogic.PEN_PHASE_HOVER_MOVE,
+                if (sink != null) {
+                    sink.send(PenRoutingLogic.PEN_PHASE_HOVER_MOVE,
                         flags, nx, ny, 0f, tilt.tiltX, tilt.tiltY, 0f);
                 }
             }
@@ -231,9 +237,8 @@ final class PenInputRouter {
             if (logic.isPenDown()) {
                 final int upFlags = logic.buildFlags(
                     isDrawingTabletSurface, true, false, hwPrimary, hwSecondary, hwEraser);
-                if (nativeHandle != 0L) {
-                    NativeBridge.sendPenInput(
-                        nativeHandle, PenRoutingLogic.PEN_PHASE_UP,
+                if (sink != null) {
+                    sink.send(PenRoutingLogic.PEN_PHASE_UP,
                         upFlags, nx, ny, 0f, tilt.tiltX, tilt.tiltY, 0f);
                 }
             }
@@ -241,9 +246,8 @@ final class PenInputRouter {
                 isDrawingTabletSurface, false, false, hwPrimary, hwSecondary, hwEraser);
             logic.updateLastNorm(nx, ny);
             logic.onPenPhaseTransition(PenRoutingLogic.PEN_PHASE_HOVER_EXIT, nowMs);
-            if (nativeHandle != 0L) {
-                NativeBridge.sendPenInput(
-                    nativeHandle, PenRoutingLogic.PEN_PHASE_HOVER_EXIT,
+            if (sink != null) {
+                sink.send(PenRoutingLogic.PEN_PHASE_HOVER_EXIT,
                     exitFlags, nx, ny, 0f, tilt.tiltX, tilt.tiltY, 0f);
             }
             if (onFeedback != null) {
@@ -253,6 +257,9 @@ final class PenInputRouter {
             return true;
         }
 
+        logic.recoverStalePenDownForHover(
+            isDrawingTabletSurface, hwPrimary, hwSecondary, hwEraser,
+            nx, ny, tilt.tiltX, tilt.tiltY, nowMs, sink);
         final int phase = (action == MotionEvent.ACTION_HOVER_ENTER)
             ? PenRoutingLogic.PEN_PHASE_HOVER_ENTER
             : PenRoutingLogic.PEN_PHASE_HOVER_MOVE;
@@ -260,9 +267,8 @@ final class PenInputRouter {
             isDrawingTabletSurface, true, false, hwPrimary, hwSecondary, hwEraser);
         logic.updateLastNorm(nx, ny);
         logic.onPenPhaseTransition(phase, nowMs);
-        if (nativeHandle != 0L) {
-            NativeBridge.sendPenInput(
-                nativeHandle, phase, flags, nx, ny, 0f, tilt.tiltX, tilt.tiltY, 0f);
+        if (sink != null) {
+            sink.send(phase, flags, nx, ny, 0f, tilt.tiltX, tilt.tiltY, 0f);
         }
         if (onFeedback != null) {
             onFeedback.onFeedback(new PenRoutingLogic.VisualFeedback(
@@ -272,27 +278,14 @@ final class PenInputRouter {
     }
 
     void cancelIfActive(long nativeHandle, boolean isDrawingTabletSurface, FeedbackListener onFeedback) {
-        final boolean wasDown = logic.isPenDown();
-        final boolean wasInRange = logic.isPenInRange();
-        if (!wasDown && !wasInRange) {
-            return;
-        }
-        final float nx = logic.getLastNormX();
-        final float ny = logic.getLastNormY();
-        if (nativeHandle != 0L) {
-            if (wasDown) {
-                final int upFlags = logic.buildFlags(
-                    isDrawingTabletSurface, true, false, false, false, false);
+        final PenRoutingLogic.PenPacketSink sink = nativeHandle != 0L
+            ? (phase, flags, nx, ny, pressure, tiltX, tiltY, twist) ->
                 NativeBridge.sendPenInput(
-                    nativeHandle, PenRoutingLogic.PEN_PHASE_UP, upFlags, nx, ny, 0f, 0f, 0f, 0f);
-            }
-            final int cancelFlags = logic.buildFlags(
-                isDrawingTabletSurface, false, false, false, false, false);
-            NativeBridge.sendPenInput(
-                nativeHandle, PenRoutingLogic.PEN_PHASE_CANCEL, cancelFlags, nx, ny, 0f, 0f, 0f, 0f);
-        }
-        logic.onPenPhaseTransition(PenRoutingLogic.PEN_PHASE_CANCEL, SystemClock.uptimeMillis());
-        if (onFeedback != null) {
+                    nativeHandle, phase, flags, nx, ny, pressure, tiltX, tiltY, twist)
+            : null;
+        final boolean cancelled = logic.cancelIfActive(
+            isDrawingTabletSurface, SystemClock.uptimeMillis(), sink);
+        if (cancelled && onFeedback != null) {
             onFeedback.onFeedback(new PenRoutingLogic.VisualFeedback(
                 false, false, 0f, 0f, 0f, logic.isSoftwareEraserEnabled()));
         }

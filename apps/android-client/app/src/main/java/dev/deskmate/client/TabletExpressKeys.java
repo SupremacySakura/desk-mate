@@ -27,6 +27,8 @@ final class TabletExpressKeys {
     static final int MAX_PROFILES = 12;
     static final int MAX_LABEL_LEN = 6;
     static final int MAX_PROFILE_NAME_LEN = 14;
+    static final int MAX_JSON_LENGTH = 256 * 1024;
+    static final int MAX_JSON_DEPTH = 32;
 
     static final long REPEAT_INITIAL_DELAY_MS = 320L;
     static final long REPEAT_INTERVAL_MS = 85L;
@@ -380,18 +382,76 @@ final class TabletExpressKeys {
     }
 
     static ResolvedTapCombo resolveEffectiveTap(KeySlot slot, boolean isMac) {
-        boolean usePrimary = slot.usePrimaryMod;
-        int mask = slot.modMask & ALL_MOD_MASK;
-        int usage = slot.hidUsage;
-        if (!isMac && slot.winOverride != null) {
-            usePrimary = slot.winOverride.usePrimaryMod;
-            mask = slot.winOverride.modMask & ALL_MOD_MASK;
-            usage = slot.winOverride.hidUsage;
-        }
+        boolean usePrimary = effectiveTapUsePrimaryMod(slot, isMac);
+        int mask = effectiveTapModMask(slot, isMac);
+        int usage = effectiveTapHidUsage(slot, isMac);
         if (usePrimary) {
             mask |= isMac ? HID_MOD_META : HID_MOD_CTRL;
         }
         return new ResolvedTapCombo(mask, usage);
+    }
+
+    static boolean effectiveTapUsePrimaryMod(KeySlot slot, boolean isMac) {
+        if (!isMac && slot.winOverride != null) {
+            return slot.winOverride.usePrimaryMod;
+        }
+        return slot.usePrimaryMod;
+    }
+
+    static int effectiveTapModMask(KeySlot slot, boolean isMac) {
+        final int raw = (!isMac && slot.winOverride != null) ? slot.winOverride.modMask : slot.modMask;
+        return raw & ALL_MOD_MASK;
+    }
+
+    static int effectiveTapHidUsage(KeySlot slot, boolean isMac) {
+        if (!isMac && slot.winOverride != null) {
+            return slot.winOverride.hidUsage;
+        }
+        return slot.hidUsage;
+    }
+
+    static void materializeWinOverrideIfNeeded(KeySlot slot, boolean isMac) {
+        if (slot == null || isMac || slot.winOverride == null) {
+            return;
+        }
+        slot.usePrimaryMod = slot.winOverride.usePrimaryMod;
+        slot.modMask = slot.winOverride.modMask & ALL_MOD_MASK;
+        slot.hidUsage = slot.winOverride.hidUsage;
+        slot.winOverride = null;
+    }
+
+    static void applyActionTypeChange(KeySlot slot, String actionType) {
+        if (slot == null) {
+            return;
+        }
+        final String normalized = normalizeActionType(actionType);
+        if (normalized == null) {
+            return;
+        }
+        slot.actionType = normalized;
+        slot.winOverride = null;
+        if (ACTION_ERASER_TOGGLE.equals(normalized)
+                || ACTION_PEN_SECONDARY_HOLD.equals(normalized)) {
+            slot.usePrimaryMod = false;
+            slot.modMask = 0;
+            slot.hidUsage = 0;
+            slot.repeatOnHold = false;
+        } else if (ACTION_KEY_HOLD.equals(normalized)) {
+            slot.modMask = 0;
+            slot.repeatOnHold = false;
+            if (isSupportedUsage(slot.hidUsage, ACTION_KEY_HOLD, false)) {
+                slot.usePrimaryMod = false;
+            } else if (slot.usePrimaryMod) {
+                slot.hidUsage = 0;
+            } else {
+                slot.usePrimaryMod = false;
+                slot.hidUsage = HID_KEY_SPACE;
+            }
+        } else {
+            if (!isSupportedUsage(slot.hidUsage, ACTION_KEY_TAP, false)) {
+                slot.hidUsage = HID_KEY_Z;
+            }
+        }
     }
 
     static int resolveHoldUsage(KeySlot slot, boolean isMac) {
@@ -684,7 +744,22 @@ final class TabletExpressKeys {
         if (idx >= 0) {
             next.profiles.set(idx, factory);
         } else {
-            next.profiles.add(factory);
+            while (next.profiles.size() >= MAX_PROFILES) {
+                int removeIdx = -1;
+                for (int i = next.profiles.size() - 1; i >= 0; --i) {
+                    if (!next.profiles.get(i).isBuiltIn) {
+                        removeIdx = i;
+                        break;
+                    }
+                }
+                if (removeIdx < 0) {
+                    break;
+                }
+                next.profiles.remove(removeIdx);
+            }
+            if (next.profiles.size() < MAX_PROFILES) {
+                next.profiles.add(factory);
+            }
         }
         return next;
     }
@@ -792,8 +867,12 @@ final class TabletExpressKeys {
         private final String src;
         private final int len;
         private int pos;
+        private int depth;
 
         JsonParser(String src) {
+            if (src.length() > MAX_JSON_LENGTH) {
+                throw new IllegalArgumentException("json exceeds max length");
+            }
             this.src = src;
             this.len = src.length();
         }
@@ -847,63 +926,77 @@ final class TabletExpressKeys {
         }
 
         private Map<String, Object> readObject() {
-            ++pos; // '{'
-            skipWs();
-            final Map<String, Object> map = new LinkedHashMap<>();
-            if (pos < len && src.charAt(pos) == '}') {
-                ++pos;
-                return map;
+            if (++depth > MAX_JSON_DEPTH) {
+                throw new IllegalArgumentException("json nesting too deep");
             }
-            while (pos < len) {
+            try {
+                ++pos; // '{'
                 skipWs();
-                if (pos >= len || src.charAt(pos) != '"') {
-                    throw new IllegalArgumentException("expected object key");
-                }
-                final String key = readString();
-                skipWs();
-                if (pos >= len || src.charAt(pos) != ':') {
-                    throw new IllegalArgumentException("expected ':'");
-                }
-                ++pos;
-                map.put(key, readValue());
-                skipWs();
-                if (pos >= len) {
-                    throw new IllegalArgumentException("unterminated object");
-                }
-                final char sep = src.charAt(pos++);
-                if (sep == '}') {
+                final Map<String, Object> map = new LinkedHashMap<>();
+                if (pos < len && src.charAt(pos) == '}') {
+                    ++pos;
                     return map;
                 }
-                if (sep != ',') {
-                    throw new IllegalArgumentException("expected ',' or '}'");
+                while (pos < len) {
+                    skipWs();
+                    if (pos >= len || src.charAt(pos) != '"') {
+                        throw new IllegalArgumentException("expected object key");
+                    }
+                    final String key = readString();
+                    skipWs();
+                    if (pos >= len || src.charAt(pos) != ':') {
+                        throw new IllegalArgumentException("expected ':'");
+                    }
+                    ++pos;
+                    map.put(key, readValue());
+                    skipWs();
+                    if (pos >= len) {
+                        throw new IllegalArgumentException("unterminated object");
+                    }
+                    final char sep = src.charAt(pos++);
+                    if (sep == '}') {
+                        return map;
+                    }
+                    if (sep != ',') {
+                        throw new IllegalArgumentException("expected ',' or '}'");
+                    }
                 }
+                throw new IllegalArgumentException("unterminated object");
+            } finally {
+                --depth;
             }
-            throw new IllegalArgumentException("unterminated object");
         }
 
         private List<Object> readArray() {
-            ++pos; // '['
-            skipWs();
-            final List<Object> list = new ArrayList<>();
-            if (pos < len && src.charAt(pos) == ']') {
-                ++pos;
-                return list;
+            if (++depth > MAX_JSON_DEPTH) {
+                throw new IllegalArgumentException("json nesting too deep");
             }
-            while (pos < len) {
-                list.add(readValue());
+            try {
+                ++pos; // '['
                 skipWs();
-                if (pos >= len) {
-                    throw new IllegalArgumentException("unterminated array");
-                }
-                final char sep = src.charAt(pos++);
-                if (sep == ']') {
+                final List<Object> list = new ArrayList<>();
+                if (pos < len && src.charAt(pos) == ']') {
+                    ++pos;
                     return list;
                 }
-                if (sep != ',') {
-                    throw new IllegalArgumentException("expected ',' or ']'");
+                while (pos < len) {
+                    list.add(readValue());
+                    skipWs();
+                    if (pos >= len) {
+                        throw new IllegalArgumentException("unterminated array");
+                    }
+                    final char sep = src.charAt(pos++);
+                    if (sep == ']') {
+                        return list;
+                    }
+                    if (sep != ',') {
+                        throw new IllegalArgumentException("expected ',' or ']'");
+                    }
                 }
+                throw new IllegalArgumentException("unterminated array");
+            } finally {
+                --depth;
             }
-            throw new IllegalArgumentException("unterminated array");
         }
 
         private String readString() {
@@ -928,13 +1021,29 @@ final class TabletExpressKeys {
                         case 'n': sb.append('\n'); break;
                         case 'r': sb.append('\r'); break;
                         case 't': sb.append('\t'); break;
-                        case 'u':
+                        case 'u': {
                             if (pos + 4 > len) {
                                 throw new IllegalArgumentException("bad unicode escape");
                             }
-                            sb.append((char) Integer.parseInt(src.substring(pos, pos + 4), 16));
+                            int codeUnit = 0;
+                            for (int j = 0; j < 4; ++j) {
+                                final char h = src.charAt(pos + j);
+                                final int digit;
+                                if (h >= '0' && h <= '9') {
+                                    digit = h - '0';
+                                } else if (h >= 'a' && h <= 'f') {
+                                    digit = 10 + (h - 'a');
+                                } else if (h >= 'A' && h <= 'F') {
+                                    digit = 10 + (h - 'A');
+                                } else {
+                                    throw new IllegalArgumentException("bad unicode escape");
+                                }
+                                codeUnit = (codeUnit << 4) | digit;
+                            }
+                            sb.append((char) codeUnit);
                             pos += 4;
                             break;
+                        }
                         default:
                             throw new IllegalArgumentException("invalid escape: " + esc);
                     }
@@ -970,13 +1079,17 @@ final class TabletExpressKeys {
     }
 
     private static Integer asInt(Object o) {
-        if (o instanceof Number) {
-            final double d = ((Number) o).doubleValue();
-            if (Double.isFinite(d)) {
-                return (int) Math.round(d);
-            }
+        if (!(o instanceof Number)) {
+            return null;
         }
-        return null;
+        final double d = ((Number) o).doubleValue();
+        if (!Double.isFinite(d)
+                || d != Math.rint(d)
+                || d < (double) Integer.MIN_VALUE
+                || d > (double) Integer.MAX_VALUE) {
+            return null;
+        }
+        return (int) d;
     }
 
     @SuppressWarnings("unchecked")
@@ -1020,13 +1133,19 @@ final class TabletExpressKeys {
         if (actionType == null) {
             return null;
         }
-        final boolean usePrimaryMod = asBoolean(raw.get("usePrimaryMod"));
+        boolean usePrimaryMod = asBoolean(raw.get("usePrimaryMod"));
         final Integer usageObj = asInt(raw.get("hidUsage"));
         int hidUsage = usageObj != null ? usageObj : 0;
         if (ACTION_ERASER_TOGGLE.equals(actionType) || ACTION_PEN_SECONDARY_HOLD.equals(actionType)) {
+            usePrimaryMod = false;
             hidUsage = 0;
         } else if (!isSupportedUsage(hidUsage, actionType, usePrimaryMod)) {
             hidUsage = ACTION_KEY_HOLD.equals(actionType) ? HID_KEY_SPACE : HID_KEY_Z;
+            if (ACTION_KEY_HOLD.equals(actionType)) {
+                usePrimaryMod = false;
+            }
+        } else if (ACTION_KEY_HOLD.equals(actionType) && hidUsage != 0) {
+            usePrimaryMod = false;
         }
         final Integer modMaskObj = asInt(raw.get("modMask"));
         final int modMask = (ACTION_KEY_TAP.equals(actionType) && modMaskObj != null)
@@ -1037,7 +1156,12 @@ final class TabletExpressKeys {
         final String rawId = asString(raw.get("id"));
         String slotId = rawId != null ? rawId.trim() : "";
         if (slotId.isEmpty() || seenIds.contains(slotId)) {
-            slotId = "slot_" + fallbackIndex + "_" + seenIds.size();
+            int seq = seenIds.size();
+            slotId = "slot_" + fallbackIndex + "_" + seq;
+            while (seenIds.contains(slotId)) {
+                ++seq;
+                slotId = "slot_" + fallbackIndex + "_" + seq;
+            }
         }
         seenIds.add(slotId);
 
@@ -1073,6 +1197,8 @@ final class TabletExpressKeys {
             final Set<String> builtInSet = new HashSet<>(Arrays.asList(BUILT_IN_IDS));
             final List<Profile> profiles = new ArrayList<>();
             final Set<String> seenProfileIds = new HashSet<>();
+            final int maxCustomProfiles = Math.max(0, MAX_PROFILES - BUILT_IN_IDS.length);
+            int customCount = 0;
 
             for (int i = 0; i < rawProfiles.size() && profiles.size() < MAX_PROFILES; ++i) {
                 final Map<String, Object> rp = asObject(rawProfiles.get(i));
@@ -1085,6 +1211,9 @@ final class TabletExpressKeys {
                     continue;
                 }
                 final boolean isBuiltIn = builtInSet.contains(pid);
+                if (!isBuiltIn && customCount >= maxCustomProfiles) {
+                    continue;
+                }
                 final Profile factoryProfile = createBuiltInProfileById(pid);
                 final String defaultName = factoryProfile != null ? factoryProfile.name : "自定义方案";
                 final String name = sanitizeProfileName(asString(rp.get("name")), defaultName);
@@ -1110,6 +1239,9 @@ final class TabletExpressKeys {
                     }
                 }
                 seenProfileIds.add(pid);
+                if (!isBuiltIn) {
+                    ++customCount;
+                }
                 profiles.add(new Profile(pid, name, isBuiltIn, slots));
             }
 

@@ -142,17 +142,3 @@ clang++ -std=c++20 -Wall -Wextra -Wpedantic -Werror -pthread \
 "$BUILD/android-drawing-tablet-engine-tests"
 
 "$BUILD/android-video-decoder-tests"
-
-clang++ -std=c++20 -Wall -Wextra -Wpedantic -Werror -pthread \
-  -I"$ROOT/core/include" \
-  -I"$ROOT/apps/common/include" \
-  -I"$ROOT/apps/android-client/app/src/main/cpp" \
-  -I"$BUILD/android_stub" \
-  "$ROOT/apps/android-client/app/src/main/cpp/drawing_tablet_engine_test.cpp" \
-  "$ROOT/apps/android-client/app/src/main/cpp/client_engine.cpp" \
-  "$ROOT/apps/android-client/app/src/main/cpp/accessory_io.cpp" \
-  "$ROOT"/apps/common/src/*.cpp \
-  "$ROOT"/core/src/*.cpp \
-  -o "$BUILD/android-drawing-tablet-engine-tests"
-
-"$BUILD/android-drawing-tablet-engine-tests"

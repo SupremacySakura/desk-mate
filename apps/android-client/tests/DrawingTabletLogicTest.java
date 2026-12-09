@@ -1,6 +1,9 @@
 package dev.deskmate.client;
 
+import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 
 /**
  * Pure Java 17 host-side unit tests for DeskMate Android Drawing Tablet math,
@@ -51,8 +54,17 @@ public final class DrawingTabletLogicTest {
 
         final PenRoutingLogic.TiltXY extreme = PenRoutingLogic.androidTiltToTiltXY(
             (float) Math.toRadians(110.0), (float) (Math.PI / 2.0));
-        check(extreme.tiltX >= -90f && extreme.tiltX <= 90f, "clamped tiltX");
-        check(extreme.tiltY >= -90f && extreme.tiltY <= 90f, "clamped tiltY");
+        checkApprox(extreme.tiltX, 90f, 1e-3f, "L10: clamped tiltRad > pi/2 tiltX");
+        checkApprox(extreme.tiltY, 0f, 1e-3f, "L10: clamped tiltRad > pi/2 no orthogonal -90 flip");
+
+        final PenRoutingLogic.TiltXY extremeUp = PenRoutingLogic.androidTiltToTiltXY(
+            (float) Math.toRadians(110.0), 0f);
+        checkApprox(extremeUp.tiltX, 0f, 1e-3f, "L10: extreme orientation=0 tiltX stays 0");
+        checkApprox(extremeUp.tiltY, -90f, 1e-3f, "L10: extreme orientation=0 tiltY clamped -90");
+
+        final PenRoutingLogic.TiltXY negativeTilt = PenRoutingLogic.androidTiltToTiltXY(-0.5f, 1.0f);
+        checkApprox(negativeTilt.tiltX, 0f, 1e-4f, "L10: negative tiltRad clamped to 0 tiltX");
+        checkApprox(negativeTilt.tiltY, 0f, 1e-4f, "L10: negative tiltRad clamped to 0 tiltY");
 
         checkApprox(PenRoutingLogic.normalizeTwist(-30f), 330f, 1e-4f, "twist -30 -> 330");
         checkApprox(PenRoutingLogic.normalizeTwist(405f), 45f, 1e-4f, "twist 405 -> 45");
@@ -91,6 +103,19 @@ public final class DrawingTabletLogicTest {
         checkApprox(PenRoutingLogic.normalizeCoord(0f, 14f, 1600f), 0f, 1e-4f, "norm clamp low");
         checkApprox(PenRoutingLogic.normalizeCoord(2000f, 14f, 1600f), 1f, 1e-4f, "norm clamp high");
         checkApprox(PenRoutingLogic.normalizeCoord(Float.NaN, 0f, 100f), 0f, 1e-4f, "norm NaN");
+
+        // L11: surfaceRect validation rejects NaN/Inf/non-positive dimensions
+        check(PenRoutingLogic.isValidSurfaceRect(new PenRoutingLogic.SurfaceRect(0f, 0f, 100f, 50f)),
+            "valid surface rect");
+        check(!PenRoutingLogic.isValidSurfaceRect(null), "null surface rect invalid");
+        check(!PenRoutingLogic.isValidSurfaceRect(new PenRoutingLogic.SurfaceRect(0f, 0f, Float.NaN, 50f)),
+            "L11: NaN width surface rect invalid");
+        check(!PenRoutingLogic.isValidSurfaceRect(new PenRoutingLogic.SurfaceRect(0f, 0f, 100f, Float.NaN)),
+            "L11: NaN height surface rect invalid");
+        check(!PenRoutingLogic.isValidSurfaceRect(new PenRoutingLogic.SurfaceRect(Float.NaN, 0f, 100f, 50f)),
+            "L11: NaN left surface rect invalid");
+        check(!PenRoutingLogic.isValidSurfaceRect(new PenRoutingLogic.SurfaceRect(0f, 0f, 0f, 50f)),
+            "L11: zero width surface rect invalid");
     }
 
     private static void testPalmRejectionAndFlags() {
@@ -129,6 +154,47 @@ public final class DrawingTabletLogicTest {
         check((flags & PenRoutingLogic.PEN_FLAG_DRAWING_TABLET_SURFACE) != 0, "flag TABLET_SURFACE");
         check((flags & PenRoutingLogic.PEN_FLAG_ERASER) != 0, "flag software ERASER");
         check((flags & PenRoutingLogic.PEN_FLAG_BARREL_SECONDARY) != 0, "flag software BARREL_SECONDARY");
+
+        // M6: hover recovery clears stale penDown by emitting PEN_PHASE_UP first
+        final PenRoutingLogic m6Router = new PenRoutingLogic();
+        m6Router.setSoftwareEraser(true);
+        m6Router.setSoftwareBarrelSecondary(true);
+        m6Router.onPenPhaseTransition(PenRoutingLogic.PEN_PHASE_DOWN, 2000L);
+        check(m6Router.isPenDown(), "M6: penDown active before hover recovery");
+        final List<int[]> packets = new ArrayList<>();
+        final PenRoutingLogic.PenPacketSink sink =
+            (phase, f, nx, ny, pr, tx, ty, tw) -> packets.add(new int[] { phase, f });
+        final boolean recovered = m6Router.recoverStalePenDownForHover(
+            true, false, false, false, 0.5f, 0.5f, 0f, 0f, 2010L, sink);
+        check(recovered, "M6: stale penDown recovered");
+        check(!m6Router.isPenDown(), "M6: penDown cleared by hover recovery");
+        check(packets.size() == 1 && packets.get(0)[0] == PenRoutingLogic.PEN_PHASE_UP,
+            "M6: hover recovery emits PEN_PHASE_UP");
+
+        // M6: cancelIfActive clears softwareBarrelSecondary and omits stale software flags
+        packets.clear();
+        m6Router.onPenPhaseTransition(PenRoutingLogic.PEN_PHASE_DOWN, 2020L);
+        check(m6Router.cancelIfActive(true, 2030L, sink), "M6: cancelIfActive runs when active");
+        check(!m6Router.isSoftwareBarrelSecondaryEnabled(),
+            "M6: cancelIfActive clears softwareBarrelSecondary");
+        check(!m6Router.isPenDown() && !m6Router.isPenInRange(), "M6: cancelIfActive clears pen state");
+        check(packets.size() == 2
+                && packets.get(0)[0] == PenRoutingLogic.PEN_PHASE_UP
+                && packets.get(1)[0] == PenRoutingLogic.PEN_PHASE_CANCEL,
+            "M6: cancelIfActive emits UP then CANCEL when penDown");
+        for (final int[] pkt : packets) {
+            check((pkt[1] & PenRoutingLogic.PEN_FLAG_ERASER) == 0,
+                "M6: cancel frame omits stale software ERASER flag");
+            check((pkt[1] & PenRoutingLogic.PEN_FLAG_BARREL_SECONDARY) == 0,
+                "M6: cancel frame omits stale software BARREL_SECONDARY flag");
+            check((pkt[1] & PenRoutingLogic.PEN_FLAG_DRAWING_TABLET_SURFACE) != 0,
+                "M6: cancel frame keeps DRAWING_TABLET_SURFACE flag");
+        }
+        // Also clears softwareBarrelSecondary even when pen is not in range or down
+        m6Router.setSoftwareBarrelSecondary(true);
+        check(!m6Router.cancelIfActive(false, 2040L, sink), "M6: no packets when inactive");
+        check(!m6Router.isSoftwareBarrelSecondaryEnabled(),
+            "M6: softwareBarrelSecondary still cleared when inactive");
     }
 
     private static void testExpressKeysProfilesAndJsonRepair() {
@@ -238,11 +304,131 @@ public final class DrawingTabletLogicTest {
             "slot bounds check");
     }
 
+    private static void testHardeningAndBindingsRegression() {
+        // M5: deep nesting (> 32) falls back to defaults without StackOverflowError
+        final StringBuilder deep = new StringBuilder();
+        for (int i = 0; i < 64; ++i) {
+            deep.append('[');
+        }
+        for (int i = 0; i < 64; ++i) {
+            deep.append(']');
+        }
+        final TabletExpressKeys.Config deepCfg = TabletExpressKeys.parseConfigJson(deep.toString());
+        check(deepCfg.profiles.size() == 3, "M5: deep nested JSON falls back cleanly");
+
+        // M5: oversized JSON (> 256 KiB) rejected cleanly
+        final StringBuilder huge = new StringBuilder(270 * 1024);
+        huge.append("{\"schemaVersion\":1,\"profiles\":[],\"pad\":\"");
+        for (int i = 0; i < 265 * 1024; ++i) {
+            huge.append('a');
+        }
+        huge.append("\"}");
+        check(TabletExpressKeys.parseConfigJson(huge.toString()).profiles.size() == 3,
+            "M5: oversized JSON falls back cleanly");
+
+        // M5: fractional schemaVersion rejected; out-of-int-range hidUsage/modMask rejected
+        check(TabletExpressKeys.parseConfigJson("{\"schemaVersion\":1.4,\"profiles\":[]}").profiles.size() == 3,
+            "M5: fractional schemaVersion rejected");
+        final String badIntJson = "{\"schemaVersion\":1,\"activeProfileId\":\"custom_num\","
+            + "\"profiles\":[{\"id\":\"custom_num\",\"name\":\"NumTest\",\"isBuiltIn\":false,"
+            + "\"keys\":[{\"id\":\"k1\",\"label\":\"K1\",\"actionType\":\"key_tap\","
+            + "\"usePrimaryMod\":false,\"modMask\":4294967297,\"hidUsage\":4294967297,\"repeatOnHold\":false},"
+            + "{\"id\":\"k2\",\"label\":\"K2\",\"actionType\":\"key_tap\","
+            + "\"usePrimaryMod\":false,\"modMask\":16.5,\"hidUsage\":29.4,\"repeatOnHold\":false}]}]}";
+        final TabletExpressKeys.Config badIntCfg = TabletExpressKeys.parseConfigJson(badIntJson);
+        final TabletExpressKeys.Profile numProf = TabletExpressKeys.getActiveProfile(badIntCfg);
+        check("custom_num".equals(numProf.id), "M5: profile parsed while invalid ints repaired");
+        check(numProf.keys.get(0).hidUsage == TabletExpressKeys.HID_KEY_Z
+                && numProf.keys.get(0).modMask == 0,
+            "M5: out-of-int-range hidUsage/modMask rejected without wraparound");
+        check(numProf.keys.get(1).hidUsage == TabletExpressKeys.HID_KEY_Z
+                && numProf.keys.get(1).modMask == 0,
+            "M5: fractional hidUsage/modMask rejected");
+
+        // L11: 12 custom profiles JSON still preserves all 3 built-in profiles within MAX_PROFILES
+        final StringBuilder twelveCustom = new StringBuilder();
+        twelveCustom.append("{\"schemaVersion\":1,\"activeProfileId\":\"c1\",\"profiles\":[");
+        for (int i = 1; i <= 12; ++i) {
+            if (i > 1) twelveCustom.append(',');
+            twelveCustom.append("{\"id\":\"c").append(i).append("\",\"name\":\"Custom ").append(i)
+                .append("\",\"isBuiltIn\":false,\"keys\":[]}");
+        }
+        twelveCustom.append("]}");
+        final TabletExpressKeys.Config cappedCfg = TabletExpressKeys.parseConfigJson(twelveCustom.toString());
+        check(cappedCfg.profiles.size() == TabletExpressKeys.MAX_PROFILES,
+            "L11: 12 custom JSON caps total at MAX_PROFILES=12");
+        int builtInCount = 0;
+        for (final TabletExpressKeys.Profile p : cappedCfg.profiles) {
+            if (p.isBuiltIn) ++builtInCount;
+        }
+        check(builtInCount == 3, "L11: all 3 built-in profiles preserved alongside custom profiles");
+
+        // L11: invalid signed unicode escape (u+041) rejected
+        final String badUnicode = "{\"schemaVersion\":1,\"profiles\":[{\"id\":\"c1\",\"name\":\"\\u+041\",\"keys\":[]}]}";
+        final TabletExpressKeys.Config badUniCfg = TabletExpressKeys.parseConfigJson(badUnicode);
+        check(badUniCfg.profiles.size() == 3 && "通用绘画".equals(badUniCfg.profiles.get(0).name),
+            "L11: invalid signed unicode escape rejected and falls back to default");
+
+        // L11: duplicate fallback slotId deduplicated
+        final String dupSlotJson = "{\"schemaVersion\":1,\"activeProfileId\":\"dup_slots\","
+            + "\"profiles\":[{\"id\":\"dup_slots\",\"name\":\"DupSlots\",\"isBuiltIn\":false,\"keys\":["
+            + "{\"id\":\"slot_2_1\",\"label\":\"A\",\"actionType\":\"key_tap\",\"usePrimaryMod\":false,\"modMask\":0,\"hidUsage\":4,\"repeatOnHold\":false},"
+            + "{\"id\":\"\",\"label\":\"B\",\"actionType\":\"key_tap\",\"usePrimaryMod\":false,\"modMask\":0,\"hidUsage\":5,\"repeatOnHold\":false}"
+            + "]}]}";
+        final TabletExpressKeys.Config dupSlotCfg = TabletExpressKeys.parseConfigJson(dupSlotJson);
+        final TabletExpressKeys.Profile dupSlotProf = TabletExpressKeys.getActiveProfile(dupSlotCfg);
+        final Set<String> slotIds = new HashSet<>();
+        for (final TabletExpressKeys.KeySlot ks : dupSlotProf.keys) {
+            slotIds.add(ks.id);
+        }
+        check(slotIds.size() == dupSlotProf.keys.size(), "L11: fallback slotId deduplicated");
+
+        // H4: actionType switching normalization
+        final TabletExpressKeys.KeySlot holdModSlot = new TabletExpressKeys.KeySlot(
+            "s1", "Shift", TabletExpressKeys.ACTION_KEY_HOLD, false, 0,
+            TabletExpressKeys.HID_KEY_LSHIFT, false, null);
+        TabletExpressKeys.applyActionTypeChange(holdModSlot, TabletExpressKeys.ACTION_KEY_TAP);
+        check(holdModSlot.hidUsage == TabletExpressKeys.HID_KEY_Z,
+            "H4: key_hold modifier -> key_tap resets illegal modifier usage to Z");
+
+        final TabletExpressKeys.KeySlot tapPrimarySlot = new TabletExpressKeys.KeySlot(
+            "s2", "Undo", TabletExpressKeys.ACTION_KEY_TAP, true, TabletExpressKeys.HID_MOD_SHIFT,
+            TabletExpressKeys.HID_KEY_Z, false, null);
+        TabletExpressKeys.applyActionTypeChange(tapPrimarySlot, TabletExpressKeys.ACTION_KEY_HOLD);
+        check(!tapPrimarySlot.usePrimaryMod && tapPrimarySlot.hidUsage == TabletExpressKeys.HID_KEY_Z,
+            "H4: key_tap -> key_hold never leaves both usePrimaryMod=true and hidUsage!=0");
+        check(tapPrimarySlot.modMask == 0 && !tapPrimarySlot.repeatOnHold,
+            "H4: key_tap -> key_hold clears modMask and repeatOnHold");
+
+        final TabletExpressKeys.KeySlot tapPrimaryZero = new TabletExpressKeys.KeySlot(
+            "s3", "Pri", TabletExpressKeys.ACTION_KEY_TAP, true, 0, 0, false, null);
+        TabletExpressKeys.applyActionTypeChange(tapPrimaryZero, TabletExpressKeys.ACTION_KEY_HOLD);
+        check(tapPrimaryZero.usePrimaryMod && tapPrimaryZero.hidUsage == 0,
+            "H4: key_tap(primary,0) -> key_hold preserves primary hold cleanly");
+
+        // H4: Windows winOverride rendering & materialization on edit
+        final TabletExpressKeys.KeySlot winRedo =
+            TabletExpressKeys.createDefaultConfig().profiles.get(0).keys.get(1);
+        check(!TabletExpressKeys.effectiveTapUsePrimaryMod(winRedo, false),
+            "H4: Windows effective redo usePrimaryMod is false");
+        check(TabletExpressKeys.effectiveTapModMask(winRedo, false) == TabletExpressKeys.HID_MOD_CTRL,
+            "H4: Windows effective redo modMask is CTRL");
+        check(TabletExpressKeys.effectiveTapHidUsage(winRedo, false) == TabletExpressKeys.HID_KEY_Y,
+            "H4: Windows effective redo hidUsage is Y");
+        final TabletExpressKeys.KeySlot editedWinRedo = TabletExpressKeys.cloneSlot(winRedo);
+        TabletExpressKeys.materializeWinOverrideIfNeeded(editedWinRedo, false);
+        editedWinRedo.modMask |= TabletExpressKeys.HID_MOD_SHIFT;
+        check(editedWinRedo.winOverride == null, "H4: winOverride cleared after materialization");
+        check("Ctrl+Shift+Y".equals(TabletExpressKeys.formatShortcut(editedWinRedo, false)),
+            "H4: editing Windows Redo mutates Ctrl+Y into Ctrl+Shift+Y");
+    }
+
     public static void main(String[] args) {
         testTiltConversion();
         testActiveRectAndNormalization();
         testPalmRejectionAndFlags();
         testExpressKeysProfilesAndJsonRepair();
+        testHardeningAndBindingsRegression();
         if (failures != 0) {
             System.err.println(failures + " Android drawing tablet logic test(s) failed");
             System.exit(1);

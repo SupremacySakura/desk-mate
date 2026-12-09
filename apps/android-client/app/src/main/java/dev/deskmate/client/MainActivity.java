@@ -211,9 +211,14 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private boolean displayAutoReconnectAttempted;
     private long displayAutoReconnectAt;
 
+    private static final long WORK_MODE_SWITCH_GRACE_MS = 1200L;
+
     private String keyboardReconnectState = "connected";
     private int keyboardReconnectAttempt;
     private long keyboardWorkModeLastSentAt;
+    private int pendingWorkModeTarget;
+    private long pendingWorkModeSentAt;
+    private int lastObservedWorkMode;
 
     private String lastStructureKey = "";
     private TextView topStatusTextView;
@@ -744,6 +749,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         tabletTargetWidth = 0;
         tabletTargetHeight = 0;
         lastWorkModeRejectionCount = 0L;
+        pendingWorkModeTarget = 0;
+        pendingWorkModeSentAt = 0L;
+        lastObservedWorkMode = 0;
         recentHostRecordedSig = "";
         lastRendered = 0L;
         lastReceived = 0L;
@@ -842,12 +850,18 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         navigate(UiModels.Page.KEYBOARD);
     }
 
+    private void markPendingWorkMode(int targetMode) {
+        pendingWorkModeTarget = targetMode;
+        pendingWorkModeSentAt = (targetMode > 0) ? System.currentTimeMillis() : 0L;
+    }
+
     private void switchKeyboardToDisplayMode() {
         clearKeyboardReconnectState();
         sendReleaseAllAndCancel();
         resetDisplayStallWatchdog();
         final int restoreMode = (lastDisplayWorkMode == 3 && hostSupportsMirrorDisplay) ? 3 : 1;
         currentWorkMode = restoreMode;
+        markPendingWorkMode(restoreMode);
         if (nativeHandle != 0L) {
             NativeBridge.setWorkMode(nativeHandle, restoreMode);
         }
@@ -859,6 +873,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         sendReleaseAllAndCancel();
         final int restoreMode = (lastDisplayWorkMode == 3 && hostSupportsMirrorDisplay) ? 3 : 1;
         currentWorkMode = restoreMode;
+        markPendingWorkMode(restoreMode);
         if (nativeHandle != 0L) {
             NativeBridge.setWorkMode(nativeHandle, restoreMode);
         }
@@ -867,6 +882,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
 
     private void enterDrawingTabletMode() {
         currentWorkMode = 4;
+        markPendingWorkMode(4);
         if (nativeHandle != 0L) {
             NativeBridge.setWorkMode(nativeHandle, 4);
         }
@@ -878,6 +894,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         resetDisplayStallWatchdog();
         final int restoreMode = (lastDisplayWorkMode == 3 && hostSupportsMirrorDisplay) ? 3 : 1;
         currentWorkMode = restoreMode;
+        markPendingWorkMode(restoreMode);
         if (nativeHandle != 0L) {
             NativeBridge.setWorkMode(nativeHandle, restoreMode);
         }
@@ -888,6 +905,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         sendReleaseAllAndCancel();
         final int restoreMode = (lastDisplayWorkMode == 3 && hostSupportsMirrorDisplay) ? 3 : 1;
         currentWorkMode = restoreMode;
+        markPendingWorkMode(restoreMode);
         if (nativeHandle != 0L) {
             NativeBridge.setWorkMode(nativeHandle, restoreMode);
         }
@@ -902,6 +920,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         final int nextMode = (currentWorkMode == 3) ? 1 : 3;
         currentWorkMode = nextMode;
         lastDisplayWorkMode = nextMode;
+        markPendingWorkMode(nextMode);
         controlsExpanded = false;
         if (nativeHandle != 0L) {
             NativeBridge.setWorkMode(nativeHandle, nextMode);
@@ -931,6 +950,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                     final int targetMode = mirror ? 3 : 1;
                     currentWorkMode = targetMode;
                     lastDisplayWorkMode = targetMode;
+                    markPendingWorkMode(targetMode);
                     if (nativeHandle != 0L) NativeBridge.setWorkMode(nativeHandle, targetMode);
                     navigate(UiModels.Page.DISPLAY);
                     return;
@@ -1281,10 +1301,29 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         final String prevResolution = activeResolution;
         activeCodec = parsed.codec != null ? parsed.codec : "";
         activeResolution = parsed.resolution != null ? parsed.resolution : "";
+        final boolean workModeRejected = parsed.workModeRejectionCount > lastWorkModeRejectionCount;
+        if (workModeRejected) {
+            lastWorkModeRejectionCount = parsed.workModeRejectionCount;
+            pendingWorkModeTarget = 0;
+            pendingWorkModeSentAt = 0L;
+            showToast("当前电脑无物理显示器，无法切换该模式");
+        }
+        final long nowMs = System.currentTimeMillis();
+        if (pendingWorkModeTarget > 0
+                && (parsed.workMode == pendingWorkModeTarget
+                    || (nowMs - pendingWorkModeSentAt) >= WORK_MODE_SWITCH_GRACE_MS)) {
+            pendingWorkModeTarget = 0;
+            pendingWorkModeSentAt = 0L;
+        }
+        final boolean workModeGraceActive = (pendingWorkModeTarget > 0);
+        final boolean workModeChanged = (parsed.workMode > 0 && parsed.workMode != lastObservedWorkMode);
         if (parsed.workMode > 0) {
-            currentWorkMode = parsed.workMode;
-            if (parsed.workMode == 1 || parsed.workMode == 3) {
-                lastDisplayWorkMode = parsed.workMode;
+            lastObservedWorkMode = parsed.workMode;
+            if (!workModeGraceActive) {
+                currentWorkMode = parsed.workMode;
+                if (parsed.workMode == 1 || parsed.workMode == 3) {
+                    lastDisplayWorkMode = parsed.workMode;
+                }
             }
         }
         final boolean handshakeEstablished =
@@ -1301,7 +1340,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         if (parsed.tabletTargetHeight > 0) {
             tabletTargetHeight = parsed.tabletTargetHeight;
         }
-        if ("streaming".equals(parsed.session)) {
+        if (!workModeGraceActive && (workModeChanged || workModeRejected)
+                && "streaming".equals(parsed.session)) {
             if (parsed.workMode == 4 && !isPhone && page == UiModels.Page.DISPLAY) {
                 resetDisplayStallWatchdog();
                 navigate(UiModels.Page.DRAWING_TABLET);
@@ -1314,10 +1354,6 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 resetDisplayStallWatchdog();
                 navigate(UiModels.Page.DISPLAY);
             }
-        }
-        if (parsed.workModeRejectionCount > lastWorkModeRejectionCount) {
-            lastWorkModeRejectionCount = parsed.workModeRejectionCount;
-            showToast("当前电脑无物理显示器，无法切换该模式");
         }
         if (parsed.hostOs != null && !parsed.hostOs.isEmpty()) {
             handshakeHostOs = parsed.hostOs;
@@ -2437,6 +2473,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 NativeBridge.setWorkMode(nativeHandle, 2);
                 keyboardWorkModeLastSentAt = System.currentTimeMillis();
             } else if (page == UiModels.Page.DRAWING_TABLET) {
+                markPendingWorkMode(4);
                 NativeBridge.setWorkMode(nativeHandle, 4);
             }
         }
