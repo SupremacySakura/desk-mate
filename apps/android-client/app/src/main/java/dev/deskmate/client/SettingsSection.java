@@ -54,6 +54,7 @@ final class SettingsSection {
         void onSelectRefreshHz(int encodedHz);
         void onReconnect();
         void onOpenDiagnostics();
+        void onOpenPressureCurve();
     }
 
     // Persistent structural containers for in-place updates
@@ -99,6 +100,9 @@ final class SettingsSection {
     private TextView trackpadScrollValueView;
     private TextView trackpadScrollResetView;
     private SeekBar trackpadScrollSeekBar;
+    private PressureCurve.Config pressureCurveConfig = PressureCurve.createDefaultConfig();
+    private TextView pressureCurveSummaryView;
+    private TextView pressureCurveModeBadgeView;
 
     private final List<TextView> safeAreaOptionTitles = new ArrayList<>();
     private final List<TextView> orientationOptionTitles = new ArrayList<>();
@@ -158,6 +162,8 @@ final class SettingsSection {
         trackpadScrollValueView = null;
         trackpadScrollResetView = null;
         trackpadScrollSeekBar = null;
+        pressureCurveSummaryView = null;
+        pressureCurveModeBadgeView = null;
         safeAreaOptionTitles.clear();
         orientationOptionTitles.clear();
         codecOptionTitles.clear();
@@ -178,6 +184,18 @@ final class SettingsSection {
         lastSelectedBitrateCard = null;
         lastSelectedResolutionCard = null;
         lastSelectedRefreshCard = null;
+    }
+
+    void setPressureCurveConfig(PressureCurve.Config config) {
+        this.pressureCurveConfig = PressureCurve.cloneConfig(config);
+        if (pressureCurveSummaryView != null) {
+            UiModels.setTextIfChanged(
+                pressureCurveSummaryView, PressureCurve.formatSummary(this.pressureCurveConfig));
+        }
+        if (pressureCurveModeBadgeView != null) {
+            UiModels.setTextIfChanged(
+                pressureCurveModeBadgeView, PressureCurve.modeLabel(this.pressureCurveConfig.mode));
+        }
     }
 
     void syncCustomInputs(int width, int height) {
@@ -1535,7 +1553,83 @@ final class SettingsSection {
         card.addView(scrSec);
 
         updateTrackpadSpeedUi(trackpadSpeed, trackpadScrollSpeed);
-        return card;
+
+        // 4. 数位笔与手写笔分组（单独卡片）
+        final LinearLayout wrapper = new LinearLayout(activity);
+        wrapper.setOrientation(LinearLayout.VERTICAL);
+        wrapper.addView(card, UiModels.bottomMarginLp(activity, 12f));
+
+        final TextView penSectionLabel = new TextView(activity);
+        penSectionLabel.setText("数位笔与手写笔");
+        penSectionLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        penSectionLabel.setTypeface(Typeface.DEFAULT_BOLD);
+        penSectionLabel.setTextColor(palette.inkMuted);
+        penSectionLabel.setPadding(
+            UiModels.dp(activity, 6f), UiModels.dp(activity, 2f), 0, UiModels.dp(activity, 6f));
+        wrapper.addView(penSectionLabel);
+
+        final LinearLayout stylusCard = new LinearLayout(activity);
+        stylusCard.setOrientation(LinearLayout.VERTICAL);
+        stylusCard.setBackground(StudioDrawables.card(
+            activity, palette.surface, palette.hairline, 18f, 0.8f));
+
+        final LinearLayout curveRow = new LinearLayout(activity);
+        curveRow.setOrientation(LinearLayout.HORIZONTAL);
+        curveRow.setGravity(Gravity.CENTER_VERTICAL);
+        curveRow.setPadding(
+            UiModels.dp(activity, 16f), UiModels.dp(activity, 14f),
+            UiModels.dp(activity, 16f), UiModels.dp(activity, 14f));
+
+        final LinearLayout curveLabels = new LinearLayout(activity);
+        curveLabels.setOrientation(LinearLayout.VERTICAL);
+        final TextView curveTitle = new TextView(activity);
+        curveTitle.setText("压感曲线");
+        curveTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
+        curveTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        curveTitle.setTextColor(palette.ink);
+        curveLabels.addView(curveTitle, UiModels.bottomMarginLp(activity, 3f));
+
+        pressureCurveSummaryView = new TextView(activity);
+        pressureCurveSummaryView.setText(PressureCurve.formatSummary(pressureCurveConfig));
+        pressureCurveSummaryView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        pressureCurveSummaryView.setFontFeatureSettings("\"tnum\" 1");
+        pressureCurveSummaryView.setTextColor(palette.inkSecondary);
+        pressureCurveSummaryView.setMaxLines(2);
+        curveLabels.addView(pressureCurveSummaryView);
+
+        final LinearLayout.LayoutParams cLblLp = new LinearLayout.LayoutParams(
+            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        cLblLp.rightMargin = UiModels.dp(activity, 10f);
+        curveRow.addView(curveLabels, cLblLp);
+
+        pressureCurveModeBadgeView = new TextView(activity);
+        pressureCurveModeBadgeView.setText(PressureCurve.modeLabel(pressureCurveConfig.mode));
+        pressureCurveModeBadgeView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        pressureCurveModeBadgeView.setTypeface(Typeface.DEFAULT_BOLD);
+        pressureCurveModeBadgeView.setTextColor(palette.accent);
+        pressureCurveModeBadgeView.setPadding(
+            UiModels.dp(activity, 9f), UiModels.dp(activity, 4f),
+            UiModels.dp(activity, 9f), UiModels.dp(activity, 4f));
+        pressureCurveModeBadgeView.setBackground(StudioDrawables.pill(
+            activity, palette.accentSoft, palette.accentBorder, 0.8f));
+        curveRow.addView(pressureCurveModeBadgeView, UiModels.rightMarginLp(activity, 8f));
+
+        final TextView tryLabel = new TextView(activity);
+        tryLabel.setText("试笔");
+        tryLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        tryLabel.setTextColor(palette.inkSecondary);
+        curveRow.addView(tryLabel, UiModels.rightMarginLp(activity, 6f));
+
+        curveRow.addView(UiModels.makeChevronView(activity, palette, false));
+        UiModels.attachPressScale(curveRow);
+        curveRow.setOnClickListener(v -> callbacks.onOpenPressureCurve());
+
+        stylusCard.addView(curveRow, new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        wrapper.addView(stylusCard, new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        return wrapper;
     }
 
     private TextView makeDefaultResetChip(Activity activity, StudioDrawables.Palette palette,

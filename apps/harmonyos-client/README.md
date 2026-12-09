@@ -67,8 +67,11 @@ entry/src/main/ets/deskmate/DeviceLayout.ets    平板/手机形态判断、安�
 entry/src/main/ets/deskmate/Motion.ets          共享弹簧动效、动量投射、边缘橡皮筋阻力与减弱动态效果适配
 entry/src/main/ets/deskmate/UiModels.ets        UI 状态、工作模式目录（WorkModeItem）、最近主机持久化模型与设置分类
 entry/src/main/ets/deskmate/KeyboardLayout.ets  USB HID Usage ID 定义与 macOS / Windows 笔电键盘映射表
+entry/src/main/ets/deskmate/PenInputRouter.ets  手写笔悬停/压感/倾角采集、压感曲线映射与路由
+entry/src/main/ets/deskmate/PressureCurve.ets   压感曲线预设（轻柔/线性/偏硬/自定义）、257 点 LUT 评估与持久化模型
+entry/src/main/ets/deskmate/TabletExpressKeys.ets 数位板 ExpressKeys 多方案模型、内置预设与 JSON 容错读写
 entry/src/main/ets/pages/Index.ets              主页面状态容器、轻量顶栏、横屏模式方向切换与常驻 XComponent Surface
-entry/src/main/ets/components/                  方案 A 首页、键盘与触控板界面、分类设置页、诊断页、关于页与全屏浮窗组件
+entry/src/main/ets/components/                  方案 A 首页、键盘与触控板、纯数位板画布、压感曲线试笔弹窗、分类设置页、诊断页与全屏浮窗组件
 entry/src/main/ets/components/StudioGlyph.ets    共享 Quiet Glyph 图标组件（Stack + Path，vp2px 坐标缩放与 ResourceColor 着色）
 entry/src/main/cpp/device_engine.cpp            会话、调度、输入采集、首选输出分辨率协商
 entry/src/main/cpp/video_decoder.cpp            OH_VideoDecoder → Surface
@@ -88,7 +91,7 @@ entry/src/main/cpp/fd_byte_io.hpp               以 POLLIN 为许可的字节 I/
 
 ## 已知限制
 
-- 副屏直触侧重单指鼠标等价输入与双指滚动；独立多指妙控板手势、键盘与快捷功能键请通过「键盘与触控板」模式使用（尚不支持压感）。
+- 副屏触控（手指）侧重单指鼠标等价输入与双指滚动；独立多指妙控板手势、键盘与快捷功能键请通过「键盘与触控板」模式使用。手写笔已支持数位屏直画、纯数位板模式与自定义压感曲线试笔（数位板顶栏「压感」入口及「设置 → 键鼠与触控 → 数位笔与手写笔」均支持调节 `轻柔 / 线性 / 偏硬 / 自定义` 贝塞尔曲线与本地试笔预览），笔手并行双指画布手势留待后续迭代。
 - 退出 Host 不会把平板送回 HDC 模式，恢复方式是拔插 USB。
 
 ## 发布到华为应用市场

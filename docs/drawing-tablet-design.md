@@ -1,7 +1,7 @@
 # DeskMate 数位板与数位屏模式设计文档（Drawing Tablet & Stylus Pen）
 
-> 状态：**一期已实现（Core / macOS Host / Windows Host / HarmonyOS NEXT / Android 客户端代码已全端对齐落地；待真机手写笔验收，二期保留压感曲线与手笔并行双指画布手势）**
-> 适用范围：一期覆盖 `core/` 共享协议层、`apps/macos-host/`、`apps/windows-host/`、`apps/harmonyos-client/` 与 `apps/android-client/`；二期规划压感曲线自定义与双指并行手势
+> 状态：**一期与二期 PR-1（压感曲线自定义与试笔预览）已全端落地（Core / macOS Host / Windows Host / HarmonyOS NEXT / Android 客户端代码已对齐；二期保留笔手并行双指画布手势，待真机手写笔终验）**
+> 适用范围：一期覆盖 `core/` 共享协议层、`apps/macos-host/`、`apps/windows-host/`、`apps/harmonyos-client/` 与 `apps/android-client/`；二期 PR-1 已落地纯客户端压感曲线自定义与旁路试笔预览，后续保留笔手并行双指画布手势
 > 关联文档：[docs/protocol.md](./protocol.md)、[docs/architecture.md](./architecture.md)、[docs/pro-display-design.md](./pro-display-design.md)、[docs/ui-design.md](./ui-design.md)
 
 ---
@@ -24,7 +24,7 @@
 - **手写笔最高优先级**：在扩展/镜像屏中，无论当前选择何种触控模式（包括虚拟妙控板相对模式），只要检测到手写笔即强制旁路走绝对坐标数位笔注入，并在笔活跃期间及抬笔后 **150 ms** 防抖窗口内屏蔽手指触控（基础防误触）。
 - **虚拟屏零残留**：切入纯数位板模式时主动销毁该设备虚拟扩展屏（与 `MirrorDisplay` 一致），确保原副屏窗口自动回收至物理主屏、光标不会滑入不可见区域；切回扩展副屏时按既有机制自动重建。
 - **物理屏保护与等比不畸变**：纯数位板模式绝不修改物理显示器分辨率；平板画布默认采用**等比居中映射（Force Proportions）**并绘出有效感应区淡边框，确保画圆不变椭圆，同时提供「铺满全屏（Stretch）」切换项。
-- **平板专属形态**：手机形态隐藏纯数位板模式入口（保留扩展屏/镜像/键鼠模式）；二期再补齐压感曲线自定义与笔手并行双指画布手势（Android 端已在一期框架下完成 1:1 能力对齐）。
+- **平板专属形态**：手机形态隐藏纯数位板模式入口（保留扩展屏/镜像/键鼠模式）；二期 PR-1 已在鸿蒙与 Android 客户端补齐压感曲线自定义（`轻柔 / 线性 / 偏硬 / 自定义` 贝塞尔曲线）与旁路实时试笔预览，后续 PR-2 再补齐笔手并行双指画布手势。
 
 ---
 
@@ -316,13 +316,16 @@ func postTabletPoint(
 
 ## 6. 二期演进路线（一期之后）
 
-1. **Android 客户端对齐（`apps/android-client/`）**：
+1. **Android 客户端对齐（`apps/android-client/`）**：✅ **已落地**
    - 在视频层与 `DrawingTabletView.java` 中通过 `onTouchEvent` / `onGenericMotionEvent` 采集 `TOOL_TYPE_STYLUS` / `TOOL_TYPE_ERASER`、`AXIS_PRESSURE`、`AXIS_TILT` + `AXIS_ORIENTATION` 与 `BUTTON_STYLUS_PRIMARY`；
    - 按三角公式换算倾角：
      $$\text{tilt}_x = \text{atan2}(\sin(\text{tilt}) \cdot \sin(\text{orientation}),\ \cos(\text{tilt})),\quad \text{tilt}_y = \text{atan2}(-\sin(\text{tilt}) \cdot \cos(\text{orientation}),\ \cos(\text{tilt}))$$
-   - 同步补齐 Android 端 `DrawingTablet` 首页入口与 ExpressKeys 快捷栏（以及 Android 无视频流模式下的 8 ms 保活）。
-2. **压感曲线自定义**：在客户端提供 `轻柔 / 线性（默认）/ 偏硬` 预设与贝塞尔压感曲线编辑器（在客户端归一化 `pressure` 后发送，主控端零改动）。
-3. **笔手并行双指手势**：在防误触状态机基础上，区分手掌大面积接触与双指捏合/平移/双指轻点撤销，支持绘画时左手直接缩放旋转画布。
+   - 已同步补齐 Android 端 `DrawingTablet` 首页入口与 ExpressKeys 快捷栏（以及 Android 无视频流模式下的 8 ms 保活）。
+2. **压感曲线自定义与实时试笔预览（PR-1）**：✅ **已落地（纯客户端、零协议/主机改动）**
+   - 鸿蒙（`PressureCurve.ets`、`PressureCurveModal.ets`）与 Android（`PressureCurve.java`、`PressureCurveModal.java`）1:1 对齐实现 `轻柔 / 线性（默认）/ 偏硬 / 自定义` 四档双控制点三次贝塞尔压感曲线（`x1, x2 ∈ [0.05, 0.95]`、`y1, y2 ∈ [0.0, 1.0]`，257 点 LUT 线性插值实现 O(1) 零分配评估，`schemaVersion = 1` 严格 JSON 容错持久化）；
+   - 双端 `PenInputRouter` 在向主机发送 `Down / Move` 阶段 `PenInputEvent` 前应用曲线重映射（同时作用于数位屏直画与纯数位板模式，悬停/抬笔/取消保持 `pressure = 0`）；
+   - 提供纯数位板模式顶栏「压感」入口与全局「设置 → 键鼠与触控 → 数位笔与手写笔 → 压感曲线」双入口弹窗：可 1:1 跟手拖拽 `P1/P2` 控制点与一键「恢复线性」，右侧（窄屏下方）配备严格隔离的**旁路实时试笔预览区**（仅本地绘制压感变粗细笔迹，用等宽数字实时展示「原始 → 映射」并在曲线上同步跳动工作点，绝不向主机发送 `PenInputEvent`）。
+3. **笔手并行双指手势（PR-2，待后续演进）**：在防误触状态机基础上，区分手掌大面积接触与双指捏合/平移/双指轻点撤销，支持绘画时左手直接缩放旋转画布。
 
 ---
 

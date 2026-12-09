@@ -56,9 +56,14 @@ trap 'rm -rf "$TMP_CLASSES"' EXIT
 echo "==> javac pure-Java Android logic tests"
 "$JAVA_HOME/bin/javac" --release 17 -Werror -Xlint:all \
   -d "$TMP_CLASSES" \
+  "$JAVA_SRC/PressureCurve.java" \
   "$JAVA_SRC/PenRoutingLogic.java" \
   "$JAVA_SRC/TabletExpressKeys.java" \
-  "$TEST_SRC/DrawingTabletLogicTest.java"
+  "$TEST_SRC/DrawingTabletLogicTest.java" \
+  "$TEST_SRC/PressureCurveTest.java"
 
 echo "==> java dev.deskmate.client.DrawingTabletLogicTest"
 "$JAVA_HOME/bin/java" -cp "$TMP_CLASSES" dev.deskmate.client.DrawingTabletLogicTest
+
+echo "==> java dev.deskmate.client.PressureCurveTest"
+"$JAVA_HOME/bin/java" -cp "$TMP_CLASSES" dev.deskmate.client.PressureCurveTest

@@ -54,7 +54,7 @@ bash apps/common/tests/run_android_logic_test.sh
 ```
 
 - `run_android_io_test.sh` 用宿主编译器验证配件 fd 语义（`POLLIN` 单次许可门控、单线程先 `write()` 后单次 `read()` 顺序契约、大包 staging 切分、非阻塞部分写返回精确前缀、`POLLHUP` 挂断感知、会话重置与停止/取消快速唤醒，同时保留对可选异步读模式的契约覆盖）、`VideoDecoder` 活跃 GOP 溢出保护 / 2 秒冷却 `request_idr` / 输入失败恢复契约，以及 `ClientEngine` 的 `WorkMode::DrawingTablet (4)` 切换、`TabletTargetInfo` 快照与手写笔事件排队/收发全流程（NDK 编包仍需在装有 NDK 的机器上执行）。
-- `run_android_logic_test.sh` 使用纯 JDK 17 编译并运行 `tests/DrawingTabletLogicTest.java`（零 Android SDK/Gradle 依赖），验证 Android `AXIS_TILT`/`AXIS_ORIENTATION` 倾角换算、纯数位板等比/铺满有效区归一化、150 ms 手写笔防误触状态机以及 ExpressKeys 多方案 JSON 序列化与修复。
+- `run_android_logic_test.sh` 使用纯 JDK 17 编译并运行 `tests/DrawingTabletLogicTest.java` 与 `tests/PressureCurveTest.java`（零 Android SDK/Gradle 依赖），验证 Android `AXIS_TILT`/`AXIS_ORIENTATION` 倾角换算、纯数位板等比/铺满有效区归一化、150 ms 手写笔防误触状态机、ExpressKeys 多方案 JSON 序列化与修复，以及压感曲线（预设/边界/单调性/容错/路由集成）。
 
 ## 结构
 
@@ -70,8 +70,10 @@ app/src/main/java/.../UiModels.java             UI 状态、工作模式与主�
 app/src/main/java/.../MainActivity.java         统一顶栏导航、副屏/键鼠/数位板热切换、主机历史持久化与 5 级退避自动重连
 app/src/main/java/.../*Section.java             首页（HomeSection）、分类设置页（SettingsSection）、关于页（AboutSection）、诊断页（DiagnosticsSection）
 app/src/main/java/.../DisplayHudController.java 全屏可拖拽停靠 HUD 浮窗与双行性能遥测胶囊
-app/src/main/java/.../PenRoutingLogic.java      纯 Java 手写笔倾角公式、等比/铺满有效区映射与 150 ms 防误触状态机
-app/src/main/java/.../PenInputRouter.java       Android MotionEvent（STYLUS/ERASER）历史批点展开、压感/倾角/旋转路由与数位屏防误触分发
+app/src/main/java/.../PenRoutingLogic.java      纯 Java 手写笔倾角公式、等比/铺满有效区映射、压感曲线集成与 150 ms 防误触状态机
+app/src/main/java/.../PenInputRouter.java       Android MotionEvent（STYLUS/ERASER）历史批点展开、压感曲线重映射/倾角/旋转路由与数位屏防误触分发
+app/src/main/java/.../PressureCurve.java        纯 Java 压感曲线模型（轻柔/线性/偏硬/自定义三次贝塞尔、257 点 LUT 评估与严格 JSON 序列化/容错）
+app/src/main/java/.../PressureCurveModal.java   深色 OLED 压感曲线交互式编辑器与旁路本地试笔预览弹窗（支持 P1/P2 拖拽、等宽数值实时读数）
 app/src/main/java/.../TabletExpressKeys.java    纯 Java ExpressKeys 多方案数据模型、3 套内置预设（Mac/Win）、键位目录与严格 JSON 序列化/修复
 app/src/main/java/.../DrawingTabletView.java    纯数位板极简深色 OLED 画布、零延迟手写笔准星、等比映射框与左右手可折叠 ExpressKeys 快捷键栏
 app/src/main/java/.../ExpressKeysEditorModal.java 全功能 ExpressKeys 方案管理与槽位快捷键可视化编辑弹窗
@@ -124,8 +126,9 @@ SVG 保持 24 × 24 viewBox 与 1.5 描边；生成器按实际显示尺寸补�
 - 全屏可拖拽 HUD 与诊断遥测：全屏 HUD 支持 1:1 跟手拖拽、橡皮筋越界阻尼、`VelocityTracker` 惯性吸附左右边缘（自动避让右上角遥测胶囊）与 3.5 秒闲置淡出，展开后可一键返回主页、切换横竖屏或热切至键鼠模式；双行遥测胶囊与 15 项诊断页实时展示 **Rx / Rd FPS**、**实时丢帧率（%）**、**码率**、**USB 链路 RTT（ms）**、**硬解耗时（ms）**、**协商分辨率**、**工作模式**、**触控后端**与**本机电量（%）**。
 - 统一首页与最近主机记录：顶部导航统一为 4 页（首页 / 设置 / 诊断 / 关于），连接就绪后停留在首页展示活跃主机主卡与工作模式选择卡（扩展副屏 / 镜像主屏 / 键盘与触控板 / 平板专属「数位板模式」），不自动跳转全屏副屏，由用户手动选择进入（对齐鸿蒙版）；等待连接时折叠展示 3 步连接指引；本地自动去重持久化最近连接主机（含 `dm:v1:<os>:<hash16>` 稳定身份标识），支持长按删除。
 - 数位屏直画与纯数位板模式（对齐鸿蒙版一期 1:1 能力）：
-  - 在扩展副屏与镜像主屏画面上通过 `PenInputRouter` 拦截 `TOOL_TYPE_STYLUS` / `TOOL_TYPE_ERASER`（`onTouch` + `onHover`），展开 `MotionEvent` 历史批点并换算 `AXIS_TILT` / `AXIS_ORIENTATION` 为 `tiltX`/`tiltY`（±90°）、压感与笔旋转 `twist`，以最高优先级发送 `PenInputEvent` 并启动活跃期及抬笔后 **150 ms** 手指触控防误触屏蔽；旧版主控端（未置位 `kInputCapStylusPen`）自动回退普通触控通道。
+  - 在扩展副屏与镜像主屏画面上通过 `PenInputRouter` 拦截 `TOOL_TYPE_STYLUS` / `TOOL_TYPE_ERASER`（`onTouch` + `onHover`），展开 `MotionEvent` 历史批点并换算 `AXIS_TILT` / `AXIS_ORIENTATION` 为 `tiltX`/`tiltY`（±90°）、经 `PressureCurve` 重映射的压感与笔旋转 `twist`，以最高优先级发送 `PenInputEvent` 并启动活跃期及抬笔后 **150 ms** 手指触控防误触屏蔽；旧版主控端（未置位 `kInputCapStylusPen`）自动回退普通触控通道。
   - 平板端首页支持热切入零视频流 **纯数位板模式（`WorkMode::DrawingTablet = 4`）**（手机形态隐藏该入口）：呈现 `#07090D` OLED 深色画布、0 ms 零延迟手写笔准星、按 `TabletTargetInfo` 等比居中计算的有效感应边框（支持「等比约束 / 铺满全屏」即时切换），以及左/右手可换侧、可折叠的 ExpressKeys 快捷键栏（含通用绘画 / 笔记批注 / 设计通用 3 套内置预设与完整方案管理、槽位可视化编辑器；复用 HID 键盘/Consumer 通道与软橡皮、笔右键切换）。
+  - **自定义压感曲线与旁路实时试笔预览**：数位板模式顶部工具栏「压感」入口与全局「设置 → 键鼠与触控 → 数位笔与手写笔」均支持弹出深色 OLED 压感曲线编辑器，提供 `轻柔 / 线性（默认）/ 偏硬 / 自定义` 预设、双控制点三次贝塞尔曲线 1:1 拖拽、一键「恢复线性」，以及严格仅本地绘制（绝不向主机发包）的变粗细实时试笔区与等宽数字「原始 → 映射」读数。
 - 键盘与触控板模式（对齐鸿蒙版）：通过 `NativeBridge.setWorkMode()` 与扩展副屏不断开 USB 热切换，支持平板「键鼠 / 键盘 / 触控」三态与手机「键盘 / 触控」二态布局、顶栏调校抽屉（Mac/Win 键位 + 指针/滚动倍率）、Canvas 自绘键盘（零 View 树 diff、双击锁定修饰键/`fn`）、75 ms 击键掌压抑制与 9 dp 边缘防误触多点触控板，以及独立隔离渲染的深色 OLED 跨平台 Touch Bar（45 ms 状态轮询、后台封面解码与流光配色、30 fps 12 频段频谱、60 fps 粒子流光滑条与 5%/25% 棘轮触觉反馈）。
 - 后台音频保活（对齐鸿蒙版）：在 `AndroidManifest.xml` 声明 `FOREGROUND_SERVICE_MEDIA_PLAYBACK`、`WAKE_LOCK` 与 `mediaPlayback` 类型 `BackgroundAudioService`，并由 `BackgroundAudioKeeper` 绑定 `engine.audioActive` 状态；仅在电脑音频路由处于活跃推流期间（含副屏与键鼠模式）启动前台服务、`MediaSession` 媒体通知与 `PARTIAL_WAKE_LOCK` 以维持后台及熄屏播放，音频空闲 3 秒关闭 `AAudio` 或断开 USB 时自动停止服务并释放唤醒锁（Android 13+ 首次开启音频路由时按需申请通知权限，Android 12+ 后台限制触发时于返回前台自动补启）。
 
@@ -133,4 +136,4 @@ SVG 保持 24 × 24 viewBox 与 1.5 描边；生成器按实际显示尺寸补�
 
 - 已在 Android 真机上跑通 USB-C AOA 授权、分辨率协商、MediaCodec 硬解画面输出与多点触控。
 - 离线脚本已用 NDK r27c 实际编译、签名并校验（`aapt2 dump badging`、`apksigner verify`、`zipalign -c -P 16`、`ELF max-page-size=16384`）；Gradle 路径需本机配置 AGP 依赖后执行。
-- 多点触控按触点快照透传（最多 10 个触点）；手写笔与纯数位板一期已与鸿蒙端完全对齐（数位屏直画 + 150 ms 防误触 + `DrawingTablet` 深色画布 & Multi-Profile ExpressKeys），自定义压感曲线与手笔并行双指画布手势留待二期统一演进，仍需物理 Android 压感笔（如 S Pen / USI / M-Pencil）真机手绘手感验收。
+- 多点触控按触点快照透传（最多 10 个触点）；手写笔与纯数位板一期及二期自定义压感曲线与试笔预览已与鸿蒙端完全对齐，手笔并行双指画布手势留待后续演进，仍需物理 Android 压感笔（如 S Pen / USI / M-Pencil）真机手绘手感验收。
