@@ -1098,13 +1098,13 @@ final class DrawingTabletView extends FrameLayout {
         leftCap.setOrientation(LinearLayout.HORIZONTAL);
         leftCap.setGravity(Gravity.CENTER_VERTICAL);
         leftCap.setPadding(dp(4f), dp(4f), dp(8f), dp(4f));
-        leftCap.setBackground(StudioDrawables.pill(ctx, 0xB3141821, 0x16FFFFFF, 0.6f));
+        leftCap.setBackground(StudioDrawables.card(ctx, 0xB3141821, 0x16FFFFFF, 18f, 0.6f));
 
         final LinearLayout exitBtn = new LinearLayout(ctx);
         exitBtn.setOrientation(LinearLayout.HORIZONTAL);
         exitBtn.setGravity(Gravity.CENTER_VERTICAL);
         exitBtn.setPadding(dp(8f), 0, dp(9f), 0);
-        exitBtn.setBackground(StudioDrawables.pill(ctx, Color.TRANSPARENT, Color.TRANSPARENT, 0f));
+        exitBtn.setBackground(StudioDrawables.card(ctx, Color.TRANSPARENT, Color.TRANSPARENT, 14f, 0f));
         exitBtn.addView(UiIcons.decorativeImage(ctx, R.drawable.ic_quiet_back, 0xFFE2E6F0, 13.5f),
             new LinearLayout.LayoutParams(dp(13.5f), dp(13.5f)));
         final TextView exitTv = new TextView(ctx);
@@ -1153,7 +1153,7 @@ final class DrawingTabletView extends FrameLayout {
         targetResView.setTextColor(0xFF929CB0);
         targetResView.setMaxLines(1);
         targetResView.setPadding(dp(6f), dp(2f), dp(6f), dp(2f));
-        targetResView.setBackground(StudioDrawables.pill(ctx, 0x12FFFFFF, Color.TRANSPARENT, 0f));
+        targetResView.setBackground(StudioDrawables.card(ctx, 0x12FFFFFF, Color.TRANSPARENT, 10f, 0f));
         final LinearLayout.LayoutParams resLp = new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         resLp.rightMargin = dp(4f);
@@ -1177,7 +1177,7 @@ final class DrawingTabletView extends FrameLayout {
         propSeg.setOrientation(LinearLayout.HORIZONTAL);
         propSeg.setGravity(Gravity.CENTER_VERTICAL);
         propSeg.setPadding(dp(4f), dp(4f), dp(4f), dp(4f));
-        propSeg.setBackground(StudioDrawables.pill(ctx, 0xB3141821, 0x16FFFFFF, 0.6f));
+        propSeg.setBackground(StudioDrawables.card(ctx, 0xB3141821, 0x16FFFFFF, 18f, 0.6f));
 
         propOnBtn = makeSegItem(ctx, "等比");
         propOnBtn.setOnClickListener(v -> {
@@ -1265,9 +1265,10 @@ final class DrawingTabletView extends FrameLayout {
         keysSeg.setOrientation(LinearLayout.HORIZONTAL);
         keysSeg.setGravity(Gravity.CENTER_VERTICAL);
         keysSeg.setPadding(dp(4f), dp(4f), dp(4f), dp(4f));
-        keysSeg.setBackground(StudioDrawables.pill(ctx, 0xB3141821, 0x16FFFFFF, 0.6f));
+        keysSeg.setBackground(StudioDrawables.card(ctx, 0xB3141821, 0x16FFFFFF, 18f, 0.6f));
 
         sideToggleBtn = makeSegItem(ctx, "栏·左");
+        sideToggleBtn.setBackground(StudioDrawables.card(ctx, Color.TRANSPARENT, Color.TRANSPARENT, 14f, 0f));
         sideToggleBtn.setOnClickListener(v -> {
             releaseTransientExpressInputs();
             closeProfilePopover();
@@ -1301,7 +1302,7 @@ final class DrawingTabletView extends FrameLayout {
         custBtn.setOrientation(LinearLayout.HORIZONTAL);
         custBtn.setGravity(Gravity.CENTER_VERTICAL);
         custBtn.setPadding(dp(10f), 0, dp(10f), 0);
-        custBtn.setBackground(StudioDrawables.pill(ctx, Color.TRANSPARENT, Color.TRANSPARENT, 0f));
+        custBtn.setBackground(StudioDrawables.card(ctx, Color.TRANSPARENT, Color.TRANSPARENT, 14f, 0f));
         custBtn.addView(UiIcons.decorativeImage(ctx, R.drawable.ic_quiet_settings, 0xFF9DC0FF, 12.5f),
             new LinearLayout.LayoutParams(dp(12.5f), dp(12.5f)));
         final TextView custTv = new TextView(ctx);
@@ -1329,7 +1330,7 @@ final class DrawingTabletView extends FrameLayout {
         displayBtn.setOrientation(LinearLayout.HORIZONTAL);
         displayBtn.setGravity(Gravity.CENTER_VERTICAL);
         displayBtn.setPadding(dp(12f), 0, dp(13f), 0);
-        displayBtn.setBackground(StudioDrawables.pill(ctx, 0xB3182438, 0x385C92FF, 0.6f));
+        displayBtn.setBackground(StudioDrawables.card(ctx, 0xB3182438, 0x385C92FF, 18f, 0.6f));
         displayBtn.addView(UiIcons.decorativeImage(ctx, R.drawable.ic_quiet_display, 0xFFD6E4FF, 13.5f),
             new LinearLayout.LayoutParams(dp(13.5f), dp(13.5f)));
         final TextView dispTv = new TextView(ctx);
@@ -1376,15 +1377,15 @@ final class DrawingTabletView extends FrameLayout {
 
         propOnBtn.setTypeface(forceProportions ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
         propOnBtn.setTextColor(forceProportions ? Color.WHITE : 0xFF8E97AA);
-        propOnBtn.setBackground(StudioDrawables.pill(
+        propOnBtn.setBackground(StudioDrawables.card(
             ctx, forceProportions ? 0xFF28354E : Color.TRANSPARENT,
-            forceProportions ? 0x30FFFFFF : Color.TRANSPARENT, forceProportions ? 0.6f : 0f));
+            forceProportions ? 0x30FFFFFF : Color.TRANSPARENT, 14f, forceProportions ? 0.6f : 0f));
 
         propOffBtn.setTypeface(!forceProportions ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
         propOffBtn.setTextColor(!forceProportions ? Color.WHITE : 0xFF8E97AA);
-        propOffBtn.setBackground(StudioDrawables.pill(
+        propOffBtn.setBackground(StudioDrawables.card(
             ctx, !forceProportions ? 0xFF28354E : Color.TRANSPARENT,
-            !forceProportions ? 0x30FFFFFF : Color.TRANSPARENT, !forceProportions ? 0.6f : 0f));
+            !forceProportions ? 0x30FFFFFF : Color.TRANSPARENT, 14f, !forceProportions ? 0.6f : 0f));
 
         final boolean isLinearCurve = PressureCurve.MODE_LINEAR.equals(pressureCurveConfig.mode);
         pressureDotView.setBackground(StudioDrawables.circleDot(
@@ -1392,10 +1393,11 @@ final class DrawingTabletView extends FrameLayout {
         UiModels.setTextIfChanged(
             pressureLabelView, "压感 · " + PressureCurve.modeLabel(pressureCurveConfig.mode));
         pressureLabelView.setTextColor(isLinearCurve ? 0xFFD6DCE7 : 0xFF9DC0FF);
-        pressureBtnView.setBackground(StudioDrawables.pill(
+        pressureBtnView.setBackground(StudioDrawables.card(
             ctx,
             isLinearCurve ? 0xB3141821 : 0xB31B2942,
             isLinearCurve ? 0x16FFFFFF : 0x4D60A5FA,
+            18f,
             0.6f));
 
         gestureDotView.setBackground(StudioDrawables.circleDot(
@@ -1403,10 +1405,11 @@ final class DrawingTabletView extends FrameLayout {
         UiModels.setTextIfChanged(
             gestureLabelView, canvasGesturesEnabled ? "手势 · 开" : "手势 · 关");
         gestureLabelView.setTextColor(canvasGesturesEnabled ? 0xFF9DC0FF : 0xFF8E97AA);
-        gestureBtnView.setBackground(StudioDrawables.pill(
+        gestureBtnView.setBackground(StudioDrawables.card(
             ctx,
             canvasGesturesEnabled ? 0xB31B2942 : 0xB3141821,
             canvasGesturesEnabled ? 0x4D60A5FA : 0x16FFFFFF,
+            18f,
             0.6f));
 
         sideToggleBtn.setText(expressKeysOnRight ? "栏·右" : "栏·左");
@@ -1414,8 +1417,8 @@ final class DrawingTabletView extends FrameLayout {
 
         collapseToggleBtn.setText(expressKeysCollapsed ? "展开按键" : "收起");
         collapseToggleBtn.setTextColor(expressKeysCollapsed ? 0xFF9DC0FF : 0xFFD6DCE7);
-        collapseToggleBtn.setBackground(StudioDrawables.pill(
-            ctx, expressKeysCollapsed ? 0xFF243554 : Color.TRANSPARENT, Color.TRANSPARENT, 0f));
+        collapseToggleBtn.setBackground(StudioDrawables.card(
+            ctx, expressKeysCollapsed ? 0xFF243554 : Color.TRANSPARENT, Color.TRANSPARENT, 14f, 0f));
     }
 
     private String targetResolutionLabel() {
@@ -1483,17 +1486,12 @@ final class DrawingTabletView extends FrameLayout {
         pCapLp.bottomMargin = dp(6f);
         rail.addView(profileBtnView, pCapLp);
 
-        // Adaptive ExpressKeys slots container
+        // ExpressKeys slots container (ScrollView with uniform 52dp top-aligned keys)
         sidebarKeysHost = new FrameLayout(ctx);
         sidebarKeysHost.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
             final int h = b - t;
             if (h > 0 && Math.abs(h - sidebarKeysHeightPx) >= 2) {
-                final boolean wasScroll = shouldScrollSidebarKeys();
                 sidebarKeysHeightPx = h;
-                final boolean nowScroll = shouldScrollSidebarKeys();
-                if (wasScroll != nowScroll) {
-                    v.post(this::rebuildSidebarSlots);
-                }
             }
         });
         final LinearLayout.LayoutParams hostLp = new LinearLayout.LayoutParams(
@@ -1526,7 +1524,7 @@ final class DrawingTabletView extends FrameLayout {
 
         final FrameLayout settingsBtn = new FrameLayout(ctx);
         settingsBtn.setContentDescription("自定义快捷键方案");
-        settingsBtn.setBackground(StudioDrawables.card(ctx, 0xFF1E2430, 0x14FFFFFF, 9f, 0.6f));
+        settingsBtn.setBackground(StudioDrawables.card(ctx, 0xFF1E2430, 0x14FFFFFF, 10f, 0.6f));
         settingsBtn.addView(UiIcons.decorativeImage(ctx, R.drawable.ic_quiet_settings, 0xFFCBD1DD, 13.5f),
             new FrameLayout.LayoutParams(dp(13.5f), dp(13.5f), Gravity.CENTER));
         UiModels.attachPressScale(settingsBtn);
@@ -1540,7 +1538,11 @@ final class DrawingTabletView extends FrameLayout {
 
     private boolean shouldScrollSidebarKeys() {
         final int count = activeProfile().keys.size();
-        return count > 8 || (sidebarKeysHeightPx > 0 && sidebarKeysHeightPx < count * dp(46f));
+        if (count <= 0) {
+            return false;
+        }
+        final int contentHeightPx = count * dp(52f) + Math.max(0, count - 1) * dp(6f);
+        return sidebarKeysHeightPx > 0 && contentHeightPx > sidebarKeysHeightPx;
     }
 
     private void syncSidebarHeaderFooterVisuals() {
@@ -1557,12 +1559,7 @@ final class DrawingTabletView extends FrameLayout {
         editModeBtn.setTextColor(editMode ? Color.WHITE : 0xFFC4CCD9);
         editModeBtn.setBackground(StudioDrawables.card(
             ctx, editMode ? 0xFF2E7BFF : 0xFF1E2430,
-            editMode ? 0x669CFF00 | 0xFF000000 : 0x14FFFFFF, 9f, 0.6f));
-        // Clean translucent blue border on active editMode (#669CFF -> 0x6699C2FF)
-        if (editMode) {
-            editModeBtn.setBackground(StudioDrawables.card(
-                ctx, 0xFF2E7BFF, 0x66669CFF, 9f, 0.6f));
-        }
+            editMode ? 0x66669CFF : 0x14FFFFFF, 10f, 0.6f));
     }
 
     @SuppressLint("ClickableViewAccessibility")
@@ -1574,7 +1571,6 @@ final class DrawingTabletView extends FrameLayout {
 
         final TabletExpressKeys.Profile profile = activeProfile();
         final List<TabletExpressKeys.KeySlot> keys = profile.keys;
-        final boolean scrollable = shouldScrollSidebarKeys();
 
         final LinearLayout listCol = new LinearLayout(ctx);
         listCol.setOrientation(LinearLayout.VERTICAL);
@@ -1588,36 +1584,27 @@ final class DrawingTabletView extends FrameLayout {
                 return true;
             });
 
-            final LinearLayout.LayoutParams kLp;
-            if (scrollable) {
-                kLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(50f));
-            } else {
-                kLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
-            }
+            final LinearLayout.LayoutParams kLp =
+                new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(52f));
             if (i + 1 < keys.size()) {
                 kLp.bottomMargin = dp(6f);
             }
             listCol.addView(keyBtn, kLp);
         }
 
-        if (scrollable) {
-            final ScrollView sv = new ScrollView(ctx);
-            sv.setVerticalScrollBarEnabled(false);
-            sv.addView(listCol, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-            sidebarKeysHost.addView(sv, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        } else {
-            sidebarKeysHost.addView(listCol, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        }
+        final ScrollView sv = new ScrollView(ctx);
+        sv.setVerticalScrollBarEnabled(false);
+        sv.addView(listCol, new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        sidebarKeysHost.addView(sv, new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
         syncSidebarHeaderFooterVisuals();
         refreshAllSlotVisuals();
     }
 
     private FrameLayout buildExpressKeyButton(Context ctx, TabletExpressKeys.KeySlot slot) {
-        final BoundedKeyCapFrame btn = new BoundedKeyCapFrame(ctx);
+        final FrameLayout btn = new FrameLayout(ctx);
 
         final LinearLayout inner = new LinearLayout(ctx);
         inner.setOrientation(LinearLayout.VERTICAL);
@@ -1669,24 +1656,6 @@ final class DrawingTabletView extends FrameLayout {
 
         slotVisualMap.put(slot.id, new SlotVisualRefs(btn, lbl, editGlyph, sub, repeatDot));
         return btn;
-    }
-
-    private final class BoundedKeyCapFrame extends FrameLayout {
-        BoundedKeyCapFrame(Context context) {
-            super(context);
-        }
-
-        @Override
-        protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
-            if (MeasureSpec.getMode(heightMeasureSpec) == MeasureSpec.AT_MOST
-                    || MeasureSpec.getMode(heightMeasureSpec) == MeasureSpec.EXACTLY) {
-                final int rawH = MeasureSpec.getSize(heightMeasureSpec);
-                final int clamped = Math.min(dp(74f), Math.max(dp(40f), rawH));
-                heightMeasureSpec = MeasureSpec.makeMeasureSpec(clamped, MeasureSpec.getMode(heightMeasureSpec));
-            }
-            setMinimumHeight(dp(40f));
-            super.onMeasure(widthMeasureSpec, heightMeasureSpec);
-        }
     }
 
     private boolean isExpressKeyActive(TabletExpressKeys.KeySlot slot) {

@@ -848,7 +848,11 @@ export struct DrawingTabletView {
 
   private shouldScrollSidebarKeys(): boolean {
     const count: number = this.activeProfile().keys.length;
-    return count > 8 || this.sidebarKeysHeightVp < count * 46;
+    if (count <= 0) {
+      return false;
+    }
+    const contentHeightVp: number = count * 52 + (count - 1) * 6;
+    return this.sidebarKeysHeightVp > 0 && contentHeightVp > this.sidebarKeysHeightVp;
   }
 
   private frameCornerColor(): string {
@@ -862,7 +866,7 @@ export struct DrawingTabletView {
   }
 
   @Builder
-  private expressKeyButton(slot: ExpressKeySlot, index: number, scrollable: boolean) {
+  private expressKeyButton(slot: ExpressKeySlot, index: number) {
     Stack({ alignContent: Alignment.TopEnd }) {
       Column({ space: 2 }) {
         Row({ space: 3 }) {
@@ -917,10 +921,9 @@ export struct DrawingTabletView {
       }
     }
     .width('100%')
-    .height(scrollable ? 50 : undefined)
-    .layoutWeight(scrollable ? 0 : 1)
-    .constraintSize(scrollable ? {} : { minHeight: 40, maxHeight: 74 })
+    .height(52)
     .borderRadius(10)
+    .clip(true)
     .backgroundColor(this.keycapBackground(slot))
     .border({
       width: this.isExpressKeyActive(slot) || this.editMode ? 0.8 : 0.6,
@@ -972,6 +975,7 @@ export struct DrawingTabletView {
       .width('100%')
       .height(31)
       .borderRadius(10)
+      .clip(true)
       .backgroundColor(this.profilePopoverOpen ? '#243659' : '#1E2430')
       .border({
         width: 0.6,
@@ -984,42 +988,24 @@ export struct DrawingTabletView {
         this.profilePopoverOpen = !this.profilePopoverOpen;
       })
 
-      // Adaptive ExpressKeys slot area
-      Stack() {
-        if (this.shouldScrollSidebarKeys()) {
-          Scroll() {
-            Column({ space: 6 }) {
-              ForEach(
-                this.activeProfile().keys,
-                (slot: ExpressKeySlot, index: number) => {
-                  this.expressKeyButton(slot, index, true)
-                },
-                (slot: ExpressKeySlot, index: number) => `${this.activeProfile().id}_${index}_${slot.id}_${slot.label}_${slot.actionType}_${slot.usePrimaryMod ? 1 : 0}_${slot.modMask}_${slot.hidUsage}_${slot.repeatOnHold ? 1 : 0}_${slot.winOverride !== undefined ? 1 : 0}`
-              )
-            }
-            .width('100%')
-          }
-          .width('100%')
-          .height('100%')
-          .align(Alignment.Top)
-          .edgeEffect(EdgeEffect.Spring)
-          .scrollBar(BarState.Off)
-        } else {
-          Column({ space: 6 }) {
-            ForEach(
-              this.activeProfile().keys,
-              (slot: ExpressKeySlot, index: number) => {
-                this.expressKeyButton(slot, index, false)
-              },
-              (slot: ExpressKeySlot, index: number) => `${this.activeProfile().id}_${index}_${slot.id}_${slot.label}_${slot.actionType}_${slot.usePrimaryMod ? 1 : 0}_${slot.modMask}_${slot.hidUsage}_${slot.repeatOnHold ? 1 : 0}_${slot.winOverride !== undefined ? 1 : 0}`
-            )
-          }
-          .width('100%')
-          .height('100%')
+      // Fixed-height (52 vp) top-aligned ExpressKeys slot list inside unified Scroll container
+      Scroll() {
+        Column({ space: 6 }) {
+          ForEach(
+            this.activeProfile().keys,
+            (slot: ExpressKeySlot, index: number) => {
+              this.expressKeyButton(slot, index)
+            },
+            (slot: ExpressKeySlot, index: number) => `${this.activeProfile().id}_${index}_${slot.id}_${slot.label}_${slot.actionType}_${slot.usePrimaryMod ? 1 : 0}_${slot.modMask}_${slot.hidUsage}_${slot.repeatOnHold ? 1 : 0}_${slot.winOverride !== undefined ? 1 : 0}`
+          )
         }
+        .width('100%')
       }
       .width('100%')
       .layoutWeight(1)
+      .align(Alignment.Top)
+      .edgeEffect(EdgeEffect.Spring)
+      .scrollBar(BarState.Off)
       .onAreaChange((_oldVal: Area, newVal: Area) => {
         const h: number = Number(newVal.height);
         if (Number.isFinite(h) && h > 0) {
@@ -1038,7 +1024,8 @@ export struct DrawingTabletView {
         }
         .layoutWeight(1)
         .height(29)
-        .borderRadius(9)
+        .borderRadius(10)
+        .clip(true)
         .backgroundColor(this.editMode ? '#2E7BFF' : '#1E2430')
         .border({ width: 0.6, color: this.editMode ? '#669CFF' : '#14FFFFFF' })
         .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
@@ -1053,7 +1040,8 @@ export struct DrawingTabletView {
         }
         .width(30)
         .height(29)
-        .borderRadius(9)
+        .borderRadius(10)
+        .clip(true)
         .backgroundColor('#1E2430')
         .border({ width: 0.6, color: '#14FFFFFF' })
         .accessibilityText('自定义快捷键方案')
@@ -1066,6 +1054,7 @@ export struct DrawingTabletView {
     .height('100%')
     .padding(6)
     .borderRadius(16)
+    .clip(true)
     .backgroundColor('#A8131720')
     .backgroundBlurStyle(BlurStyle.BACKGROUND_THIN, {
       colorMode: ThemeColorMode.DARK,
@@ -1103,6 +1092,8 @@ export struct DrawingTabletView {
         .width('100%')
         .height('100%')
         .backgroundColor('#01000000')
+        .hitTestBehavior(HitTestMode.Block)
+        .onHover(() => {})
         .onClick(() => {
           this.profilePopoverOpen = false;
         })
@@ -1238,6 +1229,8 @@ export struct DrawingTabletView {
           -4
         )
       )
+      .onHover(() => {})
+      .onClick(() => {})
     }
     .width('100%')
     .height('100%')
@@ -1259,7 +1252,8 @@ export struct DrawingTabletView {
         }
         .height(28)
         .padding({ left: 8, right: 9 })
-        .borderRadius(999)
+        .borderRadius(14)
+        .clip(true)
         .backgroundColor(this.pressedToolbarId === 'exit' ? '#24FFFFFF' : Color.Transparent)
         .scale({
           x: this.pressedToolbarId === 'exit' ? 0.96 : 1,
@@ -1298,7 +1292,8 @@ export struct DrawingTabletView {
             .fontFeature('"tnum" 1')
             .fontColor('#929CB0')
             .padding({ left: 6, right: 6, top: 2, bottom: 2 })
-            .borderRadius(999)
+            .borderRadius(10)
+            .clip(true)
             .backgroundColor('#12FFFFFF')
         }
         .alignItems(VerticalAlign.Center)
@@ -1306,7 +1301,8 @@ export struct DrawingTabletView {
       }
       .height(36)
       .padding({ left: 4, right: 8 })
-      .borderRadius(999)
+      .borderRadius(18)
+      .clip(true)
       .backgroundColor('#B3141821')
       .backgroundBlurStyle(BlurStyle.BACKGROUND_THIN, {
         colorMode: ThemeColorMode.DARK,
@@ -1333,7 +1329,8 @@ export struct DrawingTabletView {
             }
             .height(28)
             .padding({ left: 10, right: 10 })
-            .borderRadius(999)
+            .borderRadius(14)
+            .clip(true)
             .backgroundColor(this.forceProportions ? '#28354E' : Color.Transparent)
             .border({
               width: this.forceProportions ? 0.6 : 0,
@@ -1362,7 +1359,8 @@ export struct DrawingTabletView {
             }
             .height(28)
             .padding({ left: 10, right: 10 })
-            .borderRadius(999)
+            .borderRadius(14)
+            .clip(true)
             .backgroundColor(!this.forceProportions ? '#28354E' : Color.Transparent)
             .border({
               width: !this.forceProportions ? 0.6 : 0,
@@ -1384,7 +1382,8 @@ export struct DrawingTabletView {
           }
           .height(36)
           .padding(4)
-          .borderRadius(999)
+          .borderRadius(18)
+          .clip(true)
           .backgroundColor('#B3141821')
           .backgroundBlurStyle(BlurStyle.BACKGROUND_THIN, {
             colorMode: ThemeColorMode.DARK,
@@ -1395,24 +1394,23 @@ export struct DrawingTabletView {
           .flexShrink(0)
           .alignItems(VerticalAlign.Center)
 
-          // Pressure Curve Button Capsule
-          Button({ type: ButtonType.Normal }) {
-            Row({ space: 5 }) {
-              Row()
-                .width(6)
-                .height(6)
-                .borderRadius(99)
-                .backgroundColor(this.pressureCurveConfig.mode === 'linear' ? '#6F798E' : '#3D82FF')
-              Text(`压感 · ${pressureCurveModeLabel(this.pressureCurveConfig.mode)}`)
-                .fontSize(11.5)
-                .fontWeight(FontWeight.Medium)
-                .fontColor(this.pressureCurveConfig.mode === 'linear' ? '#D6DCE7' : '#9DC0FF')
-                .maxLines(1)
-            }
+          // Pressure Curve Button Capsule (Row container avoids Button.Normal blur radius clipping bug)
+          Row({ space: 5 }) {
+            Row()
+              .width(6)
+              .height(6)
+              .borderRadius(99)
+              .backgroundColor(this.pressureCurveConfig.mode === 'linear' ? '#6F798E' : '#3D82FF')
+            Text(`压感 · ${pressureCurveModeLabel(this.pressureCurveConfig.mode)}`)
+              .fontSize(11.5)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(this.pressureCurveConfig.mode === 'linear' ? '#D6DCE7' : '#9DC0FF')
+              .maxLines(1)
           }
           .height(36)
           .padding({ left: 11, right: 12 })
-          .borderRadius(999)
+          .borderRadius(18)
+          .clip(true)
           .backgroundColor(
             this.pressedToolbarId === 'pressure'
               ? '#CC223659'
@@ -1427,33 +1425,34 @@ export struct DrawingTabletView {
             width: 0.6,
             color: this.pressureCurveConfig.mode === 'linear' ? '#16FFFFFF' : '#4D60A5FA'
           })
+          .alignItems(VerticalAlign.Center)
           .flexShrink(0)
           .scale({
             x: this.pressedToolbarId === 'pressure' ? 0.96 : 1,
             y: this.pressedToolbarId === 'pressure' ? 0.96 : 1
           })
           .animation(responsiveSpringAnimateParam(this.reduceMotion, 0.18, 0.92))
+          .accessibilityText(`压感曲线：${pressureCurveModeLabel(this.pressureCurveConfig.mode)}`)
           .onTouch((event: TouchEvent) => this.handleToolbarTouch('pressure', event))
           .onClick(() => this.openPressureModal())
 
           // Canvas Gestures Quick Toggle Capsule
-          Button({ type: ButtonType.Normal }) {
-            Row({ space: 5 }) {
-              Row()
-                .width(6)
-                .height(6)
-                .borderRadius(99)
-                .backgroundColor(this.canvasGesturesEnabled ? '#3D82FF' : '#6F798E')
-              Text(this.canvasGesturesEnabled ? '手势 · 开' : '手势 · 关')
-                .fontSize(11.5)
-                .fontWeight(FontWeight.Medium)
-                .fontColor(this.canvasGesturesEnabled ? '#9DC0FF' : '#8E97AA')
-                .maxLines(1)
-            }
+          Row({ space: 5 }) {
+            Row()
+              .width(6)
+              .height(6)
+              .borderRadius(99)
+              .backgroundColor(this.canvasGesturesEnabled ? '#3D82FF' : '#6F798E')
+            Text(this.canvasGesturesEnabled ? '手势 · 开' : '手势 · 关')
+              .fontSize(11.5)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(this.canvasGesturesEnabled ? '#9DC0FF' : '#8E97AA')
+              .maxLines(1)
           }
           .height(36)
           .padding({ left: 11, right: 12 })
-          .borderRadius(999)
+          .borderRadius(18)
+          .clip(true)
           .backgroundColor(
             this.pressedToolbarId === 'gesture'
               ? '#CC223659'
@@ -1468,12 +1467,14 @@ export struct DrawingTabletView {
             width: 0.6,
             color: this.canvasGesturesEnabled ? '#4D60A5FA' : '#16FFFFFF'
           })
+          .alignItems(VerticalAlign.Center)
           .flexShrink(0)
           .scale({
             x: this.pressedToolbarId === 'gesture' ? 0.96 : 1,
             y: this.pressedToolbarId === 'gesture' ? 0.96 : 1
           })
           .animation(responsiveSpringAnimateParam(this.reduceMotion, 0.18, 0.92))
+          .accessibilityText(this.canvasGesturesEnabled ? '关闭画布双指手势' : '开启画布双指手势')
           .onTouch((event: TouchEvent) => this.handleToolbarTouch('gesture', event))
           .onClick(() => {
             this.canvasGesturesEnabled = !this.canvasGesturesEnabled;
@@ -1491,7 +1492,8 @@ export struct DrawingTabletView {
             }
             .height(28)
             .padding({ left: 10, right: 10 })
-            .borderRadius(999)
+            .borderRadius(14)
+            .clip(true)
             .backgroundColor(this.pressedToolbarId === 'side' ? '#20FFFFFF' : Color.Transparent)
             .scale({
               x: this.pressedToolbarId === 'side' ? 0.96 : 1,
@@ -1515,7 +1517,8 @@ export struct DrawingTabletView {
             }
             .height(28)
             .padding({ left: 10, right: 10 })
-            .borderRadius(999)
+            .borderRadius(14)
+            .clip(true)
             .backgroundColor(
               this.pressedToolbarId === 'collapse'
                 ? '#20FFFFFF'
@@ -1547,7 +1550,8 @@ export struct DrawingTabletView {
             }
             .height(28)
             .padding({ left: 10, right: 10 })
-            .borderRadius(999)
+            .borderRadius(14)
+            .clip(true)
             .backgroundColor(this.pressedToolbarId === 'customize' ? '#24FFFFFF' : Color.Transparent)
             .scale({
               x: this.pressedToolbarId === 'customize' ? 0.96 : 1,
@@ -1559,7 +1563,8 @@ export struct DrawingTabletView {
           }
           .height(36)
           .padding(4)
-          .borderRadius(999)
+          .borderRadius(18)
+          .clip(true)
           .backgroundColor('#B3141821')
           .backgroundBlurStyle(BlurStyle.BACKGROUND_THIN, {
             colorMode: ThemeColorMode.DARK,
@@ -1571,19 +1576,18 @@ export struct DrawingTabletView {
           .alignItems(VerticalAlign.Center)
 
           // Switch Back to Display Mode
-          Button({ type: ButtonType.Normal }) {
-            Row({ space: 5 }) {
-              StudioGlyph({ name: 'display', glyphSize: 13.5, color: '#D6E4FF' })
-              Text('切回副屏')
-                .fontSize(11.5)
-                .fontWeight(FontWeight.Medium)
-                .fontColor('#D6E4FF')
-                .maxLines(1)
-            }
+          Row({ space: 5 }) {
+            StudioGlyph({ name: 'display', glyphSize: 13.5, color: '#D6E4FF' })
+            Text('切回副屏')
+              .fontSize(11.5)
+              .fontWeight(FontWeight.Medium)
+              .fontColor('#D6E4FF')
+              .maxLines(1)
           }
           .height(36)
           .padding({ left: 12, right: 13 })
-          .borderRadius(999)
+          .borderRadius(18)
+          .clip(true)
           .backgroundColor(this.pressedToolbarId === 'display' ? '#CC223659' : '#B3182438')
           .backgroundBlurStyle(BlurStyle.BACKGROUND_THIN, {
             colorMode: ThemeColorMode.DARK,
@@ -1591,12 +1595,14 @@ export struct DrawingTabletView {
             scale: 0.85
           })
           .border({ width: 0.6, color: '#385C92FF' })
+          .alignItems(VerticalAlign.Center)
           .flexShrink(0)
           .scale({
             x: this.pressedToolbarId === 'display' ? 0.96 : 1,
             y: this.pressedToolbarId === 'display' ? 0.96 : 1
           })
           .animation(responsiveSpringAnimateParam(this.reduceMotion, 0.18, 0.92))
+          .accessibilityText('切回副屏')
           .onTouch((event: TouchEvent) => this.handleToolbarTouch('display', event))
           .onClick(() => {
             this.releaseAllInputs();

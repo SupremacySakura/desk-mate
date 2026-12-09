@@ -533,6 +533,9 @@ struct Index {
         const remainingMs: number = Math.max(50, (lastActivity + CANVAS_GESTURE_STYLUS_WINDOW_MS + 40) - nowMs);
         this.displayGestureGateTimer = setTimeout(() => {
           this.displayGestureGateTimer = -1;
+          if (this.isDisappeared) {
+            return;
+          }
           this.syncDisplayGestureGate();
         }, remainingMs);
       }
@@ -1568,6 +1571,9 @@ struct Index {
   aboutToDisappear(): void {
     this.isDisappeared = true;
     this.clearAutoRotateTimer();
+    this.clearDisplayGestureGateTimer();
+    this.clearDisplayGestureToastTimer();
+    this.displayGestureToastVisible = false;
     this.clearKeyboardReconnectState();
     this.backgroundAudioKeeper.dispose(this.resolveAbilityContext());
     if (this.mainWindow !== undefined) {

@@ -2016,6 +2016,89 @@ void test_windows_drawing_tablet_trackpad_and_pen_isolation() {
   CHECK(native_sink.native_reset_called);
 }
 
+void test_windows_pen_hover_exit_and_cancel_preserve_cursor() {
+  using namespace deskmate::protocol;
+  using namespace deskmate::windows;
+
+  // 1. PT_PEN mode: HoverExit & Cancel with bogus (0, 0) reuse last_cursor_x_/y_.
+  {
+    MockTouchSink sink;
+    sink.pen_available = true;
+    InputInjector inj({100, 200, 1000, 800}, &sink,
+                      TouchInputMode::CompatibleGestures);
+
+    PenInputEvent hover{};
+    hover.phase = PenPhase::HoverMove;
+    hover.flags = kPenFlagInRange;
+    hover.x = 0.6F;
+    hover.y = 0.4F;
+    CHECK(inj.inject_pen(hover));
+    CHECK(sink.pen_samples.size() == 1U);
+    CHECK(sink.pen_samples[0].screen_x == 700);
+    CHECK(sink.pen_samples[0].screen_y == 520);
+
+    PenInputEvent exit_ev{};
+    exit_ev.phase = PenPhase::HoverExit;
+    exit_ev.x = 0.0F;
+    exit_ev.y = 0.0F;
+    CHECK(inj.inject_pen(exit_ev));
+    CHECK(sink.pen_samples.size() == 2U);
+    CHECK(sink.pen_samples[1].phase == PenPhase::HoverExit);
+    CHECK(sink.pen_samples[1].screen_x == 700);
+    CHECK(sink.pen_samples[1].screen_y == 520);
+
+    PenInputEvent down{};
+    down.phase = PenPhase::Down;
+    down.flags = kPenFlagInRange | kPenFlagTipDown;
+    down.x = 0.6F;
+    down.y = 0.4F;
+    down.pressure = 0.7F;
+    CHECK(inj.inject_pen(down));
+    CHECK(inj.inject_pen(exit_ev));
+    CHECK(sink.pen_samples.size() == 5U);
+    CHECK(sink.pen_samples[3].phase == PenPhase::Up);
+    CHECK(sink.pen_samples[3].screen_x == 700);
+    CHECK(sink.pen_samples[3].screen_y == 520);
+    CHECK(sink.pen_samples[4].phase == PenPhase::HoverExit);
+    CHECK(sink.pen_samples[4].screen_x == 700);
+    CHECK(sink.pen_samples[4].screen_y == 520);
+
+    CHECK(inj.inject_pen(down));
+    PenInputEvent cancel_ev{};
+    cancel_ev.phase = PenPhase::Cancel;
+    cancel_ev.x = 0.0F;
+    cancel_ev.y = 0.0F;
+    CHECK(inj.inject_pen(cancel_ev));
+    CHECK(sink.pen_samples.back().phase == PenPhase::Cancel);
+    CHECK(sink.pen_samples.back().screen_x == 700);
+    CHECK(sink.pen_samples.back().screen_y == 520);
+  }
+
+  // 2. Fallback mouse mode: HoverExit with (0, 0) releases LeftUp at (700, 520).
+  {
+    MockTouchSink sink;
+    sink.pen_available = false;
+    InputInjector inj({100, 200, 1000, 800}, &sink,
+                      TouchInputMode::CompatibleGestures);
+    PenInputEvent down{};
+    down.phase = PenPhase::Down;
+    down.flags = kPenFlagInRange | kPenFlagTipDown;
+    down.x = 0.6F;
+    down.y = 0.4F;
+    CHECK(inj.inject_pen(down));
+
+    PenInputEvent exit_ev{};
+    exit_ev.phase = PenPhase::HoverExit;
+    exit_ev.x = 0.0F;
+    exit_ev.y = 0.0F;
+    CHECK(inj.inject_pen(exit_ev));
+    CHECK(sink.mouse_events.size() == 2U);
+    CHECK(sink.mouse_events[1].first == MouseActionKind::LeftUp);
+    CHECK(sink.mouse_events[1].second.first == 700);
+    CHECK(sink.mouse_events[1].second.second == 520);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -2050,6 +2133,7 @@ int main() {
   test_windows_pen_input_injection_bypasses_touch_modes();
   test_windows_pen_state_machine_fallback_and_mirror_cache();
   test_windows_drawing_tablet_trackpad_and_pen_isolation();
+  test_windows_pen_hover_exit_and_cancel_preserve_cursor();
   if (failures != 0) {
     return 1;
   }

@@ -1359,7 +1359,9 @@ export struct ExpressKeysEditorModal {
         .width('100%')
         .height('100%')
         .backgroundColor('#8C000000')
+        .hitTestBehavior(HitTestMode.Block)
         .transition(backdropScrimTransition(this.reduceMotion))
+        .onHover(() => {})
         .onClick(() => this.closeModal())
 
       // Centered Dark Translucent Modal Card
@@ -1422,6 +1424,7 @@ export struct ExpressKeysEditorModal {
       .border({ width: 0.7, color: '#1AFFFFFF' })
       .shadow({ radius: 32, color: '#77000000', offsetX: 0, offsetY: 14 })
       .transition(modalScaleTransition(this.reduceMotion))
+      .onHover(() => {})
       .onClick(() => {
         // Absorb clicks inside modal card so scrim doesn't close it
       })

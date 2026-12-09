@@ -154,7 +154,8 @@ inline constexpr std::uint16_t kPenFlagDrawingTabletSurface = 0x0020;
 func postTabletProximity(
     entering: Bool,
     isEraser: Bool,
-    deviceID: UInt64
+    deviceID: UInt64,
+    at point: CGPoint
 )
 
 func postTabletPoint(
@@ -307,7 +308,7 @@ func postTabletPoint(
     - **全部场景可重命名与显眼新增场景体验**：
       - **全部场景支持重命名（含 3 套内置方案）**：取消 `isBuiltIn` 对重命名的限制，用户可将「通用绘画」等内置方案直接改名为「Photoshop」「Krita」等并持久化；点击单方案恢复默认时还原该内置方案的名称与按键，点击「重置全部内置方案（保留自定义方案）」时仅重置 3 套内置方案的名称与按键，完整保留用户自建的自定义方案。
       - **显眼「+ 新增场景」入口**：侧栏快速切换 Popover 与编辑器顶部方案栏均提供醒目的「+ 新增场景」入口（支持最多 `MAX_EXPRESS_KEY_PROFILES = 12` 套并实时显示计数）；在编辑器中可清晰选择「空白场景」（1 个起始按键，从零自定义）或「基于当前方案复制」，创建后自动切换至新场景并立即展开并聚焦重命名输入框，方便第一时间命名（如 `Blender`、`CSP`）。
-      - **交互与编辑器**：侧栏底部提供「编辑模式」（开启后轻点侧栏任意按键直接编辑该键）与设置按钮；居中深色编辑弹窗提供槽位列表与分组可视化按键选择面板（常用与导航、常用符号、A–Z、0–9、F1–F12 及按住模式修饰键，点选即绑定），分段选择器支持弹簧切换动画并实时预览当前主机快捷键标签；≤8 键等分自适应排布，>8 键或窄屏时平滑滚动。
+      - **交互与编辑器**：侧栏底部提供「编辑模式」（开启后轻点侧栏任意按键直接编辑该键）与设置按钮；居中深色编辑弹窗提供槽位列表与分组可视化按键选择面板（常用与导航、常用符号、A–Z、0–9、F1–F12 及按住模式修饰键，点选即绑定），分段选择器支持弹簧切换动画并实时预览当前主机快捷键标签；全方案统一固定按键高度（`52 vp/dp`）、顶部起排，超出可视高度自动平滑滚动。
     - **本地持久化（`Index.ets` `PersistentStorage`）**：持久化当前方案（含内置方案自定义名称）与全部自定义配置 JSON（`deskMateTabletExpressKeysConfig`，含 `schemaVersion = 1` 与严格反序列化容错校验），以及数位板 UI 偏好（`deskMateTabletForceProportions`、`deskMateTabletExpressKeysOnRight`、`deskMateTabletExpressKeysCollapsed`）。
 
 - **N-API 桥接（`entry/src/main/cpp/device_engine.{hpp,cpp}`）**：

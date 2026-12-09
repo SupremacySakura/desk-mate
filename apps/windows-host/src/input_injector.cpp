@@ -957,10 +957,16 @@ bool InputInjector::inject_pen(const deskmate::protocol::PenInputEvent& event) {
 
   int sx = 0;
   int sy = 0;
-  map_point(event.x, event.y, sx, sy);
-  last_cursor_x_ = sx;
-  last_cursor_y_ = sy;
-  has_last_cursor_ = true;
+  if ((event.phase == PenPhase::HoverExit || event.phase == PenPhase::Cancel) &&
+      has_last_cursor_) {
+    sx = last_cursor_x_;
+    sy = last_cursor_y_;
+  } else {
+    map_point(event.x, event.y, sx, sy);
+    last_cursor_x_ = sx;
+    last_cursor_y_ = sy;
+    has_last_cursor_ = true;
+  }
 
   PenContactSample sample{};
   sample.phase = event.phase;

@@ -100,6 +100,45 @@ export function computeTabletActiveRect(
   };
 }
 
+export const PEN_UP_JUMP_THRESHOLD_NORM: number = 0.08;
+export const PEN_UP_ORIGIN_SNAP_THRESHOLD_NORM: number = 0.02;
+const PEN_ORIGIN_EPS_NORM: number = 1e-4;
+
+export interface ResolvedPenNorm {
+  nx: number;
+  ny: number;
+  reusedLast: boolean;
+}
+
+export function resolvePenPhaseNorm(
+  phase: number,
+  rawNx: number,
+  rawNy: number,
+  lastNormX: number,
+  lastNormY: number,
+  penDown: boolean,
+  hasValidLastNorm: boolean
+): ResolvedPenNorm {
+  const safeLastX: number = clamp01(lastNormX);
+  const safeLastY: number = clamp01(lastNormY);
+  if (phase === PEN_PHASE_HOVER_EXIT || phase === PEN_PHASE_CANCEL) {
+    return { nx: safeLastX, ny: safeLastY, reusedLast: true };
+  }
+  const clampedX: number = clamp01(rawNx);
+  const clampedY: number = clamp01(rawNy);
+  if (phase === PEN_PHASE_UP && penDown && hasValidLastNorm) {
+    const dist: number = Math.hypot(clampedX - safeLastX, clampedY - safeLastY);
+    const isOriginSnap: boolean =
+      clampedX <= PEN_ORIGIN_EPS_NORM &&
+      clampedY <= PEN_ORIGIN_EPS_NORM &&
+      dist > PEN_UP_ORIGIN_SNAP_THRESHOLD_NORM;
+    if (dist > PEN_UP_JUMP_THRESHOLD_NORM || isOriginSnap) {
+      return { nx: safeLastX, ny: safeLastY, reusedLast: true };
+    }
+  }
+  return { nx: clampedX, ny: clampedY, reusedLast: false };
+}
+
 export class PenInputRouter {
   private penInRange: boolean = false;
   private penDown: boolean = false;
@@ -107,6 +146,7 @@ export class PenInputRouter {
   private lastStylusActivityMs: number = -1;
   private lastNormX: number = 0.5;
   private lastNormY: number = 0.5;
+  private hasValidLastNorm: boolean = false;
   private softwareEraser: boolean = false;
   private softwareBarrelSecondary: boolean = false;
   private pressureCurve: PressureCurve = new PressureCurve();
@@ -172,17 +212,48 @@ export class PenInputRouter {
     if (surfaceRect.widthVp <= 0 || surfaceRect.heightVp <= 0) {
       return true;
     }
-    const touches: Array<TouchObject> = event.touches;
-    if (touches === undefined || touches.length === 0) {
-      return true;
+
+    let phase: number = PEN_PHASE_MOVE;
+    if (event.type === TouchType.Down) {
+      phase = PEN_PHASE_DOWN;
+    } else if (event.type === TouchType.Move) {
+      phase = PEN_PHASE_MOVE;
+    } else if (event.type === TouchType.Up) {
+      phase = PEN_PHASE_UP;
+    } else {
+      phase = PEN_PHASE_CANCEL;
     }
-    const primary: TouchObject = touches[0];
-    const localX: number = primary.x;
-    const localY: number = primary.y;
-    const nx: number = clamp01((localX - surfaceRect.leftVp) / surfaceRect.widthVp);
-    const ny: number = clamp01((localY - surfaceRect.topVp) / surfaceRect.heightVp);
-    this.lastNormX = nx;
-    this.lastNormY = ny;
+
+    let rawNx: number = this.lastNormX;
+    let rawNy: number = this.lastNormY;
+    if (phase !== PEN_PHASE_CANCEL) {
+      const touches: Array<TouchObject> = event.touches;
+      if (touches === undefined || touches.length === 0) {
+        return true;
+      }
+      const primary: TouchObject = touches[0];
+      rawNx = clamp01((primary.x - surfaceRect.leftVp) / surfaceRect.widthVp);
+      rawNy = clamp01((primary.y - surfaceRect.topVp) / surfaceRect.heightVp);
+    }
+
+    const resolved: ResolvedPenNorm = resolvePenPhaseNorm(
+      phase,
+      rawNx,
+      rawNy,
+      this.lastNormX,
+      this.lastNormY,
+      this.penDown,
+      this.hasValidLastNorm
+    );
+    const nx: number = resolved.nx;
+    const ny: number = resolved.ny;
+    if (!resolved.reusedLast) {
+      this.lastNormX = nx;
+      this.lastNormY = ny;
+      this.hasValidLastNorm = true;
+    }
+    const feedbackX: number = surfaceRect.leftVp + nx * surfaceRect.widthVp;
+    const feedbackY: number = surfaceRect.topVp + ny * surfaceRect.heightVp;
 
     const isRubber: boolean = isRubberSourceTool(event.sourceTool) || this.softwareEraser;
     const rawPressure: number = clamp01(event.pressure !== undefined ? event.pressure : 0.5);
@@ -191,7 +262,6 @@ export class PenInputRouter {
     const rawTwist: number = event.rollAngle !== undefined ? event.rollAngle : 0;
     const twist: number = Number.isFinite(rawTwist) ? (((rawTwist % 360) + 360) % 360) : 0;
 
-    let phase: number = PEN_PHASE_MOVE;
     let flags: number = PEN_FLAG_IN_RANGE;
     if (isDrawingTabletSurface) {
       flags |= PEN_FLAG_DRAWING_TABLET_SURFACE;
@@ -205,23 +275,15 @@ export class PenInputRouter {
 
     const nowMs: number = Date.now();
     this.lastStylusActivityMs = nowMs;
-    if (event.type === TouchType.Down) {
-      phase = PEN_PHASE_DOWN;
+    if (phase === PEN_PHASE_DOWN || phase === PEN_PHASE_MOVE) {
       flags |= PEN_FLAG_TIP_DOWN;
       this.penInRange = true;
       this.penDown = true;
-    } else if (event.type === TouchType.Move) {
-      phase = PEN_PHASE_MOVE;
-      flags |= PEN_FLAG_TIP_DOWN;
-      this.penInRange = true;
-      this.penDown = true;
-    } else if (event.type === TouchType.Up) {
-      phase = PEN_PHASE_UP;
+    } else if (phase === PEN_PHASE_UP) {
       this.penDown = false;
       this.penInRange = false;
       this.lastPenInactiveAtMs = nowMs;
     } else {
-      phase = PEN_PHASE_CANCEL;
       flags &= ~PEN_FLAG_IN_RANGE;
       this.penDown = false;
       this.penInRange = false;
@@ -248,8 +310,8 @@ export class PenInputRouter {
       onFeedback({
         active: this.penInRange || this.penDown,
         inContact: this.penDown,
-        xVp: localX,
-        yVp: localY,
+        xVp: feedbackX,
+        yVp: feedbackY,
         pressure: this.penDown ? mappedPressure : 0,
         eraser: isRubber
       });
@@ -270,12 +332,6 @@ export class PenInputRouter {
     if (surfaceRect.widthVp <= 0 || surfaceRect.heightVp <= 0) {
       return true;
     }
-    const localX: number = event.x !== undefined ? event.x : (surfaceRect.leftVp + this.lastNormX * surfaceRect.widthVp);
-    const localY: number = event.y !== undefined ? event.y : (surfaceRect.topVp + this.lastNormY * surfaceRect.heightVp);
-    const nx: number = clamp01((localX - surfaceRect.leftVp) / surfaceRect.widthVp);
-    const ny: number = clamp01((localY - surfaceRect.topVp) / surfaceRect.heightVp);
-    this.lastNormX = nx;
-    this.lastNormY = ny;
 
     const isRubber: boolean = isRubberSourceTool(event.sourceTool) || this.softwareEraser;
     let flags: number = isDrawingTabletSurface ? PEN_FLAG_DRAWING_TABLET_SURFACE : 0;
@@ -288,11 +344,38 @@ export class PenInputRouter {
 
     const nowMs: number = Date.now();
     this.lastStylusActivityMs = nowMs;
+    let nx: number;
+    let ny: number;
     if (isHover) {
+      const localX: number =
+        (event.x !== undefined && Number.isFinite(event.x))
+          ? event.x
+          : (surfaceRect.leftVp + this.lastNormX * surfaceRect.widthVp);
+      const localY: number =
+        (event.y !== undefined && Number.isFinite(event.y))
+          ? event.y
+          : (surfaceRect.topVp + this.lastNormY * surfaceRect.heightVp);
+      nx = clamp01((localX - surfaceRect.leftVp) / surfaceRect.widthVp);
+      ny = clamp01((localY - surfaceRect.topVp) / surfaceRect.heightVp);
+      this.lastNormX = nx;
+      this.lastNormY = ny;
+      this.hasValidLastNorm = true;
       flags |= PEN_FLAG_IN_RANGE;
       this.penInRange = true;
       native.sendPenInput(PEN_PHASE_HOVER_ENTER, flags, nx, ny, 0, 0, 0, 0);
     } else {
+      // HoverExit 绝不读取离屏帧可能畸变的 event.x/y，严格复用最后一次有效归一化坐标
+      const resolved: ResolvedPenNorm = resolvePenPhaseNorm(
+        PEN_PHASE_HOVER_EXIT,
+        0,
+        0,
+        this.lastNormX,
+        this.lastNormY,
+        this.penDown,
+        this.hasValidLastNorm
+      );
+      nx = resolved.nx;
+      ny = resolved.ny;
       if (this.penDown) {
         native.sendPenInput(PEN_PHASE_UP, flags | PEN_FLAG_IN_RANGE, nx, ny, 0, 0, 0, 0);
       }
@@ -303,11 +386,13 @@ export class PenInputRouter {
     }
 
     if (onFeedback !== undefined) {
+      const feedbackX: number = surfaceRect.leftVp + nx * surfaceRect.widthVp;
+      const feedbackY: number = surfaceRect.topVp + ny * surfaceRect.heightVp;
       onFeedback({
         active: isHover,
         inContact: false,
-        xVp: localX,
-        yVp: localY,
+        xVp: feedbackX,
+        yVp: feedbackY,
         pressure: 0,
         eraser: isRubber
       });
@@ -327,12 +412,19 @@ export class PenInputRouter {
     if (surfaceRect.widthVp <= 0 || surfaceRect.heightVp <= 0) {
       return true;
     }
-    const localX: number = event.x !== undefined ? event.x : (surfaceRect.leftVp + this.lastNormX * surfaceRect.widthVp);
-    const localY: number = event.y !== undefined ? event.y : (surfaceRect.topVp + this.lastNormY * surfaceRect.heightVp);
+    const localX: number =
+      (event.x !== undefined && Number.isFinite(event.x))
+        ? event.x
+        : (surfaceRect.leftVp + this.lastNormX * surfaceRect.widthVp);
+    const localY: number =
+      (event.y !== undefined && Number.isFinite(event.y))
+        ? event.y
+        : (surfaceRect.topVp + this.lastNormY * surfaceRect.heightVp);
     const nx: number = clamp01((localX - surfaceRect.leftVp) / surfaceRect.widthVp);
     const ny: number = clamp01((localY - surfaceRect.topVp) / surfaceRect.heightVp);
     this.lastNormX = nx;
     this.lastNormY = ny;
+    this.hasValidLastNorm = true;
 
     const isRubber: boolean = isRubberSourceTool(event.sourceTool) || this.softwareEraser;
     let flags: number = PEN_FLAG_IN_RANGE;
