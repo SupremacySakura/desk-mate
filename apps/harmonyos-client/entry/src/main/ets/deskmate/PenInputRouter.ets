@@ -103,6 +103,8 @@ export function computeTabletActiveRect(
 export class PenInputRouter {
   private penInRange: boolean = false;
   private penDown: boolean = false;
+  private lastPenInactiveAtMs: number = -1;
+  private lastStylusActivityMs: number = -1;
   private lastNormX: number = 0.5;
   private lastNormY: number = 0.5;
   private softwareEraser: boolean = false;
@@ -135,6 +137,27 @@ export class PenInputRouter {
 
   isSoftwareBarrelSecondaryEnabled(): boolean {
     return this.softwareBarrelSecondary;
+  }
+
+  isPenInRange(): boolean {
+    return this.penInRange;
+  }
+
+  isPenDown(): boolean {
+    return this.penDown;
+  }
+
+  getLastPenInactiveAtMs(): number {
+    return this.lastPenInactiveAtMs;
+  }
+
+  getLastStylusActivityMs(): number {
+    return this.lastStylusActivityMs;
+  }
+
+  clearStylusActivity(): void {
+    this.lastPenInactiveAtMs = -1;
+    this.lastStylusActivityMs = -1;
   }
 
   handleTouchEvent(
@@ -180,6 +203,8 @@ export class PenInputRouter {
       flags |= PEN_FLAG_BARREL_SECONDARY;
     }
 
+    const nowMs: number = Date.now();
+    this.lastStylusActivityMs = nowMs;
     if (event.type === TouchType.Down) {
       phase = PEN_PHASE_DOWN;
       flags |= PEN_FLAG_TIP_DOWN;
@@ -193,11 +218,14 @@ export class PenInputRouter {
     } else if (event.type === TouchType.Up) {
       phase = PEN_PHASE_UP;
       this.penDown = false;
+      this.penInRange = false;
+      this.lastPenInactiveAtMs = nowMs;
     } else {
       phase = PEN_PHASE_CANCEL;
       flags &= ~PEN_FLAG_IN_RANGE;
       this.penDown = false;
       this.penInRange = false;
+      this.lastPenInactiveAtMs = nowMs;
     }
 
     const mappedPressure: number =
@@ -258,6 +286,8 @@ export class PenInputRouter {
       flags |= PEN_FLAG_BARREL_SECONDARY;
     }
 
+    const nowMs: number = Date.now();
+    this.lastStylusActivityMs = nowMs;
     if (isHover) {
       flags |= PEN_FLAG_IN_RANGE;
       this.penInRange = true;
@@ -269,6 +299,7 @@ export class PenInputRouter {
       native.sendPenInput(PEN_PHASE_HOVER_EXIT, flags, nx, ny, 0, 0, 0, 0);
       this.penDown = false;
       this.penInRange = false;
+      this.lastPenInactiveAtMs = nowMs;
     }
 
     if (onFeedback !== undefined) {
@@ -315,6 +346,7 @@ export class PenInputRouter {
       flags |= PEN_FLAG_BARREL_SECONDARY;
     }
     this.penInRange = true;
+    this.lastStylusActivityMs = Date.now();
     native.sendPenInput(PEN_PHASE_HOVER_MOVE, flags, nx, ny, 0, 0, 0, 0);
 
     if (onFeedback !== undefined) {
@@ -343,5 +375,6 @@ export class PenInputRouter {
     }
     this.penDown = false;
     this.penInRange = false;
+    this.lastPenInactiveAtMs = Date.now();
   }
 }

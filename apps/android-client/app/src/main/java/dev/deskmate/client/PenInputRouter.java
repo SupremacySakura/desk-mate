@@ -47,6 +47,30 @@ final class PenInputRouter {
         return logic.shouldSuppressFingerTouch(uptimeMs);
     }
 
+    boolean shouldSuppressSingleFingerTouch(long uptimeMs) {
+        return logic.shouldSuppressSingleFingerTouch(uptimeMs);
+    }
+
+    boolean shouldSuppressMultiFingerTouch() {
+        return logic.shouldSuppressMultiFingerTouch();
+    }
+
+    boolean isPenInRange() {
+        return logic.isPenInRange();
+    }
+
+    boolean isPenDown() {
+        return logic.isPenDown();
+    }
+
+    long getLastPenInactiveAtMs() {
+        return logic.getLastPenInactiveAtMs();
+    }
+
+    long getLastPenActivityAtMs() {
+        return logic.getLastPenActivityAtMs();
+    }
+
     boolean isPenActive() {
         return logic.isPenInRange() || logic.isPenDown();
     }

@@ -210,6 +210,7 @@ final class QuartzTrackpadSurfaceState {
     var activeHeightMm: Double = 72.0
     var pointerSpeedMultiplier: Double = 1.8
     var scrollSpeedMultiplier: Double = 1.0
+    var suppressTapAndSystemGestures: Bool = false
 
     private var contacts: [Int: TpContact] = [:]
     private var maxFingers = 0
@@ -261,6 +262,10 @@ final class QuartzTrackpadSurfaceState {
     private var threeStartCentroid: (x: Float, y: Float) = (0, 0)
 
     var hasActiveMomentum: Bool { momentumActive || dragReleasePending }
+    var hasActiveTouchOrMomentum: Bool {
+        !contacts.isEmpty || twoDidScroll || twoPinchLocked || leftButtonHeld ||
+        physicalRightHeld || momentumActive || dragReleasePending || threeActive
+    }
 
     func pointerGain(forSpeedMmS speed: Double) -> Double {
         let v = max(0.0, speed)
@@ -423,6 +428,10 @@ final class QuartzTrackpadSurfaceState {
         }
     }
 
+    func resetTouchOnly(displayBounds: CGRect?, sink: TouchInputSink) {
+        reset(displayBounds: displayBounds, sink: sink)
+    }
+
     func reset(displayBounds: CGRect?, sink: TouchInputSink) {
         let pt = currentCursor(in: displayBounds ?? .zero, sink: sink)
         stopMomentum(at: pt, sink: sink)
@@ -474,14 +483,14 @@ final class QuartzTrackpadSurfaceState {
                 dragReleaseDeadline = hostNow + 0.150
             } else if physicalLeftHeld {
                 // Keep physical press held while user repositions moving finger.
-            } else if (twoFingerActive && twoTapEligible) || pendingTwoTap {
+            } else if !suppressTapAndSystemGestures && ((twoFingerActive && twoTapEligible) || pendingTwoTap) {
                 if (clientNow - gestureStartTime) < 0.220 && maxLiftedTravelMm < 4.0 {
                     sink.postMouse(type: .rightMouseDown, at: cursor, button: .right, deltaX: 0, deltaY: 0, clickState: 1)
                     sink.postMouse(type: .rightMouseUp, at: cursor, button: .right, deltaX: 0, deltaY: 0, clickState: 1)
                 }
             } else if (twoFingerActive && twoDidScroll && !twoPinchLocked) || pendingTwoMomentum {
                 launchMomentum(clientNow: clientNow, hostNow: hostNow)
-            } else if maxFingers == 1 && !cooldownUntilZero {
+            } else if !suppressTapAndSystemGestures && maxFingers == 1 && !cooldownUntilZero {
                 if (clientNow - gestureStartTime) < 0.180 && maxLiftedTravelMm < 3.0 {
                     sink.postMouse(type: .leftMouseDown, at: cursor, button: .left, deltaX: 0, deltaY: 0, clickState: 1)
                     sink.postMouse(type: .leftMouseUp, at: cursor, button: .left, deltaX: 0, deltaY: 0, clickState: 1)
@@ -652,6 +661,11 @@ final class QuartzTrackpadSurfaceState {
         if tapDragging {
             tapDragging = false
             setLeftButton(false, at: currentCursor(in: displayBounds, sink: sink), sink: sink)
+        }
+        if suppressTapAndSystemGestures {
+            threeActive = false
+            threeTriggered = false
+            return true
         }
         let sumX = contacts.values.reduce(Float(0)) { $0 + $1.normX }
         let sumY = contacts.values.reduce(Float(0)) { $0 + $1.normY }

@@ -74,6 +74,7 @@ final class PenRoutingLogic {
     private boolean penInRange;
     private boolean penDown;
     private long lastPenInactiveAtMs = -1L;
+    private long lastPenActivityAtMs = -1L;
     private float lastNormX = 0.5f;
     private float lastNormY = 0.5f;
     private boolean softwareEraser;
@@ -225,6 +226,14 @@ final class PenRoutingLogic {
         return penDown;
     }
 
+    long getLastPenInactiveAtMs() {
+        return lastPenInactiveAtMs;
+    }
+
+    long getLastPenActivityAtMs() {
+        return lastPenActivityAtMs;
+    }
+
     float getLastNormX() {
         return lastNormX;
     }
@@ -273,11 +282,13 @@ final class PenRoutingLogic {
             case PEN_PHASE_HOVER_MOVE:
                 penInRange = true;
                 penDown = false;
+                lastPenActivityAtMs = nowMs;
                 break;
             case PEN_PHASE_DOWN:
             case PEN_PHASE_MOVE:
                 penInRange = true;
                 penDown = true;
+                lastPenActivityAtMs = nowMs;
                 break;
             case PEN_PHASE_UP:
                 // Release penInRange on UP so fast stylus lift that skips HOVER_EXIT
@@ -287,8 +298,14 @@ final class PenRoutingLogic {
                 penDown = false;
                 penInRange = false;
                 lastPenInactiveAtMs = nowMs;
+                lastPenActivityAtMs = nowMs;
                 break;
             case PEN_PHASE_HOVER_EXIT:
+                penDown = false;
+                penInRange = false;
+                lastPenInactiveAtMs = nowMs;
+                lastPenActivityAtMs = nowMs;
+                break;
             case PEN_PHASE_CANCEL:
                 penDown = false;
                 penInRange = false;
@@ -308,6 +325,14 @@ final class PenRoutingLogic {
             return elapsed >= 0L && elapsed < PALM_REJECTION_WINDOW_MS;
         }
         return false;
+    }
+
+    boolean shouldSuppressSingleFingerTouch(long nowMs) {
+        return shouldSuppressFingerTouch(nowMs);
+    }
+
+    boolean shouldSuppressMultiFingerTouch() {
+        return penDown;
     }
 
     boolean recoverStalePenDownForHover(
@@ -361,5 +386,6 @@ final class PenRoutingLogic {
         penInRange = false;
         penDown = false;
         lastPenInactiveAtMs = -1L;
+        lastPenActivityAtMs = -1L;
     }
 }

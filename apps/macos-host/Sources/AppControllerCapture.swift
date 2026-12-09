@@ -120,6 +120,10 @@ extension AppController {
     @MainActor
     func handleWorkModeChanged(for channel: DeviceChannel, previousMode: Int32, newMode: Int32) async {
         channel.workMode = newMode
+        channel.inputEngine.isDrawingTabletMode = (newMode == 4)
+        if previousMode != newMode {
+            channel.inputEngine.reset(displayBounds: nil)
+        }
         if newMode == 2 {
             return
         }

@@ -736,6 +736,7 @@ extension AppController {
     }
 
     func drainInput(_ bridge: OpaquePointer, for channel: DeviceChannel) {
+        channel.inputEngine.isDrawingTabletMode = (channel.workMode == 4)
         let canInject = channel.inputWanted && allowInput && cachedInputPermission
         var buffer = [DMInputEvent](repeating: DMInputEvent(), count: 32)
         while true {
@@ -745,7 +746,12 @@ extension AppController {
             }
             if count <= 0 { break }
             if canInject {
-                let bounds = channel.displaySession?.bounds() ?? CGDisplayBounds(CGMainDisplayID())
+                let bounds: CGRect
+                if channel.workMode == 4 || channel.workMode == 3 {
+                    bounds = targetBoundsForPen(channel: channel, isDrawingTabletSurface: channel.workMode == 4)
+                } else {
+                    bounds = channel.displaySession?.bounds() ?? CGDisplayBounds(CGMainDisplayID())
+                }
                 if !channel.loggedFirstInputBatch {
                     channel.loggedFirstInputBatch = true
                     NSLog("DeskMate: [link %llu] injecting touch batch count=%d mode=%@ bounds=(%.0f,%.0f %.0fx%.0f)",

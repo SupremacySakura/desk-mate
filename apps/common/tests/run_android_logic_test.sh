@@ -59,11 +59,16 @@ echo "==> javac pure-Java Android logic tests"
   "$JAVA_SRC/PressureCurve.java" \
   "$JAVA_SRC/PenRoutingLogic.java" \
   "$JAVA_SRC/TabletExpressKeys.java" \
+  "$JAVA_SRC/CanvasGestureRecognizer.java" \
   "$TEST_SRC/DrawingTabletLogicTest.java" \
-  "$TEST_SRC/PressureCurveTest.java"
+  "$TEST_SRC/PressureCurveTest.java" \
+  "$TEST_SRC/CanvasGestureRecognizerTest.java"
 
 echo "==> java dev.deskmate.client.DrawingTabletLogicTest"
 "$JAVA_HOME/bin/java" -cp "$TMP_CLASSES" dev.deskmate.client.DrawingTabletLogicTest
 
 echo "==> java dev.deskmate.client.PressureCurveTest"
 "$JAVA_HOME/bin/java" -cp "$TMP_CLASSES" dev.deskmate.client.PressureCurveTest
+
+echo "==> java dev.deskmate.client.CanvasGestureRecognizerTest"
+"$JAVA_HOME/bin/java" -cp "$TMP_CLASSES" dev.deskmate.client.CanvasGestureRecognizerTest

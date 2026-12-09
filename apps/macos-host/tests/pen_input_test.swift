@@ -27,6 +27,15 @@ final class MockPenSink: TouchInputSink {
         let type: CGEventType
         let point: CGPoint
     }
+    struct ScrollCall: Equatable {
+        let dx: Int32
+        let dy: Int32
+        let phase: TouchScrollPhase
+    }
+    struct ShortcutCall: Equatable {
+        let keyCode: CGKeyCode
+        let modifiers: CGEventFlags
+    }
     enum EventTag: Equatable {
         case proximity(entering: Bool, isEraser: Bool)
         case point(phase: DMPenPhase, isEraser: Bool, pressure: Double)
@@ -37,6 +46,9 @@ final class MockPenSink: TouchInputSink {
     var proximityCalls: [ProximityCall] = []
     var tabletPointCalls: [TabletPointCall] = []
     var mouseCalls: [MouseCall] = []
+    var scrollCalls: [ScrollCall] = []
+    var shortcutCalls: [ShortcutCall] = []
+    var keyCalls: [(keyCode: CGKeyCode, down: Bool, modifiers: CGEventFlags)] = []
     var timeline: [EventTag] = []
 
     func warpCursor(to point: CGPoint) { cursor = point }
@@ -59,9 +71,15 @@ final class MockPenSink: TouchInputSink {
         deltaY: Int32,
         phase: TouchScrollPhase,
         momentumPhase: TouchMomentumPhase
-    ) {}
-    func postShortcut(keyCode: CGKeyCode, modifiers: CGEventFlags) {}
-    func postKey(keyCode: CGKeyCode, down: Bool, modifiers: CGEventFlags, isRepeat: Bool) {}
+    ) {
+        scrollCalls.append(ScrollCall(dx: deltaX, dy: deltaY, phase: phase))
+    }
+    func postShortcut(keyCode: CGKeyCode, modifiers: CGEventFlags) {
+        shortcutCalls.append(ShortcutCall(keyCode: keyCode, modifiers: modifiers))
+    }
+    func postKey(keyCode: CGKeyCode, down: Bool, modifiers: CGEventFlags, isRepeat: Bool) {
+        keyCalls.append((keyCode, down, modifiers))
+    }
     func postModifierFlags(_ modifiers: CGEventFlags, keyCode: CGKeyCode) {}
     func postConsumerKey(usage: UInt32, down: Bool) {}
     func desktopUnionBounds(fallback: CGRect) -> CGRect { fallback }
@@ -193,6 +211,63 @@ struct PenInputTestMain {
             assertTrue(sink.timeline.count == 2, "reset() emits up then proximity exit")
             assertTrue(sink.timeline[0] == .point(phase: .up, isEraser: false, pressure: 0.0), "reset() emits .up first")
             assertTrue(sink.timeline[1] == .proximity(entering: false, isEraser: false), "reset() emits proximity exit second")
+        }
+
+        // 4. DrawingTablet mode: kInputFlagTrackpadSurface 2-finger pan/pinch works without right-click tap,
+        //    hover does not interrupt active 2-finger scroll, and pen Down settles scroll without releasing held keys.
+        do {
+            let sink = MockPenSink()
+            let engine = TouchInputEngine(sink: sink, mode: .compatibleGestures)
+            engine.isDrawingTabletMode = true
+
+            // Hold Space (HID 0x2C) like an ExpressKey hold.
+            let spaceDown = DMInputEventValue(
+                kind: .key, pointerID: 0, flags: 0x0001,
+                x: 0, y: 0, dx: 0, dy: 0, keycode: 0x2C, timestampUs: 4_000_000)
+            assertTrue(engine.process(spaceDown, displayBounds: bounds, now: 4.0), "ExpressKey Space down")
+            assertTrue(sink.keyCalls.count == 1 && sink.keyCalls[0].down == true, "Space key down posted")
+
+            // 2-finger TrackpadSurface pan
+            let tpFlagsBase = 0x0008 | 0x0002 | (2 << 8)
+            let d1 = DMInputEventValue(kind: .touchDown, pointerID: 1, flags: tpFlagsBase, x: 0.4, y: 0.5, dx: 1.6, dy: 0, keycode: 0, timestampUs: 4_010_000)
+            let d2 = DMInputEventValue(kind: .touchDown, pointerID: 2, flags: tpFlagsBase | 0x0004, x: 0.45, y: 0.5, dx: 1.6, dy: 0, keycode: 0, timestampUs: 4_010_000)
+            assertTrue(engine.process(d1, displayBounds: bounds, now: 4.01), "TP 2-finger down 1")
+            assertTrue(engine.process(d2, displayBounds: bounds, now: 4.01), "TP 2-finger down 2")
+            let m1 = DMInputEventValue(kind: .touchMove, pointerID: 1, flags: tpFlagsBase, x: 0.4, y: 0.42, dx: 1.6, dy: 0, keycode: 0, timestampUs: 4_025_000)
+            let m2 = DMInputEventValue(kind: .touchMove, pointerID: 2, flags: tpFlagsBase | 0x0004, x: 0.45, y: 0.42, dx: 1.6, dy: 0, keycode: 0, timestampUs: 4_025_000)
+            assertTrue(engine.process(m1, displayBounds: bounds, now: 4.025), "TP 2-finger move 1")
+            assertTrue(engine.process(m2, displayBounds: bounds, now: 4.025), "TP 2-finger move 2")
+            assertTrue(sink.scrollCalls.contains { $0.phase == .began }, "2-finger pan emits Trackpad scroll")
+
+            // Pen HoverMove while panning must NOT end the active scroll!
+            let hover = DMPenInputEventValue(phase: .hoverMove, flags: 0x0001 | 0x0020, x: 0.5, y: 0.5, timestampUs: 4_030_000)
+            assertTrue(engine.processPen(hover, displayBounds: bounds, now: 4.03), "HoverMove during 2-finger pan")
+            assertTrue(!sink.scrollCalls.contains { $0.phase == .ended }, "HoverMove does not kill active 2-finger pan")
+
+            // Pen Down settles active 2-finger scroll cleanly without releasing held Space key
+            let keyCountBefore = sink.keyCalls.count
+            let penDown = DMPenInputEventValue(phase: .down, flags: 0x0001 | 0x0002 | 0x0020, x: 0.5, y: 0.5, pressure: 0.6, timestampUs: 4_040_000)
+            assertTrue(engine.processPen(penDown, displayBounds: bounds, now: 4.04), "Pen Down settles 2-finger pan")
+            assertTrue(sink.scrollCalls.contains { $0.phase == .ended }, "Pen Down ends active 2-finger scroll")
+            assertTrue(sink.keyCalls.count == keyCountBefore, "Pen Down preserves held ExpressKey Space")
+
+            // Stale penTipDown lifted automatically if TrackpadSurface touch arrives
+            let tpAbort = DMInputEventValue(kind: .touchDown, pointerID: 3, flags: 0x0008 | 0x0002 | 0x0004 | (1 << 8), x: 0.3, y: 0.3, dx: 1.6, dy: 0, keycode: 0, timestampUs: 4_050_000)
+            assertTrue(engine.process(tpAbort, displayBounds: bounds, now: 4.05), "Trackpad touch lifts stale penTipDown")
+            assertTrue(sink.tabletPointCalls.last?.phase == .up, "Stale penTipDown released before trackpad touch")
+
+            // Quick short 2-finger tap on TrackpadSurface in DrawingTablet mode must NOT synthesize right-click
+            sink.mouseCalls.removeAll()
+            let td1 = DMInputEventValue(kind: .touchDown, pointerID: 10, flags: tpFlagsBase, x: 0.5, y: 0.5, dx: 1.6, dy: 0, keycode: 0, timestampUs: 4_100_000)
+            let td2 = DMInputEventValue(kind: .touchDown, pointerID: 11, flags: tpFlagsBase | 0x0004, x: 0.52, y: 0.5, dx: 1.6, dy: 0, keycode: 0, timestampUs: 4_100_000)
+            let tuFlags = 0x0008 | 0x0002
+            let tu1 = DMInputEventValue(kind: .touchUp, pointerID: 10, flags: tuFlags | (1 << 8), x: 0.5, y: 0.5, dx: 1.6, dy: 0, keycode: 0, timestampUs: 4_140_000)
+            let tu2 = DMInputEventValue(kind: .touchUp, pointerID: 11, flags: tuFlags | 0x0004, x: 0.52, y: 0.5, dx: 1.6, dy: 0, keycode: 0, timestampUs: 4_140_000)
+            _ = engine.process(td1, displayBounds: bounds, now: 4.10)
+            _ = engine.process(td2, displayBounds: bounds, now: 4.10)
+            _ = engine.process(tu1, displayBounds: bounds, now: 4.14)
+            _ = engine.process(tu2, displayBounds: bounds, now: 4.14)
+            assertTrue(!sink.mouseCalls.contains { $0.type == .rightMouseDown }, "DrawingTablet mode suppresses right-click tap on TrackpadSurface")
         }
 
         print("PASS macOS stylus pen input unit tests")
