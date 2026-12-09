@@ -4,7 +4,7 @@ description: 桌伴副屏（DeskMate）官方中文文档：快速上手、四�
 ---
 
 桌伴副屏（DeskMate）通过一根 USB-C 数据线，把 HarmonyOS NEXT 与 Android 平板 / 手机变成 macOS 与 Windows 的 **120Hz 独立扩展副屏**：
-不依赖 Wi-Fi、移动端零网络权限、多设备并接、四模式反向触控、键鼠台 + Touch Bar 与系统音频有线路由。
+不依赖 Wi-Fi、移动端零网络权限、多设备并接、四模式反向触控、数位屏直画与纯数位板模式（含 ExpressKeys）、键鼠台 + Touch Bar 与系统音频有线路由。
 
 ## 文档地图
 
@@ -12,7 +12,7 @@ description: 桌伴副屏（DeskMate）官方中文文档：快速上手、四�
 | --- | --- |
 | **开始使用** | [快速上手](/desk-mate/docs/getting-started/)（四端系统要求、下载选择与三步连接）· [常见问题排查](/desk-mate/docs/guides/troubleshooting/) |
 | **平台指南** | [macOS](/desk-mate/docs/guides/macos/) · [Windows](/desk-mate/docs/guides/windows/) · [HarmonyOS NEXT](/desk-mate/docs/guides/harmonyos/) · [Android](/desk-mate/docs/guides/android/) |
-| **功能说明** | [显示与多屏拓扑](/desk-mate/docs/features/display-and-topology/) · [反向触控、键鼠台与音频](/desk-mate/docs/features/touch-and-audio/) |
+| **功能说明** | [显示与多屏拓扑](/desk-mate/docs/features/display-and-topology/) · [反向触控、键鼠台与音频](/desk-mate/docs/features/touch-and-audio/) · [数位屏与数位板](/desk-mate/docs/features/drawing-tablet/) |
 | **架构与验证** | [四端架构与线缆协议](/desk-mate/docs/architecture/overview/) · [性能验证与浸泡实测](/desk-mate/docs/architecture/benchmarks/) |
 | **参考** | [开源协议与贡献](/desk-mate/docs/reference/license-and-contributing/) |
 

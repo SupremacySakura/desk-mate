@@ -3,7 +3,7 @@
  * 从 GitHub Releases 拉取最新 `update-manifest.json`，生成 `src/data/release.json`。
  *
  * - 永远 best-effort：网络不可用、API 限流或字段缺失时，使用已提交的
- *   `src/data/release-fallback.json`（v1.16.0 真实产物、大小与 SHA-256）。
+ *   `src/data/release-fallback.json`（v1.17.0 真实产物、大小与 SHA-256）。
  * - 不会因为任何原因让构建失败（exit code 恒为 0）。
  * - DMG 的 SHA-256 不在 update-manifest 中（manifest 只覆盖自动更新用的 ZIP），
  *   因此额外尝试下载同 Release 的 `*.dmg.sha256` 附件补全；补全失败则沿用 fallback。

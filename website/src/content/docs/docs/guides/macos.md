@@ -120,6 +120,6 @@ make test     # 打包 / 参数 / minos / 链接 / 脱敏契约检查与 usb-byt
 
 ## 已知限制
 
-- 扩展副屏直触默认侧重单指鼠标等价控制 + 双指滚动（四模式可切换）；全键盘（HID Page `0x07` / Consumer `0x0C`）与独立多点触控板手势通过「键盘与触控板」模式提供（压感未接入产品端）。
+- 扩展副屏直触默认侧重单指鼠标等价控制 + 双指滚动（四模式可切换）；手写笔输入通过纯用户态 `CGEvent`（`.tabletProximity` + `.tabletPoint`）直接注入压感、倾角、悬停与橡皮擦（详见 [数位屏与数位板](/desk-mate/docs/features/drawing-tablet/)）；全键盘（HID Page `0x07` / Consumer `0x0C`）与独立多点触控板手势通过「键盘与触控板」模式提供。
 - 采集尺寸与设备面板不一致时由设备端按比例缩放，默认 1:1 匹配协商分辨率。
 - `CGVirtualDisplay` 是 macOS 私有 API，不同 macOS 小版本对其 HiDPI 模式发布行为存在差异；如遇特定版本限制可切换为借用外部已存在的扩展显示器。
