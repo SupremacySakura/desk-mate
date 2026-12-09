@@ -109,7 +109,7 @@ bash scripts/build-windows-remote.sh --verify
 
 - **USB AOA 发现与传输**：非阻塞后台发现与热插拔重连，持续扫描 `18d1:2d00..2d05`，并自动把 `12d1:5000`（HDC）或复合接口切换为 AOA；握手基于系统 `MachineGuid` 与主机名透传确定性 `serialNumber`（`dm:v1:windows:<hash16>`）与 `description`（`DeskMate · <主机名>`）。视频分片固定 **12 KiB 载荷**（32 B 头 + 12 KiB < 16 KiB 读缓冲），Bulk IN 独立读线程。
 - **采集与编码**：DXGI Desktop Duplication + D3D11 VideoProcessor（BGRA → NV12 并缩放）+ GDI 静态回退（含光标绘制）；Media Foundation 硬件 HEVC / H.264，统一输出 Annex-B（IDR 前附带 VPS/SPS/PPS 或 SPS/PPS），支持按设备 `REQUEST_IDR`。
-- **四模式反向触控注入**：兼容手势映射、仅单点触控、虚拟触控板、原生多点触控（`SendInput` 与 `InitializeTouchInjection`）。
+- **四模式反向触控与 Windows Ink 数位笔**：兼容手势映射、仅单点触控、虚拟触控板、原生多点触控（`SendInput` 与 `InitializeTouchInjection`）；手写笔通过 `CreateSyntheticPointerDevice(PT_PEN)` 注入 Windows Ink 1024 级压感、倾角、悬停与侧键（详见 [数位屏与数位板](/desk-mate/docs/features/drawing-tablet/)）。
 - **键鼠引擎**：`TrackpadEngine` 将归一化触点映射至 120×72 mm 等效物理表面，One-Euro 低通滤波 + 分段 S 曲线；键盘事件完整映射 USB HID Page `0x07` 到 Set-1 ScanCode（含 `E0` 扩展键）与 Consumer Page `0x0C` 媒体 / 亮度键，支持修饰键快照自愈与 `ReleaseAll` 防卡键。
 - **应用内自动更新**：`WinHTTP` + Ed25519，从 GitHub Releases 拉取带签名的 `update-manifest.json`，校验 SHA-256 与数字签名后原地重命名替换 `桌伴副屏.exe` 并重启（不影响已安装的 WinUSB 与 Parsec VDD 驱动），支持自定义 GitHub 加速前缀。
 

@@ -1,37 +1,37 @@
 {
 	"schema": 1,
 	"source": "github-release",
-	"version": "1.16.0",
-	"tag": "v1.16.0",
-	"publishedAt": "2026-12-06T09:08:08Z",
-	"releaseUrl": "https://github.com/SupremacySakura/desk-mate/releases/tag/v1.16.0",
-	"downloadBase": "https://github.com/SupremacySakura/desk-mate/releases/download/v1.16.0",
-	"notes": "新增镜像主屏模式、文字清晰与最高码率控制、HiDPI 快捷缩放、Windows UsbDk 兜底与原生光标缩放；Android 端功能与界面全面对齐鸿蒙；macOS 改用标准应用菜单。",
+	"version": "1.17.0",
+	"tag": "v1.17.0",
+	"publishedAt": "2026-12-09T02:08:41Z",
+	"releaseUrl": "https://github.com/SupremacySakura/desk-mate/releases/tag/v1.17.0",
+	"downloadBase": "https://github.com/SupremacySakura/desk-mate/releases/download/v1.17.0",
+	"notes": "新增全端数位屏直画与纯数位板模式（含可自定义多方案 ExpressKeys）、中文宣传官网与 PR 门禁 CI；修复 Windows 色彩与仅第二屏幕拓扑异常、Android 卓易通 AOA 互锁与解码卡首帧及 core 合包丢包问题。",
 	"highlights": [
-		"镜像主屏模式（四端不断链热切换）",
-		"文字清晰模式与最高码率上限（0x0D 热更新）",
-		"HiDPI 快捷缩放三档（较大文字 / 默认 / 更多空间）",
-		"Android 端功能与界面全面对齐鸿蒙"
+		"全端数位屏直画与纯数位板模式（免驱压感 / 倾角 / 悬停 / 橡皮擦）",
+		"可自定义多方案 ExpressKeys（3 套内置预设，最多 12 套方案）",
+		"中文宣传官网与在线文档站上线",
+		"跨平台 PR 门禁 CI 与 Windows / Android / core 关键修复"
 	],
 	"platforms": {
 		"macos-arm64": {
 			"label": "macOS Apple Silicon",
 			"os": "macOS 15.0+ · arm64",
 			"primary": {
-				"file": "DeskMate-v1.16.0-macos-arm64.dmg",
-				"url": "https://github.com/SupremacySakura/desk-mate/releases/download/v1.16.0/DeskMate-v1.16.0-macos-arm64.dmg",
-				"size": 1817729,
-				"sha256": "9b6e443e9771a901abbdb2039bedb65b5e47c811fc9e15fd892755c0ccee963a",
+				"file": "DeskMate-v1.17.0-macos-arm64.dmg",
+				"url": "https://github.com/SupremacySakura/desk-mate/releases/download/v1.17.0/DeskMate-v1.17.0-macos-arm64.dmg",
+				"size": 1831346,
+				"sha256": "5d8a17982346c523cf2c76d105d343193a9f97b4328c2b20ba9ba22912128092",
 				"format": "DMG"
 			},
 			"extras": [
 				{
-					"file": "DeskMate-v1.16.0-macos-arm64.zip",
-					"url": "https://github.com/SupremacySakura/desk-mate/releases/download/v1.16.0/DeskMate-v1.16.0-macos-arm64.zip",
-					"size": 1339905,
-					"sha256": "0f88a08ef9eb98a061dd7384252a32e74e5b38b1858d8049a385864a49249fdc",
+					"file": "DeskMate-v1.17.0-macos-arm64.zip",
+					"url": "https://github.com/SupremacySakura/desk-mate/releases/download/v1.17.0/DeskMate-v1.17.0-macos-arm64.zip",
+					"size": 1349852,
+					"sha256": "97d58d47413e9dc8cc2cffcc5c9c7807ccfe027b370e4c27931fad69f60cce7f",
 					"format": "ZIP",
-					"signature": "c806b387310f9d8f50169357b3b5073d9853107e6656d333bca8df131692203b1a94aa6c70233146347ccd3e3bf556a95d293ca6d407ad14eb8b9c63d55f1f0f"
+					"signature": "c58dc6b87ff761de58745a86f92c02c74b4d0ac3e966f120f2dd5f1b203b351995190c3e12a3f121d4f611851e20aadf3f4bb5ba8f622aa28b8387b96d0f8202"
 				}
 			],
 			"notes": "双击 .dmg 后把「桌伴副屏.app」拖入「应用程序」。安装包使用本地临时签名（未经 Apple 公证），首次启动若提示「已损坏 / 无法验证开发者」，在终端执行一次 xattr -dr com.apple.quarantine \"/Applications/桌伴副屏.app\" 即可解除隔离。压缩包内置 libusb，无需安装 Xcode 或 Homebrew。"
@@ -40,20 +40,20 @@
 			"label": "macOS Intel",
 			"os": "macOS 15.0+ · x86_64",
 			"primary": {
-				"file": "DeskMate-v1.16.0-macos-x86_64.dmg",
-				"url": "https://github.com/SupremacySakura/desk-mate/releases/download/v1.16.0/DeskMate-v1.16.0-macos-x86_64.dmg",
-				"size": 1933178,
-				"sha256": "04bfec598d7c665f5aab7de43fb14ba1fd93eefa531b1868a53a2d02f0dda0fa",
+				"file": "DeskMate-v1.17.0-macos-x86_64.dmg",
+				"url": "https://github.com/SupremacySakura/desk-mate/releases/download/v1.17.0/DeskMate-v1.17.0-macos-x86_64.dmg",
+				"size": 1943859,
+				"sha256": "f160c4f6e0350274713453de15c20aee2a45e6222bcd87f7bc70c37333d4090e",
 				"format": "DMG"
 			},
 			"extras": [
 				{
-					"file": "DeskMate-v1.16.0-macos-x86_64.zip",
-					"url": "https://github.com/SupremacySakura/desk-mate/releases/download/v1.16.0/DeskMate-v1.16.0-macos-x86_64.zip",
-					"size": 1428875,
-					"sha256": "5584b12136692f90146c521f90cf869cedd9c86eff1a95ad9747177a60bb036b",
+					"file": "DeskMate-v1.17.0-macos-x86_64.zip",
+					"url": "https://github.com/SupremacySakura/desk-mate/releases/download/v1.17.0/DeskMate-v1.17.0-macos-x86_64.zip",
+					"size": 1439868,
+					"sha256": "11288f9f7dfb593a64c525d33bc24d4abb58d4e2ad1a6955dafddc13e48846bd",
 					"format": "ZIP",
-					"signature": "a8f67d5413bd304ffaaa72b402eede57d4f8b0c7d4f90ad3e9202f623d9b743383c323901a75900524e9db518a01457826d9282f6c1df997393511cdde4fe903"
+					"signature": "81d1b1c79377ba8959354976a181373c5c620e2b23b8a4c8b8e4445bdd5d4b8e0ca5355470d1ce1ea7d5f01f0c36813b326a1d8cb72f6272a9b57c181e224d0a"
 				}
 			],
 			"notes": "Intel Mac 走 VideoToolbox 硬件 → 软件编码回退路径：缺失 HEVC 硬编的机型会自动降级为 H.264，其余链路与 Apple Silicon 版本一致。"
@@ -62,12 +62,12 @@
 			"label": "Windows 主控端",
 			"os": "Windows 10 / 11 · x64",
 			"primary": {
-				"file": "DeskMate-v1.16.0-windows-x64.zip",
-				"url": "https://github.com/SupremacySakura/desk-mate/releases/download/v1.16.0/DeskMate-v1.16.0-windows-x64.zip",
-				"size": 13807898,
-				"sha256": "46154ded57ddca4b6a7b7f6cd20e16b85e0f9aedd930184af40973563b4dfef1",
+				"file": "DeskMate-v1.17.0-windows-x64.zip",
+				"url": "https://github.com/SupremacySakura/desk-mate/releases/download/v1.17.0/DeskMate-v1.17.0-windows-x64.zip",
+				"size": 13829607,
+				"sha256": "8eef519b93cc4b603838c8830d58a268957806121d9d293ebe00cab720ab8bfb",
 				"format": "ZIP",
-				"signature": "528e4605565d97e7a97a6f676e4aa1f33340212b74b3a288072a00e58e6524f3cd07015573bc893f721980c282085d90351d97cceb63f0f03950f4f4f8d65c01"
+				"signature": "bd3c6d224d25085794009fd021b1c8049942c8710b30b7d07fb07e1ae8b688fc914bf43ec8c52997859b4861a957670a162b0a31a5f289d2b07ea26189a41d05"
 			},
 			"extras": [],
 			"notes": "解压后直接运行静态链接的「桌伴副屏.exe」（无需 VC++ 运行库或额外 DLL）。压缩包 drivers/ 目录已内置 zadig-2.9.exe、parsec-vdd-0.45.0.0-setup.exe 与 wdi-bind.exe，首次使用需完成 WinUSB 绑定与 Parsec VDD 虚拟屏驱动安装。"
@@ -76,12 +76,12 @@
 			"label": "Android 客户端",
 			"os": "Android 8.0+（minSdk 26）",
 			"primary": {
-				"file": "DeskMate-v1.16.0-android.apk",
-				"url": "https://github.com/SupremacySakura/desk-mate/releases/download/v1.16.0/DeskMate-v1.16.0-android.apk",
-				"size": 1175916,
-				"sha256": "328f6c357de9f6deb4916cab06dd420a9afca70b83ce7b1c8f5796f02b677d1e",
+				"file": "DeskMate-v1.17.0-android.apk",
+				"url": "https://github.com/SupremacySakura/desk-mate/releases/download/v1.17.0/DeskMate-v1.17.0-android.apk",
+				"size": 1245854,
+				"sha256": "5d7cccddb28d13a1183b05da2781fde1f6ee790bc6bf7355ab73a3f6768bf621",
 				"format": "APK",
-				"signature": "619744c9a752e91666f6174dba7cc0f38a02335cde96089b1a7acf4ccc46d0c1b3a686d3a44bfd6e2296b893ec2084e0758a6ca52bc144f68cbb706f76c43d06"
+				"signature": "f74fa25e4f3930fbae24257f00ba4bd14bf19cb4590d867a089c89ed8e220080409e075fd21bfa99e90b339097a0c52d700c925f2f4c94149dafc20d9c7c6402"
 			},
 			"extras": [],
 			"notes": "下载即装：内置 arm64-v8a 真机与 x86_64 架构，无需配置 Android Studio，也无需开启 USB 调试。安装后用 USB-C 数据线连接电脑并在系统弹窗中允许 USB 配件访问。"
@@ -90,15 +90,15 @@
 			"label": "HarmonyOS NEXT 客户端",
 			"os": "HarmonyOS NEXT（compatibleSdkVersion 6.1.1(24)）",
 			"primary": {
-				"file": "DeskMate-v1.16.0-harmonyos-unsigned.hap",
-				"url": "https://github.com/SupremacySakura/desk-mate/releases/download/v1.16.0/DeskMate-v1.16.0-harmonyos-unsigned.hap",
-				"size": 4688825,
-				"sha256": "bc665fa1244c7dc04d7ffa9d0ef67f65ce2a558231d023ad285f08a9fceadd2f",
+				"file": "DeskMate-v1.17.0-harmonyos-unsigned.hap",
+				"url": "https://github.com/SupremacySakura/desk-mate/releases/download/v1.17.0/DeskMate-v1.17.0-harmonyos-unsigned.hap",
+				"size": 5313476,
+				"sha256": "d779297bb838f7245d30c130cb6515ffa53dafec360370ea369f8009dda35252",
 				"format": "HAP（未签名）",
-				"signature": "e24b64d5a36061a809b0c60b88cfb48f3a519dd2bd8eb4733886c9dc5d02caa85ba9da50aa0ecc3f7e865885ab4aab88ff61434b63676af3efdcdd5f0b9d3504"
+				"signature": "285f73e58e30870bf19c7a8a2a2683c116a70c05907032c44ec7b52df6230c0fefff6e6303245cdbcbe2490cf5ac3a34c3fa2ef8d83e278314fce51197c6c90a"
 			},
 			"extras": [],
-			"notes": "推荐直接在华为应用市场搜索「桌伴副屏」安装（v1.16.0 已上架，无需重签或安装 DevEco Studio）。若需离线重签或源码定制，可下载下方未签名 .hap 用个人华为调试证书重签后 hdc install，或使用 DevEco Studio 直接运行。仓库内 build-profile.json5 保持 signingConfigs 为空，签名材料不入库。"
+			"notes": "推荐直接在华为应用市场搜索「桌伴副屏」安装（v1.16.0 已上架，v1.17.0 正在应用市场审核中；无需重签或安装 DevEco Studio）。若需提前体验新版或源码定制，可下载下方未签名 .hap 用个人华为调试证书重签后 hdc install，或使用 DevEco Studio 直接运行。仓库内 build-profile.json5 保持 signingConfigs 为空，签名材料不入库。"
 		}
 	}
 }

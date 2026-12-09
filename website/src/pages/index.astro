@@ -3,6 +3,9 @@ import LandingLayout from '../layouts/LandingLayout.astro';
 import Glyph from '../components/Glyph.astro';
 import release from '../data/release.json';
 import hostUi from '../assets/screenshot-host-ui.png';
+import homeModesUi from '../assets/screenshot-home-modes.png';
+import drawingTabletUi from '../assets/screenshot-drawing-tablet.png';
+import expressKeysEditorUi from '../assets/screenshot-expresskeys-editor.png';
 
 const base = import.meta.env.BASE_URL.replace(/\/$/, '');
 const docs = (path: string) => `${base}/docs/${path}`;
@@ -108,8 +111,8 @@ const comparison = [
 		wireless: '多设备并发通常需要额外服务',
 	},
 	{
-		dim: '反向触控',
-		deskmate: '四模式触控 + 键鼠台与 Touch Bar（< 300 ms 热切换）',
+		dim: '反向触控与数位笔',
+		deskmate: '四模式触控 + 免驱压感 / 倾角数位笔 + 键鼠台与 Touch Bar（< 300 ms 热切换）',
 		wireless: '普遍只读，少数方案支持有限反控',
 	},
 ];
@@ -140,16 +143,16 @@ const features = [
 	},
 	{
 		icon: 'touch' as const,
-		title: '四模式反向触控',
-		body: '兼容手势映射（默认）、仅单点触控、虚拟触控板、原生屏幕触控；每台设备按自身扩展屏 bounds 独立映射，多指在 C++ 原生层采集。',
-		meta: 'CGEvent / Virtual HID · SendInput / TouchInject',
+		title: '四模式反向触控 & 150 ms 防误触',
+		body: '兼容手势映射（默认）、仅单点触控、虚拟触控板、原生屏幕触控；接入 M-Pencil / Stylus 时自动高优旁路并启用 150 ms 抬笔防误触，压感、倾角与悬停直通桌面端。',
+		meta: 'CGEvent / Virtual HID · Windows Ink / SendInput',
 		span: 'third',
 	},
 	{
 		icon: 'reconnect' as const,
-		title: '< 300 ms 热切换键鼠台 + Touch Bar',
-		body: '「扩展副屏 / 镜像主屏 / 键盘与触控板」三态在不断开 USB 的前提下热切换；键鼠模式提供全键盘、多点触控板与深色 OLED Touch Bar（歌词、12 频段频谱、快捷宏）。',
-		meta: 'SetWorkMode 0x0C · 切回强制首帧 IDR',
+		title: '< 300 ms 四模式热切换 & Touch Bar',
+		body: '「扩展副屏 / 镜像主屏 / 键盘与触控板 / 数位板」四态不断开 USB 热切换；键鼠模式提供全键盘、多点触控板与深色 OLED Touch Bar（歌词、12 频段频谱、快捷宏）。',
+		meta: 'SetWorkMode 0x0C · 四模式热切换 · 切回强制首帧 IDR',
 		span: 'third',
 	},
 	{
@@ -175,6 +178,29 @@ const features = [
 	},
 ];
 
+const tabletEndpoints = [
+	{
+		role: 'macOS 主控端',
+		title: 'CGEvent 免驱笔注入',
+		detail: '复用辅助功能权限，通过 tabletProximity + tabletPoint 原生字段注入压感、X/Y 倾角、悬停与橡皮擦，无需额外内核驱动。',
+	},
+	{
+		role: 'Windows 主控端',
+		title: '原生 Windows Ink',
+		detail: '基于 CreateSyntheticPointerDevice(PT_PEN) 注入 1024 级压感、倾角、悬停与侧键，适配 Krita / CSP / PS 的 Windows Ink 模式。',
+	},
+	{
+		role: 'HarmonyOS NEXT',
+		title: 'M-Pencil 直采 + ExpressKeys',
+		detail: '容器底层直采 SourceTool.Pen / RUBBER，支持 150 ms 防误触、OLED 深色等比画布、0 延迟双环光标与多方案快捷键。',
+	},
+	{
+		role: 'Android 客户端',
+		title: 'Stylus 批量采样对齐',
+		detail: 'MotionEvent 历史批量采样 + 三角公式换算倾角与实体笔侧键透传，同步提供纯数位板画布与 ExpressKeys。',
+	},
+];
+
 const steps = [
 	{
 		num: '1',
@@ -196,7 +222,7 @@ const steps = [
 
 <LandingLayout
 	title="桌伴副屏 DeskMate — 一根 USB-C 线，把鸿蒙 / Android 平板变成 macOS / Windows 的 120Hz 独立扩展副屏"
-	description="桌伴副屏（DeskMate）通过 USB-C AOA 有线连接（不经网络），把 HarmonyOS NEXT 与 Android 平板/手机变成 macOS / Windows 的 120Hz 独立扩展副屏：多设备并接、四模式反向触控、键鼠台 + Touch Bar、系统音频有线路由，移动端零网络权限。"
+	description="桌伴副屏（DeskMate）通过 USB-C AOA 有线连接（不经网络），把 HarmonyOS NEXT 与 Android 平板/手机变成 macOS / Windows 的 120Hz 独立扩展副屏：多设备并接、四模式反向触控、数位屏直画与纯数位板模式、键鼠台 + Touch Bar、系统音频有线路由，移动端零网络权限。"
 >
 	<!-- ============================ Header ============================ -->
 	<header class="dm-header" data-header data-scrolled="false">
@@ -208,6 +234,7 @@ const steps = [
 
 			<nav class="dm-nav" aria-label="页面导航" data-nav>
 				<a href="#features" data-nav-section="features">核心特性</a>
+				<a href="#drawing-tablet" data-nav-section="drawing-tablet">数位板</a>
 				<a href="#measured" data-nav-section="measured">实测与架构</a>
 				<a href="#download" data-nav-section="download">下载</a>
 				<a href={docs('')}>文档</a>
@@ -253,12 +280,13 @@ const steps = [
 
 					<p class="dm-hero__lede">
 						不靠 Wi-Fi、零网络权限、多屏并接。桌伴副屏在 USB-C AOA 双向 Bulk 通道上自研低延迟流式协议，为
-						macOS 与 Windows 创建系统级独立虚拟扩展屏，并回传四模式反向触控与系统音频。
+						macOS 与 Windows 创建系统级独立虚拟扩展屏，并回传四模式反向触控、免驱压感数位笔与系统音频。
 					</p>
 
 					<ul class="dm-hero__pills">
 						<li class="dm-pill"><Glyph name="usb" size={14} />USB-C AOA 有线</li>
 						<li class="dm-pill"><Glyph name="display" size={14} />多设备独立虚拟屏</li>
+						<li class="dm-pill"><Glyph name="edit" size={14} />数位屏 & 纯数位板</li>
 						<li class="dm-pill"><Glyph name="touch" size={14} />四模式反向触控</li>
 						<li class="dm-pill"><Glyph name="permissions" size={14} />移动端零网络权限</li>
 					</ul>
@@ -338,6 +366,7 @@ const steps = [
 									<button type="button" data-mode="extend" aria-pressed="true">扩展副屏</button>
 									<button type="button" data-mode="mirror" aria-pressed="false">镜像主屏</button>
 									<button type="button" data-mode="keys" aria-pressed="false">键鼠 + Touch Bar</button>
+									<button type="button" data-mode="tablet" aria-pressed="false">数位板</button>
 								</div>
 							</div>
 
@@ -471,8 +500,156 @@ const steps = [
 			</div>
 		</section>
 
+		<!-- ============ v1.17.0 Drawing Tablet & ExpressKeys ============ -->
+		<section class="dm-section dm-section--alt" id="drawing-tablet">
+			<div class="dm-container">
+				<div class="dm-section__head">
+					<span class="dm-eyebrow"><Glyph name="edit" size={14} />v1.17.0 · 数位屏 & 纯数位板</span>
+					<h2 class="dm-section__title">免驱压感数位屏，一键切入零视频流纯数位板</h2>
+					<p class="dm-section__lede">
+						新增 <code>WorkMode::DrawingTablet</code> 与 32 字节 <code>PenInputEvent</code> 协议：
+						不仅能在扩展副屏与镜像主屏画面上直接用笔绘制，平板端还可随时切入深色 OLED 纯数位板画布，搭配可自定义多方案 ExpressKeys 快捷键栏。
+					</p>
+				</div>
+
+				<div class="dm-tablet-modes">
+					<article class="dm-tablet-card">
+						<div class="dm-tablet-card__head">
+							<h3>数位屏直画（Screen Tablet）</h3>
+							<span class="dm-tablet-card__badge">扩展 / 镜像画面直写</span>
+						</div>
+						<p>
+							在「扩展副屏」或「镜像主屏」上直接落笔，无论当前选择何种触控模式（含虚拟触控板），检测到手写笔即自动高优旁路为绝对坐标数位笔注入。
+						</p>
+						<ul class="dm-tablet-card__list">
+							<li>
+								<Glyph name="check" size={16} />
+								<span>完整透传压感、X/Y 倾角、悬停（Hover）、软/硬橡皮擦与笔侧键</span>
+							</li>
+							<li>
+								<Glyph name="check" size={16} />
+								<span>150 ms 抬笔防误触窗口：笔活跃及抬笔后 150 ms 内自动屏蔽手指误触</span>
+							</li>
+						</ul>
+					</article>
+
+					<article class="dm-tablet-card">
+						<div class="dm-tablet-card__head">
+							<h3>纯数位板模式（Drawing Tablet）</h3>
+							<span class="dm-tablet-card__badge">零视频流 · 8 ms 保活</span>
+						</div>
+						<p>
+							切入后暂停视频编码推流并自动销毁虚拟扩展屏（窗口安全回收主屏），平板化身低延迟深色 OLED 感应画布，将笔坐标精确映射到指定物理显示器。
+						</p>
+						<ul class="dm-tablet-card__list">
+							<li>
+								<Glyph name="check" size={16} />
+								<span>支持「等比居中（防画圆畸变）/ 铺满全屏」切换与 0 延迟双环跟手光标</span>
+							</li>
+							<li>
+								<Glyph name="check" size={16} />
+								<span>多屏主机可在桌面端拓扑画布切换目标物理显示器，即时下发 <code>TabletTargetInfo</code></span>
+							</li>
+						</ul>
+					</article>
+				</div>
+
+				<div class="dm-tablet-stack">
+					{
+						tabletEndpoints.map((ep) => (
+							<article class="dm-tablet-end">
+								<span class="dm-tablet-end__role">{ep.role}</span>
+								<h4>{ep.title}</h4>
+								<p>{ep.detail}</p>
+							</article>
+						))
+					}
+				</div>
+
+				<div class="dm-tablet-keys">
+					<div>
+						<h3>可自定义多方案 ExpressKeys 快捷键栏</h3>
+						<p>
+							内置「通用绘画 / 笔记批注 / 设计通用」3 套方案，支持最多 <strong>12 套</strong>自定义方案、每套 <strong>1–10</strong> 个按键槽位与全方案重命名；
+							支持左/右手边切换、一键折叠收起与分组可视化选键编辑器，并按连接的 macOS（<code>⌘</code>）或 Windows（<code>Ctrl</code>）主机自动适配键帽提示。
+						</p>
+					</div>
+					<div class="dm-tablet-keys__pills">
+						<span class="dm-chip dm-chip--accent">3 套内置 · 最多 12 套方案</span>
+						<span class="dm-chip">组合键点按（含长按连发）</span>
+						<span class="dm-chip">按住保持（多键同按）</span>
+						<span class="dm-chip">软橡皮开关</span>
+						<span class="dm-chip">笔右键按住</span>
+					</div>
+				</div>
+
+				<div class="dm-tablet-gallery">
+					<figure class="dm-shot">
+						<img
+							src={homeModesUi.src}
+							width={homeModesUi.width}
+							height={homeModesUi.height}
+							alt="桌伴副屏平板端首页 2×2 工作模式卡片：扩展副屏、镜像主屏、键盘与触控板、数位板"
+							loading="lazy"
+							decoding="async"
+						/>
+						<figcaption>
+							<Glyph name="display" size={16} />
+							<span>
+								平板端首页 2×2 工作模式卡片：扩展副屏、镜像主屏、键盘与触控板、数位板一键热切换（纯数位板入口仅平板端展示）。
+							</span>
+						</figcaption>
+					</figure>
+
+					<figure class="dm-shot">
+						<img
+							src={drawingTabletUi.src}
+							width={drawingTabletUi.width}
+							height={drawingTabletUi.height}
+							alt="桌伴副屏纯数位板模式 OLED 深色画布：等比居中感应区、双环悬停光标与左侧 ExpressKeys 快捷键栏"
+							loading="lazy"
+							decoding="async"
+						/>
+						<figcaption>
+							<Glyph name="edit" size={16} />
+							<span>
+								纯数位板模式深色 OLED 画布：四角定位标标出等比感应区（<code>2940×1912 · 等比映射</code>），双环跟手光标零动画延迟，左侧随附 ExpressKeys 快捷键栏。
+							</span>
+						</figcaption>
+					</figure>
+
+					<figure class="dm-shot">
+						<img
+							src={expressKeysEditorUi.src}
+							width={expressKeysEditorUi.width}
+							height={expressKeysEditorUi.height}
+							alt="桌伴副屏自定义 ExpressKeys 编辑器：多方案切换、新增空白或复制场景、四种动作与分组可视化选键"
+							loading="lazy"
+							decoding="async"
+						/>
+						<figcaption>
+							<Glyph name="settings" size={16} />
+							<span>
+								自定义 ExpressKeys 编辑器：支持新增空白或复制场景（最多 12 套）、全部方案重命名、上移/下移调序、4 种动作切换与分组可视化选键。
+							</span>
+						</figcaption>
+					</figure>
+				</div>
+
+				<div class="dm-tablet-actions">
+					<p class="dm-tablet-actions__note">
+						Windows 绘画软件（如 Krita / CSP）需在设置中开启 Windows Ink / Tablet PC 模式；若绘画软件以管理员身份运行，桌面主控端也需以管理员身份启动。
+					</p>
+					<a class="dm-btn dm-btn--secondary" href={docs('features/drawing-tablet/')}>
+						<Glyph name="info" size={16} />
+						<span>查看《数位屏与数位板》文档</span>
+					</a>
+				</div>
+			</div>
+		</section>
+
 		<!-- ============ Screenshot + pipeline + telemetry ============ -->
-		<section class="dm-section dm-section--alt" id="measured">
+		<section class="dm-section" id="measured">
 			<div class="dm-container">
 				<div class="dm-section__head">
 					<span class="dm-eyebrow"><Glyph name="diagnostics" size={14} />实测与架构</span>
@@ -596,7 +773,7 @@ const steps = [
 		</section>
 
 		<!-- ============================ Download ============================ -->
-		<section class="dm-section" id="download">
+		<section class="dm-section dm-section--alt" id="download">
 			<div class="dm-container">
 				<div class="dm-section__head">
 					<span class="dm-eyebrow"><Glyph name="update" size={14} />下载中心</span>
@@ -608,8 +785,8 @@ const steps = [
 					</p>
 					<p class="dm-section__lede">
 						<strong>HarmonyOS NEXT 用户</strong>：鸿蒙平板 / 手机可直接在 <strong>华为应用市场</strong> 搜索
-						<strong>「桌伴副屏」</strong> 安装已上架的 {release.version} 客户端，无需重签，也无需安装 DevEco Studio；下方未签名
-						.hap 仅供需要离线重签或源码定制的开发者使用。
+						<strong>「桌伴副屏」</strong> 安装已上架的 <strong>v1.16.0</strong> 客户端（无需重签或安装 DevEco Studio；
+						<code>v1.17.0</code> 目前正在应用市场审核中，如需提前体验数位板功能可使用下方未签名 <code>.hap</code> 自行签名或从源码编译）。
 					</p>
 				</div>
 
@@ -905,7 +1082,12 @@ const steps = [
 				const modeButtons = Array.from(document.querySelectorAll('[data-mode]'));
 
 				const state = { active: 'pad', dir: 'right', mode: 'extend' };
-				const modeLabel = { extend: '扩展副屏', mirror: '镜像主屏', keys: '键鼠 + Touch Bar' };
+				const modeLabel = {
+					extend: '扩展副屏',
+					mirror: '镜像主屏',
+					keys: '键鼠 + Touch Bar',
+					tablet: '纯数位板',
+				};
 				const dirLabel = { right: '右侧', left: '左侧', top: '上方', bottom: '下方' };
 
 				// Apple 精确动量投射公式（WWDC 2018 Designing Fluid Interfaces）
@@ -1136,7 +1318,9 @@ const steps = [
 					});
 					Object.entries(screens).forEach(([key, el]) => {
 						if (!el) return;
-						el.setAttribute('data-active', key === state.active ? 'true' : 'false');
+						const isActive = key === state.active;
+						el.setAttribute('data-active', isActive ? 'true' : 'false');
+						el.setAttribute('data-mode', isActive ? state.mode : 'extend');
 					});
 					dirButtons.forEach((btn) => {
 						btn.setAttribute('aria-pressed', btn.dataset.dir === state.dir ? 'true' : 'false');
@@ -1144,9 +1328,6 @@ const steps = [
 					modeButtons.forEach((btn) => {
 						btn.setAttribute('aria-pressed', btn.dataset.mode === state.mode ? 'true' : 'false');
 					});
-
-					const activeScreen = screens[state.active];
-					if (activeScreen) activeScreen.setAttribute('data-mode', state.mode);
 
 					const spec = {
 						host: { fps: '—', codec: '内建', res: '2560×1664', link: '本机' },
@@ -1158,6 +1339,10 @@ const steps = [
 						extend: `${spec.fps} · ${spec.codec} · ${spec.res} · ${spec.link} · 0 Drop`,
 						mirror: `${spec.fps} · ${spec.codec} · ${spec.res} · 镜像 · 0 Drop`,
 						keys: `键鼠 + Touch Bar · ${spec.link} · 0 Drop`,
+						tablet:
+							state.active === 'phone'
+								? `纯数位板仅平板提供 · 手机支持数位屏 / 键鼠`
+								: `纯数位板 · 零视频流 · 压感/倾角 + ExpressKeys · ${spec.link}`,
 					}[state.mode];
 
 					if (hud) hud.textContent = modeTelemetry;
@@ -1165,8 +1350,14 @@ const steps = [
 
 					const padFps = stage.querySelector('[data-screen-fps="pad"]');
 					const phoneFps = stage.querySelector('[data-screen-fps="phone"]');
-					if (padFps) padFps.textContent = state.mode === 'keys' ? '键鼠台' : '120 FPS';
-					if (phoneFps) phoneFps.textContent = state.mode === 'keys' ? '键鼠台' : '60 FPS';
+					if (padFps) {
+						padFps.textContent =
+							state.mode === 'keys' ? '键鼠台' : state.mode === 'tablet' ? '数位板' : '120 FPS';
+					}
+					if (phoneFps) {
+						phoneFps.textContent =
+							state.mode === 'keys' ? '键鼠台' : state.mode === 'tablet' ? '仅平板' : '60 FPS';
+					}
 
 					segGroups.forEach((seg) => syncSegThumb(seg, Boolean(opts.immediate)));
 					place(opts);

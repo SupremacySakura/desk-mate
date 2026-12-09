@@ -38,7 +38,7 @@ description: 自动排布、镜像主屏、文字清晰与最高码率、HiDPI �
 
 ## 镜像主屏模式（`WorkMode::MirrorDisplay = 3`）
 
-四端同步支持「扩展副屏 / 镜像主屏 / 键盘与触控板」不断链热切换。
+四端同步支持「扩展副屏 / 镜像主屏 / 键盘与触控板 / 数位板（平板）」不断链热切换。
 
 - **虚拟屏生命周期**：切入镜像时立即停止旧采集 → 销毁该设备的虚拟扩展屏（让系统把原副屏窗口回收至物理屏）→ 启动物理镜像源采集；切回扩展时重建虚拟屏并恢复方位与 HiDPI 档位。
 - **镜像源选择**：默认跟随主屏；主机存在 ≥ 2 块物理显示器时可指定任意在线物理显示器，按设备持久化到 `PairedDeviceStore.mirrorSourceDisplayID`；记忆的显示器离线时静默回退主屏。
@@ -81,6 +81,7 @@ kInputCapTrackpadSurface = 0x0004;
 kInputCapTouchBar        = 0x0008;
 kInputCapMirrorDisplay   = 0x0010;  // 支持 WorkMode::MirrorDisplay (3)
 kInputCapStreamQuality   = 0x0020;  // 支持 ControlOpcode::SetStreamQuality (0x0D)
+kInputCapStylusPen       = 0x0040;  // 支持 PenInputEvent 与 WorkMode::DrawingTablet (4)
 ```
 
 客户端仅在对应能力位置位时才启用相关入口；未置位时本地设置仍可保存，但跳过下发以免触发旧版 Host 的 `UnsupportedControlOpcode`。`proto_rev` 维持 `1`，与旧版客户端 / 主控端 100% 互通。
@@ -108,4 +109,5 @@ kInputCapStreamQuality   = 0x0020;  // 支持 ControlOpcode::SetStreamQuality (0
 ## 相关文档
 
 - 仓库设计文档：[docs/pro-display-design.md](https://github.com/SupremacySakura/desk-mate/blob/main/docs/pro-display-design.md)
+- 数位屏与数位板：[数位屏与数位板](/desk-mate/docs/features/drawing-tablet/)
 - 线缆格式与 Session API：[docs/protocol.md](https://github.com/SupremacySakura/desk-mate/blob/main/docs/protocol.md)

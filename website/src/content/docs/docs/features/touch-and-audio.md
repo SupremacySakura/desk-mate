@@ -19,6 +19,7 @@ description: 四模式反向触控、键盘与触控板 + Touch Bar 热切换、
 - 每条 `DeviceChannel` 拥有独立的 `TouchInputEngine` 状态机，并映射到对应显示器的全局 CoreGraphics `bounds`，实现多台设备各自在自身扩展屏幕内的独立操作。
 - 前两种「实验性」模式在签名具备 `IOHIDUserDevice` Virtual HID 权限时启用原生通路，否则自动无感回退到 CoreGraphics / 相对触控板手势映射。
 - 移动端在 C++ 原生层采集多指触点（HarmonyOS 通过 `OH_NativeXComponent`，Android 通过 `MotionEvent` 快照差分），`OnSurfaceChanged` 时保留同指针解码器并在每次触摸时动态重读尺寸，保证横竖屏切换后归一化坐标依然准确。
+- 检测到手写笔（`M-Pencil` / Android `Stylus`）时自动高优旁路为绝对坐标数位笔注入，并启用 **150 ms 抬笔防误触**（详见 [数位屏与数位板](/desk-mate/docs/features/drawing-tablet/)）。
 
 ## 键盘与触控板模式（热切换）
 
@@ -26,9 +27,9 @@ description: 四模式反向触控、键盘与触控板 + Touch Bar 热切换、
 
 ### 协议与状态机
 
-- `ControlOpcode::SetWorkMode (0x0C)`：2 字节定长 `mode (u8)` + `flags (u8)`；`ExtendedDisplay` / `KeyboardTrackpad` / `MirrorDisplay`。
+- `ControlOpcode::SetWorkMode (0x0C)`：2 字节定长 `mode (u8)` + `flags (u8)`；支持 `ExtendedDisplay (1)` / `KeyboardTrackpad (2)` / `MirrorDisplay (3)` / `DrawingTablet (4)` 四种工作模式。
 - 双向热切换：Client 请求 `SetWorkMode(mode, flags=0)` → Host 校验并执行 → 回复 `SetWorkMode(actual_mode, kWorkModeFlagAck)`；Host 主动切换时先执行本地切换再下发带 `Ack` 的 `SetWorkMode`。
-- 切入键鼠模式保持 `Streaming` 态并暂停音视频推流；切回时强制发送 IDR。
+- 切入键鼠模式或纯数位板模式时保持 `Streaming` 态并暂停音视频推流（保持 8 ms 轻量 USB 保活）；切回扩展 / 镜像时强制发送 IDR。
 - 握手阶段 `STREAM_PREPARE` 向后兼容扩展 4 字节 `HostCapabilities` 尾部（`kClientConfigFlagExtendedPrepare = 0x0100`），携带 `host_os`、`trackpad_backend`、`input_capabilities`。
 
 ### macOS 注入引擎
@@ -89,5 +90,6 @@ Touch Bar 复用现有 `MessageType::Control (0x04)` 帧封装（32 字节固定
 
 ## 相关文档
 
+- 数位屏直画、纯数位板与 ExpressKeys：[数位屏与数位板](/desk-mate/docs/features/drawing-tablet/)
 - Touch Bar 协议与架构：[docs/touch-bar-design.md](https://github.com/SupremacySakura/desk-mate/blob/main/docs/touch-bar-design.md)
 - 工程架构与平台边界：[docs/architecture.md](https://github.com/SupremacySakura/desk-mate/blob/main/docs/architecture.md)

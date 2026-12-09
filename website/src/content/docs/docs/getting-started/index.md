@@ -31,7 +31,7 @@ description: 桌伴副屏（DeskMate）四端系统要求、下载选择与三�
 | macOS Intel | `DeskMate-v*-macos-x86_64.dmg`（另有同名 `.zip`） | 缺失 HEVC 硬编的机型会自动回退到 H.264 |
 | Windows | `DeskMate-v*-windows-x64.zip` | 解压后直接运行静态链接的 `桌伴副屏.exe` |
 | Android | `DeskMate-v*-android.apk` | 下载即装，无需开启 USB 调试 |
-| HarmonyOS NEXT | **华为应用市场搜索「桌伴副屏」直接安装（`v1.16.0` 已上架，推荐）**；另有 `DeskMate-v*-harmonyos-unsigned.hap` | 应用市场一键安装，无需重签或 DevEco Studio；未签名 `.hap` 仅供需要离线重签 / 源码定制的开发者 |
+| HarmonyOS NEXT | **华为应用市场搜索「桌伴副屏」直接安装（`v1.16.0` 已上架，推荐）**；另有 `DeskMate-v*-harmonyos-unsigned.hap` | 应用市场一键安装（`v1.17.0` 正在审核中）；未签名 `.hap` 仅供需要离线重签 / 源码定制的开发者提前体验新版 |
 
 每个产物都附带 `.sha256` 校验文件；落地页的下载中心可以直接展开并复制 SHA-256。
 
@@ -47,7 +47,7 @@ xattr -dr com.apple.quarantine "/Applications/桌伴副屏.app"
 
 **华为应用市场搜索「桌伴副屏」直接安装（`v1.16.0` 已上架，推荐）**
 
-鸿蒙平板与手机用户直接打开设备上的 **华为应用市场**，搜索 **「桌伴副屏」** 一键安装即可（应用名称 `桌伴副屏`，包名 `com.supremacy.deskmate`），无需手动重签，也无需安装 DevEco Studio。
+鸿蒙平板与手机用户直接打开设备上的 **华为应用市场**，搜索 **「桌伴副屏」** 一键安装即可（应用名称 `桌伴副屏`，包名 `com.supremacy.deskmate`），无需手动重签，也无需安装 DevEco Studio。`v1.17.0` 目前正在应用市场审核中，如需提前体验新版数位板功能可使用下方未签名 `.hap` 自行重签安装。
 
 **未签名 `.hap` 重签安装（开发者 / 离线备选）**
 
@@ -74,8 +74,8 @@ HarmonyOS NEXT **不支持直接安装未签名的 `.hap`**。Release 提供的 
 
 ## 5. 连接后的常见入口
 
-- 桌面端左侧设备列表按「本机 / 在线 / 离线」分组；设备 `⋯` 菜单提供 **扩展 / 镜像 / 键鼠** 三态切换、**副屏方位**、**HiDPI 缩放 3 档** 与 **镜像源显示器**。
-- 设备端首页提供 **扩展副屏 / 镜像主屏 / 键盘与触控板** 三张工作模式卡片；全屏 HUD 可一键横竖屏翻转或热切到键鼠模式。
+- 桌面端左侧设备列表按「本机 / 在线 / 离线」分组；设备 `⋯` 菜单提供 **扩展 / 镜像 / 键鼠 / 数位板（平板）** 四态切换、**副屏方位**、**HiDPI 缩放 3 档** 与 **镜像 / 数位板映射显示器**。
+- 平板端首页提供 **扩展副屏 / 镜像主屏 / 键盘与触控板 / 数位板** 四张工作模式卡片（手机端隐藏纯数位板入口，保留前三种模式及屏幕直画能力）；全屏 HUD 可一键横竖屏翻转或热切到键鼠 / 数位板模式。
 - 客户端「设置」里可调输出分辨率、刷新率、画质模式与最高码率；全屏性能浮窗实时显示 Rx / Rd FPS、丢帧率、码率、USB RTT、硬解耗时与电量。
 
 ## 下一步
@@ -85,4 +85,5 @@ HarmonyOS NEXT **不支持直接安装未签名的 `.hap`**。Release 提供的 
 - [HarmonyOS NEXT 客户端指南](/desk-mate/docs/guides/harmonyos/)
 - [Android 客户端指南](/desk-mate/docs/guides/android/)
 - [显示与多屏拓扑](/desk-mate/docs/features/display-and-topology/)
+- [数位屏与数位板](/desk-mate/docs/features/drawing-tablet/)
 - [常见问题排查](/desk-mate/docs/guides/troubleshooting/)

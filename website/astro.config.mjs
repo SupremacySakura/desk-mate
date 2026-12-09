@@ -63,6 +63,7 @@ export default defineConfig({
 					items: [
 						{ label: '显示与多屏拓扑', link: '/docs/features/display-and-topology/' },
 						{ label: '反向触控、键鼠台与音频', link: '/docs/features/touch-and-audio/' },
+						{ label: '数位屏与数位板', link: '/docs/features/drawing-tablet/' },
 					],
 				},
 				{
