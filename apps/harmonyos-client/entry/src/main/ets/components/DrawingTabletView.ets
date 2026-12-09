@@ -67,12 +67,14 @@ export struct DrawingTabletView {
   @Prop targetWidthPx: number = 0;
   @Prop targetHeightPx: number = 0;
   @Prop @Watch('onPageHideTokenChanged') pageHideToken: number = 0;
+  @Prop @Watch('onDismissModalTokenChanged') dismissModalToken: number = 0;
   @Prop padLeft: number = 12;
   @Prop padRight: number = 12;
   @Prop padTop: number = 10;
   @Prop padBottom: number = 10;
   onReturnHome: () => void = () => {};
   onSwitchToDisplay: () => void = () => {};
+  onModalOpenChanged: (open: boolean) => void = () => {};
 
   @StorageLink(EXPRESS_KEYS_STORAGE_KEY_PROPORTIONS) private forceProportions: boolean = true;
   @StorageLink(EXPRESS_KEYS_STORAGE_KEY_ON_RIGHT) private expressKeysOnRight: boolean = false;
@@ -148,17 +150,47 @@ export struct DrawingTabletView {
   private openPressureModal(): void {
     this.releaseTransientExpressInputs();
     this.penRouter.cancelIfActive(true);
+    this.penFeedback = {
+      active: false,
+      inContact: false,
+      xVp: 0,
+      yVp: 0,
+      pressure: 0,
+      eraser: this.softwareEraser
+    };
     this.profilePopoverOpen = false;
     this.editMode = false;
     this.pressureModalOpen = true;
+    this.notifyModalOpenState();
+  }
+
+  private notifyModalOpenState(): void {
+    this.onModalOpenChanged(this.editorOpen || this.pressureModalOpen);
+  }
+
+  private onDismissModalTokenChanged(): void {
+    if (this.pressureModalOpen) {
+      this.pressureModalOpen = false;
+      this.notifyModalOpenState();
+    } else if (this.editorOpen) {
+      this.editorOpen = false;
+      this.editorInitialAction = 'none';
+      this.notifyModalOpenState();
+    }
   }
 
   aboutToDisappear(): void {
     this.isDisappeared = true;
+    this.pressureModalOpen = false;
+    this.editorOpen = false;
+    this.notifyModalOpenState();
     this.releaseAllInputs();
   }
 
   private onPageHideTokenChanged(): void {
+    this.pressureModalOpen = false;
+    this.editorOpen = false;
+    this.notifyModalOpenState();
     this.releaseAllInputs();
     this.penFeedback = {
       active: false,
@@ -210,6 +242,7 @@ export struct DrawingTabletView {
     this.editorInitialSlotIndex = slotIndex;
     this.editorInitialAction = initialAction;
     this.editorOpen = true;
+    this.notifyModalOpenState();
   }
 
   private activeSurfaceRect(): PenSurfaceRect {
@@ -1463,6 +1496,9 @@ export struct DrawingTabletView {
       }
     })
     .onTouch((event: TouchEvent) => {
+      if (this.pressureModalOpen || this.editorOpen) {
+        return;
+      }
       this.penRouter.handleTouchEvent(
         event,
         this.activeSurfaceRect(),
@@ -1473,6 +1509,9 @@ export struct DrawingTabletView {
       );
     })
     .onHover((isHover: boolean, event: HoverEvent) => {
+      if (this.pressureModalOpen || this.editorOpen) {
+        return;
+      }
       this.penRouter.handleHover(
         isHover,
         event,
@@ -1484,6 +1523,9 @@ export struct DrawingTabletView {
       );
     })
     .onHoverMove((event: HoverEvent) => {
+      if (this.pressureModalOpen || this.editorOpen) {
+        return;
+      }
       this.penRouter.handleHoverMove(
         event,
         this.activeSurfaceRect(),
@@ -1538,6 +1580,7 @@ export struct DrawingTabletView {
           onClose: () => {
             this.editorOpen = false;
             this.editorInitialAction = 'none';
+            this.notifyModalOpenState();
           }
         })
           .width('100%')
@@ -1553,6 +1596,7 @@ export struct DrawingTabletView {
           },
           onClose: () => {
             this.pressureModalOpen = false;
+            this.notifyModalOpenState();
           }
         })
           .width('100%')

@@ -115,6 +115,13 @@ final class PressureCurveModal extends FrameLayout {
     private final FrameLayout telemetryBarTrack;
     private final SketchPreviewView sketchPreviewView;
     private boolean lastStackedLayout;
+    private String lastModeUiKey = "";
+    private int lastClearBtnState = -1;
+    private int lastTelemetrySourceState = -1;
+    private boolean lastTelemetryActiveState;
+    private TextView headerTitleView;
+    private LinearLayout.LayoutParams resetBtnLp;
+    private TextView doneBtnView;
 
     PressureCurveModal(Context context, Callbacks callbacks) {
         super(context);
@@ -142,23 +149,36 @@ final class PressureCurveModal extends FrameLayout {
         header.setOrientation(LinearLayout.HORIZONTAL);
         header.setGravity(Gravity.CENTER_VERTICAL);
 
-        final TextView title = new TextView(context);
-        title.setText("压感曲线与试笔");
-        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f);
-        title.setTypeface(Typeface.DEFAULT_BOLD);
-        title.setTextColor(COLOR_INK_PRIMARY);
-        header.addView(title, UiModels.rightMarginLp(context, 10f));
+        final LinearLayout headerLeft = new LinearLayout(context);
+        headerLeft.setOrientation(LinearLayout.HORIZONTAL);
+        headerLeft.setGravity(Gravity.CENTER_VERTICAL);
+
+        headerTitleView = new TextView(context);
+        headerTitleView.setText("压感曲线与试笔");
+        headerTitleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f);
+        headerTitleView.setTypeface(Typeface.DEFAULT_BOLD);
+        headerTitleView.setTextColor(COLOR_INK_PRIMARY);
+        headerTitleView.setMaxLines(1);
+        headerTitleView.setEllipsize(TextUtils.TruncateAt.END);
+        final LinearLayout.LayoutParams titleLp = new LinearLayout.LayoutParams(
+            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        titleLp.rightMargin = dp(8f);
+        headerLeft.addView(headerTitleView, titleLp);
 
         modeBadgeView = new TextView(context);
         modeBadgeView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
         modeBadgeView.setTypeface(Typeface.DEFAULT_BOLD);
         modeBadgeView.setTextColor(0xFF9DC0FF);
-        modeBadgeView.setPadding(dp(9f), dp(3f), dp(9f), dp(3f));
+        modeBadgeView.setMaxLines(1);
+        modeBadgeView.setPadding(dp(8f), dp(3f), dp(8f), dp(3f));
         modeBadgeView.setBackground(StudioDrawables.pill(
             context, 0xFF1F2D49, 0x4060A5FA, 0.6f));
-        header.addView(modeBadgeView);
+        headerLeft.addView(modeBadgeView);
 
-        header.addView(new View(context), new LinearLayout.LayoutParams(0, 1, 1f));
+        final LinearLayout.LayoutParams hlLp = new LinearLayout.LayoutParams(
+            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        hlLp.rightMargin = dp(8f);
+        header.addView(headerLeft, hlLp);
 
         resetBtn = new LinearLayout(context);
         resetBtn.setOrientation(LinearLayout.HORIZONTAL);
@@ -171,28 +191,30 @@ final class PressureCurveModal extends FrameLayout {
         resetLabelView.setText("恢复线性");
         resetLabelView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
         resetLabelView.setTypeface(Typeface.DEFAULT_BOLD);
+        resetLabelView.setMaxLines(1);
         final LinearLayout.LayoutParams rLblLp = new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         rLblLp.leftMargin = dp(4f);
         resetBtn.addView(resetLabelView, rLblLp);
         UiModels.attachPressScale(resetBtn);
         resetBtn.setOnClickListener(v -> selectPreset(PressureCurve.MODE_LINEAR));
-        final LinearLayout.LayoutParams resetLp = new LinearLayout.LayoutParams(
+        resetBtnLp = new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, dp(30f));
-        resetLp.rightMargin = dp(8f);
-        header.addView(resetBtn, resetLp);
+        resetBtnLp.rightMargin = dp(8f);
+        header.addView(resetBtn, resetBtnLp);
 
-        final TextView doneBtn = new TextView(context);
-        doneBtn.setText("完成");
-        doneBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
-        doneBtn.setTypeface(Typeface.DEFAULT_BOLD);
-        doneBtn.setTextColor(Color.WHITE);
-        doneBtn.setGravity(Gravity.CENTER);
-        doneBtn.setPadding(dp(16f), 0, dp(16f), 0);
-        doneBtn.setBackground(StudioDrawables.pill(context, COLOR_ACCENT, 0xFF78ADFF, 0.6f));
-        UiModels.attachPressScale(doneBtn);
-        doneBtn.setOnClickListener(v -> closeModal());
-        header.addView(doneBtn, new LinearLayout.LayoutParams(
+        doneBtnView = new TextView(context);
+        doneBtnView.setText("完成");
+        doneBtnView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        doneBtnView.setTypeface(Typeface.DEFAULT_BOLD);
+        doneBtnView.setTextColor(Color.WHITE);
+        doneBtnView.setGravity(Gravity.CENTER);
+        doneBtnView.setMaxLines(1);
+        doneBtnView.setPadding(dp(16f), 0, dp(16f), 0);
+        doneBtnView.setBackground(StudioDrawables.pill(context, COLOR_ACCENT, 0xFF78ADFF, 0.6f));
+        UiModels.attachPressScale(doneBtnView);
+        doneBtnView.setOnClickListener(v -> closeModal());
+        header.addView(doneBtnView, new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, dp(30f)));
         modalCard.addView(header, UiModels.bottomMarginLp(context, 12f));
 
@@ -329,8 +351,10 @@ final class PressureCurveModal extends FrameLayout {
         telemetryBarTrack.setBackground(StudioDrawables.pill(context, 0xFF1A202C, Color.TRANSPARENT, 0f));
         telemetryBarFill = new View(context);
         telemetryBarFill.setBackground(StudioDrawables.pill(context, 0xFF3D82FF, Color.TRANSPARENT, 0f));
+        telemetryBarFill.setPivotX(0f);
+        telemetryBarFill.setScaleX(0f);
         telemetryBarTrack.addView(telemetryBarFill, new FrameLayout.LayoutParams(
-            0, ViewGroup.LayoutParams.MATCH_PARENT));
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         telemetryCard.addView(telemetryBarTrack, new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, dp(4f)));
         sketchPane.addView(telemetryCard, UiModels.bottomMarginLp(context, 8f));
@@ -374,18 +398,35 @@ final class PressureCurveModal extends FrameLayout {
             final int targetH = parentH > 0
                 ? Math.min(Math.round(parentH * 0.90f), dp(590f))
                 : dp(590f);
-            final boolean stacked = targetW < dp(600f);
-            if (stacked != lastStackedLayout) {
-                applySplitOrientation(stacked);
-            }
             super.onMeasure(
                 MeasureSpec.makeMeasureSpec(targetW, MeasureSpec.EXACTLY),
                 MeasureSpec.makeMeasureSpec(targetH, MeasureSpec.EXACTLY));
+        }
+
+        @Override
+        protected void onSizeChanged(int w, int h, int oldw, int oldh) {
+            super.onSizeChanged(w, h, oldw, oldh);
+            final boolean stacked = w > 0 && w < dp(600f);
+            if (stacked != lastStackedLayout) {
+                post(() -> {
+                    if (stacked != lastStackedLayout) {
+                        applySplitOrientation(stacked);
+                    }
+                });
+            }
         }
     }
 
     private void applySplitOrientation(boolean stacked) {
         lastStackedLayout = stacked;
+        headerTitleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, stacked ? 14f : 15.5f);
+        resetBtn.setPadding(dp(stacked ? 8f : 11f), 0, dp(stacked ? 9f : 12f), 0);
+        resetLabelView.setTextSize(TypedValue.COMPLEX_UNIT_SP, stacked ? 11f : 12f);
+        resetBtnLp.rightMargin = dp(stacked ? 6f : 8f);
+        resetBtn.setLayoutParams(resetBtnLp);
+        doneBtnView.setTextSize(TypedValue.COMPLEX_UNIT_SP, stacked ? 11.5f : 12.5f);
+        doneBtnView.setPadding(dp(stacked ? 12f : 16f), 0, dp(stacked ? 12f : 16f), 0);
+
         splitBody.removeAllViews();
         if (stacked) {
             splitBody.setOrientation(LinearLayout.VERTICAL);
@@ -408,15 +449,25 @@ final class PressureCurveModal extends FrameLayout {
         }
     }
 
+    @Override
+    public boolean onHoverEvent(MotionEvent event) {
+        // Consume any hover events over the modal scrim/card/curve pane so they
+        // never fall through to the underlying TabletCanvasView.
+        return true;
+    }
+
     void open(PressureCurve.Config cfg) {
         this.draftConfig = PressureCurve.cloneConfig(cfg);
         this.previewCurve.setConfig(this.draftConfig);
         this.draggingHandle = 0;
         this.hasUncommittedDrag = false;
+        this.activeStroke = null;
         this.liveActive = false;
-        if (this.liveRawPressure > 0f) {
-            this.liveMappedPressure = this.previewCurve.evaluate(this.liveRawPressure);
-        }
+        this.hoverActive = false;
+        this.liveIsStylus = false;
+        this.liveUsedFinger = false;
+        this.liveRawPressure = 0f;
+        this.liveMappedPressure = 0f;
         syncUiState();
         curveCanvasView.invalidate();
         sketchPreviewView.invalidate();
@@ -426,6 +477,14 @@ final class PressureCurveModal extends FrameLayout {
 
     void closeModal() {
         flushDragCommit();
+        this.draggingHandle = 0;
+        this.activeStroke = null;
+        this.liveActive = false;
+        this.hoverActive = false;
+        this.liveIsStylus = false;
+        this.liveUsedFinger = false;
+        this.liveRawPressure = 0f;
+        this.liveMappedPressure = 0f;
         setVisibility(View.GONE);
         if (callbacks != null) {
             callbacks.onClose();
@@ -491,77 +550,98 @@ final class PressureCurveModal extends FrameLayout {
         strokes.clear();
         activeStroke = null;
         totalSketchPoints = 0;
+        hoverActive = false;
         liveActive = false;
+        liveIsStylus = false;
         liveRawPressure = 0f;
         liveMappedPressure = 0f;
         liveUsedFinger = false;
-        syncUiState();
+        syncClearAndTelemetryUi();
         curveCanvasView.invalidate();
         sketchPreviewView.invalidate();
     }
 
     private void syncUiState() {
+        syncCurveUiState();
+        syncClearAndTelemetryUi();
+    }
+
+    private void syncCurveUiState() {
         final Context ctx = getContext();
-        final boolean isLinear = PressureCurve.MODE_LINEAR.equals(draftConfig.mode);
-        modeBadgeView.setText(PressureCurve.modeLabel(draftConfig.mode));
+        final String mode = draftConfig.mode != null ? draftConfig.mode : PressureCurve.MODE_LINEAR;
+        if (!mode.equals(lastModeUiKey)) {
+            lastModeUiKey = mode;
+            final boolean isLinear = PressureCurve.MODE_LINEAR.equals(mode);
+            modeBadgeView.setText(PressureCurve.modeLabel(mode));
+            modeDescView.setText(PressureCurve.modeDescription(mode));
 
-        resetBtn.setEnabled(!isLinear);
-        resetBtn.setBackground(StudioDrawables.pill(
-            ctx, isLinear ? 0xFF171B24 : 0xFF1E2432,
-            isLinear ? 0x0FFFFFFF : 0x1AFFFFFF, 0.6f));
-        UiIcons.tint(resetIconView, isLinear ? 0xFF646C7D : COLOR_INK_SECONDARY);
-        resetLabelView.setTextColor(isLinear ? 0xFF646C7D : COLOR_INK_SECONDARY);
+            resetBtn.setEnabled(!isLinear);
+            resetBtn.setBackground(StudioDrawables.pill(
+                ctx, isLinear ? 0xFF171B24 : 0xFF1E2432,
+                isLinear ? 0x0FFFFFFF : 0x1AFFFFFF, 0.6f));
+            UiIcons.tint(resetIconView, isLinear ? 0xFF646C7D : COLOR_INK_SECONDARY);
+            resetLabelView.setTextColor(isLinear ? 0xFF646C7D : COLOR_INK_SECONDARY);
 
-        for (int i = 0; i < PressureCurve.PRESET_OPTIONS.length; ++i) {
-            final boolean selected = PressureCurve.PRESET_OPTIONS[i].mode.equals(draftConfig.mode);
-            final TextView seg = presetSegButtons[i];
-            seg.setBackground(selected
-                ? StudioDrawables.pill(ctx, COLOR_ACCENT, 0xFF669CFF, 0.6f)
-                : null);
-            seg.setTypeface(selected ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
-            seg.setTextColor(selected ? Color.WHITE : 0xFF9AA3B5);
+            for (int i = 0; i < PressureCurve.PRESET_OPTIONS.length; ++i) {
+                final boolean selected = PressureCurve.PRESET_OPTIONS[i].mode.equals(mode);
+                final TextView seg = presetSegButtons[i];
+                seg.setBackground(selected
+                    ? StudioDrawables.pill(ctx, COLOR_ACCENT, 0xFF669CFF, 0.6f)
+                    : null);
+                seg.setTypeface(selected ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+                seg.setTextColor(selected ? Color.WHITE : 0xFF9AA3B5);
+            }
         }
 
-        coordsLabelView.setText(String.format(
+        UiModels.setTextIfChanged(coordsLabelView, String.format(
             Locale.US,
             "P1(%.2f, %.2f)  P2(%.2f, %.2f)",
             draftConfig.x1, draftConfig.y1, draftConfig.x2, draftConfig.y2));
-        modeDescView.setText(PressureCurve.modeDescription(draftConfig.mode));
+    }
 
-        final boolean hasStrokes = !strokes.isEmpty();
-        clearBtn.setEnabled(hasStrokes);
-        clearBtn.setBackground(StudioDrawables.pill(
-            ctx, hasStrokes ? 0xFF1E2432 : 0xFF141821,
-            hasStrokes ? 0x1AFFFFFF : 0x0DFFFFFF, 0.6f));
-        UiIcons.tint(clearIconView, hasStrokes ? COLOR_INK_SECONDARY : 0xFF646C7D);
-        clearLabelView.setTextColor(hasStrokes ? COLOR_INK_SECONDARY : 0xFF646C7D);
+    private void syncClearAndTelemetryUi() {
+        final Context ctx = getContext();
+        final int clearState = strokes.isEmpty() ? 0 : 1;
+        if (clearState != lastClearBtnState) {
+            lastClearBtnState = clearState;
+            final boolean hasStrokes = clearState == 1;
+            clearBtn.setEnabled(hasStrokes);
+            clearBtn.setBackground(StudioDrawables.pill(
+                ctx, hasStrokes ? 0xFF1E2432 : 0xFF141821,
+                hasStrokes ? 0x1AFFFFFF : 0x0DFFFFFF, 0.6f));
+            UiIcons.tint(clearIconView, hasStrokes ? COLOR_INK_SECONDARY : 0xFF646C7D);
+            clearLabelView.setTextColor(hasStrokes ? COLOR_INK_SECONDARY : 0xFF646C7D);
+        }
 
-        telemetryValueView.setText(String.format(
+        UiModels.setTextIfChanged(telemetryValueView, String.format(
             Locale.US,
             "原始 %.2f  →  映射 %.2f",
             liveRawPressure, liveMappedPressure));
-        telemetryValueView.setTextColor(liveActive ? Color.WHITE : 0xFFB7C1D4);
-
-        if (liveUsedFinger) {
-            telemetrySourceBadge.setText("手指模拟 · 请用笔实测");
-            telemetrySourceBadge.setTextColor(0xFFFBBF24);
-            telemetrySourceBadge.setBackground(StudioDrawables.pill(ctx, 0x26F59E0B, Color.TRANSPARENT, 0f));
-        } else if (liveIsStylus) {
-            telemetrySourceBadge.setText("手写笔实测");
-            telemetrySourceBadge.setTextColor(0xFF60A5FA);
-            telemetrySourceBadge.setBackground(StudioDrawables.pill(ctx, 0x16FFFFFF, Color.TRANSPARENT, 0f));
-        } else {
-            telemetrySourceBadge.setText("就绪");
-            telemetrySourceBadge.setTextColor(0xFF7C8598);
-            telemetrySourceBadge.setBackground(StudioDrawables.pill(ctx, 0x16FFFFFF, Color.TRANSPARENT, 0f));
+        if (liveActive != lastTelemetryActiveState) {
+            lastTelemetryActiveState = liveActive;
+            telemetryValueView.setTextColor(liveActive ? Color.WHITE : 0xFFB7C1D4);
         }
 
-        final int trackW = telemetryBarTrack.getWidth();
-        if (trackW > 0) {
-            final ViewGroup.LayoutParams lp = telemetryBarFill.getLayoutParams();
-            lp.width = Math.round(trackW * PressureCurve.clamp01Float(liveMappedPressure));
-            telemetryBarFill.setLayoutParams(lp);
+        final int sourceState = liveUsedFinger ? 2 : (liveIsStylus ? 1 : 0);
+        if (sourceState != lastTelemetrySourceState) {
+            lastTelemetrySourceState = sourceState;
+            if (sourceState == 2) {
+                telemetrySourceBadge.setText("手指模拟 · 请用笔实测");
+                telemetrySourceBadge.setTextColor(0xFFFBBF24);
+                telemetrySourceBadge.setBackground(StudioDrawables.pill(ctx, 0x26F59E0B, Color.TRANSPARENT, 0f));
+            } else if (sourceState == 1) {
+                telemetrySourceBadge.setText("手写笔实测");
+                telemetrySourceBadge.setTextColor(0xFF60A5FA);
+                telemetrySourceBadge.setBackground(StudioDrawables.pill(ctx, 0x16FFFFFF, Color.TRANSPARENT, 0f));
+            } else {
+                telemetrySourceBadge.setText("就绪");
+                telemetrySourceBadge.setTextColor(0xFF7C8598);
+                telemetrySourceBadge.setBackground(StudioDrawables.pill(ctx, 0x16FFFFFF, Color.TRANSPARENT, 0f));
+            }
         }
+
+        telemetryBarFill.setPivotX(0f);
+        telemetryBarFill.setScaleX(PressureCurve.clamp01Float(liveMappedPressure));
     }
 
     // -------------------------------------------------------------------------
@@ -625,8 +705,8 @@ final class PressureCurveModal extends FrameLayout {
         private void computePlotRect(int w, int h, RectF out) {
             final float padX = dpF(26f);
             final float padY = dpF(22f);
-            final float availW = Math.max(dpF(80f), w - padX * 2f);
-            final float availH = Math.max(dpF(80f), h - padY * 2f);
+            final float availW = Math.max(1f, w - padX * 2f);
+            final float availH = Math.max(1f, h - padY * 2f);
             final float size = Math.min(availW, availH);
             final float left = (w - size) * 0.5f;
             final float top = (h - size) * 0.5f;
@@ -703,8 +783,9 @@ final class PressureCurveModal extends FrameLayout {
                 hasUncommittedDrag = true;
                 if (liveRawPressure > 0f) {
                     liveMappedPressure = previewCurve.evaluate(liveRawPressure);
+                    syncClearAndTelemetryUi();
                 }
-                syncUiState();
+                syncCurveUiState();
                 invalidate();
                 sketchPreviewView.invalidate();
                 return true;
@@ -918,7 +999,7 @@ final class PressureCurveModal extends FrameLayout {
                 liveUsedFinger = !isStylus;
                 liveRawPressure = rawP;
                 liveMappedPressure = previewCurve.evaluate(rawP);
-                syncUiState();
+                syncClearAndTelemetryUi();
                 invalidate();
                 curveCanvasView.invalidate();
                 return true;
@@ -944,7 +1025,7 @@ final class PressureCurveModal extends FrameLayout {
                     liveRawPressure = rawP;
                     liveMappedPressure = previewCurve.evaluate(rawP);
                 }
-                syncUiState();
+                syncClearAndTelemetryUi();
                 invalidate();
                 curveCanvasView.invalidate();
                 return true;
@@ -953,7 +1034,7 @@ final class PressureCurveModal extends FrameLayout {
             if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
                 activeStroke = null;
                 liveActive = false;
-                syncUiState();
+                syncClearAndTelemetryUi();
                 invalidate();
                 curveCanvasView.invalidate();
                 return true;

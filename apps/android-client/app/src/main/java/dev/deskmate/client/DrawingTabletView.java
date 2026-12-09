@@ -444,6 +444,7 @@ final class DrawingTabletView extends FrameLayout {
         if (isDisposed || nativeHandle == 0L) return;
         releaseTransientExpressInputs();
         penRouter.cancelIfActive(nativeHandle, true, canvasView::onPenFeedback);
+        canvasView.clearPenFeedback();
         closeProfilePopover();
         editMode = false;
         syncSidebarHeaderFooterVisuals();
@@ -1836,7 +1837,8 @@ final class DrawingTabletView extends FrameLayout {
 
         @Override
         public boolean onTouchEvent(MotionEvent event) {
-            if (isDisposed || nativeHandle == 0L || getWidth() <= 0 || getHeight() <= 0) {
+            if (isDisposed || nativeHandle == 0L || pressureModalOpen || editorOpen
+                    || getWidth() <= 0 || getHeight() <= 0) {
                 return false;
             }
             penRouter.handleTouchEvent(
@@ -1846,7 +1848,8 @@ final class DrawingTabletView extends FrameLayout {
 
         @Override
         public boolean onHoverEvent(MotionEvent event) {
-            if (isDisposed || nativeHandle == 0L || getWidth() <= 0 || getHeight() <= 0) {
+            if (isDisposed || nativeHandle == 0L || pressureModalOpen || editorOpen
+                    || getWidth() <= 0 || getHeight() <= 0) {
                 return false;
             }
             return penRouter.handleHoverEvent(

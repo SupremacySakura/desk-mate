@@ -65,6 +65,7 @@ export struct PressureCurveModal {
 
   @State private draftConfig: PressureCurveConfig = createDefaultPressureCurveConfig();
   @State private draggingHandle: number = 0; // 0: none, 1: P1, 2: P2
+  @State private scrollLocked: boolean = false;
   @State private liveActive: boolean = false;
   @State private liveIsStylus: boolean = false;
   @State private liveUsedFinger: boolean = false;
@@ -101,6 +102,9 @@ export struct PressureCurveModal {
   }
 
   aboutToDisappear(): void {
+    this.scrollLocked = false;
+    this.draggingHandle = 0;
+    this.hoverActive = false;
     this.flushDragCommit();
   }
 
@@ -124,6 +128,10 @@ export struct PressureCurveModal {
   }
 
   private closeModal(): void {
+    this.scrollLocked = false;
+    this.draggingHandle = 0;
+    this.hoverActive = false;
+    this.liveActive = false;
     this.flushDragCommit();
     this.onClose();
   }
@@ -169,7 +177,10 @@ export struct PressureCurveModal {
     this.activeStroke = null;
     this.totalSketchPoints = 0;
     this.strokeCount = 0;
+    this.scrollLocked = false;
+    this.hoverActive = false;
     this.liveActive = false;
+    this.liveIsStylus = false;
     this.liveRawPressure = 0;
     this.liveMappedPressure = 0;
     this.liveUsedFinger = false;
@@ -180,8 +191,8 @@ export struct PressureCurveModal {
   private computePlotRect(w: number, h: number): CurvePlotRect {
     const padX: number = 26;
     const padY: number = 22;
-    const availW: number = Math.max(80, w - padX * 2);
-    const availH: number = Math.max(80, h - padY * 2);
+    const availW: number = Math.max(1, w - padX * 2);
+    const availH: number = Math.max(1, h - padY * 2);
     const size: number = Math.min(availW, availH);
     return {
       left: (w - size) * 0.5,
@@ -429,6 +440,7 @@ export struct PressureCurveModal {
         this.grabOffsetY = touch.y - p2y;
       }
       this.draggingHandle = chosen;
+      this.scrollLocked = chosen !== 0;
       this.drawCurveCanvas();
       return;
     }
@@ -457,6 +469,7 @@ export struct PressureCurveModal {
     }
 
     if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+      this.scrollLocked = false;
       if (this.draggingHandle !== 0) {
         this.draggingHandle = 0;
         this.flushDragCommit();
@@ -567,6 +580,7 @@ export struct PressureCurveModal {
     const mappedPressure: number = this.previewCurve.evaluate(rawPressure);
 
     if (event.type === TouchType.Down) {
+      this.scrollLocked = true;
       const stroke: SketchStroke = {
         isEraser: isEraser,
         points: [{ x: touch.x, y: touch.y, rawPressure: rawPressure }]
@@ -608,6 +622,7 @@ export struct PressureCurveModal {
     }
 
     if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+      this.scrollLocked = false;
       this.activeStroke = null;
       this.liveActive = false;
       this.drawCurveCanvas();
@@ -813,28 +828,36 @@ export struct PressureCurveModal {
         .width('100%')
         .height('100%')
         .backgroundColor('#8C000000')
+        .hitTestBehavior(HitTestMode.Block)
         .transition(backdropScrimTransition(this.reduceMotion))
         .onClick(() => this.closeModal())
 
       // Centered Dark Studio Modal Card
       Column({ space: 12 }) {
         // Header
-        Row({ space: 10 }) {
-          Text('压感曲线与试笔')
-            .fontSize(15.5)
-            .fontWeight(FontWeight.Medium)
-            .fontColor('#F4F4F6')
+        Row({ space: this.isStackedLayout() ? 6 : 10 }) {
+          Row({ space: 6 }) {
+            Text('压感曲线与试笔')
+              .fontSize(this.isStackedLayout() ? 14 : 15.5)
+              .fontWeight(FontWeight.Medium)
+              .fontColor('#F4F4F6')
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .flexShrink(1)
 
-          Text(pressureCurveModeLabel(this.draftConfig.mode))
-            .fontSize(11)
-            .fontWeight(FontWeight.Medium)
-            .fontColor('#9DC0FF')
-            .padding({ left: 9, right: 9, top: 3, bottom: 3 })
-            .borderRadius(999)
-            .backgroundColor('#1F2D49')
-            .border({ width: 0.6, color: '#4060A5FA' })
-
-          Blank()
+            Text(pressureCurveModeLabel(this.draftConfig.mode))
+              .fontSize(11)
+              .fontWeight(FontWeight.Medium)
+              .fontColor('#9DC0FF')
+              .maxLines(1)
+              .padding({ left: 8, right: 8, top: 3, bottom: 3 })
+              .borderRadius(999)
+              .backgroundColor('#1F2D49')
+              .border({ width: 0.6, color: '#4060A5FA' })
+              .flexShrink(0)
+          }
+          .layoutWeight(1)
+          .alignItems(VerticalAlign.Center)
 
           Button({ type: ButtonType.Normal }) {
             Row({ space: 4 }) {
@@ -844,17 +867,19 @@ export struct PressureCurveModal {
                 color: this.isLinearDefault() ? '#646C7D' : '#D6DBE5'
               })
               Text('恢复线性')
-                .fontSize(12)
+                .fontSize(this.isStackedLayout() ? 11 : 12)
                 .fontWeight(FontWeight.Medium)
                 .fontColor(this.isLinearDefault() ? '#646C7D' : '#D6DBE5')
+                .maxLines(1)
             }
           }
           .height(30)
-          .padding({ left: 11, right: 12 })
+          .padding({ left: this.isStackedLayout() ? 8 : 11, right: this.isStackedLayout() ? 9 : 12 })
           .borderRadius(999)
           .backgroundColor(this.isLinearDefault() ? '#171B24' : '#1E2432')
           .border({ width: 0.6, color: this.isLinearDefault() ? '#0FFFFFFF' : '#1AFFFFFF' })
           .enabled(!this.isLinearDefault())
+          .flexShrink(0)
           .scale({
             x: this.pressedId === 'reset' ? 0.96 : 1,
             y: this.pressedId === 'reset' ? 0.96 : 1
@@ -865,15 +890,17 @@ export struct PressureCurveModal {
 
           Button({ type: ButtonType.Normal }) {
             Text('完成')
-              .fontSize(12.5)
+              .fontSize(this.isStackedLayout() ? 11.5 : 12.5)
               .fontWeight(FontWeight.Medium)
               .fontColor('#FFFFFF')
+              .maxLines(1)
           }
           .height(30)
-          .padding({ left: 16, right: 16 })
+          .padding({ left: this.isStackedLayout() ? 12 : 16, right: this.isStackedLayout() ? 12 : 16 })
           .borderRadius(999)
           .backgroundColor('#2E7BFF')
           .border({ width: 0.6, color: '#78ADFF' })
+          .flexShrink(0)
           .scale({
             x: this.pressedId === 'done' ? 0.96 : 1,
             y: this.pressedId === 'done' ? 0.96 : 1
@@ -883,6 +910,7 @@ export struct PressureCurveModal {
           .onClick(() => this.closeModal())
         }
         .width('100%')
+        .alignItems(VerticalAlign.Center)
 
         // Preset Segmented Control
         Row({ space: 3 }) {
@@ -923,6 +951,7 @@ export struct PressureCurveModal {
           }
           .width('100%')
           .layoutWeight(1)
+          .enableScrollInteraction(!this.scrollLocked)
           .edgeEffect(EdgeEffect.Spring)
           .scrollBar(BarState.Off)
         } else {
@@ -947,6 +976,7 @@ export struct PressureCurveModal {
       })
       .border({ width: 0.7, color: '#1AFFFFFF' })
       .shadow({ radius: 28, color: '#66000000', offsetX: 0, offsetY: 12 })
+      .hitTestBehavior(HitTestMode.Block)
       .transition(modalScaleTransition(this.reduceMotion))
       .onAreaChange((_oldVal: Area, newVal: Area) => {
         const w: number = Number(newVal.width);
@@ -960,5 +990,6 @@ export struct PressureCurveModal {
     }
     .width('100%')
     .height('100%')
+    .hitTestBehavior(HitTestMode.Block)
   }
 }

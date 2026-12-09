@@ -1,6 +1,7 @@
 package dev.deskmate.client;
 
 import java.util.Locale;
+import java.util.Objects;
 
 /**
  * Pure Java stylus pressure-curve model, 257-point LUT cubic Bezier evaluator,
@@ -65,6 +66,7 @@ final class PressureCurve {
 
     private Config config;
     private final double[] lut = new double[LUT_SIZE];
+    private boolean lutInitialized;
 
     PressureCurve() {
         this(createDefaultConfig());
@@ -143,11 +145,11 @@ final class PressureCurve {
         if (a == null || b == null) {
             return false;
         }
-        return a.mode.equals(b.mode)
-            && Math.abs(a.x1 - b.x1) < 1e-4
-            && Math.abs(a.y1 - b.y1) < 1e-4
-            && Math.abs(a.x2 - b.x2) < 1e-4
-            && Math.abs(a.y2 - b.y2) < 1e-4;
+        return Objects.equals(a.mode, b.mode)
+            && Math.abs(a.x1 - b.x1) < 5e-5
+            && Math.abs(a.y1 - b.y1) < 5e-5
+            && Math.abs(a.x2 - b.x2) < 5e-5
+            && Math.abs(a.y2 - b.y2) < 5e-5;
     }
 
     static String modeLabel(String mode) {
@@ -291,11 +293,11 @@ final class PressureCurve {
 
                 if ("schemaVersion".equals(key)) {
                     final NumberToken num = readNumber();
-                    if (num == null || !num.isInteger || num.value != SCHEMA_VERSION) {
+                    if (num == null || num.value != (double) SCHEMA_VERSION) {
                         return createDefaultConfig();
                     }
                     hasSchemaVersion = true;
-                    schemaVersion = (int) num.value;
+                    schemaVersion = SCHEMA_VERSION;
                 } else if ("mode".equals(key)) {
                     final String val = readString();
                     if (val == null || !isValidMode(val)) {
@@ -347,6 +349,12 @@ final class PressureCurve {
                 return createDefaultConfig();
             }
             if (!MODE_CUSTOM.equals(mode)) {
+                if ((hasX1 && !isControlXInRange(x1))
+                        || (hasY1 && !isControlYInRange(y1))
+                        || (hasX2 && !isControlXInRange(x2))
+                        || (hasY2 && !isControlYInRange(y2))) {
+                    return createDefaultConfig();
+                }
                 return createPresetConfig(mode);
             }
             if (!hasX1 || !hasY1 || !hasX2 || !hasY2) {
@@ -572,8 +580,12 @@ final class PressureCurve {
         final Config normalized = (next != null && MODE_CUSTOM.equals(next.mode))
             ? createCustomConfig(next.x1, next.y1, next.x2, next.y2)
             : createPresetConfig(next != null ? next.mode : MODE_LINEAR);
+        if (lutInitialized && isSameConfig(this.config, normalized)) {
+            return;
+        }
         this.config = normalized;
         rebuildLut();
+        lutInitialized = true;
     }
 
     void setConfigJson(String rawJson) {

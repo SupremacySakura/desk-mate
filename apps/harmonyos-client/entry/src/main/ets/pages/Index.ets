@@ -145,6 +145,8 @@ struct Index {
   @State private tabletTargetWidth: number = 0;
   @State private tabletTargetHeight: number = 0;
   @State private drawingTabletHideToken: number = 0;
+  @State private drawingTabletDismissModalToken: number = 0;
+  private drawingTabletModalOpen: boolean = false;
   private displayPenRouter: PenInputRouter = new PenInputRouter();
   private lastDisplayWorkMode: number = 1;
   private lastWorkModeRejectionCount: number = 0;
@@ -1190,6 +1192,7 @@ struct Index {
   }
 
   onPageHide(): void {
+    this.pressureCurveModalOpen = false;
     if (this.page === 'keyboard' || this.page === 'drawing_tablet') {
       this.sendReleaseAllAndCancel();
     }
@@ -1672,6 +1675,8 @@ struct Index {
 
   private navigate(page: Page): void {
     this.controlsExpanded = false;
+    this.pressureCurveModalOpen = false;
+    this.drawingTabletModalOpen = false;
     if (this.page === 'drawing_tablet' && page !== 'drawing_tablet') {
       this.drawingTabletHideToken += 1;
     }
@@ -1711,6 +1716,10 @@ struct Index {
       return true;
     }
     if (this.page === 'drawing_tablet') {
+      if (this.drawingTabletModalOpen) {
+        this.drawingTabletDismissModalToken += 1;
+        return true;
+      }
       this.exitDrawingTabletToHome();
       return true;
     }
@@ -2256,12 +2265,16 @@ struct Index {
           targetWidthPx: this.tabletTargetWidth,
           targetHeightPx: this.tabletTargetHeight,
           pageHideToken: this.drawingTabletHideToken,
+          dismissModalToken: this.drawingTabletDismissModalToken,
           padLeft: Math.max(10, this.safeLeftVp, this.cutoutLeftVp),
           padRight: Math.max(10, this.safeRightVp, this.cutoutRightVp),
           padTop: Math.max(8, this.cutoutTopVp > 0 ? this.cutoutTopVp + 2 : 8),
           padBottom: Math.max(8, this.safeBottomVp),
           onReturnHome: () => this.exitDrawingTabletToHome(),
-          onSwitchToDisplay: () => this.switchDrawingTabletToDisplayMode()
+          onSwitchToDisplay: () => this.switchDrawingTabletToDisplayMode(),
+          onModalOpenChanged: (open: boolean) => {
+            this.drawingTabletModalOpen = open;
+          }
         })
           .width('100%')
           .height('100%')

@@ -82,6 +82,29 @@ public final class PressureCurveTest {
             prevY = y;
         }
 
+        // Non-convex control points (y1=1.0, y2=0.0): y'(t) = 3(1-2t)^2 >= 0 so curve remains monotonic
+        final PressureCurve nonConvex = new PressureCurve(
+            PressureCurve.createCustomConfig(0.05, 1.0, 0.95, 0.0));
+        checkApprox(nonConvex.evaluate(0f), 0f, 1e-6f, "non-convex 0 -> 0");
+        checkApprox(nonConvex.evaluate(1f), 1f, 1e-6f, "non-convex 1 -> 1");
+        float prevNonConvex = -1f;
+        for (int i = 0; i <= 256; ++i) {
+            final float x = i / 256f;
+            final float y = nonConvex.evaluate(x);
+            check(Float.isFinite(y) && y >= 0f && y <= 1f, "non-convex output within [0,1]");
+            check(y >= prevNonConvex - 1e-5f, "non-convex monotonic at x=" + x);
+            prevNonConvex = y;
+        }
+
+        // isSameConfig precision threshold (< 5e-5) and null-mode safety
+        final PressureCurve.Config cA = PressureCurve.createCustomConfig(0.2000, 0.5000, 0.7000, 0.8000);
+        final PressureCurve.Config cB = PressureCurve.createCustomConfig(0.2001, 0.5000, 0.7000, 0.8000);
+        check(!PressureCurve.isSameConfig(cA, cB), "0.2001 vs 0.2000 should not be treated as equal");
+        final PressureCurve.Config nullMode = new PressureCurve.Config(1, null, 0.33, 0.33, 0.67, 0.67);
+        check(!PressureCurve.isSameConfig(nullMode, cA), "isSameConfig handles null mode without NPE");
+        check(PressureCurve.isSameConfig(nullMode, new PressureCurve.Config(1, null, 0.33, 0.33, 0.67, 0.67)),
+            "isSameConfig matches two null modes safely");
+
         // NaN / Inf / out-of-range inputs
         final PressureCurve soft = new PressureCurve(PressureCurve.createPresetConfig(PressureCurve.MODE_SOFT));
         checkApprox(soft.evaluate(Float.NaN), 0f, 1e-6f, "NaN -> 0");
@@ -125,13 +148,44 @@ public final class PressureCurveTest {
             "{\"schemaVersion\":1,\"mode\":\"custom\",\"x1\":0.2,\"y1\":0.5,\"x2\":0.7,\"y2\":1.01}",
             "{\"schemaVersion\":1,\"mode\":\"custom\",\"x1\":\"0.2\",\"y1\":0.5,\"x2\":0.7,\"y2\":0.8}",
             "{\"schemaVersion\":1,\"mode\":\"custom\",\"x1\":0.2,\"y1\":0.5,\"x2\":0.7}",
-            "{\"schemaVersion\":1,\"mode\":\"soft\"} trailing"
+            "{\"schemaVersion\":1,\"mode\":\"soft\"} trailing",
+            "{\"schemaVersion\":4294967297,\"mode\":\"soft\"}",
+            "{\"schemaVersion\":1,\"mode\":\"soft\",\"x1\":4294967297}",
+            "{\"schemaVersion\":1,\"mode\":\"soft\",\"x1\":0.99}",
+            "{\"schemaVersion\":1,\"mode\":\"soft\",\"y2\":-0.1}",
+            "{\"schemaVersion\":1,\"mode\":\"soft\",\"extra\":[[[[[[[[[1]]]]]]]]]}"
         };
         for (final String bad : badInputs) {
             final PressureCurve.Config fallback = PressureCurve.parseConfigJson(bad);
             check(PressureCurve.MODE_LINEAR.equals(fallback.mode),
                 "invalid JSON falls back to linear: " + bad);
         }
+
+        // Cross-platform schemaVersion 1.0 parity
+        final PressureCurve.Config verFloat = PressureCurve.parseConfigJson(
+            "{\"schemaVersion\":1.0,\"mode\":\"soft\"}");
+        check(PressureCurve.MODE_SOFT.equals(verFloat.mode),
+            "schemaVersion 1.0 accepted as integer-equivalent 1");
+
+        // 4096-char JSON limit check
+        final StringBuilder pad4096 = new StringBuilder();
+        pad4096.append("{\"schemaVersion\":1,\"mode\":\"soft\",\"pad\":\"");
+        while (pad4096.length() < 4094) {
+            pad4096.append('a');
+        }
+        pad4096.append("\"}");
+        check(pad4096.length() == 4096, "constructed exact 4096-byte JSON");
+        check(PressureCurve.MODE_SOFT.equals(PressureCurve.parseConfigJson(pad4096.toString()).mode),
+            "exact 4096-byte JSON accepted");
+        final String over4096 = pad4096.toString().replace("\"pad\":\"", "\"pad\":\"x");
+        check(over4096.length() > 4096, "constructed >4096-byte JSON");
+        check(PressureCurve.MODE_LINEAR.equals(PressureCurve.parseConfigJson(over4096).mode),
+            ">4096-byte JSON falls back to linear");
+
+        // Nesting depth == 8 accepted vs depth > 8 rejected
+        check(PressureCurve.MODE_SOFT.equals(PressureCurve.parseConfigJson(
+            "{\"schemaVersion\":1,\"mode\":\"soft\",\"extra\":[[[[[[[1]]]]]]]}").mode),
+            "unknown value nesting depth <= 8 accepted");
     }
 
     private static void testPenRoutingIntegration() {

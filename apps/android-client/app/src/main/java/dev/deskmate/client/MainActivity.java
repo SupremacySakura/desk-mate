@@ -520,6 +520,10 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             }
             sendReleaseAllAndCancel();
         }
+        if (settingsPressureCurveModal != null
+                && settingsPressureCurveModal.getVisibility() == View.VISIBLE) {
+            settingsPressureCurveModal.closeModal();
+        }
         super.onPause();
     }
 
@@ -1429,6 +1433,10 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         final boolean enteringTablet =
             (page != UiModels.Page.DRAWING_TABLET && target == UiModels.Page.DRAWING_TABLET);
         controlsExpanded = false;
+        if (settingsPressureCurveModal != null
+                && settingsPressureCurveModal.getVisibility() == View.VISIBLE) {
+            settingsPressureCurveModal.closeModal();
+        }
         if (leavingDisplay) {
             handler.removeCallbacks(autoRotateReconnect);
             sessionPortraitOverride = null;

@@ -124,10 +124,10 @@ export function clonePressureCurveConfig(cfg: PressureCurveConfig): PressureCurv
 
 export function isSamePressureCurveConfig(a: PressureCurveConfig, b: PressureCurveConfig): boolean {
   return a.mode === b.mode &&
-    Math.abs(a.x1 - b.x1) < 1e-4 &&
-    Math.abs(a.y1 - b.y1) < 1e-4 &&
-    Math.abs(a.x2 - b.x2) < 1e-4 &&
-    Math.abs(a.y2 - b.y2) < 1e-4;
+    Math.abs(a.x1 - b.x1) < 5e-5 &&
+    Math.abs(a.y1 - b.y1) < 5e-5 &&
+    Math.abs(a.x2 - b.x2) < 5e-5 &&
+    Math.abs(a.y2 - b.y2) < 5e-5;
 }
 
 export function pressureCurveModeLabel(mode: PressureCurveMode): string {
@@ -206,13 +206,20 @@ export function parsePressureCurveConfigJson(raw: string): PressureCurveConfig {
       return createDefaultPressureCurveConfig();
     }
     const mode: PressureCurveMode = modeObj as PressureCurveMode;
-    if (mode !== 'custom') {
-      return createPresetPressureCurveConfig(mode);
-    }
     const x1Obj: Object | undefined = obj['x1'];
     const y1Obj: Object | undefined = obj['y1'];
     const x2Obj: Object | undefined = obj['x2'];
     const y2Obj: Object | undefined = obj['y2'];
+
+    if (mode !== 'custom') {
+      if ((x1Obj !== undefined && (typeof x1Obj !== 'number' || !isControlXInRange(x1Obj))) ||
+        (y1Obj !== undefined && (typeof y1Obj !== 'number' || !isControlYInRange(y1Obj))) ||
+        (x2Obj !== undefined && (typeof x2Obj !== 'number' || !isControlXInRange(x2Obj))) ||
+        (y2Obj !== undefined && (typeof y2Obj !== 'number' || !isControlYInRange(y2Obj)))) {
+        return createDefaultPressureCurveConfig();
+      }
+      return createPresetPressureCurveConfig(mode);
+    }
     if (typeof x1Obj !== 'number' || typeof y1Obj !== 'number' ||
       typeof x2Obj !== 'number' || typeof y2Obj !== 'number') {
       return createDefaultPressureCurveConfig();
@@ -256,6 +263,7 @@ export function solveCubicBezierTForX(x1: number, x2: number, targetX: number): 
 export class PressureCurve {
   private config: PressureCurveConfig;
   private lut: Float64Array;
+  private lutInitialized: boolean = false;
 
   constructor(config?: PressureCurveConfig) {
     this.lut = new Float64Array(PRESSURE_CURVE_LUT_SIZE);
@@ -267,8 +275,12 @@ export class PressureCurve {
     const normalized: PressureCurveConfig = config.mode === 'custom'
       ? createCustomPressureCurveConfig(config.x1, config.y1, config.x2, config.y2)
       : createPresetPressureCurveConfig(config.mode);
+    if (this.lutInitialized && isSamePressureCurveConfig(this.config, normalized)) {
+      return;
+    }
     this.config = normalized;
     this.rebuildLut();
+    this.lutInitialized = true;
   }
 
   setConfigJson(rawJson: string): void {
