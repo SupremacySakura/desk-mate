@@ -69,6 +69,7 @@ entry/src/main/ets/deskmate/UiModels.ets        UI 状态、工作模式目录�
 entry/src/main/ets/deskmate/KeyboardLayout.ets  USB HID Usage ID 定义与 macOS / Windows 笔电键盘映射表
 entry/src/main/ets/deskmate/PenInputRouter.ets  手写笔悬停/压感/倾角采集、压感曲线映射与路由
 entry/src/main/ets/deskmate/PressureCurve.ets   压感曲线预设（轻柔/线性/偏硬/自定义）、257 点 LUT 评估与持久化模型
+entry/src/main/ets/deskmate/CanvasGestureRecognizer.ets 笔手并行双指/三指画布手势、掌压滤波与 10 秒激活门控状态机
 entry/src/main/ets/deskmate/TabletExpressKeys.ets 数位板 ExpressKeys 多方案模型、内置预设与 JSON 容错读写
 entry/src/main/ets/pages/Index.ets              主页面状态容器、轻量顶栏、横屏模式方向切换与常驻 XComponent Surface
 entry/src/main/ets/components/                  方案 A 首页、键盘与触控板、纯数位板画布、压感曲线试笔弹窗、分类设置页、诊断页与全屏浮窗组件
@@ -91,7 +92,7 @@ entry/src/main/cpp/fd_byte_io.hpp               以 POLLIN 为许可的字节 I/
 
 ## 已知限制
 
-- 副屏触控（手指）侧重单指鼠标等价输入与双指滚动；独立多指妙控板手势、键盘与快捷功能键请通过「键盘与触控板」模式使用。手写笔已支持数位屏直画、纯数位板模式与自定义压感曲线试笔（数位板顶栏「压感」入口及「设置 → 键鼠与触控 → 数位笔与手写笔」均支持调节 `轻柔 / 线性 / 偏硬 / 自定义` 贝塞尔曲线与本地试笔预览），笔手并行双指画布手势留待后续迭代。
+- 副屏触控（手指）侧重单指鼠标等价输入与双指滚动；独立多指妙控板手势、键盘与快捷功能键请通过「键盘与触控板」模式使用。手写笔已完整支持数位屏直画、纯数位板模式、自定义压感曲线试笔（数位板顶栏「压感」入口及「设置 → 键鼠与触控 → 数位笔与手写笔」），以及 **笔手并行双指画布手势**（双指缩放/平移、双指轻点撤销 `⌘Z / Ctrl+Z`、三指轻点重做 `⇧⌘Z / Ctrl+Y`，落笔自动屏蔽误触；扩展/镜像屏默认仅在用笔后 10 秒内激活撤销/重做以避免日常浏览误触，可在设置切为「始终启用」或在纯数位板顶栏快捷开关）。
 - 退出 Host 不会把平板送回 HDC 模式，恢复方式是拔插 USB。
 
 ## 发布到华为应用市场

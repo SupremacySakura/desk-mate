@@ -806,6 +806,17 @@ void InputInjector::set_mode(TouchInputMode mode) {
   mode_ = mode;
 }
 
+void InputInjector::set_drawing_tablet_mode(bool enabled) {
+  if (drawing_tablet_mode_ == enabled) {
+    return;
+  }
+  drawing_tablet_mode_ = enabled;
+  if (trackpad_ != nullptr) {
+    trackpad_->set_suppress_taps(enabled);
+  }
+  reset();
+}
+
 TouchCapabilityStatus describe_touch_capability(TouchInputMode mode,
                                                   bool native_available) {
   switch (mode) {
@@ -838,9 +849,13 @@ bool InputInjector::pen_injection_available() const {
   return sink_ != nullptr && sink_->pen_injection_available();
 }
 
-void InputInjector::reset_touch_state_only() {
+void InputInjector::reset_touch_state_only(bool release_keys) {
   if (trackpad_ != nullptr) {
-    trackpad_->release_all();
+    if (release_keys) {
+      trackpad_->release_all();
+    } else {
+      trackpad_->reset_touch_only();
+    }
   }
   if (sink_ != nullptr) {
     if (single_dragging_ || trackpad_latch_dragging_ || primary_down_) {
@@ -876,8 +891,31 @@ void InputInjector::reset_touch_state_only() {
   primary_pointer_ = 0xFFU;
 }
 
+void InputInjector::release_pen_contact_if_down() {
+  if (!pen_contact_down_ || sink_ == nullptr) {
+    return;
+  }
+  const int x =
+      has_last_cursor_ ? last_cursor_x_ : target_.left + target_.width / 2;
+  const int y =
+      has_last_cursor_ ? last_cursor_y_ : target_.top + target_.height / 2;
+  if (sink_->pen_injection_available()) {
+    PenContactSample up_sample{};
+    up_sample.phase = deskmate::protocol::PenPhase::Up;
+    up_sample.screen_x = x;
+    up_sample.screen_y = y;
+    up_sample.pressure = 0U;
+    up_sample.in_range = true;
+    up_sample.in_contact = false;
+    (void)sink_->send_pen_input(up_sample);
+  } else {
+    (void)sink_->post_mouse(MouseActionKind::LeftUp, x, y);
+  }
+  pen_contact_down_ = false;
+}
+
 void InputInjector::reset() {
-  reset_touch_state_only();
+  reset_touch_state_only(true);
   if ((pen_active_ || pen_contact_down_) && sink_ != nullptr) {
     if (sink_->pen_injection_available()) {
       sink_->reset_pen_input();
@@ -903,11 +941,18 @@ bool InputInjector::inject_pen(const deskmate::protocol::PenInputEvent& event) {
     return false;
   }
   // Stylus always takes highest priority and bypasses all 4 touch modes
-  // (including VirtualTrackpad). Cancel any active finger drag/gesture first.
-  if (!contacts_.empty() || single_dragging_ || trackpad_latch_dragging_ ||
-      primary_down_ || native_touch_active_ ||
-      (trackpad_ != nullptr && trackpad_->left_button_held())) {
-    reset_touch_state_only();
+  // (including VirtualTrackpad). Cancel any active finger drag/gesture first
+  // without releasing held ExpressKeys (e.g. Space/Shift) on tip contact.
+  const bool is_tip_contact =
+      (event.phase == PenPhase::Down) ||
+      (event.phase == PenPhase::Move &&
+       (event.flags & deskmate::protocol::kPenFlagTipDown) != 0);
+  if (is_tip_contact) {
+    if (!contacts_.empty() || single_dragging_ || trackpad_latch_dragging_ ||
+        primary_down_ || native_touch_active_ ||
+        (trackpad_ != nullptr && trackpad_->has_active_touch_or_momentum())) {
+      reset_touch_state_only(false);
+    }
   }
 
   int sx = 0;
@@ -1034,8 +1079,14 @@ bool InputInjector::inject(const deskmate::protocol::InputEvent& event,
 
   if (event.kind == InputKind::Key ||
       (event.flags & deskmate::protocol::kInputFlagTrackpadSurface) != 0) {
-    if (trackpad_ != nullptr && event.kind != InputKind::Key) {
-      trackpad_->set_surface_width_mm(120.0);
+    if (event.kind != InputKind::Key) {
+      if (pen_contact_down_ && (event.kind == InputKind::TouchDown ||
+                                event.kind == InputKind::TouchMove)) {
+        release_pen_contact_if_down();
+      }
+      if (trackpad_ != nullptr) {
+        trackpad_->set_surface_width_mm(120.0);
+      }
     }
     const bool ok =
         trackpad_ != nullptr && trackpad_->process_event(event, now);

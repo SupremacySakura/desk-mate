@@ -100,7 +100,9 @@ std::mutex g_touch_mutex;
 NativeTouchTracker g_touch_tracker;
 std::atomic<std::uint32_t> g_display_trackpad_tuning{0};
 std::atomic<bool> g_pen_active{false};
+std::atomic<bool> g_pen_tip_down{false};
 std::atomic<std::int64_t> g_pen_suppress_touch_until_ns{0};
+std::atomic<bool> g_display_gesture_gate{false};
 
 std::int64_t MonotonicNowNs()
 {
@@ -237,8 +239,26 @@ void DispatchTouchEvent(OH_NativeXComponent *component, void *window)
         OH_NATIVEXCOMPONENT_RESULT_SUCCESS) {
         return;
     }
+    // When the ArkTS CanvasGestureRecognizer owns display touch (stylus window active
+    // or "always" gesture mode enabled), C++ XComponent forwarding yields cleanly to
+    // avoid duplicate touch streams while keeping any active slots released.
+    if (g_display_gesture_gate.load(std::memory_order_acquire)) {
+        std::vector<QueuedNativeTouch> release;
+        {
+            std::lock_guard lock(g_touch_mutex);
+            if (!g_touch_tracker.slots.empty()) {
+                release = BuildReleaseAllTouchesLocked(true);
+            }
+        }
+        if (!release.empty()) {
+            FlushNativeTouchPackets(release);
+        }
+        return;
+    }
+
     // Stylus events are handled in ArkTS PenInputRouter (with pressure/tilt/hover).
-    // Also reject finger/palm touches while pen is active or within 150ms debounce.
+    // Reject finger/palm touches during pen tipDown; during hover or 150ms post-pen
+    // window, block single-finger palm contacts while permitting multi-finger gestures.
     OH_NativeXComponent_TouchPointToolType tool_type = OH_NATIVEXCOMPONENT_TOOL_TYPE_UNKNOWN;
     if (OH_NativeXComponent_GetTouchPointToolType(component, 0, &tool_type) ==
             OH_NATIVEXCOMPONENT_RESULT_SUCCESS &&
@@ -246,8 +266,14 @@ void DispatchTouchEvent(OH_NativeXComponent *component, void *window)
          tool_type == OH_NATIVEXCOMPONENT_TOOL_TYPE_RUBBER)) {
         return;
     }
-    if (g_pen_active.load(std::memory_order_acquire) ||
-        MonotonicNowNs() < g_pen_suppress_touch_until_ns.load(std::memory_order_acquire)) {
+    if (g_pen_tip_down.load(std::memory_order_acquire)) {
+        return;
+    }
+    const std::uint32_t pointer_count =
+        event.numPoints > 0 ? event.numPoints : 1U;
+    if (pointer_count <= 1U &&
+        (g_pen_active.load(std::memory_order_acquire) ||
+         MonotonicNowNs() < g_pen_suppress_touch_until_ns.load(std::memory_order_acquire))) {
         return;
     }
 
@@ -626,11 +652,14 @@ napi_value SendPenInput(napi_env env, napi_callback_info info)
         return Boolean(env, false);
     }
     const auto phase_u8 = static_cast<std::uint8_t>(phase);
+    const bool tip_down_phase =
+        phase_u8 == static_cast<std::uint8_t>(deskmate::protocol::PenPhase::Down) ||
+        phase_u8 == static_cast<std::uint8_t>(deskmate::protocol::PenPhase::Move);
     const bool active_phase =
         phase_u8 == static_cast<std::uint8_t>(deskmate::protocol::PenPhase::HoverEnter) ||
         phase_u8 == static_cast<std::uint8_t>(deskmate::protocol::PenPhase::HoverMove) ||
-        phase_u8 == static_cast<std::uint8_t>(deskmate::protocol::PenPhase::Down) ||
-        phase_u8 == static_cast<std::uint8_t>(deskmate::protocol::PenPhase::Move);
+        tip_down_phase;
+    g_pen_tip_down.store(tip_down_phase, std::memory_order_release);
     g_pen_active.store(active_phase, std::memory_order_release);
     g_pen_suppress_touch_until_ns.store(
         MonotonicNowNs() + 150'000'000LL, std::memory_order_release);
@@ -638,7 +667,8 @@ napi_value SendPenInput(napi_env env, napi_callback_info info)
         std::vector<QueuedNativeTouch> cancel_touches;
         {
             std::lock_guard lock(g_touch_mutex);
-            if (!g_touch_tracker.slots.empty()) {
+            if (!g_touch_tracker.slots.empty() &&
+                (tip_down_phase || g_touch_tracker.slots.size() <= 1)) {
                 cancel_touches = BuildReleaseAllTouchesLocked(true);
             }
         }
@@ -866,6 +896,31 @@ napi_value SetTouchEnabled(napi_env env, napi_callback_info info)
     return Boolean(env, true);
 }
 
+napi_value SetDisplayGestureGate(napi_env env, napi_callback_info info)
+{
+    std::size_t argc = 1;
+    napi_value argv[1] = {nullptr};
+    bool gated = false;
+    if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) != napi_ok ||
+        argc < 1 || napi_get_value_bool(env, argv[0], &gated) != napi_ok) {
+        return Boolean(env, false);
+    }
+    const bool prev = g_display_gesture_gate.exchange(gated, std::memory_order_acq_rel);
+    if (gated && !prev) {
+        std::vector<QueuedNativeTouch> release;
+        {
+            std::lock_guard lock(g_touch_mutex);
+            if (!g_touch_tracker.slots.empty()) {
+                release = BuildReleaseAllTouchesLocked(true);
+            }
+        }
+        if (!release.empty()) {
+            FlushNativeTouchPackets(release);
+        }
+    }
+    return Boolean(env, true);
+}
+
 void RegisterXComponent(napi_env env, napi_value exports)
 {
     napi_value export_instance = nullptr;
@@ -929,6 +984,8 @@ napi_value Init(napi_env env, napi_value exports)
          nullptr, napi_default, nullptr},
         {"setTouchEnabled", nullptr, SetTouchEnabled, nullptr, nullptr, nullptr,
          napi_default, nullptr},
+        {"setDisplayGestureGate", nullptr, SetDisplayGestureGate, nullptr,
+         nullptr, nullptr, napi_default, nullptr},
         {"setDisplayTrackpadTuning", nullptr, SetDisplayTrackpadTuning, nullptr,
          nullptr, nullptr, napi_default, nullptr},
         {"snapshotJson", nullptr, SnapshotJson, nullptr, nullptr, nullptr,

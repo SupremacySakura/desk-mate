@@ -337,33 +337,7 @@ bool TrackpadEngine::process_event(const deskmate::protocol::InputEvent& event,
   const double host_now_s = fallback_now_seconds;
   const double now_s = compute_event_time_seconds(event, fallback_now_seconds);
   if (event.kind == InputKind::TouchCancel) {
-    stop_momentum();
-    release_pinch_ctrl();
-    physical_left_held_ = false;
-    if (physical_right_held_ || right_button_held_) {
-      physical_right_held_ = false;
-      right_button_held_ = false;
-      if (sink_ != nullptr) {
-        sink_->post_mouse_button(MouseButtonKind::Right, false);
-      }
-    }
-    if (left_button_held_) {
-      set_left_button(false);
-    }
-    contacts_.clear();
-    two_finger_active_ = false;
-    three_active_ = false;
-    three_dragging_ = false;
-    tap_drag_armed_ = false;
-    tap_dragging_ = false;
-    drag_release_pending_ = false;
-    hold_drag_eligible_ = false;
-    hold_dragging_ = false;
-    has_single_prev_ = false;
-    filter_x_.reset();
-    filter_y_.reset();
-    gesture_cooldown_until_zero_ = false;
-    max_fingers_in_gesture_ = 0;
+    reset_touch_only();
     return true;
   }
 
@@ -540,8 +514,9 @@ void TrackpadEngine::handle_zero_contacts(double client_now_s,
   } else if (physical_left_held_) {
     // Physical left button is still held: keep left button down across finger
     // lifts so users can reposition their finger while dragging.
-  } else if ((two_finger_active_ && two_finger_tap_eligible_) ||
-             pending_two_finger_tap_) {
+  } else if (!suppress_taps_ &&
+             ((two_finger_active_ && two_finger_tap_eligible_) ||
+              pending_two_finger_tap_)) {
     if ((client_now_s - gesture_start_time_s_) < kTwoFingerTapMaxDurationS &&
         max_lifted_travel_in_gesture_mm_ < kTwoFingerTapMaxTravelMm &&
         sink_ != nullptr) {
@@ -552,7 +527,8 @@ void TrackpadEngine::handle_zero_contacts(double client_now_s,
               !two_finger_pinch_locked_) ||
              pending_two_finger_momentum_) {
     launch_momentum(client_now_s, host_now_s);
-  } else if (max_fingers_in_gesture_ == 1 && !gesture_cooldown_until_zero_) {
+  } else if (!suppress_taps_ && max_fingers_in_gesture_ == 1 &&
+             !gesture_cooldown_until_zero_) {
     const double dur = client_now_s - gesture_start_time_s_;
     if (dur < kTapMaxDurationS &&
         max_lifted_travel_in_gesture_mm_ < kTapMaxTravelMm &&
@@ -713,7 +689,9 @@ void TrackpadEngine::handle_two_fingers(double now_s) {
 
   if (two_finger_pinch_locked_) {
     if (!pinch_ctrl_held_ && sink_ != nullptr) {
-      sink_->post_scancode_key(0x1D, false, true);
+      if (!pressed_scancodes_.contains({0x1D, false})) {
+        sink_->post_scancode_key(0x1D, false, true);
+      }
       pinch_ctrl_held_ = true;
     }
     pinch_rem_ += step_dist_delta_mm * config_.scroll_units_per_mm;
@@ -781,6 +759,11 @@ void TrackpadEngine::handle_three_fingers(double now_s) {
   const double total_dy_mm =
       static_cast<double>(cy - three_start_cy_) * active_height_mm_;
 
+  if (suppress_taps_) {
+    three_active_ = true;
+    three_triggered_ = true;
+    return;
+  }
   if (config_.three_finger_drag) {
     if (!three_dragging_ &&
         std::hypot(total_dx_mm, total_dy_mm) >= kThreeFingerDragStartMm) {
@@ -933,7 +916,7 @@ void TrackpadEngine::release_pinch_ctrl() {
     return;
   }
   pinch_ctrl_held_ = false;
-  if (sink_ != nullptr) {
+  if (sink_ != nullptr && !pressed_scancodes_.contains({0x1D, false})) {
     sink_->post_scancode_key(0x1D, false, false);
   }
 }
@@ -1041,7 +1024,7 @@ bool TrackpadEngine::handle_key_event(
   return ok;
 }
 
-void TrackpadEngine::release_all() {
+void TrackpadEngine::reset_touch_only() {
   stop_momentum();
   release_pinch_ctrl();
 
@@ -1057,6 +1040,38 @@ void TrackpadEngine::release_all() {
     }
   }
 
+  contacts_.clear();
+  has_single_prev_ = false;
+  single_contact_id_ = -1;
+  two_finger_active_ = false;
+  two_finger_tap_eligible_ = false;
+  two_finger_did_scroll_ = false;
+  two_finger_pinch_locked_ = false;
+  pending_two_finger_tap_ = false;
+  pending_two_finger_momentum_ = false;
+  scroll_samples_.clear();
+  three_active_ = false;
+  three_dragging_ = false;
+  three_triggered_ = false;
+  tap_drag_armed_ = false;
+  tap_dragging_ = false;
+  drag_release_pending_ = false;
+  drag_release_deadline_s_ = 0.0;
+  hold_drag_eligible_ = false;
+  hold_dragging_ = false;
+  gesture_cooldown_until_zero_ = false;
+  max_fingers_in_gesture_ = 0;
+  max_lifted_travel_in_gesture_mm_ = 0.0;
+  rem_x_ = 0.0;
+  rem_y_ = 0.0;
+  pinch_rem_ = 0.0;
+  filter_x_.reset();
+  filter_y_.reset();
+}
+
+void TrackpadEngine::release_all() {
+  reset_touch_only();
+
   if (sink_ != nullptr) {
     for (const auto& [sc, ext] : pressed_scancodes_) {
       sink_->post_scancode_key(sc, ext, false);
@@ -1068,29 +1083,6 @@ void TrackpadEngine::release_all() {
   pressed_scancodes_.clear();
   pressed_consumer_vks_.clear();
   held_mod_mask_ = 0;
-
-  contacts_.clear();
-  has_single_prev_ = false;
-  single_contact_id_ = -1;
-  two_finger_active_ = false;
-  two_finger_tap_eligible_ = false;
-  two_finger_did_scroll_ = false;
-  two_finger_pinch_locked_ = false;
-  pending_two_finger_tap_ = false;
-  pending_two_finger_momentum_ = false;
-  three_active_ = false;
-  three_dragging_ = false;
-  three_triggered_ = false;
-  tap_drag_armed_ = false;
-  tap_dragging_ = false;
-  drag_release_pending_ = false;
-  hold_drag_eligible_ = false;
-  hold_dragging_ = false;
-  gesture_cooldown_until_zero_ = false;
-  max_fingers_in_gesture_ = 0;
-  max_lifted_travel_in_gesture_mm_ = 0.0;
-  filter_x_.reset();
-  filter_y_.reset();
 }
 
 }  // namespace deskmate::windows

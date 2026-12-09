@@ -6,7 +6,12 @@ import {
   HID_MOD_CTRL,
   HID_MOD_META,
   HID_MOD_SHIFT,
-  KEY_KIND
+  KEY_KIND,
+  TP_FLAG_COUNT_SHIFT,
+  TP_FLAG_FRAME_COMMIT,
+  TP_FLAG_MULTI_TOUCH,
+  TP_FLAG_SURFACE,
+  TP_KIND_CANCEL
 } from '../deskmate/KeyboardLayout';
 import {
   anchoredPopoverTransition,
@@ -17,10 +22,23 @@ import {
 } from '../deskmate/Motion';
 import {
   computeTabletActiveRect,
+  isStylusSourceTool,
   PenInputRouter,
   PenSurfaceRect,
   PenVisualFeedback
 } from '../deskmate/PenInputRouter';
+import {
+  CANVAS_GESTURES_STORAGE_KEY_ACTIVATION,
+  CANVAS_GESTURES_STORAGE_KEY_ENABLED,
+  CanvasGestureActivationMode,
+  CanvasGestureListener,
+  CanvasGestureRecognizer,
+  CanvasPointerInput,
+  CanvasPointerPhase,
+  CanvasShortcutSpec,
+  CanvasTrackpadOutputEvent,
+  normalizeCanvasGestureActivationMode
+} from '../deskmate/CanvasGestureRecognizer';
 import {
   createDefaultExpressKeysConfig,
   EXPRESS_KEYS_STORAGE_KEY_COLLAPSED,
@@ -54,7 +72,14 @@ import {
   pressureCurveModeLabel,
   serializePressureCurveConfig
 } from '../deskmate/PressureCurve';
-import { HostOsType } from '../deskmate/UiModels';
+import {
+  DEFAULT_TRACKPAD_SCROLL_SPEED,
+  DEFAULT_TRACKPAD_SPEED,
+  encodeTrackpadScrollSpeedForWire,
+  HostOsType,
+  normalizeTrackpadScrollSpeed,
+  normalizeTrackpadSpeed
+} from '../deskmate/UiModels';
 import { ExpressKeysEditorModal } from './ExpressKeysEditorModal';
 import { PressureCurveModal } from './PressureCurveModal';
 import { StudioGlyph } from './StudioGlyph';
@@ -81,6 +106,10 @@ export struct DrawingTabletView {
   @StorageLink(EXPRESS_KEYS_STORAGE_KEY_COLLAPSED) private expressKeysCollapsed: boolean = false;
   @StorageLink(EXPRESS_KEYS_STORAGE_KEY_CONFIG) private expressKeysConfigJson: string = '';
   @StorageLink(PRESSURE_CURVE_STORAGE_KEY) @Watch('onPressureCurveJsonChanged') private pressureCurveConfigJson: string = '';
+  @StorageLink(CANVAS_GESTURES_STORAGE_KEY_ENABLED) @Watch('onCanvasGestureSettingsChanged') private canvasGesturesEnabled: boolean = true;
+  @StorageLink(CANVAS_GESTURES_STORAGE_KEY_ACTIVATION) @Watch('onCanvasGestureSettingsChanged') private canvasGestureActivationRaw: string = 'stylus_window';
+  @StorageLink('deskMateTrackpadSpeed') private trackpadSpeed: number = DEFAULT_TRACKPAD_SPEED;
+  @StorageLink('deskMateTrackpadScrollSpeed') private trackpadScrollSpeed: number = DEFAULT_TRACKPAD_SCROLL_SPEED;
   @StorageProp(REDUCE_MOTION_STORAGE_KEY) private reduceMotion: boolean = false;
 
   @State private expressKeysConfig: ExpressKeysConfig = createDefaultExpressKeysConfig();
@@ -103,6 +132,8 @@ export struct DrawingTabletView {
   @State private pressureModalOpen: boolean = false;
   @State private editorInitialSlotIndex: number = 0;
   @State private editorInitialAction: 'none' | 'new_profile' = 'none';
+  @State private gestureToastText: string = '';
+  @State private gestureToastVisible: boolean = false;
   @State private penFeedback: PenVisualFeedback = {
     active: false,
     inContact: false,
@@ -113,6 +144,21 @@ export struct DrawingTabletView {
   };
 
   private penRouter: PenInputRouter = new PenInputRouter();
+  private gestureRecognizer: CanvasGestureRecognizer = new CanvasGestureRecognizer();
+  private gestureToastTimer: number = -1;
+  private readonly gestureListener: CanvasGestureListener = {
+    onTriggerShortcut: (spec: CanvasShortcutSpec) => {
+      this.sendShortcutSpec(spec);
+      this.showGestureToast(spec.toastText);
+    },
+    onTrackpadFrame: (events: Array<CanvasTrackpadOutputEvent>) => {
+      this.sendTrackpadGestureEvents(events);
+    },
+    onTrackpadCancel: () => {
+      native.sendInput(TP_KIND_CANCEL, 0, TP_FLAG_SURFACE, 0, 0, 0, 0, 0);
+    },
+    onDisplayTouchFrame: () => {}
+  };
   private heldModMask: number = 0;
   private heldSlotUsageMap: Map<string, number> = new Map<string, number>();
   private repeatInitialTimer: number = -1;
@@ -129,6 +175,66 @@ export struct DrawingTabletView {
     this.isDisappeared = false;
     this.expressKeysConfig = parseExpressKeysConfigJson(this.expressKeysConfigJson);
     this.syncPressureCurveFromStorage();
+    this.syncCanvasGestureConfig();
+  }
+
+  private syncCanvasGestureConfig(): void {
+    const mode: CanvasGestureActivationMode = normalizeCanvasGestureActivationMode(this.canvasGestureActivationRaw);
+    this.gestureRecognizer.setConfig(this.canvasGesturesEnabled, mode, this.isMacHost());
+    if (!this.canvasGesturesEnabled) {
+      this.gestureRecognizer.reset(true, this.gestureListener);
+    }
+  }
+
+  private onCanvasGestureSettingsChanged(): void {
+    this.syncCanvasGestureConfig();
+  }
+
+  private clearGestureToastTimer(): void {
+    if (this.gestureToastTimer >= 0) {
+      clearTimeout(this.gestureToastTimer);
+      this.gestureToastTimer = -1;
+    }
+  }
+
+  private showGestureToast(text: string): void {
+    if (this.isDisappeared) {
+      return;
+    }
+    this.clearGestureToastTimer();
+    this.gestureToastText = text;
+    if (this.reduceMotion) {
+      this.gestureToastVisible = true;
+    } else {
+      try {
+        this.getUIContext().animateTo(uiSpringAnimateParam(false, 0.24, 0.94), () => {
+          this.gestureToastVisible = true;
+        });
+      } catch (_err) {
+        this.gestureToastVisible = true;
+      }
+    }
+    this.gestureToastTimer = setTimeout(() => {
+      this.gestureToastTimer = -1;
+      if (this.isDisappeared) {
+        return;
+      }
+      if (this.reduceMotion) {
+        this.gestureToastVisible = false;
+      } else {
+        try {
+          this.getUIContext().animateTo({ duration: 200, curve: Curve.EaseOut }, () => {
+            this.gestureToastVisible = false;
+          });
+        } catch (_err) {
+          this.gestureToastVisible = false;
+        }
+      }
+    }, 820);
+  }
+
+  private resetCanvasGestures(emitCancel: boolean): void {
+    this.gestureRecognizer.reset(emitCancel, this.gestureListener);
   }
 
   private syncPressureCurveFromStorage(): void {
@@ -149,6 +255,7 @@ export struct DrawingTabletView {
 
   private openPressureModal(): void {
     this.releaseTransientExpressInputs();
+    this.resetCanvasGestures(true);
     this.penRouter.cancelIfActive(true);
     this.penFeedback = {
       active: false,
@@ -181,6 +288,8 @@ export struct DrawingTabletView {
 
   aboutToDisappear(): void {
     this.isDisappeared = true;
+    this.clearGestureToastTimer();
+    this.gestureToastVisible = false;
     this.pressureModalOpen = false;
     this.editorOpen = false;
     this.notifyModalOpenState();
@@ -223,6 +332,7 @@ export struct DrawingTabletView {
 
   private selectProfileById(profileId: string): void {
     this.profilePopoverOpen = false;
+    this.resetCanvasGestures(true);
     if (profileId === this.expressKeysConfig.activeProfileId) {
       return;
     }
@@ -237,6 +347,7 @@ export struct DrawingTabletView {
 
   private openEditor(slotIndex: number = 0, initialAction: 'none' | 'new_profile' = 'none'): void {
     this.releaseTransientExpressInputs();
+    this.resetCanvasGestures(true);
     this.profilePopoverOpen = false;
     this.editMode = false;
     this.editorInitialSlotIndex = slotIndex;
@@ -301,8 +412,127 @@ export struct DrawingTabletView {
 
   private releaseAllInputs(): void {
     this.releaseTransientExpressInputs();
+    this.resetCanvasGestures(true);
     this.penRouter.cancelIfActive(true);
+    native.sendInput(TP_KIND_CANCEL, 0, TP_FLAG_SURFACE, 0, 0, 0, 0, 0);
     native.sendInput(KEY_KIND, 0, HID_FLAG_RELEASE_ALL, 0, 0, 0, 0, 0);
+  }
+
+  private sendShortcutSpec(spec: CanvasShortcutSpec): void {
+    if (spec.hidUsage === 0) {
+      return;
+    }
+    this.sendHidComboWithUsage(spec.modMask, spec.hidUsage);
+  }
+
+  private sendHidComboWithUsage(modMask: number, hidUsage: number): void {
+    const extraModUsages: Array<number> = [];
+    const extraModBits: Array<number> = [];
+    if ((modMask & HID_MOD_CTRL) !== 0 && (this.heldModMask & HID_MOD_CTRL) === 0) {
+      extraModUsages.push(HID_KEY_LCTRL);
+      extraModBits.push(HID_MOD_CTRL);
+    }
+    if ((modMask & HID_MOD_ALT) !== 0 && (this.heldModMask & HID_MOD_ALT) === 0) {
+      extraModUsages.push(HID_KEY_LALT);
+      extraModBits.push(HID_MOD_ALT);
+    }
+    if ((modMask & HID_MOD_SHIFT) !== 0 && (this.heldModMask & HID_MOD_SHIFT) === 0) {
+      extraModUsages.push(HID_KEY_LSHIFT);
+      extraModBits.push(HID_MOD_SHIFT);
+    }
+    if ((modMask & HID_MOD_META) !== 0 && (this.heldModMask & HID_MOD_META) === 0) {
+      extraModUsages.push(HID_KEY_LMETA);
+      extraModBits.push(HID_MOD_META);
+    }
+
+    let runningMask: number = this.heldModMask;
+    for (let i: number = 0; i < extraModUsages.length; i++) {
+      runningMask |= extraModBits[i];
+      native.sendInput(KEY_KIND, 0, runningMask | HID_FLAG_KEY_DOWN, 0, 0, 0, 0, extraModUsages[i]);
+    }
+    native.sendInput(KEY_KIND, 0, runningMask | HID_FLAG_KEY_DOWN, 0, 0, 0, 0, hidUsage);
+    native.sendInput(KEY_KIND, 0, runningMask, 0, 0, 0, 0, hidUsage);
+    for (let i: number = extraModUsages.length - 1; i >= 0; i--) {
+      runningMask &= ~extraModBits[i];
+      native.sendInput(KEY_KIND, 0, runningMask, 0, 0, 0, 0, extraModUsages[i]);
+    }
+  }
+
+  private sendTrackpadGestureEvents(events: Array<CanvasTrackpadOutputEvent>): void {
+    if (events.length === 0) {
+      return;
+    }
+    const speedMultiplier: number = normalizeTrackpadSpeed(this.trackpadSpeed);
+    const scrollWire: number = encodeTrackpadScrollSpeedForWire(this.trackpadScrollSpeed);
+    for (let i: number = 0; i < events.length; i++) {
+      const ev: CanvasTrackpadOutputEvent = events[i];
+      const countBits: number = (Math.min(ev.activeCount, 15) & 0x0F) << TP_FLAG_COUNT_SHIFT;
+      const flags: number =
+        TP_FLAG_SURFACE |
+        TP_FLAG_MULTI_TOUCH |
+        countBits |
+        (ev.commit ? TP_FLAG_FRAME_COMMIT : 0);
+      native.sendInput(
+        ev.kind,
+        ev.pointerId,
+        flags,
+        ev.normX,
+        ev.normY,
+        ev.aspect,
+        speedMultiplier,
+        scrollWire
+      );
+    }
+  }
+
+  private buildCanvasPointerInputs(event: TouchEvent): Array<CanvasPointerInput> {
+    const out: Array<CanvasPointerInput> = [];
+    const seenIds: Set<number> = new Set<number>();
+    const mapPhase = (touchType: TouchType): CanvasPointerPhase => {
+      if (touchType === TouchType.Down) {
+        return 'down';
+      }
+      if (touchType === TouchType.Move) {
+        return 'move';
+      }
+      if (touchType === TouchType.Cancel) {
+        return 'cancel';
+      }
+      return 'up';
+    };
+    const pushTouch = (pt: TouchObject, defaultPhase: CanvasPointerPhase) => {
+      if (seenIds.has(pt.id)) {
+        return;
+      }
+      seenIds.add(pt.id);
+      const w: number = pt.width !== undefined && Number.isFinite(pt.width) ? pt.width : 0;
+      const h: number = pt.height !== undefined && Number.isFinite(pt.height) ? pt.height : 0;
+      const majorVp: number = Math.max(w, h);
+      const phase: CanvasPointerPhase = pt.type !== undefined ? mapPhase(pt.type) : defaultPhase;
+      out.push({
+        id: pt.id,
+        phase: phase,
+        xVp: pt.x,
+        yVp: pt.y,
+        majorVp: majorVp,
+        normalizedSize: 0,
+        canceled: phase === 'cancel' || event.type === TouchType.Cancel
+      });
+    };
+    const fallbackPhase: CanvasPointerPhase = mapPhase(event.type);
+    if (event.changedTouches !== undefined) {
+      for (let i: number = 0; i < event.changedTouches.length; i++) {
+        pushTouch(event.changedTouches[i], fallbackPhase);
+      }
+    }
+    if (event.touches !== undefined) {
+      for (let i: number = 0; i < event.touches.length; i++) {
+        const pt: TouchObject = event.touches[i];
+        const ptPhase: CanvasPointerPhase = pt.type !== undefined ? mapPhase(pt.type) : 'move';
+        pushTouch(pt, ptPhase);
+      }
+    }
+    return out;
   }
 
   private sendTapExpressKey(slot: ExpressKeySlot): void {
@@ -750,6 +980,7 @@ export struct DrawingTabletView {
       .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
       .onClick(() => {
         this.releaseTransientExpressInputs();
+        this.resetCanvasGestures(true);
         this.profilePopoverOpen = !this.profilePopoverOpen;
       })
 
@@ -1205,6 +1436,51 @@ export struct DrawingTabletView {
           .onTouch((event: TouchEvent) => this.handleToolbarTouch('pressure', event))
           .onClick(() => this.openPressureModal())
 
+          // Canvas Gestures Quick Toggle Capsule
+          Button({ type: ButtonType.Normal }) {
+            Row({ space: 5 }) {
+              Row()
+                .width(6)
+                .height(6)
+                .borderRadius(99)
+                .backgroundColor(this.canvasGesturesEnabled ? '#3D82FF' : '#6F798E')
+              Text(this.canvasGesturesEnabled ? '手势 · 开' : '手势 · 关')
+                .fontSize(11.5)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(this.canvasGesturesEnabled ? '#9DC0FF' : '#8E97AA')
+                .maxLines(1)
+            }
+          }
+          .height(36)
+          .padding({ left: 11, right: 12 })
+          .borderRadius(999)
+          .backgroundColor(
+            this.pressedToolbarId === 'gesture'
+              ? '#CC223659'
+              : (this.canvasGesturesEnabled ? '#B31B2942' : '#B3141821')
+          )
+          .backgroundBlurStyle(BlurStyle.BACKGROUND_THIN, {
+            colorMode: ThemeColorMode.DARK,
+            adaptiveColor: AdaptiveColor.DEFAULT,
+            scale: 0.85
+          })
+          .border({
+            width: 0.6,
+            color: this.canvasGesturesEnabled ? '#4D60A5FA' : '#16FFFFFF'
+          })
+          .flexShrink(0)
+          .scale({
+            x: this.pressedToolbarId === 'gesture' ? 0.96 : 1,
+            y: this.pressedToolbarId === 'gesture' ? 0.96 : 1
+          })
+          .animation(responsiveSpringAnimateParam(this.reduceMotion, 0.18, 0.92))
+          .onTouch((event: TouchEvent) => this.handleToolbarTouch('gesture', event))
+          .onClick(() => {
+            this.canvasGesturesEnabled = !this.canvasGesturesEnabled;
+            this.syncCanvasGestureConfig();
+            this.showGestureToast(this.canvasGesturesEnabled ? '画布双指手势已开启' : '画布双指手势已关闭');
+          })
+
           // ExpressKeys Toolbar Capsule (Side + Collapse + Customize)
           Row({ space: 2 }) {
             Button({ type: ButtonType.Normal }) {
@@ -1496,20 +1772,43 @@ export struct DrawingTabletView {
       }
     })
     .onTouch((event: TouchEvent) => {
-      if (this.pressureModalOpen || this.editorOpen) {
+      if (this.pressureModalOpen || this.editorOpen || this.profilePopoverOpen) {
+        if (!this.gestureRecognizer.isIdle()) {
+          this.resetCanvasGestures(true);
+        }
         return;
       }
-      this.penRouter.handleTouchEvent(
-        event,
-        this.activeSurfaceRect(),
-        true,
-        (fb: PenVisualFeedback) => {
-          this.penFeedback = fb;
+      if (isStylusSourceTool(event.sourceTool)) {
+        this.penRouter.handleTouchEvent(
+          event,
+          this.activeSurfaceRect(),
+          true,
+          (fb: PenVisualFeedback) => {
+            this.penFeedback = fb;
+          }
+        );
+        if (this.penRouter.isPenDown()) {
+          this.resetCanvasGestures(true);
         }
+        return;
+      }
+      this.syncCanvasGestureConfig();
+      const pointers: Array<CanvasPointerInput> = this.buildCanvasPointerInputs(event);
+      this.gestureRecognizer.processTouchFrame(
+        Date.now(),
+        this.canvasWidthVp,
+        this.canvasHeightVp,
+        pointers,
+        true,
+        this.penRouter.isPenInRange(),
+        this.penRouter.isPenDown(),
+        this.penRouter.getLastPenInactiveAtMs(),
+        event.type === TouchType.Cancel,
+        this.gestureListener
       );
     })
     .onHover((isHover: boolean, event: HoverEvent) => {
-      if (this.pressureModalOpen || this.editorOpen) {
+      if (this.pressureModalOpen || this.editorOpen || this.profilePopoverOpen) {
         return;
       }
       this.penRouter.handleHover(
@@ -1523,7 +1822,10 @@ export struct DrawingTabletView {
       );
     })
     .onHoverMove((event: HoverEvent) => {
-      if (this.pressureModalOpen || this.editorOpen) {
+      if (this.pressureModalOpen || this.editorOpen || this.profilePopoverOpen) {
+        return;
+      }
+      if (this.gestureRecognizer.isActiveTrackpadPanPinch()) {
         return;
       }
       this.penRouter.handleHoverMove(
@@ -1566,6 +1868,35 @@ export struct DrawingTabletView {
 
       if (this.profilePopoverOpen && !this.expressKeysCollapsed && !this.editorOpen && !this.pressureModalOpen) {
         this.profileQuickPopover()
+      }
+
+      if (this.gestureToastVisible && this.gestureToastText.length > 0) {
+        Row({ space: 7 }) {
+          Row()
+            .width(6)
+            .height(6)
+            .borderRadius(99)
+            .backgroundColor('#60A5FA')
+          Text(this.gestureToastText)
+            .fontSize(12.5)
+            .fontWeight(FontWeight.Medium)
+            .fontColor('#F3F6FB')
+            .maxLines(1)
+        }
+        .padding({ left: 13, right: 14, top: 8, bottom: 8 })
+        .borderRadius(14)
+        .backgroundColor('#E6161C28')
+        .backgroundBlurStyle(BlurStyle.BACKGROUND_THICK, {
+          colorMode: ThemeColorMode.DARK,
+          adaptiveColor: AdaptiveColor.DEFAULT,
+          scale: 0.9
+        })
+        .border({ width: 0.8, color: '#2EFFFFFF' })
+        .shadow({ radius: 16, color: '#40000000', offsetX: 0, offsetY: 6 })
+        .position({ x: '50%', y: this.padTop + 48 })
+        .markAnchor({ x: '50%', y: 0 })
+        .hitTestBehavior(HitTestMode.None)
+        .zIndex(8)
       }
 
       if (this.editorOpen) {

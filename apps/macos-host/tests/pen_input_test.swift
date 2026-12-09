@@ -27,6 +27,15 @@ final class MockPenSink: TouchInputSink {
         let type: CGEventType
         let point: CGPoint
     }
+    struct ScrollCall: Equatable {
+        let dx: Int32
+        let dy: Int32
+        let phase: TouchScrollPhase
+    }
+    struct ShortcutCall: Equatable {
+        let keyCode: CGKeyCode
+        let modifiers: CGEventFlags
+    }
     enum EventTag: Equatable {
         case proximity(entering: Bool, isEraser: Bool)
         case point(phase: DMPenPhase, isEraser: Bool, pressure: Double)
@@ -37,6 +46,11 @@ final class MockPenSink: TouchInputSink {
     var proximityCalls: [ProximityCall] = []
     var tabletPointCalls: [TabletPointCall] = []
     var mouseCalls: [MouseCall] = []
+    var scrollCalls: [ScrollCall] = []
+    var shortcutCalls: [ShortcutCall] = []
+    var keyCalls: [(keyCode: CGKeyCode, down: Bool, modifiers: CGEventFlags)] = []
+    var virtualHIDCalls: [(mode: TouchInputMode, contactCount: Int)] = []
+    var virtualHIDEnabled = false
     var timeline: [EventTag] = []
 
     func warpCursor(to point: CGPoint) { cursor = point }
@@ -59,15 +73,26 @@ final class MockPenSink: TouchInputSink {
         deltaY: Int32,
         phase: TouchScrollPhase,
         momentumPhase: TouchMomentumPhase
-    ) {}
-    func postShortcut(keyCode: CGKeyCode, modifiers: CGEventFlags) {}
-    func postKey(keyCode: CGKeyCode, down: Bool, modifiers: CGEventFlags, isRepeat: Bool) {}
+    ) {
+        scrollCalls.append(ScrollCall(dx: deltaX, dy: deltaY, phase: phase))
+    }
+    func postShortcut(keyCode: CGKeyCode, modifiers: CGEventFlags) {
+        shortcutCalls.append(ShortcutCall(keyCode: keyCode, modifiers: modifiers))
+    }
+    func postKey(keyCode: CGKeyCode, down: Bool, modifiers: CGEventFlags, isRepeat: Bool) {
+        keyCalls.append((keyCode, down, modifiers))
+    }
     func postModifierFlags(_ modifiers: CGEventFlags, keyCode: CGKeyCode) {}
     func postConsumerKey(usage: UInt32, down: Bool) {}
     func desktopUnionBounds(fallback: CGRect) -> CGRect { fallback }
-    func virtualHIDAvailable(for mode: TouchInputMode) -> Bool { false }
-    func sendVirtualHID(mode: TouchInputMode, contacts: [TouchContactSample], primaryButton: Bool) -> Bool { false }
-    func resetVirtualHID() {}
+    func virtualHIDAvailable(for mode: TouchInputMode) -> Bool { virtualHIDEnabled }
+    func sendVirtualHID(mode: TouchInputMode, contacts: [TouchContactSample], primaryButton: Bool) -> Bool {
+        virtualHIDCalls.append((mode, contacts.count))
+        return virtualHIDEnabled
+    }
+    func resetVirtualHID() {
+        virtualHIDCalls.append((.virtualTrackpad, 0))
+    }
 
     func postTabletProximity(entering: Bool, isEraser: Bool, deviceID: UInt64) {
         proximityCalls.append(ProximityCall(entering: entering, isEraser: isEraser, deviceID: deviceID))
@@ -193,6 +218,126 @@ struct PenInputTestMain {
             assertTrue(sink.timeline.count == 2, "reset() emits up then proximity exit")
             assertTrue(sink.timeline[0] == .point(phase: .up, isEraser: false, pressure: 0.0), "reset() emits .up first")
             assertTrue(sink.timeline[1] == .proximity(entering: false, isEraser: false), "reset() emits proximity exit second")
+        }
+
+        // 4. DrawingTablet mode: kInputFlagTrackpadSurface 2-finger pan/pinch works without right-click tap,
+        //    hover does not interrupt active 2-finger scroll, and pen Down settles scroll without releasing held keys.
+        do {
+            let sink = MockPenSink()
+            let engine = TouchInputEngine(sink: sink, mode: .compatibleGestures)
+            engine.isDrawingTabletMode = true
+
+            // Hold Space (HID 0x2C) like an ExpressKey hold.
+            let spaceDown = DMInputEventValue(
+                kind: .key, pointerID: 0, flags: 0x0001,
+                x: 0, y: 0, dx: 0, dy: 0, keycode: 0x2C, timestampUs: 4_000_000)
+            assertTrue(engine.process(spaceDown, displayBounds: bounds, now: 4.0), "ExpressKey Space down")
+            assertTrue(sink.keyCalls.count == 1 && sink.keyCalls[0].down == true, "Space key down posted")
+
+            // 2-finger TrackpadSurface pan
+            let tpFlagsBase = 0x0008 | 0x0002 | (2 << 8)
+            let d1 = DMInputEventValue(kind: .touchDown, pointerID: 1, flags: tpFlagsBase, x: 0.4, y: 0.5, dx: 1.6, dy: 0, keycode: 0, timestampUs: 4_010_000)
+            let d2 = DMInputEventValue(kind: .touchDown, pointerID: 2, flags: tpFlagsBase | 0x0004, x: 0.45, y: 0.5, dx: 1.6, dy: 0, keycode: 0, timestampUs: 4_010_000)
+            assertTrue(engine.process(d1, displayBounds: bounds, now: 4.01), "TP 2-finger down 1")
+            assertTrue(engine.process(d2, displayBounds: bounds, now: 4.01), "TP 2-finger down 2")
+            let m1 = DMInputEventValue(kind: .touchMove, pointerID: 1, flags: tpFlagsBase, x: 0.4, y: 0.42, dx: 1.6, dy: 0, keycode: 0, timestampUs: 4_025_000)
+            let m2 = DMInputEventValue(kind: .touchMove, pointerID: 2, flags: tpFlagsBase | 0x0004, x: 0.45, y: 0.42, dx: 1.6, dy: 0, keycode: 0, timestampUs: 4_025_000)
+            assertTrue(engine.process(m1, displayBounds: bounds, now: 4.025), "TP 2-finger move 1")
+            assertTrue(engine.process(m2, displayBounds: bounds, now: 4.025), "TP 2-finger move 2")
+            assertTrue(sink.scrollCalls.contains { $0.phase == .began }, "2-finger pan emits Trackpad scroll")
+
+            // Pen HoverMove while panning must NOT end the active scroll!
+            let hover = DMPenInputEventValue(phase: .hoverMove, flags: 0x0001 | 0x0020, x: 0.5, y: 0.5, timestampUs: 4_030_000)
+            assertTrue(engine.processPen(hover, displayBounds: bounds, now: 4.03), "HoverMove during 2-finger pan")
+            assertTrue(!sink.scrollCalls.contains { $0.phase == .ended }, "HoverMove does not kill active 2-finger pan")
+
+            // Pen Down settles active 2-finger scroll cleanly without releasing held Space key
+            let keyCountBefore = sink.keyCalls.count
+            let penDown = DMPenInputEventValue(phase: .down, flags: 0x0001 | 0x0002 | 0x0020, x: 0.5, y: 0.5, pressure: 0.6, timestampUs: 4_040_000)
+            assertTrue(engine.processPen(penDown, displayBounds: bounds, now: 4.04), "Pen Down settles 2-finger pan")
+            assertTrue(sink.scrollCalls.contains { $0.phase == .ended }, "Pen Down ends active 2-finger scroll")
+            assertTrue(sink.keyCalls.count == keyCountBefore, "Pen Down preserves held ExpressKey Space")
+
+            // Stale penTipDown lifted automatically if TrackpadSurface touch arrives
+            let tpAbort = DMInputEventValue(kind: .touchDown, pointerID: 3, flags: 0x0008 | 0x0002 | 0x0004 | (1 << 8), x: 0.3, y: 0.3, dx: 1.6, dy: 0, keycode: 0, timestampUs: 4_050_000)
+            assertTrue(engine.process(tpAbort, displayBounds: bounds, now: 4.05), "Trackpad touch lifts stale penTipDown")
+            assertTrue(sink.tabletPointCalls.last?.phase == .up, "Stale penTipDown released before trackpad touch")
+
+            // Quick short 2-finger tap on TrackpadSurface in DrawingTablet mode must NOT synthesize right-click
+            sink.mouseCalls.removeAll()
+            let td1 = DMInputEventValue(kind: .touchDown, pointerID: 10, flags: tpFlagsBase, x: 0.5, y: 0.5, dx: 1.6, dy: 0, keycode: 0, timestampUs: 4_100_000)
+            let td2 = DMInputEventValue(kind: .touchDown, pointerID: 11, flags: tpFlagsBase | 0x0004, x: 0.52, y: 0.5, dx: 1.6, dy: 0, keycode: 0, timestampUs: 4_100_000)
+            let tuFlags = 0x0008 | 0x0002
+            let tu1 = DMInputEventValue(kind: .touchUp, pointerID: 10, flags: tuFlags | (1 << 8), x: 0.5, y: 0.5, dx: 1.6, dy: 0, keycode: 0, timestampUs: 4_140_000)
+            let tu2 = DMInputEventValue(kind: .touchUp, pointerID: 11, flags: tuFlags | 0x0004, x: 0.52, y: 0.5, dx: 1.6, dy: 0, keycode: 0, timestampUs: 4_140_000)
+            _ = engine.process(td1, displayBounds: bounds, now: 4.10)
+            _ = engine.process(td2, displayBounds: bounds, now: 4.10)
+            _ = engine.process(tu1, displayBounds: bounds, now: 4.14)
+            _ = engine.process(tu2, displayBounds: bounds, now: 4.14)
+            assertTrue(!sink.mouseCalls.contains { $0.type == .rightMouseDown }, "DrawingTablet mode suppresses right-click tap on TrackpadSurface")
+        }
+
+        // 5. VirtualHID DrawingTablet & Extended/Mirror Display: pen hover MUST preserve active multi-finger touches/scrolls;
+        //    only tip contact settles them.
+        do {
+            // 5a: VirtualHID enabled in DrawingTablet mode + TrackpadSurface
+            let sink = MockPenSink()
+            sink.virtualHIDEnabled = true
+            let engine = TouchInputEngine(sink: sink, mode: .compatibleGestures)
+            engine.isDrawingTabletMode = true
+
+            let tpFlagsBase = 0x0008 | 0x0002 | (2 << 8)
+            assertTrue(engine.process(DMInputEventValue(kind: .touchDown, pointerID: 1, flags: tpFlagsBase, x: 0.4, y: 0.5, dx: 1.6, dy: 0, keycode: 0, timestampUs: 5_000_000), displayBounds: bounds, now: 5.0), "VHID DT down 1")
+            assertTrue(engine.process(DMInputEventValue(kind: .touchDown, pointerID: 2, flags: tpFlagsBase | 0x0004, x: 0.45, y: 0.5, dx: 1.6, dy: 0, keycode: 0, timestampUs: 5_000_000), displayBounds: bounds, now: 5.0), "VHID DT down 2")
+            assertTrue(sink.virtualHIDCalls.last?.contactCount == 2, "VHID DT forwarded 2 contacts")
+
+            sink.virtualHIDCalls.removeAll()
+            assertTrue(engine.processPen(DMPenInputEventValue(phase: .hoverEnter, flags: 0x0001 | 0x0020, x: 0.5, y: 0.5, timestampUs: 5_010_000), displayBounds: bounds, now: 5.01), "VHID DT hoverEnter")
+            assertTrue(engine.processPen(DMPenInputEventValue(phase: .hoverMove, flags: 0x0001 | 0x0020, x: 0.52, y: 0.52, timestampUs: 5_015_000), displayBounds: bounds, now: 5.015), "VHID DT hoverMove")
+            assertTrue(!sink.virtualHIDCalls.contains { $0.contactCount == 0 }, "Pen hover must not clear active VirtualHID contacts")
+
+            assertTrue(engine.process(DMInputEventValue(kind: .touchMove, pointerID: 1, flags: tpFlagsBase, x: 0.4, y: 0.43, dx: 1.6, dy: 0, keycode: 0, timestampUs: 5_020_000), displayBounds: bounds, now: 5.02), "VHID DT move 1 after hover")
+            assertTrue(engine.process(DMInputEventValue(kind: .touchMove, pointerID: 2, flags: tpFlagsBase | 0x0004, x: 0.45, y: 0.43, dx: 1.6, dy: 0, keycode: 0, timestampUs: 5_020_000), displayBounds: bounds, now: 5.02), "VHID DT move 2 after hover")
+            assertTrue(sink.virtualHIDCalls.last?.contactCount == 2, "VHID DT 2-finger stream survives hover")
+
+            assertTrue(engine.processPen(DMPenInputEventValue(phase: .down, flags: 0x0001 | 0x0002 | 0x0020, x: 0.52, y: 0.52, pressure: 0.7, timestampUs: 5_030_000), displayBounds: bounds, now: 5.03), "VHID DT tip contact")
+            assertTrue(sink.virtualHIDCalls.last?.contactCount == 0, "Tip contact cleanly clears active VirtualHID contacts")
+
+            // 5b: Extended/Mirror Display VirtualHID (.nativeTouch) preserves 2-finger gesture across HoverMove
+            let dispSink = MockPenSink()
+            dispSink.virtualHIDEnabled = true
+            let dispEngine = TouchInputEngine(sink: dispSink, mode: .nativeTouch)
+            dispEngine.isDrawingTabletMode = false
+
+            let mtFlags = 0x0002 | (2 << 8)
+            assertTrue(dispEngine.process(DMInputEventValue(kind: .touchDown, pointerID: 1, flags: mtFlags | 0x0001, x: 0.3, y: 0.3, timestampUs: 6_000_000), displayBounds: bounds, now: 6.0), "Display VHID down 1")
+            assertTrue(dispEngine.process(DMInputEventValue(kind: .touchDown, pointerID: 2, flags: mtFlags | 0x0004, x: 0.4, y: 0.3, timestampUs: 6_000_000), displayBounds: bounds, now: 6.0), "Display VHID down 2")
+            assertTrue(dispSink.virtualHIDCalls.last?.contactCount == 2, "Display VHID active 2 contacts")
+
+            dispSink.virtualHIDCalls.removeAll()
+            assertTrue(dispEngine.processPen(DMPenInputEventValue(phase: .hoverMove, flags: 0x0001, x: 0.6, y: 0.6, timestampUs: 6_010_000), displayBounds: bounds, now: 6.01), "Display pen hoverMove")
+            assertTrue(!dispSink.virtualHIDCalls.contains { $0.contactCount == 0 }, "Display pen hover does not clear VirtualHID contacts")
+
+            assertTrue(dispEngine.process(DMInputEventValue(kind: .touchMove, pointerID: 1, flags: mtFlags | 0x0001, x: 0.32, y: 0.32, timestampUs: 6_020_000), displayBounds: bounds, now: 6.02), "Display VHID move 1 continues")
+            assertTrue(dispEngine.process(DMInputEventValue(kind: .touchMove, pointerID: 2, flags: mtFlags | 0x0004, x: 0.42, y: 0.32, timestampUs: 6_020_000), displayBounds: bounds, now: 6.02), "Display VHID move 2 continues")
+            assertTrue(dispSink.virtualHIDCalls.last?.contactCount == 2, "Display VHID 2 contacts intact after hover")
+
+            // 5c: ExtendedDisplay CompatibleGestures preserves active 2-finger scroll across HoverMove
+            let compatSink = MockPenSink()
+            let compatEngine = TouchInputEngine(sink: compatSink, mode: .compatibleGestures)
+            compatEngine.isDrawingTabletMode = false
+            assertTrue(compatEngine.process(DMInputEventValue(kind: .touchDown, pointerID: 1, flags: mtFlags | 0x0001, x: 0.3, y: 0.5, timestampUs: 7_000_000), displayBounds: bounds, now: 7.0), "Compat down 1")
+            assertTrue(compatEngine.process(DMInputEventValue(kind: .touchDown, pointerID: 2, flags: mtFlags | 0x0004, x: 0.35, y: 0.5, timestampUs: 7_000_000), displayBounds: bounds, now: 7.0), "Compat down 2")
+            assertTrue(compatEngine.process(DMInputEventValue(kind: .touchMove, pointerID: 1, flags: mtFlags | 0x0001, x: 0.3, y: 0.42, timestampUs: 7_015_000), displayBounds: bounds, now: 7.015), "Compat move 1")
+            assertTrue(compatEngine.process(DMInputEventValue(kind: .touchMove, pointerID: 2, flags: mtFlags | 0x0004, x: 0.35, y: 0.42, timestampUs: 7_015_000), displayBounds: bounds, now: 7.015), "Compat move 2")
+            assertTrue(compatSink.scrollCalls.contains { $0.phase == .began }, "Compat scroll started")
+
+            assertTrue(compatEngine.processPen(DMPenInputEventValue(phase: .hoverMove, flags: 0x0001, x: 0.6, y: 0.6, timestampUs: 7_020_000), displayBounds: bounds, now: 7.02), "Compat pen hoverMove")
+            assertTrue(!compatSink.scrollCalls.contains { $0.phase == .ended }, "Compat pen hover does not kill 2-finger scroll")
+            assertTrue(compatEngine.process(DMInputEventValue(kind: .touchMove, pointerID: 1, flags: mtFlags | 0x0001, x: 0.3, y: 0.36, timestampUs: 7_030_000), displayBounds: bounds, now: 7.03), "Compat scroll continues after hover 1")
+            assertTrue(compatEngine.process(DMInputEventValue(kind: .touchMove, pointerID: 2, flags: mtFlags | 0x0004, x: 0.35, y: 0.36, timestampUs: 7_030_000), displayBounds: bounds, now: 7.03), "Compat scroll continues after hover 2")
+            assertTrue(compatEngine.processPen(DMPenInputEventValue(phase: .down, flags: 0x0001 | 0x0002, x: 0.6, y: 0.6, pressure: 0.5, timestampUs: 7_040_000), displayBounds: bounds, now: 7.04), "Compat tip contact")
+            assertTrue(compatSink.scrollCalls.contains { $0.phase == .ended }, "Compat tip contact ends scroll")
         }
 
         print("PASS macOS stylus pen input unit tests")

@@ -1857,6 +1857,165 @@ void test_windows_pen_state_machine_fallback_and_mirror_cache() {
   }
 }
 
+void test_windows_drawing_tablet_trackpad_and_pen_isolation() {
+  using namespace deskmate::protocol;
+  using namespace deskmate::windows;
+  MockTouchSink sink;
+  sink.pen_available = true;
+  InputInjector inj({0, 0, 1920, 1080}, &sink,
+                    TouchInputMode::CompatibleGestures);
+  inj.set_drawing_tablet_mode(true);
+
+  // 1. Hold Space (ExpressKey) then 2-finger TrackpadSurface pan + pinch:
+  InputEvent space_down{};
+  space_down.kind = InputKind::Key;
+  space_down.flags = kKeyFlagDown;
+  space_down.keycode = 0x2C;  // Space
+  CHECK(inj.inject(space_down, 1.0));
+  CHECK(sink.scancode_events.size() == 1U && sink.scancode_events[0].down);
+
+  auto make_tp = [](InputKind kind, std::uint8_t id, float x, float y,
+                    bool commit, std::uint8_t count, std::uint64_t ts_us) {
+    InputEvent ev{};
+    ev.kind = kind;
+    ev.pointer_id = id;
+    ev.flags = static_cast<std::uint16_t>(
+        kInputFlagTrackpadSurface | kInputFlagMultiTouchFrame |
+        (commit ? kInputFlagFrameCommit : 0U) |
+        ((count & 0x0FU) << kInputFlagContactCountShift));
+    ev.x = x;
+    ev.y = y;
+    ev.dx = 1.6F;
+    ev.timestamp_us = ts_us;
+    return ev;
+  };
+
+  CHECK(inj.inject(make_tp(InputKind::TouchDown, 0, 0.4F, 0.5F, false, 2, 1'010'000), 1.01));
+  CHECK(inj.inject(make_tp(InputKind::TouchDown, 1, 0.45F, 0.5F, true, 2, 1'010'000), 1.01));
+  CHECK(inj.inject(make_tp(InputKind::TouchMove, 0, 0.4F, 0.4F, false, 2, 1'025'000), 1.025));
+  CHECK(inj.inject(make_tp(InputKind::TouchMove, 1, 0.45F, 0.4F, true, 2, 1'025'000), 1.025));
+  CHECK(!sink.wheel_deltas.empty());
+
+  // 2. Pen HoverMove does NOT break active 2-finger scroll or release Space,
+  //    whereas Pen Down cleanly ends TrackpadSurface gesture while preserving Space.
+  const std::size_t sc_before = sink.scancode_events.size();
+  PenInputEvent hover{};
+  hover.phase = PenPhase::HoverMove;
+  hover.flags = kPenFlagInRange | kPenFlagDrawingTabletSurface;
+  hover.x = 0.5F;
+  hover.y = 0.5F;
+  CHECK(inj.inject_pen(hover));
+
+  PenInputEvent down{};
+  down.phase = PenPhase::Down;
+  down.flags = kPenFlagInRange | kPenFlagTipDown | kPenFlagDrawingTabletSurface;
+  down.x = 0.5F;
+  down.y = 0.5F;
+  down.pressure = 0.7F;
+  CHECK(inj.inject_pen(down));
+  CHECK(sink.scancode_events.size() == sc_before);
+
+  // 3. Arriving TrackpadSurface touch lifts stale pen_contact_down_ safely.
+  CHECK(inj.inject(make_tp(InputKind::TouchDown, 2, 0.5F, 0.5F, true, 1, 1'060'000), 1.06));
+  CHECK(sink.pen_samples.back().phase == PenPhase::Up);
+  CHECK(!sink.pen_samples.back().in_contact);
+  CHECK(inj.inject(make_tp(InputKind::TouchUp, 2, 0.5F, 0.5F, true, 0, 1'080'000), 1.08));
+
+  // 4. Short 2-finger tap on TrackpadSurface in DrawingTablet mode does NOT emit Right click.
+  sink.button_events.clear();
+  CHECK(inj.inject(make_tp(InputKind::TouchDown, 3, 0.5F, 0.5F, false, 2, 2'000'000), 2.0));
+  CHECK(inj.inject(make_tp(InputKind::TouchDown, 4, 0.52F, 0.5F, true, 2, 2'000'000), 2.0));
+  CHECK(inj.inject(make_tp(InputKind::TouchUp, 3, 0.5F, 0.5F, false, 1, 2'050'000), 2.05));
+  CHECK(inj.inject(make_tp(InputKind::TouchUp, 4, 0.52F, 0.5F, true, 0, 2'050'000), 2.05));
+  for (const auto& btn : sink.button_events) {
+    CHECK(btn.first != MouseButtonKind::Right);
+  }
+
+  // 5. Held Ctrl ExpressKey + 2-finger pinch + lift / Pen Down MUST NOT release Ctrl.
+  sink.scancode_events.clear();
+  sink.wheel_deltas.clear();
+  InputEvent ctrl_down{};
+  ctrl_down.kind = InputKind::Key;
+  ctrl_down.flags = kKeyFlagDown | kKeyModCtrl;
+  ctrl_down.keycode = 0xE0;  // HID Left Control -> scancode 0x1D
+  CHECK(inj.inject(ctrl_down));
+  CHECK(sink.scancode_events.size() == 1U);
+  CHECK(sink.scancode_events[0].scancode == 0x1DU && sink.scancode_events[0].down);
+
+  sink.scancode_events.clear();
+  // Diverging 2-finger pinch on TrackpadSurface
+  CHECK(inj.inject(make_tp(InputKind::TouchDown, 20, 0.45F, 0.50F, false, 2, 3'000'000), 3.00));
+  CHECK(inj.inject(make_tp(InputKind::TouchDown, 21, 0.55F, 0.50F, true, 2, 3'000'000), 3.00));
+  CHECK(inj.inject(make_tp(InputKind::TouchMove, 20, 0.35F, 0.50F, false, 2, 3'020'000), 3.02));
+  CHECK(inj.inject(make_tp(InputKind::TouchMove, 21, 0.65F, 0.50F, true, 2, 3'020'000), 3.02));
+  CHECK(!sink.wheel_deltas.empty());
+  // Lift pinch fingers -> Ctrl stays held (no 0x1D up or duplicate down)
+  CHECK(inj.inject(make_tp(InputKind::TouchUp, 20, 0.35F, 0.50F, false, 1, 3'040'000), 3.04));
+  CHECK(inj.inject(make_tp(InputKind::TouchUp, 21, 0.65F, 0.50F, true, 0, 3'040'000), 3.04));
+  CHECK(sink.scancode_events.empty());
+
+  // Pinch again, then Pen Down (reset_touch_only) -> Ctrl still NOT released
+  CHECK(inj.inject(make_tp(InputKind::TouchDown, 22, 0.45F, 0.50F, false, 2, 3'100'000), 3.10));
+  CHECK(inj.inject(make_tp(InputKind::TouchDown, 23, 0.55F, 0.50F, true, 2, 3'100'000), 3.10));
+  CHECK(inj.inject(make_tp(InputKind::TouchMove, 22, 0.36F, 0.50F, false, 2, 3'120'000), 3.12));
+  CHECK(inj.inject(make_tp(InputKind::TouchMove, 23, 0.64F, 0.50F, true, 2, 3'120'000), 3.12));
+  CHECK(inj.inject_pen(down));
+  CHECK(sink.scancode_events.empty());
+
+  // ExpressKey release finally emits Left Ctrl up.
+  InputEvent ctrl_up{};
+  ctrl_up.kind = InputKind::Key;
+  ctrl_up.flags = 0;
+  ctrl_up.keycode = 0xE0;
+  CHECK(inj.inject(ctrl_up));
+  CHECK(!sink.scancode_events.empty());
+  for (const auto& ev : sink.scancode_events) {
+    CHECK(ev.scancode == 0x1DU && !ev.down);
+  }
+
+  // 6. ExtendedDisplay CompatibleGestures & NativeScreenTouch: pen HoverMove
+  //    preserves active multi-finger scroll/contacts; only tip contact clears them.
+  MockTouchSink disp_sink;
+  disp_sink.pen_available = true;
+  InputInjector disp_inj({0, 0, 1000, 1000}, &disp_sink,
+                         TouchInputMode::CompatibleGestures);
+  disp_inj.set_drawing_tablet_mode(false);
+  CHECK(disp_inj.inject(make_mt(InputKind::TouchDown, 1, 0.4F, 0.6F, false), 4.0));
+  CHECK(disp_inj.inject(make_mt(InputKind::TouchDown, 2, 0.45F, 0.6F, true), 4.0));
+  CHECK(disp_inj.inject(make_mt(InputKind::TouchMove, 1, 0.4F, 0.45F, false), 4.02));
+  CHECK(disp_inj.inject(make_mt(InputKind::TouchMove, 2, 0.45F, 0.45F, true), 4.02));
+  CHECK(!disp_sink.scrolls.empty());
+
+  PenInputEvent disp_hover{};
+  disp_hover.phase = PenPhase::HoverMove;
+  disp_hover.flags = kPenFlagInRange;
+  disp_hover.x = 0.6F;
+  disp_hover.y = 0.6F;
+  CHECK(disp_inj.inject_pen(disp_hover));
+  const std::size_t scrolls_after_hover = disp_sink.scrolls.size();
+  CHECK(disp_inj.inject(make_mt(InputKind::TouchMove, 1, 0.4F, 0.30F, false), 4.04));
+  CHECK(disp_inj.inject(make_mt(InputKind::TouchMove, 2, 0.45F, 0.30F, true), 4.04));
+  CHECK(disp_sink.scrolls.size() > scrolls_after_hover);
+  CHECK(disp_inj.inject_pen(down));
+
+  MockTouchSink native_sink;
+  native_sink.pen_available = true;
+  native_sink.native_available = true;
+  InputInjector native_inj({0, 0, 1000, 1000}, &native_sink,
+                           TouchInputMode::NativeTouch);
+  native_inj.set_drawing_tablet_mode(false);
+  CHECK(native_inj.inject(make_mt(InputKind::TouchDown, 1, 0.3F, 0.3F, false), 5.0));
+  CHECK(native_inj.inject(make_mt(InputKind::TouchDown, 2, 0.5F, 0.3F, true), 5.0));
+  CHECK(!native_sink.native_frames.empty() && native_sink.native_frames.back().size() == 2U);
+  CHECK(native_inj.inject_pen(disp_hover));
+  CHECK(!native_sink.native_reset_called);
+  CHECK(native_inj.inject(make_mt(InputKind::TouchMove, 1, 0.32F, 0.32F, false), 5.02));
+  CHECK(native_inj.inject(make_mt(InputKind::TouchMove, 2, 0.52F, 0.32F, true), 5.02));
+  CHECK(native_sink.native_frames.back().size() == 2U);
+  CHECK(native_inj.inject_pen(down));
+  CHECK(native_sink.native_reset_called);
+}
+
 }  // namespace
 
 int main() {
@@ -1890,6 +2049,7 @@ int main() {
   test_pro_display_quality_mirror_and_dpi_scaling();
   test_windows_pen_input_injection_bypasses_touch_modes();
   test_windows_pen_state_machine_fallback_and_mirror_cache();
+  test_windows_drawing_tablet_trackpad_and_pen_isolation();
   if (failures != 0) {
     return 1;
   }

@@ -807,6 +807,11 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
     if (mode_or_quality_changed) {
       last_work_mode = cur_work_mode;
       last_quality_rev = cur_quality_rev;
+      if (ch->injector != nullptr) {
+        std::lock_guard ilock(ch->injector_mutex);
+        ch->injector->set_drawing_tablet_mode(
+            cur_work_mode == deskmate::protocol::WorkMode::DrawingTablet);
+      }
     }
     const bool cap_active = ch->capture_active.load(std::memory_order_acquire);
     const bool cap_dirty =

@@ -55,6 +55,8 @@ final class SettingsSection {
         void onReconnect();
         void onOpenDiagnostics();
         void onOpenPressureCurve();
+        void onToggleCanvasGesturesEnabled(boolean enabled);
+        void onSelectCanvasGestureActivation(String mode);
     }
 
     // Persistent structural containers for in-place updates
@@ -103,6 +105,15 @@ final class SettingsSection {
     private PressureCurve.Config pressureCurveConfig = PressureCurve.createDefaultConfig();
     private TextView pressureCurveSummaryView;
     private TextView pressureCurveModeBadgeView;
+    private boolean canvasGesturesEnabled = true;
+    private String canvasGestureActivation = CanvasGestureRecognizer.ACTIVATION_STYLUS_WINDOW;
+    private Switch canvasGesturesSwitch;
+    private boolean syncingCanvasGestureSwitch;
+    private View canvasGestureActivationContainer;
+    private TextView canvasGestureActivationHintView;
+    private TextView activationWindowBtn;
+    private TextView activationAlwaysBtn;
+    private StudioDrawables.Palette lastPalette;
 
     private final List<TextView> safeAreaOptionTitles = new ArrayList<>();
     private final List<TextView> orientationOptionTitles = new ArrayList<>();
@@ -164,6 +175,11 @@ final class SettingsSection {
         trackpadScrollSeekBar = null;
         pressureCurveSummaryView = null;
         pressureCurveModeBadgeView = null;
+        canvasGesturesSwitch = null;
+        canvasGestureActivationContainer = null;
+        canvasGestureActivationHintView = null;
+        activationWindowBtn = null;
+        activationAlwaysBtn = null;
         safeAreaOptionTitles.clear();
         orientationOptionTitles.clear();
         codecOptionTitles.clear();
@@ -195,6 +211,58 @@ final class SettingsSection {
         if (pressureCurveModeBadgeView != null) {
             UiModels.setTextIfChanged(
                 pressureCurveModeBadgeView, PressureCurve.modeLabel(this.pressureCurveConfig.mode));
+        }
+    }
+
+    void setCanvasGestureSettings(boolean enabled, String activationMode) {
+        this.canvasGesturesEnabled = enabled;
+        this.canvasGestureActivation = CanvasGestureRecognizer.normalizeActivationMode(activationMode);
+        syncCanvasGestureUi();
+    }
+
+    private void syncCanvasGestureUi() {
+        final Activity ctx = canvasGesturesSwitch != null && canvasGesturesSwitch.getContext() instanceof Activity
+            ? (Activity) canvasGesturesSwitch.getContext() : null;
+        if (canvasGesturesSwitch != null && lastPalette != null) {
+            if (canvasGesturesSwitch.isChecked() != canvasGesturesEnabled) {
+                syncingCanvasGestureSwitch = true;
+                canvasGesturesSwitch.setChecked(canvasGesturesEnabled);
+                syncingCanvasGestureSwitch = false;
+            }
+            styleSwitch(canvasGesturesSwitch, lastPalette, canvasGesturesEnabled);
+        }
+        if (canvasGestureActivationContainer != null) {
+            final int targetVis = canvasGesturesEnabled ? View.VISIBLE : View.GONE;
+            if (canvasGestureActivationContainer.getVisibility() != targetVis) {
+                if (canvasGestureActivationContainer.getParent() instanceof ViewGroup) {
+                    UiModels.beginBoundsTransition((ViewGroup) canvasGestureActivationContainer.getParent());
+                }
+                canvasGestureActivationContainer.setVisibility(targetVis);
+                if (canvasGesturesEnabled) {
+                    UiModels.animatePanelEnter(canvasGestureActivationContainer, -6f, false);
+                }
+            }
+        }
+        final boolean isAlways = CanvasGestureRecognizer.ACTIVATION_ALWAYS.equals(canvasGestureActivation);
+        if (canvasGestureActivationHintView != null) {
+            UiModels.setTextIfChanged(canvasGestureActivationHintView, isAlways
+                ? "始终在扩展/镜像屏拦截双指撤销与三指重做快捷键"
+                : "仅在检测到用笔后 10 秒内激活撤销/重做，日常纯手指浏览网页与办公绝不误触");
+        }
+        if (activationWindowBtn != null && lastPalette != null && ctx != null) {
+            final boolean selWin = !isAlways;
+            activationWindowBtn.setTypeface(selWin ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+            activationWindowBtn.setTextColor(selWin ? lastPalette.ink : lastPalette.inkSecondary);
+            activationWindowBtn.setBackground(selWin
+                ? StudioDrawables.pill(ctx, lastPalette.segThumb, Color.TRANSPARENT, 0f)
+                : null);
+        }
+        if (activationAlwaysBtn != null && lastPalette != null && ctx != null) {
+            activationAlwaysBtn.setTypeface(isAlways ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+            activationAlwaysBtn.setTextColor(isAlways ? lastPalette.ink : lastPalette.inkSecondary);
+            activationAlwaysBtn.setBackground(isAlways
+                ? StudioDrawables.pill(ctx, lastPalette.segThumb, Color.TRANSPARENT, 0f)
+                : null);
         }
     }
 
@@ -1555,6 +1623,7 @@ final class SettingsSection {
         updateTrackpadSpeedUi(trackpadSpeed, trackpadScrollSpeed);
 
         // 4. 数位笔与手写笔分组（单独卡片）
+        lastPalette = palette;
         final LinearLayout wrapper = new LinearLayout(activity);
         wrapper.setOrientation(LinearLayout.VERTICAL);
         wrapper.addView(card, UiModels.bottomMarginLp(activity, 12f));
@@ -1626,6 +1695,126 @@ final class SettingsSection {
 
         stylusCard.addView(curveRow, new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        stylusCard.addView(makeSettingsRowDivider(activity, palette));
+
+        // 4b. 画布双指手势主开关
+        final LinearLayout gestureRow = new LinearLayout(activity);
+        gestureRow.setOrientation(LinearLayout.HORIZONTAL);
+        gestureRow.setGravity(Gravity.CENTER_VERTICAL);
+        gestureRow.setPadding(
+            UiModels.dp(activity, 16f), UiModels.dp(activity, 14f),
+            UiModels.dp(activity, 16f), UiModels.dp(activity, 14f));
+
+        final LinearLayout gestureLabels = new LinearLayout(activity);
+        gestureLabels.setOrientation(LinearLayout.VERTICAL);
+        final TextView gestureTitle = new TextView(activity);
+        gestureTitle.setText("画布双指手势");
+        gestureTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
+        gestureTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        gestureTitle.setTextColor(palette.ink);
+        gestureLabels.addView(gestureTitle, UiModels.bottomMarginLp(activity, 3f));
+
+        final TextView gestureSub = new TextView(activity);
+        gestureSub.setText("纯数位板与数位屏直画时支持双指缩放/平移、双指轻点撤销与三指轻点重做；落笔期间自动屏蔽误触");
+        gestureSub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        gestureSub.setLineSpacing(UiModels.dp(activity, 2f), 1.0f);
+        gestureSub.setTextColor(palette.inkSecondary);
+        gestureLabels.addView(gestureSub);
+
+        final LinearLayout.LayoutParams gLblLp = new LinearLayout.LayoutParams(
+            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        gLblLp.rightMargin = UiModels.dp(activity, 12f);
+        gestureRow.addView(gestureLabels, gLblLp);
+
+        canvasGesturesSwitch = new Switch(activity);
+        canvasGesturesSwitch.setShowText(false);
+        canvasGesturesSwitch.setChecked(canvasGesturesEnabled);
+        styleSwitch(canvasGesturesSwitch, palette, canvasGesturesEnabled);
+        canvasGesturesSwitch.setOnCheckedChangeListener((btn, checked) -> {
+            if (syncingCanvasGestureSwitch) {
+                return;
+            }
+            styleSwitch(canvasGesturesSwitch, palette, checked);
+            canvasGesturesEnabled = checked;
+            callbacks.onToggleCanvasGesturesEnabled(checked);
+            syncCanvasGestureUi();
+        });
+        gestureRow.addView(canvasGesturesSwitch);
+        stylusCard.addView(gestureRow, new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        // 4c. 扩展/镜像屏手势激活方式（仅在主开关开启时展开）
+        final LinearLayout actBox = new LinearLayout(activity);
+        actBox.setOrientation(LinearLayout.VERTICAL);
+        canvasGestureActivationContainer = actBox;
+        actBox.addView(makeSettingsRowDivider(activity, palette));
+
+        final LinearLayout actInner = new LinearLayout(activity);
+        actInner.setOrientation(LinearLayout.VERTICAL);
+        actInner.setPadding(
+            UiModels.dp(activity, 16f), UiModels.dp(activity, 14f),
+            UiModels.dp(activity, 16f), UiModels.dp(activity, 16f));
+
+        final TextView actTitle = new TextView(activity);
+        actTitle.setText("扩展/镜像屏手势激活方式");
+        actTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
+        actTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        actTitle.setTextColor(palette.ink);
+        actInner.addView(actTitle, UiModels.bottomMarginLp(activity, 3f));
+
+        canvasGestureActivationHintView = new TextView(activity);
+        canvasGestureActivationHintView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        canvasGestureActivationHintView.setLineSpacing(UiModels.dp(activity, 2f), 1.0f);
+        canvasGestureActivationHintView.setTextColor(palette.inkSecondary);
+        actInner.addView(canvasGestureActivationHintView, UiModels.bottomMarginLp(activity, 10f));
+
+        final LinearLayout actSeg = new LinearLayout(activity);
+        actSeg.setOrientation(LinearLayout.HORIZONTAL);
+        actSeg.setPadding(
+            UiModels.dp(activity, 3f), UiModels.dp(activity, 3f),
+            UiModels.dp(activity, 3f), UiModels.dp(activity, 3f));
+        actSeg.setBackground(StudioDrawables.pill(activity, palette.subtle, Color.TRANSPARENT, 0f));
+
+        activationWindowBtn = new TextView(activity);
+        activationWindowBtn.setText("用笔后 10 秒");
+        activationWindowBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, compact ? 12.5f : 13f);
+        activationWindowBtn.setGravity(Gravity.CENTER);
+        activationWindowBtn.setPadding(0, UiModels.dp(activity, 7f), 0, UiModels.dp(activity, 7f));
+        UiModels.attachPressScale(activationWindowBtn);
+        activationWindowBtn.setOnClickListener(v -> {
+            canvasGestureActivation = CanvasGestureRecognizer.ACTIVATION_STYLUS_WINDOW;
+            callbacks.onSelectCanvasGestureActivation(CanvasGestureRecognizer.ACTIVATION_STYLUS_WINDOW);
+            syncCanvasGestureUi();
+        });
+        actSeg.addView(activationWindowBtn, new LinearLayout.LayoutParams(
+            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        activationAlwaysBtn = new TextView(activity);
+        activationAlwaysBtn.setText("始终启用");
+        activationAlwaysBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, compact ? 12.5f : 13f);
+        activationAlwaysBtn.setGravity(Gravity.CENTER);
+        activationAlwaysBtn.setPadding(0, UiModels.dp(activity, 7f), 0, UiModels.dp(activity, 7f));
+        UiModels.attachPressScale(activationAlwaysBtn);
+        activationAlwaysBtn.setOnClickListener(v -> {
+            canvasGestureActivation = CanvasGestureRecognizer.ACTIVATION_ALWAYS;
+            callbacks.onSelectCanvasGestureActivation(CanvasGestureRecognizer.ACTIVATION_ALWAYS);
+            syncCanvasGestureUi();
+        });
+        actSeg.addView(activationAlwaysBtn, new LinearLayout.LayoutParams(
+            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        actInner.addView(actSeg, new LinearLayout.LayoutParams(
+            compact ? ViewGroup.LayoutParams.MATCH_PARENT : UiModels.dp(activity, 420f),
+            ViewGroup.LayoutParams.WRAP_CONTENT));
+        actBox.addView(actInner, new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        stylusCard.addView(actBox, new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        actBox.setVisibility(canvasGesturesEnabled ? View.VISIBLE : View.GONE);
+        syncCanvasGestureUi();
+
         wrapper.addView(stylusCard, new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 

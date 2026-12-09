@@ -261,10 +261,12 @@ func postTabletPoint(
        - 提取首触点坐标 `(touch.x, touch.y)`、`event.pressure`（钳制 `[0, 1]`）、`event.tiltX`、`event.tiltY`（若接口返回未定义则回退 `0`）、`isEraser = (event.sourceTool === SourceTool.RUBBER)`；
        - 按 `TouchType.Down / Move / Up / Cancel` 分别发送 `PenPhase.Down / Move / Up / Cancel`；
        - 调用 `event.stopPropagation()`，避免向上层冒泡误触发手指手势。
-2. **150 ms 防误触（Palm Rejection）**：
-   - 维护状态：`isPenInRange: boolean`、`isPenDown: boolean`、`lastPenInactiveAtMs: number`。
-   - 规则：只要 `isPenInRange || isPenDown || (nowMs - lastPenInactiveAtMs < 150)`，所有 `SourceTool.Finger` 触控事件一律直接丢弃（若丢弃瞬间手指正处于未结束拖拽，则向主机补发一次 `TouchCancel` 释放手指状态）。
-   - `HoverExit` 与 `Cancel` 时更新 `lastPenInactiveAtMs = nowMs`；`Up` 时如已不在悬停范围同步更新 `lastPenInactiveAtMs`。
+2. **150 ms 防误触与笔手并行分流（Palm Rejection + Canvas Gesture）**：
+   - 维护状态：`isPenInRange: boolean`、`isPenDown: boolean`、`lastPenInactiveAtMs: number` 与 `lastStylusActivityMs: number`。
+   - 规则：
+     - 只要 `isPenDown === true`（落笔绘制中），一切手指触控一律丢弃并立即 `TouchCancel` 清理在途手指/双指状态，确保笔轨迹绝不被打断；
+     - 笔悬停（`isPenInRange`）或抬笔后 `150 ms` 窗口内（`nowMs - lastPenInactiveAtMs < 150`），单指误触及掌压大面积触点（`major >= 48 vp` / `normalizedSize >= 0.45` / `canceled`）一律屏蔽；而清晰的 2 指（缩放/平移/轻点撤销）与 3 指（轻点重做）手势可在 `!isPenDown` 时顺畅并行。
+     - 扩展/镜像屏下，ArkTS 通过 `native.setDisplayGestureGate(gateOpen)` 与 C++ `napi_init.cpp`（`DispatchTouchEvent`）协同切换：门控开启时由 `CanvasGestureRecognizer` 接管撤销/重做拦截与触控快照转发，门控关闭时继续走 C++ 原生 120 Hz 低延迟转发（且仅屏蔽 `tipDown` 与悬停/150 ms 窗口内单指掌压）。
 
 ### 5.2 纯数位板坐标等比居中映射算法
 
@@ -289,7 +291,7 @@ func postTabletPoint(
   - **三层冷调暗色材质与克制层级**：
     - 摒弃高噪点硬灰描边，建立「OLED 深空画布底面（`#07090D`）→ 有效感应区微抬面（`#0D1017`）→ 半透明磨砂浮动控件（`BlurStyle.BACKGROUND_THIN` / `BACKGROUND_REGULAR` + `0.6–0.7 vp` 极细内高光 `#14FFFFFF–#1FFFFFFF`）」三层材质与同心圆角体系；遵循「不将两层半透明玻璃直接叠放」原则，侧栏内的键帽采用实色深灰微抬面（`#1A1F2B`）保证文本与 `tnum` 快捷键标签高可读性。
   - **主画布区**：深邃 OLED 暗色底面，有效感应区采用极细框 + 四角柔和 L 形定位角标 + 极低干扰比例标注（如 `16:10 · 等比映射`）；切换「等比 ↔ 铺满」或折叠/左右切换侧栏时，感应区矩形尺寸与位置通过临界阻尼弹簧曲线（`curves.springMotion(0.32, 1.0)`）可中断平滑插值；软橡皮激活时边框与状态点平滑过渡为暖琥珀色调。笔尖悬停/落笔光标刻意**不挂位置动画**，保证 1:1 零延迟跟手光晕反馈。
-  - **顶部浮动工具栏**：按信息层级分组为左侧「退出 + 目标主机与等宽分辨率胶囊」与右侧「等比/铺满分段胶囊 + 快捷栏位置/折叠/自定义胶囊 + 切回副屏胶囊」，并支持 `TouchType.Down` 即时微缩与响应弹簧回弹。
+  - **顶部浮动工具栏**：按信息层级分组为左侧「退出 + 目标主机与等宽分辨率胶囊」与右侧「等比/铺满分段胶囊 + 压感胶囊 + 手势开关胶囊 + 快捷栏位置/折叠/自定义胶囊 + 切回副屏胶囊」，并支持 `TouchType.Down` 即时微缩与响应弹簧回弹；触发双指撤销/三指重做时画布顶部居中淡入 Quiet Squircle 轻提示胶囊（约 `820 ms` 自动淡出，遵循系统 Reduce Motion）。
   - **可折叠单侧 ExpressKeys 快捷栏（`deskmate/TabletExpressKeys.ets` + `components/ExpressKeysEditorModal.ets`，默认靠左）**：
     - **纯客户端零协议改动**：全部键盘动作复用现有 `native.sendInput(KEY_KIND, ...)`（USB HID Usage Page `0x07`），笔辅助动作复用 `PenInputRouter` 的 `PEN_FLAG_ERASER`（`setSoftwareEraser`）与 `PEN_FLAG_BARREL_SECONDARY`（`setSoftwareBarrelSecondary`）。
     - **流体按压与空间一致性**：ExpressKeys 键帽在 `TouchType.Down` 瞬间触发物理按压微缩（`0.95`）与高亮（`curves.responsiveSpringMotion`），长按连发（`repeatOnHold`）时附带克制脉冲指示；侧栏折叠/展开沿所处边缘同路径进出（`sidebarEdgeTransition`）；快速切换 Popover 从触发的方案胶囊附近锚定展开/收回（`anchoredPopoverTransition`）；编辑器弹窗采用居中对称弹簧缩放与背景柔暗转场（`modalScaleTransition` / `backdropScrimTransition`）。全链路遵守 `REDUCE_MOTION_STORAGE_KEY`，系统开启「减弱动态效果」时自动退化为温和淡入淡出。
@@ -325,7 +327,15 @@ func postTabletPoint(
    - 鸿蒙（`PressureCurve.ets`、`PressureCurveModal.ets`）与 Android（`PressureCurve.java`、`PressureCurveModal.java`）1:1 对齐实现 `轻柔 / 线性（默认）/ 偏硬 / 自定义` 四档双控制点三次贝塞尔压感曲线（`x1, x2 ∈ [0.05, 0.95]`、`y1, y2 ∈ [0.0, 1.0]`，257 点 LUT 线性插值实现 O(1) 零分配评估，`schemaVersion = 1` 严格 JSON 容错持久化）；
    - 双端 `PenInputRouter` 在向主机发送 `Down / Move` 阶段 `PenInputEvent` 前应用曲线重映射（同时作用于数位屏直画与纯数位板模式，悬停/抬笔/取消保持 `pressure = 0`）；
    - 提供纯数位板模式顶栏「压感」入口与全局「设置 → 键鼠与触控 → 数位笔与手写笔 → 压感曲线」双入口弹窗：可 1:1 跟手拖拽 `P1/P2` 控制点与一键「恢复线性」，右侧（窄屏下方）配备严格隔离的**旁路实时试笔预览区**（仅本地绘制压感变粗细笔迹，用等宽数字实时展示「原始 → 映射」并在曲线上同步跳动工作点，绝不向主机发送 `PenInputEvent`）。
-3. **笔手并行双指手势（PR-2，待后续演进）**：在防误触状态机基础上，区分手掌大面积接触与双指捏合/平移/双指轻点撤销，支持绘画时左手直接缩放旋转画布。
+3. **笔手并行双指画布手势与防误触门控（PR-2）**：✅ **已落地（零新协议字段 / 零破坏性改动）**
+   - **纯逻辑状态机（鸿蒙 + Android 1:1 对齐）**：新增 `CanvasGestureRecognizer.ets` 与纯 Java 17 `CanvasGestureRecognizer.java`（含 `CanvasGestureRecognizerTest.java`），支持：
+     - **双指轻点撤销**：两指间隔 `≤ 140 ms` 内先后落下、位移 `< 14 vp/dp` 且总时长 `≤ 280 ms` 内全抬起 → 直接复用 `InputKind::Key` 发送撤销（macOS `⌘Z` / Windows `Ctrl+Z`）；
+     - **三指轻点重做**：三指小位移 `≤ 320 ms` 内全抬起 → 发送重做（macOS `⇧⌘Z` / Windows `Ctrl+Y`）；
+     - **双指缩放与平移**：双指移动超过 `14 vp/dp` 阈值（或捏合跨度变化 `≥ 14 vp/dp`）后，在纯数位板模式实时流式转发归一化双指 `kInputFlagTrackpadSurface` 帧并在结束/取消/切页/弹窗打开时补发 `TouchUp / TouchCancel`；在扩展/镜像屏平滑进入现有多指触控平移缩放通路，绝不误发撤销；
+     - **单指丢弃与笔优先掌压屏蔽**：纯数位板单指触控始终丢弃；笔落笔（`tipDown`）期间强制中止一切手指动作并阻断新手势；自动过滤大面积/系统取消的掌压触点，抬笔后 `150 ms` 仅屏蔽单指掌压而放行清晰的 2/3 指绘画手势。
+   - **办公防误触 10 秒笔激活门控**：持久化「画布双指手势」主开关（`deskMateCanvasGesturesEnabled`，默认开启）与「扩展/镜像屏手势激活方式」（`deskMateCanvasGestureActivation`，默认「用笔后 10 秒内自动激活」，可选「始终启用」）；纯数位板模式下主开关开启即始终生效，扩展/镜像屏默认仅在过去 `10_000 ms` 内检测到手写笔活动时才拦截撤销/重做，确保日常纯手指浏览网页与办公绝不误触 `Cmd+Z / Ctrl+Z`。
+   - **双桌面主控端最小路由适配**：
+     - `macOS Host`（`InputInjector.swift`、`TrackpadKeyboardInjector.swift`、`AppControllerBridge/Capture.swift`）与 `Windows Host`（`input_injector.cpp`、`trackpad_engine.cpp`、`host_controller_usb.cpp`）在 `WorkMode::DrawingTablet` 下开启触控板右键轻点与系统切桌手势屏蔽（`suppressTapAndSystemGestures` / `set_suppress_taps(true)`），允许笔悬停与双指平滑滚动并行，并在落笔触屏瞬间平滑收敛滚轮惯性而不误松用户正在按住的 ExpressKeys 修饰键（如 `Space` 抓手）。
 
 ---
 

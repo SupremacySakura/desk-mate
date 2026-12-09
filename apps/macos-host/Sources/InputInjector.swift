@@ -466,7 +466,13 @@ final class TouchInputEngine {
     private var multiSwipeTriggered = false
 
     private var virtualHIDActive = false
+    private var virtualHIDActiveMode: TouchInputMode?
     private let quartzTrackpad = QuartzTrackpadSurfaceState()
+    var isDrawingTabletMode: Bool = false {
+        didSet {
+            quartzTrackpad.suppressTapAndSystemGestures = isDrawingTabletMode
+        }
+    }
     private var pressedKeyCodes: Set<CGKeyCode> = []
     private var pressedConsumerUsages: Set<UInt32> = []
     private var heldModifierSnapshotMask: Int = 0
@@ -566,6 +572,23 @@ final class TouchInputEngine {
             return processKeyEvent(event)
         }
         if event.isTrackpadSurface {
+            if penTipDown && (event.kind == .touchDown || event.kind == .touchMove) {
+                let pt = penLastPoint ?? lastCursorPoint ?? CGPoint(x: displayBounds.midX, y: displayBounds.midY)
+                sink.postTabletPoint(
+                    phase: .up,
+                    at: pt,
+                    pressure: 0.0,
+                    tiltX: 0.0,
+                    tiltY: 0.0,
+                    buttons: 0,
+                    isEraser: penIsEraser,
+                    useSecondaryButton: penUsingSecondaryButton,
+                    clickState: clickCount,
+                    deviceID: penDeviceID
+                )
+                penTipDown = false
+                penUsingSecondaryButton = false
+            }
             if sink.virtualHIDAvailable(for: .virtualTrackpad) {
                 return processTrackpadVirtualHID(event, displayBounds: displayBounds, now: effectiveTime)
             }
@@ -678,20 +701,31 @@ final class TouchInputEngine {
     ) -> Bool {
         guard displayBounds.width > 0, displayBounds.height > 0 else { return false }
         let effectiveTime = event.timestampUs > 0 ? TimeInterval(event.timestampUs) * 1.0e-6 : now
-        if twoFingerDidScroll {
-            let pt = lastCursorPoint ?? CGPoint(x: displayBounds.midX, y: displayBounds.midY)
-            sink.postScroll(at: pt, deltaX: 0, deltaY: 0, phase: .ended)
-            twoFingerDidScroll = false
+        let isTipContact = (event.phase == .down) || (event.phase == .move && event.tipDown)
+        if isTipContact {
+            if quartzTrackpad.hasActiveTouchOrMomentum {
+                quartzTrackpad.resetTouchOnly(displayBounds: displayBounds, sink: sink)
+            }
+            if virtualHIDActive {
+                _ = sink.sendVirtualHID(mode: virtualHIDActiveMode ?? currentMode, contacts: [], primaryButton: false)
+                virtualHIDActive = false
+                virtualHIDActiveMode = nil
+            }
+            if twoFingerDidScroll {
+                let pt = lastCursorPoint ?? CGPoint(x: displayBounds.midX, y: displayBounds.midY)
+                sink.postScroll(at: pt, deltaX: 0, deltaY: 0, phase: .ended)
+                twoFingerDidScroll = false
+            }
+            if singleDragging || trackpadLatchDragging || legacyPrimaryDown {
+                let pt = lastCursorPoint ?? CGPoint(x: displayBounds.midX, y: displayBounds.midY)
+                sink.postMouse(type: .leftMouseUp, at: pt, button: .left, deltaX: 0, deltaY: 0, clickState: clickCount)
+                singleDragging = false
+                trackpadLatchDragging = false
+                legacyPrimaryDown = false
+            }
+            contacts.removeAll()
+            pendingSingle = nil
         }
-        if singleDragging || trackpadLatchDragging || legacyPrimaryDown {
-            let pt = lastCursorPoint ?? CGPoint(x: displayBounds.midX, y: displayBounds.midY)
-            sink.postMouse(type: .leftMouseUp, at: pt, button: .left, deltaX: 0, deltaY: 0, clickState: clickCount)
-            singleDragging = false
-            trackpadLatchDragging = false
-            legacyPrimaryDown = false
-        }
-        contacts.removeAll()
-        pendingSingle = nil
 
         let point = mapPoint(event.x, event.y, in: displayBounds)
         let isEraser = event.isEraser
@@ -867,8 +901,9 @@ final class TouchInputEngine {
             sink.postMouse(type: .leftMouseUp, at: point, button: .left, deltaX: 0, deltaY: 0, clickState: clickCount)
         }
         if virtualHIDActive {
-            _ = sink.sendVirtualHID(mode: currentMode, contacts: [], primaryButton: false)
+            _ = sink.sendVirtualHID(mode: virtualHIDActiveMode ?? currentMode, contacts: [], primaryButton: false)
             virtualHIDActive = false
+            virtualHIDActiveMode = nil
         }
         contacts.removeAll()
         primaryID = nil
@@ -943,6 +978,7 @@ final class TouchInputEngine {
                 return TouchContactSample(id: contact.id, x: clamp(ux), y: clamp(uy))
             }
         virtualHIDActive = !samples.isEmpty
+        virtualHIDActiveMode = virtualHIDActive ? .nativeTouch : nil
         if contacts.isEmpty {
             maxFingersInGesture = 0
         }
@@ -960,6 +996,7 @@ final class TouchInputEngine {
             maxFingersInGesture = 0
             gestureCooldownUntilZero = false
             virtualHIDActive = false
+            virtualHIDActiveMode = nil
             if hadState {
                 return sink.sendVirtualHID(mode: .virtualTrackpad, contacts: [], primaryButton: false)
             }
@@ -996,6 +1033,7 @@ final class TouchInputEngine {
             .prefix(10)
             .map { TouchContactSample(id: $0.id, x: $0.normX, y: $0.normY) }
         virtualHIDActive = true
+        virtualHIDActiveMode = .virtualTrackpad
         return sink.sendVirtualHID(
             mode: .virtualTrackpad,
             contacts: samples,

@@ -1,4 +1,7 @@
 import {
+  CanvasGestureActivationMode
+} from '../deskmate/CanvasGestureRecognizer';
+import {
   panelExpandTransition,
   REDUCE_MOTION_STORAGE_KEY,
   uiSpringAnimateParam
@@ -70,6 +73,8 @@ export struct SettingsView {
   @Prop appVersionCode: number = 0;
   @Prop appBundleName: string = '';
   @Prop pressureCurveConfig: PressureCurveConfig = createDefaultPressureCurveConfig();
+  @Prop canvasGesturesEnabled: boolean = true;
+  @Prop canvasGestureActivation: CanvasGestureActivationMode = 'stylus_window';
   @StorageProp(REDUCE_MOTION_STORAGE_KEY) private reduceMotion: boolean = false;
 
   @State private settingsCategory: SettingsCategory = 'video';
@@ -95,6 +100,8 @@ export struct SettingsView {
   onOpenDiagnostics: () => void = () => {};
   onReconnectUsb: () => void = () => {};
   onOpenPressureCurve: () => void = () => {};
+  onToggleCanvasGesturesEnabled: (enabled: boolean) => void = () => {};
+  onSelectCanvasGestureActivation: (mode: CanvasGestureActivationMode) => void = () => {};
 
   private toggleMobileCategory(id: SettingsCategory): void {
     this.getUIContext().animateTo(uiSpringAnimateParam(this.reduceMotion, 0.30, 1.0), () => {
@@ -961,6 +968,104 @@ export struct SettingsView {
         })
         .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.99 })
         .onClick(() => this.onOpenPressureCurve())
+
+        Divider().color($r('app.color.dm_soft_hairline')).strokeWidth(0.8).margin({ left: 16, right: 16 })
+
+        Row({ space: 12 }) {
+          Column({ space: 3 }) {
+            Text('画布双指手势')
+              .fontSize(14)
+              .fontWeight(FontWeight.Medium)
+              .fontColor($r('app.color.dm_ink'))
+            Text('纯数位板与数位屏直画时支持双指缩放/平移、双指轻点撤销与三指轻点重做；落笔期间自动屏蔽误触')
+              .fontSize(12)
+              .lineHeight(17.5)
+              .fontColor($r('app.color.dm_ink_secondary'))
+          }
+          .alignItems(HorizontalAlign.Start)
+          .layoutWeight(1)
+
+          Toggle({ type: ToggleType.Switch, isOn: this.canvasGesturesEnabled })
+            .selectedColor($r('app.color.dm_accent'))
+            .accessibilityText('画布双指手势')
+            .onChange((enabled: boolean) => this.onToggleCanvasGesturesEnabled(enabled))
+        }
+        .width('100%')
+        .padding({ left: 16, right: 16, top: 14, bottom: 14 })
+
+        if (this.canvasGesturesEnabled) {
+          Column({ space: 0 }) {
+            Divider().color($r('app.color.dm_soft_hairline')).strokeWidth(0.8).margin({ left: 16, right: 16 })
+
+            Column({ space: 10 }) {
+              Column({ space: 3 }) {
+                Text('扩展/镜像屏手势激活方式')
+                  .fontSize(14)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor($r('app.color.dm_ink'))
+                Text(this.canvasGestureActivation === 'always'
+                  ? '始终在扩展/镜像屏拦截双指撤销与三指重做快捷键'
+                  : '仅在检测到用笔后 10 秒内激活撤销/重做，日常纯手指浏览网页与办公绝不误触')
+                  .fontSize(12)
+                  .lineHeight(18)
+                  .fontColor($r('app.color.dm_ink_secondary'))
+              }
+              .width('100%')
+              .alignItems(HorizontalAlign.Start)
+
+              Row({ space: 2 }) {
+                Button({ type: ButtonType.Normal }) {
+                  Text('用笔后 10 秒')
+                    .fontSize(this.compact ? 12.5 : 13)
+                    .fontWeight(this.canvasGestureActivation === 'stylus_window' ? FontWeight.Medium : FontWeight.Normal)
+                    .fontColor(this.canvasGestureActivation === 'stylus_window'
+                      ? $r('app.color.dm_ink')
+                      : $r('app.color.dm_ink_secondary'))
+                    .width('100%')
+                    .textAlign(TextAlign.Center)
+                    .padding({ top: 7, bottom: 7 })
+                }
+                .layoutWeight(1)
+                .backgroundColor(this.canvasGestureActivation === 'stylus_window'
+                  ? $r('app.color.dm_seg_thumb')
+                  : Color.Transparent)
+                .shadow(this.segThumbShadow(this.canvasGestureActivation === 'stylus_window'))
+                .borderRadius(999)
+                .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
+                .onClick(() => this.onSelectCanvasGestureActivation('stylus_window'))
+
+                Button({ type: ButtonType.Normal }) {
+                  Text('始终启用')
+                    .fontSize(this.compact ? 12.5 : 13)
+                    .fontWeight(this.canvasGestureActivation === 'always' ? FontWeight.Medium : FontWeight.Normal)
+                    .fontColor(this.canvasGestureActivation === 'always'
+                      ? $r('app.color.dm_ink')
+                      : $r('app.color.dm_ink_secondary'))
+                    .width('100%')
+                    .textAlign(TextAlign.Center)
+                    .padding({ top: 7, bottom: 7 })
+                }
+                .layoutWeight(1)
+                .backgroundColor(this.canvasGestureActivation === 'always'
+                  ? $r('app.color.dm_seg_thumb')
+                  : Color.Transparent)
+                .shadow(this.segThumbShadow(this.canvasGestureActivation === 'always'))
+                .borderRadius(999)
+                .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
+                .onClick(() => this.onSelectCanvasGestureActivation('always'))
+              }
+              .width('100%')
+              .constraintSize({ maxWidth: this.compact ? 999 : 420 })
+              .padding(3)
+              .backgroundColor($r('app.color.dm_subtle'))
+              .borderRadius(999)
+            }
+            .width('100%')
+            .padding({ left: 16, right: 16, top: 14, bottom: 16 })
+            .alignItems(HorizontalAlign.Start)
+          }
+          .transition(this.expandTransition())
+        }
       }
       .width('100%')
       .backgroundColor($r('app.color.dm_surface'))

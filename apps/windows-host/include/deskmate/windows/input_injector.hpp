@@ -178,6 +178,8 @@ class InputInjector {
 
   void set_mode(TouchInputMode mode);
   [[nodiscard]] TouchInputMode mode() const { return mode_; }
+  void set_drawing_tablet_mode(bool enabled);
+  [[nodiscard]] bool drawing_tablet_mode() const { return drawing_tablet_mode_; }
   [[nodiscard]] TouchCapabilityStatus capability_status() const;
   [[nodiscard]] bool pen_injection_available() const;
 
@@ -225,7 +227,8 @@ class InputInjector {
   void commit_single_press_if_needed(double now);
   void perform_left_click(int x, int y, double now);
   void perform_right_click(int x, int y);
-  void reset_touch_state_only();
+  void reset_touch_state_only(bool release_keys = true);
+  void release_pen_contact_if_down();
   void reset_gesture_tracking_only();
   void current_trackpad_cursor(int& x, int& y);
   void map_point(float nx, float ny, int& x, int& y) const;
@@ -278,6 +281,7 @@ class InputInjector {
   bool multi_swipe_triggered_{false};
 
   bool native_touch_active_{false};
+  bool drawing_tablet_mode_{false};
   bool pen_active_{false};
   bool pen_contact_down_{false};
 

@@ -78,6 +78,7 @@ class TrackpadEngine {
   void set_surface_width_mm(double width_mm) noexcept {
     surface_width_mm_ = std::max(40.0, width_mm);
   }
+  void set_suppress_taps(bool suppress) noexcept { suppress_taps_ = suppress; }
   [[nodiscard]] const TrackpadEngineConfig& config() const noexcept {
     return config_;
   }
@@ -85,10 +86,17 @@ class TrackpadEngine {
   bool process_event(const deskmate::protocol::InputEvent& event,
                      double fallback_now_seconds);
   void tick(double now_seconds);
+  void reset_touch_only();
   void release_all();
 
   [[nodiscard]] bool has_active_momentum() const noexcept {
     return momentum_active_ || drag_release_pending_;
+  }
+  [[nodiscard]] bool has_active_touch_or_momentum() const noexcept {
+    return !contacts_.empty() || two_finger_did_scroll_ ||
+           two_finger_pinch_locked_ || pinch_ctrl_held_ || left_button_held_ ||
+           right_button_held_ || momentum_active_ || drag_release_pending_ ||
+           three_active_;
   }
   [[nodiscard]] bool left_button_held() const noexcept { return left_button_held_; }
   [[nodiscard]] bool right_button_held() const noexcept {
@@ -149,6 +157,7 @@ class TrackpadEngine {
   double active_height_mm_{72.0};
   double pointer_speed_multiplier_{1.8};
   double scroll_speed_multiplier_{1.0};
+  bool suppress_taps_{false};
 
   // Multi-touch contacts on the trackpad surface.
   std::map<int, ContactState> contacts_;
