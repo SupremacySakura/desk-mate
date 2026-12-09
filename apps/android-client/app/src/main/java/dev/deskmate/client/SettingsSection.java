@@ -108,6 +108,7 @@ final class SettingsSection {
     private boolean canvasGesturesEnabled = true;
     private String canvasGestureActivation = CanvasGestureRecognizer.ACTIVATION_STYLUS_WINDOW;
     private Switch canvasGesturesSwitch;
+    private boolean syncingCanvasGestureSwitch;
     private View canvasGestureActivationContainer;
     private TextView canvasGestureActivationHintView;
     private TextView activationWindowBtn;
@@ -224,7 +225,9 @@ final class SettingsSection {
             ? (Activity) canvasGesturesSwitch.getContext() : null;
         if (canvasGesturesSwitch != null && lastPalette != null) {
             if (canvasGesturesSwitch.isChecked() != canvasGesturesEnabled) {
+                syncingCanvasGestureSwitch = true;
                 canvasGesturesSwitch.setChecked(canvasGesturesEnabled);
+                syncingCanvasGestureSwitch = false;
             }
             styleSwitch(canvasGesturesSwitch, lastPalette, canvasGesturesEnabled);
         }
@@ -1729,6 +1732,9 @@ final class SettingsSection {
         canvasGesturesSwitch.setChecked(canvasGesturesEnabled);
         styleSwitch(canvasGesturesSwitch, palette, canvasGesturesEnabled);
         canvasGesturesSwitch.setOnCheckedChangeListener((btn, checked) -> {
+            if (syncingCanvasGestureSwitch) {
+                return;
+            }
             styleSwitch(canvasGesturesSwitch, palette, checked);
             canvasGesturesEnabled = checked;
             callbacks.onToggleCanvasGesturesEnabled(checked);

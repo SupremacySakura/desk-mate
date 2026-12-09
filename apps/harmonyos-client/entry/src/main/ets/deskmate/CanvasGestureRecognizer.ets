@@ -359,28 +359,6 @@ export class CanvasGestureRecognizer {
             existing.movedExceedsTap = true;
             this.tapEligible = false;
           }
-        } else if (!this.ignoredPalmIds.has(p.id)) {
-          if (this.fingers.size === 0 && this.state === 'idle') {
-            this.gestureStartTimeMs = nowMs;
-            this.maxFingerCount = 0;
-            this.tapEligible = true;
-            this.wasSuppressedSingleOnDown =
-              !isDrawingTabletSurface
-              && this.shouldSuppressSingleFinger(nowMs, penInRange, penTipDown, penLastInactiveAtMs);
-            this.state = 'pending_classify';
-          } else if ((nowMs - this.gestureStartTimeMs) > CANVAS_TWO_FINGER_JOIN_WINDOW_MS) {
-            this.tapEligible = false;
-          }
-          this.fingers.set(p.id, {
-            id: p.id,
-            startX: p.xVp,
-            startY: p.yVp,
-            curX: p.xVp,
-            curY: p.yVp,
-            downTimeMs: nowMs,
-            movedExceedsTap: false
-          });
-          newDownIds.add(p.id);
         }
       } else if (isUpOrCancel) {
         const existing: TrackedFinger | undefined = this.fingers.get(p.id);

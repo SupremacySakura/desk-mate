@@ -90,6 +90,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private final PenInputRouter displayPenInputRouter = new PenInputRouter();
     private final CanvasGestureRecognizer displayGestureRecognizer = new CanvasGestureRecognizer();
     private boolean hadActiveFingerContacts;
+    private boolean hadLegacyDirectFingerContacts;
     private boolean canvasGesturesEnabled = true;
     private String canvasGestureActivation = CanvasGestureRecognizer.ACTIVATION_STYLUS_WINDOW;
     private LinearLayout displayGestureToastPill;
@@ -535,6 +536,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         if (hadActiveFingerContacts && nativeHandle != 0L) {
             NativeBridge.touchFrame(nativeHandle, true, 0, null, null, null);
             hadActiveFingerContacts = false;
+            hadLegacyDirectFingerContacts = false;
         }
         if (page == UiModels.Page.KEYBOARD || page == UiModels.Page.DRAWING_TABLET) {
             if (drawingTabletView != null && page == UiModels.Page.DRAWING_TABLET) {
@@ -809,6 +811,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         displayGestureRecognizer.clearStylusActivity();
         hideDisplayGestureToastImmediate();
         hadActiveFingerContacts = false;
+        hadLegacyDirectFingerContacts = false;
         applyWindowPreferredRefreshRate(0.0f);
         syncBackgroundAudioKeepAlive(false);
         syncTouchCapture();
@@ -1525,6 +1528,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 hideDisplayGestureToastImmediate();
                 displayPenInputRouter.cancelIfActive(nativeHandle, false, null);
                 hadActiveFingerContacts = false;
+                hadLegacyDirectFingerContacts = false;
             }
             if (active) {
                 syncDisplayTrackpadTuning();
@@ -2842,6 +2846,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         displayGestureRecognizer.clearStylusActivity();
         hideDisplayGestureToastImmediate();
         hadActiveFingerContacts = false;
+        hadLegacyDirectFingerContacts = false;
         if (nativeHandle == 0L) return;
         pendingDescriptor = null;
         NativeBridge.requestStop(nativeHandle);
@@ -2885,6 +2890,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             if (hadActiveFingerContacts) {
                 NativeBridge.touchFrame(nativeHandle, true, 0, null, null, null);
                 hadActiveFingerContacts = false;
+                hadLegacyDirectFingerContacts = false;
             }
             final boolean handled = displayPenInputRouter.handleTouchEvent(
                 nativeHandle, event, surfaceViewRect(), false, null);
@@ -2897,6 +2903,11 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         syncDisplayGestureConfig();
         if (displayGestureRecognizer.isDisplayShortcutGateOpen(nowMs)
                 || !displayGestureRecognizer.isIdle()) {
+            if (hadLegacyDirectFingerContacts) {
+                NativeBridge.touchFrame(nativeHandle, true, 0, null, null, null);
+                hadLegacyDirectFingerContacts = false;
+                hadActiveFingerContacts = false;
+            }
             final float density = Math.max(1f, getResources().getDisplayMetrics().density);
             final PenRoutingLogic.SurfaceRect rect = surfaceViewRect();
             final List<CanvasGestureRecognizer.PointerInput> pointers =
@@ -2923,6 +2934,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 if (hadActiveFingerContacts) {
                     NativeBridge.touchFrame(nativeHandle, true, 0, null, null, null);
                     hadActiveFingerContacts = false;
+                    hadLegacyDirectFingerContacts = false;
                 }
                 return true;
             }
@@ -2932,15 +2944,18 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             case MotionEvent.ACTION_POINTER_DOWN:
             case MotionEvent.ACTION_MOVE:
                 hadActiveFingerContacts = event.getPointerCount() > 0;
+                hadLegacyDirectFingerContacts = hadActiveFingerContacts;
                 sendPointerFrame(event);
                 break;
             case MotionEvent.ACTION_UP:
             case MotionEvent.ACTION_POINTER_UP:
                 hadActiveFingerContacts = (event.getPointerCount() - 1) > 0;
+                hadLegacyDirectFingerContacts = hadActiveFingerContacts;
                 sendPointerFrameExcluding(event, event.getActionIndex());
                 break;
             case MotionEvent.ACTION_CANCEL:
                 hadActiveFingerContacts = false;
+                hadLegacyDirectFingerContacts = false;
                 NativeBridge.touchFrame(nativeHandle, true, 0, null, null, null);
                 break;
             default:

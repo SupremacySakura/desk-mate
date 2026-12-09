@@ -402,20 +402,6 @@ final class CanvasGestureRecognizer {
                             existing.movedExceedsTap = true;
                             tapEligible = false;
                         }
-                    } else {
-                        if (fingers.isEmpty() && state == STATE_IDLE) {
-                            gestureStartTimeMs = nowMs;
-                            maxFingerCount = 0;
-                            tapEligible = true;
-                            wasSuppressedSingleOnDown = !isDrawingTabletSurface
-                                && shouldSuppressSingleFinger(
-                                    nowMs, penInRange, penTipDown, penLastInactiveAtMs);
-                            state = STATE_PENDING_CLASSIFY;
-                        } else if ((nowMs - gestureStartTimeMs) > TWO_FINGER_JOIN_WINDOW_MS) {
-                            tapEligible = false;
-                        }
-                        fingers.put(p.id, new TrackedFinger(p.id, p.xDp, p.yDp));
-                        newDownIds.add(p.id);
                     }
                 } else if (isUpOrCancel) {
                     final TrackedFinger existing = fingers.remove(p.id);

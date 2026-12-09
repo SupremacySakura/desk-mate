@@ -486,6 +486,131 @@ public final class CanvasGestureRecognizerTest {
         checkEquals(Long.toString(pen.getLastPenActivityAtMs()), "200", "lastPenActivityAtMs tracked");
     }
 
+    private static void testFlagCanceledThreeFourFingerAndQuickSingleReplay() {
+        final CanvasGestureRecognizer rec = new CanvasGestureRecognizer();
+        rec.setConfig(true, CanvasGestureRecognizer.ACTIVATION_ALWAYS, true);
+
+        // 8a: FLAG_CANCELED (canceled=true) aborts active TrackpadSurface cleanly without Undo/Redo
+        final RecordingListener cancelListener = new RecordingListener();
+        rec.processTouchFrame(1000L, 1000f, 600f,
+            Arrays.asList(
+                finger(0, CanvasGestureRecognizer.PHASE_DOWN, 300f, 300f),
+                finger(1, CanvasGestureRecognizer.PHASE_DOWN, 380f, 300f)),
+            true, false, false, -1L, false, cancelListener);
+        rec.processTouchFrame(1025L, 1000f, 600f,
+            Arrays.asList(
+                finger(0, CanvasGestureRecognizer.PHASE_MOVE, 330f, 300f),
+                finger(1, CanvasGestureRecognizer.PHASE_MOVE, 410f, 300f)),
+            true, false, false, -1L, false, cancelListener);
+        check(rec.isActiveTrackpadPanPinch(), "pan/pinch active before FLAG_CANCELED");
+        rec.processTouchFrame(1045L, 1000f, 600f,
+            Arrays.asList(
+                new CanvasGestureRecognizer.PointerInput(0, CanvasGestureRecognizer.PHASE_CANCEL,
+                    330f, 300f, 8f, 0.05f, true),
+                finger(1, CanvasGestureRecognizer.PHASE_UP, 410f, 300f)),
+            true, false, false, -1L, false, cancelListener);
+        checkEquals(cancelListener.shortcuts.size(), 0, "FLAG_CANCELED does not trigger Undo/Redo");
+        final List<CanvasGestureRecognizer.TrackpadOutputEvent> lastCancelBatch =
+            cancelListener.trackpadBatches.get(cancelListener.trackpadBatches.size() - 1);
+        checkEquals(lastCancelBatch.get(0).kind, CanvasGestureRecognizer.TP_KIND_CANCEL,
+            "FLAG_CANCELED emits TP_KIND_CANCEL");
+        check(rec.isIdle(), "idle after FLAG_CANCELED full lift");
+
+        // 8b: 3-finger timeout (> 320 ms) and 4-finger abort do NOT trigger Redo/Undo
+        final RecordingListener slowThreeListener = new RecordingListener();
+        rec.processTouchFrame(2000L, 1000f, 600f,
+            Arrays.asList(
+                finger(0, CanvasGestureRecognizer.PHASE_DOWN, 300f, 300f),
+                finger(1, CanvasGestureRecognizer.PHASE_DOWN, 360f, 300f),
+                finger(2, CanvasGestureRecognizer.PHASE_DOWN, 420f, 300f)),
+            true, false, false, -1L, false, slowThreeListener);
+        rec.processTouchFrame(2340L, 1000f, 600f,
+            Arrays.asList(
+                finger(0, CanvasGestureRecognizer.PHASE_UP, 300f, 300f),
+                finger(1, CanvasGestureRecognizer.PHASE_UP, 360f, 300f),
+                finger(2, CanvasGestureRecognizer.PHASE_UP, 420f, 300f)),
+            true, false, false, -1L, false, slowThreeListener);
+        checkEquals(slowThreeListener.shortcuts.size(), 0, "3-finger tap >320ms does not trigger Redo");
+
+        final RecordingListener fourFingerListener = new RecordingListener();
+        rec.processTouchFrame(3000L, 1000f, 600f,
+            Arrays.asList(
+                finger(0, CanvasGestureRecognizer.PHASE_DOWN, 200f, 300f),
+                finger(1, CanvasGestureRecognizer.PHASE_DOWN, 260f, 300f),
+                finger(2, CanvasGestureRecognizer.PHASE_DOWN, 320f, 300f),
+                finger(3, CanvasGestureRecognizer.PHASE_DOWN, 380f, 300f)),
+            true, false, false, -1L, false, fourFingerListener);
+        rec.processTouchFrame(3090L, 1000f, 600f,
+            Arrays.asList(
+                finger(0, CanvasGestureRecognizer.PHASE_UP, 200f, 300f),
+                finger(1, CanvasGestureRecognizer.PHASE_UP, 260f, 300f),
+                finger(2, CanvasGestureRecognizer.PHASE_UP, 320f, 300f),
+                finger(3, CanvasGestureRecognizer.PHASE_UP, 380f, 300f)),
+            true, false, false, -1L, false, fourFingerListener);
+        checkEquals(fourFingerListener.shortcuts.size(), 0, "4-finger gesture aborts without Undo/Redo");
+        check(rec.isIdle(), "idle after 4-finger lift");
+
+        // 8c: Display mode quick (< 70 ms) single-finger tap replays down + up frames
+        final RecordingListener tapReplayListener = new RecordingListener();
+        rec.processTouchFrame(4000L, 1000f, 500f,
+            Collections.singletonList(finger(0, CanvasGestureRecognizer.PHASE_DOWN, 250f, 125f)),
+            false, false, false, -1L, false, tapReplayListener);
+        checkEquals(tapReplayListener.displayFrames.size(), 0,
+            "single-finger down waits during 70ms classification window");
+        rec.processTouchFrame(4045L, 1000f, 500f,
+            Collections.singletonList(finger(0, CanvasGestureRecognizer.PHASE_UP, 251f, 126f)),
+            false, false, false, -1L, false, tapReplayListener);
+        checkEquals(tapReplayListener.displayFrames.size(), 2,
+            "quick <70ms Display single-finger tap replays DOWN then UP");
+        checkEquals(tapReplayListener.displayFrames.get(0).size(), 1, "replayed DOWN has 1 point");
+        checkEquals(tapReplayListener.displayFrames.get(1).size(), 0, "replayed UP has 0 points");
+    }
+
+    private static void testPenTipDownRestingTwoFingersNoMoveColdStartUndo() {
+        final CanvasGestureRecognizer rec = new CanvasGestureRecognizer();
+        rec.setConfig(true, CanvasGestureRecognizer.ACTIVATION_STYLUS_WINDOW, true);
+        final RecordingListener listener = new RecordingListener();
+
+        // While drawing (penTipDown=true), two fingers are resting on the screen.
+        rec.processTouchFrame(5000L, 1000f, 600f,
+            Arrays.asList(
+                finger(0, CanvasGestureRecognizer.PHASE_DOWN, 300f, 300f),
+                finger(1, CanvasGestureRecognizer.PHASE_DOWN, 380f, 300f)),
+            true, true, true, -1L, false, listener);
+        check(rec.isIdle(), "resting fingers blocked during penTipDown");
+
+        // Stylus lifts (!penTipDown), resting fingers emit isolated PHASE_MOVE and then lift < 280 ms.
+        // MUST NOT cold-start a tap from MOVE and trigger Undo!
+        rec.processTouchFrame(5020L, 1000f, 600f,
+            Arrays.asList(
+                finger(0, CanvasGestureRecognizer.PHASE_MOVE, 301f, 300f),
+                finger(1, CanvasGestureRecognizer.PHASE_MOVE, 381f, 300f)),
+            true, false, false, 5015L, false, listener);
+        rec.processTouchFrame(5090L, 1000f, 600f,
+            Arrays.asList(
+                finger(0, CanvasGestureRecognizer.PHASE_UP, 301f, 300f),
+                finger(1, CanvasGestureRecognizer.PHASE_UP, 381f, 300f)),
+            true, false, false, 5015L, false, listener);
+        checkEquals(listener.shortcuts.size(), 0,
+            "resting 2 fingers lifting after penTipDown MUST NOT cold-start Undo");
+        checkEquals(listener.trackpadBatches.size(), 0,
+            "resting 2 fingers moving briefly after penTipDown MUST NOT emit trackpad batches");
+
+        // Resting finger 0 moving while fresh finger 1 taps DOWN must also not pair into 2-finger Undo.
+        rec.processTouchFrame(6000L, 1000f, 600f,
+            Arrays.asList(
+                finger(0, CanvasGestureRecognizer.PHASE_MOVE, 301f, 300f),
+                finger(1, CanvasGestureRecognizer.PHASE_DOWN, 420f, 300f)),
+            true, false, false, -1L, false, listener);
+        rec.processTouchFrame(6080L, 1000f, 600f,
+            Arrays.asList(
+                finger(0, CanvasGestureRecognizer.PHASE_UP, 301f, 300f),
+                finger(1, CanvasGestureRecognizer.PHASE_UP, 420f, 300f)),
+            true, false, false, -1L, false, listener);
+        checkEquals(listener.shortcuts.size(), 0,
+            "stale pre-existing MOVE finger + 1 fresh DOWN finger MUST NOT trigger Undo");
+    }
+
     public static void main(String[] args) {
         testTwoFingerTapUndoMacAndWindows();
         testThreeFingerTapRedoMacAndWindows();
@@ -495,6 +620,8 @@ public final class CanvasGestureRecognizerTest {
         testPostLiftPalmRejectionVsMultiFingerDisplay();
         testDisplayTenSecondStylusActivationGate();
         testModalAndCancelResetCleanup();
+        testFlagCanceledThreeFourFingerAndQuickSingleReplay();
+        testPenTipDownRestingTwoFingersNoMoveColdStartUndo();
 
         if (failures > 0) {
             System.err.println("CanvasGestureRecognizerTest FAILED with " + failures + " failure(s)");

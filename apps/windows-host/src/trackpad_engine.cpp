@@ -689,7 +689,9 @@ void TrackpadEngine::handle_two_fingers(double now_s) {
 
   if (two_finger_pinch_locked_) {
     if (!pinch_ctrl_held_ && sink_ != nullptr) {
-      sink_->post_scancode_key(0x1D, false, true);
+      if (!pressed_scancodes_.contains({0x1D, false})) {
+        sink_->post_scancode_key(0x1D, false, true);
+      }
       pinch_ctrl_held_ = true;
     }
     pinch_rem_ += step_dist_delta_mm * config_.scroll_units_per_mm;
@@ -914,7 +916,7 @@ void TrackpadEngine::release_pinch_ctrl() {
     return;
   }
   pinch_ctrl_held_ = false;
-  if (sink_ != nullptr) {
+  if (sink_ != nullptr && !pressed_scancodes_.contains({0x1D, false})) {
     sink_->post_scancode_key(0x1D, false, false);
   }
 }

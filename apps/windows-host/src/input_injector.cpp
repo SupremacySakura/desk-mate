@@ -953,10 +953,6 @@ bool InputInjector::inject_pen(const deskmate::protocol::PenInputEvent& event) {
         (trackpad_ != nullptr && trackpad_->has_active_touch_or_momentum())) {
       reset_touch_state_only(false);
     }
-  } else if (!contacts_.empty() || single_dragging_ ||
-             trackpad_latch_dragging_ || primary_down_ ||
-             native_touch_active_) {
-    reset_touch_state_only(false);
   }
 
   int sx = 0;

@@ -554,7 +554,7 @@ extension AppController {
         let now = ProcessInfo.processInfo.systemUptime
         for channel in channels.values {
             if channel.inputWanted && allowInput && cachedInputPermission {
-                let bounds = channel.displaySession?.bounds() ?? CGDisplayBounds(CGMainDisplayID())
+                let bounds = targetBoundsForPen(channel: channel, isDrawingTabletSurface: channel.workMode == 4)
                 channel.inputEngine.tick(displayBounds: bounds)
             }
             guard let bridge else {
@@ -588,7 +588,7 @@ extension AppController {
                 timer.setEventHandler { [weak self] in
                     guard let self else { return }
                     for channel in self.channels.values where channel.inputWanted && self.allowInput && self.cachedInputPermission {
-                        let bounds = channel.displaySession?.bounds() ?? CGDisplayBounds(CGMainDisplayID())
+                        let bounds = self.targetBoundsForPen(channel: channel, isDrawingTabletSurface: channel.workMode == 4)
                         channel.inputEngine.tick(displayBounds: bounds)
                     }
                     self.syncMomentumTimer()

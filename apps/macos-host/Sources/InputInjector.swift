@@ -711,20 +711,18 @@ final class TouchInputEngine {
                 virtualHIDActive = false
                 virtualHIDActiveMode = nil
             }
-        }
-        if twoFingerDidScroll {
-            let pt = lastCursorPoint ?? CGPoint(x: displayBounds.midX, y: displayBounds.midY)
-            sink.postScroll(at: pt, deltaX: 0, deltaY: 0, phase: .ended)
-            twoFingerDidScroll = false
-        }
-        if singleDragging || trackpadLatchDragging || legacyPrimaryDown {
-            let pt = lastCursorPoint ?? CGPoint(x: displayBounds.midX, y: displayBounds.midY)
-            sink.postMouse(type: .leftMouseUp, at: pt, button: .left, deltaX: 0, deltaY: 0, clickState: clickCount)
-            singleDragging = false
-            trackpadLatchDragging = false
-            legacyPrimaryDown = false
-        }
-        if isTipContact || !quartzTrackpad.hasActiveTouchOrMomentum {
+            if twoFingerDidScroll {
+                let pt = lastCursorPoint ?? CGPoint(x: displayBounds.midX, y: displayBounds.midY)
+                sink.postScroll(at: pt, deltaX: 0, deltaY: 0, phase: .ended)
+                twoFingerDidScroll = false
+            }
+            if singleDragging || trackpadLatchDragging || legacyPrimaryDown {
+                let pt = lastCursorPoint ?? CGPoint(x: displayBounds.midX, y: displayBounds.midY)
+                sink.postMouse(type: .leftMouseUp, at: pt, button: .left, deltaX: 0, deltaY: 0, clickState: clickCount)
+                singleDragging = false
+                trackpadLatchDragging = false
+                legacyPrimaryDown = false
+            }
             contacts.removeAll()
             pendingSingle = nil
         }

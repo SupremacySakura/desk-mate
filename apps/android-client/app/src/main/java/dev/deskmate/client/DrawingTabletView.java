@@ -1164,14 +1164,13 @@ final class DrawingTabletView extends FrameLayout {
         leftCapLp.rightMargin = dp(8f);
         row.addView(leftCap, leftCapLp);
 
-        row.addView(new View(ctx), new LinearLayout.LayoutParams(0, 1, 1f));
-
         // Right Segmented & Action Controls Cluster (scrollable fallback on unusually narrow windows)
         final HorizontalScrollView rightScroll = new HorizontalScrollView(ctx);
         rightScroll.setHorizontalScrollBarEnabled(false);
+        rightScroll.setFillViewport(true);
         final LinearLayout rightCluster = new LinearLayout(ctx);
         rightCluster.setOrientation(LinearLayout.HORIZONTAL);
-        rightCluster.setGravity(Gravity.CENTER_VERTICAL);
+        rightCluster.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
 
         // Mapping Mode Segmented Control: 等比 | 铺满
         final LinearLayout propSeg = new LinearLayout(ctx);
@@ -1351,9 +1350,9 @@ final class DrawingTabletView extends FrameLayout {
         rightCluster.addView(displayBtn, new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, dp(36f)));
 
-        rightScroll.addView(rightCluster);
-        row.addView(rightScroll, new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, dp(36f)));
+        rightScroll.addView(rightCluster, new HorizontalScrollView.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        row.addView(rightScroll, new LinearLayout.LayoutParams(0, dp(36f), 1f));
         return row;
     }
 
