@@ -110,7 +110,7 @@ final class DiagnosticsSection {
 
     private View buildDiagnosticsCard(Activity activity, StudioDrawables.Palette palette, boolean compact) {
         final String[] labels = {
-            "连接状态", "USB 链路", "当前主机", "会话阶段", "工作模式", "触控后端", "协商编码",
+            "连接状态", "USB 链路", "当前主机", "会话阶段", "工作模式", "主机能力", "触控后端", "协商编码",
             "输出规格", "实时性能", "链路与解码延迟", "解码抖动(5s)", "帧统计",
             "触控转发", "失败原因", "错误详情"
         };

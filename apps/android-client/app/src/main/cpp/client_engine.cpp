@@ -293,8 +293,10 @@ bool ClientEngine::start(int accessory_fd, ANativeWindow* window, int width,
     touches_.set_viewport(static_cast<std::uint32_t>(safe_w),
                           static_cast<std::uint32_t>(safe_h));
     input_queue_.clear();
+    pen_input_queue_.clear();
   }
   has_pending_input_.store(false, std::memory_order_release);
+  has_pending_pen_input_.store(false, std::memory_order_release);
   has_pending_touchbar_.store(false, std::memory_order_release);
   surface_attached_.store(false, std::memory_order_release);
   frames_.store(0, std::memory_order_relaxed);
@@ -322,6 +324,7 @@ bool ClientEngine::start(int accessory_fd, ANativeWindow* window, int width,
     work_mode_ = 1;
     work_mode_rejection_count_ = 0;
     host_capabilities_ = deskmate::protocol::HostCapabilities{};
+    tablet_target_info_ = deskmate::protocol::TabletTargetInfoMessage{};
     audio_active_ = false;
     touchbar_outbound_queue_.clear();
     touchbar_granted_mask_ = 0;
@@ -530,7 +533,8 @@ bool ClientEngine::set_work_mode(int mode) {
   if (mode != static_cast<int>(deskmate::protocol::WorkMode::ExtendedDisplay) &&
       mode !=
           static_cast<int>(deskmate::protocol::WorkMode::KeyboardTrackpad) &&
-      mode != static_cast<int>(deskmate::protocol::WorkMode::MirrorDisplay)) {
+      mode != static_cast<int>(deskmate::protocol::WorkMode::MirrorDisplay) &&
+      mode != static_cast<int>(deskmate::protocol::WorkMode::DrawingTablet)) {
     return false;
   }
   desired_work_mode_.store(mode, std::memory_order_release);
@@ -580,6 +584,32 @@ bool ClientEngine::send_input(std::uint8_t kind, std::uint8_t pointer_id,
     input_queue_.push_back(event);
   }
   has_pending_input_.store(true, std::memory_order_release);
+  wake_worker();
+  return true;
+}
+
+bool ClientEngine::send_pen_input(std::uint8_t phase, std::uint16_t flags,
+                                  float x, float y, float pressure,
+                                  float tilt_x, float tilt_y, float twist) {
+  {
+    std::lock_guard lock(input_mutex_);
+    if (pen_input_queue_.size() >= kMaxQueuedInput) {
+      pen_input_queue_.pop_front();
+      input_rejected_.fetch_add(1, std::memory_order_relaxed);
+    }
+    deskmate::protocol::PenInputEvent event;
+    event.phase = static_cast<deskmate::protocol::PenPhase>(phase);
+    event.flags = flags;
+    event.x = x;
+    event.y = y;
+    event.pressure = pressure;
+    event.tilt_x = tilt_x;
+    event.tilt_y = tilt_y;
+    event.twist = twist;
+    event.timestamp_us = steady_now_us();
+    pen_input_queue_.push_back(event);
+  }
+  has_pending_pen_input_.store(true, std::memory_order_release);
   wake_worker();
   return true;
 }
@@ -717,6 +747,33 @@ void ClientEngine::flush_input() {
   std::uint64_t rejected = 0;
   for (const auto& event : pending) {
     if (session_->send_input(event) ==
+        deskmate::protocol::SessionCommandStatus::Ok) {
+      ++sent;
+    } else {
+      ++rejected;
+    }
+  }
+  if (sent > 0) {
+    input_events_.fetch_add(sent, std::memory_order_relaxed);
+  }
+  if (rejected > 0) {
+    input_rejected_.fetch_add(rejected, std::memory_order_relaxed);
+  }
+}
+
+void ClientEngine::flush_pen_input() {
+  std::deque<deskmate::protocol::PenInputEvent> pending;
+  {
+    std::lock_guard lock(input_mutex_);
+    pending.swap(pen_input_queue_);
+  }
+  if (pending.empty() || session_ == nullptr) {
+    return;
+  }
+  std::uint64_t sent = 0;
+  std::uint64_t rejected = 0;
+  for (const auto& event : pending) {
+    if (session_->send_pen_input(event) ==
         deskmate::protocol::SessionCommandStatus::Ok) {
       ++sent;
     } else {
@@ -1064,6 +1121,9 @@ void ClientEngine::pump_session_step() {
   if (has_pending_input_.exchange(false, std::memory_order_acq_rel)) {
     flush_input();
   }
+  if (has_pending_pen_input_.exchange(false, std::memory_order_acq_rel)) {
+    flush_pen_input();
+  }
   const int pending_wm = pending_work_mode_.load(std::memory_order_acquire);
   if (pending_wm != 0 && session_ != nullptr &&
       session_->state() == deskmate::protocol::SessionState::Streaming) {
@@ -1120,7 +1180,11 @@ void ClientEngine::pump_session_step() {
 }
 
 void ClientEngine::worker_main() {
+#ifdef __APPLE__
+  (void)pthread_setname_np("dm-usb-worker");
+#else
   (void)pthread_setname_np(pthread_self(), "dm-usb-worker");
+#endif
   (void)setpriority(PRIO_PROCESS, 0, -8);
 
   {
@@ -1156,6 +1220,7 @@ void ClientEngine::worker_main() {
       work_mode_ = 1;
       work_mode_rejection_count_ = 0;
       host_capabilities_ = deskmate::protocol::HostCapabilities{};
+      tablet_target_info_ = deskmate::protocol::TabletTargetInfoMessage{};
       touchbar_granted_mask_ = 0;
       tb_system_.reset();
       tb_media_.reset();
@@ -1169,11 +1234,20 @@ void ClientEngine::worker_main() {
       ++tb_spectrum_version_;
       ++touchbar_version_;
     }
+    {
+      std::lock_guard lock(input_mutex_);
+      input_queue_.clear();
+      pen_input_queue_.clear();
+    }
+    has_pending_input_.store(false, std::memory_order_release);
+    has_pending_pen_input_.store(false, std::memory_order_release);
     const int desired_wm = desired_work_mode_.load(std::memory_order_acquire);
     if (desired_wm ==
             static_cast<int>(deskmate::protocol::WorkMode::KeyboardTrackpad) ||
         desired_wm ==
-            static_cast<int>(deskmate::protocol::WorkMode::MirrorDisplay)) {
+            static_cast<int>(deskmate::protocol::WorkMode::MirrorDisplay) ||
+        desired_wm ==
+            static_cast<int>(deskmate::protocol::WorkMode::DrawingTablet)) {
       pending_work_mode_.store(desired_wm, std::memory_order_release);
     } else {
       pending_work_mode_.store(0, std::memory_order_release);
@@ -1242,13 +1316,15 @@ void ClientEngine::worker_main() {
       // Poll accessory_fd_ for POLLIN + hangup/error and wake_fd_ for instant
       // input/control wakeups, grant at most 1 read permit per poll, and run
       // one pump_session_step() (which flushes outbound before reading once).
-      const bool kb_mode =
-          session_->work_mode() == deskmate::protocol::WorkMode::KeyboardTrackpad;
+      const auto cur_poll_wm = session_->work_mode();
+      const bool low_latency_input_mode =
+          cur_poll_wm == deskmate::protocol::WorkMode::KeyboardTrackpad ||
+          cur_poll_wm == deskmate::protocol::WorkMode::DrawingTablet;
       pollfd fds[2] = {
           {accessory_fd_, POLLIN, 0},
           {io_->wake_fd(), POLLIN, 0},
       };
-      const int ready = ::poll(fds, 2, kb_mode ? 8 : 16);
+      const int ready = ::poll(fds, 2, low_latency_input_mode ? 8 : 16);
       if (stop_requested_.load(std::memory_order_acquire)) {
         break;
       }
@@ -1294,9 +1370,10 @@ void ClientEngine::worker_main() {
         was_streaming_on_link = true;
         rebuilds = 0;
         const auto sync_now = std::chrono::steady_clock::now();
+        const auto cur_sync_wm = session_->work_mode();
         const auto sync_interval =
-            (session_->work_mode() ==
-             deskmate::protocol::WorkMode::KeyboardTrackpad)
+            (cur_sync_wm == deskmate::protocol::WorkMode::KeyboardTrackpad ||
+             cur_sync_wm == deskmate::protocol::WorkMode::DrawingTablet)
                 ? std::chrono::milliseconds(250)
                 : std::chrono::milliseconds(1000);
         if (last_clock_sync.time_since_epoch().count() == 0 ||
@@ -1314,6 +1391,7 @@ void ClientEngine::worker_main() {
                                std::memory_order_relaxed);
       }
       const auto host_caps = session_->host_capabilities();
+      const auto target_info = session_->tablet_target_info();
       const int cur_wm = static_cast<int>(session_->work_mode());
       const std::uint64_t wm_rej = session_->work_mode_rejection_count();
       {
@@ -1321,6 +1399,9 @@ void ClientEngine::worker_main() {
         work_mode_ = cur_wm;
         work_mode_rejection_count_ = wm_rej;
         host_capabilities_ = host_caps;
+        if (target_info.has_value()) {
+          tablet_target_info_ = *target_info;
+        }
       }
       const bool terminal = session_->is_terminal();
       const std::string dec_error =
@@ -1384,6 +1465,7 @@ void ClientEngine::worker_main() {
           io_stats.read_would_block > io_before.read_would_block &&
           !io_->has_queued_read() &&
           !has_pending_input_.load(std::memory_order_acquire) &&
+          !has_pending_pen_input_.load(std::memory_order_acquire) &&
           !has_pending_touchbar_.load(std::memory_order_acquire) &&
           !reconnect_requested_.load(std::memory_order_acquire) &&
           !stop_requested_.load(std::memory_order_acquire)) {
@@ -1408,6 +1490,13 @@ void ClientEngine::worker_main() {
     }
     surface_attached_.store(false, std::memory_order_release);
     session_.reset();
+    {
+      std::lock_guard lock(input_mutex_);
+      input_queue_.clear();
+      pen_input_queue_.clear();
+    }
+    has_pending_input_.store(false, std::memory_order_release);
+    has_pending_pen_input_.store(false, std::memory_order_release);
     if (rebuild && is_io_failure && (rebuilds + 1 > kMaxSessionRebuilds) &&
         !io_->hung_up() && !stop_requested_.load(std::memory_order_acquire)) {
       {
@@ -1538,6 +1627,11 @@ ClientEngine::Snapshot ClientEngine::snapshot() const {
     copy.host_supports_stream_quality =
         (host_capabilities_.input_capabilities &
          deskmate::protocol::kInputCapStreamQuality) != 0;
+    copy.host_supports_stylus_pen =
+        (host_capabilities_.input_capabilities &
+         deskmate::protocol::kInputCapStylusPen) != 0;
+    copy.tablet_target_width = tablet_target_info_.target_width_px;
+    copy.tablet_target_height = tablet_target_info_.target_height_px;
     copy.host_os =
         std::string(deskmate::protocol::host_os_name(host_capabilities_.host_os));
     copy.trackpad_backend = std::string(

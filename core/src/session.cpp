@@ -515,15 +515,21 @@ void EndpointCore::maybe_send_heartbeat() {
 
 void EndpointCore::flush() {
   while (!outbound_.empty()) {
-    auto& packet = outbound_.front();
-    if (write_offset_ == 0 && outbound_.size() >= 2 && packet.size() < 4096U) {
+    if (write_offset_ == 0 && outbound_.size() >= 2 &&
+        outbound_.front().size() < 4096U) {
       constexpr std::size_t kMaxCoalescedWriteBytes = 4096U;
-      while (outbound_.size() >= 2 &&
-             packet.size() + outbound_[1].size() <= kMaxCoalescedWriteBytes) {
-        packet.insert(packet.end(), outbound_[1].begin(), outbound_[1].end());
-        outbound_.erase(outbound_.begin() + 1);
+      auto coalesced = std::move(outbound_.front());
+      outbound_.pop_front();
+      while (!outbound_.empty() &&
+             coalesced.size() + outbound_.front().size() <=
+                 kMaxCoalescedWriteBytes) {
+        coalesced.insert(coalesced.end(), outbound_.front().begin(),
+                         outbound_.front().end());
+        outbound_.pop_front();
       }
+      outbound_.push_front(std::move(coalesced));
     }
+    auto& packet = outbound_.front();
     const std::span<const std::uint8_t> remaining(
         packet.data() + write_offset_, packet.size() - write_offset_);
     const IoResult result = io_.write(remaining);

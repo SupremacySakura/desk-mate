@@ -55,6 +55,8 @@ class ClientEngine {
   bool send_input(std::uint8_t kind, std::uint8_t pointer_id,
                   std::uint16_t flags, float x, float y, float dx, float dy,
                   std::uint32_t keycode);
+  bool send_pen_input(std::uint8_t phase, std::uint16_t flags, float x, float y,
+                      float pressure, float tilt_x, float tilt_y, float twist);
   bool send_touchbar_subscribe(std::uint16_t feature_mask, std::uint8_t flags,
                                std::uint8_t spectrum_hz,
                                std::uint8_t spectrum_bands);
@@ -111,6 +113,9 @@ class ClientEngine {
     int max_bitrate_mbps{0};
     bool host_supports_mirror_display{false};
     bool host_supports_stream_quality{false};
+    bool host_supports_stylus_pen{false};
+    std::uint32_t tablet_target_width{0};
+    std::uint32_t tablet_target_height{0};
     std::string host_os{"unknown"};
     std::string trackpad_backend{"unknown"};
     std::uint32_t input_capabilities{0};
@@ -128,6 +133,7 @@ class ClientEngine {
   void drain_audio();
   void drain_touchbar();
   void flush_input();
+  void flush_pen_input();
   void flush_touchbar();
   bool ensure_decoder();
 
@@ -150,6 +156,7 @@ class ClientEngine {
   std::atomic<bool> reconnect_requested_{false};
   std::atomic<bool> touch_enabled_{false};
   std::atomic<bool> has_pending_input_{false};
+  std::atomic<bool> has_pending_pen_input_{false};
   std::atomic<bool> decoder_dirty_{false};
   std::atomic<bool> decoder_release_{false};
   // set_surface(nullptr): the SurfaceView is going away but the USB session is
@@ -200,6 +207,7 @@ class ClientEngine {
   int work_mode_{1};
   std::uint64_t work_mode_rejection_count_{0};
   deskmate::protocol::HostCapabilities host_capabilities_{};
+  deskmate::protocol::TabletTargetInfoMessage tablet_target_info_{};
   std::chrono::steady_clock::time_point last_audio_frame_at_{};
   bool audio_active_{false};
 
@@ -220,6 +228,7 @@ class ClientEngine {
   std::optional<deskmate::protocol::TouchBarSpectrumMessage> tb_spectrum_;
 
   std::deque<deskmate::protocol::InputEvent> input_queue_;
+  std::deque<deskmate::protocol::PenInputEvent> pen_input_queue_;
   std::mutex input_mutex_;
   deskmate::platform::TouchTracker touches_;
 };

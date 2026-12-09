@@ -83,6 +83,9 @@ jobs:
           distribution: temurin
           java-version: '17'
 
+      - name: Run pure-Java Android drawing tablet logic tests
+        run: bash apps/common/tests/run_android_logic_test.sh
+
       - name: Locate Android SDK and NDK
         run: |
           set -euo pipefail

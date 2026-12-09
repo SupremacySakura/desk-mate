@@ -19,6 +19,7 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.ParcelFileDescriptor;
+import android.os.SystemClock;
 import android.text.TextUtils;
 import android.util.TypedValue;
 import android.view.Display;
@@ -82,10 +83,14 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private LinearLayout contentContainer;
     private LinearLayout settingsSplitContainer;
     private FrameLayout keyboardContainer;
+    private FrameLayout tabletContainer;
     private FrameLayout displayHudContainer;
 
     private DisplayHudController displayHudController;
+    private final PenInputRouter displayPenInputRouter = new PenInputRouter();
+    private boolean hadActiveFingerContacts;
     private KeyboardTrackpadView keyboardTrackpadView;
+    private DrawingTabletView drawingTabletView;
     private final HomeSection homeSection = new HomeSection();
     private final SettingsSection settingsSection = new SettingsSection();
     private final DiagnosticsSection diagnosticsSection = new DiagnosticsSection();
@@ -151,6 +156,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private int lastDisplayWorkMode = 1;
     private boolean hostSupportsMirrorDisplay = true;
     private boolean hostSupportsStreamQuality = true;
+    private boolean hostSupportsStylusPen;
+    private int tabletTargetWidth;
+    private int tabletTargetHeight;
     private long lastWorkModeRejectionCount;
     private int preferredRefreshHz;
     private String preferredResolution = "auto";
@@ -203,9 +211,14 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private boolean displayAutoReconnectAttempted;
     private long displayAutoReconnectAt;
 
+    private static final long WORK_MODE_SWITCH_GRACE_MS = 1200L;
+
     private String keyboardReconnectState = "connected";
     private int keyboardReconnectAttempt;
     private long keyboardWorkModeLastSentAt;
+    private int pendingWorkModeTarget;
+    private long pendingWorkModeSentAt;
+    private int lastObservedWorkMode;
 
     private String lastStructureKey = "";
     private TextView topStatusTextView;
@@ -292,6 +305,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         surfaceView = findViewById(R.id.video_surface);
         shellContainer = findViewById(R.id.shell_container);
         keyboardContainer = findViewById(R.id.keyboard_container);
+        tabletContainer = findViewById(R.id.tablet_container);
         displayHudContainer = findViewById(R.id.display_hud);
 
         shellContainer.setBackgroundColor(palette.canvas);
@@ -336,6 +350,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
 
         surfaceView.getHolder().addCallback(this);
         surfaceView.setOnTouchListener((view, event) -> handleTouch(event));
+        surfaceView.setOnHoverListener((view, event) -> handleSurfaceHover(event));
 
         nativeHandle = NativeBridge.create();
         reportDisplayMetrics();
@@ -363,6 +378,42 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 }
             });
         keyboardContainer.addView(keyboardTrackpadView, new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        drawingTabletView = new DrawingTabletView(this, nativeHandle,
+            new DrawingTabletView.Callbacks() {
+                @Override public void onReturnHome() { exitDrawingTabletToHome(); }
+                @Override public void onSwitchToDisplay() { switchDrawingTabletToDisplayMode(); }
+
+                @Override
+                public void onConfigChanged(String configJson) {
+                    prefs.edit().putString(TabletExpressKeys.STORAGE_KEY_CONFIG, configJson).apply();
+                }
+
+                @Override
+                public void onForceProportionsChanged(boolean forceProportions) {
+                    prefs.edit().putBoolean(
+                        TabletExpressKeys.STORAGE_KEY_PROPORTIONS, forceProportions).apply();
+                }
+
+                @Override
+                public void onExpressKeysOnRightChanged(boolean expressKeysOnRight) {
+                    prefs.edit().putBoolean(
+                        TabletExpressKeys.STORAGE_KEY_ON_RIGHT, expressKeysOnRight).apply();
+                }
+
+                @Override
+                public void onExpressKeysCollapsedChanged(boolean expressKeysCollapsed) {
+                    prefs.edit().putBoolean(
+                        TabletExpressKeys.STORAGE_KEY_COLLAPSED, expressKeysCollapsed).apply();
+                }
+            });
+        drawingTabletView.loadPreferences(
+            prefs.getString(TabletExpressKeys.STORAGE_KEY_CONFIG, ""),
+            prefs.getBoolean(TabletExpressKeys.STORAGE_KEY_PROPORTIONS, true),
+            prefs.getBoolean(TabletExpressKeys.STORAGE_KEY_ON_RIGHT, false),
+            prefs.getBoolean(TabletExpressKeys.STORAGE_KEY_COLLAPSED, false));
+        tabletContainer.addView(drawingTabletView, new FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
         accessoryLink = new AccessoryLink(this, new AccessoryLink.Listener() {
@@ -395,6 +446,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 if (page == UiModels.Page.KEYBOARD) {
                     beginKeyboardAutoReconnect(false);
                 } else {
+                    if (page == UiModels.Page.DRAWING_TABLET && drawingTabletView != null) {
+                        drawingTabletView.onDeactivated();
+                    }
                     resetSessionUiState();
                 }
                 renderAll();
@@ -443,7 +497,15 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     protected void onPause() {
         activityResumed = false;
         displayStallSince = 0L;
-        if (page == UiModels.Page.KEYBOARD) {
+        displayPenInputRouter.cancelIfActive(nativeHandle, false, null);
+        if (hadActiveFingerContacts && nativeHandle != 0L) {
+            NativeBridge.touchFrame(nativeHandle, true, 0, null, null, null);
+            hadActiveFingerContacts = false;
+        }
+        if (page == UiModels.Page.KEYBOARD || page == UiModels.Page.DRAWING_TABLET) {
+            if (drawingTabletView != null && page == UiModels.Page.DRAWING_TABLET) {
+                drawingTabletView.onDeactivated();
+            }
             sendReleaseAllAndCancel();
         }
         super.onPause();
@@ -470,7 +532,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         }
         DeviceLayout.applyWindowPresentation(
             this, isPhone, page == UiModels.Page.DISPLAY,
-            effectiveOrientationMode(), page == UiModels.Page.KEYBOARD);
+            effectiveOrientationMode(), page == UiModels.Page.KEYBOARD,
+            page == UiModels.Page.DRAWING_TABLET);
         if (rootView != null) {
             rootView.requestApplyInsets();
         }
@@ -508,6 +571,13 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         }
         if (page == UiModels.Page.KEYBOARD) {
             exitKeyboardToHome();
+            return;
+        }
+        if (page == UiModels.Page.DRAWING_TABLET) {
+            if (drawingTabletView != null && drawingTabletView.handleBackPressed()) {
+                return;
+            }
+            exitDrawingTabletToHome();
             return;
         }
         if (page != UiModels.Page.HOME) {
@@ -651,6 +721,10 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 beginKeyboardAutoReconnect(false);
             }
         } else {
+            if (page == UiModels.Page.DRAWING_TABLET && drawingTabletView != null) {
+                drawingTabletView.onDeactivated();
+                sendReleaseAllAndCancel();
+            }
             resetSessionUiState();
         }
     }
@@ -671,7 +745,13 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         lastDisplayWorkMode = 1;
         hostSupportsMirrorDisplay = true;
         hostSupportsStreamQuality = true;
+        hostSupportsStylusPen = false;
+        tabletTargetWidth = 0;
+        tabletTargetHeight = 0;
         lastWorkModeRejectionCount = 0L;
+        pendingWorkModeTarget = 0;
+        pendingWorkModeSentAt = 0L;
+        lastObservedWorkMode = 0;
         recentHostRecordedSig = "";
         lastRendered = 0L;
         lastReceived = 0L;
@@ -680,6 +760,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         lastSampleAt = 0L;
         engine = null;
         rawEngineJson = "{}";
+        displayPenInputRouter.cancelIfActive(nativeHandle, false, null);
+        displayPenInputRouter.resetPalmRejectionState();
+        hadActiveFingerContacts = false;
         applyWindowPreferredRefreshRate(0.0f);
         syncBackgroundAudioKeepAlive(false);
         syncTouchCapture();
@@ -767,12 +850,18 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         navigate(UiModels.Page.KEYBOARD);
     }
 
+    private void markPendingWorkMode(int targetMode) {
+        pendingWorkModeTarget = targetMode;
+        pendingWorkModeSentAt = (targetMode > 0) ? System.currentTimeMillis() : 0L;
+    }
+
     private void switchKeyboardToDisplayMode() {
         clearKeyboardReconnectState();
         sendReleaseAllAndCancel();
         resetDisplayStallWatchdog();
         final int restoreMode = (lastDisplayWorkMode == 3 && hostSupportsMirrorDisplay) ? 3 : 1;
         currentWorkMode = restoreMode;
+        markPendingWorkMode(restoreMode);
         if (nativeHandle != 0L) {
             NativeBridge.setWorkMode(nativeHandle, restoreMode);
         }
@@ -784,6 +873,39 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         sendReleaseAllAndCancel();
         final int restoreMode = (lastDisplayWorkMode == 3 && hostSupportsMirrorDisplay) ? 3 : 1;
         currentWorkMode = restoreMode;
+        markPendingWorkMode(restoreMode);
+        if (nativeHandle != 0L) {
+            NativeBridge.setWorkMode(nativeHandle, restoreMode);
+        }
+        navigate(UiModels.Page.HOME);
+    }
+
+    private void enterDrawingTabletMode() {
+        currentWorkMode = 4;
+        markPendingWorkMode(4);
+        if (nativeHandle != 0L) {
+            NativeBridge.setWorkMode(nativeHandle, 4);
+        }
+        navigate(UiModels.Page.DRAWING_TABLET);
+    }
+
+    private void switchDrawingTabletToDisplayMode() {
+        sendReleaseAllAndCancel();
+        resetDisplayStallWatchdog();
+        final int restoreMode = (lastDisplayWorkMode == 3 && hostSupportsMirrorDisplay) ? 3 : 1;
+        currentWorkMode = restoreMode;
+        markPendingWorkMode(restoreMode);
+        if (nativeHandle != 0L) {
+            NativeBridge.setWorkMode(nativeHandle, restoreMode);
+        }
+        navigate(UiModels.Page.DISPLAY);
+    }
+
+    private void exitDrawingTabletToHome() {
+        sendReleaseAllAndCancel();
+        final int restoreMode = (lastDisplayWorkMode == 3 && hostSupportsMirrorDisplay) ? 3 : 1;
+        currentWorkMode = restoreMode;
+        markPendingWorkMode(restoreMode);
         if (nativeHandle != 0L) {
             NativeBridge.setWorkMode(nativeHandle, restoreMode);
         }
@@ -798,6 +920,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         final int nextMode = (currentWorkMode == 3) ? 1 : 3;
         currentWorkMode = nextMode;
         lastDisplayWorkMode = nextMode;
+        markPendingWorkMode(nextMode);
         controlsExpanded = false;
         if (nativeHandle != 0L) {
             NativeBridge.setWorkMode(nativeHandle, nextMode);
@@ -827,6 +950,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                     final int targetMode = mirror ? 3 : 1;
                     currentWorkMode = targetMode;
                     lastDisplayWorkMode = targetMode;
+                    markPendingWorkMode(targetMode);
                     if (nativeHandle != 0L) NativeBridge.setWorkMode(nativeHandle, targetMode);
                     navigate(UiModels.Page.DISPLAY);
                     return;
@@ -848,6 +972,26 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             }
             if (link.state == AccessoryLink.State.CONNECTED) {
                 enterKeyboardTrackpadMode();
+                return;
+            }
+            showToast("请先使用 USB-C 数据线连接电脑");
+            return;
+        }
+        if (UiModels.WORK_MODE_DRAWING_TABLET.equals(mode.id)) {
+            if (link.state == AccessoryLink.State.ERROR) {
+                accessoryLink.retry();
+                return;
+            }
+            if (isDisconnected()) {
+                triggerReconnect();
+                return;
+            }
+            if (link.state == AccessoryLink.State.CONNECTED) {
+                if (!hostSupportsStylusPen) {
+                    showToast("请将电脑端升级至最新版本以启用数位板模式");
+                    return;
+                }
+                enterDrawingTabletMode();
                 return;
             }
             showToast("请先使用 USB-C 数据线连接电脑");
@@ -911,7 +1055,10 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         handler.removeCallbacks(autoRotateReconnect);
         resetDisplayStallWatchdog();
         resetTelemetryOnly();
-        if (page == UiModels.Page.DISPLAY) {
+        if (page == UiModels.Page.DISPLAY || page == UiModels.Page.DRAWING_TABLET) {
+            if (page == UiModels.Page.DRAWING_TABLET && drawingTabletView != null) {
+                drawingTabletView.onDeactivated();
+            }
             navigate(UiModels.Page.HOME);
         }
     }
@@ -982,6 +1129,15 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 applyWindowPreferredRefreshRate(0.0f);
                 if (page == UiModels.Page.DISPLAY) {
                     resetDisplayStallWatchdog();
+                    syncTouchCapture();
+                    navigate(UiModels.Page.HOME);
+                    return;
+                }
+                if (page == UiModels.Page.DRAWING_TABLET) {
+                    if (drawingTabletView != null) {
+                        drawingTabletView.onDeactivated();
+                    }
+                    sendReleaseAllAndCancel();
                     syncTouchCapture();
                     navigate(UiModels.Page.HOME);
                     return;
@@ -1078,6 +1234,14 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 navigate(UiModels.Page.HOME);
                 return;
             }
+            if (page == UiModels.Page.DRAWING_TABLET) {
+                if (drawingTabletView != null) {
+                    drawingTabletView.onDeactivated();
+                }
+                sendReleaseAllAndCancel();
+                navigate(UiModels.Page.HOME);
+                return;
+            }
         }
         renderAll();
     }
@@ -1137,10 +1301,29 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         final String prevResolution = activeResolution;
         activeCodec = parsed.codec != null ? parsed.codec : "";
         activeResolution = parsed.resolution != null ? parsed.resolution : "";
+        final boolean workModeRejected = parsed.workModeRejectionCount > lastWorkModeRejectionCount;
+        if (workModeRejected) {
+            lastWorkModeRejectionCount = parsed.workModeRejectionCount;
+            pendingWorkModeTarget = 0;
+            pendingWorkModeSentAt = 0L;
+            showToast("当前电脑无物理显示器，无法切换该模式");
+        }
+        final long nowMs = System.currentTimeMillis();
+        if (pendingWorkModeTarget > 0
+                && (parsed.workMode == pendingWorkModeTarget
+                    || (nowMs - pendingWorkModeSentAt) >= WORK_MODE_SWITCH_GRACE_MS)) {
+            pendingWorkModeTarget = 0;
+            pendingWorkModeSentAt = 0L;
+        }
+        final boolean workModeGraceActive = (pendingWorkModeTarget > 0);
+        final boolean workModeChanged = (parsed.workMode > 0 && parsed.workMode != lastObservedWorkMode);
         if (parsed.workMode > 0) {
-            currentWorkMode = parsed.workMode;
-            if (parsed.workMode == 1 || parsed.workMode == 3) {
-                lastDisplayWorkMode = parsed.workMode;
+            lastObservedWorkMode = parsed.workMode;
+            if (!workModeGraceActive) {
+                currentWorkMode = parsed.workMode;
+                if (parsed.workMode == 1 || parsed.workMode == 3) {
+                    lastDisplayWorkMode = parsed.workMode;
+                }
             }
         }
         final boolean handshakeEstablished =
@@ -1149,10 +1332,28 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         if (handshakeEstablished) {
             hostSupportsMirrorDisplay = parsed.hostSupportsMirrorDisplay;
             hostSupportsStreamQuality = parsed.hostSupportsStreamQuality;
+            hostSupportsStylusPen = parsed.hostSupportsStylusPen;
         }
-        if (parsed.workModeRejectionCount > lastWorkModeRejectionCount) {
-            lastWorkModeRejectionCount = parsed.workModeRejectionCount;
-            showToast("当前电脑无物理显示器，无法启用镜像主屏");
+        if (parsed.tabletTargetWidth > 0) {
+            tabletTargetWidth = parsed.tabletTargetWidth;
+        }
+        if (parsed.tabletTargetHeight > 0) {
+            tabletTargetHeight = parsed.tabletTargetHeight;
+        }
+        if (!workModeGraceActive && (workModeChanged || workModeRejected)
+                && "streaming".equals(parsed.session)) {
+            if (parsed.workMode == 4 && !isPhone && page == UiModels.Page.DISPLAY) {
+                resetDisplayStallWatchdog();
+                navigate(UiModels.Page.DRAWING_TABLET);
+            } else if ((parsed.workMode == 1 || parsed.workMode == 3)
+                    && page == UiModels.Page.DRAWING_TABLET) {
+                if (drawingTabletView != null) {
+                    drawingTabletView.onDeactivated();
+                }
+                sendReleaseAllAndCancel();
+                resetDisplayStallWatchdog();
+                navigate(UiModels.Page.DISPLAY);
+            }
         }
         if (parsed.hostOs != null && !parsed.hostOs.isEmpty()) {
             handshakeHostOs = parsed.hostOs;
@@ -1206,6 +1407,10 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         final boolean leavingDisplay = (page == UiModels.Page.DISPLAY && target != UiModels.Page.DISPLAY);
         final boolean leavingKeyboard = (page == UiModels.Page.KEYBOARD && target != UiModels.Page.KEYBOARD);
         final boolean enteringKeyboard = (page != UiModels.Page.KEYBOARD && target == UiModels.Page.KEYBOARD);
+        final boolean leavingTablet =
+            (page == UiModels.Page.DRAWING_TABLET && target != UiModels.Page.DRAWING_TABLET);
+        final boolean enteringTablet =
+            (page != UiModels.Page.DRAWING_TABLET && target == UiModels.Page.DRAWING_TABLET);
         controlsExpanded = false;
         if (leavingDisplay) {
             handler.removeCallbacks(autoRotateReconnect);
@@ -1213,6 +1418,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         }
         if (leavingKeyboard && keyboardTrackpadView != null) {
             keyboardTrackpadView.onDeactivated();
+        }
+        if (leavingTablet && drawingTabletView != null) {
+            drawingTabletView.onDeactivated();
         }
         resetDisplayStallWatchdog();
         page = target;
@@ -1222,10 +1430,14 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         if (enteringKeyboard && keyboardTrackpadView != null) {
             keyboardTrackpadView.onActivated();
         }
+        if (enteringTablet && drawingTabletView != null) {
+            drawingTabletView.onActivated();
+        }
         syncTouchCapture();
         DeviceLayout.applyWindowPresentation(
             this, isPhone, page == UiModels.Page.DISPLAY,
-            effectiveOrientationMode(), page == UiModels.Page.KEYBOARD);
+            effectiveOrientationMode(), page == UiModels.Page.KEYBOARD,
+            page == UiModels.Page.DRAWING_TABLET);
         final boolean shellPageSwap = (target == UiModels.Page.HOME
             || target == UiModels.Page.SETTINGS
             || target == UiModels.Page.DIAGNOSTICS
@@ -1239,7 +1451,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 (target == UiModels.Page.SETTINGS && !compactLayout)
                     ? settingsSplitContainer : scrollView);
         }
-        if (leavingDisplay || leavingKeyboard) {
+        if (leavingDisplay || leavingKeyboard || leavingTablet) {
             handler.removeCallbacks(refreshTick);
             handler.post(refreshTick);
         }
@@ -1256,6 +1468,10 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             (page == UiModels.Page.DISPLAY && link.state == AccessoryLink.State.CONNECTED && frameReady);
         if (active != touchCaptureActive) {
             touchCaptureActive = active;
+            if (!active) {
+                displayPenInputRouter.cancelIfActive(nativeHandle, false, null);
+                hadActiveFingerContacts = false;
+            }
             if (active) {
                 syncDisplayTrackpadTuning();
             }
@@ -1484,7 +1700,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         syncPreferredResolutionToNative();
         DeviceLayout.applyWindowPresentation(
             this, isPhone, page == UiModels.Page.DISPLAY,
-            effectiveOrientationMode(), page == UiModels.Page.KEYBOARD);
+            effectiveOrientationMode(), page == UiModels.Page.KEYBOARD,
+            page == UiModels.Page.DRAWING_TABLET);
         if (link.state == AccessoryLink.State.CONNECTED) {
             orientationChangedWhileConnected = true;
         }
@@ -1495,7 +1712,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         handler.removeCallbacks(autoRotateReconnect);
         DeviceLayout.applyWindowPresentation(
             this, isPhone, page == UiModels.Page.DISPLAY,
-            effectiveOrientationMode(), page == UiModels.Page.KEYBOARD);
+            effectiveOrientationMode(), page == UiModels.Page.KEYBOARD,
+            page == UiModels.Page.DRAWING_TABLET);
         reportDisplayMetrics();
         syncPreferredResolutionToNative();
         if (link.state == AccessoryLink.State.CONNECTED && started && nativeHandle != 0L) {
@@ -1604,6 +1822,13 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 Math.max(dp(10f), Math.max(safeInsets.right, cutoutInsets.right)),
                 Math.max(dp(8f), safeInsets.bottom));
         }
+        if (drawingTabletView != null) {
+            drawingTabletView.applySafeInsets(
+                Math.max(dp(10f), Math.max(safeInsets.left, cutoutInsets.left)),
+                Math.max(dp(8f), cutoutInsets.top > 0 ? cutoutInsets.top + dp(2f) : dp(8f)),
+                Math.max(dp(10f), Math.max(safeInsets.right, cutoutInsets.right)),
+                Math.max(dp(8f), safeInsets.bottom));
+        }
         if (displayHudController != null) {
             final DeviceLayout.DisplayViewport vp = currentDisplayViewport();
             displayHudController.setSafePadding(
@@ -1624,10 +1849,18 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             KEYBOARD_RECONNECT_DELAYS_MS.length);
     }
 
+    private void updateDrawingTabletViewState() {
+        if (drawingTabletView == null) return;
+        final UiModels.ResolvedUsbHostIdentity host = activeHostIdentity();
+        drawingTabletView.updateState(
+            host.name, host.os, handshakeHostOs, tabletTargetWidth, tabletTargetHeight);
+    }
+
     private void renderAll() {
         if (page == UiModels.Page.DISPLAY) {
             shellContainer.setVisibility(View.GONE);
             keyboardContainer.setVisibility(View.GONE);
+            tabletContainer.setVisibility(View.GONE);
             displayHudContainer.setVisibility(View.VISIBLE);
             applyDisplayViewport();
             updateDisplayHudState();
@@ -1636,13 +1869,23 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         if (page == UiModels.Page.KEYBOARD) {
             shellContainer.setVisibility(View.GONE);
             displayHudContainer.setVisibility(View.GONE);
+            tabletContainer.setVisibility(View.GONE);
             keyboardContainer.setVisibility(View.VISIBLE);
             updateKeyboardViewState();
+            return;
+        }
+        if (page == UiModels.Page.DRAWING_TABLET) {
+            shellContainer.setVisibility(View.GONE);
+            displayHudContainer.setVisibility(View.GONE);
+            keyboardContainer.setVisibility(View.GONE);
+            tabletContainer.setVisibility(View.VISIBLE);
+            updateDrawingTabletViewState();
             return;
         }
 
         displayHudContainer.setVisibility(View.GONE);
         keyboardContainer.setVisibility(View.GONE);
+        tabletContainer.setVisibility(View.GONE);
         shellContainer.setVisibility(View.VISIBLE);
 
         final UiModels.ResolvedUsbHostIdentity host = activeHostIdentity();
@@ -1650,6 +1893,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             + "|" + link.state.name() + "|" + frameReady + "|" + isDisconnected()
             + "|" + isPeerDisconnected() + "|" + isUserDisconnected()
             + "|" + hostSupportsMirrorDisplay
+            + "|" + hostSupportsStylusPen
             + "|" + host.id + "|" + host.name + "|" + host.os
             + "|" + recentHostsJson.hashCode()
             + "|" + isPhone;
@@ -1931,7 +2175,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 this, palette, contentContainer, compactLayout, isPhone,
                 link.state, frameReady, isDisconnected(), isPeerDisconnected(), isUserDisconnected(),
                 host.name, host.os,
-                UiModels.buildWorkModesForState(link.state, frameReady, isDisconnected(), isPhone, hostSupportsMirrorDisplay),
+                UiModels.buildWorkModesForState(
+                    link.state, frameReady, isDisconnected(), isPhone,
+                    hostSupportsMirrorDisplay, hostSupportsStylusPen),
                 visibleRecentHosts(),
                 new HomeSection.Callbacks() {
                     @Override public void onDisconnect() { handleDisconnectUsb(); }
@@ -2048,7 +2294,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         if (engine == null) {
             return new String[] {
                 statusTitle(), link.message, hostRow, "尚未建立",
-                "扩展副屏", KeyboardLayout.trackpadBackendLabel(trackpadBackend),
+                "扩展副屏", "尚未建立", KeyboardLayout.trackpadBackendLabel(trackpadBackend),
                 "未协商（偏好：" + UiModels.codecDisplayName(preferredCodec) + "）",
                 "未协商（目标：" + resTarget + " · " + UiModels.refreshDisplayName(preferredRefreshHz) + "）",
                 "Rx 0 / Rd 0 FPS · 0.0 Mbps · 丢帧 0.00%",
@@ -2072,7 +2318,14 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             link.message,
             hostRow,
             engine.session,
-            engine.workMode == 3 ? "镜像主屏" : (engine.workMode == 2 ? "键盘与触控板" : "扩展副屏"),
+            engine.workMode == 4 ? "数位板"
+                : (engine.workMode == 3 ? "镜像主屏"
+                    : (engine.workMode == 2 ? "键盘与触控板" : "扩展副屏")),
+            String.format(Locale.US, "0x%04X · 镜像=%s · 画质=%s · 压感笔=%s",
+                engine.inputCapabilities,
+                engine.hostSupportsMirrorDisplay ? "支持" : "否",
+                engine.hostSupportsStreamQuality ? "支持" : "否",
+                engine.hostSupportsStylusPen ? "支持" : "否"),
             KeyboardLayout.trackpadBackendLabel(engine.trackpadBackend),
             (!engine.codec.isEmpty() ? engine.codec : "未协商")
                 + "（偏好：" + UiModels.codecDisplayName(engine.preferredCodec)
@@ -2219,6 +2472,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             if (page == UiModels.Page.KEYBOARD) {
                 NativeBridge.setWorkMode(nativeHandle, 2);
                 keyboardWorkModeLastSentAt = System.currentTimeMillis();
+            } else if (page == UiModels.Page.DRAWING_TABLET) {
+                markPendingWorkMode(4);
+                NativeBridge.setWorkMode(nativeHandle, 4);
             }
         }
     }
@@ -2262,6 +2518,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
 
     private void stopSession() {
         syncBackgroundAudioKeepAlive(false);
+        displayPenInputRouter.cancelIfActive(nativeHandle, false, null);
+        displayPenInputRouter.resetPalmRejectionState();
+        hadActiveFingerContacts = false;
         if (nativeHandle == 0L) return;
         pendingDescriptor = null;
         NativeBridge.requestStop(nativeHandle);
@@ -2272,19 +2531,56 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         started = false;
     }
 
+    private PenRoutingLogic.SurfaceRect surfaceViewRect() {
+        final int w = surfaceView != null ? surfaceView.getWidth() : 0;
+        final int h = surfaceView != null ? surfaceView.getHeight() : 0;
+        return new PenRoutingLogic.SurfaceRect(
+            0f, 0f, Math.max(1f, (float) w), Math.max(1f, (float) h));
+    }
+
+    private boolean handleSurfaceHover(MotionEvent event) {
+        if (!started || !touchCaptureActive || !hostSupportsStylusPen || nativeHandle == 0L) {
+            return false;
+        }
+        return displayPenInputRouter.handleHoverEvent(
+            nativeHandle, event, surfaceViewRect(), false, null);
+    }
+
     private boolean handleTouch(MotionEvent event) {
         if (!started || !touchCaptureActive) return false;
+        if (PenInputRouter.hasStylusPointer(event)) {
+            if (!hostSupportsStylusPen) {
+                return false;
+            }
+            if (hadActiveFingerContacts) {
+                NativeBridge.touchFrame(nativeHandle, true, 0, null, null, null);
+                hadActiveFingerContacts = false;
+            }
+            return displayPenInputRouter.handleTouchEvent(
+                nativeHandle, event, surfaceViewRect(), false, null);
+        }
+        if (hostSupportsStylusPen
+                && displayPenInputRouter.shouldSuppressFingerTouch(SystemClock.uptimeMillis())) {
+            if (hadActiveFingerContacts) {
+                NativeBridge.touchFrame(nativeHandle, true, 0, null, null, null);
+                hadActiveFingerContacts = false;
+            }
+            return true;
+        }
         switch (event.getActionMasked()) {
             case MotionEvent.ACTION_DOWN:
             case MotionEvent.ACTION_POINTER_DOWN:
             case MotionEvent.ACTION_MOVE:
+                hadActiveFingerContacts = event.getPointerCount() > 0;
                 sendPointerFrame(event);
                 break;
             case MotionEvent.ACTION_UP:
             case MotionEvent.ACTION_POINTER_UP:
+                hadActiveFingerContacts = (event.getPointerCount() - 1) > 0;
                 sendPointerFrameExcluding(event, event.getActionIndex());
                 break;
             case MotionEvent.ACTION_CANCEL:
+                hadActiveFingerContacts = false;
                 NativeBridge.touchFrame(nativeHandle, true, 0, null, null, null);
                 break;
             default:
@@ -2360,6 +2656,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         }
         if (keyboardTrackpadView != null) {
             keyboardTrackpadView.dispose();
+        }
+        if (drawingTabletView != null) {
+            drawingTabletView.dispose();
         }
         if (displayManager != null) {
             displayManager.unregisterDisplayListener(displayListener);

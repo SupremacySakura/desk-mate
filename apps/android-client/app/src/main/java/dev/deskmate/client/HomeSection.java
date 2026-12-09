@@ -444,19 +444,33 @@ final class HomeSection {
                     UiModels.bottomMarginLp(activity, i + 1 < workModes.size() ? 12f : 0f));
             }
         } else {
-            final LinearLayout row = new LinearLayout(activity);
-            row.setOrientation(LinearLayout.HORIZONTAL);
-            for (int i = 0; i < workModes.size(); i++) {
-                final View card = buildTabletModeCard(activity, palette, workModes.get(i), callbacks);
-                final LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                    0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
-                if (i + 1 < workModes.size()) {
-                    lp.rightMargin = UiModels.dp(activity, 14f);
+            final int cols = workModes.size() == 4 ? 2 : 3;
+            final int total = workModes.size();
+            for (int start = 0; start < total; start += cols) {
+                final LinearLayout row = new LinearLayout(activity);
+                row.setOrientation(LinearLayout.HORIZONTAL);
+                for (int c = 0; c < cols; c++) {
+                    final int idx = start + c;
+                    final LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                        0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
+                    if (c + 1 < cols) {
+                        lp.rightMargin = UiModels.dp(activity, 14f);
+                    }
+                    if (idx < total) {
+                        row.addView(
+                            buildTabletModeCard(activity, palette, workModes.get(idx), callbacks),
+                            lp);
+                    } else {
+                        row.addView(new View(activity), lp);
+                    }
                 }
-                row.addView(card, lp);
+                final LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                if (start + cols < total) {
+                    rowLp.bottomMargin = UiModels.dp(activity, 14f);
+                }
+                section.addView(row, rowLp);
             }
-            section.addView(row, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         }
         return section;
     }
