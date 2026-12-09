@@ -8,6 +8,31 @@
 
 ---
 
+## [v1.17.0] - 2026-12-09
+
+相对 `v1.16.0` 的主要差异：
+
+### ✨ 新增功能
+- **全端数位屏直画与纯数位板模式（`WorkMode::DrawingTablet = 4`，`core/`、`apps/macos-host`、`apps/windows-host`、`apps/harmonyos-client`、`apps/android-client`）**：
+  - **协议与零视频保活（`core/`）**：新增 `kInputCapStylusPen (0x0040)`、`PenInputEvent`（32 字节压感 / 倾角 / 悬停 / 橡皮擦 / 侧键事件）、`ControlOpcode::TabletTargetInfo (0x0E)` 目标物理屏尺寸同步及 8 ms 无视频流保活，保持 `proto_rev = 1` 向后兼容。
+  - **桌面端免驱笔注入与目标屏选择（`apps/macos-host`、`apps/windows-host`）**：macOS 主控端通过纯用户态 `CGEvent`（`tabletProximity` + `tabletPoint`）、Windows 主控端通过原生 Windows Ink（`CreateSyntheticPointerDevice(PT_PEN)`）免驱注入压感、倾角、悬停、橡皮擦与侧键；切入纯数位板模式后自动销毁虚拟扩展屏，并支持在桌面端拓扑画布中选择映射目标物理显示器。
+  - **平板端数位屏直画、纯数位板画布与可自定义 ExpressKeys（`apps/harmonyos-client`、`apps/android-client`）**：扩展屏与镜像屏支持直画及 150 ms 抬笔防误触旁路；纯数位板模式提供 OLED 深色画布、等比居中 / 铺满全屏感应区映射、0 延迟双环跟手光标，Android 端同步支持 `MotionEvent` 历史批量采样与实体笔侧键透传；内置可自定义多方案 ExpressKeys 快捷键栏（3 套内置预设、最多 12 套方案、每套 1–10 槽位、4 种动作、全方案可重命名及分组可视化选键编辑器）。
+- **中文宣传官网与在线文档站（`website/`、GitHub Pages）**：上线桌伴副屏静态官网与在线使用文档，支持随 GitHub Release 自动同步多端下载清单与校验信息。
+- **跨平台 PR 门禁 CI 与 Gate 4A 性能基准套件（`.github/workflows/ci.yml`、`probes/`）**：补齐 Ubuntu / macOS / Windows MSVC / Android 离线打包与纯 Java 逻辑单测 PR 门禁，新增端到端帧率与延迟量化基准套件。
+
+### ⚡ 体验优化与文档同步
+- **同步鸿蒙版上架华为应用市场指引（`README.md`、`README.en.md`、`docs/harmonyos-appgallery-release.md`、`website/`）**：补充华为应用市场直接搜索安装说明与上架流程指引。
+- **补齐数位板设计、镜像模式、画质与缩放文档（`docs/drawing-tablet-design.md`、`docs/protocol.md`、`docs/architecture.md` 等）**：新增数位屏与数位板设计规范，并校准镜像主屏、画质/码率控制与 HiDPI 缩放的文档口径。
+
+### 🐛 问题修复
+- **修复 Windows 外接屏「仅第二屏幕」被误强制扩展、平板画面发灰与冷启动首连采集失败（`apps/windows-host`）**：修正 `VirtualDisplayManager` 多屏拓扑处理、色彩空间与限幅范围映射，以及冷启动首次采集初始化竞态。
+- **修复 Android 卓易通 / 鸿蒙内核 USB AOA 读写互锁、`VideoDecoder` 溢出卡首帧与启动崩溃（`apps/android-client`）**：恢复单线程 `write-before-read` 单 `POLLIN` 许可模型消除握手死锁；`VideoDecoder` 队列溢出不再破坏活跃 GOP 并按 2 秒冷却自动请求 IDR 关键帧；修复首次未授 USB 配件权限时的启动崩溃。
+- **修复共享核心 `EndpointCore::flush()` 多小包合包时的 `std::deque` 悬垂引用丢包问题（`core/`）**：改为 O(1) 安全合包，消除高频输入批发送时在 `libc++` 下的未定义行为与丢包。
+
+安装与驱动说明请见 [README.md](./README.md)。
+
+---
+
 ## [v1.16.0] - 2026-12-06
 
 相对 `v1.15.0` 的主要差异：
