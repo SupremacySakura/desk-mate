@@ -215,6 +215,20 @@ void FlushNativeTouchPackets(const std::vector<QueuedNativeTouch> &packets)
     }
 }
 
+void ReleaseActiveNativeTouchesIfNeeded()
+{
+    std::vector<QueuedNativeTouch> release;
+    {
+        std::lock_guard lock(g_touch_mutex);
+        if (!g_touch_tracker.slots.empty()) {
+            release = BuildReleaseAllTouchesLocked(true);
+        }
+    }
+    if (!release.empty()) {
+        FlushNativeTouchPackets(release);
+    }
+}
+
 void OnSurfaceDestroyed(OH_NativeXComponent *, void *window)
 {
     OH_LOG_INFO(LOG_APP, "OnSurfaceDestroyed");
@@ -243,16 +257,7 @@ void DispatchTouchEvent(OH_NativeXComponent *component, void *window)
     // or "always" gesture mode enabled), C++ XComponent forwarding yields cleanly to
     // avoid duplicate touch streams while keeping any active slots released.
     if (g_display_gesture_gate.load(std::memory_order_acquire)) {
-        std::vector<QueuedNativeTouch> release;
-        {
-            std::lock_guard lock(g_touch_mutex);
-            if (!g_touch_tracker.slots.empty()) {
-                release = BuildReleaseAllTouchesLocked(true);
-            }
-        }
-        if (!release.empty()) {
-            FlushNativeTouchPackets(release);
-        }
+        ReleaseActiveNativeTouchesIfNeeded();
         return;
     }
 
@@ -274,6 +279,7 @@ void DispatchTouchEvent(OH_NativeXComponent *component, void *window)
     if (pointer_count <= 1U &&
         (g_pen_active.load(std::memory_order_acquire) ||
          MonotonicNowNs() < g_pen_suppress_touch_until_ns.load(std::memory_order_acquire))) {
+        ReleaseActiveNativeTouchesIfNeeded();
         return;
     }
 

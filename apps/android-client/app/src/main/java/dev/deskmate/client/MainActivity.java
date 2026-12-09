@@ -3024,6 +3024,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         handler.removeCallbacks(refreshTick);
         handler.removeCallbacks(retryAccessory);
         handler.removeCallbacks(autoRotateReconnect);
+        hideDisplayGestureToastImmediate();
         clearKeyboardReconnectState();
         backgroundAudioKeeper.dispose(this);
         if (displayHudController != null) {
