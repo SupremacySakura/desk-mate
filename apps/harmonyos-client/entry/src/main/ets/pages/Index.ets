@@ -60,6 +60,14 @@ import { DrawingTabletView } from '../components/DrawingTabletView';
 import { HomeView } from '../components/HomeView';
 import { KeyboardTrackpadView } from '../components/KeyboardTrackpadView';
 import { PenInputRouter, PenSurfaceRect } from '../deskmate/PenInputRouter';
+import {
+  createDefaultPressureCurveConfig,
+  parsePressureCurveConfigJson,
+  PRESSURE_CURVE_STORAGE_KEY,
+  PressureCurveConfig,
+  serializePressureCurveConfig
+} from '../deskmate/PressureCurve';
+import { PressureCurveModal } from '../components/PressureCurveModal';
 import { SettingsView } from '../components/SettingsView';
 import { StudioGlyph } from '../components/StudioGlyph';
 import {
@@ -99,6 +107,7 @@ PersistentStorage.persistProp(EXPRESS_KEYS_STORAGE_KEY_CONFIG, '');
 PersistentStorage.persistProp(EXPRESS_KEYS_STORAGE_KEY_PROPORTIONS, true);
 PersistentStorage.persistProp(EXPRESS_KEYS_STORAGE_KEY_ON_RIGHT, false);
 PersistentStorage.persistProp(EXPRESS_KEYS_STORAGE_KEY_COLLAPSED, false);
+PersistentStorage.persistProp(PRESSURE_CURVE_STORAGE_KEY, '');
 
 @Entry
 @Component
@@ -124,7 +133,10 @@ struct Index {
   @StorageLink('deskMateTrackpadSpeed') private trackpadSpeed: number = DEFAULT_TRACKPAD_SPEED;
   @StorageLink('deskMateTrackpadScrollSpeed') private trackpadScrollSpeed: number = DEFAULT_TRACKPAD_SCROLL_SPEED;
   @StorageLink('deskMateRecentHosts') private recentHostsJson: string = '[]';
+  @StorageLink(PRESSURE_CURVE_STORAGE_KEY) @Watch('onPressureCurveJsonChanged') private pressureCurveConfigJson: string = '';
   @StorageProp(REDUCE_MOTION_STORAGE_KEY) private reduceMotion: boolean = false;
+  @State private pressureCurveConfig: PressureCurveConfig = createDefaultPressureCurveConfig();
+  @State private pressureCurveModalOpen: boolean = false;
   @State private sessionPortraitOverride: boolean | undefined = undefined;
   @State private currentWorkMode: number = 1;
   @State private hostSupportsMirrorDisplay: boolean = true;
@@ -133,6 +145,8 @@ struct Index {
   @State private tabletTargetWidth: number = 0;
   @State private tabletTargetHeight: number = 0;
   @State private drawingTabletHideToken: number = 0;
+  @State private drawingTabletDismissModalToken: number = 0;
+  private drawingTabletModalOpen: boolean = false;
   private displayPenRouter: PenInputRouter = new PenInputRouter();
   private lastDisplayWorkMode: number = 1;
   private lastWorkModeRejectionCount: number = 0;
@@ -1121,6 +1135,7 @@ struct Index {
 
   aboutToAppear(): void {
     this.isDisappeared = false;
+    this.syncPressureCurveFromStorage();
     this.loadBundleMetadata();
     this.refreshBatteryLevel(true);
     this.reportDisplayMetricsSync();
@@ -1177,6 +1192,7 @@ struct Index {
   }
 
   onPageHide(): void {
+    this.pressureCurveModalOpen = false;
     if (this.page === 'keyboard' || this.page === 'drawing_tablet') {
       this.sendReleaseAllAndCancel();
     }
@@ -1185,6 +1201,22 @@ struct Index {
     } else {
       this.displayPenRouter.cancelIfActive(false);
     }
+  }
+
+  private syncPressureCurveFromStorage(): void {
+    const parsed: PressureCurveConfig = parsePressureCurveConfigJson(this.pressureCurveConfigJson);
+    this.pressureCurveConfig = parsed;
+    this.displayPenRouter.setPressureCurveConfig(parsed);
+  }
+
+  private onPressureCurveJsonChanged(): void {
+    this.syncPressureCurveFromStorage();
+  }
+
+  private applyPressureCurveConfig(next: PressureCurveConfig): void {
+    this.pressureCurveConfig = next;
+    this.displayPenRouter.setPressureCurveConfig(next);
+    this.pressureCurveConfigJson = serializePressureCurveConfig(next);
   }
 
   private parseEngine(): EngineSnapshot | undefined {
@@ -1643,6 +1675,8 @@ struct Index {
 
   private navigate(page: Page): void {
     this.controlsExpanded = false;
+    this.pressureCurveModalOpen = false;
+    this.drawingTabletModalOpen = false;
     if (this.page === 'drawing_tablet' && page !== 'drawing_tablet') {
       this.drawingTabletHideToken += 1;
     }
@@ -1665,6 +1699,10 @@ struct Index {
   }
 
   onBackPress(): boolean {
+    if (this.pressureCurveModalOpen) {
+      this.pressureCurveModalOpen = false;
+      return true;
+    }
     if (this.page === 'diagnostics') {
       this.navigate(this.diagnosticsReturnPage);
       return true;
@@ -1678,6 +1716,10 @@ struct Index {
       return true;
     }
     if (this.page === 'drawing_tablet') {
+      if (this.drawingTabletModalOpen) {
+        this.drawingTabletDismissModalToken += 1;
+        return true;
+      }
       this.exitDrawingTabletToHome();
       return true;
     }
@@ -1891,6 +1933,7 @@ struct Index {
       appVersionName: this.appVersionName,
       appVersionCode: this.appVersionCode,
       appBundleName: this.appBundleName,
+      pressureCurveConfig: this.pressureCurveConfig,
       onToggleShowFps: (enabled: boolean) => {
         this.showFps = enabled;
       },
@@ -1926,7 +1969,10 @@ struct Index {
         this.diagnosticsReturnPage = 'settings';
         this.navigate('diagnostics');
       },
-      onReconnectUsb: () => this.handleReconnectUsbAction()
+      onReconnectUsb: () => this.handleReconnectUsbAction(),
+      onOpenPressureCurve: () => {
+        this.pressureCurveModalOpen = true;
+      }
     })
   }
 
@@ -2219,12 +2265,16 @@ struct Index {
           targetWidthPx: this.tabletTargetWidth,
           targetHeightPx: this.tabletTargetHeight,
           pageHideToken: this.drawingTabletHideToken,
+          dismissModalToken: this.drawingTabletDismissModalToken,
           padLeft: Math.max(10, this.safeLeftVp, this.cutoutLeftVp),
           padRight: Math.max(10, this.safeRightVp, this.cutoutRightVp),
           padTop: Math.max(8, this.cutoutTopVp > 0 ? this.cutoutTopVp + 2 : 8),
           padBottom: Math.max(8, this.safeBottomVp),
           onReturnHome: () => this.exitDrawingTabletToHome(),
-          onSwitchToDisplay: () => this.switchDrawingTabletToDisplayMode()
+          onSwitchToDisplay: () => this.switchDrawingTabletToDisplayMode(),
+          onModalOpenChanged: (open: boolean) => {
+            this.drawingTabletModalOpen = open;
+          }
         })
           .width('100%')
           .height('100%')
@@ -2264,6 +2314,20 @@ struct Index {
           .zIndex(2)
       } else if (this.page !== 'display') {
         this.shell()
+        if (this.pressureCurveModalOpen) {
+          PressureCurveModal({
+            config: this.pressureCurveConfig,
+            onChangeConfig: (next: PressureCurveConfig) => {
+              this.applyPressureCurveConfig(next);
+            },
+            onClose: () => {
+              this.pressureCurveModalOpen = false;
+            }
+          })
+            .width('100%')
+            .height('100%')
+            .zIndex(20)
+        }
       } else {
         DisplayHudOverlay({
           isPhone: this.isPhone,

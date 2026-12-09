@@ -46,8 +46,17 @@ import {
   resolveExpressKeyHoldUsage,
   serializeExpressKeysConfig
 } from '../deskmate/TabletExpressKeys';
+import {
+  createDefaultPressureCurveConfig,
+  parsePressureCurveConfigJson,
+  PRESSURE_CURVE_STORAGE_KEY,
+  PressureCurveConfig,
+  pressureCurveModeLabel,
+  serializePressureCurveConfig
+} from '../deskmate/PressureCurve';
 import { HostOsType } from '../deskmate/UiModels';
 import { ExpressKeysEditorModal } from './ExpressKeysEditorModal';
+import { PressureCurveModal } from './PressureCurveModal';
 import { StudioGlyph } from './StudioGlyph';
 
 @Component
@@ -58,20 +67,24 @@ export struct DrawingTabletView {
   @Prop targetWidthPx: number = 0;
   @Prop targetHeightPx: number = 0;
   @Prop @Watch('onPageHideTokenChanged') pageHideToken: number = 0;
+  @Prop @Watch('onDismissModalTokenChanged') dismissModalToken: number = 0;
   @Prop padLeft: number = 12;
   @Prop padRight: number = 12;
   @Prop padTop: number = 10;
   @Prop padBottom: number = 10;
   onReturnHome: () => void = () => {};
   onSwitchToDisplay: () => void = () => {};
+  onModalOpenChanged: (open: boolean) => void = () => {};
 
   @StorageLink(EXPRESS_KEYS_STORAGE_KEY_PROPORTIONS) private forceProportions: boolean = true;
   @StorageLink(EXPRESS_KEYS_STORAGE_KEY_ON_RIGHT) private expressKeysOnRight: boolean = false;
   @StorageLink(EXPRESS_KEYS_STORAGE_KEY_COLLAPSED) private expressKeysCollapsed: boolean = false;
   @StorageLink(EXPRESS_KEYS_STORAGE_KEY_CONFIG) private expressKeysConfigJson: string = '';
+  @StorageLink(PRESSURE_CURVE_STORAGE_KEY) @Watch('onPressureCurveJsonChanged') private pressureCurveConfigJson: string = '';
   @StorageProp(REDUCE_MOTION_STORAGE_KEY) private reduceMotion: boolean = false;
 
   @State private expressKeysConfig: ExpressKeysConfig = createDefaultExpressKeysConfig();
+  @State private pressureCurveConfig: PressureCurveConfig = createDefaultPressureCurveConfig();
   @State private softwareEraser: boolean = false;
   @State private canvasWidthVp: number = 800;
   @State private canvasHeightVp: number = 500;
@@ -87,6 +100,7 @@ export struct DrawingTabletView {
   @State private editMode: boolean = false;
   @State private profilePopoverOpen: boolean = false;
   @State private editorOpen: boolean = false;
+  @State private pressureModalOpen: boolean = false;
   @State private editorInitialSlotIndex: number = 0;
   @State private editorInitialAction: 'none' | 'new_profile' = 'none';
   @State private penFeedback: PenVisualFeedback = {
@@ -114,14 +128,69 @@ export struct DrawingTabletView {
   aboutToAppear(): void {
     this.isDisappeared = false;
     this.expressKeysConfig = parseExpressKeysConfigJson(this.expressKeysConfigJson);
+    this.syncPressureCurveFromStorage();
+  }
+
+  private syncPressureCurveFromStorage(): void {
+    const parsed: PressureCurveConfig = parsePressureCurveConfigJson(this.pressureCurveConfigJson);
+    this.pressureCurveConfig = parsed;
+    this.penRouter.setPressureCurveConfig(parsed);
+  }
+
+  private onPressureCurveJsonChanged(): void {
+    this.syncPressureCurveFromStorage();
+  }
+
+  private applyPressureCurveConfig(next: PressureCurveConfig): void {
+    this.pressureCurveConfig = next;
+    this.penRouter.setPressureCurveConfig(next);
+    this.pressureCurveConfigJson = serializePressureCurveConfig(next);
+  }
+
+  private openPressureModal(): void {
+    this.releaseTransientExpressInputs();
+    this.penRouter.cancelIfActive(true);
+    this.penFeedback = {
+      active: false,
+      inContact: false,
+      xVp: 0,
+      yVp: 0,
+      pressure: 0,
+      eraser: this.softwareEraser
+    };
+    this.profilePopoverOpen = false;
+    this.editMode = false;
+    this.pressureModalOpen = true;
+    this.notifyModalOpenState();
+  }
+
+  private notifyModalOpenState(): void {
+    this.onModalOpenChanged(this.editorOpen || this.pressureModalOpen);
+  }
+
+  private onDismissModalTokenChanged(): void {
+    if (this.pressureModalOpen) {
+      this.pressureModalOpen = false;
+      this.notifyModalOpenState();
+    } else if (this.editorOpen) {
+      this.editorOpen = false;
+      this.editorInitialAction = 'none';
+      this.notifyModalOpenState();
+    }
   }
 
   aboutToDisappear(): void {
     this.isDisappeared = true;
+    this.pressureModalOpen = false;
+    this.editorOpen = false;
+    this.notifyModalOpenState();
     this.releaseAllInputs();
   }
 
   private onPageHideTokenChanged(): void {
+    this.pressureModalOpen = false;
+    this.editorOpen = false;
+    this.notifyModalOpenState();
     this.releaseAllInputs();
     this.penFeedback = {
       active: false,
@@ -173,6 +242,7 @@ export struct DrawingTabletView {
     this.editorInitialSlotIndex = slotIndex;
     this.editorInitialAction = initialAction;
     this.editorOpen = true;
+    this.notifyModalOpenState();
   }
 
   private activeSurfaceRect(): PenSurfaceRect {
@@ -1018,205 +1088,250 @@ export struct DrawingTabletView {
 
       Blank()
 
-      // Right Segmented & Action Controls Cluster
-      Row({ space: 8 }) {
-        // Mapping Mode Segmented Control: 等比 | 铺满
-        Row({ space: 2 }) {
-          Button({ type: ButtonType.Normal }) {
-            Text('等比')
-              .fontSize(11.5)
-              .fontWeight(this.forceProportions ? FontWeight.Medium : FontWeight.Normal)
-              .fontColor(this.forceProportions ? '#FFFFFF' : '#8E97AA')
-              .maxLines(1)
-          }
-          .height(28)
-          .padding({ left: 10, right: 10 })
-          .borderRadius(999)
-          .backgroundColor(this.forceProportions ? '#28354E' : Color.Transparent)
-          .border({
-            width: this.forceProportions ? 0.6 : 0,
-            color: '#30FFFFFF'
-          })
-          .scale({
-            x: this.pressedToolbarId === 'prop_on' ? 0.96 : 1,
-            y: this.pressedToolbarId === 'prop_on' ? 0.96 : 1
-          })
-          .animation(responsiveSpringAnimateParam(this.reduceMotion, 0.20, 0.92))
-          .onTouch((event: TouchEvent) => this.handleToolbarTouch('prop_on', event))
-          .onClick(() => {
-            if (!this.forceProportions) {
-              this.getUIContext().animateTo(uiSpringAnimateParam(this.reduceMotion, 0.32, 1.0), () => {
-                this.forceProportions = true;
-              });
+      // Right Segmented & Action Controls Cluster (scrollable on narrow portrait tablets)
+      Scroll() {
+        Row({ space: 8 }) {
+          // Mapping Mode Segmented Control: 等比 | 铺满
+          Row({ space: 2 }) {
+            Button({ type: ButtonType.Normal }) {
+              Text('等比')
+                .fontSize(11.5)
+                .fontWeight(this.forceProportions ? FontWeight.Medium : FontWeight.Normal)
+                .fontColor(this.forceProportions ? '#FFFFFF' : '#8E97AA')
+                .maxLines(1)
             }
-          })
+            .height(28)
+            .padding({ left: 10, right: 10 })
+            .borderRadius(999)
+            .backgroundColor(this.forceProportions ? '#28354E' : Color.Transparent)
+            .border({
+              width: this.forceProportions ? 0.6 : 0,
+              color: '#30FFFFFF'
+            })
+            .scale({
+              x: this.pressedToolbarId === 'prop_on' ? 0.96 : 1,
+              y: this.pressedToolbarId === 'prop_on' ? 0.96 : 1
+            })
+            .animation(responsiveSpringAnimateParam(this.reduceMotion, 0.20, 0.92))
+            .onTouch((event: TouchEvent) => this.handleToolbarTouch('prop_on', event))
+            .onClick(() => {
+              if (!this.forceProportions) {
+                this.getUIContext().animateTo(uiSpringAnimateParam(this.reduceMotion, 0.32, 1.0), () => {
+                  this.forceProportions = true;
+                });
+              }
+            })
 
-          Button({ type: ButtonType.Normal }) {
-            Text('铺满')
-              .fontSize(11.5)
-              .fontWeight(!this.forceProportions ? FontWeight.Medium : FontWeight.Normal)
-              .fontColor(!this.forceProportions ? '#FFFFFF' : '#8E97AA')
-              .maxLines(1)
-          }
-          .height(28)
-          .padding({ left: 10, right: 10 })
-          .borderRadius(999)
-          .backgroundColor(!this.forceProportions ? '#28354E' : Color.Transparent)
-          .border({
-            width: !this.forceProportions ? 0.6 : 0,
-            color: '#30FFFFFF'
-          })
-          .scale({
-            x: this.pressedToolbarId === 'prop_off' ? 0.96 : 1,
-            y: this.pressedToolbarId === 'prop_off' ? 0.96 : 1
-          })
-          .animation(responsiveSpringAnimateParam(this.reduceMotion, 0.20, 0.92))
-          .onTouch((event: TouchEvent) => this.handleToolbarTouch('prop_off', event))
-          .onClick(() => {
-            if (this.forceProportions) {
-              this.getUIContext().animateTo(uiSpringAnimateParam(this.reduceMotion, 0.32, 1.0), () => {
-                this.forceProportions = false;
-              });
+            Button({ type: ButtonType.Normal }) {
+              Text('铺满')
+                .fontSize(11.5)
+                .fontWeight(!this.forceProportions ? FontWeight.Medium : FontWeight.Normal)
+                .fontColor(!this.forceProportions ? '#FFFFFF' : '#8E97AA')
+                .maxLines(1)
             }
-          })
-        }
-        .height(36)
-        .padding(4)
-        .borderRadius(999)
-        .backgroundColor('#B3141821')
-        .backgroundBlurStyle(BlurStyle.BACKGROUND_THIN, {
-          colorMode: ThemeColorMode.DARK,
-          adaptiveColor: AdaptiveColor.DEFAULT,
-          scale: 0.85
-        })
-        .border({ width: 0.6, color: '#16FFFFFF' })
-        .flexShrink(0)
-        .alignItems(VerticalAlign.Center)
-
-        // ExpressKeys Toolbar Capsule (Side + Collapse + Customize)
-        Row({ space: 2 }) {
-          Button({ type: ButtonType.Normal }) {
-            Text(this.expressKeysOnRight ? '栏·右' : '栏·左')
-              .fontSize(11.5)
-              .fontColor('#D6DCE7')
-              .maxLines(1)
+            .height(28)
+            .padding({ left: 10, right: 10 })
+            .borderRadius(999)
+            .backgroundColor(!this.forceProportions ? '#28354E' : Color.Transparent)
+            .border({
+              width: !this.forceProportions ? 0.6 : 0,
+              color: '#30FFFFFF'
+            })
+            .scale({
+              x: this.pressedToolbarId === 'prop_off' ? 0.96 : 1,
+              y: this.pressedToolbarId === 'prop_off' ? 0.96 : 1
+            })
+            .animation(responsiveSpringAnimateParam(this.reduceMotion, 0.20, 0.92))
+            .onTouch((event: TouchEvent) => this.handleToolbarTouch('prop_off', event))
+            .onClick(() => {
+              if (this.forceProportions) {
+                this.getUIContext().animateTo(uiSpringAnimateParam(this.reduceMotion, 0.32, 1.0), () => {
+                  this.forceProportions = false;
+                });
+              }
+            })
           }
-          .height(28)
-          .padding({ left: 10, right: 10 })
+          .height(36)
+          .padding(4)
           .borderRadius(999)
-          .backgroundColor(this.pressedToolbarId === 'side' ? '#20FFFFFF' : Color.Transparent)
-          .scale({
-            x: this.pressedToolbarId === 'side' ? 0.96 : 1,
-            y: this.pressedToolbarId === 'side' ? 0.96 : 1
+          .backgroundColor('#B3141821')
+          .backgroundBlurStyle(BlurStyle.BACKGROUND_THIN, {
+            colorMode: ThemeColorMode.DARK,
+            adaptiveColor: AdaptiveColor.DEFAULT,
+            scale: 0.85
           })
-          .animation(responsiveSpringAnimateParam(this.reduceMotion, 0.18, 0.92))
-          .onTouch((event: TouchEvent) => this.handleToolbarTouch('side', event))
-          .onClick(() => {
-            this.releaseTransientExpressInputs();
-            this.profilePopoverOpen = false;
-            this.getUIContext().animateTo(uiSpringAnimateParam(this.reduceMotion, 0.32, 1.0), () => {
-              this.expressKeysOnRight = !this.expressKeysOnRight;
-            });
-          })
+          .border({ width: 0.6, color: '#16FFFFFF' })
+          .flexShrink(0)
+          .alignItems(VerticalAlign.Center)
 
+          // Pressure Curve Button Capsule
           Button({ type: ButtonType.Normal }) {
-            Text(this.expressKeysCollapsed ? '展开按键' : '收起')
-              .fontSize(11.5)
-              .fontColor(this.expressKeysCollapsed ? '#9DC0FF' : '#D6DCE7')
-              .maxLines(1)
-          }
-          .height(28)
-          .padding({ left: 10, right: 10 })
-          .borderRadius(999)
-          .backgroundColor(
-            this.pressedToolbarId === 'collapse'
-              ? '#20FFFFFF'
-              : (this.expressKeysCollapsed ? '#243554' : Color.Transparent)
-          )
-          .scale({
-            x: this.pressedToolbarId === 'collapse' ? 0.96 : 1,
-            y: this.pressedToolbarId === 'collapse' ? 0.96 : 1
-          })
-          .animation(responsiveSpringAnimateParam(this.reduceMotion, 0.18, 0.92))
-          .onTouch((event: TouchEvent) => this.handleToolbarTouch('collapse', event))
-          .onClick(() => {
-            this.releaseTransientExpressInputs();
-            this.profilePopoverOpen = false;
-            this.getUIContext().animateTo(uiSpringAnimateParam(this.reduceMotion, 0.32, 1.0), () => {
-              this.expressKeysCollapsed = !this.expressKeysCollapsed;
-            });
-          })
-
-          Button({ type: ButtonType.Normal }) {
-            Row({ space: 4 }) {
-              StudioGlyph({ name: 'settings', glyphSize: 12.5, color: '#9DC0FF' })
-              Text('自定义')
+            Row({ space: 5 }) {
+              Row()
+                .width(6)
+                .height(6)
+                .borderRadius(99)
+                .backgroundColor(this.pressureCurveConfig.mode === 'linear' ? '#6F798E' : '#3D82FF')
+              Text(`压感 · ${pressureCurveModeLabel(this.pressureCurveConfig.mode)}`)
                 .fontSize(11.5)
                 .fontWeight(FontWeight.Medium)
-                .fontColor('#9DC0FF')
+                .fontColor(this.pressureCurveConfig.mode === 'linear' ? '#D6DCE7' : '#9DC0FF')
                 .maxLines(1)
             }
           }
-          .height(28)
-          .padding({ left: 10, right: 10 })
+          .height(36)
+          .padding({ left: 11, right: 12 })
           .borderRadius(999)
-          .backgroundColor(this.pressedToolbarId === 'customize' ? '#24FFFFFF' : Color.Transparent)
+          .backgroundColor(
+            this.pressedToolbarId === 'pressure'
+              ? '#CC223659'
+              : (this.pressureCurveConfig.mode === 'linear' ? '#B3141821' : '#B31B2942')
+          )
+          .backgroundBlurStyle(BlurStyle.BACKGROUND_THIN, {
+            colorMode: ThemeColorMode.DARK,
+            adaptiveColor: AdaptiveColor.DEFAULT,
+            scale: 0.85
+          })
+          .border({
+            width: 0.6,
+            color: this.pressureCurveConfig.mode === 'linear' ? '#16FFFFFF' : '#4D60A5FA'
+          })
+          .flexShrink(0)
           .scale({
-            x: this.pressedToolbarId === 'customize' ? 0.96 : 1,
-            y: this.pressedToolbarId === 'customize' ? 0.96 : 1
+            x: this.pressedToolbarId === 'pressure' ? 0.96 : 1,
+            y: this.pressedToolbarId === 'pressure' ? 0.96 : 1
           })
           .animation(responsiveSpringAnimateParam(this.reduceMotion, 0.18, 0.92))
-          .onTouch((event: TouchEvent) => this.handleToolbarTouch('customize', event))
-          .onClick(() => this.openEditor(0, 'none'))
-        }
-        .height(36)
-        .padding(4)
-        .borderRadius(999)
-        .backgroundColor('#B3141821')
-        .backgroundBlurStyle(BlurStyle.BACKGROUND_THIN, {
-          colorMode: ThemeColorMode.DARK,
-          adaptiveColor: AdaptiveColor.DEFAULT,
-          scale: 0.85
-        })
-        .border({ width: 0.6, color: '#16FFFFFF' })
-        .flexShrink(0)
-        .alignItems(VerticalAlign.Center)
+          .onTouch((event: TouchEvent) => this.handleToolbarTouch('pressure', event))
+          .onClick(() => this.openPressureModal())
 
-        // Switch Back to Display Mode
-        Button({ type: ButtonType.Normal }) {
-          Row({ space: 5 }) {
-            StudioGlyph({ name: 'display', glyphSize: 13.5, color: '#D6E4FF' })
-            Text('切回副屏')
-              .fontSize(11.5)
-              .fontWeight(FontWeight.Medium)
-              .fontColor('#D6E4FF')
-              .maxLines(1)
+          // ExpressKeys Toolbar Capsule (Side + Collapse + Customize)
+          Row({ space: 2 }) {
+            Button({ type: ButtonType.Normal }) {
+              Text(this.expressKeysOnRight ? '栏·右' : '栏·左')
+                .fontSize(11.5)
+                .fontColor('#D6DCE7')
+                .maxLines(1)
+            }
+            .height(28)
+            .padding({ left: 10, right: 10 })
+            .borderRadius(999)
+            .backgroundColor(this.pressedToolbarId === 'side' ? '#20FFFFFF' : Color.Transparent)
+            .scale({
+              x: this.pressedToolbarId === 'side' ? 0.96 : 1,
+              y: this.pressedToolbarId === 'side' ? 0.96 : 1
+            })
+            .animation(responsiveSpringAnimateParam(this.reduceMotion, 0.18, 0.92))
+            .onTouch((event: TouchEvent) => this.handleToolbarTouch('side', event))
+            .onClick(() => {
+              this.releaseTransientExpressInputs();
+              this.profilePopoverOpen = false;
+              this.getUIContext().animateTo(uiSpringAnimateParam(this.reduceMotion, 0.32, 1.0), () => {
+                this.expressKeysOnRight = !this.expressKeysOnRight;
+              });
+            })
+
+            Button({ type: ButtonType.Normal }) {
+              Text(this.expressKeysCollapsed ? '展开按键' : '收起')
+                .fontSize(11.5)
+                .fontColor(this.expressKeysCollapsed ? '#9DC0FF' : '#D6DCE7')
+                .maxLines(1)
+            }
+            .height(28)
+            .padding({ left: 10, right: 10 })
+            .borderRadius(999)
+            .backgroundColor(
+              this.pressedToolbarId === 'collapse'
+                ? '#20FFFFFF'
+                : (this.expressKeysCollapsed ? '#243554' : Color.Transparent)
+            )
+            .scale({
+              x: this.pressedToolbarId === 'collapse' ? 0.96 : 1,
+              y: this.pressedToolbarId === 'collapse' ? 0.96 : 1
+            })
+            .animation(responsiveSpringAnimateParam(this.reduceMotion, 0.18, 0.92))
+            .onTouch((event: TouchEvent) => this.handleToolbarTouch('collapse', event))
+            .onClick(() => {
+              this.releaseTransientExpressInputs();
+              this.profilePopoverOpen = false;
+              this.getUIContext().animateTo(uiSpringAnimateParam(this.reduceMotion, 0.32, 1.0), () => {
+                this.expressKeysCollapsed = !this.expressKeysCollapsed;
+              });
+            })
+
+            Button({ type: ButtonType.Normal }) {
+              Row({ space: 4 }) {
+                StudioGlyph({ name: 'settings', glyphSize: 12.5, color: '#9DC0FF' })
+                Text('自定义')
+                  .fontSize(11.5)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor('#9DC0FF')
+                  .maxLines(1)
+              }
+            }
+            .height(28)
+            .padding({ left: 10, right: 10 })
+            .borderRadius(999)
+            .backgroundColor(this.pressedToolbarId === 'customize' ? '#24FFFFFF' : Color.Transparent)
+            .scale({
+              x: this.pressedToolbarId === 'customize' ? 0.96 : 1,
+              y: this.pressedToolbarId === 'customize' ? 0.96 : 1
+            })
+            .animation(responsiveSpringAnimateParam(this.reduceMotion, 0.18, 0.92))
+            .onTouch((event: TouchEvent) => this.handleToolbarTouch('customize', event))
+            .onClick(() => this.openEditor(0, 'none'))
           }
+          .height(36)
+          .padding(4)
+          .borderRadius(999)
+          .backgroundColor('#B3141821')
+          .backgroundBlurStyle(BlurStyle.BACKGROUND_THIN, {
+            colorMode: ThemeColorMode.DARK,
+            adaptiveColor: AdaptiveColor.DEFAULT,
+            scale: 0.85
+          })
+          .border({ width: 0.6, color: '#16FFFFFF' })
+          .flexShrink(0)
+          .alignItems(VerticalAlign.Center)
+
+          // Switch Back to Display Mode
+          Button({ type: ButtonType.Normal }) {
+            Row({ space: 5 }) {
+              StudioGlyph({ name: 'display', glyphSize: 13.5, color: '#D6E4FF' })
+              Text('切回副屏')
+                .fontSize(11.5)
+                .fontWeight(FontWeight.Medium)
+                .fontColor('#D6E4FF')
+                .maxLines(1)
+            }
+          }
+          .height(36)
+          .padding({ left: 12, right: 13 })
+          .borderRadius(999)
+          .backgroundColor(this.pressedToolbarId === 'display' ? '#CC223659' : '#B3182438')
+          .backgroundBlurStyle(BlurStyle.BACKGROUND_THIN, {
+            colorMode: ThemeColorMode.DARK,
+            adaptiveColor: AdaptiveColor.DEFAULT,
+            scale: 0.85
+          })
+          .border({ width: 0.6, color: '#385C92FF' })
+          .flexShrink(0)
+          .scale({
+            x: this.pressedToolbarId === 'display' ? 0.96 : 1,
+            y: this.pressedToolbarId === 'display' ? 0.96 : 1
+          })
+          .animation(responsiveSpringAnimateParam(this.reduceMotion, 0.18, 0.92))
+          .onTouch((event: TouchEvent) => this.handleToolbarTouch('display', event))
+          .onClick(() => {
+            this.releaseAllInputs();
+            this.onSwitchToDisplay();
+          })
         }
-        .height(36)
-        .padding({ left: 12, right: 13 })
-        .borderRadius(999)
-        .backgroundColor(this.pressedToolbarId === 'display' ? '#CC223659' : '#B3182438')
-        .backgroundBlurStyle(BlurStyle.BACKGROUND_THIN, {
-          colorMode: ThemeColorMode.DARK,
-          adaptiveColor: AdaptiveColor.DEFAULT,
-          scale: 0.85
-        })
-        .border({ width: 0.6, color: '#385C92FF' })
-        .flexShrink(0)
-        .scale({
-          x: this.pressedToolbarId === 'display' ? 0.96 : 1,
-          y: this.pressedToolbarId === 'display' ? 0.96 : 1
-        })
-        .animation(responsiveSpringAnimateParam(this.reduceMotion, 0.18, 0.92))
-        .onTouch((event: TouchEvent) => this.handleToolbarTouch('display', event))
-        .onClick(() => {
-          this.releaseAllInputs();
-          this.onSwitchToDisplay();
-        })
+        .alignItems(VerticalAlign.Center)
       }
-      .flexShrink(0)
-      .alignItems(VerticalAlign.Center)
+      .scrollable(ScrollDirection.Horizontal)
+      .scrollBar(BarState.Off)
+      .flexShrink(1)
     }
     .width('100%')
     .alignItems(VerticalAlign.Center)
@@ -1381,6 +1496,9 @@ export struct DrawingTabletView {
       }
     })
     .onTouch((event: TouchEvent) => {
+      if (this.pressureModalOpen || this.editorOpen) {
+        return;
+      }
       this.penRouter.handleTouchEvent(
         event,
         this.activeSurfaceRect(),
@@ -1391,6 +1509,9 @@ export struct DrawingTabletView {
       );
     })
     .onHover((isHover: boolean, event: HoverEvent) => {
+      if (this.pressureModalOpen || this.editorOpen) {
+        return;
+      }
       this.penRouter.handleHover(
         isHover,
         event,
@@ -1402,6 +1523,9 @@ export struct DrawingTabletView {
       );
     })
     .onHoverMove((event: HoverEvent) => {
+      if (this.pressureModalOpen || this.editorOpen) {
+        return;
+      }
       this.penRouter.handleHoverMove(
         event,
         this.activeSurfaceRect(),
@@ -1440,7 +1564,7 @@ export struct DrawingTabletView {
       })
       .backgroundColor('#07090D')
 
-      if (this.profilePopoverOpen && !this.expressKeysCollapsed && !this.editorOpen) {
+      if (this.profilePopoverOpen && !this.expressKeysCollapsed && !this.editorOpen && !this.pressureModalOpen) {
         this.profileQuickPopover()
       }
 
@@ -1456,11 +1580,28 @@ export struct DrawingTabletView {
           onClose: () => {
             this.editorOpen = false;
             this.editorInitialAction = 'none';
+            this.notifyModalOpenState();
           }
         })
           .width('100%')
           .height('100%')
           .zIndex(10)
+      }
+
+      if (this.pressureModalOpen) {
+        PressureCurveModal({
+          config: this.pressureCurveConfig,
+          onChangeConfig: (next: PressureCurveConfig) => {
+            this.applyPressureCurveConfig(next);
+          },
+          onClose: () => {
+            this.pressureModalOpen = false;
+            this.notifyModalOpenState();
+          }
+        })
+          .width('100%')
+          .height('100%')
+          .zIndex(11)
       }
     }
     .width('100%')

@@ -4,6 +4,12 @@ import {
   uiSpringAnimateParam
 } from '../deskmate/Motion';
 import {
+  createDefaultPressureCurveConfig,
+  formatPressureCurveSummary,
+  PressureCurveConfig,
+  pressureCurveModeLabel
+} from '../deskmate/PressureCurve';
+import {
   CODEC_OPTIONS,
   CodecOption,
   DEFAULT_TRACKPAD_SCROLL_SPEED,
@@ -63,6 +69,7 @@ export struct SettingsView {
   @Prop appVersionName: string = '';
   @Prop appVersionCode: number = 0;
   @Prop appBundleName: string = '';
+  @Prop pressureCurveConfig: PressureCurveConfig = createDefaultPressureCurveConfig();
   @StorageProp(REDUCE_MOTION_STORAGE_KEY) private reduceMotion: boolean = false;
 
   @State private settingsCategory: SettingsCategory = 'video';
@@ -87,6 +94,7 @@ export struct SettingsView {
   onReconnect: () => void = () => {};
   onOpenDiagnostics: () => void = () => {};
   onReconnectUsb: () => void = () => {};
+  onOpenPressureCurve: () => void = () => {};
 
   private toggleMobileCategory(id: SettingsCategory): void {
     this.getUIContext().animateTo(uiSpringAnimateParam(this.reduceMotion, 0.30, 1.0), () => {
@@ -898,6 +906,73 @@ export struct SettingsView {
   }
 
   @Builder
+  private stylusSettingsCard() {
+    Column({ space: 6 }) {
+      Text('数位笔与手写笔')
+        .fontSize(12)
+        .fontWeight(FontWeight.Medium)
+        .fontColor($r('app.color.dm_ink_muted'))
+        .padding({ left: 6, top: 4 })
+
+      Column({ space: 0 }) {
+        Button({ type: ButtonType.Normal }) {
+          Row({ space: 12 }) {
+            Column({ space: 3 }) {
+              Text('压感曲线')
+                .fontSize(14)
+                .fontWeight(FontWeight.Medium)
+                .fontColor($r('app.color.dm_ink'))
+              Text(formatPressureCurveSummary(this.pressureCurveConfig))
+                .fontSize(12)
+                .fontFeature('"tnum" 1')
+                .fontColor($r('app.color.dm_ink_secondary'))
+                .maxLines(2)
+            }
+            .alignItems(HorizontalAlign.Start)
+            .layoutWeight(1)
+
+            Text(pressureCurveModeLabel(this.pressureCurveConfig.mode))
+              .fontSize(11.5)
+              .fontWeight(FontWeight.Medium)
+              .fontColor($r('app.color.dm_accent'))
+              .padding({ left: 9, right: 9, top: 4, bottom: 4 })
+              .backgroundColor($r('app.color.dm_accent_soft'))
+              .border({ width: 0.8, color: $r('app.color.dm_accent_border') })
+              .borderRadius(999)
+
+            Text('试笔')
+              .fontSize(12)
+              .fontColor($r('app.color.dm_ink_secondary'))
+
+            this.settingsRightChevron()
+          }
+          .width('100%')
+          .alignItems(VerticalAlign.Center)
+          .padding({ left: 16, right: 16, top: 14, bottom: 14 })
+        }
+        .width('100%')
+        .stateStyles({
+          normal: {
+            .backgroundColor(Color.Transparent)
+          },
+          pressed: {
+            .backgroundColor($r('app.color.dm_subtle'))
+          }
+        })
+        .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.99 })
+        .onClick(() => this.onOpenPressureCurve())
+      }
+      .width('100%')
+      .backgroundColor($r('app.color.dm_surface'))
+      .border({ width: 0.8, color: $r('app.color.dm_hairline') })
+      .borderRadius(18)
+      .clip(true)
+    }
+    .width('100%')
+    .alignItems(HorizontalAlign.Start)
+  }
+
+  @Builder
   private perfSettingsCard() {
     Column({ space: 0 }) {
       Row({ space: 12 }) {
@@ -1063,6 +1138,7 @@ export struct SettingsView {
               this.displaySettingsCard()
             } else if (this.settingsCategory === 'input') {
               this.inputSettingsCard()
+              this.stylusSettingsCard()
             } else if (this.settingsCategory === 'perf') {
               this.perfSettingsCard()
             } else {
@@ -1149,7 +1225,11 @@ export struct SettingsView {
                 } else if (cat.id === 'display') {
                   this.displaySettingsCard()
                 } else if (cat.id === 'input') {
-                  this.inputSettingsCard()
+                  Column({ space: 10 }) {
+                    this.inputSettingsCard()
+                    this.stylusSettingsCard()
+                  }
+                  .width('100%')
                 } else if (cat.id === 'perf') {
                   this.perfSettingsCard()
                 } else {

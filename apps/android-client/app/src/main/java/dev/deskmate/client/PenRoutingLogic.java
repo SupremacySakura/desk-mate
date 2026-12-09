@@ -78,6 +78,7 @@ final class PenRoutingLogic {
     private float lastNormY = 0.5f;
     private boolean softwareEraser;
     private boolean softwareBarrelSecondary;
+    private final PressureCurve pressureCurve = new PressureCurve();
 
     static float clamp01(float value) {
         if (!Float.isFinite(value)) {
@@ -191,6 +192,29 @@ final class PenRoutingLogic {
 
     boolean isSoftwareBarrelSecondaryEnabled() {
         return softwareBarrelSecondary;
+    }
+
+    void setPressureCurveConfig(PressureCurve.Config config) {
+        pressureCurve.setConfig(config);
+    }
+
+    void setPressureCurveConfigJson(String rawJson) {
+        pressureCurve.setConfigJson(rawJson);
+    }
+
+    PressureCurve.Config getPressureCurveConfig() {
+        return pressureCurve.getConfig();
+    }
+
+    float evaluatePressure(float rawPressure) {
+        return pressureCurve.evaluate(rawPressure);
+    }
+
+    float mapTouchPressure(int phase, float rawPressure) {
+        if (phase == PEN_PHASE_DOWN || phase == PEN_PHASE_MOVE) {
+            return pressureCurve.evaluate(rawPressure);
+        }
+        return 0f;
     }
 
     boolean isPenInRange() {

@@ -31,6 +31,18 @@ final class PenInputRouter {
         return logic.isSoftwareBarrelSecondaryEnabled();
     }
 
+    void setPressureCurveConfig(PressureCurve.Config config) {
+        logic.setPressureCurveConfig(config);
+    }
+
+    void setPressureCurveConfigJson(String rawJson) {
+        logic.setPressureCurveConfigJson(rawJson);
+    }
+
+    PressureCurve.Config getPressureCurveConfig() {
+        return logic.getPressureCurveConfig();
+    }
+
     boolean shouldSuppressFingerTouch(long uptimeMs) {
         return logic.shouldSuppressFingerTouch(uptimeMs);
     }
@@ -128,7 +140,8 @@ final class PenInputRouter {
                 final float hy = event.getHistoricalY(pointerIndex, h);
                 final float nx = PenRoutingLogic.normalizeCoord(hx, surfaceRect.left, surfaceRect.width);
                 final float ny = PenRoutingLogic.normalizeCoord(hy, surfaceRect.top, surfaceRect.height);
-                final float pressure = PenRoutingLogic.clamp01(event.getHistoricalPressure(pointerIndex, h));
+                final float pressure = logic.mapTouchPressure(
+                    phase, PenRoutingLogic.clamp01(event.getHistoricalPressure(pointerIndex, h)));
                 final float tiltRad = event.getHistoricalAxisValue(MotionEvent.AXIS_TILT, pointerIndex, h);
                 final float orientRad = event.getHistoricalAxisValue(MotionEvent.AXIS_ORIENTATION, pointerIndex, h);
                 final PenRoutingLogic.TiltXY tilt = PenRoutingLogic.androidTiltToTiltXY(tiltRad, orientRad);
@@ -146,6 +159,7 @@ final class PenInputRouter {
         final float nx = PenRoutingLogic.normalizeCoord(localX, surfaceRect.left, surfaceRect.width);
         final float ny = PenRoutingLogic.normalizeCoord(localY, surfaceRect.top, surfaceRect.height);
         final float rawPressure = isTipDown ? PenRoutingLogic.clamp01(event.getPressure(pointerIndex)) : 0f;
+        final float mappedPressure = logic.mapTouchPressure(phase, rawPressure);
         final PenRoutingLogic.TiltXY tilt = PenRoutingLogic.androidTiltToTiltXY(
             event.getAxisValue(MotionEvent.AXIS_TILT, pointerIndex),
             event.getAxisValue(MotionEvent.AXIS_ORIENTATION, pointerIndex));
@@ -154,7 +168,7 @@ final class PenInputRouter {
         logic.onPenPhaseTransition(phase, nowMs);
         if (nativeHandle != 0L) {
             NativeBridge.sendPenInput(
-                nativeHandle, phase, flags, nx, ny, rawPressure, tilt.tiltX, tilt.tiltY, 0f);
+                nativeHandle, phase, flags, nx, ny, mappedPressure, tilt.tiltX, tilt.tiltY, 0f);
         }
 
         if (onFeedback != null) {
@@ -164,7 +178,7 @@ final class PenInputRouter {
                 logic.isPenDown(),
                 localX,
                 localY,
-                logic.isPenDown() ? rawPressure : 0f,
+                logic.isPenDown() ? mappedPressure : 0f,
                 isEraser));
         }
         return true;

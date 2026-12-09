@@ -50,6 +50,7 @@ final class DrawingTabletView extends FrameLayout {
         void onReturnHome();
         void onSwitchToDisplay();
         void onConfigChanged(String configJson);
+        void onPressureCurveConfigChanged(String configJson);
         void onForceProportionsChanged(boolean forceProportions);
         void onExpressKeysOnRightChanged(boolean expressKeysOnRight);
         void onExpressKeysCollapsedChanged(boolean expressKeysCollapsed);
@@ -73,11 +74,13 @@ final class DrawingTabletView extends FrameLayout {
     private boolean expressKeysOnRight;
     private boolean expressKeysCollapsed;
     private TabletExpressKeys.Config expressKeysConfig = TabletExpressKeys.createDefaultConfig();
+    private PressureCurve.Config pressureCurveConfig = PressureCurve.createDefaultConfig();
 
     private boolean softwareEraser;
     private boolean editMode;
     private boolean profilePopoverOpen;
     private boolean editorOpen;
+    private boolean pressureModalOpen;
     private boolean isDisposed;
     private long workspaceTransitionUntilMs;
 
@@ -121,6 +124,7 @@ final class DrawingTabletView extends FrameLayout {
     private final TabletCanvasView canvasView;
     private final FrameLayout popoverHost;
     private final ExpressKeysEditorModal editorModal;
+    private final PressureCurveModal pressureCurveModal;
 
     // Toolbar views updated dynamically
     private View statusDotView;
@@ -128,6 +132,9 @@ final class DrawingTabletView extends FrameLayout {
     private TextView targetResView;
     private TextView propOnBtn;
     private TextView propOffBtn;
+    private LinearLayout pressureBtnView;
+    private View pressureDotView;
+    private TextView pressureLabelView;
     private TextView sideToggleBtn;
     private TextView collapseToggleBtn;
 
@@ -210,15 +217,32 @@ final class DrawingTabletView extends FrameLayout {
         addView(editorModal, new FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
+        pressureCurveModal = new PressureCurveModal(context, new PressureCurveModal.Callbacks() {
+            @Override
+            public void onChangeConfig(PressureCurve.Config next) {
+                applyPressureCurveConfig(next);
+            }
+
+            @Override
+            public void onClose() {
+                closePressureModal();
+            }
+        });
+        pressureCurveModal.setVisibility(View.GONE);
+        addView(pressureCurveModal, new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
         layoutWorkspaceChildren(false);
         rebuildSidebarSlots();
         syncToolbarVisuals();
     }
 
-    void loadPreferences(String configJson, boolean proportions,
+    void loadPreferences(String configJson, String pressureCurveJson, boolean proportions,
                          boolean onRight, boolean collapsed) {
         if (isDisposed) return;
         this.expressKeysConfig = TabletExpressKeys.parseConfigJson(configJson);
+        this.pressureCurveConfig = PressureCurve.parseConfigJson(pressureCurveJson);
+        this.penRouter.setPressureCurveConfig(this.pressureCurveConfig);
         this.forceProportions = proportions;
         this.expressKeysOnRight = onRight;
         this.expressKeysCollapsed = collapsed;
@@ -226,6 +250,13 @@ final class DrawingTabletView extends FrameLayout {
         rebuildSidebarSlots();
         syncToolbarVisuals();
         canvasView.syncTargetRect(false);
+    }
+
+    void setPressureCurveConfig(PressureCurve.Config cfg) {
+        if (isDisposed) return;
+        this.pressureCurveConfig = PressureCurve.cloneConfig(cfg);
+        this.penRouter.setPressureCurveConfig(this.pressureCurveConfig);
+        syncToolbarVisuals();
     }
 
     void updateState(String hostName, String hostOs, String handshakeHostOs,
@@ -276,6 +307,9 @@ final class DrawingTabletView extends FrameLayout {
         if (editorOpen) {
             editorModal.closeModal();
         }
+        if (pressureModalOpen) {
+            pressureCurveModal.closeModal();
+        }
         releaseAllInputs();
         canvasView.clearPenFeedback();
     }
@@ -288,12 +322,17 @@ final class DrawingTabletView extends FrameLayout {
             editorOpen = false;
             editorModal.setVisibility(View.GONE);
         }
+        if (pressureModalOpen) {
+            pressureModalOpen = false;
+            pressureCurveModal.setVisibility(View.GONE);
+        }
         workspaceTransitionUntilMs = 0L;
         isDisposed = true;
         nativeHandle = 0L;
         handler.removeCallbacksAndMessages(null);
         canvasView.dispose();
         editorModal.dispose();
+        pressureCurveModal.dispose();
     }
 
     @Override
@@ -312,11 +351,16 @@ final class DrawingTabletView extends FrameLayout {
             canvasView.dispose();
             canvasView.clearPenFeedback();
             editorModal.dispose();
+            pressureCurveModal.dispose();
         }
         super.onDetachedFromWindow();
     }
 
     boolean handleBackPressed() {
+        if (pressureModalOpen) {
+            pressureCurveModal.closeModal();
+            return true;
+        }
         if (editorOpen) {
             editorModal.closeModal();
             return true;
@@ -384,6 +428,36 @@ final class DrawingTabletView extends FrameLayout {
         editorOpen = false;
         editorModal.setVisibility(View.GONE);
         rebuildSidebarSlots();
+        syncToolbarVisuals();
+    }
+
+    private void applyPressureCurveConfig(PressureCurve.Config next) {
+        this.pressureCurveConfig = PressureCurve.cloneConfig(next);
+        this.penRouter.setPressureCurveConfig(this.pressureCurveConfig);
+        syncToolbarVisuals();
+        if (callbacks != null) {
+            callbacks.onPressureCurveConfigChanged(PressureCurve.serializeConfig(this.pressureCurveConfig));
+        }
+    }
+
+    private void openPressureModal() {
+        if (isDisposed || nativeHandle == 0L) return;
+        releaseTransientExpressInputs();
+        penRouter.cancelIfActive(nativeHandle, true, canvasView::onPenFeedback);
+        canvasView.clearPenFeedback();
+        closeProfilePopover();
+        editMode = false;
+        syncSidebarHeaderFooterVisuals();
+        refreshAllSlotVisuals();
+        canvasView.invalidate();
+
+        pressureModalOpen = true;
+        pressureCurveModal.open(pressureCurveConfig);
+    }
+
+    private void closePressureModal() {
+        pressureModalOpen = false;
+        pressureCurveModal.setVisibility(View.GONE);
         syncToolbarVisuals();
     }
 
@@ -887,6 +961,27 @@ final class DrawingTabletView extends FrameLayout {
         psLp.rightMargin = dp(8f);
         rightCluster.addView(propSeg, psLp);
 
+        // Pressure Curve Button Capsule
+        pressureBtnView = new LinearLayout(ctx);
+        pressureBtnView.setOrientation(LinearLayout.HORIZONTAL);
+        pressureBtnView.setGravity(Gravity.CENTER_VERTICAL);
+        pressureBtnView.setPadding(dp(11f), 0, dp(12f), 0);
+        pressureDotView = new View(ctx);
+        final LinearLayout.LayoutParams pDotLp = new LinearLayout.LayoutParams(dp(6f), dp(6f));
+        pDotLp.rightMargin = dp(5f);
+        pressureBtnView.addView(pressureDotView, pDotLp);
+        pressureLabelView = new TextView(ctx);
+        pressureLabelView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        pressureLabelView.setTypeface(Typeface.DEFAULT_BOLD);
+        pressureLabelView.setMaxLines(1);
+        pressureBtnView.addView(pressureLabelView);
+        UiModels.attachPressScale(pressureBtnView);
+        pressureBtnView.setOnClickListener(v -> openPressureModal());
+        final LinearLayout.LayoutParams pcLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, dp(36f));
+        pcLp.rightMargin = dp(8f);
+        rightCluster.addView(pressureBtnView, pcLp);
+
         // ExpressKeys Toolbar Capsule (Side + Collapse + Customize)
         final LinearLayout keysSeg = new LinearLayout(ctx);
         keysSeg.setOrientation(LinearLayout.HORIZONTAL);
@@ -1012,6 +1107,18 @@ final class DrawingTabletView extends FrameLayout {
         propOffBtn.setBackground(StudioDrawables.pill(
             ctx, !forceProportions ? 0xFF28354E : Color.TRANSPARENT,
             !forceProportions ? 0x30FFFFFF : Color.TRANSPARENT, !forceProportions ? 0.6f : 0f));
+
+        final boolean isLinearCurve = PressureCurve.MODE_LINEAR.equals(pressureCurveConfig.mode);
+        pressureDotView.setBackground(StudioDrawables.circleDot(
+            isLinearCurve ? 0xFF6F798E : 0xFF3D82FF));
+        UiModels.setTextIfChanged(
+            pressureLabelView, "压感 · " + PressureCurve.modeLabel(pressureCurveConfig.mode));
+        pressureLabelView.setTextColor(isLinearCurve ? 0xFFD6DCE7 : 0xFF9DC0FF);
+        pressureBtnView.setBackground(StudioDrawables.pill(
+            ctx,
+            isLinearCurve ? 0xB3141821 : 0xB31B2942,
+            isLinearCurve ? 0x16FFFFFF : 0x4D60A5FA,
+            0.6f));
 
         sideToggleBtn.setText(expressKeysOnRight ? "栏·右" : "栏·左");
         sideToggleBtn.setTextColor(0xFFD6DCE7);
@@ -1730,7 +1837,8 @@ final class DrawingTabletView extends FrameLayout {
 
         @Override
         public boolean onTouchEvent(MotionEvent event) {
-            if (isDisposed || nativeHandle == 0L || getWidth() <= 0 || getHeight() <= 0) {
+            if (isDisposed || nativeHandle == 0L || pressureModalOpen || editorOpen
+                    || getWidth() <= 0 || getHeight() <= 0) {
                 return false;
             }
             penRouter.handleTouchEvent(
@@ -1740,7 +1848,8 @@ final class DrawingTabletView extends FrameLayout {
 
         @Override
         public boolean onHoverEvent(MotionEvent event) {
-            if (isDisposed || nativeHandle == 0L || getWidth() <= 0 || getHeight() <= 0) {
+            if (isDisposed || nativeHandle == 0L || pressureModalOpen || editorOpen
+                    || getWidth() <= 0 || getHeight() <= 0) {
                 return false;
             }
             return penRouter.handleHoverEvent(

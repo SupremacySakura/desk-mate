@@ -1,4 +1,8 @@
 import native from 'libdeskmate_device.so';
+import {
+  PressureCurve,
+  PressureCurveConfig
+} from './PressureCurve';
 
 export const PEN_PHASE_HOVER_ENTER: number = 1;
 export const PEN_PHASE_HOVER_MOVE: number = 2;
@@ -103,6 +107,19 @@ export class PenInputRouter {
   private lastNormY: number = 0.5;
   private softwareEraser: boolean = false;
   private softwareBarrelSecondary: boolean = false;
+  private pressureCurve: PressureCurve = new PressureCurve();
+
+  setPressureCurveConfig(config: PressureCurveConfig): void {
+    this.pressureCurve.setConfig(config);
+  }
+
+  setPressureCurveConfigJson(rawJson: string): void {
+    this.pressureCurve.setConfigJson(rawJson);
+  }
+
+  getPressureCurveConfig(): PressureCurveConfig {
+    return this.pressureCurve.getConfig();
+  }
 
   setSoftwareEraser(enabled: boolean): void {
     this.softwareEraser = enabled;
@@ -145,8 +162,7 @@ export class PenInputRouter {
     this.lastNormY = ny;
 
     const isRubber: boolean = isRubberSourceTool(event.sourceTool) || this.softwareEraser;
-    const rawPressure: number = event.pressure !== undefined ? event.pressure : 0.5;
-    const pressure: number = clamp01(rawPressure);
+    const rawPressure: number = clamp01(event.pressure !== undefined ? event.pressure : 0.5);
     const tiltX: number = clampRange(event.tiltX !== undefined ? event.tiltX : 0, -90, 90);
     const tiltY: number = clampRange(event.tiltY !== undefined ? event.tiltY : 0, -90, 90);
     const rawTwist: number = event.rollAngle !== undefined ? event.rollAngle : 0;
@@ -184,12 +200,17 @@ export class PenInputRouter {
       this.penInRange = false;
     }
 
+    const mappedPressure: number =
+      (phase === PEN_PHASE_DOWN || phase === PEN_PHASE_MOVE)
+        ? this.pressureCurve.evaluate(rawPressure)
+        : 0;
+
     native.sendPenInput(
       phase,
       flags,
       nx,
       ny,
-      (phase === PEN_PHASE_DOWN || phase === PEN_PHASE_MOVE) ? pressure : 0,
+      mappedPressure,
       tiltX,
       tiltY,
       twist
@@ -201,7 +222,7 @@ export class PenInputRouter {
         inContact: this.penDown,
         xVp: localX,
         yVp: localY,
-        pressure: this.penDown ? pressure : 0,
+        pressure: this.penDown ? mappedPressure : 0,
         eraser: isRubber
       });
     }

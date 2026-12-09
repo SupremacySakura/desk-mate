@@ -91,6 +91,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private boolean hadActiveFingerContacts;
     private KeyboardTrackpadView keyboardTrackpadView;
     private DrawingTabletView drawingTabletView;
+    private PressureCurveModal settingsPressureCurveModal;
+    private PressureCurve.Config pressureCurveConfig = PressureCurve.createDefaultConfig();
     private final HomeSection homeSection = new HomeSection();
     private final SettingsSection settingsSection = new SettingsSection();
     private final DiagnosticsSection diagnosticsSection = new DiagnosticsSection();
@@ -296,6 +298,10 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         trackpadScrollSpeed = UiModels.normalizeTrackpadScrollSpeed(
             prefs.getFloat(KEY_TRACKPAD_SCROLL_SPEED, UiModels.DEFAULT_TRACKPAD_SCROLL_SPEED));
         recentHostsJson = prefs.getString(KEY_RECENT_HOSTS, "[]");
+        pressureCurveConfig = PressureCurve.parseConfigJson(
+            prefs.getString(PressureCurve.STORAGE_KEY_CONFIG, ""));
+        displayPenInputRouter.setPressureCurveConfig(pressureCurveConfig);
+        settingsSection.setPressureCurveConfig(pressureCurveConfig);
 
         isPhone = DeviceLayout.isPhoneDevice(this);
         compactLayout = DeviceLayout.isCompactLayout(this);
@@ -391,6 +397,11 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 }
 
                 @Override
+                public void onPressureCurveConfigChanged(String configJson) {
+                    applyPressureCurveConfig(PressureCurve.parseConfigJson(configJson));
+                }
+
+                @Override
                 public void onForceProportionsChanged(boolean forceProportions) {
                     prefs.edit().putBoolean(
                         TabletExpressKeys.STORAGE_KEY_PROPORTIONS, forceProportions).apply();
@@ -410,6 +421,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             });
         drawingTabletView.loadPreferences(
             prefs.getString(TabletExpressKeys.STORAGE_KEY_CONFIG, ""),
+            prefs.getString(PressureCurve.STORAGE_KEY_CONFIG, ""),
             prefs.getBoolean(TabletExpressKeys.STORAGE_KEY_PROPORTIONS, true),
             prefs.getBoolean(TabletExpressKeys.STORAGE_KEY_ON_RIGHT, false),
             prefs.getBoolean(TabletExpressKeys.STORAGE_KEY_COLLAPSED, false));
@@ -508,6 +520,10 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             }
             sendReleaseAllAndCancel();
         }
+        if (settingsPressureCurveModal != null
+                && settingsPressureCurveModal.getVisibility() == View.VISIBLE) {
+            settingsPressureCurveModal.closeModal();
+        }
         super.onPause();
     }
 
@@ -561,6 +577,11 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     @Override
     @SuppressWarnings("deprecation")
     public void onBackPressed() {
+        if (settingsPressureCurveModal != null
+                && settingsPressureCurveModal.getVisibility() == View.VISIBLE) {
+            settingsPressureCurveModal.closeModal();
+            return;
+        }
         if (page == UiModels.Page.DIAGNOSTICS) {
             navigate(diagnosticsReturnPage);
             return;
@@ -1412,6 +1433,10 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         final boolean enteringTablet =
             (page != UiModels.Page.DRAWING_TABLET && target == UiModels.Page.DRAWING_TABLET);
         controlsExpanded = false;
+        if (settingsPressureCurveModal != null
+                && settingsPressureCurveModal.getVisibility() == View.VISIBLE) {
+            settingsPressureCurveModal.closeModal();
+        }
         if (leavingDisplay) {
             handler.removeCallbacks(autoRotateReconnect);
             sessionPortraitOverride = null;
@@ -2139,7 +2164,51 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 diagnosticsReturnPage = UiModels.Page.SETTINGS;
                 navigate(UiModels.Page.DIAGNOSTICS);
             }
+
+            @Override
+            public void onOpenPressureCurve() {
+                openSettingsPressureCurveModal();
+            }
         };
+    }
+
+    private void applyPressureCurveConfig(PressureCurve.Config next) {
+        pressureCurveConfig = PressureCurve.cloneConfig(next);
+        prefs.edit().putString(
+            PressureCurve.STORAGE_KEY_CONFIG,
+            PressureCurve.serializeConfig(pressureCurveConfig)).apply();
+        displayPenInputRouter.setPressureCurveConfig(pressureCurveConfig);
+        settingsSection.setPressureCurveConfig(pressureCurveConfig);
+        if (drawingTabletView != null) {
+            drawingTabletView.setPressureCurveConfig(pressureCurveConfig);
+        }
+    }
+
+    private void openSettingsPressureCurveModal() {
+        if (settingsPressureCurveModal == null && rootView instanceof ViewGroup) {
+            settingsPressureCurveModal = new PressureCurveModal(this, new PressureCurveModal.Callbacks() {
+                @Override
+                public void onChangeConfig(PressureCurve.Config next) {
+                    applyPressureCurveConfig(next);
+                }
+
+                @Override
+                public void onClose() {
+                    if (settingsPressureCurveModal != null) {
+                        settingsPressureCurveModal.setVisibility(View.GONE);
+                    }
+                }
+            });
+            settingsPressureCurveModal.setVisibility(View.GONE);
+            ((ViewGroup) rootView).addView(
+                settingsPressureCurveModal,
+                new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT));
+        }
+        if (settingsPressureCurveModal != null) {
+            settingsPressureCurveModal.open(pressureCurveConfig);
+        }
     }
 
     private boolean hasPendingReconnectChange() {
@@ -2659,6 +2728,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         }
         if (drawingTabletView != null) {
             drawingTabletView.dispose();
+        }
+        if (settingsPressureCurveModal != null) {
+            settingsPressureCurveModal.dispose();
         }
         if (displayManager != null) {
             displayManager.unregisterDisplayListener(displayListener);
