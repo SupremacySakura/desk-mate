@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cmath>
@@ -13,12 +14,15 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
+#include <sstream>
 #include <thread>
 #include <utility>
 #include <vector>
 
 #ifdef _WIN32
 #include <windows.h>
+#include <shellapi.h>
 #include <winhttp.h>
 #ifndef WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY
 #define WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY 4
@@ -52,7 +56,8 @@ bool ends_with_str(const std::string& s, const char* suffix) {
 }
 
 bool is_legacy_app_dir_filename(const std::string& lower_name) {
-  if (starts_with_str(lower_name, "deskmate") &&
+  if ((starts_with_str(lower_name, "deskmate") ||
+       starts_with_str(lower_name, "桌伴副屏")) &&
       (ends_with_str(lower_name, ".old") || ends_with_str(lower_name, ".bak"))) {
     return true;
   }
@@ -305,7 +310,24 @@ bool run_hidden_command(const std::wstring& cmdline, DWORD& exit_code) {
 }
 
 std::wstring quote_arg(const std::wstring& arg) {
-  return L"\"" + arg + L"\"";
+  std::wstring out = L"\"";
+  std::size_t pending_backslashes = 0;
+  for (wchar_t ch : arg) {
+    if (ch == L'\\') {
+      ++pending_backslashes;
+    } else if (ch == L'"') {
+      out.append(pending_backslashes * 2 + 1, L'\\');
+      out.push_back(L'"');
+      pending_backslashes = 0;
+    } else {
+      out.append(pending_backslashes, L'\\');
+      out.push_back(ch);
+      pending_backslashes = 0;
+    }
+  }
+  out.append(pending_backslashes * 2, L'\\');
+  out.push_back(L'"');
+  return out;
 }
 
 bool extract_zip_archive(const std::filesystem::path& zip_path,
@@ -377,6 +399,86 @@ bool validate_pe_executable(const std::filesystem::path& exe_path) {
   char hdr[2]{};
   in.read(hdr, 2);
   return in.gcount() == 2 && hdr[0] == 'M' && hdr[1] == 'Z';
+}
+
+bool apply_extracted_update_to_dir(const std::filesystem::path& extract_dir,
+                                   const std::filesystem::path& new_exe,
+                                   const std::filesystem::path& install_dir,
+                                   const std::filesystem::path& target_exe,
+                                   const std::string& version,
+                                   bool schedule_reboot_delete_backup,
+                                   std::string& error_out) {
+  const std::filesystem::path backup_exe(target_exe.wstring() + L".old");
+
+  DeleteFileW(backup_exe.c_str());
+  if (!MoveFileExW(target_exe.c_str(), backup_exe.c_str(),
+                   MOVEFILE_REPLACE_EXISTING)) {
+    error_out = "重命名当前程序失败 (err=" + std::to_string(GetLastError()) +
+                ")；若位于系统受保护目录，请确认管理员权限。";
+    return false;
+  }
+  if (!MoveFileExW(new_exe.c_str(), target_exe.c_str(),
+                   MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED)) {
+    const DWORD move_err = GetLastError();
+    MoveFileExW(backup_exe.c_str(), target_exe.c_str(),
+                MOVEFILE_REPLACE_EXISTING);
+    error_out = "写入新版 桌伴副屏.exe 失败 (err=" +
+                std::to_string(move_err) + ")，已自动恢复原版本。";
+    return false;
+  }
+
+  if (schedule_reboot_delete_backup) {
+    (void)MoveFileExW(backup_exe.c_str(), nullptr,
+                      MOVEFILE_DELAY_UNTIL_REBOOT);
+  }
+
+  // Best-effort sync of bundled third-party driver utilities (drivers/) so
+  // in-place auto-updates also carry updated Parsec VDD / wdi-bind / Zadig.
+  std::error_code drv_ec;
+  const auto bundled_drivers = extract_dir / L"drivers";
+  if (std::filesystem::is_directory(bundled_drivers, drv_ec)) {
+    const auto target_drivers = install_dir / L"drivers";
+    std::filesystem::create_directories(target_drivers, drv_ec);
+    std::filesystem::copy(
+        bundled_drivers, target_drivers,
+        std::filesystem::copy_options::overwrite_existing |
+            std::filesystem::copy_options::recursive,
+        drv_ec);
+  }
+
+  (void)sync_installer_display_version(install_dir, version);
+  return true;
+}
+
+std::string read_utf8_file_trimmed(const std::filesystem::path& path) {
+  std::ifstream in(path, std::ios::binary);
+  if (!in.is_open()) {
+    return {};
+  }
+  std::ostringstream ss;
+  ss << in.rdbuf();
+  std::string text = ss.str();
+  while (!text.empty() &&
+         std::isspace(static_cast<unsigned char>(text.back())) != 0) {
+    text.pop_back();
+  }
+  while (!text.empty() &&
+         std::isspace(static_cast<unsigned char>(text.front())) != 0) {
+    text.erase(text.begin());
+  }
+  return text;
+}
+
+void write_utf8_file_best_effort(const std::filesystem::path& path,
+                                 const std::string& content) {
+  if (path.empty()) {
+    return;
+  }
+  std::ofstream out(path, std::ios::binary | std::ios::trunc);
+  if (out.is_open()) {
+    out.write(content.data(), static_cast<std::streamsize>(content.size()));
+    out.flush();
+  }
 }
 
 #endif  // _WIN32
@@ -687,46 +789,88 @@ void UpdateManager::download_and_install(
       return;
     }
     const std::filesystem::path current_exe(exe_buf);
+    const std::filesystem::path install_dir = current_exe.parent_path();
     const std::filesystem::path backup_exe(std::wstring(exe_buf) + L".old");
+    const bool dir_writable = is_directory_writable(install_dir);
 
-    // Gracefully release USB links & Parsec VDD virtual displays before swap.
-    if (before_restart) {
-      before_restart();
-    }
+    if (dir_writable) {
+      // Gracefully release USB links & Parsec VDD virtual displays before swap.
+      if (before_restart) {
+        before_restart();
+      }
+      std::string swap_err;
+      if (!apply_extracted_update_to_dir(extract_dir, new_exe, install_dir,
+                                         current_exe, version, false,
+                                         swap_err)) {
+        fail_with(swap_err);
+        return;
+      }
+    } else {
+      {
+        std::lock_guard lock(mutex_);
+        state_.status_text = "正在请求管理员权限以更新安装目录...";
+      }
+      const std::filesystem::path error_file = work_dir / L"apply-error.txt";
+      std::filesystem::remove(error_file, ec);
 
-    DeleteFileW(backup_exe.c_str());
-    if (!MoveFileExW(current_exe.c_str(), backup_exe.c_str(),
-                     MOVEFILE_REPLACE_EXISTING)) {
-      fail_with("重命名当前程序失败 (err=" + std::to_string(GetLastError()) +
-                ")；若位于系统受保护目录，请手动替换。");
-      return;
-    }
-    if (!MoveFileExW(new_exe.c_str(), current_exe.c_str(),
-                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED)) {
-      const DWORD move_err = GetLastError();
-      MoveFileExW(backup_exe.c_str(), current_exe.c_str(),
-                  MOVEFILE_REPLACE_EXISTING);
-      fail_with("写入新版 桌伴副屏.exe 失败 (err=" +
-                std::to_string(move_err) + ")，已自动恢复原版本。");
-      return;
-    }
+      const std::wstring params =
+          L"--apply-update --src " + quote_arg(extract_dir.wstring()) +
+          L" --dst " + quote_arg(install_dir.wstring()) + L" --version " +
+          quote_arg(utf8_to_wide(version)) + L" --wait-pid 0 --error-file " +
+          quote_arg(error_file.wstring());
 
-    // Best-effort sync of bundled third-party driver utilities (drivers/) so
-    // in-place auto-updates also carry updated Parsec VDD / Zadig installers.
-    {
-      std::error_code drv_ec;
-      const auto bundled_drivers = extract_dir / L"drivers";
-      if (std::filesystem::is_directory(bundled_drivers, drv_ec)) {
-        const auto target_drivers = current_exe.parent_path() / L"drivers";
-        std::filesystem::create_directories(target_drivers, drv_ec);
-        std::filesystem::copy(
-            bundled_drivers, target_drivers,
-            std::filesystem::copy_options::overwrite_existing |
-                std::filesystem::copy_options::recursive,
-            drv_ec);
+      SHELLEXECUTEINFOW sei{};
+      sei.cbSize = sizeof(sei);
+      sei.fMask = SEE_MASK_NOCLOSEPROCESS;
+      sei.lpVerb = L"runas";
+      sei.lpFile = current_exe.c_str();
+      sei.lpParameters = params.c_str();
+      sei.lpDirectory = install_dir.c_str();
+      sei.nShow = SW_HIDE;
+
+      if (!ShellExecuteExW(&sei)) {
+        const DWORD shell_err = GetLastError();
+        if (shell_err == ERROR_CANCELLED) {
+          fail_with(
+              "已取消管理员权限授权，当前版本保持不变；如需完成更新，请重新点击「立即更新」并允许授权。");
+        } else {
+          fail_with("无法请求管理员权限以更新受保护目录 (err=" +
+                    std::to_string(shell_err) + ")，当前版本保持不变。");
+        }
+        return;
+      }
+
+      DWORD child_exit = 1;
+      if (sei.hProcess != nullptr) {
+        const DWORD wait_rc = WaitForSingleObject(sei.hProcess, 120000);
+        if (wait_rc == WAIT_TIMEOUT) {
+          TerminateProcess(sei.hProcess, 1);
+          CloseHandle(sei.hProcess);
+          fail_with("提权更新进程超时，当前版本未完整替换，请重试或使用安装器覆盖安装。");
+          return;
+        }
+        (void)GetExitCodeProcess(sei.hProcess, &child_exit);
+        CloseHandle(sei.hProcess);
+      }
+
+      if (child_exit != 0) {
+        const std::string child_err = read_utf8_file_trimmed(error_file);
+        fail_with(child_err.empty()
+                      ? ("提权更新失败 (exit=" + std::to_string(child_exit) +
+                         ")，当前版本保持不变。")
+                      : child_err);
+        return;
+      }
+
+      // Only release USB links & Parsec VDD virtual displays once the
+      // elevated child succeeded, right before launching the updated binary.
+      if (before_restart) {
+        before_restart();
       }
     }
 
+    // Launch the updated executable from the UN-ELEVATED original process so
+    // the restarted GUI keeps standard user privileges.
     const std::wstring relaunch_cmd =
         quote_arg(current_exe.wstring()) + L" --cleanup-old " +
         quote_arg(backup_exe.wstring()) + L" --cleanup-pid " +
@@ -786,6 +930,9 @@ void cleanup_old_executable_if_present(const std::string& explicit_old_path,
           if (DeleteFileW(target.c_str()) != FALSE) {
             break;
           }
+          if (GetLastError() == ERROR_ACCESS_DENIED) {
+            break;
+          }
           std::this_thread::sleep_for(std::chrono::milliseconds(500));
         }
       }
@@ -841,12 +988,22 @@ std::vector<LegacyUpdateArtifact> scan_legacy_update_files_in_dirs(
           continue;
         }
       }
+#ifdef _WIN32
+      const std::string lower_name = to_lower_ascii_str(
+          wide_to_utf8(entry.path().filename().wstring()));
+#else
       const std::string lower_name =
           to_lower_ascii_str(entry.path().filename().string());
+#endif
       if (is_legacy_app_dir_filename(lower_name)) {
         const auto sz = entry.file_size(ec);
+#ifdef _WIN32
+        found.push_back(
+            {wide_to_utf8(entry.path().wstring()), ec ? 0ULL : sz, false});
+#else
         found.push_back(
             {entry.path().string(), ec ? 0ULL : sz, false});
+#endif
         ec.clear();
       }
     }
@@ -964,6 +1121,368 @@ LegacyCleanupSummary UpdateManager::cleanup_legacy_artifacts() {
     state_.legacy_cleanup_message = summary.message;
   }
   return summary;
+}
+
+std::string normalize_install_path_for_match(std::string_view path) {
+  auto trim_ws = [](std::string_view sv) {
+    while (!sv.empty() &&
+           std::isspace(static_cast<unsigned char>(sv.front())) != 0) {
+      sv.remove_prefix(1);
+    }
+    while (!sv.empty() &&
+           std::isspace(static_cast<unsigned char>(sv.back())) != 0) {
+      sv.remove_suffix(1);
+    }
+    return sv;
+  };
+
+  path = trim_ws(path);
+  if (path.size() >= 2 && path.front() == '"' && path.back() == '"') {
+    path.remove_prefix(1);
+    path.remove_suffix(1);
+    path = trim_ws(path);
+  }
+  if (path.empty()) {
+    return {};
+  }
+
+  std::string normalized;
+  normalized.reserve(path.size());
+  const bool is_unc =
+      path.size() >= 2 && (path[0] == '\\' || path[0] == '/') &&
+      (path[1] == '\\' || path[1] == '/');
+  for (std::size_t i = 0; i < path.size(); ++i) {
+    char ch = path[i];
+    if (ch == '/') {
+      ch = '\\';
+    }
+    if (ch == '\\' && !normalized.empty() && normalized.back() == '\\') {
+      if (!(is_unc && normalized.size() == 1)) {
+        continue;
+      }
+    }
+    if (ch >= 'A' && ch <= 'Z') {
+      ch = static_cast<char>(ch - 'A' + 'a');
+    }
+    normalized.push_back(ch);
+  }
+
+  auto is_drive_root = [](const std::string& s) {
+    return s.size() == 3 &&
+           std::isalpha(static_cast<unsigned char>(s[0])) != 0 &&
+           s[1] == ':' && s[2] == '\\';
+  };
+  while (normalized.size() > 1 && normalized.back() == '\\' &&
+         !is_drive_root(normalized)) {
+    if (is_unc && normalized.size() == 2) {
+      break;
+    }
+    normalized.pop_back();
+  }
+  return normalized;
+}
+
+bool install_locations_match(std::string_view lhs, std::string_view rhs) {
+  const std::string norm_l = normalize_install_path_for_match(lhs);
+  const std::string norm_r = normalize_install_path_for_match(rhs);
+  return !norm_l.empty() && norm_l == norm_r;
+}
+
+std::vector<std::string> build_inno_uninstall_registry_subkeys(
+    std::string_view app_id) {
+  while (!app_id.empty() &&
+         std::isspace(static_cast<unsigned char>(app_id.front())) != 0) {
+    app_id.remove_prefix(1);
+  }
+  while (!app_id.empty() &&
+         std::isspace(static_cast<unsigned char>(app_id.back())) != 0) {
+    app_id.remove_suffix(1);
+  }
+  if (app_id.empty()) {
+    return {};
+  }
+  std::string key_name(app_id);
+  const std::string lower = to_lower_ascii_str(key_name);
+  if (!ends_with_str(lower, "_is1")) {
+    key_name += "_is1";
+  }
+  return {
+      "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\" + key_name,
+      "Software\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\" +
+          key_name,
+  };
+}
+
+bool is_valid_update_version_string(std::string_view version) {
+  if (version.empty() || version.size() > 64U) {
+    return false;
+  }
+  if (version.front() < '0' || version.front() > '9') {
+    return false;
+  }
+  if (version.find("..") != std::string_view::npos) {
+    return false;
+  }
+  for (char ch : version) {
+    const bool ok = (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'z') ||
+                    (ch >= 'A' && ch <= 'Z') || ch == '.' || ch == '-' ||
+                    ch == '+' || ch == '_';
+    if (!ok) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool parse_apply_update_args(int argc, const char* const* argv,
+                             ApplyUpdateArgs& out, std::string& error_out) {
+  out = ApplyUpdateArgs{};
+  error_out.clear();
+  if (argc <= 1 || argv == nullptr) {
+    error_out = "缺少 --apply-update 参数";
+    return false;
+  }
+
+  bool seen_mode = false;
+  for (int i = 1; i < argc; ++i) {
+    if (argv[i] == nullptr) {
+      error_out = "存在空命令行参数";
+      return false;
+    }
+    const std::string_view arg(argv[i]);
+    if (arg == "--apply-update") {
+      seen_mode = true;
+    } else if (arg == "--src") {
+      if (i + 1 >= argc || argv[i + 1] == nullptr) {
+        error_out = "缺少 --src 目录参数";
+        return false;
+      }
+      out.src_dir = std::filesystem::path(argv[++i]);
+    } else if (arg == "--dst") {
+      if (i + 1 >= argc || argv[i + 1] == nullptr) {
+        error_out = "缺少 --dst 目录参数";
+        return false;
+      }
+      out.dst_dir = std::filesystem::path(argv[++i]);
+    } else if (arg == "--version") {
+      if (i + 1 >= argc || argv[i + 1] == nullptr) {
+        error_out = "缺少 --version 参数";
+        return false;
+      }
+      out.version = argv[++i];
+    } else if (arg == "--wait-pid") {
+      if (i + 1 >= argc || argv[i + 1] == nullptr) {
+        error_out = "缺少 --wait-pid 参数";
+        return false;
+      }
+      const std::string_view pid_str(argv[++i]);
+      if (pid_str.empty()) {
+        error_out = "--wait-pid 不能为空";
+        return false;
+      }
+      std::uint64_t val = 0;
+      for (char ch : pid_str) {
+        if (ch < '0' || ch > '9') {
+          error_out = "--wait-pid 必须是非负整数";
+          return false;
+        }
+        val = val * 10ULL + static_cast<std::uint64_t>(ch - '0');
+        if (val > static_cast<std::uint64_t>(
+                      std::numeric_limits<std::uint32_t>::max())) {
+          error_out = "--wait-pid 超出范围";
+          return false;
+        }
+      }
+      out.wait_pid = static_cast<std::uint32_t>(val);
+    } else if (arg == "--error-file") {
+      if (i + 1 >= argc || argv[i + 1] == nullptr) {
+        error_out = "缺少 --error-file 参数";
+        return false;
+      }
+      out.error_file = std::filesystem::path(argv[++i]);
+    } else {
+      error_out = "不支持的参数: " + std::string(arg);
+      return false;
+    }
+  }
+
+  if (!seen_mode) {
+    error_out = "缺少 --apply-update 标志";
+    return false;
+  }
+  if (out.src_dir.empty() || out.dst_dir.empty()) {
+    error_out = "--src 与 --dst 均不能为空";
+    return false;
+  }
+  if (!is_valid_update_version_string(out.version)) {
+    error_out = "更新版本号格式无效";
+    return false;
+  }
+  if (install_locations_match(out.src_dir.string(), out.dst_dir.string())) {
+    error_out = "--src 与 --dst 不能指向同一目录";
+    return false;
+  }
+  return true;
+}
+
+bool is_directory_writable(const std::filesystem::path& dir) {
+  std::error_code ec;
+  if (dir.empty() || !std::filesystem::is_directory(dir, ec)) {
+    return false;
+  }
+
+  static std::atomic<std::uint64_t> probe_seq{0};
+  const std::uint64_t seq =
+      probe_seq.fetch_add(1ULL, std::memory_order_relaxed);
+  const auto ticks = static_cast<std::uint64_t>(
+      std::chrono::steady_clock::now().time_since_epoch().count());
+  const std::filesystem::path probe_path =
+      dir / (".deskmate-write-probe-" + std::to_string(ticks) + "-" +
+             std::to_string(seq) + ".tmp");
+
+  bool writable = false;
+  {
+    std::ofstream out(probe_path, std::ios::binary | std::ios::trunc);
+    if (out.is_open()) {
+      const char byte = '1';
+      out.write(&byte, 1);
+      out.flush();
+      writable = out.good();
+    }
+  }
+  std::filesystem::remove(probe_path, ec);
+  return writable;
+}
+
+bool sync_installer_display_version(const std::filesystem::path& install_dir,
+                                    const std::string& new_version) {
+#ifndef _WIN32
+  (void)install_dir;
+  (void)new_version;
+  return false;
+#else
+  if (install_dir.empty() || !is_valid_update_version_string(new_version)) {
+    return false;
+  }
+  const std::string target_dir_utf8 = wide_to_utf8(install_dir.wstring());
+  if (target_dir_utf8.empty()) {
+    return false;
+  }
+
+  const auto subkeys =
+      build_inno_uninstall_registry_subkeys(kWindowsInstallerAppId);
+  const std::wstring version_w = utf8_to_wide(new_version);
+  if (version_w.empty()) {
+    return false;
+  }
+  const DWORD version_bytes =
+      static_cast<DWORD>((version_w.size() + 1) * sizeof(wchar_t));
+
+  const HKEY roots[2] = {HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER};
+  const REGSAM views[2] = {KEY_WOW64_64KEY, KEY_WOW64_32KEY};
+
+  bool any_updated = false;
+  for (HKEY root : roots) {
+    for (const std::string& subkey_utf8 : subkeys) {
+      const std::wstring subkey_w = utf8_to_wide(subkey_utf8);
+      for (REGSAM view : views) {
+        HKEY rkey = nullptr;
+        if (RegOpenKeyExW(root, subkey_w.c_str(), 0, KEY_QUERY_VALUE | view,
+                          &rkey) != ERROR_SUCCESS ||
+            rkey == nullptr) {
+          continue;
+        }
+        wchar_t loc_buf[1024]{};
+        DWORD loc_type = 0;
+        DWORD loc_size = sizeof(loc_buf);
+        const LONG q_rc = RegQueryValueExW(
+            rkey, L"InstallLocation", nullptr, &loc_type,
+            reinterpret_cast<BYTE*>(loc_buf), &loc_size);
+        RegCloseKey(rkey);
+        if (q_rc != ERROR_SUCCESS ||
+            (loc_type != REG_SZ && loc_type != REG_EXPAND_SZ)) {
+          continue;
+        }
+        if (!install_locations_match(wide_to_utf8(loc_buf), target_dir_utf8)) {
+          continue;
+        }
+
+        HKEY wkey = nullptr;
+        if (RegOpenKeyExW(root, subkey_w.c_str(), 0, KEY_SET_VALUE | view,
+                          &wkey) == ERROR_SUCCESS &&
+            wkey != nullptr) {
+          if (RegSetValueExW(
+                  wkey, L"DisplayVersion", 0, REG_SZ,
+                  reinterpret_cast<const BYTE*>(version_w.c_str()),
+                  version_bytes) == ERROR_SUCCESS) {
+            any_updated = true;
+          }
+          RegCloseKey(wkey);
+        }
+      }
+    }
+  }
+  return any_updated;
+#endif
+}
+
+int run_elevated_apply_update_cli(int argc, char** argv) {
+#ifndef _WIN32
+  (void)argc;
+  (void)argv;
+  return 1;
+#else
+  ApplyUpdateArgs args;
+  std::string err;
+  if (!parse_apply_update_args(argc, argv, args, err)) {
+    write_utf8_file_best_effort(args.error_file, err);
+    return 1;
+  }
+
+  const auto fail_apply = [&](const std::string& msg) -> int {
+    write_utf8_file_best_effort(args.error_file, msg);
+    return 1;
+  };
+
+  std::error_code ec;
+  if (!std::filesystem::is_directory(args.src_dir, ec) ||
+      !std::filesystem::is_directory(args.dst_dir, ec)) {
+    return fail_apply("更新源目录或目标安装目录不存在");
+  }
+
+  if (args.wait_pid != 0 && args.wait_pid != GetCurrentProcessId()) {
+    HANDLE proc = OpenProcess(SYNCHRONIZE, FALSE, args.wait_pid);
+    if (proc != nullptr) {
+      (void)WaitForSingleObject(proc, 15000);
+      CloseHandle(proc);
+    }
+  }
+
+  const std::filesystem::path new_exe = find_extracted_exe(args.src_dir);
+  if (new_exe.empty() || !validate_pe_executable(new_exe)) {
+    return fail_apply("更新目录中未找到有效的 桌伴副屏.exe");
+  }
+
+  std::filesystem::path target_exe;
+  for (const wchar_t* name : {L"桌伴副屏.exe", L"DeskMateHost.exe"}) {
+    const auto cand = args.dst_dir / name;
+    if (std::filesystem::is_regular_file(cand, ec)) {
+      target_exe = cand;
+      break;
+    }
+  }
+  if (target_exe.empty()) {
+    return fail_apply("目标目录中未找到已安装的 桌伴副屏.exe");
+  }
+
+  std::string swap_err;
+  if (!apply_extracted_update_to_dir(args.src_dir, new_exe, args.dst_dir,
+                                     target_exe, args.version, true,
+                                     swap_err)) {
+    return fail_apply(swap_err);
+  }
+  return 0;
+#endif
 }
 
 }  // namespace deskmate::windows
