@@ -11,26 +11,36 @@
 
 namespace deskmate::windows {
 
+void HostController::request_capture_sync(
+    const std::shared_ptr<LinkChannel>& ch, bool force_even_if_in_flight) {
+  if (ch == nullptr) {
+    return;
+  }
+  ch->capture_sync.request_sync(force_even_if_in_flight);
+}
+
 void HostController::ensure_capture_for_channel(
     const std::shared_ptr<LinkChannel>& ch) {
-  bool want_video = false;
-  std::optional<deskmate::protocol::StreamProfile> profile;
-  deskmate::protocol::WorkMode work_mode =
-      deskmate::protocol::WorkMode::ExtendedDisplay;
-  deskmate::protocol::StreamQualityMessage quality{};
-  std::uint64_t quality_rev = 0;
-  {
-    std::lock_guard lock(mutex_);
-    want_video = video_enabled_ && ch->session->capture_requested();
-    profile = ch->session->negotiated_profile();
-    work_mode = ch->session->work_mode();
-    quality = ch->session->stream_quality();
-    quality_rev = ch->session->stream_quality_revision();
+  if (ch == nullptr || ch->session == nullptr ||
+      ch->stop_requested.load(std::memory_order_acquire) ||
+      discovery_stop_.load(std::memory_order_acquire)) {
+    return;
   }
+  std::lock_guard cap_lock(ch->capture_mutex);
+  const bool force_restart =
+      ch->capture_force_restart.exchange(false, std::memory_order_acq_rel);
+  const bool want_video =
+      video_enabled_.load(std::memory_order_acquire) &&
+      ch->session->capture_requested();
+  const auto profile = ch->session->negotiated_profile();
+  const auto work_mode = ch->session->work_mode();
+  const auto quality = ch->session->stream_quality();
+  const std::uint64_t quality_rev = ch->session->stream_quality_revision();
+
   if (work_mode == deskmate::protocol::WorkMode::DrawingTablet) {
-    stop_capture_for_channel(ch);
+    stop_capture_for_channel_locked(ch);
     bool had_vdd = false;
-    { 
+    {
       std::lock_guard lock(mutex_);
       had_vdd = ch->owns_virtual_display;
       ch->owns_virtual_display = false;
@@ -44,10 +54,11 @@ void HostController::ensure_capture_for_channel(
     }
     std::uint32_t target_w = 0;
     std::uint32_t target_h = 0;
+    bool has_physical = false;
     {
       std::lock_guard lock(mutex_);
       refresh_monitors_locked();
-      ch->session->set_mirror_available(has_physical_monitor_locked());
+      has_physical = has_physical_monitor_locked();
       const auto* phys = pick_physical_mirror_monitor_locked(ch);
       if (phys != nullptr) {
         ch->monitor_handle = phys->handle;
@@ -72,13 +83,19 @@ void HostController::ensure_capture_for_channel(
       }
       ch->capture_work_mode = work_mode;
     }
-    if (target_w > 0 && target_h > 0 && ch->session != nullptr) {
+    ch->session->set_mirror_available(has_physical);
+    if (target_w > 0 && target_h > 0) {
       ch->session->send_tablet_target_info(target_w, target_h);
+      {
+        std::lock_guard wlock(ch->wake_mutex);
+        ch->wakeup = true;
+      }
+      wake_channel(ch);
     }
     return;
   }
   if (!want_video) {
-    stop_capture_for_channel(ch);
+    stop_capture_for_channel_locked(ch);
     return;
   }
   if (!profile.has_value()) {
@@ -97,6 +114,11 @@ void HostController::ensure_capture_for_channel(
   double prev_hz = 0.0;
   {
     std::lock_guard lock(mutex_);
+    if (force_restart) {
+      ch->capture_profile.reset();
+      ch->retry_after = {};
+      ch->retry_after_ns.store(0, std::memory_order_release);
+    }
     bool mirror_source_changed = false;
     if (is_mirror && ch->capture != nullptr) {
       const auto* desired_phys = pick_physical_mirror_monitor_locked(ch);
@@ -106,7 +128,8 @@ void HostController::ensure_capture_for_channel(
       }
     }
     const bool same_config =
-        !mirror_source_changed && ch->capture_work_mode == work_mode &&
+        !force_restart && !mirror_source_changed &&
+        ch->capture_work_mode == work_mode &&
         ch->capture_quality_revision == quality_rev &&
         ch->capture_profile == *profile &&
         std::abs(ch->capture_refresh_hz - target_hz) < 0.02;
@@ -119,7 +142,7 @@ void HostController::ensure_capture_for_channel(
     prev_hz = ch->capture_refresh_hz;
   }
 
-  stop_capture_for_channel(ch);
+  stop_capture_for_channel_locked(ch);
 
   CaptureOptions cap_opts;
   cap_opts.hevc = profile->encoder == deskmate::protocol::VideoEncoder::Hevc;
@@ -162,7 +185,6 @@ void HostController::ensure_capture_for_channel(
       std::lock_guard lock(mutex_);
       refresh_monitors_locked();
       has_physical = has_physical_monitor_locked();
-      ch->session->set_mirror_available(has_physical);
       const auto* phys = pick_physical_mirror_monitor_locked(ch);
       if (phys != nullptr) {
         ch->monitor_handle = phys->handle;
@@ -205,6 +227,7 @@ void HostController::ensure_capture_for_channel(
       ch->capture_profile = *profile;
       ch->capture_refresh_hz = target_hz;
     }
+    ch->session->set_mirror_available(has_physical);
     if (!has_physical || phys_w < 2 || phys_h < 2) {
       append_log("[link " + std::to_string(ch->link_id) +
                  "] 无可用物理显示器，镜像采集暂挂");
@@ -217,6 +240,11 @@ void HostController::ensure_capture_for_channel(
         profile->resolution.height != mirror_h) {
       if (ch->session->request_resolution_reconfigure(
               mirror_w, mirror_h, profile->resolution.refresh_hz)) {
+        {
+          std::lock_guard wlock(ch->wake_mutex);
+          ch->wakeup = true;
+        }
+        wake_channel(ch);
         append_log("[link " + std::to_string(ch->link_id) +
                    "] 镜像模式协商等比输出分辨率 " +
                    std::to_string(mirror_w) + "x" + std::to_string(mirror_h));
@@ -276,10 +304,11 @@ void HostController::ensure_capture_for_channel(
     DisplayScalePreset desired_scale = DisplayScalePreset::Standard;
     int desired_scale_percent = 0;
     bool need_dpi_scale = false;
+    bool has_physical = false;
     {
       std::lock_guard lock(mutex_);
       refresh_monitors_locked();
-      ch->session->set_mirror_available(has_physical_monitor_locked());
+      has_physical = has_physical_monitor_locked();
       const auto* monitor = pick_monitor_locked(ch);
       if (monitor != nullptr) {
         ch->monitor_handle = monitor->handle;
@@ -338,6 +367,7 @@ void HostController::ensure_capture_for_channel(
       ch->capture_profile = *profile;
       ch->capture_refresh_hz = target_hz;
     }
+    ch->session->set_mirror_available(has_physical);
     if (missing_virtual_display) {
       append_log("[link " + std::to_string(ch->link_id) +
                  "] 未检测到虚拟屏驱动，已拒绝占用真实物理显示器，等待安装 "
@@ -505,6 +535,15 @@ void HostController::ensure_capture_for_channel(
     return;
   }
 
+  if (ch->stop_requested.load(std::memory_order_acquire) ||
+      discovery_stop_.load(std::memory_order_acquire)) {
+    capture->stop();
+    return;
+  }
+  // Snapshot encoder summary and negotiated resolution outside mutex_ so
+  // ch->capture is never dereferenced without mutex_ protection.
+  const std::string encoder_summary = capture->status_summary();
+  const std::string res_text = ch->session->negotiated_summary();
   {
     std::lock_guard lock(mutex_);
     ch->capture = std::move(capture);
@@ -512,7 +551,6 @@ void HostController::ensure_capture_for_channel(
     ch->capture_error.clear();
     ch->retry_after = {};
     ch->retry_after_ns.store(0, std::memory_order_release);
-    const std::string res_text = ch->session->negotiated_summary();
     store_.record_seen_device(ch->device_id, ch->device_name,
                               ch->identity.manufacturer, ch->identity.serial,
                               res_text, true);
@@ -520,7 +558,6 @@ void HostController::ensure_capture_for_channel(
   // try_configure_mft_types silently steps the encoder down (120 -> 90 -> 60
   // -> 30) when the hardware MFT rejects a mode. Surface the effective rate so
   // a "90/120 Hz feels slow" report is not misdiagnosed as a transport bug.
-  const std::string encoder_summary = ch->capture->status_summary();
   const std::string expected_hz = "@" + std::to_string(target_hz_int) + "Hz";
   const std::string floor_hz =
       "@" + std::to_string(std::max(1, static_cast<int>(cap_opts.refresh_hz))) +
@@ -546,7 +583,7 @@ void HostController::ensure_capture_for_channel(
              ")");
 }
 
-void HostController::stop_capture_for_channel(
+void HostController::stop_capture_for_channel_locked(
     const std::shared_ptr<LinkChannel>& ch) {
   std::unique_ptr<CaptureEncoder> cap;
   {
@@ -562,6 +599,15 @@ void HostController::stop_capture_for_channel(
   update_power_assertion();
 }
 
+void HostController::stop_capture_for_channel(
+    const std::shared_ptr<LinkChannel>& ch) {
+  if (ch == nullptr) {
+    return;
+  }
+  std::lock_guard cap_lock(ch->capture_mutex);
+  stop_capture_for_channel_locked(ch);
+}
+
 void HostController::restart_all_captures() {
   std::vector<std::shared_ptr<LinkChannel>> list;
   {
@@ -572,13 +618,15 @@ void HostController::restart_all_captures() {
     }
   }
   for (auto& ch : list) {
-    stop_capture_for_channel(ch);
     {
       std::lock_guard lock(mutex_);
       ch->capture_profile.reset();
       ch->retry_after = {};
       ch->retry_after_ns.store(0, std::memory_order_release);
     }
+    ch->capture_force_restart.store(true, std::memory_order_release);
+    ch->capture_dirty.store(true, std::memory_order_release);
+    request_capture_sync(ch, true);
     {
       std::lock_guard wlock(ch->wake_mutex);
       ch->wakeup = true;
@@ -858,6 +906,7 @@ void HostController::refresh_active_captures_after_resume(const char* source) {
       }
     }
     if (!notified) {
+      request_capture_sync(ch, true);
       {
         std::lock_guard wlock(ch->wake_mutex);
         ch->wakeup = true;

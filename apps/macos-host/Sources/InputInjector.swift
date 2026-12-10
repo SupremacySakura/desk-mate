@@ -1945,3 +1945,16 @@ struct DMPenInputEventValue: Equatable {
         self.timestampUs = timestampUs
     }
 }
+
+func resolvePenTargetBounds(
+    workMode: Int32,
+    isDrawingTabletSurface: Bool,
+    mirrorPhysicalBounds: () -> CGRect?,
+    virtualDisplayBounds: CGRect?,
+    mainDisplayBounds: CGRect
+) -> CGRect {
+    if workMode == 3 || workMode == 4 || isDrawingTabletSurface {
+        return mirrorPhysicalBounds() ?? mainDisplayBounds
+    }
+    return virtualDisplayBounds ?? mainDisplayBounds
+}

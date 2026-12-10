@@ -2,6 +2,7 @@
 #include "deskmate/platform/session_profile.hpp"
 #include "deskmate/windows/aoa_links.hpp"
 #include "deskmate/windows/capture_encoder.hpp"
+#include "deskmate/windows/capture_sync_worker.hpp"
 #include "deskmate/windows/color_convert.hpp"
 #include "deskmate/windows/display_path_planner.hpp"
 #include "deskmate/windows/display_topology.hpp"
@@ -17,6 +18,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -2099,6 +2101,271 @@ void test_windows_pen_hover_exit_and_cancel_preserve_cursor() {
   }
 }
 
+void test_capture_sync_worker_nonblocking_and_coalescing() {
+  deskmate::windows::CaptureSyncWorker worker;
+  std::mutex gate_mu;
+  std::condition_variable gate_cv;
+  bool block_first = true;
+  bool first_entered = false;
+  int run_count = 0;
+
+  worker.start([&] {
+    std::unique_lock lock(gate_mu);
+    ++run_count;
+    if (run_count == 1) {
+      first_entered = true;
+      gate_cv.notify_all();
+      gate_cv.wait(lock, [&] { return !block_first; });
+    }
+  });
+
+  const auto start_t = std::chrono::steady_clock::now();
+  worker.request_sync(true);
+  const auto req_elapsed = std::chrono::steady_clock::now() - start_t;
+  CHECK(req_elapsed < std::chrono::milliseconds(50));
+
+  {
+    std::unique_lock lock(gate_mu);
+    CHECK(gate_cv.wait_for(lock, std::chrono::seconds(2),
+                           [&] { return first_entered; }));
+  }
+  CHECK(worker.in_flight());
+
+  // Steady-state polling while in_flight() must not queue extra passes.
+  for (int i = 0; i < 20; ++i) {
+    worker.request_sync(false);
+  }
+  // Multiple forced config changes while in_flight() coalesce into one pass.
+  worker.request_sync(true);
+  worker.request_sync(true);
+  worker.request_sync(true);
+
+  {
+    std::lock_guard lock(gate_mu);
+    block_first = false;
+  }
+  gate_cv.notify_all();
+
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (std::chrono::steady_clock::now() < deadline) {
+    {
+      std::lock_guard lock(gate_mu);
+      if (run_count >= 2 && !worker.in_flight()) {
+        break;
+      }
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  {
+    std::lock_guard lock(gate_mu);
+    CHECK(run_count == 2);
+  }
+  CHECK(!worker.in_flight());
+  worker.stop_and_join();
+}
+
+void test_capture_sync_worker_suspend_and_stop_barrier() {
+  deskmate::windows::CaptureSyncWorker worker;
+  std::mutex gate_mu;
+  std::condition_variable gate_cv;
+  bool block_sync = true;
+  bool entered = false;
+  int run_count = 0;
+  std::atomic<bool> overlap_detected{false};
+  std::atomic<bool> teardown_done{false};
+
+  worker.start([&] {
+    std::unique_lock lock(gate_mu);
+    ++run_count;
+    if (run_count == 1) {
+      entered = true;
+      gate_cv.notify_all();
+      gate_cv.wait(lock, [&] { return !block_sync; });
+      if (teardown_done.load(std::memory_order_acquire)) {
+        overlap_detected.store(true, std::memory_order_release);
+      }
+    }
+  });
+
+  worker.request_sync(true);
+  {
+    std::unique_lock lock(gate_mu);
+    CHECK(gate_cv.wait_for(lock, std::chrono::seconds(2),
+                           [&] { return entered; }));
+  }
+
+  std::atomic<bool> suspend_finished{false};
+  std::thread teardown_thread([&] {
+    worker.suspend_and_wait();
+    // Simulate destroy_display() after barrier: worker must already have exited
+    // the in-flight sync pass.
+    teardown_done.store(true, std::memory_order_release);
+    suspend_finished.store(true, std::memory_order_release);
+  });
+
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  CHECK(!suspend_finished.load(std::memory_order_acquire));
+
+  {
+    std::lock_guard lock(gate_mu);
+    block_sync = false;
+  }
+  gate_cv.notify_all();
+  teardown_thread.join();
+
+  CHECK(suspend_finished.load(std::memory_order_acquire));
+  CHECK(!overlap_detected.load(std::memory_order_acquire));
+
+  // Requests while suspended must be ignored until resume().
+  worker.request_sync(true);
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  {
+    std::lock_guard lock(gate_mu);
+    CHECK(run_count == 1);
+  }
+
+  worker.resume(true);
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (std::chrono::steady_clock::now() < deadline) {
+    {
+      std::lock_guard lock(gate_mu);
+      if (run_count >= 2 && !worker.in_flight()) {
+        break;
+      }
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  {
+    std::lock_guard lock(gate_mu);
+    CHECK(run_count == 2);
+  }
+  worker.stop_and_join();
+}
+
+void test_capture_sync_worker_keeps_session_link_pumping_during_slow_setup() {
+  struct SharedPipe {
+    std::mutex mu;
+    std::vector<std::uint8_t> bytes;
+    std::size_t read_offset{0};
+    void push(std::span<const std::uint8_t> src) {
+      std::lock_guard lock(mu);
+      bytes.insert(bytes.end(), src.begin(), src.end());
+    }
+    deskmate::protocol::IoResult pop(std::span<std::uint8_t> dst) {
+      std::lock_guard lock(mu);
+      if (read_offset >= bytes.size()) {
+        return {deskmate::protocol::IoStatus::WouldBlock, 0};
+      }
+      const std::size_t avail = bytes.size() - read_offset;
+      const std::size_t n = std::min(dst.size(), avail);
+      std::copy_n(bytes.begin() + static_cast<std::ptrdiff_t>(read_offset), n,
+                  dst.begin());
+      read_offset += n;
+      if (read_offset == bytes.size()) {
+        bytes.clear();
+        read_offset = 0;
+      }
+      return {deskmate::protocol::IoStatus::Ok, n};
+    }
+  };
+
+  class PipeTransport final : public deskmate::windows::LinkTransport {
+   public:
+    PipeTransport(SharedPipe& in, SharedPipe& out) : in_(in), out_(out) {}
+    deskmate::protocol::IoResult read(std::span<std::uint8_t> dst) override {
+      return in_.pop(dst);
+    }
+    deskmate::protocol::IoResult write(
+        std::span<const std::uint8_t> src) override {
+      out_.push(src);
+      return {deskmate::protocol::IoStatus::Ok, src.size()};
+    }
+    [[nodiscard]] bool alive() const override { return true; }
+
+   private:
+    SharedPipe& in_;
+    SharedPipe& out_;
+  };
+
+  class PipeIo final : public deskmate::protocol::ByteIo {
+   public:
+    PipeIo(SharedPipe& in, SharedPipe& out) : in_(in), out_(out) {}
+    deskmate::protocol::IoResult read(std::span<std::uint8_t> dst) override {
+      return in_.pop(dst);
+    }
+    deskmate::protocol::IoResult write(
+        std::span<const std::uint8_t> src) override {
+      out_.push(src);
+      return {deskmate::protocol::IoStatus::Ok, src.size()};
+    }
+
+   private:
+    SharedPipe& in_;
+    SharedPipe& out_;
+  };
+
+  SharedPipe h2d;
+  SharedPipe d2h;
+  deskmate::platform::AoaIdentity id;
+  id.product = "MatePad";
+  id.port_path = "1:2";
+  deskmate::windows::SessionLink link(std::make_unique<PipeTransport>(d2h, h2d),
+                                      id, 1U, 100U, 1U, 1920, 1200, 60, false);
+  PipeIo dev_io(h2d, d2h);
+  deskmate::protocol::SteadyClock dev_clock;
+  deskmate::protocol::DeviceSession device(
+      dev_io, dev_clock,
+      deskmate::platform::make_device_session_config(0xA1B2C3D4U, 1920, 1200,
+                                                     60, false),
+      nullptr);
+  device.start();
+
+  for (int i = 0; i < 16; ++i) {
+    device.pump();
+    link.pump();
+    if (link.state() == deskmate::protocol::SessionState::Streaming) {
+      break;
+    }
+  }
+  CHECK(link.state() == deskmate::protocol::SessionState::Streaming);
+  CHECK(link.capture_requested());
+  link.submit_video(std::vector<std::uint8_t>{0x65}, 1U, true);
+  link.pump();
+  device.pump();
+  CHECK(device.state() == deskmate::protocol::SessionState::Streaming);
+
+  deskmate::windows::CaptureSyncWorker worker;
+  std::atomic<bool> slow_setup_done{false};
+  worker.start([&] {
+    std::this_thread::sleep_for(std::chrono::milliseconds(160));
+    slow_setup_done.store(true, std::memory_order_release);
+  });
+
+  worker.request_sync(true);
+  int pump_iterations = 0;
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (!slow_setup_done.load(std::memory_order_acquire) &&
+         std::chrono::steady_clock::now() < deadline) {
+    link.pump();
+    device.pump();
+    worker.request_sync(false);
+    ++pump_iterations;
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+
+  CHECK(slow_setup_done.load(std::memory_order_acquire));
+  CHECK(pump_iterations >= 10);
+  CHECK(link.state() == deskmate::protocol::SessionState::Streaming);
+  CHECK(device.state() == deskmate::protocol::SessionState::Streaming);
+
+  worker.stop_and_join();
+  link.stop();
+}
+
 }  // namespace
 
 int main() {
@@ -2134,6 +2401,9 @@ int main() {
   test_windows_pen_state_machine_fallback_and_mirror_cache();
   test_windows_drawing_tablet_trackpad_and_pen_isolation();
   test_windows_pen_hover_exit_and_cancel_preserve_cursor();
+  test_capture_sync_worker_nonblocking_and_coalescing();
+  test_capture_sync_worker_suspend_and_stop_barrier();
+  test_capture_sync_worker_keeps_session_link_pumping_during_slow_setup();
   if (failures != 0) {
     return 1;
   }

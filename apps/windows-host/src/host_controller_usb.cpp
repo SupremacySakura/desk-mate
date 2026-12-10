@@ -34,12 +34,15 @@ void HostController::reap_finished_channels() {
     }
   }
   for (auto& ch : to_reap) {
+    ch->capture_sync.request_stop();
     if (ch->worker.joinable()) {
       ch->worker.join();
     }
+    ch->capture_sync.stop_and_join();
     stop_capture_for_channel(ch);
     if (ch->owns_virtual_display) {
       vdd_.destroy_display(ch->link_id);
+      invalidate_vdd_status();
       ch->owns_virtual_display = false;
       append_log("[link " + std::to_string(ch->link_id) + "] 已移除虚拟扩展屏");
     }
@@ -360,6 +363,12 @@ void HostController::discovery_loop() {
         }
         append_log("[link " + std::to_string(ch->link_id) + "] 已接入 " +
                    ch->device_name + " (" + final_dev_id + ")");
+        std::weak_ptr<LinkChannel> weak_cap_ch = ch;
+        ch->capture_sync.start([this, weak_cap_ch] {
+          if (auto locked = weak_cap_ch.lock()) {
+            ensure_capture_for_channel(locked);
+          }
+        });
         ch->worker = std::thread([this, ch] { link_worker_loop(ch); });
       } else {
         if (discovery_->is_in_switch_cooldown(dev)) {
@@ -535,6 +544,7 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
 
       append_log("[link " + std::to_string(ch->link_id) +
                  "] 保持 USB 轻量待机监听以支持设备端单边重连");
+      ch->capture_sync.suspend_and_wait();
       stop_capture_for_channel(ch);
       if (ch->owns_virtual_display) {
         vdd_.destroy_display(ch->link_id);
@@ -643,6 +653,7 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
       logged_first_rx = false;
       logged_first_frame = false;
       ch->session->resume_from_standby();
+      ch->capture_sync.resume(true);
       append_log("[link " + std::to_string(ch->link_id) +
                  "] 从 USB 待机恢复连接（设备端或主控端触发重连）");
       notify_device_change();
@@ -698,6 +709,7 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
             *fail_code != deskmate::protocol::SessionFailure::PeerReconnect;
         append_log("[link " + std::to_string(ch->link_id) + "] 会话结束（" +
                    fail_reason + "），原链路重启握手");
+        ch->capture_sync.suspend_and_wait();
         stop_capture_for_channel(ch);
         {
           std::lock_guard lock(mutex_);
@@ -714,6 +726,8 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
         logged_first_rx = false;
         logged_first_frame = false;
         ch->session->restart_session();
+        ch->capture_dirty.store(true, std::memory_order_release);
+        ch->capture_sync.resume(false);
         if (ch->session->transport_alive()) {
           std::unique_lock wlock(ch->wake_mutex);
           ch->wake_cv.wait_for(wlock, std::chrono::milliseconds(200), [&ch] {
@@ -818,10 +832,11 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
         ch->capture_dirty.exchange(false, std::memory_order_acq_rel);
     const auto retry_ns = ch->retry_after_ns.load(std::memory_order_acquire);
     const bool want_capture = ch->session->capture_requested();
-    if (state_changed || cap_dirty || mode_or_quality_changed ||
-        (cap_active != want_capture &&
-         (!want_capture || retry_ns == 0 || now_ns >= retry_ns))) {
-      ensure_capture_for_channel(ch);
+    if (state_changed || cap_dirty || mode_or_quality_changed) {
+      request_capture_sync(ch, true);
+    } else if (cap_active != want_capture &&
+               (!want_capture || retry_ns == 0 || now_ns >= retry_ns)) {
+      request_capture_sync(ch, false);
     }
     if (!logged_first_frame && ch->session->stats().frames_sent > 0) {
       logged_first_frame = true;
@@ -965,6 +980,7 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
     std::lock_guard ilock(ch->injector_mutex);
     ch->injector->reset();
   }
+  ch->capture_sync.request_stop();
   ch->finished.store(true, std::memory_order_release);
   {
     std::lock_guard dlock(discovery_mutex_);

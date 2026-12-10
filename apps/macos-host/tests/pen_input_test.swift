@@ -380,6 +380,56 @@ struct PenInputTestMain {
             assertTrue(sink.proximityCalls.last?.point == mappedCursor, "Proximity exit carries mappedCursor after Cancel")
         }
 
+        // 7. MirrorDisplay (workMode == 3) resolves pen target bounds to the selected
+        //    mirrored physical display instead of falling back to main display bounds.
+        do {
+            let mainBounds = CGRect(x: 0, y: 0, width: 1512, height: 982)
+            let secondaryMirrorBounds = CGRect(x: 1512, y: 0, width: 2560, height: 1440)
+            let virtualDisplayBounds = CGRect(x: -1920, y: 0, width: 1920, height: 1200)
+
+            let resolvedMirror = resolvePenTargetBounds(
+                workMode: 3,
+                isDrawingTabletSurface: false,
+                mirrorPhysicalBounds: { secondaryMirrorBounds },
+                virtualDisplayBounds: nil,
+                mainDisplayBounds: mainBounds
+            )
+            assertTrue(resolvedMirror == secondaryMirrorBounds, "MirrorDisplay (workMode == 3) uses mirrored secondary physical display bounds")
+
+            let sink = MockPenSink()
+            let engine = TouchInputEngine(sink: sink, mode: .compatibleGestures)
+            assertTrue(engine.processPen(
+                DMPenInputEventValue(phase: .down, flags: 0x0001 | 0x0002, x: 0.5, y: 0.5, pressure: 0.5),
+                displayBounds: resolvedMirror,
+                now: 9.0
+            ), "Pen down on mirrored secondary display")
+            assertTrue(
+                approxPoint(sink.tabletPointCalls.last?.point, CGPoint(x: 2792.0, y: 720.0)),
+                "Mirrored secondary display maps pen coordinates into secondary bounds"
+            )
+
+            let resolvedExtended = resolvePenTargetBounds(
+                workMode: 1,
+                isDrawingTabletSurface: false,
+                mirrorPhysicalBounds: {
+                    assertTrue(false, "ExtendedDisplay must not query mirror physical bounds")
+                    return secondaryMirrorBounds
+                },
+                virtualDisplayBounds: virtualDisplayBounds,
+                mainDisplayBounds: mainBounds
+            )
+            assertTrue(resolvedExtended == virtualDisplayBounds, "ExtendedDisplay (workMode == 1) uses virtual display bounds")
+
+            let resolvedTablet = resolvePenTargetBounds(
+                workMode: 4,
+                isDrawingTabletSurface: true,
+                mirrorPhysicalBounds: { secondaryMirrorBounds },
+                virtualDisplayBounds: virtualDisplayBounds,
+                mainDisplayBounds: mainBounds
+            )
+            assertTrue(resolvedTablet == secondaryMirrorBounds, "DrawingTablet (workMode == 4) uses mirrored physical display bounds")
+        }
+
         print("PASS macOS stylus pen input unit tests")
     }
 }

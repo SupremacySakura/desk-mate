@@ -4505,6 +4505,77 @@ void test_coalesced_outbound_flush_preserves_three_or_more_small_packets() {
   CHECK_EQ(inputs[0].keycode, 0x1DU);
 }
 
+void test_buffered_peer_heartbeat_survives_eight_second_pump_stall() {
+  SessionPair pair(default_host_config(), default_device_config());
+  drive_to_streaming_with_first_idr(pair);
+
+  // Device emits its periodic heartbeat after 1s into the receive buffer while
+  // the host is stalled (e.g., synchronous capture/VDD setup).
+  pair.clock.advance_ns(deskmate::protocol::kHeartbeatIntervalNs);
+  pair.device.pump();
+
+  // Host resumes pumping 8s later (> 3s kPeerSilenceTimeoutNs).
+  pair.clock.advance_ns(7'000'000'000ULL);
+  pair.host.pump();
+  CHECK_EQ(static_cast<int>(pair.host.state()),
+           static_cast<int>(SessionState::Streaming));
+  CHECK(!pair.host.failure().has_value());
+
+  // Device also consumes the heartbeat host just flushed and stays Streaming.
+  pair.device.pump();
+  CHECK_EQ(static_cast<int>(pair.device.state()),
+           static_cast<int>(SessionState::Streaming));
+  CHECK(!pair.device.failure().has_value());
+
+  // Host consumes device's t=8s heartbeat, then 3s silence with no further
+  // device messages still triggers HeartbeatTimeout cleanly.
+  pair.host.pump();
+  CHECK_EQ(static_cast<int>(pair.host.state()),
+           static_cast<int>(SessionState::Streaming));
+  pair.clock.advance_ns(deskmate::protocol::kPeerSilenceTimeoutNs);
+  pair.host.pump();
+  CHECK_EQ(static_cast<int>(pair.host.state()),
+           static_cast<int>(SessionState::Failed));
+  CHECK_EQ(static_cast<int>(*pair.host.failure()),
+           static_cast<int>(SessionFailure::HeartbeatTimeout));
+}
+
+void test_eight_second_stall_without_peer_messages_fails_with_heartbeat_timeout() {
+  {
+    SessionPair pair(default_host_config(), default_device_config());
+    drive_to_streaming_with_first_idr(pair);
+    pair.clock.advance_ns(8'000'000'000ULL);
+    pair.host.pump();
+    CHECK_EQ(static_cast<int>(pair.host.state()),
+             static_cast<int>(SessionState::Failed));
+    CHECK_EQ(static_cast<int>(*pair.host.failure()),
+             static_cast<int>(SessionFailure::HeartbeatTimeout));
+  }
+  {
+    SessionPair pair(default_host_config(), default_device_config());
+    drive_to_streaming_with_first_idr(pair);
+    pair.clock.advance_ns(8'000'000'000ULL);
+    pair.device.pump();
+    CHECK_EQ(static_cast<int>(pair.device.state()),
+             static_cast<int>(SessionState::Failed));
+    CHECK_EQ(static_cast<int>(*pair.device.failure()),
+             static_cast<int>(SessionFailure::HeartbeatTimeout));
+  }
+}
+
+void test_buffered_handshake_reply_survives_stage_deadline_stall() {
+  SessionPair pair(default_host_config(), default_device_config());
+  pair.start();
+  pair.device.pump();  // Device queues ClientHello into device_to_host.
+
+  // Host stalls past the 2s stage_timeout_ns before pumping.
+  pair.clock.advance_ns(default_host_config().limits.stage_timeout_ns + 1);
+  pair.host.pump();
+  CHECK_EQ(static_cast<int>(pair.host.state()),
+           static_cast<int>(SessionState::AwaitingReady));
+  CHECK(!pair.host.failure().has_value());
+}
+
 }  // namespace
 
 int main() {
@@ -4697,6 +4768,12 @@ int main() {
        test_unknown_work_mode_rejects_without_terminating_and_bad_len_fails},
       {"coalesced outbound flush preserves three or more small packets",
        test_coalesced_outbound_flush_preserves_three_or_more_small_packets},
+      {"buffered peer heartbeat survives eight second pump stall",
+       test_buffered_peer_heartbeat_survives_eight_second_pump_stall},
+      {"eight second stall without peer messages fails with heartbeat timeout",
+       test_eight_second_stall_without_peer_messages_fails_with_heartbeat_timeout},
+      {"buffered handshake reply survives stage deadline stall",
+       test_buffered_handshake_reply_survives_stage_deadline_stall},
   };
   for (const auto& test : tests) {
     const int before = failures;

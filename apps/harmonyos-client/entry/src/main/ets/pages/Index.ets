@@ -773,6 +773,7 @@ struct Index {
       if (active) {
         this.syncDisplayTrackpadTuning();
       } else {
+        this.displayPenRouter.cancelIfActive(false);
         this.displayGestureRecognizer.reset(true, this.displayGestureListener);
       }
       native.setTouchEnabled(active);
@@ -1589,6 +1590,8 @@ struct Index {
       this.touchCaptureActive = false;
       native.setTouchEnabled(false);
     }
+    this.displayGestureRecognizer.reset(true, this.displayGestureListener);
+    this.displayPenRouter.cancelIfActive(false);
     this.stopAccessoryServices();
   }
 
@@ -1605,6 +1608,7 @@ struct Index {
     } else {
       this.displayGestureRecognizer.reset(true, this.displayGestureListener);
       this.displayPenRouter.cancelIfActive(false);
+      this.syncDisplayGestureGate();
     }
   }
 
@@ -2659,67 +2663,87 @@ struct Index {
           top: this.xComponentMarginTop()
         })
         .backgroundColor('#000000')
-        .onTouch((event: TouchEvent) => {
-          if (this.page !== 'display' || this.link.state !== 'connected' || !this.frameReady) {
-            return;
-          }
-          if (isStylusSourceTool(event.sourceTool)) {
-            if (this.hostSupportsStylusPen) {
-              this.displayPenRouter.handleTouchEvent(event, this.displayPenSurfaceRect(), false);
-              if (this.displayPenRouter.isPenDown()) {
-                this.displayGestureRecognizer.reset(true, this.displayGestureListener);
+
+      // XComponent bound to libraryname routes touch/hover directly to C++
+      // OH_NativeXComponent, bypassing ArkTS callbacks attached to it.
+      // Overlay a transparent ArkTS interaction layer aligned to the surface
+      // so stylus events (pressure/tilt/hover) and 10s-window canvas gestures
+      // work on display/mirror pages while HitTestMode.Transparent passes
+      // regular fingers down to C++ multi-touch when the gate is closed.
+      if (this.page === 'display') {
+        Stack()
+          .width(this.xComponentWidth())
+          .height(this.xComponentHeight())
+          .margin({
+            left: this.xComponentMarginLeft(),
+            top: this.xComponentMarginTop()
+          })
+          .backgroundColor(Color.Transparent)
+          .hitTestBehavior(HitTestMode.Transparent)
+          .zIndex(1)
+          .onTouch((event: TouchEvent) => {
+            if (this.page !== 'display' || this.link.state !== 'connected' || !this.frameReady) {
+              return;
+            }
+            if (isStylusSourceTool(event.sourceTool)) {
+              if (this.hostSupportsStylusPen) {
+                this.displayPenRouter.handleTouchEvent(event, this.displayPenSurfaceRect(), false);
+                if (this.displayPenRouter.isPenDown()) {
+                  this.displayGestureRecognizer.reset(true, this.displayGestureListener);
+                }
+              }
+              this.displayGestureRecognizer.recordStylusActivity(Date.now());
+              this.syncDisplayGestureGate();
+              return;
+            }
+            this.syncDisplayGestureConfig();
+            const nowMs: number = Date.now();
+            if (!this.displayGestureRecognizer.isDisplayShortcutGateOpen(nowMs)
+              && this.displayGestureRecognizer.isIdle()) {
+              this.syncDisplayGestureGate();
+              return;
+            }
+            const vp: DisplayViewport = this.currentDisplayViewport();
+            const pointers: Array<CanvasPointerInput> = this.buildDisplayCanvasPointerInputs(event);
+            this.displayGestureRecognizer.processTouchFrame(
+              nowMs,
+              vp.widthVp,
+              vp.heightVp,
+              pointers,
+              false,
+              this.displayPenRouter.isPenInRange(),
+              this.displayPenRouter.isPenDown(),
+              this.displayPenRouter.getLastPenInactiveAtMs(),
+              event.type === TouchType.Cancel,
+              this.displayGestureListener
+            );
+            if (this.displayGestureRecognizer.isIdle()) {
+              this.syncDisplayGestureGate();
+            }
+          })
+          .onHover((isHover: boolean, event: HoverEvent) => {
+            if (this.page === 'display' && this.link.state === 'connected' && this.frameReady) {
+              if (this.hostSupportsStylusPen) {
+                this.displayPenRouter.handleHover(isHover, event, this.displayPenSurfaceRect(), false);
+              }
+              if (isStylusSourceTool(event.sourceTool)) {
+                this.displayGestureRecognizer.recordStylusActivity(Date.now());
+                this.syncDisplayGestureGate();
               }
             }
-            this.displayGestureRecognizer.recordStylusActivity(Date.now());
-            this.syncDisplayGestureGate();
-            return;
-          }
-          this.syncDisplayGestureConfig();
-          const nowMs: number = Date.now();
-          if (!this.displayGestureRecognizer.isDisplayShortcutGateOpen(nowMs)
-            && this.displayGestureRecognizer.isIdle()) {
-            return;
-          }
-          const vp: DisplayViewport = this.currentDisplayViewport();
-          const pointers: Array<CanvasPointerInput> = this.buildDisplayCanvasPointerInputs(event);
-          this.displayGestureRecognizer.processTouchFrame(
-            nowMs,
-            vp.widthVp,
-            vp.heightVp,
-            pointers,
-            false,
-            this.displayPenRouter.isPenInRange(),
-            this.displayPenRouter.isPenDown(),
-            this.displayPenRouter.getLastPenInactiveAtMs(),
-            event.type === TouchType.Cancel,
-            this.displayGestureListener
-          );
-          if (this.displayGestureRecognizer.isIdle()) {
-            this.syncDisplayGestureGate();
-          }
-        })
-        .onHover((isHover: boolean, event: HoverEvent) => {
-          if (this.page === 'display' && this.link.state === 'connected' && this.frameReady) {
-            if (this.hostSupportsStylusPen) {
-              this.displayPenRouter.handleHover(isHover, event, this.displayPenSurfaceRect(), false);
+          })
+          .onHoverMove((event: HoverEvent) => {
+            if (this.page === 'display' && this.link.state === 'connected' && this.frameReady) {
+              if (this.hostSupportsStylusPen) {
+                this.displayPenRouter.handleHoverMove(event, this.displayPenSurfaceRect(), false);
+              }
+              if (isStylusSourceTool(event.sourceTool)) {
+                this.displayGestureRecognizer.recordStylusActivity(Date.now());
+                this.syncDisplayGestureGate();
+              }
             }
-            if (isStylusSourceTool(event.sourceTool)) {
-              this.displayGestureRecognizer.recordStylusActivity(Date.now());
-              this.syncDisplayGestureGate();
-            }
-          }
-        })
-        .onHoverMove((event: HoverEvent) => {
-          if (this.page === 'display' && this.link.state === 'connected' && this.frameReady) {
-            if (this.hostSupportsStylusPen) {
-              this.displayPenRouter.handleHoverMove(event, this.displayPenSurfaceRect(), false);
-            }
-            if (isStylusSourceTool(event.sourceTool)) {
-              this.displayGestureRecognizer.recordStylusActivity(Date.now());
-              this.syncDisplayGestureGate();
-            }
-          }
-        })
+          })
+      }
 
       if (this.page === 'drawing_tablet') {
         DrawingTabletView({

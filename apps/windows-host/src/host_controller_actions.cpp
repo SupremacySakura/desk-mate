@@ -14,18 +14,23 @@ void HostController::set_service_running(bool enabled) {
 }
 
 void HostController::set_video_enabled(bool enabled) {
+  std::vector<std::shared_ptr<LinkChannel>> list;
   {
     std::lock_guard lock(mutex_);
     video_enabled_ = enabled;
     for (auto& [id, ch] : channels_) {
       (void)id;
       ch->capture_dirty.store(true, std::memory_order_release);
-      {
-        std::lock_guard wlock(ch->wake_mutex);
-        ch->wakeup = true;
-      }
-      wake_channel(ch);
+      list.push_back(ch);
     }
+  }
+  for (auto& ch : list) {
+    request_capture_sync(ch, true);
+    {
+      std::lock_guard wlock(ch->wake_mutex);
+      ch->wakeup = true;
+    }
+    wake_channel(ch);
   }
 }
 
@@ -965,7 +970,8 @@ void HostController::handle_host_event(deskmate::protocol::HostEvent event) {
   for (auto& ch : list) {
     (void)ch->session->handle_host_event(event);
     if (event == deskmate::protocol::HostEvent::WillSleep) {
-      stop_capture_for_channel(ch);
+      ch->capture_dirty.store(true, std::memory_order_release);
+      request_capture_sync(ch, true);
     }
     {
       std::lock_guard wlock(ch->wake_mutex);

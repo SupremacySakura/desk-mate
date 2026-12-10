@@ -217,18 +217,6 @@ void EndpointCore::pump() {
     clear_outbound();
     return;
   }
-  if (deadline_ns_.has_value() && clock_.now_ns() >= *deadline_ns_) {
-    handle_stage_timeout();
-    flush_outbound();
-    return;
-  }
-  if (liveness_active_ &&
-      clock_.now_ns() >=
-          saturating_add(last_valid_message_ns_, kPeerSilenceTimeoutNs)) {
-    fail_with(SessionFailure::HeartbeatTimeout, false);
-    return;
-  }
-  maybe_send_heartbeat();
 
   std::array<std::uint8_t, 16384> buffer{};
   while (state_ != SessionState::Failed) {
@@ -261,6 +249,24 @@ void EndpointCore::pump() {
     clear_outbound();
     return;
   }
+
+  if (deadline_ns_.has_value() && clock_.now_ns() >= *deadline_ns_) {
+    handle_stage_timeout();
+    flush_outbound();
+    if (state_ == SessionState::Failed || state_ == SessionState::Stopping ||
+        state_ == SessionState::Stopped) {
+      clear_outbound();
+      return;
+    }
+  }
+  if (liveness_active_ &&
+      clock_.now_ns() >=
+          saturating_add(last_valid_message_ns_, kPeerSilenceTimeoutNs)) {
+    fail_with(SessionFailure::HeartbeatTimeout, false);
+    return;
+  }
+
+  maybe_send_heartbeat();
   flush_outbound();
 }
 

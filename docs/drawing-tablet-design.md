@@ -197,7 +197,7 @@ func postTabletPoint(
      - `event.setIntegerValueField(.tabletEventDeviceID, value: Int64(deviceID))`
    - 通过 `event.post(tap: .cghidEventTap)` 投递；压感/倾角事件不经 `QuartzTrackpadSurfaceState` 平滑滤波，保持原始高频采样直通。
 3. **高优旁路与手指冲突清理**：
-   - `TouchInputEngine.processPen(_:displayBounds:)` 直接绕过 `currentMode`（无论当前为 `nativeTouch` / `virtualTrackpad` / `compatibleGestures` / `singleTouchOnly`），将 `(x, y)` 绝对映射至 `displayBounds`（数位屏模式为当前扩展/镜像屏矩形；纯数位板模式为选定目标物理屏 `CGDisplayBounds(targetDisplayID)`）。
+   - `TouchInputEngine.processPen(_:displayBounds:)` 直接绕过 `currentMode`（无论当前为 `nativeTouch` / `virtualTrackpad` / `compatibleGestures` / `singleTouchOnly`），将 `(x, y)` 绝对映射至 `displayBounds`；`targetBoundsForPen(channel:isDrawingTabletSurface:)` 对 `WorkMode::MirrorDisplay (3)` 与 `WorkMode::DrawingTablet (4)` 均通过 `resolveMirrorPhysicalDisplay(for:)` 解析当前被镜像或选定的物理显示器矩形（多屏镜像非主物理显示器时同样精确落点），扩展屏模式映射至虚拟屏 `displaySession?.bounds()`。
    - 若笔介入时存在未结束的手指拖拽或双指滚动，先温和收尾手指状态（抬起/结束滚动），避免鼠标按键状态卡死。
 
 ### 3.2 纯数位板模式与目标物理屏管理
@@ -267,7 +267,7 @@ func postTabletPoint(
    - 规则：
      - 只要 `isPenDown === true`（落笔绘制中），一切手指触控一律丢弃并立即 `TouchCancel` 清理在途手指/双指状态，确保笔轨迹绝不被打断；
      - 笔悬停（`isPenInRange`）或抬笔后 `150 ms` 窗口内（`nowMs - lastPenInactiveAtMs < 150`），单指误触及掌压大面积触点（`major >= 48 vp` / `normalizedSize >= 0.45` / `canceled`）一律屏蔽；而清晰的 2 指（缩放/平移/轻点撤销）与 3 指（轻点重做）手势可在 `!isPenDown` 时顺畅并行。
-     - 扩展/镜像屏下，ArkTS 通过 `native.setDisplayGestureGate(gateOpen)` 与 C++ `napi_init.cpp`（`DispatchTouchEvent`）协同切换：门控开启时由 `CanvasGestureRecognizer` 接管撤销/重做拦截与触控快照转发，门控关闭时继续走 C++ 原生 120 Hz 低延迟转发（且仅屏蔽 `tipDown` 与悬停/150 ms 窗口内单指掌压）。
+     - 扩展/镜像屏下，因 `XComponent` 绑定 `libraryname` 后 ArkUI 会跳过其自身 `.onTouch`/`.onHover` 回调，`Index.ets` 在 `XComponent` 正上方（`zIndex(1)`，位于 `DisplayHudOverlay` `zIndex(2)` 之下）对齐叠放 `HitTestMode.Transparent` 的透明 ArkTS 交互承接层捕获压感笔与门控手指触控；ArkTS 通过 `native.setDisplayGestureGate(gateOpen)` 与 C++ `napi_init.cpp`（`DispatchTouchEvent`）协同切换：门控开启时由 `CanvasGestureRecognizer` 接管撤销/重做拦截与触控快照转发，门控关闭时继续透传走 C++ 原生 120 Hz 低延迟转发（且仅屏蔽 `tipDown` 与悬停/150 ms 窗口内单指掌压）。
 
 ### 5.2 纯数位板坐标等比居中映射算法
 
