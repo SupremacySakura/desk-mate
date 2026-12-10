@@ -4,6 +4,7 @@
 
 **将鸿蒙（HarmonyOS）与 Android 平板/手机通过 USB 有线连接变成 macOS / Windows 的低延迟、高刷新率扩展副屏 —— 支持多设备同时接入与四模式反向触控。**
 
+[![Website & Docs](https://img.shields.io/badge/官网与文档-GitHub%20Pages-0A59F7?style=flat-square)](https://supremacysakura.github.io/desk-mate/)
 [![macOS](https://img.shields.io/badge/macOS-15%2B-111111?style=flat-square&logo=apple&logoColor=white)](./apps/macos-host)
 [![Windows](https://img.shields.io/badge/Windows-10%2F11%20x64-0078D6?style=flat-square&logo=windows&logoColor=white)](./apps/windows-host)
 [![HarmonyOS NEXT](https://img.shields.io/badge/HarmonyOS-NEXT%206.1%2B-0A59F7?style=flat-square)](./apps/harmonyos-client)
@@ -13,7 +14,7 @@
 [![Stack](https://img.shields.io/badge/技术栈-C%2B%2B20%20%C2%B7%20Swift%20%C2%B7%20Win32%2FD2D%20%C2%B7%20ArkTS%20%C2%B7%20Android-5A545E?style=flat-square)](#仓库结构)
 [![License](https://img.shields.io/badge/开源协议-PolyForm%20Noncommercial%201.0.0-B9975B?style=flat-square)](./LICENSE)
 
-简体中文 | [English](./README.en.md)
+简体中文 | [English](./README.en.md) | [官方宣传站与在线文档](https://supremacysakura.github.io/desk-mate/)
 
   <br />
   <b>📱 HarmonyOS NEXT 客户端 <code>v1.16.0</code> 已上架华为应用市场 —— 鸿蒙平板 / 手机用户可直接在华为应用市场搜索「桌伴副屏」安装，无需重签或安装 DevEco Studio。</b>
@@ -23,17 +24,34 @@
 ---
 
 <div align="center">
-  <img src="./docs/assets/screenshot-extended-display.jpg" alt="DeskMate 连接 HUAWEI MatePad Pro 12.2 作为 120 Hz 扩展副屏的实拍截图" width="880" />
-  <br />
-  <sub>
-    <i>扩展副屏实拍：<b>HUAWEI MatePad Pro 12.2</b>（主屏左侧，2800×1840 @ 120 Hz HEVC 硬件直出），右上角悬浮胶囊实时显示当前帧率、码率与协商分辨率。</i>
-  </sub>
-  <br /><br />
-  <img src="./docs/assets/screenshot-host-ui.png" alt="DeskMate 桌面主控端 Quiet Squircle 界面截图" width="880" />
-  <br />
-  <sub>
-    <i>主控工作台：<b>Quiet Squircle</b> 配色风格结合极简类 Oink 双栏布局，支持系统浅/深双色自适应；左侧按「本机 / 在线 / 离线」分组展示设备、OS 图标与音频路由入口，右侧为全出血多屏空间拓扑画布，可点选或拖动屏幕卡片调整排布，左下角状态胶囊实时显示选中屏幕的分辨率与刷新率。</i>
-  </sub>
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="./docs/assets/screenshot-host-ui.png" alt="桌伴副屏桌面主控工作台：Quiet Squircle 双栏极简界面与多设备空间拓扑画布" width="420" />
+      <br />
+      <sub><b>桌面主控工作台</b>：Quiet Squircle 双栏极简工作台，左侧展示「本机 / 在线 / 离线」设备与音频路由，右侧为多设备空间拓扑画布。</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="./website/src/assets/screenshot-home-modes.png" alt="桌伴副屏客户端四模式首页：活跃主机主卡、2×2 工作模式卡片与历史设备记录" width="420" />
+      <br />
+      <sub><b>客户端四模式首页</b>：活跃主机主卡 + 2×2 工作模式卡片（扩展副屏 / 镜像主屏 / 键盘与触控板 / 数位板）与历史设备记录。</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <img src="./website/src/assets/screenshot-drawing-tablet.png" alt="桌伴副屏纯数位板画布：零视频流 OLED 深色画布与左侧可折叠 ExpressKeys 快捷键栏" width="420" />
+      <br />
+      <sub><b>纯数位板画布</b>：零视频流 OLED 深色画布等比映射物理显示器，配零延迟双环悬停光标与左右手可折叠 ExpressKeys 栏。</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="./website/src/assets/screenshot-expresskeys-editor.png" alt="桌伴副屏自定义 ExpressKeys 编辑器：多方案管理、4 种触发动作与分组可视化选键" width="420" />
+      <br />
+      <sub><b>自定义 ExpressKeys 编辑器</b>：支持最多 12 套场景方案、macOS / Windows 自动键帽适配、4 种触发动作与分组可视化选键。</sub>
+    </td>
+  </tr>
+</table>
+
 </div>
 
 ---
@@ -111,7 +129,7 @@ DeskMate 将与操作系统无关的协议状态机、调度器和恢复逻辑�
      ```
 2. **Windows 端（`DeskMate-v*-windows-x64.zip`）**
    - 解压后直接双击运行静态链接的 **`桌伴副屏.exe`**（无需安装 VC++ 运行库或额外 DLL）；**压缩包 `drivers/` 目录已内置 `zadig-2.9.exe` 与 `parsec-vdd-0.45.0.0-setup.exe`**，一次下载即可完成全部配置。
-   - ⚠️ **Windows 首次使用必看**：请按下方 **[Windows 端首次配置指南（Zadig + Parsec VDD）](#windows-端首次配置指南必读)** 完成 **Zadig 安装 WinUSB 驱动** 与 **Parsec VDD 虚拟屏驱动安装**（也可直接在工作台界面点击 **「启动 Zadig」/「安装驱动」** 一键调起内置工具）。
+   - ⚠️ **Windows 首次使用必看**：请按下方 **[Windows 端首次配置指南（WinUSB + Parsec VDD）](#windows-端首次配置指南必读)** 完成 **WinUSB 驱动绑定** 与 **Parsec VDD 虚拟屏驱动安装**（工作台已内置「一键绑定 WinUSB」与「安装驱动」，也保留 `Zadig` 作为手动兜底）。
 3. **Android 端（`DeskMate-v*-android.apk`）** *（下载即装）*
    - 直接下载 `.apk` 到 Android 8.0+ 平板或手机安装即可使用（内置 `arm64-v8a` 真机与 `x86_64` 架构，无需配置 Android Studio 或开启 USB 调试）。
 4. **鸿蒙端（HarmonyOS NEXT）**
@@ -217,9 +235,9 @@ Windows 没有像 macOS `CGVirtualDisplay` 那样的系统级用户态虚拟显�
 #### 第四步：完成系统权限与驱动准备
 
 - **macOS**：按界面引导授予 **屏幕录制权限**（用于 `ScreenCaptureKit`）与 **辅助功能权限**（用于反向触控；在主窗口点 **「一键获取」**，覆写重编后如失效点 **「重置旧授权」**）。
-- **Windows**：完成上方 **[Windows 端首次配置指南](#windows-端首次配置指南必读)** 中的 **Zadig WinUSB 绑定** 与 **Parsec VDD 安装**，并在 DeskMate **「设置 → 系统环境与驱动」** 确认全绿就绪。
+- **Windows**：完成上方 **[Windows 端首次配置指南](#windows-端首次配置指南必读)** 中的 **WinUSB 绑定** 与 **Parsec VDD 安装**，并在 DeskMate **「设置 → 系统环境与驱动」** 确认全绿就绪。
 
-#### 第四步：连接一台或多台设备作为副屏
+#### 第五步：连接一台或多台设备作为副屏
 
 1. 在平板或手机上打开 **DeskMate** 应用。
 2. 用 USB 数据线将一台或多台设备接入电脑。
@@ -304,6 +322,7 @@ desk-mate/
 │   ├── windows-host/          # Windows 主控端（Direct2D 工作台、Parsec VDD 虚拟屏、DXGI、Media Foundation、WinUSB、SendInput）
 │   ├── harmonyos-client/      # HarmonyOS NEXT 客户端（ArkTS 自适应界面 + C++ N-API AOA 通信与 AVCodec 硬解）
 │   └── android-client/        # Android 客户端（UsbManager 配件 fd、MediaCodec Surface、MotionEvent 触控）
+├── website/                   # 官方中文宣传站与在线文档门户（Astro + Starlight）
 ├── docs/
 │   ├── assets/                # README 展示图片等资源
 │   ├── architecture.md        # 工程架构设计与双端平台边界说明
@@ -322,7 +341,7 @@ desk-mate/
 ## 常见问题排查
 
 - **Windows：手机点允许后仍显示等待接入，或一直卡在协商 / 没出画面**
-  请按 **[步骤 1：Zadig 驱动安装](#步骤-1使用-zadig-安装-usb-aoawinusb-驱动)** 为设备的 `18D1:2D00` / `18D1:2D01`（Interface 0）绑定 **WinUSB** 驱动（或安装 **UsbDk**），并彻底退出后台占用 USB 的 `hdc`、`adb` 或手机助手程序。
+  请按 **[步骤 1：一键绑定 USB AOA（WinUSB）驱动与排查端口占用](#步骤-1一键绑定-usb-aoawinusb驱动与排查端口占用)** 在工作台点击 **「一键绑定 WinUSB」**（或使用 **Zadig** 手动为设备的 `18D1:2D00` / `18D1:2D01` Interface 0 绑定 **WinUSB**，也可安装 **UsbDk**），并彻底退出后台占用 USB 的 `hdc`、`adb` 或手机助手程序。
 - **Windows：连接后手机只显示电脑已有屏幕或全黑，没有扩展出新屏幕**
   请确认已安装 **[Parsec VDD](#步骤-2安装-parsec-vdd-创建独立虚拟扩展屏)** 并在 DeskMate **「设置 → 系统环境与驱动」** 显示为绿色；若手动开启了 `ParsecVDisplay` 窗口，请关闭它后重新插拔设备让 DeskMate 自动创建虚拟屏。
 - **连接后一直停在「等待设备确认」（`awaiting_client_hello`）**
@@ -338,6 +357,7 @@ desk-mate/
 
 ## 参与贡献与技术文档
 
+- 官方中文宣传站与在线文档：[supremacysakura.github.io/desk-mate](https://supremacysakura.github.io/desk-mate/)
 - 工程架构与双端平台说明：[docs/architecture.md](./docs/architecture.md)
 - 协议与线缆格式规范：[docs/protocol.md](./docs/protocol.md)
 - Pro 显示体验设计文档（镜像主屏 / 文字清晰度 / HiDPI 快捷缩放）：[docs/pro-display-design.md](./docs/pro-display-design.md)

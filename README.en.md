@@ -4,6 +4,7 @@
 
 **Turn HarmonyOS and Android tablets/phones into low-latency, high-refresh-rate wired extended displays for macOS and Windows — with multi-device support and reverse touch input.**
 
+[![Website & Docs](https://img.shields.io/badge/Website%20%26%20Docs-GitHub%20Pages-0A59F7?style=flat-square)](https://supremacysakura.github.io/desk-mate/)
 [![macOS](https://img.shields.io/badge/macOS-15%2B-111111?style=flat-square&logo=apple&logoColor=white)](./apps/macos-host)
 [![Windows](https://img.shields.io/badge/Windows-10%2F11%20x64-0078D6?style=flat-square&logo=windows&logoColor=white)](./apps/windows-host)
 [![HarmonyOS NEXT](https://img.shields.io/badge/HarmonyOS-NEXT%206.1%2B-0A59F7?style=flat-square)](./apps/harmonyos-client)
@@ -13,7 +14,7 @@
 [![Stack](https://img.shields.io/badge/Stack-C%2B%2B20%20%C2%B7%20Swift%20%C2%B7%20Win32%2FD2D%20%C2%B7%20ArkTS%20%C2%B7%20Android-5A545E?style=flat-square)](#project-layout)
 [![License](https://img.shields.io/badge/License-PolyForm%20Noncommercial%201.0.0-B9975B?style=flat-square)](./LICENSE)
 
-[简体中文](./README.md) | English
+[简体中文](./README.md) | English | [Official Website & Docs (Chinese)](https://supremacysakura.github.io/desk-mate/)
 
   <br />
   <b>📱 The HarmonyOS NEXT client <code>v1.16.0</code> is now live on Huawei AppGallery — HarmonyOS tablet/phone users can search for <code>桌伴副屏</code> in AppGallery and install it directly, no re-signing or DevEco Studio required.</b>
@@ -23,17 +24,34 @@
 ---
 
 <div align="center">
-  <img src="./docs/assets/screenshot-extended-display.jpg" alt="DeskMate extending macOS desktop onto HUAWEI MatePad Pro 12.2 at 120 Hz over USB-C AOA" width="880" />
-  <br />
-  <sub>
-    <i>Live extended display session: <b>HUAWEI MatePad Pro 12.2</b> (left of main display, 2800×1840 @ 120 Hz HEVC over USB-C AOA) with the live FPS/bitrate HUD pill in the top-right corner.</i>
-  </sub>
-  <br /><br />
-  <img src="./docs/assets/screenshot-host-ui.png" alt="DeskMate Desktop Host Quiet Squircle UI screenshot" width="880" />
-  <br />
-  <sub>
-    <i>Desktop Host UI: <b>Quiet Squircle</b> Light/Dark adaptive styling in a minimalist two-column layout, with a <b>Local / Online / Offline</b> device sidebar showing OS icons and audio-routing controls beside a full-bleed multi-display spatial topology canvas. Click or drag display tiles to rearrange them; the bottom-left status capsule shows the selected display's resolution and refresh rate.</i>
-  </sub>
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="./docs/assets/screenshot-host-ui.png" alt="DeskMate Desktop Host Quiet Squircle two-column studio UI and multi-display spatial topology canvas" width="420" />
+      <br />
+      <sub><b>Desktop Host Studio</b>: Minimalist Quiet Squircle two-column UI with Local / Online / Offline devices & audio routing on the left and a multi-display spatial topology canvas on the right.</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="./website/src/assets/screenshot-home-modes.png" alt="DeskMate client 4-mode home screen showing active host hero card, 2x2 work mode cards, and recent hosts" width="420" />
+      <br />
+      <sub><b>Client 4-Mode Home</b>: Active host hero card, 2×2 mode cards (Extended Display / Mirror Primary / Keyboard & Trackpad / Drawing Tablet), and recent host history.</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <img src="./website/src/assets/screenshot-drawing-tablet.png" alt="DeskMate Pure Drawing Tablet mode dark OLED canvas with collapsible left ExpressKeys bar" width="420" />
+      <br />
+      <sub><b>Pure Drawing Tablet Canvas</b>: Zero-video dark OLED canvas proportionally mapped to a physical display, paired with a zero-lag hover reticle and collapsible left/right ExpressKeys bar.</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="./website/src/assets/screenshot-expresskeys-editor.png" alt="DeskMate Custom ExpressKeys Editor modal with multi-profile tabs, 4 trigger actions, and grouped key picker" width="420" />
+      <br />
+      <sub><b>Custom ExpressKeys Editor</b>: Up to 12 scene profiles, automatic macOS / Windows keycap adaptation, 4 trigger actions, and a grouped visual key picker.</sub>
+    </td>
+  </tr>
+</table>
+
 </div>
 
 ---
@@ -224,7 +242,7 @@ All locally packaged deliverables should be placed under `dist/<platform>/` (nev
 - **macOS**: Grant **Screen Recording** and **Accessibility** (one-click inside DeskMate Overview/Settings; click **重置旧授权** if rebuilding invalidates cached permissions).
 - **Windows**: Follow **[Windows Host First-Time Setup](#windows-host-first-time-setup-required)** to bind **WinUSB via Zadig** and install **Parsec VDD**, then verify green checks in **Settings → System & Drivers**.
 
-#### 4. Connect One or Multiple Devices
+#### 5. Connect One or Multiple Devices
 
 1. Open **DeskMate** on your HarmonyOS / Android tablet(s) or phone(s).
 2. Connect them to your computer with USB-C cables.
@@ -309,6 +327,7 @@ desk-mate/
 │   ├── windows-host/          # Windows Host app (Direct2D UI, Parsec VDD, DXGI, Media Foundation, WinUSB, SendInput)
 │   ├── harmonyos-client/      # HarmonyOS NEXT client (ArkTS UI + C++ N-API native AOA & AVCodec decoder)
 │   └── android-client/        # Android client (UsbManager accessory fd, MediaCodec Surface, MotionEvent touch)
+├── website/                   # Official Chinese website & online docs portal (Astro + Starlight)
 ├── docs/
 │   ├── assets/                # Documentation screenshots & media
 │   ├── architecture.md        # System architecture & platform constraints
@@ -343,6 +362,7 @@ desk-mate/
 
 ## Contributing & Docs
 
+- Official Website & Online Docs (Simplified Chinese): [supremacysakura.github.io/desk-mate](https://supremacysakura.github.io/desk-mate/)
 - System Architecture & Platform Constraints: [docs/architecture.md](./docs/architecture.md)
 - Protocol & Wire Format Spec: [docs/protocol.md](./docs/protocol.md)
 - Pro Display Experience Design (Mirror / Text Sharp / HiDPI Scaling): [docs/pro-display-design.md](./docs/pro-display-design.md)
