@@ -19,15 +19,26 @@ import java.util.List;
 final class DiagnosticsSection {
     interface Callbacks {
         void onReconnectUsb();
+        void onCopySummary();
         void onBackSettings();
         void onBackHome();
     }
 
     private WiredLinkSchematicView schematicView;
+    private LinearLayout faultBannerCard;
+    private TextView faultTitleView;
+    private TextView faultDetailView;
+    private TextView copySummaryButtonView;
+    private boolean lastFaultWarning;
     private final List<TextView> diagnosticValueViews = new ArrayList<>();
 
     void clear() {
         schematicView = null;
+        faultBannerCard = null;
+        faultTitleView = null;
+        faultDetailView = null;
+        copySummaryButtonView = null;
+        lastFaultWarning = false;
         diagnosticValueViews.clear();
     }
 
@@ -49,10 +60,14 @@ final class DiagnosticsSection {
                 UiModels.dp(activity, 16f), UiModels.dp(activity, 20f));
             col.addView(UiModels.makePageHeader(activity, palette, "连接与解码诊断", 19f),
                 UiModels.bottomMarginLp(activity, 12f));
+            col.addView(buildFaultBannerCard(activity, palette),
+                UiModels.bottomMarginLp(activity, 10f));
             col.addView(buildDiagnosticsCard(activity, palette, true),
                 UiModels.bottomMarginLp(activity, 12f));
             col.addView(makeReconnectUsbButton(activity, palette, UiModels.dp(activity, 42f),
-                callbacks::onReconnectUsb));
+                callbacks::onReconnectUsb), UiModels.bottomMarginLp(activity, 10f));
+            col.addView(makeCopySummaryButton(activity, palette, UiModels.dp(activity, 42f),
+                callbacks::onCopySummary));
             parent.addView(col, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
             return;
@@ -70,7 +85,9 @@ final class DiagnosticsSection {
         schematicView = new WiredLinkSchematicView(activity);
         leftCol.addView(schematicView, UiModels.bottomMarginLp(activity, 10f));
         leftCol.addView(makeReconnectUsbButton(activity, palette, UiModels.dp(activity, 38f),
-            callbacks::onReconnectUsb));
+            callbacks::onReconnectUsb), UiModels.bottomMarginLp(activity, 10f));
+        leftCol.addView(makeCopySummaryButton(activity, palette, UiModels.dp(activity, 38f),
+            callbacks::onCopySummary));
         final LinearLayout.LayoutParams leftLp = new LinearLayout.LayoutParams(
             0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.35f);
         leftLp.rightMargin = UiModels.dp(activity, 24f);
@@ -80,6 +97,8 @@ final class DiagnosticsSection {
         rightCol.setOrientation(LinearLayout.VERTICAL);
         rightCol.addView(UiModels.makePageHeader(activity, palette, "连接与解码诊断", 20f),
             UiModels.bottomMarginLp(activity, 12f));
+        rightCol.addView(buildFaultBannerCard(activity, palette),
+            UiModels.bottomMarginLp(activity, 10f));
         rightCol.addView(buildDiagnosticsCard(activity, palette, false),
             UiModels.bottomMarginLp(activity, 12f));
 
@@ -106,6 +125,57 @@ final class DiagnosticsSection {
                 UiModels.setTextIfChanged(diagnosticValueViews.get(i), vals[i]);
             }
         }
+    }
+
+    void updateFault(Activity activity, StudioDrawables.Palette palette,
+                     ConnectionDiagnostics.Attribution fault) {
+        if (faultBannerCard == null || faultTitleView == null || faultDetailView == null) {
+            return;
+        }
+        final boolean show = fault != null
+            && fault.kind != ConnectionDiagnostics.FaultKind.NONE
+            && !fault.title.isEmpty();
+        final int targetVis = show ? View.VISIBLE : View.GONE;
+        if (faultBannerCard.getVisibility() != targetVis) {
+            faultBannerCard.setVisibility(targetVis);
+        }
+        if (!show) {
+            return;
+        }
+        if (lastFaultWarning != fault.isWarning) {
+            lastFaultWarning = fault.isWarning;
+            faultBannerCard.setBackground(StudioDrawables.card(
+                activity,
+                fault.isWarning ? palette.warningSoft : palette.surface,
+                fault.isWarning ? palette.warningBorder : palette.hairline,
+                16f, 0.8f));
+        }
+        UiModels.setTextIfChanged(faultTitleView, fault.title);
+        UiModels.setTextIfChanged(faultDetailView, fault.detail);
+    }
+
+    private View buildFaultBannerCard(Activity activity, StudioDrawables.Palette palette) {
+        faultBannerCard = new LinearLayout(activity);
+        faultBannerCard.setOrientation(LinearLayout.VERTICAL);
+        faultBannerCard.setVisibility(View.GONE);
+        faultBannerCard.setPadding(
+            UiModels.dp(activity, 14f), UiModels.dp(activity, 12f),
+            UiModels.dp(activity, 14f), UiModels.dp(activity, 12f));
+        faultBannerCard.setBackground(StudioDrawables.card(
+            activity, palette.surface, palette.hairline, 16f, 0.8f));
+
+        faultTitleView = new TextView(activity);
+        faultTitleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+        faultTitleView.setTypeface(Typeface.DEFAULT_BOLD);
+        faultTitleView.setTextColor(palette.ink);
+        faultBannerCard.addView(faultTitleView, UiModels.bottomMarginLp(activity, 4f));
+
+        faultDetailView = new TextView(activity);
+        faultDetailView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        faultDetailView.setLineSpacing(UiModels.dp(activity, 2.5f), 1.0f);
+        faultDetailView.setTextColor(palette.inkSecondary);
+        faultBannerCard.addView(faultDetailView);
+        return faultBannerCard;
     }
 
     private View buildDiagnosticsCard(Activity activity, StudioDrawables.Palette palette, boolean compact) {
@@ -163,6 +233,34 @@ final class DiagnosticsSection {
             ViewGroup.LayoutParams.MATCH_PARENT, heightPx));
         UiModels.attachPressScale(btn);
         btn.setOnClickListener(v -> onTap.run());
+        return btn;
+    }
+
+    private View makeCopySummaryButton(Activity activity, StudioDrawables.Palette palette,
+                                       int heightPx, Runnable onTap) {
+        final TextView btn = new TextView(activity);
+        copySummaryButtonView = btn;
+        btn.setText("复制诊断摘要");
+        btn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        btn.setTypeface(Typeface.DEFAULT_BOLD);
+        btn.setTextColor(palette.ink);
+        btn.setGravity(Gravity.CENTER);
+        btn.setBackground(StudioDrawables.card(
+            activity, palette.surface, palette.hairline, 12f, 0.8f));
+        btn.setLayoutParams(new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, heightPx));
+        UiModels.attachPressScale(btn);
+        btn.setOnClickListener(v -> {
+            onTap.run();
+            if (copySummaryButtonView == btn) {
+                btn.setText("已复制诊断摘要");
+                btn.postDelayed(() -> {
+                    if (copySummaryButtonView == btn) {
+                        btn.setText("复制诊断摘要");
+                    }
+                }, 1800L);
+            }
+        });
         return btn;
     }
 }

@@ -1832,6 +1832,73 @@ bool VirtualDisplayManager::has_created_display(std::uint64_t link_id) const {
   return it != managed_.end() && it->second.monitor_handle != 0;
 }
 
+std::vector<std::uint64_t>
+VirtualDisplayManager::verify_and_recover_after_resume(
+    const std::vector<MonitorInfo>& monitors, std::string& log_out) {
+  std::vector<std::uint64_t> dropped;
+  std::lock_guard lock(mutex_);
+#ifdef _WIN32
+  bool parsec_handle_reopened = false;
+  if (parsec_handle_ != nullptr) {
+    int ver = 0;
+    if (!parsec_vdd_ioctl(static_cast<HANDLE>(parsec_handle_), kVddIoctlVersion,
+                          nullptr, 0, &ver)) {
+      CloseHandle(static_cast<HANDLE>(parsec_handle_));
+      parsec_handle_ = open_parsec_vdd_handle();
+      parsec_handle_reopened = true;
+      log_out += "parsec_handle_reopened; ";
+    }
+  }
+  for (auto it = managed_.begin(); it != managed_.end();) {
+    const ManagedDisplay& md = it->second;
+    const MonitorInfo* matched =
+        find_monitor_by_identity(monitors, md.adapter_low, md.adapter_high,
+                                 md.target_id, md.device_name,
+                                 md.monitor_handle);
+    const bool still_valid =
+        matched != nullptr && matched->is_virtual &&
+        !(md.backend == VirtualDisplayBackend::ParsecVdd &&
+          parsec_handle_reopened);
+    if (!still_valid) {
+      if (md.backend == VirtualDisplayBackend::MttVdd) {
+        mtt_managed_count_ = std::max(0, mtt_managed_count_ - 1);
+      }
+      dropped.push_back(it->first);
+      log_out += "dropped link=" + std::to_string(it->first) + "; ";
+      it = managed_.erase(it);
+    } else {
+      md.monitor_handle = matched->handle;
+      md.adapter_low = matched->adapter_low;
+      md.adapter_high = matched->adapter_high;
+      md.target_id = matched->target_id;
+      md.device_name = matched->name;
+      ++it;
+    }
+  }
+  bool any_parsec = false;
+  for (const auto& [id, md] : managed_) {
+    (void)id;
+    if (md.backend == VirtualDisplayBackend::ParsecVdd) {
+      any_parsec = true;
+      break;
+    }
+  }
+  if (!any_parsec) {
+    keepalive_stop_.store(true, std::memory_order_release);
+  } else if (parsec_handle_ != nullptr) {
+    ensure_keepalive_started_locked();
+  }
+#else
+  (void)monitors;
+  (void)log_out;
+  for (const auto& [id, md] : managed_) {
+    (void)id;
+    (void)md;
+  }
+#endif
+  return dropped;
+}
+
 #ifdef _WIN32
 void VirtualDisplayManager::ensure_keepalive_started_locked() {
   if (keepalive_thread_.joinable()) {

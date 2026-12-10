@@ -90,6 +90,14 @@ struct HostWindowState: Equatable {
     var fixedSource = false
     var needsRestart = false
     var canRetry = false
+    var faultKind = "none"
+    var faultTitle = ""
+    var faultMessage = ""
+    var faultAction = "none"
+    var faultActionLabel = ""
+    var faultStopCommand = ""
+    var faultIsWarning = false
+    var faultSummary = ""
     var update = UpdateStateSnapshot()
     var diagnostic = ""
 }
@@ -100,6 +108,8 @@ final class HostWindowModel: ObservableObject {
     @Published var settingsSection: HostWindow.SettingsSection = .general
     @Published var showDiagnostics = false
     @Published var copiedDiagnostics = false
+    @Published var copiedFaultStopCommand = false
+    @Published var copiedFaultSummary = false
     @Published var renamingDeviceID: String? = nil
     @Published var renameDraft: String = ""
     @Published var mirrorDraft: String = ""

@@ -65,6 +65,33 @@ void HostController::discovery_loop() {
       break;
     }
 
+    if (system_sleeping_.load(std::memory_order_acquire)) {
+      bool timed_out = false;
+      {
+        std::lock_guard lock(mutex_);
+        if (sleep_started_at_.time_since_epoch().count() > 0 &&
+            std::chrono::steady_clock::now() - sleep_started_at_ >
+                std::chrono::seconds(20)) {
+          timed_out = true;
+          sleep_started_at_ = {};
+        }
+        waiting_since_ = {};
+      }
+      if (timed_out) {
+        system_sleeping_.store(false, std::memory_order_release);
+        append_log("[discovery] 系统休眠保护超过 20s，自动恢复 USB 发现");
+      } else {
+        std::unique_lock dlock(discovery_mutex_);
+        discovery_cv_.wait_for(dlock, std::chrono::milliseconds(250), [this] {
+          return discovery_stop_.load(std::memory_order_acquire) ||
+                 discovery_wakeup_ ||
+                 !system_sleeping_.load(std::memory_order_acquire);
+        });
+        discovery_wakeup_ = false;
+        continue;
+      }
+    }
+
     std::unordered_set<std::uint16_t> owned_bus_addrs;
     std::unordered_set<std::string> active_keys;
     std::unordered_set<std::string> active_ids;
@@ -104,15 +131,24 @@ void HostController::discovery_loop() {
       continue;
     }
 
-    if (discovery_reload_requested_.exchange(false,
-                                             std::memory_order_acq_rel)) {
-      auto reloaded = std::make_unique<LibusbAoaDiscovery>();
-      reloaded->set_log_callback([this](std::string msg) { append_log(msg); });
-      if (reloaded->initialized()) {
-        const bool usbdk_on = reloaded->using_usbdk();
-        discovery_ = std::move(reloaded);
-        append_log(std::string("[discovery] 已热重载 USB 发现服务（后端=") +
-                   (usbdk_on ? "WinUSB+UsbDk兜底）" : "WinUSB）"));
+    if (discovery_reload_requested_.load(std::memory_order_acquire) &&
+        !has_active_channels) {
+      bool standby_empty = false;
+      {
+        std::lock_guard lock(mutex_);
+        standby_empty = standby_channels_.empty();
+      }
+      if (standby_empty &&
+          discovery_reload_requested_.exchange(false,
+                                               std::memory_order_acq_rel)) {
+        auto reloaded = std::make_unique<LibusbAoaDiscovery>();
+        reloaded->set_log_callback([this](std::string msg) { append_log(msg); });
+        if (reloaded->initialized()) {
+          const bool usbdk_on = reloaded->using_usbdk();
+          discovery_ = std::move(reloaded);
+          append_log(std::string("[discovery] 已热重载 USB 发现服务（后端=") +
+                     (usbdk_on ? "WinUSB+UsbDk兜底）" : "WinUSB）"));
+        }
       }
     }
 
@@ -228,12 +264,14 @@ void HostController::discovery_loop() {
     bool any_driver_missing = false;
     bool any_candidate_driver_missing = false;
     bool any_aoa_driver_missing = false;
+    bool port_busy_now = false;
     std::string latest_driver_hint;
     std::string latest_error;
 
     bool has_pending_candidate = false;
     for (const auto& dev : scanned) {
-      if (discovery_stop_.load(std::memory_order_acquire)) {
+      if (discovery_stop_.load(std::memory_order_acquire) ||
+          system_sleeping_.load(std::memory_order_acquire)) {
         break;
       }
       if (!dev.in_accessory_mode) {
@@ -260,10 +298,14 @@ void HostController::discovery_loop() {
       if (dev.in_accessory_mode) {
         std::string err;
         bool missing = false;
+        bool busy = false;
         deskmate::platform::AoaIdentity resolved_id = dev.identity;
         auto transport =
-            discovery_->open_accessory(dev, err, missing, &resolved_id);
+            discovery_->open_accessory(dev, err, missing, &resolved_id, &busy);
         if (transport == nullptr) {
+          if (busy) {
+            port_busy_now = true;
+          }
           if (missing) {
             any_driver_missing = true;
             any_aoa_driver_missing = true;
@@ -376,7 +418,13 @@ void HostController::discovery_loop() {
         }
         std::string err;
         bool missing = false;
-        if (!discovery_->trigger_aoa_switch(dev, err, missing)) {
+        bool protocol_unsupported = false;
+        bool busy = false;
+        if (!discovery_->trigger_aoa_switch(dev, err, missing,
+                                            &protocol_unsupported, &busy)) {
+          if (busy) {
+            port_busy_now = true;
+          }
           if (missing) {
             any_driver_missing = true;
             any_candidate_driver_missing = true;
@@ -390,14 +438,40 @@ void HostController::discovery_loop() {
       }
     }
 
+    discovery_->prune_protocol_failures(scanned);
+    const auto [max_proto_failures, suspected_label] =
+        discovery_->max_protocol_failure_info();
+
     bool need_conflict_scan = false;
     {
       std::lock_guard lock(mutex_);
+      has_enumerated_mobile_or_accessory_ =
+          !scanned.empty() || !channels_.empty() || !standby_channels_.empty();
+      has_pnp_aoa_node_ = pnp_driver_missing || !pnp_summary.empty();
+      port_busy_error_ = port_busy_now;
+      consecutive_aoa_protocol_failures_ = max_proto_failures;
+      suspected_non_aoa_label_ = suspected_label;
+      const auto wait_now = std::chrono::steady_clock::now();
+      const bool should_reset_wait =
+          !channels_.empty() || !standby_channels_.empty() ||
+          !scanned.empty() || has_pnp_aoa_node_ ||
+          !blocked_device_names_.empty() ||
+          !manually_disconnected_ids_.empty() ||
+          system_sleeping_.load(std::memory_order_acquire);
+      if (should_reset_wait) {
+        waiting_since_ = {};
+      } else if (waiting_since_.time_since_epoch().count() == 0) {
+        waiting_since_ = wait_now;
+      }
+
       if (!channels_.empty()) {
         driver_missing_ = false;
         candidate_driver_missing_ = false;
         driver_hint_.clear();
         discovery_error_.clear();
+        port_busy_error_ = false;
+        consecutive_aoa_protocol_failures_ = 0;
+        suspected_non_aoa_label_.clear();
         usb_conflicts_.clear();
         usb_conflicts_dismissed_ = false;
         usb_conflicts_message_.clear();
@@ -420,7 +494,8 @@ void HostController::discovery_loop() {
           discovery_error_.clear();
         }
         const bool usb_blocked =
-            any_driver_missing || pnp_driver_missing || !latest_error.empty() ||
+            any_driver_missing || pnp_driver_missing || port_busy_now ||
+            max_proto_failures > 0 || !latest_error.empty() ||
             has_pending_candidate || !passively_disconnected_reasons_.empty();
         if (usb_blocked) {
           const auto now = std::chrono::steady_clock::now();
@@ -669,6 +744,19 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
       last_logged_session_state = cur_session_state;
       const std::string cur_state(
           deskmate::protocol::session_state_name(cur_session_state));
+      {
+        std::lock_guard lock(mutex_);
+        const auto hello_now = std::chrono::steady_clock::now();
+        if (cur_state == "awaiting_client_hello") {
+          if (!ch->awaiting_client_hello_active) {
+            ch->awaiting_client_hello_active = true;
+            ch->awaiting_client_hello_since = hello_now;
+          }
+        } else if (cur_state != "starting" && cur_state != "idle") {
+          ch->awaiting_client_hello_active = false;
+          ch->awaiting_client_hello_since = {};
+        }
+      }
       std::string note = "[link " + std::to_string(ch->link_id) + "] 状态: " +
                          (last_logged_state.empty() ? std::string("init")
                                                     : last_logged_state) +
@@ -695,10 +783,14 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
       }
       const auto fail_code = ch->session->failure();
       const std::string fail_reason = ch->session->failure_reason();
+      const bool is_system_sleep =
+          (fail_code.has_value() &&
+           *fail_code == deskmate::protocol::SessionFailure::SystemSleep) ||
+          system_sleeping_.load(std::memory_order_acquire);
       const bool device_answered =
           ch->session->rx_bytes() > handshake_rx_baseline;
       const bool same_link_restart =
-          fail_code.has_value() &&
+          !is_system_sleep && fail_code.has_value() &&
           deskmate::protocol::should_restart_session_on_same_link(
               *fail_code, device_answered) &&
           discovery_ != nullptr &&
@@ -752,12 +844,16 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
       std::string end_enc;
       {
         std::lock_guard lock(mutex_);
-        ch->last_error = full_err;
-        if (!ch->device_id.empty() && store_.is_allowed(ch->device_id) &&
-            manually_disconnected_ids_.count(ch->device_id) == 0 &&
-            !ch->stop_requested.load(std::memory_order_acquire) &&
-            !discovery_stop_.load(std::memory_order_acquire)) {
-          passively_disconnected_reasons_[ch->device_id] = full_err;
+        if (is_system_sleep) {
+          ch->last_error.clear();
+        } else {
+          ch->last_error = full_err;
+          if (!ch->device_id.empty() && store_.is_allowed(ch->device_id) &&
+              manually_disconnected_ids_.count(ch->device_id) == 0 &&
+              !ch->stop_requested.load(std::memory_order_acquire) &&
+              !discovery_stop_.load(std::memory_order_acquire)) {
+            passively_disconnected_reasons_[ch->device_id] = full_err;
+          }
         }
         if (ch->capture != nullptr) {
           end_captured = ch->capture->received_frame_count();

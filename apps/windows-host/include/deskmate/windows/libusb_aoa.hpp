@@ -223,17 +223,24 @@ class LibusbAoaDiscovery final : public AoaDiscovery {
       const std::unordered_set<std::uint16_t>& owned_bus_addrs = {});
   [[nodiscard]] bool trigger_aoa_switch(
       const ScannedUsbDevice& candidate, std::string& error,
-      bool& driver_missing_out);
+      bool& driver_missing_out,
+      bool* protocol_unsupported_out = nullptr,
+      bool* port_busy_out = nullptr);
   [[nodiscard]] std::unique_ptr<LinkTransport> open_accessory(
       const ScannedUsbDevice& accessory, std::string& error,
       bool& driver_missing_out,
-      deskmate::platform::AoaIdentity* resolved_identity = nullptr);
+      deskmate::platform::AoaIdentity* resolved_identity = nullptr,
+      bool* port_busy_out = nullptr);
   [[nodiscard]] bool is_accessory_present(std::uint8_t bus,
                                           std::uint8_t address) const;
   [[nodiscard]] bool is_accessory_present(
       const deskmate::platform::AoaIdentity& identity) const;
   [[nodiscard]] bool is_in_switch_cooldown(
       const ScannedUsbDevice& candidate) const;
+  void prune_protocol_failures(
+      const std::vector<ScannedUsbDevice>& active_devices);
+  [[nodiscard]] std::pair<std::uint32_t, std::string>
+  max_protocol_failure_info() const;
   void clear_cooldowns();
   void probe_pnp_aoa_status(std::string& summary_out, bool& driver_missing_out,
                             std::string& driver_hint_out) const;
@@ -270,6 +277,10 @@ class LibusbAoaDiscovery final : public AoaDiscovery {
   [[maybe_unused]] bool has_last_switched_{false};
   std::unordered_map<std::string, std::chrono::steady_clock::time_point>
       aoa_switch_cooldown_;
+  std::unordered_map<std::string, std::chrono::steady_clock::time_point>
+      aoa_unsupported_until_;
+  std::unordered_map<std::string, std::uint32_t> aoa_protocol_failure_counts_;
+  std::unordered_map<std::string, std::string> aoa_suspected_labels_;
   std::chrono::steady_clock::time_point last_aoa_start_at_{};
 };
 

@@ -704,8 +704,30 @@ int32_t dm_bridge_host_event(DMBridge *bridge, int32_t event) {
   }
 
   const auto current_links = snapshot_links(bridge);
+  if (event == DM_HOST_EVENT_WILL_SLEEP) {
+    bridge->system_sleeping.store(true);
+    {
+      std::lock_guard lock(bridge->device_policy_mutex);
+      bridge->sleep_started_at = std::chrono::steady_clock::now();
+    }
+    {
+      std::lock_guard lock(bridge->discovery_mutex);
+      bridge->discovery_wakeup = true;
+    }
+    bridge->discovery_cv.notify_all();
+  } else if (event == DM_HOST_EVENT_SCREEN_UNLOCKED) {
+    {
+      std::lock_guard lock(bridge->discovery_mutex);
+      bridge->discovery_wakeup = true;
+    }
+    bridge->discovery_cv.notify_all();
+  }
   if (current_links.empty()) {
-    return -1;
+    return (event == DM_HOST_EVENT_WILL_SLEEP ||
+            event == DM_HOST_EVENT_SCREEN_UNLOCKED ||
+            event == DM_HOST_EVENT_SCREEN_LOCKED)
+               ? 0
+               : -1;
   }
   int32_t aggregate = 1;
   bool any_session = false;
@@ -724,6 +746,13 @@ int32_t dm_bridge_host_event(DMBridge *bridge, int32_t event) {
       dispatch_input = link->pending_input_intent;
       link->pending_capture_intent = -1;
       link->pending_input_intent = -1;
+    }
+    if (event == DM_HOST_EVENT_WILL_SLEEP) {
+      {
+        std::lock_guard vlock(link->video_mutex);
+        link->rx_wakeup = true;
+      }
+      link->wake_cv.notify_all();
     }
     if (status == deskmate::protocol::SessionCommandStatus::Ok) {
       aggregate = 0;
@@ -753,6 +782,12 @@ char *dm_bridge_snapshot(DMBridge *bridge) {
   std::vector<std::string> passive_ids;
   std::vector<std::string> passive_names;
   std::string passive_error;
+  std::chrono::steady_clock::time_point waiting_since{};
+  bool has_enumerated_mobile_or_accessory = false;
+  bool port_busy_error = false;
+  std::vector<std::string> occupying_processes;
+  std::uint32_t consecutive_aoa_protocol_failures = 0;
+  std::string suspected_non_aoa_label;
   {
     std::lock_guard lock(bridge->snapshot_mutex);
     device_blocked = bridge->blocked_device_present;
@@ -763,6 +798,13 @@ char *dm_bridge_snapshot(DMBridge *bridge) {
     passive_ids = bridge->passively_disconnected_device_ids;
     passive_names = bridge->passively_disconnected_device_names;
     passive_error = bridge->last_passive_disconnect_error;
+    waiting_since = bridge->waiting_since;
+    has_enumerated_mobile_or_accessory = bridge->has_enumerated_mobile_or_accessory;
+    port_busy_error = bridge->port_busy_error;
+    occupying_processes = bridge->occupying_processes;
+    consecutive_aoa_protocol_failures =
+        bridge->consecutive_aoa_protocol_failures;
+    suspected_non_aoa_label = bridge->suspected_non_aoa_label;
   }
   std::string disc_error;
   {
@@ -778,6 +820,11 @@ char *dm_bridge_snapshot(DMBridge *bridge) {
   std::string primary_error = disc_error;
   bool any_running = false;
   bool any_input_enabled = false;
+  bool has_active_streaming_session = false;
+  bool has_healthy_active_session = false;
+  bool in_awaiting_client_hello = false;
+  std::int64_t awaiting_client_hello_ms = 0;
+  const auto snapshot_now = std::chrono::steady_clock::now();
 
   std::uint64_t total_submitted = 0;
   std::uint64_t total_sent = 0;
@@ -800,6 +847,8 @@ char *dm_bridge_snapshot(DMBridge *bridge) {
     bool input_enabled = false;
     UsbDeviceIdentity device;
     bool has_device = false;
+    bool link_awaiting_hello = false;
+    std::chrono::steady_clock::time_point link_hello_since{};
     {
       std::lock_guard lock(link->snapshot_mutex);
       state = link->cached_state;
@@ -808,6 +857,29 @@ char *dm_bridge_snapshot(DMBridge *bridge) {
       input_enabled = link->cached_input_enabled;
       device = link->active_device;
       has_device = link->active_device_valid;
+      link_awaiting_hello = link->awaiting_client_hello_active;
+      link_hello_since = link->awaiting_client_hello_since;
+    }
+    if (state == "streaming") {
+      has_active_streaming_session = true;
+      has_healthy_active_session = true;
+    } else if (state == "awaiting_ready" || state == "negotiating" ||
+               state == "awaiting_client_ready" || state == "paused") {
+      has_healthy_active_session = true;
+    }
+    if (link_awaiting_hello &&
+        (state == "awaiting_client_hello" || state == "starting" ||
+         state == "idle")) {
+      in_awaiting_client_hello = true;
+      if (link_hello_since != std::chrono::steady_clock::time_point{}) {
+        const auto elapsed =
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                snapshot_now - link_hello_since)
+                .count();
+        if (elapsed > awaiting_client_hello_ms) {
+          awaiting_client_hello_ms = elapsed;
+        }
+      }
     }
     std::string error;
     {
@@ -918,6 +990,55 @@ char *dm_bridge_snapshot(DMBridge *bridge) {
     std::lock_guard snap_lock(bridge->snapshot_mutex);
     standby_status = bridge->last_standby_status;
   }
+
+  deskmate::platform::ConnectionDiagnosticSignals diag_signals;
+  diag_signals.platform = deskmate::platform::DiagnosticHostPlatform::MacOS;
+  diag_signals.service_running = bridge->discovery_worker.joinable();
+  diag_signals.dry_run = false;
+  diag_signals.system_sleeping = bridge->system_sleeping.load();
+  diag_signals.has_active_streaming_session = has_active_streaming_session;
+  diag_signals.has_healthy_active_session = has_healthy_active_session;
+  diag_signals.has_blocked_device = device_blocked;
+  diag_signals.has_manually_disconnected_device = !manual_ids.empty();
+  diag_signals.in_awaiting_client_hello = in_awaiting_client_hello;
+  diag_signals.awaiting_client_hello_ms = awaiting_client_hello_ms;
+  if (waiting_since != std::chrono::steady_clock::time_point{}) {
+    diag_signals.waiting_elapsed_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(snapshot_now -
+                                                              waiting_since)
+            .count();
+  }
+  diag_signals.has_enumerated_mobile_or_accessory =
+      has_enumerated_mobile_or_accessory;
+  diag_signals.port_busy_error = port_busy_error;
+  diag_signals.occupying_processes = occupying_processes;
+  diag_signals.consecutive_aoa_protocol_failures =
+      consecutive_aoa_protocol_failures;
+  diag_signals.suspected_device_label = suspected_non_aoa_label;
+  diag_signals.active_device_label =
+      primary_has_device ? primary_device.name : "";
+  diag_signals.last_usb_error = primary_error;
+  const auto fault =
+      deskmate::platform::classify_connection_fault(diag_signals);
+  auto action_id = [](deskmate::platform::ConnectionFaultAction action) {
+    using A = deskmate::platform::ConnectionFaultAction;
+    switch (action) {
+      case A::None:
+        return "none";
+      case A::RetryReconnect:
+        return "retry_reconnect";
+      case A::CopyStopCommand:
+        return "copy_stop_command";
+      case A::KillOccupiedProcess:
+        return "kill_occupied_process";
+      case A::BindWinUsb:
+        return "bind_winusb";
+      case A::CopyDiagnostic:
+        return "copy_diagnostic";
+    }
+    return "none";
+  };
+
   std::ostringstream json;
   json << "{\"activeLinkCount\":" << current_links.size()
        << ",\"standbyLinkCount\":" << standby_count
@@ -954,7 +1075,16 @@ char *dm_bridge_snapshot(DMBridge *bridge) {
        << json_escape(primary_has_device ? primary_device.serial : "") << "\""
        << ",\"deviceBlocked\":" << (device_blocked ? "true" : "false")
        << ",\"blockedDeviceName\":\"" << json_escape(blocked_name) << "\""
-       << ",\"error\":\"" << json_escape(primary_error) << "\"}";
+       << ",\"error\":\"" << json_escape(primary_error) << "\""
+       << ",\"faultKind\":\"" << json_escape(fault.kind_id) << "\""
+       << ",\"faultTitle\":\"" << json_escape(fault.title) << "\""
+       << ",\"faultMessage\":\"" << json_escape(fault.message) << "\""
+       << ",\"faultAction\":\"" << action_id(fault.action) << "\""
+       << ",\"faultActionLabel\":\"" << json_escape(fault.action_label) << "\""
+       << ",\"faultStopCommand\":\"" << json_escape(fault.stop_command) << "\""
+       << ",\"faultIsWarning\":" << (fault.is_warning ? "true" : "false")
+       << ",\"faultSummary\":\"" << json_escape(fault.diagnostic_summary)
+       << "\"}";
 
   const std::string text = json.str();
   auto *buffer = static_cast<char *>(std::malloc(text.size() + 1));
@@ -1147,6 +1277,74 @@ void dm_bridge_reconnect_device(DMBridge *bridge, const char *device_id) {
       link->wake_cv.notify_all();
     }
   }
+  {
+    std::lock_guard lock(bridge->discovery_mutex);
+    bridge->discovery_wakeup = true;
+  }
+  bridge->discovery_cv.notify_all();
+}
+
+void dm_bridge_handle_system_wake(DMBridge *bridge) {
+  if (bridge == nullptr) {
+    return;
+  }
+  bridge->log("[bridge] handling system wake recovery");
+  {
+    std::lock_guard lock(bridge->device_policy_mutex);
+    bridge->sleep_started_at = {};
+    bridge->aoa_switch_cooldown.clear();
+    bridge->aoa_unsupported_until.clear();
+    bridge->aoa_protocol_failure_counts.clear();
+    bridge->expected_identity_by_port.clear();
+    bridge->passively_disconnected_reasons.clear();
+  }
+  {
+    std::lock_guard snap_lock(bridge->snapshot_mutex);
+    bridge->passively_disconnected_device_ids.clear();
+    bridge->passively_disconnected_device_names.clear();
+    bridge->last_passive_disconnect_error.clear();
+    bridge->port_busy_error = false;
+    bridge->consecutive_aoa_protocol_failures = 0;
+    bridge->suspected_non_aoa_label.clear();
+    bridge->waiting_since = {};
+  }
+  bridge->clear_discovery_error();
+
+  std::vector<std::shared_ptr<DeviceLink>> links_copy = snapshot_links(bridge);
+  std::vector<std::shared_ptr<DeviceLink>> standby_copy;
+  {
+    std::lock_guard lock(bridge->links_mutex);
+    standby_copy = bridge->standby_links;
+  }
+
+  for (const auto &link : links_copy) {
+    if (link->io != nullptr && link->io->is_in_failed()) {
+      link->log("[link " + std::to_string(link->link_id) +
+                "] retiring failed USB handle after system wake");
+      link->stop_requested.store(true);
+      {
+        std::lock_guard vlock(link->video_mutex);
+        link->rx_wakeup = true;
+      }
+      link->wake_cv.notify_all();
+    }
+  }
+
+  for (const auto &link : standby_copy) {
+    link->reconnect_requested.store(true);
+    {
+      std::lock_guard vlock(link->video_mutex);
+      link->rx_wakeup = true;
+    }
+    link->wake_cv.notify_all();
+  }
+
+  // Defer presence probing (`is_accessory_present_at`), stale link retirement,
+  // and `libusb_context` reload strictly to `discovery_worker`, the sole owner
+  // of `bridge->context`, before clearing `system_sleeping`.
+  bridge->wake_recovery_pending.store(true);
+  bridge->discovery_reload_requested.store(true);
+  bridge->system_sleeping.store(false);
   {
     std::lock_guard lock(bridge->discovery_mutex);
     bridge->discovery_wakeup = true;

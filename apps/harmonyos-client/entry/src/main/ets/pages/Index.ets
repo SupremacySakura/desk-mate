@@ -22,6 +22,12 @@ import {
   FALLBACK_VERSION_NAME
 } from '../deskmate/PrivacyContent';
 import {
+  buildClientDiagnosticSummary,
+  classifyClientConnectionFault,
+  ClientDiagnosticSignals,
+  ClientFaultAttribution
+} from '../deskmate/ConnectionDiagnostics';
+import {
   buildWorkModesForState,
   codecDisplayName,
   DEFAULT_TRACKPAD_SCROLL_SPEED,
@@ -115,7 +121,7 @@ import {
 } from '../deskmate/TabletExpressKeys';
 import native from 'libdeskmate_device.so';
 import { bundleManager, common } from '@kit.AbilityKit';
-import { batteryInfo, deviceInfo } from '@kit.BasicServicesKit';
+import { batteryInfo, deviceInfo, pasteboard } from '@kit.BasicServicesKit';
 import { display, UIContext, window } from '@kit.ArkUI';
 
 PersistentStorage.persistProp('deskMateShowFps', false);
@@ -213,6 +219,10 @@ struct Index {
   @State private appVersionName: string = FALLBACK_VERSION_NAME;
   @State private appVersionCode: number = FALLBACK_VERSION_CODE;
   @State private appBundleName: string = FALLBACK_BUNDLE_NAME;
+  @State private copiedDiagnosticSummary: boolean = false;
+  private copiedDiagnosticTimer: number = -1;
+  private linkAuthorizingSinceMs: number = 0;
+  private linkSearchingSinceMs: number = Date.now();
   @State private fps: number = 0;
   @State private rxFps: number = 0;
   @State private dropRatePct: number = 0;
@@ -350,6 +360,21 @@ struct Index {
           }
           this.navigate('home');
         }
+      }
+      const nowMs: number = Date.now();
+      if (snapshot.state === 'authorizing') {
+        if (this.link.state !== 'authorizing' || this.linkAuthorizingSinceMs === 0) {
+          this.linkAuthorizingSinceMs = nowMs;
+        }
+        this.linkSearchingSinceMs = 0;
+      } else if (snapshot.state === 'searching') {
+        if (this.link.state !== 'searching' || this.linkSearchingSinceMs === 0) {
+          this.linkSearchingSinceMs = nowMs;
+        }
+        this.linkAuthorizingSinceMs = 0;
+      } else {
+        this.linkAuthorizingSinceMs = 0;
+        this.linkSearchingSinceMs = 0;
       }
       const becameConnected: boolean =
         snapshot.state === 'connected' && this.link.state !== 'connected';
@@ -1574,6 +1599,10 @@ struct Index {
     this.clearAutoRotateTimer();
     this.clearDisplayGestureGateTimer();
     this.clearDisplayGestureToastTimer();
+    if (this.copiedDiagnosticTimer !== -1) {
+      clearTimeout(this.copiedDiagnosticTimer);
+      this.copiedDiagnosticTimer = -1;
+    }
     this.displayGestureToastVisible = false;
     this.clearKeyboardReconnectState();
     this.backgroundAudioKeeper.dispose(this.resolveAbilityContext());
@@ -2142,15 +2171,69 @@ struct Index {
     return false;
   }
 
+  private buildDiagnosticSignals(): ClientDiagnosticSignals {
+    const parsed: EngineSnapshot | undefined = this.parseEngine();
+    const nowMs: number = Date.now();
+    const hostIdentity: ResolvedUsbHostIdentity = this.activeHostIdentity();
+    return {
+      linkState: this.link.state,
+      linkMessage: this.link.message,
+      frameReady: this.frameReady,
+      disconnected: this.isDisconnected(),
+      peerDisconnected: this.isPeerDisconnected(),
+      userDisconnected: this.isUserDisconnected(),
+      sessionStage: parsed?.session ?? '',
+      engineFailure: parsed?.failure ?? '',
+      engineError: parsed?.error ?? '',
+      authorizingElapsedMs: this.link.state === 'authorizing' && this.linkAuthorizingSinceMs > 0
+        ? Math.max(0, nowMs - this.linkAuthorizingSinceMs)
+        : 0,
+      searchingElapsedMs: this.link.state === 'searching' && this.linkSearchingSinceMs > 0
+        ? Math.max(0, nowMs - this.linkSearchingSinceMs)
+        : 0,
+      isPhone: this.isPhone,
+      hostLabel: `${hostIdentity.name} · ${hostOsDisplayName(hostIdentity.os)} (${hostIdentity.id})`,
+      activeCodec: this.activeCodec,
+      activeResolution: this.activeResolution,
+      fps: this.fps,
+      bitrateMbps: this.bitrateMbps,
+      linkRttMs: this.linkRttMs,
+      decodeAvgMs: this.decodeAvgMs,
+      appVersionName: this.appVersionName,
+      deviceModel: deviceInfo.marketName || deviceInfo.productModel || 'HarmonyOS'
+    };
+  }
+
+  private currentFaultAttribution(): ClientFaultAttribution {
+    return classifyClientConnectionFault(this.buildDiagnosticSignals());
+  }
+
+  private async handleCopyDiagnosticSummary(): Promise<void> {
+    const signals: ClientDiagnosticSignals = this.buildDiagnosticSignals();
+    const fault: ClientFaultAttribution = classifyClientConnectionFault(signals);
+    const summary: string = buildClientDiagnosticSummary(signals, fault);
+    try {
+      const data: pasteboard.PasteData =
+        pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, summary);
+      await pasteboard.getSystemPasteboard().setData(data);
+      this.copiedDiagnosticSummary = true;
+      if (this.copiedDiagnosticTimer !== -1) {
+        clearTimeout(this.copiedDiagnosticTimer);
+      }
+      this.copiedDiagnosticTimer = setTimeout(() => {
+        this.copiedDiagnosticSummary = false;
+        this.copiedDiagnosticTimer = -1;
+      }, 1800);
+      this.showToast('已复制诊断摘要');
+    } catch (_error) {
+      this.showToast('复制诊断摘要失败');
+    }
+  }
+
   private statusTitle(): string {
-    if (this.link.state === 'error') {
-      return this.link.message.includes('permission') ? '需要 USB 配件授权' : '暂时无法连接';
-    }
-    if (this.link.state === 'authorizing') {
-      return '等待 USB 配件授权';
-    }
-    if (this.isDisconnected()) {
-      return this.isCalmDisconnect() ? '连接已断开' : '连接已意外断开';
+    const fault: ClientFaultAttribution = this.currentFaultAttribution();
+    if (fault.title.length > 0) {
+      return fault.title;
     }
     if (this.link.state === 'connected') {
       if (this.frameReady) {
@@ -2162,21 +2245,9 @@ struct Index {
   }
 
   private statusDetail(): string {
-    if (this.link.state === 'error') {
-      return this.link.message.includes('permission')
-        ? '点按重试连接，并在系统提示弹窗中允许 USB 配件连接。'
-        : '请检查电脑端桌伴副屏状态与 USB 数据线连接后重试。';
-    }
-    if (this.link.state === 'authorizing') {
-      return '请在系统提示弹窗中点击允许，建立高速 USB 配件通信通道。';
-    }
-    if (this.isDisconnected()) {
-      if (this.isUserDisconnected()) {
-        return '已手动断开 USB 会话。无需拔插数据线，点击「重新连接」即可恢复。';
-      }
-      return this.isPeerDisconnected()
-        ? '电脑端已主动断开连接。无需拔插数据线，点击「重新连接」即可直接恢复。'
-        : '与电脑端的有线会话已中断。无需拔插数据线，点击「重新连接」即可重新握手。';
+    const fault: ClientFaultAttribution = this.currentFaultAttribution();
+    if (fault.detail.length > 0) {
+      return fault.detail;
     }
     if (this.link.state === 'connected') {
       if (this.frameReady) {
@@ -2593,8 +2664,16 @@ struct Index {
                 fps: this.fps,
                 activeCodec: this.activeCodec,
                 activeResolution: this.activeResolution,
+                faultKind: this.currentFaultAttribution().kind,
+                faultTitle: this.currentFaultAttribution().title,
+                faultDetail: this.currentFaultAttribution().detail,
+                faultIsWarning: this.currentFaultAttribution().isWarning,
+                copiedSummary: this.copiedDiagnosticSummary,
                 rows: this.diagnosticRows(),
                 onReconnectUsb: () => this.handleReconnectUsbAction(),
+                onCopySummary: () => {
+                  void this.handleCopyDiagnosticSummary();
+                },
                 onBackSettings: () => this.navigate('settings'),
                 onBackHome: () => this.navigate('home')
               })

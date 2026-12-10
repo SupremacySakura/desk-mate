@@ -15,6 +15,10 @@ APP_ZIP := $(BUILD_DIR)/DeskMate-v$(VERSION)-macos-$(ARCH).zip
 
 CORE_SOURCES := $(wildcard $(REPO)/core/src/*.cpp)
 CORE_OBJECTS := $(patsubst $(REPO)/core/src/%.cpp,$(CORE_OBJ_DIR)/%.o,$(CORE_SOURCES))
+APP_COMMON_SOURCES := \
+	$(REPO)/apps/common/src/aoa.cpp \
+	$(REPO)/apps/common/src/connection_diagnostics.cpp
+APP_COMMON_OBJECTS := $(patsubst $(REPO)/apps/common/src/%.cpp,$(OBJ_DIR)/common-%.o,$(APP_COMMON_SOURCES))
 BRIDGE_SOURCES := $(wildcard $(ROOT)/Sources/Bridge*.cpp)
 BRIDGE_OBJECTS := $(patsubst $(ROOT)/Sources/%.cpp,$(OBJ_DIR)/%.o,$(BRIDGE_SOURCES))
 OBJC_OBJECT := $(OBJ_DIR)/DMVirtualDisplay.o
@@ -52,7 +56,7 @@ FRAMEWORKS := \
 	-framework ApplicationServices \
 	-framework ServiceManagement
 
-CORE_INCLUDES := -I$(REPO)/core/include -I$(ROOT)/include -I$(ROOT)/Sources/include \
+CORE_INCLUDES := -I$(REPO)/core/include -I$(REPO)/apps/common/include -I$(ROOT)/include -I$(ROOT)/Sources/include \
 	-I$(LIBUSB_PREFIX)/include
 CORE_FLAGS := -std=c++20 -Wall -Wextra -Wpedantic -Wno-deprecated-enum-enum-conversion \
 	-O2 -arch $(ARCH) -mmacosx-version-min=$(MIN_MACOS_VERSION) -isysroot $(SDK) $(CORE_INCLUDES)
@@ -86,6 +90,10 @@ $(CORE_OBJ_DIR):
 CORE_HEADERS := $(wildcard $(REPO)/core/include/deskmate/*.hpp)
 
 $(CORE_OBJ_DIR)/%.o: $(REPO)/core/src/%.cpp $(CORE_HEADERS) | $(CORE_OBJ_DIR)
+	@printf 'Building %s\n' "$@"
+	@xcrun --sdk macosx clang++ $(CORE_FLAGS) -c "$<" -o "$@"
+
+$(OBJ_DIR)/common-%.o: $(REPO)/apps/common/src/%.cpp | $(OBJ_DIR)
 	@printf 'Building %s\n' "$@"
 	@xcrun --sdk macosx clang++ $(CORE_FLAGS) -c "$<" -o "$@"
 
@@ -134,7 +142,7 @@ $(MR_ADAPTER_DYLIB): $(ROOT)/Sources/DMMediaRemoteAdapter.m | $(OBJ_DIR)
 		"$<" \
 		-o "$@"
 
-build: $(CORE_OBJECTS) $(BRIDGE_OBJECTS) $(OBJC_OBJECT) $(HID_OBJC_OBJECT) $(MR_ADAPTER_DYLIB) $(MR_ADAPTER_SCRIPT) $(ROOT)/Resources/AppIcon.icns $(GLYPH_SOURCES) | $(BUILD_DIR) $(MODULE_CACHE)
+build: $(CORE_OBJECTS) $(APP_COMMON_OBJECTS) $(BRIDGE_OBJECTS) $(OBJC_OBJECT) $(HID_OBJC_OBJECT) $(MR_ADAPTER_DYLIB) $(MR_ADAPTER_SCRIPT) $(ROOT)/Resources/AppIcon.icns $(GLYPH_SOURCES) | $(BUILD_DIR) $(MODULE_CACHE)
 	@rm -rf "$(APP)"
 	@mkdir -p "$(APP)/Contents/MacOS" "$(APP)/Contents/Frameworks" "$(APP)/Contents/Resources/icons"
 	@cp "$(ROOT)/Info.plist" "$(APP)/Contents/Info.plist"
@@ -162,6 +170,7 @@ build: $(CORE_OBJECTS) $(BRIDGE_OBJECTS) $(OBJC_OBJECT) $(HID_OBJC_OBJECT) $(MR_
 		-o "$(BIN)" \
 		$(SWIFT_SOURCES) \
 		$(CORE_OBJECTS) \
+		$(APP_COMMON_OBJECTS) \
 		$(BRIDGE_OBJECTS) \
 		$(OBJC_OBJECT) \
 		$(HID_OBJC_OBJECT)
@@ -188,8 +197,8 @@ dmg:
 
 zip: dmg
 
-$(USB_BYTE_IO_TEST): $(ROOT)/tests/usb_byte_io_test.cpp $(BRIDGE_OBJECTS) $(ROOT)/Sources/BridgeInternal.hpp $(ROOT)/include/DMBridge.h $(CORE_OBJECTS) | $(OBJ_DIR)
-	@xcrun --sdk macosx clang++ $(CORE_FLAGS) "$<" $(BRIDGE_OBJECTS) $(CORE_OBJECTS) \
+$(USB_BYTE_IO_TEST): $(ROOT)/tests/usb_byte_io_test.cpp $(BRIDGE_OBJECTS) $(APP_COMMON_OBJECTS) $(ROOT)/Sources/BridgeInternal.hpp $(ROOT)/include/DMBridge.h $(CORE_OBJECTS) | $(OBJ_DIR)
+	@xcrun --sdk macosx clang++ $(CORE_FLAGS) "$<" $(BRIDGE_OBJECTS) $(APP_COMMON_OBJECTS) $(CORE_OBJECTS) \
 		-L"$(LIBUSB_PREFIX)/lib" -lusb-1.0 -Wl,-rpath,"$(LIBUSB_PREFIX)/lib" -o "$@"
 
 $(TRACKPAD_KEYBOARD_TEST): $(ROOT)/tests/trackpad_keyboard_test.swift $(ROOT)/Sources/TrackpadKeyboardInjector.swift | $(OBJ_DIR) $(MODULE_CACHE)

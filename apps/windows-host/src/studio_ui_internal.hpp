@@ -38,6 +38,8 @@ constexpr UINT kMsgTrayIcon = WM_APP + 101;
 constexpr UINT_PTR kTimerRefreshId = 1;
 constexpr UINT_PTR kTimerCopyResetId = 2;
 constexpr UINT_PTR kTimerCaretId = 3;
+constexpr UINT_PTR kTimerPowerResumeId = 4;
+constexpr UINT_PTR kTimerCopySummaryResetId = 5;
 constexpr int kEditRenameId = 4001;
 
 constexpr UINT kCmdTrayShow = 1001;
@@ -360,6 +362,7 @@ class StudioWindowController {
   bool last_tray_streaming_{false};
   bool quitting_{false};
   bool copied_feedback_{false};
+  bool copied_summary_feedback_{false};
 
   std::optional<DeviceMenuState> open_device_menu_;
   D2D1_RECT_F open_menu_panel_rect_{};

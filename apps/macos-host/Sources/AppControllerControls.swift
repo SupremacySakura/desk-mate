@@ -501,7 +501,11 @@ extension AppController {
     }
 
     func copyDeviceID(_ id: String) {
+        copyText(id)
+    }
+
+    func copyText(_ text: String) {
         NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(id, forType: .string)
+        NSPasteboard.general.setString(text, forType: .string)
     }
 }

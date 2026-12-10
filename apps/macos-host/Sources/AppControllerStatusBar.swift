@@ -90,6 +90,7 @@ extension AppController {
             renameDevice: { [weak self] id, name in self?.renameDevice(id: id, name: name) },
             removeDevice: { [weak self] id in self?.removeDevice(id: id) },
             copyDeviceID: { [weak self] id in self?.copyDeviceID(id) },
+            copyText: { [weak self] text in self?.copyText(text) },
             checkForUpdates: { [weak self] in self?.updateManager.checkForUpdates(manual: true) },
             installUpdate: { [weak self] in self?.installAvailableUpdate() },
             setAutoCheckUpdates: { [weak self] enabled in self?.updateManager.setAutoCheckEnabled(enabled) },

@@ -762,6 +762,95 @@ float StudioWindowController::draw_home_canvas_pane(const RenderTarget& t,
                         bundled_vdd ? "安装驱动" : "获取驱动", f_ui_11_b_.Get(),
                         [] { launch_parsec_vdd_or_web(); }, 78.0F);
     y += card_h + 12.0F;
+  } else if (!state_.fault_kind.empty() && state_.fault_kind != "none" &&
+             !state_.fault_title.empty()) {
+    const float btn_w = (state_.fault_action == "kill_occupied_process" ||
+                         state_.fault_action == "copy_diagnostic")
+                            ? 142.0F
+                            : 108.0F;
+    const float text_w = std::max(160.0F, w - btn_w - 40.0F);
+    const float msg_h = std::max(
+        20.0F,
+        std::ceil(res_.measure(state_.fault_message, f_ui_11_.Get(), text_w)
+                      .height));
+    const float card_h = std::max(66.0F, 38.0F + msg_h);
+    const D2D1_RECT_F c = D2D1::RectF(x, y, x + w, y + card_h);
+    t.fill_round(c, 18.0F,
+                 state_.fault_is_warning ? p.warning_wash : p.surface);
+    if (!state_.fault_is_warning) {
+      t.stroke_round(c, 18.0F, p.hairline, 1.0F);
+    }
+    t.draw_text(state_.fault_title,
+                D2D1::RectF(x + 16.0F, y + 10.0F, x + w - btn_w - 24.0F,
+                            y + 28.0F),
+                f_ui_12_b_.Get(), p.ink, DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_NEAR, true);
+    t.draw_text(state_.fault_message,
+                D2D1::RectF(x + 16.0F, y + 30.0F, x + w - btn_w - 24.0F,
+                            y + card_h - 8.0F),
+                f_ui_11_.Get(), p.ink_secondary);
+    const float btn_y = y + (card_h - 30.0F) * 0.5F;
+    const float btn_x = x + w - btn_w - 16.0F;
+    if (state_.fault_action == "bind_winusb") {
+      draw_primary_button(
+          t, btn_x, btn_y,
+          state_.winusb_binding ? "绑定中…" : state_.fault_action_label,
+          f_ui_11_b_.Get(),
+          [this] {
+            if (!state_.winusb_binding) {
+              controller_.bind_winusb_driver();
+              refresh_now();
+            }
+          },
+          btn_w);
+    } else if (state_.fault_action == "kill_occupied_process") {
+      draw_primary_button(
+          t, btn_x, btn_y,
+          state_.usb_conflicts_resolving ? "关闭中…" : state_.fault_action_label,
+          f_ui_11_b_.Get(),
+          [this] {
+            if (!state_.usb_conflicts_resolving) {
+              controller_.resolve_usb_conflicts();
+              refresh_now();
+            }
+          },
+          btn_w);
+    } else if (state_.fault_action == "copy_diagnostic") {
+      draw_primary_button(
+          t, btn_x, btn_y,
+          copied_summary_feedback_ ? "已复制摘要" : "复制诊断摘要",
+          f_ui_11_b_.Get(),
+          [this] {
+            const std::string text = !state_.fault_summary.empty()
+                                         ? state_.fault_summary
+                                         : controller_.diagnostic_text();
+            copy_to_clipboard(main_hwnd_, text);
+            copied_summary_feedback_ = true;
+            SetTimer(main_hwnd_, kTimerCopySummaryResetId, 1800, nullptr);
+            InvalidateRect(main_hwnd_, nullptr, FALSE);
+          },
+          btn_w);
+    } else {
+      const std::string label = !state_.fault_action_label.empty()
+                                    ? state_.fault_action_label
+                                    : std::string("重新连接");
+      if (state_.fault_is_warning) {
+        draw_primary_button(t, btn_x, btn_y, label, f_ui_12_.Get(),
+                            [this] {
+                              controller_.retry();
+                              refresh_now();
+                            },
+                            btn_w);
+      } else {
+        draw_secondary_button(t, btn_x, btn_y, label, f_ui_11_b_.Get(),
+                              [this] {
+                                controller_.retry();
+                                refresh_now();
+                              },
+                              btn_w);
+      }
+    }
+    y += card_h + 12.0F;
   } else if (state_.can_retry) {
     const D2D1_RECT_F c = D2D1::RectF(x, y, x + w, y + 58.0F);
     t.fill_round(c, 18.0F, p.surface);
@@ -780,8 +869,9 @@ float StudioWindowController::draw_home_canvas_pane(const RenderTarget& t,
     y += 70.0F;
   }
 
-  // USB Conflict Process Callout (when adb / hdc / phone assistant may hold USB)
+  // USB Conflict Process Callout (skip when top fault card already shows PortOccupied)
   if (state_.service_running && state_.active_sessions.empty() &&
+      state_.fault_kind != "port_occupied" &&
       (!state_.usb_conflicts.empty() || !state_.usb_conflicts_message.empty())) {
     const bool has_conflicts = !state_.usb_conflicts.empty();
     const std::string title =

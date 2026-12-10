@@ -56,6 +56,14 @@ struct BridgeSnapshot: Decodable {
     let deviceBlocked: Bool
     let blockedDeviceName: String
     let error: String
+    let faultKind: String?
+    let faultTitle: String?
+    let faultMessage: String?
+    let faultAction: String?
+    let faultActionLabel: String?
+    let faultStopCommand: String?
+    let faultIsWarning: Bool?
+    let faultSummary: String?
 }
 
 /// Independent runtime session state for one connected USB client device.

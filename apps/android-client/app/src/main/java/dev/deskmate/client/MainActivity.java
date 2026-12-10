@@ -3,6 +3,8 @@ package dev.deskmate.client;
 import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
@@ -152,6 +154,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private UiModels.Page diagnosticsReturnPage = UiModels.Page.HOME;
     private AccessoryLink.Snapshot link =
         new AccessoryLink.Snapshot(AccessoryLink.State.SEARCHING, "starting", -1);
+    private long linkAuthorizingSinceMs;
+    private long linkSearchingSinceMs = System.currentTimeMillis();
     private UiModels.EngineSnapshot engine;
     private String rawEngineJson = "{}";
 
@@ -457,6 +461,21 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                     (snapshot.state == AccessoryLink.State.CONNECTED && !wasConnected);
                 if (snapshot.state != AccessoryLink.State.CONNECTED && wasConnected) {
                     handleLinkLost(snapshot);
+                }
+                final long nowMs = System.currentTimeMillis();
+                if (snapshot.state == AccessoryLink.State.AUTHORIZING) {
+                    if (link.state != AccessoryLink.State.AUTHORIZING || linkAuthorizingSinceMs == 0L) {
+                        linkAuthorizingSinceMs = nowMs;
+                    }
+                    linkSearchingSinceMs = 0L;
+                } else if (snapshot.state == AccessoryLink.State.SEARCHING) {
+                    if (link.state != AccessoryLink.State.SEARCHING || linkSearchingSinceMs == 0L) {
+                        linkSearchingSinceMs = nowMs;
+                    }
+                    linkAuthorizingSinceMs = 0L;
+                } else {
+                    linkAuthorizingSinceMs = 0L;
+                    linkSearchingSinceMs = 0L;
                 }
                 link = snapshot;
                 if (becameConnected) {
@@ -2538,6 +2557,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 this, palette, contentContainer, compactLayout,
                 new DiagnosticsSection.Callbacks() {
                     @Override public void onReconnectUsb() { triggerReconnect(); }
+                    @Override public void onCopySummary() { copyDiagnosticSummary(); }
                     @Override public void onBackSettings() { navigate(UiModels.Page.SETTINGS); }
                     @Override public void onBackHome() { navigate(UiModels.Page.HOME); }
                 });
@@ -2585,7 +2605,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         }
 
         homeSection.updateLiveValues(
-            compactLayout, link.state, frameReady, isDisconnected(), statusDetail(),
+            compactLayout, link.state, frameReady, isDisconnected(), statusTitle(), statusDetail(),
             activeHostIdentity().os, activeCodec, activeResolution,
             preferredCodec, fps, bitrateMbps);
 
@@ -2597,6 +2617,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             customWidth, customHeight, customResolutionError, preferredRefreshHz,
             trackpadSpeed, trackpadScrollSpeed);
 
+        diagnosticsSection.updateFault(this, palette, currentFaultAttribution());
         diagnosticsSection.updateValues(diagnosticValues());
     }
 
@@ -2707,12 +2728,63 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         return "待机";
     }
 
-    private String statusTitle() {
-        if (link.state == AccessoryLink.State.ERROR) {
-            return link.message.contains("permission") ? "需要 USB 配件授权" : "暂时无法连接";
+    private ConnectionDiagnostics.Signals buildDiagnosticSignals() {
+        final ConnectionDiagnostics.Signals s = new ConnectionDiagnostics.Signals();
+        final long nowMs = System.currentTimeMillis();
+        final UiModels.ResolvedUsbHostIdentity host = activeHostIdentity();
+        final boolean hasHost = link.state == AccessoryLink.State.CONNECTED
+            || isDisconnected() || link.state == AccessoryLink.State.ERROR;
+        s.linkState = link.state.name().toLowerCase(Locale.ROOT);
+        s.linkMessage = link.message != null ? link.message : "";
+        s.frameReady = frameReady;
+        s.disconnected = isDisconnected();
+        s.peerDisconnected = isPeerDisconnected();
+        s.userDisconnected = isUserDisconnected();
+        s.sessionStage = engine != null ? engine.session : "";
+        s.engineFailure = engine != null ? engine.failure : "";
+        s.engineError = engine != null ? engine.error : "";
+        s.authorizingElapsedMs = (link.state == AccessoryLink.State.AUTHORIZING && linkAuthorizingSinceMs > 0L)
+            ? Math.max(0L, nowMs - linkAuthorizingSinceMs) : 0L;
+        s.waitingElapsedMs = (link.state == AccessoryLink.State.SEARCHING && linkSearchingSinceMs > 0L)
+            ? Math.max(0L, nowMs - linkSearchingSinceMs) : 0L;
+        s.isPhone = isPhone;
+        s.hostLabel = hasHost
+            ? (host.name + " · " + UiModels.hostOsDisplayName(host.os) + " (" + host.id + ")")
+            : "尚未连接";
+        s.activeCodec = activeCodec;
+        s.activeResolution = activeResolution;
+        s.fps = fps;
+        s.bitrateMbps = bitrateMbps;
+        s.linkRttMs = linkRttMs;
+        s.decodeAvgMs = decodeAvgMs;
+        s.appVersionName = appVersionName;
+        s.deviceModel = Build.MODEL != null ? Build.MODEL : "Android";
+        return s;
+    }
+
+    private ConnectionDiagnostics.Attribution currentFaultAttribution() {
+        return ConnectionDiagnostics.classify(buildDiagnosticSignals());
+    }
+
+    private void copyDiagnosticSummary() {
+        final ConnectionDiagnostics.Signals signals = buildDiagnosticSignals();
+        final ConnectionDiagnostics.Attribution fault = ConnectionDiagnostics.classify(signals);
+        final String summary = ConnectionDiagnostics.buildDiagnosticSummary(signals, fault);
+        final ClipboardManager clipboard =
+            (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+        if (clipboard != null) {
+            clipboard.setPrimaryClip(ClipData.newPlainText("DeskMate Diagnostics", summary));
+            showToast("已复制诊断摘要");
+        } else {
+            showToast("复制诊断摘要失败");
         }
-        if (link.state == AccessoryLink.State.AUTHORIZING) return "等待 USB 配件授权";
-        if (isDisconnected()) return isCalmDisconnect() ? "连接已断开" : "连接已意外断开";
+    }
+
+    private String statusTitle() {
+        final ConnectionDiagnostics.Attribution fault = currentFaultAttribution();
+        if (!fault.title.isEmpty()) {
+            return fault.title;
+        }
         if (link.state == AccessoryLink.State.CONNECTED) {
             return frameReady ? "扩展桌面已就绪" : "正在准备画面";
         }
@@ -2720,21 +2792,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     }
 
     private String statusDetail() {
-        if (link.state == AccessoryLink.State.ERROR) {
-            return link.message.contains("permission")
-                ? "点按重试连接，并在系统提示弹窗中允许 USB 配件连接。"
-                : "请检查电脑端桌伴副屏状态与 USB 数据线连接后重试。";
-        }
-        if (link.state == AccessoryLink.State.AUTHORIZING) {
-            return "请在系统提示弹窗中点击允许，建立高速 USB 配件通信通道。";
-        }
-        if (isDisconnected()) {
-            if (isUserDisconnected()) {
-                return "已手动断开 USB 会话。无需拔插数据线，点击「重新连接」即可恢复。";
-            }
-            return isPeerDisconnected()
-                ? "电脑端已主动断开连接。无需拔插数据线，点击「重新连接」即可直接恢复。"
-                : "与电脑端的有线会话已中断。无需拔插数据线，点击「重新连接」即可重新握手。";
+        final ConnectionDiagnostics.Attribution fault = currentFaultAttribution();
+        if (!fault.detail.isEmpty()) {
+            return fault.detail;
         }
         if (link.state == AccessoryLink.State.CONNECTED) {
             if (frameReady) {

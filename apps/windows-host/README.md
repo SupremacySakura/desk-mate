@@ -11,7 +11,7 @@ Windows 主控端：提供 **Alabaster Studio** 自绘工作台界面（Direct2D
 Windows 默认不会为切换到 AOA 配件模式的手机/平板绑定 WinUSB 驱动，导致 `libusb` 无法打开 Bulk 通道：
 
 1. **工作台内一键绑定（推荐）**：连接手机/平板并在设备端点击「允许访问 USB 配件」后，若工作台提示「需要绑定 WinUSB 驱动」，直接点击 **「一键绑定 WinUSB」** 并确认管理员授权即可。程序会调用随附的独立 LGPL-3.0 助手 `drivers\wdi-bind.exe`（基于 `libwdi`）静默绑定 WinUSB，**仅作用于 `18D1:2D00..2D05`（及复合设备 `MI_00`）白名单接口**，绝不覆盖 `12D1:5000`（HDC）或 MTP 接口。
-2. **USB 端口冲突检测**：连接受阻时工作台会自动扫描正在运行的 `adb.exe`、`hdc.exe`、华为手机助手（`HiSuite` 及后台服务）等进程并指明进程名，支持 **「一键关闭」**（优先执行 `adb kill-server` / `hdc kill` / 优雅退出与临时停服，关闭后复检并提示 IDE 自动拉起情况）；也可在 **「设置 → 环境与驱动 → USB 端口占用」** 手动扫描。
+2. **USB 端口冲突与 5 类故障归因**：连接受阻时工作台会自动区分 WinUSB 缺驱动（仅 `18D1:2D0x`）、USB 接口占用（`LIBUSB_ERROR_BUSY` 或 `adb.exe`/`hdc.exe`/`HiSuite` 等，支持 **「一键关闭占用进程」**）、等待设备授权、连续 `GET_PROTOCOL (51)` 不支持的非 AOA 设备，以及仅充电线宽限期提示，并支持在诊断页 **「复制诊断摘要」**；系统从休眠唤醒防抖 1.2 s 后自动清除过期状态、热重载 USB 发现并探测恢复 Parsec VDD 虚拟屏与 DPI/多屏拓扑。
 3. **手动兜底**：发行包仍保留 `drivers\zadig-2.9.exe`（在 **「设置 → 环境与驱动」** 提供快捷入口）或可选安装 [**UsbDk**](https://github.com/daynix/UsbDk/releases) 作为高级兜底方案。
 
 ### 2. 安装 Parsec VDD 创建独立虚拟扩展屏

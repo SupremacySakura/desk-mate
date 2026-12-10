@@ -201,6 +201,8 @@ final class PairedDeviceStore {
                     firstPairedAt: updated.firstPairedAt,
                     lastResolution: updated.lastResolution,
                     preferredPosition: updated.preferredPosition,
+                    preferredScalePreset: updated.preferredScalePreset,
+                    mirrorSourceDisplayID: updated.mirrorSourceDisplayID,
                     platform: updated.platform
                 )
                 changed = true
@@ -213,6 +215,12 @@ final class PairedDeviceStore {
                     }
                     if updated.preferredPosition == nil, let dupPos = dup.preferredPosition {
                         updated.preferredPosition = dupPos
+                    }
+                    if updated.preferredScalePreset == nil, let dupScale = dup.preferredScalePreset {
+                        updated.preferredScalePreset = dupScale
+                    }
+                    if updated.mirrorSourceDisplayID == nil, let dupMirror = dup.mirrorSourceDisplayID {
+                        updated.mirrorSourceDisplayID = dupMirror
                     }
                     if updated.serial.isEmpty && !dup.serial.isEmpty {
                         updated.serial = dup.serial
@@ -407,6 +415,8 @@ final class PairedDeviceStore {
                     firstPairedAt: item.firstPairedAt,
                     lastResolution: item.lastResolution,
                     preferredPosition: item.preferredPosition,
+                    preferredScalePreset: item.preferredScalePreset,
+                    mirrorSourceDisplayID: item.mirrorSourceDisplayID,
                     platform: item.platform
                 )
                 changed = true
@@ -435,6 +445,8 @@ final class PairedDeviceStore {
                 let targetMfg = !winner.manufacturer.isEmpty ? winner.manufacturer : loser.manufacturer
                 let targetRes = !(winner.lastResolution ?? "").isEmpty ? winner.lastResolution : loser.lastResolution
                 let targetPos = winner.preferredPosition ?? loser.preferredPosition
+                let targetScale = winner.preferredScalePreset ?? loser.preferredScalePreset
+                let targetMirror = winner.mirrorSourceDisplayID ?? loser.mirrorSourceDisplayID
                 let targetPlat = (winner.platform != nil && winner.platform != .unknown) ? winner.platform : loser.platform
                 primary = PairedDevice(
                     id: targetID,
@@ -447,6 +459,8 @@ final class PairedDeviceStore {
                     firstPairedAt: min(winner.firstPairedAt, loser.firstPairedAt),
                     lastResolution: targetRes,
                     preferredPosition: targetPos,
+                    preferredScalePreset: targetScale,
+                    mirrorSourceDisplayID: targetMirror,
                     platform: targetPlat
                 )
                 merged[existingIdx] = primary

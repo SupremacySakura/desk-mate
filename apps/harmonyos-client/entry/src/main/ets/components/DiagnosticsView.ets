@@ -1,3 +1,4 @@
+import { ClientFaultKind } from '../deskmate/ConnectionDiagnostics';
 import { DiagnosticRow } from '../deskmate/UiModels';
 import { WiredLinkSchematic } from './WiredLinkSchematic';
 
@@ -12,11 +13,44 @@ export struct DiagnosticsView {
   @Prop fps: number = 0;
   @Prop activeCodec: string = '';
   @Prop activeResolution: string = '';
+  @Prop faultKind: ClientFaultKind = 'none';
+  @Prop faultTitle: string = '';
+  @Prop faultDetail: string = '';
+  @Prop faultIsWarning: boolean = false;
+  @Prop copiedSummary: boolean = false;
   @Prop rows: Array<DiagnosticRow> = [];
 
   onReconnectUsb: () => void = () => {};
+  onCopySummary: () => void = () => {};
   onBackSettings: () => void = () => {};
   onBackHome: () => void = () => {};
+
+  @Builder
+  private faultAttributionCard() {
+    if (this.faultKind !== 'none' && this.faultTitle.length > 0) {
+      Column({ space: 4 }) {
+        Text(this.faultTitle)
+          .fontSize(13)
+          .fontWeight(FontWeight.Medium)
+          .fontColor($r('app.color.dm_ink'))
+          .width('100%')
+        Text(this.faultDetail)
+          .fontSize(12)
+          .lineHeight(17.5)
+          .fontColor($r('app.color.dm_ink_secondary'))
+          .width('100%')
+      }
+      .width('100%')
+      .padding({ left: 14, right: 14, top: 12, bottom: 12 })
+      .backgroundColor(this.faultIsWarning ? $r('app.color.dm_warning_soft') : $r('app.color.dm_surface'))
+      .border({
+        width: 0.8,
+        color: this.faultIsWarning ? $r('app.color.dm_warning_border') : $r('app.color.dm_hairline')
+      })
+      .borderRadius(16)
+      .alignItems(HorizontalAlign.Start)
+    }
+  }
 
   @Builder
   private diagnosticsRowsCard() {
@@ -63,6 +97,21 @@ export struct DiagnosticsView {
       .onClick(() => this.onReconnectUsb())
   }
 
+  @Builder
+  private copySummaryButton(height: number) {
+    Button(this.copiedSummary ? '已复制诊断摘要' : '复制诊断摘要', { type: ButtonType.Normal })
+      .width('100%')
+      .height(height)
+      .fontSize(12.5)
+      .fontWeight(FontWeight.Medium)
+      .fontColor($r('app.color.dm_ink'))
+      .backgroundColor($r('app.color.dm_surface'))
+      .border({ width: 0.8, color: $r('app.color.dm_hairline') })
+      .borderRadius(12)
+      .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
+      .onClick(() => this.onCopySummary())
+  }
+
   build() {
     if (this.compact) {
       Column({ space: 12 }) {
@@ -72,8 +121,10 @@ export struct DiagnosticsView {
           .fontColor($r('app.color.dm_ink_secondary'))
           .width('100%')
 
+        this.faultAttributionCard()
         this.diagnosticsRowsCard()
         this.reconnectUsbButton(42)
+        this.copySummaryButton(42)
       }
       .width('100%')
       .padding({ left: 16, right: 16, top: 14, bottom: 20 })
@@ -94,6 +145,7 @@ export struct DiagnosticsView {
           })
 
           this.reconnectUsbButton(38)
+          this.copySummaryButton(38)
         }
         .width('35%')
         .alignItems(HorizontalAlign.Start)
@@ -105,6 +157,7 @@ export struct DiagnosticsView {
             .fontColor($r('app.color.dm_ink_secondary'))
             .width('100%')
 
+          this.faultAttributionCard()
           this.diagnosticsRowsCard()
         }
         .width('65%')

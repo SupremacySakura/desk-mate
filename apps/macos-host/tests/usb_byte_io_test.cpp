@@ -686,6 +686,96 @@ bool test_android_aoa_discovery_and_endpoints() {
   return true;
 }
 
+bool test_system_sleep_wake_and_connection_diagnostics() {
+  DMBridge *bridge = dm_bridge_create(nullptr);
+  if (bridge == nullptr) {
+    std::fprintf(stderr, "FAIL could not allocate DMBridge for sleep/wake test\n");
+    return false;
+  }
+
+  // WillSleep must succeed and activate sleep guard even with zero links.
+  if (dm_bridge_host_event(bridge, DM_HOST_EVENT_WILL_SLEEP) != 0 ||
+      !bridge->system_sleeping.load()) {
+    std::fprintf(stderr, "FAIL DM_HOST_EVENT_WILL_SLEEP did not set sleep state\n");
+    dm_bridge_destroy(bridge);
+    return false;
+  }
+
+  // While sleeping, snapshot must suppress fault warnings.
+  {
+    std::lock_guard lock(bridge->snapshot_mutex);
+    bridge->port_busy_error = true;
+  }
+  char *sleep_snap = dm_bridge_snapshot(bridge);
+  const bool sleep_suppressed =
+      sleep_snap != nullptr &&
+      std::string(sleep_snap).find("\"faultKind\":\"none\"") != std::string::npos;
+  std::free(sleep_snap);
+  if (!sleep_suppressed) {
+    std::fprintf(stderr, "FAIL fault warning leaked while system_sleeping\n");
+    dm_bridge_destroy(bridge);
+    return false;
+  }
+
+  // Simulate stale passive disconnect + AOA protocol failure cache before wake.
+  {
+    std::lock_guard lock(bridge->device_policy_mutex);
+    bridge->passively_disconnected_reasons["usb:SLEEP-001"] = "old disconnect";
+    bridge->aoa_protocol_failure_counts["1:2:12d1:107e"] = 3;
+    bridge->aoa_unsupported_until["1:2:12d1:107e"] =
+        std::chrono::steady_clock::now() + std::chrono::seconds(20);
+  }
+  dm_bridge_handle_system_wake(bridge);
+  if (bridge->system_sleeping.load() ||
+      !bridge->wake_recovery_pending.load() ||
+      !bridge->discovery_reload_requested.load()) {
+    std::fprintf(stderr, "FAIL handle_system_wake did not clear sleep or schedule worker recovery/reload\n");
+    dm_bridge_destroy(bridge);
+    return false;
+  }
+
+  // Non-mobile peripherals (e.g. HID mouse/keyboard/hub) carrying a mobile vendor
+  // VID must be excluded from switch candidates so ChargingOnlyCable is not masked.
+  const deskmate::macos_bridge::InterfaceInfo hid_iface[] = {
+      {.interface_number = 0, .cls = 0x03, .sub_cls = 0x01, .proto = 0x02}};
+  const deskmate::macos_bridge::InterfaceInfo hub_iface[] = {
+      {.interface_number = 0, .cls = 0x09, .sub_cls = 0x00, .proto = 0x00}};
+  if (deskmate::macos_bridge::is_aoa_switch_candidate_info(
+          0x17EF, 0x608D, 0x00, hid_iface) ||
+      deskmate::macos_bridge::is_aoa_switch_candidate_info(
+          0x04E8, 0x9999, 0x09, hub_iface)) {
+    std::fprintf(stderr, "FAIL non-mobile HID/Hub peripheral with mobile VID should be excluded\n");
+    dm_bridge_destroy(bridge);
+    return false;
+  }
+  const deskmate::macos_bridge::InterfaceInfo mtp_iface[] = {
+      {.interface_number = 0, .cls = 0x06, .sub_cls = 0x01, .proto = 0x01}};
+  if (!deskmate::macos_bridge::is_aoa_switch_candidate_info(
+          0x18D1, 0x4EE1, 0x00, mtp_iface)) {
+    std::fprintf(stderr, "FAIL mobile MTP candidate with known VID should be accepted\n");
+    dm_bridge_destroy(bridge);
+    return false;
+  }
+  {
+    std::lock_guard lock(bridge->device_policy_mutex);
+    if (!bridge->passively_disconnected_reasons.empty() ||
+        !bridge->aoa_protocol_failure_counts.empty() ||
+        !bridge->aoa_unsupported_until.empty()) {
+      std::fprintf(stderr, "FAIL handle_system_wake did not clear stale AOA/passive disconnect state\n");
+      dm_bridge_destroy(bridge);
+      return false;
+    }
+  }
+
+  // Verify detect_occupying_processes() runs cleanly without crashing.
+  const auto procs = detect_occupying_processes();
+  (void)procs;
+
+  dm_bridge_destroy(bridge);
+  std::puts("PASS macOS sleep/wake recovery and diagnostics integration");
+  return true;
+}
+
 int main() {
   using deskmate::protocol::IoStatus;
   std::atomic<std::uint64_t> rx{}, tx{}, errors{}, timeouts{}, timeout_bytes{};
@@ -714,6 +804,7 @@ int main() {
   const bool multi = test_multi_device_links_and_policy();
   const bool refresh_reconf = test_refresh_rate_reconfigure_and_advertisement();
   const bool android_aoa = test_android_aoa_discovery_and_endpoints();
+  const bool sleep_wake_diag = test_system_sleep_wake_and_connection_diagnostics();
   const bool chunk_guard =
       select_bulk_out_chunk_bytes(0) == 0 &&
       select_bulk_out_chunk_bytes(512) == 448 &&
@@ -727,7 +818,7 @@ int main() {
     std::puts("PASS select_bulk_out_chunk_bytes avoids 512/1024B multiples");
   }
   return partial_read && streaming && high_fps && policy && multi &&
-                 refresh_reconf && android_aoa && chunk_guard
+                 refresh_reconf && android_aoa && sleep_wake_diag && chunk_guard
              ? 0
              : 1;
 }

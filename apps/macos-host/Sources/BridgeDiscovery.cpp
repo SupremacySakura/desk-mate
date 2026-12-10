@@ -1,10 +1,13 @@
 #include "BridgeInternal.hpp"
 
 #ifdef __APPLE__
+#include <libproc.h>
 #include <pthread/qos.h>
 #include <unistd.h>
 #endif
 
+#include <algorithm>
+#include <cctype>
 #include <cstdio>
 #include <sstream>
 #include <string_view>
@@ -363,13 +366,16 @@ std::string local_macos_aoa_description(DMBridge *bridge) {
 
 bool trigger_aoa_switch(DMBridge *bridge, libusb_device *candidate_device,
                         const UsbDeviceIdentity &identity, std::string &error,
-                        bool &unsupported_out, bool &open_failed_out) {
+                        bool &unsupported_out, bool &open_failed_out,
+                        bool &busy_out) {
   unsupported_out = false;
   open_failed_out = false;
+  busy_out = false;
   libusb_device_handle *handle = nullptr;
   const int open_rc = libusb_open(candidate_device, &handle);
   if (open_rc != LIBUSB_SUCCESS || handle == nullptr) {
     open_failed_out = true;
+    busy_out = (open_rc == LIBUSB_ERROR_BUSY);
     error = "libusb_open failed: " + libusb_text(open_rc);
     return false;
   }
@@ -380,7 +386,9 @@ bool trigger_aoa_switch(DMBridge *bridge, libusb_device *candidate_device,
       LIBUSB_REQUEST_TYPE_VENDOR | LIBUSB_RECIPIENT_DEVICE | LIBUSB_ENDPOINT_IN,
       51, 0, 0, protocol_bytes, sizeof(protocol_bytes), kControlTimeoutMs);
   if (protocol_rc < 0) {
-    unsupported_out = (protocol_rc == LIBUSB_ERROR_PIPE ||
+    busy_out = (protocol_rc == LIBUSB_ERROR_BUSY);
+    unsupported_out = !busy_out &&
+                      (protocol_rc == LIBUSB_ERROR_PIPE ||
                        protocol_rc == LIBUSB_ERROR_NOT_SUPPORTED);
     error = "AOA GET_PROTOCOL failed: " + libusb_text(protocol_rc) +
             " (device may not implement AOA)";
@@ -509,6 +517,10 @@ void attach_accessory_link(DMBridge *bridge, libusb_device *device,
   libusb_device_handle *handle = nullptr;
   const int open_rc = libusb_open(device, &handle);
   if (open_rc != LIBUSB_SUCCESS || handle == nullptr) {
+    if (open_rc == LIBUSB_ERROR_BUSY) {
+      std::lock_guard snap_lock(bridge->snapshot_mutex);
+      bridge->port_busy_error = true;
+    }
     bridge->set_discovery_error("cannot open accessory: " +
                                 libusb_text(open_rc));
     return;
@@ -537,6 +549,10 @@ void attach_accessory_link(DMBridge *bridge, libusb_device *device,
       libusb_claim_interface(handle, endpoints.interface_number);
   if (claim_rc != LIBUSB_SUCCESS) {
     libusb_close(handle);
+    if (claim_rc == LIBUSB_ERROR_BUSY) {
+      std::lock_guard snap_lock(bridge->snapshot_mutex);
+      bridge->port_busy_error = true;
+    }
     bridge->set_discovery_error("libusb_claim_interface failed: " +
                                 libusb_text(claim_rc));
     return;
@@ -578,6 +594,17 @@ void attach_accessory_link(DMBridge *bridge, libusb_device *device,
   {
     std::lock_guard lock(bridge->device_policy_mutex);
     bridge->passively_disconnected_reasons.erase(identity.id);
+    const std::string instance_key = format_device_instance_key(
+        identity.bus, identity.address, identity.vendor_id, identity.product_id);
+    bridge->aoa_protocol_failure_counts.erase(instance_key);
+    bridge->aoa_unsupported_until.erase(instance_key);
+  }
+  {
+    std::lock_guard snap_lock(bridge->snapshot_mutex);
+    bridge->port_busy_error = false;
+    bridge->consecutive_aoa_protocol_failures = 0;
+    bridge->suspected_non_aoa_label.clear();
+    bridge->waiting_since = {};
   }
   bridge->clear_discovery_error();
   link->clock = std::make_unique<deskmate::protocol::SteadyClock>();
@@ -601,6 +628,98 @@ void discovery_main(DMBridge *bridge) {
 
   while (!bridge->stop_requested.load()) {
     reap_finished_links(bridge);
+
+    if (bridge->system_sleeping.load()) {
+      bool timed_out = false;
+      {
+        std::lock_guard policy_lock(bridge->device_policy_mutex);
+        if (bridge->sleep_started_at !=
+                std::chrono::steady_clock::time_point{} &&
+            std::chrono::steady_clock::now() - bridge->sleep_started_at >
+                std::chrono::seconds(20)) {
+          timed_out = true;
+          bridge->sleep_started_at = {};
+        }
+      }
+      if (timed_out) {
+        bridge->system_sleeping.store(false);
+        bridge->log(
+            "[discovery] system sleep guard timed out after 20s; resuming scan");
+      } else {
+        {
+          std::lock_guard snap_lock(bridge->snapshot_mutex);
+          bridge->waiting_since = {};
+        }
+        std::unique_lock lock(bridge->discovery_mutex);
+        bridge->discovery_cv.wait_for(
+            lock, std::chrono::milliseconds(250), [bridge] {
+              return bridge->stop_requested.load() ||
+                     bridge->discovery_wakeup ||
+                     !bridge->system_sleeping.load();
+            });
+        bridge->discovery_wakeup = false;
+        continue;
+      }
+    }
+
+    if (bridge->wake_recovery_pending.exchange(false)) {
+      if (bridge->context != nullptr) {
+        const auto active_for_wake = snapshot_links(bridge);
+        for (const auto &link : active_for_wake) {
+          std::uint8_t bus = 0;
+          std::uint8_t addr = 0;
+          bool valid = false;
+          {
+            std::lock_guard snap_lock(link->snapshot_mutex);
+            valid = link->active_device_valid;
+            bus = link->active_bus;
+            addr = link->active_address;
+          }
+          if (valid && !is_accessory_present_at(bridge->context, bus, addr)) {
+            link->log("[link " + std::to_string(link->link_id) +
+                      "] retiring absent USB handle after system wake");
+            link->stop_requested.store(true);
+            {
+              std::lock_guard vlock(link->video_mutex);
+              link->rx_wakeup = true;
+            }
+            link->wake_cv.notify_all();
+          }
+        }
+      }
+      reap_finished_links(bridge);
+    }
+
+    if (bridge->discovery_reload_requested.load()) {
+      bool safe_to_reload = false;
+      {
+        std::lock_guard lock(bridge->links_mutex);
+        safe_to_reload =
+            bridge->links.empty() && bridge->standby_links.empty();
+      }
+      if (safe_to_reload && bridge->discovery_reload_requested.exchange(false)) {
+        if (bridge->context != nullptr) {
+          libusb_exit(bridge->context);
+          bridge->context = nullptr;
+        }
+        if (libusb_init(&bridge->context) != LIBUSB_SUCCESS) {
+          bridge->context = nullptr;
+          bridge->set_discovery_error("libusb_init failed after wake");
+        } else {
+          bridge->log("[discovery] reloaded libusb context after system wake");
+        }
+      }
+    }
+    if (bridge->context == nullptr) {
+      std::unique_lock lock(bridge->discovery_mutex);
+      bridge->discovery_cv.wait_for(lock, std::chrono::milliseconds(400),
+                                    [bridge] {
+                                      return bridge->stop_requested.load() ||
+                                             bridge->discovery_wakeup;
+                                    });
+      bridge->discovery_wakeup = false;
+      continue;
+    }
 
     libusb_device **devices = nullptr;
     const ssize_t count = libusb_get_device_list(bridge->context, &devices);
@@ -675,6 +794,8 @@ void discovery_main(DMBridge *bridge) {
       bool accessory = false;
     };
     std::vector<Candidate> candidates;
+    bool saw_mobile_or_accessory = !current_links.empty() || !current_standby.empty();
+    std::unordered_set<std::string> seen_instance_keys;
 
     for (ssize_t index = 0; index < count; ++index) {
       libusb_device *dev = devices[index];
@@ -688,6 +809,7 @@ void discovery_main(DMBridge *bridge) {
       if (!accessory && !switch_candidate) {
         continue;
       }
+      saw_mobile_or_accessory = true;
       const std::uint8_t bus = libusb_get_bus_number(dev);
       const std::uint8_t addr = libusb_get_device_address(dev);
       const std::uint16_t key = static_cast<std::uint16_t>((bus << 8) | addr);
@@ -765,22 +887,11 @@ void discovery_main(DMBridge *bridge) {
       }
     }
 
-    {
-      std::lock_guard snap_lock(bridge->snapshot_mutex);
-      bridge->blocked_device_present = !blocked_names.empty();
-      bridge->blocked_device_name =
-          blocked_names.empty() ? "" : blocked_names.front();
-      bridge->blocked_device_names = std::move(blocked_names);
-      bridge->manually_disconnected_device_ids = std::move(manual_ids);
-      bridge->manually_disconnected_device_names = std::move(manual_names);
-      bridge->passively_disconnected_device_ids = std::move(passive_ids);
-      bridge->passively_disconnected_device_names = std::move(passive_names);
-      bridge->last_passive_disconnect_error = std::move(passive_error);
-    }
-
     const auto now = std::chrono::steady_clock::now();
+    bool port_busy_observed = false;
+    bool had_probe_failure = false;
     for (const auto &candidate : candidates) {
-      if (bridge->stop_requested.load()) {
+      if (bridge->stop_requested.load() || bridge->system_sleeping.load()) {
         break;
       }
       if (candidate.accessory) {
@@ -794,6 +905,7 @@ void discovery_main(DMBridge *bridge) {
         const std::string instance_key = format_device_instance_key(
             candidate.identity.bus, candidate.identity.address,
             candidate.desc.idVendor, candidate.desc.idProduct);
+        seen_instance_keys.insert(instance_key);
         bool in_cooldown = false;
         {
           std::lock_guard lock(bridge->device_policy_mutex);
@@ -811,38 +923,128 @@ void discovery_main(DMBridge *bridge) {
           std::string error;
           bool unsupported = false;
           bool open_failed = false;
+          bool busy = false;
           if (trigger_aoa_switch(bridge, candidate.device, candidate.identity,
-                                 error, unsupported, open_failed)) {
+                                 error, unsupported, open_failed, busy)) {
             std::lock_guard lock(bridge->device_policy_mutex);
             bridge->aoa_switch_cooldown[cooldown_key] = now + kAoaSwitchCooldown;
             bridge->aoa_unsupported_until.erase(instance_key);
+            bridge->aoa_protocol_failure_counts.erase(instance_key);
             bridge->clear_discovery_error();
           } else {
+            had_probe_failure = true;
+            if (busy) {
+              port_busy_observed = true;
+            }
             const bool is_hdc = is_hdc_device(candidate.desc.idVendor,
                                               candidate.desc.idProduct);
-            if (is_hdc || (!unsupported && !open_failed)) {
+            if (busy || is_hdc || (!unsupported && !open_failed)) {
               if (!error.empty()) {
                 bridge->set_discovery_error(error);
               }
               std::lock_guard lock(bridge->device_policy_mutex);
               bridge->aoa_switch_cooldown[cooldown_key] =
                   now + std::chrono::seconds(2);
+            } else if (unsupported) {
+              std::uint32_t failures = 0;
+              {
+                std::lock_guard lock(bridge->device_policy_mutex);
+                failures = ++bridge->aoa_protocol_failure_counts[instance_key];
+                const auto backoff = (failures < 2)
+                                         ? std::chrono::milliseconds(1500)
+                                         : std::chrono::seconds(30);
+                bridge->aoa_unsupported_until[instance_key] = now + backoff;
+              }
+              bridge->log("[discovery] AOA GET_PROTOCOL unsupported for " +
+                          candidate.identity.name + " (" + instance_key +
+                          ", attempt " + std::to_string(failures) +
+                          "): " + error);
             } else {
-              bridge->log(
-                  unsupported
-                      ? ("[discovery] skipping non-AOA device " +
-                         candidate.identity.name + " (" + instance_key +
-                         "): " + error)
-                      : ("[discovery] cannot probe candidate " +
-                         candidate.identity.name + " (" + instance_key +
-                         "): " + error));
+              bridge->log("[discovery] cannot probe candidate " +
+                          candidate.identity.name + " (" + instance_key +
+                          "): " + error);
               std::lock_guard lock(bridge->device_policy_mutex);
               bridge->aoa_unsupported_until[instance_key] =
-                  now + (unsupported ? std::chrono::seconds(30)
-                                     : std::chrono::seconds(10));
+                  now + std::chrono::seconds(10);
             }
           }
         }
+      }
+    }
+
+    // Aggregate consecutive GET_PROTOCOL failure attribution across attached
+    // candidates and prune detached instances.
+    std::uint32_t max_aoa_failures = 0;
+    std::string suspected_label;
+    {
+      std::lock_guard lock(bridge->device_policy_mutex);
+      for (auto it = bridge->aoa_protocol_failure_counts.begin();
+           it != bridge->aoa_protocol_failure_counts.end();) {
+        if (seen_instance_keys.count(it->first) == 0) {
+          bridge->aoa_unsupported_until.erase(it->first);
+          it = bridge->aoa_protocol_failure_counts.erase(it);
+        } else {
+          ++it;
+        }
+      }
+      for (const auto &candidate : candidates) {
+        if (candidate.accessory) {
+          continue;
+        }
+        const std::string instance_key = format_device_instance_key(
+            candidate.identity.bus, candidate.identity.address,
+            candidate.desc.idVendor, candidate.desc.idProduct);
+        auto it = bridge->aoa_protocol_failure_counts.find(instance_key);
+        if (it != bridge->aoa_protocol_failure_counts.end() &&
+            it->second > max_aoa_failures) {
+          max_aoa_failures = it->second;
+          char vid_pid[16] = {};
+          std::snprintf(vid_pid, sizeof(vid_pid), "%04x:%04x",
+                        candidate.desc.idVendor, candidate.desc.idProduct);
+          const std::string base = candidate.identity.name.empty()
+                                       ? "USB 移动设备"
+                                       : candidate.identity.name;
+          suspected_label = base + " (" + vid_pid + ")";
+        }
+      }
+    }
+
+    // Throttled conflict process scan (~2s, or immediately on BUSY/probe error).
+    if (had_probe_failure || port_busy_observed || saw_mobile_or_accessory ||
+        bridge->last_conflict_scan_at ==
+            std::chrono::steady_clock::time_point{} ||
+        now - bridge->last_conflict_scan_at >= std::chrono::seconds(2)) {
+      bridge->last_conflict_scan_at = now;
+      auto conflicts = detect_occupying_processes();
+      std::lock_guard snap_lock(bridge->snapshot_mutex);
+      bridge->occupying_processes = std::move(conflicts);
+    }
+
+    {
+      std::lock_guard snap_lock(bridge->snapshot_mutex);
+      bridge->blocked_device_present = !blocked_names.empty();
+      bridge->blocked_device_name =
+          blocked_names.empty() ? "" : blocked_names.front();
+      bridge->blocked_device_names = std::move(blocked_names);
+      bridge->manually_disconnected_device_ids = std::move(manual_ids);
+      bridge->manually_disconnected_device_names = std::move(manual_names);
+      bridge->passively_disconnected_device_ids = std::move(passive_ids);
+      bridge->passively_disconnected_device_names = std::move(passive_names);
+      bridge->last_passive_disconnect_error = std::move(passive_error);
+      bridge->has_enumerated_mobile_or_accessory = saw_mobile_or_accessory;
+      bridge->port_busy_error = port_busy_observed;
+      bridge->consecutive_aoa_protocol_failures = max_aoa_failures;
+      bridge->suspected_non_aoa_label = std::move(suspected_label);
+      const bool should_reset_wait =
+          !current_links.empty() || !current_standby.empty() ||
+          saw_mobile_or_accessory || bridge->blocked_device_present ||
+          !bridge->manually_disconnected_device_ids.empty() ||
+          bridge->system_sleeping.load();
+      if (should_reset_wait) {
+        bridge->waiting_since = {};
+      } else if (bridge->waiting_since ==
+                 std::chrono::steady_clock::time_point{}) {
+        bridge->waiting_since = now;
       }
     }
     for (auto &candidate : candidates) {
@@ -861,6 +1063,62 @@ void discovery_main(DMBridge *bridge) {
   }
 
   reap_finished_links(bridge);
+}
+
+std::vector<std::string> detect_occupying_processes() {
+  std::vector<std::string> found;
+#ifdef __APPLE__
+  int capacity = proc_listallpids(nullptr, 0);
+  if (capacity <= 0) {
+    return found;
+  }
+  capacity += 64;
+  std::vector<pid_t> pids(static_cast<std::size_t>(capacity), 0);
+  const int count = proc_listallpids(
+      pids.data(), static_cast<int>(pids.size() * sizeof(pid_t)));
+  if (count <= 0) {
+    return found;
+  }
+  const pid_t self_pid = getpid();
+  bool has_adb = false;
+  bool has_hdc = false;
+  bool has_hisuite = false;
+  bool has_aft = false;
+  bool has_scrcpy = false;
+  for (int i = 0; i < count && i < static_cast<int>(pids.size()); ++i) {
+    const pid_t pid = pids[static_cast<std::size_t>(i)];
+    if (pid <= 0 || pid == self_pid) {
+      continue;
+    }
+    char name_buf[256] = {};
+    if (proc_name(pid, name_buf, static_cast<std::uint32_t>(sizeof(name_buf))) <=
+        0) {
+      continue;
+    }
+    std::string lower(name_buf);
+    std::transform(lower.begin(), lower.end(), lower.begin(),
+                   [](unsigned char ch) {
+                     return static_cast<char>(std::tolower(ch));
+                   });
+    if (lower == "adb") {
+      has_adb = true;
+    } else if (lower == "hdc" || lower == "hdc_std") {
+      has_hdc = true;
+    } else if (lower.find("hisuite") != std::string::npos) {
+      has_hisuite = true;
+    } else if (lower.find("android file transfer") != std::string::npos) {
+      has_aft = true;
+    } else if (lower == "scrcpy") {
+      has_scrcpy = true;
+    }
+  }
+  if (has_adb) found.emplace_back("adb");
+  if (has_hdc) found.emplace_back("hdc");
+  if (has_hisuite) found.emplace_back("HiSuite");
+  if (has_aft) found.emplace_back("Android File Transfer");
+  if (has_scrcpy) found.emplace_back("scrcpy");
+#endif
+  return found;
 }
 
 }  // namespace deskmate::macos_bridge
