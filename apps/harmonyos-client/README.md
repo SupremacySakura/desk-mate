@@ -57,11 +57,12 @@ make device-foreground HDC=$HDC BUNDLE=com.supremacy.deskmate
 - **全页统一顶部栏**：首页、系统设置、连接诊断与关于页共享同一套顶部导航规范（统一留白、按钮尺寸与当前页高亮态）。首页左侧展示应用品牌与本机设备名称胶囊（手机竖屏窄屏下自动隐藏设备标签），右侧收拢「添加网络主机（预留）」「连接诊断」与「系统设置」入口；子页面左侧提供一致的返回图标按钮、页面标题与实时状态胶囊，右侧保留同位诊断/设置快捷图标。
 - **已连接 / 断开 / 异常态主机主卡**：基于桌面端 AOA 透传的 `serialNumber`（`dm:v1:<os>:<hash16>`）与主机名精准识别不同电脑，集中展示当前 USB 主机名称/系统标签、实时规格性能摘要（编码格式、分辨率、FPS、码率、音频就绪）与快捷「断开连接 / 重新连接 / 重试连接」操作；下方采用数据驱动的 `WorkModeItem` 模式卡片区，支持「扩展副屏」「镜像主屏」与「键盘与触控板」三种真实模式；主机未回报镜像能力（`kInputCapMirrorDisplay`）时「镜像主屏」卡片置灰（`available=false`，标签改为「需更新主机」），点击仅提示升级电脑端而不切换模式。
 - **键盘与触控板模式（`< 300 ms` 不断连热切换）**：依据主控端 `StreamPrepare` 回报的 `hostOs` 自动切换 macOS（`Cmd / Option`）与 Windows（`Ctrl / Win / Alt`）5 行笔电键盘 + 顶部快捷功能键，手机端进入自动横屏（支持与副屏一致的退出恢复竖屏）；顶栏提供「键鼠 / 键盘 / 触控」三态布局分段切换器与统一「调校」抽屉（内含 Mac/Win 键位切换与指针/滚动倍率滑块），键盘区与多点触控板区相互独立上报事件以支持跨区和弦操作（如 `Cmd+点击`），并内置修饰键锁定、75 ms 击键掌压抑制、9 vp 边缘死区、设置页「按键轻振反馈」开关（`ohos.permission.VIBRATE`）及全屏 HUD「键鼠」热切换入口。
-- **未连接 / 授权态与多电脑最近记录**：顶部展示紧凑动态状态胶囊与默认收起的「连接指引」折叠面板；下方按不同电脑唯一标识分别持久化展示「最近连接过的电脑」离线卡片及「添加网络主机」预留入口，平板横屏采用多列网格（统一 `1040vp` 宽度对齐）、手机竖屏采用 `Scroll` 单列自适应排布，并全局响应系统「减弱动态效果」无障碍设置。
+- **未连接 / 授权态与多电脑最近记录**：顶部展示紧凑动态状态胶囊与默认收起的「连接指引」折叠面板，下方附带紧凑「电脑端下载」提示卡（纯文本展示官网与 GitHub Releases 下载地址，支持免权限 `pasteboard.setData()` 本地复制，不申请网络权限也不拉起浏览器）；随后按不同电脑唯一标识分别持久化展示「最近连接过的电脑」离线卡片及「添加网络主机」预留入口，并在「系统设置 → 关于」与关于页常驻保留桌面端下载信息。平板横屏采用多列网格（统一 `1040vp` 宽度对齐）、手机竖屏采用 `Scroll` 单列自适应排布，并全局响应系统「减弱动态效果」无障碍设置。
 
 ## 结构
 
 ```text
+entry/src/main/ets/deskmate/DesktopDownload.ets 电脑端官方下载地址常量与纯写入剪贴板工具（无网络/读剪贴板权限）
 entry/src/main/ets/deskmate/AccessoryLink.ets   ArkTS 侧 USB 授权、handle 所有权与主动断开/重连控制
 entry/src/main/ets/deskmate/DeviceLayout.ets    平板/手机形态判断、安全区视口与异比例等比适配计算
 entry/src/main/ets/deskmate/Motion.ets          共享弹簧动效、动量投射、边缘橡皮筋阻力与减弱动态效果适配
@@ -72,7 +73,7 @@ entry/src/main/ets/deskmate/PressureCurve.ets   压感曲线预设（轻柔/线�
 entry/src/main/ets/deskmate/CanvasGestureRecognizer.ets 笔手并行双指/三指画布手势、掌压滤波与 10 秒激活门控状态机
 entry/src/main/ets/deskmate/TabletExpressKeys.ets 数位板 ExpressKeys 多方案模型、内置预设与 JSON 容错读写
 entry/src/main/ets/pages/Index.ets              主页面状态容器、轻量顶栏、横屏模式方向切换与常驻 XComponent Surface
-entry/src/main/ets/components/                  方案 A 首页、键盘与触控板、纯数位板画布、压感曲线试笔弹窗、分类设置页、诊断页与全屏浮窗组件
+entry/src/main/ets/components/                  方案 A 首页、键盘与触控板、纯数位板画布、压感曲线试笔弹窗、电脑端下载提示卡、分类设置页、诊断页与全屏浮窗组件
 entry/src/main/ets/components/StudioGlyph.ets    共享 Quiet Glyph 图标组件（Stack + Path，vp2px 坐标缩放与 ResourceColor 着色）
 entry/src/main/cpp/device_engine.cpp            会话、调度、输入采集、首选输出分辨率协商
 entry/src/main/cpp/video_decoder.cpp            OH_VideoDecoder → Surface

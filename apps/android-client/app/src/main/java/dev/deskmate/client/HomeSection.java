@@ -109,6 +109,8 @@ final class HomeSection {
             root.addView(buildStatusBannerCard(
                 activity, palette, compact, isPhone, linkState, callbacks),
                 UiModels.bottomMarginLp(activity, compact ? 16f : 20f));
+            root.addView(DesktopDownloadCard.build(activity, palette, compact),
+                UiModels.bottomMarginLp(activity, compact ? 16f : 20f));
         }
 
         if (!recentHosts.isEmpty() || !showHostCard) {

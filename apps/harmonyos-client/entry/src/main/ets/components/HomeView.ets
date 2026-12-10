@@ -11,6 +11,7 @@ import {
   HostOsType,
   WorkModeItem
 } from '../deskmate/UiModels';
+import { DesktopDownloadCard } from './DesktopDownloadCard';
 import { StudioGlyph } from './StudioGlyph';
 
 @Component
@@ -821,6 +822,7 @@ export struct HomeView {
         this.heroHostCard()
       } else {
         this.statusBannerCard()
+        DesktopDownloadCard({ compact: this.compact })
       }
 
       this.recentHostsSection()

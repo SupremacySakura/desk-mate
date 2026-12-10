@@ -7,6 +7,7 @@ import {
   PrivacySection
 } from '../deskmate/PrivacyContent';
 import { DiagnosticRow } from '../deskmate/UiModels';
+import { DesktopDownloadCard } from './DesktopDownloadCard';
 
 function buildAboutInfoRows(
   appVersionName: string,
@@ -154,6 +155,8 @@ export struct AboutInfoPanel {
       .borderRadius(18)
       .clip(true)
 
+      DesktopDownloadCard({ compact: this.compact })
+
       AboutPrivacyPolicyCard()
     }
     .width('100%')
@@ -271,6 +274,8 @@ export struct AboutContentView {
           .backgroundColor($r('app.color.dm_positive_soft'))
           .borderRadius(18)
           .alignItems(HorizontalAlign.Start)
+
+          DesktopDownloadCard({ compact: false })
 
           AboutPrivacyPolicyCard()
         }
