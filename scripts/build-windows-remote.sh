@@ -31,6 +31,7 @@ LIBUSB="${DM_WIN_LIBUSB:-C:\\dm\\libusb-1.0.30}"
 LIBWDI="${DM_WIN_LIBWDI:-C:\\dm\\libwdi-1.5.1}"
 WORKDIR="${DM_WIN_WORKDIR:-C:\\dm\\buildwork}"
 SRC="${DM_WIN_SRC:-C:\\dm\\src}"
+SRC_SCP="${SRC//\\//}"
 UPLOAD="${DM_WIN_UPLOAD:-C:\\Users\\Administrator\\dm-src.zip}"
 
 SSH_OPTS=(-o StrictHostKeyChecking=no -o BatchMode=yes)
@@ -83,19 +84,19 @@ fi
 
 echo "==> Rebuilding on Windows (full clean, ~30-60s)"
 ssh "${SSH_OPTS[@]}" "$HOST" \
-  "cmd /c \"rmdir /s /q $SRC 2>nul & mkdir $SRC & tar -xf $UPLOAD -C $SRC\" && powershell -NoProfile -ExecutionPolicy Bypass -File $SRC\\apps\\windows-host\\build-portable.ps1 -ToolchainDir $TOOLCHAIN -LibusbSource $LIBUSB -WorkDir $WORKDIR 2>&1 | Select-Object -Last 14"
+  "cmd /c \"rmdir /s /q $SRC 2>nul & mkdir $SRC & tar -xf $UPLOAD -C $SRC\" && powershell -NoProfile -ExecutionPolicy Bypass -Command \"\$out = & powershell -NoProfile -ExecutionPolicy Bypass -File '$SRC\\apps\\windows-host\\build-portable.ps1' -ToolchainDir '$TOOLCHAIN' -LibusbSource '$LIBUSB' -WorkDir '$WORKDIR' 2>&1; \$rc = \$LASTEXITCODE; \$out | Select-Object -Last 14; exit \$rc\""
 
 echo "==> Building standalone LGPL-3.0 wdi-bind.exe on Windows"
 ssh "${SSH_OPTS[@]}" "$HOST" \
-  "powershell -NoProfile -ExecutionPolicy Bypass -File $SRC\\apps\\windows-host\\tools\\wdi-bind\\build-wdi-bind.ps1 -ToolchainDir $TOOLCHAIN -LibwdiSource $LIBWDI -OutputExe $SRC\\dist\\windows\\drivers\\wdi-bind.exe -WorkDir $WORKDIR\\wdi-bind 2>&1 | Select-Object -Last 14"
+  "powershell -NoProfile -ExecutionPolicy Bypass -Command \"\$out = & powershell -NoProfile -ExecutionPolicy Bypass -File '$SRC\\apps\\windows-host\\tools\\wdi-bind\\build-wdi-bind.ps1' -ToolchainDir '$TOOLCHAIN' -LibwdiSource '$LIBWDI' -OutputExe '$SRC\\dist\\windows\\drivers\\wdi-bind.exe' -WorkDir '$WORKDIR\\wdi-bind' 2>&1; \$rc = \$LASTEXITCODE; \$out | Select-Object -Last 14; exit \$rc\""
 
 EXE_NAME="桌伴副屏.exe"
 
 echo "==> Fetching $EXE_NAME and drivers/wdi-bind.exe"
 mkdir -p "$DIST/drivers"
 rm -f "$DIST/DeskMateHost.exe" "$DIST/DeskMateHost.exe.sha256"
-scp "${SSH_OPTS[@]}" "$HOST:C:/dm/src/dist/windows/$EXE_NAME" "$DIST/$EXE_NAME"
-scp "${SSH_OPTS[@]}" "$HOST:C:/dm/src/dist/windows/drivers/wdi-bind.exe" "$DIST/drivers/wdi-bind.exe"
+scp "${SSH_OPTS[@]}" "$HOST:${SRC_SCP}/dist/windows/$EXE_NAME" "$DIST/$EXE_NAME"
+scp "${SSH_OPTS[@]}" "$HOST:${SRC_SCP}/dist/windows/drivers/wdi-bind.exe" "$DIST/drivers/wdi-bind.exe"
 chmod 755 "$DIST/$EXE_NAME" "$DIST/drivers/wdi-bind.exe"
 
 cat > "$DIST/README.txt" <<EOF
@@ -173,21 +174,21 @@ else
     echo "==> Inno Setup 6 (ISCC.exe) not found on $HOST; skipping $SETUP_NAME (continuing with .zip)"
   else
     echo "==> Staging README.txt & bundled drivers on $HOST for installer build"
-    scp "${SSH_OPTS[@]}" "$DIST/README.txt" "$HOST:C:/dm/src/dist/windows/README.txt"
+    scp "${SSH_OPTS[@]}" "$DIST/README.txt" "$HOST:${SRC_SCP}/dist/windows/README.txt"
     scp "${SSH_OPTS[@]}" \
       "$DIST/drivers/parsec-vdd-0.45.0.0-setup.exe" \
       "$DIST/drivers/zadig-2.9.exe" \
       "$DIST/drivers/UsbDk_1.0.22_x64.msi" \
       "$DIST/drivers/GPL-3.0.txt" \
       "$DIST/drivers/THIRD_PARTY_LICENSES.txt" \
-      "$HOST:C:/dm/src/dist/windows/drivers/"
+      "$HOST:${SRC_SCP}/dist/windows/drivers/"
 
     echo "==> Building Inno Setup installer on Windows ($ISCC_REMOTE)"
     ssh "${SSH_OPTS[@]}" "$HOST" \
-      "powershell -NoProfile -ExecutionPolicy Bypass -File $SRC\\apps\\windows-host\\installer\\build-installer.ps1 -Version $VERSION -SourceDir $SRC\\dist\\windows -OutputDir $SRC\\dist\\windows -IsccPath \"$ISCC_REMOTE\" 2>&1 | Select-Object -Last 14"
+      "powershell -NoProfile -ExecutionPolicy Bypass -Command \"\$out = & powershell -NoProfile -ExecutionPolicy Bypass -File '$SRC\\apps\\windows-host\\installer\\build-installer.ps1' -Version '$VERSION' -SourceDir '$SRC\\dist\\windows' -OutputDir '$SRC\\dist\\windows' -IsccPath '$ISCC_REMOTE' 2>&1; \$rc = \$LASTEXITCODE; \$out | Select-Object -Last 14; exit \$rc\""
 
     echo "==> Fetching $SETUP_NAME"
-    scp "${SSH_OPTS[@]}" "$HOST:C:/dm/src/dist/windows/$SETUP_NAME" "$DIST/$SETUP_NAME"
+    scp "${SSH_OPTS[@]}" "$HOST:${SRC_SCP}/dist/windows/$SETUP_NAME" "$DIST/$SETUP_NAME"
     chmod 755 "$DIST/$SETUP_NAME"
     ( cd "$DIST" && shasum -a 256 "$SETUP_NAME" > "$SETUP_NAME.sha256" )
     cat "$DIST/$SETUP_NAME.sha256"

@@ -56,7 +56,8 @@ bool ends_with_str(const std::string& s, const char* suffix) {
 }
 
 bool is_legacy_app_dir_filename(const std::string& lower_name) {
-  if (starts_with_str(lower_name, "deskmate") &&
+  if ((starts_with_str(lower_name, "deskmate") ||
+       starts_with_str(lower_name, "桌伴副屏")) &&
       (ends_with_str(lower_name, ".old") || ends_with_str(lower_name, ".bak"))) {
     return true;
   }
@@ -792,12 +793,11 @@ void UpdateManager::download_and_install(
     const std::filesystem::path backup_exe(std::wstring(exe_buf) + L".old");
     const bool dir_writable = is_directory_writable(install_dir);
 
-    // Gracefully release USB links & Parsec VDD virtual displays before swap.
-    if (before_restart) {
-      before_restart();
-    }
-
     if (dir_writable) {
+      // Gracefully release USB links & Parsec VDD virtual displays before swap.
+      if (before_restart) {
+        before_restart();
+      }
       std::string swap_err;
       if (!apply_extracted_update_to_dir(extract_dir, new_exe, install_dir,
                                          current_exe, version, false,
@@ -860,6 +860,12 @@ void UpdateManager::download_and_install(
                          ")，当前版本保持不变。")
                       : child_err);
         return;
+      }
+
+      // Only release USB links & Parsec VDD virtual displays once the
+      // elevated child succeeded, right before launching the updated binary.
+      if (before_restart) {
+        before_restart();
       }
     }
 
@@ -924,6 +930,9 @@ void cleanup_old_executable_if_present(const std::string& explicit_old_path,
           if (DeleteFileW(target.c_str()) != FALSE) {
             break;
           }
+          if (GetLastError() == ERROR_ACCESS_DENIED) {
+            break;
+          }
           std::this_thread::sleep_for(std::chrono::milliseconds(500));
         }
       }
@@ -979,12 +988,22 @@ std::vector<LegacyUpdateArtifact> scan_legacy_update_files_in_dirs(
           continue;
         }
       }
+#ifdef _WIN32
+      const std::string lower_name = to_lower_ascii_str(
+          wide_to_utf8(entry.path().filename().wstring()));
+#else
       const std::string lower_name =
           to_lower_ascii_str(entry.path().filename().string());
+#endif
       if (is_legacy_app_dir_filename(lower_name)) {
         const auto sz = entry.file_size(ec);
+#ifdef _WIN32
+        found.push_back(
+            {wide_to_utf8(entry.path().wstring()), ec ? 0ULL : sz, false});
+#else
         found.push_back(
             {entry.path().string(), ec ? 0ULL : sz, false});
+#endif
         ec.clear();
       }
     }

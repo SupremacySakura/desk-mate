@@ -581,6 +581,7 @@ void test_legacy_update_artifact_scan_and_cleanup() {
   const auto cur_exe = app_dir / "DeskMateHost.exe";
   write_dummy(cur_exe, "current");
   write_dummy(app_dir / "DeskMateHost.exe.old", "old-exe-backup");
+  write_dummy(app_dir / "桌伴副屏.exe.old", "cn-old-exe-backup");
   write_dummy(app_dir / "DeskMateHost.exe.bak", "bak-exe-backup");
   write_dummy(app_dir / "DeskMateHost-v1.2.0.exe", "old-version-exe");
   write_dummy(app_dir / "DeskMate-v1.2.0-windows-x64.zip", "old-zip");
@@ -590,18 +591,19 @@ void test_legacy_update_artifact_scan_and_cleanup() {
 
   const auto scanned = scan_legacy_update_files_in_dirs(
       app_dir, cur_exe, tmp_dir, 123456);
-  CHECK(scanned.size() == 5U);
+  CHECK(scanned.size() == 6U);
 
   const auto summary = cleanup_legacy_update_files_in_dirs(
       app_dir, cur_exe, tmp_dir, 123456);
-  CHECK(summary.scanned_count == 5U);
-  CHECK(summary.deleted_count == 5U);
+  CHECK(summary.scanned_count == 6U);
+  CHECK(summary.deleted_count == 6U);
   CHECK(summary.failed_count == 0U);
   CHECK(std::filesystem::exists(cur_exe));
   CHECK(std::filesystem::exists(app_dir / "settings.json"));
   CHECK(std::filesystem::exists(app_dir / "README.txt"));
   CHECK(std::filesystem::exists(tmp_dir / "UnrelatedTemp"));
   CHECK(!std::filesystem::exists(app_dir / "DeskMateHost.exe.old"));
+  CHECK(!std::filesystem::exists(app_dir / "桌伴副屏.exe.old"));
   CHECK(!std::filesystem::exists(app_dir / "DeskMateHost.exe.bak"));
   CHECK(!std::filesystem::exists(app_dir / "DeskMateHost-v1.2.0.exe"));
   CHECK(!std::filesystem::exists(app_dir / "DeskMate-v1.2.0-windows-x64.zip"));
