@@ -7,17 +7,31 @@ macOS 主控端是原生 SwiftUI 工作台：采集走 `ScreenCaptureKit`，硬�
 
 ## 安装
 
+可在 [官网下载中心](/desk-mate/#download)（支持切换国内加速线路）或 [GitHub Releases](https://github.com/SupremacySakura/desk-mate/releases/latest) 获取，提供两种安装方式：
+
+### 方式一：Homebrew 一键安装（推荐 · 免隔离弹窗）
+
+官方 Homebrew Cask 自动区分 Apple Silicon（`arm64`）与 Intel（`x86_64`）架构下载 `.dmg`，配合 `--no-quarantine` 可跳过首次启动的 Gatekeeper 隔离提示：
+
+```bash
+brew install --cask --no-quarantine SupremacySakura/tap/deskmate
+```
+
+### 方式二：下载 `.dmg` 手动安装
+
 1. 下载 `DeskMate-v*-macos-arm64.dmg`（Apple Silicon）或 `DeskMate-v*-macos-x86_64.dmg`（Intel）。
-2. 双击打开 `.dmg`，把 **桌伴副屏.app** 拖入 **Applications（应用程序）**。
+2. 双击打开 `.dmg`，按窗口引导把 **桌伴副屏.app** 拖入 **Applications（应用程序）**（镜内附带 `首次打开说明.txt`）。
 3. 安装包已内置 `libusb`，**无需安装 Xcode 或 Homebrew**。
 
-### 首次启动解除隔离
+### 首次启动解除隔离（仅 DMG 手动安装可能需要）
 
-安装包使用本地临时签名（未经 Apple 公证），首次启动如果提示「已损坏 / 无法验证开发者」：
+安装包使用本地临时签名（未经 Apple 付费公证），如果从 `.dmg` 拖入后首次启动提示「已损坏 / 无法验证开发者」，在终端执行一次：
 
 ```bash
 xattr -dr com.apple.quarantine "/Applications/桌伴副屏.app"
 ```
+
+也可以在「应用程序」中按住 `Control` 键点击 **桌伴副屏.app → 打开**，或在官网下载中心「macOS 安装与解除隔离引导」面板一键复制上述命令。
 
 ## 权限
 

@@ -57,6 +57,10 @@ struct HostSession::Impl final : EndpointCore {
     scheduler_.enqueue_priority(std::move(bytes));
   }
 
+  void queue_low_priority_outbound(std::vector<std::uint8_t> bytes) override {
+    scheduler_.enqueue_low_priority(std::move(bytes));
+  }
+
   void flush_outbound() override { scheduler_.pump_priority(); }
 
   [[nodiscard]] static bool is_video_paused_work_mode(WorkMode mode) noexcept {
@@ -116,6 +120,10 @@ struct HostSession::Impl final : EndpointCore {
     }
     if (is_touch_bar_opcode(message.opcode)) {
       handle_touch_bar_control(message);
+      return;
+    }
+    if (message.opcode == ControlOpcode::ClipboardSync) {
+      handle_clipboard_sync(message);
       return;
     }
     if (message.opcode == ControlOpcode::RequestIdr) {
@@ -298,6 +306,33 @@ struct HostSession::Impl final : EndpointCore {
     std::vector<ReceivedTouchBarMessage> messages;
     messages.swap(received_touch_bar_messages_);
     return messages;
+  }
+
+  [[nodiscard]] bool peer_supports_clipboard_sync() const {
+    return peer_supports_clipboard_sync_;
+  }
+
+  [[nodiscard]] bool clipboard_sync_negotiated() const {
+    return peer_supports_clipboard_sync_ &&
+           ((host_capabilities_.input_capabilities & kInputCapClipboardSync) !=
+            0);
+  }
+
+  void handle_clipboard_sync(const ControlMessage& message) {
+    const std::uint32_t config_id =
+        negotiated_stream().has_value() ? negotiated_stream()->config_id : 0;
+    handle_clipboard_sync_impl(message, clipboard_sync_negotiated(), config_id);
+  }
+
+  ClipboardSendStatus send_clipboard_text(std::string_view utf8) {
+    const std::uint32_t config_id =
+        negotiated_stream().has_value() ? negotiated_stream()->config_id : 0;
+    return send_clipboard_text_impl(utf8, clipboard_sync_negotiated(),
+                                    config_id);
+  }
+
+  std::vector<ReceivedClipboardText> take_clipboard_texts() {
+    return take_clipboard_texts_impl();
   }
 
   void process_clock(const Header& header,
@@ -642,6 +677,7 @@ struct HostSession::Impl final : EndpointCore {
     }
     reconfiguration_ack_retry_ns_.reset();
     destroy_extended_display();
+    clear_clipboard_state();
     transition(SessionState::Stopped, std::nullopt);
     refresh_states();
   }
@@ -760,6 +796,8 @@ struct HostSession::Impl final : EndpointCore {
     peer_platform_ = decode_client_platform(message.config_id);
     peer_supports_extended_prepare_ =
         client_supports_extended_prepare(message.config_id);
+    peer_supports_clipboard_sync_ =
+        client_supports_clipboard_sync(message.config_id);
     const auto selected = intersect_capabilities(
         config_.capabilities, device_capabilities.value(),
         config_.accept_device_resolution);
@@ -1175,6 +1213,7 @@ struct HostSession::Impl final : EndpointCore {
       boundary_->drain_callbacks();
     }
     destroy_extended_display();
+    clear_clipboard_state();
     refresh_states();
   }
 
@@ -1361,6 +1400,7 @@ struct HostSession::Impl final : EndpointCore {
   HostBoundary* boundary_;
   HostCapabilities host_capabilities_{};
   bool peer_supports_extended_prepare_{};
+  bool peer_supports_clipboard_sync_{};
   WorkMode work_mode_{WorkMode::ExtendedDisplay};
   bool mirror_available_{true};
   StreamQualityMessage stream_quality_{};
@@ -1546,6 +1586,18 @@ SessionCommandStatus HostSession::send_touch_bar_message(
 }
 std::vector<ReceivedTouchBarMessage> HostSession::take_touch_bar_messages() {
   return impl_->take_touch_bar_messages();
+}
+bool HostSession::peer_supports_clipboard_sync() const {
+  return impl_->peer_supports_clipboard_sync();
+}
+bool HostSession::clipboard_sync_negotiated() const {
+  return impl_->clipboard_sync_negotiated();
+}
+ClipboardSendStatus HostSession::send_clipboard_text(std::string_view utf8) {
+  return impl_->send_clipboard_text(utf8);
+}
+std::vector<ReceivedClipboardText> HostSession::take_clipboard_texts() {
+  return impl_->take_clipboard_texts();
 }
 
 }  // namespace deskmate::protocol

@@ -70,6 +70,7 @@ enum class ClientPlatform : std::uint8_t {
 }
 
 inline constexpr std::uint32_t kClientConfigFlagExtendedPrepare = 0x0100U;
+inline constexpr std::uint32_t kClientConfigFlagClipboardSync = 0x0200U;
 
 [[nodiscard]] inline std::uint32_t encode_client_platform(
     ClientPlatform platform) noexcept {
@@ -79,6 +80,11 @@ inline constexpr std::uint32_t kClientConfigFlagExtendedPrepare = 0x0100U;
 [[nodiscard]] inline bool client_supports_extended_prepare(
     std::uint32_t raw) noexcept {
   return (raw & kClientConfigFlagExtendedPrepare) != 0;
+}
+
+[[nodiscard]] inline bool client_supports_clipboard_sync(
+    std::uint32_t raw) noexcept {
+  return (raw & kClientConfigFlagClipboardSync) != 0;
 }
 
 [[nodiscard]] inline ClientPlatform decode_client_platform(
@@ -196,6 +202,8 @@ struct ReceivedTouchBarMessage {
   ControlOpcode opcode{ControlOpcode::TouchBarSubscribe};
   std::vector<std::uint8_t> body;
 };
+
+using ReceivedClipboardText = ReassembledClipboardText;
 
 class SurfaceReferenceOps {
  public:
@@ -341,6 +349,16 @@ enum class AudioSendStatus {
   SessionFailed,
 };
 
+enum class ClipboardSendStatus {
+  Sent,
+  NotNegotiated,
+  NotStreaming,
+  EmptyPayload,
+  TooLarge,
+  InvalidUtf8,
+  SessionFailed,
+};
+
 enum class SessionCommandStatus {
   Ok,
   InvalidState,
@@ -481,6 +499,7 @@ struct DeviceSessionConfig {
   ClientPlatform client_platform{ClientPlatform::Unknown};
   SessionLimits limits{};
   DeviceRecoveryConfig recovery{};
+  bool supports_clipboard_sync{true};
 };
 
 class DeviceBoundary {
@@ -609,6 +628,10 @@ class HostSession {
   [[nodiscard]] SessionCommandStatus send_touch_bar_message(
       ControlOpcode opcode, std::span<const std::uint8_t> body);
   [[nodiscard]] std::vector<ReceivedTouchBarMessage> take_touch_bar_messages();
+  [[nodiscard]] bool peer_supports_clipboard_sync() const;
+  [[nodiscard]] bool clipboard_sync_negotiated() const;
+  [[nodiscard]] ClipboardSendStatus send_clipboard_text(std::string_view utf8);
+  [[nodiscard]] std::vector<ReceivedClipboardText> take_clipboard_texts();
 
  private:
   struct Impl;
@@ -659,6 +682,10 @@ class DeviceSession {
   [[nodiscard]] SessionCommandStatus send_touch_bar_message(
       ControlOpcode opcode, std::span<const std::uint8_t> body);
   [[nodiscard]] std::vector<ReceivedTouchBarMessage> take_touch_bar_messages();
+  [[nodiscard]] bool peer_supports_clipboard_sync() const;
+  [[nodiscard]] bool clipboard_sync_negotiated() const;
+  [[nodiscard]] ClipboardSendStatus send_clipboard_text(std::string_view utf8);
+  [[nodiscard]] std::vector<ReceivedClipboardText> take_clipboard_texts();
   [[nodiscard]] WorkMode work_mode() const;
   [[nodiscard]] HostCapabilities host_capabilities() const;
   [[nodiscard]] SessionCommandStatus request_idr();

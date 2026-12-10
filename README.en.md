@@ -79,7 +79,7 @@ Unlike generic wireless casting tools, DeskMate uses a dedicated custom binary p
 | **Wired System Audio Routing** | Stream macOS (Core Audio Process Tap) or Windows (WASAPI Loopback) system audio over USB to HarmonyOS (OHAudio) and Android (AAudio) devices; click the inline speaker icon beneath the host or any online device in the left sidebar to toggle audio output routing or host mute (auto-restores speakers on disconnect/sleep/exit). |
 | **Tablet & Phone Adaptive UI** | Responsive **Quiet Squircle** UI (Light/Dark adaptive) across desktop and mobile. On phones, the client stays **portrait** before connecting; during extended display streaming, both tablets and phones support **Landscape (default) / Portrait / Auto-Rotate** orientation modes in Settings plus a draggable edge-snapping full-screen HUD with one-tap **Landscape / Portrait** toggle and **Keyboard & Trackpad** hot-switch (triggering same-link soft reconnect with 600 ms auto-rotate debounce). Both HarmonyOS and Android clients feature a **host hero card + extensible work-mode cards** homepage with a collapsible connection guide and recent hosts list (multi-column grid on tablets, scrollable single-column layout on phones), as well as **Display Safe Area** (**Auto Avoid / Symmetric / Fullscreen**, preserving aspect-ratio letterboxing/pillarboxing when output resolution differs) across both landscape and portrait orientations. |
 | **Device Policy & Spatial Topology** | Automatic device tracking, allow/block toggles, custom nicknames, per-device default edge placement (`Left / Right / Top / Bottom`), live client HUD & link telemetry (**Rx/Rd FPS, drop rate, bitrate, USB link RTT, HW decode latency, battery**), and instant per-link disconnect. |
-| **Signed In-App Auto-Updates** | Both macOS and Windows Hosts fetch updates directly from GitHub Releases (`update-manifest.json`) verified with **SHA-256 + Ed25519** signatures and optional mirror prefix support — avoiding re-installing Windows drivers or macOS Gatekeeper quarantine prompts. |
+| **Signed In-App Auto-Updates** | Both macOS and Windows Hosts fetch updates directly from GitHub Releases (`update-manifest.json`) verified with **SHA-256 + Ed25519** signatures and optional mirror prefix support — automatically elevating once when installed under protected directories like `%ProgramFiles%\DeskMate`, syncing the Windows Uninstall `DisplayVersion`, relaunching unelevated without re-installing drivers, and avoiding macOS Gatekeeper quarantine prompts. |
 | **Sleep/Wake Recovery & 5-Class Diagnostics** | Both desktop hosts (`willSleep`/`didWake` 1.5 s debounce on macOS; `WM_POWERBROADCAST` 1.2 s debounce on Windows) suppress false `SystemSleep` disconnect errors, flush stale USB handles, verify/recreate Parsec VDD displays, and restore saved layout and HiDPI scale presets. A shared C++ attribution engine classifies **Missing WinUSB (Windows)**, **Port Occupied (`adb`/`hdc`/mobile suites)**, **Pending Device Auth**, **Suspected Non-AOA**, and **Charging-Only Cable** with actionable guidance and one-click permissionless **Copy Diagnostic Summary** across all four apps. |
 
 ---
@@ -121,17 +121,22 @@ DeskMate splits transport-agnostic protocol state from platform-native I/O, enco
 
 ### Option A: Download Prebuilt Releases (Fastest)
 
-Download the latest artifacts from [**GitHub Releases**](https://github.com/SupremacySakura/desk-mate/releases/latest):
+Download the latest artifacts from the [**Official Download Center**](https://supremacysakura.github.io/desk-mate/#download) (with mirror switching and SHA-256 verification) or [**GitHub Releases**](https://github.com/SupremacySakura/desk-mate/releases/latest):
 
 1. **macOS Host (Apple Silicon: `DeskMate-v*-macos-arm64.dmg` / Intel: `DeskMate-v*-macos-x86_64.dmg`, macOS 15.0+ required)**
-   - Open the `.dmg` and drag **桌伴副屏.app** into **Applications** (`libusb` is bundled inside the app — no Homebrew or Xcode required).
-   - Because the build is ad-hoc signed without Apple notarization, if macOS Gatekeeper blocks first launch, clear quarantine once:
+   - **Homebrew Cask (Recommended · Skips Quarantine Prompt)**: Automatically selects Apple Silicon or Intel builds and bypasses Gatekeeper quarantine:
+     ```bash
+     brew install --cask --no-quarantine SupremacySakura/tap/deskmate
+     ```
+   - **DMG Installer**: Open the `.dmg` and drag **桌伴副屏.app** into **Applications** (includes visual drag instructions, `首次打开说明.txt`, and bundled `libusb` — no Homebrew or Xcode required).
+   - Because the build is ad-hoc signed without Apple notarization, if macOS Gatekeeper blocks first launch after DMG installation, clear quarantine once:
      ```bash
      xattr -dr com.apple.quarantine "/Applications/桌伴副屏.app"
      ```
-2. **Windows Host (`DeskMate-v*-windows-x64.zip`)**
-   - Extract the archive and double-click the statically linked **`桌伴副屏.exe`** (no VC++ redistributable or external DLLs needed). **The archive already bundles `drivers/zadig-2.9.exe` and `drivers/parsec-vdd-0.45.0.0-setup.exe`** so you only need a single download.
-   - ⚠️ **Required First-Time Setup on Windows**: Complete both **[Step 1: Zadig WinUSB Driver](#step-1-install-usb-aoa-winusb-driver-via-zadig)** and **[Step 2: Parsec VDD Virtual Display Driver](#step-2-install-parsec-vdd-for-standalone-virtual-extended-displays)** below (you can also launch both bundled tools directly from the **Launch Zadig / Install Driver** buttons in DeskMate's UI).
+2. **Windows Host (Recommended: `DeskMate-v*-windows-x64-setup.exe`; Portable: `DeskMate-v*-windows-x64.zip`)**
+   - **All-in-One Installer (Recommended, `DeskMate-v*-windows-x64-setup.exe`)**: Double-click to run the guided Inno Setup 6 installer, which installs **`桌伴副屏.exe`**, bundles the full `drivers/` utilities, optionally configures launch-at-login, and silently installs **Parsec VDD** (automatically skipped if already installed; preserved by default on uninstall).
+   - **Portable Archive (`DeskMate-v*-windows-x64.zip`)**: Retained for advanced users — extract and double-click the statically linked **`桌伴副屏.exe`** (no VC++ redistributable or external DLLs needed), with `drivers/` bundled inside.
+   - ⚠️ **First-Time Setup on Windows**: When connecting an Android/HarmonyOS device for the first time, use the in-app **One-Click WinUSB Bind** button (or see **[Step 1](#step-1-install-usb-aoa-winusb-driver-via-zadig)** & **[Step 2](#step-2-install-parsec-vdd-for-standalone-virtual-extended-displays)** below if using the portable `.zip` or if you skipped Parsec VDD in the installer).
 3. **Android Client (`DeskMate-v*-android.apk`)** *(Ready to install)*
    - Download `DeskMate-v*-android.apk` directly onto your Android 8.0+ tablet or phone and install it (supports `arm64-v8a` hardware & `x86_64` emulators; no USB debugging or Android Studio required).
 4. **HarmonyOS Client (HarmonyOS NEXT)**
@@ -233,7 +238,7 @@ All locally packaged deliverables should be placed under `dist/<platform>/` (nev
 
 | Platform | Deliverable Directory | Typical Artifacts | Intermediate Build Dir |
 | --- | --- | --- | --- |
-| **Windows Host** | `dist/windows/` | `桌伴副屏.exe`, `DeskMate-v*-windows-x64.zip` | `build/` or `apps/windows-host/build/` |
+| **Windows Host** | `dist/windows/` | `桌伴副屏.exe`, `DeskMate-v*-windows-x64-setup.exe`, `DeskMate-v*-windows-x64.zip` | `build/` or `apps/windows-host/build/` |
 | **macOS Host** | `dist/macos/` | `DeskMate-v*-macos-*.dmg`, `DeskMate-v*-macos-*.zip` | `apps/macos-host/build/` |
 | **Android Client** | `dist/android/` | `DeskMate-v*-android-debug.apk` | `apps/android-client/app/build/` |
 | **HarmonyOS Client** | `dist/harmonyos/` | `DeskMate-v*-harmonyos-*.hap` | `apps/harmonyos-client/entry/build/` |

@@ -21,6 +21,8 @@ namespace deskmate::protocol::detail {
 constexpr std::uint8_t kCapabilityEncodingVersion = 1;
 constexpr std::uint8_t kProfileEncodingVersion = 1;
 constexpr std::uint8_t kCommitAckFirstIdrStage = 2;
+constexpr std::size_t kMaxPendingLowPriorityOutbound = 36;
+constexpr std::size_t kMaxQueuedClipboardTexts = 32;
 
 std::vector<std::uint8_t> write_u32(std::uint32_t value);
 std::uint32_t read_u16(std::span<const std::uint8_t> bytes, std::size_t offset);
@@ -117,7 +119,17 @@ class EndpointCore {
   void queue_control(ControlOpcode opcode, std::uint32_t proto_rev,
                      std::uint32_t config_id, std::vector<std::uint8_t> body,
                      std::uint32_t header_video_stream_id);
+  void queue_low_priority_control(ControlOpcode opcode, std::uint32_t proto_rev,
+                                  std::uint32_t config_id,
+                                  std::vector<std::uint8_t> body,
+                                  std::uint32_t header_video_stream_id);
   void queue_bytes(std::vector<std::uint8_t> bytes);
+  [[nodiscard]] ClipboardSendStatus send_clipboard_text_impl(
+      std::string_view utf8, bool negotiated, std::uint32_t config_id);
+  void handle_clipboard_sync_impl(const ControlMessage& message,
+                                  bool negotiated, std::uint32_t config_id);
+  [[nodiscard]] std::vector<ReceivedClipboardText> take_clipboard_texts_impl();
+  void clear_clipboard_state() noexcept;
   [[nodiscard]] std::uint32_t next_video_seq() { return next_video_seq_++; }
   [[nodiscard]] std::uint32_t next_audio_seq() { return next_audio_seq_++; }
   void queue_clock(const ClockMessage& message, std::uint32_t seq);
@@ -129,6 +141,12 @@ class EndpointCore {
 
   virtual void queue_outbound(std::vector<std::uint8_t> bytes) {
     outbound_.push_back(std::move(bytes));
+  }
+  virtual void queue_low_priority_outbound(std::vector<std::uint8_t> bytes) {
+    while (low_priority_outbound_.size() >= kMaxPendingLowPriorityOutbound) {
+      low_priority_outbound_.pop_front();
+    }
+    low_priority_outbound_.push_back(std::move(bytes));
   }
   virtual void flush_outbound() { flush(); }
   [[nodiscard]] virtual std::uint64_t heartbeat_interval_ns() const {
@@ -156,6 +174,10 @@ class EndpointCore {
   void process_event(StreamEvent event);
   void maybe_send_heartbeat();
   void flush();
+  [[nodiscard]] bool write_front_packet();
+  [[nodiscard]] std::optional<std::vector<std::uint8_t>> encode_control_packet(
+      ControlOpcode opcode, std::uint32_t proto_rev, std::uint32_t config_id,
+      std::vector<std::uint8_t> body, std::uint32_t header_video_stream_id);
 
   ByteIo& io_;
   MonotonicClock& clock_;
@@ -167,11 +189,16 @@ class EndpointCore {
   std::optional<std::uint64_t> deadline_ns_;
   std::optional<NegotiatedStream> negotiated_;
   std::deque<std::vector<std::uint8_t>> outbound_;
+  std::deque<std::vector<std::uint8_t>> low_priority_outbound_;
   std::size_t write_offset_{};
+  bool outbound_front_is_low_priority_{};
   std::uint32_t session_nonce_{};
   std::uint32_t next_control_seq_{1};
   std::uint32_t next_video_seq_{1};
   std::uint32_t next_audio_seq_{1};
+  std::uint32_t next_clipboard_transfer_id_{1};
+  ClipboardReassembler clipboard_reassembler_;
+  std::vector<ReceivedClipboardText> received_clipboard_texts_;
   bool started_{};
   bool liveness_active_{};
   std::uint64_t last_valid_message_ns_{};

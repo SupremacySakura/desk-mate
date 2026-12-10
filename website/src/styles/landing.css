@@ -1822,6 +1822,33 @@ button {
 /* Download center                                                    */
 /* ------------------------------------------------------------------ */
 
+.dm-mirror-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem 1rem;
+  margin-bottom: 1.25rem;
+}
+
+.dm-seg--mirror {
+  border: 1px solid var(--dm-hairline);
+}
+
+.dm-mirror-bar__hint {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  margin: 0;
+  font-size: 0.8125rem;
+  color: var(--dm-ink-muted);
+}
+
+.dm-mirror-bar__hint svg {
+  flex: none;
+  color: var(--dm-accent);
+}
+
 .dm-downloads {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
@@ -1927,6 +1954,62 @@ button {
 
 .dm-dl[data-recommended="true"] .dm-dl__badge {
   display: inline-flex;
+}
+
+.dm-dl__pill-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.2rem 0.55rem;
+  border-radius: var(--dm-radius-pill);
+  background-color: var(--dm-positive-soft);
+  border: 1px solid var(--dm-positive-border);
+  color: var(--dm-positive);
+  font-size: 0.6875rem;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+}
+
+.dm-dl__direct {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+.dm-dl__direct-label {
+  font-size: 0.6875rem;
+  font-weight: 600;
+  color: var(--dm-ink-muted);
+  margin-inline-end: 0.1rem;
+}
+
+.dm-dl__direct-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  height: 1.75rem;
+  padding-inline: 0.6rem;
+  border-radius: var(--dm-radius-pill);
+  border: 1px solid var(--dm-accent-border);
+  background-color: var(--dm-accent-soft);
+  color: var(--dm-accent);
+  font-size: 0.75rem;
+  font-weight: 600;
+  white-space: nowrap;
+  transition:
+    background-color 160ms var(--dm-ease-out),
+    border-color 160ms var(--dm-ease-out),
+    color 160ms var(--dm-ease-out),
+    transform var(--dm-press-duration) var(--dm-press-ease);
+}
+
+.dm-dl__direct-link:hover {
+  border-color: var(--dm-accent);
+}
+
+.dm-dl__direct-link:active {
+  transform: scale(0.96);
 }
 
 .dm-dl__file {
@@ -2055,8 +2138,109 @@ button {
   word-break: break-all;
 }
 
+.dm-macos-guide {
+  margin-top: 1.25rem;
+  padding: 1.35rem;
+  border-radius: var(--dm-radius-lg);
+  border: 1px solid var(--dm-hairline);
+  background-color: var(--dm-surface);
+  box-shadow: var(--dm-shadow-xs);
+}
+
+.dm-macos-guide__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.85rem 1.25rem;
+}
+
+.dm-macos-guide__title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  min-width: 0;
+}
+
+.dm-macos-guide__icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 2.25rem;
+  height: 2.25rem;
+  border-radius: 10px;
+  background-color: var(--dm-accent-soft);
+  color: var(--dm-accent);
+  flex: none;
+}
+
+.dm-macos-guide__title-wrap h3 {
+  margin: 0;
+  font-size: 1rem;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+}
+
+.dm-macos-guide__title-wrap p {
+  margin: 0.15rem 0 0;
+  font-size: 0.8125rem;
+  color: var(--dm-ink-muted);
+}
+
+.dm-macos-guide__panel {
+  margin-top: 1rem;
+  padding-top: 1rem;
+  border-top: 1px solid var(--dm-soft-hairline);
+}
+
+.dm-macos-guide__panel[hidden] {
+  display: none;
+}
+
+.dm-macos-guide__desc {
+  margin: 0 0 0.65rem;
+  font-size: 0.875rem;
+  color: var(--dm-ink-secondary);
+}
+
+.dm-macos-guide__desc code {
+  font-family: var(--dm-font-mono);
+  font-size: 0.8125rem;
+  padding: 0.1rem 0.35rem;
+  border-radius: 6px;
+  background-color: var(--dm-subtle);
+  color: var(--dm-ink);
+}
+
+.dm-cmd-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.65rem;
+  padding: 0.55rem 0.75rem;
+  border-radius: var(--dm-radius-md);
+  border: 1px solid var(--dm-hairline);
+  background-color: var(--dm-subtle);
+}
+
+.dm-cmd-bar__code {
+  flex: 1 1 16rem;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+  font-family: var(--dm-font-mono);
+  font-size: 0.8125rem;
+  color: var(--dm-ink);
+  white-space: nowrap;
+}
+
+.dm-cmd-bar__code::-webkit-scrollbar {
+  display: none;
+}
+
 .dm-license {
-  margin-top: 2.5rem;
+  margin-top: 1.5rem;
   padding: 1.35rem;
   border-radius: var(--dm-radius-lg);
   border: 1px solid var(--dm-accent-border);
@@ -2143,6 +2327,7 @@ button {
   .dm-device:active,
   .dm-seg button:active,
   .dm-sha__btn:active,
+  .dm-dl__direct-link:active,
   .dm-nav a:active,
   .dm-bento__card:hover {
     transform: none !important;

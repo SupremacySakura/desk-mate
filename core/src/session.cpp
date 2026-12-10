@@ -305,7 +305,9 @@ void EndpointCore::mark_valid_message() {
 
 void EndpointCore::clear_outbound() noexcept {
   outbound_.clear();
+  low_priority_outbound_.clear();
   write_offset_ = 0;
+  outbound_front_is_low_priority_ = false;
 }
 
 void EndpointCore::set_session_nonce(std::uint32_t nonce,
@@ -337,6 +339,7 @@ void EndpointCore::fail_with(SessionFailure failure, bool send_wire_error) {
   if (send_wire_error && session_nonce_ != 0) {
     if (failure == SessionFailure::PeerReconnect ||
         failure == SessionFailure::PeerDisconnected) {
+      low_priority_outbound_.clear();
       if (write_offset_ == 0) {
         clear_outbound();
       } else if (outbound_.size() > 1) {
@@ -362,10 +365,9 @@ void EndpointCore::fail_with(SessionFailure failure, bool send_wire_error) {
   on_terminal_failure();
 }
 
-void EndpointCore::queue_control(ControlOpcode opcode, std::uint32_t proto_rev,
-                                 std::uint32_t config_id,
-                                 std::vector<std::uint8_t> body,
-                                 std::uint32_t header_video_stream_id) {
+std::optional<std::vector<std::uint8_t>> EndpointCore::encode_control_packet(
+    ControlOpcode opcode, std::uint32_t proto_rev, std::uint32_t config_id,
+    std::vector<std::uint8_t> body, std::uint32_t header_video_stream_id) {
   ControlMessage message;
   message.opcode = opcode;
   message.proto_rev = proto_rev;
@@ -374,7 +376,7 @@ void EndpointCore::queue_control(ControlOpcode opcode, std::uint32_t proto_rev,
   const auto payload = encode_control_payload(message);
   if (!payload) {
     fail_with(SessionFailure::InvalidConfiguration, false);
-    return;
+    return std::nullopt;
   }
 
   Packet packet;
@@ -388,9 +390,114 @@ void EndpointCore::queue_control(ControlOpcode opcode, std::uint32_t proto_rev,
   const auto encoded = encode_packet(packet);
   if (!encoded) {
     fail_with(SessionFailure::InvalidConfiguration, false);
+    return std::nullopt;
+  }
+  return encoded.value();
+}
+
+void EndpointCore::queue_control(ControlOpcode opcode, std::uint32_t proto_rev,
+                                 std::uint32_t config_id,
+                                 std::vector<std::uint8_t> body,
+                                 std::uint32_t header_video_stream_id) {
+  auto encoded = encode_control_packet(opcode, proto_rev, config_id,
+                                       std::move(body), header_video_stream_id);
+  if (encoded.has_value()) {
+    queue_bytes(std::move(*encoded));
+  }
+}
+
+void EndpointCore::queue_low_priority_control(
+    ControlOpcode opcode, std::uint32_t proto_rev, std::uint32_t config_id,
+    std::vector<std::uint8_t> body, std::uint32_t header_video_stream_id) {
+  auto encoded = encode_control_packet(opcode, proto_rev, config_id,
+                                       std::move(body), header_video_stream_id);
+  if (encoded.has_value() && !encoded->empty()) {
+    queue_low_priority_outbound(std::move(*encoded));
+  }
+}
+
+ClipboardSendStatus EndpointCore::send_clipboard_text_impl(
+    std::string_view utf8, bool negotiated, std::uint32_t config_id) {
+  if (is_terminal()) {
+    return ClipboardSendStatus::SessionFailed;
+  }
+  if (state_ != SessionState::Streaming || !negotiated_.has_value()) {
+    return ClipboardSendStatus::NotStreaming;
+  }
+  if (!negotiated) {
+    return ClipboardSendStatus::NotNegotiated;
+  }
+  if (utf8.empty()) {
+    return ClipboardSendStatus::EmptyPayload;
+  }
+  if (utf8.size() > kClipboardMaxUtf8Bytes) {
+    return ClipboardSendStatus::TooLarge;
+  }
+  if (!is_valid_utf8(utf8)) {
+    return ClipboardSendStatus::InvalidUtf8;
+  }
+
+  const std::uint32_t transfer_id = next_clipboard_transfer_id_++;
+  if (next_clipboard_transfer_id_ == 0) {
+    next_clipboard_transfer_id_ = 1;
+  }
+  const auto chunks = split_clipboard_text(utf8, transfer_id);
+  if (!chunks) {
+    return ClipboardSendStatus::InvalidUtf8;
+  }
+  std::vector<std::vector<std::uint8_t>> encoded_bodies;
+  encoded_bodies.reserve(chunks.value().size());
+  for (const auto& chunk : chunks.value()) {
+    const auto body = encode_clipboard_sync_chunk(chunk);
+    if (!body) {
+      return ClipboardSendStatus::InvalidUtf8;
+    }
+    encoded_bodies.push_back(body.value());
+  }
+  for (auto& body : encoded_bodies) {
+    queue_low_priority_control(ControlOpcode::ClipboardSync, 0, config_id,
+                               std::move(body), 0);
+  }
+  return ClipboardSendStatus::Sent;
+}
+
+void EndpointCore::handle_clipboard_sync_impl(const ControlMessage& message,
+                                              bool negotiated,
+                                              std::uint32_t config_id) {
+  if (state_ != SessionState::Streaming || !negotiated) {
     return;
   }
-  queue_bytes(std::move(encoded.value()));
+  auto result = clipboard_reassembler_.feed_encoded(message.body);
+  if (result.status != ClipboardFeedStatus::Complete ||
+      !result.text.has_value()) {
+    return;
+  }
+  const std::uint32_t transfer_id = result.text->transfer_id;
+  const std::uint32_t total_bytes =
+      static_cast<std::uint32_t>(result.text->text.size());
+  const std::uint32_t content_hash32 = result.text->content_hash32;
+
+  if (received_clipboard_texts_.size() >= kMaxQueuedClipboardTexts) {
+    received_clipboard_texts_.erase(received_clipboard_texts_.begin());
+  }
+  received_clipboard_texts_.push_back(std::move(*result.text));
+
+  const auto ack_chunk =
+      make_clipboard_ack_chunk(transfer_id, total_bytes, content_hash32);
+  const auto ack_body = encode_clipboard_sync_chunk(ack_chunk);
+  if (ack_body) {
+    queue_low_priority_control(ControlOpcode::ClipboardSync, 0, config_id,
+                               ack_body.value(), 0);
+  }
+}
+
+std::vector<ReceivedClipboardText> EndpointCore::take_clipboard_texts_impl() {
+  return std::exchange(received_clipboard_texts_, {});
+}
+
+void EndpointCore::clear_clipboard_state() noexcept {
+  clipboard_reassembler_.reset();
+  received_clipboard_texts_.clear();
 }
 
 void EndpointCore::queue_bytes(std::vector<std::uint8_t> bytes) {
@@ -519,7 +626,30 @@ void EndpointCore::maybe_send_heartbeat() {
   next_heartbeat_ns_ = saturating_add(now, interval);
 }
 
+bool EndpointCore::write_front_packet() {
+  auto& packet = outbound_.front();
+  const std::span<const std::uint8_t> remaining(
+      packet.data() + write_offset_, packet.size() - write_offset_);
+  const IoResult result = io_.write(remaining);
+  if (result.status == IoStatus::WouldBlock) {
+    return false;
+  }
+  if (result.status != IoStatus::Ok || result.bytes == 0 ||
+      result.bytes > remaining.size()) {
+    clear_outbound();
+    fail_with(SessionFailure::IoError, false);
+    return false;
+  }
+  write_offset_ += result.bytes;
+  if (write_offset_ == packet.size()) {
+    outbound_.pop_front();
+    write_offset_ = 0;
+  }
+  return true;
+}
+
 void EndpointCore::flush() {
+  bool sent_low_priority_this_flush = false;
   while (!outbound_.empty()) {
     if (write_offset_ == 0 && outbound_.size() >= 2 &&
         outbound_.front().size() < 4096U) {
@@ -535,23 +665,29 @@ void EndpointCore::flush() {
       }
       outbound_.push_front(std::move(coalesced));
     }
-    auto& packet = outbound_.front();
-    const std::span<const std::uint8_t> remaining(
-        packet.data() + write_offset_, packet.size() - write_offset_);
-    const IoResult result = io_.write(remaining);
-    if (result.status == IoStatus::WouldBlock) {
+    if (!write_front_packet()) {
       return;
     }
-    if (result.status != IoStatus::Ok || result.bytes == 0 ||
-        result.bytes > remaining.size()) {
-      clear_outbound();
-      fail_with(SessionFailure::IoError, false);
+    if (write_offset_ == 0 && outbound_front_is_low_priority_) {
+      outbound_front_is_low_priority_ = false;
+      sent_low_priority_this_flush = true;
+    }
+  }
+
+  if (sent_low_priority_this_flush || low_priority_outbound_.empty()) {
+    return;
+  }
+
+  outbound_.push_back(std::move(low_priority_outbound_.front()));
+  low_priority_outbound_.pop_front();
+  outbound_front_is_low_priority_ = true;
+  while (!outbound_.empty()) {
+    if (!write_front_packet()) {
       return;
     }
-    write_offset_ += result.bytes;
-    if (write_offset_ == packet.size()) {
-      outbound_.pop_front();
-      write_offset_ = 0;
+    if (write_offset_ == 0 && outbound_front_is_low_priority_) {
+      outbound_front_is_low_priority_ = false;
+      return;
     }
   }
 }

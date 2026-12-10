@@ -152,18 +152,114 @@ fi
 codesign --force --deep --sign "$SIGN_ID" "$APP_PATH"
 codesign --verify --deep --strict "$APP_PATH"
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+MACOS_HOST_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+BG_PNG="$MACOS_HOST_ROOT/Resources/dmg-background.png"
+VOL_ICNS="$MACOS_HOST_ROOT/Resources/AppIcon.icns"
+DSSTORE_WRITER="$SCRIPT_DIR/write_dmg_dsstore.py"
+APP_BASENAME="$(basename "$APP_PATH")"
+
 STAGE_DIR="$(mktemp -d)"
+MOUNT_DIR="$(mktemp -d)"
+TMP_RW_DMG="$(mktemp -u /tmp/deskmate-rw-XXXXXX).dmg"
+
 cleanup() {
-  rm -rf "$STAGE_DIR"
+  if mount | grep -Fq " on $MOUNT_DIR "; then
+    hdiutil detach "$MOUNT_DIR" -force -quiet >/dev/null 2>&1 || true
+  fi
+  rm -rf "$STAGE_DIR" "$MOUNT_DIR" "$TMP_RW_DMG"
 }
 trap cleanup EXIT
 
-cp -R "$APP_PATH" "$STAGE_DIR/$(basename "$APP_PATH")"
+cp -R "$APP_PATH" "$STAGE_DIR/$APP_BASENAME"
 ln -s /Applications "$STAGE_DIR/Applications"
+
+cat > "$STAGE_DIR/首次打开说明.txt" <<'EOF'
+桌伴副屏 DeskMate — 首次安装与打开说明
+========================================
+
+1. 安装应用
+   将「桌伴副屏.app」拖入「Applications（应用程序）」文件夹即可完成安装
+   （安装包已内置 libusb，无需安装 Xcode）。
+
+2. 首次打开若遇到「已损坏 / 无法验证开发者」提示
+   由于应用使用本地签名、未经 Apple 付费公证，macOS Gatekeeper 会拦截首次运行。
+   拖入「应用程序」后，打开「终端（Terminal）」执行一次以下命令即可解除隔离：
+
+     xattr -dr com.apple.quarantine "/Applications/桌伴副屏.app"
+
+   也可以在「应用程序」中按住 Control 键点击「桌伴副屏.app」→ 选择「打开」，
+   或在「系统设置 → 隐私与安全性」底部点击「仍要打开」。
+
+3. Homebrew 一键安装（免隔离弹窗）
+   如果你使用 Homebrew，可直接在终端执行：
+
+     brew install --cask --no-quarantine SupremacySakura/tap/deskmate
+
+4. 权限说明
+   - 屏幕录制与系统音频录制：必需，用于采集扩展屏画面与系统音频。
+   - 辅助功能：仅反向触控 / 键盘注入时需要，不授权仍可正常接收画面。
+
+更多文档与常见问题：https://supremacysakura.github.io/desk-mate/docs/guides/macos/
+EOF
+
+if [[ -f "$BG_PNG" ]]; then
+  mkdir -p "$STAGE_DIR/.background"
+  cp -f "$BG_PNG" "$STAGE_DIR/.background/background.png"
+fi
+
+if [[ -f "$VOL_ICNS" ]]; then
+  cp -f "$VOL_ICNS" "$STAGE_DIR/.VolumeIcon.icns"
+fi
 
 mkdir -p "$(dirname "$OUT_DMG")"
 rm -f "$OUT_DMG"
-hdiutil create -volname "$VOL_NAME" -srcfolder "$STAGE_DIR" -ov -format UDZO "$OUT_DMG" >/dev/null
+
+create_styled_dmg() {
+  local setfile_bin=""
+  setfile_bin="$(command -v SetFile 2>/dev/null || xcrun -f SetFile 2>/dev/null || true)"
+
+  hdiutil create -volname "$VOL_NAME" -srcfolder "$STAGE_DIR" -ov -format UDRW -fs HFS+ "$TMP_RW_DMG" >/dev/null || return 1
+  hdiutil attach -readwrite -noverify -noautoopen -mountpoint "$MOUNT_DIR" "$TMP_RW_DMG" >/dev/null || return 1
+
+  if [[ -d "$MOUNT_DIR/.background" ]]; then
+    chflags hidden "$MOUNT_DIR/.background" 2>/dev/null || true
+    [[ -n "$setfile_bin" ]] && "$setfile_bin" -a V "$MOUNT_DIR/.background" 2>/dev/null || true
+  fi
+  if [[ -f "$MOUNT_DIR/.VolumeIcon.icns" ]]; then
+    chflags hidden "$MOUNT_DIR/.VolumeIcon.icns" 2>/dev/null || true
+    [[ -n "$setfile_bin" ]] && "$setfile_bin" -a V "$MOUNT_DIR/.VolumeIcon.icns" 2>/dev/null || true
+    [[ -n "$setfile_bin" ]] && "$setfile_bin" -a C "$MOUNT_DIR" 2>/dev/null || true
+  fi
+
+  if [[ -f "$DSSTORE_WRITER" && -f "$MOUNT_DIR/.background/background.png" ]]; then
+    python3 "$DSSTORE_WRITER" \
+      --mount "$MOUNT_DIR" \
+      --volname "$VOL_NAME" \
+      --bg ".background/background.png" \
+      --bounds "{{200, 240}, {660, 420}}" \
+      --icon-size 80 \
+      --app-name "$APP_BASENAME" \
+      --guide-name "首次打开说明.txt" \
+      --alias-mount "/Volumes/$VOL_NAME" || return 1
+  fi
+
+  sync
+  if ! hdiutil detach "$MOUNT_DIR" -quiet >/dev/null; then
+    hdiutil detach "$MOUNT_DIR" -force -quiet >/dev/null || return 1
+  fi
+  hdiutil convert "$TMP_RW_DMG" -format UDZO -imagekey zlib-level=9 -o "$OUT_DMG" >/dev/null || return 1
+  [[ -f "$OUT_DMG" ]] || return 1
+}
+
+if ! create_styled_dmg; then
+  echo "warn: styled DMG layout failed; falling back to plain UDZO DMG" >&2
+  if mount | grep -Fq " on $MOUNT_DIR "; then
+    hdiutil detach "$MOUNT_DIR" -force -quiet >/dev/null 2>&1 || true
+  fi
+  rm -f "$TMP_RW_DMG" "$OUT_DMG"
+  hdiutil create -volname "$VOL_NAME" -srcfolder "$STAGE_DIR" -ov -format UDZO "$OUT_DMG" >/dev/null
+fi
 
 if [[ -n "$OUT_ZIP" ]]; then
   mkdir -p "$(dirname "$OUT_ZIP")"

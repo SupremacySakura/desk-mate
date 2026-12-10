@@ -15,6 +15,7 @@ namespace deskmate::protocol {
 inline constexpr std::size_t kDefaultMaxVideoUrbs = 2;
 inline constexpr std::size_t kDefaultMaxPendingVideoBytes = 512U * 1024U;
 inline constexpr std::size_t kDefaultMaxPendingAudioPackets = 8;
+inline constexpr std::size_t kDefaultMaxPendingLowPriorityPackets = 36;
 inline constexpr std::uint64_t kDefaultMaxUnsentFrameAgeNs = 18'000'000ULL;
 inline constexpr std::uint64_t kDefaultRecoveryRetryNs = 150'000'000ULL;
 
@@ -24,6 +25,8 @@ struct SendSchedulerConfig {
   std::size_t max_pending_audio_packets{kDefaultMaxPendingAudioPackets};
   std::uint64_t max_oldest_unsent_frame_age_ns{kDefaultMaxUnsentFrameAgeNs};
   std::uint64_t recovery_retry_ns{kDefaultRecoveryRetryNs};
+  std::size_t max_pending_low_priority_packets{
+      kDefaultMaxPendingLowPriorityPackets};
 };
 
 enum class SchedulerQueueStatus {
@@ -65,6 +68,7 @@ class HostSendScheduler {
 
   void enqueue_priority(std::vector<std::uint8_t> packet);
   void enqueue_audio_packet(std::vector<std::uint8_t> packet);
+  void enqueue_low_priority(std::vector<std::uint8_t> packet);
   [[nodiscard]] SchedulerQueueStatus enqueue_video_frame(
       std::vector<std::vector<std::uint8_t>> fragments);
   [[nodiscard]] SchedulerQueueStatus enqueue_video_frame(
@@ -77,6 +81,7 @@ class HostSendScheduler {
   void pump_priority();
   void discard_pending_video_frames() noexcept;
   void discard_pending_audio_packets() noexcept;
+  void discard_pending_low_priority_packets() noexcept;
   void discard_unstarted_video_frames() noexcept;
   void clear_started_video_streams() noexcept;
   void begin_stopping() noexcept;
@@ -88,6 +93,9 @@ class HostSendScheduler {
   [[nodiscard]] std::size_t pending_video_bytes() const noexcept;
   [[nodiscard]] std::size_t pending_audio_packets() const noexcept {
     return audio_.size();
+  }
+  [[nodiscard]] std::size_t pending_low_priority_packets() const noexcept {
+    return low_priority_.size();
   }
   [[nodiscard]] const std::optional<SchedulerIdrRequest>& idr_request() const {
     return idr_request_;
@@ -120,7 +128,9 @@ class HostSendScheduler {
   std::deque<std::vector<std::uint8_t>> priority_;
   std::deque<std::vector<std::uint8_t>> audio_;
   std::deque<VideoFrame> video_;
+  std::deque<std::vector<std::uint8_t>> low_priority_;
   std::optional<std::vector<std::uint8_t>> active_;
+  bool active_is_video_{false};
   std::optional<std::uint32_t> active_recovery_id_;
   std::size_t active_offset_{};
   std::optional<SchedulerIdrRequest> idr_request_;

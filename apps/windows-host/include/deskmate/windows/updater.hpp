@@ -6,11 +6,22 @@
 #include <functional>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace deskmate::windows {
 
 inline constexpr const char* kWindowsHostVersion = "1.18.1";
+inline constexpr const char* kWindowsInstallerAppId =
+    "{9C7A3E4F-5E1B-4D88-9F42-8B2E6E2B1190}";
+
+struct ApplyUpdateArgs {
+  std::filesystem::path src_dir;
+  std::filesystem::path dst_dir;
+  std::string version;
+  std::uint32_t wait_pid{0};
+  std::filesystem::path error_file;
+};
 
 struct LegacyUpdateArtifact {
   std::string path;
@@ -95,5 +106,27 @@ LegacyCleanupSummary cleanup_legacy_update_files_in_dirs(
 void cleanup_old_executable_if_present(const std::string& explicit_old_path = {},
                                        std::uint32_t wait_pid = 0,
                                        std::function<void()> on_done = {});
+
+[[nodiscard]] std::string normalize_install_path_for_match(
+    std::string_view path);
+
+[[nodiscard]] bool install_locations_match(std::string_view lhs,
+                                           std::string_view rhs);
+
+[[nodiscard]] std::vector<std::string> build_inno_uninstall_registry_subkeys(
+    std::string_view app_id = kWindowsInstallerAppId);
+
+[[nodiscard]] bool is_valid_update_version_string(std::string_view version);
+
+[[nodiscard]] bool parse_apply_update_args(int argc, const char* const* argv,
+                                           ApplyUpdateArgs& out,
+                                           std::string& error_out);
+
+[[nodiscard]] bool is_directory_writable(const std::filesystem::path& dir);
+
+bool sync_installer_display_version(const std::filesystem::path& install_dir,
+                                    const std::string& new_version);
+
+int run_elevated_apply_update_cli(int argc, char** argv);
 
 }  // namespace deskmate::windows

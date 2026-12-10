@@ -1180,6 +1180,26 @@ void test_golden_vectors() {
         CHECK(target);
         CHECK_EQ(target.value().target_width_px, 3840U);
         CHECK_EQ(target.value().target_height_px, 2160U);
+      } else if (fields[0] == "control_clipboard_sync") {
+        const auto ctrl = deskmate::protocol::decode_control_payload(
+            events[0].payload);
+        CHECK(ctrl);
+        CHECK(ctrl.value().opcode ==
+              deskmate::protocol::ControlOpcode::ClipboardSync);
+        CHECK(!deskmate::protocol::is_touch_bar_opcode(ctrl.value().opcode));
+        const auto chunk = deskmate::protocol::decode_clipboard_sync_chunk(
+            ctrl.value().body);
+        CHECK(chunk);
+        CHECK_EQ(chunk.value().encoding_version,
+                 deskmate::protocol::kClipboardSyncEncodingVersion);
+        CHECK_EQ(chunk.value().flags, 0U);
+        CHECK_EQ(chunk.value().chunk_index, 0U);
+        CHECK_EQ(chunk.value().chunk_total, 1U);
+        CHECK_EQ(chunk.value().transfer_id, 1U);
+        CHECK_EQ(chunk.value().total_utf8_bytes, 2U);
+        CHECK_EQ(chunk.value().content_hash32,
+                 deskmate::protocol::fnv1a_32("Hi"));
+        CHECK_EQ(chunk.value().utf8_chunk, std::string("Hi"));
       }
     } else if (expectation == "video") {
       CHECK(!decoder.failed());
@@ -1624,6 +1644,235 @@ void test_pen_input_and_tablet_target_info_round_trip_and_validation() {
   CHECK(!decode_pen_input_payload(bad_wire));
 }
 
+void test_clipboard_sync_codec_utf8_and_reassembler() {
+  using namespace deskmate::protocol;
+
+  CHECK(!is_touch_bar_opcode(ControlOpcode::ClipboardSync));
+  CHECK_EQ(static_cast<unsigned>(ControlOpcode::ClipboardSync), 0x18U);
+  CHECK_EQ(kInputCapClipboardSync, 0x0080U);
+
+  // FNV-1a 32-bit known values.
+  CHECK_EQ(fnv1a_32(""), 0x811C9DC5U);
+  CHECK_EQ(fnv1a_32("Hi"), 0x67EB44BAU);
+
+  // Strict RFC 3629 UTF-8 checks.
+  CHECK(is_valid_utf8("Hello, 世界! 🚀"));
+  CHECK(is_valid_utf8("\xF4\x8F\xBF\xBF"));  // U+10FFFF
+  CHECK(!is_valid_utf8("\xED\xA0\x80"));     // U+D800 lone surrogate
+  CHECK(!is_valid_utf8("\xED\xBF\xBF"));     // U+DFFF lone surrogate
+  CHECK(!is_valid_utf8("\xC0\xAF"));         // overlong 2-byte
+  CHECK(!is_valid_utf8("\xC1\xBF"));         // overlong 2-byte
+  CHECK(!is_valid_utf8("\xE0\x80\xAF"));     // overlong 3-byte
+  CHECK(!is_valid_utf8("\xF0\x80\x80\xAF")); // overlong 4-byte
+  CHECK(!is_valid_utf8("\xF4\x90\x80\x80")); // > U+10FFFF
+  CHECK(!is_valid_utf8("\xF5\x80\x80\x80")); // > U+10FFFF
+  CHECK(!is_valid_utf8("\x80"));             // stray continuation
+  CHECK(!is_valid_utf8("\xE4\xBD"));         // truncated 3-byte
+
+  // Empty and oversized (> 65536 B) texts are rejected.
+  CHECK(!split_clipboard_text("", 1));
+  const std::string too_large(kClipboardMaxUtf8Bytes + 1U, 'a');
+  const auto too_large_res = split_clipboard_text(too_large, 1);
+  CHECK(!too_large_res);
+  CHECK_EQ(static_cast<int>(too_large_res.error().code),
+           static_cast<int>(ErrorCode::PayloadTooLarge));
+  CHECK(!split_clipboard_text("bad\xED\xA0\x80utf8", 1));
+
+  // Single-chunk round-trip with control envelope.
+  {
+    const std::string text = "DeskMate 跨端剪贴板测试 🚀";
+    const auto chunks = split_clipboard_text(text, 7);
+    CHECK(chunks);
+    CHECK_EQ(chunks.value().size(), 1U);
+    const auto body = encode_clipboard_sync_chunk(chunks.value()[0]);
+    CHECK(body);
+    CHECK_EQ(body.value().size(), kClipboardHeaderSize + text.size());
+
+    ControlMessage ctrl{};
+    ctrl.opcode = ControlOpcode::ClipboardSync;
+    ctrl.config_id = 1;
+    ctrl.body = body.value();
+    const auto wire = encode_control_payload(ctrl);
+    CHECK(wire);
+    const auto ctrl_dec = decode_control_payload(wire.value());
+    CHECK(ctrl_dec);
+    CHECK(ctrl_dec.value().opcode == ControlOpcode::ClipboardSync);
+
+    ClipboardReassembler reassembler;
+    const auto res = reassembler.feed_encoded(ctrl_dec.value().body);
+    CHECK(res.status == ClipboardFeedStatus::Complete);
+    CHECK(res.text.has_value());
+    CHECK_EQ(res.text->transfer_id, 7U);
+    CHECK_EQ(res.text->content_hash32, fnv1a_32(text));
+    CHECK_EQ(res.text->text, text);
+  }
+
+  // Max-size (65536 B = 18 chunks) with multi-byte UTF-8 crossing chunk edges.
+  {
+    std::string big;
+    const std::string pattern = "中";  // 3 bytes; 3800 % 3 != 0 so boundary splits char!
+    while (big.size() + 8U <= kClipboardMaxUtf8Bytes) {
+      big += pattern;
+    }
+    big += "🚀";  // 4 bytes
+    while (big.size() < kClipboardMaxUtf8Bytes) {
+      big.push_back('x');
+    }
+    CHECK_EQ(big.size(), kClipboardMaxUtf8Bytes);
+
+    const auto chunks = split_clipboard_text(big, 42);
+    CHECK(chunks);
+    CHECK_EQ(chunks.value().size(), static_cast<std::size_t>(kClipboardMaxChunks));
+
+    ClipboardReassembler reassembler;
+    for (std::size_t i = 0; i < chunks.value().size(); ++i) {
+      const auto enc = encode_clipboard_sync_chunk(chunks.value()[i]);
+      CHECK(enc);
+      const auto res = reassembler.feed_encoded(enc.value());
+      if (i + 1U < chunks.value().size()) {
+        CHECK(res.status == ClipboardFeedStatus::Incomplete);
+      } else {
+        CHECK(res.status == ClipboardFeedStatus::Complete);
+        CHECK(res.text.has_value());
+        CHECK_EQ(res.text->transfer_id, 42U);
+        CHECK_EQ(res.text->content_hash32, fnv1a_32(big));
+        CHECK_EQ(res.text->text, big);
+      }
+    }
+  }
+
+  // ACK chunk encode/decode & does not disturb in-progress reassembly.
+  {
+    const auto ack = make_clipboard_ack_chunk(99, 123, 0xCAFEBABEU);
+    const auto ack_enc = encode_clipboard_sync_chunk(ack);
+    CHECK(ack_enc);
+    CHECK_EQ(ack_enc.value().size(), kClipboardHeaderSize);
+    const auto ack_dec = decode_clipboard_sync_chunk(ack_enc.value());
+    CHECK(ack_dec);
+    CHECK(ack_dec.value() == ack);
+
+    ClipboardSyncChunk bad_ack = ack;
+    bad_ack.utf8_chunk = "x";
+    CHECK(!encode_clipboard_sync_chunk(bad_ack));
+
+    // Start a 2-chunk transfer, interleave an ACK, then finish the transfer.
+    const std::string long_text(kClipboardMaxChunkBytes + 100U, 'A');
+    const auto chunks = split_clipboard_text(long_text, 100);
+    CHECK(chunks);
+    CHECK_EQ(chunks.value().size(), 2U);
+
+    ClipboardReassembler reassembler;
+    CHECK(reassembler.feed(chunks.value()[0]).status ==
+          ClipboardFeedStatus::Incomplete);
+    const auto ack_res = reassembler.feed_encoded(ack_enc.value());
+    CHECK(ack_res.status == ClipboardFeedStatus::Ack);
+    CHECK_EQ(ack_res.transfer_id, 99U);
+    const auto done = reassembler.feed(chunks.value()[1]);
+    CHECK(done.status == ClipboardFeedStatus::Complete);
+    CHECK_EQ(done.text->text, long_text);
+  }
+
+  // Header & reassembly rejection cases.
+  {
+    const auto base_chunks = split_clipboard_text("abc", 10);
+    CHECK(base_chunks);
+    const auto base_wire = encode_clipboard_sync_chunk(base_chunks.value()[0]);
+    CHECK(base_wire);
+
+    // Non-zero reserved flag bit.
+    auto bad = base_wire.value();
+    bad[1] = 0x02;
+    CHECK(!decode_clipboard_sync_chunk(bad));
+
+    // Invalid encoding_version.
+    bad = base_wire.value();
+    bad[0] = 2;
+    CHECK(!decode_clipboard_sync_chunk(bad));
+
+    // chunk_total == 0 and chunk_total > 18.
+    bad = base_wire.value();
+    bad[3] = 0;
+    CHECK(!decode_clipboard_sync_chunk(bad));
+    bad = base_wire.value();
+    bad[3] = 19;
+    CHECK(!decode_clipboard_sync_chunk(bad));
+
+    // chunk_index >= chunk_total.
+    bad = base_wire.value();
+    bad[2] = 1;
+    CHECK(!decode_clipboard_sync_chunk(bad));
+
+    // total_utf8_bytes == 0 and > 65536.
+    bad = base_wire.value();
+    bad[8] = bad[9] = bad[10] = bad[11] = 0;
+    CHECK(!decode_clipboard_sync_chunk(bad));
+    bad = base_wire.value();
+    bad[8] = 0x01;
+    bad[9] = 0x00;
+    bad[10] = 0x01;
+    bad[11] = 0x00;  // 65537 LE
+    CHECK(!decode_clipboard_sync_chunk(bad));
+
+    // Oversized chunk (> 3800 B).
+    std::vector<std::uint8_t> oversized_body(
+        kClipboardHeaderSize + kClipboardMaxChunkBytes + 1U, 'x');
+    oversized_body[0] = kClipboardSyncEncodingVersion;
+    oversized_body[1] = 0;
+    oversized_body[2] = 0;
+    oversized_body[3] = 1;
+    oversized_body[8] = 0x00;
+    oversized_body[9] = 0x10;  // 4096
+    CHECK(!decode_clipboard_sync_chunk(oversized_body));
+
+    // Length mismatch in single chunk.
+    ClipboardSyncChunk len_mismatch = base_chunks.value()[0];
+    len_mismatch.total_utf8_bytes = 5;
+    ClipboardReassembler r;
+    CHECK(r.feed(len_mismatch).status == ClipboardFeedStatus::Rejected);
+
+    // Bad hash after reassembly.
+    ClipboardSyncChunk bad_hash = base_chunks.value()[0];
+    bad_hash.content_hash32 ^= 1U;
+    CHECK(r.feed(bad_hash).status == ClipboardFeedStatus::Rejected);
+
+    // Invalid UTF-8 after reassembly.
+    ClipboardSyncChunk bad_utf8;
+    bad_utf8.encoding_version = kClipboardSyncEncodingVersion;
+    bad_utf8.chunk_index = 0;
+    bad_utf8.chunk_total = 1;
+    bad_utf8.transfer_id = 55;
+    bad_utf8.utf8_chunk = "\xED\xA0\x80";
+    bad_utf8.total_utf8_bytes = 3;
+    bad_utf8.content_hash32 = fnv1a_32(bad_utf8.utf8_chunk);
+    CHECK(r.feed(bad_utf8).status == ClipboardFeedStatus::Rejected);
+
+    // Wrong transfer_id and out-of-order chunks.
+    const std::string two_chunk_text(kClipboardMaxChunkBytes + 50U, 'Z');
+    const auto two_chunks = split_clipboard_text(two_chunk_text, 200);
+    CHECK(two_chunks);
+    CHECK_EQ(two_chunks.value().size(), 2U);
+
+    // Out-of-order: chunk 1 first.
+    CHECK(r.feed(two_chunks.value()[1]).status == ClipboardFeedStatus::Rejected);
+
+    // Wrong transfer_id on chunk 1.
+    CHECK(r.feed(two_chunks.value()[0]).status ==
+          ClipboardFeedStatus::Incomplete);
+    ClipboardSyncChunk wrong_tid = two_chunks.value()[1];
+    wrong_tid.transfer_id = 201;
+    CHECK(r.feed(wrong_tid).status == ClipboardFeedStatus::Rejected);
+    // Original transfer can still finish once wrong chunk is rejected.
+    const auto finished = r.feed(two_chunks.value()[1]);
+    CHECK(finished.status == ClipboardFeedStatus::Complete);
+    CHECK_EQ(finished.text->text, two_chunk_text);
+
+    // Duplicate chunk 0 inside same transfer is rejected as out-of-order.
+    CHECK(r.feed(two_chunks.value()[0]).status ==
+          ClipboardFeedStatus::Incomplete);
+    CHECK(r.feed(two_chunks.value()[0]).status == ClipboardFeedStatus::Rejected);
+  }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1674,6 +1923,8 @@ int main(int argc, char** argv) {
        test_stream_quality_protocol_round_trip_and_validation},
       {"pen input and tablet target info round trip and validation",
        test_pen_input_and_tablet_target_info_round_trip_and_validation},
+      {"clipboard sync codec utf8 and reassembler",
+       test_clipboard_sync_codec_utf8_and_reassembler},
   };
 
   for (const auto& test : tests) {

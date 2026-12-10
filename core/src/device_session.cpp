@@ -30,10 +30,14 @@ struct DeviceSession::Impl final : EndpointCore {
     }
     set_session_nonce(config_.session_nonce);
     mark_started(SessionState::AwaitingPrepare, SessionFailure::PrepareTimeout);
+    std::uint32_t client_config_flags =
+        encode_client_platform(config_.client_platform) |
+        kClientConfigFlagExtendedPrepare;
+    if (config_.supports_clipboard_sync) {
+      client_config_flags |= kClientConfigFlagClipboardSync;
+    }
     queue_control(ControlOpcode::ClientHello, config_.protocol_revision,
-                  encode_client_platform(config_.client_platform) |
-                      kClientConfigFlagExtendedPrepare,
-                  capabilities.value(), 0);
+                  client_config_flags, capabilities.value(), 0);
   }
 
   void pump() override {
@@ -89,6 +93,10 @@ struct DeviceSession::Impl final : EndpointCore {
     }
     if (is_touch_bar_opcode(message.opcode)) {
       handle_touch_bar_control(message);
+      return;
+    }
+    if (message.opcode == ControlOpcode::ClipboardSync) {
+      handle_clipboard_sync(message);
       return;
     }
     if (message.opcode == ControlOpcode::StreamPrepare) {
@@ -870,6 +878,32 @@ struct DeviceSession::Impl final : EndpointCore {
     return std::exchange(received_touch_bar_messages_, {});
   }
 
+  [[nodiscard]] bool peer_supports_clipboard_sync() const {
+    return (host_capabilities_.input_capabilities & kInputCapClipboardSync) !=
+           0;
+  }
+
+  [[nodiscard]] bool clipboard_sync_negotiated() const {
+    return config_.supports_clipboard_sync && peer_supports_clipboard_sync();
+  }
+
+  void handle_clipboard_sync(const ControlMessage& message) {
+    const std::uint32_t config_id =
+        negotiated_stream().has_value() ? negotiated_stream()->config_id : 0;
+    handle_clipboard_sync_impl(message, clipboard_sync_negotiated(), config_id);
+  }
+
+  ClipboardSendStatus send_clipboard_text(std::string_view utf8) {
+    const std::uint32_t config_id =
+        negotiated_stream().has_value() ? negotiated_stream()->config_id : 0;
+    return send_clipboard_text_impl(utf8, clipboard_sync_negotiated(),
+                                    config_id);
+  }
+
+  std::vector<ReceivedClipboardText> take_clipboard_texts() {
+    return take_clipboard_texts_impl();
+  }
+
   std::uint64_t attach_surface() {
     if (surface_ == nullptr) {
       return 0;
@@ -973,6 +1007,7 @@ struct DeviceSession::Impl final : EndpointCore {
     previous_stream_.reset();
     received_frames_.clear();
     received_audio_frames_.clear();
+    clear_clipboard_state();
     transition(SessionState::Stopped, std::nullopt);
   }
 
@@ -1117,6 +1152,7 @@ struct DeviceSession::Impl final : EndpointCore {
     invalidate_surface();
     received_frames_.clear();
     received_audio_frames_.clear();
+    clear_clipboard_state();
   }
 
   DeviceSessionConfig config_;
@@ -1260,6 +1296,18 @@ SessionCommandStatus DeviceSession::send_touch_bar_message(
 }
 std::vector<ReceivedTouchBarMessage> DeviceSession::take_touch_bar_messages() {
   return impl_->take_touch_bar_messages();
+}
+bool DeviceSession::peer_supports_clipboard_sync() const {
+  return impl_->peer_supports_clipboard_sync();
+}
+bool DeviceSession::clipboard_sync_negotiated() const {
+  return impl_->clipboard_sync_negotiated();
+}
+ClipboardSendStatus DeviceSession::send_clipboard_text(std::string_view utf8) {
+  return impl_->send_clipboard_text(utf8);
+}
+std::vector<ReceivedClipboardText> DeviceSession::take_clipboard_texts() {
+  return impl_->take_clipboard_texts();
 }
 WorkMode DeviceSession::work_mode() const { return impl_->work_mode(); }
 HostCapabilities DeviceSession::host_capabilities() const {

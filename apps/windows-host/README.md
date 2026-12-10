@@ -4,6 +4,8 @@ Windows 主控端：提供 **Alabaster Studio** 自绘工作台界面（Direct2D
 
 ## 前置驱动配置（Windows 真机必读）
 
+> **推荐直接使用一体化安装器 `DeskMate-v*-windows-x64-setup.exe`**：基于 Inno Setup 6 构建，支持中文向导安装到 `%ProgramFiles%\DeskMate`，自动检测并静默安装 Parsec VDD 虚拟屏驱动（若已安装则自动跳过）、可选创建桌面/开始菜单快捷方式与开机自启，并在「设置 → 应用」注册 `桌伴副屏 (DeskMate)` 标准卸载入口（卸载默认保留 Parsec VDD，亦可手动勾选同时卸载）。便携压缩包 `DeskMate-v*-windows-x64.zip` 同步保留，供高级用户绿色免安装使用。
+
 ### 1. USB AOA（WinUSB）驱动一键绑定与冲突进程清理
 
 Windows 默认不会为切换到 AOA 配件模式的手机/平板绑定 WinUSB 驱动，导致 `libusb` 无法打开 Bulk 通道：
@@ -68,6 +70,17 @@ bash scripts/build-windows-remote.sh --verify
 
 地址、工具链路径、SSH 调用规范与故障恢复见 [docs/windows-remote-build.md](../../docs/windows-remote-build.md)。
 
+### 方式 D：打包 Windows 一体化安装器（Inno Setup 6）
+
+在 `dist\windows\` 已产出 `桌伴副屏.exe`、`README.txt` 与完整 `drivers\` 后，在安装有 Inno Setup 6（`ISCC.exe`）的 Windows 上运行：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File apps/windows-host/installer/build-installer.ps1 `
+  -SourceDir dist\windows -OutputDir dist\windows
+```
+
+脚本会自动读取 `updater.hpp` 中的 `kWindowsHostVersion`，生成 `dist\windows\DeskMate-v<ver>-windows-x64-setup.exe` 及对应的 `.sha256` 校验文件；若远程构建机已安装 `ISCC.exe`，`scripts/build-windows-remote.sh` 也会自动调用该脚本并取回安装器（传入 `--skip-installer` 可跳过）。
+
 ## UI 图标与静态路径
 
 Windows 工作台使用 `shared/icons/svg/` 的 Quiet Glyph 设计源，但远端构建包不包含仓库根目录的 `shared/`。因此 SVG 在开发机上预先生成、随 Windows 源码一起提交：
@@ -94,4 +107,4 @@ bash apps/common/tests/run_platform_tests.sh
 - **画面采集与编码**：DXGI Desktop Duplication（`IDXGIOutputDuplication`）+ D3D11 VideoProcessor（BGRA → NV12 并缩放）+ GDI 静态回退（含光标绘制）；光标合成实时感知目标显示器有效 DPI（`GetDpiForMonitor` / `GetDpiForSystem`）并按比例缩放光标尺寸与热点，在工作台或 Windows 系统设置中手动调整虚拟屏缩放时光标自动同步缩放；**颜色链路端到端统一为 BT.709 Limited Range（Y 16–235 / UV 16–240）**：D3D11 VideoProcessor 显式设置输入全范围 sRGB、输出 studio BT.709（优先 `ID3D11VideoContext1` 的 `VideoProcessorSetStreamColorSpace1` / `VideoProcessorSetOutputColorSpace1`），CPU 回退与 Media Foundation 输入/输出媒体类型（`MF_MT_VIDEO_NOMINAL_RANGE` / `MF_MT_YUV_MATRIX` / `MF_MT_VIDEO_PRIMARIES` / `MF_MT_TRANSFER_FUNCTION`）保持一致，避免平板端把 limited 码流按 full range 二次展开导致画面发灰；对拒绝颜色属性的厂商 MFT 自动降级重试并记录日志。Media Foundation 硬件 HEVC / H.264 编码，统一输出 Annex-B（IDR 前附带 VPS/SPS/PPS 或 SPS/PPS），支持按设备 `REQUEST_IDR`。
 - **四模式反向触控注入**：支持 **兼容手势映射**、**仅单点触控**、**虚拟触控板** 及 **原生多点触控**（基于 Win32 `SendInput` 与 `InitializeTouchInjection`），自动按独占显示器的工作区绝对坐标精确映射。
 - **键盘与触控板引擎（`TrackpadEngine` + HID 注入）**：无需精密触控板驱动即可在用户态将 `kInputFlagTrackpadSurface` 归一化触点映射至 120×72 mm 等效物理表面，提供 One-Euro 低通滤波、分段 S 曲线加速度、轻拍/双指右键/轻拍拖拽/三指拖移、sub-120 高精度 `WHEEL`/`HWHEEL` + 120 Hz 惯性动量滚动与落指即刹、三指手势（`Win+Tab` / `Alt+Tab`）与双指捏合缩放（`Ctrl+Wheel`）；键盘事件完整映射 USB HID Page `0x07` 至 Set-1 ScanCode（含 `E0` 扩展键）及 Consumer Page `0x0C` 媒体/亮度键，支持修饰键快照同步与退出/超时 `ReleaseAll` 防卡键。
-- **应用内自动更新（`WinHTTP` + Ed25519）**：从 GitHub Releases 拉取带签名的 `update-manifest.json`，校验 SHA-256 与 Ed25519 数字签名后原地重命名替换 `桌伴副屏.exe` 并重启（不会影响已安装的 WinUSB 与 Parsec VDD 驱动），支持自定义 GitHub 加速前缀。
+- **应用内自动更新（`WinHTTP` + Ed25519）**：从 GitHub Releases 拉取带签名的 `update-manifest.json`，校验 SHA-256 与 Ed25519 数字签名后自动探测安装目录写权限：绿色便携目录直接原地替换；若安装在 `%ProgramFiles%\DeskMate` 等受保护目录，则先释放 USB/虚拟屏资源，通过 `ShellExecuteExW("runas")` 一次性 UAC 提权执行 `--apply-update` 完成 `桌伴副屏.exe`（含失败回滚）与 `drivers\` 同步、并校验 `InstallLocation` 后更新 Inno Setup 卸载注册表 `DisplayVersion`，子进程退出后由未提权的原进程拉起新版并退出旧进程（保留用户配置与已装驱动，不重复安装 Parsec VDD），支持自定义 GitHub 加速前缀。
