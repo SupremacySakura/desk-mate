@@ -63,6 +63,7 @@ make device-foreground HDC=$HDC BUNDLE=com.supremacy.deskmate
 
 ```text
 entry/src/main/ets/deskmate/DesktopDownload.ets 电脑端官方下载地址常量与纯写入剪贴板工具（无网络/读剪贴板权限）
+entry/src/main/ets/deskmate/ClipboardSync.ets   纯 USB 剪贴板 UTF-8 字节计数、FNV-1a 32-bit 哈希与 1500 ms 防回环守卫
 entry/src/main/ets/deskmate/AccessoryLink.ets   ArkTS 侧 USB 授权、handle 所有权与主动断开/重连控制
 entry/src/main/ets/deskmate/DeviceLayout.ets    平板/手机形态判断、安全区视口与异比例等比适配计算
 entry/src/main/ets/deskmate/Motion.ets          共享弹簧动效、动量投射、边缘橡皮筋阻力与减弱动态效果适配
@@ -91,6 +92,9 @@ entry/src/main/cpp/fd_byte_io.hpp               以 POLLIN 为许可的字节 I/
 - **全屏性能浮窗与诊断遥测**：全屏右上角双行悬浮胶囊与诊断页实时展示 **Rx / Rd FPS**（接收/渲染帧率）、**实时丢帧率（%）**、**码率**、**USB 链路往返延迟（RTT，ms）**、**硬件解码耗时（ms）**、**协商分辨率**与**本机电量（%）**；诊断页另行列出**工作模式**（扩展副屏 / 镜像主屏 / 键盘与触控板）、**画质与码率**（当前画质档位与最高码率上限）与**主机能力**（输入能力位十六进制值 + 镜像 / 画质是否支持）。其中 `video_decoder.cpp` 按帧 PTS 统计 `OH_VideoDecoder` 输入至输出的 EMA 平均解码耗时，`device_engine.cpp` 每秒调用 `DeviceSession::request_clock_sync()` 探测链路 RTT 并在快照 JSON 中导出 `decodeAvgMs` / `linkRttMs`，ArkTS 侧通过 `@kit.BasicServicesKit` 的 `batteryInfo` 每 15 秒轮询设备电量。
 - **画质模式与最高码率上限**：在「系统设置」提供 **画质模式**（标准 / 文字清晰）与 **最高码率**（自动，或 15 / 25 / 45 / 60 / 80 Mbps 档位）两项，选择后通过 `SetStreamQuality`（`0x0D`）热更新到主机，**实时生效、无需重连**；其中 `normalizeMaxBitrateMbps()` 会把取值钳制到 `5–120 Mbps`（`0` 表示自动）。主机未回报 `kInputCapStreamQuality` 时仍会写入设置，但会提示「当前电脑端版本暂不支持实时画质切换 / 最高码率调节」。
 - **人性化故障归因与零权限诊断摘要**：首页状态卡与连接诊断页自动将链路/会话阶段映射为待授权（≥ 8 s 提示）、端口占用、Windows 缺 WinUSB、桌面端休眠恢复或仅充电线/桌面端未就绪（≥ 6 s 提示）等人话指引，诊断页支持免权限 `pasteboard.setData()` 一键 **「复制诊断摘要」**。
+- **纯 USB 零权限跨端文本剪贴板同步**：
+  - **电脑 → 平板/手机（自动、零权限）**：`DeviceEngine` 收到 `ClipboardSync (0x18)` 重组文本后经 `napi_threadsafe_function` 低延迟推送到 ArkTS 主线程；在「设置 → 键鼠与触控 → 跨端剪贴板 → 接收电脑剪贴板（纯 USB）」开启时（默认开启），直接调用 `pasteboard.getSystemPasteboard().setData()` 写入系统剪贴板并弹出 1.5 秒轻提示（全页面有效），同时记录 `content_hash32` 与 `1500 ms` 防回环窗口。
+  - **平板/手机 → 电脑（`PasteButton` 安全控件、零权限）**：主机协商确认 `kInputCapClipboardSync (0x0080)` 后，首页活跃主机主卡与全屏 HUD 展开条自动展示系统 **`PasteButton`** 安全控件；点击临时授权后读取纯文本，经 `util.TextEncoder` 校验 **64 KB（65,536 字节 UTF-8）** 上限与防回环窗口后通过 USB 发送给电脑，全程不申请 `ohos.permission.READ_PASTEBOARD` 或网络权限（旧版电脑端自动隐藏不报错）。
 
 ## 已知限制
 

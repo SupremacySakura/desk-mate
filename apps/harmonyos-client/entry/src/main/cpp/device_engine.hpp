@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -60,6 +61,19 @@ public:
     bool SendTouchBarAction(std::uint8_t action_kind, std::int32_t param_i32,
                             const std::string &payload);
     std::string TouchBarStateJson() const;
+
+    enum class ClipboardSendStatus : int {
+        Queued = 0,
+        TooLarge = 1,
+        NotNegotiated = 2,
+        EmptyPayload = 3,
+        InvalidUtf8 = 4,
+    };
+    using ClipboardCallback = std::function<void(const std::string &)>;
+
+    ClipboardSendStatus SendClipboardText(const std::string &utf8);
+    void SetClipboardCallback(ClipboardCallback callback);
+    std::string TakeClipboardText();
     void SetPreferredCodec(const std::string &codec);
     void SetPreferredRefreshHz(int encoded_hz);
     void SetPreferredResolution(int width, int height);
@@ -86,6 +100,7 @@ private:
     void DrainVideo();
     void DrainAudio();
     void DrainTouchBar();
+    void DrainClipboard();
     void PumpTimer();
 
     mutable std::mutex mutex_;
@@ -173,6 +188,13 @@ private:
     std::optional<protocol::TouchBarMediaArtMessage> tb_art_;
     std::string tb_art_base64_;
     std::optional<protocol::TouchBarSpectrumMessage> tb_spectrum_;
+
+    std::atomic<bool> has_pending_clipboard_{false};
+    std::deque<std::string> clipboard_outbound_queue_;
+    std::deque<std::string> clipboard_inbound_queue_;
+    bool clipboard_sync_negotiated_ = false;
+    mutable std::mutex clipboard_cb_mutex_;
+    ClipboardCallback clipboard_callback_;
 };
 
 }  // namespace deskmate::device

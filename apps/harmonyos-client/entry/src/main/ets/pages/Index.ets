@@ -28,6 +28,16 @@ import {
   ClientFaultAttribution
 } from '../deskmate/ConnectionDiagnostics';
 import {
+  CLIPBOARD_MAX_UTF8_BYTES,
+  CLIPBOARD_SEND_EMPTY,
+  CLIPBOARD_SEND_NOT_NEGOTIATED,
+  CLIPBOARD_SEND_QUEUED,
+  CLIPBOARD_SEND_TOO_LARGE,
+  CLIPBOARD_SYNC_RECEIVE_KEY,
+  ClipboardEchoGuard,
+  encodeUtf8Bytes
+} from '../deskmate/ClipboardSync';
+import {
   buildWorkModesForState,
   codecDisplayName,
   DEFAULT_TRACKPAD_SCROLL_SPEED,
@@ -145,6 +155,7 @@ PersistentStorage.persistProp(EXPRESS_KEYS_STORAGE_KEY_COLLAPSED, false);
 PersistentStorage.persistProp(PRESSURE_CURVE_STORAGE_KEY, '');
 PersistentStorage.persistProp(CANVAS_GESTURES_STORAGE_KEY_ENABLED, true);
 PersistentStorage.persistProp(CANVAS_GESTURES_STORAGE_KEY_ACTIVATION, 'stylus_window');
+PersistentStorage.persistProp(CLIPBOARD_SYNC_RECEIVE_KEY, true);
 
 @Entry
 @Component
@@ -173,6 +184,7 @@ struct Index {
   @StorageLink(PRESSURE_CURVE_STORAGE_KEY) @Watch('onPressureCurveJsonChanged') private pressureCurveConfigJson: string = '';
   @StorageLink(CANVAS_GESTURES_STORAGE_KEY_ENABLED) @Watch('onCanvasGestureSettingsChanged') private canvasGesturesEnabled: boolean = true;
   @StorageLink(CANVAS_GESTURES_STORAGE_KEY_ACTIVATION) @Watch('onCanvasGestureSettingsChanged') private canvasGestureActivationRaw: string = 'stylus_window';
+  @StorageLink(CLIPBOARD_SYNC_RECEIVE_KEY) private clipboardSyncReceive: boolean = true;
   @StorageProp(REDUCE_MOTION_STORAGE_KEY) private reduceMotion: boolean = false;
   @State private displayGestureToastText: string = '';
   @State private displayGestureToastVisible: boolean = false;
@@ -183,6 +195,7 @@ struct Index {
   @State private hostSupportsMirrorDisplay: boolean = true;
   @State private hostSupportsStreamQuality: boolean = true;
   @State private hostSupportsStylusPen: boolean = false;
+  @State private hostSupportsClipboardSync: boolean = false;
   @State private tabletTargetWidth: number = 0;
   @State private tabletTargetHeight: number = 0;
   @State private drawingTabletHideToken: number = 0;
@@ -305,6 +318,8 @@ struct Index {
         this.hostSupportsMirrorDisplay = true;
         this.hostSupportsStreamQuality = true;
         this.hostSupportsStylusPen = false;
+        this.hostSupportsClipboardSync = false;
+        this.clipboardEchoGuard.reset();
         this.tabletTargetWidth = 0;
         this.tabletTargetHeight = 0;
         this.displayPenRouter.cancelIfActive(false);
@@ -423,6 +438,7 @@ struct Index {
   private keyboardReconnectTimer: number = -1;
   private keyboardWorkModeLastSentAt: number = 0;
   private backgroundAudioKeeper: BackgroundAudioKeeper = new BackgroundAudioKeeper();
+  private clipboardEchoGuard: ClipboardEchoGuard = new ClipboardEchoGuard();
 
   private resolveAbilityContext(): common.UIAbilityContext | undefined {
     try {
@@ -485,7 +501,7 @@ struct Index {
     }
   }
 
-  private showDisplayGestureToast(text: string): void {
+  private showDisplayGestureToast(text: string, durationMs: number = 820): void {
     if (this.isDisappeared) {
       return;
     }
@@ -518,7 +534,7 @@ struct Index {
           this.displayGestureToastVisible = false;
         }
       }
-    }, 820);
+    }, durationMs);
   }
 
   private onCanvasGestureSettingsChanged(): void {
@@ -1404,6 +1420,7 @@ struct Index {
           parsed.session === 'stopped' ||
           parsed.session === 'failed') {
         this.frameReady = false;
+        this.hostSupportsClipboardSync = false;
         this.fps = 0;
         this.rxFps = 0;
         this.dropRatePct = 0;
@@ -1573,6 +1590,17 @@ struct Index {
     );
     native.setPreferredRefreshHz(this.preferredRefreshHz);
     this.syncPreferredResolutionToNative();
+    try {
+      native.setClipboardCallback((text: string) => {
+        void this.handleRemoteClipboardText(text);
+      });
+      const pendingClip: string = native.takeClipboardText();
+      if (pendingClip.length > 0) {
+        void this.handleRemoteClipboardText(pendingClip);
+      }
+    } catch (_err) {
+      // Ignore if native clipboard callback is unavailable.
+    }
     window.getLastWindow(this.getUIContext().getHostContext()).then((appWindow: window.Window) => {
       this.mainWindow = appWindow;
       this.updateWindowMetrics(appWindow);
@@ -1621,6 +1649,11 @@ struct Index {
     }
     this.displayGestureRecognizer.reset(true, this.displayGestureListener);
     this.displayPenRouter.cancelIfActive(false);
+    try {
+      native.setClipboardCallback(null);
+    } catch (_err) {
+      // Ignore teardown cleanup errors.
+    }
     this.stopAccessoryServices();
   }
 
@@ -1702,6 +1735,9 @@ struct Index {
       }
       if (parsed.hostSupportsStylusPen !== undefined) {
         this.hostSupportsStylusPen = parsed.hostSupportsStylusPen;
+      }
+      if (parsed.hostSupportsClipboardSync !== undefined) {
+        this.hostSupportsClipboardSync = parsed.hostSupportsClipboardSync;
       }
     }
     if (parsed.tabletTargetWidth !== undefined && parsed.tabletTargetWidth > 0) {
@@ -1794,14 +1830,105 @@ struct Index {
     return this.isPhone ? '鸿蒙手机' : '鸿蒙平板';
   }
 
-  private showToast(message: string): void {
+  private showToast(message: string, durationMs: number = 2200): void {
     try {
       this.getUIContext().getPromptAction().showToast({
         message: message,
-        duration: 2200
+        duration: durationMs
       });
     } catch (error) {
       // Ignore transient UIContext lookup errors during teardown.
+    }
+  }
+
+  private showClipboardToast(message: string): void {
+    if (this.isDisappeared) {
+      return;
+    }
+    if (this.page === 'display') {
+      this.showDisplayGestureToast(message, 1500);
+      return;
+    }
+    this.showToast(message, 1500);
+  }
+
+  private async handleRemoteClipboardText(text: string): Promise<void> {
+    if (this.isDisappeared || !this.clipboardSyncReceive || this.link.state !== 'connected') {
+      return;
+    }
+    if (text.length === 0) {
+      return;
+    }
+    const utf8Bytes: Uint8Array = encodeUtf8Bytes(text);
+    if (utf8Bytes.length === 0 || utf8Bytes.length > CLIPBOARD_MAX_UTF8_BYTES) {
+      return;
+    }
+    this.clipboardEchoGuard.recordRemoteReceived(utf8Bytes, Date.now());
+    try {
+      const data: pasteboard.PasteData =
+        pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, text);
+      await pasteboard.getSystemPasteboard().setData(data);
+      this.showClipboardToast('已同步电脑剪贴板');
+    } catch (_error) {
+      // Ignore transient pasteboard write failures when backgrounded.
+    }
+  }
+
+  private async handlePasteButtonSend(
+    result: PasteButtonOnClickResult,
+    collapseHud: boolean = false
+  ): Promise<void> {
+    if (result !== PasteButtonOnClickResult.SUCCESS) {
+      this.showClipboardToast('剪贴板临时授权未通过，请重试');
+      return;
+    }
+    if (this.link.state !== 'connected' || this.isDisconnected() || !this.hostSupportsClipboardSync) {
+      if (collapseHud) {
+        this.controlsExpanded = false;
+      }
+      this.showClipboardToast('当前电脑端暂不支持剪贴板同步');
+      return;
+    }
+    try {
+      const pasteData: pasteboard.PasteData = await pasteboard.getSystemPasteboard().getData();
+      if (collapseHud) {
+        this.controlsExpanded = false;
+      }
+      const primaryText: string = pasteData.getPrimaryText() ?? '';
+      if (primaryText.length === 0) {
+        this.showClipboardToast('剪贴板暂无纯文本');
+        return;
+      }
+      const utf8Bytes: Uint8Array = encodeUtf8Bytes(primaryText);
+      if (utf8Bytes.length === 0) {
+        this.showClipboardToast('剪贴板暂无纯文本');
+        return;
+      }
+      if (utf8Bytes.length > CLIPBOARD_MAX_UTF8_BYTES) {
+        this.showClipboardToast('剪贴板文本超过 64 KB，已跳过同步');
+        return;
+      }
+      if (this.clipboardEchoGuard.shouldSuppressLocalSend(utf8Bytes, Date.now())) {
+        this.showClipboardToast('已是最新同步内容');
+        return;
+      }
+      const status: number = native.sendClipboardText(primaryText);
+      if (status === CLIPBOARD_SEND_QUEUED) {
+        this.showClipboardToast('已发送剪贴板到电脑');
+      } else if (status === CLIPBOARD_SEND_TOO_LARGE) {
+        this.showClipboardToast('剪贴板文本超过 64 KB，已跳过同步');
+      } else if (status === CLIPBOARD_SEND_EMPTY) {
+        this.showClipboardToast('剪贴板暂无纯文本');
+      } else if (status === CLIPBOARD_SEND_NOT_NEGOTIATED) {
+        this.showClipboardToast('当前电脑端暂不支持剪贴板同步');
+      } else {
+        this.showClipboardToast('发送剪贴板失败');
+      }
+    } catch (_error) {
+      if (collapseHud) {
+        this.controlsExpanded = false;
+      }
+      this.showClipboardToast('读取剪贴板失败');
     }
   }
 
@@ -2360,7 +2487,7 @@ struct Index {
       { label: '会话阶段', value: parsed.session },
       { label: '工作模式', value: parsed.workMode === 4 ? '数位板' : (parsed.workMode === 3 ? '镜像主屏' : (parsed.workMode === 2 ? '键盘与触控板' : '扩展副屏')) },
       { label: '画质与码率', value: `${streamQualityDisplayName(this.streamQualityPreset)} · 上限 ${maxBitrateDisplayName(this.maxBitrateMbps)}` },
-      { label: '主机能力', value: `0x${(parsed.inputCapabilities || 0).toString(16).toUpperCase().padStart(4, '0')} · 镜像=${parsed.hostSupportsMirrorDisplay ? '支持' : '否'} · 画质=${parsed.hostSupportsStreamQuality ? '支持' : '否'} · 压感笔=${parsed.hostSupportsStylusPen ? '支持' : '否'}` },
+      { label: '主机能力', value: `0x${(parsed.inputCapabilities || 0).toString(16).toUpperCase().padStart(4, '0')} · 镜像=${parsed.hostSupportsMirrorDisplay ? '支持' : '否'} · 画质=${parsed.hostSupportsStreamQuality ? '支持' : '否'} · 压感笔=${parsed.hostSupportsStylusPen ? '支持' : '否'} · 剪贴板=${parsed.hostSupportsClipboardSync ? '支持' : '否'}` },
       { label: '触控后端', value: trackpadBackendLabel(parsed.trackpadBackend) },
       { label: '协商编码', value: `${parsed.codec || '未协商'}（偏好：${codecDisplayName(parsed.preferredCodec || this.preferredCodec)}）` },
       { label: '输出规格', value: `${parsed.resolution || parsed.profile || '未协商'}（目标：${resTargetLabel} · ${refreshLabel} / 屏幕 ${parsed.displayResolution || ''}@${parsed.displayRefreshHz || 0}Hz）` },
@@ -2419,6 +2546,7 @@ struct Index {
       pressureCurveConfig: this.pressureCurveConfig,
       canvasGesturesEnabled: this.canvasGesturesEnabled,
       canvasGestureActivation: normalizeCanvasGestureActivationMode(this.canvasGestureActivationRaw),
+      clipboardSyncReceive: this.clipboardSyncReceive,
       onToggleShowFps: (enabled: boolean) => {
         this.showFps = enabled;
       },
@@ -2465,6 +2593,9 @@ struct Index {
       onSelectCanvasGestureActivation: (mode: CanvasGestureActivationMode) => {
         this.canvasGestureActivationRaw = mode;
         this.onCanvasGestureSettingsChanged();
+      },
+      onToggleClipboardSyncReceive: (enabled: boolean) => {
+        this.clipboardSyncReceive = enabled;
       }
     })
   }
@@ -2626,6 +2757,7 @@ struct Index {
                 statusDetailText: this.statusDetail(),
                 activeHostName: this.activeHostIdentity().name,
                 activeHostOs: this.activeHostIdentity().os,
+                hostSupportsClipboardSync: this.hostSupportsClipboardSync,
                 workModes: buildWorkModesForState(
                   this.link.state,
                   this.frameReady,
@@ -2638,6 +2770,9 @@ struct Index {
                 onDisconnect: () => this.handleDisconnectUsb(),
                 onRetryUsb: () => this.accessoryLink.retry(),
                 onReconnect: () => this.triggerReconnect(false),
+                onSendClipboard: (result: PasteButtonOnClickResult) => {
+                  void this.handlePasteButtonSend(result, false);
+                },
                 onSelectWorkMode: (mode: WorkModeItem) => this.handleSelectWorkMode(mode),
                 onSelectRecentHost: (host: HostDeviceItem) => this.handleSelectRecentHost(host),
                 onRemoveRecentHost: (host: HostDeviceItem) => this.handleRemoveRecentHost(host)
@@ -2901,6 +3036,7 @@ struct Index {
           isPortrait: this.resolveEffectivePortrait(),
           isMirrorMode: this.currentWorkMode === 3,
           hostSupportsMirrorDisplay: this.hostSupportsMirrorDisplay,
+          hostSupportsClipboardSync: this.hostSupportsClipboardSync,
           controlsExpanded: this.controlsExpanded,
           showFps: this.showFps,
           rxFps: this.rxFps,
@@ -2920,6 +3056,9 @@ struct Index {
           onSwitchToKeyboard: () => this.enterKeyboardTrackpadMode(),
           onToggleMirrorMode: () => this.toggleMirrorModeInSession(),
           onToggleOrientation: () => this.toggleDisplayOrientationInSession(),
+          onSendClipboard: (result: PasteButtonOnClickResult) => {
+            void this.handlePasteButtonSend(result, true);
+          },
           onToggleControls: () => {
             this.getUIContext().animateTo(uiSpringAnimateParam(this.reduceMotion, 0.28, 1.0), () => {
               this.controlsExpanded = !this.controlsExpanded;

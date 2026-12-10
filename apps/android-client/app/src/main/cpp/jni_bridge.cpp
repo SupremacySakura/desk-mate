@@ -6,8 +6,10 @@
 
 #include <array>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #define LOG_TAG "DeskMateJni"
@@ -85,9 +87,36 @@ void append_json_double_field(std::string& out, const char* key, double value) {
   out += buf;
 }
 
+struct ClipboardJniTarget {
+  jobject listener_global{nullptr};
+  jmethodID on_received_mid{nullptr};
+};
+
+std::mutex g_clipboard_jni_mutex;
+JavaVM* g_jvm = nullptr;
+std::unordered_map<deskmate::android::ClientEngine*, ClipboardJniTarget>
+    g_clipboard_targets;
+
+void remove_clipboard_target_locked(
+    JNIEnv* env, deskmate::android::ClientEngine* engine) {
+  const auto it = g_clipboard_targets.find(engine);
+  if (it == g_clipboard_targets.end()) {
+    return;
+  }
+  if (it->second.listener_global != nullptr && env != nullptr) {
+    env->DeleteGlobalRef(it->second.listener_global);
+  }
+  g_clipboard_targets.erase(it);
+}
+
 }  // namespace
 
 extern "C" {
+
+JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void*) {
+  g_jvm = vm;
+  return JNI_VERSION_1_6;
+}
 
 JNIEXPORT jlong JNICALL
 Java_dev_deskmate_client_NativeBridge_create(JNIEnv*, jobject) {
@@ -148,9 +177,19 @@ Java_dev_deskmate_client_NativeBridge_stop(JNIEnv*, jobject, jlong handle) {
 }
 
 JNIEXPORT void JNICALL
-Java_dev_deskmate_client_NativeBridge_destroy(JNIEnv*, jobject,
+Java_dev_deskmate_client_NativeBridge_destroy(JNIEnv* env, jobject,
                                               jlong handle) {
-  delete from_handle(handle);
+  auto* engine = from_handle(handle);
+  if (engine == nullptr) {
+    return;
+  }
+  engine->stop();
+  engine->set_clipboard_callback(nullptr);
+  {
+    std::lock_guard lock(g_clipboard_jni_mutex);
+    remove_clipboard_target_locked(env, engine);
+  }
+  delete engine;
 }
 
 JNIEXPORT void JNICALL
@@ -345,6 +384,122 @@ Java_dev_deskmate_client_NativeBridge_touchBarStateJson(JNIEnv* env, jobject,
 }
 
 JNIEXPORT void JNICALL
+Java_dev_deskmate_client_NativeBridge_setClipboardListener(JNIEnv* env, jobject,
+                                                           jlong handle,
+                                                           jobject listener) {
+  auto* engine = from_handle(handle);
+  if (engine == nullptr) {
+    return;
+  }
+  if (listener == nullptr) {
+    engine->set_clipboard_callback(nullptr);
+    std::lock_guard lock(g_clipboard_jni_mutex);
+    remove_clipboard_target_locked(env, engine);
+    return;
+  }
+  if (g_jvm == nullptr) {
+    env->GetJavaVM(&g_jvm);
+  }
+  jclass cls = env->GetObjectClass(listener);
+  if (cls == nullptr) {
+    return;
+  }
+  jmethodID mid = env->GetMethodID(cls, "onClipboardReceived", "([B)V");
+  env->DeleteLocalRef(cls);
+  if (mid == nullptr) {
+    if (env->ExceptionCheck() == JNI_TRUE) {
+      env->ExceptionClear();
+    }
+    return;
+  }
+  jobject global_ref = env->NewGlobalRef(listener);
+  if (global_ref == nullptr) {
+    return;
+  }
+  engine->set_clipboard_callback(nullptr);
+  {
+    std::lock_guard lock(g_clipboard_jni_mutex);
+    remove_clipboard_target_locked(env, engine);
+    g_clipboard_targets[engine] = ClipboardJniTarget{global_ref, mid};
+  }
+  engine->set_clipboard_callback([engine](const std::string& utf8) {
+    if (utf8.empty()) {
+      return;
+    }
+    std::lock_guard lock(g_clipboard_jni_mutex);
+    if (g_jvm == nullptr) {
+      return;
+    }
+    const auto it = g_clipboard_targets.find(engine);
+    if (it == g_clipboard_targets.end() ||
+        it->second.listener_global == nullptr ||
+        it->second.on_received_mid == nullptr) {
+      return;
+    }
+    JNIEnv* jni_env = nullptr;
+    bool attached = false;
+    const jint get_res =
+        g_jvm->GetEnv(reinterpret_cast<void**>(&jni_env), JNI_VERSION_1_6);
+    if (get_res == JNI_EDETACHED) {
+      if (g_jvm->AttachCurrentThread(&jni_env, nullptr) != JNI_OK ||
+          jni_env == nullptr) {
+        return;
+      }
+      attached = true;
+    } else if (get_res != JNI_OK || jni_env == nullptr) {
+      return;
+    }
+    const jsize len = static_cast<jsize>(utf8.size());
+    jbyteArray arr = jni_env->NewByteArray(len);
+    if (arr != nullptr) {
+      jni_env->SetByteArrayRegion(
+          arr, 0, len, reinterpret_cast<const jbyte*>(utf8.data()));
+      jni_env->CallVoidMethod(it->second.listener_global,
+                              it->second.on_received_mid, arr);
+      if (jni_env->ExceptionCheck() == JNI_TRUE) {
+        jni_env->ExceptionClear();
+      }
+      jni_env->DeleteLocalRef(arr);
+    } else if (jni_env->ExceptionCheck() == JNI_TRUE) {
+      jni_env->ExceptionClear();
+    }
+    if (attached) {
+      g_jvm->DetachCurrentThread();
+    }
+  });
+}
+
+JNIEXPORT jint JNICALL
+Java_dev_deskmate_client_NativeBridge_sendClipboardUtf8(JNIEnv* env, jobject,
+                                                        jlong handle,
+                                                        jbyteArray utf8_bytes) {
+  using Status = deskmate::android::ClientEngine::ClipboardSendStatus;
+  auto* engine = from_handle(handle);
+  if (engine == nullptr) {
+    return static_cast<jint>(Status::NotNegotiated);
+  }
+  if (utf8_bytes == nullptr) {
+    return static_cast<jint>(Status::EmptyPayload);
+  }
+  const jsize len = env->GetArrayLength(utf8_bytes);
+  if (len <= 0) {
+    return static_cast<jint>(Status::EmptyPayload);
+  }
+  if (static_cast<std::size_t>(len) >
+      deskmate::protocol::kClipboardMaxUtf8Bytes) {
+    return static_cast<jint>(Status::TooLarge);
+  }
+  std::string utf8(static_cast<std::size_t>(len), '\0');
+  env->GetByteArrayRegion(utf8_bytes, 0, len,
+                          reinterpret_cast<jbyte*>(utf8.data()));
+  if (env->ExceptionCheck() == JNI_TRUE) {
+    env->ExceptionClear();
+    return static_cast<jint>(Status::InvalidUtf8);
+  }
+  return static_cast<jint>(engine->send_clipboard_text(utf8));
+}
+
+JNIEXPORT void JNICALL
 Java_dev_deskmate_client_NativeBridge_touch(JNIEnv*, jobject, jlong handle,
                                             jint action, jint pointer_id,
                                             jfloat x, jfloat y) {
@@ -506,6 +661,8 @@ Java_dev_deskmate_client_NativeBridge_snapshot(JNIEnv* env, jobject,
                          snapshot.host_supports_stream_quality);
   append_json_bool_field(json, "hostSupportsStylusPen",
                          snapshot.host_supports_stylus_pen);
+  append_json_bool_field(json, "hostSupportsClipboardSync",
+                         snapshot.host_supports_clipboard_sync);
   append_json_u64_field(json, "tabletTargetWidth", snapshot.tablet_target_width);
   append_json_u64_field(json, "tabletTargetHeight", snapshot.tablet_target_height);
   append_json_str_field(json, "hostOs", snapshot.host_os);

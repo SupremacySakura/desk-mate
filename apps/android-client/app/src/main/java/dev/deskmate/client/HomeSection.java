@@ -32,6 +32,7 @@ final class HomeSection {
         void onSelectRecentHost(UiModels.HostDeviceItem host);
         void onRemoveRecentHost(UiModels.HostDeviceItem host);
         void onToggleGuide();
+        void onSendClipboard();
     }
 
     private TextView heroSummaryView;
@@ -87,6 +88,7 @@ final class HomeSection {
                boolean userDisconnected,
                String activeHostName,
                String activeHostOs,
+               boolean hostSupportsClipboardSync,
                List<UiModels.WorkModeItem> workModes,
                List<UiModels.HostDeviceItem> recentHosts,
                Callbacks callbacks) {
@@ -107,7 +109,8 @@ final class HomeSection {
             root.addView(buildHeroHostCard(
                 activity, palette, compact, linkState, frameReady,
                 disconnected, peerDisconnected, userDisconnected,
-                activeHostName, activeHostOs, workModes, callbacks),
+                activeHostName, activeHostOs, hostSupportsClipboardSync,
+                workModes, callbacks),
                 UiModels.bottomMarginLp(activity, compact ? 16f : 20f));
         } else {
             root.addView(buildStatusBannerCard(
@@ -180,6 +183,7 @@ final class HomeSection {
                                    boolean userDisconnected,
                                    String activeHostName,
                                    String activeHostOs,
+                                   boolean hostSupportsClipboardSync,
                                    List<UiModels.WorkModeItem> workModes,
                                    Callbacks callbacks) {
         final boolean calmDisconnect = disconnected && (peerDisconnected || userDisconnected);
@@ -323,9 +327,81 @@ final class HomeSection {
             card.addView(heroSummaryView, UiModels.bottomMarginLp(activity, 18f));
         }
 
+        if (linkState == AccessoryLink.State.CONNECTED && !disconnected && hostSupportsClipboardSync) {
+            card.addView(buildClipboardActionBar(activity, palette, compact, callbacks),
+                UiModels.bottomMarginLp(activity, compact ? 16f : 20f));
+        }
+
         card.addView(buildModeCardsSection(
             activity, palette, compact, linkState, frameReady, disconnected, workModes, callbacks));
         return card;
+    }
+
+    private View buildClipboardActionBar(Activity activity,
+                                         StudioDrawables.Palette palette,
+                                         boolean compact,
+                                         Callbacks callbacks) {
+        final LinearLayout bar = new LinearLayout(activity);
+        bar.setOrientation(LinearLayout.HORIZONTAL);
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+        bar.setPadding(
+            UiModels.dp(activity, 13f), UiModels.dp(activity, 10f),
+            UiModels.dp(activity, 13f), UiModels.dp(activity, 10f));
+        bar.setBackground(StudioDrawables.card(
+            activity, palette.subtle, Color.TRANSPARENT, 14f, 0f));
+
+        final int iconBoxSize = UiModels.dp(activity, 32f);
+        final FrameLayout iconBox = new FrameLayout(activity);
+        iconBox.setBackground(StudioDrawables.card(
+            activity, palette.accentSoft, Color.TRANSPARENT, 9f, 0f));
+        final ImageView icon = UiIcons.decorativeImage(
+            activity, R.drawable.ic_quiet_copy, palette.accent, 16f);
+        final int glyphPx = UiModels.dp(activity, 16f);
+        iconBox.addView(icon, new FrameLayout.LayoutParams(glyphPx, glyphPx, Gravity.CENTER));
+        final LinearLayout.LayoutParams boxLp = new LinearLayout.LayoutParams(iconBoxSize, iconBoxSize);
+        boxLp.rightMargin = UiModels.dp(activity, 10f);
+        bar.addView(iconBox, boxLp);
+
+        final LinearLayout textCol = new LinearLayout(activity);
+        textCol.setOrientation(LinearLayout.VERTICAL);
+
+        final TextView titleTv = new TextView(activity);
+        titleTv.setText("跨端剪贴板同步");
+        titleTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, compact ? 13f : 13.5f);
+        titleTv.setTypeface(Typeface.DEFAULT_BOLD);
+        titleTv.setTextColor(palette.ink);
+        textCol.addView(titleTv, UiModels.bottomMarginLp(activity, 2f));
+
+        final TextView subTv = new TextView(activity);
+        subTv.setText("纯 USB · UTF-8 纯文本，上限 64 KB");
+        subTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+        subTv.setTextColor(palette.inkMuted);
+        textCol.addView(subTv);
+
+        final LinearLayout.LayoutParams textLp = new LinearLayout.LayoutParams(
+            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        textLp.rightMargin = UiModels.dp(activity, 10f);
+        bar.addView(textCol, textLp);
+
+        final TextView sendBtn = new TextView(activity);
+        sendBtn.setText("发送剪贴板到电脑");
+        sendBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, compact ? 11.5f : 12.5f);
+        sendBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        sendBtn.setTextColor(palette.accentFg);
+        sendBtn.setGravity(Gravity.CENTER);
+        sendBtn.setPadding(
+            UiModels.dp(activity, compact ? 11f : 13f), 0,
+            UiModels.dp(activity, compact ? 11f : 13f), 0);
+        sendBtn.setBackground(StudioDrawables.pill(
+            activity, palette.accent, Color.TRANSPARENT, 0f));
+        UiIcons.setLeadingCompoundIcon(sendBtn, R.drawable.ic_quiet_copy, palette.accentFg, 14f, 5f);
+        sendBtn.setLayoutParams(new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, UiModels.dp(activity, compact ? 32f : 34f)));
+        UiModels.attachPressScale(sendBtn);
+        sendBtn.setOnClickListener(v -> callbacks.onSendClipboard());
+        bar.addView(sendBtn);
+
+        return bar;
     }
 
     private View makeStatusPill(Activity activity, int dotColor, int fgColor,
