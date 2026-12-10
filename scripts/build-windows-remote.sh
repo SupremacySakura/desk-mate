@@ -37,6 +37,28 @@ UPLOAD="${DM_WIN_UPLOAD:-C:\\Users\\Administrator\\dm-src.zip}"
 SSH_OPTS=(-o StrictHostKeyChecking=no -o BatchMode=yes)
 ARCHIVE=/tmp/dm-src.zip
 
+# Quote a string as a PowerShell single-quoted literal ('...').
+ps_sq() {
+  local val="$1"
+  val="${val//\'/\'\'}"
+  printf "'%s'" "$val"
+}
+
+# Run a PowerShell script on $HOST via UTF-16LE Base64 -EncodedCommand.
+# Immune to outer shell quoting and premature $var expansion regardless of
+# whether OpenSSH DefaultShell is cmd.exe, powershell.exe, or pwsh.exe.
+run_remote_ps() {
+  local script="${1:-}"
+  if [[ -z "$script" ]]; then
+    script="$(cat)"
+  fi
+  local preamble='[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $ProgressPreference = "SilentlyContinue"'
+  local full_script="${preamble}"$'\n'"${script}"
+  local b64
+  b64="$(printf '%s' "$full_script" | python3 -c 'import base64, sys; print(base64.b64encode(sys.stdin.buffer.read().decode("utf-8").encode("utf-16le")).decode("ascii"))')"
+  ssh "${SSH_OPTS[@]}" "$HOST" "powershell -NoProfile -OutputFormat Text -ExecutionPolicy Bypass -EncodedCommand $b64"
+}
+
 VERIFY=0
 SKIP_INSTALLER=0
 for arg in "$@"; do
@@ -75,20 +97,38 @@ scp "${SSH_OPTS[@]}" "$ARCHIVE" "$HOST:C:/Users/Administrator/dm-src.zip"
 
 # Ensure libwdi-1.5.1 source tree is staged on the Windows build machine.
 LIBWDI_TARBALL="$REPO/build/windows-drivers/libwdi-1.5.1.tar.gz"
-if ! ssh "${SSH_OPTS[@]}" "$HOST" "cmd /c \"if exist $LIBWDI\\libwdi\\libwdi.c (exit 0) else (exit 1)\""; then
+if ! run_remote_ps "if (Test-Path -LiteralPath $(ps_sq "$LIBWDI\\libwdi\\libwdi.c")) { exit 0 } else { exit 1 }"; then
   echo "==> Uploading libwdi-1.5.1 source to $HOST"
   scp "${SSH_OPTS[@]}" "$LIBWDI_TARBALL" "$HOST:C:/Users/Administrator/libwdi-1.5.1.tar.gz"
-  ssh "${SSH_OPTS[@]}" "$HOST" \
-    "cmd /c \"if not exist C:\\dm mkdir C:\\dm & tar -xzf C:\\Users\\Administrator\\libwdi-1.5.1.tar.gz -C C:\\dm\""
+  run_remote_ps '
+New-Item -ItemType Directory -Force -Path "C:\dm" | Out-Null
+& tar -xzf "C:\Users\Administrator\libwdi-1.5.1.tar.gz" -C "C:\dm"
+exit $LASTEXITCODE
+'
 fi
 
 echo "==> Rebuilding on Windows (full clean, ~30-60s)"
-ssh "${SSH_OPTS[@]}" "$HOST" \
-  "cmd /c \"rmdir /s /q $SRC 2>nul & mkdir $SRC & tar -xf $UPLOAD -C $SRC\" && powershell -NoProfile -ExecutionPolicy Bypass -Command \"\$out = & powershell -NoProfile -ExecutionPolicy Bypass -File '$SRC\\apps\\windows-host\\build-portable.ps1' -ToolchainDir '$TOOLCHAIN' -LibusbSource '$LIBUSB' -WorkDir '$WORKDIR' 2>&1; \$rc = \$LASTEXITCODE; \$out | Select-Object -Last 14; exit \$rc\""
+run_remote_ps "\$src = $(ps_sq "$SRC"); \$upload = $(ps_sq "$UPLOAD"); \$toolchain = $(ps_sq "$TOOLCHAIN"); \$libusb = $(ps_sq "$LIBUSB"); \$workdir = $(ps_sq "$WORKDIR")"$'\n''
+if (Test-Path -LiteralPath $src) {
+  & cmd /c rmdir /s /q $src
+  if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+}
+New-Item -ItemType Directory -Force -Path $src | Out-Null
+& tar -xf $upload -C $src
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+$out = & powershell -NoProfile -OutputFormat Text -ExecutionPolicy Bypass -File "$src\apps\windows-host\build-portable.ps1" -ToolchainDir $toolchain -LibusbSource $libusb -WorkDir $workdir 2>&1
+$rc = $LASTEXITCODE
+$out | Select-Object -Last 14
+exit $rc
+'
 
 echo "==> Building standalone LGPL-3.0 wdi-bind.exe on Windows"
-ssh "${SSH_OPTS[@]}" "$HOST" \
-  "powershell -NoProfile -ExecutionPolicy Bypass -Command \"\$out = & powershell -NoProfile -ExecutionPolicy Bypass -File '$SRC\\apps\\windows-host\\tools\\wdi-bind\\build-wdi-bind.ps1' -ToolchainDir '$TOOLCHAIN' -LibwdiSource '$LIBWDI' -OutputExe '$SRC\\dist\\windows\\drivers\\wdi-bind.exe' -WorkDir '$WORKDIR\\wdi-bind' 2>&1; \$rc = \$LASTEXITCODE; \$out | Select-Object -Last 14; exit \$rc\""
+run_remote_ps "\$src = $(ps_sq "$SRC"); \$toolchain = $(ps_sq "$TOOLCHAIN"); \$libwdi = $(ps_sq "$LIBWDI"); \$workdir = $(ps_sq "$WORKDIR")"$'\n''
+$out = & powershell -NoProfile -OutputFormat Text -ExecutionPolicy Bypass -File "$src\apps\windows-host\tools\wdi-bind\build-wdi-bind.ps1" -ToolchainDir $toolchain -LibwdiSource $libwdi -OutputExe "$src\dist\windows\drivers\wdi-bind.exe" -WorkDir "$workdir\wdi-bind" 2>&1
+$rc = $LASTEXITCODE
+$out | Select-Object -Last 14
+exit $rc
+'
 
 EXE_NAME="桌伴副屏.exe"
 
@@ -157,17 +197,43 @@ with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslev
 
 cat "$DIST/$EXE_NAME.sha256" "$DIST/DeskMate-v${VERSION}-windows-x64.zip.sha256"
 
+if [[ "$VERIFY" == "1" ]]; then
+  # Run verify-win.ps1 before building the installer (and keep installer output
+  # in a separate directory) so Get-ChildItem *.exe in dist\windows always picks
+  # the 64-bit 桌伴副屏.exe rather than the 32-bit Inno Setup bootstrapper.
+  echo "==> Verifying on Windows"
+  VERIFY_OUT="$(run_remote_ps '& powershell -NoProfile -OutputFormat Text -ExecutionPolicy Bypass -File "C:\Users\Administrator\verify-win.ps1"; exit $LASTEXITCODE' | LC_ALL=C tr -d '\r')"
+  printf '%s\n' "$VERIFY_OUT"
+  if ! grep -qx 'pe_machine=0x8664' <<< "$VERIFY_OUT" || ! grep -qx 'launch=running_after_8s' <<< "$VERIFY_OUT"; then
+    echo "error: verify-win.ps1 did not report pe_machine=0x8664 and launch=running_after_8s" >&2
+    exit 1
+  fi
+fi
+
 SETUP_NAME="DeskMate-v${VERSION}-windows-x64-setup.exe"
 if [[ "$SKIP_INSTALLER" == "1" ]]; then
   echo "==> Skipping Inno Setup installer (--skip-installer)"
 else
   ISCC_REMOTE=""
   if [[ -n "${DM_WIN_ISCC:-}" ]]; then
-    ISCC_REMOTE="$(ssh "${SSH_OPTS[@]}" "$HOST" \
-      "powershell -NoProfile -Command \"if (Test-Path '$DM_WIN_ISCC') { '$DM_WIN_ISCC' }\"" | tr -d '\r')"
+    ISCC_REMOTE="$(run_remote_ps "\$p = $(ps_sq "$DM_WIN_ISCC")"$'\n''if (Test-Path -LiteralPath $p) { Write-Output $p }' | LC_ALL=C tr -d '\r')"
   else
-    ISCC_REMOTE="$(ssh "${SSH_OPTS[@]}" "$HOST" \
-      'powershell -NoProfile -Command "$c = Get-Command ISCC.exe -ErrorAction SilentlyContinue; if ($c) { $c.Source } else { foreach ($p in @((Join-Path ${env:ProgramFiles(x86)} \"Inno Setup 6\ISCC.exe\"), (Join-Path $env:ProgramFiles \"Inno Setup 6\ISCC.exe\"), (Join-Path $env:LOCALAPPDATA \"Programs\Inno Setup 6\ISCC.exe\"))) { if ($p -and (Test-Path $p)) { $p; break } } }"' | tr -d '\r')"
+    ISCC_REMOTE="$(run_remote_ps '
+$c = Get-Command ISCC.exe -ErrorAction SilentlyContinue
+if ($c) {
+  $c.Source
+} else {
+  foreach ($base in @(${env:ProgramFiles(x86)}, $env:ProgramFiles, $env:LOCALAPPDATA)) {
+    if ($base) {
+      $p = Join-Path $base "Inno Setup 6\ISCC.exe"
+      if (Test-Path -LiteralPath $p) {
+        $p
+        break
+      }
+    }
+  }
+}
+' | LC_ALL=C tr -d '\r')"
   fi
 
   if [[ -z "$ISCC_REMOTE" ]]; then
@@ -184,21 +250,19 @@ else
       "$HOST:${SRC_SCP}/dist/windows/drivers/"
 
     echo "==> Building Inno Setup installer on Windows ($ISCC_REMOTE)"
-    ssh "${SSH_OPTS[@]}" "$HOST" \
-      "powershell -NoProfile -ExecutionPolicy Bypass -Command \"\$out = & powershell -NoProfile -ExecutionPolicy Bypass -File '$SRC\\apps\\windows-host\\installer\\build-installer.ps1' -Version '$VERSION' -SourceDir '$SRC\\dist\\windows' -OutputDir '$SRC\\dist\\windows' -IsccPath '$ISCC_REMOTE' 2>&1; \$rc = \$LASTEXITCODE; \$out | Select-Object -Last 14; exit \$rc\""
+    run_remote_ps "\$src = $(ps_sq "$SRC"); \$version = $(ps_sq "$VERSION"); \$iscc = $(ps_sq "$ISCC_REMOTE")"$'\n''
+$out = & powershell -NoProfile -OutputFormat Text -ExecutionPolicy Bypass -File "$src\apps\windows-host\installer\build-installer.ps1" -Version $version -SourceDir "$src\dist\windows" -OutputDir "$src\dist\installer" -IsccPath $iscc 2>&1
+$rc = $LASTEXITCODE
+$out | Select-Object -Last 14
+exit $rc
+'
 
     echo "==> Fetching $SETUP_NAME"
-    scp "${SSH_OPTS[@]}" "$HOST:${SRC_SCP}/dist/windows/$SETUP_NAME" "$DIST/$SETUP_NAME"
+    scp "${SSH_OPTS[@]}" "$HOST:${SRC_SCP}/dist/installer/$SETUP_NAME" "$DIST/$SETUP_NAME"
     chmod 755 "$DIST/$SETUP_NAME"
     ( cd "$DIST" && shasum -a 256 "$SETUP_NAME" > "$SETUP_NAME.sha256" )
     cat "$DIST/$SETUP_NAME.sha256"
   fi
-fi
-
-if [[ "$VERIFY" == "1" ]]; then
-  echo "==> Verifying on Windows"
-  ssh "${SSH_OPTS[@]}" "$HOST" \
-    'powershell -NoProfile -ExecutionPolicy Bypass -File C:\Users\Administrator\verify-win.ps1'
 fi
 
 echo "==> Done: $DIST/$EXE_NAME"

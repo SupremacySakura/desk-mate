@@ -98,7 +98,7 @@ shasum -a 256 DeskMate-v<ver>-windows-x64.zip >> /tmp/win.sha
 
 ### ⑥ 一体化安装器（Inno Setup 6，`build-windows-remote.sh` 自动处理）
 
-若远程 Windows 构建机已安装 Inno Setup 6（`ISCC.exe`），`bash scripts/build-windows-remote.sh` 会在打包 `.zip` 后自动把 `dist/windows/README.txt` 与 `dist/windows/drivers/*` 同步至远程 `C:\dm\src\dist\windows\`，调用 `apps/windows-host/installer/build-installer.ps1` 构建 `DeskMate-v<ver>-windows-x64-setup.exe` 并取回至本地 `dist/windows/` 同步生成 `.sha256`；若未安装 `ISCC.exe`（或传入 `--skip-installer`），脚本会打印提示并继续正常完成 `.zip` 构建。
+若远程 Windows 构建机已安装 Inno Setup 6（`ISCC.exe`），`bash scripts/build-windows-remote.sh` 会在打包 `.zip`（及 `--verify` 校验 `桌伴副屏.exe`）**之后**，自动把 `dist/windows/README.txt` 与 `dist/windows/drivers/*` 同步至远程 `C:\dm\src\dist\windows\`，调用 `apps/windows-host/installer/build-installer.ps1` 将安装包输出至独立目录 `C:\dm\src\dist\installer\`（避免与 `桌伴副屏.exe` 同目录导致 `verify-win.ps1` 按字母序误选 32 位 Inno Setup 引导壳），再取回 `DeskMate-v<ver>-windows-x64-setup.exe` 至本地 `dist/windows/` 并生成 `.sha256`；若未安装 `ISCC.exe`（或传入 `--skip-installer`），脚本会打印提示并继续正常完成 `.zip` 构建。
 
 ---
 
@@ -130,11 +130,12 @@ launch=running_after_8s
 ## 4. SSH 调用规范（避免踩坑）
 
 1. **整条远程命令用单引号包住**。否则本地 zsh 会把 `&&`、`|` 拆成多段，既不原子也会触发多次审批。
-2. **远程优先用 `cmd /c "..."` 包一层**：`&&`、`2>nul`、`&` 在 cmd 下语义明确；PowerShell 7 虽然也支持 `&&`，但重定向与引号规则不同，容易出意外。
-3. **只要结果不要噪音**，末尾接 `| Select-Object -Last N`。
-4. **中文输出在 SSH 回传时是乱码**（GBK/UTF-8 不一致）。判断成功不要 grep 中文，认英文标记，例如 `==> Fetching`、`launch=running_after_8s`、`BUILD SUCCESSFUL`。
-5. 构建耗时较长时，本地用 `yield_time_ms: 30000` 启动再轮询，别一次等太久。
-6. 在 Codex 沙箱里，`ssh` / `scp` 需要 `sandbox_permissions: "require_escalated"`（规则 `["ssh"]` / `["scp"]`）。
+2. **含 `$` 变量的 PowerShell 远程调用统一走 `-EncodedCommand`**（`scripts/build-windows-remote.sh` 已封装 `run_remote_ps`，以 UTF-16LE Base64 编码后通过 `powershell -NoProfile -ExecutionPolicy Bypass -EncodedCommand <b64>` 执行）：当构建机 OpenSSH `DefaultShell` 为 `pwsh.exe` 时，直接传 `powershell -Command "... $out ... $LASTEXITCODE ..."` 会被外层 `pwsh` 把双引号内 `$var` / `${env:...}` 提前展开为空或 `0`，触发 `ParserError`；`-EncodedCommand` 对 `cmd.exe`、`powershell.exe`、`pwsh.exe` 三种默认 Shell 均免疫引号与变量展开问题。
+3. **纯 `cmd` 命令（无 `$` 变量）可用 `cmd /c "..."` 包一层**：`&&`、`2>nul`、`&` 在 cmd 下语义明确；PowerShell 7 虽然也支持 `&&`，但重定向与引号规则不同，容易出意外。
+4. **只要结果不要噪音**，末尾接 `| Select-Object -Last N`。
+5. **中文输出在 SSH 回传时是乱码**（GBK/UTF-8 不一致）。判断成功不要 grep 中文，认英文标记，例如 `==> Fetching`、`launch=running_after_8s`、`BUILD SUCCESSFUL`。
+6. 构建耗时较长时，本地用 `yield_time_ms: 30000` 启动再轮询，别一次等太久。
+7. 在 Codex 沙箱里，`ssh` / `scp` 需要 `sandbox_permissions: "require_escalated"`（规则 `["ssh"]` / `["scp"]`）。
 
 ---
 
