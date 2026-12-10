@@ -339,10 +339,16 @@ var
   OkBtn, CancelBtn: TNewButton;
 begin
   Result := False;
+#if VER >= 0x06060000
+  Form := CreateCustomForm(430, 185, True, True);
+#else
   Form := CreateCustomForm();
+#endif
   try
+#if VER < 0x06060000
     Form.ClientWidth := ScaleX(430);
     Form.ClientHeight := ScaleY(185);
+#endif
     Form.Caption := ExpandConstant('{cm:UninstallParsecTitle}');
     Form.Position := poScreenCenter;
 
