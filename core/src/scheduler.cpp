@@ -134,6 +134,18 @@ void HostSendScheduler::enqueue_audio_packet(std::vector<std::uint8_t> packet) {
   audio_.push_back(std::move(packet));
 }
 
+void HostSendScheduler::enqueue_low_priority(std::vector<std::uint8_t> packet) {
+  if (stopping_ || packet.empty()) {
+    return;
+  }
+  const std::size_t max_packets =
+      std::max<std::size_t>(1U, config_.max_pending_low_priority_packets);
+  while (low_priority_.size() >= max_packets) {
+    low_priority_.pop_front();
+  }
+  low_priority_.push_back(std::move(packet));
+}
+
 SchedulerQueueStatus HostSendScheduler::enqueue_video_frame(
     std::vector<std::vector<std::uint8_t>> fragments) {
   ScheduledVideoFrame frame;
@@ -277,6 +289,7 @@ void HostSendScheduler::pump() {
   while (!audio_.empty()) {
     active_ = std::move(audio_.front());
     audio_.pop_front();
+    active_is_video_ = false;
     active_offset_ = 0;
     write_active();
     if (stopping_ || active_.has_value()) {
@@ -289,15 +302,26 @@ void HostSendScheduler::pump() {
   while (submitted < config_.max_video_urbs) {
     auto fragment = next_video_fragment();
     if (!fragment.has_value()) {
-      return;
+      break;
     }
     active_ = std::move(*fragment);
+    active_is_video_ = true;
     active_offset_ = 0;
     ++submitted;
     write_active();
     if (active_.has_value()) {
       return;
     }
+  }
+
+  if (!stopping_ && !active_.has_value() && !idr_request_.has_value() &&
+      priority_.empty() && audio_.empty() && video_.empty() &&
+      !low_priority_.empty()) {
+    active_ = std::move(low_priority_.front());
+    low_priority_.pop_front();
+    active_is_video_ = false;
+    active_offset_ = 0;
+    write_active();
   }
 }
 
@@ -306,7 +330,9 @@ void HostSendScheduler::pump_priority() {
     priority_.clear();
     audio_.clear();
     video_.clear();
+    low_priority_.clear();
     active_.reset();
+    active_is_video_ = false;
     active_offset_ = 0;
     return;
   }
@@ -321,6 +347,7 @@ void HostSendScheduler::pump_priority() {
   while (!priority_.empty()) {
     active_ = std::move(priority_.front());
     priority_.pop_front();
+    active_is_video_ = false;
     active_offset_ = 0;
     write_active();
     if (active_.has_value()) {
@@ -335,6 +362,10 @@ void HostSendScheduler::discard_pending_video_frames() noexcept {
 
 void HostSendScheduler::discard_pending_audio_packets() noexcept {
   audio_.clear();
+}
+
+void HostSendScheduler::discard_pending_low_priority_packets() noexcept {
+  low_priority_.clear();
 }
 
 void HostSendScheduler::discard_unstarted_video_frames() noexcept {
@@ -357,7 +388,9 @@ void HostSendScheduler::begin_stopping() noexcept {
   priority_.clear();
   audio_.clear();
   video_.clear();
+  low_priority_.clear();
   active_.reset();
+  active_is_video_ = false;
   active_recovery_id_.reset();
   active_offset_ = 0;
   idr_request_.reset();
@@ -373,7 +406,7 @@ bool HostSendScheduler::has_started_video_stream(
 
 bool HostSendScheduler::idle() const noexcept {
   return priority_.empty() && audio_.empty() && video_.empty() &&
-         !active_.has_value();
+         low_priority_.empty() && !active_.has_value();
 }
 
 std::size_t HostSendScheduler::pending_video_bytes() const noexcept {
@@ -381,7 +414,7 @@ std::size_t HostSendScheduler::pending_video_bytes() const noexcept {
   for (const VideoFrame& frame : video_) {
     bytes += fragment_bytes(frame.fragments, frame.next_fragment);
   }
-  if (active_.has_value()) {
+  if (active_.has_value() && active_is_video_) {
     bytes += active_->size() - active_offset_;
   }
   return bytes;
@@ -484,7 +517,7 @@ void HostSendScheduler::request_recovery(IdrRequestReason reason) {
 
 bool HostSendScheduler::has_pending_output() const noexcept {
   return !priority_.empty() || !audio_.empty() || !video_.empty() ||
-         active_.has_value();
+         !low_priority_.empty() || active_.has_value();
 }
 
 std::optional<std::vector<std::uint8_t>>
@@ -506,7 +539,11 @@ HostSendScheduler::next_video_fragment() {
         idr_request_.reset();
       }
       active_recovery_id_ = frame.recovery_id;
-      return std::move(frame.fragments[frame.next_fragment++]);
+      auto fragment = std::move(frame.fragments[frame.next_fragment++]);
+      if (frame.next_fragment >= frame.fragments.size()) {
+        video_.pop_front();
+      }
+      return fragment;
     }
     video_.pop_front();
   }
@@ -529,6 +566,7 @@ void HostSendScheduler::write_active() {
     active_offset_ += result.bytes;
     if (active_offset_ == active_->size()) {
       active_.reset();
+      active_is_video_ = false;
       active_recovery_id_.reset();
       active_offset_ = 0;
       return;
