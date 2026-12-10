@@ -70,6 +70,8 @@ final class AboutSection {
             UiModels.bottomMarginLp(activity, 12f));
         col.addView(buildInfoRowsCard(activity, palette, compact, versionName, versionCode),
             UiModels.bottomMarginLp(activity, 12f));
+        col.addView(DesktopDownloadCard.build(activity, palette, compact),
+            UiModels.bottomMarginLp(activity, 12f));
         col.addView(buildPrivacyPolicyCard(activity, palette));
         return col;
     }
@@ -113,6 +115,8 @@ final class AboutSection {
         final LinearLayout right = new LinearLayout(activity);
         right.setOrientation(LinearLayout.VERTICAL);
         right.addView(buildCommitmentCard(activity, palette),
+            UiModels.bottomMarginLp(activity, 12f));
+        right.addView(DesktopDownloadCard.build(activity, palette, false),
             UiModels.bottomMarginLp(activity, 12f));
         right.addView(buildPrivacyPolicyCard(activity, palette));
         row.addView(right, new LinearLayout.LayoutParams(

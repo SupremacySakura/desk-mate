@@ -69,6 +69,7 @@ app/src/main/java/.../DeviceLayout.java         平板/手机形态判断、竖�
 app/src/main/java/.../UiModels.java             UI 状态、工作模式与主机历史模型、指针/滚动倍率编码与橡皮筋阻尼工具
 app/src/main/java/.../MainActivity.java         统一顶栏导航、副屏/键鼠/数位板热切换、主机历史持久化与 5 级退避自动重连
 app/src/main/java/.../*Section.java             首页（HomeSection）、分类设置页（SettingsSection）、关于页（AboutSection）、诊断页（DiagnosticsSection）
+app/src/main/java/.../DesktopDownloadCard.java  电脑端下载信息卡（未连接首页与设置/关于常驻展示官网与 Releases 地址，支持免权限 ClipboardManager 复制且不跳转外链）
 app/src/main/java/.../DisplayHudController.java 全屏可拖拽停靠 HUD 浮窗与双行性能遥测胶囊
 app/src/main/java/.../PenRoutingLogic.java      纯 Java 手写笔倾角公式、等比/铺满有效区映射、压感曲线集成与单指/多指防误触状态机
 app/src/main/java/.../PenInputRouter.java       Android MotionEvent（STYLUS/ERASER）历史批点展开、压感曲线重映射/倾角/旋转路由与数位屏防误触分发
