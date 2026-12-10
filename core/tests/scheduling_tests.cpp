@@ -694,6 +694,101 @@ void test_congestion_keeps_new_unstarted_gop_and_drops_old_unstarted_frames() {
   CHECK_EQ(*events[2].recovery_id, 1U);
 }
 
+void test_low_priority_never_preempts_and_yields_after_one_packet() {
+  using namespace deskmate::protocol;
+  ManualClock clock;
+  CaptureIo io;
+  HostSendScheduler scheduler(
+      io, clock,
+      SendSchedulerConfig{
+          .max_video_urbs = 1,
+          .max_pending_video_bytes = 200,
+      });
+
+  scheduler.enqueue_low_priority({0xC0});
+  scheduler.enqueue_low_priority({0xC1});
+  scheduler.enqueue_low_priority({0xC2});
+  CHECK(!scheduler.idle());
+  CHECK_EQ(scheduler.pending_low_priority_packets(), 3U);
+
+  // Priority, audio, and video all precede low_priority.
+  scheduler.enqueue_priority({0xA0});
+  scheduler.enqueue_audio_packet({0xB0});
+  CHECK_EQ(scheduler.enqueue_video_frame(
+               ScheduledVideoFrame{
+                   .fragments = {{0xD0}, {0xD1}},
+                   .keyframe = true,
+               }),
+           SchedulerQueueStatus::Queued);
+
+  // Pump 1: priority + audio + 1 video fragment (video still has 0xD1 left).
+  scheduler.pump();
+  CHECK_EQ(io.bytes, std::vector<std::uint8_t>({0xA0, 0xB0, 0xD0}));
+  CHECK_EQ(scheduler.pending_low_priority_packets(), 3U);
+
+  // Pump 2: remaining video fragment 0xD1, and now video is empty so 1
+  // low_priority packet (0xC0) is sent and then scheduler yields.
+  scheduler.pump();
+  CHECK_EQ(io.bytes, std::vector<std::uint8_t>({0xA0, 0xB0, 0xD0, 0xD1, 0xC0}));
+  CHECK_EQ(scheduler.pending_low_priority_packets(), 2U);
+
+  // When an IDR recovery request is active, low_priority must NOT be sent.
+  scheduler.request_idr_from_peer(9);
+  CHECK(scheduler.idr_request().has_value());
+  scheduler.pump();
+  CHECK_EQ(io.bytes, std::vector<std::uint8_t>({0xA0, 0xB0, 0xD0, 0xD1, 0xC0}));
+  CHECK_EQ(scheduler.pending_low_priority_packets(), 2U);
+
+  // Fulfill the IDR request, then each pump sends strictly 1 low_priority.
+  CHECK_EQ(scheduler.enqueue_video_frame(ScheduledVideoFrame{
+               .fragments = encoded_keyframe(10, {0x55}),
+               .keyframe = true,
+           }),
+           SchedulerQueueStatus::Queued);
+  const std::size_t before_idr = io.bytes.size();
+  scheduler.pump();
+  CHECK(!scheduler.idr_request().has_value());
+  CHECK(io.bytes.size() > before_idr);
+  // Keyframe was only 1 fragment, so 0xC1 also fits as the 1 low_priority pkt.
+  CHECK_EQ(io.bytes.back(), 0xC1U);
+  CHECK_EQ(scheduler.pending_low_priority_packets(), 1U);
+
+  scheduler.pump();
+  CHECK_EQ(io.bytes.back(), 0xC2U);
+  CHECK(scheduler.idle());
+}
+
+void test_low_priority_queue_is_bounded_and_does_not_inflate_video_bytes() {
+  using namespace deskmate::protocol;
+  ManualClock clock;
+  CaptureIo io(2);
+  HostSendScheduler scheduler(
+      io, clock,
+      SendSchedulerConfig{
+          .max_video_urbs = 1,
+          .max_pending_video_bytes = 20,
+          .max_pending_low_priority_packets = 4,
+      });
+
+  for (std::uint8_t i = 1; i <= 6; ++i) {
+    scheduler.enqueue_low_priority({i, i, i, i});
+  }
+  CHECK_EQ(scheduler.pending_low_priority_packets(), 4U);
+
+  // Start writing a low-priority packet that blocks halfway through.
+  io.remaining_writes = 1;
+  scheduler.pump();
+  CHECK_EQ(io.bytes, std::vector<std::uint8_t>({3, 3}));
+  // Active low-priority packet must not count against pending_video_bytes().
+  CHECK_EQ(scheduler.pending_video_bytes(), 0U);
+  CHECK(!scheduler.idle());
+
+  // Beginning to stop discards remaining low-priority packets too.
+  scheduler.begin_stopping();
+  CHECK(scheduler.idle());
+  CHECK_EQ(scheduler.pending_low_priority_packets(), 0U);
+}
+
 struct TestCase {
   const char* name;
   void (*run)();
@@ -735,6 +830,10 @@ int main() {
        test_video_frame_with_other_recovery_id_keeps_request},
       {"congestion keeps new unstarted GOP and drops old unstarted frames",
        test_congestion_keeps_new_unstarted_gop_and_drops_old_unstarted_frames},
+      {"low priority never preempts and yields after one packet",
+       test_low_priority_never_preempts_and_yields_after_one_packet},
+      {"low priority queue is bounded and does not inflate video bytes",
+       test_low_priority_queue_is_bounded_and_does_not_inflate_video_bytes},
   };
   for (const auto& test : tests) {
     const int before = failures;
