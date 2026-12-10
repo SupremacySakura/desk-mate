@@ -219,8 +219,8 @@ create_styled_dmg() {
   local setfile_bin=""
   setfile_bin="$(command -v SetFile 2>/dev/null || xcrun -f SetFile 2>/dev/null || true)"
 
-  hdiutil create -volname "$VOL_NAME" -srcfolder "$STAGE_DIR" -ov -format UDRW -fs HFS+ "$TMP_RW_DMG" >/dev/null
-  hdiutil attach -readwrite -noverify -noautoopen -mountpoint "$MOUNT_DIR" "$TMP_RW_DMG" >/dev/null
+  hdiutil create -volname "$VOL_NAME" -srcfolder "$STAGE_DIR" -ov -format UDRW -fs HFS+ "$TMP_RW_DMG" >/dev/null || return 1
+  hdiutil attach -readwrite -noverify -noautoopen -mountpoint "$MOUNT_DIR" "$TMP_RW_DMG" >/dev/null || return 1
 
   if [[ -d "$MOUNT_DIR/.background" ]]; then
     chflags hidden "$MOUNT_DIR/.background" 2>/dev/null || true
@@ -241,12 +241,15 @@ create_styled_dmg() {
       --icon-size 80 \
       --app-name "$APP_BASENAME" \
       --guide-name "首次打开说明.txt" \
-      --alias-mount "/Volumes/$VOL_NAME"
+      --alias-mount "/Volumes/$VOL_NAME" || return 1
   fi
 
   sync
-  hdiutil detach "$MOUNT_DIR" -quiet >/dev/null || hdiutil detach "$MOUNT_DIR" -force -quiet >/dev/null
-  hdiutil convert "$TMP_RW_DMG" -format UDZO -imagekey zlib-level=9 -o "$OUT_DMG" >/dev/null
+  if ! hdiutil detach "$MOUNT_DIR" -quiet >/dev/null; then
+    hdiutil detach "$MOUNT_DIR" -force -quiet >/dev/null || return 1
+  fi
+  hdiutil convert "$TMP_RW_DMG" -format UDZO -imagekey zlib-level=9 -o "$OUT_DMG" >/dev/null || return 1
+  [[ -f "$OUT_DMG" ]] || return 1
 }
 
 if ! create_styled_dmg; then

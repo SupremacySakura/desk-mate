@@ -29,8 +29,25 @@ const platformIcons: Record<PlatformKey, 'display' | 'video' | 'touch' | 'usb' |
 	harmonyos: 'touch',
 };
 
+const isHttpsUrl = (value: unknown): value is string => {
+	if (typeof value !== 'string') return false;
+	const trimmed = value.trim();
+	if (!trimmed) return false;
+	try {
+		return new URL(trimmed).protocol === 'https:';
+	} catch {
+		return false;
+	}
+};
+
 const platforms = platformOrder.map((key) => ({ key, ...release.platforms[key] }));
-const mirrors = Array.isArray(release.mirrors) ? release.mirrors : [];
+const mirrors = Array.isArray(release.mirrors)
+	? release.mirrors.filter((m) => {
+			if (!m || typeof m.id !== 'string' || typeof m.label !== 'string') return false;
+			const prefix = typeof m.prefix === 'string' ? m.prefix.trim() : '';
+			return prefix === '' || isHttpsUrl(prefix);
+		})
+	: [];
 
 const telemetry = {
 	source: 'probes/gate4a/records/local-software-baseline.json · make test',
@@ -819,7 +836,9 @@ const steps = [
 				<div class="dm-downloads" data-downloads>
 					{
 						platforms.map((platform) => {
-							const directMirrors = platform.primary.directMirrors ?? [];
+							const directMirrors = (platform.primary.directMirrors ?? []).filter(
+								(m) => m && typeof m.label === 'string' && isHttpsUrl(m.url)
+							);
 							return (
 								<article class="dm-dl" data-platform={platform.key} data-recommended="false">
 									<div class="dm-dl__head">
@@ -845,23 +864,25 @@ const steps = [
 
 									<p class="dm-dl__note">{platform.notes}</p>
 
-									<div class="dm-sha" data-sha>
-										<button class="dm-sha__btn" type="button" data-sha-toggle aria-expanded="false">
-											<Glyph name="copy" size={14} />
-											<span>校验值</span>
-										</button>
-										<button class="dm-sha__btn" type="button" data-sha-copy data-value={platform.primary.sha256}>
-											<Glyph name="check" size={14} />
-											<span data-sha-copy-label>复制 SHA-256</span>
-										</button>
-										<div class="dm-sha__drawer">
-											<div class="dm-sha__drawer-inner">
-												<code class="dm-sha__value" data-sha-value>
-													{platform.primary.sha256}
-												</code>
+									{platform.primary.sha256 && (
+										<div class="dm-sha" data-sha>
+											<button class="dm-sha__btn" type="button" data-sha-toggle aria-expanded="false">
+												<Glyph name="copy" size={14} />
+												<span>校验值</span>
+											</button>
+											<button class="dm-sha__btn" type="button" data-sha-copy data-value={platform.primary.sha256}>
+												<Glyph name="check" size={14} />
+												<span data-sha-copy-label>复制 SHA-256</span>
+											</button>
+											<div class="dm-sha__drawer">
+												<div class="dm-sha__drawer-inner">
+													<code class="dm-sha__value" data-sha-value>
+														{platform.primary.sha256}
+													</code>
+												</div>
 											</div>
 										</div>
-									</div>
+									)}
 
 									{directMirrors.length > 0 && (
 										<div class="dm-dl__direct" aria-label="国内直连镜像">
@@ -1246,15 +1267,18 @@ const steps = [
 				const chosen =
 					mirrorButtons.find((btn) => btn.dataset.mirrorId === mirrorId) || mirrorButtons[0];
 				if (!chosen) return;
-				const prefix = chosen.dataset.mirrorPrefix || '';
+				const rawPrefix = (chosen.dataset.mirrorPrefix || '').trim();
+				const prefix = !rawPrefix || /^https:\/\//i.test(rawPrefix) ? rawPrefix : '';
 				mirrorButtons.forEach((btn) => {
 					btn.setAttribute('aria-pressed', btn === chosen ? 'true' : 'false');
 				});
 				if (mirrorSeg) syncSegThumb(mirrorSeg, immediate);
 
 				downloadLinks.forEach((link) => {
-					const raw = link.getAttribute('data-raw-url');
-					if (raw) link.setAttribute('href', prefix ? `${prefix}${raw}` : raw);
+					const raw = (link.getAttribute('data-raw-url') || '').trim();
+					if (raw && /^https:\/\//i.test(raw)) {
+						link.setAttribute('href', prefix ? `${prefix}${raw}` : raw);
+					}
 				});
 
 				if (heroPrimaryLink && heroPrimaryLink.getAttribute('aria-disabled') !== 'true') {

@@ -177,4 +177,7 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add Casks/deskmate.rb
           git commit -m "chore(cask): bump deskmate to v${RELEASE_VERSION}"
-          git push origin HEAD
+          if ! git push origin HEAD; then
+            echo "::warning::Failed to push Cask update to ${TAP_REPO} (check HOMEBREW_TAP_TOKEN permissions or concurrent push conflict); skipping tap push without failing release."
+            exit 0
+          fi

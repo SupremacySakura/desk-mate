@@ -81,10 +81,37 @@ export function fileNameFromUrl(url) {
 	}
 }
 
+export function isHttpsUrl(value) {
+	if (typeof value !== 'string') return false;
+	const trimmed = value.trim();
+	if (!trimmed) return false;
+	try {
+		return new URL(trimmed).protocol === 'https:';
+	} catch {
+		return false;
+	}
+}
+
+export function normalizeMirrors(list) {
+	if (!Array.isArray(list)) return [];
+	return list
+		.filter((item) => {
+			if (!item || typeof item.id !== 'string' || typeof item.label !== 'string') return false;
+			if (!item.id.trim() || !item.label.trim()) return false;
+			const prefix = typeof item.prefix === 'string' ? item.prefix.trim() : '';
+			return prefix === '' || isHttpsUrl(prefix);
+		})
+		.map((item) => ({
+			id: item.id.trim(),
+			label: item.label.trim(),
+			prefix: typeof item.prefix === 'string' ? item.prefix.trim() : '',
+		}));
+}
+
 function normalizeDirectMirrors(list) {
 	if (!Array.isArray(list)) return [];
 	return list
-		.filter((item) => item && typeof item.label === 'string' && typeof item.url === 'string' && item.url.trim())
+		.filter((item) => item && typeof item.label === 'string' && item.label.trim() && isHttpsUrl(item.url))
 		.map((item) => ({ label: item.label.trim(), url: item.url.trim() }));
 }
 
@@ -123,6 +150,7 @@ export function buildReleasePayload({ release, manifest, sidecars, fallback, exi
 	if (!tag) throw new Error('missing tag_name');
 
 	const version = manifest.version || tag.replace(/^v/, '');
+	const fallbackMatchesVersion = Boolean(fallback?.version && version === fallback.version);
 	const assets = Array.isArray(release.assets) ? release.assets : [];
 	const downloadBase =
 		manifest.release_url && manifest.release_url.includes('/releases/download/')
@@ -146,7 +174,7 @@ export function buildReleasePayload({ release, manifest, sidecars, fallback, exi
 		const sha256 =
 			sidecars.get(fileName) ||
 			manifestEntry?.sha256 ||
-			fallback.platforms[resolvedPlatform]?.primary?.sha256 ||
+			(fallbackMatchesVersion ? fallback.platforms[resolvedPlatform]?.primary?.sha256 : null) ||
 			null;
 		const directMirrors = pickDirectMirrors(resolvedPlatform, slot || 'primary', fileName, fallback, existing);
 		return {
@@ -170,7 +198,6 @@ export function buildReleasePayload({ release, manifest, sidecars, fallback, exi
 		const dmgName = zipName.replace(/\.zip$/, '.dmg');
 		const p = platforms[key];
 		p.primary = resolveAsset(dmgName, null, { platformKey: key, slot: 'primary' });
-		if (p.primary.sha256 === null) p.primary.sha256 = fallback.platforms[key].primary.sha256;
 		p.extras = zipName ? [resolveAsset(zipName, artifacts[key], { platformKey: key, slot: 'extra' })] : [];
 	}
 
@@ -213,12 +240,13 @@ export function buildReleasePayload({ release, manifest, sidecars, fallback, exi
 		slot: 'primary',
 	});
 
-	const mirrors =
+	const rawMirrors =
 		Array.isArray(fallback.mirrors) && fallback.mirrors.length > 0
-			? structuredClone(fallback.mirrors)
+			? fallback.mirrors
 			: Array.isArray(existing?.mirrors) && existing.mirrors.length > 0
-				? structuredClone(existing.mirrors)
-				: structuredClone(DEFAULT_MIRRORS);
+				? existing.mirrors
+				: DEFAULT_MIRRORS;
+	const mirrors = normalizeMirrors(rawMirrors);
 
 	return {
 		schema: 1,
@@ -379,6 +407,62 @@ function runSelfTest() {
 	assert.equal(withoutSetup.platforms['windows-x64'].primary.file, 'DeskMate-v1.19.0-windows-x64.zip');
 	assert.equal(withoutSetup.platforms['windows-x64'].primary.format, 'ZIP');
 	assert.equal(withoutSetup.platforms['windows-x64'].extras.length, 0);
+
+	// Case 3: Cross-version missing .dmg.sha256 sidecar must NOT fall back to older fallback sha256
+	const crossVersionMissingSha = buildReleasePayload({
+		release: { tag_name: 'v1.19.0', assets: [] },
+		manifest: baseManifest,
+		sidecars: new Map([['DeskMate-v1.19.0-macos-arm64.dmg', '1'.repeat(64)]]),
+		fallback,
+	});
+	assert.equal(crossVersionMissingSha.platforms['macos-arm64'].primary.sha256, '1'.repeat(64));
+	assert.equal(crossVersionMissingSha.platforms['macos-x86_64'].primary.sha256, null);
+
+	// Case 4: Same-version missing sidecar MAY fall back to matching-version fallback sha256
+	const sameVersionMissingSha = buildReleasePayload({
+		release: { tag_name: fallback.tag, assets: [] },
+		manifest: { ...baseManifest, version: fallback.version },
+		sidecars: new Map(),
+		fallback,
+	});
+	assert.equal(
+		sameVersionMissingSha.platforms['macos-x86_64'].primary.sha256,
+		fallback.platforms['macos-x86_64'].primary.sha256
+	);
+
+	// Case 5: Non-HTTPS mirror.prefix and directMirrors[].url are ignored
+	const sanitized = buildReleasePayload({
+		release: { tag_name: 'v1.19.0', assets: [] },
+		manifest: baseManifest,
+		sidecars,
+		fallback: {
+			...fallback,
+			mirrors: [
+				...fallback.mirrors,
+				{ id: 'bad-http', label: 'HTTP Mirror', prefix: 'http://insecure.example.com/' },
+				{ id: 'bad-js', label: 'XSS Mirror', prefix: 'javascript:alert(1)' },
+			],
+		},
+		existing: {
+			platforms: {
+				android: {
+					primary: {
+						file: 'DeskMate-v1.19.0-android.apk',
+						directMirrors: [
+							{ label: 'Valid CNB', url: 'https://cnb.cool/deskmate/app.apk' },
+							{ label: 'Bad HTTP', url: 'http://insecure.example.com/app.apk' },
+							{ label: 'Bad JS', url: 'javascript:alert(1)' },
+							{ label: 'Bad Data', url: 'data:text/plain,evil' },
+						],
+					},
+				},
+			},
+		},
+	});
+	assert.equal(sanitized.mirrors.length, 3);
+	assert.deepEqual(sanitized.platforms.android.primary.directMirrors, [
+		{ label: 'Valid CNB', url: 'https://cnb.cool/deskmate/app.apk' },
+	]);
 
 	console.log('PASS sync-release-data self-test');
 }
