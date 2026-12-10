@@ -367,15 +367,35 @@ void StudioWindowController::handle_clipboard_update() {
     return;
   }
   std::wstring wide;
+  bool too_large = false;
   HANDLE hdata = GetClipboardData(CF_UNICODETEXT);
   if (hdata != nullptr) {
-    const auto* ptr = static_cast<const wchar_t*>(GlobalLock(hdata));
-    if (ptr != nullptr) {
-      wide = ptr;
-      GlobalUnlock(hdata);
+    const SIZE_T block_bytes = GlobalSize(hdata);
+    const std::size_t max_wchars = block_bytes / sizeof(wchar_t);
+    if (max_wchars > 0U) {
+      const auto* ptr = static_cast<const wchar_t*>(GlobalLock(hdata));
+      if (ptr != nullptr) {
+        // Bounded scan up to GlobalSize/sizeof(wchar_t) (guards non-NUL
+        // blocks) and kClipboardMaxUtf8Bytes + 1 (every non-NUL wchar_t yields
+        // >= 1 UTF-8 byte, avoiding multi-MB UI-thread copies/conversions).
+        const std::size_t scan_limit = std::min<std::size_t>(
+            max_wchars, deskmate::protocol::kClipboardMaxUtf8Bytes + 1U);
+        const std::size_t wlen = ::wcsnlen(ptr, scan_limit);
+        if (wlen > deskmate::protocol::kClipboardMaxUtf8Bytes) {
+          too_large = true;
+        } else if (wlen > 0U) {
+          wide.assign(ptr, wlen);
+        }
+        GlobalUnlock(hdata);
+      }
     }
   }
   CloseClipboard();
+  if (too_large) {
+    controller_.notify_clipboard_too_large();
+    refresh_now();
+    return;
+  }
   if (!wide.empty()) {
     controller_.on_local_clipboard_text(wide_to_utf8(wide));
     refresh_now();

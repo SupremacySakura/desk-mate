@@ -59,6 +59,7 @@ class HostController {
   void set_clipboard_sync_enabled(bool enabled);
   [[nodiscard]] bool should_capture_local_clipboard() const;
   void on_local_clipboard_text(const std::string& utf8);
+  void notify_clipboard_too_large();
   void handle_remote_clipboard_text(const std::string& utf8);
   void set_audio_device_enabled(const std::string& device_id, bool enabled);
   void set_audio_mute_host(bool muted);

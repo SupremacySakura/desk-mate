@@ -14,6 +14,9 @@ namespace deskmate::windows {
 
 namespace {
 
+constexpr const char* kClipboardTooLargeToast =
+    "剪贴板文本超过 64 KB，已跳过同步";
+
 std::uint64_t monotonic_clipboard_now_ms() noexcept {
   return static_cast<std::uint64_t>(
       std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -101,6 +104,13 @@ bool HostController::should_capture_local_clipboard() const {
   return false;
 }
 
+void HostController::notify_clipboard_too_large() {
+  if (!should_capture_local_clipboard()) {
+    return;
+  }
+  show_clipboard_toast(kClipboardTooLargeToast, true);
+}
+
 void HostController::on_local_clipboard_text(const std::string& utf8) {
   if (utf8.empty() ||
       !clipboard_sync_enabled_.load(std::memory_order_acquire)) {
@@ -128,7 +138,7 @@ void HostController::on_local_clipboard_text(const std::string& utf8) {
   const auto check = clipboard_guard_.evaluate_local_change(
       utf8, monotonic_clipboard_now_ms());
   if (check.decision == deskmate::platform::ClipboardOutgoingDecision::TooLarge) {
-    show_clipboard_toast("剪贴板文本超过 64 KB，已跳过同步", true);
+    show_clipboard_toast(kClipboardTooLargeToast, true);
     return;
   }
   if (check.decision != deskmate::platform::ClipboardOutgoingDecision::Send) {

@@ -21,6 +21,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <wchar.h>
 #include <functional>
 #include <initializer_list>
 #include <optional>
