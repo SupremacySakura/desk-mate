@@ -90,6 +90,7 @@ entry/src/main/cpp/fd_byte_io.hpp               以 POLLIN 为许可的字节 I/
 - **画面安全区**：提供 **自动避让 / 对称居中 / 全屏铺满** 三档切换；在「全屏铺满」下仅清零安全区边距，仍按实际协商分辨率（`activeResolution`）等比居中显示以避免异比例拉伸。
 - **全屏性能浮窗与诊断遥测**：全屏右上角双行悬浮胶囊与诊断页实时展示 **Rx / Rd FPS**（接收/渲染帧率）、**实时丢帧率（%）**、**码率**、**USB 链路往返延迟（RTT，ms）**、**硬件解码耗时（ms）**、**协商分辨率**与**本机电量（%）**；诊断页另行列出**工作模式**（扩展副屏 / 镜像主屏 / 键盘与触控板）、**画质与码率**（当前画质档位与最高码率上限）与**主机能力**（输入能力位十六进制值 + 镜像 / 画质是否支持）。其中 `video_decoder.cpp` 按帧 PTS 统计 `OH_VideoDecoder` 输入至输出的 EMA 平均解码耗时，`device_engine.cpp` 每秒调用 `DeviceSession::request_clock_sync()` 探测链路 RTT 并在快照 JSON 中导出 `decodeAvgMs` / `linkRttMs`，ArkTS 侧通过 `@kit.BasicServicesKit` 的 `batteryInfo` 每 15 秒轮询设备电量。
 - **画质模式与最高码率上限**：在「系统设置」提供 **画质模式**（标准 / 文字清晰）与 **最高码率**（自动，或 15 / 25 / 45 / 60 / 80 Mbps 档位）两项，选择后通过 `SetStreamQuality`（`0x0D`）热更新到主机，**实时生效、无需重连**；其中 `normalizeMaxBitrateMbps()` 会把取值钳制到 `5–120 Mbps`（`0` 表示自动）。主机未回报 `kInputCapStreamQuality` 时仍会写入设置，但会提示「当前电脑端版本暂不支持实时画质切换 / 最高码率调节」。
+- **人性化故障归因与零权限诊断摘要**：首页状态卡与连接诊断页自动将链路/会话阶段映射为待授权（≥ 8 s 提示）、端口占用、Windows 缺 WinUSB、桌面端休眠恢复或仅充电线/桌面端未就绪（≥ 6 s 提示）等人话指引，诊断页支持免权限 `pasteboard.setData()` 一键 **「复制诊断摘要」**。
 
 ## 已知限制
 

@@ -609,15 +609,19 @@ export struct HomeView {
         .flexShrink(0)
 
         Column({ space: 3 }) {
-          Text(this.linkState === 'authorizing' ? '正在等待 USB 授权' : '等待设备连接')
+          Text(this.statusTitleText.length > 0
+            ? this.statusTitleText
+            : (this.linkState === 'authorizing' ? '正在等待 USB 授权' : '等待设备连接'))
             .fontSize(14.5)
             .fontWeight(FontWeight.Medium)
             .letterSpacing(-0.2)
             .fontColor($r('app.color.dm_ink'))
 
-          Text(this.linkState === 'authorizing'
-            ? '请在系统弹窗中点击允许 USB 配件连接'
-            : '使用高速 USB-C 数据线直连电脑即可开始')
+          Text(this.statusDetailText.length > 0
+            ? this.statusDetailText
+            : (this.linkState === 'authorizing'
+              ? '请在系统弹窗中点击允许 USB 配件连接'
+              : '使用高速 USB-C 数据线直连电脑即可开始'))
             .fontSize(12.5)
             .lineHeight(18)
             .fontColor($r('app.color.dm_ink_secondary'))

@@ -1,4 +1,6 @@
 #include "deskmate/clock.hpp"
+#include "deskmate/platform/aoa.hpp"
+#include "deskmate/platform/connection_diagnostics.hpp"
 #include "deskmate/platform/session_profile.hpp"
 #include "deskmate/windows/aoa_links.hpp"
 #include "deskmate/windows/capture_encoder.hpp"
@@ -2631,6 +2633,55 @@ void test_windows_synthetic_pen_win32_flag_state_machine() {
   CHECK(!cancel_steps[0].next_in_range && !cancel_steps[0].next_in_contact);
 }
 
+void test_windows_fault_diagnostics_and_vdd_resume_contract() {
+  using namespace deskmate::platform;
+  using namespace deskmate::windows;
+
+  // Aligned mobile vendor VID coverage on Windows.
+  CHECK(is_known_mobile_vendor(0x1004));
+  CHECK(is_known_mobile_vendor(0x0BB4));
+  CHECK(is_known_mobile_vendor(0x1949));
+  CHECK(is_known_mobile_vendor(0x2AE5));
+  CHECK(is_known_mobile_vendor(0x29A9));
+
+  // Windows missing WinUSB takes priority 1 with BindWinUsb action.
+  ConnectionDiagnosticSignals winusb_missing;
+  winusb_missing.platform = DiagnosticHostPlatform::Windows;
+  winusb_missing.service_running = true;
+  winusb_missing.windows_missing_winusb = true;
+  winusb_missing.has_pnp_aoa_node = true;
+  winusb_missing.occupying_processes = {"adb"};
+  const auto r1 = classify_connection_fault(winusb_missing);
+  CHECK(r1.kind == ConnectionFaultKind::WindowsMissingWinUsb);
+  CHECK(r1.action == ConnectionFaultAction::BindWinUsb);
+
+  // Port occupied on Windows maps to KillOccupiedProcess.
+  ConnectionDiagnosticSignals occupied;
+  occupied.platform = DiagnosticHostPlatform::Windows;
+  occupied.service_running = true;
+  occupied.has_enumerated_mobile_or_accessory = true;
+  occupied.occupying_processes = {"adb", "HiSuite"};
+  const auto r2 = classify_connection_fault(occupied);
+  CHECK(r2.kind == ConnectionFaultKind::PortOccupied);
+  CHECK(r2.action == ConnectionFaultAction::KillOccupiedProcess);
+  CHECK(r2.title.find("adb") != std::string::npos);
+
+  // PnP AOA node present blocks false-positive ChargingOnlyCable hint.
+  ConnectionDiagnosticSignals pnp_waiting;
+  pnp_waiting.platform = DiagnosticHostPlatform::Windows;
+  pnp_waiting.service_running = true;
+  pnp_waiting.has_pnp_aoa_node = true;
+  pnp_waiting.waiting_elapsed_ms = 12000;
+  CHECK(classify_connection_fault(pnp_waiting).kind ==
+        ConnectionFaultKind::None);
+
+  // VDD resume verification helper compiles & runs cleanly with empty monitors.
+  VirtualDisplayManager vdd;
+  std::string vdd_log;
+  const auto dropped = vdd.verify_and_recover_after_resume({}, vdd_log);
+  CHECK(dropped.empty());
+}
+
 }  // namespace
 
 int main() {
@@ -2672,6 +2723,7 @@ int main() {
   test_windows_pen_multimonitor_virtual_screen_offset_and_clamping();
   test_windows_pen_topology_change_target_update_and_state_preservation();
   test_windows_synthetic_pen_win32_flag_state_machine();
+  test_windows_fault_diagnostics_and_vdd_resume_contract();
   if (failures != 0) {
     return 1;
   }

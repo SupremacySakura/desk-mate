@@ -372,6 +372,8 @@ void StudioWindowController::request_quit() {
   KillTimer(main_hwnd_, kTimerRefreshId);
   KillTimer(main_hwnd_, kTimerCopyResetId);
   KillTimer(main_hwnd_, kTimerCaretId);
+  KillTimer(main_hwnd_, kTimerPowerResumeId);
+  KillTimer(main_hwnd_, kTimerCopySummaryResetId);
   remove_tray_icon();
   if (popover_hwnd_ != nullptr) {
     DestroyWindow(popover_hwnd_);
@@ -572,21 +574,60 @@ void StudioWindowController::paint_main() {
 float StudioWindowController::draw_diagnostics_tab(const RenderTarget& t,
                                                    float x, float y, float w) {
   const ThemePalette& p = *t.theme;
+  const float right_reserve = state_.can_retry ? 390.0F : 276.0F;
   t.draw_text("实时查看 USB AOA 链路、编码器协商与触控注入快照。",
-              D2D1::RectF(x, y + 6.0F, x + w - 260.0F, y + 28.0F),
+              D2D1::RectF(x, y + 6.0F, x + std::max(120.0F, w - right_reserve),
+                          y + 28.0F),
               f_ui_11_.Get(), p.ink_secondary);
   draw_primary_button(
       t, x + w - 136.0F, y,
-      copied_feedback_ ? "已复制到剪贴板" : "复制诊断信息", f_ui_12_.Get(),
+      copied_feedback_ ? "已复制到剪贴板" : "复制全部日志", f_ui_12_.Get(),
       [this] { copy_diagnostic(); }, 136.0F);
+  draw_secondary_button(
+      t, x + w - 268.0F, y + 1.0F,
+      copied_summary_feedback_ ? "已复制摘要" : "复制诊断摘要", f_ui_11_b_.Get(),
+      [this] {
+        const std::string text = !state_.fault_summary.empty()
+                                     ? state_.fault_summary
+                                     : controller_.diagnostic_text();
+        copy_to_clipboard(main_hwnd_, text);
+        copied_summary_feedback_ = true;
+        SetTimer(main_hwnd_, kTimerCopySummaryResetId, 1800, nullptr);
+        InvalidateRect(main_hwnd_, nullptr, FALSE);
+      },
+      124.0F);
   if (state_.can_retry) {
-    draw_secondary_button(t, x + w - 252.0F, y + 1.0F, "重新建立连接",
+    draw_secondary_button(t, x + w - 384.0F, y + 1.0F, "重新建立连接",
                           f_ui_11_b_.Get(), [this] {
                             controller_.retry();
                             refresh_now();
-                          }, 106.0F);
+                          }, 108.0F);
   }
   y += 42.0F;
+
+  if (!state_.fault_kind.empty() && state_.fault_kind != "none" &&
+      !state_.fault_title.empty()) {
+    const float msg_w = std::max(160.0F, w - 32.0F);
+    const float msg_h = std::max(
+        20.0F, std::ceil(res_.measure(state_.fault_message, f_ui_11_.Get(),
+                                      msg_w)
+                             .height));
+    const float banner_h = std::max(60.0F, 38.0F + msg_h);
+    const D2D1_RECT_F banner = D2D1::RectF(x, y, x + w, y + banner_h);
+    t.fill_round(banner, 18.0F,
+                 state_.fault_is_warning ? p.warning_wash : p.surface);
+    if (!state_.fault_is_warning) {
+      t.stroke_round(banner, 18.0F, p.hairline, 1.0F);
+    }
+    t.draw_text(state_.fault_title,
+                D2D1::RectF(x + 16.0F, y + 10.0F, x + w - 16.0F, y + 28.0F),
+                f_ui_12_b_.Get(), p.ink);
+    t.draw_text(state_.fault_message,
+                D2D1::RectF(x + 16.0F, y + 30.0F, x + w - 16.0F,
+                            y + banner_h - 8.0F),
+                f_ui_11_.Get(), p.ink_secondary);
+    y += banner_h + 12.0F;
+  }
 
   const float log_h = std::max(
       260.0F,
@@ -714,6 +755,14 @@ LRESULT StudioWindowController::handle_main_msg(HWND hwnd, UINT msg, WPARAM wp,
         copied_feedback_ = false;
         KillTimer(hwnd, kTimerCopyResetId);
         InvalidateRect(hwnd, nullptr, FALSE);
+      } else if (wp == kTimerCopySummaryResetId) {
+        copied_summary_feedback_ = false;
+        KillTimer(hwnd, kTimerCopySummaryResetId);
+        InvalidateRect(hwnd, nullptr, FALSE);
+      } else if (wp == kTimerPowerResumeId) {
+        KillTimer(hwnd, kTimerPowerResumeId);
+        controller_.handle_system_resume();
+        refresh_now();
       } else if (wp == kTimerCaretId) {
         if (editing_mirror_ && root_mode_ == RootMode::Settings &&
             settings_section_ == SettingsSection::Updates) {
@@ -1062,9 +1111,10 @@ LRESULT StudioWindowController::handle_main_msg(HWND hwnd, UINT msg, WPARAM wp,
       return 0;
     case WM_POWERBROADCAST:
       if (wp == PBT_APMSUSPEND) {
+        KillTimer(hwnd, kTimerPowerResumeId);
         controller_.handle_host_event(deskmate::protocol::HostEvent::WillSleep);
       } else if (wp == PBT_APMRESUMEAUTOMATIC || wp == PBT_APMRESUMESUSPEND) {
-        controller_.handle_system_resume();
+        SetTimer(hwnd, kTimerPowerResumeId, 1200, nullptr);
       }
       return TRUE;
     case WM_DEVICECHANGE:

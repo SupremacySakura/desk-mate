@@ -136,6 +136,8 @@ class HostController {
     std::uint32_t monitor_target_id{};
     bool owns_virtual_display{false};
     bool dpi_scale_applied{false};
+    bool awaiting_client_hello_active{false};
+    std::chrono::steady_clock::time_point awaiting_client_hello_since{};
     deskmate::protocol::WorkMode capture_work_mode{
         deskmate::protocol::WorkMode::ExtendedDisplay};
     std::uint64_t capture_quality_revision{0};
@@ -229,6 +231,8 @@ class HostController {
   std::atomic<bool> video_enabled_{true};
   std::atomic<bool> allow_input_{true};
   std::atomic<bool> screen_locked_{false};
+  std::atomic<bool> system_sleeping_{false};
+  std::chrono::steady_clock::time_point sleep_started_at_{};
   std::set<std::string> audio_target_device_ids_;
   bool audio_mute_host_{false};
   bool audio_active_{false};
@@ -282,6 +286,12 @@ class HostController {
   bool usb_conflicts_dismissed_{false};
   std::string usb_conflicts_message_;
   std::chrono::steady_clock::time_point last_conflict_scan_at_{};
+  std::chrono::steady_clock::time_point waiting_since_{};
+  bool has_enumerated_mobile_or_accessory_{false};
+  bool has_pnp_aoa_node_{false};
+  bool port_busy_error_{false};
+  std::uint32_t consecutive_aoa_protocol_failures_{0};
+  std::string suspected_non_aoa_label_;
   [[maybe_unused]] bool power_boost_active_{false};
 
   mutable std::mutex log_mutex_;

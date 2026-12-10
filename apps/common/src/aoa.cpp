@@ -40,6 +40,36 @@ bool is_aoa_hdc_candidate(std::uint16_t vendor_id,
   return vendor_id == kHdcVendorId && product_id == kHdcProductId;
 }
 
+bool is_known_mobile_vendor(std::uint16_t vendor_id) noexcept {
+  switch (vendor_id) {
+    case 0x12D1:  // Huawei / Honor (HDC / HiSuite / MTP)
+    case 0x18D1:  // Google / Android
+    case 0x04E8:  // Samsung
+    case 0x2717:  // Xiaomi
+    case 0x22D9:  // OPPO / Realme
+    case 0x2A70:  // OnePlus
+    case 0x2D95:  // vivo
+    case 0x3511:  // Honor
+    case 0x22B8:  // Motorola
+    case 0x0FCE:  // Sony
+    case 0x2970:  // ZUK / Lenovo mobile
+    case 0x2A45:  // Meizu
+    case 0x17EF:  // Lenovo
+    case 0x0B05:  // ASUS
+    case 0x19D2:  // ZTE
+    case 0x0E8D:  // MediaTek Android
+    case 0x05C6:  // Qualcomm Android
+    case 0x1004:  // LG
+    case 0x0BB4:  // HTC
+    case 0x1949:  // Amazon
+    case 0x2AE5:  // Fairphone
+    case 0x29A9:  // Smartisan
+      return true;
+    default:
+      return false;
+  }
+}
+
 std::string aoa_device_id(const AoaIdentity& identity) {
   const std::string serial = trim(identity.serial);
   if (!serial.empty()) {

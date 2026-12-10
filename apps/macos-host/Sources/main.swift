@@ -154,6 +154,8 @@ final class AppController: NSObject, NSApplicationDelegate {
     var timer: Timer?
     var keyframeTimer: Timer?
     var momentumTimer: DispatchSourceTimer?
+    var wakeDebounceWorkItem: DispatchWorkItem?
+    var systemSleeping = false
     var activityToken: NSObjectProtocol?
     var lastRawSnapshot = "{\"activeLinkCount\":0,\"links\":[],\"state\":\"starting\"}"
     var latestSnapshot: BridgeSnapshot?
@@ -364,8 +366,35 @@ final class AppController: NSObject, NSApplicationDelegate {
     }
 
     func handleDisplayWakeOrUnlock(source: String) {
-        NSLog("DeskMate: system wake/unlock event (%@), refreshing active streams", source)
+        NSLog("DeskMate: system wake/unlock event (%@), scheduling debounced recovery", source)
+        wakeDebounceWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            self?.performDebouncedWakeRecovery(source: source)
+        }
+        wakeDebounceWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: work)
+    }
+
+    private func performDebouncedWakeRecovery(source: String) {
+        wakeDebounceWorkItem = nil
+        systemSleeping = false
+        NSLog("DeskMate: running debounced system wake recovery (%@)", source)
+
+        if let bridge, serviceRunning {
+            dm_bridge_handle_system_wake(bridge)
+        }
+        Task { @MainActor in
+            await self.rearrangeAllVirtualDisplays()
+        }
         for channel in allActiveChannelsSorted() {
+            if let preferredScale = (!channel.deviceID.isEmpty ? pairedStore.preferredScalePreset(for: channel.deviceID) : nil),
+               channel.scalePreset != preferredScale {
+                channel.scalePreset = preferredScale
+                if channel.displaySession != nil {
+                    let linkID = channel.linkID
+                    Task { @MainActor in self.setScalePreset(preferredScale, for: linkID) }
+                }
+            }
             guard channel.captureWanted, videoEnabled, !channel.removedFromBridge else { continue }
             if let capture = channel.capture {
                 capture.requestKeyframe()
@@ -379,9 +408,15 @@ final class AppController: NSObject, NSApplicationDelegate {
                 }
             }
         }
+        syncWindow()
     }
 
     func handleSystemEvent(_ event: Int) {
+        if event == DM_HOST_EVENT_WILL_SLEEP {
+            wakeDebounceWorkItem?.cancel()
+            wakeDebounceWorkItem = nil
+            systemSleeping = true
+        }
         guard let bridge else { return }
         let status = dm_bridge_host_event(bridge, Int32(event))
         if status != 0 {

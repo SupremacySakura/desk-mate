@@ -105,6 +105,11 @@ extension AppController {
             if isNewDevice {
                 channel.scalePreset = pairedStore.preferredScalePreset(for: snap.deviceId)
                 channel.mirrorSourceDisplayID = pairedStore.mirrorSourceDisplayID(for: snap.deviceId)
+                if channel.displaySession != nil, channel.scalePreset != .standard {
+                    let linkID = channel.linkID
+                    let preset = channel.scalePreset
+                    Task { @MainActor in self.setScalePreset(preset, for: linkID) }
+                }
                 if let preferred = pairedStore.preferredPosition(for: snap.deviceId),
                    channel.position != preferred {
                     channel.position = preferred
@@ -300,6 +305,14 @@ extension AppController {
         view.passivelyDisconnectedDeviceIDs = passiveIDs
         view.passivelyDisconnectedDeviceNames = snapshot?.passivelyDisconnectedNames ?? []
         view.lastPassiveDisconnectError = (snapshot?.lastPassiveDisconnectError?.isEmpty == false) ? snapshot?.lastPassiveDisconnectError : nil
+        view.faultKind = snapshot?.faultKind ?? "none"
+        view.faultTitle = snapshot?.faultTitle ?? ""
+        view.faultMessage = snapshot?.faultMessage ?? ""
+        view.faultAction = snapshot?.faultAction ?? "none"
+        view.faultActionLabel = snapshot?.faultActionLabel ?? ""
+        view.faultStopCommand = snapshot?.faultStopCommand ?? ""
+        view.faultIsWarning = snapshot?.faultIsWarning ?? false
+        view.faultSummary = snapshot?.faultSummary ?? ""
         view.onlineDeviceIDs = onlineDeviceIDs.union(manualIDs).union(passiveIDs)
         view.connectedDeviceName = targetChannel?.deviceName.isEmpty == false ? targetChannel?.deviceName : nil
         view.blockedDeviceNames = snapshot?.blockedDevices ?? []
@@ -447,7 +460,9 @@ extension AppController {
                 channelDiagnostics += " captureError=\(capErr)"
             }
         }
-        view.diagnostic = "服务：\(serviceRunning ? "运行中" : "已停止")（登录启动=\(view.launchAtLogin)，自动启动=\(autoStartService)，帧率=由客户端控制）\n在线连接数：\(activeSessions.count)（已记录 \(view.pairedDevices.count) 台）\n显示来源：\(view.source)\(channelDiagnostics)\n触控：mode=\(touchInputMode.rawValue) backend=\(touchCapability.activeBackendLabel) allow=\(allowInput) ax=\(cachedAXPermission) postEvent=\(cachedPostEventPermission) totalEvents=\(totalInputs)\n\(fatalError ?? "")\n\(lastRawSnapshot)"
+        let summaryBlock = view.faultSummary.trimmingCharacters(in: .whitespacesAndNewlines)
+        view.diagnostic = (summaryBlock.isEmpty ? "" : "\(summaryBlock)\n\n") +
+            "服务：\(serviceRunning ? "运行中" : "已停止")（登录启动=\(view.launchAtLogin)，自动启动=\(autoStartService)，帧率=由客户端控制）\n在线连接数：\(activeSessions.count)（已记录 \(view.pairedDevices.count) 台）\n显示来源：\(view.source)\(channelDiagnostics)\n触控：mode=\(touchInputMode.rawValue) backend=\(touchCapability.activeBackendLabel) allow=\(allowInput) ax=\(cachedAXPermission) postEvent=\(cachedPostEventPermission) totalEvents=\(totalInputs)\n\(fatalError ?? "")\n\(lastRawSnapshot)"
 
         if windowModel.state != view {
             windowModel.state = view

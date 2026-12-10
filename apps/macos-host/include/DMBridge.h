@@ -171,6 +171,8 @@ void dm_bridge_disconnect_device(DMBridge *bridge, const char *device_id);
 void dm_bridge_disconnect_link(DMBridge *bridge, uint64_t link_id);
 /* Clears manual-disconnect hold and AOA cooldowns for device_id (or all devices if NULL/empty) and wakes discovery. */
 void dm_bridge_reconnect_device(DMBridge *bridge, const char *device_id);
+/* Clears sleep guards, stale AOA/passive disconnect state and dead link handles after wake, then triggers discovery reload/rescan. */
+void dm_bridge_handle_system_wake(DMBridge *bridge);
 /* Scans currently attached matching USB devices and returns a heap-allocated JSON array; caller must free() it. */
 char *dm_bridge_scan_devices(DMBridge *bridge);
 

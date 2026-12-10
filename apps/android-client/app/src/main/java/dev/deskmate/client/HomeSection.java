@@ -35,6 +35,8 @@ final class HomeSection {
     }
 
     private TextView heroSummaryView;
+    private TextView bannerTitleView;
+    private TextView bannerSubView;
     private ViewGroup guideCardContainer;
     private View guideBodyView;
     private TextView guideLabelView;
@@ -43,6 +45,8 @@ final class HomeSection {
 
     void clear() {
         heroSummaryView = null;
+        bannerTitleView = null;
+        bannerSubView = null;
         guideCardContainer = null;
         guideBodyView = null;
         guideLabelView = null;
@@ -127,6 +131,7 @@ final class HomeSection {
                           AccessoryLink.State linkState,
                           boolean frameReady,
                           boolean disconnected,
+                          String statusTitle,
                           String statusDetail,
                           String activeHostOs,
                           String activeCodec,
@@ -134,6 +139,12 @@ final class HomeSection {
                           String preferredCodec,
                           int fps,
                           double bitrateMbps) {
+        if (bannerTitleView != null && statusTitle != null && !statusTitle.isEmpty()) {
+            UiModels.setTextIfChanged(bannerTitleView, statusTitle);
+        }
+        if (bannerSubView != null && statusDetail != null && !statusDetail.isEmpty()) {
+            UiModels.setTextIfChanged(bannerSubView, statusDetail);
+        }
         if (heroSummaryView == null) {
             return;
         }
@@ -672,21 +683,21 @@ final class HomeSection {
 
         final LinearLayout textCol = new LinearLayout(activity);
         textCol.setOrientation(LinearLayout.VERTICAL);
-        final TextView title = new TextView(activity);
-        title.setText(authorizing ? "正在等待 USB 授权" : "等待设备连接");
-        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f);
-        title.setTypeface(Typeface.DEFAULT_BOLD);
-        title.setTextColor(palette.ink);
-        textCol.addView(title, UiModels.bottomMarginLp(activity, 3f));
+        bannerTitleView = new TextView(activity);
+        bannerTitleView.setText(authorizing ? "正在等待 USB 授权" : "等待设备连接");
+        bannerTitleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f);
+        bannerTitleView.setTypeface(Typeface.DEFAULT_BOLD);
+        bannerTitleView.setTextColor(palette.ink);
+        textCol.addView(bannerTitleView, UiModels.bottomMarginLp(activity, 3f));
 
-        final TextView sub = new TextView(activity);
-        sub.setText(authorizing
+        bannerSubView = new TextView(activity);
+        bannerSubView.setText(authorizing
             ? "请在系统弹窗中点击允许 USB 配件连接"
             : "使用高速 USB-C 数据线直连电脑即可开始");
-        sub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
-        sub.setLineSpacing(UiModels.dp(activity, 2.5f), 1.0f);
-        sub.setTextColor(palette.inkSecondary);
-        textCol.addView(sub);
+        bannerSubView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        bannerSubView.setLineSpacing(UiModels.dp(activity, 2.5f), 1.0f);
+        bannerSubView.setTextColor(palette.inkSecondary);
+        textCol.addView(bannerSubView);
         final LinearLayout.LayoutParams textLp = new LinearLayout.LayoutParams(
             0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
         textLp.rightMargin = UiModels.dp(activity, 10f);

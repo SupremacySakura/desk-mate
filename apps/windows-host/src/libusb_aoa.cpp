@@ -104,28 +104,7 @@ bool is_generic_name(const std::string& name) {
 }
 
 bool is_known_mobile_vendor(std::uint16_t vid) noexcept {
-  switch (vid) {
-    case 0x12D1:  // Huawei / Honor (HDC / HiSuite / MTP)
-    case 0x18D1:  // Google / Android
-    case 0x04E8:  // Samsung
-    case 0x2717:  // Xiaomi
-    case 0x22D9:  // OPPO / Realme
-    case 0x2A70:  // OnePlus
-    case 0x2D95:  // vivo
-    case 0x3511:  // Honor
-    case 0x22B8:  // Motorola
-    case 0x0FCE:  // Sony
-    case 0x2970:  // ZUK / Lenovo mobile
-    case 0x2A45:  // Meizu
-    case 0x17EF:  // Lenovo
-    case 0x0B05:  // ASUS
-    case 0x19D2:  // ZTE
-    case 0x0E8D:  // MediaTek Android
-    case 0x05C6:  // Qualcomm Android
-      return true;
-    default:
-      return false;
-  }
+  return deskmate::platform::is_known_mobile_vendor(vid);
 }
 
 bool has_adb_or_hdc_interface(libusb_device* device) {
@@ -421,8 +400,11 @@ void read_local_windows_host_identity(std::string& machine_id_out,
 }
 
 bool switch_to_aoa_control(libusb_device_handle* handle, std::string& error,
-                           bool& unsupported_out) {
+                           bool& unsupported_out, bool* busy_out = nullptr) {
   unsupported_out = false;
+  if (busy_out != nullptr) {
+    *busy_out = false;
+  }
   std::uint8_t protocol[2]{};
   int claimed_if = -1;
   int rc = libusb_control_transfer(
@@ -447,7 +429,11 @@ bool switch_to_aoa_control(libusb_device_handle* handle, std::string& error,
   };
 
   if (rc < 0) {
-    if (rc == LIBUSB_ERROR_NOT_SUPPORTED || rc == LIBUSB_ERROR_ACCESS) {
+    if (rc == LIBUSB_ERROR_BUSY) {
+      if (busy_out != nullptr) {
+        *busy_out = true;
+      }
+    } else if (rc == LIBUSB_ERROR_PIPE || rc == LIBUSB_ERROR_NOT_SUPPORTED) {
       unsupported_out = true;
     }
     error = "AOA GET_PROTOCOL failed: " + detail::libusb_text(rc);
@@ -458,6 +444,7 @@ bool switch_to_aoa_control(libusb_device_handle* handle, std::string& error,
       static_cast<std::uint16_t>(protocol[0]) |
       (static_cast<std::uint16_t>(protocol[1]) << 8U);
   if (version < 1) {
+    unsupported_out = true;
     error = "AOA GET_PROTOCOL returned version 0";
     release_claimed();
     return false;
@@ -744,12 +731,58 @@ bool LibusbAoaDiscovery::is_in_switch_cooldown(
   const std::string key = cooldown_key_for(candidate);
   std::lock_guard lock(cache_mutex_);
   const auto it = aoa_switch_cooldown_.find(key);
-  return it != aoa_switch_cooldown_.end() && now < it->second;
+  if (it != aoa_switch_cooldown_.end() && now < it->second) {
+    return true;
+  }
+  const auto uit = aoa_unsupported_until_.find(key);
+  return uit != aoa_unsupported_until_.end() && now < uit->second;
+}
+
+void LibusbAoaDiscovery::prune_protocol_failures(
+    const std::vector<ScannedUsbDevice>& active_devices) {
+  std::unordered_set<std::string> active_keys;
+  active_keys.reserve(active_devices.size());
+  for (const auto& d : active_devices) {
+    if (!d.in_accessory_mode) {
+      active_keys.insert(cooldown_key_for(d));
+    }
+  }
+  std::lock_guard lock(cache_mutex_);
+  for (auto it = aoa_protocol_failure_counts_.begin();
+       it != aoa_protocol_failure_counts_.end();) {
+    if (active_keys.count(it->first) == 0) {
+      aoa_unsupported_until_.erase(it->first);
+      aoa_suspected_labels_.erase(it->first);
+      it = aoa_protocol_failure_counts_.erase(it);
+    } else {
+      ++it;
+    }
+  }
+}
+
+std::pair<std::uint32_t, std::string>
+LibusbAoaDiscovery::max_protocol_failure_info() const {
+  std::lock_guard lock(cache_mutex_);
+  std::uint32_t best_count = 0;
+  std::string best_label;
+  for (const auto& [key, count] : aoa_protocol_failure_counts_) {
+    if (count > best_count) {
+      best_count = count;
+      const auto lit = aoa_suspected_labels_.find(key);
+      if (lit != aoa_suspected_labels_.end()) {
+        best_label = lit->second;
+      }
+    }
+  }
+  return {best_count, best_label};
 }
 
 void LibusbAoaDiscovery::clear_cooldowns() {
   std::lock_guard lock(cache_mutex_);
   aoa_switch_cooldown_.clear();
+  aoa_unsupported_until_.clear();
+  aoa_protocol_failure_counts_.clear();
+  aoa_suspected_labels_.clear();
 }
 
 std::vector<ScannedUsbDevice> LibusbAoaDiscovery::scan_all_devices(
@@ -878,10 +911,17 @@ std::vector<ScannedUsbDevice> LibusbAoaDiscovery::scan_all_devices(
   return deduped;
 }
 
-bool LibusbAoaDiscovery::trigger_aoa_switch(const ScannedUsbDevice& candidate,
-                                            std::string& error,
-                                            bool& driver_missing_out) {
+bool LibusbAoaDiscovery::trigger_aoa_switch(
+    const ScannedUsbDevice& candidate, std::string& error,
+    bool& driver_missing_out, bool* protocol_unsupported_out,
+    bool* port_busy_out) {
   driver_missing_out = false;
+  if (protocol_unsupported_out != nullptr) {
+    *protocol_unsupported_out = false;
+  }
+  if (port_busy_out != nullptr) {
+    *port_busy_out = false;
+  }
   if (context_ == nullptr) {
     error = "libusb context is not initialized";
     return false;
@@ -896,10 +936,12 @@ bool LibusbAoaDiscovery::trigger_aoa_switch(const ScannedUsbDevice& candidate,
   auto try_switch_with_ctx =
       [&](libusb_context* ctx, const char* backend_tag,
           bool allow_vidpid_fallback, int& open_rc_out, bool& found_out,
-          bool& unsupported_out, std::string& err_out) -> bool {
+          bool& unsupported_out, bool& busy_out,
+          std::string& err_out) -> bool {
     open_rc_out = LIBUSB_SUCCESS;
     found_out = false;
     unsupported_out = false;
+    busy_out = false;
     err_out.clear();
 
     libusb_device** devices = nullptr;
@@ -973,6 +1015,7 @@ bool LibusbAoaDiscovery::trigger_aoa_switch(const ScannedUsbDevice& candidate,
     open_rc_out = libusb_open(target, &handle);
     libusb_free_device_list(devices, 1);
     if (open_rc_out != LIBUSB_SUCCESS || handle == nullptr) {
+      busy_out = (open_rc_out == LIBUSB_ERROR_BUSY);
       err_out = "libusb_open failed: " + detail::libusb_text(open_rc_out);
       return false;
     }
@@ -994,7 +1037,8 @@ bool LibusbAoaDiscovery::trigger_aoa_switch(const ScannedUsbDevice& candidate,
       }
     }
 
-    const bool ok = switch_to_aoa_control(handle, err_out, unsupported_out);
+    const bool ok =
+        switch_to_aoa_control(handle, err_out, unsupported_out, &busy_out);
     libusb_close(handle);
     if (ok) {
       remember_pre_switch_identity(enriched, key);
@@ -1014,8 +1058,13 @@ bool LibusbAoaDiscovery::trigger_aoa_switch(const ScannedUsbDevice& candidate,
   int open_rc = LIBUSB_SUCCESS;
   bool found = false;
   bool unsupported = false;
+  bool busy = false;
   if (try_switch_with_ctx(context_, "WinUSB", /*allow_vidpid_fallback=*/false,
-                          open_rc, found, unsupported, error)) {
+                          open_rc, found, unsupported, busy, error)) {
+    std::lock_guard lock(cache_mutex_);
+    aoa_unsupported_until_.erase(key);
+    aoa_protocol_failure_counts_.erase(key);
+    aoa_suspected_labels_.erase(key);
     return true;
   }
   if (!found) {
@@ -1031,7 +1080,7 @@ bool LibusbAoaDiscovery::trigger_aoa_switch(const ScannedUsbDevice& candidate,
   //    without USB debugging, whose Windows function driver is active/prob=0).
   //    UsbDk assigns different bus numbers than WinUSB, so allow matching by
   //    VID:PID (+ port suffix) across backends.
-  if ((is_driver_open_error(open_rc) || unsupported) && using_usbdk_) {
+  if (!busy && (is_driver_open_error(open_rc) || unsupported) && using_usbdk_) {
     libusb_context* usbdk_ctx = nullptr;
     if (libusb_init(&usbdk_ctx) == LIBUSB_SUCCESS && usbdk_ctx != nullptr) {
       if (libusb_set_option(usbdk_ctx, LIBUSB_OPTION_USE_USBDK) ==
@@ -1039,12 +1088,17 @@ bool LibusbAoaDiscovery::trigger_aoa_switch(const ScannedUsbDevice& candidate,
         int usbdk_open_rc = LIBUSB_SUCCESS;
         bool usbdk_found = false;
         bool usbdk_unsupported = false;
+        bool usbdk_busy = false;
         std::string usbdk_err;
         const bool ok = try_switch_with_ctx(
             usbdk_ctx, "UsbDk", /*allow_vidpid_fallback=*/true, usbdk_open_rc,
-            usbdk_found, usbdk_unsupported, usbdk_err);
+            usbdk_found, usbdk_unsupported, usbdk_busy, usbdk_err);
         libusb_exit(usbdk_ctx);
         if (ok) {
+          std::lock_guard lock(cache_mutex_);
+          aoa_unsupported_until_.erase(key);
+          aoa_protocol_failure_counts_.erase(key);
+          aoa_suspected_labels_.erase(key);
           return true;
         }
         if (!usbdk_err.empty()) {
@@ -1052,12 +1106,23 @@ bool LibusbAoaDiscovery::trigger_aoa_switch(const ScannedUsbDevice& candidate,
         }
         open_rc = usbdk_open_rc;
         unsupported = usbdk_unsupported;
+        busy = busy || usbdk_busy;
       } else {
         libusb_exit(usbdk_ctx);
       }
     }
   }
 #endif
+
+  if (busy) {
+    if (port_busy_out != nullptr) {
+      *port_busy_out = true;
+    }
+    std::lock_guard lock(cache_mutex_);
+    aoa_switch_cooldown_[key] =
+        std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    return false;
+  }
 
   if (is_driver_open_error(open_rc)) {
     driver_missing_out = true;
@@ -1068,22 +1133,42 @@ bool LibusbAoaDiscovery::trigger_aoa_switch(const ScannedUsbDevice& candidate,
         std::chrono::steady_clock::now() + std::chrono::seconds(3);
     return false;
   }
+
   if (unsupported) {
-    driver_missing_out = true;
+    if (protocol_unsupported_out != nullptr) {
+      *protocol_unsupported_out = true;
+    }
+    char vid_pid[24]{};
+    std::snprintf(vid_pid, sizeof(vid_pid), "%04x:%04x", candidate.vendor_id,
+                  candidate.product_id);
+    const std::string dev_name =
+        deskmate::platform::aoa_display_name(candidate.identity);
+    const std::string label =
+        (dev_name.empty() ? std::string("USB 移动设备") : dev_name) + " (" +
+        vid_pid + ")";
+    std::lock_guard lock(cache_mutex_);
+    const std::uint32_t failures = ++aoa_protocol_failure_counts_[key];
+    aoa_suspected_labels_[key] = label;
+    const auto backoff = (failures < 2) ? std::chrono::milliseconds(1500)
+                                        : std::chrono::seconds(30);
+    aoa_unsupported_until_[key] = std::chrono::steady_clock::now() + backoff;
+    return false;
   }
-  const auto backoff = (error.find("LIBUSB_ERROR_PIPE") != std::string::npos)
-                           ? std::chrono::seconds(15)
-                           : std::chrono::seconds(2);
+
   std::lock_guard lock(cache_mutex_);
-  aoa_switch_cooldown_[key] = std::chrono::steady_clock::now() + backoff;
+  aoa_switch_cooldown_[key] =
+      std::chrono::steady_clock::now() + std::chrono::seconds(2);
   return false;
 }
 
 std::unique_ptr<LinkTransport> LibusbAoaDiscovery::open_accessory(
     const ScannedUsbDevice& accessory, std::string& error,
     bool& driver_missing_out,
-    deskmate::platform::AoaIdentity* resolved_identity) {
+    deskmate::platform::AoaIdentity* resolved_identity, bool* port_busy_out) {
   driver_missing_out = false;
+  if (port_busy_out != nullptr) {
+    *port_busy_out = false;
+  }
   // Use a dedicated libusb_context for each streaming transport so discovery
   // scans (libusb_get_device_list / SetupAPI walks) on context_ never stall
   // the transport's async Bulk OUT event loop.
@@ -1165,8 +1250,14 @@ std::unique_ptr<LinkTransport> LibusbAoaDiscovery::open_accessory(
   libusb_free_device_list(devices, 1);
   if (open_rc != LIBUSB_SUCCESS || handle == nullptr) {
     close_transport_ctx();
-    if (open_rc == LIBUSB_ERROR_NOT_SUPPORTED ||
-        open_rc == LIBUSB_ERROR_ACCESS || open_rc == LIBUSB_ERROR_NOT_FOUND) {
+    if (open_rc == LIBUSB_ERROR_BUSY) {
+      if (port_busy_out != nullptr) {
+        *port_busy_out = true;
+      }
+      error = "AOA accessory (" + vid_pid + ") BUSY: 接口被其他软件占用";
+    } else if (open_rc == LIBUSB_ERROR_NOT_SUPPORTED ||
+               open_rc == LIBUSB_ERROR_ACCESS ||
+               open_rc == LIBUSB_ERROR_NOT_FOUND) {
       if (!in_pnp_grace()) {
         driver_missing_out = true;
       }
@@ -1224,8 +1315,16 @@ std::unique_ptr<LinkTransport> LibusbAoaDiscovery::open_accessory(
   if (claim != LIBUSB_SUCCESS) {
     libusb_close(handle);
     close_transport_ctx();
-    if (claim == LIBUSB_ERROR_NOT_SUPPORTED || claim == LIBUSB_ERROR_ACCESS ||
-        claim == LIBUSB_ERROR_NOT_FOUND) {
+    if (claim == LIBUSB_ERROR_BUSY) {
+      if (port_busy_out != nullptr) {
+        *port_busy_out = true;
+      }
+      error = "AOA interface (" + vid_pid +
+              " if=" + std::to_string(pair.interface_number) +
+              ") BUSY: 接口被其他软件占用";
+    } else if (claim == LIBUSB_ERROR_NOT_SUPPORTED ||
+               claim == LIBUSB_ERROR_ACCESS ||
+               claim == LIBUSB_ERROR_NOT_FOUND) {
       if (!in_pnp_grace()) {
         driver_missing_out = true;
       }
@@ -1411,16 +1510,27 @@ std::vector<ScannedUsbDevice> LibusbAoaDiscovery::scan_all_devices(
 
 bool LibusbAoaDiscovery::trigger_aoa_switch(const ScannedUsbDevice&,
                                             std::string& error,
-                                            bool& driver_missing_out) {
+                                            bool& driver_missing_out,
+                                            bool* protocol_unsupported_out,
+                                            bool* port_busy_out) {
   driver_missing_out = false;
+  if (protocol_unsupported_out != nullptr) {
+    *protocol_unsupported_out = false;
+  }
+  if (port_busy_out != nullptr) {
+    *port_busy_out = false;
+  }
   error = last_error_;
   return false;
 }
 
 std::unique_ptr<LinkTransport> LibusbAoaDiscovery::open_accessory(
     const ScannedUsbDevice&, std::string& error, bool& driver_missing_out,
-    deskmate::platform::AoaIdentity*) {
+    deskmate::platform::AoaIdentity*, bool* port_busy_out) {
   driver_missing_out = false;
+  if (port_busy_out != nullptr) {
+    *port_busy_out = false;
+  }
   error = last_error_;
   return nullptr;
 }
@@ -1437,6 +1547,14 @@ bool LibusbAoaDiscovery::is_accessory_present(
 
 bool LibusbAoaDiscovery::is_in_switch_cooldown(const ScannedUsbDevice&) const {
   return false;
+}
+
+void LibusbAoaDiscovery::prune_protocol_failures(
+    const std::vector<ScannedUsbDevice>&) {}
+
+std::pair<std::uint32_t, std::string>
+LibusbAoaDiscovery::max_protocol_failure_info() const {
+  return {0, {}};
 }
 
 void LibusbAoaDiscovery::clear_cooldowns() {}

@@ -545,6 +545,16 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
                     link->session->peer_platform()));
             {
               std::lock_guard snap_lock(link->snapshot_mutex);
+              const auto hello_now = std::chrono::steady_clock::now();
+              if (snap_state == "awaiting_client_hello") {
+                if (!link->awaiting_client_hello_active) {
+                  link->awaiting_client_hello_active = true;
+                  link->awaiting_client_hello_since = hello_now;
+                }
+              } else if (snap_state != "starting" && snap_state != "idle") {
+                link->awaiting_client_hello_active = false;
+                link->awaiting_client_hello_since = {};
+              }
               link->cached_state = std::move(snap_state);
               link->cached_negotiated = std::move(snap_negotiated);
               link->cached_client_platform = std::move(snap_platform);
@@ -677,6 +687,7 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
     }
 
     if (stopped) {
+      link->clear_error();
       break;
     }
     if (disconnected_by_policy) {
@@ -924,6 +935,17 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
       start_session(link);
       wait_stop_or_link(link, std::chrono::milliseconds(200));
       continue;
+    }
+
+    const bool is_system_sleep =
+        (failure_code.has_value() &&
+         *failure_code == deskmate::protocol::SessionFailure::SystemSleep) ||
+        bridge->system_sleeping.load();
+    if (is_system_sleep) {
+      link->clear_error();
+      link->log("[link " + std::to_string(link->link_id) +
+                "] session stopped for system sleep");
+      break;
     }
 
     const std::string passive_reason =

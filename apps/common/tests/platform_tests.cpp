@@ -1,5 +1,6 @@
 #include "deskmate/platform/annex_b.hpp"
 #include "deskmate/platform/aoa.hpp"
+#include "deskmate/platform/connection_diagnostics.hpp"
 #include "deskmate/platform/input_frames.hpp"
 #include "deskmate/platform/session_profile.hpp"
 
@@ -275,6 +276,156 @@ void test_aoa_host_identity_formatting() {
   CHECK(((desc_zh.size() - prefix_len) % 3U) == 0U);
 }
 
+void test_known_mobile_vendor_coverage() {
+  using namespace deskmate::platform;
+  CHECK(is_known_mobile_vendor(0x12D1));  // Huawei / Honor
+  CHECK(is_known_mobile_vendor(0x18D1));  // Google
+  CHECK(is_known_mobile_vendor(0x1004));  // LG
+  CHECK(is_known_mobile_vendor(0x0BB4));  // HTC
+  CHECK(is_known_mobile_vendor(0x1949));  // Amazon
+  CHECK(is_known_mobile_vendor(0x2AE5));  // Fairphone
+  CHECK(is_known_mobile_vendor(0x29A9));  // Smartisan
+  CHECK(!is_known_mobile_vendor(0x05AC)); // Apple
+  CHECK(!is_known_mobile_vendor(0x046D)); // Logitech
+}
+
+void test_connection_diagnostics_guards_and_all_five_classes() {
+  using namespace deskmate::platform;
+
+  // Stopped service or sleeping or active streaming -> None.
+  {
+    ConnectionDiagnosticSignals s;
+    s.platform = DiagnosticHostPlatform::Windows;
+    s.service_running = false;
+    s.windows_missing_winusb = true;
+    CHECK(classify_connection_fault(s).kind == ConnectionFaultKind::None);
+
+    s.service_running = true;
+    s.has_active_streaming_session = true;
+    s.port_busy_error = true;
+    s.in_awaiting_client_hello = true;
+    s.awaiting_client_hello_ms = 20000;
+    CHECK(classify_connection_fault(s).kind == ConnectionFaultKind::None);
+
+    s.has_active_streaming_session = false;
+    s.has_healthy_active_session = true;
+    CHECK(classify_connection_fault(s).kind == ConnectionFaultKind::None);
+
+    s.has_healthy_active_session = false;
+    s.system_sleeping = true;
+    CHECK(classify_connection_fault(s).kind == ConnectionFaultKind::None);
+  }
+
+  // Priority 1 (Windows): WindowsMissingWinUsb beats PortOccupied / AuthPending / NonAoa.
+  {
+    ConnectionDiagnosticSignals s;
+    s.platform = DiagnosticHostPlatform::Windows;
+    s.service_running = true;
+    s.windows_missing_winusb = true;
+    s.port_busy_error = true;
+    s.in_awaiting_client_hello = true;
+    s.awaiting_client_hello_ms = 12000;
+    const auto r = classify_connection_fault(s);
+    CHECK(r.kind == ConnectionFaultKind::WindowsMissingWinUsb);
+    CHECK(r.action == ConnectionFaultAction::BindWinUsb);
+    CHECK(r.is_warning);
+    CHECK(r.kind_id == std::string("windows_missing_winusb"));
+    CHECK(r.diagnostic_summary.find("WindowsMissingWinUsb: true") != std::string::npos);
+
+    // On macOS, windows_missing_winusb is never emitted.
+    s.platform = DiagnosticHostPlatform::MacOS;
+    CHECK(classify_connection_fault(s).kind == ConnectionFaultKind::PortOccupied);
+  }
+
+  // Priority 2: PortOccupied (Windows vs macOS actions & stop_command).
+  {
+    ConnectionDiagnosticSignals s;
+    s.platform = DiagnosticHostPlatform::MacOS;
+    s.service_running = true;
+    s.has_enumerated_mobile_or_accessory = true;
+    s.occupying_processes = {"adb", "hdc"};
+    s.in_awaiting_client_hello = true;
+    s.awaiting_client_hello_ms = 15000;
+    s.consecutive_aoa_protocol_failures = 3;
+    const auto mac_res = classify_connection_fault(s);
+    CHECK(mac_res.kind == ConnectionFaultKind::PortOccupied);
+    CHECK(mac_res.action == ConnectionFaultAction::CopyStopCommand);
+    CHECK(mac_res.stop_command == "adb kill-server && hdc kill");
+    CHECK(mac_res.title.find("adb") != std::string::npos);
+    CHECK(mac_res.title.find("hdc") != std::string::npos);
+
+    s.platform = DiagnosticHostPlatform::Windows;
+    const auto win_res = classify_connection_fault(s);
+    CHECK(win_res.kind == ConnectionFaultKind::PortOccupied);
+    CHECK(win_res.action == ConnectionFaultAction::KillOccupiedProcess);
+    CHECK(win_res.stop_command.empty());
+  }
+
+  // Priority 3: DeviceAuthPending (>= 8000ms threshold).
+  {
+    ConnectionDiagnosticSignals s;
+    s.platform = DiagnosticHostPlatform::MacOS;
+    s.service_running = true;
+    s.in_awaiting_client_hello = true;
+    s.awaiting_client_hello_ms = 7999;
+    s.waiting_elapsed_ms = 10000;
+    CHECK(classify_connection_fault(s).kind == ConnectionFaultKind::None);
+
+    s.awaiting_client_hello_ms = 8000;
+    const auto auth = classify_connection_fault(s);
+    CHECK(auth.kind == ConnectionFaultKind::DeviceAuthPending);
+    CHECK(auth.action == ConnectionFaultAction::RetryReconnect);
+    CHECK(auth.is_warning);
+    CHECK(auth.message.find("8 秒") != std::string::npos);
+  }
+
+  // Priority 4: SuspectedNonAoa (>= 2 failures threshold).
+  {
+    ConnectionDiagnosticSignals s;
+    s.platform = DiagnosticHostPlatform::Windows;
+    s.service_running = true;
+    s.has_enumerated_mobile_or_accessory = true;
+    s.consecutive_aoa_protocol_failures = 1;
+    s.suspected_device_label = "Xiaomi Phone (2717:ff48)";
+    CHECK(classify_connection_fault(s).kind == ConnectionFaultKind::None);
+
+    s.consecutive_aoa_protocol_failures = 2;
+    const auto non_aoa = classify_connection_fault(s);
+    CHECK(non_aoa.kind == ConnectionFaultKind::SuspectedNonAoa);
+    CHECK(non_aoa.action == ConnectionFaultAction::CopyDiagnostic);
+    CHECK(non_aoa.is_warning);
+    CHECK(non_aoa.message.find("Xiaomi Phone (2717:ff48)") != std::string::npos);
+    CHECK(non_aoa.diagnostic_summary.find("SuspectedDevice: Xiaomi Phone (2717:ff48)") !=
+          std::string::npos);
+  }
+
+  // Priority 5: ChargingOnlyCable (>= 6000ms grace period & manual/blocked/PnP guards).
+  {
+    ConnectionDiagnosticSignals s;
+    s.platform = DiagnosticHostPlatform::MacOS;
+    s.service_running = true;
+    s.waiting_elapsed_ms = 5999;
+    CHECK(classify_connection_fault(s).kind == ConnectionFaultKind::None);
+
+    s.waiting_elapsed_ms = 6000;
+    const auto cable = classify_connection_fault(s);
+    CHECK(cable.kind == ConnectionFaultKind::ChargingOnlyCable);
+    CHECK(cable.action == ConnectionFaultAction::RetryReconnect);
+    CHECK(!cable.is_warning);
+
+    s.has_blocked_device = true;
+    CHECK(classify_connection_fault(s).kind == ConnectionFaultKind::None);
+    s.has_blocked_device = false;
+
+    s.has_manually_disconnected_device = true;
+    CHECK(classify_connection_fault(s).kind == ConnectionFaultKind::None);
+    s.has_manually_disconnected_device = false;
+
+    s.has_pnp_aoa_node = true;
+    CHECK(classify_connection_fault(s).kind == ConnectionFaultKind::None);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -287,6 +438,8 @@ int main() {
   test_annex_b_parameter_set_collection();
   test_avcc_conversion_to_annex_b();
   test_aoa_host_identity_formatting();
+  test_known_mobile_vendor_coverage();
+  test_connection_diagnostics_guards_and_all_five_classes();
   if (failures != 0) {
     std::fprintf(stderr, "%d platform test(s) failed\n", failures);
     return 1;

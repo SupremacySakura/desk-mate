@@ -253,6 +253,13 @@ struct HostUiState {
   std::string vdd_backend_name;
   std::string vdd_status_detail;
   bool can_retry{false};
+  std::string fault_kind{"none"};
+  std::string fault_title;
+  std::string fault_message;
+  std::string fault_action{"none"};
+  std::string fault_action_label;
+  bool fault_is_warning{false};
+  std::string fault_summary;
   UpdateUiState update;
   std::string diagnostic;
   std::vector<std::string> recent_logs;

@@ -978,6 +978,12 @@ void HostController::notify_device_change() {
 
 void HostController::handle_host_event(deskmate::protocol::HostEvent event) {
   if (event == deskmate::protocol::HostEvent::WillSleep) {
+    system_sleeping_.store(true, std::memory_order_release);
+    {
+      std::lock_guard lock(mutex_);
+      sleep_started_at_ = std::chrono::steady_clock::now();
+    }
+    notify_device_change();
     stop_audio_capture();
   }
   std::vector<std::shared_ptr<LinkChannel>> list;
@@ -1030,8 +1036,99 @@ void HostController::handle_screen_lock_changed(bool locked) {
 }
 
 void HostController::handle_system_resume() {
+  system_sleeping_.store(false, std::memory_order_release);
   screen_locked_.store(false, std::memory_order_release);
-  append_log("[system] 系统从休眠恢复，唤醒 USB 扫描并刷新活跃采集");
+  append_log("[system] 系统从休眠唤醒，清理休眠缓存并重建虚拟屏/USB 状态");
+  std::vector<std::shared_ptr<LinkChannel>> standby_to_wake;
+  {
+    std::lock_guard lock(mutex_);
+    sleep_started_at_ = {};
+    passively_disconnected_reasons_.clear();
+    discovery_error_.clear();
+    waiting_since_ = {};
+    port_busy_error_ = false;
+    driver_missing_ = false;
+    candidate_driver_missing_ = false;
+    driver_hint_.clear();
+    consecutive_aoa_protocol_failures_ = 0;
+    suspected_non_aoa_label_.clear();
+    standby_to_wake = standby_channels_;
+  }
+  if (discovery_ != nullptr) {
+    discovery_->clear_cooldowns();
+  }
+  discovery_reload_requested_.store(true, std::memory_order_release);
+  for (auto& ch : standby_to_wake) {
+    ch->reconnect_requested.store(true, std::memory_order_release);
+    wake_channel(ch);
+  }
+
+  invalidate_vdd_status();
+  auto monitors = enumerate_monitors();
+  std::string vdd_log;
+  const auto dropped_links = vdd_.verify_and_recover_after_resume(monitors, vdd_log);
+  if (!vdd_log.empty()) {
+    append_log("[vdd] 唤醒自检: " + vdd_log);
+  }
+  if (!dropped_links.empty()) {
+    std::vector<std::shared_ptr<LinkChannel>> dropped_channels;
+    {
+      std::lock_guard lock(mutex_);
+      for (const std::uint64_t lid : dropped_links) {
+        auto it = channels_.find(lid);
+        if (it != channels_.end()) {
+          auto& ch = it->second;
+          ch->owns_virtual_display = false;
+          ch->monitor_handle = 0;
+          ch->monitor_display_id = 0;
+          ch->monitor_adapter_low = 0;
+          ch->monitor_adapter_high = 0;
+          ch->monitor_target_id = 0;
+          ch->monitor_device_name.clear();
+          ch->dpi_scale_applied = false;
+          ch->capture_dirty.store(true, std::memory_order_release);
+          ch->capture_force_restart.store(true, std::memory_order_release);
+          dropped_channels.push_back(ch);
+        }
+      }
+    }
+    for (auto& ch : dropped_channels) {
+      stop_capture_for_channel(ch);
+      request_capture_sync(ch, true);
+    }
+  }
+
+  struct ScaleRestore {
+    std::uintptr_t monitor_handle;
+    DisplayScalePreset preset;
+    int percent;
+  };
+  std::vector<ScaleRestore> scale_restores;
+  {
+    std::lock_guard lock(mutex_);
+    refresh_monitors_locked();
+    for (auto& [id, ch] : channels_) {
+      (void)id;
+      if (ch->owns_virtual_display && ch->monitor_handle != 0 &&
+          ch->capture_work_mode ==
+              deskmate::protocol::WorkMode::ExtendedDisplay) {
+        scale_restores.push_back(
+            {ch->monitor_handle, ch->scale_preset, ch->scale_percent});
+      }
+    }
+  }
+  rearrange_monitors();
+  for (const auto& item : scale_restores) {
+    std::string dpi_log;
+    if (item.percent > 0) {
+      (void)vdd_.apply_dpi_scale_percent(item.monitor_handle, item.percent,
+                                         dpi_log);
+    } else if (item.preset != DisplayScalePreset::Standard) {
+      (void)vdd_.apply_dpi_scale_preset(item.monitor_handle, item.preset,
+                                        dpi_log);
+    }
+  }
+
   notify_device_change();
   refresh_active_captures_after_resume("power_resume");
   sync_audio_capture();

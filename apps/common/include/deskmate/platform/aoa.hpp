@@ -23,6 +23,7 @@ inline constexpr std::uint8_t kAoaStart = 53;
                                     std::uint16_t product_id) noexcept;
 [[nodiscard]] bool is_aoa_hdc_candidate(std::uint16_t vendor_id,
                                         std::uint16_t product_id) noexcept;
+[[nodiscard]] bool is_known_mobile_vendor(std::uint16_t vendor_id) noexcept;
 
 struct AoaIdentity {
   std::uint8_t bus{};

@@ -18,7 +18,16 @@ extension HostWindow {
                         .buttonStyle(StudioSecondaryButtonStyle())
                 }
 
-                Button(model.copiedDiagnostics ? "已复制到剪贴板" : "复制诊断信息") {
+                Button(model.copiedFaultSummary ? "已复制摘要" : "复制诊断摘要") {
+                    copyText(diagnosticSummaryText)
+                    model.copiedFaultSummary = true
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) {
+                        model.copiedFaultSummary = false
+                    }
+                }
+                .buttonStyle(StudioSecondaryButtonStyle())
+
+                Button(model.copiedDiagnostics ? "已复制到剪贴板" : "复制全部日志") {
                     copy()
                     model.copiedDiagnostics = true
                     DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) {
@@ -26,6 +35,42 @@ extension HostWindow {
                     }
                 }
                 .buttonStyle(StudioPrimaryButtonStyle())
+            }
+
+            if state.faultKind != "none" && !state.faultTitle.isEmpty {
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(state.faultTitle)
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(StudioPalette.ink)
+                        Text(state.faultMessage)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(StudioPalette.inkSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 8)
+                    if state.faultAction == "copy_stop_command" && !state.faultStopCommand.isEmpty {
+                        Button(model.copiedFaultStopCommand ? "已复制命令" : "复制停服命令") {
+                            copyText(state.faultStopCommand)
+                            model.copiedFaultStopCommand = true
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) {
+                                model.copiedFaultStopCommand = false
+                            }
+                        }
+                        .buttonStyle(StudioSecondaryButtonStyle())
+                        .fixedSize()
+                    }
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .background(
+                    RoundedRectangle(cornerRadius: StudioPalette.cardRadius, style: .continuous)
+                        .fill(state.faultIsWarning ? StudioPalette.warningWash : StudioPalette.cardSurface)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: StudioPalette.cardRadius, style: .continuous)
+                        .stroke(state.faultIsWarning ? Color.clear : StudioPalette.hairline, lineWidth: 1.0)
+                )
             }
 
             ScrollView(.vertical, showsIndicators: true) {
@@ -44,6 +89,14 @@ extension HostWindow {
                     .stroke(StudioPalette.hairline, lineWidth: 1.0)
             )
         }
+    }
+
+    private var diagnosticSummaryText: String {
+        let trimmed = state.faultSummary.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            return trimmed
+        }
+        return diagnosticText
     }
 
     private var diagnosticText: String {

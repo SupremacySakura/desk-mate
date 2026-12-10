@@ -243,6 +243,60 @@ extension HostWindow {
                 RoundedRectangle(cornerRadius: StudioPalette.cardRadius, style: .continuous)
                     .fill(StudioPalette.warningWash)
             )
+        } else if !missingScreen && !missingInput && state.faultKind != "none" && !state.faultTitle.isEmpty {
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(state.faultTitle)
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(StudioPalette.ink)
+                    Text(state.faultMessage)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(StudioPalette.inkSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 10)
+                HStack(spacing: 8) {
+                    if state.faultAction == "copy_stop_command" && !state.faultStopCommand.isEmpty {
+                        Button(model.copiedFaultStopCommand ? "已复制命令" : (state.faultActionLabel.isEmpty ? "复制停服命令" : state.faultActionLabel)) {
+                            copyText(state.faultStopCommand)
+                            model.copiedFaultStopCommand = true
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) {
+                                model.copiedFaultStopCommand = false
+                            }
+                        }
+                        .buttonStyle(StudioPrimaryButtonStyle())
+                        .fixedSize()
+                        Button("重试") { retry() }
+                            .buttonStyle(StudioSecondaryButtonStyle())
+                            .fixedSize()
+                    } else if state.faultAction == "copy_diagnostic" {
+                        Button(model.copiedFaultSummary ? "已复制摘要" : "复制诊断摘要") {
+                            let summary = state.faultSummary.isEmpty ? state.diagnostic : state.faultSummary
+                            copyText(summary)
+                            model.copiedFaultSummary = true
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) {
+                                model.copiedFaultSummary = false
+                            }
+                        }
+                        .buttonStyle(StudioPrimaryButtonStyle())
+                        .fixedSize()
+                    } else {
+                        Button(state.faultActionLabel.isEmpty ? "重新连接" : state.faultActionLabel) { retry() }
+                            .buttonStyle(StudioPrimaryButtonStyle())
+                            .fixedSize()
+                    }
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+            .background(
+                RoundedRectangle(cornerRadius: StudioPalette.cardRadius, style: .continuous)
+                    .fill(state.faultIsWarning ? StudioPalette.warningWash : StudioPalette.cardSurface)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: StudioPalette.cardRadius, style: .continuous)
+                    .stroke(state.faultIsWarning ? Color.clear : StudioPalette.hairline, lineWidth: 1.0)
+            )
         } else if missingScreen || missingInput || state.canRetry {
             HStack(spacing: 12) {
                 VStack(alignment: .leading, spacing: 2) {

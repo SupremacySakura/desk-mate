@@ -63,6 +63,7 @@ struct HostWindow: View {
     let renameDevice: (String, String) -> Void
     let removeDevice: (String) -> Void
     let copyDeviceID: (String) -> Void
+    let copyText: (String) -> Void
     let checkForUpdates: () -> Void
     let installUpdate: () -> Void
     let setAutoCheckUpdates: (Bool) -> Void

@@ -185,6 +185,8 @@ class VirtualDisplayManager {
   [[nodiscard]] std::uintptr_t refresh_link_monitor(
       std::uint64_t link_id, const std::vector<MonitorInfo>& monitors,
       std::string* out_device_name = nullptr) const;
+  std::vector<std::uint64_t> verify_and_recover_after_resume(
+      const std::vector<MonitorInfo>& monitors, std::string& log_out);
 
  private:
   struct ManagedDisplay {

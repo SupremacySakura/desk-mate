@@ -3,6 +3,7 @@
 #include "DMBridge.h"
 
 #include "deskmate/clock.hpp"
+#include "deskmate/platform/connection_diagnostics.hpp"
 #include "deskmate/protocol.hpp"
 #include "deskmate/session.hpp"
 
@@ -225,7 +226,9 @@ void merge_expected_identity(UsbDeviceIdentity &target,
                              const UsbDeviceIdentity &expected);
 bool trigger_aoa_switch(DMBridge *bridge, libusb_device *candidate_device,
                         const UsbDeviceIdentity &identity, std::string &error,
-                        bool &unsupported_out, bool &open_failed_out);
+                        bool &unsupported_out, bool &open_failed_out,
+                        bool &busy_out);
+std::vector<std::string> detect_occupying_processes();
 void reap_finished_links(DMBridge *bridge);
 void attach_accessory_link(DMBridge *bridge, libusb_device *device,
                            const libusb_device_descriptor &desc,
@@ -302,6 +305,8 @@ struct DeviceLink : public std::enable_shared_from_this<DeviceLink> {
   bool active_device_valid{false};
   std::uint8_t active_bus{0};
   std::uint8_t active_address{0};
+  bool awaiting_client_hello_active{false};
+  std::chrono::steady_clock::time_point awaiting_client_hello_since{};
 
   std::thread worker;
   std::atomic<bool> stop_requested{false};
@@ -394,6 +399,8 @@ struct DMBridge {
   std::condition_variable discovery_cv;
   bool discovery_wakeup{false};
   std::atomic<bool> stop_requested{false};
+  std::atomic<bool> system_sleeping{false};
+  std::atomic<bool> discovery_reload_requested{false};
   std::atomic<bool> auto_match_resolution{false};
   std::atomic<bool> mirror_available{true};
 
@@ -413,7 +420,9 @@ struct DMBridge {
       aoa_switch_cooldown;
   std::unordered_map<std::string, std::chrono::steady_clock::time_point>
       aoa_unsupported_until;
+  std::unordered_map<std::string, std::uint32_t> aoa_protocol_failure_counts;
   std::unordered_map<std::string, TimedIdentity> expected_identity_by_port;
+  std::chrono::steady_clock::time_point sleep_started_at{};
 
   std::mutex snapshot_mutex;
   bool blocked_device_present{false};
@@ -425,6 +434,13 @@ struct DMBridge {
   std::vector<std::string> passively_disconnected_device_names;
   std::string last_passive_disconnect_error;
   std::string last_standby_status;
+  std::chrono::steady_clock::time_point waiting_since{};
+  bool has_enumerated_mobile_or_accessory{false};
+  bool port_busy_error{false};
+  std::vector<std::string> occupying_processes;
+  std::uint32_t consecutive_aoa_protocol_failures{0};
+  std::string suspected_non_aoa_label;
+  std::chrono::steady_clock::time_point last_conflict_scan_at{};
 
   std::mutex error_mutex;
   std::string discovery_error;

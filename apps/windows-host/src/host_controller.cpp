@@ -1,6 +1,8 @@
 #include "deskmate/windows/host_controller.hpp"
 #include "deskmate/windows/host_session.hpp"
 
+#include "deskmate/platform/connection_diagnostics.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -648,12 +650,38 @@ HostUiState HostController::snapshot_ui_state() {
   bool any_input_wanted = false;
   std::string any_capture_error = dry_run_error_;
 
+  const auto diag_now = std::chrono::steady_clock::now();
+  bool has_active_streaming = false;
+  bool has_healthy_active = false;
+  bool in_awaiting_hello = false;
+  std::int64_t awaiting_hello_ms = 0;
+
   for (const auto& ch : sorted) {
     const auto stats = ch->session->stats();
     const std::string st(
         deskmate::protocol::session_state_name(ch->session->state()));
     const bool is_streaming =
         (st == "streaming" && video_enabled_ && ch->capture != nullptr);
+    if (is_streaming) {
+      has_active_streaming = true;
+      has_healthy_active = true;
+    } else if (st == "awaiting_ready" || st == "awaiting_committed" ||
+               st == "negotiating" || st == "paused") {
+      has_healthy_active = true;
+    }
+    if (ch->awaiting_client_hello_active &&
+        (st == "awaiting_client_hello" || st == "starting" || st == "idle")) {
+      in_awaiting_hello = true;
+      if (ch->awaiting_client_hello_since.time_since_epoch().count() > 0) {
+        const auto elapsed =
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                diag_now - ch->awaiting_client_hello_since)
+                .count();
+        if (elapsed > awaiting_hello_ms) {
+          awaiting_hello_ms = elapsed;
+        }
+      }
+    }
     const std::string err =
         !ch->capture_error.empty() ? ch->capture_error : ch->last_error;
     if (!ch->capture_error.empty() && any_capture_error.empty()) {
@@ -962,6 +990,86 @@ HostUiState HostController::snapshot_ui_state() {
   }
 
   view.diagnostic = build_diagnostic_locked();
+
+  {
+    deskmate::platform::ConnectionDiagnosticSignals diag_signals;
+    diag_signals.platform =
+        deskmate::platform::DiagnosticHostPlatform::Windows;
+    diag_signals.service_running = service_running_;
+    diag_signals.dry_run = options_.dry_run;
+    diag_signals.system_sleeping =
+        system_sleeping_.load(std::memory_order_acquire);
+    diag_signals.has_active_streaming_session = has_active_streaming;
+    diag_signals.has_healthy_active_session = has_healthy_active;
+    diag_signals.has_blocked_device = !view.blocked_device_names.empty();
+    diag_signals.has_manually_disconnected_device =
+        !view.manually_disconnected_device_ids.empty();
+    diag_signals.in_awaiting_client_hello = in_awaiting_hello;
+    diag_signals.awaiting_client_hello_ms = awaiting_hello_ms;
+    if (waiting_since_.time_since_epoch().count() > 0) {
+      diag_signals.waiting_elapsed_ms =
+          std::chrono::duration_cast<std::chrono::milliseconds>(diag_now -
+                                                                waiting_since_)
+              .count();
+    }
+    diag_signals.has_enumerated_mobile_or_accessory =
+        has_enumerated_mobile_or_accessory_;
+    diag_signals.has_pnp_aoa_node = has_pnp_aoa_node_;
+    diag_signals.windows_missing_winusb =
+        view.driver_missing && !view.candidate_driver_missing;
+    diag_signals.port_busy_error = port_busy_error_;
+    for (const auto& c : usb_conflicts_) {
+      if (!c.process_name.empty()) {
+        diag_signals.occupying_processes.push_back(c.process_name);
+      }
+    }
+    diag_signals.consecutive_aoa_protocol_failures =
+        consecutive_aoa_protocol_failures_;
+    diag_signals.suspected_device_label = suspected_non_aoa_label_;
+    diag_signals.active_device_label = view.connected_device_name;
+    diag_signals.last_usb_error = discovery_error_;
+
+    const auto fault =
+        deskmate::platform::classify_connection_fault(diag_signals);
+    view.fault_kind = fault.kind_id;
+    view.fault_title = fault.title;
+    view.fault_message = fault.message;
+    switch (fault.action) {
+      case deskmate::platform::ConnectionFaultAction::None:
+        view.fault_action = "none";
+        break;
+      case deskmate::platform::ConnectionFaultAction::RetryReconnect:
+        view.fault_action = "retry_reconnect";
+        break;
+      case deskmate::platform::ConnectionFaultAction::CopyStopCommand:
+        view.fault_action = "copy_stop_command";
+        break;
+      case deskmate::platform::ConnectionFaultAction::KillOccupiedProcess:
+        view.fault_action = "kill_occupied_process";
+        break;
+      case deskmate::platform::ConnectionFaultAction::BindWinUsb:
+        view.fault_action = "bind_winusb";
+        break;
+      case deskmate::platform::ConnectionFaultAction::CopyDiagnostic:
+        view.fault_action = "copy_diagnostic";
+        break;
+    }
+    view.fault_action_label = fault.action_label;
+    view.fault_is_warning = fault.is_warning;
+    view.fault_summary = fault.diagnostic_summary;
+    if (fault.kind ==
+            deskmate::platform::ConnectionFaultKind::PortOccupied ||
+        fault.kind ==
+            deskmate::platform::ConnectionFaultKind::DeviceAuthPending ||
+        fault.kind ==
+            deskmate::platform::ConnectionFaultKind::ChargingOnlyCable) {
+      view.can_retry = true;
+    }
+    if (!view.fault_summary.empty()) {
+      view.diagnostic = view.fault_summary + "\n" + view.diagnostic;
+    }
+  }
+
   view.update = updater_.snapshot();
   {
     std::lock_guard llock(log_mutex_);
