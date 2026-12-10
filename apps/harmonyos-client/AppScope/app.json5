@@ -2,8 +2,8 @@
   "app": {
     "bundleName": "com.supremacy.deskmate",
     "vendor": "SupremacySakura",
-    "versionCode": 1018000,
-    "versionName": "1.18.0",
+    "versionCode": 1018001,
+    "versionName": "1.18.1",
     "buildVersion": "1",
     "icon": "$media:app_icon",
     "label": "$string:app_name"
