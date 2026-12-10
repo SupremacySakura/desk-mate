@@ -23,6 +23,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <limits>
@@ -2953,6 +2954,174 @@ void test_windows_clipboard_sync_session_and_loop_guard() {
   device.stop();
 }
 
+void test_hdr_wcg_color_pipeline_and_tone_mapping() {
+  using namespace deskmate::windows;
+
+  // SDR white-level decoding: 1000 = 80 nits, 3000 = 240 nits, invalid/zero
+  // clamps safely into [80, 1000].
+  CHECK(std::abs(sdr_white_level_nits_from_raw(0U) - 80.0F) < 1e-4F);
+  CHECK(std::abs(sdr_white_level_nits_from_raw(500U) - 80.0F) < 1e-4F);
+  CHECK(std::abs(sdr_white_level_nits_from_raw(1000U) - 80.0F) < 1e-4F);
+  CHECK(std::abs(sdr_white_level_nits_from_raw(2500U) - 200.0F) < 1e-4F);
+  CHECK(std::abs(sdr_white_level_nits_from_raw(3000U) - 240.0F) < 1e-4F);
+  CHECK(std::abs(sdr_white_level_nits_from_raw(20000U) - 1000.0F) < 1e-4F);
+
+  // Format + DXGI_COLOR_SPACE_TYPE classification.
+  constexpr std::uint32_t kFmtFp16 = 10U;
+  constexpr std::uint32_t kFmtR10G10B10A2 = 24U;
+  constexpr std::uint32_t kFmtBgra8 = 87U;
+  constexpr std::uint32_t kCsG22P709 = 0U;
+  constexpr std::uint32_t kCsG10P709 = 1U;
+  constexpr std::uint32_t kCsG2084P2020 = 12U;
+  constexpr std::uint32_t kCsG22P2020 = 17U;
+
+  CHECK(classify_capture_transfer_mode(kFmtFp16, kCsG2084P2020) ==
+        CaptureTransferMode::ScRgbLinear);
+  CHECK(classify_capture_transfer_mode(kFmtFp16, kCsG22P709) ==
+        CaptureTransferMode::ScRgbLinear);
+  CHECK(classify_capture_transfer_mode(kFmtR10G10B10A2, kCsG2084P2020) ==
+        CaptureTransferMode::Pq2020);
+  CHECK(classify_capture_transfer_mode(kFmtR10G10B10A2, kCsG22P2020) ==
+        CaptureTransferMode::Sdr2020);
+  CHECK(classify_capture_transfer_mode(kFmtR10G10B10A2, kCsG22P709) ==
+        CaptureTransferMode::SdrSrgb);
+  CHECK(classify_capture_transfer_mode(kFmtBgra8, kCsG22P709) ==
+        CaptureTransferMode::SdrSrgb);
+  CHECK(classify_capture_transfer_mode(kFmtBgra8, kCsG2084P2020) ==
+        CaptureTransferMode::Pq2020);
+  CHECK(classify_capture_transfer_mode(kFmtBgra8, kCsG10P709) ==
+        CaptureTransferMode::ScRgbLinear);
+
+  // Distinguish HDR (G2084_P2020 or >85 nits SDR white) from ACM SDR (80 nits).
+  CHECK(should_apply_hdr_tonemap(CaptureTransferMode::ScRgbLinear, kCsG2084P2020,
+                                 true, 80.0F));
+  CHECK(should_apply_hdr_tonemap(CaptureTransferMode::ScRgbLinear, kCsG10P709,
+                                 true, 240.0F));
+  CHECK(!should_apply_hdr_tonemap(CaptureTransferMode::ScRgbLinear, kCsG22P709,
+                                  true, 80.0F));
+  CHECK(should_apply_hdr_tonemap(CaptureTransferMode::Pq2020, kCsG2084P2020,
+                                 true, 80.0F));
+  CHECK(!should_apply_hdr_tonemap(CaptureTransferMode::SdrSrgb, kCsG22P709,
+                                  false, 80.0F));
+
+  // sRGB <-> linear round trip.
+  for (int i = 0; i <= 20; ++i) {
+    const float srgb = static_cast<float>(i) / 20.0F;
+    const float rt = linear_to_srgb_channel(srgb_to_linear_channel(srgb));
+    CHECK(std::abs(rt - srgb) < 1e-4F);
+  }
+
+  // ST.2084 PQ EOTF reference points.
+  CHECK(std::abs(pq_to_linear_nits(0.0F)) < 1e-6F);
+  CHECK(std::abs(pq_to_linear_nits(0.5080784F) - 100.0F) < 0.5F);
+  CHECK(std::abs(pq_to_linear_nits(0.5806889F) - 203.0F) < 0.5F);
+  CHECK(std::abs(pq_to_linear_nits(0.7518271F) - 1000.0F) < 1.0F);
+  CHECK(std::abs(pq_to_linear_nits(1.0F) - 10000.0F) < 1.0F);
+
+  // BT.2020 -> BT.709 D65 white preservation.
+  const auto w709 = bt2020_to_bt709_linear(1.0F, 1.0F, 1.0F);
+  CHECK(std::abs(w709[0] - 1.0F) < 1e-4F);
+  CHECK(std::abs(w709[1] - 1.0F) < 1e-4F);
+  CHECK(std::abs(w709[2] - 1.0F) < 1e-4F);
+
+  // Shoulder tone-mapper: exact identity up to 0.85, hue-preserving roll-off
+  // above 0.85, safe clamping on negative/NaN inputs.
+  const auto mid = tonemap_hdr_linear_rgb(0.5F, 0.25F, 0.1F, true);
+  CHECK(std::abs(mid[0] - 0.5F) < 1e-6F);
+  CHECK(std::abs(mid[1] - 0.25F) < 1e-6F);
+  CHECK(std::abs(mid[2] - 0.1F) < 1e-6F);
+
+  const auto sdr_w = tonemap_hdr_linear_rgb(1.0F, 1.0F, 1.0F, true);
+  const auto hdr_w = tonemap_hdr_linear_rgb(4.0F, 4.0F, 4.0F, true);
+  CHECK(sdr_w[0] > 0.90F && sdr_w[0] < 0.96F);
+  CHECK(hdr_w[0] > sdr_w[0] && hdr_w[0] <= 1.0F);
+
+  const auto colored_hdr = tonemap_hdr_linear_rgb(2.0F, 1.0F, 0.5F, true);
+  CHECK(std::abs(colored_hdr[0] / colored_hdr[1] - 2.0F) < 1e-4F);
+  CHECK(std::abs(colored_hdr[1] / colored_hdr[2] - 2.0F) < 1e-4F);
+
+  const auto nan_clamped =
+      tonemap_hdr_linear_rgb(-0.5F, std::numeric_limits<float>::quiet_NaN(),
+                             2.0F, false);
+  CHECK(nan_clamped[0] == 0.0F && nan_clamped[1] == 0.0F &&
+        nan_clamped[2] == 1.0F);
+
+  // FP16 decoding.
+  CHECK(fp16_to_float(0x0000U) == 0.0F);
+  CHECK(std::abs(fp16_to_float(0x3800U) - 0.5F) < 1e-6F);
+  CHECK(std::abs(fp16_to_float(0x3C00U) - 1.0F) < 1e-6F);
+  CHECK(std::abs(fp16_to_float(0x4200U) - 3.0F) < 1e-6F);
+  CHECK(std::abs(fp16_to_float(0xBC00U) + 1.0F) < 1e-6F);
+  CHECK(fp16_to_float(0x7C00U) == 0.0F);  // +Inf -> 0
+  CHECK(fp16_to_float(0x7E00U) == 0.0F);  // NaN -> 0
+
+  // scRGB FP16 -> NV12 BT.709 limited at 240 nits SDR white:
+  // Pixel value 3.0f (= 240 nits) represents SDR white, NOT 3x clipped blow-out,
+  // and pixel value 0.0f stays limited black Y=16, UV=128.
+  auto make_fp16_row = [](std::uint16_t r, std::uint16_t g, std::uint16_t b) {
+    std::vector<std::uint8_t> buf(2 * 2 * 8, 0U);
+    for (int i = 0; i < 4; ++i) {
+      const std::uint16_t px[4] = {r, g, b, 0x3C00U};
+      std::memcpy(buf.data() + static_cast<std::size_t>(i) * 8U, px,
+                  sizeof(px));
+    }
+    return buf;
+  };
+  std::vector<std::uint8_t> nv12;
+  const auto fp16_black = make_fp16_row(0x0000U, 0x0000U, 0x0000U);
+  convert_scrgb_fp16_to_nv12_bt709_limited(fp16_black.data(), 16, 2, 2, 2, 2,
+                                           240.0F, true, nv12);
+  CHECK(nv12.size() == 6U);
+  CHECK(nv12[0] == 16U && nv12[4] == 128U && nv12[5] == 128U);
+
+  // Mid-gray at 240 nits: linear 0.214 * 3.0 = 0.642 -> FP16 ~0.642 (0x3922).
+  // After dividing by 3.0, linear 0.214 -> sRGB ~127 -> BT.709 Y ~ 125 (not
+  // washed out toward 200+!).
+  const auto fp16_midgray = make_fp16_row(0x3922U, 0x3922U, 0x3922U);
+  convert_scrgb_fp16_to_nv12_bt709_limited(fp16_midgray.data(), 16, 2, 2, 2, 2,
+                                           240.0F, true, nv12);
+  CHECK(nv12[0] >= 120U && nv12[0] <= 132U);
+  CHECK(nv12[4] == 128U && nv12[5] == 128U);
+
+  // SDR white (3.0f = 0x4200 at 240 nits) stays bright white without overflow.
+  const auto fp16_sdr_white = make_fp16_row(0x4200U, 0x4200U, 0x4200U);
+  convert_scrgb_fp16_to_nv12_bt709_limited(fp16_sdr_white.data(), 16, 2, 2, 2,
+                                           2, 240.0F, true, nv12);
+  CHECK(nv12[0] >= 225U && nv12[0] <= 235U);
+  CHECK(nv12[4] == 128U && nv12[5] == 128U);
+
+  // R10G10B10A2 PQ2020 -> NV12 BT.709 limited stays in studio range.
+  auto pack_r10g10b10a2 = [](std::uint32_t r, std::uint32_t g, std::uint32_t b) {
+    return (3U << 30U) | ((b & 0x3FFU) << 20U) | ((g & 0x3FFU) << 10U) |
+           (r & 0x3FFU);
+  };
+  const std::uint32_t pq_mid_q =
+      static_cast<std::uint32_t>(std::lround(0.5806889F * 1023.0F));  // ~203 nits
+  const std::uint32_t pq_px = pack_r10g10b10a2(pq_mid_q, pq_mid_q, pq_mid_q);
+  std::uint32_t pq_buf[4]{pq_px, pq_px, pq_px, pq_px};
+  convert_r10g10b10a2_to_nv12_bt709_limited(
+      reinterpret_cast<const std::uint8_t*>(pq_buf), 8, 2, 2, 2, 2,
+      CaptureTransferMode::Pq2020, 200.0F, true, nv12);
+  CHECK(nv12[0] >= 220U && nv12[0] <= 235U);
+  CHECK(nv12[4] == 128U && nv12[5] == 128U);
+
+  // Bilinear downscale in BGRA->NV12 keeps BT.709 limited bounds.
+  std::vector<std::uint8_t> src4x4(4 * 4 * 4, 0U);
+  for (int i = 0; i < 16; ++i) {
+    src4x4[i * 4 + 0] = 200U;
+    src4x4[i * 4 + 1] = 150U;
+    src4x4[i * 4 + 2] = 100U;
+    src4x4[i * 4 + 3] = 255U;
+  }
+  convert_bgra_to_nv12_bt709_limited(src4x4.data(), 16, 4, 4, 2, 2, nv12);
+  CHECK(nv12.size() == 6U);
+  for (int i = 0; i < 4; ++i) {
+    CHECK(nv12[i] >= 16U && nv12[i] <= 235U);
+  }
+  CHECK(nv12[4] >= 16U && nv12[4] <= 240U);
+  CHECK(nv12[5] >= 16U && nv12[5] <= 240U);
+}
+
 }  // namespace
 
 int main() {
@@ -2997,6 +3166,7 @@ int main() {
   test_windows_fault_diagnostics_and_vdd_resume_contract();
   test_installer_path_matching_registry_keys_and_apply_update_cli();
   test_windows_clipboard_sync_session_and_loop_guard();
+  test_hdr_wcg_color_pipeline_and_tone_mapping();
   if (failures != 0) {
     return 1;
   }
