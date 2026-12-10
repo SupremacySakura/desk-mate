@@ -893,6 +893,10 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
       continue;
     }
 
+    const bool is_system_sleep =
+        (failure_code.has_value() &&
+         *failure_code == deskmate::protocol::SessionFailure::SystemSleep) ||
+        bridge->system_sleeping.load();
     const bool device_answered = link->rx_bytes.load() > link_rx_start;
     const bool same_link_restart =
         link->handle != nullptr && failure_code.has_value() &&
@@ -902,7 +906,7 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
         same_link_restart && !device_answered &&
         *failure_code != deskmate::protocol::SessionFailure::PeerReconnect;
 
-    if (same_link_restart) {
+    if (!is_system_sleep && same_link_restart) {
       std::uint8_t bus = 0;
       std::uint8_t address = 0;
       {
@@ -937,10 +941,6 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
       continue;
     }
 
-    const bool is_system_sleep =
-        (failure_code.has_value() &&
-         *failure_code == deskmate::protocol::SessionFailure::SystemSleep) ||
-        bridge->system_sleeping.load();
     if (is_system_sleep) {
       link->clear_error();
       link->log("[link " + std::to_string(link->link_id) +

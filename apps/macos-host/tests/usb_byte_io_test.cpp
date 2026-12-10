@@ -727,8 +727,32 @@ bool test_system_sleep_wake_and_connection_diagnostics() {
   }
   dm_bridge_handle_system_wake(bridge);
   if (bridge->system_sleeping.load() ||
+      !bridge->wake_recovery_pending.load() ||
       !bridge->discovery_reload_requested.load()) {
-    std::fprintf(stderr, "FAIL handle_system_wake did not clear sleep or schedule discovery reload\n");
+    std::fprintf(stderr, "FAIL handle_system_wake did not clear sleep or schedule worker recovery/reload\n");
+    dm_bridge_destroy(bridge);
+    return false;
+  }
+
+  // Non-mobile peripherals (e.g. HID mouse/keyboard/hub) carrying a mobile vendor
+  // VID must be excluded from switch candidates so ChargingOnlyCable is not masked.
+  const deskmate::macos_bridge::InterfaceInfo hid_iface[] = {
+      {.interface_number = 0, .cls = 0x03, .sub_cls = 0x01, .proto = 0x02}};
+  const deskmate::macos_bridge::InterfaceInfo hub_iface[] = {
+      {.interface_number = 0, .cls = 0x09, .sub_cls = 0x00, .proto = 0x00}};
+  if (deskmate::macos_bridge::is_aoa_switch_candidate_info(
+          0x17EF, 0x608D, 0x00, hid_iface) ||
+      deskmate::macos_bridge::is_aoa_switch_candidate_info(
+          0x04E8, 0x9999, 0x09, hub_iface)) {
+    std::fprintf(stderr, "FAIL non-mobile HID/Hub peripheral with mobile VID should be excluded\n");
+    dm_bridge_destroy(bridge);
+    return false;
+  }
+  const deskmate::macos_bridge::InterfaceInfo mtp_iface[] = {
+      {.interface_number = 0, .cls = 0x06, .sub_cls = 0x01, .proto = 0x01}};
+  if (!deskmate::macos_bridge::is_aoa_switch_candidate_info(
+          0x18D1, 0x4EE1, 0x00, mtp_iface)) {
+    std::fprintf(stderr, "FAIL mobile MTP candidate with known VID should be accepted\n");
     dm_bridge_destroy(bridge);
     return false;
   }

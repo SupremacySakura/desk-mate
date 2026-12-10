@@ -662,14 +662,42 @@ void discovery_main(DMBridge *bridge) {
       }
     }
 
-    if (bridge->discovery_reload_requested.exchange(false)) {
+    if (bridge->wake_recovery_pending.exchange(false)) {
+      if (bridge->context != nullptr) {
+        const auto active_for_wake = snapshot_links(bridge);
+        for (const auto &link : active_for_wake) {
+          std::uint8_t bus = 0;
+          std::uint8_t addr = 0;
+          bool valid = false;
+          {
+            std::lock_guard snap_lock(link->snapshot_mutex);
+            valid = link->active_device_valid;
+            bus = link->active_bus;
+            addr = link->active_address;
+          }
+          if (valid && !is_accessory_present_at(bridge->context, bus, addr)) {
+            link->log("[link " + std::to_string(link->link_id) +
+                      "] retiring absent USB handle after system wake");
+            link->stop_requested.store(true);
+            {
+              std::lock_guard vlock(link->video_mutex);
+              link->rx_wakeup = true;
+            }
+            link->wake_cv.notify_all();
+          }
+        }
+      }
+      reap_finished_links(bridge);
+    }
+
+    if (bridge->discovery_reload_requested.load()) {
       bool safe_to_reload = false;
       {
         std::lock_guard lock(bridge->links_mutex);
         safe_to_reload =
             bridge->links.empty() && bridge->standby_links.empty();
       }
-      if (safe_to_reload) {
+      if (safe_to_reload && bridge->discovery_reload_requested.exchange(false)) {
         if (bridge->context != nullptr) {
           libusb_exit(bridge->context);
           bridge->context = nullptr;
@@ -778,13 +806,10 @@ void discovery_main(DMBridge *bridge) {
       const bool accessory = is_accessory_device(dev, desc);
       const bool switch_candidate =
           !accessory && is_aoa_switch_candidate(dev, desc);
-      if (accessory || switch_candidate ||
-          deskmate::macos_bridge::is_known_mobile_vendor(desc.idVendor)) {
-        saw_mobile_or_accessory = true;
-      }
       if (!accessory && !switch_candidate) {
         continue;
       }
+      saw_mobile_or_accessory = true;
       const std::uint8_t bus = libusb_get_bus_number(dev);
       const std::uint8_t addr = libusb_get_device_address(dev);
       const std::uint16_t key = static_cast<std::uint16_t>((bus << 8) | addr);

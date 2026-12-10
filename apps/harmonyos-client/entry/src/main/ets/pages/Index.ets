@@ -1599,6 +1599,10 @@ struct Index {
     this.clearAutoRotateTimer();
     this.clearDisplayGestureGateTimer();
     this.clearDisplayGestureToastTimer();
+    if (this.copiedDiagnosticTimer !== -1) {
+      clearTimeout(this.copiedDiagnosticTimer);
+      this.copiedDiagnosticTimer = -1;
+    }
     this.displayGestureToastVisible = false;
     this.clearKeyboardReconnectState();
     this.backgroundAudioKeeper.dispose(this.resolveAbilityContext());

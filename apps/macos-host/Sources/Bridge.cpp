@@ -1289,7 +1289,6 @@ void dm_bridge_handle_system_wake(DMBridge *bridge) {
     return;
   }
   bridge->log("[bridge] handling system wake recovery");
-  bridge->system_sleeping.store(false);
   {
     std::lock_guard lock(bridge->device_policy_mutex);
     bridge->sleep_started_at = {};
@@ -1319,28 +1318,9 @@ void dm_bridge_handle_system_wake(DMBridge *bridge) {
   }
 
   for (const auto &link : links_copy) {
-    bool io_failed = false;
     if (link->io != nullptr && link->io->is_in_failed()) {
-      io_failed = true;
-    }
-    bool present = true;
-    if (bridge->context != nullptr) {
-      std::uint8_t bus = 0;
-      std::uint8_t addr = 0;
-      bool valid = false;
-      {
-        std::lock_guard snap_lock(link->snapshot_mutex);
-        valid = link->active_device_valid;
-        bus = link->active_bus;
-        addr = link->active_address;
-      }
-      if (valid) {
-        present = is_accessory_present_at(bridge->context, bus, addr);
-      }
-    }
-    if (io_failed || !present) {
       link->log("[link " + std::to_string(link->link_id) +
-                "] retiring stale USB handle after system wake");
+                "] retiring failed USB handle after system wake");
       link->stop_requested.store(true);
       {
         std::lock_guard vlock(link->video_mutex);
@@ -1359,9 +1339,12 @@ void dm_bridge_handle_system_wake(DMBridge *bridge) {
     link->wake_cv.notify_all();
   }
 
-  if (links_copy.empty() && standby_copy.empty()) {
-    bridge->discovery_reload_requested.store(true);
-  }
+  // Defer presence probing (`is_accessory_present_at`), stale link retirement,
+  // and `libusb_context` reload strictly to `discovery_worker`, the sole owner
+  // of `bridge->context`, before clearing `system_sleeping`.
+  bridge->wake_recovery_pending.store(true);
+  bridge->discovery_reload_requested.store(true);
+  bridge->system_sleeping.store(false);
   {
     std::lock_guard lock(bridge->discovery_mutex);
     bridge->discovery_wakeup = true;

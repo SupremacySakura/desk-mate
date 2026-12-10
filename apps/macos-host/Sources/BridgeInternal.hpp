@@ -400,6 +400,7 @@ struct DMBridge {
   bool discovery_wakeup{false};
   std::atomic<bool> stop_requested{false};
   std::atomic<bool> system_sleeping{false};
+  std::atomic<bool> wake_recovery_pending{false};
   std::atomic<bool> discovery_reload_requested{false};
   std::atomic<bool> auto_match_resolution{false};
   std::atomic<bool> mirror_available{true};

@@ -131,15 +131,16 @@ void HostController::discovery_loop() {
       continue;
     }
 
-    if (discovery_reload_requested_.exchange(false,
-                                             std::memory_order_acq_rel) &&
+    if (discovery_reload_requested_.load(std::memory_order_acquire) &&
         !has_active_channels) {
       bool standby_empty = false;
       {
         std::lock_guard lock(mutex_);
         standby_empty = standby_channels_.empty();
       }
-      if (standby_empty) {
+      if (standby_empty &&
+          discovery_reload_requested_.exchange(false,
+                                               std::memory_order_acq_rel)) {
         auto reloaded = std::make_unique<LibusbAoaDiscovery>();
         reloaded->set_log_callback([this](std::string msg) { append_log(msg); });
         if (reloaded->initialized()) {
@@ -782,10 +783,14 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
       }
       const auto fail_code = ch->session->failure();
       const std::string fail_reason = ch->session->failure_reason();
+      const bool is_system_sleep =
+          (fail_code.has_value() &&
+           *fail_code == deskmate::protocol::SessionFailure::SystemSleep) ||
+          system_sleeping_.load(std::memory_order_acquire);
       const bool device_answered =
           ch->session->rx_bytes() > handshake_rx_baseline;
       const bool same_link_restart =
-          fail_code.has_value() &&
+          !is_system_sleep && fail_code.has_value() &&
           deskmate::protocol::should_restart_session_on_same_link(
               *fail_code, device_answered) &&
           discovery_ != nullptr &&
@@ -833,10 +838,6 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
         full_err += " (" + terr + ")";
       }
       const auto end_stats = ch->session->stats();
-      const bool is_system_sleep =
-          (fail_code.has_value() &&
-           *fail_code == deskmate::protocol::SessionFailure::SystemSleep) ||
-          system_sleeping_.load(std::memory_order_acquire);
       std::uint64_t end_captured = 0;
       std::uint64_t end_encoded = 0;
       std::uint64_t end_cap_dropped = 0;
