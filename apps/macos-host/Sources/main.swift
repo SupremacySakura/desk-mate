@@ -115,6 +115,7 @@ final class AppController: NSObject, NSApplicationDelegate {
     var displayPosition: DisplayPosition = .right
     var videoEnabled = true
     var allowInput = true
+    var clipboardSyncEnabled = true
     var audioTargetDeviceIDs: Set<String> = []
     var audioMuteHost = false
     var audioError: String? = nil
@@ -136,6 +137,7 @@ final class AppController: NSObject, NSApplicationDelegate {
     static let autoVirtualPreference = "autoVirtualDisplay"
     static let positionPreference = "virtualDisplayPosition"
     static let inputPreference = "allowReverseInput"
+    static let clipboardSyncPreference = "clipboardSyncEnabled"
     static let audioTargetsPreference = "audioTargetDeviceIDs"
     static let audioMuteHostPreference = "audioMuteHost"
     static let touchModePreference = "touchInputMode"
@@ -155,6 +157,7 @@ final class AppController: NSObject, NSApplicationDelegate {
     var keyframeTimer: Timer?
     var momentumTimer: DispatchSourceTimer?
     var wakeDebounceWorkItem: DispatchWorkItem?
+    var clipboardToastDismissWorkItem: DispatchWorkItem?
     var systemSleeping = false
     var activityToken: NSObjectProtocol?
     var lastRawSnapshot = "{\"activeLinkCount\":0,\"links\":[],\"state\":\"starting\"}"
@@ -190,6 +193,11 @@ final class AppController: NSObject, NSApplicationDelegate {
             self.allowInput = UserDefaults.standard.bool(forKey: Self.inputPreference)
         } else {
             self.allowInput = true
+        }
+        if UserDefaults.standard.object(forKey: Self.clipboardSyncPreference) != nil {
+            self.clipboardSyncEnabled = UserDefaults.standard.bool(forKey: Self.clipboardSyncPreference)
+        } else {
+            self.clipboardSyncEnabled = true
         }
         if let savedAudioTargets = UserDefaults.standard.stringArray(forKey: Self.audioTargetsPreference) {
             self.audioTargetDeviceIDs = Set(savedAudioTargets)
@@ -247,6 +255,9 @@ final class AppController: NSObject, NSApplicationDelegate {
         if !options.dryRun { observeSystemEvents() }
         updateManager.onChange = { [weak self] _ in
             self?.syncWindow()
+        }
+        ClipboardSyncCoordinator.shared.onToast = { [weak self] message, isWarning in
+            self?.showClipboardToast(message, isWarning: isWarning)
         }
         if !options.dryRun && updateManager.autoCheckEnabled {
             DispatchQueue.main.asyncAfter(deadline: .now() + 4.0) { [weak self] in
@@ -416,6 +427,7 @@ final class AppController: NSObject, NSApplicationDelegate {
             wakeDebounceWorkItem?.cancel()
             wakeDebounceWorkItem = nil
             systemSleeping = true
+            syncClipboardSyncCoordinator()
         }
         guard let bridge else { return }
         let status = dm_bridge_host_event(bridge, Int32(event))
@@ -424,6 +436,9 @@ final class AppController: NSObject, NSApplicationDelegate {
         }
         if event == DM_HOST_EVENT_WILL_SLEEP {
             stopAudioCapture()
+        ClipboardSyncCoordinator.shared.stop()
+        clipboardToastDismissWorkItem?.cancel()
+        clipboardToastDismissWorkItem = nil
             for channel in channels.values {
                 channel.captureWanted = false
                 stopCapture(for: channel, destroyAutoDisplay: true, immediate: true)
@@ -439,6 +454,9 @@ final class AppController: NSObject, NSApplicationDelegate {
         guard !terminationPending else { return .terminateLater }
         terminationPending = true
         stopAudioCapture()
+        ClipboardSyncCoordinator.shared.stop()
+        clipboardToastDismissWorkItem?.cancel()
+        clipboardToastDismissWorkItem = nil
         if let activityToken {
             ProcessInfo.processInfo.endActivity(activityToken)
             self.activityToken = nil
@@ -487,6 +505,7 @@ final class AppController: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        ClipboardSyncCoordinator.shared.stop()
         let allChannels = Array(channels.values) + (dryRunChannel.map { [$0] } ?? [])
         for channel in allChannels {
             channel.displaySession?.destroy()

@@ -40,6 +40,7 @@ constexpr UINT_PTR kTimerCopyResetId = 2;
 constexpr UINT_PTR kTimerCaretId = 3;
 constexpr UINT_PTR kTimerPowerResumeId = 4;
 constexpr UINT_PTR kTimerCopySummaryResetId = 5;
+constexpr UINT_PTR kTimerClipboardToastId = 6;
 constexpr int kEditRenameId = 4001;
 
 constexpr UINT kCmdTrayShow = 1001;
@@ -291,6 +292,9 @@ class StudioWindowController {
   bool handle_mirror_keydown(WPARAM wp);
   bool handle_mirror_char(WPARAM wp);
   void copy_diagnostic();
+  void handle_clipboard_update();
+  void sync_clipboard_toast_state();
+  void draw_clipboard_toast(const RenderTarget& t, float win_w, float win_h);
   void refresh_now();
   void request_quit();
   bool ensure_main_rt();
@@ -363,6 +367,10 @@ class StudioWindowController {
   bool quitting_{false};
   bool copied_feedback_{false};
   bool copied_summary_feedback_{false};
+  bool clipboard_listener_added_{false};
+  std::uint64_t last_clipboard_toast_seq_{0};
+  std::string active_clipboard_toast_text_;
+  bool active_clipboard_toast_warning_{false};
 
   std::optional<DeviceMenuState> open_device_menu_;
   D2D1_RECT_F open_menu_panel_rect_{};

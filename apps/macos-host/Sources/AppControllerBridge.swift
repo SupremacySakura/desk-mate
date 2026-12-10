@@ -61,6 +61,7 @@ extension AppController {
         channel.lastBridgeLinkSnapshot = snap
         channel.bridgeState = snap.state
         channel.negotiated = snap.negotiated
+        channel.clipboardSyncNegotiated = snap.clipboardSyncNegotiated ?? false
         channel.bridgeError = snap.error
         channel.inputEvents = snap.inputEvents
         channel.txBytes = snap.txBytes
@@ -183,6 +184,7 @@ extension AppController {
         } else if selectedLinkID == nil {
             self.selectedLinkID = channels.keys.sorted().first
         }
+        syncClipboardSyncCoordinator()
     }
 
     func channelStatusSummary(for channel: DeviceChannel) -> (title: String, guidance: String, badge: String, linked: Bool, streaming: Bool) {
@@ -268,6 +270,7 @@ extension AppController {
         view.inputPermission = cachedInputPermission
         view.videoEnabled = videoEnabled
         view.inputEnabled = allowInput && view.inputPermission
+        view.clipboardSyncEnabled = clipboardSyncEnabled
         view.audioTargetDeviceIDs = audioTargetDeviceIDs
         view.audioMuteHost = audioMuteHost
         view.audioActive = audioPipeline?.isRunning ?? false
@@ -462,7 +465,7 @@ extension AppController {
         }
         let summaryBlock = view.faultSummary.trimmingCharacters(in: .whitespacesAndNewlines)
         view.diagnostic = (summaryBlock.isEmpty ? "" : "\(summaryBlock)\n\n") +
-            "服务：\(serviceRunning ? "运行中" : "已停止")（登录启动=\(view.launchAtLogin)，自动启动=\(autoStartService)，帧率=由客户端控制）\n在线连接数：\(activeSessions.count)（已记录 \(view.pairedDevices.count) 台）\n显示来源：\(view.source)\(channelDiagnostics)\n触控：mode=\(touchInputMode.rawValue) backend=\(touchCapability.activeBackendLabel) allow=\(allowInput) ax=\(cachedAXPermission) postEvent=\(cachedPostEventPermission) totalEvents=\(totalInputs)\n\(fatalError ?? "")\n\(lastRawSnapshot)"
+            "服务：\(serviceRunning ? "运行中" : "已停止")（登录启动=\(view.launchAtLogin)，自动启动=\(autoStartService)，剪贴板同步=\(clipboardSyncEnabled)，帧率=由客户端控制）\n在线连接数：\(activeSessions.count)（已记录 \(view.pairedDevices.count) 台）\n显示来源：\(view.source)\(channelDiagnostics)\n触控：mode=\(touchInputMode.rawValue) backend=\(touchCapability.activeBackendLabel) allow=\(allowInput) ax=\(cachedAXPermission) postEvent=\(cachedPostEventPermission) totalEvents=\(totalInputs)\n\(fatalError ?? "")\n\(lastRawSnapshot)"
 
         if windowModel.state != view {
             windowModel.state = view
@@ -491,7 +494,7 @@ extension AppController {
         windowModel.state.hostName.withCString { dm_bridge_set_host_name(bridge, $0) }
         let hidTrackpadAvailable = InputInjector.hasVirtualTrackpadHID
         let trackpadBackend: UInt8 = hidTrackpadAvailable ? 1 : 2
-        dm_bridge_set_host_capabilities(bridge, 1, trackpadBackend, 0x007F)
+        dm_bridge_set_host_capabilities(bridge, 1, trackpadBackend, 0x00FF)
         dm_bridge_set_mirror_available(bridge, DisplayInventory.physicalDisplays().isEmpty ? 0 : 1)
         dm_bridge_set_log(bridge, { message, _ in
             guard let message else { return }
@@ -506,6 +509,15 @@ extension AppController {
             guard let context else { return }
             let controller = Unmanaged<AppController>.fromOpaque(context).takeUnretainedValue()
             controller.scheduleInputDrain(linkID: linkID)
+        }, Unmanaged.passUnretained(self).toOpaque())
+        dm_bridge_set_link_clipboard_callback(bridge, { _, utf8Ptr, utf8Len, context in
+            guard let context, let utf8Ptr, utf8Len > 0 else { return }
+            let data = Data(bytes: utf8Ptr, count: utf8Len)
+            guard let text = String(data: data, encoding: .utf8), !text.isEmpty else { return }
+            let controller = Unmanaged<AppController>.fromOpaque(context).takeUnretainedValue()
+            DispatchQueue.main.async {
+                controller.handleRemoteClipboardText(text)
+            }
         }, Unmanaged.passUnretained(self).toOpaque())
 
         syncBlockedDevicesToBridge()

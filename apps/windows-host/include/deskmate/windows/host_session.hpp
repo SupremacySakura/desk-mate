@@ -11,6 +11,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 
 namespace deskmate::windows {
 
@@ -54,6 +55,11 @@ class SessionLink final : public LinkSession {
                                std::uint32_t height_px) override;
   [[nodiscard]] std::vector<deskmate::protocol::ReceivedTouchBarMessage>
   take_touch_bar_messages() override;
+  [[nodiscard]] bool clipboard_sync_negotiated() const override;
+  [[nodiscard]] deskmate::protocol::ClipboardSendStatus send_clipboard_text(
+      std::string_view utf8) override;
+  [[nodiscard]] std::vector<deskmate::protocol::ReceivedClipboardText>
+  take_clipboard_texts() override;
   [[nodiscard]] std::uint32_t take_keyframe_request() override;
   [[nodiscard]] bool consume_local_keyframe_request() override;
   [[nodiscard]] bool capture_requested() const override {

@@ -31,6 +31,7 @@ struct BridgeLinkSnapshot: Decodable {
     let workMode: Int32?
     let qualityPreset: Int32?
     let maxBitrateMbps: Int32?
+    let clipboardSyncNegotiated: Bool?
     let error: String
 }
 
@@ -77,6 +78,7 @@ final class DeviceChannel {
 
     var bridgeState: String = "idle"
     var negotiated: String = "none"
+    var clipboardSyncNegotiated: Bool = false
     var bridgeError: String = ""
     var captureError: String? = nil
 

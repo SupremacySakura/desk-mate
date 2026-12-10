@@ -2,8 +2,26 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
+#include <cstring>
+#include <thread>
+
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 namespace deskmate::windows {
+
+namespace {
+
+std::uint64_t monotonic_clipboard_now_ms() noexcept {
+  return static_cast<std::uint64_t>(
+      std::chrono::duration_cast<std::chrono::milliseconds>(
+          std::chrono::steady_clock::now().time_since_epoch())
+          .count());
+}
+
+}  // namespace
 
 void HostController::set_service_running(bool enabled) {
   if (enabled) {
@@ -48,6 +66,147 @@ void HostController::set_input_enabled(bool enabled) {
       }
     }
   }
+}
+
+void HostController::set_clipboard_sync_enabled(bool enabled) {
+  std::lock_guard lock(mutex_);
+  clipboard_sync_enabled_.store(enabled, std::memory_order_release);
+  store_.prefs().clipboard_sync_enabled = enabled;
+  store_.save();
+}
+
+void HostController::show_clipboard_toast(std::string text, bool is_warning) {
+  std::lock_guard lock(mutex_);
+  clipboard_toast_text_ = std::move(text);
+  clipboard_toast_warning_ = is_warning;
+  ++clipboard_toast_seq_;
+}
+
+bool HostController::should_capture_local_clipboard() const {
+  if (!clipboard_sync_enabled_.load(std::memory_order_acquire)) {
+    return false;
+  }
+  std::lock_guard lock(mutex_);
+  if (!service_running_ || options_.dry_run) {
+    return false;
+  }
+  for (const auto& [id, ch] : channels_) {
+    (void)id;
+    if (ch->session != nullptr &&
+        ch->session->state() == deskmate::protocol::SessionState::Streaming &&
+        ch->session->clipboard_sync_negotiated()) {
+      return true;
+    }
+  }
+  return false;
+}
+
+void HostController::on_local_clipboard_text(const std::string& utf8) {
+  if (utf8.empty() ||
+      !clipboard_sync_enabled_.load(std::memory_order_acquire)) {
+    return;
+  }
+  std::vector<std::shared_ptr<LinkChannel>> targets;
+  {
+    std::lock_guard lock(mutex_);
+    if (!service_running_ || options_.dry_run) {
+      return;
+    }
+    for (const auto& [id, ch] : channels_) {
+      (void)id;
+      if (ch->session != nullptr &&
+          ch->session->state() == deskmate::protocol::SessionState::Streaming &&
+          ch->session->clipboard_sync_negotiated()) {
+        targets.push_back(ch);
+      }
+    }
+  }
+  if (targets.empty()) {
+    return;
+  }
+
+  const auto check = clipboard_guard_.evaluate_local_change(
+      utf8, monotonic_clipboard_now_ms());
+  if (check.decision == deskmate::platform::ClipboardOutgoingDecision::TooLarge) {
+    show_clipboard_toast("剪贴板文本超过 64 KB，已跳过同步", true);
+    return;
+  }
+  if (check.decision != deskmate::platform::ClipboardOutgoingDecision::Send) {
+    return;
+  }
+
+  for (const auto& ch : targets) {
+    if (ch->session->send_clipboard_text(utf8) ==
+        deskmate::protocol::ClipboardSendStatus::Sent) {
+      {
+        std::lock_guard wlock(ch->wake_mutex);
+        ch->wakeup = true;
+      }
+      wake_channel(ch);
+    }
+  }
+}
+
+void HostController::handle_remote_clipboard_text(const std::string& utf8) {
+  if (utf8.empty() ||
+      utf8.size() > deskmate::protocol::kClipboardMaxUtf8Bytes ||
+      !deskmate::protocol::is_valid_utf8(utf8) ||
+      !clipboard_sync_enabled_.load(std::memory_order_acquire)) {
+    return;
+  }
+  // Record before SetClipboardData so WM_CLIPBOARDUPDATE sees the suppression
+  // window immediately.
+  clipboard_guard_.record_remote_write(utf8, monotonic_clipboard_now_ms());
+
+#ifdef _WIN32
+  const int needed = MultiByteToWideChar(
+      CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), nullptr, 0);
+  if (needed <= 0) {
+    return;
+  }
+  std::wstring wide(static_cast<std::size_t>(needed), L'\0');
+  MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()),
+                      wide.data(), needed);
+
+  bool opened = false;
+  for (int attempt = 0; attempt < 5; ++attempt) {
+    if (OpenClipboard(nullptr) != FALSE) {
+      opened = true;
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  if (!opened) {
+    append_log("[clipboard] OpenClipboard 失败，已跳过写入");
+    return;
+  }
+
+  bool wrote = false;
+  if (EmptyClipboard() != FALSE) {
+    const std::size_t bytes = (wide.size() + 1U) * sizeof(wchar_t);
+    HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+    if (mem != nullptr) {
+      void* ptr = GlobalLock(mem);
+      if (ptr != nullptr) {
+        std::memcpy(ptr, wide.c_str(), bytes);
+        GlobalUnlock(mem);
+        if (SetClipboardData(CF_UNICODETEXT, mem) != nullptr) {
+          wrote = true;
+        } else {
+          GlobalFree(mem);
+        }
+      } else {
+        GlobalFree(mem);
+      }
+    }
+  }
+  CloseClipboard();
+  if (wrote) {
+    show_clipboard_toast("已同步移动设备剪贴板", false);
+  }
+#else
+  show_clipboard_toast("已同步移动设备剪贴板", false);
+#endif
 }
 
 void HostController::set_audio_device_enabled(const std::string& device_id,

@@ -130,6 +130,16 @@ void dispatch_input(DMBridge *bridge, std::uint64_t link_id) {
   }
 }
 
+void dispatch_clipboard(DMBridge *bridge, std::uint64_t link_id,
+                        const std::string &text) {
+  if (bridge == nullptr || bridge->link_clipboard_callback == nullptr ||
+      text.empty()) {
+    return;
+  }
+  bridge->link_clipboard_callback(link_id, text.c_str(), text.size(),
+                                  bridge->link_clipboard_context);
+}
+
 void recreate_link_io(const std::shared_ptr<DeviceLink> &link) {
   {
     std::lock_guard lock(link->session_mutex);
@@ -288,6 +298,7 @@ void teardown_link(const std::shared_ptr<DeviceLink> &link) {
     link->cached_negotiated = "none";
     link->cached_client_platform = "unknown";
     link->cached_input_enabled = false;
+    link->cached_clipboard_sync_negotiated = false;
     link->active_device_valid = false;
     link->active_bus = 0;
     link->active_address = 0;
@@ -365,6 +376,7 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
       bool has_pending_output = false;
       bool write_blocked = false;
       bool got_new_input = false;
+      std::vector<deskmate::protocol::ReceivedClipboardText> clipboard_rx_batch;
       int32_t dispatch_capture_intent = -1;
       int32_t dispatch_input_intent = -1;
       {
@@ -379,6 +391,7 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
             batch.swap(link->video_queue);
             audio_batch.swap(link->audio_queue);
             link->rx_wakeup = false;
+            link->tx_wakeup = false;
           }
           std::deque<deskmate::protocol::ReceivedTouchBarMessage> tb_tx_batch;
           {
@@ -456,6 +469,7 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
               link->pending_touch_bar_rx.push_back(std::move(tb_msg));
             }
           }
+          clipboard_rx_batch = link->session->take_clipboard_texts();
           if (!terminal) {
             std::uint32_t keyframe_id = 0;
             if (const auto &idr = link->session->pending_idr_request();
@@ -527,6 +541,8 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
                     link->session->pending_video_bytes()),
                 std::memory_order_relaxed);
             const bool snap_input = link->session->input_injection_intent();
+            const bool snap_clipboard =
+                link->session->clipboard_sync_negotiated();
             link->cached_work_mode.store(
                 static_cast<std::int32_t>(link->session->work_mode()),
                 std::memory_order_relaxed);
@@ -559,6 +575,7 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
               link->cached_negotiated = std::move(snap_negotiated);
               link->cached_client_platform = std::move(snap_platform);
               link->cached_input_enabled = snap_input;
+              link->cached_clipboard_sync_negotiated = snap_clipboard;
             }
           } else {
             link->needs_keyframe.store(false);
@@ -584,6 +601,11 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
       }
       if (got_new_input) {
         dispatch_input(bridge, link->link_id);
+      }
+      if (!clipboard_rx_batch.empty()) {
+        for (const auto &clip : clipboard_rx_batch) {
+          dispatch_clipboard(bridge, link->link_id, clip.text);
+        }
       }
       const auto now = std::chrono::steady_clock::now();
       if (bridge->perf_trace && (now >= next_perf_log || terminal)) {
@@ -681,7 +703,7 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
                  link->disconnect_requested.load() ||
                  link->bridge->stop_requested.load() ||
                  !link->video_queue.empty() || !link->audio_queue.empty() ||
-                 link->rx_wakeup;
+                 link->rx_wakeup || link->tx_wakeup;
         });
       }
     }
@@ -765,6 +787,7 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
         link->cached_negotiated = "none";
         link->cached_client_platform = "unknown";
         link->cached_input_enabled = false;
+        link->cached_clipboard_sync_negotiated = false;
       }
       {
         std::lock_guard lock(bridge->links_mutex);

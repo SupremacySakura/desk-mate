@@ -67,6 +67,7 @@ struct HostWindowState: Equatable {
     var inputPermission = false
     var videoEnabled = true
     var inputEnabled = false
+    var clipboardSyncEnabled = true
     var audioTargetDeviceIDs: Set<String> = []
     var audioMuteHost = false
     var audioActive = false
@@ -117,5 +118,7 @@ final class HostWindowModel: ObservableObject {
     @Published var hoveredDeviceMenuKey: String? = nil
     @Published var hoveredDropdownRowID: String? = nil
     @Published var hoveredSidebarItemID: String? = nil
+    @Published var clipboardToastMessage: String? = nil
+    @Published var clipboardToastIsWarning = false
     let topologyInteraction = TopologyInteractionModel()
 }

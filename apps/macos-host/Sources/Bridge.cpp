@@ -275,6 +275,16 @@ void dm_bridge_set_link_input_callback(DMBridge *bridge,
   bridge->link_input_context = context;
 }
 
+void dm_bridge_set_link_clipboard_callback(DMBridge *bridge,
+                                           DMLinkClipboardCallback callback,
+                                           void *context) {
+  if (bridge == nullptr) {
+    return;
+  }
+  bridge->link_clipboard_callback = callback;
+  bridge->link_clipboard_context = context;
+}
+
 int32_t dm_bridge_start(DMBridge *bridge) {
   if (bridge == nullptr || bridge->discovery_worker.joinable()) {
     return -1;
@@ -548,6 +558,162 @@ int32_t dm_bridge_take_touch_bar_for_link(DMBridge *bridge, uint64_t link_id,
   }
   *body_len_out = copy_len;
   return 1;
+}
+
+namespace {
+
+int32_t map_clipboard_send_status(
+    deskmate::protocol::ClipboardSendStatus status) noexcept {
+  using S = deskmate::protocol::ClipboardSendStatus;
+  switch (status) {
+    case S::Sent:
+      return 0;
+    case S::NotNegotiated:
+      return -2;
+    case S::NotStreaming:
+      return -3;
+    case S::TooLarge:
+      return -4;
+    case S::InvalidUtf8:
+      return -5;
+    case S::EmptyPayload:
+    case S::SessionFailed:
+      return -6;
+  }
+  return -1;
+}
+
+std::uint64_t monotonic_now_ms() noexcept {
+  return static_cast<std::uint64_t>(
+      std::chrono::duration_cast<std::chrono::milliseconds>(
+          std::chrono::steady_clock::now().time_since_epoch())
+          .count());
+}
+
+}  // namespace
+
+int32_t dm_bridge_send_clipboard_for_link(DMBridge *bridge, uint64_t link_id,
+                                          const char *utf8_text,
+                                          size_t utf8_len) {
+  if (bridge == nullptr || utf8_text == nullptr || utf8_len == 0) {
+    return -1;
+  }
+  auto link = find_link(bridge, link_id);
+  if (link == nullptr) {
+    return -1;
+  }
+  int32_t result = -1;
+  {
+    std::lock_guard lock(link->session_mutex);
+    if (link->session == nullptr) {
+      return -3;
+    }
+    const auto status = link->session->send_clipboard_text(
+        std::string_view(utf8_text, utf8_len));
+    result = map_clipboard_send_status(status);
+  }
+  if (result == 0) {
+    {
+      std::lock_guard video_lock(link->video_mutex);
+      link->tx_wakeup = true;
+    }
+    link->wake_cv.notify_one();
+  }
+  return result;
+}
+
+int32_t dm_bridge_broadcast_clipboard(DMBridge *bridge, const char *utf8_text,
+                                      size_t utf8_len) {
+  if (bridge == nullptr || utf8_text == nullptr || utf8_len == 0) {
+    return -1;
+  }
+  if (utf8_len > deskmate::protocol::kClipboardMaxUtf8Bytes) {
+    return -4;
+  }
+  const std::string_view text(utf8_text, utf8_len);
+  if (!deskmate::protocol::is_valid_utf8(text)) {
+    return -5;
+  }
+  const auto links = snapshot_links(bridge);
+  int32_t sent_count = 0;
+  for (const auto &link : links) {
+    bool sent = false;
+    {
+      std::lock_guard lock(link->session_mutex);
+      if (link->session != nullptr &&
+          link->session->state() == deskmate::protocol::SessionState::Streaming &&
+          link->session->clipboard_sync_negotiated()) {
+        if (link->session->send_clipboard_text(text) ==
+            deskmate::protocol::ClipboardSendStatus::Sent) {
+          sent = true;
+        }
+      }
+    }
+    if (sent) {
+      {
+        std::lock_guard video_lock(link->video_mutex);
+        link->tx_wakeup = true;
+      }
+      link->wake_cv.notify_one();
+      ++sent_count;
+    }
+  }
+  return sent_count;
+}
+
+struct DMClipboardGuard {
+  explicit DMClipboardGuard(uint64_t window_ms)
+      : impl(window_ms > 0
+                 ? window_ms
+                 : deskmate::platform::kClipboardLoopSuppressionWindowMs) {}
+  deskmate::platform::ClipboardLoopGuard impl;
+};
+
+DMClipboardGuard *dm_clipboard_guard_create(uint64_t suppression_window_ms) {
+  return new DMClipboardGuard(suppression_window_ms);
+}
+
+void dm_clipboard_guard_destroy(DMClipboardGuard *guard) { delete guard; }
+
+void dm_clipboard_guard_reset(DMClipboardGuard *guard) {
+  if (guard != nullptr) {
+    guard->impl.reset();
+  }
+}
+
+void dm_clipboard_guard_record_remote(DMClipboardGuard *guard,
+                                      const char *utf8_text, size_t utf8_len) {
+  if (guard == nullptr || utf8_text == nullptr || utf8_len == 0) {
+    return;
+  }
+  guard->impl.record_remote_write(std::string_view(utf8_text, utf8_len),
+                                  monotonic_now_ms());
+}
+
+int32_t dm_clipboard_guard_evaluate_outgoing(DMClipboardGuard *guard,
+                                             const char *utf8_text,
+                                             size_t utf8_len) {
+  if (guard == nullptr) {
+    return DM_CLIPBOARD_IGNORE_EMPTY;
+  }
+  const std::string_view text =
+      (utf8_text != nullptr && utf8_len > 0)
+          ? std::string_view(utf8_text, utf8_len)
+          : std::string_view{};
+  const auto res = guard->impl.evaluate_local_change(text, monotonic_now_ms());
+  switch (res.decision) {
+    case deskmate::platform::ClipboardOutgoingDecision::Send:
+      return DM_CLIPBOARD_SEND;
+    case deskmate::platform::ClipboardOutgoingDecision::IgnoreEmpty:
+      return DM_CLIPBOARD_IGNORE_EMPTY;
+    case deskmate::platform::ClipboardOutgoingDecision::SuppressLoop:
+      return DM_CLIPBOARD_SUPPRESS_LOOP;
+    case deskmate::platform::ClipboardOutgoingDecision::TooLarge:
+      return DM_CLIPBOARD_TOO_LARGE;
+    case deskmate::platform::ClipboardOutgoingDecision::InvalidUtf8:
+      return DM_CLIPBOARD_INVALID_UTF8;
+  }
+  return DM_CLIPBOARD_IGNORE_EMPTY;
 }
 
 int32_t dm_bridge_needs_keyframe_for_link(DMBridge *bridge, uint64_t link_id) {
@@ -845,6 +1011,7 @@ char *dm_bridge_snapshot(DMBridge *bridge) {
     std::string negotiated;
     std::string client_platform{"unknown"};
     bool input_enabled = false;
+    bool clipboard_sync_negotiated = false;
     UsbDeviceIdentity device;
     bool has_device = false;
     bool link_awaiting_hello = false;
@@ -855,6 +1022,7 @@ char *dm_bridge_snapshot(DMBridge *bridge) {
       negotiated = link->cached_negotiated;
       client_platform = link->cached_client_platform;
       input_enabled = link->cached_input_enabled;
+      clipboard_sync_negotiated = link->cached_clipboard_sync_negotiated;
       device = link->active_device;
       has_device = link->active_device_valid;
       link_awaiting_hello = link->awaiting_client_hello_active;
@@ -936,6 +1104,8 @@ char *dm_bridge_snapshot(DMBridge *bridge) {
                << ",\"negotiatedRefreshRaw\":"
                << link->negotiated_refresh_hz.load()
                << ",\"inputEnabled\":" << (input_enabled ? "true" : "false")
+               << ",\"clipboardSyncNegotiated\":"
+               << (clipboard_sync_negotiated ? "true" : "false")
                << ",\"framesSubmitted\":" << submitted
                << ",\"framesSent\":" << sent
                << ",\"framesRejected\":" << rejected

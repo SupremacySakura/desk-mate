@@ -12,6 +12,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -109,6 +110,16 @@ class LinkSession {
   }
   [[nodiscard]] virtual std::vector<deskmate::protocol::ReceivedTouchBarMessage>
   take_touch_bar_messages() {
+    return {};
+  }
+  [[nodiscard]] virtual bool clipboard_sync_negotiated() const { return false; }
+  [[nodiscard]] virtual deskmate::protocol::ClipboardSendStatus
+  send_clipboard_text(std::string_view utf8) {
+    (void)utf8;
+    return deskmate::protocol::ClipboardSendStatus::NotNegotiated;
+  }
+  [[nodiscard]] virtual std::vector<deskmate::protocol::ReceivedClipboardText>
+  take_clipboard_texts() {
     return {};
   }
   [[nodiscard]] virtual std::uint32_t take_keyframe_request() = 0;

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "deskmate/platform/clipboard_sync.hpp"
 #include "deskmate/windows/aoa_links.hpp"
 #include "deskmate/windows/audio_capture.hpp"
 #include "deskmate/windows/capture_encoder.hpp"
@@ -55,6 +56,10 @@ class HostController {
   void set_service_running(bool enabled);
   void set_video_enabled(bool enabled);
   void set_input_enabled(bool enabled);
+  void set_clipboard_sync_enabled(bool enabled);
+  [[nodiscard]] bool should_capture_local_clipboard() const;
+  void on_local_clipboard_text(const std::string& utf8);
+  void handle_remote_clipboard_text(const std::string& utf8);
   void set_audio_device_enabled(const std::string& device_id, bool enabled);
   void set_audio_mute_host(bool muted);
   void set_touch_input_mode(TouchInputMode mode);
@@ -206,6 +211,7 @@ class HostController {
   void update_power_assertion();
   void wake_channel(const std::shared_ptr<LinkChannel>& ch);
   static void signal_channel(const std::shared_ptr<LinkChannel>& ch);
+  void show_clipboard_toast(std::string text, bool is_warning = false);
   void append_log(const std::string& line);
   std::string build_diagnostic_locked() const;
 
@@ -230,6 +236,11 @@ class HostController {
   bool service_running_{false};
   std::atomic<bool> video_enabled_{true};
   std::atomic<bool> allow_input_{true};
+  std::atomic<bool> clipboard_sync_enabled_{true};
+  deskmate::platform::ClipboardLoopGuard clipboard_guard_;
+  std::string clipboard_toast_text_;
+  bool clipboard_toast_warning_{false};
+  std::uint64_t clipboard_toast_seq_{0};
   std::atomic<bool> screen_locked_{false};
   std::atomic<bool> system_sleeping_{false};
   std::chrono::steady_clock::time_point sleep_started_at_{};

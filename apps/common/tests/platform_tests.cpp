@@ -1,5 +1,6 @@
 #include "deskmate/platform/annex_b.hpp"
 #include "deskmate/platform/aoa.hpp"
+#include "deskmate/platform/clipboard_sync.hpp"
 #include "deskmate/platform/connection_diagnostics.hpp"
 #include "deskmate/platform/input_frames.hpp"
 #include "deskmate/platform/session_profile.hpp"
@@ -426,6 +427,88 @@ void test_connection_diagnostics_guards_and_all_five_classes() {
   }
 }
 
+void test_clipboard_loop_guard_and_utf8_limits() {
+  using namespace deskmate::platform;
+  using deskmate::protocol::fnv1a_32;
+  using deskmate::protocol::kClipboardMaxUtf8Bytes;
+
+  ClipboardLoopGuard guard;
+  CHECK(guard.suppression_window_ms() == 1500ULL);
+
+  // Empty string is ignored.
+  {
+    const auto res = guard.evaluate_local_change("", 1000);
+    CHECK(res.decision == ClipboardOutgoingDecision::IgnoreEmpty);
+    CHECK(res.utf8_bytes == 0U);
+  }
+
+  // Chinese + 4-byte Emoji UTF-8 FNV-1a consistency and loop suppression window.
+  const std::string text_zh_emoji =
+      "\xE6\xA1\x8C\xE4\xBC\xB4\xE5\x89\xAF\xE5\xB1\x8F "  // "桌伴副屏 "
+      "\xF0\x9F\x9A\x80\xF0\x9F\x8E\xA8";                  // "🚀🎨"
+  const std::uint32_t expected_hash = fnv1a_32(text_zh_emoji);
+  CHECK(expected_hash != 0U);
+
+  // Normal send before any remote write.
+  {
+    const auto res = guard.evaluate_local_change(text_zh_emoji, 1000);
+    CHECK(res.decision == ClipboardOutgoingDecision::Send);
+    CHECK(res.content_hash32 == expected_hash);
+    CHECK(res.utf8_bytes == text_zh_emoji.size());
+  }
+
+  // Record remote write at t=2000: same hash suppressed within < 1500 ms.
+  guard.record_remote_write(text_zh_emoji, 2000);
+  CHECK(guard.last_remote_hash32() == expected_hash);
+  CHECK(guard.evaluate_local_change(text_zh_emoji, 2000).decision ==
+        ClipboardOutgoingDecision::SuppressLoop);
+  CHECK(guard.evaluate_local_change(text_zh_emoji, 3499).decision ==
+        ClipboardOutgoingDecision::SuppressLoop);
+
+  // Different content hash is allowed even inside the 1500 ms window.
+  {
+    const std::string other = "hello DeskMate \xF0\x9F\x98\x80";
+    const auto res = guard.evaluate_local_change(other, 2500);
+    CHECK(res.decision == ClipboardOutgoingDecision::Send);
+    CHECK(res.content_hash32 == fnv1a_32(other));
+  }
+
+  // Same hash is allowed once the 1500 ms window expires (>= 3500 ms).
+  {
+    const auto res = guard.evaluate_local_change(text_zh_emoji, 3500);
+    CHECK(res.decision == ClipboardOutgoingDecision::Send);
+    CHECK(res.content_hash32 == expected_hash);
+  }
+
+  // Exactly 64 KiB (65536 bytes) is allowed; 65537 bytes returns TooLarge.
+  const std::string max_ok(kClipboardMaxUtf8Bytes, 'a');
+  {
+    const auto res = guard.evaluate_local_change(max_ok, 5000);
+    CHECK(res.decision == ClipboardOutgoingDecision::Send);
+    CHECK(res.utf8_bytes == kClipboardMaxUtf8Bytes);
+    CHECK(res.content_hash32 == fnv1a_32(max_ok));
+  }
+  const std::string too_large(kClipboardMaxUtf8Bytes + 1U, 'a');
+  {
+    const auto res = guard.evaluate_local_change(too_large, 5000);
+    CHECK(res.decision == ClipboardOutgoingDecision::TooLarge);
+    CHECK(res.utf8_bytes == kClipboardMaxUtf8Bytes + 1U);
+  }
+
+  // Invalid UTF-8 bytes are rejected.
+  const std::string bad_utf8("\xFF\xFE\x80", 3);
+  CHECK(guard.evaluate_local_change(bad_utf8, 5000).decision ==
+        ClipboardOutgoingDecision::InvalidUtf8);
+
+  // Reset clears suppression state.
+  guard.record_remote_write(text_zh_emoji, 6000);
+  CHECK(guard.evaluate_local_change(text_zh_emoji, 6100).decision ==
+        ClipboardOutgoingDecision::SuppressLoop);
+  guard.reset();
+  CHECK(guard.evaluate_local_change(text_zh_emoji, 6100).decision ==
+        ClipboardOutgoingDecision::Send);
+}
+
 }  // namespace
 
 int main() {
@@ -440,6 +523,7 @@ int main() {
   test_aoa_host_identity_formatting();
   test_known_mobile_vendor_coverage();
   test_connection_diagnostics_guards_and_all_five_classes();
+  test_clipboard_loop_guard_and_utf8_limits();
   if (failures != 0) {
     std::fprintf(stderr, "%d platform test(s) failed\n", failures);
     return 1;

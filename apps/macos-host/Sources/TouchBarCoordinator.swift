@@ -2196,8 +2196,7 @@ final class TouchBarCoordinator {
             }
         case 8:
             if !payload.isEmpty {
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(payload, forType: .string)
+                ClipboardSyncCoordinator.shared.writeRemoteTextToPasteboard(payload, notifyToast: false)
             }
         case 9:
             cycleInputMethod()
