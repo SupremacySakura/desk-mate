@@ -3,6 +3,7 @@
 #include "deskmate/windows/aoa_links.hpp"
 #include "deskmate/windows/audio_capture.hpp"
 #include "deskmate/windows/capture_encoder.hpp"
+#include "deskmate/windows/capture_sync_worker.hpp"
 #include "deskmate/windows/host_state.hpp"
 #include "deskmate/windows/input_injector.hpp"
 #include "deskmate/windows/libusb_aoa.hpp"
@@ -120,6 +121,8 @@ class HostController {
     std::unique_ptr<CaptureEncoder> capture;
     std::atomic<bool> capture_active{false};
     std::atomic<bool> capture_dirty{true};
+    std::atomic<bool> capture_force_restart{false};
+    CaptureSyncWorker capture_sync;
     mutable std::mutex injector_mutex;
     std::unique_ptr<InputInjector> injector;
     std::uintptr_t monitor_handle{};
@@ -173,8 +176,11 @@ class HostController {
   void discovery_loop();
   void link_worker_loop(const std::shared_ptr<LinkChannel>& ch);
   void reap_finished_channels();
+  void request_capture_sync(const std::shared_ptr<LinkChannel>& ch,
+                            bool force_even_if_in_flight = true);
   void ensure_capture_for_channel(const std::shared_ptr<LinkChannel>& ch);
   void stop_capture_for_channel(const std::shared_ptr<LinkChannel>& ch);
+  void stop_capture_for_channel_locked(const std::shared_ptr<LinkChannel>& ch);
   void sync_audio_capture();
   void stop_audio_capture();
   void restart_all_captures();

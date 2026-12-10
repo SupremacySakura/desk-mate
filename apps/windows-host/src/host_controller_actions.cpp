@@ -14,18 +14,23 @@ void HostController::set_service_running(bool enabled) {
 }
 
 void HostController::set_video_enabled(bool enabled) {
+  std::vector<std::shared_ptr<LinkChannel>> list;
   {
     std::lock_guard lock(mutex_);
     video_enabled_ = enabled;
     for (auto& [id, ch] : channels_) {
       (void)id;
       ch->capture_dirty.store(true, std::memory_order_release);
-      {
-        std::lock_guard wlock(ch->wake_mutex);
-        ch->wakeup = true;
-      }
-      wake_channel(ch);
+      list.push_back(ch);
     }
+  }
+  for (auto& ch : list) {
+    request_capture_sync(ch, true);
+    {
+      std::lock_guard wlock(ch->wake_mutex);
+      ch->wakeup = true;
+    }
+    wake_channel(ch);
   }
 }
 
@@ -166,6 +171,10 @@ void HostController::set_default_virtual_scale_percent(int scale_percent) {
       std::lock_guard lock(mutex_);
       if (auto it = channels_.find(lid); it != channels_.end()) {
         it->second->dpi_scale_applied = true;
+        if (it->second->injector != nullptr) {
+          std::lock_guard ilock(it->second->injector_mutex);
+          it->second->injector->notify_display_topology_changed();
+        }
       }
     }
     if (!log_out.empty()) {
@@ -302,6 +311,10 @@ void HostController::set_link_scale_percent(std::uint64_t link_id,
       std::lock_guard lock(mutex_);
       if (auto it = channels_.find(link_id); it != channels_.end()) {
         it->second->dpi_scale_applied = true;
+        if (it->second->injector != nullptr) {
+          std::lock_guard ilock(it->second->injector_mutex);
+          it->second->injector->notify_display_topology_changed();
+        }
       }
     }
     if (!log_out.empty()) {
@@ -466,16 +479,26 @@ void HostController::refresh_displays() {
         continue;
       }
       ch->session->set_mirror_available(has_phys);
-      if (ch->session->work_mode() !=
-          deskmate::protocol::WorkMode::DrawingTablet) {
+      const auto wm = ch->session->work_mode();
+      const bool mirror_or_tablet =
+          wm == deskmate::protocol::WorkMode::DrawingTablet ||
+          wm == deskmate::protocol::WorkMode::MirrorDisplay;
+      const MonitorInfo* matched =
+          mirror_or_tablet
+              ? pick_physical_mirror_monitor_locked(ch)
+              : find_monitor_by_identity(
+                    monitors_, ch->monitor_adapter_low, ch->monitor_adapter_high,
+                    ch->monitor_target_id, ch->monitor_device_name,
+                    ch->monitor_handle);
+      if (matched == nullptr) {
+        if (ch->injector != nullptr) {
+          std::lock_guard ilock(ch->injector_mutex);
+          ch->injector->notify_display_topology_changed();
+        }
         continue;
       }
-      const auto* phys = pick_physical_mirror_monitor_locked(ch);
-      if (phys == nullptr) {
-        continue;
-      }
-      const InjectorTarget next_target{phys->left, phys->top, phys->width,
-                                       phys->height};
+      const InjectorTarget next_target{matched->left, matched->top,
+                                       matched->width, matched->height};
       bool bounds_changed = true;
       bool size_changed = true;
       if (ch->injector != nullptr) {
@@ -489,22 +512,25 @@ void HostController::refresh_displays() {
         if (bounds_changed) {
           ch->injector->set_target(next_target);
         }
+        ch->injector->notify_display_topology_changed();
       }
-      if (ch->monitor_handle != phys->handle ||
-          ch->monitor_device_name != phys->name || bounds_changed) {
-        ch->monitor_handle = phys->handle;
-        ch->monitor_device_name = phys->name;
-        ch->monitor_display_id = phys->display_id;
-        ch->monitor_adapter_low = phys->adapter_low;
-        ch->monitor_adapter_high = phys->adapter_high;
-        ch->monitor_target_id = phys->target_id;
+      if (ch->monitor_handle != matched->handle ||
+          ch->monitor_device_name != matched->name || bounds_changed) {
+        ch->monitor_handle = matched->handle;
+        ch->monitor_device_name = matched->name;
+        ch->monitor_display_id = matched->display_id;
+        ch->monitor_adapter_low = matched->adapter_low;
+        ch->monitor_adapter_high = matched->adapter_high;
+        ch->monitor_target_id = matched->target_id;
       }
-      const std::uint32_t next_w =
-          static_cast<std::uint32_t>(std::max(0, phys->width));
-      const std::uint32_t next_h =
-          static_cast<std::uint32_t>(std::max(0, phys->height));
-      if (size_changed && next_w > 0 && next_h > 0) {
-        tablet_updates.push_back(TabletTargetUpdate{ch, next_w, next_h});
+      if (wm == deskmate::protocol::WorkMode::DrawingTablet && size_changed) {
+        const std::uint32_t next_w =
+            static_cast<std::uint32_t>(std::max(0, matched->width));
+        const std::uint32_t next_h =
+            static_cast<std::uint32_t>(std::max(0, matched->height));
+        if (next_w > 0 && next_h > 0) {
+          tablet_updates.push_back(TabletTargetUpdate{ch, next_w, next_h});
+        }
       }
     }
   }
@@ -965,7 +991,8 @@ void HostController::handle_host_event(deskmate::protocol::HostEvent event) {
   for (auto& ch : list) {
     (void)ch->session->handle_host_event(event);
     if (event == deskmate::protocol::HostEvent::WillSleep) {
-      stop_capture_for_channel(ch);
+      ch->capture_dirty.store(true, std::memory_order_release);
+      request_capture_sync(ch, true);
     }
     {
       std::lock_guard wlock(ch->wake_mutex);

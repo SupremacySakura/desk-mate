@@ -278,6 +278,7 @@ void HostController::stop_service_internal() {
 
   for (auto& ch : all) {
     ch->stop_requested.store(true, std::memory_order_release);
+    ch->capture_sync.request_stop();
     wake_channel(ch);
     if (ch->session != nullptr) {
       ch->session->stop();
@@ -287,6 +288,7 @@ void HostController::stop_service_internal() {
     if (ch->worker.joinable()) {
       ch->worker.join();
     }
+    ch->capture_sync.stop_and_join();
     stop_capture_for_channel(ch);
     if (ch->owns_virtual_display) {
       vdd_.destroy_display(ch->link_id);

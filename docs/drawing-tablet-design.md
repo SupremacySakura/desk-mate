@@ -197,7 +197,7 @@ func postTabletPoint(
      - `event.setIntegerValueField(.tabletEventDeviceID, value: Int64(deviceID))`
    - 通过 `event.post(tap: .cghidEventTap)` 投递；压感/倾角事件不经 `QuartzTrackpadSurfaceState` 平滑滤波，保持原始高频采样直通。
 3. **高优旁路与手指冲突清理**：
-   - `TouchInputEngine.processPen(_:displayBounds:)` 直接绕过 `currentMode`（无论当前为 `nativeTouch` / `virtualTrackpad` / `compatibleGestures` / `singleTouchOnly`），将 `(x, y)` 绝对映射至 `displayBounds`（数位屏模式为当前扩展/镜像屏矩形；纯数位板模式为选定目标物理屏 `CGDisplayBounds(targetDisplayID)`）。
+   - `TouchInputEngine.processPen(_:displayBounds:)` 直接绕过 `currentMode`（无论当前为 `nativeTouch` / `virtualTrackpad` / `compatibleGestures` / `singleTouchOnly`），将 `(x, y)` 绝对映射至 `displayBounds`；`targetBoundsForPen(channel:isDrawingTabletSurface:)` 对 `WorkMode::MirrorDisplay (3)` 与 `WorkMode::DrawingTablet (4)` 均通过 `resolveMirrorPhysicalDisplay(for:)` 解析当前被镜像或选定的物理显示器矩形（多屏镜像非主物理显示器时同样精确落点），扩展屏模式映射至虚拟屏 `displaySession?.bounds()`。
    - 若笔介入时存在未结束的手指拖拽或双指滚动，先温和收尾手指状态（抬起/结束滚动），避免鼠标按键状态卡死。
 
 ### 3.2 纯数位板模式与目标物理屏管理
@@ -219,21 +219,21 @@ func postTabletPoint(
   - 若当前系统不支持或创建失败，`kInputCapStylusPen` 自动置 `0` 并记录诊断日志，绝不崩溃。
   - 在 `TouchInputSink` 中新增 `pen_injection_available()`、`send_pen_input(const PenContactSample&)` 与 `reset_pen_input()`，支持离线单元测试模拟验证。
 - **`POINTER_TYPE_INFO` 字段映射**：
-  - 设备创建：`CreateSyntheticPointerDevice(PT_PEN, 1, POINTER_FEEDBACK_DEFAULT)`（进程级 `std::call_once` 懒加载创建，在 `reset_pen_input()` 中通过 `Cancel` + `HoverExit` 安全清理状态）。
-  - 坐标映射：将归一化 `(x, y)` 映射至目标显示器虚拟桌面物理像素矩形 `rcMonitor`（数位屏为虚拟屏或被镜像屏，纯数位板为选定物理屏），填入 `penInfo.pointerInfo.ptPixelLocation`。
+  - 设备创建：由 `Win32TouchInputSink` 实例按通道独立持有 `HSYNTHETICPOINTERDEVICE`，在 `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2` 上下文按需懒创建；当虚拟桌面边界 `(SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN)` 变化、目标屏变更或收到 `WM_DISPLAYCHANGE` / DPI / 排列更新通知时，先安全抬笔/离开再 `DestroySyntheticPointerDevice` 并按新拓扑重建设备，析构时自动销毁。
+  - 坐标映射：先将归一化 `(x, y)` 映射并钳位到目标显示器物理像素矩形 `rcMonitor` 的 `[left, left + width - 1] × [top, top + height - 1]`（扩展屏为虚拟屏、镜像模式为镜像源物理屏、数位板为选定物理屏），注入 Win32 `InjectSyntheticPointerInput` 前再显式减去 `(SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN)` 转为内核期望的虚拟屏幕包围盒相对坐标，同步填充 `ptPixelLocation` 与 `ptPixelLocationRaw`。
   - 传感器字段：
-    - `penInfo.penMask = PEN_MASK_PRESSURE | PEN_MASK_TILT_X | PEN_MASK_TILT_Y`
+    - `penInfo.penMask = PEN_MASK_PRESSURE | PEN_MASK_TILT_X | PEN_MASK_TILT_Y`（若 `rotation != 0` 追加 `PEN_MASK_ROTATION`）
     - `penInfo.pressure = static_cast<UINT32>(std::lround(std::clamp(pressure, 0.0f, 1.0f) * 1024.0f))`（Windows Ink 标准 `0..1024`）
     - `penInfo.tiltX = static_cast<INT32>(std::lround(std::clamp(tilt_x, -90.0f, 90.0f)))`
     - `penInfo.tiltY = static_cast<INT32>(std::lround(std::clamp(tilt_y, -90.0f, 90.0f)))`
-    - `penInfo.penFlags`：按需置位 `PEN_FLAG_BARREL`（`kPenFlagBarrelPrimary`）、`PEN_FLAG_ERASER`（`kPenFlagEraser`）。
-  - 状态标志位（`pointerInfo.pointerFlags`）严格遵循 Win32 指针状态机：
-    - `HoverEnter` / `HoverMove`：`POINTER_FLAG_INRANGE | POINTER_FLAG_UPDATE`
-    - `Down`：`POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_FIRSTBUTTON | POINTER_FLAG_DOWN`
-    - `Move`（落笔中）：`POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_FIRSTBUTTON | POINTER_FLAG_UPDATE`
-    - `Up`（抬笔但仍在悬停范围）：`POINTER_FLAG_INRANGE | POINTER_FLAG_UP`
-    - `HoverExit`：`POINTER_FLAG_UPDATE`（不带 `INRANGE` 与 `INCONTACT`；若此前处于 `tipDown`，先补一帧 `POINTER_FLAG_INRANGE | POINTER_FLAG_UP` 再发离开帧）
-    - `Cancel`：`POINTER_FLAG_CANCELED | POINTER_FLAG_UP`（若曾落笔）或清除 `INRANGE`
+    - `penInfo.penFlags`：按需置位 `PEN_FLAG_BARREL`（`kPenFlagBarrelPrimary`）、`PEN_FLAG_INVERTED` / `PEN_FLAG_ERASER`（`kPenFlagEraser`）。
+  - 状态标志位（`pointerInfo.pointerFlags`）与 `ButtonChangeType` 严格遵循 Win32 `PT_PEN` 状态机（由 `plan_synthetic_pen_frames()` 统一规划，所有帧均携带 `POINTER_FLAG_PRIMARY`）：
+    - `HoverEnter` / `HoverMove`：`POINTER_FLAG_INRANGE | POINTER_FLAG_UPDATE | POINTER_FLAG_PRIMARY`（首次进入叠加 `POINTER_FLAG_NEW`）
+    - `Down`：若此前尚未 `in_range`，先自动补一帧 `INRANGE | NEW | UPDATE | PRIMARY` 接近帧，再发 `POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_FIRSTBUTTON | POINTER_FLAG_DOWN | POINTER_FLAG_PRIMARY`（`POINTER_CHANGE_FIRSTBUTTON_DOWN`）
+    - `Move`（落笔中）：若尚未处于接触态则先按需补发接近/落笔帧避免丢包后无法出墨，否则发 `POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_FIRSTBUTTON | POINTER_FLAG_UPDATE | POINTER_FLAG_PRIMARY`
+    - `Up`（抬笔但仍在悬停范围）：`POINTER_FLAG_INRANGE | POINTER_FLAG_UP | POINTER_FLAG_PRIMARY`（`POINTER_CHANGE_FIRSTBUTTON_UP`）
+    - `HoverExit`：若此前处于 `tipDown`，先补一帧 `POINTER_FLAG_INRANGE | POINTER_FLAG_UP | POINTER_FLAG_PRIMARY` 再发 `POINTER_FLAG_UPDATE | POINTER_FLAG_PRIMARY`（不带 `INRANGE` 与 `INCONTACT`）
+    - `Cancel`：`POINTER_FLAG_CANCELED | POINTER_FLAG_PRIMARY | (was_in_contact ? POINTER_FLAG_UP : POINTER_FLAG_UPDATE)`，同时清空 `in_range` 与 `in_contact`
 - **高优路由与权限边界**：
   - `InputInjector::inject_pen()` 独立高优路由，旁路 4 种触控模式并重置未完成的手指交互状态。
   - **UIPI 与 Windows Ink 提示**：在 Windows 主控端「数位板模式」状态区与文档中明确提示：
@@ -267,7 +267,7 @@ func postTabletPoint(
    - 规则：
      - 只要 `isPenDown === true`（落笔绘制中），一切手指触控一律丢弃并立即 `TouchCancel` 清理在途手指/双指状态，确保笔轨迹绝不被打断；
      - 笔悬停（`isPenInRange`）或抬笔后 `150 ms` 窗口内（`nowMs - lastPenInactiveAtMs < 150`），单指误触及掌压大面积触点（`major >= 48 vp` / `normalizedSize >= 0.45` / `canceled`）一律屏蔽；而清晰的 2 指（缩放/平移/轻点撤销）与 3 指（轻点重做）手势可在 `!isPenDown` 时顺畅并行。
-     - 扩展/镜像屏下，ArkTS 通过 `native.setDisplayGestureGate(gateOpen)` 与 C++ `napi_init.cpp`（`DispatchTouchEvent`）协同切换：门控开启时由 `CanvasGestureRecognizer` 接管撤销/重做拦截与触控快照转发，门控关闭时继续走 C++ 原生 120 Hz 低延迟转发（且仅屏蔽 `tipDown` 与悬停/150 ms 窗口内单指掌压）。
+     - 扩展/镜像屏下，因 `XComponent` 绑定 `libraryname` 后 ArkUI 会跳过其自身 `.onTouch`/`.onHover` 回调，`Index.ets` 在 `XComponent` 正上方（`zIndex(1)`，位于 `DisplayHudOverlay` `zIndex(2)` 之下）对齐叠放 `HitTestMode.Transparent` 的透明 ArkTS 交互承接层捕获压感笔与门控手指触控；ArkTS 通过 `native.setDisplayGestureGate(gateOpen)` 与 C++ `napi_init.cpp`（`DispatchTouchEvent`）协同切换：门控开启时由 `CanvasGestureRecognizer` 接管撤销/重做拦截与触控快照转发，门控关闭时继续透传走 C++ 原生 120 Hz 低延迟转发（且仅屏蔽 `tipDown` 与悬停/150 ms 窗口内单指掌压）。
 
 ### 5.2 纯数位板坐标等比居中映射算法
 

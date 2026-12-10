@@ -2,6 +2,7 @@
 #include "deskmate/platform/session_profile.hpp"
 #include "deskmate/windows/aoa_links.hpp"
 #include "deskmate/windows/capture_encoder.hpp"
+#include "deskmate/windows/capture_sync_worker.hpp"
 #include "deskmate/windows/color_convert.hpp"
 #include "deskmate/windows/display_path_planner.hpp"
 #include "deskmate/windows/display_topology.hpp"
@@ -17,6 +18,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -50,6 +52,7 @@ class MockTouchSink final : public deskmate::windows::TouchInputSink {
   bool mouse_post_ok{true};
   std::vector<deskmate::windows::PenContactSample> pen_samples;
   bool pen_reset_called{false};
+  int topology_notify_count{0};
   std::vector<std::pair<deskmate::windows::MouseActionKind, std::pair<int, int>>>
       mouse_events;
   std::vector<std::pair<int, int>> scrolls;
@@ -145,6 +148,7 @@ class MockTouchSink final : public deskmate::windows::TouchInputSink {
     return true;
   }
   void reset_pen_input() override { pen_reset_called = true; }
+  void notify_display_topology_changed() override { ++topology_notify_count; }
 
   int cursor_x{500};
   int cursor_y{500};
@@ -2099,6 +2103,483 @@ void test_windows_pen_hover_exit_and_cancel_preserve_cursor() {
   }
 }
 
+void test_capture_sync_worker_nonblocking_and_coalescing() {
+  deskmate::windows::CaptureSyncWorker worker;
+  std::mutex gate_mu;
+  std::condition_variable gate_cv;
+  bool block_first = true;
+  bool first_entered = false;
+  int run_count = 0;
+
+  worker.start([&] {
+    std::unique_lock lock(gate_mu);
+    ++run_count;
+    if (run_count == 1) {
+      first_entered = true;
+      gate_cv.notify_all();
+      gate_cv.wait(lock, [&] { return !block_first; });
+    }
+  });
+
+  const auto start_t = std::chrono::steady_clock::now();
+  worker.request_sync(true);
+  const auto req_elapsed = std::chrono::steady_clock::now() - start_t;
+  CHECK(req_elapsed < std::chrono::milliseconds(50));
+
+  {
+    std::unique_lock lock(gate_mu);
+    CHECK(gate_cv.wait_for(lock, std::chrono::seconds(2),
+                           [&] { return first_entered; }));
+  }
+  CHECK(worker.in_flight());
+
+  // Steady-state polling while in_flight() must not queue extra passes.
+  for (int i = 0; i < 20; ++i) {
+    worker.request_sync(false);
+  }
+  // Multiple forced config changes while in_flight() coalesce into one pass.
+  worker.request_sync(true);
+  worker.request_sync(true);
+  worker.request_sync(true);
+
+  {
+    std::lock_guard lock(gate_mu);
+    block_first = false;
+  }
+  gate_cv.notify_all();
+
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (std::chrono::steady_clock::now() < deadline) {
+    {
+      std::lock_guard lock(gate_mu);
+      if (run_count >= 2 && !worker.in_flight()) {
+        break;
+      }
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  {
+    std::lock_guard lock(gate_mu);
+    CHECK(run_count == 2);
+  }
+  CHECK(!worker.in_flight());
+  worker.stop_and_join();
+}
+
+void test_capture_sync_worker_suspend_and_stop_barrier() {
+  deskmate::windows::CaptureSyncWorker worker;
+  std::mutex gate_mu;
+  std::condition_variable gate_cv;
+  bool block_sync = true;
+  bool entered = false;
+  int run_count = 0;
+  std::atomic<bool> overlap_detected{false};
+  std::atomic<bool> teardown_done{false};
+
+  worker.start([&] {
+    std::unique_lock lock(gate_mu);
+    ++run_count;
+    if (run_count == 1) {
+      entered = true;
+      gate_cv.notify_all();
+      gate_cv.wait(lock, [&] { return !block_sync; });
+      if (teardown_done.load(std::memory_order_acquire)) {
+        overlap_detected.store(true, std::memory_order_release);
+      }
+    }
+  });
+
+  worker.request_sync(true);
+  {
+    std::unique_lock lock(gate_mu);
+    CHECK(gate_cv.wait_for(lock, std::chrono::seconds(2),
+                           [&] { return entered; }));
+  }
+
+  std::atomic<bool> suspend_finished{false};
+  std::thread teardown_thread([&] {
+    worker.suspend_and_wait();
+    // Simulate destroy_display() after barrier: worker must already have exited
+    // the in-flight sync pass.
+    teardown_done.store(true, std::memory_order_release);
+    suspend_finished.store(true, std::memory_order_release);
+  });
+
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  CHECK(!suspend_finished.load(std::memory_order_acquire));
+
+  {
+    std::lock_guard lock(gate_mu);
+    block_sync = false;
+  }
+  gate_cv.notify_all();
+  teardown_thread.join();
+
+  CHECK(suspend_finished.load(std::memory_order_acquire));
+  CHECK(!overlap_detected.load(std::memory_order_acquire));
+
+  // Requests while suspended must be ignored until resume().
+  worker.request_sync(true);
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  {
+    std::lock_guard lock(gate_mu);
+    CHECK(run_count == 1);
+  }
+
+  worker.resume(true);
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (std::chrono::steady_clock::now() < deadline) {
+    {
+      std::lock_guard lock(gate_mu);
+      if (run_count >= 2 && !worker.in_flight()) {
+        break;
+      }
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  {
+    std::lock_guard lock(gate_mu);
+    CHECK(run_count == 2);
+  }
+  worker.stop_and_join();
+}
+
+void test_capture_sync_worker_keeps_session_link_pumping_during_slow_setup() {
+  struct SharedPipe {
+    std::mutex mu;
+    std::vector<std::uint8_t> bytes;
+    std::size_t read_offset{0};
+    void push(std::span<const std::uint8_t> src) {
+      std::lock_guard lock(mu);
+      bytes.insert(bytes.end(), src.begin(), src.end());
+    }
+    deskmate::protocol::IoResult pop(std::span<std::uint8_t> dst) {
+      std::lock_guard lock(mu);
+      if (read_offset >= bytes.size()) {
+        return {deskmate::protocol::IoStatus::WouldBlock, 0};
+      }
+      const std::size_t avail = bytes.size() - read_offset;
+      const std::size_t n = std::min(dst.size(), avail);
+      std::copy_n(bytes.begin() + static_cast<std::ptrdiff_t>(read_offset), n,
+                  dst.begin());
+      read_offset += n;
+      if (read_offset == bytes.size()) {
+        bytes.clear();
+        read_offset = 0;
+      }
+      return {deskmate::protocol::IoStatus::Ok, n};
+    }
+  };
+
+  class PipeTransport final : public deskmate::windows::LinkTransport {
+   public:
+    PipeTransport(SharedPipe& in, SharedPipe& out) : in_(in), out_(out) {}
+    deskmate::protocol::IoResult read(std::span<std::uint8_t> dst) override {
+      return in_.pop(dst);
+    }
+    deskmate::protocol::IoResult write(
+        std::span<const std::uint8_t> src) override {
+      out_.push(src);
+      return {deskmate::protocol::IoStatus::Ok, src.size()};
+    }
+    [[nodiscard]] bool alive() const override { return true; }
+
+   private:
+    SharedPipe& in_;
+    SharedPipe& out_;
+  };
+
+  class PipeIo final : public deskmate::protocol::ByteIo {
+   public:
+    PipeIo(SharedPipe& in, SharedPipe& out) : in_(in), out_(out) {}
+    deskmate::protocol::IoResult read(std::span<std::uint8_t> dst) override {
+      return in_.pop(dst);
+    }
+    deskmate::protocol::IoResult write(
+        std::span<const std::uint8_t> src) override {
+      out_.push(src);
+      return {deskmate::protocol::IoStatus::Ok, src.size()};
+    }
+
+   private:
+    SharedPipe& in_;
+    SharedPipe& out_;
+  };
+
+  SharedPipe h2d;
+  SharedPipe d2h;
+  deskmate::platform::AoaIdentity id;
+  id.product = "MatePad";
+  id.port_path = "1:2";
+  deskmate::windows::SessionLink link(std::make_unique<PipeTransport>(d2h, h2d),
+                                      id, 1U, 100U, 1U, 1920, 1200, 60, false);
+  PipeIo dev_io(h2d, d2h);
+  deskmate::protocol::SteadyClock dev_clock;
+  deskmate::protocol::DeviceSession device(
+      dev_io, dev_clock,
+      deskmate::platform::make_device_session_config(0xA1B2C3D4U, 1920, 1200,
+                                                     60, false),
+      nullptr);
+  device.start();
+
+  for (int i = 0; i < 16; ++i) {
+    device.pump();
+    link.pump();
+    if (link.state() == deskmate::protocol::SessionState::Streaming) {
+      break;
+    }
+  }
+  CHECK(link.state() == deskmate::protocol::SessionState::Streaming);
+  CHECK(link.capture_requested());
+  link.submit_video(std::vector<std::uint8_t>{0x65}, 1U, true);
+  link.pump();
+  device.pump();
+  CHECK(device.state() == deskmate::protocol::SessionState::Streaming);
+
+  deskmate::windows::CaptureSyncWorker worker;
+  std::atomic<bool> slow_setup_done{false};
+  worker.start([&] {
+    std::this_thread::sleep_for(std::chrono::milliseconds(160));
+    slow_setup_done.store(true, std::memory_order_release);
+  });
+
+  worker.request_sync(true);
+  int pump_iterations = 0;
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (!slow_setup_done.load(std::memory_order_acquire) &&
+         std::chrono::steady_clock::now() < deadline) {
+    link.pump();
+    device.pump();
+    worker.request_sync(false);
+    ++pump_iterations;
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+
+  CHECK(slow_setup_done.load(std::memory_order_acquire));
+  CHECK(pump_iterations >= 10);
+  CHECK(link.state() == deskmate::protocol::SessionState::Streaming);
+  CHECK(device.state() == deskmate::protocol::SessionState::Streaming);
+
+  worker.stop_and_join();
+  link.stop();
+}
+
+void test_windows_pen_multimonitor_virtual_screen_offset_and_clamping() {
+  using namespace deskmate::protocol;
+  using namespace deskmate::windows;
+
+  // 1. Secondary extended screen on the right (virtual origin 0,0) + edge clamp.
+  {
+    MockTouchSink sink;
+    sink.pen_available = true;
+    InputInjector inj({2560, 0, 2800, 1840}, &sink,
+                      TouchInputMode::CompatibleGestures);
+
+    PenInputEvent center{};
+    center.phase = PenPhase::Down;
+    center.flags = kPenFlagInRange | kPenFlagTipDown;
+    center.x = 0.5F;
+    center.y = 0.5F;
+    center.pressure = 0.5F;
+    CHECK(inj.inject_pen(center));
+    CHECK(sink.pen_samples.back().screen_x == 3960);
+    CHECK(sink.pen_samples.back().screen_y == 920);
+    const auto pt_right = to_synthetic_pointer_pixel(
+        sink.pen_samples.back().screen_x, sink.pen_samples.back().screen_y,
+        {0, 0, 5360, 1840});
+    CHECK(pt_right.x == 3960 && pt_right.y == 920);
+
+    // Edge nx=1.0, ny=1.0 must clamp inside [left, left + width - 1].
+    PenInputEvent edge = center;
+    edge.phase = PenPhase::Move;
+    edge.x = 1.0F;
+    edge.y = 1.0F;
+    CHECK(inj.inject_pen(edge));
+    CHECK(sink.pen_samples.back().screen_x == 5359);
+    CHECK(sink.pen_samples.back().screen_y == 1839);
+  }
+
+  // 2. Secondary screen placed to the left (negative x in primary coords).
+  {
+    MockTouchSink sink;
+    sink.pen_available = true;
+    InputInjector inj({-2560, 0, 2560, 1440}, &sink,
+                      TouchInputMode::CompatibleGestures);
+
+    PenInputEvent down{};
+    down.phase = PenPhase::Down;
+    down.flags = kPenFlagInRange | kPenFlagTipDown;
+    down.x = 0.25F;
+    down.y = 0.5F;
+    down.pressure = 0.6F;
+    CHECK(inj.inject_pen(down));
+    CHECK(sink.pen_samples.back().screen_x == -1920);
+    CHECK(sink.pen_samples.back().screen_y == 720);
+
+    const DesktopRect vbounds{-2560, 0, 4480, 1440};
+    const auto pt_left = to_synthetic_pointer_pixel(
+        sink.pen_samples.back().screen_x, sink.pen_samples.back().screen_y,
+        vbounds);
+    CHECK(pt_left.x == 640 && pt_left.y == 720);
+  }
+
+  // 3. Secondary screen placed above primary (negative y) + taller middle display.
+  {
+    MockTouchSink sink;
+    sink.pen_available = true;
+    InputInjector inj({0, -1200, 1920, 1200}, &sink,
+                      TouchInputMode::CompatibleGestures);
+
+    PenInputEvent hover{};
+    hover.phase = PenPhase::HoverMove;
+    hover.flags = kPenFlagInRange;
+    hover.x = 0.5F;
+    hover.y = 0.5F;
+    CHECK(inj.inject_pen(hover));
+    CHECK(sink.pen_samples.back().screen_x == 960);
+    CHECK(sink.pen_samples.back().screen_y == -600);
+
+    const auto pt_top = to_synthetic_pointer_pixel(
+        sink.pen_samples.back().screen_x, sink.pen_samples.back().screen_y,
+        {0, -1200, 2560, 2640});
+    CHECK(pt_top.x == 960 && pt_top.y == 600);
+
+    // Asymmetric 3-monitor layout where another screen makes SM_XVIRTUALSCREEN
+    // and SM_YVIRTUALSCREEN negative even though secondary sits at (3840, 0).
+    const auto pt_mixed = to_synthetic_pointer_pixel(
+        5120, 800, {-1920, -360, 8320, 2160});
+    CHECK(pt_mixed.x == 7040 && pt_mixed.y == 1160);
+  }
+}
+
+void test_windows_pen_topology_change_target_update_and_state_preservation() {
+  using namespace deskmate::protocol;
+  using namespace deskmate::windows;
+
+  MockTouchSink sink;
+  sink.pen_available = true;
+  InputInjector inj({0, 0, 1920, 1080}, &sink,
+                    TouchInputMode::CompatibleGestures);
+
+  PenInputEvent down{};
+  down.phase = PenPhase::Down;
+  down.flags = kPenFlagInRange | kPenFlagTipDown;
+  down.x = 0.5F;
+  down.y = 0.5F;
+  down.pressure = 0.5F;
+  CHECK(inj.inject_pen(down));
+  CHECK(sink.pen_samples.back().screen_x == 960);
+  CHECK(sink.pen_samples.back().screen_y == 540);
+
+  // Calling set_target with identical bounds must not interrupt an active stroke.
+  inj.set_target({0, 0, 1920, 1080});
+  CHECK(!sink.pen_reset_called);
+  CHECK(sink.topology_notify_count == 0);
+
+  // Changing target (e.g., VDD extended display attached or moved left) must
+  // reset stale stroke, clear cached coordinates, and notify sink for rebuild.
+  inj.set_target({-2800, 0, 2800, 1840});
+  CHECK(sink.pen_reset_called);
+  CHECK(sink.topology_notify_count == 1);
+
+  PenInputEvent next_down = down;
+  next_down.x = 0.5F;
+  next_down.y = 0.25F;
+  CHECK(inj.inject_pen(next_down));
+  CHECK(sink.pen_samples.back().screen_x == -1400);
+  CHECK(sink.pen_samples.back().screen_y == 460);
+
+  inj.notify_display_topology_changed();
+  CHECK(sink.topology_notify_count == 2);
+
+  const DesktopRect base{0, 0, 1920, 1080};
+  CHECK(!virtual_bounds_changed(base, {0, 0, 1920, 1080}));
+  CHECK(virtual_bounds_changed(base, {-2800, 0, 4720, 1840}));
+  CHECK(virtual_bounds_changed(base, {0, -400, 1920, 1480}));
+  CHECK(virtual_bounds_changed(base, {0, 0, 4480, 1440}));
+}
+
+void test_windows_synthetic_pen_win32_flag_state_machine() {
+  using namespace deskmate::protocol;
+  using namespace deskmate::windows;
+
+  constexpr std::uint32_t kNew = 0x00000001U;
+  constexpr std::uint32_t kInRange = 0x00000002U;
+  constexpr std::uint32_t kInContact = 0x00000004U;
+  constexpr std::uint32_t kFirstButton = 0x00000010U;
+  constexpr std::uint32_t kPrimary = 0x00002000U;
+  constexpr std::uint32_t kCanceled = 0x00008000U;
+  constexpr std::uint32_t kDown = 0x00010000U;
+  constexpr std::uint32_t kUpdate = 0x00020000U;
+  constexpr std::uint32_t kUp = 0x00040000U;
+
+  // 1. Direct Down without prior HoverEnter injects proximity INRANGE before DOWN.
+  PenContactSample down{};
+  down.phase = PenPhase::Down;
+  down.in_range = true;
+  down.in_contact = true;
+  down.pressure = 640U;
+  down.tilt_x = 12;
+  down.tilt_y = -8;
+  const auto down_steps = plan_synthetic_pen_frames(false, false, down);
+  CHECK(down_steps.size() == 2U);
+  CHECK(down_steps[0].pointer_flags == (kInRange | kNew | kUpdate | kPrimary));
+  CHECK(down_steps[0].button_change_type == 0);
+  CHECK(down_steps[0].pressure == 0U);
+  CHECK(down_steps[0].next_in_range && !down_steps[0].next_in_contact);
+
+  CHECK(down_steps[1].pointer_flags ==
+        (kInRange | kInContact | kDown | kFirstButton | kPrimary));
+  CHECK(down_steps[1].button_change_type == 1);
+  CHECK(down_steps[1].pressure == 640U);
+  CHECK(down_steps[1].next_in_range && down_steps[1].next_in_contact);
+
+  // 2. Move with active contact emits UPDATE; Move without prior Down heals with DOWN.
+  PenContactSample move = down;
+  move.phase = PenPhase::Move;
+  move.pressure = 800U;
+  const auto move_active = plan_synthetic_pen_frames(true, true, move);
+  CHECK(move_active.size() == 1U);
+  CHECK(move_active[0].pointer_flags ==
+        (kInRange | kInContact | kUpdate | kFirstButton | kPrimary));
+  CHECK(move_active[0].button_change_type == 0);
+
+  const auto move_healed = plan_synthetic_pen_frames(true, false, move);
+  CHECK(move_healed.size() == 1U);
+  CHECK((move_healed[0].pointer_flags & kDown) != 0U);
+  CHECK(move_healed[0].button_change_type == 1);
+  CHECK(move_healed[0].next_in_contact);
+
+  // 3. HoverExit from active contact synthesizes UP then range-exit UPDATE.
+  PenContactSample exit_ev{};
+  exit_ev.phase = PenPhase::HoverExit;
+  const auto exit_steps = plan_synthetic_pen_frames(true, true, exit_ev);
+  CHECK(exit_steps.size() == 2U);
+  CHECK(exit_steps[0].pointer_flags == (kInRange | kUp | kPrimary));
+  CHECK(exit_steps[0].button_change_type == 2);
+  CHECK(exit_steps[0].next_in_range && !exit_steps[0].next_in_contact);
+  CHECK(exit_steps[1].pointer_flags == (kUpdate | kPrimary));
+  CHECK(exit_steps[1].button_change_type == 0);
+  CHECK(!exit_steps[1].next_in_range && !exit_steps[1].next_in_contact);
+
+  // Duplicate HoverExit while already out-of-range emits nothing.
+  CHECK(plan_synthetic_pen_frames(false, false, exit_ev).empty());
+
+  // 4. Cancel clears both in_range and in_contact.
+  PenContactSample cancel_ev{};
+  cancel_ev.phase = PenPhase::Cancel;
+  const auto cancel_steps = plan_synthetic_pen_frames(true, true, cancel_ev);
+  CHECK(cancel_steps.size() == 1U);
+  CHECK((cancel_steps[0].pointer_flags & (kCanceled | kUp | kPrimary)) ==
+        (kCanceled | kUp | kPrimary));
+  CHECK(cancel_steps[0].button_change_type == 2);
+  CHECK(!cancel_steps[0].next_in_range && !cancel_steps[0].next_in_contact);
+}
+
 }  // namespace
 
 int main() {
@@ -2134,6 +2615,12 @@ int main() {
   test_windows_pen_state_machine_fallback_and_mirror_cache();
   test_windows_drawing_tablet_trackpad_and_pen_isolation();
   test_windows_pen_hover_exit_and_cancel_preserve_cursor();
+  test_capture_sync_worker_nonblocking_and_coalescing();
+  test_capture_sync_worker_suspend_and_stop_barrier();
+  test_capture_sync_worker_keeps_session_link_pumping_during_slow_setup();
+  test_windows_pen_multimonitor_virtual_screen_offset_and_clamping();
+  test_windows_pen_topology_change_target_update_and_state_preservation();
+  test_windows_synthetic_pen_win32_flag_state_machine();
   if (failures != 0) {
     return 1;
   }

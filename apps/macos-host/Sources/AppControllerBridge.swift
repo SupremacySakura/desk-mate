@@ -726,13 +726,15 @@ extension AppController {
     }
 
     func targetBoundsForPen(channel: DeviceChannel, isDrawingTabletSurface: Bool) -> CGRect {
-        if channel.workMode == 4 || isDrawingTabletSurface {
-            if let physical = resolveMirrorPhysicalDisplay(for: channel) {
-                return CGDisplayBounds(physical.id)
-            }
-            return CGDisplayBounds(CGMainDisplayID())
-        }
-        return channel.displaySession?.bounds() ?? CGDisplayBounds(CGMainDisplayID())
+        resolvePenTargetBounds(
+            workMode: channel.workMode,
+            isDrawingTabletSurface: isDrawingTabletSurface,
+            mirrorPhysicalBounds: {
+                resolveMirrorPhysicalDisplay(for: channel).map { CGDisplayBounds($0.id) }
+            },
+            virtualDisplayBounds: channel.displaySession?.bounds(),
+            mainDisplayBounds: CGDisplayBounds(CGMainDisplayID())
+        )
     }
 
     func drainInput(_ bridge: OpaquePointer, for channel: DeviceChannel) {

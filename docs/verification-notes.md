@@ -11,7 +11,7 @@
 运行命令：`make test`
 
 - **协议测试（`core/tests/protocol_tests.cpp`，21 项）**：32 字节显式小端编解码、分片重组/乱序检测、长度与分片边界校验、非视频类型分片拒绝、音频等不支持类型安全丢弃、`testdata/golden/` 跨端 Golden Vectors 逐字节校验。
-- **会话与生命周期测试（`core/tests/session_tests.cpp`，75 项）**：基于内存 `ByteIo` 与确定性 `ManualClock` 验证 `CLIENT_HELLO → STREAM_COMMITTED → 首 IDR` 握手、能力交集与 `proto_rev` 校验、`PREPARE` 幂等、运行中配置切换及超时回滚、`Pause/Resume`、1s/3s 心跳失联、0x05 四时间戳校时、锁屏/睡眠/权限撤销独立降级状态及清理顺序。
+- **会话与生命周期测试（`core/tests/session_tests.cpp`，78 项）**：基于内存 `ByteIo` 与确定性 `ManualClock` 验证 `CLIENT_HELLO → STREAM_COMMITTED → 首 IDR` 握手、能力交集与 `proto_rev` 校验、`PREPARE` 幂等、运行中配置切换及超时回滚、`Pause/Resume`、1s/3s 心跳失联、先读后判超时（停顿 8s 后先消费缓冲区心跳/握手应答而不误判断连）、0x05 四时间戳校时、锁屏/睡眠/权限撤销独立降级状态及清理顺序。
 - **调度与恢复测试（`core/tests/scheduling_tests.cpp`，15 项）**：控制/输入消息在视频分片边界插队调度、字节数与帧龄双阈值拥塞丢帧（完整 GOP 边界）、`REQUEST_IDR` 与 `recovery_id` 去抖复用、Last Good Frame 门控及 `STOPPING` 立即取消。
 
 ### macOS Host 端测试（`apps/macos-host/Makefile`）
@@ -73,6 +73,7 @@
 | 极端时序下 MFT 事件丢失 | `EventBridge` 只存单个 `IMFAsyncResult*`，新回调覆盖未处理结果 | 改为 `std::deque<IMFAsyncResult*>`；空闲等待改 50 ms 看门狗，避免 `BeginGetEvent` 失败后永久挂起 |
 | 120 Hz 首挂仍落到 60 Hz | Parsec VDD 的 `HKLM\SOFTWARE\Parsec\vdd\0..4` 是全局模式槽位，驱动只在加载与 `VDD_IOCTL_ADD` 时读取 | 自定义模式改回在 `VDD_IOCTL_ADD` **之前**写 `...\vdd\0`，失败时日志提示管理员权限 |
 | UI 每 250 ms 卡顿 | `snapshot_ui_state()` 每次都 `probe_status()`，枚举显示器并开关 VDD 设备句柄 | `probe_status()` 结果缓存 30 s，服务启停/重试/显示变化/虚拟屏增删时失效 |
+| 首连或切模式创建虚拟屏耗时 3–8 秒导致平板 3 秒心跳断连 | ① `EndpointCore::pump()` 在消费接收缓冲区前先判定 `HeartbeatTimeout` / 阶段超时；② Windows `link_worker_loop()` 同步调用 `ensure_capture_for_channel()`，建 VDD + DXGI/MFT 阻塞 USB 心跳线程 | ① `EndpointCore::pump()` 改为先排空读缓冲并更新 `last_valid_message_ns_` / 状态机，再判定阶段超时与心跳超时，并立即发送/刷新心跳；② 为每条 `LinkChannel` 引入 `CaptureSyncWorker` 异步线程执行建屏与采集启停，待机/重启/回收通过 `suspend_and_wait()` 与 `stop_and_join()` 屏障防竞态与幽灵虚拟屏 |
 
 ---
 
