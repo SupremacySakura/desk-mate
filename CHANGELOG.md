@@ -8,6 +8,24 @@
 
 ---
 
+## [v1.18.1] - 2026-12-10
+
+相对 `v1.18.0` 的主要差异：
+
+### ✨ 新增功能
+- **鸿蒙 / Android 电脑端下载地址提示卡（`apps/harmonyos-client`、`apps/android-client`，PR #27）**：双端客户端在首页未连接引导区与设置 / 关于页新增「电脑端下载」提示卡，展示官网与 GitHub Releases 地址，仅提供纯文本展示与免权限本地复制，零外链跳转与零新增网络权限。
+
+### ⚡ 体验优化与文档同步
+- **中英文 README 与 Windows Ink 使用指引更新（`README.md`、`README.en.md`、`website/`，PR #26）**：更新中英文 README 展示截图、官网入口与目录锚点；在官网 Windows 指南与数位屏文档补充 Windows Ink（`WM_POINTER`）与 Krita 输入 API 切换说明。
+
+### 🐛 问题修复
+- **修复鸿蒙副屏 / 镜像模式数位屏直画不可用与 macOS 镜像笔边界（`apps/harmonyos-client`、`apps/macos-host`，PR #25）**：在鸿蒙 `XComponent` 上方新增透明 ArkTS 交互承接层，彻底解决 `libraryname` 吞掉 ArkTS 触控 / 悬停事件导致的扩展屏 / 镜像屏手写笔直画与 10 秒笔激活双指手势不可用问题；macOS 端补齐镜像副屏 `targetBoundsForPen` 边界映射。
+- **修复核心心跳误断连与 Windows 虚拟屏 / 多屏合成笔坐标（`core/`、`apps/windows-host`，PR #25）**：`core/src/session.cpp` 调整 `EndpointCore::pump()` 为先消费接收缓冲区再判超时；Windows 端引入每链路异步 `CaptureSyncWorker` 将虚拟屏建屏 / 采集初始化移出 USB 心跳线程，彻底消除慢速建屏触发 3 秒心跳断连；同步修复 Windows `InjectSyntheticPointerInput` 相对虚拟桌面左上角 `(SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN)` 坐标偏移、拓扑变化自动重建合成笔句柄、Per-Monitor V2 DPI 守卫及多屏目标同步。
+
+安装与驱动说明请见 [README.md](./README.md)。
+
+---
+
 ## [v1.18.0] - 2026-12-09
 
 相对 `v1.17.0` 的主要差异：

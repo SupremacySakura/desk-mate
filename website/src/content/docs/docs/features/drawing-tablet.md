@@ -94,7 +94,7 @@ description: 数位屏直画、零视频流纯数位板模式（WorkMode::Drawin
 ### Windows 主控端（原生 Windows Ink）
 
 - 采用 Windows 10 1809+ 原生 Win32 `CreateSyntheticPointerDevice(PT_PEN)` + `InjectSyntheticPointerInput`（Windows Ink / `WM_POINTER` 通路），**免装第三方数位板驱动**，支持 1024 级压感、X/Y 倾角与笔侧键。
-- **开启 Windows Ink / Tablet PC 模式**：纯用户态合成笔不走旧版 Wintab 内核驱动，请确保在绘画软件中启用 **Windows Ink**（如 Krita：`设置 → 配置 Krita → 数位板设置 → Windows 8+ 指针输入 (Windows Ink)`；Clip Studio Paint：`偏好设置 → 数位板 → Tablet PC`）。
+- **开启 Windows Ink / Tablet PC 模式**：DeskMate Windows 端通过系统原生 **Windows Ink（`WM_POINTER`）** 注入免驱压感，不走旧版 `WinTab` 内核驱动。在 **Krita**（及部分默认走旧版 `WinTab` 的软件）中使用时，需在 **设置 → 配置 Krita → 数位板设置** 中将数位板输入 API 切换为 **Windows 8+ Pointer Input（Windows Ink）** 并完全重启软件；Clip Studio Paint 请在 **偏好设置 → 数位板** 中启用 **Tablet PC**。
 - **管理员权限与 UIPI 边界**：受 Windows UIPI 安全隔离限制，若目标绘画软件（如部分以管理员身份运行的修图/建模软件）以管理员身份启动，**「桌伴副屏」Windows 主控端也必须以管理员身份运行**，否则合成笔事件会被系统拦截。
 
 ## 相关文档
