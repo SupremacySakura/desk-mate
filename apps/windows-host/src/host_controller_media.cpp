@@ -73,6 +73,7 @@ void HostController::ensure_capture_for_channel(
           std::lock_guard ilock(ch->injector_mutex);
           ch->injector->set_target(
               InjectorTarget{phys->left, phys->top, phys->width, phys->height});
+          ch->injector->notify_display_topology_changed();
         }
         ch->capture_error.clear();
       } else {
@@ -200,6 +201,7 @@ void HostController::ensure_capture_for_channel(
           std::lock_guard ilock(ch->injector_mutex);
           ch->injector->set_target(
               InjectorTarget{phys->left, phys->top, phys->width, phys->height});
+          ch->injector->notify_display_topology_changed();
         }
         cap_opts.monitor_handle = phys->handle;
         cap_opts.monitor_device_name = phys->name;
@@ -748,17 +750,29 @@ void HostController::rearrange_monitors() {
       }
     }
   }
-  if (!placements.empty() && arrange_extended_monitors(placements)) {
+  if (!placements.empty()) {
+    (void)arrange_extended_monitors(placements);
+  }
+  {
     std::lock_guard lock(mutex_);
     refresh_monitors_locked();
     for (auto& [id, ch] : channels_) {
       (void)id;
-      const MonitorInfo* matched = find_monitor_by_identity(
-          monitors_, ch->monitor_adapter_low, ch->monitor_adapter_high,
-          ch->monitor_target_id, ch->monitor_device_name, ch->monitor_handle);
+      const bool mirror_or_tablet =
+          ch->capture_work_mode ==
+              deskmate::protocol::WorkMode::MirrorDisplay ||
+          ch->capture_work_mode == deskmate::protocol::WorkMode::DrawingTablet;
+      const MonitorInfo* matched =
+          mirror_or_tablet
+              ? pick_physical_mirror_monitor_locked(ch)
+              : find_monitor_by_identity(
+                    monitors_, ch->monitor_adapter_low, ch->monitor_adapter_high,
+                    ch->monitor_target_id, ch->monitor_device_name,
+                    ch->monitor_handle);
       if (matched != nullptr) {
         ch->monitor_handle = matched->handle;
         ch->monitor_device_name = matched->name;
+        ch->monitor_display_id = matched->display_id;
         ch->monitor_adapter_low = matched->adapter_low;
         ch->monitor_adapter_high = matched->adapter_high;
         ch->monitor_target_id = matched->target_id;
@@ -766,7 +780,11 @@ void HostController::rearrange_monitors() {
           std::lock_guard ilock(ch->injector_mutex);
           ch->injector->set_target(InjectorTarget{
               matched->left, matched->top, matched->width, matched->height});
+          ch->injector->notify_display_topology_changed();
         }
+      } else if (ch->injector != nullptr) {
+        std::lock_guard ilock(ch->injector_mutex);
+        ch->injector->notify_display_topology_changed();
       }
     }
   }

@@ -100,6 +100,40 @@ struct DesktopRect {
   int height{1200};
 };
 
+struct SyntheticPoint {
+  int x{};
+  int y{};
+};
+
+// Describes a single Win32 POINTER_TYPE_INFO (PT_PEN) packet produced by the
+// synthetic-pointer state machine. Kept platform-neutral so tests on any OS
+// can verify Win32 flags, button-change transitions, and coordinate offsets.
+struct SyntheticPenFrameSpec {
+  std::uint32_t pointer_flags{};
+  std::uint32_t pen_flags{};
+  std::uint32_t pen_mask{};
+  std::uint32_t pressure{};
+  std::uint32_t rotation{};
+  std::int32_t tilt_x{};
+  std::int32_t tilt_y{};
+  std::int32_t button_change_type{};
+  bool next_in_range{false};
+  bool next_in_contact{false};
+};
+
+// Translates a primary-relative virtual desktop pixel coordinate (such as
+// MONITORINFO.rcMonitor or DXGI DesktopCoordinates) to the virtual-screen
+// bounding-box-relative coordinate required by Win32
+// InjectSyntheticPointerInput (offset from SM_XVIRTUALSCREEN / SM_YVIRTUALSCREEN).
+[[nodiscard]] SyntheticPoint to_synthetic_pointer_pixel(
+    int screen_x, int screen_y, const DesktopRect& virtual_bounds) noexcept;
+
+[[nodiscard]] bool virtual_bounds_changed(const DesktopRect& prev,
+                                          const DesktopRect& curr) noexcept;
+
+[[nodiscard]] std::vector<SyntheticPenFrameSpec> plan_synthetic_pen_frames(
+    bool prev_in_range, bool prev_in_contact, const PenContactSample& sample);
+
 enum class ShortcutKey {
   ZoomIn,         // Ctrl + '='
   ZoomOut,        // Ctrl + '-'
@@ -156,6 +190,7 @@ class TouchInputSink {
     return false;
   }
   virtual void reset_pen_input() {}
+  virtual void notify_display_topology_changed() {}
 };
 
 [[nodiscard]] std::unique_ptr<TouchInputSink> make_win32_touch_sink();
@@ -188,6 +223,7 @@ class InputInjector {
   bool inject_pen(const deskmate::protocol::PenInputEvent& event);
   void tick(double now_seconds = -1.0);
   void reset();
+  void notify_display_topology_changed();
 
   [[nodiscard]] bool has_active_momentum() const;
   [[nodiscard]] bool primary_down() const;

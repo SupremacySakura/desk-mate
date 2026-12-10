@@ -271,8 +271,25 @@ struct Win32PenInjectionApi {
   FnCreateSyntheticPointerDevice create_device{nullptr};
   FnInjectSyntheticPointerInput inject{nullptr};
   FnDestroySyntheticPointerDevice destroy_device{nullptr};
-  HANDLE device{nullptr};
-  bool ready{false};
+  bool available{false};
+};
+
+class ScopedPerMonitorV2Dpi {
+ public:
+  ScopedPerMonitorV2Dpi() {
+    prev_ = SetThreadDpiAwarenessContext(
+        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+  }
+  ~ScopedPerMonitorV2Dpi() {
+    if (prev_ != nullptr) {
+      (void)SetThreadDpiAwarenessContext(prev_);
+    }
+  }
+  ScopedPerMonitorV2Dpi(const ScopedPerMonitorV2Dpi&) = delete;
+  ScopedPerMonitorV2Dpi& operator=(const ScopedPerMonitorV2Dpi&) = delete;
+
+ private:
+  DPI_AWARENESS_CONTEXT prev_{nullptr};
 };
 
 // InitializeTouchInjection creates/resets the process-wide kernel touch
@@ -312,10 +329,8 @@ const Win32PenInjectionApi& win32_pen_api() {
       api.destroy_device = reinterpret_cast<FnDestroySyntheticPointerDevice>(
           reinterpret_cast<void*>(
               GetProcAddress(user32, "DestroySyntheticPointerDevice")));
-      if (api.create_device != nullptr && api.inject != nullptr) {
-        api.device = api.create_device(PT_PEN, 1, POINTER_FEEDBACK_DEFAULT);
-        api.ready = (api.device != nullptr);
-      }
+      api.available =
+          (api.create_device != nullptr && api.inject != nullptr);
     }
   });
   return api;
@@ -329,9 +344,15 @@ class Win32TouchInputSink final : public TouchInputSink {
     inject_touch_ = api.inject;
     touch_ready_ = api.ready;
     const auto& pen_api = win32_pen_api();
-    pen_device_ = pen_api.device;
+    create_pen_device_ = pen_api.create_device;
     inject_pen_ = pen_api.inject;
-    pen_ready_ = pen_api.ready;
+    destroy_pen_device_ = pen_api.destroy_device;
+    pen_available_ = pen_api.available;
+  }
+
+  ~Win32TouchInputSink() override {
+    reset_pen_input();
+    destroy_owned_pen_device();
   }
 
   void warp_cursor(int x, int y) override { SetCursorPos(x, y); }
@@ -522,6 +543,7 @@ class Win32TouchInputSink final : public TouchInputSink {
   }
 
   DesktopRect desktop_union_bounds(const InjectorTarget& fallback) override {
+    ScopedPerMonitorV2Dpi dpi_guard;
     const int w = GetSystemMetrics(SM_CXVIRTUALSCREEN);
     const int h = GetSystemMetrics(SM_CYVIRTUALSCREEN);
     if (w <= 0 || h <= 0) {
@@ -590,126 +612,173 @@ class Win32TouchInputSink final : public TouchInputSink {
   }
 
   [[nodiscard]] bool pen_injection_available() const override {
-    return pen_ready_;
+    return pen_available_;
+  }
+
+  void notify_display_topology_changed() override {
+    pen_topology_dirty_ = true;
   }
 
   bool send_pen_input(const PenContactSample& sample) override {
-    if (!pen_ready_ || pen_device_ == nullptr || inject_pen_ == nullptr) {
+    if (!pen_available_ || inject_pen_ == nullptr) {
       return false;
     }
-    using deskmate::protocol::PenPhase;
-    auto build_pen_info = [&](PenPhase phase, bool in_range, bool in_contact,
-                              std::uint32_t pressure) {
+    ScopedPerMonitorV2Dpi dpi_guard;
+    const DesktopRect vbounds = query_virtual_screen_bounds();
+    if (!ensure_pen_device_for_bounds(vbounds)) {
+      return false;
+    }
+
+    auto dispatch = [&]() {
+      return inject_pen_to_device(pen_device_, vbounds, sample);
+    };
+    if (dispatch()) {
+      return true;
+    }
+    if (GetLastError() == ERROR_INVALID_HANDLE && !pen_in_contact_) {
+      destroy_owned_pen_device();
+      pen_in_range_ = false;
+      pen_in_contact_ = false;
+      if (ensure_pen_device_for_bounds(vbounds)) {
+        return dispatch();
+      }
+    }
+    return false;
+  }
+
+  void reset_pen_input() override {
+    if (!pen_available_ || pen_device_ == nullptr ||
+        (!pen_in_range_ && !pen_in_contact_)) {
+      pen_in_range_ = false;
+      pen_in_contact_ = false;
+      return;
+    }
+    ScopedPerMonitorV2Dpi dpi_guard;
+    release_pen_on_device(pen_device_, pen_virtual_bounds_);
+  }
+
+ private:
+  static DesktopRect query_virtual_screen_bounds() {
+    const int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+    const int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    const int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+    const int vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    return {vx, vy, std::max(0, vw), std::max(0, vh)};
+  }
+
+  void destroy_owned_pen_device() {
+    if (pen_device_ != nullptr && destroy_pen_device_ != nullptr) {
+      destroy_pen_device_(pen_device_);
+    }
+    pen_device_ = nullptr;
+    pen_virtual_bounds_ = {};
+  }
+
+  bool inject_pen_to_device(HANDLE device, const DesktopRect& vbounds,
+                            const PenContactSample& sample) {
+    if (device == nullptr || inject_pen_ == nullptr) {
+      return false;
+    }
+    const SyntheticPoint pt =
+        to_synthetic_pointer_pixel(sample.screen_x, sample.screen_y, vbounds);
+    const auto steps =
+        plan_synthetic_pen_frames(pen_in_range_, pen_in_contact_, sample);
+    if (steps.empty()) {
+      return true;
+    }
+
+    for (const auto& step : steps) {
       DmPointerTypeInfo pti{};
       pti.type = PT_PEN;
       auto& pen = pti.penInfo;
       pen.pointerInfo.pointerType = PT_PEN;
       pen.pointerInfo.pointerId = 1;
-      pen.pointerInfo.ptPixelLocation.x = sample.screen_x;
-      pen.pointerInfo.ptPixelLocation.y = sample.screen_y;
+      pen.pointerInfo.pointerFlags = step.pointer_flags;
+      pen.pointerInfo.ptPixelLocation.x = pt.x;
+      pen.pointerInfo.ptPixelLocation.y = pt.y;
+      pen.pointerInfo.ptPixelLocationRaw.x = pt.x;
+      pen.pointerInfo.ptPixelLocationRaw.y = pt.y;
+      pen.pointerInfo.historyCount = 1;
+      pen.pointerInfo.dwTime = 0;
+      pen.pointerInfo.PerformanceCount = 0;
+      pen.pointerInfo.ButtonChangeType = step.button_change_type;
+      pen.penFlags = step.pen_flags;
+      pen.penMask = step.pen_mask;
+      pen.pressure = step.pressure;
+      pen.rotation = step.rotation;
+      pen.tiltX = step.tilt_x;
+      pen.tiltY = step.tilt_y;
 
-      UINT32 pflags = POINTER_FLAG_NONE;
-      switch (phase) {
-        case PenPhase::HoverEnter:
-        case PenPhase::HoverMove:
-          pflags = POINTER_FLAG_INRANGE | POINTER_FLAG_UPDATE;
-          break;
-        case PenPhase::HoverExit:
-          pflags = POINTER_FLAG_UPDATE;
-          break;
-        case PenPhase::Down:
-          pflags = POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT |
-                   POINTER_FLAG_DOWN | POINTER_FLAG_FIRSTBUTTON;
-          break;
-        case PenPhase::Move:
-          pflags = POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT |
-                   POINTER_FLAG_UPDATE | POINTER_FLAG_FIRSTBUTTON;
-          break;
-        case PenPhase::Up:
-          pflags = POINTER_FLAG_INRANGE | POINTER_FLAG_UP;
-          break;
-        case PenPhase::Cancel:
-          pflags = POINTER_FLAG_CANCELED |
-                   (pen_in_contact_ ? POINTER_FLAG_UP : POINTER_FLAG_UPDATE);
-          break;
-      }
-      if (sample.barrel && in_range) {
-        pflags |= POINTER_FLAG_SECONDBUTTON;
-      }
-      pen.pointerInfo.pointerFlags = pflags;
-
-      UINT32 pen_flags = PEN_FLAG_NONE;
-      if (sample.barrel) pen_flags |= PEN_FLAG_BARREL;
-      if (sample.inverted) pen_flags |= PEN_FLAG_INVERTED;
-      if (sample.eraser) pen_flags |= PEN_FLAG_ERASER;
-      pen.penFlags = pen_flags;
-      UINT32 pen_mask = PEN_MASK_PRESSURE | PEN_MASK_TILT_X | PEN_MASK_TILT_Y;
-      if (sample.rotation != 0U) {
-        pen_mask |= PEN_MASK_ROTATION;
-      }
-      pen.penMask = pen_mask;
-      pen.pressure = in_contact ? std::min<UINT32>(1024U, pressure) : 0U;
-      pen.rotation = sample.rotation % 360U;
-      pen.tiltX = std::clamp<INT32>(sample.tilt_x, -90, 90);
-      pen.tiltY = std::clamp<INT32>(sample.tilt_y, -90, 90);
-      return pti;
-    };
-
-    if (sample.phase == PenPhase::HoverExit && pen_in_contact_) {
-      const auto up_pti = build_pen_info(PenPhase::Up, true, false, 0U);
-      if (inject_pen_(pen_device_, &up_pti, 1) == FALSE) {
+      if (inject_pen_(device, &pti, 1) == FALSE) {
         return false;
       }
-      pen_in_contact_ = false;
-      pen_in_range_ = true;
-    }
-
-    const auto pti = build_pen_info(sample.phase, sample.in_range,
-                                    sample.in_contact, sample.pressure);
-    const bool ok = inject_pen_(pen_device_, &pti, 1) != FALSE;
-    if (ok) {
       pen_last_x_ = sample.screen_x;
       pen_last_y_ = sample.screen_y;
-      pen_in_range_ = sample.in_range;
-      pen_in_contact_ = sample.in_contact;
-    } else if (sample.in_range) {
-      pen_in_range_ = true;
+      pen_in_range_ = step.next_in_range;
+      pen_in_contact_ = step.next_in_contact;
     }
-    return ok;
+    return true;
   }
 
-  void reset_pen_input() override {
-    if (!pen_ready_ || (!pen_in_range_ && !pen_in_contact_)) {
+  void release_pen_on_device(HANDLE device, const DesktopRect& vbounds) {
+    if (device == nullptr || (!pen_in_range_ && !pen_in_contact_)) {
+      pen_in_range_ = false;
+      pen_in_contact_ = false;
       return;
     }
-    const bool was_in_range = pen_in_range_;
-    const bool was_in_contact = pen_in_contact_;
     const int last_x = pen_last_x_;
     const int last_y = pen_last_y_;
-    if (was_in_contact) {
+    if (pen_in_contact_) {
       PenContactSample cancel_sample{};
       cancel_sample.phase = deskmate::protocol::PenPhase::Cancel;
       cancel_sample.screen_x = last_x;
       cancel_sample.screen_y = last_y;
-      cancel_sample.in_range = was_in_range;
+      cancel_sample.in_range = false;
       cancel_sample.in_contact = false;
-      (void)send_pen_input(cancel_sample);
+      (void)inject_pen_to_device(device, vbounds, cancel_sample);
     }
-    if (was_in_range) {
+    if (pen_in_range_) {
       PenContactSample exit_sample{};
       exit_sample.phase = deskmate::protocol::PenPhase::HoverExit;
       exit_sample.screen_x = last_x;
       exit_sample.screen_y = last_y;
       exit_sample.in_range = false;
       exit_sample.in_contact = false;
-      (void)send_pen_input(exit_sample);
+      (void)inject_pen_to_device(device, vbounds, exit_sample);
     }
     pen_in_range_ = false;
     pen_in_contact_ = false;
   }
 
- private:
+  bool ensure_pen_device_for_bounds(const DesktopRect& vbounds) {
+    if (create_pen_device_ == nullptr || inject_pen_ == nullptr) {
+      return false;
+    }
+    const bool need_rebuild =
+        (pen_device_ == nullptr) || pen_topology_dirty_ ||
+        virtual_bounds_changed(pen_virtual_bounds_, vbounds);
+    if (!need_rebuild) {
+      return true;
+    }
+    if (pen_device_ != nullptr) {
+      release_pen_on_device(pen_device_, pen_virtual_bounds_);
+      destroy_owned_pen_device();
+    }
+    pen_in_range_ = false;
+    pen_in_contact_ = false;
+    pen_device_ =
+        create_pen_device_(PT_PEN, 1, POINTER_FEEDBACK_DEFAULT);
+    if (pen_device_ == nullptr) {
+      pen_topology_dirty_ = true;
+      return false;
+    }
+    pen_virtual_bounds_ = vbounds;
+    pen_topology_dirty_ = false;
+    return true;
+  }
+
   static void to_virtual_absolute(int sx, int sy, int& abs_x, int& abs_y) {
+    ScopedPerMonitorV2Dpi dpi_guard;
     const int vw = std::max(1, GetSystemMetrics(SM_CXVIRTUALSCREEN) - 1);
     const int vh = std::max(1, GetSystemMetrics(SM_CYVIRTUALSCREEN) - 1);
     const int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
@@ -723,9 +792,13 @@ class Win32TouchInputSink final : public TouchInputSink {
   FnInitializeTouchInjection init_touch_{};
   FnInjectTouchInput inject_touch_{};
   bool touch_ready_{false};
-  HANDLE pen_device_{nullptr};
+  FnCreateSyntheticPointerDevice create_pen_device_{};
   FnInjectSyntheticPointerInput inject_pen_{};
-  bool pen_ready_{false};
+  FnDestroySyntheticPointerDevice destroy_pen_device_{};
+  bool pen_available_{false};
+  HANDLE pen_device_{nullptr};
+  DesktopRect pen_virtual_bounds_{};
+  bool pen_topology_dirty_{true};
   bool pen_in_range_{false};
   bool pen_in_contact_{false};
   int pen_last_x_{0};
@@ -789,8 +862,22 @@ bool InputInjector::has_active_momentum() const {
 }
 
 void InputInjector::set_target(InjectorTarget target) {
+  if (target.left == target_.left && target.top == target_.top &&
+      target.width == target_.width && target.height == target_.height) {
+    return;
+  }
   target_ = target;
+  has_last_cursor_ = false;
   reset();
+  if (sink_ != nullptr) {
+    sink_->notify_display_topology_changed();
+  }
+}
+
+void InputInjector::notify_display_topology_changed() {
+  if (sink_ != nullptr) {
+    sink_->notify_display_topology_changed();
+  }
 }
 
 bool InputInjector::primary_down() const {
@@ -1851,6 +1938,7 @@ void InputInjector::map_point(float nx, float ny, int& x, int& y) const {
       static_cast<int>(std::lround(clamp01(nx) * target_.width));
   y = target_.top +
       static_cast<int>(std::lround(clamp01(ny) * target_.height));
+  clamp_to_rect(x, y, {target_.left, target_.top, target_.width, target_.height});
 }
 
 void InputInjector::clamp_to_rect(int& x, int& y,
@@ -1859,6 +1947,160 @@ void InputInjector::clamp_to_rect(int& x, int& y,
   const int max_y = std::max(rect.top, rect.top + rect.height - 1);
   x = std::clamp(x, rect.left, max_x);
   y = std::clamp(y, rect.top, max_y);
+}
+
+SyntheticPoint to_synthetic_pointer_pixel(
+    int screen_x, int screen_y, const DesktopRect& virtual_bounds) noexcept {
+  return {screen_x - virtual_bounds.left, screen_y - virtual_bounds.top};
+}
+
+bool virtual_bounds_changed(const DesktopRect& prev,
+                            const DesktopRect& curr) noexcept {
+  return prev.left != curr.left || prev.top != curr.top ||
+         prev.width != curr.width || prev.height != curr.height;
+}
+
+std::vector<SyntheticPenFrameSpec> plan_synthetic_pen_frames(
+    bool prev_in_range, bool prev_in_contact, const PenContactSample& sample) {
+  using deskmate::protocol::PenPhase;
+  constexpr std::uint32_t kPtrFlagNew = 0x00000001U;
+  constexpr std::uint32_t kPtrFlagInRange = 0x00000002U;
+  constexpr std::uint32_t kPtrFlagInContact = 0x00000004U;
+  constexpr std::uint32_t kPtrFlagFirstButton = 0x00000010U;
+  constexpr std::uint32_t kPtrFlagSecondButton = 0x00000020U;
+  constexpr std::uint32_t kPtrFlagPrimary = 0x00002000U;
+  constexpr std::uint32_t kPtrFlagCanceled = 0x00008000U;
+  constexpr std::uint32_t kPtrFlagDown = 0x00010000U;
+  constexpr std::uint32_t kPtrFlagUpdate = 0x00020000U;
+  constexpr std::uint32_t kPtrFlagUp = 0x00040000U;
+  constexpr std::int32_t kBtnChangeNone = 0;
+  constexpr std::int32_t kBtnChangeFirstDown = 1;
+  constexpr std::int32_t kBtnChangeFirstUp = 2;
+  constexpr std::uint32_t kPenFlagBarrel = 0x00000001U;
+  constexpr std::uint32_t kPenFlagInverted = 0x00000002U;
+  constexpr std::uint32_t kPenFlagEraser = 0x00000004U;
+  constexpr std::uint32_t kPenMaskPressure = 0x00000001U;
+  constexpr std::uint32_t kPenMaskRotation = 0x00000002U;
+  constexpr std::uint32_t kPenMaskTiltX = 0x00000004U;
+  constexpr std::uint32_t kPenMaskTiltY = 0x00000008U;
+
+  std::vector<SyntheticPenFrameSpec> steps;
+  auto make_step = [&](std::uint32_t pflags, std::int32_t button_change,
+                       bool next_in_range, bool next_in_contact,
+                       std::uint32_t pressure) {
+    SyntheticPenFrameSpec spec{};
+    if (sample.barrel && next_in_range) {
+      pflags |= kPtrFlagSecondButton;
+    }
+    spec.pointer_flags = pflags | kPtrFlagPrimary;
+    std::uint32_t pen_flags = 0U;
+    if (sample.barrel) pen_flags |= kPenFlagBarrel;
+    if (sample.inverted) pen_flags |= kPenFlagInverted;
+    if (sample.eraser) pen_flags |= kPenFlagEraser;
+    spec.pen_flags = pen_flags;
+    std::uint32_t pen_mask =
+        kPenMaskPressure | kPenMaskTiltX | kPenMaskTiltY;
+    if (sample.rotation != 0U) {
+      pen_mask |= kPenMaskRotation;
+    }
+    spec.pen_mask = pen_mask;
+    spec.pressure = next_in_contact ? std::min<std::uint32_t>(1024U, pressure)
+                                    : 0U;
+    spec.rotation = sample.rotation % 360U;
+    spec.tilt_x = std::clamp<std::int32_t>(sample.tilt_x, -90, 90);
+    spec.tilt_y = std::clamp<std::int32_t>(sample.tilt_y, -90, 90);
+    spec.button_change_type = button_change;
+    spec.next_in_range = next_in_range;
+    spec.next_in_contact = next_in_contact;
+    return spec;
+  };
+
+  bool in_range = prev_in_range;
+  bool in_contact = prev_in_contact;
+  auto ensure_in_range = [&]() {
+    if (!in_range) {
+      steps.push_back(make_step(kPtrFlagInRange | kPtrFlagNew | kPtrFlagUpdate,
+                                kBtnChangeNone, true, false, 0U));
+      in_range = true;
+      in_contact = false;
+    }
+  };
+
+  switch (sample.phase) {
+    case PenPhase::HoverEnter:
+    case PenPhase::HoverMove: {
+      if (in_contact) {
+        steps.push_back(make_step(kPtrFlagInRange | kPtrFlagUp,
+                                  kBtnChangeFirstUp, true, false, 0U));
+        in_range = true;
+        in_contact = false;
+      }
+      const std::uint32_t new_flag = in_range ? 0U : kPtrFlagNew;
+      steps.push_back(make_step(kPtrFlagInRange | kPtrFlagUpdate | new_flag,
+                                kBtnChangeNone, true, false, 0U));
+      break;
+    }
+    case PenPhase::Down: {
+      ensure_in_range();
+      if (in_contact) {
+        steps.push_back(make_step(kPtrFlagInRange | kPtrFlagInContact |
+                                      kPtrFlagUpdate | kPtrFlagFirstButton,
+                                  kBtnChangeNone, true, true, sample.pressure));
+      } else {
+        steps.push_back(make_step(kPtrFlagInRange | kPtrFlagInContact |
+                                      kPtrFlagDown | kPtrFlagFirstButton,
+                                  kBtnChangeFirstDown, true, true,
+                                  sample.pressure));
+      }
+      break;
+    }
+    case PenPhase::Move: {
+      ensure_in_range();
+      if (!in_contact) {
+        steps.push_back(make_step(kPtrFlagInRange | kPtrFlagInContact |
+                                      kPtrFlagDown | kPtrFlagFirstButton,
+                                  kBtnChangeFirstDown, true, true,
+                                  sample.pressure));
+      } else {
+        steps.push_back(make_step(kPtrFlagInRange | kPtrFlagInContact |
+                                      kPtrFlagUpdate | kPtrFlagFirstButton,
+                                  kBtnChangeNone, true, true, sample.pressure));
+      }
+      break;
+    }
+    case PenPhase::Up: {
+      if (in_contact) {
+        steps.push_back(make_step(kPtrFlagInRange | kPtrFlagUp,
+                                  kBtnChangeFirstUp, true, false, 0U));
+      } else if (in_range) {
+        steps.push_back(make_step(kPtrFlagInRange | kPtrFlagUpdate,
+                                  kBtnChangeNone, true, false, 0U));
+      }
+      break;
+    }
+    case PenPhase::HoverExit: {
+      if (in_contact) {
+        steps.push_back(make_step(kPtrFlagInRange | kPtrFlagUp,
+                                  kBtnChangeFirstUp, true, false, 0U));
+        in_range = true;
+        in_contact = false;
+      }
+      if (in_range) {
+        steps.push_back(make_step(kPtrFlagUpdate, kBtnChangeNone, false, false,
+                                  0U));
+      }
+      break;
+    }
+    case PenPhase::Cancel: {
+      if (in_contact || in_range) {
+        steps.push_back(make_step(
+            kPtrFlagCanceled | (in_contact ? kPtrFlagUp : kPtrFlagUpdate),
+            in_contact ? kBtnChangeFirstUp : kBtnChangeNone, false, false, 0U));
+      }
+      break;
+    }
+  }
+  return steps;
 }
 
 }  // namespace deskmate::windows
