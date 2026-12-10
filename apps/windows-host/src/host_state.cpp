@@ -558,6 +558,13 @@ bool SettingsStore::load() {
   prefs_.default_virtual_scale_percent = normalize_dpi_scale_percent(
       static_cast<int>(root.get_i64("default_virtual_scale_percent", 0)));
   prefs_.allow_input = root.get_bool("allow_input", prefs_.allow_input);
+  if (const auto* clip_val = root.find("clipboardSyncEnabled");
+      clip_val != nullptr && clip_val->type == JsonValue::Type::Bool) {
+    prefs_.clipboard_sync_enabled = clip_val->bool_val;
+  } else {
+    prefs_.clipboard_sync_enabled =
+        root.get_bool("clipboard_sync_enabled", prefs_.clipboard_sync_enabled);
+  }
   prefs_.touch_input_mode =
       touch_mode_from_id(root.get_string("touch_input_mode", "compatible_gestures"));
   prefs_.auto_start_service =
@@ -632,6 +639,8 @@ bool SettingsStore::save() const {
       << prefs_.default_virtual_scale_percent << ",\n";
   out << "  \"allow_input\": " << (prefs_.allow_input ? "true" : "false")
       << ",\n";
+  out << "  \"clipboardSyncEnabled\": "
+      << (prefs_.clipboard_sync_enabled ? "true" : "false") << ",\n";
   out << "  \"touch_input_mode\": \""
       << touch_mode_id(prefs_.touch_input_mode) << "\",\n";
   out << "  \"auto_start_service\": "

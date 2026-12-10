@@ -1,5 +1,6 @@
 #include "deskmate/clock.hpp"
 #include "deskmate/platform/aoa.hpp"
+#include "deskmate/platform/clipboard_sync.hpp"
 #include "deskmate/platform/connection_diagnostics.hpp"
 #include "deskmate/platform/session_profile.hpp"
 #include "deskmate/windows/aoa_links.hpp"
@@ -343,9 +344,11 @@ void test_settings_store_round_trip() {
 
   {
     SettingsStore store(tmp);
+    CHECK(store.prefs().clipboard_sync_enabled);
     store.prefs().auto_virtual_display = false;
     store.prefs().default_position = DisplayPosition::Left;
     store.prefs().allow_input = false;
+    store.prefs().clipboard_sync_enabled = false;
     store.prefs().touch_input_mode = TouchInputMode::VirtualTrackpad;
     store.prefs().auto_start_service = false;
     store.prefs().preferred_monitor_name = "\\\\.\\DISPLAY2";
@@ -358,10 +361,19 @@ void test_settings_store_round_trip() {
   }
 
   {
+    std::ifstream raw_in(tmp);
+    std::string raw_json((std::istreambuf_iterator<char>(raw_in)),
+                         std::istreambuf_iterator<char>());
+    CHECK(raw_json.find("\"clipboardSyncEnabled\": false") !=
+          std::string::npos);
+  }
+
+  {
     SettingsStore reloaded(tmp);
     CHECK(!reloaded.prefs().auto_virtual_display);
     CHECK(reloaded.prefs().default_position == DisplayPosition::Left);
     CHECK(!reloaded.prefs().allow_input);
+    CHECK(!reloaded.prefs().clipboard_sync_enabled);
     CHECK(reloaded.prefs().touch_input_mode == TouchInputMode::VirtualTrackpad);
     CHECK(!reloaded.prefs().auto_start_service);
     CHECK(reloaded.prefs().preferred_monitor_name == "\\\\.\\DISPLAY2");
@@ -2824,6 +2836,123 @@ void test_installer_path_matching_registry_keys_and_apply_update_cli() {
   std::filesystem::remove_all(probe_root, ec);
 }
 
+void test_windows_clipboard_sync_session_and_loop_guard() {
+  using namespace deskmate::platform;
+  using namespace deskmate::windows;
+
+  struct Pipe {
+    std::mutex mu;
+    std::vector<std::uint8_t> bytes;
+    std::size_t offset{0};
+    deskmate::protocol::IoResult read(std::span<std::uint8_t> dst) {
+      std::lock_guard lock(mu);
+      if (offset == bytes.size()) {
+        return {deskmate::protocol::IoStatus::WouldBlock, 0};
+      }
+      const std::size_t n = std::min(dst.size(), bytes.size() - offset);
+      std::copy_n(bytes.begin() + static_cast<std::ptrdiff_t>(offset), n,
+                  dst.begin());
+      offset += n;
+      return {deskmate::protocol::IoStatus::Ok, n};
+    }
+    deskmate::protocol::IoResult write(std::span<const std::uint8_t> src) {
+      std::lock_guard lock(mu);
+      bytes.insert(bytes.end(), src.begin(), src.end());
+      return {deskmate::protocol::IoStatus::Ok, src.size()};
+    }
+  };
+  class PipeTransport final : public LinkTransport {
+   public:
+    PipeTransport(std::shared_ptr<Pipe> rx, std::shared_ptr<Pipe> tx)
+        : rx_(std::move(rx)), tx_(std::move(tx)) {}
+    deskmate::protocol::IoResult read(std::span<std::uint8_t> dst) override {
+      return rx_->read(dst);
+    }
+    deskmate::protocol::IoResult write(
+        std::span<const std::uint8_t> src) override {
+      return tx_->write(src);
+    }
+    [[nodiscard]] bool alive() const override { return true; }
+
+   private:
+    std::shared_ptr<Pipe> rx_;
+    std::shared_ptr<Pipe> tx_;
+  };
+
+  auto h2d = std::make_shared<Pipe>();
+  auto d2h = std::make_shared<Pipe>();
+  AoaIdentity id;
+  id.product = "MatePad";
+  id.port_path = "2.1";
+  SessionLink link(std::make_unique<PipeTransport>(d2h, h2d), id, 42U,
+                   0x11223344U, 1U, 1920, 1200, 60, false, true);
+  deskmate::protocol::SteadyClock clock;
+  PipeTransport dev_io(h2d, d2h);
+  deskmate::protocol::DeviceSession device(
+      dev_io, clock,
+      make_device_session_config(0x55667788U, 1920, 1200, 60, false),
+      nullptr);
+  device.start();
+  for (int i = 0; i < 16; ++i) {
+    device.pump();
+    link.pump();
+    if (link.state() == deskmate::protocol::SessionState::Streaming) {
+      break;
+    }
+  }
+  CHECK(link.state() == deskmate::protocol::SessionState::Streaming);
+  link.submit_video(std::vector<std::uint8_t>{0x00, 0x00, 0x00, 0x01, 0x65}, 1U,
+                    true);
+  link.pump();
+  device.pump();
+  CHECK(device.state() == deskmate::protocol::SessionState::Streaming);
+  CHECK((device.host_capabilities().input_capabilities &
+         deskmate::protocol::kInputCapClipboardSync) != 0U);
+  CHECK(link.clipboard_sync_negotiated());
+
+  // Host -> Device
+  const std::string host_text =
+      "Windows Host \xE6\xA1\x8C\xE4\xBC\xB4 \xF0\x9F\x9A\x80";
+  CHECK(link.send_clipboard_text(host_text) ==
+        deskmate::protocol::ClipboardSendStatus::Sent);
+  for (int i = 0; i < 4; ++i) {
+    link.pump();
+    device.pump();
+  }
+  const auto dev_rx = device.take_clipboard_texts();
+  CHECK(dev_rx.size() == 1U);
+  CHECK(dev_rx[0].text == host_text);
+
+  // Device -> Host + loop guard suppression
+  const std::string dev_text =
+      "Tablet Reply \xE5\x89\xAA\xE8\xB4\xB4\xE6\x9D\xBF \xF0\x9F\x93\x8B";
+  CHECK(device.send_clipboard_text(dev_text) ==
+        deskmate::protocol::ClipboardSendStatus::Sent);
+  for (int i = 0; i < 4; ++i) {
+    device.pump();
+    link.pump();
+  }
+  const auto host_rx = link.take_clipboard_texts();
+  CHECK(host_rx.size() == 1U);
+  CHECK(host_rx[0].text == dev_text);
+
+  ClipboardLoopGuard guard;
+  guard.record_remote_write(host_rx[0].text, 10'000);
+  CHECK(guard.evaluate_local_change(host_rx[0].text, 11'499).decision ==
+        ClipboardOutgoingDecision::SuppressLoop);
+  CHECK(guard.evaluate_local_change(host_rx[0].text, 11'500).decision ==
+        ClipboardOutgoingDecision::Send);
+  CHECK(guard.evaluate_local_change("different text", 10'200).decision ==
+        ClipboardOutgoingDecision::Send);
+  const std::string oversized(deskmate::protocol::kClipboardMaxUtf8Bytes + 1U,
+                              'x');
+  CHECK(guard.evaluate_local_change(oversized, 10'200).decision ==
+        ClipboardOutgoingDecision::TooLarge);
+
+  link.stop();
+  device.stop();
+}
+
 }  // namespace
 
 int main() {
@@ -2867,6 +2996,7 @@ int main() {
   test_windows_synthetic_pen_win32_flag_state_machine();
   test_windows_fault_diagnostics_and_vdd_resume_contract();
   test_installer_path_matching_registry_keys_and_apply_update_cli();
+  test_windows_clipboard_sync_session_and_loop_guard();
   if (failures != 0) {
     return 1;
   }

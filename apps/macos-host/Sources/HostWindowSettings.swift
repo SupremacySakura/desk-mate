@@ -159,6 +159,15 @@ extension HostWindow {
 
             Rectangle().fill(StudioPalette.softHairline).frame(height: 1.0)
 
+            controlToggleRow(
+                title: "跨端剪贴板同步（纯 USB）",
+                subtitle: "自动双向同步纯文本剪贴板，无需网络权限（仅支持 UTF-8 纯文本，上限 64 KB）。",
+                isOn: state.clipboardSyncEnabled,
+                action: { setClipboardSyncEnabled(!state.clipboardSyncEnabled) }
+            )
+
+            Rectangle().fill(StudioPalette.softHairline).frame(height: 1.0)
+
             HStack(spacing: 12) {
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 8) {

@@ -776,6 +776,85 @@ bool test_system_sleep_wake_and_connection_diagnostics() {
   return true;
 }
 
+bool test_bridge_clipboard_capabilities_and_guard() {
+  DMBridgeConfig cfg{};
+  cfg.width = 1920;
+  cfg.height = 1200;
+  cfg.refresh_hz = 60;
+  DMBridge *bridge = dm_bridge_create(&cfg);
+  if (bridge == nullptr) {
+    std::fprintf(stderr, "FAIL dm_bridge_create returned null\n");
+    return false;
+  }
+  {
+    std::lock_guard lock(bridge->host_identity_mutex);
+    if ((bridge->host_capabilities.input_capabilities &
+         deskmate::protocol::kInputCapClipboardSync) == 0U) {
+      std::fprintf(stderr,
+                   "FAIL default bridge host_capabilities missing kInputCapClipboardSync\n");
+      dm_bridge_destroy(bridge);
+      return false;
+    }
+  }
+  if (dm_bridge_broadcast_clipboard(bridge, "hello", 5) != 0) {
+    std::fprintf(stderr,
+                 "FAIL broadcast with no active links should return 0\n");
+    dm_bridge_destroy(bridge);
+    return false;
+  }
+  if (dm_bridge_send_clipboard_for_link(bridge, 999999ULL, "hello", 5) >= 0) {
+    std::fprintf(stderr,
+                 "FAIL send_clipboard_for_link for unknown link should fail\n");
+    dm_bridge_destroy(bridge);
+    return false;
+  }
+
+  DMClipboardGuard *guard = dm_clipboard_guard_create(1500);
+  if (guard == nullptr) {
+    std::fprintf(stderr, "FAIL dm_clipboard_guard_create returned null\n");
+    dm_bridge_destroy(bridge);
+    return false;
+  }
+  const std::string sample = "macOS \xE5\x89\xAA\xE8\xB4\xB4\xE6\x9D\xBF \xF0\x9F\x8E\xA8";
+  if (dm_clipboard_guard_evaluate_outgoing(guard, sample.c_str(), sample.size()) !=
+      DM_CLIPBOARD_SEND) {
+    std::fprintf(stderr, "FAIL guard should allow initial outgoing text\n");
+    dm_clipboard_guard_destroy(guard);
+    dm_bridge_destroy(bridge);
+    return false;
+  }
+  dm_clipboard_guard_record_remote(guard, sample.c_str(), sample.size());
+  if (dm_clipboard_guard_evaluate_outgoing(guard, sample.c_str(), sample.size()) !=
+      DM_CLIPBOARD_SUPPRESS_LOOP) {
+    std::fprintf(stderr,
+                 "FAIL guard should suppress echo immediately after remote write\n");
+    dm_clipboard_guard_destroy(guard);
+    dm_bridge_destroy(bridge);
+    return false;
+  }
+  const std::string other = "another clipboard payload";
+  if (dm_clipboard_guard_evaluate_outgoing(guard, other.c_str(), other.size()) !=
+      DM_CLIPBOARD_SEND) {
+    std::fprintf(stderr, "FAIL guard should allow different clipboard text\n");
+    dm_clipboard_guard_destroy(guard);
+    dm_bridge_destroy(bridge);
+    return false;
+  }
+  const std::string oversized(deskmate::protocol::kClipboardMaxUtf8Bytes + 1U, 'z');
+  if (dm_clipboard_guard_evaluate_outgoing(guard, oversized.c_str(),
+                                           oversized.size()) !=
+      DM_CLIPBOARD_TOO_LARGE) {
+    std::fprintf(stderr, "FAIL guard should reject >64KiB clipboard text\n");
+    dm_clipboard_guard_destroy(guard);
+    dm_bridge_destroy(bridge);
+    return false;
+  }
+  dm_clipboard_guard_destroy(guard);
+  dm_bridge_destroy(bridge);
+  std::puts("PASS macOS bridge clipboard capabilities and anti-loop guard");
+  return true;
+}
+
 int main() {
   using deskmate::protocol::IoStatus;
   std::atomic<std::uint64_t> rx{}, tx{}, errors{}, timeouts{}, timeout_bytes{};
@@ -805,6 +884,7 @@ int main() {
   const bool refresh_reconf = test_refresh_rate_reconfigure_and_advertisement();
   const bool android_aoa = test_android_aoa_discovery_and_endpoints();
   const bool sleep_wake_diag = test_system_sleep_wake_and_connection_diagnostics();
+  const bool bridge_clipboard = test_bridge_clipboard_capabilities_and_guard();
   const bool chunk_guard =
       select_bulk_out_chunk_bytes(0) == 0 &&
       select_bulk_out_chunk_bytes(512) == 448 &&
@@ -818,7 +898,8 @@ int main() {
     std::puts("PASS select_bulk_out_chunk_bytes avoids 512/1024B multiples");
   }
   return partial_read && streaming && high_fps && policy && multi &&
-                 refresh_reconf && android_aoa && sleep_wake_diag && chunk_guard
+                 refresh_reconf && android_aoa && sleep_wake_diag &&
+                 bridge_clipboard && chunk_guard
              ? 0
              : 1;
 }

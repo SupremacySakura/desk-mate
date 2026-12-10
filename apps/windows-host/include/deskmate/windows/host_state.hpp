@@ -62,6 +62,7 @@ struct HostPreferences {
   // 0 = Auto (Windows recommended scale); otherwise native % (100..500).
   int default_virtual_scale_percent{0};
   bool allow_input{true};
+  bool clipboard_sync_enabled{true};
   TouchInputMode touch_input_mode{TouchInputMode::CompatibleGestures};
   bool auto_start_service{true};
   bool auto_check_updates{true};
@@ -212,6 +213,10 @@ struct HostUiState {
 
   bool video_enabled{true};
   bool input_enabled{true};
+  bool clipboard_sync_enabled{true};
+  std::string clipboard_toast_text;
+  bool clipboard_toast_warning{false};
+  std::uint64_t clipboard_toast_seq{0};
   std::set<std::string> audio_target_device_ids;
   bool audio_mute_host{false};
   bool audio_active{false};

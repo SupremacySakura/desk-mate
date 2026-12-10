@@ -446,7 +446,7 @@ float StudioWindowController::draw_settings_general(const RenderTarget& t,
   const ThemePalette& p = *t.theme;
   const float top = y;
   const float err_h = state_.startup_error.empty() ? 0.0F : 48.0F;
-  const float card_h = 56.0F + err_h + 56.0F + 56.0F;
+  const float card_h = 56.0F + err_h + 56.0F + 56.0F + 56.0F;
   t.fill_round(D2D1::RectF(x, top, x + w, top + card_h), 18.0F, p.surface);
 
   y = draw_toggle_row(t, x, y, w, "登录时打开桌伴副屏", state_.startup_summary,
@@ -474,6 +474,14 @@ float StudioWindowController::draw_settings_general(const RenderTarget& t,
       "与上方开机启动同时开启后，登录 Windows 即可自动提供 USB 扩展串流服务。",
       state_.auto_start_service, [this] {
         controller_.set_auto_start_service(!state_.auto_start_service);
+        refresh_now();
+      });
+  t.line(x, y, x + w, y, p.soft_hairline, 1.0F);
+  y = draw_toggle_row(
+      t, x, y, w, "跨端剪贴板同步（纯 USB）",
+      "自动双向同步纯文本剪贴板，无需网络权限（仅支持 UTF-8 纯文本，上限 64 KB）。",
+      state_.clipboard_sync_enabled, [this] {
+        controller_.set_clipboard_sync_enabled(!state_.clipboard_sync_enabled);
         refresh_now();
       });
   t.line(x, y, x + w, y, p.soft_hairline, 1.0F);

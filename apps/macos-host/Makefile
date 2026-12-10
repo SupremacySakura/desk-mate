@@ -17,6 +17,7 @@ CORE_SOURCES := $(wildcard $(REPO)/core/src/*.cpp)
 CORE_OBJECTS := $(patsubst $(REPO)/core/src/%.cpp,$(CORE_OBJ_DIR)/%.o,$(CORE_SOURCES))
 APP_COMMON_SOURCES := \
 	$(REPO)/apps/common/src/aoa.cpp \
+	$(REPO)/apps/common/src/clipboard_sync.cpp \
 	$(REPO)/apps/common/src/connection_diagnostics.cpp
 APP_COMMON_OBJECTS := $(patsubst $(REPO)/apps/common/src/%.cpp,$(OBJ_DIR)/common-%.o,$(APP_COMMON_SOURCES))
 BRIDGE_SOURCES := $(wildcard $(ROOT)/Sources/Bridge*.cpp)

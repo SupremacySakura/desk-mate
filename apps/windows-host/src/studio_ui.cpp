@@ -91,6 +91,7 @@ int StudioWindowController::run() {
   DwmSetWindowAttribute(main_hwnd_, kDwmUseImmersiveDarkMode, &dark_mode,
                         sizeof(dark_mode));
   WTSRegisterSessionNotification(main_hwnd_, NOTIFY_FOR_THIS_SESSION);
+  clipboard_listener_added_ = (AddClipboardFormatListener(main_hwnd_) != FALSE);
 
   DEV_BROADCAST_DEVICEINTERFACE_W dbdi{};
   dbdi.dbcc_size = sizeof(dbdi);
@@ -199,6 +200,10 @@ void StudioWindowController::cleanup() {
     usb_notify_ = nullptr;
   }
   if (main_hwnd_ != nullptr) {
+    if (clipboard_listener_added_) {
+      RemoveClipboardFormatListener(main_hwnd_);
+      clipboard_listener_added_ = false;
+    }
     WTSUnRegisterSessionNotification(main_hwnd_);
   }
   main_brush_.Reset();
@@ -343,8 +348,115 @@ void StudioWindowController::copy_diagnostic() {
   InvalidateRect(main_hwnd_, nullptr, FALSE);
 }
 
+void StudioWindowController::handle_clipboard_update() {
+  if (!controller_.should_capture_local_clipboard()) {
+    return;
+  }
+  if (IsClipboardFormatAvailable(CF_UNICODETEXT) == FALSE) {
+    return;
+  }
+  bool opened = false;
+  for (int attempt = 0; attempt < 5; ++attempt) {
+    if (OpenClipboard(main_hwnd_) != FALSE) {
+      opened = true;
+      break;
+    }
+    Sleep(10);
+  }
+  if (!opened) {
+    return;
+  }
+  std::wstring wide;
+  bool too_large = false;
+  HANDLE hdata = GetClipboardData(CF_UNICODETEXT);
+  if (hdata != nullptr) {
+    const SIZE_T block_bytes = GlobalSize(hdata);
+    const std::size_t max_wchars = block_bytes / sizeof(wchar_t);
+    if (max_wchars > 0U) {
+      const auto* ptr = static_cast<const wchar_t*>(GlobalLock(hdata));
+      if (ptr != nullptr) {
+        // Bounded scan up to GlobalSize/sizeof(wchar_t) (guards non-NUL
+        // blocks) and kClipboardMaxUtf8Bytes + 1 (every non-NUL wchar_t yields
+        // >= 1 UTF-8 byte, avoiding multi-MB UI-thread copies/conversions).
+        const std::size_t scan_limit = std::min<std::size_t>(
+            max_wchars, deskmate::protocol::kClipboardMaxUtf8Bytes + 1U);
+        const std::size_t wlen = ::wcsnlen(ptr, scan_limit);
+        if (wlen > deskmate::protocol::kClipboardMaxUtf8Bytes) {
+          too_large = true;
+        } else if (wlen > 0U) {
+          wide.assign(ptr, wlen);
+        }
+        GlobalUnlock(hdata);
+      }
+    }
+  }
+  CloseClipboard();
+  if (too_large) {
+    controller_.notify_clipboard_too_large();
+    refresh_now();
+    return;
+  }
+  if (!wide.empty()) {
+    controller_.on_local_clipboard_text(wide_to_utf8(wide));
+    refresh_now();
+  }
+}
+
+void StudioWindowController::sync_clipboard_toast_state() {
+  if (state_.clipboard_toast_seq == last_clipboard_toast_seq_) {
+    return;
+  }
+  last_clipboard_toast_seq_ = state_.clipboard_toast_seq;
+  const bool visible = main_hwnd_ != nullptr &&
+                       IsWindowVisible(main_hwnd_) != FALSE &&
+                       IsIconic(main_hwnd_) == FALSE;
+  if (visible && !state_.clipboard_toast_text.empty()) {
+    active_clipboard_toast_text_ = state_.clipboard_toast_text;
+    active_clipboard_toast_warning_ = state_.clipboard_toast_warning;
+    SetTimer(main_hwnd_, kTimerClipboardToastId, 1500, nullptr);
+  } else {
+    active_clipboard_toast_text_.clear();
+  }
+}
+
+void StudioWindowController::draw_clipboard_toast(const RenderTarget& t,
+                                                  float win_w, float win_h) {
+  if (active_clipboard_toast_text_.empty()) {
+    return;
+  }
+  const ThemePalette& p = *t.theme;
+  const float right_x = 288.0F;
+  const float right_w = std::max(320.0F, win_w - right_x);
+  const float max_pw = std::max(180.0F, right_w - 48.0F);
+  const D2D1_SIZE_F sz =
+      res_.measure(active_clipboard_toast_text_, f_ui_11_b_.Get(), max_pw);
+  const float pill_w = std::min(max_pw, std::ceil(sz.width) + 38.0F);
+  const float pill_h = 30.0F;
+  const float bottom_pad = (root_mode_ == RootMode::Home) ? 66.0F : 24.0F;
+  const float left = right_x + (right_w - pill_w) * 0.5F;
+  const float bottom = win_h - bottom_pad;
+  const float top = bottom - pill_h;
+  const D2D1_RECT_F r = D2D1::RectF(left, top, left + pill_w, bottom);
+
+  t.fill_round(D2D1::RectF(r.left, r.top + 2.0F, r.right, r.bottom + 3.0F),
+               pill_h * 0.5F,
+               D2D1::ColorF(0.0F, 0.0F, 0.0F, p.dark ? 0.30F : 0.08F));
+  t.fill_round(r, pill_h * 0.5F,
+               active_clipboard_toast_warning_ ? p.warning_wash : p.surface);
+  t.stroke_round(
+      r, pill_h * 0.5F,
+      active_clipboard_toast_warning_ ? p.warning_border : p.hairline, 1.0F);
+  t.fill_circle(r.left + 14.0F, (r.top + r.bottom) * 0.5F, 3.0F,
+                active_clipboard_toast_warning_ ? p.warning : p.positive);
+  t.draw_text(active_clipboard_toast_text_,
+              D2D1::RectF(r.left + 23.0F, r.top, r.right - 12.0F, r.bottom),
+              f_ui_11_b_.Get(), p.ink, DWRITE_TEXT_ALIGNMENT_LEADING,
+              DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
+}
+
 void StudioWindowController::refresh_now() {
   state_ = controller_.snapshot_ui_state();
+  sync_clipboard_toast_state();
   // If selected device session disappeared, fall back to local host
   if (topo_selected_device_link_id_ != 0) {
     bool found = false;
@@ -374,6 +486,11 @@ void StudioWindowController::request_quit() {
   KillTimer(main_hwnd_, kTimerCaretId);
   KillTimer(main_hwnd_, kTimerPowerResumeId);
   KillTimer(main_hwnd_, kTimerCopySummaryResetId);
+  KillTimer(main_hwnd_, kTimerClipboardToastId);
+  if (clipboard_listener_added_ && main_hwnd_ != nullptr) {
+    RemoveClipboardFormatListener(main_hwnd_);
+    clipboard_listener_added_ = false;
+  }
   remove_tray_icon();
   if (popover_hwnd_ != nullptr) {
     DestroyWindow(popover_hwnd_);
@@ -541,6 +658,14 @@ void StudioWindowController::paint_main() {
     main_hits_.insert(main_hits_.end(),
                       std::make_move_iterator(overlay_hits.begin()),
                       std::make_move_iterator(overlay_hits.end()));
+  }
+
+  // 5. Non-intrusive Quiet Squircle Clipboard Toast Capsule
+  if (!active_clipboard_toast_text_.empty()) {
+    RenderTarget tt{main_rt_.Get(), main_brush_.Get(), &res_, &p,
+                    nullptr,        main_mouse_x_,     main_mouse_y_,
+                    false};
+    draw_clipboard_toast(tt, sz.width, sz.height);
   }
 
   // Inline rename EDIT control inside left sidebar
@@ -758,6 +883,10 @@ LRESULT StudioWindowController::handle_main_msg(HWND hwnd, UINT msg, WPARAM wp,
       } else if (wp == kTimerCopySummaryResetId) {
         copied_summary_feedback_ = false;
         KillTimer(hwnd, kTimerCopySummaryResetId);
+        InvalidateRect(hwnd, nullptr, FALSE);
+      } else if (wp == kTimerClipboardToastId) {
+        active_clipboard_toast_text_.clear();
+        KillTimer(hwnd, kTimerClipboardToastId);
         InvalidateRect(hwnd, nullptr, FALSE);
       } else if (wp == kTimerPowerResumeId) {
         KillTimer(hwnd, kTimerPowerResumeId);
@@ -1120,6 +1249,9 @@ LRESULT StudioWindowController::handle_main_msg(HWND hwnd, UINT msg, WPARAM wp,
     case WM_DEVICECHANGE:
       controller_.notify_device_change();
       return TRUE;
+    case WM_CLIPBOARDUPDATE:
+      handle_clipboard_update();
+      return 0;
     case WM_CLOSE:
       if (!quitting_ && tray_added_) {
         ShowWindow(hwnd, SW_HIDE);

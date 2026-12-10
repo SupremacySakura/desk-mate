@@ -72,7 +72,8 @@ void SessionLink::start_new_session(std::uint32_t video_stream_id,
       deskmate::protocol::kInputCapTrackpadSurface |
       deskmate::protocol::kInputCapTouchBar |
       deskmate::protocol::kInputCapMirrorDisplay |
-      deskmate::protocol::kInputCapStreamQuality;
+      deskmate::protocol::kInputCapStreamQuality |
+      deskmate::protocol::kInputCapClipboardSync;
   if (stylus_pen_available_) {
     input_caps = static_cast<std::uint16_t>(
         input_caps | deskmate::protocol::kInputCapStylusPen);
@@ -675,6 +676,29 @@ SessionLink::take_touch_bar_messages() {
     return {};
   }
   return session_->take_touch_bar_messages();
+}
+
+bool SessionLink::clipboard_sync_negotiated() const {
+  std::lock_guard lock(session_mutex_);
+  return session_ != nullptr && session_->clipboard_sync_negotiated();
+}
+
+deskmate::protocol::ClipboardSendStatus SessionLink::send_clipboard_text(
+    std::string_view utf8) {
+  std::lock_guard lock(session_mutex_);
+  if (session_ == nullptr) {
+    return deskmate::protocol::ClipboardSendStatus::NotStreaming;
+  }
+  return session_->send_clipboard_text(utf8);
+}
+
+std::vector<deskmate::protocol::ReceivedClipboardText>
+SessionLink::take_clipboard_texts() {
+  std::lock_guard lock(session_mutex_);
+  if (session_ == nullptr) {
+    return {};
+  }
+  return session_->take_clipboard_texts();
 }
 
 std::uint32_t SessionLink::take_keyframe_request() {

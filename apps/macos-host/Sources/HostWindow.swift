@@ -31,6 +31,7 @@ struct HostWindow: View {
         }
     }
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ObservedObject var model: HostWindowModel
     let chooseSource: (UInt32) -> Void
     let setAutoVirtual: (Bool) -> Void
@@ -47,6 +48,7 @@ struct HostWindow: View {
     let refreshDisplays: () -> Void
     let setVideo: (Bool) -> Void
     let setInput: (Bool) -> Void
+    let setClipboardSyncEnabled: (Bool) -> Void
     let setAudioDeviceEnabled: (String, Bool) -> Void
     let setAudioMuteHost: (Bool) -> Void
     let setTouchInputMode: (TouchInputMode) -> Void
@@ -100,7 +102,7 @@ struct HostWindow: View {
     }
 
     var body: some View {
-        ZStack {
+        ZStack(alignment: .bottom) {
             StudioPalette.shellSurface
                 .ignoresSafeArea()
 
@@ -114,8 +116,53 @@ struct HostWindow: View {
                     .background(StudioPalette.shellSurface)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            if let toastMessage = model.clipboardToastMessage, !toastMessage.isEmpty {
+                clipboardToastPill(text: toastMessage, isWarning: model.clipboardToastIsWarning)
+                    .padding(.leading, 288)
+                    .padding(.bottom, model.rootMode == .home ? 66 : 24)
+                    .allowsHitTesting(false)
+                    .transition(
+                        reduceMotion
+                            ? .opacity
+                            : .asymmetric(
+                                insertion: .opacity
+                                    .combined(with: .scale(scale: 0.96, anchor: .bottom))
+                                    .combined(with: .offset(y: 6)),
+                                removal: .opacity.combined(with: .offset(y: 4))
+                            )
+                    )
+            }
         }
+        .animation(
+            reduceMotion ? .easeOut(duration: 0.14) : .spring(duration: 0.28, bounce: 0),
+            value: model.clipboardToastMessage
+        )
         .frame(minWidth: 900, minHeight: 560)
+    }
+
+    private func clipboardToastPill(text: String, isWarning: Bool) -> some View {
+        HStack(spacing: 8) {
+            Circle()
+                .fill(isWarning ? StudioPalette.warning : StudioPalette.positive)
+                .frame(width: 6, height: 6)
+
+            Text(text)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(StudioPalette.ink)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 7.5)
+        .background(
+            Capsule()
+                .fill(isWarning ? StudioPalette.warningWash : StudioPalette.cardSurface.opacity(0.96))
+                .shadow(color: Color.black.opacity(0.08), radius: 8, x: 0, y: 3)
+        )
+        .overlay(
+            Capsule()
+                .stroke(isWarning ? StudioPalette.warningBorder : StudioPalette.hairline, lineWidth: 1.0)
+        )
     }
 
     private var leftSidebar: some View {

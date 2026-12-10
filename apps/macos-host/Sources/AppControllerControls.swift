@@ -43,6 +43,52 @@ extension AppController {
         syncWindow()
     }
 
+    func setClipboardSyncEnabled(_ enabled: Bool) {
+        clipboardSyncEnabled = enabled
+        UserDefaults.standard.set(enabled, forKey: Self.clipboardSyncPreference)
+        syncClipboardSyncCoordinator()
+        syncWindow()
+    }
+
+    func syncClipboardSyncCoordinator() {
+        let hasEligibleLink = serviceRunning && !options.dryRun && !systemSleeping &&
+            bridge != nil && clipboardSyncEnabled &&
+            channels.values.contains(where: {
+                $0.bridgeState == "streaming" && !$0.removedFromBridge && $0.clipboardSyncNegotiated
+            })
+        ClipboardSyncCoordinator.shared.updateMonitoring(
+            enabled: clipboardSyncEnabled,
+            hasEligibleLink: hasEligibleLink,
+            bridge: bridge
+        )
+    }
+
+    func handleRemoteClipboardText(_ text: String) {
+        guard serviceRunning, !options.dryRun, clipboardSyncEnabled else { return }
+        ClipboardSyncCoordinator.shared.writeRemoteTextToPasteboard(text, notifyToast: true)
+    }
+
+    func showClipboardToast(_ message: String, isWarning: Bool) {
+        clipboardToastDismissWorkItem?.cancel()
+        clipboardToastDismissWorkItem = nil
+        // When the main window is closed or miniaturized, avoid stealing focus or flashing hidden UI.
+        guard let window, window.isVisible, !window.isMiniaturized else {
+            if windowModel.clipboardToastMessage != nil {
+                windowModel.clipboardToastMessage = nil
+            }
+            return
+        }
+        windowModel.clipboardToastIsWarning = isWarning
+        windowModel.clipboardToastMessage = message
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.clipboardToastDismissWorkItem = nil
+            self.windowModel.clipboardToastMessage = nil
+        }
+        clipboardToastDismissWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: work)
+    }
+
     func setAudioDeviceEnabled(_ deviceID: String, _ enabled: Bool) {
         guard !deviceID.isEmpty else { return }
         if enabled {
@@ -383,6 +429,7 @@ extension AppController {
             serviceTransitioning = true
             serviceRunning = false
             stopAudioCapture()
+            ClipboardSyncCoordinator.shared.stop()
             let activeChannels = allActiveChannelsSorted()
             channels.removeAll()
             selectedLinkID = nil

@@ -80,6 +80,8 @@ HostController::HostController(HostOptions options, std::string settings_path)
   default_position_ = prefs.default_position;
   default_virtual_scale_percent_ = prefs.default_virtual_scale_percent;
   allow_input_ = prefs.allow_input;
+  clipboard_sync_enabled_.store(prefs.clipboard_sync_enabled,
+                                std::memory_order_relaxed);
   touch_mode_ = prefs.touch_input_mode;
   touch_mode_atomic_.store(touch_mode_, std::memory_order_relaxed);
   audio_target_device_ids_ = prefs.audio_target_device_ids;
@@ -503,6 +505,11 @@ HostUiState HostController::snapshot_ui_state() {
   }
   view.video_enabled = video_enabled_;
   view.input_enabled = allow_input_;
+  view.clipboard_sync_enabled =
+      clipboard_sync_enabled_.load(std::memory_order_acquire);
+  view.clipboard_toast_text = clipboard_toast_text_;
+  view.clipboard_toast_warning = clipboard_toast_warning_;
+  view.clipboard_toast_seq = clipboard_toast_seq_;
   view.audio_target_device_ids = audio_target_device_ids_;
   view.audio_mute_host = audio_mute_host_;
   view.audio_active = audio_active_;
@@ -1097,7 +1104,11 @@ std::string HostController::build_diagnostic_locked() const {
   ss << "服务：" << (service_running_ ? "运行中" : "已停止")
      << "（开机启动="
      << (startup_status_.launch_at_login_enabled ? "true" : "false")
-     << "，自动启动=" << (auto_start_service_ ? "true" : "false") << "）\n";
+     << "，自动启动=" << (auto_start_service_ ? "true" : "false")
+     << "，剪贴板同步="
+     << (clipboard_sync_enabled_.load(std::memory_order_acquire) ? "true"
+                                                                 : "false")
+     << "）\n";
   ss << "在线连接数：" << channels_.size() << "（已记录 "
      << store_.prefs().paired_devices.size() << " 台，显示器数 "
      << monitors_.size() << "）\n";

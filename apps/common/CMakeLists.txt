@@ -5,6 +5,7 @@ project(deskmate_platform_common LANGUAGES CXX)
 add_library(deskmate_platform_common STATIC
     src/annex_b.cpp
     src/aoa.cpp
+    src/clipboard_sync.cpp
     src/connection_diagnostics.cpp
     src/input_frames.cpp
     src/session_profile.cpp

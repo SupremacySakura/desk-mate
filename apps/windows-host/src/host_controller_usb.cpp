@@ -983,6 +983,14 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
         touch_bar_.handle_incoming(ch->link_id, tb_msg, send_tb);
       }
       touch_bar_.tick(ch->link_id, send_tb);
+
+      const auto clip_batch = ch->session->take_clipboard_texts();
+      if (!clip_batch.empty() &&
+          clipboard_sync_enabled_.load(std::memory_order_acquire)) {
+        for (const auto& clip : clip_batch) {
+          handle_remote_clipboard_text(clip.text);
+        }
+      }
     }
 
     // The link reports both device-requested IDRs and its own local recovery

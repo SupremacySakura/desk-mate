@@ -3,6 +3,7 @@
 #include "DMBridge.h"
 
 #include "deskmate/clock.hpp"
+#include "deskmate/platform/clipboard_sync.hpp"
 #include "deskmate/platform/connection_diagnostics.hpp"
 #include "deskmate/protocol.hpp"
 #include "deskmate/session.hpp"
@@ -245,6 +246,8 @@ std::shared_ptr<DeviceLink> first_link(DMBridge *bridge);
 void dispatch_intent(DMBridge *bridge, std::uint64_t link_id, int32_t capture,
                      int32_t input);
 void dispatch_input(DMBridge *bridge, std::uint64_t link_id);
+void dispatch_clipboard(DMBridge *bridge, std::uint64_t link_id,
+                        const std::string &text);
 void recreate_link_io(const std::shared_ptr<DeviceLink> &link);
 void start_session(const std::shared_ptr<DeviceLink> &link);
 void wait_stop_or_link(const std::shared_ptr<DeviceLink> &link,
@@ -284,6 +287,7 @@ struct DeviceLink : public std::enable_shared_from_this<DeviceLink> {
   std::mutex video_mutex;
   std::condition_variable wake_cv;
   bool rx_wakeup = false;
+  bool tx_wakeup = false;
   std::deque<PendingVideo> video_queue;
   std::deque<PendingAudio> audio_queue;
   std::atomic<std::uint64_t> frames_dropped_backlog{0};
@@ -301,6 +305,7 @@ struct DeviceLink : public std::enable_shared_from_this<DeviceLink> {
   std::string cached_negotiated{"none"};
   std::string cached_client_platform{"unknown"};
   bool cached_input_enabled{false};
+  bool cached_clipboard_sync_negotiated{false};
   deskmate::macos_bridge::UsbDeviceIdentity active_device{};
   bool active_device_valid{false};
   std::uint8_t active_bus{0};
@@ -457,7 +462,8 @@ struct DMBridge {
           deskmate::protocol::kInputCapTouchBar |
           deskmate::protocol::kInputCapMirrorDisplay |
           deskmate::protocol::kInputCapStreamQuality |
-          deskmate::protocol::kInputCapStylusPen};
+          deskmate::protocol::kInputCapStylusPen |
+          deskmate::protocol::kInputCapClipboardSync};
 
   DMLogCallback log_callback = nullptr;
   void *log_context = nullptr;
@@ -469,6 +475,8 @@ struct DMBridge {
   void *link_intent_context = nullptr;
   DMLinkInputCallback link_input_callback = nullptr;
   void *link_input_context = nullptr;
+  DMLinkClipboardCallback link_clipboard_callback = nullptr;
+  void *link_clipboard_context = nullptr;
 
   const bool perf_trace = std::getenv("DESKMATE_PERF_TRACE") != nullptr;
 

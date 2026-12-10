@@ -38,6 +38,18 @@ typedef void (*DMIntentCallback)(int32_t capture, int32_t input, void *context);
 typedef void (*DMInputCallback)(void *context);
 typedef void (*DMLinkIntentCallback)(uint64_t link_id, int32_t capture, int32_t input, void *context);
 typedef void (*DMLinkInputCallback)(uint64_t link_id, void *context);
+typedef void (*DMLinkClipboardCallback)(uint64_t link_id, const char *utf8_text,
+                                        size_t utf8_len, void *context);
+
+typedef struct DMClipboardGuard DMClipboardGuard;
+
+enum {
+    DM_CLIPBOARD_SEND = 0,
+    DM_CLIPBOARD_IGNORE_EMPTY = 1,
+    DM_CLIPBOARD_SUPPRESS_LOOP = 2,
+    DM_CLIPBOARD_TOO_LARGE = 3,
+    DM_CLIPBOARD_INVALID_UTF8 = 4,
+};
 
 typedef struct DMBridgeConfig {
     const char *device_selector; /* NULL for auto-detect 12d1:5000 */
@@ -62,6 +74,9 @@ void dm_bridge_set_link_intent_callback(DMBridge *bridge,
 void dm_bridge_set_link_input_callback(DMBridge *bridge,
                                        DMLinkInputCallback callback,
                                        void *context);
+void dm_bridge_set_link_clipboard_callback(DMBridge *bridge,
+                                           DMLinkClipboardCallback callback,
+                                           void *context);
 
 /* Starts the USB/AOA/session worker. Returns 0 on success. */
 int32_t dm_bridge_start(DMBridge *bridge);
@@ -122,6 +137,25 @@ int32_t dm_bridge_take_touch_bar_for_link(DMBridge *bridge, uint64_t link_id,
                                           uint8_t *opcode_out,
                                           uint8_t *body_out, size_t body_cap,
                                           size_t *body_len_out);
+
+/* Sends UTF-8 clipboard text (<= 65536 bytes) to one negotiated link or broadcasts
+   to all negotiated streaming links. Returns 0 on success (for_link) or count of
+   queued links (broadcast), negative on error. */
+int32_t dm_bridge_send_clipboard_for_link(DMBridge *bridge, uint64_t link_id,
+                                          const char *utf8_text,
+                                          size_t utf8_len);
+int32_t dm_bridge_broadcast_clipboard(DMBridge *bridge, const char *utf8_text,
+                                      size_t utf8_len);
+
+/* Shared anti-loop guard and UTF-8 size validator backed by apps/common. */
+DMClipboardGuard *dm_clipboard_guard_create(uint64_t suppression_window_ms);
+void dm_clipboard_guard_destroy(DMClipboardGuard *guard);
+void dm_clipboard_guard_reset(DMClipboardGuard *guard);
+void dm_clipboard_guard_record_remote(DMClipboardGuard *guard,
+                                      const char *utf8_text, size_t utf8_len);
+int32_t dm_clipboard_guard_evaluate_outgoing(DMClipboardGuard *guard,
+                                             const char *utf8_text,
+                                             size_t utf8_len);
 
 /* Non-zero when the scheduler asked for a fresh IDR. */
 int32_t dm_bridge_needs_keyframe(DMBridge *bridge);

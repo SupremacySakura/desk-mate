@@ -74,6 +74,7 @@ extension AppController {
             refreshDisplays: { [weak self] in self?.syncWindow() },
             setVideo: { [weak self] enabled in self?.setVideo(enabled) },
             setInput: { [weak self] enabled in self?.setInput(enabled) },
+            setClipboardSyncEnabled: { [weak self] enabled in self?.setClipboardSyncEnabled(enabled) },
             setAudioDeviceEnabled: { [weak self] deviceID, enabled in self?.setAudioDeviceEnabled(deviceID, enabled) },
             setAudioMuteHost: { [weak self] muted in self?.setAudioMuteHost(muted) },
             setTouchInputMode: { [weak self] mode in self?.setTouchInputMode(mode) },
@@ -111,6 +112,9 @@ extension AppController {
 
     func prepareForAppUpdateExit() async {
         let state = await MainActor.run { () -> ([DeviceChannel], UInt?) in
+            ClipboardSyncCoordinator.shared.stop()
+            self.clipboardToastDismissWorkItem?.cancel()
+            self.clipboardToastDismissWorkItem = nil
             self.timer?.invalidate()
             self.timer = nil
             self.keyframeTimer?.invalidate()
