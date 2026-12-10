@@ -298,6 +298,7 @@ bool ClientEngine::start(int accessory_fd, ANativeWindow* window, int width,
   has_pending_input_.store(false, std::memory_order_release);
   has_pending_pen_input_.store(false, std::memory_order_release);
   has_pending_touchbar_.store(false, std::memory_order_release);
+  has_pending_clipboard_.store(false, std::memory_order_release);
   surface_attached_.store(false, std::memory_order_release);
   frames_.store(0, std::memory_order_relaxed);
   frames_received_.store(0, std::memory_order_relaxed);
@@ -326,6 +327,8 @@ bool ClientEngine::start(int accessory_fd, ANativeWindow* window, int width,
     host_capabilities_ = deskmate::protocol::HostCapabilities{};
     tablet_target_info_ = deskmate::protocol::TabletTargetInfoMessage{};
     audio_active_ = false;
+    clipboard_sync_negotiated_ = false;
+    clipboard_outbound_queue_.clear();
     touchbar_outbound_queue_.clear();
     touchbar_granted_mask_ = 0;
     tb_system_.reset();
@@ -409,6 +412,9 @@ void ClientEngine::stop() {
     std::lock_guard lock(mutex_);
     state_ = "idle";
     audio_active_ = false;
+    clipboard_sync_negotiated_ = false;
+    clipboard_outbound_queue_.clear();
+    has_pending_clipboard_.store(false, std::memory_order_release);
   }
 }
 
@@ -672,6 +678,38 @@ bool ClientEngine::send_touchbar_action(std::uint8_t action_kind,
   return true;
 }
 
+ClientEngine::ClipboardSendStatus ClientEngine::send_clipboard_text(
+    const std::string& utf8) {
+  if (utf8.empty()) {
+    return ClipboardSendStatus::EmptyPayload;
+  }
+  if (utf8.size() > deskmate::protocol::kClipboardMaxUtf8Bytes) {
+    return ClipboardSendStatus::TooLarge;
+  }
+  if (!deskmate::protocol::is_valid_utf8(utf8)) {
+    return ClipboardSendStatus::InvalidUtf8;
+  }
+  {
+    std::lock_guard lock(mutex_);
+    if (!running_.load(std::memory_order_acquire) ||
+        state_ != "streaming" || !clipboard_sync_negotiated_) {
+      return ClipboardSendStatus::NotNegotiated;
+    }
+    if (clipboard_outbound_queue_.size() >= 16) {
+      clipboard_outbound_queue_.pop_front();
+    }
+    clipboard_outbound_queue_.push_back(utf8);
+    has_pending_clipboard_.store(true, std::memory_order_release);
+  }
+  wake_worker();
+  return ClipboardSendStatus::Queued;
+}
+
+void ClientEngine::set_clipboard_callback(ClipboardCallback callback) {
+  std::lock_guard lock(clipboard_cb_mutex_);
+  clipboard_callback_ = std::move(callback);
+}
+
 void ClientEngine::touch_snapshot(
     std::span<const deskmate::platform::TouchSample> samples, bool cancel) {
   if (!touch_enabled_.load(std::memory_order_acquire) && !cancel) {
@@ -799,6 +837,20 @@ void ClientEngine::flush_touchbar() {
   }
   for (const auto& msg : pending) {
     (void)session_->send_touch_bar_message(msg.opcode, msg.body);
+  }
+}
+
+void ClientEngine::flush_clipboard() {
+  std::deque<std::string> pending;
+  {
+    std::lock_guard lock(mutex_);
+    pending.swap(clipboard_outbound_queue_);
+  }
+  if (pending.empty() || session_ == nullptr) {
+    return;
+  }
+  for (const auto& utf8 : pending) {
+    (void)session_->send_clipboard_text(utf8);
   }
 }
 
@@ -1117,6 +1169,29 @@ void ClientEngine::drain_touchbar() {
   }
 }
 
+void ClientEngine::drain_clipboard() {
+  if (session_ == nullptr) {
+    return;
+  }
+  auto texts = session_->take_clipboard_texts();
+  if (texts.empty()) {
+    return;
+  }
+  ClipboardCallback cb;
+  {
+    std::lock_guard lock(clipboard_cb_mutex_);
+    cb = clipboard_callback_;
+  }
+  if (!cb) {
+    return;
+  }
+  for (const auto& item : texts) {
+    if (!item.text.empty()) {
+      cb(item.text);
+    }
+  }
+}
+
 void ClientEngine::pump_session_step() {
   if (has_pending_input_.exchange(false, std::memory_order_acq_rel)) {
     flush_input();
@@ -1160,6 +1235,9 @@ void ClientEngine::pump_session_step() {
   if (has_pending_touchbar_.exchange(false, std::memory_order_acq_rel)) {
     flush_touchbar();
   }
+  if (has_pending_clipboard_.exchange(false, std::memory_order_acq_rel)) {
+    flush_clipboard();
+  }
   session_->pump();
   if (decoder_release_.exchange(false, std::memory_order_acq_rel)) {
     if (decoder_ != nullptr) {
@@ -1177,6 +1255,7 @@ void ClientEngine::pump_session_step() {
   drain_video();
   drain_audio();
   drain_touchbar();
+  drain_clipboard();
 }
 
 void ClientEngine::worker_main() {
@@ -1221,6 +1300,9 @@ void ClientEngine::worker_main() {
       work_mode_rejection_count_ = 0;
       host_capabilities_ = deskmate::protocol::HostCapabilities{};
       tablet_target_info_ = deskmate::protocol::TabletTargetInfoMessage{};
+      clipboard_sync_negotiated_ = false;
+      clipboard_outbound_queue_.clear();
+      has_pending_clipboard_.store(false, std::memory_order_release);
       touchbar_granted_mask_ = 0;
       tb_system_.reset();
       tb_media_.reset();
@@ -1268,6 +1350,7 @@ void ClientEngine::worker_main() {
     auto config = deskmate::platform::make_device_session_config(
         random_nonzero_u32(), target_w, target_h, target_hz, prefer_hevc,
         deskmate::protocol::ClientPlatform::Android);
+    config.supports_clipboard_sync = true;
     if (has_custom_res && (disp_w != pref_w || disp_h != pref_h) &&
         config.capabilities.resolutions.size() <
             deskmate::protocol::kMaxCapabilityItems) {
@@ -1394,11 +1477,13 @@ void ClientEngine::worker_main() {
       const auto target_info = session_->tablet_target_info();
       const int cur_wm = static_cast<int>(session_->work_mode());
       const std::uint64_t wm_rej = session_->work_mode_rejection_count();
+      const bool clip_negotiated = session_->clipboard_sync_negotiated();
       {
         std::lock_guard lock(mutex_);
         work_mode_ = cur_wm;
         work_mode_rejection_count_ = wm_rej;
         host_capabilities_ = host_caps;
+        clipboard_sync_negotiated_ = clip_negotiated;
         if (target_info.has_value()) {
           tablet_target_info_ = *target_info;
         }
@@ -1467,6 +1552,7 @@ void ClientEngine::worker_main() {
           !has_pending_input_.load(std::memory_order_acquire) &&
           !has_pending_pen_input_.load(std::memory_order_acquire) &&
           !has_pending_touchbar_.load(std::memory_order_acquire) &&
+          !has_pending_clipboard_.load(std::memory_order_acquire) &&
           !reconnect_requested_.load(std::memory_order_acquire) &&
           !stop_requested_.load(std::memory_order_acquire)) {
         pollfd wake_pfd{io_->wake_fd(), POLLIN, 0};
@@ -1487,6 +1573,9 @@ void ClientEngine::worker_main() {
     {
       std::lock_guard lock(mutex_);
       audio_active_ = false;
+      clipboard_sync_negotiated_ = false;
+      clipboard_outbound_queue_.clear();
+      has_pending_clipboard_.store(false, std::memory_order_release);
     }
     surface_attached_.store(false, std::memory_order_release);
     session_.reset();
@@ -1630,6 +1719,7 @@ ClientEngine::Snapshot ClientEngine::snapshot() const {
     copy.host_supports_stylus_pen =
         (host_capabilities_.input_capabilities &
          deskmate::protocol::kInputCapStylusPen) != 0;
+    copy.host_supports_clipboard_sync = clipboard_sync_negotiated_;
     copy.tablet_target_width = tablet_target_info_.target_width_px;
     copy.tablet_target_height = tablet_target_info_.target_height_px;
     copy.host_os =

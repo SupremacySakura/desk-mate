@@ -54,7 +54,7 @@ bash apps/common/tests/run_android_logic_test.sh
 ```
 
 - `run_android_io_test.sh` 用宿主编译器验证配件 fd 语义（`POLLIN` 单次许可门控、单线程先 `write()` 后单次 `read()` 顺序契约、大包 staging 切分、非阻塞部分写返回精确前缀、`POLLHUP` 挂断感知、会话重置与停止/取消快速唤醒，同时保留对可选异步读模式的契约覆盖）、`VideoDecoder` 活跃 GOP 溢出保护 / 2 秒冷却 `request_idr` / 输入失败恢复契约，以及 `ClientEngine` 的 `WorkMode::DrawingTablet (4)` 切换、`TabletTargetInfo` 快照与手写笔事件排队/收发全流程（NDK 编包仍需在装有 NDK 的机器上执行）。
-- `run_android_logic_test.sh` 使用纯 JDK 17 编译并运行 `tests/DrawingTabletLogicTest.java`、`tests/PressureCurveTest.java` 与 `tests/CanvasGestureRecognizerTest.java`（零 Android SDK/Gradle 依赖），验证 Android `AXIS_TILT`/`AXIS_ORIENTATION` 倾角换算、纯数位板等比/铺满有效区归一化、150 ms 手写笔防误触状态机、ExpressKeys 多方案 JSON 序列化与修复、压感曲线（预设/边界/单调性/容错/路由集成），以及笔手并行双指/三指手势、掌压过滤与 10 秒笔激活门控。
+- `run_android_logic_test.sh` 使用纯 JDK 17 编译并运行 `tests/DrawingTabletLogicTest.java`、`tests/PressureCurveTest.java`、`tests/CanvasGestureRecognizerTest.java`、`tests/ConnectionDiagnosticsTest.java` 与 `tests/ClipboardSyncHelperTest.java`（零 Android SDK/Gradle 依赖），验证 Android `AXIS_TILT`/`AXIS_ORIENTATION` 倾角换算、纯数位板等比/铺满有效区归一化、150 ms 手写笔防误触状态机、ExpressKeys 多方案 JSON 序列化与修复、压感曲线（预设/边界/单调性/容错/路由集成）、笔手并行双指/三指手势、连接故障归因，以及 UTF-8 字节计数 / FNV-1a 32-bit 哈希 / 64 KB 上限 / 1500 ms 防回环逻辑。
 
 ## 结构
 
@@ -70,6 +70,7 @@ app/src/main/java/.../UiModels.java             UI 状态、工作模式与主�
 app/src/main/java/.../MainActivity.java         统一顶栏导航、副屏/键鼠/数位板热切换、主机历史持久化与 5 级退避自动重连
 app/src/main/java/.../*Section.java             首页（HomeSection）、分类设置页（SettingsSection）、关于页（AboutSection）、诊断页（DiagnosticsSection）
 app/src/main/java/.../DesktopDownloadCard.java  电脑端下载信息卡（未连接首页与设置/关于常驻展示官网与 Releases 地址，支持免权限 ClipboardManager 复制且不跳转外链）
+app/src/main/java/.../ClipboardSyncHelper.java  纯 Java UTF-8 字节计数、64 KB 上限校验、FNV-1a 32-bit 哈希与 1500 ms 防回环守卫
 app/src/main/java/.../DisplayHudController.java 全屏可拖拽停靠 HUD 浮窗与双行性能遥测胶囊
 app/src/main/java/.../PenRoutingLogic.java      纯 Java 手写笔倾角公式、等比/铺满有效区映射、压感曲线集成与单指/多指防误触状态机
 app/src/main/java/.../PenInputRouter.java       Android MotionEvent（STYLUS/ERASER）历史批点展开、压感曲线重映射/倾角/旋转路由与数位屏防误触分发
@@ -135,6 +136,9 @@ SVG 保持 24 × 24 viewBox 与 1.5 描边；生成器按实际显示尺寸补�
 - 键盘与触控板模式（对齐鸿蒙版）：通过 `NativeBridge.setWorkMode()` 与扩展副屏不断开 USB 热切换，支持平板「键鼠 / 键盘 / 触控」三态与手机「键盘 / 触控」二态布局、顶栏调校抽屉（Mac/Win 键位 + 指针/滚动倍率）、Canvas 自绘键盘（零 View 树 diff、双击锁定修饰键/`fn`）、75 ms 击键掌压抑制与 9 dp 边缘防误触多点触控板，以及独立隔离渲染的深色 OLED 跨平台 Touch Bar（45 ms 状态轮询、后台封面解码与流光配色、30 fps 12 频段频谱、60 fps 粒子流光滑条与 5%/25% 棘轮触觉反馈）。
 - 后台音频保活（对齐鸿蒙版）：在 `AndroidManifest.xml` 声明 `FOREGROUND_SERVICE_MEDIA_PLAYBACK`、`WAKE_LOCK` 与 `mediaPlayback` 类型 `BackgroundAudioService`，并由 `BackgroundAudioKeeper` 绑定 `engine.audioActive` 状态；仅在电脑音频路由处于活跃推流期间（含副屏与键鼠模式）启动前台服务、`MediaSession` 媒体通知与 `PARTIAL_WAKE_LOCK` 以维持后台及熄屏播放，音频空闲 3 秒关闭 `AAudio` 或断开 USB 时自动停止服务并释放唤醒锁（Android 13+ 首次开启音频路由时按需申请通知权限，Android 12+ 后台限制触发时于返回前台自动补启）。
 - 人性化故障归因与零权限诊断摘要（`ConnectionDiagnostics`）：首页状态卡与诊断页对齐鸿蒙版，将授权超时（≥ 8 s）、等待桌面端（≥ 6 s）、端口占用、`hello_timeout` 与电脑休眠恢复归因为清晰中文指引，并在诊断页提供零权限 **「复制诊断摘要」**（`ClipboardManager` + Toast）按钮。
+- 纯 USB 零权限跨端文本剪贴板同步（对齐鸿蒙版，不新增 `AndroidManifest.xml` 权限）：
+  - **电脑 → 平板/手机（自动）**：`ClientEngine` 收到 `ClipboardSync (0x18)` 重组文本后经 `jni_bridge.cpp` 以原始 UTF-8 `byte[]` 回调 `MainActivity`（规避 JNI Modified UTF-8 对 4 字节 Emoji 的截断风险）；在「设置 → 键鼠与触控 → 跨端剪贴板 → 接收电脑剪贴板（纯 USB）」开启时（默认开启），自动写入 `ClipboardManager` 并在全页面展示 1.5 秒轻提示（全屏模式复用悬浮胶囊提示防止遮挡），同时记录 `1500 ms` 防回环窗口。
+  - **平板/手机 → 电脑（显式点击）**：主机协商确认 `kInputCapClipboardSync (0x0080)` 后，首页活跃主机主卡与全屏 HUD 展开条分别提供「发送剪贴板到电脑」与「剪贴板」按钮；前台点击时读取 `ClipboardManager` 纯文本，经 `ClipboardSyncHelper` 校验 **64 KB（65,536 字节 UTF-8）** 上限与防回环窗口后以原始 UTF-8 `byte[]` 经 JNI 发送（旧版电脑端自动隐藏不报错）。
 
 ## 已知边界
 

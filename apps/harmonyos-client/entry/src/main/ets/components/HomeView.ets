@@ -32,6 +32,7 @@ export struct HomeView {
   @Prop statusDetailText: string = '';
   @Prop activeHostName: string = '桌伴电脑主机';
   @Prop activeHostOs: HostOsType = 'desktop';
+  @Prop hostSupportsClipboardSync: boolean = false;
   @Prop workModes: Array<WorkModeItem> = [];
   @Prop recentHosts: Array<HostDeviceItem> = [];
   @StorageProp(REDUCE_MOTION_STORAGE_KEY) private reduceMotion: boolean = false;
@@ -41,6 +42,7 @@ export struct HomeView {
   onDisconnect: () => void = () => {};
   onRetryUsb: () => void = () => {};
   onReconnect: () => void = () => {};
+  onSendClipboard: (result: PasteButtonOnClickResult) => void = () => {};
   onSelectWorkMode: (mode: WorkModeItem) => void = () => {};
   onSelectRecentHost: (host: HostDeviceItem) => void = () => {};
   onRemoveRecentHost: (host: HostDeviceItem) => void = () => {};
@@ -425,6 +427,61 @@ export struct HomeView {
   }
 
   @Builder
+  private clipboardActionBar() {
+    Row({ space: 12 }) {
+      Row({ space: 10 }) {
+        Stack({ alignContent: Alignment.Center }) {
+          StudioGlyph({
+            name: 'copy',
+            glyphSize: 16,
+            color: $r('app.color.dm_accent')
+          })
+        }
+        .width(32)
+        .height(32)
+        .borderRadius(9)
+        .backgroundColor($r('app.color.dm_accent_soft'))
+
+        Column({ space: 2 }) {
+          Text('发送剪贴板到电脑')
+            .fontSize(this.compact ? 13 : 13.5)
+            .fontWeight(FontWeight.Medium)
+            .fontColor($r('app.color.dm_ink'))
+          Text('纯 USB · UTF-8 纯文本，上限 64 KB')
+            .fontSize(11)
+            .fontColor($r('app.color.dm_ink_muted'))
+        }
+        .alignItems(HorizontalAlign.Start)
+        .layoutWeight(1)
+      }
+      .layoutWeight(1)
+      .alignItems(VerticalAlign.Center)
+
+      PasteButton({
+        icon: PasteIconStyle.LINES,
+        text: PasteDescription.PASTE,
+        buttonType: ButtonType.Capsule
+      })
+        .iconSize(14)
+        .fontSize(12.5)
+        .fontWeight(FontWeight.Medium)
+        .fontColor($r('app.color.dm_accent_fg'))
+        .iconColor($r('app.color.dm_accent_fg'))
+        .backgroundColor($r('app.color.dm_accent'))
+        .padding({ left: 14, right: 14, top: 8, bottom: 8 })
+        .textIconSpace(5)
+        .onClick((_event: ClickEvent, result: PasteButtonOnClickResult) => {
+          this.onSendClipboard(result);
+        })
+    }
+    .width('100%')
+    .padding({ left: 13, right: 13, top: 10, bottom: 10 })
+    .backgroundColor($r('app.color.dm_subtle'))
+    .borderRadius(14)
+    .alignItems(VerticalAlign.Center)
+  }
+
+  @Builder
   private heroHostCard() {
     Column({ space: this.compact ? 18 : 22 }) {
       Row({ space: 14 }) {
@@ -550,6 +607,10 @@ export struct HomeView {
           .padding({ left: 13, right: 13, top: 10, bottom: 10 })
           .backgroundColor($r('app.color.dm_subtle'))
           .borderRadius(12)
+      }
+
+      if (this.linkState === 'connected' && !this.disconnected && this.hostSupportsClipboardSync) {
+        this.clipboardActionBar()
       }
 
       this.modeCardsSection()

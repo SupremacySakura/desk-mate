@@ -42,6 +42,7 @@ final class DisplayHudController {
     private TextView hudMirrorBtn;
     private TextView hudRotateBtn;
     private TextView hudKeyboardBtn;
+    private TextView hudClipboardBtn;
 
     private LinearLayout hudMetricsPill;
     private TextView hudFpsValue;
@@ -79,6 +80,7 @@ final class DisplayHudController {
     private boolean lastHudPortrait;
     private boolean lastHudMirrorMode;
     private boolean lastHudSupportsMirror = true;
+    private boolean lastHudSupportsClipboard;
     private boolean lastHudShowFps;
     private int lastHudFps = -1;
     private int lastHudRxFps = -1;
@@ -113,6 +115,7 @@ final class DisplayHudController {
               Runnable onSwitchToKeyboard,
               Runnable onToggleMirrorMode,
               Runnable onToggleOrientation,
+              Runnable onSendClipboard,
               Runnable onToggleControls) {
         this.onToggleControlsCallback = onToggleControls;
         hudStateInitialized = false;
@@ -166,6 +169,10 @@ final class DisplayHudController {
             wakeFromIdle();
             onSwitchToKeyboard.run();
         });
+        hudClipboardBtn = makeActionPill("剪贴板", R.drawable.ic_quiet_copy, 15f, () -> {
+            wakeFromIdle();
+            onSendClipboard.run();
+        });
 
         rebuildClusterOrder();
         container.addView(controlCluster, new FrameLayout.LayoutParams(
@@ -209,6 +216,7 @@ final class DisplayHudController {
                 boolean isPortrait,
                 boolean isMirrorMode,
                 boolean hostSupportsMirrorDisplay,
+                boolean hostSupportsClipboardSync,
                 boolean showFps,
                 int fps,
                 int rxFps,
@@ -235,6 +243,7 @@ final class DisplayHudController {
             isPortrait == lastHudPortrait &&
             isMirrorMode == lastHudMirrorMode &&
             hostSupportsMirrorDisplay == lastHudSupportsMirror &&
+            hostSupportsClipboardSync == lastHudSupportsClipboard &&
             showFps == lastHudShowFps &&
             fps == lastHudFps &&
             rxFps == lastHudRxFps &&
@@ -257,7 +266,9 @@ final class DisplayHudController {
             hudMirrorBtn.setContentDescription(isMirrorMode ? "切换为扩展副屏" : "切换为镜像主屏");
         }
         if (!hudStateInitialized || controlsExpanded != lastHudExpanded ||
-            isMirrorMode != lastHudMirrorMode || hostSupportsMirrorDisplay != lastHudSupportsMirror) {
+            isMirrorMode != lastHudMirrorMode ||
+            hostSupportsMirrorDisplay != lastHudSupportsMirror ||
+            hostSupportsClipboardSync != lastHudSupportsClipboard) {
             lastHudExpanded = controlsExpanded;
             if (controlsExpanded) {
                 wakeFromIdle();
@@ -267,9 +278,11 @@ final class DisplayHudController {
             final boolean animate = hudStateInitialized && UiModels.areAnimationsEnabled(context);
             final float targetRotation = chevronRotationAngle();
             hudToggleBtn.setContentDescription(controlsExpanded ? "收起显示工具栏" : "展开显示工具栏");
-            final View[] expandableBtns = new View[] { hudReturnBtn, hudMirrorBtn, hudRotateBtn, hudKeyboardBtn };
+            final View[] expandableBtns = new View[] {
+                hudReturnBtn, hudMirrorBtn, hudRotateBtn, hudKeyboardBtn, hudClipboardBtn
+            };
             final boolean[] btnAllowed = new boolean[] {
-                true, hostSupportsMirrorDisplay, !isMirrorMode, true
+                true, hostSupportsMirrorDisplay, !isMirrorMode, true, hostSupportsClipboardSync
             };
             if (animate) {
                 hudToggleBtn.animate().rotation(targetRotation)
@@ -369,6 +382,7 @@ final class DisplayHudController {
         lastHudPortrait = isPortrait;
         lastHudMirrorMode = isMirrorMode;
         lastHudSupportsMirror = hostSupportsMirrorDisplay;
+        lastHudSupportsClipboard = hostSupportsClipboardSync;
         lastHudShowFps = showFps;
         lastHudFps = fps;
         lastHudRxFps = rxFps;
@@ -517,8 +531,10 @@ final class DisplayHudController {
             controlCluster.addView(hudReturnBtn, withRightMargin(ViewGroup.LayoutParams.WRAP_CONTENT, pillSizePx(), gap));
             controlCluster.addView(hudMirrorBtn, withRightMargin(ViewGroup.LayoutParams.WRAP_CONTENT, pillSizePx(), gap));
             controlCluster.addView(hudRotateBtn, withRightMargin(ViewGroup.LayoutParams.WRAP_CONTENT, pillSizePx(), gap));
-            controlCluster.addView(hudKeyboardBtn, withRightMargin(ViewGroup.LayoutParams.WRAP_CONTENT, pillSizePx(), 0));
+            controlCluster.addView(hudKeyboardBtn, withRightMargin(ViewGroup.LayoutParams.WRAP_CONTENT, pillSizePx(), gap));
+            controlCluster.addView(hudClipboardBtn, withRightMargin(ViewGroup.LayoutParams.WRAP_CONTENT, pillSizePx(), 0));
         } else {
+            controlCluster.addView(hudClipboardBtn, withRightMargin(ViewGroup.LayoutParams.WRAP_CONTENT, pillSizePx(), gap));
             controlCluster.addView(hudKeyboardBtn, withRightMargin(ViewGroup.LayoutParams.WRAP_CONTENT, pillSizePx(), gap));
             controlCluster.addView(hudRotateBtn, withRightMargin(ViewGroup.LayoutParams.WRAP_CONTENT, pillSizePx(), gap));
             controlCluster.addView(hudMirrorBtn, withRightMargin(ViewGroup.LayoutParams.WRAP_CONTENT, pillSizePx(), gap));

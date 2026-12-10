@@ -69,6 +69,14 @@ final class NativeBridge {
 
     static native String touchBarStateJson(long handle);
 
+    interface ClipboardListener {
+        void onClipboardReceived(byte[] utf8Bytes);
+    }
+
+    static native void setClipboardListener(long handle, ClipboardListener listener);
+
+    static native int sendClipboardUtf8(long handle, byte[] utf8Bytes);
+
     static native void touch(long handle, int action, int pointerId, float x,
                              float y);
 

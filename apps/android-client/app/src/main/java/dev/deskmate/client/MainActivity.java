@@ -42,6 +42,7 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -63,6 +64,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private static final String KEY_TRACKPAD_SCROLL_SPEED = "deskMateTrackpadScrollSpeed";
     private static final String KEY_RECENT_HOSTS = "deskMateRecentHosts";
     private static final String KEY_ASKED_NOTIF_PERMISSION = "deskMateAskedNotifPermission";
+    private static final String KEY_CLIPBOARD_SYNC_RECEIVE = "deskMateClipboardSyncReceive";
     private static final int REQ_POST_NOTIFICATIONS = 1001;
 
     private static final long DISPLAY_STALL_TIMEOUT_MS = 4000L;
@@ -170,6 +172,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private boolean hostSupportsMirrorDisplay = true;
     private boolean hostSupportsStreamQuality = true;
     private boolean hostSupportsStylusPen;
+    private boolean hostSupportsClipboardSync;
+    private boolean clipboardSyncReceive = true;
+    private final ClipboardSyncHelper clipboardEchoGuard = new ClipboardSyncHelper();
     private int tabletTargetWidth;
     private int tabletTargetHeight;
     private long lastWorkModeRejectionCount;
@@ -304,6 +309,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         displayOrientation = DeviceLayout.normalizeOrientationMode(
             prefs.getString(KEY_DISPLAY_ORIENTATION, DeviceLayout.ORIENTATION_LANDSCAPE));
         keyboardHaptics = prefs.getBoolean(KEY_KEYBOARD_HAPTICS, true);
+        clipboardSyncReceive = prefs.getBoolean(KEY_CLIPBOARD_SYNC_RECEIVE, true);
         trackpadSpeed = UiModels.normalizeTrackpadSpeed(
             prefs.getFloat(KEY_TRACKPAD_SPEED, UiModels.DEFAULT_TRACKPAD_SPEED));
         trackpadScrollSpeed = UiModels.normalizeTrackpadScrollSpeed(
@@ -343,6 +349,11 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             this::toggleMirrorModeInSession,
             this::toggleDisplayOrientationInSession,
             () -> {
+                controlsExpanded = false;
+                updateDisplayHudState();
+                sendLocalClipboardToHost();
+            },
+            () -> {
                 controlsExpanded = !controlsExpanded;
                 updateDisplayHudState();
             });
@@ -376,6 +387,13 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         surfaceView.setOnHoverListener((view, event) -> handleSurfaceHover(event));
 
         nativeHandle = NativeBridge.create();
+        NativeBridge.setClipboardListener(nativeHandle, utf8Bytes -> {
+            if (utf8Bytes == null || utf8Bytes.length == 0) {
+                return;
+            }
+            final String text = new String(utf8Bytes, StandardCharsets.UTF_8);
+            handler.post(() -> handleRemoteClipboardText(text, utf8Bytes));
+        });
         reportDisplayMetrics();
         NativeBridge.setPreferredCodec(nativeHandle, preferredCodec);
         NativeBridge.setStreamQuality(nativeHandle, streamQualityPreset, maxBitrateMbps);
@@ -810,6 +828,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         hostSupportsMirrorDisplay = true;
         hostSupportsStreamQuality = true;
         hostSupportsStylusPen = false;
+        hostSupportsClipboardSync = false;
+        clipboardEchoGuard.reset();
         tabletTargetWidth = 0;
         tabletTargetHeight = 0;
         lastWorkModeRejectionCount = 0L;
@@ -1188,6 +1208,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                     || "stopped".equals(engine.session)
                     || "failed".equals(engine.session)) {
                 frameReady = false;
+                hostSupportsClipboardSync = false;
                 fps = 0;
                 rxFps = 0;
                 dropRatePct = 0.0;
@@ -1401,6 +1422,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             hostSupportsMirrorDisplay = parsed.hostSupportsMirrorDisplay;
             hostSupportsStreamQuality = parsed.hostSupportsStreamQuality;
             hostSupportsStylusPen = parsed.hostSupportsStylusPen;
+            hostSupportsClipboardSync = parsed.hostSupportsClipboardSync;
         }
         if (parsed.tabletTargetWidth > 0) {
             tabletTargetWidth = parsed.tabletTargetWidth;
@@ -1978,6 +2000,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             + "|" + isPeerDisconnected() + "|" + isUserDisconnected()
             + "|" + hostSupportsMirrorDisplay
             + "|" + hostSupportsStylusPen
+            + "|" + hostSupportsClipboardSync
             + "|" + host.id + "|" + host.name + "|" + host.os
             + "|" + recentHostsJson.hashCode()
             + "|" + isPhone;
@@ -1994,6 +2017,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             displayHudController.update(
                 controlsExpanded, resolveEffectivePortrait(),
                 currentWorkMode == 3, hostSupportsMirrorDisplay,
+                hostSupportsClipboardSync,
                 showFps, fps, rxFps, bitrateMbps,
                 activeCodec, activeResolution, dropRatePct,
                 linkRttMs, decodeAvgMs, batteryLevel);
@@ -2145,7 +2169,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                     settingsCategory = category;
                     if (settingsSection.selectSplitCategoryInPlace(
                             MainActivity.this, palette, settingsCategory, isPhone, showFps,
-                            keyboardHaptics, trackpadSpeed, trackpadScrollSpeed,
+                            keyboardHaptics, clipboardSyncReceive, trackpadSpeed, trackpadScrollSpeed,
                             preferredResolution, customWidth, customHeight,
                             resolutionExpanded, refreshExpanded,
                             appVersionName, appVersionCode, appPackageName,
@@ -2238,6 +2262,12 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             public void onSelectCanvasGestureActivation(String mode) {
                 setCanvasGestureActivation(mode);
             }
+
+            @Override
+            public void onToggleClipboardSyncReceive(boolean enabled) {
+                clipboardSyncReceive = enabled;
+                prefs.edit().putBoolean(KEY_CLIPBOARD_SYNC_RECEIVE, enabled).apply();
+            }
         };
     }
 
@@ -2329,6 +2359,10 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     }
 
     private void showDisplayGestureToast(String text) {
+        showDisplayGestureToast(text, 820L);
+    }
+
+    private void showDisplayGestureToast(String text, long durationMs) {
         if (displayGestureToastPill == null || text == null || text.isEmpty()) return;
         if (displayGestureToastHideTask != null) {
             handler.removeCallbacks(displayGestureToastHideTask);
@@ -2365,7 +2399,89 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 displayGestureToastPill.setVisibility(View.GONE);
             }
         };
-        handler.postDelayed(displayGestureToastHideTask, 820L);
+        handler.postDelayed(displayGestureToastHideTask, durationMs);
+    }
+
+    private void showClipboardToast(String msg) {
+        if (isFinishing() || isDestroyed()) {
+            return;
+        }
+        if (page == UiModels.Page.DISPLAY) {
+            showDisplayGestureToast(msg, 1500L);
+            return;
+        }
+        showToast(msg);
+    }
+
+    private void handleRemoteClipboardText(String text, byte[] utf8Bytes) {
+        if (isFinishing() || isDestroyed() || !clipboardSyncReceive
+                || link.state != AccessoryLink.State.CONNECTED) {
+            return;
+        }
+        if (text == null || text.isEmpty() || !ClipboardSyncHelper.isWithinLimit(utf8Bytes)) {
+            return;
+        }
+        clipboardEchoGuard.recordRemoteReceived(utf8Bytes, System.currentTimeMillis());
+        try {
+            final ClipboardManager clipboard =
+                (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+            if (clipboard != null) {
+                clipboard.setPrimaryClip(ClipData.newPlainText("DeskMate", text));
+                showClipboardToast("已同步电脑剪贴板");
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void sendLocalClipboardToHost() {
+        if (link.state != AccessoryLink.State.CONNECTED || isDisconnected()
+                || !hostSupportsClipboardSync || nativeHandle == 0L) {
+            showClipboardToast("当前电脑端暂不支持剪贴板同步");
+            return;
+        }
+        try {
+            final ClipboardManager clipboard =
+                (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+            if (clipboard == null || !clipboard.hasPrimaryClip()) {
+                showClipboardToast("剪贴板暂无纯文本");
+                return;
+            }
+            final ClipData clip = clipboard.getPrimaryClip();
+            if (clip == null || clip.getItemCount() <= 0) {
+                showClipboardToast("剪贴板暂无纯文本");
+                return;
+            }
+            final CharSequence coerced = clip.getItemAt(0).coerceToText(this);
+            final String text = coerced != null ? coerced.toString() : "";
+            final ClipboardSyncHelper.PreparedSend prepared =
+                clipboardEchoGuard.prepareLocalSend(text, System.currentTimeMillis());
+            if (prepared.status == ClipboardSyncHelper.SendCheck.EMPTY) {
+                showClipboardToast("剪贴板暂无纯文本");
+                return;
+            }
+            if (prepared.status == ClipboardSyncHelper.SendCheck.TOO_LARGE) {
+                showClipboardToast("剪贴板文本超过 64 KB，已跳过同步");
+                return;
+            }
+            if (prepared.status == ClipboardSyncHelper.SendCheck.ECHO_SUPPRESSED) {
+                showClipboardToast("已是最新同步内容");
+                return;
+            }
+            final int sendStatus = NativeBridge.sendClipboardUtf8(nativeHandle, prepared.utf8Bytes);
+            if (sendStatus == ClipboardSyncHelper.STATUS_QUEUED) {
+                showClipboardToast("已发送剪贴板到电脑");
+            } else if (sendStatus == ClipboardSyncHelper.STATUS_TOO_LARGE) {
+                showClipboardToast("剪贴板文本超过 64 KB，已跳过同步");
+            } else if (sendStatus == ClipboardSyncHelper.STATUS_EMPTY) {
+                showClipboardToast("剪贴板暂无纯文本");
+            } else if (sendStatus == ClipboardSyncHelper.STATUS_NOT_NEGOTIATED) {
+                showClipboardToast("当前电脑端暂不支持剪贴板同步");
+            } else {
+                showClipboardToast("发送剪贴板失败");
+            }
+        } catch (Exception ignored) {
+            showClipboardToast("读取剪贴板失败");
+        }
     }
 
     private void sendDisplayShortcutSpec(CanvasGestureRecognizer.ShortcutSpec spec) {
@@ -2500,7 +2616,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             settingsSplitContainer.setVisibility(View.VISIBLE);
             settingsSection.buildSplit(
                 this, palette, settingsSplitContainer, settingsCategory, isPhone, showFps,
-                keyboardHaptics, trackpadSpeed, trackpadScrollSpeed,
+                keyboardHaptics, clipboardSyncReceive, trackpadSpeed, trackpadScrollSpeed,
                 preferredResolution, customWidth, customHeight,
                 resolutionExpanded, refreshExpanded, hasPendingReconnectChange(),
                 appVersionName, appVersionCode, appPackageName, settingsCallbacks());
@@ -2515,7 +2631,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             homeSection.build(
                 this, palette, contentContainer, compactLayout, isPhone,
                 link.state, frameReady, isDisconnected(), isPeerDisconnected(), isUserDisconnected(),
-                host.name, host.os,
+                host.name, host.os, hostSupportsClipboardSync,
                 UiModels.buildWorkModesForState(
                     link.state, frameReady, isDisconnected(), isPhone,
                     hostSupportsMirrorDisplay, hostSupportsStylusPen),
@@ -2540,11 +2656,16 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                     public void onToggleGuide() {
                         homeSection.toggleGuide();
                     }
+
+                    @Override
+                    public void onSendClipboard() {
+                        sendLocalClipboardToHost();
+                    }
                 });
         } else if (page == UiModels.Page.SETTINGS) {
             settingsSection.buildCompact(
                 this, palette, contentContainer, mobileExpandedCategory, isPhone, showFps,
-                keyboardHaptics, trackpadSpeed, trackpadScrollSpeed,
+                keyboardHaptics, clipboardSyncReceive, trackpadSpeed, trackpadScrollSpeed,
                 preferredResolution, customWidth, customHeight,
                 resolutionExpanded, refreshExpanded, hasPendingReconnectChange(),
                 appVersionName, appVersionCode, appPackageName, settingsCallbacks());
@@ -2664,11 +2785,12 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             engine.workMode == 4 ? "数位板"
                 : (engine.workMode == 3 ? "镜像主屏"
                     : (engine.workMode == 2 ? "键盘与触控板" : "扩展副屏")),
-            String.format(Locale.US, "0x%04X · 镜像=%s · 画质=%s · 压感笔=%s",
+            String.format(Locale.US, "0x%04X · 镜像=%s · 画质=%s · 压感笔=%s · 剪贴板=%s",
                 engine.inputCapabilities,
                 engine.hostSupportsMirrorDisplay ? "支持" : "否",
                 engine.hostSupportsStreamQuality ? "支持" : "否",
-                engine.hostSupportsStylusPen ? "支持" : "否"),
+                engine.hostSupportsStylusPen ? "支持" : "否",
+                engine.hostSupportsClipboardSync ? "支持" : "否"),
             KeyboardLayout.trackpadBackendLabel(engine.trackpadBackend),
             (!engine.codec.isEmpty() ? engine.codec : "未协商")
                 + "（偏好：" + UiModels.codecDisplayName(engine.preferredCodec)
@@ -3111,6 +3233,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             accessoryLink.stop();
         }
         if (nativeHandle != 0L) {
+            NativeBridge.setClipboardListener(nativeHandle, null);
             NativeBridge.destroy(nativeHandle);
             nativeHandle = 0L;
         }

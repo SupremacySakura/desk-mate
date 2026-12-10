@@ -16,6 +16,7 @@ export struct DisplayHudOverlay {
   @Prop isPortrait: boolean = false;
   @Prop isMirrorMode: boolean = false;
   @Prop hostSupportsMirrorDisplay: boolean = true;
+  @Prop hostSupportsClipboardSync: boolean = false;
   @Prop @Watch('onControlsExpandedChanged') controlsExpanded: boolean = false;
   @Prop @Watch('onBoundsChanged') showFps: boolean = false;
   @Prop rxFps: number = 0;
@@ -38,6 +39,7 @@ export struct DisplayHudOverlay {
   onToggleMirrorMode: () => void = () => {};
   onToggleOrientation: () => void = () => {};
   onToggleControls: () => void = () => {};
+  onSendClipboard: (result: PasteButtonOnClickResult) => void = () => {};
 
   @State private dockSide: 'left' | 'right' = 'left';
   @State private hudX: number = 14;
@@ -412,6 +414,30 @@ export struct DisplayHudOverlay {
   }
 
   @Builder
+  private clipboardPillButton() {
+    PasteButton({
+      icon: PasteIconStyle.LINES,
+      buttonType: ButtonType.Capsule
+    })
+      .iconSize(16)
+      .iconColor('#F4F4F6')
+      .backgroundColor('#D914161A')
+      .borderWidth(0.8)
+      .borderColor('#29FFFFFF')
+      .height(this.pillSize())
+      .padding({
+        left: this.isPhone ? 11 : 13,
+        right: this.isPhone ? 11 : 13,
+        top: 6,
+        bottom: 6
+      })
+      .onClick((_event: ClickEvent, result: PasteButtonOnClickResult) => {
+        this.wakeFromIdle();
+        this.onSendClipboard(result);
+      })
+  }
+
+  @Builder
   private telemetryCapsule() {
     Column({ space: this.isPhone ? 3 : 4 }) {
       Row({ space: this.isPhone ? 6 : 9 }) {
@@ -523,9 +549,15 @@ export struct DisplayHudOverlay {
               this.orientationPillButton()
             }
             this.keyboardPillButton()
+            if (this.hostSupportsClipboardSync) {
+              this.clipboardPillButton()
+            }
           }
         } else {
           if (this.controlsExpanded) {
+            if (this.hostSupportsClipboardSync) {
+              this.clipboardPillButton()
+            }
             this.keyboardPillButton()
             if (!this.isMirrorMode) {
               this.orientationPillButton()
@@ -545,7 +577,7 @@ export struct DisplayHudOverlay {
       })
       .markAnchor({ x: this.dockSide === 'right' ? '100%' : '0%', y: 0 })
       .opacity(this.controlsExpanded || this.isDragging || !this.isIdleDimmed ? 1.0 : IDLE_DIM_OPACITY)
-      .animation({ duration: this.isIdleDimmed ? 420 : 140, curve: Curve.EaseOut })
+      .animation({ duration: this.controlsExpanded ? 0 : (this.isIdleDimmed ? 420 : 140), curve: Curve.EaseOut })
     }
     .width('100%')
     .height('100%')

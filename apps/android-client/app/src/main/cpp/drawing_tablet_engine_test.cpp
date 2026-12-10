@@ -212,7 +212,8 @@ void test_live_engine_drawing_tablet_and_pen_flow() {
       static_cast<std::uint16_t>(
           deskmate::protocol::kInputCapHidKeyboard |
           deskmate::protocol::kInputCapMirrorDisplay |
-          deskmate::protocol::kInputCapStylusPen)};
+          deskmate::protocol::kInputCapStylusPen |
+          deskmate::protocol::kInputCapClipboardSync)};
 
   deskmate::protocol::HostSession host(host_io, clock, host_cfg);
   host.set_mirror_available(true);
@@ -220,6 +221,12 @@ void test_live_engine_drawing_tablet_and_pen_flow() {
 
   ANativeWindow fake_window;
   deskmate::android::ClientEngine engine;
+  std::mutex cb_mutex;
+  std::vector<std::string> cb_received;
+  engine.set_clipboard_callback([&](const std::string& utf8) {
+    std::lock_guard lock(cb_mutex);
+    cb_received.push_back(utf8);
+  });
   std::string start_err;
   CHECK(engine.start(sv[0], &fake_window, 1920, 1200, 60, start_err));
 
@@ -242,9 +249,45 @@ void test_live_engine_drawing_tablet_and_pen_flow() {
   const auto initial_snap = engine.snapshot();
   CHECK(initial_snap.host_supports_stylus_pen);
   CHECK(initial_snap.host_supports_mirror_display);
+  CHECK(initial_snap.host_supports_clipboard_sync);
   CHECK((initial_snap.input_capabilities &
          deskmate::protocol::kInputCapStylusPen) != 0U);
   CHECK(initial_snap.host_os == "macos");
+
+  // Verify ClientEngine clipboard send validation and bidirectional UTF-8 flow.
+  CHECK(engine.send_clipboard_text("") ==
+        deskmate::android::ClientEngine::ClipboardSendStatus::EmptyPayload);
+  CHECK(engine.send_clipboard_text(
+            std::string(deskmate::protocol::kClipboardMaxUtf8Bytes + 1U, 'a')) ==
+        deskmate::android::ClientEngine::ClipboardSendStatus::TooLarge);
+  CHECK(engine.send_clipboard_text("bad\xED\xA0\x80") ==
+        deskmate::android::ClientEngine::ClipboardSendStatus::InvalidUtf8);
+
+  const std::string host_clip = "Hello from Host 👋🚀 中文测试";
+  CHECK(host.send_clipboard_text(host_clip) ==
+        deskmate::protocol::ClipboardSendStatus::Sent);
+  CHECK(pump_until(host, [&]() {
+    std::lock_guard lock(cb_mutex);
+    return !cb_received.empty();
+  }));
+  {
+    std::lock_guard lock(cb_mutex);
+    CHECK(cb_received.size() == 1U);
+    CHECK(cb_received[0] == host_clip);
+  }
+
+  const std::string device_clip = "Reply from Android 📋✨";
+  CHECK(engine.send_clipboard_text(device_clip) ==
+        deskmate::android::ClientEngine::ClipboardSendStatus::Queued);
+  std::vector<deskmate::protocol::ReceivedClipboardText> host_clips;
+  CHECK(pump_until(host, [&]() {
+    auto batch = host.take_clipboard_texts();
+    host_clips.insert(host_clips.end(), batch.begin(), batch.end());
+    return !host_clips.empty();
+  }));
+  CHECK(host_clips.size() == 1U);
+  CHECK(host_clips[0].text == device_clip);
+  CHECK(host_clips[0].content_hash32 == deskmate::protocol::fnv1a_32(device_clip));
 
   // Host publishes target physical display dimensions for DrawingTablet mapping.
   CHECK(host.send_tablet_target_info({0, 2560U, 1440U}) ==

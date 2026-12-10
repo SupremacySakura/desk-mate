@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <tuple>
@@ -507,6 +508,15 @@ napi_value Boolean(napi_env env, bool value)
     return result;
 }
 
+napi_value Int32(napi_env env, std::int32_t value)
+{
+    napi_value result = nullptr;
+    if (napi_create_int32(env, value, &result) != napi_ok) {
+        return nullptr;
+    }
+    return result;
+}
+
 napi_value String(napi_env env, const std::string &value)
 {
     napi_value result = nullptr;
@@ -877,6 +887,131 @@ napi_value TouchBarStateJson(napi_env env, napi_callback_info)
         env, deskmate::device::DeviceEngine::Instance().TouchBarStateJson());
 }
 
+std::mutex g_clipboard_tsfn_mutex;
+napi_threadsafe_function g_clipboard_tsfn = nullptr;
+napi_env g_clipboard_hook_env = nullptr;
+
+void ReleaseClipboardTsfnLocked(napi_threadsafe_function_release_mode mode)
+{
+    if (g_clipboard_tsfn != nullptr) {
+        napi_threadsafe_function stale = g_clipboard_tsfn;
+        g_clipboard_tsfn = nullptr;
+        (void)napi_release_threadsafe_function(stale, mode);
+    }
+}
+
+void CleanupClipboardTsfn(void *)
+{
+    deskmate::device::DeviceEngine::Instance().SetClipboardCallback(nullptr);
+    std::lock_guard lock(g_clipboard_tsfn_mutex);
+    ReleaseClipboardTsfnLocked(napi_tsfn_abort);
+    g_clipboard_hook_env = nullptr;
+}
+
+void CallClipboardJsCallback(napi_env env, napi_value js_cb, void *, void *data)
+{
+    std::unique_ptr<std::string> text(static_cast<std::string *>(data));
+    if (env == nullptr || js_cb == nullptr || !text) {
+        return;
+    }
+    napi_value arg = nullptr;
+    if (napi_create_string_utf8(env, text->data(), text->size(), &arg) != napi_ok) {
+        return;
+    }
+    napi_value undefined = nullptr;
+    if (napi_get_undefined(env, &undefined) != napi_ok) {
+        return;
+    }
+    napi_value ignored = nullptr;
+    (void)napi_call_function(env, undefined, js_cb, 1, &arg, &ignored);
+}
+
+napi_value SendClipboardText(napi_env env, napi_callback_info info)
+{
+    using Status = deskmate::device::DeviceEngine::ClipboardSendStatus;
+    std::size_t argc = 1;
+    napi_value argv[1] = {nullptr};
+    std::string text;
+    if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) != napi_ok ||
+        argc < 1 || !ReadString(env, argv[0], text)) {
+        return Int32(env, static_cast<std::int32_t>(Status::EmptyPayload));
+    }
+    return Int32(
+        env, static_cast<std::int32_t>(
+                 deskmate::device::DeviceEngine::Instance().SendClipboardText(
+                     text)));
+}
+
+napi_value SetClipboardCallback(napi_env env, napi_callback_info info)
+{
+    std::size_t argc = 1;
+    napi_value argv[1] = {nullptr};
+    if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) != napi_ok) {
+        return Boolean(env, false);
+    }
+    napi_valuetype type = napi_undefined;
+    if (argc >= 1 && argv[0] != nullptr) {
+        if (napi_typeof(env, argv[0], &type) != napi_ok) {
+            return Boolean(env, false);
+        }
+    }
+    if (argc < 1 || type == napi_null || type == napi_undefined) {
+        deskmate::device::DeviceEngine::Instance().SetClipboardCallback(nullptr);
+        std::lock_guard lock(g_clipboard_tsfn_mutex);
+        ReleaseClipboardTsfnLocked(napi_tsfn_abort);
+        return Boolean(env, true);
+    }
+    if (type != napi_function) {
+        return Boolean(env, false);
+    }
+    napi_value resource_name = nullptr;
+    if (napi_create_string_utf8(env, "DeskMateClipboardCb", NAPI_AUTO_LENGTH,
+                                &resource_name) != napi_ok) {
+        return Boolean(env, false);
+    }
+    napi_threadsafe_function tsfn = nullptr;
+    if (napi_create_threadsafe_function(env, argv[0], nullptr, resource_name, 0,
+                                        1, nullptr, nullptr, nullptr,
+                                        CallClipboardJsCallback,
+                                        &tsfn) != napi_ok ||
+        tsfn == nullptr) {
+        return Boolean(env, false);
+    }
+    deskmate::device::DeviceEngine::Instance().SetClipboardCallback(nullptr);
+    {
+        std::lock_guard lock(g_clipboard_tsfn_mutex);
+        ReleaseClipboardTsfnLocked(napi_tsfn_abort);
+        g_clipboard_tsfn = tsfn;
+        if (g_clipboard_hook_env != env) {
+            if (g_clipboard_hook_env != nullptr) {
+                (void)napi_remove_env_cleanup_hook(g_clipboard_hook_env,
+                                                   CleanupClipboardTsfn, nullptr);
+            }
+            (void)napi_add_env_cleanup_hook(env, CleanupClipboardTsfn, nullptr);
+            g_clipboard_hook_env = env;
+        }
+    }
+    deskmate::device::DeviceEngine::Instance().SetClipboardCallback(
+        [](const std::string &utf8) {
+            std::lock_guard lock(g_clipboard_tsfn_mutex);
+            if (g_clipboard_tsfn == nullptr) {
+                return;
+            }
+            auto *copy = new std::string(utf8);
+            if (napi_call_threadsafe_function(
+                    g_clipboard_tsfn, copy, napi_tsfn_nonblocking) != napi_ok) {
+                delete copy;
+            }
+        });
+    return Boolean(env, true);
+}
+
+napi_value TakeClipboardText(napi_env env, napi_callback_info)
+{
+    return String(
+        env, deskmate::device::DeviceEngine::Instance().TakeClipboardText());
+}
+
 napi_value SetTouchEnabled(napi_env env, napi_callback_info info)
 {
     std::size_t argc = 1;
@@ -1001,6 +1136,12 @@ napi_value Init(napi_env env, napi_value exports)
         {"touchBarAction", nullptr, TouchBarAction, nullptr, nullptr, nullptr,
          napi_default, nullptr},
         {"touchBarStateJson", nullptr, TouchBarStateJson, nullptr, nullptr,
+         nullptr, napi_default, nullptr},
+        {"sendClipboardText", nullptr, SendClipboardText, nullptr, nullptr,
+         nullptr, napi_default, nullptr},
+        {"setClipboardCallback", nullptr, SetClipboardCallback, nullptr,
+         nullptr, nullptr, napi_default, nullptr},
+        {"takeClipboardText", nullptr, TakeClipboardText, nullptr, nullptr,
          nullptr, napi_default, nullptr},
     };
     if (napi_define_properties(env, exports,

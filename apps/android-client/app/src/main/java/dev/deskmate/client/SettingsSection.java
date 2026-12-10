@@ -57,6 +57,7 @@ final class SettingsSection {
         void onOpenPressureCurve();
         void onToggleCanvasGesturesEnabled(boolean enabled);
         void onSelectCanvasGestureActivation(String mode);
+        void onToggleClipboardSyncReceive(boolean enabled);
     }
 
     // Persistent structural containers for in-place updates
@@ -336,6 +337,7 @@ final class SettingsSection {
                                        boolean isPhone,
                                        boolean showFps,
                                        boolean keyboardHaptics,
+                                       boolean clipboardSyncReceive,
                                        float trackpadSpeed,
                                        float trackpadScrollSpeed,
                                        String preferredResolution,
@@ -370,7 +372,7 @@ final class SettingsSection {
         splitDetailCardSlot.removeAllViews();
         final View card = buildCategoryCard(
             activity, palette, settingsCategory, false, isPhone, showFps,
-            keyboardHaptics, trackpadSpeed, trackpadScrollSpeed,
+            keyboardHaptics, clipboardSyncReceive, trackpadSpeed, trackpadScrollSpeed,
             preferredResolution, customWidth, customHeight,
             resolutionExpanded, refreshExpanded,
             appVersionName, appVersionCode, appPackageName, callbacks);
@@ -422,6 +424,7 @@ final class SettingsSection {
                     boolean isPhone,
                     boolean showFps,
                     boolean keyboardHaptics,
+                    boolean clipboardSyncReceive,
                     float trackpadSpeed,
                     float trackpadScrollSpeed,
                     String preferredResolution,
@@ -515,7 +518,7 @@ final class SettingsSection {
         splitDetailCardSlot = new FrameLayout(activity);
         final View card = buildCategoryCard(
             activity, palette, settingsCategory, false, isPhone, showFps,
-            keyboardHaptics, trackpadSpeed, trackpadScrollSpeed,
+            keyboardHaptics, clipboardSyncReceive, trackpadSpeed, trackpadScrollSpeed,
             preferredResolution, customWidth, customHeight,
             resolutionExpanded, refreshExpanded,
             appVersionName, appVersionCode, appPackageName, callbacks);
@@ -541,6 +544,7 @@ final class SettingsSection {
                       boolean isPhone,
                       boolean showFps,
                       boolean keyboardHaptics,
+                      boolean clipboardSyncReceive,
                       float trackpadSpeed,
                       float trackpadScrollSpeed,
                       String preferredResolution,
@@ -613,7 +617,7 @@ final class SettingsSection {
 
             final View body = buildCategoryCard(
                 activity, palette, cat, true, isPhone, showFps,
-                keyboardHaptics, trackpadSpeed, trackpadScrollSpeed,
+                keyboardHaptics, clipboardSyncReceive, trackpadSpeed, trackpadScrollSpeed,
                 preferredResolution, customWidth, customHeight,
                 resolutionExpanded, refreshExpanded,
                 appVersionName, appVersionCode, appPackageName, callbacks);
@@ -828,6 +832,7 @@ final class SettingsSection {
                                    boolean isPhone,
                                    boolean showFps,
                                    boolean keyboardHaptics,
+                                   boolean clipboardSyncReceive,
                                    float trackpadSpeed,
                                    float trackpadScrollSpeed,
                                    String preferredResolution,
@@ -848,7 +853,7 @@ final class SettingsSection {
         }
         if (category == UiModels.SettingsCategory.INPUT) {
             return buildInputCard(activity, palette, compact, keyboardHaptics,
-                trackpadSpeed, trackpadScrollSpeed, callbacks);
+                clipboardSyncReceive, trackpadSpeed, trackpadScrollSpeed, callbacks);
         }
         if (category == UiModels.SettingsCategory.PERF) {
             return buildPerfCard(activity, palette, showFps, callbacks);
@@ -1436,6 +1441,7 @@ final class SettingsSection {
                                 StudioDrawables.Palette palette,
                                 boolean compact,
                                 boolean keyboardHaptics,
+                                boolean clipboardSyncReceive,
                                 float trackpadSpeed,
                                 float trackpadScrollSpeed,
                                 Callbacks callbacks) {
@@ -1622,12 +1628,67 @@ final class SettingsSection {
 
         updateTrackpadSpeedUi(trackpadSpeed, trackpadScrollSpeed);
 
-        // 4. 数位笔与手写笔分组（单独卡片）
+        // 4. 跨端剪贴板同步分组（单独卡片）
         lastPalette = palette;
         final LinearLayout wrapper = new LinearLayout(activity);
         wrapper.setOrientation(LinearLayout.VERTICAL);
         wrapper.addView(card, UiModels.bottomMarginLp(activity, 12f));
 
+        final TextView clipSectionLabel = new TextView(activity);
+        clipSectionLabel.setText("跨端剪贴板");
+        clipSectionLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        clipSectionLabel.setTypeface(Typeface.DEFAULT_BOLD);
+        clipSectionLabel.setTextColor(palette.inkMuted);
+        clipSectionLabel.setPadding(
+            UiModels.dp(activity, 6f), UiModels.dp(activity, 2f), 0, UiModels.dp(activity, 6f));
+        wrapper.addView(clipSectionLabel);
+
+        final LinearLayout clipCard = new LinearLayout(activity);
+        clipCard.setOrientation(LinearLayout.VERTICAL);
+        clipCard.setBackground(StudioDrawables.card(
+            activity, palette.surface, palette.hairline, 18f, 0.8f));
+
+        final LinearLayout clipRow = new LinearLayout(activity);
+        clipRow.setOrientation(LinearLayout.HORIZONTAL);
+        clipRow.setGravity(Gravity.CENTER_VERTICAL);
+        clipRow.setPadding(
+            UiModels.dp(activity, 16f), UiModels.dp(activity, 14f),
+            UiModels.dp(activity, 16f), UiModels.dp(activity, 14f));
+
+        final LinearLayout clipLabels = new LinearLayout(activity);
+        clipLabels.setOrientation(LinearLayout.VERTICAL);
+        final TextView clipTitle = new TextView(activity);
+        clipTitle.setText("接收电脑剪贴板（纯 USB）");
+        clipTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
+        clipTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        clipTitle.setTextColor(palette.ink);
+        clipLabels.addView(clipTitle, UiModels.bottomMarginLp(activity, 3f));
+
+        final TextView clipSub = new TextView(activity);
+        clipSub.setText("仅同步 UTF-8 纯文本，上限 64 KB，纯 USB 有线直传不新增权限");
+        clipSub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        clipSub.setLineSpacing(UiModels.dp(activity, 2f), 1.0f);
+        clipSub.setTextColor(palette.inkSecondary);
+        clipLabels.addView(clipSub);
+
+        final LinearLayout.LayoutParams clipLblLp = new LinearLayout.LayoutParams(
+            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        clipLblLp.rightMargin = UiModels.dp(activity, 12f);
+        clipRow.addView(clipLabels, clipLblLp);
+
+        final Switch clipSwitch = new Switch(activity);
+        clipSwitch.setShowText(false);
+        clipSwitch.setChecked(clipboardSyncReceive);
+        styleSwitch(clipSwitch, palette, clipboardSyncReceive);
+        clipSwitch.setOnCheckedChangeListener((btn, checked) -> {
+            styleSwitch(clipSwitch, palette, checked);
+            callbacks.onToggleClipboardSyncReceive(checked);
+        });
+        clipRow.addView(clipSwitch);
+        clipCard.addView(clipRow);
+        wrapper.addView(clipCard, UiModels.bottomMarginLp(activity, 12f));
+
+        // 5. 数位笔与手写笔分组（单独卡片）
         final TextView penSectionLabel = new TextView(activity);
         penSectionLabel.setText("数位笔与手写笔");
         penSectionLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);

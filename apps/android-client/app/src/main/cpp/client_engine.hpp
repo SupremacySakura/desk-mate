@@ -11,6 +11,7 @@
 #include <chrono>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -64,6 +65,18 @@ class ClientEngine {
                             const std::string& payload);
   [[nodiscard]] std::string touchbar_state_json() const;
 
+  enum class ClipboardSendStatus : int {
+    Queued = 0,
+    TooLarge = 1,
+    NotNegotiated = 2,
+    EmptyPayload = 3,
+    InvalidUtf8 = 4,
+  };
+  using ClipboardCallback = std::function<void(const std::string&)>;
+
+  ClipboardSendStatus send_clipboard_text(const std::string& utf8);
+  void set_clipboard_callback(ClipboardCallback callback);
+
   // A full MotionEvent snapshot. TouchTracker diffs against the previous
   // snapshot, so sending one pointer at a time would report the other contacts
   // as released.
@@ -114,6 +127,7 @@ class ClientEngine {
     bool host_supports_mirror_display{false};
     bool host_supports_stream_quality{false};
     bool host_supports_stylus_pen{false};
+    bool host_supports_clipboard_sync{false};
     std::uint32_t tablet_target_width{0};
     std::uint32_t tablet_target_height{0};
     std::string host_os{"unknown"};
@@ -132,9 +146,11 @@ class ClientEngine {
   void drain_video();
   void drain_audio();
   void drain_touchbar();
+  void drain_clipboard();
   void flush_input();
   void flush_pen_input();
   void flush_touchbar();
+  void flush_clipboard();
   bool ensure_decoder();
 
   std::unique_ptr<Boundary> boundary_;
@@ -226,6 +242,12 @@ class ClientEngine {
   std::optional<deskmate::protocol::TouchBarMediaArtMessage> tb_art_;
   std::string tb_art_base64_;
   std::optional<deskmate::protocol::TouchBarSpectrumMessage> tb_spectrum_;
+
+  std::atomic<bool> has_pending_clipboard_{false};
+  std::deque<std::string> clipboard_outbound_queue_;
+  bool clipboard_sync_negotiated_{false};
+  mutable std::mutex clipboard_cb_mutex_;
+  ClipboardCallback clipboard_callback_;
 
   std::deque<deskmate::protocol::InputEvent> input_queue_;
   std::deque<deskmate::protocol::PenInputEvent> pen_input_queue_;

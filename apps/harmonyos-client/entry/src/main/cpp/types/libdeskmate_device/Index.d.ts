@@ -48,3 +48,6 @@ export const touchBarAction: (
   payload: string
 ) => boolean;
 export const touchBarStateJson: () => string;
+export const sendClipboardText: (text: string) => number;
+export const setClipboardCallback: (cb: ((text: string) => void) | null) => boolean;
+export const takeClipboardText: () => string;

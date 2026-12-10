@@ -692,6 +692,75 @@ bool DeviceEngine::SendTouchBarAction(std::uint8_t action_kind,
     return true;
 }
 
+DeviceEngine::ClipboardSendStatus DeviceEngine::SendClipboardText(
+    const std::string &utf8)
+{
+    if (utf8.empty()) {
+        return ClipboardSendStatus::EmptyPayload;
+    }
+    if (utf8.size() > protocol::kClipboardMaxUtf8Bytes) {
+        return ClipboardSendStatus::TooLarge;
+    }
+    if (!protocol::is_valid_utf8(utf8)) {
+        return ClipboardSendStatus::InvalidUtf8;
+    }
+    {
+        std::lock_guard lock(mutex_);
+        if (!running_.load(std::memory_order_acquire) ||
+            session_state_ != "streaming" || !clipboard_sync_negotiated_) {
+            return ClipboardSendStatus::NotNegotiated;
+        }
+        if (clipboard_outbound_queue_.size() >= 16) {
+            clipboard_outbound_queue_.pop_front();
+        }
+        clipboard_outbound_queue_.push_back(utf8);
+        has_pending_clipboard_.store(true, std::memory_order_release);
+    }
+    const int fd = wake_fd_.load(std::memory_order_acquire);
+    if (fd >= 0) {
+        const std::uint64_t value = 1;
+        const ssize_t written = ::write(fd, &value, sizeof(value));
+        (void)written;
+    }
+    return ClipboardSendStatus::Queued;
+}
+
+void DeviceEngine::SetClipboardCallback(ClipboardCallback callback)
+{
+    std::deque<std::string> pending;
+    {
+        std::lock_guard lock(clipboard_cb_mutex_);
+        clipboard_callback_ = std::move(callback);
+        if (clipboard_callback_) {
+            std::lock_guard state_lock(mutex_);
+            pending.swap(clipboard_inbound_queue_);
+        }
+    }
+    if (!pending.empty()) {
+        ClipboardCallback cb;
+        {
+            std::lock_guard lock(clipboard_cb_mutex_);
+            cb = clipboard_callback_;
+        }
+        if (cb) {
+            for (const auto &text : pending) {
+                cb(text);
+            }
+        }
+    }
+}
+
+std::string DeviceEngine::TakeClipboardText()
+{
+    std::lock_guard lock(mutex_);
+    if (clipboard_inbound_queue_.empty()) {
+        return {};
+    }
+    std::string next = std::move(clipboard_inbound_queue_.front());
+    clipboard_inbound_queue_.pop_front();
+    return next;
+}
+
 bool DeviceEngine::SendInput(std::uint8_t kind, std::uint8_t pointer_id,
                              std::uint16_t flags, float x, float y, float dx,
                              float dy, std::uint32_t keycode)
@@ -1180,6 +1249,40 @@ void DeviceEngine::DrainTouchBar()
     }
 }
 
+void DeviceEngine::DrainClipboard()
+{
+    if (session_ == nullptr) {
+        return;
+    }
+    auto texts = session_->take_clipboard_texts();
+    if (texts.empty()) {
+        return;
+    }
+    ClipboardCallback cb;
+    {
+        std::lock_guard lock(clipboard_cb_mutex_);
+        cb = clipboard_callback_;
+    }
+    if (cb) {
+        for (const auto &item : texts) {
+            if (!item.text.empty()) {
+                cb(item.text);
+            }
+        }
+        return;
+    }
+    std::lock_guard lock(mutex_);
+    for (auto &item : texts) {
+        if (item.text.empty()) {
+            continue;
+        }
+        if (clipboard_inbound_queue_.size() >= 16) {
+            clipboard_inbound_queue_.pop_front();
+        }
+        clipboard_inbound_queue_.push_back(std::move(item.text));
+    }
+}
+
 void DeviceEngine::PumpTimer()
 {
     // Drain the eventfd counter so the next tick blocks again.
@@ -1218,6 +1321,7 @@ void DeviceEngine::WorkerMain()
         session_config.capabilities = capabilities;
         session_config.client_platform = protocol::ClientPlatform::HarmonyOS;
         session_config.limits.initial_idr_timeout_ns = 10'000'000'000ULL;
+        session_config.supports_clipboard_sync = true;
         {
             std::lock_guard lock(mutex_);
             session_failure_.clear();
@@ -1250,6 +1354,10 @@ void DeviceEngine::WorkerMain()
             work_mode_ = 1;
             work_mode_rejection_count_ = 0;
             host_capabilities_ = protocol::HostCapabilities{};
+            clipboard_sync_negotiated_ = false;
+            clipboard_outbound_queue_.clear();
+            clipboard_inbound_queue_.clear();
+            has_pending_clipboard_.store(false, std::memory_order_release);
             tablet_target_width_ = 0;
             tablet_target_height_ = 0;
             touchbar_granted_mask_ = 0;
@@ -1407,6 +1515,18 @@ void DeviceEngine::WorkerMain()
                     }
                 }
             }
+            if (has_pending_clipboard_.exchange(false, std::memory_order_acq_rel)) {
+                std::deque<std::string> pending_clip;
+                {
+                    std::lock_guard lock(mutex_);
+                    pending_clip.swap(clipboard_outbound_queue_);
+                }
+                for (const auto &clip_utf8 : pending_clip) {
+                    if (session_ != nullptr) {
+                        (void)session_->send_clipboard_text(clip_utf8);
+                    }
+                }
+            }
             session_->pump();
 
             if (config_dirty_.exchange(false, std::memory_order_acq_rel)) {
@@ -1441,6 +1561,7 @@ void DeviceEngine::WorkerMain()
             DrainVideo();
             DrainAudio();
             DrainTouchBar();
+            DrainClipboard();
             if (decoder_ != nullptr && decoder_->consume_recovery_request()) {
                 RecoverDecoder("decoder_error");
             } else if (pending_decoder_recovery_) {
@@ -1500,12 +1621,14 @@ void DeviceEngine::WorkerMain()
                 const auto tablet_info = session_->tablet_target_info();
                 const int cur_wm = static_cast<int>(session_->work_mode());
                 const auto rej_count = session_->work_mode_rejection_count();
+                const bool clip_negotiated = session_->clipboard_sync_negotiated();
                 std::lock_guard lock(mutex_);
                 decoder_stats_ = latest_decoder;
                 rx_bytes_ = io_snapshot.bytes_read;
                 work_mode_ = cur_wm;
                 work_mode_rejection_count_ = rej_count;
                 host_capabilities_ = host_caps;
+                clipboard_sync_negotiated_ = clip_negotiated;
                 tablet_target_width_ =
                     tablet_info.has_value() ? tablet_info->target_width_px : 0;
                 tablet_target_height_ =
@@ -1643,6 +1766,9 @@ void DeviceEngine::WorkerMain()
         {
             std::lock_guard lock(mutex_);
             audio_active_ = false;
+            clipboard_sync_negotiated_ = false;
+            clipboard_outbound_queue_.clear();
+            has_pending_clipboard_.store(false, std::memory_order_release);
         }
         session_.reset();
         if (rebuild && is_io_failure && (rebuilds + 1 > kMaxSessionRebuilds) &&
@@ -1799,6 +1925,7 @@ std::string DeviceEngine::SnapshotJson() const
          << "\"hostSupportsMirrorDisplay\":" << ((host_capabilities_.input_capabilities & protocol::kInputCapMirrorDisplay) != 0 ? "true" : "false") << ","
          << "\"hostSupportsStreamQuality\":" << ((host_capabilities_.input_capabilities & protocol::kInputCapStreamQuality) != 0 ? "true" : "false") << ","
          << "\"hostSupportsStylusPen\":" << ((host_capabilities_.input_capabilities & protocol::kInputCapStylusPen) != 0 ? "true" : "false") << ","
+         << "\"hostSupportsClipboardSync\":" << (clipboard_sync_negotiated_ ? "true" : "false") << ","
          << "\"tabletTargetWidth\":" << tablet_target_width_ << ","
          << "\"tabletTargetHeight\":" << tablet_target_height_ << ","
          << "\"audioActive\":" << (audio_active_ ? "true" : "false") << ","

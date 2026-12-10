@@ -75,6 +75,7 @@ export struct SettingsView {
   @Prop pressureCurveConfig: PressureCurveConfig = createDefaultPressureCurveConfig();
   @Prop canvasGesturesEnabled: boolean = true;
   @Prop canvasGestureActivation: CanvasGestureActivationMode = 'stylus_window';
+  @Prop clipboardSyncReceive: boolean = true;
   @StorageProp(REDUCE_MOTION_STORAGE_KEY) private reduceMotion: boolean = false;
 
   @State private settingsCategory: SettingsCategory = 'video';
@@ -102,6 +103,7 @@ export struct SettingsView {
   onOpenPressureCurve: () => void = () => {};
   onToggleCanvasGesturesEnabled: (enabled: boolean) => void = () => {};
   onSelectCanvasGestureActivation: (mode: CanvasGestureActivationMode) => void = () => {};
+  onToggleClipboardSyncReceive: (enabled: boolean) => void = () => {};
 
   private toggleMobileCategory(id: SettingsCategory): void {
     this.getUIContext().animateTo(uiSpringAnimateParam(this.reduceMotion, 0.30, 1.0), () => {
@@ -913,6 +915,48 @@ export struct SettingsView {
   }
 
   @Builder
+  private clipboardSettingsCard() {
+    Column({ space: 6 }) {
+      Text('跨端剪贴板')
+        .fontSize(12)
+        .fontWeight(FontWeight.Medium)
+        .fontColor($r('app.color.dm_ink_muted'))
+        .padding({ left: 6, top: 4 })
+
+      Column({ space: 0 }) {
+        Row({ space: 12 }) {
+          Column({ space: 3 }) {
+            Text('接收电脑剪贴板（纯 USB）')
+              .fontSize(14)
+              .fontWeight(FontWeight.Medium)
+              .fontColor($r('app.color.dm_ink'))
+            Text('仅同步 UTF-8 纯文本，上限 64 KB，无需读取剪贴板权限')
+              .fontSize(12)
+              .lineHeight(17.5)
+              .fontColor($r('app.color.dm_ink_secondary'))
+          }
+          .alignItems(HorizontalAlign.Start)
+          .layoutWeight(1)
+
+          Toggle({ type: ToggleType.Switch, isOn: this.clipboardSyncReceive })
+            .selectedColor($r('app.color.dm_accent'))
+            .accessibilityText('接收电脑剪贴板（纯 USB）')
+            .onChange((enabled: boolean) => this.onToggleClipboardSyncReceive(enabled))
+        }
+        .width('100%')
+        .padding({ left: 16, right: 16, top: 14, bottom: 14 })
+      }
+      .width('100%')
+      .backgroundColor($r('app.color.dm_surface'))
+      .border({ width: 0.8, color: $r('app.color.dm_hairline') })
+      .borderRadius(18)
+      .clip(true)
+    }
+    .width('100%')
+    .alignItems(HorizontalAlign.Start)
+  }
+
+  @Builder
   private stylusSettingsCard() {
     Column({ space: 6 }) {
       Text('数位笔与手写笔')
@@ -1243,6 +1287,7 @@ export struct SettingsView {
               this.displaySettingsCard()
             } else if (this.settingsCategory === 'input') {
               this.inputSettingsCard()
+              this.clipboardSettingsCard()
               this.stylusSettingsCard()
             } else if (this.settingsCategory === 'perf') {
               this.perfSettingsCard()
@@ -1332,6 +1377,7 @@ export struct SettingsView {
                 } else if (cat.id === 'input') {
                   Column({ space: 10 }) {
                     this.inputSettingsCard()
+                    this.clipboardSettingsCard()
                     this.stylusSettingsCard()
                   }
                   .width('100%')
