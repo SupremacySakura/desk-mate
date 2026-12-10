@@ -8,6 +8,28 @@
 
 ---
 
+## [v1.19.0] - 2026-12-10
+
+相对 `v1.18.1` 的主要差异：
+
+### ✨ 新增功能
+- **纯 USB 零权限跨端文本剪贴板同步（`core/`、`apps/macos-host`、`apps/windows-host`、`apps/harmonyos-client`、`apps/android-client`，PR #31、#34、#35）**：基于 `0x18 ClipboardSync` 协议与低优先级调度队列，实现 macOS / Windows / HarmonyOS NEXT / Android 双向 UTF-8 纯文本同步（单次上限 64 KB、1500 ms 防回环去重，不抢占 60/90/120 Hz 音视频主链路）；鸿蒙端采用 `PasteButton` 安全控件规避受限权限审核，移动端全程零新增网络与剪贴板读取权限，四端设置页均提供独立开关与轻提示反馈。
+- **Windows 一体化安装器与提权自动更新（`apps/windows-host`，PR #30）**：新增基于 Inno Setup 6 的单文件安装器（`DeskMate-v1.19.0-windows-x64-setup.exe`），自动检测并按需静默安装 Parsec 虚拟屏驱动（已安装自动跳过，卸载默认保留驱动），同时继续保留绿色便携 `.zip`；应用内自动更新支持在受保护目录（`%ProgramFiles%\DeskMate`）触发一次性 UAC 提权原地替换、同步刷新卸载项版本号并以普通权限重启。
+- **macOS 零成本安装降门槛（`apps/macos-host`、`scripts/`，PR #32）**：优化 `.dmg` 安装窗口视觉布局、拖拽引导与内嵌《首次打开说明》；新增官方 Homebrew Cask（`--no-quarantine`）模板与版本自动同步流程。
+- **官网国内高速下载分流与安装指引升级（`website/`，PR #32）**：下载区新增国内加速线路切换胶囊（持久化记忆选择并支持 SHA-256 一键核对）、预留国内仓库直链槽位、Windows 端主推一体化安装器并保留便携包入口，新增 macOS DMG / Homebrew 双 Tab 安装指引。
+
+### ⚡ 性能与体验优化
+- **双端休眠 / 合盖 / 锁屏唤醒自动恢复（`apps/macos-host`、`apps/windows-host`，PR #33）**：macOS 与 Windows 主控端在系统休眠、合盖或锁屏唤醒后自动执行防抖重扫并恢复副屏连接、记忆方位与 HiDPI 缩放档位，不再误弹「连接已意外断开」。
+- **5 类精准“人话”首连故障归因与诊断摘要（四端全覆盖，PR #33）**：桌面端与移动端统一覆盖「仅充电线/无数据通路」「设备未点允许授权」「端口被其他软件占用」「Windows 缺 WinUSB」「疑似设备不支持 AOA」5 类精准归因，配套一键修复动作与「复制诊断摘要」。
+
+### 🐛 问题修复
+- **修复 Windows 物理主屏开启 HDR / WCG 时镜像模式画面发虚泛白（`apps/windows-host`，PR #37）**：升级至 `IDXGIOutput5::DuplicateOutput1` 采集线性 scRGB / PQ 帧并结合系统 `SDRWhiteLevel` 完成 GPU HDR→sRGB 色调映射、显式禁用显卡自动视频滤镜、采用线性空间 Lanczos-2 缩放，并支持运行中开关 HDR 时自动重建采集管线。
+- **修复 macOS 设备列表归并去重时偶发丢失已保存缩放档位与镜像源设置的问题（`apps/macos-host`，PR #33）**：确保设备重连归并时完整保留并及时应用已记忆的 HiDPI 缩放档位与镜像源显示器设置。
+
+安装、驱动说明与下载请见 [README.md](./README.md) 与 [官方宣传站](https://supremacysakura.github.io/desk-mate/)。
+
+---
+
 ## [v1.18.1] - 2026-12-10
 
 相对 `v1.18.0` 的主要差异：
