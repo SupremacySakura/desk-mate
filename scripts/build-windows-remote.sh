@@ -7,8 +7,9 @@
 # contract and troubleshooting.
 #
 # Usage:
-#   bash scripts/build-windows-remote.sh            # build + fetch + package
-#   bash scripts/build-windows-remote.sh --verify   # also run the smoke check
+#   bash scripts/build-windows-remote.sh                    # build + fetch + package (+ setup.exe if ISCC.exe available)
+#   bash scripts/build-windows-remote.sh --verify           # also run the smoke check
+#   bash scripts/build-windows-remote.sh --skip-installer   # skip Inno Setup installer build
 #
 # Overridable via environment:
 #   DM_WIN_HOST       Administrator@192.168.43.4
@@ -18,6 +19,7 @@
 #   DM_WIN_WORKDIR    C:\dm\buildwork
 #   DM_WIN_SRC        C:\dm\src
 #   DM_WIN_UPLOAD     C:\Users\Administrator\dm-src.zip
+#   DM_WIN_ISCC       Optional explicit path to Inno Setup 6 ISCC.exe
 set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -35,11 +37,13 @@ SSH_OPTS=(-o StrictHostKeyChecking=no -o BatchMode=yes)
 ARCHIVE=/tmp/dm-src.zip
 
 VERIFY=0
+SKIP_INSTALLER=0
 for arg in "$@"; do
   case "$arg" in
     --verify) VERIFY=1 ;;
+    --skip-installer) SKIP_INSTALLER=1 ;;
     -h|--help)
-      sed -n '2,22p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+      sed -n '2,23p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *)
@@ -151,6 +155,44 @@ with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslev
   && shasum -a 256 "DeskMate-v${VERSION}-windows-x64.zip" > "DeskMate-v${VERSION}-windows-x64.zip.sha256" )
 
 cat "$DIST/$EXE_NAME.sha256" "$DIST/DeskMate-v${VERSION}-windows-x64.zip.sha256"
+
+SETUP_NAME="DeskMate-v${VERSION}-windows-x64-setup.exe"
+if [[ "$SKIP_INSTALLER" == "1" ]]; then
+  echo "==> Skipping Inno Setup installer (--skip-installer)"
+else
+  ISCC_REMOTE=""
+  if [[ -n "${DM_WIN_ISCC:-}" ]]; then
+    ISCC_REMOTE="$(ssh "${SSH_OPTS[@]}" "$HOST" \
+      "powershell -NoProfile -Command \"if (Test-Path '$DM_WIN_ISCC') { '$DM_WIN_ISCC' }\"" | tr -d '\r')"
+  else
+    ISCC_REMOTE="$(ssh "${SSH_OPTS[@]}" "$HOST" \
+      'powershell -NoProfile -Command "$c = Get-Command ISCC.exe -ErrorAction SilentlyContinue; if ($c) { $c.Source } else { foreach ($p in @((Join-Path ${env:ProgramFiles(x86)} \"Inno Setup 6\ISCC.exe\"), (Join-Path $env:ProgramFiles \"Inno Setup 6\ISCC.exe\"), (Join-Path $env:LOCALAPPDATA \"Programs\Inno Setup 6\ISCC.exe\"))) { if ($p -and (Test-Path $p)) { $p; break } } }"' | tr -d '\r')"
+  fi
+
+  if [[ -z "$ISCC_REMOTE" ]]; then
+    echo "==> Inno Setup 6 (ISCC.exe) not found on $HOST; skipping $SETUP_NAME (continuing with .zip)"
+  else
+    echo "==> Staging README.txt & bundled drivers on $HOST for installer build"
+    scp "${SSH_OPTS[@]}" "$DIST/README.txt" "$HOST:C:/dm/src/dist/windows/README.txt"
+    scp "${SSH_OPTS[@]}" \
+      "$DIST/drivers/parsec-vdd-0.45.0.0-setup.exe" \
+      "$DIST/drivers/zadig-2.9.exe" \
+      "$DIST/drivers/UsbDk_1.0.22_x64.msi" \
+      "$DIST/drivers/GPL-3.0.txt" \
+      "$DIST/drivers/THIRD_PARTY_LICENSES.txt" \
+      "$HOST:C:/dm/src/dist/windows/drivers/"
+
+    echo "==> Building Inno Setup installer on Windows ($ISCC_REMOTE)"
+    ssh "${SSH_OPTS[@]}" "$HOST" \
+      "powershell -NoProfile -ExecutionPolicy Bypass -File $SRC\\apps\\windows-host\\installer\\build-installer.ps1 -Version $VERSION -SourceDir $SRC\\dist\\windows -OutputDir $SRC\\dist\\windows -IsccPath \"$ISCC_REMOTE\" 2>&1 | Select-Object -Last 14"
+
+    echo "==> Fetching $SETUP_NAME"
+    scp "${SSH_OPTS[@]}" "$HOST:C:/dm/src/dist/windows/$SETUP_NAME" "$DIST/$SETUP_NAME"
+    chmod 755 "$DIST/$SETUP_NAME"
+    ( cd "$DIST" && shasum -a 256 "$SETUP_NAME" > "$SETUP_NAME.sha256" )
+    cat "$DIST/$SETUP_NAME.sha256"
+  fi
+fi
 
 if [[ "$VERIFY" == "1" ]]; then
   echo "==> Verifying on Windows"

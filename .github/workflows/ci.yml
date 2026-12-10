@@ -234,3 +234,47 @@ jobs:
           # --no-tests=error turns a 0-test run into a failure instead of a
           # silently green job.
           ctest --test-dir build/ci --output-on-failure --no-tests=error
+
+      - name: Compile-check the Inno Setup 6 installer script
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stage = Join-Path $env:RUNNER_TEMP 'deskmate-installer-stage'
+          $outDir = Join-Path $env:RUNNER_TEMP 'deskmate-installer-out'
+          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $stage, $outDir
+          $driversDir = Join-Path $stage 'drivers'
+          New-Item -ItemType Directory -Force -Path $driversDir, $outDir | Out-Null
+
+          $exeName = ([string]([char]0x684C) + [char]0x4F34 + [char]0x526F + [char]0x5C4F + '.exe')
+          $builtExe = Get-ChildItem -Path 'build/ci' -Filter $exeName -Recurse -File | Select-Object -First 1
+          if ($builtExe) {
+            Copy-Item -Path $builtExe.FullName -Destination (Join-Path $stage $exeName) -Force
+          } else {
+            [System.IO.File]::WriteAllBytes((Join-Path $stage $exeName), [byte[]]@(0x4D, 0x5A, 0x90, 0x00))
+          }
+
+          'DeskMate CI placeholder README' | Set-Content -Path (Join-Path $stage 'README.txt') -Encoding UTF8
+          foreach ($drv in @(
+            'wdi-bind.exe',
+            'zadig-2.9.exe',
+            'UsbDk_1.0.22_x64.msi',
+            'parsec-vdd-0.45.0.0-setup.exe',
+            'GPL-3.0.txt',
+            'THIRD_PARTY_LICENSES.txt'
+          )) {
+            [System.IO.File]::WriteAllText((Join-Path $driversDir $drv), "placeholder: $drv`n")
+          }
+
+          & apps\windows-host\installer\build-installer.ps1 `
+            -SourceDir $stage `
+            -OutputDir $outDir
+
+          $setupExe = Get-ChildItem -Path $outDir -Filter 'DeskMate-v*-windows-x64-setup.exe' | Select-Object -First 1
+          if (-not $setupExe -or $setupExe.Length -le 0) {
+            throw 'Compiled Inno Setup installer is missing or empty'
+          }
+          $shaSidecar = "$($setupExe.FullName).sha256"
+          if (-not (Test-Path $shaSidecar)) {
+            throw "Missing installer SHA-256 sidecar: $shaSidecar"
+          }
+          Write-Host "Verified installer build: $($setupExe.Name) ($($setupExe.Length) bytes)"

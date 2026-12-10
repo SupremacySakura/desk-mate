@@ -78,7 +78,7 @@ DeskMate 只需一根 USB 数据线，即可把闲置或手边的鸿蒙 / Androi
 | **键盘与触控板模式（热切换）** | 鸿蒙与 Android 双端均支持切换为独立「上键盘 + 下多点触控板」无感操控台与跨平台深色 OLED **Touch Bar**（支持实时歌词同步、12 频段频谱、多场景快捷宏、粒子流光亮度/音量滑条与 `fn` 瞬切 `F1–F12`），顶栏支持「键鼠 / 键盘 / 触控」布局切换与统一「调校」抽屉（键位布局、指针/滚动倍率）：握手自动识别 macOS（`Cmd / Option`）与 Windows（`Ctrl / Win / Alt`）键帽及顶部功能快捷键，手机端自动横屏并内置 75 ms 击键掌压抑制、边缘防误触与可选按键轻振反馈；与「扩展副屏」模式之间不断开 USB 链路 **< 300 ms** 热切换，macOS 优先直通原生 `Virtual HID` 并兼容降级至 `Quartz` 120 Hz 惯性滚动，Windows 内置纯用户态 `TrackpadEngine` 与 ScanCode/Consumer 注入引擎。 |
 | **电脑音频多设备路由** | 通过 USB 通道将 macOS（Core Audio Process Tap）或 Windows（WASAPI Loopback）系统音频低延迟传输到 HarmonyOS（OHAudio）与 Android（AAudio）设备播放；在桌面端左侧设备列表中直接点击本机或在线设备下方的扬声器图标即可一键切换输出目标或本机静音（断线/休眠/退出自动恢复扬声器）。 |
 | **平板 & 手机全端适配** | 手机端在连接前自动保持**竖屏**浏览，进入副屏画面后支持**横屏 / 竖屏 / 自动旋转**三档方向设置（默认横屏，全屏可拖拽停靠 HUD 悬浮栏支持一键翻转、一键切入键鼠模式并自动同链路软重连，自动旋转带 600 ms 防抖）；鸿蒙与 Android 双端首页均采用**活跃主机主卡 + 可扩展工作模式卡片**与**折叠连接指引 / 最近主机记录**架构（平板横屏多列网格、手机竖屏独立垂直滚动），并同步支持**画面安全区**（横竖屏自动避让挖孔与手机四角 R 角，提供 **自动避让 / 对称居中 / 全屏铺满** 三档切换，并保持异比例分辨率等比居中显示），以及设备授权控制、自定义备注名、方位记忆与 Windows 系统托盘控制。 |
-| **应用内签名自动更新** | macOS 与 Windows 主控端支持直接从 GitHub Releases 检查更新（基于 `update-manifest.json` 的 **SHA-256 + Ed25519** 双重校验），支持可选 GitHub 加速前缀；Windows 原地替换免重装驱动，macOS 免触发 Quarantine 隔离。 |
+| **应用内签名自动更新** | macOS 与 Windows 主控端支持直接从 GitHub Releases 检查更新（基于 `update-manifest.json` 的 **SHA-256 + Ed25519** 双重校验），支持可选 GitHub 加速前缀；Windows 绿色目录直接原地替换、`%ProgramFiles%` 受保护目录自动一次性 UAC 提权更新并同步卸载注册表 `DisplayVersion`（免重装驱动、普通权限重启），macOS 免触发 Quarantine 隔离。 |
 
 ---
 
@@ -127,9 +127,10 @@ DeskMate 将与操作系统无关的协议状态机、调度器和恢复逻辑�
      ```bash
      xattr -dr com.apple.quarantine /Applications/桌伴副屏.app
      ```
-2. **Windows 端（`DeskMate-v*-windows-x64.zip`）**
-   - 解压后直接双击运行静态链接的 **`桌伴副屏.exe`**（无需安装 VC++ 运行库或额外 DLL）；**压缩包 `drivers/` 目录已内置 `zadig-2.9.exe` 与 `parsec-vdd-0.45.0.0-setup.exe`**，一次下载即可完成全部配置。
-   - ⚠️ **Windows 首次使用必看**：请按下方 **[Windows 端首次配置指南（WinUSB + Parsec VDD）](#windows-端首次配置指南必读)** 完成 **WinUSB 驱动绑定** 与 **Parsec VDD 虚拟屏驱动安装**（工作台已内置「一键绑定 WinUSB」与「安装驱动」，也保留 `Zadig` 作为手动兜底）。
+2. **Windows 端（推荐：`DeskMate-v*-windows-x64-setup.exe`；绿色便携版：`DeskMate-v*-windows-x64.zip`）**
+   - **一体化安装器（推荐，`DeskMate-v*-windows-x64-setup.exe`）**：双击运行中文安装向导，自动完成主程序安装、可选开机自启与 **Parsec VDD 虚拟屏驱动**静默安装（若已安装则自动跳过；卸载默认保留驱动），并同步内置 `drivers\` 工具集。
+   - **绿色便携版（`DeskMate-v*-windows-x64.zip`）**：面向高级用户保留的免安装压缩包，解压后直接双击静态链接的 **`桌伴副屏.exe`**（无需 VC++ 运行库或额外 DLL），内含完整 `drivers\` 目录。
+   - ⚠️ **Windows 首次使用必看**：若跳过安装器中的 Parsec VDD 安装或使用便携版，请按下方 **[Windows 端首次配置指南（WinUSB + Parsec VDD）](#windows-端首次配置指南必读)** 完成 **WinUSB 驱动绑定**（工作台内置「一键绑定 WinUSB」）与 **Parsec VDD 虚拟屏驱动安装**。
 3. **Android 端（`DeskMate-v*-android.apk`）** *（下载即装）*
    - 直接下载 `.apk` 到 Android 8.0+ 平板或手机安装即可使用（内置 `arm64-v8a` 真机与 `x86_64` 架构，无需配置 Android Studio 或开启 USB 调试）。
 4. **鸿蒙端（HarmonyOS NEXT）**
@@ -227,7 +228,7 @@ Windows 没有像 macOS `CGVirtualDisplay` 那样的系统级用户态虚拟显�
 
 | 平台 | 最终交付目录 | 典型产物 | 中间构建目录 |
 | --- | --- | --- | --- |
-| **Windows Host** | `dist/windows/` | `桌伴副屏.exe`、`DeskMate-v*-windows-x64.zip` | `build/` 或 `apps/windows-host/build/` |
+| **Windows Host** | `dist/windows/` | `桌伴副屏.exe`、`DeskMate-v*-windows-x64-setup.exe`、`DeskMate-v*-windows-x64.zip` | `build/` 或 `apps/windows-host/build/` |
 | **macOS Host** | `dist/macos/` | `DeskMate-v*-macos-*.dmg`、`DeskMate-v*-macos-*.zip` | `apps/macos-host/build/` |
 | **Android Client** | `dist/android/` | `DeskMate-v*-android-debug.apk` | `apps/android-client/app/build/` |
 | **HarmonyOS Client** | `dist/harmonyos/` | `DeskMate-v*-harmonyos-*.hap` | `apps/harmonyos-client/entry/build/` |

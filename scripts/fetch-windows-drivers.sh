@@ -99,9 +99,9 @@ Third-Party Windows Driver Utilities Bundled with DeskMate
 ==========================================================
 
 The unmodified standalone executables and installers in this directory are
-aggregated alongside DeskMateHost.exe for user convenience ("mere aggregation";
-not linked with or compiled into DeskMateHost.exe). Each utility remains
-governed by its own upstream license below.
+aggregated alongside 桌伴副屏.exe (DeskMateHost.exe) for user convenience
+("mere aggregation"; not linked with or compiled into 桌伴副屏.exe). Each
+utility remains governed by its own upstream license below.
 
 1. Zadig 2.9 (zadig-2.9.exe)
    - Role: Binds the Microsoft WinUSB driver to Android Open Accessory (AOA)
@@ -113,7 +113,19 @@ governed by its own upstream license below.
      https://github.com/pbatard/libwdi/releases/tag/v1.5.1
      (Built on libwdi, licensed under LGPL-3.0-or-later)
 
-2. UsbDk 1.0.22 x64 (UsbDk_1.0.22_x64.msi)
+2. DeskMate WinUSB Binder (wdi-bind.exe)
+   - Role: Standalone one-click WinUSB driver binding helper invoked by
+     桌伴副屏.exe (strictly limited to AOA whitelist interfaces
+     18D1:2D00..2D05 / MI_00; never modifies HDC or MTP interfaces).
+   - Built on libwdi v1.5.1, Copyright (c) Pete Batard / Akeo Consulting
+     <https://github.com/pbatard/libwdi>
+   - License: GNU Lesser General Public License v3.0 or later (LGPL-3.0-or-later)
+     Distributed as a separate standalone executable ("mere aggregation").
+   - Corresponding Source Code:
+     apps/windows-host/tools/wdi-bind/wdi_bind.c (DeskMate repository) and
+     https://github.com/pbatard/libwdi/releases/tag/v1.5.1
+
+3. UsbDk 1.0.22 x64 (UsbDk_1.0.22_x64.msi)
    - Role: WHQL-signed USB Development Kit filter driver enabling libusb on
      Windows to send Android Open Accessory (AOA) control transfers directly
      without requiring Android USB Debugging or replacing device drivers.
@@ -123,7 +135,7 @@ governed by its own upstream license below.
    - Corresponding Source Code:
      https://github.com/daynix/UsbDk/releases/tag/v1.00-22
 
-3. Parsec Virtual Display Driver 0.45.0.0 (parsec-vdd-0.45.0.0-setup.exe)
+4. Parsec Virtual Display Driver 0.45.0.0 (parsec-vdd-0.45.0.0-setup.exe)
    - Role: WHQL-signed virtual display adapter driver used by DeskMateHost.exe
      to create standalone virtual extended monitors on Windows.
    - Driver Copyright (c) Parsec Cloud, Inc. <https://parsec.app/>

@@ -2631,6 +2631,146 @@ void test_windows_synthetic_pen_win32_flag_state_machine() {
   CHECK(!cancel_steps[0].next_in_range && !cancel_steps[0].next_in_contact);
 }
 
+void test_installer_path_matching_registry_keys_and_apply_update_cli() {
+  using namespace deskmate::windows;
+
+  // 1. InstallLocation path normalization & matching.
+  CHECK(normalize_install_path_for_match("C:\\Program Files\\DeskMate\\") ==
+        "c:\\program files\\deskmate");
+  CHECK(normalize_install_path_for_match(" \"c:/Program Files//DeskMate/\" ") ==
+        "c:\\program files\\deskmate");
+  CHECK(normalize_install_path_for_match("C:/") == "c:\\");
+  CHECK(normalize_install_path_for_match("\\\\Server\\Share\\DeskMate\\") ==
+        "\\\\server\\share\\deskmate");
+  CHECK(install_locations_match("C:\\Program Files\\DeskMate\\",
+                                "c:/program files/deskmate"));
+  CHECK(!install_locations_match("", "C:\\Program Files\\DeskMate"));
+  CHECK(!install_locations_match("C:\\Program Files\\DeskMate",
+                                 "D:\\Portable\\DeskMate"));
+
+  // 2. Inno Setup Uninstall registry subkeys.
+  const auto subkeys = build_inno_uninstall_registry_subkeys();
+  CHECK(subkeys.size() == 2U);
+  CHECK(subkeys[0] ==
+        "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\"
+        "{9C7A3E4F-5E1B-4D88-9F42-8B2E6E2B1190}_is1");
+  CHECK(subkeys[1] ==
+        "Software\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\"
+        "{9C7A3E4F-5E1B-4D88-9F42-8B2E6E2B1190}_is1");
+  const auto already_suffixed =
+      build_inno_uninstall_registry_subkeys("{ABC}_is1");
+  CHECK(already_suffixed.size() == 2U);
+  CHECK(already_suffixed[0] ==
+        "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{ABC}_is1");
+  CHECK(build_inno_uninstall_registry_subkeys("   ").empty());
+
+  // 3. Version validation & --apply-update CLI parsing.
+  CHECK(is_valid_update_version_string("1.19.0"));
+  CHECK(is_valid_update_version_string("1.19.0-rc1+build.2"));
+  CHECK(!is_valid_update_version_string(""));
+  CHECK(!is_valid_update_version_string(".1.19.0"));
+  CHECK(!is_valid_update_version_string("1.19..0"));
+  CHECK(!is_valid_update_version_string("1.19.0/evil"));
+
+  {
+    const char* argv[] = {"DeskMate.exe",
+                          "--apply-update",
+                          "--src",
+                          "C:\\Temp\\extract",
+                          "--dst",
+                          "C:\\Program Files\\DeskMate",
+                          "--version",
+                          "1.19.0",
+                          "--wait-pid",
+                          "4242",
+                          "--error-file",
+                          "C:\\Temp\\err.txt"};
+    ApplyUpdateArgs parsed;
+    std::string err;
+    CHECK(parse_apply_update_args(
+        static_cast<int>(sizeof(argv) / sizeof(argv[0])), argv, parsed, err));
+    CHECK(err.empty());
+    CHECK(parsed.src_dir == std::filesystem::path("C:\\Temp\\extract"));
+    CHECK(parsed.dst_dir ==
+          std::filesystem::path("C:\\Program Files\\DeskMate"));
+    CHECK(parsed.version == "1.19.0");
+    CHECK(parsed.wait_pid == 4242U);
+    CHECK(parsed.error_file == std::filesystem::path("C:\\Temp\\err.txt"));
+  }
+
+  {
+    const char* same_dir_argv[] = {
+        "DeskMate.exe", "--apply-update", "--src", "C:\\DeskMate\\",
+        "--dst",        "c:/deskmate",    "--version", "1.19.0"};
+    ApplyUpdateArgs parsed;
+    std::string err;
+    CHECK(!parse_apply_update_args(
+        static_cast<int>(sizeof(same_dir_argv) / sizeof(same_dir_argv[0])),
+        same_dir_argv, parsed, err));
+    CHECK(!err.empty());
+  }
+
+  {
+    const char* bad_pid_argv[] = {
+        "DeskMate.exe", "--apply-update", "--src", "C:\\Temp\\a", "--dst",
+        "C:\\Temp\\b",  "--version",      "1.19.0", "--wait-pid", "not-a-pid"};
+    ApplyUpdateArgs parsed;
+    std::string err;
+    CHECK(!parse_apply_update_args(
+        static_cast<int>(sizeof(bad_pid_argv) / sizeof(bad_pid_argv[0])),
+        bad_pid_argv, parsed, err));
+    CHECK(!err.empty());
+  }
+
+  {
+    const char* unknown_argv[] = {
+        "DeskMate.exe", "--apply-update", "--src", "C:\\Temp\\a",
+        "--dst",        "C:\\Temp\\b",    "--version", "1.19.0",
+        "--evil-flag"};
+    ApplyUpdateArgs parsed;
+    std::string err;
+    CHECK(!parse_apply_update_args(
+        static_cast<int>(sizeof(unknown_argv) / sizeof(unknown_argv[0])),
+        unknown_argv, parsed, err));
+    CHECK(!err.empty());
+  }
+
+  // 4. Directory writability probe (cleans up probe file & handles missing dir).
+  const auto probe_root =
+      std::filesystem::temp_directory_path() / "deskmate_writable_probe_test";
+  std::error_code ec;
+  std::filesystem::remove_all(probe_root, ec);
+  CHECK(!is_directory_writable(probe_root));
+  std::filesystem::create_directories(probe_root, ec);
+  CHECK(is_directory_writable(probe_root));
+  std::size_t leftover_files = 0;
+  for (const auto& entry :
+       std::filesystem::directory_iterator(probe_root, ec)) {
+    (void)entry;
+    ++leftover_files;
+  }
+  CHECK(leftover_files == 0U);
+#ifndef _WIN32
+  std::filesystem::permissions(
+      probe_root,
+      std::filesystem::perms::owner_read | std::filesystem::perms::owner_exec,
+      std::filesystem::perm_options::replace, ec);
+  // Skip assertion only when running as root (where POSIX ignores 0500 mode).
+  {
+    std::ofstream root_check(probe_root / "root_check.tmp");
+    if (!root_check.is_open()) {
+      CHECK(!is_directory_writable(probe_root));
+    } else {
+      root_check.close();
+      std::filesystem::remove(probe_root / "root_check.tmp", ec);
+    }
+  }
+  std::filesystem::permissions(probe_root, std::filesystem::perms::owner_all,
+                               std::filesystem::perm_options::replace, ec);
+#endif
+  std::filesystem::remove_all(probe_root, ec);
+}
+
 }  // namespace
 
 int main() {
@@ -2672,6 +2812,7 @@ int main() {
   test_windows_pen_multimonitor_virtual_screen_offset_and_clamping();
   test_windows_pen_topology_change_target_update_and_state_preservation();
   test_windows_synthetic_pen_win32_flag_state_machine();
+  test_installer_path_matching_registry_keys_and_apply_update_cli();
   if (failures != 0) {
     return 1;
   }

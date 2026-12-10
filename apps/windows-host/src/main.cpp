@@ -90,6 +90,9 @@ int run_deskmate_host(int argc, char** argv) {
     if (std::string(argv[index]) == "--stop-usb-conflicts") {
       return deskmate::windows::run_elevated_stop_conflicts_cli(argc, argv);
     }
+    if (std::string(argv[index]) == "--apply-update") {
+      return deskmate::windows::run_elevated_apply_update_cli(argc, argv);
+    }
   }
   bool show_help = false;
   const auto options = parse_options(argc, argv, show_help);
