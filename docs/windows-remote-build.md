@@ -94,7 +94,11 @@ shasum -a 256 桌伴副屏.exe > /tmp/win.sha
 shasum -a 256 DeskMate-v<ver>-windows-x64.zip >> /tmp/win.sha
 ```
 
-`<ver>` 取自 `apps/windows-host/include/deskmate/windows/updater.hpp` 的 `kWindowsHostVersion`（当前 `1.5.0`）。归档完成后记得刷新 `dist/release/SHA256SUMS`。
+`<ver>` 取自 `apps/windows-host/include/deskmate/windows/updater.hpp` 的 `kWindowsHostVersion`。归档完成后记得刷新 `dist/release/SHA256SUMS`。
+
+### ⑥ 一体化安装器（Inno Setup 6，`build-windows-remote.sh` 自动处理）
+
+若远程 Windows 构建机已安装 Inno Setup 6（`ISCC.exe`），`bash scripts/build-windows-remote.sh` 会在打包 `.zip` 后自动把 `dist/windows/README.txt` 与 `dist/windows/drivers/*` 同步至远程 `C:\dm\src\dist\windows\`，调用 `apps/windows-host/installer/build-installer.ps1` 构建 `DeskMate-v<ver>-windows-x64-setup.exe` 并取回至本地 `dist/windows/` 同步生成 `.sha256`；若未安装 `ISCC.exe`（或传入 `--skip-installer`），脚本会打印提示并继续正常完成 `.zip` 构建。
 
 ---
 

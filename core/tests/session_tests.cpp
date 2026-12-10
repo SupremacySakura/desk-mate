@@ -4576,6 +4576,249 @@ void test_buffered_handshake_reply_survives_stage_deadline_stall() {
   CHECK(!pair.host.failure().has_value());
 }
 
+void test_clipboard_sync_negotiation_bidirectional_and_ack() {
+  using deskmate::protocol::ClipboardSendStatus;
+
+  HostSessionConfig host_cfg = default_host_config();
+  host_cfg.host_capabilities.input_capabilities =
+      deskmate::protocol::kInputCapHidKeyboard |
+      deskmate::protocol::kInputCapClipboardSync;
+  DeviceSessionConfig dev_cfg = default_device_config();
+  dev_cfg.supports_clipboard_sync = true;
+
+  SessionPair pair(host_cfg, dev_cfg);
+  drive_to_streaming_with_first_idr(pair);
+
+  CHECK(pair.host.peer_supports_clipboard_sync());
+  CHECK(pair.host.clipboard_sync_negotiated());
+  CHECK(pair.device.peer_supports_clipboard_sync());
+  CHECK(pair.device.clipboard_sync_negotiated());
+
+  // Local validation limits on active negotiated session.
+  CHECK_EQ(static_cast<int>(pair.host.send_clipboard_text("")),
+           static_cast<int>(ClipboardSendStatus::EmptyPayload));
+  CHECK_EQ(static_cast<int>(pair.host.send_clipboard_text(
+               std::string(deskmate::protocol::kClipboardMaxUtf8Bytes + 1U, 'a'))),
+           static_cast<int>(ClipboardSendStatus::TooLarge));
+  CHECK_EQ(static_cast<int>(pair.host.send_clipboard_text("bad\xED\xA0\x80")),
+           static_cast<int>(ClipboardSendStatus::InvalidUtf8));
+
+  // Host -> Device multi-chunk (~64 KiB Chinese + Emoji) text sync + ACK.
+  std::string big_text;
+  while (big_text.size() + 8U <= deskmate::protocol::kClipboardMaxUtf8Bytes) {
+    big_text += "中";
+  }
+  big_text += "🚀";
+  while (big_text.size() < deskmate::protocol::kClipboardMaxUtf8Bytes) {
+    big_text.push_back('!');
+  }
+  CHECK_EQ(static_cast<int>(pair.host.send_clipboard_text(big_text)),
+           static_cast<int>(ClipboardSendStatus::Sent));
+
+  for (int i = 0; i < 30; ++i) {
+    pair.host.pump();
+    pair.device.pump();
+  }
+  const auto dev_received = pair.device.take_clipboard_texts();
+  CHECK_EQ(dev_received.size(), 1U);
+  CHECK_EQ(dev_received[0].transfer_id, 1U);
+  CHECK_EQ(dev_received[0].content_hash32,
+           deskmate::protocol::fnv1a_32(big_text));
+  CHECK_EQ(dev_received[0].text, big_text);
+
+  // ACK must have reached Host without triggering text delivery or ACK loop.
+  CHECK(pair.host.take_clipboard_texts().empty());
+  const auto dev_controls = decode_controls(pair.device_to_host);
+  bool saw_ack = false;
+  for (const auto& ctrl : dev_controls) {
+    if (ctrl.opcode == ControlOpcode::ClipboardSync) {
+      const auto chunk = deskmate::protocol::decode_clipboard_sync_chunk(ctrl.body);
+      CHECK(chunk);
+      CHECK((chunk.value().flags & deskmate::protocol::kClipboardFlagAck) != 0);
+      CHECK(chunk.value().utf8_chunk.empty());
+      CHECK_EQ(chunk.value().transfer_id, 1U);
+      CHECK_EQ(chunk.value().content_hash32,
+               deskmate::protocol::fnv1a_32(big_text));
+      saw_ack = true;
+    }
+  }
+  CHECK(saw_ack);
+
+  // Device -> Host text sync + ACK.
+  const std::string reply_text = "回复剪贴板内容 🎉";
+  CHECK_EQ(static_cast<int>(pair.device.send_clipboard_text(reply_text)),
+           static_cast<int>(ClipboardSendStatus::Sent));
+  for (int i = 0; i < 8; ++i) {
+    pair.device.pump();
+    pair.host.pump();
+  }
+  const auto host_received = pair.host.take_clipboard_texts();
+  CHECK_EQ(host_received.size(), 1U);
+  CHECK_EQ(host_received[0].transfer_id, 1U);
+  CHECK_EQ(host_received[0].content_hash32,
+           deskmate::protocol::fnv1a_32(reply_text));
+  CHECK_EQ(host_received[0].text, reply_text);
+  CHECK(pair.device.take_clipboard_texts().empty());
+}
+
+void test_clipboard_sync_silent_downgrade_for_legacy_peers() {
+  using deskmate::protocol::ClipboardSendStatus;
+
+  // Case 1: Legacy client (supports_clipboard_sync = false).
+  {
+    HostSessionConfig host_cfg = default_host_config();
+    host_cfg.host_capabilities.input_capabilities =
+        deskmate::protocol::kInputCapClipboardSync;
+    DeviceSessionConfig dev_cfg = default_device_config();
+    dev_cfg.supports_clipboard_sync = false;
+
+    SessionPair pair(host_cfg, dev_cfg);
+    drive_to_streaming_with_first_idr(pair);
+
+    CHECK(!pair.host.peer_supports_clipboard_sync());
+    CHECK(!pair.host.clipboard_sync_negotiated());
+    CHECK(!pair.device.clipboard_sync_negotiated());
+
+    const std::size_t host_bytes_before = pair.host_to_device.bytes().size();
+    const std::size_t dev_bytes_before = pair.device_to_host.bytes().size();
+    CHECK_EQ(static_cast<int>(pair.host.send_clipboard_text("skip-me")),
+             static_cast<int>(ClipboardSendStatus::NotNegotiated));
+    CHECK_EQ(static_cast<int>(pair.device.send_clipboard_text("skip-me")),
+             static_cast<int>(ClipboardSendStatus::NotNegotiated));
+    pair.host.pump();
+    pair.device.pump();
+    CHECK(!pair.host.is_terminal());
+    CHECK(!pair.device.is_terminal());
+    CHECK_EQ(pair.host_to_device.bytes().size(), host_bytes_before);
+    CHECK_EQ(pair.device_to_host.bytes().size(), dev_bytes_before);
+  }
+
+  // Case 2: Legacy host (kInputCapClipboardSync not set).
+  {
+    HostSessionConfig host_cfg = default_host_config();
+    host_cfg.host_capabilities.input_capabilities =
+        deskmate::protocol::kInputCapHidKeyboard;
+    DeviceSessionConfig dev_cfg = default_device_config();
+    dev_cfg.supports_clipboard_sync = true;
+
+    SessionPair pair(host_cfg, dev_cfg);
+    drive_to_streaming_with_first_idr(pair);
+
+    CHECK(pair.host.peer_supports_clipboard_sync());
+    CHECK(!pair.host.clipboard_sync_negotiated());
+    CHECK(!pair.device.peer_supports_clipboard_sync());
+    CHECK(!pair.device.clipboard_sync_negotiated());
+
+    const std::size_t host_bytes_before = pair.host_to_device.bytes().size();
+    const std::size_t dev_bytes_before = pair.device_to_host.bytes().size();
+    CHECK_EQ(static_cast<int>(pair.host.send_clipboard_text("skip-me")),
+             static_cast<int>(ClipboardSendStatus::NotNegotiated));
+    CHECK_EQ(static_cast<int>(pair.device.send_clipboard_text("skip-me")),
+             static_cast<int>(ClipboardSendStatus::NotNegotiated));
+    pair.host.pump();
+    pair.device.pump();
+    CHECK(!pair.host.is_terminal());
+    CHECK(!pair.device.is_terminal());
+    CHECK_EQ(pair.host_to_device.bytes().size(), host_bytes_before);
+    CHECK_EQ(pair.device_to_host.bytes().size(), dev_bytes_before);
+
+    // Even if an unexpected 0x18 arrives on a non-negotiated session, it is
+    // silently ignored without failing the session.
+    const auto chunks = deskmate::protocol::split_clipboard_text("stray", 1);
+    CHECK(chunks);
+    const auto body = deskmate::protocol::encode_clipboard_sync_chunk(chunks.value()[0]);
+    CHECK(body);
+    ControlMessage stray{};
+    stray.opcode = ControlOpcode::ClipboardSync;
+    stray.config_id = pair.host.negotiated_stream()->config_id;
+    stray.body = body.value();
+    const auto wire = deskmate::protocol::encode_control_payload(stray);
+    CHECK(wire);
+    append_packet(pair.device_to_host, 0x88888888, 0, 100,
+                  deskmate::protocol::MessageType::Control, wire.value());
+    pair.host.pump();
+    CHECK(!pair.host.is_terminal());
+    CHECK(pair.host.take_clipboard_texts().empty());
+  }
+}
+
+void test_device_clipboard_does_not_block_input_or_request_idr() {
+  using deskmate::protocol::ClipboardSendStatus;
+
+  HostSessionConfig host_cfg = default_host_config();
+  host_cfg.host_capabilities.input_capabilities =
+      deskmate::protocol::kInputCapClipboardSync;
+  DeviceSessionConfig dev_cfg = default_device_config();
+  dev_cfg.supports_clipboard_sync = true;
+
+  SessionPair pair(host_cfg, dev_cfg);
+  drive_to_streaming_with_first_idr(pair);
+
+  // Queue a 3-chunk clipboard payload on Device, then queue Input and RequestIdr.
+  const std::string three_chunks(
+      deskmate::protocol::kClipboardMaxChunkBytes * 2U + 100U, 'K');
+  CHECK_EQ(static_cast<int>(pair.device.send_clipboard_text(three_chunks)),
+           static_cast<int>(ClipboardSendStatus::Sent));
+
+  InputEvent ev{};
+  ev.kind = InputKind::TouchDown;
+  ev.pointer_id = 1;
+  ev.x = 0.5F;
+  ev.y = 0.5F;
+  CHECK_EQ(static_cast<int>(pair.device.send_input(ev)),
+           static_cast<int>(SessionCommandStatus::Ok));
+  CHECK_EQ(static_cast<int>(pair.device.request_idr()),
+           static_cast<int>(SessionCommandStatus::Ok));
+
+  const std::size_t offset_before = pair.device_to_host.bytes().size();
+  pair.device.pump();
+
+  // Inspect the packets written to device_to_host during this pump:
+  // Input and RequestIdr (primary outbound_) MUST appear before any ClipboardSync!
+  std::vector<std::pair<deskmate::protocol::MessageType, std::optional<ControlOpcode>>>
+      emitted;
+  std::size_t offset = offset_before;
+  while (offset + deskmate::protocol::kWireHeaderSize <=
+         pair.device_to_host.bytes().size()) {
+    const auto hdr = deskmate::protocol::decode_header(
+        std::span<const std::uint8_t>(pair.device_to_host.bytes()).subspan(offset));
+    CHECK(hdr);
+    offset += deskmate::protocol::kWireHeaderSize;
+    const auto payload = std::span<const std::uint8_t>(pair.device_to_host.bytes())
+                             .subspan(offset, hdr.value().payload_len);
+    offset += hdr.value().payload_len;
+    const auto msg_type = static_cast<deskmate::protocol::MessageType>(hdr.value().type);
+    std::optional<ControlOpcode> opcode;
+    if (msg_type == deskmate::protocol::MessageType::Control) {
+      const auto ctrl = deskmate::protocol::decode_control_payload(payload);
+      CHECK(ctrl);
+      opcode = ctrl.value().opcode;
+    }
+    emitted.emplace_back(msg_type, opcode);
+  }
+
+  // Primary outbound (Input + RequestIdr) must precede any ClipboardSync,
+  // and at most 1 ClipboardSync chunk is flushed per flush() call (up to 2
+  // flush() calls in one pump()).
+  CHECK(emitted.size() >= 3U);
+  CHECK(emitted[0].first == deskmate::protocol::MessageType::Input);
+  CHECK(emitted[1].first == deskmate::protocol::MessageType::Control);
+  CHECK(emitted[1].second == ControlOpcode::RequestIdr);
+  CHECK(emitted[2].first == deskmate::protocol::MessageType::Control);
+  CHECK(emitted[2].second == ControlOpcode::ClipboardSync);
+
+  // Pump Host and remaining chunks so everything settles cleanly.
+  for (int i = 0; i < 6; ++i) {
+    pair.device.pump();
+    pair.host.pump();
+  }
+  CHECK_EQ(pair.host.take_input_events().size(), 1U);
+  CHECK(pair.host.pending_idr_request().has_value());
+  const auto clips = pair.host.take_clipboard_texts();
+  CHECK_EQ(clips.size(), 1U);
+  CHECK_EQ(clips[0].text, three_chunks);
+}
+
 }  // namespace
 
 int main() {
@@ -4774,6 +5017,12 @@ int main() {
        test_eight_second_stall_without_peer_messages_fails_with_heartbeat_timeout},
       {"buffered handshake reply survives stage deadline stall",
        test_buffered_handshake_reply_survives_stage_deadline_stall},
+      {"clipboard sync negotiation bidirectional and ack",
+       test_clipboard_sync_negotiation_bidirectional_and_ack},
+      {"clipboard sync silent downgrade for legacy peers",
+       test_clipboard_sync_silent_downgrade_for_legacy_peers},
+      {"device clipboard does not block input or request idr",
+       test_device_clipboard_does_not_block_input_or_request_idr},
   };
   for (const auto& test : tests) {
     const int before = failures;

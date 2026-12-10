@@ -245,7 +245,9 @@ Session Nonce 与 Stream Epoch 的视频，并在首个 keyframe 前忽略 P 帧
 `RESUME=0x08`、`HEARTBEAT=0x09`、`REQUEST_IDR=0x0A`、`PROTOCOL_ERROR=0x0B`、
 `SET_WORK_MODE=0x0C`（请求与确认复用同一 opcode，响应置位 `body.flags` 的 `kWorkModeFlagAck=0x01`，无物理屏拒绝镜像/数位板时附加 `kWorkModeFlagRejected=0x02`）、
 `SET_STREAM_QUALITY=0x0D`（12 字节定长画质与最高码率上限热更新，响应置位 `kStreamQualityFlagAck=0x01`）、
-`TABLET_TARGET_INFO=0x0E`（12 字节定长，Host → Device 下发纯数位板模式映射目标物理显示器的像素宽高）。
+`TABLET_TARGET_INFO=0x0E`（12 字节定长，Host → Device 下发纯数位板模式映射目标物理显示器的像素宽高）、
+`TOUCH_BAR_*=0x10..0x17`（Touch Bar 状态与动作控制协议，保留 `0x0F`）、
+`CLIPBOARD_SYNC=0x18`（纯 USB 跨端 UTF-8 文本剪贴板同步分片与 ACK 确认，见下文）。
 `CLIENT_HELLO` 与 `STREAM_PREPARE` 必须携带非零 `proto_rev`；单调递增检查属于
 Session 层，本实现的握手只接受与本地 `kProtocolRevision` 相同的修订。
 `CLIENT_HELLO` 的 `config_id` 低 8 位（`config_id & 0xFFU`，高 24 位保留为 `0`）用于携带可选的客户端系统平台标识 `ClientPlatform`，由 `HostSession::peer_platform()` 在收到 `CLIENT_HELLO` 后通过 `decode_client_platform(config_id)` 解析暴露（未定义值统一解码为 `Unknown`）：
@@ -258,7 +260,7 @@ Session 层，本实现的握手只接受与本地 `kProtocolRevision` 相同的
 | `3` | `MacOS` | macOS 客户端（预留） |
 | `4` | `Windows` | Windows 客户端（预留） |
 
-旧版客户端在 `CLIENT_HELLO` 中固定发送 `config_id = 0`，旧版主控端亦不校验 `CLIENT_HELLO.config_id`，因此该扩展在不改动 32 字节包头与 `proto_rev` 的前提下保持 100% 双向向后兼容。
+旧版客户端在 `CLIENT_HELLO` 中固定发送 `config_id = 0`，旧版主控端亦不校验 `CLIENT_HELLO.config_id`，因此该扩展在不改动 32 字节包头与 `proto_rev` 的前提下保持 100% 双向向后兼容。`CLIENT_HELLO.config_id` 高位同时承载可选客户端能力位：`kClientConfigFlagExtendedPrepare = 0x0100`（支持 13 字节扩展 `STREAM_PREPARE`）与 `kClientConfigFlagClipboardSync = 0x0200`（支持 `0x18 CLIPBOARD_SYNC` 双向纯文本同步）。
 
 ### Session 控制 body
 
@@ -289,7 +291,7 @@ Session 层，本实现的握手只接受与本地 `kProtocolRevision` 相同的
 | 7 | `refresh_hz`，LE `uint16` |
 | 9 | `host_os`（仅 13B 扩展），`uint8`：`0=Unknown`、`1=MacOS`、`2=Windows` |
 | 10 | `trackpad_backend`（仅 13B 扩展），`uint8`：`0=Unknown`、`1=NativeVirtualHID`、`2=QuartzCompatible`、`3=SimulatedPhysics` |
-| 11 | `input_capabilities`（仅 13B 扩展），LE `uint16`：`bit0` 标准 HID 键盘、`bit1` Consumer 多媒体键、`bit2` 独立触控板表面、`bit3` Touch Bar 控制协议（`0x10..0x17`，详见 `docs/touch-bar-design.md`）、`bit4` (`0x0010`) 镜像主屏模式（`MirrorDisplay`）、`bit5` (`0x0020`) 实时画质与码率控制（`SetStreamQuality`）、`bit6` (`0x0040`) 手写笔与数位板模式（`kInputCapStylusPen`） |
+| 11 | `input_capabilities`（仅 13B 扩展），LE `uint16`：`bit0` 标准 HID 键盘、`bit1` Consumer 多媒体键、`bit2` 独立触控板表面、`bit3` Touch Bar 控制协议（`0x10..0x17`，详见 `docs/touch-bar-design.md`）、`bit4` (`0x0010`) 镜像主屏模式（`MirrorDisplay`）、`bit5` (`0x0020`) 实时画质与码率控制（`SetStreamQuality`）、`bit6` (`0x0040`) 手写笔与数位板模式（`kInputCapStylusPen`）、`bit7` (`0x0080`) 跨端纯文本剪贴板同步（`kInputCapClipboardSync`） |
 
 `SET_WORK_MODE` (`0x0C`) 的 body 固定为 2 字节，用于在不断开 USB/控制链路的前提下热切换工作模式（耗时 < 300 ms）：
 
@@ -321,6 +323,25 @@ Session 层，本实现的握手只接受与本地 `kProtocolRevision` 相同的
 | 2 | `reserved1` | LE `uint16`，必须为 0 |
 | 4 | `target_width_px` | LE `uint32`，目标物理显示器像素宽度（需 `> 0`） |
 | 8 | `target_height_px` | LE `uint32`，目标物理显示器像素高度（需 `> 0`） |
+
+`CLIPBOARD_SYNC` (`0x18`) 的 body 由 **16 字节**显式小端定长头与紧随其后的 `utf8_chunk` 组成（单条文本上限 `65536` B，单片载荷上限 `3800` B，最多 `18` 片，整包控制载荷始终 `<= 3826 B <= 4096 B`）：
+
+| 偏移 | 字段 | 编码 |
+| ---: | --- | --- |
+| 0 | `encoding_version` | `uint8`，当前为 `1` |
+| 1 | `flags` | `uint8`：`bit0 (0x01)` 为 `kClipboardFlagAck`（整条重组确认包，此时 `utf8_chunk` 必须为空、`chunk_index=0`、`chunk_total=1`）；其余位保留置 `0` |
+| 2 | `chunk_index` | `uint8`，当前分片序号（`0..chunk_total-1`） |
+| 3 | `chunk_total` | `uint8`，总分片数（`1..18`） |
+| 4 | `transfer_id` | LE `uint32`，发送端单调递增传输 ID |
+| 8 | `total_utf8_bytes` | LE `uint32`，整条 UTF-8 文本总字节数（`1..65536`） |
+| 12 | `content_hash32` | LE `uint32`，整条 UTF-8 文本的 FNV-1a 32-bit 哈希，用于重组校验与端侧回环去重 |
+| 16 | `utf8_chunk` | 原始 UTF-8 分片字节（数据包 `1..3800` B，ACK 包 `0` B） |
+
+协商、校验与调度约束：
+
+- **双向能力协商**：仅当客户端在 `CLIENT_HELLO.config_id` 置位 `kClientConfigFlagClipboardSync (0x0200)` 且 Host 在 `HostCapabilities.input_capabilities` 置位 `kInputCapClipboardSync (0x0080)` 时，`clipboard_sync_negotiated()` 为 `true`；任一端未支持时静默降级跳过，不发送 `0x18`。
+- **重组与完整校验**：分片按 `chunk_index` 顺序重组，拒绝非法版本/非 0 保留位/越界分片数/错 `transfer_id`/乱序分片/长度不匹配；整条重组完成后校验 `fnv1a_32(text) == content_hash32` 与严格 RFC 3629 UTF-8 合法性，通过后投递并回发 1 个 `kClipboardFlagAck` 确认包。
+- **低优先级防阻塞调度**：Host 侧 `HostSendScheduler` 将 `0x18` 放入有界 `low_priority_` 队列（默认上限 36 片），仅在 `priority_`、`audio_`、`video_` 全空且无待恢复 `idr_request_` 时每轮 `pump()` 最多发送 1 片即让出调度；Device 侧 `EndpointCore` 将 `0x18` 放入有界 `low_priority_outbound_` 队列，仅在主 `outbound_`（含 Input / Heartbeat / RequestIdr / 常规 Control）清空后每次 `flush()` 最多发送 1 片即让出调度。
 
 `STREAM_COMMIT` 与 `STREAM_COMMITTED` 的 body 是 4 字节非零
 `video_stream_id`；包头 `video_stream_id` 必须与 body 相同。`PROTOCOL_ERROR`
