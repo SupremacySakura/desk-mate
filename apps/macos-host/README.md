@@ -3,6 +3,11 @@
 产品端 Host 应用：把一块 **Extended Display** 采集、硬件编码，经 AOA 有线链路
 送到 HarmonyOS 平板/手机，并把设备回传的触控或「键盘与触控板」（`SetWorkMode` 热切换）输入注入回系统。
 
+## 安装
+
+- **Homebrew Cask（推荐 · 免隔离弹窗）**：`brew install --cask --no-quarantine SupremacySakura/tap/deskmate`（模板位于 `packaging/homebrew/deskmate.rb.tmpl`，由 `scripts/render-homebrew-cask.py` 在发版工作流自动同步）。
+- **`.dmg` 安装**：`make dmg` 打包的镜像内置拖入 `Applications` 视觉背景图（`Resources/dmg-background.png`）、确定性 `.DS_Store` 布局（`scripts/write_dmg_dsstore.py`，无头 CI 安全降级不依赖易挂死的 Finder AppleScript）与 `首次打开说明.txt`（含 `xattr -dr com.apple.quarantine "/Applications/桌伴副屏.app"` 指引）。
+
 ## 构建
 
 ```sh

@@ -1,73 +1,95 @@
 {
   "schema": 1,
   "source": "fallback",
-  "version": "1.17.0",
-  "tag": "v1.17.0",
-  "publishedAt": "2026-12-09T02:08:41Z",
-  "releaseUrl": "https://github.com/SupremacySakura/desk-mate/releases/tag/v1.17.0",
-  "downloadBase": "https://github.com/SupremacySakura/desk-mate/releases/download/v1.17.0",
-  "notes": "新增全端数位屏直画与纯数位板模式（含可自定义多方案 ExpressKeys）、中文宣传官网与 PR 门禁 CI；修复 Windows 色彩与仅第二屏幕拓扑异常、Android 卓易通 AOA 互锁与解码卡首帧及 core 合包丢包问题。",
+  "version": "1.18.1",
+  "tag": "v1.18.1",
+  "publishedAt": "2026-12-10T04:05:31Z",
+  "releaseUrl": "https://github.com/SupremacySakura/desk-mate/releases/tag/v1.18.1",
+  "downloadBase": "https://github.com/SupremacySakura/desk-mate/releases/download/v1.18.1",
+  "notes": "鸿蒙与 Android 客户端新增「电脑端下载」提示卡，更新官网与 README 指南，并修复鸿蒙数位屏透明交互承接层、macOS 镜像笔边界与 Windows 异步建屏心跳稳定性问题。",
   "highlights": [
-    "全端数位屏直画与纯数位板模式（免驱压感 / 倾角 / 悬停 / 橡皮擦）",
-    "可自定义多方案 ExpressKeys（3 套内置预设，最多 12 套方案）",
-    "中文宣传官网与在线文档站上线",
-    "跨平台 PR 门禁 CI 与 Windows / Android / core 关键修复"
+    "全端数位屏直画与纯数位板模式（含自定义压感曲线、笔手并行双指手势与 ExpressKeys）",
+    "鸿蒙 / Android 客户端内置电脑端下载地址提示卡（零新增网络权限）",
+    "Windows 异步建屏与合成笔坐标修复，彻底消除慢速建屏心跳断连",
+    "官网国内高速下载分流与 macOS Homebrew Cask / DMG 一键引导"
+  ],
+  "mirrors": [
+    {
+      "id": "github",
+      "label": "GitHub 官方直连",
+      "prefix": ""
+    },
+    {
+      "id": "mirror-1",
+      "label": "国内加速线路 1（推荐）",
+      "prefix": "https://ghfast.top/"
+    },
+    {
+      "id": "mirror-2",
+      "label": "国内加速线路 2（备用）",
+      "prefix": "https://gh-proxy.com/"
+    }
   ],
   "platforms": {
     "macos-arm64": {
       "label": "macOS Apple Silicon",
       "os": "macOS 15.0+ · arm64",
       "primary": {
-        "file": "DeskMate-v1.17.0-macos-arm64.dmg",
-        "url": "https://github.com/SupremacySakura/desk-mate/releases/download/v1.17.0/DeskMate-v1.17.0-macos-arm64.dmg",
-        "size": 1831346,
-        "sha256": "5d8a17982346c523cf2c76d105d343193a9f97b4328c2b20ba9ba22912128092",
-        "format": "DMG"
+        "file": "DeskMate-v1.18.1-macos-arm64.dmg",
+        "url": "https://github.com/SupremacySakura/desk-mate/releases/download/v1.18.1/DeskMate-v1.18.1-macos-arm64.dmg",
+        "size": 1831825,
+        "sha256": "342672c29d1b7708683200aa7bc70adebd38e33920b61c67240a4c40b060aa18",
+        "format": "DMG",
+        "directMirrors": []
       },
       "extras": [
         {
-          "file": "DeskMate-v1.17.0-macos-arm64.zip",
-          "url": "https://github.com/SupremacySakura/desk-mate/releases/download/v1.17.0/DeskMate-v1.17.0-macos-arm64.zip",
-          "size": 1349852,
-          "sha256": "97d58d47413e9dc8cc2cffcc5c9c7807ccfe027b370e4c27931fad69f60cce7f",
+          "file": "DeskMate-v1.18.1-macos-arm64.zip",
+          "url": "https://github.com/SupremacySakura/desk-mate/releases/download/v1.18.1/DeskMate-v1.18.1-macos-arm64.zip",
+          "size": 1351086,
+          "sha256": "b3b9215f78d4ff5472e22b6c9695080568d560483b1d25f6bfbd11ae967530c8",
           "format": "ZIP（应用内自动更新包）",
-          "signature": "c58dc6b87ff761de58745a86f92c02c74b4d0ac3e966f120f2dd5f1b203b351995190c3e12a3f121d4f611851e20aadf3f4bb5ba8f622aa28b8387b96d0f8202"
+          "signature": "354c9ab18971231e38967ba31e66227ffb071caed8a23c7abd6e5a7c6f00297e33938d80bcd1c4603f011341743b8af8b8289adc672ac25f52d39b655fc8c005",
+          "directMirrors": []
         }
       ],
-      "notes": "双击 .dmg 后把「桌伴副屏.app」拖入「应用程序」。安装包使用本地临时签名（未经 Apple 公证），首次启动若提示「已损坏 / 无法验证开发者」，在终端执行一次 xattr -dr com.apple.quarantine \"/Applications/桌伴副屏.app\" 即可解除隔离。压缩包内置 libusb，无需安装 Xcode 或 Homebrew。"
+      "notes": "双击 .dmg 后把「桌伴副屏.app」拖入「应用程序」，或使用下方 Homebrew Cask 一键安装（免隔离弹窗）。DMG 安装包内置 libusb，首次打开如遇 Gatekeeper 拦截，可在下方一键复制 xattr 命令解除隔离。"
     },
     "macos-x86_64": {
       "label": "macOS Intel",
       "os": "macOS 15.0+ · x86_64",
       "primary": {
-        "file": "DeskMate-v1.17.0-macos-x86_64.dmg",
-        "url": "https://github.com/SupremacySakura/desk-mate/releases/download/v1.17.0/DeskMate-v1.17.0-macos-x86_64.dmg",
-        "size": 1943859,
-        "sha256": "f160c4f6e0350274713453de15c20aee2a45e6222bcd87f7bc70c37333d4090e",
-        "format": "DMG"
+        "file": "DeskMate-v1.18.1-macos-x86_64.dmg",
+        "url": "https://github.com/SupremacySakura/desk-mate/releases/download/v1.18.1/DeskMate-v1.18.1-macos-x86_64.dmg",
+        "size": 1947578,
+        "sha256": "27444126f31f924a0c170391e995d877fdac64bea5599545de40d662edc6ffb8",
+        "format": "DMG",
+        "directMirrors": []
       },
       "extras": [
         {
-          "file": "DeskMate-v1.17.0-macos-x86_64.zip",
-          "url": "https://github.com/SupremacySakura/desk-mate/releases/download/v1.17.0/DeskMate-v1.17.0-macos-x86_64.zip",
-          "size": 1439868,
-          "sha256": "11288f9f7dfb593a64c525d33bc24d4abb58d4e2ad1a6955dafddc13e48846bd",
+          "file": "DeskMate-v1.18.1-macos-x86_64.zip",
+          "url": "https://github.com/SupremacySakura/desk-mate/releases/download/v1.18.1/DeskMate-v1.18.1-macos-x86_64.zip",
+          "size": 1442997,
+          "sha256": "bb88c4435c1b6ee6dc8751e3b88ad0fe7d59753dd7427e9ea2d3e3dbfe62cf42",
           "format": "ZIP（应用内自动更新包）",
-          "signature": "81d1b1c79377ba8959354976a181373c5c620e2b23b8a4c8b8e4445bdd5d4b8e0ca5355470d1ce1ea7d5f01f0c36813b326a1d8cb72f6272a9b57c181e224d0a"
+          "signature": "3054751448b41678fdd416aa1cb0db72ee8e2b8f6ff5199f4f81f10305e61e47f43d87860c413b18cb156eb6ba0aa2590a9048e4007c9e8e0724a039827a9f0a",
+          "directMirrors": []
         }
       ],
-      "notes": "Intel Mac 走 VideoToolbox 硬件 → 软件编码回退路径：缺失 HEVC 硬编的机型会自动降级为 H.264，其余链路与 Apple Silicon 版本一致。"
+      "notes": "Intel Mac 走 VideoToolbox 硬件 → 软件编码回退路径：缺失 HEVC 硬编的机型会自动降级为 H.264，其余链路与 Apple Silicon 版本一致；支持下方 DMG / Homebrew 双方式安装。"
     },
     "windows-x64": {
       "label": "Windows 主控端",
       "os": "Windows 10 / 11 · x64",
       "primary": {
-        "file": "DeskMate-v1.17.0-windows-x64.zip",
-        "url": "https://github.com/SupremacySakura/desk-mate/releases/download/v1.17.0/DeskMate-v1.17.0-windows-x64.zip",
-        "size": 13829607,
-        "sha256": "8eef519b93cc4b603838c8830d58a268957806121d9d293ebe00cab720ab8bfb",
+        "file": "DeskMate-v1.18.1-windows-x64.zip",
+        "url": "https://github.com/SupremacySakura/desk-mate/releases/download/v1.18.1/DeskMate-v1.18.1-windows-x64.zip",
+        "size": 13835401,
+        "sha256": "1d1f524e868db463f149dd074476e73d6ad4e36f7b4eca2f99507e530d4d9b1d",
         "format": "ZIP",
-        "signature": "bd3c6d224d25085794009fd021b1c8049942c8710b30b7d07fb07e1ae8b688fc914bf43ec8c52997859b4861a957670a162b0a31a5f289d2b07ea26189a41d05"
+        "signature": "2af86371095c36e969731488e47d404330b51c43f038c66424b2267f19248fafd01ca026eea756cd8cbbd99ac31af7e9f443e5895507d9d2c96a591951e12507",
+        "directMirrors": []
       },
       "extras": [],
       "notes": "解压后直接运行静态链接的「桌伴副屏.exe」（无需 VC++ 运行库或额外 DLL）。压缩包 drivers/ 目录已内置 zadig-2.9.exe、parsec-vdd-0.45.0.0-setup.exe 与 wdi-bind.exe，首次使用需完成 WinUSB 绑定与 Parsec VDD 虚拟屏驱动安装。"
@@ -76,12 +98,13 @@
       "label": "Android 客户端",
       "os": "Android 8.0+（minSdk 26）",
       "primary": {
-        "file": "DeskMate-v1.17.0-android.apk",
-        "url": "https://github.com/SupremacySakura/desk-mate/releases/download/v1.17.0/DeskMate-v1.17.0-android.apk",
-        "size": 1245854,
-        "sha256": "5d7cccddb28d13a1183b05da2781fde1f6ee790bc6bf7355ab73a3f6768bf621",
+        "file": "DeskMate-v1.18.1-android.apk",
+        "url": "https://github.com/SupremacySakura/desk-mate/releases/download/v1.18.1/DeskMate-v1.18.1-android.apk",
+        "size": 1282718,
+        "sha256": "8b0b1c753d7e6323f4cda498734a1ca756e2dfac8d7a45155d2dd2835fefb9e0",
         "format": "APK",
-        "signature": "f74fa25e4f3930fbae24257f00ba4bd14bf19cb4590d867a089c89ed8e220080409e075fd21bfa99e90b339097a0c52d700c925f2f4c94149dafc20d9c7c6402"
+        "signature": "ca37b8d244b095d0f6506ad80bdf947312c8d8560cd15e36bc272fbcdb75c75a6019c95c6291cf556775717d6674603a9d2b2256d840b4fca91f92b180f30b02",
+        "directMirrors": []
       },
       "extras": [],
       "notes": "下载即装：内置 arm64-v8a 真机与 x86_64 架构，无需配置 Android Studio，也无需开启 USB 调试。安装后用 USB-C 数据线连接电脑并在系统弹窗中允许 USB 配件访问。"
@@ -90,15 +113,16 @@
       "label": "HarmonyOS NEXT 客户端",
       "os": "HarmonyOS NEXT（compatibleSdkVersion 6.1.1(24)）",
       "primary": {
-        "file": "DeskMate-v1.17.0-harmonyos-unsigned.hap",
-        "url": "https://github.com/SupremacySakura/desk-mate/releases/download/v1.17.0/DeskMate-v1.17.0-harmonyos-unsigned.hap",
-        "size": 5313476,
-        "sha256": "d779297bb838f7245d30c130cb6515ffa53dafec360370ea369f8009dda35252",
+        "file": "DeskMate-v1.18.1-harmonyos-unsigned.hap",
+        "url": "https://github.com/SupremacySakura/desk-mate/releases/download/v1.18.1/DeskMate-v1.18.1-harmonyos-unsigned.hap",
+        "size": 2771580,
+        "sha256": "bea14cd8e404fd91912bf90b9d81567ec50dc49d01f4932eb3d73f5ef9a2ebdf",
         "format": "HAP（未签名）",
-        "signature": "285f73e58e30870bf19c7a8a2a2683c116a70c05907032c44ec7b52df6230c0fefff6e6303245cdbcbe2490cf5ac3a34c3fa2ef8d83e278314fce51197c6c90a"
+        "signature": "835754c184a97470d7226eb2d4845de73e5fc47df0e98bf40e259fb614556c8d3f81e2bd1dc600f7e5c47f597fd456426fc4dc1cda6c2a3a1ab032a7c8bd220c",
+        "directMirrors": []
       },
       "extras": [],
-      "notes": "推荐直接在华为应用市场搜索「桌伴副屏」安装（v1.16.0 已上架，v1.17.0 正在应用市场审核中；无需重签或安装 DevEco Studio）。若需提前体验新版或源码定制，可下载下方未签名 .hap 用个人华为调试证书重签后 hdc install，或使用 DevEco Studio 直接运行。仓库内 build-profile.json5 保持 signingConfigs 为空，签名材料不入库。"
+      "notes": "推荐直接在华为应用市场搜索「桌伴副屏」安装（无需重签或安装 DevEco Studio）。若需提前体验新版或源码定制，可下载下方未签名 .hap 用个人华为调试证书重签后 hdc install，或使用 DevEco Studio 直接运行。仓库内 build-profile.json5 保持 signingConfigs 为空，签名材料不入库。"
     }
   }
 }

@@ -23,25 +23,28 @@ description: 桌伴副屏（DeskMate）四端系统要求、下载选择与三�
 
 ## 2. 下载选择
 
-所有产物都发布在 [GitHub Releases](https://github.com/SupremacySakura/desk-mate/releases/latest)。
+所有产物都发布在 [GitHub Releases](https://github.com/SupremacySakura/desk-mate/releases/latest)，也可直接在 [官网下载中心](/desk-mate/#download) 切换 **国内加速线路** 下载并核对 SHA-256：
 
-| 平台 | 产物 | 说明 |
+| 平台 | 产物 / 方式 | 说明 |
 | --- | --- | --- |
-| macOS Apple Silicon | `DeskMate-v*-macos-arm64.dmg`（另有同名 `.zip` 自动更新包） | 双击 `.dmg` 后把 **桌伴副屏.app** 拖入「应用程序」 |
-| macOS Intel | `DeskMate-v*-macos-x86_64.dmg`（另有同名 `.zip`） | 缺失 HEVC 硬编的机型会自动回退到 H.264 |
-| Windows | `DeskMate-v*-windows-x64.zip` | 解压后直接运行静态链接的 `桌伴副屏.exe` |
+| macOS Apple Silicon | `DeskMate-v*-macos-arm64.dmg`（另有同名 `.zip`）或 `brew install --cask --no-quarantine SupremacySakura/tap/deskmate` | DMG 内置拖入引导与 `首次打开说明.txt`；Homebrew 安装自动免隔离弹窗 |
+| macOS Intel | `DeskMate-v*-macos-x86_64.dmg`（另有同名 `.zip`）或 Homebrew Cask | 缺失 HEVC 硬编的机型会自动回退到 H.264 |
+| Windows | `DeskMate-v*-windows-x64-setup.exe`（推荐 · 内置虚拟屏驱动）或 `DeskMate-v*-windows-x64.zip`（绿色便携版） | 安装器一键静默安装 Parsec VDD；便携版解压即用 |
 | Android | `DeskMate-v*-android.apk` | 下载即装，无需开启 USB 调试 |
-| HarmonyOS NEXT | **华为应用市场搜索「桌伴副屏」直接安装（`v1.16.0` 已上架，推荐）**；另有 `DeskMate-v*-harmonyos-unsigned.hap` | 应用市场一键安装（`v1.17.0` 正在审核中）；未签名 `.hap` 仅供需要离线重签 / 源码定制的开发者提前体验新版 |
+| HarmonyOS NEXT | **华为应用市场搜索「桌伴副屏」直接安装（推荐）**；另有 `DeskMate-v*-harmonyos-unsigned.hap` | 应用市场一键安装；未签名 `.hap` 仅供需要离线重签 / 源码定制的开发者使用 |
 
 每个产物都附带 `.sha256` 校验文件；落地页的下载中心可以直接展开并复制 SHA-256。
 
 ### macOS 首次启动解除隔离
 
-安装包使用本地临时签名（未经 Apple 公证）。首次启动如果提示「已损坏 / 无法验证开发者」，在终端执行一次：
-
-```bash
-xattr -dr com.apple.quarantine "/Applications/桌伴副屏.app"
-```
+- **推荐**：使用 Homebrew `--no-quarantine` 安装，可跳过 Gatekeeper 隔离提示：
+  ```bash
+  brew install --cask --no-quarantine SupremacySakura/tap/deskmate
+  ```
+- **DMG 安装**：安装包使用本地临时签名（未经 Apple 公证）。首次启动如果提示「已损坏 / 无法验证开发者」，在终端执行一次：
+  ```bash
+  xattr -dr com.apple.quarantine "/Applications/桌伴副屏.app"
+  ```
 
 ### HarmonyOS NEXT 安装方式
 

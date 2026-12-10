@@ -92,3 +92,89 @@ jobs:
         # `env` expression context, which only sees workflow-level values).
         run: |
           bash scripts/ci-release-macos-assets.sh
+
+  update-homebrew-tap:
+    name: Sync Homebrew Cask
+    needs: [build-macos-dmg]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Render Homebrew Cask from Release checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          TAG="${INPUT_TAG:-${GITHUB_REF_NAME}}"
+          VERSION="${TAG#v}"
+          ARM_SHA_FILE="DeskMate-v${VERSION}-macos-arm64.dmg.sha256"
+          INTEL_SHA_FILE="DeskMate-v${VERSION}-macos-x86_64.dmg.sha256"
+          SHA_DIR="$RUNNER_TEMP/cask-shas"
+          mkdir -p "$SHA_DIR"
+
+          gh release download "$TAG" \
+            -p "$ARM_SHA_FILE" \
+            -p "$INTEL_SHA_FILE" \
+            -D "$SHA_DIR" --clobber
+
+          OUT_RB="$RUNNER_TEMP/deskmate.rb"
+          python3 scripts/render-homebrew-cask.py \
+            --version "$VERSION" \
+            --arm64-sha256 "$SHA_DIR/$ARM_SHA_FILE" \
+            --x86_64-sha256 "$SHA_DIR/$INTEL_SHA_FILE" \
+            --out "$OUT_RB"
+
+          ruby -c "$OUT_RB"
+          echo "RELEASE_VERSION=${VERSION}" >> "$GITHUB_ENV"
+          echo "RENDERED_CASK_PATH=${OUT_RB}" >> "$GITHUB_ENV"
+
+      - name: Upload rendered Cask artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: homebrew-cask-deskmate
+          path: ${{ env.RENDERED_CASK_PATH }}
+
+      - name: Push Cask update to Homebrew Tap (if configured)
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          TAP_REPO: ${{ vars.HOMEBREW_TAP_REPO || 'SupremacySakura/homebrew-tap' }}
+        run: |
+          set -euo pipefail
+          if [ -z "$HOMEBREW_TAP_TOKEN" ]; then
+            echo "::notice::HOMEBREW_TAP_TOKEN is not configured; skipping automatic push to ${TAP_REPO}."
+            {
+              echo "### Homebrew Cask rendered for v${RELEASE_VERSION}"
+              echo ""
+              echo "Skipped pushing because \`secrets.HOMEBREW_TAP_TOKEN\` is not set."
+              echo "To enable automatic tap sync:"
+              echo "1. Create repository \`${TAP_REPO}\` with a \`Casks/\` directory."
+              echo "2. Add a fine-grained PAT with \`contents: write\` on \`${TAP_REPO}\` as repository secret \`HOMEBREW_TAP_TOKEN\`."
+              echo ""
+              echo '```ruby'
+              cat "$RENDERED_CASK_PATH"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          TAP_DIR="$RUNNER_TEMP/homebrew-tap"
+          if ! git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/${TAP_REPO}.git" "$TAP_DIR"; then
+            echo "::warning::Failed to clone ${TAP_REPO} (repository may not exist yet or token lacks access); skipping tap push without failing release."
+            exit 0
+          fi
+
+          mkdir -p "$TAP_DIR/Casks"
+          cp -f "$RENDERED_CASK_PATH" "$TAP_DIR/Casks/deskmate.rb"
+          cd "$TAP_DIR"
+          if git diff --quiet && [ -z "$(git status --porcelain Casks/deskmate.rb)" ]; then
+            echo "Casks/deskmate.rb is already up to date for v${RELEASE_VERSION}."
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Casks/deskmate.rb
+          git commit -m "chore(cask): bump deskmate to v${RELEASE_VERSION}"
+          git push origin HEAD

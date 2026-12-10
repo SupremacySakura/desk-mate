@@ -119,17 +119,22 @@ DeskMate 将与操作系统无关的协议状态机、调度器和恢复逻辑�
 
 ### 方式一：直接下载预编译安装包（推荐）
 
-前往 [**GitHub Releases**](https://github.com/SupremacySakura/desk-mate/releases/latest) 下载对应平台安装包：
+前往 [**官网下载中心**](https://supremacysakura.github.io/desk-mate/#download)（支持切换国内加速线路与核对 SHA-256）或 [**GitHub Releases**](https://github.com/SupremacySakura/desk-mate/releases/latest) 获取对应平台安装包：
 
 1. **macOS 端（Apple Silicon：`DeskMate-v*-macos-arm64.dmg` / Intel：`DeskMate-v*-macos-x86_64.dmg`，均需 macOS 15.0+）**
-   - 双击打开 `.dmg`，将 **桌伴副屏.app** 拖入 **Applications（应用程序）**（已内置 `libusb`，**无需安装 Xcode 或 Homebrew**）。
-   - 由于安装包使用本地临时签名（未经 Apple 公证），首次启动如遇「已损坏 / 无法验证开发者」提示，在终端运行一次下方命令解除隔离即可：
+   - **Homebrew 一键安装（推荐 · 免隔离弹窗）**：官方 Cask 自动区分 Apple Silicon 与 Intel 架构并跳过 Gatekeeper 隔离提示：
      ```bash
-     xattr -dr com.apple.quarantine /Applications/桌伴副屏.app
+     brew install --cask --no-quarantine SupremacySakura/tap/deskmate
      ```
-2. **Windows 端（`DeskMate-v*-windows-x64.zip`）**
-   - 解压后直接双击运行静态链接的 **`桌伴副屏.exe`**（无需安装 VC++ 运行库或额外 DLL）；**压缩包 `drivers/` 目录已内置 `zadig-2.9.exe` 与 `parsec-vdd-0.45.0.0-setup.exe`**，一次下载即可完成全部配置。
-   - ⚠️ **Windows 首次使用必看**：请按下方 **[Windows 端首次配置指南（WinUSB + Parsec VDD）](#windows-端首次配置指南必读)** 完成 **WinUSB 驱动绑定** 与 **Parsec VDD 虚拟屏驱动安装**（工作台已内置「一键绑定 WinUSB」与「安装驱动」，也保留 `Zadig` 作为手动兜底）。
+   - **DMG 手动安装**：双击打开 `.dmg`，按窗口引导将 **桌伴副屏.app** 拖入 **Applications（应用程序）**（镜内附带 `首次打开说明.txt`，已内置 `libusb`，**无需安装 Xcode 或 Homebrew**）。
+   - 由于安装包使用本地临时签名（未经 Apple 公证），通过 DMG 安装后首次启动如遇「已损坏 / 无法验证开发者」提示，在终端运行一次下方命令解除隔离即可：
+     ```bash
+     xattr -dr com.apple.quarantine "/Applications/桌伴副屏.app"
+     ```
+2. **Windows 端（安装器 `DeskMate-v*-windows-x64-setup.exe` / 便携包 `DeskMate-v*-windows-x64.zip`）**
+   - **安装器（推荐 · 内置虚拟屏驱动）**：支持向导式安装与自动静默配置 Parsec VDD 虚拟屏驱动（已安装自动跳过）；若当前版本未附带 `-setup.exe`，请使用便携压缩包。
+   - **绿色便携包**：解压后直接双击运行静态链接的 **`桌伴副屏.exe`**（无需安装 VC++ 运行库或额外 DLL）；**压缩包 `drivers/` 目录已内置 `wdi-bind.exe`、`zadig-2.9.exe` 与 `parsec-vdd-0.45.0.0-setup.exe`**。
+   - ⚠️ **Windows 首次使用必看**：请按下方 **[Windows 端首次配置指南（WinUSB + Parsec VDD）](#windows-端首次配置指南必读)** 确认已完成 **WinUSB 驱动绑定** 与 **Parsec VDD 虚拟屏驱动安装**（工作台已内置「一键绑定 WinUSB」与「安装驱动」，也保留 `Zadig` 作为手动兜底）。
 3. **Android 端（`DeskMate-v*-android.apk`）** *（下载即装）*
    - 直接下载 `.apk` 到 Android 8.0+ 平板或手机安装即可使用（内置 `arm64-v8a` 真机与 `x86_64` 架构，无需配置 Android Studio 或开启 USB 调试）。
 4. **鸿蒙端（HarmonyOS NEXT）**

@@ -5,8 +5,15 @@ description: Windows 端 WinUSB / UsbDk 驱动绑定、Parsec VDD 虚拟屏、�
 
 Windows 主控端是 Direct2D / DirectWrite 自绘工作台（含系统托盘）：采集走 DXGI Desktop Duplication，硬编走 Media Foundation，虚拟扩展屏走 **Parsec VDD / MttVDD**。
 
+## 下载与安装方式
+
+可在 [官网下载中心](/desk-mate/#download)（支持切换国内加速线路）或 [GitHub Releases](https://github.com/SupremacySakura/desk-mate/releases/latest) 获取：
+
+- **一体化安装器（`DeskMate-v*-windows-x64-setup.exe`，推荐）**：向导支持在安装主程序时自动静默配置 **Parsec VDD 虚拟屏驱动**（若系统已安装则自动跳过）、创建桌面/开始菜单快捷方式并注册标准卸载入口（默认保留 Parsec VDD）。
+- **绿色便携压缩包（`DeskMate-v*-windows-x64.zip`）**：解压后直接运行静态链接的 `桌伴副屏.exe`（无需 VC++ 运行库），压缩包 `drivers/` 目录已内置 `wdi-bind.exe`、`zadig-2.9.exe` 与 `parsec-vdd-0.45.0.0-setup.exe`。若某次 Release 仅发布便携包，官网会自动将其作为主下载入口。
+
 :::caution[首次使用必读]
-Windows 没有像 macOS `CGVirtualDisplay` 那样的系统级用户态虚拟显示器接口，且默认不会为 AOA 配件接口绑定 WinUSB。**首次使用必须完成下面两步驱动配置**（只需一次）。
+Windows 没有像 macOS `CGVirtualDisplay` 那样的系统级用户态虚拟显示器接口，且默认不会为 AOA 配件接口绑定 WinUSB。**首次使用须确保已完成下面两步驱动配置**（只需一次；使用安装器时步骤 2 会自动完成）。
 :::
 
 ## 步骤 1：绑定 USB AOA（WinUSB）驱动

@@ -120,17 +120,22 @@ DeskMate splits transport-agnostic protocol state from platform-native I/O, enco
 
 ### Option A: Download Prebuilt Releases (Fastest)
 
-Download the latest artifacts from [**GitHub Releases**](https://github.com/SupremacySakura/desk-mate/releases/latest):
+Download the latest artifacts from the [**Official Download Center**](https://supremacysakura.github.io/desk-mate/#download) (with mirror switching and SHA-256 verification) or [**GitHub Releases**](https://github.com/SupremacySakura/desk-mate/releases/latest):
 
 1. **macOS Host (Apple Silicon: `DeskMate-v*-macos-arm64.dmg` / Intel: `DeskMate-v*-macos-x86_64.dmg`, macOS 15.0+ required)**
-   - Open the `.dmg` and drag **桌伴副屏.app** into **Applications** (`libusb` is bundled inside the app — no Homebrew or Xcode required).
-   - Because the build is ad-hoc signed without Apple notarization, if macOS Gatekeeper blocks first launch, clear quarantine once:
+   - **Homebrew Cask (Recommended · Skips Quarantine Prompt)**: Automatically selects Apple Silicon or Intel builds and bypasses Gatekeeper quarantine:
+     ```bash
+     brew install --cask --no-quarantine SupremacySakura/tap/deskmate
+     ```
+   - **DMG Installer**: Open the `.dmg` and drag **桌伴副屏.app** into **Applications** (includes visual drag instructions, `首次打开说明.txt`, and bundled `libusb` — no Homebrew or Xcode required).
+   - Because the build is ad-hoc signed without Apple notarization, if macOS Gatekeeper blocks first launch after DMG installation, clear quarantine once:
      ```bash
      xattr -dr com.apple.quarantine "/Applications/桌伴副屏.app"
      ```
-2. **Windows Host (`DeskMate-v*-windows-x64.zip`)**
-   - Extract the archive and double-click the statically linked **`桌伴副屏.exe`** (no VC++ redistributable or external DLLs needed). **The archive already bundles `drivers/zadig-2.9.exe` and `drivers/parsec-vdd-0.45.0.0-setup.exe`** so you only need a single download.
-   - ⚠️ **Required First-Time Setup on Windows**: Complete both **[Step 1: Zadig WinUSB Driver](#step-1-install-usb-aoa-winusb-driver-via-zadig)** and **[Step 2: Parsec VDD Virtual Display Driver](#step-2-install-parsec-vdd-for-standalone-virtual-extended-displays)** below (you can also launch both bundled tools directly from the **Launch Zadig / Install Driver** buttons in DeskMate's UI).
+2. **Windows Host (Installer `DeskMate-v*-windows-x64-setup.exe` / Portable `DeskMate-v*-windows-x64.zip`)**
+   - **Unified Installer (Recommended when available)**: Guides through installation and silently installs Parsec VDD virtual display driver (skipped automatically if already installed).
+   - **Portable Archive**: Extract and double-click the statically linked **`桌伴副屏.exe`** (no VC++ redistributable or external DLLs needed). **The archive already bundles `drivers/wdi-bind.exe`, `drivers/zadig-2.9.exe`, and `drivers/parsec-vdd-0.45.0.0-setup.exe`**.
+   - ⚠️ **Required First-Time Setup on Windows**: Ensure both **[Step 1: Zadig WinUSB Driver](#step-1-install-usb-aoa-winusb-driver-via-zadig)** and **[Step 2: Parsec VDD Virtual Display Driver](#step-2-install-parsec-vdd-for-standalone-virtual-extended-displays)** below are completed (you can also launch both bundled tools directly from the **Launch Zadig / Install Driver** buttons in DeskMate's UI).
 3. **Android Client (`DeskMate-v*-android.apk`)** *(Ready to install)*
    - Download `DeskMate-v*-android.apk` directly onto your Android 8.0+ tablet or phone and install it (supports `arm64-v8a` hardware & `x86_64` emulators; no USB debugging or Android Studio required).
 4. **HarmonyOS Client (HarmonyOS NEXT)**
