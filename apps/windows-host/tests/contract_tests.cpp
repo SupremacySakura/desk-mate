@@ -2339,26 +2339,77 @@ void test_capture_sync_worker_keeps_session_link_pumping_during_slow_setup() {
   device.pump();
   CHECK(device.state() == deskmate::protocol::SessionState::Streaming);
 
-  deskmate::windows::CaptureSyncWorker worker;
+  std::mutex setup_mu;
+  std::condition_variable setup_cv;
+  std::atomic<bool> setup_started{false};
+  bool allow_setup_finish = false;
+  std::atomic<bool> worker_unblocked_by_signal{false};
   std::atomic<bool> slow_setup_done{false};
+  deskmate::windows::CaptureSyncWorker worker;
+
+  struct ReleaseWorkerGuard {
+    std::mutex& mu;
+    std::condition_variable& cv;
+    bool& allow_finish;
+    deskmate::windows::CaptureSyncWorker& w;
+    ~ReleaseWorkerGuard() {
+      {
+        std::lock_guard lock(mu);
+        allow_finish = true;
+      }
+      cv.notify_all();
+      w.stop_and_join();
+    }
+  } release_guard{setup_mu, setup_cv, allow_setup_finish, worker};
+
   worker.start([&] {
-    std::this_thread::sleep_for(std::chrono::milliseconds(160));
+    bool waited_ok = false;
+    {
+      std::unique_lock lock(setup_mu);
+      setup_started.store(true, std::memory_order_release);
+      setup_cv.notify_all();
+      waited_ok = setup_cv.wait_for(lock, std::chrono::seconds(2),
+                                    [&] { return allow_setup_finish; });
+    }
+    worker_unblocked_by_signal.store(waited_ok, std::memory_order_release);
     slow_setup_done.store(true, std::memory_order_release);
   });
 
   worker.request_sync(true);
+  {
+    std::unique_lock lock(setup_mu);
+    CHECK(setup_cv.wait_for(
+        lock, std::chrono::seconds(2),
+        [&] { return setup_started.load(std::memory_order_acquire); }));
+  }
+
+  bool release_signaled = false;
   int pump_iterations = 0;
   const auto deadline =
       std::chrono::steady_clock::now() + std::chrono::seconds(2);
-  while (!slow_setup_done.load(std::memory_order_acquire) &&
-         std::chrono::steady_clock::now() < deadline) {
+  while (std::chrono::steady_clock::now() < deadline) {
     link.pump();
     device.pump();
     worker.request_sync(false);
     ++pump_iterations;
-    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    if (!release_signaled && pump_iterations >= 10) {
+      CHECK(!slow_setup_done.load(std::memory_order_acquire));
+      {
+        std::lock_guard lock(setup_mu);
+        allow_setup_finish = true;
+      }
+      setup_cv.notify_all();
+      release_signaled = true;
+    }
+    if (release_signaled &&
+        slow_setup_done.load(std::memory_order_acquire)) {
+      break;
+    }
+    std::this_thread::yield();
   }
 
+  CHECK(setup_started.load(std::memory_order_acquire));
+  CHECK(worker_unblocked_by_signal.load(std::memory_order_acquire));
   CHECK(slow_setup_done.load(std::memory_order_acquire));
   CHECK(pump_iterations >= 10);
   CHECK(link.state() == deskmate::protocol::SessionState::Streaming);
