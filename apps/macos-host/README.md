@@ -82,6 +82,8 @@ open ./build/桌伴副屏.app
 必然不够）。超时只重建 `HostSession`，**不释放已 claim 的 USB 链路**：重新 claim
 会返回 `LIBUSB_ERROR_BUSY`，断开链路又会逼平板重新授权，两种情况都无法收敛。
 
+停止串流服务时，主机先向每个活动会话发送已有的 `PeerDisconnected` 通知，并限时等待 USB 写入完成，再释放链路。Android 收到通知后退出当前工作模式。
+
 退出时只做 `libusb_release_interface` + `libusb_close`。**不做** `set_configuration(0)`
 或 `libusb_reset_device`——实测两者都不能把平板送回 HDC 模式，还会把它留在
 `18d1:2d00`；恢复方式是拔插 USB。

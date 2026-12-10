@@ -124,6 +124,7 @@ class UsbByteIo final : public deskmate::protocol::ByteIo {
       std::span<std::uint8_t> destination) override;
   deskmate::protocol::IoResult write(
       std::span<const std::uint8_t> source) override;
+  bool has_pending_writes() const noexcept;
   bool consume_write_blocked() noexcept;
   bool consume_until_client_hello();
   void drain_rx();
