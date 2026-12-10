@@ -1,0 +1,32 @@
+cask "deskmate" do
+  arch arm: "arm64", intel: "x86_64"
+
+  version "{{VERSION}}"
+  sha256 arm:   "{{SHA256_ARM64}}",
+         intel: "{{SHA256_X86_64}}"
+
+  url "https://github.com/SupremacySakura/desk-mate/releases/download/v#{version}/DeskMate-v#{version}-macos-#{arch}.dmg",
+      verified: "github.com/SupremacySakura/desk-mate/"
+  name "DeskMate"
+  name "桌伴副屏"
+  desc "Turn HarmonyOS / Android tablets into 120Hz wired extended displays over USB-C AOA"
+  homepage "https://supremacysakura.github.io/desk-mate/"
+
+  depends_on macos: ">= :sequoia"
+
+  app "桌伴副屏.app"
+
+  zap trash: [
+    "~/Library/Application Support/DeskMate",
+    "~/Library/Preferences/dev.deskmate.host.plist",
+  ]
+
+  caveats <<~EOS
+    DeskMate is locally signed without Apple notarization.
+    Install with `--no-quarantine` to skip the Gatekeeper quarantine warning:
+      brew install --cask --no-quarantine SupremacySakura/tap/deskmate
+
+    If Gatekeeper blocks first launch, clear quarantine once:
+      xattr -dr com.apple.quarantine "/Applications/桌伴副屏.app"
+  EOS
+end

@@ -55,6 +55,10 @@ jobs:
         working-directory: website
         run: node scripts/sync-assets.mjs
 
+      - name: Verify release sync script self-test
+        working-directory: website
+        run: node scripts/sync-release-data.mjs --self-test
+
       - name: Sync latest release data
         working-directory: website
         env:

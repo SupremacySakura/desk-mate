@@ -120,11 +120,15 @@ DeskMate splits transport-agnostic protocol state from platform-native I/O, enco
 
 ### Option A: Download Prebuilt Releases (Fastest)
 
-Download the latest artifacts from [**GitHub Releases**](https://github.com/SupremacySakura/desk-mate/releases/latest):
+Download the latest artifacts from the [**Official Download Center**](https://supremacysakura.github.io/desk-mate/#download) (with mirror switching and SHA-256 verification) or [**GitHub Releases**](https://github.com/SupremacySakura/desk-mate/releases/latest):
 
 1. **macOS Host (Apple Silicon: `DeskMate-v*-macos-arm64.dmg` / Intel: `DeskMate-v*-macos-x86_64.dmg`, macOS 15.0+ required)**
-   - Open the `.dmg` and drag **桌伴副屏.app** into **Applications** (`libusb` is bundled inside the app — no Homebrew or Xcode required).
-   - Because the build is ad-hoc signed without Apple notarization, if macOS Gatekeeper blocks first launch, clear quarantine once:
+   - **Homebrew Cask (Recommended · Skips Quarantine Prompt)**: Automatically selects Apple Silicon or Intel builds and bypasses Gatekeeper quarantine:
+     ```bash
+     brew install --cask --no-quarantine SupremacySakura/tap/deskmate
+     ```
+   - **DMG Installer**: Open the `.dmg` and drag **桌伴副屏.app** into **Applications** (includes visual drag instructions, `首次打开说明.txt`, and bundled `libusb` — no Homebrew or Xcode required).
+   - Because the build is ad-hoc signed without Apple notarization, if macOS Gatekeeper blocks first launch after DMG installation, clear quarantine once:
      ```bash
      xattr -dr com.apple.quarantine "/Applications/桌伴副屏.app"
      ```

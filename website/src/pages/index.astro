@@ -29,7 +29,25 @@ const platformIcons: Record<PlatformKey, 'display' | 'video' | 'touch' | 'usb' |
 	harmonyos: 'touch',
 };
 
+const isHttpsUrl = (value: unknown): value is string => {
+	if (typeof value !== 'string') return false;
+	const trimmed = value.trim();
+	if (!trimmed) return false;
+	try {
+		return new URL(trimmed).protocol === 'https:';
+	} catch {
+		return false;
+	}
+};
+
 const platforms = platformOrder.map((key) => ({ key, ...release.platforms[key] }));
+const mirrors = Array.isArray(release.mirrors)
+	? release.mirrors.filter((m) => {
+			if (!m || typeof m.id !== 'string' || typeof m.label !== 'string') return false;
+			const prefix = typeof m.prefix === 'string' ? m.prefix.trim() : '';
+			return prefix === '' || isHttpsUrl(prefix);
+		})
+	: [];
 
 const telemetry = {
 	source: 'probes/gate4a/records/local-software-baseline.json · make test',
@@ -785,67 +803,218 @@ const steps = [
 					</p>
 					<p class="dm-section__lede">
 						<strong>HarmonyOS NEXT 用户</strong>：鸿蒙平板 / 手机可直接在 <strong>华为应用市场</strong> 搜索
-						<strong>「桌伴副屏」</strong> 安装已上架的 <strong>v1.16.0</strong> 客户端（无需重签或安装 DevEco Studio；
-						<code>v1.17.0</code> 目前正在应用市场审核中，如需提前体验数位板功能可使用下方未签名 <code>.hap</code> 自行签名或从源码编译）。
+						<strong>「桌伴副屏」</strong> 安装已上架客户端（无需重签或安装 DevEco Studio；如需提前体验最新源码编译版本，可使用下方未签名
+						<code>.hap</code> 自行签名）。
 					</p>
 				</div>
 
+				{
+					mirrors.length > 0 && (
+						<div class="dm-mirror-bar" data-mirror-bar>
+							<div class="dm-seg dm-seg--mirror" role="group" aria-label="下载线路" data-seg data-mirror-seg>
+								<span class="dm-seg__thumb" aria-hidden="true"></span>
+								<span class="dm-seg__label">下载线路</span>
+								{mirrors.map((mirror, idx) => (
+									<button
+										type="button"
+										data-mirror-id={mirror.id}
+										data-mirror-prefix={mirror.prefix}
+										aria-pressed={idx === 0 ? 'true' : 'false'}
+									>
+										{mirror.label}
+									</button>
+								))}
+							</div>
+							<p class="dm-mirror-bar__hint">
+								<Glyph name="info" size={14} />
+								<span>第三方公益加速 · 下载后可核对下方 SHA-256</span>
+							</p>
+						</div>
+					)
+				}
+
 				<div class="dm-downloads" data-downloads>
 					{
-						platforms.map((platform) => (
-							<article class="dm-dl" data-platform={platform.key} data-recommended="false">
-								<div class="dm-dl__head">
-									<div>
-										<h3>{platform.label}</h3>
-										<p class="dm-dl__os">{platform.os}</p>
-									</div>
-									<span class="dm-dl__aside">
-										<span class="dm-dl__badge">推荐</span>
-										<span class="dm-dl__icon">
-											<Glyph name={platformIcons[platform.key]} size={18} />
-										</span>
-									</span>
-								</div>
-
-								<div class="dm-dl__file">
-									<span title={platform.primary.file}>{platform.primary.file}</span>
-									<b>{formatSize(platform.primary.size)}</b>
-								</div>
-
-								<p class="dm-dl__note">{platform.notes}</p>
-
-								<div class="dm-sha" data-sha>
-									<button class="dm-sha__btn" type="button" data-sha-toggle aria-expanded="false">
-										<Glyph name="copy" size={14} />
-										<span>校验值</span>
-									</button>
-									<button class="dm-sha__btn" type="button" data-sha-copy data-value={platform.primary.sha256}>
-										<Glyph name="check" size={14} />
-										<span data-sha-copy-label>复制 SHA-256</span>
-									</button>
-									<div class="dm-sha__drawer">
-										<div class="dm-sha__drawer-inner">
-											<code class="dm-sha__value" data-sha-value>
-												{platform.primary.sha256}
-											</code>
+						platforms.map((platform) => {
+							const directMirrors = (platform.primary.directMirrors ?? []).filter(
+								(m) => m && typeof m.label === 'string' && isHttpsUrl(m.url)
+							);
+							return (
+								<article class="dm-dl" data-platform={platform.key} data-recommended="false">
+									<div class="dm-dl__head">
+										<div>
+											<h3>{platform.label}</h3>
+											<p class="dm-dl__os">{platform.os}</p>
 										</div>
+										<span class="dm-dl__aside">
+											{platform.primary.badge && (
+												<span class="dm-dl__pill-tag">{platform.primary.badge}</span>
+											)}
+											<span class="dm-dl__badge">推荐</span>
+											<span class="dm-dl__icon">
+												<Glyph name={platformIcons[platform.key]} size={18} />
+											</span>
+										</span>
 									</div>
-								</div>
 
-								<div class="dm-dl__actions">
-									<a class="dm-btn dm-btn--primary" href={platform.primary.url} data-dl-primary>
-										<Glyph name="update" size={16} />
-										<span>下载 {platform.primary.format}</span>
-									</a>
-									{platform.extras?.map((extra) => (
-										<a class="dm-btn dm-btn--secondary" href={extra.url}>
-											<span>{extra.format}</span>
+									<div class="dm-dl__file">
+										<span title={platform.primary.file}>{platform.primary.file}</span>
+										<b>{formatSize(platform.primary.size)}</b>
+									</div>
+
+									<p class="dm-dl__note">{platform.notes}</p>
+
+									{platform.primary.sha256 && (
+										<div class="dm-sha" data-sha>
+											<button class="dm-sha__btn" type="button" data-sha-toggle aria-expanded="false">
+												<Glyph name="copy" size={14} />
+												<span>校验值</span>
+											</button>
+											<button class="dm-sha__btn" type="button" data-sha-copy data-value={platform.primary.sha256}>
+												<Glyph name="check" size={14} />
+												<span data-sha-copy-label>复制 SHA-256</span>
+											</button>
+											<div class="dm-sha__drawer">
+												<div class="dm-sha__drawer-inner">
+													<code class="dm-sha__value" data-sha-value>
+														{platform.primary.sha256}
+													</code>
+												</div>
+											</div>
+										</div>
+									)}
+
+									{directMirrors.length > 0 && (
+										<div class="dm-dl__direct" aria-label="国内直连镜像">
+											<span class="dm-dl__direct-label">直连镜像</span>
+											{directMirrors.map((mirror) => (
+												<a
+													class="dm-dl__direct-link"
+													href={mirror.url}
+													target="_blank"
+													rel="noopener noreferrer"
+												>
+													<Glyph name="link" size={12} />
+													<span>{mirror.label}</span>
+												</a>
+											))}
+										</div>
+									)}
+
+									<div class="dm-dl__actions">
+										<a
+											class="dm-btn dm-btn--primary"
+											href={platform.primary.url}
+											data-dl-primary
+											data-raw-url={platform.primary.url}
+										>
+											<Glyph name="update" size={16} />
+											<span>下载 {platform.primary.format}</span>
 										</a>
-									))}
-								</div>
-							</article>
-						))
+										{platform.extras?.map((extra) => (
+											<a
+												class="dm-btn dm-btn--secondary"
+												href={extra.url}
+												data-dl-extra
+												data-raw-url={extra.url}
+											>
+												<span>{extra.badge ? `${extra.format} · ${extra.badge}` : extra.format}</span>
+											</a>
+										))}
+									</div>
+								</article>
+							);
+						})
 					}
+				</div>
+
+				<div class="dm-macos-guide" id="macos-install-guide" data-macos-guide>
+					<div class="dm-macos-guide__head">
+						<div class="dm-macos-guide__title-wrap">
+							<span class="dm-macos-guide__icon">
+								<Glyph name="display" size={18} />
+							</span>
+							<div>
+								<h3>macOS 安装与解除隔离引导</h3>
+								<p>覆盖 Apple Silicon（arm64）与 Intel（x86_64）· 无需付费公证零成本直开</p>
+							</div>
+						</div>
+
+						<div class="dm-seg" role="tablist" aria-label="macOS 安装方式" data-seg data-macos-tab-seg>
+							<span class="dm-seg__thumb" aria-hidden="true"></span>
+							<button
+								type="button"
+								role="tab"
+								id="macos-tab-dmg"
+								aria-controls="macos-panel-dmg"
+								aria-selected="true"
+								aria-pressed="true"
+								data-macos-tab="dmg"
+							>
+								方式一：下载 DMG
+							</button>
+							<button
+								type="button"
+								role="tab"
+								id="macos-tab-brew"
+								aria-controls="macos-panel-brew"
+								aria-selected="false"
+								aria-pressed="false"
+								data-macos-tab="brew"
+							>
+								方式二：Homebrew 一键安装（免隔离弹窗）
+							</button>
+						</div>
+					</div>
+
+					<div
+						class="dm-macos-guide__panel"
+						id="macos-panel-dmg"
+						role="tabpanel"
+						aria-labelledby="macos-tab-dmg"
+						data-macos-panel="dmg"
+					>
+						<p class="dm-macos-guide__desc">
+							双击 <code>.dmg</code> 将「桌伴副屏.app」拖入「应用程序」后，若首次打开提示「已损坏 / 无法验证开发者」，在终端执行一次解除隔离：
+						</p>
+						<div class="dm-cmd-bar">
+							<code class="dm-cmd-bar__code">xattr -dr com.apple.quarantine "/Applications/桌伴副屏.app"</code>
+							<button
+								class="dm-sha__btn dm-cmd-bar__copy"
+								type="button"
+								data-cmd-copy
+								data-value='xattr -dr com.apple.quarantine "/Applications/桌伴副屏.app"'
+							>
+								<Glyph name="copy" size={14} />
+								<span data-cmd-copy-label>复制命令</span>
+							</button>
+						</div>
+					</div>
+
+					<div
+						class="dm-macos-guide__panel"
+						id="macos-panel-brew"
+						role="tabpanel"
+						aria-labelledby="macos-tab-brew"
+						data-macos-panel="brew"
+						hidden
+					>
+						<p class="dm-macos-guide__desc">
+							自动区分 Apple Silicon 与 Intel 架构下载官方 DMG，并跳过 Gatekeeper 隔离属性，安装完成后可直接打开：
+						</p>
+						<div class="dm-cmd-bar">
+							<code class="dm-cmd-bar__code">brew install --cask --no-quarantine SupremacySakura/tap/deskmate</code>
+							<button
+								class="dm-sha__btn dm-cmd-bar__copy"
+								type="button"
+								data-cmd-copy
+								data-value="brew install --cask --no-quarantine SupremacySakura/tap/deskmate"
+							>
+								<Glyph name="copy" size={14} />
+								<span data-cmd-copy-label>复制命令</span>
+							</button>
+						</div>
+					</div>
 				</div>
 
 				<div class="dm-license">
@@ -1022,6 +1191,23 @@ const steps = [
 				hint.firstChild.textContent = `已按你的系统${archNote[detected] ?? ''}高亮推荐版本；`;
 			}
 
+			const copyText = async (text) => {
+				if (navigator.clipboard?.writeText) {
+					await navigator.clipboard.writeText(text);
+					return;
+				}
+				const ta = document.createElement('textarea');
+				ta.value = text;
+				ta.setAttribute('readonly', '');
+				ta.style.position = 'fixed';
+				ta.style.opacity = '0';
+				document.body.appendChild(ta);
+				ta.select();
+				const ok = document.execCommand('copy');
+				document.body.removeChild(ta);
+				if (!ok) throw new Error('copy failed');
+			};
+
 			/* ---------- SHA-256 展开 / 复制 ---------- */
 			document.querySelectorAll('[data-sha]').forEach((group) => {
 				const toggle = group.querySelector('[data-sha-toggle]');
@@ -1035,7 +1221,7 @@ const steps = [
 				copy?.addEventListener('click', async () => {
 					const value = copy.getAttribute('data-value') || '';
 					try {
-						await navigator.clipboard.writeText(value);
+						await copyText(value);
 						copy.setAttribute('data-copied', 'true');
 						if (label) label.textContent = '已复制';
 						window.setTimeout(() => {
@@ -1065,6 +1251,99 @@ const steps = [
 					thumb.style.transition = '';
 				}
 			};
+			segGroups.forEach((seg) => syncSegThumb(seg, true));
+			window.addEventListener('resize', () => {
+				segGroups.forEach((seg) => syncSegThumb(seg, true));
+			});
+
+			/* ---------- 下载线路切换（持久化至 localStorage + 同步全站链接） ---------- */
+			const MIRROR_STORAGE_KEY = 'deskmate-download-mirror';
+			const mirrorSeg = document.querySelector('[data-mirror-seg]');
+			const mirrorButtons = Array.from(document.querySelectorAll('[data-mirror-id]'));
+			const downloadLinks = Array.from(document.querySelectorAll('[data-dl-primary], [data-dl-extra]'));
+			const heroPrimaryLink = cta?.querySelector('[data-cta-key]');
+
+			const applyMirror = (mirrorId, immediate = false) => {
+				const chosen =
+					mirrorButtons.find((btn) => btn.dataset.mirrorId === mirrorId) || mirrorButtons[0];
+				if (!chosen) return;
+				const rawPrefix = (chosen.dataset.mirrorPrefix || '').trim();
+				const prefix = !rawPrefix || /^https:\/\//i.test(rawPrefix) ? rawPrefix : '';
+				mirrorButtons.forEach((btn) => {
+					btn.setAttribute('aria-pressed', btn === chosen ? 'true' : 'false');
+				});
+				if (mirrorSeg) syncSegThumb(mirrorSeg, immediate);
+
+				downloadLinks.forEach((link) => {
+					const raw = (link.getAttribute('data-raw-url') || '').trim();
+					if (raw && /^https:\/\//i.test(raw)) {
+						link.setAttribute('href', prefix ? `${prefix}${raw}` : raw);
+					}
+				});
+
+				if (heroPrimaryLink && heroPrimaryLink.getAttribute('aria-disabled') !== 'true') {
+					const targetKey = detected === 'ios' ? 'macos-arm64' : detected;
+					const matched = document.querySelector(`[data-platform="${targetKey}"] [data-dl-primary]`);
+					if (matched) heroPrimaryLink.setAttribute('href', matched.getAttribute('href') || '');
+				}
+			};
+
+			if (mirrorButtons.length) {
+				let savedMirror = '';
+				try {
+					savedMirror = localStorage.getItem(MIRROR_STORAGE_KEY) || '';
+				} catch {}
+				applyMirror(savedMirror || mirrorButtons[0].dataset.mirrorId, true);
+
+				mirrorButtons.forEach((btn) => {
+					btn.addEventListener('click', () => {
+						const id = btn.dataset.mirrorId || 'github';
+						applyMirror(id, false);
+						try {
+							localStorage.setItem(MIRROR_STORAGE_KEY, id);
+						} catch {}
+					});
+				});
+			}
+
+			/* ---------- macOS 双 Tab 安装引导与一键复制命令 ---------- */
+			const macosTabSeg = document.querySelector('[data-macos-tab-seg]');
+			const macosTabButtons = Array.from(document.querySelectorAll('[data-macos-tab]'));
+			const macosPanels = Array.from(document.querySelectorAll('[data-macos-panel]'));
+			if (macosTabButtons.length) {
+				const selectMacosTab = (tabId, immediate = false) => {
+					macosTabButtons.forEach((btn) => {
+						const active = btn.dataset.macosTab === tabId;
+						btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+						btn.setAttribute('aria-selected', active ? 'true' : 'false');
+					});
+					macosPanels.forEach((panel) => {
+						const active = panel.dataset.macosPanel === tabId;
+						panel.hidden = !active;
+					});
+					if (macosTabSeg) syncSegThumb(macosTabSeg, immediate);
+				};
+				selectMacosTab('dmg', true);
+				macosTabButtons.forEach((btn) => {
+					btn.addEventListener('click', () => selectMacosTab(btn.dataset.macosTab || 'dmg', false));
+				});
+			}
+
+			document.querySelectorAll('[data-cmd-copy]').forEach((btn) => {
+				const label = btn.querySelector('[data-cmd-copy-label]');
+				btn.addEventListener('click', async () => {
+					const value = btn.getAttribute('data-value') || '';
+					try {
+						await copyText(value);
+						btn.setAttribute('data-copied', 'true');
+						if (label) label.textContent = '已复制';
+						window.setTimeout(() => {
+							btn.removeAttribute('data-copied');
+							if (label) label.textContent = '复制命令';
+						}, 1800);
+					} catch {}
+				});
+			});
 
 			/* ---------- 交互式物理多屏拓扑（Apple Fluid Interfaces） ---------- */
 			const stage = document.querySelector('[data-stage]');

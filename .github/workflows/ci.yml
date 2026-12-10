@@ -44,6 +44,9 @@ jobs:
       - name: Run update manifest crypto self-test
         run: python3 scripts/release-manifest.py self-test
 
+      - name: Run Homebrew Cask renderer self-test
+        run: python3 scripts/render-homebrew-cask.py --self-test
+
       - name: Verify generated icons are in sync
         run: |
           python3 scripts/generate-android-icons.py --check
