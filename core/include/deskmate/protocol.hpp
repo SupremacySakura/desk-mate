@@ -55,6 +55,8 @@ enum class ControlOpcode : std::uint8_t {
   TouchBarAction = 0x16,
   TouchBarAppList = 0x17,
   ClipboardSync = 0x18,
+  MicControl = 0x19,
+  SetColorProfile = 0x1A,
 };
 
 [[nodiscard]] inline bool is_touch_bar_opcode(ControlOpcode opcode) noexcept {
@@ -91,6 +93,9 @@ inline constexpr std::uint16_t kInputCapMirrorDisplay = 0x0010;
 inline constexpr std::uint16_t kInputCapStreamQuality = 0x0020;
 inline constexpr std::uint16_t kInputCapStylusPen = 0x0040;
 inline constexpr std::uint16_t kInputCapClipboardSync = 0x0080;
+inline constexpr std::uint16_t kInputCapCanvasNativeTouch = 0x0100;
+inline constexpr std::uint16_t kInputCapColorProfile = 0x0200;
+inline constexpr std::uint16_t kInputCapMicUplink = 0x0400;
 
 struct HostCapabilities {
   HostOs host_os{HostOs::Unknown};
@@ -143,6 +148,57 @@ struct TabletTargetInfoMessage {
 
   friend bool operator==(const TabletTargetInfoMessage&,
                          const TabletTargetInfoMessage&) = default;
+};
+
+inline constexpr std::uint8_t kColorProfileEncodingVersion = 1;
+inline constexpr std::uint8_t kColorProfileFlagAck = 0x01;
+// Reserved for v1.21.0 HDR/10-bit fallback to 8-bit signaling.
+inline constexpr std::uint8_t kColorProfileFlagFallback8Bit = 0x02;
+
+enum class ColorProfileMode : std::uint8_t {
+  Auto = 0,
+  StandardSrgb = 1,
+  DisplayP3 = 2,
+};
+
+struct ColorProfileMessage {
+  std::uint8_t flags{0};
+  ColorProfileMode color_mode{ColorProfileMode::Auto};
+  // Forward compatibility for v1.21.0 (which reuses offset 3 as
+  // `dynamic_range_mode`): decode_color_profile() must NOT reject non-zero
+  // values and must preserve this byte verbatim.
+  std::uint8_t reserved{0};
+
+  friend bool operator==(const ColorProfileMessage&,
+                         const ColorProfileMessage&) = default;
+};
+
+inline constexpr std::uint8_t kMicControlEncodingVersion = 1;
+inline constexpr std::uint8_t kMicControlFlagAck = 0x01;
+inline constexpr std::uint8_t kMicControlFlagAecNsEnabled = 0x02;
+inline constexpr std::uint8_t kMicControlFlagPermissionDenied = 0x04;
+inline constexpr std::uint8_t kMicControlFlagDriverUnavailable = 0x08;
+inline constexpr std::uint8_t kDefaultMicChannels = 1;
+inline constexpr std::uint32_t kDefaultMicSampleRateHz = 48000;
+inline constexpr std::uint32_t kMinAudioSampleRateHz = 8000;
+inline constexpr std::uint32_t kMaxAudioSampleRateHz = 192000;
+
+enum class MicControlCommand : std::uint8_t {
+  Start = 1,
+  Stop = 2,
+  Mute = 3,
+  Unmute = 4,
+  StatusReport = 5,
+};
+
+struct MicControlMessage {
+  MicControlCommand command{MicControlCommand::Start};
+  std::uint8_t flags{0};
+  std::uint8_t channels{kDefaultMicChannels};
+  std::uint32_t sample_rate_hz{kDefaultMicSampleRateHz};
+
+  friend bool operator==(const MicControlMessage&,
+                         const MicControlMessage&) = default;
 };
 
 inline constexpr std::uint8_t kTouchBarEncodingVersion = 1;
@@ -546,6 +602,7 @@ inline constexpr std::uint16_t kInputFlagMultiTouchFrame = 0x0002;
 inline constexpr std::uint16_t kInputFlagFrameCommit = 0x0004;
 inline constexpr std::uint16_t kInputFlagTrackpadSurface = 0x0008;
 inline constexpr std::uint16_t kInputFlagTrackpadButtonEvent = 0x0010;
+inline constexpr std::uint16_t kInputFlagCanvasTouch = 0x0020;
 inline constexpr std::uint16_t kInputFlagContactCountMask = 0x0F00;
 inline constexpr std::uint16_t kInputFlagContactCountShift = 8;
 
@@ -603,6 +660,8 @@ struct VideoFrameToSend {
 inline constexpr std::size_t kAudioPayloadHeaderSize = 8;
 inline constexpr std::uint32_t kDefaultAudioSampleRateHz = 48000;
 inline constexpr std::uint8_t kDefaultAudioChannels = 2;
+inline constexpr std::uint16_t kAudioFlagUplinkMic = 0x0001;
+inline constexpr std::uint16_t kAudioFlagValidMask = kAudioFlagUplinkMic;
 
 enum class AudioCodec : std::uint8_t {
   PcmS16Le = 1,
@@ -641,6 +700,20 @@ struct AudioFrame {
     const TabletTargetInfoMessage& message);
 [[nodiscard]] Result<TabletTargetInfoMessage> decode_tablet_target_info(
     std::span<const std::uint8_t> body);
+
+[[nodiscard]] Result<std::vector<std::uint8_t>> encode_color_profile(
+    const ColorProfileMessage& message);
+[[nodiscard]] Result<ColorProfileMessage> decode_color_profile(
+    std::span<const std::uint8_t> body);
+[[nodiscard]] std::string_view color_profile_mode_name(
+    ColorProfileMode mode) noexcept;
+
+[[nodiscard]] Result<std::vector<std::uint8_t>> encode_mic_control(
+    const MicControlMessage& message);
+[[nodiscard]] Result<MicControlMessage> decode_mic_control(
+    std::span<const std::uint8_t> body);
+[[nodiscard]] std::string_view mic_control_command_name(
+    MicControlCommand command) noexcept;
 
 [[nodiscard]] Result<std::vector<std::uint8_t>> encode_touch_bar_subscribe(
     const TouchBarSubscribeMessage& message);

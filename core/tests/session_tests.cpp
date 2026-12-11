@@ -4894,6 +4894,502 @@ void test_device_clipboard_does_not_block_input_or_request_idr() {
   CHECK_EQ(clips[0].text, three_chunks);
 }
 
+void test_v120_capability_advertisement_color_profile_and_mic_control_over_session() {
+  using deskmate::protocol::ColorProfileMessage;
+  using deskmate::protocol::ColorProfileMode;
+  using deskmate::protocol::MicControlCommand;
+  using deskmate::protocol::MicControlMessage;
+
+  HostSessionConfig host_cfg = default_host_config();
+  host_cfg.host_capabilities.input_capabilities =
+      deskmate::protocol::kInputCapHidKeyboard |
+      deskmate::protocol::kInputCapCanvasNativeTouch |
+      deskmate::protocol::kInputCapColorProfile |
+      deskmate::protocol::kInputCapMicUplink;
+
+  SessionPair pair(host_cfg, default_device_config());
+
+  // Pre-streaming calls must fail cleanly with InvalidState.
+  CHECK_EQ(static_cast<int>(pair.device.send_color_profile(ColorProfileMessage{})),
+           static_cast<int>(SessionCommandStatus::InvalidState));
+  CHECK_EQ(static_cast<int>(pair.host.send_mic_control(MicControlMessage{})),
+           static_cast<int>(SessionCommandStatus::InvalidState));
+
+  drive_to_streaming_with_first_idr(pair);
+
+  const std::uint16_t expected_caps =
+      deskmate::protocol::kInputCapHidKeyboard |
+      deskmate::protocol::kInputCapCanvasNativeTouch |
+      deskmate::protocol::kInputCapColorProfile |
+      deskmate::protocol::kInputCapMicUplink;
+  CHECK_EQ(pair.device.host_capabilities().input_capabilities & expected_caps,
+           expected_caps);
+
+  // Device -> Host SetColorProfile (DisplayP3) + forward-compat non-zero byte 3.
+  ColorProfileMessage req{};
+  req.flags = 0;
+  req.color_mode = ColorProfileMode::DisplayP3;
+  req.reserved = 0x09;
+  CHECK_EQ(static_cast<int>(pair.device.send_color_profile(req)),
+           static_cast<int>(SessionCommandStatus::Ok));
+  for (int i = 0; i < 4; ++i) {
+    pair.device.pump();
+    pair.host.pump();
+  }
+  CHECK(!pair.host.is_terminal());
+  CHECK(!pair.device.is_terminal());
+  CHECK_EQ(pair.host.color_profile_revision(), 1U);
+  CHECK(pair.host.color_profile().color_mode == ColorProfileMode::DisplayP3);
+  CHECK_EQ(pair.host.color_profile().reserved, 0x09U);
+  const auto host_cp_msgs = pair.host.take_color_profile_messages();
+  CHECK_EQ(host_cp_msgs.size(), 1U);
+  CHECK(host_cp_msgs[0] == req);
+  CHECK(pair.host.take_color_profile_messages().empty());
+
+  // Host -> Device SetColorProfile ACK with v1.21.0 fallback bit.
+  ColorProfileMessage ack{};
+  ack.flags = static_cast<std::uint8_t>(
+      deskmate::protocol::kColorProfileFlagAck |
+      deskmate::protocol::kColorProfileFlagFallback8Bit);
+  ack.color_mode = ColorProfileMode::StandardSrgb;
+  ack.reserved = 0x02;
+  CHECK_EQ(static_cast<int>(pair.host.send_color_profile(ack)),
+           static_cast<int>(SessionCommandStatus::Ok));
+  for (int i = 0; i < 4; ++i) {
+    pair.host.pump();
+    pair.device.pump();
+  }
+  CHECK_EQ(pair.device.color_profile_revision(), 1U);
+  CHECK(pair.device.color_profile().color_mode == ColorProfileMode::StandardSrgb);
+  CHECK_EQ(pair.device.color_profile().flags,
+           deskmate::protocol::kColorProfileFlagFallback8Bit);
+  CHECK_EQ(pair.device.color_profile().reserved, 0x02U);
+  const auto dev_cp_msgs = pair.device.take_color_profile_messages();
+  CHECK_EQ(dev_cp_msgs.size(), 1U);
+  CHECK(dev_cp_msgs[0] == ack);
+
+  // Invalid SetColorProfile / MicControl arguments are rejected locally.
+  ColorProfileMessage bad_cp{};
+  bad_cp.color_mode = static_cast<ColorProfileMode>(99);
+  CHECK_EQ(static_cast<int>(pair.device.send_color_profile(bad_cp)),
+           static_cast<int>(SessionCommandStatus::InvalidArgument));
+  MicControlMessage bad_mic{};
+  bad_mic.channels = 4;
+  CHECK_EQ(static_cast<int>(pair.host.send_mic_control(bad_mic)),
+           static_cast<int>(SessionCommandStatus::InvalidArgument));
+
+  // Host -> Device MicControl Start & Mute; Device -> Host StatusReport.
+  const MicControlMessage start_mic{
+      MicControlCommand::Start, deskmate::protocol::kMicControlFlagAecNsEnabled,
+      1, 48000};
+  CHECK_EQ(static_cast<int>(pair.host.send_mic_control(start_mic)),
+           static_cast<int>(SessionCommandStatus::Ok));
+  for (int i = 0; i < 4; ++i) {
+    pair.host.pump();
+    pair.device.pump();
+  }
+  const auto dev_mic_msgs = pair.device.take_mic_control_messages();
+  CHECK_EQ(dev_mic_msgs.size(), 1U);
+  CHECK(dev_mic_msgs[0] == start_mic);
+
+  const MicControlMessage status_report{
+      MicControlCommand::StatusReport,
+      static_cast<std::uint8_t>(
+          deskmate::protocol::kMicControlFlagAck |
+          deskmate::protocol::kMicControlFlagPermissionDenied),
+      1, 48000};
+  CHECK_EQ(static_cast<int>(pair.device.send_mic_control(status_report)),
+           static_cast<int>(SessionCommandStatus::Ok));
+  for (int i = 0; i < 4; ++i) {
+    pair.device.pump();
+    pair.host.pump();
+  }
+  const auto host_mic_msgs = pair.host.take_mic_control_messages();
+  CHECK_EQ(host_mic_msgs.size(), 1U);
+  CHECK(host_mic_msgs[0] == status_report);
+}
+
+void test_device_to_host_uplink_mic_audio_end_to_end_and_isolation() {
+  using deskmate::protocol::AudioCodec;
+  using deskmate::protocol::AudioFrame;
+  using deskmate::protocol::AudioSendStatus;
+
+  HostSessionConfig host_cfg = default_host_config();
+  host_cfg.host_capabilities.input_capabilities =
+      deskmate::protocol::kInputCapMicUplink;
+  SessionPair pair(host_cfg, default_device_config());
+
+  AudioFrame mic_frame{};
+  mic_frame.codec = AudioCodec::PcmS16Le;
+  mic_frame.channels = 1;
+  mic_frame.flags = 0;  // DeviceSession must set kAudioFlagUplinkMic automatically.
+  mic_frame.sample_rate_hz = 48000;
+  mic_frame.data.assign(960, 0x3C);
+
+  CHECK_EQ(static_cast<int>(pair.device.send_uplink_audio_frame(mic_frame, 1000ULL)),
+           static_cast<int>(AudioSendStatus::NotStreaming));
+
+  drive_to_streaming_with_first_idr(pair);
+
+  // Empty and oversized (> kMaxNonVideoPayload) frames are rejected cleanly.
+  AudioFrame empty_frame = mic_frame;
+  empty_frame.data.clear();
+  CHECK_EQ(static_cast<int>(pair.device.send_uplink_audio_frame(empty_frame, 1000ULL)),
+           static_cast<int>(AudioSendStatus::EmptyPayload));
+
+  AudioFrame huge_frame = mic_frame;
+  huge_frame.data.assign(
+      deskmate::protocol::kMaxNonVideoPayload -
+          deskmate::protocol::kAudioPayloadHeaderSize + 2U,
+      0x11);
+  CHECK_EQ(static_cast<int>(pair.device.send_uplink_audio_frame(huge_frame, 1000ULL)),
+           static_cast<int>(AudioSendStatus::InvalidArgument));
+
+  // Host downlink send_audio_frame must reject uplink-flagged frames.
+  AudioFrame bad_downlink = mic_frame;
+  bad_downlink.flags = deskmate::protocol::kAudioFlagUplinkMic;
+  CHECK_EQ(static_cast<int>(pair.host.send_audio_frame(bad_downlink, 1000ULL)),
+           static_cast<int>(AudioSendStatus::InvalidArgument));
+
+  // Full-duplex: simultaneous Host -> Device downlink and Device -> Host uplink.
+  AudioFrame downlink_frame{};
+  downlink_frame.codec = AudioCodec::PcmS16Le;
+  downlink_frame.channels = 2;
+  downlink_frame.flags = 0;
+  downlink_frame.sample_rate_hz = 48000;
+  downlink_frame.data.assign(1920, 0x7E);
+  CHECK_EQ(static_cast<int>(pair.host.send_audio_frame(downlink_frame, 5555ULL)),
+           static_cast<int>(AudioSendStatus::Sent));
+  CHECK_EQ(static_cast<int>(pair.device.send_uplink_audio_frame(mic_frame, 7777ULL)),
+           static_cast<int>(AudioSendStatus::Sent));
+
+  for (int i = 0; i < 4; ++i) {
+    pair.host.pump();
+    pair.device.pump();
+  }
+
+  const auto downlink_rx = pair.device.take_audio_frames();
+  CHECK_EQ(downlink_rx.size(), 1U);
+  CHECK_EQ(downlink_rx[0].header.video_stream_id, 0U);
+  CHECK_EQ(downlink_rx[0].header.timestamp_us, 5555ULL);
+  CHECK_EQ(downlink_rx[0].frame.flags, 0U);
+  CHECK_EQ(downlink_rx[0].frame.data, downlink_frame.data);
+
+  const auto uplink_rx = pair.host.take_uplink_audio_frames();
+  CHECK_EQ(uplink_rx.size(), 1U);
+  CHECK_EQ(uplink_rx[0].header.video_stream_id, 0U);
+  CHECK_EQ(uplink_rx[0].header.timestamp_us, 7777ULL);
+  CHECK_EQ(uplink_rx[0].frame.flags, deskmate::protocol::kAudioFlagUplinkMic);
+  CHECK_EQ(uplink_rx[0].frame.channels, 1U);
+  CHECK_EQ(uplink_rx[0].frame.sample_rate_hz, 48000U);
+  CHECK_EQ(uplink_rx[0].frame.data, mic_frame.data);
+
+  // Stray non-uplink audio packet sent to Host must be ignored.
+  const auto stray_payload = deskmate::protocol::encode_audio_payload(downlink_frame);
+  CHECK(stray_payload);
+  append_packet(pair.device_to_host, 0x88888888, 0, 999,
+                deskmate::protocol::MessageType::Audio, stray_payload.value());
+  pair.host.pump();
+  CHECK(!pair.host.is_terminal());
+  CHECK(pair.host.take_uplink_audio_frames().empty());
+}
+
+void test_uplink_audio_bounded_queue_drops_oldest_and_outranks_clipboard() {
+  using deskmate::protocol::AudioCodec;
+  using deskmate::protocol::AudioFrame;
+  using deskmate::protocol::AudioSendStatus;
+  using deskmate::protocol::ClipboardSendStatus;
+
+  HostSessionConfig host_cfg = default_host_config();
+  host_cfg.host_capabilities.input_capabilities =
+      deskmate::protocol::kInputCapClipboardSync |
+      deskmate::protocol::kInputCapMicUplink;
+  DeviceSessionConfig dev_cfg = default_device_config();
+  dev_cfg.supports_clipboard_sync = true;
+
+  SessionPair pair(host_cfg, dev_cfg);
+  drive_to_streaming_with_first_idr(pair);
+
+  // 1. Outbound bounded queue drop-oldest when USB write blocks.
+  pair.device_to_host.writes_until_block = 0;
+  const std::size_t total_queued = deskmate::protocol::kMaxQueuedAudioFrames + 5U;
+  for (std::size_t i = 0; i < total_queued; ++i) {
+    AudioFrame f{};
+    f.codec = AudioCodec::PcmS16Le;
+    f.channels = 1;
+    f.sample_rate_hz = 48000;
+    f.data = {static_cast<std::uint8_t>(i), 0x00, 0x01, 0x02};
+    CHECK_EQ(static_cast<int>(pair.device.send_uplink_audio_frame(f, 100ULL + i)),
+             static_cast<int>(AudioSendStatus::Sent));
+  }
+  CHECK_EQ(pair.device.pending_uplink_audio_packets(),
+           deskmate::protocol::kMaxQueuedAudioFrames);
+
+  // Unblock and deliver to Host.
+  pair.device_to_host.writes_until_block = std::numeric_limits<std::size_t>::max();
+  for (int i = 0; i < 6; ++i) {
+    pair.device.pump();
+    pair.host.pump();
+  }
+  CHECK_EQ(pair.device.pending_uplink_audio_packets(), 0U);
+  auto rx = pair.host.take_uplink_audio_frames();
+  CHECK_EQ(rx.size(), deskmate::protocol::kMaxQueuedAudioFrames);
+  // Oldest 5 (indices 0..4) must have been dropped; first remaining is 5.
+  for (std::size_t i = 0; i < rx.size(); ++i) {
+    CHECK_EQ(rx[i].frame.data[0], static_cast<std::uint8_t>(i + 5U));
+    CHECK_EQ(rx[i].header.timestamp_us, 100ULL + i + 5U);
+  }
+
+  // 2. Host inbound bounded queue also drops oldest when caller lags.
+  const std::size_t host_overflow = deskmate::protocol::kMaxQueuedAudioFrames + 4U;
+  for (std::size_t i = 0; i < host_overflow; ++i) {
+    AudioFrame f{};
+    f.codec = AudioCodec::PcmS16Le;
+    f.channels = 1;
+    f.sample_rate_hz = 48000;
+    f.data = {static_cast<std::uint8_t>(50U + i), 0x00};
+    CHECK_EQ(static_cast<int>(pair.device.send_uplink_audio_frame(f, 2000ULL + i)),
+             static_cast<int>(AudioSendStatus::Sent));
+    pair.device.pump();
+  }
+  pair.host.pump();
+  rx = pair.host.take_uplink_audio_frames();
+  CHECK_EQ(rx.size(), deskmate::protocol::kMaxQueuedAudioFrames);
+  for (std::size_t i = 0; i < rx.size(); ++i) {
+    CHECK_EQ(rx[i].frame.data[0], static_cast<std::uint8_t>(50U + 4U + i));
+  }
+
+  // 3. Priority order: Input/RequestIdr > Uplink Audio > ClipboardSync.
+  const std::string clip_text(
+      deskmate::protocol::kClipboardMaxChunkBytes * 2U + 50U, 'P');
+  CHECK_EQ(static_cast<int>(pair.device.send_clipboard_text(clip_text)),
+           static_cast<int>(ClipboardSendStatus::Sent));
+
+  AudioFrame priority_audio{};
+  priority_audio.codec = AudioCodec::PcmS16Le;
+  priority_audio.channels = 1;
+  priority_audio.sample_rate_hz = 48000;
+  priority_audio.data.assign(16, 0xAA);
+  CHECK_EQ(static_cast<int>(pair.device.send_uplink_audio_frame(priority_audio, 9001ULL)),
+           static_cast<int>(AudioSendStatus::Sent));
+  CHECK_EQ(static_cast<int>(pair.device.send_uplink_audio_frame(priority_audio, 9002ULL)),
+           static_cast<int>(AudioSendStatus::Sent));
+
+  InputEvent ev{};
+  ev.kind = InputKind::TouchDown;
+  ev.pointer_id = 1;
+  ev.x = 0.5F;
+  ev.y = 0.5F;
+  CHECK_EQ(static_cast<int>(pair.device.send_input(ev)),
+           static_cast<int>(SessionCommandStatus::Ok));
+  CHECK_EQ(static_cast<int>(pair.device.request_idr()),
+           static_cast<int>(SessionCommandStatus::Ok));
+
+  const std::size_t offset_before = pair.device_to_host.bytes().size();
+  pair.device.pump();
+
+  std::vector<std::pair<deskmate::protocol::MessageType, std::optional<ControlOpcode>>>
+      emitted;
+  std::size_t offset = offset_before;
+  while (offset + deskmate::protocol::kWireHeaderSize <=
+         pair.device_to_host.bytes().size()) {
+    const auto hdr = deskmate::protocol::decode_header(
+        std::span<const std::uint8_t>(pair.device_to_host.bytes()).subspan(offset));
+    CHECK(hdr);
+    offset += deskmate::protocol::kWireHeaderSize;
+    const auto payload = std::span<const std::uint8_t>(pair.device_to_host.bytes())
+                             .subspan(offset, hdr.value().payload_len);
+    offset += hdr.value().payload_len;
+    const auto msg_type = static_cast<deskmate::protocol::MessageType>(hdr.value().type);
+    std::optional<ControlOpcode> opcode;
+    if (msg_type == deskmate::protocol::MessageType::Control) {
+      const auto ctrl = deskmate::protocol::decode_control_payload(payload);
+      CHECK(ctrl);
+      opcode = ctrl.value().opcode;
+    }
+    emitted.emplace_back(msg_type, opcode);
+  }
+
+  CHECK(emitted.size() >= 5U);
+  CHECK(emitted[0].first == deskmate::protocol::MessageType::Input);
+  CHECK(emitted[1].first == deskmate::protocol::MessageType::Control);
+  CHECK(emitted[1].second == ControlOpcode::RequestIdr);
+  CHECK(emitted[2].first == deskmate::protocol::MessageType::Audio);
+  CHECK(emitted[3].first == deskmate::protocol::MessageType::Audio);
+  CHECK(emitted[4].first == deskmate::protocol::MessageType::Control);
+  CHECK(emitted[4].second == ControlOpcode::ClipboardSync);
+}
+
+void test_uplink_audio_and_v120_controls_drain_on_disconnect_pause_and_reconnect() {
+  using deskmate::protocol::AudioCodec;
+  using deskmate::protocol::AudioFrame;
+  using deskmate::protocol::AudioSendStatus;
+  using deskmate::protocol::ColorProfileMessage;
+  using deskmate::protocol::ColorProfileMode;
+  using deskmate::protocol::MicControlCommand;
+  using deskmate::protocol::MicControlMessage;
+
+  auto populate_host_queues = [](SessionPair& pair) {
+    AudioFrame f{};
+    f.codec = AudioCodec::PcmS16Le;
+    f.channels = 1;
+    f.sample_rate_hz = 48000;
+    f.data.assign(32, 0x42);
+    CHECK_EQ(static_cast<int>(pair.device.send_uplink_audio_frame(f, 1234ULL)),
+             static_cast<int>(AudioSendStatus::Sent));
+    CHECK_EQ(static_cast<int>(pair.device.send_color_profile(
+                 ColorProfileMessage{0, ColorProfileMode::DisplayP3, 0})),
+             static_cast<int>(SessionCommandStatus::Ok));
+    CHECK_EQ(static_cast<int>(pair.device.send_mic_control(
+                 MicControlMessage{MicControlCommand::Start, 0, 1, 48000})),
+             static_cast<int>(SessionCommandStatus::Ok));
+    pair.device.pump();
+    pair.host.pump();
+  };
+
+  // Case 1: Host request_disconnect() drains uplink audio and control queues.
+  {
+    SessionPair pair(default_host_config(), default_device_config());
+    drive_to_streaming_with_first_idr(pair);
+    populate_host_queues(pair);
+    pair.host.request_disconnect();
+    CHECK(pair.host.take_uplink_audio_frames().empty());
+    CHECK(pair.host.take_color_profile_messages().empty());
+    CHECK(pair.host.take_mic_control_messages().empty());
+  }
+
+  // Case 2: Host pause() drains buffered uplink audio and returns Paused to Device.
+  {
+    SessionPair pair(default_host_config(), default_device_config());
+    drive_to_streaming_with_first_idr(pair);
+    populate_host_queues(pair);
+    CHECK_EQ(static_cast<int>(pair.host.pause()),
+             static_cast<int>(SessionCommandStatus::Ok));
+    CHECK(pair.host.take_uplink_audio_frames().empty());
+    for (int i = 0; i < 4; ++i) {
+      pair.host.pump();
+      pair.device.pump();
+    }
+    AudioFrame f{};
+    f.codec = AudioCodec::PcmS16Le;
+    f.channels = 1;
+    f.sample_rate_hz = 48000;
+    f.data.assign(32, 0x42);
+    CHECK_EQ(static_cast<int>(pair.device.send_uplink_audio_frame(f, 5678ULL)),
+             static_cast<int>(AudioSendStatus::Paused));
+  }
+
+  // Case 3: Device request_reconnect() drops queued outbound uplink audio and clears queues.
+  {
+    SessionPair pair(default_host_config(), default_device_config());
+    drive_to_streaming_with_first_idr(pair);
+    pair.device_to_host.writes_until_block = 0;
+    AudioFrame f{};
+    f.codec = AudioCodec::PcmS16Le;
+    f.channels = 1;
+    f.sample_rate_hz = 48000;
+    f.data.assign(32, 0x42);
+    CHECK_EQ(static_cast<int>(pair.device.send_uplink_audio_frame(f, 7777ULL)),
+             static_cast<int>(AudioSendStatus::Sent));
+    CHECK_EQ(pair.device.pending_uplink_audio_packets(), 1U);
+    pair.device.request_reconnect();
+    CHECK_EQ(pair.device.pending_uplink_audio_packets(), 0U);
+    CHECK(pair.device.take_color_profile_messages().empty());
+    CHECK(pair.device.take_mic_control_messages().empty());
+  }
+
+  // Case 4: Host stop() drains everything.
+  {
+    SessionPair pair(default_host_config(), default_device_config());
+    drive_to_streaming_with_first_idr(pair);
+    populate_host_queues(pair);
+    pair.host.stop();
+    CHECK(pair.host.take_uplink_audio_frames().empty());
+    CHECK(pair.host.take_color_profile_messages().empty());
+    CHECK(pair.host.take_mic_control_messages().empty());
+  }
+}
+
+void test_v120_legacy_peer_downgrade_compatibility() {
+  // Legacy Host: does not advertise v1.20 capability bits.
+  {
+    HostSessionConfig host_cfg = default_host_config();
+    host_cfg.host_capabilities.input_capabilities =
+        deskmate::protocol::kInputCapHidKeyboard;
+    SessionPair pair(host_cfg, default_device_config());
+    drive_to_streaming_with_first_idr(pair);
+
+    const std::uint16_t caps = pair.device.host_capabilities().input_capabilities;
+    CHECK_EQ(static_cast<unsigned>(
+                 caps & (deskmate::protocol::kInputCapCanvasNativeTouch |
+                         deskmate::protocol::kInputCapColorProfile |
+                         deskmate::protocol::kInputCapMicUplink)),
+             0U);
+
+    // Unknown future control opcode (0x1B) or malformed 0x19/0x1A body must be
+    // discarded cleanly without terminating the active session.
+    ControlMessage unknown_ctrl{};
+    unknown_ctrl.opcode = static_cast<ControlOpcode>(0x1B);
+    unknown_ctrl.config_id = pair.host.negotiated_stream()->config_id;
+    unknown_ctrl.body = {0x01, 0x02};
+    std::vector<std::uint8_t> raw_ctrl(10 + unknown_ctrl.body.size(), 0);
+    raw_ctrl[0] = 0x1BU;
+    raw_ctrl[6] = static_cast<std::uint8_t>(unknown_ctrl.config_id & 0xFFU);
+    raw_ctrl[10] = 0x01U;
+    raw_ctrl[11] = 0x02U;
+    append_packet(pair.device_to_host, 0x88888888, 0, 200,
+                  deskmate::protocol::MessageType::Control, raw_ctrl);
+
+    ControlMessage bad_cp{};
+    bad_cp.opcode = ControlOpcode::SetColorProfile;
+    bad_cp.config_id = pair.host.negotiated_stream()->config_id;
+    bad_cp.body = {0x01, 0x00, 0x7F, 0x00};  // invalid color_mode 0x7F
+    const auto bad_cp_wire = deskmate::protocol::encode_control_payload(bad_cp);
+    CHECK(bad_cp_wire);
+    append_packet(pair.device_to_host, 0x88888888, 0, 201,
+                  deskmate::protocol::MessageType::Control, bad_cp_wire.value());
+
+    pair.host.pump();
+    CHECK(!pair.host.is_terminal());
+    CHECK(pair.host.take_color_profile_messages().empty());
+  }
+
+  // Legacy Client: omits kClientConfigFlagExtendedPrepare -> Host sends 9B STREAM_PREPARE.
+  {
+    HostSessionConfig host_cfg = default_host_config();
+    host_cfg.host_capabilities.input_capabilities =
+        deskmate::protocol::kInputCapCanvasNativeTouch |
+        deskmate::protocol::kInputCapColorProfile |
+        deskmate::protocol::kInputCapMicUplink;
+    BytePipe host_to_dev;
+    BytePipe dev_to_host;
+    DirectedIo host_io(dev_to_host, host_to_dev);
+    ManualClock clock;
+    HostSession host(host_io, clock, host_cfg);
+    host.start();
+
+    const auto caps =
+        deskmate::protocol::encode_capabilities(default_device_config().capabilities);
+    CHECK(caps);
+    ControlMessage legacy_hello{};
+    legacy_hello.opcode = ControlOpcode::ClientHello;
+    legacy_hello.proto_rev = deskmate::protocol::kProtocolRevision;
+    legacy_hello.config_id = 0;  // Legacy: no ExtendedPrepare flag.
+    legacy_hello.body = caps.value();
+    const auto hello_wire = deskmate::protocol::encode_control_payload(legacy_hello);
+    CHECK(hello_wire);
+    append_packet(dev_to_host, 0x11223344, 0, 1,
+                  deskmate::protocol::MessageType::Control, hello_wire.value());
+    host.pump();
+    CHECK_EQ(static_cast<int>(host.state()),
+             static_cast<int>(SessionState::AwaitingReady));
+    const auto controls = decode_controls(host_to_dev);
+    CHECK_EQ(controls.size(), 1U);
+    CHECK(controls[0].opcode == ControlOpcode::StreamPrepare);
+    CHECK_EQ(controls[0].body.size(), 9U);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -5100,6 +5596,16 @@ int main() {
        test_clipboard_sync_silent_downgrade_for_legacy_peers},
       {"device clipboard does not block input or request idr",
        test_device_clipboard_does_not_block_input_or_request_idr},
+      {"v120 capability advertisement color profile and mic control over session",
+       test_v120_capability_advertisement_color_profile_and_mic_control_over_session},
+      {"device to host uplink mic audio end to end and isolation",
+       test_device_to_host_uplink_mic_audio_end_to_end_and_isolation},
+      {"uplink audio bounded queue drops oldest and outranks clipboard",
+       test_uplink_audio_bounded_queue_drops_oldest_and_outranks_clipboard},
+      {"uplink audio and v120 controls drain on disconnect pause and reconnect",
+       test_uplink_audio_and_v120_controls_drain_on_disconnect_pause_and_reconnect},
+      {"v120 legacy peer downgrade compatibility",
+       test_v120_legacy_peer_downgrade_compatibility},
   };
   for (const auto& test : tests) {
     const int before = failures;

@@ -7,7 +7,7 @@ DeskMate 是 macOS / Windows Host 与 HarmonyOS NEXT / Android Client 之间的�
 - 显式小端序列化的 32 字节协议头与 V1 消息类型（Video / Audio / Input / Control / Clock）。
 - 流式拆包、粘包处理，以及在任何载荷分配前的头部与长度校验。
 - 视频分片重组（最多 64 片）、分片乱序补齐、帧序号不连续检测和 Recovery IDR 前缀。
-- 音频（48 kHz 立体声 S16LE PCM）、控制、输入与校时消息的非分片约束；未知顶层类型被明确拒绝并丢弃。
+- 双向音频路由（48 kHz S16LE PCM，支持 Host → Device 系统音频下行与 Device → Host 置位 `kAudioFlagUplinkMic` 的麦克风上行）、控制、输入与校时消息的非分片约束；未知顶层类型被明确拒绝并丢弃。
 - 基于 `ByteIo` 接缝的 Host/Device 控制回声与测试视频端到端契约测试。
 - Host/Device 从 `CLIENT_HELLO` 到 `STREAM_COMMITTED` 和首个匹配 Stream Epoch
   的 IDR 的两端握手状态机。
@@ -66,7 +66,7 @@ make test
 ./build/deskmate-scheduling-tests
 ```
 
-当前主机套件为协议 22 项、Session 85 项、调度 16 项，共 123 项；全部使用内存
+当前主机套件为协议 28 项、Session 106 项、调度 18 项，共 152 项；全部使用内存
 `ByteIo` 与 `ManualClock`，不依赖真实 sleep、USB 设备或编解码器。
 
 清理构建产物：
@@ -221,7 +221,7 @@ Session Nonce 与 Stream Epoch 的视频，并在首个 keyframe 前忽略 P 帧
 | `type` | 名称 | 支持状态 |
 | ---: | --- | --- |
 | `0x01` | Video | 支持；允许分片 |
-| `0x02` | Audio | 支持；不可分片，Session 级消息（`video_stream_id = 0`），8 字节小端音频头（`codec=1 PcmS16Le`、`channels`、`flags`、`sample_rate_hz`）+ PCM 数据（默认 48 kHz / 2ch / S16LE，10 ms = 1920 B） |
+| `0x02` | Audio | 支持；不可分片，Session 级消息（`video_stream_id = 0`），8 字节小端音频头（`codec=1 PcmS16Le`、`channels`、`flags`、`sample_rate_hz`）+ PCM 数据（下行默认 48 kHz / 2ch / S16LE，`flags = 0`；上行麦克风默认 48 kHz / 1ch / S16LE，`flags` 置位 `kAudioFlagUplinkMic = 0x0001`，有效标志掩码 `kAudioFlagValidMask = 0x0001`） |
 | `0x03` | Input | 支持；不可分片，需匹配非零 `video_stream_id` |
 | `0x04` | Control | 支持；不可分片 |
 | `0x05` | Clock | 支持；不可分片 |
@@ -247,7 +247,9 @@ Session Nonce 与 Stream Epoch 的视频，并在首个 keyframe 前忽略 P 帧
 `SET_STREAM_QUALITY=0x0D`（12 字节定长画质与最高码率上限热更新，响应置位 `kStreamQualityFlagAck=0x01`）、
 `TABLET_TARGET_INFO=0x0E`（12 字节定长，Host → Device 下发纯数位板模式映射目标物理显示器的像素宽高）、
 `TOUCH_BAR_*=0x10..0x17`（Touch Bar 状态与动作控制协议，保留 `0x0F`）、
-`CLIPBOARD_SYNC=0x18`（纯 USB 跨端 UTF-8 文本剪贴板同步分片与 ACK 确认，见下文）。
+`CLIPBOARD_SYNC=0x18`（纯 USB 跨端 UTF-8 文本剪贴板同步分片与 ACK 确认，见下文）、
+`MIC_CONTROL=0x19`（纯 USB 麦克风启停、静音与状态上报控制，8 字节定长小端载荷）、
+`SET_COLOR_PROFILE=0x1A`（8-bit / Display P3 色彩配置同步与 `v1.21.0` 前向兼容预留，4 字节定长小端载荷）。
 `CLIENT_HELLO` 与 `STREAM_PREPARE` 必须携带非零 `proto_rev`；单调递增检查属于
 Session 层，本实现的握手只接受与本地 `kProtocolRevision` 相同的修订。
 `CLIENT_HELLO` 的 `config_id` 低 8 位（`config_id & 0xFFU`，高 24 位保留为 `0`）用于携带可选的客户端系统平台标识 `ClientPlatform`，由 `HostSession::peer_platform()` 在收到 `CLIENT_HELLO` 后通过 `decode_client_platform(config_id)` 解析暴露（未定义值统一解码为 `Unknown`）：
@@ -291,7 +293,7 @@ Session 层，本实现的握手只接受与本地 `kProtocolRevision` 相同的
 | 7 | `refresh_hz`，LE `uint16` |
 | 9 | `host_os`（仅 13B 扩展），`uint8`：`0=Unknown`、`1=MacOS`、`2=Windows` |
 | 10 | `trackpad_backend`（仅 13B 扩展），`uint8`：`0=Unknown`、`1=NativeVirtualHID`、`2=QuartzCompatible`、`3=SimulatedPhysics` |
-| 11 | `input_capabilities`（仅 13B 扩展），LE `uint16`：`bit0` 标准 HID 键盘、`bit1` Consumer 多媒体键、`bit2` 独立触控板表面、`bit3` Touch Bar 控制协议（`0x10..0x17`，详见 `docs/touch-bar-design.md`）、`bit4` (`0x0010`) 镜像主屏模式（`MirrorDisplay`）、`bit5` (`0x0020`) 实时画质与码率控制（`SetStreamQuality`）、`bit6` (`0x0040`) 手写笔与数位板模式（`kInputCapStylusPen`）、`bit7` (`0x0080`) 跨端纯文本剪贴板同步（`kInputCapClipboardSync`） |
+| 11 | `input_capabilities`（仅 13B 扩展），LE `uint16`：`bit0` 标准 HID 键盘、`bit1` Consumer 多媒体键、`bit2` 独立触控板表面、`bit3` Touch Bar 控制协议（`0x10..0x17`，详见 `docs/touch-bar-design.md`）、`bit4` (`0x0010`) 镜像主屏模式（`MirrorDisplay`）、`bit5` (`0x0020`) 实时画质与码率控制（`SetStreamQuality`）、`bit6` (`0x0040`) 手写笔与数位板模式（`kInputCapStylusPen`）、`bit7` (`0x0080`) 跨端纯文本剪贴板同步（`kInputCapClipboardSync`）、`bit8` (`0x0100`) 画布原生触控手势透传（`kInputCapCanvasNativeTouch`）、`bit9` (`0x0200`) 8-bit / Display P3 色彩配置（`kInputCapColorProfile`）、`bit10` (`0x0400`) 纯 USB 麦克风上行（`kInputCapMicUplink`） |
 
 `SET_WORK_MODE` (`0x0C`) 的 body 固定为 2 字节，用于在不断开 USB/控制链路的前提下热切换工作模式（耗时 < 300 ms）：
 
@@ -341,7 +343,30 @@ Session 层，本实现的握手只接受与本地 `kProtocolRevision` 相同的
 
 - **双向能力协商**：仅当客户端在 `CLIENT_HELLO.config_id` 置位 `kClientConfigFlagClipboardSync (0x0200)` 且 Host 在 `HostCapabilities.input_capabilities` 置位 `kInputCapClipboardSync (0x0080)` 时，`clipboard_sync_negotiated()` 为 `true`；任一端未支持时静默降级跳过，不发送 `0x18`。
 - **重组与完整校验**：分片按 `chunk_index` 顺序重组，拒绝非法版本/非 0 保留位/越界分片数/错 `transfer_id`/乱序分片/长度不匹配；整条重组完成后校验 `fnv1a_32(text) == content_hash32` 与严格 RFC 3629 UTF-8 合法性，通过后投递并回发 1 个 `kClipboardFlagAck` 确认包。
-- **低优先级防阻塞调度**：Host 侧 `HostSendScheduler` 将 `0x18` 放入有界 `low_priority_` 队列（默认上限 36 片），仅在 `priority_`、`audio_`、`video_` 全空且无待恢复 `idr_request_` 时每轮 `pump()` 最多发送 1 片即让出调度；Device 侧 `EndpointCore` 将 `0x18` 放入有界 `low_priority_outbound_` 队列，仅在主 `outbound_`（含 Input / Heartbeat / RequestIdr / 常规 Control）清空后每次 `flush()` 最多发送 1 片即让出调度。
+- **低优先级防阻塞调度**：Host 侧 `HostSendScheduler` 将 `0x18` 放入有界 `low_priority_` 队列（默认上限 36 片），仅在 `priority_`、`audio_`、`video_` 全空且无待恢复 `idr_request_` 时每轮 `pump()` 最多发送 1 片即让出调度；Device 侧 `EndpointCore` 将 `0x18` 放入有界 `low_priority_outbound_` 队列，仅在主 `outbound_`（含 Input / Heartbeat / RequestIdr / 常规 Control）与 `audio_outbound_`（上行麦克风高优音频队列）全部清空后每次 `flush()` 最多发送 1 片即让出调度。
+
+`MIC_CONTROL` (`0x19`) 的 body 固定为 **8 字节**显式小端，用于双端同步纯 USB 麦克风启停、静音与端侧状态（配合 `DeviceSession::send_uplink_audio_frame()` 与 `HostSession::take_uplink_audio_frames()` 使用）：
+
+| 偏移 | 字段 | 编码 |
+| ---: | --- | --- |
+| 0 | `encoding_version` | `uint8`，当前为 `1` |
+| 1 | `command` | `uint8`：`1=Start`、`2=Stop`、`3=Mute`、`4=Unmute`、`5=StatusReport` |
+| 2 | `flags` | `uint8`：`bit0 (0x01)` Ack、`bit1 (0x02)` AEC/NS 启用、`bit2 (0x04)` 设备端麦克风权限被拒、`bit3 (0x08)` 桌面虚拟麦克风驱动未就绪 |
+| 3 | `channels` | `uint8`：仅允许 `1`（默认单声道）或 `2` |
+| 4 | `sample_rate_hz` | LE `uint32`，有效范围 `8000..192000`，默认 `48000` |
+
+上行音频通道复用 `MessageType::Audio (0x02)` 与 8 字节音频头：
+- `DeviceSession::send_uplink_audio_frame()` 自动置位 `AudioFrame::flags |= kAudioFlagUplinkMic (0x0001)` 并校验整包载荷不超过 `kMaxNonVideoPayload (4096)` 字节；数据进入 `EndpointCore::audio_outbound_` 有界高优队列（上限 `kMaxQueuedAudioFrames = 16`，队列满时丢弃最旧帧保实时低延迟），调度优先级严格低于主 `outbound_`（Control / Input / RequestIdr，不阻塞或反压视频恢复与反向输入）且严格高于 `low_priority_outbound_`（ClipboardSync）。
+- `HostSession::process_audio()` 校验 `kAudioFlagUplinkMic` 后存入有界 `received_uplink_audio_frames_` 队列（上限 `kMaxQueuedAudioFrames = 16`，满时丢旧帧）供宿主通过 `take_uplink_audio_frames()` 读取；在 `pause()`、`request_disconnect()`、`stop()`、终态失败与会话重置时彻底排空。`DeviceSession::process_audio()` 忽略携带 `kAudioFlagUplinkMic` 的包，`HostSession::send_audio_frame()` 拒绝携带 `kAudioFlagUplinkMic` 的下行帧，确保全双工双向音频严格隔离。
+
+`SET_COLOR_PROFILE` (`0x1A`) 的 body 固定为 **4 字节**显式小端，用于同步 8-bit 色彩空间与 Display P3 透传策略，并为 `v1.21.0` 保留前向兼容字段：
+
+| 偏移 | 字段 | 编码 |
+| ---: | --- | --- |
+| 0 | `encoding_version` | `uint8`，当前为 `1` |
+| 1 | `flags` | `uint8`：`bit0 (0x01)` Ack（`kColorProfileFlagAck`）、`bit1 (0x02)` 预留 `v1.21.0` 回退 8-bit 标记（`kColorProfileFlagFallback8Bit`）；解码端不得因出现未知保留 flag 位而拒收或断链 |
+| 2 | `color_mode` | `uint8`：`0=Auto`、`1=StandardSrgb`、`2=DisplayP3`，非法枚举值拒绝 |
+| 3 | `reserved` | `uint8`，编码默认 `0`；**前向兼容约定**：`v1.21.0` 将复用该字节为 `dynamic_range_mode`，因此 `decode_color_profile()` 严禁因第 3 字节非 `0` 而拒收或断开连接，须在 `ColorProfileMessage::reserved` 中原样透传 |
 
 `STREAM_COMMIT` 与 `STREAM_COMMITTED` 的 body 是 4 字节非零
 `video_stream_id`；包头 `video_stream_id` 必须与 body 相同。`PROTOCOL_ERROR`
@@ -362,7 +387,7 @@ Input body 固定为 28 字节，全部显式小端（包头 32 字节的 `Heade
 | ---: | --- | --- |
 | 0 | `kind` | `uint8`，`TOUCH_DOWN=1`、`TOUCH_MOVE=2`、`TOUCH_UP=3`、`TOUCH_CANCEL=4`、`SCROLL=5`、`KEY=6` |
 | 1 | `pointer_id` | `uint8` |
-| 2 | `flags` | `uint16`；触控共用：`0x0001` 主键按下、`0x0002` 多指帧、`0x0004` 帧提交、`0x0008` 独立触控板表面、`0x0F00` 触点数掩码；`KEY` 事件专属：`0x0001` KeyDown、`0x0002` KeyRepeat、`0x0004` Consumer Page (0x0C)、`0x0008` ReleaseAll、`0x00F0` 修饰键快照（Shift/Ctrl/Alt/Meta） |
+| 2 | `flags` | `uint16`；触控共用：`0x0001` 主键按下、`0x0002` 多指帧、`0x0004` 帧提交、`0x0008` 独立触控板表面、`0x0010` 触控板实体按压、`0x0020` 画布原生触控手势透传（`kInputFlagCanvasTouch`，与 `0x0F00` 互不冲突）、`0x0F00` 触点数掩码；`KEY` 事件专属：`0x0001` KeyDown、`0x0002` KeyRepeat、`0x0004` Consumer Page (0x0C)、`0x0008` ReleaseAll、`0x00F0` 修饰键快照（Shift/Ctrl/Alt/Meta） |
 | 4 | `x` | `float32`，副屏或触控板区域归一化坐标 `0..1` |
 | 8 | `y` | `float32`，副屏或触控板区域归一化坐标 `0..1` |
 | 12 | `dx` | `float32`，滚动增量（或触控板宽高比等元信息） |

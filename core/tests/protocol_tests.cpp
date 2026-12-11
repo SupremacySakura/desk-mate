@@ -1200,6 +1200,46 @@ void test_golden_vectors() {
         CHECK_EQ(chunk.value().content_hash32,
                  deskmate::protocol::fnv1a_32("Hi"));
         CHECK_EQ(chunk.value().utf8_chunk, std::string("Hi"));
+      } else if (fields[0] == "control_mic_control") {
+        const auto ctrl = deskmate::protocol::decode_control_payload(
+            events[0].payload);
+        CHECK(ctrl);
+        CHECK(ctrl.value().opcode ==
+              deskmate::protocol::ControlOpcode::MicControl);
+        CHECK(!deskmate::protocol::is_touch_bar_opcode(ctrl.value().opcode));
+        const auto mic = deskmate::protocol::decode_mic_control(ctrl.value().body);
+        CHECK(mic);
+        CHECK(mic.value().command ==
+              deskmate::protocol::MicControlCommand::Start);
+        CHECK_EQ(mic.value().flags,
+                 deskmate::protocol::kMicControlFlagAecNsEnabled);
+        CHECK_EQ(mic.value().channels, 1U);
+        CHECK_EQ(mic.value().sample_rate_hz, 48000U);
+      } else if (fields[0] == "control_set_color_profile") {
+        const auto ctrl = deskmate::protocol::decode_control_payload(
+            events[0].payload);
+        CHECK(ctrl);
+        CHECK(ctrl.value().opcode ==
+              deskmate::protocol::ControlOpcode::SetColorProfile);
+        CHECK(!deskmate::protocol::is_touch_bar_opcode(ctrl.value().opcode));
+        const auto cp = deskmate::protocol::decode_color_profile(ctrl.value().body);
+        CHECK(cp);
+        CHECK_EQ(cp.value().flags,
+                 static_cast<std::uint8_t>(
+                     deskmate::protocol::kColorProfileFlagAck |
+                     deskmate::protocol::kColorProfileFlagFallback8Bit));
+        CHECK(cp.value().color_mode ==
+              deskmate::protocol::ColorProfileMode::DisplayP3);
+        CHECK_EQ(cp.value().reserved, 5U);
+      } else if (fields[0] == "audio_uplink_mic") {
+        const auto audio = deskmate::protocol::decode_audio_payload(
+            events[0].payload);
+        CHECK(audio);
+        CHECK_EQ(audio.value().channels, 1U);
+        CHECK_EQ(audio.value().flags, deskmate::protocol::kAudioFlagUplinkMic);
+        CHECK_EQ(audio.value().sample_rate_hz, 48000U);
+        CHECK_EQ(audio.value().data,
+                 std::vector<std::uint8_t>({0x01, 0x02, 0x03, 0x04}));
       }
     } else if (expectation == "video") {
       CHECK(!decoder.failed());
@@ -1873,6 +1913,224 @@ void test_clipboard_sync_codec_utf8_and_reassembler() {
   }
 }
 
+void test_canvas_native_touch_color_profile_mic_control_and_uplink_audio() {
+  using namespace deskmate::protocol;
+
+  // 1. Canvas native touch capability & flag bitmask separation.
+  CHECK_EQ(kInputCapCanvasNativeTouch, 0x0100U);
+  CHECK_EQ(kInputFlagCanvasTouch, 0x0020U);
+  CHECK_EQ(static_cast<unsigned>(kInputFlagCanvasTouch &
+                                 kInputFlagContactCountMask),
+           0U);
+  CHECK_EQ(static_cast<unsigned>(
+               kInputFlagCanvasTouch &
+               (kInputFlagPrimaryButton | kInputFlagMultiTouchFrame |
+                kInputFlagFrameCommit | kInputFlagTrackpadSurface |
+                kInputFlagTrackpadButtonEvent)),
+           0U);
+
+  InputEvent canvas_ev{};
+  canvas_ev.kind = InputKind::TouchMove;
+  canvas_ev.pointer_id = 3;
+  canvas_ev.flags = static_cast<std::uint16_t>(
+      kInputFlagCanvasTouch | kInputFlagMultiTouchFrame | kInputFlagFrameCommit |
+      (2U << kInputFlagContactCountShift));
+  canvas_ev.x = 0.42F;
+  canvas_ev.y = 0.58F;
+  const auto canvas_enc = encode_input_payload(canvas_ev);
+  CHECK(canvas_enc);
+  const auto canvas_dec = decode_input_payload(canvas_enc.value());
+  CHECK(canvas_dec);
+  CHECK((canvas_dec.value().flags & kInputFlagCanvasTouch) != 0U);
+  CHECK_EQ((canvas_dec.value().flags & kInputFlagContactCountMask) >>
+               kInputFlagContactCountShift,
+           2);
+
+  // 2. 0x1A SetColorProfile codec, validation, and v1.21.0 forward compatibility.
+  CHECK_EQ(kInputCapColorProfile, 0x0200U);
+  CHECK_EQ(static_cast<unsigned>(ControlOpcode::SetColorProfile), 0x1AU);
+  CHECK(!is_touch_bar_opcode(ControlOpcode::SetColorProfile));
+  CHECK_EQ(color_profile_mode_name(ColorProfileMode::Auto),
+           std::string_view("auto"));
+  CHECK_EQ(color_profile_mode_name(ColorProfileMode::StandardSrgb),
+           std::string_view("standard_srgb"));
+  CHECK_EQ(color_profile_mode_name(ColorProfileMode::DisplayP3),
+           std::string_view("display_p3"));
+
+  for (const ColorProfileMode mode :
+       {ColorProfileMode::Auto, ColorProfileMode::StandardSrgb,
+        ColorProfileMode::DisplayP3}) {
+    const ColorProfileMessage msg{
+        static_cast<std::uint8_t>(kColorProfileFlagAck |
+                                  kColorProfileFlagFallback8Bit),
+        mode, 0};
+    const auto enc = encode_color_profile(msg);
+    CHECK(enc);
+    CHECK_EQ(enc.value().size(), 4U);
+    CHECK_EQ(enc.value()[0], kColorProfileEncodingVersion);
+    CHECK_EQ(enc.value()[3], 0U);
+    const auto dec = decode_color_profile(enc.value());
+    CHECK(dec);
+    CHECK(dec.value() == msg);
+
+    ControlMessage ctrl{};
+    ctrl.opcode = ControlOpcode::SetColorProfile;
+    ctrl.config_id = 1;
+    ctrl.body = enc.value();
+    const auto wire = encode_control_payload(ctrl);
+    CHECK(wire);
+    const auto ctrl_back = decode_control_payload(wire.value());
+    CHECK(ctrl_back);
+    CHECK(ctrl_back.value().opcode == ControlOpcode::SetColorProfile);
+  }
+
+  // Forward-compat: byte 3 (`reserved`, reused as `dynamic_range_mode` in v1.21.0)
+  // and unknown flag bits MUST NOT be rejected and MUST be preserved verbatim.
+  {
+    const std::array<std::uint8_t, 4> future_v121_body{
+        kColorProfileEncodingVersion,
+        static_cast<std::uint8_t>(kColorProfileFlagAck |
+                                  kColorProfileFlagFallback8Bit | 0x80U),
+        static_cast<std::uint8_t>(ColorProfileMode::DisplayP3),
+        0x07U};
+    const auto decoded = decode_color_profile(future_v121_body);
+    CHECK(decoded);
+    CHECK_EQ(decoded.value().flags,
+             static_cast<std::uint8_t>(kColorProfileFlagAck |
+                                       kColorProfileFlagFallback8Bit | 0x80U));
+    CHECK(decoded.value().color_mode == ColorProfileMode::DisplayP3);
+    CHECK_EQ(decoded.value().reserved, 0x07U);
+    const auto reencoded = encode_color_profile(decoded.value());
+    CHECK(reencoded);
+    CHECK_EQ(reencoded.value(),
+             std::vector<std::uint8_t>(future_v121_body.begin(),
+                                       future_v121_body.end()));
+  }
+
+  // Invalid color_mode / version / length rejections.
+  {
+    ColorProfileMessage bad_mode{};
+    bad_mode.color_mode = static_cast<ColorProfileMode>(3);
+    CHECK(!encode_color_profile(bad_mode));
+
+    CHECK(!decode_color_profile(std::array<std::uint8_t, 3>{1, 0, 0}));
+    CHECK(!decode_color_profile(std::array<std::uint8_t, 5>{1, 0, 0, 0, 0}));
+    CHECK(!decode_color_profile(std::array<std::uint8_t, 4>{2, 0, 0, 0}));
+    CHECK(!decode_color_profile(std::array<std::uint8_t, 4>{1, 0, 3, 0}));
+  }
+
+  // 3. 0x19 MicControl codec and validation.
+  CHECK_EQ(kInputCapMicUplink, 0x0400U);
+  CHECK_EQ(static_cast<unsigned>(ControlOpcode::MicControl), 0x19U);
+  CHECK(!is_touch_bar_opcode(ControlOpcode::MicControl));
+  CHECK_EQ(mic_control_command_name(MicControlCommand::Start),
+           std::string_view("start"));
+  CHECK_EQ(mic_control_command_name(MicControlCommand::Stop),
+           std::string_view("stop"));
+  CHECK_EQ(mic_control_command_name(MicControlCommand::Mute),
+           std::string_view("mute"));
+  CHECK_EQ(mic_control_command_name(MicControlCommand::Unmute),
+           std::string_view("unmute"));
+  CHECK_EQ(mic_control_command_name(MicControlCommand::StatusReport),
+           std::string_view("status_report"));
+
+  for (const MicControlCommand cmd :
+       {MicControlCommand::Start, MicControlCommand::Stop,
+        MicControlCommand::Mute, MicControlCommand::Unmute,
+        MicControlCommand::StatusReport}) {
+    const MicControlMessage msg{
+        cmd,
+        static_cast<std::uint8_t>(kMicControlFlagAck |
+                                  kMicControlFlagAecNsEnabled),
+        1, 48000};
+    const auto enc = encode_mic_control(msg);
+    CHECK(enc);
+    CHECK_EQ(enc.value().size(), 8U);
+    const auto dec = decode_mic_control(enc.value());
+    CHECK(dec);
+    CHECK(dec.value() == msg);
+
+    ControlMessage ctrl{};
+    ctrl.opcode = ControlOpcode::MicControl;
+    ctrl.config_id = 1;
+    ctrl.body = enc.value();
+    const auto wire = encode_control_payload(ctrl);
+    CHECK(wire);
+    const auto ctrl_back = decode_control_payload(wire.value());
+    CHECK(ctrl_back);
+    CHECK(ctrl_back.value().opcode == ControlOpcode::MicControl);
+  }
+  CHECK(encode_mic_control(
+      MicControlMessage{MicControlCommand::StatusReport,
+                        static_cast<std::uint8_t>(
+                            kMicControlFlagPermissionDenied |
+                            kMicControlFlagDriverUnavailable),
+                        2, 192000}));
+
+  // Reject invalid command / channels / sample_rate / version / length.
+  CHECK(!encode_mic_control(
+      MicControlMessage{static_cast<MicControlCommand>(0), 0, 1, 48000}));
+  CHECK(!encode_mic_control(
+      MicControlMessage{static_cast<MicControlCommand>(6), 0, 1, 48000}));
+  CHECK(!encode_mic_control(
+      MicControlMessage{MicControlCommand::Start, 0, 0, 48000}));
+  CHECK(!encode_mic_control(
+      MicControlMessage{MicControlCommand::Start, 0, 3, 48000}));
+  CHECK(!encode_mic_control(
+      MicControlMessage{MicControlCommand::Start, 0, 1, 7999}));
+  CHECK(!encode_mic_control(
+      MicControlMessage{MicControlCommand::Start, 0, 1, 192001}));
+
+  const auto valid_mic = encode_mic_control(MicControlMessage{}).value();
+  CHECK(!decode_mic_control(std::span<const std::uint8_t>(valid_mic).first(7)));
+  auto mic_9b = valid_mic;
+  mic_9b.push_back(0);
+  CHECK(!decode_mic_control(mic_9b));
+  auto bad_mic = valid_mic;
+  bad_mic[0] = 2;
+  CHECK(!decode_mic_control(bad_mic));
+  bad_mic = valid_mic;
+  bad_mic[1] = 0;
+  CHECK(!decode_mic_control(bad_mic));
+  bad_mic = valid_mic;
+  bad_mic[1] = 6;
+  CHECK(!decode_mic_control(bad_mic));
+  bad_mic = valid_mic;
+  bad_mic[3] = 3;
+  CHECK(!decode_mic_control(bad_mic));
+  bad_mic = valid_mic;
+  bad_mic[4] = 0x3F;
+  bad_mic[5] = 0x1F;
+  bad_mic[6] = 0x00;
+  bad_mic[7] = 0x00;  // 7999 Hz LE
+  CHECK(!decode_mic_control(bad_mic));
+
+  // 4. kAudioFlagUplinkMic encoding/decoding and unknown flag rejection.
+  CHECK_EQ(kAudioFlagUplinkMic, 0x0001U);
+  AudioFrame uplink{};
+  uplink.codec = AudioCodec::PcmS16Le;
+  uplink.channels = 1;
+  uplink.flags = kAudioFlagUplinkMic;
+  uplink.sample_rate_hz = 48000;
+  uplink.data.assign(960, 0x5A);  // 10 ms mono 48 kHz S16LE
+  const auto uplink_enc = encode_audio_payload(uplink);
+  CHECK(uplink_enc);
+  CHECK_EQ(uplink_enc.value().size(), kAudioPayloadHeaderSize + 960U);
+  const auto uplink_dec = decode_audio_payload(uplink_enc.value());
+  CHECK(uplink_dec);
+  CHECK_EQ(uplink_dec.value().flags, kAudioFlagUplinkMic);
+  CHECK_EQ(uplink_dec.value().channels, 1U);
+  CHECK_EQ(uplink_dec.value().sample_rate_hz, 48000U);
+  CHECK_EQ(uplink_dec.value().data, uplink.data);
+
+  AudioFrame bad_audio_flags = uplink;
+  bad_audio_flags.flags = 0x0002;
+  CHECK(!encode_audio_payload(bad_audio_flags));
+  auto bad_audio_wire = uplink_enc.value();
+  bad_audio_wire[2] = 0x02;
+  CHECK(!decode_audio_payload(bad_audio_wire));
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1925,6 +2183,8 @@ int main(int argc, char** argv) {
        test_pen_input_and_tablet_target_info_round_trip_and_validation},
       {"clipboard sync codec utf8 and reassembler",
        test_clipboard_sync_codec_utf8_and_reassembler},
+      {"canvas native touch color profile mic control and uplink audio",
+       test_canvas_native_touch_color_profile_mic_control_and_uplink_audio},
   };
 
   for (const auto& test : tests) {

@@ -617,6 +617,7 @@ class HostSession {
       bool keyframe);
   [[nodiscard]] AudioSendStatus send_audio_frame(const AudioFrame& frame,
                                                  std::uint64_t timestamp_us);
+  [[nodiscard]] std::vector<ReceivedAudioFrame> take_uplink_audio_frames();
   // Returns only events accepted while `Streaming` and while input injection is
   // permitted by the current Host state.
   [[nodiscard]] std::vector<InputEvent> take_input_events();
@@ -632,6 +633,14 @@ class HostSession {
   [[nodiscard]] bool clipboard_sync_negotiated() const;
   [[nodiscard]] ClipboardSendStatus send_clipboard_text(std::string_view utf8);
   [[nodiscard]] std::vector<ReceivedClipboardText> take_clipboard_texts();
+  [[nodiscard]] SessionCommandStatus send_color_profile(
+      const ColorProfileMessage& message);
+  [[nodiscard]] std::vector<ColorProfileMessage> take_color_profile_messages();
+  [[nodiscard]] ColorProfileMessage color_profile() const;
+  [[nodiscard]] std::uint64_t color_profile_revision() const;
+  [[nodiscard]] SessionCommandStatus send_mic_control(
+      const MicControlMessage& message);
+  [[nodiscard]] std::vector<MicControlMessage> take_mic_control_messages();
 
  private:
   struct Impl;
@@ -668,6 +677,9 @@ class DeviceSession {
   void stop();
   [[nodiscard]] std::vector<ReceivedVideoFrame> take_video_frames();
   [[nodiscard]] std::vector<ReceivedAudioFrame> take_audio_frames();
+  [[nodiscard]] AudioSendStatus send_uplink_audio_frame(
+      const AudioFrame& frame, std::uint64_t timestamp_us);
+  [[nodiscard]] std::size_t pending_uplink_audio_packets() const;
   [[nodiscard]] SessionCommandStatus send_input(const InputEvent& event);
   [[nodiscard]] SessionCommandStatus send_pen_input(const PenInputEvent& event);
   [[nodiscard]] SessionCommandStatus request_work_mode(WorkMode mode);
@@ -686,6 +698,14 @@ class DeviceSession {
   [[nodiscard]] bool clipboard_sync_negotiated() const;
   [[nodiscard]] ClipboardSendStatus send_clipboard_text(std::string_view utf8);
   [[nodiscard]] std::vector<ReceivedClipboardText> take_clipboard_texts();
+  [[nodiscard]] SessionCommandStatus send_color_profile(
+      const ColorProfileMessage& message);
+  [[nodiscard]] std::vector<ColorProfileMessage> take_color_profile_messages();
+  [[nodiscard]] ColorProfileMessage color_profile() const;
+  [[nodiscard]] std::uint64_t color_profile_revision() const;
+  [[nodiscard]] SessionCommandStatus send_mic_control(
+      const MicControlMessage& message);
+  [[nodiscard]] std::vector<MicControlMessage> take_mic_control_messages();
   [[nodiscard]] WorkMode work_mode() const;
   [[nodiscard]] HostCapabilities host_capabilities() const;
   [[nodiscard]] SessionCommandStatus request_idr();
