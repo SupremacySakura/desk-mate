@@ -83,5 +83,9 @@ final class NativeBridge {
     static native void touchFrame(long handle, boolean cancel, int count,
                                   int[] ids, float[] xs, float[] ys);
 
+    static native void touchFrameWithOptions(long handle, boolean cancel,
+                                             boolean canvasTouch, int count,
+                                             int[] ids, float[] xs, float[] ys);
+
     static native String snapshot(long handle);
 }

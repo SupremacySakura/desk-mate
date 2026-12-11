@@ -75,6 +75,7 @@ export struct SettingsView {
   @Prop pressureCurveConfig: PressureCurveConfig = createDefaultPressureCurveConfig();
   @Prop canvasGesturesEnabled: boolean = true;
   @Prop canvasGestureActivation: CanvasGestureActivationMode = 'stylus_window';
+  @Prop penOnlyMode: boolean = false;
   @Prop clipboardSyncReceive: boolean = true;
   @StorageProp(REDUCE_MOTION_STORAGE_KEY) private reduceMotion: boolean = false;
 
@@ -103,6 +104,7 @@ export struct SettingsView {
   onOpenPressureCurve: () => void = () => {};
   onToggleCanvasGesturesEnabled: (enabled: boolean) => void = () => {};
   onSelectCanvasGestureActivation: (mode: CanvasGestureActivationMode) => void = () => {};
+  onTogglePenOnlyMode: (enabled: boolean) => void = () => {};
   onToggleClipboardSyncReceive: (enabled: boolean) => void = () => {};
 
   private toggleMobileCategory(id: SettingsCategory): void {
@@ -1033,6 +1035,30 @@ export struct SettingsView {
             .selectedColor($r('app.color.dm_accent'))
             .accessibilityText('画布双指手势')
             .onChange((enabled: boolean) => this.onToggleCanvasGesturesEnabled(enabled))
+        }
+        .width('100%')
+        .padding({ left: 16, right: 16, top: 14, bottom: 14 })
+
+        Divider().color($r('app.color.dm_soft_hairline')).strokeWidth(0.8).margin({ left: 16, right: 16 })
+
+        Row({ space: 12 }) {
+          Column({ space: 3 }) {
+            Text('仅笔防误触')
+              .fontSize(14)
+              .fontWeight(FontWeight.Medium)
+              .fontColor($r('app.color.dm_ink'))
+            Text('扩展屏/镜像屏内彻底屏蔽单指触控，仅响应手写笔直画、双指画布手势与双/三指撤销重做；可在全屏 HUD 一键开关')
+              .fontSize(12)
+              .lineHeight(17.5)
+              .fontColor($r('app.color.dm_ink_secondary'))
+          }
+          .alignItems(HorizontalAlign.Start)
+          .layoutWeight(1)
+
+          Toggle({ type: ToggleType.Switch, isOn: this.penOnlyMode })
+            .selectedColor($r('app.color.dm_accent'))
+            .accessibilityText('仅笔防误触')
+            .onChange((enabled: boolean) => this.onTogglePenOnlyMode(enabled))
         }
         .width('100%')
         .padding({ left: 16, right: 16, top: 14, bottom: 14 })

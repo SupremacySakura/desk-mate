@@ -213,6 +213,7 @@ void test_live_engine_drawing_tablet_and_pen_flow() {
           deskmate::protocol::kInputCapHidKeyboard |
           deskmate::protocol::kInputCapMirrorDisplay |
           deskmate::protocol::kInputCapStylusPen |
+          deskmate::protocol::kInputCapCanvasNativeTouch |
           deskmate::protocol::kInputCapClipboardSync)};
 
   deskmate::protocol::HostSession host(host_io, clock, host_cfg);
@@ -248,11 +249,51 @@ void test_live_engine_drawing_tablet_and_pen_flow() {
 
   const auto initial_snap = engine.snapshot();
   CHECK(initial_snap.host_supports_stylus_pen);
+  CHECK(initial_snap.host_supports_canvas_native_touch);
   CHECK(initial_snap.host_supports_mirror_display);
   CHECK(initial_snap.host_supports_clipboard_sync);
   CHECK((initial_snap.input_capabilities &
          deskmate::protocol::kInputCapStylusPen) != 0U);
+  CHECK((initial_snap.input_capabilities &
+         deskmate::protocol::kInputCapCanvasNativeTouch) != 0U);
   CHECK(initial_snap.host_os == "macos");
+
+  // Verify ClientEngine touch_snapshot canvas_touch flag passthrough & legacy omission.
+  engine.set_viewport(1200, 800);
+  engine.set_touch_enabled(true);
+  const std::array<deskmate::platform::TouchSample, 2> canvas_samples{{
+      {10, 400.0F, 300.0F, true},
+      {11, 520.0F, 300.0F, true},
+  }};
+  engine.touch_snapshot(canvas_samples, false, true);
+  std::vector<deskmate::protocol::InputEvent> host_touches;
+  CHECK(pump_until(host, [&]() {
+    auto batch = host.take_input_events();
+    host_touches.insert(host_touches.end(), batch.begin(), batch.end());
+    return host_touches.size() >= 2;
+  }));
+  CHECK((host_touches[0].flags & deskmate::protocol::kInputFlagCanvasTouch) != 0U);
+  CHECK((host_touches[1].flags & deskmate::protocol::kInputFlagCanvasTouch) != 0U);
+  engine.touch_snapshot({}, false, true);
+  CHECK(pump_until(host, [&]() {
+    auto batch = host.take_input_events();
+    host_touches.insert(host_touches.end(), batch.begin(), batch.end());
+    return host_touches.size() >= 4;
+  }));
+  CHECK((host_touches[2].flags & deskmate::protocol::kInputFlagCanvasTouch) != 0U);
+  CHECK((host_touches[3].flags & deskmate::protocol::kInputFlagCanvasTouch) != 0U);
+
+  // Legacy path (canvas_touch=false) must omit kInputFlagCanvasTouch for backward compatibility.
+  engine.touch_snapshot(canvas_samples, false, false);
+  CHECK(pump_until(host, [&]() {
+    auto batch = host.take_input_events();
+    host_touches.insert(host_touches.end(), batch.begin(), batch.end());
+    return host_touches.size() >= 6;
+  }));
+  CHECK((host_touches[4].flags & deskmate::protocol::kInputFlagCanvasTouch) == 0U);
+  CHECK((host_touches[5].flags & deskmate::protocol::kInputFlagCanvasTouch) == 0U);
+  engine.touch_snapshot({}, true, false);
+  engine.set_touch_enabled(false);
 
   // Verify ClientEngine clipboard send validation and bidirectional UTF-8 flow.
   CHECK(engine.send_clipboard_text("") ==

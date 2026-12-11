@@ -17,6 +17,7 @@ export struct DisplayHudOverlay {
   @Prop isMirrorMode: boolean = false;
   @Prop hostSupportsMirrorDisplay: boolean = true;
   @Prop hostSupportsClipboardSync: boolean = false;
+  @Prop penOnlyMode: boolean = false;
   @Prop @Watch('onControlsExpandedChanged') controlsExpanded: boolean = false;
   @Prop @Watch('onBoundsChanged') showFps: boolean = false;
   @Prop rxFps: number = 0;
@@ -38,6 +39,7 @@ export struct DisplayHudOverlay {
   onSwitchToKeyboard: () => void = () => {};
   onToggleMirrorMode: () => void = () => {};
   onToggleOrientation: () => void = () => {};
+  onTogglePenOnlyMode: () => void = () => {};
   onToggleControls: () => void = () => {};
   onSendClipboard: (result: PasteButtonOnClickResult) => void = () => {};
 
@@ -199,12 +201,29 @@ export struct DisplayHudOverlay {
   @Builder
   private togglePillButton() {
     Button({ type: ButtonType.Normal }) {
-      StudioGlyph({
-        name: 'chevron-right',
-        glyphSize: 18,
-        color: '#F4F4F6'
-      })
-        .rotate({ angle: this.chevronRotationAngle() })
+      Stack({ alignContent: Alignment.Center }) {
+        StudioGlyph({
+          name: 'chevron-right',
+          glyphSize: 18,
+          color: '#F4F4F6'
+        })
+          .rotate({ angle: this.chevronRotationAngle() })
+
+        if (this.penOnlyMode && !this.controlsExpanded) {
+          Row() {
+            StudioGlyph({
+              name: 'edit',
+              glyphSize: 9,
+              color: '#93C5FD'
+            })
+          }
+          .position({ x: this.pillSize() - 13, y: this.pillSize() - 13 })
+          .opacity(0.78)
+          .hitTestBehavior(HitTestMode.None)
+        }
+      }
+      .width('100%')
+      .height('100%')
     }
     .width(this.pillSize())
     .height(this.pillSize())
@@ -271,6 +290,41 @@ export struct DisplayHudOverlay {
           this.finishDrag(0, 0);
         })
     )
+  }
+
+  @Builder
+  private penOnlyPillButton() {
+    Button({ type: ButtonType.Normal }) {
+      Row({ space: 4 }) {
+        StudioGlyph({
+          name: 'edit',
+          glyphSize: 15,
+          color: this.penOnlyMode ? '#60A5FA' : '#F4F4F6'
+        })
+        Text('仅笔防误触')
+          .fontSize(this.isPhone ? 12 : 12.5)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(this.penOnlyMode ? '#DBEAFE' : '#F4F4F6')
+      }
+      .alignItems(VerticalAlign.Center)
+    }
+    .height(this.pillSize())
+    .padding({ left: this.isPhone ? 11 : 13, right: this.isPhone ? 11 : 13 })
+    .backgroundColor(this.penOnlyMode ? '#BF16243A' : '#9914161A')
+    .backgroundBlurStyle(BlurStyle.BACKGROUND_THIN, {
+      colorMode: ThemeColorMode.DARK,
+      adaptiveColor: AdaptiveColor.DEFAULT,
+      scale: 0.85
+    })
+    .border({ width: 0.8, color: this.penOnlyMode ? '#7060A5FA' : '#29FFFFFF' })
+    .borderRadius(999)
+    .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+    .transition(this.hudControlTransition())
+    .accessibilityText(this.penOnlyMode ? '关闭仅笔防误触' : '开启仅笔防误触')
+    .onClick(() => {
+      this.wakeFromIdle();
+      this.onTogglePenOnlyMode();
+    })
   }
 
   @Builder
@@ -549,6 +603,7 @@ export struct DisplayHudOverlay {
               this.orientationPillButton()
             }
             this.keyboardPillButton()
+            this.penOnlyPillButton()
             if (this.hostSupportsClipboardSync) {
               this.clipboardPillButton()
             }
@@ -558,6 +613,7 @@ export struct DisplayHudOverlay {
             if (this.hostSupportsClipboardSync) {
               this.clipboardPillButton()
             }
+            this.penOnlyPillButton()
             this.keyboardPillButton()
             if (!this.isMirrorMode) {
               this.orientationPillButton()

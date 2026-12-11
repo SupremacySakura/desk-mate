@@ -2105,8 +2105,12 @@ final class DrawingTabletView extends FrameLayout {
             if (PenInputRouter.hasStylusPointer(event)) {
                 penRouter.handleTouchEvent(
                     nativeHandle, event, targetSurfaceRect(), true, this::onPenFeedback);
+                gestureRecognizer.recordStylusActivity(
+                    SystemClock.uptimeMillis(),
+                    penRouter.getLastNormXOrNegative(),
+                    penRouter.getLastNormYOrNegative());
                 if (penRouter.isPenDown()) {
-                    gestureRecognizer.reset(true, gestureListener);
+                    gestureRecognizer.notifyPenTipDown(gestureListener);
                 }
                 return true;
             }

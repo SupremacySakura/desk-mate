@@ -20,6 +20,7 @@ export const TP_FLAG_MULTI_TOUCH: number = 0x0002;
 export const TP_FLAG_FRAME_COMMIT: number = 0x0004;
 export const TP_FLAG_SURFACE: number = 0x0008;
 export const TP_FLAG_BUTTON_EVENT: number = 0x0010;
+export const TP_FLAG_CANVAS_TOUCH: number = 0x0020;
 export const TP_FLAG_COUNT_SHIFT: number = 8;
 
 export type KeyboardOsLayout = 'macos' | 'windows';

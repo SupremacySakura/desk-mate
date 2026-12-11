@@ -523,24 +523,23 @@ Java_dev_deskmate_client_NativeBridge_touch(JNIEnv*, jobject, jlong handle,
   }
 }
 
-JNIEXPORT void JNICALL
-Java_dev_deskmate_client_NativeBridge_touchFrame(JNIEnv* env, jobject,
-                                                 jlong handle, jboolean cancel,
-                                                 jint count, jintArray ids,
-                                                 jfloatArray xs,
-                                                 jfloatArray ys) {
+namespace {
+
+void submit_touch_frame(JNIEnv* env, jlong handle, jboolean cancel,
+                        bool canvas_touch, jint count, jintArray ids,
+                        jfloatArray xs, jfloatArray ys) {
   auto* engine = from_handle(handle);
   if (engine == nullptr) {
     return;
   }
   if (cancel == JNI_TRUE) {
-    engine->touch_snapshot({}, true);
+    engine->touch_snapshot({}, true, canvas_touch);
     return;
   }
   if (count <= 0) {
     // Releasing the final contact notifies TouchTracker so the pointer-up
     // frame is transmitted instead of silently dropped.
-    engine->touch_snapshot({}, false);
+    engine->touch_snapshot({}, false, canvas_touch);
     return;
   }
   if (ids == nullptr || xs == nullptr || ys == nullptr ||
@@ -572,7 +571,7 @@ Java_dev_deskmate_client_NativeBridge_touchFrame(JNIEnv* env, jobject,
     engine->touch_snapshot(
         std::span<const deskmate::platform::TouchSample>(
             samples.data(), static_cast<std::size_t>(count)),
-        false);
+        false, canvas_touch);
     return;
   }
 
@@ -595,7 +594,26 @@ Java_dev_deskmate_client_NativeBridge_touchFrame(JNIEnv* env, jobject,
         true,
     };
   }
-  engine->touch_snapshot(samples, false);
+  engine->touch_snapshot(samples, false, canvas_touch);
+}
+
+}  // namespace
+
+JNIEXPORT void JNICALL
+Java_dev_deskmate_client_NativeBridge_touchFrame(JNIEnv* env, jobject,
+                                                 jlong handle, jboolean cancel,
+                                                 jint count, jintArray ids,
+                                                 jfloatArray xs,
+                                                 jfloatArray ys) {
+  submit_touch_frame(env, handle, cancel, false, count, ids, xs, ys);
+}
+
+JNIEXPORT void JNICALL
+Java_dev_deskmate_client_NativeBridge_touchFrameWithOptions(
+    JNIEnv* env, jobject, jlong handle, jboolean cancel, jboolean canvasTouch,
+    jint count, jintArray ids, jfloatArray xs, jfloatArray ys) {
+  submit_touch_frame(env, handle, cancel, canvasTouch == JNI_TRUE, count, ids,
+                     xs, ys);
 }
 
 JNIEXPORT jstring JNICALL
@@ -661,6 +679,8 @@ Java_dev_deskmate_client_NativeBridge_snapshot(JNIEnv* env, jobject,
                          snapshot.host_supports_stream_quality);
   append_json_bool_field(json, "hostSupportsStylusPen",
                          snapshot.host_supports_stylus_pen);
+  append_json_bool_field(json, "hostSupportsCanvasNativeTouch",
+                         snapshot.host_supports_canvas_native_touch);
   append_json_bool_field(json, "hostSupportsClipboardSync",
                          snapshot.host_supports_clipboard_sync);
   append_json_u64_field(json, "tabletTargetWidth", snapshot.tablet_target_width);

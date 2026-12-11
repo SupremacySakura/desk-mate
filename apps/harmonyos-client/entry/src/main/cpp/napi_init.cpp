@@ -4,6 +4,7 @@
 #include "napi/native_api.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -263,21 +264,49 @@ void DispatchTouchEvent(OH_NativeXComponent *component, void *window)
     }
 
     // Stylus events are handled in ArkTS PenInputRouter (with pressure/tilt/hover).
-    // Reject finger/palm touches during pen tipDown; during hover or 150ms post-pen
+    // Reject finger/palm touches during pen tipDown; during hover or 450ms post-pen
     // window, block single-finger palm contacts while permitting multi-finger gestures.
-    OH_NativeXComponent_TouchPointToolType tool_type = OH_NATIVEXCOMPONENT_TOOL_TYPE_UNKNOWN;
-    if (OH_NativeXComponent_GetTouchPointToolType(component, 0, &tool_type) ==
-            OH_NATIVEXCOMPONENT_RESULT_SUCCESS &&
-        (tool_type == OH_NATIVEXCOMPONENT_TOOL_TYPE_PEN ||
-         tool_type == OH_NATIVEXCOMPONENT_TOOL_TYPE_RUBBER)) {
+    // Scan every touch point (not just index 0) so co-existing palm + pen never misroutes.
+    const std::uint32_t raw_count = std::min<std::uint32_t>(
+        event.numPoints, OH_NATIVE_XCOMPONENT_MAX_TOUCH_POINTS_NUMBER);
+    std::array<bool, OH_NATIVE_XCOMPONENT_MAX_TOUCH_POINTS_NUMBER> is_stylus_point{};
+    std::uint32_t non_stylus_count = 0;
+    bool has_stylus_point = false;
+    if (raw_count > 0) {
+        for (std::uint32_t i = 0; i < raw_count; ++i) {
+            OH_NativeXComponent_TouchPointToolType pt_tool = OH_NATIVEXCOMPONENT_TOOL_TYPE_UNKNOWN;
+            const bool is_pen =
+                OH_NativeXComponent_GetTouchPointToolType(component, i, &pt_tool) ==
+                    OH_NATIVEXCOMPONENT_RESULT_SUCCESS &&
+                (pt_tool == OH_NATIVEXCOMPONENT_TOOL_TYPE_PEN ||
+                 pt_tool == OH_NATIVEXCOMPONENT_TOOL_TYPE_RUBBER);
+            is_stylus_point[i] = is_pen;
+            if (is_pen) {
+                has_stylus_point = true;
+                if (event.touchPoints[i].id == event.id) {
+                    return;
+                }
+            } else {
+                ++non_stylus_count;
+            }
+        }
+        if (has_stylus_point && non_stylus_count == 0) {
+            return;
+        }
+    } else {
+        OH_NativeXComponent_TouchPointToolType tool_type = OH_NATIVEXCOMPONENT_TOOL_TYPE_UNKNOWN;
+        if (OH_NativeXComponent_GetTouchPointToolType(component, 0, &tool_type) ==
+                OH_NATIVEXCOMPONENT_RESULT_SUCCESS &&
+            (tool_type == OH_NATIVEXCOMPONENT_TOOL_TYPE_PEN ||
+             tool_type == OH_NATIVEXCOMPONENT_TOOL_TYPE_RUBBER)) {
+            return;
+        }
+        non_stylus_count = 1U;
+    }
+    if (g_pen_tip_down.load(std::memory_order_acquire) || has_stylus_point) {
         return;
     }
-    if (g_pen_tip_down.load(std::memory_order_acquire)) {
-        return;
-    }
-    const std::uint32_t pointer_count =
-        event.numPoints > 0 ? event.numPoints : 1U;
-    if (pointer_count <= 1U &&
+    if (non_stylus_count <= 1U &&
         (g_pen_active.load(std::memory_order_acquire) ||
          MonotonicNowNs() < g_pen_suppress_touch_until_ns.load(std::memory_order_acquire))) {
         ReleaseActiveNativeTouchesIfNeeded();
@@ -320,11 +349,12 @@ void DispatchTouchEvent(OH_NativeXComponent *component, void *window)
                 bool pressed;
             };
             std::vector<RawPoint> points;
-            const std::uint32_t count = std::min<std::uint32_t>(
-                event.numPoints, OH_NATIVE_XCOMPONENT_MAX_TOUCH_POINTS_NUMBER);
-            if (count > 0) {
-                points.reserve(count);
-                for (std::uint32_t i = 0; i < count; ++i) {
+            if (raw_count > 0) {
+                points.reserve(non_stylus_count);
+                for (std::uint32_t i = 0; i < raw_count; ++i) {
+                    if (is_stylus_point[i]) {
+                        continue;
+                    }
                     const auto &tp = event.touchPoints[i];
                     points.push_back(RawPoint{tp.id, tp.x, tp.y, tp.type, tp.isPressed});
                 }
@@ -678,7 +708,7 @@ napi_value SendPenInput(napi_env env, napi_callback_info info)
     g_pen_tip_down.store(tip_down_phase, std::memory_order_release);
     g_pen_active.store(active_phase, std::memory_order_release);
     g_pen_suppress_touch_until_ns.store(
-        MonotonicNowNs() + 150'000'000LL, std::memory_order_release);
+        MonotonicNowNs() + 450'000'000LL, std::memory_order_release);
     if (active_phase) {
         std::vector<QueuedNativeTouch> cancel_touches;
         {

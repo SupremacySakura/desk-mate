@@ -1,7 +1,7 @@
 package dev.deskmate.client;
 
 /**
- * Pure Java math, active-rect mapping, flag builder, and 150 ms palm-rejection
+ * Pure Java math, active-rect mapping, flag builder, and 450 ms palm-rejection
  * state machine for stylus routing (kept free of android.* imports so JDK unit
  * tests can verify it directly).
  */
@@ -14,6 +14,12 @@ final class PenRoutingLogic {
     static final int PEN_PHASE_UP = 6;
     static final int PEN_PHASE_CANCEL = 7;
 
+    static final int TOOL_TYPE_UNKNOWN = 0;
+    static final int TOOL_TYPE_FINGER = 1;
+    static final int TOOL_TYPE_STYLUS = 2;
+    static final int TOOL_TYPE_MOUSE = 3;
+    static final int TOOL_TYPE_ERASER = 4;
+
     static final int PEN_FLAG_IN_RANGE = 0x0001;
     static final int PEN_FLAG_TIP_DOWN = 0x0002;
     static final int PEN_FLAG_BARREL_PRIMARY = 0x0004;
@@ -21,7 +27,7 @@ final class PenRoutingLogic {
     static final int PEN_FLAG_ERASER = 0x0010;
     static final int PEN_FLAG_DRAWING_TABLET_SURFACE = 0x0020;
 
-    static final long PALM_REJECTION_WINDOW_MS = 150L;
+    static final long PALM_REJECTION_WINDOW_MS = 450L;
     static final float UP_JUMP_THRESHOLD_NORM = 0.08f;
     static final float UP_ORIGIN_SNAP_THRESHOLD_NORM = 0.02f;
     static final float ORIGIN_EPS_NORM = 1e-4f;
@@ -96,6 +102,34 @@ final class PenRoutingLogic {
     private boolean softwareEraser;
     private boolean softwareBarrelSecondary;
     private final PressureCurve pressureCurve = new PressureCurve();
+
+    static boolean isStylusToolType(int toolType) {
+        return toolType == TOOL_TYPE_STYLUS || toolType == TOOL_TYPE_ERASER;
+    }
+
+    /**
+     * Selects the active stylus pointer index from a MotionEvent-style pointer list,
+     * prioritizing actionIndex on pointer down/up transitions so co-existing palm
+     * contacts never hijack pointer 0.
+     */
+    static int selectStylusPointerIndex(
+            boolean prioritizeActionIndex, int actionIndex, int[] toolTypes) {
+        if (toolTypes == null || toolTypes.length == 0) {
+            return -1;
+        }
+        if (prioritizeActionIndex
+                && actionIndex >= 0
+                && actionIndex < toolTypes.length
+                && isStylusToolType(toolTypes[actionIndex])) {
+            return actionIndex;
+        }
+        for (int i = 0; i < toolTypes.length; ++i) {
+            if (isStylusToolType(toolTypes[i])) {
+                return i;
+            }
+        }
+        return -1;
+    }
 
     static float clamp01(float value) {
         if (!Float.isFinite(value)) {
@@ -264,6 +298,14 @@ final class PenRoutingLogic {
         this.hasValidLastNorm = true;
     }
 
+    float getLastNormXOrNegative() {
+        return hasValidLastNorm ? lastNormX : -1f;
+    }
+
+    float getLastNormYOrNegative() {
+        return hasValidLastNorm ? lastNormY : -1f;
+    }
+
     static ResolvedNorm resolvePenPhaseNorm(
             int phase,
             float rawNx,
@@ -337,6 +379,8 @@ final class PenRoutingLogic {
             case PEN_PHASE_HOVER_MOVE:
                 penInRange = true;
                 penDown = false;
+                // Continuously refresh post-hover protection while stylus remains in range.
+                lastPenInactiveAtMs = nowMs;
                 lastPenActivityAtMs = nowMs;
                 break;
             case PEN_PHASE_DOWN:
@@ -349,7 +393,7 @@ final class PenRoutingLogic {
                 // Release penInRange on UP so fast stylus lift that skips HOVER_EXIT
                 // cannot lock finger touch forever; if stylus remains hovering,
                 // Android immediately emits HOVER_ENTER/HOVER_MOVE to restore it,
-                // while lastPenInactiveAtMs holds palm rejection for 150 ms.
+                // while lastPenInactiveAtMs holds palm rejection for 450 ms.
                 penDown = false;
                 penInRange = false;
                 lastPenInactiveAtMs = nowMs;

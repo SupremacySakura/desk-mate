@@ -134,13 +134,15 @@ public final class DrawingTabletLogicTest {
         router.onPenPhaseTransition(PenRoutingLogic.PEN_PHASE_UP, 1050L);
         check(!router.isPenDown(), "up -> !penDown");
         check(router.shouldSuppressFingerTouch(1100L), "50ms after up still suppresses");
-        check(router.shouldSuppressFingerTouch(1199L), "149ms after up still suppresses");
-        check(!router.shouldSuppressFingerTouch(1200L), "150ms after up releases palm rejection");
+        check(router.shouldSuppressFingerTouch(1499L), "449ms after up still suppresses");
+        check(!router.shouldSuppressFingerTouch(1500L), "450ms after up releases palm rejection");
 
         router.onPenPhaseTransition(PenRoutingLogic.PEN_PHASE_HOVER_ENTER, 1300L);
-        router.onPenPhaseTransition(PenRoutingLogic.PEN_PHASE_HOVER_EXIT, 1310L);
-        check(router.shouldSuppressFingerTouch(1400L), "90ms after hover exit suppresses");
-        check(!router.shouldSuppressFingerTouch(1460L), "150ms after hover exit releases");
+        router.onPenPhaseTransition(PenRoutingLogic.PEN_PHASE_HOVER_MOVE, 1350L);
+        check(router.shouldSuppressFingerTouch(1355L), "hover move refreshes suppression");
+        router.onPenPhaseTransition(PenRoutingLogic.PEN_PHASE_HOVER_EXIT, 1360L);
+        check(router.shouldSuppressFingerTouch(1809L), "449ms after hover exit suppresses");
+        check(!router.shouldSuppressFingerTouch(1810L), "450ms after hover exit releases");
 
         router.onPenPhaseTransition(PenRoutingLogic.PEN_PHASE_DOWN, 1500L);
         router.resetState();

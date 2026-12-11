@@ -81,7 +81,7 @@ class ClientEngine {
   // snapshot, so sending one pointer at a time would report the other contacts
   // as released.
   void touch_snapshot(std::span<const deskmate::platform::TouchSample> samples,
-                      bool cancel);
+                      bool cancel, bool canvas_touch = false);
   void touch_down(int pointer_id, float x, float y);
   void touch_move(int pointer_id, float x, float y);
   void touch_up(int pointer_id, float x, float y);
@@ -127,6 +127,7 @@ class ClientEngine {
     bool host_supports_mirror_display{false};
     bool host_supports_stream_quality{false};
     bool host_supports_stylus_pen{false};
+    bool host_supports_canvas_native_touch{false};
     bool host_supports_clipboard_sync{false};
     std::uint32_t tablet_target_width{0};
     std::uint32_t tablet_target_height{0};

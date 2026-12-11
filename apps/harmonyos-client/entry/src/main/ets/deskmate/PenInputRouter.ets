@@ -19,7 +19,8 @@ export const PEN_FLAG_BARREL_SECONDARY: number = 0x0008;
 export const PEN_FLAG_ERASER: number = 0x0010;
 export const PEN_FLAG_DRAWING_TABLET_SURFACE: number = 0x0020;
 
-// 150 ms 防误触防抖状态机在 native 层（napi_init.cpp）执行，此处仅导出笔事件路由。
+// 450 ms 防误触防抖状态机在 native 层（napi_init.cpp）执行，此处提供笔触点精确筛选与路由。
+export const PEN_PALM_REJECTION_WINDOW_MS: number = 450;
 
 export interface PenSurfaceRect {
   leftVp: number;
@@ -139,6 +140,70 @@ export function resolvePenPhaseNorm(
   return { nx: clampedX, ny: clampedY, reusedLast: false };
 }
 
+/**
+ * Selects the active stylus TouchObject when palm/finger and stylus points
+ * coexist in the same TouchEvent. Never blindly picks touches[0] without
+ * excluding known non-stylus contacts or prioritizing changedTouches.
+ */
+export function selectStylusTouchPoint(
+  changedTouches: Array<TouchObject> | undefined,
+  touches: Array<TouchObject> | undefined,
+  targetType: TouchType,
+  activeStylusTouchId: number,
+  knownNonStylusIds: Set<number>
+): TouchObject | undefined {
+  if (activeStylusTouchId >= 0) {
+    if (changedTouches !== undefined) {
+      for (let i: number = 0; i < changedTouches.length; i++) {
+        if (changedTouches[i].id === activeStylusTouchId) {
+          return changedTouches[i];
+        }
+      }
+    }
+    if (touches !== undefined) {
+      for (let i: number = 0; i < touches.length; i++) {
+        if (touches[i].id === activeStylusTouchId) {
+          return touches[i];
+        }
+      }
+    }
+  }
+
+  if (changedTouches !== undefined && changedTouches.length > 0) {
+    for (let i: number = 0; i < changedTouches.length; i++) {
+      const pt: TouchObject = changedTouches[i];
+      if (!knownNonStylusIds.has(pt.id) && (pt.type === targetType || pt.type === undefined)) {
+        return pt;
+      }
+    }
+    for (let i: number = 0; i < changedTouches.length; i++) {
+      const pt: TouchObject = changedTouches[i];
+      if (!knownNonStylusIds.has(pt.id)) {
+        return pt;
+      }
+    }
+    if (targetType === TouchType.Down) {
+      return changedTouches[0];
+    }
+  }
+
+  if (touches !== undefined && touches.length > 0) {
+    for (let i: number = 0; i < touches.length; i++) {
+      const pt: TouchObject = touches[i];
+      if (!knownNonStylusIds.has(pt.id) && (pt.type === targetType || pt.type === undefined)) {
+        return pt;
+      }
+    }
+    for (let i: number = 0; i < touches.length; i++) {
+      const pt: TouchObject = touches[i];
+      if (!knownNonStylusIds.has(pt.id)) {
+        return pt;
+      }
+    }
+  }
+  return undefined;
+}
+
 export class PenInputRouter {
   private penInRange: boolean = false;
   private penDown: boolean = false;
@@ -147,6 +212,8 @@ export class PenInputRouter {
   private lastNormX: number = 0.5;
   private lastNormY: number = 0.5;
   private hasValidLastNorm: boolean = false;
+  private activeStylusTouchId: number = -1;
+  private knownNonStylusTouchIds: Set<number> = new Set<number>();
   private softwareEraser: boolean = false;
   private softwareBarrelSecondary: boolean = false;
   private pressureCurve: PressureCurve = new PressureCurve();
@@ -195,9 +262,52 @@ export class PenInputRouter {
     return this.lastStylusActivityMs;
   }
 
+  getActiveStylusTouchId(): number {
+    return this.activeStylusTouchId;
+  }
+
+  getLastNormX(): number {
+    return this.hasValidLastNorm ? this.lastNormX : -1;
+  }
+
+  getLastNormY(): number {
+    return this.hasValidLastNorm ? this.lastNormY : -1;
+  }
+
   clearStylusActivity(): void {
     this.lastPenInactiveAtMs = -1;
     this.lastStylusActivityMs = -1;
+    this.activeStylusTouchId = -1;
+    this.knownNonStylusTouchIds.clear();
+  }
+
+  noteNonStylusTouchEvent(event: TouchEvent): void {
+    if (isStylusSourceTool(event.sourceTool)) {
+      return;
+    }
+    if (event.type === TouchType.Cancel) {
+      this.knownNonStylusTouchIds.clear();
+      return;
+    }
+    const handleList = (list: Array<TouchObject> | undefined, allowDefaultLift: boolean) => {
+      if (list === undefined) {
+        return;
+      }
+      for (let i: number = 0; i < list.length; i++) {
+        const pt: TouchObject = list[i];
+        if (pt.id === this.activeStylusTouchId) {
+          continue;
+        }
+        const ptType: TouchType = pt.type !== undefined ? pt.type : (allowDefaultLift ? event.type : TouchType.Move);
+        if (ptType === TouchType.Up || ptType === TouchType.Cancel) {
+          this.knownNonStylusTouchIds.delete(pt.id);
+        } else {
+          this.knownNonStylusTouchIds.add(pt.id);
+        }
+      }
+    };
+    handleList(event.changedTouches, true);
+    handleList(event.touches, false);
   }
 
   handleTouchEvent(
@@ -207,6 +317,7 @@ export class PenInputRouter {
     onFeedback?: (fb: PenVisualFeedback) => void
   ): boolean {
     if (!isStylusSourceTool(event.sourceTool)) {
+      this.noteNonStylusTouchEvent(event);
       return false;
     }
     if (surfaceRect.widthVp <= 0 || surfaceRect.heightVp <= 0) {
@@ -226,14 +337,26 @@ export class PenInputRouter {
 
     let rawNx: number = this.lastNormX;
     let rawNy: number = this.lastNormY;
+    let matchedTouchId: number = -1;
     if (phase !== PEN_PHASE_CANCEL) {
-      const touches: Array<TouchObject> = event.touches;
-      if (touches === undefined || touches.length === 0) {
+      const primary: TouchObject | undefined = selectStylusTouchPoint(
+        event.changedTouches,
+        event.touches,
+        event.type,
+        this.activeStylusTouchId,
+        this.knownNonStylusTouchIds
+      );
+      if (primary === undefined) {
+        // Event carried no matching stylus touch point; do not misroute finger/palm coords as pen.
         return true;
       }
-      const primary: TouchObject = touches[0];
+      matchedTouchId = primary.id;
+      this.activeStylusTouchId = matchedTouchId;
+      this.knownNonStylusTouchIds.delete(matchedTouchId);
       rawNx = clamp01((primary.x - surfaceRect.leftVp) / surfaceRect.widthVp);
       rawNy = clamp01((primary.y - surfaceRect.topVp) / surfaceRect.heightVp);
+    } else {
+      this.activeStylusTouchId = -1;
     }
 
     const resolved: ResolvedPenNorm = resolvePenPhaseNorm(
@@ -282,11 +405,13 @@ export class PenInputRouter {
     } else if (phase === PEN_PHASE_UP) {
       this.penDown = false;
       this.penInRange = false;
+      this.activeStylusTouchId = -1;
       this.lastPenInactiveAtMs = nowMs;
     } else {
       flags &= ~PEN_FLAG_IN_RANGE;
       this.penDown = false;
       this.penInRange = false;
+      this.activeStylusTouchId = -1;
       this.lastPenInactiveAtMs = nowMs;
     }
 
@@ -362,6 +487,7 @@ export class PenInputRouter {
       this.hasValidLastNorm = true;
       flags |= PEN_FLAG_IN_RANGE;
       this.penInRange = true;
+      this.lastPenInactiveAtMs = nowMs;
       native.sendPenInput(PEN_PHASE_HOVER_ENTER, flags, nx, ny, 0, 0, 0, 0);
     } else {
       // HoverExit 绝不读取离屏帧可能畸变的 event.x/y，严格复用最后一次有效归一化坐标
@@ -438,7 +564,9 @@ export class PenInputRouter {
       flags |= PEN_FLAG_BARREL_SECONDARY;
     }
     this.penInRange = true;
-    this.lastStylusActivityMs = Date.now();
+    const hoverNowMs: number = Date.now();
+    this.lastStylusActivityMs = hoverNowMs;
+    this.lastPenInactiveAtMs = hoverNowMs;
     native.sendPenInput(PEN_PHASE_HOVER_MOVE, flags, nx, ny, 0, 0, 0, 0);
 
     if (onFeedback !== undefined) {
@@ -467,6 +595,7 @@ export class PenInputRouter {
     }
     this.penDown = false;
     this.penInRange = false;
+    this.activeStylusTouchId = -1;
     this.lastPenInactiveAtMs = Date.now();
   }
 }

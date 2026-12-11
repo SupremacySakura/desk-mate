@@ -243,6 +243,7 @@ final class UiModels {
         boolean hostSupportsMirrorDisplay;
         boolean hostSupportsStreamQuality;
         boolean hostSupportsStylusPen;
+        boolean hostSupportsCanvasNativeTouch;
         boolean hostSupportsClipboardSync;
         int tabletTargetWidth;
         int tabletTargetHeight;
@@ -297,6 +298,7 @@ final class UiModels {
             snap.hostSupportsMirrorDisplay = obj.optBoolean("hostSupportsMirrorDisplay", false);
             snap.hostSupportsStreamQuality = obj.optBoolean("hostSupportsStreamQuality", false);
             snap.hostSupportsStylusPen = obj.optBoolean("hostSupportsStylusPen", false);
+            snap.hostSupportsCanvasNativeTouch = obj.optBoolean("hostSupportsCanvasNativeTouch", false);
             snap.hostSupportsClipboardSync = obj.optBoolean("hostSupportsClipboardSync", false);
             snap.tabletTargetWidth = obj.optInt("tabletTargetWidth", 0);
             snap.tabletTargetHeight = obj.optInt("tabletTargetHeight", 0);

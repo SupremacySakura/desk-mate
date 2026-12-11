@@ -37,6 +37,7 @@ final class KeyboardLayout {
     static final int TP_FLAG_FRAME_COMMIT = 0x0004;
     static final int TP_FLAG_SURFACE = 0x0008;
     static final int TP_FLAG_BUTTON_EVENT = 0x0010;
+    static final int TP_FLAG_CANVAS_TOUCH = 0x0020;
     static final int TP_FLAG_COUNT_SHIFT = 8;
 
     static final int TB_FEAT_ALL_DEFAULT = 0x001F;
