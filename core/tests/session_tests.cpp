@@ -4076,6 +4076,81 @@ void test_host_request_disconnect_notifies_device_and_does_not_auto_restart() {
   CHECK_EQ(pair.device.failure_detail(), std::string_view("peer_disconnected"));
 }
 
+void test_host_request_disconnect_discards_audio_and_low_priority_queues() {
+  HostSessionConfig host_cfg = default_host_config();
+  host_cfg.host_capabilities.input_capabilities =
+      deskmate::protocol::kInputCapHidKeyboard |
+      deskmate::protocol::kInputCapClipboardSync;
+  DeviceSessionConfig dev_cfg = default_device_config();
+  dev_cfg.supports_clipboard_sync = true;
+
+  SessionPair pair(host_cfg, dev_cfg);
+  drive_to_streaming_with_first_idr(pair);
+  pair.host.pump();
+  pair.device.pump();
+  CHECK(!pair.host.has_pending_output());
+
+  const std::size_t baseline_bytes = pair.host_to_device.bytes().size();
+  pair.host_to_device.writes_until_block = 0;
+
+  deskmate::protocol::AudioFrame audio_frame{};
+  audio_frame.codec = deskmate::protocol::AudioCodec::PcmS16Le;
+  audio_frame.channels = deskmate::protocol::kDefaultAudioChannels;
+  audio_frame.sample_rate_hz = deskmate::protocol::kDefaultAudioSampleRateHz;
+  audio_frame.data = {0x11, 0x22, 0x33, 0x44};
+  CHECK_EQ(static_cast<int>(pair.host.send_audio_frame(audio_frame, 2000ULL)),
+           static_cast<int>(deskmate::protocol::AudioSendStatus::Sent));
+  CHECK_EQ(static_cast<int>(pair.host.send_clipboard_text("drop-on-disconnect")),
+           static_cast<int>(deskmate::protocol::ClipboardSendStatus::Sent));
+  CHECK(pair.host.has_pending_output());
+
+  pair.host.request_disconnect();
+  CHECK_EQ(static_cast<int>(pair.host.state()),
+           static_cast<int>(SessionState::Failed));
+  CHECK(pair.host.failure().has_value());
+  CHECK_EQ(static_cast<int>(*pair.host.failure()),
+           static_cast<int>(SessionFailure::PeerDisconnected));
+  CHECK(pair.host.has_pending_output());
+
+  pair.host_to_device.writes_until_block = std::numeric_limits<std::size_t>::max();
+  pair.host.pump();
+  CHECK(!pair.host.has_pending_output());
+
+  pair.device.pump();
+  CHECK_EQ(static_cast<int>(pair.device.state()),
+           static_cast<int>(SessionState::Failed));
+  CHECK(pair.device.failure().has_value());
+  CHECK_EQ(static_cast<int>(*pair.device.failure()),
+           static_cast<int>(SessionFailure::PeerDisconnected));
+  CHECK(pair.device.take_clipboard_texts().empty());
+
+  const auto emitted = std::span<const std::uint8_t>(pair.host_to_device.bytes())
+                           .subspan(baseline_bytes);
+  std::size_t offset = 0;
+  bool saw_disconnect = false;
+  while (offset + deskmate::protocol::kWireHeaderSize <= emitted.size()) {
+    const auto header = deskmate::protocol::decode_header(emitted.subspan(offset));
+    CHECK(header);
+    offset += deskmate::protocol::kWireHeaderSize;
+    CHECK(offset + header.value().payload_len <= emitted.size());
+    const auto payload = emitted.subspan(offset, header.value().payload_len);
+    offset += header.value().payload_len;
+    CHECK(header.value().type !=
+          static_cast<std::uint8_t>(deskmate::protocol::MessageType::Audio));
+    if (header.value().type ==
+        static_cast<std::uint8_t>(deskmate::protocol::MessageType::Control)) {
+      const auto ctrl = deskmate::protocol::decode_control_payload(payload);
+      CHECK(ctrl);
+      CHECK(ctrl.value().opcode != ControlOpcode::ClipboardSync);
+      if (ctrl.value().opcode == ControlOpcode::ProtocolError) {
+        saw_disconnect = true;
+      }
+    }
+  }
+  CHECK_EQ(offset, emitted.size());
+  CHECK(saw_disconnect);
+}
+
 void test_client_hello_reports_client_platform_and_defaults_to_unknown() {
   using deskmate::protocol::ClientPlatform;
   {
@@ -4997,6 +5072,8 @@ int main() {
        test_device_request_reconnect_drops_stale_queued_input},
       {"host request disconnect notifies device and does not auto restart",
        test_host_request_disconnect_notifies_device_and_does_not_auto_restart},
+      {"host request disconnect discards audio and low priority queues",
+       test_host_request_disconnect_discards_audio_and_low_priority_queues},
       {"client hello reports client platform and defaults to unknown",
        test_client_hello_reports_client_platform_and_defaults_to_unknown},
       {"host capabilities and hot work mode switch",

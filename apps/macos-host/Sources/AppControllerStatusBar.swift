@@ -112,6 +112,7 @@ extension AppController {
 
     func prepareForAppUpdateExit() async {
         let state = await MainActor.run { () -> ([DeviceChannel], UInt?) in
+            self.stopAudioCapture()
             ClipboardSyncCoordinator.shared.stop()
             self.clipboardToastDismissWorkItem?.cancel()
             self.clipboardToastDismissWorkItem = nil
@@ -146,6 +147,14 @@ extension AppController {
             return (activeChannels, bridgeRaw)
         }
         let activeChannels = state.0
+        if let bridgeRaw = state.1 {
+            // Notify clients off the main thread before ScreenCaptureKit and display teardown can delay exit.
+            await Task.detached(priority: .userInitiated) {
+                if let ptr = OpaquePointer(bitPattern: bridgeRaw) {
+                    dm_bridge_stop(ptr)
+                }
+            }.value
+        }
         for channel in activeChannels {
             await channel.capture?.stop()
             channel.capture = nil
@@ -161,8 +170,12 @@ extension AppController {
         for channel in activeChannels {
             channel.displaySession = nil
         }
-        if let bridgeRaw = state.1, let ptr = OpaquePointer(bitPattern: bridgeRaw) {
-            dm_bridge_destroy(ptr)
+        if let bridgeRaw = state.1 {
+            await Task.detached(priority: .userInitiated) {
+                if let ptr = OpaquePointer(bitPattern: bridgeRaw) {
+                    dm_bridge_destroy(ptr)
+                }
+            }.value
         }
     }
 }

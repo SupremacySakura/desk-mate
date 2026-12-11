@@ -531,10 +531,13 @@ extension AppController {
 
     func applyIntent(linkID: UInt64, capture: Int32, input: Int32) {
         DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
+            guard let self, self.bridge != nil else { return }
             self.refreshSnapshotFromBridge()
             let linkSnap = self.latestSnapshot?.links.first(where: { $0.linkId == linkID })
-            let channel = self.getOrCreateChannel(linkID: linkID, hint: linkSnap)
+            guard let channel = self.channels[linkID] ?? linkSnap.map({ self.getOrCreateChannel(linkID: linkID, hint: $0) }) else {
+                self.syncWindow()
+                return
+            }
             if input >= 0 {
                 channel.inputWanted = input != 0
                 if !channel.inputWanted {
