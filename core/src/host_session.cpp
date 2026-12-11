@@ -641,6 +641,8 @@ struct HostSession::Impl final : EndpointCore {
       return;
     }
     scheduler_.discard_pending_video_frames();
+    scheduler_.discard_pending_audio_packets();
+    scheduler_.discard_pending_low_priority_packets();
     fail_with(SessionFailure::PeerDisconnected, true);
   }
 

@@ -1,7 +1,14 @@
 #include "../Sources/BridgeInternal.hpp"
 
+#include <algorithm>
 #include <array>
+#include <chrono>
+#include <condition_variable>
 #include <cstdio>
+#include <deque>
+#include <memory>
+#include <mutex>
+#include <thread>
 
 using namespace deskmate::macos_bridge;
 
@@ -10,7 +17,106 @@ constexpr std::array<std::uint8_t, 4> kPayload{1, 2, 3, 4};
 unsigned transfer_count = 0;
 bool correct_suffix = false;
 deskmate::protocol::ManualClock *stream_clock = nullptr;
+
+struct AsyncMockState {
+  std::mutex mutex;
+  std::condition_variable cv;
+  std::deque<libusb_transfer *> inflight_in;
+  std::deque<libusb_transfer *> held_out;
+  std::deque<libusb_transfer *> ready_callbacks;
+  int submit_out_rc{LIBUSB_SUCCESS};
+};
+
+AsyncMockState &async_mock() {
+  static AsyncMockState state;
+  return state;
+}
+
+bool complete_next_out_transfer() {
+  auto &state = async_mock();
+  std::lock_guard lock(state.mutex);
+  if (state.held_out.empty()) {
+    return false;
+  }
+  libusb_transfer *transfer = state.held_out.front();
+  state.held_out.pop_front();
+  transfer->status = LIBUSB_TRANSFER_COMPLETED;
+  transfer->actual_length = transfer->length;
+  state.ready_callbacks.push_back(transfer);
+  state.cv.notify_all();
+  return true;
+}
 }  // namespace
+
+extern "C" libusb_transfer *LIBUSB_CALL libusb_alloc_transfer(int) {
+  return new libusb_transfer{};
+}
+
+extern "C" void LIBUSB_CALL libusb_free_transfer(libusb_transfer *transfer) {
+  delete transfer;
+}
+
+extern "C" int LIBUSB_CALL libusb_submit_transfer(libusb_transfer *transfer) {
+  if (transfer == nullptr) {
+    return LIBUSB_ERROR_INVALID_PARAM;
+  }
+  auto &state = async_mock();
+  std::lock_guard lock(state.mutex);
+  if ((transfer->endpoint & LIBUSB_ENDPOINT_IN) != 0) {
+    state.inflight_in.push_back(transfer);
+    return LIBUSB_SUCCESS;
+  }
+  if (state.submit_out_rc != LIBUSB_SUCCESS) {
+    return state.submit_out_rc;
+  }
+  state.held_out.push_back(transfer);
+  return LIBUSB_SUCCESS;
+}
+
+extern "C" int LIBUSB_CALL libusb_cancel_transfer(libusb_transfer *transfer) {
+  if (transfer == nullptr) {
+    return LIBUSB_ERROR_INVALID_PARAM;
+  }
+  auto &state = async_mock();
+  std::lock_guard lock(state.mutex);
+  auto cancel_from = [transfer, &state](std::deque<libusb_transfer *> &queue) {
+    const auto it = std::find(queue.begin(), queue.end(), transfer);
+    if (it == queue.end()) {
+      return false;
+    }
+    queue.erase(it);
+    transfer->status = LIBUSB_TRANSFER_CANCELLED;
+    transfer->actual_length = 0;
+    state.ready_callbacks.push_back(transfer);
+    state.cv.notify_all();
+    return true;
+  };
+  if (cancel_from(state.inflight_in) || cancel_from(state.held_out)) {
+    return LIBUSB_SUCCESS;
+  }
+  return LIBUSB_ERROR_NOT_FOUND;
+}
+
+extern "C" int LIBUSB_CALL libusb_handle_events_timeout_completed(
+    libusb_context *, struct timeval *tv, int *) {
+  auto &state = async_mock();
+  std::deque<libusb_transfer *> callbacks;
+  {
+    std::unique_lock lock(state.mutex);
+    const auto wait_us =
+        (tv != nullptr && tv->tv_usec > 0) ? std::min<long>(tv->tv_usec, 5000)
+                                           : 5000;
+    state.cv.wait_for(lock, std::chrono::microseconds(wait_us),
+                      [&state] { return !state.ready_callbacks.empty(); });
+    callbacks.swap(state.ready_callbacks);
+  }
+  for (libusb_transfer *transfer : callbacks) {
+    if (transfer != nullptr && transfer->callback != nullptr) {
+      transfer->callback(transfer);
+    }
+  }
+  return LIBUSB_SUCCESS;
+}
 
 extern "C" int LIBUSB_CALL libusb_bulk_transfer(
     libusb_device_handle *, unsigned char endpoint, unsigned char *data, int length,
@@ -858,6 +964,104 @@ bool test_bridge_clipboard_capabilities_and_guard() {
   return true;
 }
 
+bool test_async_has_pending_writes_lifecycle() {
+  using deskmate::protocol::IoStatus;
+  std::atomic<std::uint64_t> rx{}, tx{}, errors{}, timeouts{}, timeout_bytes{};
+  auto *fake_handle = reinterpret_cast<libusb_device_handle *>(0x1);
+  auto io = std::make_unique<UsbByteIo>(fake_handle, 0x81, 0x01, &rx, &tx,
+                                        &errors, &timeouts, &timeout_bytes);
+
+  // 1. Fresh async UsbByteIo starts with no pending OUT writes.
+  if (io->has_pending_writes()) {
+    std::fprintf(stderr, "FAIL fresh async UsbByteIo reported pending writes\n");
+    return false;
+  }
+
+  // 2. Failed submit_transfer must release the OutSlot busy flag immediately.
+  {
+    std::lock_guard lock(async_mock().mutex);
+    async_mock().submit_out_rc = LIBUSB_ERROR_IO;
+  }
+  const auto failed_write = io->write(kPayload);
+  {
+    std::lock_guard lock(async_mock().mutex);
+    async_mock().submit_out_rc = LIBUSB_SUCCESS;
+  }
+  if (failed_write.status != IoStatus::WouldBlock || failed_write.bytes != 0 ||
+      io->has_pending_writes() || errors.load() != 1) {
+    std::fprintf(stderr, "FAIL failed async write leaked slot busy state\n");
+    return false;
+  }
+  (void)io->consume_write_blocked();
+
+  // 3. Submit two async writes: has_pending_writes() transitions false -> true.
+  const auto w1 = io->write(kPayload);
+  if (w1.status != IoStatus::Ok || w1.bytes != kPayload.size() ||
+      !io->has_pending_writes()) {
+    std::fprintf(stderr, "FAIL first async write did not mark slot busy\n");
+    return false;
+  }
+  const auto w2 = io->write(kPayload);
+  if (w2.status != IoStatus::Ok || w2.bytes != kPayload.size() ||
+      !io->has_pending_writes()) {
+    std::fprintf(stderr, "FAIL second async write did not keep slot busy\n");
+    return false;
+  }
+
+  // 4. Complete first transfer while second remains in-flight: still busy.
+  if (!complete_next_out_transfer()) {
+    std::fprintf(stderr, "FAIL missing first held OUT transfer\n");
+    return false;
+  }
+  const auto wait_until = [](auto &&predicate) {
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (!predicate()) {
+      if (std::chrono::steady_clock::now() >= deadline) {
+        return false;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return true;
+  };
+  if (!wait_until([&tx] { return tx.load() == kPayload.size(); }) ||
+      !io->has_pending_writes()) {
+    std::fprintf(stderr,
+                 "FAIL completing first of two async writes cleared pending flag early\n");
+    return false;
+  }
+
+  // 5. Complete second transfer: has_pending_writes() returns to false.
+  if (!complete_next_out_transfer()) {
+    std::fprintf(stderr, "FAIL missing second held OUT transfer\n");
+    return false;
+  }
+  if (!wait_until([&io, &tx] {
+        return !io->has_pending_writes() && tx.load() == 2 * kPayload.size();
+      })) {
+    std::fprintf(stderr,
+                 "FAIL async write completion did not clear has_pending_writes()\n");
+    return false;
+  }
+
+  // 6. Leaving an uncompleted write active during destruction cancels cleanly.
+  const auto w3 = io->write(kPayload);
+  if (w3.status != IoStatus::Ok || !io->has_pending_writes()) {
+    std::fprintf(stderr, "FAIL third async write did not mark slot busy\n");
+    return false;
+  }
+  io.reset();
+  {
+    std::lock_guard lock(async_mock().mutex);
+    if (!async_mock().inflight_in.empty() || !async_mock().held_out.empty()) {
+      std::fprintf(stderr, "FAIL UsbByteIo destructor left uncancelled mock transfers\n");
+      return false;
+    }
+  }
+  std::puts("PASS async UsbByteIo::has_pending_writes lifecycle (false -> true -> false)");
+  return true;
+}
+
 int main() {
   using deskmate::protocol::IoStatus;
   std::atomic<std::uint64_t> rx{}, tx{}, errors{}, timeouts{}, timeout_bytes{};
@@ -888,6 +1092,7 @@ int main() {
   const bool android_aoa = test_android_aoa_discovery_and_endpoints();
   const bool sleep_wake_diag = test_system_sleep_wake_and_connection_diagnostics();
   const bool bridge_clipboard = test_bridge_clipboard_capabilities_and_guard();
+  const bool async_pending_writes = test_async_has_pending_writes_lifecycle();
   const bool chunk_guard =
       select_bulk_out_chunk_bytes(0) == 0 &&
       select_bulk_out_chunk_bytes(512) == 448 &&
@@ -902,7 +1107,7 @@ int main() {
   }
   return partial_read && streaming && high_fps && policy && multi &&
                  refresh_reconf && android_aoa && sleep_wake_diag &&
-                 bridge_clipboard && chunk_guard
+                 bridge_clipboard && async_pending_writes && chunk_guard
              ? 0
              : 1;
 }
