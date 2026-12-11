@@ -457,6 +457,10 @@ extension AppController {
             syncWindow()
 
             Task.detached(priority: .userInitiated) { [weak self, bridgeRaw, activeChannels] in
+                // Notify clients before ScreenCaptureKit and display teardown can delay exit.
+                if let bridgeRaw, let ptr = OpaquePointer(bitPattern: bridgeRaw) {
+                    dm_bridge_stop(ptr)
+                }
                 for channel in activeChannels {
                     await channel.capture?.stop()
                     channel.capture = nil

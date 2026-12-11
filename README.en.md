@@ -174,6 +174,7 @@ Windows has no built-in user-space API equivalent to macOS `CGVirtualDisplay`. W
 3. **Fully Automatic Display Lifecycle**:
    - When a phone/tablet connects and commits its stream, `桌伴副屏.exe` invokes Parsec VDD IOCTLs to **automatically create** a dedicated virtual extended display matching your device's resolution and refresh rate;
    - Automatically arranges the virtual display alongside your existing physical monitors without overlapping (without touching or hijacking your real secondary screens);
+   - Stopping the streaming service on the Mac returns connected Android clients to their home screen in all work modes.
    - Automatically destroys the virtual display when the device disconnects or DeskMate closes.
 4. Open DeskMate **Settings → System & Drivers** and confirm **Virtual Display Driver** shows **Parsec VDD ready** (green).
 

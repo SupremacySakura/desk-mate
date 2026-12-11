@@ -266,6 +266,12 @@ deskmate::protocol::IoResult UsbByteIo::write(
   return {deskmate::protocol::IoStatus::Error, 0};
 }
 
+bool UsbByteIo::has_pending_writes() const noexcept {
+  return std::any_of(out_slots_.begin(), out_slots_.end(), [](const OutSlot &slot) {
+    return slot.busy.load(std::memory_order_acquire);
+  });
+}
+
 bool UsbByteIo::consume_write_blocked() noexcept {
   return write_blocked_.exchange(false, std::memory_order_relaxed);
 }

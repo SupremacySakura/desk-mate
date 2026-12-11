@@ -543,12 +543,15 @@ bool test_refresh_rate_reconfigure_and_advertisement() {
     return false;
   }
 
-  {
-    std::lock_guard lock(bridge->links_mutex);
-    bridge->links.clear();
-  }
-  link->session.reset();
+  link->worker = std::thread(link_worker, link);
+  dm_bridge_stop(bridge);
+  device.pump();
   dm_bridge_destroy(bridge);
+  if (device.failure() != SessionFailure::PeerDisconnected) {
+    std::fprintf(stderr, "FAIL stopping the Mac service did not notify the streaming peer\n");
+    return false;
+  }
+  std::puts("PASS stopping the Mac service delivers PeerDisconnected");
   std::puts("PASS live refresh-rate reconfiguration and handshake advertisement");
   return true;
 }

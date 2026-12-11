@@ -316,6 +316,37 @@ void teardown_link(const std::shared_ptr<DeviceLink> &link) {
   }
 }
 
+// Called by the link worker while it still owns the session and USB handle.
+static void notify_peer_disconnect(const std::shared_ptr<DeviceLink> &link) {
+  const auto deadline = std::chrono::steady_clock::now() +
+                        std::chrono::milliseconds(250);
+  {
+    std::lock_guard lock(link->session_mutex);
+    if (!link->session || link->session->is_terminal()) {
+      return;
+    }
+    link->session->request_disconnect();
+  }
+  for (;;) {
+    bool queued;
+    {
+      std::lock_guard lock(link->session_mutex);
+      link->session->pump();
+      queued = link->session->has_pending_output();
+    }
+    // A successful async write only submits the transfer. Teardown cancels
+    // busy slots, so also wait for the libusb completion callback.
+    if (!queued && (!link->io || !link->io->has_pending_writes())) {
+      return;
+    }
+    if (std::chrono::steady_clock::now() >= deadline) {
+      link->log("USB disconnect notification drain timed out");
+      return;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+}
+
 void link_worker(std::shared_ptr<DeviceLink> link) {
 #ifdef __APPLE__
   pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
@@ -342,33 +373,7 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
         break;
       }
       if (link->disconnect_requested.exchange(false)) {
-        bool notified_peer = false;
-        bool still_pending = false;
-        {
-          std::lock_guard lock(link->session_mutex);
-          if (link->session != nullptr && !link->session->is_terminal()) {
-            link->session->request_disconnect();
-            notified_peer = true;
-            still_pending = link->session->has_pending_output();
-          }
-        }
-        if (notified_peer) {
-          const auto flush_deadline =
-              std::chrono::steady_clock::now() + std::chrono::milliseconds(150);
-          while (still_pending &&
-                 std::chrono::steady_clock::now() < flush_deadline &&
-                 !link->stop_requested.load() &&
-                 !bridge->stop_requested.load()) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(2));
-            std::lock_guard lock(link->session_mutex);
-            if (link->session == nullptr) {
-              break;
-            }
-            link->session->pump();
-            still_pending = link->session->has_pending_output();
-          }
-          std::this_thread::sleep_for(std::chrono::milliseconds(30));
-        }
+        notify_peer_disconnect(link);
         disconnected_by_policy = true;
         break;
       }
@@ -991,6 +996,9 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
     break;
   }
 
+  if (bridge->stop_requested.load()) {
+    notify_peer_disconnect(link);
+  }
   link->running.store(false);
   teardown_link(link);
 
