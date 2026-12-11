@@ -99,6 +99,14 @@ struct DeviceSession::Impl final : EndpointCore {
       handle_clipboard_sync(message);
       return;
     }
+    if (message.opcode == ControlOpcode::MicControl) {
+      handle_mic_control_impl(header, message);
+      return;
+    }
+    if (message.opcode == ControlOpcode::SetColorProfile) {
+      handle_set_color_profile_impl(header, message);
+      return;
+    }
     if (message.opcode == ControlOpcode::StreamPrepare) {
       handle_stream_prepare(header, message);
       return;
@@ -694,7 +702,7 @@ struct DeviceSession::Impl final : EndpointCore {
       return;
     }
     const auto decoded = decode_audio_payload(payload);
-    if (!decoded) {
+    if (!decoded || (decoded.value().flags & kAudioFlagUplinkMic) != 0) {
       return;
     }
     if (received_audio_frames_.size() >= kMaxQueuedAudioFrames) {
@@ -713,6 +721,52 @@ struct DeviceSession::Impl final : EndpointCore {
 
   std::vector<ReceivedAudioFrame> take_audio_frames() {
     return std::exchange(received_audio_frames_, {});
+  }
+
+  AudioSendStatus send_uplink_audio_frame(const AudioFrame& frame,
+                                          std::uint64_t timestamp_us) {
+    if (is_terminal()) {
+      return AudioSendStatus::SessionFailed;
+    }
+    if (state() == SessionState::Stopping) {
+      return AudioSendStatus::Stopping;
+    }
+    if (state() == SessionState::Paused) {
+      return AudioSendStatus::Paused;
+    }
+    if ((state() != SessionState::Streaming &&
+         state() != SessionState::Reconfiguring) ||
+        session_nonce() == 0) {
+      return AudioSendStatus::NotStreaming;
+    }
+    if (frame.data.empty()) {
+      return AudioSendStatus::EmptyPayload;
+    }
+    AudioFrame uplink = frame;
+    uplink.flags = static_cast<std::uint16_t>(uplink.flags | kAudioFlagUplinkMic);
+    const auto payload = encode_audio_payload(uplink);
+    if (!payload) {
+      return AudioSendStatus::InvalidArgument;
+    }
+    Packet packet;
+    packet.header.type = static_cast<std::uint8_t>(MessageType::Audio);
+    packet.header.session_nonce = config_.session_nonce;
+    packet.header.video_stream_id = 0;
+    packet.header.seq = next_audio_seq();
+    packet.header.timestamp_us = timestamp_us;
+    packet.header.payload_len =
+        static_cast<std::uint32_t>(payload.value().size());
+    packet.payload = payload.value();
+    const auto encoded = encode_packet(packet);
+    if (!encoded) {
+      return AudioSendStatus::InvalidArgument;
+    }
+    queue_audio_outbound(std::move(encoded.value()));
+    return AudioSendStatus::Sent;
+  }
+
+  [[nodiscard]] std::size_t pending_uplink_audio_packets() const noexcept {
+    return pending_audio_outbound();
   }
 
   SessionCommandStatus send_input(const InputEvent& event) {
@@ -904,6 +958,34 @@ struct DeviceSession::Impl final : EndpointCore {
     return take_clipboard_texts_impl();
   }
 
+  SessionCommandStatus send_color_profile(const ColorProfileMessage& message) {
+    const std::uint32_t config_id =
+        negotiated_stream().has_value() ? negotiated_stream()->config_id : 0;
+    return send_color_profile_impl(message, config_id);
+  }
+
+  std::vector<ColorProfileMessage> take_color_profile_messages() {
+    return take_color_profile_messages_impl();
+  }
+
+  [[nodiscard]] ColorProfileMessage color_profile() const {
+    return color_profile_impl();
+  }
+
+  [[nodiscard]] std::uint64_t color_profile_revision() const {
+    return color_profile_revision_impl();
+  }
+
+  SessionCommandStatus send_mic_control(const MicControlMessage& message) {
+    const std::uint32_t config_id =
+        negotiated_stream().has_value() ? negotiated_stream()->config_id : 0;
+    return send_mic_control_impl(message, config_id);
+  }
+
+  std::vector<MicControlMessage> take_mic_control_messages() {
+    return take_mic_control_messages_impl();
+  }
+
   std::uint64_t attach_surface() {
     if (surface_ == nullptr) {
       return 0;
@@ -1008,6 +1090,7 @@ struct DeviceSession::Impl final : EndpointCore {
     received_frames_.clear();
     received_audio_frames_.clear();
     clear_clipboard_state();
+    clear_v120_control_state();
     transition(SessionState::Stopped, std::nullopt);
   }
 
@@ -1153,6 +1236,7 @@ struct DeviceSession::Impl final : EndpointCore {
     received_frames_.clear();
     received_audio_frames_.clear();
     clear_clipboard_state();
+    clear_v120_control_state();
   }
 
   DeviceSessionConfig config_;
@@ -1261,6 +1345,13 @@ std::vector<ReceivedVideoFrame> DeviceSession::take_video_frames() {
 std::vector<ReceivedAudioFrame> DeviceSession::take_audio_frames() {
   return impl_->take_audio_frames();
 }
+AudioSendStatus DeviceSession::send_uplink_audio_frame(
+    const AudioFrame& frame, std::uint64_t timestamp_us) {
+  return impl_->send_uplink_audio_frame(frame, timestamp_us);
+}
+std::size_t DeviceSession::pending_uplink_audio_packets() const {
+  return impl_->pending_uplink_audio_packets();
+}
 SessionCommandStatus DeviceSession::send_input(const InputEvent& event) {
   return impl_->send_input(event);
 }
@@ -1308,6 +1399,26 @@ ClipboardSendStatus DeviceSession::send_clipboard_text(std::string_view utf8) {
 }
 std::vector<ReceivedClipboardText> DeviceSession::take_clipboard_texts() {
   return impl_->take_clipboard_texts();
+}
+SessionCommandStatus DeviceSession::send_color_profile(
+    const ColorProfileMessage& message) {
+  return impl_->send_color_profile(message);
+}
+std::vector<ColorProfileMessage> DeviceSession::take_color_profile_messages() {
+  return impl_->take_color_profile_messages();
+}
+ColorProfileMessage DeviceSession::color_profile() const {
+  return impl_->color_profile();
+}
+std::uint64_t DeviceSession::color_profile_revision() const {
+  return impl_->color_profile_revision();
+}
+SessionCommandStatus DeviceSession::send_mic_control(
+    const MicControlMessage& message) {
+  return impl_->send_mic_control(message);
+}
+std::vector<MicControlMessage> DeviceSession::take_mic_control_messages() {
+  return impl_->take_mic_control_messages();
 }
 WorkMode DeviceSession::work_mode() const { return impl_->work_mode(); }
 HostCapabilities DeviceSession::host_capabilities() const {

@@ -305,6 +305,7 @@ void EndpointCore::mark_valid_message() {
 
 void EndpointCore::clear_outbound() noexcept {
   outbound_.clear();
+  audio_outbound_.clear();
   low_priority_outbound_.clear();
   write_offset_ = 0;
   outbound_front_is_low_priority_ = false;
@@ -339,6 +340,7 @@ void EndpointCore::fail_with(SessionFailure failure, bool send_wire_error) {
   if (send_wire_error && session_nonce_ != 0) {
     if (failure == SessionFailure::PeerReconnect ||
         failure == SessionFailure::PeerDisconnected) {
+      audio_outbound_.clear();
       low_priority_outbound_.clear();
       if (write_offset_ == 0) {
         clear_outbound();
@@ -500,6 +502,96 @@ void EndpointCore::clear_clipboard_state() noexcept {
   received_clipboard_texts_.clear();
 }
 
+SessionCommandStatus EndpointCore::send_color_profile_impl(
+    const ColorProfileMessage& message, std::uint32_t config_id) {
+  if (is_terminal() || state_ != SessionState::Streaming ||
+      !negotiated_.has_value()) {
+    return SessionCommandStatus::InvalidState;
+  }
+  const auto body = encode_color_profile(message);
+  if (!body) {
+    return SessionCommandStatus::InvalidArgument;
+  }
+  queue_control(ControlOpcode::SetColorProfile, 0, config_id, body.value(), 0);
+  return SessionCommandStatus::Ok;
+}
+
+void EndpointCore::handle_set_color_profile_impl(
+    const Header& header, const ControlMessage& message) {
+  if (header.video_stream_id != 0 || state_ != SessionState::Streaming ||
+      !negotiated_.has_value()) {
+    return;
+  }
+  const auto decoded = decode_color_profile(message.body);
+  if (!decoded) {
+    return;
+  }
+  ColorProfileMessage next = decoded.value();
+  next.flags = static_cast<std::uint8_t>(next.flags & ~kColorProfileFlagAck);
+  if (!(next == color_profile_)) {
+    color_profile_ = next;
+    ++color_profile_revision_;
+  }
+  if (received_color_profiles_.size() >= kMaxQueuedV120ControlMessages) {
+    received_color_profiles_.erase(received_color_profiles_.begin());
+  }
+  received_color_profiles_.push_back(decoded.value());
+}
+
+std::vector<ColorProfileMessage>
+EndpointCore::take_color_profile_messages_impl() {
+  return std::exchange(received_color_profiles_, {});
+}
+
+SessionCommandStatus EndpointCore::send_mic_control_impl(
+    const MicControlMessage& message, std::uint32_t config_id) {
+  if (is_terminal() || state_ != SessionState::Streaming ||
+      !negotiated_.has_value()) {
+    return SessionCommandStatus::InvalidState;
+  }
+  const auto body = encode_mic_control(message);
+  if (!body) {
+    return SessionCommandStatus::InvalidArgument;
+  }
+  queue_control(ControlOpcode::MicControl, 0, config_id, body.value(), 0);
+  return SessionCommandStatus::Ok;
+}
+
+void EndpointCore::handle_mic_control_impl(const Header& header,
+                                           const ControlMessage& message) {
+  if (header.video_stream_id != 0 || state_ != SessionState::Streaming ||
+      !negotiated_.has_value()) {
+    return;
+  }
+  const auto decoded = decode_mic_control(message.body);
+  if (!decoded) {
+    return;
+  }
+  if (received_mic_controls_.size() >= kMaxQueuedV120ControlMessages) {
+    received_mic_controls_.erase(received_mic_controls_.begin());
+  }
+  received_mic_controls_.push_back(decoded.value());
+}
+
+std::vector<MicControlMessage> EndpointCore::take_mic_control_messages_impl() {
+  return std::exchange(received_mic_controls_, {});
+}
+
+void EndpointCore::clear_v120_control_state() noexcept {
+  received_color_profiles_.clear();
+  received_mic_controls_.clear();
+}
+
+void EndpointCore::queue_audio_outbound(std::vector<std::uint8_t> bytes) {
+  if (bytes.empty()) {
+    return;
+  }
+  while (audio_outbound_.size() >= kMaxQueuedAudioFrames) {
+    audio_outbound_.pop_front();
+  }
+  audio_outbound_.push_back(std::move(bytes));
+}
+
 void EndpointCore::queue_bytes(std::vector<std::uint8_t> bytes) {
   if (!bytes.empty()) {
     queue_outbound(std::move(bytes));
@@ -650,28 +742,37 @@ bool EndpointCore::write_front_packet() {
 
 void EndpointCore::flush() {
   bool sent_low_priority_this_flush = false;
-  while (!outbound_.empty()) {
-    if (write_offset_ == 0 && outbound_.size() >= 2 &&
-        outbound_.front().size() < 4096U) {
-      constexpr std::size_t kMaxCoalescedWriteBytes = 4096U;
-      auto coalesced = std::move(outbound_.front());
-      outbound_.pop_front();
-      while (!outbound_.empty() &&
-             coalesced.size() + outbound_.front().size() <=
-                 kMaxCoalescedWriteBytes) {
-        coalesced.insert(coalesced.end(), outbound_.front().begin(),
-                         outbound_.front().end());
+  while (true) {
+    while (!outbound_.empty()) {
+      if (write_offset_ == 0 && outbound_.size() >= 2 &&
+          outbound_.front().size() < 4096U) {
+        constexpr std::size_t kMaxCoalescedWriteBytes = 4096U;
+        auto coalesced = std::move(outbound_.front());
         outbound_.pop_front();
+        while (!outbound_.empty() &&
+               coalesced.size() + outbound_.front().size() <=
+                   kMaxCoalescedWriteBytes) {
+          coalesced.insert(coalesced.end(), outbound_.front().begin(),
+                           outbound_.front().end());
+          outbound_.pop_front();
+        }
+        outbound_.push_front(std::move(coalesced));
       }
-      outbound_.push_front(std::move(coalesced));
+      if (!write_front_packet()) {
+        return;
+      }
+      if (write_offset_ == 0 && outbound_front_is_low_priority_) {
+        outbound_front_is_low_priority_ = false;
+        sent_low_priority_this_flush = true;
+      }
     }
-    if (!write_front_packet()) {
-      return;
-    }
-    if (write_offset_ == 0 && outbound_front_is_low_priority_) {
+    if (!audio_outbound_.empty()) {
+      outbound_.push_back(std::move(audio_outbound_.front()));
+      audio_outbound_.pop_front();
       outbound_front_is_low_priority_ = false;
-      sent_low_priority_this_flush = true;
+      continue;
     }
+    break;
   }
 
   if (sent_low_priority_this_flush || low_priority_outbound_.empty()) {

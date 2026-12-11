@@ -126,6 +126,14 @@ struct HostSession::Impl final : EndpointCore {
       handle_clipboard_sync(message);
       return;
     }
+    if (message.opcode == ControlOpcode::MicControl) {
+      handle_mic_control_impl(header, message);
+      return;
+    }
+    if (message.opcode == ControlOpcode::SetColorProfile) {
+      handle_set_color_profile_impl(header, message);
+      return;
+    }
     if (message.opcode == ControlOpcode::RequestIdr) {
       const auto recovery_id = decode_recovery_id(message.body);
       const auto stream = negotiated_stream();
@@ -335,6 +343,58 @@ struct HostSession::Impl final : EndpointCore {
     return take_clipboard_texts_impl();
   }
 
+  SessionCommandStatus send_color_profile(const ColorProfileMessage& message) {
+    const std::uint32_t config_id =
+        negotiated_stream().has_value() ? negotiated_stream()->config_id : 0;
+    return send_color_profile_impl(message, config_id);
+  }
+
+  std::vector<ColorProfileMessage> take_color_profile_messages() {
+    return take_color_profile_messages_impl();
+  }
+
+  [[nodiscard]] ColorProfileMessage color_profile() const {
+    return color_profile_impl();
+  }
+
+  [[nodiscard]] std::uint64_t color_profile_revision() const {
+    return color_profile_revision_impl();
+  }
+
+  SessionCommandStatus send_mic_control(const MicControlMessage& message) {
+    const std::uint32_t config_id =
+        negotiated_stream().has_value() ? negotiated_stream()->config_id : 0;
+    return send_mic_control_impl(message, config_id);
+  }
+
+  std::vector<MicControlMessage> take_mic_control_messages() {
+    return take_mic_control_messages_impl();
+  }
+
+  void process_audio(const Header& header,
+                     std::span<const std::uint8_t> payload) override {
+    if (state() != SessionState::Streaming &&
+        state() != SessionState::Reconfiguring) {
+      return;
+    }
+    if (session_nonce() == 0 || header.session_nonce != session_nonce()) {
+      return;
+    }
+    const auto decoded = decode_audio_payload(payload);
+    if (!decoded || (decoded.value().flags & kAudioFlagUplinkMic) == 0) {
+      return;
+    }
+    if (received_uplink_audio_frames_.size() >= kMaxQueuedAudioFrames) {
+      received_uplink_audio_frames_.erase(received_uplink_audio_frames_.begin());
+    }
+    received_uplink_audio_frames_.push_back(
+        ReceivedAudioFrame{header, std::move(decoded.value())});
+  }
+
+  std::vector<ReceivedAudioFrame> take_uplink_audio_frames() {
+    return std::exchange(received_uplink_audio_frames_, {});
+  }
+
   void process_clock(const Header& header,
                      std::span<const std::uint8_t> payload) override {
     const auto message = decode_clock_message(payload);
@@ -452,6 +512,9 @@ struct HostSession::Impl final : EndpointCore {
     }
     if (frame.data.empty()) {
       return AudioSendStatus::EmptyPayload;
+    }
+    if ((frame.flags & kAudioFlagUplinkMic) != 0) {
+      return AudioSendStatus::InvalidArgument;
     }
     const auto payload = encode_audio_payload(frame);
     if (!payload) {
@@ -640,6 +703,8 @@ struct HostSession::Impl final : EndpointCore {
     if (is_terminal() || state() == SessionState::Stopping) {
       return;
     }
+    received_uplink_audio_frames_.clear();
+    clear_v120_control_state();
     scheduler_.discard_pending_video_frames();
     scheduler_.discard_pending_audio_packets();
     scheduler_.discard_pending_low_priority_packets();
@@ -679,7 +744,9 @@ struct HostSession::Impl final : EndpointCore {
     }
     reconfiguration_ack_retry_ns_.reset();
     destroy_extended_display();
+    received_uplink_audio_frames_.clear();
     clear_clipboard_state();
+    clear_v120_control_state();
     transition(SessionState::Stopped, std::nullopt);
     refresh_states();
   }
@@ -1205,6 +1272,7 @@ struct HostSession::Impl final : EndpointCore {
     reconfiguration_ack_retry_ns_.reset();
     set_capture_intent(false);
     set_input_intent(false);
+    received_uplink_audio_frames_.clear();
     if (failure() != SessionFailure::PeerDisconnected) {
       scheduler_.begin_stopping();
     }
@@ -1215,7 +1283,9 @@ struct HostSession::Impl final : EndpointCore {
       boundary_->drain_callbacks();
     }
     destroy_extended_display();
+    received_uplink_audio_frames_.clear();
     clear_clipboard_state();
+    clear_v120_control_state();
     refresh_states();
   }
 
@@ -1236,6 +1306,7 @@ struct HostSession::Impl final : EndpointCore {
     }
     set_capture_intent(false);
     set_input_intent(false);
+    received_uplink_audio_frames_.clear();
     pause_acknowledged_ = false;
     resume_required_ = false;
     transition(SessionState::Paused, std::nullopt);
@@ -1451,6 +1522,7 @@ struct HostSession::Impl final : EndpointCore {
   std::uint64_t pen_input_events_dropped_{};
   std::optional<TabletTargetInfoMessage> tablet_target_info_;
   std::vector<ReceivedTouchBarMessage> received_touch_bar_messages_;
+  std::vector<ReceivedAudioFrame> received_uplink_audio_frames_;
   HostSendScheduler scheduler_;
 };
 
@@ -1568,6 +1640,9 @@ AudioSendStatus HostSession::send_audio_frame(const AudioFrame& frame,
                                               std::uint64_t timestamp_us) {
   return impl_->send_audio_frame(frame, timestamp_us);
 }
+std::vector<ReceivedAudioFrame> HostSession::take_uplink_audio_frames() {
+  return impl_->take_uplink_audio_frames();
+}
 std::vector<InputEvent> HostSession::take_input_events() {
   return impl_->take_input_events();
 }
@@ -1600,6 +1675,26 @@ ClipboardSendStatus HostSession::send_clipboard_text(std::string_view utf8) {
 }
 std::vector<ReceivedClipboardText> HostSession::take_clipboard_texts() {
   return impl_->take_clipboard_texts();
+}
+SessionCommandStatus HostSession::send_color_profile(
+    const ColorProfileMessage& message) {
+  return impl_->send_color_profile(message);
+}
+std::vector<ColorProfileMessage> HostSession::take_color_profile_messages() {
+  return impl_->take_color_profile_messages();
+}
+ColorProfileMessage HostSession::color_profile() const {
+  return impl_->color_profile();
+}
+std::uint64_t HostSession::color_profile_revision() const {
+  return impl_->color_profile_revision();
+}
+SessionCommandStatus HostSession::send_mic_control(
+    const MicControlMessage& message) {
+  return impl_->send_mic_control(message);
+}
+std::vector<MicControlMessage> HostSession::take_mic_control_messages() {
+  return impl_->take_mic_control_messages();
 }
 
 }  // namespace deskmate::protocol

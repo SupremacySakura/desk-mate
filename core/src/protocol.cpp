@@ -59,7 +59,10 @@ bool is_known_control_opcode(std::uint8_t value) {
       value <= static_cast<std::uint8_t>(ControlOpcode::TouchBarAppList);
   const bool clipboard_opcode =
       value == static_cast<std::uint8_t>(ControlOpcode::ClipboardSync);
-  return core_opcode || touch_bar_opcode || clipboard_opcode;
+  const bool v120_opcode =
+      value == static_cast<std::uint8_t>(ControlOpcode::MicControl) ||
+      value == static_cast<std::uint8_t>(ControlOpcode::SetColorProfile);
+  return core_opcode || touch_bar_opcode || clipboard_opcode || v120_opcode;
 }
 
 inline constexpr std::size_t kMaxControlBodyBytes = kMaxNonVideoPayload - 10;
@@ -559,6 +562,148 @@ Result<TabletTargetInfoMessage> decode_tablet_target_info(
   msg.target_width_px = width;
   msg.target_height_px = height;
   return Result<TabletTargetInfoMessage>::success(msg);
+}
+
+Result<std::vector<std::uint8_t>> encode_color_profile(
+    const ColorProfileMessage& message) {
+  const auto mode = static_cast<std::uint8_t>(message.color_mode);
+  if (mode > static_cast<std::uint8_t>(ColorProfileMode::DisplayP3)) {
+    return Result<std::vector<std::uint8_t>>::failure(error(
+        ErrorCode::InvalidLocalArgument, ErrorAction::RejectLocalArgument,
+        "SET_COLOR_PROFILE color_mode out of range"));
+  }
+  std::vector<std::uint8_t> out;
+  out.reserve(4);
+  out.push_back(kColorProfileEncodingVersion);
+  out.push_back(message.flags);
+  out.push_back(mode);
+  out.push_back(message.reserved);
+  return Result<std::vector<std::uint8_t>>::success(std::move(out));
+}
+
+Result<ColorProfileMessage> decode_color_profile(
+    std::span<const std::uint8_t> body) {
+  if (body.size() != 4) {
+    return Result<ColorProfileMessage>::failure(error(
+        ErrorCode::InvalidControlPayload, ErrorAction::DiscardMessage,
+        "SET_COLOR_PROFILE body must be 4 bytes"));
+  }
+  if (body[0] != kColorProfileEncodingVersion) {
+    return Result<ColorProfileMessage>::failure(error(
+        ErrorCode::InvalidControlPayload, ErrorAction::DiscardMessage,
+        "SET_COLOR_PROFILE unsupported encoding version"));
+  }
+  const std::uint8_t mode = body[2];
+  if (mode > static_cast<std::uint8_t>(ColorProfileMode::DisplayP3)) {
+    return Result<ColorProfileMessage>::failure(error(
+        ErrorCode::InvalidControlPayload, ErrorAction::DiscardMessage,
+        "SET_COLOR_PROFILE unknown color_mode"));
+  }
+  // Note: Do NOT reject unknown flag bits (body[1]) or non-zero byte 3
+  // (`reserved`), which v1.21.0 reuses as `dynamic_range_mode`.
+  ColorProfileMessage msg;
+  msg.flags = body[1];
+  msg.color_mode = static_cast<ColorProfileMode>(mode);
+  msg.reserved = body[3];
+  return Result<ColorProfileMessage>::success(msg);
+}
+
+std::string_view color_profile_mode_name(ColorProfileMode mode) noexcept {
+  switch (mode) {
+    case ColorProfileMode::Auto:
+      return "auto";
+    case ColorProfileMode::StandardSrgb:
+      return "standard_srgb";
+    case ColorProfileMode::DisplayP3:
+      return "display_p3";
+  }
+  return "unknown";
+}
+
+Result<std::vector<std::uint8_t>> encode_mic_control(
+    const MicControlMessage& message) {
+  const auto cmd = static_cast<std::uint8_t>(message.command);
+  if (cmd < static_cast<std::uint8_t>(MicControlCommand::Start) ||
+      cmd > static_cast<std::uint8_t>(MicControlCommand::StatusReport)) {
+    return Result<std::vector<std::uint8_t>>::failure(error(
+        ErrorCode::InvalidLocalArgument, ErrorAction::RejectLocalArgument,
+        "MIC_CONTROL command out of range"));
+  }
+  if (message.channels != 1 && message.channels != 2) {
+    return Result<std::vector<std::uint8_t>>::failure(error(
+        ErrorCode::InvalidLocalArgument, ErrorAction::RejectLocalArgument,
+        "MIC_CONTROL channels must be 1 or 2"));
+  }
+  if (message.sample_rate_hz < kMinAudioSampleRateHz ||
+      message.sample_rate_hz > kMaxAudioSampleRateHz) {
+    return Result<std::vector<std::uint8_t>>::failure(error(
+        ErrorCode::InvalidLocalArgument, ErrorAction::RejectLocalArgument,
+        "MIC_CONTROL sample_rate_hz out of range"));
+  }
+  std::vector<std::uint8_t> out;
+  out.reserve(8);
+  out.push_back(kMicControlEncodingVersion);
+  out.push_back(cmd);
+  out.push_back(message.flags);
+  out.push_back(message.channels);
+  append_u32(out, message.sample_rate_hz);
+  return Result<std::vector<std::uint8_t>>::success(std::move(out));
+}
+
+Result<MicControlMessage> decode_mic_control(
+    std::span<const std::uint8_t> body) {
+  if (body.size() != 8) {
+    return Result<MicControlMessage>::failure(error(
+        ErrorCode::InvalidControlPayload, ErrorAction::DiscardMessage,
+        "MIC_CONTROL body must be 8 bytes"));
+  }
+  if (body[0] != kMicControlEncodingVersion) {
+    return Result<MicControlMessage>::failure(error(
+        ErrorCode::InvalidControlPayload, ErrorAction::DiscardMessage,
+        "MIC_CONTROL unsupported encoding version"));
+  }
+  const std::uint8_t cmd = body[1];
+  const std::uint8_t channels = body[3];
+  const std::uint32_t sample_rate_hz = read_u32(body, 4);
+  if (cmd < static_cast<std::uint8_t>(MicControlCommand::Start) ||
+      cmd > static_cast<std::uint8_t>(MicControlCommand::StatusReport)) {
+    return Result<MicControlMessage>::failure(error(
+        ErrorCode::InvalidControlPayload, ErrorAction::DiscardMessage,
+        "MIC_CONTROL unknown command"));
+  }
+  if (channels != 1 && channels != 2) {
+    return Result<MicControlMessage>::failure(error(
+        ErrorCode::InvalidControlPayload, ErrorAction::DiscardMessage,
+        "MIC_CONTROL channels must be 1 or 2"));
+  }
+  if (sample_rate_hz < kMinAudioSampleRateHz ||
+      sample_rate_hz > kMaxAudioSampleRateHz) {
+    return Result<MicControlMessage>::failure(error(
+        ErrorCode::InvalidControlPayload, ErrorAction::DiscardMessage,
+        "MIC_CONTROL sample_rate_hz out of range"));
+  }
+  MicControlMessage msg;
+  msg.command = static_cast<MicControlCommand>(cmd);
+  msg.flags = body[2];
+  msg.channels = channels;
+  msg.sample_rate_hz = sample_rate_hz;
+  return Result<MicControlMessage>::success(msg);
+}
+
+std::string_view mic_control_command_name(MicControlCommand command) noexcept {
+  switch (command) {
+    case MicControlCommand::Start:
+      return "start";
+    case MicControlCommand::Stop:
+      return "stop";
+    case MicControlCommand::Mute:
+      return "mute";
+    case MicControlCommand::Unmute:
+      return "unmute";
+    case MicControlCommand::StatusReport:
+      return "status_report";
+  }
+  return "unknown";
 }
 
 Result<std::vector<std::uint8_t>> encode_touch_bar_subscribe(
@@ -1396,15 +1541,16 @@ Result<std::vector<std::uint8_t>> encode_audio_payload(const AudioFrame& frame) 
         error(ErrorCode::InvalidLocalArgument, ErrorAction::RejectLocalArgument,
               "audio channel count must be 1 or 2"));
   }
-  if (frame.sample_rate_hz < 8000 || frame.sample_rate_hz > 192000) {
+  if (frame.sample_rate_hz < kMinAudioSampleRateHz ||
+      frame.sample_rate_hz > kMaxAudioSampleRateHz) {
     return Result<std::vector<std::uint8_t>>::failure(
         error(ErrorCode::InvalidLocalArgument, ErrorAction::RejectLocalArgument,
               "audio sample_rate_hz out of supported range"));
   }
-  if (frame.flags != 0) {
+  if ((frame.flags & static_cast<std::uint16_t>(~kAudioFlagValidMask)) != 0) {
     return Result<std::vector<std::uint8_t>>::failure(
         error(ErrorCode::InvalidLocalArgument, ErrorAction::RejectLocalArgument,
-              "audio flags must be zero"));
+              "audio flags contain unknown bits"));
   }
   if (frame.data.empty()) {
     return Result<std::vector<std::uint8_t>>::failure(
@@ -1453,8 +1599,10 @@ Result<AudioFrame> decode_audio_payload(std::span<const std::uint8_t> payload) {
   const std::uint8_t channels = payload[1];
   const std::uint16_t flags = read_u16(payload, 2);
   const std::uint32_t sample_rate_hz = read_u32(payload, 4);
-  if (channels == 0 || channels > 2 || flags != 0 ||
-      sample_rate_hz < 8000 || sample_rate_hz > 192000) {
+  if (channels == 0 || channels > 2 ||
+      (flags & static_cast<std::uint16_t>(~kAudioFlagValidMask)) != 0 ||
+      sample_rate_hz < kMinAudioSampleRateHz ||
+      sample_rate_hz > kMaxAudioSampleRateHz) {
     return Result<AudioFrame>::failure(
         error(ErrorCode::InvalidControlPayload, ErrorAction::DiscardMessage,
               "audio payload header contains invalid parameters"));

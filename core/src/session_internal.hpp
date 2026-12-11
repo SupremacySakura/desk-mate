@@ -23,6 +23,7 @@ constexpr std::uint8_t kProfileEncodingVersion = 1;
 constexpr std::uint8_t kCommitAckFirstIdrStage = 2;
 constexpr std::size_t kMaxPendingLowPriorityOutbound = 36;
 constexpr std::size_t kMaxQueuedClipboardTexts = 32;
+constexpr std::size_t kMaxQueuedV120ControlMessages = 64;
 
 std::vector<std::uint8_t> write_u32(std::uint32_t value);
 std::uint32_t read_u16(std::span<const std::uint8_t> bytes, std::size_t offset);
@@ -130,6 +131,28 @@ class EndpointCore {
                                   bool negotiated, std::uint32_t config_id);
   [[nodiscard]] std::vector<ReceivedClipboardText> take_clipboard_texts_impl();
   void clear_clipboard_state() noexcept;
+  [[nodiscard]] SessionCommandStatus send_color_profile_impl(
+      const ColorProfileMessage& message, std::uint32_t config_id);
+  void handle_set_color_profile_impl(const Header& header,
+                                     const ControlMessage& message);
+  [[nodiscard]] std::vector<ColorProfileMessage>
+  take_color_profile_messages_impl();
+  [[nodiscard]] ColorProfileMessage color_profile_impl() const {
+    return color_profile_;
+  }
+  [[nodiscard]] std::uint64_t color_profile_revision_impl() const {
+    return color_profile_revision_;
+  }
+  [[nodiscard]] SessionCommandStatus send_mic_control_impl(
+      const MicControlMessage& message, std::uint32_t config_id);
+  void handle_mic_control_impl(const Header& header,
+                               const ControlMessage& message);
+  [[nodiscard]] std::vector<MicControlMessage> take_mic_control_messages_impl();
+  void clear_v120_control_state() noexcept;
+  void queue_audio_outbound(std::vector<std::uint8_t> bytes);
+  [[nodiscard]] std::size_t pending_audio_outbound() const noexcept {
+    return audio_outbound_.size();
+  }
   [[nodiscard]] std::uint32_t next_video_seq() { return next_video_seq_++; }
   [[nodiscard]] std::uint32_t next_audio_seq() { return next_audio_seq_++; }
   void queue_clock(const ClockMessage& message, std::uint32_t seq);
@@ -189,6 +212,7 @@ class EndpointCore {
   std::optional<std::uint64_t> deadline_ns_;
   std::optional<NegotiatedStream> negotiated_;
   std::deque<std::vector<std::uint8_t>> outbound_;
+  std::deque<std::vector<std::uint8_t>> audio_outbound_;
   std::deque<std::vector<std::uint8_t>> low_priority_outbound_;
   std::size_t write_offset_{};
   bool outbound_front_is_low_priority_{};
@@ -199,6 +223,10 @@ class EndpointCore {
   std::uint32_t next_clipboard_transfer_id_{1};
   ClipboardReassembler clipboard_reassembler_;
   std::vector<ReceivedClipboardText> received_clipboard_texts_;
+  ColorProfileMessage color_profile_{};
+  std::uint64_t color_profile_revision_{};
+  std::vector<ColorProfileMessage> received_color_profiles_;
+  std::vector<MicControlMessage> received_mic_controls_;
   bool started_{};
   bool liveness_active_{};
   std::uint64_t last_valid_message_ns_{};
