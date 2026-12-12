@@ -633,6 +633,7 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
   deskmate::protocol::WorkMode last_work_mode =
       deskmate::protocol::WorkMode::ExtendedDisplay;
   std::uint64_t last_quality_rev = 0;
+  std::uint64_t last_color_rev = 0;
 
   while (!ch->stop_requested.load(std::memory_order_acquire) &&
          !discovery_stop_.load(std::memory_order_acquire)) {
@@ -958,12 +959,15 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
                             .count();
     const auto cur_work_mode = ch->session->work_mode();
     const auto cur_quality_rev = ch->session->stream_quality_revision();
+    const auto cur_color_rev = ch->session->color_profile_revision();
     const bool mode_or_quality_changed =
         (cur_work_mode != last_work_mode) ||
-        (cur_quality_rev != last_quality_rev);
+        (cur_quality_rev != last_quality_rev) ||
+        (cur_color_rev != last_color_rev);
     if (mode_or_quality_changed) {
       last_work_mode = cur_work_mode;
       last_quality_rev = cur_quality_rev;
+      last_color_rev = cur_color_rev;
       if (ch->injector != nullptr) {
         std::lock_guard ilock(ch->injector_mutex);
         ch->injector->set_drawing_tablet_mode(

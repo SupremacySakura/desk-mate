@@ -53,6 +53,14 @@ AMediaFormat* build_format(const DecoderConfig& config,
   const std::int32_t operating_fps =
       std::max<std::int32_t>(1, static_cast<std::int32_t>(std::ceil(config.frame_rate)));
   AMediaFormat_setInt32(format, AMEDIAFORMAT_KEY_FRAME_RATE, rounded_fps);
+  // Signal limited range (2) and SDR transfer (3); lock BT.709 (1) in
+  // StandardSrgb mode, and let bitstream VUI drive primaries in Auto/DisplayP3.
+  AMediaFormat_setInt32(format, "color-range", 2);
+  AMediaFormat_setInt32(format, "color-transfer", 3);
+  if (config.color_mode ==
+      static_cast<int>(deskmate::protocol::ColorProfileMode::StandardSrgb)) {
+    AMediaFormat_setInt32(format, "color-standard", 1);
+  }
   if (low_latency_hints) {
     AMediaFormat_setInt32(format, "low-latency", 1);
     AMediaFormat_setInt32(format, "priority", 0);

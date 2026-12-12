@@ -561,6 +561,14 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
             link->cached_quality_revision.store(
                 link->session->stream_quality_revision(),
                 std::memory_order_relaxed);
+            (void)link->session->take_color_profile_messages();
+            const auto color_profile = link->session->color_profile();
+            link->cached_color_profile_mode.store(
+                static_cast<std::int32_t>(color_profile.color_mode),
+                std::memory_order_relaxed);
+            link->cached_color_profile_revision.store(
+                link->session->color_profile_revision(),
+                std::memory_order_relaxed);
             std::string snap_platform(
                 deskmate::protocol::client_platform_name(
                     link->session->peer_platform()));

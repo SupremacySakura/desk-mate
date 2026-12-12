@@ -348,6 +348,8 @@ struct DeviceLink : public std::enable_shared_from_this<DeviceLink> {
   std::atomic<std::int32_t> cached_quality_preset{0};
   std::atomic<std::int32_t> cached_max_bitrate_mbps{0};
   std::atomic<std::uint64_t> cached_quality_revision{0};
+  std::atomic<std::int32_t> cached_color_profile_mode{0};
+  std::atomic<std::uint64_t> cached_color_profile_revision{0};
   std::uint32_t next_config_id{0};
 
   std::atomic<int32_t> last_dispatched_capture_intent{0};
@@ -489,7 +491,8 @@ struct DMBridge {
           deskmate::protocol::kInputCapStreamQuality |
           deskmate::protocol::kInputCapStylusPen |
           deskmate::protocol::kInputCapClipboardSync |
-          deskmate::protocol::kInputCapCanvasNativeTouch};
+          deskmate::protocol::kInputCapCanvasNativeTouch |
+          deskmate::protocol::kInputCapColorProfile};
 
   DMLogCallback log_callback = nullptr;
   void *log_context = nullptr;

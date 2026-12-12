@@ -24,6 +24,9 @@ struct ANativeWindow {
 struct AMediaFormat {
   int32_t width{0};
   int32_t height{0};
+  int32_t color_range{-1};
+  int32_t color_transfer{-1};
+  int32_t color_standard{-1};
 };
 
 struct AMediaCodec {
@@ -50,6 +53,9 @@ struct FakeCodecState {
   std::vector<RecordedInput> inputs;
   std::vector<uint8_t> staging_buffer = std::vector<uint8_t>(4096, 0);
   uint64_t last_pts_us{0};
+  int32_t configured_color_range{-1};
+  int32_t configured_color_transfer{-1};
+  int32_t configured_color_standard{-1};
 
   void reset() {
     stall_input.store(false);
@@ -61,6 +67,9 @@ struct FakeCodecState {
     std::lock_guard lock(mutex);
     inputs.clear();
     last_pts_us = 0;
+    configured_color_range = -1;
+    configured_color_transfer = -1;
+    configured_color_standard = -1;
   }
 } g_codec;
 
@@ -95,6 +104,12 @@ void AMediaFormat_setInt32(AMediaFormat* format, const char* name,
     format->width = value;
   } else if (std::strcmp(name, AMEDIAFORMAT_KEY_HEIGHT) == 0) {
     format->height = value;
+  } else if (std::strcmp(name, "color-range") == 0) {
+    format->color_range = value;
+  } else if (std::strcmp(name, "color-transfer") == 0) {
+    format->color_transfer = value;
+  } else if (std::strcmp(name, "color-standard") == 0) {
+    format->color_standard = value;
   }
 }
 
@@ -118,8 +133,14 @@ AMediaCodec* AMediaCodec_createDecoderByType(const char*) {
   return new AMediaCodec();
 }
 
-media_status_t AMediaCodec_configure(AMediaCodec*, const AMediaFormat*,
+media_status_t AMediaCodec_configure(AMediaCodec*, const AMediaFormat* format,
                                      ANativeWindow*, void*, uint32_t) {
+  if (format != nullptr) {
+    std::lock_guard lock(g_codec.mutex);
+    g_codec.configured_color_range = format->color_range;
+    g_codec.configured_color_transfer = format->color_transfer;
+    g_codec.configured_color_standard = format->color_standard;
+  }
   return AMEDIA_OK;
 }
 
@@ -519,6 +540,36 @@ void test_recovery_pframe_retries_idr_request_after_cooldown() {
   decoder.close();
 }
 
+void test_color_profile_media_format_signaling() {
+  g_codec.reset();
+  deskmate::android::VideoDecoder decoder;
+  ANativeWindow window;
+  std::string error;
+
+  // StandardSrgb (1) explicitly locks BT.709 standard (1) + limited range (2) + SDR (3).
+  deskmate::android::DecoderConfig srgb_cfg{"video/avc", 1920, 1080, 60.0, 1};
+  CHECK(decoder.open(srgb_cfg, &window, error));
+  {
+    std::lock_guard lock(g_codec.mutex);
+    CHECK(g_codec.configured_color_range == 2);
+    CHECK(g_codec.configured_color_transfer == 3);
+    CHECK(g_codec.configured_color_standard == 1);
+  }
+  decoder.close();
+
+  // DisplayP3 (2) sets limited range + SDR and leaves color-standard unset so VUI drives P3.
+  g_codec.reset();
+  deskmate::android::DecoderConfig p3_cfg{"video/hevc", 2560, 1600, 60.0, 2};
+  CHECK(decoder.open(p3_cfg, &window, error));
+  {
+    std::lock_guard lock(g_codec.mutex);
+    CHECK(g_codec.configured_color_range == 2);
+    CHECK(g_codec.configured_color_transfer == 3);
+    CHECK(g_codec.configured_color_standard == -1);
+  }
+  decoder.close();
+}
+
 }  // namespace
 
 int main() {
@@ -527,6 +578,7 @@ int main() {
   test_input_error_triggers_keyframe_request_and_close_resets();
   test_dequeue_error_triggers_awaiting_keyframe_and_idr_request();
   test_recovery_pframe_retries_idr_request_after_cooldown();
+  test_color_profile_media_format_signaling();
   if (failures != 0) {
     std::fprintf(stderr, "%d video decoder test(s) failed\n", failures);
     return 1;

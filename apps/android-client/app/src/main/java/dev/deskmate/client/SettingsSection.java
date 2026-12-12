@@ -49,6 +49,7 @@ final class SettingsSection {
         void onSelectCodec(String codec);
         void onSelectStreamQuality(int preset);
         void onSelectMaxBitrateMbps(int mbps);
+        void onSelectColorProfile(int mode);
         void onSelectResolution(String key);
         void onApplyCustomResolution(String rawWidth, String rawHeight);
         void onSelectRefreshHz(int encodedHz);
@@ -94,6 +95,9 @@ final class SettingsSection {
     private TextView settingsCodecHintView;
     private TextView settingsQualityHintView;
     private TextView settingsBitrateHintView;
+    private View colorProfileDividerView;
+    private View colorProfileSectionView;
+    private TextView settingsColorProfileHintView;
     private TextView settingsResolutionHintView;
     private EditText customWidthInput;
     private EditText customHeightInput;
@@ -128,6 +132,7 @@ final class SettingsSection {
     private final List<LinearLayout> bitrateOptionCards = new ArrayList<>();
     private final List<TextView> bitrateOptionTitles = new ArrayList<>();
     private final List<TextView> bitrateOptionSubtitles = new ArrayList<>();
+    private final List<TextView> colorProfileOptionTitles = new ArrayList<>();
     private final List<LinearLayout> resolutionOptionCards = new ArrayList<>();
     private final List<TextView> resolutionOptionTitles = new ArrayList<>();
     private final List<TextView> resolutionOptionSubtitles = new ArrayList<>();
@@ -140,6 +145,7 @@ final class SettingsSection {
     private String lastSelectedCodecCard;
     private String lastSelectedQualityCard;
     private String lastSelectedBitrateCard;
+    private String lastSelectedColorProfileCard;
     private String lastSelectedResolutionCard;
     private String lastSelectedRefreshCard;
 
@@ -168,6 +174,9 @@ final class SettingsSection {
         settingsCodecHintView = null;
         settingsQualityHintView = null;
         settingsBitrateHintView = null;
+        colorProfileDividerView = null;
+        colorProfileSectionView = null;
+        settingsColorProfileHintView = null;
         settingsResolutionHintView = null;
         customWidthInput = null;
         customHeightInput = null;
@@ -194,6 +203,7 @@ final class SettingsSection {
         bitrateOptionCards.clear();
         bitrateOptionTitles.clear();
         bitrateOptionSubtitles.clear();
+        colorProfileOptionTitles.clear();
         resolutionOptionCards.clear();
         resolutionOptionTitles.clear();
         resolutionOptionSubtitles.clear();
@@ -205,6 +215,7 @@ final class SettingsSection {
         lastSelectedCodecCard = null;
         lastSelectedQualityCard = null;
         lastSelectedBitrateCard = null;
+        lastSelectedColorProfileCard = null;
         lastSelectedResolutionCard = null;
         lastSelectedRefreshCard = null;
     }
@@ -661,6 +672,9 @@ final class SettingsSection {
                           String preferredCodec,
                           int streamQualityPreset,
                           int maxBitrateMbps,
+                          int colorProfileMode,
+                          int activeColorProfile,
+                          boolean hostSupportsColorProfile,
                           String preferredResolution,
                           int customWidth,
                           int customHeight,
@@ -753,6 +767,33 @@ final class SettingsSection {
                 bitrateOptionTitles.get(index).setTypeface(selected ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
                 bitrateOptionTitles.get(index).setTextColor(selected ? palette.accent : palette.ink);
                 bitrateOptionSubtitles.get(index).setTextColor(selected ? palette.accent : palette.inkMuted);
+            }
+        }
+        final int visColor = hostSupportsColorProfile ? View.VISIBLE : View.GONE;
+        if (colorProfileDividerView != null && colorProfileDividerView.getVisibility() != visColor) {
+            colorProfileDividerView.setVisibility(visColor);
+        }
+        if (colorProfileSectionView != null && colorProfileSectionView.getVisibility() != visColor) {
+            colorProfileSectionView.setVisibility(visColor);
+        }
+        final int normColorMode = UiModels.normalizeColorProfileMode(colorProfileMode);
+        final int normActiveColor = UiModels.normalizeColorProfileMode(activeColorProfile);
+        if (settingsColorProfileHintView != null) {
+            UiModels.setTextIfChanged(settingsColorProfileHintView,
+                "当前生效：" + UiModels.colorProfileDisplayName(normActiveColor)
+                    + " · 自动模式优先随主机色域透传 Display P3（实时生效）");
+        }
+        final String colorRenderKey = palette.dark + "|" + normColorMode;
+        if (!colorRenderKey.equals(lastSelectedColorProfileCard)) {
+            lastSelectedColorProfileCard = colorRenderKey;
+            for (int index = 0; index < colorProfileOptionTitles.size() && index < UiModels.COLOR_PROFILE_VALUES.length; index++) {
+                final boolean selected = normColorMode == UiModels.COLOR_PROFILE_VALUES[index];
+                final TextView seg = colorProfileOptionTitles.get(index);
+                seg.setBackground(selected
+                    ? StudioDrawables.pill(activity, palette.segThumb, Color.TRANSPARENT, 0f)
+                    : null);
+                seg.setTypeface(selected ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+                seg.setTextColor(selected ? palette.ink : palette.inkSecondary);
             }
         }
         if (settingsResolutionHintView != null) {
@@ -1345,6 +1386,59 @@ final class SettingsSection {
             compact ? ViewGroup.LayoutParams.MATCH_PARENT : UiModels.dp(activity, 460f),
             ViewGroup.LayoutParams.WRAP_CONTENT));
         card.addView(bitrateSection);
+
+        // 6. 色彩模式（实时生效，仅支持新协议主机可见）
+        colorProfileDividerView = makeSettingsRowDivider(activity, palette);
+        colorProfileDividerView.setVisibility(View.GONE);
+        card.addView(colorProfileDividerView);
+
+        final LinearLayout colorSection = new LinearLayout(activity);
+        colorSection.setOrientation(LinearLayout.VERTICAL);
+        colorSection.setPadding(
+            UiModels.dp(activity, 16f), UiModels.dp(activity, 14f),
+            UiModels.dp(activity, 16f), UiModels.dp(activity, 16f));
+        colorSection.setVisibility(View.GONE);
+        colorProfileSectionView = colorSection;
+
+        final TextView colorTitle = new TextView(activity);
+        colorTitle.setText("色彩模式");
+        colorTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
+        colorTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        colorTitle.setTextColor(palette.ink);
+        colorSection.addView(colorTitle, UiModels.bottomMarginLp(activity, 3f));
+
+        settingsColorProfileHintView = new TextView(activity);
+        settingsColorProfileHintView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        settingsColorProfileHintView.setLineSpacing(UiModels.dp(activity, 2f), 1.0f);
+        settingsColorProfileHintView.setTextColor(palette.inkSecondary);
+        colorSection.addView(settingsColorProfileHintView, UiModels.bottomMarginLp(activity, 10f));
+
+        final LinearLayout colorTrack = new LinearLayout(activity);
+        colorTrack.setOrientation(LinearLayout.HORIZONTAL);
+        colorTrack.setPadding(
+            UiModels.dp(activity, 3f), UiModels.dp(activity, 3f),
+            UiModels.dp(activity, 3f), UiModels.dp(activity, 3f));
+        colorTrack.setBackground(StudioDrawables.pill(
+            activity, palette.subtle, Color.TRANSPARENT, 0f));
+        for (int index = 0; index < UiModels.COLOR_PROFILE_VALUES.length; index++) {
+            final int val = UiModels.COLOR_PROFILE_VALUES[index];
+            final TextView seg = new TextView(activity);
+            seg.setText(UiModels.COLOR_PROFILE_TITLES[index]);
+            seg.setTextSize(TypedValue.COMPLEX_UNIT_SP, compact ? 12f : 13f);
+            seg.setGravity(Gravity.CENTER);
+            seg.setPadding(
+                UiModels.dp(activity, 6f), UiModels.dp(activity, 7f),
+                UiModels.dp(activity, 6f), UiModels.dp(activity, 7f));
+            UiModels.attachPressScale(seg);
+            seg.setOnClickListener(v -> callbacks.onSelectColorProfile(val));
+            colorProfileOptionTitles.add(seg);
+            colorTrack.addView(seg, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        }
+        colorSection.addView(colorTrack, new LinearLayout.LayoutParams(
+            compact ? ViewGroup.LayoutParams.MATCH_PARENT : UiModels.dp(activity, 420f),
+            ViewGroup.LayoutParams.WRAP_CONTENT));
+        card.addView(colorSection);
 
         return card;
     }

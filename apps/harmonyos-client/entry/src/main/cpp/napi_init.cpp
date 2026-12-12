@@ -772,6 +772,19 @@ napi_value SetStreamQuality(napi_env env, napi_callback_info info)
                  preset, max_bitrate_mbps));
 }
 
+napi_value SetColorProfile(napi_env env, napi_callback_info info)
+{
+    std::size_t argc = 1;
+    napi_value argv[1] = {nullptr};
+    std::int32_t color_mode = 0;
+    if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) != napi_ok ||
+        argc < 1 || napi_get_value_int32(env, argv[0], &color_mode) != napi_ok) {
+        return Boolean(env, false);
+    }
+    return Boolean(
+        env, deskmate::device::DeviceEngine::Instance().SetColorProfile(color_mode));
+}
+
 napi_value SetPreferredCodec(napi_env env, napi_callback_info info)
 {
     std::size_t argc = 1;
@@ -1144,6 +1157,8 @@ napi_value Init(napi_env env, napi_value exports)
         {"setWorkMode", nullptr, SetWorkMode, nullptr, nullptr, nullptr,
          napi_default, nullptr},
         {"setStreamQuality", nullptr, SetStreamQuality, nullptr, nullptr, nullptr,
+         napi_default, nullptr},
+        {"setColorProfile", nullptr, SetColorProfile, nullptr, nullptr, nullptr,
          napi_default, nullptr},
         {"setPreferredCodec", nullptr, SetPreferredCodec, nullptr, nullptr,
          nullptr, napi_default, nullptr},

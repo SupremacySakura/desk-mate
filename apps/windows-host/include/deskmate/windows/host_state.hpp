@@ -192,6 +192,7 @@ struct ActiveSessionView {
   deskmate::protocol::StreamQualityPreset quality_preset{
       deskmate::protocol::StreamQualityPreset::Standard};
   std::uint16_t max_bitrate_mbps{0};
+  std::string effective_color_space_label{"sRGB (BT.709)"};
   int live_fps{};
   double live_bitrate_mbps{};
   std::uint64_t input_event_count{};

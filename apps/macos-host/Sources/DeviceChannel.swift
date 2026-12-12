@@ -108,6 +108,9 @@ final class DeviceChannel {
     var qualityPreset: StreamQualityPreset = .standard
     var maxBitrateMbps: Int = 0
     var lastQualityRevision: UInt64 = 0
+    var colorProfileMode: ColorProfileMode = .auto
+    var effectiveColorSpace: EffectiveColorSpace = .bt709
+    var lastColorProfileRevision: UInt64 = 0
     var virtualSerial: UInt32 = 0
     var manualDisplayID: UInt32? = nil
     var displaySession: DisplaySession? = nil

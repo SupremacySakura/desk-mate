@@ -105,6 +105,14 @@ int32_t dm_bridge_link_stream_quality(DMBridge *bridge, uint64_t link_id,
                                       int32_t *preset_out,
                                       int32_t *max_bitrate_mbps_out,
                                       uint64_t *revision_out);
+/* Reads the latest client-requested color profile mode (0=Auto, 1=StandardSrgb, 2=DisplayP3) and monotonic revision. */
+int32_t dm_bridge_link_color_profile(DMBridge *bridge, uint64_t link_id,
+                                     int32_t *mode_out,
+                                     uint64_t *revision_out);
+/* Sends a SetColorProfile Ack with the host's active effective color mode (1=StandardSrgb, 2=DisplayP3). */
+int32_t dm_bridge_send_color_profile_ack_for_link(DMBridge *bridge,
+                                                  uint64_t link_id,
+                                                  int32_t effective_mode);
 /* Requests a live session resolution/refresh reconfiguration on `link_id` (e.g. for MirrorDisplay proportional fit). Returns 1 if initiated, 0 otherwise. */
 int32_t dm_bridge_request_resolution_for_link(DMBridge *bridge, uint64_t link_id,
                                               int32_t width, int32_t height,

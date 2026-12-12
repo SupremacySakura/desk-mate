@@ -74,7 +74,8 @@ void SessionLink::start_new_session(std::uint32_t video_stream_id,
       deskmate::protocol::kInputCapMirrorDisplay |
       deskmate::protocol::kInputCapStreamQuality |
       deskmate::protocol::kInputCapClipboardSync |
-      deskmate::protocol::kInputCapCanvasNativeTouch;
+      deskmate::protocol::kInputCapCanvasNativeTouch |
+      deskmate::protocol::kInputCapColorProfile;
   if (stylus_pen_available_) {
     input_caps = static_cast<std::uint16_t>(
         input_caps | deskmate::protocol::kInputCapStylusPen);
@@ -261,6 +262,30 @@ deskmate::protocol::StreamQualityMessage SessionLink::stream_quality() const {
 std::uint64_t SessionLink::stream_quality_revision() const {
   std::lock_guard lock(session_mutex_);
   return session_ != nullptr ? session_->stream_quality_revision() : 0;
+}
+
+deskmate::protocol::ColorProfileMessage SessionLink::color_profile() const {
+  std::lock_guard lock(session_mutex_);
+  return session_ != nullptr ? session_->color_profile()
+                             : deskmate::protocol::ColorProfileMessage{};
+}
+
+std::uint64_t SessionLink::color_profile_revision() const {
+  std::lock_guard lock(session_mutex_);
+  return session_ != nullptr ? session_->color_profile_revision() : 0;
+}
+
+void SessionLink::send_color_profile_ack(
+    deskmate::protocol::ColorProfileMode effective_mode) {
+  std::lock_guard lock(session_mutex_);
+  if (session_ == nullptr) {
+    return;
+  }
+  deskmate::protocol::ColorProfileMessage msg{};
+  msg.flags = deskmate::protocol::kColorProfileFlagAck;
+  msg.color_mode = effective_mode;
+  msg.reserved = 0;
+  (void)session_->send_color_profile(msg);
 }
 
 bool SessionLink::request_resolution_reconfigure(std::uint16_t width,

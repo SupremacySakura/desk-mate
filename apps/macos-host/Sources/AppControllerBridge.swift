@@ -142,6 +142,26 @@ extension AppController {
                 channel.maxBitrateMbps = Int(max(0, maxMbpsRaw))
                 channel.capture?.updateStreamQuality(preset: channel.qualityPreset, maxBitrateMbps: channel.maxBitrateMbps)
             }
+            var colorModeRaw: Int32 = 0
+            var colorRev: UInt64 = 0
+            if dm_bridge_link_color_profile(bridge, channel.linkID, &colorModeRaw, &colorRev) != 0,
+               colorRev != channel.lastColorProfileRevision {
+                channel.lastColorProfileRevision = colorRev
+                let requestedMode = ColorProfileMode(rawValue: colorModeRaw) ?? .auto
+                channel.colorProfileMode = requestedMode
+                let resolved: EffectiveColorSpace
+                if let capture = channel.capture {
+                    resolved = capture.updateColorProfile(mode: requestedMode)
+                } else {
+                    let displayID = channel.displaySession?.info.displayID ?? CGMainDisplayID()
+                    resolved = EffectiveColorSpace.resolve(
+                        requested: requestedMode,
+                        sourceIsWideGamut: CapturePipeline.displayIsWideGamut(displayID)
+                    )
+                }
+                channel.effectiveColorSpace = resolved
+                _ = dm_bridge_send_color_profile_ack_for_link(bridge, channel.linkID, resolved.rawValue)
+            }
             let liveMode = snap.workMode ?? dm_bridge_link_work_mode(bridge, channel.linkID)
             if liveMode != channel.workMode {
                 let prevMode = channel.workMode
@@ -263,6 +283,7 @@ extension AppController {
                 mirrorSourceDisplayID: channel.mirrorSourceDisplayID,
                 qualityPreset: channel.qualityPreset,
                 maxBitrateMbps: channel.maxBitrateMbps,
+                effectiveColorSpaceLabel: channel.capture?.activeColorSpace.displayLabel ?? channel.effectiveColorSpace.displayLabel,
                 liveFps: channel.liveFps,
                 liveBitrateMbps: channel.liveBitrateMbps,
                 inputEventCount: Int(channel.inputEvents),
@@ -476,12 +497,13 @@ extension AppController {
             let capStats = channel.capture?.statsSnapshot()
             let capDetail = capStats.map {
                 String(
-                    format: "capTarget=%.2fHz recv=%d enc=%d kf=%d encDrop=%d skip=%d winFps=%.1f gapMs=%.1f/%.1f/%.1f targetMbps=%.1f",
+                    format: "capTarget=%.2fHz recv=%d enc=%d kf=%d encDrop=%d skip=%d winFps=%.1f gapMs=%.1f/%.1f/%.1f targetMbps=%.1f color=%@",
                     $0.targetFrameRate, $0.receivedFrames, $0.encodedFrames, $0.keyframeCount,
                     $0.encoderDroppedFrames, $0.skippedStatusFrames, $0.windowFps,
-                    $0.windowMinGapMs, $0.windowAvgGapMs, $0.windowMaxGapMs, $0.targetBitrateMbps
+                    $0.windowMinGapMs, $0.windowAvgGapMs, $0.windowMaxGapMs, $0.targetBitrateMbps,
+                    $0.effectiveColorSpaceLabel
                 )
-            } ?? "capture=inactive"
+            } ?? "capture=inactive color=\(channel.effectiveColorSpace.displayLabel)"
             let linkSnap = channel.lastBridgeLinkSnapshot
             let usbDetail = linkSnap.map {
                 "usbSent=\($0.framesSent)/\($0.framesSubmitted) rej=\($0.framesRejected)(idr=\($0.idrWaitRejects ?? 0) inv=\($0.invalidRejects ?? 0) oth=\($0.otherRejects ?? 0)) backlog=\($0.framesDroppedBacklog) timeout=\($0.writeTimeouts ?? 0) pending=\($0.pendingVideoBytes ?? 0)B"
@@ -522,8 +544,8 @@ extension AppController {
         windowModel.state.hostName.withCString { dm_bridge_set_host_name(bridge, $0) }
         let hidTrackpadAvailable = InputInjector.hasVirtualTrackpadHID
         let trackpadBackend: UInt8 = hidTrackpadAvailable ? 1 : 2
-        // 0x00FF (Keyboard..ClipboardSync) | 0x0100 (kInputCapCanvasNativeTouch)
-        let hostInputCapabilities: UInt16 = 0x01FF
+        // 0x00FF (Keyboard..ClipboardSync) | 0x0100 (kInputCapCanvasNativeTouch) | 0x0200 (kInputCapColorProfile)
+        let hostInputCapabilities: UInt16 = 0x03FF
         dm_bridge_set_host_capabilities(bridge, 1, trackpadBackend, hostInputCapabilities)
         dm_bridge_set_mirror_available(bridge, DisplayInventory.physicalDisplays().isEmpty ? 0 : 1)
         dm_bridge_set_log(bridge, { message, _ in

@@ -40,6 +40,8 @@ import {
 import {
   buildWorkModesForState,
   codecDisplayName,
+  colorProfileDisplayName,
+  normalizeColorProfileMode,
   DEFAULT_TRACKPAD_SCROLL_SPEED,
   DEFAULT_TRACKPAD_SPEED,
   DiagnosticRow,
@@ -140,6 +142,7 @@ PersistentStorage.persistProp('deskMateShowFps', false);
 PersistentStorage.persistProp('deskMateCodec', 'auto');
 PersistentStorage.persistProp('deskMateStreamQuality', 0);
 PersistentStorage.persistProp('deskMateMaxBitrateMbps', 0);
+PersistentStorage.persistProp('deskMateColorProfile', 0);
 PersistentStorage.persistProp('deskMateRefreshHz', 0);
 PersistentStorage.persistProp('deskMateResolution', 'auto');
 PersistentStorage.persistProp('deskMateCustomWidth', 1920);
@@ -174,6 +177,7 @@ struct Index {
   @StorageLink('deskMateCodec') private preferredCodec: string = 'auto';
   @StorageLink('deskMateStreamQuality') private streamQualityPreset: number = 0;
   @StorageLink('deskMateMaxBitrateMbps') private maxBitrateMbps: number = 0;
+  @StorageLink('deskMateColorProfile') private colorProfileMode: number = 0;
   @StorageLink('deskMateRefreshHz') private preferredRefreshHz: number = 0;
   @StorageLink('deskMateResolution') private preferredResolution: string = 'auto';
   @StorageLink('deskMateCustomWidth') private customWidth: number = 1920;
@@ -201,6 +205,8 @@ struct Index {
   @State private hostSupportsStylusPen: boolean = false;
   @State private hostSupportsCanvasNativeTouch: boolean = false;
   @State private hostSupportsClipboardSync: boolean = false;
+  @State private hostSupportsColorProfile: boolean = false;
+  @State private activeColorProfile: number = 0;
   @State private tabletTargetWidth: number = 0;
   @State private tabletTargetHeight: number = 0;
   @State private drawingTabletHideToken: number = 0;
@@ -326,6 +332,8 @@ struct Index {
         this.hostSupportsStylusPen = false;
         this.hostSupportsCanvasNativeTouch = false;
         this.hostSupportsClipboardSync = false;
+        this.hostSupportsColorProfile = false;
+        this.activeColorProfile = 0;
         this.displayCanvasTouchActive = false;
         this.clipboardEchoGuard.reset();
         this.tabletTargetWidth = 0;
@@ -1223,6 +1231,23 @@ struct Index {
     }
   }
 
+  private selectColorProfile(mode: number): void {
+    const normalized: number = normalizeColorProfileMode(mode);
+    if (this.colorProfileMode === normalized) {
+      return;
+    }
+    this.colorProfileMode = normalized;
+    native.setColorProfile(normalized);
+    const parsed: EngineSnapshot | undefined = this.parseEngine();
+    const sessionEstablished: boolean = parsed !== undefined && (
+      parsed.session === 'streaming' || parsed.session === 'paused' ||
+      parsed.session === 'reconfiguring' || parsed.session === 'awaiting_first_idr'
+    );
+    if (this.link.state === 'connected' && sessionEstablished && !this.hostSupportsColorProfile) {
+      this.showToast('当前电脑端版本暂不支持色彩模式切换');
+    }
+  }
+
   private selectRefreshHz(encodedHz: number): void {
     if (this.preferredRefreshHz === encodedHz) {
       return;
@@ -1452,6 +1477,8 @@ struct Index {
         this.frameReady = false;
         this.hostSupportsCanvasNativeTouch = false;
         this.hostSupportsClipboardSync = false;
+        this.hostSupportsColorProfile = false;
+        this.activeColorProfile = 0;
         this.displayCanvasTouchActive = false;
         this.fps = 0;
         this.rxFps = 0;
@@ -1620,6 +1647,7 @@ struct Index {
       normalizeStreamQualityPreset(this.streamQualityPreset),
       normalizeMaxBitrateMbps(this.maxBitrateMbps)
     );
+    native.setColorProfile(normalizeColorProfileMode(this.colorProfileMode));
     native.setPreferredRefreshHz(this.preferredRefreshHz);
     this.syncPreferredResolutionToNative();
     try {
@@ -1773,6 +1801,12 @@ struct Index {
       }
       if (parsed.hostSupportsClipboardSync !== undefined) {
         this.hostSupportsClipboardSync = parsed.hostSupportsClipboardSync;
+      }
+      if (parsed.hostSupportsColorProfile !== undefined) {
+        this.hostSupportsColorProfile = parsed.hostSupportsColorProfile;
+      }
+      if (parsed.activeColorProfile !== undefined) {
+        this.activeColorProfile = normalizeColorProfileMode(parsed.activeColorProfile);
       }
     }
     if (parsed.tabletTargetWidth !== undefined && parsed.tabletTargetWidth > 0) {
@@ -2522,7 +2556,8 @@ struct Index {
       { label: '会话阶段', value: parsed.session },
       { label: '工作模式', value: parsed.workMode === 4 ? '数位板' : (parsed.workMode === 3 ? '镜像主屏' : (parsed.workMode === 2 ? '键盘与触控板' : '扩展副屏')) },
       { label: '画质与码率', value: `${streamQualityDisplayName(this.streamQualityPreset)} · 上限 ${maxBitrateDisplayName(this.maxBitrateMbps)}` },
-      { label: '主机能力', value: `0x${(parsed.inputCapabilities || 0).toString(16).toUpperCase().padStart(4, '0')} · 镜像=${parsed.hostSupportsMirrorDisplay ? '支持' : '否'} · 画质=${parsed.hostSupportsStreamQuality ? '支持' : '否'} · 压感笔=${parsed.hostSupportsStylusPen ? '支持' : '否'} · 画布触控=${parsed.hostSupportsCanvasNativeTouch ? '支持' : '否'} · 剪贴板=${parsed.hostSupportsClipboardSync ? '支持' : '否'}` },
+      { label: '色彩模式', value: `${colorProfileDisplayName(this.colorProfileMode)}（生效：${colorProfileDisplayName(this.activeColorProfile)}）` },
+      { label: '主机能力', value: `0x${(parsed.inputCapabilities || 0).toString(16).toUpperCase().padStart(4, '0')} · 镜像=${parsed.hostSupportsMirrorDisplay ? '支持' : '否'} · 画质=${parsed.hostSupportsStreamQuality ? '支持' : '否'} · 压感笔=${parsed.hostSupportsStylusPen ? '支持' : '否'} · 画布触控=${parsed.hostSupportsCanvasNativeTouch ? '支持' : '否'} · 色彩=${parsed.hostSupportsColorProfile ? '支持' : '否'} · 剪贴板=${parsed.hostSupportsClipboardSync ? '支持' : '否'}` },
       { label: '触控后端', value: trackpadBackendLabel(parsed.trackpadBackend) },
       { label: '协商编码', value: `${parsed.codec || '未协商'}（偏好：${codecDisplayName(parsed.preferredCodec || this.preferredCodec)}）` },
       { label: '输出规格', value: `${parsed.resolution || parsed.profile || '未协商'}（目标：${resTargetLabel} · ${refreshLabel} / 屏幕 ${parsed.displayResolution || ''}@${parsed.displayRefreshHz || 0}Hz）` },
@@ -2560,6 +2595,9 @@ struct Index {
       preferredCodec: this.preferredCodec,
       streamQualityPreset: normalizeStreamQualityPreset(this.streamQualityPreset),
       maxBitrateMbps: normalizeMaxBitrateMbps(this.maxBitrateMbps),
+      colorProfileMode: normalizeColorProfileMode(this.colorProfileMode),
+      activeColorProfile: normalizeColorProfileMode(this.activeColorProfile),
+      hostSupportsColorProfile: this.hostSupportsColorProfile,
       preferredRefreshHz: this.preferredRefreshHz,
       preferredResolution: this.preferredResolution,
       customWidth: this.customWidth,
@@ -2602,6 +2640,7 @@ struct Index {
       onSelectCodec: (codec: string) => this.selectCodec(codec),
       onSelectStreamQuality: (preset: number) => this.selectStreamQuality(preset),
       onSelectMaxBitrateMbps: (mbps: number) => this.selectMaxBitrateMbps(mbps),
+      onSelectColorProfile: (mode: number) => this.selectColorProfile(mode),
       onSelectResolution: (key: string) => this.selectResolution(key),
       onCustomWidthChange: (val: string) => {
         this.customWidthDraft = val;

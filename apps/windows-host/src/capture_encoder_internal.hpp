@@ -107,7 +107,9 @@ inline constexpr GUID kMfLowLatencyAttr = {
 bool try_configure_mft_types(IMFTransform* encoder, int width, int height,
                              double requested_fps, bool hevc, UINT32 bitrate,
                              double& chosen_fps_out, HRESULT& last_out_hr,
-                             HRESULT& last_in_hr);
+                             HRESULT& last_in_hr,
+                             bool target_display_p3 = false,
+                             bool* p3_accepted_out = nullptr);
 std::string wide_to_utf8(const wchar_t* text);
 std::wstring utf8_to_wide(const std::string& text);
 std::uint32_t stable_display_id(const std::string& device_name,

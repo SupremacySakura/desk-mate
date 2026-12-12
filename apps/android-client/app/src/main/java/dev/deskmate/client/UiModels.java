@@ -89,6 +89,9 @@ final class UiModels {
         "按画质自适应", "省流", "均衡", "高清", "超清", "极清"
     };
 
+    static final int[] COLOR_PROFILE_VALUES = { 0, 1, 2 };
+    static final String[] COLOR_PROFILE_TITLES = { "自动", "标准 sRGB", "广色域 P3" };
+
     static final String[] RESOLUTION_VALUES = {
         "auto", "1280x720", "1920x1080", "1920x1200",
         "2560x1440", "2560x1600", "2160x1440", "custom"
@@ -240,10 +243,13 @@ final class UiModels {
         long workModeRejectionCount;
         int streamQualityPreset;
         int maxBitrateMbps;
+        int colorProfileMode;
+        int activeColorProfile;
         boolean hostSupportsMirrorDisplay;
         boolean hostSupportsStreamQuality;
         boolean hostSupportsStylusPen;
         boolean hostSupportsCanvasNativeTouch;
+        boolean hostSupportsColorProfile;
         boolean hostSupportsClipboardSync;
         int tabletTargetWidth;
         int tabletTargetHeight;
@@ -295,10 +301,13 @@ final class UiModels {
             snap.workModeRejectionCount = obj.optLong("workModeRejectionCount", 0L);
             snap.streamQualityPreset = obj.optInt("streamQualityPreset", 0);
             snap.maxBitrateMbps = obj.optInt("maxBitrateMbps", 0);
+            snap.colorProfileMode = obj.optInt("colorProfileMode", 0);
+            snap.activeColorProfile = obj.optInt("activeColorProfile", 0);
             snap.hostSupportsMirrorDisplay = obj.optBoolean("hostSupportsMirrorDisplay", false);
             snap.hostSupportsStreamQuality = obj.optBoolean("hostSupportsStreamQuality", false);
             snap.hostSupportsStylusPen = obj.optBoolean("hostSupportsStylusPen", false);
             snap.hostSupportsCanvasNativeTouch = obj.optBoolean("hostSupportsCanvasNativeTouch", false);
+            snap.hostSupportsColorProfile = obj.optBoolean("hostSupportsColorProfile", false);
             snap.hostSupportsClipboardSync = obj.optBoolean("hostSupportsClipboardSync", false);
             snap.tabletTargetWidth = obj.optInt("tabletTargetWidth", 0);
             snap.tabletTargetHeight = obj.optInt("tabletTargetHeight", 0);
@@ -360,6 +369,21 @@ final class UiModels {
     static String maxBitrateDisplayName(int mbps) {
         final int normalized = normalizeMaxBitrateMbps(mbps);
         return normalized == 0 ? "自动" : (normalized + " Mbps");
+    }
+
+    static int normalizeColorProfileMode(int mode) {
+        return (mode >= 0 && mode <= 2) ? mode : 0;
+    }
+
+    static String colorProfileDisplayName(int mode) {
+        final int normalized = normalizeColorProfileMode(mode);
+        if (normalized == 1) {
+            return "标准 sRGB";
+        }
+        if (normalized == 2) {
+            return "广色域 P3";
+        }
+        return "自动";
     }
 
     static List<WorkModeItem> buildWorkModesForState(

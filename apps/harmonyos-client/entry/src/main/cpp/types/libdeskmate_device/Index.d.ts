@@ -28,6 +28,7 @@ export const sendPenInput: (
 export const noteLifecycle: (event: string) => boolean;
 export const setWorkMode: (mode: number) => boolean;
 export const setStreamQuality: (preset: number, maxBitrateMbps: number) => boolean;
+export const setColorProfile: (colorMode: number) => boolean;
 export const setPreferredCodec: (codec: string) => boolean;
 export const setPreferredRefreshHz: (refreshHz: number) => boolean;
 export const setPreferredResolution: (width: number, height: number) => boolean;

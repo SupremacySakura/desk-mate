@@ -627,6 +627,21 @@ bool DeviceEngine::SetStreamQuality(int preset, int max_bitrate_mbps)
     return true;
 }
 
+bool DeviceEngine::SetColorProfile(int color_mode)
+{
+    const int norm_mode = (color_mode == 1 || color_mode == 2) ? color_mode : 0;
+    color_profile_mode_.store(norm_mode, std::memory_order_release);
+    color_profile_dirty_.store(true, std::memory_order_release);
+    const int fd = wake_fd_.load(std::memory_order_acquire);
+    if (fd >= 0) {
+        const std::uint64_t value = 1;
+        const ssize_t written = ::write(fd, &value, sizeof(value));
+        (void)written;
+    }
+    OH_LOG_INFO(LOG_APP, "requested color profile mode=%{public}d", norm_mode);
+    return true;
+}
+
 bool DeviceEngine::SendTouchBarSubscribe(std::uint16_t feature_mask,
                                          std::uint8_t flags,
                                          std::uint8_t spectrum_hz,
@@ -935,6 +950,7 @@ bool DeviceEngine::EnsureDecoder()
     if (decoder_ == nullptr) {
         decoder_ = std::make_unique<VideoDecoder>(wake_fd_.load(std::memory_order_acquire));
     }
+    decoder_->SetColorMode(active_color_profile_.load(std::memory_order_acquire));
     const bool ok = decoder_->Open(config, window);
     {
         std::lock_guard lock(mutex_);
@@ -1379,6 +1395,11 @@ void DeviceEngine::WorkerMain()
             stream_quality_preset_.load(std::memory_order_acquire) != 0 ||
                 max_bitrate_mbps_.load(std::memory_order_acquire) != 0,
             std::memory_order_release);
+        active_color_profile_.store(0, std::memory_order_release);
+        last_color_profile_rev_ = 0;
+        color_profile_dirty_.store(
+            color_profile_mode_.load(std::memory_order_acquire) != 0,
+            std::memory_order_release);
         pending_decoder_recovery_ = false;
         pending_decoder_recovery_reason_ = nullptr;
         config_dirty_.store(true, std::memory_order_release);
@@ -1503,6 +1524,30 @@ void DeviceEngine::WorkerMain()
                     }
                 }
             }
+            if (color_profile_dirty_.load(std::memory_order_acquire) &&
+                session_ != nullptr &&
+                session_->state() == SessionState::Streaming) {
+                const bool host_supports_color =
+                    (session_->host_capabilities().input_capabilities &
+                     protocol::kInputCapColorProfile) != 0;
+                if (!host_supports_color) {
+                    color_profile_dirty_.store(false, std::memory_order_release);
+                    active_color_profile_.store(0, std::memory_order_release);
+                    if (decoder_ != nullptr) {
+                        decoder_->SetColorMode(0);
+                    }
+                } else {
+                    protocol::ColorProfileMessage cmsg{};
+                    cmsg.flags = 0;
+                    cmsg.color_mode = static_cast<protocol::ColorProfileMode>(
+                        color_profile_mode_.load(std::memory_order_acquire));
+                    cmsg.reserved = 0;
+                    if (session_->send_color_profile(cmsg) ==
+                        SessionCommandStatus::Ok) {
+                        color_profile_dirty_.store(false, std::memory_order_release);
+                    }
+                }
+            }
             if (has_pending_touchbar_.exchange(false, std::memory_order_acq_rel)) {
                 std::deque<protocol::ReceivedTouchBarMessage> pending_tb;
                 {
@@ -1622,6 +1667,17 @@ void DeviceEngine::WorkerMain()
                 const int cur_wm = static_cast<int>(session_->work_mode());
                 const auto rej_count = session_->work_mode_rejection_count();
                 const bool clip_negotiated = session_->clipboard_sync_negotiated();
+                const auto color_rev = session_->color_profile_revision();
+                if (color_rev != last_color_profile_rev_) {
+                    last_color_profile_rev_ = color_rev;
+                    const int effective_mode =
+                        static_cast<int>(session_->color_profile().color_mode);
+                    active_color_profile_.store(effective_mode,
+                                                std::memory_order_release);
+                    if (decoder_ != nullptr) {
+                        decoder_->SetColorMode(effective_mode);
+                    }
+                }
                 std::lock_guard lock(mutex_);
                 decoder_stats_ = latest_decoder;
                 rx_bytes_ = io_snapshot.bytes_read;
@@ -1926,6 +1982,9 @@ std::string DeviceEngine::SnapshotJson() const
          << "\"hostSupportsStreamQuality\":" << ((host_capabilities_.input_capabilities & protocol::kInputCapStreamQuality) != 0 ? "true" : "false") << ","
          << "\"hostSupportsStylusPen\":" << ((host_capabilities_.input_capabilities & protocol::kInputCapStylusPen) != 0 ? "true" : "false") << ","
          << "\"hostSupportsCanvasNativeTouch\":" << ((host_capabilities_.input_capabilities & protocol::kInputCapCanvasNativeTouch) != 0 ? "true" : "false") << ","
+         << "\"hostSupportsColorProfile\":" << ((host_capabilities_.input_capabilities & protocol::kInputCapColorProfile) != 0 ? "true" : "false") << ","
+         << "\"colorProfileMode\":" << color_profile_mode_.load(std::memory_order_acquire) << ","
+         << "\"activeColorProfile\":" << active_color_profile_.load(std::memory_order_acquire) << ","
          << "\"hostSupportsClipboardSync\":" << (clipboard_sync_negotiated_ ? "true" : "false") << ","
          << "\"tabletTargetWidth\":" << tablet_target_width_ << ","
          << "\"tabletTargetHeight\":" << tablet_target_height_ << ","

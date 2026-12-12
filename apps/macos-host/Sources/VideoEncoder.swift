@@ -102,6 +102,43 @@ enum StreamQualityPreset: Int32, Codable, Equatable {
     }
 }
 
+enum ColorProfileMode: Int32, Codable, Equatable {
+    case auto = 0
+    case standardSrgb = 1
+    case displayP3 = 2
+
+    var displayLabel: String {
+        switch self {
+        case .auto: return "自动"
+        case .standardSrgb: return "标准 sRGB"
+        case .displayP3: return "广色域 P3"
+        }
+    }
+}
+
+enum EffectiveColorSpace: Int32, Equatable {
+    case bt709 = 1
+    case displayP3 = 2
+
+    var displayLabel: String {
+        switch self {
+        case .bt709: return "BT.709 (sRGB)"
+        case .displayP3: return "Display P3"
+        }
+    }
+
+    static func resolve(requested: ColorProfileMode, sourceIsWideGamut: Bool) -> EffectiveColorSpace {
+        switch requested {
+        case .standardSrgb:
+            return .bt709
+        case .displayP3:
+            return .displayP3
+        case .auto:
+            return sourceIsWideGamut ? .displayP3 : .bt709
+        }
+    }
+}
+
 final class VideoEncoderCore {
     let codec: String
     let width: Int
@@ -109,6 +146,7 @@ final class VideoEncoderCore {
     let frameRate: Double
     let qualityPreset: StreamQualityPreset
     let maxBitrateMbps: Int
+    let effectiveColorSpace: EffectiveColorSpace
     let onFrame: (EncodedFrame) -> Void
     let onFailure: (String) -> Void
 
@@ -159,6 +197,7 @@ final class VideoEncoderCore {
         frameRate: Double,
         qualityPreset: StreamQualityPreset = .standard,
         maxBitrateMbps: Int = 0,
+        effectiveColorSpace: EffectiveColorSpace = .bt709,
         onFrame: @escaping (EncodedFrame) -> Void,
         onFailure: @escaping (String) -> Void
     ) throws {
@@ -171,6 +210,7 @@ final class VideoEncoderCore {
         self.frameRate = frameRate
         self.qualityPreset = qualityPreset
         self.maxBitrateMbps = maxBitrateMbps
+        self.effectiveColorSpace = effectiveColorSpace
         self.onFrame = onFrame
         self.onFailure = onFailure
         try createSession()
@@ -391,6 +431,9 @@ final class VideoEncoderCore {
         lock.lock()
         configuredBitRate = bitRate
         lock.unlock()
+        let colorPrimaries: CFString = effectiveColorSpace == .displayP3
+            ? kCVImageBufferColorPrimaries_P3_D65
+            : kCVImageBufferColorPrimaries_ITU_R_709_2
         let properties: [String: Any] = [
             kVTCompressionPropertyKey_RealTime as String: true,
             kVTCompressionPropertyKey_AllowFrameReordering as String: false,
@@ -398,8 +441,7 @@ final class VideoEncoderCore {
             kVTCompressionPropertyKey_ExpectedFrameRate as String: NSNumber(value: frameRate),
             kVTCompressionPropertyKey_AverageBitRate as String: NSNumber(value: bitRate),
             kVTCompressionPropertyKey_AllowTemporalCompression as String: true,
-            kVTCompressionPropertyKey_ColorPrimaries as String:
-                kCVImageBufferColorPrimaries_ITU_R_709_2 as String,
+            kVTCompressionPropertyKey_ColorPrimaries as String: colorPrimaries as String,
             kVTCompressionPropertyKey_TransferFunction as String:
                 kCVImageBufferTransferFunction_ITU_R_709_2 as String,
             kVTCompressionPropertyKey_YCbCrMatrix as String:

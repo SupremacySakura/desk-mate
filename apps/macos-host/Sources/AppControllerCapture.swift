@@ -602,6 +602,7 @@ extension AppController {
             codec: captureCodec,
             qualityPreset: channel.qualityPreset,
             maxBitrateMbps: channel.maxBitrateMbps,
+            colorProfileMode: channel.colorProfileMode,
             keyframeRequestIDProvider: isDryRun ? nil : { [weak self] in
                 guard let bridge = self?.bridge else { return 0 }
                 return dm_bridge_keyframe_request_id_for_link(bridge, channel.linkID)
@@ -646,8 +647,12 @@ extension AppController {
             channel.captureRecoveryTask = nil
             channel.captureRetryCount = 0
             channel.capture = pipeline
+            channel.effectiveColorSpace = pipeline.activeColorSpace
             channel.activeCaptureFrameRate = captureFrameRate
             channel.captureError = nil
+            if let bridge, channel.linkID > 0 {
+                _ = dm_bridge_send_color_profile_ack_for_link(bridge, channel.linkID, pipeline.activeColorSpace.rawValue)
+            }
             pipeline.requestKeyframe()
             NSLog("DeskMate: [link %llu] capture started on display %u (%@) at %dx%d@%.2f %@",
                   channel.linkID, displaySession.info.displayID, displaySession.info.summary,

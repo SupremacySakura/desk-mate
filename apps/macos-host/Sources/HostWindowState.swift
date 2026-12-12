@@ -23,6 +23,7 @@ struct ActiveDisplaySessionState: Identifiable, Equatable {
     let mirrorSourceDisplayID: UInt32?
     let qualityPreset: StreamQualityPreset
     let maxBitrateMbps: Int
+    let effectiveColorSpaceLabel: String
     let liveFps: Int
     let liveBitrateMbps: Double
     let inputEventCount: Int

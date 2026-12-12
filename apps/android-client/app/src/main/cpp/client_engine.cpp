@@ -568,6 +568,15 @@ bool ClientEngine::set_stream_quality(int preset, int max_bitrate_mbps) {
   return true;
 }
 
+bool ClientEngine::set_color_profile(int color_mode) {
+  const int normalized = (color_mode >= 0 && color_mode <= 2) ? color_mode : 0;
+  desired_color_profile_.store(normalized, std::memory_order_release);
+  pending_color_profile_.store(true, std::memory_order_release);
+  wake_worker();
+  LOGI("requested color profile mode=%d", normalized);
+  return true;
+}
+
 bool ClientEngine::send_input(std::uint8_t kind, std::uint8_t pointer_id,
                               std::uint16_t flags, float x, float y, float dx,
                               float dy, std::uint32_t keycode) {
@@ -924,10 +933,13 @@ bool ClientEngine::ensure_decoder() {
     surface_attached_.store(false, std::memory_order_release);
     return false;
   }
-  // A renegotiation can change codec or resolution; a decoder built for the old
-  // profile must be torn down instead of silently decoding the new bitstream.
+  const int active_color_mode =
+      active_color_profile_.load(std::memory_order_acquire);
+  // A renegotiation can change codec, resolution, or color profile; a decoder
+  // built for the old profile must be torn down instead of silently decoding.
   if (decoder_ != nullptr && decoder_->open() &&
-      decoder_open_profile_ == profile) {
+      decoder_open_profile_ == profile &&
+      decoder_open_color_mode_ == active_color_mode) {
     {
       std::lock_guard lock(mutex_);
       decoder_stream_id_ = target_stream_id;
@@ -949,6 +961,7 @@ bool ClientEngine::ensure_decoder() {
   config.height = profile->resolution.height;
   config.frame_rate =
       deskmate::protocol::decode_refresh_hz(profile->resolution.refresh_hz);
+  config.color_mode = active_color_mode;
   decoder_ = std::make_unique<VideoDecoder>(
       wake_fd_.load(std::memory_order_acquire));
   std::string error;
@@ -969,6 +982,7 @@ bool ClientEngine::ensure_decoder() {
     last_error_.clear();
   }
   decoder_open_profile_ = profile;
+  decoder_open_color_mode_ = active_color_mode;
   surface_attached_.store(true, std::memory_order_release);
   return true;
 }
@@ -1237,6 +1251,26 @@ void ClientEngine::pump_session_step() {
       }
     }
   }
+  if (pending_color_profile_.load(std::memory_order_acquire) &&
+      session_ != nullptr &&
+      session_->state() == deskmate::protocol::SessionState::Streaming) {
+    const bool host_supports_color =
+        (session_->host_capabilities().input_capabilities &
+         deskmate::protocol::kInputCapColorProfile) != 0;
+    if (!host_supports_color) {
+      pending_color_profile_.store(false, std::memory_order_release);
+    } else {
+      deskmate::protocol::ColorProfileMessage msg;
+      msg.flags = 0;
+      msg.color_mode = static_cast<deskmate::protocol::ColorProfileMode>(
+          desired_color_profile_.load(std::memory_order_acquire));
+      msg.reserved = 0;
+      if (session_->send_color_profile(msg) ==
+          deskmate::protocol::SessionCommandStatus::Ok) {
+        pending_color_profile_.store(false, std::memory_order_release);
+      }
+    }
+  }
   if (has_pending_touchbar_.exchange(false, std::memory_order_acq_rel)) {
     flush_touchbar();
   }
@@ -1342,6 +1376,11 @@ void ClientEngine::worker_main() {
     if (desired_quality_preset_.load(std::memory_order_acquire) != 0 ||
         desired_max_bitrate_mbps_.load(std::memory_order_acquire) != 0) {
       pending_stream_quality_.store(true, std::memory_order_release);
+    }
+    last_color_profile_rev_ = 0;
+    active_color_profile_.store(0, std::memory_order_release);
+    if (desired_color_profile_.load(std::memory_order_acquire) != 0) {
+      pending_color_profile_.store(true, std::memory_order_release);
     }
 
     const bool prefer_hevc = (codec_pref != "h264");
@@ -1483,6 +1522,15 @@ void ClientEngine::worker_main() {
       const int cur_wm = static_cast<int>(session_->work_mode());
       const std::uint64_t wm_rej = session_->work_mode_rejection_count();
       const bool clip_negotiated = session_->clipboard_sync_negotiated();
+      const std::uint64_t color_rev = session_->color_profile_revision();
+      if (color_rev != last_color_profile_rev_) {
+        last_color_profile_rev_ = color_rev;
+        const int ack_mode = static_cast<int>(session_->color_profile().color_mode);
+        active_color_profile_.store(ack_mode, std::memory_order_release);
+        if (decoder_ != nullptr && decoder_open_color_mode_ != ack_mode) {
+          decoder_dirty_.store(true, std::memory_order_release);
+        }
+      }
       {
         std::lock_guard lock(mutex_);
         work_mode_ = cur_wm;
@@ -1715,6 +1763,10 @@ ClientEngine::Snapshot ClientEngine::snapshot() const {
         desired_quality_preset_.load(std::memory_order_acquire);
     copy.max_bitrate_mbps =
         desired_max_bitrate_mbps_.load(std::memory_order_acquire);
+    copy.color_profile_mode =
+        desired_color_profile_.load(std::memory_order_acquire);
+    copy.active_color_profile =
+        active_color_profile_.load(std::memory_order_acquire);
     copy.host_supports_mirror_display =
         (host_capabilities_.input_capabilities &
          deskmate::protocol::kInputCapMirrorDisplay) != 0;
@@ -1727,6 +1779,9 @@ ClientEngine::Snapshot ClientEngine::snapshot() const {
     copy.host_supports_canvas_native_touch =
         (host_capabilities_.input_capabilities &
          deskmate::protocol::kInputCapCanvasNativeTouch) != 0;
+    copy.host_supports_color_profile =
+        (host_capabilities_.input_capabilities &
+         deskmate::protocol::kInputCapColorProfile) != 0;
     copy.host_supports_clipboard_sync = clipboard_sync_negotiated_;
     copy.tablet_target_width = tablet_target_info_.target_width_px;
     copy.tablet_target_height = tablet_target_info_.target_height_px;

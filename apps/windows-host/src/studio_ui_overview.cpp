@@ -400,6 +400,9 @@ float StudioWindowController::draw_topology_card(const RenderTarget& t, float x,
           spec_txt +=
               " · " + std::to_string(sel_session->max_bitrate_mbps) + "M";
         }
+        if (!sel_session->effective_color_space_label.empty()) {
+          spec_txt += " · " + sel_session->effective_color_space_label;
+        }
       }
     }
     const std::string pill_txt =

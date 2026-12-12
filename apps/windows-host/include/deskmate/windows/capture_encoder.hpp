@@ -1,6 +1,7 @@
 #pragma once
 
 #include "deskmate/protocol.hpp"
+#include "deskmate/windows/color_convert.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -25,6 +26,8 @@ struct CaptureOptions {
   deskmate::protocol::StreamQualityPreset quality_preset{
       deskmate::protocol::StreamQualityPreset::Standard};
   std::uint16_t max_bitrate_mbps{0};
+  deskmate::protocol::ColorProfileMode color_profile_mode{
+      deskmate::protocol::ColorProfileMode::Auto};
   // Empty selects the primary monitor. A monitor handle from the Win32
   // enumeration is used when the host needs a dedicated virtual display.
   std::uintptr_t monitor_handle{};
@@ -91,6 +94,9 @@ class CaptureEncoder {
   [[nodiscard]] virtual std::uint64_t dropped_frame_count() const { return 0; }
   [[nodiscard]] virtual std::string status_summary() const { return {}; }
   [[nodiscard]] virtual std::string jitter_summary() const { return {}; }
+  [[nodiscard]] virtual EffectiveColorSpace effective_color_space() const {
+    return EffectiveColorSpace::Bt709;
+  }
 };
 
 [[nodiscard]] std::unique_ptr<CaptureEncoder> make_capture_encoder();

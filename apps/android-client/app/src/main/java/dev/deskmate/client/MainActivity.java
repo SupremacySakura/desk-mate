@@ -9,6 +9,7 @@ import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.pm.ActivityInfo;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.content.res.Configuration;
@@ -54,6 +55,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private static final String KEY_CODEC = "deskMateCodec";
     private static final String KEY_STREAM_QUALITY = "deskMateStreamQuality";
     private static final String KEY_MAX_BITRATE_MBPS = "deskMateMaxBitrateMbps";
+    private static final String KEY_COLOR_PROFILE = "deskMateColorProfile";
     private static final String KEY_REFRESH_HZ = "deskMateRefreshHz";
     private static final String KEY_RESOLUTION = "deskMateResolution";
     private static final String KEY_CUSTOM_WIDTH = "deskMateCustomWidth";
@@ -170,12 +172,15 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private String preferredCodec = "auto";
     private int streamQualityPreset;
     private int maxBitrateMbps;
+    private int colorProfileMode;
+    private int activeColorProfile;
     private int currentWorkMode = 1;
     private int lastDisplayWorkMode = 1;
     private boolean hostSupportsMirrorDisplay = true;
     private boolean hostSupportsStreamQuality = true;
     private boolean hostSupportsStylusPen;
     private boolean hostSupportsCanvasNativeTouch;
+    private boolean hostSupportsColorProfile;
     private boolean hostSupportsClipboardSync;
     private boolean clipboardSyncReceive = true;
     private boolean usbAutoLaunch = UsbAutoLaunchPolicy.DEFAULT_ENABLED;
@@ -305,6 +310,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         preferredCodec = UiModels.normalizeCodec(prefs.getString(KEY_CODEC, "auto"));
         streamQualityPreset = UiModels.normalizeStreamQualityPreset(prefs.getInt(KEY_STREAM_QUALITY, 0));
         maxBitrateMbps = UiModels.normalizeMaxBitrateMbps(prefs.getInt(KEY_MAX_BITRATE_MBPS, 0));
+        colorProfileMode = UiModels.normalizeColorProfileMode(prefs.getInt(KEY_COLOR_PROFILE, 0));
         preferredRefreshHz = UiModels.normalizeRefreshHz(prefs.getInt(KEY_REFRESH_HZ, 0));
         preferredResolution = UiModels.normalizeResolutionKey(prefs.getString(KEY_RESOLUTION, "auto"));
         customWidth = UiModels.clampCustomWidth(prefs.getInt(KEY_CUSTOM_WIDTH, 1920));
@@ -407,6 +413,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         reportDisplayMetrics();
         NativeBridge.setPreferredCodec(nativeHandle, preferredCodec);
         NativeBridge.setStreamQuality(nativeHandle, streamQualityPreset, maxBitrateMbps);
+        NativeBridge.setColorProfile(nativeHandle, colorProfileMode);
         NativeBridge.setPreferredRefreshHz(nativeHandle, preferredRefreshHz);
         syncPreferredResolutionToNative();
         syncDisplayTrackpadTuning();
@@ -842,7 +849,10 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         hostSupportsStreamQuality = true;
         hostSupportsStylusPen = false;
         hostSupportsCanvasNativeTouch = false;
+        hostSupportsColorProfile = false;
+        activeColorProfile = 0;
         hostSupportsClipboardSync = false;
+        applyWindowColorMode();
         clipboardEchoGuard.reset();
         tabletTargetWidth = 0;
         tabletTargetHeight = 0;
@@ -1224,7 +1234,10 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                     || "failed".equals(engine.session)) {
                 frameReady = false;
                 hostSupportsCanvasNativeTouch = false;
+                hostSupportsColorProfile = false;
+                activeColorProfile = 0;
                 hostSupportsClipboardSync = false;
+                applyWindowColorMode();
                 displayCanvasTouchActive = false;
                 fps = 0;
                 rxFps = 0;
@@ -1440,7 +1453,13 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             hostSupportsStreamQuality = parsed.hostSupportsStreamQuality;
             hostSupportsStylusPen = parsed.hostSupportsStylusPen;
             hostSupportsCanvasNativeTouch = parsed.hostSupportsCanvasNativeTouch;
+            hostSupportsColorProfile = parsed.hostSupportsColorProfile;
             hostSupportsClipboardSync = parsed.hostSupportsClipboardSync;
+            final int nextActiveColor = UiModels.normalizeColorProfileMode(parsed.activeColorProfile);
+            if (activeColorProfile != nextActiveColor) {
+                activeColorProfile = nextActiveColor;
+                applyWindowColorMode();
+            }
         }
         if (parsed.tabletTargetWidth > 0) {
             tabletTargetWidth = parsed.tabletTargetWidth;
@@ -1680,6 +1699,37 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             showToast("当前电脑端版本暂不支持最高码率调节");
         }
         updateShellLiveValues();
+    }
+
+    private void selectColorProfile(int mode) {
+        final int normalized = UiModels.normalizeColorProfileMode(mode);
+        if (colorProfileMode == normalized) {
+            return;
+        }
+        colorProfileMode = normalized;
+        prefs.edit().putInt(KEY_COLOR_PROFILE, normalized).apply();
+        if (nativeHandle != 0L) {
+            NativeBridge.setColorProfile(nativeHandle, normalized);
+        }
+        final boolean established = engine != null && (
+            "streaming".equals(engine.session) || "paused".equals(engine.session)
+            || "reconfiguring".equals(engine.session) || "awaiting_first_idr".equals(engine.session));
+        if (link.state == AccessoryLink.State.CONNECTED && established && !hostSupportsColorProfile) {
+            showToast("当前电脑端版本暂不支持色彩模式切换");
+        }
+        updateShellLiveValues();
+    }
+
+    private void applyWindowColorMode() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || getWindow() == null) {
+            return;
+        }
+        final int target = (activeColorProfile == 2)
+            ? ActivityInfo.COLOR_MODE_WIDE_COLOR_GAMUT
+            : ActivityInfo.COLOR_MODE_DEFAULT;
+        if (getWindow().getColorMode() != target) {
+            getWindow().setColorMode(target);
+        }
     }
 
     private void selectRefreshHz(int encodedHz) {
@@ -2250,6 +2300,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             @Override public void onSelectCodec(String codec) { selectCodec(codec); }
             @Override public void onSelectStreamQuality(int preset) { selectStreamQuality(preset); }
             @Override public void onSelectMaxBitrateMbps(int mbps) { selectMaxBitrateMbps(mbps); }
+            @Override public void onSelectColorProfile(int mode) { selectColorProfile(mode); }
             @Override public void onSelectResolution(String key) { selectResolution(key); }
 
             @Override
@@ -2802,7 +2853,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         settingsSection.updateLiveValues(
             this, palette, activeCodec, activeResolution,
             safeAreaMode, displayOrientation, preferredCodec,
-            streamQualityPreset, maxBitrateMbps, preferredResolution,
+            streamQualityPreset, maxBitrateMbps,
+            colorProfileMode, activeColorProfile, hostSupportsColorProfile,
+            preferredResolution,
             customWidth, customHeight, customResolutionError, preferredRefreshHz,
             trackpadSpeed, trackpadScrollSpeed);
 
@@ -2853,18 +2906,20 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             engine.workMode == 4 ? "数位板"
                 : (engine.workMode == 3 ? "镜像主屏"
                     : (engine.workMode == 2 ? "键盘与触控板" : "扩展副屏")),
-            String.format(Locale.US, "0x%04X · 镜像=%s · 画质=%s · 压感笔=%s · 画布触控=%s · 剪贴板=%s",
+            String.format(Locale.US, "0x%04X · 镜像=%s · 画质=%s · 压感笔=%s · 画布触控=%s · 色彩=%s · 剪贴板=%s",
                 engine.inputCapabilities,
                 engine.hostSupportsMirrorDisplay ? "支持" : "否",
                 engine.hostSupportsStreamQuality ? "支持" : "否",
                 engine.hostSupportsStylusPen ? "支持" : "否",
                 engine.hostSupportsCanvasNativeTouch ? "支持" : "否",
+                engine.hostSupportsColorProfile ? "支持" : "否",
                 engine.hostSupportsClipboardSync ? "支持" : "否"),
             KeyboardLayout.trackpadBackendLabel(engine.trackpadBackend),
             (!engine.codec.isEmpty() ? engine.codec : "未协商")
                 + "（偏好：" + UiModels.codecDisplayName(engine.preferredCodec)
                 + " · " + UiModels.streamQualityDisplayName(streamQualityPreset)
-                + " / " + UiModels.maxBitrateDisplayName(maxBitrateMbps) + "）",
+                + " / " + UiModels.maxBitrateDisplayName(maxBitrateMbps)
+                + " / " + UiModels.colorProfileDisplayName(activeColorProfile) + "）",
             spec + "（目标：" + resTarget + " · " + targetLabel
                 + " / 屏幕 " + dispResPart + engine.displayRefreshHz + "Hz）",
             "Rx " + rxFps + " / Rd " + fps + " FPS · "
@@ -3028,6 +3083,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 Math.round(currentRefreshHz()), targetPortrait);
         NativeBridge.setPreferredCodec(nativeHandle, preferredCodec);
         NativeBridge.setStreamQuality(nativeHandle, streamQualityPreset, maxBitrateMbps);
+        NativeBridge.setColorProfile(nativeHandle, colorProfileMode);
         NativeBridge.setPreferredRefreshHz(nativeHandle, preferredRefreshHz);
         syncPreferredResolutionToNative();
         syncDisplayTrackpadTuning();

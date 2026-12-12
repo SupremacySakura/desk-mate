@@ -36,6 +36,8 @@ void HostController::ensure_capture_for_channel(
   const auto work_mode = ch->session->work_mode();
   const auto quality = ch->session->stream_quality();
   const std::uint64_t quality_rev = ch->session->stream_quality_revision();
+  const auto color_prof = ch->session->color_profile();
+  const std::uint64_t color_rev = ch->session->color_profile_revision();
 
   if (work_mode == deskmate::protocol::WorkMode::DrawingTablet) {
     stop_capture_for_channel_locked(ch);
@@ -132,6 +134,7 @@ void HostController::ensure_capture_for_channel(
         !force_restart && !mirror_source_changed &&
         ch->capture_work_mode == work_mode &&
         ch->capture_quality_revision == quality_rev &&
+        ch->capture_color_profile_revision == color_rev &&
         ch->capture_profile == *profile &&
         std::abs(ch->capture_refresh_hz - target_hz) < 0.02;
     if (ch->capture != nullptr && same_config) {
@@ -152,6 +155,7 @@ void HostController::ensure_capture_for_channel(
   cap_opts.refresh_hz = target_hz;
   cap_opts.quality_preset = quality.preset;
   cap_opts.max_bitrate_mbps = quality.max_bitrate_mbps;
+  cap_opts.color_profile_mode = color_prof.color_mode;
 
   std::string monitor_label = "none";
   bool missing_virtual_display = false;
@@ -226,6 +230,7 @@ void HostController::ensure_capture_for_channel(
       }
       ch->capture_work_mode = work_mode;
       ch->capture_quality_revision = quality_rev;
+      ch->capture_color_profile_revision = color_rev;
       ch->capture_profile = *profile;
       ch->capture_refresh_hz = target_hz;
     }
@@ -366,6 +371,7 @@ void HostController::ensure_capture_for_channel(
       }
       ch->capture_work_mode = work_mode;
       ch->capture_quality_revision = quality_rev;
+      ch->capture_color_profile_revision = color_rev;
       ch->capture_profile = *profile;
       ch->capture_refresh_hz = target_hz;
     }
@@ -545,10 +551,14 @@ void HostController::ensure_capture_for_channel(
   // Snapshot encoder summary and negotiated resolution outside mutex_ so
   // ch->capture is never dereferenced without mutex_ protection.
   const std::string encoder_summary = capture->status_summary();
+  const EffectiveColorSpace active_color = capture->effective_color_space();
+  const std::string active_color_label =
+      effective_color_space_label(active_color);
   const std::string res_text = ch->session->negotiated_summary();
   {
     std::lock_guard lock(mutex_);
     ch->capture = std::move(capture);
+    ch->effective_color_space_label = active_color_label;
     ch->capture_active.store(true, std::memory_order_release);
     ch->capture_error.clear();
     ch->retry_after = {};
@@ -557,6 +567,8 @@ void HostController::ensure_capture_for_channel(
                               ch->identity.manufacturer, ch->identity.serial,
                               res_text, true);
   }
+  ch->session->send_color_profile_ack(
+      color_profile_mode_for_effective(active_color));
   // try_configure_mft_types silently steps the encoder down (120 -> 90 -> 60
   // -> 30) when the hardware MFT rejects a mode. Surface the effective rate so
   // a "90/120 Hz feels slow" report is not misdiagnosed as a transport bug.

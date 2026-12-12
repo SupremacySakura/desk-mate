@@ -16,19 +16,21 @@ using Microsoft::WRL::ComPtr;
 
 namespace {
 
-// Every media type the host produces is BT.709 limited-range (studio swing).
-// Declaring it explicitly stops the decoder from guessing "full range" and
-// expanding 16-235 samples to 0-255, which is what washed the Windows stream
-// out to lifted blacks and low contrast on the tablet.
+// Every media type the host produces is limited-range (studio swing) with
+// BT.709 transfer & matrix; primaries are Display P3 (DCI-P3 = 11) when
+// Display P3 passthrough is active, or BT.709 otherwise.
 constexpr UINT32 kVideoNominalRange16_235 = MFNominalRange_16_235;
 constexpr UINT32 kVideoTransferMatrixBt709 = MFVideoTransferMatrix_BT709;
 constexpr UINT32 kVideoPrimariesBt709 = MFVideoPrimaries_BT709;
+// MFVideoPrimaries_DCI_P3 (11) — numeric constant for MinGW / older SDK compat.
+constexpr UINT32 kVideoPrimariesDisplayP3 = 11U;
 constexpr UINT32 kVideoTransFunc709 = MFVideoTransFunc_709;
 
-void set_bt709_limited_color_attributes(IMFMediaType* type) {
+void set_limited_color_attributes(IMFMediaType* type, bool display_p3) {
   type->SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, kVideoNominalRange16_235);
   type->SetUINT32(MF_MT_YUV_MATRIX, kVideoTransferMatrixBt709);
-  type->SetUINT32(MF_MT_VIDEO_PRIMARIES, kVideoPrimariesBt709);
+  type->SetUINT32(MF_MT_VIDEO_PRIMARIES,
+                  display_p3 ? kVideoPrimariesDisplayP3 : kVideoPrimariesBt709);
   type->SetUINT32(MF_MT_TRANSFER_FUNCTION, kVideoTransFunc709);
 }
 
@@ -37,7 +39,7 @@ void set_bt709_limited_color_attributes(IMFMediaType* type) {
 // Clearing just the optional colour keys keeps encoder startup working; the
 // stream is still encoded from BT.709 limited NV12, only the in-band VUI hint
 // is lost, so log it loudly instead of silently degrading.
-void clear_bt709_color_attributes(IMFMediaType* type) {
+void clear_color_attributes(IMFMediaType* type) {
   type->DeleteItem(MF_MT_VIDEO_NOMINAL_RANGE);
   type->DeleteItem(MF_MT_YUV_MATRIX);
   type->DeleteItem(MF_MT_VIDEO_PRIMARIES);
@@ -46,8 +48,8 @@ void clear_bt709_color_attributes(IMFMediaType* type) {
 
 void log_color_attribute_fallback(const char* direction, HRESULT hr) {
   std::fprintf(stderr,
-               "[capture] %s SetType with BT.709 limited colour metadata "
-               "failed (%s); retrying without optional colour attributes\n",
+               "[capture] %s SetType with limited colour metadata "
+               "failed (%s); retrying fallback\n",
                direction, hex_hr(hr).c_str());
   std::fflush(stderr);
 }
@@ -57,7 +59,11 @@ void log_color_attribute_fallback(const char* direction, HRESULT hr) {
 bool try_configure_mft_types(IMFTransform* encoder, int width, int height,
                              double requested_fps, bool hevc, UINT32 bitrate,
                              double& chosen_fps_out, HRESULT& last_out_hr,
-                             HRESULT& last_in_hr) {
+                             HRESULT& last_in_hr, bool target_display_p3,
+                             bool* p3_accepted_out) {
+  if (p3_accepted_out != nullptr) {
+    *p3_accepted_out = false;
+  }
   double fps_candidates[5]{std::clamp(requested_fps, 1.0, 240.0), 0.0, 0.0, 0.0,
                            0.0};
   std::size_t fps_count = 1;
@@ -107,12 +113,19 @@ bool try_configure_mft_types(IMFTransform* encoder, int width, int height,
                          static_cast<UINT32>(height));
       MFSetAttributeRatio(output.Get(), MF_MT_FRAME_RATE, fps_num, fps_den);
       MFSetAttributeRatio(output.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
-      set_bt709_limited_color_attributes(output.Get());
 
+      bool output_p3_ok = target_display_p3;
+      set_limited_color_attributes(output.Get(), output_p3_ok);
       last_out_hr = encoder->SetOutputType(0, output.Get(), 0);
+      if (FAILED(last_out_hr) && output_p3_ok) {
+        log_color_attribute_fallback("output(P3)", last_out_hr);
+        output_p3_ok = false;
+        set_limited_color_attributes(output.Get(), false);
+        last_out_hr = encoder->SetOutputType(0, output.Get(), 0);
+      }
       if (FAILED(last_out_hr)) {
         log_color_attribute_fallback("output", last_out_hr);
-        clear_bt709_color_attributes(output.Get());
+        clear_color_attributes(output.Get());
         last_out_hr = encoder->SetOutputType(0, output.Get(), 0);
       }
       if (FAILED(last_out_hr)) {
@@ -131,23 +144,30 @@ bool try_configure_mft_types(IMFTransform* encoder, int width, int height,
                            static_cast<UINT32>(height));
         MFSetAttributeRatio(input.Get(), MF_MT_FRAME_RATE, fps_num, fps_den);
         MFSetAttributeRatio(input.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
-        set_bt709_limited_color_attributes(input.Get());
+        bool input_p3_ok = output_p3_ok;
+        set_limited_color_attributes(input.Get(), input_p3_ok);
         last_in_hr = encoder->SetInputType(0, input.Get(), 0);
+        if (FAILED(last_in_hr) && input_p3_ok) {
+          log_color_attribute_fallback("input(P3)", last_in_hr);
+          input_p3_ok = false;
+          set_limited_color_attributes(input.Get(), false);
+          last_in_hr = encoder->SetInputType(0, input.Get(), 0);
+        }
         if (FAILED(last_in_hr)) {
           log_color_attribute_fallback("input", last_in_hr);
-          clear_bt709_color_attributes(input.Get());
+          clear_color_attributes(input.Get());
           last_in_hr = encoder->SetInputType(0, input.Get(), 0);
         }
         if (SUCCEEDED(last_in_hr)) {
           chosen_fps_out = fps;
+          if (p3_accepted_out != nullptr) {
+            *p3_accepted_out = output_p3_ok && input_p3_ok;
+          }
           return true;
         }
       }
 
       for (DWORD type_idx = 0;; ++type_idx) {
-        // Enumerated types are driver-owned; configure a private copy per
-        // attempt so the "without colour metadata" retry starts from the
-        // driver's pristine description.
         ComPtr<IMFMediaType> avail;
         const HRESULT enum_hr =
             encoder->GetInputAvailableType(0, type_idx, &avail);
@@ -159,7 +179,8 @@ bool try_configure_mft_types(IMFTransform* encoder, int width, int height,
             subtype != MFVideoFormat_NV12) {
           continue;
         }
-        for (int pass = 0; pass < 2; ++pass) {
+        const int max_passes = output_p3_ok ? 3 : 2;
+        for (int pass = 0; pass < max_passes; ++pass) {
           ComPtr<IMFMediaType> candidate;
           if (FAILED(MFCreateMediaType(&candidate)) || candidate == nullptr) {
             break;
@@ -175,14 +196,21 @@ bool try_configure_mft_types(IMFTransform* encoder, int width, int height,
           MFSetAttributeRatio(candidate.Get(), MF_MT_FRAME_RATE,
                               static_cast<UINT32>(fps), 1);
           MFSetAttributeRatio(candidate.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
-          if (pass == 0) {
-            set_bt709_limited_color_attributes(candidate.Get());
+          bool pass_p3 = false;
+          if (output_p3_ok && pass == 0) {
+            pass_p3 = true;
+            set_limited_color_attributes(candidate.Get(), true);
+          } else if (pass < max_passes - 1) {
+            set_limited_color_attributes(candidate.Get(), false);
           } else {
-            clear_bt709_color_attributes(candidate.Get());
+            clear_color_attributes(candidate.Get());
           }
           last_in_hr = encoder->SetInputType(0, candidate.Get(), 0);
           if (SUCCEEDED(last_in_hr)) {
             chosen_fps_out = fps;
+            if (p3_accepted_out != nullptr) {
+              *p3_accepted_out = output_p3_ok && pass_p3;
+            }
             return true;
           }
           if (pass == 0) {

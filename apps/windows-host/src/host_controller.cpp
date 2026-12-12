@@ -748,6 +748,7 @@ HostUiState HostController::snapshot_ui_state() {
     const auto sq = ch->session->stream_quality();
     sv.quality_preset = sq.preset;
     sv.max_bitrate_mbps = sq.max_bitrate_mbps;
+    sv.effective_color_space_label = ch->effective_color_space_label;
     sv.live_fps = ch->live_fps;
     sv.live_bitrate_mbps = ch->live_bitrate_mbps;
     sv.input_event_count = stats.input_events;

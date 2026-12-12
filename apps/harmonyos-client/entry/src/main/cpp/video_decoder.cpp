@@ -9,6 +9,9 @@
 
 #include <multimedia/player_framework/native_avformat.h>
 #include <native_window/external_window.h>
+#if __has_include(<native_buffer/buffer_common.h>)
+#include <native_buffer/buffer_common.h>
+#endif
 
 // OH_LOG_* expands LOG_DOMAIN / LOG_TAG; hilog/log.h defaults them to 0 / NULL.
 // They must be defined before the include for the macros to pick them up.
@@ -354,6 +357,39 @@ void VideoDecoder::Close()
     (void)DestroyCodec();
 }
 
+void VideoDecoder::ApplySurfaceColorSpace(void *native_window)
+{
+    if (native_window == nullptr) {
+        return;
+    }
+#if __has_include(<native_buffer/buffer_common.h>)
+    const int mode = color_mode_.load(std::memory_order_acquire);
+    const OH_NativeBuffer_ColorSpace cs =
+        (mode == 2) ? OH_COLORSPACE_DISPLAY_P3_LIMIT
+                    : OH_COLORSPACE_BT709_LIMIT;
+    const std::int32_t cs_res = OH_NativeWindow_SetColorSpace(
+        static_cast<OHNativeWindow *>(native_window), cs);
+    OH_LOG_INFO(LOG_APP,
+                "surface colorSpace mode=%{public}d cs=%{public}d res=%{public}d",
+                mode, static_cast<std::int32_t>(cs), cs_res);
+#else
+    (void)native_window;
+#endif
+}
+
+void VideoDecoder::SetColorMode(int color_mode)
+{
+    const int normalized = (color_mode == 1 || color_mode == 2) ? color_mode : 0;
+    const int prev = color_mode_.exchange(normalized, std::memory_order_acq_rel);
+    if (prev == normalized) {
+        return;
+    }
+    void *window = attached_window_.load(std::memory_order_acquire);
+    if (window != nullptr) {
+        ApplySurfaceColorSpace(window);
+    }
+}
+
 void VideoDecoder::SetSurface(void *native_window)
 {
     if (codec_ == nullptr || native_window == nullptr) {
@@ -369,6 +405,7 @@ void VideoDecoder::SetSurface(void *native_window)
         SetError(message.str());
         OH_LOG_ERROR(LOG_APP, "%{public}s", message.str().c_str());
     }
+    ApplySurfaceColorSpace(native_window);
     const OH_AVErrCode result =
         OH_VideoDecoder_SetSurface(codec_, static_cast<OHNativeWindow *>(native_window));
     NoteResult("OH_VideoDecoder_SetSurface", result);

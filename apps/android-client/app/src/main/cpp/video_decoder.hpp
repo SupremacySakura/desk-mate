@@ -22,6 +22,7 @@ struct DecoderConfig {
   std::int32_t width{};
   std::int32_t height{};
   double frame_rate{60.0};
+  int color_mode{0};
 };
 
 // MediaCodec Surface decoder with dedicated input/output threads and lock-free

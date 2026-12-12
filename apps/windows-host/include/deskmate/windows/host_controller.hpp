@@ -153,6 +153,8 @@ class HostController {
     deskmate::protocol::WorkMode capture_work_mode{
         deskmate::protocol::WorkMode::ExtendedDisplay};
     std::uint64_t capture_quality_revision{0};
+    std::uint64_t capture_color_profile_revision{0};
+    std::string effective_color_space_label{"sRGB (BT.709)"};
     std::optional<deskmate::protocol::StreamProfile> capture_profile;
     double capture_refresh_hz{0.0};
     std::string capture_error;

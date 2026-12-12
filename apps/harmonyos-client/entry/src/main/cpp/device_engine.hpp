@@ -55,6 +55,7 @@ public:
     void NoteLifecycle(const std::string &event);
     bool SetWorkMode(int mode);
     bool SetStreamQuality(int preset, int max_bitrate_mbps);
+    bool SetColorProfile(int color_mode);
     bool SendTouchBarSubscribe(std::uint16_t feature_mask, std::uint8_t flags,
                                std::uint8_t spectrum_hz,
                                std::uint8_t spectrum_bands);
@@ -112,10 +113,14 @@ private:
     std::atomic<bool> has_pending_pen_input_{false};
     std::atomic<bool> config_dirty_{false};
     std::atomic<bool> quality_dirty_{false};
+    std::atomic<bool> color_profile_dirty_{false};
     std::atomic<int> pending_work_mode_{0};
     std::atomic<int> desired_work_mode_{1};
     std::atomic<int> stream_quality_preset_{0};
     std::atomic<int> max_bitrate_mbps_{0};
+    std::atomic<int> color_profile_mode_{0};
+    std::atomic<int> active_color_profile_{0};
+    std::uint64_t last_color_profile_rev_{0};
     int accessory_fd_ = -1;
     std::atomic<int> wake_fd_{-1};
     std::string surface_id_;

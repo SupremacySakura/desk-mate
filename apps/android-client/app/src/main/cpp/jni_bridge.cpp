@@ -293,6 +293,15 @@ Java_dev_deskmate_client_NativeBridge_setStreamQuality(
 }
 
 JNIEXPORT jboolean JNICALL
+Java_dev_deskmate_client_NativeBridge_setColorProfile(
+    JNIEnv*, jobject, jlong handle, jint color_mode) {
+  auto* engine = from_handle(handle);
+  return (engine != nullptr && engine->set_color_profile(color_mode))
+             ? JNI_TRUE
+             : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
 Java_dev_deskmate_client_NativeBridge_sendInput(JNIEnv*, jobject, jlong handle,
                                                 jint kind, jint pointer_id,
                                                 jint flags, jfloat x, jfloat y,
@@ -673,6 +682,10 @@ Java_dev_deskmate_client_NativeBridge_snapshot(JNIEnv* env, jobject,
                         static_cast<std::uint64_t>(std::max(0, snapshot.stream_quality_preset)));
   append_json_u64_field(json, "maxBitrateMbps",
                         static_cast<std::uint64_t>(std::max(0, snapshot.max_bitrate_mbps)));
+  append_json_u64_field(json, "colorProfileMode",
+                        static_cast<std::uint64_t>(std::max(0, snapshot.color_profile_mode)));
+  append_json_u64_field(json, "activeColorProfile",
+                        static_cast<std::uint64_t>(std::max(0, snapshot.active_color_profile)));
   append_json_bool_field(json, "hostSupportsMirrorDisplay",
                          snapshot.host_supports_mirror_display);
   append_json_bool_field(json, "hostSupportsStreamQuality",
@@ -681,6 +694,8 @@ Java_dev_deskmate_client_NativeBridge_snapshot(JNIEnv* env, jobject,
                          snapshot.host_supports_stylus_pen);
   append_json_bool_field(json, "hostSupportsCanvasNativeTouch",
                          snapshot.host_supports_canvas_native_touch);
+  append_json_bool_field(json, "hostSupportsColorProfile",
+                         snapshot.host_supports_color_profile);
   append_json_bool_field(json, "hostSupportsClipboardSync",
                          snapshot.host_supports_clipboard_sync);
   append_json_u64_field(json, "tabletTargetWidth", snapshot.tablet_target_width);

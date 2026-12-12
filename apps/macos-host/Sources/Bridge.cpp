@@ -183,6 +183,57 @@ int32_t dm_bridge_link_stream_quality(DMBridge *bridge, uint64_t link_id,
   return 1;
 }
 
+int32_t dm_bridge_link_color_profile(DMBridge *bridge, uint64_t link_id,
+                                     int32_t *mode_out,
+                                     uint64_t *revision_out) {
+  auto link = find_link(bridge, link_id);
+  if (link == nullptr) {
+    return 0;
+  }
+  if (mode_out != nullptr) {
+    *mode_out =
+        link->cached_color_profile_mode.load(std::memory_order_relaxed);
+  }
+  if (revision_out != nullptr) {
+    *revision_out =
+        link->cached_color_profile_revision.load(std::memory_order_relaxed);
+  }
+  return 1;
+}
+
+int32_t dm_bridge_send_color_profile_ack_for_link(DMBridge *bridge,
+                                                  uint64_t link_id,
+                                                  int32_t effective_mode) {
+  auto link = find_link(bridge, link_id);
+  if (link == nullptr || effective_mode < 0 || effective_mode > 2) {
+    return -1;
+  }
+  int32_t result = -1;
+  {
+    std::lock_guard lock(link->session_mutex);
+    if (link->session == nullptr) {
+      return -1;
+    }
+    deskmate::protocol::ColorProfileMessage ack{};
+    ack.flags = deskmate::protocol::kColorProfileFlagAck;
+    ack.color_mode =
+        static_cast<deskmate::protocol::ColorProfileMode>(effective_mode);
+    ack.reserved = 0;
+    if (link->session->send_color_profile(ack) ==
+        deskmate::protocol::SessionCommandStatus::Ok) {
+      result = 0;
+    }
+  }
+  if (result == 0) {
+    {
+      std::lock_guard video_lock(link->video_mutex);
+      link->tx_wakeup = true;
+    }
+    link->wake_cv.notify_one();
+  }
+  return result;
+}
+
 int32_t dm_bridge_request_resolution_for_link(DMBridge *bridge,
                                               uint64_t link_id, int32_t width,
                                               int32_t height,

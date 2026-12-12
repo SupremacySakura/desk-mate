@@ -35,6 +35,7 @@ struct CaptureStatsSnapshot {
     let windowAvgGapMs: Double
     let windowMaxGapMs: Double
     let targetBitrateMbps: Double
+    let effectiveColorSpaceLabel: String
 }
 
 final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
@@ -45,6 +46,9 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
     private let codec: String
     private var qualityPreset: StreamQualityPreset
     private var maxBitrateMbps: Int
+    private var colorProfileMode: ColorProfileMode
+    private var effectiveColorSpace: EffectiveColorSpace
+    private let sourceIsWideGamut: Bool
     private let captureQueue: DispatchQueue
     private let stateLock = NSLock()
     private var encoder: VideoEncoderCore?
@@ -73,6 +77,17 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
     private let onFrame: (EncodedFrame) -> Void
     private let onFailure: (_ message: String, _ recoverable: Bool) -> Void
 
+    static func displayIsWideGamut(_ displayID: UInt32) -> Bool {
+        let colorSpace = CGDisplayCopyColorSpace(displayID)
+        if colorSpace.isWideGamutRGB {
+            return true
+        }
+        if let name = colorSpace.name as String? {
+            return name.localizedCaseInsensitiveContains("P3")
+        }
+        return false
+    }
+
     init(
         displayID: UInt32,
         width: Int,
@@ -81,6 +96,7 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
         codec: String,
         qualityPreset: StreamQualityPreset = .standard,
         maxBitrateMbps: Int = 0,
+        colorProfileMode: ColorProfileMode = .auto,
         keyframeRequestIDProvider: (() -> UInt32)? = nil,
         onFrame: @escaping (EncodedFrame) -> Void,
         onFailure: @escaping (_ message: String, _ recoverable: Bool) -> Void
@@ -92,6 +108,13 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
         self.codec = codec
         self.qualityPreset = qualityPreset
         self.maxBitrateMbps = maxBitrateMbps
+        let wideGamut = Self.displayIsWideGamut(displayID)
+        self.sourceIsWideGamut = wideGamut
+        self.colorProfileMode = colorProfileMode
+        self.effectiveColorSpace = EffectiveColorSpace.resolve(
+            requested: colorProfileMode,
+            sourceIsWideGamut: wideGamut
+        )
         self.captureQueue = DispatchQueue(
             label: "dev.deskmate.host.capture.\(displayID)",
             qos: .userInteractive
@@ -100,6 +123,10 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
         self.onFrame = onFrame
         self.onFailure = onFailure
         super.init()
+    }
+
+    var activeColorSpace: EffectiveColorSpace {
+        locked { effectiveColorSpace }
     }
 
     var receivedFrameCount: Int {
@@ -115,14 +142,14 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     func statsSnapshot() -> CaptureStatsSnapshot {
-        let (received, skipped, wFps, wMin, wAvg, wMax, activeEncoder) = locked {
+        let (received, skipped, wFps, wMin, wAvg, wMax, activeEncoder, colorSpace) = locked {
             let fps = lastWindowFps > 0 ? lastWindowFps : (
                 windowStartUptime > 0 ? Double(windowFrames) / max(0.001, ProcessInfo.processInfo.systemUptime - windowStartUptime) : 0
             )
             let minMs = lastWindowAvgGapMs > 0 ? lastWindowMinGapMs : (windowGapCount > 0 ? windowGapMinMs : 0)
             let avgMs = lastWindowAvgGapMs > 0 ? lastWindowAvgGapMs : (windowGapCount > 0 ? windowGapSumMs / Double(windowGapCount) : 0)
             let maxMs = lastWindowAvgGapMs > 0 ? lastWindowMaxGapMs : (windowGapCount > 0 ? windowGapMaxMs : 0)
-            return (framesReceived, framesSkippedStatus, fps, minMs, avgMs, maxMs, encoder)
+            return (framesReceived, framesSkippedStatus, fps, minMs, avgMs, maxMs, encoder, effectiveColorSpace)
         }
         return CaptureStatsSnapshot(
             targetFrameRate: frameRate,
@@ -135,7 +162,8 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
             windowMinGapMs: wMin,
             windowAvgGapMs: wAvg,
             windowMaxGapMs: wMax,
-            targetBitrateMbps: Double(activeEncoder?.targetBitRateBps ?? 0) / 1_000_000.0
+            targetBitrateMbps: Double(activeEncoder?.targetBitRateBps ?? 0) / 1_000_000.0,
+            effectiveColorSpaceLabel: colorSpace.displayLabel
         )
     }
 
@@ -143,21 +171,54 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
         encoder?.requestKeyframe()
     }
 
+    private func makeStreamConfiguration(colorSpace: EffectiveColorSpace) -> SCStreamConfiguration {
+        let configuration = SCStreamConfiguration()
+        configuration.width = width
+        configuration.height = height
+        // Allow 5% headroom over nominal refresh rate (Sunshine/OBS macOS
+        // pattern) so minor VSYNC clock jitter never causes ScreenCaptureKit
+        // to drop a frame and halve instantaneous FPS.
+        let captureRate = max(frameRate + 2.0, frameRate * 1.05)
+        configuration.minimumFrameInterval = CMTime(
+            seconds: 1.0 / captureRate,
+            preferredTimescale: 60000
+        )
+        configuration.queueDepth = 6
+        configuration.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        configuration.showsCursor = true
+        configuration.capturesAudio = false
+        configuration.excludesCurrentProcessAudio = true
+        configuration.colorMatrix = kCVImageBufferYCbCrMatrix_ITU_R_709_2
+        let targetSpace: CGColorSpace?
+        switch colorSpace {
+        case .displayP3:
+            targetSpace = CGColorSpace(name: CGColorSpace.displayP3)
+                ?? CGColorSpace(name: CGColorSpace.itur_709)
+        case .bt709:
+            targetSpace = CGColorSpace(name: CGColorSpace.itur_709)
+                ?? CGColorSpace(name: CGColorSpace.sRGB)
+        }
+        if let colorSpaceName = targetSpace?.name {
+            configuration.colorSpaceName = colorSpaceName
+        }
+        return configuration
+    }
+
     func updateStreamQuality(preset: StreamQualityPreset, maxBitrateMbps: Int) {
         captureQueue.async { [weak self] in
             guard let self else { return }
-            let shouldRebuild = self.locked { () -> Bool in
+            let (shouldRebuild, colorSpace) = self.locked { () -> (Bool, EffectiveColorSpace) in
                 guard !self.stopping, self.started else {
                     self.qualityPreset = preset
                     self.maxBitrateMbps = maxBitrateMbps
-                    return false
+                    return (false, self.effectiveColorSpace)
                 }
                 if self.qualityPreset == preset && self.maxBitrateMbps == maxBitrateMbps {
-                    return false
+                    return (false, self.effectiveColorSpace)
                 }
                 self.qualityPreset = preset
                 self.maxBitrateMbps = maxBitrateMbps
-                return true
+                return (true, self.effectiveColorSpace)
             }
             guard shouldRebuild else { return }
             do {
@@ -168,6 +229,7 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
                     frameRate: self.frameRate,
                     qualityPreset: preset,
                     maxBitrateMbps: maxBitrateMbps,
+                    effectiveColorSpace: colorSpace,
                     onFrame: self.onFrame,
                     onFailure: { [weak self] message in
                         self?.recordFailure(message)
@@ -186,8 +248,68 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
         }
     }
 
+    @discardableResult
+    func updateColorProfile(mode: ColorProfileMode) -> EffectiveColorSpace {
+        let resolved = EffectiveColorSpace.resolve(
+            requested: mode,
+            sourceIsWideGamut: sourceIsWideGamut
+        )
+        captureQueue.async { [weak self] in
+            guard let self else { return }
+            let (shouldRebuild, preset, maxMbps, activeStream) = self.locked { () -> (Bool, StreamQualityPreset, Int, SCStream?) in
+                self.colorProfileMode = mode
+                guard !self.stopping, self.started else {
+                    self.effectiveColorSpace = resolved
+                    return (false, self.qualityPreset, self.maxBitrateMbps, nil)
+                }
+                if self.effectiveColorSpace == resolved {
+                    return (false, self.qualityPreset, self.maxBitrateMbps, nil)
+                }
+                self.effectiveColorSpace = resolved
+                return (true, self.qualityPreset, self.maxBitrateMbps, self.stream)
+            }
+            guard shouldRebuild else {
+                self.requestKeyframe()
+                return
+            }
+            if let activeStream {
+                let updatedConfig = self.makeStreamConfiguration(colorSpace: resolved)
+                activeStream.updateConfiguration(updatedConfig) { error in
+                    if let error {
+                        NSLog("DeskMate: SCStream color space update failed: %@", error.localizedDescription)
+                    }
+                }
+            }
+            do {
+                let nextEncoder = try VideoEncoderCore(
+                    codec: self.codec,
+                    width: self.width,
+                    height: self.height,
+                    frameRate: self.frameRate,
+                    qualityPreset: preset,
+                    maxBitrateMbps: maxMbps,
+                    effectiveColorSpace: resolved,
+                    onFrame: self.onFrame,
+                    onFailure: { [weak self] message in
+                        self?.recordFailure(message)
+                    }
+                )
+                nextEncoder.requestKeyframe()
+                let oldEncoder = self.locked { () -> VideoEncoderCore? in
+                    let prev = self.encoder
+                    self.encoder = nextEncoder
+                    return prev
+                }
+                oldEncoder?.stop()
+            } catch {
+                NSLog("DeskMate: hot encoder color profile rebuild failed: %@", "\(error)")
+            }
+        }
+        return resolved
+    }
+
     func start() async throws {
-        let (preset, maxMbps) = locked { (qualityPreset, maxBitrateMbps) }
+        let (preset, maxMbps, colorSpace) = locked { (qualityPreset, maxBitrateMbps, effectiveColorSpace) }
         do {
             encoder = try VideoEncoderCore(
                 codec: codec,
@@ -196,6 +318,7 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
                 frameRate: frameRate,
                 qualityPreset: preset,
                 maxBitrateMbps: maxMbps,
+                effectiveColorSpace: colorSpace,
                 onFrame: onFrame,
                 onFailure: { [weak self] message in
                     self?.recordFailure(message)
@@ -228,27 +351,7 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
             throw CaptureError.targetDisplayMissing(displayID)
         }
 
-        let configuration = SCStreamConfiguration()
-        configuration.width = width
-        configuration.height = height
-        // Allow 5% headroom over nominal refresh rate (Sunshine/OBS macOS
-        // pattern) so minor VSYNC clock jitter never causes ScreenCaptureKit
-        // to drop a frame and halve instantaneous FPS.
-        let captureRate = max(frameRate + 2.0, frameRate * 1.05)
-        configuration.minimumFrameInterval = CMTime(
-            seconds: 1.0 / captureRate,
-            preferredTimescale: 60000
-        )
-        configuration.queueDepth = 6
-        configuration.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
-        configuration.showsCursor = true
-        configuration.capturesAudio = false
-        configuration.excludesCurrentProcessAudio = true
-        if let colorSpace = CGColorSpace(name: CGColorSpace.itur_709)
-            ?? CGColorSpace(name: CGColorSpace.sRGB),
-           let colorSpaceName = colorSpace.name {
-            configuration.colorSpaceName = colorSpaceName
-        }
+        let configuration = makeStreamConfiguration(colorSpace: colorSpace)
 
         let filter = SCContentFilter(display: target, excludingWindows: [])
         let stream = SCStream(filter: filter, configuration: configuration, delegate: self)
