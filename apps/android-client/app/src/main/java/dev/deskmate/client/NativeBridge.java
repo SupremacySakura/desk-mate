@@ -81,7 +81,7 @@ final class NativeBridge {
 
     static native boolean sendUplinkMicPcm(long handle, byte[] pcmBytes,
                                            int length, int sampleRateHz,
-                                           int channels);
+                                           int channels, int flags);
 
     static native boolean sendMicControl(long handle, int command, int flags,
                                          int sampleRateHz, int channels);

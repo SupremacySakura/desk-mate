@@ -365,7 +365,7 @@ void VideoDecoder::ApplySurfaceColorSpace(void *native_window)
 #if __has_include(<native_buffer/buffer_common.h>)
     const int mode = color_mode_.load(std::memory_order_acquire);
     const OH_NativeBuffer_ColorSpace cs =
-        (mode == 2) ? OH_COLORSPACE_DISPLAY_P3_LIMIT
+        (mode == 2) ? OH_COLORSPACE_P3_LIMIT
                     : OH_COLORSPACE_BT709_LIMIT;
     const std::int32_t cs_res = OH_NativeWindow_SetColorSpace(
         static_cast<OHNativeWindow *>(native_window), cs);
