@@ -481,9 +481,15 @@ public final class CanvasGestureRecognizerTest {
         pen.onPenPhaseTransition(PenRoutingLogic.PEN_PHASE_DOWN, 120L);
         check(pen.shouldSuppressMultiFingerTouch(), "multi-finger suppressed during tipDown");
         pen.onPenPhaseTransition(PenRoutingLogic.PEN_PHASE_UP, 200L);
-        check(pen.shouldSuppressSingleFingerTouch(250L), "single finger suppressed within 150ms post-lift");
-        check(!pen.shouldSuppressSingleFingerTouch(360L), "single finger allowed after 150ms post-lift");
-        checkEquals(Long.toString(pen.getLastPenActivityAtMs()), "200", "lastPenActivityAtMs tracked");
+        check(pen.shouldSuppressSingleFingerTouch(250L), "single finger suppressed within 450ms post-lift (250)");
+        check(pen.shouldSuppressSingleFingerTouch(649L), "single finger suppressed within 450ms post-lift (649)");
+        check(!pen.shouldSuppressSingleFingerTouch(650L), "single finger allowed after 450ms post-lift");
+        pen.onPenPhaseTransition(PenRoutingLogic.PEN_PHASE_HOVER_MOVE, 700L);
+        check(pen.shouldSuppressSingleFingerTouch(1500L), "hover (penInRange) keeps suppression active");
+        pen.onPenPhaseTransition(PenRoutingLogic.PEN_PHASE_HOVER_EXIT, 700L);
+        check(pen.shouldSuppressSingleFingerTouch(1149L), "hover exit preserves 450ms suppression window");
+        check(!pen.shouldSuppressSingleFingerTouch(1150L), "hover-refreshed window expires after 450ms");
+        checkEquals(Long.toString(pen.getLastPenActivityAtMs()), "700", "lastPenActivityAtMs tracked");
     }
 
     private static void testFlagCanceledThreeFourFingerAndQuickSingleReplay() {
@@ -611,6 +617,273 @@ public final class CanvasGestureRecognizerTest {
             "stale pre-existing MOVE finger + 1 fresh DOWN finger MUST NOT trigger Undo");
     }
 
+    private static void testStylusPointerFilteringWithCoexistingWrist() {
+        // Wrist (index 0, FINGER) resting while stylus (index 1, STYLUS) draws/moves/lifts.
+        final int[] wristPlusStylus = new int[] {
+            PenRoutingLogic.TOOL_TYPE_FINGER,
+            PenRoutingLogic.TOOL_TYPE_STYLUS
+        };
+        checkEquals(
+            PenRoutingLogic.selectStylusPointerIndex(true, 1, wristPlusStylus), 1,
+            "ACTION_POINTER_DOWN picks stylus at index 1 instead of wrist at index 0");
+        checkEquals(
+            PenRoutingLogic.selectStylusPointerIndex(false, 0, wristPlusStylus), 1,
+            "ACTION_MOVE scans past wrist at index 0 and selects stylus at index 1");
+
+        // Wrist lifts (ACTION_POINTER_UP, actionIndex=0) while eraser remains at index 1.
+        final int[] wristPlusEraser = new int[] {
+            PenRoutingLogic.TOOL_TYPE_FINGER,
+            PenRoutingLogic.TOOL_TYPE_ERASER
+        };
+        checkEquals(
+            PenRoutingLogic.selectStylusPointerIndex(true, 0, wristPlusEraser), 1,
+            "wrist ACTION_POINTER_UP still resolves active eraser at index 1");
+
+        // No stylus pointer present -> -1 (never misroute wrist/finger as pen).
+        final int[] wristOnly = new int[] {
+            PenRoutingLogic.TOOL_TYPE_FINGER,
+            PenRoutingLogic.TOOL_TYPE_FINGER
+        };
+        checkEquals(
+            PenRoutingLogic.selectStylusPointerIndex(false, 0, wristOnly), -1,
+            "returns -1 when only fingers/wrist are present");
+    }
+
+    private static void testIgnoredPalmIdsPersistAcrossPenTipDownAndLift() {
+        final CanvasGestureRecognizer rec = new CanvasGestureRecognizer();
+        rec.setConfig(true, CanvasGestureRecognizer.ACTIVATION_STYLUS_WINDOW, false);
+        final RecordingListener listener = new RecordingListener();
+        rec.recordStylusActivity(1000L, 0.25f, 0.25f);
+
+        // Palm id=7 rests on screen -> ignored
+        rec.processTouchFrame(1000L, 1200f, 800f,
+            Collections.singletonList(new CanvasGestureRecognizer.PointerInput(
+                7, CanvasGestureRecognizer.PHASE_DOWN, 900f, 700f, 52f, 0.30f, false)),
+            false, false, false, -1L, false, listener);
+        check(rec.isIgnoredPalmId(7), "palm id=7 added to ignoredPalmIds");
+
+        // Stylus touches down -> notifyPenTipDown AND processTouchFrame(penTipDown=true) MUST preserve id=7
+        rec.notifyPenTipDown(listener);
+        check(rec.isIgnoredPalmId(7), "notifyPenTipDown preserves resting ignoredPalmIds");
+        rec.processTouchFrame(1100L, 1200f, 800f, Collections.emptyList(),
+            false, true, true, -1L, false, listener);
+        check(rec.isIgnoredPalmId(7), "processTouchFrame(penTipDown) with empty inputs keeps ignoredPalmIds");
+
+        // Stylus lifts well past 450ms; resting palm id=7 continues moving (600ms later) -> STILL ignored!
+        rec.processTouchFrame(1800L, 1200f, 800f,
+            Collections.singletonList(new CanvasGestureRecognizer.PointerInput(
+                7, CanvasGestureRecognizer.PHASE_MOVE, 905f, 704f, 10f, 0.06f, false)),
+            false, false, false, 1150L, false, listener);
+        check(rec.isIgnoredPalmId(7), "resting palm remains ignored past 450ms until lift");
+        checkEquals(listener.displayFrames.size(), 0, "persistent palm leaks 0 display frames");
+
+        // Even if a real finger (id=8) touches while resting palm (id=7) stays on screen, id=7 does not pair
+        rec.processTouchFrame(1850L, 1200f, 800f,
+            Arrays.asList(
+                new CanvasGestureRecognizer.PointerInput(
+                    7, CanvasGestureRecognizer.PHASE_MOVE, 905f, 704f, 10f, 0.06f, false),
+                finger(8, CanvasGestureRecognizer.PHASE_DOWN, 400f, 300f)),
+            false, false, false, 1150L, false, listener);
+        rec.processTouchFrame(1900L, 1200f, 800f,
+            Arrays.asList(
+                new CanvasGestureRecognizer.PointerInput(
+                    7, CanvasGestureRecognizer.PHASE_MOVE, 905f, 704f, 10f, 0.06f, false),
+                finger(8, CanvasGestureRecognizer.PHASE_UP, 401f, 301f)),
+            false, false, false, 1150L, false, listener);
+        checkEquals(listener.shortcuts.size(), 0, "ignored palm + 1 finger MUST NOT trigger 2-finger Undo");
+
+        // Explicit UP removes palm id=7 from ignoredPalmIds
+        rec.processTouchFrame(2000L, 1200f, 800f,
+            Collections.singletonList(new CanvasGestureRecognizer.PointerInput(
+                7, CanvasGestureRecognizer.PHASE_UP, 905f, 704f, 10f, 0.06f, false)),
+            false, false, false, 1150L, false, listener);
+        check(!rec.isIgnoredPalmId(7), "explicit UP removes palm id=7 from ignoredPalmIds");
+
+        // Re-down palm id=7, then disappear from active snapshot -> also pruned cleanly
+        rec.processTouchFrame(2100L, 1200f, 800f,
+            Collections.singletonList(new CanvasGestureRecognizer.PointerInput(
+                7, CanvasGestureRecognizer.PHASE_DOWN, 900f, 700f, 52f, 0.30f, false)),
+            false, false, false, 1150L, false, listener);
+        check(rec.isIgnoredPalmId(7), "palm id=7 re-ignored on palm down");
+        rec.processTouchFrame(2200L, 1200f, 800f,
+            Collections.singletonList(finger(8, CanvasGestureRecognizer.PHASE_DOWN, 400f, 300f)),
+            false, false, false, 1150L, false, listener);
+        check(!rec.isIgnoredPalmId(7), "pointer missing from active snapshot is pruned from ignoredPalmIds");
+    }
+
+    private static void testPalmWindowExtendedTo450msAndHoverRefresh() {
+        final CanvasGestureRecognizer rec = new CanvasGestureRecognizer();
+        rec.setConfig(true, CanvasGestureRecognizer.ACTIVATION_STYLUS_WINDOW, false);
+        final long liftAt = 5000L;
+        rec.recordStylusActivity(liftAt, 0.5f, 0.5f);
+
+        // At +400 ms (< 450 ms), single finger MUST still be suppressed in Display mode
+        final RecordingListener withinWindow = new RecordingListener();
+        rec.processTouchFrame(liftAt + 400L, 1200f, 800f,
+            Collections.singletonList(finger(0, CanvasGestureRecognizer.PHASE_DOWN, 500f, 400f)),
+            false, false, false, liftAt, false, withinWindow);
+        rec.processTouchFrame(liftAt + 440L, 1200f, 800f,
+            Collections.singletonList(finger(0, CanvasGestureRecognizer.PHASE_UP, 501f, 401f)),
+            false, false, false, liftAt, false, withinWindow);
+        checkEquals(withinWindow.displayFrames.size(), 0,
+            "single finger within 450ms post-lift window is suppressed");
+
+        // Hover (penInRange=true) at liftAt + 600ms refreshes the 450ms window even if caller passes stale liftAt
+        final RecordingListener hovered = new RecordingListener();
+        rec.processTouchFrame(liftAt + 600L, 1200f, 800f,
+            Collections.emptyList(),
+            false, true, false, liftAt, false, hovered);
+        // At liftAt + 900ms (300ms after last penInRange), single finger MUST still be suppressed!
+        rec.processTouchFrame(liftAt + 900L, 1200f, 800f,
+            Collections.singletonList(finger(1, CanvasGestureRecognizer.PHASE_DOWN, 500f, 400f)),
+            false, false, false, liftAt, false, hovered);
+        rec.processTouchFrame(liftAt + 940L, 1200f, 800f,
+            Collections.singletonList(finger(1, CanvasGestureRecognizer.PHASE_UP, 500f, 400f)),
+            false, false, false, liftAt, false, hovered);
+        checkEquals(hovered.displayFrames.size(), 0,
+            "penInRange hover continuously refreshes/extends 450ms palm suppression window");
+
+        // After 450ms past last hover (at liftAt + 1100ms), normal single finger tap replays when !penOnlyMode
+        final RecordingListener unlocked = new RecordingListener();
+        rec.processTouchFrame(liftAt + 1100L, 1200f, 800f,
+            Collections.singletonList(finger(2, CanvasGestureRecognizer.PHASE_DOWN, 500f, 400f)),
+            false, false, false, liftAt, false, unlocked);
+        rec.processTouchFrame(liftAt + 1135L, 1200f, 800f,
+            Collections.singletonList(finger(2, CanvasGestureRecognizer.PHASE_UP, 501f, 400f)),
+            false, false, false, liftAt, false, unlocked);
+        checkEquals(unlocked.displayFrames.size(), 2,
+            "single finger replays after 450ms post-hover window expires");
+    }
+
+    private static void testTightenedSideWristEdgeAndDwellRejection() {
+        final CanvasGestureRecognizer rec = new CanvasGestureRecognizer();
+        rec.setConfig(true, CanvasGestureRecognizer.ACTIVATION_STYLUS_WINDOW, false);
+        rec.recordStylusActivity(1000L, 0.25f, 0.25f);
+        final RecordingListener listener = new RecordingListener();
+
+        // 1. Tightened center threshold: majorDp = 38 (was < 48, now >= 36) rejected immediately
+        rec.processTouchFrame(1050L, 1200f, 800f,
+            Collections.singletonList(new CanvasGestureRecognizer.PointerInput(
+                10, CanvasGestureRecognizer.PHASE_DOWN, 500f, 400f, 38f, 0.15f, false)),
+            false, false, false, 1000L, false, listener);
+        check(rec.isIgnoredPalmId(10), "majorDp=38 locked as palm under tightened 36dp threshold");
+        rec.processTouchFrame(1080L, 1200f, 800f,
+            Collections.singletonList(new CanvasGestureRecognizer.PointerInput(
+                10, CanvasGestureRecognizer.PHASE_UP, 500f, 400f, 38f, 0.15f, false)),
+            false, false, false, 1000L, false, listener);
+
+        // 2. Edge side-wrist threshold: majorDp = 25 near bottom-right edge rejected immediately
+        rec.processTouchFrame(1150L, 1200f, 800f,
+            Collections.singletonList(new CanvasGestureRecognizer.PointerInput(
+                11, CanvasGestureRecognizer.PHASE_DOWN, 1170f, 770f, 25f, 0.10f, false)),
+            false, false, false, 1000L, false, listener);
+        check(rec.isIgnoredPalmId(11), "edge contact majorDp=25 locked as side-wrist palm");
+        rec.processTouchFrame(1180L, 1200f, 800f,
+            Collections.singletonList(new CanvasGestureRecognizer.PointerInput(
+                11, CanvasGestureRecognizer.PHASE_UP, 1170f, 770f, 25f, 0.10f, false)),
+            false, false, false, 1000L, false, listener);
+
+        // 3. Light stationary dwell far from pen tip near edge (majorDp = 16, moves <= 2dp for 130ms)
+        rec.processTouchFrame(1600L, 1200f, 800f,
+            Collections.singletonList(new CanvasGestureRecognizer.PointerInput(
+                12, CanvasGestureRecognizer.PHASE_DOWN, 1165f, 765f, 16f, 0.08f, false)),
+            false, false, false, -1L, false, listener);
+        rec.processTouchFrame(1740L, 1200f, 800f,
+            Collections.singletonList(new CanvasGestureRecognizer.PointerInput(
+                12, CanvasGestureRecognizer.PHASE_MOVE, 1167f, 766f, 16f, 0.08f, false)),
+            false, false, false, -1L, false, listener);
+        check(rec.isIgnoredPalmId(12), "stationary edge wrist dwell >= 120ms locked into ignoredPalmIds");
+        checkEquals(listener.displayFrames.size(), 0, "side-wrist dwell leaks 0 display touch frames");
+    }
+
+    private static void testPenOnlyModeAndCanvasTouchGateBehavior() {
+        final CanvasGestureRecognizer rec = new CanvasGestureRecognizer();
+        // Even if stylus window expired (or master canvas gestures switch was off), penOnlyMode keeps gate open!
+        rec.setConfig(false, CanvasGestureRecognizer.ACTIVATION_STYLUS_WINDOW, false, true);
+        rec.clearStylusActivity();
+        check(rec.isDisplayShortcutGateOpen(500_000L),
+            "penOnlyMode keeps display gesture gate active indefinitely without 10s expiry");
+
+        // 1. Single-finger tap AND single-finger swipe are 100% blocked
+        final RecordingListener singleBlocked = new RecordingListener();
+        rec.processTouchFrame(1000L, 1200f, 800f,
+            Collections.singletonList(finger(0, CanvasGestureRecognizer.PHASE_DOWN, 400f, 300f)),
+            false, false, false, -1L, false, singleBlocked);
+        rec.processTouchFrame(1030L, 1200f, 800f,
+            Collections.singletonList(finger(0, CanvasGestureRecognizer.PHASE_UP, 401f, 300f)),
+            false, false, false, -1L, false, singleBlocked);
+        rec.processTouchFrame(2000L, 1200f, 800f,
+            Collections.singletonList(finger(1, CanvasGestureRecognizer.PHASE_DOWN, 400f, 300f)),
+            false, false, false, -1L, false, singleBlocked);
+        rec.processTouchFrame(2150L, 1200f, 800f,
+            Collections.singletonList(finger(1, CanvasGestureRecognizer.PHASE_MOVE, 520f, 380f)),
+            false, false, false, -1L, false, singleBlocked);
+        rec.processTouchFrame(2200L, 1200f, 800f,
+            Collections.singletonList(finger(1, CanvasGestureRecognizer.PHASE_UP, 520f, 380f)),
+            false, false, false, -1L, false, singleBlocked);
+        checkEquals(singleBlocked.displayFrames.size(), 0,
+            "penOnlyMode blocks 100% of single-finger taps and swipes");
+        checkEquals(singleBlocked.shortcuts.size(), 0, "penOnlyMode single finger triggers no shortcuts");
+
+        // 2. Two-finger tap Undo AND three-finger tap Redo still work cleanly
+        final RecordingListener tapShortcuts = new RecordingListener();
+        rec.processTouchFrame(3000L, 1200f, 800f,
+            Arrays.asList(
+                finger(0, CanvasGestureRecognizer.PHASE_DOWN, 300f, 300f),
+                finger(1, CanvasGestureRecognizer.PHASE_DOWN, 370f, 300f)),
+            false, false, false, -1L, false, tapShortcuts);
+        rec.processTouchFrame(3080L, 1200f, 800f,
+            Arrays.asList(
+                finger(0, CanvasGestureRecognizer.PHASE_UP, 301f, 300f),
+                finger(1, CanvasGestureRecognizer.PHASE_UP, 371f, 300f)),
+            false, false, false, -1L, false, tapShortcuts);
+        rec.processTouchFrame(3500L, 1200f, 800f,
+            Arrays.asList(
+                finger(0, CanvasGestureRecognizer.PHASE_DOWN, 300f, 300f),
+                finger(1, CanvasGestureRecognizer.PHASE_DOWN, 360f, 300f),
+                finger(2, CanvasGestureRecognizer.PHASE_DOWN, 420f, 300f)),
+            false, false, false, -1L, false, tapShortcuts);
+        rec.processTouchFrame(3580L, 1200f, 800f,
+            Arrays.asList(
+                finger(0, CanvasGestureRecognizer.PHASE_UP, 300f, 300f),
+                finger(1, CanvasGestureRecognizer.PHASE_UP, 360f, 300f),
+                finger(2, CanvasGestureRecognizer.PHASE_UP, 420f, 300f)),
+            false, false, false, -1L, false, tapShortcuts);
+        checkEquals(tapShortcuts.shortcuts.size(), 2, "penOnlyMode allows 2-finger Undo and 3-finger Redo");
+        checkEquals(tapShortcuts.shortcuts.get(0).action, CanvasGestureRecognizer.ACTION_UNDO, "first shortcut Undo");
+        checkEquals(tapShortcuts.shortcuts.get(1).action, CanvasGestureRecognizer.ACTION_REDO, "second shortcut Redo");
+        checkEquals(tapShortcuts.displayFrames.size(), 0, "Undo/Redo taps leak 0 display touch frames");
+
+        // 3. Two-finger pan/pinch passes through; lifting 1 finger cleanly closes out without 1-finger drag!
+        final RecordingListener pinchPass = new RecordingListener();
+        rec.processTouchFrame(4000L, 1200f, 800f,
+            Arrays.asList(
+                finger(0, CanvasGestureRecognizer.PHASE_DOWN, 400f, 300f),
+                finger(1, CanvasGestureRecognizer.PHASE_DOWN, 500f, 300f)),
+            false, false, false, -1L, false, pinchPass);
+        rec.processTouchFrame(4030L, 1200f, 800f,
+            Arrays.asList(
+                finger(0, CanvasGestureRecognizer.PHASE_MOVE, 370f, 300f),
+                finger(1, CanvasGestureRecognizer.PHASE_MOVE, 535f, 300f)),
+            false, false, false, -1L, false, pinchPass);
+        check(pinchPass.displayFrames.size() >= 2, "penOnlyMode forwards 2-finger pinch/pan frames");
+        checkEquals(pinchPass.displayFrames.get(0).size(), 2, "2-finger start has 2 contacts");
+        checkEquals(pinchPass.displayFrames.get(1).size(), 2, "2-finger move has 2 contacts");
+        // Finger 0 lifts slightly earlier than finger 1 -> immediately releases instead of 1-finger drag!
+        rec.processTouchFrame(4080L, 1200f, 800f,
+            Arrays.asList(
+                finger(0, CanvasGestureRecognizer.PHASE_UP, 370f, 300f),
+                finger(1, CanvasGestureRecognizer.PHASE_MOVE, 560f, 300f)),
+            false, false, false, -1L, false, pinchPass);
+        final List<CanvasGestureRecognizer.DisplayOutputPoint> closingFrame =
+            pinchPass.displayFrames.get(pinchPass.displayFrames.size() - 1);
+        checkEquals(closingFrame.size(), 0, "trailing single finger after 2-finger pinch immediately releases");
+        rec.processTouchFrame(4100L, 1200f, 800f,
+            Collections.singletonList(finger(1, CanvasGestureRecognizer.PHASE_UP, 560f, 300f)),
+            false, false, false, -1L, false, pinchPass);
+        check(rec.isIdle(), "returns idle after remaining finger lifts");
+    }
+
     public static void main(String[] args) {
         testTwoFingerTapUndoMacAndWindows();
         testThreeFingerTapRedoMacAndWindows();
@@ -622,6 +895,11 @@ public final class CanvasGestureRecognizerTest {
         testModalAndCancelResetCleanup();
         testFlagCanceledThreeFourFingerAndQuickSingleReplay();
         testPenTipDownRestingTwoFingersNoMoveColdStartUndo();
+        testStylusPointerFilteringWithCoexistingWrist();
+        testIgnoredPalmIdsPersistAcrossPenTipDownAndLift();
+        testPalmWindowExtendedTo450msAndHoverRefresh();
+        testTightenedSideWristEdgeAndDwellRejection();
+        testPenOnlyModeAndCanvasTouchGateBehavior();
 
         if (failures > 0) {
             System.err.println("CanvasGestureRecognizerTest FAILED with " + failures + " failure(s)");

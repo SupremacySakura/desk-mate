@@ -36,6 +36,7 @@ export interface EngineSnapshot {
   hostSupportsMirrorDisplay?: boolean;
   hostSupportsStreamQuality?: boolean;
   hostSupportsStylusPen?: boolean;
+  hostSupportsCanvasNativeTouch?: boolean;
   hostSupportsClipboardSync?: boolean;
   tabletTargetWidth?: number;
   tabletTargetHeight?: number;

@@ -501,7 +501,7 @@ export struct DrawingTabletView {
       return 'up';
     };
     const pushTouch = (pt: TouchObject, defaultPhase: CanvasPointerPhase) => {
-      if (seenIds.has(pt.id)) {
+      if (pt.id === this.penRouter.getActiveStylusTouchId() || seenIds.has(pt.id)) {
         return;
       }
       seenIds.add(pt.id);
@@ -1793,11 +1793,17 @@ export struct DrawingTabletView {
             this.penFeedback = fb;
           }
         );
+        this.gestureRecognizer.recordStylusActivity(
+          Date.now(),
+          this.penRouter.getLastNormX(),
+          this.penRouter.getLastNormY()
+        );
         if (this.penRouter.isPenDown()) {
-          this.resetCanvasGestures(true);
+          this.gestureRecognizer.notifyPenTipDown(this.gestureListener);
         }
         return;
       }
+      this.penRouter.noteNonStylusTouchEvent(event);
       this.syncCanvasGestureConfig();
       const pointers: Array<CanvasPointerInput> = this.buildCanvasPointerInputs(event);
       this.gestureRecognizer.processTouchFrame(

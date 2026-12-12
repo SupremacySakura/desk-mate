@@ -333,8 +333,8 @@ func postTabletPoint(
      - **双指轻点撤销**：两指间隔 `≤ 140 ms` 内先后落下、位移 `< 14 vp/dp` 且总时长 `≤ 280 ms` 内全抬起 → 直接复用 `InputKind::Key` 发送撤销（macOS `⌘Z` / Windows `Ctrl+Z`）；
      - **三指轻点重做**：三指小位移 `≤ 320 ms` 内全抬起 → 发送重做（macOS `⇧⌘Z` / Windows `Ctrl+Y`）；
      - **双指缩放与平移**：双指移动超过 `14 vp/dp` 阈值（或捏合跨度变化 `≥ 14 vp/dp`）后，在纯数位板模式实时流式转发归一化双指 `kInputFlagTrackpadSurface` 帧并在结束/取消/切页/弹窗打开时补发 `TouchUp / TouchCancel`；在扩展/镜像屏平滑进入现有多指触控平移缩放通路，绝不误发撤销；
-     - **单指丢弃与笔优先掌压屏蔽**：纯数位板单指触控始终丢弃；笔落笔（`tipDown`）期间强制中止一切手指动作并阻断新手势；自动过滤大面积/系统取消的掌压触点，抬笔后 `150 ms` 仅屏蔽单指掌压而放行清晰的 2/3 指绘画手势。
-   - **办公防误触 10 秒笔激活门控**：持久化「画布双指手势」主开关（`deskMateCanvasGesturesEnabled`，默认开启）与「扩展/镜像屏手势激活方式」（`deskMateCanvasGestureActivation`，默认「用笔后 10 秒内自动激活」，可选「始终启用」）；纯数位板模式下主开关开启即始终生效，扩展/镜像屏默认仅在过去 `10_000 ms` 内检测到手写笔活动时才拦截撤销/重做，确保日常纯手指浏览网页与办公绝不误触 `Cmd+Z / Ctrl+Z`。
+     - **单指丢弃与笔优先掌压屏蔽**：纯数位板单指触控始终丢弃；笔落笔（`tipDown`）期间强制中止一切手指动作并阻断新手势；自动过滤大面积/边缘/静止驻留掌压触点并跨抬笔持久化锁定 `ignoredPalmIds` 直至对应触点明确离屏（`up/cancel` 或从活跃列表中消失），抬笔后 `450 ms`（悬停 `penInRange` 持续刷新）屏蔽单指误触并放行清晰 2/3 指绘画手势。
+   - **办公防误触 10 秒笔激活门控与 HUD 一键「仅笔防误触」**：持久化「画布双指手势」主开关（`deskMateCanvasGesturesEnabled`，默认开启）、「扩展/镜像屏手势激活方式」（`deskMateCanvasGestureActivation`，默认「用笔后 10 秒内自动激活」，可选「始终启用」）与「仅笔防误触」开关（`deskMatePenOnlyMode`，默认关闭，与全屏 HUD 展开栏快捷开关双向同步）；开启「仅笔防误触」后画面内 100% 屏蔽单指触控、仅响应手写笔直画 + 双指画布手势 + 双/三指撤销重做，且不受 10 秒超时限制，收起态 HUD 胶囊附带微弱笔形徽标；当主机宣告 `kInputCapCanvasNativeTouch (0x0100)` 时，激活期发出的双指缩放/平移/旋转帧附加 `kInputFlagCanvasTouch (0x0020)`（旧版主机省略该标志保持向后兼容）。
    - **双桌面主控端最小路由适配**：
      - `macOS Host`（`InputInjector.swift`、`TrackpadKeyboardInjector.swift`、`AppControllerBridge/Capture.swift`）与 `Windows Host`（`input_injector.cpp`、`trackpad_engine.cpp`、`host_controller_usb.cpp`）在 `WorkMode::DrawingTablet` 下开启触控板右键轻点与系统切桌手势屏蔽（`suppressTapAndSystemGestures` / `set_suppress_taps(true)`），允许笔悬停与双指平滑滚动并行，并在落笔触屏瞬间平滑收敛滚轮惯性而不误松用户正在按住的 ExpressKeys 修饰键（如 `Space` 抓手）。
 

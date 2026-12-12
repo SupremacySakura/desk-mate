@@ -57,6 +57,7 @@ final class SettingsSection {
         void onOpenPressureCurve();
         void onToggleCanvasGesturesEnabled(boolean enabled);
         void onSelectCanvasGestureActivation(String mode);
+        void onTogglePenOnlyMode(boolean enabled);
         void onToggleClipboardSyncReceive(boolean enabled);
     }
 
@@ -108,8 +109,11 @@ final class SettingsSection {
     private TextView pressureCurveModeBadgeView;
     private boolean canvasGesturesEnabled = true;
     private String canvasGestureActivation = CanvasGestureRecognizer.ACTIVATION_STYLUS_WINDOW;
+    private boolean penOnlyMode = false;
     private Switch canvasGesturesSwitch;
     private boolean syncingCanvasGestureSwitch;
+    private Switch penOnlySwitch;
+    private boolean syncingPenOnlySwitch;
     private View canvasGestureActivationContainer;
     private TextView canvasGestureActivationHintView;
     private TextView activationWindowBtn;
@@ -177,6 +181,7 @@ final class SettingsSection {
         pressureCurveSummaryView = null;
         pressureCurveModeBadgeView = null;
         canvasGesturesSwitch = null;
+        penOnlySwitch = null;
         canvasGestureActivationContainer = null;
         canvasGestureActivationHintView = null;
         activationWindowBtn = null;
@@ -215,9 +220,10 @@ final class SettingsSection {
         }
     }
 
-    void setCanvasGestureSettings(boolean enabled, String activationMode) {
+    void setCanvasGestureSettings(boolean enabled, String activationMode, boolean penOnlyMode) {
         this.canvasGesturesEnabled = enabled;
         this.canvasGestureActivation = CanvasGestureRecognizer.normalizeActivationMode(activationMode);
+        this.penOnlyMode = penOnlyMode;
         syncCanvasGestureUi();
     }
 
@@ -231,6 +237,14 @@ final class SettingsSection {
                 syncingCanvasGestureSwitch = false;
             }
             styleSwitch(canvasGesturesSwitch, lastPalette, canvasGesturesEnabled);
+        }
+        if (penOnlySwitch != null && lastPalette != null) {
+            if (penOnlySwitch.isChecked() != penOnlyMode) {
+                syncingPenOnlySwitch = true;
+                penOnlySwitch.setChecked(penOnlyMode);
+                syncingPenOnlySwitch = false;
+            }
+            styleSwitch(penOnlySwitch, lastPalette, penOnlyMode);
         }
         if (canvasGestureActivationContainer != null) {
             final int targetVis = canvasGesturesEnabled ? View.VISIBLE : View.GONE;
@@ -1803,6 +1817,54 @@ final class SettingsSection {
         });
         gestureRow.addView(canvasGesturesSwitch);
         stylusCard.addView(gestureRow, new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        stylusCard.addView(makeSettingsRowDivider(activity, palette));
+
+        // 4b-2. 仅笔防误触模式开关（与全屏 HUD 双向同步持久化）
+        final LinearLayout penOnlyRow = new LinearLayout(activity);
+        penOnlyRow.setOrientation(LinearLayout.HORIZONTAL);
+        penOnlyRow.setGravity(Gravity.CENTER_VERTICAL);
+        penOnlyRow.setPadding(
+            UiModels.dp(activity, 16f), UiModels.dp(activity, 14f),
+            UiModels.dp(activity, 16f), UiModels.dp(activity, 14f));
+
+        final LinearLayout penOnlyLabels = new LinearLayout(activity);
+        penOnlyLabels.setOrientation(LinearLayout.VERTICAL);
+        final TextView penOnlyTitle = new TextView(activity);
+        penOnlyTitle.setText("仅笔防误触");
+        penOnlyTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
+        penOnlyTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        penOnlyTitle.setTextColor(palette.ink);
+        penOnlyLabels.addView(penOnlyTitle, UiModels.bottomMarginLp(activity, 3f));
+
+        final TextView penOnlySub = new TextView(activity);
+        penOnlySub.setText("扩展屏/镜像屏内彻底屏蔽单指触控，仅响应手写笔直画、双指画布手势与双/三指撤销重做；可在全屏 HUD 一键开关");
+        penOnlySub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        penOnlySub.setLineSpacing(UiModels.dp(activity, 2f), 1.0f);
+        penOnlySub.setTextColor(palette.inkSecondary);
+        penOnlyLabels.addView(penOnlySub);
+
+        final LinearLayout.LayoutParams poLblLp = new LinearLayout.LayoutParams(
+            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        poLblLp.rightMargin = UiModels.dp(activity, 12f);
+        penOnlyRow.addView(penOnlyLabels, poLblLp);
+
+        penOnlySwitch = new Switch(activity);
+        penOnlySwitch.setShowText(false);
+        penOnlySwitch.setChecked(penOnlyMode);
+        styleSwitch(penOnlySwitch, palette, penOnlyMode);
+        penOnlySwitch.setOnCheckedChangeListener((btn, checked) -> {
+            if (syncingPenOnlySwitch) {
+                return;
+            }
+            styleSwitch(penOnlySwitch, palette, checked);
+            penOnlyMode = checked;
+            callbacks.onTogglePenOnlyMode(checked);
+            syncCanvasGestureUi();
+        });
+        penOnlyRow.addView(penOnlySwitch);
+        stylusCard.addView(penOnlyRow, new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         // 4c. 扩展/镜像屏手势激活方式（仅在主开关开启时展开）

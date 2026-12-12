@@ -711,7 +711,8 @@ void ClientEngine::set_clipboard_callback(ClipboardCallback callback) {
 }
 
 void ClientEngine::touch_snapshot(
-    std::span<const deskmate::platform::TouchSample> samples, bool cancel) {
+    std::span<const deskmate::platform::TouchSample> samples, bool cancel,
+    bool canvas_touch) {
   if (!touch_enabled_.load(std::memory_order_acquire) && !cancel) {
     return;
   }
@@ -722,6 +723,10 @@ void ClientEngine::touch_snapshot(
   {
     std::lock_guard lock(input_mutex_);
     for (auto& event : touches_.update(samples, cancel)) {
+      if (canvas_touch) {
+        event.flags = static_cast<std::uint16_t>(
+            event.flags | deskmate::protocol::kInputFlagCanvasTouch);
+      }
       event.keycode = tuning;
       event.timestamp_us = now_us;
       input_queue_.push_back(event);
@@ -1719,6 +1724,9 @@ ClientEngine::Snapshot ClientEngine::snapshot() const {
     copy.host_supports_stylus_pen =
         (host_capabilities_.input_capabilities &
          deskmate::protocol::kInputCapStylusPen) != 0;
+    copy.host_supports_canvas_native_touch =
+        (host_capabilities_.input_capabilities &
+         deskmate::protocol::kInputCapCanvasNativeTouch) != 0;
     copy.host_supports_clipboard_sync = clipboard_sync_negotiated_;
     copy.tablet_target_width = tablet_target_info_.target_width_px;
     copy.tablet_target_height = tablet_target_info_.target_height_px;

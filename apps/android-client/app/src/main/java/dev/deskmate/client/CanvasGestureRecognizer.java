@@ -16,6 +16,7 @@ import java.util.Set;
 final class CanvasGestureRecognizer {
     static final String STORAGE_KEY_ENABLED = "deskMateCanvasGesturesEnabled";
     static final String STORAGE_KEY_ACTIVATION = "deskMateCanvasGestureActivation";
+    static final String STORAGE_KEY_PEN_ONLY = "deskMatePenOnlyMode";
 
     static final String ACTIVATION_STYLUS_WINDOW = "stylus_window";
     static final String ACTIVATION_ALWAYS = "always";
@@ -29,8 +30,16 @@ final class CanvasGestureRecognizer {
     static final float PAN_MOVE_THRESHOLD_DP = 14f;
     static final float PINCH_SPAN_THRESHOLD_DP = 14f;
     static final long SINGLE_FINGER_PROMOTE_MS = 70L;
-    static final float PALM_MAJOR_THRESHOLD_DP = 48f;
-    static final float PALM_SIZE_THRESHOLD = 0.45f;
+    static final float PALM_MAJOR_THRESHOLD_DP = 36f;
+    static final float PALM_SIZE_THRESHOLD = 0.35f;
+    static final float PALM_CONTEXT_MAJOR_THRESHOLD_DP = 26f;
+    static final float PALM_CONTEXT_SIZE_THRESHOLD = 0.22f;
+    static final float PALM_EDGE_MAJOR_THRESHOLD_DP = 24f;
+    static final float PALM_EDGE_SIZE_THRESHOLD = 0.18f;
+    static final float PALM_EDGE_MARGIN_DP = 56f;
+    static final long PALM_DWELL_MS = 120L;
+    static final float PALM_DWELL_MOVE_MAX_DP = 6f;
+    static final float PALM_FAR_PEN_DISTANCE_DP = 160f;
 
     static final int PHASE_DOWN = 1;
     static final int PHASE_MOVE = 2;
@@ -134,14 +143,16 @@ final class CanvasGestureRecognizer {
         final int id;
         final float startX;
         final float startY;
+        final long downTimeMs;
         float curX;
         float curY;
         boolean movedExceedsTap;
 
-        TrackedFinger(int id, float startX, float startY) {
+        TrackedFinger(int id, float startX, float startY, long downTimeMs) {
             this.id = id;
             this.startX = startX;
             this.startY = startY;
+            this.downTimeMs = downTimeMs;
             this.curX = startX;
             this.curY = startY;
         }
@@ -150,7 +161,11 @@ final class CanvasGestureRecognizer {
     private boolean enabled = true;
     private String activationMode = ACTIVATION_STYLUS_WINDOW;
     private boolean isMacHost = true;
+    private boolean penOnlyMode = false;
     private long lastStylusActivityMs = -1L;
+    private long lastPenHoverOrDownMs = -1L;
+    private float lastPenNormX = -1f;
+    private float lastPenNormY = -1f;
 
     private int state = STATE_IDLE;
     private final Map<Integer, TrackedFinger> fingers = new LinkedHashMap<>();
@@ -221,6 +236,19 @@ final class CanvasGestureRecognizer {
         this.isMacHost = isMacHost;
     }
 
+    void setConfig(boolean enabled, String activationMode, boolean isMacHost, boolean penOnlyMode) {
+        setConfig(enabled, activationMode, isMacHost);
+        this.penOnlyMode = penOnlyMode;
+    }
+
+    void setPenOnlyMode(boolean penOnlyMode) {
+        this.penOnlyMode = penOnlyMode;
+    }
+
+    boolean isPenOnlyMode() {
+        return penOnlyMode;
+    }
+
     boolean isEnabled() {
         return enabled;
     }
@@ -233,8 +261,19 @@ final class CanvasGestureRecognizer {
         this.lastStylusActivityMs = nowMs;
     }
 
+    void recordStylusActivity(long nowMs, float normX, float normY) {
+        this.lastStylusActivityMs = nowMs;
+        if (normX >= 0f && normX <= 1f && normY >= 0f && normY <= 1f) {
+            this.lastPenNormX = normX;
+            this.lastPenNormY = normY;
+        }
+    }
+
     void clearStylusActivity() {
         this.lastStylusActivityMs = -1L;
+        this.lastPenHoverOrDownMs = -1L;
+        this.lastPenNormX = -1f;
+        this.lastPenNormY = -1f;
     }
 
     long getLastStylusActivityMs() {
@@ -249,7 +288,14 @@ final class CanvasGestureRecognizer {
         return state == STATE_TRACKPAD_PAN_PINCH;
     }
 
+    boolean isIgnoredPalmId(int pointerId) {
+        return ignoredPalmIds.contains(pointerId);
+    }
+
     boolean isDisplayShortcutGateOpen(long nowMs) {
+        if (penOnlyMode) {
+            return true;
+        }
         if (!enabled) {
             return false;
         }
@@ -263,6 +309,33 @@ final class CanvasGestureRecognizer {
         return elapsed >= 0L && elapsed <= STYLUS_ACTIVE_WINDOW_MS;
     }
 
+    void notifyPenTipDown(Listener listener) {
+        if (listener != null) {
+            if (state == STATE_TRACKPAD_PAN_PINCH) {
+                listener.onTrackpadCancel();
+            } else if (state == STATE_DISPLAY_PASS_THROUGH) {
+                listener.onDisplayTouchFrame(true, new ArrayList<>());
+            }
+        }
+        fingers.clear();
+        state = STATE_IDLE;
+        gestureStartTimeMs = 0L;
+        maxFingerCount = 0;
+        tapEligible = false;
+        wasSuppressedSingleOnDown = false;
+        lastDownDisplayPoint = null;
+    }
+
+    private void resetKeepingPalms() {
+        fingers.clear();
+        state = STATE_IDLE;
+        gestureStartTimeMs = 0L;
+        maxFingerCount = 0;
+        tapEligible = false;
+        wasSuppressedSingleOnDown = false;
+        lastDownDisplayPoint = null;
+    }
+
     void reset(boolean emitCancel, Listener listener) {
         if (emitCancel && listener != null) {
             if (state == STATE_TRACKPAD_PAN_PINCH) {
@@ -273,6 +346,7 @@ final class CanvasGestureRecognizer {
         }
         fingers.clear();
         ignoredPalmIds.clear();
+        lastPenHoverOrDownMs = -1L;
         state = STATE_IDLE;
         gestureStartTimeMs = 0L;
         maxFingerCount = 0;
@@ -288,7 +362,62 @@ final class CanvasGestureRecognizer {
         }
         if (penLastInactiveAtMs >= 0L) {
             final long elapsed = nowMs - penLastInactiveAtMs;
-            return elapsed >= 0L && elapsed < PALM_REJECTION_WINDOW_MS;
+            if (elapsed >= 0L && elapsed < PALM_REJECTION_WINDOW_MS) {
+                return true;
+            }
+        }
+        if (lastPenHoverOrDownMs >= 0L) {
+            final long hoverElapsed = nowMs - lastPenHoverOrDownMs;
+            if (hoverElapsed >= 0L && hoverElapsed < PALM_REJECTION_WINDOW_MS) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean isNearSurfaceEdge(float xDp, float yDp) {
+        final float margin = Math.min(PALM_EDGE_MARGIN_DP, 0.15f * Math.min(lastSurfaceW, lastSurfaceH));
+        return xDp <= margin || xDp >= (lastSurfaceW - margin)
+            || yDp <= margin || yDp >= (lastSurfaceH - margin);
+    }
+
+    private boolean isFarFromPenTip(float xDp, float yDp) {
+        if (lastPenNormX < 0f || lastPenNormY < 0f) {
+            return false;
+        }
+        final float penX = lastPenNormX * lastSurfaceW;
+        final float penY = lastPenNormY * lastSurfaceH;
+        return Math.hypot(xDp - penX, yDp - penY) >= PALM_FAR_PEN_DISTANCE_DP;
+    }
+
+    private boolean isContextualPalmSample(
+            PointerInput p, boolean inProtectionWindow, boolean penRecentlyUsed) {
+        if (isPalmTouchSample(p)) {
+            return true;
+        }
+        final boolean nearEdge = isNearSurfaceEdge(p.xDp, p.yDp);
+        if (nearEdge) {
+            if (Float.isFinite(p.majorDp) && p.majorDp >= PALM_EDGE_MAJOR_THRESHOLD_DP) {
+                return true;
+            }
+            if (Float.isFinite(p.normalizedSize)
+                    && p.normalizedSize >= PALM_EDGE_SIZE_THRESHOLD
+                    && p.normalizedSize <= 1.0f) {
+                return true;
+            }
+        }
+        if (inProtectionWindow) {
+            if (Float.isFinite(p.majorDp) && p.majorDp >= PALM_CONTEXT_MAJOR_THRESHOLD_DP) {
+                return true;
+            }
+            if (Float.isFinite(p.normalizedSize)
+                    && p.normalizedSize >= PALM_CONTEXT_SIZE_THRESHOLD
+                    && p.normalizedSize <= 1.0f) {
+                return true;
+            }
+        }
+        if (penRecentlyUsed && nearEdge && isFarFromPenTip(p.xDp, p.yDp)) {
+            return p.majorDp >= 20f || (p.normalizedSize >= 0.14f && p.normalizedSize <= 1.0f);
         }
         return false;
     }
@@ -330,18 +459,22 @@ final class CanvasGestureRecognizer {
             return;
         }
 
+        if (penInRange || penTipDown) {
+            lastPenHoverOrDownMs = nowMs;
+        }
+
         if (penTipDown) {
-            if (state == STATE_TRACKPAD_PAN_PINCH) {
-                listener.onTrackpadCancel();
-            } else if (state == STATE_DISPLAY_PASS_THROUGH) {
-                listener.onDisplayTouchFrame(true, new ArrayList<>());
+            // Preserve resting ignoredPalmIds across pen-down/lift transitions; only remove
+            // pointers that explicitly lifted or cancelled in this snapshot.
+            if (inputs != null) {
+                for (int i = 0; i < inputs.size(); i++) {
+                    final PointerInput p = inputs.get(i);
+                    if (p.phase == PHASE_UP || p.phase == PHASE_CANCEL) {
+                        ignoredPalmIds.remove(p.id);
+                    }
+                }
             }
-            fingers.clear();
-            ignoredPalmIds.clear();
-            tapEligible = false;
-            maxFingerCount = 0;
-            lastDownDisplayPoint = null;
-            state = STATE_IDLE;
+            notifyPenTipDown(listener);
             return;
         }
 
@@ -349,6 +482,21 @@ final class CanvasGestureRecognizer {
             reset(true, listener);
             return;
         }
+
+        if (inputs != null && !inputs.isEmpty()) {
+            final Set<Integer> presentIds = new HashSet<>();
+            for (int i = 0; i < inputs.size(); i++) {
+                presentIds.add(inputs.get(i).id);
+            }
+            ignoredPalmIds.retainAll(presentIds);
+        }
+
+        final boolean inProtectionWindow = shouldSuppressSingleFinger(
+            nowMs, penInRange, penTipDown, penLastInactiveAtMs);
+        final boolean penRecentlyUsed = inProtectionWindow
+            || (lastStylusActivityMs >= 0L
+                && (nowMs - lastStylusActivityMs) >= 0L
+                && (nowMs - lastStylusActivityMs) <= STYLUS_ACTIVE_WINDOW_MS);
 
         final List<TrackedFinger> liftedForOutput = new ArrayList<>();
         final List<Boolean> liftedWasCancel = new ArrayList<>();
@@ -362,12 +510,18 @@ final class CanvasGestureRecognizer {
                 if (ignoredPalmIds.contains(p.id)) {
                     if (isUpOrCancel) {
                         ignoredPalmIds.remove(p.id);
+                        continue;
                     }
-                    continue;
+                    if (p.phase == PHASE_DOWN) {
+                        // Recycled pointer ID after missed UP during penTipDown: re-evaluate freshly.
+                        ignoredPalmIds.remove(p.id);
+                    } else {
+                        continue;
+                    }
                 }
 
                 if (p.phase == PHASE_DOWN) {
-                    if (isPalmTouchSample(p)) {
+                    if (isContextualPalmSample(p, inProtectionWindow, penRecentlyUsed)) {
                         ignoredPalmIds.add(p.id);
                         continue;
                     }
@@ -375,17 +529,15 @@ final class CanvasGestureRecognizer {
                         gestureStartTimeMs = nowMs;
                         maxFingerCount = 0;
                         tapEligible = true;
-                        wasSuppressedSingleOnDown = !isDrawingTabletSurface
-                            && shouldSuppressSingleFinger(
-                                nowMs, penInRange, penTipDown, penLastInactiveAtMs);
+                        wasSuppressedSingleOnDown = !isDrawingTabletSurface && inProtectionWindow;
                         state = STATE_PENDING_CLASSIFY;
                     } else if ((nowMs - gestureStartTimeMs) > TWO_FINGER_JOIN_WINDOW_MS) {
                         tapEligible = false;
                     }
-                    fingers.put(p.id, new TrackedFinger(p.id, p.xDp, p.yDp));
+                    fingers.put(p.id, new TrackedFinger(p.id, p.xDp, p.yDp, nowMs));
                     newDownIds.add(p.id);
                 } else if (p.phase == PHASE_MOVE) {
-                    if (isPalmTouchSample(p)) {
+                    if (isContextualPalmSample(p, inProtectionWindow, penRecentlyUsed)) {
                         ignoredPalmIds.add(p.id);
                         if (fingers.remove(p.id) != null) {
                             palmBloomedOnActiveFinger = true;
@@ -398,6 +550,20 @@ final class CanvasGestureRecognizer {
                         existing.curY = p.yDp;
                         final double disp = Math.hypot(
                             p.xDp - existing.startX, p.yDp - existing.startY);
+                        final long dwellMs = nowMs - existing.downTimeMs;
+                        if (fingers.size() == 1
+                                && !existing.movedExceedsTap
+                                && (penRecentlyUsed || isDrawingTabletSurface || penOnlyMode)
+                                && dwellMs >= PALM_DWELL_MS
+                                && disp <= PALM_DWELL_MOVE_MAX_DP
+                                && (isNearSurfaceEdge(p.xDp, p.yDp)
+                                    || p.majorDp >= 20f
+                                    || isFarFromPenTip(p.xDp, p.yDp))) {
+                            ignoredPalmIds.add(p.id);
+                            fingers.remove(p.id);
+                            palmBloomedOnActiveFinger = true;
+                            continue;
+                        }
                         if (disp >= TAP_MOVE_THRESHOLD_DP) {
                             existing.movedExceedsTap = true;
                             tapEligible = false;
@@ -455,7 +621,7 @@ final class CanvasGestureRecognizer {
                     listener.onTriggerShortcut(resolveShortcutSpec(ACTION_REDO, isMacHost));
                 }
             }
-            reset(false, null);
+            resetKeepingPalms();
             return;
         }
 
@@ -539,6 +705,7 @@ final class CanvasGestureRecognizer {
                 } else if (maxFingerCount == 3 && tapEligible && durMs <= THREE_FINGER_TAP_MAX_MS) {
                     listener.onTriggerShortcut(resolveShortcutSpec(ACTION_REDO, isMacHost));
                 } else if (maxFingerCount == 1
+                        && !penOnlyMode
                         && !wasSuppressedSingleOnDown
                         && !shouldSuppressSingleFinger(
                             nowMs, penInRange, penTipDown, penLastInactiveAtMs)
@@ -549,7 +716,7 @@ final class CanvasGestureRecognizer {
                     listener.onDisplayTouchFrame(false, new ArrayList<>());
                 }
             }
-            reset(false, null);
+            resetKeepingPalms();
             return;
         }
 
@@ -558,11 +725,21 @@ final class CanvasGestureRecognizer {
         }
 
         if (state == STATE_DISPLAY_PASS_THROUGH) {
+            if (penOnlyMode && (count < 2 || count >= 3)) {
+                listener.onDisplayTouchFrame(false, new ArrayList<>());
+                tapEligible = false;
+                state = STATE_COOLDOWN_UNTIL_ZERO;
+                return;
+            }
             emitDisplayCurrentFingers(listener);
             return;
         }
 
         if (count == 1 && maxFingerCount == 1) {
+            if (penOnlyMode) {
+                lastDownDisplayPoint = null;
+                return;
+            }
             final TrackedFinger f = fingers.values().iterator().next();
             lastDownDisplayPoint = new DisplayOutputPoint(
                 f.id, clamp01(f.startX / lastSurfaceW), clamp01(f.startY / lastSurfaceH),
@@ -604,6 +781,10 @@ final class CanvasGestureRecognizer {
                 || !tapEligible
                 || count >= 4) {
             tapEligible = false;
+            if (penOnlyMode && (count != 2 || maxFingerCount != 2)) {
+                state = STATE_COOLDOWN_UNTIL_ZERO;
+                return;
+            }
             state = STATE_DISPLAY_PASS_THROUGH;
             emitDisplayStartFingers(listener);
             emitDisplayCurrentFingers(listener);

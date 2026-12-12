@@ -6,7 +6,7 @@ import android.view.MotionEvent;
 /**
  * Android stylus MotionEvent router with batched historical sample expansion,
  * hover + touch proximity tracking, tilt/pressure/barrel-button extraction,
- * eraser/barrel software toggles, and 150 ms palm rejection.
+ * eraser/barrel software toggles, and 450 ms palm rejection.
  */
 final class PenInputRouter {
     interface FeedbackListener {
@@ -71,6 +71,14 @@ final class PenInputRouter {
         return logic.getLastPenActivityAtMs();
     }
 
+    float getLastNormXOrNegative() {
+        return logic.getLastNormXOrNegative();
+    }
+
+    float getLastNormYOrNegative() {
+        return logic.getLastNormYOrNegative();
+    }
+
     boolean isPenActive() {
         return logic.isPenInRange() || logic.isPenDown();
     }
@@ -80,8 +88,7 @@ final class PenInputRouter {
     }
 
     static boolean isStylusToolType(int toolType) {
-        return toolType == MotionEvent.TOOL_TYPE_STYLUS
-            || toolType == MotionEvent.TOOL_TYPE_ERASER;
+        return PenRoutingLogic.isStylusToolType(toolType);
     }
 
     static int findStylusPointerIndex(MotionEvent event) {
@@ -93,7 +100,9 @@ final class PenInputRouter {
             return -1;
         }
         final int action = event.getActionMasked();
-        if (action == MotionEvent.ACTION_POINTER_DOWN || action == MotionEvent.ACTION_POINTER_UP) {
+        final boolean prioritizeActionIndex =
+            action == MotionEvent.ACTION_POINTER_DOWN || action == MotionEvent.ACTION_POINTER_UP;
+        if (prioritizeActionIndex) {
             final int actionIdx = event.getActionIndex();
             if (actionIdx >= 0 && actionIdx < count && isStylusToolType(event.getToolType(actionIdx))) {
                 return actionIdx;

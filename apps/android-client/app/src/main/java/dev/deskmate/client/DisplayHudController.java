@@ -37,11 +37,14 @@ final class DisplayHudController {
     private final Handler handler = new Handler(Looper.getMainLooper());
 
     private LinearLayout controlCluster;
+    private FrameLayout hudToggleSlot;
     private ImageButton hudToggleBtn;
+    private ImageView hudPenBadgeView;
     private TextView hudReturnBtn;
     private TextView hudMirrorBtn;
     private TextView hudRotateBtn;
     private TextView hudKeyboardBtn;
+    private TextView hudPenOnlyBtn;
     private TextView hudClipboardBtn;
 
     private LinearLayout hudMetricsPill;
@@ -79,6 +82,7 @@ final class DisplayHudController {
     private boolean lastHudExpanded;
     private boolean lastHudPortrait;
     private boolean lastHudMirrorMode;
+    private boolean lastHudPenOnlyMode;
     private boolean lastHudSupportsMirror = true;
     private boolean lastHudSupportsClipboard;
     private boolean lastHudShowFps;
@@ -115,6 +119,7 @@ final class DisplayHudController {
               Runnable onSwitchToKeyboard,
               Runnable onToggleMirrorMode,
               Runnable onToggleOrientation,
+              Runnable onTogglePenOnlyMode,
               Runnable onSendClipboard,
               Runnable onToggleControls) {
         this.onToggleControlsCallback = onToggleControls;
@@ -150,8 +155,21 @@ final class DisplayHudController {
             context, StudioDrawables.COLOR_HUD_BG, StudioDrawables.COLOR_HUD_BORDER, 0.8f));
 
         final int pillPx = pillSizePx();
-        hudToggleBtn.setLayoutParams(new LinearLayout.LayoutParams(pillPx, pillPx));
+        hudToggleSlot = new FrameLayout(context);
+        hudToggleBtn.setLayoutParams(new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         hudToggleBtn.setOnTouchListener((v, event) -> handleToggleTouch(event));
+        hudToggleSlot.addView(hudToggleBtn);
+
+        final int badgePx = dp(9f);
+        hudPenBadgeView = UiIcons.decorativeImage(
+            context, R.drawable.ic_quiet_edit, 0xC793C5FD, 9f);
+        final FrameLayout.LayoutParams badgeLp = new FrameLayout.LayoutParams(
+            badgePx, badgePx, Gravity.BOTTOM | Gravity.END);
+        badgeLp.rightMargin = dp(4f);
+        badgeLp.bottomMargin = dp(4f);
+        hudPenBadgeView.setVisibility(View.GONE);
+        hudToggleSlot.addView(hudPenBadgeView, badgeLp);
 
         hudReturnBtn = makeActionPill("返回主页", R.drawable.ic_quiet_back, 18f, () -> {
             wakeFromIdle();
@@ -169,10 +187,19 @@ final class DisplayHudController {
             wakeFromIdle();
             onSwitchToKeyboard.run();
         });
+        hudPenOnlyBtn = makeActionPill("仅笔防误触", R.drawable.ic_quiet_edit, 15f, () -> {
+            wakeFromIdle();
+            if (onTogglePenOnlyMode != null) {
+                onTogglePenOnlyMode.run();
+            }
+        });
         hudClipboardBtn = makeActionPill("剪贴板", R.drawable.ic_quiet_copy, 15f, () -> {
             wakeFromIdle();
             onSendClipboard.run();
         });
+
+        // Reserve unused parameter reference cleanly if null wasn't passed
+        hudToggleSlot.setLayoutParams(new LinearLayout.LayoutParams(pillPx, pillPx));
 
         rebuildClusterOrder();
         container.addView(controlCluster, new FrameLayout.LayoutParams(
@@ -217,6 +244,7 @@ final class DisplayHudController {
                 boolean isMirrorMode,
                 boolean hostSupportsMirrorDisplay,
                 boolean hostSupportsClipboardSync,
+                boolean penOnlyMode,
                 boolean showFps,
                 int fps,
                 int rxFps,
@@ -244,6 +272,7 @@ final class DisplayHudController {
             isMirrorMode == lastHudMirrorMode &&
             hostSupportsMirrorDisplay == lastHudSupportsMirror &&
             hostSupportsClipboardSync == lastHudSupportsClipboard &&
+            penOnlyMode == lastHudPenOnlyMode &&
             showFps == lastHudShowFps &&
             fps == lastHudFps &&
             rxFps == lastHudRxFps &&
@@ -265,6 +294,16 @@ final class DisplayHudController {
             hudMirrorBtn.setText(isMirrorMode ? "扩展" : "镜像");
             hudMirrorBtn.setContentDescription(isMirrorMode ? "切换为扩展副屏" : "切换为镜像主屏");
         }
+        if (!hudStateInitialized || penOnlyMode != lastHudPenOnlyMode) {
+            stylePenOnlyPill(penOnlyMode);
+        }
+        if (!hudStateInitialized || controlsExpanded != lastHudExpanded ||
+            penOnlyMode != lastHudPenOnlyMode) {
+            if (hudPenBadgeView != null) {
+                hudPenBadgeView.setVisibility(
+                    (penOnlyMode && !controlsExpanded) ? View.VISIBLE : View.GONE);
+            }
+        }
         if (!hudStateInitialized || controlsExpanded != lastHudExpanded ||
             isMirrorMode != lastHudMirrorMode ||
             hostSupportsMirrorDisplay != lastHudSupportsMirror ||
@@ -279,10 +318,10 @@ final class DisplayHudController {
             final float targetRotation = chevronRotationAngle();
             hudToggleBtn.setContentDescription(controlsExpanded ? "收起显示工具栏" : "展开显示工具栏");
             final View[] expandableBtns = new View[] {
-                hudReturnBtn, hudMirrorBtn, hudRotateBtn, hudKeyboardBtn, hudClipboardBtn
+                hudReturnBtn, hudMirrorBtn, hudRotateBtn, hudKeyboardBtn, hudPenOnlyBtn, hudClipboardBtn
             };
             final boolean[] btnAllowed = new boolean[] {
-                true, hostSupportsMirrorDisplay, !isMirrorMode, true, hostSupportsClipboardSync
+                true, hostSupportsMirrorDisplay, !isMirrorMode, true, true, hostSupportsClipboardSync
             };
             if (animate) {
                 hudToggleBtn.animate().rotation(targetRotation)
@@ -383,6 +422,7 @@ final class DisplayHudController {
         lastHudMirrorMode = isMirrorMode;
         lastHudSupportsMirror = hostSupportsMirrorDisplay;
         lastHudSupportsClipboard = hostSupportsClipboardSync;
+        lastHudPenOnlyMode = penOnlyMode;
         lastHudShowFps = showFps;
         lastHudFps = fps;
         lastHudRxFps = rxFps;
@@ -527,20 +567,36 @@ final class DisplayHudController {
         controlCluster.removeAllViews();
         final int gap = dp(8f);
         if (!dockRight) {
-            controlCluster.addView(hudToggleBtn, withRightMargin(pillSizePx(), pillSizePx(), gap));
+            controlCluster.addView(hudToggleSlot, withRightMargin(pillSizePx(), pillSizePx(), gap));
             controlCluster.addView(hudReturnBtn, withRightMargin(ViewGroup.LayoutParams.WRAP_CONTENT, pillSizePx(), gap));
             controlCluster.addView(hudMirrorBtn, withRightMargin(ViewGroup.LayoutParams.WRAP_CONTENT, pillSizePx(), gap));
             controlCluster.addView(hudRotateBtn, withRightMargin(ViewGroup.LayoutParams.WRAP_CONTENT, pillSizePx(), gap));
             controlCluster.addView(hudKeyboardBtn, withRightMargin(ViewGroup.LayoutParams.WRAP_CONTENT, pillSizePx(), gap));
+            controlCluster.addView(hudPenOnlyBtn, withRightMargin(ViewGroup.LayoutParams.WRAP_CONTENT, pillSizePx(), gap));
             controlCluster.addView(hudClipboardBtn, withRightMargin(ViewGroup.LayoutParams.WRAP_CONTENT, pillSizePx(), 0));
         } else {
             controlCluster.addView(hudClipboardBtn, withRightMargin(ViewGroup.LayoutParams.WRAP_CONTENT, pillSizePx(), gap));
+            controlCluster.addView(hudPenOnlyBtn, withRightMargin(ViewGroup.LayoutParams.WRAP_CONTENT, pillSizePx(), gap));
             controlCluster.addView(hudKeyboardBtn, withRightMargin(ViewGroup.LayoutParams.WRAP_CONTENT, pillSizePx(), gap));
             controlCluster.addView(hudRotateBtn, withRightMargin(ViewGroup.LayoutParams.WRAP_CONTENT, pillSizePx(), gap));
             controlCluster.addView(hudMirrorBtn, withRightMargin(ViewGroup.LayoutParams.WRAP_CONTENT, pillSizePx(), gap));
             controlCluster.addView(hudReturnBtn, withRightMargin(ViewGroup.LayoutParams.WRAP_CONTENT, pillSizePx(), gap));
-            controlCluster.addView(hudToggleBtn, withRightMargin(pillSizePx(), pillSizePx(), 0));
+            controlCluster.addView(hudToggleSlot, withRightMargin(pillSizePx(), pillSizePx(), 0));
         }
+    }
+
+    private void stylePenOnlyPill(boolean active) {
+        if (hudPenOnlyBtn == null) {
+            return;
+        }
+        final int bg = active ? 0xBF16243A : StudioDrawables.COLOR_HUD_BG;
+        final int border = active ? 0x7060A5FA : StudioDrawables.COLOR_HUD_BORDER;
+        final int textColor = active ? 0xFFDBEAFE : StudioDrawables.COLOR_HUD_INK;
+        final int iconColor = active ? 0xFF60A5FA : StudioDrawables.COLOR_HUD_INK;
+        hudPenOnlyBtn.setBackground(StudioDrawables.pill(context, bg, border, 0.8f));
+        hudPenOnlyBtn.setTextColor(textColor);
+        hudPenOnlyBtn.setContentDescription(active ? "关闭仅笔防误触" : "开启仅笔防误触");
+        UiIcons.setLeadingCompoundIcon(hudPenOnlyBtn, R.drawable.ic_quiet_edit, iconColor, 15f, 5f);
     }
 
     private LinearLayout.LayoutParams withRightMargin(int w, int h, int marginPx) {

@@ -1925,6 +1925,7 @@ std::string DeviceEngine::SnapshotJson() const
          << "\"hostSupportsMirrorDisplay\":" << ((host_capabilities_.input_capabilities & protocol::kInputCapMirrorDisplay) != 0 ? "true" : "false") << ","
          << "\"hostSupportsStreamQuality\":" << ((host_capabilities_.input_capabilities & protocol::kInputCapStreamQuality) != 0 ? "true" : "false") << ","
          << "\"hostSupportsStylusPen\":" << ((host_capabilities_.input_capabilities & protocol::kInputCapStylusPen) != 0 ? "true" : "false") << ","
+         << "\"hostSupportsCanvasNativeTouch\":" << ((host_capabilities_.input_capabilities & protocol::kInputCapCanvasNativeTouch) != 0 ? "true" : "false") << ","
          << "\"hostSupportsClipboardSync\":" << (clipboard_sync_negotiated_ ? "true" : "false") << ","
          << "\"tabletTargetWidth\":" << tablet_target_width_ << ","
          << "\"tabletTargetHeight\":" << tablet_target_height_ << ","

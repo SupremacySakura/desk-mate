@@ -79,6 +79,7 @@ import { PenInputRouter, PenSurfaceRect, isStylusSourceTool } from '../deskmate/
 import {
   CANVAS_GESTURES_STORAGE_KEY_ACTIVATION,
   CANVAS_GESTURES_STORAGE_KEY_ENABLED,
+  CANVAS_GESTURES_STORAGE_KEY_PEN_ONLY,
   CANVAS_GESTURE_STYLUS_WINDOW_MS,
   CanvasDisplayOutputPoint,
   CanvasGestureActivationMode,
@@ -112,6 +113,7 @@ import {
   TP_FLAG_MULTI_TOUCH,
   TP_FLAG_PRIMARY_BUTTON,
   TP_FLAG_SURFACE,
+  TP_FLAG_CANVAS_TOUCH,
   TP_KIND_CANCEL,
   TP_KIND_DOWN,
   TP_KIND_MOVE,
@@ -155,6 +157,7 @@ PersistentStorage.persistProp(EXPRESS_KEYS_STORAGE_KEY_COLLAPSED, false);
 PersistentStorage.persistProp(PRESSURE_CURVE_STORAGE_KEY, '');
 PersistentStorage.persistProp(CANVAS_GESTURES_STORAGE_KEY_ENABLED, true);
 PersistentStorage.persistProp(CANVAS_GESTURES_STORAGE_KEY_ACTIVATION, 'stylus_window');
+PersistentStorage.persistProp(CANVAS_GESTURES_STORAGE_KEY_PEN_ONLY, false);
 PersistentStorage.persistProp(CLIPBOARD_SYNC_RECEIVE_KEY, true);
 
 @Entry
@@ -184,6 +187,7 @@ struct Index {
   @StorageLink(PRESSURE_CURVE_STORAGE_KEY) @Watch('onPressureCurveJsonChanged') private pressureCurveConfigJson: string = '';
   @StorageLink(CANVAS_GESTURES_STORAGE_KEY_ENABLED) @Watch('onCanvasGestureSettingsChanged') private canvasGesturesEnabled: boolean = true;
   @StorageLink(CANVAS_GESTURES_STORAGE_KEY_ACTIVATION) @Watch('onCanvasGestureSettingsChanged') private canvasGestureActivationRaw: string = 'stylus_window';
+  @StorageLink(CANVAS_GESTURES_STORAGE_KEY_PEN_ONLY) @Watch('onCanvasGestureSettingsChanged') private penOnlyMode: boolean = false;
   @StorageLink(CLIPBOARD_SYNC_RECEIVE_KEY) private clipboardSyncReceive: boolean = true;
   @StorageProp(REDUCE_MOTION_STORAGE_KEY) private reduceMotion: boolean = false;
   @State private displayGestureToastText: string = '';
@@ -195,6 +199,7 @@ struct Index {
   @State private hostSupportsMirrorDisplay: boolean = true;
   @State private hostSupportsStreamQuality: boolean = true;
   @State private hostSupportsStylusPen: boolean = false;
+  @State private hostSupportsCanvasNativeTouch: boolean = false;
   @State private hostSupportsClipboardSync: boolean = false;
   @State private tabletTargetWidth: number = 0;
   @State private tabletTargetHeight: number = 0;
@@ -207,6 +212,7 @@ struct Index {
   private displayTouchSlots: Map<number, number> = new Map<number, number>();
   private displayTouchPositions: Map<number, CanvasDisplayOutputPoint> = new Map<number, CanvasDisplayOutputPoint>();
   private displayPrimarySlot: number = -1;
+  private displayCanvasTouchActive: boolean = false;
   private lastDisplayGestureGateSent: boolean = false;
   private displayGestureRecognizer: CanvasGestureRecognizer = new CanvasGestureRecognizer();
   private readonly displayGestureListener: CanvasGestureListener = {
@@ -318,7 +324,9 @@ struct Index {
         this.hostSupportsMirrorDisplay = true;
         this.hostSupportsStreamQuality = true;
         this.hostSupportsStylusPen = false;
+        this.hostSupportsCanvasNativeTouch = false;
         this.hostSupportsClipboardSync = false;
+        this.displayCanvasTouchActive = false;
         this.clipboardEchoGuard.reset();
         this.tabletTargetWidth = 0;
         this.tabletTargetHeight = 0;
@@ -544,8 +552,13 @@ struct Index {
 
   private syncDisplayGestureConfig(): void {
     const mode: CanvasGestureActivationMode = normalizeCanvasGestureActivationMode(this.canvasGestureActivationRaw);
-    this.displayGestureRecognizer.setConfig(this.canvasGesturesEnabled, mode, this.isDisplayMacHost());
-    if (!this.canvasGesturesEnabled && !this.displayGestureRecognizer.isIdle()) {
+    this.displayGestureRecognizer.setConfig(
+      this.canvasGesturesEnabled,
+      mode,
+      this.isDisplayMacHost(),
+      this.penOnlyMode
+    );
+    if (!this.canvasGesturesEnabled && !this.penOnlyMode && !this.displayGestureRecognizer.isIdle()) {
       this.displayGestureRecognizer.reset(true, this.displayGestureListener);
     }
   }
@@ -568,7 +581,7 @@ struct Index {
       }
     }
     this.clearDisplayGestureGateTimer();
-    if (shouldGate && this.displayGestureRecognizer.getActivationMode() === 'stylus_window') {
+    if (shouldGate && !this.penOnlyMode && this.displayGestureRecognizer.getActivationMode() === 'stylus_window') {
       const lastActivity: number = this.displayGestureRecognizer.getLastStylusActivityMs();
       if (lastActivity >= 0) {
         const remainingMs: number = Math.max(50, (lastActivity + CANVAS_GESTURE_STYLUS_WINDOW_MS + 40) - nowMs);
@@ -643,6 +656,12 @@ struct Index {
       dy: number;
     }
     const tuningKeycode: number = this.encodeDisplayTrackpadTuningKeycode();
+    const nowMs: number = Date.now();
+    if (!cancel && points.length >= 2 && this.hostSupportsCanvasNativeTouch
+      && this.displayGestureRecognizer.isDisplayShortcutGateOpen(nowMs)) {
+      this.displayCanvasTouchActive = true;
+    }
+    const attachCanvasTouch: boolean = this.hostSupportsCanvasNativeTouch && this.displayCanvasTouchActive;
     const queue: Array<QueuedDisplayTouch> = [];
     if (cancel) {
       this.displayTouchSlots.forEach((slot: number) => {
@@ -659,8 +678,12 @@ struct Index {
       this.displayTouchSlots.clear();
       this.displayTouchPositions.clear();
       this.displayPrimarySlot = -1;
+      this.displayCanvasTouchActive = false;
       for (let i: number = 0; i < queue.length; i++) {
-        const flags: number = TP_FLAG_MULTI_TOUCH | (i === queue.length - 1 ? TP_FLAG_FRAME_COMMIT : 0);
+        let flags: number = TP_FLAG_MULTI_TOUCH | (i === queue.length - 1 ? TP_FLAG_FRAME_COMMIT : 0);
+        if (attachCanvasTouch) {
+          flags |= TP_FLAG_CANVAS_TOUCH;
+        }
         native.sendInput(queue[i].kind, queue[i].slot, flags, queue[i].normX, queue[i].normY, 0, 0, tuningKeycode);
       }
       return;
@@ -750,16 +773,23 @@ struct Index {
       if (!isUp && q.slot === this.displayPrimarySlot) {
         flags |= TP_FLAG_PRIMARY_BUTTON;
       }
+      if (attachCanvasTouch) {
+        flags |= TP_FLAG_CANVAS_TOUCH;
+      }
       if (i === queue.length - 1) {
         flags |= TP_FLAG_FRAME_COMMIT;
       }
       native.sendInput(q.kind, q.slot, flags, q.normX, q.normY, q.dx, q.dy, tuningKeycode);
+    }
+    if (points.length === 0 || this.displayTouchPositions.size === 0) {
+      this.displayCanvasTouchActive = false;
     }
   }
 
   private buildDisplayCanvasPointerInputs(event: TouchEvent): Array<CanvasPointerInput> {
     const out: Array<CanvasPointerInput> = [];
     const seenIds: Set<number> = new Set<number>();
+    const activeStylusId: number = this.displayPenRouter.getActiveStylusTouchId();
     const mapPhase = (touchType: TouchType): CanvasPointerPhase => {
       if (touchType === TouchType.Down) {
         return 'down';
@@ -773,7 +803,7 @@ struct Index {
       return 'up';
     };
     const pushTouch = (pt: TouchObject, defaultPhase: CanvasPointerPhase) => {
-      if (seenIds.has(pt.id)) {
+      if (pt.id === activeStylusId || seenIds.has(pt.id)) {
         return;
       }
       seenIds.add(pt.id);
@@ -1420,7 +1450,9 @@ struct Index {
           parsed.session === 'stopped' ||
           parsed.session === 'failed') {
         this.frameReady = false;
+        this.hostSupportsCanvasNativeTouch = false;
         this.hostSupportsClipboardSync = false;
+        this.displayCanvasTouchActive = false;
         this.fps = 0;
         this.rxFps = 0;
         this.dropRatePct = 0;
@@ -1735,6 +1767,9 @@ struct Index {
       }
       if (parsed.hostSupportsStylusPen !== undefined) {
         this.hostSupportsStylusPen = parsed.hostSupportsStylusPen;
+      }
+      if (parsed.hostSupportsCanvasNativeTouch !== undefined) {
+        this.hostSupportsCanvasNativeTouch = parsed.hostSupportsCanvasNativeTouch;
       }
       if (parsed.hostSupportsClipboardSync !== undefined) {
         this.hostSupportsClipboardSync = parsed.hostSupportsClipboardSync;
@@ -2487,7 +2522,7 @@ struct Index {
       { label: '会话阶段', value: parsed.session },
       { label: '工作模式', value: parsed.workMode === 4 ? '数位板' : (parsed.workMode === 3 ? '镜像主屏' : (parsed.workMode === 2 ? '键盘与触控板' : '扩展副屏')) },
       { label: '画质与码率', value: `${streamQualityDisplayName(this.streamQualityPreset)} · 上限 ${maxBitrateDisplayName(this.maxBitrateMbps)}` },
-      { label: '主机能力', value: `0x${(parsed.inputCapabilities || 0).toString(16).toUpperCase().padStart(4, '0')} · 镜像=${parsed.hostSupportsMirrorDisplay ? '支持' : '否'} · 画质=${parsed.hostSupportsStreamQuality ? '支持' : '否'} · 压感笔=${parsed.hostSupportsStylusPen ? '支持' : '否'} · 剪贴板=${parsed.hostSupportsClipboardSync ? '支持' : '否'}` },
+      { label: '主机能力', value: `0x${(parsed.inputCapabilities || 0).toString(16).toUpperCase().padStart(4, '0')} · 镜像=${parsed.hostSupportsMirrorDisplay ? '支持' : '否'} · 画质=${parsed.hostSupportsStreamQuality ? '支持' : '否'} · 压感笔=${parsed.hostSupportsStylusPen ? '支持' : '否'} · 画布触控=${parsed.hostSupportsCanvasNativeTouch ? '支持' : '否'} · 剪贴板=${parsed.hostSupportsClipboardSync ? '支持' : '否'}` },
       { label: '触控后端', value: trackpadBackendLabel(parsed.trackpadBackend) },
       { label: '协商编码', value: `${parsed.codec || '未协商'}（偏好：${codecDisplayName(parsed.preferredCodec || this.preferredCodec)}）` },
       { label: '输出规格', value: `${parsed.resolution || parsed.profile || '未协商'}（目标：${resTargetLabel} · ${refreshLabel} / 屏幕 ${parsed.displayResolution || ''}@${parsed.displayRefreshHz || 0}Hz）` },
@@ -2546,6 +2581,7 @@ struct Index {
       pressureCurveConfig: this.pressureCurveConfig,
       canvasGesturesEnabled: this.canvasGesturesEnabled,
       canvasGestureActivation: normalizeCanvasGestureActivationMode(this.canvasGestureActivationRaw),
+      penOnlyMode: this.penOnlyMode,
       clipboardSyncReceive: this.clipboardSyncReceive,
       onToggleShowFps: (enabled: boolean) => {
         this.showFps = enabled;
@@ -2592,6 +2628,10 @@ struct Index {
       },
       onSelectCanvasGestureActivation: (mode: CanvasGestureActivationMode) => {
         this.canvasGestureActivationRaw = mode;
+        this.onCanvasGestureSettingsChanged();
+      },
+      onTogglePenOnlyMode: (enabled: boolean) => {
+        this.penOnlyMode = enabled;
         this.onCanvasGestureSettingsChanged();
       },
       onToggleClipboardSyncReceive: (enabled: boolean) => {
@@ -2903,13 +2943,18 @@ struct Index {
               if (this.hostSupportsStylusPen) {
                 this.displayPenRouter.handleTouchEvent(event, this.displayPenSurfaceRect(), false);
                 if (this.displayPenRouter.isPenDown()) {
-                  this.displayGestureRecognizer.reset(true, this.displayGestureListener);
+                  this.displayGestureRecognizer.notifyPenTipDown(this.displayGestureListener);
                 }
               }
-              this.displayGestureRecognizer.recordStylusActivity(Date.now());
+              this.displayGestureRecognizer.recordStylusActivity(
+                Date.now(),
+                this.displayPenRouter.getLastNormX(),
+                this.displayPenRouter.getLastNormY()
+              );
               this.syncDisplayGestureGate();
               return;
             }
+            this.displayPenRouter.noteNonStylusTouchEvent(event);
             this.syncDisplayGestureConfig();
             const nowMs: number = Date.now();
             if (!this.displayGestureRecognizer.isDisplayShortcutGateOpen(nowMs)
@@ -2941,7 +2986,11 @@ struct Index {
                 this.displayPenRouter.handleHover(isHover, event, this.displayPenSurfaceRect(), false);
               }
               if (isStylusSourceTool(event.sourceTool)) {
-                this.displayGestureRecognizer.recordStylusActivity(Date.now());
+                this.displayGestureRecognizer.recordStylusActivity(
+                  Date.now(),
+                  this.displayPenRouter.getLastNormX(),
+                  this.displayPenRouter.getLastNormY()
+                );
                 this.syncDisplayGestureGate();
               }
             }
@@ -2952,7 +3001,11 @@ struct Index {
                 this.displayPenRouter.handleHoverMove(event, this.displayPenSurfaceRect(), false);
               }
               if (isStylusSourceTool(event.sourceTool)) {
-                this.displayGestureRecognizer.recordStylusActivity(Date.now());
+                this.displayGestureRecognizer.recordStylusActivity(
+                  Date.now(),
+                  this.displayPenRouter.getLastNormX(),
+                  this.displayPenRouter.getLastNormY()
+                );
                 this.syncDisplayGestureGate();
               }
             }
@@ -3037,6 +3090,7 @@ struct Index {
           isMirrorMode: this.currentWorkMode === 3,
           hostSupportsMirrorDisplay: this.hostSupportsMirrorDisplay,
           hostSupportsClipboardSync: this.hostSupportsClipboardSync,
+          penOnlyMode: this.penOnlyMode,
           controlsExpanded: this.controlsExpanded,
           showFps: this.showFps,
           rxFps: this.rxFps,
@@ -3056,6 +3110,10 @@ struct Index {
           onSwitchToKeyboard: () => this.enterKeyboardTrackpadMode(),
           onToggleMirrorMode: () => this.toggleMirrorModeInSession(),
           onToggleOrientation: () => this.toggleDisplayOrientationInSession(),
+          onTogglePenOnlyMode: () => {
+            this.penOnlyMode = !this.penOnlyMode;
+            this.onCanvasGestureSettingsChanged();
+          },
           onSendClipboard: (result: PasteButtonOnClickResult) => {
             void this.handlePasteButtonSend(result, true);
           },
@@ -3065,6 +3123,7 @@ struct Index {
             });
           }
         })
+          .zIndex(10)
 
         if (this.displayGestureToastVisible && this.displayGestureToastText.length > 0) {
           Row({ space: 7 }) {

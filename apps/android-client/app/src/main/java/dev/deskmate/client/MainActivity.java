@@ -95,8 +95,10 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private final CanvasGestureRecognizer displayGestureRecognizer = new CanvasGestureRecognizer();
     private boolean hadActiveFingerContacts;
     private boolean hadLegacyDirectFingerContacts;
+    private boolean displayCanvasTouchActive;
     private boolean canvasGesturesEnabled = true;
     private String canvasGestureActivation = CanvasGestureRecognizer.ACTIVATION_STYLUS_WINDOW;
+    private boolean penOnlyMode = false;
     private LinearLayout displayGestureToastPill;
     private TextView displayGestureToastTextView;
     private Runnable displayGestureToastHideTask;
@@ -172,6 +174,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private boolean hostSupportsMirrorDisplay = true;
     private boolean hostSupportsStreamQuality = true;
     private boolean hostSupportsStylusPen;
+    private boolean hostSupportsCanvasNativeTouch;
     private boolean hostSupportsClipboardSync;
     private boolean clipboardSyncReceive = true;
     private final ClipboardSyncHelper clipboardEchoGuard = new ClipboardSyncHelper();
@@ -321,9 +324,11 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         canvasGestureActivation = CanvasGestureRecognizer.normalizeActivationMode(
             prefs.getString(CanvasGestureRecognizer.STORAGE_KEY_ACTIVATION,
                 CanvasGestureRecognizer.ACTIVATION_STYLUS_WINDOW));
+        penOnlyMode = prefs.getBoolean(CanvasGestureRecognizer.STORAGE_KEY_PEN_ONLY, false);
         displayPenInputRouter.setPressureCurveConfig(pressureCurveConfig);
         settingsSection.setPressureCurveConfig(pressureCurveConfig);
-        settingsSection.setCanvasGestureSettings(canvasGesturesEnabled, canvasGestureActivation);
+        settingsSection.setCanvasGestureSettings(
+            canvasGesturesEnabled, canvasGestureActivation, penOnlyMode);
 
         isPhone = DeviceLayout.isPhoneDevice(this);
         compactLayout = DeviceLayout.isCompactLayout(this);
@@ -348,6 +353,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             this::enterKeyboardTrackpadMode,
             this::toggleMirrorModeInSession,
             this::toggleDisplayOrientationInSession,
+            () -> setPenOnlyMode(!penOnlyMode),
             () -> {
                 controlsExpanded = false;
                 updateDisplayHudState();
@@ -571,9 +577,12 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         displayGestureRecognizer.reset(true, displayGestureListener);
         hideDisplayGestureToastImmediate();
         if (hadActiveFingerContacts && nativeHandle != 0L) {
-            NativeBridge.touchFrame(nativeHandle, true, 0, null, null, null);
+            NativeBridge.touchFrameWithOptions(
+                nativeHandle, true, displayCanvasTouchActive && hostSupportsCanvasNativeTouch,
+                0, null, null, null);
             hadActiveFingerContacts = false;
             hadLegacyDirectFingerContacts = false;
+            displayCanvasTouchActive = false;
         }
         if (page == UiModels.Page.KEYBOARD || page == UiModels.Page.DRAWING_TABLET) {
             if (drawingTabletView != null && page == UiModels.Page.DRAWING_TABLET) {
@@ -828,6 +837,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         hostSupportsMirrorDisplay = true;
         hostSupportsStreamQuality = true;
         hostSupportsStylusPen = false;
+        hostSupportsCanvasNativeTouch = false;
         hostSupportsClipboardSync = false;
         clipboardEchoGuard.reset();
         tabletTargetWidth = 0;
@@ -851,6 +861,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         hideDisplayGestureToastImmediate();
         hadActiveFingerContacts = false;
         hadLegacyDirectFingerContacts = false;
+        displayCanvasTouchActive = false;
         applyWindowPreferredRefreshRate(0.0f);
         syncBackgroundAudioKeepAlive(false);
         syncTouchCapture();
@@ -1208,7 +1219,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                     || "stopped".equals(engine.session)
                     || "failed".equals(engine.session)) {
                 frameReady = false;
+                hostSupportsCanvasNativeTouch = false;
                 hostSupportsClipboardSync = false;
+                displayCanvasTouchActive = false;
                 fps = 0;
                 rxFps = 0;
                 dropRatePct = 0.0;
@@ -1422,6 +1435,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             hostSupportsMirrorDisplay = parsed.hostSupportsMirrorDisplay;
             hostSupportsStreamQuality = parsed.hostSupportsStreamQuality;
             hostSupportsStylusPen = parsed.hostSupportsStylusPen;
+            hostSupportsCanvasNativeTouch = parsed.hostSupportsCanvasNativeTouch;
             hostSupportsClipboardSync = parsed.hostSupportsClipboardSync;
         }
         if (parsed.tabletTargetWidth > 0) {
@@ -2017,7 +2031,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             displayHudController.update(
                 controlsExpanded, resolveEffectivePortrait(),
                 currentWorkMode == 3, hostSupportsMirrorDisplay,
-                hostSupportsClipboardSync,
+                hostSupportsClipboardSync, penOnlyMode,
                 showFps, fps, rxFps, bitrateMbps,
                 activeCodec, activeResolution, dropRatePct,
                 linkRttMs, decodeAvgMs, batteryLevel);
@@ -2264,6 +2278,11 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             }
 
             @Override
+            public void onTogglePenOnlyMode(boolean enabled) {
+                setPenOnlyMode(enabled);
+            }
+
+            @Override
             public void onToggleClipboardSyncReceive(boolean enabled) {
                 clipboardSyncReceive = enabled;
                 prefs.edit().putBoolean(KEY_CLIPBOARD_SYNC_RECEIVE, enabled).apply();
@@ -2275,7 +2294,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         canvasGesturesEnabled = enabled;
         prefs.edit().putBoolean(CanvasGestureRecognizer.STORAGE_KEY_ENABLED, enabled).apply();
         syncDisplayGestureConfig();
-        settingsSection.setCanvasGestureSettings(canvasGesturesEnabled, canvasGestureActivation);
+        settingsSection.setCanvasGestureSettings(
+            canvasGesturesEnabled, canvasGestureActivation, penOnlyMode);
         if (drawingTabletView != null) {
             drawingTabletView.setCanvasGesturesEnabled(enabled);
         }
@@ -2285,7 +2305,17 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         canvasGestureActivation = CanvasGestureRecognizer.normalizeActivationMode(mode);
         prefs.edit().putString(CanvasGestureRecognizer.STORAGE_KEY_ACTIVATION, canvasGestureActivation).apply();
         syncDisplayGestureConfig();
-        settingsSection.setCanvasGestureSettings(canvasGesturesEnabled, canvasGestureActivation);
+        settingsSection.setCanvasGestureSettings(
+            canvasGesturesEnabled, canvasGestureActivation, penOnlyMode);
+    }
+
+    private void setPenOnlyMode(boolean enabled) {
+        penOnlyMode = enabled;
+        prefs.edit().putBoolean(CanvasGestureRecognizer.STORAGE_KEY_PEN_ONLY, enabled).apply();
+        syncDisplayGestureConfig();
+        settingsSection.setCanvasGestureSettings(
+            canvasGesturesEnabled, canvasGestureActivation, penOnlyMode);
+        updateDisplayHudState();
     }
 
     private boolean isDisplayMacHost() {
@@ -2300,8 +2330,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
 
     private void syncDisplayGestureConfig() {
         displayGestureRecognizer.setConfig(
-            canvasGesturesEnabled, canvasGestureActivation, isDisplayMacHost());
-        if (!canvasGesturesEnabled && !displayGestureRecognizer.isIdle()) {
+            canvasGesturesEnabled, canvasGestureActivation, isDisplayMacHost(), penOnlyMode);
+        if (!canvasGesturesEnabled && !penOnlyMode && !displayGestureRecognizer.isIdle()) {
             displayGestureRecognizer.reset(true, displayGestureListener);
         }
     }
@@ -2541,9 +2571,19 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             @Override
             public void onDisplayTouchFrame(boolean cancel, List<CanvasGestureRecognizer.DisplayOutputPoint> points) {
                 if (nativeHandle == 0L) return;
+                final long nowMs = SystemClock.uptimeMillis();
+                if (!cancel && points != null && points.size() >= 2
+                        && hostSupportsCanvasNativeTouch
+                        && displayGestureRecognizer.isDisplayShortcutGateOpen(nowMs)) {
+                    displayCanvasTouchActive = true;
+                }
+                final boolean sendCanvasTouch =
+                    hostSupportsCanvasNativeTouch && displayCanvasTouchActive;
                 if (cancel || points == null) {
                     hadActiveFingerContacts = false;
-                    NativeBridge.touchFrame(nativeHandle, true, 0, null, null, null);
+                    displayCanvasTouchActive = false;
+                    NativeBridge.touchFrameWithOptions(
+                        nativeHandle, true, sendCanvasTouch, 0, null, null, null);
                     return;
                 }
                 final float density = Math.max(1f, getResources().getDisplayMetrics().density);
@@ -2556,7 +2596,11 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                     pointerYs[i] = pt.yDp * density;
                 }
                 hadActiveFingerContacts = count > 0;
-                NativeBridge.touchFrame(nativeHandle, false, count, pointerIds, pointerXs, pointerYs);
+                NativeBridge.touchFrameWithOptions(
+                    nativeHandle, false, sendCanvasTouch, count, pointerIds, pointerXs, pointerYs);
+                if (count == 0) {
+                    displayCanvasTouchActive = false;
+                }
             }
         };
 
@@ -2785,11 +2829,12 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             engine.workMode == 4 ? "数位板"
                 : (engine.workMode == 3 ? "镜像主屏"
                     : (engine.workMode == 2 ? "键盘与触控板" : "扩展副屏")),
-            String.format(Locale.US, "0x%04X · 镜像=%s · 画质=%s · 压感笔=%s · 剪贴板=%s",
+            String.format(Locale.US, "0x%04X · 镜像=%s · 画质=%s · 压感笔=%s · 画布触控=%s · 剪贴板=%s",
                 engine.inputCapabilities,
                 engine.hostSupportsMirrorDisplay ? "支持" : "否",
                 engine.hostSupportsStreamQuality ? "支持" : "否",
                 engine.hostSupportsStylusPen ? "支持" : "否",
+                engine.hostSupportsCanvasNativeTouch ? "支持" : "否",
                 engine.hostSupportsClipboardSync ? "支持" : "否"),
             KeyboardLayout.trackpadBackendLabel(engine.trackpadBackend),
             (!engine.codec.isEmpty() ? engine.codec : "未协商")
@@ -3029,6 +3074,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         hideDisplayGestureToastImmediate();
         hadActiveFingerContacts = false;
         hadLegacyDirectFingerContacts = false;
+        displayCanvasTouchActive = false;
         if (nativeHandle == 0L) return;
         pendingDescriptor = null;
         NativeBridge.requestStop(nativeHandle);
@@ -3051,12 +3097,17 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             return false;
         }
         if (PenInputRouter.hasStylusPointer(event)) {
-            displayGestureRecognizer.recordStylusActivity(SystemClock.uptimeMillis());
             if (!hostSupportsStylusPen) {
+                displayGestureRecognizer.recordStylusActivity(SystemClock.uptimeMillis());
                 return false;
             }
-            return displayPenInputRouter.handleHoverEvent(
+            final boolean handled = displayPenInputRouter.handleHoverEvent(
                 nativeHandle, event, surfaceViewRect(), false, null);
+            displayGestureRecognizer.recordStylusActivity(
+                SystemClock.uptimeMillis(),
+                displayPenInputRouter.getLastNormXOrNegative(),
+                displayPenInputRouter.getLastNormYOrNegative());
+            return handled;
         }
         return false;
     }
@@ -3065,19 +3116,26 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         if (!started || !touchCaptureActive) return false;
         final long nowMs = SystemClock.uptimeMillis();
         if (PenInputRouter.hasStylusPointer(event)) {
-            displayGestureRecognizer.recordStylusActivity(nowMs);
             if (!hostSupportsStylusPen) {
+                displayGestureRecognizer.recordStylusActivity(nowMs);
                 return false;
             }
             if (hadActiveFingerContacts) {
-                NativeBridge.touchFrame(nativeHandle, true, 0, null, null, null);
+                NativeBridge.touchFrameWithOptions(
+                    nativeHandle, true, displayCanvasTouchActive && hostSupportsCanvasNativeTouch,
+                    0, null, null, null);
                 hadActiveFingerContacts = false;
                 hadLegacyDirectFingerContacts = false;
+                displayCanvasTouchActive = false;
             }
             final boolean handled = displayPenInputRouter.handleTouchEvent(
                 nativeHandle, event, surfaceViewRect(), false, null);
+            displayGestureRecognizer.recordStylusActivity(
+                nowMs,
+                displayPenInputRouter.getLastNormXOrNegative(),
+                displayPenInputRouter.getLastNormYOrNegative());
             if (displayPenInputRouter.isPenDown()) {
-                displayGestureRecognizer.reset(true, displayGestureListener);
+                displayGestureRecognizer.notifyPenTipDown(displayGestureListener);
             }
             return handled;
         }
