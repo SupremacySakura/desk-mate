@@ -584,6 +584,51 @@ extension HostWindow {
                     .padding(.vertical, 9)
                     .background(StudioPalette.warningWash)
             }
+
+            Rectangle().fill(StudioPalette.softHairline).frame(height: 1.0)
+
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 8) {
+                        Text("虚拟麦克风插件")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(StudioPalette.ink)
+
+                        StudioStatusBadge(
+                            text: state.virtualMicDriverInstalled ? "已安装" : "未安装",
+                            tone: state.virtualMicDriverInstalled ? .positive : .neutral
+                        )
+                    }
+
+                    Text(
+                        state.virtualMicStatusMessage
+                            ?? (state.virtualMicDriverInstalled
+                                ? "已注册「桌伴副屏麦克风 (DeskMate Mic)」，可在系统声音输入或会议软件中选择。"
+                                : "首次使用平板作为电脑麦克风时可一键安装内置开源插件，无需外网下载。")
+                    )
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(StudioPalette.inkMuted)
+                    .fixedSize(horizontal: false, vertical: true)
+                }
+
+                Spacer(minLength: 10)
+
+                if state.virtualMicDriverInstalled {
+                    Button(state.virtualMicBusy ? "处理中…" : "卸载虚拟麦克风插件") {
+                        uninstallVirtualMicDriver()
+                    }
+                    .buttonStyle(StudioSecondaryButtonStyle())
+                    .disabled(state.virtualMicBusy)
+                } else {
+                    Button(state.virtualMicBusy ? "安装中…" : "一键安装插件") {
+                        installVirtualMicDriver()
+                    }
+                    .buttonStyle(StudioPrimaryButtonStyle())
+                    .disabled(state.virtualMicBusy)
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
         }
         .background(StudioPalette.cardSurface)
         .clipShape(RoundedRectangle(cornerRadius: StudioPalette.cardRadius, style: .continuous))

@@ -125,6 +125,42 @@ extension HostWindow {
                         .help(audioEnabled ? "正在向此设备输出音频（点击关闭）" : "点击向此设备输出电脑音频")
                         .accessibilityLabel(audioEnabled ? "停止向 \(session.deviceName) 输出音频" : "向 \(session.deviceName) 输出电脑音频")
 
+                        Button {
+                            toggleLinkMic(session.linkID)
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: session.micEnabled ? (session.micMuted ? "mic.slash.fill" : "mic.fill") : "mic.slash")
+                                    .font(.system(size: 12.5, weight: .medium))
+                                    .foregroundStyle(
+                                        session.micEnabled
+                                            ? (session.micMuted ? StudioPalette.warning : StudioPalette.positive)
+                                            : StudioPalette.inkMuted.opacity(0.65)
+                                    )
+                                if session.micEnabled && !session.micMuted {
+                                    let level = min(1.0, max(0.08, Double(session.micRmsLevel) * 2.8))
+                                    ZStack(alignment: .leading) {
+                                        Capsule()
+                                            .fill(StudioPalette.softHairline)
+                                            .frame(width: 22, height: 4)
+                                        Capsule()
+                                            .fill(StudioPalette.positive)
+                                            .frame(width: max(3, 22 * level), height: 4)
+                                    }
+                                    .animation(.linear(duration: 0.12), value: session.micRmsLevel)
+                                }
+                            }
+                            .frame(height: 24)
+                            .padding(.horizontal, session.micEnabled && !session.micMuted ? 4 : 3)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .help(
+                            session.micEnabled
+                                ? (session.micMuted ? "平板麦克风已本地静音（点击关闭）" : "正在使用平板作为电脑麦克风（点击关闭）")
+                                : "点击将此设备用作电脑虚拟麦克风"
+                        )
+                        .accessibilityLabel(session.micEnabled ? "关闭 \(session.deviceName) 麦克风" : "开启 \(session.deviceName) 麦克风")
+
                         if session.streaming && session.liveFps > 0 {
                             HStack(spacing: 3) {
                                 Circle()

@@ -231,7 +231,41 @@ float StudioWindowController::draw_home_sidebar(const RenderTarget& t, float x,
         });
       }
 
-      float sub_x = row_x + 68.0F;
+      // Virtual microphone toggle + live RMS meter under device name
+      const D2D1_RECT_F mic_r = D2D1::RectF(row_x + 66.0F, icon_y - 10.0F,
+                                            row_x + 86.0F, icon_y + 10.0F);
+      const float mcx = (mic_r.left + mic_r.right) * 0.5F;
+      const D2D1_COLOR_F mic_col =
+          s.mic_enabled ? (s.mic_muted ? p.warning : p.positive) : p.ink_muted;
+      t.fill_round(D2D1::RectF(mcx - 2.3F, icon_y - 5.2F, mcx + 2.3F, icon_y + 1.2F),
+                   2.3F, mic_col);
+      t.stroke_round(D2D1::RectF(mcx - 4.2F, icon_y - 2.0F, mcx + 4.2F, icon_y + 3.2F),
+                     4.0F, mic_col, 1.2F);
+      t.line(mcx, icon_y + 3.2F, mcx, icon_y + 5.6F, mic_col, 1.2F);
+      t.line(mcx - 2.6F, icon_y + 5.6F, mcx + 2.6F, icon_y + 5.6F, mic_col, 1.2F);
+      if (s.mic_enabled && s.mic_muted) {
+        t.line(mcx - 5.0F, icon_y - 4.5F, mcx + 5.0F, icon_y + 4.5F, p.warning, 1.3F);
+      }
+      t.add_hit(mic_r, [this, lid = s.link_id] {
+        controller_.toggle_link_mic(lid);
+        refresh_now();
+      });
+
+      float mic_right = mic_r.right;
+      if (s.mic_enabled && !s.mic_muted) {
+        const float lvl = std::clamp(s.mic_rms_level * 4.0F, 0.08F, 1.0F);
+        const float bx0 = mic_right + 2.0F;
+        const float scales[3] = {0.65F, 1.0F, 0.78F};
+        for (int bi = 0; bi < 3; ++bi) {
+          const float bh = std::max(2.0F, 9.0F * std::clamp(lvl * scales[bi], 0.12F, 1.0F));
+          const float bx = bx0 + static_cast<float>(bi) * 3.5F;
+          t.fill_round(D2D1::RectF(bx, icon_y + 4.5F - bh, bx + 2.2F, icon_y + 4.5F),
+                       1.0F, p.positive);
+        }
+        mic_right = bx0 + 11.0F;
+      }
+
+      float sub_x = mic_right + 5.0F;
       if (s.streaming && s.live_fps > 0) {
         const std::string fps_txt = std::to_string(s.live_fps) + " fps";
         const float fps_w =
@@ -313,7 +347,7 @@ float StudioWindowController::draw_home_sidebar(const RenderTarget& t, float x,
       };
       t.add_hit(D2D1::RectF(row_r.left, row_r.top, menu_r.left - 2.0F, y + 29.0F),
                 select_session);
-      t.add_hit(D2D1::RectF(row_x + 66.0F, y + 29.0F, menu_r.left - 2.0F,
+      t.add_hit(D2D1::RectF(mic_right + 2.0F, y + 29.0F, menu_r.left - 2.0F,
                             row_r.bottom),
                 select_session);
 

@@ -143,6 +143,7 @@ SVG 保持 24 × 24 viewBox 与 1.5 描边；生成器按实际显示尺寸补�
 
 ## 已知边界
 
+- **USB 自动唤起开关、Display P3 色彩模式与纯 USB 麦克风**：`USB_ACCESSORY_ATTACHED` 拆分至独立 `<activity-alias>`，设置页支持「USB 连接时自动唤起应用」开关避免纯充电/传文件被打断；「设置 → 显示与画质 → 色彩模式」支持 **自动 / 标准 sRGB / 广色域 P3**；按需申请 `RECORD_AUDIO` 权限通过 `AudioRecord` + 硬件 `AcousticEchoCanceler`/`NoiseSuppressor` 上行 48 kHz 单声道 PCM，首页与全屏 HUD 展示「麦克风收音中」指示与本地静音。
 - 已在 Android 真机上跑通 USB-C AOA 授权、分辨率协商、MediaCodec 硬解画面输出与多点触控。
 - 离线脚本已用 NDK r27c 实际编译、签名并校验（`aapt2 dump badging`、`apksigner verify`、`zipalign -c -P 16`、`ELF max-page-size=16384`）；Gradle 路径需本机配置 AGP 依赖后执行。
 - 多点触控按触点快照透传（最多 10 个触点）；手写笔与纯数位板一期、二期自定义压感曲线与笔手并行双指画布手势均已与鸿蒙端完全对齐并在纯 Java 单测中验证通过，仍需物理 Android 压感笔（如 S Pen / USI / M-Pencil）真机手绘手感验收。

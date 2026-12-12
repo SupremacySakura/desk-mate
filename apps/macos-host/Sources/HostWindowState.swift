@@ -24,6 +24,9 @@ struct ActiveDisplaySessionState: Identifiable, Equatable {
     let qualityPreset: StreamQualityPreset
     let maxBitrateMbps: Int
     let effectiveColorSpaceLabel: String
+    let micEnabled: Bool
+    let micMuted: Bool
+    let micRmsLevel: Float
     let liveFps: Int
     let liveBitrateMbps: Double
     let inputEventCount: Int
@@ -84,6 +87,9 @@ struct HostWindowState: Equatable {
     var audioMuteHost = false
     var audioActive = false
     var audioError: String? = nil
+    var virtualMicDriverInstalled = false
+    var virtualMicBusy = false
+    var virtualMicStatusMessage: String? = nil
     var touchInputMode: TouchInputMode = .compatibleGestures
     var touchCapability = TouchCapabilityStatus(
         virtualHIDAvailable: false,

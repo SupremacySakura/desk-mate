@@ -119,6 +119,8 @@ final class AppController: NSObject, NSApplicationDelegate {
     var audioTargetDeviceIDs: Set<String> = []
     var audioMuteHost = false
     var audioError: String? = nil
+    var virtualMicBusy = false
+    var virtualMicStatusMessage: String? = nil
     var audioPipeline: AudioCapturePipeline?
     var audioRetryAfterUptime: TimeInterval = 0
     let audioRoutingLock = NSLock()

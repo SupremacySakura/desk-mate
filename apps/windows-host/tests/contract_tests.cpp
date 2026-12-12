@@ -17,6 +17,7 @@
 #include "deskmate/windows/updater.hpp"
 #include "deskmate/windows/usb_onboarding.hpp"
 #include "deskmate/windows/virtual_display.hpp"
+#include "deskmate/windows/virtual_mic.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -3583,6 +3584,57 @@ void test_windows_auto_connect_policy_and_settings_persistence() {
   std::filesystem::remove(tmp, ec);
 }
 
+void test_windows_virtual_mic_vbcable_match_and_ring_buffer() {
+  using namespace deskmate::windows;
+
+  CHECK(is_vbcable_input_name("CABLE Input (VB-Audio Virtual Cable)"));
+  CHECK(is_vbcable_input_name("cable input"));
+  CHECK(is_vbcable_input_name("VB-Audio Virtual Cable"));
+  CHECK(!is_vbcable_input_name("CABLE Output (VB-Audio Virtual Cable)"));
+  CHECK(!is_vbcable_input_name("Speakers (Realtek Audio)"));
+  CHECK(!is_vbcable_input_name(""));
+
+  VirtualMicRingBuffer ring;
+  CHECK(ring.available_frames() == 0U);
+
+  // Push 480 mono S16LE frames (~10 ms at 48 kHz) at half scale (~0.5).
+  std::vector<std::int16_t> mono(480, 16384);
+  const float rms = ring.push_pcm_s16(
+      reinterpret_cast<const std::uint8_t*>(mono.data()),
+      mono.size() * sizeof(std::int16_t), 1, false);
+  CHECK(rms > 0.45F && rms < 0.55F);
+  CHECK(ring.available_frames() == 480U);
+
+  // Pop 500 frames into stereo output: first 480 are ~0.5 on both L/R, last 20 are silence.
+  std::vector<float> stereo(500 * 2, -1.0F);
+  const std::size_t popped = ring.pop_frames(stereo.data(), 500, 2);
+  CHECK(popped == 480U);
+  CHECK(ring.available_frames() == 0U);
+  CHECK(std::abs(stereo[0] - 0.5F) < 0.01F);
+  CHECK(std::abs(stereo[1] - 0.5F) < 0.01F);
+  CHECK(stereo[480 * 2] == 0.0F);
+  CHECK(stereo[499 * 2 + 1] == 0.0F);
+
+  // Muted push produces 0.0 RMS and silent samples.
+  const float muted_rms = ring.push_pcm_s16(
+      reinterpret_cast<const std::uint8_t*>(mono.data()),
+      mono.size() * sizeof(std::int16_t), 1, true);
+  CHECK(muted_rms == 0.0F);
+  std::vector<float> out_muted(480, 1.0F);
+  CHECK(ring.pop_frames(out_muted.data(), 480, 1) == 480U);
+  CHECK(out_muted[0] == 0.0F && out_muted[479] == 0.0F);
+
+  // Overflow is bounded at kMaxBufferedFrames to keep latency capped.
+  std::vector<std::int16_t> burst(4096, 8192);
+  for (int i = 0; i < 4; ++i) {
+    (void)ring.push_pcm_s16(reinterpret_cast<const std::uint8_t*>(burst.data()),
+                            burst.size() * sizeof(std::int16_t), 1, false);
+  }
+  CHECK(ring.available_frames() == VirtualMicRingBuffer::kMaxBufferedFrames);
+  ring.clear();
+  CHECK(ring.available_frames() == 0U);
+}
+
 }  // namespace
 
 int main() {
@@ -3631,6 +3683,7 @@ int main() {
   test_windows_canvas_touch_passthrough_fallback_and_palm_guard();
   test_windows_display_placement_persistence_and_resolution();
   test_windows_auto_connect_policy_and_settings_persistence();
+  test_windows_virtual_mic_vbcable_match_and_ring_buffer();
   if (failures != 0) {
     return 1;
   }

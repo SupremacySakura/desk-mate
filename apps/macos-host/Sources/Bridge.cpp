@@ -234,6 +234,114 @@ int32_t dm_bridge_send_color_profile_ack_for_link(DMBridge *bridge,
   return result;
 }
 
+int32_t dm_bridge_send_mic_control_for_link(DMBridge *bridge, uint64_t link_id,
+                                            uint8_t command, uint8_t flags,
+                                            uint32_t sample_rate_hz,
+                                            uint8_t channels) {
+  if (bridge == nullptr) {
+    return -1;
+  }
+  auto link = find_link(bridge, link_id);
+  if (link == nullptr) {
+    return -1;
+  }
+  const auto cmd = static_cast<deskmate::protocol::MicControlCommand>(command);
+  int32_t result = -1;
+  {
+    std::lock_guard lock(link->session_mutex);
+    if (link->session == nullptr) {
+      return -1;
+    }
+    deskmate::protocol::MicControlMessage msg{};
+    msg.command = cmd;
+    msg.flags = flags;
+    msg.sample_rate_hz = sample_rate_hz > 0 ? sample_rate_hz : 48000U;
+    msg.channels = channels > 0 ? channels : 1U;
+    if (link->session->send_mic_control(msg) ==
+        deskmate::protocol::SessionCommandStatus::Ok) {
+      result = 0;
+    }
+  }
+  if (result == 0) {
+    if (cmd == deskmate::protocol::MicControlCommand::Start) {
+      link->mic_enabled.store(true, std::memory_order_relaxed);
+      link->mic_muted.store(false, std::memory_order_relaxed);
+      link->mic_permission_denied.store(false, std::memory_order_relaxed);
+      bridge->active_mic_link_id.store(link_id, std::memory_order_relaxed);
+      std::lock_guard mic_lock(bridge->virtual_mic_mutex);
+      if (!bridge->virtual_mic_shm.is_open()) {
+        bridge->virtual_mic_shm.open(true);
+      }
+      bridge->virtual_mic_shm.set_active(true);
+      bridge->virtual_mic_shm.set_muted(false);
+    } else if (cmd == deskmate::protocol::MicControlCommand::Stop) {
+      link->mic_enabled.store(false, std::memory_order_relaxed);
+      link->mic_muted.store(false, std::memory_order_relaxed);
+      link->mic_rms_level.store(0.0F, std::memory_order_relaxed);
+      if (bridge->active_mic_link_id.load(std::memory_order_relaxed) ==
+          link_id) {
+        bridge->active_mic_link_id.store(0, std::memory_order_relaxed);
+        std::lock_guard mic_lock(bridge->virtual_mic_mutex);
+        bridge->virtual_mic_shm.reset_silence();
+      }
+    } else if (cmd == deskmate::protocol::MicControlCommand::Mute) {
+      link->mic_muted.store(true, std::memory_order_relaxed);
+      link->mic_rms_level.store(0.0F, std::memory_order_relaxed);
+      if (bridge->active_mic_link_id.load(std::memory_order_relaxed) ==
+          link_id) {
+        std::lock_guard mic_lock(bridge->virtual_mic_mutex);
+        bridge->virtual_mic_shm.set_muted(true);
+      }
+    } else if (cmd == deskmate::protocol::MicControlCommand::Unmute) {
+      link->mic_muted.store(false, std::memory_order_relaxed);
+      if (bridge->active_mic_link_id.load(std::memory_order_relaxed) ==
+          link_id) {
+        std::lock_guard mic_lock(bridge->virtual_mic_mutex);
+        bridge->virtual_mic_shm.set_muted(false);
+      }
+    }
+    {
+      std::lock_guard video_lock(link->video_mutex);
+      link->tx_wakeup = true;
+    }
+    link->wake_cv.notify_one();
+  }
+  return result;
+}
+
+int32_t dm_bridge_link_mic_state(DMBridge *bridge, uint64_t link_id,
+                                 int32_t *enabled_out, int32_t *muted_out,
+                                 int32_t *permission_denied_out,
+                                 float *rms_out) {
+  auto link = find_link(bridge, link_id);
+  if (link == nullptr) {
+    return 0;
+  }
+  if (enabled_out != nullptr) {
+    *enabled_out = link->mic_enabled.load(std::memory_order_relaxed) ? 1 : 0;
+  }
+  if (muted_out != nullptr) {
+    *muted_out = link->mic_muted.load(std::memory_order_relaxed) ? 1 : 0;
+  }
+  if (permission_denied_out != nullptr) {
+    *permission_denied_out =
+        link->mic_permission_denied.load(std::memory_order_relaxed) ? 1 : 0;
+  }
+  if (rms_out != nullptr) {
+    *rms_out = link->mic_rms_level.load(std::memory_order_relaxed);
+  }
+  return 1;
+}
+
+void dm_bridge_silence_virtual_mic(DMBridge *bridge) {
+  if (bridge == nullptr) {
+    return;
+  }
+  bridge->active_mic_link_id.store(0, std::memory_order_relaxed);
+  std::lock_guard mic_lock(bridge->virtual_mic_mutex);
+  bridge->virtual_mic_shm.reset_silence();
+}
+
 int32_t dm_bridge_request_resolution_for_link(DMBridge *bridge,
                                               uint64_t link_id, int32_t width,
                                               int32_t height,
@@ -349,6 +457,7 @@ void dm_bridge_stop(DMBridge *bridge) {
   if (bridge == nullptr) {
     return;
   }
+  dm_bridge_silence_virtual_mic(bridge);
   bridge->stop_requested.store(true);
   {
     std::lock_guard lock(bridge->discovery_mutex);
@@ -922,6 +1031,7 @@ int32_t dm_bridge_host_event(DMBridge *bridge, int32_t event) {
 
   const auto current_links = snapshot_links(bridge);
   if (event == DM_HOST_EVENT_WILL_SLEEP) {
+    dm_bridge_silence_virtual_mic(bridge);
     bridge->system_sleeping.store(true);
     {
       std::lock_guard lock(bridge->device_policy_mutex);

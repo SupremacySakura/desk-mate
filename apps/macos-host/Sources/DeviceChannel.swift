@@ -111,6 +111,10 @@ final class DeviceChannel {
     var colorProfileMode: ColorProfileMode = .auto
     var effectiveColorSpace: EffectiveColorSpace = .bt709
     var lastColorProfileRevision: UInt64 = 0
+    var micEnabled: Bool = false
+    var micMuted: Bool = false
+    var micPermissionDenied: Bool = false
+    var micRmsLevel: Float = 0.0
     var virtualSerial: UInt32 = 0
     var manualDisplayID: UInt32? = nil
     var displaySession: DisplaySession? = nil

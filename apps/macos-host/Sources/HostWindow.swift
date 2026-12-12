@@ -51,6 +51,9 @@ struct HostWindow: View {
     let setClipboardSyncEnabled: (Bool) -> Void
     let setAudioDeviceEnabled: (String, Bool) -> Void
     let setAudioMuteHost: (Bool) -> Void
+    let toggleLinkMic: (UInt64) -> Void
+    let installVirtualMicDriver: () -> Void
+    let uninstallVirtualMicDriver: () -> Void
     let setTouchInputMode: (TouchInputMode) -> Void
     let openTrackpadSettings: () -> Void
     let openPermission: (Bool) -> Void

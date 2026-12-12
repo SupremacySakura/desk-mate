@@ -86,6 +86,11 @@ class SessionLink final : public LinkSession {
   [[nodiscard]] std::uint64_t color_profile_revision() const override;
   void send_color_profile_ack(
       deskmate::protocol::ColorProfileMode effective_mode) override;
+  bool send_mic_control(deskmate::protocol::MicControlMessage msg) override;
+  [[nodiscard]] std::vector<deskmate::protocol::MicControlMessage>
+  take_mic_control_messages() override;
+  [[nodiscard]] std::vector<deskmate::protocol::ReceivedAudioFrame>
+  take_uplink_audio_frames() override;
   [[nodiscard]] bool request_resolution_reconfigure(
       std::uint16_t width, std::uint16_t height,
       std::uint16_t refresh_hz) override;

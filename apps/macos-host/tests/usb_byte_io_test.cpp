@@ -1144,6 +1144,62 @@ bool test_auto_connect_and_pending_devices() {
   return true;
 }
 
+bool test_virtual_mic_shared_ring() {
+  deskmate::macos_mic::SharedMicRing writer;
+  deskmate::macos_mic::SharedMicRing reader;
+  if (!writer.open(true) || !reader.open(false)) {
+    std::fprintf(stderr, "FAIL SharedMicRing open failed\n");
+    return false;
+  }
+  writer.reset_silence();
+
+  std::array<std::int16_t, 480> pcm{};
+  for (std::size_t i = 0; i < pcm.size(); ++i) {
+    pcm[i] = static_cast<std::int16_t>((i % 2 == 0) ? 16384 : -16384);
+  }
+  const float rms = writer.write_pcm_s16le(
+      reinterpret_cast<const std::uint8_t *>(pcm.data()),
+      pcm.size() * sizeof(std::int16_t), 48000U, 1U);
+  if (rms < 0.45F || rms > 0.55F) {
+    std::fprintf(stderr, "FAIL SharedMicRing RMS out of expected range: %.3f\n", rms);
+    return false;
+  }
+
+  std::array<float, 480 * 2> stereo_out{};
+  reader.read_float_frames(stereo_out.data(), 480U, 2U);
+  if (std::fabs(stereo_out[0] - 0.5F) > 0.01F ||
+      std::fabs(stereo_out[1] - 0.5F) > 0.01F ||
+      std::fabs(stereo_out[2] + 0.5F) > 0.01F) {
+    std::fprintf(stderr, "FAIL SharedMicRing stereo upmix mismatch: %.3f %.3f %.3f\n",
+                 stereo_out[0], stereo_out[1], stereo_out[2]);
+    return false;
+  }
+
+  writer.set_muted(true);
+  (void)writer.write_pcm_s16le(
+      reinterpret_cast<const std::uint8_t *>(pcm.data()),
+      pcm.size() * sizeof(std::int16_t), 48000U, 1U);
+  reader.read_float_frames(stereo_out.data(), 480U, 2U);
+  for (float s : stereo_out) {
+    if (s != 0.0F) {
+      std::fprintf(stderr, "FAIL SharedMicRing mute did not output silence\n");
+      return false;
+    }
+  }
+
+  writer.set_muted(false);
+  writer.reset_silence();
+  reader.read_float_frames(stereo_out.data(), 64U, 1U);
+  for (std::size_t i = 0; i < 64U; ++i) {
+    if (stereo_out[i] != 0.0F) {
+      std::fprintf(stderr, "FAIL SharedMicRing reset_silence did not clear output\n");
+      return false;
+    }
+  }
+  std::puts("PASS macOS SharedMicRing PCM write, RMS, stereo upmix, mute, and silence reset");
+  return true;
+}
+
 int main() {
   using deskmate::protocol::IoStatus;
   std::atomic<std::uint64_t> rx{}, tx{}, errors{}, timeouts{}, timeout_bytes{};
@@ -1188,10 +1244,11 @@ int main() {
   } else {
     std::puts("PASS select_bulk_out_chunk_bytes avoids 512/1024B multiples");
   }
+  const bool virtual_mic_ring = test_virtual_mic_shared_ring();
   return partial_read && streaming && high_fps && policy && multi &&
                  refresh_reconf && android_aoa && sleep_wake_diag &&
                  bridge_clipboard && async_pending_writes &&
-                 auto_connect_pending && chunk_guard
+                 auto_connect_pending && chunk_guard && virtual_mic_ring
              ? 0
              : 1;
 }

@@ -112,6 +112,101 @@ extension AppController {
         syncWindow()
     }
 
+    func toggleLinkMic(_ linkID: UInt64) {
+        guard let bridge, let channel = channels[linkID] else { return }
+        if channel.micEnabled {
+            _ = dm_bridge_send_mic_control_for_link(bridge, linkID, 2, 0, 48000, 1) // Stop
+            channel.micEnabled = false
+            channel.micMuted = false
+            channel.micRmsLevel = 0.0
+            syncWindow()
+            return
+        }
+        if !VirtualMicManager.isDriverInstalled() {
+            promptInstallVirtualMicDriver(autoEnableLinkID: linkID)
+            return
+        }
+        let status = dm_bridge_send_mic_control_for_link(bridge, linkID, 1, 0, 48000, 1) // Start
+        if status == 0 {
+            channel.micEnabled = true
+            channel.micMuted = false
+            channel.micPermissionDenied = false
+            showClipboardToast("已开启「桌伴副屏麦克风 (DeskMate Mic)」", isWarning: false)
+        } else {
+            showClipboardToast("当前设备暂不支持纯 USB 麦克风上行", isWarning: true)
+        }
+        syncWindow()
+    }
+
+    func promptInstallVirtualMicDriver(autoEnableLinkID: UInt64?) {
+        let alert = NSAlert()
+        alert.messageText = "安装「桌伴副屏麦克风」音频插件"
+        alert.informativeText = "首次使用平板作为电脑麦克风时，需要将内置的开源音频插件 DeskMateVirtualMic.driver 安装到 /Library/Audio/Plug-Ins/HAL/ 并平滑重启系统音频服务（coreaudiod）。安装后可在「系统设置 → 声音 → 输入」或会议软件中选择「桌伴副屏麦克风 (DeskMate Mic)」。"
+        alert.alertStyle = .informational
+        alert.addButton(withTitle: "一键安装")
+        alert.addButton(withTitle: "取消")
+        let response = alert.runModal()
+        if response == .alertFirstButtonReturn {
+            installVirtualMicDriver(autoEnableLinkID: autoEnableLinkID)
+        }
+    }
+
+    func installVirtualMicDriver(autoEnableLinkID: UInt64? = nil) {
+        guard !virtualMicBusy else { return }
+        virtualMicBusy = true
+        virtualMicStatusMessage = "正在安装虚拟麦克风插件并刷新音频服务…"
+        syncWindow()
+        VirtualMicManager.installDriver { [weak self] result in
+            guard let self else { return }
+            self.virtualMicBusy = false
+            switch result {
+            case .success:
+                self.virtualMicStatusMessage = "已安装「桌伴副屏麦克风 (DeskMate Mic)」，可在系统声音输入或会议软件中选择。"
+                self.showClipboardToast("虚拟麦克风插件已安装", isWarning: false)
+                if let linkID = autoEnableLinkID, let bridge = self.bridge, let channel = self.channels[linkID] {
+                    if dm_bridge_send_mic_control_for_link(bridge, linkID, 1, 0, 48000, 1) == 0 {
+                        channel.micEnabled = true
+                        channel.micMuted = false
+                        channel.micPermissionDenied = false
+                    }
+                }
+            case .failure(let error):
+                self.virtualMicStatusMessage = error.localizedDescription
+                self.showClipboardToast(error.localizedDescription, isWarning: true)
+            }
+            self.syncWindow()
+        }
+    }
+
+    func uninstallVirtualMicDriver() {
+        guard !virtualMicBusy else { return }
+        if let bridge {
+            for channel in channels.values where channel.micEnabled {
+                _ = dm_bridge_send_mic_control_for_link(bridge, channel.linkID, 2, 0, 48000, 1)
+                channel.micEnabled = false
+                channel.micMuted = false
+                channel.micRmsLevel = 0.0
+            }
+            dm_bridge_silence_virtual_mic(bridge)
+        }
+        virtualMicBusy = true
+        virtualMicStatusMessage = "正在卸载虚拟麦克风插件…"
+        syncWindow()
+        VirtualMicManager.uninstallDriver { [weak self] result in
+            guard let self else { return }
+            self.virtualMicBusy = false
+            switch result {
+            case .success:
+                self.virtualMicStatusMessage = "已卸载虚拟麦克风插件。"
+                self.showClipboardToast("已卸载虚拟麦克风插件", isWarning: false)
+            case .failure(let error):
+                self.virtualMicStatusMessage = error.localizedDescription
+                self.showClipboardToast(error.localizedDescription, isWarning: true)
+            }
+            self.syncWindow()
+        }
+    }
+
     func stopAudioCapture() {
         audioRoutingLock.lock()
         activeAudioLinkIDs.removeAll()

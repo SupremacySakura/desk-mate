@@ -58,6 +58,7 @@ if(WIN32)
     add_executable(DeskMateHost WIN32
         src/main.cpp
         src/audio_capture.cpp
+        src/virtual_mic.cpp
         src/capture_encoder.cpp
         src/capture_encoder_common.cpp
         src/capture_encoder_mft.cpp

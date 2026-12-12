@@ -247,6 +247,124 @@ void HostController::set_audio_mute_host(bool muted) {
   sync_audio_capture();
 }
 
+void HostController::refresh_virtual_mic_driver() {
+  const auto status = VirtualMicOutput::probe_vbcable();
+  {
+    std::lock_guard lock(mutex_);
+    vbcable_installed_ = status.installed;
+    vbcable_device_name_ = status.device_name;
+    vbcable_status_detail_ = status.detail;
+  }
+  if (status.installed) {
+    append_log("[mic] 检测到虚拟麦克风驱动: " + status.device_name);
+  } else {
+    append_log("[mic] 未检测到 VB-Cable (CABLE Input)");
+  }
+}
+
+void HostController::toggle_link_mic(std::uint64_t link_id) {
+  std::shared_ptr<LinkChannel> target;
+  std::shared_ptr<LinkChannel> previous;
+  bool currently_enabled = false;
+  bool has_driver = false;
+  {
+    std::lock_guard lock(mutex_);
+    auto it = channels_.find(link_id);
+    if (it == channels_.end()) {
+      return;
+    }
+    target = it->second;
+    currently_enabled = target->mic_enabled.load(std::memory_order_acquire);
+    has_driver = vbcable_installed_;
+    const std::uint64_t prev_id =
+        active_mic_link_id_.load(std::memory_order_acquire);
+    if (prev_id != 0 && prev_id != link_id) {
+      if (auto pit = channels_.find(prev_id); pit != channels_.end()) {
+        previous = pit->second;
+      }
+    }
+  }
+  if (target == nullptr || target->session == nullptr) {
+    return;
+  }
+
+  if (currently_enabled) {
+    target->mic_enabled.store(false, std::memory_order_release);
+    target->mic_muted.store(false, std::memory_order_release);
+    target->mic_rms_level.store(0.0F, std::memory_order_release);
+    if (active_mic_link_id_.load(std::memory_order_acquire) == link_id) {
+      active_mic_link_id_.store(0, std::memory_order_release);
+      virtual_mic_.stop();
+    }
+    deskmate::protocol::MicControlMessage stop_msg{};
+    stop_msg.command = deskmate::protocol::MicControlCommand::Stop;
+    (void)target->session->send_mic_control(stop_msg);
+    {
+      std::lock_guard wlock(target->wake_mutex);
+      target->wakeup = true;
+    }
+    wake_channel(target);
+    append_log("[link " + std::to_string(link_id) + "] 已关闭设备麦克风");
+    return;
+  }
+
+  if (!has_driver) {
+    refresh_virtual_mic_driver();
+    {
+      std::lock_guard lock(mutex_);
+      has_driver = vbcable_installed_;
+    }
+  }
+  if (!has_driver) {
+    show_clipboard_toast(
+        "未检测到 VB-Cable 驱动，请前往「设置 → 环境与驱动」安装后重试", true);
+    append_log("[mic] 开启失败：未检测到 VB-Cable (CABLE Input)");
+    return;
+  }
+
+  if (previous != nullptr) {
+    previous->mic_enabled.store(false, std::memory_order_release);
+    previous->mic_muted.store(false, std::memory_order_release);
+    previous->mic_rms_level.store(0.0F, std::memory_order_release);
+    if (previous->session != nullptr) {
+      deskmate::protocol::MicControlMessage stop_prev{};
+      stop_prev.command = deskmate::protocol::MicControlCommand::Stop;
+      (void)previous->session->send_mic_control(stop_prev);
+      {
+        std::lock_guard wlock(previous->wake_mutex);
+        previous->wakeup = true;
+      }
+      wake_channel(previous);
+    }
+  }
+
+  std::string start_err;
+  if (!virtual_mic_.start(&start_err)) {
+    show_clipboard_toast(
+        start_err.empty() ? "启动 VB-Cable 虚拟麦克风失败" : start_err, true);
+    append_log("[mic] 启动 VB-Cable 失败: " + start_err);
+    return;
+  }
+
+  active_mic_link_id_.store(link_id, std::memory_order_release);
+  target->mic_enabled.store(true, std::memory_order_release);
+  target->mic_muted.store(false, std::memory_order_release);
+  target->mic_rms_level.store(0.0F, std::memory_order_release);
+  deskmate::protocol::MicControlMessage start_msg{};
+  start_msg.command = deskmate::protocol::MicControlCommand::Start;
+  start_msg.sample_rate_hz = deskmate::protocol::kDefaultMicSampleRateHz;
+  start_msg.channels = deskmate::protocol::kDefaultMicChannels;
+  start_msg.flags = deskmate::protocol::kMicControlFlagAecNsEnabled;
+  (void)target->session->send_mic_control(start_msg);
+  {
+    std::lock_guard wlock(target->wake_mutex);
+    target->wakeup = true;
+  }
+  wake_channel(target);
+  append_log("[link " + std::to_string(link_id) +
+             "] 已开启设备麦克风 -> " + virtual_mic_.active_device_name());
+}
+
 void HostController::set_touch_input_mode(TouchInputMode mode) {
   std::lock_guard lock(mutex_);
   touch_mode_ = mode;
@@ -1341,6 +1459,17 @@ void HostController::handle_host_event(deskmate::protocol::HostEvent event) {
     }
     notify_device_change();
     stop_audio_capture();
+    active_mic_link_id_.store(0, std::memory_order_release);
+    virtual_mic_.stop();
+    {
+      std::lock_guard lock(mutex_);
+      for (auto& [id, ch] : channels_) {
+        (void)id;
+        ch->mic_enabled.store(false, std::memory_order_release);
+        ch->mic_muted.store(false, std::memory_order_release);
+        ch->mic_rms_level.store(0.0F, std::memory_order_release);
+      }
+    }
   }
   std::vector<std::shared_ptr<LinkChannel>> list;
   {

@@ -169,6 +169,18 @@ class LinkSession {
       deskmate::protocol::ColorProfileMode effective_mode) {
     (void)effective_mode;
   }
+  virtual bool send_mic_control(deskmate::protocol::MicControlMessage msg) {
+    (void)msg;
+    return false;
+  }
+  [[nodiscard]] virtual std::vector<deskmate::protocol::MicControlMessage>
+  take_mic_control_messages() {
+    return {};
+  }
+  [[nodiscard]] virtual std::vector<deskmate::protocol::ReceivedAudioFrame>
+  take_uplink_audio_frames() {
+    return {};
+  }
   [[nodiscard]] virtual bool request_resolution_reconfigure(
       std::uint16_t width, std::uint16_t height, std::uint16_t refresh_hz) {
     (void)width;

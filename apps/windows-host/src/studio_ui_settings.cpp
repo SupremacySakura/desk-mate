@@ -854,7 +854,7 @@ float StudioWindowController::draw_settings_system(const RenderTarget& t,
                                                    float x, float y, float w) {
   const ThemePalette& p = *t.theme;
   const float top = y;
-  const float card_h = 312.0F;
+  const float card_h = 364.0F;
   t.fill_round(D2D1::RectF(x, top, x + w, top + card_h), 18.0F, p.surface);
   auto sys_row = [&](int idx, const char* title, const char* badge, Tone tone,
                      const std::string& detail, const char* btn_label,
@@ -1013,6 +1013,33 @@ float StudioWindowController::draw_settings_system(const RenderTarget& t,
               refresh_now();
             }
           });
+
+  const std::string vbcable_detail =
+      !state_.vbcable_status_detail.empty()
+          ? state_.vbcable_status_detail
+          : (state_.vbcable_installed
+                 ? "已检测到 CABLE Input，开启设备麦克风后系统录音端选择 CABLE Output"
+                 : "可选安装免费 VB-Cable 驱动，将平板作为电脑虚拟麦克风使用");
+  sys_row(6, "虚拟麦克风驱动",
+          state_.vbcable_installed ? "VB-Cable 就绪" : "未安装",
+          state_.vbcable_installed ? Tone::Positive : Tone::Neutral,
+          vbcable_detail,
+          state_.vbcable_installed ? "重新检测" : "获取 VB-Cable",
+          [this, installed = state_.vbcable_installed] {
+            if (installed) {
+              controller_.refresh_virtual_mic_driver();
+              refresh_now();
+            } else {
+              open_shell_target_utf8("https://vb-audio.com/Cable/");
+            }
+          },
+          state_.vbcable_installed ? nullptr : "重新检测",
+          state_.vbcable_installed
+              ? std::function<void()>{}
+              : std::function<void()>([this] {
+                  controller_.refresh_virtual_mic_driver();
+                  refresh_now();
+                }));
 
   t.stroke_round(D2D1::RectF(x, top, x + w, top + card_h), 18.0F, p.hairline,
                  1.0F);

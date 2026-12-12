@@ -75,7 +75,8 @@ void SessionLink::start_new_session(std::uint32_t video_stream_id,
       deskmate::protocol::kInputCapStreamQuality |
       deskmate::protocol::kInputCapClipboardSync |
       deskmate::protocol::kInputCapCanvasNativeTouch |
-      deskmate::protocol::kInputCapColorProfile;
+      deskmate::protocol::kInputCapColorProfile |
+      deskmate::protocol::kInputCapMicUplink;
   if (stylus_pen_available_) {
     input_caps = static_cast<std::uint16_t>(
         input_caps | deskmate::protocol::kInputCapStylusPen);
@@ -286,6 +287,33 @@ void SessionLink::send_color_profile_ack(
   msg.color_mode = effective_mode;
   msg.reserved = 0;
   (void)session_->send_color_profile(msg);
+}
+
+bool SessionLink::send_mic_control(deskmate::protocol::MicControlMessage msg) {
+  std::lock_guard lock(session_mutex_);
+  if (session_ == nullptr) {
+    return false;
+  }
+  return session_->send_mic_control(msg) ==
+         deskmate::protocol::SessionCommandStatus::Ok;
+}
+
+std::vector<deskmate::protocol::MicControlMessage>
+SessionLink::take_mic_control_messages() {
+  std::lock_guard lock(session_mutex_);
+  if (session_ == nullptr) {
+    return {};
+  }
+  return session_->take_mic_control_messages();
+}
+
+std::vector<deskmate::protocol::ReceivedAudioFrame>
+SessionLink::take_uplink_audio_frames() {
+  std::lock_guard lock(session_mutex_);
+  if (session_ == nullptr) {
+    return {};
+  }
+  return session_->take_uplink_audio_frames();
 }
 
 bool SessionLink::request_resolution_reconfigure(std::uint16_t width,

@@ -111,6 +111,8 @@ make device-foreground \
 - **屏幕录制**：必需。缺失时主窗口会引导打开系统设置；授权后可重试，如系统要求则重新打开 DeskMate。
 - **辅助功能**：只影响反向输入。授权并在 DeskMate 设置中开启开关后，平板才可操作 Mac；不授权仍可接收画面。
 - **跨端剪贴板同步（纯 USB）**：零额外系统权限（基于 `NSPasteboard.general`）。流式链路协商 `kInputCapClipboardSync (0x0080)` 且「设置 → 通用 → 跨端剪贴板同步（纯 USB）」开启时自动同步 UTF-8 纯文本（上限 64 KB / 65,536 字节，带 1500 ms FNV-1a 防回环抑制，无符合条件的连接时零空闲轮询）。
+- **虚拟麦克风插件（纯 USB 上行，可选）**：应用内置双架构（`arm64 + x86_64`）无外部依赖 AudioServerPlugIn `DeskMateVirtualMic.driver`（设备名「桌伴副屏麦克风 (DeskMate Mic)」，48 kHz 1/2ch）。首次在侧边栏开启设备麦克风时引导一键管理员安装至 `/Library/Audio/Plug-Ins/HAL/`（同步清除 quarantine、设 `root:wheel`、ad-hoc 签名并平滑重启 `coreaudiod`），设置页支持一键卸载。
+- **屏幕排列记忆、插线自动连接与 Display P3**：按设备持久化锚点显示器与精确相对偏移 `(dx, dy)`，在画布或系统显示设置调整后自动回写，重连/唤醒自动贴边恢复；设置页支持「插入设备时自动连接」全局开关与单设备「设为仅手动连接」；响应 `SetColorProfile (0x1A)` 在 `ITU_R_709_2` 与 `P3_D65` 间切换编码色彩空间。
 
 ## 已知限制
 

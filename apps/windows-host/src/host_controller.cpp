@@ -103,7 +103,11 @@ HostController::HostController(HostOptions options, std::string settings_path)
 
   startup_status_ = startup_manager_.current_status();
   {
+    const auto vm_status = VirtualMicOutput::probe_vbcable();
     std::lock_guard lock(mutex_);
+    vbcable_installed_ = vm_status.installed;
+    vbcable_device_name_ = vm_status.device_name;
+    vbcable_status_detail_ = vm_status.detail;
     refresh_monitors_locked();
     if (!prefs.preferred_monitor_name.empty()) {
       for (const auto& m : monitors_) {
@@ -242,6 +246,8 @@ void HostController::start_service_internal() {
 
 void HostController::stop_service_internal() {
   stop_audio_capture();
+  active_mic_link_id_.store(0, std::memory_order_release);
+  virtual_mic_.stop();
   invalidate_vdd_status();
   discovery_stop_.store(true, std::memory_order_release);
   {
@@ -473,6 +479,9 @@ HostUiState HostController::snapshot_ui_state() {
   view.vdd_installed = vdd_status.driver_installed;
   view.vdd_backend_name = vdd_status.backend_name;
   view.vdd_status_detail = vdd_status.detail;
+  view.vbcable_installed = vbcable_installed_;
+  view.vbcable_device_name = vbcable_device_name_;
+  view.vbcable_status_detail = vbcable_status_detail_;
 
   view.service_running = service_running_;
   view.auto_start_service = auto_start_service_;
@@ -753,6 +762,9 @@ HostUiState HostController::snapshot_ui_state() {
     sv.live_bitrate_mbps = ch->live_bitrate_mbps;
     sv.input_event_count = stats.input_events;
     sv.display_id = ch->monitor_display_id;
+    sv.mic_enabled = ch->mic_enabled.load(std::memory_order_acquire);
+    sv.mic_muted = ch->mic_muted.load(std::memory_order_acquire);
+    sv.mic_rms_level = ch->mic_rms_level.load(std::memory_order_acquire);
     sv.error = err;
 
     total_fps += sv.live_fps;

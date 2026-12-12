@@ -1,0 +1,568 @@
+#include "deskmate/windows/virtual_mic.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <cstring>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <audioclient.h>
+#include <avrt.h>
+#include <functiondiscoverykeys_devpkey.h>
+#include <ksmedia.h>
+#include <mmdeviceapi.h>
+#include <objbase.h>
+#include <propsys.h>
+#include <windows.h>
+#endif
+
+namespace deskmate::windows {
+
+namespace {
+
+std::string to_lower_ascii(std::string_view input) {
+  std::string out;
+  out.reserve(input.size());
+  for (const char ch : input) {
+    out.push_back(static_cast<char>(
+        std::tolower(static_cast<unsigned char>(ch))));
+  }
+  return out;
+}
+
+#ifdef _WIN32
+constexpr GUID kMicKsSubtypePcm = {
+    0x00000001, 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}};
+constexpr GUID kMicKsSubtypeIeeeFloat = {
+    0x00000003, 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}};
+
+std::string wide_to_utf8(const wchar_t* wide) {
+  if (wide == nullptr || wide[0] == L'\0') {
+    return {};
+  }
+  const int len = WideCharToMultiByte(CP_UTF8, 0, wide, -1, nullptr, 0,
+                                      nullptr, nullptr);
+  if (len <= 1) {
+    return {};
+  }
+  std::string out(static_cast<std::size_t>(len - 1), '\0');
+  WideCharToMultiByte(CP_UTF8, 0, wide, -1, out.data(), len, nullptr, nullptr);
+  return out;
+}
+
+IMMDevice* find_vbcable_render_device(IMMDeviceEnumerator* enumerator,
+                                      std::string& friendly_name_out) {
+  friendly_name_out.clear();
+  if (enumerator == nullptr) {
+    return nullptr;
+  }
+  IMMDeviceCollection* collection = nullptr;
+  HRESULT hr = enumerator->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE,
+                                              &collection);
+  if (FAILED(hr) || collection == nullptr) {
+    return nullptr;
+  }
+  UINT count = 0;
+  hr = collection->GetCount(&count);
+  IMMDevice* matched = nullptr;
+  if (SUCCEEDED(hr)) {
+    for (UINT i = 0; i < count; ++i) {
+      IMMDevice* dev = nullptr;
+      if (FAILED(collection->Item(i, &dev)) || dev == nullptr) {
+        continue;
+      }
+      IPropertyStore* props = nullptr;
+      if (SUCCEEDED(dev->OpenPropertyStore(STGM_READ, &props)) &&
+          props != nullptr) {
+        PROPVARIANT var_name;
+        PropVariantInit(&var_name);
+        if (SUCCEEDED(props->GetValue(PKEY_Device_FriendlyName, &var_name)) &&
+            var_name.vt == VT_LPWSTR && var_name.pwszVal != nullptr) {
+          const std::string name = wide_to_utf8(var_name.pwszVal);
+          if (is_vbcable_input_name(name)) {
+            friendly_name_out = name;
+            matched = dev;
+            dev = nullptr;
+          }
+        }
+        PropVariantClear(&var_name);
+        props->Release();
+      }
+      if (dev != nullptr) {
+        dev->Release();
+      }
+      if (matched != nullptr) {
+        break;
+      }
+    }
+  }
+  collection->Release();
+  return matched;
+}
+
+bool is_float32_format(const WAVEFORMATEX* fmt) {
+  if (fmt == nullptr) {
+    return false;
+  }
+  if (fmt->wFormatTag == WAVE_FORMAT_IEEE_FLOAT && fmt->wBitsPerSample == 32) {
+    return true;
+  }
+  if (fmt->wFormatTag == WAVE_FORMAT_EXTENSIBLE && fmt->cbSize >= 22) {
+    const auto* ext = reinterpret_cast<const WAVEFORMATEXTENSIBLE*>(fmt);
+    return IsEqualGUID(ext->SubFormat, kMicKsSubtypeIeeeFloat) &&
+           fmt->wBitsPerSample == 32;
+  }
+  return false;
+}
+
+bool is_int16_format(const WAVEFORMATEX* fmt) {
+  if (fmt == nullptr) {
+    return false;
+  }
+  if (fmt->wFormatTag == WAVE_FORMAT_PCM && fmt->wBitsPerSample == 16) {
+    return true;
+  }
+  if (fmt->wFormatTag == WAVE_FORMAT_EXTENSIBLE && fmt->cbSize >= 22) {
+    const auto* ext = reinterpret_cast<const WAVEFORMATEXTENSIBLE*>(fmt);
+    return IsEqualGUID(ext->SubFormat, kMicKsSubtypePcm) &&
+           fmt->wBitsPerSample == 16;
+  }
+  return false;
+}
+#endif
+
+}  // namespace
+
+bool is_vbcable_input_name(std::string_view friendly_name) noexcept {
+  if (friendly_name.empty()) {
+    return false;
+  }
+  const std::string lower = to_lower_ascii(friendly_name);
+  if (lower.find("cable input") != std::string::npos) {
+    return true;
+  }
+  if (lower.find("vb-audio virtual cable") != std::string::npos &&
+      lower.find("output") == std::string::npos) {
+    return true;
+  }
+  return false;
+}
+
+VirtualMicRingBuffer::VirtualMicRingBuffer() : buffer_(kCapacityFrames, 0.0F) {}
+
+float VirtualMicRingBuffer::push_pcm_s16(const std::uint8_t* pcm_bytes,
+                                         std::size_t byte_count,
+                                         std::uint8_t channels,
+                                         bool muted) noexcept {
+  if (pcm_bytes == nullptr || byte_count < 2) {
+    return 0.0F;
+  }
+  const std::size_t ch = (channels >= 2) ? 2U : 1U;
+  const std::size_t frame_bytes = ch * sizeof(std::int16_t);
+  const std::size_t frames = byte_count / frame_bytes;
+  if (frames == 0) {
+    return 0.0F;
+  }
+
+  double sum_sq = 0.0;
+  std::lock_guard lock(mutex_);
+  for (std::size_t i = 0; i < frames; ++i) {
+    float sample = 0.0F;
+    if (!muted) {
+      std::int16_t s0 = 0;
+      std::memcpy(&s0, pcm_bytes + i * frame_bytes, sizeof(std::int16_t));
+      if (ch == 2) {
+        std::int16_t s1 = 0;
+        std::memcpy(&s1, pcm_bytes + i * frame_bytes + sizeof(std::int16_t),
+                    sizeof(std::int16_t));
+        sample = (static_cast<float>(s0) + static_cast<float>(s1)) /
+                 (2.0F * 32768.0F);
+      } else {
+        sample = static_cast<float>(s0) / 32768.0F;
+      }
+      sample = std::clamp(sample, -1.0F, 1.0F);
+      sum_sq += static_cast<double>(sample) * static_cast<double>(sample);
+    }
+    if (count_ >= kMaxBufferedFrames) {
+      // Drop oldest sample to keep latency bounded.
+      read_pos_ = (read_pos_ + 1) % kCapacityFrames;
+      --count_;
+    }
+    buffer_[write_pos_] = sample;
+    write_pos_ = (write_pos_ + 1) % kCapacityFrames;
+    ++count_;
+  }
+  if (muted) {
+    return 0.0F;
+  }
+  const float rms =
+      static_cast<float>(std::sqrt(sum_sq / static_cast<double>(frames)));
+  return std::clamp(rms, 0.0F, 1.0F);
+}
+
+std::size_t VirtualMicRingBuffer::pop_frames(
+    float* out, std::size_t frame_count, std::uint16_t out_channels) noexcept {
+  if (out == nullptr || frame_count == 0 || out_channels == 0) {
+    return 0;
+  }
+  std::lock_guard lock(mutex_);
+  const std::size_t to_read = std::min(frame_count, count_);
+  for (std::size_t i = 0; i < to_read; ++i) {
+    const float sample = buffer_[read_pos_];
+    read_pos_ = (read_pos_ + 1) % kCapacityFrames;
+    for (std::uint16_t c = 0; c < out_channels; ++c) {
+      out[i * out_channels + c] = sample;
+    }
+  }
+  count_ -= to_read;
+  if (to_read < frame_count) {
+    const std::size_t silent_samples =
+        (frame_count - to_read) * static_cast<std::size_t>(out_channels);
+    std::fill_n(out + to_read * static_cast<std::size_t>(out_channels),
+                silent_samples, 0.0F);
+  }
+  return to_read;
+}
+
+void VirtualMicRingBuffer::clear() noexcept {
+  std::lock_guard lock(mutex_);
+  read_pos_ = 0;
+  write_pos_ = 0;
+  count_ = 0;
+}
+
+std::size_t VirtualMicRingBuffer::available_frames() const noexcept {
+  std::lock_guard lock(mutex_);
+  return count_;
+}
+
+VirtualMicOutput::VirtualMicOutput() = default;
+
+VirtualMicOutput::~VirtualMicOutput() { stop(); }
+
+float VirtualMicOutput::write_pcm_s16(const std::uint8_t* pcm_bytes,
+                                      std::size_t byte_count,
+                                      std::uint8_t channels,
+                                      bool muted) noexcept {
+  return ring_.push_pcm_s16(pcm_bytes, byte_count, channels, muted);
+}
+
+void VirtualMicOutput::silence() noexcept { ring_.clear(); }
+
+std::string VirtualMicOutput::active_device_name() const {
+  std::lock_guard lock(info_mutex_);
+  return active_device_name_;
+}
+
+#ifdef _WIN32
+
+VirtualMicStatus VirtualMicOutput::probe_vbcable() {
+  VirtualMicStatus status;
+  const HRESULT co_hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+  const bool com_init = SUCCEEDED(co_hr);
+  IMMDeviceEnumerator* enumerator = nullptr;
+  const HRESULT hr = CoCreateInstance(
+      __uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+      __uuidof(IMMDeviceEnumerator), reinterpret_cast<void**>(&enumerator));
+  if (SUCCEEDED(hr) && enumerator != nullptr) {
+    std::string name;
+    IMMDevice* dev = find_vbcable_render_device(enumerator, name);
+    if (dev != nullptr) {
+      status.installed = true;
+      status.device_name = name;
+      status.detail = "已检测到 " + name + "，开启设备麦克风后系统录音端请选择 CABLE Output";
+      dev->Release();
+    } else {
+      status.detail =
+          "未检测到 VB-Cable（CABLE Input）。安装免费 VB-Cable 驱动后即可将平板作为电脑麦克风使用。";
+    }
+    enumerator->Release();
+  } else {
+    status.detail = "无法初始化 WASAPI 设备枚举器。";
+  }
+  if (com_init) {
+    CoUninitialize();
+  }
+  return status;
+}
+
+bool VirtualMicOutput::start(std::string* error_out) {
+  std::lock_guard lock(lifecycle_mutex_);
+  if (running_.load(std::memory_order_acquire)) {
+    return true;
+  }
+  const auto status = probe_vbcable();
+  if (!status.installed) {
+    if (error_out != nullptr) {
+      *error_out = status.detail;
+    }
+    return false;
+  }
+  {
+    std::lock_guard ilock(info_mutex_);
+    active_device_name_ = status.device_name;
+  }
+
+  stop_requested_.store(true, std::memory_order_release);
+  if (stop_event_ != nullptr) {
+    SetEvent(static_cast<HANDLE>(stop_event_));
+  }
+  if (worker_.joinable()) {
+    worker_.join();
+  }
+  if (stop_event_ != nullptr) {
+    CloseHandle(static_cast<HANDLE>(stop_event_));
+    stop_event_ = nullptr;
+  }
+
+  stop_event_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+  if (stop_event_ == nullptr) {
+    if (error_out != nullptr) {
+      *error_out = "无法创建虚拟麦克风停止事件。";
+    }
+    return false;
+  }
+
+  ring_.clear();
+  stop_requested_.store(false, std::memory_order_release);
+  running_.store(true, std::memory_order_release);
+  worker_ = std::thread([this]() { worker_loop(); });
+  return true;
+}
+
+void VirtualMicOutput::stop() {
+  std::lock_guard lock(lifecycle_mutex_);
+  stop_requested_.store(true, std::memory_order_release);
+  if (stop_event_ != nullptr) {
+    SetEvent(static_cast<HANDLE>(stop_event_));
+  }
+  if (worker_.joinable()) {
+    worker_.join();
+  }
+  if (stop_event_ != nullptr) {
+    CloseHandle(static_cast<HANDLE>(stop_event_));
+    stop_event_ = nullptr;
+  }
+  ring_.clear();
+  running_.store(false, std::memory_order_release);
+}
+
+void VirtualMicOutput::worker_loop() {
+  const HRESULT co_hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+  const bool com_init = SUCCEEDED(co_hr);
+
+  DWORD task_index = 0;
+  HANDLE avrt_handle = AvSetMmThreadCharacteristicsW(L"Pro Audio", &task_index);
+
+  std::vector<float> float_scratch;
+
+  while (!stop_requested_.load(std::memory_order_acquire)) {
+    IMMDeviceEnumerator* enumerator = nullptr;
+    HRESULT hr = CoCreateInstance(
+        __uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+        __uuidof(IMMDeviceEnumerator), reinterpret_cast<void**>(&enumerator));
+    if (FAILED(hr) || enumerator == nullptr) {
+      break;
+    }
+
+    std::string device_name;
+    IMMDevice* device = find_vbcable_render_device(enumerator, device_name);
+    if (device == nullptr) {
+      enumerator->Release();
+      break;
+    }
+    {
+      std::lock_guard ilock(info_mutex_);
+      active_device_name_ = device_name;
+    }
+
+    IAudioClient* audio_client = nullptr;
+    hr = device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
+                          reinterpret_cast<void**>(&audio_client));
+    device->Release();
+    if (FAILED(hr) || audio_client == nullptr) {
+      enumerator->Release();
+      break;
+    }
+
+    // Prefer 48 kHz 2ch IEEE float with WASAPI auto-conversion so VB-Cable's
+    // configured sample rate (44.1 / 48 / 96 kHz) is handled seamlessly.
+    WAVEFORMATEX preferred{};
+    preferred.wFormatTag = WAVE_FORMAT_IEEE_FLOAT;
+    preferred.nChannels = 2;
+    preferred.nSamplesPerSec = VirtualMicRingBuffer::kSampleRateHz;
+    preferred.wBitsPerSample = 32;
+    preferred.nBlockAlign =
+        static_cast<WORD>(preferred.nChannels * (preferred.wBitsPerSample / 8));
+    preferred.nAvgBytesPerSec =
+        preferred.nSamplesPerSec * preferred.nBlockAlign;
+    preferred.cbSize = 0;
+
+    constexpr REFERENCE_TIME kBufferDuration100Ns = 400000;  // 40 ms
+    WAVEFORMATEX* active_fmt = &preferred;
+    WAVEFORMATEX* mix_fmt = nullptr;
+    hr = audio_client->Initialize(
+        AUDCLNT_SHAREMODE_SHARED,
+        AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM |
+            AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+        kBufferDuration100Ns, 0, &preferred, nullptr);
+    if (FAILED(hr)) {
+      if (SUCCEEDED(audio_client->GetMixFormat(&mix_fmt)) &&
+          mix_fmt != nullptr) {
+        active_fmt = mix_fmt;
+        hr = audio_client->Initialize(AUDCLNT_SHAREMODE_SHARED, 0,
+                                      kBufferDuration100Ns, 0, mix_fmt,
+                                      nullptr);
+      }
+    }
+    if (FAILED(hr)) {
+      if (mix_fmt != nullptr) CoTaskMemFree(mix_fmt);
+      audio_client->Release();
+      enumerator->Release();
+      break;
+    }
+
+    const bool use_float32 = is_float32_format(active_fmt);
+    const bool use_int16 = !use_float32 && is_int16_format(active_fmt);
+    const std::uint16_t out_channels =
+        active_fmt->nChannels > 0 ? active_fmt->nChannels : 2;
+    UINT32 buffer_frames = 0;
+    hr = audio_client->GetBufferSize(&buffer_frames);
+    IAudioRenderClient* render_client = nullptr;
+    if (SUCCEEDED(hr)) {
+      hr = audio_client->GetService(__uuidof(IAudioRenderClient),
+                                    reinterpret_cast<void**>(&render_client));
+    }
+    if (FAILED(hr) || render_client == nullptr || buffer_frames == 0 ||
+        (!use_float32 && !use_int16)) {
+      if (render_client != nullptr) render_client->Release();
+      if (mix_fmt != nullptr) CoTaskMemFree(mix_fmt);
+      audio_client->Release();
+      enumerator->Release();
+      break;
+    }
+
+    // Pre-fill initial buffer with silence before starting.
+    BYTE* init_buf = nullptr;
+    if (SUCCEEDED(render_client->GetBuffer(buffer_frames, &init_buf)) &&
+        init_buf != nullptr) {
+      std::memset(init_buf, 0,
+                  static_cast<std::size_t>(buffer_frames) *
+                      active_fmt->nBlockAlign);
+      render_client->ReleaseBuffer(buffer_frames, AUDCLNT_BUFFERFLAGS_SILENT);
+    }
+
+    hr = audio_client->Start();
+    if (FAILED(hr)) {
+      render_client->Release();
+      if (mix_fmt != nullptr) CoTaskMemFree(mix_fmt);
+      audio_client->Release();
+      enumerator->Release();
+      break;
+    }
+
+    bool invalidated = false;
+    while (!stop_requested_.load(std::memory_order_acquire)) {
+      UINT32 padding = 0;
+      hr = audio_client->GetCurrentPadding(&padding);
+      if (hr == AUDCLNT_E_DEVICE_INVALIDATED ||
+          hr == AUDCLNT_E_SERVICE_NOT_RUNNING) {
+        invalidated = true;
+        break;
+      }
+      if (FAILED(hr)) {
+        break;
+      }
+      const UINT32 avail =
+          (buffer_frames > padding) ? (buffer_frames - padding) : 0;
+      if (avail > 0) {
+        BYTE* dst = nullptr;
+        hr = render_client->GetBuffer(avail, &dst);
+        if (hr == AUDCLNT_E_DEVICE_INVALIDATED ||
+            hr == AUDCLNT_E_SERVICE_NOT_RUNNING) {
+          invalidated = true;
+          break;
+        }
+        if (SUCCEEDED(hr) && dst != nullptr) {
+          float_scratch.resize(static_cast<std::size_t>(avail) * out_channels);
+          const std::size_t popped =
+              ring_.pop_frames(float_scratch.data(), avail, out_channels);
+          if (popped == 0) {
+            std::memset(dst, 0,
+                        static_cast<std::size_t>(avail) *
+                            active_fmt->nBlockAlign);
+            render_client->ReleaseBuffer(avail, AUDCLNT_BUFFERFLAGS_SILENT);
+          } else if (use_float32) {
+            std::memcpy(dst, float_scratch.data(),
+                        float_scratch.size() * sizeof(float));
+            render_client->ReleaseBuffer(avail, 0);
+          } else {
+            auto* out_s16 = reinterpret_cast<std::int16_t*>(dst);
+            for (std::size_t i = 0; i < float_scratch.size(); ++i) {
+              const float clamped = std::clamp(float_scratch[i], -1.0F, 1.0F);
+              out_s16[i] = static_cast<std::int16_t>(
+                  std::lrintf(clamped * 32767.0F));
+            }
+            render_client->ReleaseBuffer(avail, 0);
+          }
+        }
+      }
+      if (WaitForSingleObject(static_cast<HANDLE>(stop_event_), 5) ==
+          WAIT_OBJECT_0) {
+        break;
+      }
+    }
+
+    audio_client->Stop();
+    render_client->Release();
+    if (mix_fmt != nullptr) CoTaskMemFree(mix_fmt);
+    audio_client->Release();
+    enumerator->Release();
+
+    if (invalidated && !stop_requested_.load(std::memory_order_acquire)) {
+      WaitForSingleObject(static_cast<HANDLE>(stop_event_), 250);
+      continue;
+    }
+    break;
+  }
+
+  if (avrt_handle != nullptr) {
+    AvRevertMmThreadCharacteristics(avrt_handle);
+  }
+  if (com_init) {
+    CoUninitialize();
+  }
+  running_.store(false, std::memory_order_release);
+}
+
+#else
+
+VirtualMicStatus VirtualMicOutput::probe_vbcable() {
+  VirtualMicStatus status;
+  status.installed = false;
+  status.detail = "当前平台不支持 Windows VB-Cable。";
+  return status;
+}
+
+bool VirtualMicOutput::start(std::string* error_out) {
+  std::lock_guard lock(lifecycle_mutex_);
+  (void)error_out;
+  ring_.clear();
+  running_.store(true, std::memory_order_release);
+  return true;
+}
+
+void VirtualMicOutput::stop() {
+  std::lock_guard lock(lifecycle_mutex_);
+  ring_.clear();
+  running_.store(false, std::memory_order_release);
+}
+
+void VirtualMicOutput::worker_loop() {}
+
+#endif
+
+}  // namespace deskmate::windows

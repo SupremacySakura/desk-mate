@@ -1,6 +1,7 @@
 #pragma once
 
 #include "DMBridge.h"
+#include "DeskMateMicShm.hpp"
 
 #include "deskmate/clock.hpp"
 #include "deskmate/platform/clipboard_sync.hpp"
@@ -350,6 +351,12 @@ struct DeviceLink : public std::enable_shared_from_this<DeviceLink> {
   std::atomic<std::uint64_t> cached_quality_revision{0};
   std::atomic<std::int32_t> cached_color_profile_mode{0};
   std::atomic<std::uint64_t> cached_color_profile_revision{0};
+  std::atomic<bool> mic_enabled{false};
+  std::atomic<bool> mic_muted{false};
+  std::atomic<bool> mic_permission_denied{false};
+  std::atomic<bool> mic_aec_ns_enabled{false};
+  std::atomic<float> mic_rms_level{0.0F};
+  std::atomic<std::uint64_t> mic_last_frame_ns{0};
   std::uint32_t next_config_id{0};
 
   std::atomic<int32_t> last_dispatched_capture_intent{0};
@@ -492,7 +499,12 @@ struct DMBridge {
           deskmate::protocol::kInputCapStylusPen |
           deskmate::protocol::kInputCapClipboardSync |
           deskmate::protocol::kInputCapCanvasNativeTouch |
-          deskmate::protocol::kInputCapColorProfile};
+          deskmate::protocol::kInputCapColorProfile |
+          deskmate::protocol::kInputCapMicUplink};
+
+  std::mutex virtual_mic_mutex;
+  deskmate::macos_mic::SharedMicRing virtual_mic_shm;
+  std::atomic<std::uint64_t> active_mic_link_id{0};
 
   DMLogCallback log_callback = nullptr;
   void *log_context = nullptr;

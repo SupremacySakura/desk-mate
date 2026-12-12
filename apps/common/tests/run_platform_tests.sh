@@ -58,6 +58,7 @@ build "$BUILD/windows-contract-tests" \
   "$ROOT/apps/windows-host/src/trackpad_engine.cpp" \
   "$ROOT/apps/windows-host/src/usb_onboarding.cpp" \
   "$ROOT/apps/windows-host/src/virtual_display.cpp" \
+  "$ROOT/apps/windows-host/src/virtual_mic.cpp" \
   "$ROOT/apps/windows-host/src/updater.cpp" \
   "${COMMON_SOURCES[@]}" "${CORE_SOURCES[@]}"
 
@@ -68,6 +69,7 @@ build "$BUILD/windows-host-smoke" \
   "$ROOT/apps/windows-host/src/main.cpp" \
   "$ROOT/apps/windows-host/src/aoa_links.cpp" \
   "$ROOT/apps/windows-host/src/audio_capture.cpp" \
+  "$ROOT/apps/windows-host/src/virtual_mic.cpp" \
   "$ROOT/apps/windows-host/src/color_convert.cpp" \
   "$ROOT/apps/windows-host/src/capture_encoder.cpp" \
   "$ROOT/apps/windows-host/src/capture_encoder_common.cpp" \

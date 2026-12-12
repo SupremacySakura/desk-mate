@@ -162,6 +162,23 @@ extension AppController {
                 channel.effectiveColorSpace = resolved
                 _ = dm_bridge_send_color_profile_ack_for_link(bridge, channel.linkID, resolved.rawValue)
             }
+            var micEnabledRaw: Int32 = 0
+            var micMutedRaw: Int32 = 0
+            var micDeniedRaw: Int32 = 0
+            var micRmsRaw: Float = 0.0
+            if dm_bridge_link_mic_state(bridge, channel.linkID, &micEnabledRaw, &micMutedRaw, &micDeniedRaw, &micRmsRaw) != 0 {
+                channel.micEnabled = micEnabledRaw != 0
+                channel.micMuted = micMutedRaw != 0
+                channel.micRmsLevel = micRmsRaw
+                if micDeniedRaw != 0 {
+                    if !channel.micPermissionDenied {
+                        channel.micPermissionDenied = true
+                        showClipboardToast("设备端未授予麦克风权限，已自动关闭", isWarning: true)
+                    }
+                } else {
+                    channel.micPermissionDenied = false
+                }
+            }
             let liveMode = snap.workMode ?? dm_bridge_link_work_mode(bridge, channel.linkID)
             if liveMode != channel.workMode {
                 let prevMode = channel.workMode
@@ -284,6 +301,9 @@ extension AppController {
                 qualityPreset: channel.qualityPreset,
                 maxBitrateMbps: channel.maxBitrateMbps,
                 effectiveColorSpaceLabel: channel.capture?.activeColorSpace.displayLabel ?? channel.effectiveColorSpace.displayLabel,
+                micEnabled: channel.micEnabled,
+                micMuted: channel.micMuted,
+                micRmsLevel: channel.micRmsLevel,
                 liveFps: channel.liveFps,
                 liveBitrateMbps: channel.liveBitrateMbps,
                 inputEventCount: Int(channel.inputEvents),
@@ -306,6 +326,9 @@ extension AppController {
         view.audioMuteHost = audioMuteHost
         view.audioActive = audioPipeline?.isRunning ?? false
         view.audioError = audioError
+        view.virtualMicDriverInstalled = VirtualMicManager.isDriverInstalled()
+        view.virtualMicBusy = virtualMicBusy
+        view.virtualMicStatusMessage = virtualMicStatusMessage
         view.touchInputMode = touchInputMode
         view.touchCapability = touchCapability
         view.autoVirtualDisplay = autoVirtualDisplay
@@ -544,8 +567,8 @@ extension AppController {
         windowModel.state.hostName.withCString { dm_bridge_set_host_name(bridge, $0) }
         let hidTrackpadAvailable = InputInjector.hasVirtualTrackpadHID
         let trackpadBackend: UInt8 = hidTrackpadAvailable ? 1 : 2
-        // 0x00FF (Keyboard..ClipboardSync) | 0x0100 (kInputCapCanvasNativeTouch) | 0x0200 (kInputCapColorProfile)
-        let hostInputCapabilities: UInt16 = 0x03FF
+        // 0x00FF (Keyboard..ClipboardSync) | 0x0100 (CanvasNativeTouch) | 0x0200 (ColorProfile) | 0x0400 (MicUplink)
+        let hostInputCapabilities: UInt16 = 0x07FF
         dm_bridge_set_host_capabilities(bridge, 1, trackpadBackend, hostInputCapabilities)
         dm_bridge_set_mirror_available(bridge, DisplayInventory.physicalDisplays().isEmpty ? 0 : 1)
         dm_bridge_set_log(bridge, { message, _ in

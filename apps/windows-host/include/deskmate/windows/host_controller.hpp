@@ -11,6 +11,7 @@
 #include "deskmate/windows/touchbar_coordinator.hpp"
 #include "deskmate/windows/updater.hpp"
 #include "deskmate/windows/virtual_display.hpp"
+#include "deskmate/windows/virtual_mic.hpp"
 
 #include <atomic>
 #include <condition_variable>
@@ -63,6 +64,8 @@ class HostController {
   void handle_remote_clipboard_text(const std::string& utf8);
   void set_audio_device_enabled(const std::string& device_id, bool enabled);
   void set_audio_mute_host(bool muted);
+  void toggle_link_mic(std::uint64_t link_id);
+  void refresh_virtual_mic_driver();
   void set_touch_input_mode(TouchInputMode mode);
   void set_auto_virtual_display(bool enabled);
   void choose_monitor(std::uintptr_t handle);
@@ -181,6 +184,10 @@ class HostController {
     // Written under wake_mutex and also polled by the link worker; keeping it
     // atomic removes the unlocked store that used to swallow a fresh wake.
     std::atomic<bool> wakeup{false};
+    std::atomic<bool> mic_enabled{false};
+    std::atomic<bool> mic_muted{false};
+    std::atomic<float> mic_rms_level{0.0F};
+
     std::atomic<bool> stop_requested{false};
     std::atomic<bool> disconnect_requested{false};
     std::atomic<bool> reconnect_requested{false};
@@ -258,6 +265,11 @@ class HostController {
   bool audio_active_{false};
   std::string audio_error_;
   std::unique_ptr<AudioCapture> audio_capture_;
+  VirtualMicOutput virtual_mic_;
+  std::atomic<std::uint64_t> active_mic_link_id_{0};
+  bool vbcable_installed_{false};
+  std::string vbcable_device_name_;
+  std::string vbcable_status_detail_;
   TouchBarCoordinator touch_bar_;
   TouchInputMode touch_mode_{TouchInputMode::CompatibleGestures};
   std::atomic<TouchInputMode> touch_mode_atomic_{

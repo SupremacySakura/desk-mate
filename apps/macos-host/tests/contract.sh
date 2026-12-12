@@ -97,4 +97,18 @@ grep -q 'waiting for the tablet to allow the USB accessory' <<<"$binary_strings"
   || fail "missing the consent-dialog hint in the state log"
 echo "PASS AOA teardown and diagnostics"
 
+MIC_DRIVER="$APP/Contents/Library/Audio/Plug-Ins/HAL/DeskMateVirtualMic.driver"
+MIC_BIN="$MIC_DRIVER/Contents/MacOS/DeskMateVirtualMic"
+MIC_PLIST="$MIC_DRIVER/Contents/Info.plist"
+[[ -f "$MIC_BIN" ]] || fail "missing bundled DeskMateVirtualMic.driver binary"
+[[ -f "$MIC_PLIST" ]] || fail "missing bundled DeskMateVirtualMic.driver Info.plist"
+mic_archs="$(lipo -archs "$MIC_BIN")"
+grep -qw 'arm64' <<<"$mic_archs" || fail "DeskMateVirtualMic missing arm64 slice: $mic_archs"
+grep -qw 'x86_64' <<<"$mic_archs" || fail "DeskMateVirtualMic missing x86_64 slice: $mic_archs"
+non_sys_deps="$(otool -L "$MIC_BIN" | grep -E '^[[:space:]]+/' | awk '{print $1}' | grep -Ev '^(/System/Library/|/usr/lib/)' || true)"
+[[ -z "$non_sys_deps" ]] || fail "DeskMateVirtualMic has non-system dylib dependencies: $non_sys_deps"
+/usr/libexec/PlistBuddy -c 'Print :CFPlugInFactories:A9F1C2D4-7B83-4E2A-9D51-6C3E8F1A2B40' "$MIC_PLIST" | grep -qx 'DeskMateVirtualMicFactory' \
+  || fail "DeskMateVirtualMic Info.plist missing factory entry"
+echo "PASS bundled DeskMateVirtualMic.driver (universal arm64 + x86_64, zero external dylibs)"
+
 echo "all host contract checks passed"

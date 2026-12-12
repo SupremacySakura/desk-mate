@@ -197,6 +197,9 @@ struct ActiveSessionView {
   double live_bitrate_mbps{};
   std::uint64_t input_event_count{};
   std::uint32_t display_id{};
+  bool mic_enabled{false};
+  bool mic_muted{false};
+  float mic_rms_level{0.0F};
   std::string error;
 };
 
@@ -301,6 +304,9 @@ struct HostUiState {
   bool mirroring_primary{false};
   std::string vdd_backend_name;
   std::string vdd_status_detail;
+  bool vbcable_installed{false};
+  std::string vbcable_device_name;
+  std::string vbcable_status_detail;
   bool can_retry{false};
   std::string fault_kind{"none"};
   std::string fault_title;

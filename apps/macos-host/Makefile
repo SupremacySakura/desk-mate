@@ -26,6 +26,11 @@ OBJC_OBJECT := $(OBJ_DIR)/DMVirtualDisplay.o
 HID_OBJC_OBJECT := $(OBJ_DIR)/DMVirtualHID.o
 MR_ADAPTER_DYLIB := $(OBJ_DIR)/libDMMediaRemoteAdapter.dylib
 MR_ADAPTER_SCRIPT := $(ROOT)/Resources/dm-mediaremote-adapter.pl
+VIRTUAL_MIC_DRIVER := $(BUILD_DIR)/DeskMateVirtualMic.driver
+VIRTUAL_MIC_BIN := $(VIRTUAL_MIC_DRIVER)/Contents/MacOS/DeskMateVirtualMic
+VIRTUAL_MIC_SRC := $(ROOT)/AudioDriver/DeskMateVirtualMic.cpp
+VIRTUAL_MIC_SHM := $(ROOT)/AudioDriver/DeskMateMicShm.hpp
+VIRTUAL_MIC_PLIST := $(ROOT)/AudioDriver/Info.plist
 USB_BYTE_IO_TEST := $(OBJ_DIR)/usb-byte-io-test
 TRACKPAD_KEYBOARD_TEST := $(OBJ_DIR)/trackpad-keyboard-test
 PEN_INPUT_TEST := $(OBJ_DIR)/pen-input-test
@@ -58,7 +63,7 @@ FRAMEWORKS := \
 	-framework ApplicationServices \
 	-framework ServiceManagement
 
-CORE_INCLUDES := -I$(REPO)/core/include -I$(REPO)/apps/common/include -I$(ROOT)/include -I$(ROOT)/Sources/include \
+CORE_INCLUDES := -I$(REPO)/core/include -I$(REPO)/apps/common/include -I$(ROOT)/include -I$(ROOT)/Sources/include -I$(ROOT)/AudioDriver \
 	-I$(LIBUSB_PREFIX)/include
 CORE_FLAGS := -std=c++20 -Wall -Wextra -Wpedantic -Wno-deprecated-enum-enum-conversion \
 	-O2 -arch $(ARCH) -mmacosx-version-min=$(MIN_MACOS_VERSION) -isysroot $(SDK) $(CORE_INCLUDES)
@@ -144,9 +149,25 @@ $(MR_ADAPTER_DYLIB): $(ROOT)/Sources/DMMediaRemoteAdapter.m | $(OBJ_DIR)
 		"$<" \
 		-o "$@"
 
-build: $(CORE_OBJECTS) $(APP_COMMON_OBJECTS) $(BRIDGE_OBJECTS) $(OBJC_OBJECT) $(HID_OBJC_OBJECT) $(MR_ADAPTER_DYLIB) $(MR_ADAPTER_SCRIPT) $(ROOT)/Resources/AppIcon.icns $(GLYPH_SOURCES) | $(BUILD_DIR) $(MODULE_CACHE)
+$(VIRTUAL_MIC_BIN): $(VIRTUAL_MIC_SRC) $(VIRTUAL_MIC_SHM) $(VIRTUAL_MIC_PLIST) | $(BUILD_DIR)
+	@printf 'Building %s (universal arm64 + x86_64)\n' "$(VIRTUAL_MIC_DRIVER)"
+	@rm -rf "$(VIRTUAL_MIC_DRIVER)"
+	@mkdir -p "$(VIRTUAL_MIC_DRIVER)/Contents/MacOS"
+	@cp "$(VIRTUAL_MIC_PLIST)" "$(VIRTUAL_MIC_DRIVER)/Contents/Info.plist"
+	@xcrun --sdk macosx clang++ \
+		-std=c++20 -Wall -Wextra -O2 -bundle \
+		-arch arm64 -arch x86_64 \
+		-mmacosx-version-min=$(MIN_MACOS_VERSION) \
+		-isysroot "$(SDK)" \
+		-I"$(ROOT)/AudioDriver" \
+		-framework CoreFoundation \
+		"$(VIRTUAL_MIC_SRC)" \
+		-o "$(VIRTUAL_MIC_BIN)"
+
+build: $(CORE_OBJECTS) $(APP_COMMON_OBJECTS) $(BRIDGE_OBJECTS) $(OBJC_OBJECT) $(HID_OBJC_OBJECT) $(MR_ADAPTER_DYLIB) $(MR_ADAPTER_SCRIPT) $(VIRTUAL_MIC_BIN) $(ROOT)/Resources/AppIcon.icns $(GLYPH_SOURCES) | $(BUILD_DIR) $(MODULE_CACHE)
 	@rm -rf "$(APP)"
-	@mkdir -p "$(APP)/Contents/MacOS" "$(APP)/Contents/Frameworks" "$(APP)/Contents/Resources/icons"
+	@mkdir -p "$(APP)/Contents/MacOS" "$(APP)/Contents/Frameworks" "$(APP)/Contents/Resources/icons" "$(APP)/Contents/Library/Audio/Plug-Ins/HAL"
+	@cp -R "$(VIRTUAL_MIC_DRIVER)" "$(APP)/Contents/Library/Audio/Plug-Ins/HAL/DeskMateVirtualMic.driver"
 	@cp "$(ROOT)/Info.plist" "$(APP)/Contents/Info.plist"
 	@cp "$(ROOT)/Resources/AppIcon.icns" "$(APP)/Contents/Resources/AppIcon.icns"
 	@cp "$(REPO)/shared/icons/svg/"*.svg "$(APP)/Contents/Resources/icons/"

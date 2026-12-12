@@ -52,6 +52,13 @@ void HostController::reap_finished_channels() {
     if (ch->injector != nullptr) {
       ch->injector->reset();
     }
+    if (active_mic_link_id_.load(std::memory_order_acquire) == ch->link_id) {
+      active_mic_link_id_.store(0, std::memory_order_release);
+      virtual_mic_.stop();
+    }
+    ch->mic_enabled.store(false, std::memory_order_release);
+    ch->mic_muted.store(false, std::memory_order_release);
+    ch->mic_rms_level.store(0.0F, std::memory_order_release);
     touch_bar_.on_link_disconnected(ch->link_id);
   }
   update_power_assertion();
@@ -680,6 +687,13 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
         std::lock_guard ilock(ch->injector_mutex);
         ch->injector->reset();
       }
+      if (active_mic_link_id_.load(std::memory_order_acquire) == ch->link_id) {
+        active_mic_link_id_.store(0, std::memory_order_release);
+        virtual_mic_.stop();
+      }
+      ch->mic_enabled.store(false, std::memory_order_release);
+      ch->mic_muted.store(false, std::memory_order_release);
+      ch->mic_rms_level.store(0.0F, std::memory_order_release);
       touch_bar_.on_link_disconnected(ch->link_id);
       ch->session->enter_standby();
       {
@@ -1040,6 +1054,55 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
           clipboard_sync_enabled_.load(std::memory_order_acquire)) {
         for (const auto& clip : clip_batch) {
           handle_remote_clipboard_text(clip.text);
+        }
+      }
+
+      const auto mic_msgs = ch->session->take_mic_control_messages();
+      for (const auto& msg : mic_msgs) {
+        if ((msg.flags & deskmate::protocol::kMicControlFlagPermissionDenied) != 0) {
+          ch->mic_enabled.store(false, std::memory_order_release);
+          ch->mic_muted.store(false, std::memory_order_release);
+          ch->mic_rms_level.store(0.0F, std::memory_order_release);
+          if (active_mic_link_id_.load(std::memory_order_acquire) == ch->link_id) {
+            active_mic_link_id_.store(0, std::memory_order_release);
+            virtual_mic_.stop();
+          }
+          show_clipboard_toast("设备端未授予麦克风权限，请在设备上允许后重试", true);
+          append_log("[link " + std::to_string(ch->link_id) + "] 设备端拒绝麦克风权限，已复位开关");
+        } else if (msg.command == deskmate::protocol::MicControlCommand::Mute) {
+          ch->mic_muted.store(true, std::memory_order_release);
+          ch->mic_rms_level.store(0.0F, std::memory_order_release);
+          if (active_mic_link_id_.load(std::memory_order_acquire) == ch->link_id) {
+            virtual_mic_.silence();
+          }
+        } else if (msg.command == deskmate::protocol::MicControlCommand::Unmute) {
+          ch->mic_muted.store(false, std::memory_order_release);
+        } else if (msg.command == deskmate::protocol::MicControlCommand::Stop) {
+          ch->mic_enabled.store(false, std::memory_order_release);
+          ch->mic_muted.store(false, std::memory_order_release);
+          ch->mic_rms_level.store(0.0F, std::memory_order_release);
+          if (active_mic_link_id_.load(std::memory_order_acquire) == ch->link_id) {
+            active_mic_link_id_.store(0, std::memory_order_release);
+            virtual_mic_.stop();
+          }
+        }
+      }
+
+      const auto uplink_audio = ch->session->take_uplink_audio_frames();
+      if (!uplink_audio.empty()) {
+        const bool is_active_mic =
+            ch->mic_enabled.load(std::memory_order_acquire) &&
+            active_mic_link_id_.load(std::memory_order_acquire) == ch->link_id;
+        if (is_active_mic) {
+          const bool muted = ch->mic_muted.load(std::memory_order_acquire);
+          float latest_rms = ch->mic_rms_level.load(std::memory_order_acquire);
+          for (const auto& frame : uplink_audio) {
+            const float frame_rms = virtual_mic_.write_pcm_s16(
+                frame.frame.data.data(), frame.frame.data.size(),
+                frame.frame.channels, muted);
+            latest_rms = muted ? 0.0F : (latest_rms * 0.55F + frame_rms * 0.45F);
+          }
+          ch->mic_rms_level.store(latest_rms, std::memory_order_release);
         }
       }
     }
