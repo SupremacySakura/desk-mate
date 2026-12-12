@@ -42,6 +42,7 @@ struct PairedDevice {
   deskmate::protocol::ClientPlatform platform{
       deskmate::protocol::ClientPlatform::Unknown};
   bool allowed{true};
+  bool manual_connect_only{false};
   std::int64_t last_connected_epoch_s{};
   std::int64_t first_paired_epoch_s{};
   std::string last_resolution;
@@ -66,6 +67,7 @@ struct HostPreferences {
   bool clipboard_sync_enabled{true};
   TouchInputMode touch_input_mode{TouchInputMode::CompatibleGestures};
   bool auto_start_service{true};
+  bool auto_connect_on_plug{true};
   bool auto_check_updates{true};
   std::string update_mirror_prefix;
   std::string preferred_monitor_name;
@@ -92,9 +94,12 @@ class SettingsStore {
       deskmate::protocol::ClientPlatform platform =
           deskmate::protocol::ClientPlatform::Unknown);
   void set_allowed(const std::string& id, bool allowed);
+  void set_manual_connect_only(const std::string& id, bool manual_only);
   void rename(const std::string& id, const std::string& custom_name);
   void remove(const std::string& id);
   [[nodiscard]] bool is_allowed(const std::string& id) const;
+  [[nodiscard]] bool is_manual_connect_only(
+      const std::string& id, const std::string& serial = {}) const;
   [[nodiscard]] std::vector<std::string> blocked_device_ids() const;
   [[nodiscard]] std::string display_name_for(
       const std::string& id, const std::string& serial = {}) const;
@@ -194,6 +199,26 @@ struct ActiveSessionView {
   std::string error;
 };
 
+struct PendingConnectDeviceView {
+  std::string id;
+  std::string name;
+  std::string manufacturer;
+  std::string serial;
+  deskmate::protocol::ClientPlatform platform{
+      deskmate::protocol::ClientPlatform::Unknown};
+  bool in_accessory_mode{false};
+  bool manual_only{false};
+};
+
+[[nodiscard]] constexpr bool should_hold_device_pending(
+    bool auto_connect_on_plug, bool device_manual_only,
+    bool has_active_grant) noexcept {
+  if (has_active_grant) {
+    return false;
+  }
+  return !auto_connect_on_plug || device_manual_only;
+}
+
 struct HostUiState {
   std::string host_name{"Windows"};
   std::string title{"等待设备连接"};
@@ -202,12 +227,14 @@ struct HostUiState {
   bool linked{false};
   bool service_running{true};
   bool auto_start_service{true};
+  bool auto_connect_on_plug{true};
   bool launch_at_login{false};
   std::string startup_summary;
   std::string startup_error;
 
   std::vector<PairedDevice> paired_devices;
   std::vector<ActiveSessionView> active_sessions;
+  std::vector<PendingConnectDeviceView> pending_connect_devices;
   std::vector<TopologyDisplayItem> topology_displays;
   std::uint64_t selected_link_id{0};
   std::set<std::string> connected_device_ids;

@@ -59,6 +59,7 @@ final class SettingsSection {
         void onSelectCanvasGestureActivation(String mode);
         void onTogglePenOnlyMode(boolean enabled);
         void onToggleClipboardSyncReceive(boolean enabled);
+        void onToggleUsbAutoLaunch(boolean enabled);
     }
 
     // Persistent structural containers for in-place updates
@@ -350,6 +351,7 @@ final class SettingsSection {
                                        UiModels.SettingsCategory settingsCategory,
                                        boolean isPhone,
                                        boolean showFps,
+                                       boolean usbAutoLaunch,
                                        boolean keyboardHaptics,
                                        boolean clipboardSyncReceive,
                                        float trackpadSpeed,
@@ -386,7 +388,7 @@ final class SettingsSection {
         splitDetailCardSlot.removeAllViews();
         final View card = buildCategoryCard(
             activity, palette, settingsCategory, false, isPhone, showFps,
-            keyboardHaptics, clipboardSyncReceive, trackpadSpeed, trackpadScrollSpeed,
+            usbAutoLaunch, keyboardHaptics, clipboardSyncReceive, trackpadSpeed, trackpadScrollSpeed,
             preferredResolution, customWidth, customHeight,
             resolutionExpanded, refreshExpanded,
             appVersionName, appVersionCode, appPackageName, callbacks);
@@ -437,6 +439,7 @@ final class SettingsSection {
                     UiModels.SettingsCategory settingsCategory,
                     boolean isPhone,
                     boolean showFps,
+                    boolean usbAutoLaunch,
                     boolean keyboardHaptics,
                     boolean clipboardSyncReceive,
                     float trackpadSpeed,
@@ -532,7 +535,7 @@ final class SettingsSection {
         splitDetailCardSlot = new FrameLayout(activity);
         final View card = buildCategoryCard(
             activity, palette, settingsCategory, false, isPhone, showFps,
-            keyboardHaptics, clipboardSyncReceive, trackpadSpeed, trackpadScrollSpeed,
+            usbAutoLaunch, keyboardHaptics, clipboardSyncReceive, trackpadSpeed, trackpadScrollSpeed,
             preferredResolution, customWidth, customHeight,
             resolutionExpanded, refreshExpanded,
             appVersionName, appVersionCode, appPackageName, callbacks);
@@ -557,6 +560,7 @@ final class SettingsSection {
                       String mobileExpandedCategory,
                       boolean isPhone,
                       boolean showFps,
+                      boolean usbAutoLaunch,
                       boolean keyboardHaptics,
                       boolean clipboardSyncReceive,
                       float trackpadSpeed,
@@ -631,7 +635,7 @@ final class SettingsSection {
 
             final View body = buildCategoryCard(
                 activity, palette, cat, true, isPhone, showFps,
-                keyboardHaptics, clipboardSyncReceive, trackpadSpeed, trackpadScrollSpeed,
+                usbAutoLaunch, keyboardHaptics, clipboardSyncReceive, trackpadSpeed, trackpadScrollSpeed,
                 preferredResolution, customWidth, customHeight,
                 resolutionExpanded, refreshExpanded,
                 appVersionName, appVersionCode, appPackageName, callbacks);
@@ -845,6 +849,7 @@ final class SettingsSection {
                                    boolean compact,
                                    boolean isPhone,
                                    boolean showFps,
+                                   boolean usbAutoLaunch,
                                    boolean keyboardHaptics,
                                    boolean clipboardSyncReceive,
                                    float trackpadSpeed,
@@ -870,7 +875,7 @@ final class SettingsSection {
                 clipboardSyncReceive, trackpadSpeed, trackpadScrollSpeed, callbacks);
         }
         if (category == UiModels.SettingsCategory.PERF) {
-            return buildPerfCard(activity, palette, showFps, callbacks);
+            return buildPerfCard(activity, palette, showFps, usbAutoLaunch, callbacks);
         }
         return AboutSection.buildInfoPanel(
             activity, palette, compact, appVersionName, appVersionCode, appPackageName);
@@ -1978,6 +1983,7 @@ final class SettingsSection {
     private View buildPerfCard(Activity activity,
                                StudioDrawables.Palette palette,
                                boolean showFps,
+                               boolean usbAutoLaunch,
                                Callbacks callbacks) {
         final LinearLayout card = new LinearLayout(activity);
         card.setOrientation(LinearLayout.VERTICAL);
@@ -2022,6 +2028,47 @@ final class SettingsSection {
         });
         hudRow.addView(fpsSwitch);
         card.addView(hudRow);
+
+        card.addView(makeSettingsRowDivider(activity, palette));
+
+        final LinearLayout autoLaunchRow = new LinearLayout(activity);
+        autoLaunchRow.setOrientation(LinearLayout.HORIZONTAL);
+        autoLaunchRow.setGravity(Gravity.CENTER_VERTICAL);
+        autoLaunchRow.setPadding(
+            UiModels.dp(activity, 16f), UiModels.dp(activity, 14f),
+            UiModels.dp(activity, 16f), UiModels.dp(activity, 14f));
+
+        final LinearLayout autoLaunchLabels = new LinearLayout(activity);
+        autoLaunchLabels.setOrientation(LinearLayout.VERTICAL);
+        final TextView autoLaunchTitle = new TextView(activity);
+        autoLaunchTitle.setText("USB 连接时自动唤起应用");
+        autoLaunchTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
+        autoLaunchTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        autoLaunchTitle.setTextColor(palette.ink);
+        autoLaunchLabels.addView(autoLaunchTitle, UiModels.bottomMarginLp(activity, 3f));
+
+        final TextView autoLaunchSub = new TextView(activity);
+        autoLaunchSub.setText("插入电脑数据线时自动弹出本应用；关闭后仅充电或传文件不会被抢占，手动打开应用仍可正常连接");
+        autoLaunchSub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        autoLaunchSub.setLineSpacing(UiModels.dp(activity, 2f), 1.0f);
+        autoLaunchSub.setTextColor(palette.inkSecondary);
+        autoLaunchLabels.addView(autoLaunchSub);
+
+        final LinearLayout.LayoutParams alLblLp = new LinearLayout.LayoutParams(
+            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        alLblLp.rightMargin = UiModels.dp(activity, 12f);
+        autoLaunchRow.addView(autoLaunchLabels, alLblLp);
+
+        final Switch autoLaunchSwitch = new Switch(activity);
+        autoLaunchSwitch.setShowText(false);
+        autoLaunchSwitch.setChecked(usbAutoLaunch);
+        styleSwitch(autoLaunchSwitch, palette, usbAutoLaunch);
+        autoLaunchSwitch.setOnCheckedChangeListener((btn, checked) -> {
+            styleSwitch(autoLaunchSwitch, palette, checked);
+            callbacks.onToggleUsbAutoLaunch(checked);
+        });
+        autoLaunchRow.addView(autoLaunchSwitch);
+        card.addView(autoLaunchRow);
 
         card.addView(makeSettingsRowDivider(activity, palette));
 

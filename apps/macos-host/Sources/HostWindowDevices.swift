@@ -153,6 +153,7 @@ extension HostWindow {
                     deviceID: session.deviceID,
                     displayName: session.deviceName,
                     allowed: paired?.allowed ?? true,
+                    manualConnectOnly: paired?.manualConnectOnly ?? false,
                     preferredPosition: paired?.preferredPosition ?? session.position,
                     activeLinkID: session.linkID,
                     activeSession: session,
@@ -183,6 +184,60 @@ extension HostWindow {
 
             if isRenaming {
                 inlineRenameRow(deviceID: session.deviceID)
+            }
+        }
+    }
+
+    func pendingDeviceRow(_ pending: PendingConnectDeviceState) -> some View {
+        let paired = state.pairedDevices.first { $0.id == pending.id }
+        let displayName = paired?.displayName ?? pending.name
+        let platform = paired?.resolvedPlatform ?? pending.platform
+        let isManualOnly = paired?.manualConnectOnly ?? false
+        let hoverKey = "pending:\(pending.id)"
+        let isHovered = (model.hoveredSidebarItemID == hoverKey)
+
+        return HStack(alignment: .center, spacing: 10) {
+            PlatformGlyph(
+                platform: platform,
+                active: false,
+                dimmed: false,
+                size: 22
+            )
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text(displayName)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(StudioPalette.ink)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+
+                Text(isManualOnly ? "已设为手动连接 · USB 已接入" : "等待手动连接 · USB 已接入")
+                    .font(.system(size: 11))
+                    .foregroundStyle(StudioPalette.inkMuted)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 4)
+
+            Button("连接") {
+                connectPendingDevice(pending.id)
+            }
+            .buttonStyle(StudioPrimaryButtonStyle())
+            .disabled(!state.serviceRunning)
+            .help("向此设备发起 AOA 握手并连接")
+            .accessibilityLabel("连接 \(displayName)")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8.5)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(isHovered ? StudioPalette.rowHover : StudioPalette.subtleSurface.opacity(0.45))
+        )
+        .onHover { hovering in
+            if hovering {
+                model.hoveredSidebarItemID = hoverKey
+            } else if model.hoveredSidebarItemID == hoverKey {
+                model.hoveredSidebarItemID = nil
             }
         }
     }
@@ -264,6 +319,7 @@ extension HostWindow {
                     deviceID: device.id,
                     displayName: device.displayName,
                     allowed: device.allowed,
+                    manualConnectOnly: device.manualConnectOnly ?? false,
                     preferredPosition: device.preferredPosition,
                     activeLinkID: nil,
                     activeSession: nil,
@@ -294,6 +350,7 @@ extension HostWindow {
         deviceID: String,
         displayName: String,
         allowed: Bool,
+        manualConnectOnly: Bool,
         preferredPosition: DisplayPosition?,
         activeLinkID: UInt64?,
         activeSession: ActiveDisplaySessionState?,
@@ -306,6 +363,7 @@ extension HostWindow {
             deviceID: deviceID,
             deviceName: displayName,
             allowed: allowed,
+            manualConnectOnly: manualConnectOnly,
             preferredPosition: preferredPosition,
             activeLinkID: activeLinkID,
             activeSession: activeSession,
@@ -318,6 +376,7 @@ extension HostWindow {
             onDisconnectLink: { linkID in disconnectLink(linkID) },
             onReconnectDevice: { id in reconnectDevice(id) },
             onSetPreferredPosition: { id, pos in setDevicePreferredPosition(id, pos) },
+            onToggleManualConnectOnly: { id, manual in setDeviceManualConnectOnly(id, manual) },
             onToggleAllowed: { id, allow in setDeviceAllowed(id, allow) },
             onStartRename: { id in
                 model.renamingDeviceID = id
@@ -372,6 +431,7 @@ private struct DeviceActionDropdownButton: View {
     let deviceID: String
     let deviceName: String
     let allowed: Bool
+    let manualConnectOnly: Bool
     let preferredPosition: DisplayPosition?
     let activeLinkID: UInt64?
     let activeSession: ActiveDisplaySessionState?
@@ -384,6 +444,7 @@ private struct DeviceActionDropdownButton: View {
     let onDisconnectLink: (UInt64) -> Void
     let onReconnectDevice: (String) -> Void
     let onSetPreferredPosition: (String, DisplayPosition?) -> Void
+    let onToggleManualConnectOnly: (String, Bool) -> Void
     let onToggleAllowed: (String, Bool) -> Void
     let onStartRename: (String) -> Void
     let onCopyDeviceID: (String) -> Void
@@ -545,6 +606,17 @@ private struct DeviceActionDropdownButton: View {
             }
 
             if !deviceID.isEmpty {
+                DeviceDropdownRow(
+                    model: model,
+                    rowID: "\(menuKey):manual",
+                    title: manualConnectOnly ? "插入时自动连接" : "设为仅手动连接",
+                    icon: manualConnectOnly ? .system("bolt.fill") : .system("hand.tap"),
+                    tone: .neutral
+                ) {
+                    closeMenu()
+                    onToggleManualConnectOnly(deviceID, !manualConnectOnly)
+                }
+
                 DeviceDropdownRow(
                     model: model,
                     rowID: "\(menuKey):allowed",

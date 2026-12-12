@@ -3516,6 +3516,71 @@ void test_windows_display_placement_persistence_and_resolution() {
   std::filesystem::remove(tmp, ec);
 }
 
+void test_windows_auto_connect_policy_and_settings_persistence() {
+  using namespace deskmate::windows;
+
+  // 1. Auto-connect policy decision truth table.
+  CHECK(!should_hold_device_pending(true, false, false));
+  CHECK(should_hold_device_pending(false, false, false));
+  CHECK(should_hold_device_pending(true, true, false));
+  CHECK(should_hold_device_pending(false, true, false));
+  // Explicit user click ("连接") grant always overrides hold policy.
+  CHECK(!should_hold_device_pending(false, false, true));
+  CHECK(!should_hold_device_pending(false, true, true));
+  CHECK(!should_hold_device_pending(true, true, true));
+
+  // 2. SettingsStore persists auto_connect_on_plug and per-device manual_connect_only.
+#ifdef _WIN32
+  const std::string tmp =
+      (std::filesystem::temp_directory_path() / "deskmate_autoconnect_test.json")
+          .string();
+#else
+  const std::string tmp = "/tmp/deskmate_autoconnect_test.json";
+#endif
+  std::error_code ec;
+  std::filesystem::remove(tmp, ec);
+
+  {
+    SettingsStore store(tmp);
+    CHECK(store.prefs().auto_connect_on_plug);
+    store.prefs().auto_connect_on_plug = false;
+    store.record_seen_device("usb:SN-MANUAL1", "MatePad", "HUAWEI", "SN-MANUAL1");
+    CHECK(!store.is_manual_connect_only("usb:SN-MANUAL1"));
+    store.set_manual_connect_only("usb:SN-MANUAL1", true);
+    CHECK(store.is_manual_connect_only("usb:SN-MANUAL1"));
+    CHECK(store.save());
+  }
+
+  {
+    SettingsStore reloaded(tmp);
+    CHECK(!reloaded.prefs().auto_connect_on_plug);
+    CHECK(reloaded.is_manual_connect_only("usb:SN-MANUAL1"));
+    CHECK(reloaded.is_manual_connect_only("usb:port:3.2", "sn-manual1"));
+    reloaded.set_manual_connect_only("usb:SN-MANUAL1", false);
+    CHECK(!reloaded.is_manual_connect_only("usb:SN-MANUAL1"));
+    CHECK(reloaded.save());
+  }
+
+  // Duplicate merge preserves manual_connect_only = true when either record set it.
+  {
+    std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+    out << R"({
+      "auto_connect_on_plug": false,
+      "paired_devices": [
+        {"id": "usb:port:1.2", "default_name": "MatePad", "serial": "SN-M2", "manual_connect_only": true, "last_connected_epoch_s": 100},
+        {"id": "usb:SN-M2", "default_name": "MatePad", "serial": "SN-M2", "manual_connect_only": false, "last_connected_epoch_s": 200}
+      ]
+    })";
+  }
+  {
+    SettingsStore deduped(tmp);
+    CHECK(!deduped.prefs().auto_connect_on_plug);
+    CHECK(deduped.prefs().paired_devices.size() == 1U);
+    CHECK(deduped.is_manual_connect_only("usb:SN-M2"));
+  }
+  std::filesystem::remove(tmp, ec);
+}
+
 }  // namespace
 
 int main() {
@@ -3563,6 +3628,7 @@ int main() {
   test_hdr_wcg_color_pipeline_and_tone_mapping();
   test_windows_canvas_touch_passthrough_fallback_and_palm_guard();
   test_windows_display_placement_persistence_and_resolution();
+  test_windows_auto_connect_policy_and_settings_persistence();
   if (failures != 0) {
     return 1;
   }

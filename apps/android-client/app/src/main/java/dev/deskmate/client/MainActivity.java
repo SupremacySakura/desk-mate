@@ -5,6 +5,7 @@ import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.ClipData;
 import android.content.ClipboardManager;
+import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
@@ -177,6 +178,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private boolean hostSupportsCanvasNativeTouch;
     private boolean hostSupportsClipboardSync;
     private boolean clipboardSyncReceive = true;
+    private boolean usbAutoLaunch = UsbAutoLaunchPolicy.DEFAULT_ENABLED;
     private final ClipboardSyncHelper clipboardEchoGuard = new ClipboardSyncHelper();
     private int tabletTargetWidth;
     private int tabletTargetHeight;
@@ -313,6 +315,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             prefs.getString(KEY_DISPLAY_ORIENTATION, DeviceLayout.ORIENTATION_LANDSCAPE));
         keyboardHaptics = prefs.getBoolean(KEY_KEYBOARD_HAPTICS, true);
         clipboardSyncReceive = prefs.getBoolean(KEY_CLIPBOARD_SYNC_RECEIVE, true);
+        usbAutoLaunch = prefs.getBoolean(UsbAutoLaunchPolicy.PREF_KEY, UsbAutoLaunchPolicy.DEFAULT_ENABLED);
+        applyUsbAutoLaunchComponentState(usbAutoLaunch);
         trackpadSpeed = UiModels.normalizeTrackpadSpeed(
             prefs.getFloat(KEY_TRACKPAD_SPEED, UiModels.DEFAULT_TRACKPAD_SPEED));
         trackpadScrollSpeed = UiModels.normalizeTrackpadScrollSpeed(
@@ -2183,7 +2187,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                     settingsCategory = category;
                     if (settingsSection.selectSplitCategoryInPlace(
                             MainActivity.this, palette, settingsCategory, isPhone, showFps,
-                            keyboardHaptics, clipboardSyncReceive, trackpadSpeed, trackpadScrollSpeed,
+                            usbAutoLaunch, keyboardHaptics, clipboardSyncReceive, trackpadSpeed, trackpadScrollSpeed,
                             preferredResolution, customWidth, customHeight,
                             resolutionExpanded, refreshExpanded,
                             appVersionName, appVersionCode, appPackageName,
@@ -2287,7 +2291,27 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 clipboardSyncReceive = enabled;
                 prefs.edit().putBoolean(KEY_CLIPBOARD_SYNC_RECEIVE, enabled).apply();
             }
+
+            @Override
+            public void onToggleUsbAutoLaunch(boolean enabled) {
+                usbAutoLaunch = enabled;
+                prefs.edit().putBoolean(UsbAutoLaunchPolicy.PREF_KEY, enabled).apply();
+                applyUsbAutoLaunchComponentState(enabled);
+                showToast(enabled ? "已开启 USB 连接自动唤起应用" : "已关闭自动唤起，插线时需手动打开应用");
+            }
         };
+    }
+
+    private void applyUsbAutoLaunchComponentState(boolean enabled) {
+        try {
+            final ComponentName alias = new ComponentName(
+                this, UsbAutoLaunchPolicy.aliasClassName(getPackageName()));
+            getPackageManager().setComponentEnabledSetting(
+                alias,
+                UsbAutoLaunchPolicy.componentEnabledState(enabled),
+                PackageManager.DONT_KILL_APP);
+        } catch (Exception ignored) {
+        }
     }
 
     private void setCanvasGesturesEnabled(boolean enabled) {
@@ -2660,7 +2684,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             settingsSplitContainer.setVisibility(View.VISIBLE);
             settingsSection.buildSplit(
                 this, palette, settingsSplitContainer, settingsCategory, isPhone, showFps,
-                keyboardHaptics, clipboardSyncReceive, trackpadSpeed, trackpadScrollSpeed,
+                usbAutoLaunch, keyboardHaptics, clipboardSyncReceive, trackpadSpeed, trackpadScrollSpeed,
                 preferredResolution, customWidth, customHeight,
                 resolutionExpanded, refreshExpanded, hasPendingReconnectChange(),
                 appVersionName, appVersionCode, appPackageName, settingsCallbacks());
@@ -2709,7 +2733,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         } else if (page == UiModels.Page.SETTINGS) {
             settingsSection.buildCompact(
                 this, palette, contentContainer, mobileExpandedCategory, isPhone, showFps,
-                keyboardHaptics, clipboardSyncReceive, trackpadSpeed, trackpadScrollSpeed,
+                usbAutoLaunch, keyboardHaptics, clipboardSyncReceive, trackpadSpeed, trackpadScrollSpeed,
                 preferredResolution, customWidth, customHeight,
                 resolutionExpanded, refreshExpanded, hasPendingReconnectChange(),
                 appVersionName, appVersionCode, appPackageName, settingsCallbacks());

@@ -125,6 +125,7 @@ struct DeviceMenuState {
   std::string device_id;
   std::string display_name;
   bool allowed{true};
+  bool manual_connect_only{false};
   std::optional<DisplayPosition> preferred_position;
   deskmate::protocol::WorkMode work_mode{
       deskmate::protocol::WorkMode::ExtendedDisplay};

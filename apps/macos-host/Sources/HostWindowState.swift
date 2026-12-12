@@ -32,6 +32,15 @@ struct ActiveDisplaySessionState: Identifiable, Equatable {
     var id: UInt64 { linkID }
 }
 
+struct PendingConnectDeviceState: Identifiable, Equatable {
+    let id: String
+    let name: String
+    let manufacturer: String
+    let serial: String
+    let platform: ClientPlatformKind
+    let inAccessoryMode: Bool
+}
+
 struct HostWindowState: Equatable {
     var hostName: String = Host.current().localizedName ?? "Mac"
     var title = "等待设备连接"
@@ -40,12 +49,14 @@ struct HostWindowState: Equatable {
     var linked = false
     var serviceRunning = true
     var autoStartService = true
+    var autoConnectOnPlug = true
     var launchAtLogin = false
     var loginItemNeedsApproval = false
     var loginItemSummary = ""
     var loginItemError: String? = nil
     var pairedDevices: [PairedDevice] = []
     var activeSessions: [ActiveDisplaySessionState] = []
+    var pendingConnectDevices: [PendingConnectDeviceState] = []
     var topologyDisplays: [TopologyDisplayItem] = []
     var selectedLinkID: UInt64? = nil
     var connectedDeviceIDs: Set<String> = []

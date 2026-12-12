@@ -83,8 +83,12 @@ class HostController {
   void set_launch_at_login(bool enabled);
   void open_startup_settings();
   void set_auto_start_service(bool enabled);
+  void set_auto_connect_on_plug(bool enabled);
   void refresh_devices();
   void set_device_allowed(const std::string& device_id, bool allowed);
+  void set_device_manual_connect_only(const std::string& device_id,
+                                      bool manual_only);
+  void connect_pending_device(const std::string& device_id);
   void set_device_preferred_position(const std::string& device_id,
                                      std::optional<DisplayPosition> pos);
   void rename_device(const std::string& device_id, const std::string& name);
@@ -260,6 +264,7 @@ class HostController {
   DisplayPosition default_position_{DisplayPosition::Right};
   int default_virtual_scale_percent_{0};
   bool auto_start_service_{true};
+  std::atomic<bool> auto_connect_on_plug_{true};
   std::uintptr_t selected_monitor_{0};
   std::uint64_t selected_link_id_{0};
   std::uint64_t next_link_id_{1};
@@ -284,6 +289,9 @@ class HostController {
   // Discovery diagnostics
   std::set<std::string> online_device_ids_;
   std::vector<std::string> blocked_device_names_;
+  std::vector<PendingConnectDeviceView> pending_connect_devices_;
+  std::unordered_map<std::string, std::chrono::steady_clock::time_point>
+      manual_connect_allow_until_;
   std::set<std::string> manually_disconnected_ids_;
   std::unordered_map<std::string, std::string> manually_disconnected_names_;
   std::unordered_map<std::string, std::string> passively_disconnected_reasons_;

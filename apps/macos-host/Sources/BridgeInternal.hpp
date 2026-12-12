@@ -107,6 +107,24 @@ struct UsbDeviceIdentity {
   bool in_accessory_mode = false;
 };
 
+struct PendingConnectDevice {
+  std::string id;
+  std::string name;
+  std::string manufacturer;
+  std::string serial;
+  std::string port_path;
+  bool in_accessory_mode = false;
+};
+
+[[nodiscard]] constexpr bool should_hold_device_pending(
+    bool auto_connect_on_plug, bool device_manual_only,
+    bool has_active_grant) noexcept {
+  if (has_active_grant) {
+    return false;
+  }
+  return !auto_connect_on_plug || device_manual_only;
+}
+
 class UsbByteIo final : public deskmate::protocol::ByteIo {
  public:
   UsbByteIo(libusb_device_handle *handle, std::uint8_t endpoint_in,
@@ -410,9 +428,13 @@ struct DMBridge {
   std::atomic<bool> discovery_reload_requested{false};
   std::atomic<bool> auto_match_resolution{false};
   std::atomic<bool> mirror_available{true};
+  std::atomic<bool> auto_connect_on_plug{true};
 
   std::mutex device_policy_mutex;
   std::unordered_set<std::string> blocked_device_ids;
+  std::unordered_set<std::string> manual_connect_device_ids;
+  std::unordered_map<std::string, std::chrono::steady_clock::time_point>
+      manual_connect_allow_until;
   std::unordered_set<std::string> manually_disconnected_ids;
   std::unordered_map<std::string, std::string> manually_disconnected_names;
   std::unordered_map<std::string, std::string> passively_disconnected_reasons;
@@ -435,6 +457,8 @@ struct DMBridge {
   bool blocked_device_present{false};
   std::string blocked_device_name;
   std::vector<std::string> blocked_device_names;
+  std::vector<deskmate::macos_bridge::PendingConnectDevice>
+      pending_connect_devices;
   std::vector<std::string> manually_disconnected_device_ids;
   std::vector<std::string> manually_disconnected_device_names;
   std::vector<std::string> passively_disconnected_device_ids;

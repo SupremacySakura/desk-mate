@@ -300,6 +300,7 @@ extension AppController {
         view.inputEventCount = totalInputs
         view.serviceRunning = serviceRunning
         view.autoStartService = autoStartService
+        view.autoConnectOnPlug = autoConnectOnPlug
         view.launchAtLogin = startupStatus.launchAtLoginEnabled
         view.loginItemNeedsApproval = startupStatus.needsApproval
         view.loginItemSummary = startupStatus.statusDescription
@@ -307,6 +308,23 @@ extension AppController {
         view.update = updateManager.snapshot()
         view.pairedDevices = pairedStore.devices
         view.activeSessions = activeSessions
+        let pendingRaw = snapshot?.pendingConnectDevices ?? []
+        view.pendingConnectDevices = pendingRaw.map { item in
+            let displayName = pairedStore.displayName(for: item.id, serial: item.serial) ??
+                (item.name.isEmpty ? "USB 设备" : item.name)
+            let storedPlatform = pairedStore.platform(for: item.id, serial: item.serial)
+            let resolvedPlatform = storedPlatform != .unknown
+                ? storedPlatform
+                : ClientPlatformKind.fallback(manufacturer: item.manufacturer, deviceName: item.name)
+            return PendingConnectDeviceState(
+                id: item.id,
+                name: displayName,
+                manufacturer: item.manufacturer,
+                serial: item.serial,
+                platform: resolvedPlatform,
+                inAccessoryMode: item.inAccessoryMode
+            )
+        }
         view.topologyDisplays = DisplayInventory.snapshotTopologyDisplays(sessions: activeSessions)
         view.selectedLinkID = selectedLinkID ?? activeSessions.first?.linkID
         view.connectedDeviceIDs = Set(activeSessions.map(\.deviceID).filter { !$0.isEmpty })
@@ -533,6 +551,7 @@ extension AppController {
         }, Unmanaged.passUnretained(self).toOpaque())
 
         syncBlockedDevicesToBridge()
+        syncAutoConnectPolicyToBridge()
 
         if dm_bridge_start(bridge) != 0 {
             fail("failed to start USB bridge")

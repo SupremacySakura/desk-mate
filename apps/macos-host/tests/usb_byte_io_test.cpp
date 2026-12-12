@@ -1064,6 +1064,86 @@ bool test_async_has_pending_writes_lifecycle() {
   return true;
 }
 
+bool test_auto_connect_and_pending_devices() {
+  // 1. Truth table for should_hold_device_pending(auto_connect_on_plug, device_manual_only, has_active_grant).
+  if (should_hold_device_pending(true, false, false)) {
+    std::fprintf(stderr, "FAIL auto_connect=true, manual=false should not hold\n");
+    return false;
+  }
+  if (!should_hold_device_pending(false, false, false)) {
+    std::fprintf(stderr, "FAIL auto_connect=false without grant should hold\n");
+    return false;
+  }
+  if (should_hold_device_pending(false, false, true)) {
+    std::fprintf(stderr, "FAIL active manual grant should release pending hold\n");
+    return false;
+  }
+  if (!should_hold_device_pending(true, true, false)) {
+    std::fprintf(stderr, "FAIL per-device manual_only without grant should hold\n");
+    return false;
+  }
+  if (should_hold_device_pending(true, true, true)) {
+    std::fprintf(stderr, "FAIL active manual grant should release per-device manual_only hold\n");
+    return false;
+  }
+
+  // 2. Bridge APIs update policy and serialize pendingConnectDevices in snapshot.
+  DMBridge *bridge = dm_bridge_create(nullptr);
+  if (bridge == nullptr) {
+    return false;
+  }
+  dm_bridge_set_auto_connect_on_plug(bridge, 0);
+  if (bridge->auto_connect_on_plug.load()) {
+    std::fprintf(stderr, "FAIL dm_bridge_set_auto_connect_on_plug(0) did not disable\n");
+    dm_bridge_destroy(bridge);
+    return false;
+  }
+  const char *manual_ids[] = {"usb:TAB-MANUAL-1"};
+  dm_bridge_set_manual_connect_devices(bridge, manual_ids, 1);
+  {
+    std::lock_guard lock(bridge->device_policy_mutex);
+    if (bridge->manual_connect_device_ids.count("usb:TAB-MANUAL-1") != 1) {
+      std::fprintf(stderr, "FAIL dm_bridge_set_manual_connect_devices did not store ID\n");
+      dm_bridge_destroy(bridge);
+      return false;
+    }
+    PendingConnectDevice pending{};
+    pending.id = "usb:TAB-MANUAL-1";
+    pending.name = "MatePad Pro";
+    pending.manufacturer = "HUAWEI";
+    pending.serial = "TAB-MANUAL-1";
+    pending.port_path = "1:2";
+    pending.in_accessory_mode = false;
+    {
+      std::lock_guard slock(bridge->snapshot_mutex);
+      bridge->pending_connect_devices.push_back(pending);
+    }
+  }
+  char *snap_raw = dm_bridge_snapshot(bridge);
+  const std::string snap_text = snap_raw != nullptr ? snap_raw : "";
+  std::free(snap_raw);
+  if (snap_text.find("\"pendingConnectDevices\"") == std::string::npos ||
+      snap_text.find("usb:TAB-MANUAL-1") == std::string::npos ||
+      snap_text.find("MatePad Pro") == std::string::npos) {
+    std::fprintf(stderr, "FAIL snapshot missing pendingConnectDevices entry: %s\n",
+                 snap_text.c_str());
+    dm_bridge_destroy(bridge);
+    return false;
+  }
+  dm_bridge_connect_pending_device(bridge, "usb:TAB-MANUAL-1");
+  {
+    std::lock_guard lock(bridge->device_policy_mutex);
+    if (bridge->manual_connect_allow_until.count("usb:TAB-MANUAL-1") != 1) {
+      std::fprintf(stderr, "FAIL dm_bridge_connect_pending_device did not record grant\n");
+      dm_bridge_destroy(bridge);
+      return false;
+    }
+  }
+  dm_bridge_destroy(bridge);
+  std::puts("PASS auto-connect policy and pendingConnectDevices snapshot");
+  return true;
+}
+
 int main() {
   using deskmate::protocol::IoStatus;
   std::atomic<std::uint64_t> rx{}, tx{}, errors{}, timeouts{}, timeout_bytes{};
@@ -1095,6 +1175,7 @@ int main() {
   const bool sleep_wake_diag = test_system_sleep_wake_and_connection_diagnostics();
   const bool bridge_clipboard = test_bridge_clipboard_capabilities_and_guard();
   const bool async_pending_writes = test_async_has_pending_writes_lifecycle();
+  const bool auto_connect_pending = test_auto_connect_and_pending_devices();
   const bool chunk_guard =
       select_bulk_out_chunk_bytes(0) == 0 &&
       select_bulk_out_chunk_bytes(512) == 448 &&
@@ -1109,7 +1190,8 @@ int main() {
   }
   return partial_read && streaming && high_fps && policy && multi &&
                  refresh_reconf && android_aoa && sleep_wake_diag &&
-                 bridge_clipboard && async_pending_writes && chunk_guard
+                 bridge_clipboard && async_pending_writes &&
+                 auto_connect_pending && chunk_guard
              ? 0
              : 1;
 }

@@ -5,7 +5,10 @@ extension HostWindow {
     // MARK: - Home Sidebar (本机 / 在线 / 离线)
 
     private var offlinePairedDevices: [PairedDevice] {
-        state.pairedDevices.filter { !state.connectedDeviceIDs.contains($0.id) }
+        let pendingIDs = Set(state.pendingConnectDevices.map(\.id))
+        return state.pairedDevices.filter {
+            !state.connectedDeviceIDs.contains($0.id) && !pendingIDs.contains($0.id)
+        }
     }
 
     var homeSidebarContent: some View {
@@ -43,6 +46,28 @@ extension HostWindow {
                     }
                 }
 
+                // Pending USB devices awaiting manual connect
+                if !state.pendingConnectDevices.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 6) {
+                            Text("待连接设备")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(StudioPalette.inkMuted)
+                            Text("\(state.pendingConnectDevices.count)")
+                                .font(.system(size: 11, design: .monospaced))
+                                .monospacedDigit()
+                                .foregroundStyle(StudioPalette.inkMuted)
+                        }
+                        .padding(.horizontal, 10)
+
+                        VStack(spacing: 4) {
+                            ForEach(state.pendingConnectDevices) { pending in
+                                pendingDeviceRow(pending)
+                            }
+                        }
+                    }
+                }
+
                 // Offline paired devices section
                 if !offlinePairedDevices.isEmpty {
                     VStack(alignment: .leading, spacing: 6) {
@@ -65,7 +90,7 @@ extension HostWindow {
                     }
                 }
 
-                if state.activeSessions.isEmpty && offlinePairedDevices.isEmpty {
+                if state.activeSessions.isEmpty && state.pendingConnectDevices.isEmpty && offlinePairedDevices.isEmpty {
                     VStack(alignment: .leading, spacing: 4) {
                         Text("等待设备连接")
                             .font(.system(size: 12.5, weight: .medium))

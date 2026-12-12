@@ -913,6 +913,16 @@ void HostController::set_auto_start_service(bool enabled) {
   store_.save();
 }
 
+void HostController::set_auto_connect_on_plug(bool enabled) {
+  {
+    std::lock_guard lock(mutex_);
+    auto_connect_on_plug_.store(enabled, std::memory_order_release);
+    store_.prefs().auto_connect_on_plug = enabled;
+    store_.save();
+  }
+  notify_device_change();
+}
+
 void HostController::bind_winusb_driver() {
   {
     std::lock_guard lock(mutex_);
@@ -1160,6 +1170,48 @@ void HostController::set_device_allowed(const std::string& device_id,
   discovery_cv_.notify_one();
 }
 
+void HostController::set_device_manual_connect_only(
+    const std::string& device_id, bool manual_only) {
+  if (device_id.empty()) {
+    return;
+  }
+  {
+    std::lock_guard lock(mutex_);
+    store_.set_manual_connect_only(device_id, manual_only);
+    if (!manual_only) {
+      manual_connect_allow_until_.erase(device_id);
+    }
+  }
+  notify_device_change();
+}
+
+void HostController::connect_pending_device(const std::string& device_id) {
+  if (device_id.empty()) {
+    return;
+  }
+  bool running_now = false;
+  {
+    std::lock_guard lock(mutex_);
+    running_now = service_running_;
+    manual_connect_allow_until_[device_id] =
+        std::chrono::steady_clock::now() + std::chrono::seconds(20);
+    manually_disconnected_ids_.erase(device_id);
+    manually_disconnected_names_.erase(device_id);
+    passively_disconnected_reasons_.erase(device_id);
+    driver_missing_ = false;
+    driver_hint_.clear();
+  }
+  if (!running_now) {
+    start_service_internal();
+    return;
+  }
+  if (discovery_ != nullptr) {
+    discovery_->clear_cooldowns();
+  }
+  append_log("[service] 手动连接待接入设备: " + device_id);
+  notify_device_change();
+}
+
 void HostController::set_device_preferred_position(
     const std::string& device_id, std::optional<DisplayPosition> pos) {
   bool moved = false;
@@ -1212,6 +1264,7 @@ void HostController::remove_device(const std::string& device_id) {
         to_disconnect.push_back(ch);
       }
     }
+    manual_connect_allow_until_.erase(device_id);
     manually_disconnected_ids_.erase(device_id);
     manually_disconnected_names_.erase(device_id);
     passively_disconnected_reasons_.erase(device_id);

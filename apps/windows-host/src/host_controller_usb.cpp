@@ -269,20 +269,32 @@ void HostController::discovery_loop() {
     std::string latest_error;
 
     bool has_pending_candidate = false;
+    std::vector<PendingConnectDeviceView> next_pending;
+    const auto policy_now = std::chrono::steady_clock::now();
+    const bool auto_connect_now =
+        auto_connect_on_plug_.load(std::memory_order_acquire);
     for (const auto& dev : scanned) {
       if (discovery_stop_.load(std::memory_order_acquire) ||
           system_sleeping_.load(std::memory_order_acquire)) {
         break;
       }
-      if (!dev.in_accessory_mode) {
-        has_pending_candidate = true;
-      }
       const std::string key =
           deskmate::platform::aoa_identity_key(dev.identity);
       const std::string dev_id =
           deskmate::platform::aoa_device_id(dev.identity);
+      bool hold_pending = false;
+      bool device_manual_only = false;
+      std::string resolved_display_name;
       {
         std::lock_guard lock(mutex_);
+        for (auto it = manual_connect_allow_until_.begin();
+             it != manual_connect_allow_until_.end();) {
+          if (it->second <= policy_now) {
+            it = manual_connect_allow_until_.erase(it);
+          } else {
+            ++it;
+          }
+        }
         if (!store_.is_allowed(dev_id)) {
           continue;
         }
@@ -293,6 +305,35 @@ void HostController::discovery_loop() {
             (!dev_id.empty() && active_ids.count(dev_id) != 0)) {
           continue;
         }
+        device_manual_only =
+            store_.is_manual_connect_only(dev_id, dev.identity.serial);
+        const bool has_grant =
+            !dev_id.empty() &&
+            manual_connect_allow_until_.count(dev_id) != 0;
+        hold_pending = should_hold_device_pending(
+            auto_connect_now, device_manual_only, has_grant);
+        if (hold_pending) {
+          resolved_display_name =
+              store_.display_name_for(dev_id, dev.identity.serial);
+        }
+      }
+      if (hold_pending) {
+        PendingConnectDeviceView pending;
+        pending.id = dev_id.empty() ? key : dev_id;
+        pending.name = !resolved_display_name.empty()
+                           ? resolved_display_name
+                           : deskmate::platform::aoa_display_name(dev.identity);
+        pending.manufacturer = dev.identity.manufacturer;
+        pending.serial = dev.identity.serial;
+        pending.platform = fallback_client_platform(dev.identity.manufacturer,
+                                                    pending.name);
+        pending.in_accessory_mode = dev.in_accessory_mode;
+        pending.manual_only = device_manual_only;
+        next_pending.push_back(std::move(pending));
+        continue;
+      }
+      if (!dev.in_accessory_mode) {
+        has_pending_candidate = true;
       }
 
       if (dev.in_accessory_mode) {
@@ -450,6 +491,7 @@ void HostController::discovery_loop() {
     bool need_conflict_scan = false;
     {
       std::lock_guard lock(mutex_);
+      pending_connect_devices_ = std::move(next_pending);
       has_enumerated_mobile_or_accessory_ =
           !scanned.empty() || !channels_.empty() || !standby_channels_.empty();
       has_pnp_aoa_node_ = pnp_driver_missing || !pnp_summary.empty();
@@ -459,8 +501,8 @@ void HostController::discovery_loop() {
       const auto wait_now = std::chrono::steady_clock::now();
       const bool should_reset_wait =
           !channels_.empty() || !standby_channels_.empty() ||
-          !scanned.empty() || has_pnp_aoa_node_ ||
-          !blocked_device_names_.empty() ||
+          !scanned.empty() || !pending_connect_devices_.empty() ||
+          has_pnp_aoa_node_ || !blocked_device_names_.empty() ||
           !manually_disconnected_ids_.empty() ||
           system_sleeping_.load(std::memory_order_acquire);
       if (should_reset_wait) {

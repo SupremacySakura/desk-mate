@@ -76,6 +76,7 @@ struct PairedDevice: Identifiable, Codable, Equatable {
     var preferredPlacement: SavedDisplayPlacement? = nil
     var preferredScalePreset: DisplayScalePreset? = nil
     var mirrorSourceDisplayID: UInt32? = nil
+    var manualConnectOnly: Bool? = nil
     var platform: ClientPlatformKind? = nil
 
     var displayName: String {
@@ -218,6 +219,7 @@ final class PairedDeviceStore {
                     preferredPlacement: updated.preferredPlacement,
                     preferredScalePreset: updated.preferredScalePreset,
                     mirrorSourceDisplayID: updated.mirrorSourceDisplayID,
+                    manualConnectOnly: updated.manualConnectOnly,
                     platform: updated.platform
                 )
                 changed = true
@@ -239,6 +241,9 @@ final class PairedDeviceStore {
                     }
                     if updated.mirrorSourceDisplayID == nil, let dupMirror = dup.mirrorSourceDisplayID {
                         updated.mirrorSourceDisplayID = dupMirror
+                    }
+                    if updated.manualConnectOnly == nil, let dupManual = dup.manualConnectOnly {
+                        updated.manualConnectOnly = dupManual
                     }
                     if updated.serial.isEmpty && !dup.serial.isEmpty {
                         updated.serial = dup.serial
@@ -331,6 +336,22 @@ final class PairedDeviceStore {
 
     func blockedDeviceIDs() -> [String] {
         devices.filter { !$0.allowed }.map(\.id)
+    }
+
+    func isManualConnectOnly(id: String) -> Bool {
+        devices.first(where: { $0.id == id })?.manualConnectOnly ?? false
+    }
+
+    func setManualConnectOnly(id: String, manualOnly: Bool) {
+        guard let index = devices.firstIndex(where: { $0.id == id }) else { return }
+        let nextValue: Bool? = manualOnly ? true : nil
+        guard devices[index].manualConnectOnly != nextValue else { return }
+        devices[index].manualConnectOnly = nextValue
+        save()
+    }
+
+    func manualConnectDeviceIDs() -> [String] {
+        devices.filter { $0.manualConnectOnly == true }.map(\.id)
     }
 
     private func findDeviceIndex(id: String, serial: String = "") -> Int? {
@@ -477,6 +498,7 @@ final class PairedDeviceStore {
                     preferredPlacement: item.preferredPlacement,
                     preferredScalePreset: item.preferredScalePreset,
                     mirrorSourceDisplayID: item.mirrorSourceDisplayID,
+                    manualConnectOnly: item.manualConnectOnly,
                     platform: item.platform
                 )
                 changed = true
@@ -508,6 +530,7 @@ final class PairedDeviceStore {
                 let targetPlacement = winner.preferredPlacement ?? loser.preferredPlacement
                 let targetScale = winner.preferredScalePreset ?? loser.preferredScalePreset
                 let targetMirror = winner.mirrorSourceDisplayID ?? loser.mirrorSourceDisplayID
+                let targetManual = (winner.manualConnectOnly == true || loser.manualConnectOnly == true) ? true : nil
                 let targetPlat = (winner.platform != nil && winner.platform != .unknown) ? winner.platform : loser.platform
                 primary = PairedDevice(
                     id: targetID,
@@ -523,6 +546,7 @@ final class PairedDeviceStore {
                     preferredPlacement: targetPlacement,
                     preferredScalePreset: targetScale,
                     mirrorSourceDisplayID: targetMirror,
+                    manualConnectOnly: targetManual,
                     platform: targetPlat
                 )
                 merged[existingIdx] = primary

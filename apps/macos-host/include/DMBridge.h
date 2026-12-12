@@ -199,6 +199,14 @@ char *dm_bridge_snapshot(DMBridge *bridge);
 void dm_bridge_set_blocked_devices(DMBridge *bridge,
                                    const char *const *device_ids,
                                    int32_t count);
+/* Controls whether newly plugged USB devices automatically trigger AOA handshake. */
+void dm_bridge_set_auto_connect_on_plug(DMBridge *bridge, int32_t enabled);
+/* Updates the list of device IDs that require manual connect instead of auto AOA handshake. */
+void dm_bridge_set_manual_connect_devices(DMBridge *bridge,
+                                          const char *const *device_ids,
+                                          int32_t count);
+/* Grants a one-shot manual connection window (20s) for a pending device (or all if NULL/empty) and wakes discovery. */
+void dm_bridge_connect_pending_device(DMBridge *bridge, const char *device_id);
 /* Disconnects the active USB accessory session if device_id is NULL or matches. */
 void dm_bridge_disconnect_device(DMBridge *bridge, const char *device_id);
 /* Disconnects the active USB accessory session matching link_id. */

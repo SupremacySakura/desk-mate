@@ -943,6 +943,7 @@ char *dm_bridge_snapshot(DMBridge *bridge) {
   bool device_blocked = false;
   std::string blocked_name;
   std::vector<std::string> blocked_names;
+  std::vector<PendingConnectDevice> pending_devices;
   std::vector<std::string> manual_ids;
   std::vector<std::string> manual_names;
   std::vector<std::string> passive_ids;
@@ -959,6 +960,7 @@ char *dm_bridge_snapshot(DMBridge *bridge) {
     device_blocked = bridge->blocked_device_present;
     blocked_name = bridge->blocked_device_name;
     blocked_names = bridge->blocked_device_names;
+    pending_devices = bridge->pending_connect_devices;
     manual_ids = bridge->manually_disconnected_device_ids;
     manual_names = bridge->manually_disconnected_device_names;
     passive_ids = bridge->passively_disconnected_device_ids;
@@ -1209,12 +1211,30 @@ char *dm_bridge_snapshot(DMBridge *bridge) {
     return "none";
   };
 
+  std::ostringstream pending_json;
+  pending_json << "[";
+  for (std::size_t index = 0; index < pending_devices.size(); ++index) {
+    if (index > 0) {
+      pending_json << ",";
+    }
+    const auto &p = pending_devices[index];
+    pending_json << "{\"id\":\"" << json_escape(p.id) << "\""
+                 << ",\"name\":\"" << json_escape(p.name) << "\""
+                 << ",\"manufacturer\":\"" << json_escape(p.manufacturer)
+                 << "\""
+                 << ",\"serial\":\"" << json_escape(p.serial) << "\""
+                 << ",\"inAccessoryMode\":"
+                 << (p.in_accessory_mode ? "true" : "false") << "}";
+  }
+  pending_json << "]";
+
   std::ostringstream json;
   json << "{\"activeLinkCount\":" << current_links.size()
        << ",\"standbyLinkCount\":" << standby_count
        << ",\"standbyStatus\":\"" << json_escape(standby_status) << "\""
        << ",\"links\":" << links_json.str()
        << ",\"blockedDevices\":" << encode_string_array(blocked_names)
+       << ",\"pendingConnectDevices\":" << pending_json.str()
        << ",\"manuallyDisconnectedIds\":" << encode_string_array(manual_ids)
        << ",\"manuallyDisconnectedNames\":" << encode_string_array(manual_names)
        << ",\"passivelyDisconnectedIds\":" << encode_string_array(passive_ids)
@@ -1321,6 +1341,86 @@ void dm_bridge_set_blocked_devices(DMBridge *bridge,
     bridge->discovery_wakeup = true;
   }
   bridge->discovery_cv.notify_one();
+}
+
+void dm_bridge_set_auto_connect_on_plug(DMBridge *bridge, int32_t enabled) {
+  if (bridge == nullptr) {
+    return;
+  }
+  bridge->auto_connect_on_plug.store(enabled != 0);
+  {
+    std::lock_guard lock(bridge->discovery_mutex);
+    bridge->discovery_wakeup = true;
+  }
+  bridge->discovery_cv.notify_all();
+}
+
+void dm_bridge_set_manual_connect_devices(DMBridge *bridge,
+                                          const char *const *device_ids,
+                                          int32_t count) {
+  if (bridge == nullptr) {
+    return;
+  }
+  std::unordered_set<std::string> next_manual;
+  if (device_ids != nullptr && count > 0) {
+    for (int32_t index = 0; index < count; ++index) {
+      if (device_ids[index] != nullptr && device_ids[index][0] != '\0') {
+        next_manual.emplace(device_ids[index]);
+      }
+    }
+  }
+  {
+    std::lock_guard lock(bridge->device_policy_mutex);
+    bridge->manual_connect_device_ids = std::move(next_manual);
+  }
+  {
+    std::lock_guard lock(bridge->discovery_mutex);
+    bridge->discovery_wakeup = true;
+  }
+  bridge->discovery_cv.notify_all();
+}
+
+void dm_bridge_connect_pending_device(DMBridge *bridge, const char *device_id) {
+  if (bridge == nullptr) {
+    return;
+  }
+  const auto expires = std::chrono::steady_clock::now() + kExpectedIdentityTtl;
+  std::string matched_port;
+  {
+    std::lock_guard snap_lock(bridge->snapshot_mutex);
+    if (device_id != nullptr && device_id[0] != '\0') {
+      for (const auto &p : bridge->pending_connect_devices) {
+        if (p.id == device_id) {
+          matched_port = p.port_path;
+          break;
+        }
+      }
+    }
+  }
+  {
+    std::lock_guard lock(bridge->device_policy_mutex);
+    if (device_id == nullptr || device_id[0] == '\0') {
+      bridge->manual_connect_allow_until["*"] = expires;
+      bridge->manually_disconnected_ids.clear();
+      bridge->manually_disconnected_names.clear();
+    } else {
+      const std::string target(device_id);
+      bridge->manual_connect_allow_until[target] = expires;
+      if (!matched_port.empty()) {
+        bridge->manual_connect_allow_until["port:" + matched_port] = expires;
+      }
+      bridge->manually_disconnected_ids.erase(target);
+      bridge->manually_disconnected_names.erase(target);
+    }
+    bridge->aoa_switch_cooldown.clear();
+    bridge->aoa_unsupported_until.clear();
+  }
+  bridge->clear_discovery_error();
+  {
+    std::lock_guard lock(bridge->discovery_mutex);
+    bridge->discovery_wakeup = true;
+  }
+  bridge->discovery_cv.notify_all();
 }
 
 void dm_bridge_disconnect_device(DMBridge *bridge, const char *device_id) {

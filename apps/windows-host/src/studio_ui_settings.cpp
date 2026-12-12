@@ -446,7 +446,7 @@ float StudioWindowController::draw_settings_general(const RenderTarget& t,
   const ThemePalette& p = *t.theme;
   const float top = y;
   const float err_h = state_.startup_error.empty() ? 0.0F : 48.0F;
-  const float card_h = 56.0F + err_h + 56.0F + 56.0F + 56.0F;
+  const float card_h = 56.0F + err_h + 56.0F + 56.0F + 56.0F + 56.0F;
   t.fill_round(D2D1::RectF(x, top, x + w, top + card_h), 18.0F, p.surface);
 
   y = draw_toggle_row(t, x, y, w, "登录时打开桌伴副屏", state_.startup_summary,
@@ -474,6 +474,14 @@ float StudioWindowController::draw_settings_general(const RenderTarget& t,
       "与上方开机启动同时开启后，登录 Windows 即可自动提供 USB 扩展串流服务。",
       state_.auto_start_service, [this] {
         controller_.set_auto_start_service(!state_.auto_start_service);
+        refresh_now();
+      });
+  t.line(x, y, x + w, y, p.soft_hairline, 1.0F);
+  y = draw_toggle_row(
+      t, x, y, w, "插入设备时自动连接",
+      "关闭后插入平板仅在左侧「待连接设备」显示，点击连接后再唤起平板软件（避免打断充电或文件传输）。",
+      state_.auto_connect_on_plug, [this] {
+        controller_.set_auto_connect_on_plug(!state_.auto_connect_on_plug);
         refresh_now();
       });
   t.line(x, y, x + w, y, p.soft_hairline, 1.0F);

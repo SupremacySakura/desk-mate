@@ -130,6 +130,7 @@ final class AppController: NSObject, NSApplicationDelegate {
     let pairedStore = PairedDeviceStore()
     let updateManager = UpdateManager()
     var autoStartService = true
+    var autoConnectOnPlug = true
     var serviceRunning = false
     var serviceTransitioning = false
     var onlineDeviceIDs: Set<String> = []
@@ -142,6 +143,7 @@ final class AppController: NSObject, NSApplicationDelegate {
     static let audioMuteHostPreference = "audioMuteHost"
     static let touchModePreference = "touchInputMode"
     static let autoStartPreference = "autoStartService"
+    static let autoConnectOnPlugPreference = "autoConnectOnPlug"
 
     let inputDrainLock = NSLock()
     var pendingInputDrainLinks: Set<UInt64> = []
@@ -217,6 +219,11 @@ final class AppController: NSObject, NSApplicationDelegate {
             self.autoStartService = UserDefaults.standard.bool(forKey: Self.autoStartPreference)
         } else {
             self.autoStartService = true
+        }
+        if UserDefaults.standard.object(forKey: Self.autoConnectOnPlugPreference) != nil {
+            self.autoConnectOnPlug = UserDefaults.standard.bool(forKey: Self.autoConnectOnPlugPreference)
+        } else {
+            self.autoConnectOnPlug = true
         }
         super.init()
     }

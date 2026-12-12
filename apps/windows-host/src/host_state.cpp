@@ -574,6 +574,8 @@ bool SettingsStore::load() {
       touch_mode_from_id(root.get_string("touch_input_mode", "compatible_gestures"));
   prefs_.auto_start_service =
       root.get_bool("auto_start_service", prefs_.auto_start_service);
+  prefs_.auto_connect_on_plug =
+      root.get_bool("auto_connect_on_plug", prefs_.auto_connect_on_plug);
   prefs_.auto_check_updates =
       root.get_bool("auto_check_updates", prefs_.auto_check_updates);
   prefs_.update_mirror_prefix = root.get_string("update_mirror_prefix");
@@ -607,6 +609,7 @@ bool SettingsStore::load() {
       dev.manufacturer = item.get_string("manufacturer");
       dev.platform = client_platform_from_name(item.get_string("platform"));
       dev.allowed = item.get_bool("allowed", true);
+      dev.manual_connect_only = item.get_bool("manual_connect_only", false);
       dev.last_connected_epoch_s = item.get_i64("last_connected_epoch_s", 0);
       dev.first_paired_epoch_s = item.get_i64("first_paired_epoch_s", 0);
       dev.last_resolution = item.get_string("last_resolution");
@@ -668,6 +671,8 @@ bool SettingsStore::save() const {
       << touch_mode_id(prefs_.touch_input_mode) << "\",\n";
   out << "  \"auto_start_service\": "
       << (prefs_.auto_start_service ? "true" : "false") << ",\n";
+  out << "  \"auto_connect_on_plug\": "
+      << (prefs_.auto_connect_on_plug ? "true" : "false") << ",\n";
   out << "  \"auto_check_updates\": "
       << (prefs_.auto_check_updates ? "true" : "false") << ",\n";
   out << "  \"update_mirror_prefix\": \""
@@ -699,6 +704,8 @@ bool SettingsStore::save() const {
     out << "      \"platform\": \""
         << deskmate::protocol::client_platform_name(d.platform) << "\",\n";
     out << "      \"allowed\": " << (d.allowed ? "true" : "false") << ",\n";
+    out << "      \"manual_connect_only\": "
+        << (d.manual_connect_only ? "true" : "false") << ",\n";
     out << "      \"last_connected_epoch_s\": " << d.last_connected_epoch_s
         << ",\n";
     out << "      \"first_paired_epoch_s\": " << d.first_paired_epoch_s << ",\n";
@@ -888,6 +895,9 @@ bool SettingsStore::record_seen_device(
         if (dup.last_connected_epoch_s > existing.last_connected_epoch_s) {
           existing.last_connected_epoch_s = dup.last_connected_epoch_s;
         }
+        if (dup.manual_connect_only) {
+          existing.manual_connect_only = true;
+        }
         prefs_.paired_devices.erase(prefs_.paired_devices.begin() +
                                     static_cast<std::ptrdiff_t>(matched_indices[k]));
         changed = true;
@@ -1046,6 +1056,9 @@ void SettingsStore::deduplicate_loaded_devices() {
         if (!cand.allowed) {
           existing.allowed = false;
         }
+        if (cand.manual_connect_only) {
+          existing.manual_connect_only = true;
+        }
         found = true;
         break;
       }
@@ -1062,6 +1075,17 @@ void SettingsStore::set_allowed(const std::string& id, bool allowed) {
     auto& d = prefs_.paired_devices[*idx];
     if (d.allowed != allowed) {
       d.allowed = allowed;
+      save();
+    }
+  }
+}
+
+void SettingsStore::set_manual_connect_only(const std::string& id,
+                                            bool manual_only) {
+  if (const auto idx = find_device_index(id); idx.has_value()) {
+    auto& d = prefs_.paired_devices[*idx];
+    if (d.manual_connect_only != manual_only) {
+      d.manual_connect_only = manual_only;
       save();
     }
   }
@@ -1092,6 +1116,14 @@ bool SettingsStore::is_allowed(const std::string& id) const {
     return prefs_.paired_devices[*idx].allowed;
   }
   return true;
+}
+
+bool SettingsStore::is_manual_connect_only(const std::string& id,
+                                           const std::string& serial) const {
+  if (const auto idx = find_device_index(id, serial); idx.has_value()) {
+    return prefs_.paired_devices[*idx].manual_connect_only;
+  }
+  return false;
 }
 
 std::vector<std::string> SettingsStore::blocked_device_ids() const {

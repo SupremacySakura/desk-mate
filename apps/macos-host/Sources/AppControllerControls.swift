@@ -418,6 +418,51 @@ extension AppController {
         syncWindow()
     }
 
+    func setAutoConnectOnPlug(_ enabled: Bool) {
+        autoConnectOnPlug = enabled
+        UserDefaults.standard.set(enabled, forKey: Self.autoConnectOnPlugPreference)
+        syncAutoConnectPolicyToBridge()
+        syncWindow()
+    }
+
+    func setDeviceManualConnectOnly(id: String, manualOnly: Bool) {
+        pairedStore.setManualConnectOnly(id: id, manualOnly: manualOnly)
+        syncAutoConnectPolicyToBridge()
+        syncWindow()
+    }
+
+    func connectPendingDevice(_ deviceID: String) {
+        guard serviceRunning, let bridge else { return }
+        if deviceID.isEmpty {
+            dm_bridge_connect_pending_device(bridge, nil)
+        } else {
+            deviceID.withCString { cStr in
+                dm_bridge_connect_pending_device(bridge, cStr)
+            }
+        }
+        syncWindow()
+    }
+
+    func syncAutoConnectPolicyToBridge() {
+        guard let bridge else { return }
+        dm_bridge_set_auto_connect_on_plug(bridge, autoConnectOnPlug ? 1 : 0)
+        let manualIDs = pairedStore.manualConnectDeviceIDs()
+        if manualIDs.isEmpty {
+            dm_bridge_set_manual_connect_devices(bridge, nil, 0)
+            return
+        }
+        let cStrings: [UnsafeMutablePointer<CChar>?] = manualIDs.map { strdup($0) }
+        defer {
+            for ptr in cStrings {
+                free(ptr)
+            }
+        }
+        let constPointers: [UnsafePointer<CChar>?] = cStrings.map { UnsafePointer($0) }
+        constPointers.withUnsafeBufferPointer { buffer in
+            dm_bridge_set_manual_connect_devices(bridge, buffer.baseAddress, Int32(buffer.count))
+        }
+    }
+
     func setServiceRunning(_ enabled: Bool) {
         guard !serviceTransitioning else { return }
         if enabled {
@@ -552,6 +597,7 @@ extension AppController {
         }
         pairedStore.remove(id: id)
         syncBlockedDevicesToBridge()
+        syncAutoConnectPolicyToBridge()
         syncWindow()
     }
 

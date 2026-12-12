@@ -160,6 +160,15 @@ extension HostWindow {
             Rectangle().fill(StudioPalette.softHairline).frame(height: 1.0)
 
             controlToggleRow(
+                title: "插入设备时自动连接",
+                subtitle: "关闭后插入平板仅在左侧显示为待连接设备，不会自动唤起平板端应用，避免打断充电或文件传输。",
+                isOn: state.autoConnectOnPlug,
+                action: { setAutoConnectOnPlug(!state.autoConnectOnPlug) }
+            )
+
+            Rectangle().fill(StudioPalette.softHairline).frame(height: 1.0)
+
+            controlToggleRow(
                 title: "跨端剪贴板同步（纯 USB）",
                 subtitle: "自动双向同步纯文本剪贴板，无需网络权限（仅支持 UTF-8 纯文本，上限 64 KB）。",
                 isOn: state.clipboardSyncEnabled,

@@ -58,9 +58,12 @@ struct HostWindow: View {
     let setLaunchAtLogin: (Bool) -> Void
     let openLoginItemsSettings: () -> Void
     let setAutoStartService: (Bool) -> Void
+    let setAutoConnectOnPlug: (Bool) -> Void
     let setServiceRunning: (Bool) -> Void
     let refreshDevices: () -> Void
+    let connectPendingDevice: (String) -> Void
     let setDeviceAllowed: (String, Bool) -> Void
+    let setDeviceManualConnectOnly: (String, Bool) -> Void
     let setDevicePreferredPosition: (String, DisplayPosition?) -> Void
     let renameDevice: (String, String) -> Void
     let removeDevice: (String) -> Void

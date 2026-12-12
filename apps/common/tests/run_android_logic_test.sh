@@ -62,11 +62,13 @@ echo "==> javac pure-Java Android logic tests"
   "$JAVA_SRC/CanvasGestureRecognizer.java" \
   "$JAVA_SRC/ConnectionDiagnostics.java" \
   "$JAVA_SRC/ClipboardSyncHelper.java" \
+  "$JAVA_SRC/UsbAutoLaunchPolicy.java" \
   "$TEST_SRC/DrawingTabletLogicTest.java" \
   "$TEST_SRC/PressureCurveTest.java" \
   "$TEST_SRC/CanvasGestureRecognizerTest.java" \
   "$TEST_SRC/ConnectionDiagnosticsTest.java" \
-  "$TEST_SRC/ClipboardSyncHelperTest.java"
+  "$TEST_SRC/ClipboardSyncHelperTest.java" \
+  "$TEST_SRC/UsbAutoLaunchPolicyTest.java"
 
 echo "==> java dev.deskmate.client.DrawingTabletLogicTest"
 "$JAVA_HOME/bin/java" -cp "$TMP_CLASSES" dev.deskmate.client.DrawingTabletLogicTest
@@ -82,3 +84,6 @@ echo "==> java dev.deskmate.client.ConnectionDiagnosticsTest"
 
 echo "==> java dev.deskmate.client.ClipboardSyncHelperTest"
 "$JAVA_HOME/bin/java" -cp "$TMP_CLASSES" dev.deskmate.client.ClipboardSyncHelperTest
+
+echo "==> java dev.deskmate.client.UsbAutoLaunchPolicyTest"
+"$JAVA_HOME/bin/java" -cp "$TMP_CLASSES" dev.deskmate.client.UsbAutoLaunchPolicyTest

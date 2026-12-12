@@ -87,6 +87,8 @@ HostController::HostController(HostOptions options, std::string settings_path)
   audio_target_device_ids_ = prefs.audio_target_device_ids;
   audio_mute_host_ = prefs.audio_mute_host;
   auto_start_service_ = prefs.auto_start_service;
+  auto_connect_on_plug_.store(prefs.auto_connect_on_plug,
+                              std::memory_order_relaxed);
   updater_.set_preferences(prefs.auto_check_updates, prefs.update_mirror_prefix);
 
 #ifdef _WIN32
@@ -272,6 +274,8 @@ void HostController::stop_service_internal() {
     standby_channels_.clear();
     finished_channels_.clear();
     online_device_ids_.clear();
+    pending_connect_devices_.clear();
+    manual_connect_allow_until_.clear();
     manually_disconnected_ids_.clear();
     manually_disconnected_names_.clear();
     passively_disconnected_reasons_.clear();
@@ -472,10 +476,13 @@ HostUiState HostController::snapshot_ui_state() {
 
   view.service_running = service_running_;
   view.auto_start_service = auto_start_service_;
+  view.auto_connect_on_plug =
+      auto_connect_on_plug_.load(std::memory_order_acquire);
   view.launch_at_login = startup_status_.launch_at_login_enabled;
   view.startup_summary = startup_status_.status_description;
   view.startup_error = startup_status_.error_message;
   view.paired_devices = store_.prefs().paired_devices;
+  view.pending_connect_devices = pending_connect_devices_;
   view.online_device_ids = online_device_ids_;
   view.blocked_device_names = blocked_device_names_;
   view.blocked_device_name =
@@ -1105,6 +1112,9 @@ std::string HostController::build_diagnostic_locked() const {
      << "（开机启动="
      << (startup_status_.launch_at_login_enabled ? "true" : "false")
      << "，自动启动=" << (auto_start_service_ ? "true" : "false")
+     << "，插线自动连接="
+     << (auto_connect_on_plug_.load(std::memory_order_acquire) ? "true"
+                                                               : "false")
      << "，剪贴板同步="
      << (clipboard_sync_enabled_.load(std::memory_order_acquire) ? "true"
                                                                  : "false")
