@@ -501,6 +501,9 @@ deskmate::protocol::IoResult AccessoryIo::write(
       write_would_block_.fetch_add(1, std::memory_order_relaxed);
       return {deskmate::protocol::IoStatus::WouldBlock, 0};
     }
+    if (error == EIO || error == ENODEV || error == EPIPE || error == EBADF) {
+      hung_up_.store(true, std::memory_order_release);
+    }
     write_errors_.fetch_add(1, std::memory_order_relaxed);
     LOGE("write failed errno=%d (%s)", error, std::strerror(error));
     return {deskmate::protocol::IoStatus::Error, 0};

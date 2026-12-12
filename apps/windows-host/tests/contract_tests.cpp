@@ -1739,7 +1739,7 @@ void test_windows_pen_state_machine_fallback_and_mirror_cache() {
     CHECK(!sink.pen_reset_called);
   }
 
-  // 2. PT_PEN failed release preserves contact state so reset() cleans up.
+  // 2. PT_PEN failed HoverExit/Cancel immediately forces reset_pen_input() and zeroes state.
   {
     MockTouchSink sink;
     sink.pen_available = true;
@@ -1754,17 +1754,19 @@ void test_windows_pen_state_machine_fallback_and_mirror_cache() {
     CHECK(inj.inject_pen(down));
 
     sink.pen_send_ok = false;
+    sink.pen_reset_called = false;
     PenInputEvent exit_ev{};
     exit_ev.phase = PenPhase::HoverExit;
     exit_ev.x = 0.4F;
     exit_ev.y = 0.4F;
     CHECK(!inj.inject_pen(exit_ev));
     CHECK(inj.dropped_events() == 1U);
+    CHECK(sink.pen_reset_called);
 
     sink.pen_send_ok = true;
     sink.pen_reset_called = false;
     inj.reset();
-    CHECK(sink.pen_reset_called);
+    CHECK(!sink.pen_reset_called);
   }
 
   // 3. Mouse fallback (no PT_PEN): HoverExit, Cancel, and reset() emit LeftUp,
@@ -1807,9 +1809,9 @@ void test_windows_pen_state_machine_fallback_and_mirror_cache() {
     sink.mouse_post_ok = false;
     CHECK(!inj.inject_pen(exit_ev));
     sink.mouse_post_ok = true;
+    // After failed HoverExit, state is already zeroed so reset() does not emit a stale LeftUp.
     inj.reset();
-    CHECK(sink.mouse_events.size() == 2U &&
-          sink.mouse_events[1].first == MouseActionKind::LeftUp);
+    CHECK(sink.mouse_events.size() == 1U);
   }
 
   // 4. Mirror / DrawingTablet physical monitor cache clear allows switching

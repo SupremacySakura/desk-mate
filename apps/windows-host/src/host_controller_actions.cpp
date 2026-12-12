@@ -407,6 +407,12 @@ void HostController::set_link_work_mode(std::uint64_t link_id,
   }
   const auto status = ch->session->set_work_mode(mode);
   if (status == deskmate::protocol::SessionCommandStatus::Ok) {
+    if (ch->injector != nullptr) {
+      std::lock_guard ilock(ch->injector_mutex);
+      ch->injector->set_drawing_tablet_mode(
+          mode == deskmate::protocol::WorkMode::DrawingTablet);
+      ch->injector->reset();
+    }
     ch->capture_dirty.store(true, std::memory_order_release);
     {
       std::lock_guard wlock(ch->wake_mutex);
@@ -1347,6 +1353,10 @@ void HostController::handle_host_event(deskmate::protocol::HostEvent event) {
   for (auto& ch : list) {
     (void)ch->session->handle_host_event(event);
     if (event == deskmate::protocol::HostEvent::WillSleep) {
+      if (ch->injector != nullptr) {
+        std::lock_guard ilock(ch->injector_mutex);
+        ch->injector->reset();
+      }
       ch->capture_dirty.store(true, std::memory_order_release);
       request_capture_sync(ch, true);
     }

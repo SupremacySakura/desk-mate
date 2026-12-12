@@ -29,6 +29,7 @@ export class AccessoryLink {
   private disposed: boolean = false;
   private retryRequired: boolean = false;
   private pendingReconnect: boolean = false;
+  private pendingDisconnect: boolean = false;
   private reconnectTimer: number = -1;
   private state: LinkState = 'searching';
   private message: string = 'waiting for USB accessory';
@@ -45,6 +46,7 @@ export class AccessoryLink {
       return;
     }
     this.disposed = false;
+    this.pendingDisconnect = false;
     this.pollTimer = setInterval(() => {
       this.tick();
     }, 1000);
@@ -54,6 +56,7 @@ export class AccessoryLink {
   stop(): void {
     this.disposed = true;
     this.pendingReconnect = false;
+    this.pendingDisconnect = false;
     if (this.reconnectTimer >= 0) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = -1;
@@ -68,12 +71,13 @@ export class AccessoryLink {
   }
 
   retry(): void {
+    this.pendingDisconnect = false;
     this.retryRequired = false;
     this.tick();
   }
 
   disconnectSession(): void {
-    if (this.disposed || this.busy) {
+    if (this.disposed) {
       return;
     }
     if (this.reconnectTimer >= 0) {
@@ -81,6 +85,11 @@ export class AccessoryLink {
       this.reconnectTimer = -1;
     }
     this.pendingReconnect = false;
+    if (this.busy) {
+      this.pendingDisconnect = true;
+      return;
+    }
+    this.pendingDisconnect = false;
     this.closeAccessory();
     this.disconnect('user_disconnected');
   }
@@ -93,6 +102,7 @@ export class AccessoryLink {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = -1;
     }
+    this.pendingDisconnect = false;
     if (this.busy) {
       this.pendingReconnect = true;
       return;
@@ -207,6 +217,11 @@ export class AccessoryLink {
     this.busy = true;
     this.authorizeAndOpen().finally(() => {
       this.busy = false;
+      if (this.pendingDisconnect && !this.disposed) {
+        this.pendingDisconnect = false;
+        this.disconnectSession();
+        return;
+      }
       if (this.pendingReconnect && !this.disposed) {
         this.pendingReconnect = false;
         this.reconnect();
@@ -248,7 +263,7 @@ export class AccessoryLink {
       this.fail(`requestAccessoryRight failed: ${failure.code}`);
       return;
     }
-    if (this.disposed) {
+    if (this.disposed || this.pendingDisconnect) {
       return;
     }
     if (!granted) {
@@ -275,7 +290,7 @@ export class AccessoryLink {
       this.fail(`invalid accessoryFd=${opened.accessoryFd}`);
       return;
     }
-    if (this.disposed) {
+    if (this.disposed || this.pendingDisconnect) {
       usbManager.closeAccessory(opened);
       return;
     }

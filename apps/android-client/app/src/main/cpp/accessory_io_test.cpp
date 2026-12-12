@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <csignal>
 #include <fcntl.h>
 #include <poll.h>
 #include <string>
@@ -439,9 +440,23 @@ void test_sync_eof_zero_bytes_updates_stats() {
   CHECK(io.stats().read_would_block == 1U);
 }
 
+void test_write_fatal_errno_marks_hung_up() {
+  Pipe pipe;
+  CHECK(pipe.read_fd >= 0 && pipe.write_fd >= 0);
+  deskmate::android::AccessoryIo io(pipe.write_fd);
+  pipe.close_read();
+  CHECK(!io.hung_up());
+  const std::array<std::uint8_t, 4> payload{1, 2, 3, 4};
+  const auto res = io.write(payload);
+  CHECK(res.status == deskmate::protocol::IoStatus::Error);
+  CHECK(io.hung_up());
+  CHECK(io.stats().write_errors == 1U);
+}
+
 }  // namespace
 
 int main() {
+  std::signal(SIGPIPE, SIG_IGN);
   test_pollin_gates_read();
   test_partial_write_reports_exact_prefix();
   test_cancel_wakes_eventfd();
@@ -453,6 +468,7 @@ int main() {
   test_sync_staging_splits_large_packet_without_extra_read();
   test_cancel_blocks_sync_read_even_with_pollin_permit();
   test_sync_eof_zero_bytes_updates_stats();
+  test_write_fatal_errno_marks_hung_up();
   if (failures != 0) {
     std::fprintf(stderr, "%d Android I/O test(s) failed\n", failures);
     return 1;
