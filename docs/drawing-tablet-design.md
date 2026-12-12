@@ -337,6 +337,11 @@ func postTabletPoint(
    - **办公防误触 10 秒笔激活门控与 HUD 一键「仅笔防误触」**：持久化「画布双指手势」主开关（`deskMateCanvasGesturesEnabled`，默认开启）、「扩展/镜像屏手势激活方式」（`deskMateCanvasGestureActivation`，默认「用笔后 10 秒内自动激活」，可选「始终启用」）与「仅笔防误触」开关（`deskMatePenOnlyMode`，默认关闭，与全屏 HUD 展开栏快捷开关双向同步）；开启「仅笔防误触」后画面内 100% 屏蔽单指触控、仅响应手写笔直画 + 双指画布手势 + 双/三指撤销重做，且不受 10 秒超时限制，收起态 HUD 胶囊附带微弱笔形徽标；当主机宣告 `kInputCapCanvasNativeTouch (0x0100)` 时，激活期发出的双指缩放/平移/旋转帧附加 `kInputFlagCanvasTouch (0x0020)`（旧版主机省略该标志保持向后兼容）。
    - **双桌面主控端最小路由适配**：
      - `macOS Host`（`InputInjector.swift`、`TrackpadKeyboardInjector.swift`、`AppControllerBridge/Capture.swift`）与 `Windows Host`（`input_injector.cpp`、`trackpad_engine.cpp`、`host_controller_usb.cpp`）在 `WorkMode::DrawingTablet` 下开启触控板右键轻点与系统切桌手势屏蔽（`suppressTapAndSystemGestures` / `set_suppress_taps(true)`），允许笔悬停与双指平滑滚动并行，并在落笔触屏瞬间平滑收敛滚轮惯性而不误松用户正在按住的 ExpressKeys 修饰键（如 `Space` 抓手）。
+4. **桌面端笔触互斥与画布手势重构（PR-3）**：✅ **已落地（`apps/windows-host/`、`apps/macos-host/`）**
+   - **能力位宣告**：`Windows Host`（`aoa_links.cpp`）与 `macOS Host`（`BridgeInternal.hpp`、`AppControllerBridge.swift`）统一宣告 `kInputCapCanvasNativeTouch (0x0100)`，与移动端自动协商对接；
+   - **450 ms 笔触互斥保护**：双端注入器精确维护笔活跃态（`HoverEnter / HoverMove / Down / Move` 置为活跃）与 `Up / HoverExit / Cancel` 结束时间戳，在笔活跃及抬笔/离屏后 `450 ms` 保护期内丢弃单指触控并安全释放残留左键按下态，同时正常放行 `kInputFlagCanvasTouch`、`kInputFlagTrackpadSurface` 多指手势与键盘/ExpressKeys 快捷键；
+   - **Windows 原生 `PT_TOUCH` 直通与平滑降级**：收到 `kInputFlagCanvasTouch (0x0020)` 多指帧时，无论当前触控模式为何均优先直通 `Win32TouchInputSink::send_native_touch`（`PT_TOUCH` / `InjectTouchInput`，在 Per-Monitor V2 DPI 上下文下与 `PT_PEN` 共享目标显示器 bounds）；若不可用或注入失败（如 UIPI 拦截），自动平滑降级为以双指中心点为锚点的连续 `Ctrl + Wheel` 缩放与平滑平移，并在 `TouchUp / TouchCancel`、切模式、落笔或 `reset()` 时归零全部触点；
+   - **macOS 原生平滑缩放**：收到 `kInputFlagCanvasTouch` 双指帧时映射为锚定目标屏双指中心的原生 `CGEvent` / `NSEventType.magnify`（`began → changed → ended`）与连续像素级滚动，在 `TouchUp / TouchCancel`、落笔、切模式或 `reset()` 时成对发送结束事件并清空状态。
 
 ---
 

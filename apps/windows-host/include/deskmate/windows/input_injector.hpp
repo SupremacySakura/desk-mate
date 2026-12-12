@@ -220,7 +220,8 @@ class InputInjector {
 
   bool inject(const deskmate::protocol::InputEvent& event,
               double now_seconds = -1.0);
-  bool inject_pen(const deskmate::protocol::PenInputEvent& event);
+  bool inject_pen(const deskmate::protocol::PenInputEvent& event,
+                  double now_seconds = -1.0);
   void tick(double now_seconds = -1.0);
   void reset();
   void notify_display_topology_changed();
@@ -255,6 +256,7 @@ class InputInjector {
   bool process_legacy(const deskmate::protocol::InputEvent& event, double now);
   bool evaluate_frame(double now);
   bool dispatch_native_touch();
+  bool evaluate_canvas_touch_fallback(double now);
   bool evaluate_relative_trackpad(double now);
   bool evaluate_compatible_gestures(double now);
   bool evaluate_single_touch_only(double now);
@@ -264,8 +266,11 @@ class InputInjector {
   void perform_left_click(int x, int y, double now);
   void perform_right_click(int x, int y);
   void reset_touch_state_only(bool release_keys = true);
+  void release_residual_single_finger_press();
+  void release_canvas_pinch_ctrl();
   void release_pen_contact_if_down();
   void reset_gesture_tracking_only();
+  [[nodiscard]] bool is_pen_palm_protected(double now) const noexcept;
   void current_trackpad_cursor(int& x, int& y);
   void map_point(float nx, float ny, int& x, int& y) const;
   void clamp_to_rect(int& x, int& y, const DesktopRect& rect) const;
@@ -317,9 +322,17 @@ class InputInjector {
   bool multi_swipe_triggered_{false};
 
   bool native_touch_active_{false};
+  bool canvas_touch_active_{false};
+  bool canvas_touch_fallback_active_{false};
+  bool canvas_pinch_ctrl_held_{false};
+  double canvas_prev_dist_px_{0.0};
+  double canvas_zoom_rem_{0.0};
   bool drawing_tablet_mode_{false};
   bool pen_active_{false};
+  bool pen_in_proximity_{false};
   bool pen_contact_down_{false};
+  bool has_pen_last_inactive_{false};
+  double pen_last_inactive_time_{0.0};
 
   // Legacy non-multitouch wire fallback state.
   bool primary_down_{false};

@@ -33,6 +33,11 @@ final class MockPenSink: TouchInputSink {
         let dy: Int32
         let phase: TouchScrollPhase
     }
+    struct MagnifyCall: Equatable {
+        let point: CGPoint
+        let magnification: Double
+        let phase: TouchGesturePhase
+    }
     struct ShortcutCall: Equatable {
         let keyCode: CGKeyCode
         let modifiers: CGEventFlags
@@ -48,6 +53,7 @@ final class MockPenSink: TouchInputSink {
     var tabletPointCalls: [TabletPointCall] = []
     var mouseCalls: [MouseCall] = []
     var scrollCalls: [ScrollCall] = []
+    var magnifyCalls: [MagnifyCall] = []
     var shortcutCalls: [ShortcutCall] = []
     var keyCalls: [(keyCode: CGKeyCode, down: Bool, modifiers: CGEventFlags)] = []
     var virtualHIDCalls: [(mode: TouchInputMode, contactCount: Int)] = []
@@ -76,6 +82,13 @@ final class MockPenSink: TouchInputSink {
         momentumPhase: TouchMomentumPhase
     ) {
         scrollCalls.append(ScrollCall(dx: deltaX, dy: deltaY, phase: phase))
+    }
+    func postMagnify(
+        at point: CGPoint,
+        magnification: Double,
+        phase: TouchGesturePhase
+    ) {
+        magnifyCalls.append(MagnifyCall(point: point, magnification: magnification, phase: phase))
     }
     func postShortcut(keyCode: CGKeyCode, modifiers: CGEventFlags) {
         shortcutCalls.append(ShortcutCall(keyCode: keyCode, modifiers: modifiers))
@@ -428,6 +441,97 @@ struct PenInputTestMain {
                 mainDisplayBounds: mainBounds
             )
             assertTrue(resolvedTablet == secondaryMirrorBounds, "DrawingTablet (workMode == 4) uses mirrored physical display bounds")
+        }
+
+        // 8. v1.20 Step 3: 450 ms palm-exclusion guard & kInputFlagCanvasTouch smooth magnification/pan.
+        do {
+            let sink = MockPenSink()
+            let engine = TouchInputEngine(sink: sink, mode: .compatibleGestures)
+
+            func singleMt(_ kind: DMInputEventValue.Kind, _ id: Int, _ x: Float, _ y: Float) -> DMInputEventValue {
+                DMInputEventValue(
+                    kind: kind,
+                    pointerID: id,
+                    flags: 0x0002 | 0x0004 | 0x0001 | (1 << 8),
+                    x: x,
+                    y: y
+                )
+            }
+            func canvasMt(_ kind: DMInputEventValue.Kind, _ id: Int, _ x: Float, _ y: Float, commit: Bool, count: Int) -> DMInputEventValue {
+                DMInputEventValue(
+                    kind: kind,
+                    pointerID: id,
+                    flags: 0x0002 | 0x0020 | (commit ? 0x0004 : 0) | ((count & 0x0F) << 8),
+                    x: x,
+                    y: y
+                )
+            }
+
+            // 8a. Residual single-finger drag is released when pen hovers in.
+            assertTrue(engine.process(singleMt(.touchDown, 1, 0.2, 0.2), displayBounds: bounds, now: 1.0), "Single finger down")
+            assertTrue(engine.process(singleMt(.touchMove, 1, 0.25, 0.25), displayBounds: bounds, now: 1.06), "Single finger drag")
+            assertTrue(sink.mouseCalls.contains { $0.type == .leftMouseDown }, "Single drag started")
+
+            assertTrue(engine.processPen(DMPenInputEventValue(phase: .hoverEnter, flags: 0x0001, x: 0.5, y: 0.5), displayBounds: bounds, now: 1.10), "Pen hover enter")
+            assertTrue(sink.mouseCalls.last?.type == .leftMouseUp, "Residual single-finger press released on pen hover")
+
+            // Blocked while pen active.
+            sink.mouseCalls.removeAll()
+            assertTrue(!engine.process(singleMt(.touchDown, 2, 0.3, 0.3), displayBounds: bounds, now: 1.12), "Single touch dropped while pen active")
+            assertTrue(sink.mouseCalls.isEmpty, "No mouse event injected while pen active")
+
+            // Pen Down -> Up at t=2.000; 449 ms blocked, 450 ms allowed; CanvasTouch & Key pass through.
+            assertTrue(engine.processPen(DMPenInputEventValue(phase: .down, flags: 0x0003, x: 0.5, y: 0.5, pressure: 0.7), displayBounds: bounds, now: 1.90), "Pen down")
+            assertTrue(engine.processPen(DMPenInputEventValue(phase: .up, flags: 0x0001, x: 0.5, y: 0.5), displayBounds: bounds, now: 2.000), "Pen up")
+
+            assertTrue(!engine.process(singleMt(.touchDown, 3, 0.3, 0.3), displayBounds: bounds, now: 2.449), "Single touch blocked at 449 ms")
+            assertTrue(sink.mouseCalls.isEmpty, "No mouse event at 449 ms")
+
+            let keyEv = DMInputEventValue(kind: .key, flags: 0x0001, keycode: 0x2C)
+            assertTrue(engine.process(keyEv, displayBounds: bounds, now: 2.449), "Key event allowed during protection window")
+            assertTrue(!sink.keyCalls.isEmpty, "Key delivered during protection window")
+
+            // 8b. kInputFlagCanvasTouch smooth magnify (began -> changed -> ended) anchored at target midpoint, no Cmd+/-/=.
+            assertTrue(engine.process(canvasMt(.touchDown, 10, 0.45, 0.50, commit: false, count: 2), displayBounds: bounds, now: 2.449), "Canvas pinch down 1")
+            assertTrue(engine.process(canvasMt(.touchDown, 11, 0.55, 0.50, commit: true, count: 2), displayBounds: bounds, now: 2.449), "Canvas pinch down 2")
+            assertTrue(approxPoint(sink.cursor, CGPoint(x: 600.0, y: 600.0)), "Cursor anchored at two-finger center in displayBounds")
+            assertTrue(engine.process(canvasMt(.touchMove, 10, 0.35, 0.50, commit: false, count: 2), displayBounds: bounds, now: 2.460), "Canvas pinch move 1")
+            assertTrue(engine.process(canvasMt(.touchMove, 11, 0.65, 0.50, commit: true, count: 2), displayBounds: bounds, now: 2.460), "Canvas pinch move 2")
+            assertTrue(sink.shortcutCalls.isEmpty, "Canvas touch pinch must not emit discrete Cmd+/- shortcuts")
+            assertTrue(sink.magnifyCalls.count >= 2, "Smooth magnify began + changed emitted")
+            assertTrue(sink.magnifyCalls[0].phase == .began && sink.magnifyCalls[1].phase == .changed && sink.magnifyCalls[1].magnification > 0.0, "Positive magnification delta")
+            assertTrue(approxPoint(sink.magnifyCalls[1].point, CGPoint(x: 600.0, y: 600.0)), "Magnify centered at target display midpoint")
+
+            assertTrue(engine.process(canvasMt(.touchUp, 10, 0.35, 0.50, commit: false, count: 1), displayBounds: bounds, now: 2.480), "Canvas pinch up 1")
+            assertTrue(engine.process(canvasMt(.touchUp, 11, 0.65, 0.50, commit: true, count: 0), displayBounds: bounds, now: 2.480), "Canvas pinch up 2")
+            assertTrue(sink.magnifyCalls.last?.phase == .ended, "Magnify ended cleanly on TouchUp")
+
+            // Single-finger touch allowed at exactly 450 ms (relative to Pen Up at 2.000).
+            assertTrue(engine.process(singleMt(.touchDown, 4, 0.3, 0.3), displayBounds: bounds, now: 2.450), "Single touch allowed at 450 ms")
+            assertTrue(engine.process(singleMt(.touchUp, 4, 0.3, 0.3), displayBounds: bounds, now: 2.460), "Single touch up")
+            assertTrue(sink.mouseCalls.contains { $0.type == .leftMouseDown } && sink.mouseCalls.contains { $0.type == .leftMouseUp }, "Single touch click works at 450 ms")
+
+            // 8c. Canvas pan emits continuous pixel scroll, and pen Down / TouchCancel / reset() settle magnify cleanly.
+            sink.scrollCalls.removeAll()
+            sink.shortcutCalls.removeAll()
+            assertTrue(engine.process(canvasMt(.touchDown, 20, 0.45, 0.50, commit: false, count: 2), displayBounds: bounds, now: 3.00), "Canvas pan down 1")
+            assertTrue(engine.process(canvasMt(.touchDown, 21, 0.55, 0.50, commit: true, count: 2), displayBounds: bounds, now: 3.00), "Canvas pan down 2")
+            assertTrue(engine.process(canvasMt(.touchMove, 20, 0.45, 0.40, commit: false, count: 2), displayBounds: bounds, now: 3.02), "Canvas pan move 1")
+            assertTrue(engine.process(canvasMt(.touchMove, 21, 0.55, 0.40, commit: true, count: 2), displayBounds: bounds, now: 3.02), "Canvas pan move 2")
+            assertTrue(sink.scrollCalls.contains { $0.phase == .began }, "Canvas pan emits continuous pixel scroll")
+            assertTrue(sink.shortcutCalls.isEmpty, "Canvas pan emits no shortcuts")
+            assertTrue(engine.process(canvasMt(.touchCancel, 20, 0.45, 0.40, commit: true, count: 0), displayBounds: bounds, now: 3.04), "Canvas pan TouchCancel")
+            assertTrue(sink.scrollCalls.last?.phase == .ended, "TouchCancel ends canvas scroll cleanly")
+
+            // Pen tip down mid-magnify emits .ended cleanly.
+            sink.magnifyCalls.removeAll()
+            assertTrue(engine.process(canvasMt(.touchDown, 30, 0.45, 0.50, commit: false, count: 2), displayBounds: bounds, now: 4.00), "Pinch before pen down 1")
+            assertTrue(engine.process(canvasMt(.touchDown, 31, 0.55, 0.50, commit: true, count: 2), displayBounds: bounds, now: 4.00), "Pinch before pen down 2")
+            assertTrue(engine.process(canvasMt(.touchMove, 30, 0.35, 0.50, commit: false, count: 2), displayBounds: bounds, now: 4.02), "Pinch move before pen down 1")
+            assertTrue(engine.process(canvasMt(.touchMove, 31, 0.65, 0.50, commit: true, count: 2), displayBounds: bounds, now: 4.02), "Pinch move before pen down 2")
+            assertTrue(sink.magnifyCalls.contains { $0.phase == .began } && sink.magnifyCalls.contains { $0.phase == .changed }, "Magnify active")
+            assertTrue(engine.processPen(DMPenInputEventValue(phase: .down, flags: 0x0003, x: 0.5, y: 0.5, pressure: 0.5), displayBounds: bounds, now: 4.03), "Pen down mid-magnify")
+            assertTrue(sink.magnifyCalls.last?.phase == .ended, "Pen down settles active magnify with .ended")
         }
 
         print("PASS macOS stylus pen input unit tests")

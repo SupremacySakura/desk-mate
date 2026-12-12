@@ -51,6 +51,7 @@ int failures = 0;
 class MockTouchSink final : public deskmate::windows::TouchInputSink {
  public:
   bool native_available{false};
+  bool send_native_touch_ok{true};
   bool pen_available{false};
   bool pen_send_ok{true};
   bool mouse_post_ok{true};
@@ -135,7 +136,7 @@ class MockTouchSink final : public deskmate::windows::TouchInputSink {
       const std::vector<deskmate::windows::TouchContactSample>& contacts)
       override {
     native_frames.push_back(contacts);
-    return native_available;
+    return native_available && send_native_touch_ok;
   }
   void reset_native_touch() override { native_reset_called = true; }
   [[nodiscard]] bool pen_injection_available() const override {
@@ -2909,6 +2910,8 @@ void test_windows_clipboard_sync_session_and_loop_guard() {
   CHECK(device.state() == deskmate::protocol::SessionState::Streaming);
   CHECK((device.host_capabilities().input_capabilities &
          deskmate::protocol::kInputCapClipboardSync) != 0U);
+  CHECK((device.host_capabilities().input_capabilities &
+         deskmate::protocol::kInputCapCanvasNativeTouch) != 0U);
   CHECK(link.clipboard_sync_negotiated());
 
   // Host -> Device
@@ -3122,6 +3125,231 @@ void test_hdr_wcg_color_pipeline_and_tone_mapping() {
   CHECK(nv12[5] >= 16U && nv12[5] <= 240U);
 }
 
+void test_windows_canvas_touch_passthrough_fallback_and_palm_guard() {
+  using namespace deskmate::protocol;
+  using namespace deskmate::windows;
+
+  auto make_canvas_mt = [](InputKind kind, std::uint8_t id, float x, float y,
+                           bool commit, std::uint8_t count) {
+    InputEvent ev{};
+    ev.kind = kind;
+    ev.pointer_id = id;
+    ev.x = x;
+    ev.y = y;
+    ev.flags = static_cast<std::uint16_t>(
+        kInputFlagMultiTouchFrame | kInputFlagCanvasTouch |
+        (commit ? kInputFlagFrameCommit : 0U) |
+        ((count & 0x0FU) << kInputFlagContactCountShift));
+    return ev;
+  };
+  auto make_single_mt = [](InputKind kind, std::uint8_t id, float x, float y,
+                           bool commit) {
+    InputEvent ev{};
+    ev.kind = kind;
+    ev.pointer_id = id;
+    ev.x = x;
+    ev.y = y;
+    ev.flags = static_cast<std::uint16_t>(
+        kInputFlagMultiTouchFrame | kInputFlagPrimaryButton |
+        (commit ? kInputFlagFrameCommit : 0U) |
+        (1U << kInputFlagContactCountShift));
+    return ev;
+  };
+  auto make_tp_2f = [](InputKind kind, std::uint8_t id, float x, float y,
+                       bool commit) {
+    InputEvent ev{};
+    ev.kind = kind;
+    ev.pointer_id = id;
+    ev.x = x;
+    ev.y = y;
+    ev.dx = 1.6F;
+    ev.flags = static_cast<std::uint16_t>(
+        kInputFlagTrackpadSurface | kInputFlagMultiTouchFrame |
+        (commit ? kInputFlagFrameCommit : 0U) |
+        (2U << kInputFlagContactCountShift));
+    return ev;
+  };
+
+  // 1. CompatibleGestures mode routes kInputFlagCanvasTouch directly to PT_TOUCH
+  //    with multi-monitor bounds aligned identically to PT_PEN.
+  {
+    MockTouchSink sink;
+    sink.native_available = true;
+    sink.pen_available = true;
+    InputInjector inj({-2560, 0, 2560, 1440}, &sink,
+                      TouchInputMode::CompatibleGestures);
+
+    CHECK(inj.inject(make_canvas_mt(InputKind::TouchDown, 0, 0.25F, 0.50F, false, 2), 1.00));
+    CHECK(inj.inject(make_canvas_mt(InputKind::TouchDown, 1, 0.75F, 0.50F, true, 2), 1.00));
+    CHECK(sink.native_frames.size() == 1U);
+    CHECK(sink.native_frames[0].size() == 2U);
+    CHECK(sink.native_frames[0][0].screen_x == -1920);
+    CHECK(sink.native_frames[0][0].screen_y == 720);
+    CHECK(sink.native_frames[0][1].screen_x == -640);
+    CHECK(sink.native_frames[0][1].screen_y == 720);
+    CHECK(sink.shortcuts.empty());
+
+    // Pen tip down clears active PT_TOUCH contacts cleanly without leaving dangling contacts.
+    PenInputEvent pen_down{};
+    pen_down.phase = PenPhase::Down;
+    pen_down.flags = kPenFlagInRange | kPenFlagTipDown;
+    pen_down.x = 0.25F;
+    pen_down.y = 0.50F;
+    pen_down.pressure = 0.6F;
+    CHECK(inj.inject_pen(pen_down, 1.02));
+    CHECK(sink.native_reset_called);
+    CHECK(sink.pen_samples.back().screen_x == -1920);
+    CHECK(sink.pen_samples.back().screen_y == 720);
+
+    // TouchCancel also drains active PT_TOUCH contacts to empty frame.
+    sink.native_frames.clear();
+    CHECK(inj.inject_pen(PenInputEvent{PenPhase::Up, kPenFlagInRange, 0.25F, 0.50F}, 1.04));
+    CHECK(inj.inject(make_canvas_mt(InputKind::TouchDown, 2, 0.4F, 0.5F, false, 2), 1.10));
+    CHECK(inj.inject(make_canvas_mt(InputKind::TouchDown, 3, 0.6F, 0.5F, true, 2), 1.10));
+    CHECK(sink.native_frames.size() == 1U && sink.native_frames.back().size() == 2U);
+    CHECK(inj.inject(make_canvas_mt(InputKind::TouchCancel, 2, 0.4F, 0.5F, true, 0), 1.12));
+    CHECK(sink.native_frames.back().empty());
+  }
+
+  // 2. Smooth Ctrl+Wheel & pan fallback when native_touch_available() == false
+  //    or when send_native_touch() fails mid-gesture (e.g. UIPI). Never Ctrl+'+'/'-'.
+  {
+    MockTouchSink sink;
+    sink.native_available = false;
+    InputInjector inj({1000, 0, 1000, 1000}, &sink,
+                      TouchInputMode::CompatibleGestures);
+
+    // Pinch out anchored at midpoint (1500, 500) -> Ctrl held + positive wheel_deltas.
+    CHECK(inj.inject(make_canvas_mt(InputKind::TouchDown, 0, 0.45F, 0.50F, false, 2), 2.00));
+    CHECK(inj.inject(make_canvas_mt(InputKind::TouchDown, 1, 0.55F, 0.50F, true, 2), 2.00));
+    CHECK(sink.cursor_x == 1500 && sink.cursor_y == 500);
+    CHECK(inj.inject(make_canvas_mt(InputKind::TouchMove, 0, 0.35F, 0.50F, false, 2), 2.02));
+    CHECK(inj.inject(make_canvas_mt(InputKind::TouchMove, 1, 0.65F, 0.50F, true, 2), 2.02));
+    CHECK(sink.shortcuts.empty());
+    CHECK(!sink.wheel_deltas.empty());
+    CHECK(sink.wheel_deltas.back().second > 0);
+    CHECK(!sink.scancode_events.empty() &&
+          sink.scancode_events[0].scancode == 0x1DU &&
+          sink.scancode_events[0].down);
+
+    // Lifting fingers releases Ctrl cleanly.
+    CHECK(inj.inject(make_canvas_mt(InputKind::TouchUp, 0, 0.35F, 0.50F, false, 1), 2.04));
+    CHECK(inj.inject(make_canvas_mt(InputKind::TouchUp, 1, 0.65F, 0.50F, true, 0), 2.04));
+    CHECK(sink.scancode_events.back().scancode == 0x1DU &&
+          !sink.scancode_events.back().down);
+    CHECK(sink.shortcuts.empty());
+
+    // Two-finger pan -> continuous scroll deltas without ZoomIn/ZoomOut shortcuts.
+    sink.wheel_deltas.clear();
+    sink.scrolls.clear();
+    CHECK(inj.inject(make_canvas_mt(InputKind::TouchDown, 4, 0.45F, 0.50F, false, 2), 3.00));
+    CHECK(inj.inject(make_canvas_mt(InputKind::TouchDown, 5, 0.55F, 0.50F, true, 2), 3.00));
+    CHECK(inj.inject(make_canvas_mt(InputKind::TouchMove, 4, 0.45F, 0.40F, false, 2), 3.02));
+    CHECK(inj.inject(make_canvas_mt(InputKind::TouchMove, 5, 0.55F, 0.40F, true, 2), 3.02));
+    CHECK(!sink.scrolls.empty());
+    CHECK(sink.shortcuts.empty());
+    CHECK(inj.inject(make_canvas_mt(InputKind::TouchUp, 4, 0.45F, 0.40F, false, 1), 3.04));
+    CHECK(inj.inject(make_canvas_mt(InputKind::TouchUp, 5, 0.55F, 0.40F, true, 0), 3.04));
+
+    // Runtime send_native_touch failure (UIPI) falls back cleanly and releases native contacts.
+    MockTouchSink uipi_sink;
+    uipi_sink.native_available = true;
+    uipi_sink.send_native_touch_ok = true;
+    InputInjector uipi_inj({0, 0, 1000, 1000}, &uipi_sink,
+                           TouchInputMode::CompatibleGestures);
+    CHECK(uipi_inj.inject(make_canvas_mt(InputKind::TouchDown, 0, 0.45F, 0.50F, false, 2), 4.00));
+    CHECK(uipi_inj.inject(make_canvas_mt(InputKind::TouchDown, 1, 0.55F, 0.50F, true, 2), 4.00));
+    uipi_sink.send_native_touch_ok = false;
+    CHECK(uipi_inj.inject(make_canvas_mt(InputKind::TouchMove, 0, 0.40F, 0.50F, false, 2), 4.02));
+    CHECK(uipi_inj.inject(make_canvas_mt(InputKind::TouchMove, 1, 0.60F, 0.50F, true, 2), 4.02));
+    CHECK(uipi_sink.native_reset_called);
+    CHECK(uipi_inj.inject(make_canvas_mt(InputKind::TouchMove, 0, 0.30F, 0.50F, false, 2), 4.04));
+    CHECK(uipi_inj.inject(make_canvas_mt(InputKind::TouchMove, 1, 0.70F, 0.50F, true, 2), 4.04));
+    CHECK(!uipi_sink.wheel_deltas.empty());
+    CHECK(uipi_sink.shortcuts.empty());
+    uipi_inj.reset();
+    CHECK(!uipi_sink.scancode_events.back().down);
+  }
+
+  // 3. Pen active + 450 ms palm-exclusion guard:
+  //    - Releases residual single-finger press on pen hover enter
+  //    - Blocks single-finger touch while pen is active and at 449 ms after pen Up/HoverExit
+  //    - Allows single-finger touch at exactly 450 ms
+  //    - Allows kInputFlagCanvasTouch, kInputFlagTrackpadSurface, and Key during guard window
+  {
+    MockTouchSink sink;
+    sink.pen_available = true;
+    sink.native_available = true;
+    InputInjector inj({0, 0, 1000, 1000}, &sink,
+                      TouchInputMode::CompatibleGestures);
+
+    // Pre-existing single-finger drag is safely released when pen hovers in.
+    CHECK(inj.inject(make_single_mt(InputKind::TouchDown, 1, 0.2F, 0.2F, true), 1.00));
+    CHECK(inj.inject(make_single_mt(InputKind::TouchMove, 1, 0.25F, 0.25F, true), 1.06));
+    CHECK(inj.primary_down());
+
+    PenInputEvent hover{};
+    hover.phase = PenPhase::HoverEnter;
+    hover.flags = kPenFlagInRange;
+    hover.x = 0.5F;
+    hover.y = 0.5F;
+    CHECK(inj.inject_pen(hover, 1.10));
+    CHECK(!inj.primary_down());
+    CHECK(sink.mouse_events.back().first == MouseActionKind::LeftUp);
+
+    // Single-finger touch blocked while hovering (pen_active_ == true).
+    sink.mouse_events.clear();
+    CHECK(!inj.inject(make_single_mt(InputKind::TouchDown, 2, 0.3F, 0.3F, true), 1.12));
+    CHECK(sink.mouse_events.empty());
+
+    // Pen Down -> Up at t=2.000 starts 450 ms protection window.
+    CHECK(inj.inject_pen(PenInputEvent{PenPhase::Down, kPenFlagInRange | kPenFlagTipDown, 0.5F, 0.5F, 0.5F}, 1.90));
+    CHECK(inj.inject_pen(PenInputEvent{PenPhase::Up, kPenFlagInRange, 0.5F, 0.5F, 0.0F}, 2.000));
+
+    // At 449 ms (t = 2.449): single-finger touch MUST be blocked, while canvas touch,
+    // TrackpadSurface 2-finger, and Key events MUST pass through.
+    CHECK(!inj.inject(make_single_mt(InputKind::TouchDown, 3, 0.3F, 0.3F, true), 2.449));
+    CHECK(sink.mouse_events.empty());
+
+    CHECK(inj.inject(make_canvas_mt(InputKind::TouchDown, 10, 0.4F, 0.5F, false, 2), 2.449));
+    CHECK(inj.inject(make_canvas_mt(InputKind::TouchDown, 11, 0.6F, 0.5F, true, 2), 2.449));
+    CHECK(sink.native_frames.size() == 1U && sink.native_frames[0].size() == 2U);
+    CHECK(inj.inject(make_canvas_mt(InputKind::TouchUp, 10, 0.4F, 0.5F, false, 1), 2.449));
+    CHECK(inj.inject(make_canvas_mt(InputKind::TouchUp, 11, 0.6F, 0.5F, true, 0), 2.449));
+
+    CHECK(inj.inject(make_tp_2f(InputKind::TouchDown, 12, 0.4F, 0.5F, false), 2.449));
+    CHECK(inj.inject(make_tp_2f(InputKind::TouchDown, 13, 0.45F, 0.5F, true), 2.449));
+    CHECK(inj.inject(make_tp_2f(InputKind::TouchUp, 12, 0.4F, 0.5F, false), 2.449));
+    CHECK(inj.inject(make_tp_2f(InputKind::TouchUp, 13, 0.45F, 0.5F, true), 2.449));
+
+    InputEvent key_ev{};
+    key_ev.kind = InputKind::Key;
+    key_ev.flags = kKeyFlagDown;
+    key_ev.keycode = 0x2C;
+    CHECK(inj.inject(key_ev, 2.449));
+    CHECK(!sink.scancode_events.empty());
+
+    // At exactly 450 ms (t = 2.450): single-finger touch is allowed again.
+    CHECK(inj.inject(make_single_mt(InputKind::TouchDown, 4, 0.3F, 0.3F, true), 2.450));
+    CHECK(inj.inject(make_single_mt(InputKind::TouchUp, 4, 0.3F, 0.3F, true), 2.460));
+    CHECK(sink.mouse_events.size() >= 2U);
+    CHECK(sink.mouse_events.back().first == MouseActionKind::LeftUp);
+
+    // HoverExit / Cancel also enforce 450 ms guard and reset() cleans up active PT_TOUCH.
+    CHECK(inj.inject_pen(PenInputEvent{PenPhase::HoverEnter, kPenFlagInRange, 0.5F, 0.5F}, 3.000));
+    CHECK(inj.inject_pen(PenInputEvent{PenPhase::HoverExit, 0, 0.5F, 0.5F}, 3.100));
+    CHECK(!inj.inject(make_single_mt(InputKind::TouchDown, 5, 0.3F, 0.3F, true), 3.549));
+    CHECK(inj.inject(make_single_mt(InputKind::TouchDown, 6, 0.3F, 0.3F, true), 3.550));
+    CHECK(inj.inject(make_single_mt(InputKind::TouchUp, 6, 0.3F, 0.3F, true), 3.560));
+
+    sink.native_reset_called = false;
+    CHECK(inj.inject(make_canvas_mt(InputKind::TouchDown, 14, 0.4F, 0.5F, false, 2), 4.0));
+    CHECK(inj.inject(make_canvas_mt(InputKind::TouchDown, 15, 0.6F, 0.5F, true, 2), 4.0));
+    inj.set_mode(TouchInputMode::SingleTouchOnly);
+    CHECK(sink.native_reset_called);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -3167,6 +3395,7 @@ int main() {
   test_installer_path_matching_registry_keys_and_apply_update_cli();
   test_windows_clipboard_sync_session_and_loop_guard();
   test_hdr_wcg_color_pipeline_and_tone_mapping();
+  test_windows_canvas_touch_passthrough_fallback_and_palm_guard();
   if (failures != 0) {
     return 1;
   }
