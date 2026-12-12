@@ -21,6 +21,12 @@ enum TouchMomentumPhase: Equatable {
     case end
 }
 
+enum TouchGesturePhase: Equatable {
+    case began
+    case changed
+    case ended
+}
+
 protocol TouchInputSink: AnyObject {
     func warpCursor(to point: CGPoint)
     func currentCursorLocation() -> CGPoint?
@@ -38,6 +44,11 @@ protocol TouchInputSink: AnyObject {
         deltaY: Int32,
         phase: TouchScrollPhase,
         momentumPhase: TouchMomentumPhase
+    )
+    func postMagnify(
+        at point: CGPoint,
+        magnification: Double,
+        phase: TouchGesturePhase
     )
     func postShortcut(keyCode: CGKeyCode, modifiers: CGEventFlags)
     func postKey(keyCode: CGKeyCode, down: Bool, modifiers: CGEventFlags, isRepeat: Bool)
@@ -66,6 +77,7 @@ extension TouchInputSink {
     func postScroll(at point: CGPoint, deltaX: Int32, deltaY: Int32, phase: TouchScrollPhase) {
         postScroll(at: point, deltaX: deltaX, deltaY: deltaY, phase: phase, momentumPhase: .none)
     }
+    func postMagnify(at point: CGPoint, magnification: Double, phase: TouchGesturePhase) {}
     func postKey(keyCode: CGKeyCode, down: Bool, modifiers: CGEventFlags, isRepeat: Bool) {}
     func postModifierFlags(_ modifiers: CGEventFlags, keyCode: CGKeyCode) {}
     func postConsumerKey(usage: UInt32, down: Bool) {}
@@ -179,6 +191,30 @@ final class LiveTouchInputSink: TouchInputSink {
             scroll.setIntegerValueField(.scrollWheelEventMomentumPhase, value: cgMom)
         }
         scroll.post(tap: .cghidEventTap)
+    }
+
+    func postMagnify(at point: CGPoint, magnification: Double, phase: TouchGesturePhase) {
+        guard let event = CGEvent(source: eventSource),
+              let gestureType = CGEventType(rawValue: 29),
+              let subtypeField = CGEventField(rawValue: 110),
+              let magField = CGEventField(rawValue: 113),
+              let phaseField = CGEventField(rawValue: 132) else {
+            return
+        }
+        // CGEvent type 29 (kCGEventGesture) with subtype 8 decodes to
+        // NSEventType.magnify (30) carrying magnification delta (113) and phase (132).
+        event.type = gestureType
+        event.location = point
+        event.setIntegerValueField(subtypeField, value: 8)
+        event.setDoubleValueField(magField, value: phase == .changed ? magnification : 0.0)
+        let cgPhase: CGGesturePhase
+        switch phase {
+        case .began: cgPhase = .began
+        case .changed: cgPhase = .changed
+        case .ended: cgPhase = .ended
+        }
+        event.setIntegerValueField(phaseField, value: Int64(cgPhase.rawValue))
+        event.post(tap: .cghidEventTap)
     }
 
     func postShortcut(keyCode: CGKeyCode, modifiers: CGEventFlags) {
@@ -481,11 +517,18 @@ final class TouchInputEngine {
 
     // Stylus / Pen high-priority absolute routing state
     private var penInProximity = false
+    private var penActive = false
+    private var penLastInactiveTime: TimeInterval?
     private var penIsEraser = false
     private var penTipDown = false
     private var penUsingSecondaryButton = false
     private var penLastPoint: CGPoint?
     private let penDeviceID: UInt64 = 1
+
+    // Canvas gesture passthrough state (kInputFlagCanvasTouch = 0x0020)
+    private var canvasTouchActive = false
+    private var canvasMagnifyActive = false
+    private var canvasPrevDistPts: CGFloat = 0
 
     // Legacy single-pointer / pre-multitouch fallback state
     private var legacyLastPoint: CGPoint?
@@ -596,7 +639,23 @@ final class TouchInputEngine {
             return quartzTrackpad.process(event, displayBounds: displayBounds, sink: sink, clientNow: effectiveTime, hostNow: now)
         }
         guard displayBounds.width > 0, displayBounds.height > 0 else { return false }
-        if currentMode == .virtualTrackpad {
+        let isTouchPointer = (event.kind == .touchDown || event.kind == .touchMove || event.kind == .touchUp || event.kind == .touchCancel)
+        let isSingleFingerTouch = isTouchPointer && !event.isCanvasTouch && event.reportedContactCount <= 1
+        let isActiveMultitouchGesture =
+            contacts.count >= 2 || twoFingerActive || twoFingerDidScroll ||
+            multiSwipeActive || maxFingersInGesture >= 2 || canvasTouchActive
+        if isSingleFingerTouch && !isActiveMultitouchGesture && isPenPalmProtected(at: effectiveTime) {
+            releaseResidualSingleFingerPress(displayBounds: displayBounds)
+            return false
+        }
+
+        if event.isCanvasTouch && !canvasTouchActive {
+            releaseResidualSingleFingerPress(displayBounds: displayBounds)
+            canvasTouchActive = true
+            canvasPrevDistPts = 0
+        }
+
+        if !event.isCanvasTouch && !canvasTouchActive && currentMode == .virtualTrackpad {
             if sink.virtualHIDAvailable(for: .virtualTrackpad) {
                 return processTrackpadVirtualHID(event, displayBounds: displayBounds, now: effectiveTime)
             }
@@ -656,8 +715,14 @@ final class TouchInputEngine {
                     primaryID = id
                 }
             }
-        case .touchUp, .touchCancel:
+        case .touchUp:
             contacts.removeValue(forKey: id)
+        case .touchCancel:
+            if (event.isCanvasTouch || canvasTouchActive) && event.isFrameCommit {
+                contacts.removeAll()
+            } else {
+                contacts.removeValue(forKey: id)
+            }
         case .scroll, .key:
             return false
         }
@@ -674,7 +739,7 @@ final class TouchInputEngine {
     func tick(displayBounds: CGRect, now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
         quartzTrackpad.tick(displayBounds: displayBounds, sink: sink, now: now)
         guard displayBounds.width > 0, displayBounds.height > 0 else { return }
-        guard !gestureCooldownUntilZero, contacts.count == 1 else { return }
+        guard !gestureCooldownUntilZero, !canvasTouchActive, contacts.count == 1, !isPenPalmProtected(at: now) else { return }
 
         switch currentMode {
         case .compatibleGestures:
@@ -702,8 +767,10 @@ final class TouchInputEngine {
     ) -> Bool {
         guard displayBounds.width > 0, displayBounds.height > 0 else { return false }
         let effectiveTime = event.timestampUs > 0 ? TimeInterval(event.timestampUs) * 1.0e-6 : now
+        let isHoverOrActive = (event.phase == .hoverEnter || event.phase == .hoverMove || event.phase == .down || event.phase == .move)
         let isTipContact = (event.phase == .down) || (event.phase == .move && event.tipDown)
         if isTipContact {
+            let settlePoint = penLastPoint ?? lastCursorPoint ?? CGPoint(x: displayBounds.midX, y: displayBounds.midY)
             if quartzTrackpad.hasActiveTouchOrMomentum {
                 quartzTrackpad.resetTouchOnly(displayBounds: displayBounds, sink: sink)
             }
@@ -712,20 +779,30 @@ final class TouchInputEngine {
                 virtualHIDActive = false
                 virtualHIDActiveMode = nil
             }
+            endCanvasMagnifyIfNeeded(at: settlePoint)
             if twoFingerDidScroll {
-                let pt = lastCursorPoint ?? CGPoint(x: displayBounds.midX, y: displayBounds.midY)
-                sink.postScroll(at: pt, deltaX: 0, deltaY: 0, phase: .ended)
+                sink.postScroll(at: settlePoint, deltaX: 0, deltaY: 0, phase: .ended)
                 twoFingerDidScroll = false
             }
             if singleDragging || trackpadLatchDragging || legacyPrimaryDown {
-                let pt = lastCursorPoint ?? CGPoint(x: displayBounds.midX, y: displayBounds.midY)
-                sink.postMouse(type: .leftMouseUp, at: pt, button: .left, deltaX: 0, deltaY: 0, clickState: clickCount)
+                sink.postMouse(type: .leftMouseUp, at: settlePoint, button: .left, deltaX: 0, deltaY: 0, clickState: clickCount)
                 singleDragging = false
                 trackpadLatchDragging = false
                 legacyPrimaryDown = false
             }
             contacts.removeAll()
             pendingSingle = nil
+            canvasTouchActive = false
+            canvasPrevDistPts = 0
+        } else if isHoverOrActive {
+            releaseResidualSingleFingerPress(displayBounds: displayBounds)
+        }
+
+        if isHoverOrActive {
+            penActive = true
+        } else {
+            penActive = false
+            penLastInactiveTime = effectiveTime
         }
 
         let isEraser = event.isEraser
@@ -909,7 +986,10 @@ final class TouchInputEngine {
             penInProximity = false
         }
         penIsEraser = false
+        penActive = false
+        penLastInactiveTime = nil
         penLastPoint = nil
+        endCanvasMagnifyIfNeeded(at: point)
         if twoFingerDidScroll {
             sink.postScroll(at: point, deltaX: 0, deltaY: 0, phase: .ended)
             twoFingerDidScroll = false
@@ -934,11 +1014,57 @@ final class TouchInputEngine {
         legacyPrimaryDown = false
         twoFingerActive = false
         twoFingerLockedPinch = false
+        canvasTouchActive = false
+        canvasPrevDistPts = 0
         multiSwipeActive = false
         multiSwipeFingerCount = 0
         multiSwipeTriggered = false
         scrollRemainderX = 0
         scrollRemainderY = 0
+    }
+
+    private func isPenPalmProtected(at time: TimeInterval) -> Bool {
+        if penActive {
+            return true
+        }
+        guard let inactiveAt = penLastInactiveTime else {
+            return false
+        }
+        let elapsed = time - inactiveAt
+        return elapsed >= 0.0 && elapsed < (0.450 - 1.0e-6)
+    }
+
+    private func releaseResidualSingleFingerPress(displayBounds: CGRect?) {
+        guard contacts.count <= 1 && !twoFingerActive && !twoFingerDidScroll &&
+              !multiSwipeActive && !canvasTouchActive && maxFingersInGesture <= 1 else {
+            return
+        }
+        if singleDragging || trackpadLatchDragging || legacyPrimaryDown {
+            let pt = lastCursorPoint ?? (displayBounds.map { CGPoint(x: $0.midX, y: $0.midY) } ?? .zero)
+            sink.postMouse(type: .leftMouseUp, at: pt, button: .left, deltaX: 0, deltaY: 0, clickState: clickCount)
+            singleDragging = false
+            trackpadLatchDragging = false
+            legacyPrimaryDown = false
+        }
+        if virtualHIDActive && contacts.count <= 1 {
+            _ = sink.sendVirtualHID(mode: virtualHIDActiveMode ?? currentMode, contacts: [], primaryButton: false)
+            virtualHIDActive = false
+            virtualHIDActiveMode = nil
+        }
+        if quartzTrackpad.hasSingleFingerLeftButtonHeld {
+            quartzTrackpad.resetTouchOnly(displayBounds: displayBounds, sink: sink)
+        }
+        contacts.removeAll()
+        pendingSingle = nil
+        primaryID = nil
+        maxFingersInGesture = 0
+    }
+
+    private func endCanvasMagnifyIfNeeded(at point: CGPoint) {
+        if canvasMagnifyActive {
+            sink.postMagnify(at: point, magnification: 0.0, phase: .ended)
+            canvasMagnifyActive = false
+        }
     }
 
     private func adaptDisplayEventForTrackpad(_ event: DMInputEventValue, displayBounds: CGRect) -> DMInputEventValue {
@@ -963,6 +1089,9 @@ final class TouchInputEngine {
     // MARK: - Frame Evaluation Dispatch
 
     private func evaluateFrame(displayBounds: CGRect, now: TimeInterval) -> Bool {
+        if canvasTouchActive {
+            return evaluateCanvasTouchFrame(displayBounds: displayBounds, now: now)
+        }
         switch currentMode {
         case .singleTouchOnly:
             return evaluateSingleTouchOnlyFrame(displayBounds: displayBounds, now: now)
@@ -979,6 +1108,118 @@ final class TouchInputEngine {
             }
             return evaluateCompatibleGesturesFrame(displayBounds: displayBounds, now: now)
         }
+    }
+
+    private func evaluateCanvasTouchFrame(displayBounds: CGRect, now: TimeInterval) -> Bool {
+        let count = contacts.count
+        if count == 0 {
+            let point = lastCursorPoint ?? CGPoint(x: displayBounds.midX, y: displayBounds.midY)
+            endCanvasMagnifyIfNeeded(at: point)
+            endTwoFingerScrollIfNeeded(at: point)
+            resetGestureTrackingOnly()
+            canvasTouchActive = false
+            canvasPrevDistPts = 0
+            return true
+        }
+
+        if count != 2 {
+            let point = lastCursorPoint ?? CGPoint(x: displayBounds.midX, y: displayBounds.midY)
+            endCanvasMagnifyIfNeeded(at: point)
+            endTwoFingerScrollIfNeeded(at: point)
+            twoFingerActive = false
+            twoFingerLockedPinch = false
+            gestureCooldownUntilZero = true
+            return true
+        }
+
+        if gestureCooldownUntilZero {
+            return true
+        }
+
+        let sorted = contacts.values.sorted { $0.id < $1.id }
+        guard sorted.count >= 2 else { return false }
+        let c0 = sorted[0]
+        let c1 = sorted[1]
+        let mx = (c0.normX + c1.normX) * 0.5
+        let my = (c0.normY + c1.normY) * 0.5
+        let distPts = hypot(
+            CGFloat(c0.normX - c1.normX) * displayBounds.width,
+            CGFloat(c0.normY - c1.normY) * displayBounds.height
+        )
+        let targetPoint = mapPoint(mx, my, in: displayBounds)
+
+        if !twoFingerActive {
+            twoFingerActive = true
+            twoFingerStartTime = now
+            twoFingerStartMidNorm = (mx, my)
+            twoFingerPrevMidNorm = (mx, my)
+            twoFingerStartDistPts = distPts
+            canvasPrevDistPts = distPts
+            twoFingerLockedPinch = false
+            twoFingerDidScroll = false
+            scrollRemainderX = 0
+            scrollRemainderY = 0
+            sink.warpCursor(to: targetPoint)
+            sink.postMouse(type: .mouseMoved, at: targetPoint, button: .left, deltaX: 0, deltaY: 0, clickState: 0)
+            lastCursorPoint = targetPoint
+            return true
+        }
+
+        let centerPts = hypot(
+            CGFloat(mx - twoFingerStartMidNorm.x) * displayBounds.width,
+            CGFloat(my - twoFingerStartMidNorm.y) * displayBounds.height
+        )
+        let distChangePts = abs(distPts - twoFingerStartDistPts)
+
+        if !twoFingerDidScroll && (twoFingerLockedPinch || (distChangePts > 14.0 && distChangePts > centerPts * 1.15)) {
+            twoFingerLockedPinch = true
+            if !canvasMagnifyActive {
+                sink.warpCursor(to: targetPoint)
+                sink.postMouse(type: .mouseMoved, at: targetPoint, button: .left, deltaX: 0, deltaY: 0, clickState: 0)
+                lastCursorPoint = targetPoint
+                sink.postMagnify(at: targetPoint, magnification: 0.0, phase: .began)
+                canvasMagnifyActive = true
+            }
+            if canvasPrevDistPts > 1.0 {
+                let rawDelta = Double((distPts - canvasPrevDistPts) / canvasPrevDistPts)
+                let clampedDelta = min(max(rawDelta, -0.5), 0.5)
+                if abs(clampedDelta) >= 0.002 {
+                    sink.postMagnify(at: targetPoint, magnification: clampedDelta, phase: .changed)
+                    canvasPrevDistPts = distPts
+                    lastCursorPoint = targetPoint
+                }
+            } else {
+                canvasPrevDistPts = distPts
+            }
+            return true
+        }
+
+        if !twoFingerLockedPinch && (twoFingerDidScroll || centerPts > 6.0) {
+            let dxNorm = mx - twoFingerPrevMidNorm.x
+            let dyNorm = my - twoFingerPrevMidNorm.y
+            twoFingerPrevMidNorm = (mx, my)
+            canvasPrevDistPts = distPts
+
+            if lastCursorPoint == nil || !displayBounds.contains(lastCursorPoint!) {
+                sink.warpCursor(to: targetPoint)
+                sink.postMouse(type: .mouseMoved, at: targetPoint, button: .left, deltaX: 0, deltaY: 0, clickState: 0)
+            }
+            lastCursorPoint = targetPoint
+
+            scrollRemainderY += Double(dyNorm) * Double(displayBounds.height) * 1.25
+            scrollRemainderX += Double(dxNorm) * Double(displayBounds.width) * 1.25
+            let vertical = Int32(scrollRemainderY.rounded(.towardZero))
+            let horizontal = Int32(scrollRemainderX.rounded(.towardZero))
+            scrollRemainderY -= Double(vertical)
+            scrollRemainderX -= Double(horizontal)
+
+            if vertical != 0 || horizontal != 0 {
+                let phase: TouchScrollPhase = twoFingerDidScroll ? .changed : .began
+                sink.postScroll(at: targetPoint, deltaX: horizontal, deltaY: vertical, phase: phase)
+                twoFingerDidScroll = true
+            }
+        }
+        return true
     }
 
     // MARK: - Mode 1: Native Touch Screen (IOHIDUserDevice)
@@ -1831,6 +2072,7 @@ struct DMInputEventValue {
     var isMultiTouchFrame: Bool { (flags & 0x0002) != 0 }
     var isFrameCommit: Bool { (flags & 0x0004) != 0 }
     var isTrackpadSurface: Bool { (flags & 0x0008) != 0 }
+    var isCanvasTouch: Bool { (flags & 0x0020) != 0 }
     var reportedContactCount: Int { (flags & 0x0F00) >> 8 }
 
     init(_ raw: DMInputEvent) {

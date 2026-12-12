@@ -73,7 +73,8 @@ void SessionLink::start_new_session(std::uint32_t video_stream_id,
       deskmate::protocol::kInputCapTouchBar |
       deskmate::protocol::kInputCapMirrorDisplay |
       deskmate::protocol::kInputCapStreamQuality |
-      deskmate::protocol::kInputCapClipboardSync;
+      deskmate::protocol::kInputCapClipboardSync |
+      deskmate::protocol::kInputCapCanvasNativeTouch;
   if (stylus_pen_available_) {
     input_caps = static_cast<std::uint16_t>(
         input_caps | deskmate::protocol::kInputCapStylusPen);

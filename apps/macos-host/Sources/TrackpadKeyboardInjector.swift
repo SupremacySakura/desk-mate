@@ -266,6 +266,9 @@ final class QuartzTrackpadSurfaceState {
         !contacts.isEmpty || twoDidScroll || twoPinchLocked || leftButtonHeld ||
         physicalRightHeld || momentumActive || dragReleasePending || threeActive
     }
+    var hasSingleFingerLeftButtonHeld: Bool {
+        leftButtonHeld && contacts.count <= 1 && !twoDidScroll && !threeActive
+    }
 
     func pointerGain(forSpeedMmS speed: Double) -> Double {
         let v = max(0.0, speed)

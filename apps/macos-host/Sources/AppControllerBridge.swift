@@ -494,7 +494,9 @@ extension AppController {
         windowModel.state.hostName.withCString { dm_bridge_set_host_name(bridge, $0) }
         let hidTrackpadAvailable = InputInjector.hasVirtualTrackpadHID
         let trackpadBackend: UInt8 = hidTrackpadAvailable ? 1 : 2
-        dm_bridge_set_host_capabilities(bridge, 1, trackpadBackend, 0x00FF)
+        // 0x00FF (Keyboard..ClipboardSync) | 0x0100 (kInputCapCanvasNativeTouch)
+        let hostInputCapabilities: UInt16 = 0x01FF
+        dm_bridge_set_host_capabilities(bridge, 1, trackpadBackend, hostInputCapabilities)
         dm_bridge_set_mirror_available(bridge, DisplayInventory.physicalDisplays().isEmpty ? 0 : 1)
         dm_bridge_set_log(bridge, { message, _ in
             guard let message else { return }

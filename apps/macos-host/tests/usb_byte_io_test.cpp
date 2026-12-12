@@ -898,9 +898,11 @@ bool test_bridge_clipboard_capabilities_and_guard() {
   {
     std::lock_guard lock(bridge->host_identity_mutex);
     if ((bridge->host_capabilities.input_capabilities &
-         deskmate::protocol::kInputCapClipboardSync) == 0U) {
+         deskmate::protocol::kInputCapClipboardSync) == 0U ||
+        (bridge->host_capabilities.input_capabilities &
+         deskmate::protocol::kInputCapCanvasNativeTouch) == 0U) {
       std::fprintf(stderr,
-                   "FAIL default bridge host_capabilities missing kInputCapClipboardSync\n");
+                   "FAIL default bridge host_capabilities missing expected v1.20 capability bits\n");
       dm_bridge_destroy(bridge);
       return false;
     }

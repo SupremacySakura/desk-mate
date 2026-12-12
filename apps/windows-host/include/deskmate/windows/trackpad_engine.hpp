@@ -102,6 +102,10 @@ class TrackpadEngine {
   [[nodiscard]] bool right_button_held() const noexcept {
     return right_button_held_;
   }
+  [[nodiscard]] bool is_ctrl_held() const noexcept {
+    return pressed_scancodes_.contains({0x1D, false}) ||
+           pressed_scancodes_.contains({0x1D, true});
+  }
   [[nodiscard]] std::size_t pressed_key_count() const noexcept {
     return pressed_scancodes_.size() + pressed_consumer_vks_.size();
   }

@@ -464,7 +464,8 @@ struct DMBridge {
           deskmate::protocol::kInputCapMirrorDisplay |
           deskmate::protocol::kInputCapStreamQuality |
           deskmate::protocol::kInputCapStylusPen |
-          deskmate::protocol::kInputCapClipboardSync};
+          deskmate::protocol::kInputCapClipboardSync |
+          deskmate::protocol::kInputCapCanvasNativeTouch};
 
   DMLogCallback log_callback = nullptr;
   void *log_context = nullptr;
