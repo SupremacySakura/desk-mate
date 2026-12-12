@@ -1,13 +1,20 @@
 #include "../Sources/BridgeInternal.hpp"
 
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
 #include <algorithm>
 #include <array>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <thread>
 
 using namespace deskmate::macos_bridge;
@@ -1145,10 +1152,35 @@ bool test_auto_connect_and_pending_devices() {
 }
 
 bool test_virtual_mic_shared_ring() {
+  char dir_tmpl[] = "/tmp/dm_mic_ring_test_XXXXXX";
+  char *temp_dir = mkdtemp(dir_tmpl);
+  if (temp_dir == nullptr) {
+    std::fprintf(stderr, "FAIL mkdtemp for SharedMicRing test\n");
+    return false;
+  }
+  ::chmod(temp_dir, 0770);
+  const std::string shm_path = std::string(temp_dir) + "/mic_ring_v2.shm";
+
   deskmate::macos_mic::SharedMicRing writer;
   deskmate::macos_mic::SharedMicRing reader;
-  if (!writer.open(true) || !reader.open(false)) {
-    std::fprintf(stderr, "FAIL SharedMicRing open failed\n");
+  if (!writer.open(true, shm_path.c_str()) ||
+      !reader.open(false, shm_path.c_str())) {
+    std::fprintf(stderr, "FAIL SharedMicRing open failed: writer=%d reader=%d\n",
+                 static_cast<int>(writer.last_error()),
+                 static_cast<int>(reader.last_error()));
+    ::unlink(shm_path.c_str());
+    ::rmdir(temp_dir);
+    return false;
+  }
+  struct stat st{};
+  if (::lstat(shm_path.c_str(), &st) != 0 || !S_ISREG(st.st_mode) ||
+      (st.st_mode & S_IRWXO) != 0) {
+    std::fprintf(stderr, "FAIL SharedMicRing created insecure file mode %o\n",
+                 static_cast<unsigned>(st.st_mode & 07777));
+    writer.close();
+    reader.close();
+    ::unlink(shm_path.c_str());
+    ::rmdir(temp_dir);
     return false;
   }
   writer.reset_silence();
@@ -1162,6 +1194,10 @@ bool test_virtual_mic_shared_ring() {
       pcm.size() * sizeof(std::int16_t), 48000U, 1U);
   if (rms < 0.45F || rms > 0.55F) {
     std::fprintf(stderr, "FAIL SharedMicRing RMS out of expected range: %.3f\n", rms);
+    writer.close();
+    reader.close();
+    ::unlink(shm_path.c_str());
+    ::rmdir(temp_dir);
     return false;
   }
 
@@ -1172,6 +1208,10 @@ bool test_virtual_mic_shared_ring() {
       std::fabs(stereo_out[2] + 0.5F) > 0.01F) {
     std::fprintf(stderr, "FAIL SharedMicRing stereo upmix mismatch: %.3f %.3f %.3f\n",
                  stereo_out[0], stereo_out[1], stereo_out[2]);
+    writer.close();
+    reader.close();
+    ::unlink(shm_path.c_str());
+    ::rmdir(temp_dir);
     return false;
   }
 
@@ -1183,6 +1223,10 @@ bool test_virtual_mic_shared_ring() {
   for (float s : stereo_out) {
     if (s != 0.0F) {
       std::fprintf(stderr, "FAIL SharedMicRing mute did not output silence\n");
+      writer.close();
+      reader.close();
+      ::unlink(shm_path.c_str());
+      ::rmdir(temp_dir);
       return false;
     }
   }
@@ -1193,10 +1237,513 @@ bool test_virtual_mic_shared_ring() {
   for (std::size_t i = 0; i < 64U; ++i) {
     if (stereo_out[i] != 0.0F) {
       std::fprintf(stderr, "FAIL SharedMicRing reset_silence did not clear output\n");
+      writer.close();
+      reader.close();
+      ::unlink(shm_path.c_str());
+      ::rmdir(temp_dir);
       return false;
     }
   }
+  writer.close();
+  reader.close();
+  ::unlink(shm_path.c_str());
+  ::rmdir(temp_dir);
   std::puts("PASS macOS SharedMicRing PCM write, RMS, stereo upmix, mute, and silence reset");
+  return true;
+}
+
+bool test_virtual_mic_shm_security() {
+  using deskmate::macos_mic::SharedMicRing;
+  using deskmate::macos_mic::ShmOpenError;
+
+  // 1a. Symlinked parent directory (/tmp -> /private/tmp on macOS) must be rejected.
+  {
+    SharedMicRing ring;
+    const std::string symlink_parent_path = "/tmp/dm_should_reject_parent.shm";
+    if (ring.open(true, symlink_parent_path.c_str()) ||
+        (ring.last_error() != ShmOpenError::ParentDirInvalid &&
+         ring.last_error() != ShmOpenError::ParentDirWorldAccessible)) {
+      std::fprintf(stderr, "FAIL SharedMicRing did not reject /tmp parent (err=%d)\n",
+                   static_cast<int>(ring.last_error()));
+      ::unlink(symlink_parent_path.c_str());
+      return false;
+    }
+  }
+  // 1b. World-accessible real parent directory (0777) must be rejected.
+  {
+    char world_dir_tmpl[] = "/private/tmp/dm_mic_world_dir_XXXXXX";
+    char *world_dir = mkdtemp(world_dir_tmpl);
+    if (world_dir == nullptr) {
+      std::fprintf(stderr, "FAIL mkdtemp for world-accessible parent dir test\n");
+      return false;
+    }
+    ::chmod(world_dir, 0777);
+    const std::string bad_parent_path = std::string(world_dir) + "/mic_ring_v2.shm";
+    SharedMicRing ring;
+    const bool rejected = !ring.open(true, bad_parent_path.c_str()) &&
+                          ring.last_error() == ShmOpenError::ParentDirWorldAccessible;
+    ::unlink(bad_parent_path.c_str());
+    ::rmdir(world_dir);
+    if (!rejected) {
+      std::fprintf(stderr, "FAIL SharedMicRing did not reject 0777 parent dir (err=%d)\n",
+                   static_cast<int>(ring.last_error()));
+      return false;
+    }
+  }
+
+  char dir_tmpl[] = "/tmp/dm_mic_sec_test_XXXXXX";
+  char *temp_dir = mkdtemp(dir_tmpl);
+  if (temp_dir == nullptr) {
+    std::fprintf(stderr, "FAIL mkdtemp for SharedMicRing security test\n");
+    return false;
+  }
+  ::chmod(temp_dir, 0770);
+  const std::string base(temp_dir);
+
+  // 2. World-accessible file (0666) must be rejected on both writer and reader.
+  {
+    const std::string world_file = base + "/world_0666.shm";
+    const int fd = ::open(world_file.c_str(), O_RDWR | O_CREAT | O_EXCL, 0666);
+    if (fd >= 0) {
+      (void)::fchmod(fd, 0666);
+      (void)::ftruncate(fd, static_cast<off_t>(sizeof(deskmate::macos_mic::DeskMateMicShmLayout)));
+      ::close(fd);
+    }
+    SharedMicRing writer;
+    SharedMicRing reader;
+    if (writer.open(true, world_file.c_str()) ||
+        writer.last_error() != ShmOpenError::WorldAccessiblePermissions ||
+        reader.open(false, world_file.c_str()) ||
+        reader.last_error() != ShmOpenError::WorldAccessiblePermissions) {
+      std::fprintf(stderr, "FAIL SharedMicRing accepted 0666 file (w=%d r=%d)\n",
+                   static_cast<int>(writer.last_error()),
+                   static_cast<int>(reader.last_error()));
+      ::unlink(world_file.c_str());
+      ::rmdir(temp_dir);
+      return false;
+    }
+    ::unlink(world_file.c_str());
+  }
+
+  // 3. Symlink at target path must be rejected (O_NOFOLLOW).
+  {
+    const std::string target_file = base + "/real_target.shm";
+    const std::string symlink_file = base + "/symlink.shm";
+    const int fd = ::open(target_file.c_str(), O_RDWR | O_CREAT | O_EXCL, 0660);
+    if (fd >= 0) {
+      (void)::ftruncate(fd, static_cast<off_t>(sizeof(deskmate::macos_mic::DeskMateMicShmLayout)));
+      ::close(fd);
+    }
+    (void)::symlink(target_file.c_str(), symlink_file.c_str());
+    SharedMicRing writer;
+    SharedMicRing reader;
+    if (writer.open(true, symlink_file.c_str()) ||
+        reader.open(false, symlink_file.c_str())) {
+      std::fprintf(stderr, "FAIL SharedMicRing followed symlink\n");
+      ::unlink(symlink_file.c_str());
+      ::unlink(target_file.c_str());
+      ::rmdir(temp_dir);
+      return false;
+    }
+    ::unlink(symlink_file.c_str());
+    ::unlink(target_file.c_str());
+  }
+
+  // 4. Non-regular file (FIFO & directory) must be rejected.
+  {
+    const std::string fifo_path = base + "/not_reg.fifo";
+    const std::string sub_dir = base + "/not_reg_dir";
+    (void)::mkfifo(fifo_path.c_str(), 0660);
+    (void)::mkdir(sub_dir.c_str(), 0770);
+    SharedMicRing fifo_ring;
+    SharedMicRing dir_ring;
+    if (fifo_ring.open(false, fifo_path.c_str()) ||
+        dir_ring.open(false, sub_dir.c_str())) {
+      std::fprintf(stderr, "FAIL SharedMicRing accepted non-regular FIFO or directory\n");
+      ::unlink(fifo_path.c_str());
+      ::rmdir(sub_dir.c_str());
+      ::rmdir(temp_dir);
+      return false;
+    }
+    ::unlink(fifo_path.c_str());
+    ::rmdir(sub_dir.c_str());
+  }
+
+  // 5. Hardlink (st_nlink > 1) must be rejected.
+  {
+    const std::string orig = base + "/hard_orig.shm";
+    const std::string hard = base + "/hard_link.shm";
+    const int fd = ::open(orig.c_str(), O_RDWR | O_CREAT | O_EXCL, 0660);
+    if (fd >= 0) {
+      (void)::fchmod(fd, 0660);
+      (void)::ftruncate(fd, static_cast<off_t>(sizeof(deskmate::macos_mic::DeskMateMicShmLayout)));
+      ::close(fd);
+    }
+    (void)::link(orig.c_str(), hard.c_str());
+    SharedMicRing ring;
+    if (ring.open(false, orig.c_str()) ||
+        ring.last_error() != ShmOpenError::UnexpectedHardLinks) {
+      std::fprintf(stderr, "FAIL SharedMicRing accepted hardlinked file (err=%d)\n",
+                   static_cast<int>(ring.last_error()));
+      ::unlink(hard.c_str());
+      ::unlink(orig.c_str());
+      ::rmdir(temp_dir);
+      return false;
+    }
+    ::unlink(hard.c_str());
+    ::unlink(orig.c_str());
+  }
+
+  // 6. Legacy /tmp cleanup removes owned regular file, refuses symlink.
+  {
+    const std::string legacy_reg = base + "/legacy_reg.shm";
+    const int fd = ::open(legacy_reg.c_str(), O_RDWR | O_CREAT | O_EXCL, 0600);
+    if (fd >= 0) ::close(fd);
+    if (!deskmate::macos_mic::cleanup_legacy_shm_file(legacy_reg.c_str())) {
+      std::fprintf(stderr, "FAIL cleanup_legacy_shm_file did not remove owned regular file\n");
+      ::unlink(legacy_reg.c_str());
+      ::rmdir(temp_dir);
+      return false;
+    }
+    struct stat st{};
+    if (::lstat(legacy_reg.c_str(), &st) == 0) {
+      std::fprintf(stderr, "FAIL legacy regular file still exists after cleanup\n");
+      ::unlink(legacy_reg.c_str());
+      ::rmdir(temp_dir);
+      return false;
+    }
+
+    const std::string victim = base + "/victim.txt";
+    const std::string legacy_sym = base + "/legacy_sym.shm";
+    const int vfd = ::open(victim.c_str(), O_RDWR | O_CREAT | O_EXCL, 0600);
+    if (vfd >= 0) ::close(vfd);
+    (void)::symlink(victim.c_str(), legacy_sym.c_str());
+    if (deskmate::macos_mic::cleanup_legacy_shm_file(legacy_sym.c_str())) {
+      std::fprintf(stderr, "FAIL cleanup_legacy_shm_file unexpectedly removed symlink\n");
+      ::unlink(legacy_sym.c_str());
+      ::unlink(victim.c_str());
+      ::rmdir(temp_dir);
+      return false;
+    }
+    if (::lstat(victim.c_str(), &st) != 0) {
+      std::fprintf(stderr, "FAIL cleanup_legacy_shm_file deleted symlink target\n");
+      ::unlink(legacy_sym.c_str());
+      ::rmdir(temp_dir);
+      return false;
+    }
+    ::unlink(legacy_sym.c_str());
+    ::unlink(victim.c_str());
+  }
+
+  ::rmdir(temp_dir);
+  std::puts("PASS macOS SharedMicRing least-privilege security & legacy cleanup checks");
+  return true;
+}
+
+bool test_single_active_mic_source_and_switching() {
+  using namespace deskmate::protocol;
+
+  char dir_tmpl[] = "/tmp/dm_mic_switch_test_XXXXXX";
+  char *temp_dir = mkdtemp(dir_tmpl);
+  if (temp_dir == nullptr) {
+    std::fprintf(stderr, "FAIL mkdtemp for mic switch test\n");
+    return false;
+  }
+  ::chmod(temp_dir, 0770);
+  const std::string shm_path = std::string(temp_dir) + "/mic_ring_v2.shm";
+
+  DMBridge *bridge = dm_bridge_create(nullptr);
+  if (bridge == nullptr) {
+    ::rmdir(temp_dir);
+    return false;
+  }
+  {
+    std::lock_guard mic_lock(bridge->virtual_mic_mutex);
+    if (!bridge->virtual_mic_shm.open(true, shm_path.c_str())) {
+      std::fprintf(stderr, "FAIL could not open test SHM on bridge\n");
+      dm_bridge_destroy(bridge);
+      ::rmdir(temp_dir);
+      return false;
+    }
+  }
+  deskmate::macos_mic::SharedMicRing reader;
+  if (!reader.open(false, shm_path.c_str())) {
+    std::fprintf(stderr, "FAIL reader could not open test SHM\n");
+    dm_bridge_destroy(bridge);
+    ::unlink(shm_path.c_str());
+    ::rmdir(temp_dir);
+    return false;
+  }
+
+  ManualClock clock;
+  auto make_pair = [&](std::uint64_t link_id, std::uint32_t nonce,
+                       std::shared_ptr<DeviceLink> &out_link,
+                       std::unique_ptr<DeviceSession> &out_dev,
+                       std::unique_ptr<MemoryPipeIo> &out_host_io,
+                       std::unique_ptr<MemoryPipeIo> &out_dev_io) -> bool {
+    auto h2d = std::make_shared<MemoryPipeIo::Buffer>();
+    auto d2h = std::make_shared<MemoryPipeIo::Buffer>();
+    out_host_io = std::make_unique<MemoryPipeIo>(d2h, h2d);
+    out_dev_io = std::make_unique<MemoryPipeIo>(h2d, d2h);
+
+    DeviceSessionConfig dev_cfg;
+    dev_cfg.session_nonce = nonce;
+    dev_cfg.capabilities = CapabilitySet{
+        {VideoEncoder::H264}, {PixelFormat::Nv12}, {{1920, 1080, 60}}};
+    out_dev = std::make_unique<DeviceSession>(*out_dev_io, clock, dev_cfg, nullptr);
+    out_dev->start();
+    out_dev->pump();
+
+    HostSessionConfig host_cfg;
+    host_cfg.video_stream_id = nonce;
+    host_cfg.initial_config_id = 1;
+    host_cfg.host_capabilities.input_capabilities = kInputCapMicUplink;
+    host_cfg.capabilities = CapabilitySet{
+        {VideoEncoder::H264}, {PixelFormat::Nv12}, {{1920, 1080, 60}}};
+
+    out_link = std::make_shared<DeviceLink>();
+    out_link->bridge = bridge;
+    out_link->link_id = link_id;
+    out_link->session = std::make_unique<HostSession>(*out_host_io, clock, host_cfg, nullptr);
+    out_link->session->start();
+    for (int i = 0; i < 6; ++i) {
+      out_link->session->pump();
+      out_dev->pump();
+    }
+    const std::array<std::uint8_t, 4> idr{0x00, 0x00, 0x00, 0x01};
+    if (out_link->session->send_video_frame(idr, 1000, true) != VideoSendStatus::Sent) {
+      return false;
+    }
+    out_link->session->pump();
+    out_dev->pump();
+    return out_link->session->state() == SessionState::Streaming &&
+           out_dev->state() == SessionState::Streaming;
+  };
+
+  std::shared_ptr<DeviceLink> linkA, linkB;
+  std::unique_ptr<DeviceSession> devA, devB;
+  std::unique_ptr<MemoryPipeIo> hostIoA, devIoA, hostIoB, devIoB;
+  if (!make_pair(1, 0x1001, linkA, devA, hostIoA, devIoA) ||
+      !make_pair(2, 0x2002, linkB, devB, hostIoB, devIoB)) {
+    std::fprintf(stderr, "FAIL could not establish streaming sessions A and B\n");
+    reader.close();
+    dm_bridge_destroy(bridge);
+    ::unlink(shm_path.c_str());
+    ::rmdir(temp_dir);
+    return false;
+  }
+  {
+    std::lock_guard lock(bridge->links_mutex);
+    bridge->links.emplace(1, linkA);
+    bridge->links.emplace(2, linkB);
+  }
+
+  auto pump_both = [&]() {
+    linkA->session->pump();
+    devA->pump();
+    linkB->session->pump();
+    devB->pump();
+  };
+
+  // 1. Start mic on A.
+  if (dm_bridge_send_mic_control_for_link(bridge, 1, 1, 0, 48000, 1) != 0) {
+    std::fprintf(stderr, "FAIL start mic on link A failed\n");
+    reader.close();
+    dm_bridge_destroy(bridge);
+    ::unlink(shm_path.c_str());
+    ::rmdir(temp_dir);
+    return false;
+  }
+  pump_both();
+  const auto a_msgs1 = devA->take_mic_control_messages();
+  if (a_msgs1.size() != 1 || a_msgs1[0].command != MicControlCommand::Start ||
+      bridge->active_mic_link_id.load() != 1 || !linkA->mic_enabled.load()) {
+    std::fprintf(stderr, "FAIL link A did not become sole active mic source\n");
+    reader.close();
+    dm_bridge_destroy(bridge);
+    ::unlink(shm_path.c_str());
+    ::rmdir(temp_dir);
+    return false;
+  }
+
+  // Write non-zero PCM from A into SHM.
+  std::array<std::int16_t, 240> toneA{};
+  toneA.fill(12000);
+  {
+    std::lock_guard mic_lock(bridge->virtual_mic_mutex);
+    (void)bridge->virtual_mic_shm.write_pcm_s16le(
+        reinterpret_cast<const std::uint8_t *>(toneA.data()),
+        toneA.size() * sizeof(std::int16_t), 48000U, 1U);
+  }
+  linkA->mic_rms_level.store(0.4F, std::memory_order_release);
+
+  // 2. Idempotent repeat Start on already-active A must keep A active without sending Stop.
+  if (dm_bridge_send_mic_control_for_link(bridge, 1, 1, 0, 48000, 1) != 0) {
+    std::fprintf(stderr, "FAIL idempotent repeat Start on A failed\n");
+    reader.close();
+    dm_bridge_destroy(bridge);
+    ::unlink(shm_path.c_str());
+    ::rmdir(temp_dir);
+    return false;
+  }
+  pump_both();
+  const auto a_idem = devA->take_mic_control_messages();
+  for (const auto &m : a_idem) {
+    if (m.command == MicControlCommand::Stop) {
+      std::fprintf(stderr, "FAIL idempotent Start on A unexpectedly sent Stop to A\n");
+      reader.close();
+      dm_bridge_destroy(bridge);
+      ::unlink(shm_path.c_str());
+      ::rmdir(temp_dir);
+      return false;
+    }
+  }
+  if (bridge->active_mic_link_id.load() != 1 || !linkA->mic_enabled.load()) {
+    std::fprintf(stderr, "FAIL idempotent Start on A lost ownership\n");
+    reader.close();
+    dm_bridge_destroy(bridge);
+    ::unlink(shm_path.c_str());
+    ::rmdir(temp_dir);
+    return false;
+  }
+
+  // 3. Switch A -> B: A must receive Stop, A state/RMS cleared, SHM zeroed, B receives Start.
+  if (dm_bridge_send_mic_control_for_link(bridge, 2, 1, 0, 48000, 1) != 0) {
+    std::fprintf(stderr, "FAIL switch mic A -> B failed\n");
+    reader.close();
+    dm_bridge_destroy(bridge);
+    ::unlink(shm_path.c_str());
+    ::rmdir(temp_dir);
+    return false;
+  }
+  pump_both();
+  const auto a_msgs2 = devA->take_mic_control_messages();
+  const auto b_msgs2 = devB->take_mic_control_messages();
+  bool a_got_stop = false;
+  for (const auto &m : a_msgs2) {
+    if (m.command == MicControlCommand::Stop) a_got_stop = true;
+  }
+  bool b_got_start = false;
+  for (const auto &m : b_msgs2) {
+    if (m.command == MicControlCommand::Start) b_got_start = true;
+  }
+  std::array<float, 240> check_silence{};
+  reader.read_float_frames(check_silence.data(), 240, 1);
+  bool shm_zeroed = true;
+  for (float s : check_silence) {
+    if (s != 0.0F) shm_zeroed = false;
+  }
+  if (!a_got_stop || !b_got_start || !shm_zeroed ||
+      linkA->mic_enabled.load() || linkA->mic_rms_level.load() != 0.0F ||
+      !linkB->mic_enabled.load() || bridge->active_mic_link_id.load() != 2) {
+    std::fprintf(stderr,
+                 "FAIL A->B switch contract violated (aStop=%d bStart=%d shmZero=%d aEn=%d bEn=%d owner=%llu)\n",
+                 a_got_stop ? 1 : 0, b_got_start ? 1 : 0, shm_zeroed ? 1 : 0,
+                 linkA->mic_enabled.load() ? 1 : 0, linkB->mic_enabled.load() ? 1 : 0,
+                 static_cast<unsigned long long>(bridge->active_mic_link_id.load()));
+    reader.close();
+    dm_bridge_destroy(bridge);
+    ::unlink(shm_path.c_str());
+    ::rmdir(temp_dir);
+    return false;
+  }
+
+  // 4. Rapid switch B -> A: B must receive Stop, owner becomes A.
+  if (dm_bridge_send_mic_control_for_link(bridge, 1, 1, 0, 48000, 1) != 0) {
+    std::fprintf(stderr, "FAIL rapid switch B -> A failed\n");
+    reader.close();
+    dm_bridge_destroy(bridge);
+    ::unlink(shm_path.c_str());
+    ::rmdir(temp_dir);
+    return false;
+  }
+  pump_both();
+  const auto b_msgs3 = devB->take_mic_control_messages();
+  const auto a_msgs3 = devA->take_mic_control_messages();
+  bool b_got_stop = false;
+  for (const auto &m : b_msgs3) {
+    if (m.command == MicControlCommand::Stop) b_got_stop = true;
+  }
+  bool a_got_start_again = false;
+  for (const auto &m : a_msgs3) {
+    if (m.command == MicControlCommand::Start) a_got_start_again = true;
+  }
+  if (!b_got_stop || !a_got_start_again || linkB->mic_enabled.load() ||
+      !linkA->mic_enabled.load() || bridge->active_mic_link_id.load() != 1) {
+    std::fprintf(stderr, "FAIL rapid B -> A switch violated single-owner invariant\n");
+    reader.close();
+    dm_bridge_destroy(bridge);
+    ::unlink(shm_path.c_str());
+    ::rmdir(temp_dir);
+    return false;
+  }
+
+  // 5. Target B start failure (e.g. session lost on B): A must be stopped, owner rolled back to 0, SHM zeroed.
+  {
+    std::lock_guard lock(linkB->session_mutex);
+    linkB->session.reset();
+  }
+  if (dm_bridge_send_mic_control_for_link(bridge, 2, 1, 0, 48000, 1) == 0) {
+    std::fprintf(stderr, "FAIL starting mic on dead link B should fail\n");
+    reader.close();
+    dm_bridge_destroy(bridge);
+    ::unlink(shm_path.c_str());
+    ::rmdir(temp_dir);
+    return false;
+  }
+  linkA->session->pump();
+  devA->pump();
+  const auto a_msgs4 = devA->take_mic_control_messages();
+  bool a_stopped_on_b_fail = false;
+  for (const auto &m : a_msgs4) {
+    if (m.command == MicControlCommand::Stop) a_stopped_on_b_fail = true;
+  }
+  if (!a_stopped_on_b_fail || linkA->mic_enabled.load() ||
+      linkB->mic_enabled.load() || bridge->active_mic_link_id.load() != 0) {
+    std::fprintf(stderr, "FAIL failed switch A -> dead B did not roll back cleanly\n");
+    reader.close();
+    dm_bridge_destroy(bridge);
+    ::unlink(shm_path.c_str());
+    ::rmdir(temp_dir);
+    return false;
+  }
+
+  // 6. Restart A, write audio, then disconnect A via teardown_link: owner -> 0 & SHM zeroed.
+  if (dm_bridge_send_mic_control_for_link(bridge, 1, 1, 0, 48000, 1) != 0) {
+    std::fprintf(stderr, "FAIL restart A before disconnect test failed\n");
+    reader.close();
+    dm_bridge_destroy(bridge);
+    ::unlink(shm_path.c_str());
+    ::rmdir(temp_dir);
+    return false;
+  }
+  {
+    std::lock_guard mic_lock(bridge->virtual_mic_mutex);
+    (void)bridge->virtual_mic_shm.write_pcm_s16le(
+        reinterpret_cast<const std::uint8_t *>(toneA.data()),
+        toneA.size() * sizeof(std::int16_t), 48000U, 1U);
+  }
+  teardown_link(linkA);
+  reader.read_float_frames(check_silence.data(), 240, 1);
+  bool zero_after_teardown = true;
+  for (float s : check_silence) {
+    if (s != 0.0F) zero_after_teardown = false;
+  }
+  if (bridge->active_mic_link_id.load() != 0 || linkA->mic_enabled.load() ||
+      !zero_after_teardown) {
+    std::fprintf(stderr, "FAIL teardown_link did not clear mic owner or zero SHM\n");
+    reader.close();
+    dm_bridge_destroy(bridge);
+    ::unlink(shm_path.c_str());
+    ::rmdir(temp_dir);
+    return false;
+  }
+
+  reader.close();
+  dm_bridge_destroy(bridge);
+  ::unlink(shm_path.c_str());
+  ::rmdir(temp_dir);
+  std::puts("PASS macOS single active mic source, A->B switch Stop+zeroing, rollback, and teardown");
   return true;
 }
 
@@ -1245,10 +1792,13 @@ int main() {
     std::puts("PASS select_bulk_out_chunk_bytes avoids 512/1024B multiples");
   }
   const bool virtual_mic_ring = test_virtual_mic_shared_ring();
+  const bool virtual_mic_sec = test_virtual_mic_shm_security();
+  const bool virtual_mic_switch = test_single_active_mic_source_and_switching();
   return partial_read && streaming && high_fps && policy && multi &&
                  refresh_reconf && android_aoa && sleep_wake_diag &&
                  bridge_clipboard && async_pending_writes &&
-                 auto_connect_pending && chunk_guard && virtual_mic_ring
+                 auto_connect_pending && chunk_guard && virtual_mic_ring &&
+                 virtual_mic_sec && virtual_mic_switch
              ? 0
              : 1;
 }

@@ -126,6 +126,16 @@ extension AppController {
             promptInstallVirtualMicDriver(autoEnableLinkID: linkID)
             return
         }
+        // Clear any previously active mic channel's UI state immediately;
+        // dm_bridge_send_mic_control_for_link(Start) sends Stop to the old link
+        // and zeroes the HAL shared ring before activating linkID.
+        for other in channels.values where other.linkID != linkID {
+            if other.micEnabled || other.micMuted || other.micRmsLevel > 0.0 {
+                other.micEnabled = false
+                other.micMuted = false
+                other.micRmsLevel = 0.0
+            }
+        }
         let status = dm_bridge_send_mic_control_for_link(bridge, linkID, 1, 0, 48000, 1) // Start
         if status == 0 {
             channel.micEnabled = true
@@ -133,6 +143,9 @@ extension AppController {
             channel.micPermissionDenied = false
             showClipboardToast("已开启「桌伴副屏麦克风 (DeskMate Mic)」", isWarning: false)
         } else {
+            channel.micEnabled = false
+            channel.micMuted = false
+            channel.micRmsLevel = 0.0
             showClipboardToast("当前设备暂不支持纯 USB 麦克风上行", isWarning: true)
         }
         syncWindow()
@@ -164,10 +177,19 @@ extension AppController {
                 self.virtualMicStatusMessage = "已安装「桌伴副屏麦克风 (DeskMate Mic)」，可在系统声音输入或会议软件中选择。"
                 self.showClipboardToast("虚拟麦克风插件已安装", isWarning: false)
                 if let linkID = autoEnableLinkID, let bridge = self.bridge, let channel = self.channels[linkID] {
+                    for other in self.channels.values where other.linkID != linkID {
+                        other.micEnabled = false
+                        other.micMuted = false
+                        other.micRmsLevel = 0.0
+                    }
                     if dm_bridge_send_mic_control_for_link(bridge, linkID, 1, 0, 48000, 1) == 0 {
                         channel.micEnabled = true
                         channel.micMuted = false
                         channel.micPermissionDenied = false
+                    } else {
+                        channel.micEnabled = false
+                        channel.micMuted = false
+                        channel.micRmsLevel = 0.0
                     }
                 }
             case .failure(let error):

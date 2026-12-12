@@ -117,11 +117,11 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private AccessoryLink accessoryLink;
     private final BackgroundAudioKeeper backgroundAudioKeeper = new BackgroundAudioKeeper();
     private final MicCapturer micCapturer = new MicCapturer();
+    private final MicSessionGate micGate = new MicSessionGate();
+    private MicSessionGate.PermissionToken pendingMicPermissionToken = null;
     private boolean micActive = false;
     private boolean micMuted = false;
-    private boolean micPermissionPending = false;
     private boolean micHeadphoneHintShown = false;
-    private long lastMicControlSeq = 0L;
     private boolean askedNotificationPermission;
     private long nativeHandle;
     private Surface surface;
@@ -576,6 +576,32 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     }
 
     @Override
+    protected void onStart() {
+        super.onStart();
+        boolean liveStreaming = false;
+        long liveSessionGen = 0L;
+        long liveRequestGen = 0L;
+        boolean liveHostRequested = false;
+        boolean liveRemoteMuted = false;
+        if (nativeHandle != 0L && link.state == AccessoryLink.State.CONNECTED) {
+            final UiModels.EngineSnapshot snap = UiModels.parseEngine(NativeBridge.snapshot(nativeHandle));
+            if (snap != null) {
+                engine = snap;
+                liveStreaming = "streaming".equals(snap.session);
+                liveSessionGen = snap.micSessionGen;
+                liveRequestGen = snap.micRequestGen;
+                liveHostRequested = snap.micRequested;
+                liveRemoteMuted = snap.micRemoteMuted;
+            }
+        }
+        final boolean shouldResume = micGate.onForeground(
+            liveStreaming, liveSessionGen, liveRequestGen, liveHostRequested, liveRemoteMuted);
+        if (shouldResume) {
+            startLocalMicWithPermission(liveSessionGen, liveRequestGen, liveRemoteMuted);
+        }
+    }
+
+    @Override
     protected void onResume() {
         super.onResume();
         activityResumed = true;
@@ -592,6 +618,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     protected void onPause() {
         activityResumed = false;
         displayStallSince = 0L;
+        micGate.onTransientPause();
         displayPenInputRouter.cancelIfActive(nativeHandle, false, null);
         displayGestureRecognizer.reset(true, displayGestureListener);
         hideDisplayGestureToastImmediate();
@@ -614,6 +641,18 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             settingsPressureCurveModal.closeModal();
         }
         super.onPause();
+    }
+
+    @Override
+    protected void onStop() {
+        if (!isChangingConfigurations()) {
+            pendingMicPermissionToken = null;
+            final boolean wasActive = micGate.onTrueBackground();
+            stopLocalMicCapture(wasActive);
+            updateDisplayHudState();
+            lastStructureKey = "";
+        }
+        super.onStop();
     }
 
     @Override
@@ -860,10 +899,10 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         hostSupportsColorProfile = false;
         activeColorProfile = 0;
         hostSupportsClipboardSync = false;
-        stopLocalMicCapture();
-        micPermissionPending = false;
+        pendingMicPermissionToken = null;
+        micGate.onDisconnectOrStopService();
+        stopLocalMicCapture(false);
         micHeadphoneHintShown = false;
-        lastMicControlSeq = 0L;
         applyWindowColorMode();
         clipboardEchoGuard.reset();
         tabletTargetWidth = 0;
@@ -3173,29 +3212,25 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             return;
         }
         final boolean streaming = "streaming".equals(snap.session);
-        if (!streaming) {
+        final MicSessionGate.HostSyncResult res = micGate.onHostSnapshot(
+            streaming, snap.micSessionGen, snap.micRequestGen,
+            snap.micRequested, snap.micRemoteMuted, snap.micControlSeq);
+        if (res.action == MicSessionGate.HostAction.STOP_AND_CLEAR) {
+            pendingMicPermissionToken = null;
             if (micActive || micCapturer.isRunning()) {
-                stopLocalMicCapture();
+                stopLocalMicCapture(false);
                 updateDisplayHudState();
+                lastStructureKey = "";
+            } else if (nativeHandle != 0L) {
+                NativeBridge.setMicCaptureGate(nativeHandle, false, 0L, 0L);
             }
-            return;
-        }
-        if (snap.micControlSeq != lastMicControlSeq) {
-            lastMicControlSeq = snap.micControlSeq;
-            if (snap.micRequested) {
-                if (!micActive && !micCapturer.isRunning()) {
-                    startLocalMicWithPermission(snap.micRemoteMuted);
-                } else {
-                    micMuted = snap.micRemoteMuted;
-                    micCapturer.setMuted(micMuted);
-                    updateDisplayHudState();
-                }
-            } else {
-                if (micActive || micCapturer.isRunning()) {
-                    stopLocalMicCapture();
-                    updateDisplayHudState();
-                }
-            }
+        } else if (res.action == MicSessionGate.HostAction.UPDATE_MUTE) {
+            micMuted = res.remoteMuted;
+            micCapturer.setMuted(micMuted);
+            micGate.setLocalMuted(micMuted);
+            updateDisplayHudState();
+        } else if (res.action == MicSessionGate.HostAction.START_OR_REQUEST_PERMISSION) {
+            startLocalMicWithPermission(res.sessionGen, res.hostRequestGen, res.remoteMuted);
         }
         if (snap.audioActive && micActive && !micMuted && !micHeadphoneHintShown) {
             micHeadphoneHintShown = true;
@@ -3203,47 +3238,87 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         }
     }
 
-    private void startLocalMicWithPermission(boolean initialMuted) {
+    private void startLocalMicWithPermission(long sessionGen, long hostRequestGen, boolean initialMuted) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M &&
                 checkSelfPermission(Manifest.permission.RECORD_AUDIO)
                     != PackageManager.PERMISSION_GRANTED) {
-            if (!micPermissionPending) {
-                micPermissionPending = true;
+            final MicSessionGate.PermissionToken token = micGate.beginPermissionRequest();
+            if (token != null) {
+                pendingMicPermissionToken = token;
                 requestPermissions(
                     new String[] { Manifest.permission.RECORD_AUDIO },
                     REQ_RECORD_AUDIO);
             }
             return;
         }
-        startLocalMicNow(initialMuted);
+        startLocalMicNow(sessionGen, hostRequestGen, initialMuted);
     }
 
-    private void startLocalMicNow(boolean initialMuted) {
-        if (nativeHandle == 0L) {
+    private void startLocalMicNow(long sessionGen, long hostRequestGen, boolean initialMuted) {
+        if (nativeHandle == 0L || link.state != AccessoryLink.State.CONNECTED) {
             return;
         }
+        final UiModels.EngineSnapshot live = UiModels.parseEngine(NativeBridge.snapshot(nativeHandle));
+        if (live == null
+                || live.micSessionGen != sessionGen
+                || live.micRequestGen != hostRequestGen
+                || !micGate.canStartCaptureNow(
+                    "streaming".equals(live.session), live.micSessionGen, live.micRequestGen, live.micRequested)) {
+            return;
+        }
+        NativeBridge.setMicCaptureGate(nativeHandle, true, sessionGen, hostRequestGen);
         final boolean startedOk = micCapturer.start((pcm, len, sampleRate, channels) -> {
-            if (nativeHandle != 0L) {
-                NativeBridge.sendUplinkMicPcm(nativeHandle, pcm, len, sampleRate, channels, 0x0001);
+            final long handle = nativeHandle;
+            final boolean accepted = handle != 0L
+                && NativeBridge.sendUplinkMicPcm(handle, pcm, len, sampleRate, channels, 0x0001);
+            if (!accepted) {
+                handler.post(() -> {
+                    if (micCapturer.isRunning() || micActive) {
+                        stopLocalMicCapture(false);
+                        updateDisplayHudState();
+                        lastStructureKey = "";
+                    }
+                });
             }
         });
         if (!startedOk) {
+            NativeBridge.setMicCaptureGate(nativeHandle, false, 0L, 0L);
+            micGate.onCaptureStopped();
             NativeBridge.sendMicControl(nativeHandle, 5, 0x04, 48000, 1);
             showToast("麦克风启动失败，请检查系统录音权限");
+            return;
+        }
+        final UiModels.EngineSnapshot after = UiModels.parseEngine(NativeBridge.snapshot(nativeHandle));
+        if (after == null
+                || after.micSessionGen != sessionGen
+                || after.micRequestGen != hostRequestGen
+                || !micGate.canStartCaptureNow(
+                    "streaming".equals(after.session), after.micSessionGen, after.micRequestGen, after.micRequested)) {
+            stopLocalMicCapture(false);
+            updateDisplayHudState();
             return;
         }
         micActive = true;
         micMuted = initialMuted;
         micCapturer.setMuted(micMuted);
+        micGate.onCaptureStarted(sessionGen, hostRequestGen, initialMuted);
         final int flags = 0x01 | (micCapturer.isAecNsEnabled() ? 0x02 : 0x00);
         NativeBridge.sendMicControl(nativeHandle, 5, flags, 48000, 1);
         updateDisplayHudState();
+        lastStructureKey = "";
     }
 
-    private void stopLocalMicCapture() {
+    private void stopLocalMicCapture(boolean notifyHostStopped) {
         micCapturer.stop();
         micActive = false;
         micMuted = false;
+        micGate.onCaptureStopped();
+        if (nativeHandle != 0L) {
+            NativeBridge.setMicCaptureGate(nativeHandle, false, 0L, 0L);
+            if (notifyHostStopped) {
+                NativeBridge.sendMicControl(nativeHandle, 5, 0x00, 48000, 1);
+            }
+        }
     }
 
     private void toggleMicLocalMute() {
@@ -3252,6 +3327,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         }
         micMuted = !micMuted;
         micCapturer.setMuted(micMuted);
+        micGate.setLocalMuted(micMuted);
         NativeBridge.sendMicControl(nativeHandle, micMuted ? 3 : 4, 0x01, 48000, 1);
         updateDisplayHudState();
     }
@@ -3260,24 +3336,52 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
         if (requestCode == REQ_RECORD_AUDIO) {
-            micPermissionPending = false;
+            final MicSessionGate.PermissionToken token = pendingMicPermissionToken;
+            pendingMicPermissionToken = null;
             final boolean granted = grantResults != null && grantResults.length > 0
                 && grantResults[0] == PackageManager.PERMISSION_GRANTED;
-            if (granted) {
-                final boolean remoteMuted = engine != null && engine.micRemoteMuted;
-                startLocalMicNow(remoteMuted);
-            } else {
+            boolean liveStreaming = false;
+            long liveSessionGen = 0L;
+            long liveRequestGen = 0L;
+            boolean liveHostRequested = false;
+            boolean liveRemoteMuted = false;
+            if (nativeHandle != 0L && link.state == AccessoryLink.State.CONNECTED) {
+                final UiModels.EngineSnapshot live =
+                    UiModels.parseEngine(NativeBridge.snapshot(nativeHandle));
+                if (live != null) {
+                    engine = live;
+                    liveStreaming = "streaming".equals(live.session);
+                    liveSessionGen = live.micSessionGen;
+                    liveRequestGen = live.micRequestGen;
+                    liveHostRequested = live.micRequested;
+                    liveRemoteMuted = live.micRemoteMuted;
+                }
+            }
+            final MicSessionGate.PermissionDecision decision = micGate.onPermissionResult(
+                token, granted, liveStreaming, liveSessionGen, liveRequestGen, liveHostRequested);
+            if (decision == MicSessionGate.PermissionDecision.START_CAPTURE && token != null) {
+                startLocalMicNow(token.sessionGen, token.hostRequestGen, liveRemoteMuted);
+            } else if (decision == MicSessionGate.PermissionDecision.REPORT_DENIED) {
+                stopLocalMicCapture(false);
                 if (nativeHandle != 0L) {
                     NativeBridge.sendMicControl(nativeHandle, 5, 0x04, 48000, 1);
                 }
                 showToast("未授予麦克风权限，无法开启平板麦克风");
+                updateDisplayHudState();
+            } else {
+                if (micActive || micCapturer.isRunning()) {
+                    stopLocalMicCapture(false);
+                    updateDisplayHudState();
+                }
             }
         }
     }
 
     private void stopSession() {
         syncBackgroundAudioKeepAlive(false);
-        stopLocalMicCapture();
+        pendingMicPermissionToken = null;
+        micGate.onDisconnectOrStopService();
+        stopLocalMicCapture(false);
         displayPenInputRouter.cancelIfActive(nativeHandle, false, null);
         displayPenInputRouter.resetPalmRejectionState();
         displayGestureRecognizer.reset(true, displayGestureListener);
@@ -3478,7 +3582,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         hideDisplayGestureToastImmediate();
         clearKeyboardReconnectState();
         backgroundAudioKeeper.dispose(this);
-        stopLocalMicCapture();
+        pendingMicPermissionToken = null;
+        micGate.onDisconnectOrStopService();
+        stopLocalMicCapture(false);
         if (displayHudController != null) {
             displayHudController.dispose();
         }

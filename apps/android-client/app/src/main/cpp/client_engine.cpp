@@ -305,6 +305,12 @@ bool ClientEngine::start(int accessory_fd, ANativeWindow* window, int width,
     std::lock_guard lock(mic_mutex_);
     mic_control_outbound_queue_.clear();
     mic_uplink_queue_.clear();
+    mic_requested_ = false;
+    mic_remote_muted_ = false;
+    mic_capture_active_ = false;
+    mic_active_session_gen_ = 0;
+    mic_active_request_gen_ = 0;
+    ++mic_request_gen_;
   }
   surface_attached_.store(false, std::memory_order_release);
   frames_.store(0, std::memory_order_relaxed);
@@ -334,8 +340,6 @@ bool ClientEngine::start(int accessory_fd, ANativeWindow* window, int width,
     host_capabilities_ = deskmate::protocol::HostCapabilities{};
     tablet_target_info_ = deskmate::protocol::TabletTargetInfoMessage{};
     audio_active_ = false;
-    mic_requested_ = false;
-    mic_remote_muted_ = false;
     clipboard_sync_negotiated_ = false;
     clipboard_outbound_queue_.clear();
     touchbar_outbound_queue_.clear();
@@ -423,16 +427,20 @@ void ClientEngine::stop() {
     mic_uplink_queue_.clear();
     has_pending_mic_control_.store(false, std::memory_order_release);
     has_pending_mic_uplink_.store(false, std::memory_order_release);
-  }
-  {
-    std::lock_guard lock(mutex_);
-    state_ = "idle";
-    audio_active_ = false;
+    mic_capture_active_ = false;
+    mic_active_session_gen_ = 0;
+    mic_active_request_gen_ = 0;
     if (mic_requested_ || mic_remote_muted_) {
       mic_requested_ = false;
       mic_remote_muted_ = false;
       ++mic_control_seq_;
     }
+    ++mic_request_gen_;
+  }
+  {
+    std::lock_guard lock(mutex_);
+    state_ = "idle";
+    audio_active_ = false;
     clipboard_sync_negotiated_ = false;
     clipboard_outbound_queue_.clear();
     has_pending_clipboard_.store(false, std::memory_order_release);
@@ -740,6 +748,43 @@ void ClientEngine::set_clipboard_callback(ClipboardCallback callback) {
   clipboard_callback_ = std::move(callback);
 }
 
+bool ClientEngine::set_mic_capture_gate(bool active,
+                                        std::uint64_t expected_session_gen,
+                                        std::uint64_t expected_request_gen) {
+  if (!active) {
+    std::lock_guard lock(mic_mutex_);
+    mic_capture_active_ = false;
+    mic_active_session_gen_ = 0;
+    mic_active_request_gen_ = 0;
+    mic_uplink_queue_.clear();
+    has_pending_mic_uplink_.store(false, std::memory_order_release);
+    return true;
+  }
+  if (!running_.load(std::memory_order_acquire)) {
+    return false;
+  }
+  bool is_streaming = false;
+  {
+    std::lock_guard state_lock(mutex_);
+    is_streaming = (state_ == "streaming");
+  }
+  std::lock_guard lock(mic_mutex_);
+  if (!is_streaming || !mic_requested_ || mic_session_gen_ == 0 ||
+      expected_session_gen != mic_session_gen_ ||
+      expected_request_gen != mic_request_gen_) {
+    mic_capture_active_ = false;
+    mic_active_session_gen_ = 0;
+    mic_active_request_gen_ = 0;
+    mic_uplink_queue_.clear();
+    has_pending_mic_uplink_.store(false, std::memory_order_release);
+    return false;
+  }
+  mic_capture_active_ = true;
+  mic_active_session_gen_ = expected_session_gen;
+  mic_active_request_gen_ = expected_request_gen;
+  return true;
+}
+
 bool ClientEngine::send_uplink_mic_pcm(const std::uint8_t* pcm,
                                        std::size_t bytes,
                                        std::uint32_t sample_rate_hz,
@@ -758,6 +803,12 @@ bool ClientEngine::send_uplink_mic_pcm(const std::uint8_t* pcm,
   frame.data.assign(pcm, pcm + bytes);
   {
     std::lock_guard lock(mic_mutex_);
+    if (!mic_capture_active_ || !mic_requested_ || mic_remote_muted_ ||
+        mic_session_gen_ == 0 ||
+        mic_active_session_gen_ != mic_session_gen_ ||
+        mic_active_request_gen_ != mic_request_gen_) {
+      return false;
+    }
     if (mic_uplink_queue_.size() >= 8) {
       mic_uplink_queue_.pop_front();
     }
@@ -956,11 +1007,21 @@ void ClientEngine::flush_mic_control() {
 
 void ClientEngine::flush_mic_uplink() {
   std::deque<deskmate::protocol::AudioFrame> pending;
+  bool allowed = false;
   {
     std::lock_guard lock(mic_mutex_);
-    pending.swap(mic_uplink_queue_);
+    allowed = mic_capture_active_ && mic_requested_ && !mic_remote_muted_ &&
+              mic_session_gen_ != 0 &&
+              mic_active_session_gen_ == mic_session_gen_ &&
+              mic_active_request_gen_ == mic_request_gen_;
+    if (allowed) {
+      pending.swap(mic_uplink_queue_);
+    } else {
+      mic_uplink_queue_.clear();
+    }
   }
-  if (pending.empty() || session_ == nullptr) {
+  if (!allowed || pending.empty() || session_ == nullptr ||
+      session_->state() != deskmate::protocol::SessionState::Streaming) {
     return;
   }
   const std::uint64_t now_us = steady_now_us();
@@ -1320,21 +1381,30 @@ void ClientEngine::drain_mic_control() {
   if (messages.empty()) {
     return;
   }
-  std::lock_guard lock(mutex_);
+  std::lock_guard lock(mic_mutex_);
   for (const auto& msg : messages) {
     switch (msg.command) {
       case deskmate::protocol::MicControlCommand::Start:
         mic_requested_ = true;
         mic_remote_muted_ = false;
+        ++mic_request_gen_;
         ++mic_control_seq_;
         break;
       case deskmate::protocol::MicControlCommand::Stop:
         mic_requested_ = false;
         mic_remote_muted_ = false;
+        mic_capture_active_ = false;
+        mic_active_session_gen_ = 0;
+        mic_active_request_gen_ = 0;
+        mic_uplink_queue_.clear();
+        has_pending_mic_uplink_.store(false, std::memory_order_release);
+        ++mic_request_gen_;
         ++mic_control_seq_;
         break;
       case deskmate::protocol::MicControlCommand::Mute:
         mic_remote_muted_ = true;
+        mic_uplink_queue_.clear();
+        has_pending_mic_uplink_.store(false, std::memory_order_release);
         ++mic_control_seq_;
         break;
       case deskmate::protocol::MicControlCommand::Unmute:
@@ -1554,6 +1624,20 @@ void ClientEngine::worker_main() {
       config.capabilities.encoders = {deskmate::protocol::VideoEncoder::Hevc};
     }
 
+    {
+      std::lock_guard mic_lock(mic_mutex_);
+      ++mic_session_gen_;
+      ++mic_request_gen_;
+      mic_requested_ = false;
+      mic_remote_muted_ = false;
+      mic_capture_active_ = false;
+      mic_active_session_gen_ = 0;
+      mic_active_request_gen_ = 0;
+      mic_uplink_queue_.clear();
+      mic_control_outbound_queue_.clear();
+      has_pending_mic_uplink_.store(false, std::memory_order_release);
+      has_pending_mic_control_.store(false, std::memory_order_release);
+    }
     session_ = std::make_unique<deskmate::protocol::DeviceSession>(
         *io_, clock, std::move(config), boundary_.get());
     session_->start();
@@ -1774,15 +1858,19 @@ void ClientEngine::worker_main() {
       mic_uplink_queue_.clear();
       has_pending_mic_control_.store(false, std::memory_order_release);
       has_pending_mic_uplink_.store(false, std::memory_order_release);
-    }
-    {
-      std::lock_guard lock(mutex_);
-      audio_active_ = false;
+      mic_capture_active_ = false;
+      mic_active_session_gen_ = 0;
+      mic_active_request_gen_ = 0;
       if (mic_requested_ || mic_remote_muted_) {
         mic_requested_ = false;
         mic_remote_muted_ = false;
         ++mic_control_seq_;
       }
+      ++mic_request_gen_;
+    }
+    {
+      std::lock_guard lock(mutex_);
+      audio_active_ = false;
       clipboard_sync_negotiated_ = false;
       clipboard_outbound_queue_.clear();
       has_pending_clipboard_.store(false, std::memory_order_release);
@@ -1943,9 +2031,6 @@ ClientEngine::Snapshot ClientEngine::snapshot() const {
     copy.host_supports_mic_uplink =
         (host_capabilities_.input_capabilities &
          deskmate::protocol::kInputCapMicUplink) != 0;
-    copy.mic_requested = mic_requested_;
-    copy.mic_remote_muted = mic_remote_muted_;
-    copy.mic_control_seq = mic_control_seq_;
     copy.tablet_target_width = tablet_target_info_.target_width_px;
     copy.tablet_target_height = tablet_target_info_.target_height_px;
     copy.host_os =
@@ -1956,6 +2041,14 @@ ClientEngine::Snapshot ClientEngine::snapshot() const {
     copy.input_capabilities = host_capabilities_.input_capabilities;
     copy.audio_active = audio_active_;
     counters = decoder_counters_;
+  }
+  {
+    std::lock_guard mic_lock(mic_mutex_);
+    copy.mic_requested = mic_requested_;
+    copy.mic_remote_muted = mic_remote_muted_;
+    copy.mic_control_seq = mic_control_seq_;
+    copy.mic_session_gen = mic_session_gen_;
+    copy.mic_request_gen = mic_request_gen_;
   }
   copy.surface =
       surface_attached_.load(std::memory_order_acquire) ? "attached" : "none";

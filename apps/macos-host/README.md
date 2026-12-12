@@ -112,6 +112,9 @@ make device-foreground \
 - **辅助功能**：只影响反向输入。授权并在 DeskMate 设置中开启开关后，平板才可操作 Mac；不授权仍可接收画面。
 - **跨端剪贴板同步（纯 USB）**：零额外系统权限（基于 `NSPasteboard.general`）。流式链路协商 `kInputCapClipboardSync (0x0080)` 且「设置 → 通用 → 跨端剪贴板同步（纯 USB）」开启时自动同步 UTF-8 纯文本（上限 64 KB / 65,536 字节，带 1500 ms FNV-1a 防回环抑制，无符合条件的连接时零空闲轮询）。
 - **虚拟麦克风插件（纯 USB 上行，可选）**：应用内置双架构（`arm64 + x86_64`）无外部依赖 AudioServerPlugIn `DeskMateVirtualMic.driver`（设备名「桌伴副屏麦克风 (DeskMate Mic)」，48 kHz 1/2ch）。首次在侧边栏开启设备麦克风时引导一键管理员安装至 `/Library/Audio/Plug-Ins/HAL/`（同步清除 quarantine、设 `root:wheel`、ad-hoc 签名并平滑重启 `coreaudiod`），设置页支持一键卸载。
+  - **共享内存最小权限边界**：App 与 `coreaudiod` HAL 插件通过 `/Library/Application Support/DeskMate/VirtualMic/mic_ring_v2.shm` 交换实时 PCM。安装时会创建专属目录并设为 `<安装用户>:_coreaudiod`、`02770`（setgid 继承 `_coreaudiod` 组），共享文件使用 `0660`（禁止 `other` 位任何读写/遍历权限），打开前校验父目录非全局可访问、使用 `O_NOFOLLOW | O_NONBLOCK` 拒绝符号链接，并校验 `S_ISREG`、`st_nlink == 1` 与属主/属组；同时安全清理旧版遗留 `/tmp/deskmate_virtual_mic_v1.shm`（拒绝删除符号链接）。**多用户约束**：该目录归属于安装虚拟麦克风插件的当前登录用户与 `_coreaudiod` 组，同机其他本地账户无权读取、写入或遍历；若切换其他 macOS 本地账户使用，需在该账户下重新执行一次驱动安装/修复权限。
+  - **多设备单一活动麦源**：同一时刻最多允许 1 台设备作为虚拟麦克风源；切换至设备 B 时会先向原设备 A 下发 `Stop`、清理状态并归零共享缓冲区，再开启设备 B。
+  - **AEC/NS 状态说明**：移动端开启麦克风时会向系统请求通信采集模式，实际回声消除/降噪效果取决于设备与系统支持（Android 仅在硬件 AEC 与 NS 均启用时上报标志；HarmonyOS 不做无法验证的硬件 AEC/NS 断言）。
 - **屏幕排列记忆、插线自动连接与 Display P3**：按设备持久化锚点显示器与精确相对偏移 `(dx, dy)`，在画布或系统显示设置调整后自动回写，重连/唤醒自动贴边恢复；设置页支持「插入设备时自动连接」全局开关与单设备「设为仅手动连接」；响应 `SetColorProfile (0x1A)` 在 `ITU_R_709_2` 与 `P3_D65` 间切换编码色彩空间。
 
 ## 已知限制

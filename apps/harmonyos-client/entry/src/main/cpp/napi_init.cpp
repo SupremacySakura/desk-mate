@@ -785,10 +785,29 @@ napi_value SetColorProfile(napi_env env, napi_callback_info info)
         env, deskmate::device::DeviceEngine::Instance().SetColorProfile(color_mode));
 }
 
-napi_value StartMicCapture(napi_env env, napi_callback_info)
+napi_value StartMicCapture(napi_env env, napi_callback_info info)
 {
+    std::size_t argc = 2;
+    napi_value argv[2] = {nullptr, nullptr};
+    std::uint64_t expected_session_gen = 0;
+    std::uint64_t expected_request_gen = 0;
+    if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) == napi_ok) {
+        if (argc >= 1 && argv[0] != nullptr) {
+            std::int64_t val = 0;
+            if (napi_get_value_int64(env, argv[0], &val) == napi_ok && val > 0) {
+                expected_session_gen = static_cast<std::uint64_t>(val);
+            }
+        }
+        if (argc >= 2 && argv[1] != nullptr) {
+            std::int64_t val = 0;
+            if (napi_get_value_int64(env, argv[1], &val) == napi_ok && val > 0) {
+                expected_request_gen = static_cast<std::uint64_t>(val);
+            }
+        }
+    }
     return Boolean(env,
-                   deskmate::device::DeviceEngine::Instance().StartMicCapture());
+                   deskmate::device::DeviceEngine::Instance().StartMicCapture(
+                       expected_session_gen, expected_request_gen));
 }
 
 napi_value StopMicCapture(napi_env env, napi_callback_info)

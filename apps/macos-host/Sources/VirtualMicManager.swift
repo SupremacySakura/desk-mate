@@ -20,7 +20,9 @@ enum VirtualMicError: LocalizedError {
 enum VirtualMicManager {
     static let driverName = "DeskMateVirtualMic.driver"
     static let installedDriverPath = "/Library/Audio/Plug-Ins/HAL/DeskMateVirtualMic.driver"
-    static let shmPath = "/tmp/deskmate_virtual_mic_v1.shm"
+    static let shmDir = "/Library/Application Support/DeskMate/VirtualMic"
+    static let shmPath = "/Library/Application Support/DeskMate/VirtualMic/mic_ring_v2.shm"
+    static let legacyShmPath = "/tmp/deskmate_virtual_mic_v1.shm"
 
     static func isDriverInstalled() -> Bool {
         FileManager.default.fileExists(atPath: installedDriverPath)
@@ -45,6 +47,13 @@ enum VirtualMicManager {
         }
         let escapedSrc = shellEscape(sourcePath)
         let escapedDst = shellEscape(installedDriverPath)
+        let escapedShmDir = shellEscape(shmDir)
+        let escapedShm = shellEscape(shmPath)
+        let escapedLegacyShm = shellEscape(legacyShmPath)
+        let ownerUid = getuid()
+        // Create dedicated IPC directory owned by `<installing_uid>:_coreaudiod` with
+        // mode 2770 (setgid + rwxrwx---) so only the installing user and coreaudiod
+        // can access the shared PCM ring; other local users have zero access.
         let shellCommand = [
             "mkdir -p /Library/Audio/Plug-Ins/HAL",
             "rm -rf \(escapedDst)",
@@ -52,6 +61,11 @@ enum VirtualMicManager {
             "xattr -dr com.apple.quarantine \(escapedDst) 2>/dev/null || true",
             "chown -R root:wheel \(escapedDst)",
             "codesign --force --sign - \(escapedDst)",
+            "mkdir -p \(escapedShmDir)",
+            "chown \(ownerUid):_coreaudiod \(escapedShmDir)",
+            "chmod 2770 \(escapedShmDir)",
+            "if [ ! -L \(escapedShm) ] && [ -f \(escapedShm) ]; then chown \(ownerUid):_coreaudiod \(escapedShm) && chmod 0660 \(escapedShm); fi",
+            "if [ ! -L \(escapedLegacyShm) ] && [ -f \(escapedLegacyShm) ]; then rm -f \(escapedLegacyShm); fi",
             "launchctl kickstart -kp system/com.apple.audio.coreaudiod >/dev/null 2>&1 || killall coreaudiod >/dev/null 2>&1 || true"
         ].joined(separator: " && ")
 
@@ -60,10 +74,14 @@ enum VirtualMicManager {
 
     static func uninstallDriver(completion: @escaping (Result<Void, Error>) -> Void) {
         let escapedDst = shellEscape(installedDriverPath)
+        let escapedShmDir = shellEscape(shmDir)
         let escapedShm = shellEscape(shmPath)
+        let escapedLegacyShm = shellEscape(legacyShmPath)
         let shellCommand = [
             "rm -rf \(escapedDst)",
-            "rm -f \(escapedShm)",
+            "if [ ! -L \(escapedShm) ] && [ -f \(escapedShm) ]; then rm -f \(escapedShm); fi",
+            "if [ ! -L \(escapedShmDir) ] && [ -d \(escapedShmDir) ]; then rmdir \(escapedShmDir) 2>/dev/null || true; fi",
+            "if [ ! -L \(escapedLegacyShm) ] && [ -f \(escapedLegacyShm) ]; then rm -f \(escapedLegacyShm); fi",
             "launchctl kickstart -kp system/com.apple.audio.coreaudiod >/dev/null 2>&1 || killall coreaudiod >/dev/null 2>&1 || true"
         ].joined(separator: " && ")
 

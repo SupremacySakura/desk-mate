@@ -2,11 +2,13 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <fcntl.h>
+#include <string>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -14,13 +16,46 @@
 
 namespace deskmate::macos_mic {
 
-inline constexpr const char* kMicShmPath = "/tmp/deskmate_virtual_mic_v1.shm";
+// Least-privilege macOS App <-> coreaudiod HAL shared memory layout:
+// - Dedicated parent directory `/Library/Application Support/DeskMate/VirtualMic`
+//   is created during privileged HAL installation with owner `<installing_uid>:_coreaudiod`
+//   and mode `02770` (setgid + rwxrwx---).
+// - The setgid bit ensures files created inside by the DeskMate App process inherit
+//   group `_coreaudiod` (gid 202), while mode `0660` grants read/write ONLY to the
+//   installing console user and `_coreaudiod`. Other local users have zero access
+//   (no read/write/traverse on parent dir or shm file).
+// - Multi-user constraint: because the directory owner is bound to the installing
+//   console user + `_coreaudiod`, switching to another local macOS user account
+//   requires re-running driver installation to update directory ownership.
+// - Legacy `/tmp/deskmate_virtual_mic_v1.shm` is never opened for IPC and is only
+//   unlinked if `lstat` confirms it is a regular file owned by the current user/root.
+inline constexpr const char* kMicShmDir =
+    "/Library/Application Support/DeskMate/VirtualMic";
+inline constexpr const char* kMicShmPath =
+    "/Library/Application Support/DeskMate/VirtualMic/mic_ring_v2.shm";
+inline constexpr const char* kLegacyMicShmPath =
+    "/tmp/deskmate_virtual_mic_v1.shm";
 inline constexpr std::uint32_t kMicShmMagic = 0x444D4D43U;  // "DMMC"
 inline constexpr std::uint32_t kMicShmVersion = 1U;
 inline constexpr std::uint32_t kMicDefaultSampleRate = 48000U;
 inline constexpr std::uint32_t kMicRingCapacityFrames = 16384U;  // power of 2 (~341ms @ 48kHz)
 inline constexpr std::uint32_t kMicMaxQueuedFrames = 4800U;      // cap backlog at 100ms
 inline constexpr std::uint64_t kMicStaleTimeoutNs = 200'000'000ULL;  // 200ms
+
+enum class ShmOpenError : std::uint8_t {
+  Ok = 0,
+  InvalidPath = 1,
+  ParentDirInvalid = 2,
+  ParentDirWorldAccessible = 3,
+  ParentDirOwnerMismatch = 4,
+  SymlinkOrOpenFailed = 5,
+  NotRegularFile = 6,
+  UnexpectedHardLinks = 7,
+  WorldAccessiblePermissions = 8,
+  FileOwnerMismatch = 9,
+  TruncateOrChmodFailed = 10,
+  MmapFailed = 11,
+};
 
 struct alignas(64) DeskMateMicShmLayout {
   std::uint32_t magic;
@@ -46,6 +81,27 @@ inline std::uint64_t monotonic_now_ns() noexcept {
 #endif
 }
 
+// Safely removes legacy `/tmp/deskmate_virtual_mic_v1.shm` without following
+// symlinks or touching non-regular files / files owned by other users.
+inline bool cleanup_legacy_shm_file(
+    const char* legacy_path = kLegacyMicShmPath) noexcept {
+  if (legacy_path == nullptr || legacy_path[0] == '\0') {
+    return false;
+  }
+  struct stat st {};
+  if (::lstat(legacy_path, &st) != 0) {
+    return errno == ENOENT;
+  }
+  if (!S_ISREG(st.st_mode)) {
+    return false;
+  }
+  const uid_t euid = ::geteuid();
+  if (euid != 0 && st.st_uid != euid) {
+    return false;
+  }
+  return ::unlink(legacy_path) == 0 || errno == ENOENT;
+}
+
 class SharedMicRing {
  public:
   SharedMicRing() = default;
@@ -54,34 +110,117 @@ class SharedMicRing {
   SharedMicRing(const SharedMicRing&) = delete;
   SharedMicRing& operator=(const SharedMicRing&) = delete;
 
-  bool open(bool create_if_missing = true) noexcept {
+  [[nodiscard]] ShmOpenError last_error() const noexcept { return last_error_; }
+
+  bool open(bool create_if_missing = true,
+            const char* path_override = nullptr) noexcept {
     if (layout_ != nullptr) {
+      last_error_ = ShmOpenError::Ok;
       return true;
     }
-    const int flags = create_if_missing ? (O_CREAT | O_RDWR) : O_RDWR;
-    const int fd = ::open(kMicShmPath, flags, 0666);
+    const char* target_path =
+        (path_override != nullptr && path_override[0] != '\0') ? path_override
+                                                               : kMicShmPath;
+    const std::string path_str(target_path);
+    const std::size_t slash = path_str.find_last_of('/');
+    if (slash == std::string::npos || slash == 0 ||
+        slash + 1 >= path_str.size()) {
+      last_error_ = ShmOpenError::InvalidPath;
+      return false;
+    }
+    const std::string parent_dir = path_str.substr(0, slash);
+
+    const uid_t euid = ::geteuid();
+    const gid_t egid = ::getegid();
+
+    // 1. Validate parent directory: must be a real directory (not symlink),
+    // must NOT grant any permissions to "other" (rejects /tmp and world-r/w/x
+    // dirs), and must be owned by current user, root, or current group
+    // (e.g. `_coreaudiod` when opened by the HAL plugin).
+    struct stat parent_st {};
+    if (::lstat(parent_dir.c_str(), &parent_st) != 0 ||
+        !S_ISDIR(parent_st.st_mode)) {
+      last_error_ = ShmOpenError::ParentDirInvalid;
+      return false;
+    }
+    if ((parent_st.st_mode & S_IRWXO) != 0) {
+      last_error_ = ShmOpenError::ParentDirWorldAccessible;
+      return false;
+    }
+    if (parent_st.st_uid != euid && parent_st.st_uid != 0 &&
+        parent_st.st_gid != egid) {
+      last_error_ = ShmOpenError::ParentDirOwnerMismatch;
+      return false;
+    }
+
+    // 2. Open without following symlinks and without blocking on FIFOs.
+    bool created_now = false;
+    int fd = ::open(target_path, O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0 && errno == ENOENT && create_if_missing) {
+      fd = ::open(target_path,
+                  O_CREAT | O_EXCL | O_RDWR | O_NOFOLLOW | O_NONBLOCK |
+                      O_CLOEXEC,
+                  0660);
+      if (fd >= 0) {
+        created_now = true;
+      } else if (errno == EEXIST) {
+        fd = ::open(target_path, O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+      }
+    }
     if (fd < 0) {
+      last_error_ = ShmOpenError::SymlinkOrOpenFailed;
       return false;
     }
-    if (create_if_missing) {
-      (void)::fchmod(fd, 0666);
-    }
+
+    // 3. Validate opened descriptor metadata before touching size or mapping.
     struct stat st {};
-    if (::fstat(fd, &st) != 0) {
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
       ::close(fd);
+      last_error_ = ShmOpenError::NotRegularFile;
       return false;
     }
+    if (st.st_nlink != 1) {
+      ::close(fd);
+      last_error_ = ShmOpenError::UnexpectedHardLinks;
+      return false;
+    }
+    if ((st.st_mode & S_IRWXO) != 0) {
+      ::close(fd);
+      last_error_ = ShmOpenError::WorldAccessiblePermissions;
+      return false;
+    }
+    if (st.st_uid != euid && st.st_uid != 0 && st.st_gid != egid) {
+      ::close(fd);
+      last_error_ = ShmOpenError::FileOwnerMismatch;
+      return false;
+    }
+
     const off_t target_size = static_cast<off_t>(sizeof(DeskMateMicShmLayout));
-    if (st.st_size < target_size) {
-      if (::ftruncate(fd, target_size) != 0) {
+    if (created_now) {
+      if (::fchmod(fd, 0660) != 0 || ::ftruncate(fd, target_size) != 0) {
         ::close(fd);
+        last_error_ = ShmOpenError::TruncateOrChmodFailed;
+        return false;
+      }
+      if (::fstat(fd, &st) != 0 || (st.st_mode & S_IRWXO) != 0 ||
+          st.st_size < target_size) {
+        ::close(fd);
+        last_error_ = ShmOpenError::TruncateOrChmodFailed;
+        return false;
+      }
+    } else if (st.st_size < target_size) {
+      if (!create_if_missing || ::ftruncate(fd, target_size) != 0) {
+        ::close(fd);
+        last_error_ = ShmOpenError::TruncateOrChmodFailed;
         return false;
       }
     }
+
     void* mem = ::mmap(nullptr, sizeof(DeskMateMicShmLayout),
                        PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     ::close(fd);
     if (mem == MAP_FAILED) {
+      last_error_ = ShmOpenError::MmapFailed;
       return false;
     }
     layout_ = static_cast<DeskMateMicShmLayout*>(mem);
@@ -97,6 +236,7 @@ class SharedMicRing {
       layout_->last_write_ns.store(0ULL, std::memory_order_relaxed);
       std::memset(layout_->samples, 0, sizeof(layout_->samples));
     }
+    last_error_ = ShmOpenError::Ok;
     return true;
   }
 
@@ -134,6 +274,7 @@ class SharedMicRing {
     layout_->last_write_ns.store(0ULL, std::memory_order_release);
     const std::uint64_t w = layout_->write_frames.load(std::memory_order_acquire);
     layout_->read_frames.store(w, std::memory_order_release);
+    std::memset(layout_->samples, 0, sizeof(layout_->samples));
   }
 
   // Writes S16LE PCM (1 or 2 channels) and returns normalized RMS level [0, 1].
@@ -244,6 +385,7 @@ class SharedMicRing {
 
  private:
   DeskMateMicShmLayout* layout_{nullptr};
+  ShmOpenError last_error_{ShmOpenError::Ok};
 };
 
 }  // namespace deskmate::macos_mic

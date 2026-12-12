@@ -873,7 +873,19 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
         link->max_supported_refresh_hz.store(0);
         link->pending_capture_intent = -1;
         link->pending_input_intent = -1;
+        link->mic_enabled.store(false, std::memory_order_release);
+        link->mic_muted.store(false, std::memory_order_release);
+        link->mic_permission_denied.store(false, std::memory_order_release);
+        link->mic_aec_ns_enabled.store(false, std::memory_order_release);
+        link->mic_rms_level.store(0.0F, std::memory_order_release);
+        link->mic_last_frame_ns.store(0ULL, std::memory_order_release);
         link->session.reset();
+      }
+      if (bridge->active_mic_link_id.load(std::memory_order_acquire) ==
+          link->link_id) {
+        bridge->active_mic_link_id.store(0ULL, std::memory_order_release);
+        std::lock_guard mic_lock(bridge->virtual_mic_mutex);
+        bridge->virtual_mic_shm.reset_silence();
       }
       {
         std::lock_guard lock(link->input_mutex);

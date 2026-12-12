@@ -509,6 +509,23 @@ Java_dev_deskmate_client_NativeBridge_sendClipboardUtf8(JNIEnv* env, jobject,
 }
 
 JNIEXPORT jboolean JNICALL
+Java_dev_deskmate_client_NativeBridge_setMicCaptureGate(
+    JNIEnv*, jobject, jlong handle, jboolean active, jlong session_gen,
+    jlong request_gen) {
+  auto* engine = from_handle(handle);
+  if (engine == nullptr) {
+    return JNI_FALSE;
+  }
+  const std::uint64_t sgen =
+      session_gen > 0 ? static_cast<std::uint64_t>(session_gen) : 0ULL;
+  const std::uint64_t rgen =
+      request_gen > 0 ? static_cast<std::uint64_t>(request_gen) : 0ULL;
+  return engine->set_mic_capture_gate(active == JNI_TRUE, sgen, rgen)
+             ? JNI_TRUE
+             : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
 Java_dev_deskmate_client_NativeBridge_sendUplinkMicPcm(
     JNIEnv* env, jobject, jlong handle, jbyteArray pcm_bytes, jint length,
     jint sample_rate_hz, jint channels, jint flags) {
@@ -749,6 +766,8 @@ Java_dev_deskmate_client_NativeBridge_snapshot(JNIEnv* env, jobject,
   append_json_bool_field(json, "micRequested", snapshot.mic_requested);
   append_json_bool_field(json, "micRemoteMuted", snapshot.mic_remote_muted);
   append_json_u64_field(json, "micControlSeq", snapshot.mic_control_seq);
+  append_json_u64_field(json, "micSessionGen", snapshot.mic_session_gen);
+  append_json_u64_field(json, "micRequestGen", snapshot.mic_request_gen);
   append_json_u64_field(json, "tabletTargetWidth", snapshot.tablet_target_width);
   append_json_u64_field(json, "tabletTargetHeight", snapshot.tablet_target_height);
   append_json_str_field(json, "hostOs", snapshot.host_os);

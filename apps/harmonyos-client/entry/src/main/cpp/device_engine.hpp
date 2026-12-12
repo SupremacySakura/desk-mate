@@ -57,7 +57,8 @@ public:
     bool SetWorkMode(int mode);
     bool SetStreamQuality(int preset, int max_bitrate_mbps);
     bool SetColorProfile(int color_mode);
-    bool StartMicCapture();
+    bool StartMicCapture(std::uint64_t expected_session_gen = 0,
+                         std::uint64_t expected_request_gen = 0);
     bool StopMicCapture();
     bool SetMicLocalMuted(bool muted);
     bool ReportMicPermissionDenied();
@@ -147,6 +148,10 @@ private:
     bool mic_muted_ = false;
     bool mic_aec_ns_enabled_ = false;
     std::uint64_t mic_control_seq_ = 0;
+    std::uint64_t mic_session_gen_ = 0;
+    std::uint64_t mic_request_gen_ = 0;
+    std::uint64_t mic_active_session_gen_ = 0;
+    std::uint64_t mic_active_request_gen_ = 0;
     std::atomic<bool> has_pending_mic_uplink_{false};
     std::atomic<bool> has_pending_mic_control_{false};
     std::deque<protocol::AudioFrame> mic_uplink_queue_;

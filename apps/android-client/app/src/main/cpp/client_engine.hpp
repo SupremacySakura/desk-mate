@@ -77,6 +77,8 @@ class ClientEngine {
 
   ClipboardSendStatus send_clipboard_text(const std::string& utf8);
   void set_clipboard_callback(ClipboardCallback callback);
+  bool set_mic_capture_gate(bool active, std::uint64_t expected_session_gen,
+                            std::uint64_t expected_request_gen);
   bool send_uplink_mic_pcm(const std::uint8_t* pcm, std::size_t bytes,
                            std::uint32_t sample_rate_hz,
                            std::uint8_t channels, std::uint16_t flags);
@@ -142,6 +144,8 @@ class ClientEngine {
     bool mic_requested{false};
     bool mic_remote_muted{false};
     std::uint64_t mic_control_seq{0};
+    std::uint64_t mic_session_gen{0};
+    std::uint64_t mic_request_gen{0};
     std::uint32_t tablet_target_width{0};
     std::uint32_t tablet_target_height{0};
     std::string host_os{"unknown"};
@@ -273,12 +277,17 @@ class ClientEngine {
 
   std::atomic<bool> has_pending_mic_control_{false};
   std::atomic<bool> has_pending_mic_uplink_{false};
-  std::mutex mic_mutex_;
+  mutable std::mutex mic_mutex_;
   std::deque<deskmate::protocol::MicControlMessage> mic_control_outbound_queue_;
   std::deque<deskmate::protocol::AudioFrame> mic_uplink_queue_;
   bool mic_requested_{false};
   bool mic_remote_muted_{false};
+  bool mic_capture_active_{false};
   std::uint64_t mic_control_seq_{0};
+  std::uint64_t mic_session_gen_{0};
+  std::uint64_t mic_request_gen_{0};
+  std::uint64_t mic_active_session_gen_{0};
+  std::uint64_t mic_active_request_gen_{0};
 
   std::deque<deskmate::protocol::InputEvent> input_queue_;
   std::deque<deskmate::protocol::PenInputEvent> pen_input_queue_;

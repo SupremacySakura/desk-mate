@@ -11,8 +11,9 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Captures 48 kHz mono 16-bit PCM from the device microphone using
- * VOICE_COMMUNICATION (activating platform hardware AEC/NS when supported)
- * and emits 20 ms chunks (1920 bytes) to the USB uplink callback.
+ * VOICE_COMMUNICATION (requests communication capture mode; actual AEC/NS
+ * depends on device and system support) and emits 20 ms chunks (1920 bytes)
+ * to the USB uplink callback.
  */
 final class MicCapturer {
     static final int SAMPLE_RATE_HZ = 48000;
@@ -133,15 +134,14 @@ final class MicCapturer {
     }
 
     private void attachAudioEffects(int sessionId) {
-        boolean anyEnabled = false;
+        boolean aecEnabled = false;
+        boolean nsEnabled = false;
         try {
             if (AcousticEchoCanceler.isAvailable()) {
                 aec = AcousticEchoCanceler.create(sessionId);
                 if (aec != null) {
                     aec.setEnabled(true);
-                    if (aec.getEnabled()) {
-                        anyEnabled = true;
-                    }
+                    aecEnabled = aec.getEnabled();
                 }
             }
         } catch (Throwable ignored) {
@@ -152,15 +152,14 @@ final class MicCapturer {
                 ns = NoiseSuppressor.create(sessionId);
                 if (ns != null) {
                     ns.setEnabled(true);
-                    if (ns.getEnabled()) {
-                        anyEnabled = true;
-                    }
+                    nsEnabled = ns.getEnabled();
                 }
             }
         } catch (Throwable ignored) {
             ns = null;
         }
-        aecNsEnabled = anyEnabled;
+        // Only assert AEC+NS when both platform effects are actually enabled.
+        aecNsEnabled = aecEnabled && nsEnabled;
     }
 
     private void releaseEffects() {

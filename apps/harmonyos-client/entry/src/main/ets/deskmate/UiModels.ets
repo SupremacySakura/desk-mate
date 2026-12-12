@@ -53,6 +53,8 @@ export interface EngineSnapshot {
   micMuted?: boolean;
   micAecNsEnabled?: boolean;
   micControlSeq?: number;
+  micSessionGen?: number;
+  micRequestGen?: number;
   error: string;
 }
 

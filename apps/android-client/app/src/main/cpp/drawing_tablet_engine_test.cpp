@@ -411,12 +411,153 @@ void test_live_engine_drawing_tablet_and_pen_flow() {
   ::close(sv[1]);
 }
 
+void test_live_engine_mic_uplink_generation_gate() {
+  int sv[2]{-1, -1};
+  CHECK(::socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+  CHECK(sv[0] > 0 && sv[1] > 0);
+  const int cflags = ::fcntl(sv[0], F_GETFL, 0);
+  CHECK(cflags >= 0);
+  CHECK(::fcntl(sv[0], F_SETFL, cflags | O_NONBLOCK) == 0);
+
+  NonBlockingSocketIo host_io(sv[1]);
+  deskmate::protocol::SteadyClock clock;
+  deskmate::protocol::HostSessionConfig host_cfg;
+  host_cfg.video_stream_id = 1;
+  host_cfg.accept_device_resolution = true;
+  host_cfg.capabilities.encoders = {deskmate::protocol::VideoEncoder::H264};
+  host_cfg.capabilities.pixel_formats = {deskmate::protocol::PixelFormat::Nv12};
+  host_cfg.capabilities.resolutions = {{1920, 1200, 60}};
+  host_cfg.host_capabilities = deskmate::protocol::HostCapabilities{
+      deskmate::protocol::HostOs::MacOS,
+      deskmate::protocol::TrackpadBackend::NativeVirtualHid,
+      static_cast<std::uint16_t>(deskmate::protocol::kInputCapMicUplink)};
+
+  deskmate::protocol::HostSession host(host_io, clock, host_cfg);
+  host.start();
+
+  ANativeWindow fake_window;
+  deskmate::android::ClientEngine engine;
+  std::string start_err;
+  CHECK(engine.start(sv[0], &fake_window, 1920, 1200, 60, start_err));
+
+  bool sent_idr = false;
+  const bool streaming = pump_until(host, [&]() {
+    if (!sent_idr &&
+        host.state() == deskmate::protocol::SessionState::Streaming) {
+      const std::array<std::uint8_t, 8> idr{0x00, 0x00, 0x00, 0x01,
+                                            0x65, 0x88, 0x80, 0x20};
+      (void)host.send_video_frame(idr, 1000ULL, true);
+      sent_idr = true;
+    }
+    return host.state() == deskmate::protocol::SessionState::Streaming &&
+           engine.snapshot().state == "streaming";
+  });
+  CHECK(streaming);
+
+  const std::array<std::uint8_t, 320> pcm_chunk{};
+  auto make_mic_ctrl = [](deskmate::protocol::MicControlCommand cmd) {
+    deskmate::protocol::MicControlMessage m{};
+    m.command = cmd;
+    m.sample_rate_hz = 48000;
+    m.channels = 1;
+    return m;
+  };
+
+  // 1) Start -> Stop -> stale Grant must be rejected and upload 0 frames.
+  CHECK(host.send_mic_control(
+            make_mic_ctrl(deskmate::protocol::MicControlCommand::Start)) ==
+        deskmate::protocol::SessionCommandStatus::Ok);
+  CHECK(pump_until(host, [&]() { return engine.snapshot().mic_requested; }));
+  const auto snap_start1 = engine.snapshot();
+  CHECK(snap_start1.mic_session_gen > 0 && snap_start1.mic_request_gen > 0);
+
+  CHECK(host.send_mic_control(
+            make_mic_ctrl(deskmate::protocol::MicControlCommand::Stop)) ==
+        deskmate::protocol::SessionCommandStatus::Ok);
+  CHECK(pump_until(host, [&]() {
+    const auto s = engine.snapshot();
+    return !s.mic_requested && s.mic_request_gen > snap_start1.mic_request_gen;
+  }));
+  CHECK(!engine.set_mic_capture_gate(true, snap_start1.mic_session_gen,
+                                     snap_start1.mic_request_gen));
+  CHECK(!engine.send_uplink_mic_pcm(pcm_chunk.data(), pcm_chunk.size(), 48000,
+                                    1, deskmate::protocol::kAudioFlagUplinkMic));
+
+  // 2) Normal Start -> Grant must succeed and deliver PCM to host.
+  CHECK(host.send_mic_control(
+            make_mic_ctrl(deskmate::protocol::MicControlCommand::Start)) ==
+        deskmate::protocol::SessionCommandStatus::Ok);
+  CHECK(pump_until(host, [&]() { return engine.snapshot().mic_requested; }));
+  const auto snap_start2 = engine.snapshot();
+  CHECK(snap_start2.mic_request_gen > snap_start1.mic_request_gen);
+  CHECK(engine.set_mic_capture_gate(true, snap_start2.mic_session_gen,
+                                    snap_start2.mic_request_gen));
+  CHECK(engine.send_uplink_mic_pcm(pcm_chunk.data(), pcm_chunk.size(), 48000, 1,
+                                   deskmate::protocol::kAudioFlagUplinkMic));
+  std::vector<deskmate::protocol::ReceivedAudioFrame> host_uplink;
+  CHECK(pump_until(host, [&]() {
+    auto batch = host.take_uplink_audio_frames();
+    host_uplink.insert(host_uplink.end(), batch.begin(), batch.end());
+    return !host_uplink.empty();
+  }));
+  CHECK(host_uplink.size() == 1U);
+  CHECK((host_uplink[0].frame.flags & deskmate::protocol::kAudioFlagUplinkMic) !=
+        0U);
+
+  // 3) True background gate close flushes queue and blocks subsequent PCM.
+  CHECK(engine.set_mic_capture_gate(false, 0, 0));
+  CHECK(!engine.send_uplink_mic_pcm(pcm_chunk.data(), pcm_chunk.size(), 48000,
+                                    1, deskmate::protocol::kAudioFlagUplinkMic));
+
+  // 4) Rapid Start -> Stop -> Start: stale request_gen rejected, latest accepted.
+  const std::uint64_t stale_req_gen = snap_start2.mic_request_gen;
+  CHECK(host.send_mic_control(
+            make_mic_ctrl(deskmate::protocol::MicControlCommand::Stop)) ==
+        deskmate::protocol::SessionCommandStatus::Ok);
+  CHECK(pump_until(host, [&]() { return !engine.snapshot().mic_requested; }));
+  CHECK(host.send_mic_control(
+            make_mic_ctrl(deskmate::protocol::MicControlCommand::Start)) ==
+        deskmate::protocol::SessionCommandStatus::Ok);
+  CHECK(pump_until(host, [&]() {
+    const auto s = engine.snapshot();
+    return s.mic_requested && s.mic_request_gen > stale_req_gen;
+  }));
+  const auto snap_start3 = engine.snapshot();
+  CHECK(!engine.set_mic_capture_gate(true, snap_start2.mic_session_gen,
+                                     stale_req_gen));
+  CHECK(engine.set_mic_capture_gate(true, snap_start3.mic_session_gen,
+                                    snap_start3.mic_request_gen));
+  CHECK(engine.send_uplink_mic_pcm(pcm_chunk.data(), pcm_chunk.size(), 48000, 1,
+                                   deskmate::protocol::kAudioFlagUplinkMic));
+  CHECK(pump_until(host, [&]() {
+    auto batch = host.take_uplink_audio_frames();
+    host_uplink.insert(host_uplink.end(), batch.begin(), batch.end());
+    return host_uplink.size() >= 2U;
+  }));
+
+  // 5) Disconnect invalidates active gate and rejects stale Grant / PCM.
+  engine.request_stop();
+  host_io.cancel();
+  ::shutdown(sv[0], SHUT_RDWR);
+  ::shutdown(sv[1], SHUT_RDWR);
+  engine.stop();
+  host.stop();
+  ::close(sv[0]);
+  ::close(sv[1]);
+
+  CHECK(!engine.set_mic_capture_gate(true, snap_start3.mic_session_gen,
+                                     snap_start3.mic_request_gen));
+  CHECK(!engine.send_uplink_mic_pcm(pcm_chunk.data(), pcm_chunk.size(), 48000,
+                                    1, deskmate::protocol::kAudioFlagUplinkMic));
+}
+
 }  // namespace
 
 int main() {
   test_work_mode_validation();
   test_pen_queue_overflow_accounting();
   test_live_engine_drawing_tablet_and_pen_flow();
+  test_live_engine_mic_uplink_generation_gate();
   if (failures != 0) {
     std::fprintf(stderr, "%d Android drawing tablet engine test(s) failed\n",
                  failures);

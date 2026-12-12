@@ -1,5 +1,6 @@
 import { AccessoryLink, LinkSnapshot } from '../deskmate/AccessoryLink';
 import { BackgroundAudioKeeper } from '../deskmate/BackgroundAudioKeeper';
+import { MicPermissionToken, MicSessionGate } from '../deskmate/MicSessionGate';
 import {
   computeDisplayMetricsPx,
   computeDisplayViewport,
@@ -208,11 +209,11 @@ struct Index {
   @State private hostSupportsColorProfile: boolean = false;
   @State private hostSupportsMicUplink: boolean = false;
   @State private activeColorProfile: number = 0;
+  @StorageProp('deskMateAppInForeground') @Watch('onAppForegroundChanged') private appInForeground: boolean = true;
   @State private micActive: boolean = false;
   @State private micMuted: boolean = false;
   private audioDownlinkActive: boolean = false;
-  private lastHandledMicSeq: number = 0;
-  private micPermissionRequestInFlight: boolean = false;
+  private micGate: MicSessionGate = new MicSessionGate();
   private micEchoHintShownThisSession: boolean = false;
   @State private tabletTargetWidth: number = 0;
   @State private tabletTargetHeight: number = 0;
@@ -342,10 +343,10 @@ struct Index {
         this.hostSupportsColorProfile = false;
         this.hostSupportsMicUplink = false;
         this.activeColorProfile = 0;
+        this.micGate.onDisconnect();
         this.micActive = false;
         this.micMuted = false;
         this.audioDownlinkActive = false;
-        this.lastHandledMicSeq = 0;
         this.micEchoHintShownThisSession = false;
         this.displayCanvasTouchActive = false;
         this.clipboardEchoGuard.reset();
@@ -1446,6 +1447,9 @@ struct Index {
         if (parsed.session === 'disconnected' ||
             parsed.session === 'stopped' ||
             parsed.session === 'failed') {
+          this.micGate.onDisconnect();
+          this.micActive = false;
+          this.micMuted = false;
           this.frameReady = false;
           this.fps = 0;
           this.rxFps = 0;
@@ -1473,6 +1477,10 @@ struct Index {
         if (parsed.trackpadBackend !== undefined && parsed.trackpadBackend.length > 0 && parsed.trackpadBackend !== this.trackpadBackend) {
           this.trackpadBackend = parsed.trackpadBackend;
         }
+        this.micActive = parsed.micActive === true;
+        this.micMuted = parsed.micMuted === true;
+        this.audioDownlinkActive = parsed.audioActive === true;
+        this.evaluateMicGate(parsed);
         if (parsed.session === 'streaming') {
           if (this.keyboardReconnectState !== 'connected') {
             this.completeKeyboardReconnectRecovery();
@@ -1487,6 +1495,7 @@ struct Index {
       if (parsed.session === 'disconnected' ||
           parsed.session === 'stopped' ||
           parsed.session === 'failed') {
+        this.micGate.onDisconnect();
         this.frameReady = false;
         this.hostSupportsCanvasNativeTouch = false;
         this.hostSupportsClipboardSync = false;
@@ -1496,7 +1505,6 @@ struct Index {
         this.micActive = false;
         this.micMuted = false;
         this.audioDownlinkActive = false;
-        this.lastHandledMicSeq = 0;
         this.micEchoHintShownThisSession = false;
         this.displayCanvasTouchActive = false;
         this.fps = 0;
@@ -1703,6 +1711,7 @@ struct Index {
 
   aboutToDisappear(): void {
     this.isDisappeared = true;
+    this.micGate.onDisconnect();
     this.clearAutoRotateTimer();
     this.clearDisplayGestureGateTimer();
     this.clearDisplayGestureToastTimer();
@@ -1834,11 +1843,7 @@ struct Index {
     this.micActive = parsed.micActive === true;
     this.micMuted = parsed.micMuted === true;
     this.audioDownlinkActive = parsed.audioActive === true;
-    const micSeq: number = parsed.micControlSeq || 0;
-    if (parsed.micRequested === true && !this.micActive && micSeq > this.lastHandledMicSeq && !this.micPermissionRequestInFlight) {
-      this.lastHandledMicSeq = micSeq;
-      void this.requestMicPermissionAndStart();
-    }
+    this.evaluateMicGate(parsed);
     if (this.audioDownlinkActive && this.micActive && !this.micMuted && !this.micEchoHintShownThisSession) {
       this.micEchoHintShownThisSession = true;
       this.showToast('同时开启电脑音频与平板麦克风，建议佩戴耳机以防回声', 3000);
@@ -1944,22 +1949,95 @@ struct Index {
     }
   }
 
-  private async requestMicPermissionAndStart(): Promise<void> {
-    if (this.micPermissionRequestInFlight || this.isDisappeared) {
+  private onAppForegroundChanged(): void {
+    if (!this.appInForeground) {
+      this.micGate.onTrueBackground();
+      this.micActive = false;
+      this.micMuted = false;
       return;
     }
-    this.micPermissionRequestInFlight = true;
+    this.micGate.onForeground();
+    if (!this.isDisappeared && this.link.state === 'connected') {
+      this.latestEngineJson = native.snapshotJson();
+      this.evaluateMicGate(this.parseEngine());
+    }
+  }
+
+  private evaluateMicGate(parsed: EngineSnapshot | undefined): void {
+    if (parsed === undefined || this.isDisappeared) {
+      return;
+    }
+    const connected: boolean = this.link.state === 'connected';
+    const streaming: boolean = parsed.session === 'streaming';
+    const micRequested: boolean = parsed.micRequested === true;
+    const micActive: boolean = parsed.micActive === true;
+    const sessionGen: number = parsed.micSessionGen || 0;
+    const requestGen: number = parsed.micRequestGen || 0;
+    if (!micRequested) {
+      this.micGate.onHostStop();
+      return;
+    }
+    const token: MicPermissionToken | undefined = this.micGate.beginPermissionRequestIfNeeded(
+      connected,
+      streaming,
+      micRequested,
+      micActive,
+      sessionGen,
+      requestGen
+    );
+    if (token !== undefined) {
+      void this.requestMicPermissionAndStart(token);
+    }
+  }
+
+  private async requestMicPermissionAndStart(token: MicPermissionToken): Promise<void> {
+    if (this.isDisappeared) {
+      return;
+    }
     try {
       const ctx: common.UIAbilityContext | undefined = this.resolveAbilityContext();
       if (ctx === undefined) {
-        native.reportMicPermissionDenied();
+        this.latestEngineJson = native.snapshotJson();
+        const latest: EngineSnapshot | undefined = this.parseEngine();
+        if (latest !== undefined && this.micGate.canCommitPermissionResult(
+          token,
+          this.link.state === 'connected',
+          latest.session === 'streaming',
+          latest.micRequested === true,
+          latest.micSessionGen || 0,
+          latest.micRequestGen || 0
+        )) {
+          native.reportMicPermissionDenied();
+        }
         return;
       }
       const atManager: abilityAccessCtrl.AtManager = abilityAccessCtrl.createAtManager();
       const result = await atManager.requestPermissionsFromUser(ctx, ['ohos.permission.MICROPHONE']);
+      if (this.isDisappeared) {
+        return;
+      }
+      this.latestEngineJson = native.snapshotJson();
+      const latest: EngineSnapshot | undefined = this.parseEngine();
+      const stillValid: boolean = latest !== undefined &&
+        this.appInForeground &&
+        this.micGate.canCommitPermissionResult(
+          token,
+          this.link.state === 'connected',
+          latest.session === 'streaming',
+          latest.micRequested === true,
+          latest.micSessionGen || 0,
+          latest.micRequestGen || 0
+        );
+      if (!stillValid) {
+        // Request became stale (host Stop, disconnect, background, or newer
+        // generation arrived while the permission dialog was open).
+        this.micActive = latest?.micActive === true;
+        this.micMuted = latest?.micMuted === true;
+        return;
+      }
       const granted: boolean = result.authResults !== undefined && result.authResults.length > 0 && result.authResults[0] === 0;
       if (granted) {
-        const started: boolean = native.startMicCapture();
+        const started: boolean = native.startMicCapture(token.sessionGen, token.requestGen);
         if (started) {
           this.micActive = true;
           this.micMuted = false;
@@ -1968,17 +2046,41 @@ struct Index {
             this.showToast('同时开启电脑音频与平板麦克风，建议佩戴耳机以防回声', 3000);
           }
         } else {
-          native.reportMicPermissionDenied();
-          this.showToast('启动平板麦克风失败，请重试');
+          this.latestEngineJson = native.snapshotJson();
+          const afterFail: EngineSnapshot | undefined = this.parseEngine();
+          const stillCurrent: boolean = afterFail !== undefined &&
+            afterFail.session === 'streaming' &&
+            afterFail.micRequested === true &&
+            (afterFail.micSessionGen || 0) === token.sessionGen &&
+            (afterFail.micRequestGen || 0) === token.requestGen;
+          if (stillCurrent) {
+            native.reportMicPermissionDenied();
+            this.showToast('启动平板麦克风失败，请重试');
+          }
+          this.micActive = false;
+          this.micMuted = false;
         }
       } else {
         native.reportMicPermissionDenied();
+        this.micActive = false;
+        this.micMuted = false;
         this.showToast('未授予麦克风权限，已关闭平板麦克风');
       }
     } catch (_err) {
-      native.reportMicPermissionDenied();
-    } finally {
-      this.micPermissionRequestInFlight = false;
+      this.latestEngineJson = native.snapshotJson();
+      const latest: EngineSnapshot | undefined = this.parseEngine();
+      if (latest !== undefined && this.micGate.canCommitPermissionResult(
+        token,
+        this.link.state === 'connected',
+        latest.session === 'streaming',
+        latest.micRequested === true,
+        latest.micSessionGen || 0,
+        latest.micRequestGen || 0
+      )) {
+        native.reportMicPermissionDenied();
+      }
+      this.micActive = false;
+      this.micMuted = false;
     }
   }
 

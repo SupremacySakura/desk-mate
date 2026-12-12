@@ -255,6 +255,8 @@ final class UiModels {
         boolean micRequested;
         boolean micRemoteMuted;
         long micControlSeq;
+        long micSessionGen;
+        long micRequestGen;
         int tabletTargetWidth;
         int tabletTargetHeight;
         String hostOs = "unknown";
@@ -317,6 +319,8 @@ final class UiModels {
             snap.micRequested = obj.optBoolean("micRequested", false);
             snap.micRemoteMuted = obj.optBoolean("micRemoteMuted", false);
             snap.micControlSeq = obj.optLong("micControlSeq", 0L);
+            snap.micSessionGen = obj.optLong("micSessionGen", 0L);
+            snap.micRequestGen = obj.optLong("micRequestGen", 0L);
             snap.tabletTargetWidth = obj.optInt("tabletTargetWidth", 0);
             snap.tabletTargetHeight = obj.optInt("tabletTargetHeight", 0);
             snap.hostOs = obj.optString("hostOs", "unknown");
