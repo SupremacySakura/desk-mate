@@ -69,6 +69,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private static final String KEY_ASKED_NOTIF_PERMISSION = "deskMateAskedNotifPermission";
     private static final String KEY_CLIPBOARD_SYNC_RECEIVE = "deskMateClipboardSyncReceive";
     private static final int REQ_POST_NOTIFICATIONS = 1001;
+    private static final int REQ_RECORD_AUDIO = 1002;
 
     private static final long DISPLAY_STALL_TIMEOUT_MS = 4000L;
     private static final long DISPLAY_DISCONNECTED_TIMEOUT_MS = 2000L;
@@ -115,6 +116,12 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
 
     private AccessoryLink accessoryLink;
     private final BackgroundAudioKeeper backgroundAudioKeeper = new BackgroundAudioKeeper();
+    private final MicCapturer micCapturer = new MicCapturer();
+    private boolean micActive = false;
+    private boolean micMuted = false;
+    private boolean micPermissionPending = false;
+    private boolean micHeadphoneHintShown = false;
+    private long lastMicControlSeq = 0L;
     private boolean askedNotificationPermission;
     private long nativeHandle;
     private Surface surface;
@@ -364,6 +371,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             this::toggleMirrorModeInSession,
             this::toggleDisplayOrientationInSession,
             () -> setPenOnlyMode(!penOnlyMode),
+            this::toggleMicLocalMute,
             () -> {
                 controlsExpanded = false;
                 updateDisplayHudState();
@@ -852,6 +860,10 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         hostSupportsColorProfile = false;
         activeColorProfile = 0;
         hostSupportsClipboardSync = false;
+        stopLocalMicCapture();
+        micPermissionPending = false;
+        micHeadphoneHintShown = false;
+        lastMicControlSeq = 0L;
         applyWindowColorMode();
         clipboardEchoGuard.reset();
         tabletTargetWidth = 0;
@@ -1190,6 +1202,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             final boolean audioKeepAliveWanted =
                 "streaming".equals(engine.session) && engine.audioActive;
             syncBackgroundAudioKeepAlive(audioKeepAliveWanted);
+            syncMicStateFromEngine(engine);
             if (onKeyboardPage) {
                 if ("disconnected".equals(engine.session)
                         || "stopped".equals(engine.session)
@@ -2069,6 +2082,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             + "|" + hostSupportsMirrorDisplay
             + "|" + hostSupportsStylusPen
             + "|" + hostSupportsClipboardSync
+            + "|" + micActive + "|" + micMuted
             + "|" + host.id + "|" + host.name + "|" + host.os
             + "|" + recentHostsJson.hashCode()
             + "|" + isPhone;
@@ -2086,6 +2100,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 controlsExpanded, resolveEffectivePortrait(),
                 currentWorkMode == 3, hostSupportsMirrorDisplay,
                 hostSupportsClipboardSync, penOnlyMode,
+                micActive, micMuted,
                 showFps, fps, rxFps, bitrateMbps,
                 activeCodec, activeResolution, dropRatePct,
                 linkRttMs, decodeAvgMs, batteryLevel);
@@ -2751,6 +2766,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 this, palette, contentContainer, compactLayout, isPhone,
                 link.state, frameReady, isDisconnected(), isPeerDisconnected(), isUserDisconnected(),
                 host.name, host.os, hostSupportsClipboardSync,
+                micActive, micMuted,
                 UiModels.buildWorkModesForState(
                     link.state, frameReady, isDisconnected(), isPhone,
                     hostSupportsMirrorDisplay, hostSupportsStylusPen),
@@ -2779,6 +2795,11 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                     @Override
                     public void onSendClipboard() {
                         sendLocalClipboardToHost();
+                    }
+
+                    @Override
+                    public void onToggleMicMute() {
+                        toggleMicLocalMute();
                     }
                 });
         } else if (page == UiModels.Page.SETTINGS) {
@@ -2906,14 +2927,15 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             engine.workMode == 4 ? "数位板"
                 : (engine.workMode == 3 ? "镜像主屏"
                     : (engine.workMode == 2 ? "键盘与触控板" : "扩展副屏")),
-            String.format(Locale.US, "0x%04X · 镜像=%s · 画质=%s · 压感笔=%s · 画布触控=%s · 色彩=%s · 剪贴板=%s",
+            String.format(Locale.US, "0x%04X · 镜像=%s · 画质=%s · 压感笔=%s · 画布触控=%s · 色彩=%s · 剪贴板=%s · 麦克风=%s",
                 engine.inputCapabilities,
                 engine.hostSupportsMirrorDisplay ? "支持" : "否",
                 engine.hostSupportsStreamQuality ? "支持" : "否",
                 engine.hostSupportsStylusPen ? "支持" : "否",
                 engine.hostSupportsCanvasNativeTouch ? "支持" : "否",
                 engine.hostSupportsColorProfile ? "支持" : "否",
-                engine.hostSupportsClipboardSync ? "支持" : "否"),
+                engine.hostSupportsClipboardSync ? "支持" : "否",
+                engine.hostSupportsMicUplink ? (micActive ? (micMuted ? "已静音" : "收音中") : "支持") : "否"),
             KeyboardLayout.trackpadBackendLabel(engine.trackpadBackend),
             (!engine.codec.isEmpty() ? engine.codec : "未协商")
                 + "（偏好：" + UiModels.codecDisplayName(engine.preferredCodec)
@@ -3145,8 +3167,117 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         getWindow().setAttributes(params);
     }
 
+
+    private void syncMicStateFromEngine(UiModels.EngineSnapshot snap) {
+        if (snap == null) {
+            return;
+        }
+        final boolean streaming = "streaming".equals(snap.session);
+        if (!streaming) {
+            if (micActive || micCapturer.isRunning()) {
+                stopLocalMicCapture();
+                updateDisplayHudState();
+            }
+            return;
+        }
+        if (snap.micControlSeq != lastMicControlSeq) {
+            lastMicControlSeq = snap.micControlSeq;
+            if (snap.micRequested) {
+                if (!micActive && !micCapturer.isRunning()) {
+                    startLocalMicWithPermission(snap.micRemoteMuted);
+                } else {
+                    micMuted = snap.micRemoteMuted;
+                    micCapturer.setMuted(micMuted);
+                    updateDisplayHudState();
+                }
+            } else {
+                if (micActive || micCapturer.isRunning()) {
+                    stopLocalMicCapture();
+                    updateDisplayHudState();
+                }
+            }
+        }
+        if (snap.audioActive && micActive && !micMuted && !micHeadphoneHintShown) {
+            micHeadphoneHintShown = true;
+            showToast("同时开启电脑音频与平板麦克风时，建议佩戴耳机以防回声");
+        }
+    }
+
+    private void startLocalMicWithPermission(boolean initialMuted) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M &&
+                checkSelfPermission(Manifest.permission.RECORD_AUDIO)
+                    != PackageManager.PERMISSION_GRANTED) {
+            if (!micPermissionPending) {
+                micPermissionPending = true;
+                requestPermissions(
+                    new String[] { Manifest.permission.RECORD_AUDIO },
+                    REQ_RECORD_AUDIO);
+            }
+            return;
+        }
+        startLocalMicNow(initialMuted);
+    }
+
+    private void startLocalMicNow(boolean initialMuted) {
+        if (nativeHandle == 0L) {
+            return;
+        }
+        final boolean startedOk = micCapturer.start((pcm, len, sampleRate, channels) -> {
+            if (nativeHandle != 0L) {
+                NativeBridge.sendUplinkMicPcm(nativeHandle, pcm, len, sampleRate, channels, 0x0001);
+            }
+        });
+        if (!startedOk) {
+            NativeBridge.sendMicControl(nativeHandle, 5, 0x04, 48000, 1);
+            showToast("麦克风启动失败，请检查系统录音权限");
+            return;
+        }
+        micActive = true;
+        micMuted = initialMuted;
+        micCapturer.setMuted(micMuted);
+        final int flags = 0x01 | (micCapturer.isAecNsEnabled() ? 0x02 : 0x00);
+        NativeBridge.sendMicControl(nativeHandle, 5, flags, 48000, 1);
+        updateDisplayHudState();
+    }
+
+    private void stopLocalMicCapture() {
+        micCapturer.stop();
+        micActive = false;
+        micMuted = false;
+    }
+
+    private void toggleMicLocalMute() {
+        if (!micActive || nativeHandle == 0L) {
+            return;
+        }
+        micMuted = !micMuted;
+        micCapturer.setMuted(micMuted);
+        NativeBridge.sendMicControl(nativeHandle, micMuted ? 3 : 4, 0x01, 48000, 1);
+        updateDisplayHudState();
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == REQ_RECORD_AUDIO) {
+            micPermissionPending = false;
+            final boolean granted = grantResults != null && grantResults.length > 0
+                && grantResults[0] == PackageManager.PERMISSION_GRANTED;
+            if (granted) {
+                final boolean remoteMuted = engine != null && engine.micRemoteMuted;
+                startLocalMicNow(remoteMuted);
+            } else {
+                if (nativeHandle != 0L) {
+                    NativeBridge.sendMicControl(nativeHandle, 5, 0x04, 48000, 1);
+                }
+                showToast("未授予麦克风权限，无法开启平板麦克风");
+            }
+        }
+    }
+
     private void stopSession() {
         syncBackgroundAudioKeepAlive(false);
+        stopLocalMicCapture();
         displayPenInputRouter.cancelIfActive(nativeHandle, false, null);
         displayPenInputRouter.resetPalmRejectionState();
         displayGestureRecognizer.reset(true, displayGestureListener);
@@ -3347,6 +3478,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         hideDisplayGestureToastImmediate();
         clearKeyboardReconnectState();
         backgroundAudioKeeper.dispose(this);
+        stopLocalMicCapture();
         if (displayHudController != null) {
             displayHudController.dispose();
         }

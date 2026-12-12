@@ -251,6 +251,10 @@ final class UiModels {
         boolean hostSupportsCanvasNativeTouch;
         boolean hostSupportsColorProfile;
         boolean hostSupportsClipboardSync;
+        boolean hostSupportsMicUplink;
+        boolean micRequested;
+        boolean micRemoteMuted;
+        long micControlSeq;
         int tabletTargetWidth;
         int tabletTargetHeight;
         String hostOs = "unknown";
@@ -309,6 +313,10 @@ final class UiModels {
             snap.hostSupportsCanvasNativeTouch = obj.optBoolean("hostSupportsCanvasNativeTouch", false);
             snap.hostSupportsColorProfile = obj.optBoolean("hostSupportsColorProfile", false);
             snap.hostSupportsClipboardSync = obj.optBoolean("hostSupportsClipboardSync", false);
+            snap.hostSupportsMicUplink = obj.optBoolean("hostSupportsMicUplink", false);
+            snap.micRequested = obj.optBoolean("micRequested", false);
+            snap.micRemoteMuted = obj.optBoolean("micRemoteMuted", false);
+            snap.micControlSeq = obj.optLong("micControlSeq", 0L);
             snap.tabletTargetWidth = obj.optInt("tabletTargetWidth", 0);
             snap.tabletTargetHeight = obj.optInt("tabletTargetHeight", 0);
             snap.hostOs = obj.optString("hostOs", "unknown");

@@ -299,6 +299,13 @@ bool ClientEngine::start(int accessory_fd, ANativeWindow* window, int width,
   has_pending_pen_input_.store(false, std::memory_order_release);
   has_pending_touchbar_.store(false, std::memory_order_release);
   has_pending_clipboard_.store(false, std::memory_order_release);
+  has_pending_mic_control_.store(false, std::memory_order_release);
+  has_pending_mic_uplink_.store(false, std::memory_order_release);
+  {
+    std::lock_guard lock(mic_mutex_);
+    mic_control_outbound_queue_.clear();
+    mic_uplink_queue_.clear();
+  }
   surface_attached_.store(false, std::memory_order_release);
   frames_.store(0, std::memory_order_relaxed);
   frames_received_.store(0, std::memory_order_relaxed);
@@ -327,6 +334,8 @@ bool ClientEngine::start(int accessory_fd, ANativeWindow* window, int width,
     host_capabilities_ = deskmate::protocol::HostCapabilities{};
     tablet_target_info_ = deskmate::protocol::TabletTargetInfoMessage{};
     audio_active_ = false;
+    mic_requested_ = false;
+    mic_remote_muted_ = false;
     clipboard_sync_negotiated_ = false;
     clipboard_outbound_queue_.clear();
     touchbar_outbound_queue_.clear();
@@ -409,9 +418,21 @@ void ClientEngine::stop() {
     io_.reset();
   }
   {
+    std::lock_guard lock(mic_mutex_);
+    mic_control_outbound_queue_.clear();
+    mic_uplink_queue_.clear();
+    has_pending_mic_control_.store(false, std::memory_order_release);
+    has_pending_mic_uplink_.store(false, std::memory_order_release);
+  }
+  {
     std::lock_guard lock(mutex_);
     state_ = "idle";
     audio_active_ = false;
+    if (mic_requested_ || mic_remote_muted_) {
+      mic_requested_ = false;
+      mic_remote_muted_ = false;
+      ++mic_control_seq_;
+    }
     clipboard_sync_negotiated_ = false;
     clipboard_outbound_queue_.clear();
     has_pending_clipboard_.store(false, std::memory_order_release);
@@ -719,6 +740,57 @@ void ClientEngine::set_clipboard_callback(ClipboardCallback callback) {
   clipboard_callback_ = std::move(callback);
 }
 
+bool ClientEngine::send_uplink_mic_pcm(const std::uint8_t* pcm,
+                                       std::size_t bytes,
+                                       std::uint32_t sample_rate_hz,
+                                       std::uint8_t channels,
+                                       std::uint16_t flags) {
+  if (pcm == nullptr || bytes == 0 ||
+      !running_.load(std::memory_order_acquire)) {
+    return false;
+  }
+  deskmate::protocol::AudioFrame frame;
+  frame.codec = deskmate::protocol::AudioCodec::PcmS16Le;
+  frame.channels = channels > 0 ? channels : 1;
+  frame.sample_rate_hz = sample_rate_hz > 0 ? sample_rate_hz : 48000;
+  frame.flags = static_cast<std::uint16_t>(
+      flags | deskmate::protocol::kAudioFlagUplinkMic);
+  frame.data.assign(pcm, pcm + bytes);
+  {
+    std::lock_guard lock(mic_mutex_);
+    if (mic_uplink_queue_.size() >= 8) {
+      mic_uplink_queue_.pop_front();
+    }
+    mic_uplink_queue_.push_back(std::move(frame));
+    has_pending_mic_uplink_.store(true, std::memory_order_release);
+  }
+  wake_worker();
+  return true;
+}
+
+bool ClientEngine::send_mic_control(std::uint8_t command, std::uint8_t flags,
+                                    std::uint32_t sample_rate_hz,
+                                    std::uint8_t channels) {
+  if (!running_.load(std::memory_order_acquire)) {
+    return false;
+  }
+  deskmate::protocol::MicControlMessage msg;
+  msg.command = static_cast<deskmate::protocol::MicControlCommand>(command);
+  msg.flags = flags;
+  msg.sample_rate_hz = sample_rate_hz;
+  msg.channels = channels;
+  {
+    std::lock_guard lock(mic_mutex_);
+    if (mic_control_outbound_queue_.size() >= 16) {
+      mic_control_outbound_queue_.pop_front();
+    }
+    mic_control_outbound_queue_.push_back(msg);
+    has_pending_mic_control_.store(true, std::memory_order_release);
+  }
+  wake_worker();
+  return true;
+}
+
 void ClientEngine::touch_snapshot(
     std::span<const deskmate::platform::TouchSample> samples, bool cancel,
     bool canvas_touch) {
@@ -865,6 +937,35 @@ void ClientEngine::flush_clipboard() {
   }
   for (const auto& utf8 : pending) {
     (void)session_->send_clipboard_text(utf8);
+  }
+}
+
+void ClientEngine::flush_mic_control() {
+  std::deque<deskmate::protocol::MicControlMessage> pending;
+  {
+    std::lock_guard lock(mic_mutex_);
+    pending.swap(mic_control_outbound_queue_);
+  }
+  if (pending.empty() || session_ == nullptr) {
+    return;
+  }
+  for (const auto& msg : pending) {
+    (void)session_->send_mic_control(msg);
+  }
+}
+
+void ClientEngine::flush_mic_uplink() {
+  std::deque<deskmate::protocol::AudioFrame> pending;
+  {
+    std::lock_guard lock(mic_mutex_);
+    pending.swap(mic_uplink_queue_);
+  }
+  if (pending.empty() || session_ == nullptr) {
+    return;
+  }
+  const std::uint64_t now_us = steady_now_us();
+  for (auto& frame : pending) {
+    (void)session_->send_uplink_audio_frame(frame, now_us);
   }
 }
 
@@ -1211,6 +1312,41 @@ void ClientEngine::drain_clipboard() {
   }
 }
 
+void ClientEngine::drain_mic_control() {
+  if (session_ == nullptr) {
+    return;
+  }
+  auto messages = session_->take_mic_control_messages();
+  if (messages.empty()) {
+    return;
+  }
+  std::lock_guard lock(mutex_);
+  for (const auto& msg : messages) {
+    switch (msg.command) {
+      case deskmate::protocol::MicControlCommand::Start:
+        mic_requested_ = true;
+        mic_remote_muted_ = false;
+        ++mic_control_seq_;
+        break;
+      case deskmate::protocol::MicControlCommand::Stop:
+        mic_requested_ = false;
+        mic_remote_muted_ = false;
+        ++mic_control_seq_;
+        break;
+      case deskmate::protocol::MicControlCommand::Mute:
+        mic_remote_muted_ = true;
+        ++mic_control_seq_;
+        break;
+      case deskmate::protocol::MicControlCommand::Unmute:
+        mic_remote_muted_ = false;
+        ++mic_control_seq_;
+        break;
+      default:
+        break;
+    }
+  }
+}
+
 void ClientEngine::pump_session_step() {
   if (has_pending_input_.exchange(false, std::memory_order_acq_rel)) {
     flush_input();
@@ -1277,6 +1413,12 @@ void ClientEngine::pump_session_step() {
   if (has_pending_clipboard_.exchange(false, std::memory_order_acq_rel)) {
     flush_clipboard();
   }
+  if (has_pending_mic_control_.exchange(false, std::memory_order_acq_rel)) {
+    flush_mic_control();
+  }
+  if (has_pending_mic_uplink_.exchange(false, std::memory_order_acq_rel)) {
+    flush_mic_uplink();
+  }
   session_->pump();
   if (decoder_release_.exchange(false, std::memory_order_acq_rel)) {
     if (decoder_ != nullptr) {
@@ -1295,6 +1437,7 @@ void ClientEngine::pump_session_step() {
   drain_audio();
   drain_touchbar();
   drain_clipboard();
+  drain_mic_control();
 }
 
 void ClientEngine::worker_main() {
@@ -1606,6 +1749,8 @@ void ClientEngine::worker_main() {
           !has_pending_pen_input_.load(std::memory_order_acquire) &&
           !has_pending_touchbar_.load(std::memory_order_acquire) &&
           !has_pending_clipboard_.load(std::memory_order_acquire) &&
+          !has_pending_mic_control_.load(std::memory_order_acquire) &&
+          !has_pending_mic_uplink_.load(std::memory_order_acquire) &&
           !reconnect_requested_.load(std::memory_order_acquire) &&
           !stop_requested_.load(std::memory_order_acquire)) {
         pollfd wake_pfd{io_->wake_fd(), POLLIN, 0};
@@ -1624,8 +1769,20 @@ void ClientEngine::worker_main() {
     }
     last_audio_frame_at_ = {};
     {
+      std::lock_guard lock(mic_mutex_);
+      mic_control_outbound_queue_.clear();
+      mic_uplink_queue_.clear();
+      has_pending_mic_control_.store(false, std::memory_order_release);
+      has_pending_mic_uplink_.store(false, std::memory_order_release);
+    }
+    {
       std::lock_guard lock(mutex_);
       audio_active_ = false;
+      if (mic_requested_ || mic_remote_muted_) {
+        mic_requested_ = false;
+        mic_remote_muted_ = false;
+        ++mic_control_seq_;
+      }
       clipboard_sync_negotiated_ = false;
       clipboard_outbound_queue_.clear();
       has_pending_clipboard_.store(false, std::memory_order_release);
@@ -1783,6 +1940,12 @@ ClientEngine::Snapshot ClientEngine::snapshot() const {
         (host_capabilities_.input_capabilities &
          deskmate::protocol::kInputCapColorProfile) != 0;
     copy.host_supports_clipboard_sync = clipboard_sync_negotiated_;
+    copy.host_supports_mic_uplink =
+        (host_capabilities_.input_capabilities &
+         deskmate::protocol::kInputCapMicUplink) != 0;
+    copy.mic_requested = mic_requested_;
+    copy.mic_remote_muted = mic_remote_muted_;
+    copy.mic_control_seq = mic_control_seq_;
     copy.tablet_target_width = tablet_target_info_.target_width_px;
     copy.tablet_target_height = tablet_target_info_.target_height_px;
     copy.host_os =

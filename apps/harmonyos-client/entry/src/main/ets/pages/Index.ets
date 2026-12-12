@@ -134,7 +134,7 @@ import {
   HID_KEY_LSHIFT
 } from '../deskmate/TabletExpressKeys';
 import native from 'libdeskmate_device.so';
-import { bundleManager, common } from '@kit.AbilityKit';
+import { abilityAccessCtrl, bundleManager, common } from '@kit.AbilityKit';
 import { batteryInfo, deviceInfo, pasteboard } from '@kit.BasicServicesKit';
 import { display, UIContext, window } from '@kit.ArkUI';
 
@@ -206,7 +206,14 @@ struct Index {
   @State private hostSupportsCanvasNativeTouch: boolean = false;
   @State private hostSupportsClipboardSync: boolean = false;
   @State private hostSupportsColorProfile: boolean = false;
+  @State private hostSupportsMicUplink: boolean = false;
   @State private activeColorProfile: number = 0;
+  @State private micActive: boolean = false;
+  @State private micMuted: boolean = false;
+  private audioDownlinkActive: boolean = false;
+  private lastHandledMicSeq: number = 0;
+  private micPermissionRequestInFlight: boolean = false;
+  private micEchoHintShownThisSession: boolean = false;
   @State private tabletTargetWidth: number = 0;
   @State private tabletTargetHeight: number = 0;
   @State private drawingTabletHideToken: number = 0;
@@ -333,7 +340,13 @@ struct Index {
         this.hostSupportsCanvasNativeTouch = false;
         this.hostSupportsClipboardSync = false;
         this.hostSupportsColorProfile = false;
+        this.hostSupportsMicUplink = false;
         this.activeColorProfile = 0;
+        this.micActive = false;
+        this.micMuted = false;
+        this.audioDownlinkActive = false;
+        this.lastHandledMicSeq = 0;
+        this.micEchoHintShownThisSession = false;
         this.displayCanvasTouchActive = false;
         this.clipboardEchoGuard.reset();
         this.tabletTargetWidth = 0;
@@ -1478,7 +1491,13 @@ struct Index {
         this.hostSupportsCanvasNativeTouch = false;
         this.hostSupportsClipboardSync = false;
         this.hostSupportsColorProfile = false;
+        this.hostSupportsMicUplink = false;
         this.activeColorProfile = 0;
+        this.micActive = false;
+        this.micMuted = false;
+        this.audioDownlinkActive = false;
+        this.lastHandledMicSeq = 0;
+        this.micEchoHintShownThisSession = false;
         this.displayCanvasTouchActive = false;
         this.fps = 0;
         this.rxFps = 0;
@@ -1805,9 +1824,24 @@ struct Index {
       if (parsed.hostSupportsColorProfile !== undefined) {
         this.hostSupportsColorProfile = parsed.hostSupportsColorProfile;
       }
+      if (parsed.hostSupportsMicUplink !== undefined) {
+        this.hostSupportsMicUplink = parsed.hostSupportsMicUplink;
+      }
       if (parsed.activeColorProfile !== undefined) {
         this.activeColorProfile = normalizeColorProfileMode(parsed.activeColorProfile);
       }
+    }
+    this.micActive = parsed.micActive === true;
+    this.micMuted = parsed.micMuted === true;
+    this.audioDownlinkActive = parsed.audioActive === true;
+    const micSeq: number = parsed.micControlSeq || 0;
+    if (parsed.micRequested === true && !this.micActive && micSeq > this.lastHandledMicSeq && !this.micPermissionRequestInFlight) {
+      this.lastHandledMicSeq = micSeq;
+      void this.requestMicPermissionAndStart();
+    }
+    if (this.audioDownlinkActive && this.micActive && !this.micMuted && !this.micEchoHintShownThisSession) {
+      this.micEchoHintShownThisSession = true;
+      this.showToast('同时开启电脑音频与平板麦克风，建议佩戴耳机以防回声', 3000);
     }
     if (parsed.tabletTargetWidth !== undefined && parsed.tabletTargetWidth > 0) {
       this.tabletTargetWidth = parsed.tabletTargetWidth;
@@ -1908,6 +1942,54 @@ struct Index {
     } catch (error) {
       // Ignore transient UIContext lookup errors during teardown.
     }
+  }
+
+  private async requestMicPermissionAndStart(): Promise<void> {
+    if (this.micPermissionRequestInFlight || this.isDisappeared) {
+      return;
+    }
+    this.micPermissionRequestInFlight = true;
+    try {
+      const ctx: common.UIAbilityContext | undefined = this.resolveAbilityContext();
+      if (ctx === undefined) {
+        native.reportMicPermissionDenied();
+        return;
+      }
+      const atManager: abilityAccessCtrl.AtManager = abilityAccessCtrl.createAtManager();
+      const result = await atManager.requestPermissionsFromUser(ctx, ['ohos.permission.MICROPHONE']);
+      const granted: boolean = result.authResults !== undefined && result.authResults.length > 0 && result.authResults[0] === 0;
+      if (granted) {
+        const started: boolean = native.startMicCapture();
+        if (started) {
+          this.micActive = true;
+          this.micMuted = false;
+          if (this.audioDownlinkActive && !this.micEchoHintShownThisSession) {
+            this.micEchoHintShownThisSession = true;
+            this.showToast('同时开启电脑音频与平板麦克风，建议佩戴耳机以防回声', 3000);
+          }
+        } else {
+          native.reportMicPermissionDenied();
+          this.showToast('启动平板麦克风失败，请重试');
+        }
+      } else {
+        native.reportMicPermissionDenied();
+        this.showToast('未授予麦克风权限，已关闭平板麦克风');
+      }
+    } catch (_err) {
+      native.reportMicPermissionDenied();
+    } finally {
+      this.micPermissionRequestInFlight = false;
+    }
+  }
+
+  private toggleLocalMicMute(): void {
+    if (!this.micActive) {
+      return;
+    }
+    const nextMuted: boolean = !this.micMuted;
+    native.setMicLocalMuted(nextMuted);
+    this.micMuted = nextMuted;
+    this.showClipboardToast(nextMuted ? '平板麦克风已静音' : '平板麦克风已恢复收音');
   }
 
   private showClipboardToast(message: string): void {
@@ -2837,6 +2919,8 @@ struct Index {
                 activeHostName: this.activeHostIdentity().name,
                 activeHostOs: this.activeHostIdentity().os,
                 hostSupportsClipboardSync: this.hostSupportsClipboardSync,
+                micActive: this.micActive,
+                micMuted: this.micMuted,
                 workModes: buildWorkModesForState(
                   this.link.state,
                   this.frameReady,
@@ -2852,6 +2936,7 @@ struct Index {
                 onSendClipboard: (result: PasteButtonOnClickResult) => {
                   void this.handlePasteButtonSend(result, false);
                 },
+                onToggleMicMute: () => this.toggleLocalMicMute(),
                 onSelectWorkMode: (mode: WorkModeItem) => this.handleSelectWorkMode(mode),
                 onSelectRecentHost: (host: HostDeviceItem) => this.handleSelectRecentHost(host),
                 onRemoveRecentHost: (host: HostDeviceItem) => this.handleRemoveRecentHost(host)
@@ -3130,6 +3215,8 @@ struct Index {
           hostSupportsMirrorDisplay: this.hostSupportsMirrorDisplay,
           hostSupportsClipboardSync: this.hostSupportsClipboardSync,
           penOnlyMode: this.penOnlyMode,
+          micActive: this.micActive,
+          micMuted: this.micMuted,
           controlsExpanded: this.controlsExpanded,
           showFps: this.showFps,
           rxFps: this.rxFps,
@@ -3153,6 +3240,7 @@ struct Index {
             this.penOnlyMode = !this.penOnlyMode;
             this.onCanvasGestureSettingsChanged();
           },
+          onToggleMicMute: () => this.toggleLocalMicMute(),
           onSendClipboard: (result: PasteButtonOnClickResult) => {
             void this.handlePasteButtonSend(result, true);
           },

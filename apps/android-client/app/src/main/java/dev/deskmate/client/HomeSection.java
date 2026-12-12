@@ -33,6 +33,7 @@ final class HomeSection {
         void onRemoveRecentHost(UiModels.HostDeviceItem host);
         void onToggleGuide();
         void onSendClipboard();
+        void onToggleMicMute();
     }
 
     private TextView heroSummaryView;
@@ -89,6 +90,8 @@ final class HomeSection {
                String activeHostName,
                String activeHostOs,
                boolean hostSupportsClipboardSync,
+               boolean micActive,
+               boolean micMuted,
                List<UiModels.WorkModeItem> workModes,
                List<UiModels.HostDeviceItem> recentHosts,
                Callbacks callbacks) {
@@ -110,7 +113,7 @@ final class HomeSection {
                 activity, palette, compact, linkState, frameReady,
                 disconnected, peerDisconnected, userDisconnected,
                 activeHostName, activeHostOs, hostSupportsClipboardSync,
-                workModes, callbacks),
+                micActive, micMuted, workModes, callbacks),
                 UiModels.bottomMarginLp(activity, compact ? 16f : 20f));
         } else {
             root.addView(buildStatusBannerCard(
@@ -184,6 +187,8 @@ final class HomeSection {
                                    String activeHostName,
                                    String activeHostOs,
                                    boolean hostSupportsClipboardSync,
+                                   boolean micActive,
+                                   boolean micMuted,
                                    List<UiModels.WorkModeItem> workModes,
                                    Callbacks callbacks) {
         final boolean calmDisconnect = disconnected && (peerDisconnected || userDisconnected);
@@ -327,6 +332,11 @@ final class HomeSection {
             card.addView(heroSummaryView, UiModels.bottomMarginLp(activity, 18f));
         }
 
+        if (linkState == AccessoryLink.State.CONNECTED && !disconnected && micActive) {
+            card.addView(buildMicIndicatorBar(activity, palette, compact, micMuted, callbacks),
+                UiModels.bottomMarginLp(activity, compact ? 12f : 14f));
+        }
+
         if (linkState == AccessoryLink.State.CONNECTED && !disconnected && hostSupportsClipboardSync) {
             card.addView(buildClipboardActionBar(activity, palette, compact, callbacks),
                 UiModels.bottomMarginLp(activity, compact ? 16f : 20f));
@@ -335,6 +345,74 @@ final class HomeSection {
         card.addView(buildModeCardsSection(
             activity, palette, compact, linkState, frameReady, disconnected, workModes, callbacks));
         return card;
+    }
+
+    private View buildMicIndicatorBar(Activity activity,
+                                      StudioDrawables.Palette palette,
+                                      boolean compact,
+                                      boolean micMuted,
+                                      Callbacks callbacks) {
+        final LinearLayout bar = new LinearLayout(activity);
+        bar.setOrientation(LinearLayout.HORIZONTAL);
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+        bar.setPadding(
+            UiModels.dp(activity, 13f), UiModels.dp(activity, 10f),
+            UiModels.dp(activity, 13f), UiModels.dp(activity, 10f));
+        bar.setBackground(StudioDrawables.card(
+            activity,
+            micMuted ? palette.subtle : palette.positiveSoft,
+            micMuted ? palette.hairline : palette.positiveBorder,
+            14f, 0.8f));
+
+        final View dot = new View(activity);
+        dot.setBackground(StudioDrawables.circleDot(
+            micMuted ? palette.inkMuted : palette.positive));
+        final LinearLayout.LayoutParams dotLp = new LinearLayout.LayoutParams(
+            UiModels.dp(activity, 8f), UiModels.dp(activity, 8f));
+        dotLp.rightMargin = UiModels.dp(activity, 10f);
+        bar.addView(dot, dotLp);
+
+        final LinearLayout textCol = new LinearLayout(activity);
+        textCol.setOrientation(LinearLayout.VERTICAL);
+
+        final TextView titleTv = new TextView(activity);
+        titleTv.setText(micMuted ? "麦克风已静音" : "麦克风收音中");
+        titleTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, compact ? 13f : 13.5f);
+        titleTv.setTypeface(Typeface.DEFAULT_BOLD);
+        titleTv.setTextColor(micMuted ? palette.inkSecondary : palette.positive);
+        textCol.addView(titleTv, UiModels.bottomMarginLp(activity, 2f));
+
+        final TextView subTv = new TextView(activity);
+        subTv.setText("纯 USB 实时音频上行 · 仅前台有效，切换模式不中断");
+        subTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+        subTv.setTextColor(palette.inkMuted);
+        textCol.addView(subTv);
+
+        final LinearLayout.LayoutParams textLp = new LinearLayout.LayoutParams(
+            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        textLp.rightMargin = UiModels.dp(activity, 10f);
+        bar.addView(textCol, textLp);
+
+        final TextView muteBtn = new TextView(activity);
+        muteBtn.setText(micMuted ? "取消静音" : "静音");
+        muteBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, compact ? 11.5f : 12.5f);
+        muteBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        muteBtn.setTextColor(micMuted ? palette.accentFg : palette.ink);
+        muteBtn.setGravity(Gravity.CENTER);
+        muteBtn.setPadding(
+            UiModels.dp(activity, compact ? 12f : 14f), 0,
+            UiModels.dp(activity, compact ? 12f : 14f), 0);
+        muteBtn.setBackground(StudioDrawables.pill(
+            activity,
+            micMuted ? palette.accent : palette.surface,
+            micMuted ? Color.TRANSPARENT : palette.hairline,
+            micMuted ? 0f : 0.8f));
+        muteBtn.setLayoutParams(new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, UiModels.dp(activity, compact ? 30f : 32f)));
+        UiModels.attachPressScale(muteBtn);
+        muteBtn.setOnClickListener(v -> callbacks.onToggleMicMute());
+        bar.addView(muteBtn);
+        return bar;
     }
 
     private View buildClipboardActionBar(Activity activity,

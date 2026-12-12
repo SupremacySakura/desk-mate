@@ -40,6 +40,7 @@ export interface EngineSnapshot {
   hostSupportsStylusPen?: boolean;
   hostSupportsCanvasNativeTouch?: boolean;
   hostSupportsColorProfile?: boolean;
+  hostSupportsMicUplink?: boolean;
   hostSupportsClipboardSync?: boolean;
   tabletTargetWidth?: number;
   tabletTargetHeight?: number;
@@ -47,6 +48,11 @@ export interface EngineSnapshot {
   trackpadBackend?: string;
   inputCapabilities?: number;
   audioActive?: boolean;
+  micRequested?: boolean;
+  micActive?: boolean;
+  micMuted?: boolean;
+  micAecNsEnabled?: boolean;
+  micControlSeq?: number;
   error: string;
 }
 

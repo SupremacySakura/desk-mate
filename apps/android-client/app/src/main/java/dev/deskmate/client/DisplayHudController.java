@@ -40,11 +40,13 @@ final class DisplayHudController {
     private FrameLayout hudToggleSlot;
     private ImageButton hudToggleBtn;
     private ImageView hudPenBadgeView;
+    private View hudMicDotView;
     private TextView hudReturnBtn;
     private TextView hudMirrorBtn;
     private TextView hudRotateBtn;
     private TextView hudKeyboardBtn;
     private TextView hudPenOnlyBtn;
+    private TextView hudMicBtn;
     private TextView hudClipboardBtn;
 
     private LinearLayout hudMetricsPill;
@@ -83,6 +85,8 @@ final class DisplayHudController {
     private boolean lastHudPortrait;
     private boolean lastHudMirrorMode;
     private boolean lastHudPenOnlyMode;
+    private boolean lastHudMicActive;
+    private boolean lastHudMicMuted;
     private boolean lastHudSupportsMirror = true;
     private boolean lastHudSupportsClipboard;
     private boolean lastHudShowFps;
@@ -120,6 +124,7 @@ final class DisplayHudController {
               Runnable onToggleMirrorMode,
               Runnable onToggleOrientation,
               Runnable onTogglePenOnlyMode,
+              Runnable onToggleMicMute,
               Runnable onSendClipboard,
               Runnable onToggleControls) {
         this.onToggleControlsCallback = onToggleControls;
@@ -171,6 +176,16 @@ final class DisplayHudController {
         hudPenBadgeView.setVisibility(View.GONE);
         hudToggleSlot.addView(hudPenBadgeView, badgeLp);
 
+        final int micDotPx = dp(7f);
+        hudMicDotView = new View(context);
+        hudMicDotView.setBackground(StudioDrawables.circleDot(0xFF22C55E));
+        final FrameLayout.LayoutParams micDotLp = new FrameLayout.LayoutParams(
+            micDotPx, micDotPx, Gravity.TOP | Gravity.END);
+        micDotLp.rightMargin = dp(4f);
+        micDotLp.topMargin = dp(4f);
+        hudMicDotView.setVisibility(View.GONE);
+        hudToggleSlot.addView(hudMicDotView, micDotLp);
+
         hudReturnBtn = makeActionPill("返回主页", R.drawable.ic_quiet_back, 18f, () -> {
             wakeFromIdle();
             onReturnHome.run();
@@ -193,6 +208,13 @@ final class DisplayHudController {
                 onTogglePenOnlyMode.run();
             }
         });
+        hudMicBtn = makeActionPill("收音中", R.drawable.ic_quiet_display, 14f, () -> {
+            wakeFromIdle();
+            if (onToggleMicMute != null) {
+                onToggleMicMute.run();
+            }
+        });
+        hudMicBtn.setCompoundDrawablesWithIntrinsicBounds(null, null, null, null);
         hudClipboardBtn = makeActionPill("剪贴板", R.drawable.ic_quiet_copy, 15f, () -> {
             wakeFromIdle();
             onSendClipboard.run();
@@ -245,6 +267,8 @@ final class DisplayHudController {
                 boolean hostSupportsMirrorDisplay,
                 boolean hostSupportsClipboardSync,
                 boolean penOnlyMode,
+                boolean micActive,
+                boolean micMuted,
                 boolean showFps,
                 int fps,
                 int rxFps,
@@ -273,6 +297,8 @@ final class DisplayHudController {
             hostSupportsMirrorDisplay == lastHudSupportsMirror &&
             hostSupportsClipboardSync == lastHudSupportsClipboard &&
             penOnlyMode == lastHudPenOnlyMode &&
+            micActive == lastHudMicActive &&
+            micMuted == lastHudMicMuted &&
             showFps == lastHudShowFps &&
             fps == lastHudFps &&
             rxFps == lastHudRxFps &&
@@ -297,6 +323,14 @@ final class DisplayHudController {
         if (!hudStateInitialized || penOnlyMode != lastHudPenOnlyMode) {
             stylePenOnlyPill(penOnlyMode);
         }
+        if (!hudStateInitialized || micActive != lastHudMicActive ||
+            micMuted != lastHudMicMuted) {
+            styleMicPill(micMuted);
+            if (hudMicDotView != null) {
+                hudMicDotView.setBackground(StudioDrawables.circleDot(
+                    micMuted ? 0xFF94A3B8 : 0xFF22C55E));
+            }
+        }
         if (!hudStateInitialized || controlsExpanded != lastHudExpanded ||
             penOnlyMode != lastHudPenOnlyMode) {
             if (hudPenBadgeView != null) {
@@ -305,9 +339,17 @@ final class DisplayHudController {
             }
         }
         if (!hudStateInitialized || controlsExpanded != lastHudExpanded ||
+            micActive != lastHudMicActive) {
+            if (hudMicDotView != null) {
+                hudMicDotView.setVisibility(
+                    (micActive && !controlsExpanded) ? View.VISIBLE : View.GONE);
+            }
+        }
+        if (!hudStateInitialized || controlsExpanded != lastHudExpanded ||
             isMirrorMode != lastHudMirrorMode ||
             hostSupportsMirrorDisplay != lastHudSupportsMirror ||
-            hostSupportsClipboardSync != lastHudSupportsClipboard) {
+            hostSupportsClipboardSync != lastHudSupportsClipboard ||
+            micActive != lastHudMicActive) {
             lastHudExpanded = controlsExpanded;
             if (controlsExpanded) {
                 wakeFromIdle();
@@ -318,10 +360,10 @@ final class DisplayHudController {
             final float targetRotation = chevronRotationAngle();
             hudToggleBtn.setContentDescription(controlsExpanded ? "收起显示工具栏" : "展开显示工具栏");
             final View[] expandableBtns = new View[] {
-                hudReturnBtn, hudMirrorBtn, hudRotateBtn, hudKeyboardBtn, hudPenOnlyBtn, hudClipboardBtn
+                hudReturnBtn, hudMirrorBtn, hudRotateBtn, hudKeyboardBtn, hudPenOnlyBtn, hudMicBtn, hudClipboardBtn
             };
             final boolean[] btnAllowed = new boolean[] {
-                true, hostSupportsMirrorDisplay, !isMirrorMode, true, true, hostSupportsClipboardSync
+                true, hostSupportsMirrorDisplay, !isMirrorMode, true, true, micActive, hostSupportsClipboardSync
             };
             if (animate) {
                 hudToggleBtn.animate().rotation(targetRotation)
@@ -423,6 +465,8 @@ final class DisplayHudController {
         lastHudSupportsMirror = hostSupportsMirrorDisplay;
         lastHudSupportsClipboard = hostSupportsClipboardSync;
         lastHudPenOnlyMode = penOnlyMode;
+        lastHudMicActive = micActive;
+        lastHudMicMuted = micMuted;
         lastHudShowFps = showFps;
         lastHudFps = fps;
         lastHudRxFps = rxFps;
@@ -573,9 +617,11 @@ final class DisplayHudController {
             controlCluster.addView(hudRotateBtn, withRightMargin(ViewGroup.LayoutParams.WRAP_CONTENT, pillSizePx(), gap));
             controlCluster.addView(hudKeyboardBtn, withRightMargin(ViewGroup.LayoutParams.WRAP_CONTENT, pillSizePx(), gap));
             controlCluster.addView(hudPenOnlyBtn, withRightMargin(ViewGroup.LayoutParams.WRAP_CONTENT, pillSizePx(), gap));
+            controlCluster.addView(hudMicBtn, withRightMargin(ViewGroup.LayoutParams.WRAP_CONTENT, pillSizePx(), gap));
             controlCluster.addView(hudClipboardBtn, withRightMargin(ViewGroup.LayoutParams.WRAP_CONTENT, pillSizePx(), 0));
         } else {
             controlCluster.addView(hudClipboardBtn, withRightMargin(ViewGroup.LayoutParams.WRAP_CONTENT, pillSizePx(), gap));
+            controlCluster.addView(hudMicBtn, withRightMargin(ViewGroup.LayoutParams.WRAP_CONTENT, pillSizePx(), gap));
             controlCluster.addView(hudPenOnlyBtn, withRightMargin(ViewGroup.LayoutParams.WRAP_CONTENT, pillSizePx(), gap));
             controlCluster.addView(hudKeyboardBtn, withRightMargin(ViewGroup.LayoutParams.WRAP_CONTENT, pillSizePx(), gap));
             controlCluster.addView(hudRotateBtn, withRightMargin(ViewGroup.LayoutParams.WRAP_CONTENT, pillSizePx(), gap));
@@ -583,6 +629,19 @@ final class DisplayHudController {
             controlCluster.addView(hudReturnBtn, withRightMargin(ViewGroup.LayoutParams.WRAP_CONTENT, pillSizePx(), gap));
             controlCluster.addView(hudToggleSlot, withRightMargin(pillSizePx(), pillSizePx(), 0));
         }
+    }
+
+    private void styleMicPill(boolean muted) {
+        if (hudMicBtn == null) {
+            return;
+        }
+        final int bg = muted ? StudioDrawables.COLOR_HUD_BG : 0xBF123023;
+        final int border = muted ? StudioDrawables.COLOR_HUD_BORDER : 0x7022C55E;
+        final int textColor = muted ? StudioDrawables.COLOR_HUD_SECONDARY : 0xFF86EFAC;
+        hudMicBtn.setBackground(StudioDrawables.pill(context, bg, border, 0.8f));
+        hudMicBtn.setTextColor(textColor);
+        hudMicBtn.setText(muted ? "● 麦已静音" : "● 收音中");
+        hudMicBtn.setContentDescription(muted ? "取消麦克风静音" : "静音麦克风");
     }
 
     private void stylePenOnlyPill(boolean active) {

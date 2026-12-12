@@ -508,6 +508,52 @@ Java_dev_deskmate_client_NativeBridge_sendClipboardUtf8(JNIEnv* env, jobject,
   return static_cast<jint>(engine->send_clipboard_text(utf8));
 }
 
+JNIEXPORT jboolean JNICALL
+Java_dev_deskmate_client_NativeBridge_sendUplinkMicPcm(
+    JNIEnv* env, jobject, jlong handle, jbyteArray pcm_bytes, jint length,
+    jint sample_rate_hz, jint channels, jint flags) {
+  auto* engine = from_handle(handle);
+  if (engine == nullptr || pcm_bytes == nullptr || length <= 0) {
+    return JNI_FALSE;
+  }
+  const jsize arr_len = env->GetArrayLength(pcm_bytes);
+  const jsize copy_len = std::min(arr_len, static_cast<jsize>(length));
+  if (copy_len <= 0) {
+    return JNI_FALSE;
+  }
+  std::vector<std::uint8_t> buf(static_cast<std::size_t>(copy_len));
+  env->GetByteArrayRegion(pcm_bytes, 0, copy_len,
+                          reinterpret_cast<jbyte*>(buf.data()));
+  if (env->ExceptionCheck() == JNI_TRUE) {
+    env->ExceptionClear();
+    return JNI_FALSE;
+  }
+  return engine->send_uplink_mic_pcm(
+             buf.data(), buf.size(),
+             static_cast<std::uint32_t>(std::max(8000, sample_rate_hz)),
+             static_cast<std::uint8_t>(std::clamp(channels, 1, 2)),
+             static_cast<std::uint16_t>(flags))
+             ? JNI_TRUE
+             : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_dev_deskmate_client_NativeBridge_sendMicControl(
+    JNIEnv*, jobject, jlong handle, jint command, jint flags,
+    jint sample_rate_hz, jint channels) {
+  auto* engine = from_handle(handle);
+  if (engine == nullptr) {
+    return JNI_FALSE;
+  }
+  return engine->send_mic_control(
+             static_cast<std::uint8_t>(command),
+             static_cast<std::uint8_t>(flags),
+             static_cast<std::uint32_t>(std::max(0, sample_rate_hz)),
+             static_cast<std::uint8_t>(std::clamp(channels, 0, 2)))
+             ? JNI_TRUE
+             : JNI_FALSE;
+}
+
 JNIEXPORT void JNICALL
 Java_dev_deskmate_client_NativeBridge_touch(JNIEnv*, jobject, jlong handle,
                                             jint action, jint pointer_id,
@@ -698,6 +744,11 @@ Java_dev_deskmate_client_NativeBridge_snapshot(JNIEnv* env, jobject,
                          snapshot.host_supports_color_profile);
   append_json_bool_field(json, "hostSupportsClipboardSync",
                          snapshot.host_supports_clipboard_sync);
+  append_json_bool_field(json, "hostSupportsMicUplink",
+                         snapshot.host_supports_mic_uplink);
+  append_json_bool_field(json, "micRequested", snapshot.mic_requested);
+  append_json_bool_field(json, "micRemoteMuted", snapshot.mic_remote_muted);
+  append_json_u64_field(json, "micControlSeq", snapshot.mic_control_seq);
   append_json_u64_field(json, "tabletTargetWidth", snapshot.tablet_target_width);
   append_json_u64_field(json, "tabletTargetHeight", snapshot.tablet_target_height);
   append_json_str_field(json, "hostOs", snapshot.host_os);

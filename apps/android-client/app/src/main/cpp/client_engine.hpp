@@ -77,6 +77,11 @@ class ClientEngine {
 
   ClipboardSendStatus send_clipboard_text(const std::string& utf8);
   void set_clipboard_callback(ClipboardCallback callback);
+  bool send_uplink_mic_pcm(const std::uint8_t* pcm, std::size_t bytes,
+                           std::uint32_t sample_rate_hz,
+                           std::uint8_t channels, std::uint16_t flags);
+  bool send_mic_control(std::uint8_t command, std::uint8_t flags,
+                        std::uint32_t sample_rate_hz, std::uint8_t channels);
 
   // A full MotionEvent snapshot. TouchTracker diffs against the previous
   // snapshot, so sending one pointer at a time would report the other contacts
@@ -133,6 +138,10 @@ class ClientEngine {
     bool host_supports_canvas_native_touch{false};
     bool host_supports_color_profile{false};
     bool host_supports_clipboard_sync{false};
+    bool host_supports_mic_uplink{false};
+    bool mic_requested{false};
+    bool mic_remote_muted{false};
+    std::uint64_t mic_control_seq{0};
     std::uint32_t tablet_target_width{0};
     std::uint32_t tablet_target_height{0};
     std::string host_os{"unknown"};
@@ -152,10 +161,13 @@ class ClientEngine {
   void drain_audio();
   void drain_touchbar();
   void drain_clipboard();
+  void drain_mic_control();
   void flush_input();
   void flush_pen_input();
   void flush_touchbar();
   void flush_clipboard();
+  void flush_mic_control();
+  void flush_mic_uplink();
   bool ensure_decoder();
 
   std::unique_ptr<Boundary> boundary_;
@@ -258,6 +270,15 @@ class ClientEngine {
   bool clipboard_sync_negotiated_{false};
   mutable std::mutex clipboard_cb_mutex_;
   ClipboardCallback clipboard_callback_;
+
+  std::atomic<bool> has_pending_mic_control_{false};
+  std::atomic<bool> has_pending_mic_uplink_{false};
+  std::mutex mic_mutex_;
+  std::deque<deskmate::protocol::MicControlMessage> mic_control_outbound_queue_;
+  std::deque<deskmate::protocol::AudioFrame> mic_uplink_queue_;
+  bool mic_requested_{false};
+  bool mic_remote_muted_{false};
+  std::uint64_t mic_control_seq_{0};
 
   std::deque<deskmate::protocol::InputEvent> input_queue_;
   std::deque<deskmate::protocol::PenInputEvent> pen_input_queue_;

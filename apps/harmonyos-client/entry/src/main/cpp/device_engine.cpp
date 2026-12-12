@@ -642,6 +642,179 @@ bool DeviceEngine::SetColorProfile(int color_mode)
     return true;
 }
 
+void DeviceEngine::EnqueueMicControlLocked(const protocol::MicControlMessage &msg)
+{
+    if (mic_control_outbound_queue_.size() >= 16) {
+        mic_control_outbound_queue_.pop_front();
+    }
+    mic_control_outbound_queue_.push_back(msg);
+    has_pending_mic_control_.store(true, std::memory_order_release);
+}
+
+void DeviceEngine::StopMicCaptureInternal()
+{
+    std::unique_ptr<MicCapturer> stale;
+    {
+        std::lock_guard lock(mutex_);
+        stale = std::move(mic_capturer_);
+        mic_active_ = false;
+        mic_aec_ns_enabled_ = false;
+        mic_uplink_queue_.clear();
+        has_pending_mic_uplink_.store(false, std::memory_order_release);
+    }
+    if (stale != nullptr) {
+        stale->Close();
+    }
+}
+
+bool DeviceEngine::StartMicCapture()
+{
+    auto capturer = std::make_unique<MicCapturer>();
+    const bool opened = capturer->Open(
+        48000, 1,
+        [this](const std::uint8_t *pcm_data, std::size_t byte_count,
+               std::uint32_t sample_rate_hz, std::uint8_t channels) {
+            if (pcm_data == nullptr || byte_count == 0) {
+                return;
+            }
+            protocol::AudioFrame frame{};
+            frame.codec = protocol::AudioCodec::PcmS16Le;
+            frame.channels = channels;
+            frame.flags = protocol::kAudioFlagUplinkMic;
+            frame.sample_rate_hz = sample_rate_hz;
+            frame.data.assign(pcm_data, pcm_data + byte_count);
+            {
+                std::lock_guard lock(mutex_);
+                if (!mic_active_ || mic_muted_) {
+                    return;
+                }
+                if (mic_uplink_queue_.size() >= 8) {
+                    mic_uplink_queue_.pop_front();
+                }
+                mic_uplink_queue_.push_back(std::move(frame));
+                has_pending_mic_uplink_.store(true, std::memory_order_release);
+            }
+            const int fd = wake_fd_.load(std::memory_order_acquire);
+            if (fd >= 0) {
+                const std::uint64_t value = 1;
+                const ssize_t written = ::write(fd, &value, sizeof(value));
+                (void)written;
+            }
+        });
+    if (!opened) {
+        OH_LOG_ERROR(LOG_APP, "StartMicCapture failed to open OHAudio capturer");
+        return false;
+    }
+    std::unique_ptr<MicCapturer> prev;
+    bool muted_now = false;
+    {
+        std::lock_guard lock(mutex_);
+        prev = std::move(mic_capturer_);
+        muted_now = mic_muted_;
+        capturer->SetMuted(muted_now);
+        mic_aec_ns_enabled_ = capturer->aec_ns_enabled();
+        mic_capturer_ = std::move(capturer);
+        mic_active_ = true;
+        mic_requested_ = true;
+        protocol::MicControlMessage status{};
+        status.command = muted_now ? protocol::MicControlCommand::Mute
+                                   : protocol::MicControlCommand::StatusReport;
+        status.flags = static_cast<std::uint8_t>(
+            protocol::kMicControlFlagAck |
+            (mic_aec_ns_enabled_ ? protocol::kMicControlFlagAecNsEnabled : 0U));
+        status.sample_rate_hz = 48000;
+        status.channels = 1;
+        EnqueueMicControlLocked(status);
+    }
+    if (prev != nullptr) {
+        prev->Close();
+    }
+    const int fd = wake_fd_.load(std::memory_order_acquire);
+    if (fd >= 0) {
+        const std::uint64_t value = 1;
+        const ssize_t written = ::write(fd, &value, sizeof(value));
+        (void)written;
+    }
+    return true;
+}
+
+bool DeviceEngine::StopMicCapture()
+{
+    StopMicCaptureInternal();
+    {
+        std::lock_guard lock(mutex_);
+        mic_requested_ = false;
+        mic_muted_ = false;
+        protocol::MicControlMessage stop_msg{};
+        stop_msg.command = protocol::MicControlCommand::Stop;
+        stop_msg.flags = protocol::kMicControlFlagAck;
+        stop_msg.sample_rate_hz = 48000;
+        stop_msg.channels = 1;
+        EnqueueMicControlLocked(stop_msg);
+    }
+    const int fd = wake_fd_.load(std::memory_order_acquire);
+    if (fd >= 0) {
+        const std::uint64_t value = 1;
+        const ssize_t written = ::write(fd, &value, sizeof(value));
+        (void)written;
+    }
+    return true;
+}
+
+bool DeviceEngine::SetMicLocalMuted(bool muted)
+{
+    {
+        std::lock_guard lock(mutex_);
+        mic_muted_ = muted;
+        if (mic_capturer_ != nullptr) {
+            mic_capturer_->SetMuted(muted);
+        }
+        if (muted) {
+            mic_uplink_queue_.clear();
+            has_pending_mic_uplink_.store(false, std::memory_order_release);
+        }
+        protocol::MicControlMessage msg{};
+        msg.command = muted ? protocol::MicControlCommand::Mute
+                            : protocol::MicControlCommand::Unmute;
+        msg.flags = static_cast<std::uint8_t>(
+            protocol::kMicControlFlagAck |
+            (mic_aec_ns_enabled_ ? protocol::kMicControlFlagAecNsEnabled : 0U));
+        msg.sample_rate_hz = 48000;
+        msg.channels = 1;
+        EnqueueMicControlLocked(msg);
+    }
+    const int fd = wake_fd_.load(std::memory_order_acquire);
+    if (fd >= 0) {
+        const std::uint64_t value = 1;
+        const ssize_t written = ::write(fd, &value, sizeof(value));
+        (void)written;
+    }
+    return true;
+}
+
+bool DeviceEngine::ReportMicPermissionDenied()
+{
+    StopMicCaptureInternal();
+    {
+        std::lock_guard lock(mutex_);
+        mic_requested_ = false;
+        mic_muted_ = false;
+        protocol::MicControlMessage denied{};
+        denied.command = protocol::MicControlCommand::StatusReport;
+        denied.flags = protocol::kMicControlFlagPermissionDenied;
+        denied.sample_rate_hz = 48000;
+        denied.channels = 1;
+        EnqueueMicControlLocked(denied);
+    }
+    const int fd = wake_fd_.load(std::memory_order_acquire);
+    if (fd >= 0) {
+        const std::uint64_t value = 1;
+        const ssize_t written = ::write(fd, &value, sizeof(value));
+        (void)written;
+    }
+    return true;
+}
+
 bool DeviceEngine::SendTouchBarSubscribe(std::uint16_t feature_mask,
                                          std::uint8_t flags,
                                          std::uint8_t spectrum_hz,
@@ -1177,6 +1350,78 @@ void DeviceEngine::DrainAudio()
     }
 }
 
+void DeviceEngine::DrainMicControl()
+{
+    if (session_ == nullptr) {
+        return;
+    }
+    auto messages = session_->take_mic_control_messages();
+    if (messages.empty()) {
+        return;
+    }
+    bool should_stop = false;
+    for (const auto &msg : messages) {
+        switch (msg.command) {
+            case protocol::MicControlCommand::Start: {
+                std::lock_guard lock(mutex_);
+                mic_requested_ = true;
+                mic_muted_ = false;
+                if (mic_capturer_ != nullptr) {
+                    mic_capturer_->SetMuted(false);
+                }
+                ++mic_control_seq_;
+                if (mic_active_) {
+                    protocol::MicControlMessage ack{};
+                    ack.command = protocol::MicControlCommand::StatusReport;
+                    ack.flags = static_cast<std::uint8_t>(
+                        protocol::kMicControlFlagAck |
+                        (mic_aec_ns_enabled_ ? protocol::kMicControlFlagAecNsEnabled : 0U));
+                    ack.sample_rate_hz = 48000;
+                    ack.channels = 1;
+                    EnqueueMicControlLocked(ack);
+                }
+                break;
+            }
+            case protocol::MicControlCommand::Stop: {
+                should_stop = true;
+                std::lock_guard lock(mutex_);
+                mic_requested_ = false;
+                mic_muted_ = false;
+                protocol::MicControlMessage ack{};
+                ack.command = protocol::MicControlCommand::Stop;
+                ack.flags = protocol::kMicControlFlagAck;
+                ack.sample_rate_hz = 48000;
+                ack.channels = 1;
+                EnqueueMicControlLocked(ack);
+                break;
+            }
+            case protocol::MicControlCommand::Mute: {
+                std::lock_guard lock(mutex_);
+                mic_muted_ = true;
+                if (mic_capturer_ != nullptr) {
+                    mic_capturer_->SetMuted(true);
+                }
+                mic_uplink_queue_.clear();
+                has_pending_mic_uplink_.store(false, std::memory_order_release);
+                break;
+            }
+            case protocol::MicControlCommand::Unmute: {
+                std::lock_guard lock(mutex_);
+                mic_muted_ = false;
+                if (mic_capturer_ != nullptr) {
+                    mic_capturer_->SetMuted(false);
+                }
+                break;
+            }
+            default:
+                break;
+        }
+    }
+    if (should_stop) {
+        StopMicCaptureInternal();
+    }
+}
+
 void DeviceEngine::DrainTouchBar()
 {
     if (session_ == nullptr) {
@@ -1374,6 +1619,12 @@ void DeviceEngine::WorkerMain()
             clipboard_outbound_queue_.clear();
             clipboard_inbound_queue_.clear();
             has_pending_clipboard_.store(false, std::memory_order_release);
+            mic_requested_ = false;
+            mic_muted_ = false;
+            mic_uplink_queue_.clear();
+            mic_control_outbound_queue_.clear();
+            has_pending_mic_uplink_.store(false, std::memory_order_release);
+            has_pending_mic_control_.store(false, std::memory_order_release);
             tablet_target_width_ = 0;
             tablet_target_height_ = 0;
             touchbar_granted_mask_ = 0;
@@ -1572,6 +1823,34 @@ void DeviceEngine::WorkerMain()
                     }
                 }
             }
+            if (has_pending_mic_control_.exchange(false, std::memory_order_acq_rel)) {
+                std::deque<protocol::MicControlMessage> pending_mic_ctrl;
+                {
+                    std::lock_guard lock(mutex_);
+                    pending_mic_ctrl.swap(mic_control_outbound_queue_);
+                }
+                for (const auto &mmsg : pending_mic_ctrl) {
+                    if (session_ != nullptr) {
+                        (void)session_->send_mic_control(mmsg);
+                    }
+                }
+            }
+            if (has_pending_mic_uplink_.exchange(false, std::memory_order_acq_rel)) {
+                std::deque<protocol::AudioFrame> pending_uplink;
+                {
+                    std::lock_guard lock(mutex_);
+                    pending_uplink.swap(mic_uplink_queue_);
+                }
+                const std::uint64_t uplink_now_us = static_cast<std::uint64_t>(
+                    std::chrono::duration_cast<std::chrono::microseconds>(
+                        std::chrono::steady_clock::now().time_since_epoch())
+                        .count());
+                for (const auto &uframe : pending_uplink) {
+                    if (session_ != nullptr) {
+                        (void)session_->send_uplink_audio_frame(uframe, uplink_now_us);
+                    }
+                }
+            }
             session_->pump();
 
             if (config_dirty_.exchange(false, std::memory_order_acq_rel)) {
@@ -1605,6 +1884,7 @@ void DeviceEngine::WorkerMain()
             }
             DrainVideo();
             DrainAudio();
+            DrainMicControl();
             DrainTouchBar();
             DrainClipboard();
             if (decoder_ != nullptr && decoder_->consume_recovery_request()) {
@@ -1818,10 +2098,15 @@ void DeviceEngine::WorkerMain()
             audio_player_->Close();
             audio_player_.reset();
         }
+        StopMicCaptureInternal();
         last_audio_frame_at_ = {};
         {
             std::lock_guard lock(mutex_);
             audio_active_ = false;
+            mic_requested_ = false;
+            mic_muted_ = false;
+            mic_control_outbound_queue_.clear();
+            has_pending_mic_control_.store(false, std::memory_order_release);
             clipboard_sync_negotiated_ = false;
             clipboard_outbound_queue_.clear();
             has_pending_clipboard_.store(false, std::memory_order_release);
@@ -1901,6 +2186,7 @@ void DeviceEngine::WorkerMain()
         audio_player_->Close();
         audio_player_.reset();
     }
+    StopMicCaptureInternal();
     last_audio_frame_at_ = {};
     {
         std::lock_guard lock(mutex_);
@@ -1983,12 +2269,18 @@ std::string DeviceEngine::SnapshotJson() const
          << "\"hostSupportsStylusPen\":" << ((host_capabilities_.input_capabilities & protocol::kInputCapStylusPen) != 0 ? "true" : "false") << ","
          << "\"hostSupportsCanvasNativeTouch\":" << ((host_capabilities_.input_capabilities & protocol::kInputCapCanvasNativeTouch) != 0 ? "true" : "false") << ","
          << "\"hostSupportsColorProfile\":" << ((host_capabilities_.input_capabilities & protocol::kInputCapColorProfile) != 0 ? "true" : "false") << ","
+         << "\"hostSupportsMicUplink\":" << ((host_capabilities_.input_capabilities & protocol::kInputCapMicUplink) != 0 ? "true" : "false") << ","
          << "\"colorProfileMode\":" << color_profile_mode_.load(std::memory_order_acquire) << ","
          << "\"activeColorProfile\":" << active_color_profile_.load(std::memory_order_acquire) << ","
          << "\"hostSupportsClipboardSync\":" << (clipboard_sync_negotiated_ ? "true" : "false") << ","
          << "\"tabletTargetWidth\":" << tablet_target_width_ << ","
          << "\"tabletTargetHeight\":" << tablet_target_height_ << ","
          << "\"audioActive\":" << (audio_active_ ? "true" : "false") << ","
+         << "\"micRequested\":" << (mic_requested_ ? "true" : "false") << ","
+         << "\"micActive\":" << (mic_active_ ? "true" : "false") << ","
+         << "\"micMuted\":" << (mic_muted_ ? "true" : "false") << ","
+         << "\"micAecNsEnabled\":" << (mic_aec_ns_enabled_ ? "true" : "false") << ","
+         << "\"micControlSeq\":" << mic_control_seq_ << ","
          << "\"error\":\"" << last_error_ << "\""
          << "}";
     return json.str();

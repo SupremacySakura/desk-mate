@@ -79,6 +79,13 @@ final class NativeBridge {
 
     static native int sendClipboardUtf8(long handle, byte[] utf8Bytes);
 
+    static native boolean sendUplinkMicPcm(long handle, byte[] pcmBytes,
+                                           int length, int sampleRateHz,
+                                           int channels);
+
+    static native boolean sendMicControl(long handle, int command, int flags,
+                                         int sampleRateHz, int channels);
+
     static native void touch(long handle, int action, int pointerId, float x,
                              float y);
 

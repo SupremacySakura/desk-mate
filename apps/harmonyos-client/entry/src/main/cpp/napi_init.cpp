@@ -785,6 +785,38 @@ napi_value SetColorProfile(napi_env env, napi_callback_info info)
         env, deskmate::device::DeviceEngine::Instance().SetColorProfile(color_mode));
 }
 
+napi_value StartMicCapture(napi_env env, napi_callback_info)
+{
+    return Boolean(env,
+                   deskmate::device::DeviceEngine::Instance().StartMicCapture());
+}
+
+napi_value StopMicCapture(napi_env env, napi_callback_info)
+{
+    return Boolean(env,
+                   deskmate::device::DeviceEngine::Instance().StopMicCapture());
+}
+
+napi_value SetMicLocalMuted(napi_env env, napi_callback_info info)
+{
+    std::size_t argc = 1;
+    napi_value argv[1] = {nullptr};
+    bool muted = false;
+    if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) != napi_ok ||
+        argc < 1 || napi_get_value_bool(env, argv[0], &muted) != napi_ok) {
+        return Boolean(env, false);
+    }
+    return Boolean(
+        env, deskmate::device::DeviceEngine::Instance().SetMicLocalMuted(muted));
+}
+
+napi_value ReportMicPermissionDenied(napi_env env, napi_callback_info)
+{
+    return Boolean(
+        env,
+        deskmate::device::DeviceEngine::Instance().ReportMicPermissionDenied());
+}
+
 napi_value SetPreferredCodec(napi_env env, napi_callback_info info)
 {
     std::size_t argc = 1;
@@ -1160,6 +1192,14 @@ napi_value Init(napi_env env, napi_value exports)
          napi_default, nullptr},
         {"setColorProfile", nullptr, SetColorProfile, nullptr, nullptr, nullptr,
          napi_default, nullptr},
+        {"startMicCapture", nullptr, StartMicCapture, nullptr, nullptr, nullptr,
+         napi_default, nullptr},
+        {"stopMicCapture", nullptr, StopMicCapture, nullptr, nullptr, nullptr,
+         napi_default, nullptr},
+        {"setMicLocalMuted", nullptr, SetMicLocalMuted, nullptr, nullptr, nullptr,
+         napi_default, nullptr},
+        {"reportMicPermissionDenied", nullptr, ReportMicPermissionDenied, nullptr,
+         nullptr, nullptr, napi_default, nullptr},
         {"setPreferredCodec", nullptr, SetPreferredCodec, nullptr, nullptr,
          nullptr, napi_default, nullptr},
         {"setPreferredRefreshHz", nullptr, SetPreferredRefreshHz, nullptr,
