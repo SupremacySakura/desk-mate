@@ -46,6 +46,7 @@ struct PairedDevice {
   std::int64_t first_paired_epoch_s{};
   std::string last_resolution;
   std::optional<DisplayPosition> preferred_position;
+  std::optional<SavedDisplayPlacement> preferred_placement;
   DisplayScalePreset scale_preset{DisplayScalePreset::Standard};
   // 0 = Auto (Windows recommended scale); otherwise native % (100..500).
   int scale_percent{0};
@@ -95,25 +96,40 @@ class SettingsStore {
   void remove(const std::string& id);
   [[nodiscard]] bool is_allowed(const std::string& id) const;
   [[nodiscard]] std::vector<std::string> blocked_device_ids() const;
-  [[nodiscard]] std::string display_name_for(const std::string& id) const;
+  [[nodiscard]] std::string display_name_for(
+      const std::string& id, const std::string& serial = {}) const;
   [[nodiscard]] std::optional<DisplayPosition> preferred_position_for(
-      const std::string& id) const;
+      const std::string& id, const std::string& serial = {}) const;
   void set_preferred_position(const std::string& id,
-                              std::optional<DisplayPosition> pos);
+                              std::optional<DisplayPosition> pos,
+                              const std::string& serial = {});
+  [[nodiscard]] std::optional<SavedDisplayPlacement> preferred_placement_for(
+      const std::string& id, const std::string& serial = {}) const;
+  void set_preferred_placement(const std::string& id,
+                               std::optional<SavedDisplayPlacement> placement,
+                               const std::string& serial = {});
   [[nodiscard]] DisplayScalePreset scale_preset_for(
-      const std::string& id) const;
-  void set_scale_preset(const std::string& id, DisplayScalePreset preset);
-  [[nodiscard]] int scale_percent_for(const std::string& id) const;
-  void set_scale_percent(const std::string& id, int percent);
-  [[nodiscard]] std::string mirror_source_for(const std::string& id) const;
+      const std::string& id, const std::string& serial = {}) const;
+  void set_scale_preset(const std::string& id, DisplayScalePreset preset,
+                        const std::string& serial = {});
+  [[nodiscard]] int scale_percent_for(const std::string& id,
+                                      const std::string& serial = {}) const;
+  void set_scale_percent(const std::string& id, int percent,
+                         const std::string& serial = {});
+  [[nodiscard]] std::string mirror_source_for(
+      const std::string& id, const std::string& serial = {}) const;
   void set_mirror_source(const std::string& id,
-                         const std::string& device_name);
+                         const std::string& device_name,
+                         const std::string& serial = {});
 
   [[nodiscard]] static std::string relative_time_text(
       std::int64_t epoch_s, std::int64_t now_epoch_s = 0);
   [[nodiscard]] static std::int64_t now_epoch_seconds();
 
  private:
+  [[nodiscard]] std::optional<std::size_t> find_device_index(
+      const std::string& id, const std::string& serial = {}) const;
+  void deduplicate_loaded_devices();
   void sort_devices();
 
   std::string storage_path_;

@@ -302,8 +302,12 @@ void HostController::set_default_position(DisplayPosition pos) {
       auto it = channels_.find(selected_link_id_);
       if (it != channels_.end()) {
         it->second->position = pos;
+        it->second->saved_placement.reset();
         if (!it->second->device_id.empty()) {
-          store_.set_preferred_position(it->second->device_id, pos);
+          store_.set_preferred_position(it->second->device_id, pos,
+                                        it->second->identity.serial);
+          store_.set_preferred_placement(it->second->device_id, std::nullopt,
+                                         it->second->identity.serial);
         }
       }
     }
@@ -366,9 +370,13 @@ void HostController::set_link_position(std::uint64_t link_id,
     auto it = channels_.find(link_id);
     if (it != channels_.end()) {
       it->second->position = pos;
+      it->second->saved_placement.reset();
       selected_link_id_ = link_id;
       if (!it->second->device_id.empty()) {
-        store_.set_preferred_position(it->second->device_id, pos);
+        store_.set_preferred_position(it->second->device_id, pos,
+                                      it->second->identity.serial);
+        store_.set_preferred_placement(it->second->device_id, std::nullopt,
+                                       it->second->identity.serial);
       }
     } else {
       default_position_ = pos;
@@ -569,6 +577,11 @@ void HostController::apply_display_layout(
   if (placements.empty()) {
     return;
   }
+  {
+    std::lock_guard lock(mutex_);
+    suppress_layout_capture_until_ =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
+  }
   if (!apply_monitor_layout(placements)) {
     append_log("[topology] 应用多屏拓扑布局失败");
     return;
@@ -576,6 +589,33 @@ void HostController::apply_display_layout(
 
   std::lock_guard lock(mutex_);
   refresh_monitors_locked();
+
+  std::vector<TopologyDisplayItem> all_items;
+  all_items.reserve(monitors_.size());
+  for (const auto& m : monitors_) {
+    TopologyDisplayItem item;
+    item.id = m.display_id;
+    item.handle = m.handle;
+    item.device_name = m.name;
+    item.anchor_key = make_monitor_anchor_key(
+        m.primary, m.adapter_low, m.adapter_high, m.target_id, m.name);
+    item.x = static_cast<double>(m.left);
+    item.y = static_cast<double>(m.top);
+    item.width = static_cast<double>(m.width);
+    item.height = static_cast<double>(m.height);
+    item.is_primary = m.primary;
+    item.is_virtual = m.is_virtual;
+    for (const auto& [id, ch] : channels_) {
+      (void)id;
+      if (ch->monitor_handle == m.handle ||
+          (!ch->monitor_device_name.empty() &&
+           ch->monitor_device_name == m.name)) {
+        item.is_deskmate_virtual = true;
+        break;
+      }
+    }
+    all_items.push_back(std::move(item));
+  }
 
   const MonitorInfo* primary = nullptr;
   for (const auto& m : monitors_) {
@@ -597,15 +637,23 @@ void HostController::apply_display_layout(
 
     for (auto& [id, ch] : channels_) {
       (void)id;
+      if (ch->capture_work_mode ==
+              deskmate::protocol::WorkMode::MirrorDisplay ||
+          ch->capture_work_mode ==
+              deskmate::protocol::WorkMode::DrawingTablet) {
+        continue;
+      }
       const MonitorInfo* matched = find_monitor_by_identity(
           monitors_, ch->monitor_adapter_low, ch->monitor_adapter_high,
           ch->monitor_target_id, ch->monitor_device_name, ch->monitor_handle);
       if (matched != nullptr) {
         ch->monitor_handle = matched->handle;
         ch->monitor_device_name = matched->name;
+        ch->monitor_display_id = matched->display_id;
         ch->monitor_adapter_low = matched->adapter_low;
         ch->monitor_adapter_high = matched->adapter_high;
         ch->monitor_target_id = matched->target_id;
+        ch->last_applied_origin = {matched->left, matched->top};
         if (ch->injector != nullptr) {
           std::lock_guard ilock(ch->injector_mutex);
           ch->injector->set_target(InjectorTarget{
@@ -619,8 +667,16 @@ void HostController::apply_display_layout(
         const int code = infer_cardinal_position_code(p_item, t_item);
         const auto pos = static_cast<DisplayPosition>(std::clamp(code, 0, 3));
         ch->position = pos;
+        const auto captured =
+            capture_display_placement(all_items, matched->display_id);
+        ch->saved_placement = captured;
         if (!ch->device_id.empty()) {
-          store_.set_preferred_position(ch->device_id, pos);
+          store_.set_preferred_position(ch->device_id, pos,
+                                        ch->identity.serial);
+          if (captured.has_value()) {
+            store_.set_preferred_placement(ch->device_id, captured,
+                                           ch->identity.serial);
+          }
         }
       }
     }
@@ -638,10 +694,50 @@ void HostController::refresh_displays() {
     std::uint32_t height;
   };
   std::vector<TabletTargetUpdate> tablet_updates;
+  bool need_ccd_reapply = false;
   {
     std::lock_guard lock(mutex_);
     monitors_ = std::move(monitors);
+    const auto now = std::chrono::steady_clock::now();
+    const bool sleeping = system_sleeping_.load(std::memory_order_acquire);
+    const bool allow_external_capture =
+        !sleeping && now >= suppress_layout_capture_until_;
+    const bool in_verify_window =
+        !sleeping && now < layout_verify_until_ && !layout_reapply_attempted_;
     const bool has_phys = has_physical_monitor_locked();
+
+    std::vector<TopologyDisplayItem> all_items;
+    auto ensure_all_items = [&]() {
+      if (!all_items.empty()) {
+        return;
+      }
+      all_items.reserve(monitors_.size());
+      for (const auto& m : monitors_) {
+        TopologyDisplayItem item;
+        item.id = m.display_id;
+        item.handle = m.handle;
+        item.device_name = m.name;
+        item.anchor_key = make_monitor_anchor_key(
+            m.primary, m.adapter_low, m.adapter_high, m.target_id, m.name);
+        item.x = static_cast<double>(m.left);
+        item.y = static_cast<double>(m.top);
+        item.width = static_cast<double>(m.width);
+        item.height = static_cast<double>(m.height);
+        item.is_primary = m.primary;
+        item.is_virtual = m.is_virtual;
+        for (const auto& [cid, cch] : channels_) {
+          (void)cid;
+          if (cch->monitor_handle == m.handle ||
+              (!cch->monitor_device_name.empty() &&
+               cch->monitor_device_name == m.name)) {
+            item.is_deskmate_virtual = true;
+            break;
+          }
+        }
+        all_items.push_back(std::move(item));
+      }
+    };
+
     for (auto& [id, ch] : channels_) {
       (void)id;
       if (ch->session == nullptr) {
@@ -692,6 +788,32 @@ void HostController::refresh_displays() {
         ch->monitor_adapter_high = matched->adapter_high;
         ch->monitor_target_id = matched->target_id;
       }
+      if (!mirror_or_tablet && !matched->primary &&
+          ch->last_applied_origin.has_value()) {
+        const int dx = std::abs(matched->left - ch->last_applied_origin->first);
+        const int dy = std::abs(matched->top - ch->last_applied_origin->second);
+        if (in_verify_window && (dx > 4 || dy > 4)) {
+          need_ccd_reapply = true;
+          layout_reapply_attempted_ = true;
+        } else if (allow_external_capture && (dx > 2 || dy > 2)) {
+          ensure_all_items();
+          if (const auto captured =
+                  capture_display_placement(all_items, matched->display_id);
+              captured.has_value()) {
+            const auto pos = static_cast<DisplayPosition>(
+                std::clamp(captured->cardinal_fallback, 0, 3));
+            ch->position = pos;
+            ch->saved_placement = captured;
+            ch->last_applied_origin = {matched->left, matched->top};
+            if (!ch->device_id.empty()) {
+              store_.set_preferred_position(ch->device_id, pos,
+                                            ch->identity.serial);
+              store_.set_preferred_placement(ch->device_id, captured,
+                                             ch->identity.serial);
+            }
+          }
+        }
+      }
       if (wm == deskmate::protocol::WorkMode::DrawingTablet && size_changed) {
         const std::uint32_t next_w =
             static_cast<std::uint32_t>(std::max(0, matched->width));
@@ -702,6 +824,10 @@ void HostController::refresh_displays() {
         }
       }
     }
+  }
+  if (need_ccd_reapply) {
+    append_log("[topology] 检测到系统显示配置偏移，重新校准虚拟屏排列");
+    rearrange_monitors();
   }
   for (const auto& update : tablet_updates) {
     update.ch->session->send_tablet_target_info(update.width, update.height);
@@ -1040,11 +1166,13 @@ void HostController::set_device_preferred_position(
   {
     std::lock_guard lock(mutex_);
     store_.set_preferred_position(device_id, pos);
+    store_.set_preferred_placement(device_id, std::nullopt);
     if (pos.has_value()) {
       for (auto& [id, ch] : channels_) {
         (void)id;
         if (ch->device_id == device_id) {
           ch->position = *pos;
+          ch->saved_placement.reset();
           moved = true;
         }
       }

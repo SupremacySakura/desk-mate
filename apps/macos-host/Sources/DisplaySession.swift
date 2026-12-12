@@ -150,6 +150,17 @@ enum DisplayInventory {
         }
     }
 
+    static func stableAnchorKey(for displayID: UInt32, isPrimary: Bool) -> String {
+        if isPrimary { return "primary" }
+        let vendor = CGDisplayVendorNumber(displayID)
+        let model = CGDisplayModelNumber(displayID)
+        let serial = CGDisplaySerialNumber(displayID)
+        if vendor != 0 || model != 0 || serial != 0 {
+            return "cg:\(vendor):\(model):\(serial)"
+        }
+        return "cg:id:\(displayID)"
+    }
+
     static func snapshotTopologyDisplays(
         sessions: [ActiveDisplaySessionState]
     ) -> [TopologyDisplayItem] {
@@ -210,7 +221,8 @@ enum DisplayInventory {
                 linkID: matched?.linkID,
                 streaming: matched?.streaming ?? false,
                 liveFps: matched?.liveFps ?? 0,
-                mirroredByNames: mirroredByDisplayID[id] ?? []
+                mirroredByNames: mirroredByDisplayID[id] ?? [],
+                anchorKey: stableAnchorKey(for: id, isPrimary: isPrimary)
             ))
         }
 
@@ -389,6 +401,7 @@ final class DisplaySession {
         scale: Int,
         refreshRate: Double,
         position: DisplayPosition = .right,
+        savedPlacement: SavedDisplayPlacement? = nil,
         displayName: String = "DeskMate Extended Display",
         serialNum: UInt32 = 0x0001
     ) throws -> DisplaySession {
@@ -435,7 +448,7 @@ final class DisplaySession {
             targetPixelHeight: logicalHeight * scale,
             isHiDPICapable: scale == 2
         )
-        created.applyPosition(position)
+        _ = Self.arrangeDisplays([(session: created, position: position, savedPlacement: savedPlacement)])
         return created
     }
 
@@ -475,6 +488,7 @@ final class DisplaySession {
         pixelHeight: Int,
         refreshRate: Double,
         position: DisplayPosition,
+        savedPlacement: SavedDisplayPlacement? = nil,
         scalePreset: DisplayScalePreset = .standard,
         displayName: String = "DeskMate Extended Display",
         serialNum: UInt32 = 0x0001
@@ -488,6 +502,7 @@ final class DisplaySession {
                 scale: scale,
                 refreshRate: refreshRate,
                 position: position,
+                savedPlacement: savedPlacement,
                 displayName: displayName,
                 serialNum: serialNum
             )
@@ -504,6 +519,7 @@ final class DisplaySession {
                     scale: 1,
                     refreshRate: refreshRate,
                     position: position,
+                    savedPlacement: savedPlacement,
                     displayName: displayName,
                     serialNum: serialNum
                 )
@@ -525,86 +541,83 @@ final class DisplaySession {
         return candidate
     }
 
-    static func arrangeDisplays(_ entries: [(session: DisplaySession, position: DisplayPosition)]) {
+    @discardableResult
+    static func arrangeDisplays(
+        _ entries: [(session: DisplaySession, position: DisplayPosition, savedPlacement: SavedDisplayPlacement?)]
+    ) -> [UInt32: CGPoint] {
         let mainID = CGMainDisplayID()
         let mainBounds = CGDisplayBounds(mainID)
-        guard !entries.isEmpty, mainBounds.width > 0, mainBounds.height > 0 else { return }
+        guard !entries.isEmpty, mainBounds.width > 0, mainBounds.height > 0 else { return [:] }
 
         let managedIDs = Set(entries.map { $0.session.info.displayID })
-        var fixedBounds = mainBounds
+        var fixedDisplays: [TopologyDisplayItem] = []
         for id in DisplayInventory.onlineDisplayIDs() where !managedIDs.contains(id) {
             guard CGDisplayIsActive(id) != 0,
                   CGDisplayIsInMirrorSet(id) == 0,
                   CGDisplayMirrorsDisplay(id) == kCGNullDirectDisplay else { continue }
             let b = CGDisplayBounds(id)
-            if b.width > 0, b.height > 0 {
-                fixedBounds = fixedBounds.union(b)
-            }
+            guard b.width > 0, b.height > 0 else { continue }
+            let isPrimary = (id == mainID) || (CGDisplayIsMain(id) != 0)
+            fixedDisplays.append(TopologyDisplayItem(
+                id: id,
+                indexNumber: fixedDisplays.count + 1,
+                name: isPrimary ? "primary" : "display-\(id)",
+                x: Double(b.origin.x),
+                y: Double(b.origin.y),
+                width: Double(b.width),
+                height: Double(b.height),
+                pixelWidth: Int(b.width.rounded()),
+                pixelHeight: Int(b.height.rounded()),
+                refreshHz: 60.0,
+                isPrimary: isPrimary,
+                isVirtual: CGDisplayVendorNumber(id) == 0x0D53,
+                isDeskMateVirtual: false,
+                anchorKey: DisplayInventory.stableAnchorKey(for: id, isPrimary: isPrimary)
+            ))
         }
+        guard !fixedDisplays.isEmpty else { return [:] }
 
-        var origins: [(displayID: UInt32, origin: CGPoint)] = []
-
-        let rightEntries = entries.filter { $0.position == .right }
-        var cursorX = fixedBounds.maxX
-        for entry in rightEntries {
-            let bounds = CGDisplayBounds(entry.session.info.displayID)
-            guard bounds.width > 0, bounds.height > 0 else { continue }
-            let originY = mainBounds.origin.y + (mainBounds.height - bounds.height) / 2.0
-            origins.append((entry.session.info.displayID, CGPoint(x: cursorX, y: originY)))
-            cursorX += bounds.width
+        let requests: [DisplayTopologySolver.VirtualPlacementRequest] = entries.compactMap { entry in
+            let did = entry.session.info.displayID
+            let b = CGDisplayBounds(did)
+            guard b.width > 0, b.height > 0 else { return nil }
+            return DisplayTopologySolver.VirtualPlacementRequest(
+                id: did,
+                width: Double(b.width),
+                height: Double(b.height),
+                savedPlacement: entry.savedPlacement,
+                fallbackPosition: entry.position
+            )
         }
+        guard !requests.isEmpty else { return [:] }
 
-        let leftEntries = entries.filter { $0.position == .left }
-        var leftEdgeX = fixedBounds.minX
-        for entry in leftEntries {
-            let bounds = CGDisplayBounds(entry.session.info.displayID)
-            guard bounds.width > 0, bounds.height > 0 else { continue }
-            let originX = leftEdgeX - bounds.width
-            let originY = mainBounds.origin.y + (mainBounds.height - bounds.height) / 2.0
-            origins.append((entry.session.info.displayID, CGPoint(x: originX, y: originY)))
-            leftEdgeX = originX
-        }
+        let resolved = DisplayTopologySolver.resolveVirtualPlacements(
+            fixedDisplays: fixedDisplays,
+            requests: requests
+        )
+        guard !resolved.isEmpty else { return [:] }
 
-        let topEntries = entries.filter { $0.position == .top }
-        if !topEntries.isEmpty {
-            let boundsList = topEntries.map { CGDisplayBounds($0.session.info.displayID) }
-            let totalWidth = boundsList.reduce(CGFloat(0)) { $0 + $1.width }
-            var currentX = fixedBounds.midX - totalWidth / 2.0
-            for (entry, bounds) in zip(topEntries, boundsList) where bounds.width > 0 && bounds.height > 0 {
-                let originY = fixedBounds.minY - bounds.height
-                origins.append((entry.session.info.displayID, CGPoint(x: currentX, y: originY)))
-                currentX += bounds.width
-            }
-        }
-
-        let bottomEntries = entries.filter { $0.position == .bottom }
-        if !bottomEntries.isEmpty {
-            let boundsList = bottomEntries.map { CGDisplayBounds($0.session.info.displayID) }
-            let totalWidth = boundsList.reduce(CGFloat(0)) { $0 + $1.width }
-            var currentX = fixedBounds.midX - totalWidth / 2.0
-            for (entry, bounds) in zip(bottomEntries, boundsList) where bounds.width > 0 && bounds.height > 0 {
-                let originY = fixedBounds.maxY
-                origins.append((entry.session.info.displayID, CGPoint(x: currentX, y: originY)))
-                currentX += bounds.width
-            }
-        }
-
-        guard !origins.isEmpty else { return }
+        var applied: [UInt32: CGPoint] = [:]
         var config: CGDisplayConfigRef?
-        guard CGBeginDisplayConfiguration(&config) == .success, let config else { return }
-        for item in origins where item.displayID != mainID {
+        guard CGBeginDisplayConfiguration(&config) == .success, let config else { return [:] }
+        for item in resolved where item.id != mainID {
+            let rounded = CGPoint(x: item.origin.x.rounded(), y: item.origin.y.rounded())
             let err = CGConfigureDisplayOrigin(
                 config,
-                item.displayID,
-                Int32(item.origin.x.rounded()),
-                Int32(item.origin.y.rounded())
+                item.id,
+                Int32(rounded.x),
+                Int32(rounded.y)
             )
             if err != .success {
                 CGCancelDisplayConfiguration(config)
-                return
+                return [:]
             }
+            applied[item.id] = rounded
         }
-        _ = CGCompleteDisplayConfiguration(config, .forSession)
+        guard CGCompleteDisplayConfiguration(config, .forSession) == .success else {
+            return [:]
+        }
+        return applied
     }
 
     func applyPosition(_ position: DisplayPosition) {

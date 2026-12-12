@@ -49,6 +49,19 @@ enum ClientPlatformKind: String, Codable, Equatable {
     }
 }
 
+struct SavedDisplayPlacement: Codable, Equatable {
+    /// Stable anchor identifier: "primary" for the main display, or
+    /// "cg:<vendor>:<model>:<serial>" / "cg:id:<displayID>" for secondary physical displays.
+    var anchorKey: String
+    var offsetX: Double
+    var offsetY: Double
+    var anchorWidth: Double
+    var anchorHeight: Double
+    var targetWidth: Double
+    var targetHeight: Double
+    var cardinalFallback: DisplayPosition
+}
+
 struct PairedDevice: Identifiable, Codable, Equatable {
     let id: String
     var defaultName: String
@@ -60,6 +73,7 @@ struct PairedDevice: Identifiable, Codable, Equatable {
     var firstPairedAt: Date
     var lastResolution: String?
     var preferredPosition: DisplayPosition? = nil
+    var preferredPlacement: SavedDisplayPlacement? = nil
     var preferredScalePreset: DisplayScalePreset? = nil
     var mirrorSourceDisplayID: UInt32? = nil
     var platform: ClientPlatformKind? = nil
@@ -201,6 +215,7 @@ final class PairedDeviceStore {
                     firstPairedAt: updated.firstPairedAt,
                     lastResolution: updated.lastResolution,
                     preferredPosition: updated.preferredPosition,
+                    preferredPlacement: updated.preferredPlacement,
                     preferredScalePreset: updated.preferredScalePreset,
                     mirrorSourceDisplayID: updated.mirrorSourceDisplayID,
                     platform: updated.platform
@@ -215,6 +230,9 @@ final class PairedDeviceStore {
                     }
                     if updated.preferredPosition == nil, let dupPos = dup.preferredPosition {
                         updated.preferredPosition = dupPos
+                    }
+                    if updated.preferredPlacement == nil, let dupPlacement = dup.preferredPlacement {
+                        updated.preferredPlacement = dupPlacement
                     }
                     if updated.preferredScalePreset == nil, let dupScale = dup.preferredScalePreset {
                         updated.preferredScalePreset = dupScale
@@ -315,42 +333,83 @@ final class PairedDeviceStore {
         devices.filter { !$0.allowed }.map(\.id)
     }
 
-    func displayName(for id: String) -> String? {
-        devices.first(where: { $0.id == id })?.displayName
+    private func findDeviceIndex(id: String, serial: String = "") -> Int? {
+        let cleanID = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanSerial = serial.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanID.isEmpty, let exact = devices.firstIndex(where: { $0.id == cleanID }) {
+            return exact
+        }
+        let canonical = Self.canonicalDeviceID(id: cleanID, serial: cleanSerial)
+        if !canonical.isEmpty, let matched = devices.firstIndex(where: { $0.id == canonical }) {
+            return matched
+        }
+        if !cleanSerial.isEmpty,
+           let bySerial = devices.firstIndex(where: {
+               !$0.serial.isEmpty &&
+               $0.serial.trimmingCharacters(in: .whitespacesAndNewlines)
+                   .caseInsensitiveCompare(cleanSerial) == .orderedSame
+           }) {
+            return bySerial
+        }
+        return nil
     }
 
-    func platform(for id: String) -> ClientPlatformKind {
-        devices.first(where: { $0.id == id })?.resolvedPlatform ?? .unknown
+    func displayName(for id: String, serial: String = "") -> String? {
+        guard let index = findDeviceIndex(id: id, serial: serial) else { return nil }
+        return devices[index].displayName
     }
 
-    func preferredPosition(for id: String) -> DisplayPosition? {
-        devices.first(where: { $0.id == id })?.preferredPosition
+    func platform(for id: String, serial: String = "") -> ClientPlatformKind {
+        guard let index = findDeviceIndex(id: id, serial: serial) else { return .unknown }
+        return devices[index].resolvedPlatform
     }
 
-    func setPreferredPosition(id: String, position: DisplayPosition?) {
-        guard let index = devices.firstIndex(where: { $0.id == id }) else { return }
+    func preferredPosition(for id: String, serial: String = "") -> DisplayPosition? {
+        guard let index = findDeviceIndex(id: id, serial: serial) else { return nil }
+        return devices[index].preferredPosition ?? devices[index].preferredPlacement?.cardinalFallback
+    }
+
+    func setPreferredPosition(id: String, serial: String = "", position: DisplayPosition?) {
+        guard let index = findDeviceIndex(id: id, serial: serial) else { return }
         guard devices[index].preferredPosition != position else { return }
         devices[index].preferredPosition = position
         save()
     }
 
-    func preferredScalePreset(for id: String) -> DisplayScalePreset {
-        devices.first(where: { $0.id == id })?.preferredScalePreset ?? .standard
+    func preferredPlacement(for id: String, serial: String = "") -> SavedDisplayPlacement? {
+        guard let index = findDeviceIndex(id: id, serial: serial) else { return nil }
+        return devices[index].preferredPlacement
     }
 
-    func setPreferredScalePreset(id: String, preset: DisplayScalePreset) {
-        guard let index = devices.firstIndex(where: { $0.id == id }) else { return }
+    func setPreferredPlacement(id: String, serial: String = "", placement: SavedDisplayPlacement?) {
+        guard let index = findDeviceIndex(id: id, serial: serial) else { return }
+        guard devices[index].preferredPlacement != placement else { return }
+        devices[index].preferredPlacement = placement
+        if let placement {
+            devices[index].preferredPosition = placement.cardinalFallback
+        }
+        save()
+    }
+
+    func preferredScalePreset(for id: String, serial: String = "") -> DisplayScalePreset {
+        guard let index = findDeviceIndex(id: id, serial: serial) else { return .standard }
+        return devices[index].preferredScalePreset ?? .standard
+    }
+
+    func setPreferredScalePreset(id: String, serial: String = "", preset: DisplayScalePreset) {
+        guard let index = findDeviceIndex(id: id, serial: serial) else { return }
         guard devices[index].preferredScalePreset != preset else { return }
         devices[index].preferredScalePreset = preset
         save()
     }
 
-    func mirrorSourceDisplayID(for id: String) -> UInt32? {
-        devices.first(where: { $0.id == id })?.mirrorSourceDisplayID
+    func mirrorSourceDisplayID(for id: String, serial: String = "") -> UInt32? {
+        guard let index = findDeviceIndex(id: id, serial: serial) else { return nil }
+        return devices[index].mirrorSourceDisplayID
     }
 
-    func setMirrorSourceDisplayID(id: String, displayID: UInt32?) {
-        guard let index = devices.firstIndex(where: { $0.id == id }) else { return }
+    func setMirrorSourceDisplayID(id: String, serial: String = "", displayID: UInt32?) {
+        guard let index = findDeviceIndex(id: id, serial: serial) else { return }
         guard devices[index].mirrorSourceDisplayID != displayID else { return }
         devices[index].mirrorSourceDisplayID = displayID
         save()
@@ -415,6 +474,7 @@ final class PairedDeviceStore {
                     firstPairedAt: item.firstPairedAt,
                     lastResolution: item.lastResolution,
                     preferredPosition: item.preferredPosition,
+                    preferredPlacement: item.preferredPlacement,
                     preferredScalePreset: item.preferredScalePreset,
                     mirrorSourceDisplayID: item.mirrorSourceDisplayID,
                     platform: item.platform
@@ -445,6 +505,7 @@ final class PairedDeviceStore {
                 let targetMfg = !winner.manufacturer.isEmpty ? winner.manufacturer : loser.manufacturer
                 let targetRes = !(winner.lastResolution ?? "").isEmpty ? winner.lastResolution : loser.lastResolution
                 let targetPos = winner.preferredPosition ?? loser.preferredPosition
+                let targetPlacement = winner.preferredPlacement ?? loser.preferredPlacement
                 let targetScale = winner.preferredScalePreset ?? loser.preferredScalePreset
                 let targetMirror = winner.mirrorSourceDisplayID ?? loser.mirrorSourceDisplayID
                 let targetPlat = (winner.platform != nil && winner.platform != .unknown) ? winner.platform : loser.platform
@@ -459,6 +520,7 @@ final class PairedDeviceStore {
                     firstPairedAt: min(winner.firstPairedAt, loser.firstPairedAt),
                     lastResolution: targetRes,
                     preferredPosition: targetPos,
+                    preferredPlacement: targetPlacement,
                     preferredScalePreset: targetScale,
                     mirrorSourceDisplayID: targetMirror,
                     platform: targetPlat

@@ -30,6 +30,7 @@ USB_BYTE_IO_TEST := $(OBJ_DIR)/usb-byte-io-test
 TRACKPAD_KEYBOARD_TEST := $(OBJ_DIR)/trackpad-keyboard-test
 PEN_INPUT_TEST := $(OBJ_DIR)/pen-input-test
 MAIN_MENU_TEST := $(OBJ_DIR)/main-menu-test
+DISPLAY_TOPOLOGY_TEST := $(OBJ_DIR)/display-topology-test
 
 SWIFT_SOURCES := $(wildcard $(ROOT)/Sources/*.swift)
 BRIDGE_HEADER := $(ROOT)/Sources/include/DeskMateBridge.h
@@ -228,12 +229,23 @@ $(PEN_INPUT_TEST): $(ROOT)/tests/pen_input_test.swift $(ROOT)/Sources/InputInjec
 $(MAIN_MENU_TEST): $(ROOT)/tests/main_menu_test.swift $(ROOT)/Sources/MainMenu.swift | $(OBJ_DIR)
 	@$(SWIFTC) -sdk "$(SDK)" -target "$(SWIFT_TARGET)" -swift-version 5 $^ -o "$@"
 
-test: app $(USB_BYTE_IO_TEST) $(TRACKPAD_KEYBOARD_TEST) $(PEN_INPUT_TEST) $(MAIN_MENU_TEST)
+$(DISPLAY_TOPOLOGY_TEST): $(ROOT)/tests/display_topology_test.swift $(ROOT)/Sources/PairedDeviceStore.swift $(ROOT)/Sources/DisplayTopology.swift | $(OBJ_DIR) $(MODULE_CACHE)
+	@CLANG_MODULE_CACHE_PATH="$(MODULE_CACHE)/clang" \
+		SWIFT_MODULE_CACHE_PATH="$(MODULE_CACHE)/swift" \
+		$(SWIFTC) -sdk "$(SDK)" -target "$(SWIFT_TARGET)" -swift-version 5 \
+		-module-cache-path "$(MODULE_CACHE)/swift" -O \
+		-framework AppKit -framework CoreGraphics -framework Foundation -framework SwiftUI \
+		-parse-as-library -o "$@" \
+		"$(ROOT)/Sources/PairedDeviceStore.swift" \
+		"$(ROOT)/Sources/DisplayTopology.swift" "$<"
+
+test: app $(USB_BYTE_IO_TEST) $(TRACKPAD_KEYBOARD_TEST) $(PEN_INPUT_TEST) $(MAIN_MENU_TEST) $(DISPLAY_TOPOLOGY_TEST)
 	@EXPECTED_ARCH="$(ARCH)" bash "$(ROOT)/tests/contract.sh" "$(APP)"
 	@"$(USB_BYTE_IO_TEST)"
 	@"$(TRACKPAD_KEYBOARD_TEST)"
 	@"$(PEN_INPUT_TEST)"
 	@"$(MAIN_MENU_TEST)"
+	@"$(DISPLAY_TOPOLOGY_TEST)"
 
 list-displays: app
 	@"$(BIN)" --list-displays

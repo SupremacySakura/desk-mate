@@ -281,8 +281,10 @@ extension AppController {
     func setPosition(_ position: DisplayPosition, for linkID: UInt64?) {
         if let linkID, let channel = channels[linkID] {
             channel.position = position
+            channel.savedPlacement = nil
             if !channel.deviceID.isEmpty {
-                pairedStore.setPreferredPosition(id: channel.deviceID, position: position)
+                pairedStore.setPreferredPlacement(id: channel.deviceID, serial: channel.deviceSerial, placement: nil)
+                pairedStore.setPreferredPosition(id: channel.deviceID, serial: channel.deviceSerial, position: position)
             }
             selectedLinkID = linkID
             Task { @MainActor in
@@ -296,11 +298,13 @@ extension AppController {
     }
 
     func setDevicePreferredPosition(id: String, position: DisplayPosition?) {
+        pairedStore.setPreferredPlacement(id: id, placement: nil)
         pairedStore.setPreferredPosition(id: id, position: position)
         if let position {
             var moved = false
             for channel in channels.values where channel.deviceID == id {
                 channel.position = position
+                channel.savedPlacement = nil
                 moved = true
             }
             if moved {

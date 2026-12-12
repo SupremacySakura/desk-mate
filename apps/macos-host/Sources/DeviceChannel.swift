@@ -96,6 +96,8 @@ final class DeviceChannel {
     var removedFromBridge: Bool = false
 
     var position: DisplayPosition
+    var savedPlacement: SavedDisplayPlacement? = nil
+    var lastAppliedOrigin: CGPoint? = nil
     var scalePreset: DisplayScalePreset = .standard
     var workMode: Int32 = 1 // 1=ExtendedDisplay, 2=KeyboardTrackpad, 3=MirrorDisplay
     var mirrorSourceDisplayID: UInt32? = nil

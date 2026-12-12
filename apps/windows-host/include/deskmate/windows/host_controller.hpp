@@ -118,6 +118,8 @@ class HostController {
     std::string device_id;
     std::string device_name;
     DisplayPosition position{DisplayPosition::Right};
+    std::optional<SavedDisplayPlacement> saved_placement;
+    std::optional<std::pair<int, int>> last_applied_origin;
     DisplayScalePreset scale_preset{DisplayScalePreset::Standard};
     int scale_percent{0};
     std::string mirror_source_device_name;
@@ -207,7 +209,7 @@ class HostController {
       const std::shared_ptr<LinkChannel>& target) const;
   [[nodiscard]] bool has_physical_monitor_locked() const;
   DisplayPosition default_position_for_new_channel_locked(
-      const std::string& device_id) const;
+      const std::string& device_id, const std::string& serial = {}) const;
   void update_channel_metrics(const std::shared_ptr<LinkChannel>& ch);
   void update_power_assertion();
   void wake_channel(const std::shared_ptr<LinkChannel>& ch);
@@ -267,6 +269,9 @@ class HostController {
   bool vdd_status_valid_{false};
   std::chrono::steady_clock::time_point vdd_status_fetched_at_{};
   std::chrono::steady_clock::time_point last_env_refresh_{};
+  std::chrono::steady_clock::time_point suppress_layout_capture_until_{};
+  std::chrono::steady_clock::time_point layout_verify_until_{};
+  bool layout_reapply_attempted_{false};
   std::vector<MonitorInfo> monitors_;
   std::unordered_map<std::uint64_t, std::shared_ptr<LinkChannel>> channels_;
   std::vector<std::shared_ptr<LinkChannel>> standby_channels_;

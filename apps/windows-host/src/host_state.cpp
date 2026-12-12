@@ -168,6 +168,11 @@ struct JsonValue {
                ? static_cast<std::int64_t>(v->num_val)
                : def;
   }
+
+  double get_double(const std::string& key, double def = 0.0) const {
+    const auto* v = find(key);
+    return (v != nullptr && v->type == Type::Number) ? v->num_val : def;
+  }
 };
 
 class JsonParser {
@@ -607,6 +612,23 @@ bool SettingsStore::load() {
       dev.last_resolution = item.get_string("last_resolution");
       dev.preferred_position =
           display_position_from_id(item.get_string("preferred_position"));
+      if (const auto* pp = item.find("preferred_placement");
+          pp != nullptr && pp->type == JsonValue::Type::Object) {
+        SavedDisplayPlacement pl;
+        pl.anchor_key = pp->get_string("anchor_key", "primary");
+        if (pl.anchor_key.empty()) {
+          pl.anchor_key = "primary";
+        }
+        pl.offset_x = pp->get_double("offset_x", 0.0);
+        pl.offset_y = pp->get_double("offset_y", 0.0);
+        pl.anchor_width = pp->get_double("anchor_width", 0.0);
+        pl.anchor_height = pp->get_double("anchor_height", 0.0);
+        pl.target_width = pp->get_double("target_width", 0.0);
+        pl.target_height = pp->get_double("target_height", 0.0);
+        const int cf = static_cast<int>(pp->get_i64("cardinal_fallback", 0));
+        pl.cardinal_fallback = std::clamp(cf, 0, 3);
+        dev.preferred_placement = std::move(pl);
+      }
       if (const auto sp = display_scale_preset_from_id(
               item.get_string("scale_preset", "standard"));
           sp.has_value()) {
@@ -619,6 +641,7 @@ bool SettingsStore::load() {
       prefs_.paired_devices.push_back(std::move(dev));
     }
   }
+  deduplicate_loaded_devices();
   sort_devices();
   return true;
 }
@@ -686,6 +709,23 @@ bool SettingsStore::save() const {
           << display_position_id(*d.preferred_position) << "\",\n";
     } else {
       out << "      \"preferred_position\": null,\n";
+    }
+    if (d.preferred_placement.has_value()) {
+      const auto& pl = *d.preferred_placement;
+      out << "      \"preferred_placement\": {\n";
+      out << "        \"anchor_key\": \"" << json_escape(pl.anchor_key)
+          << "\",\n";
+      out << "        \"offset_x\": " << pl.offset_x << ",\n";
+      out << "        \"offset_y\": " << pl.offset_y << ",\n";
+      out << "        \"anchor_width\": " << pl.anchor_width << ",\n";
+      out << "        \"anchor_height\": " << pl.anchor_height << ",\n";
+      out << "        \"target_width\": " << pl.target_width << ",\n";
+      out << "        \"target_height\": " << pl.target_height << ",\n";
+      out << "        \"cardinal_fallback\": " << pl.cardinal_fallback
+          << "\n";
+      out << "      },\n";
+    } else {
+      out << "      \"preferred_placement\": null,\n";
     }
     out << "      \"scale_preset\": \""
         << display_scale_preset_id(d.scale_preset) << "\",\n";
@@ -833,6 +873,10 @@ bool SettingsStore::record_seen_device(
             dup.preferred_position.has_value()) {
           existing.preferred_position = dup.preferred_position;
         }
+        if (!existing.preferred_placement.has_value() &&
+            dup.preferred_placement.has_value()) {
+          existing.preferred_placement = dup.preferred_placement;
+        }
         if (existing.serial.empty() && !dup.serial.empty()) {
           existing.serial = dup.serial;
         }
@@ -903,24 +947,131 @@ bool SettingsStore::record_seen_device(
   return true;
 }
 
+std::optional<std::size_t> SettingsStore::find_device_index(
+    const std::string& id, const std::string& serial) const {
+  const std::string clean_id = trim_ws(id);
+  const std::string clean_serial = trim_ws(serial);
+  if (!clean_id.empty()) {
+    for (std::size_t i = 0; i < prefs_.paired_devices.size(); ++i) {
+      if (prefs_.paired_devices[i].id == clean_id) {
+        return i;
+      }
+    }
+  }
+  const std::string canonical = canonical_device_id(clean_id, clean_serial);
+  if (!canonical.empty() && canonical != clean_id) {
+    for (std::size_t i = 0; i < prefs_.paired_devices.size(); ++i) {
+      if (prefs_.paired_devices[i].id == canonical) {
+        return i;
+      }
+    }
+  }
+  std::string lookup_serial = clean_serial;
+  if (lookup_serial.empty() && clean_id.rfind("usb:", 0) == 0 &&
+      !is_transient_device_id(clean_id)) {
+    lookup_serial = clean_id.substr(4);
+  }
+  if (!lookup_serial.empty()) {
+    const std::string target_lower = lower_ascii_copy(lookup_serial);
+    for (std::size_t i = 0; i < prefs_.paired_devices.size(); ++i) {
+      const std::string ex_serial = trim_ws(prefs_.paired_devices[i].serial);
+      if (!ex_serial.empty() && lower_ascii_copy(ex_serial) == target_lower) {
+        return i;
+      }
+    }
+  }
+  return std::nullopt;
+}
+
+void SettingsStore::deduplicate_loaded_devices() {
+  std::vector<PairedDevice> merged;
+  merged.reserve(prefs_.paired_devices.size());
+  for (auto& cand : prefs_.paired_devices) {
+    const std::string canonical = canonical_device_id(cand.id, cand.serial);
+    if (!canonical.empty()) {
+      cand.id = canonical;
+    }
+    bool found = false;
+    for (auto& existing : merged) {
+      if (matches_same_physical_device(existing, cand.id, cand.serial,
+                                       cand.default_name, cand.manufacturer)) {
+        if (is_transient_device_id(existing.id) &&
+            !is_transient_device_id(cand.id)) {
+          existing.id = cand.id;
+        }
+        if (existing.custom_name.empty() && !cand.custom_name.empty()) {
+          existing.custom_name = cand.custom_name;
+        }
+        if (PairedDevice::is_generic_name(existing.default_name) &&
+            !PairedDevice::is_generic_name(cand.default_name)) {
+          existing.default_name = cand.default_name;
+        }
+        if (existing.serial.empty() && !cand.serial.empty()) {
+          existing.serial = cand.serial;
+        }
+        if (existing.manufacturer.empty() && !cand.manufacturer.empty()) {
+          existing.manufacturer = cand.manufacturer;
+        }
+        if (existing.platform == deskmate::protocol::ClientPlatform::Unknown &&
+            cand.platform != deskmate::protocol::ClientPlatform::Unknown) {
+          existing.platform = cand.platform;
+        }
+        if (!existing.preferred_position.has_value() &&
+            cand.preferred_position.has_value()) {
+          existing.preferred_position = cand.preferred_position;
+        }
+        if (!existing.preferred_placement.has_value() &&
+            cand.preferred_placement.has_value()) {
+          existing.preferred_placement = cand.preferred_placement;
+        }
+        if (existing.scale_percent == 0 && cand.scale_percent > 0) {
+          existing.scale_percent = cand.scale_percent;
+        }
+        if (existing.scale_preset == DisplayScalePreset::Standard &&
+            cand.scale_preset != DisplayScalePreset::Standard) {
+          existing.scale_preset = cand.scale_preset;
+        }
+        if (existing.mirror_source_device_name.empty() &&
+            !cand.mirror_source_device_name.empty()) {
+          existing.mirror_source_device_name = cand.mirror_source_device_name;
+        }
+        if (cand.first_paired_epoch_s > 0 &&
+            (existing.first_paired_epoch_s == 0 ||
+             cand.first_paired_epoch_s < existing.first_paired_epoch_s)) {
+          existing.first_paired_epoch_s = cand.first_paired_epoch_s;
+        }
+        if (cand.last_connected_epoch_s > existing.last_connected_epoch_s) {
+          existing.last_connected_epoch_s = cand.last_connected_epoch_s;
+        }
+        if (!cand.allowed) {
+          existing.allowed = false;
+        }
+        found = true;
+        break;
+      }
+    }
+    if (!found) {
+      merged.push_back(std::move(cand));
+    }
+  }
+  prefs_.paired_devices = std::move(merged);
+}
+
 void SettingsStore::set_allowed(const std::string& id, bool allowed) {
-  for (auto& d : prefs_.paired_devices) {
-    if (d.id == id && d.allowed != allowed) {
+  if (const auto idx = find_device_index(id); idx.has_value()) {
+    auto& d = prefs_.paired_devices[*idx];
+    if (d.allowed != allowed) {
       d.allowed = allowed;
       save();
-      return;
     }
   }
 }
 
 void SettingsStore::rename(const std::string& id,
                            const std::string& custom_name) {
-  for (auto& d : prefs_.paired_devices) {
-    if (d.id == id) {
-      d.custom_name = trim_ws(custom_name);
-      save();
-      return;
-    }
+  if (const auto idx = find_device_index(id); idx.has_value()) {
+    prefs_.paired_devices[*idx].custom_name = trim_ws(custom_name);
+    save();
   }
 }
 
@@ -937,10 +1088,8 @@ void SettingsStore::remove(const std::string& id) {
 }
 
 bool SettingsStore::is_allowed(const std::string& id) const {
-  for (const auto& d : prefs_.paired_devices) {
-    if (d.id == id) {
-      return d.allowed;
-    }
+  if (const auto idx = find_device_index(id); idx.has_value()) {
+    return prefs_.paired_devices[*idx].allowed;
   }
   return true;
 }
@@ -955,93 +1104,110 @@ std::vector<std::string> SettingsStore::blocked_device_ids() const {
   return out;
 }
 
-std::string SettingsStore::display_name_for(const std::string& id) const {
-  for (const auto& d : prefs_.paired_devices) {
-    if (d.id == id) {
-      return d.display_name();
-    }
+std::string SettingsStore::display_name_for(
+    const std::string& id, const std::string& serial) const {
+  if (const auto idx = find_device_index(id, serial); idx.has_value()) {
+    return prefs_.paired_devices[*idx].display_name();
   }
   return {};
 }
 
 std::optional<DisplayPosition> SettingsStore::preferred_position_for(
-    const std::string& id) const {
-  for (const auto& d : prefs_.paired_devices) {
-    if (d.id == id) {
-      return d.preferred_position;
-    }
+    const std::string& id, const std::string& serial) const {
+  if (const auto idx = find_device_index(id, serial); idx.has_value()) {
+    return prefs_.paired_devices[*idx].preferred_position;
   }
   return std::nullopt;
 }
 
 void SettingsStore::set_preferred_position(
-    const std::string& id, std::optional<DisplayPosition> pos) {
-  for (auto& d : prefs_.paired_devices) {
-    if (d.id == id && d.preferred_position != pos) {
+    const std::string& id, std::optional<DisplayPosition> pos,
+    const std::string& serial) {
+  if (const auto idx = find_device_index(id, serial); idx.has_value()) {
+    auto& d = prefs_.paired_devices[*idx];
+    if (d.preferred_position != pos) {
       d.preferred_position = pos;
       save();
-      return;
+    }
+  }
+}
+
+std::optional<SavedDisplayPlacement> SettingsStore::preferred_placement_for(
+    const std::string& id, const std::string& serial) const {
+  if (const auto idx = find_device_index(id, serial); idx.has_value()) {
+    return prefs_.paired_devices[*idx].preferred_placement;
+  }
+  return std::nullopt;
+}
+
+void SettingsStore::set_preferred_placement(
+    const std::string& id, std::optional<SavedDisplayPlacement> placement,
+    const std::string& serial) {
+  if (const auto idx = find_device_index(id, serial); idx.has_value()) {
+    auto& d = prefs_.paired_devices[*idx];
+    if (d.preferred_placement != placement) {
+      d.preferred_placement = std::move(placement);
+      save();
     }
   }
 }
 
 DisplayScalePreset SettingsStore::scale_preset_for(
-    const std::string& id) const {
-  for (const auto& d : prefs_.paired_devices) {
-    if (d.id == id) {
-      return d.scale_preset;
-    }
+    const std::string& id, const std::string& serial) const {
+  if (const auto idx = find_device_index(id, serial); idx.has_value()) {
+    return prefs_.paired_devices[*idx].scale_preset;
   }
   return DisplayScalePreset::Standard;
 }
 
 void SettingsStore::set_scale_preset(const std::string& id,
-                                     DisplayScalePreset preset) {
-  for (auto& d : prefs_.paired_devices) {
-    if (d.id == id && d.scale_preset != preset) {
+                                     DisplayScalePreset preset,
+                                     const std::string& serial) {
+  if (const auto idx = find_device_index(id, serial); idx.has_value()) {
+    auto& d = prefs_.paired_devices[*idx];
+    if (d.scale_preset != preset) {
       d.scale_preset = preset;
       save();
-      return;
     }
   }
 }
 
-int SettingsStore::scale_percent_for(const std::string& id) const {
-  for (const auto& d : prefs_.paired_devices) {
-    if (d.id == id) {
-      return d.scale_percent;
-    }
+int SettingsStore::scale_percent_for(const std::string& id,
+                                     const std::string& serial) const {
+  if (const auto idx = find_device_index(id, serial); idx.has_value()) {
+    return prefs_.paired_devices[*idx].scale_percent;
   }
   return 0;
 }
 
-void SettingsStore::set_scale_percent(const std::string& id, int percent) {
+void SettingsStore::set_scale_percent(const std::string& id, int percent,
+                                      const std::string& serial) {
   const int norm = normalize_dpi_scale_percent(percent);
-  for (auto& d : prefs_.paired_devices) {
-    if (d.id == id && d.scale_percent != norm) {
+  if (const auto idx = find_device_index(id, serial); idx.has_value()) {
+    auto& d = prefs_.paired_devices[*idx];
+    if (d.scale_percent != norm) {
       d.scale_percent = norm;
       save();
-      return;
     }
   }
 }
 
-std::string SettingsStore::mirror_source_for(const std::string& id) const {
-  for (const auto& d : prefs_.paired_devices) {
-    if (d.id == id) {
-      return d.mirror_source_device_name;
-    }
+std::string SettingsStore::mirror_source_for(
+    const std::string& id, const std::string& serial) const {
+  if (const auto idx = find_device_index(id, serial); idx.has_value()) {
+    return prefs_.paired_devices[*idx].mirror_source_device_name;
   }
   return {};
 }
 
 void SettingsStore::set_mirror_source(const std::string& id,
-                                      const std::string& device_name) {
-  for (auto& d : prefs_.paired_devices) {
-    if (d.id == id && d.mirror_source_device_name != device_name) {
+                                      const std::string& device_name,
+                                      const std::string& serial) {
+  if (const auto idx = find_device_index(id, serial); idx.has_value()) {
+    auto& d = prefs_.paired_devices[*idx];
+    if (d.mirror_source_device_name != device_name) {
       d.mirror_source_device_name = device_name;
       save();
-      return;
     }
   }
 }

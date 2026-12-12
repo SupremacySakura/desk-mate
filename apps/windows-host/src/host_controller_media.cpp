@@ -711,11 +711,16 @@ bool HostController::has_physical_monitor_locked() const {
 }
 
 DisplayPosition HostController::default_position_for_new_channel_locked(
-    const std::string& device_id) const {
-  if (!device_id.empty()) {
-    if (const auto pref = store_.preferred_position_for(device_id);
+    const std::string& device_id, const std::string& serial) const {
+  if (!device_id.empty() || !serial.empty()) {
+    if (const auto pref = store_.preferred_position_for(device_id, serial);
         pref.has_value()) {
       return *pref;
+    }
+    if (const auto pl = store_.preferred_placement_for(device_id, serial);
+        pl.has_value()) {
+      return static_cast<DisplayPosition>(
+          std::clamp(pl->cardinal_fallback, 0, 3));
     }
   }
   std::unordered_set<int> used;
@@ -735,29 +740,135 @@ DisplayPosition HostController::default_position_for_new_channel_locked(
 }
 
 void HostController::rearrange_monitors() {
-  std::vector<std::pair<std::uintptr_t, int>> placements;
+  std::vector<MonitorPlacement> full_layout;
+  std::unordered_map<std::uint64_t, std::pair<int, int>> expected_origins;
+  bool needs_apply = false;
   {
     std::lock_guard lock(mutex_);
+    refresh_monitors_locked();
+
+    std::unordered_map<std::uintptr_t, std::shared_ptr<LinkChannel>>
+        extended_by_handle;
+    std::vector<std::shared_ptr<LinkChannel>> extended_channels;
     for (const auto& [id, ch] : channels_) {
       (void)id;
-      if (ch->monitor_handle != 0 &&
-          ch->capture_work_mode !=
+      if (ch->capture_work_mode !=
               deskmate::protocol::WorkMode::MirrorDisplay &&
           ch->capture_work_mode !=
               deskmate::protocol::WorkMode::DrawingTablet) {
-        placements.emplace_back(ch->monitor_handle,
-                                static_cast<int>(ch->position));
+        const MonitorInfo* matched = find_monitor_by_identity(
+            monitors_, ch->monitor_adapter_low, ch->monitor_adapter_high,
+            ch->monitor_target_id, ch->monitor_device_name, ch->monitor_handle);
+        if (matched != nullptr && !matched->primary) {
+          ch->monitor_handle = matched->handle;
+          ch->monitor_device_name = matched->name;
+          ch->monitor_display_id = matched->display_id;
+          ch->monitor_adapter_low = matched->adapter_low;
+          ch->monitor_adapter_high = matched->adapter_high;
+          ch->monitor_target_id = matched->target_id;
+          extended_by_handle[matched->handle] = ch;
+          extended_channels.push_back(ch);
+        }
+      }
+    }
+
+    if (!extended_channels.empty()) {
+      std::sort(extended_channels.begin(), extended_channels.end(),
+                [](const auto& a, const auto& b) {
+                  return a->link_id < b->link_id;
+                });
+
+      std::vector<TopologyDisplayItem> fixed_displays;
+      fixed_displays.reserve(monitors_.size());
+      for (const auto& m : monitors_) {
+        if (extended_by_handle.count(m.handle) != 0) {
+          continue;
+        }
+        TopologyDisplayItem item;
+        item.id = m.display_id;
+        item.handle = m.handle;
+        item.device_name = m.name;
+        item.anchor_key = make_monitor_anchor_key(
+            m.primary, m.adapter_low, m.adapter_high, m.target_id, m.name);
+        item.x = static_cast<double>(m.left);
+        item.y = static_cast<double>(m.top);
+        item.width = static_cast<double>(m.width);
+        item.height = static_cast<double>(m.height);
+        item.is_primary = m.primary;
+        item.is_virtual = m.is_virtual;
+        fixed_displays.push_back(std::move(item));
+      }
+
+      std::vector<VirtualPlacementRequest> requests;
+      requests.reserve(extended_channels.size());
+      for (const auto& ch : extended_channels) {
+        const MonitorInfo* matched = find_monitor_by_identity(
+            monitors_, ch->monitor_adapter_low, ch->monitor_adapter_high,
+            ch->monitor_target_id, ch->monitor_device_name, ch->monitor_handle);
+        if (matched == nullptr) {
+          continue;
+        }
+        VirtualPlacementRequest req;
+        req.display_id = matched->display_id;
+        req.handle = matched->handle;
+        req.device_name = matched->name;
+        req.width = static_cast<double>(matched->width);
+        req.height = static_cast<double>(matched->height);
+        req.cardinal_position = static_cast<int>(ch->position);
+        req.saved_placement = ch->saved_placement;
+        requests.push_back(std::move(req));
+      }
+
+      const auto resolved =
+          resolve_virtual_placements(fixed_displays, requests);
+      for (const auto& fd : fixed_displays) {
+        MonitorPlacement mp;
+        mp.handle = fd.handle;
+        mp.device_name = fd.device_name;
+        mp.left = static_cast<int>(std::lround(fd.x));
+        mp.top = static_cast<int>(std::lround(fd.y));
+        mp.primary = fd.is_primary;
+        full_layout.push_back(std::move(mp));
+      }
+      for (const auto& rp : resolved) {
+        const int rx = static_cast<int>(std::lround(rp.x));
+        const int ry = static_cast<int>(std::lround(rp.y));
+        MonitorPlacement mp;
+        mp.handle = rp.handle;
+        mp.device_name = rp.device_name;
+        mp.left = rx;
+        mp.top = ry;
+        mp.primary = false;
+        full_layout.push_back(std::move(mp));
+        if (auto it = extended_by_handle.find(rp.handle);
+            it != extended_by_handle.end()) {
+          expected_origins[it->second->link_id] = {rx, ry};
+        }
+        for (const auto& m : monitors_) {
+          if (m.handle == rp.handle) {
+            if (std::abs(m.left - rx) > 1 || std::abs(m.top - ry) > 1) {
+              needs_apply = true;
+            }
+            break;
+          }
+        }
+      }
+
+      const auto now = std::chrono::steady_clock::now();
+      suppress_layout_capture_until_ = now + std::chrono::milliseconds(1500);
+      if (needs_apply) {
+        layout_verify_until_ = now + std::chrono::milliseconds(1500);
+        layout_reapply_attempted_ = false;
       }
     }
   }
-  if (!placements.empty()) {
-    (void)arrange_extended_monitors(placements);
+  if (!full_layout.empty() && needs_apply) {
+    (void)apply_monitor_layout(full_layout);
   }
   {
     std::lock_guard lock(mutex_);
     refresh_monitors_locked();
     for (auto& [id, ch] : channels_) {
-      (void)id;
       const bool mirror_or_tablet =
           ch->capture_work_mode ==
               deskmate::protocol::WorkMode::MirrorDisplay ||
@@ -776,6 +887,14 @@ void HostController::rearrange_monitors() {
         ch->monitor_adapter_low = matched->adapter_low;
         ch->monitor_adapter_high = matched->adapter_high;
         ch->monitor_target_id = matched->target_id;
+        if (!mirror_or_tablet) {
+          if (auto it = expected_origins.find(id);
+              it != expected_origins.end()) {
+            ch->last_applied_origin = it->second;
+          } else {
+            ch->last_applied_origin = {matched->left, matched->top};
+          }
+        }
         if (ch->injector != nullptr) {
           std::lock_guard ilock(ch->injector_mutex);
           ch->injector->set_target(InjectorTarget{

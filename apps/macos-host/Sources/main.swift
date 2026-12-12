@@ -157,6 +157,8 @@ final class AppController: NSObject, NSApplicationDelegate {
     var keyframeTimer: Timer?
     var momentumTimer: DispatchSourceTimer?
     var wakeDebounceWorkItem: DispatchWorkItem?
+    var layoutVerifyWorkItem: DispatchWorkItem?
+    var suppressExternalLayoutCaptureUntil: TimeInterval = 0
     var clipboardToastDismissWorkItem: DispatchWorkItem?
     var systemSleeping = false
     var activityToken: NSObjectProtocol?
@@ -248,7 +250,9 @@ final class AppController: NSObject, NSApplicationDelegate {
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            self?.syncWindow()
+            Task { @MainActor in
+                self?.handleExternalDisplayParametersChanged()
+            }
         }
 
         startTimer()

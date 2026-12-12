@@ -337,17 +337,22 @@ void HostController::discovery_loop() {
             ch->key = final_key;
             ch->identity = resolved_id;
             ch->device_id = final_dev_id;
-            const std::string stored = store_.display_name_for(final_dev_id);
+            const std::string stored =
+                store_.display_name_for(final_dev_id, resolved_id.serial);
             ch->device_name = !stored.empty()
                                   ? stored
                                   : deskmate::platform::aoa_display_name(
                                         resolved_id);
-            ch->position =
-                default_position_for_new_channel_locked(final_dev_id);
-            ch->scale_preset = store_.scale_preset_for(final_dev_id);
-            ch->scale_percent = store_.scale_percent_for(final_dev_id);
+            ch->position = default_position_for_new_channel_locked(
+                final_dev_id, resolved_id.serial);
+            ch->saved_placement =
+                store_.preferred_placement_for(final_dev_id, resolved_id.serial);
+            ch->scale_preset =
+                store_.scale_preset_for(final_dev_id, resolved_id.serial);
+            ch->scale_percent =
+                store_.scale_percent_for(final_dev_id, resolved_id.serial);
             ch->mirror_source_device_name =
-                store_.mirror_source_for(final_dev_id);
+                store_.mirror_source_for(final_dev_id, resolved_id.serial);
             ch->last_metric_time = std::chrono::steady_clock::now();
 
             store_.record_seen_device(final_dev_id, ch->device_name,

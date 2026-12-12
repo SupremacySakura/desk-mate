@@ -24,9 +24,9 @@ extension AppController {
         return list
     }
 
-    func defaultPositionForNewChannel(deviceID: String?) -> DisplayPosition {
+    func defaultPositionForNewChannel(deviceID: String?, serial: String = "") -> DisplayPosition {
         if let deviceID, !deviceID.isEmpty,
-           let preferred = pairedStore.preferredPosition(for: deviceID) {
+           let preferred = pairedStore.preferredPosition(for: deviceID, serial: serial) {
             return preferred
         }
         let occupied = Set(channels.values.map(\.position))
@@ -41,12 +41,15 @@ extension AppController {
         if let existing = channels[linkID] {
             return existing
         }
-        let pos = defaultPositionForNewChannel(deviceID: hint?.deviceId)
+        let pos = defaultPositionForNewChannel(deviceID: hint?.deviceId, serial: hint?.deviceSerial ?? "")
         let channel = DeviceChannel(
             linkID: linkID,
             position: pos,
             inputEngine: InputInjector.makeEngine(mode: touchInputMode)
         )
+        if let devID = hint?.deviceId, !devID.isEmpty {
+            channel.savedPlacement = pairedStore.preferredPlacement(for: devID, serial: hint?.deviceSerial ?? "")
+        }
         if let hint {
             applySnapshot(hint, to: channel)
         }
@@ -101,22 +104,29 @@ extension AppController {
                 }
                 onlineDeviceIDs.insert(snap.deviceId)
             }
-            channel.deviceName = pairedStore.displayName(for: snap.deviceId) ??
+            channel.deviceName = pairedStore.displayName(for: snap.deviceId, serial: snap.deviceSerial) ??
                 (snap.deviceName.isEmpty ? "桌伴副屏设备" : snap.deviceName)
             if isNewDevice {
-                channel.scalePreset = pairedStore.preferredScalePreset(for: snap.deviceId)
-                channel.mirrorSourceDisplayID = pairedStore.mirrorSourceDisplayID(for: snap.deviceId)
+                channel.scalePreset = pairedStore.preferredScalePreset(for: snap.deviceId, serial: snap.deviceSerial)
+                channel.mirrorSourceDisplayID = pairedStore.mirrorSourceDisplayID(for: snap.deviceId, serial: snap.deviceSerial)
                 if channel.displaySession != nil, channel.scalePreset != .standard {
                     let linkID = channel.linkID
                     let preset = channel.scalePreset
                     Task { @MainActor in self.setScalePreset(preset, for: linkID) }
                 }
-                if let preferred = pairedStore.preferredPosition(for: snap.deviceId),
-                   channel.position != preferred {
+                let savedPlacement = pairedStore.preferredPlacement(for: snap.deviceId, serial: snap.deviceSerial)
+                let preferred = pairedStore.preferredPosition(for: snap.deviceId, serial: snap.deviceSerial)
+                var layoutChanged = false
+                if channel.savedPlacement != savedPlacement {
+                    channel.savedPlacement = savedPlacement
+                    layoutChanged = true
+                }
+                if let preferred, channel.position != preferred {
                     channel.position = preferred
-                    if channel.displaySession?.info.createdByUs == true {
-                        Task { @MainActor in await self.rearrangeAllVirtualDisplays() }
-                    }
+                    layoutChanged = true
+                }
+                if layoutChanged && channel.displaySession?.info.createdByUs == true {
+                    Task { @MainActor in await self.rearrangeAllVirtualDisplays() }
                 }
             }
         }
