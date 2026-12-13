@@ -192,6 +192,8 @@ void start_session(const std::shared_ptr<DeviceLink> &link) {
                      session_config.scheduler.max_oldest_unsent_frame_age_ns));
   }
   session_config.limits.video_fragment_payload = kVideoFragmentPayload;
+  const bool allow_hdr10_p010 = (bridge->config.prefer_hevc != 0 &&
+                                 bridge->config.supports_hdr10_p010 != 0);
   if (bridge->config.prefer_hevc != 0) {
     session_config.capabilities.encoders = {
         deskmate::protocol::VideoEncoder::Hevc,
@@ -200,8 +202,14 @@ void start_session(const std::shared_ptr<DeviceLink> &link) {
     session_config.capabilities.encoders = {
         deskmate::protocol::VideoEncoder::H264};
   }
-  session_config.capabilities.pixel_formats = {
-      deskmate::protocol::PixelFormat::Nv12};
+  if (allow_hdr10_p010) {
+    session_config.capabilities.pixel_formats = {
+        deskmate::protocol::PixelFormat::P010,
+        deskmate::protocol::PixelFormat::Nv12};
+  } else {
+    session_config.capabilities.pixel_formats = {
+        deskmate::protocol::PixelFormat::Nv12};
+  }
   const auto width = static_cast<std::uint16_t>(bridge->config.width);
   const auto height = static_cast<std::uint16_t>(bridge->config.height);
   const auto target_hz = static_cast<std::uint16_t>(
@@ -228,6 +236,13 @@ void start_session(const std::shared_ptr<DeviceLink> &link) {
     std::lock_guard lock(bridge->host_identity_mutex);
     session_config.host_capabilities = bridge->host_capabilities;
   }
+  if (allow_hdr10_p010) {
+    session_config.host_capabilities.input_capabilities |=
+        deskmate::protocol::kInputCapHdr10;
+  } else {
+    session_config.host_capabilities.input_capabilities &=
+        static_cast<std::uint16_t>(~deskmate::protocol::kInputCapHdr10);
+  }
   auto session = std::make_unique<deskmate::protocol::HostSession>(
       *link->io, *link->clock, session_config, link->boundary.get());
   session->set_mirror_available(bridge->mirror_available.load());
@@ -242,6 +257,8 @@ void start_session(const std::shared_ptr<DeviceLink> &link) {
   link->negotiated_height.store(0);
   link->negotiated_refresh_hz.store(0);
   link->negotiated_codec.store(0);
+  link->negotiated_pixel_format.store(0);
+  link->cached_dynamic_range_mode.store(0, std::memory_order_relaxed);
   link->max_supported_refresh_hz.store(0);
   link->next_config_id = session_config.initial_config_id;
   link->keyframe_request_id.store(0);
@@ -269,6 +286,8 @@ void teardown_link(const std::shared_ptr<DeviceLink> &link) {
     link->negotiated_height.store(0);
     link->negotiated_refresh_hz.store(0);
     link->negotiated_codec.store(0);
+    link->negotiated_pixel_format.store(0);
+    link->cached_dynamic_range_mode.store(0, std::memory_order_relaxed);
     link->max_supported_refresh_hz.store(0);
     link->pending_capture_intent = -1;
     link->pending_input_intent = -1;
@@ -578,6 +597,8 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
                           deskmate::protocol::VideoEncoder::Hevc
                       ? 2
                       : 1);
+              link->negotiated_pixel_format.store(
+                  static_cast<std::int32_t>(stream->profile.pixel_format));
               std::uint16_t max_raw_hz = stream->profile.resolution.refresh_hz;
               double max_fps =
                   deskmate::protocol::decode_refresh_hz(max_raw_hz);
@@ -606,6 +627,10 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
                       << stream->profile.resolution.height << "@"
                       << deskmate::protocol::format_refresh_hz(
                              stream->profile.resolution.refresh_hz);
+              if (stream->profile.pixel_format ==
+                  deskmate::protocol::PixelFormat::P010) {
+                summary << " 10bit";
+              }
               snap_negotiated = summary.str();
             }
             link->pending_video_bytes.store(
@@ -632,6 +657,9 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
             const auto color_profile = link->session->color_profile();
             link->cached_color_profile_mode.store(
                 static_cast<std::int32_t>(color_profile.color_mode),
+                std::memory_order_relaxed);
+            link->cached_dynamic_range_mode.store(
+                static_cast<std::int32_t>(color_profile.dynamic_range_mode),
                 std::memory_order_relaxed);
             link->cached_color_profile_revision.store(
                 link->session->color_profile_revision(),
@@ -921,6 +949,8 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
         link->negotiated_height.store(0);
         link->negotiated_refresh_hz.store(0);
         link->negotiated_codec.store(0);
+        link->negotiated_pixel_format.store(0);
+        link->cached_dynamic_range_mode.store(0, std::memory_order_relaxed);
         link->max_supported_refresh_hz.store(0);
         link->pending_capture_intent = -1;
         link->pending_input_intent = -1;

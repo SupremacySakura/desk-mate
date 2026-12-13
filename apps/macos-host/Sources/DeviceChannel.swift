@@ -7,6 +7,8 @@ struct BridgeLinkSnapshot: Decodable {
     let running: Bool
     let negotiated: String
     let negotiatedRefreshRaw: Int32?
+    let negotiatedPixelFormat: Int32?
+    let dynamicRangeMode: Int32?
     let inputEnabled: Bool
     let framesSubmitted: UInt64
     let framesSent: UInt64
@@ -108,8 +110,18 @@ final class DeviceChannel {
     var qualityPreset: StreamQualityPreset = .standard
     var maxBitrateMbps: Int = 0
     var lastQualityRevision: UInt64 = 0
+    var negotiatedPixelFormat: StreamPixelFormat = .nv12
     var colorProfileMode: ColorProfileMode = .auto
+    var requestedDynamicRangeMode: DynamicRangeMode = .sdr8Bit
     var effectiveColorSpace: EffectiveColorSpace = .bt709
+    var resolvedColorConfig: ResolvedStreamColorConfig = ResolvedStreamColorConfig.resolve(
+        codec: "hevc",
+        negotiatedPixelFormat: .nv12,
+        requestedColorMode: .auto,
+        requestedDynamicRange: .sdr8Bit,
+        sourceIsWideGamut: false,
+        sourceSupportsEDR: false
+    )
     var lastColorProfileRevision: UInt64 = 0
     var micEnabled: Bool = false
     var micMuted: Bool = false
@@ -120,6 +132,7 @@ final class DeviceChannel {
     var displaySession: DisplaySession? = nil
     var capture: CapturePipeline? = nil
     var activeCaptureFrameRate: Double = 0
+    var activeCapturePixelFormat: StreamPixelFormat = .nv12
     var lastBridgeLinkSnapshot: BridgeLinkSnapshot? = nil
     var destroyDisplayTask: Task<Void, Never>? = nil
     var captureStopTask: Task<Void, Never>? = nil

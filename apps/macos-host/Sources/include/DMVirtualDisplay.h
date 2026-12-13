@@ -21,6 +21,8 @@ NS_ASSUME_NONNULL_BEGIN
                                                     name:(NSString *)name
                                                serialNum:(uint32_t)serialNum;
 
++ (NSDictionary<NSString *, id> *)probeEDRCapability;
+
 - (NSDictionary<NSString *, id> *)applyAndSelectHiDPIMode;
 - (NSDictionary<NSString *, id> *)selectHiDPIModeWithLogicalWidth:(uint32_t)logicalWidth
                                                     logicalHeight:(uint32_t)logicalHeight

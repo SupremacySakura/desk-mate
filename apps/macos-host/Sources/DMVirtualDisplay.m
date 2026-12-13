@@ -170,6 +170,52 @@ static BOOL DMAnyBackingScale2Mode(uint32_t displayID) {
     double _refreshRate;
 }
 
++ (NSDictionary<NSString *, id> *)probeEDRCapability {
+    Class descriptorClass = NSClassFromString(@"CGVirtualDisplayDescriptor");
+    Class settingsClass = NSClassFromString(@"CGVirtualDisplaySettings");
+    if (descriptorClass == Nil || settingsClass == Nil) {
+        return @{
+            @"available": @NO,
+            @"descriptorHasEDRSelector": @NO,
+            @"settingsHasEDRSelector": @NO,
+            @"matchedSelectors": @[],
+        };
+    }
+
+    NSArray<NSString *> *candidateSelectors = @[
+        @"setExtendedDynamicRange:",
+        @"setSupportsHDR:",
+        @"setHdr:",
+        @"setEnableHDR:",
+        @"setMaxEDRValue:",
+    ];
+    NSMutableArray<NSString *> *matched = [NSMutableArray array];
+    BOOL descriptorHasEDR = NO;
+    BOOL settingsHasEDR = NO;
+
+    for (NSString *selectorName in candidateSelectors) {
+        SEL sel = NSSelectorFromString(selectorName);
+        if (sel == NULL) {
+            continue;
+        }
+        if ([descriptorClass instancesRespondToSelector:sel]) {
+            descriptorHasEDR = YES;
+            [matched addObject:[NSString stringWithFormat:@"CGVirtualDisplayDescriptor.%@", selectorName]];
+        }
+        if ([settingsClass instancesRespondToSelector:sel]) {
+            settingsHasEDR = YES;
+            [matched addObject:[NSString stringWithFormat:@"CGVirtualDisplaySettings.%@", selectorName]];
+        }
+    }
+
+    return @{
+        @"available": @(descriptorHasEDR || settingsHasEDR),
+        @"descriptorHasEDRSelector": @(descriptorHasEDR),
+        @"settingsHasEDRSelector": @(settingsHasEDR),
+        @"matchedSelectors": matched,
+    };
+}
+
 + (NSDictionary<NSString *, id> *)createWithLogicalWidth:(uint32_t)logicalWidth
                                            logicalHeight:(uint32_t)logicalHeight
                                                    scale:(uint32_t)scale

@@ -350,12 +350,14 @@ struct DeviceLink : public std::enable_shared_from_this<DeviceLink> {
   std::atomic<std::int32_t> negotiated_height{0};
   std::atomic<std::int32_t> negotiated_refresh_hz{0};
   std::atomic<std::int32_t> negotiated_codec{0};
+  std::atomic<std::int32_t> negotiated_pixel_format{0};
   std::atomic<std::int32_t> max_supported_refresh_hz{0};
   std::atomic<std::int32_t> cached_work_mode{1};
   std::atomic<std::int32_t> cached_quality_preset{0};
   std::atomic<std::int32_t> cached_max_bitrate_mbps{0};
   std::atomic<std::uint64_t> cached_quality_revision{0};
   std::atomic<std::int32_t> cached_color_profile_mode{0};
+  std::atomic<std::int32_t> cached_dynamic_range_mode{0};
   std::atomic<std::uint64_t> cached_color_profile_revision{0};
   std::atomic<bool> mic_enabled{false};
   std::atomic<bool> mic_muted{false};

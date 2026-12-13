@@ -1,0 +1,231 @@
+import CoreMedia
+import CoreVideo
+import Foundation
+
+private func expect(_ condition: @autoclosure () -> Bool, _ message: String) {
+    if !condition() {
+        FileHandle.standardError.write(Data("FAIL: \(message)\n".utf8))
+        exit(1)
+    }
+}
+
+private func testColorAndDynamicRangeResolutionMatrix() {
+    // 1. Default 8-bit NV12 + Sdr8Bit -> no fallback flag.
+    let nv12Sdr = ResolvedStreamColorConfig.resolve(
+        codec: "hevc",
+        negotiatedPixelFormat: .nv12,
+        requestedColorMode: .auto,
+        requestedDynamicRange: .sdr8Bit,
+        sourceIsWideGamut: true,
+        sourceSupportsEDR: true
+    )
+    expect(nv12Sdr.pixelFormat == .nv12 && nv12Sdr.effectiveDynamicRange == .sdr8Bit &&
+           nv12Sdr.effectiveColorSpace == .displayP3 && !nv12Sdr.fallback8Bit,
+           "NV12 + Sdr8Bit should stay 8-bit Display P3 without fallback8Bit")
+
+    // 2. H.264 requesting 10-bit or HDR10 PQ -> forced 8-bit fallback with fallback8Bit = true.
+    let h264Hdr = ResolvedStreamColorConfig.resolve(
+        codec: "h264",
+        negotiatedPixelFormat: .p010,
+        requestedColorMode: .displayP3,
+        requestedDynamicRange: .hdr10Pq,
+        sourceIsWideGamut: true,
+        sourceSupportsEDR: true
+    )
+    expect(h264Hdr.pixelFormat == .nv12 && h264Hdr.effectiveDynamicRange == .sdr8Bit && h264Hdr.fallback8Bit,
+           "H.264 requesting HDR10 must fall back to 8-bit NV12 with fallback8Bit=true")
+
+    // 3. HEVC + NV12 negotiated requesting Sdr10Bit -> forced 8-bit fallback with fallback8Bit = true.
+    let hevcNv12Req10 = ResolvedStreamColorConfig.resolve(
+        codec: "hevc",
+        negotiatedPixelFormat: .nv12,
+        requestedColorMode: .standardSrgb,
+        requestedDynamicRange: .sdr10Bit,
+        sourceIsWideGamut: false,
+        sourceSupportsEDR: false
+    )
+    expect(hevcNv12Req10.pixelFormat == .nv12 && hevcNv12Req10.effectiveDynamicRange == .sdr8Bit &&
+           hevcNv12Req10.effectiveColorSpace == .bt709 && hevcNv12Req10.fallback8Bit,
+           "HEVC with NV12 requesting 10-bit SDR must report fallback8Bit=true")
+
+    // 4. HEVC + P010 requesting Sdr10Bit -> stays P010 Sdr10Bit, fallback8Bit = false.
+    let p010Sdr10 = ResolvedStreamColorConfig.resolve(
+        codec: "hevc",
+        negotiatedPixelFormat: .p010,
+        requestedColorMode: .displayP3,
+        requestedDynamicRange: .sdr10Bit,
+        sourceIsWideGamut: true,
+        sourceSupportsEDR: false
+    )
+    expect(p010Sdr10.pixelFormat == .p010 && p010Sdr10.effectiveDynamicRange == .sdr10Bit &&
+           p010Sdr10.effectiveColorSpace == .displayP3 && !p010Sdr10.fallback8Bit &&
+           p010Sdr10.diagnosticLabel.contains("10-bit SDR"),
+           "HEVC + P010 + Sdr10Bit must resolve to 10-bit SDR P3 without 8-bit fallback")
+
+    // 5. HEVC + P010 requesting Hdr10Pq on non-EDR virtual display -> smooth downgrade to Sdr10Bit (still P010, fallback8Bit = false).
+    let p010NonEdr = ResolvedStreamColorConfig.resolve(
+        codec: "hevc",
+        negotiatedPixelFormat: .p010,
+        requestedColorMode: .auto,
+        requestedDynamicRange: .hdr10Pq,
+        sourceIsWideGamut: true,
+        sourceSupportsEDR: false
+    )
+    expect(p010NonEdr.pixelFormat == .p010 && p010NonEdr.effectiveDynamicRange == .sdr10Bit &&
+           !p010NonEdr.fallback8Bit && p010NonEdr.diagnosticLabel.contains("10-bit SDR"),
+           "Non-EDR display requesting HDR10 PQ on P010 must smoothly downgrade to 10-bit SDR")
+
+    // 6. HEVC + P010 requesting Hdr10Pq on EDR display -> true HDR10 PQ.
+    let p010Hdr = ResolvedStreamColorConfig.resolve(
+        codec: "hevc",
+        negotiatedPixelFormat: .p010,
+        requestedColorMode: .auto,
+        requestedDynamicRange: .hdr10Pq,
+        sourceIsWideGamut: true,
+        sourceSupportsEDR: true
+    )
+    expect(p010Hdr.pixelFormat == .p010 && p010Hdr.effectiveDynamicRange == .hdr10Pq &&
+           !p010Hdr.fallback8Bit && p010Hdr.diagnosticLabel.contains("HDR10"),
+           "EDR display requesting HDR10 PQ on P010 must resolve to true HDR10 PQ")
+
+    // 7. Runtime Main10 fallback helper must convert P010 config into NV12 Sdr8Bit with fallback8Bit = true.
+    let fallback = CapturePipeline.makeFallback8BitConfig(from: p010Hdr)
+    expect(fallback.pixelFormat == .nv12 && fallback.effectiveDynamicRange == .sdr8Bit &&
+           fallback.fallback8Bit && fallback.diagnosticLabel.contains("8-bit"),
+           "makeFallback8BitConfig must produce NV12 Sdr8Bit with fallback8Bit=true")
+
+    print("PASS ResolvedStreamColorConfig matrix and fallback helper")
+}
+
+private func testP010BitrateBoostAndCap() {
+    let nv12Bps = VideoEncoderCore.computeTargetBitRate(
+        width: 1920,
+        height: 1080,
+        frameRate: 60.0,
+        codec: "hevc",
+        qualityPreset: .standard,
+        maxBitrateMbps: 0,
+        pixelFormat: .nv12
+    )
+    let p010Bps = VideoEncoderCore.computeTargetBitRate(
+        width: 1920,
+        height: 1080,
+        frameRate: 60.0,
+        codec: "hevc",
+        qualityPreset: .standard,
+        maxBitrateMbps: 0,
+        pixelFormat: .p010
+    )
+    expect(p010Bps > nv12Bps && p010Bps <= 45_000_000,
+           "P010 bitrate (\(p010Bps)) must exceed NV12 (\(nv12Bps)) while respecting 45 Mbps standard auto cap")
+
+    let highResP010Bps = VideoEncoderCore.computeTargetBitRate(
+        width: 3840,
+        height: 2160,
+        frameRate: 120.0,
+        codec: "hevc",
+        qualityPreset: .textSharp,
+        maxBitrateMbps: 0,
+        pixelFormat: .p010
+    )
+    expect(highResP010Bps == 75_000_000,
+           "High-res textSharp P010 auto bitrate must clamp at 75 Mbps cap (got \(highResP010Bps))")
+
+    print("PASS P010 bitrate boost and auto cap guard")
+}
+
+private func testVirtualDisplaySafeEDRProbe() {
+    let supported = DMVirtualDisplaySession.probeEDRCapability()
+    print("INFO DMVirtualDisplaySession.probeEDRCapability() = \(supported)")
+    print("PASS DMVirtualDisplaySession safe EDR probe (no crash)")
+}
+
+private func testHardwareMain10ProbeAndEncodeSmoke() {
+    let firstProbe = VideoEncoderCore.supportsHardwareMain10()
+    let secondProbe = VideoEncoderCore.supportsHardwareMain10()
+    expect(firstProbe == secondProbe, "supportsHardwareMain10() cached result must be deterministic")
+    print("INFO VideoEncoderCore.supportsHardwareMain10() = \(firstProbe)")
+
+    guard firstProbe else {
+        print("PASS hardware Main10 probe returned false on this host (software fallback strictly disabled)")
+        return
+    }
+
+    let semaphore = DispatchSemaphore(value: 0)
+    var receivedFrame: EncodedFrame?
+    var failureMessage: String?
+
+    do {
+        let encoder = try VideoEncoderCore(
+            codec: "hevc",
+            width: 320,
+            height: 180,
+            frameRate: 60.0,
+            qualityPreset: .standard,
+            maxBitrateMbps: 0,
+            effectiveColorSpace: .displayP3,
+            pixelFormat: .p010,
+            dynamicRangeMode: .hdr10Pq,
+            onFrame: { frame in
+                if receivedFrame == nil {
+                    receivedFrame = frame
+                    semaphore.signal()
+                }
+            },
+            onFailure: { msg in
+                failureMessage = msg
+                semaphore.signal()
+            }
+        )
+        defer { encoder.stop() }
+
+        var pixelBuffer: CVPixelBuffer?
+        let attrs: [String: Any] = [
+            kCVPixelBufferIOSurfacePropertiesKey as String: [:] as [String: Any],
+        ]
+        let status = CVPixelBufferCreate(
+            kCFAllocatorDefault,
+            320,
+            180,
+            kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
+            attrs as CFDictionary,
+            &pixelBuffer
+        )
+        expect(status == kCVReturnSuccess && pixelBuffer != nil, "Failed to allocate P010 smoke pixel buffer")
+        let buf = pixelBuffer!
+        CVBufferSetAttachment(buf, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_2020, .shouldPropagate)
+        CVBufferSetAttachment(buf, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ, .shouldPropagate)
+        CVBufferSetAttachment(buf, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_2020, .shouldPropagate)
+
+        encoder.requestKeyframe()
+        try encoder.encode(
+            pixelBuffer: buf,
+            presentationTime: CMTime(value: 1, timescale: 60),
+            duration: CMTime(value: 1, timescale: 60)
+        )
+        let waited = semaphore.wait(timeout: .now() + 3.0)
+        expect(waited == .success, "Timed out waiting for P010 HEVC Main10 encoded keyframe")
+        expect(failureMessage == nil, "Unexpected encoder failure: \(failureMessage ?? "")")
+        guard let frame = receivedFrame else {
+            expect(false, "Missing encoded P010 frame")
+            return
+        }
+        expect(frame.keyframe, "First P010 encoded frame must be a keyframe")
+        expect(frame.annexB.count > 16, "Encoded P010 Annex-B payload unexpectedly small: \(frame.annexB.count)")
+        let prefix = Array(frame.annexB.prefix(4))
+        expect(prefix == [0x00, 0x00, 0x00, 0x01], "Encoded P010 frame must start with Annex-B start code")
+        print("PASS hardware HEVC Main10 P010 BT.2020/PQ keyframe smoke test (\(frame.annexB.count) bytes)")
+    } catch {
+        expect(false, "Hardware Main10 smoke encode failed despite probe=true: \(error)")
+    }
+}
+
+@main
+private enum Hdr10PipelineTest {
+    static func main() {
+        testColorAndDynamicRangeResolutionMatrix()
+        testP010BitrateBoostAndCap()
+        testVirtualDisplaySafeEDRProbe()
+        testHardwareMain10ProbeAndEncodeSmoke()
+    }
+}

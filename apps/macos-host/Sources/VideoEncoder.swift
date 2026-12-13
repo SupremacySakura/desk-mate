@@ -5,6 +5,7 @@ import VideoToolbox
 
 enum EncoderError: Error, CustomStringConvertible {
     case unsupportedCodec(String)
+    case main10HardwareUnavailable(OSStatus)
     case sessionCreation(OSStatus)
     case sessionProperty(key: String, status: OSStatus)
     case sessionPreparation(OSStatus)
@@ -19,6 +20,8 @@ enum EncoderError: Error, CustomStringConvertible {
         switch self {
         case .unsupportedCodec(let codec):
             return "unsupported codec: \(codec)"
+        case .main10HardwareUnavailable(let status):
+            return "hardware HEVC Main10 (P010) encoder unavailable (OSStatus \(status))"
         case .sessionCreation(let status):
             return "VTCompressionSessionCreate failed with OSStatus \(status)"
         case .sessionProperty(let key, let status):
@@ -139,6 +142,136 @@ enum EffectiveColorSpace: Int32, Equatable {
     }
 }
 
+enum DynamicRangeMode: Int32, Codable, Equatable {
+    case sdr8Bit = 0
+    case sdr10Bit = 1
+    case hdr10Pq = 2
+
+    var displayLabel: String {
+        switch self {
+        case .sdr8Bit: return "8-bit SDR"
+        case .sdr10Bit: return "10-bit SDR"
+        case .hdr10Pq: return "HDR10 (BT.2020 PQ)"
+        }
+    }
+}
+
+enum StreamPixelFormat: Int32, Codable, Equatable {
+    case nv12 = 1
+    case p010 = 2
+
+    var shortLabel: String {
+        switch self {
+        case .nv12: return "NV12"
+        case .p010: return "P010"
+        }
+    }
+
+    var displayLabel: String {
+        switch self {
+        case .nv12: return "NV12 (8-bit)"
+        case .p010: return "P010 (10-bit)"
+        }
+    }
+}
+
+struct ResolvedStreamColorConfig: Equatable {
+    let pixelFormat: StreamPixelFormat
+    let effectiveColorSpace: EffectiveColorSpace
+    let effectiveDynamicRange: DynamicRangeMode
+    let fallback8Bit: Bool
+    let diagnosticLabel: String
+
+    static func resolve(
+        codec: String,
+        negotiatedPixelFormat: StreamPixelFormat,
+        requestedColorMode: ColorProfileMode,
+        requestedDynamicRange: DynamicRangeMode,
+        sourceIsWideGamut: Bool,
+        sourceSupportsEDR: Bool
+    ) -> ResolvedStreamColorConfig {
+        let colorSpace = EffectiveColorSpace.resolve(
+            requested: requestedColorMode,
+            sourceIsWideGamut: sourceIsWideGamut
+        )
+        let canUseP010 = (codec == "hevc" && negotiatedPixelFormat == .p010)
+
+        if !canUseP010 {
+            let fellBack = (requestedDynamicRange != .sdr8Bit)
+            let label = Self.makeDiagnosticLabel(
+                colorSpace: colorSpace,
+                dynamicRange: .sdr8Bit,
+                fallback8Bit: fellBack
+            )
+            return ResolvedStreamColorConfig(
+                pixelFormat: .nv12,
+                effectiveColorSpace: colorSpace,
+                effectiveDynamicRange: .sdr8Bit,
+                fallback8Bit: fellBack,
+                diagnosticLabel: label
+            )
+        }
+
+        switch requestedDynamicRange {
+        case .sdr8Bit:
+            return ResolvedStreamColorConfig(
+                pixelFormat: .nv12,
+                effectiveColorSpace: colorSpace,
+                effectiveDynamicRange: .sdr8Bit,
+                fallback8Bit: false,
+                diagnosticLabel: Self.makeDiagnosticLabel(
+                    colorSpace: colorSpace,
+                    dynamicRange: .sdr8Bit,
+                    fallback8Bit: false
+                )
+            )
+        case .sdr10Bit:
+            return ResolvedStreamColorConfig(
+                pixelFormat: .p010,
+                effectiveColorSpace: colorSpace,
+                effectiveDynamicRange: .sdr10Bit,
+                fallback8Bit: false,
+                diagnosticLabel: Self.makeDiagnosticLabel(
+                    colorSpace: colorSpace,
+                    dynamicRange: .sdr10Bit,
+                    fallback8Bit: false
+                )
+            )
+        case .hdr10Pq:
+            let effectiveRange: DynamicRangeMode = sourceSupportsEDR ? .hdr10Pq : .sdr10Bit
+            return ResolvedStreamColorConfig(
+                pixelFormat: .p010,
+                effectiveColorSpace: colorSpace,
+                effectiveDynamicRange: effectiveRange,
+                fallback8Bit: false,
+                diagnosticLabel: Self.makeDiagnosticLabel(
+                    colorSpace: colorSpace,
+                    dynamicRange: effectiveRange,
+                    fallback8Bit: false
+                )
+            )
+        }
+    }
+
+    static func makeDiagnosticLabel(
+        colorSpace: EffectiveColorSpace,
+        dynamicRange: DynamicRangeMode,
+        fallback8Bit: Bool
+    ) -> String {
+        switch dynamicRange {
+        case .hdr10Pq:
+            return "HDR10 (BT.2020 PQ · 10-bit)"
+        case .sdr10Bit:
+            return "10-bit SDR (\(colorSpace.displayLabel))"
+        case .sdr8Bit:
+            if fallback8Bit {
+                return "8-bit SDR (\(colorSpace.displayLabel) · 已回退)"
+            }
+            return "8-bit SDR (\(colorSpace.displayLabel))"
+        }
+    }
+}
+
 final class VideoEncoderCore {
     let codec: String
     let width: Int
@@ -147,6 +280,8 @@ final class VideoEncoderCore {
     let qualityPreset: StreamQualityPreset
     let maxBitrateMbps: Int
     let effectiveColorSpace: EffectiveColorSpace
+    let pixelFormat: StreamPixelFormat
+    let dynamicRangeMode: DynamicRangeMode
     let onFrame: (EncodedFrame) -> Void
     let onFailure: (String) -> Void
 
@@ -163,13 +298,56 @@ final class VideoEncoderCore {
     private var lastInputPTS = CMTime.invalid
     private var nalUnitHeaderLength = 4
 
+    private static let cachedHardwareMain10Support: Bool = probeHardwareMain10()
+
+    /// One-time hardware-only probe for HEVC Main10 (P010). Never reports CPU software Main10
+    /// as supported so Intel/restricted GPUs stay strictly on 8-bit NV12.
+    static func supportsHardwareMain10() -> Bool {
+        cachedHardwareMain10Support
+    }
+
+    private static func probeHardwareMain10() -> Bool {
+        let hardwareRequiredSpec: [String: Any] = [
+            kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder as String: true,
+        ]
+        let sourceAttributes: [String: Any] = [
+            kCVPixelBufferPixelFormatTypeKey as String:
+                NSNumber(value: kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange),
+            kCVPixelBufferIOSurfacePropertiesKey as String: [:] as [String: Any],
+        ]
+        var probeSession: VTCompressionSession?
+        let createStatus = VTCompressionSessionCreate(
+            allocator: kCFAllocatorDefault,
+            width: 640,
+            height: 360,
+            codecType: kCMVideoCodecType_HEVC,
+            encoderSpecification: hardwareRequiredSpec as CFDictionary,
+            imageBufferAttributes: sourceAttributes as CFDictionary,
+            compressedDataAllocator: kCFAllocatorDefault,
+            outputCallback: nil,
+            refcon: nil,
+            compressionSessionOut: &probeSession
+        )
+        guard createStatus == noErr, let probeSession else {
+            return false
+        }
+        defer { VTCompressionSessionInvalidate(probeSession) }
+        let profileStatus = VTSessionSetProperty(
+            probeSession,
+            key: kVTCompressionPropertyKey_ProfileLevel,
+            value: kVTProfileLevel_HEVC_Main10_AutoLevel
+        )
+        return profileStatus == noErr
+    }
+
     static func computeTargetBitRate(
         width: Int,
         height: Int,
         frameRate: Double,
         codec: String,
         qualityPreset: StreamQualityPreset,
-        maxBitrateMbps: Int
+        maxBitrateMbps: Int,
+        pixelFormat: StreamPixelFormat = .nv12
     ) -> Int {
         if maxBitrateMbps > 0 {
             let clampedMbps = min(120, max(5, maxBitrateMbps))
@@ -185,9 +363,10 @@ final class VideoEncoderCore {
         case .textSharp:
             bitsPerPixel = codec == "hevc" ? 0.125 : 0.165
         }
+        let bitDepthBoost = (pixelFormat == .p010 && codec == "hevc") ? 1.15 : 1.0
         let autoCapBps = (qualityPreset == .textSharp ? 75 : 45) * 1_000_000
         let floorBps = min(autoCapBps, 8_000_000)
-        return min(autoCapBps, max(floorBps, Int(pixels * effectiveFps * bitsPerPixel)))
+        return min(autoCapBps, max(floorBps, Int(pixels * effectiveFps * bitsPerPixel * bitDepthBoost)))
     }
 
     init(
@@ -198,6 +377,8 @@ final class VideoEncoderCore {
         qualityPreset: StreamQualityPreset = .standard,
         maxBitrateMbps: Int = 0,
         effectiveColorSpace: EffectiveColorSpace = .bt709,
+        pixelFormat: StreamPixelFormat = .nv12,
+        dynamicRangeMode: DynamicRangeMode = .sdr8Bit,
         onFrame: @escaping (EncodedFrame) -> Void,
         onFailure: @escaping (String) -> Void
     ) throws {
@@ -211,6 +392,8 @@ final class VideoEncoderCore {
         self.qualityPreset = qualityPreset
         self.maxBitrateMbps = maxBitrateMbps
         self.effectiveColorSpace = effectiveColorSpace
+        self.pixelFormat = (codec == "hevc" && pixelFormat == .p010) ? .p010 : .nv12
+        self.dynamicRangeMode = (self.pixelFormat == .p010) ? dynamicRangeMode : .sdr8Bit
         self.onFrame = onFrame
         self.onFailure = onFailure
         try createSession()
@@ -403,12 +586,15 @@ final class VideoEncoderCore {
     }
 
     private func createSession() throws {
+        let isP010Main10 = (codec == "hevc" && pixelFormat == .p010)
         let codecType: CMVideoCodecType
         let profileLevel: String
         switch codec {
         case "hevc":
             codecType = kCMVideoCodecType_HEVC
-            profileLevel = kVTProfileLevel_HEVC_Main_AutoLevel as String
+            profileLevel = isP010Main10
+                ? (kVTProfileLevel_HEVC_Main10_AutoLevel as String)
+                : (kVTProfileLevel_HEVC_Main_AutoLevel as String)
         default:
             codecType = kCMVideoCodecType_H264
             profileLevel = kVTProfileLevel_H264_High_AutoLevel as String
@@ -426,14 +612,27 @@ final class VideoEncoderCore {
             frameRate: frameRate,
             codec: codec,
             qualityPreset: qualityPreset,
-            maxBitrateMbps: maxBitrateMbps
+            maxBitrateMbps: maxBitrateMbps,
+            pixelFormat: pixelFormat
         )
         lock.lock()
         configuredBitRate = bitRate
         lock.unlock()
-        let colorPrimaries: CFString = effectiveColorSpace == .displayP3
-            ? kCVImageBufferColorPrimaries_P3_D65
-            : kCVImageBufferColorPrimaries_ITU_R_709_2
+        let isHdr10Pq = isP010Main10 && dynamicRangeMode == .hdr10Pq
+        let colorPrimaries: CFString
+        let transferFunction: CFString
+        let ycbcrMatrix: CFString
+        if isHdr10Pq {
+            colorPrimaries = kCVImageBufferColorPrimaries_ITU_R_2020
+            transferFunction = kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ
+            ycbcrMatrix = kCVImageBufferYCbCrMatrix_ITU_R_2020
+        } else {
+            colorPrimaries = effectiveColorSpace == .displayP3
+                ? kCVImageBufferColorPrimaries_P3_D65
+                : kCVImageBufferColorPrimaries_ITU_R_709_2
+            transferFunction = kCVImageBufferTransferFunction_ITU_R_709_2
+            ycbcrMatrix = kCVImageBufferYCbCrMatrix_ITU_R_709_2
+        }
         let properties: [String: Any] = [
             kVTCompressionPropertyKey_RealTime as String: true,
             kVTCompressionPropertyKey_AllowFrameReordering as String: false,
@@ -442,10 +641,8 @@ final class VideoEncoderCore {
             kVTCompressionPropertyKey_AverageBitRate as String: NSNumber(value: bitRate),
             kVTCompressionPropertyKey_AllowTemporalCompression as String: true,
             kVTCompressionPropertyKey_ColorPrimaries as String: colorPrimaries as String,
-            kVTCompressionPropertyKey_TransferFunction as String:
-                kCVImageBufferTransferFunction_ITU_R_709_2 as String,
-            kVTCompressionPropertyKey_YCbCrMatrix as String:
-                kCVImageBufferYCbCrMatrix_ITU_R_709_2 as String,
+            kVTCompressionPropertyKey_TransferFunction as String: transferFunction as String,
+            kVTCompressionPropertyKey_YCbCrMatrix as String: ycbcrMatrix as String,
         ]
         // Best-effort low-latency hints supported on Apple Silicon VideoToolbox.
         // Keep single-frame peak budget safely below 64 x 12 KiB = 768 KiB (~600 KiB ceiling).
@@ -472,15 +669,23 @@ final class VideoEncoderCore {
         if qualityPreset == .textSharp {
             optionalProperties.append((kVTCompressionPropertyKey_Quality, NSNumber(value: 0.85)))
         }
+        if isHdr10Pq {
+            optionalProperties.append((
+                kVTCompressionPropertyKey_HDRMetadataInsertionMode,
+                kVTHDRMetadataInsertionMode_Auto
+            ))
+        }
         let hardwareRequiredSpec: [String: Any] = [
             kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder as String: true,
         ]
         let hardwarePreferredSpec: [String: Any] = [
             kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder as String: true,
         ]
+        let sourcePixelFormat: OSType = isP010Main10
+            ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+            : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
         let sourceAttributes: [String: Any] = [
-            kCVPixelBufferPixelFormatTypeKey as String:
-                NSNumber(value: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange),
+            kCVPixelBufferPixelFormatTypeKey as String: NSNumber(value: sourcePixelFormat),
             kCVPixelBufferIOSurfacePropertiesKey as String: [:] as [String: Any],
         ]
 
@@ -502,9 +707,16 @@ final class VideoEncoderCore {
         if status != noErr || created == nil {
             let hwStatus = status
             created = nil
+            if isP010Main10 {
+                // Never fall back to CPU software HEVC Main10: signal hardware unavailability
+                // so CapturePipeline cleanly falls back to 8-bit NV12.
+                retained.release()
+                callbackContext.encoder = nil
+                throw EncoderError.main10HardwareUnavailable(hwStatus)
+            }
             // Older Intel Macs without hardware HEVC (or restricted GPUs) fail
             // RequireHardwareAcceleratedVideoEncoder; fall back to preferring hardware
-            // with software encoding allowed.
+            // with software encoding allowed for 8-bit sessions.
             status = VTCompressionSessionCreate(
                 allocator: kCFAllocatorDefault,
                 width: Int32(width),
@@ -543,6 +755,9 @@ final class VideoEncoderCore {
                 callbackContext.stopAndWait()
                 callbackContext.encoder = nil
                 releaseCallbackContext()
+                if isP010Main10 && key == (kVTCompressionPropertyKey_ProfileLevel as String) {
+                    throw EncoderError.main10HardwareUnavailable(propertyStatus)
+                }
                 throw EncoderError.sessionProperty(key: key, status: propertyStatus)
             }
         }
