@@ -113,6 +113,8 @@ final class DeviceChannel {
     var negotiatedPixelFormat: StreamPixelFormat = .nv12
     var colorProfileMode: ColorProfileMode = .auto
     var requestedDynamicRangeMode: DynamicRangeMode = .sdr8Bit
+    var runtimeMain10FallbackLatched: Bool = false
+    var unknownDynamicRangeFallback: Bool = false
     var effectiveColorSpace: EffectiveColorSpace = .bt709
     var resolvedColorConfig: ResolvedStreamColorConfig = ResolvedStreamColorConfig.resolve(
         codec: "hevc",

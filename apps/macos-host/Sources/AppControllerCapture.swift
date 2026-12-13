@@ -608,6 +608,7 @@ extension AppController {
             negotiatedPixelFormat: capturePixelFormat,
             colorProfileMode: channel.colorProfileMode,
             dynamicRangeMode: channel.requestedDynamicRangeMode,
+            forceFallback8Bit: channel.unknownDynamicRangeFallback,
             keyframeRequestIDProvider: isDryRun ? nil : { [weak self] in
                 guard let bridge = self?.bridge else { return 0 }
                 return dm_bridge_keyframe_request_id_for_link(bridge, channel.linkID)
@@ -619,6 +620,9 @@ extension AppController {
                     channel.resolvedColorConfig = appliedConfig
                     channel.effectiveColorSpace = appliedConfig.effectiveColorSpace
                     channel.activeCapturePixelFormat = appliedConfig.pixelFormat
+                    if appliedConfig.fallback8Bit && channel.requestedDynamicRangeMode != .sdr8Bit {
+                        channel.runtimeMain10FallbackLatched = true
+                    }
                     if let bridge = self.bridge, channel.linkID > 0 {
                         _ = dm_bridge_send_color_profile_ack_ex_for_link(
                             bridge,
@@ -627,8 +631,9 @@ extension AppController {
                             appliedConfig.effectiveDynamicRange.rawValue,
                             appliedConfig.fallback8Bit ? 1 : 0
                         )
-                        if appliedConfig.fallback8Bit &&
-                           dm_bridge_negotiated_pixel_format_for_link(bridge, channel.linkID) == StreamPixelFormat.p010.rawValue {
+                        if appliedConfig.pixelFormat == .nv12 &&
+                           dm_bridge_negotiated_pixel_format_for_link(bridge, channel.linkID) == StreamPixelFormat.p010.rawValue &&
+                           dm_bridge_is_reconfiguring_for_link(bridge, channel.linkID) == 0 {
                             _ = dm_bridge_request_pixel_format_for_link(
                                 bridge,
                                 channel.linkID,
@@ -685,6 +690,9 @@ extension AppController {
             channel.activeCaptureFrameRate = captureFrameRate
             channel.activeCapturePixelFormat = appliedConfig.pixelFormat
             channel.captureError = nil
+            if appliedConfig.fallback8Bit && channel.requestedDynamicRangeMode != .sdr8Bit {
+                channel.runtimeMain10FallbackLatched = true
+            }
             if let bridge, channel.linkID > 0 {
                 _ = dm_bridge_send_color_profile_ack_ex_for_link(
                     bridge,
@@ -693,7 +701,9 @@ extension AppController {
                     appliedConfig.effectiveDynamicRange.rawValue,
                     appliedConfig.fallback8Bit ? 1 : 0
                 )
-                if appliedConfig.fallback8Bit && capturePixelFormat == .p010 {
+                if appliedConfig.pixelFormat == .nv12 &&
+                   dm_bridge_negotiated_pixel_format_for_link(bridge, channel.linkID) == StreamPixelFormat.p010.rawValue &&
+                   dm_bridge_is_reconfiguring_for_link(bridge, channel.linkID) == 0 {
                     _ = dm_bridge_request_pixel_format_for_link(
                         bridge,
                         channel.linkID,

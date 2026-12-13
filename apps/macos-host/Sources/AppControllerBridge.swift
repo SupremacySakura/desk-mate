@@ -148,53 +148,70 @@ extension AppController {
             if dm_bridge_link_color_profile_ex(bridge, channel.linkID, &colorModeRaw, &dynamicRangeRaw, &colorRev) != 0,
                colorRev != channel.lastColorProfileRevision {
                 channel.lastColorProfileRevision = colorRev
+                channel.runtimeMain10FallbackLatched = false
                 let requestedMode = ColorProfileMode(rawValue: colorModeRaw) ?? .auto
-                let requestedRange = DynamicRangeMode(rawValue: dynamicRangeRaw) ?? .sdr8Bit
                 channel.colorProfileMode = requestedMode
-                channel.requestedDynamicRangeMode = requestedRange
 
                 let negotiatedPixelRaw = dm_bridge_negotiated_pixel_format_for_link(bridge, channel.linkID)
                 let currentPixelFormat = StreamPixelFormat(rawValue: negotiatedPixelRaw) ?? channel.negotiatedPixelFormat
-                let desiredPixelFormat: StreamPixelFormat = (requestedRange == .sdr8Bit) ? .nv12 : .p010
-                var reconfiguringPixelFormat = false
-                if currentPixelFormat != desiredPixelFormat {
-                    reconfiguringPixelFormat = dm_bridge_request_pixel_format_for_link(
-                        bridge,
-                        channel.linkID,
-                        desiredPixelFormat.rawValue
-                    ) != 0
-                }
+                let plan = PixelFormatTransitionPlanner.planColorProfileUpdate(
+                    requestedDynamicRangeRaw: dynamicRangeRaw,
+                    currentPixelFormat: currentPixelFormat,
+                    requestPixelFormatReconfigure: { desired in
+                        dm_bridge_request_pixel_format_for_link(bridge, channel.linkID, desired.rawValue) != 0
+                    }
+                )
+                channel.requestedDynamicRangeMode = plan.requestedRange
+                channel.unknownDynamicRangeFallback = plan.unknownFallback8Bit
 
-                let resolvedConfig: ResolvedStreamColorConfig
-                if let capture = channel.capture {
-                    resolvedConfig = capture.updateColorProfile(
-                        mode: requestedMode,
-                        dynamicRangeMode: requestedRange,
-                        negotiatedPixelFormat: reconfiguringPixelFormat ? desiredPixelFormat : currentPixelFormat
-                    )
-                } else {
-                    let displayID = channel.displaySession?.info.displayID ?? CGMainDisplayID()
-                    let negotiatedCodecRaw = dm_bridge_negotiated_codec_for_link(bridge, channel.linkID)
-                    let activeCodec = negotiatedCodecRaw == 1 ? "h264" : (negotiatedCodecRaw == 2 ? "hevc" : options.codec)
-                    resolvedConfig = ResolvedStreamColorConfig.resolve(
-                        codec: activeCodec,
-                        negotiatedPixelFormat: reconfiguringPixelFormat ? desiredPixelFormat : currentPixelFormat,
-                        requestedColorMode: requestedMode,
-                        requestedDynamicRange: requestedRange,
-                        sourceIsWideGamut: CapturePipeline.displayIsWideGamut(displayID),
-                        sourceSupportsEDR: CapturePipeline.displaySupportsEDR(displayID)
-                    )
-                }
-                channel.resolvedColorConfig = resolvedConfig
-                channel.effectiveColorSpace = resolvedConfig.effectiveColorSpace
-                if !reconfiguringPixelFormat {
-                    _ = dm_bridge_send_color_profile_ack_ex_for_link(
-                        bridge,
-                        channel.linkID,
-                        resolvedConfig.effectiveColorSpace.rawValue,
-                        resolvedConfig.effectiveDynamicRange.rawValue,
-                        resolvedConfig.fallback8Bit ? 1 : 0
-                    )
+                switch plan.action {
+                case .waitForPixelFormatReconfigure:
+                    // Keep existing encoder & stream ID intact until StreamCommitted updates
+                    // negotiated_pixel_format; tick() will trigger one clean restartCapture
+                    // and send the Ack once the new encoder is active.
+                    break
+                case .applyImmediately(let pixelFormat, let forceFallback8Bit):
+                    if let capture = channel.capture {
+                        let resolvedConfig = capture.updateColorProfile(
+                            mode: requestedMode,
+                            dynamicRangeMode: plan.requestedRange,
+                            negotiatedPixelFormat: pixelFormat,
+                            forceFallback8Bit: forceFallback8Bit
+                        )
+                        channel.resolvedColorConfig = resolvedConfig
+                        channel.effectiveColorSpace = resolvedConfig.effectiveColorSpace
+                        if capture.activeColorConfig == resolvedConfig {
+                            _ = dm_bridge_send_color_profile_ack_ex_for_link(
+                                bridge,
+                                channel.linkID,
+                                resolvedConfig.effectiveColorSpace.rawValue,
+                                resolvedConfig.effectiveDynamicRange.rawValue,
+                                resolvedConfig.fallback8Bit ? 1 : 0
+                            )
+                        }
+                    } else {
+                        let displayID = channel.displaySession?.info.displayID ?? CGMainDisplayID()
+                        let negotiatedCodecRaw = dm_bridge_negotiated_codec_for_link(bridge, channel.linkID)
+                        let activeCodec = negotiatedCodecRaw == 1 ? "h264" : (negotiatedCodecRaw == 2 ? "hevc" : options.codec)
+                        let resolvedConfig = ResolvedStreamColorConfig.resolve(
+                            codec: activeCodec,
+                            negotiatedPixelFormat: pixelFormat,
+                            requestedColorMode: requestedMode,
+                            requestedDynamicRange: plan.requestedRange,
+                            sourceIsWideGamut: CapturePipeline.displayIsWideGamut(displayID),
+                            sourceSupportsEDR: CapturePipeline.displaySupportsEDR(displayID),
+                            forceFallback8Bit: forceFallback8Bit
+                        )
+                        channel.resolvedColorConfig = resolvedConfig
+                        channel.effectiveColorSpace = resolvedConfig.effectiveColorSpace
+                        _ = dm_bridge_send_color_profile_ack_ex_for_link(
+                            bridge,
+                            channel.linkID,
+                            resolvedConfig.effectiveColorSpace.rawValue,
+                            resolvedConfig.effectiveDynamicRange.rawValue,
+                            resolvedConfig.fallback8Bit ? 1 : 0
+                        )
+                    }
                 }
             }
             var micEnabledRaw: Int32 = 0
@@ -776,6 +793,7 @@ extension AppController {
                 let negotiatedH = Int(dm_bridge_negotiated_height_for_link(bridge, channel.linkID))
                 let negotiatedRawHz = dm_bridge_negotiated_refresh_hz_for_link(bridge, channel.linkID)
                 let negotiatedPixelRaw = dm_bridge_negotiated_pixel_format_for_link(bridge, channel.linkID)
+                let isReconfiguring = dm_bridge_is_reconfiguring_for_link(bridge, channel.linkID) != 0
                 let desiredRate = Self.effectiveFrameRate(
                     negotiatedRawHz: negotiatedRawHz,
                     explicitFrameRate: options.frameRateExplicit ? options.frameRate : nil,
@@ -785,9 +803,21 @@ extension AppController {
                     (capture.width != negotiatedW || capture.height != negotiatedH)
                 let rateChanged = desiredRate > 0 && channel.activeCaptureFrameRate > 0 &&
                     abs(desiredRate - channel.activeCaptureFrameRate) > 0.02
-                let pixelFormatChanged = negotiatedPixelRaw > 0 &&
-                    (StreamPixelFormat(rawValue: negotiatedPixelRaw) ?? .nv12) != channel.activeCapturePixelFormat
-                if sizeChanged || rateChanged || pixelFormatChanged {
+                let tickPixelAction = PixelFormatTransitionPlanner.planTick(
+                    negotiatedPixelFormat: negotiatedPixelRaw > 0 ? StreamPixelFormat(rawValue: negotiatedPixelRaw) : nil,
+                    activeCapturePixelFormat: channel.activeCapturePixelFormat,
+                    requestedDynamicRange: channel.requestedDynamicRangeMode,
+                    isReconfiguring: isReconfiguring,
+                    runtimeMain10FallbackLatched: channel.runtimeMain10FallbackLatched
+                )
+                if tickPixelAction == .requestLinkDowngradeToNv12 {
+                    _ = dm_bridge_request_pixel_format_for_link(
+                        bridge,
+                        channel.linkID,
+                        StreamPixelFormat.nv12.rawValue
+                    )
+                }
+                if sizeChanged || rateChanged || tickPixelAction == .restartCapture {
                     Task { @MainActor in
                         await self.restartCapture(for: channel)
                     }

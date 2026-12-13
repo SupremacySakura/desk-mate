@@ -220,10 +220,118 @@ private func testHardwareMain10ProbeAndEncodeSmoke() {
     }
 }
 
+private func testPixelFormatStateMachineAndUnknownDynamicRange() {
+    // Scenario A (P1-1): Initial handshake negotiated P010 while requestedDynamicRange == .sdr8Bit
+    // and CapturePipeline is running on .nv12 -> tick() requests link downgrade to NV12 and must NOT restart capture.
+    let actionA = PixelFormatTransitionPlanner.planTick(
+        negotiatedPixelFormat: .p010,
+        activeCapturePixelFormat: .nv12,
+        requestedDynamicRange: .sdr8Bit,
+        isReconfiguring: false,
+        runtimeMain10FallbackLatched: false
+    )
+    expect(actionA == .requestLinkDowngradeToNv12,
+           "Scenario A: P010 negotiated with Sdr8Bit on NV12 must request NV12 downgrade, not restart capture (got \(actionA))")
+
+    // Scenario B (P1-2): Currently NV12 receives SetColorProfile(Hdr10Pq) -> only requests reconfigure(P010),
+    // does NOT switch encoder prematurely; while isReconfiguring == true, tick() suppresses restart;
+    // once StreamCommitted completes (isReconfiguring == false && negotiated == .p010), triggers one restart into P010.
+    var requestedFormats: [StreamPixelFormat] = []
+    let planB = PixelFormatTransitionPlanner.planColorProfileUpdate(
+        requestedDynamicRangeRaw: DynamicRangeMode.hdr10Pq.rawValue,
+        currentPixelFormat: .nv12,
+        requestPixelFormatReconfigure: { desired in
+            requestedFormats.append(desired)
+            return true
+        }
+    )
+    expect(requestedFormats == [.p010] &&
+           planB.requestedRange == .hdr10Pq &&
+           !planB.unknownFallback8Bit &&
+           planB.action == .waitForPixelFormatReconfigure(desired: .p010),
+           "Scenario B: NV12 -> Hdr10Pq must initiate P010 reconfigure and wait for StreamCommitted")
+
+    let tickWhileReconfiguring = PixelFormatTransitionPlanner.planTick(
+        negotiatedPixelFormat: .p010,
+        activeCapturePixelFormat: .nv12,
+        requestedDynamicRange: .hdr10Pq,
+        isReconfiguring: true,
+        runtimeMain10FallbackLatched: false
+    )
+    expect(tickWhileReconfiguring == .none,
+           "Scenario B: tick() must suppress capture restart while SessionState::Reconfiguring")
+
+    let tickAfterCommit = PixelFormatTransitionPlanner.planTick(
+        negotiatedPixelFormat: .p010,
+        activeCapturePixelFormat: .nv12,
+        requestedDynamicRange: .hdr10Pq,
+        isReconfiguring: false,
+        runtimeMain10FallbackLatched: false
+    )
+    expect(tickAfterCommit == .restartCapture,
+           "Scenario B: once StreamCommitted completes with P010, tick() must trigger one clean restartCapture")
+
+    // Also verify rejected reconfigure (e.g. peer lacks P010 or H.264) applies immediately with fallback8Bit = true.
+    let planBRejected = PixelFormatTransitionPlanner.planColorProfileUpdate(
+        requestedDynamicRangeRaw: DynamicRangeMode.hdr10Pq.rawValue,
+        currentPixelFormat: .nv12,
+        requestPixelFormatReconfigure: { _ in false }
+    )
+    expect(planBRejected.action == .applyImmediately(pixelFormat: .nv12, forceFallback8Bit: true),
+           "Scenario B (rejected): rejected P010 reconfigure must apply immediately on NV12 with forceFallback8Bit=true")
+
+    // Scenario C (P1-1/P1-3): Runtime Main10 fallback latched -> even if link is still P010,
+    // tick() must NOT retry P010 and must only request NV12 downgrade until latch clears on new colorRev.
+    let tickLatched = PixelFormatTransitionPlanner.planTick(
+        negotiatedPixelFormat: .p010,
+        activeCapturePixelFormat: .nv12,
+        requestedDynamicRange: .hdr10Pq,
+        isReconfiguring: false,
+        runtimeMain10FallbackLatched: true
+    )
+    expect(tickLatched == .requestLinkDowngradeToNv12,
+           "Scenario C: latched runtime Main10 fallback must block P010 retry and request NV12 downgrade")
+
+    // Scenario D (P2-2a): Unknown future dynamic_range_mode (e.g. 5) folds to .sdr8Bit with fallback8Bit = true.
+    let decodedUnknown = ResolvedStreamColorConfig.decodeDynamicRangeMode(5)
+    expect(decodedUnknown.mode == .sdr8Bit && decodedUnknown.unknownFallback8Bit,
+           "Scenario D: unknown dynamic_range_mode=5 must decode to .sdr8Bit with unknownFallback8Bit=true")
+
+    let planUnknown = PixelFormatTransitionPlanner.planColorProfileUpdate(
+        requestedDynamicRangeRaw: 5,
+        currentPixelFormat: .nv12,
+        requestPixelFormatReconfigure: { _ in
+            expect(false, "Scenario D: NV12 with unknown dynamic_range_mode must not trigger pixel format reconfigure")
+            return false
+        }
+    )
+    expect(planUnknown.requestedRange == .sdr8Bit &&
+           planUnknown.unknownFallback8Bit &&
+           planUnknown.action == .applyImmediately(pixelFormat: .nv12, forceFallback8Bit: true),
+           "Scenario D: unknown dynamic_range_mode on NV12 must apply immediately with forceFallback8Bit=true")
+
+    let resolvedUnknown = ResolvedStreamColorConfig.resolve(
+        codec: "hevc",
+        negotiatedPixelFormat: .p010,
+        requestedColorMode: .displayP3,
+        requestedDynamicRange: decodedUnknown.mode,
+        sourceIsWideGamut: true,
+        sourceSupportsEDR: true,
+        forceFallback8Bit: decodedUnknown.unknownFallback8Bit
+    )
+    expect(resolvedUnknown.pixelFormat == .nv12 &&
+           resolvedUnknown.effectiveDynamicRange == .sdr8Bit &&
+           resolvedUnknown.fallback8Bit,
+           "Scenario D: ResolvedStreamColorConfig with forceFallback8Bit=true must resolve to NV12 Sdr8Bit with fallback8Bit=true")
+
+    print("PASS PixelFormatTransitionPlanner scenarios A/B/C and unknown dynamic_range_mode fallback (D)")
+}
+
 @main
 private enum Hdr10PipelineTest {
     static func main() {
         testColorAndDynamicRangeResolutionMatrix()
+        testPixelFormatStateMachineAndUnknownDynamicRange()
         testP010BitrateBoostAndCap()
         testVirtualDisplaySafeEDRProbe()
         testHardwareMain10ProbeAndEncodeSmoke()

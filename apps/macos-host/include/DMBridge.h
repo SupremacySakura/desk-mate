@@ -217,6 +217,9 @@ int32_t dm_bridge_negotiated_pixel_format_for_link(DMBridge *bridge, uint64_t li
    Enforces P010-requires-HEVC and capability checks. Returns 1 if initiated, 0 otherwise. */
 int32_t dm_bridge_request_pixel_format_for_link(DMBridge *bridge, uint64_t link_id,
                                                 int32_t pixel_format);
+/* Returns 1 if `link_id` currently has a live session reconfiguration in progress
+   (SessionState::Reconfiguring, awaiting StreamCommitted), or 0 otherwise. */
+int32_t dm_bridge_is_reconfiguring_for_link(DMBridge *bridge, uint64_t link_id);
 /* Returns the maximum refresh rate (Hz) the peer supports for the currently
    negotiated resolution on `link_id`, or 0 if not yet known. */
 int32_t dm_bridge_max_refresh_hz_for_link(DMBridge *bridge, uint64_t link_id);

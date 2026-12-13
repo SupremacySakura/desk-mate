@@ -258,7 +258,9 @@ void start_session(const std::shared_ptr<DeviceLink> &link) {
   link->negotiated_refresh_hz.store(0);
   link->negotiated_codec.store(0);
   link->negotiated_pixel_format.store(0);
+  link->cached_color_profile_mode.store(0, std::memory_order_relaxed);
   link->cached_dynamic_range_mode.store(0, std::memory_order_relaxed);
+  link->cached_color_profile_revision.store(0, std::memory_order_relaxed);
   link->max_supported_refresh_hz.store(0);
   link->next_config_id = session_config.initial_config_id;
   link->keyframe_request_id.store(0);
@@ -287,7 +289,9 @@ void teardown_link(const std::shared_ptr<DeviceLink> &link) {
     link->negotiated_refresh_hz.store(0);
     link->negotiated_codec.store(0);
     link->negotiated_pixel_format.store(0);
+    link->cached_color_profile_mode.store(0, std::memory_order_relaxed);
     link->cached_dynamic_range_mode.store(0, std::memory_order_relaxed);
+    link->cached_color_profile_revision.store(0, std::memory_order_relaxed);
     link->max_supported_refresh_hz.store(0);
     link->pending_capture_intent = -1;
     link->pending_input_intent = -1;
@@ -950,7 +954,9 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
         link->negotiated_refresh_hz.store(0);
         link->negotiated_codec.store(0);
         link->negotiated_pixel_format.store(0);
+        link->cached_color_profile_mode.store(0, std::memory_order_relaxed);
         link->cached_dynamic_range_mode.store(0, std::memory_order_relaxed);
+        link->cached_color_profile_revision.store(0, std::memory_order_relaxed);
         link->max_supported_refresh_hz.store(0);
         link->pending_capture_intent = -1;
         link->pending_input_intent = -1;

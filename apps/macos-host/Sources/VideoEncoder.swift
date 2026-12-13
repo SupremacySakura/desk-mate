@@ -182,13 +182,23 @@ struct ResolvedStreamColorConfig: Equatable {
     let fallback8Bit: Bool
     let diagnosticLabel: String
 
+    /// Decodes a wire `dynamic_range_mode` value. Unknown future values fold to `.sdr8Bit`
+    /// with `unknownFallback8Bit = true` (aligned with `core/include/deskmate/session.hpp`).
+    static func decodeDynamicRangeMode(_ raw: Int32) -> (mode: DynamicRangeMode, unknownFallback8Bit: Bool) {
+        if let parsed = DynamicRangeMode(rawValue: raw) {
+            return (parsed, false)
+        }
+        return (.sdr8Bit, true)
+    }
+
     static func resolve(
         codec: String,
         negotiatedPixelFormat: StreamPixelFormat,
         requestedColorMode: ColorProfileMode,
         requestedDynamicRange: DynamicRangeMode,
         sourceIsWideGamut: Bool,
-        sourceSupportsEDR: Bool
+        sourceSupportsEDR: Bool,
+        forceFallback8Bit: Bool = false
     ) -> ResolvedStreamColorConfig {
         let colorSpace = EffectiveColorSpace.resolve(
             requested: requestedColorMode,
@@ -196,8 +206,8 @@ struct ResolvedStreamColorConfig: Equatable {
         )
         let canUseP010 = (codec == "hevc" && negotiatedPixelFormat == .p010)
 
-        if !canUseP010 {
-            let fellBack = (requestedDynamicRange != .sdr8Bit)
+        if forceFallback8Bit || !canUseP010 {
+            let fellBack = forceFallback8Bit || (requestedDynamicRange != .sdr8Bit)
             let label = Self.makeDiagnosticLabel(
                 colorSpace: colorSpace,
                 dynamicRange: .sdr8Bit,
@@ -269,6 +279,63 @@ struct ResolvedStreamColorConfig: Equatable {
             }
             return "8-bit SDR (\(colorSpace.displayLabel))"
         }
+    }
+}
+
+enum ColorProfileUpdateAction: Equatable {
+    case waitForPixelFormatReconfigure(desired: StreamPixelFormat)
+    case applyImmediately(pixelFormat: StreamPixelFormat, forceFallback8Bit: Bool)
+}
+
+enum PixelFormatTickAction: Equatable {
+    case none
+    case requestLinkDowngradeToNv12
+    case restartCapture
+}
+
+enum PixelFormatTransitionPlanner {
+    static func desiredPixelFormat(for requestedRange: DynamicRangeMode) -> StreamPixelFormat {
+        requestedRange == .sdr8Bit ? .nv12 : .p010
+    }
+
+    static func planColorProfileUpdate(
+        requestedDynamicRangeRaw: Int32,
+        currentPixelFormat: StreamPixelFormat,
+        requestPixelFormatReconfigure: (StreamPixelFormat) -> Bool
+    ) -> (requestedRange: DynamicRangeMode, unknownFallback8Bit: Bool, action: ColorProfileUpdateAction) {
+        let decoded = ResolvedStreamColorConfig.decodeDynamicRangeMode(requestedDynamicRangeRaw)
+        let desired = desiredPixelFormat(for: decoded.mode)
+        if currentPixelFormat != desired {
+            if requestPixelFormatReconfigure(desired) {
+                return (decoded.mode, decoded.unknownFallback8Bit, .waitForPixelFormatReconfigure(desired: desired))
+            }
+            let forceFallback = decoded.unknownFallback8Bit || (decoded.mode != .sdr8Bit && currentPixelFormat != .p010)
+            return (decoded.mode, decoded.unknownFallback8Bit, .applyImmediately(pixelFormat: currentPixelFormat, forceFallback8Bit: forceFallback))
+        }
+        return (decoded.mode, decoded.unknownFallback8Bit, .applyImmediately(pixelFormat: currentPixelFormat, forceFallback8Bit: decoded.unknownFallback8Bit))
+    }
+
+    static func planTick(
+        negotiatedPixelFormat: StreamPixelFormat?,
+        activeCapturePixelFormat: StreamPixelFormat,
+        requestedDynamicRange: DynamicRangeMode,
+        isReconfiguring: Bool,
+        runtimeMain10FallbackLatched: Bool
+    ) -> PixelFormatTickAction {
+        if isReconfiguring {
+            return .none
+        }
+        guard let negotiated = negotiatedPixelFormat else {
+            return .none
+        }
+        if negotiated == .p010 && activeCapturePixelFormat == .nv12 &&
+           (requestedDynamicRange == .sdr8Bit || runtimeMain10FallbackLatched) {
+            return .requestLinkDowngradeToNv12
+        }
+        if negotiated != activeCapturePixelFormat {
+            return .restartCapture
+        }
+        return .none
     }
 }
 

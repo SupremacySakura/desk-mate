@@ -2347,16 +2347,32 @@ bool test_hdr10_bridge_capability_gating_and_pixel_format_reconfigure() {
     return false;
   }
 
-  // 4. Live pixel format reconfiguration: P010 -> Nv12 -> P010 on HEVC link.
+  // 4. Live pixel format reconfiguration: P010 -> Nv12 on HEVC link,
+  //    verifying dm_bridge_is_reconfiguring_for_link transitions 0 -> 1 -> 0.
+  if (dm_bridge_is_reconfiguring_for_link(bridge, 11) != 0) {
+    std::fprintf(stderr, "FAIL dm_bridge_is_reconfiguring_for_link should be 0 before reconfigure\n");
+    dm_bridge_destroy(bridge);
+    return false;
+  }
   if (dm_bridge_request_pixel_format_for_link(
           bridge, 11, static_cast<std::int32_t>(PixelFormat::Nv12)) != 1) {
     std::fprintf(stderr, "FAIL dm_bridge_request_pixel_format_for_link(P010->Nv12) did not initiate\n");
     dm_bridge_destroy(bridge);
     return false;
   }
+  if (dm_bridge_is_reconfiguring_for_link(bridge, 11) != 1) {
+    std::fprintf(stderr, "FAIL dm_bridge_is_reconfiguring_for_link should be 1 while awaiting StreamCommitted\n");
+    dm_bridge_destroy(bridge);
+    return false;
+  }
   for (int i = 0; i < 4; ++i) {
     link10->session->pump();
     dev10->pump();
+  }
+  if (dm_bridge_is_reconfiguring_for_link(bridge, 11) != 1) {
+    std::fprintf(stderr, "FAIL dm_bridge_is_reconfiguring_for_link cleared prematurely before StreamCommitted\n");
+    dm_bridge_destroy(bridge);
+    return false;
   }
   const std::array<std::uint8_t, 4> idr2{0x00, 0x00, 0x00, 0x01};
   if (link10->session->send_video_frame(idr2, 2000, true) != VideoSendStatus::Sent) {
@@ -2368,8 +2384,9 @@ bool test_hdr10_bridge_capability_gating_and_pixel_format_reconfigure() {
   dev10->pump();
   link10->session->pump();
   if (link10->session->state() != SessionState::Streaming ||
-      link10->session->negotiated_stream()->profile.pixel_format != PixelFormat::Nv12) {
-    std::fprintf(stderr, "FAIL P010->Nv12 reconfigure did not complete\n");
+      link10->session->negotiated_stream()->profile.pixel_format != PixelFormat::Nv12 ||
+      dm_bridge_is_reconfiguring_for_link(bridge, 11) != 0) {
+    std::fprintf(stderr, "FAIL P010->Nv12 reconfigure did not complete or is_reconfiguring stayed 1\n");
     dm_bridge_destroy(bridge);
     return false;
   }
@@ -2393,17 +2410,46 @@ bool test_hdr10_bridge_capability_gating_and_pixel_format_reconfigure() {
     return false;
   }
 
-  // 6. Teardown resets negotiated_pixel_format and cached_dynamic_range_mode.
+  // 6. Teardown symmetrically resets negotiated_pixel_format, cached_color_profile_mode,
+  //    cached_dynamic_range_mode, and cached_color_profile_revision to 0.
   teardown_link(link10);
   if (link10->negotiated_pixel_format.load() != 0 ||
-      link10->cached_dynamic_range_mode.load() != 0) {
-    std::fprintf(stderr, "FAIL teardown_link did not reset negotiated_pixel_format / cached_dynamic_range_mode\n");
+      link10->cached_color_profile_mode.load() != 0 ||
+      link10->cached_dynamic_range_mode.load() != 0 ||
+      link10->cached_color_profile_revision.load() != 0) {
+    std::fprintf(stderr, "FAIL teardown_link did not symmetrically reset color profile caches\n");
+    dm_bridge_destroy(bridge);
+    return false;
+  }
+
+  // 7. start_session symmetrically resets stale cached_color_profile_mode,
+  //    cached_dynamic_range_mode, and cached_color_profile_revision to 0.
+  auto fresh_link = std::make_shared<DeviceLink>();
+  fresh_link->bridge = bridge;
+  fresh_link->link_id = 13;
+  fresh_link->boundary = std::make_unique<HostBoundaryImpl>(fresh_link.get());
+  std::atomic<std::uint64_t> fresh_rx{}, fresh_tx{}, fresh_err{};
+  fresh_link->io = std::make_unique<UsbByteIo>(
+      nullptr, 0x81, 0x01, &fresh_rx, &fresh_tx, &fresh_err, nullptr, nullptr);
+  fresh_link->clock = std::make_unique<deskmate::protocol::SteadyClock>();
+  fresh_link->cached_color_profile_mode.store(2);
+  fresh_link->cached_dynamic_range_mode.store(2);
+  fresh_link->cached_color_profile_revision.store(9);
+  start_session(fresh_link);
+  const bool start_reset_ok =
+      fresh_link->cached_color_profile_mode.load() == 0 &&
+      fresh_link->cached_dynamic_range_mode.load() == 0 &&
+      fresh_link->cached_color_profile_revision.load() == 0;
+  fresh_link->session.reset();
+  fresh_link->io.reset();
+  if (!start_reset_ok) {
+    std::fprintf(stderr, "FAIL start_session did not symmetrically reset color profile caches\n");
     dm_bridge_destroy(bridge);
     return false;
   }
 
   dm_bridge_destroy(bridge);
-  std::puts("PASS HDR10 bridge capability gating, P010/Nv12 negotiation, extended ColorProfile Ack, and live pixel-format reconfigure");
+  std::puts("PASS HDR10 bridge capability gating, P010/Nv12 negotiation, is_reconfiguring query, symmetric cache reset, and live pixel-format reconfigure");
   return true;
 }
 

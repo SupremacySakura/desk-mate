@@ -1255,6 +1255,20 @@ int32_t dm_bridge_request_pixel_format_for_link(DMBridge *bridge,
   return initiated;
 }
 
+int32_t dm_bridge_is_reconfiguring_for_link(DMBridge *bridge,
+                                            uint64_t link_id) {
+  auto link = find_link(bridge, link_id);
+  if (link == nullptr) {
+    return 0;
+  }
+  std::lock_guard lock(link->session_mutex);
+  return (link->session != nullptr &&
+          link->session->state() ==
+              deskmate::protocol::SessionState::Reconfiguring)
+             ? 1
+             : 0;
+}
+
 int32_t dm_bridge_max_refresh_hz_for_link(DMBridge *bridge, uint64_t link_id) {
   auto link = find_link(bridge, link_id);
   return link != nullptr ? link->max_supported_refresh_hz.load() : 0;
