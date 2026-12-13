@@ -28,6 +28,16 @@ struct CaptureOptions {
   std::uint16_t max_bitrate_mbps{0};
   deskmate::protocol::ColorProfileMode color_profile_mode{
       deskmate::protocol::ColorProfileMode::Auto};
+  deskmate::protocol::PixelFormat pixel_format{
+      deskmate::protocol::PixelFormat::Nv12};
+  deskmate::protocol::DynamicRangeMode dynamic_range_mode{
+      deskmate::protocol::DynamicRangeMode::Sdr8Bit};
+  bool is_virtual_display{false};
+  VirtualDisplayBackend vdd_backend{};
+  bool force_fallback_8bit{false};
+  bool peer_supports_hdr10{false};
+  bool hardware_main10_available{false};
+  std::uint8_t requested_dynamic_range_raw{0};
   // Empty selects the primary monitor. A monitor handle from the Win32
   // enumeration is used when the host needs a dedicated virtual display.
   std::uintptr_t monitor_handle{};
@@ -97,6 +107,22 @@ class CaptureEncoder {
   [[nodiscard]] virtual EffectiveColorSpace effective_color_space() const {
     return EffectiveColorSpace::Bt709;
   }
+  [[nodiscard]] virtual deskmate::protocol::PixelFormat active_pixel_format()
+      const {
+    return deskmate::protocol::PixelFormat::Nv12;
+  }
+  [[nodiscard]] virtual deskmate::protocol::DynamicRangeMode
+  effective_dynamic_range() const {
+    return deskmate::protocol::DynamicRangeMode::Sdr8Bit;
+  }
+  [[nodiscard]] virtual bool fallback_8bit() const { return false; }
+  [[nodiscard]] virtual bool runtime_main10_fallback() const { return false; }
+  [[nodiscard]] virtual bool parsec_vdd_hdr_limited() const { return false; }
+  [[nodiscard]] virtual std::string color_diagnostic_label() const {
+    return format_windows_color_diagnostic_label(
+        effective_color_space(), effective_dynamic_range(),
+        active_pixel_format(), fallback_8bit(), parsec_vdd_hdr_limited());
+  }
 };
 
 [[nodiscard]] std::unique_ptr<CaptureEncoder> make_capture_encoder();
@@ -108,6 +134,10 @@ class CaptureEncoder {
 
 // Probes whether a hardware (or software fallback) HEVC encoder is usable.
 [[nodiscard]] bool probe_hevc_encoder_available();
+
+// Probes whether a hardware-accelerated HEVC Main10 (P010) encoder with
+// BT.2020/ST.2084 VUI support is usable. Strictly hardware MFTs only.
+[[nodiscard]] bool probe_hevc_main10_hardware_available();
 
 // Arranges non-primary monitors relative to the primary display without
 // overlap. `position_code` uses DisplayPosition order:

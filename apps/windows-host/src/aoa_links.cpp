@@ -45,7 +45,7 @@ SessionLink::SessionLink(std::unique_ptr<LinkTransport> transport,
                          std::uint32_t config_id, std::uint16_t width,
                          std::uint16_t height, std::uint16_t hz,
                          bool allow_hevc, bool accept_device_resolution,
-                         bool stylus_pen_available)
+                         bool stylus_pen_available, bool allow_hdr10_p010)
     : link_id_(link_id),
       identity_(std::move(identity)),
       width_(width),
@@ -53,6 +53,7 @@ SessionLink::SessionLink(std::unique_ptr<LinkTransport> transport,
       hz_(hz),
       allow_hevc_(allow_hevc),
       stylus_pen_available_(stylus_pen_available),
+      allow_hdr10_p010_(allow_hevc && allow_hdr10_p010),
       accept_device_resolution_(accept_device_resolution),
       transport_(std::move(transport)),
       boundary_(std::make_unique<Boundary>(*this)) {
@@ -80,6 +81,14 @@ void SessionLink::start_new_session(std::uint32_t video_stream_id,
   if (stylus_pen_available_) {
     input_caps = static_cast<std::uint16_t>(
         input_caps | deskmate::protocol::kInputCapStylusPen);
+  }
+  if (allow_hevc_ && allow_hdr10_p010_) {
+    input_caps = static_cast<std::uint16_t>(
+        input_caps | deskmate::protocol::kInputCapHdr10);
+    cfg.capabilities.pixel_formats = {
+        deskmate::protocol::PixelFormat::P010,
+        deskmate::protocol::PixelFormat::Nv12,
+    };
   }
   cfg.host_capabilities = deskmate::protocol::HostCapabilities{
       deskmate::protocol::HostOs::Windows,
@@ -276,16 +285,82 @@ std::uint64_t SessionLink::color_profile_revision() const {
   return session_ != nullptr ? session_->color_profile_revision() : 0;
 }
 
+bool SessionLink::is_reconfiguring() const {
+  std::lock_guard lock(session_mutex_);
+  return session_ != nullptr &&
+         session_->state() == deskmate::protocol::SessionState::Reconfiguring;
+}
+
+bool SessionLink::peer_supports_hdr10() const {
+  if (!allow_hevc_ || !allow_hdr10_p010_) {
+    return false;
+  }
+  std::lock_guard lock(session_mutex_);
+  if (session_ == nullptr) {
+    return false;
+  }
+  const auto& peer = session_->peer_capabilities();
+  if (!peer.has_value()) {
+    return false;
+  }
+  const bool has_p010 =
+      std::find(peer->pixel_formats.begin(), peer->pixel_formats.end(),
+                deskmate::protocol::PixelFormat::P010) !=
+      peer->pixel_formats.end();
+  const bool has_hevc =
+      std::find(peer->encoders.begin(), peer->encoders.end(),
+                deskmate::protocol::VideoEncoder::Hevc) !=
+      peer->encoders.end();
+  return has_p010 && has_hevc;
+}
+
+bool SessionLink::request_pixel_format_reconfigure(
+    deskmate::protocol::PixelFormat target_format) {
+  std::lock_guard lock(session_mutex_);
+  if (session_ == nullptr ||
+      session_->state() != deskmate::protocol::SessionState::Streaming) {
+    return false;
+  }
+  const auto& negotiated = session_->negotiated_stream();
+  if (!negotiated.has_value()) {
+    return false;
+  }
+  if (negotiated->profile.pixel_format == target_format) {
+    return true;
+  }
+  if (target_format == deskmate::protocol::PixelFormat::P010) {
+    if (!allow_hevc_ || !allow_hdr10_p010_ ||
+        negotiated->profile.encoder != deskmate::protocol::VideoEncoder::Hevc) {
+      return false;
+    }
+  }
+  deskmate::protocol::StreamProfile next_profile = negotiated->profile;
+  next_profile.pixel_format = target_format;
+  std::uint32_t next_stream_id = random_nonzero_u32();
+  if (next_stream_id == negotiated->video_stream_id) {
+    next_stream_id = (next_stream_id ^ 0x5A5A5A5AU) | 1U;
+  }
+  const std::uint32_t next_config_id = ++next_config_id_;
+  return session_->reconfigure(next_profile, next_config_id, next_stream_id) ==
+         deskmate::protocol::SessionCommandStatus::Ok;
+}
+
 void SessionLink::send_color_profile_ack(
-    deskmate::protocol::ColorProfileMode effective_mode) {
+    deskmate::protocol::ColorProfileMode effective_mode,
+    deskmate::protocol::DynamicRangeMode effective_dynamic_range,
+    bool fallback_8bit) {
   std::lock_guard lock(session_mutex_);
   if (session_ == nullptr) {
     return;
   }
   deskmate::protocol::ColorProfileMessage msg{};
   msg.flags = deskmate::protocol::kColorProfileFlagAck;
+  if (fallback_8bit) {
+    msg.flags = static_cast<std::uint8_t>(
+        msg.flags | deskmate::protocol::kColorProfileFlagFallback8Bit);
+  }
   msg.color_mode = effective_mode;
-  msg.dynamic_range_mode = deskmate::protocol::DynamicRangeMode::Sdr8Bit;
+  msg.dynamic_range_mode = effective_dynamic_range;
   (void)session_->send_color_profile(msg);
 }
 

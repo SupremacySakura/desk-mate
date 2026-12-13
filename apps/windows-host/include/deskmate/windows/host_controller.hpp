@@ -157,6 +157,20 @@ class HostController {
         deskmate::protocol::WorkMode::ExtendedDisplay};
     std::uint64_t capture_quality_revision{0};
     std::uint64_t capture_color_profile_revision{0};
+    std::uint64_t last_color_profile_rev{0};
+    deskmate::protocol::ColorProfileMode requested_color_profile_mode{
+        deskmate::protocol::ColorProfileMode::Auto};
+    std::uint8_t requested_dynamic_range_raw{0};
+    deskmate::protocol::DynamicRangeMode requested_dynamic_range_mode{
+        deskmate::protocol::DynamicRangeMode::Sdr8Bit};
+    bool unknown_dynamic_range_fallback{false};
+    bool runtime_main10_fallback_latched{false};
+    deskmate::protocol::PixelFormat active_capture_pixel_format{
+        deskmate::protocol::PixelFormat::Nv12};
+    deskmate::protocol::DynamicRangeMode capture_effective_dynamic_range{
+        deskmate::protocol::DynamicRangeMode::Sdr8Bit};
+    bool capture_fallback_8bit{false};
+    bool capture_parsec_vdd_hdr_limited{false};
     std::string effective_color_space_label{"sRGB (BT.709)"};
     std::optional<deskmate::protocol::StreamProfile> capture_profile;
     double capture_refresh_hz{0.0};
@@ -236,6 +250,7 @@ class HostController {
   StartupManager startup_manager_;
   StartupStatus startup_status_;
   bool hevc_available_{true};
+  bool hevc_main10_available_{false};
   bool native_touch_available_{false};
 
   std::unique_ptr<LibusbAoaDiscovery> discovery_;

@@ -425,7 +425,7 @@ void HostController::discovery_loop() {
                 random_nonzero_u32(),
                 (random_nonzero_u32() & 0x3FFFFFFFU) | 1U, options_.width,
                 options_.height, advertise_hz, hevc_available_, accept_res,
-                stylus_pen_ok);
+                stylus_pen_ok, hevc_main10_available_);
             ch->session->set_mirror_available(has_physical_monitor_locked());
             std::weak_ptr<LinkChannel> weak_ch = ch;
             ch->session->set_rx_callback([weak_ch] {
@@ -699,6 +699,19 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
       {
         std::lock_guard lock(mutex_);
         ch->capture_profile.reset();
+        ch->last_color_profile_rev = 0;
+        ch->requested_color_profile_mode =
+            deskmate::protocol::ColorProfileMode::Auto;
+        ch->requested_dynamic_range_raw = 0;
+        ch->requested_dynamic_range_mode =
+            deskmate::protocol::DynamicRangeMode::Sdr8Bit;
+        ch->unknown_dynamic_range_fallback = false;
+        ch->runtime_main10_fallback_latched = false;
+        ch->active_capture_pixel_format = deskmate::protocol::PixelFormat::Nv12;
+        ch->capture_effective_dynamic_range =
+            deskmate::protocol::DynamicRangeMode::Sdr8Bit;
+        ch->capture_fallback_8bit = false;
+        ch->capture_parsec_vdd_hdr_limited = false;
         ch->capture_error.clear();
         ch->last_error.clear();
         ch->retry_after = {};
@@ -868,6 +881,20 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
         {
           std::lock_guard lock(mutex_);
           ch->capture_profile.reset();
+          ch->last_color_profile_rev = 0;
+          ch->requested_color_profile_mode =
+              deskmate::protocol::ColorProfileMode::Auto;
+          ch->requested_dynamic_range_raw = 0;
+          ch->requested_dynamic_range_mode =
+              deskmate::protocol::DynamicRangeMode::Sdr8Bit;
+          ch->unknown_dynamic_range_fallback = false;
+          ch->runtime_main10_fallback_latched = false;
+          ch->active_capture_pixel_format =
+              deskmate::protocol::PixelFormat::Nv12;
+          ch->capture_effective_dynamic_range =
+              deskmate::protocol::DynamicRangeMode::Sdr8Bit;
+          ch->capture_fallback_8bit = false;
+          ch->capture_parsec_vdd_hdr_limited = false;
           if (handshake_retry) {
             ch->last_error = "等待设备授权（" + fail_reason + "，自动重试中）";
           } else {
@@ -976,16 +1003,65 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
     const auto cur_color_rev = ch->session->color_profile_revision();
     const bool mode_or_quality_changed =
         (cur_work_mode != last_work_mode) ||
-        (cur_quality_rev != last_quality_rev) ||
-        (cur_color_rev != last_color_rev);
+        (cur_quality_rev != last_quality_rev);
     if (mode_or_quality_changed) {
       last_work_mode = cur_work_mode;
       last_quality_rev = cur_quality_rev;
-      last_color_rev = cur_color_rev;
       if (ch->injector != nullptr) {
         std::lock_guard ilock(ch->injector_mutex);
         ch->injector->set_drawing_tablet_mode(
             cur_work_mode == deskmate::protocol::WorkMode::DrawingTablet);
+      }
+    }
+    bool color_apply_immediately = false;
+    if (cur_color_rev != last_color_rev) {
+      last_color_rev = cur_color_rev;
+      const auto color_prof = ch->session->color_profile();
+      const auto req_dr_raw =
+          static_cast<std::uint8_t>(color_prof.dynamic_range_mode);
+      const bool known_dr = deskmate::protocol::is_known_dynamic_range_mode(
+          color_prof.dynamic_range_mode);
+      const auto req_dr = known_dr
+                              ? color_prof.dynamic_range_mode
+                              : deskmate::protocol::DynamicRangeMode::Sdr8Bit;
+      const bool unknown_dr_fb = !known_dr;
+      bool runtime_latched = false;
+      {
+        std::lock_guard lock(mutex_);
+        ch->last_color_profile_rev = cur_color_rev;
+        ch->requested_color_profile_mode = color_prof.color_mode;
+        ch->requested_dynamic_range_raw = req_dr_raw;
+        ch->requested_dynamic_range_mode = req_dr;
+        ch->unknown_dynamic_range_fallback = unknown_dr_fb;
+        runtime_latched = ch->runtime_main10_fallback_latched;
+      }
+      const auto cur_profile = ch->session->negotiated_profile();
+      PixelFormatUpdateInput upd_in{};
+      upd_in.requested_dynamic_range = req_dr;
+      upd_in.unknown_dynamic_range = unknown_dr_fb;
+      upd_in.peer_supports_hdr10 = ch->session->peer_supports_hdr10();
+      upd_in.hevc_active =
+          cur_profile.has_value() &&
+          cur_profile->encoder == deskmate::protocol::VideoEncoder::Hevc;
+      upd_in.hardware_main10_available = hevc_main10_available_;
+      upd_in.runtime_main10_fallback_latched = runtime_latched;
+      upd_in.negotiated_pixel_format =
+          cur_profile.has_value() ? cur_profile->pixel_format
+                                  : deskmate::protocol::PixelFormat::Nv12;
+      upd_in.is_reconfiguring = ch->session->is_reconfiguring();
+      const auto action = plan_pixel_format_update(upd_in);
+      if (action.clear_runtime_fallback_latch) {
+        std::lock_guard lock(mutex_);
+        ch->runtime_main10_fallback_latched = false;
+      }
+      if (action.kind == PixelFormatUpdateKind::Reconfigure) {
+        if (ch->session->request_pixel_format_reconfigure(
+                action.target_pixel_format)) {
+          { std::lock_guard wlock(ch->wake_mutex); ch->wakeup = true; }
+          signal_channel(ch);
+        }
+      } else if (action.kind == PixelFormatUpdateKind::ApplyImmediately) {
+        color_apply_immediately = true;
       }
     }
     const bool cap_active = ch->capture_active.load(std::memory_order_acquire);
@@ -993,7 +1069,8 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
         ch->capture_dirty.exchange(false, std::memory_order_acq_rel);
     const auto retry_ns = ch->retry_after_ns.load(std::memory_order_acquire);
     const bool want_capture = ch->session->capture_requested();
-    if (state_changed || cap_dirty || mode_or_quality_changed) {
+    if (state_changed || cap_dirty || mode_or_quality_changed ||
+        color_apply_immediately) {
       request_capture_sync(ch, true);
     } else if (cap_active != want_capture &&
                (!want_capture || retry_ns == 0 || now_ns >= retry_ns)) {

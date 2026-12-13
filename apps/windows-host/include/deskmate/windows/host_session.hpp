@@ -29,7 +29,8 @@ class SessionLink final : public LinkSession {
               std::uint32_t video_stream_id, std::uint32_t config_id,
               std::uint16_t width, std::uint16_t height, std::uint16_t hz,
               bool allow_hevc, bool accept_device_resolution = true,
-              bool stylus_pen_available = true);
+              bool stylus_pen_available = true,
+              bool allow_hdr10_p010 = false);
   ~SessionLink() override;
 
   [[nodiscard]] std::uint64_t id() const override { return link_id_; }
@@ -84,8 +85,15 @@ class SessionLink final : public LinkSession {
   [[nodiscard]] deskmate::protocol::ColorProfileMessage color_profile()
       const override;
   [[nodiscard]] std::uint64_t color_profile_revision() const override;
+  [[nodiscard]] bool is_reconfiguring() const override;
+  [[nodiscard]] bool peer_supports_hdr10() const override;
+  [[nodiscard]] bool request_pixel_format_reconfigure(
+      deskmate::protocol::PixelFormat target_format) override;
   void send_color_profile_ack(
-      deskmate::protocol::ColorProfileMode effective_mode) override;
+      deskmate::protocol::ColorProfileMode effective_mode,
+      deskmate::protocol::DynamicRangeMode effective_dynamic_range =
+          deskmate::protocol::DynamicRangeMode::Sdr8Bit,
+      bool fallback_8bit = false) override;
   bool send_mic_control(deskmate::protocol::MicControlMessage msg) override;
   [[nodiscard]] std::vector<deskmate::protocol::MicControlMessage>
   take_mic_control_messages() override;
@@ -147,6 +155,7 @@ class SessionLink final : public LinkSession {
   std::uint16_t hz_;
   bool allow_hevc_;
   bool stylus_pen_available_{true};
+  bool allow_hdr10_p010_{false};
   std::atomic<bool> accept_device_resolution_;
   std::atomic<bool> mirror_available_{true};
   std::unique_ptr<LinkTransport> transport_;

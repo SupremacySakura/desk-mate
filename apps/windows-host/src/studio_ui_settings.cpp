@@ -882,10 +882,15 @@ float StudioWindowController::draw_settings_system(const RenderTarget& t,
                             f_ui_11_.Get(), std::move(on_btn), 100.0F);
     }
   };
-  sys_row(0, "画面采集编码", state_.hevc_available ? "HEVC / H.264" : "H.264",
+  sys_row(0, "画面采集编码",
+          state_.hevc_main10_available
+              ? "HEVC Main10 / H.264"
+              : (state_.hevc_available ? "HEVC / H.264" : "H.264"),
           Tone::Positive,
-          "DXGI Desktop Duplication + Media Foundation 硬件/软件回退", nullptr,
-          {});
+          state_.hevc_main10_available
+              ? "DXGI Desktop Duplication + Media Foundation 10-bit 硬件 Main10 / H.264"
+              : "DXGI Desktop Duplication + Media Foundation 硬件/软件回退",
+          nullptr, {});
   const std::string vdd_badge =
       state_.vdd_installed
           ? (state_.vdd_backend_name.empty() ? std::string("虚拟屏就绪")

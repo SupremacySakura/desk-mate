@@ -3635,6 +3635,525 @@ void test_windows_virtual_mic_vbcable_match_and_ring_buffer() {
   CHECK(ring.available_frames() == 0U);
 }
 
+std::uint16_t float_to_fp16_bits_for_test(float value) {
+  std::uint32_t bits = 0;
+  std::memcpy(&bits, &value, sizeof(bits));
+  const std::uint32_t sign = (bits >> 16U) & 0x8000U;
+  const int exp = static_cast<int>((bits >> 23U) & 0xFFU) - 127;
+  const std::uint32_t mant = bits & 0x7FFFFFU;
+  if (exp == 128) {
+    return static_cast<std::uint16_t>(sign | 0x7C00U |
+                                      (mant != 0U ? 0x0200U : 0U));
+  }
+  if (exp > 15) {
+    return static_cast<std::uint16_t>(sign | 0x7C00U);
+  }
+  if (exp < -14) {
+    if (exp < -24) {
+      return static_cast<std::uint16_t>(sign);
+    }
+    const std::uint32_t sub = (0x800000U | mant) >> static_cast<unsigned>(-14 - exp + 13);
+    return static_cast<std::uint16_t>(sign | sub);
+  }
+  return static_cast<std::uint16_t>(
+      sign | (static_cast<std::uint32_t>(exp + 15) << 10U) | (mant >> 13U));
+}
+
+void test_pq_oetf_eotf_roundtrip_and_clamping() {
+  using namespace deskmate::windows;
+  CHECK(linear_nits_to_pq(0.0F) == 0.0F);
+  CHECK(linear_nits_to_pq(-50.0F) == 0.0F);
+  CHECK(linear_nits_to_pq(std::numeric_limits<float>::quiet_NaN()) == 0.0F);
+  CHECK(linear_nits_to_pq(-std::numeric_limits<float>::infinity()) == 0.0F);
+  CHECK(std::abs(linear_nits_to_pq(10000.0F) - 1.0F) < 1e-4F);
+  CHECK(std::abs(linear_nits_to_pq(25000.0F) - 1.0F) < 1e-4F);
+
+  const float test_nits[] = {0.0F, 80.0F, 100.0F, 203.0F, 1000.0F, 4000.0F, 10000.0F};
+  for (float nits : test_nits) {
+    const float pq = linear_nits_to_pq(nits);
+    const float roundtrip = pq_to_linear_nits(pq);
+    const float tol = std::max(0.5F, nits * 0.005F);
+    CHECK(std::abs(roundtrip - nits) <= tol);
+  }
+  // 100 nits PQ is ~0.5081, 1000 nits PQ is ~0.7518.
+  CHECK(std::abs(linear_nits_to_pq(100.0F) - 0.5081F) < 0.005F);
+  CHECK(std::abs(linear_nits_to_pq(1000.0F) - 0.7518F) < 0.005F);
+
+  // D65 white (1, 1, 1) must be preserved by BT.709 -> BT.2020 matrix.
+  const auto w2020 = bt709_to_bt2020_linear(1.0F, 1.0F, 1.0F);
+  CHECK(std::abs(w2020[0] - 1.0F) < 1e-4F);
+  CHECK(std::abs(w2020[1] - 1.0F) < 1e-4F);
+  CHECK(std::abs(w2020[2] - 1.0F) < 1e-4F);
+
+  // P010 MSB-aligned packing: low 6 bits always zero.
+  CHECK(pack_p010_sample(-5) == 0U);
+  CHECK(pack_p010_sample(64) == (64U << 6U));
+  CHECK(pack_p010_sample(512) == (512U << 6U));
+  CHECK(pack_p010_sample(940) == (940U << 6U));
+  CHECK(pack_p010_sample(1500) == (1023U << 6U));
+  CHECK((pack_p010_sample(333) & 0x3FU) == 0U);
+}
+
+void test_scrgb_fp16_to_p010_bt2020_pq_accuracy() {
+  using namespace deskmate::windows;
+  constexpr int kW = 4;
+  constexpr int kH = 4;
+  auto make_solid_fp16 = [&](float r, float g, float b) {
+    std::vector<std::uint16_t> buf(static_cast<std::size_t>(kW * kH * 4));
+    const std::uint16_t hr = float_to_fp16_bits_for_test(r);
+    const std::uint16_t hg = float_to_fp16_bits_for_test(g);
+    const std::uint16_t hb = float_to_fp16_bits_for_test(b);
+    const std::uint16_t ha = float_to_fp16_bits_for_test(1.0F);
+    for (int i = 0; i < kW * kH; ++i) {
+      buf[static_cast<std::size_t>(i * 4 + 0)] = hr;
+      buf[static_cast<std::size_t>(i * 4 + 1)] = hg;
+      buf[static_cast<std::size_t>(i * 4 + 2)] = hb;
+      buf[static_cast<std::size_t>(i * 4 + 3)] = ha;
+    }
+    return buf;
+  };
+  auto read_u16 = [](const std::vector<std::uint8_t>& v, std::size_t idx) {
+    std::uint16_t val = 0;
+    std::memcpy(&val, v.data() + idx * 2U, sizeof(val));
+    return val;
+  };
+
+  std::vector<std::uint8_t> out;
+  // 1.0 scRGB = 80 nits white.
+  const auto white80 = make_solid_fp16(1.0F, 1.0F, 1.0F);
+  convert_scrgb_fp16_to_p010_bt2020_pq(
+      reinterpret_cast<const std::uint8_t*>(white80.data()), kW * 8, kW, kH,
+      kW, kH, out);
+  CHECK(out.size() == static_cast<std::size_t>(kW * kH * 3));
+  const float pq80 = linear_nits_to_pq(80.0F);
+  const int expected_y80 = static_cast<int>(std::lround(64.0F + 876.0F * pq80));
+  for (std::size_t i = 0; i < static_cast<std::size_t>(kW * kH); ++i) {
+    const std::uint16_t raw = read_u16(out, i);
+    CHECK((raw & 0x3FU) == 0U);
+    CHECK(std::abs(static_cast<int>(raw >> 6U) - expected_y80) <= 2);
+  }
+  for (std::size_t i = static_cast<std::size_t>(kW * kH);
+       i < static_cast<std::size_t>(kW * kH * 3 / 2); ++i) {
+    const std::uint16_t raw = read_u16(out, i);
+    CHECK((raw & 0x3FU) == 0U);
+    CHECK(std::abs(static_cast<int>(raw >> 6U) - 512) <= 2);
+  }
+
+  // 12.5 scRGB = 1000 nits HDR peak white.
+  const auto white1000 = make_solid_fp16(12.5F, 12.5F, 12.5F);
+  convert_scrgb_fp16_to_p010_bt2020_pq(
+      reinterpret_cast<const std::uint8_t*>(white1000.data()), kW * 8, kW, kH,
+      kW, kH, out);
+  const float pq1000 = linear_nits_to_pq(1000.0F);
+  const int expected_y1000 =
+      static_cast<int>(std::lround(64.0F + 876.0F * pq1000));
+  CHECK(std::abs(static_cast<int>(read_u16(out, 0) >> 6U) - expected_y1000) <= 2);
+
+  // Negative & NaN inputs must clamp safely to limited black (Y=64, UV=512).
+  const auto neg_nan =
+      make_solid_fp16(-2.0F, std::numeric_limits<float>::quiet_NaN(), -0.5F);
+  convert_scrgb_fp16_to_p010_bt2020_pq(
+      reinterpret_cast<const std::uint8_t*>(neg_nan.data()), kW * 8, kW, kH,
+      kW, kH, out);
+  CHECK((read_u16(out, 0) >> 6U) == 64U);
+  CHECK((read_u16(out, static_cast<std::size_t>(kW * kH)) >> 6U) == 512U);
+}
+
+void test_r10g10b10a2_and_sdr10_to_p010_accuracy() {
+  using namespace deskmate::windows;
+  constexpr int kW = 4;
+  constexpr int kH = 4;
+  auto pack_1010102 = [](std::uint32_t r, std::uint32_t g, std::uint32_t b) {
+    return (r & 0x3FFU) | ((g & 0x3FFU) << 10U) | ((b & 0x3FFU) << 20U) |
+           (3U << 30U);
+  };
+  auto read_u16 = [](const std::vector<std::uint8_t>& v, std::size_t idx) {
+    std::uint16_t val = 0;
+    std::memcpy(&val, v.data() + idx * 2U, sizeof(val));
+    return val;
+  };
+
+  // R10G10B10A2 PQ full white (1023, 1023, 1023) -> Y=940, UV=512.
+  std::vector<std::uint32_t> pq_white(static_cast<std::size_t>(kW * kH),
+                                      pack_1010102(1023U, 1023U, 1023U));
+  std::vector<std::uint8_t> out;
+  convert_r10g10b10a2_pq_to_p010_bt2020_pq(
+      reinterpret_cast<const std::uint8_t*>(pq_white.data()), kW * 4, kW, kH,
+      kW, kH, out);
+  CHECK(out.size() == static_cast<std::size_t>(kW * kH * 3));
+  CHECK((read_u16(out, 0) & 0x3FU) == 0U);
+  CHECK((read_u16(out, 0) >> 6U) == 940U);
+  CHECK((read_u16(out, static_cast<std::size_t>(kW * kH)) >> 6U) == 512U);
+
+  // scRGB FP16 -> SDR10 white (1.0 at 80 nits SDR white) -> Y=940, UV=512.
+  std::vector<std::uint16_t> fp16_white(static_cast<std::size_t>(kW * kH * 4),
+                                        float_to_fp16_bits_for_test(1.0F));
+  convert_scrgb_fp16_to_p010_sdr10(
+      reinterpret_cast<const std::uint8_t*>(fp16_white.data()), kW * 8, kW, kH,
+      kW, kH, 80.0F, false, false, out);
+  CHECK((read_u16(out, 0) >> 6U) == 940U);
+  CHECK((read_u16(out, static_cast<std::size_t>(kW * kH)) >> 6U) == 512U);
+
+  // BGRA8 -> P010 BT.709 limited white -> Y=940, UV=512.
+  std::vector<std::uint8_t> bgra_white(static_cast<std::size_t>(kW * kH * 4),
+                                       255U);
+  convert_bgra_to_p010_bt709_limited(bgra_white.data(), kW * 4, kW, kH, kW, kH,
+                                     out);
+  CHECK(out.size() == static_cast<std::size_t>(kW * kH * 3));
+  CHECK((read_u16(out, 0) & 0x3FU) == 0U);
+  CHECK((read_u16(out, 0) >> 6U) == 940U);
+  CHECK((read_u16(out, static_cast<std::size_t>(kW * kH)) >> 6U) == 512U);
+}
+
+void test_resolve_windows_color_config_matrix() {
+  using namespace deskmate::windows;
+  using deskmate::protocol::ColorProfileMode;
+  using deskmate::protocol::DynamicRangeMode;
+  using deskmate::protocol::PixelFormat;
+
+  // 1. Physical HDR display + Hdr10Pq + P010 -> true HDR10 BT.2020 PQ.
+  const auto hdr_phys = resolve_windows_color_config(
+      ColorProfileMode::Auto, static_cast<std::uint8_t>(DynamicRangeMode::Hdr10Pq),
+      true, true, PixelFormat::P010, true, true, true, false,
+      VirtualDisplayBackend::None, false);
+  CHECK(hdr_phys.effective_color_space == EffectiveColorSpace::Bt2020Pq);
+  CHECK(hdr_phys.effective_dynamic_range == DynamicRangeMode::Hdr10Pq);
+  CHECK(!hdr_phys.fallback_8bit);
+  CHECK(!hdr_phys.parsec_vdd_hdr_limited);
+  CHECK(format_windows_color_diagnostic_label(
+            hdr_phys.effective_color_space, hdr_phys.effective_dynamic_range,
+            PixelFormat::P010, hdr_phys.fallback_8bit,
+            hdr_phys.parsec_vdd_hdr_limited) == "10-bit HDR10 (BT.2020 PQ)");
+
+  // 2. Parsec VDD + Hdr10Pq + P010 -> Sdr10Bit with parsec_vdd_hdr_limited.
+  const auto parsec_vdd = resolve_windows_color_config(
+      ColorProfileMode::Auto, static_cast<std::uint8_t>(DynamicRangeMode::Hdr10Pq),
+      true, true, PixelFormat::P010, true, true, true, true,
+      VirtualDisplayBackend::ParsecVdd, false);
+  CHECK(parsec_vdd.effective_dynamic_range == DynamicRangeMode::Sdr10Bit);
+  CHECK(parsec_vdd.parsec_vdd_hdr_limited);
+  CHECK(!parsec_vdd.fallback_8bit);
+  const auto parsec_label = format_windows_color_diagnostic_label(
+      parsec_vdd.effective_color_space, parsec_vdd.effective_dynamic_range,
+      PixelFormat::P010, parsec_vdd.fallback_8bit,
+      parsec_vdd.parsec_vdd_hdr_limited);
+  CHECK(parsec_label.find("Parsec VDD") != std::string::npos);
+
+  // 3. MttVDD + HDR on + Hdr10Pq + P010 -> true HDR10 BT.2020 PQ.
+  const auto mtt_vdd = resolve_windows_color_config(
+      ColorProfileMode::Auto, static_cast<std::uint8_t>(DynamicRangeMode::Hdr10Pq),
+      true, true, PixelFormat::P010, true, true, true, true,
+      VirtualDisplayBackend::MttVdd, false);
+  CHECK(mtt_vdd.effective_color_space == EffectiveColorSpace::Bt2020Pq);
+  CHECK(mtt_vdd.effective_dynamic_range == DynamicRangeMode::Hdr10Pq);
+  CHECK(!mtt_vdd.parsec_vdd_hdr_limited);
+
+  // 4. Physical SDR (HDR off) + Hdr10Pq + P010 -> Sdr10Bit (no fake HDR10).
+  const auto sdr_phys = resolve_windows_color_config(
+      ColorProfileMode::Auto, static_cast<std::uint8_t>(DynamicRangeMode::Hdr10Pq),
+      true, true, PixelFormat::P010, true, false, false, false,
+      VirtualDisplayBackend::None, false);
+  CHECK(sdr_phys.effective_dynamic_range == DynamicRangeMode::Sdr10Bit);
+  CHECK(sdr_phys.effective_color_space == EffectiveColorSpace::Bt709);
+
+  // 5. Unknown dynamic_range_raw (99) -> Sdr8Bit + fallback_8bit.
+  const auto unknown_dr = resolve_windows_color_config(
+      ColorProfileMode::Auto, 99U, true, true, PixelFormat::Nv12, true, true,
+      true, false, VirtualDisplayBackend::None, false);
+  CHECK(unknown_dr.effective_dynamic_range == DynamicRangeMode::Sdr8Bit);
+  CHECK(unknown_dr.fallback_8bit);
+
+  // 6. Force fallback 8-bit -> Sdr8Bit + fallback_8bit + label contains 8-bit 回退.
+  const auto forced_fb = resolve_windows_color_config(
+      ColorProfileMode::StandardSrgb,
+      static_cast<std::uint8_t>(DynamicRangeMode::Hdr10Pq), true, true,
+      PixelFormat::Nv12, false, true, true, false, VirtualDisplayBackend::None,
+      true);
+  CHECK(forced_fb.effective_dynamic_range == DynamicRangeMode::Sdr8Bit);
+  CHECK(forced_fb.fallback_8bit);
+  const auto fb_label = format_windows_color_diagnostic_label(
+      forced_fb.effective_color_space, forced_fb.effective_dynamic_range,
+      PixelFormat::Nv12, forced_fb.fallback_8bit,
+      forced_fb.parsec_vdd_hdr_limited);
+  CHECK(fb_label.find("8-bit") != std::string::npos);
+}
+
+void test_pixel_format_state_machine_planner_scenarios() {
+  using namespace deskmate::windows;
+  using deskmate::protocol::DynamicRangeMode;
+  using deskmate::protocol::PixelFormat;
+
+  // Scenario A: Negotiated P010, default Sdr8Bit -> ReconfigureAndWait(Nv12).
+  {
+    PixelFormatSyncInput in{};
+    in.requested_dynamic_range = DynamicRangeMode::Sdr8Bit;
+    in.peer_supports_hdr10 = true;
+    in.hevc_active = true;
+    in.hardware_main10_available = true;
+    in.negotiated_pixel_format = PixelFormat::P010;
+    const auto act = plan_pixel_format_sync(in);
+    CHECK(act.kind == PixelFormatSyncKind::ReconfigureAndWait);
+    CHECK(act.target_pixel_format == PixelFormat::Nv12);
+    CHECK(!act.fallback_8bit);
+  }
+
+  // Scenario B: In-flight reconfigure receives SetColorProfile(Hdr10Pq) -> Ignore.
+  {
+    PixelFormatUpdateInput in{};
+    in.requested_dynamic_range = DynamicRangeMode::Hdr10Pq;
+    in.peer_supports_hdr10 = true;
+    in.hevc_active = true;
+    in.hardware_main10_available = true;
+    in.negotiated_pixel_format = PixelFormat::P010;
+    in.is_reconfiguring = true;
+    const auto act = plan_pixel_format_update(in);
+    CHECK(act.kind == PixelFormatUpdateKind::Ignore);
+  }
+
+  // Scenario C: Stable Nv12 receives Hdr10Pq with full Main10 support -> Reconfigure(P010).
+  {
+    PixelFormatUpdateInput in{};
+    in.requested_dynamic_range = DynamicRangeMode::Hdr10Pq;
+    in.peer_supports_hdr10 = true;
+    in.hevc_active = true;
+    in.hardware_main10_available = true;
+    in.negotiated_pixel_format = PixelFormat::Nv12;
+    const auto act = plan_pixel_format_update(in);
+    CHECK(act.kind == PixelFormatUpdateKind::Reconfigure);
+    CHECK(act.target_pixel_format == PixelFormat::P010);
+    CHECK(!act.fallback_8bit);
+  }
+
+  // Scenario D: Runtime Main10 fallback latched -> Hdr10Pq stays on Nv12;
+  // switching to Sdr8Bit clears the latch.
+  {
+    PixelFormatUpdateInput in{};
+    in.requested_dynamic_range = DynamicRangeMode::Hdr10Pq;
+    in.peer_supports_hdr10 = true;
+    in.hevc_active = true;
+    in.hardware_main10_available = true;
+    in.runtime_main10_fallback_latched = true;
+    in.negotiated_pixel_format = PixelFormat::Nv12;
+    const auto act1 = plan_pixel_format_update(in);
+    CHECK(act1.kind == PixelFormatUpdateKind::ApplyImmediately);
+    CHECK(act1.target_pixel_format == PixelFormat::Nv12);
+    CHECK(act1.fallback_8bit);
+    CHECK(!act1.clear_runtime_fallback_latch);
+
+    in.requested_dynamic_range = DynamicRangeMode::Sdr8Bit;
+    const auto act2 = plan_pixel_format_update(in);
+    CHECK(act2.kind == PixelFormatUpdateKind::ApplyImmediately);
+    CHECK(act2.clear_runtime_fallback_latch);
+  }
+
+  // Scenario E: Unknown dynamic range -> forces Nv12 with fallback_8bit.
+  {
+    PixelFormatUpdateInput in{};
+    in.requested_dynamic_range = DynamicRangeMode::Sdr8Bit;
+    in.unknown_dynamic_range = true;
+    in.peer_supports_hdr10 = true;
+    in.hevc_active = true;
+    in.hardware_main10_available = true;
+    in.negotiated_pixel_format = PixelFormat::P010;
+    const auto act = plan_pixel_format_update(in);
+    CHECK(act.kind == PixelFormatUpdateKind::Reconfigure);
+    CHECK(act.target_pixel_format == PixelFormat::Nv12);
+    CHECK(act.fallback_8bit);
+  }
+
+  // Scenario F: No HW Main10 -> stays Nv12 with fallback_8bit when 10-bit requested.
+  {
+    PixelFormatUpdateInput in{};
+    in.requested_dynamic_range = DynamicRangeMode::Sdr10Bit;
+    in.peer_supports_hdr10 = true;
+    in.hevc_active = true;
+    in.hardware_main10_available = false;
+    in.negotiated_pixel_format = PixelFormat::Nv12;
+    const auto act = plan_pixel_format_update(in);
+    CHECK(act.kind == PixelFormatUpdateKind::ApplyImmediately);
+    CHECK(act.target_pixel_format == PixelFormat::Nv12);
+    CHECK(act.fallback_8bit);
+  }
+
+  // Scenario G: Stable P010 + Hdr10Pq -> KeepCurrent when running P010,
+  // RestartCapture(P010) when not running.
+  {
+    PixelFormatSyncInput in{};
+    in.requested_dynamic_range = DynamicRangeMode::Hdr10Pq;
+    in.peer_supports_hdr10 = true;
+    in.hevc_active = true;
+    in.hardware_main10_available = true;
+    in.negotiated_pixel_format = PixelFormat::P010;
+    in.active_capture_pixel_format = PixelFormat::P010;
+    in.capture_running = true;
+    const auto act1 = plan_pixel_format_sync(in);
+    CHECK(act1.kind == PixelFormatSyncKind::KeepCurrent);
+
+    in.capture_running = false;
+    const auto act2 = plan_pixel_format_sync(in);
+    CHECK(act2.kind == PixelFormatSyncKind::RestartCapture);
+    CHECK(act2.target_pixel_format == PixelFormat::P010);
+  }
+}
+
+void test_session_link_hdr10_negotiation_reconfigure_and_ack() {
+  using namespace deskmate::protocol;
+  using namespace deskmate::windows;
+
+  struct DuplexPipe {
+    std::mutex mutex;
+    std::vector<std::uint8_t> host_to_client;
+    std::vector<std::uint8_t> client_to_host;
+  };
+  auto pipe = std::make_shared<DuplexPipe>();
+
+  class HostPipeTransport final : public LinkTransport {
+   public:
+    explicit HostPipeTransport(std::shared_ptr<DuplexPipe> p)
+        : pipe_(std::move(p)) {}
+    IoResult read(std::span<std::uint8_t> dst) override {
+      std::lock_guard lock(pipe_->mutex);
+      if (pipe_->client_to_host.empty()) {
+        return {IoStatus::WouldBlock, 0};
+      }
+      const std::size_t n = std::min(dst.size(), pipe_->client_to_host.size());
+      std::memcpy(dst.data(), pipe_->client_to_host.data(), n);
+      pipe_->client_to_host.erase(pipe_->client_to_host.begin(),
+                                  pipe_->client_to_host.begin() +
+                                      static_cast<std::ptrdiff_t>(n));
+      return {IoStatus::Ok, n};
+    }
+    IoResult write(std::span<const std::uint8_t> src) override {
+      std::lock_guard lock(pipe_->mutex);
+      pipe_->host_to_client.insert(pipe_->host_to_client.end(), src.begin(),
+                                   src.end());
+      return {IoStatus::Ok, src.size()};
+    }
+    [[nodiscard]] bool alive() const override { return true; }
+
+   private:
+    std::shared_ptr<DuplexPipe> pipe_;
+  };
+
+  class ClientPipeTransport final : public ByteIo {
+   public:
+    explicit ClientPipeTransport(std::shared_ptr<DuplexPipe> p)
+        : pipe_(std::move(p)) {}
+    IoResult read(std::span<std::uint8_t> dst) override {
+      std::lock_guard lock(pipe_->mutex);
+      if (pipe_->host_to_client.empty()) {
+        return {IoStatus::WouldBlock, 0};
+      }
+      const std::size_t n = std::min(dst.size(), pipe_->host_to_client.size());
+      std::memcpy(dst.data(), pipe_->host_to_client.data(), n);
+      pipe_->host_to_client.erase(pipe_->host_to_client.begin(),
+                                  pipe_->host_to_client.begin() +
+                                      static_cast<std::ptrdiff_t>(n));
+      return {IoStatus::Ok, n};
+    }
+    IoResult write(std::span<const std::uint8_t> src) override {
+      std::lock_guard lock(pipe_->mutex);
+      pipe_->client_to_host.insert(pipe_->client_to_host.end(), src.begin(),
+                                   src.end());
+      return {IoStatus::Ok, src.size()};
+    }
+
+   private:
+    std::shared_ptr<DuplexPipe> pipe_;
+  };
+
+  deskmate::platform::AoaIdentity id;
+  id.product = "HDRTablet";
+  id.port_path = "1:9";
+  SessionLink host_link(std::make_unique<HostPipeTransport>(pipe), id, 1U, 777U,
+                        1U, 1920, 1200, 60, true, true, false, true);
+
+  DeviceSessionConfig dev_cfg{};
+  dev_cfg.session_nonce = 888U;
+  dev_cfg.client_platform = ClientPlatform::Android;
+  dev_cfg.capabilities.resolutions = {{1920, 1200, 60}};
+  dev_cfg.capabilities.encoders = {VideoEncoder::Hevc, VideoEncoder::H264};
+  dev_cfg.capabilities.pixel_formats = {PixelFormat::P010, PixelFormat::Nv12};
+
+  ClientPipeTransport client_transport(pipe);
+  ManualClock clock;
+  DeviceSession client_session(client_transport, clock, dev_cfg, nullptr);
+  client_session.start();
+
+  std::uint64_t frame_ts = 1000U;
+  auto pump_both = [&](int rounds) {
+    for (int i = 0; i < rounds; ++i) {
+      host_link.pump();
+      if (host_link.take_keyframe_request() != 0U) {
+        host_link.submit_video(
+            std::vector<std::uint8_t>{0x00, 0x00, 0x00, 0x01, 0x26, 0x01, 0xAF},
+            ++frame_ts, true);
+        host_link.pump();
+      }
+      client_session.pump();
+      clock.advance_ns(5'000'000ULL);
+    }
+  };
+
+  pump_both(30);
+  CHECK(host_link.state() == SessionState::Streaming);
+  host_link.submit_video(
+      std::vector<std::uint8_t>{0x00, 0x00, 0x00, 0x01, 0x26, 0x01, 0xAF},
+      ++frame_ts, true);
+  pump_both(10);
+  CHECK(client_session.state() == SessionState::Streaming);
+  CHECK(host_link.peer_supports_hdr10());
+  CHECK(host_link.negotiated_profile().has_value());
+  CHECK(host_link.negotiated_profile()->encoder == VideoEncoder::Hevc);
+  CHECK(host_link.negotiated_profile()->pixel_format == PixelFormat::P010);
+  CHECK(!host_link.is_reconfiguring());
+
+  // Reconfigure P010 -> Nv12.
+  CHECK(host_link.request_pixel_format_reconfigure(PixelFormat::Nv12));
+  CHECK(host_link.is_reconfiguring());
+  pump_both(30);
+  CHECK(!host_link.is_reconfiguring());
+  CHECK(host_link.state() == SessionState::Streaming);
+  CHECK(host_link.negotiated_profile()->pixel_format == PixelFormat::Nv12);
+
+  // Reconfigure Nv12 -> P010.
+  CHECK(host_link.request_pixel_format_reconfigure(PixelFormat::P010));
+  CHECK(host_link.is_reconfiguring());
+  pump_both(30);
+  CHECK(!host_link.is_reconfiguring());
+  CHECK(host_link.negotiated_profile()->pixel_format == PixelFormat::P010);
+
+  // Client requests Hdr10Pq -> Host sees revision increment & sends ACK.
+  const auto rev_before = host_link.color_profile_revision();
+  ColorProfileMessage req{};
+  req.color_mode = ColorProfileMode::Auto;
+  req.dynamic_range_mode = DynamicRangeMode::Hdr10Pq;
+  CHECK(client_session.send_color_profile(req) == SessionCommandStatus::Ok);
+  pump_both(20);
+  CHECK(host_link.color_profile_revision() > rev_before);
+  CHECK(host_link.color_profile().dynamic_range_mode ==
+        DynamicRangeMode::Hdr10Pq);
+
+  host_link.send_color_profile_ack(ColorProfileMode::Auto,
+                                   DynamicRangeMode::Hdr10Pq, false);
+  pump_both(20);
+  const auto acks1 = client_session.take_color_profile_messages();
+  CHECK(!acks1.empty());
+  CHECK(acks1.back().dynamic_range_mode == DynamicRangeMode::Hdr10Pq);
+  CHECK((acks1.back().flags & kColorProfileFlagFallback8Bit) == 0U);
+
+  host_link.send_color_profile_ack(ColorProfileMode::StandardSrgb,
+                                   DynamicRangeMode::Sdr8Bit, true);
+  pump_both(20);
+  const auto acks2 = client_session.take_color_profile_messages();
+  CHECK(!acks2.empty());
+  CHECK(acks2.back().dynamic_range_mode == DynamicRangeMode::Sdr8Bit);
+  CHECK((acks2.back().flags & kColorProfileFlagFallback8Bit) != 0U);
+
+  host_link.stop();
+  client_session.stop();
+}
+
 }  // namespace
 
 int main() {
@@ -3684,6 +4203,12 @@ int main() {
   test_windows_display_placement_persistence_and_resolution();
   test_windows_auto_connect_policy_and_settings_persistence();
   test_windows_virtual_mic_vbcable_match_and_ring_buffer();
+  test_pq_oetf_eotf_roundtrip_and_clamping();
+  test_scrgb_fp16_to_p010_bt2020_pq_accuracy();
+  test_r10g10b10a2_and_sdr10_to_p010_accuracy();
+  test_resolve_windows_color_config_matrix();
+  test_pixel_format_state_machine_planner_scenarios();
+  test_session_link_hdr10_negotiation_reconfigure_and_ack();
   if (failures != 0) {
     return 1;
   }
