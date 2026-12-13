@@ -613,14 +613,15 @@ extension AppController {
                 guard let bridge = self?.bridge else { return 0 }
                 return dm_bridge_keyframe_request_id_for_link(bridge, channel.linkID)
             },
-            onColorConfigChanged: { [weak self, weak channel] appliedConfig in
+            onColorConfigChanged: { [weak self, weak channel] appliedConfig, runtimeMain10Fallback in
                 Task { @MainActor [weak self, weak channel] in
                     guard let self, let channel else { return }
                     guard let expected = weakPipeline, channel.capture === expected else { return }
                     channel.resolvedColorConfig = appliedConfig
                     channel.effectiveColorSpace = appliedConfig.effectiveColorSpace
                     channel.activeCapturePixelFormat = appliedConfig.pixelFormat
-                    if appliedConfig.fallback8Bit && channel.requestedDynamicRangeMode != .sdr8Bit {
+                    if runtimeMain10Fallback && appliedConfig.pixelFormat == .nv12 &&
+                       channel.requestedDynamicRangeMode != .sdr8Bit && !channel.unknownDynamicRangeFallback {
                         channel.runtimeMain10FallbackLatched = true
                     }
                     if let bridge = self.bridge, channel.linkID > 0 {
@@ -690,7 +691,8 @@ extension AppController {
             channel.activeCaptureFrameRate = captureFrameRate
             channel.activeCapturePixelFormat = appliedConfig.pixelFormat
             channel.captureError = nil
-            if appliedConfig.fallback8Bit && channel.requestedDynamicRangeMode != .sdr8Bit {
+            if pipeline.didTriggerRuntimeMain10Fallback() && appliedConfig.pixelFormat == .nv12 &&
+               channel.requestedDynamicRangeMode != .sdr8Bit && !channel.unknownDynamicRangeFallback {
                 channel.runtimeMain10FallbackLatched = true
             }
             if let bridge, channel.linkID > 0 {

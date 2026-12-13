@@ -283,6 +283,7 @@ struct ResolvedStreamColorConfig: Equatable {
 }
 
 enum ColorProfileUpdateAction: Equatable {
+    case deferUntilReconfigureCompletes
     case waitForPixelFormatReconfigure(desired: StreamPixelFormat)
     case applyImmediately(pixelFormat: StreamPixelFormat, forceFallback8Bit: Bool)
 }
@@ -301,9 +302,13 @@ enum PixelFormatTransitionPlanner {
     static func planColorProfileUpdate(
         requestedDynamicRangeRaw: Int32,
         currentPixelFormat: StreamPixelFormat,
+        isReconfiguring: Bool,
         requestPixelFormatReconfigure: (StreamPixelFormat) -> Bool
     ) -> (requestedRange: DynamicRangeMode, unknownFallback8Bit: Bool, action: ColorProfileUpdateAction) {
         let decoded = ResolvedStreamColorConfig.decodeDynamicRangeMode(requestedDynamicRangeRaw)
+        if isReconfiguring {
+            return (decoded.mode, decoded.unknownFallback8Bit, .deferUntilReconfigureCompletes)
+        }
         let desired = desiredPixelFormat(for: decoded.mode)
         if currentPixelFormat != desired {
             if requestPixelFormatReconfigure(desired) {

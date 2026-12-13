@@ -240,6 +240,7 @@ private func testPixelFormatStateMachineAndUnknownDynamicRange() {
     let planB = PixelFormatTransitionPlanner.planColorProfileUpdate(
         requestedDynamicRangeRaw: DynamicRangeMode.hdr10Pq.rawValue,
         currentPixelFormat: .nv12,
+        isReconfiguring: false,
         requestPixelFormatReconfigure: { desired in
             requestedFormats.append(desired)
             return true
@@ -275,6 +276,7 @@ private func testPixelFormatStateMachineAndUnknownDynamicRange() {
     let planBRejected = PixelFormatTransitionPlanner.planColorProfileUpdate(
         requestedDynamicRangeRaw: DynamicRangeMode.hdr10Pq.rawValue,
         currentPixelFormat: .nv12,
+        isReconfiguring: false,
         requestPixelFormatReconfigure: { _ in false }
     )
     expect(planBRejected.action == .applyImmediately(pixelFormat: .nv12, forceFallback8Bit: true),
@@ -300,6 +302,7 @@ private func testPixelFormatStateMachineAndUnknownDynamicRange() {
     let planUnknown = PixelFormatTransitionPlanner.planColorProfileUpdate(
         requestedDynamicRangeRaw: 5,
         currentPixelFormat: .nv12,
+        isReconfiguring: false,
         requestPixelFormatReconfigure: { _ in
             expect(false, "Scenario D: NV12 with unknown dynamic_range_mode must not trigger pixel format reconfigure")
             return false
@@ -324,7 +327,122 @@ private func testPixelFormatStateMachineAndUnknownDynamicRange() {
            resolvedUnknown.fallback8Bit,
            "Scenario D: ResolvedStreamColorConfig with forceFallback8Bit=true must resolve to NV12 Sdr8Bit with fallback8Bit=true")
 
-    print("PASS PixelFormatTransitionPlanner scenarios A/B/C and unknown dynamic_range_mode fallback (D)")
+    // Scenario E (Path A / P1-NEW-1): Initial P010 -> Nv12 downgrade in-flight (isReconfiguring == true,
+    // negotiated still P010) receives SetColorProfile(Hdr10Pq) -> must defer without calling reconfigure or
+    // switching encoder; once StreamCommitted(Nv12) completes, replaying triggers waitForPixelFormatReconfigure(.p010);
+    // once StreamCommitted(P010) completes, planTick triggers restartCapture.
+    var scenarioEReconfigCalls: [StreamPixelFormat] = []
+    let planEDeferred = PixelFormatTransitionPlanner.planColorProfileUpdate(
+        requestedDynamicRangeRaw: DynamicRangeMode.hdr10Pq.rawValue,
+        currentPixelFormat: .p010,
+        isReconfiguring: true,
+        requestPixelFormatReconfigure: { desired in
+            scenarioEReconfigCalls.append(desired)
+            return true
+        }
+    )
+    expect(planEDeferred.requestedRange == .hdr10Pq &&
+           !planEDeferred.unknownFallback8Bit &&
+           planEDeferred.action == .deferUntilReconfigureCompletes &&
+           scenarioEReconfigCalls.isEmpty,
+           "Scenario E: SetColorProfile(Hdr10Pq) during P010->Nv12 reconfigure must defer without calling reconfigure")
+
+    let planEReplay = PixelFormatTransitionPlanner.planColorProfileUpdate(
+        requestedDynamicRangeRaw: DynamicRangeMode.hdr10Pq.rawValue,
+        currentPixelFormat: .nv12,
+        isReconfiguring: false,
+        requestPixelFormatReconfigure: { desired in
+            scenarioEReconfigCalls.append(desired)
+            return true
+        }
+    )
+    expect(planEReplay.action == .waitForPixelFormatReconfigure(desired: .p010) &&
+           scenarioEReconfigCalls == [.p010],
+           "Scenario E: after StreamCommitted(Nv12), replaying deferred Hdr10Pq must request P010 reconfigure")
+
+    let tickEAfterP010Commit = PixelFormatTransitionPlanner.planTick(
+        negotiatedPixelFormat: .p010,
+        activeCapturePixelFormat: .nv12,
+        requestedDynamicRange: .hdr10Pq,
+        isReconfiguring: false,
+        runtimeMain10FallbackLatched: false
+    )
+    expect(tickEAfterP010Commit == .restartCapture,
+           "Scenario E: after StreamCommitted(P010), planTick must trigger restartCapture into P010")
+
+    // Scenario F (Path B / P1-NEW-1): Nv12 in-flight reconfigure receives SetColorProfile(Hdr10Pq) when peer does not
+    // support P010 -> defers while isReconfiguring == true; once reconfigure completes, calls reconfigure(.p010) once
+    // (returns false) and falls back immediately to NV12 with forceFallback8Bit=true; subsequent planTick returns .none.
+    var scenarioFReconfigCalls: [StreamPixelFormat] = []
+    let planFDeferred = PixelFormatTransitionPlanner.planColorProfileUpdate(
+        requestedDynamicRangeRaw: DynamicRangeMode.hdr10Pq.rawValue,
+        currentPixelFormat: .nv12,
+        isReconfiguring: true,
+        requestPixelFormatReconfigure: { desired in
+            scenarioFReconfigCalls.append(desired)
+            return false
+        }
+    )
+    expect(planFDeferred.action == .deferUntilReconfigureCompletes && scenarioFReconfigCalls.isEmpty,
+           "Scenario F: SetColorProfile(Hdr10Pq) during NV12 reconfigure must defer without premature rejection")
+
+    let planFReplay = PixelFormatTransitionPlanner.planColorProfileUpdate(
+        requestedDynamicRangeRaw: DynamicRangeMode.hdr10Pq.rawValue,
+        currentPixelFormat: .nv12,
+        isReconfiguring: false,
+        requestPixelFormatReconfigure: { desired in
+            scenarioFReconfigCalls.append(desired)
+            return false
+        }
+    )
+    expect(scenarioFReconfigCalls == [.p010] &&
+           planFReplay.action == .applyImmediately(pixelFormat: .nv12, forceFallback8Bit: true),
+           "Scenario F: after reconfigure completes, peer rejecting P010 must apply immediately with fallback8Bit=true")
+
+    let tickFAfterReject = PixelFormatTransitionPlanner.planTick(
+        negotiatedPixelFormat: .nv12,
+        activeCapturePixelFormat: .nv12,
+        requestedDynamicRange: .hdr10Pq,
+        isReconfiguring: false,
+        runtimeMain10FallbackLatched: false
+    )
+    expect(tickFAfterReject == .none,
+           "Scenario F: subsequent planTick on steady NV12 must return .none")
+
+    // Scenario G (Path C / P1-NEW-1): Nv12 -> P010 upgrade in-flight recovery starts on NV12 with fallback8Bit=true
+    // solely because negotiated == .nv12 (NOT a runtime Main10 encoder/SCStream failure), so
+    // runtimeMain10FallbackLatched stays false -> after StreamCommitted(P010), planTick restarts into P010.
+    // Contrast with a real runtime Main10 failure (runtimeMain10FallbackLatched == true) -> requests NV12 downgrade.
+    let recoveryConfigWhileNv12 = ResolvedStreamColorConfig.resolve(
+        codec: "hevc",
+        negotiatedPixelFormat: .nv12,
+        requestedColorMode: .auto,
+        requestedDynamicRange: .hdr10Pq,
+        sourceIsWideGamut: true,
+        sourceSupportsEDR: true
+    )
+    expect(recoveryConfigWhileNv12.pixelFormat == .nv12 && recoveryConfigWhileNv12.fallback8Bit,
+           "Scenario G: NV12 recovery while requesting Hdr10Pq reports fallback8Bit=true without runtime Main10 failure")
+    let tickGAfterP010Commit = PixelFormatTransitionPlanner.planTick(
+        negotiatedPixelFormat: .p010,
+        activeCapturePixelFormat: .nv12,
+        requestedDynamicRange: .hdr10Pq,
+        isReconfiguring: false,
+        runtimeMain10FallbackLatched: false
+    )
+    expect(tickGAfterP010Commit == .restartCapture,
+           "Scenario G: without runtime Main10 latch, StreamCommitted(P010) must trigger restartCapture into P010")
+    let tickGTrueRuntimeFallback = PixelFormatTransitionPlanner.planTick(
+        negotiatedPixelFormat: .p010,
+        activeCapturePixelFormat: .nv12,
+        requestedDynamicRange: .hdr10Pq,
+        isReconfiguring: false,
+        runtimeMain10FallbackLatched: true
+    )
+    expect(tickGTrueRuntimeFallback == .requestLinkDowngradeToNv12,
+           "Scenario G: true runtime Main10 failure latch must request NV12 downgrade instead of restarting into P010")
+
+    print("PASS PixelFormatTransitionPlanner scenarios A-G and unknown dynamic_range_mode fallback")
 }
 
 @main

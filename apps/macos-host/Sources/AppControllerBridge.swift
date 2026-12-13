@@ -149,70 +149,12 @@ extension AppController {
                colorRev != channel.lastColorProfileRevision {
                 channel.lastColorProfileRevision = colorRev
                 channel.runtimeMain10FallbackLatched = false
-                let requestedMode = ColorProfileMode(rawValue: colorModeRaw) ?? .auto
-                channel.colorProfileMode = requestedMode
-
-                let negotiatedPixelRaw = dm_bridge_negotiated_pixel_format_for_link(bridge, channel.linkID)
-                let currentPixelFormat = StreamPixelFormat(rawValue: negotiatedPixelRaw) ?? channel.negotiatedPixelFormat
-                let plan = PixelFormatTransitionPlanner.planColorProfileUpdate(
-                    requestedDynamicRangeRaw: dynamicRangeRaw,
-                    currentPixelFormat: currentPixelFormat,
-                    requestPixelFormatReconfigure: { desired in
-                        dm_bridge_request_pixel_format_for_link(bridge, channel.linkID, desired.rawValue) != 0
-                    }
+                channel.colorProfileMode = ColorProfileMode(rawValue: colorModeRaw) ?? .auto
+                applyPendingOrIncomingColorProfile(
+                    for: channel,
+                    bridge: bridge,
+                    dynamicRangeRaw: dynamicRangeRaw
                 )
-                channel.requestedDynamicRangeMode = plan.requestedRange
-                channel.unknownDynamicRangeFallback = plan.unknownFallback8Bit
-
-                switch plan.action {
-                case .waitForPixelFormatReconfigure:
-                    // Keep existing encoder & stream ID intact until StreamCommitted updates
-                    // negotiated_pixel_format; tick() will trigger one clean restartCapture
-                    // and send the Ack once the new encoder is active.
-                    break
-                case .applyImmediately(let pixelFormat, let forceFallback8Bit):
-                    if let capture = channel.capture {
-                        let resolvedConfig = capture.updateColorProfile(
-                            mode: requestedMode,
-                            dynamicRangeMode: plan.requestedRange,
-                            negotiatedPixelFormat: pixelFormat,
-                            forceFallback8Bit: forceFallback8Bit
-                        )
-                        channel.resolvedColorConfig = resolvedConfig
-                        channel.effectiveColorSpace = resolvedConfig.effectiveColorSpace
-                        if capture.activeColorConfig == resolvedConfig {
-                            _ = dm_bridge_send_color_profile_ack_ex_for_link(
-                                bridge,
-                                channel.linkID,
-                                resolvedConfig.effectiveColorSpace.rawValue,
-                                resolvedConfig.effectiveDynamicRange.rawValue,
-                                resolvedConfig.fallback8Bit ? 1 : 0
-                            )
-                        }
-                    } else {
-                        let displayID = channel.displaySession?.info.displayID ?? CGMainDisplayID()
-                        let negotiatedCodecRaw = dm_bridge_negotiated_codec_for_link(bridge, channel.linkID)
-                        let activeCodec = negotiatedCodecRaw == 1 ? "h264" : (negotiatedCodecRaw == 2 ? "hevc" : options.codec)
-                        let resolvedConfig = ResolvedStreamColorConfig.resolve(
-                            codec: activeCodec,
-                            negotiatedPixelFormat: pixelFormat,
-                            requestedColorMode: requestedMode,
-                            requestedDynamicRange: plan.requestedRange,
-                            sourceIsWideGamut: CapturePipeline.displayIsWideGamut(displayID),
-                            sourceSupportsEDR: CapturePipeline.displaySupportsEDR(displayID),
-                            forceFallback8Bit: forceFallback8Bit
-                        )
-                        channel.resolvedColorConfig = resolvedConfig
-                        channel.effectiveColorSpace = resolvedConfig.effectiveColorSpace
-                        _ = dm_bridge_send_color_profile_ack_ex_for_link(
-                            bridge,
-                            channel.linkID,
-                            resolvedConfig.effectiveColorSpace.rawValue,
-                            resolvedConfig.effectiveDynamicRange.rawValue,
-                            resolvedConfig.fallback8Bit ? 1 : 0
-                        )
-                    }
-                }
             }
             var micEnabledRaw: Int32 = 0
             var micMutedRaw: Int32 = 0
@@ -264,6 +206,81 @@ extension AppController {
         }
     }
 
+    func applyPendingOrIncomingColorProfile(
+        for channel: DeviceChannel,
+        bridge: OpaquePointer,
+        dynamicRangeRaw: Int32
+    ) {
+        let isReconfiguring = dm_bridge_is_reconfiguring_for_link(bridge, channel.linkID) != 0
+        let negotiatedPixelRaw = dm_bridge_negotiated_pixel_format_for_link(bridge, channel.linkID)
+        let currentPixelFormat = StreamPixelFormat(rawValue: negotiatedPixelRaw) ?? channel.negotiatedPixelFormat
+        let plan = PixelFormatTransitionPlanner.planColorProfileUpdate(
+            requestedDynamicRangeRaw: dynamicRangeRaw,
+            currentPixelFormat: currentPixelFormat,
+            isReconfiguring: isReconfiguring,
+            requestPixelFormatReconfigure: { desired in
+                dm_bridge_request_pixel_format_for_link(bridge, channel.linkID, desired.rawValue) != 0
+            }
+        )
+        channel.requestedDynamicRangeMode = plan.requestedRange
+        channel.unknownDynamicRangeFallback = plan.unknownFallback8Bit
+
+        switch plan.action {
+        case .deferUntilReconfigureCompletes:
+            channel.pendingColorProfileSync = true
+            channel.pendingColorProfileDynamicRangeRaw = dynamicRangeRaw
+        case .waitForPixelFormatReconfigure:
+            // Keep existing encoder & stream ID intact until StreamCommitted updates
+            // negotiated_pixel_format; tick() will trigger one clean restartCapture
+            // and send the Ack once the new encoder is active.
+            channel.pendingColorProfileSync = false
+        case .applyImmediately(let pixelFormat, let forceFallback8Bit):
+            channel.pendingColorProfileSync = false
+            let requestedMode = channel.colorProfileMode
+            if let capture = channel.capture {
+                let resolvedConfig = capture.updateColorProfile(
+                    mode: requestedMode,
+                    dynamicRangeMode: plan.requestedRange,
+                    negotiatedPixelFormat: pixelFormat,
+                    forceFallback8Bit: forceFallback8Bit
+                )
+                channel.resolvedColorConfig = resolvedConfig
+                channel.effectiveColorSpace = resolvedConfig.effectiveColorSpace
+                if capture.activeColorConfig == resolvedConfig {
+                    _ = dm_bridge_send_color_profile_ack_ex_for_link(
+                        bridge,
+                        channel.linkID,
+                        resolvedConfig.effectiveColorSpace.rawValue,
+                        resolvedConfig.effectiveDynamicRange.rawValue,
+                        resolvedConfig.fallback8Bit ? 1 : 0
+                    )
+                }
+            } else {
+                let displayID = channel.displaySession?.info.displayID ?? CGMainDisplayID()
+                let negotiatedCodecRaw = dm_bridge_negotiated_codec_for_link(bridge, channel.linkID)
+                let activeCodec = negotiatedCodecRaw == 1 ? "h264" : (negotiatedCodecRaw == 2 ? "hevc" : options.codec)
+                let resolvedConfig = ResolvedStreamColorConfig.resolve(
+                    codec: activeCodec,
+                    negotiatedPixelFormat: pixelFormat,
+                    requestedColorMode: requestedMode,
+                    requestedDynamicRange: plan.requestedRange,
+                    sourceIsWideGamut: CapturePipeline.displayIsWideGamut(displayID),
+                    sourceSupportsEDR: CapturePipeline.displaySupportsEDR(displayID),
+                    forceFallback8Bit: forceFallback8Bit
+                )
+                channel.resolvedColorConfig = resolvedConfig
+                channel.effectiveColorSpace = resolvedConfig.effectiveColorSpace
+                _ = dm_bridge_send_color_profile_ack_ex_for_link(
+                    bridge,
+                    channel.linkID,
+                    resolvedConfig.effectiveColorSpace.rawValue,
+                    resolvedConfig.effectiveDynamicRange.rawValue,
+                    resolvedConfig.fallback8Bit ? 1 : 0
+                )
+            }
+        }
+    }
+
     func reconcileChannels(with snapshot: BridgeSnapshot) {
         let activeIDs = Set(snapshot.links.map(\.linkId))
 
@@ -274,6 +291,7 @@ extension AppController {
                 removed.removedFromBridge = true
                 removed.captureWanted = false
                 removed.inputWanted = false
+                removed.pendingColorProfileSync = false
                 removed.inputEngine.reset(displayBounds: removed.displaySession?.bounds())
                 stopCapture(for: removed, destroyAutoDisplay: true, immediate: false)
             }
@@ -781,6 +799,15 @@ extension AppController {
             TouchBarCoordinator.shared.tick(bridge: bridge, linkIDs: activeLinks.map(\.linkID))
         }
         for channel in allActiveChannelsSorted() {
+            if let bridge, channel.linkID > 0, channel.pendingColorProfileSync,
+               !channel.captureStarting,
+               dm_bridge_is_reconfiguring_for_link(bridge, channel.linkID) == 0 {
+                applyPendingOrIncomingColorProfile(
+                    for: channel,
+                    bridge: bridge,
+                    dynamicRangeRaw: channel.pendingColorProfileDynamicRangeRaw
+                )
+            }
             if channel.captureWanted && videoEnabled && channel.capture == nil &&
                !channel.captureStarting && channel.captureRecoveryTask == nil &&
                channel.captureError == nil && fatalError == nil && cachedScreenPermission &&
