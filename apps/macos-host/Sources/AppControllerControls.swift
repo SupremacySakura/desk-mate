@@ -112,6 +112,152 @@ extension AppController {
         syncWindow()
     }
 
+    func toggleLinkMic(_ linkID: UInt64) {
+        guard let bridge, let channel = channels[linkID] else { return }
+        if channel.micEnabled {
+            _ = dm_bridge_send_mic_control_for_link(bridge, linkID, 2, 0, 48000, 1) // Stop
+            channel.micEnabled = false
+            channel.micMuted = false
+            channel.micRmsLevel = 0.0
+            syncWindow()
+            return
+        }
+        if !VirtualMicManager.isDriverInstalled() {
+            promptInstallVirtualMicDriver(autoEnableLinkID: linkID)
+            return
+        }
+        // Clear any previously active mic channel's UI state immediately;
+        // dm_bridge_send_mic_control_for_link(Start) sends Stop to the old link
+        // and zeroes the HAL shared ring before activating linkID.
+        for other in channels.values where other.linkID != linkID {
+            if other.micEnabled || other.micMuted || other.micRmsLevel > 0.0 {
+                other.micEnabled = false
+                other.micMuted = false
+                other.micRmsLevel = 0.0
+            }
+        }
+        let status = dm_bridge_send_mic_control_for_link(bridge, linkID, 1, 0, 48000, 1) // Start
+        if status == 0 {
+            channel.micEnabled = true
+            channel.micMuted = false
+            channel.micPermissionDenied = false
+            showClipboardToast("已开启「桌伴副屏麦克风 (DeskMate Mic)」", isWarning: false)
+        } else if status == -2 {
+            channel.micEnabled = false
+            channel.micMuted = false
+            channel.micRmsLevel = 0.0
+            let detail = takeBridgeMicError(bridge)
+            let msg = detail.isEmpty
+                ? "虚拟麦克风共享内存权限或初始化异常，请重新安装或修复虚拟麦克风插件"
+                : "虚拟麦克风共享内存异常（\(detail)），请重新安装或修复虚拟麦克风插件"
+            virtualMicStatusMessage = msg
+            showClipboardToast(msg, isWarning: true)
+        } else {
+            channel.micEnabled = false
+            channel.micMuted = false
+            channel.micRmsLevel = 0.0
+            showClipboardToast("当前设备暂不支持纯 USB 麦克风上行", isWarning: true)
+        }
+        syncWindow()
+    }
+
+    func takeBridgeMicError(_ bridge: OpaquePointer) -> String {
+        var buf = [CChar](repeating: 0, count: 256)
+        let n = dm_bridge_take_mic_error(bridge, &buf, buf.count)
+        guard n > 0 else { return "" }
+        return String(cString: buf)
+    }
+
+    func promptInstallVirtualMicDriver(autoEnableLinkID: UInt64?) {
+        let alert = NSAlert()
+        alert.messageText = "安装「桌伴副屏麦克风」音频插件"
+        alert.informativeText = "首次使用平板作为电脑麦克风时，需要将内置的开源音频插件 DeskMateVirtualMic.driver 安装到 /Library/Audio/Plug-Ins/HAL/ 并平滑重启系统音频服务（coreaudiod）。安装后可在「系统设置 → 声音 → 输入」或会议软件中选择「桌伴副屏麦克风 (DeskMate Mic)」。"
+        alert.alertStyle = .informational
+        alert.addButton(withTitle: "一键安装")
+        alert.addButton(withTitle: "取消")
+        let response = alert.runModal()
+        if response == .alertFirstButtonReturn {
+            installVirtualMicDriver(autoEnableLinkID: autoEnableLinkID)
+        }
+    }
+
+    func installVirtualMicDriver(autoEnableLinkID: UInt64? = nil) {
+        guard !virtualMicBusy else { return }
+        virtualMicBusy = true
+        virtualMicStatusMessage = "正在安装虚拟麦克风插件并刷新音频服务…"
+        syncWindow()
+        VirtualMicManager.installDriver { [weak self] result in
+            guard let self else { return }
+            self.virtualMicBusy = false
+            switch result {
+            case .success:
+                if let bridge = self.bridge {
+                    dm_bridge_close_virtual_mic(bridge)
+                }
+                self.virtualMicStatusMessage = "已安装「桌伴副屏麦克风 (DeskMate Mic)」，可在系统声音输入或会议软件中选择。"
+                self.showClipboardToast("虚拟麦克风插件已安装", isWarning: false)
+                if let linkID = autoEnableLinkID, let bridge = self.bridge, let channel = self.channels[linkID] {
+                    for other in self.channels.values where other.linkID != linkID {
+                        other.micEnabled = false
+                        other.micMuted = false
+                        other.micRmsLevel = 0.0
+                    }
+                    let startStatus = dm_bridge_send_mic_control_for_link(bridge, linkID, 1, 0, 48000, 1)
+                    if startStatus == 0 {
+                        channel.micEnabled = true
+                        channel.micMuted = false
+                        channel.micPermissionDenied = false
+                    } else {
+                        channel.micEnabled = false
+                        channel.micMuted = false
+                        channel.micRmsLevel = 0.0
+                        if startStatus == -2 {
+                            let detail = self.takeBridgeMicError(bridge)
+                            let msg = detail.isEmpty
+                                ? "虚拟麦克风共享内存初始化失败，请重新安装或修复虚拟麦克风插件"
+                                : "虚拟麦克风共享内存异常（\(detail)），请重新安装或修复虚拟麦克风插件"
+                            self.virtualMicStatusMessage = msg
+                            self.showClipboardToast(msg, isWarning: true)
+                        }
+                    }
+                }
+            case .failure(let error):
+                self.virtualMicStatusMessage = error.localizedDescription
+                self.showClipboardToast(error.localizedDescription, isWarning: true)
+            }
+            self.syncWindow()
+        }
+    }
+
+    func uninstallVirtualMicDriver() {
+        guard !virtualMicBusy else { return }
+        if let bridge {
+            for channel in channels.values where channel.micEnabled {
+                _ = dm_bridge_send_mic_control_for_link(bridge, channel.linkID, 2, 0, 48000, 1)
+                channel.micEnabled = false
+                channel.micMuted = false
+                channel.micRmsLevel = 0.0
+            }
+            dm_bridge_close_virtual_mic(bridge)
+        }
+        virtualMicBusy = true
+        virtualMicStatusMessage = "正在卸载虚拟麦克风插件…"
+        syncWindow()
+        VirtualMicManager.uninstallDriver { [weak self] result in
+            guard let self else { return }
+            self.virtualMicBusy = false
+            switch result {
+            case .success:
+                self.virtualMicStatusMessage = "已卸载虚拟麦克风插件。"
+                self.showClipboardToast("已卸载虚拟麦克风插件", isWarning: false)
+            case .failure(let error):
+                self.virtualMicStatusMessage = error.localizedDescription
+                self.showClipboardToast(error.localizedDescription, isWarning: true)
+            }
+            self.syncWindow()
+        }
+    }
+
     func stopAudioCapture() {
         audioRoutingLock.lock()
         activeAudioLinkIDs.removeAll()
@@ -281,8 +427,10 @@ extension AppController {
     func setPosition(_ position: DisplayPosition, for linkID: UInt64?) {
         if let linkID, let channel = channels[linkID] {
             channel.position = position
+            channel.savedPlacement = nil
             if !channel.deviceID.isEmpty {
-                pairedStore.setPreferredPosition(id: channel.deviceID, position: position)
+                pairedStore.setPreferredPlacement(id: channel.deviceID, serial: channel.deviceSerial, placement: nil)
+                pairedStore.setPreferredPosition(id: channel.deviceID, serial: channel.deviceSerial, position: position)
             }
             selectedLinkID = linkID
             Task { @MainActor in
@@ -296,11 +444,13 @@ extension AppController {
     }
 
     func setDevicePreferredPosition(id: String, position: DisplayPosition?) {
+        pairedStore.setPreferredPlacement(id: id, placement: nil)
         pairedStore.setPreferredPosition(id: id, position: position)
         if let position {
             var moved = false
             for channel in channels.values where channel.deviceID == id {
                 channel.position = position
+                channel.savedPlacement = nil
                 moved = true
             }
             if moved {
@@ -412,6 +562,51 @@ extension AppController {
         autoStartService = enabled
         UserDefaults.standard.set(enabled, forKey: Self.autoStartPreference)
         syncWindow()
+    }
+
+    func setAutoConnectOnPlug(_ enabled: Bool) {
+        autoConnectOnPlug = enabled
+        UserDefaults.standard.set(enabled, forKey: Self.autoConnectOnPlugPreference)
+        syncAutoConnectPolicyToBridge()
+        syncWindow()
+    }
+
+    func setDeviceManualConnectOnly(id: String, manualOnly: Bool) {
+        pairedStore.setManualConnectOnly(id: id, manualOnly: manualOnly)
+        syncAutoConnectPolicyToBridge()
+        syncWindow()
+    }
+
+    func connectPendingDevice(_ deviceID: String) {
+        guard serviceRunning, let bridge else { return }
+        if deviceID.isEmpty {
+            dm_bridge_connect_pending_device(bridge, nil)
+        } else {
+            deviceID.withCString { cStr in
+                dm_bridge_connect_pending_device(bridge, cStr)
+            }
+        }
+        syncWindow()
+    }
+
+    func syncAutoConnectPolicyToBridge() {
+        guard let bridge else { return }
+        dm_bridge_set_auto_connect_on_plug(bridge, autoConnectOnPlug ? 1 : 0)
+        let manualIDs = pairedStore.manualConnectDeviceIDs()
+        if manualIDs.isEmpty {
+            dm_bridge_set_manual_connect_devices(bridge, nil, 0)
+            return
+        }
+        let cStrings: [UnsafeMutablePointer<CChar>?] = manualIDs.map { strdup($0) }
+        defer {
+            for ptr in cStrings {
+                free(ptr)
+            }
+        }
+        let constPointers: [UnsafePointer<CChar>?] = cStrings.map { UnsafePointer($0) }
+        constPointers.withUnsafeBufferPointer { buffer in
+            dm_bridge_set_manual_connect_devices(bridge, buffer.baseAddress, Int32(buffer.count))
+        }
     }
 
     func setServiceRunning(_ enabled: Bool) {
@@ -548,6 +743,7 @@ extension AppController {
         }
         pairedStore.remove(id: id)
         syncBlockedDevicesToBridge()
+        syncAutoConnectPolicyToBridge()
         syncWindow()
     }
 

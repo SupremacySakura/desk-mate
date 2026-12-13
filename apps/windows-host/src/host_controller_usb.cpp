@@ -52,6 +52,13 @@ void HostController::reap_finished_channels() {
     if (ch->injector != nullptr) {
       ch->injector->reset();
     }
+    if (active_mic_link_id_.load(std::memory_order_acquire) == ch->link_id) {
+      active_mic_link_id_.store(0, std::memory_order_release);
+      virtual_mic_.stop();
+    }
+    ch->mic_enabled.store(false, std::memory_order_release);
+    ch->mic_muted.store(false, std::memory_order_release);
+    ch->mic_rms_level.store(0.0F, std::memory_order_release);
     touch_bar_.on_link_disconnected(ch->link_id);
   }
   update_power_assertion();
@@ -269,20 +276,32 @@ void HostController::discovery_loop() {
     std::string latest_error;
 
     bool has_pending_candidate = false;
+    std::vector<PendingConnectDeviceView> next_pending;
+    const auto policy_now = std::chrono::steady_clock::now();
+    const bool auto_connect_now =
+        auto_connect_on_plug_.load(std::memory_order_acquire);
     for (const auto& dev : scanned) {
       if (discovery_stop_.load(std::memory_order_acquire) ||
           system_sleeping_.load(std::memory_order_acquire)) {
         break;
       }
-      if (!dev.in_accessory_mode) {
-        has_pending_candidate = true;
-      }
       const std::string key =
           deskmate::platform::aoa_identity_key(dev.identity);
       const std::string dev_id =
           deskmate::platform::aoa_device_id(dev.identity);
+      bool hold_pending = false;
+      bool device_manual_only = false;
+      std::string resolved_display_name;
       {
         std::lock_guard lock(mutex_);
+        for (auto it = manual_connect_allow_until_.begin();
+             it != manual_connect_allow_until_.end();) {
+          if (it->second <= policy_now) {
+            it = manual_connect_allow_until_.erase(it);
+          } else {
+            ++it;
+          }
+        }
         if (!store_.is_allowed(dev_id)) {
           continue;
         }
@@ -293,6 +312,35 @@ void HostController::discovery_loop() {
             (!dev_id.empty() && active_ids.count(dev_id) != 0)) {
           continue;
         }
+        device_manual_only =
+            store_.is_manual_connect_only(dev_id, dev.identity.serial);
+        const bool has_grant =
+            !dev_id.empty() &&
+            manual_connect_allow_until_.count(dev_id) != 0;
+        hold_pending = should_hold_device_pending(
+            auto_connect_now, device_manual_only, has_grant);
+        if (hold_pending) {
+          resolved_display_name =
+              store_.display_name_for(dev_id, dev.identity.serial);
+        }
+      }
+      if (hold_pending) {
+        PendingConnectDeviceView pending;
+        pending.id = dev_id.empty() ? key : dev_id;
+        pending.name = !resolved_display_name.empty()
+                           ? resolved_display_name
+                           : deskmate::platform::aoa_display_name(dev.identity);
+        pending.manufacturer = dev.identity.manufacturer;
+        pending.serial = dev.identity.serial;
+        pending.platform = fallback_client_platform(dev.identity.manufacturer,
+                                                    pending.name);
+        pending.in_accessory_mode = dev.in_accessory_mode;
+        pending.manual_only = device_manual_only;
+        next_pending.push_back(std::move(pending));
+        continue;
+      }
+      if (!dev.in_accessory_mode) {
+        has_pending_candidate = true;
       }
 
       if (dev.in_accessory_mode) {
@@ -337,17 +385,22 @@ void HostController::discovery_loop() {
             ch->key = final_key;
             ch->identity = resolved_id;
             ch->device_id = final_dev_id;
-            const std::string stored = store_.display_name_for(final_dev_id);
+            const std::string stored =
+                store_.display_name_for(final_dev_id, resolved_id.serial);
             ch->device_name = !stored.empty()
                                   ? stored
                                   : deskmate::platform::aoa_display_name(
                                         resolved_id);
-            ch->position =
-                default_position_for_new_channel_locked(final_dev_id);
-            ch->scale_preset = store_.scale_preset_for(final_dev_id);
-            ch->scale_percent = store_.scale_percent_for(final_dev_id);
+            ch->position = default_position_for_new_channel_locked(
+                final_dev_id, resolved_id.serial);
+            ch->saved_placement =
+                store_.preferred_placement_for(final_dev_id, resolved_id.serial);
+            ch->scale_preset =
+                store_.scale_preset_for(final_dev_id, resolved_id.serial);
+            ch->scale_percent =
+                store_.scale_percent_for(final_dev_id, resolved_id.serial);
             ch->mirror_source_device_name =
-                store_.mirror_source_for(final_dev_id);
+                store_.mirror_source_for(final_dev_id, resolved_id.serial);
             ch->last_metric_time = std::chrono::steady_clock::now();
 
             store_.record_seen_device(final_dev_id, ch->device_name,
@@ -445,6 +498,7 @@ void HostController::discovery_loop() {
     bool need_conflict_scan = false;
     {
       std::lock_guard lock(mutex_);
+      pending_connect_devices_ = std::move(next_pending);
       has_enumerated_mobile_or_accessory_ =
           !scanned.empty() || !channels_.empty() || !standby_channels_.empty();
       has_pnp_aoa_node_ = pnp_driver_missing || !pnp_summary.empty();
@@ -454,8 +508,8 @@ void HostController::discovery_loop() {
       const auto wait_now = std::chrono::steady_clock::now();
       const bool should_reset_wait =
           !channels_.empty() || !standby_channels_.empty() ||
-          !scanned.empty() || has_pnp_aoa_node_ ||
-          !blocked_device_names_.empty() ||
+          !scanned.empty() || !pending_connect_devices_.empty() ||
+          has_pnp_aoa_node_ || !blocked_device_names_.empty() ||
           !manually_disconnected_ids_.empty() ||
           system_sleeping_.load(std::memory_order_acquire);
       if (should_reset_wait) {
@@ -586,6 +640,7 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
   deskmate::protocol::WorkMode last_work_mode =
       deskmate::protocol::WorkMode::ExtendedDisplay;
   std::uint64_t last_quality_rev = 0;
+  std::uint64_t last_color_rev = 0;
 
   while (!ch->stop_requested.load(std::memory_order_acquire) &&
          !discovery_stop_.load(std::memory_order_acquire)) {
@@ -632,6 +687,13 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
         std::lock_guard ilock(ch->injector_mutex);
         ch->injector->reset();
       }
+      if (active_mic_link_id_.load(std::memory_order_acquire) == ch->link_id) {
+        active_mic_link_id_.store(0, std::memory_order_release);
+        virtual_mic_.stop();
+      }
+      ch->mic_enabled.store(false, std::memory_order_release);
+      ch->mic_muted.store(false, std::memory_order_release);
+      ch->mic_rms_level.store(0.0F, std::memory_order_release);
       touch_bar_.on_link_disconnected(ch->link_id);
       ch->session->enter_standby();
       {
@@ -911,12 +973,15 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
                             .count();
     const auto cur_work_mode = ch->session->work_mode();
     const auto cur_quality_rev = ch->session->stream_quality_revision();
+    const auto cur_color_rev = ch->session->color_profile_revision();
     const bool mode_or_quality_changed =
         (cur_work_mode != last_work_mode) ||
-        (cur_quality_rev != last_quality_rev);
+        (cur_quality_rev != last_quality_rev) ||
+        (cur_color_rev != last_color_rev);
     if (mode_or_quality_changed) {
       last_work_mode = cur_work_mode;
       last_quality_rev = cur_quality_rev;
+      last_color_rev = cur_color_rev;
       if (ch->injector != nullptr) {
         std::lock_guard ilock(ch->injector_mutex);
         ch->injector->set_drawing_tablet_mode(
@@ -989,6 +1054,67 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
           clipboard_sync_enabled_.load(std::memory_order_acquire)) {
         for (const auto& clip : clip_batch) {
           handle_remote_clipboard_text(clip.text);
+        }
+      }
+
+      const auto mic_msgs = ch->session->take_mic_control_messages();
+      for (const auto& msg : mic_msgs) {
+        if ((msg.flags & deskmate::protocol::kMicControlFlagPermissionDenied) != 0) {
+          ch->mic_enabled.store(false, std::memory_order_release);
+          ch->mic_muted.store(false, std::memory_order_release);
+          ch->mic_rms_level.store(0.0F, std::memory_order_release);
+          if (active_mic_link_id_.load(std::memory_order_acquire) == ch->link_id) {
+            active_mic_link_id_.store(0, std::memory_order_release);
+            virtual_mic_.stop();
+          }
+          show_clipboard_toast("设备端未授予麦克风权限，请在设备上允许后重试", true);
+          append_log("[link " + std::to_string(ch->link_id) + "] 设备端拒绝麦克风权限，已复位开关");
+        } else if (msg.command == deskmate::protocol::MicControlCommand::Mute) {
+          ch->mic_muted.store(true, std::memory_order_release);
+          ch->mic_rms_level.store(0.0F, std::memory_order_release);
+          if (active_mic_link_id_.load(std::memory_order_acquire) == ch->link_id) {
+            virtual_mic_.silence();
+          }
+        } else if (msg.command == deskmate::protocol::MicControlCommand::Unmute) {
+          ch->mic_muted.store(false, std::memory_order_release);
+        } else if (msg.command == deskmate::protocol::MicControlCommand::Stop) {
+          ch->mic_enabled.store(false, std::memory_order_release);
+          ch->mic_muted.store(false, std::memory_order_release);
+          ch->mic_rms_level.store(0.0F, std::memory_order_release);
+          if (active_mic_link_id_.load(std::memory_order_acquire) == ch->link_id) {
+            active_mic_link_id_.store(0, std::memory_order_release);
+            virtual_mic_.stop();
+          }
+        } else if (msg.command ==
+                       deskmate::protocol::MicControlCommand::StatusReport &&
+                   (msg.flags & deskmate::protocol::kMicControlFlagAck) == 0) {
+          ch->mic_enabled.store(false, std::memory_order_release);
+          ch->mic_muted.store(false, std::memory_order_release);
+          ch->mic_rms_level.store(0.0F, std::memory_order_release);
+          if (active_mic_link_id_.load(std::memory_order_acquire) == ch->link_id) {
+            active_mic_link_id_.store(0, std::memory_order_release);
+            virtual_mic_.stop();
+          }
+          append_log("[link " + std::to_string(ch->link_id) +
+                     "] 设备端回报麦克风已停止，已复位本地开关");
+        }
+      }
+
+      const auto uplink_audio = ch->session->take_uplink_audio_frames();
+      if (!uplink_audio.empty()) {
+        const bool is_active_mic =
+            ch->mic_enabled.load(std::memory_order_acquire) &&
+            active_mic_link_id_.load(std::memory_order_acquire) == ch->link_id;
+        if (is_active_mic) {
+          const bool muted = ch->mic_muted.load(std::memory_order_acquire);
+          float latest_rms = ch->mic_rms_level.load(std::memory_order_acquire);
+          for (const auto& frame : uplink_audio) {
+            const float frame_rms = virtual_mic_.write_pcm_s16(
+                frame.frame.data.data(), frame.frame.data.size(),
+                frame.frame.channels, muted);
+            latest_rms = muted ? 0.0F : (latest_rms * 0.55F + frame_rms * 0.45F);
+          }
+          ch->mic_rms_level.store(latest_rms, std::memory_order_release);
         }
       }
     }

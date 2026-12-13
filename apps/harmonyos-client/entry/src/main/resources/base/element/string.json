@@ -11,6 +11,10 @@
     {
       "name": "app_label",
       "value": "桌伴副屏"
+    },
+    {
+      "name": "mic_permission_reason",
+      "value": "用于在您主动开启平板麦克风功能时采集声音并通过本地 USB 传输至电脑"
     }
   ]
 }

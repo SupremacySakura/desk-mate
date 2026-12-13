@@ -53,6 +53,7 @@ class ClientEngine {
   void set_display_trackpad_tuning(float pointer_speed, float scroll_speed);
   bool set_work_mode(int mode);
   bool set_stream_quality(int preset, int max_bitrate_mbps);
+  bool set_color_profile(int color_mode);
   bool send_input(std::uint8_t kind, std::uint8_t pointer_id,
                   std::uint16_t flags, float x, float y, float dx, float dy,
                   std::uint32_t keycode);
@@ -76,6 +77,13 @@ class ClientEngine {
 
   ClipboardSendStatus send_clipboard_text(const std::string& utf8);
   void set_clipboard_callback(ClipboardCallback callback);
+  bool set_mic_capture_gate(bool active, std::uint64_t expected_session_gen,
+                            std::uint64_t expected_request_gen);
+  bool send_uplink_mic_pcm(const std::uint8_t* pcm, std::size_t bytes,
+                           std::uint32_t sample_rate_hz,
+                           std::uint8_t channels, std::uint16_t flags);
+  bool send_mic_control(std::uint8_t command, std::uint8_t flags,
+                        std::uint32_t sample_rate_hz, std::uint8_t channels);
 
   // A full MotionEvent snapshot. TouchTracker diffs against the previous
   // snapshot, so sending one pointer at a time would report the other contacts
@@ -124,11 +132,20 @@ class ClientEngine {
     std::uint64_t work_mode_rejection_count{0};
     int stream_quality_preset{0};
     int max_bitrate_mbps{0};
+    int color_profile_mode{0};
+    int active_color_profile{0};
     bool host_supports_mirror_display{false};
     bool host_supports_stream_quality{false};
     bool host_supports_stylus_pen{false};
     bool host_supports_canvas_native_touch{false};
+    bool host_supports_color_profile{false};
     bool host_supports_clipboard_sync{false};
+    bool host_supports_mic_uplink{false};
+    bool mic_requested{false};
+    bool mic_remote_muted{false};
+    std::uint64_t mic_control_seq{0};
+    std::uint64_t mic_session_gen{0};
+    std::uint64_t mic_request_gen{0};
     std::uint32_t tablet_target_width{0};
     std::uint32_t tablet_target_height{0};
     std::string host_os{"unknown"};
@@ -148,10 +165,13 @@ class ClientEngine {
   void drain_audio();
   void drain_touchbar();
   void drain_clipboard();
+  void drain_mic_control();
   void flush_input();
   void flush_pen_input();
   void flush_touchbar();
   void flush_clipboard();
+  void flush_mic_control();
+  void flush_mic_uplink();
   bool ensure_decoder();
 
   std::unique_ptr<Boundary> boundary_;
@@ -188,6 +208,7 @@ class ClientEngine {
   std::uint32_t decoder_stream_id_{0};
   // Profile the currently open decoder was configured for.
   std::optional<deskmate::protocol::StreamProfile> decoder_open_profile_;
+  int decoder_open_color_mode_{0};
   int accessory_fd_{-1};
   int width_{1920};
   int height_{1200};
@@ -221,6 +242,10 @@ class ClientEngine {
   std::atomic<bool> pending_stream_quality_{false};
   std::atomic<int> desired_quality_preset_{0};
   std::atomic<int> desired_max_bitrate_mbps_{0};
+  std::atomic<bool> pending_color_profile_{false};
+  std::atomic<int> desired_color_profile_{0};
+  std::atomic<int> active_color_profile_{0};
+  std::uint64_t last_color_profile_rev_{0};
   int work_mode_{1};
   std::uint64_t work_mode_rejection_count_{0};
   deskmate::protocol::HostCapabilities host_capabilities_{};
@@ -249,6 +274,20 @@ class ClientEngine {
   bool clipboard_sync_negotiated_{false};
   mutable std::mutex clipboard_cb_mutex_;
   ClipboardCallback clipboard_callback_;
+
+  std::atomic<bool> has_pending_mic_control_{false};
+  std::atomic<bool> has_pending_mic_uplink_{false};
+  mutable std::mutex mic_mutex_;
+  std::deque<deskmate::protocol::MicControlMessage> mic_control_outbound_queue_;
+  std::deque<deskmate::protocol::AudioFrame> mic_uplink_queue_;
+  bool mic_requested_{false};
+  bool mic_remote_muted_{false};
+  bool mic_capture_active_{false};
+  std::uint64_t mic_control_seq_{0};
+  std::uint64_t mic_session_gen_{0};
+  std::uint64_t mic_request_gen_{0};
+  std::uint64_t mic_active_session_gen_{0};
+  std::uint64_t mic_active_request_gen_{0};
 
   std::deque<deskmate::protocol::InputEvent> input_queue_;
   std::deque<deskmate::protocol::PenInputEvent> pen_input_queue_;

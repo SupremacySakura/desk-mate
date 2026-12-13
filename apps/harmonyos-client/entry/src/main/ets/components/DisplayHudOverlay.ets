@@ -18,6 +18,8 @@ export struct DisplayHudOverlay {
   @Prop hostSupportsMirrorDisplay: boolean = true;
   @Prop hostSupportsClipboardSync: boolean = false;
   @Prop penOnlyMode: boolean = false;
+  @Prop micActive: boolean = false;
+  @Prop micMuted: boolean = false;
   @Prop @Watch('onControlsExpandedChanged') controlsExpanded: boolean = false;
   @Prop @Watch('onBoundsChanged') showFps: boolean = false;
   @Prop rxFps: number = 0;
@@ -40,6 +42,7 @@ export struct DisplayHudOverlay {
   onToggleMirrorMode: () => void = () => {};
   onToggleOrientation: () => void = () => {};
   onTogglePenOnlyMode: () => void = () => {};
+  onToggleMicMute: () => void = () => {};
   onToggleControls: () => void = () => {};
   onSendClipboard: (result: PasteButtonOnClickResult) => void = () => {};
 
@@ -221,6 +224,16 @@ export struct DisplayHudOverlay {
           .opacity(0.78)
           .hitTestBehavior(HitTestMode.None)
         }
+
+        if (this.micActive && !this.controlsExpanded) {
+          Row() {}
+            .width(6)
+            .height(6)
+            .borderRadius(99)
+            .backgroundColor(this.micMuted ? '#9CA3AF' : '#34D399')
+            .position({ x: this.pillSize() - 10, y: 4 })
+            .hitTestBehavior(HitTestMode.None)
+        }
       }
       .width('100%')
       .height('100%')
@@ -324,6 +337,41 @@ export struct DisplayHudOverlay {
     .onClick(() => {
       this.wakeFromIdle();
       this.onTogglePenOnlyMode();
+    })
+  }
+
+  @Builder
+  private micPillButton() {
+    Button({ type: ButtonType.Normal }) {
+      Row({ space: 5 }) {
+        Row() {}
+          .width(6)
+          .height(6)
+          .borderRadius(99)
+          .backgroundColor(this.micMuted ? '#9CA3AF' : '#34D399')
+        Text(this.micMuted ? '已静音' : '收音中')
+          .fontSize(this.isPhone ? 12 : 12.5)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(this.micMuted ? '#D1D5DB' : '#D1FAE5')
+      }
+      .alignItems(VerticalAlign.Center)
+    }
+    .height(this.pillSize())
+    .padding({ left: this.isPhone ? 11 : 13, right: this.isPhone ? 11 : 13 })
+    .backgroundColor(this.micMuted ? '#9914161A' : '#BF0D2B22')
+    .backgroundBlurStyle(BlurStyle.BACKGROUND_THIN, {
+      colorMode: ThemeColorMode.DARK,
+      adaptiveColor: AdaptiveColor.DEFAULT,
+      scale: 0.85
+    })
+    .border({ width: 0.8, color: this.micMuted ? '#29FFFFFF' : '#7034D399' })
+    .borderRadius(999)
+    .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+    .transition(this.hudControlTransition())
+    .accessibilityText(this.micMuted ? '取消麦克风静音' : '静音麦克风')
+    .onClick(() => {
+      this.wakeFromIdle();
+      this.onToggleMicMute();
     })
   }
 
@@ -604,6 +652,9 @@ export struct DisplayHudOverlay {
             }
             this.keyboardPillButton()
             this.penOnlyPillButton()
+            if (this.micActive) {
+              this.micPillButton()
+            }
             if (this.hostSupportsClipboardSync) {
               this.clipboardPillButton()
             }
@@ -612,6 +663,9 @@ export struct DisplayHudOverlay {
           if (this.controlsExpanded) {
             if (this.hostSupportsClipboardSync) {
               this.clipboardPillButton()
+            }
+            if (this.micActive) {
+              this.micPillButton()
             }
             this.penOnlyPillButton()
             this.keyboardPillButton()

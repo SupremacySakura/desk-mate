@@ -24,9 +24,9 @@ extension AppController {
         return list
     }
 
-    func defaultPositionForNewChannel(deviceID: String?) -> DisplayPosition {
+    func defaultPositionForNewChannel(deviceID: String?, serial: String = "") -> DisplayPosition {
         if let deviceID, !deviceID.isEmpty,
-           let preferred = pairedStore.preferredPosition(for: deviceID) {
+           let preferred = pairedStore.preferredPosition(for: deviceID, serial: serial) {
             return preferred
         }
         let occupied = Set(channels.values.map(\.position))
@@ -41,12 +41,15 @@ extension AppController {
         if let existing = channels[linkID] {
             return existing
         }
-        let pos = defaultPositionForNewChannel(deviceID: hint?.deviceId)
+        let pos = defaultPositionForNewChannel(deviceID: hint?.deviceId, serial: hint?.deviceSerial ?? "")
         let channel = DeviceChannel(
             linkID: linkID,
             position: pos,
             inputEngine: InputInjector.makeEngine(mode: touchInputMode)
         )
+        if let devID = hint?.deviceId, !devID.isEmpty {
+            channel.savedPlacement = pairedStore.preferredPlacement(for: devID, serial: hint?.deviceSerial ?? "")
+        }
         if let hint {
             applySnapshot(hint, to: channel)
         }
@@ -101,22 +104,29 @@ extension AppController {
                 }
                 onlineDeviceIDs.insert(snap.deviceId)
             }
-            channel.deviceName = pairedStore.displayName(for: snap.deviceId) ??
+            channel.deviceName = pairedStore.displayName(for: snap.deviceId, serial: snap.deviceSerial) ??
                 (snap.deviceName.isEmpty ? "桌伴副屏设备" : snap.deviceName)
             if isNewDevice {
-                channel.scalePreset = pairedStore.preferredScalePreset(for: snap.deviceId)
-                channel.mirrorSourceDisplayID = pairedStore.mirrorSourceDisplayID(for: snap.deviceId)
+                channel.scalePreset = pairedStore.preferredScalePreset(for: snap.deviceId, serial: snap.deviceSerial)
+                channel.mirrorSourceDisplayID = pairedStore.mirrorSourceDisplayID(for: snap.deviceId, serial: snap.deviceSerial)
                 if channel.displaySession != nil, channel.scalePreset != .standard {
                     let linkID = channel.linkID
                     let preset = channel.scalePreset
                     Task { @MainActor in self.setScalePreset(preset, for: linkID) }
                 }
-                if let preferred = pairedStore.preferredPosition(for: snap.deviceId),
-                   channel.position != preferred {
+                let savedPlacement = pairedStore.preferredPlacement(for: snap.deviceId, serial: snap.deviceSerial)
+                let preferred = pairedStore.preferredPosition(for: snap.deviceId, serial: snap.deviceSerial)
+                var layoutChanged = false
+                if channel.savedPlacement != savedPlacement {
+                    channel.savedPlacement = savedPlacement
+                    layoutChanged = true
+                }
+                if let preferred, channel.position != preferred {
                     channel.position = preferred
-                    if channel.displaySession?.info.createdByUs == true {
-                        Task { @MainActor in await self.rearrangeAllVirtualDisplays() }
-                    }
+                    layoutChanged = true
+                }
+                if layoutChanged && channel.displaySession?.info.createdByUs == true {
+                    Task { @MainActor in await self.rearrangeAllVirtualDisplays() }
                 }
             }
         }
@@ -131,6 +141,49 @@ extension AppController {
                 channel.qualityPreset = StreamQualityPreset(rawValue: presetRaw) ?? .standard
                 channel.maxBitrateMbps = Int(max(0, maxMbpsRaw))
                 channel.capture?.updateStreamQuality(preset: channel.qualityPreset, maxBitrateMbps: channel.maxBitrateMbps)
+            }
+            var colorModeRaw: Int32 = 0
+            var colorRev: UInt64 = 0
+            if dm_bridge_link_color_profile(bridge, channel.linkID, &colorModeRaw, &colorRev) != 0,
+               colorRev != channel.lastColorProfileRevision {
+                channel.lastColorProfileRevision = colorRev
+                let requestedMode = ColorProfileMode(rawValue: colorModeRaw) ?? .auto
+                channel.colorProfileMode = requestedMode
+                let resolved: EffectiveColorSpace
+                if let capture = channel.capture {
+                    resolved = capture.updateColorProfile(mode: requestedMode)
+                } else {
+                    let displayID = channel.displaySession?.info.displayID ?? CGMainDisplayID()
+                    resolved = EffectiveColorSpace.resolve(
+                        requested: requestedMode,
+                        sourceIsWideGamut: CapturePipeline.displayIsWideGamut(displayID)
+                    )
+                }
+                channel.effectiveColorSpace = resolved
+                _ = dm_bridge_send_color_profile_ack_for_link(bridge, channel.linkID, resolved.rawValue)
+            }
+            var micEnabledRaw: Int32 = 0
+            var micMutedRaw: Int32 = 0
+            var micDeniedRaw: Int32 = 0
+            var micRmsRaw: Float = 0.0
+            if dm_bridge_link_mic_state(bridge, channel.linkID, &micEnabledRaw, &micMutedRaw, &micDeniedRaw, &micRmsRaw) != 0 {
+                channel.micEnabled = micEnabledRaw != 0
+                channel.micMuted = micMutedRaw != 0
+                channel.micRmsLevel = micRmsRaw
+                if micDeniedRaw != 0 {
+                    if !channel.micPermissionDenied {
+                        channel.micPermissionDenied = true
+                        showClipboardToast("设备端未授予麦克风权限，已自动关闭", isWarning: true)
+                    }
+                } else {
+                    channel.micPermissionDenied = false
+                }
+            }
+            let runtimeMicErr = takeBridgeMicError(bridge)
+            if !runtimeMicErr.isEmpty {
+                let msg = "虚拟麦克风共享内存异常（\(runtimeMicErr)），已自动关闭，请重新安装或修复虚拟麦克风插件"
+                virtualMicStatusMessage = msg
+                showClipboardToast(msg, isWarning: true)
             }
             let liveMode = snap.workMode ?? dm_bridge_link_work_mode(bridge, channel.linkID)
             if liveMode != channel.workMode {
@@ -253,6 +306,10 @@ extension AppController {
                 mirrorSourceDisplayID: channel.mirrorSourceDisplayID,
                 qualityPreset: channel.qualityPreset,
                 maxBitrateMbps: channel.maxBitrateMbps,
+                effectiveColorSpaceLabel: channel.capture?.activeColorSpace.displayLabel ?? channel.effectiveColorSpace.displayLabel,
+                micEnabled: channel.micEnabled,
+                micMuted: channel.micMuted,
+                micRmsLevel: channel.micRmsLevel,
                 liveFps: channel.liveFps,
                 liveBitrateMbps: channel.liveBitrateMbps,
                 inputEventCount: Int(channel.inputEvents),
@@ -275,6 +332,9 @@ extension AppController {
         view.audioMuteHost = audioMuteHost
         view.audioActive = audioPipeline?.isRunning ?? false
         view.audioError = audioError
+        view.virtualMicDriverInstalled = VirtualMicManager.isDriverInstalled()
+        view.virtualMicBusy = virtualMicBusy
+        view.virtualMicStatusMessage = virtualMicStatusMessage
         view.touchInputMode = touchInputMode
         view.touchCapability = touchCapability
         view.autoVirtualDisplay = autoVirtualDisplay
@@ -290,6 +350,7 @@ extension AppController {
         view.inputEventCount = totalInputs
         view.serviceRunning = serviceRunning
         view.autoStartService = autoStartService
+        view.autoConnectOnPlug = autoConnectOnPlug
         view.launchAtLogin = startupStatus.launchAtLoginEnabled
         view.loginItemNeedsApproval = startupStatus.needsApproval
         view.loginItemSummary = startupStatus.statusDescription
@@ -297,6 +358,23 @@ extension AppController {
         view.update = updateManager.snapshot()
         view.pairedDevices = pairedStore.devices
         view.activeSessions = activeSessions
+        let pendingRaw = snapshot?.pendingConnectDevices ?? []
+        view.pendingConnectDevices = pendingRaw.map { item in
+            let displayName = pairedStore.displayName(for: item.id, serial: item.serial) ??
+                (item.name.isEmpty ? "USB 设备" : item.name)
+            let storedPlatform = pairedStore.platform(for: item.id, serial: item.serial)
+            let resolvedPlatform = storedPlatform != .unknown
+                ? storedPlatform
+                : ClientPlatformKind.fallback(manufacturer: item.manufacturer, deviceName: item.name)
+            return PendingConnectDeviceState(
+                id: item.id,
+                name: displayName,
+                manufacturer: item.manufacturer,
+                serial: item.serial,
+                platform: resolvedPlatform,
+                inAccessoryMode: item.inAccessoryMode
+            )
+        }
         view.topologyDisplays = DisplayInventory.snapshotTopologyDisplays(sessions: activeSessions)
         view.selectedLinkID = selectedLinkID ?? activeSessions.first?.linkID
         view.connectedDeviceIDs = Set(activeSessions.map(\.deviceID).filter { !$0.isEmpty })
@@ -448,12 +526,13 @@ extension AppController {
             let capStats = channel.capture?.statsSnapshot()
             let capDetail = capStats.map {
                 String(
-                    format: "capTarget=%.2fHz recv=%d enc=%d kf=%d encDrop=%d skip=%d winFps=%.1f gapMs=%.1f/%.1f/%.1f targetMbps=%.1f",
+                    format: "capTarget=%.2fHz recv=%d enc=%d kf=%d encDrop=%d skip=%d winFps=%.1f gapMs=%.1f/%.1f/%.1f targetMbps=%.1f color=%@",
                     $0.targetFrameRate, $0.receivedFrames, $0.encodedFrames, $0.keyframeCount,
                     $0.encoderDroppedFrames, $0.skippedStatusFrames, $0.windowFps,
-                    $0.windowMinGapMs, $0.windowAvgGapMs, $0.windowMaxGapMs, $0.targetBitrateMbps
+                    $0.windowMinGapMs, $0.windowAvgGapMs, $0.windowMaxGapMs, $0.targetBitrateMbps,
+                    $0.effectiveColorSpaceLabel
                 )
-            } ?? "capture=inactive"
+            } ?? "capture=inactive color=\(channel.effectiveColorSpace.displayLabel)"
             let linkSnap = channel.lastBridgeLinkSnapshot
             let usbDetail = linkSnap.map {
                 "usbSent=\($0.framesSent)/\($0.framesSubmitted) rej=\($0.framesRejected)(idr=\($0.idrWaitRejects ?? 0) inv=\($0.invalidRejects ?? 0) oth=\($0.otherRejects ?? 0)) backlog=\($0.framesDroppedBacklog) timeout=\($0.writeTimeouts ?? 0) pending=\($0.pendingVideoBytes ?? 0)B"
@@ -494,8 +573,8 @@ extension AppController {
         windowModel.state.hostName.withCString { dm_bridge_set_host_name(bridge, $0) }
         let hidTrackpadAvailable = InputInjector.hasVirtualTrackpadHID
         let trackpadBackend: UInt8 = hidTrackpadAvailable ? 1 : 2
-        // 0x00FF (Keyboard..ClipboardSync) | 0x0100 (kInputCapCanvasNativeTouch)
-        let hostInputCapabilities: UInt16 = 0x01FF
+        // 0x00FF (Keyboard..ClipboardSync) | 0x0100 (CanvasNativeTouch) | 0x0200 (ColorProfile) | 0x0400 (MicUplink)
+        let hostInputCapabilities: UInt16 = 0x07FF
         dm_bridge_set_host_capabilities(bridge, 1, trackpadBackend, hostInputCapabilities)
         dm_bridge_set_mirror_available(bridge, DisplayInventory.physicalDisplays().isEmpty ? 0 : 1)
         dm_bridge_set_log(bridge, { message, _ in
@@ -523,6 +602,7 @@ extension AppController {
         }, Unmanaged.passUnretained(self).toOpaque())
 
         syncBlockedDevicesToBridge()
+        syncAutoConnectPolicyToBridge()
 
         if dm_bridge_start(bridge) != 0 {
             fail("failed to start USB bridge")

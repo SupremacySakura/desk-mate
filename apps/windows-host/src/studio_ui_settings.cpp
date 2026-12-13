@@ -446,7 +446,7 @@ float StudioWindowController::draw_settings_general(const RenderTarget& t,
   const ThemePalette& p = *t.theme;
   const float top = y;
   const float err_h = state_.startup_error.empty() ? 0.0F : 48.0F;
-  const float card_h = 56.0F + err_h + 56.0F + 56.0F + 56.0F;
+  const float card_h = 56.0F + err_h + 56.0F + 56.0F + 56.0F + 56.0F;
   t.fill_round(D2D1::RectF(x, top, x + w, top + card_h), 18.0F, p.surface);
 
   y = draw_toggle_row(t, x, y, w, "登录时打开桌伴副屏", state_.startup_summary,
@@ -474,6 +474,14 @@ float StudioWindowController::draw_settings_general(const RenderTarget& t,
       "与上方开机启动同时开启后，登录 Windows 即可自动提供 USB 扩展串流服务。",
       state_.auto_start_service, [this] {
         controller_.set_auto_start_service(!state_.auto_start_service);
+        refresh_now();
+      });
+  t.line(x, y, x + w, y, p.soft_hairline, 1.0F);
+  y = draw_toggle_row(
+      t, x, y, w, "插入设备时自动连接",
+      "关闭后插入平板仅在左侧「待连接设备」显示，点击连接后再唤起平板软件（避免打断充电或文件传输）。",
+      state_.auto_connect_on_plug, [this] {
+        controller_.set_auto_connect_on_plug(!state_.auto_connect_on_plug);
         refresh_now();
       });
   t.line(x, y, x + w, y, p.soft_hairline, 1.0F);
@@ -846,7 +854,7 @@ float StudioWindowController::draw_settings_system(const RenderTarget& t,
                                                    float x, float y, float w) {
   const ThemePalette& p = *t.theme;
   const float top = y;
-  const float card_h = 312.0F;
+  const float card_h = 364.0F;
   t.fill_round(D2D1::RectF(x, top, x + w, top + card_h), 18.0F, p.surface);
   auto sys_row = [&](int idx, const char* title, const char* badge, Tone tone,
                      const std::string& detail, const char* btn_label,
@@ -1005,6 +1013,33 @@ float StudioWindowController::draw_settings_system(const RenderTarget& t,
               refresh_now();
             }
           });
+
+  const std::string vbcable_detail =
+      !state_.vbcable_status_detail.empty()
+          ? state_.vbcable_status_detail
+          : (state_.vbcable_installed
+                 ? "已检测到 CABLE Input，开启设备麦克风后系统录音端选择 CABLE Output"
+                 : "可选安装免费 VB-Cable 驱动，将平板作为电脑虚拟麦克风使用");
+  sys_row(6, "虚拟麦克风驱动",
+          state_.vbcable_installed ? "VB-Cable 就绪" : "未安装",
+          state_.vbcable_installed ? Tone::Positive : Tone::Neutral,
+          vbcable_detail,
+          state_.vbcable_installed ? "重新检测" : "获取 VB-Cable",
+          [this, installed = state_.vbcable_installed] {
+            if (installed) {
+              controller_.refresh_virtual_mic_driver();
+              refresh_now();
+            } else {
+              open_shell_target_utf8("https://vb-audio.com/Cable/");
+            }
+          },
+          state_.vbcable_installed ? nullptr : "重新检测",
+          state_.vbcable_installed
+              ? std::function<void()>{}
+              : std::function<void()>([this] {
+                  controller_.refresh_virtual_mic_driver();
+                  refresh_now();
+                }));
 
   t.stroke_round(D2D1::RectF(x, top, x + w, top + card_h), 18.0F, p.hairline,
                  1.0F);

@@ -42,10 +42,12 @@ struct PairedDevice {
   deskmate::protocol::ClientPlatform platform{
       deskmate::protocol::ClientPlatform::Unknown};
   bool allowed{true};
+  bool manual_connect_only{false};
   std::int64_t last_connected_epoch_s{};
   std::int64_t first_paired_epoch_s{};
   std::string last_resolution;
   std::optional<DisplayPosition> preferred_position;
+  std::optional<SavedDisplayPlacement> preferred_placement;
   DisplayScalePreset scale_preset{DisplayScalePreset::Standard};
   // 0 = Auto (Windows recommended scale); otherwise native % (100..500).
   int scale_percent{0};
@@ -65,6 +67,7 @@ struct HostPreferences {
   bool clipboard_sync_enabled{true};
   TouchInputMode touch_input_mode{TouchInputMode::CompatibleGestures};
   bool auto_start_service{true};
+  bool auto_connect_on_plug{true};
   bool auto_check_updates{true};
   std::string update_mirror_prefix;
   std::string preferred_monitor_name;
@@ -91,29 +94,47 @@ class SettingsStore {
       deskmate::protocol::ClientPlatform platform =
           deskmate::protocol::ClientPlatform::Unknown);
   void set_allowed(const std::string& id, bool allowed);
+  void set_manual_connect_only(const std::string& id, bool manual_only);
   void rename(const std::string& id, const std::string& custom_name);
   void remove(const std::string& id);
   [[nodiscard]] bool is_allowed(const std::string& id) const;
+  [[nodiscard]] bool is_manual_connect_only(
+      const std::string& id, const std::string& serial = {}) const;
   [[nodiscard]] std::vector<std::string> blocked_device_ids() const;
-  [[nodiscard]] std::string display_name_for(const std::string& id) const;
+  [[nodiscard]] std::string display_name_for(
+      const std::string& id, const std::string& serial = {}) const;
   [[nodiscard]] std::optional<DisplayPosition> preferred_position_for(
-      const std::string& id) const;
+      const std::string& id, const std::string& serial = {}) const;
   void set_preferred_position(const std::string& id,
-                              std::optional<DisplayPosition> pos);
+                              std::optional<DisplayPosition> pos,
+                              const std::string& serial = {});
+  [[nodiscard]] std::optional<SavedDisplayPlacement> preferred_placement_for(
+      const std::string& id, const std::string& serial = {}) const;
+  void set_preferred_placement(const std::string& id,
+                               std::optional<SavedDisplayPlacement> placement,
+                               const std::string& serial = {});
   [[nodiscard]] DisplayScalePreset scale_preset_for(
-      const std::string& id) const;
-  void set_scale_preset(const std::string& id, DisplayScalePreset preset);
-  [[nodiscard]] int scale_percent_for(const std::string& id) const;
-  void set_scale_percent(const std::string& id, int percent);
-  [[nodiscard]] std::string mirror_source_for(const std::string& id) const;
+      const std::string& id, const std::string& serial = {}) const;
+  void set_scale_preset(const std::string& id, DisplayScalePreset preset,
+                        const std::string& serial = {});
+  [[nodiscard]] int scale_percent_for(const std::string& id,
+                                      const std::string& serial = {}) const;
+  void set_scale_percent(const std::string& id, int percent,
+                         const std::string& serial = {});
+  [[nodiscard]] std::string mirror_source_for(
+      const std::string& id, const std::string& serial = {}) const;
   void set_mirror_source(const std::string& id,
-                         const std::string& device_name);
+                         const std::string& device_name,
+                         const std::string& serial = {});
 
   [[nodiscard]] static std::string relative_time_text(
       std::int64_t epoch_s, std::int64_t now_epoch_s = 0);
   [[nodiscard]] static std::int64_t now_epoch_seconds();
 
  private:
+  [[nodiscard]] std::optional<std::size_t> find_device_index(
+      const std::string& id, const std::string& serial = {}) const;
+  void deduplicate_loaded_devices();
   void sort_devices();
 
   std::string storage_path_;
@@ -171,12 +192,36 @@ struct ActiveSessionView {
   deskmate::protocol::StreamQualityPreset quality_preset{
       deskmate::protocol::StreamQualityPreset::Standard};
   std::uint16_t max_bitrate_mbps{0};
+  std::string effective_color_space_label{"sRGB (BT.709)"};
   int live_fps{};
   double live_bitrate_mbps{};
   std::uint64_t input_event_count{};
   std::uint32_t display_id{};
+  bool mic_enabled{false};
+  bool mic_muted{false};
+  float mic_rms_level{0.0F};
   std::string error;
 };
+
+struct PendingConnectDeviceView {
+  std::string id;
+  std::string name;
+  std::string manufacturer;
+  std::string serial;
+  deskmate::protocol::ClientPlatform platform{
+      deskmate::protocol::ClientPlatform::Unknown};
+  bool in_accessory_mode{false};
+  bool manual_only{false};
+};
+
+[[nodiscard]] constexpr bool should_hold_device_pending(
+    bool auto_connect_on_plug, bool device_manual_only,
+    bool has_active_grant) noexcept {
+  if (has_active_grant) {
+    return false;
+  }
+  return !auto_connect_on_plug || device_manual_only;
+}
 
 struct HostUiState {
   std::string host_name{"Windows"};
@@ -186,12 +231,14 @@ struct HostUiState {
   bool linked{false};
   bool service_running{true};
   bool auto_start_service{true};
+  bool auto_connect_on_plug{true};
   bool launch_at_login{false};
   std::string startup_summary;
   std::string startup_error;
 
   std::vector<PairedDevice> paired_devices;
   std::vector<ActiveSessionView> active_sessions;
+  std::vector<PendingConnectDeviceView> pending_connect_devices;
   std::vector<TopologyDisplayItem> topology_displays;
   std::uint64_t selected_link_id{0};
   std::set<std::string> connected_device_ids;
@@ -257,6 +304,9 @@ struct HostUiState {
   bool mirroring_primary{false};
   std::string vdd_backend_name;
   std::string vdd_status_detail;
+  bool vbcable_installed{false};
+  std::string vbcable_device_name;
+  std::string vbcable_status_detail;
   bool can_retry{false};
   std::string fault_kind{"none"};
   std::string fault_title;

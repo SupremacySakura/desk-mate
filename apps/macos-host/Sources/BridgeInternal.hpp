@@ -1,6 +1,7 @@
 #pragma once
 
 #include "DMBridge.h"
+#include "DeskMateMicShm.hpp"
 
 #include "deskmate/clock.hpp"
 #include "deskmate/platform/clipboard_sync.hpp"
@@ -106,6 +107,24 @@ struct UsbDeviceIdentity {
   std::uint8_t address = 0;
   bool in_accessory_mode = false;
 };
+
+struct PendingConnectDevice {
+  std::string id;
+  std::string name;
+  std::string manufacturer;
+  std::string serial;
+  std::string port_path;
+  bool in_accessory_mode = false;
+};
+
+[[nodiscard]] constexpr bool should_hold_device_pending(
+    bool auto_connect_on_plug, bool device_manual_only,
+    bool has_active_grant) noexcept {
+  if (has_active_grant) {
+    return false;
+  }
+  return !auto_connect_on_plug || device_manual_only;
+}
 
 class UsbByteIo final : public deskmate::protocol::ByteIo {
  public:
@@ -255,6 +274,12 @@ void wait_stop_or_link(const std::shared_ptr<DeviceLink> &link,
                        std::chrono::milliseconds duration);
 void teardown_link(const std::shared_ptr<DeviceLink> &link);
 void link_worker(std::shared_ptr<DeviceLink> link);
+void cleanup_legacy_virtual_mic_shm(DMBridge *bridge);
+bool ensure_virtual_mic_shm_open_locked(DMBridge *bridge,
+                                        std::string *error_out = nullptr);
+void handle_mic_control_message_locked(
+    const std::shared_ptr<DeviceLink> &link,
+    const deskmate::protocol::MicControlMessage &mmsg);
 
 }  // namespace deskmate::macos_bridge
 
@@ -330,6 +355,14 @@ struct DeviceLink : public std::enable_shared_from_this<DeviceLink> {
   std::atomic<std::int32_t> cached_quality_preset{0};
   std::atomic<std::int32_t> cached_max_bitrate_mbps{0};
   std::atomic<std::uint64_t> cached_quality_revision{0};
+  std::atomic<std::int32_t> cached_color_profile_mode{0};
+  std::atomic<std::uint64_t> cached_color_profile_revision{0};
+  std::atomic<bool> mic_enabled{false};
+  std::atomic<bool> mic_muted{false};
+  std::atomic<bool> mic_permission_denied{false};
+  std::atomic<bool> mic_aec_ns_enabled{false};
+  std::atomic<float> mic_rms_level{0.0F};
+  std::atomic<std::uint64_t> mic_last_frame_ns{0};
   std::uint32_t next_config_id{0};
 
   std::atomic<int32_t> last_dispatched_capture_intent{0};
@@ -410,9 +443,13 @@ struct DMBridge {
   std::atomic<bool> discovery_reload_requested{false};
   std::atomic<bool> auto_match_resolution{false};
   std::atomic<bool> mirror_available{true};
+  std::atomic<bool> auto_connect_on_plug{true};
 
   std::mutex device_policy_mutex;
   std::unordered_set<std::string> blocked_device_ids;
+  std::unordered_set<std::string> manual_connect_device_ids;
+  std::unordered_map<std::string, std::chrono::steady_clock::time_point>
+      manual_connect_allow_until;
   std::unordered_set<std::string> manually_disconnected_ids;
   std::unordered_map<std::string, std::string> manually_disconnected_names;
   std::unordered_map<std::string, std::string> passively_disconnected_reasons;
@@ -435,6 +472,8 @@ struct DMBridge {
   bool blocked_device_present{false};
   std::string blocked_device_name;
   std::vector<std::string> blocked_device_names;
+  std::vector<deskmate::macos_bridge::PendingConnectDevice>
+      pending_connect_devices;
   std::vector<std::string> manually_disconnected_device_ids;
   std::vector<std::string> manually_disconnected_device_names;
   std::vector<std::string> passively_disconnected_device_ids;
@@ -465,7 +504,16 @@ struct DMBridge {
           deskmate::protocol::kInputCapStreamQuality |
           deskmate::protocol::kInputCapStylusPen |
           deskmate::protocol::kInputCapClipboardSync |
-          deskmate::protocol::kInputCapCanvasNativeTouch};
+          deskmate::protocol::kInputCapCanvasNativeTouch |
+          deskmate::protocol::kInputCapColorProfile |
+          deskmate::protocol::kInputCapMicUplink};
+
+  std::mutex virtual_mic_mutex;
+  deskmate::macos_mic::SharedMicRing virtual_mic_shm;
+  std::string virtual_mic_shm_path_override;
+  std::string legacy_mic_shm_path_override;
+  std::string virtual_mic_last_error;
+  std::atomic<std::uint64_t> active_mic_link_id{0};
 
   DMLogCallback log_callback = nullptr;
   void *log_context = nullptr;

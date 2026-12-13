@@ -43,6 +43,7 @@ public:
     bool Push(std::vector<std::uint8_t> access_unit, std::int64_t pts_us,
               bool keyframe);
     void SetSurface(void *native_window);
+    void SetColorMode(int color_mode);
 
     // Compatibility hook; the dedicated decoder control thread processes all
     // callbacks immediately without blocking the USB I/O thread.
@@ -129,6 +130,7 @@ private:
     void Enqueue(Event event);
     void Wake();
     void SetError(std::string message);
+    void ApplySurfaceColorSpace(void *native_window);
 
     int wake_fd_ = -1;
     OH_AVCodec *codec_ = nullptr;
@@ -136,6 +138,7 @@ private:
     std::atomic<bool> needs_keyframe_request_{false};
     std::atomic<bool> needs_recovery_{false};
     std::atomic<void *> attached_window_{nullptr};
+    std::atomic<int> color_mode_{0};
     std::uint32_t consecutive_errors_ = 0;
     DecoderConfig config_{};
     void *native_window_ = nullptr;

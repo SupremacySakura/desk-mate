@@ -17,6 +17,7 @@
 #include "deskmate/windows/updater.hpp"
 #include "deskmate/windows/usb_onboarding.hpp"
 #include "deskmate/windows/virtual_display.hpp"
+#include "deskmate/windows/virtual_mic.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -1739,7 +1740,7 @@ void test_windows_pen_state_machine_fallback_and_mirror_cache() {
     CHECK(!sink.pen_reset_called);
   }
 
-  // 2. PT_PEN failed release preserves contact state so reset() cleans up.
+  // 2. PT_PEN failed HoverExit/Cancel immediately forces reset_pen_input() and zeroes state.
   {
     MockTouchSink sink;
     sink.pen_available = true;
@@ -1754,17 +1755,19 @@ void test_windows_pen_state_machine_fallback_and_mirror_cache() {
     CHECK(inj.inject_pen(down));
 
     sink.pen_send_ok = false;
+    sink.pen_reset_called = false;
     PenInputEvent exit_ev{};
     exit_ev.phase = PenPhase::HoverExit;
     exit_ev.x = 0.4F;
     exit_ev.y = 0.4F;
     CHECK(!inj.inject_pen(exit_ev));
     CHECK(inj.dropped_events() == 1U);
+    CHECK(sink.pen_reset_called);
 
     sink.pen_send_ok = true;
     sink.pen_reset_called = false;
     inj.reset();
-    CHECK(sink.pen_reset_called);
+    CHECK(!sink.pen_reset_called);
   }
 
   // 3. Mouse fallback (no PT_PEN): HoverExit, Cancel, and reset() emit LeftUp,
@@ -1807,9 +1810,9 @@ void test_windows_pen_state_machine_fallback_and_mirror_cache() {
     sink.mouse_post_ok = false;
     CHECK(!inj.inject_pen(exit_ev));
     sink.mouse_post_ok = true;
+    // After failed HoverExit, state is already zeroed so reset() does not emit a stale LeftUp.
     inj.reset();
-    CHECK(sink.mouse_events.size() == 2U &&
-          sink.mouse_events[1].first == MouseActionKind::LeftUp);
+    CHECK(sink.mouse_events.size() == 1U);
   }
 
   // 4. Mirror / DrawingTablet physical monitor cache clear allows switching
@@ -3350,6 +3353,288 @@ void test_windows_canvas_touch_passthrough_fallback_and_palm_guard() {
   }
 }
 
+void test_windows_display_placement_persistence_and_resolution() {
+  using namespace deskmate::windows;
+
+  // 1. Capture exact relative offset against primary display and restore identically.
+  TopologyDisplayItem primary;
+  primary.id = 1;
+  primary.handle = 0x1001;
+  primary.device_name = "\\\\.\\DISPLAY1";
+  primary.anchor_key = "primary";
+  primary.x = 0.0;
+  primary.y = 0.0;
+  primary.width = 2560.0;
+  primary.height = 1440.0;
+  primary.is_primary = true;
+
+  TopologyDisplayItem tablet;
+  tablet.id = 2;
+  tablet.handle = 0x2001;
+  tablet.device_name = "\\\\.\\DISPLAY2";
+  tablet.x = -1400.0;
+  tablet.y = 320.0;
+  tablet.width = 1400.0;
+  tablet.height = 920.0;
+  tablet.is_virtual = true;
+  tablet.is_deskmate_virtual = true;
+
+  const auto captured = capture_display_placement({primary, tablet}, 2);
+  CHECK(captured.has_value());
+  CHECK(captured->anchor_key == "primary");
+  CHECK(std::abs(captured->offset_x - (-1400.0)) < 1e-6);
+  CHECK(std::abs(captured->offset_y - 320.0) < 1e-6);
+  CHECK(captured->cardinal_fallback == 1);  // Left
+
+  VirtualPlacementRequest req1;
+  req1.display_id = 2;
+  req1.handle = 0x2001;
+  req1.device_name = "\\\\.\\DISPLAY2";
+  req1.width = 1400.0;
+  req1.height = 920.0;
+  req1.cardinal_position = 0;  // Right ignored when saved_placement exists
+  req1.saved_placement = captured;
+
+  const auto exact_res = resolve_virtual_placements({primary}, {req1});
+  CHECK(exact_res.size() == 1U);
+  CHECK(std::abs(exact_res[0].x - (-1400.0)) < 1e-6);
+  CHECK(std::abs(exact_res[0].y - 320.0) < 1e-6);
+
+  // 2. When virtual display resizes (e.g. rotated or different resolution), left edge re-snaps flush without gap/overlap.
+  req1.width = 1600.0;
+  req1.height = 1000.0;
+  const auto resized_res = resolve_virtual_placements({primary}, {req1});
+  CHECK(resized_res.size() == 1U);
+  CHECK(std::abs(resized_res[0].x - (-1600.0)) < 1e-6);
+  CHECK(std::abs(resized_res[0].y - 320.0) < 1e-6);
+
+  // 3. Anchored to a secondary physical monitor (by CCD key), and fallback when that monitor is unplugged.
+  TopologyDisplayItem secondary;
+  secondary.id = 3;
+  secondary.handle = 0x3001;
+  secondary.device_name = "\\\\.\\DISPLAY3";
+  secondary.anchor_key = make_monitor_anchor_key(false, 0xAAAA, 0, 202, secondary.device_name);
+  secondary.x = 2560.0;
+  secondary.y = 0.0;
+  secondary.width = 1920.0;
+  secondary.height = 1080.0;
+  CHECK(secondary.anchor_key == "ccd:43690:0:202");
+
+  TopologyDisplayItem right_tablet = tablet;
+  right_tablet.x = 4480.0;
+  right_tablet.y = 120.0;
+  const auto sec_captured =
+      capture_display_placement({primary, secondary, right_tablet}, 2);
+  CHECK(sec_captured.has_value());
+  CHECK(sec_captured->anchor_key == secondary.anchor_key);
+  CHECK(std::abs(sec_captured->offset_x - 1920.0) < 1e-6);
+  CHECK(std::abs(sec_captured->offset_y - 120.0) < 1e-6);
+
+  VirtualPlacementRequest sec_req;
+  sec_req.display_id = 2;
+  sec_req.handle = 0x2001;
+  sec_req.device_name = "\\\\.\\DISPLAY2";
+  sec_req.width = 1400.0;
+  sec_req.height = 920.0;
+  sec_req.cardinal_position = 1;
+  sec_req.saved_placement = sec_captured;
+
+  const auto with_sec = resolve_virtual_placements({primary, secondary}, {sec_req});
+  CHECK(with_sec.size() == 1U);
+  CHECK(std::abs(with_sec[0].x - 4480.0) < 1e-6);
+  CHECK(std::abs(with_sec[0].y - 120.0) < 1e-6);
+
+  // Secondary unplugged -> falls back to primary's Right edge without overlap.
+  const auto without_sec = resolve_virtual_placements({primary}, {sec_req});
+  CHECK(without_sec.size() == 1U);
+  CHECK(std::abs(without_sec[0].x - 2560.0) < 1e-6);
+
+  // 4. Two virtual displays requesting the same saved spot must never overlap.
+  VirtualPlacementRequest dup_a = req1;
+  dup_a.display_id = 10;
+  dup_a.handle = 0xA001;
+  dup_a.width = 1400.0;
+  dup_a.height = 920.0;
+  VirtualPlacementRequest dup_b = dup_a;
+  dup_b.display_id = 11;
+  dup_b.handle = 0xA002;
+  const auto dual = resolve_virtual_placements({primary}, {dup_a, dup_b});
+  CHECK(dual.size() == 2U);
+  const double ix = std::min(dual[0].x + dual[0].width, dual[1].x + dual[1].width) -
+                    std::max(dual[0].x, dual[1].x);
+  const double iy = std::min(dual[0].y + dual[0].height, dual[1].y + dual[1].height) -
+                    std::max(dual[0].y, dual[1].y);
+  CHECK(!(ix > 0.5 && iy > 0.5));
+
+  // 5. SettingsStore JSON round-trip, serial/canonical lookup, and load() deduplication.
+#ifdef _WIN32
+  const std::string tmp =
+      (std::filesystem::temp_directory_path() / "deskmate_placement_test.json")
+          .string();
+#else
+  const std::string tmp = "/tmp/deskmate_placement_test.json";
+#endif
+  std::error_code ec;
+  std::filesystem::remove(tmp, ec);
+
+  {
+    SettingsStore store(tmp);
+    store.record_seen_device("usb:port:1.2", "MatePad Pro", "HUAWEI", "SN-ABC123");
+    store.set_preferred_placement("usb:port:1.2", captured, "sn-abc123");
+    store.set_preferred_position("usb:port:1.2", DisplayPosition::Left, "SN-ABC123");
+    CHECK(store.save());
+  }
+  {
+    SettingsStore reloaded(tmp);
+    CHECK(reloaded.prefs().paired_devices.size() == 1U);
+    CHECK(reloaded.prefs().paired_devices[0].id == "usb:SN-ABC123");
+    // Transient port ID lookup with case-insensitive serial still finds saved placement.
+    const auto found_pl =
+        reloaded.preferred_placement_for("usb:18d1:2d00", "sn-abc123");
+    CHECK(found_pl.has_value());
+    CHECK(found_pl->anchor_key == "primary");
+    CHECK(std::abs(found_pl->offset_x - (-1400.0)) < 1e-6);
+    CHECK(std::abs(found_pl->offset_y - 320.0) < 1e-6);
+    CHECK(reloaded.preferred_position_for("usb:port:9.9", "SN-ABC123") ==
+          DisplayPosition::Left);
+  }
+
+  // Legacy JSON with duplicate transient + canonical entries deduplicates on load().
+  {
+    std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+    out << R"({
+      "paired_devices": [
+        {"id": "usb:port:1.1", "default_name": "MatePad", "serial": "SN-DUP", "preferred_position": "top", "last_connected_epoch_s": 100},
+        {"id": "usb:SN-DUP", "default_name": "MatePad", "serial": "SN-DUP", "last_connected_epoch_s": 200}
+      ]
+    })";
+  }
+  {
+    SettingsStore deduped(tmp);
+    CHECK(deduped.prefs().paired_devices.size() == 1U);
+    CHECK(deduped.prefs().paired_devices[0].id == "usb:SN-DUP");
+    CHECK(deduped.preferred_position_for("usb:SN-DUP") == DisplayPosition::Top);
+    CHECK(!deduped.preferred_placement_for("usb:SN-DUP").has_value());
+  }
+  std::filesystem::remove(tmp, ec);
+}
+
+void test_windows_auto_connect_policy_and_settings_persistence() {
+  using namespace deskmate::windows;
+
+  // 1. Auto-connect policy decision truth table.
+  CHECK(!should_hold_device_pending(true, false, false));
+  CHECK(should_hold_device_pending(false, false, false));
+  CHECK(should_hold_device_pending(true, true, false));
+  CHECK(should_hold_device_pending(false, true, false));
+  // Explicit user click ("连接") grant always overrides hold policy.
+  CHECK(!should_hold_device_pending(false, false, true));
+  CHECK(!should_hold_device_pending(false, true, true));
+  CHECK(!should_hold_device_pending(true, true, true));
+
+  // 2. SettingsStore persists auto_connect_on_plug and per-device manual_connect_only.
+#ifdef _WIN32
+  const std::string tmp =
+      (std::filesystem::temp_directory_path() / "deskmate_autoconnect_test.json")
+          .string();
+#else
+  const std::string tmp = "/tmp/deskmate_autoconnect_test.json";
+#endif
+  std::error_code ec;
+  std::filesystem::remove(tmp, ec);
+
+  {
+    SettingsStore store(tmp);
+    CHECK(store.prefs().auto_connect_on_plug);
+    store.prefs().auto_connect_on_plug = false;
+    store.record_seen_device("usb:SN-MANUAL1", "MatePad", "HUAWEI", "SN-MANUAL1");
+    CHECK(!store.is_manual_connect_only("usb:SN-MANUAL1"));
+    store.set_manual_connect_only("usb:SN-MANUAL1", true);
+    CHECK(store.is_manual_connect_only("usb:SN-MANUAL1"));
+    CHECK(store.save());
+  }
+
+  {
+    SettingsStore reloaded(tmp);
+    CHECK(!reloaded.prefs().auto_connect_on_plug);
+    CHECK(reloaded.is_manual_connect_only("usb:SN-MANUAL1"));
+    CHECK(reloaded.is_manual_connect_only("usb:port:3.2", "sn-manual1"));
+    reloaded.set_manual_connect_only("usb:SN-MANUAL1", false);
+    CHECK(!reloaded.is_manual_connect_only("usb:SN-MANUAL1"));
+    CHECK(reloaded.save());
+  }
+
+  // Duplicate merge preserves manual_connect_only = true when either record set it.
+  {
+    std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+    out << R"({
+      "auto_connect_on_plug": false,
+      "paired_devices": [
+        {"id": "usb:port:1.2", "default_name": "MatePad", "serial": "SN-M2", "manual_connect_only": true, "last_connected_epoch_s": 100},
+        {"id": "usb:SN-M2", "default_name": "MatePad", "serial": "SN-M2", "manual_connect_only": false, "last_connected_epoch_s": 200}
+      ]
+    })";
+  }
+  {
+    SettingsStore deduped(tmp);
+    CHECK(!deduped.prefs().auto_connect_on_plug);
+    CHECK(deduped.prefs().paired_devices.size() == 1U);
+    CHECK(deduped.is_manual_connect_only("usb:SN-M2"));
+  }
+  std::filesystem::remove(tmp, ec);
+}
+
+void test_windows_virtual_mic_vbcable_match_and_ring_buffer() {
+  using namespace deskmate::windows;
+
+  CHECK(is_vbcable_input_name("CABLE Input (VB-Audio Virtual Cable)"));
+  CHECK(is_vbcable_input_name("cable input"));
+  CHECK(is_vbcable_input_name("VB-Audio Virtual Cable"));
+  CHECK(!is_vbcable_input_name("CABLE Output (VB-Audio Virtual Cable)"));
+  CHECK(!is_vbcable_input_name("Speakers (Realtek Audio)"));
+  CHECK(!is_vbcable_input_name(""));
+
+  VirtualMicRingBuffer ring;
+  CHECK(ring.available_frames() == 0U);
+
+  // Push 480 mono S16LE frames (~10 ms at 48 kHz) at half scale (~0.5).
+  std::vector<std::int16_t> mono(480, 16384);
+  const float rms = ring.push_pcm_s16(
+      reinterpret_cast<const std::uint8_t*>(mono.data()),
+      mono.size() * sizeof(std::int16_t), 1, false);
+  CHECK(rms > 0.45F && rms < 0.55F);
+  CHECK(ring.available_frames() == 480U);
+
+  // Pop 500 frames into stereo output: first 480 are ~0.5 on both L/R, last 20 are silence.
+  std::vector<float> stereo(500 * 2, -1.0F);
+  const std::size_t popped = ring.pop_frames(stereo.data(), 500, 2);
+  CHECK(popped == 480U);
+  CHECK(ring.available_frames() == 0U);
+  CHECK(std::abs(stereo[0] - 0.5F) < 0.01F);
+  CHECK(std::abs(stereo[1] - 0.5F) < 0.01F);
+  CHECK(stereo[480 * 2] == 0.0F);
+  CHECK(stereo[499 * 2 + 1] == 0.0F);
+
+  // Muted push produces 0.0 RMS and silent samples.
+  const float muted_rms = ring.push_pcm_s16(
+      reinterpret_cast<const std::uint8_t*>(mono.data()),
+      mono.size() * sizeof(std::int16_t), 1, true);
+  CHECK(muted_rms == 0.0F);
+  std::vector<float> out_muted(480, 1.0F);
+  CHECK(ring.pop_frames(out_muted.data(), 480, 1) == 480U);
+  CHECK(out_muted[0] == 0.0F && out_muted[479] == 0.0F);
+
+  // Overflow is bounded at kMaxBufferedFrames to keep latency capped.
+  std::vector<std::int16_t> burst(4096, 8192);
+  for (int i = 0; i < 4; ++i) {
+    (void)ring.push_pcm_s16(reinterpret_cast<const std::uint8_t*>(burst.data()),
+                            burst.size() * sizeof(std::int16_t), 1, false);
+  }
+  CHECK(ring.available_frames() == VirtualMicRingBuffer::kMaxBufferedFrames);
+  ring.clear();
+  CHECK(ring.available_frames() == 0U);
+}
+
 }  // namespace
 
 int main() {
@@ -3396,6 +3681,9 @@ int main() {
   test_windows_clipboard_sync_session_and_loop_guard();
   test_hdr_wcg_color_pipeline_and_tone_mapping();
   test_windows_canvas_touch_passthrough_fallback_and_palm_guard();
+  test_windows_display_placement_persistence_and_resolution();
+  test_windows_auto_connect_policy_and_settings_persistence();
+  test_windows_virtual_mic_vbcable_match_and_ring_buffer();
   if (failures != 0) {
     return 1;
   }

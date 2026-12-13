@@ -1,5 +1,6 @@
 import { AccessoryLink, LinkSnapshot } from '../deskmate/AccessoryLink';
 import { BackgroundAudioKeeper } from '../deskmate/BackgroundAudioKeeper';
+import { MicPermissionToken, MicSessionGate } from '../deskmate/MicSessionGate';
 import {
   computeDisplayMetricsPx,
   computeDisplayViewport,
@@ -40,6 +41,8 @@ import {
 import {
   buildWorkModesForState,
   codecDisplayName,
+  colorProfileDisplayName,
+  normalizeColorProfileMode,
   DEFAULT_TRACKPAD_SCROLL_SPEED,
   DEFAULT_TRACKPAD_SPEED,
   DiagnosticRow,
@@ -132,7 +135,7 @@ import {
   HID_KEY_LSHIFT
 } from '../deskmate/TabletExpressKeys';
 import native from 'libdeskmate_device.so';
-import { bundleManager, common } from '@kit.AbilityKit';
+import { abilityAccessCtrl, bundleManager, common } from '@kit.AbilityKit';
 import { batteryInfo, deviceInfo, pasteboard } from '@kit.BasicServicesKit';
 import { display, UIContext, window } from '@kit.ArkUI';
 
@@ -140,6 +143,7 @@ PersistentStorage.persistProp('deskMateShowFps', false);
 PersistentStorage.persistProp('deskMateCodec', 'auto');
 PersistentStorage.persistProp('deskMateStreamQuality', 0);
 PersistentStorage.persistProp('deskMateMaxBitrateMbps', 0);
+PersistentStorage.persistProp('deskMateColorProfile', 0);
 PersistentStorage.persistProp('deskMateRefreshHz', 0);
 PersistentStorage.persistProp('deskMateResolution', 'auto');
 PersistentStorage.persistProp('deskMateCustomWidth', 1920);
@@ -174,6 +178,7 @@ struct Index {
   @StorageLink('deskMateCodec') private preferredCodec: string = 'auto';
   @StorageLink('deskMateStreamQuality') private streamQualityPreset: number = 0;
   @StorageLink('deskMateMaxBitrateMbps') private maxBitrateMbps: number = 0;
+  @StorageLink('deskMateColorProfile') private colorProfileMode: number = 0;
   @StorageLink('deskMateRefreshHz') private preferredRefreshHz: number = 0;
   @StorageLink('deskMateResolution') private preferredResolution: string = 'auto';
   @StorageLink('deskMateCustomWidth') private customWidth: number = 1920;
@@ -201,6 +206,15 @@ struct Index {
   @State private hostSupportsStylusPen: boolean = false;
   @State private hostSupportsCanvasNativeTouch: boolean = false;
   @State private hostSupportsClipboardSync: boolean = false;
+  @State private hostSupportsColorProfile: boolean = false;
+  @State private hostSupportsMicUplink: boolean = false;
+  @State private activeColorProfile: number = 0;
+  @StorageProp('deskMateAppInForeground') @Watch('onAppForegroundChanged') private appInForeground: boolean = true;
+  @State private micActive: boolean = false;
+  @State private micMuted: boolean = false;
+  private audioDownlinkActive: boolean = false;
+  private micGate: MicSessionGate = new MicSessionGate();
+  private micEchoHintShownThisSession: boolean = false;
   @State private tabletTargetWidth: number = 0;
   @State private tabletTargetHeight: number = 0;
   @State private drawingTabletHideToken: number = 0;
@@ -326,6 +340,14 @@ struct Index {
         this.hostSupportsStylusPen = false;
         this.hostSupportsCanvasNativeTouch = false;
         this.hostSupportsClipboardSync = false;
+        this.hostSupportsColorProfile = false;
+        this.hostSupportsMicUplink = false;
+        this.activeColorProfile = 0;
+        this.micGate.onDisconnect();
+        this.micActive = false;
+        this.micMuted = false;
+        this.audioDownlinkActive = false;
+        this.micEchoHintShownThisSession = false;
         this.displayCanvasTouchActive = false;
         this.clipboardEchoGuard.reset();
         this.tabletTargetWidth = 0;
@@ -1223,6 +1245,23 @@ struct Index {
     }
   }
 
+  private selectColorProfile(mode: number): void {
+    const normalized: number = normalizeColorProfileMode(mode);
+    if (this.colorProfileMode === normalized) {
+      return;
+    }
+    this.colorProfileMode = normalized;
+    native.setColorProfile(normalized);
+    const parsed: EngineSnapshot | undefined = this.parseEngine();
+    const sessionEstablished: boolean = parsed !== undefined && (
+      parsed.session === 'streaming' || parsed.session === 'paused' ||
+      parsed.session === 'reconfiguring' || parsed.session === 'awaiting_first_idr'
+    );
+    if (this.link.state === 'connected' && sessionEstablished && !this.hostSupportsColorProfile) {
+      this.showToast('当前电脑端版本暂不支持色彩模式切换');
+    }
+  }
+
   private selectRefreshHz(encodedHz: number): void {
     if (this.preferredRefreshHz === encodedHz) {
       return;
@@ -1408,6 +1447,9 @@ struct Index {
         if (parsed.session === 'disconnected' ||
             parsed.session === 'stopped' ||
             parsed.session === 'failed') {
+          this.micGate.onDisconnect();
+          this.micActive = false;
+          this.micMuted = false;
           this.frameReady = false;
           this.fps = 0;
           this.rxFps = 0;
@@ -1435,6 +1477,10 @@ struct Index {
         if (parsed.trackpadBackend !== undefined && parsed.trackpadBackend.length > 0 && parsed.trackpadBackend !== this.trackpadBackend) {
           this.trackpadBackend = parsed.trackpadBackend;
         }
+        this.micActive = parsed.micActive === true;
+        this.micMuted = parsed.micMuted === true;
+        this.audioDownlinkActive = parsed.audioActive === true;
+        this.evaluateMicGate(parsed);
         if (parsed.session === 'streaming') {
           if (this.keyboardReconnectState !== 'connected') {
             this.completeKeyboardReconnectRecovery();
@@ -1449,9 +1495,17 @@ struct Index {
       if (parsed.session === 'disconnected' ||
           parsed.session === 'stopped' ||
           parsed.session === 'failed') {
+        this.micGate.onDisconnect();
         this.frameReady = false;
         this.hostSupportsCanvasNativeTouch = false;
         this.hostSupportsClipboardSync = false;
+        this.hostSupportsColorProfile = false;
+        this.hostSupportsMicUplink = false;
+        this.activeColorProfile = 0;
+        this.micActive = false;
+        this.micMuted = false;
+        this.audioDownlinkActive = false;
+        this.micEchoHintShownThisSession = false;
         this.displayCanvasTouchActive = false;
         this.fps = 0;
         this.rxFps = 0;
@@ -1620,6 +1674,7 @@ struct Index {
       normalizeStreamQualityPreset(this.streamQualityPreset),
       normalizeMaxBitrateMbps(this.maxBitrateMbps)
     );
+    native.setColorProfile(normalizeColorProfileMode(this.colorProfileMode));
     native.setPreferredRefreshHz(this.preferredRefreshHz);
     this.syncPreferredResolutionToNative();
     try {
@@ -1656,6 +1711,7 @@ struct Index {
 
   aboutToDisappear(): void {
     this.isDisappeared = true;
+    this.micGate.onDisconnect();
     this.clearAutoRotateTimer();
     this.clearDisplayGestureGateTimer();
     this.clearDisplayGestureToastTimer();
@@ -1774,6 +1830,23 @@ struct Index {
       if (parsed.hostSupportsClipboardSync !== undefined) {
         this.hostSupportsClipboardSync = parsed.hostSupportsClipboardSync;
       }
+      if (parsed.hostSupportsColorProfile !== undefined) {
+        this.hostSupportsColorProfile = parsed.hostSupportsColorProfile;
+      }
+      if (parsed.hostSupportsMicUplink !== undefined) {
+        this.hostSupportsMicUplink = parsed.hostSupportsMicUplink;
+      }
+      if (parsed.activeColorProfile !== undefined) {
+        this.activeColorProfile = normalizeColorProfileMode(parsed.activeColorProfile);
+      }
+    }
+    this.micActive = parsed.micActive === true;
+    this.micMuted = parsed.micMuted === true;
+    this.audioDownlinkActive = parsed.audioActive === true;
+    this.evaluateMicGate(parsed);
+    if (this.audioDownlinkActive && this.micActive && !this.micMuted && !this.micEchoHintShownThisSession) {
+      this.micEchoHintShownThisSession = true;
+      this.showToast('同时开启电脑音频与平板麦克风，建议佩戴耳机以防回声', 3000);
     }
     if (parsed.tabletTargetWidth !== undefined && parsed.tabletTargetWidth > 0) {
       this.tabletTargetWidth = parsed.tabletTargetWidth;
@@ -1874,6 +1947,151 @@ struct Index {
     } catch (error) {
       // Ignore transient UIContext lookup errors during teardown.
     }
+  }
+
+  private onAppForegroundChanged(): void {
+    if (!this.appInForeground) {
+      this.micGate.onTrueBackground();
+      this.micActive = false;
+      this.micMuted = false;
+      return;
+    }
+    this.micGate.onForeground();
+    if (!this.isDisappeared && this.link.state === 'connected') {
+      this.latestEngineJson = native.snapshotJson();
+      this.evaluateMicGate(this.parseEngine());
+    }
+  }
+
+  private evaluateMicGate(parsed: EngineSnapshot | undefined): void {
+    if (parsed === undefined || this.isDisappeared) {
+      return;
+    }
+    const connected: boolean = this.link.state === 'connected';
+    const streaming: boolean = parsed.session === 'streaming';
+    const micRequested: boolean = parsed.micRequested === true;
+    const micActive: boolean = parsed.micActive === true;
+    const sessionGen: number = parsed.micSessionGen || 0;
+    const requestGen: number = parsed.micRequestGen || 0;
+    if (!micRequested) {
+      this.micGate.onHostStop();
+      return;
+    }
+    const token: MicPermissionToken | undefined = this.micGate.beginPermissionRequestIfNeeded(
+      connected,
+      streaming,
+      micRequested,
+      micActive,
+      sessionGen,
+      requestGen
+    );
+    if (token !== undefined) {
+      void this.requestMicPermissionAndStart(token);
+    }
+  }
+
+  private async requestMicPermissionAndStart(token: MicPermissionToken): Promise<void> {
+    if (this.isDisappeared) {
+      return;
+    }
+    try {
+      const ctx: common.UIAbilityContext | undefined = this.resolveAbilityContext();
+      if (ctx === undefined) {
+        this.latestEngineJson = native.snapshotJson();
+        const latest: EngineSnapshot | undefined = this.parseEngine();
+        if (latest !== undefined && this.micGate.canCommitPermissionResult(
+          token,
+          this.link.state === 'connected',
+          latest.session === 'streaming',
+          latest.micRequested === true,
+          latest.micSessionGen || 0,
+          latest.micRequestGen || 0
+        )) {
+          native.reportMicPermissionDenied();
+        }
+        return;
+      }
+      const atManager: abilityAccessCtrl.AtManager = abilityAccessCtrl.createAtManager();
+      const result = await atManager.requestPermissionsFromUser(ctx, ['ohos.permission.MICROPHONE']);
+      if (this.isDisappeared) {
+        return;
+      }
+      this.latestEngineJson = native.snapshotJson();
+      const latest: EngineSnapshot | undefined = this.parseEngine();
+      const stillValid: boolean = latest !== undefined &&
+        this.appInForeground &&
+        this.micGate.canCommitPermissionResult(
+          token,
+          this.link.state === 'connected',
+          latest.session === 'streaming',
+          latest.micRequested === true,
+          latest.micSessionGen || 0,
+          latest.micRequestGen || 0
+        );
+      if (!stillValid) {
+        // Request became stale (host Stop, disconnect, background, or newer
+        // generation arrived while the permission dialog was open).
+        this.micActive = latest?.micActive === true;
+        this.micMuted = latest?.micMuted === true;
+        return;
+      }
+      const granted: boolean = result.authResults !== undefined && result.authResults.length > 0 && result.authResults[0] === 0;
+      if (granted) {
+        const started: boolean = native.startMicCapture(token.sessionGen, token.requestGen);
+        if (started) {
+          this.micActive = true;
+          this.micMuted = false;
+          if (this.audioDownlinkActive && !this.micEchoHintShownThisSession) {
+            this.micEchoHintShownThisSession = true;
+            this.showToast('同时开启电脑音频与平板麦克风，建议佩戴耳机以防回声', 3000);
+          }
+        } else {
+          this.latestEngineJson = native.snapshotJson();
+          const afterFail: EngineSnapshot | undefined = this.parseEngine();
+          const stillCurrent: boolean = afterFail !== undefined &&
+            afterFail.session === 'streaming' &&
+            afterFail.micRequested === true &&
+            (afterFail.micSessionGen || 0) === token.sessionGen &&
+            (afterFail.micRequestGen || 0) === token.requestGen;
+          if (stillCurrent) {
+            native.reportMicPermissionDenied();
+            this.showToast('启动平板麦克风失败，请重试');
+          }
+          this.micActive = false;
+          this.micMuted = false;
+        }
+      } else {
+        native.reportMicPermissionDenied();
+        this.micActive = false;
+        this.micMuted = false;
+        this.showToast('未授予麦克风权限，已关闭平板麦克风');
+      }
+    } catch (_err) {
+      this.latestEngineJson = native.snapshotJson();
+      const latest: EngineSnapshot | undefined = this.parseEngine();
+      if (latest !== undefined && this.micGate.canCommitPermissionResult(
+        token,
+        this.link.state === 'connected',
+        latest.session === 'streaming',
+        latest.micRequested === true,
+        latest.micSessionGen || 0,
+        latest.micRequestGen || 0
+      )) {
+        native.reportMicPermissionDenied();
+      }
+      this.micActive = false;
+      this.micMuted = false;
+    }
+  }
+
+  private toggleLocalMicMute(): void {
+    if (!this.micActive) {
+      return;
+    }
+    const nextMuted: boolean = !this.micMuted;
+    native.setMicLocalMuted(nextMuted);
+    this.micMuted = nextMuted;
+    this.showClipboardToast(nextMuted ? '平板麦克风已静音' : '平板麦克风已恢复收音');
   }
 
   private showClipboardToast(message: string): void {
@@ -2522,7 +2740,8 @@ struct Index {
       { label: '会话阶段', value: parsed.session },
       { label: '工作模式', value: parsed.workMode === 4 ? '数位板' : (parsed.workMode === 3 ? '镜像主屏' : (parsed.workMode === 2 ? '键盘与触控板' : '扩展副屏')) },
       { label: '画质与码率', value: `${streamQualityDisplayName(this.streamQualityPreset)} · 上限 ${maxBitrateDisplayName(this.maxBitrateMbps)}` },
-      { label: '主机能力', value: `0x${(parsed.inputCapabilities || 0).toString(16).toUpperCase().padStart(4, '0')} · 镜像=${parsed.hostSupportsMirrorDisplay ? '支持' : '否'} · 画质=${parsed.hostSupportsStreamQuality ? '支持' : '否'} · 压感笔=${parsed.hostSupportsStylusPen ? '支持' : '否'} · 画布触控=${parsed.hostSupportsCanvasNativeTouch ? '支持' : '否'} · 剪贴板=${parsed.hostSupportsClipboardSync ? '支持' : '否'}` },
+      { label: '色彩模式', value: `${colorProfileDisplayName(this.colorProfileMode)}（生效：${colorProfileDisplayName(this.activeColorProfile)}）` },
+      { label: '主机能力', value: `0x${(parsed.inputCapabilities || 0).toString(16).toUpperCase().padStart(4, '0')} · 镜像=${parsed.hostSupportsMirrorDisplay ? '支持' : '否'} · 画质=${parsed.hostSupportsStreamQuality ? '支持' : '否'} · 压感笔=${parsed.hostSupportsStylusPen ? '支持' : '否'} · 画布触控=${parsed.hostSupportsCanvasNativeTouch ? '支持' : '否'} · 色彩=${parsed.hostSupportsColorProfile ? '支持' : '否'} · 剪贴板=${parsed.hostSupportsClipboardSync ? '支持' : '否'}` },
       { label: '触控后端', value: trackpadBackendLabel(parsed.trackpadBackend) },
       { label: '协商编码', value: `${parsed.codec || '未协商'}（偏好：${codecDisplayName(parsed.preferredCodec || this.preferredCodec)}）` },
       { label: '输出规格', value: `${parsed.resolution || parsed.profile || '未协商'}（目标：${resTargetLabel} · ${refreshLabel} / 屏幕 ${parsed.displayResolution || ''}@${parsed.displayRefreshHz || 0}Hz）` },
@@ -2560,6 +2779,9 @@ struct Index {
       preferredCodec: this.preferredCodec,
       streamQualityPreset: normalizeStreamQualityPreset(this.streamQualityPreset),
       maxBitrateMbps: normalizeMaxBitrateMbps(this.maxBitrateMbps),
+      colorProfileMode: normalizeColorProfileMode(this.colorProfileMode),
+      activeColorProfile: normalizeColorProfileMode(this.activeColorProfile),
+      hostSupportsColorProfile: this.hostSupportsColorProfile,
       preferredRefreshHz: this.preferredRefreshHz,
       preferredResolution: this.preferredResolution,
       customWidth: this.customWidth,
@@ -2602,6 +2824,7 @@ struct Index {
       onSelectCodec: (codec: string) => this.selectCodec(codec),
       onSelectStreamQuality: (preset: number) => this.selectStreamQuality(preset),
       onSelectMaxBitrateMbps: (mbps: number) => this.selectMaxBitrateMbps(mbps),
+      onSelectColorProfile: (mode: number) => this.selectColorProfile(mode),
       onSelectResolution: (key: string) => this.selectResolution(key),
       onCustomWidthChange: (val: string) => {
         this.customWidthDraft = val;
@@ -2798,6 +3021,8 @@ struct Index {
                 activeHostName: this.activeHostIdentity().name,
                 activeHostOs: this.activeHostIdentity().os,
                 hostSupportsClipboardSync: this.hostSupportsClipboardSync,
+                micActive: this.micActive,
+                micMuted: this.micMuted,
                 workModes: buildWorkModesForState(
                   this.link.state,
                   this.frameReady,
@@ -2813,6 +3038,7 @@ struct Index {
                 onSendClipboard: (result: PasteButtonOnClickResult) => {
                   void this.handlePasteButtonSend(result, false);
                 },
+                onToggleMicMute: () => this.toggleLocalMicMute(),
                 onSelectWorkMode: (mode: WorkModeItem) => this.handleSelectWorkMode(mode),
                 onSelectRecentHost: (host: HostDeviceItem) => this.handleSelectRecentHost(host),
                 onRemoveRecentHost: (host: HostDeviceItem) => this.handleRemoveRecentHost(host)
@@ -3091,6 +3317,8 @@ struct Index {
           hostSupportsMirrorDisplay: this.hostSupportsMirrorDisplay,
           hostSupportsClipboardSync: this.hostSupportsClipboardSync,
           penOnlyMode: this.penOnlyMode,
+          micActive: this.micActive,
+          micMuted: this.micMuted,
           controlsExpanded: this.controlsExpanded,
           showFps: this.showFps,
           rxFps: this.rxFps,
@@ -3114,6 +3342,7 @@ struct Index {
             this.penOnlyMode = !this.penOnlyMode;
             this.onCanvasGestureSettingsChanged();
           },
+          onToggleMicMute: () => this.toggleLocalMicMute(),
           onSendClipboard: (result: PasteButtonOnClickResult) => {
             void this.handlePasteButtonSend(result, true);
           },

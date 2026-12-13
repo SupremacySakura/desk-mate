@@ -11,6 +11,7 @@
 #include "deskmate/windows/touchbar_coordinator.hpp"
 #include "deskmate/windows/updater.hpp"
 #include "deskmate/windows/virtual_display.hpp"
+#include "deskmate/windows/virtual_mic.hpp"
 
 #include <atomic>
 #include <condition_variable>
@@ -63,6 +64,8 @@ class HostController {
   void handle_remote_clipboard_text(const std::string& utf8);
   void set_audio_device_enabled(const std::string& device_id, bool enabled);
   void set_audio_mute_host(bool muted);
+  void toggle_link_mic(std::uint64_t link_id);
+  void refresh_virtual_mic_driver();
   void set_touch_input_mode(TouchInputMode mode);
   void set_auto_virtual_display(bool enabled);
   void choose_monitor(std::uintptr_t handle);
@@ -83,8 +86,12 @@ class HostController {
   void set_launch_at_login(bool enabled);
   void open_startup_settings();
   void set_auto_start_service(bool enabled);
+  void set_auto_connect_on_plug(bool enabled);
   void refresh_devices();
   void set_device_allowed(const std::string& device_id, bool allowed);
+  void set_device_manual_connect_only(const std::string& device_id,
+                                      bool manual_only);
+  void connect_pending_device(const std::string& device_id);
   void set_device_preferred_position(const std::string& device_id,
                                      std::optional<DisplayPosition> pos);
   void rename_device(const std::string& device_id, const std::string& name);
@@ -118,6 +125,8 @@ class HostController {
     std::string device_id;
     std::string device_name;
     DisplayPosition position{DisplayPosition::Right};
+    std::optional<SavedDisplayPlacement> saved_placement;
+    std::optional<std::pair<int, int>> last_applied_origin;
     DisplayScalePreset scale_preset{DisplayScalePreset::Standard};
     int scale_percent{0};
     std::string mirror_source_device_name;
@@ -147,6 +156,8 @@ class HostController {
     deskmate::protocol::WorkMode capture_work_mode{
         deskmate::protocol::WorkMode::ExtendedDisplay};
     std::uint64_t capture_quality_revision{0};
+    std::uint64_t capture_color_profile_revision{0};
+    std::string effective_color_space_label{"sRGB (BT.709)"};
     std::optional<deskmate::protocol::StreamProfile> capture_profile;
     double capture_refresh_hz{0.0};
     std::string capture_error;
@@ -173,6 +184,10 @@ class HostController {
     // Written under wake_mutex and also polled by the link worker; keeping it
     // atomic removes the unlocked store that used to swallow a fresh wake.
     std::atomic<bool> wakeup{false};
+    std::atomic<bool> mic_enabled{false};
+    std::atomic<bool> mic_muted{false};
+    std::atomic<float> mic_rms_level{0.0F};
+
     std::atomic<bool> stop_requested{false};
     std::atomic<bool> disconnect_requested{false};
     std::atomic<bool> reconnect_requested{false};
@@ -207,7 +222,7 @@ class HostController {
       const std::shared_ptr<LinkChannel>& target) const;
   [[nodiscard]] bool has_physical_monitor_locked() const;
   DisplayPosition default_position_for_new_channel_locked(
-      const std::string& device_id) const;
+      const std::string& device_id, const std::string& serial = {}) const;
   void update_channel_metrics(const std::shared_ptr<LinkChannel>& ch);
   void update_power_assertion();
   void wake_channel(const std::shared_ptr<LinkChannel>& ch);
@@ -250,6 +265,11 @@ class HostController {
   bool audio_active_{false};
   std::string audio_error_;
   std::unique_ptr<AudioCapture> audio_capture_;
+  VirtualMicOutput virtual_mic_;
+  std::atomic<std::uint64_t> active_mic_link_id_{0};
+  bool vbcable_installed_{false};
+  std::string vbcable_device_name_;
+  std::string vbcable_status_detail_;
   TouchBarCoordinator touch_bar_;
   TouchInputMode touch_mode_{TouchInputMode::CompatibleGestures};
   std::atomic<TouchInputMode> touch_mode_atomic_{
@@ -258,6 +278,7 @@ class HostController {
   DisplayPosition default_position_{DisplayPosition::Right};
   int default_virtual_scale_percent_{0};
   bool auto_start_service_{true};
+  std::atomic<bool> auto_connect_on_plug_{true};
   std::uintptr_t selected_monitor_{0};
   std::uint64_t selected_link_id_{0};
   std::uint64_t next_link_id_{1};
@@ -267,6 +288,9 @@ class HostController {
   bool vdd_status_valid_{false};
   std::chrono::steady_clock::time_point vdd_status_fetched_at_{};
   std::chrono::steady_clock::time_point last_env_refresh_{};
+  std::chrono::steady_clock::time_point suppress_layout_capture_until_{};
+  std::chrono::steady_clock::time_point layout_verify_until_{};
+  bool layout_reapply_attempted_{false};
   std::vector<MonitorInfo> monitors_;
   std::unordered_map<std::uint64_t, std::shared_ptr<LinkChannel>> channels_;
   std::vector<std::shared_ptr<LinkChannel>> standby_channels_;
@@ -279,6 +303,9 @@ class HostController {
   // Discovery diagnostics
   std::set<std::string> online_device_ids_;
   std::vector<std::string> blocked_device_names_;
+  std::vector<PendingConnectDeviceView> pending_connect_devices_;
+  std::unordered_map<std::string, std::chrono::steady_clock::time_point>
+      manual_connect_allow_until_;
   std::set<std::string> manually_disconnected_ids_;
   std::unordered_map<std::string, std::string> manually_disconnected_names_;
   std::unordered_map<std::string, std::string> passively_disconnected_reasons_;

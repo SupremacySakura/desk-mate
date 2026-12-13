@@ -23,6 +23,10 @@ struct ActiveDisplaySessionState: Identifiable, Equatable {
     let mirrorSourceDisplayID: UInt32?
     let qualityPreset: StreamQualityPreset
     let maxBitrateMbps: Int
+    let effectiveColorSpaceLabel: String
+    let micEnabled: Bool
+    let micMuted: Bool
+    let micRmsLevel: Float
     let liveFps: Int
     let liveBitrateMbps: Double
     let inputEventCount: Int
@@ -30,6 +34,15 @@ struct ActiveDisplaySessionState: Identifiable, Equatable {
     let error: String?
 
     var id: UInt64 { linkID }
+}
+
+struct PendingConnectDeviceState: Identifiable, Equatable {
+    let id: String
+    let name: String
+    let manufacturer: String
+    let serial: String
+    let platform: ClientPlatformKind
+    let inAccessoryMode: Bool
 }
 
 struct HostWindowState: Equatable {
@@ -40,12 +53,14 @@ struct HostWindowState: Equatable {
     var linked = false
     var serviceRunning = true
     var autoStartService = true
+    var autoConnectOnPlug = true
     var launchAtLogin = false
     var loginItemNeedsApproval = false
     var loginItemSummary = ""
     var loginItemError: String? = nil
     var pairedDevices: [PairedDevice] = []
     var activeSessions: [ActiveDisplaySessionState] = []
+    var pendingConnectDevices: [PendingConnectDeviceState] = []
     var topologyDisplays: [TopologyDisplayItem] = []
     var selectedLinkID: UInt64? = nil
     var connectedDeviceIDs: Set<String> = []
@@ -72,6 +87,9 @@ struct HostWindowState: Equatable {
     var audioMuteHost = false
     var audioActive = false
     var audioError: String? = nil
+    var virtualMicDriverInstalled = false
+    var virtualMicBusy = false
+    var virtualMicStatusMessage: String? = nil
     var touchInputMode: TouchInputMode = .compatibleGestures
     var touchCapability = TouchCapabilityStatus(
         virtualHIDAvailable: false,

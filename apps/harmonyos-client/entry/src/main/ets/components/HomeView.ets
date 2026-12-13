@@ -33,6 +33,8 @@ export struct HomeView {
   @Prop activeHostName: string = '桌伴电脑主机';
   @Prop activeHostOs: HostOsType = 'desktop';
   @Prop hostSupportsClipboardSync: boolean = false;
+  @Prop micActive: boolean = false;
+  @Prop micMuted: boolean = false;
   @Prop workModes: Array<WorkModeItem> = [];
   @Prop recentHosts: Array<HostDeviceItem> = [];
   @StorageProp(REDUCE_MOTION_STORAGE_KEY) private reduceMotion: boolean = false;
@@ -43,6 +45,7 @@ export struct HomeView {
   onRetryUsb: () => void = () => {};
   onReconnect: () => void = () => {};
   onSendClipboard: (result: PasteButtonOnClickResult) => void = () => {};
+  onToggleMicMute: () => void = () => {};
   onSelectWorkMode: (mode: WorkModeItem) => void = () => {};
   onSelectRecentHost: (host: HostDeviceItem) => void = () => {};
   onRemoveRecentHost: (host: HostDeviceItem) => void = () => {};
@@ -607,6 +610,49 @@ export struct HomeView {
           .padding({ left: 13, right: 13, top: 10, bottom: 10 })
           .backgroundColor($r('app.color.dm_subtle'))
           .borderRadius(12)
+      }
+
+      if (this.linkState === 'connected' && !this.disconnected && this.micActive) {
+        Row({ space: 10 }) {
+          Row() {}
+            .width(7)
+            .height(7)
+            .borderRadius(99)
+            .backgroundColor(this.micMuted ? $r('app.color.dm_ink_muted') : $r('app.color.dm_positive'))
+            .flexShrink(0)
+
+          Column({ space: 2 }) {
+            Text(this.micMuted ? '麦克风已静音' : '麦克风收音中')
+              .fontSize(this.compact ? 12.5 : 13)
+              .fontWeight(FontWeight.Medium)
+              .fontColor($r('app.color.dm_ink'))
+            Text(this.micMuted ? '本地已暂停收音，点击即可恢复' : '纯 USB 传输至电脑 · 全模式持续可用')
+              .fontSize(11)
+              .fontColor($r('app.color.dm_ink_muted'))
+          }
+          .alignItems(HorizontalAlign.Start)
+          .layoutWeight(1)
+
+          Button(this.micMuted ? '取消静音' : '静音', { type: ButtonType.Normal })
+            .height(28)
+            .padding({ left: 11, right: 11 })
+            .fontSize(11.5)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(this.micMuted ? $r('app.color.dm_accent') : $r('app.color.dm_ink_secondary'))
+            .backgroundColor(this.micMuted ? $r('app.color.dm_accent_soft') : $r('app.color.dm_surface'))
+            .border({
+              width: 0.8,
+              color: this.micMuted ? $r('app.color.dm_accent_border') : $r('app.color.dm_hairline')
+            })
+            .borderRadius(999)
+            .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
+            .onClick(() => this.onToggleMicMute())
+        }
+        .width('100%')
+        .padding({ left: 13, right: 13, top: 9, bottom: 9 })
+        .backgroundColor($r('app.color.dm_subtle'))
+        .borderRadius(14)
+        .alignItems(VerticalAlign.Center)
       }
 
       if (this.linkState === 'connected' && !this.disconnected && this.hostSupportsClipboardSync) {

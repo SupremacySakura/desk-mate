@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -10,6 +11,7 @@ struct TopologyDisplayItem {
   std::uint32_t id{};
   std::uintptr_t handle{};
   std::string device_name;
+  std::string anchor_key;
   int index_number{1};
   std::string name;
   double x{0.0};
@@ -31,6 +33,40 @@ struct TopologyDisplayItem {
   [[nodiscard]] double mid_y() const noexcept { return y + height * 0.5; }
   [[nodiscard]] double max_x() const noexcept { return x + width; }
   [[nodiscard]] double max_y() const noexcept { return y + height; }
+};
+
+struct SavedDisplayPlacement {
+  std::string anchor_key{"primary"};
+  double offset_x{0.0};
+  double offset_y{0.0};
+  double anchor_width{0.0};
+  double anchor_height{0.0};
+  double target_width{0.0};
+  double target_height{0.0};
+  // 0=Right, 1=Left, 2=Top, 3=Bottom
+  int cardinal_fallback{0};
+
+  [[nodiscard]] bool operator==(const SavedDisplayPlacement&) const = default;
+};
+
+struct VirtualPlacementRequest {
+  std::uint32_t display_id{};
+  std::uintptr_t handle{};
+  std::string device_name;
+  double width{0.0};
+  double height{0.0};
+  int cardinal_position{0};
+  std::optional<SavedDisplayPlacement> saved_placement;
+};
+
+struct ResolvedVirtualPlacement {
+  std::uint32_t display_id{};
+  std::uintptr_t handle{};
+  std::string device_name;
+  double x{0.0};
+  double y{0.0};
+  double width{0.0};
+  double height{0.0};
 };
 
 struct TopologyGuideLine {
@@ -90,5 +126,16 @@ inline constexpr std::uint32_t kGhostPreviewDisplayId = 0xFFFFFFFEu;
 // Returns DisplayPosition code: 0=Right, 1=Left, 2=Top, 3=Bottom.
 [[nodiscard]] int infer_cardinal_position_code(
     const TopologyDisplayItem& primary, const TopologyDisplayItem& target);
+
+[[nodiscard]] std::string make_monitor_anchor_key(
+    bool is_primary, std::uint32_t adapter_low, std::int32_t adapter_high,
+    std::uint32_t target_id, const std::string& device_name);
+
+[[nodiscard]] std::optional<SavedDisplayPlacement> capture_display_placement(
+    const std::vector<TopologyDisplayItem>& displays, std::uint32_t target_id);
+
+[[nodiscard]] std::vector<ResolvedVirtualPlacement> resolve_virtual_placements(
+    const std::vector<TopologyDisplayItem>& fixed_displays,
+    const std::vector<VirtualPlacementRequest>& requests);
 
 }  // namespace deskmate::windows

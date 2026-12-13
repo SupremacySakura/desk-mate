@@ -51,6 +51,9 @@ struct HostWindow: View {
     let setClipboardSyncEnabled: (Bool) -> Void
     let setAudioDeviceEnabled: (String, Bool) -> Void
     let setAudioMuteHost: (Bool) -> Void
+    let toggleLinkMic: (UInt64) -> Void
+    let installVirtualMicDriver: () -> Void
+    let uninstallVirtualMicDriver: () -> Void
     let setTouchInputMode: (TouchInputMode) -> Void
     let openTrackpadSettings: () -> Void
     let openPermission: (Bool) -> Void
@@ -58,9 +61,12 @@ struct HostWindow: View {
     let setLaunchAtLogin: (Bool) -> Void
     let openLoginItemsSettings: () -> Void
     let setAutoStartService: (Bool) -> Void
+    let setAutoConnectOnPlug: (Bool) -> Void
     let setServiceRunning: (Bool) -> Void
     let refreshDevices: () -> Void
+    let connectPendingDevice: (String) -> Void
     let setDeviceAllowed: (String, Bool) -> Void
+    let setDeviceManualConnectOnly: (String, Bool) -> Void
     let setDevicePreferredPosition: (String, DisplayPosition?) -> Void
     let renameDevice: (String, String) -> Void
     let removeDevice: (String) -> Void

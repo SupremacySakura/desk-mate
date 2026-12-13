@@ -772,6 +772,70 @@ napi_value SetStreamQuality(napi_env env, napi_callback_info info)
                  preset, max_bitrate_mbps));
 }
 
+napi_value SetColorProfile(napi_env env, napi_callback_info info)
+{
+    std::size_t argc = 1;
+    napi_value argv[1] = {nullptr};
+    std::int32_t color_mode = 0;
+    if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) != napi_ok ||
+        argc < 1 || napi_get_value_int32(env, argv[0], &color_mode) != napi_ok) {
+        return Boolean(env, false);
+    }
+    return Boolean(
+        env, deskmate::device::DeviceEngine::Instance().SetColorProfile(color_mode));
+}
+
+napi_value StartMicCapture(napi_env env, napi_callback_info info)
+{
+    std::size_t argc = 2;
+    napi_value argv[2] = {nullptr, nullptr};
+    std::uint64_t expected_session_gen = 0;
+    std::uint64_t expected_request_gen = 0;
+    if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) == napi_ok) {
+        if (argc >= 1 && argv[0] != nullptr) {
+            std::int64_t val = 0;
+            if (napi_get_value_int64(env, argv[0], &val) == napi_ok && val > 0) {
+                expected_session_gen = static_cast<std::uint64_t>(val);
+            }
+        }
+        if (argc >= 2 && argv[1] != nullptr) {
+            std::int64_t val = 0;
+            if (napi_get_value_int64(env, argv[1], &val) == napi_ok && val > 0) {
+                expected_request_gen = static_cast<std::uint64_t>(val);
+            }
+        }
+    }
+    return Boolean(env,
+                   deskmate::device::DeviceEngine::Instance().StartMicCapture(
+                       expected_session_gen, expected_request_gen));
+}
+
+napi_value StopMicCapture(napi_env env, napi_callback_info)
+{
+    return Boolean(env,
+                   deskmate::device::DeviceEngine::Instance().StopMicCapture());
+}
+
+napi_value SetMicLocalMuted(napi_env env, napi_callback_info info)
+{
+    std::size_t argc = 1;
+    napi_value argv[1] = {nullptr};
+    bool muted = false;
+    if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) != napi_ok ||
+        argc < 1 || napi_get_value_bool(env, argv[0], &muted) != napi_ok) {
+        return Boolean(env, false);
+    }
+    return Boolean(
+        env, deskmate::device::DeviceEngine::Instance().SetMicLocalMuted(muted));
+}
+
+napi_value ReportMicPermissionDenied(napi_env env, napi_callback_info)
+{
+    return Boolean(
+        env,
+        deskmate::device::DeviceEngine::Instance().ReportMicPermissionDenied());
+}
+
 napi_value SetPreferredCodec(napi_env env, napi_callback_info info)
 {
     std::size_t argc = 1;
@@ -1145,6 +1209,16 @@ napi_value Init(napi_env env, napi_value exports)
          napi_default, nullptr},
         {"setStreamQuality", nullptr, SetStreamQuality, nullptr, nullptr, nullptr,
          napi_default, nullptr},
+        {"setColorProfile", nullptr, SetColorProfile, nullptr, nullptr, nullptr,
+         napi_default, nullptr},
+        {"startMicCapture", nullptr, StartMicCapture, nullptr, nullptr, nullptr,
+         napi_default, nullptr},
+        {"stopMicCapture", nullptr, StopMicCapture, nullptr, nullptr, nullptr,
+         napi_default, nullptr},
+        {"setMicLocalMuted", nullptr, SetMicLocalMuted, nullptr, nullptr, nullptr,
+         napi_default, nullptr},
+        {"reportMicPermissionDenied", nullptr, ReportMicPermissionDenied, nullptr,
+         nullptr, nullptr, napi_default, nullptr},
         {"setPreferredCodec", nullptr, SetPreferredCodec, nullptr, nullptr,
          nullptr, napi_default, nullptr},
         {"setPreferredRefreshHz", nullptr, SetPreferredRefreshHz, nullptr,

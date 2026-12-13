@@ -2,6 +2,8 @@
 
 #include "audio_player.hpp"
 #include "deskmate/session.hpp"
+#include "mic_capture_lifecycle.hpp"
+#include "mic_capturer.hpp"
 #include "video_decoder.hpp"
 
 #include <atomic>
@@ -55,6 +57,12 @@ public:
     void NoteLifecycle(const std::string &event);
     bool SetWorkMode(int mode);
     bool SetStreamQuality(int preset, int max_bitrate_mbps);
+    bool SetColorProfile(int color_mode);
+    bool StartMicCapture(std::uint64_t expected_session_gen = 0,
+                         std::uint64_t expected_request_gen = 0);
+    bool StopMicCapture();
+    bool SetMicLocalMuted(bool muted);
+    bool ReportMicPermissionDenied();
     bool SendTouchBarSubscribe(std::uint16_t feature_mask, std::uint8_t flags,
                                std::uint8_t spectrum_hz,
                                std::uint8_t spectrum_bands);
@@ -99,8 +107,11 @@ private:
     void RecoverDecoder(const char *reason);
     void DrainVideo();
     void DrainAudio();
+    void DrainMicControl();
     void DrainTouchBar();
     void DrainClipboard();
+    void EnqueueMicControlLocked(const protocol::MicControlMessage &msg);
+    void StopMicCaptureInternal();
     void PumpTimer();
 
     mutable std::mutex mutex_;
@@ -112,10 +123,14 @@ private:
     std::atomic<bool> has_pending_pen_input_{false};
     std::atomic<bool> config_dirty_{false};
     std::atomic<bool> quality_dirty_{false};
+    std::atomic<bool> color_profile_dirty_{false};
     std::atomic<int> pending_work_mode_{0};
     std::atomic<int> desired_work_mode_{1};
     std::atomic<int> stream_quality_preset_{0};
     std::atomic<int> max_bitrate_mbps_{0};
+    std::atomic<int> color_profile_mode_{0};
+    std::atomic<int> active_color_profile_{0};
+    std::uint64_t last_color_profile_rev_{0};
     int accessory_fd_ = -1;
     std::atomic<int> wake_fd_{-1};
     std::string surface_id_;
@@ -128,6 +143,9 @@ private:
     std::unique_ptr<AudioPlayer> audio_player_;
     std::chrono::steady_clock::time_point last_audio_frame_at_{};
     bool audio_active_ = false;
+    MicCaptureState mic_{};
+    std::atomic<bool> has_pending_mic_uplink_{false};
+    std::atomic<bool> has_pending_mic_control_{false};
     std::optional<protocol::StreamProfile> pending_profile_;
     std::optional<protocol::NegotiatedStream> active_stream_;
     std::optional<protocol::NegotiatedStream> previous_stream_;

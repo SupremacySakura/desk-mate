@@ -15,6 +15,8 @@ import {
 import {
   CODEC_OPTIONS,
   CodecOption,
+  COLOR_PROFILE_OPTIONS,
+  colorProfileDisplayName,
   DEFAULT_TRACKPAD_SCROLL_SPEED,
   DEFAULT_TRACKPAD_SPEED,
   formatTrackpadScrollSpeed,
@@ -56,6 +58,9 @@ export struct SettingsView {
   @Prop preferredResolution: string = 'auto';
   @Prop streamQualityPreset: number = 0;
   @Prop maxBitrateMbps: number = 0;
+  @Prop colorProfileMode: number = 0;
+  @Prop activeColorProfile: number = 0;
+  @Prop hostSupportsColorProfile: boolean = false;
   @Prop customWidth: number = 1920;
   @Prop customHeight: number = 1080;
   @Prop customWidthDraft: string = '1920';
@@ -93,6 +98,7 @@ export struct SettingsView {
   onSelectCodec: (codec: string) => void = () => {};
   onSelectStreamQuality: (preset: number) => void = () => {};
   onSelectMaxBitrateMbps: (mbps: number) => void = () => {};
+  onSelectColorProfile: (mode: number) => void = () => {};
   onSelectResolution: (key: string) => void = () => {};
   onCustomWidthChange: (val: string) => void = () => {};
   onCustomHeightChange: (val: string) => void = () => {};
@@ -642,6 +648,54 @@ export struct SettingsView {
       .width('100%')
       .padding({ left: 16, right: 16, top: 14, bottom: 16 })
       .alignItems(HorizontalAlign.Start)
+
+      if (this.hostSupportsColorProfile) {
+        Divider().color($r('app.color.dm_soft_hairline')).strokeWidth(0.8).margin({ left: 16, right: 16 })
+
+        // 6. 色彩模式（实时生效，仅新主机可见）
+        Column({ space: 10 }) {
+          Column({ space: 3 }) {
+            Text('色彩模式')
+              .fontSize(14)
+              .fontWeight(FontWeight.Medium)
+              .fontColor($r('app.color.dm_ink'))
+            Text(`当前生效：${colorProfileDisplayName(this.activeColorProfile)} · 自动模式优先随主机色域透传 Display P3（实时生效）`)
+              .fontSize(12)
+              .lineHeight(18)
+              .fontColor($r('app.color.dm_ink_secondary'))
+          }
+          .width('100%')
+          .alignItems(HorizontalAlign.Start)
+
+          Row({ space: 2 }) {
+            ForEach(COLOR_PROFILE_OPTIONS, (option: RefreshOption) => {
+              Button({ type: ButtonType.Normal }) {
+                Text(option.title)
+                  .fontSize(this.compact ? 12 : 13)
+                  .fontWeight(this.colorProfileMode === option.value ? FontWeight.Medium : FontWeight.Normal)
+                  .fontColor(this.colorProfileMode === option.value ? $r('app.color.dm_ink') : $r('app.color.dm_ink_secondary'))
+                  .width('100%')
+                  .textAlign(TextAlign.Center)
+                  .padding({ top: 7, bottom: 7 })
+              }
+              .layoutWeight(1)
+              .backgroundColor(this.colorProfileMode === option.value ? $r('app.color.dm_seg_thumb') : Color.Transparent)
+              .shadow(this.segThumbShadow(this.colorProfileMode === option.value))
+              .borderRadius(999)
+              .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
+              .onClick(() => this.onSelectColorProfile(option.value))
+            }, (option: RefreshOption) => `color-seg:${option.value}`)
+          }
+          .width('100%')
+          .constraintSize({ maxWidth: this.compact ? 999 : 420 })
+          .padding(3)
+          .backgroundColor($r('app.color.dm_subtle'))
+          .borderRadius(999)
+        }
+        .width('100%')
+        .padding({ left: 16, right: 16, top: 14, bottom: 16 })
+        .alignItems(HorizontalAlign.Start)
+      }
     }
     .width('100%')
     .backgroundColor($r('app.color.dm_surface'))

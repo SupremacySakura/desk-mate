@@ -119,6 +119,8 @@ final class AppController: NSObject, NSApplicationDelegate {
     var audioTargetDeviceIDs: Set<String> = []
     var audioMuteHost = false
     var audioError: String? = nil
+    var virtualMicBusy = false
+    var virtualMicStatusMessage: String? = nil
     var audioPipeline: AudioCapturePipeline?
     var audioRetryAfterUptime: TimeInterval = 0
     let audioRoutingLock = NSLock()
@@ -130,6 +132,7 @@ final class AppController: NSObject, NSApplicationDelegate {
     let pairedStore = PairedDeviceStore()
     let updateManager = UpdateManager()
     var autoStartService = true
+    var autoConnectOnPlug = true
     var serviceRunning = false
     var serviceTransitioning = false
     var onlineDeviceIDs: Set<String> = []
@@ -142,6 +145,7 @@ final class AppController: NSObject, NSApplicationDelegate {
     static let audioMuteHostPreference = "audioMuteHost"
     static let touchModePreference = "touchInputMode"
     static let autoStartPreference = "autoStartService"
+    static let autoConnectOnPlugPreference = "autoConnectOnPlug"
 
     let inputDrainLock = NSLock()
     var pendingInputDrainLinks: Set<UInt64> = []
@@ -157,6 +161,8 @@ final class AppController: NSObject, NSApplicationDelegate {
     var keyframeTimer: Timer?
     var momentumTimer: DispatchSourceTimer?
     var wakeDebounceWorkItem: DispatchWorkItem?
+    var layoutVerifyWorkItem: DispatchWorkItem?
+    var suppressExternalLayoutCaptureUntil: TimeInterval = 0
     var clipboardToastDismissWorkItem: DispatchWorkItem?
     var systemSleeping = false
     var activityToken: NSObjectProtocol?
@@ -216,6 +222,11 @@ final class AppController: NSObject, NSApplicationDelegate {
         } else {
             self.autoStartService = true
         }
+        if UserDefaults.standard.object(forKey: Self.autoConnectOnPlugPreference) != nil {
+            self.autoConnectOnPlug = UserDefaults.standard.bool(forKey: Self.autoConnectOnPlugPreference)
+        } else {
+            self.autoConnectOnPlug = true
+        }
         super.init()
     }
 
@@ -248,7 +259,9 @@ final class AppController: NSObject, NSApplicationDelegate {
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            self?.syncWindow()
+            Task { @MainActor in
+                self?.handleExternalDisplayParametersChanged()
+            }
         }
 
         startTimer()

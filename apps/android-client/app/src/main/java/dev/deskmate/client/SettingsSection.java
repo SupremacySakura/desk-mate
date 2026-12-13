@@ -49,6 +49,7 @@ final class SettingsSection {
         void onSelectCodec(String codec);
         void onSelectStreamQuality(int preset);
         void onSelectMaxBitrateMbps(int mbps);
+        void onSelectColorProfile(int mode);
         void onSelectResolution(String key);
         void onApplyCustomResolution(String rawWidth, String rawHeight);
         void onSelectRefreshHz(int encodedHz);
@@ -59,6 +60,7 @@ final class SettingsSection {
         void onSelectCanvasGestureActivation(String mode);
         void onTogglePenOnlyMode(boolean enabled);
         void onToggleClipboardSyncReceive(boolean enabled);
+        void onToggleUsbAutoLaunch(boolean enabled);
     }
 
     // Persistent structural containers for in-place updates
@@ -93,6 +95,9 @@ final class SettingsSection {
     private TextView settingsCodecHintView;
     private TextView settingsQualityHintView;
     private TextView settingsBitrateHintView;
+    private View colorProfileDividerView;
+    private View colorProfileSectionView;
+    private TextView settingsColorProfileHintView;
     private TextView settingsResolutionHintView;
     private EditText customWidthInput;
     private EditText customHeightInput;
@@ -127,6 +132,7 @@ final class SettingsSection {
     private final List<LinearLayout> bitrateOptionCards = new ArrayList<>();
     private final List<TextView> bitrateOptionTitles = new ArrayList<>();
     private final List<TextView> bitrateOptionSubtitles = new ArrayList<>();
+    private final List<TextView> colorProfileOptionTitles = new ArrayList<>();
     private final List<LinearLayout> resolutionOptionCards = new ArrayList<>();
     private final List<TextView> resolutionOptionTitles = new ArrayList<>();
     private final List<TextView> resolutionOptionSubtitles = new ArrayList<>();
@@ -139,6 +145,7 @@ final class SettingsSection {
     private String lastSelectedCodecCard;
     private String lastSelectedQualityCard;
     private String lastSelectedBitrateCard;
+    private String lastSelectedColorProfileCard;
     private String lastSelectedResolutionCard;
     private String lastSelectedRefreshCard;
 
@@ -167,6 +174,9 @@ final class SettingsSection {
         settingsCodecHintView = null;
         settingsQualityHintView = null;
         settingsBitrateHintView = null;
+        colorProfileDividerView = null;
+        colorProfileSectionView = null;
+        settingsColorProfileHintView = null;
         settingsResolutionHintView = null;
         customWidthInput = null;
         customHeightInput = null;
@@ -193,6 +203,7 @@ final class SettingsSection {
         bitrateOptionCards.clear();
         bitrateOptionTitles.clear();
         bitrateOptionSubtitles.clear();
+        colorProfileOptionTitles.clear();
         resolutionOptionCards.clear();
         resolutionOptionTitles.clear();
         resolutionOptionSubtitles.clear();
@@ -204,6 +215,7 @@ final class SettingsSection {
         lastSelectedCodecCard = null;
         lastSelectedQualityCard = null;
         lastSelectedBitrateCard = null;
+        lastSelectedColorProfileCard = null;
         lastSelectedResolutionCard = null;
         lastSelectedRefreshCard = null;
     }
@@ -350,6 +362,7 @@ final class SettingsSection {
                                        UiModels.SettingsCategory settingsCategory,
                                        boolean isPhone,
                                        boolean showFps,
+                                       boolean usbAutoLaunch,
                                        boolean keyboardHaptics,
                                        boolean clipboardSyncReceive,
                                        float trackpadSpeed,
@@ -386,7 +399,7 @@ final class SettingsSection {
         splitDetailCardSlot.removeAllViews();
         final View card = buildCategoryCard(
             activity, palette, settingsCategory, false, isPhone, showFps,
-            keyboardHaptics, clipboardSyncReceive, trackpadSpeed, trackpadScrollSpeed,
+            usbAutoLaunch, keyboardHaptics, clipboardSyncReceive, trackpadSpeed, trackpadScrollSpeed,
             preferredResolution, customWidth, customHeight,
             resolutionExpanded, refreshExpanded,
             appVersionName, appVersionCode, appPackageName, callbacks);
@@ -437,6 +450,7 @@ final class SettingsSection {
                     UiModels.SettingsCategory settingsCategory,
                     boolean isPhone,
                     boolean showFps,
+                    boolean usbAutoLaunch,
                     boolean keyboardHaptics,
                     boolean clipboardSyncReceive,
                     float trackpadSpeed,
@@ -532,7 +546,7 @@ final class SettingsSection {
         splitDetailCardSlot = new FrameLayout(activity);
         final View card = buildCategoryCard(
             activity, palette, settingsCategory, false, isPhone, showFps,
-            keyboardHaptics, clipboardSyncReceive, trackpadSpeed, trackpadScrollSpeed,
+            usbAutoLaunch, keyboardHaptics, clipboardSyncReceive, trackpadSpeed, trackpadScrollSpeed,
             preferredResolution, customWidth, customHeight,
             resolutionExpanded, refreshExpanded,
             appVersionName, appVersionCode, appPackageName, callbacks);
@@ -557,6 +571,7 @@ final class SettingsSection {
                       String mobileExpandedCategory,
                       boolean isPhone,
                       boolean showFps,
+                      boolean usbAutoLaunch,
                       boolean keyboardHaptics,
                       boolean clipboardSyncReceive,
                       float trackpadSpeed,
@@ -631,7 +646,7 @@ final class SettingsSection {
 
             final View body = buildCategoryCard(
                 activity, palette, cat, true, isPhone, showFps,
-                keyboardHaptics, clipboardSyncReceive, trackpadSpeed, trackpadScrollSpeed,
+                usbAutoLaunch, keyboardHaptics, clipboardSyncReceive, trackpadSpeed, trackpadScrollSpeed,
                 preferredResolution, customWidth, customHeight,
                 resolutionExpanded, refreshExpanded,
                 appVersionName, appVersionCode, appPackageName, callbacks);
@@ -657,6 +672,9 @@ final class SettingsSection {
                           String preferredCodec,
                           int streamQualityPreset,
                           int maxBitrateMbps,
+                          int colorProfileMode,
+                          int activeColorProfile,
+                          boolean hostSupportsColorProfile,
                           String preferredResolution,
                           int customWidth,
                           int customHeight,
@@ -749,6 +767,33 @@ final class SettingsSection {
                 bitrateOptionTitles.get(index).setTypeface(selected ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
                 bitrateOptionTitles.get(index).setTextColor(selected ? palette.accent : palette.ink);
                 bitrateOptionSubtitles.get(index).setTextColor(selected ? palette.accent : palette.inkMuted);
+            }
+        }
+        final int visColor = hostSupportsColorProfile ? View.VISIBLE : View.GONE;
+        if (colorProfileDividerView != null && colorProfileDividerView.getVisibility() != visColor) {
+            colorProfileDividerView.setVisibility(visColor);
+        }
+        if (colorProfileSectionView != null && colorProfileSectionView.getVisibility() != visColor) {
+            colorProfileSectionView.setVisibility(visColor);
+        }
+        final int normColorMode = UiModels.normalizeColorProfileMode(colorProfileMode);
+        final int normActiveColor = UiModels.normalizeColorProfileMode(activeColorProfile);
+        if (settingsColorProfileHintView != null) {
+            UiModels.setTextIfChanged(settingsColorProfileHintView,
+                "当前生效：" + UiModels.colorProfileDisplayName(normActiveColor)
+                    + " · 自动模式优先随主机色域透传 Display P3（实时生效）");
+        }
+        final String colorRenderKey = palette.dark + "|" + normColorMode;
+        if (!colorRenderKey.equals(lastSelectedColorProfileCard)) {
+            lastSelectedColorProfileCard = colorRenderKey;
+            for (int index = 0; index < colorProfileOptionTitles.size() && index < UiModels.COLOR_PROFILE_VALUES.length; index++) {
+                final boolean selected = normColorMode == UiModels.COLOR_PROFILE_VALUES[index];
+                final TextView seg = colorProfileOptionTitles.get(index);
+                seg.setBackground(selected
+                    ? StudioDrawables.pill(activity, palette.segThumb, Color.TRANSPARENT, 0f)
+                    : null);
+                seg.setTypeface(selected ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+                seg.setTextColor(selected ? palette.ink : palette.inkSecondary);
             }
         }
         if (settingsResolutionHintView != null) {
@@ -845,6 +890,7 @@ final class SettingsSection {
                                    boolean compact,
                                    boolean isPhone,
                                    boolean showFps,
+                                   boolean usbAutoLaunch,
                                    boolean keyboardHaptics,
                                    boolean clipboardSyncReceive,
                                    float trackpadSpeed,
@@ -870,7 +916,7 @@ final class SettingsSection {
                 clipboardSyncReceive, trackpadSpeed, trackpadScrollSpeed, callbacks);
         }
         if (category == UiModels.SettingsCategory.PERF) {
-            return buildPerfCard(activity, palette, showFps, callbacks);
+            return buildPerfCard(activity, palette, showFps, usbAutoLaunch, callbacks);
         }
         return AboutSection.buildInfoPanel(
             activity, palette, compact, appVersionName, appVersionCode, appPackageName);
@@ -1340,6 +1386,59 @@ final class SettingsSection {
             compact ? ViewGroup.LayoutParams.MATCH_PARENT : UiModels.dp(activity, 460f),
             ViewGroup.LayoutParams.WRAP_CONTENT));
         card.addView(bitrateSection);
+
+        // 6. 色彩模式（实时生效，仅支持新协议主机可见）
+        colorProfileDividerView = makeSettingsRowDivider(activity, palette);
+        colorProfileDividerView.setVisibility(View.GONE);
+        card.addView(colorProfileDividerView);
+
+        final LinearLayout colorSection = new LinearLayout(activity);
+        colorSection.setOrientation(LinearLayout.VERTICAL);
+        colorSection.setPadding(
+            UiModels.dp(activity, 16f), UiModels.dp(activity, 14f),
+            UiModels.dp(activity, 16f), UiModels.dp(activity, 16f));
+        colorSection.setVisibility(View.GONE);
+        colorProfileSectionView = colorSection;
+
+        final TextView colorTitle = new TextView(activity);
+        colorTitle.setText("色彩模式");
+        colorTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
+        colorTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        colorTitle.setTextColor(palette.ink);
+        colorSection.addView(colorTitle, UiModels.bottomMarginLp(activity, 3f));
+
+        settingsColorProfileHintView = new TextView(activity);
+        settingsColorProfileHintView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        settingsColorProfileHintView.setLineSpacing(UiModels.dp(activity, 2f), 1.0f);
+        settingsColorProfileHintView.setTextColor(palette.inkSecondary);
+        colorSection.addView(settingsColorProfileHintView, UiModels.bottomMarginLp(activity, 10f));
+
+        final LinearLayout colorTrack = new LinearLayout(activity);
+        colorTrack.setOrientation(LinearLayout.HORIZONTAL);
+        colorTrack.setPadding(
+            UiModels.dp(activity, 3f), UiModels.dp(activity, 3f),
+            UiModels.dp(activity, 3f), UiModels.dp(activity, 3f));
+        colorTrack.setBackground(StudioDrawables.pill(
+            activity, palette.subtle, Color.TRANSPARENT, 0f));
+        for (int index = 0; index < UiModels.COLOR_PROFILE_VALUES.length; index++) {
+            final int val = UiModels.COLOR_PROFILE_VALUES[index];
+            final TextView seg = new TextView(activity);
+            seg.setText(UiModels.COLOR_PROFILE_TITLES[index]);
+            seg.setTextSize(TypedValue.COMPLEX_UNIT_SP, compact ? 12f : 13f);
+            seg.setGravity(Gravity.CENTER);
+            seg.setPadding(
+                UiModels.dp(activity, 6f), UiModels.dp(activity, 7f),
+                UiModels.dp(activity, 6f), UiModels.dp(activity, 7f));
+            UiModels.attachPressScale(seg);
+            seg.setOnClickListener(v -> callbacks.onSelectColorProfile(val));
+            colorProfileOptionTitles.add(seg);
+            colorTrack.addView(seg, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        }
+        colorSection.addView(colorTrack, new LinearLayout.LayoutParams(
+            compact ? ViewGroup.LayoutParams.MATCH_PARENT : UiModels.dp(activity, 420f),
+            ViewGroup.LayoutParams.WRAP_CONTENT));
+        card.addView(colorSection);
 
         return card;
     }
@@ -1978,6 +2077,7 @@ final class SettingsSection {
     private View buildPerfCard(Activity activity,
                                StudioDrawables.Palette palette,
                                boolean showFps,
+                               boolean usbAutoLaunch,
                                Callbacks callbacks) {
         final LinearLayout card = new LinearLayout(activity);
         card.setOrientation(LinearLayout.VERTICAL);
@@ -2022,6 +2122,47 @@ final class SettingsSection {
         });
         hudRow.addView(fpsSwitch);
         card.addView(hudRow);
+
+        card.addView(makeSettingsRowDivider(activity, palette));
+
+        final LinearLayout autoLaunchRow = new LinearLayout(activity);
+        autoLaunchRow.setOrientation(LinearLayout.HORIZONTAL);
+        autoLaunchRow.setGravity(Gravity.CENTER_VERTICAL);
+        autoLaunchRow.setPadding(
+            UiModels.dp(activity, 16f), UiModels.dp(activity, 14f),
+            UiModels.dp(activity, 16f), UiModels.dp(activity, 14f));
+
+        final LinearLayout autoLaunchLabels = new LinearLayout(activity);
+        autoLaunchLabels.setOrientation(LinearLayout.VERTICAL);
+        final TextView autoLaunchTitle = new TextView(activity);
+        autoLaunchTitle.setText("USB 连接时自动唤起应用");
+        autoLaunchTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
+        autoLaunchTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        autoLaunchTitle.setTextColor(palette.ink);
+        autoLaunchLabels.addView(autoLaunchTitle, UiModels.bottomMarginLp(activity, 3f));
+
+        final TextView autoLaunchSub = new TextView(activity);
+        autoLaunchSub.setText("插入电脑数据线时自动弹出本应用；关闭后仅充电或传文件不会被抢占，手动打开应用仍可正常连接");
+        autoLaunchSub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        autoLaunchSub.setLineSpacing(UiModels.dp(activity, 2f), 1.0f);
+        autoLaunchSub.setTextColor(palette.inkSecondary);
+        autoLaunchLabels.addView(autoLaunchSub);
+
+        final LinearLayout.LayoutParams alLblLp = new LinearLayout.LayoutParams(
+            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        alLblLp.rightMargin = UiModels.dp(activity, 12f);
+        autoLaunchRow.addView(autoLaunchLabels, alLblLp);
+
+        final Switch autoLaunchSwitch = new Switch(activity);
+        autoLaunchSwitch.setShowText(false);
+        autoLaunchSwitch.setChecked(usbAutoLaunch);
+        styleSwitch(autoLaunchSwitch, palette, usbAutoLaunch);
+        autoLaunchSwitch.setOnCheckedChangeListener((btn, checked) -> {
+            styleSwitch(autoLaunchSwitch, palette, checked);
+            callbacks.onToggleUsbAutoLaunch(checked);
+        });
+        autoLaunchRow.addView(autoLaunchSwitch);
+        card.addView(autoLaunchRow);
 
         card.addView(makeSettingsRowDivider(activity, palette));
 

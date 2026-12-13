@@ -541,4 +541,377 @@ int infer_cardinal_position_code(const TopologyDisplayItem& primary,
   return dy >= 0.0 ? 3 : 2;
 }
 
+std::string make_monitor_anchor_key(bool is_primary, std::uint32_t adapter_low,
+                                    std::int32_t adapter_high,
+                                    std::uint32_t target_id,
+                                    const std::string& device_name) {
+  if (is_primary) {
+    return "primary";
+  }
+  if (adapter_low != 0 || adapter_high != 0 || target_id != 0) {
+    return "ccd:" + std::to_string(adapter_low) + ":" +
+           std::to_string(adapter_high) + ":" + std::to_string(target_id);
+  }
+  return "name:" + device_name;
+}
+
+namespace {
+
+std::string effective_anchor_key(const TopologyDisplayItem& item) {
+  if (item.is_primary) {
+    return "primary";
+  }
+  if (!item.anchor_key.empty()) {
+    return item.anchor_key;
+  }
+  if (!item.device_name.empty()) {
+    return "name:" + item.device_name;
+  }
+  return "id:" + std::to_string(item.id);
+}
+
+bool touches_any_edge(double x, double y, double w, double h,
+                      const std::vector<TopologyDisplayItem>& others) {
+  constexpr double kEps = 1.5;
+  for (const auto& o : others) {
+    const double overlap_x = std::min(x + w, o.max_x()) - std::max(x, o.x);
+    const double overlap_y = std::min(y + h, o.max_y()) - std::max(y, o.y);
+    const bool touches_vert =
+        (std::abs((x + w) - o.x) <= kEps || std::abs(x - o.max_x()) <= kEps) &&
+        overlap_y >= 1.0;
+    const bool touches_horiz =
+        (std::abs((y + h) - o.y) <= kEps || std::abs(y - o.max_y()) <= kEps) &&
+        overlap_x >= 1.0;
+    if (touches_vert || touches_horiz) {
+      return true;
+    }
+  }
+  return false;
+}
+
+std::pair<double, double> snap_to_nearest_free_edge(
+    const std::vector<TopologyDisplayItem>& others, double candidate_x,
+    double candidate_y, double dw, double dh, double snap_tolerance) {
+  if (others.empty()) {
+    return {std::round(candidate_x), std::round(candidate_y)};
+  }
+
+  std::vector<std::pair<double, double>> candidates;
+  candidates.reserve(others.size() * 12);
+
+  for (const auto& other : others) {
+    const double min_touch_y =
+        std::min(80.0, std::min(dh, other.height) / 3.0);
+    const double y_lo = other.y - dh + min_touch_y;
+    const double y_hi = other.y + other.height - min_touch_y;
+    const double base_y = clamp_val(candidate_y, y_lo, y_hi);
+    const double y_edges[3] = {
+        other.y,
+        other.y + other.height - dh,
+        other.y + (other.height - dh) * 0.5,
+    };
+    double snapped_y = base_y;
+    double best_y_diff = snap_tolerance + 1.0;
+    for (double edge_y : y_edges) {
+      const double diff = std::abs(candidate_y - edge_y);
+      if (diff <= snap_tolerance && diff < best_y_diff) {
+        best_y_diff = diff;
+        snapped_y = clamp_val(edge_y, y_lo, y_hi);
+      }
+    }
+    for (double side_x : {other.x + other.width, other.x - dw}) {
+      if (!overlaps_any(side_x, snapped_y, dw, dh, others)) {
+        candidates.emplace_back(side_x, snapped_y);
+      } else {
+        candidates.emplace_back(side_x, base_y);
+        for (double edge_y : y_edges) {
+          candidates.emplace_back(side_x, clamp_val(edge_y, y_lo, y_hi));
+        }
+      }
+    }
+
+    const double min_touch_x = std::min(80.0, std::min(dw, other.width) / 3.0);
+    const double x_lo = other.x - dw + min_touch_x;
+    const double x_hi = other.x + other.width - min_touch_x;
+    const double base_x = clamp_val(candidate_x, x_lo, x_hi);
+    const double x_edges[3] = {
+        other.x,
+        other.x + other.width - dw,
+        other.x + (other.width - dw) * 0.5,
+    };
+    double snapped_x = base_x;
+    double best_x_diff = snap_tolerance + 1.0;
+    for (double edge_x : x_edges) {
+      const double diff = std::abs(candidate_x - edge_x);
+      if (diff <= snap_tolerance && diff < best_x_diff) {
+        best_x_diff = diff;
+        snapped_x = clamp_val(edge_x, x_lo, x_hi);
+      }
+    }
+    for (double side_y : {other.y + other.height, other.y - dh}) {
+      if (!overlaps_any(snapped_x, side_y, dw, dh, others)) {
+        candidates.emplace_back(snapped_x, side_y);
+      } else {
+        candidates.emplace_back(base_x, side_y);
+        for (double edge_x : x_edges) {
+          candidates.emplace_back(clamp_val(edge_x, x_lo, x_hi), side_y);
+        }
+      }
+    }
+  }
+
+  bool found = false;
+  double best_x = candidate_x;
+  double best_y = candidate_y;
+  double best_dist = std::numeric_limits<double>::infinity();
+  for (const auto& [cx, cy] : candidates) {
+    if (!overlaps_any(cx, cy, dw, dh, others)) {
+      const double d2 = (cx - candidate_x) * (cx - candidate_x) +
+                        (cy - candidate_y) * (cy - candidate_y);
+      if (d2 < best_dist) {
+        best_dist = d2;
+        best_x = cx;
+        best_y = cy;
+        found = true;
+      }
+    }
+  }
+
+  if (!found) {
+    double bb_min_x = std::numeric_limits<double>::infinity();
+    double bb_min_y = std::numeric_limits<double>::infinity();
+    double bb_max_x = -std::numeric_limits<double>::infinity();
+    double bb_max_y = -std::numeric_limits<double>::infinity();
+    for (const auto& o : others) {
+      bb_min_x = std::min(bb_min_x, o.x);
+      bb_min_y = std::min(bb_min_y, o.y);
+      bb_max_x = std::max(bb_max_x, o.max_x());
+      bb_max_y = std::max(bb_max_y, o.max_y());
+    }
+    const std::pair<double, double> fallbacks[4] = {
+        {bb_max_x, clamp_val(candidate_y, bb_min_y - dh + 40.0, bb_max_y - 40.0)},
+        {bb_min_x - dw, clamp_val(candidate_y, bb_min_y - dh + 40.0, bb_max_y - 40.0)},
+        {clamp_val(candidate_x, bb_min_x - dw + 40.0, bb_max_x - 40.0), bb_max_y},
+        {clamp_val(candidate_x, bb_min_x - dw + 40.0, bb_max_x - 40.0), bb_min_y - dh},
+    };
+    for (const auto& [cx, cy] : fallbacks) {
+      const double d2 = (cx - candidate_x) * (cx - candidate_x) +
+                        (cy - candidate_y) * (cy - candidate_y);
+      if (d2 < best_dist) {
+        best_dist = d2;
+        best_x = cx;
+        best_y = cy;
+        found = true;
+      }
+    }
+  }
+  return {std::round(best_x), std::round(best_y)};
+}
+
+std::pair<double, double> adjusted_candidate_origin(
+    const SavedDisplayPlacement& saved, const TopologyDisplayItem& anchor,
+    double width, double height) {
+  double x = anchor.x + saved.offset_x;
+  double y = anchor.y + saved.offset_y;
+  constexpr double kEps = 4.0;
+  const double saved_aw =
+      saved.anchor_width > 0.0 ? saved.anchor_width : anchor.width;
+  const double saved_ah =
+      saved.anchor_height > 0.0 ? saved.anchor_height : anchor.height;
+  const double saved_tw = saved.target_width > 0.0 ? saved.target_width : width;
+  const double saved_th =
+      saved.target_height > 0.0 ? saved.target_height : height;
+
+  if (std::abs(saved.offset_x - saved_aw) <= kEps) {
+    x = anchor.max_x();
+  } else if (std::abs((saved.offset_x + saved_tw)) <= kEps) {
+    x = anchor.x - width;
+  }
+
+  if (std::abs(saved.offset_y - saved_ah) <= kEps) {
+    y = anchor.max_y();
+  } else if (std::abs((saved.offset_y + saved_th)) <= kEps) {
+    y = anchor.y - height;
+  }
+
+  return {std::round(x), std::round(y)};
+}
+
+std::pair<double, double> cardinal_fallback_origin(
+    const TopologyDisplayItem& anchor, double width, double height,
+    int cardinal_code) {
+  switch (cardinal_code) {
+    case 1:  // Left
+      return {std::round(anchor.x - width),
+              std::round(anchor.y + (anchor.height - height) * 0.5)};
+    case 2:  // Top
+      return {std::round(anchor.x + (anchor.width - width) * 0.5),
+              std::round(anchor.y - height)};
+    case 3:  // Bottom
+      return {std::round(anchor.x + (anchor.width - width) * 0.5),
+              std::round(anchor.max_y())};
+    case 0:  // Right
+    default:
+      return {std::round(anchor.max_x()),
+              std::round(anchor.y + (anchor.height - height) * 0.5)};
+  }
+}
+
+}  // namespace
+
+std::optional<SavedDisplayPlacement> capture_display_placement(
+    const std::vector<TopologyDisplayItem>& displays, std::uint32_t target_id) {
+  const TopologyDisplayItem* target = nullptr;
+  for (const auto& d : displays) {
+    if (d.id == target_id) {
+      target = &d;
+      break;
+    }
+  }
+  if (target == nullptr) {
+    return std::nullopt;
+  }
+
+  std::vector<const TopologyDisplayItem*> candidates;
+  for (const auto& d : displays) {
+    if (d.id != target_id && !d.is_deskmate_virtual && !d.is_virtual) {
+      candidates.push_back(&d);
+    }
+  }
+  if (candidates.empty()) {
+    for (const auto& d : displays) {
+      if (d.id != target_id) {
+        candidates.push_back(&d);
+      }
+    }
+  }
+  if (candidates.empty()) {
+    return std::nullopt;
+  }
+
+  const TopologyDisplayItem* best_anchor = candidates.front();
+  double best_dist2 = std::numeric_limits<double>::infinity();
+  for (const auto* a : candidates) {
+    const double gx = std::max(0.0, std::max(target->x - a->max_x(),
+                                             a->x - target->max_x()));
+    const double gy = std::max(0.0, std::max(target->y - a->max_y(),
+                                             a->y - target->max_y()));
+    const double d2 = gx * gx + gy * gy;
+    if (d2 + 1e-3 < best_dist2 ||
+        (std::abs(d2 - best_dist2) <= 1e-3 && a->is_primary &&
+         !best_anchor->is_primary)) {
+      best_dist2 = d2;
+      best_anchor = a;
+    }
+  }
+
+  const TopologyDisplayItem* primary = best_anchor;
+  for (const auto& d : displays) {
+    if (d.is_primary) {
+      primary = &d;
+      break;
+    }
+  }
+
+  SavedDisplayPlacement out;
+  out.anchor_key = effective_anchor_key(*best_anchor);
+  out.offset_x = std::round(target->x - best_anchor->x);
+  out.offset_y = std::round(target->y - best_anchor->y);
+  out.anchor_width = std::round(best_anchor->width);
+  out.anchor_height = std::round(best_anchor->height);
+  out.target_width = std::round(target->width);
+  out.target_height = std::round(target->height);
+  out.cardinal_fallback = infer_cardinal_position_code(*primary, *target);
+  return out;
+}
+
+std::vector<ResolvedVirtualPlacement> resolve_virtual_placements(
+    const std::vector<TopologyDisplayItem>& fixed_displays,
+    const std::vector<VirtualPlacementRequest>& requests) {
+  std::vector<TopologyDisplayItem> placed = fixed_displays;
+  std::vector<ResolvedVirtualPlacement> resolved;
+  resolved.reserve(requests.size());
+
+  const TopologyDisplayItem* primary = nullptr;
+  for (const auto& d : placed) {
+    if (d.is_primary) {
+      primary = &d;
+      break;
+    }
+  }
+  if (primary == nullptr && !placed.empty()) {
+    primary = &placed.front();
+  }
+
+  for (const auto& req : requests) {
+    std::pair<double, double> cand{0.0, 0.0};
+    if (primary != nullptr) {
+      if (req.saved_placement.has_value()) {
+        const auto& saved = *req.saved_placement;
+        const TopologyDisplayItem* anchor = nullptr;
+        if (saved.anchor_key == "primary") {
+          anchor = primary;
+        } else {
+          for (const auto& d : placed) {
+            if (effective_anchor_key(d) == saved.anchor_key) {
+              anchor = &d;
+              break;
+            }
+          }
+        }
+        if (anchor != nullptr) {
+          cand = adjusted_candidate_origin(saved, *anchor, req.width,
+                                           req.height);
+        } else {
+          cand = cardinal_fallback_origin(*primary, req.width, req.height,
+                                          saved.cardinal_fallback);
+        }
+      } else {
+        cand = cardinal_fallback_origin(*primary, req.width, req.height,
+                                        req.cardinal_position);
+      }
+
+      if (overlaps_any(cand.first, cand.second, req.width, req.height,
+                       placed) ||
+          !touches_any_edge(cand.first, cand.second, req.width, req.height,
+                            placed)) {
+        cand = snap_to_nearest_free_edge(placed, cand.first, cand.second,
+                                         req.width, req.height, 90.0);
+      }
+    }
+
+    cand.first = std::round(cand.first);
+    cand.second = std::round(cand.second);
+
+    TopologyDisplayItem item;
+    item.id = req.display_id;
+    item.handle = req.handle;
+    item.device_name = req.device_name;
+    item.x = cand.first;
+    item.y = cand.second;
+    item.width = req.width;
+    item.height = req.height;
+    item.is_virtual = true;
+    item.is_deskmate_virtual = true;
+    placed.push_back(item);
+
+    primary = nullptr;
+    for (const auto& d : placed) {
+      if (d.is_primary) {
+        primary = &d;
+        break;
+      }
+    }
+    if (primary == nullptr && !placed.empty()) {
+      primary = &placed.front();
+    }
+
+    resolved.push_back(ResolvedVirtualPlacement{
+        req.display_id, req.handle, req.device_name, cand.first, cand.second,
+        req.width, req.height});
+  }
+
+  return resolved;
+}
+
 }  // namespace deskmate::windows

@@ -21,6 +21,7 @@ export default class EntryAbility extends UIAbility {
 
   onCreate(_want: Want, _launchParam: AbilityConstant.LaunchParam): void {
     hilog.info(DOMAIN, TAG, 'onCreate');
+    AppStorage.setOrCreate('deskMateAppInForeground', true);
     this.context.getApplicationContext().setColorMode(
       ConfigurationConstant.ColorMode.COLOR_MODE_NOT_SET);
     this.syncColorMode(this.context.config.colorMode);
@@ -61,12 +62,15 @@ export default class EntryAbility extends UIAbility {
   }
 
   onForeground(): void {
+    AppStorage.setOrCreate('deskMateAppInForeground', true);
     native.noteLifecycle('foreground');
   }
 
   // AOA re-enumeration moves the Ability to the background. The native worker
-  // keeps the session alive; nothing here tears it down.
+  // keeps the USB session alive, while native NoteLifecycle explicitly stops
+  // microphone capture and flushes pending uplink PCM.
   onBackground(): void {
+    AppStorage.setOrCreate('deskMateAppInForeground', false);
     native.noteLifecycle('background');
   }
 

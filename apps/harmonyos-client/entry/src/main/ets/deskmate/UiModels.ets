@@ -33,10 +33,14 @@ export interface EngineSnapshot {
   workModeRejectionCount?: number;
   streamQualityPreset?: number;
   maxBitrateMbps?: number;
+  colorProfileMode?: number;
+  activeColorProfile?: number;
   hostSupportsMirrorDisplay?: boolean;
   hostSupportsStreamQuality?: boolean;
   hostSupportsStylusPen?: boolean;
   hostSupportsCanvasNativeTouch?: boolean;
+  hostSupportsColorProfile?: boolean;
+  hostSupportsMicUplink?: boolean;
   hostSupportsClipboardSync?: boolean;
   tabletTargetWidth?: number;
   tabletTargetHeight?: number;
@@ -44,6 +48,13 @@ export interface EngineSnapshot {
   trackpadBackend?: string;
   inputCapabilities?: number;
   audioActive?: boolean;
+  micRequested?: boolean;
+  micActive?: boolean;
+  micMuted?: boolean;
+  micAecNsEnabled?: boolean;
+  micControlSeq?: number;
+  micSessionGen?: number;
+  micRequestGen?: number;
   error: string;
 }
 
@@ -126,6 +137,27 @@ export function normalizeMaxBitrateMbps(value: number): number {
 export function maxBitrateDisplayName(mbps: number): string {
   const normalized: number = normalizeMaxBitrateMbps(mbps);
   return normalized === 0 ? '自动' : `${normalized} Mbps`;
+}
+
+export const COLOR_PROFILE_OPTIONS: Array<RefreshOption> = [
+  { value: 0, title: '自动', subtitle: '按源自适应' },
+  { value: 1, title: '标准 sRGB', subtitle: 'BT.709' },
+  { value: 2, title: '广色域 P3', subtitle: 'Display P3' }
+];
+
+export function normalizeColorProfileMode(value: number): number {
+  return value === 1 || value === 2 ? value : 0;
+}
+
+export function colorProfileDisplayName(mode: number): string {
+  const normalized: number = normalizeColorProfileMode(mode);
+  if (normalized === 1) {
+    return '标准 sRGB';
+  }
+  if (normalized === 2) {
+    return '广色域 P3';
+  }
+  return '自动';
 }
 
 export const SAFE_AREA_OPTIONS: Array<CodecOption> = [

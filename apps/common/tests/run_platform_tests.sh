@@ -58,6 +58,7 @@ build "$BUILD/windows-contract-tests" \
   "$ROOT/apps/windows-host/src/trackpad_engine.cpp" \
   "$ROOT/apps/windows-host/src/usb_onboarding.cpp" \
   "$ROOT/apps/windows-host/src/virtual_display.cpp" \
+  "$ROOT/apps/windows-host/src/virtual_mic.cpp" \
   "$ROOT/apps/windows-host/src/updater.cpp" \
   "${COMMON_SOURCES[@]}" "${CORE_SOURCES[@]}"
 
@@ -68,6 +69,8 @@ build "$BUILD/windows-host-smoke" \
   "$ROOT/apps/windows-host/src/main.cpp" \
   "$ROOT/apps/windows-host/src/aoa_links.cpp" \
   "$ROOT/apps/windows-host/src/audio_capture.cpp" \
+  "$ROOT/apps/windows-host/src/virtual_mic.cpp" \
+  "$ROOT/apps/windows-host/src/color_convert.cpp" \
   "$ROOT/apps/windows-host/src/capture_encoder.cpp" \
   "$ROOT/apps/windows-host/src/capture_encoder_common.cpp" \
   "$ROOT/apps/windows-host/src/capture_encoder_mft.cpp" \
@@ -89,6 +92,10 @@ build "$BUILD/windows-host-smoke" \
   "$ROOT/apps/windows-host/src/virtual_display.cpp" \
   "${COMMON_SOURCES[@]}" "${CORE_SOURCES[@]}"
 
+build "$BUILD/harmonyos-mic-lifecycle-tests" \
+  -I"$ROOT/apps/harmonyos-client/entry/src/main/cpp" \
+  "$ROOT/apps/harmonyos-client/tests/mic_capture_lifecycle_test.cpp"
+
 echo "==> Android accessory fd contract"
 bash "$ROOT/apps/common/tests/run_android_io_test.sh"
 
@@ -97,5 +104,6 @@ bash "$ROOT/apps/common/tests/run_android_io_test.sh"
 "$BUILD/update-tests"
 "$BUILD/aoa-session-tests"
 "$BUILD/windows-contract-tests"
+"$BUILD/harmonyos-mic-lifecycle-tests"
 
 echo "all platform test suites passed"

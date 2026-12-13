@@ -352,6 +352,7 @@ class Win32TouchInputSink final : public TouchInputSink {
   }
 
   ~Win32TouchInputSink() override {
+    reset_native_touch();
     reset_pen_input();
     destroy_owned_pen_device();
   }
@@ -670,7 +671,7 @@ class Win32TouchInputSink final : public TouchInputSink {
     if (dispatch()) {
       return true;
     }
-    if (GetLastError() == ERROR_INVALID_HANDLE && !pen_in_contact_) {
+    if (GetLastError() == ERROR_INVALID_HANDLE) {
       destroy_owned_pen_device();
       pen_in_range_ = false;
       pen_in_contact_ = false;
@@ -1201,6 +1202,14 @@ bool InputInjector::inject_pen(const deskmate::protocol::PenInputEvent& event,
       up_sample.in_range = true;
       up_sample.in_contact = false;
       if (!sink_->send_pen_input(up_sample)) {
+        if (event.phase == PenPhase::HoverExit) {
+          sink_->reset_pen_input();
+          pen_contact_down_ = false;
+          pen_in_proximity_ = false;
+          pen_active_ = false;
+          has_pen_last_inactive_ = true;
+          pen_last_inactive_time_ = now;
+        }
         ++dropped_;
         return false;
       }
@@ -1244,6 +1253,8 @@ bool InputInjector::inject_pen(const deskmate::protocol::PenInputEvent& event,
         break;
     }
   }
+  const bool is_exit_or_cancel =
+      (event.phase == PenPhase::HoverExit || event.phase == PenPhase::Cancel);
   if (is_hover_or_active) {
     pen_active_ = true;
     pen_in_proximity_ = true;
@@ -1251,8 +1262,7 @@ bool InputInjector::inject_pen(const deskmate::protocol::PenInputEvent& event,
     pen_active_ = false;
     has_pen_last_inactive_ = true;
     pen_last_inactive_time_ = now;
-    if (ok && (event.phase == PenPhase::HoverExit ||
-               event.phase == PenPhase::Cancel)) {
+    if (is_exit_or_cancel) {
       pen_in_proximity_ = false;
     }
   }
@@ -1270,6 +1280,16 @@ bool InputInjector::inject_pen(const deskmate::protocol::PenInputEvent& event,
     }
     ++injected_;
   } else {
+    if (is_exit_or_cancel) {
+      if (use_pen_api) {
+        sink_->reset_pen_input();
+      } else if (pen_contact_down_) {
+        (void)sink_->post_mouse(MouseActionKind::LeftUp, sx, sy);
+      }
+      pen_contact_down_ = false;
+      pen_in_proximity_ = false;
+      pen_active_ = false;
+    }
     ++dropped_;
   }
   return ok;

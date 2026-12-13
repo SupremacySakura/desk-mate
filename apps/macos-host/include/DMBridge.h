@@ -105,6 +105,33 @@ int32_t dm_bridge_link_stream_quality(DMBridge *bridge, uint64_t link_id,
                                       int32_t *preset_out,
                                       int32_t *max_bitrate_mbps_out,
                                       uint64_t *revision_out);
+/* Reads the latest client-requested color profile mode (0=Auto, 1=StandardSrgb, 2=DisplayP3) and monotonic revision. */
+int32_t dm_bridge_link_color_profile(DMBridge *bridge, uint64_t link_id,
+                                     int32_t *mode_out,
+                                     uint64_t *revision_out);
+/* Sends a SetColorProfile Ack with the host's active effective color mode (1=StandardSrgb, 2=DisplayP3). */
+int32_t dm_bridge_send_color_profile_ack_for_link(DMBridge *bridge,
+                                                  uint64_t link_id,
+                                                  int32_t effective_mode);
+/* Sends a MicControl command (1=Start, 2=Stop, 3=Mute, 4=Unmute) to link_id.
+   Returns 0 on success, -1 if link/session is unavailable, -2 if virtual mic
+   shared memory validation/open failed (driver reinstall/repair required). */
+int32_t dm_bridge_send_mic_control_for_link(DMBridge *bridge, uint64_t link_id,
+                                            uint8_t command, uint8_t flags,
+                                            uint32_t sample_rate_hz,
+                                            uint8_t channels);
+/* Copies and clears the latest virtual microphone error message into buf.
+   Returns bytes written (excluding NUL), or 0 if no pending error. */
+int32_t dm_bridge_take_mic_error(DMBridge *bridge, char *buf, size_t buf_cap);
+/* Reads the current virtual microphone state and RMS level [0, 1] for link_id. Returns 1 if link exists. */
+int32_t dm_bridge_link_mic_state(DMBridge *bridge, uint64_t link_id,
+                                 int32_t *enabled_out, int32_t *muted_out,
+                                 int32_t *permission_denied_out,
+                                 float *rms_out);
+/* Immediately zeroes and deactivates the virtual microphone shared ring buffer. */
+void dm_bridge_silence_virtual_mic(DMBridge *bridge);
+/* Silences, closes the mapped virtual microphone shared ring, and clears any cached error. */
+void dm_bridge_close_virtual_mic(DMBridge *bridge);
 /* Requests a live session resolution/refresh reconfiguration on `link_id` (e.g. for MirrorDisplay proportional fit). Returns 1 if initiated, 0 otherwise. */
 int32_t dm_bridge_request_resolution_for_link(DMBridge *bridge, uint64_t link_id,
                                               int32_t width, int32_t height,
@@ -199,6 +226,14 @@ char *dm_bridge_snapshot(DMBridge *bridge);
 void dm_bridge_set_blocked_devices(DMBridge *bridge,
                                    const char *const *device_ids,
                                    int32_t count);
+/* Controls whether newly plugged USB devices automatically trigger AOA handshake. */
+void dm_bridge_set_auto_connect_on_plug(DMBridge *bridge, int32_t enabled);
+/* Updates the list of device IDs that require manual connect instead of auto AOA handshake. */
+void dm_bridge_set_manual_connect_devices(DMBridge *bridge,
+                                          const char *const *device_ids,
+                                          int32_t count);
+/* Grants a one-shot manual connection window (20s) for a pending device (or all if NULL/empty) and wakes discovery. */
+void dm_bridge_connect_pending_device(DMBridge *bridge, const char *device_id);
 /* Disconnects the active USB accessory session if device_id is NULL or matches. */
 void dm_bridge_disconnect_device(DMBridge *bridge, const char *device_id);
 /* Disconnects the active USB accessory session matching link_id. */

@@ -282,20 +282,102 @@ extension AppController {
     }
 
     @MainActor
-    func rearrangeAllVirtualDisplays() async {
-        let entries: [(session: DisplaySession, position: DisplayPosition)] = allActiveChannelsSorted().compactMap { channel in
+    func rearrangeAllVirtualDisplays(scheduleVerify: Bool = true) async {
+        let active = allActiveChannelsSorted()
+        let entries: [(session: DisplaySession, position: DisplayPosition, savedPlacement: SavedDisplayPlacement?)] = active.compactMap { channel in
             guard let session = channel.displaySession, session.info.createdByUs else { return nil }
-            return (session: session, position: channel.position)
+            return (session: session, position: channel.position, savedPlacement: channel.savedPlacement)
         }
         guard !entries.isEmpty else { return }
-        await DisplayConfigCoordinator.shared.run {
+        suppressExternalLayoutCaptureUntil = ProcessInfo.processInfo.systemUptime + 1.5
+        let applied: [UInt32: CGPoint] = (try? await DisplayConfigCoordinator.shared.run {
             DisplaySession.arrangeDisplays(entries)
+        }) ?? [:]
+        for channel in active {
+            if let did = channel.displaySession?.info.displayID, let origin = applied[did] {
+                channel.lastAppliedOrigin = origin
+            }
         }
+        if scheduleVerify {
+            layoutVerifyWorkItem?.cancel()
+            let work = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                Task { @MainActor in
+                    await self.verifyAndReapplyVirtualDisplayLayoutIfNeeded()
+                }
+            }
+            layoutVerifyWorkItem = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.65, execute: work)
+        }
+    }
+
+    @MainActor
+    private func verifyAndReapplyVirtualDisplayLayoutIfNeeded() async {
+        layoutVerifyWorkItem = nil
+        guard !systemSleeping else { return }
+        var drifted = false
+        for channel in allActiveChannelsSorted() {
+            guard let session = channel.displaySession, session.info.createdByUs,
+                  let expected = channel.lastAppliedOrigin else { continue }
+            let current = CGDisplayBounds(session.info.displayID).origin
+            if abs(current.x - expected.x) > 4.0 || abs(current.y - expected.y) > 4.0 {
+                drifted = true
+                break
+            }
+        }
+        if drifted {
+            NSLog("DeskMate: detected post-configuration virtual display drift; re-applying saved topology")
+            await rearrangeAllVirtualDisplays(scheduleVerify: false)
+            syncWindow()
+        }
+    }
+
+    @MainActor
+    func handleExternalDisplayParametersChanged() {
+        let now = ProcessInfo.processInfo.systemUptime
+        if systemSleeping || now < suppressExternalLayoutCaptureUntil {
+            syncWindow()
+            return
+        }
+        let managedChannels = allActiveChannelsSorted().filter {
+            $0.workMode != 3 && ($0.displaySession?.info.createdByUs == true)
+        }
+        guard !managedChannels.isEmpty else {
+            syncWindow()
+            return
+        }
+        let snapshot = DisplayInventory.snapshotTopologyDisplays(sessions: windowModel.state.activeSessions)
+        let primary = snapshot.first(where: \.isPrimary) ?? snapshot.first
+        for channel in managedChannels {
+            guard let did = channel.displaySession?.info.displayID,
+                  let match = snapshot.first(where: { $0.id == did }) else { continue }
+            let currentOrigin = CGPoint(x: match.x.rounded(), y: match.y.rounded())
+            if let last = channel.lastAppliedOrigin,
+               abs(currentOrigin.x - last.x) <= 2.0 && abs(currentOrigin.y - last.y) <= 2.0 {
+                continue
+            }
+            channel.lastAppliedOrigin = currentOrigin
+            if let primary {
+                let inferred = DisplayTopologySolver.inferCardinalPosition(primary: primary, target: match)
+                channel.position = inferred
+                if !channel.deviceID.isEmpty {
+                    pairedStore.setPreferredPosition(id: channel.deviceID, serial: channel.deviceSerial, position: inferred)
+                }
+            }
+            if let placement = DisplayTopologySolver.capturePlacement(displays: snapshot, targetID: did) {
+                channel.savedPlacement = placement
+                if !channel.deviceID.isEmpty {
+                    pairedStore.setPreferredPlacement(id: channel.deviceID, serial: channel.deviceSerial, placement: placement)
+                }
+            }
+        }
+        syncWindow()
     }
 
     func applyDisplayLayout(_ origins: [(displayID: UInt32, origin: CGPoint)]) {
         guard !origins.isEmpty else { return }
         Task { @MainActor in
+            self.suppressExternalLayoutCaptureUntil = ProcessInfo.processInfo.systemUptime + 1.5
             let ok = (try? await DisplayConfigCoordinator.shared.run {
                 DisplayInventory.applyDisplayLayout(origins)
             }) ?? false
@@ -304,15 +386,22 @@ extension AppController {
                 return
             }
             let updated = DisplayInventory.snapshotTopologyDisplays(sessions: self.windowModel.state.activeSessions)
-            if let primary = updated.first(where: \.isPrimary) ?? updated.first {
-                for channel in self.channels.values {
-                    if let did = channel.displaySession?.info.displayID,
-                       let match = updated.first(where: { $0.id == did }) {
-                        let inferred = DisplayTopologySolver.inferCardinalPosition(primary: primary, target: match)
-                        channel.position = inferred
-                        if !channel.deviceID.isEmpty {
-                            self.pairedStore.setPreferredPosition(id: channel.deviceID, position: inferred)
-                        }
+            let primary = updated.first(where: \.isPrimary) ?? updated.first
+            for channel in self.channels.values {
+                guard let did = channel.displaySession?.info.displayID,
+                      let match = updated.first(where: { $0.id == did }) else { continue }
+                channel.lastAppliedOrigin = CGPoint(x: match.x.rounded(), y: match.y.rounded())
+                if let primary {
+                    let inferred = DisplayTopologySolver.inferCardinalPosition(primary: primary, target: match)
+                    channel.position = inferred
+                    if !channel.deviceID.isEmpty {
+                        self.pairedStore.setPreferredPosition(id: channel.deviceID, serial: channel.deviceSerial, position: inferred)
+                    }
+                }
+                if let placement = DisplayTopologySolver.capturePlacement(displays: updated, targetID: did) {
+                    channel.savedPlacement = placement
+                    if !channel.deviceID.isEmpty {
+                        self.pairedStore.setPreferredPlacement(id: channel.deviceID, serial: channel.deviceSerial, placement: placement)
                     }
                 }
             }
@@ -445,7 +534,9 @@ extension AppController {
                 let serialNum = DisplaySession.stableSerialNumber(for: seed, avoiding: usedSerials)
                 let displayName = virtualDisplayName(for: channel)
                 let positionSnapshot = channel.position
+                let placementSnapshot = channel.savedPlacement
                 let scalePresetSnapshot = channel.scalePreset
+                suppressExternalLayoutCaptureUntil = ProcessInfo.processInfo.systemUptime + 2.0
 
                 do {
                     let created = try await DisplayConfigCoordinator.shared.run {
@@ -454,6 +545,7 @@ extension AppController {
                             pixelHeight: captureHeight,
                             refreshRate: captureFrameRate,
                             position: positionSnapshot,
+                            savedPlacement: placementSnapshot,
                             scalePreset: scalePresetSnapshot,
                             displayName: displayName,
                             serialNum: serialNum
@@ -510,6 +602,7 @@ extension AppController {
             codec: captureCodec,
             qualityPreset: channel.qualityPreset,
             maxBitrateMbps: channel.maxBitrateMbps,
+            colorProfileMode: channel.colorProfileMode,
             keyframeRequestIDProvider: isDryRun ? nil : { [weak self] in
                 guard let bridge = self?.bridge else { return 0 }
                 return dm_bridge_keyframe_request_id_for_link(bridge, channel.linkID)
@@ -554,8 +647,12 @@ extension AppController {
             channel.captureRecoveryTask = nil
             channel.captureRetryCount = 0
             channel.capture = pipeline
+            channel.effectiveColorSpace = pipeline.activeColorSpace
             channel.activeCaptureFrameRate = captureFrameRate
             channel.captureError = nil
+            if let bridge, channel.linkID > 0 {
+                _ = dm_bridge_send_color_profile_ack_for_link(bridge, channel.linkID, pipeline.activeColorSpace.rawValue)
+            }
             pipeline.requestKeyframe()
             NSLog("DeskMate: [link %llu] capture started on display %u (%@) at %dx%d@%.2f %@",
                   channel.linkID, displaySession.info.displayID, displaySession.info.summary,

@@ -39,6 +39,7 @@ struct BridgeSnapshot: Decodable {
     let activeLinkCount: Int
     let links: [BridgeLinkSnapshot]
     let blockedDevices: [String]
+    let pendingConnectDevices: [ScannedUsbDevice]?
     let manuallyDisconnectedIds: [String]?
     let manuallyDisconnectedNames: [String]?
     let passivelyDisconnectedIds: [String]?
@@ -96,6 +97,8 @@ final class DeviceChannel {
     var removedFromBridge: Bool = false
 
     var position: DisplayPosition
+    var savedPlacement: SavedDisplayPlacement? = nil
+    var lastAppliedOrigin: CGPoint? = nil
     var scalePreset: DisplayScalePreset = .standard
     var workMode: Int32 = 1 // 1=ExtendedDisplay, 2=KeyboardTrackpad, 3=MirrorDisplay
     var mirrorSourceDisplayID: UInt32? = nil
@@ -105,6 +108,13 @@ final class DeviceChannel {
     var qualityPreset: StreamQualityPreset = .standard
     var maxBitrateMbps: Int = 0
     var lastQualityRevision: UInt64 = 0
+    var colorProfileMode: ColorProfileMode = .auto
+    var effectiveColorSpace: EffectiveColorSpace = .bt709
+    var lastColorProfileRevision: UInt64 = 0
+    var micEnabled: Bool = false
+    var micMuted: Bool = false
+    var micPermissionDenied: Bool = false
+    var micRmsLevel: Float = 0.0
     var virtualSerial: UInt32 = 0
     var manualDisplayID: UInt32? = nil
     var displaySession: DisplaySession? = nil

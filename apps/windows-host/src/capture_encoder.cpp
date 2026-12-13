@@ -457,6 +457,10 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     return dropped_frames_.load(std::memory_order_relaxed);
   }
 
+  [[nodiscard]] EffectiveColorSpace effective_color_space() const override {
+    return effective_color_space_.load(std::memory_order_acquire);
+  }
+
   [[nodiscard]] std::string status_summary() const override {
     std::lock_guard lock(name_mutex_);
     std::string out = encoder_name_ + capture_color_tag_;
@@ -1232,20 +1236,36 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     apply_long_gop(
         static_cast<int>(std::lround(std::max(1.0, options_.refresh_hz))));
 
+    const bool source_wide_gamut =
+        advanced_color_enabled_ ||
+        output_color_space_ != DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+    EffectiveColorSpace resolved_color = resolve_effective_color_space(
+        options_.color_profile_mode, source_wide_gamut);
+    const bool want_display_p3 =
+        (resolved_color == EffectiveColorSpace::DisplayP3);
+    bool p3_accepted = want_display_p3;
+
     double chosen_fps = std::max(1.0, options_.refresh_hz);
     HRESULT out_hr = E_FAIL;
     HRESULT in_hr = E_FAIL;
     bool configured = try_configure_mft_types(
         encoder_.Get(), options_.width, options_.height, options_.refresh_hz,
-        options_.hevc, bitrate, chosen_fps, out_hr, in_hr);
+        options_.hevc, bitrate, chosen_fps, out_hr, in_hr, want_display_p3,
+        &p3_accepted);
     if (!configured && d3d11_encoder_aware_.load(std::memory_order_acquire)) {
       (void)encoder_->ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, 0);
       d3d11_encoder_aware_.store(false, std::memory_order_release);
       capture_gpu_enabled_.store(false, std::memory_order_release);
+      p3_accepted = want_display_p3;
       configured = try_configure_mft_types(
           encoder_.Get(), options_.width, options_.height, options_.refresh_hz,
-          options_.hevc, bitrate, chosen_fps, out_hr, in_hr);
+          options_.hevc, bitrate, chosen_fps, out_hr, in_hr, want_display_p3,
+          &p3_accepted);
     }
+    if (want_display_p3 && !p3_accepted) {
+      resolved_color = EffectiveColorSpace::Bt709;
+    }
+    effective_color_space_.store(resolved_color, std::memory_order_release);
     if (!configured) {
       if (FAILED(out_hr)) {
         return abort_activate(mft_name +
@@ -2873,7 +2893,7 @@ cbuffer PreprocessParams : register(b0) {
   float dst_height;
   float upright_width;
   float upright_height;
-  float pad;
+  uint target_p3;
 };
 struct VSOut { float4 pos : SV_Position; };
 VSOut main_vs(uint id : SV_VertexID) {
@@ -2933,20 +2953,41 @@ float3 bt2020_to_bt709(float3 c) {
      -0.0181508 * c.r - 0.1005789 * c.g + 1.1187297 * c.b);
 }
 
+float3 bt2020_to_display_p3(float3 c) {
+  return float3(
+      1.34357825 * c.r - 0.28217967 * c.g - 0.06139858 * c.b,
+     -0.06529745 * c.r + 1.07578792 * c.g - 0.01049046 * c.b,
+      0.00282179 * c.r - 0.01959849 * c.g + 1.01677671 * c.b);
+}
+
+float3 bt709_to_display_p3(float3 c) {
+  return float3(
+      0.82246197 * c.r + 0.17753803 * c.g,
+      0.03319420 * c.r + 0.96680580 * c.g,
+      0.01708263 * c.r + 0.07239744 * c.g + 0.91051993 * c.b);
+}
+
 float3 sample_linear_rgb(int2 upright_px) {
   float3 c = srcTex.Load(int3(map_upright_to_src(upright_px), 0)).rgb;
   if (transfer_mode == 1u) {
-    return max(c * sdr_scale, 0.0);
+    float3 lin = c * sdr_scale;
+    return max((target_p3 == 1u) ? bt709_to_display_p3(lin) : lin, 0.0);
   }
   if (transfer_mode == 2u) {
-    return max(bt2020_to_bt709(pq_to_linear_norm(c)) * sdr_scale, 0.0);
+    float3 lin2020 = pq_to_linear_norm(c) * sdr_scale;
+    float3 mapped = (target_p3 == 1u) ? bt2020_to_display_p3(lin2020)
+                                      : bt2020_to_bt709(lin2020);
+    return max(mapped, 0.0);
   }
   if (transfer_mode == 3u) {
     float3 lin2020 = pow(max(saturate(c), 1e-6), 2.2);
     lin2020 = (c > 0.0) ? lin2020 : float3(0.0, 0.0, 0.0);
-    return max(bt2020_to_bt709(lin2020), 0.0);
+    float3 mapped = (target_p3 == 1u) ? bt2020_to_display_p3(lin2020)
+                                      : bt2020_to_bt709(lin2020);
+    return max(mapped, 0.0);
   }
-  return srgb_to_linear(c);
+  float3 srgb_lin = srgb_to_linear(c);
+  return (target_p3 == 1u) ? max(bt709_to_display_p3(srgb_lin), 0.0) : srgb_lin;
 }
 
 float lanczos2(float x) {
@@ -2977,7 +3018,7 @@ float3 tonemap_hdr(float3 rgb) {
 }
 
 float4 main_ps(VSOut i) : SV_Target {
-  if (use_lanczos == 0u && transfer_mode == 0u) {
+  if (use_lanczos == 0u && transfer_mode == 0u && target_p3 == 0u) {
     int2 px = int2(floor(i.pos.xy));
     return float4(saturate(srcTex.Load(int3(map_upright_to_src(px), 0)).rgb), 1.0);
   }
@@ -3119,8 +3160,11 @@ float4 main_ps(VSOut i) : SV_Target {
       float dst_height;
       float upright_width;
       float upright_height;
-      float pad;
+      UINT target_p3;
     };
+    const bool target_display_p3 =
+        (effective_color_space_.load(std::memory_order_acquire) ==
+         EffectiveColorSpace::DisplayP3);
     D3D11_MAPPED_SUBRESOURCE mapped{};
     if (SUCCEEDED(device_context_->Map(preprocess_cb_.Get(), 0,
                                        D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
@@ -3136,7 +3180,7 @@ float4 main_ps(VSOut i) : SV_Target {
       cb->dst_height = static_cast<float>(output_height_);
       cb->upright_width = static_cast<float>(upright_desc.Width);
       cb->upright_height = static_cast<float>(upright_desc.Height);
-      cb->pad = 0.0F;
+      cb->target_p3 = target_display_p3 ? 1U : 0U;
       device_context_->Unmap(preprocess_cb_.Get(), 0);
     }
 
@@ -3204,8 +3248,12 @@ float4 main_ps(VSOut i) : SV_Target {
     }
 
     if (!gpu_processor_failed_ && ensure_processor(upright_desc)) {
+      const bool target_display_p3 =
+          (effective_color_space_.load(std::memory_order_acquire) ==
+           EffectiveColorSpace::DisplayP3);
       const bool fast_copy =
-          !is_rotated && transfer_mode == CaptureTransferMode::SdrSrgb &&
+          !is_rotated && !target_display_p3 &&
+          transfer_mode == CaptureTransferMode::SdrSrgb &&
           desc_out.Format == DXGI_FORMAT_B8G8R8A8_UNORM &&
           upright_desc.Width == output_width_ &&
           upright_desc.Height == output_height_;
@@ -3462,18 +3510,22 @@ float4 main_ps(VSOut i) : SV_Target {
     const bool apply_tonemap = should_apply_hdr_tonemap(
         transfer_mode, static_cast<std::uint32_t>(output_color_space_),
         advanced_color_enabled_, sdr_white_nits_);
+    const bool target_display_p3 =
+        (effective_color_space_.load(std::memory_order_acquire) ==
+         EffectiveColorSpace::DisplayP3);
     if (desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT) {
       convert_scrgb_fp16_to_nv12_bt709_limited(
           static_cast<const std::uint8_t*>(mapped.pData),
           static_cast<int>(mapped.RowPitch), static_cast<int>(desc.Width),
           static_cast<int>(desc.Height), options_.width, options_.height,
-          sdr_white_nits_, apply_tonemap, last_nv12_);
+          sdr_white_nits_, apply_tonemap, last_nv12_, target_display_p3);
     } else if (desc.Format == DXGI_FORMAT_R10G10B10A2_UNORM) {
       convert_r10g10b10a2_to_nv12_bt709_limited(
           static_cast<const std::uint8_t*>(mapped.pData),
           static_cast<int>(mapped.RowPitch), static_cast<int>(desc.Width),
           static_cast<int>(desc.Height), options_.width, options_.height,
-          transfer_mode, sdr_white_nits_, apply_tonemap, last_nv12_);
+          transfer_mode, sdr_white_nits_, apply_tonemap, last_nv12_,
+          target_display_p3);
     } else {
       convert_bgra_to_nv12_bt709_limited(
           static_cast<const std::uint8_t*>(mapped.pData),
@@ -4141,6 +4193,8 @@ float4 main_ps(VSOut i) : SV_Target {
       DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709};
   float sdr_white_nits_{80.0F};
   bool advanced_color_enabled_{false};
+  std::atomic<EffectiveColorSpace> effective_color_space_{
+      EffectiveColorSpace::Bt709};
   std::chrono::steady_clock::time_point last_color_poll_{};
   ComPtr<ID3D11VideoDevice> video_device_;
   ComPtr<ID3D11VideoContext> video_context_;

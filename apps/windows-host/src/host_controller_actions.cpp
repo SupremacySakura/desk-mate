@@ -247,6 +247,124 @@ void HostController::set_audio_mute_host(bool muted) {
   sync_audio_capture();
 }
 
+void HostController::refresh_virtual_mic_driver() {
+  const auto status = VirtualMicOutput::probe_vbcable();
+  {
+    std::lock_guard lock(mutex_);
+    vbcable_installed_ = status.installed;
+    vbcable_device_name_ = status.device_name;
+    vbcable_status_detail_ = status.detail;
+  }
+  if (status.installed) {
+    append_log("[mic] 检测到虚拟麦克风驱动: " + status.device_name);
+  } else {
+    append_log("[mic] 未检测到 VB-Cable (CABLE Input)");
+  }
+}
+
+void HostController::toggle_link_mic(std::uint64_t link_id) {
+  std::shared_ptr<LinkChannel> target;
+  std::shared_ptr<LinkChannel> previous;
+  bool currently_enabled = false;
+  bool has_driver = false;
+  {
+    std::lock_guard lock(mutex_);
+    auto it = channels_.find(link_id);
+    if (it == channels_.end()) {
+      return;
+    }
+    target = it->second;
+    currently_enabled = target->mic_enabled.load(std::memory_order_acquire);
+    has_driver = vbcable_installed_;
+    const std::uint64_t prev_id =
+        active_mic_link_id_.load(std::memory_order_acquire);
+    if (prev_id != 0 && prev_id != link_id) {
+      if (auto pit = channels_.find(prev_id); pit != channels_.end()) {
+        previous = pit->second;
+      }
+    }
+  }
+  if (target == nullptr || target->session == nullptr) {
+    return;
+  }
+
+  if (currently_enabled) {
+    target->mic_enabled.store(false, std::memory_order_release);
+    target->mic_muted.store(false, std::memory_order_release);
+    target->mic_rms_level.store(0.0F, std::memory_order_release);
+    if (active_mic_link_id_.load(std::memory_order_acquire) == link_id) {
+      active_mic_link_id_.store(0, std::memory_order_release);
+      virtual_mic_.stop();
+    }
+    deskmate::protocol::MicControlMessage stop_msg{};
+    stop_msg.command = deskmate::protocol::MicControlCommand::Stop;
+    (void)target->session->send_mic_control(stop_msg);
+    {
+      std::lock_guard wlock(target->wake_mutex);
+      target->wakeup = true;
+    }
+    wake_channel(target);
+    append_log("[link " + std::to_string(link_id) + "] 已关闭设备麦克风");
+    return;
+  }
+
+  if (!has_driver) {
+    refresh_virtual_mic_driver();
+    {
+      std::lock_guard lock(mutex_);
+      has_driver = vbcable_installed_;
+    }
+  }
+  if (!has_driver) {
+    show_clipboard_toast(
+        "未检测到 VB-Cable 驱动，请前往「设置 → 环境与驱动」安装后重试", true);
+    append_log("[mic] 开启失败：未检测到 VB-Cable (CABLE Input)");
+    return;
+  }
+
+  if (previous != nullptr) {
+    previous->mic_enabled.store(false, std::memory_order_release);
+    previous->mic_muted.store(false, std::memory_order_release);
+    previous->mic_rms_level.store(0.0F, std::memory_order_release);
+    if (previous->session != nullptr) {
+      deskmate::protocol::MicControlMessage stop_prev{};
+      stop_prev.command = deskmate::protocol::MicControlCommand::Stop;
+      (void)previous->session->send_mic_control(stop_prev);
+      {
+        std::lock_guard wlock(previous->wake_mutex);
+        previous->wakeup = true;
+      }
+      wake_channel(previous);
+    }
+  }
+
+  std::string start_err;
+  if (!virtual_mic_.start(&start_err)) {
+    show_clipboard_toast(
+        start_err.empty() ? "启动 VB-Cable 虚拟麦克风失败" : start_err, true);
+    append_log("[mic] 启动 VB-Cable 失败: " + start_err);
+    return;
+  }
+
+  active_mic_link_id_.store(link_id, std::memory_order_release);
+  target->mic_enabled.store(true, std::memory_order_release);
+  target->mic_muted.store(false, std::memory_order_release);
+  target->mic_rms_level.store(0.0F, std::memory_order_release);
+  deskmate::protocol::MicControlMessage start_msg{};
+  start_msg.command = deskmate::protocol::MicControlCommand::Start;
+  start_msg.sample_rate_hz = deskmate::protocol::kDefaultMicSampleRateHz;
+  start_msg.channels = deskmate::protocol::kDefaultMicChannels;
+  start_msg.flags = deskmate::protocol::kMicControlFlagAecNsEnabled;
+  (void)target->session->send_mic_control(start_msg);
+  {
+    std::lock_guard wlock(target->wake_mutex);
+    target->wakeup = true;
+  }
+  wake_channel(target);
+  append_log("[link " + std::to_string(link_id) +
+             "] 已开启设备麦克风 -> " + virtual_mic_.active_device_name());
+}
+
 void HostController::set_touch_input_mode(TouchInputMode mode) {
   std::lock_guard lock(mutex_);
   touch_mode_ = mode;
@@ -302,8 +420,12 @@ void HostController::set_default_position(DisplayPosition pos) {
       auto it = channels_.find(selected_link_id_);
       if (it != channels_.end()) {
         it->second->position = pos;
+        it->second->saved_placement.reset();
         if (!it->second->device_id.empty()) {
-          store_.set_preferred_position(it->second->device_id, pos);
+          store_.set_preferred_position(it->second->device_id, pos,
+                                        it->second->identity.serial);
+          store_.set_preferred_placement(it->second->device_id, std::nullopt,
+                                         it->second->identity.serial);
         }
       }
     }
@@ -366,9 +488,13 @@ void HostController::set_link_position(std::uint64_t link_id,
     auto it = channels_.find(link_id);
     if (it != channels_.end()) {
       it->second->position = pos;
+      it->second->saved_placement.reset();
       selected_link_id_ = link_id;
       if (!it->second->device_id.empty()) {
-        store_.set_preferred_position(it->second->device_id, pos);
+        store_.set_preferred_position(it->second->device_id, pos,
+                                      it->second->identity.serial);
+        store_.set_preferred_placement(it->second->device_id, std::nullopt,
+                                       it->second->identity.serial);
       }
     } else {
       default_position_ = pos;
@@ -399,6 +525,12 @@ void HostController::set_link_work_mode(std::uint64_t link_id,
   }
   const auto status = ch->session->set_work_mode(mode);
   if (status == deskmate::protocol::SessionCommandStatus::Ok) {
+    if (ch->injector != nullptr) {
+      std::lock_guard ilock(ch->injector_mutex);
+      ch->injector->set_drawing_tablet_mode(
+          mode == deskmate::protocol::WorkMode::DrawingTablet);
+      ch->injector->reset();
+    }
     ch->capture_dirty.store(true, std::memory_order_release);
     {
       std::lock_guard wlock(ch->wake_mutex);
@@ -569,6 +701,11 @@ void HostController::apply_display_layout(
   if (placements.empty()) {
     return;
   }
+  {
+    std::lock_guard lock(mutex_);
+    suppress_layout_capture_until_ =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
+  }
   if (!apply_monitor_layout(placements)) {
     append_log("[topology] 应用多屏拓扑布局失败");
     return;
@@ -576,6 +713,33 @@ void HostController::apply_display_layout(
 
   std::lock_guard lock(mutex_);
   refresh_monitors_locked();
+
+  std::vector<TopologyDisplayItem> all_items;
+  all_items.reserve(monitors_.size());
+  for (const auto& m : monitors_) {
+    TopologyDisplayItem item;
+    item.id = m.display_id;
+    item.handle = m.handle;
+    item.device_name = m.name;
+    item.anchor_key = make_monitor_anchor_key(
+        m.primary, m.adapter_low, m.adapter_high, m.target_id, m.name);
+    item.x = static_cast<double>(m.left);
+    item.y = static_cast<double>(m.top);
+    item.width = static_cast<double>(m.width);
+    item.height = static_cast<double>(m.height);
+    item.is_primary = m.primary;
+    item.is_virtual = m.is_virtual;
+    for (const auto& [id, ch] : channels_) {
+      (void)id;
+      if (ch->monitor_handle == m.handle ||
+          (!ch->monitor_device_name.empty() &&
+           ch->monitor_device_name == m.name)) {
+        item.is_deskmate_virtual = true;
+        break;
+      }
+    }
+    all_items.push_back(std::move(item));
+  }
 
   const MonitorInfo* primary = nullptr;
   for (const auto& m : monitors_) {
@@ -597,15 +761,23 @@ void HostController::apply_display_layout(
 
     for (auto& [id, ch] : channels_) {
       (void)id;
+      if (ch->capture_work_mode ==
+              deskmate::protocol::WorkMode::MirrorDisplay ||
+          ch->capture_work_mode ==
+              deskmate::protocol::WorkMode::DrawingTablet) {
+        continue;
+      }
       const MonitorInfo* matched = find_monitor_by_identity(
           monitors_, ch->monitor_adapter_low, ch->monitor_adapter_high,
           ch->monitor_target_id, ch->monitor_device_name, ch->monitor_handle);
       if (matched != nullptr) {
         ch->monitor_handle = matched->handle;
         ch->monitor_device_name = matched->name;
+        ch->monitor_display_id = matched->display_id;
         ch->monitor_adapter_low = matched->adapter_low;
         ch->monitor_adapter_high = matched->adapter_high;
         ch->monitor_target_id = matched->target_id;
+        ch->last_applied_origin = {matched->left, matched->top};
         if (ch->injector != nullptr) {
           std::lock_guard ilock(ch->injector_mutex);
           ch->injector->set_target(InjectorTarget{
@@ -619,8 +791,16 @@ void HostController::apply_display_layout(
         const int code = infer_cardinal_position_code(p_item, t_item);
         const auto pos = static_cast<DisplayPosition>(std::clamp(code, 0, 3));
         ch->position = pos;
+        const auto captured =
+            capture_display_placement(all_items, matched->display_id);
+        ch->saved_placement = captured;
         if (!ch->device_id.empty()) {
-          store_.set_preferred_position(ch->device_id, pos);
+          store_.set_preferred_position(ch->device_id, pos,
+                                        ch->identity.serial);
+          if (captured.has_value()) {
+            store_.set_preferred_placement(ch->device_id, captured,
+                                           ch->identity.serial);
+          }
         }
       }
     }
@@ -638,10 +818,50 @@ void HostController::refresh_displays() {
     std::uint32_t height;
   };
   std::vector<TabletTargetUpdate> tablet_updates;
+  bool need_ccd_reapply = false;
   {
     std::lock_guard lock(mutex_);
     monitors_ = std::move(monitors);
+    const auto now = std::chrono::steady_clock::now();
+    const bool sleeping = system_sleeping_.load(std::memory_order_acquire);
+    const bool allow_external_capture =
+        !sleeping && now >= suppress_layout_capture_until_;
+    const bool in_verify_window =
+        !sleeping && now < layout_verify_until_ && !layout_reapply_attempted_;
     const bool has_phys = has_physical_monitor_locked();
+
+    std::vector<TopologyDisplayItem> all_items;
+    auto ensure_all_items = [&]() {
+      if (!all_items.empty()) {
+        return;
+      }
+      all_items.reserve(monitors_.size());
+      for (const auto& m : monitors_) {
+        TopologyDisplayItem item;
+        item.id = m.display_id;
+        item.handle = m.handle;
+        item.device_name = m.name;
+        item.anchor_key = make_monitor_anchor_key(
+            m.primary, m.adapter_low, m.adapter_high, m.target_id, m.name);
+        item.x = static_cast<double>(m.left);
+        item.y = static_cast<double>(m.top);
+        item.width = static_cast<double>(m.width);
+        item.height = static_cast<double>(m.height);
+        item.is_primary = m.primary;
+        item.is_virtual = m.is_virtual;
+        for (const auto& [cid, cch] : channels_) {
+          (void)cid;
+          if (cch->monitor_handle == m.handle ||
+              (!cch->monitor_device_name.empty() &&
+               cch->monitor_device_name == m.name)) {
+            item.is_deskmate_virtual = true;
+            break;
+          }
+        }
+        all_items.push_back(std::move(item));
+      }
+    };
+
     for (auto& [id, ch] : channels_) {
       (void)id;
       if (ch->session == nullptr) {
@@ -692,6 +912,32 @@ void HostController::refresh_displays() {
         ch->monitor_adapter_high = matched->adapter_high;
         ch->monitor_target_id = matched->target_id;
       }
+      if (!mirror_or_tablet && !matched->primary &&
+          ch->last_applied_origin.has_value()) {
+        const int dx = std::abs(matched->left - ch->last_applied_origin->first);
+        const int dy = std::abs(matched->top - ch->last_applied_origin->second);
+        if (in_verify_window && (dx > 4 || dy > 4)) {
+          need_ccd_reapply = true;
+          layout_reapply_attempted_ = true;
+        } else if (allow_external_capture && (dx > 2 || dy > 2)) {
+          ensure_all_items();
+          if (const auto captured =
+                  capture_display_placement(all_items, matched->display_id);
+              captured.has_value()) {
+            const auto pos = static_cast<DisplayPosition>(
+                std::clamp(captured->cardinal_fallback, 0, 3));
+            ch->position = pos;
+            ch->saved_placement = captured;
+            ch->last_applied_origin = {matched->left, matched->top};
+            if (!ch->device_id.empty()) {
+              store_.set_preferred_position(ch->device_id, pos,
+                                            ch->identity.serial);
+              store_.set_preferred_placement(ch->device_id, captured,
+                                             ch->identity.serial);
+            }
+          }
+        }
+      }
       if (wm == deskmate::protocol::WorkMode::DrawingTablet && size_changed) {
         const std::uint32_t next_w =
             static_cast<std::uint32_t>(std::max(0, matched->width));
@@ -702,6 +948,10 @@ void HostController::refresh_displays() {
         }
       }
     }
+  }
+  if (need_ccd_reapply) {
+    append_log("[topology] 检测到系统显示配置偏移，重新校准虚拟屏排列");
+    rearrange_monitors();
   }
   for (const auto& update : tablet_updates) {
     update.ch->session->send_tablet_target_info(update.width, update.height);
@@ -785,6 +1035,16 @@ void HostController::set_auto_start_service(bool enabled) {
   auto_start_service_ = enabled;
   store_.prefs().auto_start_service = enabled;
   store_.save();
+}
+
+void HostController::set_auto_connect_on_plug(bool enabled) {
+  {
+    std::lock_guard lock(mutex_);
+    auto_connect_on_plug_.store(enabled, std::memory_order_release);
+    store_.prefs().auto_connect_on_plug = enabled;
+    store_.save();
+  }
+  notify_device_change();
 }
 
 void HostController::bind_winusb_driver() {
@@ -1034,17 +1294,61 @@ void HostController::set_device_allowed(const std::string& device_id,
   discovery_cv_.notify_one();
 }
 
+void HostController::set_device_manual_connect_only(
+    const std::string& device_id, bool manual_only) {
+  if (device_id.empty()) {
+    return;
+  }
+  {
+    std::lock_guard lock(mutex_);
+    store_.set_manual_connect_only(device_id, manual_only);
+    if (!manual_only) {
+      manual_connect_allow_until_.erase(device_id);
+    }
+  }
+  notify_device_change();
+}
+
+void HostController::connect_pending_device(const std::string& device_id) {
+  if (device_id.empty()) {
+    return;
+  }
+  bool running_now = false;
+  {
+    std::lock_guard lock(mutex_);
+    running_now = service_running_;
+    manual_connect_allow_until_[device_id] =
+        std::chrono::steady_clock::now() + std::chrono::seconds(20);
+    manually_disconnected_ids_.erase(device_id);
+    manually_disconnected_names_.erase(device_id);
+    passively_disconnected_reasons_.erase(device_id);
+    driver_missing_ = false;
+    driver_hint_.clear();
+  }
+  if (!running_now) {
+    start_service_internal();
+    return;
+  }
+  if (discovery_ != nullptr) {
+    discovery_->clear_cooldowns();
+  }
+  append_log("[service] 手动连接待接入设备: " + device_id);
+  notify_device_change();
+}
+
 void HostController::set_device_preferred_position(
     const std::string& device_id, std::optional<DisplayPosition> pos) {
   bool moved = false;
   {
     std::lock_guard lock(mutex_);
     store_.set_preferred_position(device_id, pos);
+    store_.set_preferred_placement(device_id, std::nullopt);
     if (pos.has_value()) {
       for (auto& [id, ch] : channels_) {
         (void)id;
         if (ch->device_id == device_id) {
           ch->position = *pos;
+          ch->saved_placement.reset();
           moved = true;
         }
       }
@@ -1084,6 +1388,7 @@ void HostController::remove_device(const std::string& device_id) {
         to_disconnect.push_back(ch);
       }
     }
+    manual_connect_allow_until_.erase(device_id);
     manually_disconnected_ids_.erase(device_id);
     manually_disconnected_names_.erase(device_id);
     passively_disconnected_reasons_.erase(device_id);
@@ -1154,6 +1459,17 @@ void HostController::handle_host_event(deskmate::protocol::HostEvent event) {
     }
     notify_device_change();
     stop_audio_capture();
+    active_mic_link_id_.store(0, std::memory_order_release);
+    virtual_mic_.stop();
+    {
+      std::lock_guard lock(mutex_);
+      for (auto& [id, ch] : channels_) {
+        (void)id;
+        ch->mic_enabled.store(false, std::memory_order_release);
+        ch->mic_muted.store(false, std::memory_order_release);
+        ch->mic_rms_level.store(0.0F, std::memory_order_release);
+      }
+    }
   }
   std::vector<std::shared_ptr<LinkChannel>> list;
   {
@@ -1166,6 +1482,10 @@ void HostController::handle_host_event(deskmate::protocol::HostEvent event) {
   for (auto& ch : list) {
     (void)ch->session->handle_host_event(event);
     if (event == deskmate::protocol::HostEvent::WillSleep) {
+      if (ch->injector != nullptr) {
+        std::lock_guard ilock(ch->injector_mutex);
+        ch->injector->reset();
+      }
       ch->capture_dirty.store(true, std::memory_order_release);
       request_capture_sync(ch, true);
     }

@@ -12,6 +12,7 @@ set(DESKMATE_CORE "${DESKMATE_ROOT}/core")
 add_library(deskmate_device SHARED
     napi_init.cpp
     audio_player.cpp
+    mic_capturer.cpp
     device_engine.cpp
     fd_byte_io.cpp
     video_decoder.cpp

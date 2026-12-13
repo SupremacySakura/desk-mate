@@ -158,6 +158,29 @@ class LinkSession {
   [[nodiscard]] virtual std::uint64_t stream_quality_revision() const {
     return 0;
   }
+  [[nodiscard]] virtual deskmate::protocol::ColorProfileMessage color_profile()
+      const {
+    return {};
+  }
+  [[nodiscard]] virtual std::uint64_t color_profile_revision() const {
+    return 0;
+  }
+  virtual void send_color_profile_ack(
+      deskmate::protocol::ColorProfileMode effective_mode) {
+    (void)effective_mode;
+  }
+  virtual bool send_mic_control(deskmate::protocol::MicControlMessage msg) {
+    (void)msg;
+    return false;
+  }
+  [[nodiscard]] virtual std::vector<deskmate::protocol::MicControlMessage>
+  take_mic_control_messages() {
+    return {};
+  }
+  [[nodiscard]] virtual std::vector<deskmate::protocol::ReceivedAudioFrame>
+  take_uplink_audio_frames() {
+    return {};
+  }
   [[nodiscard]] virtual bool request_resolution_reconfigure(
       std::uint16_t width, std::uint16_t height, std::uint16_t refresh_hz) {
     (void)width;

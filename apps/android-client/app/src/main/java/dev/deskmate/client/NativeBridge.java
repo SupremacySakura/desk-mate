@@ -52,6 +52,8 @@ final class NativeBridge {
     static native boolean setStreamQuality(long handle, int preset,
                                            int maxBitrateMbps);
 
+    static native boolean setColorProfile(long handle, int colorMode);
+
     static native boolean sendInput(long handle, int kind, int pointerId,
                                     int flags, float x, float y, float dx,
                                     float dy, int keycode);
@@ -76,6 +78,16 @@ final class NativeBridge {
     static native void setClipboardListener(long handle, ClipboardListener listener);
 
     static native int sendClipboardUtf8(long handle, byte[] utf8Bytes);
+
+    static native boolean setMicCaptureGate(long handle, boolean active,
+                                            long sessionGen, long requestGen);
+
+    static native boolean sendUplinkMicPcm(long handle, byte[] pcmBytes,
+                                           int length, int sampleRateHz,
+                                           int channels, int flags);
+
+    static native boolean sendMicControl(long handle, int command, int flags,
+                                         int sampleRateHz, int channels);
 
     static native void touch(long handle, int action, int pointerId, float x,
                              float y);

@@ -756,12 +756,15 @@ void discovery_main(DMBridge *bridge) {
     }
 
     std::vector<std::string> blocked_names;
+    std::vector<PendingConnectDevice> pending_devices;
     std::vector<std::string> manual_ids;
     std::vector<std::string> manual_names;
     std::vector<std::string> passive_ids;
     std::vector<std::string> passive_names;
     std::string passive_error;
     std::unordered_set<std::string> seen_ids = connected_ids;
+    const auto scan_now = std::chrono::steady_clock::now();
+    const bool auto_connect_enabled = bridge->auto_connect_on_plug.load();
     for (const auto &link : current_standby) {
       std::lock_guard snap_lock(link->snapshot_mutex);
       if (link->active_device_valid) {
@@ -847,6 +850,50 @@ void discovery_main(DMBridge *bridge) {
         continue;
       }
       if (!identity.id.empty() && connected_ids.count(identity.id) > 0) {
+        continue;
+      }
+      bool hold_pending = false;
+      {
+        std::lock_guard policy_lock(bridge->device_policy_mutex);
+        for (auto it = bridge->manual_connect_allow_until.begin();
+             it != bridge->manual_connect_allow_until.end();) {
+          if (scan_now >= it->second) {
+            it = bridge->manual_connect_allow_until.erase(it);
+          } else {
+            ++it;
+          }
+        }
+        const bool device_manual_only =
+            !identity.id.empty() &&
+            bridge->manual_connect_device_ids.count(identity.id) > 0;
+        auto has_grant_key = [&](const std::string &key) {
+          if (key.empty()) {
+            return false;
+          }
+          auto git = bridge->manual_connect_allow_until.find(key);
+          return git != bridge->manual_connect_allow_until.end() &&
+                 scan_now < git->second;
+        };
+        const bool has_active_grant =
+            has_grant_key("*") || has_grant_key(identity.id) ||
+            (!identity.port_path.empty() &&
+             has_grant_key("port:" + identity.port_path));
+        hold_pending = should_hold_device_pending(
+            auto_connect_enabled, device_manual_only, has_active_grant);
+        if (!hold_pending && has_active_grant && !identity.port_path.empty()) {
+          bridge->manual_connect_allow_until["port:" + identity.port_path] =
+              scan_now + kExpectedIdentityTtl;
+        }
+      }
+      if (hold_pending) {
+        PendingConnectDevice pending;
+        pending.id = identity.id;
+        pending.name = identity.name.empty() ? identity.id : identity.name;
+        pending.manufacturer = identity.manufacturer;
+        pending.serial = identity.serial;
+        pending.port_path = identity.port_path;
+        pending.in_accessory_mode = accessory;
+        pending_devices.push_back(std::move(pending));
         continue;
       }
       {
@@ -1026,6 +1073,7 @@ void discovery_main(DMBridge *bridge) {
       bridge->blocked_device_name =
           blocked_names.empty() ? "" : blocked_names.front();
       bridge->blocked_device_names = std::move(blocked_names);
+      bridge->pending_connect_devices = std::move(pending_devices);
       bridge->manually_disconnected_device_ids = std::move(manual_ids);
       bridge->manually_disconnected_device_names = std::move(manual_names);
       bridge->passively_disconnected_device_ids = std::move(passive_ids);
@@ -1038,6 +1086,7 @@ void discovery_main(DMBridge *bridge) {
       const bool should_reset_wait =
           !current_links.empty() || !current_standby.empty() ||
           saw_mobile_or_accessory || bridge->blocked_device_present ||
+          !bridge->pending_connect_devices.empty() ||
           !bridge->manually_disconnected_device_ids.empty() ||
           bridge->system_sleeping.load();
       if (should_reset_wait) {

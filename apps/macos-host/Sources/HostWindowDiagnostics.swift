@@ -37,6 +37,30 @@ extension HostWindow {
                 .buttonStyle(StudioPrimaryButtonStyle())
             }
 
+            if !state.activeSessions.isEmpty {
+                HStack(spacing: 12) {
+                    Text("生效色彩空间")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(StudioPalette.ink)
+                    Text(state.activeSessions.map { "\($0.deviceName)：\($0.effectiveColorSpaceLabel)" }.joined(separator: "  ·  "))
+                        .font(.system(size: 12))
+                        .foregroundStyle(StudioPalette.inkSecondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Spacer(minLength: 8)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 9)
+                .background(
+                    RoundedRectangle(cornerRadius: StudioPalette.cardRadius, style: .continuous)
+                        .fill(StudioPalette.cardSurface)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: StudioPalette.cardRadius, style: .continuous)
+                        .stroke(StudioPalette.hairline, lineWidth: 1.0)
+                )
+            }
+
             if state.faultKind != "none" && !state.faultTitle.isEmpty {
                 HStack(spacing: 12) {
                     VStack(alignment: .leading, spacing: 2) {

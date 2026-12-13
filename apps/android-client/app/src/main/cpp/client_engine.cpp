@@ -299,6 +299,19 @@ bool ClientEngine::start(int accessory_fd, ANativeWindow* window, int width,
   has_pending_pen_input_.store(false, std::memory_order_release);
   has_pending_touchbar_.store(false, std::memory_order_release);
   has_pending_clipboard_.store(false, std::memory_order_release);
+  has_pending_mic_control_.store(false, std::memory_order_release);
+  has_pending_mic_uplink_.store(false, std::memory_order_release);
+  {
+    std::lock_guard lock(mic_mutex_);
+    mic_control_outbound_queue_.clear();
+    mic_uplink_queue_.clear();
+    mic_requested_ = false;
+    mic_remote_muted_ = false;
+    mic_capture_active_ = false;
+    mic_active_session_gen_ = 0;
+    mic_active_request_gen_ = 0;
+    ++mic_request_gen_;
+  }
   surface_attached_.store(false, std::memory_order_release);
   frames_.store(0, std::memory_order_relaxed);
   frames_received_.store(0, std::memory_order_relaxed);
@@ -407,6 +420,22 @@ void ClientEngine::stop() {
   {
     std::lock_guard lock(io_mutex_);
     io_.reset();
+  }
+  {
+    std::lock_guard lock(mic_mutex_);
+    mic_control_outbound_queue_.clear();
+    mic_uplink_queue_.clear();
+    has_pending_mic_control_.store(false, std::memory_order_release);
+    has_pending_mic_uplink_.store(false, std::memory_order_release);
+    mic_capture_active_ = false;
+    mic_active_session_gen_ = 0;
+    mic_active_request_gen_ = 0;
+    if (mic_requested_ || mic_remote_muted_) {
+      mic_requested_ = false;
+      mic_remote_muted_ = false;
+      ++mic_control_seq_;
+    }
+    ++mic_request_gen_;
   }
   {
     std::lock_guard lock(mutex_);
@@ -568,6 +597,15 @@ bool ClientEngine::set_stream_quality(int preset, int max_bitrate_mbps) {
   return true;
 }
 
+bool ClientEngine::set_color_profile(int color_mode) {
+  const int normalized = (color_mode >= 0 && color_mode <= 2) ? color_mode : 0;
+  desired_color_profile_.store(normalized, std::memory_order_release);
+  pending_color_profile_.store(true, std::memory_order_release);
+  wake_worker();
+  LOGI("requested color profile mode=%d", normalized);
+  return true;
+}
+
 bool ClientEngine::send_input(std::uint8_t kind, std::uint8_t pointer_id,
                               std::uint16_t flags, float x, float y, float dx,
                               float dy, std::uint32_t keycode) {
@@ -708,6 +746,112 @@ ClientEngine::ClipboardSendStatus ClientEngine::send_clipboard_text(
 void ClientEngine::set_clipboard_callback(ClipboardCallback callback) {
   std::lock_guard lock(clipboard_cb_mutex_);
   clipboard_callback_ = std::move(callback);
+}
+
+bool ClientEngine::set_mic_capture_gate(bool active,
+                                        std::uint64_t expected_session_gen,
+                                        std::uint64_t expected_request_gen) {
+  if (!active) {
+    std::lock_guard lock(mic_mutex_);
+    mic_capture_active_ = false;
+    mic_active_session_gen_ = 0;
+    mic_active_request_gen_ = 0;
+    mic_uplink_queue_.clear();
+    has_pending_mic_uplink_.store(false, std::memory_order_release);
+    return true;
+  }
+  if (!running_.load(std::memory_order_acquire)) {
+    return false;
+  }
+  bool is_streaming = false;
+  {
+    std::lock_guard state_lock(mutex_);
+    is_streaming = (state_ == "streaming");
+  }
+  std::lock_guard lock(mic_mutex_);
+  if (!is_streaming || !mic_requested_ || mic_session_gen_ == 0 ||
+      expected_session_gen != mic_session_gen_ ||
+      expected_request_gen != mic_request_gen_) {
+    mic_capture_active_ = false;
+    mic_active_session_gen_ = 0;
+    mic_active_request_gen_ = 0;
+    mic_uplink_queue_.clear();
+    has_pending_mic_uplink_.store(false, std::memory_order_release);
+    return false;
+  }
+  mic_capture_active_ = true;
+  mic_active_session_gen_ = expected_session_gen;
+  mic_active_request_gen_ = expected_request_gen;
+  return true;
+}
+
+bool ClientEngine::send_uplink_mic_pcm(const std::uint8_t* pcm,
+                                       std::size_t bytes,
+                                       std::uint32_t sample_rate_hz,
+                                       std::uint8_t channels,
+                                       std::uint16_t flags) {
+  if (pcm == nullptr || bytes == 0 ||
+      !running_.load(std::memory_order_acquire)) {
+    return false;
+  }
+  deskmate::protocol::AudioFrame frame;
+  frame.codec = deskmate::protocol::AudioCodec::PcmS16Le;
+  frame.channels = channels > 0 ? channels : 1;
+  frame.sample_rate_hz = sample_rate_hz > 0 ? sample_rate_hz : 48000;
+  frame.flags = static_cast<std::uint16_t>(
+      flags | deskmate::protocol::kAudioFlagUplinkMic);
+  frame.data.assign(pcm, pcm + bytes);
+  {
+    std::lock_guard lock(mic_mutex_);
+    if (!mic_capture_active_ || !mic_requested_ || mic_remote_muted_ ||
+        mic_session_gen_ == 0 ||
+        mic_active_session_gen_ != mic_session_gen_ ||
+        mic_active_request_gen_ != mic_request_gen_) {
+      return false;
+    }
+    if (mic_uplink_queue_.size() >= 8) {
+      mic_uplink_queue_.pop_front();
+    }
+    mic_uplink_queue_.push_back(std::move(frame));
+    has_pending_mic_uplink_.store(true, std::memory_order_release);
+  }
+  wake_worker();
+  return true;
+}
+
+bool ClientEngine::send_mic_control(std::uint8_t command, std::uint8_t flags,
+                                    std::uint32_t sample_rate_hz,
+                                    std::uint8_t channels) {
+  if (!running_.load(std::memory_order_acquire)) {
+    return false;
+  }
+  deskmate::protocol::MicControlMessage msg;
+  msg.command = static_cast<deskmate::protocol::MicControlCommand>(command);
+  msg.flags = flags;
+  msg.sample_rate_hz = sample_rate_hz;
+  msg.channels = channels;
+  {
+    std::lock_guard lock(mic_mutex_);
+    if (msg.command == deskmate::protocol::MicControlCommand::StatusReport &&
+        (flags & deskmate::protocol::kMicControlFlagAck) == 0) {
+      mic_requested_ = false;
+      mic_remote_muted_ = false;
+      mic_capture_active_ = false;
+      mic_active_session_gen_ = 0;
+      mic_active_request_gen_ = 0;
+      mic_uplink_queue_.clear();
+      has_pending_mic_uplink_.store(false, std::memory_order_release);
+      ++mic_request_gen_;
+      ++mic_control_seq_;
+    }
+    if (mic_control_outbound_queue_.size() >= 16) {
+      mic_control_outbound_queue_.pop_front();
+    }
+    mic_control_outbound_queue_.push_back(msg);
+    has_pending_mic_control_.store(true, std::memory_order_release);
+  }
+  wake_worker();
+  return true;
 }
 
 void ClientEngine::touch_snapshot(
@@ -859,6 +1003,45 @@ void ClientEngine::flush_clipboard() {
   }
 }
 
+void ClientEngine::flush_mic_control() {
+  std::deque<deskmate::protocol::MicControlMessage> pending;
+  {
+    std::lock_guard lock(mic_mutex_);
+    pending.swap(mic_control_outbound_queue_);
+  }
+  if (pending.empty() || session_ == nullptr) {
+    return;
+  }
+  for (const auto& msg : pending) {
+    (void)session_->send_mic_control(msg);
+  }
+}
+
+void ClientEngine::flush_mic_uplink() {
+  std::deque<deskmate::protocol::AudioFrame> pending;
+  bool allowed = false;
+  {
+    std::lock_guard lock(mic_mutex_);
+    allowed = mic_capture_active_ && mic_requested_ && !mic_remote_muted_ &&
+              mic_session_gen_ != 0 &&
+              mic_active_session_gen_ == mic_session_gen_ &&
+              mic_active_request_gen_ == mic_request_gen_;
+    if (allowed) {
+      pending.swap(mic_uplink_queue_);
+    } else {
+      mic_uplink_queue_.clear();
+    }
+  }
+  if (!allowed || pending.empty() || session_ == nullptr ||
+      session_->state() != deskmate::protocol::SessionState::Streaming) {
+    return;
+  }
+  const std::uint64_t now_us = steady_now_us();
+  for (auto& frame : pending) {
+    (void)session_->send_uplink_audio_frame(frame, now_us);
+  }
+}
+
 bool ClientEngine::ensure_decoder() {
   std::optional<deskmate::protocol::StreamProfile> profile;
   std::uint32_t target_stream_id = 0;
@@ -924,10 +1107,13 @@ bool ClientEngine::ensure_decoder() {
     surface_attached_.store(false, std::memory_order_release);
     return false;
   }
-  // A renegotiation can change codec or resolution; a decoder built for the old
-  // profile must be torn down instead of silently decoding the new bitstream.
+  const int active_color_mode =
+      active_color_profile_.load(std::memory_order_acquire);
+  // A renegotiation can change codec, resolution, or color profile; a decoder
+  // built for the old profile must be torn down instead of silently decoding.
   if (decoder_ != nullptr && decoder_->open() &&
-      decoder_open_profile_ == profile) {
+      decoder_open_profile_ == profile &&
+      decoder_open_color_mode_ == active_color_mode) {
     {
       std::lock_guard lock(mutex_);
       decoder_stream_id_ = target_stream_id;
@@ -949,6 +1135,7 @@ bool ClientEngine::ensure_decoder() {
   config.height = profile->resolution.height;
   config.frame_rate =
       deskmate::protocol::decode_refresh_hz(profile->resolution.refresh_hz);
+  config.color_mode = active_color_mode;
   decoder_ = std::make_unique<VideoDecoder>(
       wake_fd_.load(std::memory_order_acquire));
   std::string error;
@@ -969,6 +1156,7 @@ bool ClientEngine::ensure_decoder() {
     last_error_.clear();
   }
   decoder_open_profile_ = profile;
+  decoder_open_color_mode_ = active_color_mode;
   surface_attached_.store(true, std::memory_order_release);
   return true;
 }
@@ -1197,6 +1385,50 @@ void ClientEngine::drain_clipboard() {
   }
 }
 
+void ClientEngine::drain_mic_control() {
+  if (session_ == nullptr) {
+    return;
+  }
+  auto messages = session_->take_mic_control_messages();
+  if (messages.empty()) {
+    return;
+  }
+  std::lock_guard lock(mic_mutex_);
+  for (const auto& msg : messages) {
+    switch (msg.command) {
+      case deskmate::protocol::MicControlCommand::Start:
+        mic_requested_ = true;
+        mic_remote_muted_ = false;
+        ++mic_request_gen_;
+        ++mic_control_seq_;
+        break;
+      case deskmate::protocol::MicControlCommand::Stop:
+        mic_requested_ = false;
+        mic_remote_muted_ = false;
+        mic_capture_active_ = false;
+        mic_active_session_gen_ = 0;
+        mic_active_request_gen_ = 0;
+        mic_uplink_queue_.clear();
+        has_pending_mic_uplink_.store(false, std::memory_order_release);
+        ++mic_request_gen_;
+        ++mic_control_seq_;
+        break;
+      case deskmate::protocol::MicControlCommand::Mute:
+        mic_remote_muted_ = true;
+        mic_uplink_queue_.clear();
+        has_pending_mic_uplink_.store(false, std::memory_order_release);
+        ++mic_control_seq_;
+        break;
+      case deskmate::protocol::MicControlCommand::Unmute:
+        mic_remote_muted_ = false;
+        ++mic_control_seq_;
+        break;
+      default:
+        break;
+    }
+  }
+}
+
 void ClientEngine::pump_session_step() {
   if (has_pending_input_.exchange(false, std::memory_order_acq_rel)) {
     flush_input();
@@ -1237,11 +1469,37 @@ void ClientEngine::pump_session_step() {
       }
     }
   }
+  if (pending_color_profile_.load(std::memory_order_acquire) &&
+      session_ != nullptr &&
+      session_->state() == deskmate::protocol::SessionState::Streaming) {
+    const bool host_supports_color =
+        (session_->host_capabilities().input_capabilities &
+         deskmate::protocol::kInputCapColorProfile) != 0;
+    if (!host_supports_color) {
+      pending_color_profile_.store(false, std::memory_order_release);
+    } else {
+      deskmate::protocol::ColorProfileMessage msg;
+      msg.flags = 0;
+      msg.color_mode = static_cast<deskmate::protocol::ColorProfileMode>(
+          desired_color_profile_.load(std::memory_order_acquire));
+      msg.reserved = 0;
+      if (session_->send_color_profile(msg) ==
+          deskmate::protocol::SessionCommandStatus::Ok) {
+        pending_color_profile_.store(false, std::memory_order_release);
+      }
+    }
+  }
   if (has_pending_touchbar_.exchange(false, std::memory_order_acq_rel)) {
     flush_touchbar();
   }
   if (has_pending_clipboard_.exchange(false, std::memory_order_acq_rel)) {
     flush_clipboard();
+  }
+  if (has_pending_mic_control_.exchange(false, std::memory_order_acq_rel)) {
+    flush_mic_control();
+  }
+  if (has_pending_mic_uplink_.exchange(false, std::memory_order_acq_rel)) {
+    flush_mic_uplink();
   }
   session_->pump();
   if (decoder_release_.exchange(false, std::memory_order_acq_rel)) {
@@ -1261,6 +1519,7 @@ void ClientEngine::pump_session_step() {
   drain_audio();
   drain_touchbar();
   drain_clipboard();
+  drain_mic_control();
 }
 
 void ClientEngine::worker_main() {
@@ -1343,6 +1602,11 @@ void ClientEngine::worker_main() {
         desired_max_bitrate_mbps_.load(std::memory_order_acquire) != 0) {
       pending_stream_quality_.store(true, std::memory_order_release);
     }
+    last_color_profile_rev_ = 0;
+    active_color_profile_.store(0, std::memory_order_release);
+    if (desired_color_profile_.load(std::memory_order_acquire) != 0) {
+      pending_color_profile_.store(true, std::memory_order_release);
+    }
 
     const bool prefer_hevc = (codec_pref != "h264");
     const std::uint16_t target_hz = static_cast<std::uint16_t>(
@@ -1372,6 +1636,20 @@ void ClientEngine::worker_main() {
       config.capabilities.encoders = {deskmate::protocol::VideoEncoder::Hevc};
     }
 
+    {
+      std::lock_guard mic_lock(mic_mutex_);
+      ++mic_session_gen_;
+      ++mic_request_gen_;
+      mic_requested_ = false;
+      mic_remote_muted_ = false;
+      mic_capture_active_ = false;
+      mic_active_session_gen_ = 0;
+      mic_active_request_gen_ = 0;
+      mic_uplink_queue_.clear();
+      mic_control_outbound_queue_.clear();
+      has_pending_mic_uplink_.store(false, std::memory_order_release);
+      has_pending_mic_control_.store(false, std::memory_order_release);
+    }
     session_ = std::make_unique<deskmate::protocol::DeviceSession>(
         *io_, clock, std::move(config), boundary_.get());
     session_->start();
@@ -1483,6 +1761,15 @@ void ClientEngine::worker_main() {
       const int cur_wm = static_cast<int>(session_->work_mode());
       const std::uint64_t wm_rej = session_->work_mode_rejection_count();
       const bool clip_negotiated = session_->clipboard_sync_negotiated();
+      const std::uint64_t color_rev = session_->color_profile_revision();
+      if (color_rev != last_color_profile_rev_) {
+        last_color_profile_rev_ = color_rev;
+        const int ack_mode = static_cast<int>(session_->color_profile().color_mode);
+        active_color_profile_.store(ack_mode, std::memory_order_release);
+        if (decoder_ != nullptr && decoder_open_color_mode_ != ack_mode) {
+          decoder_dirty_.store(true, std::memory_order_release);
+        }
+      }
       {
         std::lock_guard lock(mutex_);
         work_mode_ = cur_wm;
@@ -1558,6 +1845,8 @@ void ClientEngine::worker_main() {
           !has_pending_pen_input_.load(std::memory_order_acquire) &&
           !has_pending_touchbar_.load(std::memory_order_acquire) &&
           !has_pending_clipboard_.load(std::memory_order_acquire) &&
+          !has_pending_mic_control_.load(std::memory_order_acquire) &&
+          !has_pending_mic_uplink_.load(std::memory_order_acquire) &&
           !reconnect_requested_.load(std::memory_order_acquire) &&
           !stop_requested_.load(std::memory_order_acquire)) {
         pollfd wake_pfd{io_->wake_fd(), POLLIN, 0};
@@ -1575,6 +1864,22 @@ void ClientEngine::worker_main() {
       audio_player_->reset_buffer();
     }
     last_audio_frame_at_ = {};
+    {
+      std::lock_guard lock(mic_mutex_);
+      mic_control_outbound_queue_.clear();
+      mic_uplink_queue_.clear();
+      has_pending_mic_control_.store(false, std::memory_order_release);
+      has_pending_mic_uplink_.store(false, std::memory_order_release);
+      mic_capture_active_ = false;
+      mic_active_session_gen_ = 0;
+      mic_active_request_gen_ = 0;
+      if (mic_requested_ || mic_remote_muted_) {
+        mic_requested_ = false;
+        mic_remote_muted_ = false;
+        ++mic_control_seq_;
+      }
+      ++mic_request_gen_;
+    }
     {
       std::lock_guard lock(mutex_);
       audio_active_ = false;
@@ -1715,6 +2020,10 @@ ClientEngine::Snapshot ClientEngine::snapshot() const {
         desired_quality_preset_.load(std::memory_order_acquire);
     copy.max_bitrate_mbps =
         desired_max_bitrate_mbps_.load(std::memory_order_acquire);
+    copy.color_profile_mode =
+        desired_color_profile_.load(std::memory_order_acquire);
+    copy.active_color_profile =
+        active_color_profile_.load(std::memory_order_acquire);
     copy.host_supports_mirror_display =
         (host_capabilities_.input_capabilities &
          deskmate::protocol::kInputCapMirrorDisplay) != 0;
@@ -1727,7 +2036,13 @@ ClientEngine::Snapshot ClientEngine::snapshot() const {
     copy.host_supports_canvas_native_touch =
         (host_capabilities_.input_capabilities &
          deskmate::protocol::kInputCapCanvasNativeTouch) != 0;
+    copy.host_supports_color_profile =
+        (host_capabilities_.input_capabilities &
+         deskmate::protocol::kInputCapColorProfile) != 0;
     copy.host_supports_clipboard_sync = clipboard_sync_negotiated_;
+    copy.host_supports_mic_uplink =
+        (host_capabilities_.input_capabilities &
+         deskmate::protocol::kInputCapMicUplink) != 0;
     copy.tablet_target_width = tablet_target_info_.target_width_px;
     copy.tablet_target_height = tablet_target_info_.target_height_px;
     copy.host_os =
@@ -1738,6 +2053,14 @@ ClientEngine::Snapshot ClientEngine::snapshot() const {
     copy.input_capabilities = host_capabilities_.input_capabilities;
     copy.audio_active = audio_active_;
     counters = decoder_counters_;
+  }
+  {
+    std::lock_guard mic_lock(mic_mutex_);
+    copy.mic_requested = mic_requested_;
+    copy.mic_remote_muted = mic_remote_muted_;
+    copy.mic_control_seq = mic_control_seq_;
+    copy.mic_session_gen = mic_session_gen_;
+    copy.mic_request_gen = mic_request_gen_;
   }
   copy.surface =
       surface_attached_.load(std::memory_order_acquire) ? "attached" : "none";

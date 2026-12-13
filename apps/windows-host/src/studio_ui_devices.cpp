@@ -231,7 +231,41 @@ float StudioWindowController::draw_home_sidebar(const RenderTarget& t, float x,
         });
       }
 
-      float sub_x = row_x + 68.0F;
+      // Virtual microphone toggle + live RMS meter under device name
+      const D2D1_RECT_F mic_r = D2D1::RectF(row_x + 66.0F, icon_y - 10.0F,
+                                            row_x + 86.0F, icon_y + 10.0F);
+      const float mcx = (mic_r.left + mic_r.right) * 0.5F;
+      const D2D1_COLOR_F mic_col =
+          s.mic_enabled ? (s.mic_muted ? p.warning : p.positive) : p.ink_muted;
+      t.fill_round(D2D1::RectF(mcx - 2.3F, icon_y - 5.2F, mcx + 2.3F, icon_y + 1.2F),
+                   2.3F, mic_col);
+      t.stroke_round(D2D1::RectF(mcx - 4.2F, icon_y - 2.0F, mcx + 4.2F, icon_y + 3.2F),
+                     4.0F, mic_col, 1.2F);
+      t.line(mcx, icon_y + 3.2F, mcx, icon_y + 5.6F, mic_col, 1.2F);
+      t.line(mcx - 2.6F, icon_y + 5.6F, mcx + 2.6F, icon_y + 5.6F, mic_col, 1.2F);
+      if (s.mic_enabled && s.mic_muted) {
+        t.line(mcx - 5.0F, icon_y - 4.5F, mcx + 5.0F, icon_y + 4.5F, p.warning, 1.3F);
+      }
+      t.add_hit(mic_r, [this, lid = s.link_id] {
+        controller_.toggle_link_mic(lid);
+        refresh_now();
+      });
+
+      float mic_right = mic_r.right;
+      if (s.mic_enabled && !s.mic_muted) {
+        const float lvl = std::clamp(s.mic_rms_level * 4.0F, 0.08F, 1.0F);
+        const float bx0 = mic_right + 2.0F;
+        const float scales[3] = {0.65F, 1.0F, 0.78F};
+        for (int bi = 0; bi < 3; ++bi) {
+          const float bh = std::max(2.0F, 9.0F * std::clamp(lvl * scales[bi], 0.12F, 1.0F));
+          const float bx = bx0 + static_cast<float>(bi) * 3.5F;
+          t.fill_round(D2D1::RectF(bx, icon_y + 4.5F - bh, bx + 2.2F, icon_y + 4.5F),
+                       1.0F, p.positive);
+        }
+        mic_right = bx0 + 11.0F;
+      }
+
+      float sub_x = mic_right + 5.0F;
       if (s.streaming && s.live_fps > 0) {
         const std::string fps_txt = std::to_string(s.live_fps) + " fps";
         const float fps_w =
@@ -280,6 +314,8 @@ float StudioWindowController::draw_home_sidebar(const RenderTarget& t, float x,
       mstate.device_id = s.device_id;
       mstate.display_name = s.device_name;
       mstate.allowed = paired != nullptr ? paired->allowed : true;
+      mstate.manual_connect_only =
+          paired != nullptr ? paired->manual_connect_only : false;
       mstate.preferred_position =
           (paired != nullptr && paired->preferred_position.has_value())
               ? paired->preferred_position
@@ -311,7 +347,7 @@ float StudioWindowController::draw_home_sidebar(const RenderTarget& t, float x,
       };
       t.add_hit(D2D1::RectF(row_r.left, row_r.top, menu_r.left - 2.0F, y + 29.0F),
                 select_session);
-      t.add_hit(D2D1::RectF(row_x + 66.0F, y + 29.0F, menu_r.left - 2.0F,
+      t.add_hit(D2D1::RectF(mic_right + 2.0F, y + 29.0F, menu_r.left - 2.0F,
                             row_r.bottom),
                 select_session);
 
@@ -323,10 +359,59 @@ float StudioWindowController::draw_home_sidebar(const RenderTarget& t, float x,
     y += 14.0F;
   }
 
+  // 2.5 待连接设备 N (Pending USB Devices awaiting manual connect)
+  std::set<std::string> pending_device_ids;
+  if (!state_.pending_connect_devices.empty()) {
+    t.draw_text(
+        "待连接设备  " + std::to_string(state_.pending_connect_devices.size()),
+        D2D1::RectF(row_x + 8.0F, y, row_x + row_w, y + 18.0F),
+        f_ui_11_.Get(), p.ink_muted);
+    y += 22.0F;
+
+    for (const auto& pdev : state_.pending_connect_devices) {
+      pending_device_ids.insert(pdev.id);
+      const float rh = 52.0F;
+      const D2D1_RECT_F row_r = D2D1::RectF(row_x, y, row_x + row_w, y + rh);
+      if (t.is_hovered(row_r)) {
+        t.fill_round(row_r, 12.0F, p.row_hover);
+      }
+
+      draw_platform_glyph(t, row_x + 12.0F, y + 15.0F, 22.0F, pdev.platform,
+                          false, false);
+
+      const float btn_w = 50.0F;
+      const float right_reserve = btn_w + 14.0F;
+      t.draw_text(pdev.name,
+                  D2D1::RectF(row_x + 44.0F, y + 8.0F,
+                              row_x + row_w - right_reserve, y + 26.0F),
+                  f_ui_12_b_.Get(), p.ink, DWRITE_TEXT_ALIGNMENT_LEADING,
+                  DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
+      const std::string psub = pdev.manual_only
+                                   ? "已设为仅手动连接"
+                                   : "已插入 · 充电/传输中";
+      t.draw_text(psub,
+                  D2D1::RectF(row_x + 44.0F, y + 27.0F,
+                              row_x + row_w - right_reserve, y + 44.0F),
+                  f_ui_10_.Get(), p.ink_muted, DWRITE_TEXT_ALIGNMENT_LEADING,
+                  DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
+
+      draw_primary_button(t, row_x + row_w - btn_w - 6.0F, y + 12.0F, "连接",
+                          f_ui_10_b_.Get(),
+                          [this, id = pdev.id] {
+                            controller_.connect_pending_device(id);
+                            refresh_now();
+                          },
+                          btn_w);
+      y += rh + 4.0F;
+    }
+    y += 14.0F;
+  }
+
   // 3. 离线 N (Offline Paired Devices)
   std::vector<const PairedDevice*> offline_devices;
   for (const auto& dev : state_.paired_devices) {
-    if (state_.connected_device_ids.count(dev.id) == 0) {
+    if (state_.connected_device_ids.count(dev.id) == 0 &&
+        pending_device_ids.count(dev.id) == 0) {
       offline_devices.push_back(&dev);
     }
   }
@@ -417,6 +502,7 @@ float StudioWindowController::draw_home_sidebar(const RenderTarget& t, float x,
       mstate.device_id = dev.id;
       mstate.display_name = dev.display_name();
       mstate.allowed = dev.allowed;
+      mstate.manual_connect_only = dev.manual_connect_only;
       mstate.preferred_position = dev.preferred_position;
       mstate.active_link_id = 0;
       mstate.can_reconnect = can_reconnect;
@@ -428,7 +514,8 @@ float StudioWindowController::draw_home_sidebar(const RenderTarget& t, float x,
         y = draw_inline_rename_row(t, row_x, y, row_w);
       }
     }
-  } else if (state_.active_sessions.empty()) {
+  } else if (state_.active_sessions.empty() &&
+             state_.pending_connect_devices.empty()) {
     t.draw_text("等待设备连接",
                 D2D1::RectF(row_x + 8.0F, y, row_x + row_w - 8.0F, y + 20.0F),
                 f_ui_12_b_.Get(), p.ink_secondary);
@@ -555,7 +642,7 @@ void StudioWindowController::draw_device_dropdown_overlay(const RenderTarget& t,
     if (has_id) est_h += 54.0F + 9.0F;
   }
   if (has_id) {
-    est_h += 30.0F * 3.0F;  // allow + rename + copy
+    est_h += 30.0F * 4.0F;  // manual_only + allow + rename + copy
     if (!is_online) est_h += 9.0F + 30.0F;  // div + remove
   }
 
@@ -836,6 +923,12 @@ void StudioWindowController::draw_device_dropdown_overlay(const RenderTarget& t,
   }
 
   if (has_id) {
+    draw_row(m.manual_connect_only ? "插入时自动连接" : "设为仅手动连接",
+             Tone::Neutral,
+             [this, id = m.device_id, manual = !m.manual_connect_only] {
+               controller_.set_device_manual_connect_only(id, manual);
+               refresh_now();
+             });
     draw_row(m.allowed ? "禁止连接" : "允许连接",
              m.allowed ? Tone::Warning : Tone::Positive,
              [this, id = m.device_id, allow = !m.allowed] {

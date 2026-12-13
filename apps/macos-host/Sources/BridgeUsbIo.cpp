@@ -139,7 +139,9 @@ UsbByteIo::~UsbByteIo() {
   if (events_thread_.joinable()) {
     events_thread_.join();
   }
-  free_transfers();
+  if (active_transfers_.load(std::memory_order_acquire) <= 0) {
+    free_transfers();
+  }
 }
 
 deskmate::protocol::IoResult UsbByteIo::read(
