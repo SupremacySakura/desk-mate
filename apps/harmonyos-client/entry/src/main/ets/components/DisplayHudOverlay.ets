@@ -26,6 +26,8 @@ export struct DisplayHudOverlay {
   @Prop fps: number = 0;
   @Prop bitrateMbps: number = 0;
   @Prop activeCodec: string = '';
+  @Prop activePixelFormat: string = '';
+  @Prop activeDynamicRange: number = 0;
   @Prop activeResolution: string = '';
   @Prop dropRatePct: number = 0;
   @Prop linkRttMs: number = -1;
@@ -570,7 +572,11 @@ export struct DisplayHudOverlay {
             .fontColor('#9194A0')
         }
         Divider().vertical(true).height(11).color('#26FFFFFF')
-        Text(this.activeCodec.length > 0 ? this.activeCodec : '--')
+        Text(this.activeCodec.length > 0
+          ? (this.activePixelFormat === 'p010'
+            ? (this.activeDynamicRange === 2 ? `${this.activeCodec} 10-bit HDR` : `${this.activeCodec} 10-bit`)
+            : this.activeCodec)
+          : '--')
           .fontSize(this.isPhone ? 10.5 : 11.5)
           .fontWeight(FontWeight.Medium)
           .fontColor('#F4F4F6')

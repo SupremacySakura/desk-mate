@@ -785,6 +785,20 @@ napi_value SetColorProfile(napi_env env, napi_callback_info info)
         env, deskmate::device::DeviceEngine::Instance().SetColorProfile(color_mode));
 }
 
+napi_value SetDynamicRangeMode(napi_env env, napi_callback_info info)
+{
+    std::size_t argc = 1;
+    napi_value argv[1] = {nullptr};
+    std::int32_t dynamic_range_mode = 0;
+    if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) != napi_ok ||
+        argc < 1 || napi_get_value_int32(env, argv[0], &dynamic_range_mode) != napi_ok) {
+        return Boolean(env, false);
+    }
+    return Boolean(
+        env, deskmate::device::DeviceEngine::Instance().SetDynamicRangeMode(
+                 dynamic_range_mode));
+}
+
 napi_value StartMicCapture(napi_env env, napi_callback_info info)
 {
     std::size_t argc = 2;
@@ -1211,6 +1225,8 @@ napi_value Init(napi_env env, napi_value exports)
          napi_default, nullptr},
         {"setColorProfile", nullptr, SetColorProfile, nullptr, nullptr, nullptr,
          napi_default, nullptr},
+        {"setDynamicRangeMode", nullptr, SetDynamicRangeMode, nullptr, nullptr,
+         nullptr, napi_default, nullptr},
         {"startMicCapture", nullptr, StartMicCapture, nullptr, nullptr, nullptr,
          napi_default, nullptr},
         {"stopMicCapture", nullptr, StopMicCapture, nullptr, nullptr, nullptr,

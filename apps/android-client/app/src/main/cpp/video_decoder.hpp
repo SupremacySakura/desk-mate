@@ -23,6 +23,9 @@ struct DecoderConfig {
   std::int32_t height{};
   double frame_rate{60.0};
   int color_mode{0};
+  bool is_10bit{false};
+  int dynamic_range_mode{0};
+  std::string preferred_codec_name{};
 };
 
 // MediaCodec Surface decoder with dedicated input/output threads and lock-free

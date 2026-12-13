@@ -8,6 +8,9 @@
 #include <unistd.h>
 
 #include <multimedia/player_framework/native_avformat.h>
+#if __has_include(<multimedia/player_framework/native_avcapability.h>)
+#include <multimedia/player_framework/native_avcapability.h>
+#endif
 #include <native_window/external_window.h>
 #if __has_include(<native_buffer/buffer_common.h>)
 #include <native_buffer/buffer_common.h>
@@ -202,9 +205,70 @@ void VideoDecoder::OnNewOutputBuffer(OH_AVCodec *, std::uint32_t index,
     self->Enqueue(event);
 }
 
+const HardwareCapabilities &VideoDecoder::ProbeHardwareCapabilities()
+{
+    static const HardwareCapabilities cached = []() {
+        HardwareCapabilities caps{};
+#if __has_include(<multimedia/player_framework/native_avcapability.h>)
+        OH_AVCapability *cap = OH_AVCodec_GetCapabilityByCategory(
+            OH_AVCODEC_MIMETYPE_VIDEO_HEVC, false, HARDWARE);
+        if (cap != nullptr) {
+            const char *name = OH_AVCapability_GetName(cap);
+            if (name != nullptr) {
+                caps.hevc_hw_codec_name = name;
+            }
+            const int32_t *profiles = nullptr;
+            uint32_t profile_num = 0;
+            bool has_main10 = false;
+            bool has_hdr10_profile = false;
+            if (OH_AVCapability_GetSupportedProfiles(cap, &profiles, &profile_num) == AV_ERR_OK &&
+                profiles != nullptr) {
+                for (uint32_t i = 0; i < profile_num; ++i) {
+                    if (profiles[i] == HEVC_PROFILE_MAIN_10) {
+                        has_main10 = true;
+                    }
+                    if (profiles[i] == HEVC_PROFILE_MAIN_10_HDR10) {
+                        has_main10 = true;
+                        has_hdr10_profile = true;
+                    }
+                }
+            }
+            if (!has_main10) {
+                has_main10 = OH_AVCapability_AreProfileAndLevelSupported(
+                    cap, HEVC_PROFILE_MAIN_10, HEVC_LEVEL_41);
+            }
+            caps.supports_hevc_main10 = has_main10;
+            caps.supports_hdr10 = has_hdr10_profile || has_main10;
+            OH_LOG_INFO(LOG_APP,
+                        "probed HW HEVC decoder name=%{public}s main10=%{public}d hdr10=%{public}d profiles=%{public}u",
+                        caps.hevc_hw_codec_name.c_str(),
+                        caps.supports_hevc_main10 ? 1 : 0,
+                        caps.supports_hdr10 ? 1 : 0,
+                        profile_num);
+        } else {
+            OH_LOG_WARN(LOG_APP, "no hardware HEVC decoder capability found");
+        }
+#endif
+        return caps;
+    }();
+    return cached;
+}
+
 bool VideoDecoder::CreateCodec(const DecoderConfig &config)
 {
-    codec_ = OH_VideoDecoder_CreateByMime(config.mime.c_str());
+    if (config.is_10bit) {
+        const auto &hw_caps = ProbeHardwareCapabilities();
+        if (!hw_caps.hevc_hw_codec_name.empty()) {
+            codec_ = OH_VideoDecoder_CreateByName(hw_caps.hevc_hw_codec_name.c_str());
+            if (codec_ != nullptr) {
+                OH_LOG_INFO(LOG_APP, "created 10-bit HW decoder by name=%{public}s",
+                            hw_caps.hevc_hw_codec_name.c_str());
+            }
+        }
+    }
+    if (codec_ == nullptr) {
+        codec_ = OH_VideoDecoder_CreateByMime(config.mime.c_str());
+    }
     if (codec_ == nullptr) {
         SetError("OH_VideoDecoder_CreateByMime returned null for " + config.mime);
         return false;
@@ -285,6 +349,11 @@ bool VideoDecoder::DestroyCodec()
 bool VideoDecoder::Open(const DecoderConfig &config, void *native_window)
 {
     Close();
+    const int norm_dr = (config.dynamic_range_mode == 1 || config.dynamic_range_mode == 2)
+                            ? config.dynamic_range_mode
+                            : 0;
+    is_10bit_.store(config.is_10bit, std::memory_order_release);
+    dynamic_range_mode_.store(norm_dr, std::memory_order_release);
     if (!CreateCodec(config)) {
         return false;
     }
@@ -364,14 +433,29 @@ void VideoDecoder::ApplySurfaceColorSpace(void *native_window)
     }
 #if __has_include(<native_buffer/buffer_common.h>)
     const int mode = color_mode_.load(std::memory_order_acquire);
-    const OH_NativeBuffer_ColorSpace cs =
+    const int dr = dynamic_range_mode_.load(std::memory_order_acquire);
+    const bool is_10bit = is_10bit_.load(std::memory_order_acquire);
+    const OH_NativeBuffer_ColorSpace sdr_cs =
         (mode == 2) ? OH_COLORSPACE_P3_LIMIT
                     : OH_COLORSPACE_BT709_LIMIT;
-    const std::int32_t cs_res = OH_NativeWindow_SetColorSpace(
-        static_cast<OHNativeWindow *>(native_window), cs);
+    auto *window = static_cast<OHNativeWindow *>(native_window);
+    if (is_10bit && dr == 2) {
+        const std::int32_t pq_res = OH_NativeWindow_SetColorSpace(
+            window, OH_COLORSPACE_BT2020_PQ_LIMIT);
+        OH_LOG_INFO(LOG_APP,
+                    "surface colorSpace HDR10-PQ mode=%{public}d dr=%{public}d res=%{public}d",
+                    mode, dr, pq_res);
+        if (pq_res == 0) {
+            return;
+        }
+        OH_LOG_WARN(LOG_APP,
+                    "BT2020_PQ_LIMIT unsupported on window (res=%{public}d), falling back to SDR cs=%{public}d",
+                    pq_res, static_cast<std::int32_t>(sdr_cs));
+    }
+    const std::int32_t cs_res = OH_NativeWindow_SetColorSpace(window, sdr_cs);
     OH_LOG_INFO(LOG_APP,
-                "surface colorSpace mode=%{public}d cs=%{public}d res=%{public}d",
-                mode, static_cast<std::int32_t>(cs), cs_res);
+                "surface colorSpace mode=%{public}d dr=%{public}d is10=%{public}d cs=%{public}d res=%{public}d",
+                mode, dr, is_10bit ? 1 : 0, static_cast<std::int32_t>(sdr_cs), cs_res);
 #else
     (void)native_window;
 #endif
@@ -382,6 +466,35 @@ void VideoDecoder::SetColorMode(int color_mode)
     const int normalized = (color_mode == 1 || color_mode == 2) ? color_mode : 0;
     const int prev = color_mode_.exchange(normalized, std::memory_order_acq_rel);
     if (prev == normalized) {
+        return;
+    }
+    void *window = attached_window_.load(std::memory_order_acquire);
+    if (window != nullptr) {
+        ApplySurfaceColorSpace(window);
+    }
+}
+
+void VideoDecoder::SetDynamicRangeMode(int dynamic_range_mode)
+{
+    const int normalized = (dynamic_range_mode == 1 || dynamic_range_mode == 2) ? dynamic_range_mode : 0;
+    const int prev = dynamic_range_mode_.exchange(normalized, std::memory_order_acq_rel);
+    if (prev == normalized) {
+        return;
+    }
+    void *window = attached_window_.load(std::memory_order_acquire);
+    if (window != nullptr) {
+        ApplySurfaceColorSpace(window);
+    }
+}
+
+void VideoDecoder::SetColorProfileState(int color_mode, int dynamic_range_mode, bool is_10bit)
+{
+    const int norm_color = (color_mode == 1 || color_mode == 2) ? color_mode : 0;
+    const int norm_dr = (dynamic_range_mode == 1 || dynamic_range_mode == 2) ? dynamic_range_mode : 0;
+    const int prev_color = color_mode_.exchange(norm_color, std::memory_order_acq_rel);
+    const int prev_dr = dynamic_range_mode_.exchange(norm_dr, std::memory_order_acq_rel);
+    const bool prev_10bit = is_10bit_.exchange(is_10bit, std::memory_order_acq_rel);
+    if (prev_color == norm_color && prev_dr == norm_dr && prev_10bit == is_10bit) {
         return;
     }
     void *window = attached_window_.load(std::memory_order_acquire);

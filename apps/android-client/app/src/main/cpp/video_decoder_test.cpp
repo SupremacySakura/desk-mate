@@ -47,6 +47,7 @@ struct FakeCodecState {
   std::atomic<bool> fail_next_dequeue{false};
   std::atomic<bool> fail_next_queue{false};
   std::atomic<bool> small_next_buffer{false};
+  std::atomic<bool> fail_next_create_by_name{false};
   std::atomic<int> emit_output_count{0};
   std::atomic<int> dequeue_calls{0};
   std::mutex mutex;
@@ -56,12 +57,15 @@ struct FakeCodecState {
   int32_t configured_color_range{-1};
   int32_t configured_color_transfer{-1};
   int32_t configured_color_standard{-1};
+  std::string last_created_by_name;
+  int create_by_type_calls{0};
 
   void reset() {
     stall_input.store(false);
     fail_next_dequeue.store(false);
     fail_next_queue.store(false);
     small_next_buffer.store(false);
+    fail_next_create_by_name.store(false);
     emit_output_count.store(0);
     dequeue_calls.store(0);
     std::lock_guard lock(mutex);
@@ -70,6 +74,8 @@ struct FakeCodecState {
     configured_color_range = -1;
     configured_color_transfer = -1;
     configured_color_standard = -1;
+    last_created_by_name.clear();
+    create_by_type_calls = 0;
   }
 } g_codec;
 
@@ -129,7 +135,19 @@ bool AMediaFormat_getInt32(AMediaFormat* format, const char* name,
   return false;
 }
 
+AMediaCodec* AMediaCodec_createCodecByName(const char* name) {
+  if (g_codec.fail_next_create_by_name.exchange(false,
+                                                std::memory_order_acq_rel)) {
+    return nullptr;
+  }
+  std::lock_guard lock(g_codec.mutex);
+  g_codec.last_created_by_name = name != nullptr ? name : "";
+  return new AMediaCodec();
+}
+
 AMediaCodec* AMediaCodec_createDecoderByType(const char*) {
+  std::lock_guard lock(g_codec.mutex);
+  ++g_codec.create_by_type_calls;
   return new AMediaCodec();
 }
 
@@ -566,6 +584,38 @@ void test_color_profile_media_format_signaling() {
     CHECK(g_codec.configured_color_range == 2);
     CHECK(g_codec.configured_color_transfer == 3);
     CHECK(g_codec.configured_color_standard == -1);
+  }
+  decoder.close();
+
+  // HDR10 PQ (10-bit, dynamic_range_mode=2) sets BT.2020 (6) + ST2084 (6) + limited (2)
+  // and prefers the probed hardware decoder name.
+  g_codec.reset();
+  deskmate::android::DecoderConfig hdr_cfg{"video/hevc", 2560, 1600, 60.0, 0,
+                                           true, 2, "c2.qti.hevc.decoder"};
+  CHECK(decoder.open(hdr_cfg, &window, error));
+  {
+    std::lock_guard lock(g_codec.mutex);
+    CHECK(g_codec.configured_color_range == 2);
+    CHECK(g_codec.configured_color_standard == 6);
+    CHECK(g_codec.configured_color_transfer == 6);
+    CHECK(g_codec.last_created_by_name == "c2.qti.hevc.decoder");
+    CHECK(g_codec.create_by_type_calls == 0);
+  }
+  decoder.close();
+
+  // 10-bit SDR (dynamic_range_mode=1) keeps SDR transfer (3) and falls back to
+  // createDecoderByType when createCodecByName returns null.
+  g_codec.reset();
+  g_codec.fail_next_create_by_name.store(true, std::memory_order_release);
+  deskmate::android::DecoderConfig sdr10_cfg{"video/hevc", 2560, 1600, 60.0, 2,
+                                             true, 1, "c2.missing.hevc"};
+  CHECK(decoder.open(sdr10_cfg, &window, error));
+  {
+    std::lock_guard lock(g_codec.mutex);
+    CHECK(g_codec.configured_color_range == 2);
+    CHECK(g_codec.configured_color_transfer == 3);
+    CHECK(g_codec.configured_color_standard == -1);
+    CHECK(g_codec.create_by_type_calls == 1);
   }
   decoder.close();
 }

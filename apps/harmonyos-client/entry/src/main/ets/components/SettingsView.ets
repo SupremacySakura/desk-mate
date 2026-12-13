@@ -17,6 +17,8 @@ import {
   CodecOption,
   COLOR_PROFILE_OPTIONS,
   colorProfileDisplayName,
+  DYNAMIC_RANGE_OPTIONS,
+  dynamicRangeDisplayName,
   DEFAULT_TRACKPAD_SCROLL_SPEED,
   DEFAULT_TRACKPAD_SPEED,
   formatTrackpadScrollSpeed,
@@ -61,6 +63,14 @@ export struct SettingsView {
   @Prop colorProfileMode: number = 0;
   @Prop activeColorProfile: number = 0;
   @Prop hostSupportsColorProfile: boolean = false;
+  @Prop dynamicRangeMode: number = 0;
+  @Prop activeDynamicRange: number = 0;
+  @Prop activePixelFormat: string = '';
+  @Prop clientSupportsHevcMain10: boolean = false;
+  @Prop clientSupportsHdr10Display: boolean = false;
+  @Prop hostSupportsHdr10: boolean = false;
+  @Prop hdrFallback8Bit: boolean = false;
+  @Prop isConnected: boolean = false;
   @Prop customWidth: number = 1920;
   @Prop customHeight: number = 1080;
   @Prop customWidthDraft: string = '1920';
@@ -99,6 +109,7 @@ export struct SettingsView {
   onSelectStreamQuality: (preset: number) => void = () => {};
   onSelectMaxBitrateMbps: (mbps: number) => void = () => {};
   onSelectColorProfile: (mode: number) => void = () => {};
+  onSelectDynamicRangeMode: (mode: number) => void = () => {};
   onSelectResolution: (key: string) => void = () => {};
   onCustomWidthChange: (val: string) => void = () => {};
   onCustomHeightChange: (val: string) => void = () => {};
@@ -137,6 +148,43 @@ export struct SettingsView {
       return { radius: 3, color: '#14000000', offsetX: 0, offsetY: 1 };
     }
     return { radius: 0, color: Color.Transparent, offsetX: 0, offsetY: 0 };
+  }
+
+  private isDynamicRangeOptionEnabled(value: number): boolean {
+    if (value === 0) {
+      return true;
+    }
+    if (!this.clientSupportsHevcMain10) {
+      return false;
+    }
+    if (this.isConnected && !this.hostSupportsHdr10) {
+      return false;
+    }
+    if (value === 2 && !this.clientSupportsHdr10Display) {
+      return false;
+    }
+    return true;
+  }
+
+  private dynamicRangeSubtitle(): string {
+    const fmtText: string = this.activePixelFormat.length > 0 ? ` · ${this.activePixelFormat.toUpperCase()}` : '';
+    if (!this.clientSupportsHevcMain10) {
+      return `当前生效：${dynamicRangeDisplayName(this.activeDynamicRange)}${fmtText} · 当前设备不支持硬件 HEVC Main10，已保持 8-bit`;
+    }
+    if (this.isConnected && !this.hostSupportsHdr10) {
+      return `当前生效：${dynamicRangeDisplayName(this.activeDynamicRange)}${fmtText} · 当前电脑端版本暂不支持 10-bit / HDR`;
+    }
+    return `当前生效：${dynamicRangeDisplayName(this.activeDynamicRange)}${fmtText} · 10-bit SDR 消除渐变色带，真 HDR 透传 HDR10 PQ`;
+  }
+
+  private dynamicRangeHint(): string {
+    if (this.hdrFallback8Bit) {
+      return '已自动回退 8-bit 传输（主机或解码器当前未启用 10-bit）';
+    }
+    if (this.clientSupportsHevcMain10 && this.hostSupportsHdr10 && this.dynamicRangeMode === 0) {
+      return '设备与电脑均支持 10-bit / HDR，可按需开启';
+    }
+    return '';
   }
 
   private resolutionGridColumns(): number {
@@ -696,6 +744,64 @@ export struct SettingsView {
         .padding({ left: 16, right: 16, top: 14, bottom: 16 })
         .alignItems(HorizontalAlign.Start)
       }
+
+      Divider().color($r('app.color.dm_soft_hairline')).strokeWidth(0.8).margin({ left: 16, right: 16 })
+
+      // 7. 10-bit / HDR 三档开关
+      Column({ space: 10 }) {
+        Column({ space: 3 }) {
+          Text('10-bit / HDR')
+            .fontSize(14)
+            .fontWeight(FontWeight.Medium)
+            .fontColor($r('app.color.dm_ink'))
+          Text(this.dynamicRangeSubtitle())
+            .fontSize(12)
+            .lineHeight(18)
+            .fontColor($r('app.color.dm_ink_secondary'))
+        }
+        .width('100%')
+        .alignItems(HorizontalAlign.Start)
+
+        Row({ space: 2 }) {
+          ForEach(DYNAMIC_RANGE_OPTIONS, (option: RefreshOption) => {
+            Button({ type: ButtonType.Normal }) {
+              Text(option.title)
+                .fontSize(this.compact ? 11.5 : 12.5)
+                .fontWeight(this.dynamicRangeMode === option.value ? FontWeight.Medium : FontWeight.Normal)
+                .fontColor(this.isDynamicRangeOptionEnabled(option.value)
+                  ? (this.dynamicRangeMode === option.value ? $r('app.color.dm_ink') : $r('app.color.dm_ink_secondary'))
+                  : $r('app.color.dm_ink_muted'))
+                .width('100%')
+                .textAlign(TextAlign.Center)
+                .padding({ top: 7, bottom: 7 })
+            }
+            .layoutWeight(1)
+            .enabled(this.isDynamicRangeOptionEnabled(option.value))
+            .opacity(this.isDynamicRangeOptionEnabled(option.value) ? 1.0 : 0.45)
+            .backgroundColor(this.dynamicRangeMode === option.value ? $r('app.color.dm_seg_thumb') : Color.Transparent)
+            .shadow(this.segThumbShadow(this.dynamicRangeMode === option.value))
+            .borderRadius(999)
+            .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
+            .onClick(() => this.onSelectDynamicRangeMode(option.value))
+          }, (option: RefreshOption) => `hdr-seg:${option.value}`)
+        }
+        .width('100%')
+        .constraintSize({ maxWidth: this.compact ? 999 : 420 })
+        .padding(3)
+        .backgroundColor($r('app.color.dm_subtle'))
+        .borderRadius(999)
+
+        if (this.dynamicRangeHint().length > 0) {
+          Text(this.dynamicRangeHint())
+            .fontSize(11.5)
+            .lineHeight(17)
+            .fontColor(this.hdrFallback8Bit ? $r('app.color.dm_ink_secondary') : $r('app.color.dm_accent'))
+            .width('100%')
+        }
+      }
+      .width('100%')
+      .padding({ left: 16, right: 16, top: 14, bottom: 16 })
+      .alignItems(HorizontalAlign.Start)
     }
     .width('100%')
     .backgroundColor($r('app.color.dm_surface'))

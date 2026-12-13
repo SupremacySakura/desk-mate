@@ -92,6 +92,9 @@ final class UiModels {
     static final int[] COLOR_PROFILE_VALUES = { 0, 1, 2 };
     static final String[] COLOR_PROFILE_TITLES = { "自动", "标准 sRGB", "广色域 P3" };
 
+    static final int[] DYNAMIC_RANGE_VALUES = { 0, 1, 2 };
+    static final String[] DYNAMIC_RANGE_TITLES = { "关闭（8-bit）", "10-bit SDR", "真 HDR" };
+
     static final String[] RESOLUTION_VALUES = {
         "auto", "1280x720", "1920x1080", "1920x1200",
         "2560x1440", "2560x1600", "2160x1440", "custom"
@@ -245,11 +248,18 @@ final class UiModels {
         int maxBitrateMbps;
         int colorProfileMode;
         int activeColorProfile;
+        int dynamicRangeMode;
+        int activeDynamicRange;
+        String activePixelFormat = "nv12";
+        boolean clientSupportsHevcMain10;
+        boolean clientSupportsHdr10Display;
         boolean hostSupportsMirrorDisplay;
         boolean hostSupportsStreamQuality;
         boolean hostSupportsStylusPen;
         boolean hostSupportsCanvasNativeTouch;
         boolean hostSupportsColorProfile;
+        boolean hostSupportsHdr10;
+        boolean hdrFallback8Bit;
         boolean hostSupportsClipboardSync;
         boolean hostSupportsMicUplink;
         boolean micRequested;
@@ -309,11 +319,18 @@ final class UiModels {
             snap.maxBitrateMbps = obj.optInt("maxBitrateMbps", 0);
             snap.colorProfileMode = obj.optInt("colorProfileMode", 0);
             snap.activeColorProfile = obj.optInt("activeColorProfile", 0);
+            snap.dynamicRangeMode = obj.optInt("dynamicRangeMode", 0);
+            snap.activeDynamicRange = obj.optInt("activeDynamicRange", 0);
+            snap.activePixelFormat = obj.optString("activePixelFormat", "nv12");
+            snap.clientSupportsHevcMain10 = obj.optBoolean("clientSupportsHevcMain10", false);
+            snap.clientSupportsHdr10Display = obj.optBoolean("clientSupportsHdr10Display", false);
             snap.hostSupportsMirrorDisplay = obj.optBoolean("hostSupportsMirrorDisplay", false);
             snap.hostSupportsStreamQuality = obj.optBoolean("hostSupportsStreamQuality", false);
             snap.hostSupportsStylusPen = obj.optBoolean("hostSupportsStylusPen", false);
             snap.hostSupportsCanvasNativeTouch = obj.optBoolean("hostSupportsCanvasNativeTouch", false);
             snap.hostSupportsColorProfile = obj.optBoolean("hostSupportsColorProfile", false);
+            snap.hostSupportsHdr10 = obj.optBoolean("hostSupportsHdr10", false);
+            snap.hdrFallback8Bit = obj.optBoolean("hdrFallback8Bit", false);
             snap.hostSupportsClipboardSync = obj.optBoolean("hostSupportsClipboardSync", false);
             snap.hostSupportsMicUplink = obj.optBoolean("hostSupportsMicUplink", false);
             snap.micRequested = obj.optBoolean("micRequested", false);

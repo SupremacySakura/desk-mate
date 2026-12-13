@@ -43,6 +43,8 @@ import {
   codecDisplayName,
   colorProfileDisplayName,
   normalizeColorProfileMode,
+  dynamicRangeDisplayName,
+  normalizeDynamicRangeMode,
   DEFAULT_TRACKPAD_SCROLL_SPEED,
   DEFAULT_TRACKPAD_SPEED,
   DiagnosticRow,
@@ -144,6 +146,7 @@ PersistentStorage.persistProp('deskMateCodec', 'auto');
 PersistentStorage.persistProp('deskMateStreamQuality', 0);
 PersistentStorage.persistProp('deskMateMaxBitrateMbps', 0);
 PersistentStorage.persistProp('deskMateColorProfile', 0);
+PersistentStorage.persistProp('deskMateDynamicRangeMode', 0);
 PersistentStorage.persistProp('deskMateRefreshHz', 0);
 PersistentStorage.persistProp('deskMateResolution', 'auto');
 PersistentStorage.persistProp('deskMateCustomWidth', 1920);
@@ -179,6 +182,7 @@ struct Index {
   @StorageLink('deskMateStreamQuality') private streamQualityPreset: number = 0;
   @StorageLink('deskMateMaxBitrateMbps') private maxBitrateMbps: number = 0;
   @StorageLink('deskMateColorProfile') private colorProfileMode: number = 0;
+  @StorageLink('deskMateDynamicRangeMode') private dynamicRangeMode: number = 0;
   @StorageLink('deskMateRefreshHz') private preferredRefreshHz: number = 0;
   @StorageLink('deskMateResolution') private preferredResolution: string = 'auto';
   @StorageLink('deskMateCustomWidth') private customWidth: number = 1920;
@@ -207,8 +211,14 @@ struct Index {
   @State private hostSupportsCanvasNativeTouch: boolean = false;
   @State private hostSupportsClipboardSync: boolean = false;
   @State private hostSupportsColorProfile: boolean = false;
+  @State private hostSupportsHdr10: boolean = false;
   @State private hostSupportsMicUplink: boolean = false;
   @State private activeColorProfile: number = 0;
+  @State private clientSupportsHevcMain10: boolean = false;
+  @State private clientSupportsHdr10Display: boolean = false;
+  @State private activeDynamicRange: number = 0;
+  @State private activePixelFormat: string = '';
+  @State private hdrFallback8Bit: boolean = false;
   @StorageProp('deskMateAppInForeground') @Watch('onAppForegroundChanged') private appInForeground: boolean = true;
   @State private micActive: boolean = false;
   @State private micMuted: boolean = false;
@@ -341,8 +351,12 @@ struct Index {
         this.hostSupportsCanvasNativeTouch = false;
         this.hostSupportsClipboardSync = false;
         this.hostSupportsColorProfile = false;
+        this.hostSupportsHdr10 = false;
         this.hostSupportsMicUplink = false;
         this.activeColorProfile = 0;
+        this.activeDynamicRange = 0;
+        this.activePixelFormat = '';
+        this.hdrFallback8Bit = false;
         this.micGate.onDisconnect();
         this.micActive = false;
         this.micMuted = false;
@@ -1262,6 +1276,31 @@ struct Index {
     }
   }
 
+  private selectDynamicRangeMode(mode: number): void {
+    const normalized: number = normalizeDynamicRangeMode(mode);
+    if (normalized !== 0 && !this.clientSupportsHevcMain10) {
+      this.showToast('当前设备不支持硬件 HEVC Main10，已保持 8-bit');
+      return;
+    }
+    if (normalized === 2 && !this.clientSupportsHdr10Display) {
+      this.showToast('当前屏幕暂不支持 HDR10 PQ 显示');
+      return;
+    }
+    if (this.dynamicRangeMode === normalized) {
+      return;
+    }
+    this.dynamicRangeMode = normalized;
+    native.setDynamicRangeMode(normalized);
+    const parsed: EngineSnapshot | undefined = this.parseEngine();
+    const sessionEstablished: boolean = parsed !== undefined && (
+      parsed.session === 'streaming' || parsed.session === 'paused' ||
+      parsed.session === 'reconfiguring' || parsed.session === 'awaiting_first_idr'
+    );
+    if (normalized !== 0 && this.link.state === 'connected' && sessionEstablished && !this.hostSupportsHdr10) {
+      this.showToast('当前电脑端版本暂不支持 10-bit / HDR，请升级桌面端');
+    }
+  }
+
   private selectRefreshHz(encodedHz: number): void {
     if (this.preferredRefreshHz === encodedHz) {
       return;
@@ -1500,8 +1539,12 @@ struct Index {
         this.hostSupportsCanvasNativeTouch = false;
         this.hostSupportsClipboardSync = false;
         this.hostSupportsColorProfile = false;
+        this.hostSupportsHdr10 = false;
         this.hostSupportsMicUplink = false;
         this.activeColorProfile = 0;
+        this.activeDynamicRange = 0;
+        this.activePixelFormat = '';
+        this.hdrFallback8Bit = false;
         this.micActive = false;
         this.micMuted = false;
         this.audioDownlinkActive = false;
@@ -1675,6 +1718,7 @@ struct Index {
       normalizeMaxBitrateMbps(this.maxBitrateMbps)
     );
     native.setColorProfile(normalizeColorProfileMode(this.colorProfileMode));
+    native.setDynamicRangeMode(normalizeDynamicRangeMode(this.dynamicRangeMode));
     native.setPreferredRefreshHz(this.preferredRefreshHz);
     this.syncPreferredResolutionToNative();
     try {
@@ -1833,12 +1877,30 @@ struct Index {
       if (parsed.hostSupportsColorProfile !== undefined) {
         this.hostSupportsColorProfile = parsed.hostSupportsColorProfile;
       }
+      if (parsed.hostSupportsHdr10 !== undefined) {
+        this.hostSupportsHdr10 = parsed.hostSupportsHdr10;
+      }
       if (parsed.hostSupportsMicUplink !== undefined) {
         this.hostSupportsMicUplink = parsed.hostSupportsMicUplink;
       }
       if (parsed.activeColorProfile !== undefined) {
         this.activeColorProfile = normalizeColorProfileMode(parsed.activeColorProfile);
       }
+      if (parsed.activeDynamicRange !== undefined) {
+        this.activeDynamicRange = normalizeDynamicRangeMode(parsed.activeDynamicRange);
+      }
+      if (parsed.activePixelFormat !== undefined) {
+        this.activePixelFormat = parsed.activePixelFormat;
+      }
+      if (parsed.hdrFallback8Bit !== undefined) {
+        this.hdrFallback8Bit = parsed.hdrFallback8Bit;
+      }
+    }
+    if (parsed.clientSupportsHevcMain10 !== undefined) {
+      this.clientSupportsHevcMain10 = parsed.clientSupportsHevcMain10;
+    }
+    if (parsed.clientSupportsHdr10Display !== undefined) {
+      this.clientSupportsHdr10Display = parsed.clientSupportsHdr10Display;
     }
     this.micActive = parsed.micActive === true;
     this.micMuted = parsed.micMuted === true;
@@ -2741,7 +2803,8 @@ struct Index {
       { label: '工作模式', value: parsed.workMode === 4 ? '数位板' : (parsed.workMode === 3 ? '镜像主屏' : (parsed.workMode === 2 ? '键盘与触控板' : '扩展副屏')) },
       { label: '画质与码率', value: `${streamQualityDisplayName(this.streamQualityPreset)} · 上限 ${maxBitrateDisplayName(this.maxBitrateMbps)}` },
       { label: '色彩模式', value: `${colorProfileDisplayName(this.colorProfileMode)}（生效：${colorProfileDisplayName(this.activeColorProfile)}）` },
-      { label: '主机能力', value: `0x${(parsed.inputCapabilities || 0).toString(16).toUpperCase().padStart(4, '0')} · 镜像=${parsed.hostSupportsMirrorDisplay ? '支持' : '否'} · 画质=${parsed.hostSupportsStreamQuality ? '支持' : '否'} · 压感笔=${parsed.hostSupportsStylusPen ? '支持' : '否'} · 画布触控=${parsed.hostSupportsCanvasNativeTouch ? '支持' : '否'} · 色彩=${parsed.hostSupportsColorProfile ? '支持' : '否'} · 剪贴板=${parsed.hostSupportsClipboardSync ? '支持' : '否'}` },
+      { label: '10-bit / HDR', value: `${dynamicRangeDisplayName(this.dynamicRangeMode)}（生效：${dynamicRangeDisplayName(this.activeDynamicRange)} · 格式=${this.activePixelFormat.length > 0 ? this.activePixelFormat.toUpperCase() : '--'}${this.hdrFallback8Bit ? ' · 已回退8-bit' : ''} · 本机Main10=${this.clientSupportsHevcMain10 ? '支持' : '否'}）` },
+      { label: '主机能力', value: `0x${(parsed.inputCapabilities || 0).toString(16).toUpperCase().padStart(4, '0')} · 镜像=${parsed.hostSupportsMirrorDisplay ? '支持' : '否'} · 画质=${parsed.hostSupportsStreamQuality ? '支持' : '否'} · 压感笔=${parsed.hostSupportsStylusPen ? '支持' : '否'} · 画布触控=${parsed.hostSupportsCanvasNativeTouch ? '支持' : '否'} · 色彩=${parsed.hostSupportsColorProfile ? '支持' : '否'} · HDR10=${parsed.hostSupportsHdr10 ? '支持' : '否'} · 剪贴板=${parsed.hostSupportsClipboardSync ? '支持' : '否'}` },
       { label: '触控后端', value: trackpadBackendLabel(parsed.trackpadBackend) },
       { label: '协商编码', value: `${parsed.codec || '未协商'}（偏好：${codecDisplayName(parsed.preferredCodec || this.preferredCodec)}）` },
       { label: '输出规格', value: `${parsed.resolution || parsed.profile || '未协商'}（目标：${resTargetLabel} · ${refreshLabel} / 屏幕 ${parsed.displayResolution || ''}@${parsed.displayRefreshHz || 0}Hz）` },
@@ -2782,6 +2845,14 @@ struct Index {
       colorProfileMode: normalizeColorProfileMode(this.colorProfileMode),
       activeColorProfile: normalizeColorProfileMode(this.activeColorProfile),
       hostSupportsColorProfile: this.hostSupportsColorProfile,
+      dynamicRangeMode: normalizeDynamicRangeMode(this.dynamicRangeMode),
+      activeDynamicRange: normalizeDynamicRangeMode(this.activeDynamicRange),
+      activePixelFormat: this.activePixelFormat,
+      clientSupportsHevcMain10: this.clientSupportsHevcMain10,
+      clientSupportsHdr10Display: this.clientSupportsHdr10Display,
+      hostSupportsHdr10: this.hostSupportsHdr10,
+      hdrFallback8Bit: this.hdrFallback8Bit,
+      isConnected: this.link.state === 'connected',
       preferredRefreshHz: this.preferredRefreshHz,
       preferredResolution: this.preferredResolution,
       customWidth: this.customWidth,
@@ -2825,6 +2896,7 @@ struct Index {
       onSelectStreamQuality: (preset: number) => this.selectStreamQuality(preset),
       onSelectMaxBitrateMbps: (mbps: number) => this.selectMaxBitrateMbps(mbps),
       onSelectColorProfile: (mode: number) => this.selectColorProfile(mode),
+      onSelectDynamicRangeMode: (mode: number) => this.selectDynamicRangeMode(mode),
       onSelectResolution: (key: string) => this.selectResolution(key),
       onCustomWidthChange: (val: string) => {
         this.customWidthDraft = val;
@@ -3330,6 +3402,8 @@ struct Index {
           fps: this.fps,
           bitrateMbps: this.bitrateMbps,
           activeCodec: this.activeCodec,
+          activePixelFormat: this.activePixelFormat,
+          activeDynamicRange: this.activeDynamicRange,
           activeResolution: this.activeResolution,
           dropRatePct: this.dropRatePct,
           linkRttMs: this.linkRttMs,
