@@ -2,6 +2,7 @@
 
 #include "audio_player.hpp"
 #include "deskmate/session.hpp"
+#include "mic_capture_lifecycle.hpp"
 #include "mic_capturer.hpp"
 #include "video_decoder.hpp"
 
@@ -140,22 +141,11 @@ private:
     std::unique_ptr<protocol::DeviceSession> session_;
     std::unique_ptr<VideoDecoder> decoder_;
     std::unique_ptr<AudioPlayer> audio_player_;
-    std::unique_ptr<MicCapturer> mic_capturer_;
     std::chrono::steady_clock::time_point last_audio_frame_at_{};
     bool audio_active_ = false;
-    bool mic_requested_ = false;
-    bool mic_active_ = false;
-    bool mic_muted_ = false;
-    bool mic_aec_ns_enabled_ = false;
-    std::uint64_t mic_control_seq_ = 0;
-    std::uint64_t mic_session_gen_ = 0;
-    std::uint64_t mic_request_gen_ = 0;
-    std::uint64_t mic_active_session_gen_ = 0;
-    std::uint64_t mic_active_request_gen_ = 0;
+    MicCaptureState mic_{};
     std::atomic<bool> has_pending_mic_uplink_{false};
     std::atomic<bool> has_pending_mic_control_{false};
-    std::deque<protocol::AudioFrame> mic_uplink_queue_;
-    std::deque<protocol::MicControlMessage> mic_control_outbound_queue_;
     std::optional<protocol::StreamProfile> pending_profile_;
     std::optional<protocol::NegotiatedStream> active_stream_;
     std::optional<protocol::NegotiatedStream> previous_stream_;

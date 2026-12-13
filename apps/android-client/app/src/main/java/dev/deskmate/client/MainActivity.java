@@ -3224,6 +3224,16 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             } else if (nativeHandle != 0L) {
                 NativeBridge.setMicCaptureGate(nativeHandle, false, 0L, 0L);
             }
+        } else if (res.action == MicSessionGate.HostAction.REJECT_BACKGROUND_START) {
+            pendingMicPermissionToken = null;
+            if (micActive || micCapturer.isRunning()) {
+                stopLocalMicCapture(true);
+                updateDisplayHudState();
+                lastStructureKey = "";
+            } else if (nativeHandle != 0L) {
+                NativeBridge.setMicCaptureGate(nativeHandle, false, 0L, 0L);
+                NativeBridge.sendMicControl(nativeHandle, 5, 0x00, 48000, 1);
+            }
         } else if (res.action == MicSessionGate.HostAction.UPDATE_MUTE) {
             micMuted = res.remoteMuted;
             micCapturer.setMuted(micMuted);

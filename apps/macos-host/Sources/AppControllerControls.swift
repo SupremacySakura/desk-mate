@@ -142,6 +142,16 @@ extension AppController {
             channel.micMuted = false
             channel.micPermissionDenied = false
             showClipboardToast("已开启「桌伴副屏麦克风 (DeskMate Mic)」", isWarning: false)
+        } else if status == -2 {
+            channel.micEnabled = false
+            channel.micMuted = false
+            channel.micRmsLevel = 0.0
+            let detail = takeBridgeMicError(bridge)
+            let msg = detail.isEmpty
+                ? "虚拟麦克风共享内存权限或初始化异常，请重新安装或修复虚拟麦克风插件"
+                : "虚拟麦克风共享内存异常（\(detail)），请重新安装或修复虚拟麦克风插件"
+            virtualMicStatusMessage = msg
+            showClipboardToast(msg, isWarning: true)
         } else {
             channel.micEnabled = false
             channel.micMuted = false
@@ -149,6 +159,13 @@ extension AppController {
             showClipboardToast("当前设备暂不支持纯 USB 麦克风上行", isWarning: true)
         }
         syncWindow()
+    }
+
+    func takeBridgeMicError(_ bridge: OpaquePointer) -> String {
+        var buf = [CChar](repeating: 0, count: 256)
+        let n = dm_bridge_take_mic_error(bridge, &buf, buf.count)
+        guard n > 0 else { return "" }
+        return String(cString: buf)
     }
 
     func promptInstallVirtualMicDriver(autoEnableLinkID: UInt64?) {
@@ -182,7 +199,8 @@ extension AppController {
                         other.micMuted = false
                         other.micRmsLevel = 0.0
                     }
-                    if dm_bridge_send_mic_control_for_link(bridge, linkID, 1, 0, 48000, 1) == 0 {
+                    let startStatus = dm_bridge_send_mic_control_for_link(bridge, linkID, 1, 0, 48000, 1)
+                    if startStatus == 0 {
                         channel.micEnabled = true
                         channel.micMuted = false
                         channel.micPermissionDenied = false
@@ -190,6 +208,14 @@ extension AppController {
                         channel.micEnabled = false
                         channel.micMuted = false
                         channel.micRmsLevel = 0.0
+                        if startStatus == -2 {
+                            let detail = self.takeBridgeMicError(bridge)
+                            let msg = detail.isEmpty
+                                ? "虚拟麦克风共享内存初始化失败，请重新安装或修复虚拟麦克风插件"
+                                : "虚拟麦克风共享内存异常（\(detail)），请重新安装或修复虚拟麦克风插件"
+                            self.virtualMicStatusMessage = msg
+                            self.showClipboardToast(msg, isWarning: true)
+                        }
                     }
                 }
             case .failure(let error):

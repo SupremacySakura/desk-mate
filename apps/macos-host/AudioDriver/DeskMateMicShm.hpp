@@ -8,7 +8,10 @@
 #include <cstdint>
 #include <cstring>
 #include <fcntl.h>
+#include <grp.h>
+#include <optional>
 #include <string>
+#include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -18,17 +21,22 @@ namespace deskmate::macos_mic {
 
 // Least-privilege macOS App <-> coreaudiod HAL shared memory layout:
 // - Dedicated parent directory `/Library/Application Support/DeskMate/VirtualMic`
-//   is created during privileged HAL installation with owner `<installing_uid>:_coreaudiod`
-//   and mode `02770` (setgid + rwxrwx---).
-// - The setgid bit ensures files created inside by the DeskMate App process inherit
-//   group `_coreaudiod` (gid 202), while mode `0660` grants read/write ONLY to the
-//   installing console user and `_coreaudiod`. Other local users have zero access
-//   (no read/write/traverse on parent dir or shm file).
-// - Multi-user constraint: because the directory owner is bound to the installing
-//   console user + `_coreaudiod`, switching to another local macOS user account
-//   requires re-running driver installation to update directory ownership.
+//   and shared file `mic_ring_v2.shm` are pre-created and verified during
+//   privileged HAL installation with owner `<installing_uid>:_coreaudiod`,
+//   directory mode `02770` (setgid + rwxrwx---), and file mode `0660` (rw-rw----).
+// - Dual-identity authorization invariant:
+//   * App runs as `<installing_uid>:<staff>` and authorizes via POSIX owner bits
+//     (`caller_euid == st_uid`) while verifying group == `_coreaudiod`.
+//   * HAL runs inside `coreaudiod` as `_coreaudiod:_coreaudiod` and authorizes via
+//     POSIX group bits (`caller_egid == st_gid == _coreaudiod`) while verifying
+//     owner == parent directory's non-root `<installing_uid>`.
+//   * Neither side broadly accepts root-owned `0660` files or world-accessible
+//     bits (`S_IRWXO`), and production callers open with `create_if_missing=false`.
+// - First-time sizing/header initialization of a verified pre-created file is
+//   serialized with `flock(LOCK_EX)` so App and HAL cannot race or corrupt the ring.
 // - Legacy `/tmp/deskmate_virtual_mic_v1.shm` is never opened for IPC and is only
-//   unlinked if `lstat` confirms it is a regular file owned by the current user/root.
+//   unlinked if `lstat` confirms it is a regular file with `st_nlink == 1` owned
+//   by the current user/root.
 inline constexpr const char* kMicShmDir =
     "/Library/Application Support/DeskMate/VirtualMic";
 inline constexpr const char* kMicShmPath =
@@ -48,13 +56,136 @@ enum class ShmOpenError : std::uint8_t {
   ParentDirInvalid = 2,
   ParentDirWorldAccessible = 3,
   ParentDirOwnerMismatch = 4,
-  SymlinkOrOpenFailed = 5,
-  NotRegularFile = 6,
-  UnexpectedHardLinks = 7,
-  WorldAccessiblePermissions = 8,
-  FileOwnerMismatch = 9,
-  TruncateOrChmodFailed = 10,
-  MmapFailed = 11,
+  ParentDirGroupMismatch = 5,
+  SymlinkOrOpenFailed = 6,
+  NotRegularFile = 7,
+  UnexpectedHardLinks = 8,
+  WorldAccessiblePermissions = 9,
+  FileOwnerMismatch = 10,
+  FileGroupMismatch = 11,
+  CoreAudioGroupNotFound = 12,
+  LockFailed = 13,
+  TruncateOrChmodFailed = 14,
+  MmapFailed = 15,
+};
+
+inline const char* shm_open_error_name(ShmOpenError err) noexcept {
+  switch (err) {
+    case ShmOpenError::Ok:
+      return "ok";
+    case ShmOpenError::InvalidPath:
+      return "invalid_path";
+    case ShmOpenError::ParentDirInvalid:
+      return "parent_dir_invalid";
+    case ShmOpenError::ParentDirWorldAccessible:
+      return "parent_dir_world_accessible";
+    case ShmOpenError::ParentDirOwnerMismatch:
+      return "parent_dir_owner_mismatch";
+    case ShmOpenError::ParentDirGroupMismatch:
+      return "parent_dir_group_mismatch";
+    case ShmOpenError::SymlinkOrOpenFailed:
+      return "shm_missing_or_open_failed";
+    case ShmOpenError::NotRegularFile:
+      return "not_regular_file";
+    case ShmOpenError::UnexpectedHardLinks:
+      return "unexpected_hard_links";
+    case ShmOpenError::WorldAccessiblePermissions:
+      return "world_accessible_permissions";
+    case ShmOpenError::FileOwnerMismatch:
+      return "file_owner_mismatch";
+    case ShmOpenError::FileGroupMismatch:
+      return "file_group_mismatch";
+    case ShmOpenError::CoreAudioGroupNotFound:
+      return "coreaudiod_group_not_found";
+    case ShmOpenError::LockFailed:
+      return "lock_failed";
+    case ShmOpenError::TruncateOrChmodFailed:
+      return "truncate_or_chmod_failed";
+    case ShmOpenError::MmapFailed:
+      return "mmap_failed";
+  }
+  return "unknown";
+}
+
+// Dynamically resolves the `_coreaudiod` group GID without hardcoding IDs.
+inline std::optional<gid_t> resolve_coreaudiod_gid() noexcept {
+  struct group* gr = ::getgrnam("_coreaudiod");
+  if (gr == nullptr) {
+    return std::nullopt;
+  }
+  return gr->gr_gid;
+}
+
+// Unified dual-identity authorization check for the parent IPC directory.
+// Accepts both the installing console user (matched via `caller_euid == parent_st.st_uid`)
+// and `_coreaudiod` HAL (matched via `caller_egid == parent_st.st_gid`), while
+// rejecting root-owned directories, world-accessible bits, and group mismatches.
+inline ShmOpenError validate_shm_parent_dir(
+    const struct stat& parent_st,
+    std::optional<gid_t> expected_group_gid,
+    uid_t caller_euid,
+    gid_t caller_egid) noexcept {
+  if (!S_ISDIR(parent_st.st_mode)) {
+    return ShmOpenError::ParentDirInvalid;
+  }
+  if ((parent_st.st_mode & S_IRWXO) != 0) {
+    return ShmOpenError::ParentDirWorldAccessible;
+  }
+  if (parent_st.st_uid == 0) {
+    return ShmOpenError::ParentDirOwnerMismatch;
+  }
+  if (expected_group_gid.has_value() &&
+      parent_st.st_gid != *expected_group_gid) {
+    return ShmOpenError::ParentDirGroupMismatch;
+  }
+  const bool caller_is_owner = (caller_euid == parent_st.st_uid);
+  const bool caller_is_group = (caller_egid == parent_st.st_gid);
+  if (!caller_is_owner && !caller_is_group) {
+    return ShmOpenError::ParentDirOwnerMismatch;
+  }
+  return ShmOpenError::Ok;
+}
+
+// Unified dual-identity authorization check for the opened SHM regular file.
+// Requires the file owner and group to match the validated parent directory
+// (`<installing_uid>:<_coreaudiod>`), rejects root-owned files, symlinks/non-regular
+// files, hard links (`st_nlink != 1`), and any `other` permission bits.
+inline ShmOpenError validate_shm_file(
+    const struct stat& parent_st,
+    const struct stat& file_st,
+    std::optional<gid_t> expected_group_gid,
+    uid_t caller_euid,
+    gid_t caller_egid) noexcept {
+  if (!S_ISREG(file_st.st_mode)) {
+    return ShmOpenError::NotRegularFile;
+  }
+  if (file_st.st_nlink != 1) {
+    return ShmOpenError::UnexpectedHardLinks;
+  }
+  if ((file_st.st_mode & S_IRWXO) != 0) {
+    return ShmOpenError::WorldAccessiblePermissions;
+  }
+  if (file_st.st_uid == 0 || file_st.st_uid != parent_st.st_uid) {
+    return ShmOpenError::FileOwnerMismatch;
+  }
+  if (file_st.st_gid != parent_st.st_gid ||
+      (expected_group_gid.has_value() &&
+       file_st.st_gid != *expected_group_gid)) {
+    return ShmOpenError::FileGroupMismatch;
+  }
+  const bool caller_is_owner = (caller_euid == file_st.st_uid);
+  const bool caller_is_group = (caller_egid == file_st.st_gid);
+  if (!caller_is_owner && !caller_is_group) {
+    return ShmOpenError::FileOwnerMismatch;
+  }
+  return ShmOpenError::Ok;
+}
+
+struct LegacyCleanupResult {
+  bool ok{true};       // true if file did not exist or was safely removed
+  bool existed{false}; // true if lstat observed an entry at legacy_path
+  bool removed{false}; // true if unlink succeeded on a verified regular file
+  int err_no{0};       // non-zero errno / EPERM / EACCES when ok == false
 };
 
 struct alignas(64) DeskMateMicShmLayout {
@@ -82,24 +213,62 @@ inline std::uint64_t monotonic_now_ns() noexcept {
 }
 
 // Safely removes legacy `/tmp/deskmate_virtual_mic_v1.shm` without following
-// symlinks or touching non-regular files / files owned by other users.
-inline bool cleanup_legacy_shm_file(
+// symlinks or touching non-regular files / hardlinks / files owned by other users.
+// Returns detailed status so callers can log/surface failures instead of silently
+// assuming cleanup succeeded.
+inline LegacyCleanupResult cleanup_legacy_shm_file_detailed(
     const char* legacy_path = kLegacyMicShmPath) noexcept {
+  LegacyCleanupResult res{};
   if (legacy_path == nullptr || legacy_path[0] == '\0') {
-    return false;
+    res.ok = false;
+    res.err_no = EINVAL;
+    return res;
   }
   struct stat st {};
   if (::lstat(legacy_path, &st) != 0) {
-    return errno == ENOENT;
+    if (errno == ENOENT) {
+      res.ok = true;
+      res.existed = false;
+      res.removed = false;
+      res.err_no = 0;
+      return res;
+    }
+    res.ok = false;
+    res.err_no = errno;
+    return res;
   }
-  if (!S_ISREG(st.st_mode)) {
-    return false;
+  res.existed = true;
+  if (!S_ISREG(st.st_mode) || st.st_nlink != 1) {
+    res.ok = false;
+    res.err_no = EPERM;
+    return res;
   }
   const uid_t euid = ::geteuid();
   if (euid != 0 && st.st_uid != euid) {
-    return false;
+    res.ok = false;
+    res.err_no = EACCES;
+    return res;
   }
-  return ::unlink(legacy_path) == 0 || errno == ENOENT;
+  if (::unlink(legacy_path) == 0) {
+    res.ok = true;
+    res.removed = true;
+    res.err_no = 0;
+    return res;
+  }
+  if (errno == ENOENT) {
+    res.ok = true;
+    res.removed = false;
+    res.err_no = 0;
+    return res;
+  }
+  res.ok = false;
+  res.err_no = errno;
+  return res;
+}
+
+inline bool cleanup_legacy_shm_file(
+    const char* legacy_path = kLegacyMicShmPath) noexcept {
+  return cleanup_legacy_shm_file_detailed(legacy_path).ok;
 }
 
 class SharedMicRing {
@@ -111,16 +280,21 @@ class SharedMicRing {
   SharedMicRing& operator=(const SharedMicRing&) = delete;
 
   [[nodiscard]] ShmOpenError last_error() const noexcept { return last_error_; }
+  [[nodiscard]] int last_errno() const noexcept { return last_errno_; }
 
-  bool open(bool create_if_missing = true,
-            const char* path_override = nullptr) noexcept {
+  bool open(bool create_if_missing = false,
+            const char* path_override = nullptr,
+            std::optional<gid_t> expected_group_gid_override = std::nullopt,
+            bool allow_initialize_existing = true) noexcept {
     if (layout_ != nullptr) {
       last_error_ = ShmOpenError::Ok;
+      last_errno_ = 0;
       return true;
     }
-    const char* target_path =
-        (path_override != nullptr && path_override[0] != '\0') ? path_override
-                                                               : kMicShmPath;
+    last_errno_ = 0;
+    const bool using_default_path =
+        (path_override == nullptr || path_override[0] == '\0');
+    const char* target_path = using_default_path ? kMicShmPath : path_override;
     const std::string path_str(target_path);
     const std::size_t slash = path_str.find_last_of('/');
     if (slash == std::string::npos || slash == 0 ||
@@ -130,30 +304,37 @@ class SharedMicRing {
     }
     const std::string parent_dir = path_str.substr(0, slash);
 
+    std::optional<gid_t> expected_group_gid = expected_group_gid_override;
+    if (!expected_group_gid.has_value() && using_default_path) {
+      expected_group_gid = resolve_coreaudiod_gid();
+      if (!expected_group_gid.has_value()) {
+        last_error_ = ShmOpenError::CoreAudioGroupNotFound;
+        return false;
+      }
+    }
+
     const uid_t euid = ::geteuid();
     const gid_t egid = ::getegid();
 
-    // 1. Validate parent directory: must be a real directory (not symlink),
-    // must NOT grant any permissions to "other" (rejects /tmp and world-r/w/x
-    // dirs), and must be owned by current user, root, or current group
-    // (e.g. `_coreaudiod` when opened by the HAL plugin).
+    // 1. Validate parent directory: real directory (not symlink), zero `other`
+    // permissions, non-root installing owner, expected `_coreaudiod` group,
+    // and caller authorized via either owner (App) or group (HAL).
     struct stat parent_st {};
-    if (::lstat(parent_dir.c_str(), &parent_st) != 0 ||
-        !S_ISDIR(parent_st.st_mode)) {
+    if (::lstat(parent_dir.c_str(), &parent_st) != 0) {
+      last_errno_ = errno;
       last_error_ = ShmOpenError::ParentDirInvalid;
       return false;
     }
-    if ((parent_st.st_mode & S_IRWXO) != 0) {
-      last_error_ = ShmOpenError::ParentDirWorldAccessible;
-      return false;
-    }
-    if (parent_st.st_uid != euid && parent_st.st_uid != 0 &&
-        parent_st.st_gid != egid) {
-      last_error_ = ShmOpenError::ParentDirOwnerMismatch;
+    const ShmOpenError parent_err =
+        validate_shm_parent_dir(parent_st, expected_group_gid, euid, egid);
+    if (parent_err != ShmOpenError::Ok) {
+      last_error_ = parent_err;
       return false;
     }
 
     // 2. Open without following symlinks and without blocking on FIFOs.
+    // Production callers pass create_if_missing=false and rely on the
+    // privileged installer to pre-create `<installing_uid>:_coreaudiod` 0660.
     bool created_now = false;
     int fd = ::open(target_path, O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0 && errno == ENOENT && create_if_missing) {
@@ -168,48 +349,68 @@ class SharedMicRing {
       }
     }
     if (fd < 0) {
+      last_errno_ = errno;
       last_error_ = ShmOpenError::SymlinkOrOpenFailed;
       return false;
     }
 
-    // 3. Validate opened descriptor metadata before touching size or mapping.
+    // 3. Validate opened descriptor metadata before locking, sizing, or mapping.
     struct stat st {};
-    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+    if (::fstat(fd, &st) != 0) {
+      last_errno_ = errno;
       ::close(fd);
       last_error_ = ShmOpenError::NotRegularFile;
       return false;
     }
-    if (st.st_nlink != 1) {
+    const ShmOpenError file_err =
+        validate_shm_file(parent_st, st, expected_group_gid, euid, egid);
+    if (file_err != ShmOpenError::Ok) {
       ::close(fd);
-      last_error_ = ShmOpenError::UnexpectedHardLinks;
+      last_error_ = file_err;
       return false;
     }
-    if ((st.st_mode & S_IRWXO) != 0) {
+
+    // 4. Serialize first-time sizing and header initialization with flock(LOCK_EX)
+    // so App and coreaudiod HAL cannot race on a newly pre-created file.
+    while (::flock(fd, LOCK_EX) != 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      last_errno_ = errno;
       ::close(fd);
-      last_error_ = ShmOpenError::WorldAccessiblePermissions;
+      last_error_ = ShmOpenError::LockFailed;
       return false;
     }
-    if (st.st_uid != euid && st.st_uid != 0 && st.st_gid != egid) {
+
+    if (::fstat(fd, &st) != 0) {
+      last_errno_ = errno;
+      (void)::flock(fd, LOCK_UN);
       ::close(fd);
-      last_error_ = ShmOpenError::FileOwnerMismatch;
+      last_error_ = ShmOpenError::NotRegularFile;
       return false;
     }
 
     const off_t target_size = static_cast<off_t>(sizeof(DeskMateMicShmLayout));
     if (created_now) {
       if (::fchmod(fd, 0660) != 0 || ::ftruncate(fd, target_size) != 0) {
+        last_errno_ = errno;
+        (void)::flock(fd, LOCK_UN);
         ::close(fd);
         last_error_ = ShmOpenError::TruncateOrChmodFailed;
         return false;
       }
       if (::fstat(fd, &st) != 0 || (st.st_mode & S_IRWXO) != 0 ||
           st.st_size < target_size) {
+        last_errno_ = errno;
+        (void)::flock(fd, LOCK_UN);
         ::close(fd);
         last_error_ = ShmOpenError::TruncateOrChmodFailed;
         return false;
       }
     } else if (st.st_size < target_size) {
-      if (!create_if_missing || ::ftruncate(fd, target_size) != 0) {
+      if (!allow_initialize_existing || ::ftruncate(fd, target_size) != 0) {
+        last_errno_ = errno;
+        (void)::flock(fd, LOCK_UN);
         ::close(fd);
         last_error_ = ShmOpenError::TruncateOrChmodFailed;
         return false;
@@ -218,8 +419,10 @@ class SharedMicRing {
 
     void* mem = ::mmap(nullptr, sizeof(DeskMateMicShmLayout),
                        PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    ::close(fd);
     if (mem == MAP_FAILED) {
+      last_errno_ = errno;
+      (void)::flock(fd, LOCK_UN);
+      ::close(fd);
       last_error_ = ShmOpenError::MmapFailed;
       return false;
     }
@@ -236,7 +439,10 @@ class SharedMicRing {
       layout_->last_write_ns.store(0ULL, std::memory_order_relaxed);
       std::memset(layout_->samples, 0, sizeof(layout_->samples));
     }
+    (void)::flock(fd, LOCK_UN);
+    ::close(fd);
     last_error_ = ShmOpenError::Ok;
+    last_errno_ = 0;
     return true;
   }
 
@@ -386,6 +592,7 @@ class SharedMicRing {
  private:
   DeskMateMicShmLayout* layout_{nullptr};
   ShmOpenError last_error_{ShmOpenError::Ok};
+  int last_errno_{0};
 };
 
 }  // namespace deskmate::macos_mic

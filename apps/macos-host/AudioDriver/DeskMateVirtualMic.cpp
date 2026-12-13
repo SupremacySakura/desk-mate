@@ -110,7 +110,7 @@ OSStatus dm_Initialize(AudioServerPlugInDriverRef,
   ensure_timebase_initialized();
   std::lock_guard lock(g_state.mutex);
   g_state.host = inHost;
-  (void)g_state.shm.open(true);
+  (void)g_state.shm.open(false);
   return kAudioHardwareNoError;
 }
 
@@ -869,7 +869,7 @@ OSStatus dm_StartIO(AudioServerPlugInDriverRef, AudioObjectID inDeviceObjectID,
   ensure_timebase_initialized();
   std::lock_guard lock(g_state.mutex);
   if (g_state.io_running_count == 0U) {
-    (void)g_state.shm.open(true);
+    (void)g_state.shm.open(false);
     g_state.anchor_host_time = mach_absolute_time();
     g_state.number_time_stamps = 0ULL;
   }
@@ -957,7 +957,7 @@ OSStatus dm_DoIOOperation(AudioServerPlugInDriverRef,
     return kAudioHardwareNoError;
   }
   if (!g_state.shm.is_open()) {
-    (void)g_state.shm.open(true);
+    (void)g_state.shm.open(false);
   }
   g_state.shm.read_float_frames(out, inIOBufferFrameSize, ch);
   if (gain < 0.999F) {

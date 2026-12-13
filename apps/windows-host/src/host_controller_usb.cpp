@@ -1085,6 +1085,18 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
             active_mic_link_id_.store(0, std::memory_order_release);
             virtual_mic_.stop();
           }
+        } else if (msg.command ==
+                       deskmate::protocol::MicControlCommand::StatusReport &&
+                   (msg.flags & deskmate::protocol::kMicControlFlagAck) == 0) {
+          ch->mic_enabled.store(false, std::memory_order_release);
+          ch->mic_muted.store(false, std::memory_order_release);
+          ch->mic_rms_level.store(0.0F, std::memory_order_release);
+          if (active_mic_link_id_.load(std::memory_order_acquire) == ch->link_id) {
+            active_mic_link_id_.store(0, std::memory_order_release);
+            virtual_mic_.stop();
+          }
+          append_log("[link " + std::to_string(ch->link_id) +
+                     "] 设备端回报麦克风已停止，已复位本地开关");
         }
       }
 

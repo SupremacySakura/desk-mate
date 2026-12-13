@@ -179,6 +179,51 @@ public final class MicSessionGateTest {
             "Reused token must be ignored");
     }
 
+    private static void testBackgroundStartEmitsSingleRejectionReceiptAndDeduplicates() {
+        final MicSessionGate gate = new MicSessionGate();
+        // Start active in foreground, then move to true background (onStop sends one receipt).
+        gate.onHostSnapshot(true, 20L, 1L, true, false, 1L);
+        gate.onCaptureStarted(20L, 1L, false);
+        expect(gate.onTrueBackground(),
+            "Active -> background must trigger single onStop stop notification");
+        expect(!gate.isCaptureActive(), "Capture must be inactive in background");
+
+        // Polling the same snapshot while still in background must NOT emit a duplicate receipt.
+        final MicSessionGate.HostSyncResult sameSnap =
+            gate.onHostSnapshot(true, 20L, 1L, true, false, 1L);
+        expect(sameSnap.action == MicSessionGate.HostAction.NONE,
+            "Unchanged snapshot in background must not send duplicate receipt");
+
+        // Already in background & inactive: a new explicit host Start must emit REJECT_BACKGROUND_START.
+        final MicSessionGate.HostSyncResult bgStart1 =
+            gate.onHostSnapshot(true, 20L, 2L, true, false, 2L);
+        expect(bgStart1.action == MicSessionGate.HostAction.REJECT_BACKGROUND_START,
+            "New explicit host Start while already in background must emit rejection receipt");
+        expect(!gate.isCaptureActive(), "Must not start capture in background");
+        expect(!gate.isPermissionPending(), "Must not open permission prompt in background");
+
+        // Polling the same rejected snapshot again must deduplicate to NONE.
+        final MicSessionGate.HostSyncResult bgStart1Poll =
+            gate.onHostSnapshot(true, 20L, 2L, true, false, 2L);
+        expect(bgStart1Poll.action == MicSessionGate.HostAction.NONE,
+            "Repeated poll of same background Start snapshot must return NONE");
+
+        // Host receives StatusReport(flags=0), clears its UI, and user clicks Start again -> new seq/gen.
+        final MicSessionGate.HostSyncResult bgStart2 =
+            gate.onHostSnapshot(true, 20L, 3L, true, false, 3L);
+        expect(bgStart2.action == MicSessionGate.HostAction.REJECT_BACKGROUND_START,
+            "Subsequent new explicit host Start in background must emit rejection receipt again");
+
+        // Host clears Start, user returns to foreground, then host sends a fresh Start -> normal start.
+        gate.onHostSnapshot(true, 20L, 4L, false, false, 4L);
+        expect(!gate.onForeground(true, 20L, 4L, false, false),
+            "Returning to foreground while host is stopped must remain idle");
+        final MicSessionGate.HostSyncResult fgStart =
+            gate.onHostSnapshot(true, 20L, 5L, true, false, 5L);
+        expect(fgStart.action == MicSessionGate.HostAction.START_OR_REQUEST_PERMISSION,
+            "New host Start after returning to foreground must start/request permission normally");
+    }
+
     public static void main(String[] args) {
         testStartThenGrantStartsNormally();
         testStartStopGrantDoesNotStart();
@@ -187,6 +232,7 @@ public final class MicSessionGateTest {
         testRapidStartStopAndStaleCallbackIntoNewSession();
         testActiveCaptureBackgroundAndForegroundFlows();
         testPermissionDeniedReportsOnce();
+        testBackgroundStartEmitsSingleRejectionReceiptAndDeduplicates();
         System.out.println("MicSessionGateTest: ALL PASSED");
     }
 }

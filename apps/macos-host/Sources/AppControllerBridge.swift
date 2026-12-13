@@ -179,6 +179,12 @@ extension AppController {
                     channel.micPermissionDenied = false
                 }
             }
+            let runtimeMicErr = takeBridgeMicError(bridge)
+            if !runtimeMicErr.isEmpty {
+                let msg = "虚拟麦克风共享内存异常（\(runtimeMicErr)），已自动关闭，请重新安装或修复虚拟麦克风插件"
+                virtualMicStatusMessage = msg
+                showClipboardToast(msg, isWarning: true)
+            }
             let liveMode = snap.workMode ?? dm_bridge_link_work_mode(bridge, channel.linkID)
             if liveMode != channel.workMode {
                 let prevMode = channel.workMode

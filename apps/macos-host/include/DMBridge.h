@@ -113,11 +113,16 @@ int32_t dm_bridge_link_color_profile(DMBridge *bridge, uint64_t link_id,
 int32_t dm_bridge_send_color_profile_ack_for_link(DMBridge *bridge,
                                                   uint64_t link_id,
                                                   int32_t effective_mode);
-/* Sends a MicControl command (1=Start, 2=Stop, 3=Mute, 4=Unmute) to link_id. Returns 0 on success. */
+/* Sends a MicControl command (1=Start, 2=Stop, 3=Mute, 4=Unmute) to link_id.
+   Returns 0 on success, -1 if link/session is unavailable, -2 if virtual mic
+   shared memory validation/open failed (driver reinstall/repair required). */
 int32_t dm_bridge_send_mic_control_for_link(DMBridge *bridge, uint64_t link_id,
                                             uint8_t command, uint8_t flags,
                                             uint32_t sample_rate_hz,
                                             uint8_t channels);
+/* Copies and clears the latest virtual microphone error message into buf.
+   Returns bytes written (excluding NUL), or 0 if no pending error. */
+int32_t dm_bridge_take_mic_error(DMBridge *bridge, char *buf, size_t buf_cap);
 /* Reads the current virtual microphone state and RMS level [0, 1] for link_id. Returns 1 if link exists. */
 int32_t dm_bridge_link_mic_state(DMBridge *bridge, uint64_t link_id,
                                  int32_t *enabled_out, int32_t *muted_out,

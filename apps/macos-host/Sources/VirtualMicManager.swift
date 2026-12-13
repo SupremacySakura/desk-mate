@@ -47,24 +47,33 @@ enum VirtualMicManager {
         }
         let escapedSrc = shellEscape(sourcePath)
         let escapedDst = shellEscape(installedDriverPath)
+        let escapedParentDir = shellEscape("/Library/Application Support/DeskMate")
         let escapedShmDir = shellEscape(shmDir)
         let escapedShm = shellEscape(shmPath)
         let escapedLegacyShm = shellEscape(legacyShmPath)
         let ownerUid = getuid()
-        // Create dedicated IPC directory owned by `<installing_uid>:_coreaudiod` with
-        // mode 2770 (setgid + rwxrwx---) so only the installing user and coreaudiod
-        // can access the shared PCM ring; other local users have zero access.
+        // Pre-create and verify the dedicated IPC directory (`<installing_uid>:_coreaudiod`,
+        // mode 2770) and shared ring file (`mic_ring_v2.shm`, mode 0660, regular file,
+        // non-symlink, st_nlink==1) under `umask 007` so neither App nor coreaudiod needs
+        // to create files at runtime and neither is affected by user umask.
         let shellCommand = [
+            "umask 007",
             "mkdir -p /Library/Audio/Plug-Ins/HAL",
             "rm -rf \(escapedDst)",
             "cp -R \(escapedSrc) \(escapedDst)",
             "xattr -dr com.apple.quarantine \(escapedDst) 2>/dev/null || true",
             "chown -R root:wheel \(escapedDst)",
             "codesign --force --sign - \(escapedDst)",
+            "if [ -L \(escapedParentDir) ] || [ -L \(escapedShmDir) ]; then echo 'Refusing symlink IPC directory' >&2; exit 1; fi",
             "mkdir -p \(escapedShmDir)",
             "chown \(ownerUid):_coreaudiod \(escapedShmDir)",
             "chmod 2770 \(escapedShmDir)",
-            "if [ ! -L \(escapedShm) ] && [ -f \(escapedShm) ]; then chown \(ownerUid):_coreaudiod \(escapedShm) && chmod 0660 \(escapedShm); fi",
+            "if [ -L \(escapedShm) ]; then rm -f \(escapedShm); elif [ -e \(escapedShm) ] && [ ! -f \(escapedShm) ]; then echo 'Refusing non-regular SHM path' >&2; exit 1; fi",
+            "if [ -f \(escapedShm) ] && [ \"$(stat -f '%l' \(escapedShm))\" != \"1\" ]; then rm -f \(escapedShm); fi",
+            "if [ ! -e \(escapedShm) ]; then install -m 0660 -o \(ownerUid) -g _coreaudiod /dev/null \(escapedShm); fi",
+            "chown \(ownerUid):_coreaudiod \(escapedShm)",
+            "chmod 0660 \(escapedShm)",
+            "test ! -L \(escapedShm) && test -f \(escapedShm) && test \"$(stat -f '%l %u %Lp' \(escapedShm))\" = \"1 \(ownerUid) 660\"",
             "if [ ! -L \(escapedLegacyShm) ] && [ -f \(escapedLegacyShm) ]; then rm -f \(escapedLegacyShm); fi",
             "launchctl kickstart -kp system/com.apple.audio.coreaudiod >/dev/null 2>&1 || killall coreaudiod >/dev/null 2>&1 || true"
         ].joined(separator: " && ")

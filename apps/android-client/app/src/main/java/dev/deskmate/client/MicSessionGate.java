@@ -15,7 +15,8 @@ final class MicSessionGate {
         NONE,
         START_OR_REQUEST_PERMISSION,
         UPDATE_MUTE,
-        STOP_AND_CLEAR
+        STOP_AND_CLEAR,
+        REJECT_BACKGROUND_START
     }
 
     enum PermissionDecision {
@@ -143,6 +144,8 @@ final class MicSessionGate {
         }
 
         // Host requests Start. Never capture or prompt while in true background.
+        // When already in background and locally inactive, emit one rejection receipt
+        // per new host Start (deduplicated by stateChanged / controlSeq).
         if (!inForeground) {
             final boolean shouldStop = captureActive || permissionPending;
             invalidatePendingAndBumpLocalGen();
@@ -151,7 +154,7 @@ final class MicSessionGate {
             activeHostRequestGen = 0L;
             localMuted = false;
             return new HostSyncResult(
-                shouldStop ? HostAction.STOP_AND_CLEAR : HostAction.NONE,
+                shouldStop ? HostAction.STOP_AND_CLEAR : HostAction.REJECT_BACKGROUND_START,
                 sessionGen, hostRequestGen, liveRemoteMuted);
         }
 

@@ -92,6 +92,10 @@ build "$BUILD/windows-host-smoke" \
   "$ROOT/apps/windows-host/src/virtual_display.cpp" \
   "${COMMON_SOURCES[@]}" "${CORE_SOURCES[@]}"
 
+build "$BUILD/harmonyos-mic-lifecycle-tests" \
+  -I"$ROOT/apps/harmonyos-client/entry/src/main/cpp" \
+  "$ROOT/apps/harmonyos-client/tests/mic_capture_lifecycle_test.cpp"
+
 echo "==> Android accessory fd contract"
 bash "$ROOT/apps/common/tests/run_android_io_test.sh"
 
@@ -100,5 +104,6 @@ bash "$ROOT/apps/common/tests/run_android_io_test.sh"
 "$BUILD/update-tests"
 "$BUILD/aoa-session-tests"
 "$BUILD/windows-contract-tests"
+"$BUILD/harmonyos-mic-lifecycle-tests"
 
 echo "all platform test suites passed"

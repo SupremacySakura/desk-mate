@@ -7,6 +7,65 @@
 
 using namespace deskmate::macos_bridge;
 
+namespace deskmate::macos_bridge {
+
+void cleanup_legacy_virtual_mic_shm(DMBridge *bridge) {
+  if (bridge == nullptr) {
+    return;
+  }
+  std::string path_override;
+  {
+    std::lock_guard mic_lock(bridge->virtual_mic_mutex);
+    path_override = bridge->legacy_mic_shm_path_override;
+  }
+  const char *target = path_override.empty()
+                           ? deskmate::macos_mic::kLegacyMicShmPath
+                           : path_override.c_str();
+  const auto res = deskmate::macos_mic::cleanup_legacy_shm_file_detailed(target);
+  if (!res.ok) {
+    bridge->log(std::string("[virtual-mic] failed to remove legacy shm (") +
+                target + "): errno=" + std::to_string(res.err_no) + " (" +
+                std::strerror(res.err_no) + ")");
+  } else if (res.removed) {
+    bridge->log(std::string("[virtual-mic] removed legacy shm: ") + target);
+  }
+}
+
+bool ensure_virtual_mic_shm_open_locked(DMBridge *bridge,
+                                        std::string *error_out) {
+  if (bridge == nullptr) {
+    if (error_out != nullptr) {
+      *error_out = "bridge_null";
+    }
+    return false;
+  }
+  if (bridge->virtual_mic_shm.is_open()) {
+    return true;
+  }
+  const char *override_path = bridge->virtual_mic_shm_path_override.empty()
+                                  ? nullptr
+                                  : bridge->virtual_mic_shm_path_override.c_str();
+  if (bridge->virtual_mic_shm.open(/*create_if_missing=*/false, override_path)) {
+    bridge->virtual_mic_last_error.clear();
+    return true;
+  }
+  const auto err = bridge->virtual_mic_shm.last_error();
+  const int err_no = bridge->virtual_mic_shm.last_errno();
+  std::string detail =
+      std::string(deskmate::macos_mic::shm_open_error_name(err));
+  if (err_no != 0) {
+    detail += " (errno=" + std::to_string(err_no) + ": " +
+              std::strerror(err_no) + ")";
+  }
+  bridge->virtual_mic_last_error = detail;
+  if (error_out != nullptr) {
+    *error_out = detail;
+  }
+  return false;
+}
+
+}  // namespace deskmate::macos_bridge
+
 extern "C" {
 
 DMBridge *dm_bridge_create(const DMBridgeConfig *config) {
@@ -28,6 +87,7 @@ DMBridge *dm_bridge_create(const DMBridgeConfig *config) {
   if (libusb_init(&bridge->context) != LIBUSB_SUCCESS) {
     bridge->context = nullptr;
   }
+  cleanup_legacy_virtual_mic_shm(bridge);
   return bridge;
 }
 
@@ -249,10 +309,33 @@ int32_t dm_bridge_send_mic_control_for_link(DMBridge *bridge, uint64_t link_id,
   const std::uint32_t eff_rate = sample_rate_hz > 0 ? sample_rate_hz : 48000U;
   const std::uint8_t eff_channels = channels > 0 ? channels : 1U;
 
-  // Enforce single active mic source: before starting a new device, explicitly
-  // send Stop to any other active link, clear its UI/RMS state, and zero the
-  // HAL shared ring so no stale PCM leaks across device switches.
+  // Before sending Start to mobile, clean up any legacy /tmp shm file and
+  // strictly validate/open the least-privilege HAL shared ring. If SHM cannot
+  // be opened, abort before sending Start, clear active owner/UI/RMS, and
+  // return -2 so the UI prompts the user to reinstall or repair the driver.
   if (cmd == deskmate::protocol::MicControlCommand::Start) {
+    cleanup_legacy_virtual_mic_shm(bridge);
+    std::string shm_error;
+    bool shm_ready = false;
+    {
+      std::lock_guard mic_lock(bridge->virtual_mic_mutex);
+      shm_ready = ensure_virtual_mic_shm_open_locked(bridge, &shm_error);
+    }
+    if (!shm_ready) {
+      bridge->log("[virtual-mic] cannot open shared ring before Start: " +
+                  shm_error);
+      dm_bridge_silence_virtual_mic(bridge);
+      link->mic_enabled.store(false, std::memory_order_release);
+      link->mic_muted.store(false, std::memory_order_release);
+      link->mic_aec_ns_enabled.store(false, std::memory_order_release);
+      link->mic_rms_level.store(0.0F, std::memory_order_release);
+      link->mic_last_frame_ns.store(0ULL, std::memory_order_release);
+      return -2;
+    }
+
+    // Enforce single active mic source: before starting a new device, explicitly
+    // send Stop to any other active link, clear its UI/RMS state, and zero the
+    // HAL shared ring so no stale PCM leaks across device switches.
     const std::uint64_t prev_owner =
         bridge->active_mic_link_id.load(std::memory_order_acquire);
     const bool switching_source = (prev_owner != 0ULL && prev_owner != link_id);
@@ -333,9 +416,6 @@ int32_t dm_bridge_send_mic_control_for_link(DMBridge *bridge, uint64_t link_id,
       link->mic_permission_denied.store(false, std::memory_order_release);
       bridge->active_mic_link_id.store(link_id, std::memory_order_release);
       std::lock_guard mic_lock(bridge->virtual_mic_mutex);
-      if (!bridge->virtual_mic_shm.is_open()) {
-        (void)bridge->virtual_mic_shm.open(true);
-      }
       bridge->virtual_mic_shm.set_active(true);
       bridge->virtual_mic_shm.set_muted(false);
     } else if (cmd == deskmate::protocol::MicControlCommand::Stop) {
@@ -383,6 +463,30 @@ int32_t dm_bridge_send_mic_control_for_link(DMBridge *bridge, uint64_t link_id,
     bridge->virtual_mic_shm.reset_silence();
   }
   return result;
+}
+
+int32_t dm_bridge_take_mic_error(DMBridge *bridge, char *buf, size_t buf_cap) {
+  if (bridge == nullptr) {
+    return 0;
+  }
+  std::string err;
+  {
+    std::lock_guard mic_lock(bridge->virtual_mic_mutex);
+    err.swap(bridge->virtual_mic_last_error);
+  }
+  if (err.empty()) {
+    if (buf != nullptr && buf_cap > 0) {
+      buf[0] = '\0';
+    }
+    return 0;
+  }
+  if (buf != nullptr && buf_cap > 0) {
+    const std::size_t n = std::min(err.size(), buf_cap - 1);
+    std::memcpy(buf, err.data(), n);
+    buf[n] = '\0';
+    return static_cast<int32_t>(n);
+  }
+  return static_cast<int32_t>(err.size());
 }
 
 int32_t dm_bridge_link_mic_state(DMBridge *bridge, uint64_t link_id,
@@ -545,6 +649,7 @@ int32_t dm_bridge_start(DMBridge *bridge) {
   if (bridge == nullptr || bridge->discovery_worker.joinable()) {
     return -1;
   }
+  cleanup_legacy_virtual_mic_shm(bridge);
   bridge->stop_requested.store(false);
   bridge->discovery_worker = std::thread(discovery_main, bridge);
   return 0;

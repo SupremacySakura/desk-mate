@@ -274,6 +274,12 @@ void wait_stop_or_link(const std::shared_ptr<DeviceLink> &link,
                        std::chrono::milliseconds duration);
 void teardown_link(const std::shared_ptr<DeviceLink> &link);
 void link_worker(std::shared_ptr<DeviceLink> link);
+void cleanup_legacy_virtual_mic_shm(DMBridge *bridge);
+bool ensure_virtual_mic_shm_open_locked(DMBridge *bridge,
+                                        std::string *error_out = nullptr);
+void handle_mic_control_message_locked(
+    const std::shared_ptr<DeviceLink> &link,
+    const deskmate::protocol::MicControlMessage &mmsg);
 
 }  // namespace deskmate::macos_bridge
 
@@ -504,6 +510,9 @@ struct DMBridge {
 
   std::mutex virtual_mic_mutex;
   deskmate::macos_mic::SharedMicRing virtual_mic_shm;
+  std::string virtual_mic_shm_path_override;
+  std::string legacy_mic_shm_path_override;
+  std::string virtual_mic_last_error;
   std::atomic<std::uint64_t> active_mic_link_id{0};
 
   DMLogCallback log_callback = nullptr;
