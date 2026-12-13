@@ -3310,6 +3310,11 @@ struct Index {
             .zIndex(20)
         }
       } else {
+        // DisplayHudOverlay 内部根 Stack 已自带 .hitTestBehavior(HitTestMode.None) 与 .zIndex(10)。
+        // 严禁在自定义 @Component 调用点直接链式附加 .zIndex() 等外层通用属性：ArkUI 会生成一层
+        // 全屏 HitTestMode.Default 的 __Common__ 包装节点，拦截整屏触控、手写笔与悬浮事件。
+        // Keep DisplayHudOverlay free of outer modifiers (e.g. .zIndex()); its root Stack sets
+        // HitTestMode.None + zIndex(10), whereas outer modifiers create a blocking __Common__ wrapper.
         DisplayHudOverlay({
           isPhone: this.isPhone,
           isPortrait: this.resolveEffectivePortrait(),
@@ -3352,7 +3357,6 @@ struct Index {
             });
           }
         })
-          .zIndex(10)
 
         if (this.displayGestureToastVisible && this.displayGestureToastText.length > 0) {
           Row({ space: 7 }) {

@@ -692,7 +692,7 @@ export struct DisplayHudOverlay {
     .width('100%')
     .height('100%')
     .hitTestBehavior(HitTestMode.None)
-    .zIndex(2)
+    .zIndex(10)
     .onAreaChange((_oldArea: Area, newArea: Area) => {
       const w: number = Number(newArea.width);
       const h: number = Number(newArea.height);
