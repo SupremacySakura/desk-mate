@@ -77,12 +77,13 @@ make device-foreground HDC=$HDC BUNDLE=com.supremacy.deskmate
 
 ## 权限
 
-`module.json5` 中声明的权限只有两项，**没有任何网络权限**：
+`module.json5` 中仅声明 3 项普通权限，**没有任何网络权限与受限 ACL 权限**：
 
 | 权限 | 用途 |
 | --- | --- |
 | `ohos.permission.VIBRATE` | 键鼠模式按键轻振反馈（可在设置中关闭） |
-| `ohos.permission.KEEP_BACKGROUND_RUNNING` | 电脑音频路由期间的后台播放保活（`audioPlayback` 后台模式） |
+| `ohos.permission.KEEP_BACKGROUND_RUNNING` | 电脑音频路由下行期间的后台播放保活（仅 `audioPlayback` 后台模式） |
+| `ohos.permission.MICROPHONE` | 仅在用户主动开启「纯 USB 虚拟麦克风」时动态申请，仅限前台与锁屏活跃期收音（**不新增 `audioRecording` 后台模式**），切至后台显式停止采集 |
 
 ## 首页信息架构（方案 A）
 
@@ -97,7 +98,7 @@ make device-foreground HDC=$HDC BUNDLE=com.supremacy.deskmate
 - **输出分辨率**（设置 → 输出分辨率）：**自适应**（默认跟随屏幕 / 安全区净像素）、6 档常用预设（`1280×720`、`1920×1080`、`1920×1200`、`2560×1440`、`2560×1600`、`2160×1440`）与 **自定义** 宽高输入。校验范围 `640–3840 × 480–2160`、宽高比 `≤ 3.5:1`、横屏偶数对齐。
 - **画面安全区**：**自动避让 / 对称居中 / 全屏铺满** 三档。「全屏铺满」仅清零安全区边距，仍按协商分辨率等比居中显示以避免异比例拉伸。
 - **方向**：副屏模式支持 **横屏（默认）/ 竖屏 / 自动旋转** 三档（自动旋转带 600 ms 防抖）；键盘与触控板模式保持横屏自适应；接入前手机锁定竖屏。全屏 HUD 提供一键横竖屏翻转（翻转后按真实宽高重新上报并触发 `PeerReconnect` 同链路软重连）。
-- **画质模式与最高码率**（设置）：**画质模式**（标准 / 文字清晰）与 **最高码率**（自动，或 15 / 25 / 45 / 60 / 80 Mbps 档位）。选择后通过 `SetStreamQuality`（`0x0D`）热更新到主机，**实时生效、无需重连**；`normalizeMaxBitrateMbps()` 把取值钳制到 `5–120 Mbps`（`0` 表示自动）。主机未回报 `kInputCapStreamQuality` 时仍会写入设置，但会提示「当前电脑端版本暂不支持实时画质切换 / 最高码率调节」。
+- **画质模式、最高码率与色彩模式**（设置）：**画质模式**（标准 / 文字清晰）与 **最高码率**（自动，或 15 / 25 / 45 / 60 / 80 Mbps 档位）通过 `SetStreamQuality`（`0x0D`）热更新；**色彩模式**（自动 / 标准 sRGB / 广色域 P3）通过 `SetColorProfile`（`0x1A`）轻量重配（旧主机自动隐藏）。**实时生效、无需重连**；`normalizeMaxBitrateMbps()` 把码率上限钳制到 `5–120 Mbps`（`0` 表示自动）。主机未回报 `kInputCapStreamQuality` 时仍会写入设置，但会提示「当前电脑端版本暂不支持实时画质切换 / 最高码率调节」。
 - **性能浮窗与诊断**：全屏右上角双行悬浮胶囊与诊断页实时展示 **Rx / Rd FPS**（接收 / 渲染帧率）、**实时丢帧率（%）**、**码率**、**USB 链路往返延迟（RTT，ms）**、**硬件解码耗时（ms）**、**协商分辨率** 与 **本机电量（%）**；诊断页另行列出 **工作模式**、**画质与码率** 与 **主机能力**（输入能力位十六进制值 + 镜像 / 画质是否支持）。
 
 ## 键盘与触控板 + Touch Bar
@@ -109,7 +110,7 @@ make device-foreground HDC=$HDC BUNDLE=com.supremacy.deskmate
 
 ## 数位屏直画与纯数位板模式
 
-- 底层通过 `PenInputRouter.ets` 直采 `M-Pencil`（`SourceTool.Pen` / `SourceTool.RUBBER`），在扩展屏与镜像屏中自动旁路走压感 / 倾角 / 悬停 / 橡皮擦注入，并启用 **150 ms 抬笔防误触**。
+- 透明承接层通过 `PenInputRouter.ets` 精准筛选 `M-Pencil`（`SourceTool.Pen` / `SourceTool.RUBBER`），在扩展屏与镜像屏中自动旁路走压感 / 倾角 / 悬停 / 橡皮擦注入，启用 **450 ms 悬停续期抬笔防误触**、持久化掌压屏蔽、HUD「仅笔防误触」及 `kInputFlagCanvasTouch` 双指画布手势透传。
 - 平板端点击首页「数位板」进入 `DrawingTabletView`：切入后销毁虚拟扩展屏并暂停视频推流（保持 8 ms 保活），提供 OLED 深色感应画布、等比居中 / 铺满全屏映射与 0 延迟双环跟手光标。
 - 侧边可折叠 **ExpressKeys** 快捷键栏（`TabletExpressKeys.ets` / `ExpressKeysEditorModal.ets`）：内置 3 套预设方案、支持最多 12 套方案与全方案重命名、1–10 槽位、4 种动作与分组可视化选键编辑器，偏好持久化到本地 `PersistentStorage`。详见 [数位屏与数位板](/desk-mate/docs/features/drawing-tablet/)。
 

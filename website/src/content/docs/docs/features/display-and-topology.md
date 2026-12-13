@@ -16,7 +16,8 @@ description: 自动排布、镜像主屏、文字清晰与最高码率、HiDPI �
 
 ## 多屏空间拓扑
 
-- 支持 **右侧 / 左侧 / 上方 / 下方** 四个方位，并记忆每台已配对设备的默认方位。
+- 支持 **右侧 / 左侧 / 上方 / 下方** 四个方位，并按设备持久化 **「锚点显示器 + 精确相对偏移 `(dx, dy)`」**，同时支持画布拖拽与系统显示设置调整后的双向回写；冷连、USB 插拔、休眠唤醒及切模式重连后自动恢复排列。
+- 桌面端「设置」新增全局 **「插入设备时自动连接」** 开关与单设备 **「设为仅手动连接」** 菜单；关闭后插入设备不自动发起 AOA START，可在左侧「待连接设备」按需手动触发连接。
 - 同侧接入多块副屏时，通过单次原子 `CGBeginDisplayConfiguration` 自动向外顺延或并排对齐，确保副屏之间与主屏互不重叠。
 - 桌面端拓扑画布支持屏幕卡片点选、整组拖动、实时 FPS 标注与悬浮「刷新拓扑」胶囊；左下角状态胶囊显示选中屏幕的分辨率与刷新率。
 - 设备 `⋯` 菜单同样提供方位切换，与画布双向高亮。
@@ -81,7 +82,11 @@ kInputCapTrackpadSurface = 0x0004;
 kInputCapTouchBar        = 0x0008;
 kInputCapMirrorDisplay   = 0x0010;  // 支持 WorkMode::MirrorDisplay (3)
 kInputCapStreamQuality   = 0x0020;  // 支持 ControlOpcode::SetStreamQuality (0x0D)
-kInputCapStylusPen       = 0x0040;  // 支持 PenInputEvent 与 WorkMode::DrawingTablet (4)
+kInputCapStylusPen          = 0x0040;  // 支持 PenInputEvent 与 WorkMode::DrawingTablet (4)
+kInputCapClipboardSync      = 0x0080;  // 支持 ControlOpcode::ClipboardSync (0x18)
+kInputCapCanvasNativeTouch  = 0x0100;  // 支持 kInputFlagCanvasTouch 画布原生手势透传
+kInputCapColorProfile       = 0x0200;  // 支持 ControlOpcode::SetColorProfile (0x1A)
+kInputCapMicUplink          = 0x0400;  // 支持 ControlOpcode::MicControl (0x19) 与麦克风上行
 ```
 
 客户端仅在对应能力位置位时才启用相关入口；未置位时本地设置仍可保存，但跳过下发以免触发旧版 Host 的 `UnsupportedControlOpcode`。`proto_rev` 维持 `1`，与旧版客户端 / 主控端 100% 互通。
@@ -101,9 +106,10 @@ kInputCapStylusPen       = 0x0040;  // 支持 PenInputEvent 与 WorkMode::Drawin
 - **秒切不断流**：macOS 侧一次性预发布三档 2x 与 1x mode，切换只调用 `CGDisplaySetDisplayMode`；采集输出尺寸始终锁死在设备协商物理像素，因此 USB 视频流与编码器无需重协商，实现 `< 100 ms` 零黑屏秒切。Windows 侧通过 `DisplayConfigSetDeviceInfo` 即刻生效，不重建虚拟屏、不中断 DXGI 桌面复制。
 - **持久化**：档位按设备保存（`PairedDeviceStore.preferredScalePreset`），下次连接自动恢复；切换完成后重排虚拟屏拓扑。
 
-## 输出分辨率与安全区
+## 输出分辨率、色彩模式与安全区
 
 - **输出分辨率**：自适应（默认）、6 档常用预设（`1280×720`、`1920×1080`、`1920×1200`、`2560×1440`、`2560×1600`、`2160×1440`）与自定义宽高，校验 `640–3840 × 480–2160`、宽高比 `≤ 3.5:1`、横屏偶数对齐。
+- **8-bit 色彩还原与 Display P3 透传（`SetColorProfile 0x1A`）**：移动端「设置 → 显示与画质 → 色彩模式」支持 **自动 / 标准 sRGB / 广色域 P3** 实时轻量重配（旧主机自动隐藏）；macOS 显式固化 `SCStreamConfiguration` 与 `VideoToolbox` VUI（`P3_D65` / `ITU_R_709_2`），Windows 统一 GPU/CPU BT.709 Range 精度并在 P3 模式下将 WCG/HDR 源映射至 Display P3，移动端硬件解码器严格对齐 Surface 色彩空间。
 - **画面安全区**：自动避让 / 对称居中 / 全屏铺满三档；「全屏铺满」仅清零安全区边距，仍按协商分辨率等比居中显示。
 
 ## 相关文档

@@ -119,7 +119,9 @@ bash scripts/build-windows-remote.sh --verify
 - **四模式反向触控与 Windows Ink 数位笔**：兼容手势映射、仅单点触控、虚拟触控板、原生多点触控（`SendInput` 与 `InitializeTouchInjection`）；手写笔通过 `CreateSyntheticPointerDevice(PT_PEN)` 注入 Windows Ink（`WM_POINTER`）1024 级压感、倾角、悬停与侧键（详见 [数位屏与数位板](/desk-mate/docs/features/drawing-tablet/)）。
   - **Krita / 绘画软件压感注意**：DeskMate Windows 端通过系统原生 **Windows Ink（`WM_POINTER`）** 注入免驱压感；在 **Krita**（及部分默认走旧版 `WinTab` 的软件）中使用时，需在 **设置 → 配置 Krita → 数位板设置** 中将数位板输入 API 切换为 **Windows 8+ Pointer Input（Windows Ink）** 并完全重启软件。
 - **键鼠引擎**：`TrackpadEngine` 将归一化触点映射至 120×72 mm 等效物理表面，One-Euro 低通滤波 + 分段 S 曲线；键盘事件完整映射 USB HID Page `0x07` 到 Set-1 ScanCode（含 `E0` 扩展键）与 Consumer Page `0x0C` 媒体 / 亮度键，支持修饰键快照自愈与 `ReleaseAll` 防卡键。
-- **应用内自动更新**：`WinHTTP` + Ed25519，从 GitHub Releases 拉取带签名的 `update-manifest.json`，校验 SHA-256 与数字签名后原地重命名替换 `桌伴副屏.exe` 并重启（不影响已安装的 WinUSB 与 Parsec VDD 驱动），支持自定义 GitHub 加速前缀。
+- **虚拟麦克风桥接（VB-Cable）**：自动检测 **VB-Cable（`CABLE Input`）** 并将 USB 上行 48 kHz 单声道 PCM 写入 `CABLE Input`（会议 / 录屏软件选择 `CABLE Output` 即可收音），未安装时在「设置 → 系统环境与驱动 → 虚拟麦克风驱动」提供一键安装引导。
+- **屏幕排列记忆、插线自动连接与 Display P3**：按设备持久化锚点显示器与精确相对偏移 `(dx, dy)`（支持双向回写与唤醒恢复）；支持「插入设备时自动连接」全局开关与单设备手动连接；响应 `SetColorProfile (0x1A)` 在 Display P3 模式下将 WCG / HDR 源映射至 Display P3。
+- **应用内自动更新**：`WinHTTP` + Ed25519，从 GitHub Releases 拉取带签名的 `update-manifest.json`，校验 SHA-256 与数字签名后原地重命名替换 `桌伴副屏.exe`（`%ProgramFiles%` 安装目录触发一次性 UAC 提权更新并同步卸载版本号）并重启（不影响已安装的 WinUSB 与 Parsec VDD 驱动），支持自定义 GitHub 加速前缀。
 
 ## 契约测试（任意宿主机）
 

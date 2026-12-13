@@ -5,11 +5,11 @@ export interface PrivacySection {
 
 export const APP_DISPLAY_NAME: string = '桌伴副屏';
 export const FALLBACK_BUNDLE_NAME: string = 'com.supremacy.deskmate';
-export const FALLBACK_VERSION_NAME: string = '1.19.0';
-export const FALLBACK_VERSION_CODE: number = 1019000;
+export const FALLBACK_VERSION_NAME: string = '1.20.0';
+export const FALLBACK_VERSION_CODE: number = 1020000;
 export const DEVELOPER_NAME: string = 'SupremacySakura';
 export const CONTACT_EMAIL: string = '3118654731@qq.com';
-export const PRIVACY_UPDATED_DATE: string = '2026-12-01';
+export const PRIVACY_UPDATED_DATE: string = '2026-12-13';
 
 export const PRIVACY_ONE_LINE_COMMITMENT: string =
   '画面与触控仅在本地 USB 连接中实时处理，不联网、不上传、不存储。';

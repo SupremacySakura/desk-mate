@@ -18,7 +18,7 @@ import android.widget.TextView;
 final class AboutSection {
     static final String APP_DISPLAY_NAME = "桌伴副屏";
     static final String CONTACT_EMAIL = "3118654731@qq.com";
-    static final String PRIVACY_UPDATED_DATE = "2026-12-01";
+    static final String PRIVACY_UPDATED_DATE = "2026-12-13";
     static final String PRIVACY_ONE_LINE_COMMITMENT =
         "画面与触控仅在本地 USB 连接中实时处理，不联网、不上传、不存储。";
 
@@ -33,7 +33,7 @@ final class AboutSection {
         },
         {
             "3. 设备与权限",
-            "应用仅在用户确认系统弹窗后访问 USB 配件接口用于建立本地有线连接，并按需使用振动反馈权限。应用不申请网络、位置、通讯录、相册、麦克风、摄像头等权限。"
+            "应用仅在用户确认系统弹窗后访问 USB 配件接口用于建立本地有线连接，并按需使用振动反馈权限。麦克风权限（RECORD_AUDIO）仅在您主动开启「平板变电脑麦克风」功能时按需动态申请，仅限应用前台活跃会话期间使用（不做后台录音），采集的音频仅通过本地 USB 直连实时传输至电脑，不存储、不联网上传。应用不申请网络、位置、通讯录、相册、摄像头等权限。"
         },
         {
             "4. 数据共享与跨境传输",

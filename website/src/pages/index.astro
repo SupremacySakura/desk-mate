@@ -145,25 +145,25 @@ const pipeline = [
 const features = [
 	{
 		icon: 'display' as const,
-		title: '多设备自由拓扑',
-		body: '平板 + 手机同时接入，每台设备拥有独立虚拟扩展屏与独立 USB 链路；桌面端拓扑画布可点选或拖动屏幕卡片，按右 / 左 / 上 / 下方位无重叠排布并按设备记忆。',
-		meta: 'CGVirtualDisplay · Parsec VDD · 方位记忆',
+		title: '多设备自由拓扑 & 排列记忆',
+		body: '平板 + 手机同时接入，每台设备拥有独立虚拟扩展屏与独立 USB 链路；桌面端按设备记忆锚点显示器与精确偏移 (dx, dy) 并在画布/系统拖拽后双向回写，冷连与唤醒自动恢复布局，支持插线自动连接开关。',
+		meta: 'CGVirtualDisplay · Parsec VDD · 排列记忆 · 插线开关',
 		span: 'wide',
 		diagram: ['Mac 主屏', 'MatePad 12.2', 'Android 手机'],
 	},
 	{
 		icon: 'video' as const,
-		title: '120Hz 硬编硬解 & Pro 显示',
-		body: '全链路硬件编解码 HEVC / H.264，支持 60 / 90 / 120 Hz；镜像主屏、文字清晰模式与最高码率上限（0x0D 热更新）、HiDPI 三档快捷缩放都在不断流的前提下切换。',
-		meta: '≤ 600 KiB 单帧 VBV 封顶 · 4:2:0 全端兼容',
+		title: '120Hz 硬编硬解 · Display P3 色彩还原',
+		body: '全链路 8-bit 硬件编解码 HEVC / H.264，支持 60 / 90 / 120 Hz；支持自动 / 标准 sRGB / 广色域 P3（0x1A 热重配）、镜像主屏、文字清晰模式与最高码率上限（0x0D 热更新）及 HiDPI 三档缩放。',
+		meta: '8-bit VUI 对齐 · Display P3 · ≤ 600 KiB VBV 封顶',
 		span: 'wide',
-		diagram: ['标准 / 文字清晰', '自动 / 15–80 Mbps', '较大文字 / 默认 / 更多空间'],
+		diagram: ['标准 sRGB / Display P3', '自动 / 15–80 Mbps', '较大文字 / 默认 / 更多空间'],
 	},
 	{
 		icon: 'touch' as const,
-		title: '四模式反向触控 & 150 ms 防误触',
-		body: '兼容手势映射（默认）、仅单点触控、虚拟触控板、原生屏幕触控；接入 M-Pencil / Stylus 时自动高优旁路并启用 150 ms 抬笔防误触，压感、倾角与悬停直通桌面端。',
-		meta: 'CGEvent / Virtual HID · Windows Ink / SendInput',
+		title: '四模式触控 · 450 ms 防误触 & 画布手势',
+		body: '兼容手势映射、单点触控、虚拟触控板、原生屏幕触控；接入 M-Pencil / Stylus 自动旁路并启用 450 ms 悬停续期防误触、持久化掌压屏蔽与 HUD「仅笔防误触」，双指缩放/平移/旋转直通 Windows PT_TOUCH 与 macOS 平滑缩放。',
+		meta: 'CGEvent / Smooth Zoom · Windows Ink / PT_TOUCH',
 		span: 'third',
 	},
 	{
@@ -175,9 +175,9 @@ const features = [
 	},
 	{
 		icon: 'audio' as const,
-		title: '系统音频有线多设备路由',
-		body: 'macOS Core Audio Process Tap 与 Windows WASAPI Loopback 采集系统音频，经 48 kHz 立体声 S16LE PCM 10 ms 切片送到 HarmonyOS OHAudio / Android AAudio 播放，可多选设备并支持路由时本机静音。',
-		meta: '不申请麦克风权限 · 断线自动恢复扬声器',
+		title: '双向有线音频 & 纯 USB 虚拟麦克风',
+		body: '下行路由系统音频到平板/手机播放；全模式支持开启平板麦克风（48 kHz 单声道 PCM，macOS 内置 HAL 插件 / Windows 桥接 VB-Cable），仅主动开启时按需申请普通权限且不做后台录音。',
+		meta: '下行零麦权 · 虚拟麦按需前台权限 · 断连自动归零',
 		span: 'third',
 	},
 	{
@@ -210,7 +210,7 @@ const tabletEndpoints = [
 	{
 		role: 'HarmonyOS NEXT',
 		title: 'M-Pencil 直采 + ExpressKeys',
-		detail: '容器底层直采 SourceTool.Pen / RUBBER，支持 150 ms 防误触、OLED 深色等比画布、0 延迟双环光标与多方案快捷键。',
+		detail: '透明承接层精准筛选 SourceTool.Pen / RUBBER，支持 450 ms 悬停续期防误触、OLED 深色等比画布、0 延迟双环光标与多方案快捷键。',
 	},
 	{
 		role: 'Android 客户端',
@@ -240,7 +240,7 @@ const steps = [
 
 <LandingLayout
 	title="桌伴副屏 DeskMate — 一根 USB-C 线，把鸿蒙 / Android 平板变成 macOS / Windows 的 120Hz 独立扩展副屏"
-	description="桌伴副屏（DeskMate）通过 USB-C AOA 有线连接（不经网络），把 HarmonyOS NEXT 与 Android 平板/手机变成 macOS / Windows 的 120Hz 独立扩展副屏：多设备并接、四模式反向触控、数位屏直画与纯数位板模式、键鼠台 + Touch Bar、系统音频有线路由，移动端零网络权限。"
+	description="桌伴副屏（DeskMate）通过 USB-C AOA 有线连接（不经网络），把 HarmonyOS NEXT 与 Android 平板/手机变成 macOS / Windows 的 120Hz 独立扩展副屏：多设备并接与排列记忆、四模式反向触控、数位屏防误触直画与纯数位板、8-bit / Display P3 色彩还原、键鼠台 + Touch Bar、双向音频与纯 USB 虚拟麦克风，移动端零网络权限。"
 >
 	<!-- ============================ Header ============================ -->
 	<header class="dm-header" data-header data-scrolled="false">
@@ -546,7 +546,7 @@ const steps = [
 							</li>
 							<li>
 								<Glyph name="check" size={16} />
-								<span>150 ms 抬笔防误触窗口：笔活跃及抬笔后 150 ms 内自动屏蔽手指误触</span>
+								<span>450 ms 抬笔保护窗（悬停自动续期）与持久化掌压屏蔽，支持 HUD 一键「仅笔防误触」及原生双指画布缩放/平移</span>
 							</li>
 						</ul>
 					</article>
