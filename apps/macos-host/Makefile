@@ -38,6 +38,7 @@ MAIN_MENU_TEST := $(OBJ_DIR)/main-menu-test
 DISPLAY_TOPOLOGY_TEST := $(OBJ_DIR)/display-topology-test
 VIRTUAL_MIC_INSTALL_TEST := $(OBJ_DIR)/virtual-mic-install-test
 IDLE_FRAME_PACER_TEST := $(OBJ_DIR)/idle-frame-pacer-test
+HDR10_PIPELINE_TEST := $(OBJ_DIR)/hdr10-pipeline-test
 
 SWIFT_SOURCES := $(wildcard $(ROOT)/Sources/*.swift)
 BRIDGE_HEADER := $(ROOT)/Sources/include/DeskMateBridge.h
@@ -274,7 +275,22 @@ $(IDLE_FRAME_PACER_TEST): $(ROOT)/tests/idle_frame_pacer_test.swift $(ROOT)/Sour
 		-parse-as-library -o "$@" \
 		"$(ROOT)/Sources/IdleFramePacer.swift" "$<"
 
-test: app $(USB_BYTE_IO_TEST) $(TRACKPAD_KEYBOARD_TEST) $(PEN_INPUT_TEST) $(MAIN_MENU_TEST) $(DISPLAY_TOPOLOGY_TEST) $(VIRTUAL_MIC_INSTALL_TEST) $(IDLE_FRAME_PACER_TEST)
+$(HDR10_PIPELINE_TEST): $(ROOT)/tests/hdr10_pipeline_test.swift $(ROOT)/Sources/AnnexB.swift $(ROOT)/Sources/VideoEncoder.swift $(ROOT)/Sources/CapturePipeline.swift $(ROOT)/Sources/IdleFramePacer.swift $(OBJC_OBJECT) $(BRIDGE_HEADER) | $(OBJ_DIR) $(MODULE_CACHE)
+	@CLANG_MODULE_CACHE_PATH="$(MODULE_CACHE)/clang" \
+		SWIFT_MODULE_CACHE_PATH="$(MODULE_CACHE)/swift" \
+		$(SWIFTC) -sdk "$(SDK)" -target "$(SWIFT_TARGET)" -swift-version 5 \
+		-module-cache-path "$(MODULE_CACHE)/swift" \
+		-import-objc-header "$(BRIDGE_HEADER)" -O \
+		-framework AppKit -framework CoreGraphics -framework CoreMedia -framework CoreVideo -framework Foundation -framework ScreenCaptureKit -framework VideoToolbox \
+		-Xcc -I$(ROOT)/include \
+		-parse-as-library -o "$@" \
+		"$(ROOT)/Sources/AnnexB.swift" \
+		"$(ROOT)/Sources/IdleFramePacer.swift" \
+		"$(ROOT)/Sources/VideoEncoder.swift" \
+		"$(ROOT)/Sources/CapturePipeline.swift" \
+		"$(OBJC_OBJECT)" "$<"
+
+test: app $(USB_BYTE_IO_TEST) $(TRACKPAD_KEYBOARD_TEST) $(PEN_INPUT_TEST) $(MAIN_MENU_TEST) $(DISPLAY_TOPOLOGY_TEST) $(VIRTUAL_MIC_INSTALL_TEST) $(IDLE_FRAME_PACER_TEST) $(HDR10_PIPELINE_TEST)
 	@EXPECTED_ARCH="$(ARCH)" bash "$(ROOT)/tests/contract.sh" "$(APP)"
 	@"$(USB_BYTE_IO_TEST)"
 	@"$(TRACKPAD_KEYBOARD_TEST)"
@@ -283,6 +299,7 @@ test: app $(USB_BYTE_IO_TEST) $(TRACKPAD_KEYBOARD_TEST) $(PEN_INPUT_TEST) $(MAIN
 	@"$(DISPLAY_TOPOLOGY_TEST)"
 	@"$(VIRTUAL_MIC_INSTALL_TEST)"
 	@"$(IDLE_FRAME_PACER_TEST)"
+	@"$(HDR10_PIPELINE_TEST)"
 
 list-displays: app
 	@"$(BIN)" --list-displays

@@ -470,12 +470,214 @@ private func testIdleKeyframeRequest() {
     print("PASS idle-period IDR keyframe request handling")
 }
 
+private func makeP010Buffer(
+    width: Int,
+    height: Int,
+    yBytesPerRow: Int,
+    uvBytesPerRow: Int,
+    primaries: CFString,
+    transfer: CFString,
+    matrix: CFString,
+    seed: UInt16
+) -> (pixelBuffer: CVPixelBuffer, backingY: UnsafeMutablePointer<UInt8>, backingUV: UnsafeMutablePointer<UInt8>) {
+    let uvWidth = (width + 1) / 2
+    let uvHeight = (height + 1) / 2
+    let ySize = yBytesPerRow * height
+    let uvSize = uvBytesPerRow * uvHeight
+    let backingY = UnsafeMutablePointer<UInt8>.allocate(capacity: ySize)
+    let backingUV = UnsafeMutablePointer<UInt8>.allocate(capacity: uvSize)
+
+    backingY.initialize(repeating: 0xAA, count: ySize)
+    backingUV.initialize(repeating: 0xBB, count: uvSize)
+
+    for row in 0..<height {
+        let rowPtr = UnsafeMutableRawPointer(backingY.advanced(by: row * yBytesPerRow))
+        for col in 0..<width {
+            let val: UInt16 = ((seed &+ UInt16(row * 17 + col * 5)) & 0x03FF) << 6
+            rowPtr.storeBytes(of: val.littleEndian, toByteOffset: col * 2, as: UInt16.self)
+        }
+    }
+    for row in 0..<uvHeight {
+        let rowPtr = UnsafeMutableRawPointer(backingUV.advanced(by: row * uvBytesPerRow))
+        for col in 0..<uvWidth {
+            let uVal: UInt16 = ((seed &+ 100 &+ UInt16(row * 11 + col * 7)) & 0x03FF) << 6
+            let vVal: UInt16 = ((seed &+ 300 &+ UInt16(row * 13 + col * 3)) & 0x03FF) << 6
+            rowPtr.storeBytes(of: uVal.littleEndian, toByteOffset: col * 4, as: UInt16.self)
+            rowPtr.storeBytes(of: vVal.littleEndian, toByteOffset: col * 4 + 2, as: UInt16.self)
+        }
+    }
+
+    var planeBaseAddresses: [UnsafeMutableRawPointer?] = [
+        UnsafeMutableRawPointer(backingY),
+        UnsafeMutableRawPointer(backingUV),
+    ]
+    var planeWidths: [Int] = [width, uvWidth]
+    var planeHeights: [Int] = [height, uvHeight]
+    var planeBytesPerRow: [Int] = [yBytesPerRow, uvBytesPerRow]
+
+    var pixelBuffer: CVPixelBuffer?
+    let status = planeBaseAddresses.withUnsafeMutableBufferPointer { basePtr in
+        planeWidths.withUnsafeMutableBufferPointer { widthPtr in
+            planeHeights.withUnsafeMutableBufferPointer { heightPtr in
+                planeBytesPerRow.withUnsafeMutableBufferPointer { bprPtr in
+                    CVPixelBufferCreateWithPlanarBytes(
+                        kCFAllocatorDefault,
+                        width,
+                        height,
+                        kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
+                        nil,
+                        0,
+                        2,
+                        basePtr.baseAddress!,
+                        widthPtr.baseAddress!,
+                        heightPtr.baseAddress!,
+                        bprPtr.baseAddress!,
+                        nil,
+                        nil,
+                        nil,
+                        &pixelBuffer
+                    )
+                }
+            }
+        }
+    }
+    expect(status == kCVReturnSuccess && pixelBuffer != nil, "P010 CVPixelBufferCreateWithPlanarBytes failed: \(status)")
+    let buffer = pixelBuffer!
+    CVBufferSetAttachment(buffer, kCVImageBufferColorPrimariesKey, primaries, .shouldPropagate)
+    CVBufferSetAttachment(buffer, kCVImageBufferTransferFunctionKey, transfer, .shouldPropagate)
+    CVBufferSetAttachment(buffer, kCVImageBufferYCbCrMatrixKey, matrix, .shouldPropagate)
+    return (buffer, backingY, backingUV)
+}
+
+private func testCopyOnIdleP010DeepCopy() {
+    let width = 18
+    let height = 10
+    let yStride = 96
+    let uvStride = 96
+    let seed: UInt16 = 41
+    let src = makeP010Buffer(
+        width: width,
+        height: height,
+        yBytesPerRow: yStride,
+        uvBytesPerRow: uvStride,
+        primaries: kCVImageBufferColorPrimaries_ITU_R_2020,
+        transfer: kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ,
+        matrix: kCVImageBufferYCbCrMatrix_ITU_R_2020,
+        seed: seed
+    )
+    defer {
+        src.backingY.deallocate()
+        src.backingUV.deallocate()
+    }
+
+    let pacer = IdleFramePacer(targetFrameRate: 120.0)
+    _ = pacer.recordLiveFrame(
+        pixelBuffer: src.pixelBuffer,
+        presentationTime: CMTime(seconds: 40.0, preferredTimescale: 60000),
+        now: 40.0
+    )
+    expect(pacer.copyCount == 0, "P010 live frame must not copy before idle")
+
+    let firstTime = 40.0 + pacer.idleGraceSeconds + 0.001
+    guard let first = pacer.nextIdleFrame(now: firstTime, hostTime: CMTime(seconds: firstTime, preferredTimescale: 60000)) else {
+        expect(false, "P010 expected first idle frame")
+        return
+    }
+    expect(!pacer.hasPendingLiveBuffer && pacer.hasIdleSnapshot && pacer.copyCount == 1,
+           "P010 Copy-on-Idle must release pending buffer and cache snapshot once")
+    expect(CVPixelBufferGetPixelFormatType(first.pixelBuffer) == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
+           "P010 snapshot must preserve 10-bit P010 pixel format")
+
+    // Overwrite source memory to prove deep copy independence.
+    let uvHeight = (height + 1) / 2
+    src.backingY.initialize(repeating: 0x00, count: yStride * height)
+    src.backingUV.initialize(repeating: 0xFF, count: uvStride * uvHeight)
+
+    expect(CVPixelBufferLockBaseAddress(first.pixelBuffer, .readOnly) == kCVReturnSuccess, "P010 lock snapshot failed")
+    defer { CVPixelBufferUnlockBaseAddress(first.pixelBuffer, .readOnly) }
+
+    let snapY = CVPixelBufferGetBaseAddressOfPlane(first.pixelBuffer, 0)!.assumingMemoryBound(to: UInt8.self)
+    let snapYBPR = CVPixelBufferGetBytesPerRowOfPlane(first.pixelBuffer, 0)
+    for row in 0..<height {
+        let rowPtr = UnsafeRawPointer(snapY.advanced(by: row * snapYBPR))
+        for col in 0..<width {
+            let expected: UInt16 = ((seed &+ UInt16(row * 17 + col * 5)) & 0x03FF) << 6
+            let actual = UInt16(littleEndian: rowPtr.load(fromByteOffset: col * 2, as: UInt16.self))
+            expect(actual == expected, "P010 Y mismatch at (\(col),\(row)): got \(actual), expected \(expected)")
+        }
+    }
+
+    let snapUV = CVPixelBufferGetBaseAddressOfPlane(first.pixelBuffer, 1)!.assumingMemoryBound(to: UInt8.self)
+    let snapUVBPR = CVPixelBufferGetBytesPerRowOfPlane(first.pixelBuffer, 1)
+    let uvWidth = (width + 1) / 2
+    for row in 0..<uvHeight {
+        let rowPtr = UnsafeRawPointer(snapUV.advanced(by: row * snapUVBPR))
+        for col in 0..<uvWidth {
+            let expectedU: UInt16 = ((seed &+ 100 &+ UInt16(row * 11 + col * 7)) & 0x03FF) << 6
+            let expectedV: UInt16 = ((seed &+ 300 &+ UInt16(row * 13 + col * 3)) & 0x03FF) << 6
+            let actualU = UInt16(littleEndian: rowPtr.load(fromByteOffset: col * 4, as: UInt16.self))
+            let actualV = UInt16(littleEndian: rowPtr.load(fromByteOffset: col * 4 + 2, as: UInt16.self))
+            expect(actualU == expectedU && actualV == expectedV, "P010 UV mismatch at (\(col),\(row))")
+        }
+    }
+
+    let gotPrimaries = CVBufferCopyAttachment(first.pixelBuffer, kCVImageBufferColorPrimariesKey, nil)
+    let gotTransfer = CVBufferCopyAttachment(first.pixelBuffer, kCVImageBufferTransferFunctionKey, nil)
+    let gotMatrix = CVBufferCopyAttachment(first.pixelBuffer, kCVImageBufferYCbCrMatrixKey, nil)
+    expect(CFEqual(gotPrimaries, kCVImageBufferColorPrimaries_ITU_R_2020), "P010 BT.2020 primaries not propagated")
+    expect(CFEqual(gotTransfer, kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ), "P010 PQ transfer not propagated")
+    expect(CFEqual(gotMatrix, kCVImageBufferYCbCrMatrix_ITU_R_2020), "P010 BT.2020 matrix not propagated")
+
+    let secondTime = firstTime + pacer.idleIntervalSeconds
+    let second = pacer.nextIdleFrame(now: secondTime, hostTime: CMTime(seconds: secondTime, preferredTimescale: 60000))
+    expect(second != nil && second!.pixelBuffer === first.pixelBuffer && pacer.copyCount == 1,
+           "P010 subsequent idle ticks must reuse snapshot without extra copies")
+    print("PASS Copy-on-Idle P010 deep copy with non-compact stride and BT.2020 PQ attachments")
+}
+
+private func testUnsupportedFormatCopyFailureReleasesPending() {
+    var bgraBuffer: CVPixelBuffer?
+    let status = CVPixelBufferCreate(
+        kCFAllocatorDefault,
+        16,
+        16,
+        kCVPixelFormatType_32BGRA,
+        nil,
+        &bgraBuffer
+    )
+    expect(status == kCVReturnSuccess && bgraBuffer != nil, "Failed to create BGRA test buffer")
+    expect(IdleFramePacer.copyBiPlanarYUVPixelBuffer(bgraBuffer!) == nil,
+           "Unsupported BGRA pixel format must return nil from copyBiPlanarYUVPixelBuffer")
+
+    let pacer = IdleFramePacer(targetFrameRate: 60.0)
+    _ = pacer.recordLiveFrame(
+        pixelBuffer: bgraBuffer!,
+        presentationTime: CMTime(seconds: 50.0, preferredTimescale: 60000),
+        now: 50.0
+    )
+    expect(pacer.hasPendingLiveBuffer, "Pending live buffer should be set before idle")
+
+    let t1 = 50.0 + pacer.idleGraceSeconds + 0.001
+    let first = pacer.nextIdleFrame(now: t1, hostTime: CMTime(seconds: t1, preferredTimescale: 60000))
+    expect(first == nil, "Unsupported format must fail gracefully and return nil")
+    expect(!pacer.hasPendingLiveBuffer && !pacer.hasIdleSnapshot && pacer.copyCount == 0,
+           "Failed copy must immediately release pendingLivePixelBuffer to avoid spin-loop retries")
+
+    let t2 = t1 + pacer.idleIntervalSeconds
+    let second = pacer.nextIdleFrame(now: t2, hostTime: CMTime(seconds: t2, preferredTimescale: 60000))
+    expect(second == nil && !pacer.hasPendingLiveBuffer,
+           "Subsequent idle ticks after copy failure must remain quiescent until a new live frame arrives")
+    print("PASS unsupported pixel format copy failure releases pending buffer cleanly")
+}
+
 @main
 private enum IdleFramePacerTest {
     static func main() {
         testIdleFpsPolicy()
         testActiveDebounceAndIdleCadence()
         testCopyOnIdleNV12DeepCopy()
+        testCopyOnIdleP010DeepCopy()
+        testUnsupportedFormatCopyFailureReleasesPending()
         testMonotonicPTSAndLiveFrameProtection()
         testColorProfileInvalidationAndStopReset()
         testIdleKeyframeRequest()

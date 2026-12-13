@@ -58,6 +58,7 @@ typedef struct DMBridgeConfig {
     int32_t refresh_hz;
     int32_t prefer_hevc;
     int32_t auto_match_device_resolution;
+    int32_t supports_hdr10_p010;
 } DMBridgeConfig;
 
 DMBridge *dm_bridge_create(const DMBridgeConfig *config);
@@ -109,10 +110,19 @@ int32_t dm_bridge_link_stream_quality(DMBridge *bridge, uint64_t link_id,
 int32_t dm_bridge_link_color_profile(DMBridge *bridge, uint64_t link_id,
                                      int32_t *mode_out,
                                      uint64_t *revision_out);
+/* Reads the latest client-requested color profile mode, dynamic range mode (0=Sdr8Bit, 1=Sdr10Bit, 2=Hdr10Pq), and monotonic revision. */
+int32_t dm_bridge_link_color_profile_ex(DMBridge *bridge, uint64_t link_id,
+                                        int32_t *mode_out,
+                                        int32_t *dynamic_range_mode_out,
+                                        uint64_t *revision_out);
 /* Sends a SetColorProfile Ack with the host's active effective color mode (1=StandardSrgb, 2=DisplayP3). */
 int32_t dm_bridge_send_color_profile_ack_for_link(DMBridge *bridge,
                                                   uint64_t link_id,
                                                   int32_t effective_mode);
+/* Sends a SetColorProfile Ack with active color mode, dynamic range mode (0=Sdr8Bit, 1=Sdr10Bit, 2=Hdr10Pq), and 8-bit fallback flag. */
+int32_t dm_bridge_send_color_profile_ack_ex_for_link(
+    DMBridge *bridge, uint64_t link_id, int32_t effective_mode,
+    int32_t effective_dynamic_range_mode, int32_t fallback_8bit);
 /* Sends a MicControl command (1=Start, 2=Stop, 3=Mute, 4=Unmute) to link_id.
    Returns 0 on success, -1 if link/session is unavailable, -2 if virtual mic
    shared memory validation/open failed (driver reinstall/repair required). */
@@ -196,10 +206,20 @@ int32_t dm_bridge_negotiated_width(DMBridge *bridge);
 int32_t dm_bridge_negotiated_height(DMBridge *bridge);
 int32_t dm_bridge_negotiated_refresh_hz(DMBridge *bridge);
 int32_t dm_bridge_negotiated_codec(DMBridge *bridge);
+/* Returns the negotiated pixel format (0 = none, 1 = Nv12, 2 = P010). */
+int32_t dm_bridge_negotiated_pixel_format(DMBridge *bridge);
 int32_t dm_bridge_negotiated_width_for_link(DMBridge *bridge, uint64_t link_id);
 int32_t dm_bridge_negotiated_height_for_link(DMBridge *bridge, uint64_t link_id);
 int32_t dm_bridge_negotiated_refresh_hz_for_link(DMBridge *bridge, uint64_t link_id);
 int32_t dm_bridge_negotiated_codec_for_link(DMBridge *bridge, uint64_t link_id);
+int32_t dm_bridge_negotiated_pixel_format_for_link(DMBridge *bridge, uint64_t link_id);
+/* Requests a live session pixel format reconfiguration (1=Nv12, 2=P010) on `link_id`.
+   Enforces P010-requires-HEVC and capability checks. Returns 1 if initiated, 0 otherwise. */
+int32_t dm_bridge_request_pixel_format_for_link(DMBridge *bridge, uint64_t link_id,
+                                                int32_t pixel_format);
+/* Returns 1 if `link_id` currently has a live session reconfiguration in progress
+   (SessionState::Reconfiguring, awaiting StreamCommitted), or 0 otherwise. */
+int32_t dm_bridge_is_reconfiguring_for_link(DMBridge *bridge, uint64_t link_id);
 /* Returns the maximum refresh rate (Hz) the peer supports for the currently
    negotiated resolution on `link_id`, or 0 if not yet known. */
 int32_t dm_bridge_max_refresh_hz_for_link(DMBridge *bridge, uint64_t link_id);

@@ -9,7 +9,8 @@ struct PacedIdleFrame {
 }
 
 /// Maintains 60 FPS (or target FPS when < 60 Hz) idle frame pacing on `captureQueue`
-/// using Copy-on-Idle NV12 snapshots and strictly monotonic presentation timestamps.
+/// using Copy-on-Idle bi-planar YUV (NV12 `420v` / P010 `x420`) snapshots and strictly
+/// monotonic presentation timestamps.
 final class IdleFramePacer {
     let targetFrameRate: Double
     let idleFps: Double
@@ -65,7 +66,8 @@ final class IdleFramePacer {
     }
 
     /// Evaluates whether an idle frame should be emitted at `now` and returns a read-only
-    /// Copy-on-Idle NV12 snapshot with strictly monotonic PTS and nominal idle duration.
+    /// Copy-on-Idle bi-planar YUV (NV12/P010) snapshot with strictly monotonic PTS and
+    /// nominal idle duration.
     func nextIdleFrame(
         now: Double,
         hostTime: CMTime = CMClockGetTime(CMClockGetHostTimeClock())
@@ -82,7 +84,9 @@ final class IdleFramePacer {
                 return nil
             }
         } else {
-            let earlyTolerance = min(0.001, idleIntervalSeconds * 0.1)
+            // Align with CapturePipeline's 1 ms timer leeway so minor GCD jitter
+            // never skips an idle pacing slot.
+            let earlyTolerance = min(0.002, idleIntervalSeconds * 0.15)
             guard now + earlyTolerance >= nextIdleDueTime else {
                 return nil
             }
@@ -92,7 +96,11 @@ final class IdleFramePacer {
         if let existing = idleSnapshotPixelBuffer {
             snapshot = existing
         } else if let live = pendingLivePixelBuffer {
-            guard let copied = Self.copyNV12PixelBuffer(live) else {
+            guard let copied = Self.copyBiPlanarYUVPixelBuffer(live) else {
+                // Release the live buffer and advance nextIdleDueTime so an
+                // uncopyable/unsupported frame never triggers a 16.7 ms retry loop.
+                pendingLivePixelBuffer = nil
+                nextIdleDueTime = now + idleIntervalSeconds
                 return nil
             }
             idleSnapshotPixelBuffer = copied
@@ -179,9 +187,18 @@ final class IdleFramePacer {
         return resolved
     }
 
-    /// Deep-copies an NV12 (`420v`) pixel buffer into an independent IOSurface-backed
-    /// `CVPixelBuffer`, respecting each plane's `bytesPerRow` and propagating all color attachments.
+    /// Compatibility wrapper for NV12 (`420v`) deep copy.
     static func copyNV12PixelBuffer(_ source: CVPixelBuffer) -> CVPixelBuffer? {
+        guard CVPixelBufferGetPixelFormatType(source) == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange else {
+            return nil
+        }
+        return copyBiPlanarYUVPixelBuffer(source)
+    }
+
+    /// Deep-copies an NV12 (`420v`, 8-bit) or P010 (`x420`, 10-bit) pixel buffer into an
+    /// independent IOSurface-backed `CVPixelBuffer`, respecting each plane's `bytesPerRow`
+    /// and propagating all color/HDR attachments (including BT.2020 / PQ).
+    static func copyBiPlanarYUVPixelBuffer(_ source: CVPixelBuffer) -> CVPixelBuffer? {
         let width = CVPixelBufferGetWidth(source)
         let height = CVPixelBufferGetHeight(source)
         guard width > 0, height > 0 else { return nil }
@@ -189,7 +206,20 @@ final class IdleFramePacer {
             return nil
         }
 
-        let pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        let pixelFormat = CVPixelBufferGetPixelFormatType(source)
+        let plane0BytesPerPixel: Int
+        let plane1BytesPerPixel: Int
+        switch pixelFormat {
+        case kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange:
+            plane0BytesPerPixel = 1
+            plane1BytesPerPixel = 2
+        case kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange:
+            plane0BytesPerPixel = 2
+            plane1BytesPerPixel = 4
+        default:
+            return nil
+        }
+
         let ioSurfaceAttributes: [String: Any] = [
             kCVPixelBufferIOSurfacePropertiesKey as String: [:] as [String: Any],
         ]
@@ -239,7 +269,7 @@ final class IdleFramePacer {
                 CVPixelBufferGetWidthOfPlane(source, plane),
                 CVPixelBufferGetWidthOfPlane(dst, plane)
             )
-            let bytesPerPixel = (plane == 0) ? 1 : 2
+            let bytesPerPixel = (plane == 0) ? plane0BytesPerPixel : plane1BytesPerPixel
             let copyBytes = min(planeWidth * bytesPerPixel, min(srcBPR, dstBPR))
             guard copyBytes > 0, planeHeight > 0 else { return nil }
 

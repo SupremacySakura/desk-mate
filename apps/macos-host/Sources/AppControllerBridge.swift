@@ -143,24 +143,18 @@ extension AppController {
                 channel.capture?.updateStreamQuality(preset: channel.qualityPreset, maxBitrateMbps: channel.maxBitrateMbps)
             }
             var colorModeRaw: Int32 = 0
+            var dynamicRangeRaw: Int32 = 0
             var colorRev: UInt64 = 0
-            if dm_bridge_link_color_profile(bridge, channel.linkID, &colorModeRaw, &colorRev) != 0,
+            if dm_bridge_link_color_profile_ex(bridge, channel.linkID, &colorModeRaw, &dynamicRangeRaw, &colorRev) != 0,
                colorRev != channel.lastColorProfileRevision {
                 channel.lastColorProfileRevision = colorRev
-                let requestedMode = ColorProfileMode(rawValue: colorModeRaw) ?? .auto
-                channel.colorProfileMode = requestedMode
-                let resolved: EffectiveColorSpace
-                if let capture = channel.capture {
-                    resolved = capture.updateColorProfile(mode: requestedMode)
-                } else {
-                    let displayID = channel.displaySession?.info.displayID ?? CGMainDisplayID()
-                    resolved = EffectiveColorSpace.resolve(
-                        requested: requestedMode,
-                        sourceIsWideGamut: CapturePipeline.displayIsWideGamut(displayID)
-                    )
-                }
-                channel.effectiveColorSpace = resolved
-                _ = dm_bridge_send_color_profile_ack_for_link(bridge, channel.linkID, resolved.rawValue)
+                channel.runtimeMain10FallbackLatched = false
+                channel.colorProfileMode = ColorProfileMode(rawValue: colorModeRaw) ?? .auto
+                applyPendingOrIncomingColorProfile(
+                    for: channel,
+                    bridge: bridge,
+                    dynamicRangeRaw: dynamicRangeRaw
+                )
             }
             var micEnabledRaw: Int32 = 0
             var micMutedRaw: Int32 = 0
@@ -212,6 +206,81 @@ extension AppController {
         }
     }
 
+    func applyPendingOrIncomingColorProfile(
+        for channel: DeviceChannel,
+        bridge: OpaquePointer,
+        dynamicRangeRaw: Int32
+    ) {
+        let isReconfiguring = dm_bridge_is_reconfiguring_for_link(bridge, channel.linkID) != 0
+        let negotiatedPixelRaw = dm_bridge_negotiated_pixel_format_for_link(bridge, channel.linkID)
+        let currentPixelFormat = StreamPixelFormat(rawValue: negotiatedPixelRaw) ?? channel.negotiatedPixelFormat
+        let plan = PixelFormatTransitionPlanner.planColorProfileUpdate(
+            requestedDynamicRangeRaw: dynamicRangeRaw,
+            currentPixelFormat: currentPixelFormat,
+            isReconfiguring: isReconfiguring,
+            requestPixelFormatReconfigure: { desired in
+                dm_bridge_request_pixel_format_for_link(bridge, channel.linkID, desired.rawValue) != 0
+            }
+        )
+        channel.requestedDynamicRangeMode = plan.requestedRange
+        channel.unknownDynamicRangeFallback = plan.unknownFallback8Bit
+
+        switch plan.action {
+        case .deferUntilReconfigureCompletes:
+            channel.pendingColorProfileSync = true
+            channel.pendingColorProfileDynamicRangeRaw = dynamicRangeRaw
+        case .waitForPixelFormatReconfigure:
+            // Keep existing encoder & stream ID intact until StreamCommitted updates
+            // negotiated_pixel_format; tick() will trigger one clean restartCapture
+            // and send the Ack once the new encoder is active.
+            channel.pendingColorProfileSync = false
+        case .applyImmediately(let pixelFormat, let forceFallback8Bit):
+            channel.pendingColorProfileSync = false
+            let requestedMode = channel.colorProfileMode
+            if let capture = channel.capture {
+                let resolvedConfig = capture.updateColorProfile(
+                    mode: requestedMode,
+                    dynamicRangeMode: plan.requestedRange,
+                    negotiatedPixelFormat: pixelFormat,
+                    forceFallback8Bit: forceFallback8Bit
+                )
+                channel.resolvedColorConfig = resolvedConfig
+                channel.effectiveColorSpace = resolvedConfig.effectiveColorSpace
+                if capture.activeColorConfig == resolvedConfig {
+                    _ = dm_bridge_send_color_profile_ack_ex_for_link(
+                        bridge,
+                        channel.linkID,
+                        resolvedConfig.effectiveColorSpace.rawValue,
+                        resolvedConfig.effectiveDynamicRange.rawValue,
+                        resolvedConfig.fallback8Bit ? 1 : 0
+                    )
+                }
+            } else {
+                let displayID = channel.displaySession?.info.displayID ?? CGMainDisplayID()
+                let negotiatedCodecRaw = dm_bridge_negotiated_codec_for_link(bridge, channel.linkID)
+                let activeCodec = negotiatedCodecRaw == 1 ? "h264" : (negotiatedCodecRaw == 2 ? "hevc" : options.codec)
+                let resolvedConfig = ResolvedStreamColorConfig.resolve(
+                    codec: activeCodec,
+                    negotiatedPixelFormat: pixelFormat,
+                    requestedColorMode: requestedMode,
+                    requestedDynamicRange: plan.requestedRange,
+                    sourceIsWideGamut: CapturePipeline.displayIsWideGamut(displayID),
+                    sourceSupportsEDR: CapturePipeline.displaySupportsEDR(displayID),
+                    forceFallback8Bit: forceFallback8Bit
+                )
+                channel.resolvedColorConfig = resolvedConfig
+                channel.effectiveColorSpace = resolvedConfig.effectiveColorSpace
+                _ = dm_bridge_send_color_profile_ack_ex_for_link(
+                    bridge,
+                    channel.linkID,
+                    resolvedConfig.effectiveColorSpace.rawValue,
+                    resolvedConfig.effectiveDynamicRange.rawValue,
+                    resolvedConfig.fallback8Bit ? 1 : 0
+                )
+            }
+        }
+    }
+
     func reconcileChannels(with snapshot: BridgeSnapshot) {
         let activeIDs = Set(snapshot.links.map(\.linkId))
 
@@ -222,6 +291,7 @@ extension AppController {
                 removed.removedFromBridge = true
                 removed.captureWanted = false
                 removed.inputWanted = false
+                removed.pendingColorProfileSync = false
                 removed.inputEngine.reset(displayBounds: removed.displaySession?.bounds())
                 stopCapture(for: removed, destroyAutoDisplay: true, immediate: false)
             }
@@ -306,7 +376,7 @@ extension AppController {
                 mirrorSourceDisplayID: channel.mirrorSourceDisplayID,
                 qualityPreset: channel.qualityPreset,
                 maxBitrateMbps: channel.maxBitrateMbps,
-                effectiveColorSpaceLabel: channel.capture?.activeColorSpace.displayLabel ?? channel.effectiveColorSpace.displayLabel,
+                effectiveColorSpaceLabel: channel.capture?.activeColorConfig.diagnosticLabel ?? channel.resolvedColorConfig.diagnosticLabel,
                 micEnabled: channel.micEnabled,
                 micMuted: channel.micMuted,
                 micRmsLevel: channel.micRmsLevel,
@@ -532,19 +602,19 @@ extension AppController {
                     $0.windowMinGapMs, $0.windowAvgGapMs, $0.windowMaxGapMs, $0.targetBitrateMbps,
                     $0.effectiveColorSpaceLabel
                 )
-            } ?? "capture=inactive color=\(channel.effectiveColorSpace.displayLabel)"
+            } ?? "capture=inactive color=\(channel.resolvedColorConfig.diagnosticLabel)"
             let linkSnap = channel.lastBridgeLinkSnapshot
             let usbDetail = linkSnap.map {
                 "usbSent=\($0.framesSent)/\($0.framesSubmitted) rej=\($0.framesRejected)(idr=\($0.idrWaitRejects ?? 0) inv=\($0.invalidRejects ?? 0) oth=\($0.otherRejects ?? 0)) backlog=\($0.framesDroppedBacklog) timeout=\($0.writeTimeouts ?? 0) pending=\($0.pendingVideoBytes ?? 0)B"
             } ?? "usb=none"
-            channelDiagnostics += "\n- link=\(channel.linkID) device=\(channel.deviceName) (\(channel.deviceID)) state=\(channel.bridgeState) pos=\(channel.position.shortLabel) display=\(displayIDText) mode=[\(modeSummary)] bounds=\(boundsText) stream=\(channel.negotiated) fps=\(channel.liveFps) bitrate=\(String(format: "%.1f", channel.liveBitrateMbps))Mbps inputs=\(channel.inputEvents)\n  \(capDetail)\n  \(usbDetail)"
+            channelDiagnostics += "\n- link=\(channel.linkID) device=\(channel.deviceName) (\(channel.deviceID)) state=\(channel.bridgeState) pos=\(channel.position.shortLabel) display=\(displayIDText) mode=[\(modeSummary)] bounds=\(boundsText) stream=\(channel.negotiated) px=\(channel.activeCapturePixelFormat.shortLabel) fps=\(channel.liveFps) bitrate=\(String(format: "%.1f", channel.liveBitrateMbps))Mbps inputs=\(channel.inputEvents)\n  \(capDetail)\n  \(usbDetail)"
             if let capErr = channel.captureError {
                 channelDiagnostics += " captureError=\(capErr)"
             }
         }
         let summaryBlock = view.faultSummary.trimmingCharacters(in: .whitespacesAndNewlines)
         view.diagnostic = (summaryBlock.isEmpty ? "" : "\(summaryBlock)\n\n") +
-            "服务：\(serviceRunning ? "运行中" : "已停止")（登录启动=\(view.launchAtLogin)，自动启动=\(autoStartService)，剪贴板同步=\(clipboardSyncEnabled)，帧率=由客户端控制）\n在线连接数：\(activeSessions.count)（已记录 \(view.pairedDevices.count) 台）\n显示来源：\(view.source)\(channelDiagnostics)\n触控：mode=\(touchInputMode.rawValue) backend=\(touchCapability.activeBackendLabel) allow=\(allowInput) ax=\(cachedAXPermission) postEvent=\(cachedPostEventPermission) totalEvents=\(totalInputs)\n\(fatalError ?? "")\n\(lastRawSnapshot)"
+            "服务：\(serviceRunning ? "运行中" : "已停止")（登录启动=\(view.launchAtLogin)，自动启动=\(autoStartService)，剪贴板同步=\(clipboardSyncEnabled)，HEVC Main10 硬件编码=\(VideoEncoderCore.supportsHardwareMain10())，帧率=由客户端控制）\n在线连接数：\(activeSessions.count)（已记录 \(view.pairedDevices.count) 台）\n显示来源：\(view.source)\(channelDiagnostics)\n触控：mode=\(touchInputMode.rawValue) backend=\(touchCapability.activeBackendLabel) allow=\(allowInput) ax=\(cachedAXPermission) postEvent=\(cachedPostEventPermission) totalEvents=\(totalInputs)\n\(fatalError ?? "")\n\(lastRawSnapshot)"
 
         if windowModel.state != view {
             windowModel.state = view
@@ -563,6 +633,8 @@ extension AppController {
         }
         config.prefer_hevc = options.codec == "hevc" ? 1 : 0
         config.auto_match_device_resolution = (autoVirtualDisplay && !options.sizeExplicit) ? 1 : 0
+        let supportsMain10 = VideoEncoderCore.supportsHardwareMain10()
+        config.supports_hdr10_p010 = (config.prefer_hevc != 0 && supportsMain10) ? 1 : 0
 
         let bridge = dm_bridge_create(&config)
         guard let bridge else {
@@ -574,7 +646,8 @@ extension AppController {
         let hidTrackpadAvailable = InputInjector.hasVirtualTrackpadHID
         let trackpadBackend: UInt8 = hidTrackpadAvailable ? 1 : 2
         // 0x00FF (Keyboard..ClipboardSync) | 0x0100 (CanvasNativeTouch) | 0x0200 (ColorProfile) | 0x0400 (MicUplink)
-        let hostInputCapabilities: UInt16 = 0x07FF
+        // | 0x0800 (Hdr10, gated on prefer_hevc && hardware Main10 support)
+        let hostInputCapabilities: UInt16 = 0x07FF | (config.supports_hdr10_p010 != 0 ? 0x0800 : 0)
         dm_bridge_set_host_capabilities(bridge, 1, trackpadBackend, hostInputCapabilities)
         dm_bridge_set_mirror_available(bridge, DisplayInventory.physicalDisplays().isEmpty ? 0 : 1)
         dm_bridge_set_log(bridge, { message, _ in
@@ -726,6 +799,15 @@ extension AppController {
             TouchBarCoordinator.shared.tick(bridge: bridge, linkIDs: activeLinks.map(\.linkID))
         }
         for channel in allActiveChannelsSorted() {
+            if let bridge, channel.linkID > 0, channel.pendingColorProfileSync,
+               !channel.captureStarting,
+               dm_bridge_is_reconfiguring_for_link(bridge, channel.linkID) == 0 {
+                applyPendingOrIncomingColorProfile(
+                    for: channel,
+                    bridge: bridge,
+                    dynamicRangeRaw: channel.pendingColorProfileDynamicRangeRaw
+                )
+            }
             if channel.captureWanted && videoEnabled && channel.capture == nil &&
                !channel.captureStarting && channel.captureRecoveryTask == nil &&
                channel.captureError == nil && fatalError == nil && cachedScreenPermission &&
@@ -737,6 +819,8 @@ extension AppController {
                 let negotiatedW = Int(dm_bridge_negotiated_width_for_link(bridge, channel.linkID))
                 let negotiatedH = Int(dm_bridge_negotiated_height_for_link(bridge, channel.linkID))
                 let negotiatedRawHz = dm_bridge_negotiated_refresh_hz_for_link(bridge, channel.linkID)
+                let negotiatedPixelRaw = dm_bridge_negotiated_pixel_format_for_link(bridge, channel.linkID)
+                let isReconfiguring = dm_bridge_is_reconfiguring_for_link(bridge, channel.linkID) != 0
                 let desiredRate = Self.effectiveFrameRate(
                     negotiatedRawHz: negotiatedRawHz,
                     explicitFrameRate: options.frameRateExplicit ? options.frameRate : nil,
@@ -746,7 +830,21 @@ extension AppController {
                     (capture.width != negotiatedW || capture.height != negotiatedH)
                 let rateChanged = desiredRate > 0 && channel.activeCaptureFrameRate > 0 &&
                     abs(desiredRate - channel.activeCaptureFrameRate) > 0.02
-                if sizeChanged || rateChanged {
+                let tickPixelAction = PixelFormatTransitionPlanner.planTick(
+                    negotiatedPixelFormat: negotiatedPixelRaw > 0 ? StreamPixelFormat(rawValue: negotiatedPixelRaw) : nil,
+                    activeCapturePixelFormat: channel.activeCapturePixelFormat,
+                    requestedDynamicRange: channel.requestedDynamicRangeMode,
+                    isReconfiguring: isReconfiguring,
+                    runtimeMain10FallbackLatched: channel.runtimeMain10FallbackLatched
+                )
+                if tickPixelAction == .requestLinkDowngradeToNv12 {
+                    _ = dm_bridge_request_pixel_format_for_link(
+                        bridge,
+                        channel.linkID,
+                        StreamPixelFormat.nv12.rawValue
+                    )
+                }
+                if sizeChanged || rateChanged || tickPixelAction == .restartCapture {
                     Task { @MainActor in
                         await self.restartCapture(for: channel)
                     }

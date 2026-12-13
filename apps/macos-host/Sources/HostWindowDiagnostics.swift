@@ -39,7 +39,7 @@ extension HostWindow {
 
             if !state.activeSessions.isEmpty {
                 HStack(spacing: 12) {
-                    Text("生效色彩空间")
+                    Text("生效色彩与动态范围")
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(StudioPalette.ink)
                     Text(state.activeSessions.map { "\($0.deviceName)：\($0.effectiveColorSpaceLabel)" }.joined(separator: "  ·  "))

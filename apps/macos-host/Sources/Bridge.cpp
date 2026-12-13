@@ -69,6 +69,26 @@ bool ensure_virtual_mic_shm_open_locked(DMBridge *bridge,
 
 }  // namespace deskmate::macos_bridge
 
+namespace {
+
+bool bridge_hdr10_p010_enabled(const DMBridge *bridge) noexcept {
+  return bridge != nullptr && bridge->config.prefer_hevc != 0 &&
+         bridge->config.supports_hdr10_p010 != 0;
+}
+
+uint16_t apply_hdr10_capability_gate(const DMBridge *bridge,
+                                     uint16_t input_capabilities) noexcept {
+  if (bridge_hdr10_p010_enabled(bridge)) {
+    return static_cast<uint16_t>(input_capabilities |
+                                 deskmate::protocol::kInputCapHdr10);
+  }
+  return static_cast<uint16_t>(
+      input_capabilities &
+      static_cast<uint16_t>(~deskmate::protocol::kInputCapHdr10));
+}
+
+}  // namespace
+
 extern "C" {
 
 DMBridge *dm_bridge_create(const DMBridgeConfig *config) {
@@ -87,6 +107,8 @@ DMBridge *dm_bridge_create(const DMBridgeConfig *config) {
   if (bridge->config.refresh_hz <= 0) {
     bridge->config.refresh_hz = 60;
   }
+  bridge->host_capabilities.input_capabilities = apply_hdr10_capability_gate(
+      bridge, bridge->host_capabilities.input_capabilities);
   if (libusb_init(&bridge->context) != LIBUSB_SUCCESS) {
     bridge->context = nullptr;
   }
@@ -119,7 +141,8 @@ void dm_bridge_set_host_capabilities(DMBridge *bridge, uint8_t host_os,
   caps.host_os = static_cast<deskmate::protocol::HostOs>(host_os);
   caps.trackpad_backend =
       static_cast<deskmate::protocol::TrackpadBackend>(trackpad_backend);
-  caps.input_capabilities = input_capabilities;
+  caps.input_capabilities =
+      apply_hdr10_capability_gate(bridge, input_capabilities);
   {
     std::lock_guard lock(bridge->host_identity_mutex);
     bridge->host_capabilities = caps;
@@ -249,6 +272,14 @@ int32_t dm_bridge_link_stream_quality(DMBridge *bridge, uint64_t link_id,
 int32_t dm_bridge_link_color_profile(DMBridge *bridge, uint64_t link_id,
                                      int32_t *mode_out,
                                      uint64_t *revision_out) {
+  return dm_bridge_link_color_profile_ex(bridge, link_id, mode_out, nullptr,
+                                         revision_out);
+}
+
+int32_t dm_bridge_link_color_profile_ex(DMBridge *bridge, uint64_t link_id,
+                                        int32_t *mode_out,
+                                        int32_t *dynamic_range_mode_out,
+                                        uint64_t *revision_out) {
   auto link = find_link(bridge, link_id);
   if (link == nullptr) {
     return 0;
@@ -256,6 +287,10 @@ int32_t dm_bridge_link_color_profile(DMBridge *bridge, uint64_t link_id,
   if (mode_out != nullptr) {
     *mode_out =
         link->cached_color_profile_mode.load(std::memory_order_relaxed);
+  }
+  if (dynamic_range_mode_out != nullptr) {
+    *dynamic_range_mode_out =
+        link->cached_dynamic_range_mode.load(std::memory_order_relaxed);
   }
   if (revision_out != nullptr) {
     *revision_out =
@@ -267,8 +302,16 @@ int32_t dm_bridge_link_color_profile(DMBridge *bridge, uint64_t link_id,
 int32_t dm_bridge_send_color_profile_ack_for_link(DMBridge *bridge,
                                                   uint64_t link_id,
                                                   int32_t effective_mode) {
+  return dm_bridge_send_color_profile_ack_ex_for_link(
+      bridge, link_id, effective_mode, 0, 0);
+}
+
+int32_t dm_bridge_send_color_profile_ack_ex_for_link(
+    DMBridge *bridge, uint64_t link_id, int32_t effective_mode,
+    int32_t effective_dynamic_range_mode, int32_t fallback_8bit) {
   auto link = find_link(bridge, link_id);
-  if (link == nullptr || effective_mode < 0 || effective_mode > 2) {
+  if (link == nullptr || effective_mode < 0 || effective_mode > 2 ||
+      effective_dynamic_range_mode < 0 || effective_dynamic_range_mode > 2) {
     return -1;
   }
   int32_t result = -1;
@@ -278,10 +321,14 @@ int32_t dm_bridge_send_color_profile_ack_for_link(DMBridge *bridge,
       return -1;
     }
     deskmate::protocol::ColorProfileMessage ack{};
-    ack.flags = deskmate::protocol::kColorProfileFlagAck;
+    ack.flags = static_cast<std::uint8_t>(
+        deskmate::protocol::kColorProfileFlagAck |
+        (fallback_8bit != 0 ? deskmate::protocol::kColorProfileFlagFallback8Bit
+                            : 0U));
     ack.color_mode =
         static_cast<deskmate::protocol::ColorProfileMode>(effective_mode);
-    ack.dynamic_range_mode = deskmate::protocol::DynamicRangeMode::Sdr8Bit;
+    ack.dynamic_range_mode = static_cast<deskmate::protocol::DynamicRangeMode>(
+        effective_dynamic_range_mode);
     if (link->session->send_color_profile(ack) ==
         deskmate::protocol::SessionCommandStatus::Ok) {
       result = 0;
@@ -1136,6 +1183,92 @@ int32_t dm_bridge_negotiated_codec_for_link(DMBridge *bridge,
   return link != nullptr ? link->negotiated_codec.load() : 0;
 }
 
+int32_t dm_bridge_negotiated_pixel_format_for_link(DMBridge *bridge,
+                                                   uint64_t link_id) {
+  auto link = find_link(bridge, link_id);
+  return link != nullptr ? link->negotiated_pixel_format.load() : 0;
+}
+
+int32_t dm_bridge_request_pixel_format_for_link(DMBridge *bridge,
+                                                uint64_t link_id,
+                                                int32_t pixel_format) {
+  if (bridge == nullptr || (pixel_format != 1 && pixel_format != 2)) {
+    return 0;
+  }
+  auto link = find_link(bridge, link_id);
+  if (link == nullptr) {
+    return 0;
+  }
+  const auto target_format =
+      pixel_format == 2 ? deskmate::protocol::PixelFormat::P010
+                        : deskmate::protocol::PixelFormat::Nv12;
+  if (target_format == deskmate::protocol::PixelFormat::P010 &&
+      !bridge_hdr10_p010_enabled(bridge)) {
+    return 0;
+  }
+  int32_t initiated = 0;
+  {
+    std::lock_guard lock(link->session_mutex);
+    if (link->session == nullptr ||
+        link->session->state() != deskmate::protocol::SessionState::Streaming) {
+      return 0;
+    }
+    const auto &negotiated = link->session->negotiated_stream();
+    const auto &peer = link->session->peer_capabilities();
+    if (!negotiated.has_value() || !peer.has_value()) {
+      return 0;
+    }
+    const auto &cur = negotiated->profile;
+    if (cur.pixel_format == target_format) {
+      return 0;
+    }
+    if (!deskmate::protocol::is_pixel_format_compatible_with_encoder(
+            cur.encoder, target_format)) {
+      return 0;
+    }
+    const bool peer_supports_target =
+        std::find(peer->pixel_formats.begin(), peer->pixel_formats.end(),
+                  target_format) != peer->pixel_formats.end();
+    if (!peer_supports_target) {
+      return 0;
+    }
+    deskmate::protocol::StreamProfile next_profile = cur;
+    next_profile.pixel_format = target_format;
+    std::uint32_t next_stream_id = random_nonzero_u32();
+    if (next_stream_id == negotiated->video_stream_id) {
+      next_stream_id = (next_stream_id ^ 0x5A5A5A5AU) | 1U;
+    }
+    const std::uint32_t next_config_id = ++link->next_config_id;
+    if (link->session->reconfigure(next_profile, next_config_id,
+                                   next_stream_id) ==
+        deskmate::protocol::SessionCommandStatus::Ok) {
+      initiated = 1;
+    }
+  }
+  if (initiated != 0) {
+    {
+      std::lock_guard video_lock(link->video_mutex);
+      link->tx_wakeup = true;
+    }
+    link->wake_cv.notify_one();
+  }
+  return initiated;
+}
+
+int32_t dm_bridge_is_reconfiguring_for_link(DMBridge *bridge,
+                                            uint64_t link_id) {
+  auto link = find_link(bridge, link_id);
+  if (link == nullptr) {
+    return 0;
+  }
+  std::lock_guard lock(link->session_mutex);
+  return (link->session != nullptr &&
+          link->session->state() ==
+              deskmate::protocol::SessionState::Reconfiguring)
+             ? 1
+             : 0;
+}
+
 int32_t dm_bridge_max_refresh_hz_for_link(DMBridge *bridge, uint64_t link_id) {
   auto link = find_link(bridge, link_id);
   return link != nullptr ? link->max_supported_refresh_hz.load() : 0;
@@ -1214,6 +1347,11 @@ int32_t dm_bridge_negotiated_refresh_hz(DMBridge *bridge) {
 int32_t dm_bridge_negotiated_codec(DMBridge *bridge) {
   auto link = first_link(bridge);
   return link != nullptr ? link->negotiated_codec.load() : 0;
+}
+
+int32_t dm_bridge_negotiated_pixel_format(DMBridge *bridge) {
+  auto link = first_link(bridge);
+  return link != nullptr ? link->negotiated_pixel_format.load() : 0;
 }
 
 int32_t dm_bridge_host_event(DMBridge *bridge, int32_t event) {
@@ -1481,6 +1619,10 @@ char *dm_bridge_snapshot(DMBridge *bridge) {
                << ",\"negotiated\":\"" << json_escape(negotiated) << "\""
                << ",\"negotiatedRefreshRaw\":"
                << link->negotiated_refresh_hz.load()
+               << ",\"negotiatedPixelFormat\":"
+               << link->negotiated_pixel_format.load()
+               << ",\"dynamicRangeMode\":"
+               << link->cached_dynamic_range_mode.load()
                << ",\"inputEnabled\":" << (input_enabled ? "true" : "false")
                << ",\"clipboardSyncNegotiated\":"
                << (clipboard_sync_negotiated ? "true" : "false")

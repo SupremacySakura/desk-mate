@@ -15,7 +15,7 @@ cd apps/macos-host
 make app      # 生成 build/桌伴副屏.app
 make libusb   # 可选：按 MIN_MACOS_VERSION ?= 15.0 编译独立 libusb 并缓存到 build/
 make dmg      # 自动校验/补编 <= 15.0 兼容 libusb，生成并签名 .dmg/.zip 到 dist/macos/
-make test     # 打包/参数/minos/链接/脱敏契约检查、usb-byte-io-test、trackpad-keyboard-test 与 idle-frame-pacer-test
+make test     # 打包/参数/minos/链接/脱敏契约检查、usb-byte-io-test、trackpad-keyboard-test、idle-frame-pacer-test 与 hdr10-pipeline-test
 ```
 
 依赖：Xcode 命令行工具、`libusb`（`brew install libusb`，优先复用已缓存的
@@ -75,7 +75,7 @@ open ./build/桌伴副屏.app
 3. 握手：`CLIENT_HELLO → STREAM_PREPARE（向后兼容 13 字节扩展回传 MacOS / NativeVirtualHID 或 QuartzCompatible / 输入能力位） → STREAM_READY → STREAM_COMMIT →
    STREAM_COMMITTED`，之后才发送首个 IDR；流式期间支持 `SET_WORK_MODE (0x0C)` 在不断开 USB 链路与不销毁虚拟屏的前提下热切换「扩展副屏」与「键盘与触控板」模式（切入键鼠模式暂停采集推流，切回立即强制首帧 IDR）。
 4. 采集回调的每帧经 VideoToolbox 编码为 Annex-B（关键帧前拼 VPS/SPS/PPS），
-   通过 `send_video_frame()` 入调度器；当 ScreenCaptureKit 画面静止/不活跃超过初始宽限期（`1.25 / idleFps`）后，默认常开的 `IdleFramePacer` 会按 `min(60, frameRate)` Hz 自动补帧（采用 Copy-on-Idle 首次深拷贝 NV12 IOSurface 快照并保留 Display P3 / BT.709 色彩附件，归还 `SCStream` 帧池且维持严格单调 PTS 与静止期 IDR 响应），避免掉到 0 FPS。
+   通过 `send_video_frame()` 入调度器；当主机具备硬件 HEVC Main10（`VideoEncoderCore.supportsHardwareMain10()`）且启用 HEVC 时，握手宣告 `kInputCapHdr10 (0x0800)` 与 `{P010, Nv12}`（默认 8-bit 客户端零回归仍走 NV12），支持 `10-bit SDR`（P010 + Display P3/BT.709）与 `真 HDR10 PQ`（P010 + BT.2020 + ST.2084 PQ + `SCStreamConfiguration.captureDynamicRange = .hdrLocalDisplay`，且绝不回退 CPU 软编 Main10，失败静默切回 8-bit NV12 并发送 `kColorProfileFlagFallback8Bit` Ack）；当 ScreenCaptureKit 画面静止/不活跃超过初始宽限期（`1.25 / idleFps`）后，默认常开的 `IdleFramePacer` 会按 `min(60, frameRate)` Hz 自动补帧（支持 NV12 与 P010 双格式 Copy-on-Idle 深拷贝 IOSurface 快照并完整保留 Display P3 / BT.709 / BT.2020 PQ 色彩附件，归还 `SCStream` 帧池且维持严格单调 PTS 与静止期 IDR 响应），避免掉到 0 FPS。
 5. 设备回传的 `Input` 消息经 `take_input_events()` 取出：副屏触控按 `CGEvent` / `DMVirtualHID` 注入到该显示器的 bounds；带有 `kInputFlagTrackpadSurface` 标识的独立触控板帧与 `InputKind::Key` 键盘帧经 `TrackpadKeyboardInjector.swift` 处理（具 Virtual HID 权限时直通 `DMVirtualHID` 原生妙控板管线，否则降级至 `QuartzTrackpadSurfaceState` 提供 One-Euro 滤波、分段 S 曲线、120 Hz `CGMomentumScrollPhase` 惯性滚动、落指即刹、三指手势与轻拍/拖拽；`HidUsageKeyMap` 映射全量 USB HID Page `0x07` 与 Consumer Page `0x0C` 媒体键，支持修饰键快照自愈与 `ReleaseAll` 防卡键）。
 
 握手阶段给 20 秒（首次接 AOA 时平板会弹「允许访问 USB 配件」，2 秒的协议默认值
@@ -115,7 +115,7 @@ make device-foreground \
   - **共享内存最小权限边界**：App 与 `coreaudiod` HAL 插件通过 `/Library/Application Support/DeskMate/VirtualMic/mic_ring_v2.shm` 交换实时 PCM。安装时会以 `umask 007` 预创建并校验专属目录（`<安装用户>:_coreaudiod`、`02770`）及共享文件（`<安装用户>:_coreaudiod`、`0660`，禁止 `other` 位任何读写/遍历权限）；App 与 HAL 运行期均以 `create_if_missing=false` 打开，统一按「安装用户 owner 位（App）或 `_coreaudiod` 组位（HAL）」双身份校验属主/属组、使用 `O_NOFOLLOW | O_NONBLOCK` 拒绝符号链接，校验 `S_ISREG`、`st_nlink == 1` 并通过 `flock(LOCK_EX)` 保护首次初始化；启动及开启麦源时安全清理旧版遗留 `/tmp/deskmate_virtual_mic_v1.shm`（拒绝删除符号链接），若共享内存校验失败会立即阻断开启并提示重装或修复插件。**多用户约束**：该目录归属于安装虚拟麦克风插件的当前登录用户与 `_coreaudiod` 组，同机其他本地账户无权读取、写入或遍历；若切换其他 macOS 本地账户使用，需在该账户下重新执行一次驱动安装/修复权限。
   - **多设备单一活动麦源**：同一时刻最多允许 1 台设备作为虚拟麦克风源；切换至设备 B 时会先向原设备 A 下发 `Stop`、清理状态并归零共享缓冲区，再开启设备 B。
   - **AEC/NS 状态说明**：移动端开启麦克风时会向系统请求通信采集模式，实际回声消除/降噪效果取决于设备与系统支持（Android 仅在硬件 AEC 与 NS 均启用时上报标志；HarmonyOS 不做无法验证的硬件 AEC/NS 断言）。
-- **屏幕排列记忆、插线自动连接与 Display P3**：按设备持久化锚点显示器与精确相对偏移 `(dx, dy)`，在画布或系统显示设置调整后自动回写，重连/唤醒自动贴边恢复；设置页支持「插入设备时自动连接」全局开关与单设备「设为仅手动连接」；响应 `SetColorProfile (0x1A)` 在 `ITU_R_709_2` 与 `P3_D65` 间切换编码色彩空间。
+- **屏幕排列记忆、插线自动连接与 10-bit / HDR10**：按设备持久化锚点显示器与精确相对偏移 `(dx, dy)`，在画布或系统显示设置调整后自动回写，重连/唤醒自动贴边恢复；设置页支持「插入设备时自动连接」全局开关与单设备「设为仅手动连接」；响应 `SetColorProfile (0x1A)` 在 `ITU_R_709_2` / `P3_D65` 与动态范围 `Sdr8Bit / Sdr10Bit / Hdr10Pq` 间无缝切换（镜像物理 XDR/HDR 主屏时按 `NSScreen.maximumPotentialExtendedDynamicRangeColorComponentValue > 1.0` 启用真 HDR10 PQ，非 EDR 扩展虚拟屏平滑降级为 `10-bit SDR`）。
 
 ## 已知限制
 

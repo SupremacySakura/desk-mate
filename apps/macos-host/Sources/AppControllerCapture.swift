@@ -452,6 +452,7 @@ extension AppController {
         let negotiatedH = (!isDryRun ? bridge.map { Int(dm_bridge_negotiated_height_for_link($0, channel.linkID)) } : nil) ?? 0
         let negotiatedRawHz = (!isDryRun ? bridge.map { dm_bridge_negotiated_refresh_hz_for_link($0, channel.linkID) } : nil) ?? 0
         let negotiatedCodecRaw = (!isDryRun ? bridge.map { Int(dm_bridge_negotiated_codec_for_link($0, channel.linkID)) } : nil) ?? 0
+        let negotiatedPixelFormatRaw = (!isDryRun ? bridge.map { dm_bridge_negotiated_pixel_format_for_link($0, channel.linkID) } : nil) ?? 0
 
         let captureWidth = negotiatedW > 0 ? negotiatedW : options.width
         let captureHeight = negotiatedH > 0 ? negotiatedH : options.height
@@ -466,6 +467,8 @@ extension AppController {
         case 2: captureCodec = "hevc"
         default: captureCodec = options.codec
         }
+        let capturePixelFormat = StreamPixelFormat(rawValue: negotiatedPixelFormatRaw) ?? .nv12
+        channel.negotiatedPixelFormat = capturePixelFormat
 
         let isMirrorMode = (channel.workMode == 3)
         if !isMirrorMode && negotiatedW > 0 && negotiatedH > 0 {
@@ -602,10 +605,45 @@ extension AppController {
             codec: captureCodec,
             qualityPreset: channel.qualityPreset,
             maxBitrateMbps: channel.maxBitrateMbps,
+            negotiatedPixelFormat: capturePixelFormat,
             colorProfileMode: channel.colorProfileMode,
+            dynamicRangeMode: channel.requestedDynamicRangeMode,
+            forceFallback8Bit: channel.unknownDynamicRangeFallback,
             keyframeRequestIDProvider: isDryRun ? nil : { [weak self] in
                 guard let bridge = self?.bridge else { return 0 }
                 return dm_bridge_keyframe_request_id_for_link(bridge, channel.linkID)
+            },
+            onColorConfigChanged: { [weak self, weak channel] appliedConfig, runtimeMain10Fallback in
+                Task { @MainActor [weak self, weak channel] in
+                    guard let self, let channel else { return }
+                    guard let expected = weakPipeline, channel.capture === expected else { return }
+                    channel.resolvedColorConfig = appliedConfig
+                    channel.effectiveColorSpace = appliedConfig.effectiveColorSpace
+                    channel.activeCapturePixelFormat = appliedConfig.pixelFormat
+                    if runtimeMain10Fallback && appliedConfig.pixelFormat == .nv12 &&
+                       channel.requestedDynamicRangeMode != .sdr8Bit && !channel.unknownDynamicRangeFallback {
+                        channel.runtimeMain10FallbackLatched = true
+                    }
+                    if let bridge = self.bridge, channel.linkID > 0 {
+                        _ = dm_bridge_send_color_profile_ack_ex_for_link(
+                            bridge,
+                            channel.linkID,
+                            appliedConfig.effectiveColorSpace.rawValue,
+                            appliedConfig.effectiveDynamicRange.rawValue,
+                            appliedConfig.fallback8Bit ? 1 : 0
+                        )
+                        if appliedConfig.pixelFormat == .nv12 &&
+                           dm_bridge_negotiated_pixel_format_for_link(bridge, channel.linkID) == StreamPixelFormat.p010.rawValue &&
+                           dm_bridge_is_reconfiguring_for_link(bridge, channel.linkID) == 0 {
+                            _ = dm_bridge_request_pixel_format_for_link(
+                                bridge,
+                                channel.linkID,
+                                StreamPixelFormat.nv12.rawValue
+                            )
+                        }
+                    }
+                    self.syncWindow()
+                }
             },
             onFrame: { [weak self] frame in
                 guard !isDryRun else { return }
@@ -643,20 +681,43 @@ extension AppController {
                 scheduleCaptureRecovery(for: channel, reason: earlyFailure)
                 return
             }
+            let appliedConfig = pipeline.activeColorConfig
             channel.captureRecoveryTask?.cancel()
             channel.captureRecoveryTask = nil
             channel.captureRetryCount = 0
             channel.capture = pipeline
-            channel.effectiveColorSpace = pipeline.activeColorSpace
+            channel.resolvedColorConfig = appliedConfig
+            channel.effectiveColorSpace = appliedConfig.effectiveColorSpace
             channel.activeCaptureFrameRate = captureFrameRate
+            channel.activeCapturePixelFormat = appliedConfig.pixelFormat
             channel.captureError = nil
+            if pipeline.didTriggerRuntimeMain10Fallback() && appliedConfig.pixelFormat == .nv12 &&
+               channel.requestedDynamicRangeMode != .sdr8Bit && !channel.unknownDynamicRangeFallback {
+                channel.runtimeMain10FallbackLatched = true
+            }
             if let bridge, channel.linkID > 0 {
-                _ = dm_bridge_send_color_profile_ack_for_link(bridge, channel.linkID, pipeline.activeColorSpace.rawValue)
+                _ = dm_bridge_send_color_profile_ack_ex_for_link(
+                    bridge,
+                    channel.linkID,
+                    appliedConfig.effectiveColorSpace.rawValue,
+                    appliedConfig.effectiveDynamicRange.rawValue,
+                    appliedConfig.fallback8Bit ? 1 : 0
+                )
+                if appliedConfig.pixelFormat == .nv12 &&
+                   dm_bridge_negotiated_pixel_format_for_link(bridge, channel.linkID) == StreamPixelFormat.p010.rawValue &&
+                   dm_bridge_is_reconfiguring_for_link(bridge, channel.linkID) == 0 {
+                    _ = dm_bridge_request_pixel_format_for_link(
+                        bridge,
+                        channel.linkID,
+                        StreamPixelFormat.nv12.rawValue
+                    )
+                }
             }
             pipeline.requestKeyframe()
-            NSLog("DeskMate: [link %llu] capture started on display %u (%@) at %dx%d@%.2f %@",
+            NSLog("DeskMate: [link %llu] capture started on display %u (%@) at %dx%d@%.2f %@ %@",
                   channel.linkID, displaySession.info.displayID, displaySession.info.summary,
-                  captureWidth, captureHeight, captureFrameRate, captureCodec)
+                  captureWidth, captureHeight, captureFrameRate, captureCodec,
+                  appliedConfig.diagnosticLabel)
             syncWindow()
         } catch {
             let reason = "capture start failed: \(error)"

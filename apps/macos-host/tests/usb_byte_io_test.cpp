@@ -2159,6 +2159,300 @@ bool test_virtual_mic_reopen_after_inode_replacement_and_close() {
   return true;
 }
 
+bool test_hdr10_bridge_capability_gating_and_pixel_format_reconfigure() {
+  using namespace deskmate::protocol;
+
+  // 1. Capability gating matrix: kInputCapHdr10 only set when prefer_hevc != 0 && supports_hdr10_p010 != 0.
+  {
+    DMBridgeConfig cfg_on{};
+    cfg_on.width = 1920;
+    cfg_on.height = 1080;
+    cfg_on.refresh_hz = 60;
+    cfg_on.prefer_hevc = 1;
+    cfg_on.supports_hdr10_p010 = 1;
+    DMBridge *b_on = dm_bridge_create(&cfg_on);
+    if (b_on == nullptr) return false;
+    {
+      std::lock_guard lock(b_on->host_identity_mutex);
+      if ((b_on->host_capabilities.input_capabilities & kInputCapHdr10) == 0U) {
+        std::fprintf(stderr, "FAIL kInputCapHdr10 not set when prefer_hevc=1 && supports_hdr10_p010=1\n");
+        dm_bridge_destroy(b_on);
+        return false;
+      }
+    }
+    dm_bridge_destroy(b_on);
+
+    DMBridgeConfig cfg_no_hw = cfg_on;
+    cfg_no_hw.supports_hdr10_p010 = 0;
+    DMBridge *b_no_hw = dm_bridge_create(&cfg_no_hw);
+    if (b_no_hw == nullptr) return false;
+    // Even if caller passes kInputCapHdr10 via dm_bridge_set_host_capabilities, gate must strip it.
+    dm_bridge_set_host_capabilities(b_no_hw, 1, 1, static_cast<std::uint16_t>(0x07FFU | kInputCapHdr10));
+    {
+      std::lock_guard lock(b_no_hw->host_identity_mutex);
+      if ((b_no_hw->host_capabilities.input_capabilities & kInputCapHdr10) != 0U) {
+        std::fprintf(stderr, "FAIL kInputCapHdr10 leaked when supports_hdr10_p010=0\n");
+        dm_bridge_destroy(b_no_hw);
+        return false;
+      }
+    }
+    dm_bridge_destroy(b_no_hw);
+
+    DMBridgeConfig cfg_h264 = cfg_on;
+    cfg_h264.prefer_hevc = 0;
+    DMBridge *b_h264 = dm_bridge_create(&cfg_h264);
+    if (b_h264 == nullptr) return false;
+    dm_bridge_set_host_capabilities(b_h264, 1, 1, static_cast<std::uint16_t>(0x07FFU | kInputCapHdr10));
+    {
+      std::lock_guard lock(b_h264->host_identity_mutex);
+      if ((b_h264->host_capabilities.input_capabilities & kInputCapHdr10) != 0U) {
+        std::fprintf(stderr, "FAIL kInputCapHdr10 leaked when prefer_hevc=0\n");
+        dm_bridge_destroy(b_h264);
+        return false;
+      }
+    }
+    dm_bridge_destroy(b_h264);
+  }
+
+  // 2. Handshake negotiation: default 8-bit client selects Nv12; P010+HEVC client selects P010.
+  DMBridgeConfig cfg{};
+  cfg.width = 1920;
+  cfg.height = 1080;
+  cfg.refresh_hz = 60;
+  cfg.prefer_hevc = 1;
+  cfg.supports_hdr10_p010 = 1;
+  DMBridge *bridge = dm_bridge_create(&cfg);
+  if (bridge == nullptr) return false;
+
+  ManualClock clock;
+  auto establish = [&](std::uint64_t link_id, std::uint32_t nonce,
+                       std::vector<VideoEncoder> dev_encoders,
+                       std::vector<PixelFormat> dev_formats,
+                       std::vector<VideoEncoder> host_encoders,
+                       std::vector<PixelFormat> host_formats,
+                       std::shared_ptr<DeviceLink> &out_link,
+                       std::unique_ptr<DeviceSession> &out_dev,
+                       std::unique_ptr<MemoryPipeIo> &out_hio,
+                       std::unique_ptr<MemoryPipeIo> &out_dio) -> bool {
+    auto h2d = std::make_shared<MemoryPipeIo::Buffer>();
+    auto d2h = std::make_shared<MemoryPipeIo::Buffer>();
+    out_hio = std::make_unique<MemoryPipeIo>(d2h, h2d);
+    out_dio = std::make_unique<MemoryPipeIo>(h2d, d2h);
+
+    DeviceSessionConfig dev_cfg;
+    dev_cfg.session_nonce = nonce;
+    dev_cfg.capabilities = CapabilitySet{
+        std::move(dev_encoders), std::move(dev_formats), {{1920, 1080, 60}}};
+    out_dev = std::make_unique<DeviceSession>(*out_dio, clock, dev_cfg, nullptr);
+    out_dev->start();
+    out_dev->pump();
+
+    HostSessionConfig host_cfg;
+    host_cfg.video_stream_id = nonce;
+    host_cfg.initial_config_id = 1;
+    host_cfg.host_capabilities.input_capabilities =
+        static_cast<std::uint16_t>(0x07FFU | kInputCapHdr10);
+    host_cfg.capabilities = CapabilitySet{
+        std::move(host_encoders), std::move(host_formats), {{1920, 1080, 60}}};
+
+    out_link = std::make_shared<DeviceLink>();
+    out_link->bridge = bridge;
+    out_link->link_id = link_id;
+    out_link->next_config_id = host_cfg.initial_config_id;
+    out_link->session = std::make_unique<HostSession>(*out_hio, clock, host_cfg, nullptr);
+    out_link->session->start();
+    for (int i = 0; i < 6; ++i) {
+      out_link->session->pump();
+      out_dev->pump();
+    }
+    const std::array<std::uint8_t, 4> idr{0x00, 0x00, 0x00, 0x01};
+    if (out_link->session->send_video_frame(idr, 1000, true) != VideoSendStatus::Sent) {
+      return false;
+    }
+    out_link->session->pump();
+    out_dev->pump();
+    if (out_link->session->state() != SessionState::Streaming ||
+        !out_link->session->negotiated_stream().has_value()) {
+      return false;
+    }
+    const auto &prof = out_link->session->negotiated_stream()->profile;
+    out_link->negotiated_pixel_format.store(
+        static_cast<std::int32_t>(prof.pixel_format), std::memory_order_release);
+    {
+      std::lock_guard lock(bridge->links_mutex);
+      bridge->links[link_id] = out_link;
+    }
+    return true;
+  };
+
+  // 2a. Default 8-bit client ({Nv12}) -> zero regression, negotiates Nv12 (1).
+  std::shared_ptr<DeviceLink> link8;
+  std::unique_ptr<DeviceSession> dev8;
+  std::unique_ptr<MemoryPipeIo> hio8, dio8;
+  if (!establish(10, 0xA001,
+                 {VideoEncoder::Hevc, VideoEncoder::H264}, {PixelFormat::Nv12},
+                 {VideoEncoder::Hevc, VideoEncoder::H264}, {PixelFormat::P010, PixelFormat::Nv12},
+                 link8, dev8, hio8, dio8) ||
+      dm_bridge_negotiated_pixel_format_for_link(bridge, 10) != static_cast<std::int32_t>(PixelFormat::Nv12)) {
+    std::fprintf(stderr, "FAIL default 8-bit client did not negotiate Nv12\n");
+    dm_bridge_destroy(bridge);
+    return false;
+  }
+
+  // 2b. HDR10 client ({P010, Nv12}) -> negotiates P010 (2).
+  std::shared_ptr<DeviceLink> link10;
+  std::unique_ptr<DeviceSession> dev10;
+  std::unique_ptr<MemoryPipeIo> hio10, dio10;
+  if (!establish(11, 0xA002,
+                 {VideoEncoder::Hevc, VideoEncoder::H264}, {PixelFormat::P010, PixelFormat::Nv12},
+                 {VideoEncoder::Hevc, VideoEncoder::H264}, {PixelFormat::P010, PixelFormat::Nv12},
+                 link10, dev10, hio10, dio10) ||
+      dm_bridge_negotiated_pixel_format_for_link(bridge, 11) != static_cast<std::int32_t>(PixelFormat::P010)) {
+    std::fprintf(stderr, "FAIL 10-bit HEVC client did not negotiate P010\n");
+    dm_bridge_destroy(bridge);
+    return false;
+  }
+
+  // 3. SetColorProfile dynamic_range_mode caching & extended Ack with fallback8Bit flag.
+  link10->cached_color_profile_mode.store(static_cast<std::int32_t>(ColorProfileMode::DisplayP3));
+  link10->cached_dynamic_range_mode.store(static_cast<std::int32_t>(DynamicRangeMode::Hdr10Pq));
+  link10->cached_color_profile_revision.store(3);
+  int32_t mode_out = 0, dr_out = 0;
+  uint64_t rev_out = 0;
+  if (dm_bridge_link_color_profile_ex(bridge, 11, &mode_out, &dr_out, &rev_out) == 0 ||
+      mode_out != static_cast<std::int32_t>(ColorProfileMode::DisplayP3) ||
+      dr_out != static_cast<std::int32_t>(DynamicRangeMode::Hdr10Pq) || rev_out != 3) {
+    std::fprintf(stderr, "FAIL dm_bridge_link_color_profile_ex returned wrong values\n");
+    dm_bridge_destroy(bridge);
+    return false;
+  }
+  if (dm_bridge_send_color_profile_ack_ex_for_link(
+          bridge, 11,
+          static_cast<std::int32_t>(ColorProfileMode::DisplayP3),
+          static_cast<std::int32_t>(DynamicRangeMode::Sdr8Bit),
+          /*fallback_8bit=*/1) != 0) {
+    std::fprintf(stderr, "FAIL dm_bridge_send_color_profile_ack_ex_for_link failed\n");
+    dm_bridge_destroy(bridge);
+    return false;
+  }
+  link10->session->pump();
+  dev10->pump();
+  const auto acks = dev10->take_color_profile_messages();
+  if (acks.empty() ||
+      (acks.back().flags & (kColorProfileFlagAck | kColorProfileFlagFallback8Bit)) !=
+          (kColorProfileFlagAck | kColorProfileFlagFallback8Bit) ||
+      acks.back().dynamic_range_mode != DynamicRangeMode::Sdr8Bit) {
+    std::fprintf(stderr, "FAIL extended ColorProfile Ack missing fallback8Bit flag or dynamic_range_mode\n");
+    dm_bridge_destroy(bridge);
+    return false;
+  }
+
+  // 4. Live pixel format reconfiguration: P010 -> Nv12 on HEVC link,
+  //    verifying dm_bridge_is_reconfiguring_for_link transitions 0 -> 1 -> 0.
+  if (dm_bridge_is_reconfiguring_for_link(bridge, 11) != 0) {
+    std::fprintf(stderr, "FAIL dm_bridge_is_reconfiguring_for_link should be 0 before reconfigure\n");
+    dm_bridge_destroy(bridge);
+    return false;
+  }
+  if (dm_bridge_request_pixel_format_for_link(
+          bridge, 11, static_cast<std::int32_t>(PixelFormat::Nv12)) != 1) {
+    std::fprintf(stderr, "FAIL dm_bridge_request_pixel_format_for_link(P010->Nv12) did not initiate\n");
+    dm_bridge_destroy(bridge);
+    return false;
+  }
+  if (dm_bridge_is_reconfiguring_for_link(bridge, 11) != 1) {
+    std::fprintf(stderr, "FAIL dm_bridge_is_reconfiguring_for_link should be 1 while awaiting StreamCommitted\n");
+    dm_bridge_destroy(bridge);
+    return false;
+  }
+  for (int i = 0; i < 4; ++i) {
+    link10->session->pump();
+    dev10->pump();
+  }
+  if (dm_bridge_is_reconfiguring_for_link(bridge, 11) != 1) {
+    std::fprintf(stderr, "FAIL dm_bridge_is_reconfiguring_for_link cleared prematurely before StreamCommitted\n");
+    dm_bridge_destroy(bridge);
+    return false;
+  }
+  const std::array<std::uint8_t, 4> idr2{0x00, 0x00, 0x00, 0x01};
+  if (link10->session->send_video_frame(idr2, 2000, true) != VideoSendStatus::Sent) {
+    std::fprintf(stderr, "FAIL reconfigure IDR rejected during P010->Nv12\n");
+    dm_bridge_destroy(bridge);
+    return false;
+  }
+  link10->session->pump();
+  dev10->pump();
+  link10->session->pump();
+  if (link10->session->state() != SessionState::Streaming ||
+      link10->session->negotiated_stream()->profile.pixel_format != PixelFormat::Nv12 ||
+      dm_bridge_is_reconfiguring_for_link(bridge, 11) != 0) {
+    std::fprintf(stderr, "FAIL P010->Nv12 reconfigure did not complete or is_reconfiguring stayed 1\n");
+    dm_bridge_destroy(bridge);
+    return false;
+  }
+
+  // 5. H.264 link must reject P010 pixel format reconfiguration.
+  std::shared_ptr<DeviceLink> link_h264;
+  std::unique_ptr<DeviceSession> dev_h264;
+  std::unique_ptr<MemoryPipeIo> hio_h264, dio_h264;
+  if (!establish(12, 0xA003,
+                 {VideoEncoder::H264}, {PixelFormat::P010, PixelFormat::Nv12},
+                 {VideoEncoder::H264}, {PixelFormat::P010, PixelFormat::Nv12},
+                 link_h264, dev_h264, hio_h264, dio_h264)) {
+    std::fprintf(stderr, "FAIL could not establish H.264 link\n");
+    dm_bridge_destroy(bridge);
+    return false;
+  }
+  if (dm_bridge_request_pixel_format_for_link(
+          bridge, 12, static_cast<std::int32_t>(PixelFormat::P010)) != 0) {
+    std::fprintf(stderr, "FAIL H.264 link unexpectedly allowed P010 reconfigure\n");
+    dm_bridge_destroy(bridge);
+    return false;
+  }
+
+  // 6. Teardown symmetrically resets negotiated_pixel_format, cached_color_profile_mode,
+  //    cached_dynamic_range_mode, and cached_color_profile_revision to 0.
+  teardown_link(link10);
+  if (link10->negotiated_pixel_format.load() != 0 ||
+      link10->cached_color_profile_mode.load() != 0 ||
+      link10->cached_dynamic_range_mode.load() != 0 ||
+      link10->cached_color_profile_revision.load() != 0) {
+    std::fprintf(stderr, "FAIL teardown_link did not symmetrically reset color profile caches\n");
+    dm_bridge_destroy(bridge);
+    return false;
+  }
+
+  // 7. start_session symmetrically resets stale cached_color_profile_mode,
+  //    cached_dynamic_range_mode, and cached_color_profile_revision to 0.
+  auto fresh_link = std::make_shared<DeviceLink>();
+  fresh_link->bridge = bridge;
+  fresh_link->link_id = 13;
+  fresh_link->boundary = std::make_unique<HostBoundaryImpl>(fresh_link.get());
+  std::atomic<std::uint64_t> fresh_rx{}, fresh_tx{}, fresh_err{};
+  fresh_link->io = std::make_unique<UsbByteIo>(
+      nullptr, 0x81, 0x01, &fresh_rx, &fresh_tx, &fresh_err, nullptr, nullptr);
+  fresh_link->clock = std::make_unique<deskmate::protocol::SteadyClock>();
+  fresh_link->cached_color_profile_mode.store(2);
+  fresh_link->cached_dynamic_range_mode.store(2);
+  fresh_link->cached_color_profile_revision.store(9);
+  start_session(fresh_link);
+  const bool start_reset_ok =
+      fresh_link->cached_color_profile_mode.load() == 0 &&
+      fresh_link->cached_dynamic_range_mode.load() == 0 &&
+      fresh_link->cached_color_profile_revision.load() == 0;
+  fresh_link->session.reset();
+  fresh_link->io.reset();
+  if (!start_reset_ok) {
+    std::fprintf(stderr, "FAIL start_session did not symmetrically reset color profile caches\n");
+    dm_bridge_destroy(bridge);
+    return false;
+  }
+
+  dm_bridge_destroy(bridge);
+  std::puts("PASS HDR10 bridge capability gating, P010/Nv12 negotiation, is_reconfiguring query, symmetric cache reset, and live pixel-format reconfigure");
+  return true;
+}
+
 int main() {
   using deskmate::protocol::IoStatus;
   std::atomic<std::uint64_t> rx{}, tx{}, errors{}, timeouts{}, timeout_bytes{};
@@ -2207,11 +2501,13 @@ int main() {
   const bool virtual_mic_sec = test_virtual_mic_shm_security();
   const bool virtual_mic_switch = test_single_active_mic_source_and_switching();
   const bool virtual_mic_reopen = test_virtual_mic_reopen_after_inode_replacement_and_close();
+  const bool hdr10_bridge = test_hdr10_bridge_capability_gating_and_pixel_format_reconfigure();
   return partial_read && streaming && high_fps && policy && multi &&
                  refresh_reconf && android_aoa && sleep_wake_diag &&
                  bridge_clipboard && async_pending_writes &&
                  auto_connect_pending && chunk_guard && virtual_mic_ring &&
-                 virtual_mic_sec && virtual_mic_switch && virtual_mic_reopen
+                 virtual_mic_sec && virtual_mic_switch && virtual_mic_reopen &&
+                 hdr10_bridge
              ? 0
              : 1;
 }
