@@ -38,33 +38,26 @@ enum VirtualMicManager {
         return nil
     }
 
-    static func installDriver(completion: @escaping (Result<Void, Error>) -> Void) {
-        guard let sourcePath = bundledDriverPath() else {
-            DispatchQueue.main.async {
-                completion(.failure(VirtualMicError.bundledDriverMissing))
-            }
-            return
-        }
+    static func buildInstallShellCommand(
+        sourcePath: String,
+        ownerUid: uid_t,
+        halDir: String = "/Library/Audio/Plug-Ins/HAL",
+        installedDriverPath: String = installedDriverPath,
+        parentDir: String = "/Library/Application Support/DeskMate",
+        shmDir: String = shmDir,
+        shmPath: String = shmPath,
+        legacyShmPath: String = legacyShmPath
+    ) -> String {
+        let escapedHalDir = shellEscape(halDir)
         let escapedSrc = shellEscape(sourcePath)
         let escapedDst = shellEscape(installedDriverPath)
-        let escapedParentDir = shellEscape("/Library/Application Support/DeskMate")
+        let escapedDstPlist = shellEscape(installedDriverPath + "/Contents/Info.plist")
+        let escapedParentDir = shellEscape(parentDir)
         let escapedShmDir = shellEscape(shmDir)
         let escapedShm = shellEscape(shmPath)
         let escapedLegacyShm = shellEscape(legacyShmPath)
-        let ownerUid = getuid()
-        // Pre-create and verify the dedicated IPC directory (`<installing_uid>:_coreaudiod`,
-        // mode 2770) and shared ring file (`mic_ring_v2.shm`, mode 0660, regular file,
-        // non-symlink, st_nlink==1) under `umask 007` so neither App nor coreaudiod needs
-        // to create files at runtime and neither is affected by user umask.
-        let shellCommand = [
+        let ipcTightSubshell = [
             "umask 007",
-            "mkdir -p /Library/Audio/Plug-Ins/HAL",
-            "rm -rf \(escapedDst)",
-            "cp -R \(escapedSrc) \(escapedDst)",
-            "xattr -dr com.apple.quarantine \(escapedDst) 2>/dev/null || true",
-            "chown -R root:wheel \(escapedDst)",
-            "codesign --force --sign - \(escapedDst)",
-            "if [ -L \(escapedParentDir) ] || [ -L \(escapedShmDir) ]; then echo 'Refusing symlink IPC directory' >&2; exit 1; fi",
             "mkdir -p \(escapedShmDir)",
             "chown \(ownerUid):_coreaudiod \(escapedShmDir)",
             "chmod 2770 \(escapedShmDir)",
@@ -72,12 +65,44 @@ enum VirtualMicManager {
             "if [ -f \(escapedShm) ] && [ \"$(stat -f '%l' \(escapedShm))\" != \"1\" ]; then rm -f \(escapedShm); fi",
             "if [ ! -e \(escapedShm) ]; then install -m 0660 -o \(ownerUid) -g _coreaudiod /dev/null \(escapedShm); fi",
             "chown \(ownerUid):_coreaudiod \(escapedShm)",
-            "chmod 0660 \(escapedShm)",
-            "test ! -L \(escapedShm) && test -f \(escapedShm) && test \"$(stat -f '%l %u %Lp' \(escapedShm))\" = \"1 \(ownerUid) 660\"",
+            "chmod 0660 \(escapedShm)"
+        ].joined(separator: " && ")
+
+        // Run system HAL directory, driver bundle copy, and codesign under `umask 022`
+        // so `_coreaudiod` can traverse and load the plugin, and only tighten umask
+        // inside a subshell for the dedicated `<installing_uid>:_coreaudiod` IPC
+        // directory (2770) and shared ring file (0660).
+        return [
+            "umask 022",
+            "if [ ! -d \(escapedHalDir) ]; then install -d -m 0755 -o root -g wheel \(escapedHalDir); fi",
+            "rm -rf \(escapedDst)",
+            "cp -R \(escapedSrc) \(escapedDst)",
+            "xattr -dr com.apple.quarantine \(escapedDst) 2>/dev/null || true",
+            "chown -R root:wheel \(escapedDst)",
+            "chmod -R a+rX,go-w \(escapedDst)",
+            "codesign --force --sign - \(escapedDst)",
+            "if [ -L \(escapedParentDir) ] || ( [ -e \(escapedParentDir) ] && [ ! -d \(escapedParentDir) ] ); then echo 'Refusing invalid IPC parent directory' >&2; exit 1; fi",
+            "if [ ! -d \(escapedParentDir) ]; then install -d -m 0755 -o root -g wheel \(escapedParentDir); else chown root:wheel \(escapedParentDir) && chmod 0755 \(escapedParentDir); fi",
+            "if [ -L \(escapedShmDir) ] || ( [ -e \(escapedShmDir) ] && [ ! -d \(escapedShmDir) ] ); then echo 'Refusing symlink IPC directory' >&2; exit 1; fi",
+            "(\(ipcTightSubshell))",
+            "test ! -L \(escapedParentDir) && test -d \(escapedParentDir) && test \"$(stat -f '%Lp' \(escapedParentDir))\" = \"755\"",
+            "test ! -L \(escapedShmDir) && test -d \(escapedShmDir) && test \"$(stat -f '%u %Sg %Lp' \(escapedShmDir))\" = \"\(ownerUid) _coreaudiod 2770\"",
+            "test ! -L \(escapedShm) && test -f \(escapedShm) && test \"$(stat -f '%l %u %Sg %Lp' \(escapedShm))\" = \"1 \(ownerUid) _coreaudiod 660\"",
+            "test -d \(escapedDst) && test $(( 0$(stat -f '%Lp' \(escapedDst)) & 05 )) -eq 5",
+            "test -f \(escapedDstPlist) && test $(( 0$(stat -f '%Lp' \(escapedDstPlist)) & 04 )) -eq 4",
             "if [ ! -L \(escapedLegacyShm) ] && [ -f \(escapedLegacyShm) ]; then rm -f \(escapedLegacyShm); fi",
             "launchctl kickstart -kp system/com.apple.audio.coreaudiod >/dev/null 2>&1 || killall coreaudiod >/dev/null 2>&1 || true"
         ].joined(separator: " && ")
+    }
 
+    static func installDriver(completion: @escaping (Result<Void, Error>) -> Void) {
+        guard let sourcePath = bundledDriverPath() else {
+            DispatchQueue.main.async {
+                completion(.failure(VirtualMicError.bundledDriverMissing))
+            }
+            return
+        }
+        let shellCommand = buildInstallShellCommand(sourcePath: sourcePath, ownerUid: getuid())
         runPrivilegedShell(shellCommand, prompt: "安装「桌伴副屏麦克风 (DeskMate Mic)」音频插件", completion: completion)
     }
 

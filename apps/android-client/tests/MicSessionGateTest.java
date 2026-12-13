@@ -224,6 +224,49 @@ public final class MicSessionGateTest {
             "New host Start after returning to foreground must start/request permission normally");
     }
 
+    private static void testStatusReportResetPreventsGhostRecordingOnForeground() {
+        final MicSessionGate gate = new MicSessionGate();
+
+        // Scenario 1: Active capture -> true background (onStop sends StatusReport(0),
+        // which resets native mic_requested=false and increments requestGen/controlSeq
+        // even though host does NOT echo Stop).
+        gate.onHostSnapshot(true, 30L, 1L, true, false, 1L);
+        gate.onCaptureStarted(30L, 1L, false);
+        expect(gate.onTrueBackground(), "onStop should report active stop");
+
+        // Next poll observes engine-side reset (micRequested=false, gen=2, seq=2):
+        // must return NONE (no duplicate StatusReport(0)).
+        final MicSessionGate.HostSyncResult afterBgReset =
+            gate.onHostSnapshot(true, 30L, 2L, false, false, 2L);
+        expect(afterBgReset.action == MicSessionGate.HostAction.NONE,
+            "Engine-side StatusReport(0) reset must not emit a duplicate stop/reject");
+
+        // Returning to foreground must NOT resume ghost recording.
+        expect(!gate.onForeground(true, 30L, 2L, false, false),
+            "Foreground after background StatusReport(0) reset must NOT ghost-record");
+        expect(!gate.isCaptureActive(), "Capture must remain inactive on foreground return");
+
+        // Scenario 2: Already in background, host clicks Start -> REJECT_BACKGROUND_START
+        // sends StatusReport(0) -> engine resets micRequested=false (gen=4, seq=4).
+        gate.onTrueBackground();
+        final MicSessionGate.HostSyncResult bgReject =
+            gate.onHostSnapshot(true, 30L, 3L, true, false, 3L);
+        expect(bgReject.action == MicSessionGate.HostAction.REJECT_BACKGROUND_START,
+            "Background Start must trigger single REJECT_BACKGROUND_START");
+        final MicSessionGate.HostSyncResult afterRejectReset =
+            gate.onHostSnapshot(true, 30L, 4L, false, false, 4L);
+        expect(afterRejectReset.action == MicSessionGate.HostAction.NONE,
+            "Poll after REJECT_BACKGROUND_START reset must return NONE");
+        expect(!gate.onForeground(true, 30L, 4L, false, false),
+            "Foreground after background rejection must NOT ghost-record");
+
+        // Only a subsequent explicit host Start (gen=5, seq=5) resumes in foreground.
+        final MicSessionGate.HostSyncResult freshStart =
+            gate.onHostSnapshot(true, 30L, 5L, true, false, 5L);
+        expect(freshStart.action == MicSessionGate.HostAction.START_OR_REQUEST_PERMISSION,
+            "Fresh host Start after foreground return must start normally");
+    }
+
     public static void main(String[] args) {
         testStartThenGrantStartsNormally();
         testStartStopGrantDoesNotStart();
@@ -233,6 +276,7 @@ public final class MicSessionGateTest {
         testActiveCaptureBackgroundAndForegroundFlows();
         testPermissionDeniedReportsOnce();
         testBackgroundStartEmitsSingleRejectionReceiptAndDeduplicates();
+        testStatusReportResetPreventsGhostRecordingOnForeground();
         System.out.println("MicSessionGateTest: ALL PASSED");
     }
 }

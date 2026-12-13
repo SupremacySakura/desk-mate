@@ -39,12 +39,15 @@ bool ensure_virtual_mic_shm_open_locked(DMBridge *bridge,
     }
     return false;
   }
-  if (bridge->virtual_mic_shm.is_open()) {
-    return true;
-  }
   const char *override_path = bridge->virtual_mic_shm_path_override.empty()
                                   ? nullptr
                                   : bridge->virtual_mic_shm_path_override.c_str();
+  if (bridge->virtual_mic_shm.is_open()) {
+    if (bridge->virtual_mic_shm.matches_path_inode(override_path)) {
+      return true;
+    }
+    bridge->virtual_mic_shm.close();
+  }
   if (bridge->virtual_mic_shm.open(/*create_if_missing=*/false, override_path)) {
     bridge->virtual_mic_last_error.clear();
     return true;
@@ -541,6 +544,16 @@ void dm_bridge_silence_virtual_mic(DMBridge *bridge) {
   bridge->active_mic_link_id.store(0ULL, std::memory_order_release);
   std::lock_guard mic_lock(bridge->virtual_mic_mutex);
   bridge->virtual_mic_shm.reset_silence();
+}
+
+void dm_bridge_close_virtual_mic(DMBridge *bridge) {
+  if (bridge == nullptr) {
+    return;
+  }
+  dm_bridge_silence_virtual_mic(bridge);
+  std::lock_guard mic_lock(bridge->virtual_mic_mutex);
+  bridge->virtual_mic_shm.close();
+  bridge->virtual_mic_last_error.clear();
 }
 
 int32_t dm_bridge_request_resolution_for_link(DMBridge *bridge,

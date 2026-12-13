@@ -832,6 +832,18 @@ bool ClientEngine::send_mic_control(std::uint8_t command, std::uint8_t flags,
   msg.channels = channels;
   {
     std::lock_guard lock(mic_mutex_);
+    if (msg.command == deskmate::protocol::MicControlCommand::StatusReport &&
+        (flags & deskmate::protocol::kMicControlFlagAck) == 0) {
+      mic_requested_ = false;
+      mic_remote_muted_ = false;
+      mic_capture_active_ = false;
+      mic_active_session_gen_ = 0;
+      mic_active_request_gen_ = 0;
+      mic_uplink_queue_.clear();
+      has_pending_mic_uplink_.store(false, std::memory_order_release);
+      ++mic_request_gen_;
+      ++mic_control_seq_;
+    }
     if (mic_control_outbound_queue_.size() >= 16) {
       mic_control_outbound_queue_.pop_front();
     }

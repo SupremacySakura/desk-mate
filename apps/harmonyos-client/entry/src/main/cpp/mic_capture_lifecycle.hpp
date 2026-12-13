@@ -170,11 +170,13 @@ inline bool StartMicCaptureWithCleanup(
             frame.data.assign(pcm_data, pcm_data + byte_count);
             {
                 std::lock_guard lock(mutex);
-                if (!state.active || state.muted ||
-                    (is_background && is_background()) ||
-                    state.active_callback_token != callback_token ||
+                if (state.active_callback_token != callback_token ||
                     state.active_session_gen != target_session_gen ||
                     state.active_request_gen != target_request_gen) {
+                    return;
+                }
+                if (!state.active || state.muted ||
+                    (is_background && is_background())) {
                     state.uplink_queue.clear();
                     has_pending_uplink.store(false, std::memory_order_release);
                     return;

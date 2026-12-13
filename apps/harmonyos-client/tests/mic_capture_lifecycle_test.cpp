@@ -218,6 +218,11 @@ void TestStartStopStartDropsLateOldCallbackAndRecoversCleanly()
     EmitSamplePcm(new_cb);
     assert(state.uplink_queue.size() == 1 && has_uplink.load());
 
+    // Late callback from Start #1 arriving AFTER Start #2 already queued PCM
+    // must NOT clear Start #2's active uplink queue or pending flag.
+    EmitSamplePcm(old_cb);
+    assert(state.uplink_queue.size() == 1 && has_uplink.load());
+
     // Rapid re-entry Start #3 replaces #2 cleanly and closes #2.
     {
         std::lock_guard lock(mutex);

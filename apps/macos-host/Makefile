@@ -36,6 +36,7 @@ TRACKPAD_KEYBOARD_TEST := $(OBJ_DIR)/trackpad-keyboard-test
 PEN_INPUT_TEST := $(OBJ_DIR)/pen-input-test
 MAIN_MENU_TEST := $(OBJ_DIR)/main-menu-test
 DISPLAY_TOPOLOGY_TEST := $(OBJ_DIR)/display-topology-test
+VIRTUAL_MIC_INSTALL_TEST := $(OBJ_DIR)/virtual-mic-install-test
 
 SWIFT_SOURCES := $(wildcard $(ROOT)/Sources/*.swift)
 BRIDGE_HEADER := $(ROOT)/Sources/include/DeskMateBridge.h
@@ -260,13 +261,17 @@ $(DISPLAY_TOPOLOGY_TEST): $(ROOT)/tests/display_topology_test.swift $(ROOT)/Sour
 		"$(ROOT)/Sources/PairedDeviceStore.swift" \
 		"$(ROOT)/Sources/DisplayTopology.swift" "$<"
 
-test: app $(USB_BYTE_IO_TEST) $(TRACKPAD_KEYBOARD_TEST) $(PEN_INPUT_TEST) $(MAIN_MENU_TEST) $(DISPLAY_TOPOLOGY_TEST)
+$(VIRTUAL_MIC_INSTALL_TEST): $(ROOT)/tests/virtual_mic_install_test.swift $(ROOT)/Sources/VirtualMicManager.swift | $(OBJ_DIR)
+	@$(SWIFTC) -sdk "$(SDK)" -target "$(SWIFT_TARGET)" -swift-version 5 -parse-as-library $^ -o "$@"
+
+test: app $(USB_BYTE_IO_TEST) $(TRACKPAD_KEYBOARD_TEST) $(PEN_INPUT_TEST) $(MAIN_MENU_TEST) $(DISPLAY_TOPOLOGY_TEST) $(VIRTUAL_MIC_INSTALL_TEST)
 	@EXPECTED_ARCH="$(ARCH)" bash "$(ROOT)/tests/contract.sh" "$(APP)"
 	@"$(USB_BYTE_IO_TEST)"
 	@"$(TRACKPAD_KEYBOARD_TEST)"
 	@"$(PEN_INPUT_TEST)"
 	@"$(MAIN_MENU_TEST)"
 	@"$(DISPLAY_TOPOLOGY_TEST)"
+	@"$(VIRTUAL_MIC_INSTALL_TEST)"
 
 list-displays: app
 	@"$(BIN)" --list-displays

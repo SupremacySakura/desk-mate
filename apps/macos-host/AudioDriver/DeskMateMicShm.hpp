@@ -441,6 +441,10 @@ class SharedMicRing {
     }
     (void)::flock(fd, LOCK_UN);
     ::close(fd);
+    opened_dev_ = st.st_dev;
+    opened_ino_ = st.st_ino;
+    has_opened_id_ = true;
+    opened_path_ = path_str;
     last_error_ = ShmOpenError::Ok;
     last_errno_ = 0;
     return true;
@@ -451,9 +455,33 @@ class SharedMicRing {
       ::munmap(layout_, sizeof(DeskMateMicShmLayout));
       layout_ = nullptr;
     }
+    opened_dev_ = 0;
+    opened_ino_ = 0;
+    has_opened_id_ = false;
+    opened_path_.clear();
   }
 
   [[nodiscard]] bool is_open() const noexcept { return layout_ != nullptr; }
+
+  // Verifies that the currently mapped SHM inode still matches the regular file
+  // at `path_override` (or the originally opened path / `kMicShmPath`), so a
+  // same-process uninstall + reinstall never keeps writing to a deleted inode.
+  [[nodiscard]] bool matches_path_inode(
+      const char* path_override = nullptr) const noexcept {
+    if (layout_ == nullptr || !has_opened_id_) {
+      return false;
+    }
+    const char* target_path =
+        (path_override != nullptr && path_override[0] != '\0')
+            ? path_override
+            : (!opened_path_.empty() ? opened_path_.c_str() : kMicShmPath);
+    struct stat st {};
+    if (::lstat(target_path, &st) != 0) {
+      return false;
+    }
+    return S_ISREG(st.st_mode) && st.st_dev == opened_dev_ &&
+           st.st_ino == opened_ino_;
+  }
 
   void set_active(bool active) noexcept {
     if (layout_ == nullptr) {
@@ -593,6 +621,10 @@ class SharedMicRing {
   DeskMateMicShmLayout* layout_{nullptr};
   ShmOpenError last_error_{ShmOpenError::Ok};
   int last_errno_{0};
+  dev_t opened_dev_{0};
+  ino_t opened_ino_{0};
+  bool has_opened_id_{false};
+  std::string opened_path_;
 };
 
 }  // namespace deskmate::macos_mic

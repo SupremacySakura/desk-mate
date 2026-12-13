@@ -130,6 +130,8 @@ int32_t dm_bridge_link_mic_state(DMBridge *bridge, uint64_t link_id,
                                  float *rms_out);
 /* Immediately zeroes and deactivates the virtual microphone shared ring buffer. */
 void dm_bridge_silence_virtual_mic(DMBridge *bridge);
+/* Silences, closes the mapped virtual microphone shared ring, and clears any cached error. */
+void dm_bridge_close_virtual_mic(DMBridge *bridge);
 /* Requests a live session resolution/refresh reconfiguration on `link_id` (e.g. for MirrorDisplay proportional fit). Returns 1 if initiated, 0 otherwise. */
 int32_t dm_bridge_request_resolution_for_link(DMBridge *bridge, uint64_t link_id,
                                               int32_t width, int32_t height,

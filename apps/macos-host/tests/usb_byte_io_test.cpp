@@ -1925,6 +1925,240 @@ bool test_single_active_mic_source_and_switching() {
   return true;
 }
 
+bool test_virtual_mic_reopen_after_inode_replacement_and_close() {
+  using namespace deskmate::protocol;
+
+  char dir_tmpl[] = "/tmp/dm_mic_reopen_test_XXXXXX";
+  char *temp_dir = mkdtemp(dir_tmpl);
+  if (temp_dir == nullptr) {
+    std::fprintf(stderr, "FAIL mkdtemp for mic reopen test\n");
+    return false;
+  }
+  ::chmod(temp_dir, 0770);
+  const std::string shm_path = std::string(temp_dir) + "/mic_ring_v2.shm";
+
+  // Pre-create SHM file A.
+  {
+    deskmate::macos_mic::SharedMicRing init_a;
+    if (!init_a.open(true, shm_path.c_str())) {
+      std::fprintf(stderr, "FAIL could not pre-create SHM A\n");
+      ::rmdir(temp_dir);
+      return false;
+    }
+  }
+  // Keep an open fd on A so unlinking A + creating B guarantees a distinct inode.
+  const int hold_a_fd = ::open(shm_path.c_str(), O_RDONLY);
+  deskmate::macos_mic::SharedMicRing reader_a;
+  if (hold_a_fd < 0 || !reader_a.open(false, shm_path.c_str())) {
+    std::fprintf(stderr, "FAIL could not open reader A\n");
+    if (hold_a_fd >= 0) ::close(hold_a_fd);
+    ::unlink(shm_path.c_str());
+    ::rmdir(temp_dir);
+    return false;
+  }
+
+  DMBridge *bridge = dm_bridge_create(nullptr);
+  if (bridge == nullptr) {
+    reader_a.close();
+    ::close(hold_a_fd);
+    ::unlink(shm_path.c_str());
+    ::rmdir(temp_dir);
+    return false;
+  }
+  {
+    std::lock_guard mic_lock(bridge->virtual_mic_mutex);
+    bridge->virtual_mic_shm_path_override = shm_path;
+  }
+
+  ManualClock clock;
+  auto h2d = std::make_shared<MemoryPipeIo::Buffer>();
+  auto d2h = std::make_shared<MemoryPipeIo::Buffer>();
+  MemoryPipeIo host_io(d2h, h2d);
+  MemoryPipeIo dev_io(h2d, d2h);
+
+  DeviceSessionConfig dev_cfg;
+  dev_cfg.session_nonce = 0x5566;
+  dev_cfg.capabilities = CapabilitySet{
+      {VideoEncoder::H264}, {PixelFormat::Nv12}, {{1920, 1080, 60}}};
+  DeviceSession dev(dev_io, clock, dev_cfg, nullptr);
+  dev.start();
+  dev.pump();
+
+  HostSessionConfig host_cfg;
+  host_cfg.video_stream_id = 0x5566;
+  host_cfg.initial_config_id = 1;
+  host_cfg.host_capabilities.input_capabilities = kInputCapMicUplink;
+  host_cfg.capabilities = CapabilitySet{
+      {VideoEncoder::H264}, {PixelFormat::Nv12}, {{1920, 1080, 60}}};
+
+  auto link = std::make_shared<DeviceLink>();
+  link->bridge = bridge;
+  link->link_id = 1;
+  link->session = std::make_unique<HostSession>(host_io, clock, host_cfg, nullptr);
+  link->session->start();
+  for (int i = 0; i < 6; ++i) {
+    link->session->pump();
+    dev.pump();
+  }
+  const std::array<std::uint8_t, 4> idr{0x00, 0x00, 0x00, 0x01};
+  if (link->session->send_video_frame(idr, 1000, true) != VideoSendStatus::Sent) {
+    std::fprintf(stderr, "FAIL IDR rejected in reopen test\n");
+    reader_a.close();
+    ::close(hold_a_fd);
+    dm_bridge_destroy(bridge);
+    ::unlink(shm_path.c_str());
+    ::rmdir(temp_dir);
+    return false;
+  }
+  link->session->pump();
+  dev.pump();
+  {
+    std::lock_guard lock(bridge->links_mutex);
+    bridge->links.emplace(1, link);
+  }
+
+  // 1. Start mic -> opens SHM A.
+  if (dm_bridge_send_mic_control_for_link(bridge, 1, 1, 0, 48000, 1) != 0) {
+    std::fprintf(stderr, "FAIL initial Start on SHM A failed\n");
+    reader_a.close();
+    ::close(hold_a_fd);
+    dm_bridge_destroy(bridge);
+    ::unlink(shm_path.c_str());
+    ::rmdir(temp_dir);
+    return false;
+  }
+
+  // 2. Simulate driver uninstall + reinstall replacing shm_path with new inode B
+  //    WITHOUT explicitly calling dm_bridge_close_virtual_mic first.
+  struct stat st_a {};
+  (void)::fstat(hold_a_fd, &st_a);
+  if (::unlink(shm_path.c_str()) != 0) {
+    std::fprintf(stderr, "FAIL unlink SHM A failed\n");
+    reader_a.close();
+    ::close(hold_a_fd);
+    dm_bridge_destroy(bridge);
+    ::rmdir(temp_dir);
+    return false;
+  }
+  {
+    deskmate::macos_mic::SharedMicRing init_b;
+    if (!init_b.open(true, shm_path.c_str())) {
+      std::fprintf(stderr, "FAIL could not pre-create SHM B\n");
+      reader_a.close();
+      ::close(hold_a_fd);
+      dm_bridge_destroy(bridge);
+      ::rmdir(temp_dir);
+      return false;
+    }
+  }
+  struct stat st_b {};
+  (void)::lstat(shm_path.c_str(), &st_b);
+  deskmate::macos_mic::SharedMicRing reader_b;
+  if (!reader_b.open(false, shm_path.c_str()) || st_b.st_ino == st_a.st_ino) {
+    std::fprintf(stderr, "FAIL SHM B reader open failed or inode did not change\n");
+    reader_b.close();
+    reader_a.close();
+    ::close(hold_a_fd);
+    dm_bridge_destroy(bridge);
+    ::unlink(shm_path.c_str());
+    ::rmdir(temp_dir);
+    return false;
+  }
+
+  // Start again: ensure_virtual_mic_shm_open_locked must detect inode replacement,
+  // close stale mapping A, and reopen inode B.
+  if (dm_bridge_send_mic_control_for_link(bridge, 1, 1, 0, 48000, 1) != 0) {
+    std::fprintf(stderr, "FAIL Start after SHM inode replacement failed\n");
+    reader_b.close();
+    reader_a.close();
+    ::close(hold_a_fd);
+    dm_bridge_destroy(bridge);
+    ::unlink(shm_path.c_str());
+    ::rmdir(temp_dir);
+    return false;
+  }
+  std::array<std::int16_t, 240> tone{};
+  tone.fill(16384);
+  {
+    std::lock_guard mic_lock(bridge->virtual_mic_mutex);
+    (void)bridge->virtual_mic_shm.write_pcm_s16le(
+        reinterpret_cast<const std::uint8_t *>(tone.data()),
+        tone.size() * sizeof(std::int16_t), 48000U, 1U);
+  }
+  std::array<float, 240> out_a{};
+  std::array<float, 240> out_b{};
+  reader_a.read_float_frames(out_a.data(), 240, 1);
+  reader_b.read_float_frames(out_b.data(), 240, 1);
+  if (std::fabs(out_b[0] - 0.5F) > 0.02F || out_a[0] != 0.0F) {
+    std::fprintf(stderr,
+                 "FAIL PCM did not land in new inode B (out_a=%.3f out_b=%.3f)\n",
+                 out_a[0], out_b[0]);
+    reader_b.close();
+    reader_a.close();
+    ::close(hold_a_fd);
+    dm_bridge_destroy(bridge);
+    ::unlink(shm_path.c_str());
+    ::rmdir(temp_dir);
+    return false;
+  }
+
+  // 3. Explicit dm_bridge_close_virtual_mic silences, closes SHM, clears error,
+  //    and allows subsequent Start to reopen cleanly.
+  {
+    std::lock_guard mic_lock(bridge->virtual_mic_mutex);
+    bridge->virtual_mic_last_error = "stale_error";
+  }
+  dm_bridge_close_virtual_mic(bridge);
+  {
+    std::lock_guard mic_lock(bridge->virtual_mic_mutex);
+    if (bridge->virtual_mic_shm.is_open() ||
+        !bridge->virtual_mic_last_error.empty() ||
+        bridge->active_mic_link_id.load() != 0 ||
+        link->mic_enabled.load()) {
+      std::fprintf(stderr, "FAIL dm_bridge_close_virtual_mic did not close/reset state\n");
+      reader_b.close();
+      reader_a.close();
+      ::close(hold_a_fd);
+      dm_bridge_destroy(bridge);
+      ::unlink(shm_path.c_str());
+      ::rmdir(temp_dir);
+      return false;
+    }
+  }
+  if (dm_bridge_send_mic_control_for_link(bridge, 1, 1, 0, 48000, 1) != 0) {
+    std::fprintf(stderr, "FAIL Start after dm_bridge_close_virtual_mic did not reopen\n");
+    reader_b.close();
+    reader_a.close();
+    ::close(hold_a_fd);
+    dm_bridge_destroy(bridge);
+    ::unlink(shm_path.c_str());
+    ::rmdir(temp_dir);
+    return false;
+  }
+  {
+    std::lock_guard mic_lock(bridge->virtual_mic_mutex);
+    if (!bridge->virtual_mic_shm.is_open()) {
+      std::fprintf(stderr, "FAIL virtual_mic_shm not open after reopen\n");
+      reader_b.close();
+      reader_a.close();
+      ::close(hold_a_fd);
+      dm_bridge_destroy(bridge);
+      ::unlink(shm_path.c_str());
+      ::rmdir(temp_dir);
+      return false;
+    }
+  }
+
+  reader_b.close();
+  reader_a.close();
+  ::close(hold_a_fd);
+  dm_bridge_destroy(bridge);
+  ::unlink(shm_path.c_str());
+  ::rmdir(temp_dir);
+  std::puts("PASS macOS virtual mic SHM inode replacement reopen and dm_bridge_close_virtual_mic");
+  return true;
+}
+
 int main() {
   using deskmate::protocol::IoStatus;
   std::atomic<std::uint64_t> rx{}, tx{}, errors{}, timeouts{}, timeout_bytes{};
@@ -1972,11 +2206,12 @@ int main() {
   const bool virtual_mic_ring = test_virtual_mic_shared_ring();
   const bool virtual_mic_sec = test_virtual_mic_shm_security();
   const bool virtual_mic_switch = test_single_active_mic_source_and_switching();
+  const bool virtual_mic_reopen = test_virtual_mic_reopen_after_inode_replacement_and_close();
   return partial_read && streaming && high_fps && policy && multi &&
                  refresh_reconf && android_aoa && sleep_wake_diag &&
                  bridge_clipboard && async_pending_writes &&
                  auto_connect_pending && chunk_guard && virtual_mic_ring &&
-                 virtual_mic_sec && virtual_mic_switch
+                 virtual_mic_sec && virtual_mic_switch && virtual_mic_reopen
              ? 0
              : 1;
 }

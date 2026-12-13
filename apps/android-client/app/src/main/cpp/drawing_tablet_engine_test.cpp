@@ -535,6 +535,73 @@ void test_live_engine_mic_uplink_generation_gate() {
     return host_uplink.size() >= 2U;
   }));
 
+  // 4b) StatusReport with Ack flag keeps mic_requested_ == true;
+  //     StatusReport without Ack (flags=0, e.g. background stop / reject / deny)
+  //     must reset mic_requested_ / mic_remote_muted_ / capture gate / queue,
+  //     increment mic_request_gen_ & mic_control_seq_, and deliver StatusReport(0)
+  //     to host without host needing to send Stop; a subsequent host Start must
+  //     re-enable mic_requested_ cleanly.
+  CHECK(engine.send_mic_control(
+      static_cast<std::uint8_t>(deskmate::protocol::MicControlCommand::StatusReport),
+      deskmate::protocol::kMicControlFlagAck, 48000, 1));
+  {
+    const auto snap_after_ack = engine.snapshot();
+    CHECK(snap_after_ack.mic_requested);
+    CHECK(snap_after_ack.mic_request_gen == snap_start3.mic_request_gen);
+  }
+  std::vector<deskmate::protocol::MicControlMessage> host_mic_ctrls;
+  CHECK(pump_until(host, [&]() {
+    auto batch = host.take_mic_control_messages();
+    host_mic_ctrls.insert(host_mic_ctrls.end(), batch.begin(), batch.end());
+    return !host_mic_ctrls.empty();
+  }));
+  CHECK(host_mic_ctrls.back().command ==
+            deskmate::protocol::MicControlCommand::StatusReport &&
+        (host_mic_ctrls.back().flags & deskmate::protocol::kMicControlFlagAck) !=
+            0U);
+
+  const auto snap_before_stop_report = engine.snapshot();
+  CHECK(engine.send_mic_control(
+      static_cast<std::uint8_t>(deskmate::protocol::MicControlCommand::StatusReport),
+      0U, 48000, 1));
+  const auto snap_after_stop_report = engine.snapshot();
+  CHECK(!snap_after_stop_report.mic_requested);
+  CHECK(!snap_after_stop_report.mic_remote_muted);
+  CHECK(snap_after_stop_report.mic_request_gen >
+        snap_before_stop_report.mic_request_gen);
+  CHECK(snap_after_stop_report.mic_control_seq >
+        snap_before_stop_report.mic_control_seq);
+  CHECK(!engine.send_uplink_mic_pcm(pcm_chunk.data(), pcm_chunk.size(), 48000,
+                                    1, deskmate::protocol::kAudioFlagUplinkMic));
+  CHECK(pump_until(host, [&]() {
+    auto batch = host.take_mic_control_messages();
+    host_mic_ctrls.insert(host_mic_ctrls.end(), batch.begin(), batch.end());
+    return host_mic_ctrls.size() >= 2U;
+  }));
+  CHECK(host_mic_ctrls.back().command ==
+            deskmate::protocol::MicControlCommand::StatusReport &&
+        host_mic_ctrls.back().flags == 0U);
+
+  // Subsequent explicit host Start after StatusReport(0) re-enables mic_requested_.
+  CHECK(host.send_mic_control(
+            make_mic_ctrl(deskmate::protocol::MicControlCommand::Start)) ==
+        deskmate::protocol::SessionCommandStatus::Ok);
+  CHECK(pump_until(host, [&]() {
+    const auto s = engine.snapshot();
+    return s.mic_requested &&
+           s.mic_request_gen > snap_after_stop_report.mic_request_gen;
+  }));
+  const auto snap_start4 = engine.snapshot();
+  CHECK(engine.set_mic_capture_gate(true, snap_start4.mic_session_gen,
+                                    snap_start4.mic_request_gen));
+  CHECK(engine.send_uplink_mic_pcm(pcm_chunk.data(), pcm_chunk.size(), 48000, 1,
+                                   deskmate::protocol::kAudioFlagUplinkMic));
+  CHECK(pump_until(host, [&]() {
+    auto batch = host.take_uplink_audio_frames();
+    host_uplink.insert(host_uplink.end(), batch.begin(), batch.end());
+    return host_uplink.size() >= 3U;
+  }));
+
   // 5) Disconnect invalidates active gate and rejects stale Grant / PCM.
   engine.request_stop();
   host_io.cancel();
@@ -545,8 +612,8 @@ void test_live_engine_mic_uplink_generation_gate() {
   ::close(sv[0]);
   ::close(sv[1]);
 
-  CHECK(!engine.set_mic_capture_gate(true, snap_start3.mic_session_gen,
-                                     snap_start3.mic_request_gen));
+  CHECK(!engine.set_mic_capture_gate(true, snap_start4.mic_session_gen,
+                                     snap_start4.mic_request_gen));
   CHECK(!engine.send_uplink_mic_pcm(pcm_chunk.data(), pcm_chunk.size(), 48000,
                                     1, deskmate::protocol::kAudioFlagUplinkMic));
 }

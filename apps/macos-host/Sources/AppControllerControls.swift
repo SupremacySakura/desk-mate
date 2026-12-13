@@ -191,6 +191,9 @@ extension AppController {
             self.virtualMicBusy = false
             switch result {
             case .success:
+                if let bridge = self.bridge {
+                    dm_bridge_close_virtual_mic(bridge)
+                }
                 self.virtualMicStatusMessage = "已安装「桌伴副屏麦克风 (DeskMate Mic)」，可在系统声音输入或会议软件中选择。"
                 self.showClipboardToast("虚拟麦克风插件已安装", isWarning: false)
                 if let linkID = autoEnableLinkID, let bridge = self.bridge, let channel = self.channels[linkID] {
@@ -235,7 +238,7 @@ extension AppController {
                 channel.micMuted = false
                 channel.micRmsLevel = 0.0
             }
-            dm_bridge_silence_virtual_mic(bridge)
+            dm_bridge_close_virtual_mic(bridge)
         }
         virtualMicBusy = true
         virtualMicStatusMessage = "正在卸载虚拟麦克风插件…"
