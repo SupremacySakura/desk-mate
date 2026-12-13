@@ -1163,12 +1163,15 @@ bool ClientEngine::ensure_decoder() {
   const int active_color_mode =
       active_color_profile_.load(std::memory_order_acquire);
   const int active_dr = active_dynamic_range_.load(std::memory_order_acquire);
+  const bool is_10bit =
+      (profile->pixel_format == deskmate::protocol::PixelFormat::P010);
+  const int effective_decoder_dynamic_range = is_10bit ? active_dr : 0;
   // A renegotiation can change codec, resolution, pixel format, or color/HDR
   // profile; a decoder built for the old profile must be torn down.
   if (decoder_ != nullptr && decoder_->open() &&
       decoder_open_profile_ == profile &&
       decoder_open_color_mode_ == active_color_mode &&
-      decoder_open_dynamic_range_ == active_dr) {
+      decoder_open_dynamic_range_ == effective_decoder_dynamic_range) {
     {
       std::lock_guard lock(mutex_);
       decoder_stream_id_ = target_stream_id;
@@ -1176,6 +1179,7 @@ bool ClientEngine::ensure_decoder() {
     surface_attached_.store(true, std::memory_order_release);
     return true;
   }
+  const bool replacing_existing = (decoder_ != nullptr);
   if (decoder_ != nullptr) {
     decoder_->close();
     decoder_.reset();
@@ -1191,9 +1195,8 @@ bool ClientEngine::ensure_decoder() {
   config.frame_rate =
       deskmate::protocol::decode_refresh_hz(profile->resolution.refresh_hz);
   config.color_mode = active_color_mode;
-  config.is_10bit =
-      (profile->pixel_format == deskmate::protocol::PixelFormat::P010);
-  config.dynamic_range_mode = active_dr;
+  config.is_10bit = is_10bit;
+  config.dynamic_range_mode = effective_decoder_dynamic_range;
   {
     std::lock_guard lock(mutex_);
     config.preferred_codec_name = hevc_hw_codec_name_;
@@ -1223,8 +1226,12 @@ bool ClientEngine::ensure_decoder() {
   }
   decoder_open_profile_ = profile;
   decoder_open_color_mode_ = active_color_mode;
-  decoder_open_dynamic_range_ = active_dr;
+  decoder_open_dynamic_range_ = effective_decoder_dynamic_range;
   surface_attached_.store(true, std::memory_order_release);
+  if (replacing_existing && session_ != nullptr &&
+      session_->state() == deskmate::protocol::SessionState::Streaming) {
+    (void)session_->request_idr();
+  }
   return true;
 }
 
@@ -1883,9 +1890,14 @@ void ClientEngine::worker_main() {
         active_color_profile_.store(ack_mode, std::memory_order_release);
         active_dynamic_range_.store(ack_dr, std::memory_order_release);
         hdr_fallback_8bit_.store(fallback_8bit, std::memory_order_release);
+        const bool open_is_10bit =
+            decoder_open_profile_.has_value() &&
+            decoder_open_profile_->pixel_format ==
+                deskmate::protocol::PixelFormat::P010;
+        const int effective_ack_dr = open_is_10bit ? ack_dr : 0;
         if (decoder_ != nullptr &&
             (decoder_open_color_mode_ != ack_mode ||
-             decoder_open_dynamic_range_ != ack_dr)) {
+             decoder_open_dynamic_range_ != effective_ack_dr)) {
           decoder_dirty_.store(true, std::memory_order_release);
         }
       }

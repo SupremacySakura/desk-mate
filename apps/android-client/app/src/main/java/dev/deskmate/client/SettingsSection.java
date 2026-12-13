@@ -839,7 +839,9 @@ final class SettingsSection {
                 noticeColor = palette.inkMuted;
             } else if (HdrDisplayPolicy.shouldShowDualSupportHint(
                     normDrMode, clientSupportsHevcMain10, hostSupportsHdr10, hdrFallback8Bit)) {
-                notice = "当前双端均支持 10-bit，可在此开启 10-bit SDR 或真 HDR（实时生效）";
+                notice = clientSupportsHdr10Display
+                    ? "当前双端均支持 10-bit，可在此开启 10-bit SDR 或真 HDR（实时生效）"
+                    : "当前双端均支持 10-bit，可在此开启 10-bit SDR（实时生效）";
                 noticeColor = palette.accent;
             } else if (!clientSupportsHdr10Display) {
                 notice = "当前屏幕支持 10-bit SDR，暂不支持 HDR10 PQ 显示";

@@ -1184,7 +1184,7 @@ bool DeviceEngine::EnsureDecoder()
             last_error_ = decoder_->last_error();
         }
     }
-    if (!ok && config.is_10bit) {
+    if (!ok && config.is_10bit && window != nullptr) {
         TriggerRuntimeMain10Fallback("p010_decoder_open_failed");
     }
     return ok;
@@ -1653,6 +1653,20 @@ void DeviceEngine::WorkerMain()
     auto last_report_ns = std::chrono::steady_clock::now();
     while (!stop_requested_.load()) {
         io.reset_for_new_session();
+        active_color_profile_.store(0, std::memory_order_release);
+        active_dynamic_range_.store(0, std::memory_order_release);
+        hdr_fallback_8bit_.store(false, std::memory_order_release);
+        runtime_main10_fallback_.store(false, std::memory_order_release);
+        decoder_is_10bit_ = false;
+        {
+            std::lock_guard lock(mutex_);
+            active_pixel_format_.clear();
+        }
+        last_color_profile_rev_ = 0;
+        color_profile_dirty_.store(
+            color_profile_mode_.load(std::memory_order_acquire) != 0 ||
+                dynamic_range_mode_.load(std::memory_order_acquire) != 0,
+            std::memory_order_release);
         const CapabilitySet capabilities = BuildDeviceCapabilities();
         DeviceSessionConfig session_config;
         session_config.session_nonce = RandomNonce();
@@ -1726,20 +1740,6 @@ void DeviceEngine::WorkerMain()
         quality_dirty_.store(
             stream_quality_preset_.load(std::memory_order_acquire) != 0 ||
                 max_bitrate_mbps_.load(std::memory_order_acquire) != 0,
-            std::memory_order_release);
-        active_color_profile_.store(0, std::memory_order_release);
-        active_dynamic_range_.store(0, std::memory_order_release);
-        hdr_fallback_8bit_.store(false, std::memory_order_release);
-        runtime_main10_fallback_.store(false, std::memory_order_release);
-        decoder_is_10bit_ = false;
-        {
-            std::lock_guard lock(mutex_);
-            active_pixel_format_.clear();
-        }
-        last_color_profile_rev_ = 0;
-        color_profile_dirty_.store(
-            color_profile_mode_.load(std::memory_order_acquire) != 0 ||
-                dynamic_range_mode_.load(std::memory_order_acquire) != 0,
             std::memory_order_release);
         pending_decoder_recovery_ = false;
         pending_decoder_recovery_reason_ = nullptr;

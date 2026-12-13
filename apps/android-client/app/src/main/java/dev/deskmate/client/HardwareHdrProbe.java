@@ -35,43 +35,47 @@ final class HardwareHdrProbe {
             final MediaCodecInfo[] infos = codecList.getCodecInfos();
             if (infos != null) {
                 for (MediaCodecInfo info : infos) {
-                    if (info == null || info.isEncoder() || !isHardwareDecoder(info)) {
-                        continue;
-                    }
-                    final String[] types = info.getSupportedTypes();
-                    if (types == null) {
-                        continue;
-                    }
-                    boolean supportsHevc = false;
-                    for (String type : types) {
-                        if ("video/hevc".equalsIgnoreCase(type)) {
-                            supportsHevc = true;
-                            break;
-                        }
-                    }
-                    if (!supportsHevc) {
-                        continue;
-                    }
-                    final MediaCodecInfo.CodecCapabilities caps =
-                        info.getCapabilitiesForType("video/hevc");
-                    if (caps == null || caps.profileLevels == null) {
-                        continue;
-                    }
-                    for (MediaCodecInfo.CodecProfileLevel pl : caps.profileLevels) {
-                        if (pl == null) {
+                    try {
+                        if (info == null || info.isEncoder() || !isHardwareDecoder(info)) {
                             continue;
                         }
-                        if (pl.profile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10
-                                || pl.profile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10
-                                || (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
-                                    && pl.profile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10Plus)) {
-                            supportsMain10 = true;
-                            hwCodecName = info.getName() != null ? info.getName() : "";
+                        final String[] types = info.getSupportedTypes();
+                        if (types == null) {
+                            continue;
+                        }
+                        boolean supportsHevc = false;
+                        for (String type : types) {
+                            if ("video/hevc".equalsIgnoreCase(type)) {
+                                supportsHevc = true;
+                                break;
+                            }
+                        }
+                        if (!supportsHevc) {
+                            continue;
+                        }
+                        final MediaCodecInfo.CodecCapabilities caps =
+                            info.getCapabilitiesForType("video/hevc");
+                        if (caps == null || caps.profileLevels == null) {
+                            continue;
+                        }
+                        for (MediaCodecInfo.CodecProfileLevel pl : caps.profileLevels) {
+                            if (pl == null) {
+                                continue;
+                            }
+                            if (pl.profile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10
+                                    || pl.profile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10
+                                    || (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+                                        && pl.profile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10Plus)) {
+                                supportsMain10 = true;
+                                hwCodecName = info.getName() != null ? info.getName() : "";
+                                break;
+                            }
+                        }
+                        if (supportsMain10) {
                             break;
                         }
-                    }
-                    if (supportsMain10) {
-                        break;
+                    } catch (RuntimeException ignored) {
+                        // Skip broken codec components so subsequent hardware decoders are still scanned.
                     }
                 }
             }
