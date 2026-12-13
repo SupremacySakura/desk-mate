@@ -16,6 +16,10 @@
 #define LOGW(...) __android_log_print(ANDROID_LOG_WARN, LOG_TAG, __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
 
+#if !defined(__ANDROID__)
+extern "C" AMediaCodec* AMediaCodec_createCodecByName(const char* name);
+#endif
+
 namespace deskmate::android {
 namespace {
 
@@ -53,13 +57,22 @@ AMediaFormat* build_format(const DecoderConfig& config,
   const std::int32_t operating_fps =
       std::max<std::int32_t>(1, static_cast<std::int32_t>(std::ceil(config.frame_rate)));
   AMediaFormat_setInt32(format, AMEDIAFORMAT_KEY_FRAME_RATE, rounded_fps);
-  // Signal limited range (2) and SDR transfer (3); lock BT.709 (1) in
-  // StandardSrgb mode, and let bitstream VUI drive primaries in Auto/DisplayP3.
+  // Always signal limited range (COLOR_RANGE_LIMITED = 2).
   AMediaFormat_setInt32(format, "color-range", 2);
-  AMediaFormat_setInt32(format, "color-transfer", 3);
-  if (config.color_mode ==
-      static_cast<int>(deskmate::protocol::ColorProfileMode::StandardSrgb)) {
-    AMediaFormat_setInt32(format, "color-standard", 1);
+  if (config.is_10bit &&
+      config.dynamic_range_mode ==
+          static_cast<int>(deskmate::protocol::DynamicRangeMode::Hdr10Pq)) {
+    // HDR10 PQ: COLOR_STANDARD_BT2020 (6) + COLOR_TRANSFER_ST2084 (6).
+    AMediaFormat_setInt32(format, "color-standard", 6);
+    AMediaFormat_setInt32(format, "color-transfer", 6);
+  } else {
+    // SDR (8-bit or 10-bit SDR): COLOR_TRANSFER_SDR_VIDEO (3); lock BT.709 (1)
+    // in StandardSrgb mode and let bitstream VUI drive primaries in Auto/P3.
+    AMediaFormat_setInt32(format, "color-transfer", 3);
+    if (config.color_mode ==
+        static_cast<int>(deskmate::protocol::ColorProfileMode::StandardSrgb)) {
+      AMediaFormat_setInt32(format, "color-standard", 1);
+    }
   }
   if (low_latency_hints) {
     AMediaFormat_setInt32(format, "low-latency", 1);
@@ -124,7 +137,21 @@ bool VideoDecoder::open(const DecoderConfig& config, ANativeWindow* window,
 
 bool VideoDecoder::configure(const DecoderConfig& config, ANativeWindow* window,
                              std::string& error) {
-  codec_ = AMediaCodec_createDecoderByType(config.mime.c_str());
+  auto create_codec = [&config]() -> AMediaCodec* {
+    if (config.is_10bit && !config.preferred_codec_name.empty()) {
+      AMediaCodec* named =
+          AMediaCodec_createCodecByName(config.preferred_codec_name.c_str());
+      if (named != nullptr) {
+        LOGI("created 10-bit HW decoder by name=%s",
+             config.preferred_codec_name.c_str());
+        return named;
+      }
+      LOGW("AMediaCodec_createCodecByName(%s) returned null, falling back to mime",
+           config.preferred_codec_name.c_str());
+    }
+    return AMediaCodec_createDecoderByType(config.mime.c_str());
+  };
+  codec_ = create_codec();
   if (codec_ == nullptr) {
     error = "AMediaCodec_createDecoderByType failed for " + config.mime;
     return false;
@@ -139,7 +166,7 @@ bool VideoDecoder::configure(const DecoderConfig& config, ANativeWindow* window,
     LOGW("AMediaCodec_configure with low-latency hints failed (%d), retrying baseline",
          static_cast<int>(status));
     AMediaCodec_delete(codec_);
-    codec_ = AMediaCodec_createDecoderByType(config.mime.c_str());
+    codec_ = create_codec();
     if (codec_ == nullptr) {
       error = "AMediaCodec_createDecoderByType failed for " + config.mime;
       return false;

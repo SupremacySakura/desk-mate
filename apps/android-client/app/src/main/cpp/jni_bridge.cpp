@@ -302,6 +302,37 @@ Java_dev_deskmate_client_NativeBridge_setColorProfile(
 }
 
 JNIEXPORT jboolean JNICALL
+Java_dev_deskmate_client_NativeBridge_setDynamicRangeMode(
+    JNIEnv*, jobject, jlong handle, jint dynamic_range_mode) {
+  auto* engine = from_handle(handle);
+  return (engine != nullptr &&
+          engine->set_dynamic_range_mode(dynamic_range_mode))
+             ? JNI_TRUE
+             : JNI_FALSE;
+}
+
+JNIEXPORT void JNICALL
+Java_dev_deskmate_client_NativeBridge_setClientHdrCapabilities(
+    JNIEnv* env, jobject, jlong handle, jboolean supports_hevc_main10,
+    jboolean supports_hdr10_display, jstring hevc_hw_codec_name) {
+  auto* engine = from_handle(handle);
+  if (engine == nullptr) {
+    return;
+  }
+  std::string codec_name;
+  if (hevc_hw_codec_name != nullptr) {
+    const char* raw = env->GetStringUTFChars(hevc_hw_codec_name, nullptr);
+    if (raw != nullptr) {
+      codec_name = raw;
+      env->ReleaseStringUTFChars(hevc_hw_codec_name, raw);
+    }
+  }
+  engine->set_client_hdr_capabilities(supports_hevc_main10 == JNI_TRUE,
+                                      supports_hdr10_display == JNI_TRUE,
+                                      codec_name);
+}
+
+JNIEXPORT jboolean JNICALL
 Java_dev_deskmate_client_NativeBridge_sendInput(JNIEnv*, jobject, jlong handle,
                                                 jint kind, jint pointer_id,
                                                 jint flags, jfloat x, jfloat y,
@@ -749,6 +780,16 @@ Java_dev_deskmate_client_NativeBridge_snapshot(JNIEnv* env, jobject,
                         static_cast<std::uint64_t>(std::max(0, snapshot.color_profile_mode)));
   append_json_u64_field(json, "activeColorProfile",
                         static_cast<std::uint64_t>(std::max(0, snapshot.active_color_profile)));
+  append_json_bool_field(json, "clientSupportsHevcMain10",
+                         snapshot.client_supports_hevc_main10);
+  append_json_bool_field(json, "clientSupportsHdr10Display",
+                         snapshot.client_supports_hdr10_display);
+  append_json_u64_field(json, "dynamicRangeMode",
+                        static_cast<std::uint64_t>(std::max(0, snapshot.dynamic_range_mode)));
+  append_json_u64_field(json, "activeDynamicRange",
+                        static_cast<std::uint64_t>(std::max(0, snapshot.active_dynamic_range)));
+  append_json_str_field(json, "activePixelFormat", snapshot.active_pixel_format);
+  append_json_bool_field(json, "hdrFallback8Bit", snapshot.hdr_fallback_8bit);
   append_json_bool_field(json, "hostSupportsMirrorDisplay",
                          snapshot.host_supports_mirror_display);
   append_json_bool_field(json, "hostSupportsStreamQuality",
@@ -759,6 +800,8 @@ Java_dev_deskmate_client_NativeBridge_snapshot(JNIEnv* env, jobject,
                          snapshot.host_supports_canvas_native_touch);
   append_json_bool_field(json, "hostSupportsColorProfile",
                          snapshot.host_supports_color_profile);
+  append_json_bool_field(json, "hostSupportsHdr10",
+                         snapshot.host_supports_hdr10);
   append_json_bool_field(json, "hostSupportsClipboardSync",
                          snapshot.host_supports_clipboard_sync);
   append_json_bool_field(json, "hostSupportsMicUplink",

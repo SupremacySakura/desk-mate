@@ -29,6 +29,7 @@ export const noteLifecycle: (event: string) => boolean;
 export const setWorkMode: (mode: number) => boolean;
 export const setStreamQuality: (preset: number, maxBitrateMbps: number) => boolean;
 export const setColorProfile: (colorMode: number) => boolean;
+export const setDynamicRangeMode: (dynamicRangeMode: number) => boolean;
 export const startMicCapture: (expectedSessionGen?: number, expectedRequestGen?: number) => boolean;
 export const stopMicCapture: () => boolean;
 export const setMicLocalMuted: (muted: boolean) => boolean;

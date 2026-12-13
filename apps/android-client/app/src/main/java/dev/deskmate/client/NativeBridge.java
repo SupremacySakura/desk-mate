@@ -54,6 +54,13 @@ final class NativeBridge {
 
     static native boolean setColorProfile(long handle, int colorMode);
 
+    static native boolean setDynamicRangeMode(long handle, int dynamicRangeMode);
+
+    static native void setClientHdrCapabilities(long handle,
+                                                boolean supportsHevcMain10,
+                                                boolean supportsHdr10Display,
+                                                String hevcHwCodecName);
+
     static native boolean sendInput(long handle, int kind, int pointerId,
                                     int flags, float x, float y, float dx,
                                     float dy, int keycode);

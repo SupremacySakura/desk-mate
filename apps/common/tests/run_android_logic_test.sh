@@ -64,13 +64,15 @@ echo "==> javac pure-Java Android logic tests"
   "$JAVA_SRC/ClipboardSyncHelper.java" \
   "$JAVA_SRC/UsbAutoLaunchPolicy.java" \
   "$JAVA_SRC/MicSessionGate.java" \
+  "$JAVA_SRC/HdrDisplayPolicy.java" \
   "$TEST_SRC/DrawingTabletLogicTest.java" \
   "$TEST_SRC/PressureCurveTest.java" \
   "$TEST_SRC/CanvasGestureRecognizerTest.java" \
   "$TEST_SRC/ConnectionDiagnosticsTest.java" \
   "$TEST_SRC/ClipboardSyncHelperTest.java" \
   "$TEST_SRC/UsbAutoLaunchPolicyTest.java" \
-  "$TEST_SRC/MicSessionGateTest.java"
+  "$TEST_SRC/MicSessionGateTest.java" \
+  "$TEST_SRC/HdrDisplayPolicyTest.java"
 
 echo "==> java dev.deskmate.client.DrawingTabletLogicTest"
 "$JAVA_HOME/bin/java" -cp "$TMP_CLASSES" dev.deskmate.client.DrawingTabletLogicTest
@@ -92,3 +94,6 @@ echo "==> java dev.deskmate.client.UsbAutoLaunchPolicyTest"
 
 echo "==> java dev.deskmate.client.MicSessionGateTest"
 "$JAVA_HOME/bin/java" -cp "$TMP_CLASSES" dev.deskmate.client.MicSessionGateTest
+
+echo "==> java dev.deskmate.client.HdrDisplayPolicyTest"
+"$JAVA_HOME/bin/java" -cp "$TMP_CLASSES" dev.deskmate.client.HdrDisplayPolicyTest

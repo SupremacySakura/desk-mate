@@ -58,6 +58,7 @@ public:
     bool SetWorkMode(int mode);
     bool SetStreamQuality(int preset, int max_bitrate_mbps);
     bool SetColorProfile(int color_mode);
+    bool SetDynamicRangeMode(int dynamic_range_mode);
     bool StartMicCapture(std::uint64_t expected_session_gen = 0,
                          std::uint64_t expected_request_gen = 0);
     bool StopMicCapture();
@@ -89,6 +90,7 @@ public:
     std::string SnapshotJson() const;
 
     // Called by the session boundary on the worker thread.
+    bool CanUseHardwareMain10() const;
     bool CommitProfile(const protocol::StreamProfile &profile,
                        std::uint32_t config_id,
                        std::uint32_t video_stream_id);
@@ -105,6 +107,7 @@ private:
     bool EnsureDecoder();
     void ApplyPendingSurface();
     void RecoverDecoder(const char *reason);
+    void TriggerRuntimeMain10Fallback(const char *reason);
     void DrainVideo();
     void DrainAudio();
     void DrainMicControl();
@@ -130,6 +133,13 @@ private:
     std::atomic<int> max_bitrate_mbps_{0};
     std::atomic<int> color_profile_mode_{0};
     std::atomic<int> active_color_profile_{0};
+    std::atomic<int> dynamic_range_mode_{0};
+    std::atomic<int> active_dynamic_range_{0};
+    std::atomic<bool> hdr_fallback_8bit_{false};
+    std::atomic<bool> runtime_main10_fallback_{false};
+    bool client_supports_hevc_main10_{false};
+    bool client_supports_hdr10_display_{false};
+    bool decoder_is_10bit_{false};
     std::uint64_t last_color_profile_rev_{0};
     int accessory_fd_ = -1;
     std::atomic<int> wake_fd_{-1};
@@ -182,6 +192,7 @@ private:
     std::string negotiated_;
     std::string active_codec_;
     std::string active_resolution_;
+    std::string active_pixel_format_;
     int work_mode_ = 1;
     std::uint64_t work_mode_rejection_count_ = 0;
     protocol::HostCapabilities host_capabilities_{};

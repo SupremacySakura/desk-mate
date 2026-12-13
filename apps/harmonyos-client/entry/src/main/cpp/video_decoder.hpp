@@ -21,6 +21,14 @@ struct DecoderConfig {
     std::int32_t width = 0;
     std::int32_t height = 0;
     double frame_rate = 60.0;
+    bool is_10bit = false;
+    int dynamic_range_mode = 0;
+};
+
+struct HardwareCapabilities {
+    bool supports_hevc_main10 = false;
+    bool supports_hdr10 = false;
+    std::string hevc_hw_codec_name;
 };
 
 // Streaming H.264/HEVC decoder onto a single native window.
@@ -36,6 +44,8 @@ public:
     VideoDecoder(const VideoDecoder &) = delete;
     VideoDecoder &operator=(const VideoDecoder &) = delete;
 
+    static const HardwareCapabilities &ProbeHardwareCapabilities();
+
     bool Open(const DecoderConfig &config, void *native_window);
     bool Reconfigure(const DecoderConfig &config);
     void Close();
@@ -44,6 +54,8 @@ public:
               bool keyframe);
     void SetSurface(void *native_window);
     void SetColorMode(int color_mode);
+    void SetDynamicRangeMode(int dynamic_range_mode);
+    void SetColorProfileState(int color_mode, int dynamic_range_mode, bool is_10bit);
 
     // Compatibility hook; the dedicated decoder control thread processes all
     // callbacks immediately without blocking the USB I/O thread.
@@ -139,6 +151,8 @@ private:
     std::atomic<bool> needs_recovery_{false};
     std::atomic<void *> attached_window_{nullptr};
     std::atomic<int> color_mode_{0};
+    std::atomic<int> dynamic_range_mode_{0};
+    std::atomic<bool> is_10bit_{false};
     std::uint32_t consecutive_errors_ = 0;
     DecoderConfig config_{};
     void *native_window_ = nullptr;

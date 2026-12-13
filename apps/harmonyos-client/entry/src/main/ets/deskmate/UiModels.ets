@@ -35,11 +35,18 @@ export interface EngineSnapshot {
   maxBitrateMbps?: number;
   colorProfileMode?: number;
   activeColorProfile?: number;
+  clientSupportsHevcMain10?: boolean;
+  clientSupportsHdr10Display?: boolean;
+  dynamicRangeMode?: number;
+  activeDynamicRange?: number;
+  activePixelFormat?: string;
+  hdrFallback8Bit?: boolean;
   hostSupportsMirrorDisplay?: boolean;
   hostSupportsStreamQuality?: boolean;
   hostSupportsStylusPen?: boolean;
   hostSupportsCanvasNativeTouch?: boolean;
   hostSupportsColorProfile?: boolean;
+  hostSupportsHdr10?: boolean;
   hostSupportsMicUplink?: boolean;
   hostSupportsClipboardSync?: boolean;
   tabletTargetWidth?: number;
@@ -158,6 +165,39 @@ export function colorProfileDisplayName(mode: number): string {
     return '广色域 P3';
   }
   return '自动';
+}
+
+export const DYNAMIC_RANGE_OPTIONS: Array<RefreshOption> = [
+  { value: 0, title: '关闭（8-bit）', subtitle: '默认低功耗' },
+  { value: 1, title: '10-bit SDR', subtitle: '消除色带' },
+  { value: 2, title: '真 HDR', subtitle: 'HDR10 PQ' }
+];
+
+export function normalizeDynamicRangeMode(value: number): number {
+  return value === 1 || value === 2 ? value : 0;
+}
+
+export function dynamicRangeDisplayName(mode: number): string {
+  const normalized: number = normalizeDynamicRangeMode(mode);
+  if (normalized === 1) {
+    return '10-bit SDR';
+  }
+  if (normalized === 2) {
+    return '真 HDR';
+  }
+  return '关闭（8-bit）';
+}
+
+export function formatCodecWithBitDepth(
+  codec: string,
+  pixelFormat: string,
+  activeDynamicRange: number
+): string {
+  const base: string = codec.length > 0 ? codec : '--';
+  if (pixelFormat === 'p010' && codec.length > 0) {
+    return activeDynamicRange === 2 ? `${base} 10-bit HDR` : `${base} 10-bit`;
+  }
+  return base;
 }
 
 export const SAFE_AREA_OPTIONS: Array<CodecOption> = [

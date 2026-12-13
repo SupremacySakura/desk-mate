@@ -54,6 +54,10 @@ class ClientEngine {
   bool set_work_mode(int mode);
   bool set_stream_quality(int preset, int max_bitrate_mbps);
   bool set_color_profile(int color_mode);
+  bool set_dynamic_range_mode(int dynamic_range_mode);
+  void set_client_hdr_capabilities(bool supports_hevc_main10,
+                                   bool supports_hdr10_display,
+                                   const std::string& hevc_hw_codec_name);
   bool send_input(std::uint8_t kind, std::uint8_t pointer_id,
                   std::uint16_t flags, float x, float y, float dx, float dy,
                   std::uint32_t keycode);
@@ -134,11 +138,18 @@ class ClientEngine {
     int max_bitrate_mbps{0};
     int color_profile_mode{0};
     int active_color_profile{0};
+    bool client_supports_hevc_main10{false};
+    bool client_supports_hdr10_display{false};
+    int dynamic_range_mode{0};
+    int active_dynamic_range{0};
+    std::string active_pixel_format;
+    bool hdr_fallback_8bit{false};
     bool host_supports_mirror_display{false};
     bool host_supports_stream_quality{false};
     bool host_supports_stylus_pen{false};
     bool host_supports_canvas_native_touch{false};
     bool host_supports_color_profile{false};
+    bool host_supports_hdr10{false};
     bool host_supports_clipboard_sync{false};
     bool host_supports_mic_uplink{false};
     bool mic_requested{false};
@@ -173,6 +184,8 @@ class ClientEngine {
   void flush_mic_control();
   void flush_mic_uplink();
   bool ensure_decoder();
+  bool can_use_hardware_main10() const;
+  void trigger_runtime_main10_fallback(const char* reason);
 
   std::unique_ptr<Boundary> boundary_;
   std::mutex io_mutex_;
@@ -209,6 +222,7 @@ class ClientEngine {
   // Profile the currently open decoder was configured for.
   std::optional<deskmate::protocol::StreamProfile> decoder_open_profile_;
   int decoder_open_color_mode_{0};
+  int decoder_open_dynamic_range_{0};
   int accessory_fd_{-1};
   int width_{1920};
   int height_{1200};
@@ -221,6 +235,7 @@ class ClientEngine {
   std::string profile_{"none"};
   std::string active_codec_;
   std::string active_resolution_;
+  std::string active_pixel_format_;
   std::string preferred_codec_{"auto"};
   int preferred_refresh_hz_{0};
   int preferred_width_{0};
@@ -245,6 +260,13 @@ class ClientEngine {
   std::atomic<bool> pending_color_profile_{false};
   std::atomic<int> desired_color_profile_{0};
   std::atomic<int> active_color_profile_{0};
+  std::atomic<int> desired_dynamic_range_{0};
+  std::atomic<int> active_dynamic_range_{0};
+  std::atomic<bool> hdr_fallback_8bit_{false};
+  std::atomic<bool> runtime_main10_fallback_{false};
+  std::atomic<bool> client_supports_hevc_main10_{false};
+  std::atomic<bool> client_supports_hdr10_display_{false};
+  std::string hevc_hw_codec_name_;
   std::uint64_t last_color_profile_rev_{0};
   int work_mode_{1};
   std::uint64_t work_mode_rejection_count_{0};

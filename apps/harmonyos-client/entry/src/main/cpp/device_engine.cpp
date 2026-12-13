@@ -198,17 +198,24 @@ public:
     {
         OH_LOG_INFO(LOG_APP,
                     "prepare_stream config=%{public}u encoder=%{public}s "
-                    "%{public}dx%{public}d@%{public}u nv12=%{public}d",
+                    "%{public}dx%{public}d@%{public}u fmt=%{public}u",
                     config_id, EncoderName(profile.encoder),
                     profile.resolution.width, profile.resolution.height,
                     profile.resolution.refresh_hz,
-                    profile.pixel_format == PixelFormat::Nv12 ? 1 : 0);
+                    static_cast<unsigned>(profile.pixel_format));
         if (profile.encoder != VideoEncoder::Hevc &&
             profile.encoder != VideoEncoder::H264) {
             OH_LOG_ERROR(LOG_APP, "prepare_stream rejected: encoder");
             return BoundaryResult::Failed;
         }
-        if (profile.pixel_format != PixelFormat::Nv12) {
+        if (profile.pixel_format == PixelFormat::Nv12) {
+            // Supported on all codecs.
+        } else if (profile.pixel_format == PixelFormat::P010) {
+            if (profile.encoder != VideoEncoder::Hevc || !engine_->CanUseHardwareMain10()) {
+                OH_LOG_ERROR(LOG_APP, "prepare_stream rejected: P010 requires HW HEVC Main10");
+                return BoundaryResult::Failed;
+            }
+        } else {
             OH_LOG_ERROR(LOG_APP, "prepare_stream rejected: pixel format");
             return BoundaryResult::Failed;
         }
@@ -280,7 +287,18 @@ DeviceEngine &DeviceEngine::Instance()
     return engine;
 }
 
-DeviceEngine::DeviceEngine() = default;
+DeviceEngine::DeviceEngine()
+{
+    const auto &hw_caps = VideoDecoder::ProbeHardwareCapabilities();
+    client_supports_hevc_main10_ = hw_caps.supports_hevc_main10;
+    client_supports_hdr10_display_ = hw_caps.supports_hdr10;
+}
+
+bool DeviceEngine::CanUseHardwareMain10() const
+{
+    return client_supports_hevc_main10_ &&
+           !runtime_main10_fallback_.load(std::memory_order_acquire);
+}
 
 DeviceEngine::~DeviceEngine()
 {
@@ -574,7 +592,16 @@ CapabilitySet DeviceEngine::BuildDeviceCapabilities() const
     } else {
         capabilities.encoders = {VideoEncoder::Hevc, VideoEncoder::H264};
     }
-    capabilities.pixel_formats = {PixelFormat::Nv12};
+    if (CanUseHardwareMain10()) {
+        const int dr_mode = dynamic_range_mode_.load(std::memory_order_acquire);
+        if (dr_mode == 1 || dr_mode == 2) {
+            capabilities.pixel_formats = {PixelFormat::P010, PixelFormat::Nv12};
+        } else {
+            capabilities.pixel_formats = {PixelFormat::Nv12, PixelFormat::P010};
+        }
+    } else {
+        capabilities.pixel_formats = {PixelFormat::Nv12};
+    }
 
     const bool has_custom = (pref_w > 0 && pref_h > 0);
     const auto target_w = static_cast<std::uint16_t>(has_custom ? pref_w : width);
@@ -673,6 +700,23 @@ bool DeviceEngine::SetColorProfile(int color_mode)
         (void)written;
     }
     OH_LOG_INFO(LOG_APP, "requested color profile mode=%{public}d", norm_mode);
+    return true;
+}
+
+bool DeviceEngine::SetDynamicRangeMode(int dynamic_range_mode)
+{
+    const int norm_dr = (dynamic_range_mode == 1 || dynamic_range_mode == 2)
+                            ? dynamic_range_mode
+                            : 0;
+    dynamic_range_mode_.store(norm_dr, std::memory_order_release);
+    color_profile_dirty_.store(true, std::memory_order_release);
+    const int fd = wake_fd_.load(std::memory_order_acquire);
+    if (fd >= 0) {
+        const std::uint64_t value = 1;
+        const ssize_t written = ::write(fd, &value, sizeof(value));
+        (void)written;
+    }
+    OH_LOG_INFO(LOG_APP, "requested dynamic range mode=%{public}d", norm_dr);
     return true;
 }
 
@@ -1111,19 +1155,26 @@ bool DeviceEngine::EnsureDecoder()
     config.width = profile->resolution.width;
     config.height = profile->resolution.height;
     config.frame_rate = protocol::decode_refresh_hz(profile->resolution.refresh_hz);
+    config.is_10bit = (profile->pixel_format == PixelFormat::P010);
+    config.dynamic_range_mode = active_dynamic_range_.load(std::memory_order_acquire);
 
     if (decoder_ == nullptr) {
         decoder_ = std::make_unique<VideoDecoder>(wake_fd_.load(std::memory_order_acquire));
     }
-    decoder_->SetColorMode(active_color_profile_.load(std::memory_order_acquire));
+    decoder_->SetColorProfileState(
+        active_color_profile_.load(std::memory_order_acquire),
+        config.dynamic_range_mode,
+        config.is_10bit);
     const bool ok = decoder_->Open(config, window);
     {
         std::lock_guard lock(mutex_);
         profile_dirty_ = false;
         if (ok) {
             decoder_stream_id_ = target_stream_id;
+            decoder_is_10bit_ = config.is_10bit;
             ++decoder_opens_;
             active_codec_ = profile->encoder == VideoEncoder::Hevc ? "HEVC" : "H.264";
+            active_pixel_format_ = config.is_10bit ? "p010" : "nv12";
             active_resolution_ =
                 std::to_string(config.width) + "x" +
                 std::to_string(config.height) + "@" +
@@ -1132,6 +1183,9 @@ bool DeviceEngine::EnsureDecoder()
         } else {
             last_error_ = decoder_->last_error();
         }
+    }
+    if (!ok && config.is_10bit && window != nullptr) {
+        TriggerRuntimeMain10Fallback("p010_decoder_open_failed");
     }
     return ok;
 }
@@ -1219,9 +1273,16 @@ void DeviceEngine::RecoverDecoder(const char *reason)
     pending_decoder_recovery_ = false;
     pending_decoder_recovery_reason_ = nullptr;
     last_decoder_recovery_ = now;
+    const bool was_10bit = decoder_is_10bit_;
+    const std::uint64_t rendered_before =
+        decoder_ != nullptr ? decoder_->stats().frames_rendered : 0;
     if (decoder_ != nullptr) {
         decoder_->Close();
         decoder_.reset();
+    }
+    if (was_10bit && rendered_before == 0) {
+        TriggerRuntimeMain10Fallback(reason != nullptr ? reason : "p010_decode_error");
+        return;
     }
     {
         std::lock_guard lock(mutex_);
@@ -1242,6 +1303,24 @@ void DeviceEngine::RecoverDecoder(const char *reason)
                 "recoveries=%{public}llu",
                 reason != nullptr ? reason : "unknown", ok ? 1 : 0,
                 static_cast<unsigned long long>(decoder_recoveries_));
+}
+
+void DeviceEngine::TriggerRuntimeMain10Fallback(const char *reason)
+{
+    const bool already = runtime_main10_fallback_.exchange(true, std::memory_order_acq_rel);
+    hdr_fallback_8bit_.store(true, std::memory_order_release);
+    color_profile_dirty_.store(true, std::memory_order_release);
+    const int fd = wake_fd_.load(std::memory_order_acquire);
+    if (fd >= 0) {
+        const std::uint64_t value = 1;
+        const ssize_t written = ::write(fd, &value, sizeof(value));
+        (void)written;
+    }
+    if (!already) {
+        OH_LOG_WARN(LOG_APP,
+                    "runtime P010 Main10 fallback latched reason=%{public}s; requesting 8-bit NV12",
+                    reason != nullptr ? reason : "unknown");
+    }
 }
 
 void DeviceEngine::DrainVideo()
@@ -1574,6 +1653,20 @@ void DeviceEngine::WorkerMain()
     auto last_report_ns = std::chrono::steady_clock::now();
     while (!stop_requested_.load()) {
         io.reset_for_new_session();
+        active_color_profile_.store(0, std::memory_order_release);
+        active_dynamic_range_.store(0, std::memory_order_release);
+        hdr_fallback_8bit_.store(false, std::memory_order_release);
+        runtime_main10_fallback_.store(false, std::memory_order_release);
+        decoder_is_10bit_ = false;
+        {
+            std::lock_guard lock(mutex_);
+            active_pixel_format_.clear();
+        }
+        last_color_profile_rev_ = 0;
+        color_profile_dirty_.store(
+            color_profile_mode_.load(std::memory_order_acquire) != 0 ||
+                dynamic_range_mode_.load(std::memory_order_acquire) != 0,
+            std::memory_order_release);
         const CapabilitySet capabilities = BuildDeviceCapabilities();
         DeviceSessionConfig session_config;
         session_config.session_nonce = RandomNonce();
@@ -1647,11 +1740,6 @@ void DeviceEngine::WorkerMain()
         quality_dirty_.store(
             stream_quality_preset_.load(std::memory_order_acquire) != 0 ||
                 max_bitrate_mbps_.load(std::memory_order_acquire) != 0,
-            std::memory_order_release);
-        active_color_profile_.store(0, std::memory_order_release);
-        last_color_profile_rev_ = 0;
-        color_profile_dirty_.store(
-            color_profile_mode_.load(std::memory_order_acquire) != 0,
             std::memory_order_release);
         pending_decoder_recovery_ = false;
         pending_decoder_recovery_reason_ = nullptr;
@@ -1780,24 +1868,37 @@ void DeviceEngine::WorkerMain()
             if (color_profile_dirty_.load(std::memory_order_acquire) &&
                 session_ != nullptr &&
                 session_->state() == SessionState::Streaming) {
+                const auto host_caps_flags = session_->host_capabilities().input_capabilities;
                 const bool host_supports_color =
-                    (session_->host_capabilities().input_capabilities &
-                     protocol::kInputCapColorProfile) != 0;
+                    (host_caps_flags & protocol::kInputCapColorProfile) != 0;
+                const bool host_supports_hdr10 =
+                    (host_caps_flags & protocol::kInputCapHdr10) != 0;
                 if (!host_supports_color) {
                     color_profile_dirty_.store(false, std::memory_order_release);
                     active_color_profile_.store(0, std::memory_order_release);
+                    active_dynamic_range_.store(0, std::memory_order_release);
                     if (decoder_ != nullptr) {
-                        decoder_->SetColorMode(0);
+                        decoder_->SetColorProfileState(0, 0, decoder_is_10bit_);
                     }
                 } else {
+                    int effective_dr = dynamic_range_mode_.load(std::memory_order_acquire);
+                    if (!host_supports_hdr10 || !CanUseHardwareMain10()) {
+                        effective_dr = 0;
+                    } else if (effective_dr == 2 && !client_supports_hdr10_display_) {
+                        effective_dr = 1;
+                    }
                     protocol::ColorProfileMessage cmsg{};
                     cmsg.flags = 0;
                     cmsg.color_mode = static_cast<protocol::ColorProfileMode>(
                         color_profile_mode_.load(std::memory_order_acquire));
-                    cmsg.dynamic_range_mode = protocol::DynamicRangeMode::Sdr8Bit;
+                    cmsg.dynamic_range_mode = static_cast<protocol::DynamicRangeMode>(effective_dr);
+                    cmsg = protocol::sanitize_outgoing_color_profile(cmsg, host_supports_hdr10);
                     if (session_->send_color_profile(cmsg) ==
                         SessionCommandStatus::Ok) {
                         color_profile_dirty_.store(false, std::memory_order_release);
+                        if (!host_supports_hdr10) {
+                            active_dynamic_range_.store(0, std::memory_order_release);
+                        }
                     }
                 }
             }
@@ -1963,12 +2064,18 @@ void DeviceEngine::WorkerMain()
                 const auto color_rev = session_->color_profile_revision();
                 if (color_rev != last_color_profile_rev_) {
                     last_color_profile_rev_ = color_rev;
-                    const int effective_mode =
-                        static_cast<int>(session_->color_profile().color_mode);
-                    active_color_profile_.store(effective_mode,
-                                                std::memory_order_release);
+                    const auto ack = session_->color_profile();
+                    const int effective_mode = static_cast<int>(ack.color_mode);
+                    const int effective_dr = static_cast<int>(ack.dynamic_range_mode);
+                    const bool fallback_8bit =
+                        ((ack.flags & protocol::kColorProfileFlagFallback8Bit) != 0) ||
+                        runtime_main10_fallback_.load(std::memory_order_acquire);
+                    active_color_profile_.store(effective_mode, std::memory_order_release);
+                    active_dynamic_range_.store(effective_dr, std::memory_order_release);
+                    hdr_fallback_8bit_.store(fallback_8bit, std::memory_order_release);
                     if (decoder_ != nullptr) {
-                        decoder_->SetColorMode(effective_mode);
+                        decoder_->SetColorProfileState(
+                            effective_mode, effective_dr, decoder_is_10bit_);
                     }
                 }
                 std::lock_guard lock(mutex_);
@@ -2286,9 +2393,16 @@ std::string DeviceEngine::SnapshotJson() const
          << "\"hostSupportsStylusPen\":" << ((host_capabilities_.input_capabilities & protocol::kInputCapStylusPen) != 0 ? "true" : "false") << ","
          << "\"hostSupportsCanvasNativeTouch\":" << ((host_capabilities_.input_capabilities & protocol::kInputCapCanvasNativeTouch) != 0 ? "true" : "false") << ","
          << "\"hostSupportsColorProfile\":" << ((host_capabilities_.input_capabilities & protocol::kInputCapColorProfile) != 0 ? "true" : "false") << ","
+         << "\"hostSupportsHdr10\":" << ((host_capabilities_.input_capabilities & protocol::kInputCapHdr10) != 0 ? "true" : "false") << ","
          << "\"hostSupportsMicUplink\":" << ((host_capabilities_.input_capabilities & protocol::kInputCapMicUplink) != 0 ? "true" : "false") << ","
          << "\"colorProfileMode\":" << color_profile_mode_.load(std::memory_order_acquire) << ","
          << "\"activeColorProfile\":" << active_color_profile_.load(std::memory_order_acquire) << ","
+         << "\"clientSupportsHevcMain10\":" << (client_supports_hevc_main10_ ? "true" : "false") << ","
+         << "\"clientSupportsHdr10Display\":" << (client_supports_hdr10_display_ ? "true" : "false") << ","
+         << "\"dynamicRangeMode\":" << dynamic_range_mode_.load(std::memory_order_acquire) << ","
+         << "\"activeDynamicRange\":" << active_dynamic_range_.load(std::memory_order_acquire) << ","
+         << "\"activePixelFormat\":\"" << active_pixel_format_ << "\","
+         << "\"hdrFallback8Bit\":" << (hdr_fallback_8bit_.load(std::memory_order_acquire) ? "true" : "false") << ","
          << "\"hostSupportsClipboardSync\":" << (clipboard_sync_negotiated_ ? "true" : "false") << ","
          << "\"tabletTargetWidth\":" << tablet_target_width_ << ","
          << "\"tabletTargetHeight\":" << tablet_target_height_ << ","

@@ -56,6 +56,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private static final String KEY_STREAM_QUALITY = "deskMateStreamQuality";
     private static final String KEY_MAX_BITRATE_MBPS = "deskMateMaxBitrateMbps";
     private static final String KEY_COLOR_PROFILE = "deskMateColorProfile";
+    private static final String KEY_DYNAMIC_RANGE_MODE = "deskMateDynamicRangeMode";
     private static final String KEY_REFRESH_HZ = "deskMateRefreshHz";
     private static final String KEY_RESOLUTION = "deskMateResolution";
     private static final String KEY_CUSTOM_WIDTH = "deskMateCustomWidth";
@@ -181,6 +182,12 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private int maxBitrateMbps;
     private int colorProfileMode;
     private int activeColorProfile;
+    private int dynamicRangeMode;
+    private int activeDynamicRange;
+    private String activePixelFormat = "nv12";
+    private boolean clientSupportsHevcMain10;
+    private boolean clientSupportsHdr10Display;
+    private String hevcHwCodecName = "";
     private int currentWorkMode = 1;
     private int lastDisplayWorkMode = 1;
     private boolean hostSupportsMirrorDisplay = true;
@@ -188,6 +195,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private boolean hostSupportsStylusPen;
     private boolean hostSupportsCanvasNativeTouch;
     private boolean hostSupportsColorProfile;
+    private boolean hostSupportsHdr10;
+    private boolean hdrFallback8Bit;
     private boolean hostSupportsClipboardSync;
     private boolean clipboardSyncReceive = true;
     private boolean usbAutoLaunch = UsbAutoLaunchPolicy.DEFAULT_ENABLED;
@@ -318,6 +327,12 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         streamQualityPreset = UiModels.normalizeStreamQualityPreset(prefs.getInt(KEY_STREAM_QUALITY, 0));
         maxBitrateMbps = UiModels.normalizeMaxBitrateMbps(prefs.getInt(KEY_MAX_BITRATE_MBPS, 0));
         colorProfileMode = UiModels.normalizeColorProfileMode(prefs.getInt(KEY_COLOR_PROFILE, 0));
+        dynamicRangeMode = HdrDisplayPolicy.normalizeDynamicRangeMode(
+            prefs.getInt(KEY_DYNAMIC_RANGE_MODE, HdrDisplayPolicy.DYNAMIC_RANGE_SDR_8BIT));
+        final HardwareHdrProbe.Result hdrProbe = HardwareHdrProbe.probe(this);
+        clientSupportsHevcMain10 = hdrProbe.supportsHevcMain10;
+        clientSupportsHdr10Display = hdrProbe.supportsHdr10Display;
+        hevcHwCodecName = hdrProbe.hevcHwCodecName != null ? hdrProbe.hevcHwCodecName : "";
         preferredRefreshHz = UiModels.normalizeRefreshHz(prefs.getInt(KEY_REFRESH_HZ, 0));
         preferredResolution = UiModels.normalizeResolutionKey(prefs.getString(KEY_RESOLUTION, "auto"));
         customWidth = UiModels.clampCustomWidth(prefs.getInt(KEY_CUSTOM_WIDTH, 1920));
@@ -421,7 +436,10 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         reportDisplayMetrics();
         NativeBridge.setPreferredCodec(nativeHandle, preferredCodec);
         NativeBridge.setStreamQuality(nativeHandle, streamQualityPreset, maxBitrateMbps);
+        NativeBridge.setClientHdrCapabilities(
+            nativeHandle, clientSupportsHevcMain10, clientSupportsHdr10Display, hevcHwCodecName);
         NativeBridge.setColorProfile(nativeHandle, colorProfileMode);
+        NativeBridge.setDynamicRangeMode(nativeHandle, dynamicRangeMode);
         NativeBridge.setPreferredRefreshHz(nativeHandle, preferredRefreshHz);
         syncPreferredResolutionToNative();
         syncDisplayTrackpadTuning();
@@ -898,6 +916,10 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         hostSupportsCanvasNativeTouch = false;
         hostSupportsColorProfile = false;
         activeColorProfile = 0;
+        hostSupportsHdr10 = false;
+        activeDynamicRange = 0;
+        activePixelFormat = "nv12";
+        hdrFallback8Bit = false;
         hostSupportsClipboardSync = false;
         pendingMicPermissionToken = null;
         micGate.onDisconnectOrStopService();
@@ -1288,6 +1310,10 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 hostSupportsCanvasNativeTouch = false;
                 hostSupportsColorProfile = false;
                 activeColorProfile = 0;
+                hostSupportsHdr10 = false;
+                activeDynamicRange = 0;
+                activePixelFormat = "nv12";
+                hdrFallback8Bit = false;
                 hostSupportsClipboardSync = false;
                 applyWindowColorMode();
                 displayCanvasTouchActive = false;
@@ -1506,10 +1532,20 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             hostSupportsStylusPen = parsed.hostSupportsStylusPen;
             hostSupportsCanvasNativeTouch = parsed.hostSupportsCanvasNativeTouch;
             hostSupportsColorProfile = parsed.hostSupportsColorProfile;
+            hostSupportsHdr10 = parsed.hostSupportsHdr10;
+            hdrFallback8Bit = parsed.hdrFallback8Bit;
             hostSupportsClipboardSync = parsed.hostSupportsClipboardSync;
             final int nextActiveColor = UiModels.normalizeColorProfileMode(parsed.activeColorProfile);
-            if (activeColorProfile != nextActiveColor) {
+            final int nextActiveDr = HdrDisplayPolicy.normalizeDynamicRangeMode(parsed.activeDynamicRange);
+            final String nextPixelFormat = (parsed.activePixelFormat != null && !parsed.activePixelFormat.isEmpty())
+                ? parsed.activePixelFormat
+                : "nv12";
+            if (activeColorProfile != nextActiveColor
+                    || activeDynamicRange != nextActiveDr
+                    || !nextPixelFormat.equals(activePixelFormat)) {
                 activeColorProfile = nextActiveColor;
+                activeDynamicRange = nextActiveDr;
+                activePixelFormat = nextPixelFormat;
                 applyWindowColorMode();
             }
         }
@@ -1772,13 +1808,52 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         updateShellLiveValues();
     }
 
+    private void selectDynamicRangeMode(int mode) {
+        final int normalized = HdrDisplayPolicy.normalizeDynamicRangeMode(mode);
+        if (normalized != HdrDisplayPolicy.DYNAMIC_RANGE_SDR_8BIT && !clientSupportsHevcMain10) {
+            showToast("当前设备暂不支持硬件 HEVC Main10 解码");
+            return;
+        }
+        if (normalized == HdrDisplayPolicy.DYNAMIC_RANGE_HDR10_PQ && !clientSupportsHdr10Display) {
+            showToast("当前屏幕暂不支持 HDR10 显示");
+            return;
+        }
+        final boolean established = engine != null && (
+            "streaming".equals(engine.session) || "paused".equals(engine.session)
+            || "reconfiguring".equals(engine.session) || "awaiting_first_idr".equals(engine.session));
+        if (normalized != HdrDisplayPolicy.DYNAMIC_RANGE_SDR_8BIT
+                && link.state == AccessoryLink.State.CONNECTED && established && !hostSupportsHdr10) {
+            showToast("当前电脑端版本暂不支持 10-bit / HDR");
+            return;
+        }
+        if (dynamicRangeMode == normalized) {
+            return;
+        }
+        dynamicRangeMode = normalized;
+        prefs.edit().putInt(KEY_DYNAMIC_RANGE_MODE, normalized).apply();
+        if (nativeHandle != 0L) {
+            NativeBridge.setDynamicRangeMode(nativeHandle, normalized);
+        }
+        updateShellLiveValues();
+    }
+
     private void applyWindowColorMode() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || getWindow() == null) {
             return;
         }
-        final int target = (activeColorProfile == 2)
-            ? ActivityInfo.COLOR_MODE_WIDE_COLOR_GAMUT
-            : ActivityInfo.COLOR_MODE_DEFAULT;
+        final int policyMode = HdrDisplayPolicy.resolveWindowColorMode(
+            activeColorProfile,
+            activeDynamicRange,
+            "p010".equalsIgnoreCase(activePixelFormat),
+            clientSupportsHdr10Display);
+        final int target;
+        if (policyMode == HdrDisplayPolicy.WINDOW_COLOR_MODE_HDR) {
+            target = ActivityInfo.COLOR_MODE_HDR;
+        } else if (policyMode == HdrDisplayPolicy.WINDOW_COLOR_MODE_WIDE_COLOR_GAMUT) {
+            target = ActivityInfo.COLOR_MODE_WIDE_COLOR_GAMUT;
+        } else {
+            target = ActivityInfo.COLOR_MODE_DEFAULT;
+        }
         if (getWindow().getColorMode() != target) {
             getWindow().setColorMode(target);
         }
@@ -2141,7 +2216,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 hostSupportsClipboardSync, penOnlyMode,
                 micActive, micMuted,
                 showFps, fps, rxFps, bitrateMbps,
-                activeCodec, activeResolution, dropRatePct,
+                HdrDisplayPolicy.formatCodecWithBitDepth(activeCodec, activePixelFormat, activeDynamicRange),
+                activeResolution, dropRatePct,
                 linkRttMs, decodeAvgMs, batteryLevel);
         }
     }
@@ -2355,6 +2431,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             @Override public void onSelectStreamQuality(int preset) { selectStreamQuality(preset); }
             @Override public void onSelectMaxBitrateMbps(int mbps) { selectMaxBitrateMbps(mbps); }
             @Override public void onSelectColorProfile(int mode) { selectColorProfile(mode); }
+            @Override public void onSelectDynamicRangeMode(int mode) { selectDynamicRangeMode(mode); }
             @Override public void onSelectResolution(String key) { selectResolution(key); }
 
             @Override
@@ -2910,11 +2987,19 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             preferredCodec, fps, bitrateMbps);
 
         settingsSection.setPendingReconnect(hasPendingReconnectChange());
+        final boolean sessionConnected = link.state == AccessoryLink.State.CONNECTED
+            && engine != null && ("streaming".equals(engine.session)
+                || "paused".equals(engine.session)
+                || "reconfiguring".equals(engine.session)
+                || "awaiting_first_idr".equals(engine.session));
         settingsSection.updateLiveValues(
             this, palette, activeCodec, activeResolution,
             safeAreaMode, displayOrientation, preferredCodec,
             streamQualityPreset, maxBitrateMbps,
             colorProfileMode, activeColorProfile, hostSupportsColorProfile,
+            dynamicRangeMode, activeDynamicRange, activePixelFormat,
+            clientSupportsHevcMain10, clientSupportsHdr10Display,
+            hostSupportsHdr10, hdrFallback8Bit, sessionConnected,
             preferredResolution,
             customWidth, customHeight, customResolutionError, preferredRefreshHz,
             trackpadSpeed, trackpadScrollSpeed);
@@ -2966,21 +3051,26 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             engine.workMode == 4 ? "数位板"
                 : (engine.workMode == 3 ? "镜像主屏"
                     : (engine.workMode == 2 ? "键盘与触控板" : "扩展副屏")),
-            String.format(Locale.US, "0x%04X · 镜像=%s · 画质=%s · 压感笔=%s · 画布触控=%s · 色彩=%s · 剪贴板=%s · 麦克风=%s",
+            String.format(Locale.US, "0x%04X · 镜像=%s · 画质=%s · 压感笔=%s · 画布触控=%s · 色彩=%s · HDR10=%s · 剪贴板=%s · 麦克风=%s",
                 engine.inputCapabilities,
                 engine.hostSupportsMirrorDisplay ? "支持" : "否",
                 engine.hostSupportsStreamQuality ? "支持" : "否",
                 engine.hostSupportsStylusPen ? "支持" : "否",
                 engine.hostSupportsCanvasNativeTouch ? "支持" : "否",
                 engine.hostSupportsColorProfile ? "支持" : "否",
+                engine.hostSupportsHdr10 ? "支持" : "否",
                 engine.hostSupportsClipboardSync ? "支持" : "否",
                 engine.hostSupportsMicUplink ? (micActive ? (micMuted ? "已静音" : "收音中") : "支持") : "否"),
             KeyboardLayout.trackpadBackendLabel(engine.trackpadBackend),
-            (!engine.codec.isEmpty() ? engine.codec : "未协商")
+            (!engine.codec.isEmpty()
+                ? HdrDisplayPolicy.formatCodecWithBitDepth(engine.codec, activePixelFormat, activeDynamicRange)
+                : "未协商")
                 + "（偏好：" + UiModels.codecDisplayName(engine.preferredCodec)
                 + " · " + UiModels.streamQualityDisplayName(streamQualityPreset)
                 + " / " + UiModels.maxBitrateDisplayName(maxBitrateMbps)
-                + " / " + UiModels.colorProfileDisplayName(activeColorProfile) + "）",
+                + " / " + UiModels.colorProfileDisplayName(activeColorProfile)
+                + " / " + HdrDisplayPolicy.dynamicRangeDisplayName(activeDynamicRange)
+                + (hdrFallback8Bit ? " [已回退8-bit]" : "") + "）",
             spec + "（目标：" + resTarget + " · " + targetLabel
                 + " / 屏幕 " + dispResPart + engine.displayRefreshHz + "Hz）",
             "Rx " + rxFps + " / Rd " + fps + " FPS · "
@@ -3144,7 +3234,10 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 Math.round(currentRefreshHz()), targetPortrait);
         NativeBridge.setPreferredCodec(nativeHandle, preferredCodec);
         NativeBridge.setStreamQuality(nativeHandle, streamQualityPreset, maxBitrateMbps);
+        NativeBridge.setClientHdrCapabilities(
+            nativeHandle, clientSupportsHevcMain10, clientSupportsHdr10Display, hevcHwCodecName);
         NativeBridge.setColorProfile(nativeHandle, colorProfileMode);
+        NativeBridge.setDynamicRangeMode(nativeHandle, dynamicRangeMode);
         NativeBridge.setPreferredRefreshHz(nativeHandle, preferredRefreshHz);
         syncPreferredResolutionToNative();
         syncDisplayTrackpadTuning();

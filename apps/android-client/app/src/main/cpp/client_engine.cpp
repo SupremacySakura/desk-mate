@@ -132,11 +132,20 @@ class ClientEngine::Boundary final : public deskmate::protocol::DeviceBoundary {
   deskmate::protocol::BoundaryResult prepare_stream(
       const deskmate::protocol::StreamProfile& profile,
       std::uint32_t) override {
-    if (profile.pixel_format != deskmate::protocol::PixelFormat::Nv12 ||
-        profile.resolution.width == 0 || profile.resolution.height == 0) {
+    if (profile.resolution.width == 0 || profile.resolution.height == 0) {
       return deskmate::protocol::BoundaryResult::Failed;
     }
-    return deskmate::protocol::BoundaryResult::Ok;
+    if (profile.pixel_format == deskmate::protocol::PixelFormat::Nv12) {
+      return deskmate::protocol::BoundaryResult::Ok;
+    }
+    if (profile.pixel_format == deskmate::protocol::PixelFormat::P010) {
+      if (profile.encoder == deskmate::protocol::VideoEncoder::Hevc &&
+          owner_.can_use_hardware_main10()) {
+        return deskmate::protocol::BoundaryResult::Ok;
+      }
+      return deskmate::protocol::BoundaryResult::Failed;
+    }
+    return deskmate::protocol::BoundaryResult::Failed;
   }
 
   deskmate::protocol::BoundaryResult commit_stream(
@@ -604,6 +613,50 @@ bool ClientEngine::set_color_profile(int color_mode) {
   wake_worker();
   LOGI("requested color profile mode=%d", normalized);
   return true;
+}
+
+bool ClientEngine::set_dynamic_range_mode(int dynamic_range_mode) {
+  const int normalized =
+      (dynamic_range_mode == 1 || dynamic_range_mode == 2) ? dynamic_range_mode
+                                                           : 0;
+  desired_dynamic_range_.store(normalized, std::memory_order_release);
+  pending_color_profile_.store(true, std::memory_order_release);
+  wake_worker();
+  LOGI("requested dynamic range mode=%d", normalized);
+  return true;
+}
+
+void ClientEngine::set_client_hdr_capabilities(
+    bool supports_hevc_main10, bool supports_hdr10_display,
+    const std::string& hevc_hw_codec_name) {
+  client_supports_hevc_main10_.store(supports_hevc_main10,
+                                     std::memory_order_release);
+  client_supports_hdr10_display_.store(supports_hdr10_display,
+                                       std::memory_order_release);
+  {
+    std::lock_guard lock(mutex_);
+    hevc_hw_codec_name_ = hevc_hw_codec_name;
+  }
+  LOGI("client HDR caps main10=%d hdr10_display=%d codec=%s",
+       supports_hevc_main10 ? 1 : 0, supports_hdr10_display ? 1 : 0,
+       hevc_hw_codec_name.c_str());
+}
+
+bool ClientEngine::can_use_hardware_main10() const {
+  return client_supports_hevc_main10_.load(std::memory_order_acquire) &&
+         !runtime_main10_fallback_.load(std::memory_order_acquire);
+}
+
+void ClientEngine::trigger_runtime_main10_fallback(const char* reason) {
+  const bool already =
+      runtime_main10_fallback_.exchange(true, std::memory_order_acq_rel);
+  hdr_fallback_8bit_.store(true, std::memory_order_release);
+  pending_color_profile_.store(true, std::memory_order_release);
+  wake_worker();
+  if (!already) {
+    LOGE("runtime P010 Main10 fallback latched (%s); requesting 8-bit NV12",
+         reason != nullptr ? reason : "unknown");
+  }
 }
 
 bool ClientEngine::send_input(std::uint8_t kind, std::uint8_t pointer_id,
@@ -1109,11 +1162,16 @@ bool ClientEngine::ensure_decoder() {
   }
   const int active_color_mode =
       active_color_profile_.load(std::memory_order_acquire);
-  // A renegotiation can change codec, resolution, or color profile; a decoder
-  // built for the old profile must be torn down instead of silently decoding.
+  const int active_dr = active_dynamic_range_.load(std::memory_order_acquire);
+  const bool is_10bit =
+      (profile->pixel_format == deskmate::protocol::PixelFormat::P010);
+  const int effective_decoder_dynamic_range = is_10bit ? active_dr : 0;
+  // A renegotiation can change codec, resolution, pixel format, or color/HDR
+  // profile; a decoder built for the old profile must be torn down.
   if (decoder_ != nullptr && decoder_->open() &&
       decoder_open_profile_ == profile &&
-      decoder_open_color_mode_ == active_color_mode) {
+      decoder_open_color_mode_ == active_color_mode &&
+      decoder_open_dynamic_range_ == effective_decoder_dynamic_range) {
     {
       std::lock_guard lock(mutex_);
       decoder_stream_id_ = target_stream_id;
@@ -1121,6 +1179,7 @@ bool ClientEngine::ensure_decoder() {
     surface_attached_.store(true, std::memory_order_release);
     return true;
   }
+  const bool replacing_existing = (decoder_ != nullptr);
   if (decoder_ != nullptr) {
     decoder_->close();
     decoder_.reset();
@@ -1136,6 +1195,12 @@ bool ClientEngine::ensure_decoder() {
   config.frame_rate =
       deskmate::protocol::decode_refresh_hz(profile->resolution.refresh_hz);
   config.color_mode = active_color_mode;
+  config.is_10bit = is_10bit;
+  config.dynamic_range_mode = effective_decoder_dynamic_range;
+  {
+    std::lock_guard lock(mutex_);
+    config.preferred_codec_name = hevc_hw_codec_name_;
+  }
   decoder_ = std::make_unique<VideoDecoder>(
       wake_fd_.load(std::memory_order_acquire));
   std::string error;
@@ -1147,17 +1212,26 @@ bool ClientEngine::ensure_decoder() {
     }
     decoder_.reset();
     surface_attached_.store(false, std::memory_order_release);
+    if (config.is_10bit) {
+      trigger_runtime_main10_fallback("p010_decoder_open_failed");
+    }
     return false;
   }
   decoder_opens_.fetch_add(1, std::memory_order_relaxed);
   {
     std::lock_guard lock(mutex_);
     decoder_stream_id_ = target_stream_id;
+    active_pixel_format_ = config.is_10bit ? "p010" : "nv12";
     last_error_.clear();
   }
   decoder_open_profile_ = profile;
   decoder_open_color_mode_ = active_color_mode;
+  decoder_open_dynamic_range_ = effective_decoder_dynamic_range;
   surface_attached_.store(true, std::memory_order_release);
+  if (replacing_existing && session_ != nullptr &&
+      session_->state() == deskmate::protocol::SessionState::Streaming) {
+    (void)session_->request_idr();
+  }
   return true;
 }
 
@@ -1472,20 +1546,39 @@ void ClientEngine::pump_session_step() {
   if (pending_color_profile_.load(std::memory_order_acquire) &&
       session_ != nullptr &&
       session_->state() == deskmate::protocol::SessionState::Streaming) {
+    const auto host_cap_flags =
+        session_->host_capabilities().input_capabilities;
     const bool host_supports_color =
-        (session_->host_capabilities().input_capabilities &
-         deskmate::protocol::kInputCapColorProfile) != 0;
+        (host_cap_flags & deskmate::protocol::kInputCapColorProfile) != 0;
+    const bool host_supports_hdr10 =
+        (host_cap_flags & deskmate::protocol::kInputCapHdr10) != 0;
     if (!host_supports_color) {
       pending_color_profile_.store(false, std::memory_order_release);
+      active_color_profile_.store(0, std::memory_order_release);
+      active_dynamic_range_.store(0, std::memory_order_release);
     } else {
+      int effective_dr = desired_dynamic_range_.load(std::memory_order_acquire);
+      if (!host_supports_hdr10 || !can_use_hardware_main10()) {
+        effective_dr = 0;
+      } else if (effective_dr == 2 &&
+                 !client_supports_hdr10_display_.load(
+                     std::memory_order_acquire)) {
+        effective_dr = 1;
+      }
       deskmate::protocol::ColorProfileMessage msg;
       msg.flags = 0;
       msg.color_mode = static_cast<deskmate::protocol::ColorProfileMode>(
           desired_color_profile_.load(std::memory_order_acquire));
-      msg.dynamic_range_mode = deskmate::protocol::DynamicRangeMode::Sdr8Bit;
+      msg.dynamic_range_mode =
+          static_cast<deskmate::protocol::DynamicRangeMode>(effective_dr);
+      msg = deskmate::protocol::sanitize_outgoing_color_profile(
+          msg, host_supports_hdr10);
       if (session_->send_color_profile(msg) ==
           deskmate::protocol::SessionCommandStatus::Ok) {
         pending_color_profile_.store(false, std::memory_order_release);
+        if (!host_supports_hdr10) {
+          active_dynamic_range_.store(0, std::memory_order_release);
+        }
       }
     }
   }
@@ -1604,9 +1697,18 @@ void ClientEngine::worker_main() {
     }
     last_color_profile_rev_ = 0;
     active_color_profile_.store(0, std::memory_order_release);
-    if (desired_color_profile_.load(std::memory_order_acquire) != 0) {
-      pending_color_profile_.store(true, std::memory_order_release);
+    active_dynamic_range_.store(0, std::memory_order_release);
+    hdr_fallback_8bit_.store(false, std::memory_order_release);
+    runtime_main10_fallback_.store(false, std::memory_order_release);
+    decoder_open_dynamic_range_ = 0;
+    {
+      std::lock_guard lock(mutex_);
+      active_pixel_format_.clear();
     }
+    pending_color_profile_.store(
+        desired_color_profile_.load(std::memory_order_acquire) != 0 ||
+            desired_dynamic_range_.load(std::memory_order_acquire) != 0,
+        std::memory_order_release);
 
     const bool prefer_hevc = (codec_pref != "h264");
     const std::uint16_t target_hz = static_cast<std::uint16_t>(
@@ -1634,6 +1736,21 @@ void ClientEngine::worker_main() {
     }
     if (codec_pref == "hevc") {
       config.capabilities.encoders = {deskmate::protocol::VideoEncoder::Hevc};
+    }
+    if (can_use_hardware_main10()) {
+      const int dr_mode = desired_dynamic_range_.load(std::memory_order_acquire);
+      if (dr_mode == 1 || dr_mode == 2) {
+        config.capabilities.pixel_formats = {
+            deskmate::protocol::PixelFormat::P010,
+            deskmate::protocol::PixelFormat::Nv12};
+      } else {
+        config.capabilities.pixel_formats = {
+            deskmate::protocol::PixelFormat::Nv12,
+            deskmate::protocol::PixelFormat::P010};
+      }
+    } else {
+      config.capabilities.pixel_formats = {
+          deskmate::protocol::PixelFormat::Nv12};
     }
 
     {
@@ -1764,10 +1881,33 @@ void ClientEngine::worker_main() {
       const std::uint64_t color_rev = session_->color_profile_revision();
       if (color_rev != last_color_profile_rev_) {
         last_color_profile_rev_ = color_rev;
-        const int ack_mode = static_cast<int>(session_->color_profile().color_mode);
+        const auto ack = session_->color_profile();
+        const int ack_mode = static_cast<int>(ack.color_mode);
+        const int ack_dr = static_cast<int>(ack.dynamic_range_mode);
+        const bool fallback_8bit =
+            ((ack.flags & deskmate::protocol::kColorProfileFlagFallback8Bit) != 0) ||
+            runtime_main10_fallback_.load(std::memory_order_acquire);
         active_color_profile_.store(ack_mode, std::memory_order_release);
-        if (decoder_ != nullptr && decoder_open_color_mode_ != ack_mode) {
+        active_dynamic_range_.store(ack_dr, std::memory_order_release);
+        hdr_fallback_8bit_.store(fallback_8bit, std::memory_order_release);
+        const bool open_is_10bit =
+            decoder_open_profile_.has_value() &&
+            decoder_open_profile_->pixel_format ==
+                deskmate::protocol::PixelFormat::P010;
+        const int effective_ack_dr = open_is_10bit ? ack_dr : 0;
+        if (decoder_ != nullptr &&
+            (decoder_open_color_mode_ != ack_mode ||
+             decoder_open_dynamic_range_ != effective_ack_dr)) {
           decoder_dirty_.store(true, std::memory_order_release);
+        }
+      }
+      if (decoder_ != nullptr && decoder_open_profile_.has_value() &&
+          decoder_open_profile_->pixel_format ==
+              deskmate::protocol::PixelFormat::P010 &&
+          !runtime_main10_fallback_.load(std::memory_order_acquire)) {
+        const auto st = decoder_->stats();
+        if (st.errors >= 3 && st.rendered == 0) {
+          trigger_runtime_main10_fallback("p010_decode_errors");
         }
       }
       {
@@ -2024,6 +2164,17 @@ ClientEngine::Snapshot ClientEngine::snapshot() const {
         desired_color_profile_.load(std::memory_order_acquire);
     copy.active_color_profile =
         active_color_profile_.load(std::memory_order_acquire);
+    copy.client_supports_hevc_main10 =
+        client_supports_hevc_main10_.load(std::memory_order_acquire);
+    copy.client_supports_hdr10_display =
+        client_supports_hdr10_display_.load(std::memory_order_acquire);
+    copy.dynamic_range_mode =
+        desired_dynamic_range_.load(std::memory_order_acquire);
+    copy.active_dynamic_range =
+        active_dynamic_range_.load(std::memory_order_acquire);
+    copy.active_pixel_format = active_pixel_format_;
+    copy.hdr_fallback_8bit =
+        hdr_fallback_8bit_.load(std::memory_order_acquire);
     copy.host_supports_mirror_display =
         (host_capabilities_.input_capabilities &
          deskmate::protocol::kInputCapMirrorDisplay) != 0;
@@ -2039,6 +2190,9 @@ ClientEngine::Snapshot ClientEngine::snapshot() const {
     copy.host_supports_color_profile =
         (host_capabilities_.input_capabilities &
          deskmate::protocol::kInputCapColorProfile) != 0;
+    copy.host_supports_hdr10 =
+        (host_capabilities_.input_capabilities &
+         deskmate::protocol::kInputCapHdr10) != 0;
     copy.host_supports_clipboard_sync = clipboard_sync_negotiated_;
     copy.host_supports_mic_uplink =
         (host_capabilities_.input_capabilities &

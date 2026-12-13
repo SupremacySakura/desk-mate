@@ -50,6 +50,7 @@ final class SettingsSection {
         void onSelectStreamQuality(int preset);
         void onSelectMaxBitrateMbps(int mbps);
         void onSelectColorProfile(int mode);
+        void onSelectDynamicRangeMode(int mode);
         void onSelectResolution(String key);
         void onApplyCustomResolution(String rawWidth, String rawHeight);
         void onSelectRefreshHz(int encodedHz);
@@ -98,6 +99,10 @@ final class SettingsSection {
     private View colorProfileDividerView;
     private View colorProfileSectionView;
     private TextView settingsColorProfileHintView;
+    private View dynamicRangeDividerView;
+    private View dynamicRangeSectionView;
+    private TextView settingsDynamicRangeHintView;
+    private TextView settingsDynamicRangeNoticeView;
     private TextView settingsResolutionHintView;
     private EditText customWidthInput;
     private EditText customHeightInput;
@@ -133,6 +138,7 @@ final class SettingsSection {
     private final List<TextView> bitrateOptionTitles = new ArrayList<>();
     private final List<TextView> bitrateOptionSubtitles = new ArrayList<>();
     private final List<TextView> colorProfileOptionTitles = new ArrayList<>();
+    private final List<TextView> dynamicRangeOptionTitles = new ArrayList<>();
     private final List<LinearLayout> resolutionOptionCards = new ArrayList<>();
     private final List<TextView> resolutionOptionTitles = new ArrayList<>();
     private final List<TextView> resolutionOptionSubtitles = new ArrayList<>();
@@ -146,6 +152,7 @@ final class SettingsSection {
     private String lastSelectedQualityCard;
     private String lastSelectedBitrateCard;
     private String lastSelectedColorProfileCard;
+    private String lastSelectedDynamicRangeCard;
     private String lastSelectedResolutionCard;
     private String lastSelectedRefreshCard;
 
@@ -177,6 +184,10 @@ final class SettingsSection {
         colorProfileDividerView = null;
         colorProfileSectionView = null;
         settingsColorProfileHintView = null;
+        dynamicRangeDividerView = null;
+        dynamicRangeSectionView = null;
+        settingsDynamicRangeHintView = null;
+        settingsDynamicRangeNoticeView = null;
         settingsResolutionHintView = null;
         customWidthInput = null;
         customHeightInput = null;
@@ -204,6 +215,7 @@ final class SettingsSection {
         bitrateOptionTitles.clear();
         bitrateOptionSubtitles.clear();
         colorProfileOptionTitles.clear();
+        dynamicRangeOptionTitles.clear();
         resolutionOptionCards.clear();
         resolutionOptionTitles.clear();
         resolutionOptionSubtitles.clear();
@@ -216,6 +228,7 @@ final class SettingsSection {
         lastSelectedQualityCard = null;
         lastSelectedBitrateCard = null;
         lastSelectedColorProfileCard = null;
+        lastSelectedDynamicRangeCard = null;
         lastSelectedResolutionCard = null;
         lastSelectedRefreshCard = null;
     }
@@ -675,6 +688,14 @@ final class SettingsSection {
                           int colorProfileMode,
                           int activeColorProfile,
                           boolean hostSupportsColorProfile,
+                          int dynamicRangeMode,
+                          int activeDynamicRange,
+                          String activePixelFormat,
+                          boolean clientSupportsHevcMain10,
+                          boolean clientSupportsHdr10Display,
+                          boolean hostSupportsHdr10,
+                          boolean hdrFallback8Bit,
+                          boolean sessionConnected,
                           String preferredResolution,
                           int customWidth,
                           int customHeight,
@@ -789,6 +810,63 @@ final class SettingsSection {
             for (int index = 0; index < colorProfileOptionTitles.size() && index < UiModels.COLOR_PROFILE_VALUES.length; index++) {
                 final boolean selected = normColorMode == UiModels.COLOR_PROFILE_VALUES[index];
                 final TextView seg = colorProfileOptionTitles.get(index);
+                seg.setBackground(selected
+                    ? StudioDrawables.pill(activity, palette.segThumb, Color.TRANSPARENT, 0f)
+                    : null);
+                seg.setTypeface(selected ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+                seg.setTextColor(selected ? palette.ink : palette.inkSecondary);
+            }
+        }
+        final int normDrMode = HdrDisplayPolicy.normalizeDynamicRangeMode(dynamicRangeMode);
+        final int normActiveDr = HdrDisplayPolicy.normalizeDynamicRangeMode(activeDynamicRange);
+        final boolean isP010 = "p010".equalsIgnoreCase(activePixelFormat);
+        if (settingsDynamicRangeHintView != null) {
+            UiModels.setTextIfChanged(settingsDynamicRangeHintView,
+                "当前生效：" + HdrDisplayPolicy.dynamicRangeDisplayName(normActiveDr)
+                    + (isP010 ? " · 10-bit (P010)" : " · 8-bit (NV12)"));
+        }
+        if (settingsDynamicRangeNoticeView != null) {
+            final String notice;
+            final int noticeColor;
+            if (hdrFallback8Bit) {
+                notice = "当前主机或硬件解码条件不满足 10-bit，已自动回退 8-bit";
+                noticeColor = palette.danger;
+            } else if (!clientSupportsHevcMain10) {
+                notice = "当前设备未检测到硬件 HEVC Main10 解码能力，保持 8-bit 输出";
+                noticeColor = palette.inkMuted;
+            } else if (sessionConnected && !hostSupportsHdr10) {
+                notice = "当前电脑端版本暂不支持 10-bit / HDR，请升级电脑端至 v1.21+";
+                noticeColor = palette.inkMuted;
+            } else if (HdrDisplayPolicy.shouldShowDualSupportHint(
+                    normDrMode, clientSupportsHevcMain10, hostSupportsHdr10, hdrFallback8Bit)) {
+                notice = clientSupportsHdr10Display
+                    ? "当前双端均支持 10-bit，可在此开启 10-bit SDR 或真 HDR（实时生效）"
+                    : "当前双端均支持 10-bit，可在此开启 10-bit SDR（实时生效）";
+                noticeColor = palette.accent;
+            } else if (!clientSupportsHdr10Display) {
+                notice = "当前屏幕支持 10-bit SDR，暂不支持 HDR10 PQ 显示";
+                noticeColor = palette.inkMuted;
+            } else {
+                notice = "10-bit / HDR 仅通过硬件 HEVC Main10 解码，切换时实时生效";
+                noticeColor = palette.inkMuted;
+            }
+            UiModels.setTextIfChanged(settingsDynamicRangeNoticeView, notice);
+            settingsDynamicRangeNoticeView.setTextColor(noticeColor);
+        }
+        final String drRenderKey = palette.dark + "|" + normDrMode
+            + "|" + clientSupportsHevcMain10 + "|" + clientSupportsHdr10Display
+            + "|" + sessionConnected + "|" + hostSupportsHdr10;
+        if (!drRenderKey.equals(lastSelectedDynamicRangeCard)) {
+            lastSelectedDynamicRangeCard = drRenderKey;
+            for (int index = 0; index < dynamicRangeOptionTitles.size() && index < UiModels.DYNAMIC_RANGE_VALUES.length; index++) {
+                final int val = UiModels.DYNAMIC_RANGE_VALUES[index];
+                final boolean selected = normDrMode == val;
+                final boolean enabled = HdrDisplayPolicy.isOptionEnabled(
+                    val, clientSupportsHevcMain10, clientSupportsHdr10Display,
+                    sessionConnected, hostSupportsHdr10);
+                final TextView seg = dynamicRangeOptionTitles.get(index);
+                seg.setEnabled(enabled);
+                seg.setAlpha(enabled ? 1.0f : 0.4f);
                 seg.setBackground(selected
                     ? StudioDrawables.pill(activity, palette.segThumb, Color.TRANSPARENT, 0f)
                     : null);
@@ -1439,6 +1517,66 @@ final class SettingsSection {
             compact ? ViewGroup.LayoutParams.MATCH_PARENT : UiModels.dp(activity, 420f),
             ViewGroup.LayoutParams.WRAP_CONTENT));
         card.addView(colorSection);
+
+        // 7. 10-bit / HDR 动态范围三档开关（默认关闭 8-bit，实时生效）
+        dynamicRangeDividerView = makeSettingsRowDivider(activity, palette);
+        card.addView(dynamicRangeDividerView);
+
+        final LinearLayout drSection = new LinearLayout(activity);
+        drSection.setOrientation(LinearLayout.VERTICAL);
+        drSection.setPadding(
+            UiModels.dp(activity, 16f), UiModels.dp(activity, 14f),
+            UiModels.dp(activity, 16f), UiModels.dp(activity, 16f));
+        dynamicRangeSectionView = drSection;
+
+        final TextView drTitle = new TextView(activity);
+        drTitle.setText("10-bit / HDR");
+        drTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
+        drTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        drTitle.setTextColor(palette.ink);
+        drSection.addView(drTitle, UiModels.bottomMarginLp(activity, 3f));
+
+        settingsDynamicRangeHintView = new TextView(activity);
+        settingsDynamicRangeHintView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        settingsDynamicRangeHintView.setLineSpacing(UiModels.dp(activity, 2f), 1.0f);
+        settingsDynamicRangeHintView.setTextColor(palette.inkSecondary);
+        drSection.addView(settingsDynamicRangeHintView, UiModels.bottomMarginLp(activity, 10f));
+
+        final LinearLayout drTrack = new LinearLayout(activity);
+        drTrack.setOrientation(LinearLayout.HORIZONTAL);
+        drTrack.setPadding(
+            UiModels.dp(activity, 3f), UiModels.dp(activity, 3f),
+            UiModels.dp(activity, 3f), UiModels.dp(activity, 3f));
+        drTrack.setBackground(StudioDrawables.pill(
+            activity, palette.subtle, Color.TRANSPARENT, 0f));
+        for (int index = 0; index < UiModels.DYNAMIC_RANGE_VALUES.length; index++) {
+            final int val = UiModels.DYNAMIC_RANGE_VALUES[index];
+            final TextView seg = new TextView(activity);
+            seg.setText(UiModels.DYNAMIC_RANGE_TITLES[index]);
+            seg.setTextSize(TypedValue.COMPLEX_UNIT_SP, compact ? 12f : 13f);
+            seg.setGravity(Gravity.CENTER);
+            seg.setPadding(
+                UiModels.dp(activity, 6f), UiModels.dp(activity, 7f),
+                UiModels.dp(activity, 6f), UiModels.dp(activity, 7f));
+            UiModels.attachPressScale(seg);
+            seg.setOnClickListener(v -> callbacks.onSelectDynamicRangeMode(val));
+            dynamicRangeOptionTitles.add(seg);
+            drTrack.addView(seg, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        }
+        drSection.addView(drTrack, new LinearLayout.LayoutParams(
+            compact ? ViewGroup.LayoutParams.MATCH_PARENT : UiModels.dp(activity, 420f),
+            ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        settingsDynamicRangeNoticeView = new TextView(activity);
+        settingsDynamicRangeNoticeView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        settingsDynamicRangeNoticeView.setLineSpacing(UiModels.dp(activity, 2f), 1.0f);
+        settingsDynamicRangeNoticeView.setTextColor(palette.inkMuted);
+        final LinearLayout.LayoutParams noticeLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        noticeLp.topMargin = UiModels.dp(activity, 8f);
+        drSection.addView(settingsDynamicRangeNoticeView, noticeLp);
+        card.addView(drSection);
 
         return card;
     }
