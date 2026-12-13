@@ -7,10 +7,19 @@ private func check(_ condition: Bool, _ message: String) {
   }
 }
 
-private func runShell(_ script: String) -> (status: Int32, stdout: String, stderr: String) {
+private func runShell(
+  _ script: String,
+  pathPrefix: String? = nil
+) -> (status: Int32, stdout: String, stderr: String) {
   let process = Process()
   process.executableURL = URL(fileURLWithPath: "/bin/sh")
   process.arguments = ["-c", script]
+  if let pathPrefix {
+    var env = ProcessInfo.processInfo.environment
+    let existing = env["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin"
+    env["PATH"] = "\(pathPrefix):\(existing)"
+    process.environment = env
+  }
   let outPipe = Pipe()
   let errPipe = Pipe()
   process.standardOutput = outPipe
@@ -24,6 +33,15 @@ private func runShell(_ script: String) -> (status: Int32, stdout: String, stder
   let outStr = String(data: outPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
   let errStr = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
   return (process.terminationStatus, outStr, errStr)
+}
+
+private func writeExecutable(_ url: URL, content: String) {
+  do {
+    try content.write(to: url, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
+  } catch {
+    check(false, "Failed to write executable \(url.path): \(error)")
+  }
 }
 
 private func testGeneratedInstallScriptContract() {
@@ -43,7 +61,11 @@ private func testGeneratedInstallScriptContract() {
     "HAL directory must be created as 0755 root:wheel only when missing"
   )
 
-  // 3. Driver bundle permissions `chmod -R a+rX,go-w` after `chown -R root:wheel` and before `codesign`.
+  // 3. Driver bundle xattr grouped in `{ ...; }`, and `chmod -R a+rX,go-w` after `chown -R root:wheel` and before `codesign`.
+  check(
+    cmd.contains("{ xattr -dr com.apple.quarantine '/Library/Audio/Plug-Ins/HAL/DeskMateVirtualMic.driver' 2>/dev/null || true; }"),
+    "xattr || true must be grouped inside `{ ...; }` so earlier failures are never swallowed"
+  )
   let chownRange = cmd.range(of: "chown -R root:wheel '/Library/Audio/Plug-Ins/HAL/DeskMateVirtualMic.driver'")
   let chmodRange = cmd.range(of: "chmod -R a+rX,go-w '/Library/Audio/Plug-Ins/HAL/DeskMateVirtualMic.driver'")
   let codesignRange = cmd.range(of: "codesign --force --sign - '/Library/Audio/Plug-Ins/HAL/DeskMateVirtualMic.driver'")
@@ -56,30 +78,35 @@ private func testGeneratedInstallScriptContract() {
   check(cmd.contains("install -d -m 0755 -o root -g wheel '/Library/Application Support/DeskMate'"), "Parent dir must create with 0755 root:wheel")
   check(cmd.contains("chown root:wheel '/Library/Application Support/DeskMate' && chmod 0755 '/Library/Application Support/DeskMate'"), "Existing parent dir must enforce 0755 root:wheel")
 
-  // 5. Inner VirtualMic dir (2770) & SHM file (0660) with `_coreaudiod` group and no hardcoded GID 202.
+  // 5. Inner VirtualMic dir (2770) & SHM file (0660) with `_coreaudiod` group and `%Mp%Lp` exact 4-digit mode verification.
   check(cmd.contains("chown 501:_coreaudiod '/Library/Application Support/DeskMate/VirtualMic'"), "VirtualMic dir must use ownerUid:_coreaudiod")
   check(cmd.contains("chmod 2770 '/Library/Application Support/DeskMate/VirtualMic'"), "VirtualMic dir must enforce 2770")
   check(cmd.contains("install -m 0660 -o 501 -g _coreaudiod /dev/null '/Library/Application Support/DeskMate/VirtualMic/mic_ring_v2.shm'"),
         "SHM pre-creation must use install -m 0660 -o ownerUid -g _coreaudiod")
   check(cmd.contains("chmod 0660 '/Library/Application Support/DeskMate/VirtualMic/mic_ring_v2.shm'"), "SHM must enforce 0660")
-  check(cmd.contains("test \"$(stat -f '%u %Sg %Lp' '/Library/Application Support/DeskMate/VirtualMic')\" = \"501 _coreaudiod 2770\""),
-        "End check must verify VirtualMic uid/_coreaudiod/2770")
-  check(cmd.contains("test \"$(stat -f '%l %u %Sg %Lp' '/Library/Application Support/DeskMate/VirtualMic/mic_ring_v2.shm')\" = \"1 501 _coreaudiod 660\""),
-        "End check must verify SHM nlink/uid/_coreaudiod/660")
+  check(cmd.contains("test \"$(stat -f '%u %Sg %Mp%Lp' '/Library/Application Support/DeskMate/VirtualMic')\" = \"501 _coreaudiod 2770\""),
+        "End check must verify VirtualMic uid/_coreaudiod/2770 using %Mp%Lp")
+  check(cmd.contains("test \"$(stat -f '%l %u %Sg %Mp%Lp' '/Library/Application Support/DeskMate/VirtualMic/mic_ring_v2.shm')\" = \"1 501 _coreaudiod 0660\""),
+        "End check must verify SHM nlink/uid/_coreaudiod/0660 using %Mp%Lp")
   check(!cmd.contains(" 202 "), "End check must not hardcode GID 202")
 
-  // 6. End-of-script checks for parent 755 and driver/Info.plist other read/exec bits.
-  check(cmd.contains("test \"$(stat -f '%Lp' '/Library/Application Support/DeskMate')\" = \"755\""), "End check must require parent mode 755")
+  // 6. End-of-script checks for parent 0755 (%Mp%Lp) and driver/Info.plist other read/exec bits.
+  check(cmd.contains("test \"$(stat -f '%Mp%Lp' '/Library/Application Support/DeskMate')\" = \"0755\""),
+        "End check must require parent mode 0755 using %Mp%Lp")
   check(cmd.contains("test $(( 0$(stat -f '%Lp' '/Library/Audio/Plug-Ins/HAL/DeskMateVirtualMic.driver') & 05 )) -eq 5"),
         "End check must verify driver dir other read+exec bits")
   check(cmd.contains("test $(( 0$(stat -f '%Lp' '/Library/Audio/Plug-Ins/HAL/DeskMateVirtualMic.driver/Contents/Info.plist') & 04 )) -eq 4"),
         "End check must verify Info.plist other read bit")
 
-  // 7. Legacy /tmp cleanup (non-symlink) and coreaudiod refresh preserved.
+  // 7. Legacy /tmp cleanup (non-symlink) and grouped coreaudiod refresh preserved in both install & uninstall commands.
+  let groupedRefresh = "{ launchctl kickstart -kp system/com.apple.audio.coreaudiod >/dev/null 2>&1 || killall coreaudiod >/dev/null 2>&1 || true; }"
   check(cmd.contains("/tmp/deskmate_virtual_mic_v1.shm"), "Legacy /tmp shm cleanup must be preserved")
-  check(cmd.contains("com.apple.audio.coreaudiod") && cmd.contains("killall coreaudiod"), "coreaudiod refresh must be preserved")
+  check(cmd.hasSuffix(" && \(groupedRefresh)"), "Install script coreaudiod refresh must be grouped inside `{ ...; }`")
 
-  print("PASS VirtualMicManager install script contract checks")
+  let uninstallCmd = VirtualMicManager.buildUninstallShellCommand()
+  check(uninstallCmd.hasSuffix(" && \(groupedRefresh)"), "Uninstall script coreaudiod refresh must be grouped inside `{ ...; }`")
+
+  print("PASS VirtualMicManager install/uninstall script contract checks")
 }
 
 private func testTempDirPermissionsWithoutSudo() {
@@ -110,7 +137,8 @@ private func testTempDirPermissionsWithoutSudo() {
   }
 
   // Execute the exact non-privileged permission logic (`umask 022`, driver `chmod -R a+rX,go-w`,
-  // parent `chmod 0755`, subshell `(umask 007 && ...)` for VirtualMic `2770` and shm `0660`).
+  // parent `chmod 0755`, subshell `(umask 007 && ...)` for VirtualMic `2770` and shm `0660`),
+  // using BSD `stat -f '%Mp%Lp'` to verify exact 4-digit octal modes including setgid `2770`.
   let script = """
   set -e; umask 022;
   mkdir -p '\(halDir.path)' && chmod 0755 '\(halDir.path)';
@@ -122,14 +150,15 @@ private func testTempDirPermissionsWithoutSudo() {
   (umask 007 && {
     if [ -L '\(shmDir.path)' ] || { [ -e '\(shmDir.path)' ] && [ ! -d '\(shmDir.path)' ]; }; then exit 22; fi;
     mkdir -p '\(shmDir.path)';
+    chgrp "$(id -gn)" '\(shmDir.path)';
     chmod 2770 '\(shmDir.path)';
     if [ -L '\(shmFile.path)' ] || { [ -e '\(shmFile.path)' ] && [ ! -f '\(shmFile.path)' ]; }; then exit 23; fi;
     if [ ! -e '\(shmFile.path)' ]; then install -m 0660 /dev/null '\(shmFile.path)'; fi;
     chmod 0660 '\(shmFile.path)';
   });
-  P_MODE=$(stat -f '%Lp' '\(parentDir.path)'); [ "$P_MODE" = "755" ];
-  V_MODE=$(stat -f '%Lp' '\(shmDir.path)'); [ "$V_MODE" = "2770" ] || [ "$V_MODE" = "770" ];
-  S_MODE=$(stat -f '%Lp' '\(shmFile.path)'); [ "$S_MODE" = "660" ];
+  P_MODE=$(stat -f '%Mp%Lp' '\(parentDir.path)'); [ "$P_MODE" = "0755" ];
+  V_MODE=$(stat -f '%Mp%Lp' '\(shmDir.path)'); [ "$V_MODE" = "2770" ];
+  S_MODE=$(stat -f '%Mp%Lp' '\(shmFile.path)'); [ "$S_MODE" = "0660" ];
   D_MODE=$(stat -f '%Lp' '\(dstDriver.path)'); [ $(( 0$D_MODE & 05 )) -eq 5 ];
   I_MODE=$(stat -f '%Lp' '\(dstDriver.path)/Contents/Info.plist'); [ $(( 0$I_MODE & 04 )) -eq 4 ];
   B_MODE=$(stat -f '%Lp' '\(dstDriver.path)/Contents/MacOS/DeskMateVirtualMic'); [ $(( 0$B_MODE & 05 )) -eq 5 ];
@@ -138,13 +167,111 @@ private func testTempDirPermissionsWithoutSudo() {
   """
   let res = runShell(script)
   check(res.status == 0, "Non-sudo temp dir permission simulation failed (status=\(res.status)): \(res.stderr)")
-  print("PASS VirtualMicManager non-sudo temp-dir permission verification")
+  print("PASS VirtualMicManager non-sudo temp-dir permission verification (%Mp%Lp exact 0755/2770/0660)")
+}
+
+private func testFailurePathsNeverSwallowErrorsOrRestartCoreAudio() {
+  let tmpBase = URL(fileURLWithPath: NSTemporaryDirectory())
+    .appendingPathComponent("dm_vmic_fail_test_\(UUID().uuidString)")
+  let fm = FileManager.default
+  let lockedParent = tmpBase.appendingPathComponent("locked_hal")
+  defer {
+    try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: lockedParent.path)
+    try? fm.removeItem(at: tmpBase)
+  }
+
+  let shimBin = tmpBase.appendingPathComponent("shim_bin")
+  let marker = tmpBase.appendingPathComponent("coreaudiod_restarted.marker")
+  let halDir = tmpBase.appendingPathComponent("HAL")
+  let dstDriver = halDir.appendingPathComponent("DeskMateVirtualMic.driver")
+  let parentDir = tmpBase.appendingPathComponent("AppSupport/DeskMate")
+  let shmDir = parentDir.appendingPathComponent("VirtualMic")
+  let shmFile = shmDir.appendingPathComponent("mic_ring_v2.shm")
+  let legacyFile = tmpBase.appendingPathComponent("legacy_v1.shm")
+
+  do {
+    try fm.createDirectory(at: shimBin, withIntermediateDirectories: true)
+    try fm.createDirectory(at: halDir, withIntermediateDirectories: true)
+  } catch {
+    check(false, "Failed to create failure test dirs: \(error)")
+  }
+
+  // Intercept `launchctl` and `killall` so any accidental coreaudiod restart is immediately caught.
+  let restartShim = "#!/bin/sh\necho \"$0 $*\" >> '\(marker.path)'\nexit 0\n"
+  writeExecutable(shimBin.appendingPathComponent("launchctl"), content: restartShim)
+  writeExecutable(shimBin.appendingPathComponent("killall"), content: restartShim)
+  // No-op shims for `chown` and `codesign` so Case B advances past driver copy to the symlink `parentDir` check without sudo.
+  let noopShim = "#!/bin/sh\nexit 0\n"
+  writeExecutable(shimBin.appendingPathComponent("chown"), content: noopShim)
+  writeExecutable(shimBin.appendingPathComponent("codesign"), content: noopShim)
+
+  // Case A: Non-existent sourcePath -> `cp -R` fails -> script MUST return non-zero and MUST NOT run `launchctl`/`killall`.
+  let missingSrcCmd = VirtualMicManager.buildInstallShellCommand(
+    sourcePath: tmpBase.appendingPathComponent("missing.driver").path,
+    ownerUid: getuid(),
+    halDir: halDir.path,
+    installedDriverPath: dstDriver.path,
+    parentDir: parentDir.path,
+    shmDir: shmDir.path,
+    shmPath: shmFile.path,
+    legacyShmPath: legacyFile.path
+  )
+  let resA = runShell(missingSrcCmd, pathPrefix: shimBin.path)
+  check(resA.status != 0, "Install command with missing sourcePath must exit non-zero (got 0)")
+  check(!fm.fileExists(atPath: marker.path), "Install failure (missing source) must NOT invoke launchctl/killall")
+
+  // Case B: Symlink at `parentDir` -> script reaches symlink rejection (`exit 1`) -> MUST exit non-zero and MUST NOT run `launchctl`/`killall`.
+  let srcDriver = tmpBase.appendingPathComponent("src/DeskMateVirtualMic.driver")
+  let symlinkTarget = tmpBase.appendingPathComponent("evil_target")
+  do {
+    try fm.createDirectory(at: srcDriver.appendingPathComponent("Contents/MacOS"), withIntermediateDirectories: true)
+    try "<plist/>".write(to: srcDriver.appendingPathComponent("Contents/Info.plist"), atomically: true, encoding: .utf8)
+    try fm.createDirectory(at: symlinkTarget, withIntermediateDirectories: true)
+    try fm.createDirectory(at: parentDir.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try fm.createSymbolicLink(atPath: parentDir.path, withDestinationPath: symlinkTarget.path)
+  } catch {
+    check(false, "Failed to set up symlink parentDir case: \(error)")
+  }
+  let symlinkParentCmd = VirtualMicManager.buildInstallShellCommand(
+    sourcePath: srcDriver.path,
+    ownerUid: getuid(),
+    halDir: halDir.path,
+    installedDriverPath: dstDriver.path,
+    parentDir: parentDir.path,
+    shmDir: shmDir.path,
+    shmPath: shmFile.path,
+    legacyShmPath: legacyFile.path
+  )
+  let resB = runShell(symlinkParentCmd, pathPrefix: shimBin.path)
+  check(resB.status != 0, "Install command with symlink parentDir must exit non-zero (got 0)")
+  check(!fm.fileExists(atPath: marker.path), "Install failure (symlink parentDir) must NOT invoke launchctl/killall")
+
+  // Case C: Uninstall failure (`rm -rf` blocked by read-only parent dir) -> MUST exit non-zero and MUST NOT run `launchctl`/`killall`.
+  let lockedDriver = lockedParent.appendingPathComponent("DeskMateVirtualMic.driver")
+  do {
+    try fm.createDirectory(at: lockedDriver, withIntermediateDirectories: true)
+    try fm.setAttributes([.posixPermissions: 0o555], ofItemAtPath: lockedParent.path)
+  } catch {
+    check(false, "Failed to set up locked uninstall case: \(error)")
+  }
+  let failUninstallCmd = VirtualMicManager.buildUninstallShellCommand(
+    installedDriverPath: lockedDriver.path,
+    shmDir: shmDir.path,
+    shmPath: shmFile.path,
+    legacyShmPath: legacyFile.path
+  )
+  let resC = runShell(failUninstallCmd, pathPrefix: shimBin.path)
+  check(resC.status != 0, "Uninstall command with failing rm -rf must exit non-zero (got 0)")
+  check(!fm.fileExists(atPath: marker.path), "Uninstall failure must NOT invoke launchctl/killall")
+
+  print("PASS VirtualMicManager failure paths return non-zero and never restart coreaudiod")
 }
 
 @main
 private enum VirtualMicInstallTest {
   static func main() {
     testGeneratedInstallScriptContract()
+    testFailurePathsNeverSwallowErrorsOrRestartCoreAudio()
     testTempDirPermissionsWithoutSudo()
   }
 }

@@ -77,7 +77,7 @@ enum VirtualMicManager {
             "if [ ! -d \(escapedHalDir) ]; then install -d -m 0755 -o root -g wheel \(escapedHalDir); fi",
             "rm -rf \(escapedDst)",
             "cp -R \(escapedSrc) \(escapedDst)",
-            "xattr -dr com.apple.quarantine \(escapedDst) 2>/dev/null || true",
+            "{ xattr -dr com.apple.quarantine \(escapedDst) 2>/dev/null || true; }",
             "chown -R root:wheel \(escapedDst)",
             "chmod -R a+rX,go-w \(escapedDst)",
             "codesign --force --sign - \(escapedDst)",
@@ -85,13 +85,32 @@ enum VirtualMicManager {
             "if [ ! -d \(escapedParentDir) ]; then install -d -m 0755 -o root -g wheel \(escapedParentDir); else chown root:wheel \(escapedParentDir) && chmod 0755 \(escapedParentDir); fi",
             "if [ -L \(escapedShmDir) ] || ( [ -e \(escapedShmDir) ] && [ ! -d \(escapedShmDir) ] ); then echo 'Refusing symlink IPC directory' >&2; exit 1; fi",
             "(\(ipcTightSubshell))",
-            "test ! -L \(escapedParentDir) && test -d \(escapedParentDir) && test \"$(stat -f '%Lp' \(escapedParentDir))\" = \"755\"",
-            "test ! -L \(escapedShmDir) && test -d \(escapedShmDir) && test \"$(stat -f '%u %Sg %Lp' \(escapedShmDir))\" = \"\(ownerUid) _coreaudiod 2770\"",
-            "test ! -L \(escapedShm) && test -f \(escapedShm) && test \"$(stat -f '%l %u %Sg %Lp' \(escapedShm))\" = \"1 \(ownerUid) _coreaudiod 660\"",
+            "test ! -L \(escapedParentDir) && test -d \(escapedParentDir) && test \"$(stat -f '%Mp%Lp' \(escapedParentDir))\" = \"0755\"",
+            "test ! -L \(escapedShmDir) && test -d \(escapedShmDir) && test \"$(stat -f '%u %Sg %Mp%Lp' \(escapedShmDir))\" = \"\(ownerUid) _coreaudiod 2770\"",
+            "test ! -L \(escapedShm) && test -f \(escapedShm) && test \"$(stat -f '%l %u %Sg %Mp%Lp' \(escapedShm))\" = \"1 \(ownerUid) _coreaudiod 0660\"",
             "test -d \(escapedDst) && test $(( 0$(stat -f '%Lp' \(escapedDst)) & 05 )) -eq 5",
             "test -f \(escapedDstPlist) && test $(( 0$(stat -f '%Lp' \(escapedDstPlist)) & 04 )) -eq 4",
             "if [ ! -L \(escapedLegacyShm) ] && [ -f \(escapedLegacyShm) ]; then rm -f \(escapedLegacyShm); fi",
-            "launchctl kickstart -kp system/com.apple.audio.coreaudiod >/dev/null 2>&1 || killall coreaudiod >/dev/null 2>&1 || true"
+            "{ launchctl kickstart -kp system/com.apple.audio.coreaudiod >/dev/null 2>&1 || killall coreaudiod >/dev/null 2>&1 || true; }"
+        ].joined(separator: " && ")
+    }
+
+    static func buildUninstallShellCommand(
+        installedDriverPath: String = installedDriverPath,
+        shmDir: String = shmDir,
+        shmPath: String = shmPath,
+        legacyShmPath: String = legacyShmPath
+    ) -> String {
+        let escapedDst = shellEscape(installedDriverPath)
+        let escapedShmDir = shellEscape(shmDir)
+        let escapedShm = shellEscape(shmPath)
+        let escapedLegacyShm = shellEscape(legacyShmPath)
+        return [
+            "rm -rf \(escapedDst)",
+            "if [ ! -L \(escapedShm) ] && [ -f \(escapedShm) ]; then rm -f \(escapedShm); fi",
+            "if [ ! -L \(escapedShmDir) ] && [ -d \(escapedShmDir) ]; then rmdir \(escapedShmDir) 2>/dev/null || true; fi",
+            "if [ ! -L \(escapedLegacyShm) ] && [ -f \(escapedLegacyShm) ]; then rm -f \(escapedLegacyShm); fi",
+            "{ launchctl kickstart -kp system/com.apple.audio.coreaudiod >/dev/null 2>&1 || killall coreaudiod >/dev/null 2>&1 || true; }"
         ].joined(separator: " && ")
     }
 
@@ -107,18 +126,7 @@ enum VirtualMicManager {
     }
 
     static func uninstallDriver(completion: @escaping (Result<Void, Error>) -> Void) {
-        let escapedDst = shellEscape(installedDriverPath)
-        let escapedShmDir = shellEscape(shmDir)
-        let escapedShm = shellEscape(shmPath)
-        let escapedLegacyShm = shellEscape(legacyShmPath)
-        let shellCommand = [
-            "rm -rf \(escapedDst)",
-            "if [ ! -L \(escapedShm) ] && [ -f \(escapedShm) ]; then rm -f \(escapedShm); fi",
-            "if [ ! -L \(escapedShmDir) ] && [ -d \(escapedShmDir) ]; then rmdir \(escapedShmDir) 2>/dev/null || true; fi",
-            "if [ ! -L \(escapedLegacyShm) ] && [ -f \(escapedLegacyShm) ]; then rm -f \(escapedLegacyShm); fi",
-            "launchctl kickstart -kp system/com.apple.audio.coreaudiod >/dev/null 2>&1 || killall coreaudiod >/dev/null 2>&1 || true"
-        ].joined(separator: " && ")
-
+        let shellCommand = buildUninstallShellCommand()
         runPrivilegedShell(shellCommand, prompt: "卸载「桌伴副屏麦克风 (DeskMate Mic)」音频插件", completion: completion)
     }
 
