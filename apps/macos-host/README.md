@@ -15,7 +15,7 @@ cd apps/macos-host
 make app      # 生成 build/桌伴副屏.app
 make libusb   # 可选：按 MIN_MACOS_VERSION ?= 15.0 编译独立 libusb 并缓存到 build/
 make dmg      # 自动校验/补编 <= 15.0 兼容 libusb，生成并签名 .dmg/.zip 到 dist/macos/
-make test     # 打包/参数/minos/链接/脱敏契约检查、usb-byte-io-test 与 trackpad-keyboard-test
+make test     # 打包/参数/minos/链接/脱敏契约检查、usb-byte-io-test、trackpad-keyboard-test 与 idle-frame-pacer-test
 ```
 
 依赖：Xcode 命令行工具、`libusb`（`brew install libusb`，优先复用已缓存的
@@ -75,7 +75,7 @@ open ./build/桌伴副屏.app
 3. 握手：`CLIENT_HELLO → STREAM_PREPARE（向后兼容 13 字节扩展回传 MacOS / NativeVirtualHID 或 QuartzCompatible / 输入能力位） → STREAM_READY → STREAM_COMMIT →
    STREAM_COMMITTED`，之后才发送首个 IDR；流式期间支持 `SET_WORK_MODE (0x0C)` 在不断开 USB 链路与不销毁虚拟屏的前提下热切换「扩展副屏」与「键盘与触控板」模式（切入键鼠模式暂停采集推流，切回立即强制首帧 IDR）。
 4. 采集回调的每帧经 VideoToolbox 编码为 Annex-B（关键帧前拼 VPS/SPS/PPS），
-   通过 `send_video_frame()` 入调度器。
+   通过 `send_video_frame()` 入调度器；当 ScreenCaptureKit 画面静止/不活跃超过初始宽限期（`1.25 / idleFps`）后，默认常开的 `IdleFramePacer` 会按 `min(60, frameRate)` Hz 自动补帧（采用 Copy-on-Idle 首次深拷贝 NV12 IOSurface 快照并保留 Display P3 / BT.709 色彩附件，归还 `SCStream` 帧池且维持严格单调 PTS 与静止期 IDR 响应），避免掉到 0 FPS。
 5. 设备回传的 `Input` 消息经 `take_input_events()` 取出：副屏触控按 `CGEvent` / `DMVirtualHID` 注入到该显示器的 bounds；带有 `kInputFlagTrackpadSurface` 标识的独立触控板帧与 `InputKind::Key` 键盘帧经 `TrackpadKeyboardInjector.swift` 处理（具 Virtual HID 权限时直通 `DMVirtualHID` 原生妙控板管线，否则降级至 `QuartzTrackpadSurfaceState` 提供 One-Euro 滤波、分段 S 曲线、120 Hz `CGMomentumScrollPhase` 惯性滚动、落指即刹、三指手势与轻拍/拖拽；`HidUsageKeyMap` 映射全量 USB HID Page `0x07` 与 Consumer Page `0x0C` 媒体键，支持修饰键快照自愈与 `ReleaseAll` 防卡键）。
 
 握手阶段给 20 秒（首次接 AOA 时平板会弹「允许访问 USB 配件」，2 秒的协议默认值
