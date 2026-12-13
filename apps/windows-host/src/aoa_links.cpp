@@ -285,7 +285,7 @@ void SessionLink::send_color_profile_ack(
   deskmate::protocol::ColorProfileMessage msg{};
   msg.flags = deskmate::protocol::kColorProfileFlagAck;
   msg.color_mode = effective_mode;
-  msg.reserved = 0;
+  msg.dynamic_range_mode = deskmate::protocol::DynamicRangeMode::Sdr8Bit;
   (void)session_->send_color_profile(msg);
 }
 

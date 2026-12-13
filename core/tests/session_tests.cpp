@@ -4929,7 +4929,8 @@ void test_v120_capability_advertisement_color_profile_and_mic_control_over_sessi
   ColorProfileMessage req{};
   req.flags = 0;
   req.color_mode = ColorProfileMode::DisplayP3;
-  req.reserved = 0x09;
+  req.dynamic_range_mode =
+      static_cast<deskmate::protocol::DynamicRangeMode>(0x09);
   CHECK_EQ(static_cast<int>(pair.device.send_color_profile(req)),
            static_cast<int>(SessionCommandStatus::Ok));
   for (int i = 0; i < 4; ++i) {
@@ -4940,7 +4941,8 @@ void test_v120_capability_advertisement_color_profile_and_mic_control_over_sessi
   CHECK(!pair.device.is_terminal());
   CHECK_EQ(pair.host.color_profile_revision(), 1U);
   CHECK(pair.host.color_profile().color_mode == ColorProfileMode::DisplayP3);
-  CHECK_EQ(pair.host.color_profile().reserved, 0x09U);
+  CHECK_EQ(static_cast<std::uint8_t>(pair.host.color_profile().dynamic_range_mode),
+           0x09U);
   const auto host_cp_msgs = pair.host.take_color_profile_messages();
   CHECK_EQ(host_cp_msgs.size(), 1U);
   CHECK(host_cp_msgs[0] == req);
@@ -4952,7 +4954,7 @@ void test_v120_capability_advertisement_color_profile_and_mic_control_over_sessi
       deskmate::protocol::kColorProfileFlagAck |
       deskmate::protocol::kColorProfileFlagFallback8Bit);
   ack.color_mode = ColorProfileMode::StandardSrgb;
-  ack.reserved = 0x02;
+  ack.dynamic_range_mode = deskmate::protocol::DynamicRangeMode::Hdr10Pq;
   CHECK_EQ(static_cast<int>(pair.host.send_color_profile(ack)),
            static_cast<int>(SessionCommandStatus::Ok));
   for (int i = 0; i < 4; ++i) {
@@ -4963,7 +4965,8 @@ void test_v120_capability_advertisement_color_profile_and_mic_control_over_sessi
   CHECK(pair.device.color_profile().color_mode == ColorProfileMode::StandardSrgb);
   CHECK_EQ(pair.device.color_profile().flags,
            deskmate::protocol::kColorProfileFlagFallback8Bit);
-  CHECK_EQ(pair.device.color_profile().reserved, 0x02U);
+  CHECK(pair.device.color_profile().dynamic_range_mode ==
+        deskmate::protocol::DynamicRangeMode::Hdr10Pq);
   const auto dev_cp_msgs = pair.device.take_color_profile_messages();
   CHECK_EQ(dev_cp_msgs.size(), 1U);
   CHECK(dev_cp_msgs[0] == ack);
@@ -5238,7 +5241,8 @@ void test_uplink_audio_and_v120_controls_drain_on_disconnect_pause_and_reconnect
     CHECK_EQ(static_cast<int>(pair.device.send_uplink_audio_frame(f, 1234ULL)),
              static_cast<int>(AudioSendStatus::Sent));
     CHECK_EQ(static_cast<int>(pair.device.send_color_profile(
-                 ColorProfileMessage{0, ColorProfileMode::DisplayP3, 0})),
+                 ColorProfileMessage{0, ColorProfileMode::DisplayP3,
+                                     deskmate::protocol::DynamicRangeMode::Sdr8Bit})),
              static_cast<int>(SessionCommandStatus::Ok));
     CHECK_EQ(static_cast<int>(pair.device.send_mic_control(
                  MicControlMessage{MicControlCommand::Start, 0, 1, 48000})),
@@ -5388,6 +5392,318 @@ void test_v120_legacy_peer_downgrade_compatibility() {
     CHECK(controls[0].opcode == ControlOpcode::StreamPrepare);
     CHECK_EQ(controls[0].body.size(), 9U);
   }
+}
+
+void test_hdr10_p010_encoder_compatibility_and_effective_dynamic_range() {
+  using deskmate::protocol::DynamicRangeMode;
+  using deskmate::protocol::effective_dynamic_range_mode;
+  using deskmate::protocol::is_pixel_format_compatible_with_encoder;
+  using deskmate::protocol::is_stream_profile_compatible;
+
+  CHECK(is_pixel_format_compatible_with_encoder(VideoEncoder::Hevc,
+                                                PixelFormat::P010));
+  CHECK(is_pixel_format_compatible_with_encoder(VideoEncoder::Hevc,
+                                                PixelFormat::Nv12));
+  CHECK(is_pixel_format_compatible_with_encoder(VideoEncoder::Hevc,
+                                                PixelFormat::Bgra8));
+  CHECK(!is_pixel_format_compatible_with_encoder(VideoEncoder::H264,
+                                                 PixelFormat::P010));
+  CHECK(is_pixel_format_compatible_with_encoder(VideoEncoder::H264,
+                                                PixelFormat::Nv12));
+  CHECK(is_pixel_format_compatible_with_encoder(VideoEncoder::H264,
+                                                PixelFormat::Bgra8));
+
+  CHECK(is_stream_profile_compatible(
+      StreamProfile{VideoEncoder::Hevc, PixelFormat::P010, {1920, 1200, 60}}));
+  CHECK(!is_stream_profile_compatible(
+      StreamProfile{VideoEncoder::H264, PixelFormat::P010, {1920, 1200, 60}}));
+
+  // Sdr8Bit never flags fallback.
+  {
+    const auto res = effective_dynamic_range_mode(
+        DynamicRangeMode::Sdr8Bit, false, VideoEncoder::H264, PixelFormat::Nv12);
+    CHECK(res.mode == DynamicRangeMode::Sdr8Bit);
+    CHECK(!res.fallback_8bit);
+  }
+  // Requesting Hdr10Pq/Sdr10Bit without peer kInputCapHdr10 falls back to Sdr8Bit.
+  {
+    const auto res = effective_dynamic_range_mode(
+        DynamicRangeMode::Hdr10Pq, false, VideoEncoder::Hevc, PixelFormat::P010);
+    CHECK(res.mode == DynamicRangeMode::Sdr8Bit);
+    CHECK(res.fallback_8bit);
+  }
+  // Requesting Hdr10Pq/Sdr10Bit on H264 or Nv12 falls back to Sdr8Bit + fallback flag.
+  {
+    const auto on_h264 = effective_dynamic_range_mode(
+        DynamicRangeMode::Hdr10Pq, true, VideoEncoder::H264, PixelFormat::Nv12);
+    CHECK(on_h264.mode == DynamicRangeMode::Sdr8Bit);
+    CHECK(on_h264.fallback_8bit);
+
+    const auto on_nv12 = effective_dynamic_range_mode(
+        DynamicRangeMode::Sdr10Bit, true, VideoEncoder::Hevc, PixelFormat::Nv12);
+    CHECK(on_nv12.mode == DynamicRangeMode::Sdr8Bit);
+    CHECK(on_nv12.fallback_8bit);
+  }
+  // Active HEVC + P010 with peer kInputCapHdr10 preserves Sdr10Bit / Hdr10Pq.
+  {
+    const auto sdr10 = effective_dynamic_range_mode(
+        DynamicRangeMode::Sdr10Bit, true, VideoEncoder::Hevc, PixelFormat::P010);
+    CHECK(sdr10.mode == DynamicRangeMode::Sdr10Bit);
+    CHECK(!sdr10.fallback_8bit);
+
+    const auto hdr10 = effective_dynamic_range_mode(
+        DynamicRangeMode::Hdr10Pq, true, VideoEncoder::Hevc, PixelFormat::P010);
+    CHECK(hdr10.mode == DynamicRangeMode::Hdr10Pq);
+    CHECK(!hdr10.fallback_8bit);
+  }
+}
+
+void test_p010_hevc_linked_negotiation_and_fallbacks() {
+  // 1. Both HEVC + client {P010, Nv12} + host {P010, Nv12} -> (Hevc, P010) + first IDR.
+  {
+    HostSessionConfig host_cfg = default_host_config();
+    host_cfg.capabilities = CapabilitySet{
+        {VideoEncoder::Hevc, VideoEncoder::H264},
+        {PixelFormat::P010, PixelFormat::Nv12},
+        {{1920, 1200, 60}},
+    };
+    DeviceSessionConfig dev_cfg = default_device_config();
+    dev_cfg.capabilities = CapabilitySet{
+        {VideoEncoder::Hevc, VideoEncoder::H264},
+        {PixelFormat::P010, PixelFormat::Nv12},
+        {{1920, 1200, 60}},
+    };
+    SessionPair pair(host_cfg, dev_cfg);
+    drive_to_streaming_with_first_idr(pair);
+    CHECK_EQ(static_cast<int>(pair.host.negotiated_stream()->profile.encoder),
+             static_cast<int>(VideoEncoder::Hevc));
+    CHECK_EQ(static_cast<int>(pair.host.negotiated_stream()->profile.pixel_format),
+             static_cast<int>(PixelFormat::P010));
+    CHECK_EQ(static_cast<int>(pair.device.negotiated_stream()->profile.pixel_format),
+             static_cast<int>(PixelFormat::P010));
+  }
+
+  // 2. Host {P010, Nv12}, client prefers 8-bit ({Nv12, P010} or {Nv12}) -> (Hevc, Nv12).
+  for (const std::vector<PixelFormat>& client_formats :
+       {std::vector<PixelFormat>{PixelFormat::Nv12, PixelFormat::P010},
+        std::vector<PixelFormat>{PixelFormat::Nv12}}) {
+    HostSessionConfig host_cfg = default_host_config();
+    host_cfg.capabilities = CapabilitySet{
+        {VideoEncoder::Hevc, VideoEncoder::H264},
+        {PixelFormat::P010, PixelFormat::Nv12},
+        {{1920, 1200, 60}},
+    };
+    DeviceSessionConfig dev_cfg = default_device_config();
+    dev_cfg.capabilities = CapabilitySet{
+        {VideoEncoder::Hevc, VideoEncoder::H264},
+        client_formats,
+        {{1920, 1200, 60}},
+    };
+    SessionPair pair(host_cfg, dev_cfg);
+    drive_to_streaming_with_first_idr(pair);
+    CHECK_EQ(static_cast<int>(pair.host.negotiated_stream()->profile.encoder),
+             static_cast<int>(VideoEncoder::Hevc));
+    CHECK_EQ(static_cast<int>(pair.host.negotiated_stream()->profile.pixel_format),
+             static_cast<int>(PixelFormat::Nv12));
+  }
+
+  // 3. Common encoder only H264, both have {P010, Nv12} -> skip P010, select (H264, Nv12).
+  {
+    HostSessionConfig host_cfg = default_host_config();
+    host_cfg.capabilities = CapabilitySet{
+        {VideoEncoder::H264},
+        {PixelFormat::P010, PixelFormat::Nv12},
+        {{1920, 1200, 60}},
+    };
+    DeviceSessionConfig dev_cfg = default_device_config();
+    dev_cfg.capabilities = CapabilitySet{
+        {VideoEncoder::Hevc, VideoEncoder::H264},
+        {PixelFormat::P010, PixelFormat::Nv12},
+        {{1920, 1200, 60}},
+    };
+    SessionPair pair(host_cfg, dev_cfg);
+    drive_to_streaming_with_first_idr(pair);
+    CHECK_EQ(static_cast<int>(pair.host.negotiated_stream()->profile.encoder),
+             static_cast<int>(VideoEncoder::H264));
+    CHECK_EQ(static_cast<int>(pair.host.negotiated_stream()->profile.pixel_format),
+             static_cast<int>(PixelFormat::Nv12));
+  }
+
+  // 4. Common encoder only H264 and pixel format intersection only {P010} -> NoCommonCapabilities.
+  {
+    HostSessionConfig host_cfg = default_host_config();
+    host_cfg.capabilities = CapabilitySet{
+        {VideoEncoder::H264},
+        {PixelFormat::P010},
+        {{1920, 1200, 60}},
+    };
+    DeviceSessionConfig dev_cfg = default_device_config();
+    dev_cfg.capabilities = CapabilitySet{
+        {VideoEncoder::H264},
+        {PixelFormat::P010},
+        {{1920, 1200, 60}},
+    };
+    SessionPair pair(host_cfg, dev_cfg);
+    pair.start();
+    pair.device.pump();
+    pair.host.pump();
+    CHECK_EQ(static_cast<int>(pair.host.state()),
+             static_cast<int>(SessionState::Failed));
+    CHECK(pair.host.failure().has_value());
+    CHECK_EQ(static_cast<int>(*pair.host.failure()),
+             static_cast<int>(SessionFailure::NoCommonCapabilities));
+    pair.device.pump();
+    CHECK_EQ(static_cast<int>(pair.device.state()),
+             static_cast<int>(SessionState::Failed));
+    CHECK(pair.device.failure().has_value());
+    CHECK_EQ(static_cast<int>(*pair.device.failure()),
+             static_cast<int>(SessionFailure::NoCommonCapabilities));
+  }
+
+  // 5. Host encoders = {H264, Hevc}, pixel format intersection only {P010} -> skip H264, pick (Hevc, P010).
+  {
+    HostSessionConfig host_cfg = default_host_config();
+    host_cfg.capabilities = CapabilitySet{
+        {VideoEncoder::H264, VideoEncoder::Hevc},
+        {PixelFormat::P010},
+        {{1920, 1200, 60}},
+    };
+    DeviceSessionConfig dev_cfg = default_device_config();
+    dev_cfg.capabilities = CapabilitySet{
+        {VideoEncoder::H264, VideoEncoder::Hevc},
+        {PixelFormat::P010},
+        {{1920, 1200, 60}},
+    };
+    SessionPair pair(host_cfg, dev_cfg);
+    drive_to_streaming_with_first_idr(pair);
+    CHECK_EQ(static_cast<int>(pair.host.negotiated_stream()->profile.encoder),
+             static_cast<int>(VideoEncoder::Hevc));
+    CHECK_EQ(static_cast<int>(pair.host.negotiated_stream()->profile.pixel_format),
+             static_cast<int>(PixelFormat::P010));
+  }
+}
+
+void test_stream_profile_codec_and_reconfigure_enforce_p010_hevc_constraint() {
+  // encode_stream_profile & decode_stream_profile reject (H264, P010).
+  const StreamProfile illegal_profile{
+      VideoEncoder::H264, PixelFormat::P010, DisplayResolution{1920, 1200, 60}};
+  CHECK(!deskmate::protocol::encode_stream_profile(illegal_profile));
+  const std::vector<std::uint8_t> raw_illegal_wire{
+      1, 1, 2, 0x80, 0x07, 0xB0, 0x04, 0x3C, 0x00};
+  CHECK(!deskmate::protocol::decode_stream_profile(raw_illegal_wire));
+
+  // Same-link hot reconfigure rejects (H264, P010) and succeeds for (Hevc, Nv12) <-> (Hevc, P010).
+  HostSessionConfig host_cfg = default_host_config();
+  host_cfg.capabilities = CapabilitySet{
+      {VideoEncoder::Hevc, VideoEncoder::H264},
+      {PixelFormat::P010, PixelFormat::Nv12},
+      {{1920, 1200, 60}},
+  };
+  DeviceSessionConfig dev_cfg = default_device_config();
+  dev_cfg.capabilities = CapabilitySet{
+      {VideoEncoder::Hevc, VideoEncoder::H264},
+      {PixelFormat::Nv12, PixelFormat::P010},
+      {{1920, 1200, 60}},
+  };
+  SessionPair pair(host_cfg, dev_cfg);
+  drive_to_streaming_with_first_idr(pair);
+  CHECK_EQ(static_cast<int>(pair.host.negotiated_stream()->profile.encoder),
+           static_cast<int>(VideoEncoder::Hevc));
+  CHECK_EQ(static_cast<int>(pair.host.negotiated_stream()->profile.pixel_format),
+           static_cast<int>(PixelFormat::Nv12));
+
+  // Reject illegal (H264, P010) reconfigure.
+  CHECK_EQ(static_cast<int>(pair.host.reconfigure(illegal_profile, 2, 0x51000001)),
+           static_cast<int>(SessionCommandStatus::InvalidArgument));
+  CHECK_EQ(static_cast<int>(pair.host.state()),
+           static_cast<int>(SessionState::Streaming));
+
+  // Hot reconfigure (Hevc, Nv12) -> (Hevc, P010).
+  const StreamProfile p010_profile{
+      VideoEncoder::Hevc, PixelFormat::P010, DisplayResolution{1920, 1200, 60}};
+  drive_to_reconfiguration_pending_idr(pair, p010_profile, 2, 0x51000002);
+  CHECK_EQ(pair.host.send_video_frame(std::vector<std::uint8_t>{0xAA}, 2, true),
+           VideoSendStatus::Sent);
+  pair.host.pump();
+  pair.device.pump();
+  pair.host.pump();
+  CHECK_EQ(static_cast<int>(pair.host.state()),
+           static_cast<int>(SessionState::Streaming));
+  CHECK_EQ(static_cast<int>(pair.host.negotiated_stream()->profile.pixel_format),
+           static_cast<int>(PixelFormat::P010));
+  CHECK_EQ(static_cast<int>(pair.device.negotiated_stream()->profile.pixel_format),
+           static_cast<int>(PixelFormat::P010));
+  CHECK_EQ(pair.device.take_video_frames().size(), 1U);
+
+  // Hot reconfigure back (Hevc, P010) -> (Hevc, Nv12).
+  const StreamProfile nv12_profile{
+      VideoEncoder::Hevc, PixelFormat::Nv12, DisplayResolution{1920, 1200, 60}};
+  drive_to_reconfiguration_pending_idr(pair, nv12_profile, 3, 0x51000003);
+  CHECK_EQ(pair.host.send_video_frame(std::vector<std::uint8_t>{0xBB}, 3, true),
+           VideoSendStatus::Sent);
+  pair.host.pump();
+  pair.device.pump();
+  pair.host.pump();
+  CHECK_EQ(static_cast<int>(pair.host.state()),
+           static_cast<int>(SessionState::Streaming));
+  CHECK_EQ(static_cast<int>(pair.host.negotiated_stream()->profile.pixel_format),
+           static_cast<int>(PixelFormat::Nv12));
+  CHECK_EQ(static_cast<int>(pair.device.negotiated_stream()->profile.pixel_format),
+           static_cast<int>(PixelFormat::Nv12));
+}
+
+void test_hdr10_capability_and_dynamic_range_color_profile_over_session() {
+  using deskmate::protocol::ColorProfileMessage;
+  using deskmate::protocol::ColorProfileMode;
+  using deskmate::protocol::DynamicRangeMode;
+
+  HostSessionConfig host_cfg = default_host_config();
+  host_cfg.host_capabilities.input_capabilities =
+      deskmate::protocol::kInputCapColorProfile |
+      deskmate::protocol::kInputCapHdr10;
+  SessionPair pair(host_cfg, default_device_config());
+  drive_to_streaming_with_first_idr(pair);
+
+  CHECK((pair.device.host_capabilities().input_capabilities &
+         deskmate::protocol::kInputCapHdr10) != 0U);
+
+  // Device requests DisplayP3 + Hdr10Pq.
+  const ColorProfileMessage req{
+      0, ColorProfileMode::DisplayP3, DynamicRangeMode::Hdr10Pq};
+  CHECK_EQ(static_cast<int>(pair.device.send_color_profile(req)),
+           static_cast<int>(SessionCommandStatus::Ok));
+  for (int i = 0; i < 4; ++i) {
+    pair.device.pump();
+    pair.host.pump();
+  }
+  CHECK_EQ(pair.host.color_profile_revision(), 1U);
+  CHECK(pair.host.color_profile().color_mode == ColorProfileMode::DisplayP3);
+  CHECK(pair.host.color_profile().dynamic_range_mode ==
+        DynamicRangeMode::Hdr10Pq);
+
+  // Host replies with Ack | Fallback8Bit and effective Sdr8Bit.
+  const ColorProfileMessage ack{
+      static_cast<std::uint8_t>(
+          deskmate::protocol::kColorProfileFlagAck |
+          deskmate::protocol::kColorProfileFlagFallback8Bit),
+      ColorProfileMode::DisplayP3,
+      DynamicRangeMode::Sdr8Bit,
+  };
+  CHECK_EQ(static_cast<int>(pair.host.send_color_profile(ack)),
+           static_cast<int>(SessionCommandStatus::Ok));
+  for (int i = 0; i < 4; ++i) {
+    pair.host.pump();
+    pair.device.pump();
+  }
+  CHECK_EQ(pair.device.color_profile_revision(), 1U);
+  CHECK(pair.device.color_profile().color_mode == ColorProfileMode::DisplayP3);
+  CHECK(pair.device.color_profile().dynamic_range_mode ==
+        DynamicRangeMode::Sdr8Bit);
+  CHECK_EQ(pair.device.color_profile().flags,
+           deskmate::protocol::kColorProfileFlagFallback8Bit);
+  const auto dev_msgs = pair.device.take_color_profile_messages();
+  CHECK_EQ(dev_msgs.size(), 1U);
+  CHECK(dev_msgs[0] == ack);
 }
 
 }  // namespace
@@ -5606,6 +5922,14 @@ int main() {
        test_uplink_audio_and_v120_controls_drain_on_disconnect_pause_and_reconnect},
       {"v120 legacy peer downgrade compatibility",
        test_v120_legacy_peer_downgrade_compatibility},
+      {"hdr10 p010 encoder compatibility and effective dynamic range",
+       test_hdr10_p010_encoder_compatibility_and_effective_dynamic_range},
+      {"p010 hevc linked negotiation and fallbacks",
+       test_p010_hevc_linked_negotiation_and_fallbacks},
+      {"stream profile codec and reconfigure enforce p010 hevc constraint",
+       test_stream_profile_codec_and_reconfigure_enforce_p010_hevc_constraint},
+      {"hdr10 capability and dynamic range color profile over session",
+       test_hdr10_capability_and_dynamic_range_color_profile_over_session},
   };
   for (const auto& test : tests) {
     const int before = failures;

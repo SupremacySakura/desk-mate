@@ -281,7 +281,7 @@ int32_t dm_bridge_send_color_profile_ack_for_link(DMBridge *bridge,
     ack.flags = deskmate::protocol::kColorProfileFlagAck;
     ack.color_mode =
         static_cast<deskmate::protocol::ColorProfileMode>(effective_mode);
-    ack.reserved = 0;
+    ack.dynamic_range_mode = deskmate::protocol::DynamicRangeMode::Sdr8Bit;
     if (link->session->send_color_profile(ack) ==
         deskmate::protocol::SessionCommandStatus::Ok) {
       result = 0;

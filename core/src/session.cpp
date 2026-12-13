@@ -41,14 +41,16 @@ ProtocolError wire_error(ErrorCode code, std::string_view detail) {
 
 bool supports_profile(const CapabilitySet& capabilities,
                       const StreamProfile& profile) {
-  return contains_value(capabilities.encoders, profile.encoder) &&
+  return is_stream_profile_compatible(profile) &&
+         contains_value(capabilities.encoders, profile.encoder) &&
          contains_value(capabilities.pixel_formats, profile.pixel_format) &&
          contains_value(capabilities.resolutions, profile.resolution);
 }
 
 bool supports_mirror_profile(const CapabilitySet& capabilities,
                              const StreamProfile& profile) {
-  if (!contains_value(capabilities.encoders, profile.encoder) ||
+  if (!is_stream_profile_compatible(profile) ||
+      !contains_value(capabilities.encoders, profile.encoder) ||
       !contains_value(capabilities.pixel_formats, profile.pixel_format) ||
       profile.resolution.width < 320 || profile.resolution.height < 240 ||
       profile.resolution.refresh_hz == 0 || capabilities.resolutions.empty()) {
@@ -76,21 +78,23 @@ std::optional<StreamProfile> intersect_capabilities(
     const CapabilitySet& host, const CapabilitySet& device,
     bool accept_device_resolution) {
   StreamProfile selected;
-  bool have_encoder = false;
-  bool have_pixel_format = false;
+  bool have_encoder_and_format = false;
   bool have_resolution = false;
 
   for (const VideoEncoder encoder : host.encoders) {
-    if (contains_value(device.encoders, encoder)) {
-      selected.encoder = encoder;
-      have_encoder = true;
-      break;
+    if (!contains_value(device.encoders, encoder)) {
+      continue;
     }
-  }
-  for (const PixelFormat format : host.pixel_formats) {
-    if (contains_value(device.pixel_formats, format)) {
-      selected.pixel_format = format;
-      have_pixel_format = true;
+    for (const PixelFormat format : device.pixel_formats) {
+      if (is_pixel_format_compatible_with_encoder(encoder, format) &&
+          contains_value(host.pixel_formats, format)) {
+        selected.encoder = encoder;
+        selected.pixel_format = format;
+        have_encoder_and_format = true;
+        break;
+      }
+    }
+    if (have_encoder_and_format) {
       break;
     }
   }
@@ -106,7 +110,7 @@ std::optional<StreamProfile> intersect_capabilities(
       }
     }
   }
-  if (!have_encoder || !have_pixel_format || !have_resolution) {
+  if (!have_encoder_and_format || !have_resolution) {
     return std::nullopt;
   }
   return selected;
@@ -1024,6 +1028,11 @@ Result<std::vector<std::uint8_t>> encode_stream_profile(
         detail::local_error(ErrorCode::InvalidLocalArgument,
                             "stream profile has an unknown pixel format"));
   }
+  if (!is_stream_profile_compatible(profile)) {
+    return Result<std::vector<std::uint8_t>>::failure(detail::local_error(
+        ErrorCode::InvalidLocalArgument,
+        "stream profile P010 pixel format requires HEVC encoder"));
+  }
   if (profile.resolution.width == 0 || profile.resolution.height == 0 ||
       profile.resolution.refresh_hz == 0) {
     return Result<std::vector<std::uint8_t>>::failure(
@@ -1063,6 +1072,7 @@ Result<StreamProfile> decode_stream_profile(
       (profile.pixel_format != PixelFormat::Nv12 &&
        profile.pixel_format != PixelFormat::P010 &&
        profile.pixel_format != PixelFormat::Bgra8) ||
+      !is_stream_profile_compatible(profile) ||
       profile.resolution.width == 0 || profile.resolution.height == 0 ||
       profile.resolution.refresh_hz == 0) {
     return Result<StreamProfile>::failure(

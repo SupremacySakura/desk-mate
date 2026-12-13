@@ -1482,7 +1482,7 @@ void ClientEngine::pump_session_step() {
       msg.flags = 0;
       msg.color_mode = static_cast<deskmate::protocol::ColorProfileMode>(
           desired_color_profile_.load(std::memory_order_acquire));
-      msg.reserved = 0;
+      msg.dynamic_range_mode = deskmate::protocol::DynamicRangeMode::Sdr8Bit;
       if (session_->send_color_profile(msg) ==
           deskmate::protocol::SessionCommandStatus::Ok) {
         pending_color_profile_.store(false, std::memory_order_release);

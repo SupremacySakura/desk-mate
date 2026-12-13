@@ -577,7 +577,7 @@ Result<std::vector<std::uint8_t>> encode_color_profile(
   out.push_back(kColorProfileEncodingVersion);
   out.push_back(message.flags);
   out.push_back(mode);
-  out.push_back(message.reserved);
+  out.push_back(static_cast<std::uint8_t>(message.dynamic_range_mode));
   return Result<std::vector<std::uint8_t>>::success(std::move(out));
 }
 
@@ -599,12 +599,12 @@ Result<ColorProfileMessage> decode_color_profile(
         ErrorCode::InvalidControlPayload, ErrorAction::DiscardMessage,
         "SET_COLOR_PROFILE unknown color_mode"));
   }
-  // Note: Do NOT reject unknown flag bits (body[1]) or non-zero byte 3
-  // (`reserved`), which v1.21.0 reuses as `dynamic_range_mode`.
+  // Note: Do NOT reject unknown flag bits (body[1]) or future higher-numbered
+  // `dynamic_range_mode` values (body[3]); preserve the raw bytes verbatim.
   ColorProfileMessage msg;
   msg.flags = body[1];
   msg.color_mode = static_cast<ColorProfileMode>(mode);
-  msg.reserved = body[3];
+  msg.dynamic_range_mode = static_cast<DynamicRangeMode>(body[3]);
   return Result<ColorProfileMessage>::success(msg);
 }
 
@@ -616,6 +616,18 @@ std::string_view color_profile_mode_name(ColorProfileMode mode) noexcept {
       return "standard_srgb";
     case ColorProfileMode::DisplayP3:
       return "display_p3";
+  }
+  return "unknown";
+}
+
+std::string_view dynamic_range_mode_name(DynamicRangeMode mode) noexcept {
+  switch (mode) {
+    case DynamicRangeMode::Sdr8Bit:
+      return "sdr_8bit";
+    case DynamicRangeMode::Sdr10Bit:
+      return "sdr_10bit";
+    case DynamicRangeMode::Hdr10Pq:
+      return "hdr10_pq";
   }
   return "unknown";
 }

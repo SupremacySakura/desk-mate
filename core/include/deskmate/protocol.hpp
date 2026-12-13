@@ -96,6 +96,7 @@ inline constexpr std::uint16_t kInputCapClipboardSync = 0x0080;
 inline constexpr std::uint16_t kInputCapCanvasNativeTouch = 0x0100;
 inline constexpr std::uint16_t kInputCapColorProfile = 0x0200;
 inline constexpr std::uint16_t kInputCapMicUplink = 0x0400;
+inline constexpr std::uint16_t kInputCapHdr10 = 0x0800;
 
 struct HostCapabilities {
   HostOs host_os{HostOs::Unknown};
@@ -152,7 +153,8 @@ struct TabletTargetInfoMessage {
 
 inline constexpr std::uint8_t kColorProfileEncodingVersion = 1;
 inline constexpr std::uint8_t kColorProfileFlagAck = 0x01;
-// Reserved for v1.21.0 HDR/10-bit fallback to 8-bit signaling.
+// Signals that 10-bit/HDR could not be engaged and the stream fell back to
+// 8-bit SDR.
 inline constexpr std::uint8_t kColorProfileFlagFallback8Bit = 0x02;
 
 enum class ColorProfileMode : std::uint8_t {
@@ -161,17 +163,38 @@ enum class ColorProfileMode : std::uint8_t {
   DisplayP3 = 2,
 };
 
+enum class DynamicRangeMode : std::uint8_t {
+  Sdr8Bit = 0,   // 8-bit SDR (default)
+  Sdr10Bit = 1,  // 10-bit SDR (P010)
+  Hdr10Pq = 2,   // True HDR10 (BT.2020 + ST.2084 PQ)
+};
+
+[[nodiscard]] constexpr bool is_known_dynamic_range_mode(
+    DynamicRangeMode mode) noexcept {
+  return static_cast<std::uint8_t>(mode) <=
+         static_cast<std::uint8_t>(DynamicRangeMode::Hdr10Pq);
+}
+
 struct ColorProfileMessage {
   std::uint8_t flags{0};
   ColorProfileMode color_mode{ColorProfileMode::Auto};
-  // Forward compatibility for v1.21.0 (which reuses offset 3 as
-  // `dynamic_range_mode`): decode_color_profile() must NOT reject non-zero
-  // values and must preserve this byte verbatim.
-  std::uint8_t reserved{0};
+  // Wire offset 3: DynamicRangeMode (0=Sdr8Bit, 1=Sdr10Bit, 2=Hdr10Pq).
+  // For forward/backward compatibility with v1.20.0 and future revisions,
+  // decode_color_profile() and encode_color_profile() preserve unknown byte
+  // values verbatim.
+  DynamicRangeMode dynamic_range_mode{DynamicRangeMode::Sdr8Bit};
 
   friend bool operator==(const ColorProfileMessage&,
                          const ColorProfileMessage&) = default;
 };
+
+[[nodiscard]] constexpr ColorProfileMessage sanitize_outgoing_color_profile(
+    ColorProfileMessage message, bool peer_supports_hdr10) noexcept {
+  if (!peer_supports_hdr10) {
+    message.dynamic_range_mode = DynamicRangeMode::Sdr8Bit;
+  }
+  return message;
+}
 
 inline constexpr std::uint8_t kMicControlEncodingVersion = 1;
 inline constexpr std::uint8_t kMicControlFlagAck = 0x01;
@@ -707,6 +730,8 @@ struct AudioFrame {
     std::span<const std::uint8_t> body);
 [[nodiscard]] std::string_view color_profile_mode_name(
     ColorProfileMode mode) noexcept;
+[[nodiscard]] std::string_view dynamic_range_mode_name(
+    DynamicRangeMode mode) noexcept;
 
 [[nodiscard]] Result<std::vector<std::uint8_t>> encode_mic_control(
     const MicControlMessage& message);
