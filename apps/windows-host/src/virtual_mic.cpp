@@ -9,14 +9,13 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#include <windows.h>
+#include <objbase.h>
 #include <audioclient.h>
 #include <avrt.h>
-#include <functiondiscoverykeys_devpkey.h>
 #include <ksmedia.h>
 #include <mmdeviceapi.h>
-#include <objbase.h>
 #include <propsys.h>
-#include <windows.h>
 #endif
 
 namespace deskmate::windows {
@@ -38,6 +37,12 @@ constexpr GUID kMicKsSubtypePcm = {
     0x00000001, 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}};
 constexpr GUID kMicKsSubtypeIeeeFloat = {
     0x00000003, 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}};
+// PKEY_Device_FriendlyName: {A45C254E-DF1C-4EFD-8020-67D146A850E0}, pid 14.
+// Defined locally so MSVC builds do not depend on INITGUID or header order
+// with <functiondiscoverykeys_devpkey.h>.
+constexpr PROPERTYKEY kDeviceFriendlyNameKey = {
+    {0xa45c254e, 0xdf1c, 0x4efd, {0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0}},
+    14};
 
 std::string wide_to_utf8(const wchar_t* wide) {
   if (wide == nullptr || wide[0] == L'\0') {
@@ -79,7 +84,7 @@ IMMDevice* find_vbcable_render_device(IMMDeviceEnumerator* enumerator,
           props != nullptr) {
         PROPVARIANT var_name;
         PropVariantInit(&var_name);
-        if (SUCCEEDED(props->GetValue(PKEY_Device_FriendlyName, &var_name)) &&
+        if (SUCCEEDED(props->GetValue(kDeviceFriendlyNameKey, &var_name)) &&
             var_name.vt == VT_LPWSTR && var_name.pwszVal != nullptr) {
           const std::string name = wide_to_utf8(var_name.pwszVal);
           if (is_vbcable_input_name(name)) {
