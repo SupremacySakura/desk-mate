@@ -37,6 +37,7 @@ PEN_INPUT_TEST := $(OBJ_DIR)/pen-input-test
 MAIN_MENU_TEST := $(OBJ_DIR)/main-menu-test
 DISPLAY_TOPOLOGY_TEST := $(OBJ_DIR)/display-topology-test
 VIRTUAL_MIC_INSTALL_TEST := $(OBJ_DIR)/virtual-mic-install-test
+IDLE_FRAME_PACER_TEST := $(OBJ_DIR)/idle-frame-pacer-test
 
 SWIFT_SOURCES := $(wildcard $(ROOT)/Sources/*.swift)
 BRIDGE_HEADER := $(ROOT)/Sources/include/DeskMateBridge.h
@@ -264,7 +265,16 @@ $(DISPLAY_TOPOLOGY_TEST): $(ROOT)/tests/display_topology_test.swift $(ROOT)/Sour
 $(VIRTUAL_MIC_INSTALL_TEST): $(ROOT)/tests/virtual_mic_install_test.swift $(ROOT)/Sources/VirtualMicManager.swift | $(OBJ_DIR)
 	@$(SWIFTC) -sdk "$(SDK)" -target "$(SWIFT_TARGET)" -swift-version 5 -parse-as-library $^ -o "$@"
 
-test: app $(USB_BYTE_IO_TEST) $(TRACKPAD_KEYBOARD_TEST) $(PEN_INPUT_TEST) $(MAIN_MENU_TEST) $(DISPLAY_TOPOLOGY_TEST) $(VIRTUAL_MIC_INSTALL_TEST)
+$(IDLE_FRAME_PACER_TEST): $(ROOT)/tests/idle_frame_pacer_test.swift $(ROOT)/Sources/IdleFramePacer.swift | $(OBJ_DIR) $(MODULE_CACHE)
+	@CLANG_MODULE_CACHE_PATH="$(MODULE_CACHE)/clang" \
+		SWIFT_MODULE_CACHE_PATH="$(MODULE_CACHE)/swift" \
+		$(SWIFTC) -sdk "$(SDK)" -target "$(SWIFT_TARGET)" -swift-version 5 \
+		-module-cache-path "$(MODULE_CACHE)/swift" -O \
+		-framework CoreMedia -framework CoreVideo -framework Foundation \
+		-parse-as-library -o "$@" \
+		"$(ROOT)/Sources/IdleFramePacer.swift" "$<"
+
+test: app $(USB_BYTE_IO_TEST) $(TRACKPAD_KEYBOARD_TEST) $(PEN_INPUT_TEST) $(MAIN_MENU_TEST) $(DISPLAY_TOPOLOGY_TEST) $(VIRTUAL_MIC_INSTALL_TEST) $(IDLE_FRAME_PACER_TEST)
 	@EXPECTED_ARCH="$(ARCH)" bash "$(ROOT)/tests/contract.sh" "$(APP)"
 	@"$(USB_BYTE_IO_TEST)"
 	@"$(TRACKPAD_KEYBOARD_TEST)"
@@ -272,6 +282,7 @@ test: app $(USB_BYTE_IO_TEST) $(TRACKPAD_KEYBOARD_TEST) $(PEN_INPUT_TEST) $(MAIN
 	@"$(MAIN_MENU_TEST)"
 	@"$(DISPLAY_TOPOLOGY_TEST)"
 	@"$(VIRTUAL_MIC_INSTALL_TEST)"
+	@"$(IDLE_FRAME_PACER_TEST)"
 
 list-displays: app
 	@"$(BIN)" --list-displays

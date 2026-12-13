@@ -26,6 +26,7 @@ enum CaptureError: Error, CustomStringConvertible {
 struct CaptureStatsSnapshot {
     let targetFrameRate: Double
     let receivedFrames: Int
+    let idlePacedFrames: Int
     let encodedFrames: Int
     let keyframeCount: Int
     let encoderDroppedFrames: Int
@@ -50,13 +51,16 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
     private var effectiveColorSpace: EffectiveColorSpace
     private let sourceIsWideGamut: Bool
     private let captureQueue: DispatchQueue
+    private let idlePacer: IdleFramePacer
     private let stateLock = NSLock()
     private var encoder: VideoEncoderCore?
     private var stream: SCStream?
+    private var idleTimer: DispatchSourceTimer?
     private var started = false
     private var stopping = false
     private var outputRegistered = false
     private var framesReceived = 0
+    private var idlePacedFrames = 0
     private var framesSkippedStatus = 0
     private var lastCaptureUptime: Double = 0
     private var windowStartUptime: Double = 0
@@ -70,8 +74,6 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
     private var lastWindowAvgGapMs: Double = 0
     private var lastWindowMaxGapMs: Double = 0
     private var runtimeFailure: String?
-    private var lastForcedKeyframeID: UInt32 = 0
-    private var lastForcedKeyframeTime: Double = 0
 
     private let keyframeRequestIDProvider: (() -> UInt32)?
     private let onFrame: (EncodedFrame) -> Void
@@ -119,10 +121,16 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
             label: "dev.deskmate.host.capture.\(displayID)",
             qos: .userInteractive
         )
+        self.idlePacer = IdleFramePacer(targetFrameRate: frameRate)
         self.keyframeRequestIDProvider = keyframeRequestIDProvider
         self.onFrame = onFrame
         self.onFailure = onFailure
         super.init()
+    }
+
+    deinit {
+        idleTimer?.cancel()
+        idleTimer = nil
     }
 
     var activeColorSpace: EffectiveColorSpace {
@@ -142,18 +150,19 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     func statsSnapshot() -> CaptureStatsSnapshot {
-        let (received, skipped, wFps, wMin, wAvg, wMax, activeEncoder, colorSpace) = locked {
+        let (received, idlePaced, skipped, wFps, wMin, wAvg, wMax, activeEncoder, colorSpace) = locked {
             let fps = lastWindowFps > 0 ? lastWindowFps : (
                 windowStartUptime > 0 ? Double(windowFrames) / max(0.001, ProcessInfo.processInfo.systemUptime - windowStartUptime) : 0
             )
             let minMs = lastWindowAvgGapMs > 0 ? lastWindowMinGapMs : (windowGapCount > 0 ? windowGapMinMs : 0)
             let avgMs = lastWindowAvgGapMs > 0 ? lastWindowAvgGapMs : (windowGapCount > 0 ? windowGapSumMs / Double(windowGapCount) : 0)
             let maxMs = lastWindowAvgGapMs > 0 ? lastWindowMaxGapMs : (windowGapCount > 0 ? windowGapMaxMs : 0)
-            return (framesReceived, framesSkippedStatus, fps, minMs, avgMs, maxMs, encoder, effectiveColorSpace)
+            return (framesReceived, idlePacedFrames, framesSkippedStatus, fps, minMs, avgMs, maxMs, encoder, effectiveColorSpace)
         }
         return CaptureStatsSnapshot(
             targetFrameRate: frameRate,
             receivedFrames: received,
+            idlePacedFrames: idlePaced,
             encodedFrames: activeEncoder?.encodedFrameCount ?? 0,
             keyframeCount: activeEncoder?.keyframeCount ?? 0,
             encoderDroppedFrames: activeEncoder?.droppedFrameCount ?? 0,
@@ -272,6 +281,7 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
                 self.requestKeyframe()
                 return
             }
+            self.idlePacer.invalidateCachedFrames()
             if let activeStream {
                 let updatedConfig = self.makeStreamConfiguration(colorSpace: resolved)
                 activeStream.updateConfiguration(updatedConfig) { error in
@@ -368,6 +378,9 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
             throw CaptureError.start(error.localizedDescription)
         }
         locked { started = true }
+        captureQueue.sync {
+            self.startIdleTimerOnCaptureQueue()
+        }
     }
 
     func stop() async {
@@ -398,7 +411,10 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
             }
         }
         stream = nil
-        captureQueue.sync {}
+        captureQueue.sync {
+            self.stopIdleTimerOnCaptureQueue()
+            self.idlePacer.reset()
+        }
         encoder?.stop()
         encoder = nil
     }
@@ -413,7 +429,7 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
         of outputType: SCStreamOutputType
     ) {
         guard outputType == .screen else { return }
-        if locked({ stopping }) { return }
+        if locked({ stopping || runtimeFailure != nil }) { return }
         guard CMSampleBufferIsValid(sampleBuffer) else {
             recordFailure("ScreenCaptureKit delivered an invalid sample buffer", recoverable: true)
             return
@@ -464,24 +480,16 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
         }
 
         guard let activeEncoder else { return }
-        if let provider = keyframeRequestIDProvider {
-            let requestID = provider()
-            if requestID == 0 {
-                lastForcedKeyframeID = 0
-                lastForcedKeyframeTime = 0
-            } else {
-                let now = ProcessInfo.processInfo.systemUptime
-                if requestID != lastForcedKeyframeID || (now - lastForcedKeyframeTime) >= 0.12 {
-                    lastForcedKeyframeID = requestID
-                    lastForcedKeyframeTime = now
-                    activeEncoder.requestKeyframe()
-                }
-            }
-        }
+        let submittedPTS = idlePacer.recordLiveFrame(
+            pixelBuffer: pixelBuffer,
+            presentationTime: CMSampleBufferGetPresentationTimeStamp(sampleBuffer),
+            now: now
+        )
+        applyPendingKeyframeRequestIfNeeded(encoder: activeEncoder, now: now)
         do {
             try activeEncoder.encode(
                 pixelBuffer: pixelBuffer,
-                presentationTime: CMSampleBufferGetPresentationTimeStamp(sampleBuffer),
+                presentationTime: submittedPTS,
                 duration: CMSampleBufferGetDuration(sampleBuffer)
             )
         } catch {
@@ -491,6 +499,56 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
         recordFailure("ScreenCaptureKit stopped stream: \(error.localizedDescription)", recoverable: true)
+    }
+
+    private func startIdleTimerOnCaptureQueue() {
+        guard !locked({ stopping || runtimeFailure != nil }), locked({ started }) else { return }
+        stopIdleTimerOnCaptureQueue()
+        let timer = DispatchSource.makeTimerSource(flags: .strict, queue: captureQueue)
+        let intervalNs = max(1_000_000, Int((idlePacer.idleIntervalSeconds * 1_000_000_000.0).rounded()))
+        timer.schedule(
+            deadline: .now() + .nanoseconds(intervalNs),
+            repeating: .nanoseconds(intervalNs),
+            leeway: .milliseconds(2)
+        )
+        timer.setEventHandler { [weak self] in
+            self?.handleIdleTimerTick()
+        }
+        idleTimer = timer
+        timer.resume()
+    }
+
+    private func stopIdleTimerOnCaptureQueue() {
+        if let timer = idleTimer {
+            idleTimer = nil
+            timer.cancel()
+        }
+    }
+
+    private func handleIdleTimerTick() {
+        guard !locked({ stopping || runtimeFailure != nil }), locked({ started }) else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        guard let idleFrame = idlePacer.nextIdleFrame(now: now) else { return }
+        guard let activeEncoder = locked({ encoder }) else { return }
+        applyPendingKeyframeRequestIfNeeded(encoder: activeEncoder, now: now)
+        do {
+            try activeEncoder.encode(
+                pixelBuffer: idleFrame.pixelBuffer,
+                presentationTime: idleFrame.presentationTime,
+                duration: idleFrame.duration
+            )
+            locked { idlePacedFrames += 1 }
+        } catch {
+            recordFailure("idle encode failed: \(error)")
+        }
+    }
+
+    private func applyPendingKeyframeRequestIfNeeded(encoder: VideoEncoderCore, now: Double) {
+        idlePacer.applyPendingKeyframeRequestIfNeeded(
+            now: now,
+            requestIDProvider: keyframeRequestIDProvider,
+            requestKeyframe: { encoder.requestKeyframe() }
+        )
     }
 
     private func frameStatus(_ sampleBuffer: CMSampleBuffer) -> SCFrameStatus? {
@@ -516,6 +574,10 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
             return false
         }
         if isFirst {
+            captureQueue.async { [weak self] in
+                self?.stopIdleTimerOnCaptureQueue()
+                self?.idlePacer.reset()
+            }
             onFailure(message, recoverable)
         }
     }

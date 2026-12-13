@@ -526,8 +526,8 @@ extension AppController {
             let capStats = channel.capture?.statsSnapshot()
             let capDetail = capStats.map {
                 String(
-                    format: "capTarget=%.2fHz recv=%d enc=%d kf=%d encDrop=%d skip=%d winFps=%.1f gapMs=%.1f/%.1f/%.1f targetMbps=%.1f color=%@",
-                    $0.targetFrameRate, $0.receivedFrames, $0.encodedFrames, $0.keyframeCount,
+                    format: "capTarget=%.2fHz recv=%d idle=%d enc=%d kf=%d encDrop=%d skip=%d winFps=%.1f gapMs=%.1f/%.1f/%.1f targetMbps=%.1f color=%@",
+                    $0.targetFrameRate, $0.receivedFrames, $0.idlePacedFrames, $0.encodedFrames, $0.keyframeCount,
                     $0.encoderDroppedFrames, $0.skippedStatusFrames, $0.windowFps,
                     $0.windowMinGapMs, $0.windowAvgGapMs, $0.windowMaxGapMs, $0.targetBitrateMbps,
                     $0.effectiveColorSpaceLabel
@@ -794,10 +794,11 @@ extension AppController {
             channel.lastReportedEncoded = encoded
             let stats = capture.statsSnapshot()
             NSLog(
-                "DeskMate: [link %llu] target=%.2fHz captured=%d encoded=%d kf=%d encDrop=%d skip=%d fps=%d (win=%.1f) gapMs=%.1f/%.1f/%.1f bitrate=%.1fMbps",
+                "DeskMate: [link %llu] target=%.2fHz captured=%d idle=%d encoded=%d kf=%d encDrop=%d skip=%d fps=%d (win=%.1f) gapMs=%.1f/%.1f/%.1f bitrate=%.1fMbps",
                 channel.linkID,
                 stats.targetFrameRate,
                 stats.receivedFrames,
+                stats.idlePacedFrames,
                 stats.encodedFrames,
                 stats.keyframeCount,
                 stats.encoderDroppedFrames,
