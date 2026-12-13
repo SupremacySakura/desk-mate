@@ -95,8 +95,13 @@ HostController::HostController(HostOptions options, std::string settings_path)
   hevc_available_ = options_.codec_explicit
                         ? options_.hevc
                         : (options_.hevc && probe_hevc_encoder_available());
+  hevc_main10_available_ =
+      (hevc_available_ && !options_.dry_run)
+          ? probe_hevc_main10_hardware_available()
+          : false;
 #else
   hevc_available_ = options_.hevc;
+  hevc_main10_available_ = false;
 #endif
   auto probe_sink = make_win32_touch_sink();
   native_touch_available_ = probe_sink && probe_sink->native_touch_available();
@@ -536,6 +541,7 @@ HostUiState HostController::snapshot_ui_state() {
   view.auto_virtual_display = auto_virtual_display_;
   view.default_virtual_scale_percent = default_virtual_scale_percent_;
   view.hevc_available = hevc_available_;
+  view.hevc_main10_available = hevc_main10_available_;
   view.native_touch_available = native_touch_available_;
   view.driver_missing = driver_missing_ && channels_.empty();
   view.candidate_driver_missing =
@@ -758,6 +764,15 @@ HostUiState HostController::snapshot_ui_state() {
     sv.quality_preset = sq.preset;
     sv.max_bitrate_mbps = sq.max_bitrate_mbps;
     sv.effective_color_space_label = ch->effective_color_space_label;
+    sv.pixel_format_label =
+        (ch->active_capture_pixel_format == deskmate::protocol::PixelFormat::P010)
+            ? "P010 (10-bit)"
+            : "NV12 (8-bit)";
+    sv.hdr10_active =
+        (ch->capture_effective_dynamic_range ==
+         deskmate::protocol::DynamicRangeMode::Hdr10Pq);
+    sv.fallback_8bit = ch->capture_fallback_8bit;
+    sv.parsec_vdd_hdr_limited = ch->capture_parsec_vdd_hdr_limited;
     sv.live_fps = ch->live_fps;
     sv.live_bitrate_mbps = ch->live_bitrate_mbps;
     sv.input_event_count = stats.input_events;
@@ -1136,6 +1151,7 @@ std::string HostController::build_diagnostic_locked() const {
      << store_.prefs().paired_devices.size() << " 台，显示器数 "
      << monitors_.size() << "）\n";
   ss << "编码器能力：HEVC=" << (hevc_available_ ? "true" : "false")
+     << "，Main10/P010=" << (hevc_main10_available_ ? "true" : "false")
      << "，原生触控注入=" << (native_touch_available_ ? "true" : "false")
      << "，触控模式=" << touch_mode_id(touch_mode_)
      << "，USB 后端="
@@ -1179,6 +1195,15 @@ std::string HostController::build_diagnostic_locked() const {
        << deskmate::protocol::session_state_name(ch->session->state())
        << " pos=" << display_position_short_label(ch->position)
        << " stream=" << ch->session->negotiated_summary()
+       << " pixFmt="
+       << (ch->active_capture_pixel_format ==
+                   deskmate::protocol::PixelFormat::P010
+               ? "P010"
+               : "NV12")
+       << " dr="
+       << static_cast<int>(ch->capture_effective_dynamic_range)
+       << " fallback8=" << (ch->capture_fallback_8bit ? "true" : "false")
+       << " color=\"" << ch->effective_color_space_label << "\""
        << " targetHz=" << target_hz_buf << " fps=" << ch->live_fps
        << " frames=" << st.frames_sent << "/" << st.frames_submitted
        << " dropped=" << st.frames_dropped

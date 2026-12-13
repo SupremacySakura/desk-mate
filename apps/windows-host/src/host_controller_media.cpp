@@ -105,6 +105,54 @@ void HostController::ensure_capture_for_channel(
     return;
   }
 
+  const auto req_dr_raw =
+      static_cast<std::uint8_t>(color_prof.dynamic_range_mode);
+  const bool known_dr = deskmate::protocol::is_known_dynamic_range_mode(
+      color_prof.dynamic_range_mode);
+  const auto req_dr = known_dr ? color_prof.dynamic_range_mode
+                               : deskmate::protocol::DynamicRangeMode::Sdr8Bit;
+  const bool unknown_dr_fb = !known_dr;
+  bool runtime_latched = false;
+  deskmate::protocol::PixelFormat prev_active_pf =
+      deskmate::protocol::PixelFormat::Nv12;
+  bool cap_running_now = false;
+  {
+    std::lock_guard lock(mutex_);
+    ch->requested_color_profile_mode = color_prof.color_mode;
+    ch->requested_dynamic_range_raw = req_dr_raw;
+    ch->requested_dynamic_range_mode = req_dr;
+    ch->unknown_dynamic_range_fallback = unknown_dr_fb;
+    runtime_latched = ch->runtime_main10_fallback_latched;
+    prev_active_pf = ch->active_capture_pixel_format;
+    cap_running_now = (ch->capture != nullptr);
+  }
+  const bool negotiated_hevc =
+      (profile->encoder == deskmate::protocol::VideoEncoder::Hevc);
+  PixelFormatSyncInput sync_in{};
+  sync_in.requested_dynamic_range = req_dr;
+  sync_in.unknown_dynamic_range = unknown_dr_fb;
+  sync_in.peer_supports_hdr10 = ch->session->peer_supports_hdr10();
+  sync_in.hevc_active = negotiated_hevc;
+  sync_in.hardware_main10_available = hevc_main10_available_;
+  sync_in.runtime_main10_fallback_latched = runtime_latched;
+  sync_in.negotiated_pixel_format = profile->pixel_format;
+  sync_in.active_capture_pixel_format = prev_active_pf;
+  sync_in.capture_running = cap_running_now;
+  sync_in.is_reconfiguring = ch->session->is_reconfiguring();
+  const auto sync_plan = plan_pixel_format_sync(sync_in);
+  if (ch->session->is_reconfiguring()) {
+    return;
+  }
+  if (sync_plan.kind == PixelFormatSyncKind::ReconfigureAndWait) {
+    stop_capture_for_channel_locked(ch);
+    if (ch->session->request_pixel_format_reconfigure(
+            sync_plan.target_pixel_format)) {
+      { std::lock_guard wlock(ch->wake_mutex); ch->wakeup = true; }
+      signal_channel(ch);
+    }
+    return;
+  }
+
   const bool is_mirror =
       work_mode == deskmate::protocol::WorkMode::MirrorDisplay;
   const double negotiated_hz =
@@ -136,6 +184,7 @@ void HostController::ensure_capture_for_channel(
         ch->capture_quality_revision == quality_rev &&
         ch->capture_color_profile_revision == color_rev &&
         ch->capture_profile == *profile &&
+        ch->active_capture_pixel_format == sync_plan.target_pixel_format &&
         std::abs(ch->capture_refresh_hz - target_hz) < 0.02;
     if (ch->capture != nullptr && same_config) {
       return;
@@ -149,7 +198,13 @@ void HostController::ensure_capture_for_channel(
   stop_capture_for_channel_locked(ch);
 
   CaptureOptions cap_opts;
-  cap_opts.hevc = profile->encoder == deskmate::protocol::VideoEncoder::Hevc;
+  cap_opts.hevc = negotiated_hevc;
+  cap_opts.pixel_format = sync_plan.target_pixel_format;
+  cap_opts.dynamic_range_mode = req_dr;
+  cap_opts.requested_dynamic_range_raw = req_dr_raw;
+  cap_opts.peer_supports_hdr10 = ch->session->peer_supports_hdr10();
+  cap_opts.hardware_main10_available = hevc_main10_available_;
+  cap_opts.force_fallback_8bit = sync_plan.fallback_8bit;
   cap_opts.width = profile->resolution.width;
   cap_opts.height = profile->resolution.height;
   cap_opts.refresh_hz = target_hz;
@@ -494,6 +549,8 @@ void HostController::ensure_capture_for_channel(
     const auto last_ns = locked->last_mouse_ns.load(std::memory_order_acquire);
     return last_ns > 0 && (now_ns - last_ns) < 10'000'000'000LL;
   });
+  cap_opts.is_virtual_display = active_monitor_is_virtual;
+  cap_opts.vdd_backend = vdd_status_cached(false).backend;
   const bool ok = capture->start(
       cap_opts,
       [weak_ch](EncodedAccessUnit unit) {
@@ -509,16 +566,48 @@ void HostController::ensure_capture_for_channel(
       },
       [this, weak_ch](std::string msg) {
         if (auto locked = weak_ch.lock()) {
+          if (msg == "display_hdr_mode_changed") {
+            locked->capture_force_restart.store(true,
+                                                std::memory_order_release);
+            locked->capture_dirty.store(true, std::memory_order_release);
+            { std::lock_guard wlock(locked->wake_mutex); locked->wakeup = true; }
+            signal_channel(locked);
+            append_log("[link " + std::to_string(locked->link_id) +
+                       "] 检测到显示器 HDR 状态切换，正在重新配置采集管线");
+            return;
+          }
+          bool trigger_nv12_reconfig = false;
           {
             std::lock_guard lock(mutex_);
             locked->capture_error = msg;
-            locked->retry_after =
-                std::chrono::steady_clock::now() + std::chrono::seconds(3);
-            locked->retry_after_ns.store(
-                std::chrono::duration_cast<std::chrono::nanoseconds>(
-                    locked->retry_after.time_since_epoch())
-                    .count(),
-                std::memory_order_release);
+            const bool is_main10_fail =
+                (locked->active_capture_pixel_format ==
+                     deskmate::protocol::PixelFormat::P010 &&
+                 (msg.rfind("main10_hw_", 0) == 0 ||
+                  (locked->capture != nullptr &&
+                   locked->capture->runtime_main10_fallback())));
+            if (is_main10_fail) {
+              if (locked->requested_dynamic_range_mode !=
+                      deskmate::protocol::DynamicRangeMode::Sdr8Bit &&
+                  !locked->unknown_dynamic_range_fallback) {
+                locked->runtime_main10_fallback_latched = true;
+              }
+              trigger_nv12_reconfig = true;
+            } else {
+              locked->retry_after =
+                  std::chrono::steady_clock::now() + std::chrono::seconds(3);
+              locked->retry_after_ns.store(
+                  std::chrono::duration_cast<std::chrono::nanoseconds>(
+                      locked->retry_after.time_since_epoch())
+                      .count(),
+                  std::memory_order_release);
+            }
+          }
+          if (trigger_nv12_reconfig && locked->session != nullptr) {
+            (void)locked->session->request_pixel_format_reconfigure(
+                deskmate::protocol::PixelFormat::Nv12);
+            { std::lock_guard wlock(locked->wake_mutex); locked->wakeup = true; }
+            signal_channel(locked);
           }
           append_log("[link " + std::to_string(locked->link_id) +
                      "] 采集异常: " + msg);
@@ -527,19 +616,35 @@ void HostController::ensure_capture_for_channel(
       error);
 
   if (!ok) {
+    const bool main10_start_fallback = capture->runtime_main10_fallback();
     {
       std::lock_guard lock(mutex_);
       ch->capture_error = error;
-      ch->retry_after =
-          std::chrono::steady_clock::now() + std::chrono::seconds(5);
-      ch->retry_after_ns.store(
-          std::chrono::duration_cast<std::chrono::nanoseconds>(
-              ch->retry_after.time_since_epoch())
-              .count(),
-          std::memory_order_release);
+      if (main10_start_fallback) {
+        if (ch->requested_dynamic_range_mode !=
+                deskmate::protocol::DynamicRangeMode::Sdr8Bit &&
+            !ch->unknown_dynamic_range_fallback) {
+          ch->runtime_main10_fallback_latched = true;
+        }
+      } else {
+        ch->retry_after =
+            std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        ch->retry_after_ns.store(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                ch->retry_after.time_since_epoch())
+                .count(),
+            std::memory_order_release);
+      }
     }
     append_log("[link " + std::to_string(ch->link_id) +
                "] 采集启动失败: " + error);
+    if (main10_start_fallback) {
+      if (ch->session->request_pixel_format_reconfigure(
+              deskmate::protocol::PixelFormat::Nv12)) {
+        { std::lock_guard wlock(ch->wake_mutex); ch->wakeup = true; }
+        signal_channel(ch);
+      }
+    }
     return;
   }
 
@@ -552,12 +657,19 @@ void HostController::ensure_capture_for_channel(
   // ch->capture is never dereferenced without mutex_ protection.
   const std::string encoder_summary = capture->status_summary();
   const EffectiveColorSpace active_color = capture->effective_color_space();
-  const std::string active_color_label =
-      effective_color_space_label(active_color);
+  const auto active_pix_fmt = capture->active_pixel_format();
+  const auto active_dr = capture->effective_dynamic_range();
+  const bool active_fb8 = capture->fallback_8bit();
+  const bool active_parsec_limited = capture->parsec_vdd_hdr_limited();
+  const std::string active_color_label = capture->color_diagnostic_label();
   const std::string res_text = ch->session->negotiated_summary();
   {
     std::lock_guard lock(mutex_);
     ch->capture = std::move(capture);
+    ch->active_capture_pixel_format = active_pix_fmt;
+    ch->capture_effective_dynamic_range = active_dr;
+    ch->capture_fallback_8bit = active_fb8;
+    ch->capture_parsec_vdd_hdr_limited = active_parsec_limited;
     ch->effective_color_space_label = active_color_label;
     ch->capture_active.store(true, std::memory_order_release);
     ch->capture_error.clear();
@@ -568,7 +680,9 @@ void HostController::ensure_capture_for_channel(
                               res_text, true);
   }
   ch->session->send_color_profile_ack(
-      color_profile_mode_for_effective(active_color));
+      color_profile_mode_for_effective(active_color), active_dr, active_fb8);
+  { std::lock_guard wlock(ch->wake_mutex); ch->wakeup = true; }
+  signal_channel(ch);
   // try_configure_mft_types silently steps the encoder down (120 -> 90 -> 60
   // -> 30) when the hardware MFT rejects a mode. Surface the effective rate so
   // a "90/120 Hz feels slow" report is not misdiagnosed as a transport bug.

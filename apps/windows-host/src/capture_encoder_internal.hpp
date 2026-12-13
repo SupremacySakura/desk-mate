@@ -103,13 +103,26 @@ inline constexpr GUID kMfLowLatencyAttr = {
     0xed7a,
     0x40e1,
     {0x88, 0xe8, 0xb2, 0x27, 0x27, 0xa0, 0x24, 0xee}};
+// Local MF constants so MSVC and MinGW/older Windows SDKs compile cleanly.
+inline constexpr GUID kMfVideoFormatP010 = {
+    0x30313050,
+    0x0000,
+    0x0010,
+    {0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}};
+inline constexpr UINT32 kHevcProfileMain10 = 2U;  // eAVEncH265VProfile_Main_420_10
+inline constexpr UINT32 kMfVideoPrimariesBt2020 = 9U;
+inline constexpr UINT32 kMfVideoPrimariesDciP3 = 11U;
+inline constexpr UINT32 kMfVideoTransFunc2084 = 15U;
+inline constexpr UINT32 kMfVideoTransferMatrixBt2020_10 = 4U;
 
-bool try_configure_mft_types(IMFTransform* encoder, int width, int height,
-                             double requested_fps, bool hevc, UINT32 bitrate,
-                             double& chosen_fps_out, HRESULT& last_out_hr,
-                             HRESULT& last_in_hr,
-                             bool target_display_p3 = false,
-                             bool* p3_accepted_out = nullptr);
+bool try_configure_mft_types(
+    IMFTransform* encoder, int width, int height, double requested_fps,
+    bool hevc, UINT32 bitrate, double& chosen_fps_out, HRESULT& last_out_hr,
+    HRESULT& last_in_hr, bool target_display_p3 = false,
+    bool* p3_accepted_out = nullptr, bool p010_input = false,
+    deskmate::protocol::DynamicRangeMode dynamic_range_mode =
+        deskmate::protocol::DynamicRangeMode::Sdr8Bit,
+    bool* color_meta_accepted_out = nullptr);
 std::string wide_to_utf8(const wchar_t* text);
 std::wstring utf8_to_wide(const std::string& text);
 std::uint32_t stable_display_id(const std::string& device_name,

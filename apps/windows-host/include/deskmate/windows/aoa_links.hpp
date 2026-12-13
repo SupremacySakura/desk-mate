@@ -165,9 +165,21 @@ class LinkSession {
   [[nodiscard]] virtual std::uint64_t color_profile_revision() const {
     return 0;
   }
+  [[nodiscard]] virtual bool is_reconfiguring() const { return false; }
+  [[nodiscard]] virtual bool peer_supports_hdr10() const { return false; }
+  [[nodiscard]] virtual bool request_pixel_format_reconfigure(
+      deskmate::protocol::PixelFormat target_format) {
+    (void)target_format;
+    return false;
+  }
   virtual void send_color_profile_ack(
-      deskmate::protocol::ColorProfileMode effective_mode) {
+      deskmate::protocol::ColorProfileMode effective_mode,
+      deskmate::protocol::DynamicRangeMode effective_dynamic_range =
+          deskmate::protocol::DynamicRangeMode::Sdr8Bit,
+      bool fallback_8bit = false) {
     (void)effective_mode;
+    (void)effective_dynamic_range;
+    (void)fallback_8bit;
   }
   virtual bool send_mic_control(deskmate::protocol::MicControlMessage msg) {
     (void)msg;

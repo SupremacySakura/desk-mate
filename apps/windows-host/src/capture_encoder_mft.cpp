@@ -16,29 +16,35 @@ using Microsoft::WRL::ComPtr;
 
 namespace {
 
-// Every media type the host produces is limited-range (studio swing) with
-// BT.709 transfer & matrix; primaries are Display P3 (DCI-P3 = 11) when
-// Display P3 passthrough is active, or BT.709 otherwise.
+// Every media type the host produces is limited-range (studio swing).
+// HDR10 PQ uses BT.2020 primaries / ST.2084 transfer / BT.2020-10 matrix;
+// SDR (8-bit or 10-bit) uses BT.709 transfer & matrix with Display P3 or BT.709
+// primaries.
 constexpr UINT32 kVideoNominalRange16_235 = MFNominalRange_16_235;
 constexpr UINT32 kVideoTransferMatrixBt709 = MFVideoTransferMatrix_BT709;
 constexpr UINT32 kVideoPrimariesBt709 = MFVideoPrimaries_BT709;
-// MFVideoPrimaries_DCI_P3 (11) — numeric constant for MinGW / older SDK compat.
-constexpr UINT32 kVideoPrimariesDisplayP3 = 11U;
 constexpr UINT32 kVideoTransFunc709 = MFVideoTransFunc_709;
 
-void set_limited_color_attributes(IMFMediaType* type, bool display_p3) {
+void set_limited_color_attributes(IMFMediaType* type, bool display_p3,
+                                  bool hdr10_pq = false) {
   type->SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, kVideoNominalRange16_235);
-  type->SetUINT32(MF_MT_YUV_MATRIX, kVideoTransferMatrixBt709);
-  type->SetUINT32(MF_MT_VIDEO_PRIMARIES,
-                  display_p3 ? kVideoPrimariesDisplayP3 : kVideoPrimariesBt709);
-  type->SetUINT32(MF_MT_TRANSFER_FUNCTION, kVideoTransFunc709);
+  if (hdr10_pq) {
+    type->SetUINT32(MF_MT_YUV_MATRIX, kMfVideoTransferMatrixBt2020_10);
+    type->SetUINT32(MF_MT_VIDEO_PRIMARIES, kMfVideoPrimariesBt2020);
+    type->SetUINT32(MF_MT_TRANSFER_FUNCTION, kMfVideoTransFunc2084);
+  } else {
+    type->SetUINT32(MF_MT_YUV_MATRIX, kVideoTransferMatrixBt709);
+    type->SetUINT32(MF_MT_VIDEO_PRIMARIES,
+                    display_p3 ? kMfVideoPrimariesDciP3 : kVideoPrimariesBt709);
+    type->SetUINT32(MF_MT_TRANSFER_FUNCTION, kVideoTransFunc709);
+  }
 }
 
 // Some vendor MFTs reject media types carrying extended colour metadata on
-// SetOutputType / SetInputType even though the NV12 pixel layout is identical.
-// Clearing just the optional colour keys keeps encoder startup working; the
-// stream is still encoded from BT.709 limited NV12, only the in-band VUI hint
-// is lost, so log it loudly instead of silently degrading.
+// SetOutputType / SetInputType even though the NV12/P010 pixel layout is
+// identical. Clearing just the optional colour keys keeps encoder startup
+// working; for HDR10 callers inspect color_meta_accepted_out so they never
+// silently claim BT.2020/PQ when the MFT rejected VUI metadata.
 void clear_color_attributes(IMFMediaType* type) {
   type->DeleteItem(MF_MT_VIDEO_NOMINAL_RANGE);
   type->DeleteItem(MF_MT_YUV_MATRIX);
@@ -56,14 +62,30 @@ void log_color_attribute_fallback(const char* direction, HRESULT hr) {
 
 }  // namespace
 
-bool try_configure_mft_types(IMFTransform* encoder, int width, int height,
-                             double requested_fps, bool hevc, UINT32 bitrate,
-                             double& chosen_fps_out, HRESULT& last_out_hr,
-                             HRESULT& last_in_hr, bool target_display_p3,
-                             bool* p3_accepted_out) {
+bool try_configure_mft_types(
+    IMFTransform* encoder, int width, int height, double requested_fps,
+    bool hevc, UINT32 bitrate, double& chosen_fps_out, HRESULT& last_out_hr,
+    HRESULT& last_in_hr, bool target_display_p3, bool* p3_accepted_out,
+    bool p010_input, deskmate::protocol::DynamicRangeMode dynamic_range_mode,
+    bool* color_meta_accepted_out) {
   if (p3_accepted_out != nullptr) {
     *p3_accepted_out = false;
   }
+  if (color_meta_accepted_out != nullptr) {
+    *color_meta_accepted_out = false;
+  }
+  if (p010_input && !hevc) {
+    last_out_hr = E_INVALIDARG;
+    last_in_hr = E_INVALIDARG;
+    return false;
+  }
+  const bool hdr10_pq =
+      p010_input &&
+      dynamic_range_mode == deskmate::protocol::DynamicRangeMode::Hdr10Pq;
+  const bool effective_target_p3 = !hdr10_pq && target_display_p3;
+  const GUID input_subtype =
+      p010_input ? kMfVideoFormatP010 : MFVideoFormat_NV12;
+
   double fps_candidates[5]{std::clamp(requested_fps, 1.0, 240.0), 0.0, 0.0, 0.0,
                            0.0};
   std::size_t fps_count = 1;
@@ -81,9 +103,12 @@ bool try_configure_mft_types(IMFTransform* encoder, int width, int height,
   }
 
   const UINT32 profiles_h264[3] = {77U /*Main*/, 100U /*High*/, 0U};
-  const UINT32 profiles_hevc[2] = {1U /*Main*/, 0U};
-  const UINT32* profiles = hevc ? profiles_hevc : profiles_h264;
-  const std::size_t profile_count = hevc ? 2U : 3U;
+  const UINT32 profiles_hevc_8bit[2] = {1U /*Main*/, 0U};
+  const UINT32 profiles_hevc_main10[1] = {kHevcProfileMain10};
+  const UINT32* profiles =
+      hevc ? (p010_input ? profiles_hevc_main10 : profiles_hevc_8bit)
+           : profiles_h264;
+  const std::size_t profile_count = hevc ? (p010_input ? 1U : 2U) : 3U;
 
   last_out_hr = E_FAIL;
   last_in_hr = E_FAIL;
@@ -114,17 +139,20 @@ bool try_configure_mft_types(IMFTransform* encoder, int width, int height,
       MFSetAttributeRatio(output.Get(), MF_MT_FRAME_RATE, fps_num, fps_den);
       MFSetAttributeRatio(output.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
 
-      bool output_p3_ok = target_display_p3;
-      set_limited_color_attributes(output.Get(), output_p3_ok);
+      bool output_p3_ok = effective_target_p3;
+      bool output_color_meta_ok = true;
+      set_limited_color_attributes(output.Get(), output_p3_ok, hdr10_pq);
       last_out_hr = encoder->SetOutputType(0, output.Get(), 0);
       if (FAILED(last_out_hr) && output_p3_ok) {
         log_color_attribute_fallback("output(P3)", last_out_hr);
         output_p3_ok = false;
-        set_limited_color_attributes(output.Get(), false);
+        set_limited_color_attributes(output.Get(), false, false);
         last_out_hr = encoder->SetOutputType(0, output.Get(), 0);
       }
       if (FAILED(last_out_hr)) {
-        log_color_attribute_fallback("output", last_out_hr);
+        log_color_attribute_fallback(hdr10_pq ? "output(HDR10)" : "output",
+                                     last_out_hr);
+        output_color_meta_ok = false;
         clear_color_attributes(output.Get());
         last_out_hr = encoder->SetOutputType(0, output.Get(), 0);
       }
@@ -132,12 +160,11 @@ bool try_configure_mft_types(IMFTransform* encoder, int width, int height,
         continue;
       }
 
-      // Configure matching NV12 input type (try direct construct first, then
-      // enumerated NV12 available types).
+      // Configure matching input type (P010 for Main10, NV12 for 8-bit).
       ComPtr<IMFMediaType> input;
       if (SUCCEEDED(MFCreateMediaType(&input)) && input != nullptr) {
         input->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-        input->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12);
+        input->SetGUID(MF_MT_SUBTYPE, input_subtype);
         input->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
         MFSetAttributeSize(input.Get(), MF_MT_FRAME_SIZE,
                            static_cast<UINT32>(width),
@@ -145,16 +172,21 @@ bool try_configure_mft_types(IMFTransform* encoder, int width, int height,
         MFSetAttributeRatio(input.Get(), MF_MT_FRAME_RATE, fps_num, fps_den);
         MFSetAttributeRatio(input.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
         bool input_p3_ok = output_p3_ok;
-        set_limited_color_attributes(input.Get(), input_p3_ok);
+        bool input_color_meta_ok = output_color_meta_ok;
+        if (input_color_meta_ok) {
+          set_limited_color_attributes(input.Get(), input_p3_ok, hdr10_pq);
+        }
         last_in_hr = encoder->SetInputType(0, input.Get(), 0);
         if (FAILED(last_in_hr) && input_p3_ok) {
           log_color_attribute_fallback("input(P3)", last_in_hr);
           input_p3_ok = false;
-          set_limited_color_attributes(input.Get(), false);
+          set_limited_color_attributes(input.Get(), false, false);
           last_in_hr = encoder->SetInputType(0, input.Get(), 0);
         }
-        if (FAILED(last_in_hr)) {
-          log_color_attribute_fallback("input", last_in_hr);
+        if (FAILED(last_in_hr) && input_color_meta_ok) {
+          log_color_attribute_fallback(hdr10_pq ? "input(HDR10)" : "input",
+                                       last_in_hr);
+          input_color_meta_ok = false;
           clear_color_attributes(input.Get());
           last_in_hr = encoder->SetInputType(0, input.Get(), 0);
         }
@@ -162,6 +194,10 @@ bool try_configure_mft_types(IMFTransform* encoder, int width, int height,
           chosen_fps_out = fps;
           if (p3_accepted_out != nullptr) {
             *p3_accepted_out = output_p3_ok && input_p3_ok;
+          }
+          if (color_meta_accepted_out != nullptr) {
+            *color_meta_accepted_out =
+                output_color_meta_ok && input_color_meta_ok;
           }
           return true;
         }
@@ -176,10 +212,12 @@ bool try_configure_mft_types(IMFTransform* encoder, int width, int height,
         }
         GUID subtype = GUID_NULL;
         if (FAILED(avail->GetGUID(MF_MT_SUBTYPE, &subtype)) ||
-            subtype != MFVideoFormat_NV12) {
+            subtype != input_subtype) {
           continue;
         }
-        const int max_passes = output_p3_ok ? 3 : 2;
+        const int max_passes =
+            hdr10_pq ? (output_color_meta_ok ? 2 : 1)
+                     : (output_p3_ok ? 3 : 2);
         for (int pass = 0; pass < max_passes; ++pass) {
           ComPtr<IMFMediaType> candidate;
           if (FAILED(MFCreateMediaType(&candidate)) || candidate == nullptr) {
@@ -193,15 +231,25 @@ bool try_configure_mft_types(IMFTransform* encoder, int width, int height,
           MFSetAttributeSize(candidate.Get(), MF_MT_FRAME_SIZE,
                              static_cast<UINT32>(width),
                              static_cast<UINT32>(height));
-          MFSetAttributeRatio(candidate.Get(), MF_MT_FRAME_RATE,
-                              static_cast<UINT32>(fps), 1);
+          MFSetAttributeRatio(candidate.Get(), MF_MT_FRAME_RATE, fps_num,
+                              fps_den);
           MFSetAttributeRatio(candidate.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
           bool pass_p3 = false;
-          if (output_p3_ok && pass == 0) {
+          bool pass_color_meta = false;
+          if (hdr10_pq) {
+            if (output_color_meta_ok && pass == 0) {
+              pass_color_meta = true;
+              set_limited_color_attributes(candidate.Get(), false, true);
+            } else {
+              clear_color_attributes(candidate.Get());
+            }
+          } else if (output_p3_ok && pass == 0) {
             pass_p3 = true;
-            set_limited_color_attributes(candidate.Get(), true);
+            pass_color_meta = true;
+            set_limited_color_attributes(candidate.Get(), true, false);
           } else if (pass < max_passes - 1) {
-            set_limited_color_attributes(candidate.Get(), false);
+            pass_color_meta = true;
+            set_limited_color_attributes(candidate.Get(), false, false);
           } else {
             clear_color_attributes(candidate.Get());
           }
@@ -211,10 +259,15 @@ bool try_configure_mft_types(IMFTransform* encoder, int width, int height,
             if (p3_accepted_out != nullptr) {
               *p3_accepted_out = output_p3_ok && pass_p3;
             }
+            if (color_meta_accepted_out != nullptr) {
+              *color_meta_accepted_out =
+                  output_color_meta_ok && pass_color_meta;
+            }
             return true;
           }
           if (pass == 0) {
-            log_color_attribute_fallback("input", last_in_hr);
+            log_color_attribute_fallback(hdr10_pq ? "input(HDR10)" : "input",
+                                         last_in_hr);
           }
         }
       }
@@ -425,6 +478,102 @@ bool probe_hevc_encoder_available() {
   return available;
 }
 
+bool probe_hevc_main10_hardware_available() {
+  using Microsoft::WRL::ComPtr;
+  const HRESULT mf_hr = MFStartup(MF_VERSION, MFSTARTUP_LITE);
+  if (FAILED(mf_hr)) {
+    return false;
+  }
+  bool available = false;
+  {
+    // Create a lightweight D3D11 device + IMFDXGIDeviceManager so D3D11-aware
+    // hardware HEVC Main10 MFTs accept P010 configuration during probing.
+    ComPtr<ID3D11Device> d3d_device;
+    ComPtr<ID3D11DeviceContext> d3d_context;
+    ComPtr<IMFDXGIDeviceManager> dxgi_manager;
+    UINT reset_token = 0;
+    const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1,
+                                        D3D_FEATURE_LEVEL_11_0};
+    const HRESULT dev_hr = D3D11CreateDevice(
+        nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
+        D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+        levels, static_cast<UINT>(std::size(levels)), D3D11_SDK_VERSION,
+        &d3d_device, nullptr, &d3d_context);
+    if (SUCCEEDED(dev_hr) && d3d_device != nullptr) {
+      ComPtr<ID3D10Multithread> mt;
+      if (SUCCEEDED(d3d_device.As(&mt)) && mt != nullptr) {
+        mt->SetMultithreadProtected(TRUE);
+      }
+      if (SUCCEEDED(MFCreateDXGIDeviceManager(&reset_token, &dxgi_manager)) &&
+          dxgi_manager != nullptr) {
+        if (FAILED(dxgi_manager->ResetDevice(d3d_device.Get(), reset_token))) {
+          dxgi_manager.Reset();
+        }
+      }
+    }
+
+    MFT_REGISTER_TYPE_INFO input_type{MFMediaType_Video,
+                                      capture_detail::kMfVideoFormatP010};
+    MFT_REGISTER_TYPE_INFO output_type{MFMediaType_Video, MFVideoFormat_HEVC};
+    IMFActivate** activates = nullptr;
+    UINT32 count = 0;
+    // Strictly hardware MFTs only — never fall back to software Main10.
+    const UINT32 flags = MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER;
+    const HRESULT hr = MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER, flags, &input_type,
+                                 &output_type, &activates, &count);
+    if (SUCCEEDED(hr) && count > 0 && activates != nullptr) {
+      for (UINT32 i = 0; i < count; ++i) {
+        if (!available) {
+          ComPtr<IMFTransform> mft;
+          if (SUCCEEDED(activates[i]->ActivateObject(IID_PPV_ARGS(&mft))) &&
+              mft != nullptr) {
+            ComPtr<IMFAttributes> attrs;
+            UINT32 async_flag = 0;
+            UINT32 d3d11_aware = 0;
+            bool setup_ok = true;
+            if (SUCCEEDED(mft->GetAttributes(&attrs)) && attrs != nullptr) {
+              if (SUCCEEDED(attrs->GetUINT32(MF_TRANSFORM_ASYNC, &async_flag)) &&
+                  async_flag != 0) {
+                setup_ok = SUCCEEDED(
+                    attrs->SetUINT32(MF_TRANSFORM_ASYNC_UNLOCK, TRUE));
+              }
+              if (setup_ok && dxgi_manager != nullptr &&
+                  SUCCEEDED(attrs->GetUINT32(MF_SA_D3D11_AWARE, &d3d11_aware)) &&
+                  d3d11_aware != 0) {
+                const HRESULT d3d_hr = mft->ProcessMessage(
+                    MFT_MESSAGE_SET_D3D_MANAGER,
+                    reinterpret_cast<ULONG_PTR>(dxgi_manager.Get()));
+                if (FAILED(d3d_hr)) {
+                  setup_ok = false;
+                }
+              }
+            }
+            if (setup_ok) {
+              double chosen_fps = 60.0;
+              HRESULT out_hr = E_FAIL;
+              HRESULT in_hr = E_FAIL;
+              bool color_meta_accepted = false;
+              const bool ok = capture_detail::try_configure_mft_types(
+                  mft.Get(), 1920, 1080, 60.0, /*hevc=*/true, 16'000'000U,
+                  chosen_fps, out_hr, in_hr, /*target_display_p3=*/false,
+                  /*p3_accepted_out=*/nullptr, /*p010_input=*/true,
+                  deskmate::protocol::DynamicRangeMode::Hdr10Pq,
+                  &color_meta_accepted);
+              available = ok && color_meta_accepted;
+            }
+            mft.Reset();
+            activates[i]->ShutdownObject();
+          }
+        }
+        activates[i]->Release();
+      }
+      CoTaskMemFree(activates);
+    }
+  }
+  MFShutdown();
+  return available;
+}
+
 }  // namespace deskmate::windows
 
 #else
@@ -432,6 +581,7 @@ bool probe_hevc_encoder_available() {
 namespace deskmate::windows {
 
 bool probe_hevc_encoder_available() { return false; }
+bool probe_hevc_main10_hardware_available() { return false; }
 
 }  // namespace deskmate::windows
 

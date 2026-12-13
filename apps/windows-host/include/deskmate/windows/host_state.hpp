@@ -193,6 +193,10 @@ struct ActiveSessionView {
       deskmate::protocol::StreamQualityPreset::Standard};
   std::uint16_t max_bitrate_mbps{0};
   std::string effective_color_space_label{"sRGB (BT.709)"};
+  std::string pixel_format_label{"NV12 (8-bit)"};
+  bool hdr10_active{false};
+  bool fallback_8bit{false};
+  bool parsec_vdd_hdr_limited{false};
   int live_fps{};
   double live_bitrate_mbps{};
   std::uint64_t input_event_count{};
@@ -284,6 +288,7 @@ struct HostUiState {
   std::vector<DisplayChoice> physical_displays;
   std::uintptr_t selected_monitor{0};
   bool hevc_available{true};
+  bool hevc_main10_available{false};
   bool native_touch_available{false};
   bool driver_missing{false};
   bool candidate_driver_missing{false};
