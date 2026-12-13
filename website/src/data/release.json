@@ -1,17 +1,17 @@
 {
 	"schema": 1,
-	"source": "github-release",
-	"version": "1.18.1",
-	"tag": "v1.18.1",
-	"publishedAt": "2026-12-10T04:05:31Z",
-	"releaseUrl": "https://github.com/SupremacySakura/desk-mate/releases/tag/v1.18.1",
-	"downloadBase": "https://github.com/SupremacySakura/desk-mate/releases/download/v1.18.1",
-	"notes": "相对 `v1.18.0` 的主要差异：\n\n### ✨ 新增功能\n- **鸿蒙 / Android 电脑端下载地址提示卡（`apps/harmonyos-client`、`apps/android-client`，PR #27）**：双端客户端在首页未连接引导区与设置 / 关于页新增「电脑端下载」提示卡，展示官网（`https://supremacysakura.github.io/desk-mate/`）与 GitHub Releases 下载地址，仅提供纯文本展示与免权限本地复制，零外链跳转与零新增网络权限。\n\n### ⚡ 体验优化与文档同步\n- **中英文 README 与 Windows Ink 使用指引更新（`README.md`、`README.en.md`、`website/`，PR #26、PR #28）**：更新中英文 README 展示截图、官网入口与目录锚点；在官网 Windows 指南与数位屏文档补充 Windows Ink（`WM_POINTER`）与 Krita 输入 API 切换说明（在 Krita 中使用 Windows 端免驱压感需于「设置 → 配置 Krita → 数位板设置」切换为 `Windows 8+ Pointer Input (Windows Ink)` 并重启）。\n\n### 🐛 问题修复\n- **修复鸿蒙副屏 / 镜像模式数位屏直画不可用与 macOS 镜像笔边界（`apps/harmonyos-client`、`apps/macos-host`，PR #25）**：在鸿蒙 `XComponent` 上方新增透明 ArkTS 交互承接层，彻底解决 `libraryname` 吞掉 ArkTS 触控 / 悬停事件导致的扩展屏 / 镜像屏手写笔直画与 10 秒笔激活双指手势不可用问题；macOS 端补齐镜像副屏 `targetBoundsForPen` 边界映射。\n- **修复核心心跳误断连与 Windows 虚拟屏 / 多屏合成笔坐标（`core/`、`apps/windows-host`，PR #25）**：`core/src/session.cpp` 调整 `EndpointCore::pump()` 为先消费接收缓冲区再判超时；Windows 端引入每链路异步 `CaptureSyncWorker` 将虚拟屏建屏 / 采集初始化移出 USB 心跳线程，彻底消除慢速建屏触发 3 秒心跳断连；同步修复 Windows `InjectSyntheticPointerInput` 相对虚拟桌面左上角 `(SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN)` 坐标偏移、虚拟屏/拓扑变化自动重建合成笔句柄、Per-Monitor V2 DPI 守卫及多屏目标同步。\n\n安装与驱动说明请见 [README.md](https://github.com/SupremacySakura/desk-mate/blob/main/README.md) 与 [官方在线文档](https://supremacysakura.github.io/desk-mate/)。",
+	"source": "fallback",
+	"version": "1.20.0",
+	"tag": "v1.20.0",
+	"publishedAt": "2026-12-13T00:00:00Z",
+	"releaseUrl": "https://github.com/SupremacySakura/desk-mate/releases/tag/v1.20.0",
+	"downloadBase": "https://github.com/SupremacySakura/desk-mate/releases/download/v1.20.0",
+	"notes": "DeskMate v1.20.0：CSP 手腕防误触根治与原生双指画布手势、屏幕排列记忆与插线自动连接开关、全链路 8-bit 色彩还原与 Display P3 透传、纯 USB 虚拟麦克风（macOS 内置 HAL 插件 + Windows VB-Cable 桥接）及全链路稳态收敛。",
 	"highlights": [
-		"全端数位屏直画与纯数位板模式（含自定义压感曲线、笔手并行双指手势与 ExpressKeys）",
-		"鸿蒙 / Android 客户端内置电脑端下载地址提示卡（零新增网络权限）",
-		"Windows 异步建屏与合成笔坐标修复，彻底消除慢速建屏心跳断连",
-		"官网国内高速下载分流与 macOS Homebrew Cask / DMG 一键引导"
+		"数位屏手腕防误触根治（450 ms 悬停续期保护 + 持久化掌压屏蔽 + HUD 仅笔防误触）与原生双指画布手势",
+		"双桌面端「锚点显示器 + 精确偏移 (dx, dy)」屏幕排列记忆与插线自动连接 / Android USB 自启动开关",
+		"全链路 8-bit 色彩还原与 Display P3 透传（客户端自动 / 标准 sRGB / 广色域 P3 实时切换）",
+		"纯 USB 平板变电脑麦克风（macOS 内置双架构 HAL 插件 + Windows VB-Cable 桥接，按需权限、不做后台录音）"
 	],
 	"mirrors": [
 		{
@@ -35,45 +35,43 @@
 			"label": "macOS Apple Silicon",
 			"os": "macOS 15.0+ · arm64",
 			"primary": {
-				"file": "DeskMate-v1.18.1-macos-arm64.dmg",
-				"url": "https://github.com/SupremacySakura/desk-mate/releases/download/v1.18.1/DeskMate-v1.18.1-macos-arm64.dmg",
-				"size": 1831825,
-				"sha256": "342672c29d1b7708683200aa7bc70adebd38e33920b61c67240a4c40b060aa18",
+				"file": "DeskMate-v1.20.0-macos-arm64.dmg",
+				"url": "https://github.com/SupremacySakura/desk-mate/releases/download/v1.20.0/DeskMate-v1.20.0-macos-arm64.dmg",
+				"size": 0,
+				"sha256": null,
 				"format": "DMG",
 				"directMirrors": []
 			},
 			"extras": [
 				{
-					"file": "DeskMate-v1.18.1-macos-arm64.zip",
-					"url": "https://github.com/SupremacySakura/desk-mate/releases/download/v1.18.1/DeskMate-v1.18.1-macos-arm64.zip",
-					"size": 1351086,
-					"sha256": "b3b9215f78d4ff5472e22b6c9695080568d560483b1d25f6bfbd11ae967530c8",
-					"format": "ZIP",
-					"signature": "354c9ab18971231e38967ba31e66227ffb071caed8a23c7abd6e5a7c6f00297e33938d80bcd1c4603f011341743b8af8b8289adc672ac25f52d39b655fc8c005",
+					"file": "DeskMate-v1.20.0-macos-arm64.zip",
+					"url": "https://github.com/SupremacySakura/desk-mate/releases/download/v1.20.0/DeskMate-v1.20.0-macos-arm64.zip",
+					"size": 0,
+					"sha256": null,
+					"format": "ZIP（应用内自动更新包）",
 					"directMirrors": []
 				}
 			],
-			"notes": "双击 .dmg 后把「桌伴副屏.app」拖入「应用程序」，或使用下方 Homebrew Cask 一键安装（免隔离弹窗）。DMG 安装包内置 libusb，首次打开如遇 Gatekeeper 拦截，可在下方一键复制 xattr 命令解除隔离。"
+			"notes": "双击 .dmg 后把「桌伴副屏.app」拖入「应用程序」，或使用下方 Homebrew Cask 一键安装（免隔离弹窗）。DMG 安装包内置 libusb 与双架构虚拟麦克风 HAL 插件，首次打开如遇 Gatekeeper 拦截，可在下方一键复制 xattr 命令解除隔离。"
 		},
 		"macos-x86_64": {
 			"label": "macOS Intel",
 			"os": "macOS 15.0+ · x86_64",
 			"primary": {
-				"file": "DeskMate-v1.18.1-macos-x86_64.dmg",
-				"url": "https://github.com/SupremacySakura/desk-mate/releases/download/v1.18.1/DeskMate-v1.18.1-macos-x86_64.dmg",
-				"size": 1947578,
-				"sha256": "27444126f31f924a0c170391e995d877fdac64bea5599545de40d662edc6ffb8",
+				"file": "DeskMate-v1.20.0-macos-x86_64.dmg",
+				"url": "https://github.com/SupremacySakura/desk-mate/releases/download/v1.20.0/DeskMate-v1.20.0-macos-x86_64.dmg",
+				"size": 0,
+				"sha256": null,
 				"format": "DMG",
 				"directMirrors": []
 			},
 			"extras": [
 				{
-					"file": "DeskMate-v1.18.1-macos-x86_64.zip",
-					"url": "https://github.com/SupremacySakura/desk-mate/releases/download/v1.18.1/DeskMate-v1.18.1-macos-x86_64.zip",
-					"size": 1442997,
-					"sha256": "bb88c4435c1b6ee6dc8751e3b88ad0fe7d59753dd7427e9ea2d3e3dbfe62cf42",
-					"format": "ZIP",
-					"signature": "3054751448b41678fdd416aa1cb0db72ee8e2b8f6ff5199f4f81f10305e61e47f43d87860c413b18cb156eb6ba0aa2590a9048e4007c9e8e0724a039827a9f0a",
+					"file": "DeskMate-v1.20.0-macos-x86_64.zip",
+					"url": "https://github.com/SupremacySakura/desk-mate/releases/download/v1.20.0/DeskMate-v1.20.0-macos-x86_64.zip",
+					"size": 0,
+					"sha256": null,
+					"format": "ZIP（应用内自动更新包）",
 					"directMirrors": []
 				}
 			],
@@ -83,27 +81,36 @@
 			"label": "Windows 主控端",
 			"os": "Windows 10 / 11 · x64",
 			"primary": {
-				"file": "DeskMate-v1.18.1-windows-x64.zip",
-				"url": "https://github.com/SupremacySakura/desk-mate/releases/download/v1.18.1/DeskMate-v1.18.1-windows-x64.zip",
-				"size": 13835401,
-				"sha256": "1d1f524e868db463f149dd074476e73d6ad4e36f7b4eca2f99507e530d4d9b1d",
-				"format": "ZIP",
-				"signature": "2af86371095c36e969731488e47d404330b51c43f038c66424b2267f19248fafd01ca026eea756cd8cbbd99ac31af7e9f443e5895507d9d2c96a591951e12507",
+				"file": "DeskMate-v1.20.0-windows-x64-setup.exe",
+				"url": "https://github.com/SupremacySakura/desk-mate/releases/download/v1.20.0/DeskMate-v1.20.0-windows-x64-setup.exe",
+				"size": 0,
+				"sha256": null,
+				"format": "EXE",
+				"badge": "推荐 · 内置虚拟屏驱动",
 				"directMirrors": []
 			},
-			"extras": [],
-			"notes": "解压后直接运行静态链接的「桌伴副屏.exe」（无需 VC++ 运行库或额外 DLL）。压缩包 drivers/ 目录已内置 zadig-2.9.exe、parsec-vdd-0.45.0.0-setup.exe 与 wdi-bind.exe，首次使用需完成 WinUSB 绑定与 Parsec VDD 虚拟屏驱动安装。"
+			"extras": [
+				{
+					"file": "DeskMate-v1.20.0-windows-x64.zip",
+					"url": "https://github.com/SupremacySakura/desk-mate/releases/download/v1.20.0/DeskMate-v1.20.0-windows-x64.zip",
+					"size": 0,
+					"sha256": null,
+					"format": "ZIP",
+					"badge": "绿色便携版",
+					"directMirrors": []
+				}
+			],
+			"notes": "推荐下载安装器（.exe）：内置静默安装 Parsec VDD 虚拟屏驱动并自动注册开始菜单/卸载项；也可选择右侧绿色便携版 .zip，解压后直接运行静态链接的「桌伴副屏.exe」（压缩包 drivers/ 目录已内置 zadig-2.9.exe、parsec-vdd-0.45.0.0-setup.exe 与 wdi-bind.exe）。"
 		},
 		"android": {
 			"label": "Android 客户端",
 			"os": "Android 8.0+（minSdk 26）",
 			"primary": {
-				"file": "DeskMate-v1.18.1-android.apk",
-				"url": "https://github.com/SupremacySakura/desk-mate/releases/download/v1.18.1/DeskMate-v1.18.1-android.apk",
-				"size": 1282718,
-				"sha256": "8b0b1c753d7e6323f4cda498734a1ca756e2dfac8d7a45155d2dd2835fefb9e0",
+				"file": "DeskMate-v1.20.0-android.apk",
+				"url": "https://github.com/SupremacySakura/desk-mate/releases/download/v1.20.0/DeskMate-v1.20.0-android.apk",
+				"size": 0,
+				"sha256": null,
 				"format": "APK",
-				"signature": "ca37b8d244b095d0f6506ad80bdf947312c8d8560cd15e36bc272fbcdb75c75a6019c95c6291cf556775717d6674603a9d2b2256d840b4fca91f92b180f30b02",
 				"directMirrors": []
 			},
 			"extras": [],
@@ -113,12 +120,11 @@
 			"label": "HarmonyOS NEXT 客户端",
 			"os": "HarmonyOS NEXT（compatibleSdkVersion 6.1.1(24)）",
 			"primary": {
-				"file": "DeskMate-v1.18.1-harmonyos-unsigned.hap",
-				"url": "https://github.com/SupremacySakura/desk-mate/releases/download/v1.18.1/DeskMate-v1.18.1-harmonyos-unsigned.hap",
-				"size": 2771580,
-				"sha256": "bea14cd8e404fd91912bf90b9d81567ec50dc49d01f4932eb3d73f5ef9a2ebdf",
+				"file": "DeskMate-v1.20.0-harmonyos-unsigned.hap",
+				"url": "https://github.com/SupremacySakura/desk-mate/releases/download/v1.20.0/DeskMate-v1.20.0-harmonyos-unsigned.hap",
+				"size": 0,
+				"sha256": null,
 				"format": "HAP（未签名）",
-				"signature": "835754c184a97470d7226eb2d4845de73e5fc47df0e98bf40e259fb614556c8d3f81e2bd1dc600f7e5c47f597fd456426fc4dc1cda6c2a3a1ab032a7c8bd220c",
 				"directMirrors": []
 			},
 			"extras": [],

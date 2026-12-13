@@ -19,7 +19,7 @@ description: 四模式反向触控、键盘与触控板 + Touch Bar 热切换、
 - 每条 `DeviceChannel` 拥有独立的 `TouchInputEngine` 状态机，并映射到对应显示器的全局 CoreGraphics `bounds`，实现多台设备各自在自身扩展屏幕内的独立操作。
 - 前两种「实验性」模式在签名具备 `IOHIDUserDevice` Virtual HID 权限时启用原生通路，否则自动无感回退到 CoreGraphics / 相对触控板手势映射。
 - 移动端在 C++ 原生层采集多指触点（HarmonyOS 通过 `OH_NativeXComponent`，Android 通过 `MotionEvent` 快照差分），`OnSurfaceChanged` 时保留同指针解码器并在每次触摸时动态重读尺寸，保证横竖屏切换后归一化坐标依然准确。
-- 检测到手写笔（`M-Pencil` / Android `Stylus`）时自动高优旁路为绝对坐标数位笔注入，并启用 **150 ms 抬笔防误触**（详见 [数位屏与数位板](/desk-mate/docs/features/drawing-tablet/)）。
+- 检测到手写笔（`M-Pencil` / Android `Stylus`）时自动高优旁路为绝对坐标数位笔注入，启用 **450 ms 悬停续期抬笔防误触**、持久化掌压屏蔽与 HUD「仅笔防误触」，双指画布手势携带 `kInputFlagCanvasTouch` 走 Windows `PT_TOUCH` / macOS 平滑缩放（详见 [数位屏与数位板](/desk-mate/docs/features/drawing-tablet/)）。
 
 ## 键盘与触控板模式（热切换）
 
@@ -86,7 +86,16 @@ Touch Bar 复用现有 `MessageType::Control (0x04)` 帧封装（32 字节固定
 - 线缆格式：`MessageType::Audio (0x02)`，48 kHz 立体声 S16LE PCM，**10 ms 低延迟切片**，优先于视频帧调度，向后兼容 `proto_rev = 1`。
 - 桌面端左侧设备列表中点击本机或在线设备下方的扬声器图标即可一键切换输出目标或本机静音；支持自由单选或多选已连接设备。
 - 「路由时本机静音」独立开关：所有选中设备断开、服务停止、系统休眠或退出时自动停止采集并恢复本机扬声器。
-- **不申请麦克风权限**；音频串流期间设备端维持后台播放（鸿蒙 `BackgroundAudioKeeper` / Android `BackgroundAudioService`），空闲 3 秒后自动释放播放器。
+- **下行链路不申请麦克风权限**；系统音频串流期间设备端维持后台播放（鸿蒙 `BackgroundAudioKeeper` / Android `BackgroundAudioService`），空闲 3 秒后自动释放播放器。
+
+## 纯 USB 虚拟麦克风（可选上行）
+
+全模式（扩展副屏 / 镜像主屏 / 键盘与触控板 / 数位板）均支持独立开启平板/手机作为电脑虚拟麦克风，切模式不断链：
+
+- **线缆协议（`0x19 MicControl` + `kAudioFlagUplinkMic`）**：`48 kHz` 单声道 `S16LE PCM` 上行，复用 `MessageType::Audio (0x02)` 高优先级音频队列，单时刻桌面端只允许 1 台设备作为活跃麦源（切换设备时先向旧设备下发 `Stop` 并归零缓冲区）。
+- **macOS Host（内置双架构开源 HAL 插件）**：内置 `DeskMateVirtualMic.driver`（显示为「桌伴副屏麦克风 (DeskMate Mic)」），首次开启时引导管理员授权安装至 `/Library/Audio/Plug-Ins/HAL/` 并平滑重启 `coreaudiod`；App 与 HAL 通过最小权限共享内存 `/Library/Application Support/DeskMate/VirtualMic/mic_ring_v2.shm`（`02770` / `0660`）交换音频，设置页支持一键卸载。
+- **Windows Host（VB-Cable WASAPI 桥接）**：自动检测 **VB-Cable（`CABLE Input`）** 并通过共享模式 WASAPI 写入上行 PCM（会议/录屏软件选择 `CABLE Output` 收音），未安装时在设置页提供一键引导。
+- **移动端按需权限与前台收音边界**：仅在用户主动开启时动态申请普通麦克风权限（鸿蒙 `ohos.permission.MICROPHONE` 无 `audioRecording` 后台模式，Android `RECORD_AUDIO`），请求 `VOICE_COMMUNICATION` 通信采集模式（实际 AEC/NS 效果取决于设备与系统），切入真正后台时显式停止采集并清空待发队列；首页与全屏 HUD 提供「麦克风收音中」微指示点与一键本地静音，全程零网络权限。
 
 ## 相关文档
 

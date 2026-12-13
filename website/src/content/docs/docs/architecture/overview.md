@@ -22,16 +22,16 @@ macOS Host (apps/macos-host)             HarmonyOS Client (apps/harmonyos-client
 
 1. **USB-C 有线优先**：基于 USB-C AOA 全双工 Bulk 传输，不依赖 Wi-Fi 或云端中继。
 2. **零第三方依赖的跨端接缝**：`core/` 只依赖标准 C++20。
-3. **按需低延迟系统音频路由**：`MessageType::Audio (0x02)`（48 kHz 立体声 S16LE PCM，10 ms 切片），不申请麦克风权限，断开 / 休眠 / 退出时自动恢复本机扬声器。
+3. **按需低延迟双向有线音频**：系统音频下行（`MessageType::Audio 0x02`，48 kHz 立体声 S16LE PCM，10 ms 切片）不申请麦克风权限，断开 / 休眠 / 退出时自动恢复本机扬声器；可选的纯 USB 虚拟麦克风上行（`0x19 MicControl` + `kAudioFlagUplinkMic`）仅在用户主动开启时按需申请普通麦克风权限，不做后台录音。
 4. **独立扩展桌面，不做静默主屏回退**：扩展副屏模式下 Host 端绝不将主屏静默冒充为扩展屏输出，也不销毁非自身创建的外部显示器。
 
 ## 共享核心（`core/`）
 
 | 模块 | 职责与已实现行为 |
 | --- | --- |
-| **线缆编解码**（`protocol.hpp/.cpp`） | 显式小端 32 字节协议头（魔数 `DM` / `0x44 0x4D`、`version=1`、`session_nonce`、`video_stream_id`、`seq`、`timestamp_us`）；单包上限 64 KiB；控制 / 输入 / 校时消息禁止分片且载荷上限 4096 B；输入载荷固定 28 字节（支持多指触点帧标志、独立触控板标志 `kInputFlagTrackpadSurface`、USB HID 键盘 / Consumer flags 与 `Header.timestamp_us` 客户端单调时间戳透传） |
+| **线缆编解码**（`protocol.hpp/.cpp`） | 显式小端 32 字节协议头（魔数 `DM` / `0x44 0x4D`、`version=1`、`session_nonce`、`video_stream_id`、`seq`、`timestamp_us`）；单包上限 64 KiB；控制 / 输入 / 校时消息禁止分片且载荷上限 4096 B；输入载荷包含 28 字节触点/键鼠（含 `kInputFlagTrackpadSurface`、`kInputFlagCanvasTouch`、`Header.timestamp_us`）与 32 字节 `PenInputEvent` |
 | **流式拆包与重组**（`message_stream`） | 支持任意切片与粘包；视频最多 64 分片（最大 4 MiB / 帧），检测乱序、重复与不连续；在任何大内存分配前完成头部合法性与长度校验 |
-| **会话状态机**（`session`） | `CLIENT_HELLO → STREAM_PREPARE → STREAM_READY → STREAM_COMMIT → STREAM_COMMITTED → 首个匹配 IDR`；`STREAM_PREPARE` 支持 `kClientConfigFlagExtendedPrepare (0x0100)` 向后兼容扩展 4 字节 `HostCapabilities` 尾部；支持 `SetWorkMode (0x0C)` 热切换、`Pause/PauseAck`、`Resume`、两阶段运行中重配、1 秒心跳与 3 秒失联检测、锁屏 / 睡眠 / 权限撤销独立降级状态，以及 `0x05` 四时间戳 RTT / 漂移估算 |
+| **会话状态机**（`session`） | `CLIENT_HELLO → STREAM_PREPARE → STREAM_READY → STREAM_COMMIT → STREAM_COMMITTED → 首个匹配 IDR`；`STREAM_PREPARE` 支持 `kClientConfigFlagExtendedPrepare (0x0100)` 向后兼容扩展 4 字节 `HostCapabilities` 尾部（含 `kInputCapCanvasNativeTouch`、`kInputCapColorProfile`、`kInputCapMicUplink`）；支持 `SetWorkMode (0x0C)` 热切换、`SetColorProfile (0x1A)` 色彩配置、`MicControl (0x19)` 麦克风控制、`Pause/PauseAck`、`Resume`、两阶段运行中重配、1 秒心跳与 3 秒失联检测、锁屏 / 睡眠 / 权限撤销独立降级状态，以及 `0x05` 四时间戳 RTT / 漂移估算 |
 | **优先级发送与恢复**（`scheduler` / `recovery`） | 控制、输入与校时消息在视频分片边界优先发送；拥塞（待发字节超限或未发帧年龄超限）时仅在完整 GOP 边界丢弃尚未开始发送的旧帧并请求新 IDR；接收端 `DeviceRecoveryGate` 维护 `recovery_id` 与 150 ms 重试去抖，旧代际 P 帧不进入解码器，故障期间冻结并保留 **Last Good Frame** |
 
 ## macOS Host 端

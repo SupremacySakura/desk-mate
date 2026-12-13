@@ -29,6 +29,7 @@ Release 的 `DeskMate-v*-android.apk` **下载即装**：内置 `arm64-v8a` 真�
 | `FOREGROUND_SERVICE` / `FOREGROUND_SERVICE_CONNECTED_DEVICE` / `FOREGROUND_SERVICE_MEDIA_PLAYBACK` | 音频路由期间的前台服务 |
 | `POST_NOTIFICATIONS` | Android 13+ 首次开启音频路由时按需申请通知权限 |
 | `WAKE_LOCK` | 音频路由期间维持后台 / 熄屏播放（`PARTIAL_WAKE_LOCK`） |
+| `RECORD_AUDIO` | 仅在用户主动开启「纯 USB 虚拟麦克风」时按需动态申请，仅限前台活跃会话收音（进入真正后台显式停止并清空队列） |
 | `VIBRATE` | 键鼠模式按键振动反馈 |
 
 `BackgroundAudioService` 仅在电脑音频路由处于活跃推流期间（含副屏与键鼠模式）启动前台服务、`MediaSession` 媒体通知与唤醒锁；音频空闲 3 秒或断开 USB 时自动停止服务并释放唤醒锁。
@@ -72,7 +73,7 @@ bash apps/common/tests/run_android_io_test.sh
 
 - **统一顶栏导航**：4 页（首页 / 设置 / 诊断 / 关于）。
 - **首页**：连接就绪后展示活跃主机主卡与工作模式选择卡（平板提供扩展副屏 / 镜像主屏 / 键盘与触控板 / 数位板四模式，手机隐藏纯数位板卡片），不自动跳转全屏副屏；等待连接时折叠展示 3 步连接指引；本地自动去重持久化最近连接主机（含 `dm:v1:<os>:<hash16>` 稳定身份标识），支持长按删除。
-- **输出分辨率**：自适应（默认跟随屏幕 / 安全区净像素）、6 档常用预设与自定义宽高（校验 `640–3840 × 480–2160`、宽高比 `≤ 3.5:1`、横屏偶数对齐），通过 `NativeBridge.setPreferredResolution()` 同步给 `ClientEngine` 并在重连后生效。
+- **输出分辨率、色彩模式与 USB 自启动**：分辨率提供自适应、6 档预设与自定义宽高；「设置 → 显示与画质 → 色彩模式」支持 **自动 / 标准 sRGB / 广色域 P3** 实时切换；`USB_ACCESSORY_ATTACHED` 拆分至独立 `<activity-alias>`，设置页支持关闭「USB 连接时自动唤起应用」避免纯充电或传文件被打断。
 - **画面安全区**：自动避让 / 对称居中 / 全屏铺满三档；自动读取 `DisplayCutout`（含瀑布屏边缘与竖屏挖孔投影）与 `RoundedCorner`（Android 12+，低版本手机默认回退 28dp），横屏 180° 翻转时通过 `DisplayListener` 自动切换左右避让边。
 - **全屏 HUD 与诊断**：HUD 支持 1:1 跟手拖拽、橡皮筋越界阻尼、`VelocityTracker` 惯性吸附左右边缘与 3.5 秒闲置淡出，展开后可一键返回主页、切换横竖屏或热切至键鼠模式；双行遥测胶囊与 15 项诊断页实时展示 **Rx / Rd FPS**、**实时丢帧率（%）**、**码率**、**USB 链路 RTT（ms）**、**硬解耗时（ms）**、**协商分辨率**、**工作模式**、**触控后端** 与 **本机电量（%）**。
 
@@ -85,7 +86,7 @@ bash apps/common/tests/run_android_io_test.sh
 
 ## 数位屏直画与纯数位板模式（对齐鸿蒙版）
 
-- 通过 `MotionEvent` 历史批量采样采集 `TOOL_TYPE_STYLUS` / `TOOL_TYPE_ERASER` 压感、悬停、`AXIS_TILT` + `AXIS_ORIENTATION` 倾角与实体笔侧键；接入后在扩展 / 镜像画面直接绘制并启用 **150 ms 抬笔防误触**。
+- 通过 `MotionEvent` 历史批量采样精准筛选 `TOOL_TYPE_STYLUS` / `TOOL_TYPE_ERASER` 压感、悬停、`AXIS_TILT` + `AXIS_ORIENTATION` 倾角与实体笔侧键；接入后在扩展 / 镜像画面直接绘制并启用 **450 ms 悬停续期抬笔防误触**、持久化掌压屏蔽、HUD「仅笔防误触」及 `kInputFlagCanvasTouch` 画布手势透传。
 - 平板端提供「数位板」模式与 OLED 深色画布（等比居中 / 铺满全屏映射、0 延迟双环光标），内置与鸿蒙版对齐的 **ExpressKeys 快捷键栏**（3 套内置预设、最多 12 套方案、1–10 槽位与分组选键编辑器）及 8 ms 轻量 USB 保活。详见 [数位屏与数位板](/desk-mate/docs/features/drawing-tablet/)。
 
 ## 约束与已知边界

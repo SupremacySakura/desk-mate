@@ -39,6 +39,7 @@ xattr -dr com.apple.quarantine "/Applications/桌伴副屏.app"
 | --- | --- | --- |
 | **屏幕录制与系统音频录制** | 必需 | `ScreenCaptureKit` 采集画面；缺失时主窗口会引导打开系统设置 |
 | **辅助功能** | 仅反向触控 | `CGEvent` / Virtual HID 注入；不授权仍可正常接收画面 |
+| **虚拟麦克风插件（可选）** | 仅开启麦克风上行 | 应用内置双架构 `DeskMateVirtualMic.driver` HAL 插件，首次开启引导管理员安装至 `/Library/Audio/Plug-Ins/HAL/`，设置页支持一键卸载 |
 
 - 授权入口：**系统设置 → 隐私与安全性**。授权后若系统要求，重启 DeskMate 再试。
 - 重新编译覆盖 `.app` 后辅助功能授权可能失效：在主窗口点击 **「一键获取」** 重新注册；若仍无效，点击 **「重置旧授权」**（内部执行 `tccutil reset Accessibility`）后重新勾选。

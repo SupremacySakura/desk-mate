@@ -8,6 +8,29 @@
 
 ---
 
+## [v1.20.0] - 2026-12-13
+
+相对 `v1.19.0` 的主要差异：
+
+### ✨ 新增功能
+- **纯 USB 平板变电脑虚拟麦克风（`core/`、`apps/macos-host`、`apps/windows-host`、`apps/harmonyos-client`、`apps/android-client`，PR #42、#45）**：基于向后兼容的 `0x19 MicControl` 与 `kAudioFlagUplinkMic`（`48 kHz` 单声道 S16LE PCM，复用高优先级音频队列），全工作模式（扩展副屏 / 镜像主屏 / 键盘与触控板 / 数位板）均支持独立开启平板/手机作为电脑麦克风且切模式不断链；macOS 内置双架构开源 CoreAudio HAL 插件（`DeskMateVirtualMic.driver`，「桌伴副屏麦克风 (DeskMate Mic)」，通过最小权限共享内存与 `coreaudiod` 交互并支持设置页一键卸载），Windows 通过共享模式 WASAPI 桥接至 **VB-Cable（`CABLE Input`）** 并提供驱动状态检测与安装引导；桌面端左侧设备栏支持单一活跃麦源切换与实时音量电平条，移动端仅在主动开启时按需申请普通麦克风权限（鸿蒙 `ohos.permission.MICROPHONE` 不含 `audioRecording` 后台模式、Android `RECORD_AUDIO`），切入真正后台显式停止采集并清空上行队列，全程零新增网络权限与受限 ACL 权限，首页与全屏 HUD 提供「麦克风收音中」指示与一键本地静音。
+- **全链路 8-bit 色彩还原与 Display P3 透传（`core/`、四端，PR #42、#45）**：基于 `0x1A SetColorProfile` 与能力位 `kInputCapColorProfile (0x0200)`，移动端「设置 → 显示与画质 → 色彩模式」新增 **自动 / 标准 sRGB / 广色域 P3** 实时切换（旧主机自动隐藏）；macOS 显式固化 `SCStreamConfiguration` 与 `VideoToolbox` VUI（`P3_D65` / `ITU_R_709_2`），Windows 统一 GPU/CPU BT.709 Range 精度并在 P3 模式下将 WCG/HDR 源映射至 Display P3 写入 MFT 属性，HarmonyOS（`OH_COLORSPACE_BT709_LIMIT` / `OH_COLORSPACE_DISPLAY_P3_LIMIT`）与 Android 硬件解码器对齐 Surface 色彩空间，桌面端同步展示当前生效色彩空间。
+- **双桌面端屏幕排列记忆与重连恢复（`apps/macos-host`、`apps/windows-host`，PR #45）**：按设备持久化 **「锚点显示器 + 精确相对偏移 `(dx, dy)`」**，支持桌面端拓扑画布拖拽与系统显示设置调整后的双向回写，在冷连、USB 拔插、休眠唤醒及切换工作模式重连后自动按记忆位置恢复副屏布局而不被系统默认布局覆盖。
+- **插线自动连接开关与 Android USB 自启动控制（`apps/macos-host`、`apps/windows-host`、`apps/android-client`，PR #45）**：桌面端「设置」新增全局 **「插入设备时自动连接」** 开关，设备菜单支持 **「设为仅手动连接」**（关闭后发现设备不自动发送 `AOA START`，在左侧显示「待连接设备」供按需点击连接，避免打断纯充电或文件传输）；Android 端将 `USB_ACCESSORY_ATTACHED` 拆至独立 `<activity-alias>`，支持在设置页动态开关「USB 连接时自动唤起应用」。
+- **HUD 一键「仅笔防误触」锁与原生双指画布手势透传（`core/`、四端，PR #42、#43、#44）**：鸿蒙与 Android 全屏 `DisplayHudOverlay` 展开栏及设置页新增「仅笔防误触」锁定开关（开启后画面内屏蔽单指触控，仅保留手写笔直画与双/三指画布手势）；新增 `kInputCapCanvasNativeTouch (0x0100)` 与 `kInputFlagCanvasTouch (0x0020)`，双指画布缩放/平移/旋转在 Windows 优先直通原生 `PT_TOUCH`（不可用时降级为连续 `Ctrl + Wheel` 平滑缩放），在 macOS 映射为原生平滑缩放手势。
+
+### ⚡ 性能与体验优化
+- **数位屏绘画防误触体系升级（CSP 专项，四端，PR #43、#44）**：鸿蒙与 Android `PenInputRouter` 改为严格按 `Pen / Rubber` 工具类型筛选活跃触点（杜绝手腕并存时串点），`CanvasGestureRecognizer` 跨抬笔持久化保留尚未离屏的 `ignoredPalmIds` 掌压屏蔽；抬笔单指防误触保护窗由 `150 ms` 提升至 **`450 ms`（悬停期间持续刷新）**，并与桌面端 `450 ms` 笔触互斥保护协同，彻底消除手腕压屏快画时的线条粘黏、折返锯齿与误触。
+- **隐私政策与官网文档同步（四端、`docs/`、`website/`，PR #45）**：同步更新四端隐私说明（补充按需前台麦克风权限与不做后台录音声明）、中英文 README、各端工程文档与官网特性介绍。
+
+### 🐛 问题修复
+- **修复 macOS Host 停止串流服务时未提前通知设备端退出工作模式的问题（`apps/macos-host`，PR #39、#40）**：停止串流服务时先向每个活动会话发送 `PeerDisconnected` 并限时等待 USB 写入完成后再释放链路，确保已连接的客户端在各工作模式下及时退出当前画面并返回首页。
+- **修复高强度绘画、USB 异常断开与重连路径的状态机与清理边界（`apps/macos-host`、`apps/windows-host`、`apps/harmonyos-client`、`apps/android-client`，PR #45）**：加固 `HoverExit / Cancel / 切模式 / 断连` 路径下的输入与鼠标状态归零，清理 USB 异常断开与重连时的残留状态，提升连续推流与高频热切稳态表现。
+
+安装、驱动说明与下载请见 [README.md](./README.md) 与 [官方宣传站](https://supremacysakura.github.io/desk-mate/)。
+
+---
+
 ## [v1.19.0] - 2026-12-10
 
 相对 `v1.18.1` 的主要差异：
