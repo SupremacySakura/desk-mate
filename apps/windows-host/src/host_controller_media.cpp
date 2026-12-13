@@ -643,6 +643,15 @@ void HostController::ensure_capture_for_channel(
               deskmate::protocol::PixelFormat::Nv12)) {
         { std::lock_guard wlock(ch->wake_mutex); ch->wakeup = true; }
         signal_channel(ch);
+      } else {
+        std::lock_guard lock(mutex_);
+        ch->retry_after =
+            std::chrono::steady_clock::now() + std::chrono::seconds(1);
+        ch->retry_after_ns.store(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                ch->retry_after.time_since_epoch())
+                .count(),
+            std::memory_order_release);
       }
     }
     return;

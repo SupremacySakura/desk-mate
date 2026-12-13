@@ -387,6 +387,14 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
       cleanup_resources();
       return false;
     }
+    if (active_p010_ && !probe_p010_gpu_rtv_support(error)) {
+      runtime_main10_fallback_.store(true, std::memory_order_release);
+      fallback_8bit_.store(true, std::memory_order_release);
+      active_pixel_format_.store(deskmate::protocol::PixelFormat::Nv12,
+                                 std::memory_order_release);
+      cleanup_resources();
+      return false;
+    }
     if (!create_encoder(error, false)) {
       if (active_p010_) {
         runtime_main10_fallback_.store(true, std::memory_order_release);
@@ -976,6 +984,9 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
       refresh_output_color_state(out);
       access_denied_streak_ = 0;
       dupl_null_.store(false, std::memory_order_relaxed);
+      if (check_hdr_mode_flip_and_notify()) {
+        return true;
+      }
       force_keyframe_.store(true, std::memory_order_release);
       signal_work();
       return true;
@@ -1070,35 +1081,50 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     if (color_mode_changed || factory_stale) {
       output_color_space_ = next_state.color_space;
       advanced_color_enabled_ = next_state.advanced_color_enabled;
-      if (color_mode_changed) {
-        if (active_p010_ &&
-            options_.dynamic_range_mode ==
-                deskmate::protocol::DynamicRangeMode::Hdr10Pq) {
-          const bool source_is_hdr =
-              advanced_color_enabled_ &&
-              (output_color_space_ ==
-                   DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 ||
-               output_color_space_ == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709);
-          const auto cur_dr =
-              effective_dynamic_range_.load(std::memory_order_acquire);
-          const bool hdr_state_flipped =
-              (source_is_hdr &&
-               cur_dr != deskmate::protocol::DynamicRangeMode::Hdr10Pq) ||
-              (!source_is_hdr &&
-               cur_dr == deskmate::protocol::DynamicRangeMode::Hdr10Pq);
-          if (hdr_state_flipped && on_failure_) {
-            on_failure_("display_hdr_mode_changed");
-            return;
-          }
-        }
-        reopen_now_.store(true, std::memory_order_release);
-        reopen_duplication();
-        force_keyframe_.store(true, std::memory_order_release);
-        signal_work();
-      }
+    }
+    if (check_hdr_mode_flip_and_notify()) {
+      return;
+    }
+    if (color_mode_changed) {
+      reopen_now_.store(true, std::memory_order_release);
+      reopen_duplication();
+      force_keyframe_.store(true, std::memory_order_release);
+      signal_work();
     } else if (sdr_changed) {
       force_keyframe_.store(true, std::memory_order_release);
     }
+  }
+
+  [[nodiscard]] bool current_source_is_hdr() const {
+    return advanced_color_enabled_ &&
+           (output_color_space_ ==
+                DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 ||
+            output_color_space_ == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709);
+  }
+
+  bool check_hdr_mode_flip_and_notify() {
+    if (!active_p010_ ||
+        options_.dynamic_range_mode !=
+            deskmate::protocol::DynamicRangeMode::Hdr10Pq) {
+      return false;
+    }
+    if (options_.is_virtual_display &&
+        options_.vdd_backend == VirtualDisplayBackend::ParsecVdd) {
+      return false;
+    }
+    const bool source_is_hdr = current_source_is_hdr();
+    const auto cur_dr =
+        effective_dynamic_range_.load(std::memory_order_acquire);
+    const bool hdr_state_flipped =
+        (source_is_hdr &&
+         cur_dr != deskmate::protocol::DynamicRangeMode::Hdr10Pq) ||
+        (!source_is_hdr &&
+         cur_dr == deskmate::protocol::DynamicRangeMode::Hdr10Pq);
+    if (hdr_state_flipped && on_failure_) {
+      on_failure_("display_hdr_mode_changed");
+      return true;
+    }
+    return false;
   }
 
   void shutdown_encoder_only() {
@@ -1309,10 +1335,7 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     const bool source_wide_gamut =
         advanced_color_enabled_ ||
         output_color_space_ != DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
-    const bool source_is_hdr =
-        advanced_color_enabled_ &&
-        (output_color_space_ == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 ||
-         output_color_space_ == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709);
+    const bool source_is_hdr = current_source_is_hdr();
     const std::uint8_t req_dr_raw =
         options_.requested_dynamic_range_raw != 0U
             ? options_.requested_dynamic_range_raw
@@ -1331,7 +1354,8 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
         (active_p010_ &&
          resolved_cfg.effective_dynamic_range ==
              deskmate::protocol::DynamicRangeMode::Hdr10Pq);
-    bool color_meta_accepted = want_display_p3 || want_hdr10_pq;
+    bool p3_accepted = want_display_p3;
+    bool color_meta_accepted = want_hdr10_pq;
 
     double chosen_fps = std::max(1.0, options_.refresh_hz);
     HRESULT out_hr = E_FAIL;
@@ -1339,25 +1363,19 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     bool configured = try_configure_mft_types(
         encoder_.Get(), options_.width, options_.height, options_.refresh_hz,
         options_.hevc, bitrate, chosen_fps, out_hr, in_hr, want_display_p3,
-        &color_meta_accepted, active_p010_,
-        resolved_cfg.effective_dynamic_range);
+        &p3_accepted, active_p010_, resolved_cfg.effective_dynamic_range,
+        &color_meta_accepted);
     if (!configured && d3d11_encoder_aware_.load(std::memory_order_acquire)) {
       (void)encoder_->ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, 0);
       d3d11_encoder_aware_.store(false, std::memory_order_release);
       capture_gpu_enabled_.store(false, std::memory_order_release);
-      color_meta_accepted = want_display_p3 || want_hdr10_pq;
+      p3_accepted = want_display_p3;
+      color_meta_accepted = want_hdr10_pq;
       configured = try_configure_mft_types(
           encoder_.Get(), options_.width, options_.height, options_.refresh_hz,
           options_.hevc, bitrate, chosen_fps, out_hr, in_hr, want_display_p3,
-          &color_meta_accepted, active_p010_,
-          resolved_cfg.effective_dynamic_range);
-    }
-    if (want_hdr10_pq && !color_meta_accepted) {
-      return abort_activate(mft_name +
-                            " rejected BT.2020/ST.2084 HDR10 VUI metadata");
-    }
-    if (!active_p010_ && want_display_p3 && !color_meta_accepted) {
-      resolved_color = EffectiveColorSpace::Bt709;
+          &p3_accepted, active_p010_, resolved_cfg.effective_dynamic_range,
+          &color_meta_accepted);
     }
     if (!configured) {
       if (FAILED(out_hr)) {
@@ -1366,6 +1384,13 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
       }
       return abort_activate(mft_name +
                             " SetInputType failed: " + hex_hr(in_hr));
+    }
+    if (want_hdr10_pq && !color_meta_accepted) {
+      return abort_activate(mft_name +
+                            " rejected BT.2020/ST.2084 HDR10 VUI metadata");
+    }
+    if (!want_hdr10_pq && want_display_p3 && !p3_accepted) {
+      resolved_color = EffectiveColorSpace::Bt709;
     }
     effective_color_space_.store(resolved_color, std::memory_order_release);
     active_pixel_format_.store(
@@ -2110,7 +2135,15 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
         latest_nv12_.Reset();
       }
       has_latest_nv12_ = false;
-      create_nv12_pool();
+      if (!create_nv12_pool()) {
+        latest_nv12_.Reset();
+        readback_.Reset();
+        cursor_backup_.Reset();
+        vp_input_srv_.Reset();
+        vp_input_rtv_.Reset();
+        vp_input_.Reset();
+        return false;
+      }
       return true;
     }
 
@@ -2286,7 +2319,63 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
   // second at high refresh rates. The ring is only rotated while fewer than
   // kPoolSize - 2 inputs are still inside the MFT, so a slot handed back out
   // can never still be read by the encoder.
-  void create_nv12_pool() {
+  bool probe_p010_gpu_rtv_support(std::string& error) {
+    if (device_ == nullptr) {
+      error = "main10_hw_p010_rtv_unsupported: device missing";
+      return false;
+    }
+    UINT fmt_support = 0;
+    constexpr UINT kRequiredSupport =
+        D3D11_FORMAT_SUPPORT_TEXTURE2D | D3D11_FORMAT_SUPPORT_RENDER_TARGET;
+    if (FAILED(device_->CheckFormatSupport(DXGI_FORMAT_P010, &fmt_support)) ||
+        (fmt_support & kRequiredSupport) != kRequiredSupport) {
+      error = "main10_hw_p010_rtv_unsupported: CheckFormatSupport(P010)=" +
+              hex_hr(static_cast<HRESULT>(fmt_support));
+      return false;
+    }
+    if (!ensure_p010_pipeline()) {
+      error = "main10_hw_p010_rtv_unsupported: P010 shader pipeline failed";
+      return false;
+    }
+    D3D11_TEXTURE2D_DESC probe_desc{};
+    probe_desc.Width = 4;
+    probe_desc.Height = 4;
+    probe_desc.MipLevels = 1;
+    probe_desc.ArraySize = 1;
+    probe_desc.Format = DXGI_FORMAT_P010;
+    probe_desc.SampleDesc.Count = 1;
+    probe_desc.Usage = D3D11_USAGE_DEFAULT;
+    probe_desc.BindFlags =
+        D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    ComPtr<ID3D11Texture2D> probe_tex;
+    if (FAILED(device_->CreateTexture2D(&probe_desc, nullptr, &probe_tex))) {
+      probe_desc.BindFlags = D3D11_BIND_RENDER_TARGET;
+      if (FAILED(device_->CreateTexture2D(&probe_desc, nullptr, &probe_tex))) {
+        error = "main10_hw_p010_rtv_unsupported: P010 probe texture failed";
+        return false;
+      }
+    }
+    D3D11_RENDER_TARGET_VIEW_DESC y_desc{};
+    y_desc.Format = DXGI_FORMAT_R16_UNORM;
+    y_desc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+    y_desc.Texture2D.MipSlice = 0;
+    D3D11_RENDER_TARGET_VIEW_DESC uv_desc{};
+    uv_desc.Format = DXGI_FORMAT_R16G16_UNORM;
+    uv_desc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+    uv_desc.Texture2D.MipSlice = 0;
+    ComPtr<ID3D11RenderTargetView> probe_y_rtv;
+    ComPtr<ID3D11RenderTargetView> probe_uv_rtv;
+    if (FAILED(device_->CreateRenderTargetView(probe_tex.Get(), &y_desc,
+                                               &probe_y_rtv)) ||
+        FAILED(device_->CreateRenderTargetView(probe_tex.Get(), &uv_desc,
+                                               &probe_uv_rtv))) {
+      error = "main10_hw_p010_rtv_unsupported: R16/R16G16 RTV failed";
+      return false;
+    }
+    return true;
+  }
+
+  bool create_nv12_pool() {
     D3D11_TEXTURE2D_DESC target{};
     target.Width = options_.width;
     target.Height = options_.height;
@@ -2307,7 +2396,7 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
           std::lock_guard lock(pool_mutex_);
           nv12_pool_.clear();
           pool_ready_ = false;
-          return;
+          return false;
         }
       }
       if (active_p010_) {
@@ -2326,7 +2415,7 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
           std::lock_guard lock(pool_mutex_);
           nv12_pool_.clear();
           pool_ready_ = false;
-          return;
+          return false;
         }
       } else {
         D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC view_desc{};
@@ -2337,7 +2426,7 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
           std::lock_guard lock(pool_mutex_);
           nv12_pool_.clear();
           pool_ready_ = false;
-          return;
+          return false;
         }
       }
       // Baseline: the pool plus the output view(s). Every extra reference means
@@ -2357,6 +2446,7 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
       pool_starved_since_ = {};
       pool_ready_ = true;
     }
+    return true;
   }
 
   // A slot is free exactly when nothing outside the pool holds a reference to
@@ -2697,14 +2787,48 @@ VSOut main_vs(uint id : SV_VertexID) {
   o.uv = uv_rect.xy + p * uv_rect.zw;
   return o;
 }
+float3 srgb_to_linear(float3 c) {
+  c = saturate(c);
+  float3 lo = c / 12.92;
+  float3 hi = pow(max((c + 0.055) / 1.055, 1e-6), 2.4);
+  return (c <= 0.04045) ? lo : hi;
+}
+float3 linear_to_srgb(float3 c) {
+  c = saturate(c);
+  float3 lo = 12.92 * c;
+  float3 hi = 1.055 * pow(max(c, 0.0031308), 1.0 / 2.4) - 0.055;
+  return (c <= 0.0031308) ? lo : hi;
+}
+float3 bt709_to_bt2020(float3 c) {
+  return float3(
+      0.62740390 * c.r + 0.32928304 * c.g + 0.04331307 * c.b,
+      0.06909729 * c.r + 0.91954040 * c.g + 0.01136232 * c.b,
+      0.01639144 * c.r + 0.08801331 * c.g + 0.89559525 * c.b);
+}
+float3 bt709_to_display_p3(float3 c) {
+  return float3(
+      0.82246197 * c.r + 0.17753803 * c.g,
+      0.03319420 * c.r + 0.96680580 * c.g,
+      0.01708263 * c.r + 0.07239744 * c.g + 0.91051993 * c.b);
+}
 Texture2D spriteTex : register(t0);
 SamplerState samp : register(s0);
 float4 main_ps(VSOut i) : SV_Target {
   float4 c = spriteTex.Sample(samp, i.uv);
-  if (color_params.x > 0.5 && c.a > 0.0001) {
-    float3 unpremul = saturate(c.rgb / c.a);
-    float3 lin = pow(max(unpremul, float3(0.00001, 0.00001, 0.00001)), 2.2) * color_params.y;
-    return float4(lin * c.a, c.a);
+  int mode = (int)(color_params.x + 0.5);
+  if (mode > 0 && c.a > 0.0001) {
+    float3 lin = srgb_to_linear(saturate(c.rgb / c.a));
+    float3 out_rgb = lin;
+    if (mode == 1) {
+      out_rgb = max(bt709_to_bt2020(lin), 0.0) * color_params.y;
+    } else if (mode == 2) {
+      out_rgb = max(bt709_to_display_p3(lin), 0.0);
+    } else if (mode == 3) {
+      out_rgb = lin;
+    } else if (mode == 4) {
+      out_rgb = linear_to_srgb(max(bt709_to_display_p3(lin), 0.0));
+    }
+    return float4(out_rgb * c.a, c.a);
   }
   return c;
 }
@@ -3041,17 +3165,24 @@ float4 main_ps(VSOut i) : SV_Target {
       params[3] = static_cast<float>(patch_h) / draw_patch_h;
       // In NV12 mode vp_input_ is sRGB B8G8R8A8_UNORM; in P010 mode vp_input_
       // is linear R16G16B16A16_FLOAT (where 1.0 = 10,000 nits for HDR10 PQ or
-      // 1.0 = SDR white for SDR 10-bit), so linearize the cursor accordingly.
+      // 1.0 = SDR white for SDR 10-bit) before p010_y_ps/p010_uv_ps applies
+      // the final PQ/sRGB OETF. Convert the sRGB cursor into the target gamut.
+      const bool target_p3 =
+          (effective_color_space_.load(std::memory_order_acquire) ==
+           EffectiveColorSpace::DisplayP3);
       if (active_p010_) {
-        params[4] = 1.0F;
         const bool is_hdr10 =
             (effective_dynamic_range_.load(std::memory_order_acquire) ==
              deskmate::protocol::DynamicRangeMode::Hdr10Pq);
-        params[5] =
-            is_hdr10 ? (std::clamp(sdr_white_nits_, 80.0F, 1000.0F) / 10000.0F)
-                     : 1.0F;
+        if (is_hdr10) {
+          params[4] = 1.0F;
+          params[5] = std::clamp(sdr_white_nits_, 80.0F, 1000.0F) / 10000.0F;
+        } else {
+          params[4] = target_p3 ? 2.0F : 3.0F;
+          params[5] = 1.0F;
+        }
       } else {
-        params[4] = 0.0F;
+        params[4] = target_p3 ? 4.0F : 0.0F;
         params[5] = 1.0F;
       }
       params[6] = 0.0F;
@@ -4080,6 +4211,17 @@ float2 p010_uv_ps(VSOut i) : SV_Target {
         y_rtv = transient_y_rtv.Get();
         uv_rtv = transient_uv_rtv.Get();
       } else if (!pool_ready) {
+        auto fail_transient_target = [&]() -> bool {
+          gpu_processor_failed_ = true;
+          if (active_p010_ && direct_gpu) {
+            runtime_main10_fallback_.store(true, std::memory_order_release);
+            fallback_8bit_.store(true, std::memory_order_release);
+            if (on_failure_) {
+              on_failure_("main10_hw_p010_rtv_failed");
+            }
+          }
+          return false;
+        };
         D3D11_TEXTURE2D_DESC target{};
         target.Width = options_.width;
         target.Height = options_.height;
@@ -4095,7 +4237,7 @@ float2 p010_uv_ps(VSOut i) : SV_Target {
           target.BindFlags = D3D11_BIND_RENDER_TARGET;
           if (FAILED(device_->CreateTexture2D(&target, nullptr,
                                               &transient_texture))) {
-            return false;
+            return fail_transient_target();
           }
         }
         if (active_p010_) {
@@ -4109,7 +4251,7 @@ float2 p010_uv_ps(VSOut i) : SV_Target {
                   transient_texture.Get(), &y_desc, &transient_y_rtv)) ||
               FAILED(device_->CreateRenderTargetView(
                   transient_texture.Get(), &uv_desc, &transient_uv_rtv))) {
-            return false;
+            return fail_transient_target();
           }
           y_rtv = transient_y_rtv.Get();
           uv_rtv = transient_uv_rtv.Get();
@@ -4119,7 +4261,7 @@ float2 p010_uv_ps(VSOut i) : SV_Target {
           if (FAILED(video_device_->CreateVideoProcessorOutputView(
                   transient_texture.Get(), enumerator_.Get(), &view_desc,
                   &transient_view))) {
-            return false;
+            return fail_transient_target();
           }
           output_view = transient_view.Get();
         }
@@ -4600,6 +4742,10 @@ float2 p010_uv_ps(VSOut i) : SV_Target {
           consecutive_process_input_errors_ = 0;
           force_keyframe_.store(true, std::memory_order_release);
         } else if (on_failure_) {
+          if (active_p010_) {
+            runtime_main10_fallback_.store(true, std::memory_order_release);
+            fallback_8bit_.store(true, std::memory_order_release);
+          }
           on_failure_("D3D11 零拷贝编码失败，回退失败: " + fb_error);
         }
       } else if (is_async_mft_ &&
