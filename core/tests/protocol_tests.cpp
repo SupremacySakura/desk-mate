@@ -1230,7 +1230,7 @@ void test_golden_vectors() {
                      deskmate::protocol::kColorProfileFlagFallback8Bit));
         CHECK(cp.value().color_mode ==
               deskmate::protocol::ColorProfileMode::DisplayP3);
-        CHECK_EQ(cp.value().reserved, 5U);
+        CHECK_EQ(static_cast<std::uint8_t>(cp.value().dynamic_range_mode), 5U);
       } else if (fields[0] == "audio_uplink_mic") {
         const auto audio = deskmate::protocol::decode_audio_payload(
             events[0].payload);
@@ -1963,7 +1963,7 @@ void test_canvas_native_touch_color_profile_mic_control_and_uplink_audio() {
     const ColorProfileMessage msg{
         static_cast<std::uint8_t>(kColorProfileFlagAck |
                                   kColorProfileFlagFallback8Bit),
-        mode, 0};
+        mode, DynamicRangeMode::Sdr8Bit};
     const auto enc = encode_color_profile(msg);
     CHECK(enc);
     CHECK_EQ(enc.value().size(), 4U);
@@ -1999,7 +1999,8 @@ void test_canvas_native_touch_color_profile_mic_control_and_uplink_audio() {
              static_cast<std::uint8_t>(kColorProfileFlagAck |
                                        kColorProfileFlagFallback8Bit | 0x80U));
     CHECK(decoded.value().color_mode == ColorProfileMode::DisplayP3);
-    CHECK_EQ(decoded.value().reserved, 0x07U);
+    CHECK_EQ(static_cast<std::uint8_t>(decoded.value().dynamic_range_mode),
+             0x07U);
     const auto reencoded = encode_color_profile(decoded.value());
     CHECK(reencoded);
     CHECK_EQ(reencoded.value(),
@@ -2131,6 +2132,85 @@ void test_canvas_native_touch_color_profile_mic_control_and_uplink_audio() {
   CHECK(!decode_audio_payload(bad_audio_wire));
 }
 
+void test_hdr10_capability_dynamic_range_mode_and_sanitize() {
+  using namespace deskmate::protocol;
+
+  CHECK_EQ(kInputCapHdr10, 0x0800U);
+  CHECK_EQ(kColorProfileFlagFallback8Bit, 0x02U);
+
+  CHECK_EQ(dynamic_range_mode_name(DynamicRangeMode::Sdr8Bit),
+           std::string_view("sdr_8bit"));
+  CHECK_EQ(dynamic_range_mode_name(DynamicRangeMode::Sdr10Bit),
+           std::string_view("sdr_10bit"));
+  CHECK_EQ(dynamic_range_mode_name(DynamicRangeMode::Hdr10Pq),
+           std::string_view("hdr10_pq"));
+  CHECK_EQ(dynamic_range_mode_name(static_cast<DynamicRangeMode>(3)),
+           std::string_view("unknown"));
+  CHECK(is_known_dynamic_range_mode(DynamicRangeMode::Sdr8Bit));
+  CHECK(is_known_dynamic_range_mode(DynamicRangeMode::Sdr10Bit));
+  CHECK(is_known_dynamic_range_mode(DynamicRangeMode::Hdr10Pq));
+  CHECK(!is_known_dynamic_range_mode(static_cast<DynamicRangeMode>(3)));
+  CHECK(!is_known_dynamic_range_mode(static_cast<DynamicRangeMode>(0xFF)));
+
+  // Round-trip all ColorProfileMode x DynamicRangeMode combinations & ControlMessage envelopes.
+  for (const ColorProfileMode color_mode :
+       {ColorProfileMode::Auto, ColorProfileMode::StandardSrgb,
+        ColorProfileMode::DisplayP3}) {
+    for (const DynamicRangeMode dr_mode :
+         {DynamicRangeMode::Sdr8Bit, DynamicRangeMode::Sdr10Bit,
+          DynamicRangeMode::Hdr10Pq}) {
+      const ColorProfileMessage msg{
+          static_cast<std::uint8_t>(kColorProfileFlagAck),
+          color_mode,
+          dr_mode,
+      };
+      const auto enc = encode_color_profile(msg);
+      CHECK(enc);
+      CHECK_EQ(enc.value().size(), 4U);
+      CHECK_EQ(enc.value()[0], kColorProfileEncodingVersion);
+      CHECK_EQ(enc.value()[1], kColorProfileFlagAck);
+      CHECK_EQ(enc.value()[2], static_cast<std::uint8_t>(color_mode));
+      CHECK_EQ(enc.value()[3], static_cast<std::uint8_t>(dr_mode));
+      const auto dec = decode_color_profile(enc.value());
+      CHECK(dec);
+      CHECK(dec.value() == msg);
+
+      ControlMessage ctrl{};
+      ctrl.opcode = ControlOpcode::SetColorProfile;
+      ctrl.config_id = 7;
+      ctrl.body = enc.value();
+      const auto wire = encode_control_payload(ctrl);
+      CHECK(wire);
+      const auto ctrl_back = decode_control_payload(wire.value());
+      CHECK(ctrl_back);
+      CHECK(ctrl_back.value().opcode == ControlOpcode::SetColorProfile);
+      const auto body_back = decode_color_profile(ctrl_back.value().body);
+      CHECK(body_back);
+      CHECK(body_back.value() == msg);
+    }
+  }
+
+  // sanitize_outgoing_color_profile: downgrade to Sdr8Bit when peer lacks kInputCapHdr10.
+  const ColorProfileMessage hdr_req{
+      0, ColorProfileMode::DisplayP3, DynamicRangeMode::Hdr10Pq};
+  const ColorProfileMessage sanitized_legacy =
+      sanitize_outgoing_color_profile(hdr_req, false);
+  CHECK(sanitized_legacy.color_mode == ColorProfileMode::DisplayP3);
+  CHECK(sanitized_legacy.dynamic_range_mode == DynamicRangeMode::Sdr8Bit);
+  CHECK_EQ(sanitized_legacy.flags, 0U);
+
+  const ColorProfileMessage sanitized_hdr =
+      sanitize_outgoing_color_profile(hdr_req, true);
+  CHECK(sanitized_hdr == hdr_req);
+
+  const ColorProfileMessage sdr10_req{
+      kColorProfileFlagAck, ColorProfileMode::Auto, DynamicRangeMode::Sdr10Bit};
+  CHECK(sanitize_outgoing_color_profile(sdr10_req, false).dynamic_range_mode ==
+        DynamicRangeMode::Sdr8Bit);
+  CHECK(sanitize_outgoing_color_profile(sdr10_req, true).dynamic_range_mode ==
+        DynamicRangeMode::Sdr10Bit);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -2185,6 +2265,8 @@ int main(int argc, char** argv) {
        test_clipboard_sync_codec_utf8_and_reassembler},
       {"canvas native touch color profile mic control and uplink audio",
        test_canvas_native_touch_color_profile_mic_control_and_uplink_audio},
+      {"hdr10 capability dynamic range mode and sanitize",
+       test_hdr10_capability_dynamic_range_mode_and_sanitize},
   };
 
   for (const auto& test : tests) {

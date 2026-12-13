@@ -66,7 +66,7 @@ make test
 ./build/deskmate-scheduling-tests
 ```
 
-当前主机套件为协议 28 项、Session 106 项、调度 18 项，共 152 项；全部使用内存
+当前主机套件为协议 29 项、Session 110 项、调度 18 项，共 157 项；全部使用内存
 `ByteIo` 与 `ManualClock`，不依赖真实 sleep、USB 设备或编解码器。
 
 清理构建产物：
@@ -175,8 +175,9 @@ Pause Grace Timeout 通过 `SessionLimits::pause_grace_timeout_ns` 配置，允�
 
 协商规则：
 
-- Host 按自身列表顺序选择第一个双方都支持的编码器、像素格式和分辨率。
-- 任一类别没有交集时返回 `NoCommonCapabilities` 并终止 Session。
+- Host 按自身 `encoders` 顺序遍历双方共同支持的编码器，并为每个候选编码器按客户端 `device.pixel_formats` 顺序在 `host.pixel_formats` 中选取首个与该编码器兼容的共同像素格式；分辨率按 Host（或 `accept_device_resolution` 开启时按客户端）列表顺序选取。
+- **10-bit `P010` 与 `HEVC` 强制联动约束**：`PixelFormat::P010` 仅允许与 `VideoEncoder::Hevc` 组合（`H264` 强制跳过 `P010`）。客户端将 `P010` 排在 `Nv12` 之前表示希望启用 10-bit，排在 `Nv12` 之后或不列出 `P010` 时默认使用 8-bit `Nv12`；若当前候选编码器无兼容共同像素格式（例如 `H264` 遇仅 `{P010}` 交集），继续尝试下一个共同编码器（如 `Hevc + P010`）。`encode_stream_profile` / `decode_stream_profile`、`supports_profile` / `supports_mirror_profile` 与 `reconfigure` 均拒绝非法的 `H264 + P010` 组合。
+- 若所有共同编码器均无兼容像素格式或分辨率无交集，返回 `NoCommonCapabilities` 并终止 Session。
 - `proto_rev` 与本地 `protocol_revision` 不同时返回
   `UnsupportedProtocolRevision` 并终止 Session。
 - 同一 `config_id`、同一 profile 的重复 PREPARE 只重发 READY，不重复调用
@@ -249,7 +250,7 @@ Session Nonce 与 Stream Epoch 的视频，并在首个 keyframe 前忽略 P 帧
 `TOUCH_BAR_*=0x10..0x17`（Touch Bar 状态与动作控制协议，保留 `0x0F`）、
 `CLIPBOARD_SYNC=0x18`（纯 USB 跨端 UTF-8 文本剪贴板同步分片与 ACK 确认，见下文）、
 `MIC_CONTROL=0x19`（纯 USB 麦克风启停、静音与状态上报控制，8 字节定长小端载荷）、
-`SET_COLOR_PROFILE=0x1A`（8-bit / Display P3 色彩配置同步与 `v1.21.0` 前向兼容预留，4 字节定长小端载荷）。
+`SET_COLOR_PROFILE=0x1A`（色彩空间与 10-bit / HDR10 动态范围配置同步，4 字节定长小端载荷）。
 `CLIENT_HELLO` 与 `STREAM_PREPARE` 必须携带非零 `proto_rev`；单调递增检查属于
 Session 层，本实现的握手只接受与本地 `kProtocolRevision` 相同的修订。
 `CLIENT_HELLO` 的 `config_id` 低 8 位（`config_id & 0xFFU`，高 24 位保留为 `0`）用于携带可选的客户端系统平台标识 `ClientPlatform`，由 `HostSession::peer_platform()` 在收到 `CLIENT_HELLO` 后通过 `decode_client_platform(config_id)` 解析暴露（未定义值统一解码为 `Unknown`）：
@@ -293,7 +294,7 @@ Session 层，本实现的握手只接受与本地 `kProtocolRevision` 相同的
 | 7 | `refresh_hz`，LE `uint16` |
 | 9 | `host_os`（仅 13B 扩展），`uint8`：`0=Unknown`、`1=MacOS`、`2=Windows` |
 | 10 | `trackpad_backend`（仅 13B 扩展），`uint8`：`0=Unknown`、`1=NativeVirtualHID`、`2=QuartzCompatible`、`3=SimulatedPhysics` |
-| 11 | `input_capabilities`（仅 13B 扩展），LE `uint16`：`bit0` 标准 HID 键盘、`bit1` Consumer 多媒体键、`bit2` 独立触控板表面、`bit3` Touch Bar 控制协议（`0x10..0x17`，详见 `docs/touch-bar-design.md`）、`bit4` (`0x0010`) 镜像主屏模式（`MirrorDisplay`）、`bit5` (`0x0020`) 实时画质与码率控制（`SetStreamQuality`）、`bit6` (`0x0040`) 手写笔与数位板模式（`kInputCapStylusPen`）、`bit7` (`0x0080`) 跨端纯文本剪贴板同步（`kInputCapClipboardSync`）、`bit8` (`0x0100`) 画布原生触控手势透传（`kInputCapCanvasNativeTouch`）、`bit9` (`0x0200`) 8-bit / Display P3 色彩配置（`kInputCapColorProfile`）、`bit10` (`0x0400`) 纯 USB 麦克风上行（`kInputCapMicUplink`） |
+| 11 | `input_capabilities`（仅 13B 扩展），LE `uint16`：`bit0` 标准 HID 键盘、`bit1` Consumer 多媒体键、`bit2` 独立触控板表面、`bit3` Touch Bar 控制协议（`0x10..0x17`，详见 `docs/touch-bar-design.md`）、`bit4` (`0x0010`) 镜像主屏模式（`MirrorDisplay`）、`bit5` (`0x0020`) 实时画质与码率控制（`SetStreamQuality`）、`bit6` (`0x0040`) 手写笔与数位板模式（`kInputCapStylusPen`）、`bit7` (`0x0080`) 跨端纯文本剪贴板同步（`kInputCapClipboardSync`）、`bit8` (`0x0100`) 画布原生触控手势透传（`kInputCapCanvasNativeTouch`）、`bit9` (`0x0200`) 8-bit / Display P3 色彩配置（`kInputCapColorProfile`）、`bit10` (`0x0400`) 纯 USB 麦克风上行（`kInputCapMicUplink`）、`bit11` (`0x0800`) 10-bit P010 / HDR10 (PQ) 输出能力（`kInputCapHdr10`） |
 
 `SET_WORK_MODE` (`0x0C`) 的 body 固定为 2 字节，用于在不断开 USB/控制链路的前提下热切换工作模式（耗时 < 300 ms）：
 
@@ -359,14 +360,14 @@ Session 层，本实现的握手只接受与本地 `kProtocolRevision` 相同的
 - `DeviceSession::send_uplink_audio_frame()` 自动置位 `AudioFrame::flags |= kAudioFlagUplinkMic (0x0001)` 并校验整包载荷不超过 `kMaxNonVideoPayload (4096)` 字节；数据进入 `EndpointCore::audio_outbound_` 有界高优队列（上限 `kMaxQueuedAudioFrames = 16`，队列满时丢弃最旧帧保实时低延迟），调度优先级严格低于主 `outbound_`（Control / Input / RequestIdr，不阻塞或反压视频恢复与反向输入）且严格高于 `low_priority_outbound_`（ClipboardSync）。
 - `HostSession::process_audio()` 校验 `kAudioFlagUplinkMic` 后存入有界 `received_uplink_audio_frames_` 队列（上限 `kMaxQueuedAudioFrames = 16`，满时丢旧帧）供宿主通过 `take_uplink_audio_frames()` 读取；在 `pause()`、`request_disconnect()`、`stop()`、终态失败与会话重置时彻底排空。`DeviceSession::process_audio()` 忽略携带 `kAudioFlagUplinkMic` 的包，`HostSession::send_audio_frame()` 拒绝携带 `kAudioFlagUplinkMic` 的下行帧，确保全双工双向音频严格隔离。
 
-`SET_COLOR_PROFILE` (`0x1A`) 的 body 固定为 **4 字节**显式小端，用于同步 8-bit 色彩空间与 Display P3 透传策略，并为 `v1.21.0` 保留前向兼容字段：
+`SET_COLOR_PROFILE` (`0x1A`) 的 body 固定为 **4 字节**显式小端，用于同步色彩空间（sRGB / Display P3）与 10-bit / HDR10 动态范围策略，同时保持与 `v1.20.0` 及未来版本的双向兼容：
 
 | 偏移 | 字段 | 编码 |
 | ---: | --- | --- |
 | 0 | `encoding_version` | `uint8`，当前为 `1` |
-| 1 | `flags` | `uint8`：`bit0 (0x01)` Ack（`kColorProfileFlagAck`）、`bit1 (0x02)` 预留 `v1.21.0` 回退 8-bit 标记（`kColorProfileFlagFallback8Bit`）；解码端不得因出现未知保留 flag 位而拒收或断链 |
+| 1 | `flags` | `uint8`：`bit0 (0x01)` Ack（`kColorProfileFlagAck`）、`bit1 (0x02)` 当前回退至 8-bit 标记（`kColorProfileFlagFallback8Bit`，当请求 10-bit/HDR 但对端无 `kInputCapHdr10`、编码非 `HEVC` 或像素格式非 `P010` 时置位）；解码端不得因未知高位 flag 而拒收或断链 |
 | 2 | `color_mode` | `uint8`：`0=Auto`、`1=StandardSrgb`、`2=DisplayP3`，非法枚举值拒绝 |
-| 3 | `reserved` | `uint8`，编码默认 `0`；**前向兼容约定**：`v1.21.0` 将复用该字节为 `dynamic_range_mode`，因此 `decode_color_profile()` 严禁因第 3 字节非 `0` 而拒收或断开连接，须在 `ColorProfileMessage::reserved` 中原样透传 |
+| 3 | `dynamic_range_mode` | `uint8`：`0=Sdr8Bit`（关闭 10-bit/HDR，默认）、`1=Sdr10Bit`（10-bit SDR / P010）、`2=Hdr10Pq`（真 HDR10 / BT.2020 + ST.2084 PQ）；**跨版本兼容约定**：仅当对端支持 `kInputCapHdr10 (0x0800)` 时才允许发出非 `0` 值（`sanitize_outgoing_color_profile` 强制对旧端降为 `Sdr8Bit`），且 `decode_color_profile()` / `encode_color_profile()` 须原样保留未知未来编号而不拒收或断链 |
 
 `STREAM_COMMIT` 与 `STREAM_COMMITTED` 的 body 是 4 字节非零
 `video_stream_id`；包头 `video_stream_id` 必须与 body 相同。`PROTOCOL_ERROR`

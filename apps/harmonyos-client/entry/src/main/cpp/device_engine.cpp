@@ -1794,7 +1794,7 @@ void DeviceEngine::WorkerMain()
                     cmsg.flags = 0;
                     cmsg.color_mode = static_cast<protocol::ColorProfileMode>(
                         color_profile_mode_.load(std::memory_order_acquire));
-                    cmsg.reserved = 0;
+                    cmsg.dynamic_range_mode = protocol::DynamicRangeMode::Sdr8Bit;
                     if (session_->send_color_profile(cmsg) ==
                         SessionCommandStatus::Ok) {
                         color_profile_dirty_.store(false, std::memory_order_release);

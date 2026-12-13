@@ -44,6 +44,33 @@ enum class PixelFormat : std::uint8_t {
   Bgra8 = 3,
 };
 
+[[nodiscard]] constexpr bool is_pixel_format_compatible_with_encoder(
+    VideoEncoder encoder, PixelFormat format) noexcept {
+  return format != PixelFormat::P010 || encoder == VideoEncoder::Hevc;
+}
+
+struct EffectiveDynamicRange {
+  DynamicRangeMode mode{DynamicRangeMode::Sdr8Bit};
+  bool fallback_8bit{false};
+
+  friend bool operator==(const EffectiveDynamicRange&,
+                         const EffectiveDynamicRange&) = default;
+};
+
+[[nodiscard]] constexpr EffectiveDynamicRange effective_dynamic_range_mode(
+    DynamicRangeMode requested, bool peer_supports_hdr10,
+    VideoEncoder active_encoder, PixelFormat active_pixel_format) noexcept {
+  if (requested == DynamicRangeMode::Sdr8Bit) {
+    return EffectiveDynamicRange{DynamicRangeMode::Sdr8Bit, false};
+  }
+  if (!is_known_dynamic_range_mode(requested) || !peer_supports_hdr10 ||
+      active_encoder != VideoEncoder::Hevc ||
+      active_pixel_format != PixelFormat::P010) {
+    return EffectiveDynamicRange{DynamicRangeMode::Sdr8Bit, true};
+  }
+  return EffectiveDynamicRange{requested, false};
+}
+
 enum class ClientPlatform : std::uint8_t {
   Unknown = 0,
   HarmonyOS = 1,
@@ -177,6 +204,12 @@ struct StreamProfile {
 
   friend bool operator==(const StreamProfile&, const StreamProfile&) = default;
 };
+
+[[nodiscard]] constexpr bool is_stream_profile_compatible(
+    const StreamProfile& profile) noexcept {
+  return is_pixel_format_compatible_with_encoder(profile.encoder,
+                                                 profile.pixel_format);
+}
 
 struct NegotiatedStream {
   StreamProfile profile{};

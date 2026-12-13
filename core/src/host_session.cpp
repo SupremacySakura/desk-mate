@@ -1447,6 +1447,9 @@ struct HostSession::Impl final : EndpointCore {
 
  private:
   [[nodiscard]] bool host_allows_profile(const StreamProfile& profile) const {
+    if (!is_stream_profile_compatible(profile)) {
+      return false;
+    }
     if (!config_.accept_device_resolution) {
       if (work_mode_ == WorkMode::MirrorDisplay) {
         return supports_mirror_profile(config_.capabilities, profile);
