@@ -38,6 +38,9 @@ final class ClipboardSyncHelper {
     private int lastRemoteHash32;
     private long lastRemoteAtMs;
     private boolean hasRemoteRecord;
+    private int lastLocalHash32;
+    private long lastLocalAtMs;
+    private boolean hasLocalRecord;
 
     static byte[] encodeUtf8(String text) {
         if (text == null || text.isEmpty()) {
@@ -74,6 +77,9 @@ final class ClipboardSyncHelper {
         lastRemoteHash32 = 0;
         lastRemoteAtMs = 0L;
         hasRemoteRecord = false;
+        lastLocalHash32 = 0;
+        lastLocalAtMs = 0L;
+        hasLocalRecord = false;
     }
 
     synchronized void recordRemoteReceived(byte[] utf8Bytes, long nowMs) {
@@ -86,12 +92,24 @@ final class ClipboardSyncHelper {
         recordRemoteReceived(encodeUtf8(text), nowMs);
     }
 
+    synchronized void recordLocalSent(byte[] utf8Bytes, long nowMs) {
+        lastLocalHash32 = fnv1a32(utf8Bytes);
+        lastLocalAtMs = nowMs;
+        hasLocalRecord = true;
+    }
+
+    synchronized void recordLocalSent(String text, long nowMs) {
+        recordLocalSent(encodeUtf8(text), nowMs);
+    }
+
     synchronized boolean shouldSuppressLocalSend(byte[] utf8Bytes, long nowMs) {
         if (!hasRemoteRecord) {
             return false;
         }
         if (nowMs < lastRemoteAtMs || (nowMs - lastRemoteAtMs) >= ECHO_SUPPRESSION_WINDOW_MS) {
-            reset();
+            lastRemoteHash32 = 0;
+            lastRemoteAtMs = 0L;
+            hasRemoteRecord = false;
             return false;
         }
         return fnv1a32(utf8Bytes) == lastRemoteHash32;
@@ -99,6 +117,23 @@ final class ClipboardSyncHelper {
 
     synchronized boolean shouldSuppressLocalSend(String text, long nowMs) {
         return shouldSuppressLocalSend(encodeUtf8(text), nowMs);
+    }
+
+    synchronized boolean shouldSuppressRemoteReceive(byte[] utf8Bytes, long nowMs) {
+        if (!hasLocalRecord) {
+            return false;
+        }
+        if (nowMs < lastLocalAtMs || (nowMs - lastLocalAtMs) >= ECHO_SUPPRESSION_WINDOW_MS) {
+            lastLocalHash32 = 0;
+            lastLocalAtMs = 0L;
+            hasLocalRecord = false;
+            return false;
+        }
+        return fnv1a32(utf8Bytes) == lastLocalHash32;
+    }
+
+    synchronized boolean shouldSuppressRemoteReceive(String text, long nowMs) {
+        return shouldSuppressRemoteReceive(encodeUtf8(text), nowMs);
     }
 
     synchronized PreparedSend prepareLocalSend(String text, long nowMs) {

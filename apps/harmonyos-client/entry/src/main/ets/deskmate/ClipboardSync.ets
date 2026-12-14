@@ -33,11 +33,17 @@ export class ClipboardEchoGuard {
   private lastRemoteHash32: number = 0;
   private lastRemoteAtMs: number = 0;
   private hasRemoteRecord: boolean = false;
+  private lastLocalHash32: number = 0;
+  private lastLocalAtMs: number = 0;
+  private hasLocalRecord: boolean = false;
 
   reset(): void {
     this.lastRemoteHash32 = 0;
     this.lastRemoteAtMs = 0;
     this.hasRemoteRecord = false;
+    this.lastLocalHash32 = 0;
+    this.lastLocalAtMs = 0;
+    this.hasLocalRecord = false;
   }
 
   recordRemoteReceived(utf8Bytes: Uint8Array, nowMs: number): void {
@@ -46,14 +52,35 @@ export class ClipboardEchoGuard {
     this.hasRemoteRecord = true;
   }
 
+  recordLocalSent(utf8Bytes: Uint8Array, nowMs: number): void {
+    this.lastLocalHash32 = fnv1a32Bytes(utf8Bytes);
+    this.lastLocalAtMs = nowMs;
+    this.hasLocalRecord = true;
+  }
+
   shouldSuppressLocalSend(utf8Bytes: Uint8Array, nowMs: number): boolean {
     if (!this.hasRemoteRecord) {
       return false;
     }
     if (nowMs < this.lastRemoteAtMs || (nowMs - this.lastRemoteAtMs) >= CLIPBOARD_ECHO_SUPPRESSION_MS) {
-      this.reset();
+      this.lastRemoteHash32 = 0;
+      this.lastRemoteAtMs = 0;
+      this.hasRemoteRecord = false;
       return false;
     }
     return fnv1a32Bytes(utf8Bytes) === this.lastRemoteHash32;
+  }
+
+  shouldSuppressRemoteReceive(utf8Bytes: Uint8Array, nowMs: number): boolean {
+    if (!this.hasLocalRecord) {
+      return false;
+    }
+    if (nowMs < this.lastLocalAtMs || (nowMs - this.lastLocalAtMs) >= CLIPBOARD_ECHO_SUPPRESSION_MS) {
+      this.lastLocalHash32 = 0;
+      this.lastLocalAtMs = 0;
+      this.hasLocalRecord = false;
+      return false;
+    }
+    return fnv1a32Bytes(utf8Bytes) === this.lastLocalHash32;
   }
 }

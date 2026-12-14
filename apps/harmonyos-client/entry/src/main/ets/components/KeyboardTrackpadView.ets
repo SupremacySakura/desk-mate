@@ -47,8 +47,19 @@ import {
   TRACKPAD_SPEED_MIN,
   TRACKPAD_SPEED_STEP
 } from '../deskmate/UiModels';
+import {
+  createDefaultTouchBarConfig,
+  parseRecentAppsJson,
+  parseTouchBarConfigJson,
+  SCENE_ID_GENERAL,
+  serializeRecentApps,
+  serializeTouchBarConfig,
+  TouchBarConfig,
+  TouchBarRecentApp
+} from '../deskmate/TouchBarCustomScenes';
 import { StudioGlyph } from './StudioGlyph';
-import { TB_ACTION_SWITCH_IME, TouchBarPanel } from './TouchBarPanel';
+import { TouchBarEditorModal } from './TouchBarEditorModal';
+import { TB_ACTION_SWITCH_IME, TouchBarModifierBridge, TouchBarPanel } from './TouchBarPanel';
 
 interface ActiveKeyboardTouch {
   touchId: number;
@@ -246,6 +257,7 @@ struct KeyboardPanel {
   @Prop isPhone: boolean = false;
   @Prop keyboardHaptics: boolean = true;
   palmClock: KeyboardPalmClock = new KeyboardPalmClock();
+  modifierBridge: TouchBarModifierBridge = new TouchBarModifierBridge();
   resetToken: number = 0;
   onFnActiveChange: (active: boolean) => void = () => {};
 
@@ -282,6 +294,7 @@ struct KeyboardPanel {
     this.activeTouches.clear();
     this.lockedModBits = 0;
     this.activeHeldModBits = 0;
+    this.modifierBridge.keyboardModMask = 0;
     this.fnLocked = false;
     this.lastFnTapAtMs = 0;
     if (this.highlights.length > 0) {
@@ -303,7 +316,7 @@ struct KeyboardPanel {
     return held;
   }
 
-  private currentModifierSnapshotMask(): number {
+  private currentOwnModifierSnapshotMask(): number {
     let mask: number = this.lockedModBits | this.activeHeldModBits;
     this.activeTouches.forEach((entry: ActiveKeyboardTouch) => {
       if (entry.key.isModifier) {
@@ -311,6 +324,13 @@ struct KeyboardPanel {
       }
     });
     return mask & (HID_MOD_SHIFT | HID_MOD_CTRL | HID_MOD_ALT | HID_MOD_META);
+  }
+
+  private currentModifierSnapshotMask(): number {
+    const ownMask: number = this.currentOwnModifierSnapshotMask();
+    this.modifierBridge.keyboardModMask = ownMask;
+    return (ownMask | this.modifierBridge.touchBarModMask)
+      & (HID_MOD_SHIFT | HID_MOD_CTRL | HID_MOD_ALT | HID_MOD_META);
   }
 
   private recomputeActiveHeldMods(): void {
@@ -386,6 +406,7 @@ struct KeyboardPanel {
         }
       }
     }
+    this.modifierBridge.keyboardModMask = this.currentOwnModifierSnapshotMask();
     this.highlights = next;
     this.notifyFnState();
   }
@@ -1037,6 +1058,10 @@ export struct KeyboardTrackpadView {
   @Prop reconnectAttempt: number = 0;
   @Prop reconnectMaxAttempts: number = 5;
   @Prop reconnectToken: number = 0;
+  @Prop @Watch('onTouchBarConfigJsonChanged') touchBarConfigJson: string = '';
+  @Prop @Watch('onTouchBarRecentAppsJsonChanged') touchBarRecentAppsJson: string = '[]';
+  @Prop @Watch('onExternalReleaseModifiers') releaseModifiersToken: number = 0;
+  @Prop @Watch('onDismissModalTokenChanged') dismissModalToken: number = 0;
   @StorageProp(REDUCE_MOTION_STORAGE_KEY) private reduceMotion: boolean = false;
 
   onReturnHome: () => void = () => {};
@@ -1044,6 +1069,10 @@ export struct KeyboardTrackpadView {
   onRetryReconnect: () => void = () => {};
   onChangeTrackpadSpeed: (speed: number) => void = () => {};
   onChangeTrackpadScrollSpeed: (speed: number) => void = () => {};
+  onTouchBarConfigChanged: (json: string) => void = () => {};
+  onTouchBarRecentAppsChanged: (json: string) => void = () => {};
+  onTouchBarClipboardTextSent: (text: string) => void = () => {};
+  onModalOpenChanged: (open: boolean) => void = () => {};
 
   @State private osLayout: KeyboardOsLayout = 'macos';
   @State private osLayoutPinnedByUser: boolean = false;
@@ -1051,12 +1080,80 @@ export struct KeyboardTrackpadView {
   @State private tuningPanelExpanded: boolean = false;
   @State private fnActive: boolean = false;
   @State private touchBarExpanded: boolean = false;
+  @State private touchBarConfig: TouchBarConfig = createDefaultTouchBarConfig();
+  @State private touchBarRecentApps: Array<TouchBarRecentApp> = [];
+  @State private touchBarEditorOpen: boolean = false;
+  @State private activeSceneId: string = SCENE_ID_GENERAL;
+  @State private activeSceneName: string = '通用效率';
+  @State private foregroundAppId: string = '';
+  @State private foregroundAppName: string = '';
+  @State private localReleaseModifiersToken: number = 0;
 
   private readonly palmClock: KeyboardPalmClock = new KeyboardPalmClock();
+  private readonly modifierBridge: TouchBarModifierBridge = new TouchBarModifierBridge();
+  private lastSyncedConfigJson: string = '';
+  private lastSyncedRecentAppsJson: string = '';
 
   aboutToAppear(): void {
     this.syncDefaultOsLayout();
     this.onDeviceFormChanged();
+    this.onTouchBarConfigJsonChanged();
+    this.onTouchBarRecentAppsJsonChanged();
+  }
+
+  private onTouchBarConfigJsonChanged(): void {
+    if (this.touchBarConfigJson === this.lastSyncedConfigJson && this.lastSyncedConfigJson.length > 0) {
+      return;
+    }
+    this.touchBarConfig = parseTouchBarConfigJson(this.touchBarConfigJson);
+    this.lastSyncedConfigJson = this.touchBarConfigJson;
+  }
+
+  private onTouchBarRecentAppsJsonChanged(): void {
+    if (this.touchBarRecentAppsJson === this.lastSyncedRecentAppsJson && this.lastSyncedRecentAppsJson.length > 0) {
+      return;
+    }
+    this.touchBarRecentApps = parseRecentAppsJson(this.touchBarRecentAppsJson);
+    this.lastSyncedRecentAppsJson = this.touchBarRecentAppsJson;
+  }
+
+  private onExternalReleaseModifiers(): void {
+    this.localReleaseModifiersToken += 1;
+  }
+
+  private onDismissModalTokenChanged(): void {
+    if (this.touchBarEditorOpen) {
+      this.closeTouchBarEditor();
+    }
+  }
+
+  private openTouchBarEditor(initialSceneId?: string): void {
+    this.emitSafetyReleaseAll();
+    this.tuningPanelExpanded = false;
+    if (initialSceneId !== undefined && initialSceneId.length > 0) {
+      this.activeSceneId = initialSceneId;
+    }
+    this.touchBarEditorOpen = true;
+    this.onModalOpenChanged(true);
+  }
+
+  private closeTouchBarEditor(): void {
+    this.touchBarEditorOpen = false;
+    this.onModalOpenChanged(false);
+  }
+
+  private handleTouchBarConfigChange(next: TouchBarConfig): void {
+    this.touchBarConfig = next;
+    const json: string = serializeTouchBarConfig(next);
+    this.lastSyncedConfigJson = json;
+    this.onTouchBarConfigChanged(json);
+  }
+
+  private handleTouchBarRecentAppsChange(next: Array<TouchBarRecentApp>): void {
+    this.touchBarRecentApps = next;
+    const json: string = serializeRecentApps(next);
+    this.lastSyncedRecentAppsJson = json;
+    this.onTouchBarRecentAppsChanged(json);
   }
 
   private onDeviceFormChanged(): void {
@@ -1068,6 +1165,10 @@ export struct KeyboardTrackpadView {
 
   aboutToDisappear(): void {
     this.emitSafetyReleaseAll();
+    if (this.touchBarEditorOpen) {
+      this.touchBarEditorOpen = false;
+      this.onModalOpenChanged(false);
+    }
   }
 
   private resolvedHostOs(): KeyboardOsLayout {
@@ -1084,6 +1185,7 @@ export struct KeyboardTrackpadView {
   }
 
   private emitSafetyReleaseAll(): void {
+    this.localReleaseModifiersToken += 1;
     native.sendInput(KEY_KIND, 0, HID_FLAG_RELEASE_ALL, 0, 0, 0, 0, 0);
     native.sendInput(TP_KIND_CANCEL, 0, TP_FLAG_SURFACE, 0, 0, 0, 0, 0);
   }
@@ -1128,6 +1230,7 @@ export struct KeyboardTrackpadView {
     if (nextMode === this.layoutMode) {
       return;
     }
+    this.localReleaseModifiersToken += 1;
     native.sendInput(KEY_KIND, 0, HID_FLAG_RELEASE_ALL, 0, 0, 0, 0, 0);
     if (nextMode === 'keyboard') {
       native.sendInput(TP_KIND_CANCEL, 0, TP_FLAG_SURFACE, 0, 0, 0, 0, 0);
@@ -1291,14 +1394,44 @@ export struct KeyboardTrackpadView {
   }
 
   @Builder
+  private touchBarSceneEntryButton() {
+    Button({ type: ButtonType.Normal }) {
+      Row({ space: 4 }) {
+        StudioGlyph({
+          name: 'edit',
+          glyphSize: this.isPhone ? 11.5 : 12.5,
+          color: $r('app.color.dm_accent')
+        })
+        Text(this.isPhone ? `场景 · ${this.activeSceneName}` : `自定义 Touch Bar 场景 · ${this.activeSceneName}`)
+          .fontSize(this.isPhone ? 10.5 : 11)
+          .fontWeight(FontWeight.Medium)
+          .fontColor($r('app.color.dm_accent'))
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+      }
+      .alignItems(VerticalAlign.Center)
+    }
+    .height(this.isPhone ? 24 : 26)
+    .padding({ left: 9, right: 10 })
+    .backgroundColor($r('app.color.dm_accent_soft'))
+    .border({ width: 0.7, color: $r('app.color.dm_accent_border') })
+    .borderRadius(8)
+    .constraintSize({ maxWidth: this.isPhone ? 140 : 230 })
+    .flexShrink(0)
+    .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+    .onClick(() => this.openTouchBarEditor(this.activeSceneId))
+  }
+
+  @Builder
   private tuningDrawer() {
     if (this.isPhone) {
       Column({ space: 6 }) {
-        Row({ space: 8 }) {
+        Row({ space: 6 }) {
           Text('键位')
             .fontSize(10.5)
             .fontColor($r('app.color.dm_ink_muted'))
           this.osLayoutSegmentControl()
+          this.touchBarSceneEntryButton()
           Blank()
           this.speedResetButton()
           this.closeTuningButton()
@@ -1320,7 +1453,7 @@ export struct KeyboardTrackpadView {
       .borderRadius(12)
       .transition(panelExpandTransition(this.reduceMotion, -6, 0.28, true))
     } else {
-      Row({ space: 12 }) {
+      Row({ space: 10 }) {
         Row({ space: 6 }) {
           Text('键位')
             .fontSize(11.5)
@@ -1329,6 +1462,10 @@ export struct KeyboardTrackpadView {
         }
         .alignItems(VerticalAlign.Center)
         .flexShrink(0)
+
+        Divider().vertical(true).height(18).color($r('app.color.dm_soft_hairline'))
+
+        this.touchBarSceneEntryButton()
 
         Divider().vertical(true).height(18).color($r('app.color.dm_soft_hairline'))
 
@@ -1575,73 +1712,118 @@ export struct KeyboardTrackpadView {
   }
 
   build() {
-    Column({ space: this.isPhone ? 6 : 8 }) {
-      this.topToolbar()
+    Stack({ alignContent: Alignment.Center }) {
+      Column({ space: this.isPhone ? 6 : 8 }) {
+        this.topToolbar()
 
-      if (this.reconnectState !== 'connected') {
-        this.reconnectBanner()
-      }
-
-      if (this.tuningPanelExpanded) {
-        this.tuningDrawer()
-      }
-
-      TouchBarPanel({
-        osLayout: this.osLayout,
-        isPhone: this.isPhone,
-        keyboardHaptics: this.keyboardHaptics,
-        fnActive: this.fnActive,
-        expandedDeck: this.layoutMode === 'keyboard' && this.touchBarExpanded,
-        reconnectToken: this.reconnectToken,
-        onTouchBarActivity: () => {
-          this.palmClock.lastKeyDownAtMs = Date.now();
-        }
-      })
-
-      if (this.layoutMode === 'keyboard' || (this.isPhone && this.layoutMode === 'split')) {
-        if (!this.isPhone) {
-          Column()
-            .width('100%')
-            .layoutWeight(this.touchBarExpanded ? 25 : 33)
+        if (this.reconnectState !== 'connected') {
+          this.reconnectBanner()
         }
 
-        Column() {
-          KeyboardPanel({
-            osLayout: this.osLayout,
-            includeFunctionRow: true,
-            isPhone: this.isPhone,
-            keyboardHaptics: this.keyboardHaptics,
-            palmClock: this.palmClock,
-            onFnActiveChange: (active: boolean) => {
-              this.fnActive = active;
-            }
-          })
+        if (this.tuningPanelExpanded) {
+          this.tuningDrawer()
         }
-        .width('100%')
-        .layoutWeight(this.isPhone ? 1 : 67)
-      } else if (this.layoutMode === 'split') {
-        Column() {
-          KeyboardPanel({
-            osLayout: this.osLayout,
-            includeFunctionRow: false,
-            isPhone: this.isPhone,
-            keyboardHaptics: this.keyboardHaptics,
-            palmClock: this.palmClock,
-            onFnActiveChange: (active: boolean) => {
-              this.fnActive = active;
-            }
-          })
-        }
-        .width('100%')
-        .layoutWeight(56)
 
-        Row({ space: this.isPhone ? 8 : 12 }) {
-          Column() {
-            this.palmRestDeck('掌托区')
+        TouchBarPanel({
+          osLayout: this.osLayout,
+          isPhone: this.isPhone,
+          keyboardHaptics: this.keyboardHaptics,
+          fnActive: this.fnActive,
+          expandedDeck: this.layoutMode === 'keyboard' && this.touchBarExpanded,
+          reconnectToken: this.reconnectToken,
+          config: this.touchBarConfig,
+          recentApps: this.touchBarRecentApps,
+          releaseModifiersToken: this.localReleaseModifiersToken,
+          modifierBridge: this.modifierBridge,
+          onTouchBarActivity: () => {
+            this.palmClock.lastKeyDownAtMs = Date.now();
+          },
+          onRequestOpenEditor: (sceneId: string) => {
+            this.openTouchBarEditor(sceneId);
+          },
+          onClipboardTextSent: (text: string) => {
+            this.onTouchBarClipboardTextSent(text);
+          },
+          onRecentAppsChanged: (next: Array<TouchBarRecentApp>) => {
+            this.handleTouchBarRecentAppsChange(next);
+          },
+          onActiveSceneChanged: (sceneId: string, sceneName: string) => {
+            this.activeSceneId = sceneId;
+            this.activeSceneName = sceneName;
+          },
+          onForegroundAppChanged: (appId: string, appName: string) => {
+            this.foregroundAppId = appId;
+            this.foregroundAppName = appName;
           }
-          .height('100%')
-          .layoutWeight(this.isPhone ? 18 : 25)
+        })
 
+        if (this.layoutMode === 'keyboard' || (this.isPhone && this.layoutMode === 'split')) {
+          if (!this.isPhone) {
+            Column()
+              .width('100%')
+              .layoutWeight(this.touchBarExpanded ? 25 : 33)
+          }
+
+          Column() {
+            KeyboardPanel({
+              osLayout: this.osLayout,
+              includeFunctionRow: true,
+              isPhone: this.isPhone,
+              keyboardHaptics: this.keyboardHaptics,
+              palmClock: this.palmClock,
+              modifierBridge: this.modifierBridge,
+              onFnActiveChange: (active: boolean) => {
+                this.fnActive = active;
+              }
+            })
+          }
+          .width('100%')
+          .layoutWeight(this.isPhone ? 1 : 67)
+        } else if (this.layoutMode === 'split') {
+          Column() {
+            KeyboardPanel({
+              osLayout: this.osLayout,
+              includeFunctionRow: false,
+              isPhone: this.isPhone,
+              keyboardHaptics: this.keyboardHaptics,
+              palmClock: this.palmClock,
+              modifierBridge: this.modifierBridge,
+              onFnActiveChange: (active: boolean) => {
+                this.fnActive = active;
+              }
+            })
+          }
+          .width('100%')
+          .layoutWeight(56)
+
+          Row({ space: this.isPhone ? 8 : 12 }) {
+            Column() {
+              this.palmRestDeck('掌托区')
+            }
+            .height('100%')
+            .layoutWeight(this.isPhone ? 18 : 25)
+
+            Column() {
+              TrackpadPanel({
+                isPhone: this.isPhone,
+                keyboardHaptics: this.keyboardHaptics,
+                trackpadSpeed: this.trackpadSpeed,
+                trackpadScrollSpeed: this.trackpadScrollSpeed,
+                palmClock: this.palmClock
+              })
+            }
+            .height('100%')
+            .layoutWeight(this.isPhone ? 64 : 50)
+
+            Column() {
+              this.palmRestDeck('掌托区')
+            }
+            .height('100%')
+            .layoutWeight(this.isPhone ? 18 : 25)
+          }
+          .width('100%')
+          .layoutWeight(44)
+        } else {
           Column() {
             TrackpadPanel({
               isPhone: this.isPhone,
@@ -1651,39 +1833,39 @@ export struct KeyboardTrackpadView {
               palmClock: this.palmClock
             })
           }
-          .height('100%')
-          .layoutWeight(this.isPhone ? 64 : 50)
+          .width('100%')
+          .layoutWeight(1)
+        }
+      }
+      .width('100%')
+      .height('100%')
+      .padding({
+        left: Math.max(this.isPhone ? 10 : 16, this.padLeft),
+        right: Math.max(this.isPhone ? 10 : 16, this.padRight),
+        top: Math.max(6, this.padTop),
+        bottom: Math.max(8, this.padBottom)
+      })
+      .backgroundColor($r('app.color.dm_canvas'))
 
-          Column() {
-            this.palmRestDeck('掌托区')
+      if (this.touchBarEditorOpen) {
+        TouchBarEditorModal({
+          config: this.touchBarConfig,
+          recentApps: this.touchBarRecentApps,
+          isMac: this.osLayout === 'macos',
+          isPhone: this.isPhone,
+          initialSceneId: this.activeSceneId,
+          foregroundAppId: this.foregroundAppId,
+          foregroundAppName: this.foregroundAppName,
+          onChangeConfig: (next: TouchBarConfig) => {
+            this.handleTouchBarConfigChange(next);
+          },
+          onClose: () => {
+            this.closeTouchBarEditor();
           }
-          .height('100%')
-          .layoutWeight(this.isPhone ? 18 : 25)
-        }
-        .width('100%')
-        .layoutWeight(44)
-      } else {
-        Column() {
-          TrackpadPanel({
-            isPhone: this.isPhone,
-            keyboardHaptics: this.keyboardHaptics,
-            trackpadSpeed: this.trackpadSpeed,
-            trackpadScrollSpeed: this.trackpadScrollSpeed,
-            palmClock: this.palmClock
-          })
-        }
-        .width('100%')
-        .layoutWeight(1)
+        })
       }
     }
     .width('100%')
     .height('100%')
-    .padding({
-      left: Math.max(this.isPhone ? 10 : 16, this.padLeft),
-      right: Math.max(this.isPhone ? 10 : 16, this.padRight),
-      top: Math.max(6, this.padTop),
-      bottom: Math.max(8, this.padBottom)
-    })
-    .backgroundColor($r('app.color.dm_canvas'))
   }
 }

@@ -38,13 +38,16 @@ import java.util.Map;
  * - Zero-allocation fast-path TrackpadPanelView with physical left/right buttons
  *   and resting palm-rejection decks
  */
-final class KeyboardTrackpadView extends LinearLayout {
+final class KeyboardTrackpadView extends FrameLayout {
     interface Callbacks {
         void onReturnHome();
         void onSwitchToDisplay();
         void onRetryReconnect();
         void onChangeTrackpadSpeed(float speed);
         void onChangeTrackpadScrollSpeed(float speed);
+        void onTouchBarConfigChanged(String configJson);
+        void onTouchBarRecentAppsChanged(String recentAppsJson);
+        void onTouchBarClipboardTextSent(String text);
     }
 
     private enum LayoutMode {
@@ -89,6 +92,11 @@ final class KeyboardTrackpadView extends LinearLayout {
     private boolean fnActive;
     private boolean touchBarExpanded;
     private long lastKeyDownAtMs;
+    private String currentTouchBarSceneName = "通用效率";
+
+    // Shell root + modal overlay
+    private LinearLayout contentRoot;
+    private TouchBarEditorModal touchBarEditorModal;
 
     // Toolbar & banner views
     private View statusDot;
@@ -111,6 +119,7 @@ final class KeyboardTrackpadView extends LinearLayout {
     private SeekBar ptrSpeedSeek;
     private TextView scrSpeedLabel;
     private SeekBar scrSpeedSeek;
+    private TextView touchBarSceneEntryBtn;
     private TextView speedResetBtn;
 
     private TouchBarPanelView touchBarPanel;
@@ -126,7 +135,6 @@ final class KeyboardTrackpadView extends LinearLayout {
         this.palette = StudioDrawables.palette(context);
         this.layoutMode = isPhone ? LayoutMode.KEYBOARD : LayoutMode.SPLIT;
 
-        setOrientation(VERTICAL);
         setBackgroundColor(palette.canvas);
         setClickable(true);
         setFocusable(true);
@@ -138,13 +146,37 @@ final class KeyboardTrackpadView extends LinearLayout {
                                  int leftPx, int topPx, int rightPx, int bottomPx) {
         this.palette = newPalette;
         setBackgroundColor(palette.canvas);
-        setPadding(
-            Math.max(dp(isPhone ? 10f : 16f), leftPx),
-            Math.max(dp(6f), topPx),
-            Math.max(dp(isPhone ? 10f : 16f), rightPx),
-            Math.max(dp(8f), bottomPx));
+        if (contentRoot != null) {
+            contentRoot.setPadding(
+                Math.max(dp(isPhone ? 10f : 16f), leftPx),
+                Math.max(dp(6f), topPx),
+                Math.max(dp(isPhone ? 10f : 16f), rightPx),
+                Math.max(dp(8f), bottomPx));
+        }
         if (keyboardPanel != null) keyboardPanel.updatePalette(palette);
         if (trackpadPanel != null) trackpadPanel.updatePalette(palette);
+    }
+
+    void loadTouchBarPreferences(String configJson, String recentAppsJson) {
+        if (touchBarPanel == null) return;
+        touchBarPanel.setCustomScenesConfig(TouchBarCustomScenes.parseConfigJson(configJson));
+        touchBarPanel.setRecentApps(TouchBarCustomScenes.parseRecentAppsJson(recentAppsJson));
+        currentTouchBarSceneName = touchBarPanel.getCurrentSceneName();
+        refreshTouchBarSceneEntryLabel();
+    }
+
+    void releaseAllTouchBarModifiers() {
+        if (touchBarPanel != null) {
+            touchBarPanel.releaseAllTouchBarModifiers();
+        }
+    }
+
+    boolean handleBackPressed() {
+        if (touchBarEditorModal != null && touchBarEditorModal.getVisibility() == VISIBLE) {
+            touchBarEditorModal.closeModal();
+            return true;
+        }
+        return false;
     }
 
     void updateState(String hostName,
@@ -190,7 +222,11 @@ final class KeyboardTrackpadView extends LinearLayout {
     }
 
     void onDeactivated() {
+        releaseAllTouchBarModifiers();
         emitSafetyReleaseAll();
+        if (touchBarEditorModal != null && touchBarEditorModal.getVisibility() == VISIBLE) {
+            touchBarEditorModal.closeModal();
+        }
         if (keyboardPanel != null) keyboardPanel.clearAllState();
         if (trackpadPanel != null) trackpadPanel.clearAllState();
         if (touchBarPanel != null) touchBarPanel.stopPolling();
@@ -214,12 +250,43 @@ final class KeyboardTrackpadView extends LinearLayout {
         }
     }
 
+    private void openTouchBarEditor() {
+        if (touchBarPanel == null || touchBarEditorModal == null) return;
+        releaseAllTouchBarModifiers();
+        if (tuningExpanded) {
+            tuningExpanded = false;
+            if (tuningDrawer != null) tuningDrawer.setVisibility(GONE);
+            refreshChrome();
+        }
+        touchBarEditorModal.open(
+            touchBarPanel.getCustomScenesConfig(),
+            touchBarPanel.getRecentApps(),
+            isMacLayout,
+            touchBarPanel.getCurrentSceneId(),
+            touchBarPanel.getForegroundAppId(),
+            touchBarPanel.getForegroundAppName(),
+            touchBarPanel.getForegroundAppCategory());
+    }
+
+    private void refreshTouchBarSceneEntryLabel() {
+        if (touchBarSceneEntryBtn == null) return;
+        final String name = (currentTouchBarSceneName != null && !currentTouchBarSceneName.isEmpty())
+            ? currentTouchBarSceneName : "通用效率";
+        final String label = isPhone ? ("场景 · " + name) : ("自定义 Touch Bar 场景 · " + name);
+        UiModels.setTextIfChanged(touchBarSceneEntryBtn, label);
+    }
+
     private void buildShell() {
         final Context ctx = getContext();
 
+        contentRoot = new LinearLayout(ctx);
+        contentRoot.setOrientation(LinearLayout.VERTICAL);
+        addView(contentRoot, new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
         // 1. Top toolbar
         final LinearLayout bar = new LinearLayout(ctx);
-        bar.setOrientation(HORIZONTAL);
+        bar.setOrientation(LinearLayout.HORIZONTAL);
         bar.setGravity(Gravity.CENTER_VERTICAL);
         bar.setPadding(dp(4f), 0, dp(4f), 0);
         final int btnH = dp(isPhone ? 30f : 32f);
@@ -234,20 +301,21 @@ final class KeyboardTrackpadView extends LinearLayout {
         backBtn.setBackground(StudioDrawables.card(ctx, palette.surface, palette.hairline, btnR, 0.8f));
         UiModels.attachPressScale(backBtn);
         backBtn.setOnClickListener(v -> {
+            releaseAllTouchBarModifiers();
             emitSafetyReleaseAll();
             callbacks.onReturnHome();
         });
-        final LayoutParams backLp = new LayoutParams(btnH, btnH);
+        final LinearLayout.LayoutParams backLp = new LinearLayout.LayoutParams(btnH, btnH);
         backLp.rightMargin = dp(6f);
         bar.addView(backBtn, backLp);
 
         final LinearLayout statusPill = new LinearLayout(ctx);
-        statusPill.setOrientation(HORIZONTAL);
+        statusPill.setOrientation(LinearLayout.HORIZONTAL);
         statusPill.setGravity(Gravity.CENTER_VERTICAL);
         statusPill.setPadding(dp(9f), 0, dp(10f), 0);
         statusPill.setBackground(StudioDrawables.card(ctx, palette.surface, palette.hairline, btnR, 0.8f));
         statusDot = new View(ctx);
-        final LayoutParams sDotLp = new LayoutParams(dp(6.5f), dp(6.5f));
+        final LinearLayout.LayoutParams sDotLp = new LinearLayout.LayoutParams(dp(6.5f), dp(6.5f));
         sDotLp.rightMargin = dp(6f);
         statusPill.addView(statusDot, sDotLp);
         statusHostText = new TextView(ctx);
@@ -258,9 +326,9 @@ final class KeyboardTrackpadView extends LinearLayout {
         statusHostText.setEllipsize(TextUtils.TruncateAt.END);
         statusHostText.setMaxWidth(dp(isPhone ? 96f : 220f));
         statusPill.addView(statusHostText);
-        bar.addView(statusPill, new LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, btnH));
+        bar.addView(statusPill, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, btnH));
 
-        bar.addView(new View(ctx), new LayoutParams(0, 1, 1f));
+        bar.addView(new View(ctx), new LinearLayout.LayoutParams(0, 1, 1f));
 
         if (!isPhone) {
             expandLyricsBtn = new TextView(ctx);
@@ -278,14 +346,14 @@ final class KeyboardTrackpadView extends LinearLayout {
                 }
                 rebuildBody();
             });
-            final LayoutParams elLp = new LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, btnH);
+            final LinearLayout.LayoutParams elLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, btnH);
             elLp.rightMargin = dp(6f);
             bar.addView(expandLyricsBtn, elLp);
         }
 
         // Layout mode segmented control
         final LinearLayout segTrack = new LinearLayout(ctx);
-        segTrack.setOrientation(HORIZONTAL);
+        segTrack.setOrientation(LinearLayout.HORIZONTAL);
         segTrack.setGravity(Gravity.CENTER_VERTICAL);
         segTrack.setPadding(dp(2.5f), dp(2.5f), dp(2.5f), dp(2.5f));
         segTrack.setBackground(StudioDrawables.card(ctx, palette.subtle, Color.TRANSPARENT, btnR, 0f));
@@ -301,33 +369,33 @@ final class KeyboardTrackpadView extends LinearLayout {
             UiModels.attachPressScale(seg);
             seg.setOnClickListener(v -> setLayoutMode(m));
             layoutModeBtns.put(m, seg);
-            segTrack.addView(seg, new LayoutParams(
+            segTrack.addView(seg, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, dp(isPhone ? 25f : 27f)));
         }
-        final LayoutParams segLp = new LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, btnH);
+        final LinearLayout.LayoutParams segLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, btnH);
         segLp.rightMargin = dp(6f);
         bar.addView(segTrack, segLp);
 
         // Tuning button
         final LinearLayout tuneBtn = new LinearLayout(ctx);
-        tuneBtn.setOrientation(HORIZONTAL);
+        tuneBtn.setOrientation(LinearLayout.HORIZONTAL);
         tuneBtn.setGravity(Gravity.CENTER_VERTICAL | Gravity.CENTER_HORIZONTAL);
         tuneBtn.setPadding(dp(isPhone ? 7f : 9f), 0, dp(isPhone ? 7f : 10f), 0);
         tuningToggleIcon = UiIcons.decorativeImage(ctx, R.drawable.ic_quiet_settings, palette.inkSecondary, 15f);
-        tuneBtn.addView(tuningToggleIcon, new LayoutParams(dp(15f), dp(15f)));
+        tuneBtn.addView(tuningToggleIcon, new LinearLayout.LayoutParams(dp(15f), dp(15f)));
         if (!isPhone) {
             tuningToggleLabel = new TextView(ctx);
             tuningToggleLabel.setText("调校");
             tuningToggleLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
             tuningToggleLabel.setTypeface(Typeface.DEFAULT_BOLD);
-            final LayoutParams tlLp = new LayoutParams(
+            final LinearLayout.LayoutParams tlLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
             tlLp.leftMargin = dp(4f);
             tuneBtn.addView(tuningToggleLabel, tlLp);
         }
         UiModels.attachPressScale(tuneBtn);
         tuneBtn.setOnClickListener(v -> {
-            UiModels.beginBoundsTransition(this);
+            UiModels.beginBoundsTransition(contentRoot);
             tuningExpanded = !tuningExpanded;
             tuningDrawer.setVisibility(tuningExpanded ? VISIBLE : GONE);
             if (tuningExpanded) {
@@ -336,7 +404,7 @@ final class KeyboardTrackpadView extends LinearLayout {
             refreshChrome();
         });
         tuningToggleBtn = tuneBtn;
-        final LayoutParams tuneLp = new LayoutParams(
+        final LinearLayout.LayoutParams tuneLp = new LinearLayout.LayoutParams(
             isPhone ? btnH : ViewGroup.LayoutParams.WRAP_CONTENT, btnH);
         tuneLp.rightMargin = dp(6f);
         bar.addView(tuneBtn, tuneLp);
@@ -352,54 +420,109 @@ final class KeyboardTrackpadView extends LinearLayout {
         switchBtn.setBackground(StudioDrawables.card(ctx, palette.accent, Color.TRANSPARENT, btnR, 0f));
         UiModels.attachPressScale(switchBtn);
         switchBtn.setOnClickListener(v -> {
+            releaseAllTouchBarModifiers();
             emitSafetyReleaseAll();
             callbacks.onSwitchToDisplay();
         });
-        bar.addView(switchBtn, new LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, btnH));
+        bar.addView(switchBtn, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, btnH));
 
-        final LayoutParams barLp = new LayoutParams(
+        final LinearLayout.LayoutParams barLp = new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, dp(isPhone ? 36f : 42f));
         barLp.bottomMargin = dp(isPhone ? 5f : 7f);
-        addView(bar, barLp);
+        contentRoot.addView(bar, barLp);
 
         // 2. Reconnect banner
         reconnectBanner = buildReconnectBanner(ctx);
         reconnectBanner.setVisibility(GONE);
-        final LayoutParams rbLp = new LayoutParams(
+        final LinearLayout.LayoutParams rbLp = new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         rbLp.bottomMargin = dp(isPhone ? 5f : 7f);
-        addView(reconnectBanner, rbLp);
+        contentRoot.addView(reconnectBanner, rbLp);
 
         // 3. Tuning drawer
         tuningDrawer = buildTuningDrawer(ctx);
         tuningDrawer.setVisibility(GONE);
-        final LayoutParams tdLp = new LayoutParams(
+        final LinearLayout.LayoutParams tdLp = new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         tdLp.bottomMargin = dp(isPhone ? 5f : 7f);
-        addView(tuningDrawer, tdLp);
+        contentRoot.addView(tuningDrawer, tdLp);
 
         // 4. Touch Bar
         touchBarPanel = new TouchBarPanelView(ctx, nativeHandle, isPhone,
-            () -> lastKeyDownAtMs = System.currentTimeMillis());
-        final LayoutParams tbLp = new LayoutParams(
+            new TouchBarPanelView.Callbacks() {
+                @Override
+                public void onTouchBarActivity() {
+                    lastKeyDownAtMs = System.currentTimeMillis();
+                }
+
+                @Override
+                public void onRequestOpenEditor() {
+                    openTouchBarEditor();
+                }
+
+                @Override
+                public void onClipboardTextSent(String text) {
+                    callbacks.onTouchBarClipboardTextSent(text);
+                }
+
+                @Override
+                public void onRecentAppsChanged(String recentAppsJson) {
+                    callbacks.onTouchBarRecentAppsChanged(recentAppsJson);
+                }
+
+                @Override
+                public void onActiveSceneChanged(String sceneName) {
+                    currentTouchBarSceneName = sceneName;
+                    refreshTouchBarSceneEntryLabel();
+                }
+
+                @Override
+                public int getExternalModifierMask() {
+                    return keyboardPanel != null ? keyboardPanel.currentOwnModSnapshotMask() : 0;
+                }
+            });
+        final LinearLayout.LayoutParams tbLp = new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         tbLp.bottomMargin = dp(isPhone ? 5f : 7f);
-        addView(touchBarPanel, tbLp);
+        contentRoot.addView(touchBarPanel, tbLp);
 
         // 5. Body container (keyboard / split / trackpad)
         bodySlot = new LinearLayout(ctx);
-        bodySlot.setOrientation(VERTICAL);
-        addView(bodySlot, new LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        bodySlot.setOrientation(LinearLayout.VERTICAL);
+        contentRoot.addView(bodySlot, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        // 6. Edge-to-edge Touch Bar scene editor modal
+        touchBarEditorModal = new TouchBarEditorModal(ctx, isPhone, new TouchBarEditorModal.Callbacks() {
+            @Override
+            public void onChangeConfig(TouchBarCustomScenes.TouchBarConfig config) {
+                if (touchBarPanel != null) {
+                    touchBarPanel.setCustomScenesConfig(config);
+                    currentTouchBarSceneName = touchBarPanel.getCurrentSceneName();
+                    refreshTouchBarSceneEntryLabel();
+                }
+                callbacks.onTouchBarConfigChanged(TouchBarCustomScenes.serializeConfig(config));
+            }
+
+            @Override
+            public void onClose() {
+                if (touchBarEditorModal != null) {
+                    touchBarEditorModal.setVisibility(GONE);
+                }
+            }
+        });
+        touchBarEditorModal.setVisibility(GONE);
+        addView(touchBarEditorModal, new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
     }
 
     private LinearLayout buildReconnectBanner(Context ctx) {
         final LinearLayout row = new LinearLayout(ctx);
-        row.setOrientation(HORIZONTAL);
+        row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
         row.setPadding(dp(12f), dp(6f), dp(10f), dp(6f));
 
         reconnectDot = new View(ctx);
-        final LayoutParams dLp = new LayoutParams(dp(7f), dp(7f));
+        final LinearLayout.LayoutParams dLp = new LinearLayout.LayoutParams(dp(7f), dp(7f));
         dLp.rightMargin = dp(8f);
         row.addView(reconnectDot, dLp);
 
@@ -408,7 +531,7 @@ final class KeyboardTrackpadView extends LinearLayout {
         reconnectMsg.setTypeface(Typeface.DEFAULT_BOLD);
         reconnectMsg.setMaxLines(1);
         reconnectMsg.setEllipsize(TextUtils.TruncateAt.END);
-        row.addView(reconnectMsg, new LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        row.addView(reconnectMsg, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
         reconnectRetryBtn = new TextView(ctx);
         reconnectRetryBtn.setText("立即重试");
@@ -420,7 +543,7 @@ final class KeyboardTrackpadView extends LinearLayout {
         reconnectRetryBtn.setBackground(StudioDrawables.card(ctx, palette.accent, Color.TRANSPARENT, 7f, 0f));
         UiModels.attachPressScale(reconnectRetryBtn);
         reconnectRetryBtn.setOnClickListener(v -> callbacks.onRetryReconnect());
-        final LayoutParams rLp = new LayoutParams(
+        final LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, dp(isPhone ? 24f : 26f));
         rLp.leftMargin = dp(8f);
         rLp.rightMargin = dp(6f);
@@ -436,23 +559,24 @@ final class KeyboardTrackpadView extends LinearLayout {
         homeBtn.setBackground(StudioDrawables.card(ctx, palette.subtle, palette.hairline, 7f, 0.7f));
         UiModels.attachPressScale(homeBtn);
         homeBtn.setOnClickListener(v -> {
+            releaseAllTouchBarModifiers();
             emitSafetyReleaseAll();
             callbacks.onReturnHome();
         });
-        row.addView(homeBtn, new LayoutParams(
+        row.addView(homeBtn, new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, dp(isPhone ? 24f : 26f)));
         return row;
     }
 
     private LinearLayout buildTuningDrawer(Context ctx) {
         final LinearLayout box = new LinearLayout(ctx);
-        box.setOrientation(isPhone ? VERTICAL : HORIZONTAL);
+        box.setOrientation(isPhone ? LinearLayout.VERTICAL : LinearLayout.HORIZONTAL);
         box.setGravity(Gravity.CENTER_VERTICAL);
         box.setPadding(dp(10f), dp(6f), dp(10f), dp(6f));
         box.setBackground(StudioDrawables.card(ctx, palette.surface, palette.hairline, 12f, 0.8f));
 
         final LinearLayout osRow = new LinearLayout(ctx);
-        osRow.setOrientation(HORIZONTAL);
+        osRow.setOrientation(LinearLayout.HORIZONTAL);
         osRow.setGravity(Gravity.CENTER_VERTICAL);
         final TextView osLbl = new TextView(ctx);
         osLbl.setText("键位");
@@ -461,7 +585,7 @@ final class KeyboardTrackpadView extends LinearLayout {
         osRow.addView(osLbl, UiModels.rightMarginLp(ctx, 6f));
 
         final LinearLayout osSeg = new LinearLayout(ctx);
-        osSeg.setOrientation(HORIZONTAL);
+        osSeg.setOrientation(LinearLayout.HORIZONTAL);
         osSeg.setPadding(dp(2.5f), dp(2.5f), dp(2.5f), dp(2.5f));
         osSeg.setBackground(StudioDrawables.card(ctx, palette.subtle, Color.TRANSPARENT, 9f, 0f));
 
@@ -471,7 +595,7 @@ final class KeyboardTrackpadView extends LinearLayout {
         osMacBtn.setGravity(Gravity.CENTER);
         osMacBtn.setPadding(dp(10f), 0, dp(10f), 0);
         osMacBtn.setOnClickListener(v -> selectOsLayout(true));
-        osSeg.addView(osMacBtn, new LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(24f)));
+        osSeg.addView(osMacBtn, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(24f)));
 
         osWinBtn = new TextView(ctx);
         osWinBtn.setText(isPhone ? "Win" : "Windows");
@@ -479,8 +603,22 @@ final class KeyboardTrackpadView extends LinearLayout {
         osWinBtn.setGravity(Gravity.CENTER);
         osWinBtn.setPadding(dp(10f), 0, dp(10f), 0);
         osWinBtn.setOnClickListener(v -> selectOsLayout(false));
-        osSeg.addView(osWinBtn, new LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(24f)));
+        osSeg.addView(osWinBtn, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(24f)));
         osRow.addView(osSeg);
+
+        touchBarSceneEntryBtn = new TextView(ctx);
+        touchBarSceneEntryBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, isPhone ? 10.5f : 11f);
+        touchBarSceneEntryBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        touchBarSceneEntryBtn.setTextColor(palette.accent);
+        touchBarSceneEntryBtn.setGravity(Gravity.CENTER);
+        touchBarSceneEntryBtn.setMaxLines(1);
+        touchBarSceneEntryBtn.setEllipsize(TextUtils.TruncateAt.END);
+        touchBarSceneEntryBtn.setPadding(dp(9f), 0, dp(9f), 0);
+        touchBarSceneEntryBtn.setBackground(StudioDrawables.card(
+            ctx, palette.accentSoft, palette.accentBorder, 8f, 0.7f));
+        UiModels.attachPressScale(touchBarSceneEntryBtn);
+        touchBarSceneEntryBtn.setOnClickListener(v -> openTouchBarEditor());
+        refreshTouchBarSceneEntryLabel();
 
         speedResetBtn = new TextView(ctx);
         speedResetBtn.setText("重置");
@@ -508,14 +646,14 @@ final class KeyboardTrackpadView extends LinearLayout {
         });
 
         final LinearLayout ptrRow = new LinearLayout(ctx);
-        ptrRow.setOrientation(HORIZONTAL);
+        ptrRow.setOrientation(LinearLayout.HORIZONTAL);
         ptrRow.setGravity(Gravity.CENTER_VERTICAL);
         ptrSpeedLabel = new TextView(ctx);
         ptrSpeedLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, isPhone ? 10.5f : 11.5f);
         ptrSpeedLabel.setTypeface(Typeface.DEFAULT_BOLD);
         ptrSpeedLabel.setTextColor(palette.ink);
         ptrSpeedLabel.setFontFeatureSettings("tnum");
-        ptrRow.addView(ptrSpeedLabel, new LayoutParams(dp(isPhone ? 66f : 74f), ViewGroup.LayoutParams.WRAP_CONTENT));
+        ptrRow.addView(ptrSpeedLabel, new LinearLayout.LayoutParams(dp(isPhone ? 66f : 74f), ViewGroup.LayoutParams.WRAP_CONTENT));
         ptrSpeedSeek = new SeekBar(ctx);
         ptrSpeedSeek.setMax(Math.round((UiModels.TRACKPAD_SPEED_MAX - UiModels.TRACKPAD_SPEED_MIN) / UiModels.TRACKPAD_SPEED_STEP));
         ptrSpeedSeek.setProgressTintList(ColorStateList.valueOf(palette.accent));
@@ -530,17 +668,17 @@ final class KeyboardTrackpadView extends LinearLayout {
             @Override public void onStartTrackingTouch(SeekBar sb) {}
             @Override public void onStopTrackingTouch(SeekBar sb) {}
         });
-        ptrRow.addView(ptrSpeedSeek, new LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        ptrRow.addView(ptrSpeedSeek, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
         final LinearLayout scrRow = new LinearLayout(ctx);
-        scrRow.setOrientation(HORIZONTAL);
+        scrRow.setOrientation(LinearLayout.HORIZONTAL);
         scrRow.setGravity(Gravity.CENTER_VERTICAL);
         scrSpeedLabel = new TextView(ctx);
         scrSpeedLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, isPhone ? 10.5f : 11.5f);
         scrSpeedLabel.setTypeface(Typeface.DEFAULT_BOLD);
         scrSpeedLabel.setTextColor(palette.ink);
         scrSpeedLabel.setFontFeatureSettings("tnum");
-        scrRow.addView(scrSpeedLabel, new LayoutParams(dp(isPhone ? 66f : 74f), ViewGroup.LayoutParams.WRAP_CONTENT));
+        scrRow.addView(scrSpeedLabel, new LinearLayout.LayoutParams(dp(isPhone ? 66f : 74f), ViewGroup.LayoutParams.WRAP_CONTENT));
         scrSpeedSeek = new SeekBar(ctx);
         scrSpeedSeek.setMax(Math.round((UiModels.TRACKPAD_SCROLL_SPEED_MAX - UiModels.TRACKPAD_SCROLL_SPEED_MIN) / UiModels.TRACKPAD_SCROLL_SPEED_STEP));
         scrSpeedSeek.setProgressTintList(ColorStateList.valueOf(palette.accent));
@@ -555,43 +693,52 @@ final class KeyboardTrackpadView extends LinearLayout {
             @Override public void onStartTrackingTouch(SeekBar sb) {}
             @Override public void onStopTrackingTouch(SeekBar sb) {}
         });
-        scrRow.addView(scrSpeedSeek, new LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        scrRow.addView(scrSpeedSeek, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
         if (isPhone) {
-            osRow.addView(new View(ctx), new LayoutParams(0, 1, 1f));
-            final LayoutParams rLp = new LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(24f));
+            final LinearLayout.LayoutParams tbEntryLp = new LinearLayout.LayoutParams(
+                0, dp(24f), 1f);
+            tbEntryLp.leftMargin = dp(6f);
+            tbEntryLp.rightMargin = dp(6f);
+            osRow.addView(touchBarSceneEntryBtn, tbEntryLp);
+            final LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(24f));
             rLp.rightMargin = dp(6f);
             osRow.addView(speedResetBtn, rLp);
-            osRow.addView(closeBtn, new LayoutParams(dp(24f), dp(24f)));
+            osRow.addView(closeBtn, new LinearLayout.LayoutParams(dp(24f), dp(24f)));
             box.addView(osRow, UiModels.bottomMarginLp(ctx, 6f));
 
             final LinearLayout sliders = new LinearLayout(ctx);
-            sliders.setOrientation(HORIZONTAL);
-            final LayoutParams pLp = new LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            sliders.setOrientation(LinearLayout.HORIZONTAL);
+            final LinearLayout.LayoutParams pLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
             pLp.rightMargin = dp(8f);
             sliders.addView(ptrRow, pLp);
-            sliders.addView(scrRow, new LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            sliders.addView(scrRow, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
             box.addView(sliders);
         } else {
-            final LayoutParams oLp = new LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            final LinearLayout.LayoutParams oLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
             oLp.rightMargin = dp(10f);
             box.addView(osRow, oLp);
-            final LayoutParams pLp = new LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            final LinearLayout.LayoutParams pLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
             pLp.rightMargin = dp(10f);
             box.addView(ptrRow, pLp);
-            final LayoutParams sLp = new LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            final LinearLayout.LayoutParams sLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
             sLp.rightMargin = dp(10f);
             box.addView(scrRow, sLp);
-            final LayoutParams rLp = new LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(26f));
+            final LinearLayout.LayoutParams tbEntryLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(26f));
+            tbEntryLp.rightMargin = dp(6f);
+            box.addView(touchBarSceneEntryBtn, tbEntryLp);
+            final LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(26f));
             rLp.rightMargin = dp(6f);
             box.addView(speedResetBtn, rLp);
-            box.addView(closeBtn, new LayoutParams(dp(26f), dp(26f)));
+            box.addView(closeBtn, new LinearLayout.LayoutParams(dp(26f), dp(26f)));
         }
         return box;
     }
 
     private void selectOsLayout(boolean mac) {
         if (isMacLayout == mac) return;
+        releaseAllTouchBarModifiers();
         emitSafetyReleaseAll();
         osLayoutPinnedByUser = true;
         isMacLayout = mac;
@@ -606,6 +753,7 @@ final class KeyboardTrackpadView extends LinearLayout {
     private void setLayoutMode(LayoutMode next) {
         if (isPhone && next == LayoutMode.SPLIT) return;
         if (next == layoutMode) return;
+        releaseAllTouchBarModifiers();
         emitSafetyReleaseAll();
         layoutMode = next;
         touchBarExpanded = (next == LayoutMode.KEYBOARD && !isPhone);
@@ -625,39 +773,39 @@ final class KeyboardTrackpadView extends LinearLayout {
 
         if (layoutMode == LayoutMode.KEYBOARD || (isPhone && layoutMode == LayoutMode.SPLIT)) {
             if (!isPhone) {
-                bodySlot.addView(new View(ctx), new LayoutParams(
+                bodySlot.addView(new View(ctx), new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, 0, touchBarExpanded ? 25f : 33f));
             }
             keyboardPanel = new KeyboardPanelView(ctx, true);
-            bodySlot.addView(keyboardPanel, new LayoutParams(
+            bodySlot.addView(keyboardPanel, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, isPhone ? 1f : 67f));
         } else if (layoutMode == LayoutMode.SPLIT) {
             keyboardPanel = new KeyboardPanelView(ctx, false);
-            final LayoutParams kbLp = new LayoutParams(
+            final LinearLayout.LayoutParams kbLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 56f);
             kbLp.bottomMargin = dp(8f);
             bodySlot.addView(keyboardPanel, kbLp);
 
             final LinearLayout lower = new LinearLayout(ctx);
-            lower.setOrientation(HORIZONTAL);
+            lower.setOrientation(LinearLayout.HORIZONTAL);
 
             final View leftPalm = makePalmRestDeck(ctx);
-            final LayoutParams lp1 = new LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 25f);
+            final LinearLayout.LayoutParams lp1 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 25f);
             lp1.rightMargin = dp(12f);
             lower.addView(leftPalm, lp1);
 
             trackpadPanel = new TrackpadPanelView(ctx);
-            final LayoutParams tpLp = new LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 50f);
+            final LinearLayout.LayoutParams tpLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 50f);
             tpLp.rightMargin = dp(12f);
             lower.addView(trackpadPanel, tpLp);
 
-            lower.addView(makePalmRestDeck(ctx), new LayoutParams(
+            lower.addView(makePalmRestDeck(ctx), new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.MATCH_PARENT, 25f));
-            bodySlot.addView(lower, new LayoutParams(
+            bodySlot.addView(lower, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 44f));
         } else {
             trackpadPanel = new TrackpadPanelView(ctx);
-            bodySlot.addView(trackpadPanel, new LayoutParams(
+            bodySlot.addView(trackpadPanel, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
         }
     }
@@ -761,6 +909,7 @@ final class KeyboardTrackpadView extends LinearLayout {
             && Math.abs(trackpadScrollSpeed - UiModels.DEFAULT_TRACKPAD_SCROLL_SPEED) < 0.03f;
         speedResetBtn.setEnabled(!atDefault);
         speedResetBtn.setAlpha(atDefault ? 0.45f : 1f);
+        refreshTouchBarSceneEntryLabel();
     }
 
     private int dp(float value) {
@@ -854,7 +1003,7 @@ final class KeyboardTrackpadView extends LinearLayout {
             }
         }
 
-        private int currentModSnapshotMask() {
+        int currentOwnModSnapshotMask() {
             int mask = lockedModBits;
             for (int i = 0; i < activeTouches.size(); i++) {
                 final KeyboardLayout.KeyDef k = activeTouches.valueAt(i).key;
@@ -862,6 +1011,12 @@ final class KeyboardTrackpadView extends LinearLayout {
             }
             return mask & (KeyboardLayout.HID_MOD_SHIFT | KeyboardLayout.HID_MOD_CTRL
                 | KeyboardLayout.HID_MOD_ALT | KeyboardLayout.HID_MOD_META);
+        }
+
+        private int currentModSnapshotMask() {
+            final int tbMask = touchBarPanel != null ? touchBarPanel.getHeldModifierMask() : 0;
+            return (currentOwnModSnapshotMask() | tbMask) & (KeyboardLayout.HID_MOD_SHIFT
+                | KeyboardLayout.HID_MOD_CTRL | KeyboardLayout.HID_MOD_ALT | KeyboardLayout.HID_MOD_META);
         }
 
         private void sendStandardKey(int usage, boolean down) {
