@@ -1223,7 +1223,8 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
           ch->session->input_requested();
       if (tick_allowed && ch->injector != nullptr) {
         std::lock_guard ilock(ch->injector_mutex);
-        momentum_active = ch->injector->has_active_momentum();
+        momentum_active = ch->injector->has_active_momentum() ||
+                          ch->injector->has_pending_release();
         if (now >= next_poll_30hz ||
             (momentum_active && now >= next_momentum_120hz)) {
           if (now >= next_poll_30hz) {
@@ -1233,7 +1234,8 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
             next_momentum_120hz = now + std::chrono::milliseconds(8);
           }
           ch->injector->tick();
-          momentum_active = ch->injector->has_active_momentum();
+          momentum_active = ch->injector->has_active_momentum() ||
+                            ch->injector->has_pending_release();
         }
       } else if (now >= next_poll_30hz) {
         next_poll_30hz = now + std::chrono::milliseconds(33);

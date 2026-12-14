@@ -37,12 +37,14 @@ void StudioWindowController::show_touch_mode_menu(HWND anchor_hwnd, float dip_x,
     return;
   }
   const TouchInputMode modes[] = {
+      TouchInputMode::GameTouch,
       TouchInputMode::NativeTouch,
       TouchInputMode::VirtualTrackpad,
       TouchInputMode::CompatibleGestures,
       TouchInputMode::SingleTouchOnly,
   };
-  for (int i = 0; i < 4; ++i) {
+  constexpr UINT kModeCount = static_cast<UINT>(std::size(modes));
+  for (UINT i = 0; i < kModeCount; ++i) {
     const UINT flags =
         MF_STRING | (state_.touch_input_mode == modes[i] ? MF_CHECKED : 0);
     const std::wstring w = utf8_to_wide(touch_mode_display_name(modes[i]));
@@ -56,7 +58,7 @@ void StudioWindowController::show_touch_mode_menu(HWND anchor_hwnd, float dip_x,
   const UINT cmd =
       TrackPopupMenuEx(menu, TPM_RETURNCMD, pt.x, pt.y, anchor_hwnd, nullptr);
   DestroyMenu(menu);
-  if (cmd >= kCmdTouchModeBase && cmd < kCmdTouchModeBase + 4) {
+  if (cmd >= kCmdTouchModeBase && cmd < kCmdTouchModeBase + kModeCount) {
     controller_.set_touch_input_mode(modes[cmd - kCmdTouchModeBase]);
     refresh_now();
   }
@@ -688,10 +690,16 @@ float StudioWindowController::draw_settings_touch(const RenderTarget& t,
   const float top = y;
   const auto gestures = touch_mode_gesture_rows(state_.touch_input_mode);
   const auto guidance = touch_mode_trackpad_guidance(state_.touch_input_mode);
+  const std::string summary = touch_mode_summary_text(state_.touch_input_mode);
+  const float summary_h = std::max(
+      34.0F,
+      std::ceil(res_.measure(summary, f_ui_11_.Get(), std::max(120.0F, w - 32.0F))
+                    .height) +
+          8.0F);
   const bool show_cap_row =
       touch_mode_uses_native_when_available(state_.touch_input_mode) ||
       state_.touch_input_mode == TouchInputMode::VirtualTrackpad;
-  float detail_h = 48.0F;
+  float detail_h = 14.0F + summary_h;
   if (show_cap_row) detail_h += 34.0F;
   if (!gestures.empty()) {
     detail_h += static_cast<float>(gestures.size()) * 22.0F + 6.0F;
@@ -759,10 +767,10 @@ float StudioWindowController::draw_settings_touch(const RenderTarget& t,
     dy += 32.0F;
   }
 
-  t.draw_text(touch_mode_summary_text(state_.touch_input_mode),
-              D2D1::RectF(x + 16.0F, dy, x + w - 16.0F, dy + 34.0F),
+  t.draw_text(summary,
+              D2D1::RectF(x + 16.0F, dy, x + w - 16.0F, dy + summary_h),
               f_ui_11_.Get(), p.ink_secondary);
-  dy += 34.0F;
+  dy += summary_h;
 
   for (const auto& row : gestures) {
     t.draw_text(row.fingers,

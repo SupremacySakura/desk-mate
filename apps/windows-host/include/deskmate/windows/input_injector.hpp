@@ -19,6 +19,7 @@ enum class TouchInputMode {
   VirtualTrackpad,
   CompatibleGestures,
   SingleTouchOnly,
+  GameTouch,
 };
 
 struct TouchGestureRow {
@@ -131,6 +132,24 @@ struct SyntheticPenFrameSpec {
 [[nodiscard]] bool virtual_bounds_changed(const DesktopRect& prev,
                                           const DesktopRect& curr) noexcept;
 
+struct SyntheticTouchFrameItem {
+  std::uint32_t pointer_id{};
+  std::uint32_t pointer_flags{};
+  std::int32_t button_change_type{};
+  int x{};
+  int y{};
+  int contact_left{};
+  int contact_top{};
+  int contact_right{};
+  int contact_bottom{};
+};
+
+[[nodiscard]] std::vector<SyntheticTouchFrameItem> plan_synthetic_touch_frame(
+    const std::map<int, TouchContactSample>& prev_contacts,
+    const std::vector<TouchContactSample>& next_contacts,
+    int& primary_contact_id, const DesktopRect& virtual_bounds,
+    bool canceled = false);
+
 [[nodiscard]] std::vector<SyntheticPenFrameSpec> plan_synthetic_pen_frames(
     bool prev_in_range, bool prev_in_contact, const PenContactSample& sample);
 
@@ -227,6 +246,9 @@ class InputInjector {
   void notify_display_topology_changed();
 
   [[nodiscard]] bool has_active_momentum() const;
+  [[nodiscard]] bool has_pending_release() const noexcept {
+    return pending_game_release_;
+  }
   [[nodiscard]] bool primary_down() const;
   [[nodiscard]] std::uint64_t injected_events() const { return injected_; }
   [[nodiscard]] std::uint64_t dropped_events() const { return dropped_; }
@@ -239,6 +261,7 @@ class InputInjector {
     float down_x{};
     float down_y{};
     double down_time{};
+    double last_update_time{};
     float last_norm_x{};
     float last_norm_y{};
   };
@@ -260,9 +283,11 @@ class InputInjector {
   bool evaluate_relative_trackpad(double now);
   bool evaluate_compatible_gestures(double now);
   bool evaluate_single_touch_only(double now);
+  bool evaluate_game_touch(double now);
   bool handle_two_finger_frame(bool use_trackpad_cursor, double now);
   bool handle_multi_finger_swipe(int count);
   void commit_single_press_if_needed(double now);
+  void flush_pending_game_release();
   void perform_left_click(int x, int y, double now);
   void perform_right_click(int x, int y);
   void reset_touch_state_only(bool release_keys = true);
@@ -282,9 +307,19 @@ class InputInjector {
   TouchInputMode mode_{TouchInputMode::CompatibleGestures};
 
   std::map<int, ActiveContact> contacts_;
+  std::vector<int> frame_touched_ids_;
+  bool frame_saw_up_or_cancel_{false};
   int primary_id_{-1};
   int max_fingers_in_gesture_{0};
   bool gesture_cooldown_until_zero_{false};
+
+  double game_press_down_time_{0.0};
+  int game_press_x_{0};
+  int game_press_y_{0};
+  bool pending_game_release_{false};
+  double pending_game_release_time_{0.0};
+  int pending_game_release_x_{0};
+  int pending_game_release_y_{0};
 
   bool has_last_cursor_{false};
   int last_cursor_x_{};
