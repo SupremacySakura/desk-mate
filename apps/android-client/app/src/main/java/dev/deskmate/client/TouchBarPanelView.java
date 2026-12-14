@@ -33,8 +33,12 @@ import org.json.JSONObject;
 
 import java.util.ArrayList;
 import java.util.Calendar;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -43,21 +47,24 @@ import java.util.concurrent.Executors;
  * - 45ms polling of touchBarStateJson() with media/art/spectrum version diffing
  * - Background Bitmap album art decoding + dynamic aurora gradient background
  * - Isolated 30fps 12-band SpectrumCanvasView
- * - Five center modes: lyrics (swipe next/prev, tap copy, tablet expanded scrub),
- *   IDE / browser / general macros (staggered modifier HID timing), and host stats
+ * - Three center modes: lyrics (swipe next/prev, tap copy, tablet expanded scrub),
+ *   customizable scenes (4-8 slots, 4 safe actions, 350ms debounced app/category matcher),
+ *   and host stats
  * - Right system controls (macOS IME toggle, brightness, volume, mute, screenshot)
  * - Overlay TouchBarFluidSliderView for luminous volume/brightness scrubbing
  */
 final class TouchBarPanelView extends LinearLayout {
     interface Callbacks {
         void onTouchBarActivity();
+        void onRequestOpenEditor();
+        void onClipboardTextSent(String text);
+        void onRecentAppsChanged(String recentAppsJson);
+        void onActiveSceneChanged(String sceneName);
     }
 
     private enum CenterMode {
         LYRICS("歌词", 0xFFFF5CA8, 0x22FF5CA8, 0x48FF5CA8),
-        IDE("IDE", 0xFF3D82FF, 0x223D82FF, 0x483D82FF),
-        BROWSER("网页", 0xFF00D2FF, 0x2200D2FF, 0x4800D2FF),
-        GENERAL("效率", 0xFFFFB020, 0x22FFB020, 0x48FFB020),
+        SCENE("场景", 0xFF3D82FF, 0x223D82FF, 0x483D82FF),
         STATS("监控", 0xFF36CF8E, 0x2236CF8E, 0x4836CF8E);
 
         final String label;
@@ -72,74 +79,6 @@ final class TouchBarPanelView extends LinearLayout {
             this.borderTint = borderTint;
         }
     }
-
-    private static final class MacroItem {
-        final String id;
-        final String label;
-        final String macHint;
-        final String winHint;
-        final int macMods;
-        final int winMods;
-        final int macUsage;
-        final int winUsage;
-
-        MacroItem(String id, String label, String macHint, String winHint,
-                  int macMods, int winMods, int macUsage, int winUsage) {
-            this.id = id;
-            this.label = label;
-            this.macHint = macHint;
-            this.winHint = winHint;
-            this.macMods = macMods;
-            this.winMods = winMods;
-            this.macUsage = macUsage;
-            this.winUsage = winUsage;
-        }
-    }
-
-    private static final MacroItem[] IDE_MACROS = {
-        new MacroItem("cmd_p", "命令面板", "⇧⌘P", "Ctrl+Shift+P",
-            KeyboardLayout.HID_MOD_META | KeyboardLayout.HID_MOD_SHIFT,
-            KeyboardLayout.HID_MOD_CTRL | KeyboardLayout.HID_MOD_SHIFT, 0x13, 0x13),
-        new MacroItem("ide_find", "页内搜索", "⌘F", "Ctrl+F",
-            KeyboardLayout.HID_MOD_META, KeyboardLayout.HID_MOD_CTRL, 0x09, 0x09),
-        new MacroItem("ide_search", "全局搜索", "⇧⌘F", "Ctrl+Shift+F",
-            KeyboardLayout.HID_MOD_META | KeyboardLayout.HID_MOD_SHIFT,
-            KeyboardLayout.HID_MOD_CTRL | KeyboardLayout.HID_MOD_SHIFT, 0x09, 0x09),
-        new MacroItem("ide_run", "运行", "F5", "F5", 0, 0, 0x3E, 0x3E),
-        new MacroItem("term", "终端", "⌃`", "Ctrl+`",
-            KeyboardLayout.HID_MOD_CTRL, KeyboardLayout.HID_MOD_CTRL, 0x35, 0x35),
-        new MacroItem("fmt", "格式化", "⌥⇧F", "Alt+Shift+F",
-            KeyboardLayout.HID_MOD_ALT | KeyboardLayout.HID_MOD_SHIFT,
-            KeyboardLayout.HID_MOD_ALT | KeyboardLayout.HID_MOD_SHIFT, 0x09, 0x09),
-        new MacroItem("comment", "注释", "⌘/", "Ctrl+/",
-            KeyboardLayout.HID_MOD_META, KeyboardLayout.HID_MOD_CTRL, 0x38, 0x38)
-    };
-
-    private static final MacroItem[] BROWSER_MACROS = {
-        new MacroItem("back", "后退", "⌘[", "Alt+←",
-            KeyboardLayout.HID_MOD_META, KeyboardLayout.HID_MOD_ALT, 0x2F, 0x50),
-        new MacroItem("fwd", "前进", "⌘]", "Alt+→",
-            KeyboardLayout.HID_MOD_META, KeyboardLayout.HID_MOD_ALT, 0x30, 0x4F),
-        new MacroItem("reload", "刷新", "⌘R", "Ctrl+R",
-            KeyboardLayout.HID_MOD_META, KeyboardLayout.HID_MOD_CTRL, 0x15, 0x15),
-        new MacroItem("new_tab", "新标签", "⌘T", "Ctrl+T",
-            KeyboardLayout.HID_MOD_META, KeyboardLayout.HID_MOD_CTRL, 0x17, 0x17),
-        new MacroItem("close_tab", "关标签", "⌘W", "Ctrl+W",
-            KeyboardLayout.HID_MOD_META, KeyboardLayout.HID_MOD_CTRL, 0x1A, 0x1A),
-        new MacroItem("addr", "地址栏", "⌘L", "Ctrl+L",
-            KeyboardLayout.HID_MOD_META, KeyboardLayout.HID_MOD_CTRL, 0x0F, 0x0F)
-    };
-
-    private static final MacroItem[] GENERAL_MACROS = {
-        new MacroItem("undo", "撤销", "⌘Z", "Ctrl+Z",
-            KeyboardLayout.HID_MOD_META, KeyboardLayout.HID_MOD_CTRL, 0x1D, 0x1D),
-        new MacroItem("select_all", "全选", "⌘A", "Ctrl+A",
-            KeyboardLayout.HID_MOD_META, KeyboardLayout.HID_MOD_CTRL, 0x04, 0x04),
-        new MacroItem("copy", "复制", "⌘C", "Ctrl+C",
-            KeyboardLayout.HID_MOD_META, KeyboardLayout.HID_MOD_CTRL, 0x06, 0x06),
-        new MacroItem("paste", "粘贴", "⌘V", "Ctrl+V",
-            KeyboardLayout.HID_MOD_META, KeyboardLayout.HID_MOD_CTRL, 0x19, 0x19)
-    };
 
     private static final int[] SPECTRUM_PALETTE = {
         0xFF00E5FF, 0xFF12D6FF, 0xFF28C0FF, 0xFF3D9FFF,
@@ -160,7 +99,7 @@ final class TouchBarPanelView extends LinearLayout {
     private boolean polling;
 
     private boolean hostSupported;
-    private CenterMode centerMode = CenterMode.GENERAL;
+    private CenterMode centerMode = CenterMode.SCENE;
     private boolean modePinnedByUser;
     private String sliderKind = "none"; // "none" | "volume" | "brightness"
     private int volumePct = 65;
@@ -171,6 +110,24 @@ final class TouchBarPanelView extends LinearLayout {
     private int memPct;
     private int batteryPct = 255;
     private String hostClockLabel = "--:--";
+
+    // Custom scenes & 350ms debounced matcher state
+    private TouchBarCustomScenes.TouchBarConfig customConfig = TouchBarCustomScenes.createDefaultConfig();
+    private final TouchBarCustomScenes.TouchBarSceneMatcher sceneMatcher =
+        new TouchBarCustomScenes.TouchBarSceneMatcher();
+    private List<TouchBarCustomScenes.RecentAppRecord> recentApps = new ArrayList<>();
+    private String activeSceneId = TouchBarCustomScenes.SCENE_ID_GENERAL;
+    private String foregroundAppId = "";
+    private String foregroundAppName = "";
+    private int foregroundAppCategory;
+    private int configRevision;
+
+    // Modifier hold & auto-paste safety tracking
+    private final Set<Integer> activeModifierHoldUsages = new HashSet<>();
+    private final Set<Integer> lockedModifierHoldUsages = new HashSet<>();
+    private final Map<Integer, Long> modifierDownAtMs = new HashMap<>();
+    private final Map<Integer, Boolean> modifierWasLockedOnDown = new HashMap<>();
+    private final List<Runnable> pendingAutoPasteTasks = new ArrayList<>();
 
     private boolean mediaPlaying;
     private long mediaTrackId;
@@ -241,11 +198,10 @@ final class TouchBarPanelView extends LinearLayout {
     private ImageButton capPlayPauseBtn;
     private View capProgressBar;
 
-    // Macro strip views
+    // Scene slots strip views
     private HorizontalScrollView macroScroll;
     private LinearLayout macroRow;
-    private CenterMode lastRenderedMacroMode;
-    private boolean lastRenderedMacroIsMac = true;
+    private String lastRenderedSceneKey = "";
 
     // Stats strip views
     private LinearLayout statsRow;
@@ -288,6 +244,66 @@ final class TouchBarPanelView extends LinearLayout {
         buildViews();
     }
 
+    void setCustomScenesConfig(TouchBarCustomScenes.TouchBarConfig cfg) {
+        releaseAllTouchBarModifiers();
+        this.customConfig = cfg != null ? cfg.copy() : TouchBarCustomScenes.createDefaultConfig();
+        this.configRevision++;
+        final TouchBarCustomScenes.MatchResult immediate =
+            TouchBarCustomScenes.TouchBarSceneMatcher.resolveImmediate(
+                this.customConfig, foregroundAppId, foregroundAppCategory);
+        this.activeSceneId = immediate.sceneId;
+        this.sceneMatcher.forceScene(immediate.sceneId, immediate.explicitAppMatch);
+        this.lastRenderedSceneKey = "";
+        refreshCenterModeUi();
+        notifyActiveSceneName();
+    }
+
+    void setRecentApps(List<TouchBarCustomScenes.RecentAppRecord> recents) {
+        this.recentApps = recents != null ? new ArrayList<>(recents) : new ArrayList<>();
+    }
+
+    TouchBarCustomScenes.TouchBarConfig getCustomScenesConfig() {
+        return customConfig.copy();
+    }
+
+    List<TouchBarCustomScenes.RecentAppRecord> getRecentApps() {
+        return new ArrayList<>(recentApps);
+    }
+
+    String getCurrentSceneId() {
+        return activeSceneId;
+    }
+
+    String getCurrentSceneName() {
+        final TouchBarCustomScenes.TouchBarScene scene = resolveActiveScene();
+        return scene != null ? scene.name : "通用效率";
+    }
+
+    String getForegroundAppId() {
+        return foregroundAppId;
+    }
+
+    String getForegroundAppName() {
+        return foregroundAppName;
+    }
+
+    int getForegroundAppCategory() {
+        return foregroundAppCategory;
+    }
+
+    private TouchBarCustomScenes.TouchBarScene resolveActiveScene() {
+        final TouchBarCustomScenes.TouchBarScene found =
+            TouchBarCustomScenes.findSceneById(customConfig.scenes, activeSceneId);
+        if (found != null) return found;
+        return customConfig.scenes.get(0);
+    }
+
+    private void notifyActiveSceneName() {
+        if (callbacks != null) {
+            callbacks.onActiveSceneChanged(getCurrentSceneName());
+        }
+    }
+
     void updateProps(boolean isMac, boolean haptics, boolean fnActive, boolean expandedDeck) {
         final boolean macChanged = (this.isMacLayout != isMac);
         final boolean fnChanged = (this.fnActive != fnActive);
@@ -298,9 +314,11 @@ final class TouchBarPanelView extends LinearLayout {
         this.expandedDeck = expandedDeck && !isPhone;
 
         if (macChanged) {
+            releaseAllTouchBarModifiers();
             escBtn.setText(isMac ? "esc" : "Esc");
             imeBtn.setVisibility(!isPhone && isMac ? VISIBLE : GONE);
-            rebuildMacroStripIfNeeded();
+            lastRenderedSceneKey = "";
+            rebuildSceneStripIfNeeded();
         }
         if (fnChanged) {
             fnKeysRow.setVisibility(fnActive ? VISIBLE : GONE);
@@ -333,6 +351,7 @@ final class TouchBarPanelView extends LinearLayout {
     }
 
     void onReconnected() {
+        releaseAllTouchBarModifiers();
         lastWireVersion = -1L;
         lastMediaVersion = -1L;
         lastSpectrumVersion = -1L;
@@ -348,7 +367,7 @@ final class TouchBarPanelView extends LinearLayout {
         polling = false;
         handler.removeCallbacks(pollTask);
         handler.removeCallbacks(clearCopiedTask);
-        flushPendingMacroTap();
+        releaseAllTouchBarModifiers();
         if (fluidSliderView != null) {
             fluidSliderView.stopAnimation();
         }
@@ -360,6 +379,40 @@ final class TouchBarPanelView extends LinearLayout {
         }
         if (nativeHandle != 0L) {
             NativeBridge.touchBarSubscribe(nativeHandle, 0, 0, 0, 0);
+        }
+    }
+
+    /**
+     * Mandatory anti-stuck-key safeguard: releases all active/locked Touch Bar modifier holds,
+     * cancels pending auto-paste timers and macro taps, and clears local highlight state.
+     */
+    void releaseAllTouchBarModifiers() {
+        for (final Runnable task : pendingAutoPasteTasks) {
+            handler.removeCallbacks(task);
+        }
+        pendingAutoPasteTasks.clear();
+        flushPendingMacroTap();
+
+        final boolean hadMods = !activeModifierHoldUsages.isEmpty() || !lockedModifierHoldUsages.isEmpty();
+        if (hadMods && nativeHandle != 0L) {
+            final Set<Integer> allHeld = new HashSet<>(activeModifierHoldUsages);
+            allHeld.addAll(lockedModifierHoldUsages);
+            for (final Integer usage : allHeld) {
+                if (usage != null && usage > 0) {
+                    NativeBridge.sendInput(nativeHandle, KeyboardLayout.KEY_KIND, 0,
+                        0, 0f, 0f, 0f, 0f, usage);
+                }
+            }
+            NativeBridge.sendInput(nativeHandle, KeyboardLayout.KEY_KIND, 0,
+                KeyboardLayout.HID_FLAG_RELEASE_ALL, 0f, 0f, 0f, 0f, 0);
+        }
+        activeModifierHoldUsages.clear();
+        lockedModifierHoldUsages.clear();
+        modifierDownAtMs.clear();
+        modifierWasLockedOnDown.clear();
+        if (hadMods) {
+            lastRenderedSceneKey = "";
+            rebuildSceneStripIfNeeded();
         }
     }
 
@@ -442,9 +495,20 @@ final class TouchBarPanelView extends LinearLayout {
         modePillLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
         modePillLabel.setTypeface(Typeface.DEFAULT_BOLD);
         modePillLabel.setTextColor(0xFFF4F6FC);
+        modePillLabel.setMaxLines(1);
+        modePillLabel.setEllipsize(TextUtils.TruncateAt.END);
+        modePillLabel.setMaxWidth(dp(isPhone ? 68f : 96f));
         modePillBtn.addView(modePillLabel);
         UiModels.attachPressScale(modePillBtn);
         modePillBtn.setOnClickListener(v -> cycleCenterMode());
+        modePillBtn.setOnLongClickListener(v -> {
+            releaseAllTouchBarModifiers();
+            KeyboardLayout.triggerHaptic(getContext(), keyboardHaptics, true);
+            if (callbacks != null) {
+                callbacks.onRequestOpenEditor();
+            }
+            return true;
+        });
         final LayoutParams mpLp = new LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, dp(isPhone ? 26f : 30f));
         mpLp.rightMargin = dp(isPhone ? 5f : 7f);
@@ -850,6 +914,7 @@ final class TouchBarPanelView extends LinearLayout {
             return;
         }
 
+        final long nowMs = System.currentTimeMillis();
         final long version = parsed.optLong("version", -1L);
         final long deviceNowUs = parsed.optLong("deviceNowUs", 0L);
         lastDeviceNowUs = deviceNowUs;
@@ -884,16 +949,26 @@ final class TouchBarPanelView extends LinearLayout {
                     hostClockLabel = String.format(Locale.US, "%02d:%02d",
                         cal.get(Calendar.HOUR_OF_DAY), cal.get(Calendar.MINUTE));
                 }
-                if (!modePinnedByUser && !mediaPlaying) {
-                    final int appCat = sys.optInt("appCategory", 0);
-                    if (appCat == 1 || appCat == 3) {
-                        centerMode = CenterMode.IDE;
-                    } else if (appCat == 2) {
-                        centerMode = CenterMode.BROWSER;
-                    } else {
-                        centerMode = CenterMode.GENERAL;
+
+                foregroundAppId = sys.optString("appId", "").trim();
+                foregroundAppName = sys.optString("appName", "").trim();
+                if (foregroundAppName.isEmpty()) foregroundAppName = foregroundAppId;
+                foregroundAppCategory = TouchBarCustomScenes.clampCategory(sys.optInt("appCategory", 0));
+
+                if (!foregroundAppId.isEmpty()) {
+                    final TouchBarCustomScenes.RecentAppUpdateResult recentRes =
+                        TouchBarCustomScenes.recordRecentApp(
+                            recentApps, isMacLayout ? "macos" : "windows",
+                            foregroundAppId, foregroundAppName, foregroundAppCategory, nowMs);
+                    if (recentRes.dirty) {
+                        recentApps = recentRes.list;
+                        if (callbacks != null) {
+                            callbacks.onRecentAppsChanged(
+                                TouchBarCustomScenes.serializeRecentApps(recentApps));
+                        }
                     }
                 }
+
                 refreshRightControlsUi();
                 refreshStatsViews();
             }
@@ -919,7 +994,7 @@ final class TouchBarPanelView extends LinearLayout {
                         clearArtwork();
                     }
                     final boolean inSeekGrace = !trackSwitched && pendingSeekUntilMs > 0L
-                        && System.currentTimeMillis() < pendingSeekUntilMs;
+                        && nowMs < pendingSeekUntilMs;
                     if (!isScrubbingMedia && !inSeekGrace) {
                         final long posMs = media.optLong("positionMs", 0L);
                         lastAnchorPosMs = posMs;
@@ -927,7 +1002,9 @@ final class TouchBarPanelView extends LinearLayout {
                         lastMediaRxDeviceUs = rxUs > 0L ? rxUs : deviceNowUs;
                         mediaPositionMs = posMs;
                     }
-                    if (!modePinnedByUser && mediaPlaying && !mediaTitle.isEmpty()) {
+                    final boolean blockLyricsForExplicitApp =
+                        customConfig.preferAppSceneOverLyrics && sceneMatcher.isCurrentExplicitAppMatch();
+                    if (!modePinnedByUser && mediaPlaying && !mediaTitle.isEmpty() && !blockLyricsForExplicitApp) {
                         centerMode = CenterMode.LYRICS;
                     }
                 }
@@ -1007,6 +1084,19 @@ final class TouchBarPanelView extends LinearLayout {
 
             refreshCenterModeUi();
             refreshLyricsViews();
+        }
+
+        // Advance 350ms debounced scene matcher on every poll tick
+        final TouchBarCustomScenes.MatcherStepResult step =
+            sceneMatcher.update(customConfig, foregroundAppId, foregroundAppCategory, nowMs);
+        if (step.switched) {
+            releaseAllTouchBarModifiers();
+            activeSceneId = step.activeSceneId;
+            if (step.shouldSwitchAwayFromLyrics && centerMode == CenterMode.LYRICS && !modePinnedByUser) {
+                centerMode = CenterMode.SCENE;
+            }
+            refreshCenterModeUi();
+            notifyActiveSceneName();
         }
 
         if (mediaPlaying && !isScrubbingMedia && lastMediaRxDeviceUs > 0L && deviceNowUs > 0L) {
@@ -1119,53 +1209,93 @@ final class TouchBarPanelView extends LinearLayout {
     }
 
     private void cycleCenterMode() {
+        releaseAllTouchBarModifiers();
         modePinnedByUser = true;
-        final CenterMode[] vals = CenterMode.values();
-        centerMode = vals[(centerMode.ordinal() + 1) % vals.length];
+        if (centerMode == CenterMode.LYRICS) {
+            centerMode = CenterMode.SCENE;
+        } else if (centerMode == CenterMode.SCENE) {
+            centerMode = CenterMode.STATS;
+        } else {
+            centerMode = (mediaPlaying || !mediaTitle.isEmpty()) ? CenterMode.LYRICS : CenterMode.SCENE;
+        }
         KeyboardLayout.triggerHaptic(getContext(), keyboardHaptics, false);
         refreshCenterModeUi();
     }
 
     private void refreshCenterModeUi() {
-        modePillDot.setBackground(StudioDrawables.circleDot(centerMode.dotColor));
-        UiModels.setTextIfChanged(modePillLabel, centerMode.label);
+        final boolean isPinnedScene = centerMode == CenterMode.SCENE
+            && !customConfig.pinnedSceneId.isEmpty()
+            && customConfig.pinnedSceneId.equals(activeSceneId);
+        final int dotCol = isPinnedScene ? 0xFFFFB020 : centerMode.dotColor;
+        modePillDot.setBackground(StudioDrawables.circleDot(dotCol));
+        final String pillText = centerMode == CenterMode.SCENE
+            ? getCurrentSceneName()
+            : centerMode.label;
+        UiModels.setTextIfChanged(modePillLabel, pillText);
         modePillBtn.setBackground(StudioDrawables.card(
             getContext(), centerMode.bgTint, centerMode.borderTint, 8f, 0.7f));
 
         lyricsCapsuleRoot.setVisibility(centerMode == CenterMode.LYRICS ? VISIBLE : GONE);
         statsRow.setVisibility(centerMode == CenterMode.STATS ? VISIBLE : GONE);
-        final boolean showMacro = (centerMode == CenterMode.IDE
-            || centerMode == CenterMode.BROWSER || centerMode == CenterMode.GENERAL);
-        macroScroll.setVisibility(showMacro ? VISIBLE : GONE);
-        if (showMacro) {
-            rebuildMacroStripIfNeeded();
+        macroScroll.setVisibility(centerMode == CenterMode.SCENE ? VISIBLE : GONE);
+        if (centerMode == CenterMode.SCENE) {
+            rebuildSceneStripIfNeeded();
         }
     }
 
-    private void rebuildMacroStripIfNeeded() {
-        if (centerMode != CenterMode.IDE && centerMode != CenterMode.BROWSER
-                && centerMode != CenterMode.GENERAL) {
+    @SuppressLint("ClickableViewAccessibility")
+    private void rebuildSceneStripIfNeeded() {
+        if (centerMode != CenterMode.SCENE) {
             return;
         }
-        if (centerMode == lastRenderedMacroMode && isMacLayout == lastRenderedMacroIsMac) {
+        final TouchBarCustomScenes.TouchBarScene scene = resolveActiveScene();
+        if (scene == null) return;
+        final String renderKey = configRevision + "|" + scene.id + "|" + isMacLayout
+            + "|" + activeModifierHoldUsages.hashCode() + "|" + lockedModifierHoldUsages.hashCode();
+        if (renderKey.equals(lastRenderedSceneKey)) {
             return;
         }
-        lastRenderedMacroMode = centerMode;
-        lastRenderedMacroIsMac = isMacLayout;
+        lastRenderedSceneKey = renderKey;
         macroRow.removeAllViews();
-        final MacroItem[] items = centerMode == CenterMode.IDE ? IDE_MACROS
-            : (centerMode == CenterMode.BROWSER ? BROWSER_MACROS : GENERAL_MACROS);
+
         final Context ctx = getContext();
-        for (int i = 0; i < items.length; i++) {
-            final MacroItem item = items[i];
+        final List<TouchBarCustomScenes.TouchBarSlot> slots = scene.slots;
+        for (int i = 0; i < slots.size(); i++) {
+            final TouchBarCustomScenes.TouchBarSlot slot = slots.get(i);
+            final boolean isModHold = TouchBarCustomScenes.ACTION_MODIFIER_HOLD.equals(slot.actionType);
+            final int modUsage = isModHold
+                ? TouchBarCustomScenes.resolveModifierForHost(slot, isMacLayout).hidUsage : 0;
+            final boolean isLocked = isModHold && lockedModifierHoldUsages.contains(modUsage);
+            final boolean isHeld = isModHold && activeModifierHoldUsages.contains(modUsage);
+
+            final int solid = TouchBarEditorModal.accentSolidColor(slot.accentColor);
+            final int bg = TouchBarEditorModal.accentBgColor(slot.accentColor, isLocked || isHeld);
+            final int border = (isLocked || isHeld) ? solid : TouchBarEditorModal.accentBorderColor(slot.accentColor);
+
             final LinearLayout btn = new LinearLayout(ctx);
             btn.setOrientation(HORIZONTAL);
             btn.setGravity(Gravity.CENTER_VERTICAL);
             btn.setPadding(dp(9f), 0, dp(9f), 0);
-            btn.setBackground(StudioDrawables.card(ctx, 0x17FFFFFF, 0x1AFFFFFF, 8f, 0.7f));
+            btn.setBackground(StudioDrawables.card(ctx, bg, border, 8f, (isLocked || isHeld) ? 1.2f : 0.7f));
+
+            if (isLocked) {
+                final View lockDot = new View(ctx);
+                lockDot.setBackground(StudioDrawables.circleDot(solid));
+                final LayoutParams ldLp = new LayoutParams(dp(5f), dp(5f));
+                ldLp.rightMargin = dp(4f);
+                btn.addView(lockDot, ldLp);
+            }
+
+            final int iconRes = TouchBarEditorModal.iconResForName(slot.icon);
+            if (iconRes != 0) {
+                final ImageView iv = UiIcons.decorativeImage(ctx, iconRes, solid, 12f);
+                final LayoutParams ivLp = new LayoutParams(dp(12f), dp(12f));
+                ivLp.rightMargin = dp(4f);
+                btn.addView(iv, ivLp);
+            }
 
             final TextView lbl = new TextView(ctx);
-            lbl.setText(item.label);
+            lbl.setText(slot.label);
             lbl.setTextSize(TypedValue.COMPLEX_UNIT_SP, isPhone ? 10.5f : 11f);
             lbl.setTypeface(Typeface.DEFAULT_BOLD);
             lbl.setTextColor(0xFFF4F5F9);
@@ -1173,9 +1303,9 @@ final class TouchBarPanelView extends LinearLayout {
 
             if (!isPhone) {
                 final TextView hint = new TextView(ctx);
-                hint.setText(isMacLayout ? item.macHint : item.winHint);
+                hint.setText(TouchBarCustomScenes.formatSlotHint(slot, isMacLayout));
                 hint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f);
-                hint.setTextColor(0x78FFFFFF);
+                hint.setTextColor(0x80FFFFFF);
                 final LayoutParams hLp = new LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
                 hLp.leftMargin = dp(4f);
@@ -1183,14 +1313,132 @@ final class TouchBarPanelView extends LinearLayout {
             }
 
             UiModels.attachPressScale(btn);
-            btn.setOnClickListener(v -> sendMacro(item));
+            if (isModHold) {
+                btn.setOnTouchListener((v, event) -> handleModifierHoldTouch(slot, event));
+            } else {
+                btn.setOnClickListener(v -> executeSlotAction(slot));
+            }
+
             final LayoutParams bLp = new LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, dp(isPhone ? 26f : 30f));
-            if (i + 1 < items.length) {
+            if (i + 1 < slots.size()) {
                 bLp.rightMargin = dp(5f);
             }
             macroRow.addView(btn, bLp);
         }
+    }
+
+    private void executeSlotAction(TouchBarCustomScenes.TouchBarSlot slot) {
+        if (slot == null) return;
+        if (callbacks != null) callbacks.onTouchBarActivity();
+
+        if (TouchBarCustomScenes.ACTION_SHORTCUT.equals(slot.actionType)) {
+            final TouchBarCustomScenes.ResolvedShortcut sc =
+                TouchBarCustomScenes.resolveShortcutForHost(slot, isMacLayout);
+            if (sc.hidUsage > 0) {
+                sendHidTap(sc.hidUsage, sc.modMask, false);
+            }
+            return;
+        }
+        if (TouchBarCustomScenes.ACTION_SYSTEM.equals(slot.actionType)) {
+            sendAction(slot.systemActionKind, 0, "");
+            return;
+        }
+        if (TouchBarCustomScenes.ACTION_TEXT_SNIPPET.equals(slot.actionType)) {
+            final String safeText = TouchBarCustomScenes.truncateUtf8Bytes(
+                slot.textSnippet, TouchBarCustomScenes.MAX_TEXT_SNIPPET_UTF8_BYTES);
+            if (safeText.isEmpty()) return;
+            // Anti-echo guard MUST be notified before sending TB_ACTION_COPY_TEXT
+            if (callbacks != null) {
+                callbacks.onClipboardTextSent(safeText);
+            }
+            sendAction(TouchBarCustomScenes.TB_ACTION_COPY_TEXT, 0, safeText);
+            if (slot.autoPaste) {
+                final Runnable pasteTask = new Runnable() {
+                    @Override
+                    public void run() {
+                        pendingAutoPasteTasks.remove(this);
+                        if (!polling || nativeHandle == 0L) return;
+                        final int mod = isMacLayout
+                            ? KeyboardLayout.HID_MOD_META : KeyboardLayout.HID_MOD_CTRL;
+                        sendHidTap(0x19, mod, false); // V
+                    }
+                };
+                pendingAutoPasteTasks.add(pasteTask);
+                handler.postDelayed(pasteTask, TouchBarCustomScenes.AUTO_PASTE_DELAY_MS);
+            }
+        }
+    }
+
+    private boolean handleModifierHoldTouch(TouchBarCustomScenes.TouchBarSlot slot, MotionEvent event) {
+        final TouchBarCustomScenes.ResolvedModifier mod =
+            TouchBarCustomScenes.resolveModifierForHost(slot, isMacLayout);
+        final int usage = mod.hidUsage;
+        final int action = event.getActionMasked();
+        final long nowMs = System.currentTimeMillis();
+
+        if (action == MotionEvent.ACTION_DOWN) {
+            if (callbacks != null) callbacks.onTouchBarActivity();
+            final boolean wasLocked = lockedModifierHoldUsages.contains(usage);
+            modifierWasLockedOnDown.put(usage, wasLocked);
+            modifierDownAtMs.put(usage, nowMs);
+            if (!wasLocked) {
+                activeModifierHoldUsages.add(usage);
+                sendModifierKeyEvent(usage, true);
+            }
+            KeyboardLayout.triggerHaptic(getContext(), keyboardHaptics, false);
+            lastRenderedSceneKey = "";
+            rebuildSceneStripIfNeeded();
+            return true;
+        } else if (action == MotionEvent.ACTION_UP) {
+            final boolean wasLocked = Boolean.TRUE.equals(modifierWasLockedOnDown.remove(usage));
+            final Long downAt = modifierDownAtMs.remove(usage);
+            final long elapsed = downAt != null ? Math.max(0L, nowMs - downAt) : 0L;
+            if (wasLocked) {
+                lockedModifierHoldUsages.remove(usage);
+                activeModifierHoldUsages.remove(usage);
+                sendModifierKeyEvent(usage, false);
+            } else if (elapsed < TouchBarCustomScenes.MODIFIER_LOCK_THRESHOLD_MS) {
+                // Short tap (< 260ms): toggle into locked state (keep Down on host)
+                lockedModifierHoldUsages.add(usage);
+                activeModifierHoldUsages.remove(usage);
+            } else {
+                // Long hold (>= 260ms): release on lift
+                activeModifierHoldUsages.remove(usage);
+                sendModifierKeyEvent(usage, false);
+            }
+            lastRenderedSceneKey = "";
+            rebuildSceneStripIfNeeded();
+            return true;
+        } else if (action == MotionEvent.ACTION_CANCEL) {
+            modifierWasLockedOnDown.remove(usage);
+            modifierDownAtMs.remove(usage);
+            if (activeModifierHoldUsages.remove(usage) && !lockedModifierHoldUsages.contains(usage)) {
+                sendModifierKeyEvent(usage, false);
+            }
+            lastRenderedSceneKey = "";
+            rebuildSceneStripIfNeeded();
+            return true;
+        }
+        return false;
+    }
+
+    private int currentHeldModifierMask() {
+        int mask = 0;
+        for (final Integer u : activeModifierHoldUsages) {
+            if (u != null) mask |= TouchBarCustomScenes.modifierBitForUsage(u);
+        }
+        for (final Integer u : lockedModifierHoldUsages) {
+            if (u != null) mask |= TouchBarCustomScenes.modifierBitForUsage(u);
+        }
+        return mask;
+    }
+
+    private void sendModifierKeyEvent(int hidUsage, boolean down) {
+        if (nativeHandle == 0L) return;
+        final int flags = (down ? KeyboardLayout.HID_FLAG_KEY_DOWN : 0) | currentHeldModifierMask();
+        NativeBridge.sendInput(nativeHandle, KeyboardLayout.KEY_KIND, 0,
+            flags, 0f, 0f, 0f, 0f, hidUsage);
     }
 
     private void refreshRightControlsUi() {
@@ -1311,6 +1559,9 @@ final class TouchBarPanelView extends LinearLayout {
     private void copyLyricToHost() {
         final String text = !lyricText.isEmpty() ? lyricText : mediaTitle;
         if (text.isEmpty()) return;
+        if (callbacks != null) {
+            callbacks.onClipboardTextSent(text);
+        }
         sendAction(KeyboardLayout.TB_ACTION_COPY_TEXT, 0, text);
         copiedBanner = true;
         refreshLyricsViews();
@@ -1464,11 +1715,6 @@ final class TouchBarPanelView extends LinearLayout {
         handler.postDelayed(keyUp, 58L);
         handler.postDelayed(modUp, 82L);
         KeyboardLayout.triggerHaptic(getContext(), keyboardHaptics, true);
-    }
-
-    private void sendMacro(MacroItem item) {
-        sendHidTap(isMacLayout ? item.macUsage : item.winUsage,
-            isMacLayout ? item.macMods : item.winMods, false);
     }
 
     private static String formatMs(long ms) {

@@ -136,6 +136,10 @@ import {
   HID_KEY_LMETA,
   HID_KEY_LSHIFT
 } from '../deskmate/TabletExpressKeys';
+import {
+  TOUCH_BAR_CONFIG_STORAGE_KEY,
+  TOUCH_BAR_RECENT_APPS_STORAGE_KEY
+} from '../deskmate/TouchBarCustomScenes';
 import native from 'libdeskmate_device.so';
 import { abilityAccessCtrl, bundleManager, common } from '@kit.AbilityKit';
 import { batteryInfo, deviceInfo, pasteboard } from '@kit.BasicServicesKit';
@@ -166,6 +170,8 @@ PersistentStorage.persistProp(CANVAS_GESTURES_STORAGE_KEY_ENABLED, true);
 PersistentStorage.persistProp(CANVAS_GESTURES_STORAGE_KEY_ACTIVATION, 'stylus_window');
 PersistentStorage.persistProp(CANVAS_GESTURES_STORAGE_KEY_PEN_ONLY, false);
 PersistentStorage.persistProp(CLIPBOARD_SYNC_RECEIVE_KEY, true);
+PersistentStorage.persistProp(TOUCH_BAR_CONFIG_STORAGE_KEY, '');
+PersistentStorage.persistProp(TOUCH_BAR_RECENT_APPS_STORAGE_KEY, '[]');
 
 @Entry
 @Component
@@ -198,6 +204,8 @@ struct Index {
   @StorageLink(CANVAS_GESTURES_STORAGE_KEY_ACTIVATION) @Watch('onCanvasGestureSettingsChanged') private canvasGestureActivationRaw: string = 'stylus_window';
   @StorageLink(CANVAS_GESTURES_STORAGE_KEY_PEN_ONLY) @Watch('onCanvasGestureSettingsChanged') private penOnlyMode: boolean = false;
   @StorageLink(CLIPBOARD_SYNC_RECEIVE_KEY) private clipboardSyncReceive: boolean = true;
+  @StorageLink(TOUCH_BAR_CONFIG_STORAGE_KEY) private touchBarConfigJson: string = '';
+  @StorageLink(TOUCH_BAR_RECENT_APPS_STORAGE_KEY) private touchBarRecentAppsJson: string = '[]';
   @StorageProp(REDUCE_MOTION_STORAGE_KEY) private reduceMotion: boolean = false;
   @State private displayGestureToastText: string = '';
   @State private displayGestureToastVisible: boolean = false;
@@ -478,6 +486,9 @@ struct Index {
   @State private keyboardReconnectState: string = 'connected';
   @State private keyboardReconnectAttempt: number = 0;
   @State private keyboardReconnectToken: number = 0;
+  @State private keyboardReleaseModifiersToken: number = 0;
+  @State private keyboardDismissModalToken: number = 0;
+  private keyboardModalOpen: boolean = false;
   private readonly keyboardReconnectDelaysMs: Array<number> = [800, 1500, 2500, 4000, 6000];
   private keyboardReconnectTimer: number = -1;
   private keyboardWorkModeLastSentAt: number = 0;
@@ -2016,6 +2027,9 @@ struct Index {
       this.micGate.onTrueBackground();
       this.micActive = false;
       this.micMuted = false;
+      if (this.page === 'keyboard') {
+        this.sendReleaseAllAndCancel();
+      }
       return;
     }
     this.micGate.onForeground();
@@ -2178,6 +2192,9 @@ struct Index {
     if (utf8Bytes.length === 0 || utf8Bytes.length > CLIPBOARD_MAX_UTF8_BYTES) {
       return;
     }
+    if (this.clipboardEchoGuard.shouldSuppressRemoteReceive(utf8Bytes, Date.now())) {
+      return;
+    }
     this.clipboardEchoGuard.recordRemoteReceived(utf8Bytes, Date.now());
     try {
       const data: pasteboard.PasteData =
@@ -2333,6 +2350,7 @@ struct Index {
   private sendReleaseAllAndCancel(): void {
     native.sendInput(KEY_KIND, 0, HID_FLAG_RELEASE_ALL, 0, 0, 0, 0, 0);
     native.sendInput(TP_KIND_CANCEL, 0, TP_FLAG_SURFACE, 0, 0, 0, 0, 0);
+    this.keyboardReleaseModifiersToken += 1;
   }
 
   private clearKeyboardReconnectState(): void {
@@ -2557,6 +2575,7 @@ struct Index {
     this.controlsExpanded = false;
     this.pressureCurveModalOpen = false;
     this.drawingTabletModalOpen = false;
+    this.keyboardModalOpen = false;
     if (this.page === 'drawing_tablet' && page !== 'drawing_tablet') {
       this.drawingTabletHideToken += 1;
     }
@@ -2595,6 +2614,10 @@ struct Index {
       return true;
     }
     if (this.page === 'keyboard') {
+      if (this.keyboardModalOpen) {
+        this.keyboardDismissModalToken += 1;
+        return true;
+      }
       this.exitKeyboardToHome();
       return true;
     }
@@ -3350,6 +3373,27 @@ struct Index {
           reconnectAttempt: this.keyboardReconnectAttempt,
           reconnectMaxAttempts: this.keyboardReconnectDelaysMs.length,
           reconnectToken: this.keyboardReconnectToken,
+          touchBarConfigJson: this.touchBarConfigJson,
+          touchBarRecentAppsJson: this.touchBarRecentAppsJson,
+          releaseModifiersToken: this.keyboardReleaseModifiersToken,
+          dismissModalToken: this.keyboardDismissModalToken,
+          onTouchBarConfigChanged: (json: string) => {
+            this.touchBarConfigJson = json;
+          },
+          onTouchBarRecentAppsChanged: (json: string) => {
+            this.touchBarRecentAppsJson = json;
+          },
+          onTouchBarClipboardTextSent: (text: string) => {
+            const bytes: Uint8Array = encodeUtf8Bytes(text);
+            if (bytes.length > 0) {
+              const nowMs: number = Date.now();
+              this.clipboardEchoGuard.recordRemoteReceived(bytes, nowMs);
+              this.clipboardEchoGuard.recordLocalSent(bytes, nowMs);
+            }
+          },
+          onModalOpenChanged: (open: boolean) => {
+            this.keyboardModalOpen = open;
+          },
           onReturnHome: () => this.exitKeyboardToHome(),
           onSwitchToDisplay: () => this.switchKeyboardToDisplayMode(),
           onRetryReconnect: () => this.beginKeyboardAutoReconnect(true),

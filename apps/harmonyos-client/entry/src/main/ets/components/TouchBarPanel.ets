@@ -6,6 +6,7 @@ import { util } from '@kit.ArkTS';
 import {
   HID_FLAG_CONSUMER_PAGE,
   HID_FLAG_KEY_DOWN,
+  HID_FLAG_RELEASE_ALL,
   HID_MOD_ALT,
   HID_MOD_CTRL,
   HID_MOD_META,
@@ -14,6 +15,24 @@ import {
   KeyboardOsLayout
 } from '../deskmate/KeyboardLayout';
 import { REDUCE_MOTION_STORAGE_KEY, uiSpringAnimateParam } from '../deskmate/Motion';
+import {
+  createDefaultTouchBarConfig,
+  findSceneById,
+  formatSlotHint,
+  recordRecentApp,
+  resolveModifierForHost,
+  resolveShortcutForHost,
+  SCENE_ID_GENERAL,
+  TOUCH_BAR_AUTO_PASTE_DELAY_MS,
+  TOUCH_BAR_MODIFIER_LOCK_THRESHOLD_MS,
+  TouchBarAccentColor,
+  TouchBarConfig,
+  TouchBarMatcherStepResult,
+  TouchBarRecentApp,
+  TouchBarScene,
+  TouchBarSceneMatcher,
+  TouchBarSlot
+} from '../deskmate/TouchBarCustomScenes';
 import { StudioGlyph } from './StudioGlyph';
 import { TouchBarFluidSlider } from './TouchBarFluidSlider';
 
@@ -32,18 +51,17 @@ export const TB_ACTION_SWITCH_IME: number = 9;
 export const TB_ACTION_LOCK_SCREEN: number = 10;
 export const TB_ACTION_SCREENSHOT: number = 11;
 
-type TouchBarCenterMode = 'lyrics' | 'ide' | 'browser' | 'general' | 'stats';
+type TouchBarCenterMode = 'lyrics' | 'scene' | 'stats';
 type TouchBarSliderKind = 'none' | 'volume' | 'brightness';
 
-interface TouchBarMacroItem {
-  id: string;
-  label: string;
-  macHint: string;
-  winHint: string;
-  macMods: number;
-  winMods: number;
-  macUsage: number;
-  winUsage: number;
+interface HeldModifierEntry {
+  slotId: string;
+  modBit: number;
+  hidUsage: number;
+  downAtMs: number;
+  wasLockedOnDown: boolean;
+  locked: boolean;
+  pressed: boolean;
 }
 
 interface TouchBarSystemJson {
@@ -141,32 +159,6 @@ const F_KEYS: Array<FKeyDef> = [
   { label: 'F12', usage: 0x45 }
 ];
 
-const IDE_MACROS: Array<TouchBarMacroItem> = [
-  { id: 'cmd_p', label: '命令面板', macHint: '⇧⌘P', winHint: 'Ctrl+Shift+P', macMods: HID_MOD_META | HID_MOD_SHIFT, winMods: HID_MOD_CTRL | HID_MOD_SHIFT, macUsage: 0x13, winUsage: 0x13 },
-  { id: 'ide_find', label: '页内搜索', macHint: '⌘F', winHint: 'Ctrl+F', macMods: HID_MOD_META, winMods: HID_MOD_CTRL, macUsage: 0x09, winUsage: 0x09 },
-  { id: 'ide_search', label: '全局搜索', macHint: '⇧⌘F', winHint: 'Ctrl+Shift+F', macMods: HID_MOD_META | HID_MOD_SHIFT, winMods: HID_MOD_CTRL | HID_MOD_SHIFT, macUsage: 0x09, winUsage: 0x09 },
-  { id: 'ide_run', label: '运行', macHint: 'F5', winHint: 'F5', macMods: 0, winMods: 0, macUsage: 0x3E, winUsage: 0x3E },
-  { id: 'term', label: '终端', macHint: '⌃`', winHint: 'Ctrl+`', macMods: HID_MOD_CTRL, winMods: HID_MOD_CTRL, macUsage: 0x35, winUsage: 0x35 },
-  { id: 'fmt', label: '格式化', macHint: '⌥⇧F', winHint: 'Alt+Shift+F', macMods: HID_MOD_ALT | HID_MOD_SHIFT, winMods: HID_MOD_ALT | HID_MOD_SHIFT, macUsage: 0x09, winUsage: 0x09 },
-  { id: 'comment', label: '注释', macHint: '⌘/', winHint: 'Ctrl+/', macMods: HID_MOD_META, winMods: HID_MOD_CTRL, macUsage: 0x38, winUsage: 0x38 }
-];
-
-const BROWSER_MACROS: Array<TouchBarMacroItem> = [
-  { id: 'back', label: '后退', macHint: '⌘[', winHint: 'Alt+←', macMods: HID_MOD_META, winMods: HID_MOD_ALT, macUsage: 0x2F, winUsage: 0x50 },
-  { id: 'fwd', label: '前进', macHint: '⌘]', winHint: 'Alt+→', macMods: HID_MOD_META, winMods: HID_MOD_ALT, macUsage: 0x30, winUsage: 0x4F },
-  { id: 'reload', label: '刷新', macHint: '⌘R', winHint: 'Ctrl+R', macMods: HID_MOD_META, winMods: HID_MOD_CTRL, macUsage: 0x15, winUsage: 0x15 },
-  { id: 'new_tab', label: '新标签', macHint: '⌘T', winHint: 'Ctrl+T', macMods: HID_MOD_META, winMods: HID_MOD_CTRL, macUsage: 0x17, winUsage: 0x17 },
-  { id: 'close_tab', label: '关标签', macHint: '⌘W', winHint: 'Ctrl+W', macMods: HID_MOD_META, winMods: HID_MOD_CTRL, macUsage: 0x1A, winUsage: 0x1A },
-  { id: 'addr', label: '地址栏', macHint: '⌘L', winHint: 'Ctrl+L', macMods: HID_MOD_META, winMods: HID_MOD_CTRL, macUsage: 0x0F, winUsage: 0x0F }
-];
-
-const GENERAL_MACROS: Array<TouchBarMacroItem> = [
-  { id: 'undo', label: '撤销', macHint: '⌘Z', winHint: 'Ctrl+Z', macMods: HID_MOD_META, winMods: HID_MOD_CTRL, macUsage: 0x1D, winUsage: 0x1D },
-  { id: 'select_all', label: '全选', macHint: '⌘A', winHint: 'Ctrl+A', macMods: HID_MOD_META, winMods: HID_MOD_CTRL, macUsage: 0x04, winUsage: 0x04 },
-  { id: 'copy', label: '复制', macHint: '⌘C', winHint: 'Ctrl+C', macMods: HID_MOD_META, winMods: HID_MOD_CTRL, macUsage: 0x06, winUsage: 0x06 },
-  { id: 'paste', label: '粘贴', macHint: '⌘V', winHint: 'Ctrl+V', macMods: HID_MOD_META, winMods: HID_MOD_CTRL, macUsage: 0x19, winUsage: 0x19 }
-];
-
 const DEFAULT_SPECTRUM: Array<number> = [18, 28, 40, 56, 72, 64, 52, 44, 36, 28, 22, 16];
 const SPECTRUM_PALETTE: Array<string> = [
   '#00E5FF', '#12D6FF', '#28C0FF', '#3D9FFF',
@@ -209,6 +201,59 @@ function formatMs(ms: number): string {
   const mm: string = m < 10 ? `0${m}` : `${m}`;
   const ss: string = s < 10 ? `0${s}` : `${s}`;
   return `${mm}:${ss}`;
+}
+
+function slotAccentBg(accent: TouchBarAccentColor, highlighted: boolean): string {
+  if (highlighted) {
+    switch (accent) {
+      case 'cobalt': return '#663D82FF';
+      case 'amber': return '#66FFB020';
+      case 'emerald': return '#6636CF8E';
+      case 'violet': return '#668C6BFF';
+      case 'coral': return '#66FF5C77';
+      default: return '#5C3D82FF';
+    }
+  }
+  switch (accent) {
+    case 'cobalt': return '#263D82FF';
+    case 'amber': return '#26FFB020';
+    case 'emerald': return '#2636CF8E';
+    case 'violet': return '#268C6BFF';
+    case 'coral': return '#26FF5C77';
+    default: return '#17FFFFFF';
+  }
+}
+
+function slotAccentBorder(accent: TouchBarAccentColor, highlighted: boolean): string {
+  if (highlighted) {
+    switch (accent) {
+      case 'cobalt': return '#CC74A8FF';
+      case 'amber': return '#CCFFD166';
+      case 'emerald': return '#CC6BE5B3';
+      case 'violet': return '#CCB19CFF';
+      case 'coral': return '#CCFF8FA3';
+      default: return '#CC74A8FF';
+    }
+  }
+  switch (accent) {
+    case 'cobalt': return '#5C3D82FF';
+    case 'amber': return '#5CFFB020';
+    case 'emerald': return '#5C36CF8E';
+    case 'violet': return '#5C8C6BFF';
+    case 'coral': return '#5CFF5C77';
+    default: return '#1EFFFFFF';
+  }
+}
+
+function slotAccentDot(accent: TouchBarAccentColor): string {
+  switch (accent) {
+    case 'cobalt': return '#5E9BFF';
+    case 'amber': return '#FFB833';
+    case 'emerald': return '#36CF8E';
+    case 'violet': return '#A285FF';
+    case 'coral': return '#FF6B81';
+    default: return '#D4DCEB';
+  }
 }
 
 /**
@@ -278,7 +323,6 @@ struct TouchBarSpectrumCanvas {
       let target: number = 8;
       if (this.playing) {
         const raw: number = i < this.bands.length ? this.bands[i] : 16;
-        // Subtle organic breath keeps sustained notes lively while tracking real FFT peaks
         const breath: number = Math.sin(this.phase * (1.2 + i * 0.14) + i * 0.65) * 6.0;
         target = Math.max(12, Math.min(255, raw + breath));
       }
@@ -359,12 +403,23 @@ export struct TouchBarPanel {
   @Prop fnActive: boolean = false;
   @Prop expandedDeck: boolean = false;
   @Prop @Watch('onReconnectTokenChanged') reconnectToken: number = 0;
+  @Prop @Watch('onConfigChanged') config: TouchBarConfig = createDefaultTouchBarConfig();
+  @Prop recentApps: Array<TouchBarRecentApp> = [];
+  @Prop @Watch('onReleaseModifiersTokenChanged') releaseModifiersToken: number = 0;
+
   onTouchBarActivity: () => void = () => {};
+  onRequestOpenEditor: (activeSceneId: string) => void = () => {};
+  onClipboardTextSent: (text: string) => void = () => {};
+  onRecentAppsChanged: (next: Array<TouchBarRecentApp>) => void = () => {};
+  onActiveSceneChanged: (sceneId: string, sceneName: string) => void = () => {};
+  onForegroundAppChanged: (appId: string, appName: string) => void = () => {};
+
   @StorageProp(REDUCE_MOTION_STORAGE_KEY) private reduceMotion: boolean = false;
 
   @State private hostSupported: boolean = false;
-  @State private centerMode: TouchBarCenterMode = 'general';
+  @State private centerMode: TouchBarCenterMode = 'scene';
   @State private modePinnedByUser: boolean = false;
+  @State private activeSceneId: string = SCENE_ID_GENERAL;
   @State private sliderKind: TouchBarSliderKind = 'none';
   @State private volumePct: number = 65;
   @State private brightnessPct: number = 80;
@@ -402,7 +457,10 @@ export struct TouchBarPanel {
   @State private isScrubbingMedia: boolean = false;
   @State private scrubPreviewMs: number = 0;
   @State private activeMacroId: string = '';
+  @State private lockedModifierSlotIds: Array<string> = [];
+  @State private pressedModifierSlotIds: Array<string> = [];
 
+  private readonly sceneMatcher: TouchBarSceneMatcher = new TouchBarSceneMatcher();
   private pollTimerId: number = -1;
   private lastWireVersion: number = -1;
   private lastMediaVersion: number = -1;
@@ -418,13 +476,22 @@ export struct TouchBarPanel {
   private copiedTimerId: number = -1;
   private macroFlashTimerId: number = -1;
   private pendingMacroTimers: Array<number> = [];
+  private pendingAutoPasteTimers: Array<number> = [];
   private heldMacroMainUsage: number = 0;
   private heldMacroModBits: Array<number> = [];
   private heldMacroModUsages: Array<number> = [];
+  private heldModifiers: Map<string, HeldModifierEntry> = new Map<string, HeldModifierEntry>();
+  private lastForegroundAppId: string = '';
+  private lastForegroundAppName: string = '';
+  private lastForegroundAppCategory: number = 0;
+  private lastExplicitAppMatch: boolean = false;
+  private lastNotifiedSceneId: string = '';
+  private lastNotifiedSceneName: string = '';
   private lyricSwipeStartX: number = -1;
   private lyricSwipeTriggered: boolean = false;
 
   aboutToAppear(): void {
+    this.syncMatcherImmediate();
     native.touchBarSubscribe(TB_FEAT_ALL_DEFAULT, TB_SUB_FLAGS_DEFAULT, 24, 16);
     this.pollState();
     this.pollTimerId = setInterval(() => {
@@ -432,7 +499,20 @@ export struct TouchBarPanel {
     }, 45);
   }
 
+  onConfigChanged(): void {
+    const prevId: string = this.activeSceneId;
+    this.syncMatcherImmediate();
+    if (this.activeSceneId !== prevId) {
+      this.releaseAllTouchBarModifiers();
+    }
+  }
+
+  onReleaseModifiersTokenChanged(): void {
+    this.releaseAllTouchBarModifiers();
+  }
+
   onReconnectTokenChanged(): void {
+    this.releaseAllTouchBarModifiers();
     this.lastWireVersion = -1;
     this.lastMediaVersion = -1;
     this.lastSpectrumVersion = -1;
@@ -453,9 +533,98 @@ export struct TouchBarPanel {
       clearTimeout(this.macroFlashTimerId);
       this.macroFlashTimerId = -1;
     }
-    this.flushPendingMacroTap();
+    this.releaseAllTouchBarModifiers();
     this.clearArtwork();
     native.touchBarSubscribe(0, 0, 0, 0);
+  }
+
+  private currentScene(): TouchBarScene {
+    return findSceneById(this.config.scenes, this.activeSceneId)
+      ?? findSceneById(this.config.scenes, this.config.defaultSceneId)
+      ?? this.config.scenes[0];
+  }
+
+  private notifyActiveSceneIfChanged(): void {
+    const scene: TouchBarScene = this.currentScene();
+    if (scene.id !== this.lastNotifiedSceneId || scene.name !== this.lastNotifiedSceneName) {
+      this.lastNotifiedSceneId = scene.id;
+      this.lastNotifiedSceneName = scene.name;
+      this.onActiveSceneChanged(scene.id, scene.name);
+    }
+  }
+
+  private syncMatcherImmediate(): void {
+    const step: TouchBarMatcherStepResult = this.sceneMatcher.update(
+      this.config,
+      this.lastForegroundAppId,
+      this.lastForegroundAppCategory,
+      Date.now()
+    );
+    this.activeSceneId = step.activeSceneId;
+    this.lastExplicitAppMatch = step.explicitAppMatch;
+    this.notifyActiveSceneIfChanged();
+  }
+
+  private cancelPendingAutoPasteTimers(): void {
+    for (let i: number = 0; i < this.pendingAutoPasteTimers.length; i++) {
+      clearTimeout(this.pendingAutoPasteTimers[i]);
+    }
+    this.pendingAutoPasteTimers = [];
+  }
+
+  private syncModifierBadges(): void {
+    const locked: Array<string> = [];
+    const pressed: Array<string> = [];
+    this.heldModifiers.forEach((entry: HeldModifierEntry) => {
+      if (entry.locked) {
+        locked.push(entry.slotId);
+      }
+      if (entry.pressed) {
+        pressed.push(entry.slotId);
+      }
+    });
+    this.lockedModifierSlotIds = locked;
+    this.pressedModifierSlotIds = pressed;
+  }
+
+  private currentTouchBarModifierMask(): number {
+    let mask: number = 0;
+    this.heldModifiers.forEach((entry: HeldModifierEntry) => {
+      if (entry.pressed || entry.locked) {
+        mask |= entry.modBit;
+      }
+    });
+    return mask;
+  }
+
+  private releaseAllTouchBarModifiers(): void {
+    this.cancelPendingAutoPasteTimers();
+    this.flushPendingMacroTap();
+
+    const hadHeld: boolean = this.heldModifiers.size > 0;
+    if (hadHeld) {
+      let remainingMask: number = this.currentTouchBarModifierMask();
+      const entries: Array<HeldModifierEntry> = [];
+      this.heldModifiers.forEach((entry: HeldModifierEntry) => {
+        entries.push(entry);
+      });
+      this.heldModifiers.clear();
+      for (let i: number = entries.length - 1; i >= 0; i--) {
+        const e: HeldModifierEntry = entries[i];
+        remainingMask &= ~e.modBit;
+        try {
+          native.sendInput(KEY_KIND, 0, remainingMask, 0, 0, 0, 0, e.hidUsage);
+        } catch (_err) {
+          // Ignore send failures during disconnect/teardown.
+        }
+      }
+      try {
+        native.sendInput(KEY_KIND, 0, HID_FLAG_RELEASE_ALL, 0, 0, 0, 0, 0);
+      } catch (_err) {
+        // Ignore send failures during disconnect/teardown.
+      }
+      this.syncModifierBadges();
+    }
   }
 
   private clearArtwork(): void {
@@ -553,6 +722,7 @@ export struct TouchBarPanel {
       return;
     }
 
+    const nowMs: number = Date.now();
     const versionChanged: boolean = parsed.version !== this.lastWireVersion;
     this.lastDeviceNowUs = parsed.deviceNowUs;
 
@@ -581,13 +751,26 @@ export struct TouchBarPanel {
           const mm: string = d.getMinutes() < 10 ? `0${d.getMinutes()}` : `${d.getMinutes()}`;
           this.hostClockLabel = `${hh}:${mm}`;
         }
-        if (!this.modePinnedByUser && !this.mediaPlaying) {
-          if (s.appCategory === 1 || s.appCategory === 3) {
-            this.centerMode = 'ide';
-          } else if (s.appCategory === 2) {
-            this.centerMode = 'browser';
-          } else {
-            this.centerMode = 'general';
+
+        const appId: string = s.appId !== undefined ? s.appId.trim() : '';
+        const appName: string = s.appName !== undefined ? s.appName.trim() : '';
+        this.lastForegroundAppCategory = s.appCategory;
+        if (appId !== this.lastForegroundAppId || appName !== this.lastForegroundAppName) {
+          this.lastForegroundAppId = appId;
+          this.lastForegroundAppName = appName;
+          this.onForegroundAppChanged(appId, appName);
+        }
+        if (appId.length > 0) {
+          const recResult = recordRecentApp(
+            this.recentApps,
+            this.osLayout,
+            appId,
+            appName,
+            s.appCategory,
+            nowMs
+          );
+          if (recResult.dirty) {
+            this.onRecentAppsChanged(recResult.list);
           }
         }
       }
@@ -612,14 +795,16 @@ export struct TouchBarPanel {
             this.pendingSeekUntilMs = 0;
             this.clearArtwork();
           }
-          const inSeekGrace: boolean = !trackSwitched && this.pendingSeekUntilMs > 0 && Date.now() < this.pendingSeekUntilMs;
+          const inSeekGrace: boolean = !trackSwitched && this.pendingSeekUntilMs > 0 && nowMs < this.pendingSeekUntilMs;
           if (!this.isScrubbingMedia && !inSeekGrace) {
             this.lastAnchorPosMs = m.positionMs;
             this.lastMediaRxDeviceUs = (m.rxDeviceUs !== undefined && m.rxDeviceUs > 0) ? m.rxDeviceUs : parsed.deviceNowUs;
             this.mediaPositionMs = m.positionMs;
           }
           if (!this.modePinnedByUser && this.mediaPlaying && m.title.length > 0) {
-            this.centerMode = 'lyrics';
+            if (!(this.config.preferAppSceneOverLyrics && this.lastExplicitAppMatch)) {
+              this.centerMode = 'lyrics';
+            }
           }
         }
       } else {
@@ -697,6 +882,25 @@ export struct TouchBarPanel {
       }
     }
 
+    // Advance debounced scene matcher on every tick so 350ms window fires cleanly.
+    const step: TouchBarMatcherStepResult = this.sceneMatcher.update(
+      this.config,
+      this.lastForegroundAppId,
+      this.lastForegroundAppCategory,
+      nowMs
+    );
+    this.lastExplicitAppMatch = step.explicitAppMatch;
+    if (step.switched || step.activeSceneId !== this.activeSceneId) {
+      if (step.activeSceneId !== this.activeSceneId) {
+        this.releaseAllTouchBarModifiers();
+      }
+      this.activeSceneId = step.activeSceneId;
+      this.notifyActiveSceneIfChanged();
+      if (step.shouldSwitchAwayFromLyrics && !this.modePinnedByUser && this.centerMode === 'lyrics') {
+        this.centerMode = 'scene';
+      }
+    }
+
     if (this.mediaPlaying && !this.isScrubbingMedia && this.lastMediaRxDeviceUs > 0) {
       const rate: number = this.lastPlaybackRate > 0.01 ? this.lastPlaybackRate : 1.0;
       const elapsedMs: number = Math.max(0, (parsed.deviceNowUs - this.lastMediaRxDeviceUs) / 1000.0) * rate;
@@ -711,7 +915,7 @@ export struct TouchBarPanel {
     }
     this.pendingMacroTimers = [];
 
-    let activeMask: number = 0;
+    let activeMask: number = this.currentTouchBarModifierMask();
     for (let i: number = 0; i < this.heldMacroModBits.length; i++) {
       activeMask |= this.heldMacroModBits[i];
     }
@@ -742,29 +946,30 @@ export struct TouchBarPanel {
     this.onTouchBarActivity();
     this.flushPendingMacroTap();
 
+    const persistedModMask: number = this.currentTouchBarModifierMask();
     const modBits: Array<number> = [];
     const modUsages: Array<number> = [];
     if (!consumerPage && modMask !== 0) {
-      if ((modMask & HID_MOD_CTRL) !== 0) {
+      if ((modMask & HID_MOD_CTRL) !== 0 && (persistedModMask & HID_MOD_CTRL) === 0) {
         modBits.push(HID_MOD_CTRL);
         modUsages.push(0xE0);
       }
-      if ((modMask & HID_MOD_SHIFT) !== 0) {
+      if ((modMask & HID_MOD_SHIFT) !== 0 && (persistedModMask & HID_MOD_SHIFT) === 0) {
         modBits.push(HID_MOD_SHIFT);
         modUsages.push(0xE1);
       }
-      if ((modMask & HID_MOD_ALT) !== 0) {
+      if ((modMask & HID_MOD_ALT) !== 0 && (persistedModMask & HID_MOD_ALT) === 0) {
         modBits.push(HID_MOD_ALT);
         modUsages.push(0xE2);
       }
-      if ((modMask & HID_MOD_META) !== 0) {
+      if ((modMask & HID_MOD_META) !== 0 && (persistedModMask & HID_MOD_META) === 0) {
         modBits.push(HID_MOD_META);
         modUsages.push(0xE3);
       }
     }
 
     if (modUsages.length === 0) {
-      const baseFlags: number = consumerPage ? HID_FLAG_CONSUMER_PAGE : 0;
+      const baseFlags: number = consumerPage ? HID_FLAG_CONSUMER_PAGE : persistedModMask;
       native.sendInput(KEY_KIND, 0, baseFlags | HID_FLAG_KEY_DOWN, 0, 0, 0, 0, usage);
       this.heldMacroMainUsage = consumerPage ? 0 : usage;
       const tUp: number = setTimeout(() => {
@@ -776,10 +981,7 @@ export struct TouchBarPanel {
       return;
     }
 
-    // Stagger modifier down -> key down -> key up -> modifier up so macOS
-    // WindowServer/AppKit and Windows GetAsyncKeyState/Electron apps observe
-    // the modifier solidly held across the main key press.
-    let fullMask: number = 0;
+    let fullMask: number = persistedModMask;
     for (let i: number = 0; i < modUsages.length; i++) {
       fullMask |= modBits[i];
       native.sendInput(KEY_KIND, 0, fullMask | HID_FLAG_KEY_DOWN, 0, 0, 0, 0, modUsages[i]);
@@ -812,14 +1014,96 @@ export struct TouchBarPanel {
     triggerTouchBarHaptic(this.keyboardHaptics, true);
   }
 
-  private sendMacro(item: TouchBarMacroItem): void {
-    this.flashMacroFeedback(item.id);
+  private triggerSlotTap(slot: TouchBarSlot): void {
+    this.flashMacroFeedback(slot.id);
     const isMac: boolean = this.osLayout === 'macos';
-    this.sendHidTap(
-      isMac ? item.macUsage : item.winUsage,
-      isMac ? item.macMods : item.winMods,
-      false
-    );
+    if (slot.actionType === 'shortcut') {
+      const sc = resolveShortcutForHost(slot, isMac);
+      if (sc.hidUsage > 0) {
+        this.sendHidTap(sc.hidUsage, sc.modMask, false);
+      }
+      return;
+    }
+    if (slot.actionType === 'system_action') {
+      this.sendAction(slot.systemActionKind, 0, '');
+      return;
+    }
+    if (slot.actionType === 'text_snippet') {
+      if (slot.textSnippet.length === 0) {
+        return;
+      }
+      this.onClipboardTextSent(slot.textSnippet);
+      this.sendAction(TB_ACTION_COPY_TEXT, 0, slot.textSnippet);
+      if (slot.autoPaste) {
+        const pasteMod: number = isMac ? HID_MOD_META : HID_MOD_CTRL;
+        const timerId: number = setTimeout(() => {
+          const idx: number = this.pendingAutoPasteTimers.indexOf(timerId);
+          if (idx >= 0) {
+            this.pendingAutoPasteTimers.splice(idx, 1);
+          }
+          this.sendHidTap(0x19, pasteMod, false);
+        }, TOUCH_BAR_AUTO_PASTE_DELAY_MS);
+        this.pendingAutoPasteTimers.push(timerId);
+      }
+    }
+  }
+
+  private handleModifierHoldTouch(slot: TouchBarSlot, event: TouchEvent): void {
+    const isMac: boolean = this.osLayout === 'macos';
+    const resolved = resolveModifierForHost(slot, isMac);
+    const nowMs: number = Date.now();
+
+    if (event.type === TouchType.Down) {
+      this.onTouchBarActivity();
+      const existing: HeldModifierEntry | undefined = this.heldModifiers.get(slot.id);
+      if (existing !== undefined && existing.locked) {
+        existing.wasLockedOnDown = true;
+        existing.pressed = true;
+        existing.downAtMs = nowMs;
+      } else {
+        const entry: HeldModifierEntry = {
+          slotId: slot.id,
+          modBit: resolved.modBit,
+          hidUsage: resolved.hidUsage,
+          downAtMs: nowMs,
+          wasLockedOnDown: false,
+          locked: false,
+          pressed: true
+        };
+        this.heldModifiers.set(slot.id, entry);
+        const nextMask: number = this.currentTouchBarModifierMask();
+        native.sendInput(KEY_KIND, 0, nextMask | HID_FLAG_KEY_DOWN, 0, 0, 0, 0, resolved.hidUsage);
+      }
+      this.syncModifierBadges();
+      triggerTouchBarHaptic(this.keyboardHaptics, false);
+    } else if (event.type === TouchType.Up) {
+      const existing: HeldModifierEntry | undefined = this.heldModifiers.get(slot.id);
+      if (existing === undefined) {
+        return;
+      }
+      existing.pressed = false;
+      const heldDurationMs: number = nowMs - existing.downAtMs;
+      if (existing.wasLockedOnDown) {
+        this.heldModifiers.delete(slot.id);
+        const nextMask: number = this.currentTouchBarModifierMask();
+        native.sendInput(KEY_KIND, 0, nextMask, 0, 0, 0, 0, existing.hidUsage);
+      } else if (heldDurationMs < TOUCH_BAR_MODIFIER_LOCK_THRESHOLD_MS) {
+        existing.locked = true;
+      } else {
+        this.heldModifiers.delete(slot.id);
+        const nextMask: number = this.currentTouchBarModifierMask();
+        native.sendInput(KEY_KIND, 0, nextMask, 0, 0, 0, 0, existing.hidUsage);
+      }
+      this.syncModifierBadges();
+    } else if (event.type === TouchType.Cancel) {
+      const existing: HeldModifierEntry | undefined = this.heldModifiers.get(slot.id);
+      if (existing !== undefined) {
+        this.heldModifiers.delete(slot.id);
+        const nextMask: number = this.currentTouchBarModifierMask();
+        native.sendInput(KEY_KIND, 0, nextMask, 0, 0, 0, 0, existing.hidUsage);
+        this.syncModifierBadges();
+      }
+    }
   }
 
   private sendAction(kind: number, param: number = 0, payload: string = ''): void {
@@ -889,48 +1173,39 @@ export struct TouchBarPanel {
     if (this.centerMode === 'lyrics') {
       return '#FF5CA8';
     }
-    if (this.centerMode === 'ide') {
-      return '#3D82FF';
-    }
-    if (this.centerMode === 'browser') {
-      return '#00D2FF';
-    }
     if (this.centerMode === 'stats') {
       return '#36CF8E';
     }
-    return '#FFB020';
+    if (this.config.pinnedSceneId.length > 0 && this.config.pinnedSceneId === this.activeSceneId) {
+      return '#FFB020';
+    }
+    return '#3D82FF';
   }
 
   private centerModeBgTint(): string {
     if (this.centerMode === 'lyrics') {
       return '#22FF5CA8';
     }
-    if (this.centerMode === 'ide') {
-      return '#223D82FF';
-    }
-    if (this.centerMode === 'browser') {
-      return '#2200D2FF';
-    }
     if (this.centerMode === 'stats') {
       return '#2236CF8E';
     }
-    return '#22FFB020';
+    if (this.config.pinnedSceneId.length > 0 && this.config.pinnedSceneId === this.activeSceneId) {
+      return '#22FFB020';
+    }
+    return '#223D82FF';
   }
 
   private centerModeBorderTint(): string {
     if (this.centerMode === 'lyrics') {
       return '#48FF5CA8';
     }
-    if (this.centerMode === 'ide') {
-      return '#483D82FF';
-    }
-    if (this.centerMode === 'browser') {
-      return '#4800D2FF';
-    }
     if (this.centerMode === 'stats') {
       return '#4836CF8E';
     }
-    return '#48FFB020';
+    if (this.config.pinnedSceneId.length > 0 && this.config.pinnedSceneId === this.activeSceneId) {
+      return '#48FFB020';
+    }
+    return '#483D82FF';
   }
 
   private lyricLineProgressPct(): string {
@@ -972,9 +1247,13 @@ export struct TouchBarPanel {
 
   private cycleCenterMode(): void {
     this.modePinnedByUser = true;
-    const order: Array<TouchBarCenterMode> = ['lyrics', 'ide', 'browser', 'general', 'stats'];
+    const order: Array<TouchBarCenterMode> = ['lyrics', 'scene', 'stats'];
     const idx: number = order.indexOf(this.centerMode);
-    this.centerMode = order[(idx + 1) % order.length];
+    const nextMode: TouchBarCenterMode = order[(idx + 1) % order.length];
+    if (this.centerMode === 'scene' && nextMode !== 'scene') {
+      this.releaseAllTouchBarModifiers();
+    }
+    this.centerMode = nextMode;
     triggerTouchBarHaptic(this.keyboardHaptics);
   }
 
@@ -982,26 +1261,11 @@ export struct TouchBarPanel {
     if (this.centerMode === 'lyrics') {
       return '歌词';
     }
-    if (this.centerMode === 'ide') {
-      return 'IDE';
-    }
-    if (this.centerMode === 'browser') {
-      return '网页';
-    }
     if (this.centerMode === 'stats') {
       return '监控';
     }
-    return '效率';
-  }
-
-  private activeMacroList(): Array<TouchBarMacroItem> {
-    if (this.centerMode === 'ide') {
-      return IDE_MACROS;
-    }
-    if (this.centerMode === 'browser') {
-      return BROWSER_MACROS;
-    }
-    return GENERAL_MACROS;
+    const name: string = this.currentScene().name;
+    return name.length > 6 ? `${name.substring(0, 6)}…` : name;
   }
 
   private copyLyricToHost(): void {
@@ -1009,6 +1273,7 @@ export struct TouchBarPanel {
     if (text.length === 0) {
       return;
     }
+    this.onClipboardTextSent(text);
     this.sendAction(TB_ACTION_COPY_TEXT, 0, text);
     this.copiedBanner = true;
     if (this.copiedTimerId >= 0) {
@@ -1120,6 +1385,21 @@ export struct TouchBarPanel {
       }
     }
     return this.displayLyricSecondary();
+  }
+
+  private isSlotHighlighted(slot: TouchBarSlot): boolean {
+    if (this.activeMacroId === slot.id) {
+      return true;
+    }
+    if (slot.actionType === 'modifier_hold') {
+      return this.lockedModifierSlotIds.indexOf(slot.id) >= 0 ||
+        this.pressedModifierSlotIds.indexOf(slot.id) >= 0;
+    }
+    return false;
+  }
+
+  private isSlotModifierLocked(slot: TouchBarSlot): boolean {
+    return slot.actionType === 'modifier_hold' && this.lockedModifierSlotIds.indexOf(slot.id) >= 0;
   }
 
   @Builder
@@ -1415,40 +1695,91 @@ export struct TouchBarPanel {
   }
 
   @Builder
-  private macroStrip() {
+  private sceneSlotStrip() {
     Scroll() {
       Row({ space: 5 }) {
-        ForEach(this.activeMacroList(), (item: TouchBarMacroItem) => {
-          Button({ type: ButtonType.Normal }) {
+        ForEach(this.currentScene().slots, (slot: TouchBarSlot) => {
+          if (slot.actionType === 'modifier_hold') {
             Row({ space: 4 }) {
-              Text(item.label)
+              if (this.isSlotModifierLocked(slot)) {
+                Row()
+                  .width(5)
+                  .height(5)
+                  .borderRadius(2.5)
+                  .backgroundColor('#FFB833')
+              }
+              if (slot.icon.length > 0) {
+                StudioGlyph({
+                  name: slot.icon,
+                  glyphSize: this.isPhone ? 11.5 : 12.5,
+                  color: this.isSlotHighlighted(slot) ? '#FFFFFF' : slotAccentDot(slot.accentColor)
+                })
+              }
+              Text(slot.label)
                 .fontSize(this.isPhone ? 10.5 : 11)
                 .fontWeight(FontWeight.Medium)
-                .fontColor(this.activeMacroId === item.id ? '#FFFFFF' : '#F4F5F9')
+                .fontColor(this.isSlotHighlighted(slot) ? '#FFFFFF' : '#F4F5F9')
+                .maxLines(1)
               if (!this.isPhone) {
-                Text(this.osLayout === 'macos' ? item.macHint : item.winHint)
+                Text(formatSlotHint(slot, this.osLayout === 'macos'))
                   .fontSize(9.5)
-                  .fontColor(this.activeMacroId === item.id ? '#D8FFFFFF' : '#78FFFFFF')
+                  .fontColor(this.isSlotHighlighted(slot) ? '#D8FFFFFF' : '#78FFFFFF')
+                  .maxLines(1)
               }
             }
+            .height(this.isPhone ? 26 : 30)
+            .padding({ left: 9, right: 9 })
+            .backgroundColor(slotAccentBg(slot.accentColor, this.isSlotHighlighted(slot)))
+            .border({
+              width: this.isSlotHighlighted(slot) ? 1.2 : 0.7,
+              color: slotAccentBorder(slot.accentColor, this.isSlotHighlighted(slot))
+            })
+            .borderRadius(8)
+            .flexShrink(0)
             .alignItems(VerticalAlign.Center)
+            .hitTestBehavior(HitTestMode.Block)
+            .onTouch((event: TouchEvent) => this.handleModifierHoldTouch(slot, event))
+          } else {
+            Button({ type: ButtonType.Normal }) {
+              Row({ space: 4 }) {
+                if (slot.icon.length > 0) {
+                  StudioGlyph({
+                    name: slot.icon,
+                    glyphSize: this.isPhone ? 11.5 : 12.5,
+                    color: this.isSlotHighlighted(slot) ? '#FFFFFF' : slotAccentDot(slot.accentColor)
+                  })
+                }
+                Text(slot.label)
+                  .fontSize(this.isPhone ? 10.5 : 11)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(this.isSlotHighlighted(slot) ? '#FFFFFF' : '#F4F5F9')
+                  .maxLines(1)
+                if (!this.isPhone) {
+                  Text(formatSlotHint(slot, this.osLayout === 'macos'))
+                    .fontSize(9.5)
+                    .fontColor(this.isSlotHighlighted(slot) ? '#D8FFFFFF' : '#78FFFFFF')
+                    .maxLines(1)
+                }
+              }
+              .alignItems(VerticalAlign.Center)
+            }
+            .height(this.isPhone ? 26 : 30)
+            .padding({ left: 9, right: 9 })
+            .backgroundColor(slotAccentBg(slot.accentColor, this.isSlotHighlighted(slot)))
+            .border({
+              width: this.isSlotHighlighted(slot) ? 1.1 : 0.7,
+              color: slotAccentBorder(slot.accentColor, this.isSlotHighlighted(slot))
+            })
+            .shadow(this.isSlotHighlighted(slot)
+              ? { radius: 10, color: '#663D82FF', offsetX: 0, offsetY: 0 }
+              : { radius: 0, color: Color.Transparent, offsetX: 0, offsetY: 0 })
+            .scale(this.isSlotHighlighted(slot) ? { x: 0.93, y: 0.93 } : { x: 1, y: 1 })
+            .borderRadius(8)
+            .flexShrink(0)
+            .clickEffect({ level: ClickEffectLevel.MIDDLE, scale: 0.92 })
+            .onClick(() => this.triggerSlotTap(slot))
           }
-          .height(this.isPhone ? 26 : 30)
-          .padding({ left: 9, right: 9 })
-          .backgroundColor(this.activeMacroId === item.id ? '#663D82FF' : '#17FFFFFF')
-          .border({
-            width: this.activeMacroId === item.id ? 1.1 : 0.7,
-            color: this.activeMacroId === item.id ? '#CC74A8FF' : '#1AFFFFFF'
-          })
-          .shadow(this.activeMacroId === item.id
-            ? { radius: 10, color: '#663D82FF', offsetX: 0, offsetY: 0 }
-            : { radius: 0, color: Color.Transparent, offsetX: 0, offsetY: 0 })
-          .scale(this.activeMacroId === item.id ? { x: 0.93, y: 0.93 } : { x: 1, y: 1 })
-          .borderRadius(8)
-          .flexShrink(0)
-          .clickEffect({ level: ClickEffectLevel.MIDDLE, scale: 0.92 })
-          .onClick(() => this.sendMacro(item))
-        }, (item: TouchBarMacroItem) => `${this.centerMode}-${item.id}`)
+        }, (slot: TouchBarSlot) => `${this.activeSceneId}_${slot.id}_${slot.label}_${slot.icon}_${slot.accentColor}_${slot.actionType}_${slot.hidUsage}_${slot.modMask}_${slot.usePrimaryMod ? 1 : 0}_${slot.systemActionKind}_${slot.autoPaste ? 1 : 0}_${slot.modifierUsage}_${this.osLayout}_${this.isSlotHighlighted(slot) ? 1 : 0}_${this.isSlotModifierLocked(slot) ? 1 : 0}`)
       }
       .alignItems(VerticalAlign.Center)
     }
@@ -1573,6 +1904,7 @@ export struct TouchBarPanel {
                   .fontSize(10.5)
                   .fontWeight(FontWeight.Medium)
                   .fontColor('#F4F6FC')
+                  .maxLines(1)
               }
               .alignItems(VerticalAlign.Center)
             }
@@ -1582,15 +1914,24 @@ export struct TouchBarPanel {
               .border({ width: 0.7, color: this.centerModeBorderTint() })
               .borderRadius(8)
               .flexShrink(0)
+              .accessibilityText('切换 Touch Bar 模式，长按打开场景编辑器')
               .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
               .onClick(() => this.cycleCenterMode())
+              .gesture(
+                LongPressGesture({ duration: 420 })
+                  .onAction(() => {
+                    triggerTouchBarHaptic(this.keyboardHaptics, true);
+                    this.releaseAllTouchBarModifiers();
+                    this.onRequestOpenEditor(this.activeSceneId);
+                  })
+              )
 
             if (this.centerMode === 'lyrics') {
               this.lyricsCapsule()
             } else if (this.centerMode === 'stats') {
               this.statsStrip()
             } else {
-              this.macroStrip()
+              this.sceneSlotStrip()
             }
 
             Divider()

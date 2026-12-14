@@ -460,7 +460,29 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 public void onChangeTrackpadScrollSpeed(float speed) {
                     selectTrackpadScrollSpeed(speed);
                 }
+
+                @Override
+                public void onTouchBarConfigChanged(String configJson) {
+                    prefs.edit().putString(TouchBarCustomScenes.STORAGE_KEY_CONFIG, configJson).apply();
+                }
+
+                @Override
+                public void onTouchBarRecentAppsChanged(String recentAppsJson) {
+                    prefs.edit().putString(TouchBarCustomScenes.STORAGE_KEY_RECENT_APPS, recentAppsJson).apply();
+                }
+
+                @Override
+                public void onTouchBarClipboardTextSent(String text) {
+                    if (text != null && !text.isEmpty()) {
+                        clipboardEchoGuard.recordRemoteReceived(
+                            text.getBytes(StandardCharsets.UTF_8),
+                            System.currentTimeMillis());
+                    }
+                }
             });
+        keyboardTrackpadView.loadTouchBarPreferences(
+            prefs.getString(TouchBarCustomScenes.STORAGE_KEY_CONFIG, ""),
+            prefs.getString(TouchBarCustomScenes.STORAGE_KEY_RECENT_APPS, "[]"));
         keyboardContainer.addView(keyboardTrackpadView, new FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
@@ -555,6 +577,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             @Override
             public void onDetached() {
                 pendingDescriptor = null;
+                if (keyboardTrackpadView != null) {
+                    keyboardTrackpadView.releaseAllTouchBarModifiers();
+                }
                 stopSession();
                 if (page == UiModels.Page.KEYBOARD) {
                     beginKeyboardAutoReconnect(false);
@@ -649,6 +674,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             displayCanvasTouchActive = false;
         }
         if (page == UiModels.Page.KEYBOARD || page == UiModels.Page.DRAWING_TABLET) {
+            if (keyboardTrackpadView != null && page == UiModels.Page.KEYBOARD) {
+                keyboardTrackpadView.releaseAllTouchBarModifiers();
+            }
             if (drawingTabletView != null && page == UiModels.Page.DRAWING_TABLET) {
                 drawingTabletView.onDeactivated();
             }
@@ -664,6 +692,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     @Override
     protected void onStop() {
         if (!isChangingConfigurations()) {
+            if (keyboardTrackpadView != null) {
+                keyboardTrackpadView.releaseAllTouchBarModifiers();
+            }
             pendingMicPermissionToken = null;
             final boolean wasActive = micGate.onTrueBackground();
             stopLocalMicCapture(wasActive);
@@ -737,6 +768,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             return;
         }
         if (page == UiModels.Page.KEYBOARD) {
+            if (keyboardTrackpadView != null && keyboardTrackpadView.handleBackPressed()) {
+                return;
+            }
             exitKeyboardToHome();
             return;
         }
@@ -972,6 +1006,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private void beginKeyboardAutoReconnect(boolean immediate) {
         if (page != UiModels.Page.KEYBOARD) {
             return;
+        }
+        if (keyboardTrackpadView != null) {
+            keyboardTrackpadView.releaseAllTouchBarModifiers();
         }
         sendReleaseAllAndCancel();
         if (!immediate && "reconnecting".equals(keyboardReconnectState)) {
@@ -1271,6 +1308,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                     frameReady = false;
                     fps = 0;
                     rxFps = 0;
+                    if (keyboardTrackpadView != null) {
+                        keyboardTrackpadView.releaseAllTouchBarModifiers();
+                    }
                     if ("peer_disconnected".equals(engine.failure)) {
                         clearKeyboardReconnectState();
                         sendReleaseAllAndCancel();
