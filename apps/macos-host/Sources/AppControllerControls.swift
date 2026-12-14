@@ -51,7 +51,7 @@ extension AppController {
     }
 
     func syncClipboardSyncCoordinator() {
-        let hasEligibleLink = serviceRunning && !options.dryRun && !systemSleeping &&
+        let hasEligibleLink = serviceRunning && !options.dryRun && !powerPolicy.isCaptureSuspended &&
             bridge != nil && clipboardSyncEnabled &&
             channels.values.contains(where: {
                 $0.bridgeState == "streaming" && !$0.removedFromBridge && $0.clipboardSyncNegotiated
@@ -169,6 +169,16 @@ extension AppController {
     }
 
     func promptInstallVirtualMicDriver(autoEnableLinkID: UInt64?) {
+        activeModalCount += 1
+        let switchedToRegular = (NSApp.activationPolicy() != .regular)
+        syncDockVisibility()
+        if switchedToRegular {
+            NSApp.activate(ignoringOtherApps: true)
+        }
+        defer {
+            activeModalCount = max(0, activeModalCount - 1)
+            syncDockVisibility()
+        }
         let alert = NSAlert()
         alert.messageText = "安装「桌伴副屏麦克风」音频插件"
         alert.informativeText = "首次使用平板作为电脑麦克风时，需要将内置的开源音频插件 DeskMateVirtualMic.driver 安装到 /Library/Audio/Plug-Ins/HAL/ 并平滑重启系统音频服务（coreaudiod）。安装后可在「系统设置 → 声音 → 输入」或会议软件中选择「桌伴副屏麦克风 (DeskMate Mic)」。"
@@ -618,11 +628,13 @@ extension AppController {
             prepare()
             syncBlockedDevicesToBridge()
             refreshPairedDevices()
+            syncPowerKeepAlive()
             syncWindow()
         } else {
             guard serviceRunning else { return }
             serviceTransitioning = true
             serviceRunning = false
+            syncPowerKeepAlive()
             stopAudioCapture()
             ClipboardSyncCoordinator.shared.stop()
             let activeChannels = allActiveChannelsSorted()

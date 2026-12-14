@@ -314,7 +314,7 @@ extension AppController {
     @MainActor
     private func verifyAndReapplyVirtualDisplayLayoutIfNeeded() async {
         layoutVerifyWorkItem = nil
-        guard !systemSleeping else { return }
+        guard !powerPolicy.shouldSuppressExternalLayoutChanges else { return }
         var drifted = false
         for channel in allActiveChannelsSorted() {
             guard let session = channel.displaySession, session.info.createdByUs,
@@ -335,7 +335,7 @@ extension AppController {
     @MainActor
     func handleExternalDisplayParametersChanged() {
         let now = ProcessInfo.processInfo.systemUptime
-        if systemSleeping || now < suppressExternalLayoutCaptureUntil {
+        if powerPolicy.shouldSuppressExternalLayoutChanges || now < suppressExternalLayoutCaptureUntil {
             syncWindow()
             return
         }
@@ -423,6 +423,12 @@ extension AppController {
         channel.destroyDisplayTask?.cancel()
         channel.destroyDisplayTask = nil
         refreshPermissions()
+        if powerPolicy.isCaptureSuspended {
+            if channel.captureWanted && videoEnabled && !channel.removedFromBridge {
+                channel.capturePausedForSystemState = true
+            }
+            return
+        }
         guard channel.captureWanted, videoEnabled, channel.capture == nil,
               !channel.captureStarting, !channel.removedFromBridge,
               cachedScreenPermission else { return }
@@ -431,6 +437,7 @@ extension AppController {
         defer {
             channel.captureStarting = false
             if !channel.removedFromBridge && channel.captureWanted && videoEnabled &&
+               !powerPolicy.isCaptureSuspended &&
                channel.capture == nil && channel.captureRecoveryTask == nil &&
                channel.captureError == nil && fatalError == nil &&
                (autoVirtualDisplay || channel.displaySession != nil || !displayChoices().isEmpty) {
@@ -443,6 +450,12 @@ extension AppController {
             if channel.captureStopTask == pendingStop {
                 channel.captureStopTask = nil
             }
+        }
+        if powerPolicy.isCaptureSuspended {
+            if channel.captureWanted && videoEnabled && !channel.removedFromBridge {
+                channel.capturePausedForSystemState = true
+            }
+            return
         }
         guard channel.captureWanted, videoEnabled, channel.capture == nil,
               !channel.removedFromBridge, cachedScreenPermission else { return }
@@ -566,6 +579,12 @@ extension AppController {
                     NSLog("DeskMate: [link %llu] created virtual display %u (%@ serial=0x%08X) at %@ scale=%@",
                           channel.linkID, created.info.displayID, created.info.summary, serialNum, positionSnapshot.rawValue, scalePresetSnapshot.rawValue)
                 } catch {
+                    if powerPolicy.isCaptureSuspended {
+                        channel.capturePausedForSystemState = true
+                        channel.captureRetryCount = 0
+                        channel.captureError = nil
+                        return
+                    }
                     let maxVirtualDisplayRetries = 3
                     let reason = "DISPLAY_CREATE_FAILED: 虚拟显示器创建失败：\(error)"
                     if channel.captureWanted && videoEnabled && !channel.removedFromBridge &&
@@ -657,6 +676,17 @@ extension AppController {
                               channel.linkID, message)
                         return
                     }
+                    if self.powerPolicy.isCaptureSuspended {
+                        NSLog("DeskMate: [link %llu] suppressing capture failure while system capture is suspended: %@",
+                              channel.linkID, message)
+                        channel.capturePausedForSystemState = true
+                        channel.captureRecoveryTask?.cancel()
+                        channel.captureRecoveryTask = nil
+                        channel.captureRetryCount = 0
+                        channel.captureError = nil
+                        self.stopCapture(for: channel, destroyAutoDisplay: false)
+                        return
+                    }
                     if recoverable {
                         self.scheduleCaptureRecovery(for: channel, reason: message)
                     } else {
@@ -669,6 +699,17 @@ extension AppController {
         weakPipeline = pipeline
         do {
             try await pipeline.start()
+            if powerPolicy.isCaptureSuspended {
+                await pipeline.stop()
+                if channel.captureWanted && videoEnabled && !channel.removedFromBridge {
+                    channel.capturePausedForSystemState = true
+                }
+                channel.captureRecoveryTask?.cancel()
+                channel.captureRecoveryTask = nil
+                channel.captureRetryCount = 0
+                channel.captureError = nil
+                return
+            }
             guard channel.captureWanted, videoEnabled, !channel.removedFromBridge else {
                 await pipeline.stop()
                 if !channel.captureWanted, let existing = channel.displaySession, existing.info.createdByUs {
@@ -678,13 +719,20 @@ extension AppController {
             }
             if let earlyFailure = pipeline.currentFailure() {
                 await pipeline.stop()
-                scheduleCaptureRecovery(for: channel, reason: earlyFailure)
+                if powerPolicy.isCaptureSuspended {
+                    channel.capturePausedForSystemState = true
+                    channel.captureRetryCount = 0
+                    channel.captureError = nil
+                } else {
+                    scheduleCaptureRecovery(for: channel, reason: earlyFailure)
+                }
                 return
             }
             let appliedConfig = pipeline.activeColorConfig
             channel.captureRecoveryTask?.cancel()
             channel.captureRecoveryTask = nil
             channel.captureRetryCount = 0
+            channel.capturePausedForSystemState = false
             channel.capture = pipeline
             channel.resolvedColorConfig = appliedConfig
             channel.effectiveColorSpace = appliedConfig.effectiveColorSpace
@@ -720,6 +768,14 @@ extension AppController {
                   appliedConfig.diagnosticLabel)
             syncWindow()
         } catch {
+            if powerPolicy.isCaptureSuspended {
+                channel.capturePausedForSystemState = true
+                channel.captureRecoveryTask?.cancel()
+                channel.captureRecoveryTask = nil
+                channel.captureRetryCount = 0
+                channel.captureError = nil
+                return
+            }
             let reason = "capture start failed: \(error)"
             if channel.captureWanted && videoEnabled && !channel.removedFromBridge && cachedScreenPermission {
                 scheduleCaptureRecovery(for: channel, reason: reason)
@@ -733,6 +789,21 @@ extension AppController {
     @MainActor
     func scheduleCaptureRecovery(for channel: DeviceChannel, reason: String) {
         guard channel.captureWanted, videoEnabled, !channel.removedFromBridge else { return }
+        if powerPolicy.isCaptureSuspended {
+            NSLog("DeskMate: [link %llu] capture paused for system lock/display sleep (%@); skipping retry storm",
+                  channel.linkID, reason)
+            let oldPipeline = channel.capture
+            channel.capture = nil
+            channel.activeCaptureFrameRate = 0
+            channel.liveFps = 0
+            channel.capturePausedForSystemState = true
+            channel.captureRetryCount = 0
+            channel.captureError = nil
+            if let oldPipeline {
+                Task { await oldPipeline.stop() }
+            }
+            return
+        }
         if channel.captureRecoveryTask != nil { return }
 
         let oldPipeline = channel.capture
@@ -759,6 +830,10 @@ extension AppController {
             try? await Task.sleep(nanoseconds: UInt64(delaySeconds * 1_000_000_000))
             guard let self, let channel, !Task.isCancelled else { return }
             channel.captureRecoveryTask = nil
+            if self.powerPolicy.isCaptureSuspended {
+                channel.capturePausedForSystemState = true
+                return
+            }
             guard channel.captureWanted, videoEnabled, !channel.removedFromBridge,
                   self.cachedScreenPermission else { return }
             await self.startCaptureIfNeeded(for: channel)

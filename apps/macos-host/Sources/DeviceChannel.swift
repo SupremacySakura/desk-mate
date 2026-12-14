@@ -86,6 +86,7 @@ final class DeviceChannel {
     var captureError: String? = nil
 
     var captureWanted: Bool = false
+    var capturePausedForSystemState: Bool = false
     var inputWanted: Bool = false
     var startFinishedOnQuit: CheckedContinuation<Void, Never>?
     var captureStarting: Bool = false {
