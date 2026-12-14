@@ -54,7 +54,7 @@ bash apps/common/tests/run_android_logic_test.sh
 ```
 
 - `run_android_io_test.sh` 用宿主编译器验证配件 fd 语义（`POLLIN` 单次许可门控、单线程先 `write()` 后单次 `read()` 顺序契约、大包 staging 切分、非阻塞部分写返回精确前缀、`POLLHUP` 挂断感知、会话重置与停止/取消快速唤醒，同时保留对可选异步读模式的契约覆盖）、`VideoDecoder` 活跃 GOP 溢出保护 / 2 秒冷却 `request_idr` / 输入失败恢复契约，以及 `ClientEngine` 的 `WorkMode::DrawingTablet (4)` 切换、`TabletTargetInfo` 快照与手写笔事件排队/收发全流程（NDK 编包仍需在装有 NDK 的机器上执行）。
-- `run_android_logic_test.sh` 使用纯 JDK 17 编译并运行 `tests/DrawingTabletLogicTest.java`、`tests/PressureCurveTest.java`、`tests/CanvasGestureRecognizerTest.java`、`tests/ConnectionDiagnosticsTest.java`、`tests/ClipboardSyncHelperTest.java`、`tests/UsbAutoLaunchPolicyTest.java` 与 `tests/MicSessionGateTest.java`（零 Android SDK/Gradle 依赖），验证 Android `AXIS_TILT`/`AXIS_ORIENTATION` 倾角换算、纯数位板等比/铺满有效区归一化、450 ms 手写笔防误触与持久化掌压屏蔽状态机、ExpressKeys 多方案 JSON 序列化与修复、压感曲线（预设/边界/单调性/容错/路由集成）、笔手并行双指/三指手势、USB 自启动策略、麦克风权限/会话门控、连接故障归因，以及 UTF-8 字节计数 / FNV-1a 32-bit 哈希 / 64 KB 上限 / 1500 ms 防回环逻辑。
+- `run_android_logic_test.sh` 使用纯 JDK 17 编译并运行 `tests/DrawingTabletLogicTest.java`、`tests/PressureCurveTest.java`、`tests/CanvasGestureRecognizerTest.java`、`tests/ConnectionDiagnosticsTest.java`、`tests/ClipboardSyncHelperTest.java`、`tests/UsbAutoLaunchPolicyTest.java`、`tests/MicSessionGateTest.java`、`tests/HdrDisplayPolicyTest.java` 与 `tests/TouchBarCustomScenesTest.java`（零 Android SDK/Gradle 依赖），验证 Android `AXIS_TILT`/`AXIS_ORIENTATION` 倾角换算、纯数位板等比/铺满有效区归一化、450 ms 手写笔防误触与持久化掌压屏蔽状态机、ExpressKeys 多方案 JSON 序列化与修复、压感曲线（预设/边界/单调性/容错/路由集成）、笔手并行双指/三指手势、USB 自启动策略、麦克风权限/会话门控、10-bit / HDR10 能力门控、Touch Bar 自定义场景 `350 ms` 防抖自动切换引擎、连接故障归因，以及 UTF-8 字节计数 / FNV-1a 32-bit 哈希 / 64 KB 上限 / 1500 ms 防回环逻辑。
 
 ## 结构
 
@@ -133,7 +133,7 @@ SVG 保持 24 × 24 viewBox 与 1.5 描边；生成器按实际显示尺寸补�
   - 平板端首页支持热切入零视频流 **纯数位板模式（`WorkMode::DrawingTablet = 4`）**（手机形态隐藏该入口）：呈现 `#07090D` OLED 深色画布、0 ms 零延迟手写笔准星、按 `TabletTargetInfo` 等比居中计算的有效感应边框（支持「等比约束 / 铺满全屏」即时切换），以及左/右手可换侧、可折叠的 ExpressKeys 快捷键栏（含通用绘画 / 笔记批注 / 设计通用 3 套内置预设与完整方案管理、槽位可视化编辑器；复用 HID 键盘/Consumer 通道与软橡皮、笔右键切换）。
   - **自定义压感曲线与旁路实时试笔预览**：数位板模式顶部工具栏「压感」入口与全局「设置 → 键鼠与触控 → 数位笔与手写笔」均支持弹出深色 OLED 压感曲线编辑器，提供 `轻柔 / 线性（默认）/ 偏硬 / 自定义` 预设、双控制点三次贝塞尔曲线 1:1 拖拽、一键「恢复线性」，以及严格仅本地绘制（绝不向主机发包）的变粗细实时试笔区与等宽数字「原始 → 映射」读数。
   - **笔手并行双指画布手势（含 10 秒笔激活门控）**：纯数位板支持双指缩放/平移（复用 `TrackpadSurface` 通道）、双指轻点撤销（`⌘Z` / `Ctrl+Z`）与三指轻点重做（`⇧⌘Z` / `Ctrl+Y`），并屏蔽单指误触、大面积掌压与落笔期间的多指干扰；触发撤销/重做时在顶部展示克制的 Quiet Squircle 轻提示胶囊（遵循系统减弱动态效果）；数位屏直画默认仅在用笔后 10 秒内激活撤销/重做拦截（可在设置切换为「始终启用」或在纯数位板顶栏快捷开关），确保日常纯手指浏览绝不误触。
-- 键盘与触控板模式（对齐鸿蒙版）：通过 `NativeBridge.setWorkMode()` 与扩展副屏不断开 USB 热切换，支持平板「键鼠 / 键盘 / 触控」三态与手机「键盘 / 触控」二态布局、顶栏调校抽屉（Mac/Win 键位 + 指针/滚动倍率）、Canvas 自绘键盘（零 View 树 diff、双击锁定修饰键/`fn`）、75 ms 击键掌压抑制与 9 dp 边缘防误触多点触控板，以及独立隔离渲染的深色 OLED 跨平台 Touch Bar（45 ms 状态轮询、后台封面解码与流光配色、30 fps 12 频段频谱、60 fps 粒子流光滑条与 5%/25% 棘轮触觉反馈）。
+- 键盘与触控板模式（对齐鸿蒙版）：通过 `NativeBridge.setWorkMode()` 与扩展副屏不断开 USB 热切换，支持平板「键鼠 / 键盘 / 触控」三态与手机「键盘 / 触控」二态布局、顶栏调校抽屉（Mac/Win 键位 + 指针/滚动倍率 + 自定义 Touch Bar 场景入口）、Canvas 自绘键盘（零 View 树 diff、双击锁定修饰键/`fn`）、75 ms 击键掌压抑制与 9 dp 边缘防误触多点触控板，以及独立隔离渲染的深色 OLED 跨平台 Touch Bar（45 ms 状态轮询、后台封面解码与流光配色、30 fps 12 频段频谱、最多 12 套自定义场景与 4–8 槽位可视化编辑器、按电脑前台应用 `350 ms` 防抖自动切换/手动钉选、60 fps 粒子流光滑条与 5%/25% 棘轮触觉反馈）。
 - Mac 停止串流服务时，扩展屏、镜像、键盘与触控板和数位板模式都会返回首页。
 - 后台音频保活（对齐鸿蒙版）：在 `AndroidManifest.xml` 声明 `FOREGROUND_SERVICE_MEDIA_PLAYBACK`、`WAKE_LOCK` 与 `mediaPlayback` 类型 `BackgroundAudioService`，并由 `BackgroundAudioKeeper` 绑定 `engine.audioActive` 状态；仅在电脑音频路由处于活跃推流期间（含副屏与键鼠模式）启动前台服务、`MediaSession` 媒体通知与 `PARTIAL_WAKE_LOCK` 以维持后台及熄屏播放，音频空闲 3 秒关闭 `AAudio` 或断开 USB 时自动停止服务并释放唤醒锁（Android 13+ 首次开启音频路由时按需申请通知权限，Android 12+ 后台限制触发时于返回前台自动补启）。
 - 人性化故障归因与零权限诊断摘要（`ConnectionDiagnostics`）：首页状态卡与诊断页对齐鸿蒙版，将授权超时（≥ 8 s）、等待桌面端（≥ 6 s）、端口占用、`hello_timeout` 与电脑休眠恢复归因为清晰中文指引，并在诊断页提供零权限 **「复制诊断摘要」**（`ClipboardManager` + Toast）按钮。
@@ -143,7 +143,7 @@ SVG 保持 24 × 24 viewBox 与 1.5 描边；生成器按实际显示尺寸补�
 
 ## 已知边界
 
-- **USB 自动唤起开关、Display P3 色彩模式与纯 USB 麦克风**：`USB_ACCESSORY_ATTACHED` 拆分至独立 `<activity-alias>`，设置页支持「USB 连接时自动唤起应用」开关避免纯充电/传文件被打断；「设置 → 显示与画质 → 色彩模式」支持 **自动 / 标准 sRGB / 广色域 P3**；按需申请 `RECORD_AUDIO` 权限通过 `AudioRecord` 请求通信采集模式（`VOICE_COMMUNICATION` 并尝试挂载 `AcousticEchoCanceler`/`NoiseSuppressor`，实际 AEC/NS 效果取决于设备与系统，仅两者均生效时上报 `bit1`）上行 48 kHz 单声道 PCM，切至真正后台时显式停止采集并清空待发队列，首页与全屏 HUD 展示「麦克风收音中」指示与本地静音。
+- **USB 自动唤起开关、10-bit / HDR10、Display P3 与纯 USB 麦克风**：`USB_ACCESSORY_ATTACHED` 拆分至独立 `<activity-alias>`，设置页支持「USB 连接时自动唤起应用」开关避免纯充电/传文件被打断；「设置 → 显示与画质」支持 **色彩模式（自动 / 标准 sRGB / 广色域 P3）** 与 **10-bit / HDR（关闭 8-bit / 10-bit SDR / 真 HDR）**（通过 `MediaCodecList` 探测 `HEVCProfileMain10` 硬解与 `Display.HdrCapabilities`、驱动 `COLOR_MODE_HDR` Surface 渲染，不支持自动无感回退 8-bit）；按需申请 `RECORD_AUDIO` 权限通过 `AudioRecord` 请求通信采集模式（`VOICE_COMMUNICATION` 并尝试挂载 `AcousticEchoCanceler`/`NoiseSuppressor`，实际 AEC/NS 效果取决于设备与系统，仅两者均生效时上报 `bit1`）上行 48 kHz 单声道 PCM，切至真正后台时显式停止采集并清空待发队列，首页与全屏 HUD 展示「麦克风收音中」指示与本地静音。本期 `v1.21.0` 零新增系统权限。
 - 已在 Android 真机上跑通 USB-C AOA 授权、分辨率协商、MediaCodec 硬解画面输出与多点触控。
 - 离线脚本已用 NDK r27c 实际编译、签名并校验（`aapt2 dump badging`、`apksigner verify`、`zipalign -c -P 16`、`ELF max-page-size=16384`）；Gradle 路径需本机配置 AGP 依赖后执行。
 - 多点触控按触点快照透传（最多 10 个触点）；手写笔与纯数位板一期、二期自定义压感曲线与笔手并行双指画布手势均已与鸿蒙端完全对齐并在纯 Java 单测中验证通过，仍需物理 Android 压感笔（如 S Pen / USI / M-Pencil）真机手绘手感验收。

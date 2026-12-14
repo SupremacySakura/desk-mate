@@ -15,7 +15,7 @@ cd apps/macos-host
 make app      # 生成 build/桌伴副屏.app
 make libusb   # 可选：按 MIN_MACOS_VERSION ?= 15.0 编译独立 libusb 并缓存到 build/
 make dmg      # 自动校验/补编 <= 15.0 兼容 libusb，生成并签名 .dmg/.zip 到 dist/macos/
-make test     # 打包/参数/minos/链接/脱敏契约检查、usb-byte-io-test、trackpad-keyboard-test、idle-frame-pacer-test 与 hdr10-pipeline-test
+make test     # 打包/参数/minos/链接/脱敏契约检查、usb-byte-io-test、trackpad-keyboard-test、idle-frame-pacer-test、hdr10-pipeline-test、dock-power-policy-test 与 touch-bar-action-router-test
 ```
 
 依赖：Xcode 命令行工具、`libusb`（`brew install libusb`，优先复用已缓存的
@@ -49,9 +49,9 @@ open ./build/桌伴副屏.app
 | `--codec` | `hevc` | `hevc` 或 `h264` |
 | `--dry-run` | 关 | 不建立 USB Session |
 
-从 Finder 打开应用后，主窗口会给出连接、权限或人话故障归因提示（覆盖 `adb`/`hdc`/`HiSuite` 等占用进程检测与停服命令复制、等待授权超 8 s、疑似不支持 AOA、仅充电线宽限期提示，以及「复制诊断摘要」）。设置可选择扩展显示器（主屏和镜像屏不会列出）；会话已启动时，新的选择会在重开应用后生效。连接诊断可一键复制摘要或全部日志。合盖休眠期间自动抑制误报断连并在唤醒防抖 1.5 s 后重扫 USB 与恢复设备记忆方位 / HiDPI 缩放档位。主窗口的「正在发送画面」不代表平板已经出画。关掉主窗口后，点击 Dock 图标会重新打开它。
+从 Finder 打开应用后，主窗口会给出连接、权限或人话故障归因提示（覆盖 `adb`/`hdc`/`HiSuite` 等占用进程检测与停服命令复制、等待授权超 8 s、疑似不支持 AOA、仅充电线宽限期提示，以及「复制诊断摘要」）。设置可选择扩展显示器（主屏和镜像屏不会列出）；会话已启动时，新的选择会在重开应用后生效。连接诊断可一键复制摘要或全部日志。合盖休眠期间自动抑制误报断连并在唤醒防抖 1.5 s 后重扫 USB 与恢复设备记忆方位 / HiDPI 缩放档位；锁屏且亮屏期间通过 IOKit 防休眠保活并持续实时推流锁屏画面（仅系统息屏或休眠时暂挂推流保活 USB），方便单屏用户触控平板唤醒并解锁，锁屏期间同步保护剪贴板与屏幕布局。关闭主窗口后会自动退出程序坞（Dock）并常驻顶部菜单栏动态状态图标与菜单（重新打开主窗口或弹窗时自动恢复 Dock 图标）。主窗口的「正在发送画面」不代表平板已经出画。
 
-在应用菜单中选择 **退出 桌伴副屏**，或按 **⌘Q**。
+在应用菜单或顶部菜单栏状态菜单中选择 **退出桌伴副屏**，或按 **⌘Q**。
 
 桥接日志每 5 秒输出一行
 `state=… rx=…B tx=…B frames=… bulkErrors=… profile=…`，因此一次运行就能判断
@@ -115,7 +115,7 @@ make device-foreground \
   - **共享内存最小权限边界**：App 与 `coreaudiod` HAL 插件通过 `/Library/Application Support/DeskMate/VirtualMic/mic_ring_v2.shm` 交换实时 PCM。安装时会以 `umask 007` 预创建并校验专属目录（`<安装用户>:_coreaudiod`、`02770`）及共享文件（`<安装用户>:_coreaudiod`、`0660`，禁止 `other` 位任何读写/遍历权限）；App 与 HAL 运行期均以 `create_if_missing=false` 打开，统一按「安装用户 owner 位（App）或 `_coreaudiod` 组位（HAL）」双身份校验属主/属组、使用 `O_NOFOLLOW | O_NONBLOCK` 拒绝符号链接，校验 `S_ISREG`、`st_nlink == 1` 并通过 `flock(LOCK_EX)` 保护首次初始化；启动及开启麦源时安全清理旧版遗留 `/tmp/deskmate_virtual_mic_v1.shm`（拒绝删除符号链接），若共享内存校验失败会立即阻断开启并提示重装或修复插件。**多用户约束**：该目录归属于安装虚拟麦克风插件的当前登录用户与 `_coreaudiod` 组，同机其他本地账户无权读取、写入或遍历；若切换其他 macOS 本地账户使用，需在该账户下重新执行一次驱动安装/修复权限。
   - **多设备单一活动麦源**：同一时刻最多允许 1 台设备作为虚拟麦克风源；切换至设备 B 时会先向原设备 A 下发 `Stop`、清理状态并归零共享缓冲区，再开启设备 B。
   - **AEC/NS 状态说明**：移动端开启麦克风时会向系统请求通信采集模式，实际回声消除/降噪效果取决于设备与系统支持（Android 仅在硬件 AEC 与 NS 均启用时上报标志；HarmonyOS 不做无法验证的硬件 AEC/NS 断言）。
-- **屏幕排列记忆、插线自动连接与 10-bit / HDR10**：按设备持久化锚点显示器与精确相对偏移 `(dx, dy)`，在画布或系统显示设置调整后自动回写，重连/唤醒自动贴边恢复；设置页支持「插入设备时自动连接」全局开关与单设备「设为仅手动连接」；响应 `SetColorProfile (0x1A)` 在 `ITU_R_709_2` / `P3_D65` 与动态范围 `Sdr8Bit / Sdr10Bit / Hdr10Pq` 间无缝切换（镜像物理 XDR/HDR 主屏时按 `NSScreen.maximumPotentialExtendedDynamicRangeColorComponentValue > 1.0` 启用真 HDR10 PQ，非 EDR 扩展虚拟屏平滑降级为 `10-bit SDR`）。
+- **屏幕排列记忆、插线自动连接与 10-bit / HDR10**：按设备持久化锚点显示器与精确相对偏移 `(dx, dy)`，在画布或系统显示设置调整后自动回写，重连/唤醒自动贴边恢复；设置页支持「插入设备时自动连接」全局开关与单设备「设为仅手动连接」；响应 `SetColorProfile (0x1A)` 在 `ITU_R_709_2` / `P3_D65` 与动态范围 `Sdr8Bit / Sdr10Bit / Hdr10Pq` 间无缝切换（支持 `DMVirtualDisplay` EDR 探针与硬件 `VTProfileLevel_HEVC_Main10_AutoLevel` + P010 `IdleFramePacer`，非 EDR 虚拟屏平滑降级为 `10-bit SDR`）。Touch Bar 动作路由已补齐「锁屏（`LockScreen`）」系统动作。
 
 ## 已知限制
 
