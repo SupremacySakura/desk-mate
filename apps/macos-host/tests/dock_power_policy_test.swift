@@ -343,6 +343,17 @@ struct DockPowerPolicyTests {
         _ = policy.apply(.sessionDidResignActive)
         _ = policy.apply(.sessionDidBecomeActive)
         expect(!policy.isCaptureSuspended && !policy.isInputBlocked, "sessionDidBecomeActive restores state")
+
+        // Lock + resign followed by sessionDidBecomeActive alone (missed screenIsUnlocked)
+        _ = policy.apply(.screenIsLocked)
+        _ = policy.apply(.sessionDidResignActive)
+        expect(policy.screenLocked && policy.sessionInactive, "lock + session resign sets both flags")
+        expect(policy.isCaptureSuspended && policy.isInputBlocked, "lock + session resign suspends capture and blocks input")
+        _ = policy.apply(.sessionDidBecomeActive)
+        expect(!policy.screenLocked, "sessionDidBecomeActive clears screenLocked when screenIsUnlocked is missed")
+        expect(!policy.sessionInactive, "sessionDidBecomeActive clears sessionInactive")
+        expect(!policy.isCaptureSuspended, "sessionDidBecomeActive exits capture suspension")
+        expect(!policy.isInputBlocked, "sessionDidBecomeActive unblocks input")
     }
 
     private static func expect(_ condition: @autoclosure () -> Bool, _ message: String) {

@@ -615,6 +615,13 @@ extension AppController {
         }
 
         guard let displaySession = channel.displaySession else { return }
+        if powerPolicy.isCaptureSuspended {
+            if channel.captureWanted && videoEnabled && !channel.removedFromBridge {
+                channel.capturePausedForSystemState = true
+            }
+            channel.captureError = nil
+            return
+        }
         weak var weakPipeline: CapturePipeline?
         let pipeline = CapturePipeline(
             displayID: displaySession.info.displayID,

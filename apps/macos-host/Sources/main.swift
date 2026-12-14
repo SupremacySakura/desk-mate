@@ -108,6 +108,7 @@ enum CLI {
 final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let options: HostOptions
     var terminationPending = false
+    var preparedForAppUpdateExit = false
     var activeModalCount = 0
     var statusItem: NSStatusItem?
     var statusSummaryMenuItem: NSMenuItem?
@@ -612,6 +613,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if preparedForAppUpdateExit {
+            return .terminateNow
+        }
         guard !terminationPending else { return .terminateLater }
         terminationPending = true
         syncPowerKeepAlive()

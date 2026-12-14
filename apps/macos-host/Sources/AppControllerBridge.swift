@@ -711,7 +711,7 @@ extension AppController {
                     channel.captureRetryCount = 0
                     channel.captureError = nil
                     self.fatalError = nil
-                    if self.powerPolicy.isCaptureSuspended {
+                    if self.powerPolicy.isCaptureSuspended || self.wakeDebounceWorkItem != nil {
                         channel.capturePausedForSystemState = true
                     } else {
                         channel.capturePausedForSystemState = false
@@ -819,7 +819,7 @@ extension AppController {
                     dynamicRangeRaw: channel.pendingColorProfileDynamicRangeRaw
                 )
             }
-            if channel.captureWanted && videoEnabled && !powerPolicy.isCaptureSuspended && channel.capture == nil &&
+            if channel.captureWanted && videoEnabled && !powerPolicy.isCaptureSuspended && wakeDebounceWorkItem == nil && channel.capture == nil &&
                !channel.captureStarting && channel.captureRecoveryTask == nil &&
                channel.captureError == nil && fatalError == nil && cachedScreenPermission &&
                (autoVirtualDisplay || channel.workMode == 3 || channel.displaySession != nil || !displayChoices().isEmpty) {

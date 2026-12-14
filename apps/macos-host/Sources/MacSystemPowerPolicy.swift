@@ -68,6 +68,7 @@ struct MacSystemPowerPolicy: Equatable {
             sessionInactive = true
         case .sessionDidBecomeActive:
             sessionInactive = false
+            screenLocked = false
         case .screensDidSleep:
             displaysSleeping = true
         case .screensDidWake:

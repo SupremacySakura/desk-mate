@@ -135,7 +135,7 @@ extension AppController {
     }
 
     func syncDockVisibility() {
-        let mainVisible = window?.isVisible ?? false
+        let mainVisible = (window?.isVisible ?? false) || (window?.isMiniaturized ?? false)
         let desired = DockVisibilityPolicy.desiredPolicy(
             mainWindowVisible: mainVisible,
             activeModalCount: activeModalCount,
@@ -284,6 +284,7 @@ extension AppController {
 
     func prepareForAppUpdateExit() async {
         let state = await MainActor.run { () -> ([DeviceChannel], UInt?) in
+            self.preparedForAppUpdateExit = true
             self.terminationPending = true
             self.powerKeepAlive.release()
             self.removeStatusItem()
