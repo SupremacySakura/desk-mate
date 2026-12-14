@@ -39,6 +39,7 @@ DISPLAY_TOPOLOGY_TEST := $(OBJ_DIR)/display-topology-test
 VIRTUAL_MIC_INSTALL_TEST := $(OBJ_DIR)/virtual-mic-install-test
 IDLE_FRAME_PACER_TEST := $(OBJ_DIR)/idle-frame-pacer-test
 HDR10_PIPELINE_TEST := $(OBJ_DIR)/hdr10-pipeline-test
+DOCK_POWER_POLICY_TEST := $(OBJ_DIR)/dock-power-policy-test
 
 SWIFT_SOURCES := $(wildcard $(ROOT)/Sources/*.swift)
 BRIDGE_HEADER := $(ROOT)/Sources/include/DeskMateBridge.h
@@ -290,7 +291,10 @@ $(HDR10_PIPELINE_TEST): $(ROOT)/tests/hdr10_pipeline_test.swift $(ROOT)/Sources/
 		"$(ROOT)/Sources/CapturePipeline.swift" \
 		"$(OBJC_OBJECT)" "$<"
 
-test: app $(USB_BYTE_IO_TEST) $(TRACKPAD_KEYBOARD_TEST) $(PEN_INPUT_TEST) $(MAIN_MENU_TEST) $(DISPLAY_TOPOLOGY_TEST) $(VIRTUAL_MIC_INSTALL_TEST) $(IDLE_FRAME_PACER_TEST) $(HDR10_PIPELINE_TEST)
+$(DOCK_POWER_POLICY_TEST): $(ROOT)/tests/dock_power_policy_test.swift $(ROOT)/Sources/DockVisibilityPolicy.swift $(ROOT)/Sources/MacSystemPowerPolicy.swift | $(OBJ_DIR)
+	@$(SWIFTC) -sdk "$(SDK)" -target "$(SWIFT_TARGET)" -swift-version 5 -parse-as-library $^ -o "$@"
+
+test: app $(USB_BYTE_IO_TEST) $(TRACKPAD_KEYBOARD_TEST) $(PEN_INPUT_TEST) $(MAIN_MENU_TEST) $(DISPLAY_TOPOLOGY_TEST) $(VIRTUAL_MIC_INSTALL_TEST) $(IDLE_FRAME_PACER_TEST) $(HDR10_PIPELINE_TEST) $(DOCK_POWER_POLICY_TEST)
 	@EXPECTED_ARCH="$(ARCH)" bash "$(ROOT)/tests/contract.sh" "$(APP)"
 	@"$(USB_BYTE_IO_TEST)"
 	@"$(TRACKPAD_KEYBOARD_TEST)"
@@ -300,6 +304,7 @@ test: app $(USB_BYTE_IO_TEST) $(TRACKPAD_KEYBOARD_TEST) $(PEN_INPUT_TEST) $(MAIN
 	@"$(VIRTUAL_MIC_INSTALL_TEST)"
 	@"$(IDLE_FRAME_PACER_TEST)"
 	@"$(HDR10_PIPELINE_TEST)"
+	@"$(DOCK_POWER_POLICY_TEST)"
 
 list-displays: app
 	@"$(BIN)" --list-displays

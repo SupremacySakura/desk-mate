@@ -105,9 +105,15 @@ enum CLI {
     """
 }
 
-final class AppController: NSObject, NSApplicationDelegate {
+final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let options: HostOptions
-    private var terminationPending = false
+    var terminationPending = false
+    var preparedForAppUpdateExit = false
+    var activeModalCount = 0
+    var statusItem: NSStatusItem?
+    var statusSummaryMenuItem: NSMenuItem?
+    var statusServiceToggleMenuItem: NSMenuItem?
+    var lastStatusSummaryTitle = ""
     var window: NSWindow?
     let windowModel = HostWindowModel()
     var selectedSource: UInt32?
@@ -164,7 +170,13 @@ final class AppController: NSObject, NSApplicationDelegate {
     var layoutVerifyWorkItem: DispatchWorkItem?
     var suppressExternalLayoutCaptureUntil: TimeInterval = 0
     var clipboardToastDismissWorkItem: DispatchWorkItem?
-    var systemSleeping = false
+    var powerPolicy = MacSystemPowerPolicy()
+    let powerKeepAlive = PowerKeepAliveController()
+    var pendingWakeFromSystemSleep = false
+    var systemSleeping: Bool {
+        get { powerPolicy.systemSleeping }
+        set { powerPolicy.systemSleeping = newValue }
+    }
     var activityToken: NSObjectProtocol?
     var lastRawSnapshot = "{\"activeLinkCount\":0,\"links\":[],\"state\":\"starting\"}"
     var latestSnapshot: BridgeSnapshot?
@@ -240,6 +252,7 @@ final class AppController: NSObject, NSApplicationDelegate {
         NSApp.setActivationPolicy(.regular)
         MainMenu.install()
         startupStatus = startupManager.currentStatus()
+        installStatusItem()
         installWindow()
         NSApp.activate(ignoringOtherApps: true)
 
@@ -291,6 +304,23 @@ final class AppController: NSObject, NSApplicationDelegate {
     func applicationShouldHandleReopen(_: NSApplication, hasVisibleWindows _: Bool) -> Bool {
         showWindow()
         return false
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        false
+    }
+
+    func syncPowerKeepAlive() {
+        let hasActiveLinks = !channels.isEmpty
+        let isDryRunActive = options.dryRun && dryRunChannel != nil && serviceRunning
+        let shouldPrevent = MacSystemPowerPolicy.shouldPreventIdleSystemSleep(
+            serviceRunning: serviceRunning,
+            hasActiveLinks: hasActiveLinks,
+            isDryRunActive: isDryRunActive,
+            systemSleeping: powerPolicy.systemSleeping,
+            terminationPending: terminationPending
+        )
+        powerKeepAlive.update(shouldPreventSleep: shouldPrevent)
     }
 
     func refreshPermissions(force: Bool = false) {
@@ -358,11 +388,32 @@ final class AppController: NSObject, NSApplicationDelegate {
     func observeSystemEvents() {
         let workspace = NSWorkspace.shared.notificationCenter
         workspace.addObserver(
+            forName: NSWorkspace.sessionDidResignActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.handlePowerEvent(.sessionDidResignActive)
+        }
+        workspace.addObserver(
+            forName: NSWorkspace.sessionDidBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.handlePowerEvent(.sessionDidBecomeActive)
+        }
+        workspace.addObserver(
+            forName: NSWorkspace.screensDidSleepNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.handlePowerEvent(.screensDidSleep)
+        }
+        workspace.addObserver(
             forName: NSWorkspace.screensDidWakeNotification,
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            self?.handleDisplayWakeOrUnlock(source: "screensDidWake")
+            self?.handlePowerEvent(.screensDidWake)
         }
         workspace.addObserver(
             forName: NSWorkspace.willSleepNotification,
@@ -376,39 +427,192 @@ final class AppController: NSObject, NSApplicationDelegate {
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            self?.handleDisplayWakeOrUnlock(source: "didWake")
+            self?.handlePowerEvent(.didWake)
         }
 
         let distributed = DistributedNotificationCenter.default()
+        distributed.addObserver(
+            forName: NSNotification.Name("com.apple.screenIsLocked"),
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.handlePowerEvent(.screenIsLocked)
+        }
         distributed.addObserver(
             forName: NSNotification.Name("com.apple.screenIsUnlocked"),
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            self?.handleDisplayWakeOrUnlock(source: "screenIsUnlocked")
+            self?.handlePowerEvent(.screenIsUnlocked)
         }
     }
 
-    func handleDisplayWakeOrUnlock(source: String) {
-        NSLog("DeskMate: system wake/unlock event (%@), scheduling debounced recovery", source)
-        wakeDebounceWorkItem?.cancel()
-        let work = DispatchWorkItem { [weak self] in
-            self?.performDebouncedWakeRecovery(source: source)
+    func handlePowerEvent(_ source: MacPowerEventSource) {
+        let transition = powerPolicy.apply(source)
+        syncPowerKeepAlive()
+
+        switch source {
+        case .screenIsLocked, .sessionDidResignActive:
+            NSLog("DeskMate: system lock/session event (%@), suspended=%d inputBlocked=%d clipboardBlocked=%d",
+                  source.rawValue,
+                  powerPolicy.isCaptureSuspended ? 1 : 0,
+                  powerPolicy.isInputBlocked ? 1 : 0,
+                  powerPolicy.isClipboardBlocked ? 1 : 0)
+            // One-shot input reset prevents stuck modifier/touch states when locking via hotkey,
+            // while keeping live lock-screen SCStream capture and USB links active while displays are awake.
+            for channel in allActiveChannelsSorted() {
+                channel.inputEngine.reset(displayBounds: channel.displaySession?.bounds())
+            }
+            syncMomentumTimer()
+            syncClipboardSyncCoordinator()
+            if powerPolicy.isCaptureSuspended {
+                wakeDebounceWorkItem?.cancel()
+                wakeDebounceWorkItem = nil
+                for channel in allActiveChannelsSorted() {
+                    channel.captureRecoveryTask?.cancel()
+                    channel.captureRecoveryTask = nil
+                    channel.captureRetryCount = 0
+                    channel.captureError = nil
+                    if channel.captureWanted && videoEnabled && !channel.removedFromBridge {
+                        channel.capturePausedForSystemState = true
+                    }
+                    if channel.capture != nil {
+                        stopCapture(for: channel, destroyAutoDisplay: false)
+                    }
+                }
+            }
+            syncWindow()
+
+        case .screensDidSleep:
+            NSLog("DeskMate: system display sleep event (%@), suspended=%d inputBlocked=%d clipboardBlocked=%d",
+                  source.rawValue,
+                  powerPolicy.isCaptureSuspended ? 1 : 0,
+                  powerPolicy.isInputBlocked ? 1 : 0,
+                  powerPolicy.isClipboardBlocked ? 1 : 0)
+            wakeDebounceWorkItem?.cancel()
+            wakeDebounceWorkItem = nil
+            for channel in allActiveChannelsSorted() {
+                channel.inputEngine.reset(displayBounds: channel.displaySession?.bounds())
+            }
+            syncMomentumTimer()
+            syncClipboardSyncCoordinator()
+            if powerPolicy.isCaptureSuspended {
+                for channel in allActiveChannelsSorted() {
+                    channel.captureRecoveryTask?.cancel()
+                    channel.captureRecoveryTask = nil
+                    channel.captureRetryCount = 0
+                    channel.captureError = nil
+                    if channel.captureWanted && videoEnabled && !channel.removedFromBridge {
+                        channel.capturePausedForSystemState = true
+                    }
+                    if channel.capture != nil {
+                        stopCapture(for: channel, destroyAutoDisplay: false)
+                    }
+                }
+            }
+            syncWindow()
+
+        case .screensDidWake, .didWake:
+            if transition.wasSystemSleeping || source == .didWake {
+                pendingWakeFromSystemSleep = true
+            }
+            let effectiveWasSystemSleeping = pendingWakeFromSystemSleep
+            let delay = MacSystemPowerPolicy.wakeRecoveryDebounceSeconds(
+                wasSystemSleeping: effectiveWasSystemSleeping,
+                source: source
+            )
+            NSLog("DeskMate: system wake event (%@), scheduling debounced recovery in %.2fs (wasSleep=%d locked=%d suspended=%d)",
+                  source.rawValue, delay, effectiveWasSystemSleeping ? 1 : 0,
+                  powerPolicy.screenLocked ? 1 : 0, powerPolicy.isCaptureSuspended ? 1 : 0)
+            wakeDebounceWorkItem?.cancel()
+            let work = DispatchWorkItem { [weak self] in
+                self?.performDebouncedWakeRecovery(source: source, wasSystemSleeping: effectiveWasSystemSleeping)
+            }
+            wakeDebounceWorkItem = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+
+        case .screenIsUnlocked, .sessionDidBecomeActive:
+            syncClipboardSyncCoordinator()
+            let effectiveWasSystemSleeping = pendingWakeFromSystemSleep
+            let hasMissingCapture = allActiveChannelsSorted().contains {
+                $0.captureWanted && videoEnabled && !$0.removedFromBridge && $0.capture == nil
+            }
+            let hasActiveStreamingLinks = channels.values.contains {
+                $0.bridgeState == "streaming" && !$0.removedFromBridge
+            }
+            let hadPassiveDisconnect = !(latestSnapshot?.passivelyDisconnectedIds?.isEmpty ?? true)
+            let needsRecovery = effectiveWasSystemSleeping || hasMissingCapture || !hasActiveStreamingLinks || hadPassiveDisconnect
+
+            if needsRecovery {
+                guard !powerPolicy.isCaptureSuspended || effectiveWasSystemSleeping else {
+                    NSLog("DeskMate: ignoring %@ recovery while displays still sleeping", source.rawValue)
+                    syncWindow()
+                    return
+                }
+                let delay = MacSystemPowerPolicy.wakeRecoveryDebounceSeconds(
+                    wasSystemSleeping: effectiveWasSystemSleeping,
+                    source: source
+                )
+                NSLog("DeskMate: system unlock event (%@), scheduling debounced recovery in %.2fs (wasSleep=%d missingCapture=%d)",
+                      source.rawValue, delay, effectiveWasSystemSleeping ? 1 : 0, hasMissingCapture ? 1 : 0)
+                wakeDebounceWorkItem?.cancel()
+                let work = DispatchWorkItem { [weak self] in
+                    self?.performDebouncedWakeRecovery(source: source, wasSystemSleeping: effectiveWasSystemSleeping)
+                }
+                wakeDebounceWorkItem = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+            } else {
+                NSLog("DeskMate: system unlock event (%@), capture remained live; refreshing keyframes without pipeline restart",
+                      source.rawValue)
+                for channel in allActiveChannelsSorted() {
+                    channel.capture?.requestKeyframe()
+                }
+                syncWindow()
+            }
+
+        case .willSleep:
+            handleSystemEvent(DM_HOST_EVENT_WILL_SLEEP)
         }
-        wakeDebounceWorkItem = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: work)
     }
 
-    private func performDebouncedWakeRecovery(source: String) {
+    private func performDebouncedWakeRecovery(source: MacPowerEventSource, wasSystemSleeping: Bool) {
         wakeDebounceWorkItem = nil
-        systemSleeping = false
-        NSLog("DeskMate: running debounced system wake recovery (%@)", source)
+        let effectiveWasSystemSleeping = wasSystemSleeping || pendingWakeFromSystemSleep
+        pendingWakeFromSystemSleep = false
 
-        if let bridge, serviceRunning {
+        let hasActiveStreamingLinks = channels.values.contains {
+            $0.bridgeState == "streaming" && !$0.removedFromBridge
+        }
+        let hadPassiveDisconnect = !(latestSnapshot?.passivelyDisconnectedIds?.isEmpty ?? true)
+        let shouldWakeBridge = MacSystemPowerPolicy.shouldInvokeBridgeSystemWake(
+            source: source,
+            wasSystemSleeping: effectiveWasSystemSleeping,
+            hasActiveStreamingLinks: hasActiveStreamingLinks,
+            hadPassiveDisconnect: hadPassiveDisconnect
+        )
+
+        NSLog("DeskMate: running debounced system wake recovery (%@, wasSleep=%d, locked=%d, suspended=%d, wakeBridge=%d)",
+              source.rawValue, effectiveWasSystemSleeping ? 1 : 0,
+              powerPolicy.screenLocked ? 1 : 0,
+              powerPolicy.isCaptureSuspended ? 1 : 0, shouldWakeBridge ? 1 : 0)
+
+        if shouldWakeBridge, let bridge, serviceRunning {
             dm_bridge_handle_system_wake(bridge)
         }
-        Task { @MainActor in
-            await self.rearrangeAllVirtualDisplays()
+
+        // Skip capture recovery only if displays or the system are still asleep.
+        // When awake on the lock screen (displaysSleeping == false && systemSleeping == false),
+        // resume SCStream immediately so single-display users can see and unlock macOS.
+        guard !powerPolicy.isCaptureSuspended else {
+            syncPowerKeepAlive()
+            syncWindow()
+            return
+        }
+
+        if !powerPolicy.shouldSuppressExternalLayoutChanges {
+            Task { @MainActor in
+                await self.rearrangeAllVirtualDisplays()
+            }
         }
         for channel in allActiveChannelsSorted() {
             if let preferredScale = (!channel.deviceID.isEmpty ? pairedStore.preferredScalePreset(for: channel.deviceID) : nil),
@@ -419,6 +623,7 @@ final class AppController: NSObject, NSApplicationDelegate {
                     Task { @MainActor in self.setScalePreset(preferredScale, for: linkID) }
                 }
             }
+            channel.capturePausedForSystemState = false
             guard channel.captureWanted, videoEnabled, !channel.removedFromBridge else { continue }
             if let capture = channel.capture {
                 capture.requestKeyframe()
@@ -432,6 +637,8 @@ final class AppController: NSObject, NSApplicationDelegate {
                 }
             }
         }
+        syncClipboardSyncCoordinator()
+        syncPowerKeepAlive()
         syncWindow()
     }
 
@@ -439,8 +646,14 @@ final class AppController: NSObject, NSApplicationDelegate {
         if event == DM_HOST_EVENT_WILL_SLEEP {
             wakeDebounceWorkItem?.cancel()
             wakeDebounceWorkItem = nil
-            systemSleeping = true
+            pendingWakeFromSystemSleep = false
+            _ = powerPolicy.apply(.willSleep)
+            syncPowerKeepAlive()
             syncClipboardSyncCoordinator()
+            for channel in allActiveChannelsSorted() {
+                channel.inputEngine.reset(displayBounds: channel.displaySession?.bounds())
+            }
+            syncMomentumTimer()
         }
         guard let bridge else { return }
         let status = dm_bridge_host_event(bridge, Int32(event))
@@ -449,23 +662,32 @@ final class AppController: NSObject, NSApplicationDelegate {
         }
         if event == DM_HOST_EVENT_WILL_SLEEP {
             stopAudioCapture()
-        ClipboardSyncCoordinator.shared.stop()
-        clipboardToastDismissWorkItem?.cancel()
-        clipboardToastDismissWorkItem = nil
+            ClipboardSyncCoordinator.shared.stop()
+            clipboardToastDismissWorkItem?.cancel()
+            clipboardToastDismissWorkItem = nil
             for channel in channels.values {
                 channel.captureWanted = false
+                channel.capturePausedForSystemState = false
                 stopCapture(for: channel, destroyAutoDisplay: true, immediate: true)
             }
             if let dryRunChannel {
                 dryRunChannel.captureWanted = false
+                dryRunChannel.capturePausedForSystemState = false
                 stopCapture(for: dryRunChannel, destroyAutoDisplay: true, immediate: true)
             }
         }
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if preparedForAppUpdateExit {
+            return .terminateNow
+        }
         guard !terminationPending else { return .terminateLater }
         terminationPending = true
+        syncPowerKeepAlive()
+        powerKeepAlive.release()
+        wakeDebounceWorkItem?.cancel()
+        wakeDebounceWorkItem = nil
         stopAudioCapture()
         ClipboardSyncCoordinator.shared.stop()
         clipboardToastDismissWorkItem?.cancel()
@@ -518,6 +740,8 @@ final class AppController: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        powerKeepAlive.release()
+        removeStatusItem()
         ClipboardSyncCoordinator.shared.stop()
         let allChannels = Array(channels.values) + (dryRunChannel.map { [$0] } ?? [])
         for channel in allChannels {

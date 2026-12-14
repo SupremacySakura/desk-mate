@@ -619,6 +619,7 @@ extension AppController {
         if windowModel.state != view {
             windowModel.state = view
         }
+        syncStatusBarMenu()
     }
 
     func createBridge() {
@@ -710,8 +711,14 @@ extension AppController {
                     channel.captureRetryCount = 0
                     channel.captureError = nil
                     self.fatalError = nil
-                    Task { await self.startCaptureIfNeeded(for: channel) }
+                    if self.powerPolicy.isCaptureSuspended || self.wakeDebounceWorkItem != nil {
+                        channel.capturePausedForSystemState = true
+                    } else {
+                        channel.capturePausedForSystemState = false
+                        Task { await self.startCaptureIfNeeded(for: channel) }
+                    }
                 } else {
+                    channel.capturePausedForSystemState = false
                     let activeMode = self.bridge.map { dm_bridge_link_work_mode($0, linkID) } ?? channel.workMode
                     let isDrawingTabletMode = (activeMode == 4)
                     let isKeyboardTrackpadMode = !isDrawingTabletMode && ((activeMode == 2) || channel.inputWanted)
@@ -720,6 +727,7 @@ extension AppController {
                     self.stopCapture(for: channel, destroyAutoDisplay: !isKeyboardTrackpadMode, immediate: isDrawingTabletMode)
                 }
             }
+            self.syncPowerKeepAlive()
             self.syncWindow()
         }
     }
@@ -737,8 +745,9 @@ extension AppController {
 
     func pollKeyframeRequest() {
         let now = ProcessInfo.processInfo.systemUptime
+        let inputAllowed = allowInput && cachedInputPermission && !powerPolicy.isInputBlocked
         for channel in channels.values {
-            if channel.inputWanted && allowInput && cachedInputPermission {
+            if channel.inputWanted && inputAllowed {
                 let bounds = targetBoundsForPen(channel: channel, isDrawingTabletSurface: channel.workMode == 4)
                 channel.inputEngine.tick(displayBounds: bounds)
             }
@@ -763,7 +772,7 @@ extension AppController {
     }
 
     func syncMomentumTimer() {
-        let anyMomentum = channels.values.contains {
+        let anyMomentum = !powerPolicy.isInputBlocked && channels.values.contains {
             $0.inputWanted && allowInput && cachedInputPermission && $0.inputEngine.hasActiveMomentum
         }
         if anyMomentum {
@@ -772,9 +781,11 @@ extension AppController {
                 timer.schedule(deadline: .now() + .milliseconds(8), repeating: .milliseconds(8), leeway: .milliseconds(1))
                 timer.setEventHandler { [weak self] in
                     guard let self else { return }
-                    for channel in self.channels.values where channel.inputWanted && self.allowInput && self.cachedInputPermission {
-                        let bounds = self.targetBoundsForPen(channel: channel, isDrawingTabletSurface: channel.workMode == 4)
-                        channel.inputEngine.tick(displayBounds: bounds)
+                    if !self.powerPolicy.isInputBlocked {
+                        for channel in self.channels.values where channel.inputWanted && self.allowInput && self.cachedInputPermission {
+                            let bounds = self.targetBoundsForPen(channel: channel, isDrawingTabletSurface: channel.workMode == 4)
+                            channel.inputEngine.tick(displayBounds: bounds)
+                        }
                     }
                     self.syncMomentumTimer()
                 }
@@ -808,7 +819,7 @@ extension AppController {
                     dynamicRangeRaw: channel.pendingColorProfileDynamicRangeRaw
                 )
             }
-            if channel.captureWanted && videoEnabled && channel.capture == nil &&
+            if channel.captureWanted && videoEnabled && !powerPolicy.isCaptureSuspended && wakeDebounceWorkItem == nil && channel.capture == nil &&
                !channel.captureStarting && channel.captureRecoveryTask == nil &&
                channel.captureError == nil && fatalError == nil && cachedScreenPermission &&
                (autoVirtualDisplay || channel.workMode == 3 || channel.displaySession != nil || !displayChoices().isEmpty) {
@@ -853,6 +864,7 @@ extension AppController {
             updateLiveMetrics(for: channel)
         }
         syncAudioCapture()
+        syncPowerKeepAlive()
         syncWindow()
         reportProgress()
     }
@@ -950,7 +962,10 @@ extension AppController {
 
     func drainInput(_ bridge: OpaquePointer, for channel: DeviceChannel) {
         channel.inputEngine.isDrawingTabletMode = (channel.workMode == 4)
-        let canInject = channel.inputWanted && allowInput && cachedInputPermission
+        let canInject = channel.inputWanted && allowInput && cachedInputPermission && !powerPolicy.isInputBlocked
+        let shouldWakeDisplayOnInput = !canInject && channel.inputWanted && allowInput &&
+            powerPolicy.displaysSleeping && !powerPolicy.systemSleeping
+        var wokeDisplay = false
         var buffer = [DMInputEvent](repeating: DMInputEvent(), count: 32)
         while true {
             let count = buffer.withUnsafeMutableBufferPointer { pointer -> Int32 in
@@ -976,6 +991,10 @@ extension AppController {
                 }
                 syncMomentumTimer()
             } else {
+                if shouldWakeDisplayOnInput && !wokeDisplay {
+                    wokeDisplay = true
+                    powerKeepAlive.declareUserActivityToWakeDisplay()
+                }
                 let now = ProcessInfo.processInfo.systemUptime
                 if (now - channel.lastBlockedInputLogTime) >= 2.0 {
                     channel.lastBlockedInputLogTime = now
@@ -1001,6 +1020,9 @@ extension AppController {
                     let bounds = targetBoundsForPen(channel: channel, isDrawingTabletSurface: event.isDrawingTabletSurface)
                     _ = channel.inputEngine.processPen(event, displayBounds: bounds)
                 }
+            } else if shouldWakeDisplayOnInput && !wokeDisplay {
+                wokeDisplay = true
+                powerKeepAlive.declareUserActivityToWakeDisplay()
             }
             if penCount < Int32(penBuffer.count) { break }
         }

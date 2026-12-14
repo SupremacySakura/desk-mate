@@ -2,7 +2,160 @@ import AppKit
 import Foundation
 import SwiftUI
 
+extension DockActivationPolicy {
+    var nsActivationPolicy: NSApplication.ActivationPolicy {
+        switch self {
+        case .regular:
+            return .regular
+        case .accessory:
+            return .accessory
+        }
+    }
+}
+
 extension AppController {
+    func installStatusItem() {
+        guard statusItem == nil else { return }
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        if let button = item.button {
+            button.image = Self.makeStatusBarIcon()
+            button.toolTip = "桌伴副屏"
+        }
+
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+
+        let summaryItem = NSMenuItem(title: "服务运行中 · 等待 USB 连接", action: nil, keyEquivalent: "")
+        summaryItem.isEnabled = false
+        menu.addItem(summaryItem)
+
+        let openItem = NSMenuItem(title: "打开主界面", action: #selector(showWindow), keyEquivalent: "")
+        openItem.target = self
+        openItem.isEnabled = true
+        menu.addItem(openItem)
+
+        menu.addItem(.separator())
+
+        let toggleServiceItem = NSMenuItem(
+            title: serviceRunning ? "停止服务" : "启动服务",
+            action: #selector(toggleServiceFromStatusBar(_:)),
+            keyEquivalent: ""
+        )
+        toggleServiceItem.target = self
+        toggleServiceItem.isEnabled = !serviceTransitioning && !options.dryRun
+        menu.addItem(toggleServiceItem)
+
+        let settingsItem = NSMenuItem(title: "设置…", action: #selector(showSettings(_:)), keyEquivalent: "")
+        settingsItem.target = self
+        settingsItem.isEnabled = true
+        menu.addItem(settingsItem)
+
+        let updateItem = NSMenuItem(title: "检查更新…", action: #selector(checkForUpdates(_:)), keyEquivalent: "")
+        updateItem.target = self
+        updateItem.isEnabled = true
+        menu.addItem(updateItem)
+
+        menu.addItem(.separator())
+
+        let quitItem = NSMenuItem(
+            title: "退出桌伴副屏",
+            action: #selector(NSApplication.terminate(_:)),
+            keyEquivalent: "q"
+        )
+        quitItem.keyEquivalentModifierMask = .command
+        quitItem.target = NSApp
+        quitItem.isEnabled = true
+        menu.addItem(quitItem)
+
+        item.menu = menu
+        self.statusItem = item
+        self.statusSummaryMenuItem = summaryItem
+        self.statusServiceToggleMenuItem = toggleServiceItem
+        self.lastStatusSummaryTitle = summaryItem.title
+        syncStatusBarMenu()
+    }
+
+    private static func makeStatusBarIcon() -> NSImage? {
+        if let url = Bundle.main.url(forResource: "display", withExtension: "svg", subdirectory: "icons"),
+           let image = NSImage(contentsOf: url) {
+            image.size = NSSize(width: 18, height: 18)
+            image.isTemplate = true
+            return image
+        }
+        if let fallback = NSImage(systemSymbolName: "display", accessibilityDescription: "桌伴副屏") {
+            fallback.isTemplate = true
+            return fallback
+        }
+        return nil
+    }
+
+    func syncStatusBarMenu() {
+        guard statusItem != nil else { return }
+
+        let summaryTitle: String
+        if options.dryRun {
+            summaryTitle = "本机采集测试中"
+        } else if !serviceRunning {
+            summaryTitle = "服务已停止"
+        } else if !channels.isEmpty {
+            summaryTitle = "服务运行中 · 已连接 \(channels.count) 台设备"
+        } else {
+            summaryTitle = "服务运行中 · 等待 USB 连接"
+        }
+
+        if summaryTitle != lastStatusSummaryTitle {
+            statusSummaryMenuItem?.title = summaryTitle
+            lastStatusSummaryTitle = summaryTitle
+        }
+
+        if let toggleItem = statusServiceToggleMenuItem {
+            let desiredTitle = serviceRunning ? "停止服务" : "启动服务"
+            if toggleItem.title != desiredTitle {
+                toggleItem.title = desiredTitle
+            }
+            let desiredEnabled = !serviceTransitioning && !options.dryRun
+            if toggleItem.isEnabled != desiredEnabled {
+                toggleItem.isEnabled = desiredEnabled
+            }
+        }
+    }
+
+    func removeStatusItem() {
+        guard let item = statusItem else { return }
+        NSStatusBar.system.removeStatusItem(item)
+        statusItem = nil
+        statusSummaryMenuItem = nil
+        statusServiceToggleMenuItem = nil
+        lastStatusSummaryTitle = ""
+    }
+
+    @objc func toggleServiceFromStatusBar(_ sender: Any?) {
+        guard !serviceTransitioning, !options.dryRun else { return }
+        setServiceRunning(!serviceRunning)
+    }
+
+    func syncDockVisibility() {
+        let mainVisible = (window?.isVisible ?? false) || (window?.isMiniaturized ?? false)
+        let desired = DockVisibilityPolicy.desiredPolicy(
+            mainWindowVisible: mainVisible,
+            activeModalCount: activeModalCount,
+            terminationPending: terminationPending
+        )
+        let targetNS = desired.nsActivationPolicy
+        guard NSApp.activationPolicy() != targetNS else { return }
+        NSApp.setActivationPolicy(targetNS)
+        if desired == .regular {
+            MainMenu.install()
+        }
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        guard let closing = notification.object as? NSWindow, closing === window else { return }
+        DispatchQueue.main.async { [weak self] in
+            self?.syncDockVisibility()
+        }
+    }
+
     @objc func copyStatus() {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(windowModel.state.diagnostic, forType: .string)
@@ -10,11 +163,23 @@ extension AppController {
 
     @objc func showWindow() {
         guard let window else { return }
+        if NSApp.activationPolicy() != .regular {
+            NSApp.setActivationPolicy(.regular)
+            MainMenu.install()
+        }
         if window.isMiniaturized {
             window.deminiaturize(nil)
         }
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+        DispatchQueue.main.async { [weak self] in
+            guard let self, let window = self.window else { return }
+            if window.isMiniaturized {
+                window.deminiaturize(nil)
+            }
+            window.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+        }
     }
 
     @objc func showSettings(_ sender: Any?) {
@@ -49,6 +214,7 @@ extension AppController {
         }
         window.contentMinSize = NSSize(width: 900, height: 560)
         window.isReleasedWhenClosed = false
+        window.delegate = self
         window.center()
 
         window.contentView = NSHostingView(rootView: HostWindow(
@@ -118,10 +284,16 @@ extension AppController {
 
     func prepareForAppUpdateExit() async {
         let state = await MainActor.run { () -> ([DeviceChannel], UInt?) in
+            self.preparedForAppUpdateExit = true
+            self.terminationPending = true
+            self.powerKeepAlive.release()
+            self.removeStatusItem()
             self.stopAudioCapture()
             ClipboardSyncCoordinator.shared.stop()
             self.clipboardToastDismissWorkItem?.cancel()
             self.clipboardToastDismissWorkItem = nil
+            self.wakeDebounceWorkItem?.cancel()
+            self.wakeDebounceWorkItem = nil
             self.timer?.invalidate()
             self.timer = nil
             self.keyframeTimer?.invalidate()
@@ -138,6 +310,7 @@ extension AppController {
             for channel in activeChannels {
                 channel.removedFromBridge = true
                 channel.captureWanted = false
+                channel.capturePausedForSystemState = false
                 channel.inputWanted = false
                 channel.destroyDisplayTask?.cancel()
                 channel.destroyDisplayTask = nil
