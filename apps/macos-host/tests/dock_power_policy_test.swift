@@ -81,14 +81,17 @@ struct DockPowerPolicyTests {
         var policy = MacSystemPowerPolicy()
         expect(!policy.isCaptureSuspended, "initial state does not suspend capture")
         expect(!policy.isInputBlocked, "initial state does not block input")
+        expect(!policy.isClipboardBlocked, "initial state does not block clipboard")
         expect(!policy.shouldSuppressExternalLayoutChanges, "initial state allows external layout changes")
 
-        // 1. User locks screen
+        // 1. User locks screen (display still awake): live lock-screen capture & input stay active
         let lockT = policy.apply(.screenIsLocked)
-        expect(lockT.enteredCaptureSuspension, "locking screen enters capture suspension")
-        expect(lockT.enteredInputBlock, "locking screen enters input block")
-        expect(policy.isCaptureSuspended, "locked screen suspends capture")
-        expect(policy.isInputBlocked, "locked screen blocks input")
+        expect(lockT.enteredLockOrSessionInactive, "locking screen enters lock/session-inactive state")
+        expect(!lockT.enteredCaptureSuspension, "locking screen with awake display does not suspend capture")
+        expect(!lockT.enteredInputBlock, "locking screen with awake display does not block continuous input")
+        expect(!policy.isCaptureSuspended, "locked screen with awake display keeps capture running")
+        expect(!policy.isInputBlocked, "locked screen with awake display keeps input unblocked for single-screen unlock")
+        expect(policy.isClipboardBlocked, "locked screen blocks clipboard sync")
         expect(policy.shouldSuppressExternalLayoutChanges, "locked screen suppresses external layout changes")
         expect(
             !MacSystemPowerPolicy.shouldInvokeBridgeSystemWake(
@@ -100,22 +103,34 @@ struct DockPowerPolicyTests {
             "lock event must not invoke bridge system wake"
         )
 
+        // 1b. Session resigns active while locked (display still awake)
+        let resignT = policy.apply(.sessionDidResignActive)
+        expect(!resignT.enteredLockOrSessionInactive, "already locked before sessionDidResignActive")
+        expect(!policy.isCaptureSuspended, "lock + session resign with awake display keeps capture running")
+        expect(!policy.isInputBlocked, "lock + session resign with awake display keeps input unblocked")
+        expect(policy.isClipboardBlocked, "lock + session resign keeps clipboard blocked")
+        expect(policy.shouldSuppressExternalLayoutChanges, "lock + session resign suppresses layout changes")
+
         // 2. Display turns off while locked
         let sleepDispT = policy.apply(.screensDidSleep)
-        expect(!sleepDispT.enteredCaptureSuspension, "already suspended before display sleep")
+        expect(sleepDispT.enteredCaptureSuspension, "display sleep enters capture suspension")
+        expect(sleepDispT.enteredInputBlock, "display sleep enters input block")
         expect(policy.displaysSleeping, "displaysSleeping becomes true")
-        expect(policy.isCaptureSuspended, "display sleep keeps capture suspended")
-        expect(policy.isInputBlocked, "display sleep while locked keeps input blocked")
+        expect(policy.isCaptureSuspended, "display sleep suspends capture")
+        expect(policy.isInputBlocked, "display sleep blocks input")
+        expect(policy.isClipboardBlocked, "display sleep keeps clipboard blocked")
         expect(policy.shouldSuppressExternalLayoutChanges, "display sleep suppresses layout changes")
 
-        // 3. Notification wakes display briefly while still locked
+        // 3. Display wakes while still locked (user taps tablet / presses key / notification)
         let wakeDispT = policy.apply(.screensDidWake)
         expect(!wakeDispT.wasSystemSleeping, "no system sleep occurred")
+        expect(wakeDispT.exitedCaptureSuspension, "screensDidWake exits capture suspension even while locked")
         expect(!policy.displaysSleeping, "displaysSleeping clears on screensDidWake")
         expect(policy.screenLocked, "screen remains locked")
-        expect(policy.isCaptureSuspended, "notification wake while locked keeps capture suspended")
-        expect(policy.isInputBlocked, "notification wake while locked keeps input blocked")
-        expect(policy.shouldSuppressExternalLayoutChanges, "notification wake while locked still suppresses layout changes")
+        expect(!policy.isCaptureSuspended, "screensDidWake resumes live lock-screen capture immediately")
+        expect(!policy.isInputBlocked, "screensDidWake unblocks input so user can type password")
+        expect(policy.isClipboardBlocked, "screensDidWake while locked keeps clipboard blocked")
+        expect(policy.shouldSuppressExternalLayoutChanges, "screensDidWake while locked still suppresses layout changes")
         expect(
             !MacSystemPowerPolicy.shouldInvokeBridgeSystemWake(
                 source: .screensDidWake,
@@ -123,15 +138,25 @@ struct DockPowerPolicyTests {
                 hasActiveStreamingLinks: true,
                 hadPassiveDisconnect: false
             ),
-            "notification wake with healthy streaming link must not invoke bridge system wake"
+            "display wake with healthy streaming link must not invoke bridge system wake"
+        )
+        expect(
+            abs(MacSystemPowerPolicy.wakeRecoveryDebounceSeconds(
+                wasSystemSleeping: false,
+                source: .screensDidWake
+            ) - 0.35) < 0.0001,
+            "display wake onto lock screen uses fast 0.35s recovery debounce"
         )
 
         // 4. User unlocks screen
         let unlockT = policy.apply(.screenIsUnlocked)
         expect(!unlockT.wasSystemSleeping, "unlock after lock-only did not sleep")
-        expect(unlockT.exitedCaptureSuspension, "unlock exits capture suspension")
-        expect(!policy.isCaptureSuspended, "unlock resumes capture")
-        expect(!policy.isInputBlocked, "unlock unblocks input")
+        expect(unlockT.exitedLockOrSessionInactive, "unlock exits lock/session-inactive state")
+        expect(!policy.screenLocked, "unlock clears screenLocked")
+        expect(!policy.sessionInactive, "unlock clears sessionInactive")
+        expect(!policy.isCaptureSuspended, "unlock keeps capture running")
+        expect(!policy.isInputBlocked, "unlock keeps input unblocked")
+        expect(!policy.isClipboardBlocked, "unlock restores clipboard sync")
         expect(!policy.shouldSuppressExternalLayoutChanges, "unlock allows layout changes")
         expect(
             !MacSystemPowerPolicy.shouldInvokeBridgeSystemWake(
@@ -228,10 +253,13 @@ struct DockPowerPolicyTests {
     private static func testSystemSleepWakeOntoLockScreenFlow() {
         var policy = MacSystemPowerPolicy()
         _ = policy.apply(.screenIsLocked)
-        _ = policy.apply(.willSleep)
+        let sleepT = policy.apply(.willSleep)
+        expect(sleepT.enteredCaptureSuspension, "willSleep enters capture suspension")
+        expect(sleepT.enteredInputBlock, "willSleep enters input block")
         expect(policy.systemSleeping, "willSleep sets systemSleeping")
         expect(policy.isCaptureSuspended, "willSleep suspends capture")
         expect(policy.isInputBlocked, "willSleep blocks input")
+        expect(policy.isClipboardBlocked, "willSleep blocks clipboard")
         expect(
             !MacSystemPowerPolicy.shouldPreventIdleSystemSleep(
                 serviceRunning: true,
@@ -246,11 +274,14 @@ struct DockPowerPolicyTests {
         // Lid opens onto lock screen: didWake fires while still locked
         let wakeT = policy.apply(.didWake)
         expect(wakeT.wasSystemSleeping, "didWake reports wasSystemSleeping == true")
+        expect(wakeT.exitedCaptureSuspension, "didWake exits capture suspension onto lock screen")
         expect(!policy.systemSleeping, "didWake clears systemSleeping")
         expect(!policy.displaysSleeping, "didWake clears displaysSleeping")
         expect(policy.screenLocked, "didWake preserves screenLocked until unlock")
-        expect(policy.isCaptureSuspended, "still suspended on lock screen after didWake")
-        expect(policy.isInputBlocked, "still blocks input on lock screen after didWake")
+        expect(!policy.isCaptureSuspended, "didWake resumes live lock-screen capture immediately")
+        expect(!policy.isInputBlocked, "didWake unblocks input on lock screen")
+        expect(policy.isClipboardBlocked, "didWake onto lock screen keeps clipboard blocked")
+        expect(policy.shouldSuppressExternalLayoutChanges, "didWake onto lock screen suppresses layout changes")
         expect(
             MacSystemPowerPolicy.shouldInvokeBridgeSystemWake(
                 source: .didWake,
@@ -270,21 +301,24 @@ struct DockPowerPolicyTests {
 
         // User unlocks after lid-open wake
         let unlockT = policy.apply(.screenIsUnlocked)
-        expect(unlockT.exitedCaptureSuspension, "unlocking after didWake exits capture suspension")
+        expect(unlockT.exitedLockOrSessionInactive, "unlocking after didWake exits lock state")
         expect(!policy.isCaptureSuspended, "capture allowed after unlock")
         expect(!policy.isInputBlocked, "input allowed after unlock")
+        expect(!policy.isClipboardBlocked, "clipboard allowed after unlock")
+        expect(!policy.shouldSuppressExternalLayoutChanges, "layout changes allowed after unlock")
     }
 
     private static func testRapidLockUnlockAndPassiveDisconnectRecovery() {
         var policy = MacSystemPowerPolicy()
-        // Rapid lock -> unlock -> lock -> unlock jitter
+        // Rapid lock -> unlock -> lock -> unlock jitter (without display sleep)
         _ = policy.apply(.screenIsLocked)
         _ = policy.apply(.screenIsUnlocked)
         _ = policy.apply(.screenIsLocked)
-        expect(policy.isCaptureSuspended, "re-locked during jitter stays suspended")
+        expect(!policy.isCaptureSuspended && !policy.isInputBlocked, "re-locked with awake display keeps capture/input live")
+        expect(policy.isClipboardBlocked && policy.shouldSuppressExternalLayoutChanges, "re-locked protects clipboard and layout")
         let finalUnlock = policy.apply(.screenIsUnlocked)
-        expect(finalUnlock.exitedCaptureSuspension, "final unlock clears suspension")
-        expect(!policy.isCaptureSuspended && !policy.isInputBlocked, "final unlock restores normal state")
+        expect(finalUnlock.exitedLockOrSessionInactive, "final unlock clears lock state")
+        expect(!policy.isCaptureSuspended && !policy.isInputBlocked && !policy.isClipboardBlocked, "final unlock restores normal state")
 
         // When no active streaming links exist on wake/unlock, allow bridge system wake
         expect(
@@ -312,13 +346,18 @@ struct DockPowerPolicyTests {
         var policy = MacSystemPowerPolicy()
         let sleepT = policy.apply(.screensDidSleep)
         expect(sleepT.enteredCaptureSuspension, "display sleep suspends capture")
+        expect(sleepT.enteredInputBlock, "display sleep blocks continuous input")
         expect(policy.isCaptureSuspended, "display sleep suspends capture")
-        expect(!policy.isInputBlocked, "display-only sleep without lock does not set input lock flag")
+        expect(policy.isInputBlocked, "display sleep blocks continuous input")
+        expect(policy.isClipboardBlocked, "display sleep blocks clipboard")
         expect(policy.shouldSuppressExternalLayoutChanges, "display sleep suppresses external layout changes")
 
         let wakeT = policy.apply(.screensDidWake)
         expect(wakeT.exitedCaptureSuspension, "screensDidWake resumes capture")
         expect(!policy.isCaptureSuspended, "capture resumed")
+        expect(!policy.isInputBlocked, "input resumed")
+        expect(!policy.isClipboardBlocked, "clipboard resumed")
+        expect(!policy.shouldSuppressExternalLayoutChanges, "layout changes allowed again")
         expect(
             abs(MacSystemPowerPolicy.wakeRecoveryDebounceSeconds(
                 wasSystemSleeping: false,
@@ -331,29 +370,33 @@ struct DockPowerPolicyTests {
     private static func testFastUserSwitchSessionRecovery() {
         var policy = MacSystemPowerPolicy()
         _ = policy.apply(.sessionDidResignActive)
-        expect(policy.isCaptureSuspended, "session resign suspends capture")
-        expect(policy.isInputBlocked, "session resign blocks input")
+        expect(!policy.isCaptureSuspended, "session resign with awake display keeps capture live")
+        expect(!policy.isInputBlocked, "session resign with awake display keeps input unblocked")
+        expect(policy.isClipboardBlocked, "session resign blocks clipboard")
+        expect(policy.shouldSuppressExternalLayoutChanges, "session resign suppresses layout changes")
 
         // Unlock recovers even if sessionDidBecomeActive was missed during fast switching
         _ = policy.apply(.screenIsUnlocked)
         expect(!policy.sessionInactive, "screenIsUnlocked clears stuck sessionInactive")
-        expect(!policy.isCaptureSuspended && !policy.isInputBlocked, "state fully restored")
+        expect(!policy.isClipboardBlocked && !policy.shouldSuppressExternalLayoutChanges, "state fully restored")
 
         // Normal resign -> becomeActive cycle
         _ = policy.apply(.sessionDidResignActive)
         _ = policy.apply(.sessionDidBecomeActive)
-        expect(!policy.isCaptureSuspended && !policy.isInputBlocked, "sessionDidBecomeActive restores state")
+        expect(!policy.isClipboardBlocked && !policy.shouldSuppressExternalLayoutChanges, "sessionDidBecomeActive restores state")
 
         // Lock + resign followed by sessionDidBecomeActive alone (missed screenIsUnlocked)
         _ = policy.apply(.screenIsLocked)
         _ = policy.apply(.sessionDidResignActive)
         expect(policy.screenLocked && policy.sessionInactive, "lock + session resign sets both flags")
-        expect(policy.isCaptureSuspended && policy.isInputBlocked, "lock + session resign suspends capture and blocks input")
+        expect(policy.isClipboardBlocked && policy.shouldSuppressExternalLayoutChanges, "lock + session resign protects clipboard and layout")
         _ = policy.apply(.sessionDidBecomeActive)
         expect(!policy.screenLocked, "sessionDidBecomeActive clears screenLocked when screenIsUnlocked is missed")
         expect(!policy.sessionInactive, "sessionDidBecomeActive clears sessionInactive")
-        expect(!policy.isCaptureSuspended, "sessionDidBecomeActive exits capture suspension")
-        expect(!policy.isInputBlocked, "sessionDidBecomeActive unblocks input")
+        expect(!policy.isCaptureSuspended, "sessionDidBecomeActive keeps capture live")
+        expect(!policy.isInputBlocked, "sessionDidBecomeActive keeps input unblocked")
+        expect(!policy.isClipboardBlocked, "sessionDidBecomeActive restores clipboard sync")
+        expect(!policy.shouldSuppressExternalLayoutChanges, "sessionDidBecomeActive allows layout changes")
     }
 
     private static func expect(_ condition: @autoclosure () -> Bool, _ message: String) {

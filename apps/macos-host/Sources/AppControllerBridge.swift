@@ -963,6 +963,9 @@ extension AppController {
     func drainInput(_ bridge: OpaquePointer, for channel: DeviceChannel) {
         channel.inputEngine.isDrawingTabletMode = (channel.workMode == 4)
         let canInject = channel.inputWanted && allowInput && cachedInputPermission && !powerPolicy.isInputBlocked
+        let shouldWakeDisplayOnInput = !canInject && channel.inputWanted && allowInput &&
+            powerPolicy.displaysSleeping && !powerPolicy.systemSleeping
+        var wokeDisplay = false
         var buffer = [DMInputEvent](repeating: DMInputEvent(), count: 32)
         while true {
             let count = buffer.withUnsafeMutableBufferPointer { pointer -> Int32 in
@@ -988,6 +991,10 @@ extension AppController {
                 }
                 syncMomentumTimer()
             } else {
+                if shouldWakeDisplayOnInput && !wokeDisplay {
+                    wokeDisplay = true
+                    powerKeepAlive.declareUserActivityToWakeDisplay()
+                }
                 let now = ProcessInfo.processInfo.systemUptime
                 if (now - channel.lastBlockedInputLogTime) >= 2.0 {
                     channel.lastBlockedInputLogTime = now
@@ -1013,6 +1020,9 @@ extension AppController {
                     let bounds = targetBoundsForPen(channel: channel, isDrawingTabletSurface: event.isDrawingTabletSurface)
                     _ = channel.inputEngine.processPen(event, displayBounds: bounds)
                 }
+            } else if shouldWakeDisplayOnInput && !wokeDisplay {
+                wokeDisplay = true
+                powerKeepAlive.declareUserActivityToWakeDisplay()
             }
             if penCount < Int32(penBuffer.count) { break }
         }

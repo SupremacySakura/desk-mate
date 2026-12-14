@@ -14,21 +14,31 @@ enum MacPowerEventSource: String, Equatable {
 
 /// Pure, testable state machine for macOS lock-screen, display-sleep, and system-sleep handling.
 ///
-/// Design goal: during lock screen / display sleep (without actual system sleep), keep USB links
-/// and virtual displays alive while gracefully suspending ScreenCaptureKit capture and blocking
-/// reverse input injection; resume smoothly on unlock without resetting healthy USB links.
+/// Design goal:
+/// - While the screen is locked (or session inactive) with displays still awake, keep SCStream
+///   capture and reverse input active so single-display tablet users can see the macOS lock screen
+///   and enter their password, while pausing clipboard sync and suppressing layout churn.
+/// - Only suspend SCStream capture and block continuous input when displays or the system actually
+///   sleep (`displaysSleeping || systemSleeping`), and immediately resume live lock-screen capture
+///   as soon as displays wake (`screensDidWake` / `didWake`) even while still locked.
 struct MacSystemPowerPolicy: Equatable {
     struct Transition: Equatable {
         let source: MacPowerEventSource
         let wasSystemSleeping: Bool
         let wasCaptureSuspended: Bool
         let wasInputBlocked: Bool
+        let wasClipboardBlocked: Bool
+        let wasLockedOrSessionInactive: Bool
         let isCaptureSuspended: Bool
         let isInputBlocked: Bool
+        let isClipboardBlocked: Bool
+        let isLockedOrSessionInactive: Bool
 
         var enteredCaptureSuspension: Bool { !wasCaptureSuspended && isCaptureSuspended }
         var exitedCaptureSuspension: Bool { wasCaptureSuspended && !isCaptureSuspended }
         var enteredInputBlock: Bool { !wasInputBlocked && isInputBlocked }
+        var enteredLockOrSessionInactive: Bool { !wasLockedOrSessionInactive && isLockedOrSessionInactive }
+        var exitedLockOrSessionInactive: Bool { wasLockedOrSessionInactive && !isLockedOrSessionInactive }
     }
 
     var screenLocked: Bool = false
@@ -36,15 +46,22 @@ struct MacSystemPowerPolicy: Equatable {
     var displaysSleeping: Bool = false
     var systemSleeping: Bool = false
 
-    /// Capture (SCStream) and clipboard sync must pause while the screen is locked,
-    /// the user session is inactive, displays are asleep, or the system is sleeping.
+    /// Capture (SCStream) pauses only while displays are asleep or the system is sleeping,
+    /// so lock-screen UI remains live while displays are awake (critical for single-display setups).
     var isCaptureSuspended: Bool {
-        screenLocked || sessionInactive || displaysSleeping || systemSleeping
+        displaysSleeping || systemSleeping
     }
 
-    /// Reverse touch/pen/keyboard injection must be blocked while locked, inactive, or sleeping.
+    /// Continuous reverse input injection is blocked only while displays or the system are sleeping.
+    /// (A one-shot input reset still runs when locking to prevent stuck keys.)
     var isInputBlocked: Bool {
-        screenLocked || sessionInactive || systemSleeping
+        displaysSleeping || systemSleeping
+    }
+
+    /// Clipboard sync pauses during lock screen, inactive session, display sleep, or system sleep
+    /// to protect clipboard privacy.
+    var isClipboardBlocked: Bool {
+        screenLocked || sessionInactive || displaysSleeping || systemSleeping
     }
 
     /// Ignore external CoreGraphics display-parameter churn while displays are asleep or locked.
@@ -52,11 +69,17 @@ struct MacSystemPowerPolicy: Equatable {
         screenLocked || sessionInactive || displaysSleeping || systemSleeping
     }
 
+    private var isLockedOrSessionInactive: Bool {
+        screenLocked || sessionInactive
+    }
+
     @discardableResult
     mutating func apply(_ source: MacPowerEventSource) -> Transition {
         let wasSystemSleeping = systemSleeping
         let wasCaptureSuspended = isCaptureSuspended
         let wasInputBlocked = isInputBlocked
+        let wasClipboardBlocked = isClipboardBlocked
+        let wasLockedOrSessionInactive = isLockedOrSessionInactive
 
         switch source {
         case .screenIsLocked:
@@ -85,8 +108,12 @@ struct MacSystemPowerPolicy: Equatable {
             wasSystemSleeping: wasSystemSleeping,
             wasCaptureSuspended: wasCaptureSuspended,
             wasInputBlocked: wasInputBlocked,
+            wasClipboardBlocked: wasClipboardBlocked,
+            wasLockedOrSessionInactive: wasLockedOrSessionInactive,
             isCaptureSuspended: isCaptureSuspended,
-            isInputBlocked: isInputBlocked
+            isInputBlocked: isInputBlocked,
+            isClipboardBlocked: isClipboardBlocked,
+            isLockedOrSessionInactive: isLockedOrSessionInactive
         )
     }
 

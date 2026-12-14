@@ -7,6 +7,8 @@ import IOKit.pwr_mgt
 final class PowerKeepAliveController {
     private var assertionID: IOPMAssertionID = 0
     private(set) var isHoldingAssertion = false
+    private var userActivityAssertionID: IOPMAssertionID = IOPMAssertionID(kIOPMNullAssertionID)
+    private var lastUserActivityWakeUptime: TimeInterval?
 
     func update(shouldPreventSleep: Bool) {
         guard shouldPreventSleep != isHoldingAssertion else { return }
@@ -28,6 +30,26 @@ final class PowerKeepAliveController {
             }
         } else {
             release()
+        }
+    }
+
+    /// Declares transient local user activity to wake sleeping Mac displays when the user touches
+    /// or writes on the connected tablet. Throttled to at most once every 2.0s; the system
+    /// automatically expires this assertion according to normal display-sleep energy settings.
+    func declareUserActivityToWakeDisplay(now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        if let last = lastUserActivityWakeUptime, (now - last) < 2.0 {
+            return
+        }
+        lastUserActivityWakeUptime = now
+        let status = IOPMAssertionDeclareUserActivity(
+            "DeskMate user input wake display" as CFString,
+            kIOPMUserActiveLocal,
+            &userActivityAssertionID
+        )
+        if status == kIOReturnSuccess {
+            NSLog("DeskMate: declared user activity to wake sleeping display (id=%u)", userActivityAssertionID)
+        } else {
+            NSLog("DeskMate: failed to declare user activity to wake display (status=%d)", status)
         }
     }
 

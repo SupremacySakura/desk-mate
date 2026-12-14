@@ -51,7 +51,7 @@ extension AppController {
     }
 
     func syncClipboardSyncCoordinator() {
-        let hasEligibleLink = serviceRunning && !options.dryRun && !powerPolicy.isCaptureSuspended &&
+        let hasEligibleLink = serviceRunning && !options.dryRun && !powerPolicy.isClipboardBlocked &&
             bridge != nil && clipboardSyncEnabled &&
             channels.values.contains(where: {
                 $0.bridgeState == "streaming" && !$0.removedFromBridge && $0.clipboardSyncNegotiated
@@ -64,7 +64,7 @@ extension AppController {
     }
 
     func handleRemoteClipboardText(_ text: String) {
-        guard serviceRunning, !options.dryRun, clipboardSyncEnabled else { return }
+        guard serviceRunning, !options.dryRun, clipboardSyncEnabled, !powerPolicy.isClipboardBlocked else { return }
         ClipboardSyncCoordinator.shared.writeRemoteTextToPasteboard(text, notifyToast: true)
     }
 
