@@ -474,8 +474,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 @Override
                 public void onTouchBarClipboardTextSent(String text) {
                     if (text != null && !text.isEmpty()) {
-                        clipboardEchoGuard.recordRemoteReceived(
-                            text.getBytes(StandardCharsets.UTF_8),
+                        clipboardEchoGuard.recordLocalSent(
+                            text,
                             System.currentTimeMillis());
                     }
                 }
@@ -2697,7 +2697,11 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         if (text == null || text.isEmpty() || !ClipboardSyncHelper.isWithinLimit(utf8Bytes)) {
             return;
         }
-        clipboardEchoGuard.recordRemoteReceived(utf8Bytes, System.currentTimeMillis());
+        final long nowMs = System.currentTimeMillis();
+        if (clipboardEchoGuard.shouldSuppressRemoteReceive(utf8Bytes, nowMs)) {
+            return;
+        }
+        clipboardEchoGuard.recordRemoteReceived(utf8Bytes, nowMs);
         try {
             final ClipboardManager clipboard =
                 (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);

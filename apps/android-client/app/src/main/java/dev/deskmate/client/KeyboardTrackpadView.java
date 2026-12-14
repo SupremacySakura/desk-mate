@@ -173,7 +173,7 @@ final class KeyboardTrackpadView extends FrameLayout {
 
     boolean handleBackPressed() {
         if (touchBarEditorModal != null && touchBarEditorModal.getVisibility() == VISIBLE) {
-            touchBarEditorModal.close();
+            touchBarEditorModal.closeModal();
             return true;
         }
         return false;
@@ -225,7 +225,7 @@ final class KeyboardTrackpadView extends FrameLayout {
         releaseAllTouchBarModifiers();
         emitSafetyReleaseAll();
         if (touchBarEditorModal != null && touchBarEditorModal.getVisibility() == VISIBLE) {
-            touchBarEditorModal.close();
+            touchBarEditorModal.closeModal();
         }
         if (keyboardPanel != null) keyboardPanel.clearAllState();
         if (trackpadPanel != null) trackpadPanel.clearAllState();
@@ -262,10 +262,10 @@ final class KeyboardTrackpadView extends FrameLayout {
             touchBarPanel.getCustomScenesConfig(),
             touchBarPanel.getRecentApps(),
             isMacLayout,
+            touchBarPanel.getCurrentSceneId(),
             touchBarPanel.getForegroundAppId(),
             touchBarPanel.getForegroundAppName(),
-            touchBarPanel.getForegroundAppCategory(),
-            touchBarPanel.getCurrentSceneId());
+            touchBarPanel.getForegroundAppCategory());
     }
 
     private void refreshTouchBarSceneEntryLabel() {
@@ -475,6 +475,11 @@ final class KeyboardTrackpadView extends FrameLayout {
                     currentTouchBarSceneName = sceneName;
                     refreshTouchBarSceneEntryLabel();
                 }
+
+                @Override
+                public int getExternalModifierMask() {
+                    return keyboardPanel != null ? keyboardPanel.currentOwnModSnapshotMask() : 0;
+                }
             });
         final LinearLayout.LayoutParams tbLp = new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -489,7 +494,7 @@ final class KeyboardTrackpadView extends FrameLayout {
         // 6. Edge-to-edge Touch Bar scene editor modal
         touchBarEditorModal = new TouchBarEditorModal(ctx, isPhone, new TouchBarEditorModal.Callbacks() {
             @Override
-            public void onConfigChanged(TouchBarCustomScenes.Config config) {
+            public void onChangeConfig(TouchBarCustomScenes.TouchBarConfig config) {
                 if (touchBarPanel != null) {
                     touchBarPanel.setCustomScenesConfig(config);
                     currentTouchBarSceneName = touchBarPanel.getCurrentSceneName();
@@ -998,7 +1003,7 @@ final class KeyboardTrackpadView extends FrameLayout {
             }
         }
 
-        private int currentModSnapshotMask() {
+        int currentOwnModSnapshotMask() {
             int mask = lockedModBits;
             for (int i = 0; i < activeTouches.size(); i++) {
                 final KeyboardLayout.KeyDef k = activeTouches.valueAt(i).key;
@@ -1006,6 +1011,12 @@ final class KeyboardTrackpadView extends FrameLayout {
             }
             return mask & (KeyboardLayout.HID_MOD_SHIFT | KeyboardLayout.HID_MOD_CTRL
                 | KeyboardLayout.HID_MOD_ALT | KeyboardLayout.HID_MOD_META);
+        }
+
+        private int currentModSnapshotMask() {
+            final int tbMask = touchBarPanel != null ? touchBarPanel.getHeldModifierMask() : 0;
+            return (currentOwnModSnapshotMask() | tbMask) & (KeyboardLayout.HID_MOD_SHIFT
+                | KeyboardLayout.HID_MOD_CTRL | KeyboardLayout.HID_MOD_ALT | KeyboardLayout.HID_MOD_META);
         }
 
         private void sendStandardKey(int usage, boolean down) {

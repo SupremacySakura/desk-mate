@@ -1,12 +1,14 @@
 import {
+  HID_MOD_ALT,
+  HID_MOD_CTRL,
+  HID_MOD_META,
+  HID_MOD_SHIFT
+} from './KeyboardLayout';
+import {
   HID_KEY_LALT,
   HID_KEY_LCTRL,
   HID_KEY_LMETA,
   HID_KEY_LSHIFT,
-  HID_MOD_ALT,
-  HID_MOD_CTRL,
-  HID_MOD_META,
-  HID_MOD_SHIFT,
   keyShortLabel
 } from './TabletExpressKeys';
 
@@ -992,6 +994,9 @@ export class TouchBarSceneMatcher {
       };
     }
 
+    if (nowMs < this.pendingSinceMs) {
+      this.pendingSinceMs = nowMs;
+    }
     if (nowMs - this.pendingSinceMs >= TOUCH_BAR_AUTO_SWITCH_DEBOUNCE_MS) {
       this.currentSceneId = target.sceneId;
       this.currentExplicitAppMatch = target.explicitAppMatch;

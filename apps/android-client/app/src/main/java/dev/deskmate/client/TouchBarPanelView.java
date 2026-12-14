@@ -60,6 +60,7 @@ final class TouchBarPanelView extends LinearLayout {
         void onClipboardTextSent(String text);
         void onRecentAppsChanged(String recentAppsJson);
         void onActiveSceneChanged(String sceneName);
+        default int getExternalModifierMask() { return 0; }
     }
 
     private enum CenterMode {
@@ -202,6 +203,31 @@ final class TouchBarPanelView extends LinearLayout {
     private HorizontalScrollView macroScroll;
     private LinearLayout macroRow;
     private String lastRenderedSceneKey = "";
+    private final List<SlotViewHolder> slotViewHolders = new ArrayList<>();
+
+    private static final class SlotViewHolder {
+        final TouchBarCustomScenes.TouchBarSlot slot;
+        final LinearLayout container;
+        final View lockDot;
+        final ImageView iconView;
+        final TextView labelView;
+        final TextView hintView;
+        final boolean isModHold;
+        final int modUsage;
+
+        SlotViewHolder(TouchBarCustomScenes.TouchBarSlot slot, LinearLayout container,
+                       View lockDot, ImageView iconView, TextView labelView, TextView hintView,
+                       boolean isModHold, int modUsage) {
+            this.slot = slot;
+            this.container = container;
+            this.lockDot = lockDot;
+            this.iconView = iconView;
+            this.labelView = labelView;
+            this.hintView = hintView;
+            this.isModHold = isModHold;
+            this.modUsage = modUsage;
+        }
+    }
 
     // Stats strip views
     private LinearLayout statsRow;
@@ -411,8 +437,7 @@ final class TouchBarPanelView extends LinearLayout {
         modifierDownAtMs.clear();
         modifierWasLockedOnDown.clear();
         if (hadMods) {
-            lastRenderedSceneKey = "";
-            rebuildSceneStripIfNeeded();
+            refreshSceneSlotStatesInPlace();
         }
     }
 
@@ -1250,13 +1275,14 @@ final class TouchBarPanelView extends LinearLayout {
         }
         final TouchBarCustomScenes.TouchBarScene scene = resolveActiveScene();
         if (scene == null) return;
-        final String renderKey = configRevision + "|" + scene.id + "|" + isMacLayout
-            + "|" + activeModifierHoldUsages.hashCode() + "|" + lockedModifierHoldUsages.hashCode();
+        final String renderKey = configRevision + "|" + scene.id + "|" + isMacLayout;
         if (renderKey.equals(lastRenderedSceneKey)) {
+            refreshSceneSlotStatesInPlace();
             return;
         }
         lastRenderedSceneKey = renderKey;
         macroRow.removeAllViews();
+        slotViewHolders.clear();
 
         final Context ctx = getContext();
         final List<TouchBarCustomScenes.TouchBarSlot> slots = scene.slots;
@@ -1265,30 +1291,26 @@ final class TouchBarPanelView extends LinearLayout {
             final boolean isModHold = TouchBarCustomScenes.ACTION_MODIFIER_HOLD.equals(slot.actionType);
             final int modUsage = isModHold
                 ? TouchBarCustomScenes.resolveModifierForHost(slot, isMacLayout).hidUsage : 0;
-            final boolean isLocked = isModHold && lockedModifierHoldUsages.contains(modUsage);
-            final boolean isHeld = isModHold && activeModifierHoldUsages.contains(modUsage);
-
             final int solid = TouchBarEditorModal.accentSolidColor(slot.accentColor);
-            final int bg = TouchBarEditorModal.accentBgColor(slot.accentColor, isLocked || isHeld);
-            final int border = (isLocked || isHeld) ? solid : TouchBarEditorModal.accentBorderColor(slot.accentColor);
 
             final LinearLayout btn = new LinearLayout(ctx);
             btn.setOrientation(HORIZONTAL);
             btn.setGravity(Gravity.CENTER_VERTICAL);
             btn.setPadding(dp(9f), 0, dp(9f), 0);
-            btn.setBackground(StudioDrawables.card(ctx, bg, border, 8f, (isLocked || isHeld) ? 1.2f : 0.7f));
 
-            if (isLocked) {
-                final View lockDot = new View(ctx);
+            View lockDot = null;
+            if (isModHold) {
+                lockDot = new View(ctx);
                 lockDot.setBackground(StudioDrawables.circleDot(solid));
                 final LayoutParams ldLp = new LayoutParams(dp(5f), dp(5f));
                 ldLp.rightMargin = dp(4f);
                 btn.addView(lockDot, ldLp);
             }
 
+            ImageView iv = null;
             final int iconRes = TouchBarEditorModal.iconResForName(slot.icon);
             if (iconRes != 0) {
-                final ImageView iv = UiIcons.decorativeImage(ctx, iconRes, solid, 12f);
+                iv = UiIcons.decorativeImage(ctx, iconRes, solid, 12f);
                 final LayoutParams ivLp = new LayoutParams(dp(12f), dp(12f));
                 ivLp.rightMargin = dp(4f);
                 btn.addView(iv, ivLp);
@@ -1301,8 +1323,9 @@ final class TouchBarPanelView extends LinearLayout {
             lbl.setTextColor(0xFFF4F5F9);
             btn.addView(lbl);
 
+            TextView hint = null;
             if (!isPhone) {
-                final TextView hint = new TextView(ctx);
+                hint = new TextView(ctx);
                 hint.setText(TouchBarCustomScenes.formatSlotHint(slot, isMacLayout));
                 hint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f);
                 hint.setTextColor(0x80FFFFFF);
@@ -1325,6 +1348,32 @@ final class TouchBarPanelView extends LinearLayout {
                 bLp.rightMargin = dp(5f);
             }
             macroRow.addView(btn, bLp);
+            slotViewHolders.add(new SlotViewHolder(slot, btn, lockDot, iv, lbl, hint, isModHold, modUsage));
+        }
+        refreshSceneSlotStatesInPlace();
+    }
+
+    private void refreshSceneSlotStatesInPlace() {
+        final Context ctx = getContext();
+        for (int i = 0; i < slotViewHolders.size(); i++) {
+            final SlotViewHolder h = slotViewHolders.get(i);
+            final boolean isLocked = h.isModHold && lockedModifierHoldUsages.contains(h.modUsage);
+            final boolean isHeld = h.isModHold && activeModifierHoldUsages.contains(h.modUsage);
+            final boolean active = isLocked || isHeld;
+            final int solid = TouchBarEditorModal.accentSolidColor(h.slot.accentColor);
+            final int bg = TouchBarEditorModal.accentBgColor(h.slot.accentColor, active);
+            final int border = active ? solid : TouchBarEditorModal.accentBorderColor(h.slot.accentColor);
+            h.container.setBackground(StudioDrawables.card(ctx, bg, border, 8f, active ? 1.2f : 0.7f));
+            if (h.lockDot != null) {
+                h.lockDot.setVisibility(isLocked ? VISIBLE : GONE);
+            }
+            if (h.iconView != null) {
+                UiIcons.tint(h.iconView, active ? 0xFFFFFFFF : solid);
+            }
+            h.labelView.setTextColor(active ? 0xFFFFFFFF : 0xFFF4F5F9);
+            if (h.hintView != null) {
+                h.hintView.setTextColor(active ? 0xD8FFFFFF : 0x80FFFFFF);
+            }
         }
     }
 
@@ -1387,8 +1436,7 @@ final class TouchBarPanelView extends LinearLayout {
                 sendModifierKeyEvent(usage, true);
             }
             KeyboardLayout.triggerHaptic(getContext(), keyboardHaptics, false);
-            lastRenderedSceneKey = "";
-            rebuildSceneStripIfNeeded();
+            refreshSceneSlotStatesInPlace();
             return true;
         } else if (action == MotionEvent.ACTION_UP) {
             final boolean wasLocked = Boolean.TRUE.equals(modifierWasLockedOnDown.remove(usage));
@@ -1407,8 +1455,7 @@ final class TouchBarPanelView extends LinearLayout {
                 activeModifierHoldUsages.remove(usage);
                 sendModifierKeyEvent(usage, false);
             }
-            lastRenderedSceneKey = "";
-            rebuildSceneStripIfNeeded();
+            refreshSceneSlotStatesInPlace();
             return true;
         } else if (action == MotionEvent.ACTION_CANCEL) {
             modifierWasLockedOnDown.remove(usage);
@@ -1416,14 +1463,13 @@ final class TouchBarPanelView extends LinearLayout {
             if (activeModifierHoldUsages.remove(usage) && !lockedModifierHoldUsages.contains(usage)) {
                 sendModifierKeyEvent(usage, false);
             }
-            lastRenderedSceneKey = "";
-            rebuildSceneStripIfNeeded();
+            refreshSceneSlotStatesInPlace();
             return true;
         }
         return false;
     }
 
-    private int currentHeldModifierMask() {
+    int getHeldModifierMask() {
         int mask = 0;
         for (final Integer u : activeModifierHoldUsages) {
             if (u != null) mask |= TouchBarCustomScenes.modifierBitForUsage(u);
@@ -1431,7 +1477,14 @@ final class TouchBarPanelView extends LinearLayout {
         for (final Integer u : lockedModifierHoldUsages) {
             if (u != null) mask |= TouchBarCustomScenes.modifierBitForUsage(u);
         }
-        return mask;
+        return mask & (KeyboardLayout.HID_MOD_SHIFT | KeyboardLayout.HID_MOD_CTRL
+            | KeyboardLayout.HID_MOD_ALT | KeyboardLayout.HID_MOD_META);
+    }
+
+    private int currentHeldModifierMask() {
+        final int externalMask = callbacks != null ? callbacks.getExternalModifierMask() : 0;
+        return (getHeldModifierMask() | externalMask) & (KeyboardLayout.HID_MOD_SHIFT
+            | KeyboardLayout.HID_MOD_CTRL | KeyboardLayout.HID_MOD_ALT | KeyboardLayout.HID_MOD_META);
     }
 
     private void sendModifierKeyEvent(int hidUsage, boolean down) {
@@ -1631,7 +1684,8 @@ final class TouchBarPanelView extends LinearLayout {
             heldMacroModUsages.clear();
             return;
         }
-        int activeMask = 0;
+        final int persistedMask = currentHeldModifierMask();
+        int activeMask = persistedMask;
         for (int b : heldMacroModBits) activeMask |= b;
         if (heldMacroMainUsage != 0) {
             NativeBridge.sendInput(nativeHandle, KeyboardLayout.KEY_KIND, 0, activeMask,
@@ -1639,9 +1693,12 @@ final class TouchBarPanelView extends LinearLayout {
             heldMacroMainUsage = 0;
         }
         for (int i = heldMacroModUsages.size() - 1; i >= 0; i--) {
-            activeMask &= ~heldMacroModBits.get(i);
-            NativeBridge.sendInput(nativeHandle, KeyboardLayout.KEY_KIND, 0, activeMask,
-                0f, 0f, 0f, 0f, heldMacroModUsages.get(i));
+            final int bit = heldMacroModBits.get(i);
+            if ((persistedMask & bit) == 0) {
+                activeMask &= ~bit;
+                NativeBridge.sendInput(nativeHandle, KeyboardLayout.KEY_KIND, 0,
+                    activeMask | persistedMask, 0f, 0f, 0f, 0f, heldMacroModUsages.get(i));
+            }
         }
         heldMacroModBits.clear();
         heldMacroModUsages.clear();
@@ -1652,23 +1709,33 @@ final class TouchBarPanelView extends LinearLayout {
         flushPendingMacroTap();
         if (nativeHandle == 0L) return;
 
+        final int persistedModMask = currentHeldModifierMask();
         final List<Integer> modBits = new ArrayList<>();
         final List<Integer> modUsages = new ArrayList<>();
         if (!consumerPage && modMask != 0) {
-            if ((modMask & KeyboardLayout.HID_MOD_CTRL) != 0) { modBits.add(KeyboardLayout.HID_MOD_CTRL); modUsages.add(0xE0); }
-            if ((modMask & KeyboardLayout.HID_MOD_SHIFT) != 0) { modBits.add(KeyboardLayout.HID_MOD_SHIFT); modUsages.add(0xE1); }
-            if ((modMask & KeyboardLayout.HID_MOD_ALT) != 0) { modBits.add(KeyboardLayout.HID_MOD_ALT); modUsages.add(0xE2); }
-            if ((modMask & KeyboardLayout.HID_MOD_META) != 0) { modBits.add(KeyboardLayout.HID_MOD_META); modUsages.add(0xE3); }
+            if ((modMask & KeyboardLayout.HID_MOD_CTRL) != 0 && (persistedModMask & KeyboardLayout.HID_MOD_CTRL) == 0) {
+                modBits.add(KeyboardLayout.HID_MOD_CTRL); modUsages.add(0xE0);
+            }
+            if ((modMask & KeyboardLayout.HID_MOD_SHIFT) != 0 && (persistedModMask & KeyboardLayout.HID_MOD_SHIFT) == 0) {
+                modBits.add(KeyboardLayout.HID_MOD_SHIFT); modUsages.add(0xE1);
+            }
+            if ((modMask & KeyboardLayout.HID_MOD_ALT) != 0 && (persistedModMask & KeyboardLayout.HID_MOD_ALT) == 0) {
+                modBits.add(KeyboardLayout.HID_MOD_ALT); modUsages.add(0xE2);
+            }
+            if ((modMask & KeyboardLayout.HID_MOD_META) != 0 && (persistedModMask & KeyboardLayout.HID_MOD_META) == 0) {
+                modBits.add(KeyboardLayout.HID_MOD_META); modUsages.add(0xE3);
+            }
         }
 
         if (modUsages.isEmpty()) {
-            final int baseFlags = consumerPage ? KeyboardLayout.HID_FLAG_CONSUMER_PAGE : 0;
+            final int baseFlags = (consumerPage ? KeyboardLayout.HID_FLAG_CONSUMER_PAGE : 0) | persistedModMask;
             NativeBridge.sendInput(nativeHandle, KeyboardLayout.KEY_KIND, 0,
                 baseFlags | KeyboardLayout.HID_FLAG_KEY_DOWN, 0f, 0f, 0f, 0f, usage);
             heldMacroMainUsage = consumerPage ? 0 : usage;
             final Runnable up = () -> {
+                final int upFlags = (consumerPage ? KeyboardLayout.HID_FLAG_CONSUMER_PAGE : 0) | currentHeldModifierMask();
                 NativeBridge.sendInput(nativeHandle, KeyboardLayout.KEY_KIND, 0,
-                    baseFlags, 0f, 0f, 0f, 0f, usage);
+                    upFlags, 0f, 0f, 0f, 0f, usage);
                 heldMacroMainUsage = 0;
             };
             pendingMacroTasks.add(up);
@@ -1677,7 +1744,7 @@ final class TouchBarPanelView extends LinearLayout {
             return;
         }
 
-        int fullMask = 0;
+        int fullMask = persistedModMask;
         for (int i = 0; i < modUsages.size(); i++) {
             fullMask |= modBits.get(i);
             NativeBridge.sendInput(nativeHandle, KeyboardLayout.KEY_KIND, 0,
@@ -1689,20 +1756,25 @@ final class TouchBarPanelView extends LinearLayout {
 
         final Runnable keyDown = () -> {
             NativeBridge.sendInput(nativeHandle, KeyboardLayout.KEY_KIND, 0,
-                finalMask | KeyboardLayout.HID_FLAG_KEY_DOWN, 0f, 0f, 0f, 0f, usage);
+                (finalMask | currentHeldModifierMask()) | KeyboardLayout.HID_FLAG_KEY_DOWN,
+                0f, 0f, 0f, 0f, usage);
             heldMacroMainUsage = usage;
         };
         final Runnable keyUp = () -> {
             NativeBridge.sendInput(nativeHandle, KeyboardLayout.KEY_KIND, 0,
-                finalMask, 0f, 0f, 0f, 0f, usage);
+                finalMask | currentHeldModifierMask(), 0f, 0f, 0f, 0f, usage);
             heldMacroMainUsage = 0;
         };
         final Runnable modUp = () -> {
-            int releaseMask = finalMask;
+            final int currentPersisted = currentHeldModifierMask();
+            int releaseMask = finalMask | currentPersisted;
             for (int i = modUsages.size() - 1; i >= 0; i--) {
-                releaseMask &= ~modBits.get(i);
-                NativeBridge.sendInput(nativeHandle, KeyboardLayout.KEY_KIND, 0,
-                    releaseMask, 0f, 0f, 0f, 0f, modUsages.get(i));
+                final int bit = modBits.get(i);
+                if ((currentPersisted & bit) == 0) {
+                    releaseMask &= ~bit;
+                    NativeBridge.sendInput(nativeHandle, KeyboardLayout.KEY_KIND, 0,
+                        releaseMask | currentPersisted, 0f, 0f, 0f, 0f, modUsages.get(i));
+                }
             }
             heldMacroModBits.clear();
             heldMacroModUsages.clear();

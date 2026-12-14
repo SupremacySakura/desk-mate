@@ -59,7 +59,7 @@ import {
 } from '../deskmate/TouchBarCustomScenes';
 import { StudioGlyph } from './StudioGlyph';
 import { TouchBarEditorModal } from './TouchBarEditorModal';
-import { TB_ACTION_SWITCH_IME, TouchBarPanel } from './TouchBarPanel';
+import { TB_ACTION_SWITCH_IME, TouchBarModifierBridge, TouchBarPanel } from './TouchBarPanel';
 
 interface ActiveKeyboardTouch {
   touchId: number;
@@ -257,6 +257,7 @@ struct KeyboardPanel {
   @Prop isPhone: boolean = false;
   @Prop keyboardHaptics: boolean = true;
   palmClock: KeyboardPalmClock = new KeyboardPalmClock();
+  modifierBridge: TouchBarModifierBridge = new TouchBarModifierBridge();
   resetToken: number = 0;
   onFnActiveChange: (active: boolean) => void = () => {};
 
@@ -293,6 +294,7 @@ struct KeyboardPanel {
     this.activeTouches.clear();
     this.lockedModBits = 0;
     this.activeHeldModBits = 0;
+    this.modifierBridge.keyboardModMask = 0;
     this.fnLocked = false;
     this.lastFnTapAtMs = 0;
     if (this.highlights.length > 0) {
@@ -314,7 +316,7 @@ struct KeyboardPanel {
     return held;
   }
 
-  private currentModifierSnapshotMask(): number {
+  private currentOwnModifierSnapshotMask(): number {
     let mask: number = this.lockedModBits | this.activeHeldModBits;
     this.activeTouches.forEach((entry: ActiveKeyboardTouch) => {
       if (entry.key.isModifier) {
@@ -322,6 +324,13 @@ struct KeyboardPanel {
       }
     });
     return mask & (HID_MOD_SHIFT | HID_MOD_CTRL | HID_MOD_ALT | HID_MOD_META);
+  }
+
+  private currentModifierSnapshotMask(): number {
+    const ownMask: number = this.currentOwnModifierSnapshotMask();
+    this.modifierBridge.keyboardModMask = ownMask;
+    return (ownMask | this.modifierBridge.touchBarModMask)
+      & (HID_MOD_SHIFT | HID_MOD_CTRL | HID_MOD_ALT | HID_MOD_META);
   }
 
   private recomputeActiveHeldMods(): void {
@@ -397,6 +406,7 @@ struct KeyboardPanel {
         }
       }
     }
+    this.modifierBridge.keyboardModMask = this.currentOwnModifierSnapshotMask();
     this.highlights = next;
     this.notifyFnState();
   }
@@ -1080,6 +1090,7 @@ export struct KeyboardTrackpadView {
   @State private localReleaseModifiersToken: number = 0;
 
   private readonly palmClock: KeyboardPalmClock = new KeyboardPalmClock();
+  private readonly modifierBridge: TouchBarModifierBridge = new TouchBarModifierBridge();
   private lastSyncedConfigJson: string = '';
   private lastSyncedRecentAppsJson: string = '';
 
@@ -1723,6 +1734,7 @@ export struct KeyboardTrackpadView {
           config: this.touchBarConfig,
           recentApps: this.touchBarRecentApps,
           releaseModifiersToken: this.localReleaseModifiersToken,
+          modifierBridge: this.modifierBridge,
           onTouchBarActivity: () => {
             this.palmClock.lastKeyDownAtMs = Date.now();
           },
@@ -1759,6 +1771,7 @@ export struct KeyboardTrackpadView {
               isPhone: this.isPhone,
               keyboardHaptics: this.keyboardHaptics,
               palmClock: this.palmClock,
+              modifierBridge: this.modifierBridge,
               onFnActiveChange: (active: boolean) => {
                 this.fnActive = active;
               }
@@ -1774,6 +1787,7 @@ export struct KeyboardTrackpadView {
               isPhone: this.isPhone,
               keyboardHaptics: this.keyboardHaptics,
               palmClock: this.palmClock,
+              modifierBridge: this.modifierBridge,
               onFnActiveChange: (active: boolean) => {
                 this.fnActive = active;
               }

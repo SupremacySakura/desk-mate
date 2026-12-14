@@ -513,6 +513,9 @@ public final class TouchBarCustomScenes {
                     currentSceneId, target.matchSource, currentExplicitAppMatch, false, false);
             }
 
+            if (nowMs < pendingSinceMs) {
+                pendingSinceMs = nowMs;
+            }
             if ((nowMs - pendingSinceMs) >= AUTO_SWITCH_DEBOUNCE_MS) {
                 currentSceneId = target.sceneId;
                 currentExplicitAppMatch = target.explicitAppMatch;

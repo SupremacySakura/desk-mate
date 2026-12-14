@@ -22,6 +22,7 @@ import {
   recordRecentApp,
   resolveModifierForHost,
   resolveShortcutForHost,
+  resolveTouchBarSceneImmediate,
   SCENE_ID_GENERAL,
   TOUCH_BAR_AUTO_PASTE_DELAY_MS,
   TOUCH_BAR_MODIFIER_LOCK_THRESHOLD_MS,
@@ -50,6 +51,11 @@ export const TB_ACTION_COPY_TEXT: number = 8;
 export const TB_ACTION_SWITCH_IME: number = 9;
 export const TB_ACTION_LOCK_SCREEN: number = 10;
 export const TB_ACTION_SCREENSHOT: number = 11;
+
+export class TouchBarModifierBridge {
+  touchBarModMask: number = 0;
+  keyboardModMask: number = 0;
+}
 
 type TouchBarCenterMode = 'lyrics' | 'scene' | 'stats';
 type TouchBarSliderKind = 'none' | 'volume' | 'brightness';
@@ -406,6 +412,7 @@ export struct TouchBarPanel {
   @Prop @Watch('onConfigChanged') config: TouchBarConfig = createDefaultTouchBarConfig();
   @Prop recentApps: Array<TouchBarRecentApp> = [];
   @Prop @Watch('onReleaseModifiersTokenChanged') releaseModifiersToken: number = 0;
+  modifierBridge: TouchBarModifierBridge = new TouchBarModifierBridge();
 
   onTouchBarActivity: () => void = () => {};
   onRequestOpenEditor: (activeSceneId: string) => void = () => {};
@@ -459,6 +466,7 @@ export struct TouchBarPanel {
   @State private activeMacroId: string = '';
   @State private lockedModifierSlotIds: Array<string> = [];
   @State private pressedModifierSlotIds: Array<string> = [];
+  @State private configRevision: number = 0;
 
   private readonly sceneMatcher: TouchBarSceneMatcher = new TouchBarSceneMatcher();
   private pollTimerId: number = -1;
@@ -500,8 +508,17 @@ export struct TouchBarPanel {
   }
 
   onConfigChanged(): void {
+    this.configRevision += 1;
     const prevId: string = this.activeSceneId;
-    this.syncMatcherImmediate();
+    const immediate = resolveTouchBarSceneImmediate(
+      this.config,
+      this.lastForegroundAppId,
+      this.lastForegroundAppCategory
+    );
+    this.activeSceneId = immediate.sceneId;
+    this.lastExplicitAppMatch = immediate.explicitAppMatch;
+    this.sceneMatcher.forceScene(immediate.sceneId, immediate.explicitAppMatch);
+    this.notifyActiveSceneIfChanged();
     if (this.activeSceneId !== prevId) {
       this.releaseAllTouchBarModifiers();
     }
@@ -583,18 +600,34 @@ export struct TouchBarPanel {
         pressed.push(entry.slotId);
       }
     });
+    this.modifierBridge.touchBarModMask = this.currentTouchBarOwnModifierMask();
     this.lockedModifierSlotIds = locked;
     this.pressedModifierSlotIds = pressed;
   }
 
-  private currentTouchBarModifierMask(): number {
+  private currentTouchBarOwnModifierMask(): number {
     let mask: number = 0;
     this.heldModifiers.forEach((entry: HeldModifierEntry) => {
       if (entry.pressed || entry.locked) {
         mask |= entry.modBit;
       }
     });
-    return mask;
+    return mask & (HID_MOD_SHIFT | HID_MOD_CTRL | HID_MOD_ALT | HID_MOD_META);
+  }
+
+  private currentTouchBarModifierMask(): number {
+    return (this.currentTouchBarOwnModifierMask() | this.modifierBridge.keyboardModMask)
+      & (HID_MOD_SHIFT | HID_MOD_CTRL | HID_MOD_ALT | HID_MOD_META);
+  }
+
+  private findCurrentSlotById(slotId: string): TouchBarSlot | undefined {
+    const slots: Array<TouchBarSlot> = this.currentScene().slots;
+    for (let i: number = 0; i < slots.length; i++) {
+      if (slots[i].id === slotId) {
+        return slots[i];
+      }
+    }
+    return undefined;
   }
 
   private releaseAllTouchBarModifiers(): void {
@@ -915,7 +948,8 @@ export struct TouchBarPanel {
     }
     this.pendingMacroTimers = [];
 
-    let activeMask: number = this.currentTouchBarModifierMask();
+    const persistedMask: number = this.currentTouchBarModifierMask();
+    let activeMask: number = persistedMask;
     for (let i: number = 0; i < this.heldMacroModBits.length; i++) {
       activeMask |= this.heldMacroModBits[i];
     }
@@ -924,8 +958,11 @@ export struct TouchBarPanel {
       this.heldMacroMainUsage = 0;
     }
     for (let i: number = this.heldMacroModUsages.length - 1; i >= 0; i--) {
-      activeMask &= ~this.heldMacroModBits[i];
-      native.sendInput(KEY_KIND, 0, activeMask, 0, 0, 0, 0, this.heldMacroModUsages[i]);
+      const bit: number = this.heldMacroModBits[i];
+      if ((persistedMask & bit) === 0) {
+        activeMask &= ~bit;
+        native.sendInput(KEY_KIND, 0, activeMask | persistedMask, 0, 0, 0, 0, this.heldMacroModUsages[i]);
+      }
     }
     this.heldMacroModBits = [];
     this.heldMacroModUsages = [];
@@ -969,11 +1006,12 @@ export struct TouchBarPanel {
     }
 
     if (modUsages.length === 0) {
-      const baseFlags: number = consumerPage ? HID_FLAG_CONSUMER_PAGE : persistedModMask;
+      const baseFlags: number = (consumerPage ? HID_FLAG_CONSUMER_PAGE : 0) | persistedModMask;
       native.sendInput(KEY_KIND, 0, baseFlags | HID_FLAG_KEY_DOWN, 0, 0, 0, 0, usage);
       this.heldMacroMainUsage = consumerPage ? 0 : usage;
       const tUp: number = setTimeout(() => {
-        native.sendInput(KEY_KIND, 0, baseFlags, 0, 0, 0, 0, usage);
+        const upFlags: number = (consumerPage ? HID_FLAG_CONSUMER_PAGE : 0) | this.currentTouchBarModifierMask();
+        native.sendInput(KEY_KIND, 0, upFlags, 0, 0, 0, 0, usage);
         this.heldMacroMainUsage = 0;
       }, 28);
       this.pendingMacroTimers.push(tUp);
@@ -990,20 +1028,24 @@ export struct TouchBarPanel {
     this.heldMacroModUsages = modUsages;
 
     const tKeyDown: number = setTimeout(() => {
-      native.sendInput(KEY_KIND, 0, fullMask | HID_FLAG_KEY_DOWN, 0, 0, 0, 0, usage);
+      native.sendInput(KEY_KIND, 0, (fullMask | this.currentTouchBarModifierMask()) | HID_FLAG_KEY_DOWN, 0, 0, 0, 0, usage);
       this.heldMacroMainUsage = usage;
     }, 22);
 
     const tKeyUp: number = setTimeout(() => {
-      native.sendInput(KEY_KIND, 0, fullMask, 0, 0, 0, 0, usage);
+      native.sendInput(KEY_KIND, 0, fullMask | this.currentTouchBarModifierMask(), 0, 0, 0, 0, usage);
       this.heldMacroMainUsage = 0;
     }, 58);
 
     const tModUp: number = setTimeout(() => {
-      let releaseMask: number = fullMask;
+      const currentPersisted: number = this.currentTouchBarModifierMask();
+      let releaseMask: number = fullMask | currentPersisted;
       for (let i: number = modUsages.length - 1; i >= 0; i--) {
-        releaseMask &= ~modBits[i];
-        native.sendInput(KEY_KIND, 0, releaseMask, 0, 0, 0, 0, modUsages[i]);
+        const bit: number = modBits[i];
+        if ((currentPersisted & bit) === 0) {
+          releaseMask &= ~bit;
+          native.sendInput(KEY_KIND, 0, releaseMask | currentPersisted, 0, 0, 0, 0, modUsages[i]);
+        }
       }
       this.heldMacroModBits = [];
       this.heldMacroModUsages = [];
@@ -1015,26 +1057,27 @@ export struct TouchBarPanel {
   }
 
   private triggerSlotTap(slot: TouchBarSlot): void {
-    this.flashMacroFeedback(slot.id);
+    const activeSlot: TouchBarSlot = this.findCurrentSlotById(slot.id) ?? slot;
+    this.flashMacroFeedback(activeSlot.id);
     const isMac: boolean = this.osLayout === 'macos';
-    if (slot.actionType === 'shortcut') {
-      const sc = resolveShortcutForHost(slot, isMac);
+    if (activeSlot.actionType === 'shortcut') {
+      const sc = resolveShortcutForHost(activeSlot, isMac);
       if (sc.hidUsage > 0) {
         this.sendHidTap(sc.hidUsage, sc.modMask, false);
       }
       return;
     }
-    if (slot.actionType === 'system_action') {
-      this.sendAction(slot.systemActionKind, 0, '');
+    if (activeSlot.actionType === 'system_action') {
+      this.sendAction(activeSlot.systemActionKind, 0, '');
       return;
     }
-    if (slot.actionType === 'text_snippet') {
-      if (slot.textSnippet.length === 0) {
+    if (activeSlot.actionType === 'text_snippet') {
+      if (activeSlot.textSnippet.length === 0) {
         return;
       }
-      this.onClipboardTextSent(slot.textSnippet);
-      this.sendAction(TB_ACTION_COPY_TEXT, 0, slot.textSnippet);
-      if (slot.autoPaste) {
+      this.onClipboardTextSent(activeSlot.textSnippet);
+      this.sendAction(TB_ACTION_COPY_TEXT, 0, activeSlot.textSnippet);
+      if (activeSlot.autoPaste) {
         const pasteMod: number = isMac ? HID_MOD_META : HID_MOD_CTRL;
         const timerId: number = setTimeout(() => {
           const idx: number = this.pendingAutoPasteTimers.indexOf(timerId);
@@ -1049,20 +1092,21 @@ export struct TouchBarPanel {
   }
 
   private handleModifierHoldTouch(slot: TouchBarSlot, event: TouchEvent): void {
+    const activeSlot: TouchBarSlot = this.findCurrentSlotById(slot.id) ?? slot;
     const isMac: boolean = this.osLayout === 'macos';
-    const resolved = resolveModifierForHost(slot, isMac);
+    const resolved = resolveModifierForHost(activeSlot, isMac);
     const nowMs: number = Date.now();
 
     if (event.type === TouchType.Down) {
       this.onTouchBarActivity();
-      const existing: HeldModifierEntry | undefined = this.heldModifiers.get(slot.id);
+      const existing: HeldModifierEntry | undefined = this.heldModifiers.get(activeSlot.id);
       if (existing !== undefined && existing.locked) {
         existing.wasLockedOnDown = true;
         existing.pressed = true;
         existing.downAtMs = nowMs;
       } else {
         const entry: HeldModifierEntry = {
-          slotId: slot.id,
+          slotId: activeSlot.id,
           modBit: resolved.modBit,
           hidUsage: resolved.hidUsage,
           downAtMs: nowMs,
@@ -1070,35 +1114,35 @@ export struct TouchBarPanel {
           locked: false,
           pressed: true
         };
-        this.heldModifiers.set(slot.id, entry);
+        this.heldModifiers.set(activeSlot.id, entry);
         const nextMask: number = this.currentTouchBarModifierMask();
         native.sendInput(KEY_KIND, 0, nextMask | HID_FLAG_KEY_DOWN, 0, 0, 0, 0, resolved.hidUsage);
       }
       this.syncModifierBadges();
       triggerTouchBarHaptic(this.keyboardHaptics, false);
     } else if (event.type === TouchType.Up) {
-      const existing: HeldModifierEntry | undefined = this.heldModifiers.get(slot.id);
+      const existing: HeldModifierEntry | undefined = this.heldModifiers.get(activeSlot.id);
       if (existing === undefined) {
         return;
       }
       existing.pressed = false;
       const heldDurationMs: number = nowMs - existing.downAtMs;
       if (existing.wasLockedOnDown) {
-        this.heldModifiers.delete(slot.id);
+        this.heldModifiers.delete(activeSlot.id);
         const nextMask: number = this.currentTouchBarModifierMask();
         native.sendInput(KEY_KIND, 0, nextMask, 0, 0, 0, 0, existing.hidUsage);
       } else if (heldDurationMs < TOUCH_BAR_MODIFIER_LOCK_THRESHOLD_MS) {
         existing.locked = true;
       } else {
-        this.heldModifiers.delete(slot.id);
+        this.heldModifiers.delete(activeSlot.id);
         const nextMask: number = this.currentTouchBarModifierMask();
         native.sendInput(KEY_KIND, 0, nextMask, 0, 0, 0, 0, existing.hidUsage);
       }
       this.syncModifierBadges();
     } else if (event.type === TouchType.Cancel) {
-      const existing: HeldModifierEntry | undefined = this.heldModifiers.get(slot.id);
+      const existing: HeldModifierEntry | undefined = this.heldModifiers.get(activeSlot.id);
       if (existing !== undefined) {
-        this.heldModifiers.delete(slot.id);
+        this.heldModifiers.delete(activeSlot.id);
         const nextMask: number = this.currentTouchBarModifierMask();
         native.sendInput(KEY_KIND, 0, nextMask, 0, 0, 0, 0, existing.hidUsage);
         this.syncModifierBadges();
@@ -1779,7 +1823,7 @@ export struct TouchBarPanel {
             .clickEffect({ level: ClickEffectLevel.MIDDLE, scale: 0.92 })
             .onClick(() => this.triggerSlotTap(slot))
           }
-        }, (slot: TouchBarSlot) => `${this.activeSceneId}_${slot.id}_${slot.label}_${slot.icon}_${slot.accentColor}_${slot.actionType}_${slot.hidUsage}_${slot.modMask}_${slot.usePrimaryMod ? 1 : 0}_${slot.systemActionKind}_${slot.autoPaste ? 1 : 0}_${slot.modifierUsage}_${this.osLayout}_${this.isSlotHighlighted(slot) ? 1 : 0}_${this.isSlotModifierLocked(slot) ? 1 : 0}`)
+        }, (slot: TouchBarSlot) => `${this.activeSceneId}_${slot.id}_${slot.actionType}_${this.configRevision}_${this.osLayout}`)
       }
       .alignItems(VerticalAlign.Center)
     }

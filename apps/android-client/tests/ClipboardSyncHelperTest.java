@@ -86,6 +86,32 @@ public final class ClipboardSyncHelperTest {
                 "reset() must clear suppression immediately");
         }
 
+        // 5. Local-sent -> remote-receive echo suppression (Touch Bar text snippet).
+        {
+            final ClipboardSyncHelper guard = new ClipboardSyncHelper();
+            final String snippet = "git status -sb";
+            guard.recordLocalSent(snippet, 30_000L);
+
+            check(guard.shouldSuppressRemoteReceive(snippet, 30_000L),
+                "remote echo of local sent snippet at 0 ms must be suppressed");
+            check(guard.shouldSuppressRemoteReceive(snippet, 31_499L),
+                "remote echo of local sent snippet at 1499 ms must still be suppressed");
+            check(!guard.shouldSuppressRemoteReceive("other text", 30_500L),
+                "different remote text inside window must not be suppressed");
+            check(!guard.shouldSuppressRemoteReceive(snippet, 31_500L),
+                "remote echo at 1500 ms boundary must be allowed");
+
+            // Clock rollback clears suppression cleanly
+            guard.recordLocalSent(snippet, 40_000L);
+            check(!guard.shouldSuppressRemoteReceive(snippet, 39_999L),
+                "clock rollback must not trap remote receive suppression");
+
+            guard.recordLocalSent(snippet, 50_000L);
+            guard.reset();
+            check(!guard.shouldSuppressRemoteReceive(snippet, 50_100L),
+                "reset() must clear local-sent echo guard");
+        }
+
         if (failures != 0) {
             System.exit(1);
         }

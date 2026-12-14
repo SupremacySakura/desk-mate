@@ -324,6 +324,31 @@ public final class TouchBarCustomScenesTest {
             TouchBarCustomScenes.resolveModifierForHost(modSlot, false).hidUsage, "win primary mod LCTRL");
     }
 
+    private static void testSceneMatcherClockRollbackProtection() {
+        final TouchBarCustomScenes.TouchBarConfig cfg = TouchBarCustomScenes.createDefaultConfig();
+        final TouchBarCustomScenes.TouchBarSceneMatcher matcher =
+            new TouchBarCustomScenes.TouchBarSceneMatcher();
+        // Start in general scene
+        final TouchBarCustomScenes.MatcherStepResult s0 = matcher.update(cfg, "", 0, 10_000L);
+        assertEquals(TouchBarCustomScenes.SCENE_ID_GENERAL, s0.activeSceneId, "init general");
+
+        // Candidate browser arrives at t=10_000 (starts debounce)
+        final TouchBarCustomScenes.MatcherStepResult s1 =
+            matcher.update(cfg, "com.apple.Safari", 2, 10_000L);
+        assertEquals(TouchBarCustomScenes.SCENE_ID_GENERAL, s1.activeSceneId, "pending browser");
+
+        // Clock rolls back to t=5_000: pendingSinceMs should clamp to 5_000, not get stuck forever
+        final TouchBarCustomScenes.MatcherStepResult s2 =
+            matcher.update(cfg, "com.apple.Safari", 2, 5_000L);
+        assertEquals(TouchBarCustomScenes.SCENE_ID_GENERAL, s2.activeSceneId, "still pending after rollback");
+
+        // After >= 350 ms from rolled-back anchor (t=5_350), switch must succeed
+        final TouchBarCustomScenes.MatcherStepResult s3 =
+            matcher.update(cfg, "com.apple.Safari", 2, 5_350L);
+        assertEquals(TouchBarCustomScenes.SCENE_ID_BROWSER, s3.activeSceneId, "switched after rollback + debounce");
+        assertTrue(s3.switched, "switched flag true after rollback");
+    }
+
     public static void main(String[] args) {
         testBuiltInPresetsAndReset();
         testJsonRoundTripAndCorruptionRecovery();
@@ -332,6 +357,7 @@ public final class TouchBarCustomScenesTest {
         testSceneMatcherPriorityAndDebounce();
         testRecentAppsLruAndDirtyFlag();
         testShortcutFormattingAndWinOverride();
+        testSceneMatcherClockRollbackProtection();
         System.out.println("TouchBarCustomScenesTest: ALL PASSED");
     }
 }
