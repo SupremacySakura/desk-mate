@@ -305,6 +305,37 @@ private final class DisplayBrightnessAdapter {
     }
 }
 
+/// Dynamic runtime bridge to login.framework for immediate macOS screen lock.
+private final class ScreenLockAdapter {
+    typealias LockScreenFn = @convention(c) () -> Void
+
+    private let handle: UnsafeMutableRawPointer?
+    private let lockFn: LockScreenFn?
+
+    init() {
+        let path = "/System/Library/PrivateFrameworks/login.framework/Versions/Current/login"
+        let h = dlopen(path, RTLD_LAZY)
+        self.handle = h
+        if let h {
+            self.lockFn = dlsym(h, "SACLockScreenImmediate").map { unsafeBitCast($0, to: LockScreenFn.self) }
+        } else {
+            self.lockFn = nil
+        }
+    }
+
+    deinit {
+        if let handle {
+            dlclose(handle)
+        }
+    }
+
+    func lockImmediate() -> Bool {
+        guard let lockFn else { return false }
+        lockFn()
+        return true
+    }
+}
+
 /// Real-time 512-point Hann-windowed 16-band logarithmic FFT analyzer using Accelerate/vDSP.
 private final class AudioSpectrumAnalyzer {
     private let fftSize = 512
@@ -568,6 +599,7 @@ final class TouchBarCoordinator {
 
     private let mrStream = MediaRemoteStreamClient()
     private let displayBrightness = DisplayBrightnessAdapter()
+    private let screenLock = ScreenLockAdapter()
     private let spectrumAnalyzer = AudioSpectrumAnalyzer()
     private let spectrumLock = NSLock()
 
@@ -2158,35 +2190,37 @@ final class TouchBarCoordinator {
     // MARK: - Actions (0x16)
 
     private func executeAction(kind: UInt8, param: Int32, payload: String) {
-        switch kind {
-        case 1:
-            setSystemVolume(percent: param)
-        case 2:
-            if !displayBrightness.setBrightness(percent: param) {
+        guard let action = TouchBarActionRouter.parse(kind: kind, param: param, payload: payload) else {
+            return
+        }
+        switch action {
+        case .setVolume(let volumePct):
+            setSystemVolume(percent: volumePct)
+        case .setBrightness(let brightnessPct):
+            if !displayBrightness.setBrightness(percent: brightnessPct) {
                 let (cur, valid) = displayBrightness.getBrightnessPct()
                 if valid {
-                    let delta = Int(param) - Int(cur)
+                    let delta = Int(brightnessPct) - Int(cur)
                     if abs(delta) >= 4 {
                         postSystemMediaKey(delta > 0 ? NX_KEYTYPE_BRIGHTNESS_UP : NX_KEYTYPE_BRIGHTNESS_DOWN)
                     }
                 }
             }
-        case 3:
+        case .toggleMute:
             toggleSystemMute()
-        case 4:
+        case .playPause:
             if !mrStream.sendCommand("CMD:PLAY_PAUSE") {
                 postSystemMediaKey(NX_KEYTYPE_PLAY)
             }
-        case 5:
+        case .nextTrack:
             if !mrStream.sendCommand("CMD:NEXT") {
                 postSystemMediaKey(NX_KEYTYPE_NEXT)
             }
-        case 6:
+        case .prevTrack:
             if !mrStream.sendCommand("CMD:PREV") {
                 postSystemMediaKey(NX_KEYTYPE_PREVIOUS)
             }
-        case 7:
-            let targetMs = UInt32(max(0, param))
+        case .seekMs(let targetMs):
             let sec = Double(targetMs) / 1000.0
             _ = mrStream.sendCommand(String(format: "CMD:SEEK:%.3f", sec))
             if currentMedia.trackId != 0 {
@@ -2194,16 +2228,37 @@ final class TouchBarCoordinator {
                 currentMedia.anchorUptimeSec = ProcessInfo.processInfo.systemUptime
                 mediaDirty = true
             }
-        case 8:
-            if !payload.isEmpty {
-                ClipboardSyncCoordinator.shared.writeRemoteTextToPasteboard(payload, notifyToast: false)
+        case .writeClipboard(let text):
+            if !text.isEmpty {
+                ClipboardSyncCoordinator.shared.writeRemoteTextToPasteboard(text, notifyToast: false)
             }
-        case 9:
+        case .cycleInputMethod:
             cycleInputMethod()
-        case 11:
+        case .lockScreen:
+            lockScreen()
+        case .screenshot:
             postScreenshotShortcut()
-        default:
-            break
+        }
+    }
+
+    private func lockScreen() {
+        if screenLock.lockImmediate() {
+            NSLog("[DeskMate][TouchBar] locked screen via SACLockScreenImmediate")
+            return
+        }
+        NSLog("[DeskMate][TouchBar] SACLockScreenImmediate unavailable, falling back to Ctrl+Cmd+Q")
+        postLockScreenShortcut()
+    }
+
+    private func postLockScreenShortcut() {
+        let source = CGEventSource(stateID: .hidSystemState)
+        if let down = CGEvent(keyboardEventSource: source, virtualKey: 12, keyDown: true),
+           let up = CGEvent(keyboardEventSource: source, virtualKey: 12, keyDown: false) {
+            let flags: CGEventFlags = [.maskControl, .maskCommand]
+            down.flags = flags
+            up.flags = flags
+            down.post(tap: .cghidEventTap)
+            up.post(tap: .cghidEventTap)
         }
     }
 

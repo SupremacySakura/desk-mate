@@ -137,10 +137,13 @@ void HostController::ensure_capture_for_channel(
   sync_in.runtime_main10_fallback_latched = runtime_latched;
   sync_in.negotiated_pixel_format = profile->pixel_format;
   sync_in.active_capture_pixel_format = prev_active_pf;
+  const bool is_reconfiguring = ch->session->is_reconfiguring();
+  const bool awaiting_first_idr = ch->session->is_awaiting_first_idr();
   sync_in.capture_running = cap_running_now;
-  sync_in.is_reconfiguring = ch->session->is_reconfiguring();
+  sync_in.is_reconfiguring = is_reconfiguring || awaiting_first_idr;
+  sync_in.awaiting_first_idr = awaiting_first_idr;
   const auto sync_plan = plan_pixel_format_sync(sync_in);
-  if (ch->session->is_reconfiguring()) {
+  if (sync_in.is_reconfiguring && !sync_in.awaiting_first_idr) {
     return;
   }
   if (sync_plan.kind == PixelFormatSyncKind::ReconfigureAndWait) {
@@ -187,6 +190,9 @@ void HostController::ensure_capture_for_channel(
         ch->active_capture_pixel_format == sync_plan.target_pixel_format &&
         std::abs(ch->capture_refresh_hz - target_hz) < 0.02;
     if (ch->capture != nullptr && same_config) {
+      if (awaiting_first_idr) {
+        ch->capture->request_keyframe();
+      }
       return;
     }
     if (same_config && std::chrono::steady_clock::now() < ch->retry_after) {
@@ -298,8 +304,9 @@ void HostController::ensure_capture_for_channel(
     const auto [max_w, max_h] = ch->session->peer_max_resolution();
     const auto [mirror_w, mirror_h] = compute_mirror_output_size(
         phys_w, phys_h, static_cast<int>(max_w), static_cast<int>(max_h));
-    if (profile->resolution.width != mirror_w ||
-        profile->resolution.height != mirror_h) {
+    if (!sync_in.is_reconfiguring &&
+        (profile->resolution.width != mirror_w ||
+         profile->resolution.height != mirror_h)) {
       if (ch->session->request_resolution_reconfigure(
               mirror_w, mirror_h, profile->resolution.refresh_hz)) {
         {

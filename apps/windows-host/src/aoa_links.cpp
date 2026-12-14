@@ -291,6 +291,18 @@ bool SessionLink::is_reconfiguring() const {
          session_->state() == deskmate::protocol::SessionState::Reconfiguring;
 }
 
+bool SessionLink::is_awaiting_first_idr() const {
+  std::lock_guard lock(session_mutex_);
+  if (session_ == nullptr ||
+      session_->state() != deskmate::protocol::SessionState::Reconfiguring) {
+    return false;
+  }
+  const auto& reconf = session_->reconfiguration();
+  return reconf.has_value() &&
+         reconf->phase ==
+             deskmate::protocol::ReconfigurationPhase::AwaitingFirstIdr;
+}
+
 bool SessionLink::peer_supports_hdr10() const {
   if (!allow_hevc_ || !allow_hdr10_p010_) {
     return false;

@@ -491,8 +491,21 @@ PixelFormatSyncAction plan_pixel_format_sync(
   action.fallback_8bit = fallback_8bit;
 
   if (input.is_reconfiguring) {
-    action.kind = PixelFormatSyncKind::KeepCurrent;
-    action.target_pixel_format = input.active_capture_pixel_format;
+    if (!input.awaiting_first_idr) {
+      action.kind = PixelFormatSyncKind::KeepCurrent;
+      action.target_pixel_format = input.active_capture_pixel_format;
+      return action;
+    }
+    // ReconfigurationPhase::AwaitingFirstIdr: device already committed the
+    // new stream (active_video_stream() carries the new pixel_format). Never
+    // initiate another reconfigure here; start/restart capture immediately on
+    // negotiated_pixel_format so Host emits the first IDR to finish commit.
+    action.target_pixel_format = input.negotiated_pixel_format;
+    action.kind = (!input.capture_running ||
+                   input.active_capture_pixel_format !=
+                       input.negotiated_pixel_format)
+                      ? PixelFormatSyncKind::RestartCapture
+                      : PixelFormatSyncKind::KeepCurrent;
     return action;
   }
   if (desired != input.negotiated_pixel_format) {
