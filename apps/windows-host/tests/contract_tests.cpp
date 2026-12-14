@@ -4341,100 +4341,237 @@ void test_windows_game_touch_mode_full_lifecycle() {
   const auto cap = describe_touch_capability(TouchInputMode::GameTouch, false);
   CHECK(!cap.fallback_active);
 
-  // 2. Zero-latency press + drag + normal release (>= 28 ms) on negative rect.
+  // 2. Single-finger drag past drag_break_px immediately triggers LeftDown +
+  //    LeftDrag, and stationary hold for 24 ms triggers LeftDown via tick()
+  //    (with has_pending_release() == true during the 24 ms grace window).
   MockTouchSink sink;
   InputInjector inj({-240, -1840, 2800, 1840}, &sink,
                     TouchInputMode::GameTouch);
+  // 2a. Immediate drag break (> drag_break_px = 14.72 px on 2800x1840).
   CHECK(inj.inject(make_mt(InputKind::TouchDown, 0, 0.5F, 0.5F, true), 1.000));
-  CHECK(inj.primary_down());
-  CHECK(!inj.has_pending_release());
-  CHECK(sink.mouse_events.size() == 2U);
+  CHECK(!inj.primary_down());
+  CHECK(inj.has_pending_release());
+  CHECK(sink.mouse_events.size() == 1U);
   CHECK(sink.mouse_events[0].first == MouseActionKind::Move);
-  CHECK(sink.mouse_events[1].first == MouseActionKind::LeftDown);
-  CHECK(sink.mouse_events[1].second.first == 1160);
-  CHECK(sink.mouse_events[1].second.second == -920);
+  CHECK(sink.mouse_events[0].second.first == 1160);
+  CHECK(sink.mouse_events[0].second.second == -920);
 
   CHECK(inj.inject(make_mt(InputKind::TouchMove, 0, 0.6F, 0.5F, true), 1.005));
-  CHECK(sink.mouse_events.back().first == MouseActionKind::LeftDrag);
+  CHECK(inj.primary_down());
+  CHECK(!inj.has_pending_release());
+  CHECK(sink.mouse_events.size() == 4U);
+  CHECK(sink.mouse_events[2].first == MouseActionKind::LeftDown);
+  CHECK(sink.mouse_events[2].second.first == 1160);
+  CHECK(sink.mouse_events[3].first == MouseActionKind::LeftDrag);
 
   CHECK(inj.inject(make_mt(InputKind::TouchUp, 0, 0.6F, 0.5F, true), 1.050));
   CHECK(sink.mouse_events.back().first == MouseActionKind::LeftUp);
   CHECK(!inj.primary_down());
   CHECK(!inj.has_pending_release());
 
-  // 3. Ultra-fast tap (< 28 ms) holds LeftDown until tick() reaches 28 ms.
+  // 2b. Stationary hold commits LeftDown via tick() at >= 24 ms.
   sink.mouse_events.clear();
-  CHECK(inj.inject(make_mt(InputKind::TouchDown, 1, 0.25F, 0.25F, true), 2.000));
+  CHECK(inj.inject(make_mt(InputKind::TouchDown, 1, 0.4F, 0.4F, true), 1.500));
+  CHECK(!inj.primary_down());
+  CHECK(inj.has_pending_release());
+  inj.tick(1.515);
+  CHECK(!inj.primary_down());
+  CHECK(inj.has_pending_release());
+  inj.tick(1.524);
   CHECK(inj.primary_down());
-  CHECK(inj.inject(make_mt(InputKind::TouchUp, 1, 0.25F, 0.25F, true), 2.010));
+  CHECK(!inj.has_pending_release());
+  CHECK(sink.mouse_events.back().first == MouseActionKind::LeftDown);
+  CHECK(inj.inject(make_mt(InputKind::TouchUp, 1, 0.4F, 0.4F, true), 1.560));
+  CHECK(!inj.primary_down());
+  CHECK(sink.mouse_events.back().first == MouseActionKind::LeftUp);
+
+  // 3. Ultra-fast single tap (10 ms < 24 ms): lift emits LeftDown and holds
+  //    28 ms until tick() emits LeftUp; rapid consecutive tap auto-flushes
+  //    previous LeftUp before next Move/LeftDown.
+  sink.mouse_events.clear();
+  CHECK(inj.inject(make_mt(InputKind::TouchDown, 2, 0.25F, 0.25F, true), 2.000));
+  CHECK(!inj.primary_down());
+  CHECK(inj.has_pending_release());
+  CHECK(inj.inject(make_mt(InputKind::TouchUp, 2, 0.25F, 0.25F, true), 2.010));
   CHECK(inj.has_pending_release());
   CHECK(inj.primary_down());
   CHECK(sink.mouse_events.back().first == MouseActionKind::LeftDown);
 
-  inj.tick(2.020);
+  inj.tick(2.030);
   CHECK(inj.has_pending_release());
   CHECK(inj.primary_down());
 
-  inj.tick(2.028);
+  inj.tick(2.038);
   CHECK(!inj.has_pending_release());
   CHECK(!inj.primary_down());
   CHECK(sink.mouse_events.back().first == MouseActionKind::LeftUp);
 
-  // 4. Rapid second tap within 28 ms flushes first LeftUp before second LeftDown.
+  // Rapid second tap within 28 ms auto-flushes first LeftUp before second Move.
   sink.mouse_events.clear();
-  CHECK(inj.inject(make_mt(InputKind::TouchDown, 2, 0.2F, 0.2F, true), 3.000));
-  CHECK(inj.inject(make_mt(InputKind::TouchUp, 2, 0.2F, 0.2F, true), 3.008));
+  CHECK(inj.inject(make_mt(InputKind::TouchDown, 3, 0.2F, 0.2F, true), 3.000));
+  CHECK(inj.inject(make_mt(InputKind::TouchUp, 3, 0.2F, 0.2F, true), 3.008));
   CHECK(inj.has_pending_release());
-  CHECK(inj.inject(make_mt(InputKind::TouchDown, 3, 0.8F, 0.8F, true), 3.015));
-  CHECK(!inj.has_pending_release());
   CHECK(inj.primary_down());
-  // Sequence must be: Move1, LeftDown1, LeftUp1, Move2, LeftDown2.
+  CHECK(inj.inject(make_mt(InputKind::TouchDown, 4, 0.8F, 0.8F, true), 3.015));
+  CHECK(inj.has_pending_release());
+  CHECK(!inj.primary_down());
+  // Sequence so far: Move1(down), Move1(up-commit), LeftDown1, LeftUp1, Move2.
   CHECK(sink.mouse_events.size() == 5U);
-  CHECK(sink.mouse_events[2].first == MouseActionKind::LeftUp);
-  CHECK(sink.mouse_events[4].first == MouseActionKind::LeftDown);
-  CHECK(inj.inject(make_mt(InputKind::TouchUp, 3, 0.8F, 0.8F, true), 3.020));
-  inj.tick(3.045);
+  CHECK(sink.mouse_events[2].first == MouseActionKind::LeftDown);
+  CHECK(sink.mouse_events[3].first == MouseActionKind::LeftUp);
+  CHECK(sink.mouse_events[4].first == MouseActionKind::Move);
+  CHECK(inj.inject(make_mt(InputKind::TouchUp, 4, 0.8F, 0.8F, true), 3.020));
+  CHECK(inj.primary_down());
+  CHECK(sink.mouse_events.back().first == MouseActionKind::LeftDown);
+  inj.tick(3.050);
   CHECK(!inj.primary_down());
   CHECK(!inj.has_pending_release());
+  CHECK(sink.mouse_events.back().first == MouseActionKind::LeftUp);
 
-  // 5. Two-finger tap -> Right click at midpoint.
+  // 4. Staggered two-finger right-click cancel:
+  //    Finger 1 lands at t=4.000 (commit=true), Finger 2 lands at t=4.015,
+  //    midpoint jitters 22 px on 2800x1840 (< 33.12 px deadzone), fingers lift
+  //    staggered at t=4.300 / t=4.320 (305 ms): ZERO LeftDown/LeftUp/scroll;
+  //    lift emits RightDown with 32 ms hold until tick(4.355) emits RightUp.
+  auto make_mt_count = [](InputKind kind, std::uint8_t id, float x, float y,
+                          bool commit, std::uint8_t count) {
+    InputEvent ev = make_mt(kind, id, x, y, commit);
+    ev.flags = static_cast<std::uint16_t>(
+        (ev.flags & ~kInputFlagContactCountMask) |
+        ((static_cast<std::uint16_t>(count) << kInputFlagContactCountShift) &
+         kInputFlagContactCountMask));
+    return ev;
+  };
   sink.mouse_events.clear();
-  CHECK(inj.inject(make_mt(InputKind::TouchDown, 4, 0.4F, 0.5F, false), 4.000));
-  CHECK(inj.inject(make_mt(InputKind::TouchDown, 5, 0.6F, 0.5F, true), 4.000));
-  CHECK(inj.inject(make_mt(InputKind::TouchUp, 4, 0.4F, 0.5F, false), 4.080));
-  CHECK(inj.inject(make_mt(InputKind::TouchUp, 5, 0.6F, 0.5F, true), 4.080));
-  bool saw_rdown = false;
-  bool saw_rup = false;
+  sink.scrolls.clear();
+  CHECK(inj.inject(make_mt_count(InputKind::TouchDown, 5, 0.40F, 0.50F, true, 1), 4.000));
+  CHECK(inj.inject(make_mt_count(InputKind::TouchDown, 6, 0.60F, 0.50F, true, 2), 4.015));
+  // Jitter midpoint by ~22 px vertically (22 / 1840 ~= 0.01195).
+  CHECK(inj.inject(make_mt_count(InputKind::TouchMove, 5, 0.40F, 0.51195F, false, 2), 4.120));
+  CHECK(inj.inject(make_mt_count(InputKind::TouchMove, 6, 0.60F, 0.51195F, true, 2), 4.120));
+  CHECK(inj.inject(make_mt_count(InputKind::TouchUp, 5, 0.40F, 0.51195F, true, 1), 4.300));
+  CHECK(inj.inject(make_mt_count(InputKind::TouchUp, 6, 0.60F, 0.51195F, true, 0), 4.320));
+  CHECK(sink.scrolls.empty());
+  bool saw_ldown = false;
+  bool saw_lup = false;
+  int rdown_count = 0;
+  int rup_count = 0;
   for (const auto& ev : sink.mouse_events) {
-    if (ev.first == MouseActionKind::RightDown) saw_rdown = true;
-    if (ev.first == MouseActionKind::RightUp) saw_rup = true;
+    if (ev.first == MouseActionKind::LeftDown) saw_ldown = true;
+    if (ev.first == MouseActionKind::LeftUp) saw_lup = true;
+    if (ev.first == MouseActionKind::RightDown) ++rdown_count;
+    if (ev.first == MouseActionKind::RightUp) ++rup_count;
   }
-  CHECK(saw_rdown && saw_rup);
+  CHECK(!saw_ldown);
+  CHECK(!saw_lup);
+  CHECK(rdown_count == 1);
+  CHECK(rup_count == 0);
+  CHECK(inj.has_pending_release());
 
-  // 6. Two-finger scroll -> emits scroll, no shortcuts.
+  inj.tick(4.340);
+  CHECK(inj.has_pending_release());
+  CHECK(sink.mouse_events.back().first == MouseActionKind::RightDown);
+
+  inj.tick(4.355);
+  CHECK(!inj.has_pending_release());
+  CHECK(sink.mouse_events.back().first == MouseActionKind::RightUp);
+
+  // 5. Mid-drag 2nd-finger cancel: single-finger drag starts, 2nd finger lands
+  //    -> RightDown strictly precedes LeftUp, tick() 32 ms later emits RightUp,
+  //    and lifting both fingers does NOT emit a second RightDown.
+  sink.mouse_events.clear();
+  CHECK(inj.inject(make_mt_count(InputKind::TouchDown, 7, 0.30F, 0.50F, true, 1), 5.000));
+  CHECK(inj.inject(make_mt_count(InputKind::TouchMove, 7, 0.35F, 0.50F, true, 1), 5.005));
+  CHECK(inj.primary_down());
+  const std::size_t idx_before_cancel = sink.mouse_events.size();
+  CHECK(inj.inject(make_mt_count(InputKind::TouchDown, 8, 0.60F, 0.50F, true, 2), 5.020));
+  CHECK(!inj.primary_down());
+  CHECK(inj.has_pending_release());
+  int first_rdown_idx = -1;
+  int first_lup_idx = -1;
+  for (std::size_t i = idx_before_cancel; i < sink.mouse_events.size(); ++i) {
+    if (sink.mouse_events[i].first == MouseActionKind::RightDown &&
+        first_rdown_idx < 0) {
+      first_rdown_idx = static_cast<int>(i);
+    }
+    if (sink.mouse_events[i].first == MouseActionKind::LeftUp &&
+        first_lup_idx < 0) {
+      first_lup_idx = static_cast<int>(i);
+    }
+  }
+  CHECK(first_rdown_idx >= 0 && first_lup_idx > first_rdown_idx);
+
+  // Moving while both fingers remain down must not re-arm two-finger right-click.
+  CHECK(inj.inject(make_mt_count(InputKind::TouchMove, 7, 0.36F, 0.50F, false, 2), 5.030));
+  CHECK(inj.inject(make_mt_count(InputKind::TouchMove, 8, 0.61F, 0.50F, true, 2), 5.030));
+  inj.tick(5.055);
+  CHECK(!inj.has_pending_release());
+  CHECK(sink.mouse_events.back().first == MouseActionKind::RightUp);
+
+  const std::size_t count_before_lift = sink.mouse_events.size();
+  CHECK(inj.inject(make_mt_count(InputKind::TouchUp, 7, 0.36F, 0.50F, true, 1), 5.065));
+  CHECK(inj.inject(make_mt_count(InputKind::TouchUp, 8, 0.61F, 0.50F, true, 0), 5.075));
+  for (std::size_t i = count_before_lift; i < sink.mouse_events.size(); ++i) {
+    CHECK(sink.mouse_events[i].first != MouseActionKind::RightDown);
+  }
+
+  // 6. TouchCancel and reset() during pending right-click hold immediately
+  //    flush RightUp so the right mouse button never sticks.
+  sink.mouse_events.clear();
+  CHECK(inj.inject(make_mt(InputKind::TouchDown, 9, 0.40F, 0.50F, false), 6.000));
+  CHECK(inj.inject(make_mt(InputKind::TouchDown, 10, 0.60F, 0.50F, true), 6.000));
+  CHECK(inj.inject(make_mt(InputKind::TouchUp, 9, 0.40F, 0.50F, false), 6.040));
+  CHECK(inj.inject(make_mt(InputKind::TouchUp, 10, 0.60F, 0.50F, true), 6.040));
+  CHECK(inj.has_pending_release());
+  CHECK(sink.mouse_events.back().first == MouseActionKind::RightDown);
+  CHECK(inj.inject(make_mt(InputKind::TouchCancel, 9, 0.40F, 0.50F, true), 6.045));
+  CHECK(!inj.has_pending_release());
+  CHECK(sink.mouse_events.back().first == MouseActionKind::RightUp);
+
+  sink.mouse_events.clear();
+  CHECK(inj.inject(make_mt(InputKind::TouchDown, 11, 0.40F, 0.50F, false), 6.200));
+  CHECK(inj.inject(make_mt(InputKind::TouchDown, 12, 0.60F, 0.50F, true), 6.200));
+  CHECK(inj.inject(make_mt(InputKind::TouchUp, 11, 0.40F, 0.50F, false), 6.240));
+  CHECK(inj.inject(make_mt(InputKind::TouchUp, 12, 0.60F, 0.50F, true), 6.240));
+  CHECK(inj.has_pending_release());
+  CHECK(sink.mouse_events.back().first == MouseActionKind::RightDown);
+  inj.reset();
+  CHECK(!inj.has_pending_release());
+  CHECK(sink.mouse_events.back().first == MouseActionKind::RightUp);
+
+  // 7. Large two-finger swipe (> 40 px) scrolls normally without right-click;
+  //    three-finger swipe emits zero OS shortcuts and leaks no left button.
   sink.scrolls.clear();
   sink.shortcuts.clear();
-  CHECK(inj.inject(make_mt(InputKind::TouchDown, 6, 0.4F, 0.5F, false), 5.000));
-  CHECK(inj.inject(make_mt(InputKind::TouchDown, 7, 0.6F, 0.5F, true), 5.000));
-  CHECK(inj.inject(make_mt(InputKind::TouchMove, 6, 0.4F, 0.6F, false), 5.020));
-  CHECK(inj.inject(make_mt(InputKind::TouchMove, 7, 0.6F, 0.6F, true), 5.020));
-  CHECK(inj.inject(make_mt(InputKind::TouchUp, 6, 0.4F, 0.6F, false), 5.040));
-  CHECK(inj.inject(make_mt(InputKind::TouchUp, 7, 0.6F, 0.6F, true), 5.040));
+  sink.mouse_events.clear();
+  CHECK(inj.inject(make_mt(InputKind::TouchDown, 13, 0.4F, 0.5F, false), 7.000));
+  CHECK(inj.inject(make_mt(InputKind::TouchDown, 14, 0.6F, 0.5F, true), 7.000));
+  CHECK(inj.inject(make_mt(InputKind::TouchMove, 13, 0.4F, 0.6F, false), 7.020));
+  CHECK(inj.inject(make_mt(InputKind::TouchMove, 14, 0.6F, 0.6F, true), 7.020));
+  CHECK(inj.inject(make_mt(InputKind::TouchUp, 13, 0.4F, 0.6F, false), 7.040));
+  CHECK(inj.inject(make_mt(InputKind::TouchUp, 14, 0.6F, 0.6F, true), 7.040));
   CHECK(!sink.scrolls.empty());
   CHECK(sink.shortcuts.empty());
+  for (const auto& ev : sink.mouse_events) {
+    CHECK(ev.first != MouseActionKind::RightDown);
+  }
 
-  // 7. Three-finger and four-finger swipes emit ZERO OS shortcuts.
   sink.shortcuts.clear();
-  CHECK(inj.inject(make_mt(InputKind::TouchDown, 10, 0.3F, 0.5F, false), 6.000));
-  CHECK(inj.inject(make_mt(InputKind::TouchDown, 11, 0.5F, 0.5F, false), 6.000));
-  CHECK(inj.inject(make_mt(InputKind::TouchDown, 12, 0.7F, 0.5F, true), 6.000));
-  CHECK(inj.inject(make_mt(InputKind::TouchMove, 10, 0.3F, 0.2F, false), 6.030));
-  CHECK(inj.inject(make_mt(InputKind::TouchMove, 11, 0.5F, 0.2F, false), 6.030));
-  CHECK(inj.inject(make_mt(InputKind::TouchMove, 12, 0.7F, 0.2F, true), 6.030));
-  CHECK(inj.inject(make_mt(InputKind::TouchUp, 10, 0.3F, 0.2F, false), 6.050));
-  CHECK(inj.inject(make_mt(InputKind::TouchUp, 11, 0.5F, 0.2F, false), 6.050));
-  CHECK(inj.inject(make_mt(InputKind::TouchUp, 12, 0.7F, 0.2F, true), 6.050));
+  sink.mouse_events.clear();
+  CHECK(inj.inject(make_mt(InputKind::TouchDown, 15, 0.3F, 0.5F, true), 8.000));
+  CHECK(inj.inject(make_mt(InputKind::TouchMove, 15, 0.35F, 0.5F, true), 8.005));
+  CHECK(inj.primary_down());
+  CHECK(inj.inject(make_mt(InputKind::TouchDown, 16, 0.5F, 0.5F, false), 8.010));
+  CHECK(inj.inject(make_mt(InputKind::TouchDown, 17, 0.7F, 0.5F, true), 8.010));
+  CHECK(!inj.primary_down());
+  CHECK(inj.inject(make_mt(InputKind::TouchMove, 15, 0.35F, 0.2F, false), 8.030));
+  CHECK(inj.inject(make_mt(InputKind::TouchMove, 16, 0.5F, 0.2F, false), 8.030));
+  CHECK(inj.inject(make_mt(InputKind::TouchMove, 17, 0.7F, 0.2F, true), 8.030));
+  CHECK(inj.inject(make_mt(InputKind::TouchUp, 15, 0.35F, 0.2F, false), 8.050));
+  CHECK(inj.inject(make_mt(InputKind::TouchUp, 16, 0.5F, 0.2F, false), 8.050));
+  CHECK(inj.inject(make_mt(InputKind::TouchUp, 17, 0.7F, 0.2F, true), 8.050));
   CHECK(sink.shortcuts.empty());
+  CHECK(!inj.primary_down());
 }
 
 void test_windows_virtual_trackpad_offscreen_cursor_recenter() {
