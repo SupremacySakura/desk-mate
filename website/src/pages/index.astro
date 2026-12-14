@@ -153,24 +153,24 @@ const features = [
 	},
 	{
 		icon: 'video' as const,
-		title: '120Hz 硬编硬解 · Display P3 色彩还原',
-		body: '全链路 8-bit 硬件编解码 HEVC / H.264，支持 60 / 90 / 120 Hz；支持自动 / 标准 sRGB / 广色域 P3（0x1A 热重配）、镜像主屏、文字清晰模式与最高码率上限（0x0D 热更新）及 HiDPI 三档缩放。',
-		meta: '8-bit VUI 对齐 · Display P3 · ≤ 600 KiB VBV 封顶',
+		title: '120Hz 真 10-bit / HDR10 · Display P3',
+		body: '全链路硬编硬解 HEVC Main10（P010）/ H.264，支持 60 / 90 / 120 Hz；支持「关闭 8-bit / 10-bit SDR / 真 HDR」与「自动 / sRGB / Display P3」（0x1A 热重配）、镜像主屏、文字清晰、最高码率（0x0D）及 HiDPI 缩放，硬件不支持自动无感回退 8-bit。',
+		meta: 'HEVC Main10 P010 · BT.2020 PQ · ≤ 600 KiB VBV 封顶',
 		span: 'wide',
-		diagram: ['标准 sRGB / Display P3', '自动 / 15–80 Mbps', '较大文字 / 默认 / 更多空间'],
+		diagram: ['10-bit SDR / HDR10', 'Display P3 / 15–80 Mbps', '较大文字 / 默认 / 更多空间'],
 	},
 	{
 		icon: 'touch' as const,
-		title: '四模式触控 · 450 ms 防误触 & 画布手势',
-		body: '兼容手势映射、单点触控、虚拟触控板、原生屏幕触控；接入 M-Pencil / Stylus 自动旁路并启用 450 ms 悬停续期防误触、持久化掌压屏蔽与 HUD「仅笔防误触」，双指缩放/平移/旋转直通 Windows PT_TOUCH 与 macOS 平滑缩放。',
-		meta: 'CGEvent / Smooth Zoom · Windows Ink / PT_TOUCH',
+		title: '触屏游戏直控 · 450 ms 防误触 & 画布手势',
+		body: '支持兼容手势、单点、虚拟触控板、原生屏幕触控（Windows PT_TOUCH 多屏负坐标与帧级对账）及 Windows 触屏游戏模式（卡牌/策略跨屏直控）；接入 M-Pencil / Stylus 自动旁路并启用 450 ms 悬停续期防误触与 HUD「仅笔防误触」。',
+		meta: 'GameTouch / PT_TOUCH · Windows Ink · CGEvent',
 		span: 'third',
 	},
 	{
 		icon: 'reconnect' as const,
-		title: '< 300 ms 四模式热切换 & Touch Bar',
-		body: '「扩展副屏 / 镜像主屏 / 键盘与触控板 / 数位板」四态不断开 USB 热切换；键鼠模式提供全键盘、多点触控板与深色 OLED Touch Bar（歌词、12 频段频谱、快捷宏）。',
-		meta: 'SetWorkMode 0x0C · 四模式热切换 · 切回强制首帧 IDR',
+		title: '< 300 ms 四模式热切换 & 自定义 Touch Bar',
+		body: '「扩展副屏 / 镜像主屏 / 键盘与触控板 / 数位板」不断开 USB 热切换；Touch Bar 支持歌词/频谱与最多 12 套自定义场景（4–8 槽位可视化编辑、350 ms 前台应用自动切换、组合键/锁屏动作/短文本/修饰键锁定）。',
+		meta: 'SetWorkMode 0x0C · 12 套场景 · 350 ms 防抖切换',
 		span: 'third',
 	},
 	{
@@ -240,7 +240,7 @@ const steps = [
 
 <LandingLayout
 	title="桌伴副屏 DeskMate — 一根 USB-C 线，把鸿蒙 / Android 平板变成 macOS / Windows 的 120Hz 独立扩展副屏"
-	description="桌伴副屏（DeskMate）通过 USB-C AOA 有线连接（不经网络），把 HarmonyOS NEXT 与 Android 平板/手机变成 macOS / Windows 的 120Hz 独立扩展副屏：多设备并接与排列记忆、四模式反向触控、数位屏防误触直画与纯数位板、8-bit / Display P3 色彩还原、键鼠台 + Touch Bar、双向音频与纯 USB 虚拟麦克风，移动端零网络权限。"
+	description="桌伴副屏（DeskMate）通过 USB-C AOA 有线连接（不经网络），把 HarmonyOS NEXT 与 Android 平板/手机变成 macOS / Windows 的 120Hz 独立扩展副屏：全链路真 10-bit / HDR10（HEVC Main10 P010）、多设备排列记忆、触屏游戏直控与多模式反控、数位屏防误触直画与纯数位板、键鼠台 + 自定义 Touch Bar、双向音频与纯 USB 虚拟麦克风，移动端零网络权限。"
 >
 	<!-- ============================ Header ============================ -->
 	<header class="dm-header" data-header data-scrolled="false">

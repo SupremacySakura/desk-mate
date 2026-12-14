@@ -8,6 +8,31 @@
 
 ---
 
+## [1.21.0] - 2026-12-14
+
+相对 `v1.20.0` 的主要差异：
+
+### ✨ 新增功能
+- **全链路真 10-bit 色彩与 HDR10 透传（HEVC Main10 / P010，PR #48–#50、#52）**：激活协议层 `PixelFormat::P010` 与 `kInputCapHdr10 (0x0800)`，扩展向后兼容的 `0x1A SetColorProfile` 动态范围模式（`Sdr8Bit` / `Sdr10Bit` / `Hdr10Pq`），打通四端 `HEVC Main10` 硬件编解码与高动态范围渲染管线：
+  - **macOS**：`DMVirtualDisplay` EDR 安全探针、`ScreenCaptureKit` 10-bit 采集、`VideoToolbox` Main10 硬编与 P010 `IdleFramePacer`（支持扩展与镜像屏 10-bit SDR / 真 HDR10 PQ）；
+  - **Windows**：新增 GPU 着色器将 `scRGB FP16` / `PQ` 直转 `P010` 并接入硬件 HEVC Main10 MFT，自动识别已安装的 MttVDD 系统 HDR 扩展屏，并在默认 Parsec VDD 下自动走 10-bit SDR 与清晰标注；
+  - **HarmonyOS / Android**：探测 `OH_AVCapability` / `MediaCodecList` Main10 硬解能力并驱动 HDR Surface（`OH_COLORSPACE_BT2020_PQ_LIMIT` / `COLOR_MODE_HDR`）直出；
+  - **设置与自动降级**：移动端「设置 → 显示与画质」新增 **「10-bit / HDR」** 三档开关（`关闭（8-bit）` / `10-bit SDR` / `真 HDR`，默认关闭 `8-bit`），双端支持时提供轻量引导提示；任一端硬件不支持、切换 H.264 或运行时失败均自动无感回退 8-bit 不断流。
+- **Touch Bar 自定义场景与快捷键（HarmonyOS + Android，PR #53、#55）**：客户端新增 `TouchBarCustomConfig` 多场景自定义管理（内置通用 / 剪辑 / 绘画 / 办公等 4 套预设，支持最多 **12 套**场景与 **4–8 槽位**可视化编辑器），支持组合快捷键（按主机系统自动适配键帽）、系统动作、≤ 256 字节短文本发送与修饰键按住/锁定；支持依据电脑前台应用 **`350 ms` 防抖自动切换场景**与手动钉选固定，并补齐 macOS 端 Touch Bar **「锁屏」** 系统动作。
+- **Windows 主控端触屏游戏模式（卡牌/策略直控，PR #56、#57）**：新增 **「触屏游戏模式（卡牌/策略直控）」**，无需先将鼠标移至副屏即可在副屏内单指跨屏绝对定位点击与拖拽；内置 `28 ms` 左键与 `32 ms` 右键最小按压保底（防止 60 FPS 游戏漏点）、`24 ms` 双指错峰到达宽限防误触左键、拖拽中途加落第 2 指先发右键取消再抬左键、高分屏自适应双指滚轮死区，并屏蔽三/四指系统快捷键防误切桌面。
+
+### ⚡ 性能与体验优化
+- **macOS 主控端菜单栏常驻与锁屏保活优化（PR #54）**：关闭主窗口后自动退出程序坞（Dock），常驻顶部菜单栏动态状态菜单与图标，重新打开主窗口或弹窗时自动恢复程序坞图标；新增 IOKit 锁屏防休眠保活，锁屏且亮屏期间持续实时推流锁屏画面，仅系统息屏/休眠时暂挂推流保活 USB 链路，单屏用户可直接触控平板唤醒息屏并输入密码解锁，锁屏期间同步保护剪贴板与屏幕布局。
+- **Windows 多屏触控与 DPI 适配治理（PR #56）**：全触控模式接入帧级触点对账与 `TouchCancel` 全清根治幽灵触点锁死；原生触控升级至 `CreateSyntheticPointerDevice(PT_TOUCH)` 适配多屏负坐标与拓扑重建；全链路鼠标与滚轮补齐 `PerMonitorV2` DPI 感知，虚拟触控板自动归屏。
+
+### 🐛 问题修复
+- **修复鸿蒙端 `DisplayHudOverlay` 外层 `zIndex` 拦截副屏与镜像模式触控及手写笔输入（`apps/harmonyos-client`，PR #51）**。
+- **修复 Windows 主控端连接支持 P010 设备时在 `AwaitingFirstIdr` 重配阶段等待首帧死锁（`apps/windows-host`，PR #55）**。
+
+安装、驱动说明与下载请见 [README.md](./README.md) 与 [官方宣传站](https://supremacysakura.github.io/desk-mate/)。
+
+---
+
 ## [v1.20.0] - 2026-12-13
 
 相对 `v1.19.0` 的主要差异：

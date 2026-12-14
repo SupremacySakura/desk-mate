@@ -3,16 +3,17 @@ title: 反向触控、键鼠台与音频
 description: 四模式反向触控、键盘与触控板 + Touch Bar 热切换、系统音频有线路由。
 ---
 
-## 四模式反向触控
+## 多模式反向触控
 
 可在桌面端 **「设置 → 触控输入」** 或 Windows 托盘中随时切换。
 
 | 模式 | 说明 |
 | --- | --- |
+| **触屏游戏模式（卡牌/策略直控，Windows）** | 无需先将鼠标移至副屏即可单指跨屏绝对定位点击/拖拽；内置 28 ms 左键 / 32 ms 右键按压保底防 60 FPS 游戏漏点、24 ms 双指错峰到达宽限防误触、拖拽中加落第 2 指先发右键取消再抬左键、高分屏滚轮死区，并禁用三/四指系统快捷键 |
 | **兼容手势映射**（默认） | 单指点击 / 拖动 / 移动指针；双指滚动 / 右键轻点 / 捏合缩放；macOS 支持三指 / 四指调度中心与空间切换（`⌃←/→/↑/↓`），Windows 通过 `SendInput` 映射快捷键与滚轮 |
 | **仅单点触控** | 只保留单指点击与长按拖动，屏蔽多指手势，适合手写或单一控件操作，避免误触系统快捷键 |
 | **虚拟触控板（实验性）** | 将设备屏幕作为相对移动触控板使用，支持长按后拖动锁存；macOS 在具备 Virtual HID 权限时直通 `IOHIDUserDevice` |
-| **原生屏幕触控（实验性）** | 直接透传多点触控坐标：macOS 通过 `IOHIDUserDevice`（未签名时自动回退兼容手势），Windows 通过 Win32 `InitializeTouchInjection` 原生注入 |
+| **原生屏幕触控（实验性）** | 直接透传多点触控坐标：macOS 通过 `IOHIDUserDevice`（未签名时自动回退兼容手势），Windows 通过 Win32 `CreateSyntheticPointerDevice(PT_TOUCH)` 适配多屏负坐标与帧级触点对账原生注入 |
 
 ### 实现要点
 
@@ -69,7 +70,7 @@ Touch Bar 复用现有 `MessageType::Control (0x04)` 帧封装（32 字节固定
 - **按需订阅**：仅当客户端处于 `KeyboardTrackpad` 模式并显式订阅对应模块时，Host 才启动媒体 / 歌词 / 频谱 / 系统状态采集；切回 `ExtendedDisplay` 或断开后立即停止。
 - **macOS Host**：轻量原生适配器 `DMMediaRemoteAdapter`（`libDMMediaRemoteAdapter.dylib` + `dm-mediaremote-adapter.pl`，由系统 `/usr/bin/perl` 按需拉起，无需关闭 SIP）零轮询监听 `MediaRemote` 通知流，配合多源在线 LRC 歌词与 `DisplayServices` 屏幕亮度读写。
 - **Windows Host**：纯 C++ 裸 WinRT COM ABI 封装读取 SMTC；`audio_capture.cpp` 在非本机静音状态下启用进程环回（`VAD\Process_Loopback`）为 Touch Bar 提供实时频谱；通过 WMI `root\WMI`（笔记本内置屏）与动态加载 `dxva2.dll` DDC/CI（外接显示器）支持异步亮度读写。
-- **客户端渲染**：Touch Bar 独立持有状态，避免高频歌词进度或频谱动画触发下方键盘网格 diff；内置封面主色微光、逐句歌词与下句预览、可选逐字卡拉 OK 扫光、12 频段频谱、IDE / 网页 / 效率分组组合快捷宏、粒子流光音量 / 亮度滑条与 `fn` 瞬切 `F1–F12`。
+- **客户端渲染与自定义场景**：Touch Bar 独立持有状态，避免高频歌词进度或频谱动画触发下方键盘网格 diff；内置封面主色微光、逐句歌词与下句预览、可选逐字卡拉 OK 扫光、12 频段频谱、粒子流光音量 / 亮度滑条、`fn` 瞬切 `F1–F12`，以及最多 **12 套自定义场景与 4–8 槽位可视化编辑器**（内置 4 套预设，支持按主机自动适配的组合快捷键、系统动作含 macOS 锁屏、≤256B 短文本发送与修饰键锁定，并支持依据电脑前台应用 **`350 ms` 防抖自动切换**或手动钉选）。
 - **歌词匹配**：两阶段检索 + 综合打分（标题 / 全歌手 bigram 相似度、专辑匹配度、时长差、版本 / 语种冲突重罚），按 `sourceApp` 为同源词库加权；未达置信度门槛时返回空歌词且不写缓存；缓存以 `title|artist|duration_s` 生成 `track_id`，命中 `< 1 ms`；播放态默认叠加 `220 ms` 端到端链路前瞻补偿。
 
 ## 系统音频有线多设备路由

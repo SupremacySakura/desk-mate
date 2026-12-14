@@ -2,7 +2,7 @@
 ; Build via: apps\windows-host\installer\build-installer.ps1
 
 #ifndef AppVersion
-  #define AppVersion "1.20.0"
+  #define AppVersion "1.21.0"
 #endif
 #ifndef SourceDir
   #define SourceDir "..\..\..\dist\windows"

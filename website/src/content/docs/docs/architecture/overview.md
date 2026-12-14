@@ -31,7 +31,7 @@ macOS Host (apps/macos-host)             HarmonyOS Client (apps/harmonyos-client
 | --- | --- |
 | **线缆编解码**（`protocol.hpp/.cpp`） | 显式小端 32 字节协议头（魔数 `DM` / `0x44 0x4D`、`version=1`、`session_nonce`、`video_stream_id`、`seq`、`timestamp_us`）；单包上限 64 KiB；控制 / 输入 / 校时消息禁止分片且载荷上限 4096 B；输入载荷包含 28 字节触点/键鼠（含 `kInputFlagTrackpadSurface`、`kInputFlagCanvasTouch`、`Header.timestamp_us`）与 32 字节 `PenInputEvent` |
 | **流式拆包与重组**（`message_stream`） | 支持任意切片与粘包；视频最多 64 分片（最大 4 MiB / 帧），检测乱序、重复与不连续；在任何大内存分配前完成头部合法性与长度校验 |
-| **会话状态机**（`session`） | `CLIENT_HELLO → STREAM_PREPARE → STREAM_READY → STREAM_COMMIT → STREAM_COMMITTED → 首个匹配 IDR`；`STREAM_PREPARE` 支持 `kClientConfigFlagExtendedPrepare (0x0100)` 向后兼容扩展 4 字节 `HostCapabilities` 尾部（含 `kInputCapCanvasNativeTouch`、`kInputCapColorProfile`、`kInputCapMicUplink`）；支持 `SetWorkMode (0x0C)` 热切换、`SetColorProfile (0x1A)` 色彩配置、`MicControl (0x19)` 麦克风控制、`Pause/PauseAck`、`Resume`、两阶段运行中重配、1 秒心跳与 3 秒失联检测、锁屏 / 睡眠 / 权限撤销独立降级状态，以及 `0x05` 四时间戳 RTT / 漂移估算 |
+| **会话状态机**（`session`） | `CLIENT_HELLO → STREAM_PREPARE → STREAM_READY → STREAM_COMMIT → STREAM_COMMITTED → 首个匹配 IDR`；`STREAM_PREPARE` 支持 `kClientConfigFlagExtendedPrepare (0x0100)` 向后兼容扩展 4 字节 `HostCapabilities` 尾部（含 `kInputCapCanvasNativeTouch`、`kInputCapColorProfile`、`kInputCapMicUplink`、`kInputCapHdr10`）；支持 `SetWorkMode (0x0C)` 热切换、`SetColorProfile (0x1A)` 色彩与 10-bit/HDR10 动态范围配置（协商 `PixelFormat::P010` 与自动回退 `Nv12`）、`MicControl (0x19)` 麦克风控制、`Pause/PauseAck`、`Resume`、两阶段运行中重配、1 秒心跳与 3 秒失联检测、锁屏 / 睡眠 / 权限撤销独立降级状态，以及 `0x05` 四时间戳 RTT / 漂移估算 |
 | **优先级发送与恢复**（`scheduler` / `recovery`） | 控制、输入与校时消息在视频分片边界优先发送；拥塞（待发字节超限或未发帧年龄超限）时仅在完整 GOP 边界丢弃尚未开始发送的旧帧并请求新 IDR；接收端 `DeviceRecoveryGate` 维护 `recovery_id` 与 150 ms 重试去抖，旧代际 P 帧不进入解码器，故障期间冻结并保留 **Last Good Frame** |
 
 ## macOS Host 端
@@ -43,14 +43,14 @@ macOS Host (apps/macos-host)             HarmonyOS Client (apps/harmonyos-client
   - 首次 AOA 握手阶段超时放宽至 **20 秒**，为设备端弹出「允许访问 USB 配件」系统提示留出操作窗口；握手超时时在原链路重建 `HostSession`，不释放并重 claim 接口（避免 `LIBUSB_ERROR_BUSY`）；
   - `UsbByteIo::write()` 在 `LIBUSB_ERROR_TIMEOUT` 时依据 `transferred` 实际进度推进发送偏移，仅重试未发完的后缀；
   - 退出与断开仅执行 `libusb_release_interface` + `libusb_close`。
-- **采集与硬编**：按 `displayID` 隔离 `ScreenCaptureKit` 回调队列，关闭音频捕获，经 `VideoToolbox`（`HEVC` / `H.264`、RealTime、禁止 B 帧、按需强制 IDR 拼装 VPS/SPS/PPS）输出 Annex-B 码流；关键帧请求轮询独立以 30 Hz 运行。
+- **采集、硬编与菜单栏常驻**：按 `displayID` 隔离 `ScreenCaptureKit` 回调队列，关闭音频捕获，经 `VideoToolbox`（`HEVC Main10` / `H.264`、RealTime、禁止 B 帧、按需强制 IDR 拼装 VPS/SPS/PPS）输出 Annex-B 码流（支持 `DMVirtualDisplay` EDR 安全探针与 P010 `IdleFramePacer`）；关闭主窗口后自动退出程序坞常驻顶部菜单栏，锁屏亮屏期间保持实时推流方便单屏平板唤醒解锁。
 
 ## Windows Host 端
 
 - **AOA 主机身份透传**：基于系统 `MachineGuid` 与电脑名透传确定性 `serialNumber`（`dm:v1:windows:<hash16>`）与 `description`。
 - **虚拟扩展屏（`VirtualDisplayManager`）**：Parsec VDD IOCTL（含 100 ms keep-alive）与 MttVDD 命名管道；以 `is_virtual` 作为安全边界，禁止对物理显示器调用 `ChangeDisplaySettingsExW` 与 DPI 修改。
-- **采集与编码**：DXGI Desktop Duplication（`IDXGIOutputDuplication`）+ D3D11 VideoProcessor（BGRA → NV12 并缩放）+ GDI 静态回退（含光标绘制）；Media Foundation 硬件 HEVC / H.264，统一输出 Annex-B。
-- **键鼠引擎**：`TrackpadEngine`（120×72 mm 物理映射、One-Euro 滤波、分段 S 曲线、120 Hz 惯性滚动）与 HID Set-1 ScanCode / Consumer VK 注入引擎。
+- **采集与编码**：DXGI Desktop Duplication（`IDXGIOutput5::DuplicateOutput1`）+ D3D11 着色器（8-bit NV12 与 `scRGB/PQ → P010` GPU 着色器）+ GDI 静态回退（含光标绘制）；Media Foundation 硬件 HEVC Main10 / H.264，自动识别 MttVDD HDR 并在默认 Parsec VDD 下走 10-bit SDR。
+- **键鼠与多屏触控**：`TrackpadEngine`（120×72 mm 物理映射、One-Euro 滤波、分段 S 曲线、120 Hz 惯性滚动）、HID Set-1 ScanCode / Consumer VK 注入、触屏游戏模式（`GameTouch`）及 `CreateSyntheticPointerDevice(PT_TOUCH)` 多屏原生触控。
 
 ## HarmonyOS 客户端
 

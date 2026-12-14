@@ -46,8 +46,9 @@ xattr -dr com.apple.quarantine "/Applications/桌伴副屏.app"
 
 ## 退出方式
 
-在应用菜单中选择 **退出 桌伴副屏**，或按 **⌘Q**。
+在应用菜单或顶部状态栏图标菜单中选择 **退出桌伴副屏**，或按 **⌘Q**。
 
+- 关闭主窗口后，应用会自动退出程序坞（Dock）并常驻顶部菜单栏动态状态图标与菜单；重新打开主窗口或弹窗时自动恢复 Dock 图标。
 - 未连接设备时，退出不会额外等待采集清理。
 - 正在采集时，退出会先停止采集，最多等待 5 秒。
 - 退出时只执行 `libusb_release_interface` + `libusb_close`，**不会**调用 `set_configuration(0)` 或 `libusb_reset_device`（实测两者都无法把设备送回 HDC 模式，还会把它留在 `18d1:2d00`）。
@@ -57,7 +58,8 @@ xattr -dr com.apple.quarantine "/Applications/桌伴副屏.app"
 - 默认启用自动虚拟扩展屏：`DisplaySession.createMatchingDevice()` 通过 `DMVirtualDisplay.m` 为每台接入设备创建独立的 `CGVirtualDisplay`（250 PPI + 像素 / 逻辑双 mode 发布，优先 2x HiDPI，特定系统版本无法发布 2x 时自动降级为 1x）。
 - 也支持在设置或 CLI（`--display-id N`）中手动附着已有的外部扩展显示器。
 - **应用绝不销毁不是自己创建的显示器**：手动附着模式下退出只做在线检查。
-- 监听系统锁屏 / 解锁与睡眠 / 唤醒通知，异常或停止服务时立即停止编码并销毁由 DeskMate 创建的虚拟显示器。
+- 监听系统锁屏 / 解锁、显示器息屏 / 亮屏与睡眠 / 唤醒通知：锁屏且亮屏期间通过 IOKit 防休眠保活并持续实时推流锁屏画面，仅显示器息屏或系统休眠时暂挂推流保活 USB，方便单屏用户触控平板唤醒并解锁（锁屏期间同步保护剪贴板与屏幕布局）；异常或停止服务时立即停止编码并销毁由 DeskMate 创建的虚拟显示器。
+- 响应 `SetColorProfile (0x1A)` 切换 `Sdr8Bit / Sdr10Bit / Hdr10Pq`：支持 `DMVirtualDisplay` EDR 探针与硬件 `VTProfileLevel_HEVC_Main10_AutoLevel` + P010 `IdleFramePacer`（失败静默回退 8-bit）；Touch Bar 动作路由已补齐「锁屏（`LockScreen`）」系统动作。
 
 ### HiDPI 缩放 3 档
 
