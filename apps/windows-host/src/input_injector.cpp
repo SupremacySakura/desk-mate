@@ -90,7 +90,7 @@ std::string touch_mode_summary_text(TouchInputMode mode) {
     case TouchInputMode::SingleTouchOnly:
       return "保留单指点击和拖动，关闭多指手势。";
     case TouchInputMode::GameTouch:
-      return "专为《杀戮尖塔》等触屏 PC 游戏优化：无需鼠标先移到副屏，落指零延迟绝对定位左键点击/拖拽，内置最小按压保底防漏点，并关闭三/四指系统手势防误切桌面。";
+      return "无需鼠标先移到副屏，落指零延迟绝对定位左键点击/拖拽，内置最小按压保底防漏点，并关闭三/四指系统手势防误切桌面。";
   }
   return {};
 }
