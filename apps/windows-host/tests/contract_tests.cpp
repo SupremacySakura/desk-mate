@@ -4210,6 +4210,336 @@ void test_session_link_hdr10_negotiation_reconfigure_and_ack() {
   client_session.stop();
 }
 
+void test_windows_ghost_contact_reconciliation_prevents_lockup() {
+  using namespace deskmate::protocol;
+  using namespace deskmate::windows;
+  auto make_mt_count = [](InputKind kind, std::uint8_t id, float x, float y,
+                          bool commit, std::uint8_t count) {
+    InputEvent ev;
+    ev.kind = kind;
+    ev.pointer_id = id;
+    ev.x = x;
+    ev.y = y;
+    ev.flags = static_cast<std::uint16_t>(
+        kInputFlagMultiTouchFrame | (commit ? kInputFlagFrameCommit : 0U) |
+        kInputFlagPrimaryButton |
+        ((static_cast<std::uint16_t>(count) << kInputFlagContactCountShift) &
+         kInputFlagContactCountMask));
+    return ev;
+  };
+
+  // A. Lost TouchUp healed by reported_contact_count == 0 on TouchUp commit.
+  {
+    MockTouchSink sink;
+    InputInjector inj({0, 0, 1000, 1000}, &sink,
+                      TouchInputMode::CompatibleGestures);
+    // Finger 0 down, finger 1 down, finger 0 TouchUp is lost, finger 1 lifts
+    // with reported_contact_count == 0.
+    CHECK(inj.inject(make_mt_count(InputKind::TouchDown, 0, 0.3F, 0.3F, true, 1),
+                     1.00));
+    CHECK(inj.inject(make_mt_count(InputKind::TouchDown, 1, 0.6F, 0.6F, true, 2),
+                     1.01));
+    CHECK(inj.inject(make_mt_count(InputKind::TouchUp, 1, 0.6F, 0.6F, true, 0),
+                     1.05));
+    // Subsequent single tap must NOT be permanently swallowed by cooldown.
+    sink.mouse_events.clear();
+    CHECK(inj.inject(make_mt_count(InputKind::TouchDown, 2, 0.5F, 0.5F, true, 1),
+                     1.20));
+    CHECK(inj.inject(make_mt_count(InputKind::TouchUp, 2, 0.5F, 0.5F, true, 0),
+                     1.23));
+    bool saw_down = false;
+    bool saw_up = false;
+    for (const auto& ev : sink.mouse_events) {
+      if (ev.first == MouseActionKind::LeftDown) saw_down = true;
+      if (ev.first == MouseActionKind::LeftUp) saw_up = true;
+    }
+    CHECK(saw_down && saw_up);
+  }
+
+  // B. Non-canvas TouchCancel clears all contacts and releases held LeftDown.
+  {
+    MockTouchSink sink;
+    InputInjector inj({0, 0, 1000, 1000}, &sink,
+                      TouchInputMode::CompatibleGestures);
+    CHECK(inj.inject(make_mt_count(InputKind::TouchDown, 0, 0.4F, 0.4F, true, 1),
+                     2.00));
+    inj.tick(2.06);
+    CHECK(inj.primary_down());
+    CHECK(inj.inject(
+        make_mt_count(InputKind::TouchCancel, 99, 0.0F, 0.0F, true, 0), 2.08));
+    CHECK(!inj.primary_down());
+    sink.mouse_events.clear();
+    CHECK(inj.inject(make_mt_count(InputKind::TouchDown, 1, 0.2F, 0.2F, true, 1),
+                     2.20));
+    CHECK(inj.inject(make_mt_count(InputKind::TouchUp, 1, 0.2F, 0.2F, true, 0),
+                     2.23));
+    bool saw_down = false;
+    bool saw_up = false;
+    for (const auto& ev : sink.mouse_events) {
+      if (ev.first == MouseActionKind::LeftDown) saw_down = true;
+      if (ev.first == MouseActionKind::LeftUp) saw_up = true;
+    }
+    CHECK(saw_down && saw_up);
+  }
+
+  // C. Overflow pruning when reported_contact_count == 1 with a stale ghost.
+  {
+    MockTouchSink sink;
+    InputInjector inj({0, 0, 1000, 1000}, &sink,
+                      TouchInputMode::CompatibleGestures);
+    // Ghost contact id=0 left behind at t=3.00 (no TouchUp).
+    CHECK(inj.inject(make_mt_count(InputKind::TouchDown, 0, 0.1F, 0.1F, true, 1),
+                     3.00));
+    // New single finger id=1 arrives at t=4.00 with reported_contact_count == 1.
+    sink.mouse_events.clear();
+    CHECK(inj.inject(make_mt_count(InputKind::TouchDown, 1, 0.7F, 0.8F, true, 1),
+                     4.00));
+    CHECK(inj.inject(make_mt_count(InputKind::TouchUp, 1, 0.7F, 0.8F, true, 0),
+                     4.02));
+    bool saw_click_at_new = false;
+    for (const auto& ev : sink.mouse_events) {
+      if (ev.first == MouseActionKind::LeftDown && ev.second.first == 700 &&
+          ev.second.second == 800) {
+        saw_click_at_new = true;
+      }
+    }
+    CHECK(saw_click_at_new);
+  }
+
+  // D. NativeTouch falls back to CompatibleGestures when send_native_touch fails.
+  {
+    MockTouchSink sink;
+    sink.native_available = true;
+    sink.send_native_touch_ok = false;
+    InputInjector inj({0, 0, 1000, 1000}, &sink, TouchInputMode::NativeTouch);
+    CHECK(inj.inject(make_mt_count(InputKind::TouchDown, 0, 0.5F, 0.5F, true, 1),
+                     5.00));
+    CHECK(sink.native_reset_called);
+    CHECK(inj.inject(make_mt_count(InputKind::TouchUp, 0, 0.5F, 0.5F, true, 0),
+                     5.02));
+    bool saw_down = false;
+    bool saw_up = false;
+    for (const auto& ev : sink.mouse_events) {
+      if (ev.first == MouseActionKind::LeftDown) saw_down = true;
+      if (ev.first == MouseActionKind::LeftUp) saw_up = true;
+    }
+    CHECK(saw_down && saw_up);
+  }
+}
+
+void test_windows_game_touch_mode_full_lifecycle() {
+  using namespace deskmate::protocol;
+  using namespace deskmate::windows;
+
+  // 1. Metadata & persistence round-trip.
+  CHECK(std::string(touch_mode_id(TouchInputMode::GameTouch)) == "game_touch");
+  CHECK(touch_mode_from_id("game_touch") == TouchInputMode::GameTouch);
+  CHECK(touch_mode_short_label(TouchInputMode::GameTouch) == "触屏游戏");
+  CHECK(!touch_mode_display_name(TouchInputMode::GameTouch).empty());
+  CHECK(!touch_mode_summary_text(TouchInputMode::GameTouch).empty());
+  CHECK(touch_mode_gesture_rows(TouchInputMode::GameTouch).size() == 4U);
+  const auto cap = describe_touch_capability(TouchInputMode::GameTouch, false);
+  CHECK(!cap.fallback_active);
+
+  // 2. Zero-latency press + drag + normal release (>= 28 ms) on negative rect.
+  MockTouchSink sink;
+  InputInjector inj({-240, -1840, 2800, 1840}, &sink,
+                    TouchInputMode::GameTouch);
+  CHECK(inj.inject(make_mt(InputKind::TouchDown, 0, 0.5F, 0.5F, true), 1.000));
+  CHECK(inj.primary_down());
+  CHECK(!inj.has_pending_release());
+  CHECK(sink.mouse_events.size() == 2U);
+  CHECK(sink.mouse_events[0].first == MouseActionKind::Move);
+  CHECK(sink.mouse_events[1].first == MouseActionKind::LeftDown);
+  CHECK(sink.mouse_events[1].second.first == 1160);
+  CHECK(sink.mouse_events[1].second.second == -920);
+
+  CHECK(inj.inject(make_mt(InputKind::TouchMove, 0, 0.6F, 0.5F, true), 1.005));
+  CHECK(sink.mouse_events.back().first == MouseActionKind::LeftDrag);
+
+  CHECK(inj.inject(make_mt(InputKind::TouchUp, 0, 0.6F, 0.5F, true), 1.050));
+  CHECK(sink.mouse_events.back().first == MouseActionKind::LeftUp);
+  CHECK(!inj.primary_down());
+  CHECK(!inj.has_pending_release());
+
+  // 3. Ultra-fast tap (< 28 ms) holds LeftDown until tick() reaches 28 ms.
+  sink.mouse_events.clear();
+  CHECK(inj.inject(make_mt(InputKind::TouchDown, 1, 0.25F, 0.25F, true), 2.000));
+  CHECK(inj.primary_down());
+  CHECK(inj.inject(make_mt(InputKind::TouchUp, 1, 0.25F, 0.25F, true), 2.010));
+  CHECK(inj.has_pending_release());
+  CHECK(inj.primary_down());
+  CHECK(sink.mouse_events.back().first == MouseActionKind::LeftDown);
+
+  inj.tick(2.020);
+  CHECK(inj.has_pending_release());
+  CHECK(inj.primary_down());
+
+  inj.tick(2.028);
+  CHECK(!inj.has_pending_release());
+  CHECK(!inj.primary_down());
+  CHECK(sink.mouse_events.back().first == MouseActionKind::LeftUp);
+
+  // 4. Rapid second tap within 28 ms flushes first LeftUp before second LeftDown.
+  sink.mouse_events.clear();
+  CHECK(inj.inject(make_mt(InputKind::TouchDown, 2, 0.2F, 0.2F, true), 3.000));
+  CHECK(inj.inject(make_mt(InputKind::TouchUp, 2, 0.2F, 0.2F, true), 3.008));
+  CHECK(inj.has_pending_release());
+  CHECK(inj.inject(make_mt(InputKind::TouchDown, 3, 0.8F, 0.8F, true), 3.015));
+  CHECK(!inj.has_pending_release());
+  CHECK(inj.primary_down());
+  // Sequence must be: Move1, LeftDown1, LeftUp1, Move2, LeftDown2.
+  CHECK(sink.mouse_events.size() == 5U);
+  CHECK(sink.mouse_events[2].first == MouseActionKind::LeftUp);
+  CHECK(sink.mouse_events[4].first == MouseActionKind::LeftDown);
+  CHECK(inj.inject(make_mt(InputKind::TouchUp, 3, 0.8F, 0.8F, true), 3.020));
+  inj.tick(3.045);
+  CHECK(!inj.primary_down());
+  CHECK(!inj.has_pending_release());
+
+  // 5. Two-finger tap -> Right click at midpoint.
+  sink.mouse_events.clear();
+  CHECK(inj.inject(make_mt(InputKind::TouchDown, 4, 0.4F, 0.5F, false), 4.000));
+  CHECK(inj.inject(make_mt(InputKind::TouchDown, 5, 0.6F, 0.5F, true), 4.000));
+  CHECK(inj.inject(make_mt(InputKind::TouchUp, 4, 0.4F, 0.5F, false), 4.080));
+  CHECK(inj.inject(make_mt(InputKind::TouchUp, 5, 0.6F, 0.5F, true), 4.080));
+  bool saw_rdown = false;
+  bool saw_rup = false;
+  for (const auto& ev : sink.mouse_events) {
+    if (ev.first == MouseActionKind::RightDown) saw_rdown = true;
+    if (ev.first == MouseActionKind::RightUp) saw_rup = true;
+  }
+  CHECK(saw_rdown && saw_rup);
+
+  // 6. Two-finger scroll -> emits scroll, no shortcuts.
+  sink.scrolls.clear();
+  sink.shortcuts.clear();
+  CHECK(inj.inject(make_mt(InputKind::TouchDown, 6, 0.4F, 0.5F, false), 5.000));
+  CHECK(inj.inject(make_mt(InputKind::TouchDown, 7, 0.6F, 0.5F, true), 5.000));
+  CHECK(inj.inject(make_mt(InputKind::TouchMove, 6, 0.4F, 0.6F, false), 5.020));
+  CHECK(inj.inject(make_mt(InputKind::TouchMove, 7, 0.6F, 0.6F, true), 5.020));
+  CHECK(inj.inject(make_mt(InputKind::TouchUp, 6, 0.4F, 0.6F, false), 5.040));
+  CHECK(inj.inject(make_mt(InputKind::TouchUp, 7, 0.6F, 0.6F, true), 5.040));
+  CHECK(!sink.scrolls.empty());
+  CHECK(sink.shortcuts.empty());
+
+  // 7. Three-finger and four-finger swipes emit ZERO OS shortcuts.
+  sink.shortcuts.clear();
+  CHECK(inj.inject(make_mt(InputKind::TouchDown, 10, 0.3F, 0.5F, false), 6.000));
+  CHECK(inj.inject(make_mt(InputKind::TouchDown, 11, 0.5F, 0.5F, false), 6.000));
+  CHECK(inj.inject(make_mt(InputKind::TouchDown, 12, 0.7F, 0.5F, true), 6.000));
+  CHECK(inj.inject(make_mt(InputKind::TouchMove, 10, 0.3F, 0.2F, false), 6.030));
+  CHECK(inj.inject(make_mt(InputKind::TouchMove, 11, 0.5F, 0.2F, false), 6.030));
+  CHECK(inj.inject(make_mt(InputKind::TouchMove, 12, 0.7F, 0.2F, true), 6.030));
+  CHECK(inj.inject(make_mt(InputKind::TouchUp, 10, 0.3F, 0.2F, false), 6.050));
+  CHECK(inj.inject(make_mt(InputKind::TouchUp, 11, 0.5F, 0.2F, false), 6.050));
+  CHECK(inj.inject(make_mt(InputKind::TouchUp, 12, 0.7F, 0.2F, true), 6.050));
+  CHECK(sink.shortcuts.empty());
+}
+
+void test_windows_virtual_trackpad_offscreen_cursor_recenter() {
+  using namespace deskmate::protocol;
+  using namespace deskmate::windows;
+
+  MockTouchSink sink;
+  sink.cursor_x = 500;
+  sink.cursor_y = 500;
+  InputInjector inj({-240, -1840, 2800, 1840}, &sink,
+                    TouchInputMode::VirtualTrackpad);
+
+  // Cursor is outside secondary display -> TouchDown warps to target center.
+  CHECK(inj.inject(make_mt(InputKind::TouchDown, 0, 0.5F, 0.5F, true), 1.00));
+  CHECK(sink.cursor_x == 1160);
+  CHECK(sink.cursor_y == -920);
+  CHECK(inj.inject(make_mt(InputKind::TouchUp, 0, 0.5F, 0.5F, true), 1.05));
+
+  // Cursor already inside secondary display -> TouchDown keeps it in place.
+  sink.cursor_x = 100;
+  sink.cursor_y = -500;
+  CHECK(inj.inject(make_mt(InputKind::TouchDown, 1, 0.5F, 0.5F, true), 2.00));
+  CHECK(sink.cursor_x == 100);
+  CHECK(sink.cursor_y == -500);
+  CHECK(inj.inject(make_mt(InputKind::TouchUp, 1, 0.5F, 0.5F, true), 2.05));
+}
+
+void test_windows_plan_synthetic_touch_frame_negative_coords_and_primary() {
+  using namespace deskmate::windows;
+  constexpr std::uint32_t kNew = 0x00000001U;
+  constexpr std::uint32_t kInRange = 0x00000002U;
+  constexpr std::uint32_t kInContact = 0x00000004U;
+  constexpr std::uint32_t kFirstBtn = 0x00000010U;
+  constexpr std::uint32_t kPrimary = 0x00002000U;
+  constexpr std::uint32_t kCanceled = 0x00008000U;
+  constexpr std::uint32_t kDown = 0x00010000U;
+  constexpr std::uint32_t kUpdate = 0x00020000U;
+  constexpr std::uint32_t kUp = 0x00040000U;
+
+  const DesktopRect vbounds{-240, -1840, 5360, 3280};
+  std::map<int, TouchContactSample> prev;
+  int primary_id = -1;
+
+  // Frame 1: contact 1 down at virtual desktop origin (-240, -1840) -> (0, 0).
+  const std::vector<TouchContactSample> f1 = {{1, -240, -1840}};
+  const auto items1 =
+      plan_synthetic_touch_frame(prev, f1, primary_id, vbounds);
+  CHECK(items1.size() == 1U);
+  CHECK(items1[0].pointer_id == 1U);
+  CHECK(items1[0].x == 0 && items1[0].y == 0);
+  CHECK(items1[0].contact_left == -2 && items1[0].contact_top == -2 &&
+        items1[0].contact_right == 2 && items1[0].contact_bottom == 2);
+  CHECK(items1[0].pointer_flags ==
+        (kNew | kInRange | kInContact | kDown | kFirstBtn | kPrimary));
+  CHECK(items1[0].button_change_type == 1);
+  CHECK(primary_id == 1);
+  prev[1] = f1[0];
+
+  // Frame 2: contact 1 updates, contact 2 downs. Only contact 1 has PRIMARY.
+  const std::vector<TouchContactSample> f2 = {{1, -200, -1800}, {2, 0, 0}};
+  const auto items2 =
+      plan_synthetic_touch_frame(prev, f2, primary_id, vbounds);
+  CHECK(items2.size() == 2U);
+  CHECK(items2[0].pointer_id == 1U);
+  CHECK(items2[0].x == 40 && items2[0].y == 40);
+  CHECK(items2[0].pointer_flags ==
+        (kInRange | kInContact | kUpdate | kFirstBtn | kPrimary));
+  CHECK(items2[0].button_change_type == 0);
+  CHECK(items2[1].pointer_id == 2U);
+  CHECK(items2[1].x == 240 && items2[1].y == 1840);
+  CHECK(items2[1].contact_left == 238 && items2[1].contact_top == 1838 &&
+        items2[1].contact_right == 242 && items2[1].contact_bottom == 1842);
+  CHECK(items2[1].pointer_flags ==
+        (kNew | kInRange | kInContact | kDown | kFirstBtn));
+  CHECK(items2[1].button_change_type == 1);
+  CHECK(primary_id == 1);
+  prev[1] = f2[0];
+  prev[2] = f2[1];
+
+  // Frame 3: contact 1 lifts (carries UP | PRIMARY), primary transfers to 2.
+  const std::vector<TouchContactSample> f3 = {{2, 10, 20}};
+  const auto items3 =
+      plan_synthetic_touch_frame(prev, f3, primary_id, vbounds);
+  CHECK(items3.size() == 2U);
+  CHECK(items3[0].pointer_id == 2U);
+  CHECK((items3[0].pointer_flags & kPrimary) == 0U);
+  CHECK(items3[1].pointer_id == 1U);
+  CHECK(items3[1].x == 40 && items3[1].y == 40);
+  CHECK(items3[1].pointer_flags == (kUp | kPrimary));
+  CHECK(items3[1].button_change_type == 2);
+  CHECK(primary_id == 2);
+  prev.erase(1);
+  prev[2] = f3[0];
+
+  // Frame 4: cancel remaining contact 2 -> UP | CANCELED | PRIMARY, primary -1.
+  const auto items4 =
+      plan_synthetic_touch_frame(prev, {}, primary_id, vbounds, true);
+  CHECK(items4.size() == 1U);
+  CHECK(items4[0].pointer_id == 2U);
+  CHECK(items4[0].x == 250 && items4[0].y == 1860);
+  CHECK(items4[0].pointer_flags == (kUp | kCanceled | kPrimary));
+  CHECK(items4[0].button_change_type == 2);
+  CHECK(primary_id == -1);
+}
+
 }  // namespace
 
 int main() {
@@ -4265,6 +4595,10 @@ int main() {
   test_resolve_windows_color_config_matrix();
   test_pixel_format_state_machine_planner_scenarios();
   test_session_link_hdr10_negotiation_reconfigure_and_ack();
+  test_windows_ghost_contact_reconciliation_prevents_lockup();
+  test_windows_game_touch_mode_full_lifecycle();
+  test_windows_virtual_trackpad_offscreen_cursor_recenter();
+  test_windows_plan_synthetic_touch_frame_negative_coords_and_primary();
   if (failures != 0) {
     return 1;
   }

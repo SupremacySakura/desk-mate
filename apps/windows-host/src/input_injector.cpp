@@ -25,6 +25,8 @@ const char* touch_mode_id(TouchInputMode mode) noexcept {
       return "compatible_gestures";
     case TouchInputMode::SingleTouchOnly:
       return "single_touch_only";
+    case TouchInputMode::GameTouch:
+      return "game_touch";
   }
   return "compatible_gestures";
 }
@@ -39,6 +41,9 @@ TouchInputMode touch_mode_from_id(const std::string& id) noexcept {
   if (id == "single_touch_only") {
     return TouchInputMode::SingleTouchOnly;
   }
+  if (id == "game_touch") {
+    return TouchInputMode::GameTouch;
+  }
   return TouchInputMode::CompatibleGestures;
 }
 
@@ -52,6 +57,8 @@ std::string touch_mode_display_name(TouchInputMode mode) {
       return "兼容手势映射";
     case TouchInputMode::SingleTouchOnly:
       return "仅单点触控";
+    case TouchInputMode::GameTouch:
+      return "触屏游戏模式（卡牌/策略直控）";
   }
   return "兼容手势映射";
 }
@@ -66,6 +73,8 @@ std::string touch_mode_short_label(TouchInputMode mode) {
       return "兼容手势";
     case TouchInputMode::SingleTouchOnly:
       return "仅单点触控";
+    case TouchInputMode::GameTouch:
+      return "触屏游戏";
   }
   return "兼容手势";
 }
@@ -80,11 +89,21 @@ std::string touch_mode_summary_text(TouchInputMode mode) {
       return "将客户端触控映射为鼠标操作与 Windows 系统快捷键。";
     case TouchInputMode::SingleTouchOnly:
       return "保留单指点击和拖动，关闭多指手势。";
+    case TouchInputMode::GameTouch:
+      return "专为《杀戮尖塔》等触屏 PC 游戏优化：无需鼠标先移到副屏，落指零延迟绝对定位左键点击/拖拽，内置最小按压保底防漏点，并关闭三/四指系统手势防误切桌面。";
   }
   return {};
 }
 
 std::vector<TouchGestureRow> touch_mode_gesture_rows(TouchInputMode mode) {
+  if (mode == TouchInputMode::GameTouch) {
+    return {
+        {"单指", "落指即精准左键点击/拖拽（自动跨屏直达，防 60 FPS 游戏漏点）"},
+        {"双指轻点", "在双指中点触发鼠标右键（取消选牌/查看详情）"},
+        {"双指滑动", "在当前位置平滑滚轮滚动（缩放视野/列表翻页）"},
+        {"三指 / 四指", "已禁用系统快捷键，避免游戏中误切桌面"},
+    };
+  }
   if (mode != TouchInputMode::CompatibleGestures) {
     return {};
   }
@@ -147,6 +166,10 @@ float clamp01(float v) { return std::clamp(v, 0.0F, 1.0F); }
 
 #ifndef POINTER_FEEDBACK_DEFAULT
 #define POINTER_FEEDBACK_DEFAULT 0x1
+#endif
+
+#ifndef POINTER_FEEDBACK_INDIRECT
+#define POINTER_FEEDBACK_INDIRECT 0x2
 #endif
 
 #ifndef PT_TOUCH
@@ -353,13 +376,18 @@ class Win32TouchInputSink final : public TouchInputSink {
 
   ~Win32TouchInputSink() override {
     reset_native_touch();
+    destroy_owned_touch_device();
     reset_pen_input();
     destroy_owned_pen_device();
   }
 
-  void warp_cursor(int x, int y) override { SetCursorPos(x, y); }
+  void warp_cursor(int x, int y) override {
+    ScopedPerMonitorV2Dpi dpi_guard;
+    SetCursorPos(x, y);
+  }
 
   bool current_cursor_location(int& x, int& y) override {
+    ScopedPerMonitorV2Dpi dpi_guard;
     POINT pt{};
     if (!GetCursorPos(&pt)) {
       return false;
@@ -370,6 +398,8 @@ class Win32TouchInputSink final : public TouchInputSink {
   }
 
   bool post_mouse(MouseActionKind action, int x, int y) override {
+    ScopedPerMonitorV2Dpi dpi_guard;
+    (void)SetCursorPos(x, y);
     int abs_x = 0;
     int abs_y = 0;
     to_virtual_absolute(x, y, abs_x, abs_y);
@@ -400,8 +430,14 @@ class Win32TouchInputSink final : public TouchInputSink {
   }
 
   bool post_scroll(int x, int y, int delta_x, int delta_y) override {
-    (void)x;
-    (void)y;
+    ScopedPerMonitorV2Dpi dpi_guard;
+    if (x != 0 || y != 0) {
+      POINT pt{};
+      if (!GetCursorPos(&pt) || std::abs(pt.x - x) > 4 ||
+          std::abs(pt.y - y) > 4) {
+        (void)SetCursorPos(x, y);
+      }
+    }
     bool ok = true;
     if (delta_y != 0) {
       INPUT v{};
@@ -556,11 +592,55 @@ class Win32TouchInputSink final : public TouchInputSink {
   }
 
   [[nodiscard]] bool native_touch_available() const override {
-    return touch_ready_;
+    return pen_available_ || touch_ready_;
   }
 
   bool send_native_touch(
       const std::vector<TouchContactSample>& contacts) override {
+    if (pen_available_ && create_pen_device_ != nullptr &&
+        inject_pen_ != nullptr) {
+      ScopedPerMonitorV2Dpi dpi_guard;
+      const DesktopRect vbounds = query_virtual_screen_bounds();
+      if (!ensure_touch_device_for_bounds(vbounds)) {
+        return false;
+      }
+      auto dispatch = [&]() -> bool {
+        int next_primary = touch_primary_id_;
+        const auto items = plan_synthetic_touch_frame(
+            prev_contacts_, contacts, next_primary, vbounds, false);
+        if (items.empty()) {
+          prev_contacts_.clear();
+          touch_primary_id_ = -1;
+          return true;
+        }
+        if (inject_synthetic_touch_items(touch_device_, items)) {
+          std::map<int, TouchContactSample> next_prev;
+          for (const auto& c : contacts) {
+            if (next_prev.size() >= 10) {
+              break;
+            }
+            next_prev[c.id] = c;
+          }
+          prev_contacts_ = std::move(next_prev);
+          touch_primary_id_ = next_primary;
+          return true;
+        }
+        return false;
+      };
+      if (dispatch()) {
+        return true;
+      }
+      if (GetLastError() == ERROR_INVALID_HANDLE) {
+        destroy_owned_touch_device();
+        prev_contacts_.clear();
+        touch_primary_id_ = -1;
+        if (ensure_touch_device_for_bounds(vbounds)) {
+          return dispatch();
+        }
+      }
+      release_touch_on_device(touch_device_, vbounds);
+      return false;
+    }
     if (!touch_ready_ || inject_touch_ == nullptr) {
       return false;
     }
@@ -642,9 +722,16 @@ class Win32TouchInputSink final : public TouchInputSink {
   }
 
   void reset_native_touch() override {
-    if (!prev_contacts_.empty()) {
-      send_native_touch({});
+    if (prev_contacts_.empty()) {
+      touch_primary_id_ = -1;
+      return;
     }
+    if (pen_available_ && touch_device_ != nullptr) {
+      ScopedPerMonitorV2Dpi dpi_guard;
+      release_touch_on_device(touch_device_, touch_virtual_bounds_);
+      return;
+    }
+    (void)send_native_touch({});
   }
 
   [[nodiscard]] bool pen_injection_available() const override {
@@ -653,6 +740,7 @@ class Win32TouchInputSink final : public TouchInputSink {
 
   void notify_display_topology_changed() override {
     pen_topology_dirty_ = true;
+    touch_topology_dirty_ = true;
   }
 
   bool send_pen_input(const PenContactSample& sample) override {
@@ -825,6 +913,93 @@ class Win32TouchInputSink final : public TouchInputSink {
         std::lround(static_cast<double>(sy - vy) * 65535.0 / vh));
   }
 
+  void destroy_owned_touch_device() {
+    if (touch_device_ != nullptr && destroy_pen_device_ != nullptr) {
+      destroy_pen_device_(touch_device_);
+    }
+    touch_device_ = nullptr;
+    touch_virtual_bounds_ = {};
+  }
+
+  bool inject_synthetic_touch_items(
+      HANDLE device, const std::vector<SyntheticTouchFrameItem>& items) {
+    if (device == nullptr || inject_pen_ == nullptr) {
+      return false;
+    }
+    if (items.empty()) {
+      return true;
+    }
+    std::vector<DmPointerTypeInfo> payload;
+    payload.reserve(items.size());
+    for (const auto& item : items) {
+      DmPointerTypeInfo pti{};
+      pti.type = PT_TOUCH;
+      auto& ti = pti.touchInfo;
+      ti.pointerInfo.pointerType = PT_TOUCH;
+      ti.pointerInfo.pointerId = item.pointer_id;
+      ti.pointerInfo.pointerFlags = item.pointer_flags;
+      ti.pointerInfo.ptPixelLocation.x = item.x;
+      ti.pointerInfo.ptPixelLocation.y = item.y;
+      ti.pointerInfo.ptPixelLocationRaw.x = item.x;
+      ti.pointerInfo.ptPixelLocationRaw.y = item.y;
+      ti.pointerInfo.historyCount = 1;
+      ti.pointerInfo.dwTime = 0;
+      ti.pointerInfo.PerformanceCount = 0;
+      ti.pointerInfo.ButtonChangeType = item.button_change_type;
+      ti.touchMask = 0x00000001 | 0x00000002 | 0x00000004;
+      ti.rcContact = {item.contact_left, item.contact_top, item.contact_right,
+                      item.contact_bottom};
+      ti.rcContactRaw = ti.rcContact;
+      ti.orientation = 90;
+      ti.pressure = 512;
+      payload.push_back(pti);
+    }
+    return inject_pen_(device, payload.data(),
+                       static_cast<UINT32>(payload.size())) != FALSE;
+  }
+
+  void release_touch_on_device(HANDLE device, const DesktopRect& vbounds) {
+    if (device == nullptr || prev_contacts_.empty()) {
+      prev_contacts_.clear();
+      touch_primary_id_ = -1;
+      return;
+    }
+    int tmp_primary = touch_primary_id_;
+    const auto cancel_items = plan_synthetic_touch_frame(
+        prev_contacts_, {}, tmp_primary, vbounds, true);
+    if (!cancel_items.empty()) {
+      (void)inject_synthetic_touch_items(device, cancel_items);
+    }
+    prev_contacts_.clear();
+    touch_primary_id_ = -1;
+  }
+
+  bool ensure_touch_device_for_bounds(const DesktopRect& vbounds) {
+    if (create_pen_device_ == nullptr || inject_pen_ == nullptr) {
+      return false;
+    }
+    const bool need_rebuild =
+        (touch_device_ == nullptr) || touch_topology_dirty_ ||
+        virtual_bounds_changed(touch_virtual_bounds_, vbounds);
+    if (!need_rebuild) {
+      return true;
+    }
+    if (touch_device_ != nullptr) {
+      release_touch_on_device(touch_device_, touch_virtual_bounds_);
+      destroy_owned_touch_device();
+    }
+    prev_contacts_.clear();
+    touch_primary_id_ = -1;
+    touch_device_ = create_pen_device_(PT_TOUCH, 10, POINTER_FEEDBACK_INDIRECT);
+    if (touch_device_ == nullptr) {
+      touch_topology_dirty_ = true;
+      return false;
+    }
+    touch_virtual_bounds_ = vbounds;
+    touch_topology_dirty_ = false;
+    return true;
+  }
+
   FnInitializeTouchInjection init_touch_{};
   FnInjectTouchInput inject_touch_{};
   bool touch_ready_{false};
@@ -839,6 +1014,10 @@ class Win32TouchInputSink final : public TouchInputSink {
   bool pen_in_contact_{false};
   int pen_last_x_{0};
   int pen_last_y_{0};
+  HANDLE touch_device_{nullptr};
+  DesktopRect touch_virtual_bounds_{};
+  bool touch_topology_dirty_{true};
+  int touch_primary_id_{-1};
   std::map<int, TouchContactSample> prev_contacts_;
 };
 
@@ -946,7 +1125,7 @@ TouchCapabilityStatus describe_touch_capability(TouchInputMode mode,
     case TouchInputMode::NativeTouch:
       if (native_available) {
         return {true, false, "Windows 原生触摸注入 (最多 10 触点)",
-                "已启用 InitializeTouchInjection 原生多点触控通路。"};
+                "已启用 Windows 合成指针 / 原生多点触控注入通路。"};
       }
       return {false, true, "兼容手势映射（回退）",
               "当前环境未初始化 Windows 触摸注入，已自动回退为兼容手势映射。"};
@@ -959,6 +1138,9 @@ TouchCapabilityStatus describe_touch_capability(TouchInputMode mode,
     case TouchInputMode::SingleTouchOnly:
       return {native_available, false, "仅单点触控",
               "仅处理主触点点击与拖动，忽略多指手势。"};
+    case TouchInputMode::GameTouch:
+      return {native_available, false, "触屏游戏直控（鼠标绝对定位）",
+              "单指零延迟左键点击/拖拽与 28 ms 防漏点保底，双指右键/滚轮，已禁用三/四指系统手势。"};
   }
   return {};
 }
@@ -983,12 +1165,25 @@ void InputInjector::release_canvas_pinch_ctrl() {
   }
 }
 
+void InputInjector::flush_pending_game_release() {
+  if (!pending_game_release_) {
+    return;
+  }
+  pending_game_release_ = false;
+  if (sink_ != nullptr) {
+    sink_->post_mouse(MouseActionKind::LeftUp, pending_game_release_x_,
+                      pending_game_release_y_);
+  }
+  primary_down_ = false;
+}
+
 void InputInjector::release_residual_single_finger_press() {
   if (contacts_.size() > 1 || two_finger_active_ || two_finger_did_scroll_ ||
       multi_swipe_active_ || canvas_touch_active_ ||
       max_fingers_in_gesture_ > 1) {
     return;
   }
+  flush_pending_game_release();
   if (sink_ != nullptr) {
     if (single_dragging_ || trackpad_latch_dragging_ || primary_down_) {
       const int x =
@@ -1005,6 +1200,8 @@ void InputInjector::release_residual_single_finger_press() {
     trackpad_->reset_touch_only();
   }
   contacts_.clear();
+  frame_touched_ids_.clear();
+  frame_saw_up_or_cancel_ = false;
   primary_id_ = -1;
   max_fingers_in_gesture_ = 0;
   has_pending_single_ = false;
@@ -1028,6 +1225,7 @@ bool InputInjector::is_pen_palm_protected(double now) const noexcept {
 
 void InputInjector::reset_touch_state_only(bool release_keys) {
   release_canvas_pinch_ctrl();
+  flush_pending_game_release();
   if (trackpad_ != nullptr) {
     if (release_keys) {
       trackpad_->release_all();
@@ -1048,6 +1246,8 @@ void InputInjector::reset_touch_state_only(bool release_keys) {
     }
   }
   contacts_.clear();
+  frame_touched_ids_.clear();
+  frame_saw_up_or_cancel_ = false;
   primary_id_ = -1;
   max_fingers_in_gesture_ = 0;
   gesture_cooldown_until_zero_ = false;
@@ -1364,6 +1564,21 @@ bool InputInjector::inject(const deskmate::protocol::InputEvent& event,
 
   if (!has_canvas_touch && !canvas_touch_active_ &&
       mode_ == TouchInputMode::VirtualTrackpad) {
+    if (event.kind == InputKind::TouchDown && trackpad_ != nullptr &&
+        !trackpad_->has_active_touch_or_momentum()) {
+      int cx = 0;
+      int cy = 0;
+      if (sink_->current_cursor_location(cx, cy)) {
+        const bool outside =
+            cx < target_.left || cx >= target_.left + target_.width ||
+            cy < target_.top || cy >= target_.top + target_.height;
+        if (outside) {
+          const int mid_x = target_.left + target_.width / 2;
+          const int mid_y = target_.top + target_.height / 2;
+          sink_->warp_cursor(mid_x, mid_y);
+        }
+      }
+    }
     deskmate::protocol::InputEvent adapted = event;
     adapted.flags = static_cast<std::uint16_t>(
         adapted.flags | deskmate::protocol::kInputFlagTrackpadSurface);
@@ -1401,7 +1616,8 @@ bool InputInjector::inject(const deskmate::protocol::InputEvent& event,
   switch (event.kind) {
     case InputKind::TouchDown: {
       contacts_[id] =
-          ActiveContact{id, nx, ny, nx, ny, now, nx, ny};
+          ActiveContact{id, nx, ny, nx, ny, now, now, nx, ny};
+      frame_touched_ids_.push_back(id);
       if (primary_id_ < 0) {
         primary_id_ = id;
       }
@@ -1414,23 +1630,33 @@ bool InputInjector::inject(const deskmate::protocol::InputEvent& event,
         it->second.last_norm_y = it->second.norm_y;
         it->second.norm_x = nx;
         it->second.norm_y = ny;
+        it->second.last_update_time = now;
       } else {
         contacts_[id] =
-            ActiveContact{id, nx, ny, nx, ny, now, nx, ny};
+            ActiveContact{id, nx, ny, nx, ny, now, now, nx, ny};
         if (primary_id_ < 0) {
           primary_id_ = id;
         }
       }
+      frame_touched_ids_.push_back(id);
       break;
     }
     case InputKind::TouchUp:
       contacts_.erase(id);
+      frame_saw_up_or_cancel_ = true;
       break;
     case InputKind::TouchCancel:
-      if ((has_canvas_touch || canvas_touch_active_) && commit) {
-        contacts_.clear();
+      if (has_canvas_touch || canvas_touch_active_) {
+        frame_saw_up_or_cancel_ = true;
+        if (commit) {
+          contacts_.clear();
+        } else {
+          contacts_.erase(id);
+        }
       } else {
-        contacts_.erase(id);
+        reset_touch_state_only(false);
+        ++injected_;
+        return true;
       }
       break;
     case InputKind::Scroll:
@@ -1440,13 +1666,49 @@ bool InputInjector::inject(const deskmate::protocol::InputEvent& event,
       return false;
   }
 
-  max_fingers_in_gesture_ =
-      std::max(max_fingers_in_gesture_, static_cast<int>(contacts_.size()));
-
   if (!commit) {
     ++injected_;
     return true;
   }
+
+  if (reported_contact_count == 0) {
+    if (frame_saw_up_or_cancel_ && !contacts_.empty()) {
+      contacts_.clear();
+    }
+  } else if (reported_contact_count > 0 &&
+             static_cast<int>(contacts_.size()) > reported_contact_count) {
+    auto was_touched_this_frame = [&](int cid) {
+      return std::find(frame_touched_ids_.begin(), frame_touched_ids_.end(),
+                       cid) != frame_touched_ids_.end();
+    };
+    while (static_cast<int>(contacts_.size()) > reported_contact_count) {
+      auto victim = contacts_.end();
+      bool victim_touched = true;
+      for (auto it = contacts_.begin(); it != contacts_.end(); ++it) {
+        const bool touched = was_touched_this_frame(it->first);
+        if (victim == contacts_.end() || (!touched && victim_touched) ||
+            (touched == victim_touched &&
+             it->second.last_update_time < victim->second.last_update_time)) {
+          victim = it;
+          victim_touched = touched;
+        }
+      }
+      if (victim == contacts_.end()) {
+        break;
+      }
+      const int erased_id = victim->first;
+      contacts_.erase(victim);
+      if (primary_id_ == erased_id) {
+        primary_id_ = contacts_.empty() ? -1 : contacts_.begin()->first;
+      }
+    }
+  }
+  frame_touched_ids_.clear();
+  frame_saw_up_or_cancel_ = false;
+
+  max_fingers_in_gesture_ =
+      std::max(max_fingers_in_gesture_, static_cast<int>(contacts_.size()));
+
   const bool ok = evaluate_frame(now);
   ok ? ++injected_ : ++dropped_;
   return ok;
@@ -1459,6 +1721,9 @@ void InputInjector::tick(double now_seconds) {
   const double now = now_seconds >= 0.0 ? now_seconds : monotonic_seconds();
   if (trackpad_ != nullptr) {
     trackpad_->tick(now);
+  }
+  if (pending_game_release_ && now >= pending_game_release_time_) {
+    flush_pending_game_release();
   }
   if (target_.width <= 0 || target_.height <= 0) {
     return;
@@ -1484,6 +1749,7 @@ void InputInjector::tick(double now_seconds) {
       // Handled by trackpad_->tick(now) above.
       break;
     case TouchInputMode::SingleTouchOnly:
+    case TouchInputMode::GameTouch:
       break;
   }
 }
@@ -1512,7 +1778,11 @@ bool InputInjector::evaluate_frame(double now) {
   switch (mode_) {
     case TouchInputMode::NativeTouch:
       if (sink_->native_touch_available()) {
-        return dispatch_native_touch();
+        if (dispatch_native_touch()) {
+          return true;
+        }
+        sink_->reset_native_touch();
+        native_touch_active_ = false;
       }
       return evaluate_compatible_gestures(now);
     case TouchInputMode::VirtualTrackpad:
@@ -1521,6 +1791,8 @@ bool InputInjector::evaluate_frame(double now) {
       return evaluate_compatible_gestures(now);
     case TouchInputMode::SingleTouchOnly:
       return evaluate_single_touch_only(now);
+    case TouchInputMode::GameTouch:
+      return evaluate_game_touch(now);
   }
   return false;
 }
@@ -1657,6 +1929,7 @@ bool InputInjector::dispatch_native_touch() {
   }
   native_touch_active_ = !samples.empty();
   if (contacts_.empty()) {
+    gesture_cooldown_until_zero_ = false;
     max_fingers_in_gesture_ = 0;
     primary_id_ = -1;
   }
@@ -2140,6 +2413,145 @@ bool InputInjector::evaluate_single_touch_only(double now) {
   return true;
 }
 
+bool InputInjector::evaluate_game_touch(double now) {
+  constexpr double kMinHoldSec = 0.028;
+  const int count = static_cast<int>(contacts_.size());
+
+  if (count == 0) {
+    if (single_dragging_) {
+      const int x = has_last_cursor_ ? last_cursor_x_ : game_press_x_;
+      const int y = has_last_cursor_ ? last_cursor_y_ : game_press_y_;
+      const double held = now - game_press_down_time_;
+      single_dragging_ = false;
+      if (held >= kMinHoldSec) {
+        sink_->post_mouse(MouseActionKind::LeftUp, x, y);
+        primary_down_ = false;
+      } else {
+        pending_game_release_ = true;
+        pending_game_release_time_ = game_press_down_time_ + kMinHoldSec;
+        pending_game_release_x_ = x;
+        pending_game_release_y_ = y;
+      }
+    } else if (two_finger_active_ && max_fingers_in_gesture_ == 2 &&
+               !gesture_cooldown_until_zero_ && !two_finger_did_scroll_ &&
+               (now - two_finger_start_time_) < 0.28) {
+      int rx = 0;
+      int ry = 0;
+      map_point(two_finger_start_mid_x_, two_finger_start_mid_y_, rx, ry);
+      perform_right_click(rx, ry);
+    }
+    reset_gesture_tracking_only();
+    return true;
+  }
+
+  if (count >= 3) {
+    // Never emit 3/4-finger OS shortcuts in game mode so players are not
+    // switched out to desktop mid-game.
+    return true;
+  }
+
+  if (count == 2) {
+    if (pending_game_release_) {
+      flush_pending_game_release();
+    }
+    if (single_dragging_) {
+      const int x = has_last_cursor_ ? last_cursor_x_ : game_press_x_;
+      const int y = has_last_cursor_ ? last_cursor_y_ : game_press_y_;
+      sink_->post_mouse(MouseActionKind::LeftUp, x, y);
+      single_dragging_ = false;
+      primary_down_ = false;
+    }
+    if (max_fingers_in_gesture_ > 2) {
+      gesture_cooldown_until_zero_ = true;
+      return true;
+    }
+    auto it = contacts_.begin();
+    const auto& c0 = it->second;
+    ++it;
+    const auto& c1 = it->second;
+    const float mx = (c0.norm_x + c1.norm_x) * 0.5F;
+    const float my = (c0.norm_y + c1.norm_y) * 0.5F;
+    if (!two_finger_active_) {
+      two_finger_active_ = true;
+      two_finger_start_time_ = now;
+      two_finger_start_mid_x_ = mx;
+      two_finger_start_mid_y_ = my;
+      two_finger_prev_mid_x_ = mx;
+      two_finger_prev_mid_y_ = my;
+      two_finger_did_scroll_ = false;
+      two_finger_locked_pinch_ = false;
+      scroll_rem_x_ = 0.0;
+      scroll_rem_y_ = 0.0;
+      return true;
+    }
+    const double center_px = std::hypot(
+        static_cast<double>(mx - two_finger_start_mid_x_) * target_.width,
+        static_cast<double>(my - two_finger_start_mid_y_) * target_.height);
+    if (two_finger_did_scroll_ || center_px > 10.0) {
+      const float dx_norm = mx - two_finger_prev_mid_x_;
+      const float dy_norm = my - two_finger_prev_mid_y_;
+      two_finger_prev_mid_x_ = mx;
+      two_finger_prev_mid_y_ = my;
+      int sx = 0;
+      int sy = 0;
+      map_point(mx, my, sx, sy);
+      scroll_rem_y_ += static_cast<double>(dy_norm) * target_.height * 0.75;
+      scroll_rem_x_ += static_cast<double>(dx_norm) * target_.width * 0.75;
+      const int vert = static_cast<int>(std::trunc(scroll_rem_y_));
+      const int horiz = static_cast<int>(std::trunc(scroll_rem_x_));
+      scroll_rem_y_ -= vert;
+      scroll_rem_x_ -= horiz;
+      if (vert != 0 || horiz != 0) {
+        sink_->post_scroll(sx, sy, -horiz, vert);
+        two_finger_did_scroll_ = true;
+      }
+    }
+    return true;
+  }
+
+  // count == 1
+  if (gesture_cooldown_until_zero_) {
+    return true;
+  }
+  if (max_fingers_in_gesture_ > 1) {
+    if (!two_finger_active_ || two_finger_did_scroll_ ||
+        max_fingers_in_gesture_ > 2) {
+      two_finger_active_ = false;
+      gesture_cooldown_until_zero_ = true;
+    }
+    return true;
+  }
+
+  const auto& c = contacts_.begin()->second;
+  int px = 0;
+  int py = 0;
+  map_point(c.norm_x, c.norm_y, px, py);
+
+  if (!single_dragging_) {
+    if (pending_game_release_) {
+      flush_pending_game_release();
+    }
+    last_cursor_x_ = px;
+    last_cursor_y_ = py;
+    has_last_cursor_ = true;
+    sink_->warp_cursor(px, py);
+    sink_->post_mouse(MouseActionKind::Move, px, py);
+    sink_->post_mouse(MouseActionKind::LeftDown, px, py);
+    single_dragging_ = true;
+    primary_down_ = true;
+    game_press_down_time_ = now;
+    game_press_x_ = px;
+    game_press_y_ = py;
+  } else if (!has_last_cursor_ || last_cursor_x_ != px ||
+             last_cursor_y_ != py) {
+    last_cursor_x_ = px;
+    last_cursor_y_ = py;
+    has_last_cursor_ = true;
+    sink_->post_mouse(MouseActionKind::LeftDrag, px, py);
+  }
+  return true;
+}
+
 bool InputInjector::process_legacy(const deskmate::protocol::InputEvent& event,
                                    double now) {
   (void)now;
@@ -2274,6 +2686,147 @@ bool virtual_bounds_changed(const DesktopRect& prev,
                             const DesktopRect& curr) noexcept {
   return prev.left != curr.left || prev.top != curr.top ||
          prev.width != curr.width || prev.height != curr.height;
+}
+
+std::vector<SyntheticTouchFrameItem> plan_synthetic_touch_frame(
+    const std::map<int, TouchContactSample>& prev_contacts,
+    const std::vector<TouchContactSample>& next_contacts,
+    int& primary_contact_id, const DesktopRect& virtual_bounds, bool canceled) {
+  constexpr std::uint32_t kPtrFlagNew = 0x00000001U;
+  constexpr std::uint32_t kPtrFlagInRange = 0x00000002U;
+  constexpr std::uint32_t kPtrFlagInContact = 0x00000004U;
+  constexpr std::uint32_t kPtrFlagFirstButton = 0x00000010U;
+  constexpr std::uint32_t kPtrFlagPrimary = 0x00002000U;
+  constexpr std::uint32_t kPtrFlagCanceled = 0x00008000U;
+  constexpr std::uint32_t kPtrFlagDown = 0x00010000U;
+  constexpr std::uint32_t kPtrFlagUpdate = 0x00020000U;
+  constexpr std::uint32_t kPtrFlagUp = 0x00040000U;
+  constexpr std::int32_t kBtnChangeNone = 0;
+  constexpr std::int32_t kBtnChangeFirstDown = 1;
+  constexpr std::int32_t kBtnChangeFirstUp = 2;
+  constexpr std::size_t kMaxContacts = 10U;
+
+  std::vector<SyntheticTouchFrameItem> items;
+  if (canceled) {
+    items.reserve(std::min<std::size_t>(kMaxContacts, prev_contacts.size()));
+    for (const auto& [old_id, old_sample] : prev_contacts) {
+      if (items.size() >= kMaxContacts) {
+        break;
+      }
+      const SyntheticPoint pt = to_synthetic_pointer_pixel(
+          old_sample.screen_x, old_sample.screen_y, virtual_bounds);
+      SyntheticTouchFrameItem item{};
+      item.pointer_id = static_cast<std::uint32_t>(old_id);
+      item.pointer_flags = kPtrFlagUp | kPtrFlagCanceled;
+      if (old_id == primary_contact_id) {
+        item.pointer_flags |= kPtrFlagPrimary;
+      }
+      item.button_change_type = kBtnChangeFirstUp;
+      item.x = pt.x;
+      item.y = pt.y;
+      item.contact_left = pt.x - 2;
+      item.contact_top = pt.y - 2;
+      item.contact_right = pt.x + 2;
+      item.contact_bottom = pt.y + 2;
+      items.push_back(item);
+    }
+    primary_contact_id = -1;
+    return items;
+  }
+
+  std::vector<TouchContactSample> active;
+  active.reserve(std::min<std::size_t>(kMaxContacts, next_contacts.size()));
+  for (const auto& c : next_contacts) {
+    if (active.size() >= kMaxContacts) {
+      break;
+    }
+    const bool dup = std::any_of(active.begin(), active.end(),
+                                 [&](const TouchContactSample& s) {
+                                   return s.id == c.id;
+                                 });
+    if (!dup) {
+      active.push_back(c);
+    }
+  }
+  auto is_active = [&](int cid) {
+    return std::any_of(active.begin(), active.end(),
+                       [&](const TouchContactSample& s) {
+                         return s.id == cid;
+                       });
+  };
+
+  int frame_primary_id = -1;
+  if (primary_contact_id >= 0 &&
+      (prev_contacts.count(primary_contact_id) != 0 ||
+       is_active(primary_contact_id))) {
+    frame_primary_id = primary_contact_id;
+  } else if (!active.empty()) {
+    primary_contact_id = active.front().id;
+    frame_primary_id = primary_contact_id;
+  } else {
+    primary_contact_id = -1;
+  }
+
+  items.reserve(std::min<std::size_t>(kMaxContacts,
+                                      active.size() + prev_contacts.size()));
+  for (const auto& c : active) {
+    const bool existed = prev_contacts.count(c.id) != 0;
+    const SyntheticPoint pt =
+        to_synthetic_pointer_pixel(c.screen_x, c.screen_y, virtual_bounds);
+    SyntheticTouchFrameItem item{};
+    item.pointer_id = static_cast<std::uint32_t>(c.id);
+    if (!existed) {
+      item.pointer_flags = kPtrFlagNew | kPtrFlagInRange | kPtrFlagInContact |
+                           kPtrFlagDown | kPtrFlagFirstButton;
+      item.button_change_type = kBtnChangeFirstDown;
+    } else {
+      item.pointer_flags = kPtrFlagInRange | kPtrFlagInContact |
+                           kPtrFlagUpdate | kPtrFlagFirstButton;
+      item.button_change_type = kBtnChangeNone;
+    }
+    if (c.id == frame_primary_id) {
+      item.pointer_flags |= kPtrFlagPrimary;
+    }
+    item.x = pt.x;
+    item.y = pt.y;
+    item.contact_left = pt.x - 2;
+    item.contact_top = pt.y - 2;
+    item.contact_right = pt.x + 2;
+    item.contact_bottom = pt.y + 2;
+    items.push_back(item);
+  }
+
+  for (const auto& [old_id, old_sample] : prev_contacts) {
+    if (items.size() >= kMaxContacts) {
+      break;
+    }
+    if (is_active(old_id)) {
+      continue;
+    }
+    const SyntheticPoint pt = to_synthetic_pointer_pixel(
+        old_sample.screen_x, old_sample.screen_y, virtual_bounds);
+    SyntheticTouchFrameItem item{};
+    item.pointer_id = static_cast<std::uint32_t>(old_id);
+    item.pointer_flags = kPtrFlagUp;
+    if (old_id == frame_primary_id) {
+      item.pointer_flags |= kPtrFlagPrimary;
+    }
+    item.button_change_type = kBtnChangeFirstUp;
+    item.x = pt.x;
+    item.y = pt.y;
+    item.contact_left = pt.x - 2;
+    item.contact_top = pt.y - 2;
+    item.contact_right = pt.x + 2;
+    item.contact_bottom = pt.y + 2;
+    items.push_back(item);
+  }
+
+  if (active.empty()) {
+    primary_contact_id = -1;
+  } else if (!is_active(primary_contact_id)) {
+    primary_contact_id = active.front().id;
+  }
+  return items;
 }
 
 std::vector<SyntheticPenFrameSpec> plan_synthetic_pen_frames(
