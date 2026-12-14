@@ -86,6 +86,7 @@ class SessionLink final : public LinkSession {
       const override;
   [[nodiscard]] std::uint64_t color_profile_revision() const override;
   [[nodiscard]] bool is_reconfiguring() const override;
+  [[nodiscard]] bool is_awaiting_first_idr() const override;
   [[nodiscard]] bool peer_supports_hdr10() const override;
   [[nodiscard]] bool request_pixel_format_reconfigure(
       deskmate::protocol::PixelFormat target_format) override;

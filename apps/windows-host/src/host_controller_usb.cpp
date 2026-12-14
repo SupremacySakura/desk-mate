@@ -641,6 +641,7 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
       deskmate::protocol::WorkMode::ExtendedDisplay;
   std::uint64_t last_quality_rev = 0;
   std::uint64_t last_color_rev = 0;
+  bool last_awaiting_first_idr = false;
 
   while (!ch->stop_requested.load(std::memory_order_acquire) &&
          !discovery_stop_.load(std::memory_order_acquire)) {
@@ -802,6 +803,7 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
       last_logged_state.clear();
       logged_first_rx = false;
       logged_first_frame = false;
+      last_awaiting_first_idr = false;
       ch->session->resume_from_standby();
       ch->capture_sync.resume(true);
       append_log("[link " + std::to_string(ch->link_id) +
@@ -906,6 +908,7 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
         last_logged_state.clear();
         logged_first_rx = false;
         logged_first_frame = false;
+        last_awaiting_first_idr = false;
         ch->session->restart_session();
         ch->capture_dirty.store(true, std::memory_order_release);
         ch->capture_sync.resume(false);
@@ -1069,8 +1072,12 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
         ch->capture_dirty.exchange(false, std::memory_order_acq_rel);
     const auto retry_ns = ch->retry_after_ns.load(std::memory_order_acquire);
     const bool want_capture = ch->session->capture_requested();
+    const bool cur_awaiting_first_idr = ch->session->is_awaiting_first_idr();
+    const bool entered_awaiting_first_idr =
+        cur_awaiting_first_idr && !last_awaiting_first_idr;
+    last_awaiting_first_idr = cur_awaiting_first_idr;
     if (state_changed || cap_dirty || mode_or_quality_changed ||
-        color_apply_immediately) {
+        color_apply_immediately || entered_awaiting_first_idr) {
       request_capture_sync(ch, true);
     } else if (cap_active != want_capture &&
                (!want_capture || retry_ns == 0 || now_ns >= retry_ns)) {

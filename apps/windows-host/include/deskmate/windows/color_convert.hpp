@@ -125,6 +125,7 @@ struct PixelFormatSyncInput {
       deskmate::protocol::PixelFormat::Nv12};
   bool capture_running{false};
   bool is_reconfiguring{false};
+  bool awaiting_first_idr{false};
 };
 
 struct PixelFormatSyncAction {

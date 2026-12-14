@@ -3994,6 +3994,43 @@ void test_pixel_format_state_machine_planner_scenarios() {
     CHECK(act2.kind == PixelFormatSyncKind::RestartCapture);
     CHECK(act2.target_pixel_format == PixelFormat::P010);
   }
+
+  // Scenario H: Reconfiguring phases — AwaitingReady/AwaitingCommitted stay
+  // KeepCurrent, while AwaitingFirstIdr starts/restarts capture immediately
+  // on negotiated_pixel_format without initiating another reconfigure.
+  {
+    PixelFormatSyncInput in{};
+    in.requested_dynamic_range = DynamicRangeMode::Sdr8Bit;
+    in.peer_supports_hdr10 = true;
+    in.hevc_active = true;
+    in.hardware_main10_available = true;
+    in.negotiated_pixel_format = PixelFormat::Nv12;
+    in.active_capture_pixel_format = PixelFormat::P010;
+    in.capture_running = false;
+    in.is_reconfiguring = true;
+    in.awaiting_first_idr = false;
+    const auto waiting = plan_pixel_format_sync(in);
+    CHECK(waiting.kind == PixelFormatSyncKind::KeepCurrent);
+    CHECK(waiting.target_pixel_format == PixelFormat::P010);
+
+    in.awaiting_first_idr = true;
+    const auto start_nv12 = plan_pixel_format_sync(in);
+    CHECK(start_nv12.kind == PixelFormatSyncKind::RestartCapture);
+    CHECK(start_nv12.target_pixel_format == PixelFormat::Nv12);
+
+    in.capture_running = true;
+    in.active_capture_pixel_format = PixelFormat::Nv12;
+    in.negotiated_pixel_format = PixelFormat::P010;
+    const auto switch_p010 = plan_pixel_format_sync(in);
+    CHECK(switch_p010.kind == PixelFormatSyncKind::RestartCapture);
+    CHECK(switch_p010.target_pixel_format == PixelFormat::P010);
+
+    in.active_capture_pixel_format = PixelFormat::Nv12;
+    in.negotiated_pixel_format = PixelFormat::Nv12;
+    const auto already_nv12 = plan_pixel_format_sync(in);
+    CHECK(already_nv12.kind == PixelFormatSyncKind::KeepCurrent);
+    CHECK(already_nv12.target_pixel_format == PixelFormat::Nv12);
+  }
 }
 
 void test_session_link_hdr10_negotiation_reconfigure_and_ack() {
@@ -4108,11 +4145,30 @@ void test_session_link_hdr10_negotiation_reconfigure_and_ack() {
   CHECK(host_link.negotiated_profile()->pixel_format == PixelFormat::P010);
   CHECK(!host_link.is_reconfiguring());
 
-  // Reconfigure P010 -> Nv12.
+  // Reconfigure P010 -> Nv12: verify AwaitingFirstIdr edge before IDR commit.
+  CHECK(!host_link.is_awaiting_first_idr());
   CHECK(host_link.request_pixel_format_reconfigure(PixelFormat::Nv12));
   CHECK(host_link.is_reconfiguring());
-  pump_both(30);
+  bool saw_awaiting_first_idr = false;
+  for (int i = 0; i < 30; ++i) {
+    host_link.pump();
+    client_session.pump();
+    clock.advance_ns(5'000'000ULL);
+    if (host_link.is_awaiting_first_idr()) {
+      saw_awaiting_first_idr = true;
+      CHECK(host_link.is_reconfiguring());
+      CHECK(host_link.negotiated_profile().has_value());
+      CHECK(host_link.negotiated_profile()->pixel_format == PixelFormat::Nv12);
+      break;
+    }
+  }
+  CHECK(saw_awaiting_first_idr);
+  host_link.submit_video(
+      std::vector<std::uint8_t>{0x00, 0x00, 0x00, 0x01, 0x26, 0x01, 0xAF},
+      ++frame_ts, true);
+  pump_both(10);
   CHECK(!host_link.is_reconfiguring());
+  CHECK(!host_link.is_awaiting_first_idr());
   CHECK(host_link.state() == SessionState::Streaming);
   CHECK(host_link.negotiated_profile()->pixel_format == PixelFormat::Nv12);
 

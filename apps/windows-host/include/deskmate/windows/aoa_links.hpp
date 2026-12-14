@@ -166,6 +166,7 @@ class LinkSession {
     return 0;
   }
   [[nodiscard]] virtual bool is_reconfiguring() const { return false; }
+  [[nodiscard]] virtual bool is_awaiting_first_idr() const { return false; }
   [[nodiscard]] virtual bool peer_supports_hdr10() const { return false; }
   [[nodiscard]] virtual bool request_pixel_format_reconfigure(
       deskmate::protocol::PixelFormat target_format) {
