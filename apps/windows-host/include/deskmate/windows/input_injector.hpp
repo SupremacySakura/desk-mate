@@ -247,7 +247,8 @@ class InputInjector {
 
   [[nodiscard]] bool has_active_momentum() const;
   [[nodiscard]] bool has_pending_release() const noexcept {
-    return pending_game_release_;
+    return pending_game_release_ || pending_game_right_release_ ||
+           (mode_ == TouchInputMode::GameTouch && has_pending_single_);
   }
   [[nodiscard]] bool primary_down() const;
   [[nodiscard]] std::uint64_t injected_events() const { return injected_; }
@@ -287,7 +288,10 @@ class InputInjector {
   bool handle_two_finger_frame(bool use_trackpad_cursor, double now);
   bool handle_multi_finger_swipe(int count);
   void commit_single_press_if_needed(double now);
+  void commit_game_single_press(double now);
   void flush_pending_game_release();
+  void start_game_right_click(int x, int y, double now);
+  void flush_pending_game_right_release();
   void perform_left_click(int x, int y, double now);
   void perform_right_click(int x, int y);
   void reset_touch_state_only(bool release_keys = true);
@@ -320,6 +324,10 @@ class InputInjector {
   double pending_game_release_time_{0.0};
   int pending_game_release_x_{0};
   int pending_game_release_y_{0};
+  bool pending_game_right_release_{false};
+  double pending_game_right_release_time_{0.0};
+  int pending_game_right_release_x_{0};
+  int pending_game_right_release_y_{0};
 
   bool has_last_cursor_{false};
   int last_cursor_x_{};

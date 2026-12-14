@@ -1177,6 +1177,53 @@ void InputInjector::flush_pending_game_release() {
   primary_down_ = false;
 }
 
+void InputInjector::flush_pending_game_right_release() {
+  if (!pending_game_right_release_) {
+    return;
+  }
+  pending_game_right_release_ = false;
+  if (sink_ != nullptr) {
+    sink_->post_mouse(MouseActionKind::RightUp, pending_game_right_release_x_,
+                      pending_game_right_release_y_);
+  }
+}
+
+void InputInjector::start_game_right_click(int x, int y, double now) {
+  flush_pending_game_right_release();
+  last_cursor_x_ = x;
+  last_cursor_y_ = y;
+  has_last_cursor_ = true;
+  sink_->warp_cursor(x, y);
+  sink_->post_mouse(MouseActionKind::Move, x, y);
+  sink_->post_mouse(MouseActionKind::RightDown, x, y);
+  pending_game_right_release_ = true;
+  pending_game_right_release_time_ = now + 0.032;
+  pending_game_right_release_x_ = x;
+  pending_game_right_release_y_ = y;
+}
+
+void InputInjector::commit_game_single_press(double now) {
+  if (!has_pending_single_ || single_dragging_) {
+    return;
+  }
+  flush_pending_game_release();
+  flush_pending_game_right_release();
+  last_cursor_x_ = pending_single_.start_x;
+  last_cursor_y_ = pending_single_.start_y;
+  has_last_cursor_ = true;
+  sink_->warp_cursor(pending_single_.start_x, pending_single_.start_y);
+  sink_->post_mouse(MouseActionKind::Move, pending_single_.start_x,
+                    pending_single_.start_y);
+  sink_->post_mouse(MouseActionKind::LeftDown, pending_single_.start_x,
+                    pending_single_.start_y);
+  has_pending_single_ = false;
+  single_dragging_ = true;
+  primary_down_ = true;
+  game_press_down_time_ = now;
+  game_press_x_ = pending_single_.start_x;
+  game_press_y_ = pending_single_.start_y;
+}
+
 void InputInjector::release_residual_single_finger_press() {
   if (contacts_.size() > 1 || two_finger_active_ || two_finger_did_scroll_ ||
       multi_swipe_active_ || canvas_touch_active_ ||
@@ -1184,6 +1231,7 @@ void InputInjector::release_residual_single_finger_press() {
     return;
   }
   flush_pending_game_release();
+  flush_pending_game_right_release();
   if (sink_ != nullptr) {
     if (single_dragging_ || trackpad_latch_dragging_ || primary_down_) {
       const int x =
@@ -1226,6 +1274,7 @@ bool InputInjector::is_pen_palm_protected(double now) const noexcept {
 void InputInjector::reset_touch_state_only(bool release_keys) {
   release_canvas_pinch_ctrl();
   flush_pending_game_release();
+  flush_pending_game_right_release();
   if (trackpad_ != nullptr) {
     if (release_keys) {
       trackpad_->release_all();
@@ -1725,6 +1774,9 @@ void InputInjector::tick(double now_seconds) {
   if (pending_game_release_ && now >= pending_game_release_time_) {
     flush_pending_game_release();
   }
+  if (pending_game_right_release_ && now >= pending_game_right_release_time_) {
+    flush_pending_game_right_release();
+  }
   if (target_.width <= 0 || target_.height <= 0) {
     return;
   }
@@ -1749,7 +1801,11 @@ void InputInjector::tick(double now_seconds) {
       // Handled by trackpad_->tick(now) above.
       break;
     case TouchInputMode::SingleTouchOnly:
+      break;
     case TouchInputMode::GameTouch:
+      if (has_pending_single_ && (now - pending_single_.start_time) >= 0.024) {
+        commit_game_single_press(now);
+      }
       break;
   }
 }
@@ -2415,10 +2471,36 @@ bool InputInjector::evaluate_single_touch_only(double now) {
 
 bool InputInjector::evaluate_game_touch(double now) {
   constexpr double kMinHoldSec = 0.028;
+  constexpr double kGameTwoFingerGraceSec = 0.024;
+  constexpr double kGameRightClickMaxSec = 0.40;
+  const double min_dim =
+      static_cast<double>(std::min(target_.width, target_.height));
+  const double drag_break_px = std::max(10.0, min_dim * 0.008);
+  const double scroll_threshold_px = std::max(28.0, min_dim * 0.018);
   const int count = static_cast<int>(contacts_.size());
 
   if (count == 0) {
-    if (single_dragging_) {
+    if (has_pending_single_) {
+      flush_pending_game_release();
+      flush_pending_game_right_release();
+      const int x = pending_single_.start_x;
+      const int y = pending_single_.start_y;
+      last_cursor_x_ = x;
+      last_cursor_y_ = y;
+      has_last_cursor_ = true;
+      sink_->warp_cursor(x, y);
+      sink_->post_mouse(MouseActionKind::Move, x, y);
+      sink_->post_mouse(MouseActionKind::LeftDown, x, y);
+      has_pending_single_ = false;
+      primary_down_ = true;
+      game_press_down_time_ = now;
+      game_press_x_ = x;
+      game_press_y_ = y;
+      pending_game_release_ = true;
+      pending_game_release_time_ = now + kMinHoldSec;
+      pending_game_release_x_ = x;
+      pending_game_release_y_ = y;
+    } else if (single_dragging_) {
       const int x = has_last_cursor_ ? last_cursor_x_ : game_press_x_;
       const int y = has_last_cursor_ ? last_cursor_y_ : game_press_y_;
       const double held = now - game_press_down_time_;
@@ -2434,17 +2516,27 @@ bool InputInjector::evaluate_game_touch(double now) {
       }
     } else if (two_finger_active_ && max_fingers_in_gesture_ == 2 &&
                !gesture_cooldown_until_zero_ && !two_finger_did_scroll_ &&
-               (now - two_finger_start_time_) < 0.28) {
+               (now - two_finger_start_time_) < kGameRightClickMaxSec) {
       int rx = 0;
       int ry = 0;
       map_point(two_finger_start_mid_x_, two_finger_start_mid_y_, rx, ry);
-      perform_right_click(rx, ry);
+      start_game_right_click(rx, ry, now);
     }
     reset_gesture_tracking_only();
     return true;
   }
 
   if (count >= 3) {
+    has_pending_single_ = false;
+    if (single_dragging_) {
+      const int x = has_last_cursor_ ? last_cursor_x_ : game_press_x_;
+      const int y = has_last_cursor_ ? last_cursor_y_ : game_press_y_;
+      sink_->post_mouse(MouseActionKind::LeftUp, x, y);
+      single_dragging_ = false;
+      primary_down_ = false;
+    }
+    two_finger_active_ = false;
+    gesture_cooldown_until_zero_ = true;
     // Never emit 3/4-finger OS shortcuts in game mode so players are not
     // switched out to desktop mid-game.
     return true;
@@ -2454,12 +2546,21 @@ bool InputInjector::evaluate_game_touch(double now) {
     if (pending_game_release_) {
       flush_pending_game_release();
     }
-    if (single_dragging_) {
+    if (has_pending_single_) {
+      has_pending_single_ = false;
+    } else if (single_dragging_) {
       const int x = has_last_cursor_ ? last_cursor_x_ : game_press_x_;
       const int y = has_last_cursor_ ? last_cursor_y_ : game_press_y_;
+      start_game_right_click(x, y, now);
       sink_->post_mouse(MouseActionKind::LeftUp, x, y);
       single_dragging_ = false;
       primary_down_ = false;
+      two_finger_active_ = false;
+      gesture_cooldown_until_zero_ = true;
+      return true;
+    }
+    if (gesture_cooldown_until_zero_) {
+      return true;
     }
     if (max_fingers_in_gesture_ > 2) {
       gesture_cooldown_until_zero_ = true;
@@ -2487,7 +2588,7 @@ bool InputInjector::evaluate_game_touch(double now) {
     const double center_px = std::hypot(
         static_cast<double>(mx - two_finger_start_mid_x_) * target_.width,
         static_cast<double>(my - two_finger_start_mid_y_) * target_.height);
-    if (two_finger_did_scroll_ || center_px > 10.0) {
+    if (two_finger_did_scroll_ || center_px > scroll_threshold_px) {
       const float dx_norm = mx - two_finger_prev_mid_x_;
       const float dy_norm = my - two_finger_prev_mid_y_;
       two_finger_prev_mid_x_ = mx;
@@ -2502,6 +2603,9 @@ bool InputInjector::evaluate_game_touch(double now) {
       scroll_rem_y_ -= vert;
       scroll_rem_x_ -= horiz;
       if (vert != 0 || horiz != 0) {
+        if (pending_game_right_release_) {
+          flush_pending_game_right_release();
+        }
         sink_->post_scroll(sx, sy, -horiz, vert);
         two_finger_did_scroll_ = true;
       }
@@ -2527,21 +2631,31 @@ bool InputInjector::evaluate_game_touch(double now) {
   int py = 0;
   map_point(c.norm_x, c.norm_y, px, py);
 
-  if (!single_dragging_) {
-    if (pending_game_release_) {
-      flush_pending_game_release();
-    }
+  if (!single_dragging_ && !has_pending_single_) {
+    flush_pending_game_release();
+    flush_pending_game_right_release();
     last_cursor_x_ = px;
     last_cursor_y_ = py;
     has_last_cursor_ = true;
     sink_->warp_cursor(px, py);
     sink_->post_mouse(MouseActionKind::Move, px, py);
-    sink_->post_mouse(MouseActionKind::LeftDown, px, py);
-    single_dragging_ = true;
-    primary_down_ = true;
-    game_press_down_time_ = now;
-    game_press_x_ = px;
-    game_press_y_ = py;
+    pending_single_ =
+        PendingSinglePress{c.id, px, py, c.norm_x, c.norm_y, now, false};
+    has_pending_single_ = true;
+  } else if (has_pending_single_) {
+    const double travel = std::hypot(px - pending_single_.start_x,
+                                     py - pending_single_.start_y);
+    if (travel >= drag_break_px ||
+        (now - pending_single_.start_time) >= kGameTwoFingerGraceSec) {
+      commit_game_single_press(now);
+      if (single_dragging_ &&
+          (px != pending_single_.start_x || py != pending_single_.start_y)) {
+        last_cursor_x_ = px;
+        last_cursor_y_ = py;
+        has_last_cursor_ = true;
+        sink_->post_mouse(MouseActionKind::LeftDrag, px, py);
+      }
+    }
   } else if (!has_last_cursor_ || last_cursor_x_ != px ||
              last_cursor_y_ != py) {
     last_cursor_x_ = px;
