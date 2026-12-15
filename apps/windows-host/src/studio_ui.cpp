@@ -873,7 +873,9 @@ LRESULT StudioWindowController::handle_main_msg(HWND hwnd, UINT msg, WPARAM wp,
     case WM_TIMER:
       if (wp == kTimerRefreshId) {
         refresh_now();
-        if (state_.update.restart_requested && !quitting_) {
+        if ((state_.update.restart_requested ||
+             state_.elevated_restart_requested) &&
+            !quitting_) {
           request_quit();
         }
       } else if (wp == kTimerCopyResetId) {

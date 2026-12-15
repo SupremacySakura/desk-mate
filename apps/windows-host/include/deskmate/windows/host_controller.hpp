@@ -9,6 +9,7 @@
 #include "deskmate/windows/input_injector.hpp"
 #include "deskmate/windows/libusb_aoa.hpp"
 #include "deskmate/windows/touchbar_coordinator.hpp"
+#include "deskmate/windows/uipi_guard.hpp"
 #include "deskmate/windows/updater.hpp"
 #include "deskmate/windows/virtual_display.hpp"
 #include "deskmate/windows/virtual_mic.hpp"
@@ -113,6 +114,10 @@ class HostController {
   void set_auto_check_updates(bool enabled);
   void set_update_mirror_prefix(const std::string& prefix);
   void cleanup_legacy_update_files();
+
+  void dismiss_uipi_prompt();
+  bool trigger_elevated_restart();
+  bool request_elevated_restart(std::string& message);
 
   [[nodiscard]] HostUiState snapshot_ui_state();
   [[nodiscard]] std::string diagnostic_text();
@@ -347,6 +352,22 @@ class HostController {
   std::uint32_t consecutive_aoa_protocol_failures_{0};
   std::string suspected_non_aoa_label_;
   [[maybe_unused]] bool power_boost_active_{false};
+
+  struct RelaunchLifecycle {
+    std::mutex mutex;
+    bool alive{true};
+    HostController* owner{nullptr};
+  };
+
+  bool is_elevated_{false};
+  mutable std::mutex uipi_mutex_;
+  UipiPromptState uipi_guard_;
+  bool uipi_relaunch_in_progress_{false};
+  std::string uipi_relaunch_message_;
+  std::chrono::steady_clock::time_point uipi_relaunch_message_until_{};
+  bool elevated_restart_requested_{false};
+  std::atomic<bool> uipi_relaunch_active_{false};
+  std::shared_ptr<RelaunchLifecycle> relaunch_lifecycle_;
 
   mutable std::mutex log_mutex_;
   std::deque<std::string> logs_;

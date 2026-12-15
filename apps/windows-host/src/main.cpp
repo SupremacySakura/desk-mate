@@ -7,6 +7,7 @@
 
 #include <chrono>
 #include <cstdio>
+#include <cerrno>
 #include <cstdlib>
 #include <string>
 #include <thread>
@@ -52,6 +53,8 @@ deskmate::windows::HostOptions parse_options(int argc, char** argv,
       cleanup_old_path = argv[++index];
     } else if (arg == "--cleanup-pid" && index + 1 < argc) {
       cleanup_pid = static_cast<std::uint32_t>(std::stoul(argv[++index]));
+    } else if (arg == "--wait-for-pid" && index + 1 < argc) {
+      ++index;
     } else if (arg == "--help" || arg == "-h") {
       show_help = true;
     }
@@ -106,6 +109,31 @@ int run_deskmate_host(int argc, char** argv) {
     }
     return 0;
   }
+
+#ifdef _WIN32
+  for (int index = 1; index + 1 < argc; ++index) {
+    if (std::string(argv[index]) == "--wait-for-pid") {
+      const char* raw = argv[index + 1];
+      if (raw != nullptr && raw[0] >= '0' && raw[0] <= '9') {
+        errno = 0;
+        char* endptr = nullptr;
+        const unsigned long long parsed = std::strtoull(raw, &endptr, 10);
+        if (errno != ERANGE && endptr != raw && *endptr == '\0' &&
+            parsed >= 1ULL && parsed <= 0xFFFFFFFFULL) {
+          const DWORD wait_pid = static_cast<DWORD>(parsed);
+          if (wait_pid != GetCurrentProcessId()) {
+            HANDLE prev = OpenProcess(SYNCHRONIZE, FALSE, wait_pid);
+            if (prev != nullptr) {
+              (void)WaitForSingleObject(prev, 8000U);
+              CloseHandle(prev);
+            }
+          }
+        }
+      }
+      break;
+    }
+  }
+#endif
 
   deskmate::windows::HostController controller(options);
   controller.start();

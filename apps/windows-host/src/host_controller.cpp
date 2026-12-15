@@ -105,6 +105,10 @@ HostController::HostController(HostOptions options, std::string settings_path)
 #endif
   auto probe_sink = make_win32_touch_sink();
   native_touch_available_ = probe_sink && probe_sink->native_touch_available();
+  is_elevated_ = is_current_process_elevated();
+  uipi_guard_.set_self_elevated(is_elevated_);
+  relaunch_lifecycle_ = std::make_shared<RelaunchLifecycle>();
+  relaunch_lifecycle_->owner = this;
 
   startup_status_ = startup_manager_.current_status();
   {
@@ -167,8 +171,17 @@ void HostController::start() {
 }
 
 void HostController::stop() {
+  if (relaunch_lifecycle_ != nullptr) {
+    std::lock_guard life_lock(relaunch_lifecycle_->mutex);
+    relaunch_lifecycle_->alive = false;
+    relaunch_lifecycle_->owner = nullptr;
+  }
   {
     std::lock_guard lock(mutex_);
+    uipi_relaunch_in_progress_ = false;
+    uipi_relaunch_active_.store(
+        uipi_relaunch_in_progress_ || elevated_restart_requested_,
+        std::memory_order_release);
     if (!started_) {
       return;
     }
@@ -193,7 +206,13 @@ void HostController::start_service_internal() {
     consecutive_aoa_protocol_failures_ = 0;
     suspected_non_aoa_label_.clear();
     waiting_since_ = {};
+    uipi_relaunch_message_.clear();
+    uipi_relaunch_message_until_ = {};
     refresh_monitors_locked();
+  }
+  {
+    std::lock_guard ulock(uipi_mutex_);
+    uipi_guard_.reset_session();
   }
 
   if (options_.dry_run) {
@@ -1042,6 +1061,31 @@ HostUiState HostController::snapshot_ui_state() {
     }
   }
 
+  view.is_elevated = is_elevated_;
+  view.uipi_relaunch_in_progress = uipi_relaunch_in_progress_;
+  view.elevated_restart_requested = elevated_restart_requested_;
+  if (!uipi_relaunch_message_.empty() &&
+      uipi_relaunch_message_until_.time_since_epoch().count() > 0 &&
+      diag_now >= uipi_relaunch_message_until_ && !uipi_relaunch_in_progress_ &&
+      !elevated_restart_requested_) {
+    uipi_relaunch_message_.clear();
+    uipi_relaunch_message_until_ = {};
+  }
+  view.uipi_relaunch_message = uipi_relaunch_message_;
+  {
+    const std::int64_t now_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            diag_now.time_since_epoch())
+            .count();
+    std::lock_guard ulock(uipi_mutex_);
+    (void)uipi_guard_.tick(now_ms);
+    const UipiPromptView uipi_view = uipi_guard_.view();
+    view.uipi_prompt_visible = uipi_view.visible;
+    view.uipi_prompt_title = uipi_view.title;
+    view.uipi_prompt_detail = uipi_view.detail;
+    view.uipi_target_name = uipi_view.target_name;
+  }
+
   view.diagnostic = build_diagnostic_locked();
 
   {
@@ -1171,6 +1215,15 @@ std::string HostController::build_diagnostic_locked() const {
              : "WinUSB")
      << "（UsbDk=" << (is_usbdk_installed() ? "已安装" : "未安装") << "）"
      << "，帧率模式=由客户端设备控制\n";
+  ss << "Elevated: " << (is_elevated_ ? "true" : "false");
+  {
+    std::lock_guard ulock(uipi_mutex_);
+    const std::string blocked_target = uipi_guard_.blocked_target();
+    if (!blocked_target.empty()) {
+      ss << "，UipiBlockedTarget=" << blocked_target;
+    }
+  }
+  ss << "\n";
   for (const auto& m : monitors_) {
     ss << "- monitor " << m.name << " (" << m.friendly_name << ") " << m.width
        << "x" << m.height << "@" << m.refresh_hz << "Hz rect=(" << m.left

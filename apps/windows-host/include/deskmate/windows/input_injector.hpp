@@ -4,6 +4,7 @@
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <string>
@@ -162,6 +163,14 @@ enum class ShortcutKey {
   ShowDesktop,    // Win + D
 };
 
+struct UipiSignalCallbacks {
+  bool self_elevated{false};
+  std::function<bool(std::int64_t now_ms)> should_probe_target;
+  std::function<void(const std::string& target_name, std::int64_t now_ms)>
+      on_blocked;
+  std::function<void(std::int64_t now_ms)> on_normal_input;
+};
+
 // Platform sink abstraction so the 4-mode touch state machine can be exercised
 // deterministically on any host without calling Win32 SendInput.
 class TouchInputSink {
@@ -210,6 +219,9 @@ class TouchInputSink {
   }
   virtual void reset_pen_input() {}
   virtual void notify_display_topology_changed() {}
+  virtual void set_uipi_callbacks(UipiSignalCallbacks callbacks) {
+    (void)callbacks;
+  }
 };
 
 [[nodiscard]] std::unique_ptr<TouchInputSink> make_win32_touch_sink();
@@ -244,6 +256,7 @@ class InputInjector {
   void tick(double now_seconds = -1.0);
   void reset();
   void notify_display_topology_changed();
+  void set_uipi_callbacks(UipiSignalCallbacks callbacks);
 
   [[nodiscard]] bool has_active_momentum() const;
   [[nodiscard]] bool has_pending_release() const noexcept {
