@@ -1,3 +1,8 @@
+import {
+  diagnosticDefaultConnectModeLabel,
+  diagnosticLastWorkModeLabel
+} from './DefaultConnectModePolicy';
+
 export type ClientFaultKind =
   | 'none'
   | 'device_auth_pending'
@@ -29,6 +34,8 @@ export interface ClientDiagnosticSignals {
   decodeAvgMs: number;
   appVersionName: string;
   deviceModel: string;
+  defaultConnectMode: string;
+  lastWorkMode: string;
 }
 
 export interface ClientFaultAttribution {
@@ -196,6 +203,7 @@ export function buildClientDiagnosticSummary(
     `Stream: codec=${signals.activeCodec || 'none'}, res=${signals.activeResolution || 'none'}, fps=${signals.fps}, bitrate=${signals.bitrateMbps.toFixed(1)}Mbps`,
     `Latency: usbRtt=${signals.linkRttMs >= 0 ? signals.linkRttMs.toFixed(1) + 'ms' : '--'}, decode=${signals.decodeAvgMs >= 0 ? signals.decodeAvgMs.toFixed(2) + 'ms' : '--'}`,
     `AuthorizingElapsedMs: ${signals.authorizingElapsedMs}, SearchingElapsedMs: ${signals.searchingElapsedMs}`,
+    `DefaultConnectMode: ${diagnosticDefaultConnectModeLabel(signals.defaultConnectMode)}, LastWorkMode: ${diagnosticLastWorkModeLabel(signals.lastWorkMode)}`,
     `Failure: ${signals.engineFailure || 'none'}`,
     `Error: ${signals.engineError || 'none'}`
   ];

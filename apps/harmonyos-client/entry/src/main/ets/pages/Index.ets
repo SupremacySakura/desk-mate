@@ -29,6 +29,15 @@ import {
   ClientFaultAttribution
 } from '../deskmate/ConnectionDiagnostics';
 import {
+  DEFAULT_CONNECT_MODE_STAY_HOME,
+  DefaultConnectModeDecision,
+  DefaultConnectModeSessionController,
+  diagnosticDefaultConnectModeLabel,
+  diagnosticLastWorkModeLabel,
+  normalizeDefaultConnectModePreference,
+  normalizeLastWorkMode
+} from '../deskmate/DefaultConnectModePolicy';
+import {
   CLIPBOARD_MAX_UTF8_BYTES,
   CLIPBOARD_SEND_EMPTY,
   CLIPBOARD_SEND_NOT_NEGOTIATED,
@@ -172,6 +181,8 @@ PersistentStorage.persistProp(CANVAS_GESTURES_STORAGE_KEY_PEN_ONLY, false);
 PersistentStorage.persistProp(CLIPBOARD_SYNC_RECEIVE_KEY, true);
 PersistentStorage.persistProp(TOUCH_BAR_CONFIG_STORAGE_KEY, '');
 PersistentStorage.persistProp(TOUCH_BAR_RECENT_APPS_STORAGE_KEY, '[]');
+PersistentStorage.persistProp('deskMateDefaultConnectMode', DEFAULT_CONNECT_MODE_STAY_HOME);
+PersistentStorage.persistProp('deskMateLastWorkMode', '');
 
 @Entry
 @Component
@@ -206,6 +217,8 @@ struct Index {
   @StorageLink(CLIPBOARD_SYNC_RECEIVE_KEY) private clipboardSyncReceive: boolean = true;
   @StorageLink(TOUCH_BAR_CONFIG_STORAGE_KEY) private touchBarConfigJson: string = '';
   @StorageLink(TOUCH_BAR_RECENT_APPS_STORAGE_KEY) private touchBarRecentAppsJson: string = '[]';
+  @StorageLink('deskMateDefaultConnectMode') private defaultConnectMode: string = DEFAULT_CONNECT_MODE_STAY_HOME;
+  @StorageLink('deskMateLastWorkMode') private lastWorkMode: string = '';
   @StorageProp(REDUCE_MOTION_STORAGE_KEY) private reduceMotion: boolean = false;
   @State private displayGestureToastText: string = '';
   @State private displayGestureToastVisible: boolean = false;
@@ -339,6 +352,8 @@ struct Index {
   private accessoryLink: AccessoryLink =
     new AccessoryLink((snapshot: LinkSnapshot) => {
       if (snapshot.state !== 'connected' && this.link.state === 'connected') {
+        this.defaultConnectModeController.resetSession();
+        this.clearPendingMirrorAutoEnter();
         this.frameReady = false;
         this.enteredThisLink = false;
         this.fps = 0;
@@ -481,6 +496,11 @@ struct Index {
   private displayReconnectPending: boolean = false;
   private displayReconnectDeadline: number = 0;
   private enteredThisLink: boolean = false;
+  private defaultConnectModeController: DefaultConnectModeSessionController =
+    new DefaultConnectModeSessionController();
+  private pendingMirrorAutoEnter: boolean = false;
+  private pendingMirrorAutoEnterSinceMs: number = 0;
+  private pendingMirrorBaselineRendered: number = 0;
   private touchCaptureActive: boolean = false;
   private recentHostRecordedSig: string = '';
   @State private keyboardReconnectState: string = 'connected';
@@ -1460,6 +1480,8 @@ struct Index {
       }
       const parsed: EngineSnapshot | undefined = this.parseEngine();
       if (this.link.state !== 'connected') {
+        this.defaultConnectModeController.resetSession();
+        this.clearPendingMirrorAutoEnter();
         this.syncBackgroundAudioKeepAlive(false);
         if (onKeyboardPage) {
           const calmLinkDrop: boolean =
@@ -1497,6 +1519,7 @@ struct Index {
         if (parsed.session === 'disconnected' ||
             parsed.session === 'stopped' ||
             parsed.session === 'failed') {
+          this.defaultConnectModeController.resetSession();
           this.micGate.onDisconnect();
           this.micActive = false;
           this.micMuted = false;
@@ -1531,6 +1554,14 @@ struct Index {
         this.micMuted = parsed.micMuted === true;
         this.audioDownlinkActive = parsed.audioActive === true;
         this.evaluateMicGate(parsed);
+        const keyboardSessionReady: boolean =
+          parsed.session === 'streaming' ||
+          parsed.session === 'paused' ||
+          parsed.session === 'reconfiguring' ||
+          parsed.session === 'awaiting_first_idr';
+        if (keyboardSessionReady) {
+          this.defaultConnectModeController.markActiveSessionConsumed();
+        }
         if (parsed.session === 'streaming') {
           if (this.keyboardReconnectState !== 'connected') {
             this.completeKeyboardReconnectRecovery();
@@ -1545,6 +1576,8 @@ struct Index {
       if (parsed.session === 'disconnected' ||
           parsed.session === 'stopped' ||
           parsed.session === 'failed') {
+        this.defaultConnectModeController.resetSession();
+        this.clearPendingMirrorAutoEnter();
         this.micGate.onDisconnect();
         this.frameReady = false;
         this.hostSupportsCanvasNativeTouch = false;
@@ -1602,6 +1635,8 @@ struct Index {
 
       const inLiveReconfigure: boolean =
         parsed.session === 'reconfiguring' || parsed.session === 'awaiting_first_idr';
+      const sessionReady: boolean =
+        parsed.session === 'streaming' || parsed.session === 'paused' || inLiveReconfigure;
       if (parsed.session === 'streaming' && inForegroundWithSurface && renderedNow > 0) {
         const renderActive: boolean = (now - this.lastRenderProgressAt) < 2000;
         this.frameReady = true;
@@ -1610,11 +1645,17 @@ struct Index {
           this.nonStreamingSince = 0;
           this.autoReconnectAttempts = 0;
         }
-      } else if (parsed.session !== 'streaming' && parsed.session !== 'paused' && !inLiveReconfigure) {
+      } else if (!sessionReady) {
         this.frameReady = false;
         if (this.activeResolution.length > 0 || this.activeCodec.length > 0) {
           this.recordRecentUsbHost();
         }
+      }
+      if (this.maybeCompletePendingMirrorAutoEnter(parsed)) {
+        return;
+      }
+      if (this.maybeAutoEnterDefaultWorkMode(sessionReady, parsed)) {
+        return;
       }
 
       if (this.page === 'display') {
@@ -1930,6 +1971,7 @@ struct Index {
     if (parsed.session === 'streaming') {
       if (parsed.workMode === 4 && !this.isPhone && this.page === 'display') {
         this.activeWorkModeId = 'drawing_tablet';
+        this.recordLastWorkMode('drawing_tablet');
         this.displayReconnectPending = false;
         this.nonStreamingSince = 0;
         this.navigate('drawing_tablet');
@@ -1941,12 +1983,14 @@ struct Index {
         this.displayReconnectPending = false;
         this.reconnectSawTransition = false;
         this.activeWorkModeId = parsed.workMode === 3 ? 'mirror_display' : 'extend_display';
+        this.recordLastWorkMode(this.activeWorkModeId);
         this.navigate('display');
       }
     }
     const rejCount: number = parsed.workModeRejectionCount || 0;
     if (rejCount > this.lastWorkModeRejectionCount) {
       this.lastWorkModeRejectionCount = rejCount;
+      this.clearPendingMirrorAutoEnter();
       this.showToast('当前电脑无物理显示器，无法切换该模式');
     }
     if (parsed.hostOs !== undefined && parsed.hostOs.length > 0) {
@@ -2417,6 +2461,7 @@ struct Index {
   private completeKeyboardReconnectRecovery(): void {
     const wasReconnecting: boolean = this.keyboardReconnectState !== 'connected';
     this.clearKeyboardReconnectState();
+    this.defaultConnectModeController.markActiveSessionConsumed();
     this.activeWorkModeId = 'keyboard_trackpad';
     this.enteredThisLink = true;
     native.setWorkMode(2);
@@ -2427,9 +2472,128 @@ struct Index {
     }
   }
 
+  private recordLastWorkMode(workMode: string): void {
+    const normalized: string = normalizeLastWorkMode(workMode);
+    if (normalized.length === 0 || normalized === this.lastWorkMode) {
+      return;
+    }
+    this.lastWorkMode = normalized;
+  }
+
+  private clearPendingMirrorAutoEnter(): void {
+    this.pendingMirrorAutoEnter = false;
+    this.pendingMirrorAutoEnterSinceMs = 0;
+    this.pendingMirrorBaselineRendered = 0;
+  }
+
+  private resetDisplayWatchdogForEntry(): void {
+    this.lastRenderProgressAt = Date.now();
+    this.nonStreamingSince = 0;
+    this.displayReconnectPending = false;
+    this.displayReconnectDeadline = 0;
+    this.reconnectSawTransition = false;
+    this.autoReconnectAttempts = 0;
+  }
+
+  private beginMirrorDisplayEntry(parsed?: EngineSnapshot): boolean {
+    this.currentWorkMode = 3;
+    this.lastDisplayWorkMode = 3;
+    this.activeWorkModeId = 'mirror_display';
+    this.enteredThisLink = true;
+    this.recordLastWorkMode('mirror_display');
+    native.setWorkMode(3);
+    const snap: EngineSnapshot | undefined = parsed !== undefined ? parsed : this.parseEngine();
+    const mirrorFrameAlreadyReady: boolean =
+      this.frameReady && snap !== undefined && snap.workMode === 3;
+    if (mirrorFrameAlreadyReady) {
+      this.clearPendingMirrorAutoEnter();
+      this.resetDisplayWatchdogForEntry();
+      this.navigate('display');
+      return true;
+    }
+    this.pendingMirrorAutoEnter = true;
+    this.pendingMirrorAutoEnterSinceMs = Date.now();
+    this.pendingMirrorBaselineRendered =
+      (snap !== undefined && snap.workMode !== 3) ? (snap.decoderRendered || 0) : 0;
+    return false;
+  }
+
+  private maybeCompletePendingMirrorAutoEnter(parsed: EngineSnapshot): boolean {
+    if (!this.pendingMirrorAutoEnter) {
+      return false;
+    }
+    if (this.page !== 'home') {
+      this.clearPendingMirrorAutoEnter();
+      return false;
+    }
+    const rendered: number = parsed.decoderRendered || 0;
+    const renderedAdvanced: boolean =
+      rendered > this.pendingMirrorBaselineRendered ||
+      (this.pendingMirrorBaselineRendered > 0 && rendered > 0 && rendered < this.pendingMirrorBaselineRendered);
+    if (parsed.workMode === 3 && this.frameReady && renderedAdvanced) {
+      this.clearPendingMirrorAutoEnter();
+      this.resetDisplayWatchdogForEntry();
+      this.navigate('display');
+      return true;
+    }
+    if (Date.now() - this.pendingMirrorAutoEnterSinceMs >= 6000) {
+      this.clearPendingMirrorAutoEnter();
+      this.showToast('镜像主屏准备超时，已停留在首页');
+    }
+    return false;
+  }
+
+  private maybeAutoEnterDefaultWorkMode(sessionReady: boolean, parsed: EngineSnapshot): boolean {
+    const decision: DefaultConnectModeDecision = this.defaultConnectModeController.evaluate(
+      true,
+      sessionReady,
+      this.frameReady,
+      this.page === 'home',
+      this.defaultConnectMode,
+      this.lastWorkMode,
+      this.hostSupportsMirrorDisplay,
+      this.hostSupportsStylusPen,
+      this.isPhone
+    );
+    if (decision.action === 'stay_home_with_notice') {
+      if (decision.noticeMessage.length > 0) {
+        this.showToast(decision.noticeMessage);
+      }
+      return false;
+    }
+    if (decision.action !== 'enter_mode') {
+      return false;
+    }
+    if (decision.targetWorkMode === 'extend_display') {
+      this.currentWorkMode = 1;
+      this.lastDisplayWorkMode = 1;
+      this.activeWorkModeId = 'extend_display';
+      this.enteredThisLink = true;
+      this.recordLastWorkMode('extend_display');
+      native.setWorkMode(1);
+      this.resetDisplayWatchdogForEntry();
+      this.navigate('display');
+      return true;
+    }
+    if (decision.targetWorkMode === 'mirror_display') {
+      return this.beginMirrorDisplayEntry(parsed);
+    }
+    if (decision.targetWorkMode === 'keyboard_trackpad') {
+      this.enterKeyboardTrackpadMode();
+      return true;
+    }
+    if (decision.targetWorkMode === 'drawing_tablet') {
+      this.enterDrawingTabletMode();
+      return true;
+    }
+    return false;
+  }
+
   private enterKeyboardTrackpadMode(): void {
     this.clearKeyboardReconnectState();
+    this.defaultConnectModeController.markConsumedForCurrentSession();
     this.activeWorkModeId = 'keyboard_trackpad';
+    this.recordLastWorkMode('keyboard_trackpad');
     this.enteredThisLink = true;
     native.setWorkMode(2);
     this.keyboardWorkModeLastSentAt = Date.now();
@@ -2446,12 +2610,16 @@ struct Index {
     const restoreMode: number = (this.lastDisplayWorkMode === 3 && this.hostSupportsMirrorDisplay) ? 3 : 1;
     this.currentWorkMode = restoreMode;
     this.activeWorkModeId = restoreMode === 3 ? 'mirror_display' : 'extend_display';
+    this.recordLastWorkMode(this.activeWorkModeId);
     native.setWorkMode(restoreMode);
     this.navigate('display');
   }
 
   private exitKeyboardToHome(): void {
     this.clearKeyboardReconnectState();
+    if (this.link.state === 'connected' && !this.isDisconnected()) {
+      this.defaultConnectModeController.markActiveSessionConsumed();
+    }
     this.sendReleaseAllAndCancel();
     const restoreMode: number = (this.lastDisplayWorkMode === 3 && this.hostSupportsMirrorDisplay) ? 3 : 1;
     this.currentWorkMode = restoreMode;
@@ -2460,7 +2628,9 @@ struct Index {
   }
 
   private enterDrawingTabletMode(): void {
+    this.defaultConnectModeController.markConsumedForCurrentSession();
     this.activeWorkModeId = 'drawing_tablet';
+    this.recordLastWorkMode('drawing_tablet');
     this.enteredThisLink = true;
     this.currentWorkMode = 4;
     native.setWorkMode(4);
@@ -2476,11 +2646,15 @@ struct Index {
     const restoreMode: number = (this.lastDisplayWorkMode === 3 && this.hostSupportsMirrorDisplay) ? 3 : 1;
     this.currentWorkMode = restoreMode;
     this.activeWorkModeId = restoreMode === 3 ? 'mirror_display' : 'extend_display';
+    this.recordLastWorkMode(this.activeWorkModeId);
     native.setWorkMode(restoreMode);
     this.navigate('display');
   }
 
   private exitDrawingTabletToHome(): void {
+    if (this.link.state === 'connected' && !this.isDisconnected()) {
+      this.defaultConnectModeController.markActiveSessionConsumed();
+    }
     this.sendReleaseAllAndCancel();
     const restoreMode: number = (this.lastDisplayWorkMode === 3 && this.hostSupportsMirrorDisplay) ? 3 : 1;
     this.currentWorkMode = restoreMode;
@@ -2497,6 +2671,7 @@ struct Index {
     this.currentWorkMode = nextMode;
     this.lastDisplayWorkMode = nextMode;
     this.activeWorkModeId = nextMode === 3 ? 'mirror_display' : 'extend_display';
+    this.recordLastWorkMode(this.activeWorkModeId);
     this.controlsExpanded = false;
     native.setWorkMode(nextMode);
     this.showToast(nextMode === 3 ? '已切换为镜像主屏' : '已切换为扩展副屏');
@@ -2517,16 +2692,25 @@ struct Index {
           this.showToast('请将电脑端升级至最新版本以启用镜像主屏');
           return;
         }
+        if (mode.id === 'mirror_display') {
+          this.defaultConnectModeController.markActiveSessionConsumed();
+          if (!this.beginMirrorDisplayEntry()) {
+            this.showToast('正在准备镜像画面，请稍候…');
+          }
+          return;
+        }
         if (this.frameReady) {
-          const targetMode: number = mode.id === 'mirror_display' ? 3 : 1;
-          this.currentWorkMode = targetMode;
-          this.lastDisplayWorkMode = targetMode;
-          this.activeWorkModeId = mode.id;
-          native.setWorkMode(targetMode);
+          this.currentWorkMode = 1;
+          this.lastDisplayWorkMode = 1;
+          this.activeWorkModeId = 'extend_display';
+          this.defaultConnectModeController.markActiveSessionConsumed();
+          this.recordLastWorkMode('extend_display');
+          native.setWorkMode(1);
+          this.resetDisplayWatchdogForEntry();
           this.navigate('display');
           return;
         }
-        this.showToast(mode.id === 'mirror_display' ? '正在准备镜像画面，请稍候…' : '正在准备扩展画面，请稍候…');
+        this.showToast('正在准备扩展画面，请稍候…');
         return;
       }
       this.showToast('请先使用 USB-C 数据线连接电脑');
@@ -2572,6 +2756,9 @@ struct Index {
   }
 
   private navigate(page: Page): void {
+    if (page !== 'home') {
+      this.clearPendingMirrorAutoEnter();
+    }
     this.controlsExpanded = false;
     this.pressureCurveModalOpen = false;
     this.drawingTabletModalOpen = false;
@@ -2664,6 +2851,8 @@ struct Index {
       bitrateMbps: this.bitrateMbps,
       linkRttMs: this.linkRttMs,
       decodeAvgMs: this.decodeAvgMs,
+      defaultConnectMode: this.defaultConnectMode,
+      lastWorkMode: this.lastWorkMode,
       appVersionName: this.appVersionName,
       deviceModel: deviceInfo.marketName || deviceInfo.productModel || 'HarmonyOS'
     };
@@ -2801,6 +2990,8 @@ struct Index {
         rows.push({ label: '当前主机', value: hostRowValue });
       }
       rows.push(
+        { label: '默认进入模式', value: diagnosticDefaultConnectModeLabel(this.defaultConnectMode) },
+        { label: '上次工作模式', value: diagnosticLastWorkModeLabel(this.lastWorkMode) },
         { label: '偏好编码', value: codecDisplayName(this.preferredCodec) },
         { label: '目标分辨率', value: resTargetLabel },
         { label: '目标帧率', value: refreshDisplayName(this.preferredRefreshHz) },
@@ -2824,6 +3015,8 @@ struct Index {
     rows.push(
       { label: '会话阶段', value: parsed.session },
       { label: '工作模式', value: parsed.workMode === 4 ? '数位板' : (parsed.workMode === 3 ? '镜像主屏' : (parsed.workMode === 2 ? '键盘与触控板' : '扩展副屏')) },
+      { label: '默认进入模式', value: diagnosticDefaultConnectModeLabel(this.defaultConnectMode) },
+      { label: '上次工作模式', value: diagnosticLastWorkModeLabel(this.lastWorkMode) },
       { label: '画质与码率', value: `${streamQualityDisplayName(this.streamQualityPreset)} · 上限 ${maxBitrateDisplayName(this.maxBitrateMbps)}` },
       { label: '色彩模式', value: `${colorProfileDisplayName(this.colorProfileMode)}（生效：${colorProfileDisplayName(this.activeColorProfile)}）` },
       { label: '10-bit / HDR', value: `${dynamicRangeDisplayName(this.dynamicRangeMode)}（生效：${dynamicRangeDisplayName(this.activeDynamicRange)} · 格式=${this.activePixelFormat.length > 0 ? this.activePixelFormat.toUpperCase() : '--'}${this.hdrFallback8Bit ? ' · 已回退8-bit' : ''} · 本机Main10=${this.clientSupportsHevcMain10 ? '支持' : '否'}）` },
@@ -2899,8 +3092,13 @@ struct Index {
       canvasGestureActivation: normalizeCanvasGestureActivationMode(this.canvasGestureActivationRaw),
       penOnlyMode: this.penOnlyMode,
       clipboardSyncReceive: this.clipboardSyncReceive,
+      defaultConnectMode: this.defaultConnectMode,
+      lastWorkMode: this.lastWorkMode,
       onToggleShowFps: (enabled: boolean) => {
         this.showFps = enabled;
+      },
+      onSelectDefaultConnectMode: (mode: string) => {
+        this.defaultConnectMode = normalizeDefaultConnectModePreference(mode);
       },
       onToggleKeyboardHaptics: (enabled: boolean) => {
         this.keyboardHaptics = enabled;

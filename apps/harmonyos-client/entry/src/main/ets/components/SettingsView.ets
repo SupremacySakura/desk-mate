@@ -2,6 +2,13 @@ import {
   CanvasGestureActivationMode
 } from '../deskmate/CanvasGestureRecognizer';
 import {
+  DEFAULT_CONNECT_MODE_OPTIONS,
+  DEFAULT_CONNECT_MODE_STAY_HOME,
+  DefaultConnectModeOption,
+  defaultConnectModeSummaryText,
+  normalizeDefaultConnectModePreference
+} from '../deskmate/DefaultConnectModePolicy';
+import {
   panelExpandTransition,
   REDUCE_MOTION_STORAGE_KEY,
   uiSpringAnimateParam
@@ -92,6 +99,8 @@ export struct SettingsView {
   @Prop canvasGestureActivation: CanvasGestureActivationMode = 'stylus_window';
   @Prop penOnlyMode: boolean = false;
   @Prop clipboardSyncReceive: boolean = true;
+  @Prop defaultConnectMode: string = DEFAULT_CONNECT_MODE_STAY_HOME;
+  @Prop lastWorkMode: string = '';
   @StorageProp(REDUCE_MOTION_STORAGE_KEY) private reduceMotion: boolean = false;
 
   @State private settingsCategory: SettingsCategory = 'video';
@@ -100,6 +109,7 @@ export struct SettingsView {
   @State private refreshExpanded: boolean = false;
 
   onToggleShowFps: (enabled: boolean) => void = () => {};
+  onSelectDefaultConnectMode: (mode: string) => void = () => {};
   onToggleKeyboardHaptics: (enabled: boolean) => void = () => {};
   onSelectTrackpadSpeed: (speed: number) => void = () => {};
   onSelectTrackpadScrollSpeed: (speed: number) => void = () => {};
@@ -185,6 +195,19 @@ export struct SettingsView {
       return '设备与电脑均支持 10-bit / HDR，可按需开启';
     }
     return '';
+  }
+
+  private defaultConnectModeGridColumns(): number {
+    return this.compact ? 2 : 3;
+  }
+
+  private defaultConnectModeGridRows(): Array<Array<DefaultConnectModeOption>> {
+    const cols: number = this.defaultConnectModeGridColumns();
+    const rows: Array<Array<DefaultConnectModeOption>> = [];
+    for (let i: number = 0; i < DEFAULT_CONNECT_MODE_OPTIONS.length; i += cols) {
+      rows.push(DEFAULT_CONNECT_MODE_OPTIONS.slice(i, i + cols));
+    }
+    return rows;
   }
 
   private resolutionGridColumns(): number {
@@ -1331,6 +1354,89 @@ export struct SettingsView {
       }
       .width('100%')
       .padding({ left: 16, right: 16, top: 14, bottom: 14 })
+
+      Divider().color($r('app.color.dm_soft_hairline')).strokeWidth(0.8).margin({ left: 16, right: 16 })
+
+      Column({ space: 10 }) {
+        Column({ space: 3 }) {
+          Text('连接后默认进入模式')
+            .fontSize(14)
+            .fontWeight(FontWeight.Medium)
+            .fontColor($r('app.color.dm_ink'))
+          Text(defaultConnectModeSummaryText(this.defaultConnectMode, this.lastWorkMode))
+            .fontSize(12)
+            .lineHeight(17.5)
+            .fontColor($r('app.color.dm_ink_secondary'))
+        }
+        .alignItems(HorizontalAlign.Start)
+        .width('100%')
+
+        Column({ space: 8 }) {
+          ForEach(
+            this.defaultConnectModeGridRows(),
+            (row: Array<DefaultConnectModeOption>, rowIndex: number) => {
+              Row({ space: 8 }) {
+                ForEach(
+                  row,
+                  (option: DefaultConnectModeOption) => {
+                    Button({ type: ButtonType.Normal }) {
+                      Text(option.title)
+                        .fontSize(this.compact ? 12.5 : 13)
+                        .fontWeight(
+                          normalizeDefaultConnectModePreference(this.defaultConnectMode) === option.value
+                            ? FontWeight.Medium
+                            : FontWeight.Normal
+                        )
+                        .fontColor(
+                          normalizeDefaultConnectModePreference(this.defaultConnectMode) === option.value
+                            ? $r('app.color.dm_accent')
+                            : $r('app.color.dm_ink')
+                        )
+                        .textAlign(TextAlign.Center)
+                        .maxLines(2)
+                        .lineHeight(17)
+                        .width('100%')
+                    }
+                    .layoutWeight(1)
+                    .constraintSize({ minHeight: 38 })
+                    .padding({ left: 8, right: 8, top: 8, bottom: 8 })
+                    .backgroundColor(
+                      normalizeDefaultConnectModePreference(this.defaultConnectMode) === option.value
+                        ? $r('app.color.dm_accent_soft')
+                        : $r('app.color.dm_subtle')
+                    )
+                    .border({
+                      width: normalizeDefaultConnectModePreference(this.defaultConnectMode) === option.value ? 1.2 : 0.8,
+                      color: normalizeDefaultConnectModePreference(this.defaultConnectMode) === option.value
+                        ? $r('app.color.dm_accent_border')
+                        : $r('app.color.dm_soft_hairline')
+                    })
+                    .borderRadius(12)
+                    .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
+                    .onClick(() => this.onSelectDefaultConnectMode(option.value))
+                  },
+                  (option: DefaultConnectModeOption) => `dcm-opt:${option.value}`
+                )
+                ForEach(
+                  this.spacerIndexes(Math.max(0, this.defaultConnectModeGridColumns() - row.length)),
+                  (_idx: number) => {
+                    Blank().layoutWeight(1)
+                  },
+                  (idx: number) => `dcm-pad-${rowIndex}-${idx}`
+                )
+              }
+              .width('100%')
+              .alignItems(VerticalAlign.Center)
+            },
+            (_row: Array<DefaultConnectModeOption>, rowIndex: number) => `dcm-row-${this.compact ? 'c' : 'w'}-${rowIndex}`
+          )
+        }
+        .width('100%')
+        .constraintSize({ maxWidth: this.compact ? 999 : 480 })
+      }
+      .width('100%')
+      .padding({ left: 16, right: 16, top: 14, bottom: 16 })
+      .alignItems(HorizontalAlign.Start)
 
       Divider().color($r('app.color.dm_soft_hairline')).strokeWidth(0.8).margin({ left: 16, right: 16 })
 

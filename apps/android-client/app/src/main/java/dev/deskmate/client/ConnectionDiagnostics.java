@@ -46,6 +46,8 @@ final class ConnectionDiagnostics {
         double decodeAvgMs = -1.0;
         String appVersionName = "";
         String deviceModel = "Android";
+        String defaultConnectMode = DefaultConnectModePolicy.MODE_STAY_HOME;
+        String lastWorkMode = "";
     }
 
     static final class Attribution {
@@ -218,6 +220,11 @@ final class ConnectionDiagnostics {
         sb.append("Latency: usbRtt=").append(rtt).append(", decode=").append(dec).append("\n");
         sb.append("AuthorizingElapsedMs: ").append(s.authorizingElapsedMs)
           .append(", WaitingElapsedMs: ").append(s.waitingElapsedMs).append("\n");
+        sb.append("DefaultConnectMode: ")
+          .append(DefaultConnectModePolicy.diagnosticPreferenceLabel(s.defaultConnectMode))
+          .append(", LastWorkMode: ")
+          .append(DefaultConnectModePolicy.diagnosticLastWorkModeLabel(s.lastWorkMode))
+          .append("\n");
         sb.append("Failure: ").append(s.engineFailure.isEmpty() ? "none" : s.engineFailure).append("\n");
         sb.append("Error: ").append(s.engineError.isEmpty() ? "none" : s.engineError);
         return sb.toString();

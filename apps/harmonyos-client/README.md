@@ -96,6 +96,7 @@ entry/src/main/cpp/fd_byte_io.hpp               以 POLLIN 为许可的字节 I/
 - **纯 USB 零权限跨端文本剪贴板同步**：
   - **电脑 → 平板/手机（自动、零权限）**：`DeviceEngine` 收到 `ClipboardSync (0x18)` 重组文本后经 `napi_threadsafe_function` 低延迟推送到 ArkTS 主线程；在「设置 → 键鼠与触控 → 跨端剪贴板 → 接收电脑剪贴板（纯 USB）」开启时（默认开启），直接调用 `pasteboard.getSystemPasteboard().setData()` 写入系统剪贴板并弹出 1.5 秒轻提示（全页面有效），同时记录 `content_hash32` 与 `1500 ms` 防回环窗口。
   - **平板/手机 → 电脑（`PasteButton` 安全控件、零权限）**：主机协商确认 `kInputCapClipboardSync (0x0080)` 后，首页活跃主机主卡与全屏 HUD 展开条自动展示系统 **`PasteButton`** 安全控件；点击临时授权后读取纯文本，经 `util.TextEncoder` 校验 **64 KB（65,536 字节 UTF-8）** 上限与防回环窗口后通过 USB 发送给电脑，全程不申请 `ohos.permission.READ_PASTEBOARD` 或网络权限（旧版电脑端自动隐藏不报错）。
+- **连接后默认进入模式（用户自选）**：系统默认行为保持**停留在首页**，不按手机/平板形态预设；用户可在「系统设置 → 性能与调试 → 连接后默认进入模式」自由切换 **停留在首页（默认）/ 扩展副屏 / 镜像主屏 / 键盘与触控板 / 数位板 / 恢复上次模式**（通过 `PersistentStorage` 持久化 `deskMateDefaultConnectMode` 与 `deskMateLastWorkMode`）。核心逻辑模块 `DefaultConnectModePolicy.ets` 保证单次会话仅触发一次（从工作模式返回首页后不再弹回）、仅在首页触发不打断设置/诊断等页面，并在电脑端不支持镜像或数位板时优雅降级停留在首页并给出轻提示；当前配置与上次工作模式同步展示在连接诊断页与复制的诊断摘要中。
 
 ## 已知限制
 

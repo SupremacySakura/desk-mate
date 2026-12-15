@@ -69,6 +69,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private static final String KEY_RECENT_HOSTS = "deskMateRecentHosts";
     private static final String KEY_ASKED_NOTIF_PERMISSION = "deskMateAskedNotifPermission";
     private static final String KEY_CLIPBOARD_SYNC_RECEIVE = "deskMateClipboardSyncReceive";
+    private static final String KEY_DEFAULT_CONNECT_MODE = "default_connect_mode";
+    private static final String KEY_LAST_WORK_MODE = "last_work_mode";
     private static final int REQ_POST_NOTIFICATIONS = 1001;
     private static final int REQ_RECORD_AUDIO = 1002;
 
@@ -200,6 +202,14 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private boolean hostSupportsClipboardSync;
     private boolean clipboardSyncReceive = true;
     private boolean usbAutoLaunch = UsbAutoLaunchPolicy.DEFAULT_ENABLED;
+    private static final long MIRROR_AUTO_ENTER_TIMEOUT_MS = 6000L;
+    private String defaultConnectMode = DefaultConnectModePolicy.MODE_STAY_HOME;
+    private String lastWorkMode = "";
+    private final DefaultConnectModePolicy.SessionController defaultConnectModeController =
+        new DefaultConnectModePolicy.SessionController();
+    private boolean pendingMirrorAutoEnter;
+    private long pendingMirrorAutoEnterSinceMs;
+    private long pendingMirrorBaselineRendered;
     private final ClipboardSyncHelper clipboardEchoGuard = new ClipboardSyncHelper();
     private int tabletTargetWidth;
     private int tabletTargetHeight;
@@ -343,6 +353,10 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             prefs.getString(KEY_DISPLAY_ORIENTATION, DeviceLayout.ORIENTATION_LANDSCAPE));
         keyboardHaptics = prefs.getBoolean(KEY_KEYBOARD_HAPTICS, true);
         clipboardSyncReceive = prefs.getBoolean(KEY_CLIPBOARD_SYNC_RECEIVE, true);
+        defaultConnectMode = DefaultConnectModePolicy.normalizePreference(
+            prefs.getString(KEY_DEFAULT_CONNECT_MODE, DefaultConnectModePolicy.MODE_STAY_HOME));
+        lastWorkMode = DefaultConnectModePolicy.normalizeLastWorkMode(
+            prefs.getString(KEY_LAST_WORK_MODE, ""));
         usbAutoLaunch = prefs.getBoolean(UsbAutoLaunchPolicy.PREF_KEY, UsbAutoLaunchPolicy.DEFAULT_ENABLED);
         applyUsbAutoLaunchComponentState(usbAutoLaunch);
         trackpadSpeed = UiModels.normalizeTrackpadSpeed(
@@ -906,6 +920,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     }
 
     private void handleLinkLost(AccessoryLink.Snapshot nextSnapshot) {
+        defaultConnectModeController.resetSession();
+        clearPendingMirrorAutoEnter();
         final boolean calm = nextSnapshot.state == AccessoryLink.State.DISCONNECTED
             && ("peer_disconnected".equals(nextSnapshot.message)
                 || "user_disconnected".equals(nextSnapshot.message));
@@ -931,6 +947,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     }
 
     private void resetTelemetryOnly() {
+        clearPendingMirrorAutoEnter();
         frameReady = false;
         fps = 0;
         rxFps = 0;
@@ -1053,6 +1070,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private void completeKeyboardReconnectRecovery() {
         final boolean wasReconnecting = !"connected".equals(keyboardReconnectState);
         clearKeyboardReconnectState();
+        defaultConnectModeController.markActiveSessionConsumed();
         if (nativeHandle != 0L) {
             NativeBridge.setWorkMode(nativeHandle, 2);
             keyboardWorkModeLastSentAt = System.currentTimeMillis();
@@ -1064,8 +1082,122 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         updateKeyboardViewState();
     }
 
+    private void recordLastWorkMode(String workMode) {
+        final String normalized = DefaultConnectModePolicy.normalizeLastWorkMode(workMode);
+        if (normalized.isEmpty() || normalized.equals(lastWorkMode)) {
+            return;
+        }
+        lastWorkMode = normalized;
+        if (prefs != null) {
+            prefs.edit().putString(KEY_LAST_WORK_MODE, normalized).apply();
+        }
+    }
+
+    private void clearPendingMirrorAutoEnter() {
+        pendingMirrorAutoEnter = false;
+        pendingMirrorAutoEnterSinceMs = 0L;
+        pendingMirrorBaselineRendered = 0L;
+    }
+
+    private boolean beginMirrorDisplayEntry() {
+        currentWorkMode = 3;
+        lastDisplayWorkMode = 3;
+        markPendingWorkMode(3);
+        recordLastWorkMode(DefaultConnectModePolicy.MODE_MIRROR_DISPLAY);
+        if (nativeHandle != 0L) {
+            NativeBridge.setWorkMode(nativeHandle, 3);
+        }
+        final boolean mirrorFrameAlreadyReady =
+            frameReady && engine != null && engine.workMode == 3;
+        if (mirrorFrameAlreadyReady) {
+            clearPendingMirrorAutoEnter();
+            resetDisplayStallWatchdog();
+            navigate(UiModels.Page.DISPLAY);
+            return true;
+        }
+        pendingMirrorAutoEnter = true;
+        pendingMirrorAutoEnterSinceMs = System.currentTimeMillis();
+        pendingMirrorBaselineRendered =
+            (engine != null && engine.workMode != 3) ? engine.decoderRendered : 0L;
+        return false;
+    }
+
+    private boolean maybeCompletePendingMirrorAutoEnter() {
+        if (!pendingMirrorAutoEnter) {
+            return false;
+        }
+        if (page != UiModels.Page.HOME) {
+            clearPendingMirrorAutoEnter();
+            return false;
+        }
+        final long rendered = (engine != null) ? engine.decoderRendered : 0L;
+        final boolean renderedAdvanced = rendered > pendingMirrorBaselineRendered
+            || (pendingMirrorBaselineRendered > 0L
+                && rendered > 0L
+                && rendered < pendingMirrorBaselineRendered);
+        if (engine != null && engine.workMode == 3 && frameReady && renderedAdvanced) {
+            clearPendingMirrorAutoEnter();
+            resetDisplayStallWatchdog();
+            navigate(UiModels.Page.DISPLAY);
+            return true;
+        }
+        if (System.currentTimeMillis() - pendingMirrorAutoEnterSinceMs >= MIRROR_AUTO_ENTER_TIMEOUT_MS) {
+            clearPendingMirrorAutoEnter();
+            showToast("镜像主屏准备超时，已停留在首页");
+        }
+        return false;
+    }
+
+    private boolean maybeAutoEnterDefaultWorkMode(boolean sessionReady) {
+        final DefaultConnectModePolicy.Decision decision = defaultConnectModeController.evaluate(
+            true,
+            sessionReady,
+            frameReady,
+            page == UiModels.Page.HOME,
+            defaultConnectMode,
+            lastWorkMode,
+            hostSupportsMirrorDisplay,
+            hostSupportsStylusPen,
+            isPhone);
+        if (decision.action == DefaultConnectModePolicy.Action.STAY_HOME_WITH_NOTICE) {
+            if (decision.noticeMessage != null && !decision.noticeMessage.isEmpty()) {
+                showToast(decision.noticeMessage);
+            }
+            return false;
+        }
+        if (decision.action != DefaultConnectModePolicy.Action.ENTER_MODE) {
+            return false;
+        }
+        if (DefaultConnectModePolicy.MODE_EXTEND_DISPLAY.equals(decision.targetWorkMode)) {
+            currentWorkMode = 1;
+            lastDisplayWorkMode = 1;
+            markPendingWorkMode(1);
+            if (nativeHandle != 0L) {
+                NativeBridge.setWorkMode(nativeHandle, 1);
+            }
+            recordLastWorkMode(DefaultConnectModePolicy.MODE_EXTEND_DISPLAY);
+            resetDisplayStallWatchdog();
+            navigate(UiModels.Page.DISPLAY);
+            return true;
+        }
+        if (DefaultConnectModePolicy.MODE_MIRROR_DISPLAY.equals(decision.targetWorkMode)) {
+            return beginMirrorDisplayEntry();
+        }
+        if (DefaultConnectModePolicy.MODE_KEYBOARD_TRACKPAD.equals(decision.targetWorkMode)) {
+            enterKeyboardTrackpadMode();
+            return true;
+        }
+        if (DefaultConnectModePolicy.MODE_DRAWING_TABLET.equals(decision.targetWorkMode)) {
+            enterDrawingTabletMode();
+            return true;
+        }
+        return false;
+    }
+
     private void enterKeyboardTrackpadMode() {
         clearKeyboardReconnectState();
+        defaultConnectModeController.markConsumedForCurrentSession();
+        recordLastWorkMode(DefaultConnectModePolicy.MODE_KEYBOARD_TRACKPAD);
         if (nativeHandle != 0L) {
             NativeBridge.setWorkMode(nativeHandle, 2);
             keyboardWorkModeLastSentAt = System.currentTimeMillis();
@@ -1085,6 +1217,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         final int restoreMode = (lastDisplayWorkMode == 3 && hostSupportsMirrorDisplay) ? 3 : 1;
         currentWorkMode = restoreMode;
         markPendingWorkMode(restoreMode);
+        recordLastWorkMode(restoreMode == 3
+            ? DefaultConnectModePolicy.MODE_MIRROR_DISPLAY
+            : DefaultConnectModePolicy.MODE_EXTEND_DISPLAY);
         if (nativeHandle != 0L) {
             NativeBridge.setWorkMode(nativeHandle, restoreMode);
         }
@@ -1093,6 +1228,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
 
     private void exitKeyboardToHome() {
         clearKeyboardReconnectState();
+        if (link.state == AccessoryLink.State.CONNECTED && !isDisconnected()) {
+            defaultConnectModeController.markActiveSessionConsumed();
+        }
         sendReleaseAllAndCancel();
         final int restoreMode = (lastDisplayWorkMode == 3 && hostSupportsMirrorDisplay) ? 3 : 1;
         currentWorkMode = restoreMode;
@@ -1104,6 +1242,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     }
 
     private void enterDrawingTabletMode() {
+        defaultConnectModeController.markConsumedForCurrentSession();
+        recordLastWorkMode(DefaultConnectModePolicy.MODE_DRAWING_TABLET);
         currentWorkMode = 4;
         markPendingWorkMode(4);
         if (nativeHandle != 0L) {
@@ -1118,6 +1258,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         final int restoreMode = (lastDisplayWorkMode == 3 && hostSupportsMirrorDisplay) ? 3 : 1;
         currentWorkMode = restoreMode;
         markPendingWorkMode(restoreMode);
+        recordLastWorkMode(restoreMode == 3
+            ? DefaultConnectModePolicy.MODE_MIRROR_DISPLAY
+            : DefaultConnectModePolicy.MODE_EXTEND_DISPLAY);
         if (nativeHandle != 0L) {
             NativeBridge.setWorkMode(nativeHandle, restoreMode);
         }
@@ -1125,6 +1268,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     }
 
     private void exitDrawingTabletToHome() {
+        if (link.state == AccessoryLink.State.CONNECTED && !isDisconnected()) {
+            defaultConnectModeController.markActiveSessionConsumed();
+        }
         sendReleaseAllAndCancel();
         final int restoreMode = (lastDisplayWorkMode == 3 && hostSupportsMirrorDisplay) ? 3 : 1;
         currentWorkMode = restoreMode;
@@ -1144,6 +1290,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         currentWorkMode = nextMode;
         lastDisplayWorkMode = nextMode;
         markPendingWorkMode(nextMode);
+        recordLastWorkMode(nextMode == 3
+            ? DefaultConnectModePolicy.MODE_MIRROR_DISPLAY
+            : DefaultConnectModePolicy.MODE_EXTEND_DISPLAY);
         controlsExpanded = false;
         if (nativeHandle != 0L) {
             NativeBridge.setWorkMode(nativeHandle, nextMode);
@@ -1169,16 +1318,25 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                     showToast("请将电脑端升级至最新版本以启用镜像主屏");
                     return;
                 }
+                if (mirror) {
+                    defaultConnectModeController.markActiveSessionConsumed();
+                    if (!beginMirrorDisplayEntry()) {
+                        showToast("正在准备镜像画面，请稍候…");
+                    }
+                    return;
+                }
                 if (frameReady) {
-                    final int targetMode = mirror ? 3 : 1;
-                    currentWorkMode = targetMode;
-                    lastDisplayWorkMode = targetMode;
-                    markPendingWorkMode(targetMode);
-                    if (nativeHandle != 0L) NativeBridge.setWorkMode(nativeHandle, targetMode);
+                    currentWorkMode = 1;
+                    lastDisplayWorkMode = 1;
+                    markPendingWorkMode(1);
+                    defaultConnectModeController.markActiveSessionConsumed();
+                    recordLastWorkMode(DefaultConnectModePolicy.MODE_EXTEND_DISPLAY);
+                    if (nativeHandle != 0L) NativeBridge.setWorkMode(nativeHandle, 1);
+                    resetDisplayStallWatchdog();
                     navigate(UiModels.Page.DISPLAY);
                     return;
                 }
-                showToast(mirror ? "正在准备镜像画面，请稍候…" : "正在准备扩展画面，请稍候…");
+                showToast("正在准备扩展画面，请稍候…");
                 return;
             }
             showToast("请先使用 USB-C 数据线连接电脑");
@@ -1276,6 +1434,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         orientationChangedWhileConnected = false;
         sessionPortraitOverride = null;
         handler.removeCallbacks(autoRotateReconnect);
+        defaultConnectModeController.resetSession();
         resetDisplayStallWatchdog();
         resetTelemetryOnly();
         if (page == UiModels.Page.DISPLAY || page == UiModels.Page.DRAWING_TABLET) {
@@ -1305,6 +1464,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 if ("disconnected".equals(engine.session)
                         || "stopped".equals(engine.session)
                         || "failed".equals(engine.session)) {
+                    defaultConnectModeController.resetSession();
                     frameReady = false;
                     fps = 0;
                     rxFps = 0;
@@ -1329,6 +1489,13 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 if (engine.trackpadBackend != null && !engine.trackpadBackend.isEmpty()) {
                     trackpadBackend = engine.trackpadBackend;
                 }
+                final boolean keyboardSessionReady = "streaming".equals(engine.session)
+                    || "paused".equals(engine.session)
+                    || "reconfiguring".equals(engine.session)
+                    || "awaiting_first_idr".equals(engine.session);
+                if (keyboardSessionReady) {
+                    defaultConnectModeController.markActiveSessionConsumed();
+                }
                 if ("streaming".equals(engine.session)) {
                     if (!"connected".equals(keyboardReconnectState)) {
                         completeKeyboardReconnectRecovery();
@@ -1346,6 +1513,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             if ("disconnected".equals(engine.session)
                     || "stopped".equals(engine.session)
                     || "failed".equals(engine.session)) {
+                defaultConnectModeController.resetSession();
+                clearPendingMirrorAutoEnter();
                 frameReady = false;
                 hostSupportsCanvasNativeTouch = false;
                 hostSupportsColorProfile = false;
@@ -1383,18 +1552,25 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 renderAll();
                 return;
             }
+            final boolean sessionReady = "streaming".equals(engine.session)
+                || "paused".equals(engine.session)
+                || "reconfiguring".equals(engine.session)
+                || "awaiting_first_idr".equals(engine.session);
             if ("streaming".equals(engine.session)
                     && "attached".equals(engine.surface)
                     && engine.decoderRendered > 0L) {
                 frameReady = true;
                 recordRecentUsbHost();
                 applyWindowPreferredRefreshRate(UiModels.parseNegotiatedRefreshHz(activeResolution));
-            } else if (!"streaming".equals(engine.session)
-                    && !"paused".equals(engine.session)
-                    && !"reconfiguring".equals(engine.session)
-                    && !"awaiting_first_idr".equals(engine.session)) {
+            } else if (!sessionReady) {
                 frameReady = false;
                 applyWindowPreferredRefreshRate(0.0f);
+            }
+            if (maybeCompletePendingMirrorAutoEnter()) {
+                return;
+            }
+            if (maybeAutoEnterDefaultWorkMode(sessionReady)) {
+                return;
             }
             if (page == UiModels.Page.DISPLAY) {
                 final long nowMs = System.currentTimeMillis();
@@ -1543,6 +1719,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             lastWorkModeRejectionCount = parsed.workModeRejectionCount;
             pendingWorkModeTarget = 0;
             pendingWorkModeSentAt = 0L;
+            clearPendingMirrorAutoEnter();
             showToast("当前电脑无物理显示器，无法切换该模式");
         }
         final long nowMs = System.currentTimeMillis();
@@ -1599,6 +1776,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 && "streaming".equals(parsed.session)) {
             if (parsed.workMode == 4 && !isPhone && page == UiModels.Page.DISPLAY) {
                 resetDisplayStallWatchdog();
+                recordLastWorkMode(DefaultConnectModePolicy.MODE_DRAWING_TABLET);
                 navigate(UiModels.Page.DRAWING_TABLET);
             } else if ((parsed.workMode == 1 || parsed.workMode == 3)
                     && page == UiModels.Page.DRAWING_TABLET) {
@@ -1607,6 +1785,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 }
                 sendReleaseAllAndCancel();
                 resetDisplayStallWatchdog();
+                recordLastWorkMode(parsed.workMode == 3
+                    ? DefaultConnectModePolicy.MODE_MIRROR_DISPLAY
+                    : DefaultConnectModePolicy.MODE_EXTEND_DISPLAY);
                 navigate(UiModels.Page.DISPLAY);
             }
         }
@@ -1682,6 +1863,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         }
         if (leavingTablet && drawingTabletView != null) {
             drawingTabletView.onDeactivated();
+        }
+        if (target != UiModels.Page.HOME) {
+            clearPendingMirrorAutoEnter();
         }
         resetDisplayStallWatchdog();
         page = target;
@@ -2521,6 +2705,13 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 applyUsbAutoLaunchComponentState(enabled);
                 showToast(enabled ? "已开启 USB 连接自动唤起应用" : "已关闭自动唤起，插线时需手动打开应用");
             }
+
+            @Override
+            public void onSelectDefaultConnectMode(String mode) {
+                defaultConnectMode = DefaultConnectModePolicy.normalizePreference(mode);
+                prefs.edit().putString(KEY_DEFAULT_CONNECT_MODE, defaultConnectMode).apply();
+                updateShellLiveValues();
+            }
         };
     }
 
@@ -3046,7 +3237,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             hostSupportsHdr10, hdrFallback8Bit, sessionConnected,
             preferredResolution,
             customWidth, customHeight, customResolutionError, preferredRefreshHz,
-            trackpadSpeed, trackpadScrollSpeed);
+            trackpadSpeed, trackpadScrollSpeed,
+            defaultConnectMode, lastWorkMode);
 
         diagnosticsSection.updateFault(this, palette, currentFaultAttribution());
         diagnosticsSection.updateValues(diagnosticValues());
@@ -3065,10 +3257,12 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         final String hostRow = hasHost
             ? (host.name + " · " + UiModels.hostOsDisplayName(host.os) + " (" + host.id + ")")
             : "尚未连接";
+        final String defaultModeLabel = DefaultConnectModePolicy.diagnosticPreferenceLabel(defaultConnectMode);
+        final String lastWorkModeLabel = DefaultConnectModePolicy.diagnosticLastWorkModeLabel(lastWorkMode);
         if (engine == null) {
             return new String[] {
                 statusTitle(), link.message, hostRow, "尚未建立",
-                "扩展副屏", "尚未建立", KeyboardLayout.trackpadBackendLabel(trackpadBackend),
+                "扩展副屏", defaultModeLabel, lastWorkModeLabel, "尚未建立", KeyboardLayout.trackpadBackendLabel(trackpadBackend),
                 "未协商（偏好：" + UiModels.codecDisplayName(preferredCodec) + "）",
                 "未协商（目标：" + resTarget + " · " + UiModels.refreshDisplayName(preferredRefreshHz) + "）",
                 "Rx 0 / Rd 0 FPS · 0.0 Mbps · 丢帧 0.00%",
@@ -3095,6 +3289,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             engine.workMode == 4 ? "数位板"
                 : (engine.workMode == 3 ? "镜像主屏"
                     : (engine.workMode == 2 ? "键盘与触控板" : "扩展副屏")),
+            defaultModeLabel,
+            lastWorkModeLabel,
             String.format(Locale.US, "0x%04X · 镜像=%s · 画质=%s · 压感笔=%s · 画布触控=%s · 色彩=%s · HDR10=%s · 剪贴板=%s · 麦克风=%s",
                 engine.inputCapabilities,
                 engine.hostSupportsMirrorDisplay ? "支持" : "否",
@@ -3198,6 +3394,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         s.bitrateMbps = bitrateMbps;
         s.linkRttMs = linkRttMs;
         s.decodeAvgMs = decodeAvgMs;
+        s.defaultConnectMode = defaultConnectMode;
+        s.lastWorkMode = lastWorkMode;
         s.appVersionName = appVersionName;
         s.deviceModel = Build.MODEL != null ? Build.MODEL : "Android";
         return s;
@@ -3525,6 +3723,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     }
 
     private void stopSession() {
+        defaultConnectModeController.resetSession();
+        clearPendingMirrorAutoEnter();
         syncBackgroundAudioKeepAlive(false);
         pendingMicPermissionToken = null;
         micGate.onDisconnectOrStopService();
