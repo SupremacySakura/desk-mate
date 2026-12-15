@@ -670,10 +670,297 @@ private func testUnsupportedFormatCopyFailureReleasesPending() {
     print("PASS unsupported pixel format copy failure releases pending buffer cleanly")
 }
 
+private func testCustomPolicyClampingAndTargetCapping() {
+    // Default initializer must remain fixed(60) for backward compatibility.
+    let defaultPacer = IdleFramePacer(targetFrameRate: 120.0)
+    expect(defaultPacer.policy == .fixed(60), "Default policy must be fixed(60)")
+    expect(defaultPacer.isEnabled && defaultPacer.idleFps == 60.0, "Default 120 Hz pacer must cap at 60 FPS")
+
+    // Fixed policy clamping & normalization.
+    expect(IdleFrameRatePolicy.fixed(0).normalized == .off, "fixed(0) must normalize to .off")
+    expect(IdleFrameRatePolicy.fixed(-15).normalized == .off, "negative fixed FPS must normalize to .off")
+    expect(IdleFrameRatePolicy.fixed(200).normalized == .fixed(120), "fixed(200) must clamp to fixed(120)")
+    expect(IdleFrameRatePolicy.fixed(45).isCustomFixed, "45 FPS must be flagged as custom fixed")
+    expect(!IdleFrameRatePolicy.fixed(60).isCustomFixed, "60 FPS preset must not be flagged as custom fixed")
+
+    // Target capping matrix across 30/60/90/120 Hz.
+    let cases: [(IdleFrameRatePolicy, Double, Double)] = [
+        (.fixed(30), 30.0, 30.0),
+        (.fixed(30), 60.0, 30.0),
+        (.fixed(30), 90.0, 30.0),
+        (.fixed(30), 120.0, 30.0),
+        (.fixed(60), 30.0, 30.0),
+        (.fixed(60), 60.0, 60.0),
+        (.fixed(60), 90.0, 60.0),
+        (.fixed(60), 120.0, 60.0),
+        (.fixed(90), 60.0, 60.0),
+        (.fixed(90), 90.0, 90.0),
+        (.fixed(90), 120.0, 90.0),
+        (.fixed(120), 60.0, 60.0),
+        (.fixed(120), 90.0, 90.0),
+        (.fixed(120), 120.0, 120.0),
+        (.fixed(45), 30.0, 30.0),
+        (.fixed(45), 60.0, 45.0),
+        (.fixed(45), 120.0, 45.0),
+        (.fixed(0), 120.0, 0.0),
+        (.fixed(200), 90.0, 90.0),
+        (.fixed(200), 120.0, 120.0),
+        (.matchTarget, 60.0, 60.0),
+        (.matchTarget, 90.0, 90.0),
+        (.matchTarget, 120.0, 120.0),
+        (.off, 120.0, 0.0),
+    ]
+    for (policy, target, expected) in cases {
+        let pacer = IdleFramePacer(targetFrameRate: target, policy: policy)
+        expect(pacer.idleFps == expected,
+               "Policy \(policy) at \(target) Hz resolved to \(pacer.idleFps), expected \(expected)")
+        expect(pacer.isEnabled == (expected > 0),
+               "isEnabled mismatch for \(policy) at \(target) Hz")
+    }
+    print("PASS custom policy clamping and target refresh capping")
+}
+
+private func testOffPolicyBehavior() {
+    let pacer = IdleFramePacer(targetFrameRate: 120.0, policy: .off)
+    expect(!pacer.isEnabled, "off policy must have isEnabled == false")
+    expect(pacer.idleFps == 0.0, "off policy idleFps must be 0")
+    expect(pacer.idleIntervalSeconds == 0.0 && pacer.idleGraceSeconds == 0.0,
+           "off policy interval and grace must be 0 without divide-by-zero")
+
+    let src = makeNV12Buffer(
+        width: 16,
+        height: 16,
+        yBytesPerRow: 32,
+        uvBytesPerRow: 32,
+        primaries: kCVImageBufferColorPrimaries_ITU_R_709_2,
+        seed: 9
+    )
+    defer {
+        src.backingY.deallocate()
+        src.backingUV.deallocate()
+    }
+
+    let pts1 = pacer.recordLiveFrame(
+        pixelBuffer: src.pixelBuffer,
+        presentationTime: CMTime(value: 10_000, timescale: 1000),
+        now: 10.0
+    )
+    expect(CMTimeCompare(pts1, CMTime(value: 10_000, timescale: 1000)) == 0, "off policy first PTS passthrough")
+    expect(!pacer.hasPendingLiveBuffer && !pacer.hasIdleSnapshot,
+           "off policy recordLiveFrame must not retain SCStream pixel buffer")
+    expect(pacer.copyCount == 0, "off policy must perform zero copies")
+    expect(pacer.nextIdleFrame(now: 12.0, hostTime: CMTime(value: 12_000, timescale: 1000)) == nil,
+           "off policy nextIdleFrame must always return nil")
+
+    // Stale/equal PTS while disabled must still clamp strictly monotonically.
+    let pts2 = pacer.recordLiveFrame(
+        pixelBuffer: src.pixelBuffer,
+        presentationTime: CMTime(value: 9_990, timescale: 1000),
+        now: 10.02
+    )
+    expect(CMTimeCompare(pts2, CMTime(value: 10_001, timescale: 1000)) == 0,
+           "off policy must still enforce strictly monotonic PTS")
+    print("PASS off policy disables pacing, releases live buffers, and keeps monotonic PTS")
+}
+
+private func testHighRefresh120FpsCadence() {
+    let pacer = IdleFramePacer(targetFrameRate: 120.0, policy: .fixed(120))
+    expect(pacer.isEnabled && pacer.idleFps == 120.0, "120 FPS policy at 120 Hz must resolve to 120 FPS")
+    expect(abs(pacer.idleIntervalSeconds - (1.0 / 120.0)) < 0.00001,
+           "120 FPS interval must be ~8.333ms")
+
+    let src = makeNV12Buffer(
+        width: 16,
+        height: 16,
+        yBytesPerRow: 32,
+        uvBytesPerRow: 32,
+        primaries: kCVImageBufferColorPrimaries_P3_D65,
+        seed: 23
+    )
+    defer {
+        src.backingY.deallocate()
+        src.backingUV.deallocate()
+    }
+
+    _ = pacer.recordLiveFrame(
+        pixelBuffer: src.pixelBuffer,
+        presentationTime: CMTime(seconds: 60.0, preferredTimescale: 60000),
+        now: 60.0
+    )
+
+    // Before 120 FPS grace (~10.42 ms) -> must not emit.
+    let beforeGrace = 60.0 + 0.009
+    expect(pacer.nextIdleFrame(now: beforeGrace, hostTime: CMTime(seconds: beforeGrace, preferredTimescale: 60000)) == nil,
+           "120 FPS pacer must wait for grace window")
+
+    // First idle frame after grace.
+    let t1 = 60.0 + pacer.idleGraceSeconds + 0.0003
+    guard let f1 = pacer.nextIdleFrame(now: t1, hostTime: CMTime(seconds: t1, preferredTimescale: 60000)) else {
+        expect(false, "120 FPS expected first idle frame")
+        return
+    }
+    expect(abs(CMTimeGetSeconds(f1.duration) - (1.0 / 120.0)) < 0.0001,
+           "120 FPS idle frame duration must be ~8.33ms")
+
+    // Second idle frame after ~8.33ms reuses snapshot without extra copy.
+    let t2 = t1 + pacer.idleIntervalSeconds
+    guard let f2 = pacer.nextIdleFrame(now: t2, hostTime: CMTime(seconds: t2, preferredTimescale: 60000)) else {
+        expect(false, "120 FPS expected second idle frame at ~8.33ms")
+        return
+    }
+    expect(f2.pixelBuffer === f1.pixelBuffer && pacer.copyCount == 1,
+           "120 FPS subsequent idle frame must reuse single deep-copied snapshot")
+    print("PASS 120 FPS high-refresh idle cadence (~8.33ms)")
+}
+
+private func testLiveHotPolicyUpdates() {
+    let pacer = IdleFramePacer(targetFrameRate: 120.0, policy: .fixed(60))
+    let src = makeNV12Buffer(
+        width: 16,
+        height: 16,
+        yBytesPerRow: 32,
+        uvBytesPerRow: 32,
+        primaries: kCVImageBufferColorPrimaries_ITU_R_709_2,
+        seed: 55
+    )
+    defer {
+        src.backingY.deallocate()
+        src.backingUV.deallocate()
+    }
+
+    var lastPTS = pacer.recordLiveFrame(
+        pixelBuffer: src.pixelBuffer,
+        presentationTime: CMTime(seconds: 70.0, preferredTimescale: 60000),
+        now: 70.0
+    )
+
+    // Enter idle at 60 FPS.
+    let t1 = 70.0 + pacer.idleGraceSeconds + 0.001
+    guard let idle60 = pacer.nextIdleFrame(now: t1, hostTime: CMTime(seconds: t1, preferredTimescale: 60000)) else {
+        expect(false, "Expected initial 60 FPS idle frame")
+        return
+    }
+    expect(CMTimeCompare(idle60.presentationTime, lastPTS) > 0, "60 FPS idle PTS must advance")
+    lastPTS = idle60.presentationTime
+
+    // Hot-update 60 -> 120 FPS while already in idle phase.
+    pacer.updatePolicy(.fixed(120), now: t1 + 0.001)
+    expect(pacer.idleFps == 120.0 && pacer.hasIdleSnapshot,
+           "60->120 hot update must preserve snapshot and update idleFps to 120")
+    let t2 = t1 + (1.0 / 120.0) + 0.0005
+    guard let idle120 = pacer.nextIdleFrame(now: t2, hostTime: CMTime(seconds: t2, preferredTimescale: 60000)) else {
+        expect(false, "60->120 hot update must emit at new ~8.33ms cadence")
+        return
+    }
+    expect(CMTimeCompare(idle120.presentationTime, lastPTS) > 0, "120 FPS idle PTS must advance monotonically")
+    expect(abs(CMTimeGetSeconds(idle120.duration) - (1.0 / 120.0)) < 0.0001, "Duration must reflect 120 FPS")
+    lastPTS = idle120.presentationTime
+
+    // Hot-update 120 -> 30 FPS while in idle phase.
+    pacer.updatePolicy(.fixed(30), now: t2 + 0.001)
+    expect(pacer.idleFps == 30.0, "120->30 hot update must set idleFps to 30")
+    // 10ms later is too early for 30 FPS (~33.3ms interval).
+    let tooSoon30 = t2 + 0.010
+    expect(pacer.nextIdleFrame(now: tooSoon30, hostTime: CMTime(seconds: tooSoon30, preferredTimescale: 60000)) == nil,
+           "120->30 hot update must respect 33.3ms interval")
+    let t3 = t2 + (1.0 / 30.0) + 0.001
+    guard let idle30 = pacer.nextIdleFrame(now: t3, hostTime: CMTime(seconds: t3, preferredTimescale: 60000)) else {
+        expect(false, "120->30 hot update must emit once 33.3ms elapses")
+        return
+    }
+    expect(CMTimeCompare(idle30.presentationTime, lastPTS) > 0, "30 FPS idle PTS must advance monotonically")
+    expect(abs(CMTimeGetSeconds(idle30.duration) - (1.0 / 30.0)) < 0.0001, "Duration must reflect 30 FPS")
+    lastPTS = idle30.presentationTime
+
+    // Hot-update 30 -> off: must release snapshot & pending buffer, zero interval/grace, preserve lastSubmittedPTS.
+    pacer.updatePolicy(.off, now: t3 + 0.002)
+    expect(!pacer.isEnabled && pacer.idleFps == 0.0 && pacer.idleIntervalSeconds == 0.0 && pacer.idleGraceSeconds == 0.0,
+           "30->off hot update must disable pacer cleanly without divide-by-zero")
+    expect(!pacer.hasPendingLiveBuffer && !pacer.hasIdleSnapshot,
+           "30->off hot update must immediately release cached buffers")
+    expect(CMTimeCompare(pacer.currentLastSubmittedPTS, lastPTS) == 0,
+           "30->off hot update must preserve lastSubmittedPTS for monotonic continuity")
+    expect(pacer.nextIdleFrame(now: t3 + 0.1, hostTime: CMTime(seconds: t3 + 0.1, preferredTimescale: 60000)) == nil,
+           "Disabled pacer must emit no idle frames")
+
+    // Hot-update off -> 90 FPS: waits for next live frame, then resumes at 90 FPS with monotonic PTS.
+    pacer.updatePolicy(.fixed(90), now: t3 + 0.15)
+    expect(pacer.isEnabled && pacer.idleFps == 90.0, "off->90 hot update must enable 90 FPS pacing")
+    expect(pacer.nextIdleFrame(now: t3 + 0.2, hostTime: CMTime(seconds: t3 + 0.2, preferredTimescale: 60000)) == nil,
+           "off->90 must not emit before a new live frame arrives")
+
+    // Feed a live frame with a slightly older PTS than lastPTS to verify PTS continuity was preserved across off.
+    let liveAfterReenable = pacer.recordLiveFrame(
+        pixelBuffer: src.pixelBuffer,
+        presentationTime: CMTimeSubtract(lastPTS, CMTime(value: 2, timescale: 1000)),
+        now: t3 + 0.25
+    )
+    expect(CMTimeCompare(liveAfterReenable, lastPTS) > 0,
+           "Live frame after off->90 must remain strictly monotonic above pre-off PTS")
+    lastPTS = liveAfterReenable
+
+    let t4 = t3 + 0.25 + pacer.idleGraceSeconds + 0.001
+    guard let idle90 = pacer.nextIdleFrame(now: t4, hostTime: CMTime(seconds: t4, preferredTimescale: 60000)) else {
+        expect(false, "off->90 must resume idle pacing after new live frame")
+        return
+    }
+    expect(CMTimeCompare(idle90.presentationTime, lastPTS) > 0, "Resumed 90 FPS idle PTS must advance monotonically")
+    expect(abs(CMTimeGetSeconds(idle90.duration) - (1.0 / 90.0)) < 0.0001, "Duration must reflect 90 FPS")
+    print("PASS live hot policy updates (60->120->30->off->90) with monotonic PTS")
+}
+
+private func testPolicyPersistenceAndFallback() {
+    let suiteName = "com.deskmate.tests.idle-policy.\(UUID().uuidString)"
+    guard let defaults = UserDefaults(suiteName: suiteName) else {
+        expect(false, "Failed to create isolated UserDefaults suite")
+        return
+    }
+    defer { defaults.removePersistentDomain(forName: suiteName) }
+
+    // Missing key falls back to defaultPolicy (.fixed(60)).
+    expect(IdleFrameRatePolicy.load(from: defaults) == .fixed(60),
+           "Missing UserDefaults key must fall back to fixed(60)")
+
+    let roundTripPolicies: [IdleFrameRatePolicy] = [
+        .off,
+        .fixed(1),
+        .fixed(30),
+        .fixed(60),
+        .fixed(75),
+        .fixed(90),
+        .fixed(120),
+        .matchTarget,
+    ]
+    for policy in roundTripPolicies {
+        policy.save(to: defaults)
+        let loaded = IdleFrameRatePolicy.load(from: defaults)
+        expect(loaded == policy, "Persistence round-trip failed for \(policy): got \(loaded)")
+    }
+
+    // Out-of-range storage values normalize safely.
+    defaults.set("fixed:0", forKey: IdleFrameRatePolicy.userDefaultsKey)
+    expect(IdleFrameRatePolicy.load(from: defaults) == .off, "fixed:0 must decode to .off")
+    defaults.set("fixed:999", forKey: IdleFrameRatePolicy.userDefaultsKey)
+    expect(IdleFrameRatePolicy.load(from: defaults) == .fixed(120), "fixed:999 must clamp to .fixed(120)")
+
+    // Corrupted / unknown storage values fall back safely to default fixed(60).
+    for invalid in ["", "garbage", "fixed:", "fixed:-5", "fixed:abc", "auto"] {
+        defaults.set(invalid, forKey: IdleFrameRatePolicy.userDefaultsKey)
+        expect(IdleFrameRatePolicy.load(from: defaults) == .fixed(60),
+               "Invalid stored value '\(invalid)' must fall back to fixed(60)")
+    }
+    print("PASS UserDefaults policy persistence and fallback")
+}
+
 @main
 private enum IdleFramePacerTest {
     static func main() {
         testIdleFpsPolicy()
+        testCustomPolicyClampingAndTargetCapping()
+        testOffPolicyBehavior()
+        testHighRefresh120FpsCadence()
+        testLiveHotPolicyUpdates()
+        testPolicyPersistenceAndFallback()
         testActiveDebounceAndIdleCadence()
         testCopyOnIdleNV12DeepCopy()
         testCopyOnIdleP010DeepCopy()

@@ -62,6 +62,7 @@ struct HostWindow: View {
     let openLoginItemsSettings: () -> Void
     let setAutoStartService: (Bool) -> Void
     let setAutoConnectOnPlug: (Bool) -> Void
+    let setIdleFrameRatePolicy: (IdleFrameRatePolicy) -> Void
     let setServiceRunning: (Bool) -> Void
     let refreshDevices: () -> Void
     let connectPendingDevice: (String) -> Void
