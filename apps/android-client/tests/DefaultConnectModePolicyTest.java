@@ -37,6 +37,8 @@ public final class DefaultConnectModePolicyTest {
         testDrawingTabletDowngradeOnPhoneAndOldHost();
         testRestoreLastWithAndWithoutMemory();
         testManualEntryMarksConsumedWhileWaitingForFrame();
+        testKeyboardReconnectRecoveryThenReturnHomeDoesNotBounceBack();
+        testMirrorDisplayDoesNotWaitForMode1FrameReady();
         System.out.println("DefaultConnectModePolicyTest: " + passed + " assertions passed");
     }
 
@@ -269,5 +271,94 @@ public final class DefaultConnectModePolicyTest {
         final DefaultConnectModePolicy.Decision afterFrame = ctrl.evaluate(
             true, true, true, true, "extend_display", "", true, true, false);
         checkEq(DefaultConnectModePolicy.Action.NONE, afterFrame.action, "no auto-enter after manual entry");
+    }
+
+    private static void testKeyboardReconnectRecoveryThenReturnHomeDoesNotBounceBack() {
+        final DefaultConnectModePolicy.SessionController ctrl =
+            new DefaultConnectModePolicy.SessionController();
+
+        // Initial session enters keyboard_trackpad.
+        final DefaultConnectModePolicy.Decision initial = ctrl.evaluate(
+            true, true, false, true, "keyboard_trackpad", "", true, true, false);
+        checkEq(DefaultConnectModePolicy.Action.ENTER_MODE, initial.action, "initial keyboard enter");
+        check(ctrl.isAutoEnterConsumedForSession(), "initial session consumed");
+
+        // Transient disconnect while staying on KEYBOARD page calls resetSession().
+        ctrl.resetSession();
+        check(!ctrl.wasConnected(), "wasConnected reset on keyboard disconnect");
+        check(!ctrl.isAutoEnterConsumedForSession(), "consumed reset on keyboard disconnect");
+
+        // Reconnect recovers on KEYBOARD page without ever calling evaluate() on HOME.
+        ctrl.markActiveSessionConsumed();
+        check(ctrl.wasConnected(), "wasConnected restored on active session consumption");
+        check(ctrl.isAutoEnterConsumedForSession(), "consumed set on active session consumption");
+
+        // User taps 'Back to Home' -> next HOME poll must return NONE and never bounce back.
+        final DefaultConnectModePolicy.Decision afterReturnHome = ctrl.evaluate(
+            true, true, true, true, "keyboard_trackpad", "keyboard_trackpad", true, true, false);
+        checkEq(DefaultConnectModePolicy.Action.NONE, afterReturnHome.action,
+            "no bounce-back after keyboard reconnect recovery and return home");
+
+        // Even if default mode is extend_display and only exitKeyboardToHome() called
+        // markActiveSessionConsumed() after resetSession(), returning HOME still returns NONE.
+        final DefaultConnectModePolicy.SessionController exitFallbackCtrl =
+            new DefaultConnectModePolicy.SessionController();
+        exitFallbackCtrl.resetSession();
+        exitFallbackCtrl.markActiveSessionConsumed();
+        final DefaultConnectModePolicy.Decision afterFallbackExit = exitFallbackCtrl.evaluate(
+            true, true, true, true, "extend_display", "keyboard_trackpad", true, true, false);
+        checkEq(DefaultConnectModePolicy.Action.NONE, afterFallbackExit.action,
+            "defensive exit consumption prevents bounce-back");
+    }
+
+    private static void testMirrorDisplayDoesNotWaitForMode1FrameReady() {
+        // Handshake not ready yet -> still wait without consuming.
+        final DefaultConnectModePolicy.SessionController waitHandshakeCtrl =
+            new DefaultConnectModePolicy.SessionController();
+        final DefaultConnectModePolicy.Decision preHandshake = waitHandshakeCtrl.evaluate(
+            true, false, false, true, "mirror_display", "", true, true, false);
+        checkEq(DefaultConnectModePolicy.Action.NONE, preHandshake.action,
+            "mirror_display waits before sessionReady");
+        check(!waitHandshakeCtrl.isAutoEnterConsumedForSession(),
+            "mirror_display not consumed before sessionReady");
+
+        // sessionReady=true, frameReady=false, hostSupportsMirrorDisplay=true -> enter immediately.
+        final DefaultConnectModePolicy.Decision immediateMirror = waitHandshakeCtrl.evaluate(
+            true, true, false, true, "mirror_display", "", true, true, false);
+        checkEq(DefaultConnectModePolicy.Action.ENTER_MODE, immediateMirror.action,
+            "mirror_display enters immediately without Mode 1 frameReady");
+        checkEq("mirror_display", immediateMirror.targetWorkMode, "target mirror_display");
+        check(waitHandshakeCtrl.isAutoEnterConsumedForSession(), "mirror_display consumes session");
+
+        // restore_last hitting mirror_display also enters immediately when frameReady=false.
+        final DefaultConnectModePolicy.SessionController restoreMirrorCtrl =
+            new DefaultConnectModePolicy.SessionController();
+        final DefaultConnectModePolicy.Decision restoreMirror = restoreMirrorCtrl.evaluate(
+            true, true, false, true, "restore_last", "mirror_display", true, true, false);
+        checkEq(DefaultConnectModePolicy.Action.ENTER_MODE, restoreMirror.action,
+            "restore_last mirror_display enters without Mode 1 frameReady");
+        checkEq("mirror_display", restoreMirror.targetWorkMode, "restore_last target mirror_display");
+        check(restoreMirrorCtrl.isAutoEnterConsumedForSession(), "restore_last mirror_display consumes");
+
+        // hostSupportsMirrorDisplay=false with frameReady=false -> immediately downgrade to home.
+        final DefaultConnectModePolicy.SessionController unsupportedCtrl =
+            new DefaultConnectModePolicy.SessionController();
+        final DefaultConnectModePolicy.Decision unsupportedMirror = unsupportedCtrl.evaluate(
+            true, true, false, true, "mirror_display", "", false, true, false);
+        checkEq(DefaultConnectModePolicy.Action.STAY_HOME_WITH_NOTICE, unsupportedMirror.action,
+            "unsupported mirror_display downgrades immediately without waiting for frameReady");
+        checkEq(DefaultConnectModePolicy.NOTICE_MIRROR_UNSUPPORTED, unsupportedMirror.noticeMessage,
+            "unsupported mirror notice");
+        check(unsupportedCtrl.isAutoEnterConsumedForSession(), "unsupported mirror consumes session");
+
+        // restore_last hitting mirror_display with hostSupportsMirrorDisplay=false, frameReady=false.
+        final DefaultConnectModePolicy.SessionController restoreUnsupportedCtrl =
+            new DefaultConnectModePolicy.SessionController();
+        final DefaultConnectModePolicy.Decision restoreUnsupported = restoreUnsupportedCtrl.evaluate(
+            true, true, false, true, "restore_last", "mirror_display", false, true, false);
+        checkEq(DefaultConnectModePolicy.Action.STAY_HOME_WITH_NOTICE, restoreUnsupported.action,
+            "restore_last unsupported mirror downgrades immediately");
+        check(restoreUnsupportedCtrl.isAutoEnterConsumedForSession(),
+            "restore_last unsupported mirror consumes session");
     }
 }

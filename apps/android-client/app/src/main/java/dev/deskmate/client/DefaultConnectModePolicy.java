@@ -202,10 +202,13 @@ final class DefaultConnectModePolicy {
             autoEnterConsumedForSession = false;
         }
 
+        void markActiveSessionConsumed() {
+            wasConnected = true;
+            autoEnterConsumedForSession = true;
+        }
+
         void markConsumedForCurrentSession() {
-            if (wasConnected) {
-                autoEnterConsumedForSession = true;
-            }
+            markActiveSessionConsumed();
         }
 
         Decision evaluate(
@@ -268,8 +271,7 @@ final class DefaultConnectModePolicy {
                 }
             }
 
-            if ((MODE_EXTEND_DISPLAY.equals(target) || MODE_MIRROR_DISPLAY.equals(target))
-                    && !frameReady) {
+            if (MODE_EXTEND_DISPLAY.equals(target) && !frameReady) {
                 return Decision.none();
             }
 

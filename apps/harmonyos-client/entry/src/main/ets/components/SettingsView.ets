@@ -1432,6 +1432,7 @@ export struct SettingsView {
           )
         }
         .width('100%')
+        .constraintSize({ maxWidth: this.compact ? 999 : 480 })
       }
       .width('100%')
       .padding({ left: 16, right: 16, top: 14, bottom: 16 })

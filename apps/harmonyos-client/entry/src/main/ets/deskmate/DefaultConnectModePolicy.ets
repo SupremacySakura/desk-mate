@@ -152,10 +152,13 @@ export class DefaultConnectModeSessionController {
     this.autoEnterConsumedForSessionFlag = false;
   }
 
+  markActiveSessionConsumed(): void {
+    this.wasConnectedFlag = true;
+    this.autoEnterConsumedForSessionFlag = true;
+  }
+
   markConsumedForCurrentSession(): void {
-    if (this.wasConnectedFlag) {
-      this.autoEnterConsumedForSessionFlag = true;
-    }
+    this.markActiveSessionConsumed();
   }
 
   evaluate(
@@ -230,11 +233,7 @@ export class DefaultConnectModeSessionController {
       }
     }
 
-    if (
-      (target === DEFAULT_CONNECT_MODE_EXTEND_DISPLAY ||
-        target === DEFAULT_CONNECT_MODE_MIRROR_DISPLAY) &&
-      !frameReady
-    ) {
+    if (target === DEFAULT_CONNECT_MODE_EXTEND_DISPLAY && !frameReady) {
       return { action: 'none', targetWorkMode: '', noticeMessage: '' };
     }
 
