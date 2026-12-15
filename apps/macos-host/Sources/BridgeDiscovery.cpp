@@ -480,7 +480,10 @@ void reap_finished_links(DMBridge *bridge) {
 
 void attach_accessory_link(DMBridge *bridge, libusb_device *device,
                            const libusb_device_descriptor &desc,
-                           UsbDeviceIdentity identity) {
+                           UsbDeviceIdentity identity, bool *busy_out) {
+  if (busy_out != nullptr) {
+    *busy_out = false;
+  }
   {
     std::lock_guard lock(bridge->device_policy_mutex);
     if (!identity.port_path.empty()) {
@@ -518,6 +521,9 @@ void attach_accessory_link(DMBridge *bridge, libusb_device *device,
   const int open_rc = libusb_open(device, &handle);
   if (open_rc != LIBUSB_SUCCESS || handle == nullptr) {
     if (open_rc == LIBUSB_ERROR_BUSY) {
+      if (busy_out != nullptr) {
+        *busy_out = true;
+      }
       std::lock_guard snap_lock(bridge->snapshot_mutex);
       bridge->port_busy_error = true;
     }
@@ -549,7 +555,12 @@ void attach_accessory_link(DMBridge *bridge, libusb_device *device,
       libusb_claim_interface(handle, endpoints.interface_number);
   if (claim_rc != LIBUSB_SUCCESS) {
     libusb_close(handle);
-    if (claim_rc == LIBUSB_ERROR_BUSY) {
+    // On macOS IOKit, exclusive interface ownership can surface as either
+    // LIBUSB_ERROR_BUSY or LIBUSB_ERROR_ACCESS (kIOReturnExclusiveAccess).
+    if (claim_rc == LIBUSB_ERROR_BUSY || claim_rc == LIBUSB_ERROR_ACCESS) {
+      if (busy_out != nullptr) {
+        *busy_out = true;
+      }
       std::lock_guard snap_lock(bridge->snapshot_mutex);
       bridge->port_busy_error = true;
     }
@@ -942,8 +953,13 @@ void discovery_main(DMBridge *bridge) {
         break;
       }
       if (candidate.accessory) {
+        bool accessory_busy = false;
         attach_accessory_link(bridge, candidate.device, candidate.desc,
-                              candidate.identity);
+                              candidate.identity, &accessory_busy);
+        if (accessory_busy) {
+          port_busy_observed = true;
+          had_probe_failure = true;
+        }
       } else {
         const std::string cooldown_key =
             !candidate.identity.port_path.empty()

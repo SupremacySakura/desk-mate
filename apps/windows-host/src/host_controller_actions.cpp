@@ -1418,6 +1418,7 @@ void HostController::retry() {
     discovery_error_.clear();
     driver_missing_ = false;
     driver_hint_.clear();
+    port_busy_error_ = false;
     refresh_monitors_locked();
     for (auto& [id, ch] : channels_) {
       (void)id;

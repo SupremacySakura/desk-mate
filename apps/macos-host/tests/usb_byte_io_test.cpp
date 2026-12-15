@@ -887,6 +887,61 @@ bool test_system_sleep_wake_and_connection_diagnostics() {
   const auto procs = detect_occupying_processes();
   (void)procs;
 
+  // Issue #41 regression: running adb without real port_busy_error must NOT
+  // report PortOccupied; real port_busy_error must report PortOccupied cleanly.
+  {
+    using namespace deskmate::platform;
+    ConnectionDiagnosticSignals coexist;
+    coexist.platform = DiagnosticHostPlatform::MacOS;
+    coexist.service_running = true;
+    coexist.has_enumerated_mobile_or_accessory = true;
+    coexist.port_busy_error = false;
+    coexist.occupying_processes = {"adb"};
+    if (classify_connection_fault(coexist).kind != ConnectionFaultKind::None) {
+      std::fprintf(stderr, "FAIL macOS diagnostics falsely flagged PortOccupied when port_busy_error=false\n");
+      dm_bridge_destroy(bridge);
+      return false;
+    }
+
+    ConnectionDiagnosticSignals real_busy = coexist;
+    real_busy.port_busy_error = true;
+    const auto busy_res = classify_connection_fault(real_busy);
+    if (busy_res.kind != ConnectionFaultKind::PortOccupied ||
+        busy_res.action != ConnectionFaultAction::CopyStopCommand ||
+        busy_res.stop_command != "adb kill-server") {
+      std::fprintf(stderr, "FAIL macOS diagnostics did not classify real port_busy_error with adb\n");
+      dm_bridge_destroy(bridge);
+      return false;
+    }
+
+    ConnectionDiagnosticSignals busy_unknown = real_busy;
+    busy_unknown.occupying_processes.clear();
+    const auto unknown_res = classify_connection_fault(busy_unknown);
+    if (unknown_res.kind != ConnectionFaultKind::PortOccupied ||
+        !unknown_res.stop_command.empty() ||
+        unknown_res.action != ConnectionFaultAction::RetryReconnect) {
+      std::fprintf(stderr, "FAIL macOS diagnostics blindly suggested stop command when occupying_processes is empty\n");
+      dm_bridge_destroy(bridge);
+      return false;
+    }
+  }
+
+  // Verify dm_bridge_stop clears stale port_busy_error and discovery_error.
+  {
+    std::lock_guard lock(bridge->snapshot_mutex);
+    bridge->port_busy_error = true;
+    bridge->discovery_error = "stale busy error";
+  }
+  dm_bridge_stop(bridge);
+  {
+    std::lock_guard lock(bridge->snapshot_mutex);
+    if (bridge->port_busy_error || !bridge->discovery_error.empty()) {
+      std::fprintf(stderr, "FAIL dm_bridge_stop did not clear stale port_busy_error/discovery_error\n");
+      dm_bridge_destroy(bridge);
+      return false;
+    }
+  }
+
   dm_bridge_destroy(bridge);
   std::puts("PASS macOS sleep/wake recovery and diagnostics integration");
   return true;

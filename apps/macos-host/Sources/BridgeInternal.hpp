@@ -253,7 +253,8 @@ std::vector<std::string> detect_occupying_processes();
 void reap_finished_links(DMBridge *bridge);
 void attach_accessory_link(DMBridge *bridge, libusb_device *device,
                            const libusb_device_descriptor &desc,
-                           UsbDeviceIdentity identity);
+                           UsbDeviceIdentity identity,
+                           bool *busy_out = nullptr);
 void discovery_main(DMBridge *bridge);
 
 // BridgeSession.cpp

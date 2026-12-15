@@ -710,6 +710,14 @@ int32_t dm_bridge_start(DMBridge *bridge) {
     return -1;
   }
   cleanup_legacy_virtual_mic_shm(bridge);
+  {
+    std::lock_guard snap_lock(bridge->snapshot_mutex);
+    bridge->port_busy_error = false;
+    bridge->consecutive_aoa_protocol_failures = 0;
+    bridge->suspected_non_aoa_label.clear();
+    bridge->waiting_since = {};
+  }
+  bridge->clear_discovery_error();
   bridge->stop_requested.store(false);
   bridge->discovery_worker = std::thread(discovery_main, bridge);
   return 0;
@@ -760,6 +768,15 @@ void dm_bridge_stop(DMBridge *bridge) {
     }
     teardown_link(link);
   }
+  {
+    std::lock_guard snap_lock(bridge->snapshot_mutex);
+    bridge->port_busy_error = false;
+    bridge->consecutive_aoa_protocol_failures = 0;
+    bridge->suspected_non_aoa_label.clear();
+    bridge->waiting_since = {};
+    bridge->has_enumerated_mobile_or_accessory = false;
+  }
+  bridge->clear_discovery_error();
 }
 
 void dm_bridge_destroy(DMBridge *bridge) {
@@ -1933,6 +1950,10 @@ void dm_bridge_connect_pending_device(DMBridge *bridge, const char *device_id) {
     bridge->aoa_switch_cooldown.clear();
     bridge->aoa_unsupported_until.clear();
   }
+  {
+    std::lock_guard snap_lock(bridge->snapshot_mutex);
+    bridge->port_busy_error = false;
+  }
   bridge->clear_discovery_error();
   {
     std::lock_guard lock(bridge->discovery_mutex);
@@ -2046,6 +2067,7 @@ void dm_bridge_reconnect_device(DMBridge *bridge, const char *device_id) {
         bridge->last_passive_disconnect_error.clear();
       }
     }
+    bridge->port_busy_error = false;
   }
   bridge->clear_discovery_error();
   std::vector<std::shared_ptr<DeviceLink>> standby_snapshot;

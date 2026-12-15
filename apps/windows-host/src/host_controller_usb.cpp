@@ -547,11 +547,7 @@ void HostController::discovery_loop() {
         } else if (scanned.empty() && !pnp_driver_missing) {
           discovery_error_.clear();
         }
-        const bool usb_blocked =
-            any_driver_missing || pnp_driver_missing || port_busy_now ||
-            max_proto_failures > 0 || !latest_error.empty() ||
-            has_pending_candidate || !passively_disconnected_reasons_.empty();
-        if (usb_blocked) {
+        if (port_busy_now) {
           const auto now = std::chrono::steady_clock::now();
           if (last_conflict_scan_at_.time_since_epoch().count() == 0 ||
               now - last_conflict_scan_at_ >= std::chrono::seconds(2)) {
