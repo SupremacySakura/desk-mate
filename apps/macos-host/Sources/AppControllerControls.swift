@@ -581,6 +581,17 @@ extension AppController {
         syncWindow()
     }
 
+    func setIdleFrameRatePolicy(_ policy: IdleFrameRatePolicy) {
+        let normalized = policy.normalized
+        guard idleFrameRatePolicy != normalized else { return }
+        idleFrameRatePolicy = normalized
+        normalized.save(to: .standard, key: Self.idleFrameRatePolicyPreference)
+        for channel in allActiveChannelsSorted() {
+            channel.capture?.updateIdleFrameRatePolicy(normalized)
+        }
+        syncWindow()
+    }
+
     func setDeviceManualConnectOnly(id: String, manualOnly: Bool) {
         pairedStore.setManualConnectOnly(id: id, manualOnly: manualOnly)
         syncAutoConnectPolicyToBridge()

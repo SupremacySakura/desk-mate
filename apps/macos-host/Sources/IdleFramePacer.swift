@@ -2,41 +2,194 @@ import CoreMedia
 import CoreVideo
 import Foundation
 
+/// Policy controlling idle frame pacing when ScreenCaptureKit delivers no new frames.
+enum IdleFrameRatePolicy: Equatable, Hashable, Sendable {
+    static let minFixedFps = 1
+    static let maxFixedFps = 120
+    static let defaultPolicy: IdleFrameRatePolicy = .fixed(60)
+    static let presetValues: [Int] = [30, 60, 90, 120]
+    static let userDefaultsKey = "idleFrameRatePolicy"
+
+    /// Disable idle pacing (0 FPS); rely strictly on ScreenCaptureKit on-demand frames.
+    case off
+    /// Pace idle frames up to a fixed integer FPS cap (clamped to `1...120`, capped at target refresh rate).
+    case fixed(Int)
+    /// Match the active secondary display's target refresh rate (e.g. 60 / 90 / 120 Hz).
+    case matchTarget
+
+    static func fixedClamped(_ fps: Int) -> IdleFrameRatePolicy {
+        if fps <= 0 {
+            return .off
+        }
+        return .fixed(min(maxFixedFps, max(minFixedFps, fps)))
+    }
+
+    var normalized: IdleFrameRatePolicy {
+        switch self {
+        case .off:
+            return .off
+        case .matchTarget:
+            return .matchTarget
+        case .fixed(let fps):
+            return Self.fixedClamped(fps)
+        }
+    }
+
+    var isCustomFixed: Bool {
+        if case .fixed(let fps) = normalized {
+            return !Self.presetValues.contains(fps)
+        }
+        return false
+    }
+
+    var fixedFpsValue: Int? {
+        if case .fixed(let fps) = normalized {
+            return fps
+        }
+        return nil
+    }
+
+    func resolvedIdleFps(for targetFrameRate: Double) -> Double {
+        let sanitized = targetFrameRate.isFinite ? targetFrameRate : 60.0
+        let targetFloor = max(1.0, sanitized)
+        switch normalized {
+        case .off:
+            return 0.0
+        case .matchTarget:
+            return targetFloor
+        case .fixed(let limit):
+            return min(Double(limit), targetFloor)
+        }
+    }
+
+    var storageValue: String {
+        switch normalized {
+        case .off:
+            return "off"
+        case .matchTarget:
+            return "match_target"
+        case .fixed(let fps):
+            return "fixed:\(fps)"
+        }
+    }
+
+    init?(storageValue: String) {
+        let trimmed = storageValue.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch trimmed {
+        case "off", "0":
+            self = .off
+        case "match_target", "match":
+            self = .matchTarget
+        default:
+            guard trimmed.hasPrefix("fixed:") else { return nil }
+            let numText = String(trimmed.dropFirst("fixed:".count))
+            guard let parsed = Int(numText), parsed >= 0 else { return nil }
+            self = Self.fixedClamped(parsed)
+        }
+    }
+
+    static func load(
+        from defaults: UserDefaults = .standard,
+        key: String = userDefaultsKey
+    ) -> IdleFrameRatePolicy {
+        guard let raw = defaults.string(forKey: key),
+              let parsed = IdleFrameRatePolicy(storageValue: raw) else {
+            return defaultPolicy
+        }
+        return parsed
+    }
+
+    func save(
+        to defaults: UserDefaults = .standard,
+        key: String = userDefaultsKey
+    ) {
+        defaults.set(normalized.storageValue, forKey: key)
+    }
+
+    var badgeLabel: String {
+        switch normalized {
+        case .off:
+            return "关闭"
+        case .matchTarget:
+            return "跟随副屏刷新率"
+        case .fixed(let fps):
+            if Self.presetValues.contains(fps) {
+                return "\(fps) FPS"
+            }
+            return "自定义 · \(fps) FPS"
+        }
+    }
+
+    var diagnosticDescription: String {
+        switch normalized {
+        case .off:
+            return "关闭 (0 FPS)"
+        case .matchTarget:
+            return "跟随副屏刷新率"
+        case .fixed(let fps):
+            if Self.presetValues.contains(fps) {
+                return "\(fps) FPS"
+            }
+            return "自定义 \(fps) FPS"
+        }
+    }
+}
+
 struct PacedIdleFrame {
     let pixelBuffer: CVPixelBuffer
     let presentationTime: CMTime
     let duration: CMTime
 }
 
-/// Maintains 60 FPS (or target FPS when < 60 Hz) idle frame pacing on `captureQueue`
-/// using Copy-on-Idle bi-planar YUV (NV12 `420v` / P010 `x420`) snapshots and strictly
-/// monotonic presentation timestamps.
+/// Maintains customizable idle frame pacing (0–120 FPS or match target refresh rate) on
+/// `captureQueue` using Copy-on-Idle bi-planar YUV (NV12 `420v` / P010 `x420`) snapshots
+/// and strictly monotonic presentation timestamps.
 final class IdleFramePacer {
     let targetFrameRate: Double
-    let idleFps: Double
-    let idleIntervalSeconds: Double
-    let idleGraceSeconds: Double
+    private(set) var policy: IdleFrameRatePolicy
+    private(set) var idleFps: Double
+    private(set) var idleIntervalSeconds: Double
+    private(set) var idleGraceSeconds: Double
 
     private var pendingLivePixelBuffer: CVPixelBuffer?
     private var idleSnapshotPixelBuffer: CVPixelBuffer?
     private var lastSubmittedPTS: CMTime = .invalid
     private var nextIdleDueTime: Double = 0
+    private var lastLiveFrameTime: Double = 0
+    private var lastIdleEmitTime: Double = 0
     private var inIdlePhase = false
     private var lastForcedKeyframeID: UInt32 = 0
     private var lastForcedKeyframeTime: Double = 0
     private(set) var copyCount = 0
 
-    static func computeIdleFps(for targetFrameRate: Double) -> Double {
-        let sanitized = targetFrameRate.isFinite ? targetFrameRate : 60.0
-        return min(60.0, max(1.0, sanitized))
+    static func computeIdleFps(
+        for targetFrameRate: Double,
+        policy: IdleFrameRatePolicy = .defaultPolicy
+    ) -> Double {
+        policy.resolvedIdleFps(for: targetFrameRate)
     }
 
-    init(targetFrameRate: Double) {
+    convenience init(targetFrameRate: Double) {
+        self.init(targetFrameRate: targetFrameRate, policy: .defaultPolicy)
+    }
+
+    init(targetFrameRate: Double, policy: IdleFrameRatePolicy) {
+        let normalizedPolicy = policy.normalized
         self.targetFrameRate = targetFrameRate
-        let resolvedIdleFps = Self.computeIdleFps(for: targetFrameRate)
+        self.policy = normalizedPolicy
+        let resolvedIdleFps = Self.computeIdleFps(for: targetFrameRate, policy: normalizedPolicy)
         self.idleFps = resolvedIdleFps
-        self.idleIntervalSeconds = 1.0 / resolvedIdleFps
-        self.idleGraceSeconds = 1.25 / resolvedIdleFps
+        if resolvedIdleFps > 0 {
+            self.idleIntervalSeconds = 1.0 / resolvedIdleFps
+            self.idleGraceSeconds = 1.25 / resolvedIdleFps
+        } else {
+            self.idleIntervalSeconds = 0.0
+            self.idleGraceSeconds = 0.0
+        }
+    }
+
+    var isEnabled: Bool {
+        idleFps > 0
     }
 
     var hasPendingLiveBuffer: Bool {
@@ -51,16 +204,72 @@ final class IdleFramePacer {
         lastSubmittedPTS
     }
 
+    /// Hot-updates the idle pacing policy while preserving monotonic PTS continuity.
+    func updatePolicy(
+        _ newPolicy: IdleFrameRatePolicy,
+        now: Double = ProcessInfo.processInfo.systemUptime
+    ) {
+        let normalizedPolicy = newPolicy.normalized
+        let wasEnabled = isEnabled
+        let resolvedIdleFps = Self.computeIdleFps(for: targetFrameRate, policy: normalizedPolicy)
+        self.policy = normalizedPolicy
+        self.idleFps = resolvedIdleFps
+
+        guard resolvedIdleFps > 0 else {
+            self.idleIntervalSeconds = 0.0
+            self.idleGraceSeconds = 0.0
+            invalidateCachedFrames()
+            return
+        }
+
+        let newInterval = 1.0 / resolvedIdleFps
+        let newGrace = 1.25 / resolvedIdleFps
+        self.idleIntervalSeconds = newInterval
+        self.idleGraceSeconds = newGrace
+
+        guard wasEnabled else {
+            // Re-enabling from off: buffers were cleared while disabled; pacing resumes
+            // cleanly as soon as the next live frame arrives.
+            return
+        }
+
+        if inIdlePhase {
+            if lastIdleEmitTime > 0 {
+                nextIdleDueTime = max(now, lastIdleEmitTime + newInterval)
+            } else {
+                nextIdleDueTime = now + newInterval
+            }
+        } else if pendingLivePixelBuffer != nil && nextIdleDueTime > 0 {
+            if lastLiveFrameTime > 0 {
+                nextIdleDueTime = lastLiveFrameTime + newGrace
+            } else {
+                nextIdleDueTime = now + newGrace
+            }
+        }
+    }
+
     /// Records a newly captured ScreenCaptureKit frame and returns a strictly monotonic PTS.
-    /// Keeps at most 1 live `CVPixelBuffer` reference with zero copy during active motion.
+    /// Keeps at most 1 live `CVPixelBuffer` reference with zero copy during active motion;
+    /// when idle pacing is disabled, releases/avoids retaining any `SCStream` buffer.
     func recordLiveFrame(
         pixelBuffer: CVPixelBuffer,
         presentationTime: CMTime,
         now: Double
     ) -> CMTime {
+        guard isEnabled else {
+            pendingLivePixelBuffer = nil
+            idleSnapshotPixelBuffer = nil
+            inIdlePhase = false
+            nextIdleDueTime = 0
+            lastLiveFrameTime = 0
+            lastIdleEmitTime = 0
+            return clampMonotonicPTS(presentationTime)
+        }
         pendingLivePixelBuffer = pixelBuffer
         idleSnapshotPixelBuffer = nil
         inIdlePhase = false
+        lastLiveFrameTime = now
+        lastIdleEmitTime = 0
         nextIdleDueTime = now + idleGraceSeconds
         return clampMonotonicPTS(presentationTime)
     }
@@ -72,6 +281,9 @@ final class IdleFramePacer {
         now: Double,
         hostTime: CMTime = CMClockGetTime(CMClockGetHostTimeClock())
     ) -> PacedIdleFrame? {
+        guard isEnabled else {
+            return nil
+        }
         guard idleSnapshotPixelBuffer != nil || pendingLivePixelBuffer != nil else {
             return nil
         }
@@ -84,7 +296,7 @@ final class IdleFramePacer {
                 return nil
             }
         } else {
-            // Align with CapturePipeline's 1 ms timer leeway so minor GCD jitter
+            // Align with CapturePipeline's timer leeway so minor GCD jitter
             // never skips an idle pacing slot.
             let earlyTolerance = min(0.002, idleIntervalSeconds * 0.15)
             guard now + earlyTolerance >= nextIdleDueTime else {
@@ -98,7 +310,7 @@ final class IdleFramePacer {
         } else if let live = pendingLivePixelBuffer {
             guard let copied = Self.copyBiPlanarYUVPixelBuffer(live) else {
                 // Release the live buffer and advance nextIdleDueTime so an
-                // uncopyable/unsupported frame never triggers a 16.7 ms retry loop.
+                // uncopyable/unsupported frame never triggers a retry spin-loop.
                 pendingLivePixelBuffer = nil
                 nextIdleDueTime = now + idleIntervalSeconds
                 return nil
@@ -119,6 +331,7 @@ final class IdleFramePacer {
         } else {
             nextIdleDueTime += idleIntervalSeconds
         }
+        lastIdleEmitTime = now
 
         let pts = clampMonotonicPTS(hostTime)
         let duration = CMTime(seconds: idleIntervalSeconds, preferredTimescale: 60000)
@@ -152,13 +365,15 @@ final class IdleFramePacer {
         return false
     }
 
-    /// Invalidates cached pixel buffers (e.g. on color profile switch) while preserving
-    /// monotonic PTS continuity until the next live frame arrives.
+    /// Invalidates cached pixel buffers (e.g. on color profile switch or disabling idle pacing)
+    /// while preserving monotonic PTS continuity until the next live frame arrives.
     func invalidateCachedFrames() {
         pendingLivePixelBuffer = nil
         idleSnapshotPixelBuffer = nil
         inIdlePhase = false
         nextIdleDueTime = 0
+        lastLiveFrameTime = 0
+        lastIdleEmitTime = 0
     }
 
     /// Full reset on pipeline stop or stream failure.

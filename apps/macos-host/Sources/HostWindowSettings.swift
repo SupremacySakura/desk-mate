@@ -282,6 +282,10 @@ extension HostWindow {
             .padding(.horizontal, 16)
             .padding(.vertical, 11)
 
+            Rectangle().fill(StudioPalette.softHairline).frame(height: 1.0)
+
+            idleFrameRateSettingsSection
+
             if !state.autoVirtualDisplay {
                 Rectangle().fill(StudioPalette.softHairline).frame(height: 1.0)
 
@@ -351,6 +355,188 @@ extension HostWindow {
             RoundedRectangle(cornerRadius: StudioPalette.cardRadius, style: .continuous)
                 .stroke(StudioPalette.hairline, lineWidth: 1.0)
         )
+    }
+
+    private var idleFrameRateSettingsSection: some View {
+        let policy = state.idleFrameRatePolicy.normalized
+        let isCustom = policy.isCustomFixed
+        let isOff = (policy == .off)
+        let currentNumeric = policy.fixedFpsValue ?? 60
+        let parsedDraft = Int(model.customIdleFpsDraft.trimmingCharacters(in: .whitespacesAndNewlines))
+        let canApplyDraft: Bool = {
+            guard let parsedDraft else { return false }
+            let target = IdleFrameRatePolicy.fixedClamped(parsedDraft)
+            return target != policy
+        }()
+
+        return VStack(alignment: .leading, spacing: 9) {
+            HStack(spacing: 8) {
+                Text("屏幕不活跃帧率")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(StudioPalette.ink)
+
+                Spacer(minLength: 8)
+
+                Text(policy.badgeLabel)
+                    .font(.system(size: 11, weight: .medium, design: .monospaced))
+                    .monospacedDigit()
+                    .foregroundStyle(isOff ? StudioPalette.inkSecondary : StudioPalette.accent)
+                    .lineLimit(1)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 3.5)
+                    .background(
+                        Capsule()
+                            .fill(isOff ? StudioPalette.subtleSurface : StudioPalette.accentSoft)
+                    )
+            }
+
+            StudioSegmentBar {
+                StudioSegmentOption(
+                    title: "关闭",
+                    active: policy == .off,
+                    expand: true,
+                    action: { setIdleFrameRatePolicy(.off) }
+                )
+                ForEach(IdleFrameRatePolicy.presetValues, id: \.self) { fps in
+                    StudioSegmentOption(
+                        title: "\(fps)",
+                        active: policy == .fixed(fps),
+                        expand: true,
+                        action: { setIdleFrameRatePolicy(.fixed(fps)) }
+                    )
+                }
+                StudioSegmentOption(
+                    title: "跟随",
+                    active: policy == .matchTarget,
+                    expand: true,
+                    action: { setIdleFrameRatePolicy(.matchTarget) }
+                )
+            }
+
+            HStack(spacing: 8) {
+                Text("自定义 (1–120 FPS)")
+                    .font(.system(size: 12, weight: isCustom ? .medium : .regular))
+                    .foregroundStyle(isCustom ? StudioPalette.ink : StudioPalette.inkSecondary)
+                    .lineLimit(1)
+
+                Spacer(minLength: 8)
+
+                HStack(spacing: 6) {
+                    let atMin = (policy == .fixed(IdleFrameRatePolicy.minFixedFps))
+                    let atMax = (policy == .fixed(IdleFrameRatePolicy.maxFixedFps))
+
+                    Button {
+                        let next = max(IdleFrameRatePolicy.minFixedFps, currentNumeric - 1)
+                        setIdleFrameRatePolicy(.fixed(next))
+                    } label: {
+                        Text("-")
+                            .font(.system(size: 13, weight: .medium, design: .monospaced))
+                            .foregroundStyle(StudioPalette.ink)
+                            .frame(width: 26, height: 26)
+                            .background(
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .fill(StudioPalette.subtleSurface)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .stroke(StudioPalette.hairline, lineWidth: 1.0)
+                            )
+                            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(atMin)
+                    .opacity(atMin ? 0.4 : 1.0)
+                    .accessibilityLabel("降低自定义不活跃帧率")
+
+                    TextField("60", text: $model.customIdleFpsDraft)
+                        .textFieldStyle(.plain)
+                        .multilineTextAlignment(.center)
+                        .font(.system(size: 12, weight: isCustom ? .semibold : .medium, design: .monospaced))
+                        .monospacedDigit()
+                        .foregroundStyle(isCustom ? StudioPalette.accent : StudioPalette.ink)
+                        .frame(width: 52, height: 26)
+                        .background(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(isCustom ? StudioPalette.accentSoft : StudioPalette.subtleSurface)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .stroke(isCustom ? StudioPalette.accentBorder : StudioPalette.hairline, lineWidth: 1.0)
+                        )
+                        .onAppear {
+                            syncCustomIdleFpsDraft(for: policy)
+                        }
+                        .onChange(of: state.idleFrameRatePolicy) { _, newPolicy in
+                            syncCustomIdleFpsDraft(for: newPolicy)
+                        }
+                        .onSubmit {
+                            commitCustomIdleFpsDraft()
+                        }
+
+                    Button {
+                        let next = min(IdleFrameRatePolicy.maxFixedFps, currentNumeric + 1)
+                        setIdleFrameRatePolicy(.fixed(next))
+                    } label: {
+                        Text("+")
+                            .font(.system(size: 13, weight: .medium, design: .monospaced))
+                            .foregroundStyle(StudioPalette.ink)
+                            .frame(width: 26, height: 26)
+                            .background(
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .fill(StudioPalette.subtleSurface)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .stroke(StudioPalette.hairline, lineWidth: 1.0)
+                            )
+                            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(atMax)
+                    .opacity(atMax ? 0.4 : 1.0)
+                    .accessibilityLabel("提高自定义不活跃帧率")
+
+                    Button("应用") {
+                        commitCustomIdleFpsDraft()
+                    }
+                    .buttonStyle(StudioSecondaryButtonStyle())
+                    .disabled(!canApplyDraft)
+                }
+            }
+            .animation(.easeOut(duration: 0.16), value: isCustom)
+
+            Text("画面静止时自动补帧以维持流畅度；实际不会超过当前副屏刷新率，设为较高帧率会略增功耗。")
+                .font(.system(size: 11.5))
+                .foregroundStyle(StudioPalette.inkMuted)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 12.5)
+    }
+
+    private func syncCustomIdleFpsDraft(for policy: IdleFrameRatePolicy) {
+        switch policy.normalized {
+        case .fixed(let fps):
+            let text = "\(fps)"
+            if model.customIdleFpsDraft != text {
+                model.customIdleFpsDraft = text
+            }
+        case .off, .matchTarget:
+            if !model.customIdleFpsDraft.isEmpty {
+                model.customIdleFpsDraft = ""
+            }
+        }
+    }
+
+    private func commitCustomIdleFpsDraft() {
+        let trimmed = model.customIdleFpsDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let parsed = Int(trimmed) else {
+            syncCustomIdleFpsDraft(for: state.idleFrameRatePolicy)
+            return
+        }
+        let resolved = IdleFrameRatePolicy.fixedClamped(parsed)
+        setIdleFrameRatePolicy(resolved)
+        syncCustomIdleFpsDraft(for: resolved)
     }
 
     // MARK: - 3. Touch Input

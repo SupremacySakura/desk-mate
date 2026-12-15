@@ -254,6 +254,7 @@ extension AppController {
             openLoginItemsSettings: { [weak self] in self?.startupManager.openSystemLoginItemsSettings() },
             setAutoStartService: { [weak self] enabled in self?.setAutoStartService(enabled) },
             setAutoConnectOnPlug: { [weak self] enabled in self?.setAutoConnectOnPlug(enabled) },
+            setIdleFrameRatePolicy: { [weak self] policy in self?.setIdleFrameRatePolicy(policy) },
             setServiceRunning: { [weak self] enabled in self?.setServiceRunning(enabled) },
             refreshDevices: { [weak self] in self?.refreshPairedDevices() },
             connectPendingDevice: { [weak self] id in self?.connectPendingDevice(id) },

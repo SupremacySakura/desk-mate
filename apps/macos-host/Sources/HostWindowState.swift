@@ -100,6 +100,7 @@ struct HostWindowState: Equatable {
     var autoVirtualDisplay = true
     var position: DisplayPosition = .right
     var negotiatedRefreshLabel = ""
+    var idleFrameRatePolicy: IdleFrameRatePolicy = .defaultPolicy
     var liveFps = 0
     var liveBitrateMbps = 0.0
     var inputEventCount = 0
@@ -132,6 +133,7 @@ final class HostWindowModel: ObservableObject {
     @Published var renamingDeviceID: String? = nil
     @Published var renameDraft: String = ""
     @Published var mirrorDraft: String = ""
+    @Published var customIdleFpsDraft: String = "60"
     @Published var openDeviceMenuKey: String? = nil
     @Published var hoveredDeviceMenuKey: String? = nil
     @Published var hoveredDropdownRowID: String? = nil

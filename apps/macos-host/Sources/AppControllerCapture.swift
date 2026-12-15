@@ -635,6 +635,7 @@ extension AppController {
             colorProfileMode: channel.colorProfileMode,
             dynamicRangeMode: channel.requestedDynamicRangeMode,
             forceFallback8Bit: channel.unknownDynamicRangeFallback,
+            idleFrameRatePolicy: idleFrameRatePolicy,
             keyframeRequestIDProvider: isDryRun ? nil : { [weak self] in
                 guard let bridge = self?.bridge else { return 0 }
                 return dm_bridge_keyframe_request_id_for_link(bridge, channel.linkID)

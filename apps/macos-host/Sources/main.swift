@@ -139,6 +139,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let updateManager = UpdateManager()
     var autoStartService = true
     var autoConnectOnPlug = true
+    var idleFrameRatePolicy: IdleFrameRatePolicy = .defaultPolicy
     var serviceRunning = false
     var serviceTransitioning = false
     var onlineDeviceIDs: Set<String> = []
@@ -152,6 +153,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
     static let touchModePreference = "touchInputMode"
     static let autoStartPreference = "autoStartService"
     static let autoConnectOnPlugPreference = "autoConnectOnPlug"
+    static let idleFrameRatePolicyPreference = IdleFrameRatePolicy.userDefaultsKey
 
     let inputDrainLock = NSLock()
     var pendingInputDrainLinks: Set<UInt64> = []
@@ -239,6 +241,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
         } else {
             self.autoConnectOnPlug = true
         }
+        self.idleFrameRatePolicy = IdleFrameRatePolicy.load(
+            from: .standard,
+            key: Self.idleFrameRatePolicyPreference
+        )
         super.init()
     }
 

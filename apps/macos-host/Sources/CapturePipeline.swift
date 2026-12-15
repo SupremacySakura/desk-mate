@@ -141,6 +141,7 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
         colorProfileMode: ColorProfileMode = .auto,
         dynamicRangeMode: DynamicRangeMode = .sdr8Bit,
         forceFallback8Bit: Bool = false,
+        idleFrameRatePolicy: IdleFrameRatePolicy = .defaultPolicy,
         keyframeRequestIDProvider: (() -> UInt32)? = nil,
         onColorConfigChanged: ((ResolvedStreamColorConfig, Bool) -> Void)? = nil,
         onFrame: @escaping (EncodedFrame) -> Void,
@@ -174,7 +175,7 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
             label: "dev.deskmate.host.capture.\(displayID)",
             qos: .userInteractive
         )
-        self.idlePacer = IdleFramePacer(targetFrameRate: frameRate)
+        self.idlePacer = IdleFramePacer(targetFrameRate: frameRate, policy: idleFrameRatePolicy)
         self.keyframeRequestIDProvider = keyframeRequestIDProvider
         self.onColorConfigChanged = onColorConfigChanged
         self.onFrame = onFrame
@@ -240,6 +241,14 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
 
     func requestKeyframe() {
         encoder?.requestKeyframe()
+    }
+
+    func updateIdleFrameRatePolicy(_ policy: IdleFrameRatePolicy) {
+        captureQueue.async { [weak self] in
+            guard let self else { return }
+            self.idlePacer.updatePolicy(policy)
+            self.startIdleTimerOnCaptureQueue()
+        }
     }
 
     private func makeStreamConfiguration(colorConfig: ResolvedStreamColorConfig) -> SCStreamConfiguration {
@@ -860,14 +869,16 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     private func startIdleTimerOnCaptureQueue() {
-        guard !locked({ stopping || runtimeFailure != nil }), locked({ started }) else { return }
         stopIdleTimerOnCaptureQueue()
+        guard idlePacer.isEnabled else { return }
+        guard !locked({ stopping || runtimeFailure != nil }), locked({ started }) else { return }
         let timer = DispatchSource.makeTimerSource(flags: .strict, queue: captureQueue)
         let intervalNs = max(1_000_000, Int((idlePacer.idleIntervalSeconds * 1_000_000_000.0).rounded()))
+        let leewayNs = min(1_000_000, max(200_000, intervalNs / 16))
         timer.schedule(
             deadline: .now() + .nanoseconds(intervalNs),
             repeating: .nanoseconds(intervalNs),
-            leeway: .milliseconds(1)
+            leeway: .nanoseconds(leewayNs)
         )
         timer.setEventHandler { [weak self] in
             self?.handleIdleTimerTick()
