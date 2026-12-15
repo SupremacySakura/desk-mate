@@ -62,6 +62,7 @@ final class SettingsSection {
         void onTogglePenOnlyMode(boolean enabled);
         void onToggleClipboardSyncReceive(boolean enabled);
         void onToggleUsbAutoLaunch(boolean enabled);
+        void onSelectDefaultConnectMode(String mode);
     }
 
     // Persistent structural containers for in-place updates
@@ -145,6 +146,9 @@ final class SettingsSection {
     private final List<LinearLayout> refreshOptionCards = new ArrayList<>();
     private final List<TextView> refreshOptionTitles = new ArrayList<>();
     private final List<TextView> refreshOptionSubtitles = new ArrayList<>();
+    private TextView settingsDefaultConnectModeHintView;
+    private final List<LinearLayout> defaultConnectModeOptionCards = new ArrayList<>();
+    private final List<TextView> defaultConnectModeOptionTitles = new ArrayList<>();
 
     private String lastSelectedSafeAreaCard;
     private String lastSelectedOrientationCard;
@@ -155,6 +159,7 @@ final class SettingsSection {
     private String lastSelectedDynamicRangeCard;
     private String lastSelectedResolutionCard;
     private String lastSelectedRefreshCard;
+    private String lastSelectedDefaultConnectModeCard;
 
     void clear() {
         reconnectBannerContainer = null;
@@ -222,6 +227,9 @@ final class SettingsSection {
         refreshOptionCards.clear();
         refreshOptionTitles.clear();
         refreshOptionSubtitles.clear();
+        settingsDefaultConnectModeHintView = null;
+        defaultConnectModeOptionCards.clear();
+        defaultConnectModeOptionTitles.clear();
         lastSelectedSafeAreaCard = null;
         lastSelectedOrientationCard = null;
         lastSelectedCodecCard = null;
@@ -231,6 +239,7 @@ final class SettingsSection {
         lastSelectedDynamicRangeCard = null;
         lastSelectedResolutionCard = null;
         lastSelectedRefreshCard = null;
+        lastSelectedDefaultConnectModeCard = null;
     }
 
     void setPressureCurveConfig(PressureCurve.Config config) {
@@ -702,7 +711,9 @@ final class SettingsSection {
                           String customResolutionError,
                           int preferredRefreshHz,
                           float trackpadSpeed,
-                          float trackpadScrollSpeed) {
+                          float trackpadScrollSpeed,
+                          String defaultConnectMode,
+                          String lastWorkMode) {
         if (settingsCodecHintView != null) {
             if (!activeCodec.isEmpty()) {
                 UiModels.setTextIfChanged(settingsCodecHintView, "当前协商：" + activeCodec +
@@ -925,6 +936,30 @@ final class SettingsSection {
                 refreshOptionSubtitles.get(index).setTextColor(selected ? palette.accent : palette.inkMuted);
             }
         }
+        final String normDefaultMode = DefaultConnectModePolicy.normalizePreference(defaultConnectMode);
+        final String normLastMode = DefaultConnectModePolicy.normalizeLastWorkMode(lastWorkMode);
+        if (settingsDefaultConnectModeHintView != null) {
+            UiModels.setTextIfChanged(
+                settingsDefaultConnectModeHintView,
+                DefaultConnectModePolicy.summaryText(normDefaultMode, normLastMode));
+        }
+        final String defaultModeRenderKey = palette.dark + "|" + normDefaultMode;
+        if (!defaultModeRenderKey.equals(lastSelectedDefaultConnectModeCard)) {
+            lastSelectedDefaultConnectModeCard = defaultModeRenderKey;
+            final List<DefaultConnectModePolicy.Option> opts = DefaultConnectModePolicy.options();
+            for (int index = 0; index < defaultConnectModeOptionCards.size() && index < opts.size(); index++) {
+                final boolean selected = normDefaultMode.equals(opts.get(index).value);
+                defaultConnectModeOptionCards.get(index).setBackground(StudioDrawables.card(
+                    activity,
+                    selected ? palette.accentSoft : palette.subtle,
+                    selected ? palette.accentBorder : Color.TRANSPARENT,
+                    12f, selected ? 1.0f : 0f));
+                defaultConnectModeOptionTitles.get(index).setTypeface(
+                    selected ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+                defaultConnectModeOptionTitles.get(index).setTextColor(
+                    selected ? palette.accent : palette.ink);
+            }
+        }
         updateTrackpadSpeedUi(trackpadSpeed, trackpadScrollSpeed);
     }
 
@@ -994,7 +1029,7 @@ final class SettingsSection {
                 clipboardSyncReceive, trackpadSpeed, trackpadScrollSpeed, callbacks);
         }
         if (category == UiModels.SettingsCategory.PERF) {
-            return buildPerfCard(activity, palette, showFps, usbAutoLaunch, callbacks);
+            return buildPerfCard(activity, palette, compact, showFps, usbAutoLaunch, callbacks);
         }
         return AboutSection.buildInfoPanel(
             activity, palette, compact, appVersionName, appVersionCode, appPackageName);
@@ -2214,6 +2249,7 @@ final class SettingsSection {
 
     private View buildPerfCard(Activity activity,
                                StudioDrawables.Palette palette,
+                               boolean compact,
                                boolean showFps,
                                boolean usbAutoLaunch,
                                Callbacks callbacks) {
@@ -2301,6 +2337,84 @@ final class SettingsSection {
         });
         autoLaunchRow.addView(autoLaunchSwitch);
         card.addView(autoLaunchRow);
+
+        card.addView(makeSettingsRowDivider(activity, palette));
+
+        final LinearLayout defaultModeSection = new LinearLayout(activity);
+        defaultModeSection.setOrientation(LinearLayout.VERTICAL);
+        defaultModeSection.setPadding(
+            UiModels.dp(activity, 16f), UiModels.dp(activity, 14f),
+            UiModels.dp(activity, 16f), UiModels.dp(activity, 16f));
+
+        final TextView defaultModeTitle = new TextView(activity);
+        defaultModeTitle.setText("连接后默认进入模式");
+        defaultModeTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
+        defaultModeTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        defaultModeTitle.setTextColor(palette.ink);
+        defaultModeSection.addView(defaultModeTitle, UiModels.bottomMarginLp(activity, 3f));
+
+        settingsDefaultConnectModeHintView = new TextView(activity);
+        settingsDefaultConnectModeHintView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        settingsDefaultConnectModeHintView.setLineSpacing(UiModels.dp(activity, 2f), 1.0f);
+        settingsDefaultConnectModeHintView.setTextColor(palette.inkSecondary);
+        defaultModeSection.addView(settingsDefaultConnectModeHintView, UiModels.bottomMarginLp(activity, 10f));
+
+        defaultConnectModeOptionCards.clear();
+        defaultConnectModeOptionTitles.clear();
+        lastSelectedDefaultConnectModeCard = null;
+        final LinearLayout defaultModeGrid = new LinearLayout(activity);
+        defaultModeGrid.setOrientation(LinearLayout.VERTICAL);
+        final List<DefaultConnectModePolicy.Option> modeOpts = DefaultConnectModePolicy.options();
+        final int modeCols = compact ? 2 : 3;
+        for (int start = 0; start < modeOpts.size(); start += modeCols) {
+            final LinearLayout row = new LinearLayout(activity);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            for (int col = 0; col < modeCols; col++) {
+                final int idx = start + col;
+                if (idx < modeOpts.size()) {
+                    final DefaultConnectModePolicy.Option opt = modeOpts.get(idx);
+                    final LinearLayout chip = new LinearLayout(activity);
+                    chip.setOrientation(LinearLayout.VERTICAL);
+                    chip.setGravity(Gravity.CENTER);
+                    chip.setMinimumHeight(UiModels.dp(activity, 40f));
+                    chip.setPadding(
+                        UiModels.dp(activity, 8f), UiModels.dp(activity, 9f),
+                        UiModels.dp(activity, 8f), UiModels.dp(activity, 9f));
+
+                    final TextView titleTv = new TextView(activity);
+                    titleTv.setText(opt.title);
+                    titleTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, compact ? 12.5f : 13f);
+                    titleTv.setGravity(Gravity.CENTER);
+                    titleTv.setMaxLines(2);
+                    chip.addView(titleTv, new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+                    UiModels.attachPressScale(chip);
+                    chip.setOnClickListener(v -> callbacks.onSelectDefaultConnectMode(opt.value));
+                    defaultConnectModeOptionCards.add(chip);
+                    defaultConnectModeOptionTitles.add(titleTv);
+
+                    final LinearLayout.LayoutParams chipLp = new LinearLayout.LayoutParams(
+                        0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
+                    if (col + 1 < modeCols) {
+                        chipLp.rightMargin = UiModels.dp(activity, 8f);
+                    }
+                    row.addView(chip, chipLp);
+                } else {
+                    final LinearLayout.LayoutParams spacerLp = new LinearLayout.LayoutParams(0, 1, 1f);
+                    if (col + 1 < modeCols) {
+                        spacerLp.rightMargin = UiModels.dp(activity, 8f);
+                    }
+                    row.addView(new View(activity), spacerLp);
+                }
+            }
+            defaultModeGrid.addView(row, UiModels.bottomMarginLp(activity,
+                start + modeCols < modeOpts.size() ? 8f : 0f));
+        }
+        defaultModeSection.addView(defaultModeGrid, new LinearLayout.LayoutParams(
+            compact ? ViewGroup.LayoutParams.MATCH_PARENT : UiModels.dp(activity, 480f),
+            ViewGroup.LayoutParams.WRAP_CONTENT));
+        card.addView(defaultModeSection);
 
         card.addView(makeSettingsRowDivider(activity, palette));
 
