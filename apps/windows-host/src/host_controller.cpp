@@ -189,6 +189,10 @@ void HostController::start_service_internal() {
     discovery_error_.clear();
     driver_missing_ = false;
     driver_hint_.clear();
+    port_busy_error_ = false;
+    consecutive_aoa_protocol_failures_ = 0;
+    suspected_non_aoa_label_.clear();
+    waiting_since_ = {};
     refresh_monitors_locked();
   }
 
@@ -290,6 +294,13 @@ void HostController::stop_service_internal() {
     manually_disconnected_ids_.clear();
     manually_disconnected_names_.clear();
     passively_disconnected_reasons_.clear();
+    discovery_error_.clear();
+    port_busy_error_ = false;
+    has_enumerated_mobile_or_accessory_ = false;
+    has_pnp_aoa_node_ = false;
+    consecutive_aoa_protocol_failures_ = 0;
+    suspected_non_aoa_label_.clear();
+    waiting_since_ = {};
   }
   if (dry_cap != nullptr) {
     dry_cap->stop();

@@ -68,7 +68,7 @@ std::string build_macos_stop_command(const std::vector<std::string>& processes) 
     cmds.emplace_back("pkill -fi hisuite");
   }
   if (cmds.empty()) {
-    return "adb kill-server";
+    return "";
   }
   std::string out;
   for (const auto& cmd : cmds) {
@@ -179,34 +179,47 @@ ConnectionFaultAttribution classify_connection_fault(
     return result;
   }
 
-  // Priority 2: Port occupied by adb / hdc / phone suite or LIBUSB_ERROR_BUSY.
-  const bool has_process_conflict =
-      !signals.occupying_processes.empty() &&
-      (signals.has_enumerated_mobile_or_accessory || signals.has_pnp_aoa_node ||
-       !signals.last_usb_error.empty());
-  if (signals.port_busy_error || has_process_conflict) {
+  // Priority 2: Port occupied — strictly gated on a real USB busy/exclusive
+  // access error so running adb/hdc never causes false positives when AOA
+  // coexists cleanly on its own interface.
+  if (signals.port_busy_error) {
     result.kind = ConnectionFaultKind::PortOccupied;
     result.kind_id = connection_fault_kind_id(result.kind);
     result.is_warning = true;
     const std::string proc_names = join_processes(signals.occupying_processes);
-    const std::string display_procs =
-        proc_names.empty() ? "其他手机调试工具" : proc_names;
-    result.title = "USB 接口被 " + display_procs + " 占用";
-    if (signals.platform == DiagnosticHostPlatform::Windows) {
-      result.action = ConnectionFaultAction::KillOccupiedProcess;
-      result.action_label = "一键关闭占用进程";
-      result.message =
-          "检测到 " + display_procs +
-          " 正在占用手机 USB 接口，导致桌伴副屏无法独占通道。"
-          "点击「一键关闭占用进程」释放接口后会自动重试连接。";
+    result.title = "USB 接口访问受阻";
+    if (!proc_names.empty()) {
+      if (signals.platform == DiagnosticHostPlatform::Windows) {
+        result.action = ConnectionFaultAction::KillOccupiedProcess;
+        result.action_label = "一键关闭占用进程";
+        result.message =
+            "USB 接口返回占用错误，检测到后台正在运行 " + proc_names +
+            "，可能是导致访问受阻的原因。可点击「一键关闭占用进程」尝试释放，"
+            "或确认无其他程序独占该设备后重试。";
+      } else {
+        result.stop_command = build_macos_stop_command(signals.occupying_processes);
+        if (!result.stop_command.empty()) {
+          result.action = ConnectionFaultAction::CopyStopCommand;
+          result.action_label = "复制停服命令";
+          result.message =
+              "USB 接口返回占用错误，检测到后台正在运行 " + proc_names +
+              "，可能是导致访问受阻的原因。可点击「复制停服命令」在终端执行 `" +
+              result.stop_command + "`，或退出可能独占该设备的程序后重试。";
+        } else {
+          result.action = ConnectionFaultAction::RetryReconnect;
+          result.action_label = "重新扫描";
+          result.message =
+              "USB 接口返回占用错误，检测到后台正在运行 " + proc_names +
+              "，可能是导致访问受阻的原因。请退出可能独占该设备的程序后点击「重新扫描」。";
+        }
+      }
     } else {
-      result.action = ConnectionFaultAction::CopyStopCommand;
-      result.action_label = "复制停服命令";
-      result.stop_command = build_macos_stop_command(signals.occupying_processes);
+      result.stop_command.clear();
+      result.action = ConnectionFaultAction::RetryReconnect;
+      result.action_label = "重新扫描";
       result.message =
-          "检测到 " + display_procs +
-          " 正在占用手机 USB 接口。可点击「复制停服命令」在终端执行 `" +
-          result.stop_command + "`，或退出对应软件后自动重连。";
+          "USB 接口访问受阻，可能正被其他程序占用。"
+          "请关闭其他设备管理或调试工具，或重新插拔数据线后点击「重新扫描」。";
     }
     result.diagnostic_summary = format_connection_diagnostic_summary(signals, result);
     return result;
@@ -231,7 +244,7 @@ ConnectionFaultAttribution classify_connection_fault(
 
   // Priority 4: Mobile/candidate device repeatedly rejects AOA GET_PROTOCOL (51) >= 2 times.
   if (signals.has_enumerated_mobile_or_accessory && !signals.port_busy_error &&
-      !signals.windows_missing_winusb && signals.occupying_processes.empty() &&
+      !signals.windows_missing_winusb &&
       signals.consecutive_aoa_protocol_failures >= 2) {
     result.kind = ConnectionFaultKind::SuspectedNonAoa;
     result.kind_id = connection_fault_kind_id(result.kind);

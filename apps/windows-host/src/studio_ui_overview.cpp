@@ -872,10 +872,13 @@ float StudioWindowController::draw_home_canvas_pane(const RenderTarget& t,
     y += 70.0F;
   }
 
-  // USB Conflict Process Callout (skip when top fault card already shows PortOccupied)
+  // USB Conflict Process Callout: primary PortOccupied fault card handles
+  // real busy errors; keep this secondary callout only for explicit resolution
+  // feedback messages so running adb.exe/hdc.exe never triggers false warnings
+  // on the main overview when port_busy_error == false.
   if (state_.service_running && state_.active_sessions.empty() &&
       state_.fault_kind != "port_occupied" &&
-      (!state_.usb_conflicts.empty() || !state_.usb_conflicts_message.empty())) {
+      !state_.usb_conflicts_message.empty()) {
     const bool has_conflicts = !state_.usb_conflicts.empty();
     const std::string title =
         has_conflicts ? "检测到进程可能正在占用 USB 端口" : "USB 端口冲突处理结果";

@@ -2674,16 +2674,43 @@ void test_windows_fault_diagnostics_and_vdd_resume_contract() {
   CHECK(r1.kind == ConnectionFaultKind::WindowsMissingWinUsb);
   CHECK(r1.action == ConnectionFaultAction::BindWinUsb);
 
-  // Port occupied on Windows maps to KillOccupiedProcess.
+  // Running adb/HiSuite without real port_busy_error must NOT falsely trigger
+  // PortOccupied on Windows (Issue #41 coexistence contract).
   ConnectionDiagnosticSignals occupied;
   occupied.platform = DiagnosticHostPlatform::Windows;
   occupied.service_running = true;
   occupied.has_enumerated_mobile_or_accessory = true;
+  occupied.port_busy_error = false;
   occupied.occupying_processes = {"adb", "HiSuite"};
+  CHECK(classify_connection_fault(occupied).kind == ConnectionFaultKind::None);
+
+  // Background adb must not hijack DeviceAuthPending or SuspectedNonAoa.
+  {
+    ConnectionDiagnosticSignals auth = occupied;
+    auth.in_awaiting_client_hello = true;
+    auth.awaiting_client_hello_ms = 9000;
+    CHECK(classify_connection_fault(auth).kind ==
+          ConnectionFaultKind::DeviceAuthPending);
+
+    ConnectionDiagnosticSignals non_aoa = occupied;
+    non_aoa.consecutive_aoa_protocol_failures = 2;
+    CHECK(classify_connection_fault(non_aoa).kind ==
+          ConnectionFaultKind::SuspectedNonAoa);
+  }
+
+  // Real port_busy_error on Windows maps to PortOccupied + KillOccupiedProcess.
+  occupied.port_busy_error = true;
   const auto r2 = classify_connection_fault(occupied);
   CHECK(r2.kind == ConnectionFaultKind::PortOccupied);
   CHECK(r2.action == ConnectionFaultAction::KillOccupiedProcess);
-  CHECK(r2.title.find("adb") != std::string::npos);
+  CHECK(r2.title == "USB 接口访问受阻");
+  CHECK(r2.message.find("adb") != std::string::npos);
+
+  // Real port_busy_error with no detected occupying processes falls back to RetryReconnect.
+  occupied.occupying_processes.clear();
+  const auto r2_empty = classify_connection_fault(occupied);
+  CHECK(r2_empty.kind == ConnectionFaultKind::PortOccupied);
+  CHECK(r2_empty.action == ConnectionFaultAction::RetryReconnect);
 
   // PnP AOA node present blocks false-positive ChargingOnlyCable hint.
   ConnectionDiagnosticSignals pnp_waiting;

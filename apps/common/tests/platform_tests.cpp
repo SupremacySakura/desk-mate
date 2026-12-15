@@ -338,12 +338,13 @@ void test_connection_diagnostics_guards_and_all_five_classes() {
     CHECK(classify_connection_fault(s).kind == ConnectionFaultKind::PortOccupied);
   }
 
-  // Priority 2: PortOccupied (Windows vs macOS actions & stop_command).
+  // Priority 2: PortOccupied requires real port_busy_error (Windows vs macOS actions & stop_command).
   {
     ConnectionDiagnosticSignals s;
     s.platform = DiagnosticHostPlatform::MacOS;
     s.service_running = true;
     s.has_enumerated_mobile_or_accessory = true;
+    s.port_busy_error = true;
     s.occupying_processes = {"adb", "hdc"};
     s.in_awaiting_client_hello = true;
     s.awaiting_client_hello_ms = 15000;
@@ -352,13 +353,18 @@ void test_connection_diagnostics_guards_and_all_five_classes() {
     CHECK(mac_res.kind == ConnectionFaultKind::PortOccupied);
     CHECK(mac_res.action == ConnectionFaultAction::CopyStopCommand);
     CHECK(mac_res.stop_command == "adb kill-server && hdc kill");
-    CHECK(mac_res.title.find("adb") != std::string::npos);
-    CHECK(mac_res.title.find("hdc") != std::string::npos);
+    CHECK(mac_res.title == "USB 接口访问受阻");
+    CHECK(mac_res.message.find("adb") != std::string::npos);
+    CHECK(mac_res.message.find("hdc") != std::string::npos);
+    CHECK(mac_res.diagnostic_summary.find("PortBusyError: true") != std::string::npos);
+    CHECK(mac_res.diagnostic_summary.find("OccupyingProcesses: adb、hdc") != std::string::npos);
 
     s.platform = DiagnosticHostPlatform::Windows;
     const auto win_res = classify_connection_fault(s);
     CHECK(win_res.kind == ConnectionFaultKind::PortOccupied);
     CHECK(win_res.action == ConnectionFaultAction::KillOccupiedProcess);
+    CHECK(win_res.title == "USB 接口访问受阻");
+    CHECK(win_res.message.find("adb") != std::string::npos);
     CHECK(win_res.stop_command.empty());
   }
 
@@ -424,6 +430,104 @@ void test_connection_diagnostics_guards_and_all_five_classes() {
 
     s.has_pnp_aoa_node = true;
     CHECK(classify_connection_fault(s).kind == ConnectionFaultKind::None);
+  }
+}
+
+// Regression for GitHub Issue #41: running adb/hdc must coexist with AOA unless
+// a real USB port busy error is observed.
+void test_issue_41_adb_coexistence_and_port_busy_contract() {
+  using namespace deskmate::platform;
+
+  // 1. occupying_processes={"adb"} + enumerated mobile/AOA + port_busy_error=false -> None.
+  {
+    ConnectionDiagnosticSignals s;
+    s.platform = DiagnosticHostPlatform::MacOS;
+    s.service_running = true;
+    s.has_enumerated_mobile_or_accessory = true;
+    s.port_busy_error = false;
+    s.occupying_processes = {"adb"};
+    s.last_usb_error = "transient timeout";
+    const auto res = classify_connection_fault(s);
+    CHECK(res.kind == ConnectionFaultKind::None);
+  }
+
+  // 2. Same coexistence state + awaiting ClientHello >= 8s -> DeviceAuthPending (not hijacked by adb).
+  {
+    ConnectionDiagnosticSignals s;
+    s.platform = DiagnosticHostPlatform::MacOS;
+    s.service_running = true;
+    s.has_enumerated_mobile_or_accessory = true;
+    s.port_busy_error = false;
+    s.occupying_processes = {"adb"};
+    s.in_awaiting_client_hello = true;
+    s.awaiting_client_hello_ms = 9000;
+    const auto res = classify_connection_fault(s);
+    CHECK(res.kind == ConnectionFaultKind::DeviceAuthPending);
+    CHECK(res.action == ConnectionFaultAction::RetryReconnect);
+  }
+
+  // 3. port_busy_error=true + occupying_processes={"adb", "hdc"} -> PortOccupied with stop action.
+  {
+    ConnectionDiagnosticSignals s;
+    s.platform = DiagnosticHostPlatform::MacOS;
+    s.service_running = true;
+    s.has_enumerated_mobile_or_accessory = true;
+    s.port_busy_error = true;
+    s.occupying_processes = {"adb", "hdc"};
+    const auto mac_res = classify_connection_fault(s);
+    CHECK(mac_res.kind == ConnectionFaultKind::PortOccupied);
+    CHECK(mac_res.action == ConnectionFaultAction::CopyStopCommand);
+    CHECK(mac_res.stop_command == "adb kill-server && hdc kill");
+    CHECK(mac_res.title == "USB 接口访问受阻");
+    CHECK(mac_res.message.find("可能") != std::string::npos);
+    CHECK(mac_res.diagnostic_summary.find("PortBusyError: true") != std::string::npos);
+    CHECK(mac_res.diagnostic_summary.find("OccupyingProcesses: adb、hdc") != std::string::npos);
+
+    s.platform = DiagnosticHostPlatform::Windows;
+    const auto win_res = classify_connection_fault(s);
+    CHECK(win_res.kind == ConnectionFaultKind::PortOccupied);
+    CHECK(win_res.action == ConnectionFaultAction::KillOccupiedProcess);
+    CHECK(win_res.stop_command.empty());
+  }
+
+  // 4. port_busy_error=true + occupying_processes={} -> PortOccupied, macOS stop_command is empty
+  //    (must NOT blindly suggest adb kill-server) and action falls back to RetryReconnect.
+  {
+    ConnectionDiagnosticSignals s;
+    s.platform = DiagnosticHostPlatform::MacOS;
+    s.service_running = true;
+    s.has_enumerated_mobile_or_accessory = true;
+    s.port_busy_error = true;
+    s.occupying_processes = {};
+    const auto mac_res = classify_connection_fault(s);
+    CHECK(mac_res.kind == ConnectionFaultKind::PortOccupied);
+    CHECK(mac_res.stop_command.empty());
+    CHECK(mac_res.action == ConnectionFaultAction::RetryReconnect);
+    CHECK(mac_res.action_label == "重新扫描");
+    CHECK(mac_res.message.find("可能正被其他程序占用") != std::string::npos);
+
+    s.platform = DiagnosticHostPlatform::Windows;
+    const auto win_res = classify_connection_fault(s);
+    CHECK(win_res.kind == ConnectionFaultKind::PortOccupied);
+    CHECK(win_res.stop_command.empty());
+    CHECK(win_res.action == ConnectionFaultAction::RetryReconnect);
+  }
+
+  // 5. consecutive_aoa_protocol_failures=2 + port_busy_error=false + occupying_processes={"adb"}
+  //    -> SuspectedNonAoa (background adb must not block Priority 4).
+  {
+    ConnectionDiagnosticSignals s;
+    s.platform = DiagnosticHostPlatform::MacOS;
+    s.service_running = true;
+    s.has_enumerated_mobile_or_accessory = true;
+    s.port_busy_error = false;
+    s.occupying_processes = {"adb"};
+    s.consecutive_aoa_protocol_failures = 2;
+    s.suspected_device_label = "Samsung Tablet (04e8:6860)";
+    const auto res = classify_connection_fault(s);
+    CHECK(res.kind == ConnectionFaultKind::SuspectedNonAoa);
+    CHECK(res.action == ConnectionFaultAction::CopyDiagnostic);
+    CHECK(res.message.find("Samsung Tablet (04e8:6860)") != std::string::npos);
   }
 }
 
@@ -523,6 +627,7 @@ int main() {
   test_aoa_host_identity_formatting();
   test_known_mobile_vendor_coverage();
   test_connection_diagnostics_guards_and_all_five_classes();
+  test_issue_41_adb_coexistence_and_port_busy_contract();
   test_clipboard_loop_guard_and_utf8_limits();
   if (failures != 0) {
     std::fprintf(stderr, "%d platform test(s) failed\n", failures);

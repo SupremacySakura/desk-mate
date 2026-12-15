@@ -43,7 +43,8 @@ float StudioWindowController::compute_popover_height() const {
   float h = 348.0F;
   const bool has_conflict_banner =
       state_.service_running && !state_.driver_missing &&
-      state_.active_sessions.empty() && !state_.usb_conflicts.empty();
+      state_.active_sessions.empty() &&
+      state_.fault_kind == "port_occupied" && !state_.usb_conflicts.empty();
   const bool has_disconnected_banner =
       state_.service_running && !state_.driver_missing &&
       !has_conflict_banner && state_.active_sessions.empty() &&
@@ -192,10 +193,12 @@ void StudioWindowController::paint_popover() {
                             88.0F);
     }
     y += 48.0F;
-  } else if (state_.active_sessions.empty() && !state_.usb_conflicts.empty()) {
+  } else if (state_.active_sessions.empty() &&
+             state_.fault_kind == "port_occupied" &&
+             !state_.usb_conflicts.empty()) {
     const D2D1_RECT_F call = D2D1::RectF(pad, y, pad + w, y + 38.0F);
     t.fill_round(call, 12.0F, p.warning_wash);
-    t.draw_text("USB 端口可能被占用",
+    t.draw_text("USB 接口访问受阻",
                 D2D1::RectF(pad + 12.0F, y, pad + w - 104.0F, y + 38.0F),
                 f_ui_11_b_.Get(), p.ink, DWRITE_TEXT_ALIGNMENT_LEADING,
                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
