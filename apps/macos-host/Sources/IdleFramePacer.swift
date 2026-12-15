@@ -204,7 +204,7 @@ final class IdleFramePacer {
     ) -> Double {
         guard resolvedIdleFps > 0 else { return 0.0 }
         let sanitizedTarget = targetFrameRate.isFinite && targetFrameRate > 0 ? targetFrameRate : resolvedIdleFps
-        return max(0.06, 2.5 / max(1.0, min(sanitizedTarget, resolvedIdleFps)))
+        return 1.5 / max(1.0, min(sanitizedTarget, resolvedIdleFps))
     }
 
     convenience init(targetFrameRate: Double) {
