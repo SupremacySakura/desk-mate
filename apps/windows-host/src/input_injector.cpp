@@ -1,6 +1,7 @@
 #include "deskmate/windows/input_injector.hpp"
 
 #include "deskmate/windows/trackpad_engine.hpp"
+#include "deskmate/windows/uipi_guard.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -360,6 +361,163 @@ const Win32PenInjectionApi& win32_pen_api() {
   return api;
 }
 
+#ifndef SECURITY_MANDATORY_HIGH_RID
+#define SECURITY_MANDATORY_HIGH_RID (0x00003000L)
+#endif
+
+std::int64_t monotonic_ms() noexcept {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+
+bool is_uipi_access_error(DWORD err) noexcept {
+  return err == ERROR_ACCESS_DENIED || err == ERROR_PRIVILEGE_NOT_HELD;
+}
+
+std::string wide_to_utf8_uipi(const wchar_t* wide, int len) {
+  if (wide == nullptr || len <= 0) {
+    return {};
+  }
+  const int bytes = WideCharToMultiByte(CP_UTF8, 0, wide, len, nullptr, 0,
+                                        nullptr, nullptr);
+  if (bytes <= 0) {
+    return {};
+  }
+  std::string out(static_cast<std::size_t>(bytes), '\0');
+  (void)WideCharToMultiByte(CP_UTF8, 0, wide, len, out.data(), bytes, nullptr,
+                            nullptr);
+  return out;
+}
+
+std::string extract_process_basename_utf8(HANDLE proc) {
+  if (proc == nullptr) {
+    return {};
+  }
+  std::array<wchar_t, 1024> buf{};
+  DWORD size = static_cast<DWORD>(buf.size());
+  if (QueryFullProcessImageNameW(proc, 0, buf.data(), &size) == FALSE ||
+      size == 0) {
+    return {};
+  }
+  std::wstring_view full(buf.data(), static_cast<std::size_t>(size));
+  const std::size_t slash = full.find_last_of(L"\\/");
+  const std::wstring_view base =
+      (slash == std::wstring_view::npos) ? full : full.substr(slash + 1);
+  return wide_to_utf8_uipi(base.data(), static_cast<int>(base.size()));
+}
+
+enum class TargetWindowPrivilege {
+  Unknown,
+  Normal,
+  Elevated,
+};
+
+struct TargetWindowProbeResult {
+  TargetWindowPrivilege privilege{TargetWindowPrivilege::Unknown};
+  std::string process_name;
+};
+
+TargetWindowProbeResult probe_window_privilege(HWND hwnd) {
+  TargetWindowProbeResult result;
+  if (hwnd == nullptr) {
+    return result;
+  }
+  if (HWND root = GetAncestor(hwnd, GA_ROOT); root != nullptr) {
+    hwnd = root;
+  }
+  std::array<char, 128> cls{};
+  const int cls_len =
+      GetClassNameA(hwnd, cls.data(), static_cast<int>(cls.size()));
+  if (cls_len > 0 &&
+      is_harmless_shell_window_class(
+          std::string_view(cls.data(), static_cast<std::size_t>(cls_len)))) {
+    return result;
+  }
+  DWORD pid = 0;
+  (void)GetWindowThreadProcessId(hwnd, &pid);
+  if (pid == 0 || pid == GetCurrentProcessId()) {
+    return result;
+  }
+
+  HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+  if (proc == nullptr) {
+    if (GetLastError() == ERROR_ACCESS_DENIED) {
+      result.privilege = TargetWindowPrivilege::Elevated;
+    }
+    return result;
+  }
+  result.process_name = extract_process_basename_utf8(proc);
+
+  HANDLE tok = nullptr;
+  if (OpenProcessToken(proc, TOKEN_QUERY, &tok) == FALSE) {
+    const DWORD err = GetLastError();
+    CloseHandle(proc);
+    if (err == ERROR_ACCESS_DENIED) {
+      result.privilege = TargetWindowPrivilege::Elevated;
+    }
+    return result;
+  }
+
+  TOKEN_ELEVATION elev{};
+  DWORD ret_len = 0;
+  if (GetTokenInformation(tok, TokenElevation, &elev, sizeof(elev),
+                          &ret_len) != FALSE &&
+      elev.TokenIsElevated != 0) {
+    CloseHandle(tok);
+    CloseHandle(proc);
+    result.privilege = TargetWindowPrivilege::Elevated;
+    return result;
+  }
+
+  DWORD il_len = 0;
+  (void)GetTokenInformation(tok, TokenIntegrityLevel, nullptr, 0, &il_len);
+  if (il_len > 0 && il_len <= 4096) {
+    std::vector<BYTE> il_buf(il_len);
+    if (GetTokenInformation(tok, TokenIntegrityLevel, il_buf.data(), il_len,
+                            &il_len) != FALSE) {
+      const auto* tml =
+          reinterpret_cast<const TOKEN_MANDATORY_LABEL*>(il_buf.data());
+      if (tml->Label.Sid != nullptr) {
+        if (PUCHAR sub_count = GetSidSubAuthorityCount(tml->Label.Sid);
+            sub_count != nullptr && *sub_count > 0) {
+          const DWORD rid = *GetSidSubAuthority(
+              tml->Label.Sid, static_cast<DWORD>(*sub_count - 1));
+          if (rid >= static_cast<DWORD>(SECURITY_MANDATORY_HIGH_RID)) {
+            CloseHandle(tok);
+            CloseHandle(proc);
+            result.privilege = TargetWindowPrivilege::Elevated;
+            return result;
+          }
+        }
+      }
+    }
+  }
+
+  CloseHandle(tok);
+  CloseHandle(proc);
+  result.privilege = TargetWindowPrivilege::Normal;
+  return result;
+}
+
+TargetWindowProbeResult probe_target_window(bool has_point, int screen_x,
+                                            int screen_y) {
+  HWND hwnd = nullptr;
+  if (has_point) {
+    POINT pt{screen_x, screen_y};
+    hwnd = WindowFromPoint(pt);
+    if (hwnd != nullptr) {
+      if (HWND root = GetAncestor(hwnd, GA_ROOT); root != nullptr) {
+        hwnd = root;
+      }
+    }
+  }
+  if (hwnd == nullptr) {
+    hwnd = GetForegroundWindow();
+  }
+  return probe_window_privilege(hwnd);
+}
+
 class Win32TouchInputSink final : public TouchInputSink {
  public:
   Win32TouchInputSink() {
@@ -426,7 +584,14 @@ class Win32TouchInputSink final : public TouchInputSink {
         input.mi.dwFlags |= MOUSEEVENTF_RIGHTUP;
         break;
     }
-    return SendInput(1, &input, sizeof(input)) == 1;
+    const bool ok = SendInput(1, &input, sizeof(input)) == 1;
+    if (!ok) {
+      handle_signal_a_failure(GetLastError(), true, x, y);
+    } else if (action == MouseActionKind::LeftDown ||
+               action == MouseActionKind::RightDown) {
+      maybe_probe_signal_b(true, x, y, true);
+    }
+    return ok;
   }
 
   bool post_scroll(int x, int y, int delta_x, int delta_y) override {
@@ -452,6 +617,9 @@ class Win32TouchInputSink final : public TouchInputSink {
       h.mi.dwFlags = MOUSEEVENTF_HWHEEL;
       h.mi.mouseData = static_cast<DWORD>(delta_x);
       ok = ok && (SendInput(1, &h, sizeof(h)) == 1);
+    }
+    if (!ok) {
+      handle_signal_a_failure(GetLastError(), x != 0 || y != 0, x, y);
     }
     return ok;
   }
@@ -510,8 +678,15 @@ class Win32TouchInputSink final : public TouchInputSink {
     if (inputs.empty()) {
       return false;
     }
-    return SendInput(static_cast<UINT>(inputs.size()), inputs.data(),
-                     sizeof(INPUT)) == inputs.size();
+    const bool ok =
+        SendInput(static_cast<UINT>(inputs.size()), inputs.data(),
+                  sizeof(INPUT)) == inputs.size();
+    if (!ok) {
+      handle_signal_a_failure(GetLastError(), false, 0, 0);
+    } else {
+      maybe_probe_signal_b(false, 0, 0, true);
+    }
+    return ok;
   }
 
   bool post_key(std::uint32_t keycode, bool down) override {
@@ -519,7 +694,13 @@ class Win32TouchInputSink final : public TouchInputSink {
     input.type = INPUT_KEYBOARD;
     input.ki.wVk = static_cast<WORD>(keycode);
     input.ki.dwFlags = down ? 0 : KEYEVENTF_KEYUP;
-    return SendInput(1, &input, sizeof(input)) == 1;
+    const bool ok = SendInput(1, &input, sizeof(input)) == 1;
+    if (!ok) {
+      handle_signal_a_failure(GetLastError(), false, 0, 0);
+    } else if (down) {
+      maybe_probe_signal_b(false, 0, 0, true);
+    }
+    return ok;
   }
 
   bool post_mouse_relative(int dx, int dy) override {
@@ -528,7 +709,11 @@ class Win32TouchInputSink final : public TouchInputSink {
     input.mi.dx = dx;
     input.mi.dy = dy;
     input.mi.dwFlags = MOUSEEVENTF_MOVE;
-    return SendInput(1, &input, sizeof(input)) == 1;
+    const bool ok = SendInput(1, &input, sizeof(input)) == 1;
+    if (!ok) {
+      handle_signal_a_failure(GetLastError(), false, 0, 0);
+    }
+    return ok;
   }
 
   bool post_mouse_button(MouseButtonKind button, bool down) override {
@@ -539,7 +724,13 @@ class Win32TouchInputSink final : public TouchInputSink {
     } else {
       input.mi.dwFlags = down ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_RIGHTUP;
     }
-    return SendInput(1, &input, sizeof(input)) == 1;
+    const bool ok = SendInput(1, &input, sizeof(input)) == 1;
+    if (!ok) {
+      handle_signal_a_failure(GetLastError(), false, 0, 0);
+    } else if (down) {
+      maybe_probe_signal_b(false, 0, 0, true);
+    }
+    return ok;
   }
 
   bool post_wheel_delta(int delta_x, int delta_y) override {
@@ -558,6 +749,9 @@ class Win32TouchInputSink final : public TouchInputSink {
       h.mi.mouseData = static_cast<DWORD>(delta_x);
       ok = ok && (SendInput(1, &h, sizeof(h)) == 1);
     }
+    if (!ok) {
+      handle_signal_a_failure(GetLastError(), false, 0, 0);
+    }
     return ok;
   }
 
@@ -569,7 +763,13 @@ class Win32TouchInputSink final : public TouchInputSink {
     input.ki.dwFlags = KEYEVENTF_SCANCODE |
                        (extended ? KEYEVENTF_EXTENDEDKEY : 0) |
                        (down ? 0 : KEYEVENTF_KEYUP);
-    return SendInput(1, &input, sizeof(input)) == 1;
+    const bool ok = SendInput(1, &input, sizeof(input)) == 1;
+    if (!ok) {
+      handle_signal_a_failure(GetLastError(), false, 0, 0);
+    } else if (down) {
+      maybe_probe_signal_b(false, 0, 0, true);
+    }
+    return ok;
   }
 
   bool post_vk_key(std::uint16_t vk, bool down) override {
@@ -577,7 +777,13 @@ class Win32TouchInputSink final : public TouchInputSink {
     input.type = INPUT_KEYBOARD;
     input.ki.wVk = vk;
     input.ki.dwFlags = down ? 0 : KEYEVENTF_KEYUP;
-    return SendInput(1, &input, sizeof(input)) == 1;
+    const bool ok = SendInput(1, &input, sizeof(input)) == 1;
+    if (!ok) {
+      handle_signal_a_failure(GetLastError(), false, 0, 0);
+    } else if (down) {
+      maybe_probe_signal_b(false, 0, 0, true);
+    }
+    return ok;
   }
 
   DesktopRect desktop_union_bounds(const InjectorTarget& fallback) override {
@@ -613,6 +819,11 @@ class Win32TouchInputSink final : public TouchInputSink {
           touch_primary_id_ = -1;
           return true;
         }
+        const bool has_new_down = std::any_of(
+            contacts.begin(), contacts.end(),
+            [&](const TouchContactSample& c) {
+              return prev_contacts_.count(c.id) == 0;
+            });
         if (inject_synthetic_touch_items(touch_device_, items)) {
           std::map<int, TouchContactSample> next_prev;
           for (const auto& c : contacts) {
@@ -623,6 +834,10 @@ class Win32TouchInputSink final : public TouchInputSink {
           }
           prev_contacts_ = std::move(next_prev);
           touch_primary_id_ = next_primary;
+          if (has_new_down && !contacts.empty()) {
+            maybe_probe_signal_b(true, contacts.front().screen_x,
+                                 contacts.front().screen_y, true);
+          }
           return true;
         }
         return false;
@@ -630,14 +845,27 @@ class Win32TouchInputSink final : public TouchInputSink {
       if (dispatch()) {
         return true;
       }
-      if (GetLastError() == ERROR_INVALID_HANDLE) {
+      const DWORD err = GetLastError();
+      if (err == ERROR_INVALID_HANDLE) {
         destroy_owned_touch_device();
         prev_contacts_.clear();
         touch_primary_id_ = -1;
         if (ensure_touch_device_for_bounds(vbounds)) {
-          return dispatch();
+          if (dispatch()) {
+            return true;
+          }
+          handle_signal_a_failure(
+              GetLastError(), !contacts.empty(),
+              contacts.empty() ? 0 : contacts.front().screen_x,
+              contacts.empty() ? 0 : contacts.front().screen_y);
+          release_touch_on_device(touch_device_, vbounds);
+          return false;
         }
       }
+      handle_signal_a_failure(
+          err, !contacts.empty(),
+          contacts.empty() ? 0 : contacts.front().screen_x,
+          contacts.empty() ? 0 : contacts.front().screen_y);
       release_touch_on_device(touch_device_, vbounds);
       return false;
     }
@@ -647,12 +875,16 @@ class Win32TouchInputSink final : public TouchInputSink {
     ScopedPerMonitorV2Dpi dpi_guard;
     std::vector<DmPointerTouchInfo> payload;
     std::map<int, TouchContactSample> next_prev;
+    bool has_new_down = false;
 
     for (const auto& c : contacts) {
       if (payload.size() >= 10) {
         break;
       }
       const bool existed = prev_contacts_.count(c.id) != 0;
+      if (!existed) {
+        has_new_down = true;
+      }
       DmPointerTouchInfo info{};
       info.pointerInfo.pointerType = PT_TOUCH;
       info.pointerInfo.pointerId = static_cast<UINT32>(c.id);
@@ -692,8 +924,17 @@ class Win32TouchInputSink final : public TouchInputSink {
     if (inject_touch_(static_cast<UINT32>(payload.size()), payload.data()) !=
         FALSE) {
       prev_contacts_ = std::move(next_prev);
+      if (has_new_down && !contacts.empty()) {
+        maybe_probe_signal_b(true, contacts.front().screen_x,
+                             contacts.front().screen_y, true);
+      }
       return true;
     }
+    const DWORD touch_err = GetLastError();
+    handle_signal_a_failure(
+        touch_err, !contacts.empty(),
+        contacts.empty() ? 0 : contacts.front().screen_x,
+        contacts.empty() ? 0 : contacts.front().screen_y);
     // Injection failed (e.g. UIPI): release any previously active contacts so
     // none stay dangling in the kernel touch context, and reset local tracking.
     if (!prev_contacts_.empty()) {
@@ -743,6 +984,10 @@ class Win32TouchInputSink final : public TouchInputSink {
     touch_topology_dirty_ = true;
   }
 
+  void set_uipi_callbacks(UipiSignalCallbacks callbacks) override {
+    uipi_ = std::move(callbacks);
+  }
+
   bool send_pen_input(const PenContactSample& sample) override {
     if (!pen_available_ || inject_pen_ == nullptr) {
       return false;
@@ -757,16 +1002,31 @@ class Win32TouchInputSink final : public TouchInputSink {
       return inject_pen_to_device(pen_device_, vbounds, sample);
     };
     if (dispatch()) {
+      if (sample.phase == deskmate::protocol::PenPhase::Down ||
+          sample.barrel) {
+        maybe_probe_signal_b(true, sample.screen_x, sample.screen_y, true);
+      }
       return true;
     }
-    if (GetLastError() == ERROR_INVALID_HANDLE) {
+    const DWORD err = GetLastError();
+    if (err == ERROR_INVALID_HANDLE) {
       destroy_owned_pen_device();
       pen_in_range_ = false;
       pen_in_contact_ = false;
       if (ensure_pen_device_for_bounds(vbounds)) {
-        return dispatch();
+        if (dispatch()) {
+          if (sample.phase == deskmate::protocol::PenPhase::Down ||
+              sample.barrel) {
+            maybe_probe_signal_b(true, sample.screen_x, sample.screen_y, true);
+          }
+          return true;
+        }
+        handle_signal_a_failure(GetLastError(), true, sample.screen_x,
+                                sample.screen_y);
+        return false;
       }
     }
+    handle_signal_a_failure(err, true, sample.screen_x, sample.screen_y);
     return false;
   }
 
@@ -1014,11 +1274,44 @@ class Win32TouchInputSink final : public TouchInputSink {
   bool pen_in_contact_{false};
   int pen_last_x_{0};
   int pen_last_y_{0};
+  void handle_signal_a_failure(DWORD err, bool has_point, int screen_x,
+                               int screen_y) {
+    if (uipi_.self_elevated || !uipi_.on_blocked ||
+        !is_uipi_access_error(err)) {
+      return;
+    }
+    const auto res = probe_target_window(has_point, screen_x, screen_y);
+    uipi_.on_blocked(res.process_name, monotonic_ms());
+  }
+
+  void maybe_probe_signal_b(bool has_point, int screen_x, int screen_y,
+                            bool injection_ok) {
+    if (uipi_.self_elevated || !uipi_.should_probe_target) {
+      return;
+    }
+    const std::int64_t now_ms = monotonic_ms();
+    if (!uipi_.should_probe_target(now_ms)) {
+      return;
+    }
+    const auto res = probe_target_window(has_point, screen_x, screen_y);
+    if (res.privilege == TargetWindowPrivilege::Elevated) {
+      if (uipi_.on_blocked) {
+        uipi_.on_blocked(res.process_name, now_ms);
+      }
+    } else if (res.privilege == TargetWindowPrivilege::Normal &&
+               injection_ok) {
+      if (uipi_.on_normal_input) {
+        uipi_.on_normal_input(now_ms);
+      }
+    }
+  }
+
   HANDLE touch_device_{nullptr};
   DesktopRect touch_virtual_bounds_{};
   bool touch_topology_dirty_{true};
   int touch_primary_id_{-1};
   std::map<int, TouchContactSample> prev_contacts_;
+  UipiSignalCallbacks uipi_;
 };
 
 #else
@@ -1092,6 +1385,12 @@ void InputInjector::set_target(InjectorTarget target) {
 void InputInjector::notify_display_topology_changed() {
   if (sink_ != nullptr) {
     sink_->notify_display_topology_changed();
+  }
+}
+
+void InputInjector::set_uipi_callbacks(UipiSignalCallbacks callbacks) {
+  if (sink_ != nullptr) {
+    sink_->set_uipi_callbacks(std::move(callbacks));
   }
 }
 

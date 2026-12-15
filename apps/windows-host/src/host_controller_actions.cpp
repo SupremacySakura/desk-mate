@@ -1,6 +1,7 @@
 #include "deskmate/windows/host_controller.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <chrono>
 #include <cstring>
@@ -8,6 +9,7 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#include <shellapi.h>  // must follow windows.h
 #endif
 
 namespace deskmate::windows {
@@ -1228,6 +1230,144 @@ void HostController::cleanup_legacy_update_files() {
   if (!summary.message.empty()) {
     append_log("[update] " + summary.message);
   }
+}
+
+bool is_current_process_elevated() noexcept {
+#ifdef _WIN32
+  HANDLE token = nullptr;
+  if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token) == FALSE) {
+    return false;
+  }
+  TOKEN_ELEVATION elevation{};
+  DWORD ret_len = 0;
+  const BOOL ok = GetTokenInformation(token, TokenElevation, &elevation,
+                                      sizeof(elevation), &ret_len);
+  CloseHandle(token);
+  return ok != FALSE && elevation.TokenIsElevated != 0;
+#else
+  return false;
+#endif
+}
+
+void HostController::dismiss_uipi_prompt() {
+  {
+    std::lock_guard ulock(uipi_mutex_);
+    uipi_guard_.dismiss();
+  }
+  std::lock_guard lock(mutex_);
+  if (!uipi_relaunch_in_progress_ && !elevated_restart_requested_) {
+    uipi_relaunch_message_.clear();
+    uipi_relaunch_message_until_ = {};
+  }
+}
+
+bool HostController::request_elevated_restart(std::string& message) {
+  if (is_elevated_) {
+    message = "当前已以管理员身份运行";
+    return false;
+  }
+  HostOptions opts;
+  {
+    std::lock_guard lock(mutex_);
+    if (uipi_relaunch_in_progress_ || elevated_restart_requested_) {
+      message = "正在请求以管理员身份重启…";
+      return false;
+    }
+    uipi_relaunch_in_progress_ = true;
+    uipi_relaunch_message_ = "正在请求管理员授权…";
+    uipi_relaunch_message_until_ = {};
+    opts = options_;
+  }
+
+#ifdef _WIN32
+  std::array<wchar_t, 1024> exe_buf{};
+  const DWORD exe_len =
+      GetModuleFileNameW(nullptr, exe_buf.data(),
+                         static_cast<DWORD>(exe_buf.size()));
+  if (exe_len == 0 || exe_len >= exe_buf.size()) {
+    const DWORD err = GetLastError();
+    message = "无法获取程序路径，提权重启失败（错误码 " +
+              std::to_string(err) + "）";
+    {
+      std::lock_guard lock(mutex_);
+      uipi_relaunch_in_progress_ = false;
+      uipi_relaunch_message_ = message;
+      uipi_relaunch_message_until_ =
+          std::chrono::steady_clock::now() + std::chrono::seconds(8);
+    }
+    append_log("[uipi] " + message);
+    return false;
+  }
+
+  std::wstring params = L"--wait-for-pid " +
+                        std::to_wstring(GetCurrentProcessId());
+  if (!opts.auto_match) {
+    params += L" --no-auto-match";
+  }
+  if (opts.headless) {
+    params += L" --headless";
+  }
+  if (opts.dry_run) {
+    params += L" --dry-run";
+  }
+  if (opts.size_explicit) {
+    params += L" --width " + std::to_wstring(opts.width) + L" --height " +
+              std::to_wstring(opts.height);
+  }
+  if (opts.refresh_hz_explicit) {
+    params += L" --fps " + std::to_wstring(opts.refresh_hz);
+  }
+  if (opts.codec_explicit) {
+    params += opts.hevc ? L" --codec hevc" : L" --codec h264";
+  }
+
+  SHELLEXECUTEINFOW sei{};
+  sei.cbSize = sizeof(sei);
+  sei.fMask = SEE_MASK_NOASYNC;
+  sei.lpVerb = L"runas";
+  sei.lpFile = exe_buf.data();
+  sei.lpParameters = params.c_str();
+  sei.nShow = SW_SHOWNORMAL;
+
+  if (ShellExecuteExW(&sei) == FALSE) {
+    const DWORD err = GetLastError();
+    if (err == ERROR_CANCELLED) {
+      message = "已取消管理员授权，当前继续以普通权限运行";
+    } else {
+      message = "无法以管理员身份重启（错误码 " + std::to_string(err) + "）";
+    }
+    {
+      std::lock_guard lock(mutex_);
+      uipi_relaunch_in_progress_ = false;
+      uipi_relaunch_message_ = message;
+      uipi_relaunch_message_until_ =
+          std::chrono::steady_clock::now() + std::chrono::seconds(8);
+    }
+    append_log("[uipi] " + message);
+    return false;
+  }
+
+  message = "正在以管理员身份重启桌伴副屏…";
+  {
+    std::lock_guard lock(mutex_);
+    elevated_restart_requested_ = true;
+    uipi_relaunch_message_ = message;
+    uipi_relaunch_message_until_ = {};
+  }
+  append_log("[uipi] 已拉起管理员实例，正在优雅退出旧进程并交接 USB 与虚拟屏");
+  return true;
+#else
+  (void)opts;
+  message = "当前平台不支持 Windows UAC 提权重启";
+  {
+    std::lock_guard lock(mutex_);
+    uipi_relaunch_in_progress_ = false;
+    uipi_relaunch_message_ = message;
+    uipi_relaunch_message_until_ =
+        std::chrono::steady_clock::now() + std::chrono::seconds(8);
+  }
+  return false;
+#endif
 }
 
 void HostController::refresh_devices() {

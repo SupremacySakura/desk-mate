@@ -321,6 +321,14 @@ struct HostUiState {
   bool fault_is_warning{false};
   std::string fault_summary;
   UpdateUiState update;
+  bool is_elevated{false};
+  bool uipi_prompt_visible{false};
+  std::string uipi_prompt_title;
+  std::string uipi_prompt_detail;
+  std::string uipi_target_name;
+  bool uipi_relaunch_in_progress{false};
+  std::string uipi_relaunch_message;
+  bool elevated_restart_requested{false};
   std::string diagnostic;
   std::vector<std::string> recent_logs;
 };

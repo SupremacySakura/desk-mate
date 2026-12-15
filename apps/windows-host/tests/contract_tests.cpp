@@ -14,6 +14,7 @@
 #include "deskmate/windows/input_injector.hpp"
 #include "deskmate/windows/trackpad_engine.hpp"
 #include "deskmate/windows/libusb_aoa.hpp"
+#include "deskmate/windows/uipi_guard.hpp"
 #include "deskmate/windows/updater.hpp"
 #include "deskmate/windows/usb_onboarding.hpp"
 #include "deskmate/windows/virtual_display.hpp"
@@ -4704,6 +4705,106 @@ void test_windows_plan_synthetic_touch_frame_negative_coords_and_primary() {
   CHECK(primary_id == -1);
 }
 
+void test_windows_uipi_prompt_state_and_shell_class_filter() {
+  using namespace deskmate::windows;
+
+  // 1. Elevated process never probes or activates prompt.
+  {
+    UipiPromptState guard;
+    guard.set_self_elevated(true);
+    CHECK(guard.self_elevated());
+    CHECK(!guard.should_probe_target(1000));
+    CHECK(!guard.report_blocked("Photoshop.exe", 1000));
+    CHECK(!guard.active());
+    const auto v = guard.view();
+    CHECK(!v.visible);
+  }
+
+  // 2. Named target vs empty target title/detail text.
+  {
+    UipiPromptState guard;
+    CHECK(!guard.self_elevated());
+    CHECK(guard.report_blocked("Photoshop.exe", 1000));
+    CHECK(guard.active());
+    auto v = guard.view();
+    CHECK(v.visible);
+    CHECK(v.target_name == "Photoshop.exe");
+    CHECK(v.title.find("Photoshop.exe") != std::string::npos);
+    CHECK(v.detail.find("UIPI") != std::string::npos);
+
+    guard.reset_session();
+    CHECK(!guard.active());
+    CHECK(guard.report_blocked("", 2000));
+    v = guard.view();
+    CHECK(v.visible);
+    CHECK(v.target_name.empty());
+    CHECK(v.title == "检测到管理员权限窗口拦截触控 / 键鼠输入");
+  }
+
+  // 3. dismiss() suppresses same target (case-insensitive) until a different
+  //    elevated target appears or reset_session() is called.
+  {
+    UipiPromptState guard;
+    CHECK(guard.report_blocked("Photoshop.exe", 1000));
+    guard.dismiss();
+    CHECK(!guard.active());
+    CHECK(!guard.view().visible);
+
+    // Same process (different casing) stays suppressed.
+    CHECK(!guard.report_blocked("photoshop.EXE", 2000));
+    CHECK(!guard.active());
+
+    // Switching to another elevated process re-activates prompt.
+    CHECK(guard.report_blocked("Taskmgr.exe", 3000));
+    CHECK(guard.active());
+    CHECK(guard.view().target_name == "Taskmgr.exe");
+
+    // reset_session() clears dismissed set so Photoshop.exe can prompt again.
+    guard.reset_session();
+    CHECK(guard.report_blocked("Photoshop.exe", 4000));
+    CHECK(guard.active());
+  }
+
+  // 4. Auto-expiration (> 15000 ms) and report_normal_input() immediate clear.
+  {
+    UipiPromptState guard;
+    CHECK(guard.report_blocked("Krita.exe", 10'000));
+    guard.tick(24'999);
+    CHECK(guard.active());
+    guard.tick(25'000);
+    CHECK(!guard.active());
+    CHECK(!guard.view().visible);
+
+    CHECK(guard.report_blocked("Krita.exe", 30'000));
+    CHECK(guard.active());
+    guard.report_normal_input(30'500);
+    CHECK(!guard.active());
+    CHECK(!guard.view().visible);
+  }
+
+  // 5. Probe throttling (< 500 ms skipped, >= 500 ms allowed).
+  {
+    UipiPromptState guard;
+    CHECK(guard.should_probe_target(1000));
+    CHECK(!guard.should_probe_target(1000));
+    CHECK(!guard.should_probe_target(1499));
+    CHECK(guard.should_probe_target(1500));
+    CHECK(!guard.should_probe_target(1999));
+    CHECK(guard.should_probe_target(2000));
+  }
+
+  // 6. Harmless shell window class filter (case-insensitive).
+  CHECK(is_harmless_shell_window_class("Progman"));
+  CHECK(is_harmless_shell_window_class("progman"));
+  CHECK(is_harmless_shell_window_class("WorkerW"));
+  CHECK(is_harmless_shell_window_class("Shell_TrayWnd"));
+  CHECK(is_harmless_shell_window_class("SHELL_SECONDARYTRAYWND"));
+  CHECK(is_harmless_shell_window_class("NotifyIconOverflowWindow"));
+  CHECK(!is_harmless_shell_window_class("Photoshop"));
+  CHECK(!is_harmless_shell_window_class("TaskManagerWindow"));
+  CHECK(!is_harmless_shell_window_class(""));
+}
+
 }  // namespace
 
 int main() {
@@ -4763,6 +4864,7 @@ int main() {
   test_windows_game_touch_mode_full_lifecycle();
   test_windows_virtual_trackpad_offscreen_cursor_recenter();
   test_windows_plan_synthetic_touch_frame_negative_coords_and_primary();
+  test_windows_uipi_prompt_state_and_shell_class_filter();
   if (failures != 0) {
     return 1;
   }

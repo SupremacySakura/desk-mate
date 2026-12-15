@@ -932,6 +932,62 @@ float StudioWindowController::draw_home_canvas_pane(const RenderTarget& t,
     y += card_h + 12.0F;
   }
 
+  // UIPI Elevated Window Callout (shown when non-elevated host is streaming
+  // and input to an elevated target window was blocked)
+  if (state_.service_running && !state_.active_sessions.empty() &&
+      !state_.is_elevated && state_.uipi_prompt_visible) {
+    const std::string& title =
+        state_.uipi_prompt_title.empty()
+            ? std::string("检测到管理员权限窗口拦截触控 / 键鼠输入")
+            : state_.uipi_prompt_title;
+    const std::string& detail =
+        !state_.uipi_relaunch_message.empty()
+            ? state_.uipi_relaunch_message
+            : state_.uipi_prompt_detail;
+    const float btn_reserve = 206.0F;
+    const float detail_h = std::max(
+        22.0F,
+        std::ceil(res_.measure(detail, f_ui_11_.Get(),
+                               std::max(160.0F, w - btn_reserve - 16.0F))
+                      .height));
+    const float card_h = std::max(64.0F, 36.0F + detail_h);
+    const D2D1_RECT_F uc = D2D1::RectF(x, y, x + w, y + card_h);
+    t.fill_round(uc, 18.0F, p.warning_wash);
+    t.draw_text(title,
+                D2D1::RectF(x + 16.0F, y + 10.0F, x + w - btn_reserve,
+                            y + 28.0F),
+                f_ui_12_b_.Get(), p.ink, DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_NEAR, true);
+    t.draw_text(detail,
+                D2D1::RectF(x + 16.0F, y + 30.0F, x + w - btn_reserve,
+                            y + card_h - 8.0F),
+                f_ui_11_.Get(), p.ink_secondary);
+    const float btn_y = y + (card_h - 30.0F) * 0.5F;
+    draw_secondary_button(t, x + w - 194.0F, btn_y, "忽略", f_ui_11_.Get(),
+                          [this] {
+                            controller_.dismiss_uipi_prompt();
+                            refresh_now();
+                          },
+                          58.0F);
+    const bool busy =
+        state_.uipi_relaunch_in_progress || state_.elevated_restart_requested;
+    draw_primary_button(
+        t, x + w - 128.0F, btn_y - 1.0F,
+        busy ? "请求中…" : "以管理员重启", f_ui_11_b_.Get(),
+        [this] {
+          if (!state_.uipi_relaunch_in_progress &&
+              !state_.elevated_restart_requested) {
+            HostController* ctrl = &controller_;
+            std::thread([ctrl] {
+              std::string msg;
+              (void)ctrl->request_elevated_restart(msg);
+            }).detach();
+          }
+        },
+        112.0F);
+    y += card_h + 12.0F;
+  }
+
   // Update Banner (when update is available / in progress)
   {
     const auto& u = state_.update;

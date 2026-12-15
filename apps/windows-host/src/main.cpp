@@ -52,6 +52,8 @@ deskmate::windows::HostOptions parse_options(int argc, char** argv,
       cleanup_old_path = argv[++index];
     } else if (arg == "--cleanup-pid" && index + 1 < argc) {
       cleanup_pid = static_cast<std::uint32_t>(std::stoul(argv[++index]));
+    } else if (arg == "--wait-for-pid" && index + 1 < argc) {
+      ++index;
     } else if (arg == "--help" || arg == "-h") {
       show_help = true;
     }
@@ -106,6 +108,23 @@ int run_deskmate_host(int argc, char** argv) {
     }
     return 0;
   }
+
+#ifdef _WIN32
+  for (int index = 1; index + 1 < argc; ++index) {
+    if (std::string(argv[index]) == "--wait-for-pid") {
+      const unsigned long wait_pid = std::strtoul(argv[index + 1], nullptr, 10);
+      if (wait_pid != 0 && wait_pid != GetCurrentProcessId()) {
+        HANDLE prev = OpenProcess(SYNCHRONIZE, FALSE,
+                                  static_cast<DWORD>(wait_pid));
+        if (prev != nullptr) {
+          (void)WaitForSingleObject(prev, 8000U);
+          CloseHandle(prev);
+        }
+      }
+      break;
+    }
+  }
+#endif
 
   deskmate::windows::HostController controller(options);
   controller.start();

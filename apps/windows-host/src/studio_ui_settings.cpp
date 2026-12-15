@@ -862,7 +862,7 @@ float StudioWindowController::draw_settings_system(const RenderTarget& t,
                                                    float x, float y, float w) {
   const ThemePalette& p = *t.theme;
   const float top = y;
-  const float card_h = 364.0F;
+  const float card_h = 416.0F;
   t.fill_round(D2D1::RectF(x, top, x + w, top + card_h), 18.0F, p.surface);
   auto sys_row = [&](int idx, const char* title, const char* badge, Tone tone,
                      const std::string& detail, const char* btn_label,
@@ -1052,6 +1052,34 @@ float StudioWindowController::draw_settings_system(const RenderTarget& t,
               : std::function<void()>([this] {
                   controller_.refresh_virtual_mic_driver();
                   refresh_now();
+                }));
+
+  const bool relaunch_busy =
+      state_.uipi_relaunch_in_progress || state_.elevated_restart_requested;
+  const std::string priv_detail =
+      state_.is_elevated
+          ? std::string("已具备管理员权限，可正常操作提权运行的绘图软件与系统窗口")
+          : (!state_.uipi_relaunch_message.empty()
+                 ? state_.uipi_relaunch_message
+                 : std::string("默认以普通权限运行；若需向管理员窗口注入手写笔或触控，可点击提权重启"));
+  sys_row(7, "运行权限",
+          state_.is_elevated ? "管理员权限" : "标准权限",
+          state_.is_elevated ? Tone::Positive : Tone::Neutral,
+          priv_detail,
+          state_.is_elevated
+              ? nullptr
+              : (relaunch_busy ? "请求中…" : "以管理员重启"),
+          state_.is_elevated
+              ? std::function<void()>{}
+              : std::function<void()>([this] {
+                  if (!state_.uipi_relaunch_in_progress &&
+                      !state_.elevated_restart_requested) {
+                    HostController* ctrl = &controller_;
+                    std::thread([ctrl] {
+                      std::string msg;
+                      (void)ctrl->request_elevated_restart(msg);
+                    }).detach();
+                  }
                 }));
 
   t.stroke_round(D2D1::RectF(x, top, x + w, top + card_h), 18.0F, p.hairline,

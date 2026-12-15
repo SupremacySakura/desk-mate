@@ -409,6 +409,36 @@ void HostController::discovery_loop() {
 
             ch->injector = std::make_unique<InputInjector>(
                 InjectorTarget{}, nullptr, touch_mode_);
+            UipiSignalCallbacks uipi_cb;
+            uipi_cb.self_elevated = is_elevated_;
+            uipi_cb.should_probe_target = [this](std::int64_t now_ms) {
+              std::lock_guard ulock(uipi_mutex_);
+              return uipi_guard_.should_probe_target(now_ms);
+            };
+            uipi_cb.on_blocked = [this](const std::string& target_name,
+                                        std::int64_t now_ms) {
+              bool newly_shown = false;
+              {
+                std::lock_guard ulock(uipi_mutex_);
+                const bool was_active = uipi_guard_.active();
+                const std::string prev_target = uipi_guard_.blocked_target();
+                if (uipi_guard_.report_blocked(target_name, now_ms)) {
+                  newly_shown = !was_active || prev_target != target_name;
+                }
+              }
+              if (newly_shown) {
+                append_log(
+                    target_name.empty()
+                        ? "[uipi] 检测到管理员权限窗口拦截输入"
+                        : ("[uipi] 检测到管理员窗口「" + target_name +
+                           "」拦截输入"));
+              }
+            };
+            uipi_cb.on_normal_input = [this](std::int64_t now_ms) {
+              std::lock_guard ulock(uipi_mutex_);
+              (void)uipi_guard_.report_normal_input(now_ms);
+            };
+            ch->injector->set_uipi_callbacks(std::move(uipi_cb));
             const bool stylus_pen_ok = ch->injector->pen_injection_available();
             if (!stylus_pen_ok) {
               append_log("[link " + std::to_string(ch->link_id) +
