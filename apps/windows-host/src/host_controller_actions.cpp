@@ -9,6 +9,7 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#include <objbase.h>
 #include <shellapi.h>  // must follow windows.h
 #endif
 
@@ -24,6 +25,96 @@ std::uint64_t monotonic_clipboard_now_ms() noexcept {
       std::chrono::duration_cast<std::chrono::milliseconds>(
           std::chrono::steady_clock::now().time_since_epoch())
           .count());
+}
+
+#ifdef _WIN32
+class ScopedStaCom {
+ public:
+  ScopedStaCom() noexcept {
+    const HRESULT hr = CoInitializeEx(
+        nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    should_uninit_ = SUCCEEDED(hr);
+  }
+  ~ScopedStaCom() {
+    if (should_uninit_) {
+      CoUninitialize();
+    }
+  }
+  ScopedStaCom(const ScopedStaCom&) = delete;
+  ScopedStaCom& operator=(const ScopedStaCom&) = delete;
+
+ private:
+  bool should_uninit_{false};
+};
+#endif
+
+struct ElevatedLaunchResult {
+  bool ok{false};
+  std::string message;
+  std::string log_line;
+};
+
+ElevatedLaunchResult launch_elevated_instance(const HostOptions& opts) {
+#ifdef _WIN32
+  ScopedStaCom com_guard;
+
+  std::array<wchar_t, 1024> exe_buf{};
+  const DWORD exe_len = GetModuleFileNameW(
+      nullptr, exe_buf.data(), static_cast<DWORD>(exe_buf.size()));
+  if (exe_len == 0 || exe_len >= exe_buf.size()) {
+    const DWORD err = GetLastError();
+    const std::string msg =
+        "无法获取程序路径，提权重启失败（错误码 " + std::to_string(err) + "）";
+    return {false, msg, "[uipi] " + msg};
+  }
+
+  std::wstring params =
+      L"--wait-for-pid " + std::to_wstring(GetCurrentProcessId());
+  if (!opts.auto_match) {
+    params += L" --no-auto-match";
+  }
+  if (opts.headless) {
+    params += L" --headless";
+  }
+  if (opts.dry_run) {
+    params += L" --dry-run";
+  }
+  if (opts.size_explicit) {
+    params += L" --width " + std::to_wstring(opts.width) + L" --height " +
+              std::to_wstring(opts.height);
+  }
+  if (opts.refresh_hz_explicit) {
+    params += L" --fps " + std::to_wstring(opts.refresh_hz);
+  }
+  if (opts.codec_explicit) {
+    params += opts.hevc ? L" --codec hevc" : L" --codec h264";
+  }
+
+  SHELLEXECUTEINFOW sei{};
+  sei.cbSize = sizeof(sei);
+  sei.fMask = SEE_MASK_NOASYNC;
+  sei.lpVerb = L"runas";
+  sei.lpFile = exe_buf.data();
+  sei.lpParameters = params.c_str();
+  sei.nShow = SW_SHOWNORMAL;
+
+  if (ShellExecuteExW(&sei) == FALSE) {
+    const DWORD err = GetLastError();
+    std::string msg;
+    if (err == ERROR_CANCELLED) {
+      msg = "已取消管理员授权，当前继续以普通权限运行";
+    } else {
+      msg = "无法以管理员身份重启（错误码 " + std::to_string(err) + "）";
+    }
+    return {false, msg, "[uipi] " + msg};
+  }
+
+  return {true, "正在以管理员身份重启桌伴副屏…",
+          "[uipi] 已拉起管理员实例，正在优雅退出旧进程并交接 USB 与虚拟屏"};
+#else
+  (void)opts;
+  return {false, "当前平台不支持 Windows UAC 提权重启", {}};
+#endif
 }
 
 }  // namespace
@@ -1261,6 +1352,54 @@ void HostController::dismiss_uipi_prompt() {
   }
 }
 
+bool HostController::trigger_elevated_restart() {
+  if (is_elevated_) {
+    return false;
+  }
+  HostOptions opts;
+  std::shared_ptr<RelaunchLifecycle> lifecycle;
+  {
+    std::lock_guard lock(mutex_);
+    if (uipi_relaunch_in_progress_ || elevated_restart_requested_) {
+      return false;
+    }
+    uipi_relaunch_in_progress_ = true;
+    uipi_relaunch_message_ = "正在请求管理员权限…";
+    uipi_relaunch_message_until_ = {};
+    opts = options_;
+    lifecycle = relaunch_lifecycle_;
+  }
+  if (lifecycle == nullptr) {
+    return false;
+  }
+
+  std::thread([lifecycle = std::move(lifecycle), opts]() {
+    const ElevatedLaunchResult res = launch_elevated_instance(opts);
+    std::lock_guard life_lock(lifecycle->mutex);
+    if (!lifecycle->alive || lifecycle->owner == nullptr) {
+      return;
+    }
+    HostController* owner = lifecycle->owner;
+    {
+      std::lock_guard lock(owner->mutex_);
+      if (res.ok) {
+        owner->elevated_restart_requested_ = true;
+        owner->uipi_relaunch_message_ = res.message;
+        owner->uipi_relaunch_message_until_ = {};
+      } else {
+        owner->uipi_relaunch_in_progress_ = false;
+        owner->uipi_relaunch_message_ = res.message;
+        owner->uipi_relaunch_message_until_ =
+            std::chrono::steady_clock::now() + std::chrono::seconds(8);
+      }
+    }
+    if (!res.log_line.empty()) {
+      owner->append_log(res.log_line);
+    }
+  }).detach();
+  return true;
+}
+
 bool HostController::request_elevated_restart(std::string& message) {
   if (is_elevated_) {
     message = "当前已以管理员身份运行";
@@ -1274,100 +1413,30 @@ bool HostController::request_elevated_restart(std::string& message) {
       return false;
     }
     uipi_relaunch_in_progress_ = true;
-    uipi_relaunch_message_ = "正在请求管理员授权…";
+    uipi_relaunch_message_ = "正在请求管理员权限…";
     uipi_relaunch_message_until_ = {};
     opts = options_;
   }
 
-#ifdef _WIN32
-  std::array<wchar_t, 1024> exe_buf{};
-  const DWORD exe_len =
-      GetModuleFileNameW(nullptr, exe_buf.data(),
-                         static_cast<DWORD>(exe_buf.size()));
-  if (exe_len == 0 || exe_len >= exe_buf.size()) {
-    const DWORD err = GetLastError();
-    message = "无法获取程序路径，提权重启失败（错误码 " +
-              std::to_string(err) + "）";
-    {
-      std::lock_guard lock(mutex_);
-      uipi_relaunch_in_progress_ = false;
+  const ElevatedLaunchResult res = launch_elevated_instance(opts);
+  message = res.message;
+  {
+    std::lock_guard lock(mutex_);
+    if (res.ok) {
+      elevated_restart_requested_ = true;
       uipi_relaunch_message_ = message;
-      uipi_relaunch_message_until_ =
-          std::chrono::steady_clock::now() + std::chrono::seconds(8);
-    }
-    append_log("[uipi] " + message);
-    return false;
-  }
-
-  std::wstring params = L"--wait-for-pid " +
-                        std::to_wstring(GetCurrentProcessId());
-  if (!opts.auto_match) {
-    params += L" --no-auto-match";
-  }
-  if (opts.headless) {
-    params += L" --headless";
-  }
-  if (opts.dry_run) {
-    params += L" --dry-run";
-  }
-  if (opts.size_explicit) {
-    params += L" --width " + std::to_wstring(opts.width) + L" --height " +
-              std::to_wstring(opts.height);
-  }
-  if (opts.refresh_hz_explicit) {
-    params += L" --fps " + std::to_wstring(opts.refresh_hz);
-  }
-  if (opts.codec_explicit) {
-    params += opts.hevc ? L" --codec hevc" : L" --codec h264";
-  }
-
-  SHELLEXECUTEINFOW sei{};
-  sei.cbSize = sizeof(sei);
-  sei.fMask = SEE_MASK_NOASYNC;
-  sei.lpVerb = L"runas";
-  sei.lpFile = exe_buf.data();
-  sei.lpParameters = params.c_str();
-  sei.nShow = SW_SHOWNORMAL;
-
-  if (ShellExecuteExW(&sei) == FALSE) {
-    const DWORD err = GetLastError();
-    if (err == ERROR_CANCELLED) {
-      message = "已取消管理员授权，当前继续以普通权限运行";
+      uipi_relaunch_message_until_ = {};
     } else {
-      message = "无法以管理员身份重启（错误码 " + std::to_string(err) + "）";
-    }
-    {
-      std::lock_guard lock(mutex_);
       uipi_relaunch_in_progress_ = false;
       uipi_relaunch_message_ = message;
       uipi_relaunch_message_until_ =
           std::chrono::steady_clock::now() + std::chrono::seconds(8);
     }
-    append_log("[uipi] " + message);
-    return false;
   }
-
-  message = "正在以管理员身份重启桌伴副屏…";
-  {
-    std::lock_guard lock(mutex_);
-    elevated_restart_requested_ = true;
-    uipi_relaunch_message_ = message;
-    uipi_relaunch_message_until_ = {};
+  if (!res.log_line.empty()) {
+    append_log(res.log_line);
   }
-  append_log("[uipi] 已拉起管理员实例，正在优雅退出旧进程并交接 USB 与虚拟屏");
-  return true;
-#else
-  (void)opts;
-  message = "当前平台不支持 Windows UAC 提权重启";
-  {
-    std::lock_guard lock(mutex_);
-    uipi_relaunch_in_progress_ = false;
-    uipi_relaunch_message_ = message;
-    uipi_relaunch_message_until_ =
-        std::chrono::steady_clock::now() + std::chrono::seconds(8);
-  }
-  return false;
-#endif
+  return res.ok;
 }
 
 void HostController::refresh_devices() {

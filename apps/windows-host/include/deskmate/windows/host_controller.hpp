@@ -116,6 +116,7 @@ class HostController {
   void cleanup_legacy_update_files();
 
   void dismiss_uipi_prompt();
+  bool trigger_elevated_restart();
   bool request_elevated_restart(std::string& message);
 
   [[nodiscard]] HostUiState snapshot_ui_state();
@@ -352,6 +353,12 @@ class HostController {
   std::string suspected_non_aoa_label_;
   [[maybe_unused]] bool power_boost_active_{false};
 
+  struct RelaunchLifecycle {
+    std::mutex mutex;
+    bool alive{true};
+    HostController* owner{nullptr};
+  };
+
   bool is_elevated_{false};
   mutable std::mutex uipi_mutex_;
   UipiPromptState uipi_guard_;
@@ -359,6 +366,7 @@ class HostController {
   std::string uipi_relaunch_message_;
   std::chrono::steady_clock::time_point uipi_relaunch_message_until_{};
   bool elevated_restart_requested_{false};
+  std::shared_ptr<RelaunchLifecycle> relaunch_lifecycle_;
 
   mutable std::mutex log_mutex_;
   std::deque<std::string> logs_;

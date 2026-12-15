@@ -4,6 +4,8 @@
 #include "deskmate/windows/uipi_guard.hpp"
 
 #include <algorithm>
+#include <array>
+#include <string_view>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -1280,8 +1282,36 @@ class Win32TouchInputSink final : public TouchInputSink {
         !is_uipi_access_error(err)) {
       return;
     }
+    HDESK input_desk = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS);
+    if (input_desk == nullptr) {
+      if (GetLastError() == ERROR_ACCESS_DENIED) {
+        return;
+      }
+    } else {
+      CloseDesktop(input_desk);
+    }
+
     const auto res = probe_target_window(has_point, screen_x, screen_y);
-    uipi_.on_blocked(res.process_name, monotonic_ms());
+    if (res.privilege == TargetWindowPrivilege::Elevated) {
+      uipi_.on_blocked(res.process_name, monotonic_ms());
+      return;
+    }
+
+    TargetWindowProbeResult fg{};
+    if (has_point) {
+      fg = probe_window_privilege(GetForegroundWindow());
+      if (fg.privilege == TargetWindowPrivilege::Elevated) {
+        uipi_.on_blocked(fg.process_name, monotonic_ms());
+        return;
+      }
+    }
+
+    if (res.privilege == TargetWindowPrivilege::Normal ||
+        (has_point && fg.privilege == TargetWindowPrivilege::Normal)) {
+      return;
+    }
+
+    uipi_.on_blocked({}, monotonic_ms());
   }
 
   void maybe_probe_signal_b(bool has_point, int screen_x, int screen_y,

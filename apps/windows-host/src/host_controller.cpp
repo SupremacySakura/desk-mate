@@ -107,6 +107,8 @@ HostController::HostController(HostOptions options, std::string settings_path)
   native_touch_available_ = probe_sink && probe_sink->native_touch_available();
   is_elevated_ = is_current_process_elevated();
   uipi_guard_.set_self_elevated(is_elevated_);
+  relaunch_lifecycle_ = std::make_shared<RelaunchLifecycle>();
+  relaunch_lifecycle_->owner = this;
 
   startup_status_ = startup_manager_.current_status();
   {
@@ -169,6 +171,11 @@ void HostController::start() {
 }
 
 void HostController::stop() {
+  if (relaunch_lifecycle_ != nullptr) {
+    std::lock_guard life_lock(relaunch_lifecycle_->mutex);
+    relaunch_lifecycle_->alive = false;
+    relaunch_lifecycle_->owner = nullptr;
+  }
   {
     std::lock_guard lock(mutex_);
     if (!started_) {

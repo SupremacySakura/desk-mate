@@ -1072,13 +1072,8 @@ float StudioWindowController::draw_settings_system(const RenderTarget& t,
           state_.is_elevated
               ? std::function<void()>{}
               : std::function<void()>([this] {
-                  if (!state_.uipi_relaunch_in_progress &&
-                      !state_.elevated_restart_requested) {
-                    HostController* ctrl = &controller_;
-                    std::thread([ctrl] {
-                      std::string msg;
-                      (void)ctrl->request_elevated_restart(msg);
-                    }).detach();
+                  if (controller_.trigger_elevated_restart()) {
+                    refresh_now();
                   }
                 }));
 

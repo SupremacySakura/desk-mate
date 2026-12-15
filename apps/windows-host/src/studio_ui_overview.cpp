@@ -950,7 +950,7 @@ float StudioWindowController::draw_home_canvas_pane(const RenderTarget& t,
         std::ceil(res_.measure(detail, f_ui_11_.Get(),
                                std::max(160.0F, w - btn_reserve - 16.0F))
                       .height));
-    const float card_h = std::max(64.0F, 36.0F + detail_h);
+    const float card_h = std::max(64.0F, 38.0F + detail_h);
     const D2D1_RECT_F uc = D2D1::RectF(x, y, x + w, y + card_h);
     t.fill_round(uc, 18.0F, p.warning_wash);
     t.draw_text(title,
@@ -975,13 +975,8 @@ float StudioWindowController::draw_home_canvas_pane(const RenderTarget& t,
         t, x + w - 128.0F, btn_y - 1.0F,
         busy ? "请求中…" : "以管理员重启", f_ui_11_b_.Get(),
         [this] {
-          if (!state_.uipi_relaunch_in_progress &&
-              !state_.elevated_restart_requested) {
-            HostController* ctrl = &controller_;
-            std::thread([ctrl] {
-              std::string msg;
-              (void)ctrl->request_elevated_restart(msg);
-            }).detach();
+          if (controller_.trigger_elevated_restart()) {
+            refresh_now();
           }
         },
         112.0F);

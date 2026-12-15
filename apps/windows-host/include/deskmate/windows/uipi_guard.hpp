@@ -80,16 +80,21 @@ class UipiPromptState {
  public:
   static constexpr std::int64_t kDefaultProbeIntervalMs = 500;
   static constexpr std::int64_t kDefaultAutoExpireMs = 15000;
+  static constexpr std::int64_t kDefaultNormalInputGraceMs = 4000;
 
   explicit UipiPromptState(
       bool self_elevated = false,
       std::int64_t probe_interval_ms = kDefaultProbeIntervalMs,
-      std::int64_t auto_expire_ms = kDefaultAutoExpireMs) noexcept
+      std::int64_t auto_expire_ms = kDefaultAutoExpireMs,
+      std::int64_t normal_input_grace_ms = kDefaultNormalInputGraceMs) noexcept
       : self_elevated_(self_elevated),
         probe_interval_ms_(probe_interval_ms > 0 ? probe_interval_ms
                                                  : kDefaultProbeIntervalMs),
         auto_expire_ms_(auto_expire_ms > 0 ? auto_expire_ms
-                                           : kDefaultAutoExpireMs) {}
+                                           : kDefaultAutoExpireMs),
+        normal_input_grace_ms_(normal_input_grace_ms >= 0
+                                   ? normal_input_grace_ms
+                                   : kDefaultNormalInputGraceMs) {}
 
   void set_self_elevated(bool elevated) noexcept {
     self_elevated_ = elevated;
@@ -130,8 +135,11 @@ class UipiPromptState {
   }
 
   bool report_normal_input(std::int64_t now_ms) noexcept {
-    (void)now_ms;
     if (!active_) {
+      return false;
+    }
+    if (now_ms < last_blocked_ms_ ||
+        (now_ms - last_blocked_ms_) < normal_input_grace_ms_) {
       return false;
     }
     active_ = false;
@@ -201,6 +209,7 @@ class UipiPromptState {
   bool self_elevated_{false};
   std::int64_t probe_interval_ms_{kDefaultProbeIntervalMs};
   std::int64_t auto_expire_ms_{kDefaultAutoExpireMs};
+  std::int64_t normal_input_grace_ms_{kDefaultNormalInputGraceMs};
   bool active_{false};
   std::string target_name_;
   std::int64_t last_blocked_ms_{0};

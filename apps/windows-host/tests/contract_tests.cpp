@@ -4765,7 +4765,7 @@ void test_windows_uipi_prompt_state_and_shell_class_filter() {
     CHECK(guard.active());
   }
 
-  // 4. Auto-expiration (> 15000 ms) and report_normal_input() immediate clear.
+  // 4. Auto-expiration (> 15000 ms) and report_normal_input() dwell grace period (4000 ms).
   {
     UipiPromptState guard;
     CHECK(guard.report_blocked("Krita.exe", 10'000));
@@ -4777,9 +4777,29 @@ void test_windows_uipi_prompt_state_and_shell_class_filter() {
 
     CHECK(guard.report_blocked("Krita.exe", 30'000));
     CHECK(guard.active());
-    guard.report_normal_input(30'500);
+    // Within 4000 ms grace period: normal input must NOT hide the banner.
+    CHECK(!guard.report_normal_input(30'500));
+    CHECK(guard.active());
+    CHECK(!guard.report_normal_input(33'999));
+    CHECK(guard.active());
+    // Re-blocking refreshes last_blocked_ms_ and extends the grace window.
+    CHECK(guard.report_blocked("Krita.exe", 33'500));
+    CHECK(!guard.report_normal_input(37'499));
+    CHECK(guard.active());
+    // Once >= 4000 ms after last_blocked_ms_, normal input hides the banner.
+    CHECK(guard.report_normal_input(37'500));
     CHECK(!guard.active());
     CHECK(!guard.view().visible);
+    // Subsequent normal input when inactive is a no-op.
+    CHECK(!guard.report_normal_input(38'000));
+
+    // Custom grace period (e.g. 1000 ms) is respected.
+    UipiPromptState short_grace(false, 500, 15'000, 1'000);
+    CHECK(short_grace.report_blocked("Taskmgr.exe", 50'000));
+    CHECK(!short_grace.report_normal_input(50'999));
+    CHECK(short_grace.active());
+    CHECK(short_grace.report_normal_input(51'000));
+    CHECK(!short_grace.active());
   }
 
   // 5. Probe throttling (< 500 ms skipped, >= 500 ms allowed).
