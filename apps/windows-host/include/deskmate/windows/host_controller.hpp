@@ -13,6 +13,7 @@
 #include "deskmate/windows/updater.hpp"
 #include "deskmate/windows/virtual_display.hpp"
 #include "deskmate/windows/virtual_mic.hpp"
+#include "deskmate/windows/window_snapback.hpp"
 
 #include <atomic>
 #include <condition_variable>
@@ -69,6 +70,7 @@ class HostController {
   void refresh_virtual_mic_driver();
   void set_touch_input_mode(TouchInputMode mode);
   void set_auto_virtual_display(bool enabled);
+  void set_window_snapback_enabled(bool enabled);
   void choose_monitor(std::uintptr_t handle);
   void set_default_position(DisplayPosition pos);
   void set_default_virtual_scale_percent(int scale_percent);
@@ -156,6 +158,7 @@ class HostController {
     std::uint32_t monitor_target_id{};
     bool owns_virtual_display{false};
     bool dpi_scale_applied{false};
+    bool snapback_restored_for_display{false};
     bool awaiting_client_hello_active{false};
     std::chrono::steady_clock::time_point awaiting_client_hello_since{};
     deskmate::protocol::WorkMode capture_work_mode{
@@ -246,6 +249,8 @@ class HostController {
   void update_power_assertion();
   void wake_channel(const std::shared_ptr<LinkChannel>& ch);
   static void signal_channel(const std::shared_ptr<LinkChannel>& ch);
+  void capture_snapback_before_destroy_unlocked(
+      const std::shared_ptr<LinkChannel>& ch);
   void show_clipboard_toast(std::string text, bool is_warning = false);
   void append_log(const std::string& line);
   std::string build_diagnostic_locked() const;
@@ -260,6 +265,7 @@ class HostController {
 
   std::unique_ptr<LibusbAoaDiscovery> discovery_;
   VirtualDisplayManager vdd_;
+  WindowSnapbackManager window_snapback_;
   UpdateManager updater_;
   std::thread discovery_thread_;
   std::mutex discovery_mutex_;
@@ -295,6 +301,7 @@ class HostController {
   std::atomic<TouchInputMode> touch_mode_atomic_{
       TouchInputMode::CompatibleGestures};
   bool auto_virtual_display_{true};
+  bool window_snapback_enabled_{true};
   DisplayPosition default_position_{DisplayPosition::Right};
   int default_virtual_scale_percent_{0};
   bool auto_start_service_{true};

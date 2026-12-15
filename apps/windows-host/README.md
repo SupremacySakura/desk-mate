@@ -98,7 +98,7 @@ Windows 工作台使用 `shared/icons/svg/` 的 Quiet Glyph 设计源，但远�
 bash apps/common/tests/run_platform_tests.sh
 ```
 
-其中 `aoa-session-tests` 验证多设备隔离、每链路视频路由、12 KiB 分片与 AOA UTF-8 编码及主机确定性 `serialNumber`/`description` 格式化，`windows-contract-tests` 验证 `SendInput` 状态机（主键归属、拖拽、取消）、`TrackpadEngine` 物理触控/手势/120 Hz 惯性滚动、USB HID Set-1 ScanCode / Consumer VK 键盘映射与 `ReleaseAll`、虚拟屏匹配与物理屏模式修改保护、BT.709 Limited BGRA→NV12 转换、DisplayConfig 增量路径激活/复制拆分规划器（不主动激活未启用的物理显示器），以及 `clipboardSyncEnabled` 配置持久化与 `ClipboardLoopGuard` / `SessionLink` 剪贴板防回环同步，`windows-host-smoke` 确保非 Windows 宿主下共享链路与状态代码也可编译。
+其中 `aoa-session-tests` 验证多设备隔离、每链路视频路由、12 KiB 分片与 AOA UTF-8 编码及主机确定性 `serialNumber`/`description` 格式化，`windows-contract-tests` 验证 `SendInput` 状态机（主键归属、拖拽、取消）、`TrackpadEngine` 物理触控/手势/120 Hz 惯性滚动、USB HID Set-1 ScanCode / Consumer VK 键盘映射与 `ReleaseAll`、虚拟屏匹配与物理屏模式修改保护、BT.709 Limited BGRA→NV12 转换、DisplayConfig 增量路径激活/复制拆分规划器（不主动激活未启用的物理显示器），`clipboardSyncEnabled` 配置持久化与 `ClipboardLoopGuard` / `SessionLink` 剪贴板防回环同步，以及 `WindowSnapback` 拔插窗口记忆归位规划与持久化，`windows-host-smoke` 确保非 Windows 宿主下共享链路与状态代码也可编译。
 
 ## 传输与媒体架构
 
@@ -110,5 +110,5 @@ bash apps/common/tests/run_platform_tests.sh
 - **管理员窗口 UIPI 实时检测与一键提权重启**：普通权限运行时，若向以管理员身份运行的绘图软件或系统窗口注入手写笔、触控或键鼠输入受 Windows UIPI 拦截，工作台会自动弹出轻量提示条并支持一键「以管理员重启」（UAC 取消不断流，授权后通过 `--wait-for-pid` 优雅交接释放 USB 与虚拟屏）；也可在「设置 → 环境与驱动 → 运行权限」查看当前权限状态并随时手动提权重启。
 - **键盘与触控板引擎（`TrackpadEngine` + HID 注入）**：无需精密触控板驱动即可在用户态将 `kInputFlagTrackpadSurface` 归一化触点映射至 120×72 mm 等效物理表面，提供 One-Euro 低通滤波、分段 S 曲线加速度、轻拍/双指右键/轻拍拖拽/三指拖移、sub-120 高精度 `WHEEL`/`HWHEEL` + 120 Hz 惯性动量滚动与落指即刹、三指手势（`Win+Tab` / `Alt+Tab`）与双指捏合缩放（`Ctrl+Wheel`）；键盘事件完整映射 USB HID Page `0x07` 至 Set-1 ScanCode（含 `E0` 扩展键）及 Consumer Page `0x0C` 媒体/亮度键，支持修饰键快照同步与退出/超时 `ReleaseAll` 防卡键。
 - **纯 USB 虚拟麦克风（VB-Cable 桥接）**：协商 `kInputCapMicUplink (0x0400)` 后，可在左侧在线设备行开启麦克风并查看实时音量电平；主机侧通过 WASAPI 共享模式将 48 kHz 单声道上行 PCM 写入 VB-Cable（`CABLE Input`）使 Windows 应用从 `CABLE Output` 采音（带 120 ms 有界环形缓冲与断连/静音归零），未安装驱动时在「设置 → 系统环境与驱动 → 虚拟麦克风驱动」提供一键前往下载与重新检测。
-- **屏幕排列记忆、插线自动连接与 Display P3**：按设备持久化锚点显示器稳定键与精确相对偏移 `(dx, dy)`，在画布或系统显示设置拖拽后自动回写，冷连/重连/休眠唤醒后重新贴边校准；支持「插入设备时自动连接」全局开关与单设备手动连接；支持 `SetColorProfile (0x1A)` 将 WCG/HDR 源在 Display P3 模式下映射至 Display P3 并写入 MFT 色彩属性。
+- **屏幕排列记忆、拔插窗口归位、插线自动连接与 Display P3**：按设备持久化锚点显示器稳定键与精确相对偏移 `(dx, dy)`，在画布或系统显示设置拖拽后自动回写，冷连/重连/休眠唤醒后重新贴边校准；扩展屏在线期间低频采样并在销毁虚拟屏前捕获窗口快照（按设备 JSON 持久化最多 32 个窗口，带防空覆盖保护），重连建屏后无锁异步归位（负坐标工作区夹紧 + 4 级一一匹配 + UIPI 静默跳过，可在设置页「显示与布局」开关）；支持「插入设备时自动连接」全局开关与单设备手动连接；支持 `SetColorProfile (0x1A)` 将 WCG/HDR 源在 Display P3 模式下映射至 Display P3 并写入 MFT 色彩属性。
 - **应用内自动更新（`WinHTTP` + Ed25519）**：从 GitHub Releases 拉取带签名的 `update-manifest.json`，校验 SHA-256 与 Ed25519 数字签名后自动探测安装目录写权限：绿色便携目录直接原地替换；若安装在 `%ProgramFiles%\DeskMate` 等受保护目录，则先释放 USB/虚拟屏资源，通过 `ShellExecuteExW("runas")` 一次性 UAC 提权执行 `--apply-update` 完成 `桌伴副屏.exe`（含失败回滚）与 `drivers\` 同步、并校验 `InstallLocation` 后更新 Inno Setup 卸载注册表 `DisplayVersion`，子进程退出后由未提权的原进程拉起新版并退出旧进程（保留用户配置与已装驱动，不重复安装 Parsec VDD），支持自定义 GitHub 加速前缀。

@@ -19,6 +19,7 @@
 #include "deskmate/windows/usb_onboarding.hpp"
 #include "deskmate/windows/virtual_display.hpp"
 #include "deskmate/windows/virtual_mic.hpp"
+#include "deskmate/windows/window_snapback.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -4825,6 +4826,213 @@ void test_windows_uipi_prompt_state_and_shell_class_filter() {
   CHECK(!is_harmless_shell_window_class(""));
 }
 
+void test_windows_window_snapback_planner() {
+  using namespace deskmate::windows;
+  auto make_saved = [](const std::string& app_id, const std::string& title,
+                       std::uint64_t handle, const SnapbackRect& rect,
+                       const SnapbackRect& work, bool maximized) {
+    LiveWindowCandidate cand;
+    cand.window_handle = handle;
+    cand.app_id = app_id;
+    cand.title = title;
+    cand.normal_rect = rect;
+    cand.current_rect = rect;
+    cand.is_maximized = maximized;
+    cand.is_on_target_display = true;
+    return normalize_window_to_work_area(cand, work);
+  };
+
+  // 1. Negative multi-monitor work-area normalization & restore clamping.
+  const SnapbackRect left_work{-1920, -200, 1920, 1040};
+  const SnapbackRect win_rect{-1720, -100, 960, 520};
+  const auto saved = make_saved("Chrome.EXE", "Docs - Chrome", 0x1001, win_rect,
+                                left_work, false);
+  CHECK(saved.app_id == "chrome.exe");
+  CHECK(std::abs(saved.rel_x - (200.0 / 1920.0)) < 1e-6);
+  CHECK(std::abs(saved.rel_y - (100.0 / 1040.0)) < 1e-6);
+  CHECK(std::abs(saved.rel_w - 0.5) < 1e-6);
+  CHECK(std::abs(saved.rel_h - 0.5) < 1e-6);
+  CHECK(!saved.was_maximized);
+
+  // Restore onto another negative-origin monitor with different resolution.
+  const SnapbackRect new_work{-1280, 0, 1280, 760};
+  const auto restored = restore_rect_in_work_area(
+      saved.rel_x, saved.rel_y, saved.rel_w, saved.rel_h, new_work);
+  CHECK(restored.left >= new_work.left);
+  CHECK(restored.top >= new_work.top);
+  CHECK(restored.right() <= new_work.right());
+  CHECK(restored.bottom() <= new_work.bottom());
+  CHECK(restored.width == 640);
+  CHECK(restored.height == 380);
+
+  // Clamp extreme / off-screen / tiny saved rects strictly inside work area.
+  SavedDisplayWindow out_of_bounds;
+  out_of_bounds.app_id = "code.exe";
+  out_of_bounds.rel_x = 1.5;
+  out_of_bounds.rel_y = -0.5;
+  out_of_bounds.rel_w = 0.01;
+  out_of_bounds.rel_h = 0.01;
+  const auto clamped_tiny = restore_rect_in_work_area(
+      out_of_bounds.rel_x, out_of_bounds.rel_y, out_of_bounds.rel_w,
+      out_of_bounds.rel_h, new_work);
+  CHECK(clamped_tiny.width == 200);
+  CHECK(clamped_tiny.height == 150);
+  CHECK(clamped_tiny.left == new_work.right() - 200);
+  CHECK(clamped_tiny.top == new_work.top);
+
+  // Tiny work area smaller than 200x150 clamps to workW x workH.
+  const SnapbackRect micro_work{-300, -200, 160, 100};
+  const auto clamped_micro = restore_rect_in_work_area(
+      out_of_bounds.rel_x, out_of_bounds.rel_y, out_of_bounds.rel_w,
+      out_of_bounds.rel_h, micro_work);
+  CHECK(clamped_micro.left == -300);
+  CHECK(clamped_micro.top == -200);
+  CHECK(clamped_micro.width == 160);
+  CHECK(clamped_micro.height == 100);
+
+  // 2. Shell class exclusion & app ID normalization.
+  CHECK(normalize_snapback_app_id("C:\\Program Files\\WeChat\\WeChat.EXE") ==
+        "wechat.exe");
+  CHECK(is_snapback_excluded_window_class("Progman"));
+  CHECK(is_snapback_excluded_window_class("WorkerW"));
+  CHECK(is_snapback_excluded_window_class("Shell_TrayWnd"));
+  CHECK(is_snapback_excluded_window_class("SHELL_SECONDARYTRAYWND"));
+  CHECK(!is_snapback_excluded_window_class("Chrome_WidgetWin_1"));
+
+  // 3. 4-tier one-to-one matching, dedup, maximized flag, skip on-target/closed.
+  WindowSnapbackSnapshot snap;
+  snap.device_id = "dev-win-1";
+  snap.updated_epoch_s = 1000;
+  // Tier 1: exact handle + app_id (maximized)
+  snap.windows.push_back(make_saved("chrome.exe", "Tab A", 0x101,
+                                    SnapbackRect{0, 0, 800, 600},
+                                    SnapbackRect{0, 0, 1920, 1080}, true));
+  // Tier 2: exact title + app_id (different handle)
+  snap.windows.push_back(make_saved("code.exe",
+                                    "desk-mate - Visual Studio Code", 0x999,
+                                    SnapbackRect{100, 50, 1000, 700},
+                                    SnapbackRect{0, 0, 1920, 1080}, false));
+  // Tier 3: prefix/substring title match
+  snap.windows.push_back(make_saved("chrome.exe", "GitHub - desk-mate/pull/4",
+                                    0x888, SnapbackRect{200, 100, 900, 600},
+                                    SnapbackRect{0, 0, 1920, 1080}, false));
+  // Tier 4: sole remaining unmatched window for app_id
+  snap.windows.push_back(make_saved("wechat.exe", "Old Chat", 0x777,
+                                    SnapbackRect{300, 120, 700, 500},
+                                    SnapbackRect{0, 0, 1920, 1080}, false));
+  // Already on target display -> should be skipped
+  snap.windows.push_back(make_saved("notepad.exe", "Notes", 0x666,
+                                    SnapbackRect{50, 50, 500, 400},
+                                    SnapbackRect{0, 0, 1920, 1080}, false));
+  // Closed window (absent from live candidates) -> skipped
+  snap.windows.push_back(make_saved("pdf.exe", "Closed.pdf", 0x555,
+                                    SnapbackRect{10, 10, 400, 400},
+                                    SnapbackRect{0, 0, 1920, 1080}, false));
+
+  std::vector<LiveWindowCandidate> live{
+      LiveWindowCandidate{0x101, "Chrome.exe", "Changed Tab", {}, {}, false,
+                          false},
+      LiveWindowCandidate{0x202, "code.exe", "desk-mate - Visual Studio Code",
+                          {}, {}, false, false},
+      LiveWindowCandidate{0x303, "chrome.exe",
+                          "GitHub - desk-mate/pull/4 - Google Chrome", {}, {},
+                          false, false},
+      LiveWindowCandidate{0x404, "WeChat.exe", "New Chat Window", {}, {}, false,
+                          false},
+      LiveWindowCandidate{0x666, "notepad.exe", "Notes", {}, {}, false, true},
+  };
+
+  const auto moves = plan_window_snapback_moves(snap, live, new_work);
+  CHECK(moves.size() == 4U);
+  bool saw_t1 = false;
+  bool saw_t2 = false;
+  bool saw_t3 = false;
+  bool saw_t4 = false;
+  for (const auto& mv : moves) {
+    CHECK(mv.window_handle != 0x666);
+    CHECK(mv.target_rect.left >= new_work.left);
+    CHECK(mv.target_rect.top >= new_work.top);
+    CHECK(mv.target_rect.right() <= new_work.right());
+    CHECK(mv.target_rect.bottom() <= new_work.bottom());
+    if (mv.window_handle == 0x101) {
+      saw_t1 = true;
+      CHECK(mv.match_tier == 1);
+      CHECK(mv.should_maximize);
+    } else if (mv.window_handle == 0x202) {
+      saw_t2 = true;
+      CHECK(mv.match_tier == 2);
+      CHECK(!mv.should_maximize);
+    } else if (mv.window_handle == 0x303) {
+      saw_t3 = true;
+      CHECK(mv.match_tier == 3);
+    } else if (mv.window_handle == 0x404) {
+      saw_t4 = true;
+      CHECK(mv.match_tier == 4);
+    }
+  }
+  CHECK(saw_t1 && saw_t2 && saw_t3 && saw_t4);
+
+  // 4. Empty-overwrite protection, 32-window cap, and JSON persistence.
+  const auto tmp_dir = std::filesystem::temp_directory_path();
+  const auto snap_path =
+      (tmp_dir / "deskmate_window_snapback_test.json").string();
+  std::error_code ec;
+  std::filesystem::remove(snap_path, ec);
+
+  WindowSnapbackStore store(snap_path);
+  std::vector<SavedDisplayWindow> many;
+  for (int i = 0; i < 40; ++i) {
+    many.push_back(make_saved("app.exe", "Win " + std::to_string(i),
+                              static_cast<std::uint64_t>(0x1000 + i),
+                              SnapbackRect{10, 10, 400, 300},
+                              SnapbackRect{0, 0, 1920, 1080}, false));
+  }
+  // Empty device_id must be ignored.
+  CHECK(!store.record_sample("", many, true, 100));
+
+  // Online sample stores capped at kMaxSnapbackWindowsPerDevice (32).
+  CHECK(store.record_sample("dev-a", many, true, 101));
+  const auto snap_a = store.snapshot_for("dev-a");
+  CHECK(snap_a.has_value());
+  CHECK(snap_a->windows.size() == kMaxSnapbackWindowsPerDevice);
+
+  // Teardown / offline empty sample must NOT wipe snapshot.
+  CHECK(!store.record_sample("dev-a", {}, false, 102));
+  CHECK(store.snapshot_for("dev-a").has_value());
+
+  // First online empty sample must NOT wipe snapshot (anti-glitch guard).
+  CHECK(!store.record_sample("dev-a", {}, true, 103));
+  CHECK(store.snapshot_for("dev-a").has_value());
+
+  // Reload from disk verifies JSON persistence.
+  WindowSnapbackStore reloaded(snap_path);
+  const auto snap_reloaded = reloaded.snapshot_for("dev-a");
+  CHECK(snap_reloaded.has_value());
+  CHECK(snap_reloaded->windows.size() == kMaxSnapbackWindowsPerDevice);
+  CHECK(snap_reloaded->windows.front().app_id == "app.exe");
+
+  // Second consecutive online empty sample clears snapshot intentionally.
+  CHECK(store.record_sample("dev-a", {}, true, 104));
+  CHECK(!store.snapshot_for("dev-a").has_value());
+  std::filesystem::remove(snap_path, ec);
+
+  // 5. SettingsStore persists window_snapback_enabled (default true).
+  const auto prefs_path =
+      (tmp_dir / "deskmate_snapback_prefs_test.json").string();
+  std::filesystem::remove(prefs_path, ec);
+  {
+    SettingsStore ss(prefs_path);
+    CHECK(ss.prefs().window_snapback_enabled);
+    ss.prefs().window_snapback_enabled = false;
+    ss.save();
+  }
+  {
+    SettingsStore ss(prefs_path);
+    CHECK(!ss.prefs().window_snapback_enabled);
+  }
+  std::filesystem::remove(prefs_path, ec);
+}
+
 }  // namespace
 
 int main() {
@@ -4885,6 +5093,7 @@ int main() {
   test_windows_virtual_trackpad_offscreen_cursor_recenter();
   test_windows_plan_synthetic_touch_frame_negative_coords_and_primary();
   test_windows_uipi_prompt_state_and_shell_class_filter();
+  test_windows_window_snapback_planner();
   if (failures != 0) {
     return 1;
   }

@@ -35,6 +35,7 @@ struct HostWindow: View {
     @ObservedObject var model: HostWindowModel
     let chooseSource: (UInt32) -> Void
     let setAutoVirtual: (Bool) -> Void
+    let setWindowSnapbackEnabled: (Bool) -> Void
     let setPosition: (DisplayPosition) -> Void
     let setDefaultPosition: (DisplayPosition) -> Void
     let selectLink: (UInt64) -> Void

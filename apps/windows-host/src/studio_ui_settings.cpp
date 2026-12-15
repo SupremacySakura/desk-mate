@@ -536,7 +536,7 @@ float StudioWindowController::draw_settings_display(const RenderTarget& t,
           ? (38.0F + static_cast<float>(state_.choices.size()) * 38.0F)
           : 0.0F;
   const float card_h =
-      56.0F + 56.0F + 74.0F + 74.0F + 52.0F + choices_h + 52.0F;
+      56.0F + 56.0F + 56.0F + 74.0F + 74.0F + 52.0F + choices_h + 52.0F;
   t.fill_round(D2D1::RectF(x, top, x + w, top + card_h), 18.0F, p.surface);
 
   y = draw_toggle_row(t, x, y, w, "画面推流",
@@ -553,6 +553,15 @@ float StudioWindowController::draw_settings_display(const RenderTarget& t,
       "连接时按设备协商分辨率编码，并优先使用未占用的扩展显示器",
       state_.auto_virtual_display, [this] {
         controller_.set_auto_virtual_display(!state_.auto_virtual_display);
+        refresh_now();
+      });
+  t.line(x, y, x + w, y, p.soft_hairline, 1.0F);
+
+  y = draw_toggle_row(
+      t, x, y, w, "拔插自动恢复副屏窗口",
+      "断开重连并重建虚拟扩展屏后，自动将原副屏上仍在运行的窗口归位到上次位置",
+      state_.window_snapback_enabled, [this] {
+        controller_.set_window_snapback_enabled(!state_.window_snapback_enabled);
         refresh_now();
       });
   t.line(x, y, x + w, y, p.soft_hairline, 1.0F);

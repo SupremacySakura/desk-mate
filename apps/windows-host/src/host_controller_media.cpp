@@ -47,8 +47,11 @@ void HostController::ensure_capture_for_channel(
       had_vdd = ch->owns_virtual_display;
       ch->owns_virtual_display = false;
       ch->dpi_scale_applied = false;
+      ch->snapback_restored_for_display = false;
     }
     if (had_vdd) {
+      capture_snapback_before_destroy_unlocked(ch);
+      window_snapback_.cancel_for_link(ch->link_id);
       vdd_.destroy_display(ch->link_id);
       invalidate_vdd_status();
       append_log("[link " + std::to_string(ch->link_id) +
@@ -236,8 +239,11 @@ void HostController::ensure_capture_for_channel(
       had_vdd = ch->owns_virtual_display;
       ch->owns_virtual_display = false;
       ch->dpi_scale_applied = false;
+      ch->snapback_restored_for_display = false;
     }
     if (had_vdd) {
+      capture_snapback_before_destroy_unlocked(ch);
+      window_snapback_.cancel_for_link(ch->link_id);
       vdd_.destroy_display(ch->link_id);
       invalidate_vdd_status();
       append_log("[link " + std::to_string(ch->link_id) +
@@ -515,6 +521,9 @@ void HostController::ensure_capture_for_channel(
     // Arrange extended monitor positions BEFORE opening DXGI OutputDuplication:
     // ChangeDisplaySettingsExW invalidates active duplications with ACCESS_LOST.
     rearrange_monitors();
+    std::string snapback_dev;
+    std::uintptr_t snapback_mon = 0;
+    SnapbackRect snapback_rect{};
     {
       std::lock_guard lock(mutex_);
       if (ch->monitor_handle != 0) {
@@ -524,6 +533,23 @@ void HostController::ensure_capture_for_channel(
         cap_opts.monitor_adapter_high = ch->monitor_adapter_high;
         cap_opts.monitor_target_id = ch->monitor_target_id;
       }
+      if (active_monitor_is_virtual && ch->owns_virtual_display &&
+          !ch->snapback_restored_for_display && !ch->device_id.empty() &&
+          ch->monitor_handle != 0) {
+        snapback_dev = ch->device_id;
+        snapback_mon = ch->monitor_handle;
+        for (const auto& m : monitors_) {
+          if (m.handle == snapback_mon) {
+            snapback_rect = SnapbackRect{m.left, m.top, m.width, m.height};
+            break;
+          }
+        }
+        ch->snapback_restored_for_display = true;
+      }
+    }
+    if (!snapback_dev.empty() && snapback_mon != 0) {
+      window_snapback_.schedule_restore(snapback_dev, ch->link_id,
+                                        snapback_mon, snapback_rect, 700);
     }
   }
 

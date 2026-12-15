@@ -488,6 +488,16 @@ void HostController::set_auto_virtual_display(bool enabled) {
   restart_all_captures();
 }
 
+void HostController::set_window_snapback_enabled(bool enabled) {
+  {
+    std::lock_guard lock(mutex_);
+    window_snapback_enabled_ = enabled;
+    store_.prefs().window_snapback_enabled = enabled;
+    store_.save();
+  }
+  window_snapback_.set_enabled(enabled);
+}
+
 void HostController::choose_monitor(std::uintptr_t handle) {
   {
     std::lock_guard lock(mutex_);
@@ -1676,6 +1686,22 @@ void HostController::notify_device_change() {
 void HostController::handle_host_event(deskmate::protocol::HostEvent event) {
   if (event == deskmate::protocol::HostEvent::WillSleep) {
     system_sleeping_.store(true, std::memory_order_release);
+    window_snapback_.cancel_all();
+    std::vector<std::shared_ptr<LinkChannel>> sleep_snap_targets;
+    {
+      std::lock_guard lock(mutex_);
+      for (auto& [id, ch] : channels_) {
+        (void)id;
+        if (ch->owns_virtual_display &&
+            ch->capture_work_mode ==
+                deskmate::protocol::WorkMode::ExtendedDisplay) {
+          sleep_snap_targets.push_back(ch);
+        }
+      }
+    }
+    for (const auto& ch : sleep_snap_targets) {
+      capture_snapback_before_destroy_unlocked(ch);
+    }
     {
       std::lock_guard lock(mutex_);
       sleep_started_at_ = std::chrono::steady_clock::now();
