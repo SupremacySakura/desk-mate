@@ -493,7 +493,9 @@ void HostController::discovery_loop() {
           continue;
         }
         append_log("[link " + std::to_string(ch->link_id) + "] 已接入 " +
-                   ch->device_name + " (" + final_dev_id + ")");
+                   ch->device_name + " (" + final_dev_id + ") usbSpeed=" +
+                   ch->session->usb_speed_label() + " outSlots=" +
+                   std::to_string(ch->session->active_out_slots()));
         std::weak_ptr<LinkChannel> weak_cap_ch = ch;
         ch->capture_sync.start([this, weak_cap_ch] {
           if (auto locked = weak_cap_ch.lock()) {
@@ -1052,6 +1054,7 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
       }
     }
     bool color_apply_immediately = false;
+    bool pixel_format_reconfig_started = false;
     if (cur_color_rev != last_color_rev) {
       last_color_rev = cur_color_rev;
       const auto color_prof = ch->session->color_profile();
@@ -1095,6 +1098,7 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
       if (action.kind == PixelFormatUpdateKind::Reconfigure) {
         if (ch->session->request_pixel_format_reconfigure(
                 action.target_pixel_format)) {
+          pixel_format_reconfig_started = true;
           { std::lock_guard wlock(ch->wake_mutex); ch->wakeup = true; }
           signal_channel(ch);
         }
@@ -1112,7 +1116,8 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
         cur_awaiting_first_idr && !last_awaiting_first_idr;
     last_awaiting_first_idr = cur_awaiting_first_idr;
     if (state_changed || cap_dirty || mode_or_quality_changed ||
-        color_apply_immediately || entered_awaiting_first_idr) {
+        color_apply_immediately || pixel_format_reconfig_started ||
+        entered_awaiting_first_idr) {
       request_capture_sync(ch, true);
     } else if (cap_active != want_capture &&
                (!want_capture || retry_ns == 0 || now_ns >= retry_ns)) {
@@ -1244,8 +1249,13 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
     const bool peer_idr = ch->session->take_keyframe_request() != 0U;
     const bool local_idr = ch->session->consume_local_keyframe_request();
     if (peer_idr || local_idr) {
+      const bool reconf = ch->session->is_reconfiguring();
+      const auto neg = reconf ? ch->session->negotiated_profile()
+                              : std::optional<deskmate::protocol::StreamProfile>{};
       std::lock_guard lock(mutex_);
-      if (ch->capture != nullptr) {
+      if (ch->capture != nullptr &&
+          (!reconf || (neg.has_value() &&
+                       ch->active_capture_pixel_format == neg->pixel_format))) {
         ch->capture->request_keyframe();
       }
     }

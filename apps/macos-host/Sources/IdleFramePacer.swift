@@ -162,11 +162,49 @@ final class IdleFramePacer {
     private var lastForcedKeyframeTime: Double = 0
     private(set) var copyCount = 0
 
+    static func decodeRefreshHz(_ raw: Int32) -> Double {
+        guard raw > 0 else { return 0.0 }
+        return raw >= 1000 ? Double(raw) / 100.0 : Double(raw)
+    }
+
+    static func effectiveFrameRate(
+        negotiatedRawHz: Int32,
+        explicitFrameRate: Double?,
+        fallbackHz: Double,
+        sourceDisplayRefreshHz: Double? = nil
+    ) -> Double {
+        let negotiatedHz = decodeRefreshHz(negotiatedRawHz)
+        let desired: Double
+        if negotiatedHz > 0 {
+            desired = negotiatedHz
+        } else if let explicitFrameRate {
+            desired = explicitFrameRate
+        } else {
+            desired = fallbackHz
+        }
+        if let sourceHz = sourceDisplayRefreshHz,
+           sourceHz.isFinite,
+           sourceHz > 0,
+           desired > sourceHz + 0.5 {
+            return sourceHz
+        }
+        return desired
+    }
+
     static func computeIdleFps(
         for targetFrameRate: Double,
         policy: IdleFrameRatePolicy = .defaultPolicy
     ) -> Double {
         policy.resolvedIdleFps(for: targetFrameRate)
+    }
+
+    static func computeIdleGraceSeconds(
+        targetFrameRate: Double,
+        resolvedIdleFps: Double
+    ) -> Double {
+        guard resolvedIdleFps > 0 else { return 0.0 }
+        let sanitizedTarget = targetFrameRate.isFinite && targetFrameRate > 0 ? targetFrameRate : resolvedIdleFps
+        return max(0.06, 2.5 / max(1.0, min(sanitizedTarget, resolvedIdleFps)))
     }
 
     convenience init(targetFrameRate: Double) {
@@ -181,7 +219,10 @@ final class IdleFramePacer {
         self.idleFps = resolvedIdleFps
         if resolvedIdleFps > 0 {
             self.idleIntervalSeconds = 1.0 / resolvedIdleFps
-            self.idleGraceSeconds = 1.25 / resolvedIdleFps
+            self.idleGraceSeconds = Self.computeIdleGraceSeconds(
+                targetFrameRate: targetFrameRate,
+                resolvedIdleFps: resolvedIdleFps
+            )
         } else {
             self.idleIntervalSeconds = 0.0
             self.idleGraceSeconds = 0.0
@@ -223,7 +264,10 @@ final class IdleFramePacer {
         }
 
         let newInterval = 1.0 / resolvedIdleFps
-        let newGrace = 1.25 / resolvedIdleFps
+        let newGrace = Self.computeIdleGraceSeconds(
+            targetFrameRate: targetFrameRate,
+            resolvedIdleFps: resolvedIdleFps
+        )
         self.idleIntervalSeconds = newInterval
         self.idleGraceSeconds = newGrace
 

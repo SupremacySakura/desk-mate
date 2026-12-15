@@ -3912,10 +3912,44 @@ void test_pixel_format_state_machine_planner_scenarios() {
   using deskmate::protocol::DynamicRangeMode;
   using deskmate::protocol::PixelFormat;
 
-  // Scenario A: Negotiated P010, default Sdr8Bit -> ReconfigureAndWait(Nv12).
+  // Scenario A1: Before SetColorProfile arrives (!color_profile_received),
+  // respect CLIENT_HELLO negotiated P010 when HW Main10 is available -> zero reconfigure.
   {
     PixelFormatSyncInput in{};
     in.requested_dynamic_range = DynamicRangeMode::Sdr8Bit;
+    in.color_profile_received = false;
+    in.peer_supports_hdr10 = true;
+    in.hevc_active = true;
+    in.hardware_main10_available = true;
+    in.negotiated_pixel_format = PixelFormat::P010;
+    const auto act = plan_pixel_format_sync(in);
+    CHECK(act.kind == PixelFormatSyncKind::RestartCapture);
+    CHECK(act.target_pixel_format == PixelFormat::P010);
+    CHECK(!act.fallback_8bit);
+  }
+
+  // Scenario A2: Before SetColorProfile arrives, if HW Main10 is unavailable,
+  // still downgrade P010 -> Nv12 cleanly.
+  {
+    PixelFormatSyncInput in{};
+    in.requested_dynamic_range = DynamicRangeMode::Sdr8Bit;
+    in.color_profile_received = false;
+    in.peer_supports_hdr10 = true;
+    in.hevc_active = true;
+    in.hardware_main10_available = false;
+    in.negotiated_pixel_format = PixelFormat::P010;
+    const auto act = plan_pixel_format_sync(in);
+    CHECK(act.kind == PixelFormatSyncKind::ReconfigureAndWait);
+    CHECK(act.target_pixel_format == PixelFormat::Nv12);
+    CHECK(act.fallback_8bit);
+  }
+
+  // Scenario A3: Once client explicitly sends SetColorProfile(Sdr8Bit),
+  // downgrade negotiated P010 -> ReconfigureAndWait(Nv12).
+  {
+    PixelFormatSyncInput in{};
+    in.requested_dynamic_range = DynamicRangeMode::Sdr8Bit;
+    in.color_profile_received = true;
     in.peer_supports_hdr10 = true;
     in.hevc_active = true;
     in.hardware_main10_available = true;
@@ -5120,6 +5154,47 @@ void test_windows_window_snapback_planner() {
   }
 }
 
+void test_usb_speed_slot_policy_and_congestion_threshold() {
+  using namespace deskmate::windows;
+
+  // Congestion probe threshold raised from 384 KiB to 1 MiB (50% of 2 MiB budget).
+  CHECK(kSchedulerCongestedPendingBytes == 1024U * 1024U);
+
+  // USB speed labels.
+  CHECK(std::string(usb_link_speed_label(UsbLinkSpeed::Unknown)) == "Unknown");
+  CHECK(std::string(usb_link_speed_label(UsbLinkSpeed::Low)) == "Low");
+  CHECK(std::string(usb_link_speed_label(UsbLinkSpeed::Full)) == "Full");
+  CHECK(std::string(usb_link_speed_label(UsbLinkSpeed::High)) == "High");
+  CHECK(std::string(usb_link_speed_label(UsbLinkSpeed::Super)) == "Super");
+  CHECK(std::string(usb_link_speed_label(UsbLinkSpeed::SuperPlus)) == "Super+");
+  CHECK(std::string(usb_link_speed_label(UsbLinkSpeed::SuperPlusX2)) ==
+        "Super+x2");
+
+  // Redline (v1.7.1): USB 2.0 / Full / Low / Unknown strictly capped at 8 slots.
+  CHECK(select_bulk_out_slot_count(UsbLinkSpeed::Unknown, false) ==
+        kSafeOutSlotCount);
+  CHECK(select_bulk_out_slot_count(UsbLinkSpeed::Low, false) ==
+        kSafeOutSlotCount);
+  CHECK(select_bulk_out_slot_count(UsbLinkSpeed::Full, false) ==
+        kSafeOutSlotCount);
+  CHECK(select_bulk_out_slot_count(UsbLinkSpeed::High, false) ==
+        kSafeOutSlotCount);
+
+  // Verified SuperSpeed+ may use 12 slots, but immediately falls back to 8 on latch.
+  CHECK(select_bulk_out_slot_count(UsbLinkSpeed::Super, false) ==
+        kMaxOutSlotCount);
+  CHECK(select_bulk_out_slot_count(UsbLinkSpeed::SuperPlus, false) ==
+        kMaxOutSlotCount);
+  CHECK(select_bulk_out_slot_count(UsbLinkSpeed::SuperPlusX2, false) ==
+        kMaxOutSlotCount);
+  CHECK(select_bulk_out_slot_count(UsbLinkSpeed::Super, true) ==
+        kSafeOutSlotCount);
+  CHECK(select_bulk_out_slot_count(UsbLinkSpeed::SuperPlus, true) ==
+        kSafeOutSlotCount);
+  CHECK(select_bulk_out_slot_count(UsbLinkSpeed::SuperPlusX2, true) ==
+        kSafeOutSlotCount);
+}
+
 }  // namespace
 
 int main() {
@@ -5181,6 +5256,7 @@ int main() {
   test_windows_plan_synthetic_touch_frame_negative_coords_and_primary();
   test_windows_uipi_prompt_state_and_shell_class_filter();
   test_windows_window_snapback_planner();
+  test_usb_speed_slot_policy_and_congestion_threshold();
   if (failures != 0) {
     return 1;
   }

@@ -840,7 +840,8 @@ extension AppController {
                 let desiredRate = Self.effectiveFrameRate(
                     negotiatedRawHz: negotiatedRawHz,
                     explicitFrameRate: options.frameRateExplicit ? options.frameRate : nil,
-                    fallbackHz: targetFrameRate(for: channel)
+                    fallbackHz: targetFrameRate(for: channel),
+                    sourceDisplayRefreshHz: channel.displaySession?.info.refreshRate
                 )
                 let sizeChanged = (negotiatedW > 0 && negotiatedH > 0) &&
                     (capture.width != negotiatedW || capture.height != negotiatedH)

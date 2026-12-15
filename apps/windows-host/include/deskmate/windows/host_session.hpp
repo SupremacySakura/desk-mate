@@ -114,6 +114,8 @@ class SessionLink final : public LinkSession {
       const override;
   [[nodiscard]] std::string failure_reason() const override;
   [[nodiscard]] std::string transport_last_error() const override;
+  [[nodiscard]] std::string usb_speed_label() const override;
+  [[nodiscard]] std::size_t active_out_slots() const override;
   [[nodiscard]] std::uint64_t reconnect_count() const override {
     return reconnects_.load(std::memory_order_relaxed);
   }

@@ -126,6 +126,7 @@ struct PixelFormatSyncInput {
   bool capture_running{false};
   bool is_reconfiguring{false};
   bool awaiting_first_idr{false};
+  bool color_profile_received{false};
 };
 
 struct PixelFormatSyncAction {

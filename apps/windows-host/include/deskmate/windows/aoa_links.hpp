@@ -18,6 +18,12 @@
 
 namespace deskmate::windows {
 
+// Back-pressure congestion probe threshold for SessionLink::pump().
+// Underlying core scheduler caps pending video bytes at 2 MiB; using 1 MiB
+// (50% watermark) prevents high-motion 120Hz frames (~279 KB) from falsely
+// tripping congestion and halving FPS to 60Hz while preserving backlog safety.
+inline constexpr std::size_t kSchedulerCongestedPendingBytes = 1024U * 1024U;
+
 struct LinkStats {
   std::uint64_t rx_bytes{};
   std::uint64_t tx_bytes{};
@@ -48,6 +54,8 @@ class LinkTransport : public deskmate::protocol::ByteIo {
   [[nodiscard]] virtual std::uint64_t usb_gap_max_us() const { return 0; }
   [[nodiscard]] virtual std::uint64_t usb_blocked_count() const { return 0; }
   [[nodiscard]] virtual std::string last_error() const { return {}; }
+  [[nodiscard]] virtual std::string usb_speed_label() const { return "Unknown"; }
+  [[nodiscard]] virtual std::size_t active_out_slots() const { return 8U; }
   virtual void set_rx_callback(std::function<void()>) {}
   [[nodiscard]] virtual bool consume_until_client_hello() { return false; }
   virtual void drain_rx() {}
@@ -216,6 +224,8 @@ class LinkSession {
   }
   [[nodiscard]] virtual std::string failure_reason() const { return {}; }
   [[nodiscard]] virtual std::string transport_last_error() const { return {}; }
+  [[nodiscard]] virtual std::string usb_speed_label() const { return "Unknown"; }
+  [[nodiscard]] virtual std::size_t active_out_slots() const { return 8U; }
   [[nodiscard]] virtual std::uint64_t reconnect_count() const { return 0; }
   [[nodiscard]] virtual std::uint64_t rx_bytes() const { return stats().rx_bytes; }
   [[nodiscard]] virtual std::uint64_t tx_bytes() const { return stats().tx_bytes; }

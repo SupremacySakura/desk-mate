@@ -353,25 +353,28 @@ private func testColorProfileInvalidationAndStopReset() {
         presentationTime: CMTime(value: 5_000, timescale: 1000),
         now: 5.0
     )
-    let first = pacer.nextIdleFrame(now: 5.05, hostTime: CMTime(value: 5_050, timescale: 1000))
+    let firstAt = 5.0 + pacer.idleGraceSeconds + 0.005
+    let first = pacer.nextIdleFrame(now: firstAt, hostTime: CMTime(seconds: firstAt, preferredTimescale: 1000))
     expect(first != nil, "Expected idle frame before invalidation")
 
     // Color profile switch invalidates cached frames immediately.
     pacer.invalidateCachedFrames()
     expect(!pacer.hasPendingLiveBuffer && !pacer.hasIdleSnapshot,
            "invalidateCachedFrames must clear both pending and snapshot buffers")
-    expect(pacer.nextIdleFrame(now: 5.10, hostTime: CMTime(value: 5_100, timescale: 1000)) == nil,
+    expect(pacer.nextIdleFrame(now: firstAt + 0.05, hostTime: CMTime(seconds: firstAt + 0.05, preferredTimescale: 1000)) == nil,
            "No idle frame may be emitted after color profile invalidation until a new live frame arrives")
 
     // New live frame arrives -> idle pacing reactivates cleanly with monotonic PTS.
+    let liveAt = firstAt + 0.07
     let liveAfterSwitch = pacer.recordLiveFrame(
         pixelBuffer: src.pixelBuffer,
-        presentationTime: CMTime(value: 5_120, timescale: 1000),
-        now: 5.12
+        presentationTime: CMTime(seconds: liveAt, preferredTimescale: 1000),
+        now: liveAt
     )
     expect(CMTimeCompare(liveAfterSwitch, first!.presentationTime) > 0,
            "PTS must stay monotonic across color profile switch")
-    let resumedIdle = pacer.nextIdleFrame(now: 5.15, hostTime: CMTime(value: 5_150, timescale: 1000))
+    let resumedAt = liveAt + pacer.idleGraceSeconds + 0.005
+    let resumedIdle = pacer.nextIdleFrame(now: resumedAt, hostTime: CMTime(seconds: resumedAt, preferredTimescale: 1000))
     expect(resumedIdle != nil, "Idle pacing must resume after new live frame arrives")
 
     // Full reset on stop/failure clears buffers and PTS.
@@ -788,8 +791,9 @@ private func testHighRefresh120FpsCadence() {
         now: 60.0
     )
 
-    // Before 120 FPS grace (~10.42 ms) -> must not emit.
-    let beforeGrace = 60.0 + 0.009
+    // Before 120 FPS grace (>= 60 ms) -> must not emit even with 40 ms jitter.
+    expect(pacer.idleGraceSeconds >= 0.06, "120 FPS grace window must be at least 60ms")
+    let beforeGrace = 60.0 + pacer.idleGraceSeconds - 0.005
     expect(pacer.nextIdleFrame(now: beforeGrace, hostTime: CMTime(seconds: beforeGrace, preferredTimescale: 60000)) == nil,
            "120 FPS pacer must wait for grace window")
 
@@ -952,6 +956,141 @@ private func testPolicyPersistenceAndFallback() {
     print("PASS UserDefaults policy persistence and fallback")
 }
 
+private func testSourceDisplayRefreshRateCapping() {
+    // 60 Hz physical mirror display + 119.88 Hz negotiated tablet -> capped to 60.0 Hz.
+    let cappedMirror = IdleFramePacer.effectiveFrameRate(
+        negotiatedRawHz: 11988,
+        explicitFrameRate: nil,
+        fallbackHz: 60.0,
+        sourceDisplayRefreshHz: 60.0
+    )
+    expect(abs(cappedMirror - 60.0) < 0.001,
+           "60Hz mirror display must cap 119.88Hz negotiated rate to 60.0Hz, got \(cappedMirror)")
+    let matchTargetPacer = IdleFramePacer(targetFrameRate: cappedMirror, policy: .matchTarget)
+    expect(abs(matchTargetPacer.idleFps - 60.0) < 0.001,
+           ".matchTarget on 60Hz-capped mirror display must resolve to 60 FPS")
+
+    // 0.5 Hz tolerance preserves 119.88 vs 120.00 and 59.94 vs 60.00 and minor 60.4 vs 60.0.
+    let exact120 = IdleFramePacer.effectiveFrameRate(
+        negotiatedRawHz: 11988,
+        explicitFrameRate: nil,
+        fallbackHz: 60.0,
+        sourceDisplayRefreshHz: 120.0
+    )
+    expect(abs(exact120 - 119.88) < 0.001, "120Hz source must not truncate 119.88Hz")
+
+    let exact5994 = IdleFramePacer.effectiveFrameRate(
+        negotiatedRawHz: 5994,
+        explicitFrameRate: nil,
+        fallbackHz: 60.0,
+        sourceDisplayRefreshHz: 60.0
+    )
+    expect(abs(exact5994 - 59.94) < 0.001, "60Hz source must not truncate 59.94Hz")
+
+    let withinTolerance = IdleFramePacer.effectiveFrameRate(
+        negotiatedRawHz: 6040,
+        explicitFrameRate: nil,
+        fallbackHz: 60.0,
+        sourceDisplayRefreshHz: 60.0
+    )
+    expect(abs(withinTolerance - 60.40) < 0.001, "Within 0.5Hz tolerance must not be truncated")
+
+    // Missing / invalid source refresh rate leaves desired rate uncapped.
+    let uncappedNil = IdleFramePacer.effectiveFrameRate(
+        negotiatedRawHz: 11988,
+        explicitFrameRate: nil,
+        fallbackHz: 60.0,
+        sourceDisplayRefreshHz: nil
+    )
+    expect(abs(uncappedNil - 119.88) < 0.001, "nil source refresh must not cap")
+    let uncappedZero = IdleFramePacer.effectiveFrameRate(
+        negotiatedRawHz: 11988,
+        explicitFrameRate: nil,
+        fallbackHz: 60.0,
+        sourceDisplayRefreshHz: 0.0
+    )
+    expect(abs(uncappedZero - 119.88) < 0.001, "0Hz source refresh must not cap")
+    print("PASS source display refresh rate capping (60Hz mirror + 0.5Hz tolerance)")
+}
+
+private func testMirror60HzJitterZeroSpuriousCopyAndGracePacing() {
+    let pacer = IdleFramePacer(targetFrameRate: 60.0, policy: .fixed(60))
+    expect(abs(pacer.idleGraceSeconds - 0.06) < 0.0001,
+           "60Hz grace must be 60ms, got \(pacer.idleGraceSeconds)")
+
+    let pacer30 = IdleFramePacer(targetFrameRate: 60.0, policy: .fixed(30))
+    expect(abs(pacer30.idleGraceSeconds - (2.5 / 30.0)) < 0.0001,
+           "30 FPS grace must be ~83.3ms, got \(pacer30.idleGraceSeconds)")
+
+    let src = makeNV12Buffer(
+        width: 16,
+        height: 16,
+        yBytesPerRow: 32,
+        uvBytesPerRow: 32,
+        primaries: kCVImageBufferColorPrimaries_ITU_R_709_2,
+        seed: 91
+    )
+    defer {
+        src.backingY.deallocate()
+        src.backingUV.deallocate()
+    }
+
+    // Simulate active 60Hz capture with realistic 20-45ms ScreenCaptureKit jitter.
+    let jitterGaps: [Double] = [0.020, 0.032, 0.045, 0.024, 0.038, 0.044, 0.021]
+    var now = 100.0
+    for gap in jitterGaps {
+        _ = pacer.recordLiveFrame(
+            pixelBuffer: src.pixelBuffer,
+            presentationTime: CMTime(seconds: now, preferredTimescale: 60000),
+            now: now
+        )
+        // Probe multiple ticks inside the jitter gap before next live frame arrives.
+        let probe1 = now + min(0.020, gap - 0.001)
+        let probe2 = now + gap - 0.001
+        expect(pacer.nextIdleFrame(now: probe1, hostTime: CMTime(seconds: probe1, preferredTimescale: 60000)) == nil,
+               "20-45ms active jitter must not trigger idle frame")
+        expect(pacer.nextIdleFrame(now: probe2, hostTime: CMTime(seconds: probe2, preferredTimescale: 60000)) == nil,
+               "20-45ms active jitter must not trigger idle frame at gap end")
+        now += gap
+    }
+    expect(pacer.copyCount == 0, "Active 60Hz motion with 20-45ms jitter must perform zero copies")
+
+    // Final live frame, then screen becomes truly still past 60ms grace.
+    _ = pacer.recordLiveFrame(
+        pixelBuffer: src.pixelBuffer,
+        presentationTime: CMTime(seconds: now, preferredTimescale: 60000),
+        now: now
+    )
+    let beforeGrace = now + 0.055
+    expect(pacer.nextIdleFrame(now: beforeGrace, hostTime: CMTime(seconds: beforeGrace, preferredTimescale: 60000)) == nil,
+           "55ms stillness must stay within 60ms grace")
+    expect(pacer.copyCount == 0, "Must not copy before grace expires")
+
+    let firstIdleAt = now + pacer.idleGraceSeconds + 0.001
+    guard let firstIdle = pacer.nextIdleFrame(now: firstIdleAt, hostTime: CMTime(seconds: firstIdleAt, preferredTimescale: 60000)) else {
+        expect(false, "Expected first idle frame once 60ms grace elapses")
+        return
+    }
+    expect(pacer.copyCount == 1, "Must perform exactly one Copy-on-Idle copy when entering idle")
+
+    let secondIdleAt = firstIdleAt + pacer.idleIntervalSeconds
+    guard let secondIdle = pacer.nextIdleFrame(now: secondIdleAt, hostTime: CMTime(seconds: secondIdleAt, preferredTimescale: 60000)) else {
+        expect(false, "Expected steady second idle frame at 1/60s")
+        return
+    }
+    expect(secondIdle.pixelBuffer === firstIdle.pixelBuffer && pacer.copyCount == 1,
+           "Subsequent idle frames must reuse snapshot without extra copies")
+
+    // Verify updatePolicy keeps grace formula consistent.
+    pacer.updatePolicy(.fixed(30), now: secondIdleAt + 0.001)
+    expect(abs(pacer.idleGraceSeconds - (2.5 / 30.0)) < 0.0001,
+           "updatePolicy(.fixed(30)) must update idleGraceSeconds consistently")
+    pacer.updatePolicy(.matchTarget, now: secondIdleAt + 0.002)
+    expect(abs(pacer.idleGraceSeconds - 0.06) < 0.0001,
+           "updatePolicy(.matchTarget) at 60Hz must keep 60ms grace")
+    print("PASS 60Hz active jitter zero-copy debounce and post-grace steady pacing")
+}
+
 @main
 private enum IdleFramePacerTest {
     static func main() {
@@ -968,5 +1107,7 @@ private enum IdleFramePacerTest {
         testMonotonicPTSAndLiveFrameProtection()
         testColorProfileInvalidationAndStopReset()
         testIdleKeyframeRequest()
+        testSourceDisplayRefreshRateCapping()
+        testMirror60HzJitterZeroSpuriousCopyAndGracePacing()
     }
 }

@@ -20,16 +20,15 @@ extension AppController {
     static func effectiveFrameRate(
         negotiatedRawHz: Int32,
         explicitFrameRate: Double?,
-        fallbackHz: Double
+        fallbackHz: Double,
+        sourceDisplayRefreshHz: Double? = nil
     ) -> Double {
-        let negotiatedHz = decodeRefreshHz(negotiatedRawHz)
-        if negotiatedHz > 0 {
-            return negotiatedHz
-        }
-        if let explicitFrameRate {
-            return explicitFrameRate
-        }
-        return fallbackHz
+        IdleFramePacer.effectiveFrameRate(
+            negotiatedRawHz: negotiatedRawHz,
+            explicitFrameRate: explicitFrameRate,
+            fallbackHz: fallbackHz,
+            sourceDisplayRefreshHz: sourceDisplayRefreshHz
+        )
     }
 
     func attachManualDisplay(excluding excludedIDs: Set<UInt32>) throws -> DisplaySession {
@@ -475,7 +474,7 @@ extension AppController {
 
         let captureWidth = negotiatedW > 0 ? negotiatedW : options.width
         let captureHeight = negotiatedH > 0 ? negotiatedH : options.height
-        let captureFrameRate = Self.effectiveFrameRate(
+        let requestedFrameRate = Self.effectiveFrameRate(
             negotiatedRawHz: negotiatedRawHz,
             explicitFrameRate: options.frameRateExplicit ? options.frameRate : nil,
             fallbackHz: targetFrameRate(for: channel)
@@ -525,7 +524,7 @@ extension AppController {
                 needsCreate = !existing.info.createdByUs ||
                     existing.targetPixelWidth != captureWidth ||
                     existing.targetPixelHeight != captureHeight ||
-                    abs(existing.info.refreshRate - captureFrameRate) > 0.02
+                    abs(existing.info.refreshRate - requestedFrameRate) > 0.02
             } else {
                 needsCreate = true
             }
@@ -569,7 +568,7 @@ extension AppController {
                         try DisplaySession.createMatchingDevice(
                             pixelWidth: captureWidth,
                             pixelHeight: captureHeight,
-                            refreshRate: captureFrameRate,
+                            refreshRate: requestedFrameRate,
                             position: positionSnapshot,
                             savedPlacement: placementSnapshot,
                             scalePreset: scalePresetSnapshot,
@@ -633,6 +632,12 @@ extension AppController {
             channel.captureError = nil
             return
         }
+        let captureFrameRate = Self.effectiveFrameRate(
+            negotiatedRawHz: negotiatedRawHz,
+            explicitFrameRate: options.frameRateExplicit ? options.frameRate : nil,
+            fallbackHz: targetFrameRate(for: channel),
+            sourceDisplayRefreshHz: displaySession.info.refreshRate
+        )
         weak var weakPipeline: CapturePipeline?
         let pipeline = CapturePipeline(
             displayID: displaySession.info.displayID,

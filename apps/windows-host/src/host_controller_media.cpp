@@ -145,8 +145,12 @@ void HostController::ensure_capture_for_channel(
   sync_in.capture_running = cap_running_now;
   sync_in.is_reconfiguring = is_reconfiguring || awaiting_first_idr;
   sync_in.awaiting_first_idr = awaiting_first_idr;
+  sync_in.color_profile_received = (color_rev > 0);
   const auto sync_plan = plan_pixel_format_sync(sync_in);
   if (sync_in.is_reconfiguring && !sync_in.awaiting_first_idr) {
+    // Stop the old-format capture immediately during AwaitingReady / AwaitingCommitted
+    // so stale NV12/P010 frames cannot keep flooding the queue or stall reconfiguration.
+    stop_capture_for_channel_locked(ch);
     return;
   }
   if (sync_plan.kind == PixelFormatSyncKind::ReconfigureAndWait) {
@@ -209,8 +213,19 @@ void HostController::ensure_capture_for_channel(
   CaptureOptions cap_opts;
   cap_opts.hevc = negotiated_hevc;
   cap_opts.pixel_format = sync_plan.target_pixel_format;
-  cap_opts.dynamic_range_mode = req_dr;
-  cap_opts.requested_dynamic_range_raw = req_dr_raw;
+  // Before the client sends its first SetColorProfile, honor negotiated P010
+  // with Sdr10Bit so CaptureEncoder does not treat default Sdr8Bit + P010 as a mismatch.
+  const bool initial_p010_default =
+      (color_rev == 0 && sync_plan.target_pixel_format ==
+                             deskmate::protocol::PixelFormat::P010);
+  cap_opts.dynamic_range_mode =
+      initial_p010_default ? deskmate::protocol::DynamicRangeMode::Sdr10Bit
+                           : req_dr;
+  cap_opts.requested_dynamic_range_raw =
+      initial_p010_default
+          ? static_cast<std::uint8_t>(
+                deskmate::protocol::DynamicRangeMode::Sdr10Bit)
+          : req_dr_raw;
   cap_opts.peer_supports_hdr10 = ch->session->peer_supports_hdr10();
   cap_opts.hardware_main10_available = hevc_main10_available_;
   cap_opts.force_fallback_8bit = sync_plan.fallback_8bit;
@@ -327,6 +342,7 @@ void HostController::ensure_capture_for_channel(
       }
     }
   } else {
+    bool reuse_existing_vdd = false;
     {
       std::lock_guard lock(mutex_);
       if (auto_virtual_display_ && !ch->owns_virtual_display) {
@@ -340,10 +356,12 @@ void HostController::ensure_capture_for_channel(
         const bool has_unused_virtual =
             pick_unused_virtual_monitor(monitors_, used_handles) != nullptr;
         need_virtual_display = !has_unused_virtual;
+      } else if (auto_virtual_display_ && ch->owns_virtual_display) {
+        reuse_existing_vdd = true;
       }
     }
 
-    if (auto_virtual_display_) {
+    if (auto_virtual_display_ && !reuse_existing_vdd) {
       std::string topo_log;
       // Split clone paths only; create_display() below activates its own
       // virtual target explicitly. Log both success and the explicit-path
@@ -451,6 +469,7 @@ void HostController::ensure_capture_for_channel(
       return;
     }
 
+    bool mode_applied = false;
     if (active_monitor_handle != 0 &&
         should_apply_virtual_display_mode(
             active_monitor_is_virtual, need_virtual_display, active_monitor_w,
@@ -460,6 +479,7 @@ void HostController::ensure_capture_for_channel(
       if (vdd_.apply_display_mode(active_monitor_handle, cap_opts.width,
                                   cap_opts.height, target_hz_int, mode_log) &&
           !mode_log.empty()) {
+        mode_applied = true;
         append_log("[link " + std::to_string(ch->link_id) + "] 切换虚拟屏模式" +
                    mode_log);
         std::lock_guard lock(mutex_);
@@ -496,15 +516,18 @@ void HostController::ensure_capture_for_channel(
       }
     }
 
+    bool dpi_applied = false;
     if (need_dpi_scale && active_monitor_handle != 0) {
       std::string scale_log;
       bool applied = false;
       if (desired_scale_percent > 0) {
         applied = vdd_.apply_dpi_scale_percent(active_monitor_handle,
                                                desired_scale_percent, scale_log);
+        dpi_applied = applied;
       } else if (desired_scale != DisplayScalePreset::Standard) {
         applied = vdd_.apply_dpi_scale_preset(active_monitor_handle,
                                               desired_scale, scale_log);
+        dpi_applied = applied;
       } else {
         applied = true;
       }
@@ -520,7 +543,12 @@ void HostController::ensure_capture_for_channel(
 
     // Arrange extended monitor positions BEFORE opening DXGI OutputDuplication:
     // ChangeDisplaySettingsExW invalidates active duplications with ACCESS_LOST.
-    rearrange_monitors();
+    // Skip redundant topology rearrangement when reusing an existing virtual
+    // display with unchanged mode/DPI (e.g. NV12 <-> P010 pixel-format switch).
+    if (!(reuse_existing_vdd && active_monitor_handle != 0 &&
+          active_monitor_is_virtual && !mode_applied && !dpi_applied)) {
+      rearrange_monitors();
+    }
     std::string snapback_dev;
     std::uintptr_t snapback_mon = 0;
     SnapbackRect snapback_rect{};
@@ -584,10 +612,20 @@ void HostController::ensure_capture_for_channel(
   });
   cap_opts.is_virtual_display = active_monitor_is_virtual;
   cap_opts.vdd_backend = vdd_status_cached(false).backend;
+  const auto expected_pf = cap_opts.pixel_format;
   const bool ok = capture->start(
       cap_opts,
-      [weak_ch](EncodedAccessUnit unit) {
+      [weak_ch, expected_pf](EncodedAccessUnit unit) {
         if (auto locked = weak_ch.lock()) {
+          if (locked->session->is_reconfiguring()) {
+            if (!locked->session->is_awaiting_first_idr()) {
+              return;
+            }
+            const auto neg = locked->session->negotiated_profile();
+            if (!neg.has_value() || neg->pixel_format != expected_pf) {
+              return;
+            }
+          }
           locked->session->submit_video(std::move(unit.annex_b),
                                         unit.timestamp_us, unit.keyframe);
           {

@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -52,6 +53,64 @@ namespace deskmate::windows {
   return chunk;
 }
 
+enum class UsbLinkSpeed : std::uint8_t {
+  Unknown = 0,
+  Low,
+  Full,
+  High,
+  Super,
+  SuperPlus,
+  SuperPlusX2,
+};
+
+inline constexpr std::size_t kSafeOutSlotCount = 8U;
+inline constexpr std::size_t kMaxOutSlotCount = 12U;
+
+[[nodiscard]] inline const char* usb_link_speed_label(
+    UsbLinkSpeed speed) noexcept {
+  switch (speed) {
+    case UsbLinkSpeed::Low:
+      return "Low";
+    case UsbLinkSpeed::Full:
+      return "Full";
+    case UsbLinkSpeed::High:
+      return "High";
+    case UsbLinkSpeed::Super:
+      return "Super";
+    case UsbLinkSpeed::SuperPlus:
+      return "Super+";
+    case UsbLinkSpeed::SuperPlusX2:
+      return "Super+x2";
+    case UsbLinkSpeed::Unknown:
+    default:
+      return "Unknown";
+  }
+}
+
+// Selects the active Bulk OUT in-flight URB slot budget.
+// Redline (v1.7.1 / 110b0c1): HarmonyOS f_accessory UDC request rings on
+// USB 2.0 / unknown-speed links STALL when > 8 Bulk OUT URBs are in flight.
+// Only verified SuperSpeed+ links may raise the budget to 12, and any Bulk OUT
+// STALL/ERROR/TIMEOUT latches fallback back to 8 for that device.
+[[nodiscard]] inline constexpr std::size_t select_bulk_out_slot_count(
+    UsbLinkSpeed speed, bool stall_fallback_latched) noexcept {
+  if (stall_fallback_latched) {
+    return kSafeOutSlotCount;
+  }
+  switch (speed) {
+    case UsbLinkSpeed::Super:
+    case UsbLinkSpeed::SuperPlus:
+    case UsbLinkSpeed::SuperPlusX2:
+      return kMaxOutSlotCount;
+    case UsbLinkSpeed::Unknown:
+    case UsbLinkSpeed::Low:
+    case UsbLinkSpeed::Full:
+    case UsbLinkSpeed::High:
+    default:
+      return kSafeOutSlotCount;
+  }
+}
+
 struct ScannedUsbDevice {
   deskmate::platform::AoaIdentity identity;
   std::uint16_t vendor_id{};
@@ -72,7 +131,10 @@ class LibusbBulkTransport final : public LinkTransport {
                       std::uint8_t endpoint_out, std::string device_id,
                       int interface_number = -1,
                       libusb_context* context = nullptr,
-                      bool owns_context = false);
+                      bool owns_context = false,
+                      UsbLinkSpeed link_speed = UsbLinkSpeed::Unknown,
+                      std::size_t initial_out_slots = kSafeOutSlotCount,
+                      std::function<void()> on_out_slot_fallback = {});
   ~LibusbBulkTransport() override;
 
   LibusbBulkTransport(const LibusbBulkTransport&) = delete;
@@ -111,6 +173,12 @@ class LibusbBulkTransport final : public LinkTransport {
     std::lock_guard lock(mutex_);
     return last_error_;
   }
+  [[nodiscard]] std::string usb_speed_label() const override {
+    return usb_link_speed_label(link_speed_);
+  }
+  [[nodiscard]] std::size_t active_out_slots() const override {
+    return active_out_slots_.load(std::memory_order_acquire);
+  }
   void set_rx_callback(std::function<void()> callback) override;
   [[nodiscard]] bool consume_until_client_hello() override;
   void drain_rx() override;
@@ -137,6 +205,7 @@ class LibusbBulkTransport final : public LinkTransport {
   void report_error(const std::string& message);
   void wake_reader();
   void notify_rx();
+  void trigger_out_slot_fallback();
 
   [[maybe_unused]] libusb_device_handle* handle_;
   [[maybe_unused]] std::uint8_t endpoint_in_;
@@ -145,6 +214,10 @@ class LibusbBulkTransport final : public LinkTransport {
   [[maybe_unused]] libusb_context* context_;
   [[maybe_unused]] bool owns_context_{false};
   std::string device_id_;
+  UsbLinkSpeed link_speed_{UsbLinkSpeed::Unknown};
+  std::atomic<std::size_t> active_out_slots_{kSafeOutSlotCount};
+  std::function<void()> on_out_slot_fallback_;
+  std::atomic<bool> out_slot_fallback_notified_{false};
   std::atomic<bool> stop_{false};
   std::atomic<bool> closed_{false};
   std::atomic<bool> failed_{false};
@@ -181,7 +254,7 @@ class LibusbBulkTransport final : public LinkTransport {
 
   static constexpr std::size_t kInTransferCount = 4;
   static constexpr std::size_t kInTransferBytes = 16384;
-  static constexpr std::size_t kOutSlotCount = 8;
+  static constexpr std::size_t kOutSlotCount = kMaxOutSlotCount;
   static constexpr std::size_t kMaxOutTransferBytes = 16384;
 
   [[maybe_unused]] std::array<libusb_transfer*, kInTransferCount>
@@ -282,6 +355,13 @@ class LibusbAoaDiscovery final : public AoaDiscovery {
   std::unordered_map<std::string, std::uint32_t> aoa_protocol_failure_counts_;
   std::unordered_map<std::string, std::string> aoa_suspected_labels_;
   std::chrono::steady_clock::time_point last_aoa_start_at_{};
+
+  struct DegradedOutSlotRegistry {
+    std::mutex mutex;
+    std::unordered_set<std::string> device_ids;
+  };
+  std::shared_ptr<DegradedOutSlotRegistry> degraded_out_slots_{
+      std::make_shared<DegradedOutSlotRegistry>()};
 };
 
 }  // namespace deskmate::windows

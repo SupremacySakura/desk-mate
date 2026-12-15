@@ -67,6 +67,10 @@ void SessionLink::start_new_session(std::uint32_t video_stream_id,
   auto cfg = deskmate::platform::make_host_session_config(
       video_stream_id, config_id, width_, height_, hz_, allow_hevc_,
       accept_device_resolution_.load(std::memory_order_acquire));
+  cfg.scheduler.max_video_urbs =
+      transport_ != nullptr
+          ? std::max<std::size_t>(8U, transport_->active_out_slots())
+          : 8U;
   std::uint16_t input_caps =
       deskmate::protocol::kInputCapHidKeyboard |
       deskmate::protocol::kInputCapConsumerKeys |
@@ -328,33 +332,50 @@ bool SessionLink::peer_supports_hdr10() const {
 
 bool SessionLink::request_pixel_format_reconfigure(
     deskmate::protocol::PixelFormat target_format) {
-  std::lock_guard lock(session_mutex_);
-  if (session_ == nullptr ||
-      session_->state() != deskmate::protocol::SessionState::Streaming) {
-    return false;
-  }
-  const auto& negotiated = session_->negotiated_stream();
-  if (!negotiated.has_value()) {
-    return false;
-  }
-  if (negotiated->profile.pixel_format == target_format) {
-    return true;
-  }
-  if (target_format == deskmate::protocol::PixelFormat::P010) {
-    if (!allow_hevc_ || !allow_hdr10_p010_ ||
-        negotiated->profile.encoder != deskmate::protocol::VideoEncoder::Hevc) {
+  bool started = false;
+  {
+    std::lock_guard lock(session_mutex_);
+    if (session_ == nullptr ||
+        session_->state() != deskmate::protocol::SessionState::Streaming) {
       return false;
     }
+    const auto& negotiated = session_->negotiated_stream();
+    if (!negotiated.has_value()) {
+      return false;
+    }
+    if (negotiated->profile.pixel_format == target_format) {
+      return true;
+    }
+    if (target_format == deskmate::protocol::PixelFormat::P010) {
+      if (!allow_hevc_ || !allow_hdr10_p010_ ||
+          negotiated->profile.encoder != deskmate::protocol::VideoEncoder::Hevc) {
+        return false;
+      }
+    }
+    deskmate::protocol::StreamProfile next_profile = negotiated->profile;
+    next_profile.pixel_format = target_format;
+    std::uint32_t next_stream_id = random_nonzero_u32();
+    if (next_stream_id == negotiated->video_stream_id) {
+      next_stream_id = (next_stream_id ^ 0x5A5A5A5AU) | 1U;
+    }
+    const std::uint32_t next_config_id = ++next_config_id_;
+    started =
+        session_->reconfigure(next_profile, next_config_id, next_stream_id) ==
+        deskmate::protocol::SessionCommandStatus::Ok;
   }
-  deskmate::protocol::StreamProfile next_profile = negotiated->profile;
-  next_profile.pixel_format = target_format;
-  std::uint32_t next_stream_id = random_nonzero_u32();
-  if (next_stream_id == negotiated->video_stream_id) {
-    next_stream_id = (next_stream_id ^ 0x5A5A5A5AU) | 1U;
+  if (started) {
+    // Flush stale frames from the previous pixel format outside session_mutex_
+    // (strict lock order: never nest video_mutex_ inside session_mutex_).
+    std::lock_guard vlock(video_mutex_);
+    video_queue_.clear();
+    queued_video_frames_.store(0, std::memory_order_release);
+    scheduler_congested_.store(false, std::memory_order_release);
+    pending_video_bytes_.store(0, std::memory_order_release);
+    drop_until_keyframe_.store(false, std::memory_order_release);
+    local_keyframe_pending_.store(false, std::memory_order_release);
+    last_local_idr_request_ns_.store(0, std::memory_order_release);
   }
-  const std::uint32_t next_config_id = ++next_config_id_;
-  return session_->reconfigure(next_profile, next_config_id, next_stream_id) ==
-         deskmate::protocol::SessionCommandStatus::Ok;
+  return started;
 }
 
 void SessionLink::send_color_profile_ack(
@@ -540,6 +561,15 @@ std::string SessionLink::failure_reason() const {
 
 std::string SessionLink::transport_last_error() const {
   return transport_ != nullptr ? transport_->last_error() : std::string{};
+}
+
+std::string SessionLink::usb_speed_label() const {
+  return transport_ != nullptr ? transport_->usb_speed_label()
+                               : std::string("Unknown");
+}
+
+std::size_t SessionLink::active_out_slots() const {
+  return transport_ != nullptr ? transport_->active_out_slots() : 8U;
 }
 
 std::uint64_t SessionLink::rx_bytes() const {
@@ -951,7 +981,7 @@ void SessionLink::pump() {
   session_->pump();
   const std::size_t pending_bytes = session_->pending_video_bytes();
   pending_video_bytes_.store(pending_bytes, std::memory_order_relaxed);
-  scheduler_congested_.store(pending_bytes >= 384U * 1024U,
+  scheduler_congested_.store(pending_bytes >= kSchedulerCongestedPendingBytes,
                              std::memory_order_relaxed);
 }
 

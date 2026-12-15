@@ -20,20 +20,22 @@
 
 namespace deskmate::windows {
 
-LibusbBulkTransport::LibusbBulkTransport(libusb_device_handle* handle,
-                                         std::uint8_t endpoint_in,
-                                         std::uint8_t endpoint_out,
-                                         std::string device_id,
-                                         int interface_number,
-                                         libusb_context* context,
-                                         bool owns_context)
+LibusbBulkTransport::LibusbBulkTransport(
+    libusb_device_handle* handle, std::uint8_t endpoint_in,
+    std::uint8_t endpoint_out, std::string device_id, int interface_number,
+    libusb_context* context, bool owns_context, UsbLinkSpeed link_speed,
+    std::size_t initial_out_slots, std::function<void()> on_out_slot_fallback)
     : handle_(handle),
       endpoint_in_(endpoint_in),
       endpoint_out_(endpoint_out),
       interface_number_(interface_number),
       context_(context),
       owns_context_(owns_context),
-      device_id_(std::move(device_id)) {
+      device_id_(std::move(device_id)),
+      link_speed_(link_speed),
+      active_out_slots_(
+          std::clamp(initial_out_slots, kSafeOutSlotCount, kMaxOutSlotCount)),
+      on_out_slot_fallback_(std::move(on_out_slot_fallback)) {
   for (std::size_t i = 0; i < kInTransferCount; ++i) {
     in_transfers_[i] = libusb_alloc_transfer(0);
   }
@@ -295,6 +297,7 @@ void LibusbBulkTransport::handle_out_complete(libusb_transfer* transfer) {
       // popped it. A timed-out URB therefore leaves a hole in the framed
       // stream that no retry can fill: fail the link and re-handshake.
       // With the 2 s timeout this only fires on a genuinely wedged pipe.
+      trigger_out_slot_fallback();
       write_timeouts_.fetch_add(1, std::memory_order_relaxed);
       write_blocked_.store(true, std::memory_order_relaxed);
       failed_.store(true, std::memory_order_release);
@@ -312,6 +315,7 @@ void LibusbBulkTransport::handle_out_complete(libusb_transfer* transfer) {
     case LIBUSB_TRANSFER_CANCELLED:
       break;
     default:
+      trigger_out_slot_fallback();
       bulk_errors_.fetch_add(1, std::memory_order_relaxed);
       write_blocked_.store(true, std::memory_order_relaxed);
       failed_.store(true, std::memory_order_release);
@@ -487,6 +491,16 @@ void LibusbBulkTransport::notify_rx() {
   }
 }
 
+void LibusbBulkTransport::trigger_out_slot_fallback() {
+  const std::size_t previous =
+      active_out_slots_.exchange(kSafeOutSlotCount, std::memory_order_acq_rel);
+  if (previous > kSafeOutSlotCount &&
+      !out_slot_fallback_notified_.exchange(true, std::memory_order_acq_rel) &&
+      on_out_slot_fallback_) {
+    on_out_slot_fallback_();
+  }
+}
+
 deskmate::protocol::IoResult LibusbBulkTransport::read(
     std::span<std::uint8_t> destination) {
   std::lock_guard lock(mutex_);
@@ -531,8 +545,12 @@ deskmate::protocol::IoResult LibusbBulkTransport::write(
   // Arm the wake flag *before* scanning: a completion that races with this
   // write either frees a slot we then take, or sees the flag and notifies.
   out_wake_needed_.store(true, std::memory_order_release);
+  const std::size_t slot_limit = std::clamp(
+      active_out_slots_.load(std::memory_order_acquire), kSafeOutSlotCount,
+      kMaxOutSlotCount);
   OutSlot* slot = nullptr;
-  for (auto& candidate : out_slots_) {
+  for (std::size_t i = 0; i < slot_limit; ++i) {
+    auto& candidate = out_slots_[i];
     if (candidate.transfer == nullptr) {
       continue;
     }
@@ -574,6 +592,7 @@ deskmate::protocol::IoResult LibusbBulkTransport::write(
       notify_rx();
       return {deskmate::protocol::IoStatus::Closed, 0};
     }
+    trigger_out_slot_fallback();
     return {deskmate::protocol::IoStatus::WouldBlock, 0};
   }
   return {deskmate::protocol::IoStatus::Ok, chunk};
@@ -638,20 +657,25 @@ namespace deskmate::windows {
 
 // Stub build: link/session logic still compiles and is testable, but there is
 // no USB backend until libusb is provided (vcpkg or portable build on Windows).
-LibusbBulkTransport::LibusbBulkTransport(libusb_device_handle* handle,
-                                         std::uint8_t endpoint_in,
-                                         std::uint8_t endpoint_out,
-                                         std::string device_id,
-                                         int interface_number,
-                                         libusb_context* context,
-                                         bool owns_context)
+LibusbBulkTransport::LibusbBulkTransport(
+    libusb_device_handle* handle, std::uint8_t endpoint_in,
+    std::uint8_t endpoint_out, std::string device_id, int interface_number,
+    libusb_context* context, bool owns_context, UsbLinkSpeed link_speed,
+    std::size_t initial_out_slots, std::function<void()> on_out_slot_fallback)
     : handle_(handle),
       endpoint_in_(endpoint_in),
       endpoint_out_(endpoint_out),
       interface_number_(interface_number),
       context_(context),
       owns_context_(owns_context),
-      device_id_(std::move(device_id)) {}
+      device_id_(std::move(device_id)),
+      link_speed_(link_speed),
+      active_out_slots_(
+          initial_out_slots < kSafeOutSlotCount
+              ? kSafeOutSlotCount
+              : (initial_out_slots > kMaxOutSlotCount ? kMaxOutSlotCount
+                                                      : initial_out_slots)),
+      on_out_slot_fallback_(std::move(on_out_slot_fallback)) {}
 
 LibusbBulkTransport::~LibusbBulkTransport() = default;
 
@@ -668,6 +692,7 @@ deskmate::protocol::IoResult LibusbBulkTransport::write(
 void LibusbBulkTransport::cancel() {}
 void LibusbBulkTransport::wake_reader() {}
 void LibusbBulkTransport::notify_rx() {}
+void LibusbBulkTransport::trigger_out_slot_fallback() {}
 void LibusbBulkTransport::set_rx_callback(std::function<void()>) {}
 bool LibusbBulkTransport::consume_until_client_hello() { return false; }
 void LibusbBulkTransport::drain_rx() {}
