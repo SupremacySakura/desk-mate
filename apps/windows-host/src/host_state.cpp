@@ -555,6 +555,8 @@ bool SettingsStore::load() {
   }
   prefs_.auto_virtual_display =
       root.get_bool("auto_virtual_display", prefs_.auto_virtual_display);
+  prefs_.window_snapback_enabled =
+      root.get_bool("window_snapback_enabled", prefs_.window_snapback_enabled);
   if (const auto pos =
           display_position_from_id(root.get_string("default_position", "right"));
       pos.has_value()) {
@@ -659,6 +661,8 @@ bool SettingsStore::save() const {
   out << "{\n";
   out << "  \"auto_virtual_display\": "
       << (prefs_.auto_virtual_display ? "true" : "false") << ",\n";
+  out << "  \"window_snapback_enabled\": "
+      << (prefs_.window_snapback_enabled ? "true" : "false") << ",\n";
   out << "  \"default_position\": \""
       << display_position_id(prefs_.default_position) << "\",\n";
   out << "  \"default_virtual_scale_percent\": "

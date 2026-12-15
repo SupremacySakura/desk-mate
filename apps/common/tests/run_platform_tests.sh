@@ -90,6 +90,7 @@ build "$BUILD/windows-host-smoke" \
   "$ROOT/apps/windows-host/src/updater.cpp" \
   "$ROOT/apps/windows-host/src/usb_onboarding.cpp" \
   "$ROOT/apps/windows-host/src/virtual_display.cpp" \
+  "$ROOT/apps/windows-host/src/window_snapback.cpp" \
   "${COMMON_SOURCES[@]}" "${CORE_SOURCES[@]}"
 
 build "$BUILD/harmonyos-mic-lifecycle-tests" \

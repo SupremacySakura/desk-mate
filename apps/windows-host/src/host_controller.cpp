@@ -90,6 +90,12 @@ HostController::HostController(HostOptions options, std::string settings_path)
   auto_connect_on_plug_.store(prefs.auto_connect_on_plug,
                               std::memory_order_relaxed);
   updater_.set_preferences(prefs.auto_check_updates, prefs.update_mirror_prefix);
+  window_snapback_enabled_ = prefs.window_snapback_enabled;
+  window_snapback_.set_storage_path(
+      WindowSnapbackManager::default_storage_path_for_settings(store_.path()));
+  window_snapback_.set_enabled(window_snapback_enabled_);
+  window_snapback_.set_log_callback(
+      [this](std::string msg) { append_log(std::move(msg)); });
 
 #ifdef _WIN32
   hevc_available_ = options_.codec_explicit
@@ -141,7 +147,11 @@ HostController::HostController(HostOptions options, std::string settings_path)
   touch_bar_.set_spectrum_interest_callback([this] { sync_audio_capture(); });
 }
 
-HostController::~HostController() { stop(); }
+HostController::~HostController() {
+  stop();
+  window_snapback_.set_log_callback(nullptr);
+  window_snapback_.shutdown();
+}
 
 void HostController::start() {
   {
@@ -176,19 +186,22 @@ void HostController::stop() {
     relaunch_lifecycle_->alive = false;
     relaunch_lifecycle_->owner = nullptr;
   }
+  bool was_started = false;
   {
     std::lock_guard lock(mutex_);
     uipi_relaunch_in_progress_ = false;
     uipi_relaunch_active_.store(
         uipi_relaunch_in_progress_ || elevated_restart_requested_,
         std::memory_order_release);
-    if (!started_) {
-      return;
-    }
+    was_started = started_;
     started_ = false;
   }
-  stop_service_internal();
-  touch_bar_.stop();
+  if (was_started) {
+    stop_service_internal();
+    touch_bar_.stop();
+  }
+  window_snapback_.set_log_callback(nullptr);
+  window_snapback_.shutdown();
 }
 
 void HostController::start_service_internal() {
@@ -340,6 +353,9 @@ void HostController::stop_service_internal() {
     ch->capture_sync.stop_and_join();
     stop_capture_for_channel(ch);
     if (ch->owns_virtual_display) {
+      capture_snapback_before_destroy_unlocked(ch);
+      window_snapback_.cancel_for_link(ch->link_id);
+      ch->snapback_restored_for_display = false;
       vdd_.destroy_display(ch->link_id);
       invalidate_vdd_status();
       ch->owns_virtual_display = false;
@@ -352,11 +368,40 @@ void HostController::stop_service_internal() {
     }
     touch_bar_.on_link_disconnected(ch->link_id);
   }
+  window_snapback_.cancel_all();
   vdd_.destroy_all();
   invalidate_vdd_status();
   discovery_.reset();
   update_power_assertion();
   append_log("[service] USB AOA 服务已停止");
+}
+
+void HostController::capture_snapback_before_destroy_unlocked(
+    const std::shared_ptr<LinkChannel>& ch) {
+  if (ch == nullptr) {
+    return;
+  }
+  std::string device_id;
+  std::uintptr_t monitor_handle = 0;
+  SnapbackRect monitor_rect{};
+  {
+    std::lock_guard lock(mutex_);
+    if (ch->device_id.empty() || ch->monitor_handle == 0 ||
+        ch->capture_work_mode !=
+            deskmate::protocol::WorkMode::ExtendedDisplay) {
+      return;
+    }
+    device_id = ch->device_id;
+    monitor_handle = ch->monitor_handle;
+    for (const auto& m : monitors_) {
+      if (m.handle == monitor_handle) {
+        monitor_rect = SnapbackRect{m.left, m.top, m.width, m.height};
+        break;
+      }
+    }
+  }
+  window_snapback_.capture_before_destroy(device_id, monitor_handle,
+                                          monitor_rect);
 }
 
 void HostController::append_log(const std::string& line) {
@@ -569,6 +614,7 @@ HostUiState HostController::snapshot_ui_state() {
   view.touch_capability =
       describe_touch_capability(touch_mode_, native_touch_available_);
   view.auto_virtual_display = auto_virtual_display_;
+  view.window_snapback_enabled = window_snapback_enabled_;
   view.default_virtual_scale_percent = default_virtual_scale_percent_;
   view.hevc_available = hevc_available_;
   view.hevc_main10_available = hevc_main10_available_;
@@ -1201,6 +1247,7 @@ std::string HostController::build_diagnostic_locked() const {
      << "，剪贴板同步="
      << (clipboard_sync_enabled_.load(std::memory_order_acquire) ? "true"
                                                                  : "false")
+     << "，窗口归位=" << (window_snapback_enabled_ ? "true" : "false")
      << "）\n";
   ss << "在线连接数：" << channels_.size() << "（已记录 "
      << store_.prefs().paired_devices.size() << " 台，显示器数 "

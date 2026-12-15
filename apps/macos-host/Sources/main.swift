@@ -118,6 +118,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let windowModel = HostWindowModel()
     var selectedSource: UInt32?
     var autoVirtualDisplay = true
+    var windowSnapbackEnabled = true
     var displayPosition: DisplayPosition = .right
     var videoEnabled = true
     var allowInput = true
@@ -136,6 +137,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let startupManager = StartupServiceManager()
     var startupStatus = StartupStatus()
     let pairedStore = PairedDeviceStore()
+    let windowSnapback = WindowSnapbackManager()
     let updateManager = UpdateManager()
     var autoStartService = true
     var autoConnectOnPlug = true
@@ -143,8 +145,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var serviceRunning = false
     var serviceTransitioning = false
     var onlineDeviceIDs: Set<String> = []
+    var lastSnapbackSampleUptime: TimeInterval = 0
     static let displayPreference = "preferredExtendedDisplayID"
     static let autoVirtualPreference = "autoVirtualDisplay"
+    static let windowSnapbackPreference = "windowSnapbackEnabled"
     static let positionPreference = "virtualDisplayPosition"
     static let inputPreference = "allowReverseInput"
     static let clipboardSyncPreference = "clipboardSyncEnabled"
@@ -203,6 +207,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
             self.autoVirtualDisplay = UserDefaults.standard.bool(forKey: Self.autoVirtualPreference)
         } else {
             self.autoVirtualDisplay = true
+        }
+        if UserDefaults.standard.object(forKey: Self.windowSnapbackPreference) != nil {
+            self.windowSnapbackEnabled = UserDefaults.standard.bool(forKey: Self.windowSnapbackPreference)
+        } else {
+            self.windowSnapbackEnabled = true
         }
         if let rawPos = UserDefaults.standard.string(forKey: Self.positionPreference),
            let parsedPos = DisplayPosition(rawValue: rawPos) {
@@ -667,6 +676,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
             NSLog("DeskMate: host event %d not applied (status %d)", Int32(event), status)
         }
         if event == DM_HOST_EVENT_WILL_SLEEP {
+            windowSnapback.cancelAllPendingRestores()
             stopAudioCapture()
             ClipboardSyncCoordinator.shared.stop()
             clipboardToastDismissWorkItem?.cancel()
@@ -749,8 +759,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
         powerKeepAlive.release()
         removeStatusItem()
         ClipboardSyncCoordinator.shared.stop()
+        windowSnapback.cancelAllPendingRestores()
         let allChannels = Array(channels.values) + (dryRunChannel.map { [$0] } ?? [])
         for channel in allChannels {
+            if windowSnapbackEnabled && channel.workMode == 1 && !channel.deviceID.isEmpty,
+               let session = channel.displaySession, session.info.createdByUs {
+                windowSnapback.captureFinalSnapshotSync(deviceId: channel.deviceID, displayID: session.info.displayID)
+            }
             channel.displaySession?.destroy()
             channel.displaySession = nil
         }

@@ -41,6 +41,9 @@ void HostController::reap_finished_channels() {
     ch->capture_sync.stop_and_join();
     stop_capture_for_channel(ch);
     if (ch->owns_virtual_display) {
+      capture_snapback_before_destroy_unlocked(ch);
+      window_snapback_.cancel_for_link(ch->link_id);
+      ch->snapback_restored_for_display = false;
       vdd_.destroy_display(ch->link_id);
       invalidate_vdd_status();
       ch->owns_virtual_display = false;
@@ -707,6 +710,9 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
       ch->capture_sync.suspend_and_wait();
       stop_capture_for_channel(ch);
       if (ch->owns_virtual_display) {
+        capture_snapback_before_destroy_unlocked(ch);
+        window_snapback_.cancel_for_link(ch->link_id);
+        ch->snapback_restored_for_display = false;
         vdd_.destroy_display(ch->link_id);
         invalidate_vdd_status();
         ch->owns_virtual_display = false;
@@ -1274,6 +1280,29 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
     if (now >= next_metric_tick) {
       next_metric_tick = now + std::chrono::milliseconds(500);
       update_channel_metrics(ch);
+      std::string snap_dev;
+      std::uintptr_t snap_mon = 0;
+      SnapbackRect snap_rect{};
+      {
+        std::lock_guard lock(mutex_);
+        if (ch->owns_virtual_display &&
+            ch->capture_work_mode ==
+                deskmate::protocol::WorkMode::ExtendedDisplay &&
+            ch->capture_active.load(std::memory_order_acquire) &&
+            !ch->device_id.empty() && ch->monitor_handle != 0) {
+          snap_dev = ch->device_id;
+          snap_mon = ch->monitor_handle;
+          for (const auto& m : monitors_) {
+            if (m.handle == snap_mon) {
+              snap_rect = SnapbackRect{m.left, m.top, m.width, m.height};
+              break;
+            }
+          }
+        }
+      }
+      if (!snap_dev.empty() && snap_mon != 0) {
+        window_snapback_.request_periodic_sample(snap_dev, snap_mon, snap_rect);
+      }
     }
 
     const bool pending_out = ch->session->has_pending_output();

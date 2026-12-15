@@ -135,6 +135,7 @@ extension HostWindow {
         paired_devices: \(state.pairedDevices.count)
         source: \(state.source)
         auto_virtual_display: \(state.autoVirtualDisplay)
+        window_snapback: \(state.windowSnapbackEnabled)
         position: \(state.position.shortLabel)
         video: \(state.video) (enabled=\(state.videoEnabled))
         input: \(state.input) (enabled=\(state.inputEnabled), mode=\(state.touchInputMode.displayName), backend=\(state.touchCapability.activeBackendLabel), events=\(state.inputEventCount))

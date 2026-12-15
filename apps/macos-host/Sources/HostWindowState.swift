@@ -98,6 +98,7 @@ struct HostWindowState: Equatable {
         statusDetail: ""
     )
     var autoVirtualDisplay = true
+    var windowSnapbackEnabled = true
     var position: DisplayPosition = .right
     var negotiatedRefreshLabel = ""
     var idleFrameRatePolicy: IdleFrameRatePolicy = .defaultPolicy

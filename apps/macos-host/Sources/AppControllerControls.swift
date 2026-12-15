@@ -363,6 +363,15 @@ extension AppController {
         }
     }
 
+    func setWindowSnapbackEnabled(_ enabled: Bool) {
+        windowSnapbackEnabled = enabled
+        UserDefaults.standard.set(enabled, forKey: Self.windowSnapbackPreference)
+        if !enabled {
+            windowSnapback.cancelAllPendingRestores()
+        }
+        syncWindow()
+    }
+
     func setAutoVirtual(_ enabled: Bool) {
         guard !options.createDisplay, options.displayID == nil else { return }
         autoVirtualDisplay = enabled
@@ -401,6 +410,7 @@ extension AppController {
                     }
                 } else {
                     if let existing = channel.displaySession, existing.info.createdByUs {
+                        await self.captureWindowSnapbackBeforeDestroy(for: channel, session: existing)
                         channel.displaySession = nil
                         sessionsToDestroy.append(existing)
                     }
@@ -655,6 +665,14 @@ extension AppController {
             manualPreviewSession?.destroy()
             manualPreviewSession = nil
 
+            windowSnapback.cancelAllPendingRestores()
+            let snapbackTargets: [(deviceId: String, displayID: CGDirectDisplayID)] = windowSnapbackEnabled
+                ? activeChannels.compactMap { channel in
+                    guard channel.workMode == 1, !channel.deviceID.isEmpty,
+                          let session = channel.displaySession, session.info.createdByUs else { return nil }
+                    return (deviceId: channel.deviceID, displayID: session.info.displayID)
+                }
+                : []
             for channel in activeChannels {
                 channel.removedFromBridge = true
                 channel.captureWanted = false
@@ -674,7 +692,11 @@ extension AppController {
             latestSnapshot = nil
             syncWindow()
 
-            Task.detached(priority: .userInitiated) { [weak self, bridgeRaw, activeChannels] in
+            let snapback = windowSnapback
+            Task.detached(priority: .userInitiated) { [weak self, bridgeRaw, activeChannels, snapbackTargets, snapback] in
+                for target in snapbackTargets {
+                    await snapback.captureFinalSnapshotAsync(deviceId: target.deviceId, displayID: target.displayID)
+                }
                 // Notify clients before ScreenCaptureKit and display teardown can delay exit.
                 if let bridgeRaw, let ptr = OpaquePointer(bitPattern: bridgeRaw) {
                     dm_bridge_stop(ptr)

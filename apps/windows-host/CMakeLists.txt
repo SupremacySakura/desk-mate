@@ -70,6 +70,7 @@ if(WIN32)
         src/input_injector.cpp
         src/touchbar_coordinator.cpp
         src/trackpad_engine.cpp
+        src/window_snapback.cpp
         src/studio_ui.cpp
         src/studio_ui_glyph.cpp
         src/studio_ui_glyph_data.cpp

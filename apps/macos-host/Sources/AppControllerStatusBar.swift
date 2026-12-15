@@ -221,6 +221,7 @@ extension AppController {
             model: windowModel,
             chooseSource: { [weak self] id in self?.chooseSource(id) },
             setAutoVirtual: { [weak self] enabled in self?.setAutoVirtual(enabled) },
+            setWindowSnapbackEnabled: { [weak self] enabled in self?.setWindowSnapbackEnabled(enabled) },
             setPosition: { [weak self] pos in self?.setPosition(pos, for: self?.activeTargetLinkID()) },
             setDefaultPosition: { [weak self] pos in self?.setDefaultPosition(pos) },
             selectLink: { [weak self] linkID in self?.selectLink(linkID) },
@@ -308,7 +309,12 @@ extension AppController {
             self.dryRunChannel = nil
             self.manualPreviewSession?.destroy()
             self.manualPreviewSession = nil
+            self.windowSnapback.cancelAllPendingRestores()
             for channel in activeChannels {
+                if self.windowSnapbackEnabled && channel.workMode == 1 && !channel.deviceID.isEmpty,
+                   let session = channel.displaySession, session.info.createdByUs {
+                    self.windowSnapback.captureFinalSnapshotSync(deviceId: channel.deviceID, displayID: session.info.displayID)
+                }
                 channel.removedFromBridge = true
                 channel.captureWanted = false
                 channel.capturePausedForSystemState = false

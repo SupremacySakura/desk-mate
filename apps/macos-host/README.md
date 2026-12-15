@@ -15,7 +15,7 @@ cd apps/macos-host
 make app      # 生成 build/桌伴副屏.app
 make libusb   # 可选：按 MIN_MACOS_VERSION ?= 15.0 编译独立 libusb 并缓存到 build/
 make dmg      # 自动校验/补编 <= 15.0 兼容 libusb，生成并签名 .dmg/.zip 到 dist/macos/
-make test     # 打包/参数/minos/链接/脱敏契约检查、usb-byte-io-test、trackpad-keyboard-test、idle-frame-pacer-test、hdr10-pipeline-test、dock-power-policy-test 与 touch-bar-action-router-test
+make test     # 打包/参数/minos/链接/脱敏契约检查、usb-byte-io-test、trackpad-keyboard-test、idle-frame-pacer-test、hdr10-pipeline-test、dock-power-policy-test、touch-bar-action-router-test 与 window-snapback-test
 ```
 
 依赖：Xcode 命令行工具、`libusb`（`brew install libusb`，优先复用已缓存的
@@ -109,7 +109,7 @@ make device-foreground \
 ## 权限
 
 - **屏幕录制**：必需。缺失时主窗口会引导打开系统设置；授权后可重试，如系统要求则重新打开 DeskMate。
-- **辅助功能**：只影响反向输入。授权并在 DeskMate 设置中开启开关后，平板才可操作 Mac；不授权仍可接收画面。
+- **辅助功能**：用于反向输入与「拔插自动恢复副屏窗口」（默认开启，可在设置页「显示与布局」中关闭）。授权后支持平板操作 Mac 及重连重建虚拟屏时自动归位原副屏窗口；未授权时静默跳过且绝不主动弹窗，仍可正常接收画面。
 - **跨端剪贴板同步（纯 USB）**：零额外系统权限（基于 `NSPasteboard.general`）。流式链路协商 `kInputCapClipboardSync (0x0080)` 且「设置 → 通用 → 跨端剪贴板同步（纯 USB）」开启时自动同步 UTF-8 纯文本（上限 64 KB / 65,536 字节，带 1500 ms FNV-1a 防回环抑制，无符合条件的连接时零空闲轮询）。
 - **虚拟麦克风插件（纯 USB 上行，可选）**：应用内置双架构（`arm64 + x86_64`）无外部依赖 AudioServerPlugIn `DeskMateVirtualMic.driver`（设备名「桌伴副屏麦克风 (DeskMate Mic)」，48 kHz 1/2ch）。首次在侧边栏开启设备麦克风时引导一键管理员安装至 `/Library/Audio/Plug-Ins/HAL/`（同步清除 quarantine、设 `root:wheel`、ad-hoc 签名并平滑重启 `coreaudiod`），设置页支持一键卸载。
   - **共享内存最小权限边界**：App 与 `coreaudiod` HAL 插件通过 `/Library/Application Support/DeskMate/VirtualMic/mic_ring_v2.shm` 交换实时 PCM。安装时会以 `umask 007` 预创建并校验专属目录（`<安装用户>:_coreaudiod`、`02770`）及共享文件（`<安装用户>:_coreaudiod`、`0660`，禁止 `other` 位任何读写/遍历权限）；App 与 HAL 运行期均以 `create_if_missing=false` 打开，统一按「安装用户 owner 位（App）或 `_coreaudiod` 组位（HAL）」双身份校验属主/属组、使用 `O_NOFOLLOW | O_NONBLOCK` 拒绝符号链接，校验 `S_ISREG`、`st_nlink == 1` 并通过 `flock(LOCK_EX)` 保护首次初始化；启动及开启麦源时安全清理旧版遗留 `/tmp/deskmate_virtual_mic_v1.shm`（拒绝删除符号链接），若共享内存校验失败会立即阻断开启并提示重装或修复插件。**多用户约束**：该目录归属于安装虚拟麦克风插件的当前登录用户与 `_coreaudiod` 组，同机其他本地账户无权读取、写入或遍历；若切换其他 macOS 本地账户使用，需在该账户下重新执行一次驱动安装/修复权限。

@@ -238,6 +238,17 @@ extension HostWindow {
 
             Rectangle().fill(StudioPalette.softHairline).frame(height: 1.0)
 
+            controlToggleRow(
+                title: "拔插自动恢复副屏窗口",
+                subtitle: state.inputPermission
+                    ? "重新连接并恢复虚拟副屏后，自动将原副屏窗口还原至相对位置与尺寸"
+                    : "需开启辅助功能权限以自动归位窗口（无权限时将静默跳过）",
+                isOn: state.windowSnapbackEnabled,
+                action: { setWindowSnapbackEnabled(!state.windowSnapbackEnabled) }
+            )
+
+            Rectangle().fill(StudioPalette.softHairline).frame(height: 1.0)
+
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 8) {
                     Text("默认扩展位置")

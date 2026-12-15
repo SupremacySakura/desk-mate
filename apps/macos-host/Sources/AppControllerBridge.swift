@@ -288,6 +288,9 @@ extension AppController {
         let removedIDs = channels.keys.filter { !activeIDs.contains($0) }
         for linkID in removedIDs {
             if let removed = channels.removeValue(forKey: linkID) {
+                if !removed.deviceID.isEmpty {
+                    windowSnapback.cancelPendingRestore(for: removed.deviceID)
+                }
                 removed.removedFromBridge = true
                 removed.captureWanted = false
                 removed.inputWanted = false
@@ -408,6 +411,7 @@ extension AppController {
         view.touchInputMode = touchInputMode
         view.touchCapability = touchCapability
         view.autoVirtualDisplay = autoVirtualDisplay
+        view.windowSnapbackEnabled = windowSnapbackEnabled
         view.position = targetChannel?.position ?? displayPosition
         if let targetChannel, targetChannel.linkID > 0, let bridge {
             let rawHz = dm_bridge_negotiated_refresh_hz_for_link(bridge, targetChannel.linkID)
@@ -615,7 +619,7 @@ extension AppController {
         }
         let summaryBlock = view.faultSummary.trimmingCharacters(in: .whitespacesAndNewlines)
         view.diagnostic = (summaryBlock.isEmpty ? "" : "\(summaryBlock)\n\n") +
-            "服务：\(serviceRunning ? "运行中" : "已停止")（登录启动=\(view.launchAtLogin)，自动启动=\(autoStartService)，剪贴板同步=\(clipboardSyncEnabled)，HEVC Main10 硬件编码=\(VideoEncoderCore.supportsHardwareMain10())，帧率=由客户端控制，不活跃帧率=\(idleFrameRatePolicy.diagnosticDescription)）\n在线连接数：\(activeSessions.count)（已记录 \(view.pairedDevices.count) 台）\n显示来源：\(view.source)\(channelDiagnostics)\n触控：mode=\(touchInputMode.rawValue) backend=\(touchCapability.activeBackendLabel) allow=\(allowInput) ax=\(cachedAXPermission) postEvent=\(cachedPostEventPermission) totalEvents=\(totalInputs)\n\(fatalError ?? "")\n\(lastRawSnapshot)"
+            "服务：\(serviceRunning ? "运行中" : "已停止")（登录启动=\(view.launchAtLogin)，自动启动=\(autoStartService)，剪贴板同步=\(clipboardSyncEnabled)，窗口归位=\(windowSnapbackEnabled)，HEVC Main10 硬件编码=\(VideoEncoderCore.supportsHardwareMain10())，帧率=由客户端控制，不活跃帧率=\(idleFrameRatePolicy.diagnosticDescription)）\n在线连接数：\(activeSessions.count)（已记录 \(view.pairedDevices.count) 台）\n显示来源：\(view.source)\(channelDiagnostics)\n触控：mode=\(touchInputMode.rawValue) backend=\(touchCapability.activeBackendLabel) allow=\(allowInput) ax=\(cachedAXPermission) postEvent=\(cachedPostEventPermission) totalEvents=\(totalInputs)\n\(fatalError ?? "")\n\(lastRawSnapshot)"
 
         if windowModel.state != view {
             windowModel.state = view
@@ -863,6 +867,17 @@ extension AppController {
                 }
             }
             updateLiveMetrics(for: channel)
+        }
+        if windowSnapbackEnabled && serviceRunning && !powerPolicy.isCaptureSuspended {
+            let now = ProcessInfo.processInfo.systemUptime
+            if now - lastSnapbackSampleUptime >= 4.0 {
+                lastSnapbackSampleUptime = now
+                for channel in channels.values where channel.workMode == 1 && !channel.removedFromBridge && !channel.deviceID.isEmpty {
+                    if let session = channel.displaySession, session.info.createdByUs {
+                        windowSnapback.capturePeriodicSnapshot(deviceId: channel.deviceID, displayID: session.info.displayID)
+                    }
+                }
+            }
         }
         syncAudioCapture()
         syncPowerKeepAlive()
