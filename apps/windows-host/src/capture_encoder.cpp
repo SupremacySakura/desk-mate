@@ -1178,7 +1178,8 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     const UINT32 bitrate = compute_target_bitrate_bps(
         options_.width, options_.height,
         static_cast<int>(std::lround(options_.refresh_hz)), options_.hevc,
-        options_.quality_preset, options_.max_bitrate_mbps);
+        options_.quality_preset, options_.max_bitrate_mbps,
+        options_.usb_high_speed_cap);
 
     ComPtr<IMFAttributes> attrs;
     if (SUCCEEDED(encoder_->GetAttributes(&attrs)) && attrs != nullptr) {
@@ -1262,7 +1263,8 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
 
       VariantInit(&v);
       v.vt = VT_UI4;
-      v.ulVal = static_cast<ULONG>(compute_vbv_buffer_bytes(target_bitrate));
+      v.ulVal = static_cast<ULONG>(
+          compute_vbv_buffer_bytes(target_bitrate, options_.usb_high_speed_cap));
       (void)codec_api_->SetValue(&kCodecApiCommonBufferSize, &v);
 
       VariantInit(&v);

@@ -278,7 +278,7 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
                     configuration.colorSpaceName = colorSpaceName
                 }
                 if #available(macOS 15.0, *) {
-                    configuration.captureDynamicRange = .hdrLocalDisplay
+                    configuration.captureDynamicRange = .hdrCanonicalDisplay
                 }
             } else {
                 configuration.colorMatrix = kCVImageBufferYCbCrMatrix_ITU_R_709_2

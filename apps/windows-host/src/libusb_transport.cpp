@@ -24,7 +24,8 @@ LibusbBulkTransport::LibusbBulkTransport(
     libusb_device_handle* handle, std::uint8_t endpoint_in,
     std::uint8_t endpoint_out, std::string device_id, int interface_number,
     libusb_context* context, bool owns_context, UsbLinkSpeed link_speed,
-    std::size_t initial_out_slots, std::function<void()> on_out_slot_fallback)
+    std::size_t initial_out_slots, std::function<void()> on_out_slot_fallback,
+    std::uint16_t usb_bcd, std::uint16_t bulk_out_max_packet)
     : handle_(handle),
       endpoint_in_(endpoint_in),
       endpoint_out_(endpoint_out),
@@ -33,6 +34,8 @@ LibusbBulkTransport::LibusbBulkTransport(
       owns_context_(owns_context),
       device_id_(std::move(device_id)),
       link_speed_(link_speed),
+      usb_bcd_(usb_bcd),
+      bulk_out_max_packet_(bulk_out_max_packet),
       active_out_slots_(
           std::clamp(initial_out_slots, kSafeOutSlotCount, kMaxOutSlotCount)),
       on_out_slot_fallback_(std::move(on_out_slot_fallback)) {
@@ -79,11 +82,11 @@ LibusbBulkTransport::~LibusbBulkTransport() {
     free_transfers();
   }
   if (handle_ != nullptr) {
-    if (interface_number_ >= 0) {
-      libusb_release_interface(handle_, interface_number_);
-      interface_number_ = -1;
-    }
     if (drained) {
+      if (interface_number_ >= 0) {
+        libusb_release_interface(handle_, interface_number_);
+        interface_number_ = -1;
+      }
       libusb_close(handle_);
     }
     handle_ = nullptr;
@@ -661,7 +664,8 @@ LibusbBulkTransport::LibusbBulkTransport(
     libusb_device_handle* handle, std::uint8_t endpoint_in,
     std::uint8_t endpoint_out, std::string device_id, int interface_number,
     libusb_context* context, bool owns_context, UsbLinkSpeed link_speed,
-    std::size_t initial_out_slots, std::function<void()> on_out_slot_fallback)
+    std::size_t initial_out_slots, std::function<void()> on_out_slot_fallback,
+    std::uint16_t usb_bcd, std::uint16_t bulk_out_max_packet)
     : handle_(handle),
       endpoint_in_(endpoint_in),
       endpoint_out_(endpoint_out),
@@ -670,6 +674,8 @@ LibusbBulkTransport::LibusbBulkTransport(
       owns_context_(owns_context),
       device_id_(std::move(device_id)),
       link_speed_(link_speed),
+      usb_bcd_(usb_bcd),
+      bulk_out_max_packet_(bulk_out_max_packet),
       active_out_slots_(
           initial_out_slots < kSafeOutSlotCount
               ? kSafeOutSlotCount

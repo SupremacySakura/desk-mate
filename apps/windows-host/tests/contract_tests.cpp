@@ -5195,6 +5195,170 @@ void test_usb_speed_slot_policy_and_congestion_threshold() {
         kSafeOutSlotCount);
 }
 
+void test_usb_effective_speed_joint_endpoint_detection() {
+  using namespace deskmate::windows;
+
+  // Reported SuperSpeed+ is preserved directly.
+  CHECK(resolve_effective_usb_link_speed(UsbLinkSpeed::Super, 0x0320, 512) ==
+        UsbLinkSpeed::Super);
+  CHECK(resolve_effective_usb_link_speed(UsbLinkSpeed::SuperPlus, 0x0320,
+                                         1024) == UsbLinkSpeed::SuperPlus);
+  CHECK(resolve_effective_usb_link_speed(UsbLinkSpeed::SuperPlusX2, 0x0320,
+                                         1024) == UsbLinkSpeed::SuperPlusX2);
+
+  // Win11 USB4 / Thunderbolt 4 misreporting High while endpoint maxPacket=1024.
+  const UsbLinkSpeed upgraded =
+      resolve_effective_usb_link_speed(UsbLinkSpeed::High, 0x0320, 1024);
+  CHECK(upgraded == UsbLinkSpeed::Super);
+  CHECK(select_bulk_out_slot_count(upgraded, false) == kMaxOutSlotCount);
+  CHECK(select_bulk_out_slot_count(upgraded, true) == kSafeOutSlotCount);
+
+  // Unknown speed with 1024-byte bulk endpoint also upgrades to Super.
+  CHECK(resolve_effective_usb_link_speed(UsbLinkSpeed::Unknown, 0x0300, 1024) ==
+        UsbLinkSpeed::Super);
+
+  // True USB 2.0 (maxPacket=512) stays High and capped at 8 slots.
+  CHECK(resolve_effective_usb_link_speed(UsbLinkSpeed::High, 0x0210, 512) ==
+        UsbLinkSpeed::High);
+  CHECK(resolve_effective_usb_link_speed(UsbLinkSpeed::Full, 0x0200, 64) ==
+        UsbLinkSpeed::Full);
+  CHECK(resolve_effective_usb_link_speed(UsbLinkSpeed::Unknown, 0x0200, 512) ==
+        UsbLinkSpeed::Unknown);
+}
+
+void test_usb2_auto_bitrate_and_vbv_cap() {
+  using namespace deskmate::protocol;
+  using namespace deskmate::windows;
+
+  // High-resolution 60fps TextSharp with Auto cap (0):
+  // - USB 3.x / non-capped allows up to 60 Mbps.
+  // - USB 2.0 capped tightens auto ceiling to 36 Mbps.
+  const std::uint32_t super_text = compute_target_bitrate_bps(
+      3840, 2160, 60, true, StreamQualityPreset::TextSharp, 0, false);
+  const std::uint32_t usb2_text = compute_target_bitrate_bps(
+      3840, 2160, 60, true, StreamQualityPreset::TextSharp, 0, true);
+  CHECK(super_text > 36'000'000U);
+  CHECK(super_text <= 60'000'000U);
+  CHECK(usb2_text == 36'000'000U);
+
+  // Standard preset stays capped at 24 Mbps even when usb_high_speed_cap=true.
+  const std::uint32_t usb2_std = compute_target_bitrate_bps(
+      3840, 2160, 60, true, StreamQualityPreset::Standard, 0, true);
+  CHECK(usb2_std <= 24'000'000U);
+
+  // Manual max_bitrate_mbps > 0 must NOT be clamped to 36 Mbps by USB 2.0 cap.
+  const std::uint32_t manual_50 = compute_target_bitrate_bps(
+      3840, 2160, 60, true, StreamQualityPreset::TextSharp, 50, true);
+  CHECK(manual_50 > 36'000'000U);
+  CHECK(manual_50 <= 50'000'000U);
+
+  // VBV buffer: 600 KB ceiling normally, 300 KB ceiling on USB 2.0; 128 KB floor.
+  CHECK(compute_vbv_buffer_bytes(60'000'000U, false) == 600'000U);
+  CHECK(compute_vbv_buffer_bytes(60'000'000U, true) == 300'000U);
+  CHECK(compute_vbv_buffer_bytes(2'000'000U, true) == 128'000U);
+}
+
+void test_session_link_concurrent_close_and_color_ack_return() {
+  using namespace deskmate::protocol;
+  using namespace deskmate::windows;
+
+  class ConfigurableTransport final : public LinkTransport {
+   public:
+    ConfigurableTransport(const char* speed_lbl, std::uint16_t bcd,
+                          std::uint16_t max_pkt)
+        : speed_lbl_(speed_lbl), bcd_(bcd), max_pkt_(max_pkt) {}
+    IoResult read(std::span<std::uint8_t>) override {
+      return {IoStatus::WouldBlock, 0};
+    }
+    IoResult write(std::span<const std::uint8_t> src) override {
+      return {IoStatus::Ok, src.size()};
+    }
+    [[nodiscard]] bool alive() const override { return alive_.load(); }
+    void cancel() override {
+      alive_.store(false);
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    [[nodiscard]] std::string usb_speed_label() const override {
+      return speed_lbl_;
+    }
+    [[nodiscard]] std::uint16_t usb_bcd() const override { return bcd_; }
+    [[nodiscard]] std::uint16_t bulk_out_max_packet() const override {
+      return max_pkt_;
+    }
+    [[nodiscard]] bool is_usb_high_speed_or_slower() const override {
+      const std::string s(speed_lbl_);
+      return s == "High" || s == "Full" || s == "Low";
+    }
+
+   private:
+    const char* speed_lbl_;
+    std::uint16_t bcd_;
+    std::uint16_t max_pkt_;
+    std::atomic<bool> alive_{true};
+  };
+
+  auto make_id = []() {
+    deskmate::platform::AoaIdentity id;
+    id.serial = "test-serial";
+    return id;
+  };
+
+  // Verify USB high-speed classification and metadata accessors.
+  {
+    auto usb2 = std::make_unique<ConfigurableTransport>("High", 0x0210, 512);
+    SessionLink link(std::move(usb2), make_id(), 1, 1, 1, 1920, 1080, 60, true);
+    CHECK(link.usb_bcd() == 0x0210);
+    CHECK(link.bulk_out_max_packet() == 512);
+    CHECK(link.is_usb_high_speed_or_slower());
+    // Before Streaming, send_color_profile_ack must return false so caller queues retry.
+    CHECK(!link.send_color_profile_ack(ColorProfileMode::Auto,
+                                       DynamicRangeMode::Sdr8Bit, false));
+  }
+  {
+    auto usb3 = std::make_unique<ConfigurableTransport>("Super", 0x0320, 1024);
+    SessionLink link(std::move(usb3), make_id(), 2, 1, 1, 1920, 1080, 60, true);
+    CHECK(link.usb_bcd() == 0x0320);
+    CHECK(link.bulk_out_max_packet() == 1024);
+    CHECK(!link.is_usb_high_speed_or_slower());
+  }
+  {
+    auto unknown =
+        std::make_unique<ConfigurableTransport>("Unknown", 0x0000, 0);
+    SessionLink link(std::move(unknown), make_id(), 3, 1, 1, 1920, 1080, 60,
+                     true);
+    CHECK(!link.is_usb_high_speed_or_slower());
+  }
+
+  // Stress concurrent close_transport() vs. stats/accessor reads (Fix 1 UAF guard).
+  for (int iter = 0; iter < 16; ++iter) {
+    auto tr = std::make_unique<ConfigurableTransport>("Super", 0x0320, 1024);
+    SessionLink link(std::move(tr), make_id(), 10 + iter, 1, 1, 1920, 1080, 60,
+                     true);
+    std::atomic<bool> stop{false};
+    std::thread reader([&]() {
+      while (!stop.load(std::memory_order_acquire)) {
+        (void)link.stats();
+        (void)link.usb_speed_label();
+        (void)link.active_out_slots();
+        (void)link.usb_bcd();
+        (void)link.bulk_out_max_packet();
+        (void)link.is_usb_high_speed_or_slower();
+        (void)link.transport_alive();
+        (void)link.rx_bytes();
+        (void)link.tx_bytes();
+        (void)link.transport_last_error();
+      }
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    link.close_transport();
+    stop.store(true, std::memory_order_release);
+    reader.join();
+    CHECK(!link.transport_alive());
+    CHECK(link.usb_bcd() == 0);
+    CHECK(link.bulk_out_max_packet() == 0);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -5257,6 +5421,9 @@ int main() {
   test_windows_uipi_prompt_state_and_shell_class_filter();
   test_windows_window_snapback_planner();
   test_usb_speed_slot_policy_and_congestion_threshold();
+  test_usb_effective_speed_joint_endpoint_detection();
+  test_usb2_auto_bitrate_and_vbv_cap();
+  test_session_link_concurrent_close_and_color_ack_return();
   if (failures != 0) {
     return 1;
   }

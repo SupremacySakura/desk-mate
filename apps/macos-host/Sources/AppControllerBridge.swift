@@ -206,6 +206,21 @@ extension AppController {
         }
     }
 
+    func sendColorProfileAck(
+        _ config: ResolvedStreamColorConfig,
+        for channel: DeviceChannel,
+        bridge: OpaquePointer
+    ) {
+        let rc = dm_bridge_send_color_profile_ack_ex_for_link(
+            bridge,
+            channel.linkID,
+            config.effectiveColorSpace.rawValue,
+            config.effectiveDynamicRange.rawValue,
+            config.fallback8Bit ? 1 : 0
+        )
+        channel.pendingColorProfileAck = (rc == 0) ? nil : config
+    }
+
     func applyPendingOrIncomingColorProfile(
         for channel: DeviceChannel,
         bridge: OpaquePointer,
@@ -247,13 +262,7 @@ extension AppController {
                 channel.resolvedColorConfig = resolvedConfig
                 channel.effectiveColorSpace = resolvedConfig.effectiveColorSpace
                 if capture.activeColorConfig == resolvedConfig {
-                    _ = dm_bridge_send_color_profile_ack_ex_for_link(
-                        bridge,
-                        channel.linkID,
-                        resolvedConfig.effectiveColorSpace.rawValue,
-                        resolvedConfig.effectiveDynamicRange.rawValue,
-                        resolvedConfig.fallback8Bit ? 1 : 0
-                    )
+                    sendColorProfileAck(resolvedConfig, for: channel, bridge: bridge)
                 }
             } else {
                 let displayID = channel.displaySession?.info.displayID ?? CGMainDisplayID()
@@ -270,13 +279,7 @@ extension AppController {
                 )
                 channel.resolvedColorConfig = resolvedConfig
                 channel.effectiveColorSpace = resolvedConfig.effectiveColorSpace
-                _ = dm_bridge_send_color_profile_ack_ex_for_link(
-                    bridge,
-                    channel.linkID,
-                    resolvedConfig.effectiveColorSpace.rawValue,
-                    resolvedConfig.effectiveDynamicRange.rawValue,
-                    resolvedConfig.fallback8Bit ? 1 : 0
-                )
+                sendColorProfileAck(resolvedConfig, for: channel, bridge: bridge)
             }
         }
     }
@@ -295,6 +298,7 @@ extension AppController {
                 removed.captureWanted = false
                 removed.inputWanted = false
                 removed.pendingColorProfileSync = false
+                removed.pendingColorProfileAck = nil
                 removed.inputEngine.reset(displayBounds: removed.displaySession?.bounds())
                 stopCapture(for: removed, destroyAutoDisplay: true, immediate: false)
             }
@@ -823,6 +827,11 @@ extension AppController {
                     bridge: bridge,
                     dynamicRangeRaw: channel.pendingColorProfileDynamicRangeRaw
                 )
+            }
+            if let bridge, channel.linkID > 0,
+               channel.bridgeState == "streaming",
+               let pendingAck = channel.pendingColorProfileAck {
+                sendColorProfileAck(pendingAck, for: channel, bridge: bridge)
             }
             if channel.captureWanted && videoEnabled && !powerPolicy.isCaptureSuspended && wakeDebounceWorkItem == nil && channel.capture == nil &&
                !channel.captureStarting && channel.captureRecoveryTask == nil &&

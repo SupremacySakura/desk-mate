@@ -668,13 +668,7 @@ extension AppController {
                         channel.runtimeMain10FallbackLatched = true
                     }
                     if let bridge = self.bridge, channel.linkID > 0 {
-                        _ = dm_bridge_send_color_profile_ack_ex_for_link(
-                            bridge,
-                            channel.linkID,
-                            appliedConfig.effectiveColorSpace.rawValue,
-                            appliedConfig.effectiveDynamicRange.rawValue,
-                            appliedConfig.fallback8Bit ? 1 : 0
-                        )
+                        self.sendColorProfileAck(appliedConfig, for: channel, bridge: bridge)
                         if appliedConfig.pixelFormat == .nv12 &&
                            dm_bridge_negotiated_pixel_format_for_link(bridge, channel.linkID) == StreamPixelFormat.p010.rawValue &&
                            dm_bridge_is_reconfiguring_for_link(bridge, channel.linkID) == 0 {
@@ -768,13 +762,7 @@ extension AppController {
                 channel.runtimeMain10FallbackLatched = true
             }
             if let bridge, channel.linkID > 0 {
-                _ = dm_bridge_send_color_profile_ack_ex_for_link(
-                    bridge,
-                    channel.linkID,
-                    appliedConfig.effectiveColorSpace.rawValue,
-                    appliedConfig.effectiveDynamicRange.rawValue,
-                    appliedConfig.fallback8Bit ? 1 : 0
-                )
+                sendColorProfileAck(appliedConfig, for: channel, bridge: bridge)
                 if appliedConfig.pixelFormat == .nv12 &&
                    dm_bridge_negotiated_pixel_format_for_link(bridge, channel.linkID) == StreamPixelFormat.p010.rawValue &&
                    dm_bridge_is_reconfiguring_for_link(bridge, channel.linkID) == 0 {

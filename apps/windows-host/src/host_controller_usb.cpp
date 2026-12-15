@@ -492,9 +492,14 @@ void HostController::discovery_loop() {
         if (skip_channel) {
           continue;
         }
+        char usb_meta_buf[48]{};
+        std::snprintf(usb_meta_buf, sizeof(usb_meta_buf),
+                      " bcdUSB=0x%04x maxPkt=%u",
+                      static_cast<unsigned>(ch->session->usb_bcd()),
+                      static_cast<unsigned>(ch->session->bulk_out_max_packet()));
         append_log("[link " + std::to_string(ch->link_id) + "] 已接入 " +
                    ch->device_name + " (" + final_dev_id + ") usbSpeed=" +
-                   ch->session->usb_speed_label() + " outSlots=" +
+                   ch->session->usb_speed_label() + usb_meta_buf + " outSlots=" +
                    std::to_string(ch->session->active_out_slots()));
         std::weak_ptr<LinkChannel> weak_cap_ch = ch;
         ch->capture_sync.start([this, weak_cap_ch] {
@@ -750,6 +755,7 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
             deskmate::protocol::DynamicRangeMode::Sdr8Bit;
         ch->capture_fallback_8bit = false;
         ch->capture_parsec_vdd_hdr_limited = false;
+        ch->pending_color_profile_ack = false;
         ch->capture_error.clear();
         ch->last_error.clear();
         ch->retry_after = {};
@@ -934,6 +940,7 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
               deskmate::protocol::DynamicRangeMode::Sdr8Bit;
           ch->capture_fallback_8bit = false;
           ch->capture_parsec_vdd_hdr_limited = false;
+          ch->pending_color_profile_ack = false;
           if (handshake_retry) {
             ch->last_error = "等待设备授权（" + fail_reason + "，自动重试中）";
           } else {
@@ -1022,6 +1029,34 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
         store_.record_seen_device(ch->device_id, ch->device_name,
                                   ch->identity.manufacturer,
                                   ch->identity.serial, {}, false, peer_plat);
+      }
+    }
+    if (cur_session_state == deskmate::protocol::SessionState::Streaming) {
+      bool has_pending_ack = false;
+      auto pending_mode = deskmate::protocol::ColorProfileMode::Auto;
+      auto pending_dr = deskmate::protocol::DynamicRangeMode::Sdr8Bit;
+      bool pending_fb8 = false;
+      {
+        std::lock_guard lock(mutex_);
+        if (ch->pending_color_profile_ack) {
+          has_pending_ack = true;
+          pending_mode = ch->pending_color_profile_mode;
+          pending_dr = ch->pending_color_profile_dynamic_range;
+          pending_fb8 = ch->pending_color_profile_fallback_8bit;
+        }
+      }
+      if (has_pending_ack &&
+          ch->session->send_color_profile_ack(pending_mode, pending_dr,
+                                              pending_fb8)) {
+        {
+          std::lock_guard lock(mutex_);
+          ch->pending_color_profile_ack = false;
+        }
+        {
+          std::lock_guard wlock(ch->wake_mutex);
+          ch->wakeup = true;
+        }
+        signal_channel(ch);
       }
     }
     if (state_changed) {

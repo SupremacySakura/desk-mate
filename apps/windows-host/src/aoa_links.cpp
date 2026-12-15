@@ -62,15 +62,22 @@ SessionLink::SessionLink(std::unique_ptr<LinkTransport> transport,
 
 SessionLink::~SessionLink() = default;
 
+std::shared_ptr<LinkTransport> SessionLink::snapshot_transport() const {
+  std::lock_guard lock(session_mutex_);
+  return transport_;
+}
+
 void SessionLink::start_new_session(std::uint32_t video_stream_id,
                                     std::uint32_t config_id) {
+  auto local_transport = snapshot_transport();
+  if (local_transport == nullptr) {
+    return;
+  }
   auto cfg = deskmate::platform::make_host_session_config(
       video_stream_id, config_id, width_, height_, hz_, allow_hevc_,
       accept_device_resolution_.load(std::memory_order_acquire));
   cfg.scheduler.max_video_urbs =
-      transport_ != nullptr
-          ? std::max<std::size_t>(8U, transport_->active_out_slots())
-          : 8U;
+      std::max<std::size_t>(8U, local_transport->active_out_slots());
   std::uint16_t input_caps =
       deskmate::protocol::kInputCapHidKeyboard |
       deskmate::protocol::kInputCapConsumerKeys |
@@ -98,11 +105,14 @@ void SessionLink::start_new_session(std::uint32_t video_stream_id,
       deskmate::protocol::HostOs::Windows,
       deskmate::protocol::TrackpadBackend::SimulatedPhysics, input_caps};
   auto next = std::make_unique<deskmate::protocol::HostSession>(
-      *transport_, clock_, std::move(cfg), boundary_.get());
+      *local_transport, clock_, std::move(cfg), boundary_.get());
   next->set_mirror_available(
       mirror_available_.load(std::memory_order_acquire));
   next->start();
   std::lock_guard lock(session_mutex_);
+  if (transport_ == nullptr) {
+    return;
+  }
   capture_intent_.store(false, std::memory_order_release);
   input_intent_.store(false, std::memory_order_release);
   queued_video_frames_.store(0, std::memory_order_release);
@@ -378,13 +388,13 @@ bool SessionLink::request_pixel_format_reconfigure(
   return started;
 }
 
-void SessionLink::send_color_profile_ack(
+bool SessionLink::send_color_profile_ack(
     deskmate::protocol::ColorProfileMode effective_mode,
     deskmate::protocol::DynamicRangeMode effective_dynamic_range,
     bool fallback_8bit) {
   std::lock_guard lock(session_mutex_);
   if (session_ == nullptr) {
-    return;
+    return false;
   }
   deskmate::protocol::ColorProfileMessage msg{};
   msg.flags = deskmate::protocol::kColorProfileFlagAck;
@@ -394,7 +404,8 @@ void SessionLink::send_color_profile_ack(
   }
   msg.color_mode = effective_mode;
   msg.dynamic_range_mode = effective_dynamic_range;
-  (void)session_->send_color_profile(msg);
+  return session_->send_color_profile(msg) ==
+         deskmate::protocol::SessionCommandStatus::Ok;
 }
 
 bool SessionLink::send_mic_control(deskmate::protocol::MicControlMessage msg) {
@@ -487,14 +498,14 @@ LinkStats SessionLink::stats() const {
   stats.frames_dropped = dropped_.load(std::memory_order_relaxed);
   stats.idr_wait_rejects = idr_wait_rejects_.load(std::memory_order_relaxed);
   stats.input_events = input_events_.load(std::memory_order_relaxed);
-  if (transport_ != nullptr) {
-    stats.rx_bytes = transport_->rx_bytes();
-    stats.tx_bytes = transport_->tx_bytes();
-    stats.bulk_errors = transport_->bulk_errors();
-    stats.write_timeouts = transport_->write_timeouts();
-    stats.usb_urb_max_us = transport_->usb_urb_max_us();
-    stats.usb_gap_max_us = transport_->usb_gap_max_us();
-    stats.usb_blocked_count = transport_->usb_blocked_count();
+  if (auto local_transport = snapshot_transport(); local_transport != nullptr) {
+    stats.rx_bytes = local_transport->rx_bytes();
+    stats.tx_bytes = local_transport->tx_bytes();
+    stats.bulk_errors = local_transport->bulk_errors();
+    stats.write_timeouts = local_transport->write_timeouts();
+    stats.usb_urb_max_us = local_transport->usb_urb_max_us();
+    stats.usb_gap_max_us = local_transport->usb_gap_max_us();
+    stats.usb_blocked_count = local_transport->usb_blocked_count();
   }
   return stats;
 }
@@ -560,43 +571,68 @@ std::string SessionLink::failure_reason() const {
 }
 
 std::string SessionLink::transport_last_error() const {
-  return transport_ != nullptr ? transport_->last_error() : std::string{};
+  auto local_transport = snapshot_transport();
+  return local_transport != nullptr ? local_transport->last_error()
+                                    : std::string{};
 }
 
 std::string SessionLink::usb_speed_label() const {
-  return transport_ != nullptr ? transport_->usb_speed_label()
-                               : std::string("Unknown");
+  auto local_transport = snapshot_transport();
+  return local_transport != nullptr ? local_transport->usb_speed_label()
+                                    : std::string("Unknown");
 }
 
 std::size_t SessionLink::active_out_slots() const {
-  return transport_ != nullptr ? transport_->active_out_slots() : 8U;
+  auto local_transport = snapshot_transport();
+  return local_transport != nullptr ? local_transport->active_out_slots() : 8U;
+}
+
+std::uint16_t SessionLink::usb_bcd() const {
+  auto local_transport = snapshot_transport();
+  return local_transport != nullptr ? local_transport->usb_bcd() : 0;
+}
+
+std::uint16_t SessionLink::bulk_out_max_packet() const {
+  auto local_transport = snapshot_transport();
+  return local_transport != nullptr ? local_transport->bulk_out_max_packet()
+                                    : 0;
+}
+
+bool SessionLink::is_usb_high_speed_or_slower() const {
+  auto local_transport = snapshot_transport();
+  return local_transport != nullptr &&
+         local_transport->is_usb_high_speed_or_slower();
 }
 
 std::uint64_t SessionLink::rx_bytes() const {
-  return transport_ != nullptr ? transport_->rx_bytes() : 0;
+  auto local_transport = snapshot_transport();
+  return local_transport != nullptr ? local_transport->rx_bytes() : 0;
 }
 
 std::uint64_t SessionLink::tx_bytes() const {
-  return transport_ != nullptr ? transport_->tx_bytes() : 0;
+  auto local_transport = snapshot_transport();
+  return local_transport != nullptr ? local_transport->tx_bytes() : 0;
 }
 
 bool SessionLink::transport_alive() const {
-  return transport_ != nullptr && transport_->alive();
+  auto local_transport = snapshot_transport();
+  return local_transport != nullptr && local_transport->alive();
 }
 
 bool SessionLink::consume_write_blocked() {
-  return transport_ != nullptr && transport_->consume_write_blocked();
+  auto local_transport = snapshot_transport();
+  return local_transport != nullptr && local_transport->consume_write_blocked();
 }
 
 void SessionLink::set_stream_fps(int fps) {
-  if (transport_ != nullptr) {
-    transport_->set_stream_fps(fps);
+  if (auto local_transport = snapshot_transport(); local_transport != nullptr) {
+    local_transport->set_stream_fps(fps);
   }
 }
 
 void SessionLink::set_rx_callback(std::function<void()> callback) {
-  if (transport_ != nullptr) {
-    transport_->set_rx_callback(std::move(callback));
+  if (auto local_transport = snapshot_transport(); local_transport != nullptr) {
+    local_transport->set_rx_callback(std::move(callback));
   }
 }
 
@@ -621,7 +657,8 @@ void SessionLink::restart_session() {
   }
   scheduler_congested_.store(false, std::memory_order_release);
   pending_video_bytes_.store(0, std::memory_order_release);
-  if (transport_ == nullptr || !transport_->rearm_after_cancel()) {
+  auto local_transport = snapshot_transport();
+  if (local_transport == nullptr || !local_transport->rearm_after_cancel()) {
     return;
   }
   reconnects_.fetch_add(1, std::memory_order_relaxed);
@@ -654,12 +691,14 @@ void SessionLink::request_disconnect() {
 }
 
 bool SessionLink::transport_consume_until_client_hello() {
-  return transport_ != nullptr && transport_->consume_until_client_hello();
+  auto local_transport = snapshot_transport();
+  return local_transport != nullptr &&
+         local_transport->consume_until_client_hello();
 }
 
 void SessionLink::transport_drain_rx() {
-  if (transport_ != nullptr) {
-    transport_->drain_rx();
+  if (auto local_transport = snapshot_transport(); local_transport != nullptr) {
+    local_transport->drain_rx();
   }
 }
 
@@ -703,7 +742,8 @@ void SessionLink::resume_from_standby() {
   }
   scheduler_congested_.store(false, std::memory_order_release);
   pending_video_bytes_.store(0, std::memory_order_release);
-  if (transport_ == nullptr || !transport_->alive()) {
+  auto local_transport = snapshot_transport();
+  if (local_transport == nullptr || !local_transport->alive()) {
     return;
   }
   reconnects_.fetch_add(1, std::memory_order_relaxed);
@@ -917,10 +957,11 @@ std::uint32_t SessionLink::take_keyframe_request() {
 }
 
 void SessionLink::pump() {
-  if (transport_ == nullptr) {
+  auto local_transport = snapshot_transport();
+  if (local_transport == nullptr) {
     return;
   }
-  const bool transport_ok = transport_->alive();
+  const bool transport_ok = local_transport->alive();
   std::deque<PendingTouchBar> touch_bar_batch;
   if (transport_ok) {
     std::lock_guard lock(touch_bar_mutex_);
@@ -1009,13 +1050,17 @@ void SessionLink::stop() {
 }
 
 void SessionLink::close_transport() {
-  if (transport_ != nullptr) {
-    transport_->set_rx_callback({});
-    transport_->cancel();
+  std::shared_ptr<LinkTransport> local_transport;
+  {
+    std::lock_guard lock(session_mutex_);
+    session_.reset();
+    local_transport = std::move(transport_);
   }
-  std::lock_guard lock(session_mutex_);
-  session_.reset();
-  transport_.reset();
+  if (local_transport != nullptr) {
+    local_transport->set_rx_callback({});
+    local_transport->cancel();
+    local_transport.reset();
+  }
 }
 
 LinkManager::LinkManager(LinkFactory& factory) : factory_(factory) {}

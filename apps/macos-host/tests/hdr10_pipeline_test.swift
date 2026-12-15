@@ -1,6 +1,7 @@
 import CoreMedia
 import CoreVideo
 import Foundation
+import VideoToolbox
 
 private func expect(_ condition: @autoclosure () -> Bool, _ message: String) {
     if !condition() {
@@ -445,6 +446,20 @@ private func testPixelFormatStateMachineAndUnknownDynamicRange() {
     print("PASS PixelFormatTransitionPlanner scenarios A-G and unknown dynamic_range_mode fallback")
 }
 
+private func testHdrMetadataInsertionModePolicy() {
+    let hdr10Mode = VideoEncoderCore.hdrMetadataInsertionMode(
+        for: .hdr10Pq, isP010Main10: true)
+    expect(hdr10Mode != nil && CFEqual(hdr10Mode!, kVTHDRMetadataInsertionMode_None),
+           "HDR10 PQ Main10 must use kVTHDRMetadataInsertionMode_None to avoid dynamic SEI/spontaneous IDR stalls")
+    expect(VideoEncoderCore.hdrMetadataInsertionMode(for: .hdr10Pq, isP010Main10: false) == nil,
+           "HDR10 PQ without P010 Main10 must not set HDR metadata insertion mode")
+    expect(VideoEncoderCore.hdrMetadataInsertionMode(for: .sdr8Bit, isP010Main10: true) == nil,
+           "SDR 8-bit must not set HDR metadata insertion mode")
+    expect(VideoEncoderCore.hdrMetadataInsertionMode(for: .sdr10Bit, isP010Main10: true) == nil,
+           "SDR 10-bit must not set HDR metadata insertion mode")
+    print("PASS VideoEncoderCore.hdrMetadataInsertionMode policy")
+}
+
 @main
 private enum Hdr10PipelineTest {
     static func main() {
@@ -453,5 +468,6 @@ private enum Hdr10PipelineTest {
         testP010BitrateBoostAndCap()
         testVirtualDisplaySafeEDRProbe()
         testHardwareMain10ProbeAndEncodeSmoke()
+        testHdrMetadataInsertionModePolicy()
     }
 }

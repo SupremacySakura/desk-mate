@@ -90,7 +90,7 @@ class SessionLink final : public LinkSession {
   [[nodiscard]] bool peer_supports_hdr10() const override;
   [[nodiscard]] bool request_pixel_format_reconfigure(
       deskmate::protocol::PixelFormat target_format) override;
-  void send_color_profile_ack(
+  bool send_color_profile_ack(
       deskmate::protocol::ColorProfileMode effective_mode,
       deskmate::protocol::DynamicRangeMode effective_dynamic_range =
           deskmate::protocol::DynamicRangeMode::Sdr8Bit,
@@ -116,6 +116,9 @@ class SessionLink final : public LinkSession {
   [[nodiscard]] std::string transport_last_error() const override;
   [[nodiscard]] std::string usb_speed_label() const override;
   [[nodiscard]] std::size_t active_out_slots() const override;
+  [[nodiscard]] std::uint16_t usb_bcd() const override;
+  [[nodiscard]] std::uint16_t bulk_out_max_packet() const override;
+  [[nodiscard]] bool is_usb_high_speed_or_slower() const override;
   [[nodiscard]] std::uint64_t reconnect_count() const override {
     return reconnects_.load(std::memory_order_relaxed);
   }
@@ -144,6 +147,7 @@ class SessionLink final : public LinkSession {
  private:
   class Boundary;
 
+  [[nodiscard]] std::shared_ptr<LinkTransport> snapshot_transport() const;
   void start_new_session(std::uint32_t video_stream_id,
                          std::uint32_t config_id);
 
@@ -161,7 +165,7 @@ class SessionLink final : public LinkSession {
   bool allow_hdr10_p010_{false};
   std::atomic<bool> accept_device_resolution_;
   std::atomic<bool> mirror_available_{true};
-  std::unique_ptr<LinkTransport> transport_;
+  std::shared_ptr<LinkTransport> transport_;
   deskmate::protocol::SteadyClock clock_;
   std::unique_ptr<Boundary> boundary_;
   std::unique_ptr<deskmate::protocol::HostSession> session_;

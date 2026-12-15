@@ -87,6 +87,29 @@ inline constexpr std::size_t kMaxOutSlotCount = 12U;
   }
 }
 
+// Resolves the effective USB link speed from libusb's reported speed and the
+// Bulk OUT endpoint wMaxPacketSize. On Windows 11 Thunderbolt 4 / USB4 ports,
+// libusb_get_device_speed() can under-report SuperSpeed devices as High; a
+// Bulk OUT endpoint with wMaxPacketSize >= 1024 bytes is a USB 3.x SuperSpeed
+// hardware guarantee.
+[[nodiscard]] inline constexpr UsbLinkSpeed resolve_effective_usb_link_speed(
+    UsbLinkSpeed reported_speed, std::uint16_t bcd_usb,
+    std::uint16_t bulk_out_max_packet) noexcept {
+  (void)bcd_usb;
+  switch (reported_speed) {
+    case UsbLinkSpeed::Super:
+    case UsbLinkSpeed::SuperPlus:
+    case UsbLinkSpeed::SuperPlusX2:
+      return reported_speed;
+    default:
+      break;
+  }
+  if (bulk_out_max_packet >= 1024U) {
+    return UsbLinkSpeed::Super;
+  }
+  return reported_speed;
+}
+
 // Selects the active Bulk OUT in-flight URB slot budget.
 // Redline (v1.7.1 / 110b0c1): HarmonyOS f_accessory UDC request rings on
 // USB 2.0 / unknown-speed links STALL when > 8 Bulk OUT URBs are in flight.
@@ -134,7 +157,9 @@ class LibusbBulkTransport final : public LinkTransport {
                       bool owns_context = false,
                       UsbLinkSpeed link_speed = UsbLinkSpeed::Unknown,
                       std::size_t initial_out_slots = kSafeOutSlotCount,
-                      std::function<void()> on_out_slot_fallback = {});
+                      std::function<void()> on_out_slot_fallback = {},
+                      std::uint16_t usb_bcd = 0,
+                      std::uint16_t bulk_out_max_packet = 0);
   ~LibusbBulkTransport() override;
 
   LibusbBulkTransport(const LibusbBulkTransport&) = delete;
@@ -179,6 +204,27 @@ class LibusbBulkTransport final : public LinkTransport {
   [[nodiscard]] std::size_t active_out_slots() const override {
     return active_out_slots_.load(std::memory_order_acquire);
   }
+  [[nodiscard]] std::uint16_t usb_bcd() const override { return usb_bcd_; }
+  [[nodiscard]] std::uint16_t bulk_out_max_packet() const override {
+    return bulk_out_max_packet_;
+  }
+  [[nodiscard]] bool is_usb_high_speed_or_slower() const override {
+    if (bulk_out_max_packet_ >= 1024U) {
+      return false;
+    }
+    switch (link_speed_) {
+      case UsbLinkSpeed::High:
+      case UsbLinkSpeed::Full:
+      case UsbLinkSpeed::Low:
+        return true;
+      case UsbLinkSpeed::Super:
+      case UsbLinkSpeed::SuperPlus:
+      case UsbLinkSpeed::SuperPlusX2:
+      case UsbLinkSpeed::Unknown:
+      default:
+        return false;
+    }
+  }
   void set_rx_callback(std::function<void()> callback) override;
   [[nodiscard]] bool consume_until_client_hello() override;
   void drain_rx() override;
@@ -215,6 +261,8 @@ class LibusbBulkTransport final : public LinkTransport {
   [[maybe_unused]] bool owns_context_{false};
   std::string device_id_;
   UsbLinkSpeed link_speed_{UsbLinkSpeed::Unknown};
+  std::uint16_t usb_bcd_{0};
+  std::uint16_t bulk_out_max_packet_{0};
   std::atomic<std::size_t> active_out_slots_{kSafeOutSlotCount};
   std::function<void()> on_out_slot_fallback_;
   std::atomic<bool> out_slot_fallback_notified_{false};

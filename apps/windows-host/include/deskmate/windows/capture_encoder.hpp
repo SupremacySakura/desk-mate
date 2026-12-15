@@ -38,6 +38,7 @@ struct CaptureOptions {
   bool peer_supports_hdr10{false};
   bool hardware_main10_available{false};
   std::uint8_t requested_dynamic_range_raw{0};
+  bool usb_high_speed_cap{false};
   // Empty selects the primary monitor. A monitor handle from the Win32
   // enumeration is used when the host needs a dedicated virtual display.
   std::uintptr_t monitor_handle{};
@@ -281,17 +282,21 @@ class LatestFrameQueue {
                                                        int fps,
                                                        bool hevc) noexcept;
 
-// Extended bitrate computation honoring client-side quality preset and max
-// bitrate cap (0 = Auto: 24 Mbps for Standard, 40 Mbps for TextSharp).
+// Extended bitrate computation honoring client-side quality preset, max
+// bitrate cap (0 = Auto: 24 Mbps for Standard, 60 Mbps for TextSharp on
+// SuperSpeed/Unknown or 36 Mbps when usb_high_speed_cap is true).
 [[nodiscard]] std::uint32_t compute_target_bitrate_bps(
     int width, int height, int fps, bool hevc,
     deskmate::protocol::StreamQualityPreset preset,
-    std::uint16_t max_bitrate_mbps) noexcept;
+    std::uint16_t max_bitrate_mbps,
+    bool usb_high_speed_cap = false) noexcept;
 
 // Computes Media Foundation VBV buffer size capped safely below the
-// 64 x 12 KiB = 768 KiB single-frame USB fragmentation limit.
+// 64 x 12 KiB = 768 KiB single-frame USB fragmentation limit (300 KB cap
+// when usb_high_speed_cap is true, 600 KB otherwise).
 [[nodiscard]] std::uint32_t compute_vbv_buffer_bytes(
-    std::uint32_t target_bitrate_bps) noexcept;
+    std::uint32_t target_bitrate_bps,
+    bool usb_high_speed_cap = false) noexcept;
 
 // Scales a physical display's pixel dimensions proportionally into the client's
 // max allowed box without upscaling, aligned to even dimensions.

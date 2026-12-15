@@ -23,6 +23,7 @@ void HostController::ensure_capture_for_channel(
     const std::shared_ptr<LinkChannel>& ch) {
   if (ch == nullptr || ch->session == nullptr ||
       ch->stop_requested.load(std::memory_order_acquire) ||
+      ch->finished.load(std::memory_order_acquire) ||
       discovery_stop_.load(std::memory_order_acquire)) {
     return;
   }
@@ -235,6 +236,7 @@ void HostController::ensure_capture_for_channel(
   cap_opts.quality_preset = quality.preset;
   cap_opts.max_bitrate_mbps = quality.max_bitrate_mbps;
   cap_opts.color_profile_mode = color_prof.color_mode;
+  cap_opts.usb_high_speed_cap = ch->session->is_usb_high_speed_or_slower();
 
   std::string monitor_label = "none";
   bool missing_virtual_display = false;
@@ -729,6 +731,7 @@ void HostController::ensure_capture_for_channel(
   }
 
   if (ch->stop_requested.load(std::memory_order_acquire) ||
+      ch->finished.load(std::memory_order_acquire) ||
       discovery_stop_.load(std::memory_order_acquire)) {
     capture->stop();
     return;
@@ -759,8 +762,18 @@ void HostController::ensure_capture_for_channel(
                               ch->identity.manufacturer, ch->identity.serial,
                               res_text, true);
   }
-  ch->session->send_color_profile_ack(
-      color_profile_mode_for_effective(active_color), active_dr, active_fb8);
+  const auto ack_mode = color_profile_mode_for_effective(active_color);
+  const bool ack_sent =
+      ch->session->send_color_profile_ack(ack_mode, active_dr, active_fb8);
+  {
+    std::lock_guard lock(mutex_);
+    ch->pending_color_profile_ack = !ack_sent;
+    if (!ack_sent) {
+      ch->pending_color_profile_mode = ack_mode;
+      ch->pending_color_profile_dynamic_range = active_dr;
+      ch->pending_color_profile_fallback_8bit = active_fb8;
+    }
+  }
   { std::lock_guard wlock(ch->wake_mutex); ch->wakeup = true; }
   signal_channel(ch);
   // try_configure_mft_types silently steps the encoder down (120 -> 90 -> 60
