@@ -1364,6 +1364,9 @@ bool HostController::trigger_elevated_restart() {
       return false;
     }
     uipi_relaunch_in_progress_ = true;
+    uipi_relaunch_active_.store(
+        uipi_relaunch_in_progress_ || elevated_restart_requested_,
+        std::memory_order_release);
     uipi_relaunch_message_ = "正在请求管理员权限…";
     uipi_relaunch_message_until_ = {};
     opts = options_;
@@ -1392,6 +1395,10 @@ bool HostController::trigger_elevated_restart() {
         owner->uipi_relaunch_message_until_ =
             std::chrono::steady_clock::now() + std::chrono::seconds(8);
       }
+      owner->uipi_relaunch_active_.store(
+          owner->uipi_relaunch_in_progress_ ||
+              owner->elevated_restart_requested_,
+          std::memory_order_release);
     }
     if (!res.log_line.empty()) {
       owner->append_log(res.log_line);
@@ -1413,6 +1420,9 @@ bool HostController::request_elevated_restart(std::string& message) {
       return false;
     }
     uipi_relaunch_in_progress_ = true;
+    uipi_relaunch_active_.store(
+        uipi_relaunch_in_progress_ || elevated_restart_requested_,
+        std::memory_order_release);
     uipi_relaunch_message_ = "正在请求管理员权限…";
     uipi_relaunch_message_until_ = {};
     opts = options_;
@@ -1432,6 +1442,9 @@ bool HostController::request_elevated_restart(std::string& message) {
       uipi_relaunch_message_until_ =
           std::chrono::steady_clock::now() + std::chrono::seconds(8);
     }
+    uipi_relaunch_active_.store(
+        uipi_relaunch_in_progress_ || elevated_restart_requested_,
+        std::memory_order_release);
   }
   if (!res.log_line.empty()) {
     append_log(res.log_line);

@@ -366,6 +366,7 @@ class HostController {
   std::string uipi_relaunch_message_;
   std::chrono::steady_clock::time_point uipi_relaunch_message_until_{};
   bool elevated_restart_requested_{false};
+  std::atomic<bool> uipi_relaunch_active_{false};
   std::shared_ptr<RelaunchLifecycle> relaunch_lifecycle_;
 
   mutable std::mutex log_mutex_;

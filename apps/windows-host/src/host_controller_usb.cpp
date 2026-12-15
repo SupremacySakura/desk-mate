@@ -435,11 +435,8 @@ void HostController::discovery_loop() {
               }
             };
             uipi_cb.on_normal_input = [this](std::int64_t now_ms) {
-              {
-                std::lock_guard lock(mutex_);
-                if (uipi_relaunch_in_progress_ || elevated_restart_requested_) {
-                  return;
-                }
+              if (uipi_relaunch_active_.load(std::memory_order_acquire)) {
+                return;
               }
               std::lock_guard ulock(uipi_mutex_);
               (void)uipi_guard_.report_normal_input(now_ms);

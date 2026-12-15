@@ -178,6 +178,10 @@ void HostController::stop() {
   }
   {
     std::lock_guard lock(mutex_);
+    uipi_relaunch_in_progress_ = false;
+    uipi_relaunch_active_.store(
+        uipi_relaunch_in_progress_ || elevated_restart_requested_,
+        std::memory_order_release);
     if (!started_) {
       return;
     }
