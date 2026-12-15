@@ -263,6 +263,9 @@ class HostController {
   bool hevc_main10_available_{false};
   bool native_touch_available_{false};
 
+  mutable std::mutex log_mutex_;
+  std::deque<std::string> logs_;
+
   std::unique_ptr<LibusbAoaDiscovery> discovery_;
   VirtualDisplayManager vdd_;
   WindowSnapbackManager window_snapback_;
@@ -376,8 +379,6 @@ class HostController {
   std::atomic<bool> uipi_relaunch_active_{false};
   std::shared_ptr<RelaunchLifecycle> relaunch_lifecycle_;
 
-  mutable std::mutex log_mutex_;
-  std::deque<std::string> logs_;
 };
 
 }  // namespace deskmate::windows

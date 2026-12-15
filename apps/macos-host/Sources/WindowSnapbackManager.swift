@@ -27,27 +27,40 @@ final class WindowSnapbackManager: @unchecked Sendable {
         let displayBounds = SnapbackRect(cgRect: CGDisplayBounds(displayID))
         guard !displayBounds.isEmpty else { return displayBounds }
         let mainHeight = Double(CGDisplayBounds(CGMainDisplayID()).height)
-        for screen in NSScreen.screens {
-            guard let num = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber,
-                  num.uint32Value == displayID else {
-                continue
+        let readVisibleFrame: () -> SnapbackRect? = {
+            for screen in NSScreen.screens {
+                guard let num = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber,
+                      num.uint32Value == displayID else {
+                    continue
+                }
+                let visible = WindowSnapbackPlanner.appKitToQuartzRect(
+                    SnapbackRect(cgRect: screen.visibleFrame),
+                    mainDisplayHeight: mainHeight
+                )
+                if !visible.isEmpty {
+                    return visible
+                }
             }
-            let visible = WindowSnapbackPlanner.appKitToQuartzRect(
-                SnapbackRect(cgRect: screen.visibleFrame),
-                mainDisplayHeight: mainHeight
-            )
-            if !visible.isEmpty {
-                return visible
-            }
+            return nil
         }
-        return displayBounds
+        let resolved = Thread.isMainThread
+            ? readVisibleFrame()
+            : DispatchQueue.main.sync(execute: readVisibleFrame)
+        return resolved ?? displayBounds
     }
 
     // MARK: - Sampling
 
+    private func hasPendingRestore(for deviceId: String) -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return pendingRestoreWorkItems[deviceId] != nil
+    }
+
     func capturePeriodicSnapshot(deviceId: String, displayID: CGDirectDisplayID) {
         let trimmed = deviceId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, displayID != kCGNullDirectDisplay else { return }
+        guard !hasPendingRestore(for: trimmed) else { return }
         workerQueue.async { [weak self] in
             self?.sampleNowOnWorker(
                 deviceId: trimmed,
@@ -86,6 +99,9 @@ final class WindowSnapbackManager: @unchecked Sendable {
         displayID: CGDirectDisplayID,
         allowEmptyClear: Bool
     ) {
+        if allowEmptyClear && hasPendingRestore(for: deviceId) {
+            return
+        }
         guard CGDisplayIsActive(displayID) != 0 else { return }
         let displayBounds = SnapbackRect(cgRect: CGDisplayBounds(displayID))
         guard !displayBounds.isEmpty else { return }
@@ -238,6 +254,13 @@ final class WindowSnapbackManager: @unchecked Sendable {
         generation: UInt64,
         shouldProceed: () -> Bool
     ) {
+        defer {
+            stateLock.lock()
+            if restoreGenerations[deviceId] == generation {
+                pendingRestoreWorkItems.removeValue(forKey: deviceId)
+            }
+            stateLock.unlock()
+        }
         guard isGenerationCurrent(deviceId: deviceId, generation: generation),
               shouldProceed(),
               AXIsProcessTrusted(),

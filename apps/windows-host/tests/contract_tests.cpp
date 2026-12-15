@@ -5031,6 +5031,93 @@ void test_windows_window_snapback_planner() {
     CHECK(!ss.prefs().window_snapback_enabled);
   }
   std::filesystem::remove(prefs_path, ec);
+
+  // 6. Win32 GetWindowPlacement().rcNormalPosition workspace -> screen offset
+  //    conversion for top and left taskbars (no double taskbar subtraction).
+  {
+    // Top taskbar (48 px tall) on primary monitor.
+    const SnapbackRect top_mon{0, 0, 1920, 1080};
+    const SnapbackRect top_work{0, 48, 1920, 1032};
+    const SnapbackRect ws_rect{100, 20, 960, 516};
+    const SnapbackRect screen_rect =
+        workspace_rect_to_screen_rect(ws_rect, top_mon, top_work);
+    CHECK(screen_rect.left == 100);
+    CHECK(screen_rect.top == 68);
+    CHECK(screen_rect.width == 960);
+    CHECK(screen_rect.height == 516);
+
+    const SnapbackRect resolved_same = resolve_maximized_normal_rect_for_target(
+        ws_rect, top_mon, top_work, top_mon, top_work);
+    CHECK(resolved_same == screen_rect);
+    const auto saved_top =
+        make_saved("code.exe", "TopTaskbar", 0xA001, resolved_same, top_work,
+                   true);
+    CHECK(saved_top.was_maximized);
+    CHECK(std::abs(saved_top.rel_x - (100.0 / 1920.0)) < 1e-6);
+    CHECK(std::abs(saved_top.rel_y - (20.0 / 1032.0)) < 1e-6);
+    CHECK(std::abs(saved_top.rel_w - 0.5) < 1e-6);
+    CHECK(std::abs(saved_top.rel_h - 0.5) < 1e-6);
+
+    // Left taskbar (64 px wide) on a negative-X secondary monitor.
+    const SnapbackRect left_mon{-1920, 0, 1920, 1080};
+    const SnapbackRect left_tb_work{-1856, 0, 1856, 1080};
+    const SnapbackRect ws_left_rect{-1820, 108, 928, 540};
+    const SnapbackRect screen_left =
+        workspace_rect_to_screen_rect(ws_left_rect, left_mon, left_tb_work);
+    CHECK(screen_left.left == -1756);
+    CHECK(screen_left.top == 108);
+    CHECK(screen_left.width == 928);
+    CHECK(screen_left.height == 540);
+
+    const SnapbackRect resolved_left = resolve_maximized_normal_rect_for_target(
+        ws_left_rect, left_mon, left_tb_work, left_mon, left_tb_work);
+    CHECK(resolved_left == screen_left);
+    const auto saved_left =
+        make_saved("chrome.exe", "LeftTaskbar", 0xA002, resolved_left,
+                   left_tb_work, true);
+    CHECK(saved_left.was_maximized);
+    CHECK(std::abs(saved_left.rel_x - (100.0 / 1856.0)) < 1e-6);
+    CHECK(std::abs(saved_left.rel_y - 0.1) < 1e-6);
+    CHECK(std::abs(saved_left.rel_w - 0.5) < 1e-6);
+    CHECK(std::abs(saved_left.rel_h - 0.5) < 1e-6);
+  }
+
+  // 7. Cross-monitor maximized window (normal rect on primary, maximized on
+  //    secondary via Win+Shift+Arrow) falls back to centered 80%x80% in target
+  //    work area while preserving was_maximized == true.
+  {
+    const SnapbackRect primary_mon{0, 0, 1920, 1080};
+    const SnapbackRect primary_work{0, 0, 1920, 1040};
+    const SnapbackRect primary_normal_ws{100, 100, 900, 600};
+
+    const SnapbackRect target_mon{1920, 0, 2560, 1440};
+    const SnapbackRect target_work{1920, 40, 2560, 1400};
+
+    const SnapbackRect resolved = resolve_maximized_normal_rect_for_target(
+        primary_normal_ws, primary_mon, primary_work, target_mon, target_work);
+    CHECK(resolved.width == 2048);
+    CHECK(resolved.height == 1120);
+    CHECK(resolved.left == 1920 + 256);
+    CHECK(resolved.top == 40 + 140);
+    CHECK(target_work.contains_center_of(resolved));
+
+    const auto saved_cross =
+        make_saved("figma.exe", "CrossMonitorMax", 0xA003, resolved,
+                   target_work, true);
+    CHECK(saved_cross.was_maximized);
+    CHECK(std::abs(saved_cross.rel_x - 0.1) < 1e-6);
+    CHECK(std::abs(saved_cross.rel_y - 0.1) < 1e-6);
+    CHECK(std::abs(saved_cross.rel_w - 0.8) < 1e-6);
+    CHECK(std::abs(saved_cross.rel_h - 0.8) < 1e-6);
+
+    // Small target work area clamps fallback cleanly to minimum size.
+    const SnapbackRect tiny_work{2000, 100, 180, 120};
+    const SnapbackRect tiny_fb = fallback_normal_rect_in_work_area(tiny_work);
+    CHECK(tiny_fb.left == 2000);
+    CHECK(tiny_fb.top == 100);
+    CHECK(tiny_fb.width == 180);
+    CHECK(tiny_fb.height == 120);
+  }
 }
 
 }  // namespace

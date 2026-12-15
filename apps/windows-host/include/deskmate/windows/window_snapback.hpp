@@ -160,6 +160,60 @@ inline constexpr int kSnapbackEmptyClearConfirmations = 2;
   return false;
 }
 
+[[nodiscard]] inline SnapbackRect workspace_rect_to_screen_rect(
+    const SnapbackRect& workspace_rect, const SnapbackRect& monitor_bounds,
+    const SnapbackRect& monitor_work_area) noexcept {
+  if (!workspace_rect.valid() || !monitor_bounds.valid() ||
+      !monitor_work_area.valid()) {
+    return workspace_rect;
+  }
+  const int offset_x = monitor_work_area.left - monitor_bounds.left;
+  const int offset_y = monitor_work_area.top - monitor_bounds.top;
+  return SnapbackRect{
+      workspace_rect.left + offset_x,
+      workspace_rect.top + offset_y,
+      workspace_rect.width,
+      workspace_rect.height,
+  };
+}
+
+[[nodiscard]] inline SnapbackRect fallback_normal_rect_in_work_area(
+    const SnapbackRect& target_work_area) noexcept {
+  if (!target_work_area.valid()) {
+    return {};
+  }
+  const int min_w = std::min(200, target_work_area.width);
+  const int min_h = std::min(150, target_work_area.height);
+  const int w = std::clamp(
+      static_cast<int>(
+          std::lround(static_cast<double>(target_work_area.width) * 0.8)),
+      min_w, target_work_area.width);
+  const int h = std::clamp(
+      static_cast<int>(
+          std::lround(static_cast<double>(target_work_area.height) * 0.8)),
+      min_h, target_work_area.height);
+  const int left = target_work_area.left + (target_work_area.width - w) / 2;
+  const int top = target_work_area.top + (target_work_area.height - h) / 2;
+  return SnapbackRect{left, top, w, h};
+}
+
+[[nodiscard]] inline SnapbackRect resolve_maximized_normal_rect_for_target(
+    const SnapbackRect& workspace_normal_rect,
+    const SnapbackRect& normal_monitor_bounds,
+    const SnapbackRect& normal_monitor_work_area,
+    const SnapbackRect& target_bounds,
+    const SnapbackRect& target_work_area) noexcept {
+  if (workspace_normal_rect.valid()) {
+    const SnapbackRect screen_normal = workspace_rect_to_screen_rect(
+        workspace_normal_rect, normal_monitor_bounds, normal_monitor_work_area);
+    if (target_bounds.valid() &&
+        target_bounds.contains_center_of(screen_normal)) {
+      return screen_normal;
+    }
+  }
+  return fallback_normal_rect_in_work_area(target_work_area);
+}
+
 [[nodiscard]] inline SavedDisplayWindow normalize_window_to_work_area(
     const LiveWindowCandidate& candidate, const SnapbackRect& work_area) {
   SavedDisplayWindow saved;
@@ -1048,6 +1102,7 @@ class WindowSnapbackManager {
   void cancel_for_device(const std::string& device_id);
   void cancel_for_link(std::uint64_t link_id);
   void cancel_all();
+  void shutdown();
 
   [[nodiscard]] static std::string default_storage_path_for_settings(
       const std::string& settings_path);

@@ -936,16 +936,20 @@ extension AppController {
         channel.captureRetryCount = 0
         let destroyNow = destroyAutoDisplay && immediate
         let previousStopTask = channel.captureStopTask
+        let retainedChannel: DeviceChannel? = destroyAutoDisplay ? channel : nil
         channel.captureStopTask = Task { @MainActor [weak self, weak channel] in
+            var keepChannelAlive = retainedChannel
+            defer { keepChannelAlive = nil }
             if let previousStopTask {
                 await previousStopTask.value
             }
             if let pipeline {
                 await pipeline.stop()
             }
-            guard let self, let channel else { return }
+            guard let self, let channel = keepChannelAlive ?? channel else { return }
             if destroyNow, let existing = channel.displaySession, existing.info.createdByUs {
                 await self.captureWindowSnapbackBeforeDestroy(for: channel, session: existing)
+                keepChannelAlive = nil
                 channel.displaySession = nil
                 NSLog("DeskMate: [link %llu] immediately destroying auto-created virtual display %u",
                       channel.linkID, existing.info.displayID)
@@ -956,6 +960,7 @@ extension AppController {
             } else if destroyAutoDisplay && !immediate && !channel.captureWanted,
                       let existing = channel.displaySession, existing.info.createdByUs {
                 await self.captureWindowSnapbackBeforeDestroy(for: channel, session: existing)
+                keepChannelAlive = nil
                 self.scheduleDestroyDisplay(for: channel)
             }
             self.syncWindow()

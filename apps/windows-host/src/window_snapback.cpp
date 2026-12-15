@@ -135,6 +135,7 @@ struct EnumWindowsContext {
   DWORD self_pid{0};
   HMONITOR target_hmon{nullptr};
   SnapbackRect target_bounds;
+  SnapbackRect target_work_area;
   std::vector<LiveWindowCandidate> candidates;
 };
 
@@ -189,6 +190,11 @@ BOOL CALLBACK enum_windows_proc(HWND hwnd, LPARAM lparam) {
     return TRUE;
   }
 
+  const HMONITOR win_mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL);
+  const bool on_target =
+      (ctx->target_hmon != nullptr && win_mon == ctx->target_hmon) ||
+      ctx->target_bounds.contains_center_of(current_rect);
+
   WINDOWPLACEMENT wp{};
   wp.length = sizeof(wp);
   bool is_maximized = (IsZoomed(hwnd) != FALSE);
@@ -198,17 +204,34 @@ BOOL CALLBACK enum_windows_proc(HWND hwnd, LPARAM lparam) {
       is_maximized = true;
     }
     if (is_maximized) {
-      const SnapbackRect rc_normal = rect_from_win32(wp.rcNormalPosition);
-      if (rc_normal.valid()) {
-        normal_rect = rc_normal;
+      const SnapbackRect rc_normal_ws = rect_from_win32(wp.rcNormalPosition);
+      SnapbackRect normal_mon_bounds;
+      SnapbackRect normal_mon_work;
+      HMONITOR normal_hmon =
+          MonitorFromRect(&wp.rcNormalPosition, MONITOR_DEFAULTTONEAREST);
+      if (normal_hmon == nullptr) {
+        normal_hmon =
+            win_mon != nullptr
+                ? win_mon
+                : MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+      }
+      MONITORINFO normal_mi{};
+      normal_mi.cbSize = sizeof(normal_mi);
+      if (normal_hmon != nullptr &&
+          GetMonitorInfoW(normal_hmon, &normal_mi) != FALSE) {
+        normal_mon_bounds = rect_from_win32(normal_mi.rcMonitor);
+        normal_mon_work = rect_from_win32(normal_mi.rcWork);
+      }
+      if (on_target) {
+        normal_rect = resolve_maximized_normal_rect_for_target(
+            rc_normal_ws, normal_mon_bounds, normal_mon_work,
+            ctx->target_bounds, ctx->target_work_area);
+      } else if (rc_normal_ws.valid()) {
+        normal_rect = workspace_rect_to_screen_rect(
+            rc_normal_ws, normal_mon_bounds, normal_mon_work);
       }
     }
   }
-
-  const HMONITOR win_mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL);
-  const bool on_target =
-      (ctx->target_hmon != nullptr && win_mon == ctx->target_hmon) ||
-      ctx->target_bounds.contains_center_of(current_rect);
 
   LiveWindowCandidate cand;
   cand.window_handle =
@@ -224,11 +247,13 @@ BOOL CALLBACK enum_windows_proc(HWND hwnd, LPARAM lparam) {
 }
 
 std::vector<LiveWindowCandidate> enumerate_live_windows(
-    HMONITOR target_hmon, const SnapbackRect& target_bounds) {
+    HMONITOR target_hmon, const SnapbackRect& target_bounds,
+    const SnapbackRect& target_work_area) {
   EnumWindowsContext ctx;
   ctx.self_pid = GetCurrentProcessId();
   ctx.target_hmon = target_hmon;
   ctx.target_bounds = target_bounds;
+  ctx.target_work_area = target_work_area;
   ctx.candidates.reserve(64);
   EnumWindows(&enum_windows_proc, reinterpret_cast<LPARAM>(&ctx));
   return ctx.candidates;
@@ -241,18 +266,7 @@ std::vector<LiveWindowCandidate> enumerate_live_windows(
 WindowSnapbackManager::WindowSnapbackManager(std::string storage_path)
     : store_(std::move(storage_path)) {}
 
-WindowSnapbackManager::~WindowSnapbackManager() {
-  {
-    std::lock_guard<std::mutex> lock(worker_mutex_);
-    worker_stop_ = true;
-    pending_samples_.clear();
-    pending_restores_.clear();
-  }
-  worker_cv_.notify_all();
-  if (worker_.joinable()) {
-    worker_.join();
-  }
-}
+WindowSnapbackManager::~WindowSnapbackManager() { shutdown(); }
 
 void WindowSnapbackManager::set_storage_path(std::string path) {
   std::lock_guard<std::mutex> lock(store_mutex_);
@@ -291,6 +305,9 @@ void WindowSnapbackManager::capture_before_destroy(
     return;
   }
   cancel_for_device(device_id);
+  if (!enabled()) {
+    return;
+  }
   // Pre-destroy capture uses display_online_and_extended = false so that if
   // the display is already tearing down and returns 0 windows, it NEVER wipes
   // an existing valid snapshot.
@@ -407,6 +424,20 @@ void WindowSnapbackManager::cancel_all() {
   worker_cv_.notify_all();
 }
 
+void WindowSnapbackManager::shutdown() {
+  {
+    std::lock_guard<std::mutex> lock(worker_mutex_);
+    worker_stop_ = true;
+    pending_samples_.clear();
+    pending_restores_.clear();
+  }
+  worker_cv_.notify_all();
+  if (worker_.joinable()) {
+    worker_.join();
+  }
+  set_log_callback(nullptr);
+}
+
 void WindowSnapbackManager::ensure_worker_started_locked() {
   if (worker_started_) {
     return;
@@ -484,7 +515,7 @@ void WindowSnapbackManager::run_sample(const std::string& device_id,
 
   // Enumerate outside all locks.
   const std::vector<LiveWindowCandidate> all_windows =
-      enumerate_live_windows(mon.handle, mon.bounds);
+      enumerate_live_windows(mon.handle, mon.bounds, mon.work_area);
 
   std::vector<SavedDisplayWindow> saved;
   saved.reserve(kMaxSnapbackWindowsPerDevice);
@@ -540,7 +571,7 @@ void WindowSnapbackManager::run_restore(const PendingRestore& job) {
 
   // Enumerate & plan strictly outside all locks.
   const std::vector<LiveWindowCandidate> candidates =
-      enumerate_live_windows(mon.handle, mon.bounds);
+      enumerate_live_windows(mon.handle, mon.bounds, mon.work_area);
   const std::vector<WindowSnapbackMove> moves =
       plan_window_snapback_moves(*snapshot, candidates, mon.work_area);
   if (moves.empty()) {

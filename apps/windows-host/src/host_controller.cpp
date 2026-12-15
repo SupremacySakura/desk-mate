@@ -147,7 +147,11 @@ HostController::HostController(HostOptions options, std::string settings_path)
   touch_bar_.set_spectrum_interest_callback([this] { sync_audio_capture(); });
 }
 
-HostController::~HostController() { stop(); }
+HostController::~HostController() {
+  stop();
+  window_snapback_.set_log_callback(nullptr);
+  window_snapback_.shutdown();
+}
 
 void HostController::start() {
   {
@@ -182,19 +186,22 @@ void HostController::stop() {
     relaunch_lifecycle_->alive = false;
     relaunch_lifecycle_->owner = nullptr;
   }
+  bool was_started = false;
   {
     std::lock_guard lock(mutex_);
     uipi_relaunch_in_progress_ = false;
     uipi_relaunch_active_.store(
         uipi_relaunch_in_progress_ || elevated_restart_requested_,
         std::memory_order_release);
-    if (!started_) {
-      return;
-    }
+    was_started = started_;
     started_ = false;
   }
-  stop_service_internal();
-  touch_bar_.stop();
+  if (was_started) {
+    stop_service_internal();
+    touch_bar_.stop();
+  }
+  window_snapback_.set_log_callback(nullptr);
+  window_snapback_.shutdown();
 }
 
 void HostController::start_service_internal() {
