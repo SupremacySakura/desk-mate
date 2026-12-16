@@ -1705,6 +1705,7 @@ void DeviceEngine::WorkerMain()
             clock_offset_us_ = 0;
             work_mode_ = 1;
             work_mode_rejection_count_ = 0;
+            work_mode_ack_revision_ = 0;
             host_capabilities_ = protocol::HostCapabilities{};
             clipboard_sync_negotiated_ = false;
             clipboard_outbound_queue_.clear();
@@ -2060,6 +2061,7 @@ void DeviceEngine::WorkerMain()
                 const auto tablet_info = session_->tablet_target_info();
                 const int cur_wm = static_cast<int>(session_->work_mode());
                 const auto rej_count = session_->work_mode_rejection_count();
+                const auto wm_ack_rev = session_->work_mode_ack_revision();
                 const bool clip_negotiated = session_->clipboard_sync_negotiated();
                 const auto color_rev = session_->color_profile_revision();
                 if (color_rev != last_color_profile_rev_) {
@@ -2083,6 +2085,7 @@ void DeviceEngine::WorkerMain()
                 rx_bytes_ = io_snapshot.bytes_read;
                 work_mode_ = cur_wm;
                 work_mode_rejection_count_ = rej_count;
+                work_mode_ack_revision_ = wm_ack_rev;
                 host_capabilities_ = host_caps;
                 clipboard_sync_negotiated_ = clip_negotiated;
                 tablet_target_width_ =
@@ -2365,6 +2368,7 @@ std::string DeviceEngine::SnapshotJson() const
          << "\"framesReceived\":" << frames_received_ << ","
          << "\"framesDropped\":" << frames_dropped_ << ","
          << "\"decoderRendered\":" << decoder_stats.frames_rendered << ","
+         << "\"decoderKeyframesRendered\":" << decoder_stats.keyframes_rendered << ","
          << "\"decoderSubmitted\":" << decoder_stats.frames_submitted << ","
          << "\"decoderDropped\":" << decoder_stats.frames_dropped << ","
          << "\"decoderErrors\":" << decoder_stats.output_errors << ","
@@ -2383,6 +2387,7 @@ std::string DeviceEngine::SnapshotJson() const
          << "\"workerExits\":" << worker_exits_ << ","
          << "\"workMode\":" << work_mode_ << ","
          << "\"workModeRejectionCount\":" << work_mode_rejection_count_ << ","
+         << "\"workModeAckRevision\":" << work_mode_ack_revision_ << ","
          << "\"streamQualityPreset\":" << stream_quality_preset_.load(std::memory_order_acquire) << ","
          << "\"maxBitrateMbps\":" << max_bitrate_mbps_.load(std::memory_order_acquire) << ","
          << "\"hostOs\":\"" << protocol::host_os_name(host_capabilities_.host_os) << "\","

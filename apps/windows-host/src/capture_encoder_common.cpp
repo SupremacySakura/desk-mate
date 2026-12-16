@@ -70,7 +70,7 @@ std::uint32_t compute_target_bitrate_bps(int width, int height, int fps,
 std::uint32_t compute_target_bitrate_bps(
     int width, int height, int fps, bool hevc,
     deskmate::protocol::StreamQualityPreset preset,
-    std::uint16_t max_bitrate_mbps) noexcept {
+    std::uint16_t max_bitrate_mbps, bool usb_high_speed_cap) noexcept {
   if (max_bitrate_mbps > 0) {
     const std::int64_t manual_bps =
         static_cast<std::int64_t>(std::clamp<int>(max_bitrate_mbps, 5, 120)) *
@@ -87,20 +87,25 @@ std::uint32_t compute_target_bitrate_bps(
   const double bpp =
       text_sharp ? (hevc ? 0.125 : 0.165) : (hevc ? 0.065 : 0.09);
   const double raw = safe_w * safe_h * effective_fps * bpp;
-  const std::int64_t ceiling_bps = text_sharp ? 60'000'000LL : 24'000'000LL;
+  const std::int64_t ceiling_bps =
+      text_sharp ? (usb_high_speed_cap ? 36'000'000LL : 60'000'000LL)
+                 : 24'000'000LL;
   const std::int64_t floor_bps = std::min<std::int64_t>(8'000'000LL, ceiling_bps);
   return static_cast<std::uint32_t>(
       std::clamp<std::int64_t>(std::llround(raw), floor_bps, ceiling_bps));
 }
 
-std::uint32_t compute_vbv_buffer_bytes(
-    std::uint32_t target_bitrate_bps) noexcept {
-  // Keep single-frame burst safely below 64 * 12 KiB = 768 KiB (~600 KiB cap).
-  constexpr std::uint32_t kMaxFrameBurstBytes = 600'000U;
+std::uint32_t compute_vbv_buffer_bytes(std::uint32_t target_bitrate_bps,
+                                       bool usb_high_speed_cap) noexcept {
+  // Keep single-frame burst safely below 64 * 12 KiB = 768 KiB (~600 KiB cap),
+  // tightened to 300 KiB on verified USB 2.0 High-Speed links to prevent pipe
+  // stalls during complex frame bursts.
+  const std::uint32_t max_frame_burst_bytes =
+      usb_high_speed_cap ? 300'000U : 600'000U;
   const std::uint32_t proportional =
       static_cast<std::uint32_t>(static_cast<std::uint64_t>(target_bitrate_bps) /
                                  32ULL);
-  return std::clamp(proportional, 128'000U, kMaxFrameBurstBytes);
+  return std::clamp(proportional, 128'000U, max_frame_burst_bytes);
 }
 
 std::pair<std::uint16_t, std::uint16_t> compute_mirror_output_size(

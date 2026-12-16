@@ -472,6 +472,18 @@ PixelFormatSyncAction plan_pixel_format_sync(
   if (input.unknown_dynamic_range) {
     desired = PixelFormat::Nv12;
     fallback_8bit = true;
+  } else if (!input.color_profile_received &&
+             input.negotiated_pixel_format == PixelFormat::P010) {
+    const bool can_10bit = input.peer_supports_hdr10 && input.hevc_active &&
+                           input.hardware_main10_available &&
+                           !input.runtime_main10_fallback_latched;
+    if (can_10bit) {
+      desired = PixelFormat::P010;
+      fallback_8bit = false;
+    } else {
+      desired = PixelFormat::Nv12;
+      fallback_8bit = true;
+    }
   } else if (input.requested_dynamic_range == DynamicRangeMode::Sdr8Bit) {
     desired = PixelFormat::Nv12;
     fallback_8bit = false;

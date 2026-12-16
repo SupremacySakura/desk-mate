@@ -102,23 +102,32 @@ std::vector<std::uint8_t> collect_parameter_sets(
 
 std::vector<std::uint8_t> to_annex_b(std::span<const std::uint8_t> bytes,
                                      bool hevc) {
+  (void)hevc;
   if (bytes.empty()) {
     return {};
   }
-  if (looks_like_annex_b(bytes)) {
+  if (bytes.size() >= 4 && bytes[0] == 0 && bytes[1] == 0 && bytes[2] == 0 &&
+      bytes[3] == 1 && bytes.size() != 5) {
     return std::vector<std::uint8_t>(bytes.begin(), bytes.end());
   }
 
   std::vector<std::uint8_t> out;
+  out.reserve(bytes.size());
   std::size_t offset = 0;
-  while (offset + 4 <= bytes.size()) {
+  bool valid_length_prefixed = true;
+  while (offset < bytes.size()) {
+    if (offset + 4 > bytes.size()) {
+      valid_length_prefixed = false;
+      break;
+    }
     const std::uint32_t length =
         (static_cast<std::uint32_t>(bytes[offset]) << 24U) |
         (static_cast<std::uint32_t>(bytes[offset + 1]) << 16U) |
         (static_cast<std::uint32_t>(bytes[offset + 2]) << 8U) |
         static_cast<std::uint32_t>(bytes[offset + 3]);
     offset += 4;
-    if (length == 0 || offset + length > bytes.size()) {
+    if (length == 0 || length > bytes.size() - offset) {
+      valid_length_prefixed = false;
       break;
     }
     append_start_code(out);
@@ -126,11 +135,10 @@ std::vector<std::uint8_t> to_annex_b(std::span<const std::uint8_t> bytes,
                bytes.begin() + static_cast<std::ptrdiff_t>(offset + length));
     offset += length;
   }
-  if (out.empty()) {
-    return std::vector<std::uint8_t>(bytes.begin(), bytes.end());
+  if (valid_length_prefixed && offset == bytes.size() && !out.empty()) {
+    return out;
   }
-  (void)hevc;
-  return out;
+  return std::vector<std::uint8_t>(bytes.begin(), bytes.end());
 }
 
 }  // namespace deskmate::platform

@@ -492,8 +492,15 @@ void HostController::discovery_loop() {
         if (skip_channel) {
           continue;
         }
+        char usb_meta_buf[48]{};
+        std::snprintf(usb_meta_buf, sizeof(usb_meta_buf),
+                      " bcdUSB=0x%04x maxPkt=%u",
+                      static_cast<unsigned>(ch->session->usb_bcd()),
+                      static_cast<unsigned>(ch->session->bulk_out_max_packet()));
         append_log("[link " + std::to_string(ch->link_id) + "] 已接入 " +
-                   ch->device_name + " (" + final_dev_id + ")");
+                   ch->device_name + " (" + final_dev_id + ") usbSpeed=" +
+                   ch->session->usb_speed_label() + usb_meta_buf + " outSlots=" +
+                   std::to_string(ch->session->active_out_slots()));
         std::weak_ptr<LinkChannel> weak_cap_ch = ch;
         ch->capture_sync.start([this, weak_cap_ch] {
           if (auto locked = weak_cap_ch.lock()) {
@@ -735,6 +742,10 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
       {
         std::lock_guard lock(mutex_);
         ch->capture_profile.reset();
+        ch->extended_native_width = 0;
+        ch->extended_native_height = 0;
+        ch->extended_native_refresh_hz = 0;
+        ch->resolution_reconfigure_guard.reset();
         ch->last_color_profile_rev = 0;
         ch->requested_color_profile_mode =
             deskmate::protocol::ColorProfileMode::Auto;
@@ -748,6 +759,7 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
             deskmate::protocol::DynamicRangeMode::Sdr8Bit;
         ch->capture_fallback_8bit = false;
         ch->capture_parsec_vdd_hdr_limited = false;
+        ch->pending_color_profile_ack = false;
         ch->capture_error.clear();
         ch->last_error.clear();
         ch->retry_after = {};
@@ -918,6 +930,10 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
         {
           std::lock_guard lock(mutex_);
           ch->capture_profile.reset();
+          ch->extended_native_width = 0;
+          ch->extended_native_height = 0;
+          ch->extended_native_refresh_hz = 0;
+          ch->resolution_reconfigure_guard.reset();
           ch->last_color_profile_rev = 0;
           ch->requested_color_profile_mode =
               deskmate::protocol::ColorProfileMode::Auto;
@@ -932,6 +948,7 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
               deskmate::protocol::DynamicRangeMode::Sdr8Bit;
           ch->capture_fallback_8bit = false;
           ch->capture_parsec_vdd_hdr_limited = false;
+          ch->pending_color_profile_ack = false;
           if (handshake_retry) {
             ch->last_error = "等待设备授权（" + fail_reason + "，自动重试中）";
           } else {
@@ -1022,6 +1039,34 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
                                   ch->identity.serial, {}, false, peer_plat);
       }
     }
+    if (cur_session_state == deskmate::protocol::SessionState::Streaming) {
+      bool has_pending_ack = false;
+      auto pending_mode = deskmate::protocol::ColorProfileMode::Auto;
+      auto pending_dr = deskmate::protocol::DynamicRangeMode::Sdr8Bit;
+      bool pending_fb8 = false;
+      {
+        std::lock_guard lock(mutex_);
+        if (ch->pending_color_profile_ack) {
+          has_pending_ack = true;
+          pending_mode = ch->pending_color_profile_mode;
+          pending_dr = ch->pending_color_profile_dynamic_range;
+          pending_fb8 = ch->pending_color_profile_fallback_8bit;
+        }
+      }
+      if (has_pending_ack &&
+          ch->session->send_color_profile_ack(pending_mode, pending_dr,
+                                              pending_fb8)) {
+        {
+          std::lock_guard lock(mutex_);
+          ch->pending_color_profile_ack = false;
+        }
+        {
+          std::lock_guard wlock(ch->wake_mutex);
+          ch->wakeup = true;
+        }
+        signal_channel(ch);
+      }
+    }
     if (state_changed) {
       if (cur_session_state != deskmate::protocol::SessionState::Streaming &&
           ch->injector != nullptr) {
@@ -1039,12 +1084,16 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
     const auto cur_work_mode = ch->session->work_mode();
     const auto cur_quality_rev = ch->session->stream_quality_revision();
     const auto cur_color_rev = ch->session->color_profile_revision();
+    const bool work_mode_changed = (cur_work_mode != last_work_mode);
     const bool mode_or_quality_changed =
-        (cur_work_mode != last_work_mode) ||
-        (cur_quality_rev != last_quality_rev);
+        work_mode_changed || (cur_quality_rev != last_quality_rev);
     if (mode_or_quality_changed) {
       last_work_mode = cur_work_mode;
       last_quality_rev = cur_quality_rev;
+      if (work_mode_changed) {
+        std::lock_guard lock(mutex_);
+        ch->resolution_reconfigure_guard.on_mode_changed(cur_work_mode);
+      }
       if (ch->injector != nullptr) {
         std::lock_guard ilock(ch->injector_mutex);
         ch->injector->set_drawing_tablet_mode(
@@ -1052,6 +1101,7 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
       }
     }
     bool color_apply_immediately = false;
+    bool pixel_format_reconfig_started = false;
     if (cur_color_rev != last_color_rev) {
       last_color_rev = cur_color_rev;
       const auto color_prof = ch->session->color_profile();
@@ -1095,6 +1145,7 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
       if (action.kind == PixelFormatUpdateKind::Reconfigure) {
         if (ch->session->request_pixel_format_reconfigure(
                 action.target_pixel_format)) {
+          pixel_format_reconfig_started = true;
           { std::lock_guard wlock(ch->wake_mutex); ch->wakeup = true; }
           signal_channel(ch);
         }
@@ -1112,7 +1163,8 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
         cur_awaiting_first_idr && !last_awaiting_first_idr;
     last_awaiting_first_idr = cur_awaiting_first_idr;
     if (state_changed || cap_dirty || mode_or_quality_changed ||
-        color_apply_immediately || entered_awaiting_first_idr) {
+        color_apply_immediately || pixel_format_reconfig_started ||
+        entered_awaiting_first_idr) {
       request_capture_sync(ch, true);
     } else if (cap_active != want_capture &&
                (!want_capture || retry_ns == 0 || now_ns >= retry_ns)) {
@@ -1244,8 +1296,13 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
     const bool peer_idr = ch->session->take_keyframe_request() != 0U;
     const bool local_idr = ch->session->consume_local_keyframe_request();
     if (peer_idr || local_idr) {
+      const bool reconf = ch->session->is_reconfiguring();
+      const auto neg = reconf ? ch->session->negotiated_profile()
+                              : std::optional<deskmate::protocol::StreamProfile>{};
       std::lock_guard lock(mutex_);
-      if (ch->capture != nullptr) {
+      if (ch->capture != nullptr &&
+          (!reconf || (neg.has_value() &&
+                       ch->active_capture_pixel_format == neg->pixel_format))) {
         ch->capture->request_keyframe();
       }
     }

@@ -23,6 +23,7 @@ void HostController::ensure_capture_for_channel(
     const std::shared_ptr<LinkChannel>& ch) {
   if (ch == nullptr || ch->session == nullptr ||
       ch->stop_requested.load(std::memory_order_acquire) ||
+      ch->finished.load(std::memory_order_acquire) ||
       discovery_stop_.load(std::memory_order_acquire)) {
     return;
   }
@@ -88,6 +89,7 @@ void HostController::ensure_capture_for_channel(
         ch->capture_error = "当前宿主机没有可用的物理显示器，无法进入数位板模式。";
       }
       ch->capture_work_mode = work_mode;
+      ch->resolution_reconfigure_guard.on_mode_changed(work_mode);
     }
     ch->session->set_mirror_available(has_physical);
     if (target_w > 0 && target_h > 0) {
@@ -128,6 +130,8 @@ void HostController::ensure_capture_for_channel(
     runtime_latched = ch->runtime_main10_fallback_latched;
     prev_active_pf = ch->active_capture_pixel_format;
     cap_running_now = (ch->capture != nullptr);
+    ch->resolution_reconfigure_guard.on_current_resolution(
+        work_mode, profile->resolution.width, profile->resolution.height);
   }
   const bool negotiated_hevc =
       (profile->encoder == deskmate::protocol::VideoEncoder::Hevc);
@@ -145,8 +149,12 @@ void HostController::ensure_capture_for_channel(
   sync_in.capture_running = cap_running_now;
   sync_in.is_reconfiguring = is_reconfiguring || awaiting_first_idr;
   sync_in.awaiting_first_idr = awaiting_first_idr;
+  sync_in.color_profile_received = (color_rev > 0);
   const auto sync_plan = plan_pixel_format_sync(sync_in);
   if (sync_in.is_reconfiguring && !sync_in.awaiting_first_idr) {
+    // Stop the old-format capture immediately during AwaitingReady / AwaitingCommitted
+    // so stale NV12/P010 frames cannot keep flooding the queue or stall reconfiguration.
+    stop_capture_for_channel_locked(ch);
     return;
   }
   if (sync_plan.kind == PixelFormatSyncKind::ReconfigureAndWait) {
@@ -209,8 +217,19 @@ void HostController::ensure_capture_for_channel(
   CaptureOptions cap_opts;
   cap_opts.hevc = negotiated_hevc;
   cap_opts.pixel_format = sync_plan.target_pixel_format;
-  cap_opts.dynamic_range_mode = req_dr;
-  cap_opts.requested_dynamic_range_raw = req_dr_raw;
+  // Before the client sends its first SetColorProfile, honor negotiated P010
+  // with Sdr10Bit so CaptureEncoder does not treat default Sdr8Bit + P010 as a mismatch.
+  const bool initial_p010_default =
+      (color_rev == 0 && sync_plan.target_pixel_format ==
+                             deskmate::protocol::PixelFormat::P010);
+  cap_opts.dynamic_range_mode =
+      initial_p010_default ? deskmate::protocol::DynamicRangeMode::Sdr10Bit
+                           : req_dr;
+  cap_opts.requested_dynamic_range_raw =
+      initial_p010_default
+          ? static_cast<std::uint8_t>(
+                deskmate::protocol::DynamicRangeMode::Sdr10Bit)
+          : req_dr_raw;
   cap_opts.peer_supports_hdr10 = ch->session->peer_supports_hdr10();
   cap_opts.hardware_main10_available = hevc_main10_available_;
   cap_opts.force_fallback_8bit = sync_plan.fallback_8bit;
@@ -220,6 +239,7 @@ void HostController::ensure_capture_for_channel(
   cap_opts.quality_preset = quality.preset;
   cap_opts.max_bitrate_mbps = quality.max_bitrate_mbps;
   cap_opts.color_profile_mode = color_prof.color_mode;
+  cap_opts.usb_high_speed_cap = ch->session->is_usb_high_speed_or_slower();
 
   std::string monitor_label = "none";
   bool missing_virtual_display = false;
@@ -313,20 +333,118 @@ void HostController::ensure_capture_for_channel(
     if (!sync_in.is_reconfiguring &&
         (profile->resolution.width != mirror_w ||
          profile->resolution.height != mirror_h)) {
-      if (ch->session->request_resolution_reconfigure(
-              mirror_w, mirror_h, profile->resolution.refresh_hz)) {
-        {
-          std::lock_guard wlock(ch->wake_mutex);
-          ch->wakeup = true;
+      bool allow_reconfigure = false;
+      {
+        std::lock_guard lock(mutex_);
+        allow_reconfigure = ch->resolution_reconfigure_guard.can_attempt(
+            work_mode, mirror_w, mirror_h);
+      }
+      if (allow_reconfigure) {
+        if (ch->session->request_resolution_reconfigure(
+                mirror_w, mirror_h, profile->resolution.refresh_hz)) {
+          {
+            std::lock_guard lock(mutex_);
+            ch->resolution_reconfigure_guard.record_attempt(
+                work_mode, mirror_w, mirror_h);
+            ch->retry_after = std::chrono::steady_clock::now() +
+                              std::chrono::milliseconds(500);
+            ch->retry_after_ns.store(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    ch->retry_after.time_since_epoch())
+                    .count(),
+                std::memory_order_release);
+          }
+          {
+            std::lock_guard wlock(ch->wake_mutex);
+            ch->wakeup = true;
+          }
+          wake_channel(ch);
+          append_log("[link " + std::to_string(ch->link_id) +
+                     "] 镜像模式协商等比输出分辨率 " +
+                     std::to_string(mirror_w) + "x" + std::to_string(mirror_h));
+          return;
         }
-        wake_channel(ch);
+      } else {
         append_log("[link " + std::to_string(ch->link_id) +
-                   "] 镜像模式协商等比输出分辨率 " +
-                   std::to_string(mirror_w) + "x" + std::to_string(mirror_h));
-        return;
+                   "] 镜像模式分辨率重协商未生效（目标 " +
+                   std::to_string(mirror_w) + "x" + std::to_string(mirror_h) +
+                   "），已按当前已协商分辨率 " +
+                   std::to_string(profile->resolution.width) + "x" +
+                   std::to_string(profile->resolution.height) + " 启动采集");
       }
     }
   } else {
+    std::uint16_t ext_native_w = 0;
+    std::uint16_t ext_native_h = 0;
+    std::uint16_t ext_native_hz = 0;
+    {
+      std::lock_guard lock(mutex_);
+      ext_native_w = ch->extended_native_width;
+      ext_native_h = ch->extended_native_height;
+      ext_native_hz = ch->extended_native_refresh_hz;
+    }
+    const auto [peer_max_w, peer_max_h] = ch->session->peer_max_resolution();
+    if (const auto ext_target = resolve_extended_native_reconfigure_target(
+            ext_native_w, ext_native_h, ext_native_hz, peer_max_w, peer_max_h,
+            profile->resolution.width, profile->resolution.height,
+            profile->resolution.refresh_hz, sync_in.is_reconfiguring);
+        ext_target.has_value()) {
+      bool allow_reconfigure = false;
+      {
+        std::lock_guard lock(mutex_);
+        allow_reconfigure = ch->resolution_reconfigure_guard.can_attempt(
+            work_mode, ext_target->width, ext_target->height);
+      }
+      if (allow_reconfigure) {
+        if (ch->session->request_resolution_reconfigure(
+                ext_target->width, ext_target->height,
+                ext_target->refresh_hz)) {
+          {
+            std::lock_guard lock(mutex_);
+            ch->resolution_reconfigure_guard.record_attempt(
+                work_mode, ext_target->width, ext_target->height);
+            ch->retry_after = std::chrono::steady_clock::now() +
+                              std::chrono::milliseconds(500);
+            ch->retry_after_ns.store(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    ch->retry_after.time_since_epoch())
+                    .count(),
+                std::memory_order_release);
+          }
+          {
+            std::lock_guard wlock(ch->wake_mutex);
+            ch->wakeup = true;
+          }
+          wake_channel(ch);
+          append_log("[link " + std::to_string(ch->link_id) +
+                     "] 扩展模式恢复原生分辨率 " +
+                     std::to_string(ext_target->width) + "x" +
+                     std::to_string(ext_target->height));
+          return;
+        }
+      } else {
+        {
+          std::lock_guard lock(mutex_);
+          ch->extended_native_width = profile->resolution.width;
+          ch->extended_native_height = profile->resolution.height;
+          ch->extended_native_refresh_hz = profile->resolution.refresh_hz;
+        }
+        append_log("[link " + std::to_string(ch->link_id) +
+                   "] 扩展模式分辨率重协商未生效（目标 " +
+                   std::to_string(ext_target->width) + "x" +
+                   std::to_string(ext_target->height) +
+                   "），已按当前已协商分辨率 " +
+                   std::to_string(profile->resolution.width) + "x" +
+                   std::to_string(profile->resolution.height) + " 启动采集");
+      }
+    } else if (!sync_in.is_reconfiguring && profile->resolution.width > 0 &&
+               profile->resolution.height > 0) {
+      std::lock_guard lock(mutex_);
+      ch->extended_native_width = profile->resolution.width;
+      ch->extended_native_height = profile->resolution.height;
+      ch->extended_native_refresh_hz = profile->resolution.refresh_hz;
+    }
+    bool reuse_existing_vdd = false;
     {
       std::lock_guard lock(mutex_);
       if (auto_virtual_display_ && !ch->owns_virtual_display) {
@@ -340,10 +458,12 @@ void HostController::ensure_capture_for_channel(
         const bool has_unused_virtual =
             pick_unused_virtual_monitor(monitors_, used_handles) != nullptr;
         need_virtual_display = !has_unused_virtual;
+      } else if (auto_virtual_display_ && ch->owns_virtual_display) {
+        reuse_existing_vdd = true;
       }
     }
 
-    if (auto_virtual_display_) {
+    if (auto_virtual_display_ && !reuse_existing_vdd) {
       std::string topo_log;
       // Split clone paths only; create_display() below activates its own
       // virtual target explicitly. Log both success and the explicit-path
@@ -451,6 +571,7 @@ void HostController::ensure_capture_for_channel(
       return;
     }
 
+    bool mode_applied = false;
     if (active_monitor_handle != 0 &&
         should_apply_virtual_display_mode(
             active_monitor_is_virtual, need_virtual_display, active_monitor_w,
@@ -460,6 +581,7 @@ void HostController::ensure_capture_for_channel(
       if (vdd_.apply_display_mode(active_monitor_handle, cap_opts.width,
                                   cap_opts.height, target_hz_int, mode_log) &&
           !mode_log.empty()) {
+        mode_applied = true;
         append_log("[link " + std::to_string(ch->link_id) + "] 切换虚拟屏模式" +
                    mode_log);
         std::lock_guard lock(mutex_);
@@ -496,15 +618,18 @@ void HostController::ensure_capture_for_channel(
       }
     }
 
+    bool dpi_applied = false;
     if (need_dpi_scale && active_monitor_handle != 0) {
       std::string scale_log;
       bool applied = false;
       if (desired_scale_percent > 0) {
         applied = vdd_.apply_dpi_scale_percent(active_monitor_handle,
                                                desired_scale_percent, scale_log);
+        dpi_applied = applied;
       } else if (desired_scale != DisplayScalePreset::Standard) {
         applied = vdd_.apply_dpi_scale_preset(active_monitor_handle,
                                               desired_scale, scale_log);
+        dpi_applied = applied;
       } else {
         applied = true;
       }
@@ -520,7 +645,12 @@ void HostController::ensure_capture_for_channel(
 
     // Arrange extended monitor positions BEFORE opening DXGI OutputDuplication:
     // ChangeDisplaySettingsExW invalidates active duplications with ACCESS_LOST.
-    rearrange_monitors();
+    // Skip redundant topology rearrangement when reusing an existing virtual
+    // display with unchanged mode/DPI (e.g. NV12 <-> P010 pixel-format switch).
+    if (!(reuse_existing_vdd && active_monitor_handle != 0 &&
+          active_monitor_is_virtual && !mode_applied && !dpi_applied)) {
+      rearrange_monitors();
+    }
     std::string snapback_dev;
     std::uintptr_t snapback_mon = 0;
     SnapbackRect snapback_rect{};
@@ -584,10 +714,23 @@ void HostController::ensure_capture_for_channel(
   });
   cap_opts.is_virtual_display = active_monitor_is_virtual;
   cap_opts.vdd_backend = vdd_status_cached(false).backend;
+  const auto expected_pf = cap_opts.pixel_format;
+  const auto expected_work_mode = work_mode;
+  const auto expected_w = static_cast<std::uint16_t>(cap_opts.width);
+  const auto expected_h = static_cast<std::uint16_t>(cap_opts.height);
   const bool ok = capture->start(
       cap_opts,
-      [weak_ch](EncodedAccessUnit unit) {
+      [weak_ch, expected_pf, expected_work_mode, expected_w,
+       expected_h](EncodedAccessUnit unit) {
         if (auto locked = weak_ch.lock()) {
+          if (!should_accept_capture_frame(
+                  locked->session->work_mode(), expected_work_mode,
+                  locked->session->is_reconfiguring(),
+                  locked->session->is_awaiting_first_idr(),
+                  locked->session->negotiated_profile(), expected_pf,
+                  expected_w, expected_h)) {
+            return;
+          }
           locked->session->submit_video(std::move(unit.annex_b),
                                         unit.timestamp_us, unit.keyframe);
           {
@@ -691,6 +834,7 @@ void HostController::ensure_capture_for_channel(
   }
 
   if (ch->stop_requested.load(std::memory_order_acquire) ||
+      ch->finished.load(std::memory_order_acquire) ||
       discovery_stop_.load(std::memory_order_acquire)) {
     capture->stop();
     return;
@@ -721,8 +865,18 @@ void HostController::ensure_capture_for_channel(
                               ch->identity.manufacturer, ch->identity.serial,
                               res_text, true);
   }
-  ch->session->send_color_profile_ack(
-      color_profile_mode_for_effective(active_color), active_dr, active_fb8);
+  const auto ack_mode = color_profile_mode_for_effective(active_color);
+  const bool ack_sent =
+      ch->session->send_color_profile_ack(ack_mode, active_dr, active_fb8);
+  {
+    std::lock_guard lock(mutex_);
+    ch->pending_color_profile_ack = !ack_sent;
+    if (!ack_sent) {
+      ch->pending_color_profile_mode = ack_mode;
+      ch->pending_color_profile_dynamic_range = active_dr;
+      ch->pending_color_profile_fallback_8bit = active_fb8;
+    }
+  }
   { std::lock_guard wlock(ch->wake_mutex); ch->wakeup = true; }
   signal_channel(ch);
   // try_configure_mft_types silently steps the encoder down (120 -> 90 -> 60

@@ -230,6 +230,7 @@ final class UiModels {
         long framesReceived;
         long framesDropped;
         long decoderRendered;
+        long decoderKeyframesRendered;
         long decoderSubmitted;
         long decoderDropped;
         long decoderErrors;
@@ -240,10 +241,12 @@ final class UiModels {
         long decoderFrames5s;
         double decodeAvgMs = -1.0;
         double linkRttMs = -1.0;
+        long decoderOpens;
         long inputSent;
         long inputRejected;
         int workMode = 1;
         long workModeRejectionCount;
+        long workModeAckRevision;
         int streamQualityPreset;
         int maxBitrateMbps;
         int colorProfileMode;
@@ -301,6 +304,7 @@ final class UiModels {
             snap.framesReceived = obj.optLong("framesReceived", 0L);
             snap.framesDropped = obj.optLong("framesDropped", 0L);
             snap.decoderRendered = obj.optLong("decoderRendered", 0L);
+            snap.decoderKeyframesRendered = obj.optLong("decoderKeyframesRendered", 0L);
             snap.decoderSubmitted = obj.optLong("decoderSubmitted", 0L);
             snap.decoderDropped = obj.optLong("decoderDropped", 0L);
             snap.decoderErrors = obj.optLong("decoderErrors", 0L);
@@ -311,10 +315,12 @@ final class UiModels {
             snap.decoderFrames5s = obj.optLong("decoderFrames5s", 0L);
             snap.decodeAvgMs = obj.optDouble("decodeAvgMs", -1.0);
             snap.linkRttMs = obj.optDouble("linkRttMs", -1.0);
+            snap.decoderOpens = obj.optLong("decoderOpens", 0L);
             snap.inputSent = obj.optLong("inputSent", obj.optLong("input", 0L));
             snap.inputRejected = obj.optLong("inputRejected", 0L);
             snap.workMode = obj.optInt("workMode", 1);
             snap.workModeRejectionCount = obj.optLong("workModeRejectionCount", 0L);
+            snap.workModeAckRevision = obj.optLong("workModeAckRevision", 0L);
             snap.streamQualityPreset = obj.optInt("streamQualityPreset", 0);
             snap.maxBitrateMbps = obj.optInt("maxBitrateMbps", 0);
             snap.colorProfileMode = obj.optInt("colorProfileMode", 0);

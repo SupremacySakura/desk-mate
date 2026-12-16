@@ -750,6 +750,8 @@ Java_dev_deskmate_client_NativeBridge_snapshot(JNIEnv* env, jobject,
   append_json_u64_field(json, "framesReceived", snapshot.frames_received);
   append_json_u64_field(json, "framesDropped", snapshot.frames_dropped);
   append_json_u64_field(json, "decoderRendered", snapshot.decoder_rendered);
+  append_json_u64_field(json, "decoderKeyframesRendered",
+                        snapshot.decoder_keyframes_rendered);
   append_json_u64_field(json, "decoderSubmitted", snapshot.decoder_submitted);
   append_json_u64_field(json, "decoderDropped", snapshot.decoder_dropped);
   append_json_u64_field(json, "decoderErrors", snapshot.decoder_errors);
@@ -772,6 +774,8 @@ Java_dev_deskmate_client_NativeBridge_snapshot(JNIEnv* env, jobject,
                         static_cast<std::uint64_t>(std::max(1, snapshot.work_mode)));
   append_json_u64_field(json, "workModeRejectionCount",
                         snapshot.work_mode_rejection_count);
+  append_json_u64_field(json, "workModeAckRevision",
+                        snapshot.work_mode_ack_revision);
   append_json_u64_field(json, "streamQualityPreset",
                         static_cast<std::uint64_t>(std::max(0, snapshot.stream_quality_preset)));
   append_json_u64_field(json, "maxBitrateMbps",

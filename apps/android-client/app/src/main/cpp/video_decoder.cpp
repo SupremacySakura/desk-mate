@@ -199,6 +199,7 @@ bool VideoDecoder::configure(const DecoderConfig& config, ANativeWindow* window,
   {
     std::lock_guard lock(timing_mutex_);
     inflight_pts_ns_.clear();
+    pending_keyframe_pts_us_.clear();
   }
   if (counters_ != nullptr) {
     counters_->decode_avg_us.store(-1, std::memory_order_relaxed);
@@ -221,6 +222,7 @@ void VideoDecoder::close() {
   {
     std::lock_guard lock(timing_mutex_);
     inflight_pts_ns_.clear();
+    pending_keyframe_pts_us_.clear();
   }
   cv_.notify_all();
   if (input_thread_.joinable()) {
@@ -349,6 +351,12 @@ void VideoDecoder::input_loop() {
               inflight_pts_ns_.pop_front();
             }
             inflight_pts_ns_.emplace_back(frame.pts_us, push_ns);
+            if (frame.keyframe) {
+              if (pending_keyframe_pts_us_.size() >= 32) {
+                pending_keyframe_pts_us_.pop_front();
+              }
+              pending_keyframe_pts_us_.push_back(frame.pts_us);
+            }
           }
         } else {
           counters_->errors.fetch_add(1, std::memory_order_relaxed);
@@ -412,6 +420,15 @@ void VideoDecoder::output_loop() {
             counters_->rendered.fetch_add(1, std::memory_order_relaxed) + 1;
         {
           std::lock_guard lock(timing_mutex_);
+          if (!pending_keyframe_pts_us_.empty() &&
+              info.presentationTimeUs >= pending_keyframe_pts_us_.front()) {
+            while (!pending_keyframe_pts_us_.empty() &&
+                   pending_keyframe_pts_us_.front() <= info.presentationTimeUs) {
+              pending_keyframe_pts_us_.pop_front();
+            }
+            counters_->keyframes_rendered.fetch_add(1,
+                                                    std::memory_order_relaxed);
+          }
           for (auto it = inflight_pts_ns_.begin(); it != inflight_pts_ns_.end();
                ++it) {
             if (it->first == info.presentationTimeUs) {
@@ -517,6 +534,8 @@ VideoDecoder::Stats VideoDecoder::stats() const {
   Stats copy;
   copy.submitted = counters_->submitted.load(std::memory_order_relaxed);
   copy.rendered = counters_->rendered.load(std::memory_order_relaxed);
+  copy.keyframes_rendered =
+      counters_->keyframes_rendered.load(std::memory_order_relaxed);
   copy.dropped = counters_->dropped.load(std::memory_order_relaxed);
   copy.errors = counters_->errors.load(std::memory_order_relaxed);
   copy.width = width_.load(std::memory_order_relaxed);

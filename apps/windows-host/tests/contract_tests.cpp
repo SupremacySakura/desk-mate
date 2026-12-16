@@ -3912,10 +3912,44 @@ void test_pixel_format_state_machine_planner_scenarios() {
   using deskmate::protocol::DynamicRangeMode;
   using deskmate::protocol::PixelFormat;
 
-  // Scenario A: Negotiated P010, default Sdr8Bit -> ReconfigureAndWait(Nv12).
+  // Scenario A1: Before SetColorProfile arrives (!color_profile_received),
+  // respect CLIENT_HELLO negotiated P010 when HW Main10 is available -> zero reconfigure.
   {
     PixelFormatSyncInput in{};
     in.requested_dynamic_range = DynamicRangeMode::Sdr8Bit;
+    in.color_profile_received = false;
+    in.peer_supports_hdr10 = true;
+    in.hevc_active = true;
+    in.hardware_main10_available = true;
+    in.negotiated_pixel_format = PixelFormat::P010;
+    const auto act = plan_pixel_format_sync(in);
+    CHECK(act.kind == PixelFormatSyncKind::RestartCapture);
+    CHECK(act.target_pixel_format == PixelFormat::P010);
+    CHECK(!act.fallback_8bit);
+  }
+
+  // Scenario A2: Before SetColorProfile arrives, if HW Main10 is unavailable,
+  // still downgrade P010 -> Nv12 cleanly.
+  {
+    PixelFormatSyncInput in{};
+    in.requested_dynamic_range = DynamicRangeMode::Sdr8Bit;
+    in.color_profile_received = false;
+    in.peer_supports_hdr10 = true;
+    in.hevc_active = true;
+    in.hardware_main10_available = false;
+    in.negotiated_pixel_format = PixelFormat::P010;
+    const auto act = plan_pixel_format_sync(in);
+    CHECK(act.kind == PixelFormatSyncKind::ReconfigureAndWait);
+    CHECK(act.target_pixel_format == PixelFormat::Nv12);
+    CHECK(act.fallback_8bit);
+  }
+
+  // Scenario A3: Once client explicitly sends SetColorProfile(Sdr8Bit),
+  // downgrade negotiated P010 -> ReconfigureAndWait(Nv12).
+  {
+    PixelFormatSyncInput in{};
+    in.requested_dynamic_range = DynamicRangeMode::Sdr8Bit;
+    in.color_profile_received = true;
     in.peer_supports_hdr10 = true;
     in.hevc_active = true;
     in.hardware_main10_available = true;
@@ -5120,6 +5154,465 @@ void test_windows_window_snapback_planner() {
   }
 }
 
+void test_usb_speed_slot_policy_and_congestion_threshold() {
+  using namespace deskmate::windows;
+
+  // Congestion probe threshold raised from 384 KiB to 1 MiB (50% of 2 MiB budget).
+  CHECK(kSchedulerCongestedPendingBytes == 1024U * 1024U);
+
+  // USB speed labels.
+  CHECK(std::string(usb_link_speed_label(UsbLinkSpeed::Unknown)) == "Unknown");
+  CHECK(std::string(usb_link_speed_label(UsbLinkSpeed::Low)) == "Low");
+  CHECK(std::string(usb_link_speed_label(UsbLinkSpeed::Full)) == "Full");
+  CHECK(std::string(usb_link_speed_label(UsbLinkSpeed::High)) == "High");
+  CHECK(std::string(usb_link_speed_label(UsbLinkSpeed::Super)) == "Super");
+  CHECK(std::string(usb_link_speed_label(UsbLinkSpeed::SuperPlus)) == "Super+");
+  CHECK(std::string(usb_link_speed_label(UsbLinkSpeed::SuperPlusX2)) ==
+        "Super+x2");
+
+  // Redline (v1.7.1): USB 2.0 / Full / Low / Unknown strictly capped at 8 slots.
+  CHECK(select_bulk_out_slot_count(UsbLinkSpeed::Unknown, false) ==
+        kSafeOutSlotCount);
+  CHECK(select_bulk_out_slot_count(UsbLinkSpeed::Low, false) ==
+        kSafeOutSlotCount);
+  CHECK(select_bulk_out_slot_count(UsbLinkSpeed::Full, false) ==
+        kSafeOutSlotCount);
+  CHECK(select_bulk_out_slot_count(UsbLinkSpeed::High, false) ==
+        kSafeOutSlotCount);
+
+  // Verified SuperSpeed+ may use 12 slots, but immediately falls back to 8 on latch.
+  CHECK(select_bulk_out_slot_count(UsbLinkSpeed::Super, false) ==
+        kMaxOutSlotCount);
+  CHECK(select_bulk_out_slot_count(UsbLinkSpeed::SuperPlus, false) ==
+        kMaxOutSlotCount);
+  CHECK(select_bulk_out_slot_count(UsbLinkSpeed::SuperPlusX2, false) ==
+        kMaxOutSlotCount);
+  CHECK(select_bulk_out_slot_count(UsbLinkSpeed::Super, true) ==
+        kSafeOutSlotCount);
+  CHECK(select_bulk_out_slot_count(UsbLinkSpeed::SuperPlus, true) ==
+        kSafeOutSlotCount);
+  CHECK(select_bulk_out_slot_count(UsbLinkSpeed::SuperPlusX2, true) ==
+        kSafeOutSlotCount);
+}
+
+void test_usb_effective_speed_joint_endpoint_detection() {
+  using namespace deskmate::windows;
+
+  // Reported SuperSpeed+ is preserved directly.
+  CHECK(resolve_effective_usb_link_speed(UsbLinkSpeed::Super, 0x0320, 512) ==
+        UsbLinkSpeed::Super);
+  CHECK(resolve_effective_usb_link_speed(UsbLinkSpeed::SuperPlus, 0x0320,
+                                         1024) == UsbLinkSpeed::SuperPlus);
+  CHECK(resolve_effective_usb_link_speed(UsbLinkSpeed::SuperPlusX2, 0x0320,
+                                         1024) == UsbLinkSpeed::SuperPlusX2);
+
+  // Win11 USB4 / Thunderbolt 4 misreporting High while endpoint maxPacket=1024.
+  const UsbLinkSpeed upgraded =
+      resolve_effective_usb_link_speed(UsbLinkSpeed::High, 0x0320, 1024);
+  CHECK(upgraded == UsbLinkSpeed::Super);
+  CHECK(select_bulk_out_slot_count(upgraded, false) == kMaxOutSlotCount);
+  CHECK(select_bulk_out_slot_count(upgraded, true) == kSafeOutSlotCount);
+
+  // Unknown speed with 1024-byte bulk endpoint also upgrades to Super.
+  CHECK(resolve_effective_usb_link_speed(UsbLinkSpeed::Unknown, 0x0300, 1024) ==
+        UsbLinkSpeed::Super);
+
+  // True USB 2.0 (maxPacket=512) stays High and capped at 8 slots.
+  CHECK(resolve_effective_usb_link_speed(UsbLinkSpeed::High, 0x0210, 512) ==
+        UsbLinkSpeed::High);
+  CHECK(resolve_effective_usb_link_speed(UsbLinkSpeed::Full, 0x0200, 64) ==
+        UsbLinkSpeed::Full);
+  CHECK(resolve_effective_usb_link_speed(UsbLinkSpeed::Unknown, 0x0200, 512) ==
+        UsbLinkSpeed::Unknown);
+}
+
+void test_usb2_auto_bitrate_and_vbv_cap() {
+  using namespace deskmate::protocol;
+  using namespace deskmate::windows;
+
+  // High-resolution 60fps TextSharp with Auto cap (0):
+  // - USB 3.x / non-capped allows up to 60 Mbps.
+  // - USB 2.0 capped tightens auto ceiling to 36 Mbps.
+  const std::uint32_t super_text = compute_target_bitrate_bps(
+      3840, 2160, 60, true, StreamQualityPreset::TextSharp, 0, false);
+  const std::uint32_t usb2_text = compute_target_bitrate_bps(
+      3840, 2160, 60, true, StreamQualityPreset::TextSharp, 0, true);
+  CHECK(super_text > 36'000'000U);
+  CHECK(super_text <= 60'000'000U);
+  CHECK(usb2_text == 36'000'000U);
+
+  // Standard preset stays capped at 24 Mbps even when usb_high_speed_cap=true.
+  const std::uint32_t usb2_std = compute_target_bitrate_bps(
+      3840, 2160, 60, true, StreamQualityPreset::Standard, 0, true);
+  CHECK(usb2_std <= 24'000'000U);
+
+  // Manual max_bitrate_mbps > 0 must NOT be clamped to 36 Mbps by USB 2.0 cap.
+  const std::uint32_t manual_50 = compute_target_bitrate_bps(
+      3840, 2160, 60, true, StreamQualityPreset::TextSharp, 50, true);
+  CHECK(manual_50 > 36'000'000U);
+  CHECK(manual_50 <= 50'000'000U);
+
+  // VBV buffer: 600 KB ceiling normally, 300 KB ceiling on USB 2.0; 128 KB floor.
+  CHECK(compute_vbv_buffer_bytes(60'000'000U, false) == 600'000U);
+  CHECK(compute_vbv_buffer_bytes(60'000'000U, true) == 300'000U);
+  CHECK(compute_vbv_buffer_bytes(2'000'000U, true) == 128'000U);
+}
+
+void test_session_link_concurrent_close_and_color_ack_return() {
+  using namespace deskmate::protocol;
+  using namespace deskmate::windows;
+
+  class ConfigurableTransport final : public LinkTransport {
+   public:
+    ConfigurableTransport(const char* speed_lbl, std::uint16_t bcd,
+                          std::uint16_t max_pkt)
+        : speed_lbl_(speed_lbl), bcd_(bcd), max_pkt_(max_pkt) {}
+    IoResult read(std::span<std::uint8_t>) override {
+      return {IoStatus::WouldBlock, 0};
+    }
+    IoResult write(std::span<const std::uint8_t> src) override {
+      return {IoStatus::Ok, src.size()};
+    }
+    [[nodiscard]] bool alive() const override { return alive_.load(); }
+    void cancel() override {
+      alive_.store(false);
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    [[nodiscard]] std::string usb_speed_label() const override {
+      return speed_lbl_;
+    }
+    [[nodiscard]] std::uint16_t usb_bcd() const override { return bcd_; }
+    [[nodiscard]] std::uint16_t bulk_out_max_packet() const override {
+      return max_pkt_;
+    }
+    [[nodiscard]] bool is_usb_high_speed_or_slower() const override {
+      const std::string s(speed_lbl_);
+      return s == "High" || s == "Full" || s == "Low";
+    }
+
+   private:
+    const char* speed_lbl_;
+    std::uint16_t bcd_;
+    std::uint16_t max_pkt_;
+    std::atomic<bool> alive_{true};
+  };
+
+  auto make_id = []() {
+    deskmate::platform::AoaIdentity id;
+    id.serial = "test-serial";
+    return id;
+  };
+
+  // Verify USB high-speed classification and metadata accessors.
+  {
+    auto usb2 = std::make_unique<ConfigurableTransport>("High", 0x0210, 512);
+    SessionLink link(std::move(usb2), make_id(), 1, 1, 1, 1920, 1080, 60, true);
+    CHECK(link.usb_bcd() == 0x0210);
+    CHECK(link.bulk_out_max_packet() == 512);
+    CHECK(link.is_usb_high_speed_or_slower());
+    // Before Streaming, send_color_profile_ack must return false so caller queues retry.
+    CHECK(!link.send_color_profile_ack(ColorProfileMode::Auto,
+                                       DynamicRangeMode::Sdr8Bit, false));
+  }
+  {
+    auto usb3 = std::make_unique<ConfigurableTransport>("Super", 0x0320, 1024);
+    SessionLink link(std::move(usb3), make_id(), 2, 1, 1, 1920, 1080, 60, true);
+    CHECK(link.usb_bcd() == 0x0320);
+    CHECK(link.bulk_out_max_packet() == 1024);
+    CHECK(!link.is_usb_high_speed_or_slower());
+  }
+  {
+    auto unknown =
+        std::make_unique<ConfigurableTransport>("Unknown", 0x0000, 0);
+    SessionLink link(std::move(unknown), make_id(), 3, 1, 1, 1920, 1080, 60,
+                     true);
+    CHECK(!link.is_usb_high_speed_or_slower());
+  }
+
+  // Stress concurrent close_transport() vs. stats/accessor reads (Fix 1 UAF guard).
+  for (int iter = 0; iter < 16; ++iter) {
+    auto tr = std::make_unique<ConfigurableTransport>("Super", 0x0320, 1024);
+    SessionLink link(std::move(tr), make_id(), 10 + iter, 1, 1, 1920, 1080, 60,
+                     true);
+    std::atomic<bool> stop{false};
+    std::thread reader([&]() {
+      while (!stop.load(std::memory_order_acquire)) {
+        (void)link.stats();
+        (void)link.usb_speed_label();
+        (void)link.active_out_slots();
+        (void)link.usb_bcd();
+        (void)link.bulk_out_max_packet();
+        (void)link.is_usb_high_speed_or_slower();
+        (void)link.transport_alive();
+        (void)link.rx_bytes();
+        (void)link.tx_bytes();
+        (void)link.transport_last_error();
+      }
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    link.close_transport();
+    stop.store(true, std::memory_order_release);
+    reader.join();
+    CHECK(!link.transport_alive());
+    CHECK(link.usb_bcd() == 0);
+    CHECK(link.bulk_out_max_packet() == 0);
+  }
+}
+
+void test_windows_extended_native_reconfigure_and_capture_frame_gate() {
+  using deskmate::protocol::PixelFormat;
+  using deskmate::protocol::StreamProfile;
+  using deskmate::protocol::WorkMode;
+
+  // 1. Returning from mirror restores recorded extended native resolution.
+  const auto restored = deskmate::windows::resolve_extended_native_reconfigure_target(
+      2560, 1600, 120, 2800, 1840, 1920, 1080, 60, false);
+  CHECK(restored.has_value());
+  CHECK(restored->width == 2560);
+  CHECK(restored->height == 1600);
+  CHECK(restored->refresh_hz == 120);
+
+  // 2. Device that first connected in mirror mode falls back to peer_max_resolution.
+  const auto fallback = deskmate::windows::resolve_extended_native_reconfigure_target(
+      0, 0, 0, 2800, 1840, 1920, 1080, 60, false);
+  CHECK(fallback.has_value());
+  CHECK(fallback->width == 2800);
+  CHECK(fallback->height == 1840);
+  CHECK(fallback->refresh_hz == 60);
+
+  // 3. No reconfigure when already at target or already reconfiguring.
+  CHECK(!deskmate::windows::resolve_extended_native_reconfigure_target(
+             2560, 1600, 120, 2800, 1840, 2560, 1600, 120, false)
+             .has_value());
+  CHECK(!deskmate::windows::resolve_extended_native_reconfigure_target(
+             2560, 1600, 120, 2800, 1840, 1920, 1080, 60, true)
+             .has_value());
+
+  // 4. Capture callback frame gate rejects stale work mode and stale resolution.
+  StreamProfile neg{};
+  neg.pixel_format = PixelFormat::Nv12;
+  neg.resolution.width = 2560;
+  neg.resolution.height = 1600;
+  neg.resolution.refresh_hz = 120;
+  std::optional<StreamProfile> neg_opt = neg;
+
+  CHECK(deskmate::windows::should_accept_capture_frame(
+      WorkMode::ExtendedDisplay, WorkMode::ExtendedDisplay, false, false,
+      neg_opt, PixelFormat::Nv12, 2560, 1600));
+  // Stale mode frame dropped even outside reconfiguration.
+  CHECK(!deskmate::windows::should_accept_capture_frame(
+      WorkMode::ExtendedDisplay, WorkMode::MirrorDisplay, false, false,
+      neg_opt, PixelFormat::Nv12, 1920, 1080));
+  // Reconfiguring before AwaitingFirstIdr drops all frames.
+  CHECK(!deskmate::windows::should_accept_capture_frame(
+      WorkMode::ExtendedDisplay, WorkMode::ExtendedDisplay, true, false,
+      neg_opt, PixelFormat::Nv12, 2560, 1600));
+  // Reconfiguring + AwaitingFirstIdr accepts matching pf + resolution.
+  CHECK(deskmate::windows::should_accept_capture_frame(
+      WorkMode::ExtendedDisplay, WorkMode::ExtendedDisplay, true, true,
+      neg_opt, PixelFormat::Nv12, 2560, 1600));
+  // Reconfiguring + AwaitingFirstIdr rejects stale resolution.
+  CHECK(!deskmate::windows::should_accept_capture_frame(
+      WorkMode::ExtendedDisplay, WorkMode::ExtendedDisplay, true, true,
+      neg_opt, PixelFormat::Nv12, 1920, 1080));
+  // Reconfiguring + AwaitingFirstIdr rejects stale pixel format.
+  CHECK(!deskmate::windows::should_accept_capture_frame(
+      WorkMode::ExtendedDisplay, WorkMode::ExtendedDisplay, true, true,
+      neg_opt, PixelFormat::P010, 2560, 1600));
+}
+
+void test_windows_resolution_reconfigure_guard_bounds_retries_and_resets() {
+  using deskmate::protocol::WorkMode;
+  using deskmate::windows::ResolutionReconfigureGuard;
+
+  ResolutionReconfigureGuard guard;
+
+  // 1. Mirror reconfigure aborted/rolled back to 2800x1840 hits retry cap and
+  //    falls back to starting capture at the current negotiated resolution.
+  guard.on_current_resolution(WorkMode::MirrorDisplay, 2800, 1840);
+  CHECK(guard.can_attempt(WorkMode::MirrorDisplay, 2800, 1574));
+  guard.record_attempt(WorkMode::MirrorDisplay, 2800, 1574);
+  CHECK(guard.attempts == 1U);
+
+  // Rollback to old resolution preserves attempt count.
+  guard.on_current_resolution(WorkMode::MirrorDisplay, 2800, 1840);
+  CHECK(guard.attempts == 1U);
+  CHECK(guard.can_attempt(WorkMode::MirrorDisplay, 2800, 1574));
+  guard.record_attempt(WorkMode::MirrorDisplay, 2800, 1574);
+  CHECK(guard.attempts == ResolutionReconfigureGuard::kMaxAttempts);
+
+  // After reaching kMaxAttempts without hitting target, stop re-requesting.
+  guard.on_current_resolution(WorkMode::MirrorDisplay, 2800, 1840);
+  CHECK(!guard.can_attempt(WorkMode::MirrorDisplay, 2800, 1574));
+
+  // 2. Changing target resolution (e.g. switching mirror source) resets attempts.
+  CHECK(guard.can_attempt(WorkMode::MirrorDisplay, 1920, 1080));
+  guard.record_attempt(WorkMode::MirrorDisplay, 1920, 1080);
+  CHECK(guard.attempts == 1U);
+  CHECK(guard.target_width == 1920U && guard.target_height == 1080U);
+
+  // 3. Switching mode resets guard so ExtendedDisplay restore works normally.
+  guard.on_mode_changed(WorkMode::ExtendedDisplay);
+  CHECK(guard.attempts == 0U);
+  CHECK(guard.can_attempt(WorkMode::ExtendedDisplay, 2560, 1600));
+  guard.record_attempt(WorkMode::ExtendedDisplay, 2560, 1600);
+  CHECK(guard.attempts == 1U);
+
+  // 4. Reaching the target resolution clears the guard cleanly.
+  guard.on_current_resolution(WorkMode::ExtendedDisplay, 2560, 1600);
+  CHECK(guard.attempts == 0U);
+
+  // 5. Disconnect/reconnect reset() clears exhausted state; invalid target rejected.
+  guard.record_attempt(WorkMode::ExtendedDisplay, 2800, 1840);
+  guard.record_attempt(WorkMode::ExtendedDisplay, 2800, 1840);
+  CHECK(!guard.can_attempt(WorkMode::ExtendedDisplay, 2800, 1840));
+  guard.reset();
+  CHECK(guard.attempts == 0U);
+  CHECK(guard.can_attempt(WorkMode::ExtendedDisplay, 2800, 1840));
+  CHECK(!guard.can_attempt(WorkMode::ExtendedDisplay, 0, 1840));
+  CHECK(!guard.can_attempt(WorkMode::ExtendedDisplay, 2800, 1));
+}
+
+void test_windows_peer_max_resolution_selects_real_entry_by_area() {
+  using namespace deskmate::protocol;
+  using namespace deskmate::windows;
+
+  // 1. Mixed non-monotonic resolutions: 2800x1840 (area 5,152,000) beats
+  //    3840x1080 (area 4,147,200) and NEVER synthesizes illegal 3840x1840.
+  const std::vector<DisplayResolution> mixed = {
+      {3840, 1080, 60},
+      {2800, 1840, 120},
+  };
+  const auto [w1, h1] = select_peer_max_resolution(mixed, 1920, 1080);
+  CHECK(w1 == 2800U && h1 == 1840U);
+
+  const std::vector<DisplayResolution> mixed_rev = {
+      {2800, 1840, 120},
+      {3840, 1080, 60},
+  };
+  const auto [w2, h2] = select_peer_max_resolution(mixed_rev, 1920, 1080);
+  CHECK(w2 == 2800U && h2 == 1840U);
+
+  // 2. Single entry.
+  const std::vector<DisplayResolution> single = {{1920, 1200, 60}};
+  const auto [ws, hs] = select_peer_max_resolution(single, 1280, 720);
+  CHECK(ws == 1920U && hs == 1200U);
+
+  // 3. Equal area keeps first-seen entry.
+  const std::vector<DisplayResolution> tie = {
+      {2000, 1000, 60},
+      {1000, 2000, 60},
+  };
+  const auto [wt, ht] = select_peer_max_resolution(tie, 0, 0);
+  CHECK(wt == 2000U && ht == 1000U);
+
+  // 4. Empty or invalid-only list falls back to negotiated resolution.
+  const auto [we, he] = select_peer_max_resolution({}, 1920, 1080);
+  CHECK(we == 1920U && he == 1080U);
+  const std::vector<DisplayResolution> invalid = {{0, 1840, 60}, {3840, 0, 60}};
+  const auto [wi, hi] = select_peer_max_resolution(invalid, 1920, 1080);
+  CHECK(wi == 1920U && hi == 1080U);
+
+  // 5. End-to-end verification via SessionLink::peer_max_resolution().
+  struct DuplexPipe {
+    std::mutex mutex;
+    std::vector<std::uint8_t> host_to_client;
+    std::vector<std::uint8_t> client_to_host;
+  };
+  auto pipe = std::make_shared<DuplexPipe>();
+
+  class HostPipeTransport final : public LinkTransport {
+   public:
+    explicit HostPipeTransport(std::shared_ptr<DuplexPipe> p)
+        : pipe_(std::move(p)) {}
+    IoResult read(std::span<std::uint8_t> dst) override {
+      std::lock_guard lock(pipe_->mutex);
+      if (pipe_->client_to_host.empty()) {
+        return {IoStatus::WouldBlock, 0};
+      }
+      const std::size_t n = std::min(dst.size(), pipe_->client_to_host.size());
+      std::memcpy(dst.data(), pipe_->client_to_host.data(), n);
+      pipe_->client_to_host.erase(pipe_->client_to_host.begin(),
+                                  pipe_->client_to_host.begin() +
+                                      static_cast<std::ptrdiff_t>(n));
+      return {IoStatus::Ok, n};
+    }
+    IoResult write(std::span<const std::uint8_t> src) override {
+      std::lock_guard lock(pipe_->mutex);
+      pipe_->host_to_client.insert(pipe_->host_to_client.end(), src.begin(),
+                                   src.end());
+      return {IoStatus::Ok, src.size()};
+    }
+    [[nodiscard]] bool alive() const override { return true; }
+
+   private:
+    std::shared_ptr<DuplexPipe> pipe_;
+  };
+
+  class ClientPipeTransport final : public ByteIo {
+   public:
+    explicit ClientPipeTransport(std::shared_ptr<DuplexPipe> p)
+        : pipe_(std::move(p)) {}
+    IoResult read(std::span<std::uint8_t> dst) override {
+      std::lock_guard lock(pipe_->mutex);
+      if (pipe_->host_to_client.empty()) {
+        return {IoStatus::WouldBlock, 0};
+      }
+      const std::size_t n = std::min(dst.size(), pipe_->host_to_client.size());
+      std::memcpy(dst.data(), pipe_->host_to_client.data(), n);
+      pipe_->host_to_client.erase(pipe_->host_to_client.begin(),
+                                  pipe_->host_to_client.begin() +
+                                      static_cast<std::ptrdiff_t>(n));
+      return {IoStatus::Ok, n};
+    }
+    IoResult write(std::span<const std::uint8_t> src) override {
+      std::lock_guard lock(pipe_->mutex);
+      pipe_->client_to_host.insert(pipe_->client_to_host.end(), src.begin(),
+                                   src.end());
+      return {IoStatus::Ok, src.size()};
+    }
+
+   private:
+    std::shared_ptr<DuplexPipe> pipe_;
+  };
+
+  deskmate::platform::AoaIdentity id;
+  id.product = "UltrawideMixedTablet";
+  id.port_path = "2:5";
+  SessionLink host_link(std::make_unique<HostPipeTransport>(pipe), id, 55U,
+                        778U, 1U, 1920, 1200, 60, true, true);
+
+  DeviceSessionConfig dev_cfg{};
+  dev_cfg.session_nonce = 889U;
+  dev_cfg.client_platform = ClientPlatform::Android;
+  dev_cfg.capabilities.resolutions = {
+      {3840, 1080, 60},
+      {2800, 1840, 60},
+  };
+  dev_cfg.capabilities.encoders = {VideoEncoder::Hevc, VideoEncoder::H264};
+  dev_cfg.capabilities.pixel_formats = {PixelFormat::Nv12};
+
+  ClientPipeTransport client_transport(pipe);
+  ManualClock clock;
+  DeviceSession client_session(client_transport, clock, dev_cfg, nullptr);
+  client_session.start();
+
+  for (int i = 0; i < 30; ++i) {
+    host_link.pump();
+    client_session.pump();
+    clock.advance_ns(5'000'000ULL);
+    if (host_link.state() == SessionState::Streaming) {
+      break;
+    }
+  }
+  CHECK(host_link.state() == SessionState::Streaming);
+  const auto [peer_w, peer_h] = host_link.peer_max_resolution();
+  CHECK(peer_w == 2800U && peer_h == 1840U);
+
+  host_link.stop();
+  client_session.stop();
+}
+
 }  // namespace
 
 int main() {
@@ -5181,6 +5674,13 @@ int main() {
   test_windows_plan_synthetic_touch_frame_negative_coords_and_primary();
   test_windows_uipi_prompt_state_and_shell_class_filter();
   test_windows_window_snapback_planner();
+  test_usb_speed_slot_policy_and_congestion_threshold();
+  test_usb_effective_speed_joint_endpoint_detection();
+  test_usb2_auto_bitrate_and_vbv_cap();
+  test_session_link_concurrent_close_and_color_ack_return();
+  test_windows_extended_native_reconfigure_and_capture_frame_gate();
+  test_windows_resolution_reconfigure_guard_bounds_retries_and_resets();
+  test_windows_peer_max_resolution_selects_real_entry_by_area();
   if (failures != 0) {
     return 1;
   }

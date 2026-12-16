@@ -237,6 +237,59 @@ void test_avcc_conversion_to_annex_b() {
   CHECK(!sets.empty());
 }
 
+void test_to_annex_b_length_prefix_collision_and_passthrough() {
+  using namespace deskmate::platform;
+
+  // 1. 4-byte Annex-B passthrough (Windows MF style).
+  const std::vector<std::uint8_t> annex4{
+      0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0x0C, 0x01, 0xFF, 0xFF,
+  };
+  CHECK(to_annex_b(annex4, true) == annex4);
+
+  // 2. 3-byte Annex-B passthrough (length 0x00000140 = 320 does not match buffer size).
+  const std::vector<std::uint8_t> annex3{
+      0x00, 0x00, 0x01, 0x40, 0x01, 0x0C, 0x01, 0xFF, 0xFF,
+  };
+  CHECK(to_annex_b(annex3, true) == annex3);
+
+  // Helper to build 4-byte big-endian HVCC/AVCC packet and expected Annex-B.
+  auto make_hvcc_and_expected = [](const std::vector<std::size_t>& lengths) {
+    std::vector<std::uint8_t> hvcc;
+    std::vector<std::uint8_t> expected;
+    for (std::size_t idx = 0; idx < lengths.size(); ++idx) {
+      const std::size_t len = lengths[idx];
+      hvcc.push_back(static_cast<std::uint8_t>((len >> 24U) & 0xFFU));
+      hvcc.push_back(static_cast<std::uint8_t>((len >> 16U) & 0xFFU));
+      hvcc.push_back(static_cast<std::uint8_t>((len >> 8U) & 0xFFU));
+      hvcc.push_back(static_cast<std::uint8_t>(len & 0xFFU));
+      expected.push_back(0x00);
+      expected.push_back(0x00);
+      expected.push_back(0x00);
+      expected.push_back(0x01);
+      for (std::size_t i = 0; i < len; ++i) {
+        const std::uint8_t b = static_cast<std::uint8_t>(((i * 29U) + idx + 5U) & 0xFFU);
+        hvcc.push_back(b);
+        expected.push_back(b);
+      }
+    }
+    return std::make_pair(hvcc, expected);
+  };
+
+  // 3. Single NAL lengths 256, 322, 483, 511 (start with 00 00 01 XX).
+  for (const std::size_t len : {std::size_t{256}, std::size_t{322}, std::size_t{483}, std::size_t{511}}) {
+    const auto [hvcc, expected] = make_hvcc_and_expected({len});
+    const auto converted = to_annex_b(hvcc, true);
+    CHECK(converted == expected);
+  }
+
+  // 4. Multi-NAL (483 + 100).
+  {
+    const auto [hvcc, expected] = make_hvcc_and_expected({483, 100});
+    const auto converted = to_annex_b(hvcc, true);
+    CHECK(converted == expected);
+  }
+}
+
 void test_aoa_host_identity_formatting() {
   using namespace deskmate::platform;
 
@@ -624,6 +677,7 @@ int main() {
   test_touch_tracker_keeps_other_contacts_across_a_move();
   test_annex_b_parameter_set_collection();
   test_avcc_conversion_to_annex_b();
+  test_to_annex_b_length_prefix_collision_and_passthrough();
   test_aoa_host_identity_formatting();
   test_known_mobile_vendor_coverage();
   test_connection_diagnostics_guards_and_all_five_classes();

@@ -12,6 +12,7 @@ import android.content.SharedPreferences;
 import android.content.pm.ActivityInfo;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
+import android.content.res.ColorStateList;
 import android.content.res.Configuration;
 import android.graphics.Color;
 import android.graphics.Typeface;
@@ -40,6 +41,7 @@ import android.widget.FrameLayout;
 import android.widget.ImageButton;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
+import android.widget.ProgressBar;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -96,6 +98,10 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private FrameLayout keyboardContainer;
     private FrameLayout tabletContainer;
     private FrameLayout displayHudContainer;
+    private FrameLayout displayTransitionOverlay;
+    private TextView displayTransitionTitleView;
+    private TextView displayTransitionSubtitleView;
+    private final DisplayTransitionState displayTransition = new DisplayTransitionState();
 
     private DisplayHudController displayHudController;
     private final PenInputRouter displayPenInputRouter = new PenInputRouter();
@@ -291,7 +297,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         public void run() {
             pollEngineState();
             final long delayMs =
-                (page == UiModels.Page.DISPLAY && frameReady && !showFps) ? 1000L : 250L;
+                (page == UiModels.Page.DISPLAY && frameReady && !showFps && !displayTransition.isVisible())
+                    ? 1000L : 250L;
             handler.postDelayed(this, delayMs);
         }
     };
@@ -392,6 +399,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         shellContainer.setFocusable(true);
         refreshBatteryLevel(true);
         initShellSkeleton();
+        initDisplayTransitionOverlay();
 
         displayHudController = new DisplayHudController(this, isPhone, displayHudContainer);
         displayHudController.init(
@@ -948,6 +956,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
 
     private void resetTelemetryOnly() {
         clearPendingMirrorAutoEnter();
+        displayTransition.clear();
+        syncDisplayTransitionUi();
         frameReady = false;
         fps = 0;
         rxFps = 0;
@@ -1281,12 +1291,98 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         navigate(UiModels.Page.HOME);
     }
 
+    private void initDisplayTransitionOverlay() {
+        if (!(rootView instanceof ViewGroup) || displayHudContainer == null) {
+            return;
+        }
+        final ViewGroup root = (ViewGroup) rootView;
+        displayTransitionOverlay = new FrameLayout(this);
+        displayTransitionOverlay.setBackgroundColor(Color.parseColor("#0B0E14"));
+        displayTransitionOverlay.setClickable(true);
+        displayTransitionOverlay.setFocusable(true);
+        displayTransitionOverlay.setVisibility(View.GONE);
+
+        final LinearLayout content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setGravity(Gravity.CENTER_HORIZONTAL);
+
+        final ProgressBar spinner = new ProgressBar(this);
+        spinner.setIndeterminate(true);
+        spinner.setIndeterminateTintList(ColorStateList.valueOf(Color.parseColor("#60A5FA")));
+        final int spinnerSize = dp(36);
+        content.addView(spinner, new LinearLayout.LayoutParams(spinnerSize, spinnerSize));
+
+        displayTransitionTitleView = new TextView(this);
+        displayTransitionTitleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f);
+        displayTransitionTitleView.setTypeface(Typeface.DEFAULT_BOLD);
+        displayTransitionTitleView.setTextColor(Color.parseColor("#F3F6FB"));
+        displayTransitionTitleView.setSingleLine(true);
+        displayTransitionTitleView.setEllipsize(TextUtils.TruncateAt.END);
+        final LinearLayout.LayoutParams titleLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        titleLp.topMargin = dp(12);
+        content.addView(displayTransitionTitleView, titleLp);
+
+        displayTransitionSubtitleView = new TextView(this);
+        displayTransitionSubtitleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        displayTransitionSubtitleView.setTextColor(Color.parseColor("#94A3B8"));
+        displayTransitionSubtitleView.setSingleLine(true);
+        displayTransitionSubtitleView.setEllipsize(TextUtils.TruncateAt.END);
+        final LinearLayout.LayoutParams subLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        subLp.topMargin = dp(6);
+        content.addView(displayTransitionSubtitleView, subLp);
+
+        final FrameLayout.LayoutParams contentLp = new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER);
+        displayTransitionOverlay.addView(content, contentLp);
+
+        final int hudIndex = root.indexOfChild(displayHudContainer);
+        final FrameLayout.LayoutParams overlayLp = new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
+        if (hudIndex >= 0) {
+            root.addView(displayTransitionOverlay, hudIndex, overlayLp);
+        } else {
+            root.addView(displayTransitionOverlay, overlayLp);
+        }
+    }
+
+    private void syncDisplayTransitionUi() {
+        if (displayTransitionOverlay == null) {
+            return;
+        }
+        final boolean shouldShow = (page == UiModels.Page.DISPLAY) && displayTransition.isVisible();
+        final int targetVisibility = shouldShow ? View.VISIBLE : View.GONE;
+        if (displayTransitionOverlay.getVisibility() != targetVisibility) {
+            displayTransitionOverlay.setVisibility(targetVisibility);
+        }
+        if (shouldShow) {
+            final String title = displayTransition.getTitle();
+            if (displayTransitionTitleView != null) {
+                displayTransitionTitleView.setText(
+                    (title != null && !title.isEmpty()) ? title : "正在切换显示模式…");
+            }
+            final String subtitle = displayTransition.getSubtitle();
+            if (displayTransitionSubtitleView != null) {
+                if (subtitle != null && !subtitle.isEmpty()) {
+                    displayTransitionSubtitleView.setText(subtitle);
+                    displayTransitionSubtitleView.setVisibility(View.VISIBLE);
+                } else {
+                    displayTransitionSubtitleView.setVisibility(View.GONE);
+                }
+            }
+        }
+    }
+
     private void toggleMirrorModeInSession() {
         if (!hostSupportsMirrorDisplay) {
             showToast("请将电脑端升级至最新版本以启用镜像主屏");
             return;
         }
         final int nextMode = (currentWorkMode == 3) ? 1 : 3;
+        final long baselineKeyframesRendered = (engine != null) ? engine.decoderKeyframesRendered : 0L;
+        final long baselineDecoderOpens = (engine != null) ? engine.decoderOpens : 0L;
+        final long baselineWorkModeAckRevision = (engine != null) ? engine.workModeAckRevision : 0L;
         currentWorkMode = nextMode;
         lastDisplayWorkMode = nextMode;
         markPendingWorkMode(nextMode);
@@ -1294,6 +1390,13 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             ? DefaultConnectModePolicy.MODE_MIRROR_DISPLAY
             : DefaultConnectModePolicy.MODE_EXTEND_DISPLAY);
         controlsExpanded = false;
+        displayTransition.beginModeSwitch(
+            nextMode,
+            baselineKeyframesRendered,
+            baselineDecoderOpens,
+            baselineWorkModeAckRevision,
+            System.currentTimeMillis());
+        syncDisplayTransitionUi();
         if (nativeHandle != 0L) {
             NativeBridge.setWorkMode(nativeHandle, nextMode);
         }
@@ -1515,6 +1618,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                     || "failed".equals(engine.session)) {
                 defaultConnectModeController.resetSession();
                 clearPendingMirrorAutoEnter();
+                displayTransition.clear();
+                syncDisplayTransitionUi();
                 frameReady = false;
                 hostSupportsCanvasNativeTouch = false;
                 hostSupportsColorProfile = false;
@@ -1581,6 +1686,17 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 final boolean surfaceAttached = "attached".equals(engine.surface);
                 final long renderedNow = engine.decoderRendered;
                 final long receivedNow = engine.framesReceived;
+                displayTransition.onSessionSample(
+                    true,
+                    true,
+                    engine.session,
+                    engine.workMode > 0 ? engine.workMode : currentWorkMode,
+                    engine.decoderKeyframesRendered,
+                    engine.decoderOpens,
+                    engine.workModeAckRevision,
+                    nowMs
+                );
+                syncDisplayTransitionUi();
                 if (!activityResumed || !surfaceAttached || sessionPaused) {
                     displayStallSince = 0L;
                     displayStallLastRendered = renderedNow;
@@ -1720,6 +1836,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             pendingWorkModeTarget = 0;
             pendingWorkModeSentAt = 0L;
             clearPendingMirrorAutoEnter();
+            displayTransition.onWorkModeRejected();
+            syncDisplayTransitionUi();
             showToast("当前电脑无物理显示器，无法切换该模式");
         }
         final long nowMs = System.currentTimeMillis();
@@ -1855,6 +1973,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         if (leavingDisplay) {
             handler.removeCallbacks(autoRotateReconnect);
             sessionPortraitOverride = null;
+            displayTransition.clear();
+            syncDisplayTransitionUi();
             displayGestureRecognizer.reset(true, displayGestureListener);
             hideDisplayGestureToastImmediate();
         }
@@ -2246,6 +2366,12 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             displayReconnectBaselineRendered = engine != null ? engine.decoderRendered : lastRendered;
             displayReconnectSawTransition = false;
             displayStallSince = 0L;
+            displayTransition.beginOrientationSwitch(
+                resolveEffectivePortrait(),
+                engine != null ? engine.decoderKeyframesRendered : 0L,
+                engine != null ? engine.decoderOpens : 0L,
+                displayAutoReconnectAt);
+            syncDisplayTransitionUi();
             triggerReconnect();
         } else {
             renderAll();

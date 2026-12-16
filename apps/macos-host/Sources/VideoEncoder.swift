@@ -378,6 +378,14 @@ final class VideoEncoderCore {
         cachedHardwareMain10Support
     }
 
+    static func hdrMetadataInsertionMode(
+        for dynamicRangeMode: DynamicRangeMode,
+        isP010Main10: Bool
+    ) -> CFString? {
+        guard isP010Main10 && dynamicRangeMode == .hdr10Pq else { return nil }
+        return kVTHDRMetadataInsertionMode_None
+    }
+
     private static func probeHardwareMain10() -> Bool {
         let hardwareRequiredSpec: [String: Any] = [
             kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder as String: true,
@@ -617,8 +625,10 @@ final class VideoEncoderCore {
             throw EncoderError.invalidSample("CMBlockBufferCopyDataBytes returned \(copyStatus)")
         }
 
+        let keyframe = isKeyFrame(sampleBuffer)
+
         lock.lock()
-        if parameterSets.isEmpty {
+        if keyframe || parameterSets.isEmpty {
             do {
                 let extracted = try extractParameterSets(from: formatDescription)
                 var header = Data()
@@ -628,13 +638,14 @@ final class VideoEncoderCore {
                 }
                 parameterSets = header
             } catch {
-                lock.unlock()
-                throw error
+                if parameterSets.isEmpty {
+                    lock.unlock()
+                    throw error
+                }
             }
         }
         let header = parameterSets
         let currentNALLength = nalUnitHeaderLength
-        let keyframe = isKeyFrame(sampleBuffer)
         lock.unlock()
 
         let annexB = try AnnexB.convertLengthPrefixed(payload, nalUnitHeaderLength: currentNALLength)
@@ -741,10 +752,13 @@ final class VideoEncoderCore {
         if qualityPreset == .textSharp {
             optionalProperties.append((kVTCompressionPropertyKey_Quality, NSNumber(value: 0.85)))
         }
-        if isHdr10Pq {
+        if let hdrInsertionMode = Self.hdrMetadataInsertionMode(
+            for: dynamicRangeMode,
+            isP010Main10: isP010Main10
+        ) {
             optionalProperties.append((
                 kVTCompressionPropertyKey_HDRMetadataInsertionMode,
-                kVTHDRMetadataInsertionMode_Auto
+                hdrInsertionMode
             ))
         }
         let hardwareRequiredSpec: [String: Any] = [

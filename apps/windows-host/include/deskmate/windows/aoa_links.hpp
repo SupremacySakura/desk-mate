@@ -18,6 +18,12 @@
 
 namespace deskmate::windows {
 
+// Back-pressure congestion probe threshold for SessionLink::pump().
+// Underlying core scheduler caps pending video bytes at 2 MiB; using 1 MiB
+// (50% watermark) prevents high-motion 120Hz frames (~279 KB) from falsely
+// tripping congestion and halving FPS to 60Hz while preserving backlog safety.
+inline constexpr std::size_t kSchedulerCongestedPendingBytes = 1024U * 1024U;
+
 struct LinkStats {
   std::uint64_t rx_bytes{};
   std::uint64_t tx_bytes{};
@@ -48,6 +54,11 @@ class LinkTransport : public deskmate::protocol::ByteIo {
   [[nodiscard]] virtual std::uint64_t usb_gap_max_us() const { return 0; }
   [[nodiscard]] virtual std::uint64_t usb_blocked_count() const { return 0; }
   [[nodiscard]] virtual std::string last_error() const { return {}; }
+  [[nodiscard]] virtual std::string usb_speed_label() const { return "Unknown"; }
+  [[nodiscard]] virtual std::size_t active_out_slots() const { return 8U; }
+  [[nodiscard]] virtual std::uint16_t usb_bcd() const { return 0; }
+  [[nodiscard]] virtual std::uint16_t bulk_out_max_packet() const { return 0; }
+  [[nodiscard]] virtual bool is_usb_high_speed_or_slower() const { return false; }
   virtual void set_rx_callback(std::function<void()>) {}
   [[nodiscard]] virtual bool consume_until_client_hello() { return false; }
   virtual void drain_rx() {}
@@ -173,7 +184,7 @@ class LinkSession {
     (void)target_format;
     return false;
   }
-  virtual void send_color_profile_ack(
+  virtual bool send_color_profile_ack(
       deskmate::protocol::ColorProfileMode effective_mode,
       deskmate::protocol::DynamicRangeMode effective_dynamic_range =
           deskmate::protocol::DynamicRangeMode::Sdr8Bit,
@@ -181,6 +192,7 @@ class LinkSession {
     (void)effective_mode;
     (void)effective_dynamic_range;
     (void)fallback_8bit;
+    return false;
   }
   virtual bool send_mic_control(deskmate::protocol::MicControlMessage msg) {
     (void)msg;
@@ -216,6 +228,11 @@ class LinkSession {
   }
   [[nodiscard]] virtual std::string failure_reason() const { return {}; }
   [[nodiscard]] virtual std::string transport_last_error() const { return {}; }
+  [[nodiscard]] virtual std::string usb_speed_label() const { return "Unknown"; }
+  [[nodiscard]] virtual std::size_t active_out_slots() const { return 8U; }
+  [[nodiscard]] virtual std::uint16_t usb_bcd() const { return 0; }
+  [[nodiscard]] virtual std::uint16_t bulk_out_max_packet() const { return 0; }
+  [[nodiscard]] virtual bool is_usb_high_speed_or_slower() const { return false; }
   [[nodiscard]] virtual std::uint64_t reconnect_count() const { return 0; }
   [[nodiscard]] virtual std::uint64_t rx_bytes() const { return stats().rx_bytes; }
   [[nodiscard]] virtual std::uint64_t tx_bytes() const { return stats().tx_bytes; }
@@ -285,6 +302,32 @@ class LinkManager {
 };
 
 [[nodiscard]] std::uint32_t random_nonzero_u32();
+
+[[nodiscard]] inline std::pair<std::uint16_t, std::uint16_t>
+select_peer_max_resolution(
+    const std::vector<deskmate::protocol::DisplayResolution>& resolutions,
+    std::uint16_t fallback_w = 0, std::uint16_t fallback_h = 0) noexcept {
+  std::uint16_t best_w = 0;
+  std::uint16_t best_h = 0;
+  std::uint64_t best_area = 0;
+  for (const auto& res : resolutions) {
+    if (res.width == 0 || res.height == 0) {
+      continue;
+    }
+    const std::uint64_t area =
+        static_cast<std::uint64_t>(res.width) *
+        static_cast<std::uint64_t>(res.height);
+    if (area > best_area) {
+      best_area = area;
+      best_w = res.width;
+      best_h = res.height;
+    }
+  }
+  if (best_w == 0 || best_h == 0) {
+    return {fallback_w, fallback_h};
+  }
+  return {best_w, best_h};
+}
 
 // Real libusb implementation used on Windows. Discovery is split from attach so
 // the AOA control handshake can be unit-tested with a fake backend.

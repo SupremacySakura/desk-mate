@@ -340,6 +340,7 @@ bool VideoDecoder::DestroyCodec()
         input_ready_.clear();
         events_.clear();
         inflight_pts_ns_.clear();
+        pending_keyframe_pts_us_.clear();
         decode_ema_ms_ = -1.0;
         stats_.decode_avg_ms = -1.0;
     }
@@ -379,7 +380,7 @@ bool VideoDecoder::Open(const DecoderConfig &config, void *native_window)
         stats_.height = config.height;
         last_error_.clear();
         stop_control_ = false;
-        waiting_for_keyframe_ = false;
+        waiting_for_keyframe_ = true;
         consecutive_errors_ = 0;
         needs_recovery_.store(false, std::memory_order_release);
         last_render_target_ns_ = 0;
@@ -393,6 +394,7 @@ bool VideoDecoder::Open(const DecoderConfig &config, void *native_window)
         win_out_max_ns_ = 0;
         win_out_sum_ns_ = 0;
         inflight_pts_ns_.clear();
+        pending_keyframe_pts_us_.clear();
         decode_ema_ms_ = -1.0;
         stats_.decode_avg_ms = -1.0;
     }
@@ -657,6 +659,12 @@ bool VideoDecoder::PushOne(const PendingFrame &frame, std::uint32_t index,
         inflight_pts_ns_.pop_front();
     }
     inflight_pts_ns_.emplace_back(frame.pts_us, pushed_ns);
+    if (frame.keyframe) {
+        if (pending_keyframe_pts_us_.size() >= 32) {
+            pending_keyframe_pts_us_.pop_front();
+        }
+        pending_keyframe_pts_us_.push_back(frame.pts_us);
+    }
     return true;
 }
 
@@ -753,6 +761,14 @@ void VideoDecoder::DrainEventsAndPump()
                         std::lock_guard lock(mutex_);
                         consecutive_errors_ = 0;
                         ++stats_.frames_rendered;
+                        if (!pending_keyframe_pts_us_.empty() &&
+                            event.pts_us >= pending_keyframe_pts_us_.front()) {
+                            while (!pending_keyframe_pts_us_.empty() &&
+                                   pending_keyframe_pts_us_.front() <= event.pts_us) {
+                                pending_keyframe_pts_us_.pop_front();
+                            }
+                            ++stats_.keyframes_rendered;
+                        }
                         if (event.ready_ns > 0 && !inflight_pts_ns_.empty()) {
                             for (auto it = inflight_pts_ns_.begin();
                                  it != inflight_pts_ns_.end(); ++it) {

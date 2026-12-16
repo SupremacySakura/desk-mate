@@ -86,6 +86,7 @@ import {
 import { AboutContentView } from '../components/AboutView';
 import { DiagnosticsView } from '../components/DiagnosticsView';
 import { DisplayHudOverlay } from '../components/DisplayHudOverlay';
+import { DisplayTransitionState } from '../deskmate/DisplayTransitionState';
 import { DrawingTabletView } from '../components/DrawingTabletView';
 import { HomeView } from '../components/HomeView';
 import { KeyboardTrackpadView } from '../components/KeyboardTrackpadView';
@@ -273,6 +274,10 @@ struct Index {
   };
   private lastDisplayWorkMode: number = 1;
   private lastWorkModeRejectionCount: number = 0;
+  @State private displayTransitionVisible: boolean = false;
+  @State private displayTransitionTitle: string = '';
+  @State private displayTransitionSubtitle: string = '';
+  private displayTransition: DisplayTransitionState = new DisplayTransitionState();
   @State private handshakeHostOs: string = 'unknown';
   @State private trackpadBackend: string = 'unknown';
   @State private customWidthDraft: string = '1920';
@@ -354,6 +359,8 @@ struct Index {
       if (snapshot.state !== 'connected' && this.link.state === 'connected') {
         this.defaultConnectModeController.resetSession();
         this.clearPendingMirrorAutoEnter();
+        this.displayTransition.clear();
+        this.syncDisplayTransitionUi();
         this.frameReady = false;
         this.enteredThisLink = false;
         this.fps = 0;
@@ -1232,6 +1239,13 @@ struct Index {
       this.displayReconnectDeadline = Date.now() + 6000;
       this.reconnectBaselineRendered = parsed !== undefined ? (parsed.decoderRendered || 0) : this.lastRenderedObserved;
       this.reconnectSawTransition = false;
+      this.displayTransition.beginOrientationSwitch(
+        targetPortrait,
+        parsed !== undefined ? (parsed.decoderKeyframesRendered || 0) : 0,
+        parsed !== undefined ? (parsed.decoderOpens || 0) : 0,
+        Date.now()
+      );
+      this.syncDisplayTransitionUi();
       this.triggerReconnect(false);
       this.showToast(targetPortrait ? '正在切换为竖屏副屏…' : '正在切换为横屏副屏…');
     }
@@ -1482,6 +1496,8 @@ struct Index {
       if (this.link.state !== 'connected') {
         this.defaultConnectModeController.resetSession();
         this.clearPendingMirrorAutoEnter();
+        this.displayTransition.clear();
+        this.syncDisplayTransitionUi();
         this.syncBackgroundAudioKeepAlive(false);
         if (onKeyboardPage) {
           const calmLinkDrop: boolean =
@@ -1578,6 +1594,8 @@ struct Index {
           parsed.session === 'failed') {
         this.defaultConnectModeController.resetSession();
         this.clearPendingMirrorAutoEnter();
+        this.displayTransition.clear();
+        this.syncDisplayTransitionUi();
         this.micGate.onDisconnect();
         this.frameReady = false;
         this.hostSupportsCanvasNativeTouch = false;
@@ -1632,6 +1650,18 @@ struct Index {
         }
         this.lastRenderProgressAt = now;
       }
+
+      this.displayTransition.onSessionSample(
+        this.page === 'display',
+        true,
+        parsed.session,
+        parsed.workMode || this.currentWorkMode,
+        parsed.decoderKeyframesRendered || 0,
+        parsed.decoderOpens || 0,
+        parsed.workModeAckRevision || 0,
+        now
+      );
+      this.syncDisplayTransitionUi();
 
       const inLiveReconfigure: boolean =
         parsed.session === 'reconfiguring' || parsed.session === 'awaiting_first_idr';
@@ -1991,6 +2021,8 @@ struct Index {
     if (rejCount > this.lastWorkModeRejectionCount) {
       this.lastWorkModeRejectionCount = rejCount;
       this.clearPendingMirrorAutoEnter();
+      this.displayTransition.onWorkModeRejected();
+      this.syncDisplayTransitionUi();
       this.showToast('当前电脑无物理显示器，无法切换该模式');
     }
     if (parsed.hostOs !== undefined && parsed.hostOs.length > 0) {
@@ -2662,17 +2694,47 @@ struct Index {
     this.navigate('home');
   }
 
+  private syncDisplayTransitionUi(): void {
+    const nextVisible: boolean = this.displayTransition.isVisible();
+    const nextTitle: string = this.displayTransition.getTitle();
+    const nextSubtitle: string = this.displayTransition.getSubtitle();
+    if (this.displayTransitionVisible !== nextVisible) {
+      this.displayTransitionVisible = nextVisible;
+    }
+    if (this.displayTransitionTitle !== nextTitle) {
+      this.displayTransitionTitle = nextTitle;
+    }
+    if (this.displayTransitionSubtitle !== nextSubtitle) {
+      this.displayTransitionSubtitle = nextSubtitle;
+    }
+  }
+
   private toggleMirrorModeInSession(): void {
     if (!this.hostSupportsMirrorDisplay) {
       this.showToast('请将电脑端升级至最新版本以启用镜像主屏');
       return;
     }
     const nextMode: number = this.currentWorkMode === 3 ? 1 : 3;
+    const parsed: EngineSnapshot | undefined = this.parseEngine();
+    const baselineKeyframesRendered: number =
+      parsed !== undefined ? (parsed.decoderKeyframesRendered || 0) : 0;
+    const baselineDecoderOpens: number =
+      parsed !== undefined ? (parsed.decoderOpens || 0) : 0;
+    const baselineWorkModeAckRevision: number =
+      parsed !== undefined ? (parsed.workModeAckRevision || 0) : 0;
     this.currentWorkMode = nextMode;
     this.lastDisplayWorkMode = nextMode;
     this.activeWorkModeId = nextMode === 3 ? 'mirror_display' : 'extend_display';
     this.recordLastWorkMode(this.activeWorkModeId);
     this.controlsExpanded = false;
+    this.displayTransition.beginModeSwitch(
+      nextMode,
+      baselineKeyframesRendered,
+      baselineDecoderOpens,
+      baselineWorkModeAckRevision,
+      Date.now()
+    );
+    this.syncDisplayTransitionUi();
     native.setWorkMode(nextMode);
     this.showToast(nextMode === 3 ? '已切换为镜像主屏' : '已切换为扩展副屏');
   }
@@ -2768,6 +2830,8 @@ struct Index {
     }
     if (page !== 'display') {
       this.clearAutoRotateTimer();
+      this.displayTransition.clear();
+      this.syncDisplayTransitionUi();
       this.clearDisplayGestureGateTimer();
       this.displayGestureToastVisible = false;
       this.displayGestureRecognizer.reset(true, this.displayGestureListener);
@@ -3624,6 +3688,31 @@ struct Index {
             .zIndex(20)
         }
       } else {
+        if (this.page === 'display' && this.displayTransitionVisible) {
+          Column({ space: 12 }) {
+            LoadingProgress()
+              .width(36)
+              .height(36)
+              .color('#60A5FA')
+            Text(this.displayTransitionTitle.length > 0 ? this.displayTransitionTitle : '正在切换显示模式…')
+              .fontSize(16)
+              .fontWeight(FontWeight.Medium)
+              .fontColor('#F3F6FB')
+              .maxLines(1)
+            if (this.displayTransitionSubtitle.length > 0) {
+              Text(this.displayTransitionSubtitle)
+                .fontSize(12.5)
+                .fontColor('#94A3B8')
+                .maxLines(1)
+            }
+          }
+          .width('100%')
+          .height('100%')
+          .justifyContent(FlexAlign.Center)
+          .alignItems(HorizontalAlign.Center)
+          .backgroundColor('#0B0E14')
+          .zIndex(5)
+        }
         // DisplayHudOverlay 内部根 Stack 已自带 .hitTestBehavior(HitTestMode.None) 与 .zIndex(10)。
         // 严禁在自定义 @Component 调用点直接链式附加 .zIndex() 等外层通用属性：ArkUI 会生成一层
         // 全屏 HitTestMode.Default 的 __Common__ 包装节点，拦截整屏触控、手写笔与悬浮事件。

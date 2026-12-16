@@ -43,6 +43,27 @@ constexpr std::uint8_t kAoaInRequest =
     static_cast<std::uint8_t>(LIBUSB_RECIPIENT_DEVICE) |
     static_cast<std::uint8_t>(LIBUSB_ENDPOINT_IN);
 
+UsbLinkSpeed map_libusb_speed(int raw_speed) noexcept {
+  switch (raw_speed) {
+    case LIBUSB_SPEED_LOW:
+      return UsbLinkSpeed::Low;
+    case LIBUSB_SPEED_FULL:
+      return UsbLinkSpeed::Full;
+    case LIBUSB_SPEED_HIGH:
+      return UsbLinkSpeed::High;
+    case LIBUSB_SPEED_SUPER:
+      return UsbLinkSpeed::Super;
+    case LIBUSB_SPEED_SUPER_PLUS:
+      return UsbLinkSpeed::SuperPlus;
+#ifdef LIBUSB_SPEED_SUPER_PLUS_X2
+    case LIBUSB_SPEED_SUPER_PLUS_X2:
+      return UsbLinkSpeed::SuperPlusX2;
+#endif
+    default:
+      return UsbLinkSpeed::Unknown;
+  }
+}
+
 std::string trim_ascii(std::string value) {
   std::string cleaned;
   cleaned.reserve(value.size());
@@ -237,7 +258,11 @@ std::string describe_interfaces(libusb_device* device) {
 }
 
 bool select_aoa_bulk_endpoints(libusb_device_handle* handle,
-                               deskmate::platform::EndpointPair& out) {
+                               deskmate::platform::EndpointPair& out,
+                               std::uint16_t* bulk_out_max_packet_out = nullptr) {
+  if (bulk_out_max_packet_out != nullptr) {
+    *bulk_out_max_packet_out = 0;
+  }
   libusb_device* dev = libusb_get_device(handle);
   libusb_config_descriptor* config = nullptr;
   int rc = libusb_get_active_config_descriptor(dev, &config);
@@ -248,6 +273,13 @@ bool select_aoa_bulk_endpoints(libusb_device_handle* handle,
     return false;
   }
   bool found_preferred = false;
+  std::uint16_t preferred_out_max_packet = 0;
+  struct EndpointMaxPacketRecord {
+    std::uint8_t interface_number;
+    std::uint8_t endpoint_address;
+    std::uint16_t max_packet;
+  };
+  std::vector<EndpointMaxPacketRecord> max_packet_records;
   std::vector<deskmate::platform::EndpointDescriptorView> all_views;
   for (std::uint8_t i = 0; i < config->bNumInterfaces; ++i) {
     const auto& iface = config->interface[i];
@@ -255,18 +287,25 @@ bool select_aoa_bulk_endpoints(libusb_device_handle* handle,
       const auto& d = iface.altsetting[alt];
       int pref_in = -1;
       int pref_out = -1;
+      std::uint16_t pref_out_max_pkt = 0;
       const bool is_aoa_class =
           (d.bInterfaceClass == 0xFF && d.bInterfaceSubClass == 0xFF &&
            d.bInterfaceProtocol == 0x00);
       for (std::uint8_t ep_idx = 0; ep_idx < d.bNumEndpoints; ++ep_idx) {
         const auto& ep = d.endpoint[ep_idx];
+        const std::uint16_t max_pkt =
+            static_cast<std::uint16_t>(ep.wMaxPacketSize & 0x07FFU);
         all_views.push_back(deskmate::platform::EndpointDescriptorView{
             d.bInterfaceNumber, ep.bmAttributes, ep.bEndpointAddress});
+        max_packet_records.push_back(
+            EndpointMaxPacketRecord{d.bInterfaceNumber, ep.bEndpointAddress,
+                                    max_pkt});
         if (is_aoa_class && (ep.bmAttributes & 0x03U) == 0x02U) {
           if ((ep.bEndpointAddress & 0x80U) != 0) {
             if (pref_in < 0) pref_in = ep.bEndpointAddress;
           } else if (pref_out < 0) {
             pref_out = ep.bEndpointAddress;
+            pref_out_max_pkt = max_pkt;
           }
         }
       }
@@ -274,15 +313,31 @@ bool select_aoa_bulk_endpoints(libusb_device_handle* handle,
         out.interface_number = d.bInterfaceNumber;
         out.endpoint_in = static_cast<std::uint8_t>(pref_in);
         out.endpoint_out = static_cast<std::uint8_t>(pref_out);
+        preferred_out_max_packet = pref_out_max_pkt;
         found_preferred = true;
       }
     }
   }
   libusb_free_config_descriptor(config);
   if (found_preferred) {
+    if (bulk_out_max_packet_out != nullptr) {
+      *bulk_out_max_packet_out = preferred_out_max_packet;
+    }
     return true;
   }
-  return deskmate::platform::select_bulk_endpoints(all_views, out);
+  if (!deskmate::platform::select_bulk_endpoints(all_views, out)) {
+    return false;
+  }
+  if (bulk_out_max_packet_out != nullptr) {
+    for (const auto& rec : max_packet_records) {
+      if (rec.interface_number == out.interface_number &&
+          rec.endpoint_address == out.endpoint_out) {
+        *bulk_out_max_packet_out = rec.max_packet;
+        break;
+      }
+    }
+  }
+  return true;
 }
 
 bool is_aoa_switch_candidate(libusb_device* device,
@@ -1305,7 +1360,8 @@ std::unique_ptr<LinkTransport> LibusbAoaDiscovery::open_accessory(
   }
 
   deskmate::platform::EndpointPair pair;
-  if (!select_aoa_bulk_endpoints(handle, pair)) {
+  std::uint16_t bulk_out_max_packet = 0;
+  if (!select_aoa_bulk_endpoints(handle, pair, &bulk_out_max_packet)) {
     libusb_close(handle);
     close_transport_ctx();
     error = "accessory (" + vid_pid + ") has no paired bulk IN/OUT endpoints";
@@ -1339,24 +1395,49 @@ std::unique_ptr<LinkTransport> LibusbAoaDiscovery::open_accessory(
     }
     return nullptr;
   }
+  const UsbLinkSpeed reported_speed =
+      map_libusb_speed(libusb_get_device_speed(libusb_get_device(handle)));
+  const std::uint16_t usb_bcd = target_desc.bcdUSB;
+  const UsbLinkSpeed link_speed = resolve_effective_usb_link_speed(
+      reported_speed, usb_bcd, bulk_out_max_packet);
+  const std::string dev_id = deskmate::platform::aoa_device_id(enriched);
+  bool stall_fallback_latched = false;
+  if (!dev_id.empty() && degraded_out_slots_ != nullptr) {
+    std::lock_guard lock(degraded_out_slots_->mutex);
+    stall_fallback_latched = degraded_out_slots_->device_ids.count(dev_id) != 0;
+  }
+  const std::size_t initial_out_slots =
+      select_bulk_out_slot_count(link_speed, stall_fallback_latched);
   {
-    char msg[256]{};
+    char msg[360]{};
     std::snprintf(msg, sizeof(msg),
                   "[discovery] opened AOA %s bus=%u addr=%u port=%s if=%u "
-                  "in=0x%02x out=0x%02x",
+                  "in=0x%02x out=0x%02x usbSpeed=%s bcdUSB=0x%04x maxPkt=%u "
+                  "outSlots=%u",
                   vid_pid.c_str(), static_cast<unsigned>(enriched.bus),
                   static_cast<unsigned>(enriched.address),
                   enriched.port_path.c_str(),
                   static_cast<unsigned>(pair.interface_number),
                   static_cast<unsigned>(pair.endpoint_in),
-                  static_cast<unsigned>(pair.endpoint_out));
+                  static_cast<unsigned>(pair.endpoint_out),
+                  usb_link_speed_label(link_speed),
+                  static_cast<unsigned>(usb_bcd),
+                  static_cast<unsigned>(bulk_out_max_packet),
+                  static_cast<unsigned>(initial_out_slots));
     emit_log(msg);
   }
+  auto registry = degraded_out_slots_;
   return std::make_unique<LibusbBulkTransport>(
-      handle, pair.endpoint_in, pair.endpoint_out,
-      deskmate::platform::aoa_device_id(enriched),
+      handle, pair.endpoint_in, pair.endpoint_out, dev_id,
       static_cast<int>(pair.interface_number), transport_ctx,
-      /*owns_context=*/true);
+      /*owns_context=*/true, link_speed, initial_out_slots,
+      [registry, dev_id]() {
+        if (!dev_id.empty() && registry != nullptr) {
+          std::lock_guard lock(registry->mutex);
+          registry->device_ids.insert(dev_id);
+        }
+      },
+      usb_bcd, bulk_out_max_packet);
 }
 
 bool LibusbAoaDiscovery::is_accessory_present(std::uint8_t bus,

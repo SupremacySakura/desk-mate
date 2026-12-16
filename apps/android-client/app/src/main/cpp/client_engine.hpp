@@ -117,6 +117,7 @@ class ClientEngine {
     std::uint64_t frames_received{};
     std::uint64_t frames_dropped{};
     std::uint64_t decoder_rendered{};
+    std::uint64_t decoder_keyframes_rendered{};
     std::uint64_t decoder_submitted{};
     std::uint64_t decoder_dropped{};
     std::uint64_t decoder_errors{};
@@ -134,6 +135,7 @@ class ClientEngine {
     std::uint64_t tx_bytes{};
     int work_mode{1};
     std::uint64_t work_mode_rejection_count{0};
+    std::uint64_t work_mode_ack_revision{0};
     int stream_quality_preset{0};
     int max_bitrate_mbps{0};
     int color_profile_mode{0};
@@ -270,6 +272,7 @@ class ClientEngine {
   std::uint64_t last_color_profile_rev_{0};
   int work_mode_{1};
   std::uint64_t work_mode_rejection_count_{0};
+  std::uint64_t work_mode_ack_revision_{0};
   deskmate::protocol::HostCapabilities host_capabilities_{};
   deskmate::protocol::TabletTargetInfoMessage tablet_target_info_{};
   std::chrono::steady_clock::time_point last_audio_frame_at_{};

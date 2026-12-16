@@ -718,6 +718,7 @@ class DeviceSession {
   [[nodiscard]] SessionCommandStatus request_work_mode(WorkMode mode);
   [[nodiscard]] bool last_work_mode_rejected() const;
   [[nodiscard]] std::uint64_t work_mode_rejection_count() const;
+  [[nodiscard]] std::uint64_t work_mode_ack_revision() const;
   [[nodiscard]] SessionCommandStatus request_stream_quality(
       const StreamQualityMessage& message);
   [[nodiscard]] StreamQualityMessage stream_quality() const;

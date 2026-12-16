@@ -1320,8 +1320,15 @@ std::string HostController::build_diagnostic_locked() const {
        << " dropped=" << st.frames_dropped
        << " idrReject=" << st.idr_wait_rejects
        << " usbTimeout=" << st.write_timeouts << " inputs=" << st.input_events
-       << " rx=" << st.rx_bytes << " tx=" << st.tx_bytes
-       << " bulkErr=" << st.bulk_errors;
+       << " rx=" << st.rx_bytes << " tx=" << st.tx_bytes;
+    char usb_meta_buf[48]{};
+    std::snprintf(usb_meta_buf, sizeof(usb_meta_buf),
+                  " bcdUSB=0x%04x maxPkt=%u",
+                  static_cast<unsigned>(ch->session->usb_bcd()),
+                  static_cast<unsigned>(ch->session->bulk_out_max_packet()));
+    ss << " bulkErr=" << st.bulk_errors
+       << " usbSpeed=" << ch->session->usb_speed_label() << usb_meta_buf
+       << " outSlots=" << ch->session->active_out_slots();
     if (ch->capture != nullptr) {
       ss << " captured=" << ch->capture->received_frame_count()
          << " encoded=" << ch->capture->encoded_frame_count()

@@ -31,9 +31,6 @@ enum AnnexB {
         guard (1...4).contains(nalUnitHeaderLength) else {
             throw AnnexBError.invalidNALUnitHeaderLength(nalUnitHeaderLength)
         }
-        if containsStartCode(data) {
-            return data
-        }
 
         return try data.withUnsafeBytes { rawBuffer -> Data in
             let bytes = rawBuffer.bindMemory(to: UInt8.self)
