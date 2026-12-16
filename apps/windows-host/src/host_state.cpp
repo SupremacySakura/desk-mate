@@ -586,6 +586,23 @@ bool SettingsStore::load() {
       root.get_bool("auto_check_updates", prefs_.auto_check_updates);
   prefs_.update_mirror_prefix = root.get_string("update_mirror_prefix");
   prefs_.preferred_monitor_name = root.get_string("preferred_monitor_name");
+  prefs_.lan_service_enabled =
+      root.get_bool("lan_service_enabled", prefs_.lan_service_enabled);
+  {
+    const auto raw_port = root.get_i64(
+        "lan_tcp_port", static_cast<std::int64_t>(prefs_.lan_tcp_port));
+    if (raw_port > 0 && raw_port <= 65535) {
+      prefs_.lan_tcp_port = static_cast<std::uint16_t>(raw_port);
+    }
+  }
+  {
+    const std::string pref = root.get_string("lan_transport_preference",
+                                             prefs_.lan_transport_preference);
+    if (pref == "usb_first" || pref == "lan_preferred" || pref == "usb_only" ||
+        pref == "lan_only") {
+      prefs_.lan_transport_preference = pref;
+    }
+  }
   prefs_.audio_mute_host = root.get_bool("audio_mute_host", false);
   prefs_.audio_target_device_ids.clear();
   if (const auto* audio_arr = root.find("audio_target_device_ids");
@@ -693,6 +710,11 @@ bool SettingsStore::save() const {
       << json_escape(prefs_.update_mirror_prefix) << "\",\n";
   out << "  \"preferred_monitor_name\": \""
       << json_escape(prefs_.preferred_monitor_name) << "\",\n";
+  out << "  \"lan_service_enabled\": "
+      << (prefs_.lan_service_enabled ? "true" : "false") << ",\n";
+  out << "  \"lan_tcp_port\": " << prefs_.lan_tcp_port << ",\n";
+  out << "  \"lan_transport_preference\": \""
+      << json_escape(prefs_.lan_transport_preference) << "\",\n";
   out << "  \"audio_mute_host\": "
       << (prefs_.audio_mute_host ? "true" : "false") << ",\n";
   out << "  \"audio_target_device_ids\": [";

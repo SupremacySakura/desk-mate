@@ -142,6 +142,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let updateManager = UpdateManager()
     var autoStartService = true
     var autoConnectOnPlug = true
+    var lanEnabled = true
+    let lanDiscoveryPublisher = LanDiscoveryPublisher()
+    var latestLanState = LanServiceState()
     var idleFrameRatePolicy: IdleFrameRatePolicy = .defaultPolicy
     var serviceRunning = false
     var serviceTransitioning = false
@@ -158,6 +161,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
     static let touchModePreference = "touchInputMode"
     static let autoStartPreference = "autoStartService"
     static let autoConnectOnPlugPreference = "autoConnectOnPlug"
+    static let lanEnabledPreference = "lanServiceEnabled"
     static let idleFrameRatePolicyPreference = IdleFrameRatePolicy.userDefaultsKey
 
     let inputDrainLock = NSLock()
@@ -253,6 +257,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
         } else {
             self.autoConnectOnPlug = true
         }
+        if UserDefaults.standard.object(forKey: Self.lanEnabledPreference) != nil {
+            self.lanEnabled = UserDefaults.standard.bool(forKey: Self.lanEnabledPreference)
+        } else {
+            self.lanEnabled = true
+        }
         self.idleFrameRatePolicy = IdleFrameRatePolicy.load(
             from: .standard,
             key: Self.idleFrameRatePolicyPreference
@@ -299,6 +308,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if !options.dryRun { observeSystemEvents() }
         updateManager.onChange = { [weak self] _ in
             self?.syncWindow()
+        }
+        lanDiscoveryPublisher.onStateChange = { [weak self] _ in
+            DispatchQueue.main.async {
+                self?.syncWindow()
+            }
         }
         ClipboardSyncCoordinator.shared.onToast = { [weak self] message, isWarning in
             self?.showClipboardToast(message, isWarning: isWarning)
@@ -721,6 +735,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
         keyframeTimer = nil
         momentumTimer?.cancel()
         momentumTimer = nil
+        lanDiscoveryPublisher.stop()
         if let bridge {
             dm_bridge_stop(bridge)
         }
@@ -776,6 +791,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
         manualPreviewSession = nil
         channels.removeAll()
         dryRunChannel = nil
+        lanDiscoveryPublisher.stop()
         if let bridge {
             dm_bridge_destroy(bridge)
             self.bridge = nil

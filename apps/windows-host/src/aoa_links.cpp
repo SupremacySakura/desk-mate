@@ -88,7 +88,8 @@ void SessionLink::start_new_session(std::uint32_t video_stream_id,
       deskmate::protocol::kInputCapClipboardSync |
       deskmate::protocol::kInputCapCanvasNativeTouch |
       deskmate::protocol::kInputCapColorProfile |
-      deskmate::protocol::kInputCapMicUplink;
+      deskmate::protocol::kInputCapMicUplink |
+      deskmate::protocol::kInputCapLanUdpFec;
   if (stylus_pen_available_) {
     input_caps = static_cast<std::uint16_t>(
         input_caps | deskmate::protocol::kInputCapStylusPen);
@@ -992,30 +993,69 @@ void SessionLink::pump() {
     frame.data = audio.pcm;
     (void)session_->send_audio_frame(frame, audio.pts_us);
   }
+  const std::uint64_t now_ns = clock_.now_ns();
+  auto* lan_udp = local_transport->lan_udp_sender();
+  if (lan_udp != nullptr) {
+    (void)lan_udp->pump_bind_packets(now_ns);
+  }
+  const bool lan_silenced = local_transport->is_lan_silenced();
   for (const auto& frame : batch) {
+    if (lan_silenced) {
+      continue;
+    }
     if (!frame.keyframe &&
         drop_until_keyframe_.load(std::memory_order_acquire)) {
       dropped_.fetch_add(1, std::memory_order_relaxed);
       continue;
     }
-    const auto status =
-        session_->send_video_frame(frame.bytes, frame.pts_us, frame.keyframe);
-    if (status == deskmate::protocol::VideoSendStatus::Sent) {
-      sent_.fetch_add(1, std::memory_order_relaxed);
-      if (frame.keyframe) {
-        drop_until_keyframe_.store(false, std::memory_order_release);
-        last_local_idr_request_ns_.store(0, std::memory_order_release);
+    bool sent_via_lan_udp = false;
+    if (lan_udp != nullptr &&
+        session_->state() == deskmate::protocol::SessionState::Streaming) {
+      const bool is_recovery_idr =
+          frame.keyframe && session_->pending_idr_request().has_value();
+      const auto outcome = lan_udp->send_video_frame(
+          std::span<const std::uint8_t>(frame.bytes), frame.pts_us,
+          frame.keyframe, is_recovery_idr, now_ns);
+      if (outcome == deskmate::platform::LanVideoSendOutcome::UdpSent) {
+        sent_via_lan_udp = true;
+        sent_.fetch_add(1, std::memory_order_relaxed);
+        if (frame.keyframe) {
+          drop_until_keyframe_.store(false, std::memory_order_release);
+          last_local_idr_request_ns_.store(0, std::memory_order_release);
+        }
       }
-    } else if (status == deskmate::protocol::VideoSendStatus::IdrRequired) {
-      idr_wait_rejects_.fetch_add(1, std::memory_order_relaxed);
-    } else if (status != deskmate::protocol::VideoSendStatus::NotStreaming &&
-               status != deskmate::protocol::VideoSendStatus::Paused) {
-      dropped_.fetch_add(1, std::memory_order_relaxed);
-      drop_until_keyframe_.store(true, std::memory_order_release);
-      local_keyframe_pending_.store(true, std::memory_order_release);
+    }
+    if (!sent_via_lan_udp) {
+      const auto status =
+          session_->send_video_frame(frame.bytes, frame.pts_us, frame.keyframe);
+      if (status == deskmate::protocol::VideoSendStatus::Sent) {
+        sent_.fetch_add(1, std::memory_order_relaxed);
+        if (frame.keyframe) {
+          drop_until_keyframe_.store(false, std::memory_order_release);
+          last_local_idr_request_ns_.store(0, std::memory_order_release);
+        }
+      } else if (status == deskmate::protocol::VideoSendStatus::IdrRequired) {
+        idr_wait_rejects_.fetch_add(1, std::memory_order_relaxed);
+      } else if (status != deskmate::protocol::VideoSendStatus::NotStreaming &&
+                 status != deskmate::protocol::VideoSendStatus::Paused) {
+        dropped_.fetch_add(1, std::memory_order_relaxed);
+        drop_until_keyframe_.store(true, std::memory_order_release);
+        local_keyframe_pending_.store(true, std::memory_order_release);
+      }
     }
   }
   session_->pump();
+  if (lan_udp != nullptr) {
+    const auto lan_cfgs = session_->take_lan_video_config_messages();
+    for (const auto& cfg : lan_cfgs) {
+      const auto ack = lan_udp->handle_video_config(cfg, now_ns);
+      (void)session_->send_lan_video_config(ack);
+    }
+    const auto feedbacks = session_->take_lan_transport_feedback_messages();
+    for (const auto& fb : feedbacks) {
+      (void)lan_udp->on_transport_feedback(fb);
+    }
+  }
   const std::size_t pending_bytes = session_->pending_video_bytes();
   pending_video_bytes_.store(pending_bytes, std::memory_order_relaxed);
   scheduler_congested_.store(pending_bytes >= kSchedulerCongestedPendingBytes,
@@ -1043,6 +1083,30 @@ void SessionLink::stop() {
   if (session_ != nullptr) {
     session_->stop();
   }
+}
+
+bool SessionLink::is_lan() const {
+  auto local_transport = snapshot_transport();
+  return local_transport != nullptr && local_transport->is_lan_transport();
+}
+
+deskmate::platform::LanLinkMetrics SessionLink::lan_metrics() const {
+  auto local_transport = snapshot_transport();
+  if (local_transport != nullptr) {
+    return local_transport->lan_metrics();
+  }
+  return {};
+}
+
+void SessionLink::set_lan_silenced(bool silenced) {
+  if (auto local_transport = snapshot_transport(); local_transport != nullptr) {
+    local_transport->set_lan_silenced(silenced);
+  }
+}
+
+bool SessionLink::is_lan_silenced() const {
+  auto local_transport = snapshot_transport();
+  return local_transport != nullptr && local_transport->is_lan_silenced();
 }
 
 void SessionLink::close_transport() {

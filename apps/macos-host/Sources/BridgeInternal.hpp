@@ -4,8 +4,10 @@
 #include "DeskMateMicShm.hpp"
 
 #include "deskmate/clock.hpp"
+#include "deskmate/lan_transport.hpp"
 #include "deskmate/platform/clipboard_sync.hpp"
 #include "deskmate/platform/connection_diagnostics.hpp"
+#include "deskmate/platform/lan_host_service.hpp"
 #include "deskmate/protocol.hpp"
 #include "deskmate/session.hpp"
 
@@ -282,6 +284,18 @@ void handle_mic_control_message_locked(
     const std::shared_ptr<DeviceLink> &link,
     const deskmate::protocol::MicControlMessage &mmsg);
 
+// BridgeLan.cpp
+std::string default_lan_trust_store_path();
+void start_lan_services(DMBridge *bridge);
+void stop_lan_services(DMBridge *bridge);
+void update_lan_host_name(DMBridge *bridge, const std::string &host_name);
+void notify_arbiter_usb_connected(DMBridge *bridge,
+                                  const std::shared_ptr<DeviceLink> &usb_link);
+void notify_arbiter_usb_disconnected(
+    DMBridge *bridge, const std::shared_ptr<DeviceLink> &usb_link);
+void notify_arbiter_lan_disconnected(
+    DMBridge *bridge, const std::shared_ptr<DeviceLink> &lan_link);
+
 }  // namespace deskmate::macos_bridge
 
 struct DeviceLink : public std::enable_shared_from_this<DeviceLink> {
@@ -305,10 +319,34 @@ struct DeviceLink : public std::enable_shared_from_this<DeviceLink> {
   std::uint8_t endpoint_out = 0;
   bool interface_claimed = false;
 
+  bool is_lan_link{false};
   std::unique_ptr<HostBoundaryImpl> boundary;
   std::unique_ptr<deskmate::macos_bridge::UsbByteIo> io;
+  std::unique_ptr<deskmate::platform::TcpByteIo> lan_tcp_io;
+  std::unique_ptr<deskmate::lan::EncryptedByteIo> lan_encrypted_io;
+  std::unique_ptr<deskmate::platform::LanUdpVideoSender> lan_udp_video;
+  std::string lan_peer_ip;
+  std::string lan_fingerprint;
+  std::string arbiter_device_key;
+  std::atomic<bool> lan_silenced{false};
+  std::atomic<bool> lan_udp_bound{false};
+  std::atomic<bool> lan_fallback_tcp{false};
+  std::atomic<std::uint32_t> lan_rtt_us{0};
+  std::atomic<std::uint32_t> lan_jitter_us{0};
+  std::atomic<std::uint32_t> lan_loss_ppm{0};
+  std::atomic<std::uint32_t> lan_fec_recovered_frames{0};
+  std::atomic<std::uint32_t> lan_unrecoverable_frames{0};
+  std::atomic<std::uint32_t> lan_target_bitrate_kbps{0};
+  std::atomic<std::uint64_t> lan_udp_frames_sent{0};
+  std::atomic<std::uint64_t> lan_tcp_fallback_frames{0};
   std::unique_ptr<deskmate::protocol::SteadyClock> clock;
   std::unique_ptr<deskmate::protocol::HostSession> session;
+
+  deskmate::protocol::ByteIo *active_byte_io() noexcept {
+    return is_lan_link
+               ? static_cast<deskmate::protocol::ByteIo *>(lan_encrypted_io.get())
+               : static_cast<deskmate::protocol::ByteIo *>(io.get());
+  }
 
   std::mutex session_mutex;
   std::mutex video_mutex;
@@ -509,7 +547,30 @@ struct DMBridge {
           deskmate::protocol::kInputCapClipboardSync |
           deskmate::protocol::kInputCapCanvasNativeTouch |
           deskmate::protocol::kInputCapColorProfile |
-          deskmate::protocol::kInputCapMicUplink};
+          deskmate::protocol::kInputCapMicUplink |
+          deskmate::protocol::kInputCapLanUdpFec};
+
+  std::atomic<bool> lan_enabled{true};
+  std::atomic<bool> lan_stop_requested{false};
+  std::thread lan_worker;
+  std::mutex lan_mutex;
+  deskmate::protocol::SteadyClock lan_clock;
+  deskmate::platform::LanIdentityStore lan_identity_store;
+  std::unique_ptr<deskmate::platform::LanPairingSessionManager> lan_pairing;
+  std::unique_ptr<deskmate::platform::LanHostServer> lan_server;
+  deskmate::platform::LanDiscoveryResponder lan_discovery;
+  deskmate::lan::DeviceTransportArbiter transport_arbiter;
+  std::string lan_trust_store_path_override;
+  std::uint16_t lan_tcp_port_override{deskmate::lan::kDefaultLanControlPort};
+  std::uint16_t lan_udp_video_port_override{
+      deskmate::lan::kDefaultLanVideoUdpPort};
+  std::uint16_t lan_discovery_udp_port_override{
+      deskmate::lan::kDefaultLanDiscoveryUdpPort};
+  bool lan_allow_loopback_override{false};
+  std::uint32_t lan_pbkdf2_iterations_override{
+      deskmate::lan::kDefaultPinPbkdf2Iterations};
+  std::string lan_last_error;
+  std::string lan_cached_local_ip;
 
   std::mutex virtual_mic_mutex;
   deskmate::macos_mic::SharedMicRing virtual_mic_shm;

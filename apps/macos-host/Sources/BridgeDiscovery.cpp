@@ -625,6 +625,7 @@ void attach_accessory_link(DMBridge *bridge, libusb_device *device,
     std::lock_guard lock(bridge->links_mutex);
     bridge->links.emplace(link->link_id, link);
   }
+  notify_arbiter_usb_connected(bridge, link);
   link->worker = std::thread(link_worker, link);
 }
 

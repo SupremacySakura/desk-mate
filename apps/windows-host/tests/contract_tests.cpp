@@ -1,4 +1,5 @@
 #include "deskmate/clock.hpp"
+#include "deskmate/lan_policy.hpp"
 #include "deskmate/platform/aoa.hpp"
 #include "deskmate/platform/clipboard_sync.hpp"
 #include "deskmate/platform/connection_diagnostics.hpp"
@@ -12,6 +13,7 @@
 #include "deskmate/windows/host_session.hpp"
 #include "deskmate/windows/host_state.hpp"
 #include "deskmate/windows/input_injector.hpp"
+#include "deskmate/windows/lan_link_transport.hpp"
 #include "deskmate/windows/trackpad_engine.hpp"
 #include "deskmate/windows/libusb_aoa.hpp"
 #include "deskmate/windows/uipi_guard.hpp"
@@ -5881,6 +5883,61 @@ void test_windows_multifinger_gestures_all_modes_and_stabilization() {
   }
 }
 
+void test_windows_lan_preferences_and_usb_first_arbiter() {
+  using deskmate::windows::SettingsStore;
+  const auto tmp_dir =
+      std::filesystem::temp_directory_path() / "deskmate_win_lan_test";
+  std::error_code ec;
+  std::filesystem::create_directories(tmp_dir, ec);
+  const auto settings_file = (tmp_dir / "settings.json").string();
+  std::filesystem::remove(settings_file, ec);
+
+  {
+    SettingsStore store(settings_file);
+    store.prefs().lan_service_enabled = false;
+    store.prefs().lan_tcp_port = 19920;
+    store.prefs().lan_transport_preference = "lan_only";
+    CHECK(store.save());
+  }
+  {
+    SettingsStore reloaded(settings_file);
+    CHECK(reloaded.load());
+    CHECK(!reloaded.prefs().lan_service_enabled);
+    CHECK(reloaded.prefs().lan_tcp_port == 19920);
+    CHECK(reloaded.prefs().lan_transport_preference == "lan_only");
+  }
+  std::filesystem::remove_all(tmp_dir, ec);
+
+  // Verify Windows USB (AoaIdentity) and LAN (LanPeerIdentity) resolve to the
+  // same normalized arbiter_key for the same physical device and trigger
+  // SwitchLanToUsb / SwitchUsbToLan transitions.
+  deskmate::platform::AoaIdentity aoa_id;
+  aoa_id.manufacturer = "Samsung";
+  aoa_id.product = "Galaxy Tab S9";
+  aoa_id.serial = "SN-WIN-ARB-01";
+
+  deskmate::lan::LanPeerIdentity lan_peer;
+  lan_peer.device_name = "galaxy-tab_s9";
+  lan_peer.fingerprint = "0123456789abcdef";
+
+  const std::string usb_key = deskmate::windows::resolve_usb_arbiter_key(aoa_id);
+  const std::string lan_key =
+      deskmate::windows::resolve_lan_arbiter_key(lan_peer, "192.168.1.42");
+  CHECK(!usb_key.empty());
+  CHECK(usb_key == lan_key);
+
+  deskmate::lan::DeviceTransportArbiter arbiter;
+  CHECK(arbiter.on_lan_connected(lan_key) ==
+        deskmate::lan::ArbiterAction::ActivateLan);
+  CHECK(!arbiter.is_lan_silenced(lan_key));
+  CHECK(arbiter.on_usb_connected(usb_key) ==
+        deskmate::lan::ArbiterAction::SwitchLanToUsb);
+  CHECK(arbiter.is_lan_silenced(lan_key));
+  CHECK(arbiter.on_usb_disconnected(usb_key, true) ==
+        deskmate::lan::ArbiterAction::SwitchUsbToLan);
+  CHECK(!arbiter.is_lan_silenced(lan_key));
+}
+
 }  // namespace
 
 int main() {
@@ -5950,6 +6007,8 @@ int main() {
   test_windows_resolution_reconfigure_guard_bounds_retries_and_resets();
   test_windows_peer_max_resolution_selects_real_entry_by_area();
   test_windows_multifinger_gestures_all_modes_and_stabilization();
+  test_windows_lan_preferences_and_usb_first_arbiter();
+
   if (failures != 0) {
     return 1;
   }

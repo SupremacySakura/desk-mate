@@ -1,6 +1,8 @@
 #pragma once
 
+#include "deskmate/lan_policy.hpp"
 #include "deskmate/platform/clipboard_sync.hpp"
+#include "deskmate/platform/lan_host_service.hpp"
 #include "deskmate/windows/aoa_links.hpp"
 #include "deskmate/windows/audio_capture.hpp"
 #include "deskmate/windows/capture_encoder.hpp"
@@ -107,6 +109,11 @@ class HostController {
   void handle_screen_lock_changed(bool locked);
   void handle_system_resume();
 
+  void set_lan_service_enabled(bool enabled);
+  void refresh_lan_pairing();
+  void revoke_lan_device(const std::string& fingerprint);
+  void clear_lan_trusted_devices();
+
   void bind_winusb_driver();
   void install_usbdk_driver();
   void resolve_usb_conflicts();
@@ -133,6 +140,10 @@ class HostController {
     deskmate::platform::AoaIdentity identity;
     std::string device_id;
     std::string device_name;
+    bool is_lan{false};
+    std::string lan_fingerprint;
+    std::string lan_peer_ip;
+    std::string arbiter_key;
     DisplayPosition position{DisplayPosition::Right};
     std::optional<SavedDisplayPlacement> saved_placement;
     std::optional<std::pair<int, int>> last_applied_origin;
@@ -205,6 +216,7 @@ class HostController {
     std::uint64_t last_metric_tx_bytes{0};
     int live_fps{0};
     double live_bitrate_mbps{0.0};
+    std::uint32_t last_applied_abr_bitrate_kbps{0};
     std::chrono::steady_clock::time_point last_device_touch{};
     std::atomic<std::int64_t> last_mouse_ns{0};
 
@@ -230,6 +242,18 @@ class HostController {
 
   void start_service_internal();
   void stop_service_internal();
+  void start_lan_services();
+  void stop_lan_services();
+  void lan_worker_loop();
+  void attach_lan_peer(deskmate::platform::AcceptedLanPeer peer);
+  void register_win_mdns(std::uint16_t tcp_port, const std::string& host_name,
+                         const std::string& host_fp);
+  void unregister_win_mdns();
+  void notify_arbiter_usb_connected(const std::shared_ptr<LinkChannel>& ch);
+  void notify_arbiter_usb_disconnected(const std::shared_ptr<LinkChannel>& ch);
+  void notify_arbiter_lan_disconnected(const std::shared_ptr<LinkChannel>& ch);
+  void sync_lan_silence_states();
+  void populate_lan_ui_state(HostUiState& view) const;
   void discovery_loop();
   void link_worker_loop(const std::shared_ptr<LinkChannel>& ch);
   void reap_finished_channels();
@@ -394,6 +418,26 @@ class HostController {
   std::atomic<bool> uipi_relaunch_active_{false};
   std::shared_ptr<RelaunchLifecycle> relaunch_lifecycle_;
 
+  // LAN TCP/UDP-FEC host transport, discovery, pairing & USB-first arbitration
+  bool lan_service_enabled_{true};
+  std::uint16_t lan_tcp_port_{deskmate::lan::kDefaultLanControlPort};
+  [[maybe_unused]] std::string lan_transport_preference_{"usb_first"};
+  mutable std::mutex lan_mutex_;
+  deskmate::protocol::SteadyClock lan_clock_;
+  std::unique_ptr<deskmate::platform::LanIdentityStore> lan_trust_store_;
+  std::unique_ptr<deskmate::platform::LanPairingSessionManager> lan_pairing_;
+  std::unique_ptr<deskmate::platform::LanHostServer> lan_server_;
+  std::unique_ptr<deskmate::platform::LanDiscoveryResponder> lan_discovery_;
+  deskmate::lan::DeviceTransportArbiter lan_arbiter_;
+  std::thread lan_worker_;
+  std::atomic<bool> lan_stop_{false};
+  std::string lan_local_ip_;
+  std::string lan_mdns_status_{"未启动"};
+  std::string lan_error_;
+  std::string lan_firewall_hint_;
+#ifdef _WIN32
+  void* lan_mdns_handle_{nullptr};
+#endif
 };
 
 }  // namespace deskmate::windows

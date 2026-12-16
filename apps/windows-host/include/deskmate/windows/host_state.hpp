@@ -1,5 +1,6 @@
 #pragma once
 
+#include "deskmate/lan_policy.hpp"
 #include "deskmate/session.hpp"
 #include "deskmate/windows/display_topology.hpp"
 #include "deskmate/windows/input_injector.hpp"
@@ -77,6 +78,9 @@ struct HostPreferences {
   std::string preferred_monitor_name;
   std::set<std::string> audio_target_device_ids;
   bool audio_mute_host{false};
+  bool lan_service_enabled{true};
+  std::uint16_t lan_tcp_port{deskmate::lan::kDefaultLanControlPort};
+  std::string lan_transport_preference{"usb_first"};
   std::vector<PairedDevice> paired_devices;
 };
 
@@ -208,6 +212,13 @@ struct ActiveSessionView {
   bool mic_enabled{false};
   bool mic_muted{false};
   float mic_rms_level{0.0F};
+  bool is_lan{false};
+  bool lan_silenced{false};
+  std::string transport_label{"USB"};
+  std::uint32_t lan_rtt_us{0};
+  std::uint32_t lan_loss_ppm{0};
+  std::uint64_t lan_fec_recovered{0};
+  std::uint32_t lan_target_bitrate_kbps{0};
   std::string error;
 };
 
@@ -459,6 +470,16 @@ struct HostUiState {
   bool uipi_relaunch_in_progress{false};
   std::string uipi_relaunch_message;
   bool elevated_restart_requested{false};
+  bool lan_enabled{true};
+  bool lan_running{false};
+  std::string lan_local_ip;
+  std::uint16_t lan_tcp_port{deskmate::lan::kDefaultLanControlPort};
+  std::string lan_pin;
+  std::string lan_qr_uri;
+  std::size_t lan_trusted_count{0};
+  std::string lan_mdns_status;
+  std::string lan_error;
+  std::string lan_firewall_hint;
   std::string diagnostic;
   std::vector<std::string> recent_logs;
 };

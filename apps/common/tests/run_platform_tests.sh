@@ -45,6 +45,7 @@ build "$BUILD/windows-contract-tests" \
   -I"$ROOT/apps/windows-host/include" \
   "$ROOT/apps/windows-host/tests/contract_tests.cpp" \
   "$ROOT/apps/windows-host/src/aoa_links.cpp" \
+  "$ROOT/apps/windows-host/src/lan_link_transport.cpp" \
   "$ROOT/apps/windows-host/src/color_convert.cpp" \
   "$ROOT/apps/windows-host/src/display_path_planner.cpp" \
   "$ROOT/apps/windows-host/src/capture_encoder.cpp" \
@@ -78,10 +79,12 @@ build "$BUILD/windows-host-smoke" \
   "$ROOT/apps/windows-host/src/monitor_layout.cpp" \
   "$ROOT/apps/windows-host/src/display_topology.cpp" \
   "$ROOT/apps/windows-host/src/host_controller.cpp" \
+  "$ROOT/apps/windows-host/src/host_controller_lan.cpp" \
   "$ROOT/apps/windows-host/src/host_controller_usb.cpp" \
   "$ROOT/apps/windows-host/src/host_controller_media.cpp" \
   "$ROOT/apps/windows-host/src/host_controller_actions.cpp" \
   "$ROOT/apps/windows-host/src/host_state.cpp" \
+  "$ROOT/apps/windows-host/src/lan_link_transport.cpp" \
   "$ROOT/apps/windows-host/src/multi_finger_gesture.cpp" \
   "$ROOT/apps/windows-host/src/input_injector.cpp" \
   "$ROOT/apps/windows-host/src/touchbar_coordinator.cpp" \
@@ -93,6 +96,10 @@ build "$BUILD/windows-host-smoke" \
   "$ROOT/apps/windows-host/src/usb_onboarding.cpp" \
   "$ROOT/apps/windows-host/src/virtual_display.cpp" \
   "$ROOT/apps/windows-host/src/window_snapback.cpp" \
+  "${COMMON_SOURCES[@]}" "${CORE_SOURCES[@]}"
+
+build "$BUILD/lan-host-service-tests" \
+  "$ROOT/apps/common/tests/lan_host_service_tests.cpp" \
   "${COMMON_SOURCES[@]}" "${CORE_SOURCES[@]}"
 
 build "$BUILD/harmonyos-mic-lifecycle-tests" \
@@ -107,6 +114,7 @@ bash "$ROOT/apps/common/tests/run_android_io_test.sh"
 "$BUILD/update-tests"
 "$BUILD/aoa-session-tests"
 "$BUILD/windows-contract-tests"
+"$BUILD/lan-host-service-tests"
 "$BUILD/harmonyos-mic-lifecycle-tests"
 
 echo "all platform test suites passed"

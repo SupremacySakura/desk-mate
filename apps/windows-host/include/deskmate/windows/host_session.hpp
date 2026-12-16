@@ -64,6 +64,9 @@ class SessionLink final : public LinkSession {
   [[nodiscard]] std::uint32_t take_keyframe_request() override;
   [[nodiscard]] bool consume_local_keyframe_request() override;
   [[nodiscard]] bool capture_requested() const override {
+    if (is_lan_silenced()) {
+      return false;
+    }
     return capture_intent_.load(std::memory_order_acquire);
   }
   [[nodiscard]] bool input_requested() const override {
@@ -137,6 +140,12 @@ class SessionLink final : public LinkSession {
   void resume_from_standby() override;
   [[nodiscard]] deskmate::protocol::SessionCommandStatus handle_host_event(
       deskmate::protocol::HostEvent event) override;
+
+  [[nodiscard]] bool is_lan() const override;
+  [[nodiscard]] deskmate::platform::LanLinkMetrics lan_metrics()
+      const override;
+  void set_lan_silenced(bool silenced) override;
+  [[nodiscard]] bool is_lan_silenced() const override;
 
   void pump() override;
   void stop() override;

@@ -1,5 +1,6 @@
 #include "deskmate/windows/host_controller.hpp"
 #include "deskmate/windows/host_session.hpp"
+#include "deskmate/windows/lan_link_transport.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -63,6 +64,11 @@ void HostController::reap_finished_channels() {
     ch->mic_muted.store(false, std::memory_order_release);
     ch->mic_rms_level.store(0.0F, std::memory_order_release);
     touch_bar_.on_link_disconnected(ch->link_id);
+    if (ch->is_lan) {
+      notify_arbiter_lan_disconnected(ch);
+    } else {
+      notify_arbiter_usb_disconnected(ch);
+    }
   }
   update_power_assertion();
   sync_audio_capture();
@@ -501,6 +507,11 @@ void HostController::discovery_loop() {
                       " bcdUSB=0x%04x maxPkt=%u",
                       static_cast<unsigned>(ch->session->usb_bcd()),
                       static_cast<unsigned>(ch->session->bulk_out_max_packet()));
+        ch->arbiter_key = resolve_usb_arbiter_key(resolved_id, ch->device_name);
+        if (ch->arbiter_key.empty()) {
+          ch->arbiter_key = !final_dev_id.empty() ? final_dev_id : final_key;
+        }
+        notify_arbiter_usb_connected(ch);
         append_log("[link " + std::to_string(ch->link_id) + "] 已接入 " +
                    ch->device_name + " (" + final_dev_id + ") usbSpeed=" +
                    ch->session->usb_speed_label() + usb_meta_buf + " outSlots=" +
@@ -707,7 +718,8 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
       {
         std::lock_guard lock(mutex_);
         enter_standby =
-            !ch->device_id.empty() && store_.is_allowed(ch->device_id) &&
+            !ch->is_lan && !ch->device_id.empty() &&
+            store_.is_allowed(ch->device_id) &&
             manually_disconnected_ids_.count(ch->device_id) != 0 &&
             ch->session != nullptr && ch->session->transport_alive() &&
             discovery_ != nullptr;
@@ -918,7 +930,7 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
       const bool device_answered =
           ch->session->rx_bytes() > handshake_rx_baseline;
       const bool same_link_restart =
-          !is_system_sleep && fail_code.has_value() &&
+          !ch->is_lan && !is_system_sleep && fail_code.has_value() &&
           deskmate::protocol::should_restart_session_on_same_link(
               *fail_code, device_answered) &&
           discovery_ != nullptr &&
@@ -1458,6 +1470,20 @@ void HostController::update_channel_metrics(
   ch->last_metric_time = now;
   ch->last_metric_frames = sent;
   ch->last_metric_tx_bytes = tx;
+  if (ch->is_lan && ch->capture != nullptr && ch->session != nullptr) {
+    const std::uint32_t target_kbps =
+        ch->session->lan_metrics().target_bitrate_kbps;
+    if (target_kbps > 0) {
+      const std::uint32_t prev_kbps = ch->last_applied_abr_bitrate_kbps;
+      const std::uint32_t diff = (target_kbps > prev_kbps)
+                                     ? (target_kbps - prev_kbps)
+                                     : (prev_kbps - target_kbps);
+      if (prev_kbps == 0 || diff >= 250U) {
+        ch->last_applied_abr_bitrate_kbps = target_kbps;
+        ch->capture->set_dynamic_bitrate_kbps(target_kbps);
+      }
+    }
+  }
 }
 
 }  // namespace deskmate::windows

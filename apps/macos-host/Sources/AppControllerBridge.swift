@@ -2,6 +2,22 @@ import AppKit
 import CoreGraphics
 import Foundation
 
+private struct BridgeLanStatusSnapshot: Decodable {
+    let enabled: Bool
+    let running: Bool
+    let tcpPort: Int
+    let discoveryPort: Int?
+    let localIp: String
+    let hostName: String?
+    let hostFingerprint: String
+    let pin: String
+    let pinLocked: Bool
+    let qrRemainingSeconds: Int
+    let qrUri: String
+    let trustedCount: Int
+    let error: String
+}
+
 extension AppController {
     func displayChoices() -> [DisplayChoice] {
         DisplayInventory.onlineDisplayIDs().compactMap { id in
@@ -204,6 +220,43 @@ extension AppController {
             latestSnapshot = decoded
             reconcileChannels(with: decoded)
         }
+    }
+
+    func refreshLanStatusFromBridge() {
+        guard let bridge, serviceRunning, !options.dryRun else {
+            lanDiscoveryPublisher.stop()
+            latestLanState.enabled = lanEnabled
+            latestLanState.running = false
+            latestLanState.bonjourStatus = lanDiscoveryPublisher.state.summaryText
+            return
+        }
+        guard let raw = dm_bridge_lan_status_json(bridge) else { return }
+        let jsonText = String(cString: raw)
+        free(raw)
+        guard let data = jsonText.data(using: .utf8),
+              let decoded = try? JSONDecoder().decode(BridgeLanStatusSnapshot.self, from: data) else {
+            return
+        }
+        var state = LanServiceState()
+        state.enabled = decoded.enabled
+        state.running = decoded.running
+        state.tcpPort = decoded.tcpPort
+        state.localIp = decoded.localIp
+        state.hostFingerprint = decoded.hostFingerprint
+        state.pin = decoded.pin
+        state.pinLocked = decoded.pinLocked
+        state.qrRemainingSeconds = decoded.qrRemainingSeconds
+        state.qrUri = decoded.qrUri
+        state.trustedCount = decoded.trustedCount
+        state.error = decoded.error
+        lanDiscoveryPublisher.update(
+            enabled: decoded.enabled && decoded.running,
+            tcpPort: decoded.tcpPort,
+            hostName: decoded.hostName ?? windowModel.state.hostName,
+            fingerprint: decoded.hostFingerprint
+        )
+        state.bonjourStatus = lanDiscoveryPublisher.state.summaryText
+        latestLanState = state
     }
 
     func sendColorProfileAck(
@@ -439,6 +492,10 @@ extension AppController {
         view.loginItemNeedsApproval = startupStatus.needsApproval
         view.loginItemSummary = startupStatus.statusDescription
         view.loginItemError = startupStatus.errorMessage
+        var lanView = latestLanState
+        lanView.enabled = lanEnabled
+        lanView.bonjourStatus = lanDiscoveryPublisher.state.summaryText
+        view.lan = lanView
         view.update = updateManager.snapshot()
         view.pairedDevices = pairedStore.devices
         view.activeSessions = activeSessions
@@ -621,14 +678,33 @@ extension AppController {
             let usbDetail = linkSnap.map {
                 "usbSent=\($0.framesSent)/\($0.framesSubmitted) rej=\($0.framesRejected)(idr=\($0.idrWaitRejects ?? 0) inv=\($0.invalidRejects ?? 0) oth=\($0.otherRejects ?? 0)) backlog=\($0.framesDroppedBacklog) timeout=\($0.writeTimeouts ?? 0) pending=\($0.pendingVideoBytes ?? 0)B"
             } ?? "usb=none"
-            channelDiagnostics += "\n- link=\(channel.linkID) device=\(channel.deviceName) (\(channel.deviceID)) state=\(channel.bridgeState) pos=\(channel.position.shortLabel) display=\(displayIDText) mode=[\(modeSummary)] bounds=\(boundsText) stream=\(channel.negotiated) px=\(channel.activeCapturePixelFormat.shortLabel) fps=\(channel.liveFps) bitrate=\(String(format: "%.1f", channel.liveBitrateMbps))Mbps inputs=\(channel.inputEvents)\n  \(capDetail)\n  \(usbDetail)"
+            let transportLabel = linkSnap?.transport ?? "USB"
+            let lanDetail: String = {
+                guard linkSnap?.isLan == true else { return "" }
+                let rttMs = Double(linkSnap?.lanRttUs ?? 0) / 1000.0
+                let jitterMs = Double(linkSnap?.lanJitterUs ?? 0) / 1000.0
+                let lossPct = Double(linkSnap?.lanLossPpm ?? 0) / 10000.0
+                return String(
+                    format: "\n  lan transport=%@ silenced=%d rtt=%.1fms jitter=%.1fms loss=%.2f%% fecRec=%llu unrec=%llu abr=%ukbps",
+                    transportLabel,
+                    (linkSnap?.lanSilenced ?? false) ? 1 : 0,
+                    rttMs,
+                    jitterMs,
+                    lossPct,
+                    linkSnap?.lanFecRecovered ?? 0,
+                    linkSnap?.lanUnrecoverable ?? 0,
+                    linkSnap?.lanTargetBitrateKbps ?? 0
+                )
+            }()
+            channelDiagnostics += "\n- link=\(channel.linkID) transport=\(transportLabel) device=\(channel.deviceName) (\(channel.deviceID)) state=\(channel.bridgeState) pos=\(channel.position.shortLabel) display=\(displayIDText) mode=[\(modeSummary)] bounds=\(boundsText) stream=\(channel.negotiated) px=\(channel.activeCapturePixelFormat.shortLabel) fps=\(channel.liveFps) bitrate=\(String(format: "%.1f", channel.liveBitrateMbps))Mbps inputs=\(channel.inputEvents)\n  \(capDetail)\n  \(usbDetail)\(lanDetail)"
             if let capErr = channel.captureError {
                 channelDiagnostics += " captureError=\(capErr)"
             }
         }
+        let lanDiag = "局域网：enabled=\(view.lan.enabled) running=\(view.lan.running) addr=\(view.lan.localIp.isEmpty ? "none" : "\(view.lan.localIp):\(view.lan.tcpPort)") trusted=\(view.lan.trustedCount) bonjour=\(view.lan.bonjourStatus)" + (view.lan.error.isEmpty ? "" : " error=\(view.lan.error)")
         let summaryBlock = view.faultSummary.trimmingCharacters(in: .whitespacesAndNewlines)
         view.diagnostic = (summaryBlock.isEmpty ? "" : "\(summaryBlock)\n\n") +
-            "服务：\(serviceRunning ? "运行中" : "已停止")（登录启动=\(view.launchAtLogin)，自动启动=\(autoStartService)，剪贴板同步=\(clipboardSyncEnabled)，窗口归位=\(windowSnapbackEnabled)，HEVC Main10 硬件编码=\(VideoEncoderCore.supportsHardwareMain10())，帧率=由客户端控制，不活跃帧率=\(idleFrameRatePolicy.diagnosticDescription)）\n在线连接数：\(activeSessions.count)（已记录 \(view.pairedDevices.count) 台）\n显示来源：\(view.source)\(channelDiagnostics)\n触控：mode=\(touchInputMode.rawValue) multiFinger=\(multiFingerGestureMode.rawValue)(\(view.resolvedMultiFingerPolicySummary)) backend=\(touchCapability.activeBackendLabel) allow=\(allowInput) ax=\(cachedAXPermission) postEvent=\(cachedPostEventPermission) totalEvents=\(totalInputs)\n\(fatalError ?? "")\n\(lastRawSnapshot)"
+            "服务：\(serviceRunning ? "运行中" : "已停止")（登录启动=\(view.launchAtLogin)，自动启动=\(autoStartService)，剪贴板同步=\(clipboardSyncEnabled)，窗口归位=\(windowSnapbackEnabled)，HEVC Main10 硬件编码=\(VideoEncoderCore.supportsHardwareMain10())，帧率=由客户端控制，不活跃帧率=\(idleFrameRatePolicy.diagnosticDescription)）\n\(lanDiag)\n在线连接数：\(activeSessions.count)（已记录 \(view.pairedDevices.count) 台）\n显示来源：\(view.source)\(channelDiagnostics)\n触控：mode=\(touchInputMode.rawValue) multiFinger=\(multiFingerGestureMode.rawValue)(\(view.resolvedMultiFingerPolicySummary)) backend=\(touchCapability.activeBackendLabel) allow=\(allowInput) ax=\(cachedAXPermission) postEvent=\(cachedPostEventPermission) totalEvents=\(totalInputs)\n\(fatalError ?? "")\n\(lastRawSnapshot)"
 
         if windowModel.state != view {
             windowModel.state = view
@@ -661,9 +737,10 @@ extension AppController {
         let hidTrackpadAvailable = InputInjector.hasVirtualTrackpadHID
         let trackpadBackend: UInt8 = hidTrackpadAvailable ? 1 : 2
         // 0x00FF (Keyboard..ClipboardSync) | 0x0100 (CanvasNativeTouch) | 0x0200 (ColorProfile) | 0x0400 (MicUplink)
-        // | 0x0800 (Hdr10, gated on prefer_hevc && hardware Main10 support)
-        let hostInputCapabilities: UInt16 = 0x07FF | (config.supports_hdr10_p010 != 0 ? 0x0800 : 0)
+        // | 0x0800 (Hdr10, gated on prefer_hevc && hardware Main10 support) | 0x1000 (LanUdpFec)
+        let hostInputCapabilities: UInt16 = 0x07FF | (config.supports_hdr10_p010 != 0 ? 0x0800 : 0) | 0x1000
         dm_bridge_set_host_capabilities(bridge, 1, trackpadBackend, hostInputCapabilities)
+        _ = dm_bridge_set_lan_enabled(bridge, lanEnabled ? 1 : 0)
         dm_bridge_set_mirror_available(bridge, DisplayInventory.physicalDisplays().isEmpty ? 0 : 1)
         dm_bridge_set_log(bridge, { message, _ in
             guard let message else { return }
@@ -817,9 +894,21 @@ extension AppController {
         if let bridge {
             dm_bridge_set_mirror_available(bridge, DisplayInventory.physicalDisplays().isEmpty ? 0 : 1)
             refreshSnapshotFromBridge()
+            refreshLanStatusFromBridge()
             let activeLinks = allActiveChannelsSorted().filter { $0.linkID > 0 }
             for channel in activeLinks {
                 drainInput(bridge, for: channel)
+                if let snap = channel.lastBridgeLinkSnapshot,
+                   snap.isLan == true,
+                   let targetKbps = snap.lanTargetBitrateKbps,
+                   targetKbps > 0 {
+                    let targetInt = Int(targetKbps)
+                    let lastInt = Int(channel.lastAppliedAbrBitrateKbps)
+                    if lastInt == 0 || abs(targetInt - lastInt) >= 250 {
+                        channel.lastAppliedAbrBitrateKbps = targetKbps
+                        channel.capture?.updateDynamicBitrate(kbps: targetInt)
+                    }
+                }
             }
             TouchBarCoordinator.shared.tick(bridge: bridge, linkIDs: activeLinks.map(\.linkID))
         }

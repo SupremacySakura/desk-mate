@@ -265,6 +265,44 @@ void dm_bridge_handle_system_wake(DMBridge *bridge);
 /* Scans currently attached matching USB devices and returns a heap-allocated JSON array; caller must free() it. */
 char *dm_bridge_scan_devices(DMBridge *bridge);
 
+/* LAN wireless host transport metrics for a single link. */
+typedef struct DMLanLinkMetrics {
+    int32_t is_lan;
+    int32_t udp_active;
+    int32_t fallback_tcp;
+    int32_t silenced_by_usb;
+    uint32_t rtt_us;
+    uint32_t jitter_us;
+    uint32_t loss_ppm;
+    uint32_t fec_recovered_frames;
+    uint32_t unrecoverable_frames;
+    uint32_t target_bitrate_kbps;
+    uint64_t udp_frames_sent;
+    uint64_t tcp_fallback_frames;
+} DMLanLinkMetrics;
+
+/* Enables or disables the private-LAN TCP/UDP-FEC host service. Returns 0 on success. */
+int32_t dm_bridge_set_lan_enabled(DMBridge *bridge, int32_t enabled);
+int32_t dm_bridge_get_lan_enabled(DMBridge *bridge);
+/* Returns a heap-allocated JSON snapshot of LAN service status, private IP, port, 6-digit PIN, QR URI, and trusted devices; caller must free() it. */
+char *dm_bridge_lan_status_json(DMBridge *bridge);
+/* Rotates the 6-digit pairing PIN and 128-bit one-time QR token. Returns 0 on success. */
+int32_t dm_bridge_lan_refresh_pairing(DMBridge *bridge);
+/* Revokes one trusted LAN device by fingerprint (returns 0 if removed, -1 otherwise). */
+int32_t dm_bridge_lan_revoke_device(DMBridge *bridge, const char *fingerprint);
+/* Clears all trusted LAN devices from the trust store. Returns 0 on success. */
+int32_t dm_bridge_lan_clear_trusted_devices(DMBridge *bridge);
+/* Reads LAN transport and ABR metrics for link_id. Returns 1 if link_id exists, 0 otherwise. */
+int32_t dm_bridge_link_lan_metrics(DMBridge *bridge, uint64_t link_id,
+                                   DMLanLinkMetrics *out_metrics);
+/* Test/diagnostics override: configures custom trust store path, ephemeral ports (0), and loopback acceptance before dm_bridge_start. */
+void dm_bridge_set_lan_test_config(DMBridge *bridge,
+                                   const char *trust_store_path,
+                                   uint16_t tcp_port, uint16_t udp_video_port,
+                                   uint16_t discovery_udp_port,
+                                   int32_t allow_loopback,
+                                   uint32_t pbkdf2_iterations);
+
 #ifdef __cplusplus
 }
 #endif
