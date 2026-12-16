@@ -267,9 +267,9 @@ std::uint8_t LanFecPolicy::compute_parity_shards(std::uint8_t data_shards,
   std::uint32_t parity = 0;
   if (mode == LanFecMode::High) {
     if (is_keyframe) {
-      parity = std::max<std::uint32_t>(2u, ceil_div_pct(data_shards, 35u));
+      parity = std::max<std::uint32_t>(3u, ceil_div_pct(data_shards, 40u));
     } else {
-      parity = std::max<std::uint32_t>(1u, ceil_div_pct(data_shards, 25u));
+      parity = std::max<std::uint32_t>(2u, ceil_div_pct(data_shards, 30u));
     }
   } else {
     // Auto mode

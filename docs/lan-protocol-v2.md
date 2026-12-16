@@ -75,36 +75,42 @@ deskmate://pair?v=2&ip=<ip>&port=<1..65535>&fp=<16hex>&tok=<32hex>&name=<percent
 
 ### 4.1 握手帧格式
 
-握手在原始 TCP `ByteIo` 上运行，每帧格式为：`[u8 msg_type] [u32_le body_len (<= 4096)] [body]`。
+握手在原始 TCP `ByteIo` 上运行，每帧格式为：`[u16_le payload_len (1 + body_len, body_len <= 1024)] [u8 msg_type] [body]`。
 
 ### 4.2 模式 A：首次配对（`FirstPairPin` / `FirstPairQr`）
 
 1. **Hello 交换（`msg_type = 0x01`）**：
-   - Device -> Host 发送 `[u8 ver=2][u8 mode][32B dev_eph_x25519_pub][32B dev_nonce]`；
-   - Host -> Device 回复 `[u8 ver=2][u8 mode][32B host_eph_x25519_pub][32B host_nonce]`。
+   - Device -> Host 发送 `[u8 ver=2][u8 mode][32B dev_eph_x25519_pub][32B dev_nonce]`（66 字节）；
+   - Host -> Device 回复 `[u8 ver=2][u8 mode][32B host_eph_x25519_pub][32B host_nonce]`（66 字节）。
 2. **转录哈希 `th1` 与认证密钥 `k_auth`**：
    - `shared = X25519(local_eph_priv, peer_eph_pub)`（全零共享密钥直接失败）；
-   - `th1 = SHA-256("DeskMate-LAN-v2-PairHello" || mode || dev_eph_pub || dev_nonce || host_eph_pub || host_nonce)`；
-   - `FirstPairPin`：`k_auth = PBKDF2-HMAC-SHA256(password = pin, salt = th1 || shared, iter = pbkdf2_iterations)`；
-   - `FirstPairQr`：`k_auth = HKDF-SHA256(salt = th1, ikm = shared || qr_token, info = "DeskMate-LAN-v2-QrAuth")`。
+   - `th1 = SHA-256("DeskMate-LAN-v2-Hello" || u8(mode) || dev_eph_pub || dev_nonce || host_eph_pub || host_nonce)`；
+   - `FirstPairPin`（两阶段派生）：
+     - `pin_key = PBKDF2-HMAC-SHA256(password = pin, salt = th1, iter = pbkdf2_iterations, dkLen = 32)`；
+     - `k_auth = HKDF-SHA256(salt = th1, ikm = shared || pin_key, info = "deskmate-v2-pair-auth")`；
+   - `FirstPairQr`：
+     - `k_auth = HKDF-SHA256(salt = th1, ikm = shared || qr_token, info = "deskmate-v2-pair-auth")`。
 3. **身份证明交换（`msg_type = 0x02`）**：
-   - 明文布局：`[32B ed25519_pub][64B ed25519_sig(role_tag || th1)][u8 platform][u16_le name_len][name_utf8]`；
-   - 使用 `k_auth` + 角色固定 Nonce（Device `0x01`, Host `0x02`）+ `AAD = th1` 进行 ChaCha20-Poly1305 加密；
-   - 双方解密并校验 Ed25519 签名；若 Host 侧 `FirstPairPin` 解密或验签失败，通知 `PinAttemptGuard`（连续 5 次失败立即作废当前 PIN 并触发 30 秒冷却期）。
+   - 载荷线格式：`[16B Poly1305 Tag][Ciphertext]`；
+   - 明文布局：`[32B ed25519_pub][64B ed25519_sig][u8 platform][u8 name_len (<= 128)][name_utf8]`；
+   - 签名输入：`"DeskMate-LAN-v2-Proof" || u8(role) || th1`（`Host = 1`、`Device = 2`）；
+   - 使用 `k_auth` + 12B Nonce `['P','R','O','F', 0,0,0,0,0,0,0, role_byte]`（`Host = 0x01`、`Device = 0x02`）+ `AAD = th1` 进行 ChaCha20-Poly1305 加密；
+   - 双方解密并校验 Ed25519 签名；若 `FirstPairPin` 解密或验签失败且配置了 `PinAttemptGuard`，通知 `PinAttemptGuard`（连续 5 次失败立即作废当前 PIN 并触发 30 秒冷却期）。
 4. **会话密钥派生**：
    - `th2 = SHA-256(th1 || dev_ed25519_pub || host_ed25519_pub)`；
-   - `HKDF-SHA256(salt = th2, ikm = shared, info = "DeskMate-LAN-v2-SessionKeys")` 派生 100 字节：
-     - `[0..31]`：`k_tcp_h2c`（Host -> Device 控制/数据密钥）
-     - `[32..63]`：`k_tcp_c2h`（Device -> Host 控制/数据密钥）
-     - `[64..95]`：`k_udp_video`（UDP 视频分片加密密钥）
-     - `[96..99]`：`session_nonce`（uint32_le，若为 0 则置为 1）。
+   - 通过 4 次独立域分隔 `HKDF-SHA256(salt = th2, ikm = shared, info = ...)` 分别派生：
+     - `k_tcp_h2c`（32B）：`info = "deskmate-v2-tcp-h2c"`（Host -> Device 控制/数据密钥）
+     - `k_tcp_c2h`（32B）：`info = "deskmate-v2-tcp-c2h"`（Device -> Host 控制/数据密钥）
+     - `k_udp_video`（32B）：`info = "deskmate-v2-udp-video"`（UDP 视频分片加密密钥）
+     - `session_nonce`（4B LE）：`info = "deskmate-v2-session-nonce"`（按 `uint32_le` 解析，若为 `0` 则置为 `1`）。
+   - 待本端末帧发送缓冲完全刷空后正式进入 `Completed` 状态，防止残余握手字节与后续 `EncryptedByteIo` 密文粘连。
 
 ### 4.3 模式 B：已信任 1-RTT 重连（`TrustedReconnect`）
 
-1. Device -> Host 发送 `ReconnectHello (0x03)`：`[u8 ver=2][32B dev_eph_pub][32B dev_nonce][32B dev_ed_pub][64B sig][u8 platform][u16_le name_len][name]`，其中 `sig` 签名为 `"DeskMate-LAN-v2-ReconnectHello" || dev_eph_pub || dev_nonce || dev_ed_pub`。
-2. Host 通过 `trust_verifier(dev_ed_pub)` 核验对端是否在信任列表中并校验 Ed25519 签名；通过后计算 `th = SHA-256("DeskMate-LAN-v2-Reconnect" || dev_eph_pub || dev_nonce || dev_ed_pub || host_eph_pub || host_nonce || host_ed_pub)`。
-3. Host -> Device 回复 `ReconnectAck (0x04)`：`[u8 ver=2][32B host_eph_pub][32B host_nonce][32B host_ed_pub][64B sig(th)][u8 platform][u16_le name_len][name]`。
-4. Device 核验 `trust_verifier(host_ed_pub)` 与签名，双方以 `HKDF-SHA256(salt = th, ikm = shared, info = "DeskMate-LAN-v2-SessionKeys")` 派生独立会话密钥，1-RTT 完成建连。
+1. Device -> Host 发送 `ReconnectHello (0x03)`：`[u8 ver=2][32B client_eph_pub][32B client_nonce][32B client_ed25519_pub][64B client_sig][u8 platform][u8 name_len (<= 128)][name_utf8]`，其中 `client_sig` 签名输入为 `"DeskMate-LAN-v2-Reconnect-C" || client_eph_pub || client_nonce`。
+2. Host 通过 `trust_verifier(client_ed25519_pub)` 核验对端是否在信任列表中并校验 `client_sig`，通过后执行 X25519 密钥交换得到 `shared`。
+3. Host -> Device 回复 `ReconnectAck (0x04)`：`[u8 ver=2][32B host_eph_pub][32B host_nonce][32B host_ed25519_pub][64B host_sig][u8 platform][u8 name_len (<= 128)][name_utf8]`，其中 `host_sig` 签名输入为 `"DeskMate-LAN-v2-Reconnect-H" || client_eph_pub || client_nonce || host_eph_pub || host_nonce || client_ed25519_pub`。
+4. Device 核验 `trust_verifier(host_ed25519_pub)` 与 `host_sig` 并计算 `shared`。双方计算会话转录哈希 `th = SHA-256("DeskMate-LAN-v2-Reconnect" || client_eph_pub || client_nonce || host_eph_pub || host_nonce || client_ed25519_pub || host_ed25519_pub)`，随后同 §4.2 通过 4 次独立 `HKDF-SHA256(salt = th, ikm = shared, info = ...)` 分别派生 `k_tcp_h2c`、`k_tcp_c2h`、`k_udp_video` 与 `session_nonce`，待末帧发送缓冲全部刷空后进入 `Completed` 状态，1-RTT 完成建连。
 
 ### 4.4 `EncryptedByteIo` 记录帧格式
 

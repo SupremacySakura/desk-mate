@@ -165,6 +165,7 @@ class LanHandshake {
     WaitPeerProof,
     WaitReconnectHello,
     WaitReconnectAck,
+    FlushFinalTx,
     Done,
   };
 
@@ -207,6 +208,7 @@ class LanHandshake {
   std::size_t tx_offset_{0};
   std::vector<std::uint8_t> rx_buf_;
 
+  std::optional<LanSessionKeys> pending_result_;
   std::optional<LanSessionKeys> result_;
 };
 

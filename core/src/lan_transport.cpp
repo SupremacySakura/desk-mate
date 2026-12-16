@@ -233,6 +233,7 @@ void LanHandshake::fail(LanHandshakeError err) noexcept {
   tx_buf_.clear();
   tx_offset_ = 0;
   rx_buf_.clear();
+  pending_result_.reset();
 }
 
 bool LanHandshake::queue_frame(std::uint8_t msg_type,
@@ -443,7 +444,17 @@ void LanHandshake::derive_session_keys(
     keys.session_nonce = 1;
   }
   keys.peer = std::move(peer);
-  result_ = std::move(keys);
+  pending_result_ = std::move(keys);
+  if (!flush_tx()) {
+    return;
+  }
+  if (tx_offset_ < tx_buf_.size()) {
+    state_ = LanHandshakeState::InProgress;
+    step_ = Step::FlushFinalTx;
+    return;
+  }
+  result_ = std::move(pending_result_);
+  pending_result_.reset();
   state_ = LanHandshakeState::Completed;
   step_ = Step::Done;
 }
@@ -667,8 +678,6 @@ void LanHandshake::handle_reconnect_hello(std::span<const std::uint8_t> body) {
   peer.platform = peer_platform;
 
   derive_session_keys(shared_secret_, th, std::move(peer));
-  // Flush the queued ReconnectAck before returning.
-  (void)flush_tx();
 }
 
 void LanHandshake::handle_reconnect_ack(std::span<const std::uint8_t> body) {
@@ -724,19 +733,27 @@ void LanHandshake::handle_reconnect_ack(std::span<const std::uint8_t> body) {
 
 void LanHandshake::pump() {
   if (state_ == LanHandshakeState::Idle ||
-      state_ == LanHandshakeState::Failed) {
+      state_ == LanHandshakeState::Failed ||
+      state_ == LanHandshakeState::Completed) {
     return;
   }
   if (!flush_tx()) {
     return;
   }
-  if (state_ == LanHandshakeState::Completed) {
+  if (step_ == Step::FlushFinalTx) {
+    if (tx_offset_ == tx_buf_.size()) {
+      result_ = std::move(pending_result_);
+      pending_result_.reset();
+      state_ = LanHandshakeState::Completed;
+      step_ = Step::Done;
+    }
     return;
   }
 
   std::uint8_t msg_type = 0;
   std::vector<std::uint8_t> body;
   while (state_ == LanHandshakeState::InProgress &&
+         step_ != Step::FlushFinalTx &&
          read_next_frame(msg_type, body)) {
     switch (step_) {
       case Step::WaitPeerHello:
@@ -767,14 +784,18 @@ void LanHandshake::pump() {
         }
         handle_reconnect_ack(body);
         break;
+      case Step::FlushFinalTx:
       case Step::Idle:
       case Step::Done:
         return;
     }
-    if (state_ != LanHandshakeState::Failed) {
-      if (!flush_tx()) {
-        return;
-      }
+    if (state_ == LanHandshakeState::Failed ||
+        state_ == LanHandshakeState::Completed ||
+        step_ == Step::FlushFinalTx) {
+      return;
+    }
+    if (!flush_tx()) {
+      return;
     }
   }
 }
@@ -898,8 +919,9 @@ deskmate::protocol::IoResult EncryptedByteIo::read(
   }
   if (tx_offset_ < tx_buf_.size()) {
     const auto st = flush_tx();
-    if (st == deskmate::protocol::IoStatus::Error) {
-      return {deskmate::protocol::IoStatus::Error, 0};
+    if (st == deskmate::protocol::IoStatus::Error ||
+        st == deskmate::protocol::IoStatus::Closed) {
+      return {st, 0};
     }
   }
   if (destination.empty()) {

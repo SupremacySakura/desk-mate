@@ -916,12 +916,33 @@ void test_rs_fec_and_policy() {
   // Keyframe Auto: >= 25% and >= 2.
   CHECK_EQ(LanFecPolicy::compute_parity_shards(4, true, 0, LanFecMode::Auto), 2);
   CHECK_EQ(LanFecPolicy::compute_parity_shards(20, true, 0, LanFecMode::Auto), 5);
-  // High mode: P=30% (>=2), I=40% (>=3).
+  // High mode: P=30% (>=2), I=40% (>=3) across k = 1, 10, 20, 200.
+  CHECK_EQ(LanFecPolicy::compute_parity_shards(1, false, 0, LanFecMode::High), 2);
+  CHECK_EQ(LanFecPolicy::compute_parity_shards(1, true, 0, LanFecMode::High), 3);
   CHECK_EQ(LanFecPolicy::compute_parity_shards(10, false, 0, LanFecMode::High), 3);
   CHECK_EQ(LanFecPolicy::compute_parity_shards(10, true, 0, LanFecMode::High), 4);
-  // Truncation to 255 - k.
+  CHECK_EQ(LanFecPolicy::compute_parity_shards(20, false, 0, LanFecMode::High), 6);
+  CHECK_EQ(LanFecPolicy::compute_parity_shards(20, true, 0, LanFecMode::High), 8);
+  // Truncation to min(55, 255 - k).
+  CHECK_EQ(LanFecPolicy::compute_parity_shards(200, false, 0, LanFecMode::High),
+           55);
   CHECK_EQ(LanFecPolicy::compute_parity_shards(200, true, 50000, LanFecMode::High),
            55);
+  // High mode parity must be >= Auto mode parity at every loss rate.
+  for (std::uint8_t k : {std::uint8_t{1}, std::uint8_t{10}, std::uint8_t{20},
+                         std::uint8_t{200}}) {
+    for (std::uint32_t loss : {0U, 5000U, 10000U, 30000U, 50000U, 100000U}) {
+      for (bool is_kf : {false, true}) {
+        const auto high_m = LanFecPolicy::compute_parity_shards(
+            k, is_kf, loss, LanFecMode::High);
+        const auto auto_m = LanFecPolicy::compute_parity_shards(
+            k, is_kf, loss, LanFecMode::Auto);
+        CHECK(high_m >= auto_m);
+        CHECK(static_cast<std::size_t>(k) + high_m <= kMaxFecTotalShards);
+        CHECK(high_m <= kMaxLanFecParityShards);
+      }
+    }
+  }
 
   // Systematic Cauchy encode + fast path + multi-shard recovery.
   const std::size_t k = 12;
@@ -1259,6 +1280,289 @@ void test_protocol_0x1b_0x1c_and_arbiter() {
   CHECK_EQ(arb.active_transport(dev), TransportKind::Lan);
 }
 
+// Deterministic restricted ByteIo that writes strictly 1..3 bytes per allowed
+// call and alternates returning WouldBlock on every other write().
+class TrickleWouldBlockIo final : public ByteIo {
+ public:
+  explicit TrickleWouldBlockIo(ByteIo& inner, bool throttle_writes = true)
+      : inner_(inner), throttle_writes_(throttle_writes) {}
+
+  void set_throttle_writes(bool enabled) { throttle_writes_ = enabled; }
+  void set_track_reads(bool enabled) { track_reads_ = enabled; }
+  [[nodiscard]] std::size_t tracked_read_calls() const {
+    return tracked_read_calls_;
+  }
+  [[nodiscard]] std::size_t total_written() const { return total_written_; }
+
+  IoResult read(std::span<std::uint8_t> dst) override {
+    if (track_reads_) {
+      ++tracked_read_calls_;
+    }
+    return inner_.read(dst);
+  }
+
+  IoResult write(std::span<const std::uint8_t> src) override {
+    if (src.empty()) {
+      return {IoStatus::Ok, 0};
+    }
+    if (!throttle_writes_) {
+      const auto res = inner_.write(src);
+      if (res.status == IoStatus::Ok) {
+        total_written_ += res.bytes;
+      }
+      return res;
+    }
+    ++write_call_index_;
+    if ((write_call_index_ % 2U) == 0U) {
+      return {IoStatus::WouldBlock, 0};
+    }
+    // Cycle deterministic chunk sizes 1, 2, 3 bytes.
+    const std::size_t chunk = ((write_call_index_ / 2U) % 3U) + 1U;
+    const std::size_t n = std::min(chunk, src.size());
+    const auto res = inner_.write(src.first(n));
+    if (res.status == IoStatus::Ok) {
+      total_written_ += res.bytes;
+    }
+    return res;
+  }
+
+  void cancel() override { inner_.cancel(); }
+
+ private:
+  ByteIo& inner_;
+  bool throttle_writes_{true};
+  bool track_reads_{false};
+  std::size_t tracked_read_calls_{0};
+  std::size_t write_call_index_{0};
+  std::size_t total_written_{0};
+};
+
+void test_handshake_final_flush_and_no_steal_read() {
+  const auto host_kb = make_keys(0x33);
+  const auto dev_kb = make_keys(0x88);
+
+  // 1) Mode A (FirstPairPin): host's final PairProof is throttled to 1..3B
+  //    with alternating WouldBlock while device's PairProof arrives first.
+  {
+    MemoryPipe pipe;
+    auto raw_h = pipe.end_a();
+    auto raw_d = pipe.end_b();
+    TrickleWouldBlockIo host_io(raw_h, true);
+    TrickleWouldBlockIo dev_io(raw_d, false);
+
+    LanHandshakeConfig hc;
+    hc.role = LanHandshakeRole::Host;
+    hc.mode = LanHandshakeMode::FirstPairPin;
+    hc.ed25519_seed = host_kb.ed_seed;
+    hc.ed25519_public = host_kb.ed_pub;
+    hc.ephemeral_x25519_private = host_kb.x_priv;
+    hc.random_nonce = host_kb.nonce;
+    hc.device_name = "HostMac";
+    hc.platform = ClientPlatform::MacOS;
+    hc.pin = "654321";
+    hc.pbkdf2_iterations = 200;
+
+    LanHandshakeConfig dc;
+    dc.role = LanHandshakeRole::Device;
+    dc.mode = LanHandshakeMode::FirstPairPin;
+    dc.ed25519_seed = dev_kb.ed_seed;
+    dc.ed25519_public = dev_kb.ed_pub;
+    dc.ephemeral_x25519_private = dev_kb.x_priv;
+    dc.random_nonce = dev_kb.nonce;
+    dc.device_name = "TabPro";
+    dc.platform = ClientPlatform::HarmonyOS;
+    dc.pin = "654321";
+    dc.pbkdf2_iterations = 200;
+
+    LanHandshake h(host_io, hc);
+    LanHandshake d(dev_io, dc);
+    h.start();
+    d.start();
+
+    // Device sends PairHello (69 bytes), Host receives it and queues
+    // Host PairHello (69B) + Host PairProof (124B). Pump until Device has
+    // received Host PairHello and sent its PairProof, while Host still has
+    // un-flushed PairProof bytes.
+    d.pump();
+    bool host_saw_dev_proof_while_flushing = false;
+    int flush_in_progress_pumps = 0;
+    for (int step = 0; step < 500; ++step) {
+      h.pump();
+      d.pump();
+      if (dev_io.total_written() > 69U && pipe.b_to_a.empty() &&
+          h.state() == LanHandshakeState::InProgress) {
+        host_saw_dev_proof_while_flushing = true;
+        host_io.set_track_reads(true);
+        CHECK(!h.session_keys().has_value());
+        ++flush_in_progress_pumps;
+      }
+      if (h.state() == LanHandshakeState::Completed &&
+          d.state() == LanHandshakeState::Completed) {
+        break;
+      }
+    }
+    CHECK(host_saw_dev_proof_while_flushing);
+    CHECK(flush_in_progress_pumps > 5);
+    // During FlushFinalTx, host must NEVER call io.read().
+    CHECK_EQ(host_io.tracked_read_calls(), 0U);
+    CHECK_EQ(h.state(), LanHandshakeState::Completed);
+    CHECK_EQ(d.state(), LanHandshakeState::Completed);
+    CHECK(h.session_keys().has_value());
+    CHECK(d.session_keys().has_value());
+    CHECK(h.session_keys()->k_tcp_c2h == d.session_keys()->k_tcp_c2h);
+
+    // Immediately send first EncryptedByteIo ciphertext record from Device;
+    // extra pump() on completed LanHandshake must not steal any bytes.
+    const auto& dkeys = *d.session_keys();
+    const auto& hkeys = *h.session_keys();
+    EncryptedByteIo enc_d(raw_d, dkeys.k_tcp_c2h, dkeys.k_tcp_h2c,
+                          dkeys.session_nonce);
+    EncryptedByteIo enc_h(raw_h, hkeys.k_tcp_h2c, hkeys.k_tcp_c2h,
+                          hkeys.session_nonce);
+    const auto msg = as_bytes("mode-a-first-encrypted-record");
+    const auto wr = enc_d.write(msg);
+    CHECK_EQ(wr.status, IoStatus::Ok);
+    CHECK_EQ(wr.bytes, msg.size());
+    h.pump();  // must be a no-op
+
+    std::array<std::uint8_t, 64> out{};
+    const auto rd = enc_h.read(out);
+    CHECK_EQ(rd.status, IoStatus::Ok);
+    CHECK_EQ(rd.bytes, msg.size());
+    CHECK(std::equal(out.begin(), out.begin() + rd.bytes, msg.begin(),
+                     msg.end()));
+  }
+
+  // 2) Mode B (TrustedReconnect): host's ReconnectAck is throttled to 1..3B
+  //    with alternating WouldBlock. Verify InProgress + empty session_keys
+  //    until all ReconnectAck bytes are flushed, zero read() calls during
+  //    FlushFinalTx, and clean decryption of Device's immediate ciphertext.
+  {
+    MemoryPipe pipe;
+    auto raw_h = pipe.end_a();
+    auto raw_d = pipe.end_b();
+    TrickleWouldBlockIo host_io(raw_h, true);
+    TrickleWouldBlockIo dev_io(raw_d, false);
+
+    LanHandshakeConfig hc;
+    hc.role = LanHandshakeRole::Host;
+    hc.mode = LanHandshakeMode::TrustedReconnect;
+    hc.ed25519_seed = host_kb.ed_seed;
+    hc.ed25519_public = host_kb.ed_pub;
+    hc.ephemeral_x25519_private = host_kb.x_priv;
+    hc.random_nonce = host_kb.nonce;
+    hc.device_name = "HostMac";
+    hc.platform = ClientPlatform::MacOS;
+    hc.trust_verifier =
+        [&](std::span<const std::uint8_t, kEd25519PublicKeySize> pub) {
+          return std::equal(pub.begin(), pub.end(), dev_kb.ed_pub.begin());
+        };
+
+    LanHandshakeConfig dc;
+    dc.role = LanHandshakeRole::Device;
+    dc.mode = LanHandshakeMode::TrustedReconnect;
+    dc.ed25519_seed = dev_kb.ed_seed;
+    dc.ed25519_public = dev_kb.ed_pub;
+    dc.ephemeral_x25519_private = dev_kb.x_priv;
+    dc.random_nonce = dev_kb.nonce;
+    dc.device_name = "TabPro";
+    dc.platform = ClientPlatform::HarmonyOS;
+    dc.trust_verifier =
+        [&](std::span<const std::uint8_t, kEd25519PublicKeySize> pub) {
+          return std::equal(pub.begin(), pub.end(), host_kb.ed_pub.begin());
+        };
+
+    LanHandshake h(host_io, hc);
+    LanHandshake d(dev_io, dc);
+    h.start();
+    d.start();
+
+    // Device flushes ReconnectHello in one go.
+    d.pump();
+    CHECK(!pipe.b_to_a.empty());
+
+    // Host reads ReconnectHello, queues ReconnectAck, and begins trickling.
+    h.pump();
+    CHECK(pipe.b_to_a.empty());
+    CHECK_EQ(h.state(), LanHandshakeState::InProgress);
+    CHECK(!h.session_keys().has_value());
+
+    // ReconnectAck wire size = 2 (len) + 1 (type) + 163 + 7 ("HostMac") = 173B.
+    constexpr std::size_t kExpectedAckBytes = 173U;
+    CHECK(host_io.total_written() < kExpectedAckBytes);
+
+    // Verify zero read() calls while flushing ReconnectAck.
+    host_io.set_track_reads(true);
+    int in_progress_steps = 0;
+    for (int step = 0; step < 500 && h.state() != LanHandshakeState::Completed;
+         ++step) {
+      if (host_io.total_written() < kExpectedAckBytes) {
+        CHECK_EQ(h.state(), LanHandshakeState::InProgress);
+        CHECK(!h.session_keys().has_value());
+        ++in_progress_steps;
+      }
+      h.pump();
+      d.pump();
+    }
+    CHECK(in_progress_steps > 20);
+    CHECK_EQ(host_io.total_written(), kExpectedAckBytes);
+    CHECK_EQ(host_io.tracked_read_calls(), 0U);
+    CHECK_EQ(h.state(), LanHandshakeState::Completed);
+    CHECK(h.session_keys().has_value());
+
+    // Device finishes reading ReconnectAck and immediately writes first
+    // EncryptedByteIo ciphertext record.
+    d.pump();
+    CHECK_EQ(d.state(), LanHandshakeState::Completed);
+    CHECK(d.session_keys().has_value());
+
+    const auto& dkeys = *d.session_keys();
+    const auto& hkeys = *h.session_keys();
+    EncryptedByteIo enc_d(raw_d, dkeys.k_tcp_c2h, dkeys.k_tcp_h2c,
+                          dkeys.session_nonce);
+    EncryptedByteIo enc_h(raw_h, hkeys.k_tcp_h2c, hkeys.k_tcp_c2h,
+                          hkeys.session_nonce);
+
+    const auto msg = as_bytes("mode-b-first-encrypted-record");
+    const auto wr = enc_d.write(msg);
+    CHECK_EQ(wr.status, IoStatus::Ok);
+    CHECK_EQ(wr.bytes, msg.size());
+
+    // Verify EncryptedByteIo decrypts the immediate post-handshake record.
+    std::array<std::uint8_t, 64> out{};
+    const auto rd = enc_h.read(out);
+    CHECK_EQ(rd.status, IoStatus::Ok);
+    CHECK_EQ(rd.bytes, msg.size());
+    CHECK(std::equal(out.begin(), out.begin() + rd.bytes, msg.begin(),
+                     msg.end()));
+  }
+
+  // 3) EncryptedByteIo::read() returns Closed immediately if flush_tx() hits Closed.
+  {
+    MemoryPipe pipe;
+    auto raw_a = pipe.end_a();
+    TrickleWouldBlockIo throttled(raw_a, true);
+    std::array<std::uint8_t, 32> k1{};
+    std::array<std::uint8_t, 32> k2{};
+    k1.fill(0x11);
+    k2.fill(0x22);
+    EncryptedByteIo enc(throttled, k1, k2, 42U);
+
+    const auto msg = as_bytes("pending-tx-before-close");
+    const auto wr = enc.write(msg);
+    CHECK_EQ(wr.status, IoStatus::Ok);
+    CHECK(enc.has_pending_tx());
+
+    throttled.set_throttle_writes(false);
+    pipe.closed = true;
+    std::array<std::uint8_t, 16> dst{};
+    const auto rd = enc.read(dst);
+    CHECK_EQ(rd.status, IoStatus::Closed);
+    CHECK_EQ(rd.bytes, 0U);
+    CHECK(enc.failed());
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1273,6 +1577,8 @@ int main() {
       {"ed25519_rfc8032", test_ed25519_rfc8032},
       {"lan_policy_and_qr_uri", test_lan_policy_and_qr_uri},
       {"handshake_and_pin_guard", test_handshake_and_pin_guard},
+      {"handshake_final_flush_and_no_steal_read",
+       test_handshake_final_flush_and_no_steal_read},
       {"encrypted_byte_io_and_full_session",
        test_encrypted_byte_io_and_full_session},
       {"rs_fec_and_policy", test_rs_fec_and_policy},
