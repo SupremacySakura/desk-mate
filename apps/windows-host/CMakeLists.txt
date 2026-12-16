@@ -10,6 +10,7 @@ add_library(deskmate_windows_link STATIC
     src/host_state.cpp
     src/libusb_aoa.cpp
     src/libusb_transport.cpp
+    src/multi_finger_gesture.cpp
     src/usb_onboarding.cpp
     src/virtual_display.cpp
 )

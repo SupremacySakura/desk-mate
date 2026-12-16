@@ -731,9 +731,11 @@ struct Index {
     }
     const tuningKeycode: number = this.encodeDisplayTrackpadTuningKeycode();
     const nowMs: number = Date.now();
-    if (!cancel && points.length >= 2 && this.hostSupportsCanvasNativeTouch
+    if (!cancel && points.length === 2 && this.hostSupportsCanvasNativeTouch
       && this.displayGestureRecognizer.isDisplayShortcutGateOpen(nowMs)) {
       this.displayCanvasTouchActive = true;
+    } else if (!cancel && points.length >= 3) {
+      this.displayCanvasTouchActive = false;
     }
     const attachCanvasTouch: boolean = this.hostSupportsCanvasNativeTouch && this.displayCanvasTouchActive;
     const queue: Array<QueuedDisplayTouch> = [];

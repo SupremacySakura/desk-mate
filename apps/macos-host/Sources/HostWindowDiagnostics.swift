@@ -138,7 +138,7 @@ extension HostWindow {
         window_snapback: \(state.windowSnapbackEnabled)
         position: \(state.position.shortLabel)
         video: \(state.video) (enabled=\(state.videoEnabled))
-        input: \(state.input) (enabled=\(state.inputEnabled), mode=\(state.touchInputMode.displayName), backend=\(state.touchCapability.activeBackendLabel), events=\(state.inputEventCount))
+        input: \(state.input) (enabled=\(state.inputEnabled), mode=\(state.touchInputMode.displayName), multiFinger=\(state.multiFingerGestureMode.rawValue), backend=\(state.touchCapability.activeBackendLabel), events=\(state.inputEventCount))
         permissions: screen=\(state.screenPermission), accessibility=\(state.inputPermission)
         stream: \(state.streamSummary.isEmpty ? "none" : state.streamSummary)
         """

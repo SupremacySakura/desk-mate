@@ -473,6 +473,35 @@ void HostController::set_touch_input_mode(TouchInputMode mode) {
   }
 }
 
+void HostController::set_multi_finger_gesture_mode(
+    MultiFingerGestureMode mode) {
+  std::lock_guard lock(mutex_);
+  multi_finger_gesture_mode_ = mode;
+  store_.prefs().multi_finger_gesture_mode = mode;
+  store_.save();
+  for (auto& [id, ch] : channels_) {
+    (void)id;
+    if (ch->injector != nullptr) {
+      std::lock_guard ilock(ch->injector_mutex);
+      ch->injector->set_multi_finger_gesture_mode(mode);
+    }
+  }
+}
+
+void HostController::set_game_touch_multi_finger_gestures(bool enabled) {
+  std::lock_guard lock(mutex_);
+  game_touch_multi_finger_gestures_ = enabled;
+  store_.prefs().game_touch_multi_finger_gestures = enabled;
+  store_.save();
+  for (auto& [id, ch] : channels_) {
+    (void)id;
+    if (ch->injector != nullptr) {
+      std::lock_guard ilock(ch->injector_mutex);
+      ch->injector->set_game_touch_multi_finger_gestures(enabled);
+    }
+  }
+}
+
 void HostController::set_auto_virtual_display(bool enabled) {
   {
     std::lock_guard lock(mutex_);

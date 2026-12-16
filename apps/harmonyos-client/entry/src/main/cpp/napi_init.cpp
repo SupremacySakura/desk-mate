@@ -390,7 +390,8 @@ void DispatchTouchEvent(OH_NativeXComponent *component, void *window)
                                      ClampUnit(pt.y * inv_h)};
                 }
             }
-            if (event.type == OH_NATIVEXCOMPONENT_UP ||
+            if ((raw_count > 0 && event.type == OH_NATIVEXCOMPONENT_DOWN) ||
+                event.type == OH_NATIVEXCOMPONENT_UP ||
                 event.type == OH_NATIVEXCOMPONENT_MOVE) {
                 for (const auto &entry : g_touch_tracker.slots) {
                     if (!present_ids.contains(entry.first) &&

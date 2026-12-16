@@ -1390,7 +1390,13 @@ InputInjector::InputInjector(InjectorTarget target, TouchInputSink* custom_sink,
     owned_sink_ = make_win32_touch_sink();
     sink_ = owned_sink_.get();
   }
+  MultiFingerGestureConfig router_cfg{};
+  router_cfg.mode = multi_finger_gesture_mode_;
+  router_cfg.use_physical_mm = false;
+  router_cfg.invert_horizontal_desktop_swipe = true;
+  multi_finger_router_.set_config(router_cfg);
   trackpad_ = std::make_unique<TrackpadEngine>(sink_);
+  trackpad_->set_multi_finger_gesture_mode(multi_finger_gesture_mode_);
 }
 
 InputInjector::~InputInjector() = default;
@@ -1435,6 +1441,22 @@ void InputInjector::set_mode(TouchInputMode mode) {
   }
   reset();
   mode_ = mode;
+}
+
+void InputInjector::set_multi_finger_gesture_mode(
+    MultiFingerGestureMode mode) {
+  if (mode == multi_finger_gesture_mode_) {
+    return;
+  }
+  multi_finger_gesture_mode_ = mode;
+  multi_finger_router_.set_mode(mode);
+  if (trackpad_ != nullptr) {
+    trackpad_->set_multi_finger_gesture_mode(mode);
+  }
+}
+
+void InputInjector::set_game_touch_multi_finger_gestures(bool enabled) {
+  game_touch_multi_finger_gestures_ = enabled;
 }
 
 void InputInjector::set_drawing_tablet_mode(bool enabled) {
@@ -1638,8 +1660,8 @@ void InputInjector::reset_touch_state_only(bool release_keys) {
   two_finger_locked_pinch_ = false;
   two_finger_did_scroll_ = false;
   multi_swipe_active_ = false;
-  multi_swipe_finger_count_ = 0;
-  multi_swipe_triggered_ = false;
+  multi_finger_dragging_ = false;
+  multi_finger_router_.reset();
   scroll_rem_x_ = 0.0;
   scroll_rem_y_ = 0.0;
   native_touch_active_ = false;
@@ -2163,6 +2185,44 @@ bool InputInjector::evaluate_frame(double now) {
   switch (mode_) {
     case TouchInputMode::NativeTouch:
       if (sink_->native_touch_available()) {
+        const int count = static_cast<int>(contacts_.size());
+        if (count == 0) {
+          if (multi_swipe_active_ || gesture_cooldown_until_zero_) {
+            end_multi_finger_drag_if_active();
+            reset_gesture_tracking_only();
+            if (native_touch_active_) {
+              sink_->reset_native_touch();
+              native_touch_active_ = false;
+            }
+            return true;
+          }
+          if (native_touch_active_) {
+            if (dispatch_native_touch()) {
+              return true;
+            }
+            sink_->reset_native_touch();
+            native_touch_active_ = false;
+          }
+          return evaluate_compatible_gestures(now);
+        }
+        if (gesture_cooldown_until_zero_) {
+          return true;
+        }
+        if (count >= 3 &&
+            multi_finger_router_.should_intercept_native_touch(count)) {
+          if (native_touch_active_) {
+            sink_->reset_native_touch();
+            native_touch_active_ = false;
+          }
+          return handle_multi_finger_swipe(count, now);
+        }
+        if (multi_swipe_active_) {
+          (void)multi_finger_router_.end_or_drop(count);
+          end_multi_finger_drag_if_active();
+          multi_swipe_active_ = false;
+          gesture_cooldown_until_zero_ = true;
+          return true;
+        }
         if (dispatch_native_touch()) {
           return true;
         }
@@ -2369,7 +2429,7 @@ bool InputInjector::evaluate_relative_trackpad(double now) {
     has_pending_single_ = false;
     two_finger_active_ = false;
     two_finger_locked_pinch_ = false;
-    return handle_multi_finger_swipe(count);
+    return handle_multi_finger_swipe(count, now);
   }
 
   if (count == 2) {
@@ -2517,7 +2577,7 @@ bool InputInjector::evaluate_compatible_gestures(double now) {
     has_pending_single_ = false;
     two_finger_active_ = false;
     two_finger_locked_pinch_ = false;
-    return handle_multi_finger_swipe(count);
+    return handle_multi_finger_swipe(count, now);
   }
 
   if (count == 2) {
@@ -2693,7 +2753,22 @@ bool InputInjector::handle_two_finger_frame(bool use_trackpad_cursor,
   return true;
 }
 
-bool InputInjector::handle_multi_finger_swipe(int count) {
+void InputInjector::end_multi_finger_drag_if_active() {
+  if (!multi_finger_dragging_) {
+    return;
+  }
+  multi_finger_dragging_ = false;
+  if (sink_ != nullptr) {
+    const int x =
+        has_last_cursor_ ? last_cursor_x_ : target_.left + target_.width / 2;
+    const int y =
+        has_last_cursor_ ? last_cursor_y_ : target_.top + target_.height / 2;
+    sink_->post_mouse(MouseActionKind::LeftUp, x, y);
+  }
+  primary_down_ = false;
+}
+
+bool InputInjector::handle_multi_finger_swipe(int count, double now) {
   if (count < 3 || contacts_.empty()) {
     return false;
   }
@@ -2706,41 +2781,58 @@ bool InputInjector::handle_multi_finger_swipe(int count) {
   }
   const float cx = sum_x / static_cast<float>(contacts_.size());
   const float cy = sum_y / static_cast<float>(contacts_.size());
+  multi_swipe_active_ = true;
 
-  if (!multi_swipe_active_ || multi_swipe_finger_count_ != count) {
-    multi_swipe_active_ = true;
-    multi_swipe_finger_count_ = count;
-    multi_swipe_start_cx_ = cx;
-    multi_swipe_start_cy_ = cy;
-    return true;
+  const MultiFingerFrameResult res = multi_finger_router_.update(
+      count, cx, cy, static_cast<double>(target_.width),
+      static_cast<double>(target_.height), now, drawing_tablet_mode_);
+  switch (res.action) {
+    case MultiFingerActionKind::None:
+    case MultiFingerActionKind::CooldownOnly:
+      break;
+    case MultiFingerActionKind::TriggerShortcut:
+      sink_->post_shortcut(res.shortcut);
+      break;
+    case MultiFingerActionKind::TriggerAltTab:
+      break;
+    case MultiFingerActionKind::ThreeFingerDragBegin: {
+      int px = 0;
+      int py = 0;
+      map_point(cx, cy, px, py);
+      last_cursor_x_ = px;
+      last_cursor_y_ = py;
+      has_last_cursor_ = true;
+      sink_->warp_cursor(px, py);
+      sink_->post_mouse(MouseActionKind::LeftDown, px, py);
+      multi_finger_dragging_ = true;
+      primary_down_ = true;
+      break;
+    }
+    case MultiFingerActionKind::ThreeFingerDragMove:
+      if (multi_finger_dragging_) {
+        int px = 0;
+        int py = 0;
+        map_point(cx, cy, px, py);
+        last_cursor_x_ = px;
+        last_cursor_y_ = py;
+        has_last_cursor_ = true;
+        sink_->post_mouse(MouseActionKind::LeftDrag, px, py);
+      }
+      break;
+    case MultiFingerActionKind::ThreeFingerDragEnd:
+      end_multi_finger_drag_if_active();
+      break;
   }
-  if (multi_swipe_triggered_) {
-    return true;
-  }
-
-  const float dx = cx - multi_swipe_start_cx_;
-  const float dy = cy - multi_swipe_start_cy_;
-  const float abs_x = std::abs(dx);
-  const float abs_y = std::abs(dy);
-  constexpr float kThreshold = 0.055F;
-
-  if (abs_x >= kThreshold && abs_x >= abs_y * 1.2F) {
-    sink_->post_shortcut(dx < 0.0F ? ShortcutKey::NextDesktop
-                                   : ShortcutKey::PrevDesktop);
-    multi_swipe_triggered_ = true;
-    gesture_cooldown_until_zero_ = true;
-  } else if (abs_y >= kThreshold && abs_y >= abs_x * 1.2F) {
-    sink_->post_shortcut(dy < 0.0F ? ShortcutKey::TaskView
-                                   : ShortcutKey::ShowDesktop);
-    multi_swipe_triggered_ = true;
+  if (res.entered_cooldown) {
     gesture_cooldown_until_zero_ = true;
   }
   return true;
 }
 
 bool InputInjector::evaluate_single_touch_only(double now) {
-  (void)now;
-  if (contacts_.empty()) {
+  const int count = static_cast<int>(contacts_.size());
+  if (count == 0) {
+    end_multi_finger_drag_if_active();
     if (single_dragging_) {
       const int x =
           has_last_cursor_ ? last_cursor_x_ : target_.left + target_.width / 2;
@@ -2750,12 +2842,29 @@ bool InputInjector::evaluate_single_touch_only(double now) {
       single_dragging_ = false;
       primary_down_ = false;
     }
-    primary_id_ = -1;
-    gesture_cooldown_until_zero_ = false;
-    max_fingers_in_gesture_ = 0;
+    reset_gesture_tracking_only();
     return true;
   }
   if (gesture_cooldown_until_zero_) {
+    return true;
+  }
+  if (count >= 3) {
+    if (single_dragging_) {
+      const int x =
+          has_last_cursor_ ? last_cursor_x_ : target_.left + target_.width / 2;
+      const int y =
+          has_last_cursor_ ? last_cursor_y_ : target_.top + target_.height / 2;
+      sink_->post_mouse(MouseActionKind::LeftUp, x, y);
+      single_dragging_ = false;
+      primary_down_ = false;
+    }
+    return handle_multi_finger_swipe(count, now);
+  }
+  if (multi_swipe_active_) {
+    (void)multi_finger_router_.end_or_drop(count);
+    end_multi_finger_drag_if_active();
+    multi_swipe_active_ = false;
+    gesture_cooldown_until_zero_ = true;
     return true;
   }
   if (primary_id_ < 0) {
@@ -2865,9 +2974,12 @@ bool InputInjector::evaluate_game_touch(double now) {
       primary_down_ = false;
     }
     two_finger_active_ = false;
+    if (game_touch_multi_finger_gestures_ && !gesture_cooldown_until_zero_) {
+      return handle_multi_finger_swipe(count, now);
+    }
     gesture_cooldown_until_zero_ = true;
-    // Never emit 3/4-finger OS shortcuts in game mode so players are not
-    // switched out to desktop mid-game.
+    // By default never emit 3/4-finger OS shortcuts in game mode so players
+    // are not switched out to desktop mid-game.
     return true;
   }
 
@@ -3077,8 +3189,8 @@ void InputInjector::reset_gesture_tracking_only() {
   two_finger_locked_pinch_ = false;
   two_finger_did_scroll_ = false;
   multi_swipe_active_ = false;
-  multi_swipe_finger_count_ = 0;
-  multi_swipe_triggered_ = false;
+  multi_finger_dragging_ = false;
+  multi_finger_router_.reset();
   gesture_cooldown_until_zero_ = false;
   max_fingers_in_gesture_ = 0;
   primary_id_ = -1;

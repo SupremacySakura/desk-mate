@@ -34,6 +34,7 @@ VIRTUAL_MIC_PLIST := $(ROOT)/AudioDriver/Info.plist
 USB_BYTE_IO_TEST := $(OBJ_DIR)/usb-byte-io-test
 TRACKPAD_KEYBOARD_TEST := $(OBJ_DIR)/trackpad-keyboard-test
 PEN_INPUT_TEST := $(OBJ_DIR)/pen-input-test
+MULTI_FINGER_GESTURE_TEST := $(OBJ_DIR)/multi-finger-gesture-test
 MAIN_MENU_TEST := $(OBJ_DIR)/main-menu-test
 DISPLAY_TOPOLOGY_TEST := $(OBJ_DIR)/display-topology-test
 VIRTUAL_MIC_INSTALL_TEST := $(OBJ_DIR)/virtual-mic-install-test
@@ -230,16 +231,17 @@ $(USB_BYTE_IO_TEST): $(ROOT)/tests/usb_byte_io_test.cpp $(BRIDGE_OBJECTS) $(APP_
 	@xcrun --sdk macosx clang++ $(CORE_FLAGS) "$<" $(BRIDGE_OBJECTS) $(APP_COMMON_OBJECTS) $(CORE_OBJECTS) \
 		-L"$(LIBUSB_PREFIX)/lib" -lusb-1.0 -Wl,-rpath,"$(LIBUSB_PREFIX)/lib" -o "$@"
 
-$(TRACKPAD_KEYBOARD_TEST): $(ROOT)/tests/trackpad_keyboard_test.swift $(ROOT)/Sources/TrackpadKeyboardInjector.swift | $(OBJ_DIR) $(MODULE_CACHE)
+$(TRACKPAD_KEYBOARD_TEST): $(ROOT)/tests/trackpad_keyboard_test.swift $(ROOT)/Sources/TrackpadKeyboardInjector.swift $(ROOT)/Sources/MultiFingerGestureRouter.swift | $(OBJ_DIR) $(MODULE_CACHE)
 	@CLANG_MODULE_CACHE_PATH="$(MODULE_CACHE)/clang" \
 		SWIFT_MODULE_CACHE_PATH="$(MODULE_CACHE)/swift" \
 		$(SWIFTC) -sdk "$(SDK)" -target "$(SWIFT_TARGET)" -swift-version 5 \
 		-module-cache-path "$(MODULE_CACHE)/swift" -O \
-		-framework CoreGraphics -framework Foundation \
+		-framework AppKit -framework CoreGraphics -framework Foundation \
 		-parse-as-library -o "$@" \
+		"$(ROOT)/Sources/MultiFingerGestureRouter.swift" \
 		"$(ROOT)/Sources/TrackpadKeyboardInjector.swift" "$<"
 
-$(PEN_INPUT_TEST): $(ROOT)/tests/pen_input_test.swift $(ROOT)/Sources/InputInjector.swift $(ROOT)/Sources/TouchInputMode.swift $(ROOT)/Sources/TrackpadKeyboardInjector.swift $(HID_OBJC_OBJECT) $(BRIDGE_HEADER) | $(OBJ_DIR) $(MODULE_CACHE)
+$(PEN_INPUT_TEST): $(ROOT)/tests/pen_input_test.swift $(ROOT)/Sources/InputInjector.swift $(ROOT)/Sources/TouchInputMode.swift $(ROOT)/Sources/MultiFingerGestureRouter.swift $(ROOT)/Sources/TrackpadKeyboardInjector.swift $(HID_OBJC_OBJECT) $(BRIDGE_HEADER) | $(OBJ_DIR) $(MODULE_CACHE)
 	@CLANG_MODULE_CACHE_PATH="$(MODULE_CACHE)/clang" \
 		SWIFT_MODULE_CACHE_PATH="$(MODULE_CACHE)/swift" \
 		$(SWIFTC) -sdk "$(SDK)" -target "$(SWIFT_TARGET)" -swift-version 5 \
@@ -249,6 +251,22 @@ $(PEN_INPUT_TEST): $(ROOT)/tests/pen_input_test.swift $(ROOT)/Sources/InputInjec
 		-Xcc -I$(ROOT)/include \
 		-parse-as-library -o "$@" \
 		"$(ROOT)/Sources/TouchInputMode.swift" \
+		"$(ROOT)/Sources/MultiFingerGestureRouter.swift" \
+		"$(ROOT)/Sources/TrackpadKeyboardInjector.swift" \
+		"$(ROOT)/Sources/InputInjector.swift" \
+		"$(HID_OBJC_OBJECT)" "$<"
+
+$(MULTI_FINGER_GESTURE_TEST): $(ROOT)/tests/multi_finger_gesture_test.swift $(ROOT)/Sources/InputInjector.swift $(ROOT)/Sources/TouchInputMode.swift $(ROOT)/Sources/MultiFingerGestureRouter.swift $(ROOT)/Sources/TrackpadKeyboardInjector.swift $(HID_OBJC_OBJECT) $(BRIDGE_HEADER) | $(OBJ_DIR) $(MODULE_CACHE)
+	@CLANG_MODULE_CACHE_PATH="$(MODULE_CACHE)/clang" \
+		SWIFT_MODULE_CACHE_PATH="$(MODULE_CACHE)/swift" \
+		$(SWIFTC) -sdk "$(SDK)" -target "$(SWIFT_TARGET)" -swift-version 5 \
+		-module-cache-path "$(MODULE_CACHE)/swift" \
+		-import-objc-header "$(BRIDGE_HEADER)" -O \
+		-framework AppKit -framework CoreGraphics -framework Foundation -framework IOKit \
+		-Xcc -I$(ROOT)/include \
+		-parse-as-library -o "$@" \
+		"$(ROOT)/Sources/TouchInputMode.swift" \
+		"$(ROOT)/Sources/MultiFingerGestureRouter.swift" \
 		"$(ROOT)/Sources/TrackpadKeyboardInjector.swift" \
 		"$(ROOT)/Sources/InputInjector.swift" \
 		"$(HID_OBJC_OBJECT)" "$<"
@@ -308,11 +326,12 @@ $(WINDOW_SNAPBACK_TEST): $(ROOT)/tests/window_snapback_test.swift $(ROOT)/Source
 		-parse-as-library -o "$@" \
 		"$(ROOT)/Sources/WindowSnapbackPlanner.swift" "$<"
 
-test: app $(USB_BYTE_IO_TEST) $(TRACKPAD_KEYBOARD_TEST) $(PEN_INPUT_TEST) $(MAIN_MENU_TEST) $(DISPLAY_TOPOLOGY_TEST) $(VIRTUAL_MIC_INSTALL_TEST) $(IDLE_FRAME_PACER_TEST) $(HDR10_PIPELINE_TEST) $(DOCK_POWER_POLICY_TEST) $(TOUCH_BAR_ACTION_ROUTER_TEST) $(WINDOW_SNAPBACK_TEST)
+test: app $(USB_BYTE_IO_TEST) $(TRACKPAD_KEYBOARD_TEST) $(PEN_INPUT_TEST) $(MULTI_FINGER_GESTURE_TEST) $(MAIN_MENU_TEST) $(DISPLAY_TOPOLOGY_TEST) $(VIRTUAL_MIC_INSTALL_TEST) $(IDLE_FRAME_PACER_TEST) $(HDR10_PIPELINE_TEST) $(DOCK_POWER_POLICY_TEST) $(TOUCH_BAR_ACTION_ROUTER_TEST) $(WINDOW_SNAPBACK_TEST)
 	@EXPECTED_ARCH="$(ARCH)" bash "$(ROOT)/tests/contract.sh" "$(APP)"
 	@"$(USB_BYTE_IO_TEST)"
 	@"$(TRACKPAD_KEYBOARD_TEST)"
 	@"$(PEN_INPUT_TEST)"
+	@"$(MULTI_FINGER_GESTURE_TEST)"
 	@"$(MAIN_MENU_TEST)"
 	@"$(DISPLAY_TOPOLOGY_TEST)"
 	@"$(VIRTUAL_MIC_INSTALL_TEST)"

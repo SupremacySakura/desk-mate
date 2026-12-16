@@ -180,8 +180,29 @@ struct TrackpadKeyboardTestMain {
         assertTrue(!tp.momentumActive, "Momentum brakes instantaneously on TouchDown")
         assertTrue(sink.scrollCalls.last?.momentumPhase == .end, "Momentum .end emitted on brake")
 
-        // 6. Three-finger swipe up -> Mission Control (Ctrl + Up 126)
+        // 6. Three-finger swipe up -> Mission Control (via MultiFingerGestureRouter)
         sink.shortcuts.removeAll()
+        struct FixedPrefs: MacTrackpadPreferencesProvider {
+            func currentPreferences() -> MacTrackpadPreferences { MacTrackpadPreferences() }
+        }
+        final class SinkExecutor: MacSystemGestureExecutor {
+            let sink: MockMacSink
+            init(_ sink: MockMacSink) { self.sink = sink }
+            func execute(_ action: MacSystemGestureAction) {
+                switch action {
+                case .missionControl: sink.postShortcut(keyCode: 126, modifiers: .maskControl)
+                case .appExpose: sink.postShortcut(keyCode: 125, modifiers: .maskControl)
+                case .showDesktop: sink.postShortcut(keyCode: 103, modifiers: [])
+                case .spaceLeft: sink.postShortcut(keyCode: 123, modifiers: .maskControl)
+                case .spaceRight: sink.postShortcut(keyCode: 124, modifiers: .maskControl)
+                }
+            }
+        }
+        tp.multiFingerRouter = MultiFingerGestureRouter(
+            mode: .threeFingers,
+            preferencesProvider: FixedPrefs(),
+            executor: SinkExecutor(sink)
+        )
         _ = tp.process(makeTp(.touchDown, id: 1, x: 0.3, y: 0.7, tUs: 4_000_000, commit: false), displayBounds: bounds, sink: sink, now: 4.0)
         _ = tp.process(makeTp(.touchDown, id: 2, x: 0.5, y: 0.7, tUs: 4_000_000, commit: false), displayBounds: bounds, sink: sink, now: 4.0)
         _ = tp.process(makeTp(.touchDown, id: 3, x: 0.7, y: 0.7, tUs: 4_000_000, commit: true), displayBounds: bounds, sink: sink, now: 4.0)

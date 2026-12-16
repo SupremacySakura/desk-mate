@@ -133,6 +133,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let audioRoutingLock = NSLock()
     var activeAudioLinkIDs: [UInt64] = []
     var touchInputMode: TouchInputMode = .compatibleGestures
+    var multiFingerGestureMode: MultiFingerGestureMode = .auto
     var touchCapability = InputInjector.capabilityStatus()
     let startupManager = StartupServiceManager()
     var startupStatus = StartupStatus()
@@ -238,7 +239,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
            let parsedMode = TouchInputMode(rawValue: rawMode) {
             self.touchInputMode = parsedMode
         }
+        self.multiFingerGestureMode = MultiFingerGestureMode.load()
         InputInjector.mode = self.touchInputMode
+        InputInjector.multiFingerGestureMode = self.multiFingerGestureMode
         self.touchCapability = InputInjector.refreshCapability()
         if UserDefaults.standard.object(forKey: Self.autoStartPreference) != nil {
             self.autoStartService = UserDefaults.standard.bool(forKey: Self.autoStartPreference)
@@ -365,7 +368,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let channel = dryRunChannel ?? DeviceChannel(
                 linkID: 0,
                 position: displayPosition,
-                inputEngine: InputInjector.makeEngine(mode: touchInputMode)
+                inputEngine: InputInjector.makeEngine(mode: touchInputMode, multiFingerGestureMode: multiFingerGestureMode)
             )
             channel.deviceName = "本机采集测试"
             channel.captureWanted = true

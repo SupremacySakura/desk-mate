@@ -84,6 +84,8 @@ HostController::HostController(HostOptions options, std::string settings_path)
                                 std::memory_order_relaxed);
   touch_mode_ = prefs.touch_input_mode;
   touch_mode_atomic_.store(touch_mode_, std::memory_order_relaxed);
+  multi_finger_gesture_mode_ = prefs.multi_finger_gesture_mode;
+  game_touch_multi_finger_gestures_ = prefs.game_touch_multi_finger_gestures;
   audio_target_device_ids_ = prefs.audio_target_device_ids;
   audio_mute_host_ = prefs.audio_mute_host;
   auto_start_service_ = prefs.auto_start_service;
@@ -611,6 +613,8 @@ HostUiState HostController::snapshot_ui_state() {
   view.audio_active = audio_active_;
   view.audio_error = audio_error_;
   view.touch_input_mode = touch_mode_;
+  view.multi_finger_gesture_mode = multi_finger_gesture_mode_;
+  view.game_touch_multi_finger_gestures = game_touch_multi_finger_gestures_;
   view.touch_capability =
       describe_touch_capability(touch_mode_, native_touch_available_);
   view.auto_virtual_display = auto_virtual_display_;
@@ -1256,6 +1260,8 @@ std::string HostController::build_diagnostic_locked() const {
      << "，Main10/P010=" << (hevc_main10_available_ ? "true" : "false")
      << "，原生触控注入=" << (native_touch_available_ ? "true" : "false")
      << "，触控模式=" << touch_mode_id(touch_mode_)
+     << "，多指手势=" << multi_finger_gesture_mode_id(multi_finger_gesture_mode_)
+     << "，游戏模式多指手势=" << (game_touch_multi_finger_gestures_ ? "true" : "false")
      << "，USB 后端="
      << ((discovery_ != nullptr && discovery_->using_usbdk())
              ? "WinUSB+UsbDk兜底"

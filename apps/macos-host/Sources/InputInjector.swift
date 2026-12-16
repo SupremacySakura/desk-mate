@@ -497,14 +497,12 @@ final class TouchInputEngine {
     private var scrollRemainderX: Double = 0
     private var scrollRemainderY: Double = 0
 
-    private var multiSwipeActive = false
-    private var multiSwipeFingerCount = 0
-    private var multiSwipeStartCentroid: (x: Float, y: Float) = (0, 0)
-    private var multiSwipeTriggered = false
+    private let multiFingerRouter: MultiFingerGestureRouter
+    private var multiFingerDragActive = false
 
     private var virtualHIDActive = false
     private var virtualHIDActiveMode: TouchInputMode?
-    private let quartzTrackpad = QuartzTrackpadSurfaceState()
+    private let quartzTrackpad: QuartzTrackpadSurfaceState
     var isDrawingTabletMode: Bool = false {
         didSet {
             quartzTrackpad.suppressTapAndSystemGestures = isDrawingTabletMode
@@ -538,9 +536,35 @@ final class TouchInputEngine {
         quartzTrackpad.hasActiveMomentum
     }
 
-    init(sink: TouchInputSink, mode: TouchInputMode = .compatibleGestures) {
+    var multiFingerGestureMode: MultiFingerGestureMode {
+        get { multiFingerRouter.mode }
+        set {
+            multiFingerRouter.mode = newValue
+            quartzTrackpad.multiFingerGestureMode = newValue
+        }
+    }
+
+    init(
+        sink: TouchInputSink,
+        mode: TouchInputMode = .compatibleGestures,
+        multiFingerGestureMode: MultiFingerGestureMode = .auto,
+        preferencesProvider: MacTrackpadPreferencesProvider = SystemMacTrackpadPreferencesProvider(),
+        gestureExecutor: MacSystemGestureExecutor = SystemMacGestureExecutor()
+    ) {
         self.sink = sink
         self.currentMode = mode
+        self.multiFingerRouter = MultiFingerGestureRouter(
+            mode: multiFingerGestureMode,
+            preferencesProvider: preferencesProvider,
+            executor: gestureExecutor
+        )
+        self.quartzTrackpad = QuartzTrackpadSurfaceState(
+            multiFingerRouter: MultiFingerGestureRouter(
+                mode: multiFingerGestureMode,
+                preferencesProvider: preferencesProvider,
+                executor: gestureExecutor
+            )
+        )
     }
 
     var mode: TouchInputMode {
@@ -643,7 +667,7 @@ final class TouchInputEngine {
         let isSingleFingerTouch = isTouchPointer && !event.isCanvasTouch && event.reportedContactCount <= 1
         let isActiveMultitouchGesture =
             contacts.count >= 2 || twoFingerActive || twoFingerDidScroll ||
-            multiSwipeActive || maxFingersInGesture >= 2 || canvasTouchActive
+            multiFingerRouter.isActive || maxFingersInGesture >= 2 || canvasTouchActive
         if isSingleFingerTouch && !isActiveMultitouchGesture && isPenPalmProtected(at: effectiveTime) {
             releaseResidualSingleFingerPress(displayBounds: displayBounds)
             return false
@@ -994,7 +1018,8 @@ final class TouchInputEngine {
             sink.postScroll(at: point, deltaX: 0, deltaY: 0, phase: .ended)
             twoFingerDidScroll = false
         }
-        if singleDragging || trackpadLatchDragging || legacyPrimaryDown {
+        let wasMultiDragging = multiFingerRouter.reset()
+        if singleDragging || trackpadLatchDragging || legacyPrimaryDown || multiFingerDragActive || wasMultiDragging {
             sink.postMouse(type: .leftMouseUp, at: point, button: .left, deltaX: 0, deltaY: 0, clickState: clickCount)
         }
         if virtualHIDActive {
@@ -1008,6 +1033,7 @@ final class TouchInputEngine {
         gestureCooldownUntilZero = false
         pendingSingle = nil
         singleDragging = false
+        multiFingerDragActive = false
         trackpadLatchDragging = false
         trackpadCursor = nil
         trackpadLastNorm = nil
@@ -1016,9 +1042,6 @@ final class TouchInputEngine {
         twoFingerLockedPinch = false
         canvasTouchActive = false
         canvasPrevDistPts = 0
-        multiSwipeActive = false
-        multiSwipeFingerCount = 0
-        multiSwipeTriggered = false
         scrollRemainderX = 0
         scrollRemainderY = 0
     }
@@ -1036,7 +1059,7 @@ final class TouchInputEngine {
 
     private func releaseResidualSingleFingerPress(displayBounds: CGRect?) {
         guard contacts.count <= 1 && !twoFingerActive && !twoFingerDidScroll &&
-              !multiSwipeActive && !canvasTouchActive && maxFingersInGesture <= 1 else {
+              !multiFingerRouter.isActive && !canvasTouchActive && maxFingersInGesture <= 1 else {
             return
         }
         if singleDragging || trackpadLatchDragging || legacyPrimaryDown {
@@ -1104,7 +1127,7 @@ final class TouchInputEngine {
             return evaluateRelativeTrackpadFrame(displayBounds: displayBounds, now: now)
         case .nativeTouch:
             if sink.virtualHIDAvailable(for: .nativeTouch) {
-                return dispatchNativeTouchHID(displayBounds: displayBounds)
+                return dispatchNativeTouchHID(displayBounds: displayBounds, now: now)
             }
             return evaluateCompatibleGesturesFrame(displayBounds: displayBounds, now: now)
         }
@@ -1224,7 +1247,61 @@ final class TouchInputEngine {
 
     // MARK: - Mode 1: Native Touch Screen (IOHIDUserDevice)
 
-    private func dispatchNativeTouchHID(displayBounds: CGRect) -> Bool {
+    private func dispatchNativeTouchHID(displayBounds: CGRect, now: TimeInterval) -> Bool {
+        let count = contacts.count
+        if count == 0 {
+            _ = multiFingerRouter.reset()
+            gestureCooldownUntilZero = false
+            maxFingersInGesture = 0
+            let hadHID = virtualHIDActive
+            virtualHIDActive = false
+            virtualHIDActiveMode = nil
+            if hadHID {
+                return sink.sendVirtualHID(mode: .nativeTouch, contacts: [], primaryButton: false)
+            }
+            return true
+        }
+
+        if gestureCooldownUntilZero {
+            return true
+        }
+
+        if count >= 3 {
+            let active = Array(contacts.values)
+            let cx = Double(active.reduce(Float(0)) { $0 + $1.normX }) / Double(active.count)
+            let cy = Double(active.reduce(Float(0)) { $0 + $1.normY }) / Double(active.count)
+            let step = multiFingerRouter.processFrame(
+                contactCount: count,
+                centroidX: cx,
+                centroidY: cy,
+                timestamp: now,
+                allowThreeFingerDrag: false,
+                onBeforeSystemGesture: { [self] in
+                    if self.virtualHIDActive {
+                        _ = self.sink.sendVirtualHID(mode: .nativeTouch, contacts: [], primaryButton: false)
+                        self.virtualHIDActive = false
+                        self.virtualHIDActiveMode = nil
+                    }
+                }
+            )
+            switch step {
+            case .triggered, .cooldown:
+                gestureCooldownUntilZero = true
+                return true
+            case .pendingStabilization:
+                if virtualHIDActive {
+                    _ = sink.sendVirtualHID(mode: .nativeTouch, contacts: [], primaryButton: false)
+                    virtualHIDActive = false
+                    virtualHIDActiveMode = nil
+                }
+                return true
+            default:
+                break
+            }
+        } else if multiFingerRouter.isActive {
+            _ = multiFingerRouter.reset()
+        }
+
         let unionBounds = sink.desktopUnionBounds(fallback: displayBounds)
         let samples = contacts.values
             .sorted { $0.id < $1.id }
@@ -1237,9 +1314,6 @@ final class TouchInputEngine {
             }
         virtualHIDActive = !samples.isEmpty
         virtualHIDActiveMode = virtualHIDActive ? .nativeTouch : nil
-        if contacts.isEmpty {
-            maxFingersInGesture = 0
-        }
         return sink.sendVirtualHID(mode: .nativeTouch, contacts: samples, primaryButton: false)
     }
 
@@ -1248,6 +1322,12 @@ final class TouchInputEngine {
     private func dispatchVirtualTrackpadHID(displayBounds: CGRect, now: TimeInterval) -> Bool {
         let count = contacts.count
         if count == 0 {
+            let wasMultiDragging = multiFingerRouter.reset()
+            if multiFingerDragActive || wasMultiDragging {
+                let cursor = currentTrackpadCursor(in: displayBounds)
+                sink.postMouse(type: .leftMouseUp, at: cursor, button: .left, deltaX: 0, deltaY: 0, clickState: clickCount)
+                multiFingerDragActive = false
+            }
             let hadState = virtualHIDActive || trackpadLatchDragging
             pendingSingle = nil
             trackpadLatchDragging = false
@@ -1259,6 +1339,38 @@ final class TouchInputEngine {
                 return sink.sendVirtualHID(mode: .virtualTrackpad, contacts: [], primaryButton: false)
             }
             return true
+        }
+
+        if gestureCooldownUntilZero {
+            return true
+        }
+
+        if count >= 3 {
+            pendingSingle = nil
+            trackpadLatchDragging = false
+            let flushHID: () -> Void = { [self] in
+                if self.virtualHIDActive {
+                    _ = self.sink.sendVirtualHID(mode: .virtualTrackpad, contacts: [], primaryButton: false)
+                    self.virtualHIDActive = false
+                    self.virtualHIDActiveMode = nil
+                }
+            }
+            return handleDisplayMultiFingerFrame(
+                displayBounds: displayBounds,
+                now: now,
+                allowThreeFingerDrag: true,
+                isTrackpadCoords: true,
+                beforeAction: flushHID
+            )
+        } else if multiFingerDragActive || multiFingerRouter.isActive {
+            let wasDragging = multiFingerRouter.reset()
+            if multiFingerDragActive || wasDragging {
+                let cursor = currentTrackpadCursor(in: displayBounds)
+                sink.postMouse(type: .leftMouseUp, at: cursor, button: .left, deltaX: 0, deltaY: 0, clickState: clickCount)
+                multiFingerDragActive = false
+                gestureCooldownUntilZero = true
+                return true
+            }
         }
 
         if count == 1, let c = contacts.values.first {
@@ -1303,6 +1415,12 @@ final class TouchInputEngine {
         let count = contacts.count
 
         if count == 0 {
+            let wasMultiDragging = multiFingerRouter.reset()
+            if multiFingerDragActive || wasMultiDragging {
+                let cursor = currentTrackpadCursor(in: displayBounds)
+                sink.postMouse(type: .leftMouseUp, at: cursor, button: .left, deltaX: 0, deltaY: 0, clickState: clickCount)
+                multiFingerDragActive = false
+            }
             if twoFingerDidScroll {
                 let cursor = currentTrackpadCursor(in: displayBounds)
                 sink.postScroll(at: cursor, deltaX: 0, deltaY: 0, phase: .ended)
@@ -1343,7 +1461,21 @@ final class TouchInputEngine {
             endTwoFingerScrollIfNeeded(at: currentTrackpadCursor(in: displayBounds))
             twoFingerActive = false
             twoFingerLockedPinch = false
-            return handleMultiFingerSwipe(count: count)
+            return handleDisplayMultiFingerFrame(
+                displayBounds: displayBounds,
+                now: now,
+                allowThreeFingerDrag: true,
+                isTrackpadCoords: true
+            )
+        } else if multiFingerDragActive || multiFingerRouter.isActive {
+            let wasDragging = multiFingerRouter.reset()
+            if multiFingerDragActive || wasDragging {
+                let cursor = currentTrackpadCursor(in: displayBounds)
+                sink.postMouse(type: .leftMouseUp, at: cursor, button: .left, deltaX: 0, deltaY: 0, clickState: clickCount)
+                multiFingerDragActive = false
+                gestureCooldownUntilZero = true
+                return true
+            }
         }
 
         if count == 2 {
@@ -1435,6 +1567,12 @@ final class TouchInputEngine {
         let count = contacts.count
 
         if count == 0 {
+            let wasMultiDragging = multiFingerRouter.reset()
+            if multiFingerDragActive || wasMultiDragging {
+                let point = lastCursorPoint ?? CGPoint(x: displayBounds.midX, y: displayBounds.midY)
+                sink.postMouse(type: .leftMouseUp, at: point, button: .left, deltaX: 0, deltaY: 0, clickState: clickCount)
+                multiFingerDragActive = false
+            }
             if twoFingerDidScroll {
                 let point = lastCursorPoint ?? CGPoint(x: displayBounds.midX, y: displayBounds.midY)
                 sink.postScroll(at: point, deltaX: 0, deltaY: 0, phase: .ended)
@@ -1470,7 +1608,21 @@ final class TouchInputEngine {
             endTwoFingerScrollIfNeeded(at: lastCursorPoint ?? CGPoint(x: displayBounds.midX, y: displayBounds.midY))
             twoFingerActive = false
             twoFingerLockedPinch = false
-            return handleMultiFingerSwipe(count: count)
+            return handleDisplayMultiFingerFrame(
+                displayBounds: displayBounds,
+                now: now,
+                allowThreeFingerDrag: true,
+                isTrackpadCoords: false
+            )
+        } else if multiFingerDragActive || multiFingerRouter.isActive {
+            let wasDragging = multiFingerRouter.reset()
+            if multiFingerDragActive || wasDragging {
+                let point = lastCursorPoint ?? CGPoint(x: displayBounds.midX, y: displayBounds.midY)
+                sink.postMouse(type: .leftMouseUp, at: point, button: .left, deltaX: 0, deltaY: 0, clickState: clickCount)
+                multiFingerDragActive = false
+                gestureCooldownUntilZero = true
+                return true
+            }
         }
 
         if count == 2 {
@@ -1619,38 +1771,91 @@ final class TouchInputEngine {
         return true
     }
 
-    private func handleMultiFingerSwipe(count: Int) -> Bool {
-        guard count >= 3 else { return false }
+    private func handleDisplayMultiFingerFrame(
+        displayBounds: CGRect,
+        now: TimeInterval,
+        allowThreeFingerDrag: Bool,
+        isTrackpadCoords: Bool,
+        beforeAction: (() -> Void)? = nil
+    ) -> Bool {
         let active = Array(contacts.values)
-        let cx = active.reduce(Float(0)) { $0 + $1.normX } / Float(active.count)
-        let cy = active.reduce(Float(0)) { $0 + $1.normY } / Float(active.count)
+        guard active.count >= 3 else { return false }
+        let cx = Double(active.reduce(Float(0)) { $0 + $1.normX }) / Double(active.count)
+        let cy = Double(active.reduce(Float(0)) { $0 + $1.normY }) / Double(active.count)
+        let anchorPoint = isTrackpadCoords
+            ? currentTrackpadCursor(in: displayBounds)
+            : (lastCursorPoint ?? mapPoint(Float(cx), Float(cy), in: displayBounds))
 
-        if !multiSwipeActive || multiSwipeFingerCount != count {
-            multiSwipeActive = true
-            multiSwipeFingerCount = count
-            multiSwipeStartCentroid = (cx, cy)
-            return true
-        }
+        let step = multiFingerRouter.processFrame(
+            contactCount: active.count,
+            centroidX: cx,
+            centroidY: cy,
+            timestamp: now,
+            allowThreeFingerDrag: allowThreeFingerDrag,
+            onBeforeSystemGesture: { [self] in
+                beforeAction?()
+                if self.multiFingerDragActive {
+                    self.sink.postMouse(type: .leftMouseUp, at: anchorPoint, button: .left, deltaX: 0, deltaY: 0, clickState: self.clickCount)
+                    self.multiFingerDragActive = false
+                }
+                if self.singleDragging || self.trackpadLatchDragging {
+                    self.sink.postMouse(type: .leftMouseUp, at: anchorPoint, button: .left, deltaX: 0, deltaY: 0, clickState: self.clickCount)
+                    self.singleDragging = false
+                    self.trackpadLatchDragging = false
+                }
+                self.endTwoFingerScrollIfNeeded(at: anchorPoint)
+            }
+        )
 
-        guard !multiSwipeTriggered else { return true }
-        let dx = cx - multiSwipeStartCentroid.x
-        let dy = cy - multiSwipeStartCentroid.y
-        let absX = abs(dx)
-        let absY = abs(dy)
-        let threshold: Float = 0.055
-
-        if absX >= threshold && absX >= absY * 1.2 {
-            // Left swipe moves to the next Space on the right; right swipe moves left.
-            let keyCode = dx < 0 ? KeyCodes.rightArrow : KeyCodes.leftArrow
-            sink.postShortcut(keyCode: keyCode, modifiers: .maskControl)
-            multiSwipeTriggered = true
+        switch step {
+        case .threeFingerDragBegin:
+            beforeAction?()
+            let startPt = isTrackpadCoords ? currentTrackpadCursor(in: displayBounds) : mapPoint(Float(cx), Float(cy), in: displayBounds)
+            clickCount = 1
+            lastCursorPoint = startPt
+            if isTrackpadCoords {
+                trackpadCursor = startPt
+            } else {
+                sink.warpCursor(to: startPt)
+                sink.postMouse(type: .mouseMoved, at: startPt, button: .left, deltaX: 0, deltaY: 0, clickState: 0)
+            }
+            sink.postMouse(type: .leftMouseDown, at: startPt, button: .left, deltaX: 0, deltaY: 0, clickState: 1)
+            multiFingerDragActive = true
+        case .threeFingerDragMove(let dx, let dy):
+            let desktopBounds = sink.desktopUnionBounds(fallback: displayBounds)
+            let prev = isTrackpadCoords ? currentTrackpadCursor(in: displayBounds) : (lastCursorPoint ?? mapPoint(Float(cx), Float(cy), in: displayBounds))
+            let nextPt: CGPoint
+            if isTrackpadCoords {
+                let gain = 1.25
+                nextPt = clampPoint(
+                    CGPoint(
+                        x: prev.x + dx * Double(displayBounds.width) * gain,
+                        y: prev.y + dy * Double(displayBounds.height) * gain
+                    ),
+                    to: desktopBounds
+                )
+                trackpadCursor = nextPt
+            } else {
+                nextPt = mapPoint(Float(cx), Float(cy), in: displayBounds)
+            }
+            let deltaX = Int64((nextPt.x.rounded() - prev.x.rounded()))
+            let deltaY = Int64((nextPt.y.rounded() - prev.y.rounded()))
+            lastCursorPoint = nextPt
+            if deltaX != 0 || deltaY != 0 || nextPt != prev {
+                sink.postMouse(type: .leftMouseDragged, at: nextPt, button: .left, deltaX: deltaX, deltaY: deltaY, clickState: 1)
+            }
+        case .threeFingerDragEnd:
+            if multiFingerDragActive {
+                let pt = isTrackpadCoords ? currentTrackpadCursor(in: displayBounds) : (lastCursorPoint ?? CGPoint(x: displayBounds.midX, y: displayBounds.midY))
+                sink.postMouse(type: .leftMouseUp, at: pt, button: .left, deltaX: 0, deltaY: 0, clickState: 1)
+                multiFingerDragActive = false
+            }
             gestureCooldownUntilZero = true
-        } else if absY >= threshold && absY >= absX * 1.2 {
-            // Up opens Mission Control; down opens App Exposé.
-            let keyCode = dy < 0 ? KeyCodes.upArrow : KeyCodes.downArrow
-            sink.postShortcut(keyCode: keyCode, modifiers: .maskControl)
-            multiSwipeTriggered = true
+        case .triggered, .cooldown:
+            multiFingerDragActive = false
             gestureCooldownUntilZero = true
+        case .pendingStabilization, .ignored:
+            break
         }
         return true
     }
@@ -1668,9 +1873,8 @@ final class TouchInputEngine {
         twoFingerActive = false
         twoFingerLockedPinch = false
         twoFingerDidScroll = false
-        multiSwipeActive = false
-        multiSwipeFingerCount = 0
-        multiSwipeTriggered = false
+        _ = multiFingerRouter.reset()
+        multiFingerDragActive = false
         gestureCooldownUntilZero = false
         maxFingersInGesture = 0
         scrollRemainderX = 0
@@ -1681,6 +1885,7 @@ final class TouchInputEngine {
 
     private func evaluateSingleTouchOnlyFrame(displayBounds: CGRect, now: TimeInterval) -> Bool {
         if contacts.isEmpty {
+            _ = multiFingerRouter.reset()
             if singleDragging {
                 let point = lastCursorPoint ?? CGPoint(x: displayBounds.midX, y: displayBounds.midY)
                 sink.postMouse(type: .leftMouseUp, at: point, button: .left, deltaX: 0, deltaY: 0, clickState: clickCount)
@@ -1694,6 +1899,22 @@ final class TouchInputEngine {
 
         if gestureCooldownUntilZero {
             return true
+        }
+
+        if contacts.count >= 3 {
+            if singleDragging {
+                let point = lastCursorPoint ?? CGPoint(x: displayBounds.midX, y: displayBounds.midY)
+                sink.postMouse(type: .leftMouseUp, at: point, button: .left, deltaX: 0, deltaY: 0, clickState: clickCount)
+                singleDragging = false
+            }
+            return handleDisplayMultiFingerFrame(
+                displayBounds: displayBounds,
+                now: now,
+                allowThreeFingerDrag: false,
+                isTrackpadCoords: false
+            )
+        } else if multiFingerRouter.isActive {
+            _ = multiFingerRouter.reset()
         }
 
         guard let targetID = primaryID ?? contacts.keys.sorted().first else { return false }
@@ -2018,8 +2239,11 @@ enum InputInjector {
     private static let engine = TouchInputEngine(sink: sink, mode: .compatibleGestures)
     private static var cachedProbe = LiveTouchInputSink.probeCapabilityDetail()
 
-    static func makeEngine(mode: TouchInputMode) -> TouchInputEngine {
-        TouchInputEngine(sink: sink, mode: mode)
+    static func makeEngine(
+        mode: TouchInputMode,
+        multiFingerGestureMode: MultiFingerGestureMode = engine.multiFingerGestureMode
+    ) -> TouchInputEngine {
+        TouchInputEngine(sink: sink, mode: mode, multiFingerGestureMode: multiFingerGestureMode)
     }
 
     static var hasVirtualTrackpadHID: Bool {
@@ -2029,6 +2253,11 @@ enum InputInjector {
     static var mode: TouchInputMode {
         get { engine.mode }
         set { engine.mode = newValue }
+    }
+
+    static var multiFingerGestureMode: MultiFingerGestureMode {
+        get { engine.multiFingerGestureMode }
+        set { engine.multiFingerGestureMode = newValue }
     }
 
     static func refreshCapability() -> TouchCapabilityStatus {

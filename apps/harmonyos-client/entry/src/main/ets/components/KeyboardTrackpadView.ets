@@ -837,7 +837,8 @@ struct TrackpadPanel {
       const ny: number = this.clamp01(touch.y / h);
 
       if (touch.type === TouchType.Down) {
-        if (touch.x < EDGE_DEADZONE_VP || touch.x > (w - EDGE_DEADZONE_VP)) {
+        if (this.activeTouches.size === 0 &&
+            (touch.x < EDGE_DEADZONE_VP || touch.x > (w - EDGE_DEADZONE_VP))) {
           continue;
         }
         if (this.activeTouches.size === 0 &&
@@ -850,6 +851,9 @@ struct TrackpadPanel {
             startX: touch.x,
             startY: touch.y
           });
+          continue;
+        }
+        if (this.activeTouches.size >= 10 && !this.activeTouches.has(touch.id)) {
           continue;
         }
         this.pendingPalmTouches.delete(touch.id);
@@ -872,9 +876,11 @@ struct TrackpadPanel {
             (nowMs - this.palmClock.lastKeyDownAtMs) >= PALM_REJECTION_COOLDOWN_MS;
           if (cooldownElapsed || travelVp >= PALM_PROMOTE_TRAVEL_VP) {
             this.pendingPalmTouches.delete(touch.id);
-            this.activeTouches.set(touch.id, { id: touch.id, normX: nx, normY: ny });
-            this.scratchChangedIds.push(touch.id);
-            this.scratchChangedKinds.push(TP_KIND_DOWN);
+            if (this.activeTouches.size < 10) {
+              this.activeTouches.set(touch.id, { id: touch.id, normX: nx, normY: ny });
+              this.scratchChangedIds.push(touch.id);
+              this.scratchChangedKinds.push(TP_KIND_DOWN);
+            }
           }
         }
       } else if (touch.type === TouchType.Up || touch.type === TouchType.Cancel) {
@@ -902,6 +908,40 @@ struct TrackpadPanel {
         this.activeTouches.delete(touch.id);
         this.scratchChangedIds.push(touch.id);
         this.scratchChangedKinds.push(touch.type === TouchType.Cancel ? TP_KIND_CANCEL : TP_KIND_UP);
+      }
+    }
+
+    // Reconcile full snapshot against event.touches to update all concurrent
+    // 4-5 finger positions and prune any ghost contacts whose Up was missed.
+    if (event.touches !== undefined && event.touches.length > 0 && event.type !== TouchType.Cancel) {
+      const presentIds: Set<number> = new Set<number>();
+      for (let i: number = 0; i < event.touches.length; i++) {
+        const t: TouchObject = event.touches[i];
+        if (t.type === TouchType.Up || t.type === TouchType.Cancel) {
+          continue;
+        }
+        presentIds.add(t.id);
+        const existing: TrackpadTouchSample | undefined = this.activeTouches.get(t.id);
+        if (existing !== undefined) {
+          existing.normX = this.clamp01(t.x / w);
+          existing.normY = this.clamp01(t.y / h);
+        }
+      }
+      const ghostIds: Array<number> = [];
+      this.activeTouches.forEach((_sample: TrackpadTouchSample, id: number) => {
+        if (!presentIds.has(id)) {
+          ghostIds.push(id);
+        }
+      });
+      for (let i: number = 0; i < ghostIds.length; i++) {
+        const gid: number = ghostIds[i];
+        const ghost: TrackpadTouchSample | undefined = this.activeTouches.get(gid);
+        if (ghost !== undefined) {
+          this.scratchLiftedSamples.set(gid, ghost);
+          this.activeTouches.delete(gid);
+          this.scratchChangedIds.push(gid);
+          this.scratchChangedKinds.push(TP_KIND_UP);
+        }
       }
     }
 

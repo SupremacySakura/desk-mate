@@ -248,6 +248,7 @@ extension AppController {
             installVirtualMicDriver: { [weak self] in self?.installVirtualMicDriver(autoEnableLinkID: nil) },
             uninstallVirtualMicDriver: { [weak self] in self?.uninstallVirtualMicDriver() },
             setTouchInputMode: { [weak self] mode in self?.setTouchInputMode(mode) },
+            setMultiFingerGestureMode: { [weak self] mode in self?.setMultiFingerGestureMode(mode) },
             openTrackpadSettings: { [weak self] in self?.openTrackpadSettings() },
             openPermission: { [weak self] screen in self?.openPermission(screen: screen) },
             requestAccessibility: { [weak self] resetStale in self?.requestAccessibilityPermission(resetStale: resetStale) },
