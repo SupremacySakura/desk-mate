@@ -13,6 +13,7 @@
 #include "deskmate/windows/host_session.hpp"
 #include "deskmate/windows/host_state.hpp"
 #include "deskmate/windows/input_injector.hpp"
+#include "deskmate/windows/lan_link_transport.hpp"
 #include "deskmate/windows/trackpad_engine.hpp"
 #include "deskmate/windows/libusb_aoa.hpp"
 #include "deskmate/windows/uipi_guard.hpp"
@@ -5907,13 +5908,34 @@ void test_windows_lan_preferences_and_usb_first_arbiter() {
   }
   std::filesystem::remove_all(tmp_dir, ec);
 
+  // Verify Windows USB (AoaIdentity) and LAN (LanPeerIdentity) resolve to the
+  // same normalized arbiter_key for the same physical device and trigger
+  // SwitchLanToUsb / SwitchUsbToLan transitions.
+  deskmate::platform::AoaIdentity aoa_id;
+  aoa_id.manufacturer = "Samsung";
+  aoa_id.product = "Galaxy Tab S9";
+  aoa_id.serial = "SN-WIN-ARB-01";
+
+  deskmate::lan::LanPeerIdentity lan_peer;
+  lan_peer.device_name = "galaxy-tab_s9";
+  lan_peer.fingerprint = "0123456789abcdef";
+
+  const std::string usb_key = deskmate::windows::resolve_usb_arbiter_key(aoa_id);
+  const std::string lan_key =
+      deskmate::windows::resolve_lan_arbiter_key(lan_peer, "192.168.1.42");
+  CHECK(!usb_key.empty());
+  CHECK(usb_key == lan_key);
+
   deskmate::lan::DeviceTransportArbiter arbiter;
-  (void)arbiter.on_lan_connected("dev-fp-01");
-  CHECK(!arbiter.is_lan_silenced("dev-fp-01"));
-  (void)arbiter.on_usb_connected("dev-fp-01");
-  CHECK(arbiter.is_lan_silenced("dev-fp-01"));
-  (void)arbiter.on_usb_disconnected("dev-fp-01", true);
-  CHECK(!arbiter.is_lan_silenced("dev-fp-01"));
+  CHECK(arbiter.on_lan_connected(lan_key) ==
+        deskmate::lan::ArbiterAction::ActivateLan);
+  CHECK(!arbiter.is_lan_silenced(lan_key));
+  CHECK(arbiter.on_usb_connected(usb_key) ==
+        deskmate::lan::ArbiterAction::SwitchLanToUsb);
+  CHECK(arbiter.is_lan_silenced(lan_key));
+  CHECK(arbiter.on_usb_disconnected(usb_key, true) ==
+        deskmate::lan::ArbiterAction::SwitchUsbToLan);
+  CHECK(!arbiter.is_lan_silenced(lan_key));
 }
 
 }  // namespace

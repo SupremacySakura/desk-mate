@@ -1,4 +1,4 @@
-﻿; DeskMate Windows Host Installer (Inno Setup 6)
+; DeskMate Windows Host Installer (Inno Setup 6)
 ; Build via: apps\windows-host\installer\build-installer.ps1
 
 #ifndef AppVersion
@@ -273,7 +273,6 @@ begin
 end;
 
 procedure InstallParsecVddIfSelected();
-    ConfigureLanFirewallRules();
 var
   SetupExe: String;
   ResultCode: Integer;
@@ -352,6 +351,7 @@ begin
   if CurStep = ssPostInstall then
   begin
     InstallParsecVddIfSelected();
+    ConfigureLanFirewallRules();
   end;
 end;
 
@@ -503,6 +503,7 @@ begin
     { Always remove HKCU\Software\Microsoft\Windows\CurrentVersion\Run\DeskMate
       even if the user enabled launch-at-login later inside DeskMate Settings. }
     RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'DeskMate');
+    RemoveLanFirewallRules();
     RunParsecVddUninstallIfRequested();
   end;
 end;

@@ -29,9 +29,9 @@
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <unistd.h>
-#if defined(__APPLE__)
+#if defined(__APPLE__) || defined(__ANDROID__)
 #include <stdlib.h>
-#elif defined(__linux__)
+#elif defined(__linux__) && !defined(__ANDROID__)
 #include <sys/random.h>
 #endif
 #endif
@@ -257,7 +257,7 @@ bool fill_os_random(std::span<std::uint8_t> out) noexcept {
   if (out.empty()) {
     return true;
   }
-#if defined(__APPLE__)
+#if defined(__APPLE__) || defined(__ANDROID__)
   ::arc4random_buf(out.data(), out.size());
   return true;
 #elif defined(_WIN32)
@@ -265,7 +265,7 @@ bool fill_os_random(std::span<std::uint8_t> out) noexcept {
       nullptr, reinterpret_cast<PUCHAR>(out.data()),
       static_cast<ULONG>(out.size()), BCRYPT_USE_SYSTEM_PREFERRED_RNG);
   return st >= 0;
-#elif defined(__linux__)
+#elif defined(__linux__) && !defined(__ANDROID__)
   std::size_t filled = 0;
   while (filled < out.size()) {
     const ssize_t n =

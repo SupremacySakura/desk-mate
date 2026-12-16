@@ -24,6 +24,7 @@ namespace deskmate::platform {
 inline constexpr std::uint64_t kDefaultPairingQrTtlNs = 180'000'000'000ULL;
 inline constexpr std::uint64_t kLanUdpBindTimeoutNs = 600'000'000ULL;
 inline constexpr std::uint64_t kLanHandshakeTimeoutNs = 10'000'000'000ULL;
+inline constexpr std::size_t kMaxPendingLanHandshakes = 32;
 inline constexpr std::size_t kLanUdpBindPacketSize = 24;
 inline constexpr std::string_view kLanDiscoveryRequestPrefix =
     "DM_DISCOVER_REQ_V2";
@@ -118,6 +119,9 @@ class LanPairingSessionManager {
 
   [[nodiscard]] bool is_qr_token_valid() const noexcept;
   [[nodiscard]] std::uint64_t qr_remaining_seconds() const noexcept;
+  [[nodiscard]] bool try_acquire_qr_token(
+      std::array<std::uint8_t, 16>& out_token) noexcept;
+  void release_qr_token() noexcept;
   void consume_qr_token() noexcept;
 
   [[nodiscard]] deskmate::lan::PinAttemptGuard& pin_guard() noexcept {
@@ -142,6 +146,7 @@ class LanPairingSessionManager {
   std::array<std::uint8_t, 16> qr_token_{};
   std::uint64_t qr_created_ns_{0};
   bool qr_valid_{false};
+  bool qr_in_flight_{false};
 };
 
 // UDP 19822 LAN discovery fallback responder.

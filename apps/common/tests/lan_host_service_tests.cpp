@@ -624,6 +624,160 @@ void test_end_to_end_encrypted_session_udp_fec_fallback_and_abr() {
   std::filesystem::remove(trust_path, ec);
 }
 
+void test_pending_handshake_cap_and_concurrent_qr_token_single_use() {
+  const std::string trust_path = make_temp_trust_path("cap_qr");
+  deskmate::protocol::ManualClock clock(2'000'000'000ULL);
+
+  deskmate::platform::LanIdentityStore store;
+  CHECK(store.load_or_create(trust_path));
+  deskmate::platform::LanPairingSessionManager pairing(clock);
+  CHECK(pairing.refresh_pairing());
+
+  deskmate::platform::LanHostServer server(store, pairing, clock);
+  deskmate::platform::LanHostServerConfig cfg;
+  cfg.tcp_port = 0;
+  cfg.udp_video_port = 0;
+  cfg.host_name = "DeskMate-Cap";
+  cfg.host_platform = deskmate::protocol::ClientPlatform::Windows;
+  cfg.allow_loopback = true;
+  cfg.bind_ip = "127.0.0.1";
+  cfg.pbkdf2_iterations = 1000;
+  CHECK(server.start(cfg));
+  const std::uint16_t tcp_port = server.local_tcp_port();
+  CHECK(tcp_port != 0);
+
+  // 1) Fill pending handshakes up to kMaxPendingLanHandshakes with idle sockets
+  // and verify additional inbound connections are rejected/closed immediately.
+  std::vector<deskmate::platform::TcpByteIo> idle_clients(
+      deskmate::platform::kMaxPendingLanHandshakes);
+  for (auto& sock : idle_clients) {
+    CHECK(deskmate::platform::TcpByteIo::connect("127.0.0.1", tcp_port, sock,
+                                                 true));
+    server.pump();
+  }
+  for (int i = 0; i < 60; ++i) {
+    server.pump();
+    if (server.pending_handshake_count() ==
+        deskmate::platform::kMaxPendingLanHandshakes) {
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  CHECK(server.pending_handshake_count() ==
+        deskmate::platform::kMaxPendingLanHandshakes);
+
+  std::vector<deskmate::platform::TcpByteIo> excess_clients(4);
+  for (auto& sock : excess_clients) {
+    CHECK(deskmate::platform::TcpByteIo::connect("127.0.0.1", tcp_port, sock,
+                                                 true));
+    server.pump();
+  }
+  for (int i = 0; i < 40; ++i) {
+    server.pump();
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  CHECK(server.pending_handshake_count() ==
+        deskmate::platform::kMaxPendingLanHandshakes);
+
+  // Excess sockets must have been closed by the server.
+  bool excess_closed = false;
+  std::array<std::uint8_t, 16> probe{};
+  for (int i = 0; i < 40; ++i) {
+    server.pump();
+    const auto r = excess_clients[0].read(probe);
+    if (r.status == deskmate::protocol::IoStatus::Closed ||
+        r.status == deskmate::protocol::IoStatus::Error) {
+      excess_closed = true;
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  CHECK(excess_closed);
+
+  // Close all idle/excess sockets and drain server pending list.
+  for (auto& sock : excess_clients) {
+    sock.close();
+  }
+  for (auto& sock : idle_clients) {
+    sock.close();
+  }
+  for (int i = 0; i < 80; ++i) {
+    server.pump();
+    if (server.pending_handshake_count() == 0) {
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  CHECK(server.pending_handshake_count() == 0);
+
+  // 2) Concurrent one-time QR token handshakes: two clients race with the same
+  // QR token; strictly one must succeed and the other must be rejected.
+  CHECK(pairing.refresh_pairing());
+  const std::string qr_uri = pairing.build_pairing_qr_uri(
+      "127.0.0.1", tcp_port, "DeskMate-Cap", store.host_fingerprint(), true);
+  deskmate::lan::LanPairingEndpoint parsed_ep;
+  CHECK(deskmate::lan::parse_pairing_uri(qr_uri, parsed_ep, true) ==
+        deskmate::lan::LanPolicyError::Ok);
+
+  const auto client_a_id = make_client_identity(0xA1);
+  const auto client_b_id = make_client_identity(0xB2);
+
+  deskmate::platform::TcpByteIo tcp_a;
+  deskmate::platform::TcpByteIo tcp_b;
+  CHECK(deskmate::platform::TcpByteIo::connect("127.0.0.1", tcp_port, tcp_a,
+                                               true));
+  CHECK(deskmate::platform::TcpByteIo::connect("127.0.0.1", tcp_port, tcp_b,
+                                               true));
+
+  auto cfg_a = make_client_hs_config(
+      client_a_id, deskmate::lan::LanHandshakeMode::FirstPairQr);
+  cfg_a.qr_token = parsed_ep.token;
+  cfg_a.device_name = "ConcurrentClientA";
+
+  auto cfg_b = make_client_hs_config(
+      client_b_id, deskmate::lan::LanHandshakeMode::FirstPairQr);
+  cfg_b.qr_token = parsed_ep.token;
+  cfg_b.device_name = "ConcurrentClientB";
+
+  deskmate::lan::LanHandshake hs_a(tcp_a, std::move(cfg_a));
+  deskmate::lan::LanHandshake hs_b(tcp_b, std::move(cfg_b));
+  hs_a.start();
+  hs_b.start();
+
+  // Pump both clients and the server in lockstep so both ClientHello frames
+  // race concurrently for the single QR token.
+  for (int i = 0; i < 400; ++i) {
+    hs_a.pump();
+    hs_b.pump();
+    server.pump();
+    const bool a_done =
+        hs_a.state() == deskmate::lan::LanHandshakeState::Completed ||
+        hs_a.state() == deskmate::lan::LanHandshakeState::Failed;
+    const bool b_done =
+        hs_b.state() == deskmate::lan::LanHandshakeState::Completed ||
+        hs_b.state() == deskmate::lan::LanHandshakeState::Failed;
+    if (a_done && b_done && server.pending_handshake_count() == 0) {
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+
+  const int completed_count =
+      (hs_a.state() == deskmate::lan::LanHandshakeState::Completed ? 1 : 0) +
+      (hs_b.state() == deskmate::lan::LanHandshakeState::Completed ? 1 : 0);
+  const int failed_count =
+      (hs_a.state() == deskmate::lan::LanHandshakeState::Failed ? 1 : 0) +
+      (hs_b.state() == deskmate::lan::LanHandshakeState::Failed ? 1 : 0);
+  CHECK(completed_count == 1);
+  CHECK(failed_count == 1);
+  const auto peers = server.take_accepted_peers();
+  CHECK(peers.size() == 1);
+  CHECK(!pairing.is_qr_token_valid());
+
+  std::error_code ec;
+  std::filesystem::remove(trust_path, ec);
+}
+
 }  // namespace
 
 int main() {
@@ -631,6 +785,7 @@ int main() {
   test_discovery_responder_loopback();
   test_pairing_lockout_trust_reconnect_and_qr_replay();
   test_end_to_end_encrypted_session_udp_fec_fallback_and_abr();
+  test_pending_handshake_cap_and_concurrent_qr_token_single_use();
   if (g_failures != 0) {
     std::cerr << g_failures << " LAN host service test(s) failed.\n";
     return 1;

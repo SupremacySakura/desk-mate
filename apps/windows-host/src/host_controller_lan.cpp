@@ -70,8 +70,8 @@ struct WinMdnsState {
   std::wstring host_name;
   std::vector<std::wstring> keys;
   std::vector<std::wstring> values;
-  std::vector<PCWSTR> key_ptrs;
-  std::vector<PCWSTR> value_ptrs;
+  std::vector<PWSTR> key_ptrs;
+  std::vector<PWSTR> value_ptrs;
 };
 
 using FnDnsServiceRegister = DWORD(WINAPI*)(PDNS_SERVICE_REGISTER_REQUEST,
@@ -219,8 +219,8 @@ void HostController::register_win_mdns(std::uint16_t tcp_port,
     state->values.push_back(utf8_to_wide(v));
   }
   for (std::size_t i = 0; i < state->keys.size(); ++i) {
-    state->key_ptrs.push_back(state->keys[i].c_str());
-    state->value_ptrs.push_back(state->values[i].c_str());
+    state->key_ptrs.push_back(state->keys[i].data());
+    state->value_ptrs.push_back(state->values[i].data());
   }
 
   auto* inst = new DNS_SERVICE_INSTANCE{};
@@ -387,6 +387,73 @@ void HostController::stop_lan_services() {
     }
     lan_local_ip_.clear();
   }
+
+  std::vector<std::shared_ptr<LinkChannel>> active_lan;
+  {
+    std::lock_guard lock(mutex_);
+    for (auto it = channels_.begin(); it != channels_.end();) {
+      if (it->second != nullptr && it->second->is_lan) {
+        active_lan.push_back(it->second);
+        it = channels_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    for (auto it = finished_channels_.begin(); it != finished_channels_.end();) {
+      if (*it != nullptr && (*it)->is_lan) {
+        active_lan.push_back(*it);
+        it = finished_channels_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    if (selected_link_id_ != 0 && channels_.count(selected_link_id_) == 0) {
+      selected_link_id_ = channels_.empty() ? 0 : channels_.begin()->first;
+    }
+  }
+  if (active_lan.empty()) {
+    return;
+  }
+  for (auto& ch : active_lan) {
+    ch->stop_requested.store(true, std::memory_order_release);
+    ch->capture_sync.request_stop();
+    wake_channel(ch);
+    if (ch->session != nullptr) {
+      ch->session->stop();
+    }
+  }
+  for (auto& ch : active_lan) {
+    if (ch->worker.joinable()) {
+      ch->worker.join();
+    }
+    ch->capture_sync.stop_and_join();
+    stop_capture_for_channel(ch);
+    if (ch->owns_virtual_display) {
+      capture_snapback_before_destroy_unlocked(ch);
+      window_snapback_.cancel_for_link(ch->link_id);
+      ch->snapback_restored_for_display = false;
+      vdd_.destroy_display(ch->link_id);
+      invalidate_vdd_status();
+      ch->owns_virtual_display = false;
+    }
+    if (ch->session != nullptr) {
+      ch->session->close_transport();
+    }
+    if (ch->injector != nullptr) {
+      ch->injector->reset();
+    }
+    if (active_mic_link_id_.load(std::memory_order_acquire) == ch->link_id) {
+      active_mic_link_id_.store(0, std::memory_order_release);
+      virtual_mic_.stop();
+    }
+    ch->mic_enabled.store(false, std::memory_order_release);
+    ch->mic_muted.store(false, std::memory_order_release);
+    ch->mic_rms_level.store(0.0F, std::memory_order_release);
+    touch_bar_.on_link_disconnected(ch->link_id);
+    notify_arbiter_lan_disconnected(ch);
+  }
+  update_power_assertion();
+  sync_audio_capture();
 }
 
 void HostController::lan_worker_loop() {
@@ -425,10 +492,11 @@ void HostController::attach_lan_peer(deskmate::platform::AcceptedLanPeer peer) {
   ch->is_lan = true;
   ch->lan_fingerprint = peer.peer.fingerprint;
   ch->lan_peer_ip = peer.peer_ip;
-  ch->arbiter_key =
+  const std::string stable_lan_id =
       !peer.peer.fingerprint.empty() ? peer.peer.fingerprint : peer.peer_ip;
-  ch->key = "lan:" + ch->arbiter_key;
-  ch->device_id = "lan:" + ch->arbiter_key;
+  ch->arbiter_key = resolve_lan_arbiter_key(peer.peer, peer.peer_ip);
+  ch->key = "lan:" + stable_lan_id;
+  ch->device_id = "lan:" + stable_lan_id;
   ch->device_name = peer.peer.device_name.empty()
                         ? ("LAN (" + peer.peer_ip + ")")
                         : peer.peer.device_name;

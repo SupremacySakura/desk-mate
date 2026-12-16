@@ -5,10 +5,12 @@
 #include "deskmate/windows/aoa_links.hpp"
 
 #include <atomic>
+#include <cctype>
 #include <cstdint>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 
 namespace deskmate::windows {
 
@@ -69,5 +71,54 @@ class LanLinkTransport final : public LinkTransport {
   mutable std::mutex error_mutex_;
   std::string last_error_;
 };
+
+[[nodiscard]] inline std::string normalize_arbiter_device_key(
+    std::string_view raw) {
+  std::string out;
+  out.reserve(raw.size());
+  for (unsigned char ch : raw) {
+    if (std::isalnum(ch) != 0) {
+      out.push_back(static_cast<char>(std::tolower(ch)));
+    }
+  }
+  return out;
+}
+
+[[nodiscard]] inline std::string resolve_usb_arbiter_key(
+    const deskmate::platform::AoaIdentity& identity,
+    std::string_view display_name = {}) {
+  if (!display_name.empty()) {
+    const std::string norm = normalize_arbiter_device_key(display_name);
+    if (!norm.empty()) {
+      return norm;
+    }
+  }
+  const std::string aoa_name = deskmate::platform::aoa_display_name(identity);
+  if (!aoa_name.empty()) {
+    const std::string norm = normalize_arbiter_device_key(aoa_name);
+    if (!norm.empty()) {
+      return norm;
+    }
+  }
+  if (!identity.serial.empty()) {
+    return "serial:" + normalize_arbiter_device_key(identity.serial);
+  }
+  return deskmate::platform::aoa_device_id(identity);
+}
+
+[[nodiscard]] inline std::string resolve_lan_arbiter_key(
+    const deskmate::lan::LanPeerIdentity& peer,
+    std::string_view peer_ip = {}) {
+  if (!peer.device_name.empty()) {
+    const std::string norm = normalize_arbiter_device_key(peer.device_name);
+    if (!norm.empty()) {
+      return norm;
+    }
+  }
+  if (!peer.fingerprint.empty()) {
+    return "lan:" + peer.fingerprint;
+  }
+  return "lan:" + std::string(peer_ip);
+}
 
 }  // namespace deskmate::windows

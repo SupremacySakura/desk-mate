@@ -276,9 +276,11 @@ void HostController::start_service_internal() {
   auto disc = std::make_unique<LibusbAoaDiscovery>();
   disc->set_log_callback([this](std::string msg) { append_log(msg); });
   if (!disc->initialized()) {
-    std::lock_guard lock(mutex_);
-    discovery_error_ = disc->last_error();
-    append_log("[discovery] 初始化失败: " + discovery_error_);
+    {
+      std::lock_guard lock(mutex_);
+      discovery_error_ = disc->last_error();
+      append_log("[discovery] 初始化失败: " + discovery_error_);
+    }
     start_lan_services();
     return;
   }

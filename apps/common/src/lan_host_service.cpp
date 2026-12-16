@@ -755,6 +755,7 @@ bool LanPairingSessionManager::refresh_pairing() {
   deskmate::lan::secure_zero(new_token.data(), new_token.size());
   qr_created_ns_ = clock_.now_ns();
   qr_valid_ = true;
+  qr_in_flight_ = false;
   pin_guard_.reset_for_new_pin();
   return true;
 }
@@ -819,9 +820,30 @@ std::uint64_t LanPairingSessionManager::qr_remaining_seconds() const noexcept {
   return (qr_ttl_ns_ - elapsed) / 1'000'000'000ULL;
 }
 
+bool LanPairingSessionManager::try_acquire_qr_token(
+    std::array<std::uint8_t, 16>& out_token) noexcept {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (!qr_valid_ || qr_in_flight_) {
+    return false;
+  }
+  const std::uint64_t now = clock_.now_ns();
+  if (now < qr_created_ns_ || (now - qr_created_ns_) > qr_ttl_ns_) {
+    return false;
+  }
+  qr_in_flight_ = true;
+  out_token = qr_token_;
+  return true;
+}
+
+void LanPairingSessionManager::release_qr_token() noexcept {
+  std::lock_guard<std::mutex> lock(mutex_);
+  qr_in_flight_ = false;
+}
+
 void LanPairingSessionManager::consume_qr_token() noexcept {
   std::lock_guard<std::mutex> lock(mutex_);
   qr_valid_ = false;
+  qr_in_flight_ = false;
   deskmate::lan::secure_zero(qr_token_.data(), qr_token_.size());
 }
 
@@ -1219,7 +1241,15 @@ struct LanHostServer::PendingConnection {
   deskmate::lan::LanHandshakeMode mode{
       deskmate::lan::LanHandshakeMode::FirstPairPin};
   std::uint64_t accepted_ns{0};
+  LanPairingSessionManager* qr_owner{nullptr};
+  bool holds_qr_token{false};
   bool done{false};
+
+  ~PendingConnection() noexcept {
+    if (holds_qr_token && qr_owner != nullptr) {
+      qr_owner->release_qr_token();
+    }
+  }
 };
 
 LanHostServer::LanHostServer(LanIdentityStore& identity_store,
@@ -1314,12 +1344,16 @@ bool LanHostServer::try_initialize_handshake(PendingConnection& conn) {
     } else if (submode ==
                static_cast<std::uint8_t>(
                    deskmate::lan::LanHandshakeMode::FirstPairQr)) {
-      if (!pairing_manager_.is_qr_token_valid()) {
+      std::array<std::uint8_t, 16> acquired_token{};
+      if (!pairing_manager_.try_acquire_qr_token(acquired_token)) {
         conn.done = true;
         return false;
       }
+      conn.qr_owner = &pairing_manager_;
+      conn.holds_qr_token = true;
       hs_cfg.mode = deskmate::lan::LanHandshakeMode::FirstPairQr;
-      hs_cfg.qr_token = pairing_manager_.current_qr_token();
+      hs_cfg.qr_token = acquired_token;
+      deskmate::lan::secure_zero(acquired_token.data(), acquired_token.size());
     } else {
       conn.done = true;
       return false;
@@ -1375,6 +1409,7 @@ void LanHostServer::pump_pending(PendingConnection& conn,
   const auto& keys = *maybe_keys;
   if (conn.mode == deskmate::lan::LanHandshakeMode::FirstPairQr) {
     pairing_manager_.consume_qr_token();
+    conn.holds_qr_token = false;
   }
   (void)identity_store_.trust_device(keys.peer);
 
@@ -1402,11 +1437,16 @@ void LanHostServer::pump() {
   }
   const std::uint64_t now_ns = clock_.now_ns();
 
-  // Accept incoming connections up to a modest cap per pump.
-  for (int i = 0; i < 8; ++i) {
+  // Accept incoming connections up to a bounded cap per pump and reject
+  // excess connections immediately when pending_ reaches kMaxPendingLanHandshakes.
+  for (int i = 0; i < 16; ++i) {
     TcpByteIo client;
     if (!listener_.accept(client, config_.allow_loopback)) {
       break;
+    }
+    if (pending_.size() >= kMaxPendingLanHandshakes) {
+      client.close();
+      continue;
     }
     auto conn = std::make_unique<PendingConnection>();
     conn->tcp_io = std::make_unique<TcpByteIo>(std::move(client));

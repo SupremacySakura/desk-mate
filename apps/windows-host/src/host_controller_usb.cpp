@@ -1,5 +1,6 @@
 #include "deskmate/windows/host_controller.hpp"
 #include "deskmate/windows/host_session.hpp"
+#include "deskmate/windows/lan_link_transport.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -506,7 +507,10 @@ void HostController::discovery_loop() {
                       " bcdUSB=0x%04x maxPkt=%u",
                       static_cast<unsigned>(ch->session->usb_bcd()),
                       static_cast<unsigned>(ch->session->bulk_out_max_packet()));
-        ch->arbiter_key = !final_dev_id.empty() ? final_dev_id : final_key;
+        ch->arbiter_key = resolve_usb_arbiter_key(resolved_id, ch->device_name);
+        if (ch->arbiter_key.empty()) {
+          ch->arbiter_key = !final_dev_id.empty() ? final_dev_id : final_key;
+        }
         notify_arbiter_usb_connected(ch);
         append_log("[link " + std::to_string(ch->link_id) + "] 已接入 " +
                    ch->device_name + " (" + final_dev_id + ") usbSpeed=" +

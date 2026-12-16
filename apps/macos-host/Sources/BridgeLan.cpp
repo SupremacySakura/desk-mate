@@ -112,6 +112,31 @@ void attach_lan_peer(DMBridge *bridge,
     return;
   }
 
+  {
+    std::lock_guard lock(bridge->device_policy_mutex);
+    bridge->manually_disconnected_ids.erase(device_id);
+    bridge->manually_disconnected_names.erase(device_id);
+    bridge->passively_disconnected_reasons.erase(device_id);
+  }
+  {
+    std::lock_guard snap_lock(bridge->snapshot_mutex);
+    auto erase_pair = [&device_id](std::vector<std::string> &ids,
+                                   std::vector<std::string> &names) {
+      for (std::size_t i = ids.size(); i > 0; --i) {
+        if (ids[i - 1] == device_id) {
+          ids.erase(ids.begin() + static_cast<std::ptrdiff_t>(i - 1));
+          if (i - 1 < names.size()) {
+            names.erase(names.begin() + static_cast<std::ptrdiff_t>(i - 1));
+          }
+        }
+      }
+    };
+    erase_pair(bridge->manually_disconnected_device_ids,
+               bridge->manually_disconnected_device_names);
+    erase_pair(bridge->passively_disconnected_device_ids,
+               bridge->passively_disconnected_device_names);
+  }
+
   const std::string arbiter_key = resolve_lan_arbiter_key(accepted.peer);
   bool start_silenced = false;
   {
@@ -367,6 +392,20 @@ void notify_arbiter_usb_disconnected(
           other->arbiter_device_key == key) {
         other->lan_silenced.store(false, std::memory_order_release);
         other->needs_keyframe.store(true, std::memory_order_release);
+        bool capture_wanted = false;
+        bool input_wanted = false;
+        {
+          std::lock_guard slock(other->session_mutex);
+          if (other->session != nullptr && !other->session->is_terminal()) {
+            capture_wanted = other->session->capture_encoding_intent();
+            input_wanted = other->session->input_injection_intent();
+          }
+        }
+        const int32_t capture_int = capture_wanted ? 1 : 0;
+        const int32_t input_int = input_wanted ? 1 : 0;
+        other->last_dispatched_capture_intent.store(capture_int);
+        dispatch_intent(bridge, other->link_id, capture_int, input_int);
+        other->wake_cv.notify_all();
         other->log("[lan] resumed LAN stream after USB disconnect for " + key);
       }
     }

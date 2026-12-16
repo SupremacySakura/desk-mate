@@ -1,3 +1,4 @@
+#include "../Sources/BridgeInternal.hpp"
 #include "DMBridge.h"
 #include "deskmate/lan_crypto.hpp"
 #include "deskmate/lan_transport.hpp"
@@ -10,11 +11,56 @@
 #include <cstring>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <unistd.h>
+#include <vector>
 
 namespace {
+
+struct TestDeviceBoundary final : deskmate::protocol::DeviceBoundary {
+  deskmate::protocol::BoundaryResult prepare_stream(
+      const deskmate::protocol::StreamProfile &, std::uint32_t) override {
+    return deskmate::protocol::BoundaryResult::Ok;
+  }
+  deskmate::protocol::BoundaryResult commit_stream(
+      const deskmate::protocol::StreamProfile &, std::uint32_t,
+      std::uint32_t) override {
+    return deskmate::protocol::BoundaryResult::Ok;
+  }
+};
+
+struct IntentEvent {
+  std::uint64_t link_id{0};
+  std::int32_t capture{0};
+  std::int32_t input{0};
+};
+
+struct IntentRecorder {
+  std::mutex mutex;
+  std::vector<IntentEvent> events;
+
+  void record(std::uint64_t link_id, std::int32_t capture, std::int32_t input) {
+    std::lock_guard lock(mutex);
+    events.push_back(IntentEvent{link_id, capture, input});
+  }
+  void clear() {
+    std::lock_guard lock(mutex);
+    events.clear();
+  }
+  std::vector<IntentEvent> snapshot() {
+    std::lock_guard lock(mutex);
+    return events;
+  }
+};
+
+void on_test_link_intent(uint64_t link_id, int32_t capture, int32_t input,
+                         void *ctx) {
+  if (ctx != nullptr) {
+    static_cast<IntentRecorder *>(ctx)->record(link_id, capture, input);
+  }
+}
 
 int g_failures = 0;
 
@@ -170,7 +216,29 @@ int main() {
   }
   CHECK(became_trusted);
 
-  // 4. Reconnect via TrustedReconnect (1-RTT) and verify LAN link in snapshot.
+  // Seed stale manual-disconnect state for this LAN peer to verify
+  // attach_lan_peer() clears it on reconnect.
+  const std::string client_fp =
+      deskmate::lan::compute_device_fingerprint(client_pub);
+  const std::string client_dev_id = "lan:" + client_fp;
+  {
+    std::lock_guard lock(bridge->device_policy_mutex);
+    bridge->manually_disconnected_ids.insert(client_dev_id);
+    bridge->manually_disconnected_names[client_dev_id] = "TestTablet";
+  }
+  {
+    std::lock_guard snap_lock(bridge->snapshot_mutex);
+    bridge->manually_disconnected_device_ids.push_back(client_dev_id);
+    bridge->manually_disconnected_device_names.push_back("TestTablet");
+  }
+
+  IntentRecorder intent_recorder;
+  dm_bridge_set_link_intent_callback(bridge, on_test_link_intent,
+                                     &intent_recorder);
+
+  // 4. Reconnect via TrustedReconnect (1-RTT), bring session to Streaming,
+  //    verify stale manual-disconnect cleared, and verify USB plug/unplug
+  //    silences and then restores LAN capture/input intent.
   {
     deskmate::platform::TcpByteIo io;
     CHECK(deskmate::platform::TcpByteIo::connect(
@@ -193,19 +261,111 @@ int main() {
           };
       deskmate::lan::LanHandshake hs(io, hs_cfg);
       CHECK(drive_client_handshake(hs));
+      CHECK(hs.session_keys().has_value());
 
       bool found_lan_link = false;
+      std::shared_ptr<DeviceLink> lan_link;
       for (int i = 0; i < 60; ++i) {
         const std::string snap = take_cstr(dm_bridge_snapshot(bridge));
         if (snap.find("\"isLan\":true") != std::string::npos) {
           found_lan_link = true;
-          break;
+          for (const auto &lk : deskmate::macos_bridge::snapshot_links(bridge)) {
+            if (lk != nullptr && lk->is_lan_link &&
+                lk->lan_fingerprint == client_fp) {
+              lan_link = lk;
+              break;
+            }
+          }
+          if (lan_link != nullptr) {
+            break;
+          }
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
       }
       CHECK(found_lan_link);
+      CHECK(lan_link != nullptr);
+      {
+        std::lock_guard lock(bridge->device_policy_mutex);
+        CHECK(bridge->manually_disconnected_ids.count(client_dev_id) == 0);
+      }
+
+      if (hs.session_keys().has_value() && lan_link != nullptr) {
+        const auto &keys = *hs.session_keys();
+        deskmate::lan::EncryptedByteIo enc_io(
+            io, keys.k_tcp_c2h, keys.k_tcp_h2c, keys.session_nonce);
+        deskmate::protocol::SteadyClock dev_clock;
+        deskmate::protocol::DeviceSessionConfig dev_cfg;
+        dev_cfg.session_nonce = keys.session_nonce;
+        dev_cfg.client_platform = deskmate::protocol::ClientPlatform::Android;
+        dev_cfg.capabilities.encoders = {deskmate::protocol::VideoEncoder::H264};
+        dev_cfg.capabilities.pixel_formats = {
+            deskmate::protocol::PixelFormat::Nv12};
+        dev_cfg.capabilities.resolutions = {{1920, 1080, 60}};
+        TestDeviceBoundary dev_boundary;
+        deskmate::protocol::SurfaceOwner surface;
+        (void)surface.attach();
+        deskmate::protocol::DeviceSession dev_session(
+            enc_io, dev_clock, dev_cfg, &dev_boundary, &surface);
+        (void)dev_session.attach_surface();
+        dev_session.start();
+
+        bool lan_streaming = false;
+        for (int i = 0; i < 300; ++i) {
+          dev_session.pump();
+          (void)enc_io.flush_tx();
+          if (lan_link->last_dispatched_capture_intent.load() == 1) {
+            lan_streaming = true;
+            break;
+          }
+          std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        CHECK(lan_streaming);
+
+        // Simulate same-device USB plug-in -> LAN must be silenced with intent (0, 0).
+        intent_recorder.clear();
+        auto usb_link = std::make_shared<DeviceLink>();
+        usb_link->bridge = bridge;
+        usb_link->is_lan_link = false;
+        usb_link->active_device_valid = true;
+        usb_link->active_device.id = "usb:test-serial";
+        usb_link->active_device.name = "TestTablet";
+        deskmate::macos_bridge::notify_arbiter_usb_connected(bridge, usb_link);
+        CHECK(lan_link->lan_silenced.load(std::memory_order_acquire));
+        CHECK(lan_link->last_dispatched_capture_intent.load() == 0);
+        {
+          const auto evs = intent_recorder.snapshot();
+          bool saw_silence = false;
+          for (const auto &ev : evs) {
+            if (ev.link_id == lan_link->link_id && ev.capture == 0 &&
+                ev.input == 0) {
+              saw_silence = true;
+            }
+          }
+          CHECK(saw_silence);
+        }
+
+        // Simulate USB unplug -> LAN must resume and re-dispatch capture/input intent (1, 1).
+        intent_recorder.clear();
+        deskmate::macos_bridge::notify_arbiter_usb_disconnected(bridge,
+                                                                usb_link);
+        CHECK(!lan_link->lan_silenced.load(std::memory_order_acquire));
+        CHECK(lan_link->needs_keyframe.load(std::memory_order_acquire));
+        CHECK(lan_link->last_dispatched_capture_intent.load() == 1);
+        {
+          const auto evs = intent_recorder.snapshot();
+          bool saw_resume = false;
+          for (const auto &ev : evs) {
+            if (ev.link_id == lan_link->link_id && ev.capture == 1 &&
+                ev.input == 1) {
+              saw_resume = true;
+            }
+          }
+          CHECK(saw_resume);
+        }
+      }
     }
   }
+  dm_bridge_set_link_intent_callback(bridge, nullptr, nullptr);
 
   // 5. Clear trusted devices and stop LAN service.
   CHECK(dm_bridge_lan_clear_trusted_devices(bridge) == 0);
