@@ -23,6 +23,11 @@ add_library(deskmate_protocol STATIC
     core/src/session.cpp
     core/src/host_session.cpp
     core/src/device_session.cpp
+    core/src/lan_crypto.cpp
+    core/src/lan_policy.cpp
+    core/src/lan_fec.cpp
+    core/src/lan_transport.cpp
+    core/src/lan_video.cpp
 )
 
 target_include_directories(deskmate_protocol PUBLIC

@@ -674,6 +674,19 @@ class HostSession {
   [[nodiscard]] SessionCommandStatus send_mic_control(
       const MicControlMessage& message);
   [[nodiscard]] std::vector<MicControlMessage> take_mic_control_messages();
+  [[nodiscard]] SessionCommandStatus send_lan_video_config(
+      const LanVideoConfigMessage& message);
+  [[nodiscard]] std::vector<LanVideoConfigMessage>
+  take_lan_video_config_messages();
+  [[nodiscard]] const std::optional<LanVideoConfigMessage>& lan_video_config()
+      const;
+  [[nodiscard]] std::uint64_t lan_video_config_revision() const;
+  [[nodiscard]] SessionCommandStatus send_lan_transport_feedback(
+      const LanTransportFeedbackMessage& message);
+  [[nodiscard]] std::vector<LanTransportFeedbackMessage>
+  take_lan_transport_feedback_messages();
+  [[nodiscard]] const std::optional<LanTransportFeedbackMessage>&
+  last_lan_transport_feedback() const;
 
  private:
   struct Impl;
@@ -740,6 +753,19 @@ class DeviceSession {
   [[nodiscard]] SessionCommandStatus send_mic_control(
       const MicControlMessage& message);
   [[nodiscard]] std::vector<MicControlMessage> take_mic_control_messages();
+  [[nodiscard]] SessionCommandStatus send_lan_video_config(
+      const LanVideoConfigMessage& message);
+  [[nodiscard]] std::vector<LanVideoConfigMessage>
+  take_lan_video_config_messages();
+  [[nodiscard]] const std::optional<LanVideoConfigMessage>& lan_video_config()
+      const;
+  [[nodiscard]] std::uint64_t lan_video_config_revision() const;
+  [[nodiscard]] SessionCommandStatus send_lan_transport_feedback(
+      const LanTransportFeedbackMessage& message);
+  [[nodiscard]] std::vector<LanTransportFeedbackMessage>
+  take_lan_transport_feedback_messages();
+  [[nodiscard]] const std::optional<LanTransportFeedbackMessage>&
+  last_lan_transport_feedback() const;
   [[nodiscard]] WorkMode work_mode() const;
   [[nodiscard]] HostCapabilities host_capabilities() const;
   [[nodiscard]] SessionCommandStatus request_idr();

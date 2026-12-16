@@ -134,6 +134,14 @@ struct HostSession::Impl final : EndpointCore {
       handle_set_color_profile_impl(header, message);
       return;
     }
+    if (message.opcode == ControlOpcode::LanVideoConfig) {
+      handle_lan_video_config_impl(header, message);
+      return;
+    }
+    if (message.opcode == ControlOpcode::LanTransportFeedback) {
+      handle_lan_transport_feedback_impl(header, message);
+      return;
+    }
     if (message.opcode == ControlOpcode::RequestIdr) {
       const auto recovery_id = decode_recovery_id(message.body);
       const auto stream = negotiated_stream();
@@ -369,6 +377,43 @@ struct HostSession::Impl final : EndpointCore {
 
   std::vector<MicControlMessage> take_mic_control_messages() {
     return take_mic_control_messages_impl();
+  }
+
+  SessionCommandStatus send_lan_video_config(
+      const LanVideoConfigMessage& message) {
+    const std::uint32_t config_id =
+        negotiated_stream().has_value() ? negotiated_stream()->config_id : 0;
+    return send_lan_video_config_impl(message, config_id);
+  }
+
+  std::vector<LanVideoConfigMessage> take_lan_video_config_messages() {
+    return take_lan_video_config_messages_impl();
+  }
+
+  [[nodiscard]] const std::optional<LanVideoConfigMessage>& lan_video_config()
+      const {
+    return lan_video_config_impl();
+  }
+
+  [[nodiscard]] std::uint64_t lan_video_config_revision() const {
+    return lan_video_config_revision_impl();
+  }
+
+  SessionCommandStatus send_lan_transport_feedback(
+      const LanTransportFeedbackMessage& message) {
+    const std::uint32_t config_id =
+        negotiated_stream().has_value() ? negotiated_stream()->config_id : 0;
+    return send_lan_transport_feedback_impl(message, config_id);
+  }
+
+  std::vector<LanTransportFeedbackMessage>
+  take_lan_transport_feedback_messages() {
+    return take_lan_transport_feedback_messages_impl();
+  }
+
+  [[nodiscard]] const std::optional<LanTransportFeedbackMessage>&
+  last_lan_transport_feedback() const {
+    return last_lan_transport_feedback_impl();
   }
 
   void process_audio(const Header& header,
@@ -1698,6 +1743,33 @@ SessionCommandStatus HostSession::send_mic_control(
 }
 std::vector<MicControlMessage> HostSession::take_mic_control_messages() {
   return impl_->take_mic_control_messages();
+}
+SessionCommandStatus HostSession::send_lan_video_config(
+    const LanVideoConfigMessage& message) {
+  return impl_->send_lan_video_config(message);
+}
+std::vector<LanVideoConfigMessage>
+HostSession::take_lan_video_config_messages() {
+  return impl_->take_lan_video_config_messages();
+}
+const std::optional<LanVideoConfigMessage>& HostSession::lan_video_config()
+    const {
+  return impl_->lan_video_config();
+}
+std::uint64_t HostSession::lan_video_config_revision() const {
+  return impl_->lan_video_config_revision();
+}
+SessionCommandStatus HostSession::send_lan_transport_feedback(
+    const LanTransportFeedbackMessage& message) {
+  return impl_->send_lan_transport_feedback(message);
+}
+std::vector<LanTransportFeedbackMessage>
+HostSession::take_lan_transport_feedback_messages() {
+  return impl_->take_lan_transport_feedback_messages();
+}
+const std::optional<LanTransportFeedbackMessage>&
+HostSession::last_lan_transport_feedback() const {
+  return impl_->last_lan_transport_feedback();
 }
 
 }  // namespace deskmate::protocol

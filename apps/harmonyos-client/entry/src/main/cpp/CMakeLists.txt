@@ -24,6 +24,11 @@ add_library(deskmate_device SHARED
     ${DESKMATE_CORE}/src/session.cpp
     ${DESKMATE_CORE}/src/host_session.cpp
     ${DESKMATE_CORE}/src/device_session.cpp
+    ${DESKMATE_CORE}/src/lan_crypto.cpp
+    ${DESKMATE_CORE}/src/lan_policy.cpp
+    ${DESKMATE_CORE}/src/lan_fec.cpp
+    ${DESKMATE_CORE}/src/lan_transport.cpp
+    ${DESKMATE_CORE}/src/lan_video.cpp
 )
 
 target_include_directories(deskmate_device PRIVATE

@@ -107,6 +107,14 @@ struct DeviceSession::Impl final : EndpointCore {
       handle_set_color_profile_impl(header, message);
       return;
     }
+    if (message.opcode == ControlOpcode::LanVideoConfig) {
+      handle_lan_video_config_impl(header, message);
+      return;
+    }
+    if (message.opcode == ControlOpcode::LanTransportFeedback) {
+      handle_lan_transport_feedback_impl(header, message);
+      return;
+    }
     if (message.opcode == ControlOpcode::StreamPrepare) {
       handle_stream_prepare(header, message);
       return;
@@ -990,6 +998,43 @@ struct DeviceSession::Impl final : EndpointCore {
     return take_mic_control_messages_impl();
   }
 
+  SessionCommandStatus send_lan_video_config(
+      const LanVideoConfigMessage& message) {
+    const std::uint32_t config_id =
+        negotiated_stream().has_value() ? negotiated_stream()->config_id : 0;
+    return send_lan_video_config_impl(message, config_id);
+  }
+
+  std::vector<LanVideoConfigMessage> take_lan_video_config_messages() {
+    return take_lan_video_config_messages_impl();
+  }
+
+  [[nodiscard]] const std::optional<LanVideoConfigMessage>& lan_video_config()
+      const {
+    return lan_video_config_impl();
+  }
+
+  [[nodiscard]] std::uint64_t lan_video_config_revision() const {
+    return lan_video_config_revision_impl();
+  }
+
+  SessionCommandStatus send_lan_transport_feedback(
+      const LanTransportFeedbackMessage& message) {
+    const std::uint32_t config_id =
+        negotiated_stream().has_value() ? negotiated_stream()->config_id : 0;
+    return send_lan_transport_feedback_impl(message, config_id);
+  }
+
+  std::vector<LanTransportFeedbackMessage>
+  take_lan_transport_feedback_messages() {
+    return take_lan_transport_feedback_messages_impl();
+  }
+
+  [[nodiscard]] const std::optional<LanTransportFeedbackMessage>&
+  last_lan_transport_feedback() const {
+    return last_lan_transport_feedback_impl();
+  }
+
   std::uint64_t attach_surface() {
     if (surface_ == nullptr) {
       return 0;
@@ -1427,6 +1472,33 @@ SessionCommandStatus DeviceSession::send_mic_control(
 }
 std::vector<MicControlMessage> DeviceSession::take_mic_control_messages() {
   return impl_->take_mic_control_messages();
+}
+SessionCommandStatus DeviceSession::send_lan_video_config(
+    const LanVideoConfigMessage& message) {
+  return impl_->send_lan_video_config(message);
+}
+std::vector<LanVideoConfigMessage>
+DeviceSession::take_lan_video_config_messages() {
+  return impl_->take_lan_video_config_messages();
+}
+const std::optional<LanVideoConfigMessage>& DeviceSession::lan_video_config()
+    const {
+  return impl_->lan_video_config();
+}
+std::uint64_t DeviceSession::lan_video_config_revision() const {
+  return impl_->lan_video_config_revision();
+}
+SessionCommandStatus DeviceSession::send_lan_transport_feedback(
+    const LanTransportFeedbackMessage& message) {
+  return impl_->send_lan_transport_feedback(message);
+}
+std::vector<LanTransportFeedbackMessage>
+DeviceSession::take_lan_transport_feedback_messages() {
+  return impl_->take_lan_transport_feedback_messages();
+}
+const std::optional<LanTransportFeedbackMessage>&
+DeviceSession::last_lan_transport_feedback() const {
+  return impl_->last_lan_transport_feedback();
 }
 WorkMode DeviceSession::work_mode() const { return impl_->work_mode(); }
 HostCapabilities DeviceSession::host_capabilities() const {
