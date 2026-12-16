@@ -1368,9 +1368,9 @@ final class TouchInputEngine {
                 let cursor = currentTrackpadCursor(in: displayBounds)
                 sink.postMouse(type: .leftMouseUp, at: cursor, button: .left, deltaX: 0, deltaY: 0, clickState: clickCount)
                 multiFingerDragActive = false
-                gestureCooldownUntilZero = true
-                return true
             }
+            gestureCooldownUntilZero = true
+            return true
         }
 
         if count == 1, let c = contacts.values.first {
@@ -1852,9 +1852,12 @@ final class TouchInputEngine {
             }
             gestureCooldownUntilZero = true
         case .triggered, .cooldown:
+            beforeAction?()
             multiFingerDragActive = false
             gestureCooldownUntilZero = true
-        case .pendingStabilization, .ignored:
+        case .pendingStabilization:
+            beforeAction?()
+        case .ignored:
             break
         }
         return true

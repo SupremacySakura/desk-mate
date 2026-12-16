@@ -211,13 +211,19 @@ public enum SymbolicHotKeysParser {
         return out
     }
 
-    public static func parse(
+    public enum Resolution: Equatable {
+        case explicitlyDisabled
+        case customBinding(SymbolicHotKeyBinding)
+        case useSystemDefault
+    }
+
+    public static func resolve(
         dictionary: [String: Any]?,
         hotkeyID: Int
-    ) -> SymbolicHotKeyBinding? {
+    ) -> Resolution {
         guard let root = dictionary,
               let entry = root[String(hotkeyID)] as? [String: Any] else {
-            return nil
+            return .useSystemDefault
         }
         let enabled: Bool
         if let b = entry["enabled"] as? Bool {
@@ -227,12 +233,14 @@ public enum SymbolicHotKeysParser {
         } else {
             enabled = false
         }
-        guard enabled,
-              let value = entry["value"] as? [String: Any],
+        guard enabled else {
+            return .explicitlyDisabled
+        }
+        guard let value = entry["value"] as? [String: Any],
               (value["type"] as? String) == "standard",
               let params = value["parameters"] as? [Any],
               params.count >= 3 else {
-            return nil
+            return .useSystemDefault
         }
         let keyCodeInt: Int
         if let n = params[1] as? NSNumber {
@@ -240,11 +248,11 @@ public enum SymbolicHotKeysParser {
         } else if let i = params[1] as? Int {
             keyCodeInt = i
         } else {
-            return nil
+            return .useSystemDefault
         }
         // 65535 (0xFFFF) denotes an unbound symbolic key in macOS preferences.
         guard keyCodeInt >= 0 && keyCodeInt < 0xFFFF else {
-            return nil
+            return .useSystemDefault
         }
         let modRaw: UInt
         if let n = params[2] as? NSNumber {
@@ -256,10 +264,20 @@ public enum SymbolicHotKeysParser {
         } else {
             modRaw = 0
         }
-        return SymbolicHotKeyBinding(
+        return .customBinding(SymbolicHotKeyBinding(
             keyCode: CGKeyCode(keyCodeInt),
             modifiers: cgEventFlags(fromNSEventModifierRawValue: modRaw)
-        )
+        ))
+    }
+
+    public static func parse(
+        dictionary: [String: Any]?,
+        hotkeyID: Int
+    ) -> SymbolicHotKeyBinding? {
+        if case .customBinding(let binding) = resolve(dictionary: dictionary, hotkeyID: hotkeyID) {
+            return binding
+        }
+        return nil
     }
 }
 
@@ -310,54 +328,71 @@ public final class SystemMacGestureExecutor: MacSystemGestureExecutor {
         let hotkeys = symbolicHotKeysProvider()
         switch action {
         case .missionControl:
-            if let binding = SymbolicHotKeysParser.parse(
+            let res = SymbolicHotKeysParser.resolve(
                 dictionary: hotkeys,
                 hotkeyID: SymbolicHotKeysParser.missionControlID
-            ) {
+            )
+            switch res {
+            case .customBinding(let binding):
                 keyPoster(binding.keyCode, binding.modifiers)
-                return
-            }
-            if !openMissionControlApp([]) {
-                keyPoster(126, .maskControl)
+            case .explicitlyDisabled:
+                _ = openMissionControlApp([])
+            case .useSystemDefault:
+                if !openMissionControlApp([]) {
+                    keyPoster(126, .maskControl)
+                }
             }
         case .appExpose:
-            if let binding = SymbolicHotKeysParser.parse(
+            let res = SymbolicHotKeysParser.resolve(
                 dictionary: hotkeys,
                 hotkeyID: SymbolicHotKeysParser.appExposeID
-            ) {
+            )
+            switch res {
+            case .customBinding(let binding):
                 keyPoster(binding.keyCode, binding.modifiers)
-                return
-            }
-            if !openMissionControlApp(["2"]) {
-                keyPoster(125, .maskControl)
+            case .explicitlyDisabled:
+                _ = openMissionControlApp(["2"])
+            case .useSystemDefault:
+                if !openMissionControlApp(["2"]) {
+                    keyPoster(125, .maskControl)
+                }
             }
         case .showDesktop:
-            if let binding = SymbolicHotKeysParser.parse(
+            switch SymbolicHotKeysParser.resolve(
                 dictionary: hotkeys,
                 hotkeyID: SymbolicHotKeysParser.showDesktopID
             ) {
+            case .customBinding(let binding):
                 keyPoster(binding.keyCode, binding.modifiers)
+            case .explicitlyDisabled:
                 return
+            case .useSystemDefault:
+                keyPoster(103, [])
             }
-            keyPoster(103, [])
         case .spaceLeft:
-            if let binding = SymbolicHotKeysParser.parse(
+            switch SymbolicHotKeysParser.resolve(
                 dictionary: hotkeys,
                 hotkeyID: SymbolicHotKeysParser.moveLeftSpaceID
             ) {
+            case .customBinding(let binding):
                 keyPoster(binding.keyCode, binding.modifiers)
+            case .explicitlyDisabled:
                 return
+            case .useSystemDefault:
+                keyPoster(123, .maskControl)
             }
-            keyPoster(123, .maskControl)
         case .spaceRight:
-            if let binding = SymbolicHotKeysParser.parse(
+            switch SymbolicHotKeysParser.resolve(
                 dictionary: hotkeys,
                 hotkeyID: SymbolicHotKeysParser.moveRightSpaceID
             ) {
+            case .customBinding(let binding):
                 keyPoster(binding.keyCode, binding.modifiers)
+            case .explicitlyDisabled:
                 return
+            case .useSystemDefault:
+                keyPoster(124, .maskControl)
             }
-            keyPoster(124, .maskControl)
         }
     }
 }
@@ -486,6 +521,11 @@ public final class MultiFingerGestureRouter {
         }
 
         if !tracking {
+            if contactCount >= 4 && !policy.allowsFourFingerGesture {
+                cooldownUntilZero = true
+                tracking = false
+                return .cooldown
+            }
             tracking = true
             stabilizationStart = timestamp
             peakFingerCount = contactCount

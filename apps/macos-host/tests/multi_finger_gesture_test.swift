@@ -309,6 +309,101 @@ struct MultiFingerGestureTestMain {
             assertTrue(postedKeys.count == 1 && postedKeys[0].0 == 124 && postedKeys[0].1 == .maskControl, "Unconfigured Space Right falls back to Ctrl+Right")
         }
 
+        // 7. Regression: VirtualTrackpad HID stabilization window flushes old 1/2-finger HID contacts
+        //    and 3->2 drop before drag engages sets cooldown so 2-finger HID frames are suppressed.
+        do {
+            let prefs = StubPrefsProvider(MacTrackpadPreferences(threeFingerDrag: true))
+            let sink = RecordingTouchSink()
+            sink.hidAvailableModes.insert(.virtualTrackpad)
+            let exec = RecordingGestureExecutor()
+            let engine = TouchInputEngine(
+                sink: sink,
+                mode: .virtualTrackpad,
+                multiFingerGestureMode: .auto,
+                preferencesProvider: prefs,
+                gestureExecutor: exec
+            )
+
+            // Seed 2 active virtual trackpad HID contacts.
+            sendFrame(engine, bounds: bounds, kind: .touchDown, points: [(1, 0.40, 0.50), (2, 0.50, 0.50)], tUs: 10_000_000)
+            assertTrue(sink.hidFrames.last?.contacts.count == 2, "VirtualTrackpad HID initially has 2 active contacts")
+
+            // 3rd finger lands -> enters 45ms stabilization window -> must flush HID contacts immediately.
+            _ = engine.process(
+                makeDisplayTouch(.touchDown, id: 3, x: 0.60, y: 0.50, tUs: 10_010_000, commit: true, count: 3),
+                displayBounds: bounds,
+                now: 10.010
+            )
+            assertTrue(sink.hidFrames.last?.contacts.isEmpty == true, "Entering 3-finger stabilization immediately flushes VirtualTrackpad HID contacts")
+            let hidCountAfterFlush = sink.hidFrames.count
+
+            // 15ms later (still in stabilization, drag not active): lift 3rd finger (3->2) and move 2 fingers.
+            _ = engine.process(
+                makeDisplayTouch(.touchUp, id: 3, x: 0.60, y: 0.50, tUs: 10_025_000, commit: true, count: 2),
+                displayBounds: bounds,
+                now: 10.025
+            )
+            sendFrame(engine, bounds: bounds, kind: .touchMove, points: [(1, 0.40, 0.65), (2, 0.50, 0.65)], tUs: 10_040_000)
+            assertTrue(sink.hidFrames.count == hidCountAfterFlush, "3->2 drop from stabilization enforces cooldown and blocks 2-finger HID scroll/right-click")
+            assertTrue(exec.actions.isEmpty, "No OS gesture triggered on aborted 3->2 drop")
+        }
+
+        // 8. Regression: mode == .threeFingers with direct 4-finger landing enters .cooldown immediately.
+        do {
+            let prefs = StubPrefsProvider(MacTrackpadPreferences(threeFingerDrag: false))
+            let exec = RecordingGestureExecutor()
+            let router = MultiFingerGestureRouter(
+                mode: .threeFingers,
+                preferencesProvider: prefs,
+                executor: exec
+            )
+            let step = router.processFrame(
+                contactCount: 4,
+                centroidX: 0.5,
+                centroidY: 0.5,
+                timestamp: 1.000,
+                allowThreeFingerDrag: false
+            )
+            assertTrue(step == .cooldown, "Direct 4-finger landing under .threeFingers returns .cooldown")
+            assertTrue(router.isInCooldown, "Router enters cooldown on direct 4-finger landing under .threeFingers")
+            assertTrue(!router.isActive, "Router does not remain tracking on rejected 4-finger landing")
+            assertTrue(exec.actions.isEmpty, "No system gesture fired on rejected 4-finger landing")
+        }
+
+        // 9. Regression: SymbolicHotKeysParser 3-state resolution and SystemMacGestureExecutor disabled respect.
+        do {
+            let dict: [String: Any] = [
+                "32": ["enabled": false, "value": ["type": "standard", "parameters": [65535, 126, 262144]]],
+                "33": ["enabled": false, "value": ["type": "standard", "parameters": [65535, 125, 262144]]],
+                "36": ["enabled": false, "value": ["type": "standard", "parameters": [65535, 103, 0]]],
+                "79": ["enabled": false, "value": ["type": "standard", "parameters": [65535, 123, 262144]]],
+                "81": ["enabled": true] // enabled without custom value -> useSystemDefault
+            ]
+            assertTrue(SymbolicHotKeysParser.resolve(dictionary: dict, hotkeyID: 36) == .explicitlyDisabled, "ID 36 enabled=false resolves to .explicitlyDisabled")
+            assertTrue(SymbolicHotKeysParser.resolve(dictionary: dict, hotkeyID: 79) == .explicitlyDisabled, "ID 79 enabled=false resolves to .explicitlyDisabled")
+            assertTrue(SymbolicHotKeysParser.resolve(dictionary: dict, hotkeyID: 81) == .useSystemDefault, "ID 81 enabled=true without value resolves to .useSystemDefault")
+            assertTrue(SymbolicHotKeysParser.resolve(dictionary: dict, hotkeyID: 999) == .useSystemDefault, "Missing ID resolves to .useSystemDefault")
+
+            var postedKeys: [(CGKeyCode, CGEventFlags)] = []
+            var openedAppArgs: [[String]] = []
+            let exec = SystemMacGestureExecutor(
+                symbolicHotKeysProvider: { dict },
+                keyPoster: { code, flags in postedKeys.append((code, flags)) },
+                openMissionControlApp: { args in
+                    openedAppArgs.append(args)
+                    return true
+                }
+            )
+            exec.execute(.showDesktop)
+            exec.execute(.spaceLeft)
+            assertTrue(postedKeys.isEmpty, "Explicitly disabled IDs 36 and 79 do not post fallback shortcuts")
+            exec.execute(.spaceRight)
+            assertTrue(postedKeys.count == 1 && postedKeys[0].0 == 124 && postedKeys[0].1 == .maskControl, "ID 81 with enabled=true and no value posts system default Ctrl+Right")
+            exec.execute(.missionControl)
+            exec.execute(.appExpose)
+            assertTrue(openedAppArgs == [[], ["2"]], "Disabled IDs 32/33 still fall back to Mission Control.app public API")
+        }
+
         print("PASS macOS multi-finger gesture router & 4-finger Mission Control tests")
     }
 }

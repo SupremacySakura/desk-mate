@@ -5736,6 +5736,58 @@ void test_windows_multifinger_gestures_all_modes_and_stabilization() {
     CHECK(sink.shortcuts.size() == 1U);
     CHECK(sink.shortcuts[0] == ShortcutKey::TaskView);
     CHECK(inj.inject(make_mt_n(InputKind::TouchCancel, 0, 0.0F, 0.0F, true, 0), 2.08));
+
+    // Pending GameTouch left-click release (< 28ms window) must flush LeftUp
+    // immediately before entering 3-finger swipe / TaskView.
+    sink.mouse_events.clear();
+    sink.shortcuts.clear();
+    CHECK(inj.inject(make_mt_n(InputKind::TouchDown, 0, 0.5F, 0.5F, true, 1), 3.000));
+    CHECK(inj.inject(make_mt_n(InputKind::TouchUp, 0, 0.5F, 0.5F, true, 0), 3.008));
+    CHECK(inj.primary_down());
+    CHECK(inj.has_pending_release());
+    CHECK(!sink.mouse_events.empty() &&
+          sink.mouse_events.back().first == MouseActionKind::LeftDown);
+    // 15ms later (< 28ms min-hold window, no tick() yet): land 3 fingers.
+    CHECK(inj.inject(make_mt_n(InputKind::TouchDown, 0, 0.3F, 0.6F, false, 3), 3.023));
+    CHECK(inj.inject(make_mt_n(InputKind::TouchDown, 1, 0.5F, 0.6F, false, 3), 3.023));
+    CHECK(inj.inject(make_mt_n(InputKind::TouchDown, 2, 0.7F, 0.6F, true, 3), 3.023));
+    CHECK(!inj.primary_down());
+    CHECK(!inj.has_pending_release());
+    CHECK(!sink.mouse_events.empty() &&
+          sink.mouse_events.back().first == MouseActionKind::LeftUp);
+    CHECK(sink.shortcuts.empty());
+    CHECK(inj.inject(make_mt_n(InputKind::TouchMove, 0, 0.3F, 0.3F, false, 3), 3.080));
+    CHECK(inj.inject(make_mt_n(InputKind::TouchMove, 1, 0.5F, 0.3F, false, 3), 3.080));
+    CHECK(inj.inject(make_mt_n(InputKind::TouchMove, 2, 0.7F, 0.3F, true, 3), 3.080));
+    CHECK(sink.shortcuts.size() == 1U);
+    CHECK(sink.shortcuts[0] == ShortcutKey::TaskView);
+    CHECK(inj.inject(make_mt_n(InputKind::TouchCancel, 0, 0.0F, 0.0F, true, 0), 3.100));
+
+    // Pending GameTouch two-finger right-click release (< 32ms window) must flush
+    // RightUp immediately before entering 3-finger swipe / TaskView.
+    sink.mouse_events.clear();
+    sink.shortcuts.clear();
+    CHECK(inj.inject(make_mt_n(InputKind::TouchDown, 0, 0.4F, 0.5F, false, 2), 4.000));
+    CHECK(inj.inject(make_mt_n(InputKind::TouchDown, 1, 0.6F, 0.5F, true, 2), 4.000));
+    CHECK(inj.inject(make_mt_n(InputKind::TouchUp, 0, 0.4F, 0.5F, false, 1), 4.040));
+    CHECK(inj.inject(make_mt_n(InputKind::TouchUp, 1, 0.6F, 0.5F, true, 0), 4.040));
+    CHECK(inj.has_pending_release());
+    CHECK(!sink.mouse_events.empty() &&
+          sink.mouse_events.back().first == MouseActionKind::RightDown);
+    // 15ms later (< 32ms right-click hold window, no tick() yet): land 3 fingers.
+    CHECK(inj.inject(make_mt_n(InputKind::TouchDown, 0, 0.3F, 0.6F, false, 3), 4.055));
+    CHECK(inj.inject(make_mt_n(InputKind::TouchDown, 1, 0.5F, 0.6F, false, 3), 4.055));
+    CHECK(inj.inject(make_mt_n(InputKind::TouchDown, 2, 0.7F, 0.6F, true, 3), 4.055));
+    CHECK(!inj.has_pending_release());
+    CHECK(!sink.mouse_events.empty() &&
+          sink.mouse_events.back().first == MouseActionKind::RightUp);
+    CHECK(sink.shortcuts.empty());
+    CHECK(inj.inject(make_mt_n(InputKind::TouchMove, 0, 0.3F, 0.3F, false, 3), 4.110));
+    CHECK(inj.inject(make_mt_n(InputKind::TouchMove, 1, 0.5F, 0.3F, false, 3), 4.110));
+    CHECK(inj.inject(make_mt_n(InputKind::TouchMove, 2, 0.7F, 0.3F, true, 3), 4.110));
+    CHECK(sink.shortcuts.size() == 1U);
+    CHECK(sink.shortcuts[0] == ShortcutKey::TaskView);
+    CHECK(inj.inject(make_mt_n(InputKind::TouchCancel, 0, 0.0F, 0.0F, true, 0), 4.130));
   }
 
   // 5. TrackpadEngine 45ms stabilization window (3-finger drag + 4-finger TaskView):

@@ -2384,6 +2384,7 @@ bool InputInjector::dispatch_native_touch() {
 bool InputInjector::evaluate_relative_trackpad(double now) {
   const int count = static_cast<int>(contacts_.size());
   if (count == 0) {
+    end_multi_finger_drag_if_active();
     if (trackpad_latch_dragging_ || single_dragging_) {
       int cx = 0;
       int cy = 0;
@@ -2434,6 +2435,11 @@ bool InputInjector::evaluate_relative_trackpad(double now) {
 
   if (count == 2) {
     if (max_fingers_in_gesture_ > 2) {
+      if (multi_swipe_active_) {
+        (void)multi_finger_router_.end_or_drop(count);
+        end_multi_finger_drag_if_active();
+        multi_swipe_active_ = false;
+      }
       gesture_cooldown_until_zero_ = true;
       return true;
     }
@@ -2452,6 +2458,11 @@ bool InputInjector::evaluate_relative_trackpad(double now) {
 
   // count == 1
   if (max_fingers_in_gesture_ > 1) {
+    if (multi_swipe_active_) {
+      (void)multi_finger_router_.end_or_drop(count);
+      end_multi_finger_drag_if_active();
+      multi_swipe_active_ = false;
+    }
     two_finger_active_ = false;
     two_finger_locked_pinch_ = false;
     gesture_cooldown_until_zero_ = true;
@@ -2536,6 +2547,7 @@ bool InputInjector::evaluate_relative_trackpad(double now) {
 bool InputInjector::evaluate_compatible_gestures(double now) {
   const int count = static_cast<int>(contacts_.size());
   if (count == 0) {
+    end_multi_finger_drag_if_active();
     if (single_dragging_) {
       const int x =
           has_last_cursor_ ? last_cursor_x_ : target_.left + target_.width / 2;
@@ -2582,6 +2594,11 @@ bool InputInjector::evaluate_compatible_gestures(double now) {
 
   if (count == 2) {
     if (max_fingers_in_gesture_ > 2) {
+      if (multi_swipe_active_) {
+        (void)multi_finger_router_.end_or_drop(count);
+        end_multi_finger_drag_if_active();
+        multi_swipe_active_ = false;
+      }
       gesture_cooldown_until_zero_ = true;
       return true;
     }
@@ -2600,6 +2617,11 @@ bool InputInjector::evaluate_compatible_gestures(double now) {
 
   // count == 1
   if (max_fingers_in_gesture_ > 1) {
+    if (multi_swipe_active_) {
+      (void)multi_finger_router_.end_or_drop(count);
+      end_multi_finger_drag_if_active();
+      multi_swipe_active_ = false;
+    }
     two_finger_active_ = false;
     two_finger_locked_pinch_ = false;
     gesture_cooldown_until_zero_ = true;
@@ -2918,6 +2940,7 @@ bool InputInjector::evaluate_game_touch(double now) {
   const int count = static_cast<int>(contacts_.size());
 
   if (count == 0) {
+    end_multi_finger_drag_if_active();
     if (has_pending_single_) {
       flush_pending_game_release();
       flush_pending_game_right_release();
@@ -2965,6 +2988,8 @@ bool InputInjector::evaluate_game_touch(double now) {
   }
 
   if (count >= 3) {
+    flush_pending_game_release();
+    flush_pending_game_right_release();
     has_pending_single_ = false;
     if (single_dragging_) {
       const int x = has_last_cursor_ ? last_cursor_x_ : game_press_x_;
@@ -3004,6 +3029,11 @@ bool InputInjector::evaluate_game_touch(double now) {
       return true;
     }
     if (max_fingers_in_gesture_ > 2) {
+      if (multi_swipe_active_) {
+        (void)multi_finger_router_.end_or_drop(count);
+        end_multi_finger_drag_if_active();
+        multi_swipe_active_ = false;
+      }
       gesture_cooldown_until_zero_ = true;
       return true;
     }
@@ -3059,6 +3089,11 @@ bool InputInjector::evaluate_game_touch(double now) {
     return true;
   }
   if (max_fingers_in_gesture_ > 1) {
+    if (multi_swipe_active_) {
+      (void)multi_finger_router_.end_or_drop(count);
+      end_multi_finger_drag_if_active();
+      multi_swipe_active_ = false;
+    }
     if (!two_finger_active_ || two_finger_did_scroll_ ||
         max_fingers_in_gesture_ > 2) {
       two_finger_active_ = false;
