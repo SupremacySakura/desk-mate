@@ -195,6 +195,7 @@ private:
     std::string active_pixel_format_;
     int work_mode_ = 1;
     std::uint64_t work_mode_rejection_count_ = 0;
+    std::uint64_t work_mode_ack_revision_ = 0;
     protocol::HostCapabilities host_capabilities_{};
     std::uint32_t tablet_target_width_ = 0;
     std::uint32_t tablet_target_height_ = 0;

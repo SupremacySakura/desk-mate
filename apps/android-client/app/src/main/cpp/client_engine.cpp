@@ -346,6 +346,7 @@ bool ClientEngine::start(int accessory_fd, ANativeWindow* window, int width,
     decoder_stream_id_ = 0;
     work_mode_ = 1;
     work_mode_rejection_count_ = 0;
+    work_mode_ack_revision_ = 0;
     host_capabilities_ = deskmate::protocol::HostCapabilities{};
     tablet_target_info_ = deskmate::protocol::TabletTargetInfoMessage{};
     audio_active_ = false;
@@ -1655,6 +1656,7 @@ void ClientEngine::worker_main() {
       decoder_stream_id_ = 0;
       work_mode_ = 1;
       work_mode_rejection_count_ = 0;
+      work_mode_ack_revision_ = 0;
       host_capabilities_ = deskmate::protocol::HostCapabilities{};
       tablet_target_info_ = deskmate::protocol::TabletTargetInfoMessage{};
       clipboard_sync_negotiated_ = false;
@@ -1877,6 +1879,7 @@ void ClientEngine::worker_main() {
       const auto target_info = session_->tablet_target_info();
       const int cur_wm = static_cast<int>(session_->work_mode());
       const std::uint64_t wm_rej = session_->work_mode_rejection_count();
+      const std::uint64_t wm_ack_rev = session_->work_mode_ack_revision();
       const bool clip_negotiated = session_->clipboard_sync_negotiated();
       const std::uint64_t color_rev = session_->color_profile_revision();
       if (color_rev != last_color_profile_rev_) {
@@ -1914,6 +1917,7 @@ void ClientEngine::worker_main() {
         std::lock_guard lock(mutex_);
         work_mode_ = cur_wm;
         work_mode_rejection_count_ = wm_rej;
+        work_mode_ack_revision_ = wm_ack_rev;
         host_capabilities_ = host_caps;
         clipboard_sync_negotiated_ = clip_negotiated;
         if (target_info.has_value()) {
@@ -2156,6 +2160,7 @@ ClientEngine::Snapshot ClientEngine::snapshot() const {
     copy.error = last_error_;
     copy.work_mode = work_mode_;
     copy.work_mode_rejection_count = work_mode_rejection_count_;
+    copy.work_mode_ack_revision = work_mode_ack_revision_;
     copy.stream_quality_preset =
         desired_quality_preset_.load(std::memory_order_acquire);
     copy.max_bitrate_mbps =
@@ -2223,6 +2228,8 @@ ClientEngine::Snapshot ClientEngine::snapshot() const {
   copy.frames_dropped = frames_dropped_.load(std::memory_order_relaxed);
   if (counters != nullptr) {
     copy.decoder_rendered = counters->rendered.load(std::memory_order_relaxed);
+    copy.decoder_keyframes_rendered =
+        counters->keyframes_rendered.load(std::memory_order_relaxed);
     copy.decoder_submitted =
         counters->submitted.load(std::memory_order_relaxed);
     copy.decoder_dropped = counters->dropped.load(std::memory_order_relaxed);

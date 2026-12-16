@@ -460,6 +460,99 @@ private func testHdrMetadataInsertionModePolicy() {
     print("PASS VideoEncoderCore.hdrMetadataInsertionMode policy")
 }
 
+private func testAnnexBLengthPrefixedConversion() {
+    func makeLengthPrefixed(_ nalPayloads: [Data], headerLength: Int = 4) -> Data {
+        var out = Data()
+        for payload in nalPayloads {
+            var len = payload.count
+            var prefix = [UInt8](repeating: 0, count: headerLength)
+            for i in stride(from: headerLength - 1, through: 0, by: -1) {
+                prefix[i] = UInt8(len & 0xFF)
+                len >>= 8
+            }
+            out.append(contentsOf: prefix)
+            out.append(payload)
+        }
+        return out
+    }
+
+    func makeExpectedAnnexB(_ nalPayloads: [Data]) -> Data {
+        var out = Data()
+        for payload in nalPayloads {
+            out.append(AnnexB.startCode)
+            out.append(payload)
+        }
+        return out
+    }
+
+    // Single NAL lengths that previously collided with 00 00 00 01 (len=1) or 00 00 01 XX (256..511),
+    // including pseudo-VPS/SPS/PPS (320/322/324), static fill frames (479/483/501/511), and boundary 512.
+    let singleLengths = [1, 256, 320, 322, 324, 479, 483, 501, 511, 512]
+    for length in singleLengths {
+        var payload = Data(count: length)
+        for i in 0..<length {
+            payload[i] = UInt8((i * 37 + length) & 0xFF)
+        }
+        // Set realistic HEVC P-frame header (TRAIL_R = 1 -> 0x02 0x01) when length >= 2.
+        if length >= 2 {
+            payload[0] = 0x02
+            payload[1] = 0x01
+        }
+        let input = makeLengthPrefixed([payload], headerLength: 4)
+        let expected = makeExpectedAnnexB([payload])
+        do {
+            let converted = try AnnexB.convertLengthPrefixed(input, nalUnitHeaderLength: 4)
+            expect(converted == expected,
+                   "Single NAL length \(length) must convert to 00 00 00 01 + exact payload (got \(converted.count) bytes, expected \(expected.count))")
+        } catch {
+            expect(false, "Single NAL length \(length) threw unexpected error: \(error)")
+        }
+    }
+
+    // Multi-NAL access unit: first NAL in 256...511 followed by a second NAL.
+    let firstNal = Data((0..<483).map { UInt8(($0 + 7) & 0xFF) })
+    let secondNal = Data((0..<128).map { UInt8(($0 * 13 + 3) & 0xFF) })
+    let multiInput = makeLengthPrefixed([firstNal, secondNal], headerLength: 4)
+    let multiExpected = makeExpectedAnnexB([firstNal, secondNal])
+    do {
+        let converted = try AnnexB.convertLengthPrefixed(multiInput, nalUnitHeaderLength: 4)
+        expect(converted == multiExpected,
+               "Multi-NAL (483 + 128) must replace both length prefixes with 00 00 00 01 and preserve payloads")
+    } catch {
+        expect(false, "Multi-NAL conversion threw unexpected error: \(error)")
+    }
+
+    // Error paths: truncated length prefix, zero-length NAL, out-of-bounds length.
+    do {
+        _ = try AnnexB.convertLengthPrefixed(Data([0x00, 0x00, 0x01]), nalUnitHeaderLength: 4)
+        expect(false, "Truncated length prefix must throw truncatedNALLength")
+    } catch AnnexBError.truncatedNALLength {
+        // expected
+    } catch {
+        expect(false, "Expected truncatedNALLength, got \(error)")
+    }
+
+    do {
+        _ = try AnnexB.convertLengthPrefixed(Data([0x00, 0x00, 0x00, 0x00]), nalUnitHeaderLength: 4)
+        expect(false, "Zero-length NAL must throw zeroLengthNALUnit")
+    } catch AnnexBError.zeroLengthNALUnit {
+        // expected
+    } catch {
+        expect(false, "Expected zeroLengthNALUnit, got \(error)")
+    }
+
+    do {
+        _ = try AnnexB.convertLengthPrefixed(Data([0x00, 0x00, 0x01, 0xE3, 0x02, 0x01]), nalUnitHeaderLength: 4)
+        expect(false, "Out-of-bounds NAL length (483 > 2) must throw invalidNALLength")
+    } catch AnnexBError.invalidNALLength {
+        // expected
+    } catch {
+        expect(false, "Expected invalidNALLength, got \(error)")
+    }
+
+    print("PASS AnnexB.convertLengthPrefixed 256..511/1/multi-NAL/error-path regression tests")
+}
+
 @main
 private enum Hdr10PipelineTest {
     static func main() {
@@ -469,5 +562,6 @@ private enum Hdr10PipelineTest {
         testVirtualDisplaySafeEDRProbe()
         testHardwareMain10ProbeAndEncodeSmoke()
         testHdrMetadataInsertionModePolicy()
+        testAnnexBLengthPrefixedConversion()
     }
 }

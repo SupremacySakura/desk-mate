@@ -1380,7 +1380,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             return;
         }
         final int nextMode = (currentWorkMode == 3) ? 1 : 3;
-        final long baselineRendered = (engine != null) ? engine.decoderRendered : lastRendered;
+        final long baselineKeyframesRendered = (engine != null) ? engine.decoderKeyframesRendered : 0L;
+        final long baselineDecoderOpens = (engine != null) ? engine.decoderOpens : 0L;
+        final long baselineWorkModeAckRevision = (engine != null) ? engine.workModeAckRevision : 0L;
         currentWorkMode = nextMode;
         lastDisplayWorkMode = nextMode;
         markPendingWorkMode(nextMode);
@@ -1388,7 +1390,12 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             ? DefaultConnectModePolicy.MODE_MIRROR_DISPLAY
             : DefaultConnectModePolicy.MODE_EXTEND_DISPLAY);
         controlsExpanded = false;
-        displayTransition.beginModeSwitch(nextMode, baselineRendered, System.currentTimeMillis());
+        displayTransition.beginModeSwitch(
+            nextMode,
+            baselineKeyframesRendered,
+            baselineDecoderOpens,
+            baselineWorkModeAckRevision,
+            System.currentTimeMillis());
         syncDisplayTransitionUi();
         if (nativeHandle != 0L) {
             NativeBridge.setWorkMode(nativeHandle, nextMode);
@@ -1684,7 +1691,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                     true,
                     engine.session,
                     engine.workMode > 0 ? engine.workMode : currentWorkMode,
-                    renderedNow,
+                    engine.decoderKeyframesRendered,
+                    engine.decoderOpens,
+                    engine.workModeAckRevision,
                     nowMs
                 );
                 syncDisplayTransitionUi();
@@ -2358,7 +2367,10 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             displayReconnectSawTransition = false;
             displayStallSince = 0L;
             displayTransition.beginOrientationSwitch(
-                resolveEffectivePortrait(), displayReconnectBaselineRendered, displayAutoReconnectAt);
+                resolveEffectivePortrait(),
+                engine != null ? engine.decoderKeyframesRendered : 0L,
+                engine != null ? engine.decoderOpens : 0L,
+                displayAutoReconnectAt);
             syncDisplayTransitionUi();
             triggerReconnect();
         } else {

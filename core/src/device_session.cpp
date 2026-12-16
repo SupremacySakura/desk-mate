@@ -569,6 +569,7 @@ struct DeviceSession::Impl final : EndpointCore {
       return;
     }
     work_mode_ = decoded.value().mode;
+    ++work_mode_ack_revision_;
     if ((decoded.value().flags & kWorkModeFlagRejected) != 0) {
       last_work_mode_rejected_ = true;
       ++work_mode_rejection_count_;
@@ -858,6 +859,9 @@ struct DeviceSession::Impl final : EndpointCore {
   }
   [[nodiscard]] std::uint64_t work_mode_rejection_count() const {
     return work_mode_rejection_count_;
+  }
+  [[nodiscard]] std::uint64_t work_mode_ack_revision() const {
+    return work_mode_ack_revision_;
   }
 
   SessionCommandStatus request_stream_quality(
@@ -1285,6 +1289,7 @@ struct DeviceSession::Impl final : EndpointCore {
   WorkMode work_mode_{WorkMode::ExtendedDisplay};
   bool last_work_mode_rejected_{};
   std::uint64_t work_mode_rejection_count_{};
+  std::uint64_t work_mode_ack_revision_{};
   StreamQualityMessage stream_quality_{};
   std::optional<TabletTargetInfoMessage> tablet_target_info_;
   std::uint64_t tablet_target_info_revision_{};
@@ -1366,6 +1371,9 @@ bool DeviceSession::last_work_mode_rejected() const {
 }
 std::uint64_t DeviceSession::work_mode_rejection_count() const {
   return impl_->work_mode_rejection_count();
+}
+std::uint64_t DeviceSession::work_mode_ack_revision() const {
+  return impl_->work_mode_ack_revision();
 }
 SessionCommandStatus DeviceSession::request_stream_quality(
     const StreamQualityMessage& message) {

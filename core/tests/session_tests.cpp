@@ -5706,6 +5706,59 @@ void test_hdr10_capability_and_dynamic_range_color_profile_over_session() {
   CHECK(dev_msgs[0] == ack);
 }
 
+void test_device_work_mode_ack_revision_tracks_host_acks_only() {
+  using deskmate::protocol::HostCapabilities;
+  using deskmate::protocol::HostOs;
+  using deskmate::protocol::TrackpadBackend;
+  using deskmate::protocol::WorkMode;
+
+  HostSessionConfig host_cfg = default_host_config();
+  host_cfg.host_capabilities = HostCapabilities{
+      HostOs::Windows,
+      TrackpadBackend::NativeVirtualHid,
+      deskmate::protocol::kInputCapMirrorDisplay};
+  DeviceSessionConfig dev_cfg = default_device_config();
+  SessionPair pair(host_cfg, dev_cfg);
+  drive_to_streaming_with_first_idr(pair);
+
+  CHECK_EQ(pair.device.work_mode_ack_revision(), 0U);
+
+  // Local request_work_mode() must NOT increment work_mode_ack_revision().
+  CHECK_EQ(static_cast<int>(pair.device.request_work_mode(WorkMode::MirrorDisplay)),
+           static_cast<int>(SessionCommandStatus::Ok));
+  CHECK_EQ(pair.device.work_mode_ack_revision(), 0U);
+
+  // After host processes and ACKs SetWorkMode, revision increments by 1.
+  for (int i = 0; i < 8; ++i) {
+    pair.device.pump();
+    pair.host.pump();
+  }
+  CHECK(pair.device.work_mode() == WorkMode::MirrorDisplay);
+  CHECK_EQ(pair.device.work_mode_ack_revision(), 1U);
+
+  // Rejected work mode (host disables mirror) also increments ACK revision.
+  pair.host.set_mirror_available(false);
+  CHECK_EQ(static_cast<int>(pair.device.request_work_mode(WorkMode::ExtendedDisplay)),
+           static_cast<int>(SessionCommandStatus::Ok));
+  CHECK_EQ(pair.device.work_mode_ack_revision(), 1U);
+  for (int i = 0; i < 8; ++i) {
+    pair.device.pump();
+    pair.host.pump();
+  }
+  CHECK(pair.device.work_mode() == WorkMode::ExtendedDisplay);
+  CHECK_EQ(pair.device.work_mode_ack_revision(), 2U);
+
+  CHECK_EQ(static_cast<int>(pair.device.request_work_mode(WorkMode::MirrorDisplay)),
+           static_cast<int>(SessionCommandStatus::Ok));
+  CHECK_EQ(pair.device.work_mode_ack_revision(), 2U);
+  for (int i = 0; i < 8; ++i) {
+    pair.device.pump();
+    pair.host.pump();
+  }
+  CHECK(pair.device.work_mode() == WorkMode::ExtendedDisplay);
+  CHECK_EQ(pair.device.work_mode_ack_revision(), 3U);
+}
+
 }  // namespace
 
 int main() {
@@ -5930,6 +5983,8 @@ int main() {
        test_stream_profile_codec_and_reconfigure_enforce_p010_hevc_constraint},
       {"hdr10 capability and dynamic range color profile over session",
        test_hdr10_capability_and_dynamic_range_color_profile_over_session},
+      {"device work mode ack revision tracks host acks only",
+       test_device_work_mode_ack_revision_tracks_host_acks_only},
   };
   for (const auto& test : tests) {
     const int before = failures;

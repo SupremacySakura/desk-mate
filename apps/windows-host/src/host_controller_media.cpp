@@ -344,6 +344,41 @@ void HostController::ensure_capture_for_channel(
       }
     }
   } else {
+    std::uint16_t ext_native_w = 0;
+    std::uint16_t ext_native_h = 0;
+    std::uint16_t ext_native_hz = 0;
+    {
+      std::lock_guard lock(mutex_);
+      ext_native_w = ch->extended_native_width;
+      ext_native_h = ch->extended_native_height;
+      ext_native_hz = ch->extended_native_refresh_hz;
+    }
+    const auto [peer_max_w, peer_max_h] = ch->session->peer_max_resolution();
+    if (const auto ext_target = resolve_extended_native_reconfigure_target(
+            ext_native_w, ext_native_h, ext_native_hz, peer_max_w, peer_max_h,
+            profile->resolution.width, profile->resolution.height,
+            profile->resolution.refresh_hz, sync_in.is_reconfiguring);
+        ext_target.has_value()) {
+      if (ch->session->request_resolution_reconfigure(
+              ext_target->width, ext_target->height, ext_target->refresh_hz)) {
+        {
+          std::lock_guard wlock(ch->wake_mutex);
+          ch->wakeup = true;
+        }
+        wake_channel(ch);
+        append_log("[link " + std::to_string(ch->link_id) +
+                   "] 扩展模式恢复原生分辨率 " +
+                   std::to_string(ext_target->width) + "x" +
+                   std::to_string(ext_target->height));
+        return;
+      }
+    } else if (!sync_in.is_reconfiguring && profile->resolution.width > 0 &&
+               profile->resolution.height > 0) {
+      std::lock_guard lock(mutex_);
+      ch->extended_native_width = profile->resolution.width;
+      ch->extended_native_height = profile->resolution.height;
+      ch->extended_native_refresh_hz = profile->resolution.refresh_hz;
+    }
     bool reuse_existing_vdd = false;
     {
       std::lock_guard lock(mutex_);
@@ -615,18 +650,21 @@ void HostController::ensure_capture_for_channel(
   cap_opts.is_virtual_display = active_monitor_is_virtual;
   cap_opts.vdd_backend = vdd_status_cached(false).backend;
   const auto expected_pf = cap_opts.pixel_format;
+  const auto expected_work_mode = work_mode;
+  const auto expected_w = static_cast<std::uint16_t>(cap_opts.width);
+  const auto expected_h = static_cast<std::uint16_t>(cap_opts.height);
   const bool ok = capture->start(
       cap_opts,
-      [weak_ch, expected_pf](EncodedAccessUnit unit) {
+      [weak_ch, expected_pf, expected_work_mode, expected_w,
+       expected_h](EncodedAccessUnit unit) {
         if (auto locked = weak_ch.lock()) {
-          if (locked->session->is_reconfiguring()) {
-            if (!locked->session->is_awaiting_first_idr()) {
-              return;
-            }
-            const auto neg = locked->session->negotiated_profile();
-            if (!neg.has_value() || neg->pixel_format != expected_pf) {
-              return;
-            }
+          if (!should_accept_capture_frame(
+                  locked->session->work_mode(), expected_work_mode,
+                  locked->session->is_reconfiguring(),
+                  locked->session->is_awaiting_first_idr(),
+                  locked->session->negotiated_profile(), expected_pf,
+                  expected_w, expected_h)) {
+            return;
           }
           locked->session->submit_video(std::move(unit.annex_b),
                                         unit.timestamp_us, unit.keyframe);

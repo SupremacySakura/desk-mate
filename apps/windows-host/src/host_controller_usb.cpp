@@ -742,6 +742,9 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
       {
         std::lock_guard lock(mutex_);
         ch->capture_profile.reset();
+        ch->extended_native_width = 0;
+        ch->extended_native_height = 0;
+        ch->extended_native_refresh_hz = 0;
         ch->last_color_profile_rev = 0;
         ch->requested_color_profile_mode =
             deskmate::protocol::ColorProfileMode::Auto;
@@ -926,6 +929,9 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
         {
           std::lock_guard lock(mutex_);
           ch->capture_profile.reset();
+          ch->extended_native_width = 0;
+          ch->extended_native_height = 0;
+          ch->extended_native_refresh_hz = 0;
           ch->last_color_profile_rev = 0;
           ch->requested_color_profile_mode =
               deskmate::protocol::ColorProfileMode::Auto;

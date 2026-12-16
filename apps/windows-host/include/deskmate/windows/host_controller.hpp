@@ -187,6 +187,9 @@ class HostController {
     bool pending_color_profile_fallback_8bit{false};
     std::string effective_color_space_label{"sRGB (BT.709)"};
     std::optional<deskmate::protocol::StreamProfile> capture_profile;
+    std::uint16_t extended_native_width{0};
+    std::uint16_t extended_native_height{0};
+    std::uint16_t extended_native_refresh_hz{0};
     double capture_refresh_hz{0.0};
     std::string capture_error;
     std::string last_error;

@@ -35,6 +35,7 @@ class VideoDecoder {
   struct Counters {
     std::atomic<std::uint64_t> submitted{0};
     std::atomic<std::uint64_t> rendered{0};
+    std::atomic<std::uint64_t> keyframes_rendered{0};
     std::atomic<std::uint64_t> dropped{0};
     std::atomic<std::uint64_t> errors{0};
     std::atomic<std::uint64_t> push_max_gap_us{0};
@@ -64,6 +65,7 @@ class VideoDecoder {
   struct Stats {
     std::uint64_t submitted{};
     std::uint64_t rendered{};
+    std::uint64_t keyframes_rendered{};
     std::uint64_t dropped{};
     std::uint64_t errors{};
     std::int32_t width{};
@@ -111,6 +113,7 @@ class VideoDecoder {
   std::atomic<std::int64_t> win_push_max_ns_{0};
   std::mutex timing_mutex_;
   std::deque<std::pair<std::int64_t, std::int64_t>> inflight_pts_ns_;
+  std::deque<std::int64_t> pending_keyframe_pts_us_;
   // MediaCodec emits nothing until it sees an IDR after configure/flush.
   std::atomic<bool> awaiting_keyframe_{true};
   std::atomic<bool> needs_keyframe_request_{false};

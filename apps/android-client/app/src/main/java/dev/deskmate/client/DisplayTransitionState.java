@@ -10,7 +10,7 @@ import java.util.Locale;
  * Kept strictly isomorphic with HarmonyOS's DisplayTransitionState.ets.
  */
 public final class DisplayTransitionState {
-    public static final long TIMEOUT_MS = 6000L;
+    public static final long TIMEOUT_MS = 10000L;
     public static final int WORK_MODE_EXTENDED = 1;
     public static final int WORK_MODE_MIRROR = 3;
 
@@ -18,7 +18,9 @@ public final class DisplayTransitionState {
     private String title = "";
     private String subtitle = "";
     private long startedAtMs = 0L;
-    private long baselineRendered = 0L;
+    private long baselineKeyframesRendered = 0L;
+    private long baselineDecoderOpens = 0L;
+    private long baselineWorkModeAckRevision = 0L;
     private int targetWorkMode = 0;
     private boolean sawNonStreaming = false;
 
@@ -34,10 +36,17 @@ public final class DisplayTransitionState {
         return subtitle;
     }
 
-    public void beginModeSwitch(int targetWorkMode, long baselineRendered, long nowMs) {
+    public void beginModeSwitch(
+            int targetWorkMode,
+            long baselineKeyframesRendered,
+            long baselineDecoderOpens,
+            long baselineWorkModeAckRevision,
+            long nowMs) {
         this.visible = true;
         this.targetWorkMode = targetWorkMode;
-        this.baselineRendered = Math.max(0L, baselineRendered);
+        this.baselineKeyframesRendered = Math.max(0L, baselineKeyframesRendered);
+        this.baselineDecoderOpens = Math.max(0L, baselineDecoderOpens);
+        this.baselineWorkModeAckRevision = Math.max(0L, baselineWorkModeAckRevision);
         this.startedAtMs = nowMs;
         this.sawNonStreaming = false;
         if (targetWorkMode == WORK_MODE_MIRROR) {
@@ -52,10 +61,16 @@ public final class DisplayTransitionState {
         }
     }
 
-    public void beginOrientationSwitch(boolean targetPortrait, long baselineRendered, long nowMs) {
+    public void beginOrientationSwitch(
+            boolean targetPortrait,
+            long baselineKeyframesRendered,
+            long baselineDecoderOpens,
+            long nowMs) {
         this.visible = true;
         this.targetWorkMode = 0;
-        this.baselineRendered = Math.max(0L, baselineRendered);
+        this.baselineKeyframesRendered = Math.max(0L, baselineKeyframesRendered);
+        this.baselineDecoderOpens = Math.max(0L, baselineDecoderOpens);
+        this.baselineWorkModeAckRevision = 0L;
         this.startedAtMs = nowMs;
         this.sawNonStreaming = false;
         this.title = targetPortrait ? "正在切换为竖屏副屏…" : "正在切换为横屏副屏…";
@@ -71,7 +86,9 @@ public final class DisplayTransitionState {
         this.title = "";
         this.subtitle = "";
         this.startedAtMs = 0L;
-        this.baselineRendered = 0L;
+        this.baselineKeyframesRendered = 0L;
+        this.baselineDecoderOpens = 0L;
+        this.baselineWorkModeAckRevision = 0L;
         this.targetWorkMode = 0;
         this.sawNonStreaming = false;
     }
@@ -81,7 +98,9 @@ public final class DisplayTransitionState {
             boolean connected,
             String sessionStage,
             int currentWorkMode,
-            long renderedFrames,
+            long keyframesRendered,
+            long decoderOpens,
+            long workModeAckRevision,
             long nowMs) {
         if (!isDisplayPage || !connected) {
             clear();
@@ -108,7 +127,9 @@ public final class DisplayTransitionState {
                 this.title = "正在重新协商画面…";
                 this.subtitle = "等待桌面端下发首帧画面";
                 this.startedAtMs = nowMs;
-                this.baselineRendered = Math.max(0L, renderedFrames);
+                this.baselineKeyframesRendered = Math.max(0L, keyframesRendered);
+                this.baselineDecoderOpens = Math.max(0L, decoderOpens);
+                this.baselineWorkModeAckRevision = Math.max(0L, workModeAckRevision);
                 this.targetWorkMode = 0;
                 this.sawNonStreaming = true;
             }
@@ -123,23 +144,34 @@ public final class DisplayTransitionState {
 
         if (!"streaming".equals(stage)) {
             this.sawNonStreaming = true;
-            if (renderedFrames >= 0L && renderedFrames < this.baselineRendered) {
-                this.baselineRendered = renderedFrames;
+            if (decoderOpens == this.baselineDecoderOpens
+                    && keyframesRendered >= 0L
+                    && keyframesRendered < this.baselineKeyframesRendered) {
+                this.baselineKeyframesRendered = keyframesRendered;
             }
             return;
         }
 
-        if (renderedFrames <= 0L) {
+        final boolean decoderReopened = decoderOpens > this.baselineDecoderOpens;
+        final boolean newDecoderKeyframeRendered = decoderReopened && keyframesRendered > 0L;
+        final boolean sameDecoderKeyframeRendered =
+                !decoderReopened && keyframesRendered > this.baselineKeyframesRendered;
+
+        if (this.targetWorkMode > 0) {
+            final boolean ackOrTransitionObserved =
+                    workModeAckRevision > this.baselineWorkModeAckRevision
+                            || this.sawNonStreaming
+                            || decoderReopened;
+            if (currentWorkMode == this.targetWorkMode
+                    && ackOrTransitionObserved
+                    && (newDecoderKeyframeRendered || sameDecoderKeyframeRendered)) {
+                clear();
+            }
             return;
         }
 
-        final boolean decoderReset = renderedFrames < this.baselineRendered;
-        final boolean modeMatchedWithNewFrame =
-                this.targetWorkMode > 0
-                        && currentWorkMode == this.targetWorkMode
-                        && renderedFrames > this.baselineRendered;
-
-        if (this.sawNonStreaming || decoderReset || modeMatchedWithNewFrame) {
+        if (newDecoderKeyframeRendered
+                || (this.sawNonStreaming && sameDecoderKeyframeRendered)) {
             clear();
         }
     }

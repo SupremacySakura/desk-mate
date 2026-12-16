@@ -64,6 +64,7 @@ public:
     struct Stats {
         std::uint64_t frames_submitted = 0;
         std::uint64_t frames_rendered = 0;
+        std::uint64_t keyframes_rendered = 0;
         std::uint64_t frames_dropped = 0;
         std::uint64_t input_callbacks = 0;
         std::uint64_t output_callbacks = 0;
@@ -181,6 +182,7 @@ private:
     std::deque<std::pair<std::uint32_t, OH_AVBuffer *>> input_ready_;
     std::deque<Event> events_;
     std::deque<std::pair<std::int64_t, std::int64_t>> inflight_pts_ns_;
+    std::deque<std::int64_t> pending_keyframe_pts_us_;
     double decode_ema_ms_ = -1.0;
     Stats stats_;
     std::string last_error_;

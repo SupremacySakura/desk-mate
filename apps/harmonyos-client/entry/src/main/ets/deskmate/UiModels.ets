@@ -16,6 +16,7 @@ export interface EngineSnapshot {
   framesReceived: number;
   framesDropped: number;
   decoderRendered: number;
+  decoderKeyframesRendered?: number;
   decoderSubmitted: number;
   decoderDropped: number;
   decoderErrors?: number;
@@ -31,6 +32,7 @@ export interface EngineSnapshot {
   inputRejected: number;
   workMode?: number;
   workModeRejectionCount?: number;
+  workModeAckRevision?: number;
   streamQualityPreset?: number;
   maxBitrateMbps?: number;
   colorProfileMode?: number;

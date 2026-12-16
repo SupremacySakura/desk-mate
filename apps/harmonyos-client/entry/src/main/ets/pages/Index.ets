@@ -1239,7 +1239,12 @@ struct Index {
       this.displayReconnectDeadline = Date.now() + 6000;
       this.reconnectBaselineRendered = parsed !== undefined ? (parsed.decoderRendered || 0) : this.lastRenderedObserved;
       this.reconnectSawTransition = false;
-      this.displayTransition.beginOrientationSwitch(targetPortrait, this.reconnectBaselineRendered, Date.now());
+      this.displayTransition.beginOrientationSwitch(
+        targetPortrait,
+        parsed !== undefined ? (parsed.decoderKeyframesRendered || 0) : 0,
+        parsed !== undefined ? (parsed.decoderOpens || 0) : 0,
+        Date.now()
+      );
       this.syncDisplayTransitionUi();
       this.triggerReconnect(false);
       this.showToast(targetPortrait ? '正在切换为竖屏副屏…' : '正在切换为横屏副屏…');
@@ -1651,7 +1656,9 @@ struct Index {
         true,
         parsed.session,
         parsed.workMode || this.currentWorkMode,
-        renderedNow,
+        parsed.decoderKeyframesRendered || 0,
+        parsed.decoderOpens || 0,
+        parsed.workModeAckRevision || 0,
         now
       );
       this.syncDisplayTransitionUi();
@@ -2709,14 +2716,24 @@ struct Index {
     }
     const nextMode: number = this.currentWorkMode === 3 ? 1 : 3;
     const parsed: EngineSnapshot | undefined = this.parseEngine();
-    const baselineRendered: number =
-      parsed !== undefined ? (parsed.decoderRendered || 0) : this.lastRenderedObserved;
+    const baselineKeyframesRendered: number =
+      parsed !== undefined ? (parsed.decoderKeyframesRendered || 0) : 0;
+    const baselineDecoderOpens: number =
+      parsed !== undefined ? (parsed.decoderOpens || 0) : 0;
+    const baselineWorkModeAckRevision: number =
+      parsed !== undefined ? (parsed.workModeAckRevision || 0) : 0;
     this.currentWorkMode = nextMode;
     this.lastDisplayWorkMode = nextMode;
     this.activeWorkModeId = nextMode === 3 ? 'mirror_display' : 'extend_display';
     this.recordLastWorkMode(this.activeWorkModeId);
     this.controlsExpanded = false;
-    this.displayTransition.beginModeSwitch(nextMode, baselineRendered, Date.now());
+    this.displayTransition.beginModeSwitch(
+      nextMode,
+      baselineKeyframesRendered,
+      baselineDecoderOpens,
+      baselineWorkModeAckRevision,
+      Date.now()
+    );
     this.syncDisplayTransitionUi();
     native.setWorkMode(nextMode);
     this.showToast(nextMode === 3 ? '已切换为镜像主屏' : '已切换为扩展副屏');

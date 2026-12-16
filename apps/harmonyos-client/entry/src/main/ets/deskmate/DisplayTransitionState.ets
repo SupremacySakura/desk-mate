@@ -6,7 +6,7 @@
  * Kept strictly isomorphic with Android's DisplayTransitionState.java.
  */
 export class DisplayTransitionState {
-  public static readonly TIMEOUT_MS: number = 6000;
+  public static readonly TIMEOUT_MS: number = 10000;
   public static readonly WORK_MODE_EXTENDED: number = 1;
   public static readonly WORK_MODE_MIRROR: number = 3;
 
@@ -14,7 +14,9 @@ export class DisplayTransitionState {
   private title: string = '';
   private subtitle: string = '';
   private startedAtMs: number = 0;
-  private baselineRendered: number = 0;
+  private baselineKeyframesRendered: number = 0;
+  private baselineDecoderOpens: number = 0;
+  private baselineWorkModeAckRevision: number = 0;
   private targetWorkMode: number = 0;
   private sawNonStreaming: boolean = false;
 
@@ -30,10 +32,18 @@ export class DisplayTransitionState {
     return this.subtitle;
   }
 
-  public beginModeSwitch(targetWorkMode: number, baselineRendered: number, nowMs: number): void {
+  public beginModeSwitch(
+    targetWorkMode: number,
+    baselineKeyframesRendered: number,
+    baselineDecoderOpens: number,
+    baselineWorkModeAckRevision: number,
+    nowMs: number
+  ): void {
     this.visible = true;
     this.targetWorkMode = targetWorkMode;
-    this.baselineRendered = baselineRendered > 0 ? baselineRendered : 0;
+    this.baselineKeyframesRendered = baselineKeyframesRendered > 0 ? baselineKeyframesRendered : 0;
+    this.baselineDecoderOpens = baselineDecoderOpens > 0 ? baselineDecoderOpens : 0;
+    this.baselineWorkModeAckRevision = baselineWorkModeAckRevision > 0 ? baselineWorkModeAckRevision : 0;
     this.startedAtMs = nowMs;
     this.sawNonStreaming = false;
     if (targetWorkMode === DisplayTransitionState.WORK_MODE_MIRROR) {
@@ -48,10 +58,17 @@ export class DisplayTransitionState {
     }
   }
 
-  public beginOrientationSwitch(targetPortrait: boolean, baselineRendered: number, nowMs: number): void {
+  public beginOrientationSwitch(
+    targetPortrait: boolean,
+    baselineKeyframesRendered: number,
+    baselineDecoderOpens: number,
+    nowMs: number
+  ): void {
     this.visible = true;
     this.targetWorkMode = 0;
-    this.baselineRendered = baselineRendered > 0 ? baselineRendered : 0;
+    this.baselineKeyframesRendered = baselineKeyframesRendered > 0 ? baselineKeyframesRendered : 0;
+    this.baselineDecoderOpens = baselineDecoderOpens > 0 ? baselineDecoderOpens : 0;
+    this.baselineWorkModeAckRevision = 0;
     this.startedAtMs = nowMs;
     this.sawNonStreaming = false;
     this.title = targetPortrait ? '正在切换为竖屏副屏…' : '正在切换为横屏副屏…';
@@ -67,7 +84,9 @@ export class DisplayTransitionState {
     this.title = '';
     this.subtitle = '';
     this.startedAtMs = 0;
-    this.baselineRendered = 0;
+    this.baselineKeyframesRendered = 0;
+    this.baselineDecoderOpens = 0;
+    this.baselineWorkModeAckRevision = 0;
     this.targetWorkMode = 0;
     this.sawNonStreaming = false;
   }
@@ -77,7 +96,9 @@ export class DisplayTransitionState {
     connected: boolean,
     sessionStage: string,
     currentWorkMode: number,
-    renderedFrames: number,
+    keyframesRendered: number,
+    decoderOpens: number,
+    workModeAckRevision: number,
     nowMs: number
   ): void {
     if (!isDisplayPage || !connected) {
@@ -99,7 +120,9 @@ export class DisplayTransitionState {
         this.title = '正在重新协商画面…';
         this.subtitle = '等待桌面端下发首帧画面';
         this.startedAtMs = nowMs;
-        this.baselineRendered = renderedFrames > 0 ? renderedFrames : 0;
+        this.baselineKeyframesRendered = keyframesRendered > 0 ? keyframesRendered : 0;
+        this.baselineDecoderOpens = decoderOpens > 0 ? decoderOpens : 0;
+        this.baselineWorkModeAckRevision = workModeAckRevision > 0 ? workModeAckRevision : 0;
         this.targetWorkMode = 0;
         this.sawNonStreaming = true;
       }
@@ -115,23 +138,33 @@ export class DisplayTransitionState {
 
     if (stage !== 'streaming') {
       this.sawNonStreaming = true;
-      if (renderedFrames >= 0 && renderedFrames < this.baselineRendered) {
-        this.baselineRendered = renderedFrames;
+      if (decoderOpens === this.baselineDecoderOpens &&
+          keyframesRendered >= 0 &&
+          keyframesRendered < this.baselineKeyframesRendered) {
+        this.baselineKeyframesRendered = keyframesRendered;
       }
       return;
     }
 
-    if (renderedFrames <= 0) {
+    const decoderReopened = decoderOpens > this.baselineDecoderOpens;
+    const newDecoderKeyframeRendered = decoderReopened && keyframesRendered > 0;
+    const sameDecoderKeyframeRendered =
+      !decoderReopened && keyframesRendered > this.baselineKeyframesRendered;
+
+    if (this.targetWorkMode > 0) {
+      const ackOrTransitionObserved =
+        workModeAckRevision > this.baselineWorkModeAckRevision ||
+        this.sawNonStreaming ||
+        decoderReopened;
+      if (currentWorkMode === this.targetWorkMode &&
+          ackOrTransitionObserved &&
+          (newDecoderKeyframeRendered || sameDecoderKeyframeRendered)) {
+        this.clear();
+      }
       return;
     }
 
-    const decoderReset = renderedFrames < this.baselineRendered;
-    const modeMatchedWithNewFrame =
-      this.targetWorkMode > 0 &&
-      currentWorkMode === this.targetWorkMode &&
-      renderedFrames > this.baselineRendered;
-
-    if (this.sawNonStreaming || decoderReset || modeMatchedWithNewFrame) {
+    if (newDecoderKeyframeRendered || (this.sawNonStreaming && sameDecoderKeyframeRendered)) {
       this.clear();
     }
   }

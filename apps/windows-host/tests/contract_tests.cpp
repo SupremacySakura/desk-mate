@@ -5359,6 +5359,68 @@ void test_session_link_concurrent_close_and_color_ack_return() {
   }
 }
 
+void test_windows_extended_native_reconfigure_and_capture_frame_gate() {
+  using deskmate::protocol::PixelFormat;
+  using deskmate::protocol::StreamProfile;
+  using deskmate::protocol::WorkMode;
+
+  // 1. Returning from mirror restores recorded extended native resolution.
+  const auto restored = deskmate::windows::resolve_extended_native_reconfigure_target(
+      2560, 1600, 120, 2800, 1840, 1920, 1080, 60, false);
+  CHECK(restored.has_value());
+  CHECK(restored->width == 2560);
+  CHECK(restored->height == 1600);
+  CHECK(restored->refresh_hz == 120);
+
+  // 2. Device that first connected in mirror mode falls back to peer_max_resolution.
+  const auto fallback = deskmate::windows::resolve_extended_native_reconfigure_target(
+      0, 0, 0, 2800, 1840, 1920, 1080, 60, false);
+  CHECK(fallback.has_value());
+  CHECK(fallback->width == 2800);
+  CHECK(fallback->height == 1840);
+  CHECK(fallback->refresh_hz == 60);
+
+  // 3. No reconfigure when already at target or already reconfiguring.
+  CHECK(!deskmate::windows::resolve_extended_native_reconfigure_target(
+             2560, 1600, 120, 2800, 1840, 2560, 1600, 120, false)
+             .has_value());
+  CHECK(!deskmate::windows::resolve_extended_native_reconfigure_target(
+             2560, 1600, 120, 2800, 1840, 1920, 1080, 60, true)
+             .has_value());
+
+  // 4. Capture callback frame gate rejects stale work mode and stale resolution.
+  StreamProfile neg{};
+  neg.pixel_format = PixelFormat::Nv12;
+  neg.resolution.width = 2560;
+  neg.resolution.height = 1600;
+  neg.resolution.refresh_hz = 120;
+  std::optional<StreamProfile> neg_opt = neg;
+
+  CHECK(deskmate::windows::should_accept_capture_frame(
+      WorkMode::ExtendedDisplay, WorkMode::ExtendedDisplay, false, false,
+      neg_opt, PixelFormat::Nv12, 2560, 1600));
+  // Stale mode frame dropped even outside reconfiguration.
+  CHECK(!deskmate::windows::should_accept_capture_frame(
+      WorkMode::ExtendedDisplay, WorkMode::MirrorDisplay, false, false,
+      neg_opt, PixelFormat::Nv12, 1920, 1080));
+  // Reconfiguring before AwaitingFirstIdr drops all frames.
+  CHECK(!deskmate::windows::should_accept_capture_frame(
+      WorkMode::ExtendedDisplay, WorkMode::ExtendedDisplay, true, false,
+      neg_opt, PixelFormat::Nv12, 2560, 1600));
+  // Reconfiguring + AwaitingFirstIdr accepts matching pf + resolution.
+  CHECK(deskmate::windows::should_accept_capture_frame(
+      WorkMode::ExtendedDisplay, WorkMode::ExtendedDisplay, true, true,
+      neg_opt, PixelFormat::Nv12, 2560, 1600));
+  // Reconfiguring + AwaitingFirstIdr rejects stale resolution.
+  CHECK(!deskmate::windows::should_accept_capture_frame(
+      WorkMode::ExtendedDisplay, WorkMode::ExtendedDisplay, true, true,
+      neg_opt, PixelFormat::Nv12, 1920, 1080));
+  // Reconfiguring + AwaitingFirstIdr rejects stale pixel format.
+  CHECK(!deskmate::windows::should_accept_capture_frame(
+      WorkMode::ExtendedDisplay, WorkMode::ExtendedDisplay, true, true,
+      neg_opt, PixelFormat::P010, 2560, 1600));
+}
+
 }  // namespace
 
 int main() {
@@ -5424,6 +5486,7 @@ int main() {
   test_usb_effective_speed_joint_endpoint_detection();
   test_usb2_auto_bitrate_and_vbv_cap();
   test_session_link_concurrent_close_and_color_ack_return();
+  test_windows_extended_native_reconfigure_and_capture_frame_gate();
   if (failures != 0) {
     return 1;
   }
