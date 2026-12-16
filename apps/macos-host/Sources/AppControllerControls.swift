@@ -357,6 +357,16 @@ extension AppController {
         syncWindow()
     }
 
+    func setMultiFingerGestureMode(_ mode: MultiFingerGestureMode) {
+        multiFingerGestureMode = mode
+        mode.save()
+        InputInjector.multiFingerGestureMode = mode
+        for channel in allActiveChannelsSorted() {
+            channel.inputEngine.multiFingerGestureMode = mode
+        }
+        syncWindow()
+    }
+
     func openTrackpadSettings() {
         if let url = URL(string: "x-apple.systempreferences:com.apple.Trackpad-Settings.extension") {
             NSWorkspace.shared.open(url)

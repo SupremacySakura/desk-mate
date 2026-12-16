@@ -75,6 +75,10 @@ class TrackpadEngine {
 
   void set_sink(TouchInputSink* sink) noexcept { sink_ = sink; }
   void set_config(TrackpadEngineConfig config);
+  void set_multi_finger_gesture_mode(MultiFingerGestureMode mode) noexcept;
+  [[nodiscard]] MultiFingerGestureMode multi_finger_gesture_mode() const noexcept {
+    return multi_finger_router_.mode();
+  }
   void set_surface_width_mm(double width_mm) noexcept {
     surface_width_mm_ = std::max(40.0, width_mm);
   }
@@ -96,7 +100,7 @@ class TrackpadEngine {
     return !contacts_.empty() || two_finger_did_scroll_ ||
            two_finger_pinch_locked_ || pinch_ctrl_held_ || left_button_held_ ||
            right_button_held_ || momentum_active_ || drag_release_pending_ ||
-           three_active_;
+           multi_finger_router_.active();
   }
   [[nodiscard]] bool left_button_held() const noexcept { return left_button_held_; }
   [[nodiscard]] bool right_button_held() const noexcept {
@@ -135,7 +139,8 @@ class TrackpadEngine {
   void handle_zero_contacts(double client_now_s, double host_now_s);
   void handle_one_finger(double client_now_s, double host_now_s);
   void handle_two_fingers(double client_now_s);
-  void handle_three_fingers(double client_now_s);
+  void handle_multi_fingers(double client_now_s);
+  void sync_multi_finger_router_config() noexcept;
 
   void apply_relative_move_mm(double fx_mm, double fy_mm, double dt_s);
   void emit_scroll_units(double units_x, double units_y);
@@ -220,15 +225,9 @@ class TrackpadEngine {
   double momentum_last_tick_s_{0.0};
   double momentum_step_accum_s_{0.0};
 
-  // Three-finger drag / swipe state.
-  bool three_active_{false};
+  // Unified 3/4-finger drag and system shortcut state.
+  MultiFingerGestureRouter multi_finger_router_;
   bool three_dragging_{false};
-  bool three_triggered_{false};
-  float three_start_cx_{0.0F};
-  float three_start_cy_{0.0F};
-  float three_prev_cx_{0.0F};
-  float three_prev_cy_{0.0F};
-  double three_prev_time_s_{0.0};
 
   // Client timestamp synchronization.
   std::uint64_t last_client_ts_us_{0};

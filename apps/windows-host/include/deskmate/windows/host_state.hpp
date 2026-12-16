@@ -67,6 +67,9 @@ struct HostPreferences {
   bool allow_input{true};
   bool clipboard_sync_enabled{true};
   TouchInputMode touch_input_mode{TouchInputMode::CompatibleGestures};
+  MultiFingerGestureMode multi_finger_gesture_mode{
+      MultiFingerGestureMode::ThreeOrFourFingers};
+  bool game_touch_multi_finger_gestures{false};
   bool auto_start_service{true};
   bool auto_connect_on_plug{true};
   bool auto_check_updates{true};
@@ -396,6 +399,9 @@ struct HostUiState {
   bool audio_active{false};
   std::string audio_error;
   TouchInputMode touch_input_mode{TouchInputMode::CompatibleGestures};
+  MultiFingerGestureMode multi_finger_gesture_mode{
+      MultiFingerGestureMode::ThreeOrFourFingers};
+  bool game_touch_multi_finger_gestures{false};
   TouchCapabilityStatus touch_capability;
 
   bool auto_virtual_display{true};

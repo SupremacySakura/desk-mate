@@ -1479,12 +1479,13 @@ final class KeyboardTrackpadView extends FrameLayout {
                 final int pid = event.getPointerId(idx);
                 final float tx = event.getX(idx);
                 final float ty = event.getY(idx);
-                if (tx < edgePx || tx > (w - edgePx)) return true;
+                if (activeTouches.size() == 0 && (tx < edgePx || tx > (w - edgePx))) return true;
                 if (activeTouches.size() == 0 && lastKeyDownAtMs > 0L
                         && (nowMs - lastKeyDownAtMs) < PALM_REJECTION_COOLDOWN_MS) {
                     pendingPalms.put(pid, new PendingPalm(tx, ty));
                     return true;
                 }
+                if (activeTouches.size() >= 10 && activeTouches.get(pid) == null) return true;
                 pendingPalms.remove(pid);
                 activeTouches.put(pid, new TouchSample(pid, clamp01(tx / w), clamp01(ty / h)));
                 emitAtomicFrame(-1, 0, null, pid);
@@ -1492,7 +1493,8 @@ final class KeyboardTrackpadView extends FrameLayout {
             } else if (action == MotionEvent.ACTION_MOVE) {
                 int promotedDownId = -1;
                 boolean anyChanged = false;
-                for (int i = 0; i < event.getPointerCount(); i++) {
+                final int pCount = event.getPointerCount();
+                for (int i = 0; i < pCount; i++) {
                     final int pid = event.getPointerId(i);
                     final float tx = event.getX(i);
                     final float ty = event.getY(i);
@@ -1509,11 +1511,23 @@ final class KeyboardTrackpadView extends FrameLayout {
                             final double travel = Math.hypot(tx - palm.startX, ty - palm.startY);
                             if ((nowMs - lastKeyDownAtMs) >= PALM_REJECTION_COOLDOWN_MS || travel >= promotePx) {
                                 pendingPalms.remove(pid);
-                                activeTouches.put(pid, new TouchSample(pid, nx, ny));
-                                promotedDownId = pid;
-                                anyChanged = true;
+                                if (activeTouches.size() < 10) {
+                                    activeTouches.put(pid, new TouchSample(pid, nx, ny));
+                                    promotedDownId = pid;
+                                    anyChanged = true;
+                                }
                             }
                         }
+                    }
+                }
+                // Prune any stale activeTouches whose POINTER_UP was missed.
+                for (int i = activeTouches.size() - 1; i >= 0; i--) {
+                    final int trackedId = activeTouches.keyAt(i);
+                    if (event.findPointerIndex(trackedId) < 0) {
+                        final TouchSample ghost = activeTouches.valueAt(i);
+                        activeTouches.removeAt(i);
+                        emitAtomicFrame(trackedId, KeyboardLayout.TP_KIND_UP, ghost, -1);
+                        refreshVisualState();
                     }
                 }
                 if (anyChanged) {

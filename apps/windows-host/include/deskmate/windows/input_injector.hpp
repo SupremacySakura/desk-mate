@@ -1,6 +1,7 @@
 #pragma once
 
 #include "deskmate/protocol.hpp"
+#include "deskmate/windows/multi_finger_gesture.hpp"
 
 #include <array>
 #include <cstdint>
@@ -154,14 +155,7 @@ struct SyntheticTouchFrameItem {
 [[nodiscard]] std::vector<SyntheticPenFrameSpec> plan_synthetic_pen_frames(
     bool prev_in_range, bool prev_in_contact, const PenContactSample& sample);
 
-enum class ShortcutKey {
-  ZoomIn,         // Ctrl + '='
-  ZoomOut,        // Ctrl + '-'
-  PrevDesktop,    // Ctrl + Win + Left
-  NextDesktop,    // Ctrl + Win + Right
-  TaskView,       // Win + Tab
-  ShowDesktop,    // Win + D
-};
+// ShortcutKey is defined in multi_finger_gesture.hpp.
 
 struct UipiSignalCallbacks {
   bool self_elevated{false};
@@ -244,6 +238,14 @@ class InputInjector {
 
   void set_mode(TouchInputMode mode);
   [[nodiscard]] TouchInputMode mode() const { return mode_; }
+  void set_multi_finger_gesture_mode(MultiFingerGestureMode mode);
+  [[nodiscard]] MultiFingerGestureMode multi_finger_gesture_mode() const noexcept {
+    return multi_finger_gesture_mode_;
+  }
+  void set_game_touch_multi_finger_gestures(bool enabled);
+  [[nodiscard]] bool game_touch_multi_finger_gestures() const noexcept {
+    return game_touch_multi_finger_gestures_;
+  }
   void set_drawing_tablet_mode(bool enabled);
   [[nodiscard]] bool drawing_tablet_mode() const { return drawing_tablet_mode_; }
   [[nodiscard]] TouchCapabilityStatus capability_status() const;
@@ -299,7 +301,8 @@ class InputInjector {
   bool evaluate_single_touch_only(double now);
   bool evaluate_game_touch(double now);
   bool handle_two_finger_frame(bool use_trackpad_cursor, double now);
-  bool handle_multi_finger_swipe(int count);
+  bool handle_multi_finger_swipe(int count, double now);
+  void end_multi_finger_drag_if_active();
   void commit_single_press_if_needed(double now);
   void commit_game_single_press(double now);
   void flush_pending_game_release();
@@ -322,6 +325,10 @@ class InputInjector {
   TouchInputSink* sink_{};
   std::unique_ptr<TrackpadEngine> trackpad_;
   TouchInputMode mode_{TouchInputMode::CompatibleGestures};
+  MultiFingerGestureMode multi_finger_gesture_mode_{
+      MultiFingerGestureMode::ThreeOrFourFingers};
+  bool game_touch_multi_finger_gestures_{false};
+  MultiFingerGestureRouter multi_finger_router_;
 
   std::map<int, ActiveContact> contacts_;
   std::vector<int> frame_touched_ids_;
@@ -372,10 +379,7 @@ class InputInjector {
   double scroll_rem_y_{0.0};
 
   bool multi_swipe_active_{false};
-  int multi_swipe_finger_count_{0};
-  float multi_swipe_start_cx_{};
-  float multi_swipe_start_cy_{};
-  bool multi_swipe_triggered_{false};
+  bool multi_finger_dragging_{false};
 
   bool native_touch_active_{false};
   bool canvas_touch_active_{false};

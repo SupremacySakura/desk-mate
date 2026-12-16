@@ -45,7 +45,7 @@ extension AppController {
         let channel = DeviceChannel(
             linkID: linkID,
             position: pos,
-            inputEngine: InputInjector.makeEngine(mode: touchInputMode)
+            inputEngine: InputInjector.makeEngine(mode: touchInputMode, multiFingerGestureMode: multiFingerGestureMode)
         )
         if let devID = hint?.deviceId, !devID.isEmpty {
             channel.savedPlacement = pairedStore.preferredPlacement(for: devID, serial: hint?.deviceSerial ?? "")
@@ -413,6 +413,11 @@ extension AppController {
         view.virtualMicBusy = virtualMicBusy
         view.virtualMicStatusMessage = virtualMicStatusMessage
         view.touchInputMode = touchInputMode
+        view.multiFingerGestureMode = multiFingerGestureMode
+        view.resolvedMultiFingerPolicySummary = ResolvedMultiFingerPolicy.resolve(
+            mode: multiFingerGestureMode,
+            preferences: SystemMacTrackpadPreferencesProvider().currentPreferences()
+        ).summary
         view.touchCapability = touchCapability
         view.autoVirtualDisplay = autoVirtualDisplay
         view.windowSnapbackEnabled = windowSnapbackEnabled
@@ -623,7 +628,7 @@ extension AppController {
         }
         let summaryBlock = view.faultSummary.trimmingCharacters(in: .whitespacesAndNewlines)
         view.diagnostic = (summaryBlock.isEmpty ? "" : "\(summaryBlock)\n\n") +
-            "服务：\(serviceRunning ? "运行中" : "已停止")（登录启动=\(view.launchAtLogin)，自动启动=\(autoStartService)，剪贴板同步=\(clipboardSyncEnabled)，窗口归位=\(windowSnapbackEnabled)，HEVC Main10 硬件编码=\(VideoEncoderCore.supportsHardwareMain10())，帧率=由客户端控制，不活跃帧率=\(idleFrameRatePolicy.diagnosticDescription)）\n在线连接数：\(activeSessions.count)（已记录 \(view.pairedDevices.count) 台）\n显示来源：\(view.source)\(channelDiagnostics)\n触控：mode=\(touchInputMode.rawValue) backend=\(touchCapability.activeBackendLabel) allow=\(allowInput) ax=\(cachedAXPermission) postEvent=\(cachedPostEventPermission) totalEvents=\(totalInputs)\n\(fatalError ?? "")\n\(lastRawSnapshot)"
+            "服务：\(serviceRunning ? "运行中" : "已停止")（登录启动=\(view.launchAtLogin)，自动启动=\(autoStartService)，剪贴板同步=\(clipboardSyncEnabled)，窗口归位=\(windowSnapbackEnabled)，HEVC Main10 硬件编码=\(VideoEncoderCore.supportsHardwareMain10())，帧率=由客户端控制，不活跃帧率=\(idleFrameRatePolicy.diagnosticDescription)）\n在线连接数：\(activeSessions.count)（已记录 \(view.pairedDevices.count) 台）\n显示来源：\(view.source)\(channelDiagnostics)\n触控：mode=\(touchInputMode.rawValue) multiFinger=\(multiFingerGestureMode.rawValue)(\(view.resolvedMultiFingerPolicySummary)) backend=\(touchCapability.activeBackendLabel) allow=\(allowInput) ax=\(cachedAXPermission) postEvent=\(cachedPostEventPermission) totalEvents=\(totalInputs)\n\(fatalError ?? "")\n\(lastRawSnapshot)"
 
         if windowModel.state != view {
             windowModel.state = view

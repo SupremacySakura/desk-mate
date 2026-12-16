@@ -611,6 +611,41 @@ extension HostWindow {
 
             Rectangle().fill(StudioPalette.softHairline).frame(height: 1.0)
 
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    Text("多指手势指法")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(StudioPalette.ink)
+                    Spacer(minLength: 8)
+                    if !state.resolvedMultiFingerPolicySummary.isEmpty {
+                        Text(state.resolvedMultiFingerPolicySummary)
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(StudioPalette.accent)
+                            .lineLimit(1)
+                    }
+                }
+
+                StudioSegmentBar {
+                    ForEach(MultiFingerGestureMode.allCases) { mode in
+                        StudioSegmentOption(
+                            title: mode.displayName,
+                            active: state.multiFingerGestureMode == mode,
+                            expand: true,
+                            action: { setMultiFingerGestureMode(mode) }
+                        )
+                    }
+                }
+
+                Text(state.multiFingerGestureMode.detailDescription)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(StudioPalette.inkMuted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 11)
+
+            Rectangle().fill(StudioPalette.softHairline).frame(height: 1.0)
+
             touchModeDetailPanel
         }
         .background(StudioPalette.cardSurface)

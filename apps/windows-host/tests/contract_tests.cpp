@@ -5613,6 +5613,274 @@ void test_windows_peer_max_resolution_selects_real_entry_by_area() {
   client_session.stop();
 }
 
+void test_windows_multifinger_gestures_all_modes_and_stabilization() {
+  using namespace deskmate::protocol;
+  using namespace deskmate::windows;
+
+  auto make_mt_n = [](InputKind kind, std::uint8_t id, float x, float y,
+                      bool commit, std::uint8_t count) {
+    InputEvent ev{};
+    ev.kind = kind;
+    ev.pointer_id = id;
+    ev.x = x;
+    ev.y = y;
+    ev.flags = static_cast<std::uint16_t>(
+        kInputFlagMultiTouchFrame | kInputFlagPrimaryButton |
+        (commit ? kInputFlagFrameCommit : 0U) |
+        ((static_cast<std::uint16_t>(count) << kInputFlagContactCountShift) &
+         kInputFlagContactCountMask));
+    return ev;
+  };
+
+  // 1. NativeTouch: 3-finger & 4-finger swipe calls reset_native_touch()
+  //    and triggers TaskView / PreviousDesktop with zero ghost touches on lift.
+  {
+    MockTouchSink sink;
+    sink.native_available = true;
+    InputInjector inj({0, 0, 1920, 1080}, &sink, TouchInputMode::NativeTouch);
+
+    // 1 finger lands first (dispatched to native_frames), then 2nd & 3rd land
+    // -> must call reset_native_touch() to clear active PT_TOUCH before TaskView.
+    CHECK(inj.inject(make_mt_n(InputKind::TouchDown, 0, 0.3F, 0.6F, true, 1), 0.99));
+    CHECK(sink.native_frames.size() == 1U);
+    CHECK(inj.inject(make_mt_n(InputKind::TouchDown, 1, 0.5F, 0.6F, false, 3), 1.00));
+    CHECK(inj.inject(make_mt_n(InputKind::TouchDown, 2, 0.7F, 0.6F, true, 3), 1.00));
+    CHECK(sink.native_reset_called);
+    CHECK(inj.inject(make_mt_n(InputKind::TouchMove, 0, 0.3F, 0.35F, false, 3), 1.06));
+    CHECK(inj.inject(make_mt_n(InputKind::TouchMove, 1, 0.5F, 0.35F, false, 3), 1.06));
+    CHECK(inj.inject(make_mt_n(InputKind::TouchMove, 2, 0.7F, 0.35F, true, 3), 1.06));
+    CHECK(sink.shortcuts.size() == 1U);
+    CHECK(sink.shortcuts[0] == ShortcutKey::TaskView);
+
+    const std::size_t native_before_lift = sink.native_frames.size();
+    CHECK(inj.inject(make_mt_n(InputKind::TouchUp, 0, 0.3F, 0.35F, true, 2), 1.08));
+    CHECK(inj.inject(make_mt_n(InputKind::TouchUp, 1, 0.5F, 0.35F, true, 1), 1.10));
+    CHECK(inj.inject(make_mt_n(InputKind::TouchUp, 2, 0.7F, 0.35F, true, 0), 1.12));
+    CHECK(sink.native_frames.size() == native_before_lift);
+    CHECK(sink.mouse_events.empty());
+
+    sink.shortcuts.clear();
+    CHECK(inj.inject(make_mt_n(InputKind::TouchDown, 0, 0.2F, 0.5F, false, 4), 2.00));
+    CHECK(inj.inject(make_mt_n(InputKind::TouchDown, 1, 0.35F, 0.5F, false, 4), 2.00));
+    CHECK(inj.inject(make_mt_n(InputKind::TouchDown, 2, 0.5F, 0.5F, false, 4), 2.00));
+    CHECK(inj.inject(make_mt_n(InputKind::TouchDown, 3, 0.65F, 0.5F, true, 4), 2.00));
+    CHECK(inj.inject(make_mt_n(InputKind::TouchMove, 0, 0.45F, 0.5F, false, 4), 2.05));
+    CHECK(inj.inject(make_mt_n(InputKind::TouchMove, 1, 0.60F, 0.5F, false, 4), 2.05));
+    CHECK(inj.inject(make_mt_n(InputKind::TouchMove, 2, 0.75F, 0.5F, false, 4), 2.05));
+    CHECK(inj.inject(make_mt_n(InputKind::TouchMove, 3, 0.90F, 0.5F, true, 4), 2.05));
+    CHECK(sink.shortcuts.size() == 1U);
+    CHECK(sink.shortcuts[0] == ShortcutKey::PrevDesktop);
+    CHECK(inj.inject(make_mt_n(InputKind::TouchCancel, 0, 0.0F, 0.0F, true, 0), 2.08));
+  }
+
+  // 2. SingleTouchOnly: active single-finger drag is cleanly released when 3
+  //    fingers land, then swipe down triggers ShowDesktop.
+  {
+    MockTouchSink sink;
+    InputInjector inj({0, 0, 1920, 1080}, &sink,
+                      TouchInputMode::SingleTouchOnly);
+    CHECK(inj.inject(make_mt_n(InputKind::TouchDown, 0, 0.3F, 0.3F, true, 1), 1.00));
+    CHECK(inj.primary_down());
+    CHECK(inj.inject(make_mt_n(InputKind::TouchDown, 1, 0.5F, 0.3F, false, 3), 1.02));
+    CHECK(inj.inject(make_mt_n(InputKind::TouchDown, 2, 0.7F, 0.3F, true, 3), 1.02));
+    CHECK(!inj.primary_down());
+    CHECK(inj.inject(make_mt_n(InputKind::TouchMove, 0, 0.3F, 0.6F, false, 3), 1.08));
+    CHECK(inj.inject(make_mt_n(InputKind::TouchMove, 1, 0.5F, 0.6F, false, 3), 1.08));
+    CHECK(inj.inject(make_mt_n(InputKind::TouchMove, 2, 0.7F, 0.6F, true, 3), 1.08));
+    CHECK(sink.shortcuts.size() == 1U);
+    CHECK(sink.shortcuts[0] == ShortcutKey::ShowDesktop);
+    CHECK(inj.inject(make_mt_n(InputKind::TouchCancel, 0, 0.0F, 0.0F, true, 0), 1.10));
+  }
+
+  // 3. VirtualTrackpad display mode: 4-finger mode triggers TaskView cleanly.
+  {
+    MockTouchSink sink;
+    InputInjector inj({0, 0, 1920, 1080}, &sink,
+                      TouchInputMode::VirtualTrackpad);
+    inj.set_multi_finger_gesture_mode(MultiFingerGestureMode::FourFingers);
+    CHECK(inj.inject(make_mt_n(InputKind::TouchDown, 0, 0.2F, 0.6F, false, 4), 1.00));
+    CHECK(inj.inject(make_mt_n(InputKind::TouchDown, 1, 0.4F, 0.6F, false, 4), 1.00));
+    CHECK(inj.inject(make_mt_n(InputKind::TouchDown, 2, 0.6F, 0.6F, false, 4), 1.00));
+    CHECK(inj.inject(make_mt_n(InputKind::TouchDown, 3, 0.8F, 0.6F, true, 4), 1.00));
+    CHECK(inj.inject(make_mt_n(InputKind::TouchMove, 0, 0.2F, 0.35F, false, 4), 1.06));
+    CHECK(inj.inject(make_mt_n(InputKind::TouchMove, 1, 0.4F, 0.35F, false, 4), 1.06));
+    CHECK(inj.inject(make_mt_n(InputKind::TouchMove, 2, 0.6F, 0.35F, false, 4), 1.06));
+    CHECK(inj.inject(make_mt_n(InputKind::TouchMove, 3, 0.8F, 0.35F, true, 4), 1.06));
+    CHECK(sink.shortcuts.size() == 1U);
+    CHECK(sink.shortcuts[0] == ShortcutKey::TaskView);
+    CHECK(inj.inject(make_mt_n(InputKind::TouchCancel, 0, 0.0F, 0.0F, true, 0), 1.10));
+  }
+
+  // 4. GameTouch: default-off blocks 3/4-finger OS shortcuts; opt-on enables them.
+  {
+    MockTouchSink sink;
+    InputInjector inj({0, 0, 1920, 1080}, &sink, TouchInputMode::GameTouch);
+    CHECK(!inj.game_touch_multi_finger_gestures());
+    CHECK(inj.inject(make_mt_n(InputKind::TouchDown, 0, 0.3F, 0.6F, false, 3), 1.00));
+    CHECK(inj.inject(make_mt_n(InputKind::TouchDown, 1, 0.5F, 0.6F, false, 3), 1.00));
+    CHECK(inj.inject(make_mt_n(InputKind::TouchDown, 2, 0.7F, 0.6F, true, 3), 1.00));
+    CHECK(inj.inject(make_mt_n(InputKind::TouchMove, 0, 0.3F, 0.3F, false, 3), 1.06));
+    CHECK(inj.inject(make_mt_n(InputKind::TouchMove, 1, 0.5F, 0.3F, false, 3), 1.06));
+    CHECK(inj.inject(make_mt_n(InputKind::TouchMove, 2, 0.7F, 0.3F, true, 3), 1.06));
+    CHECK(sink.shortcuts.empty());
+    CHECK(inj.inject(make_mt_n(InputKind::TouchCancel, 0, 0.0F, 0.0F, true, 0), 1.08));
+
+    inj.set_game_touch_multi_finger_gestures(true);
+    CHECK(inj.game_touch_multi_finger_gestures());
+    CHECK(inj.inject(make_mt_n(InputKind::TouchDown, 0, 0.3F, 0.6F, false, 3), 2.00));
+    CHECK(inj.inject(make_mt_n(InputKind::TouchDown, 1, 0.5F, 0.6F, false, 3), 2.00));
+    CHECK(inj.inject(make_mt_n(InputKind::TouchDown, 2, 0.7F, 0.6F, true, 3), 2.00));
+    CHECK(inj.inject(make_mt_n(InputKind::TouchMove, 0, 0.3F, 0.3F, false, 3), 2.06));
+    CHECK(inj.inject(make_mt_n(InputKind::TouchMove, 1, 0.5F, 0.3F, false, 3), 2.06));
+    CHECK(inj.inject(make_mt_n(InputKind::TouchMove, 2, 0.7F, 0.3F, true, 3), 2.06));
+    CHECK(sink.shortcuts.size() == 1U);
+    CHECK(sink.shortcuts[0] == ShortcutKey::TaskView);
+    CHECK(inj.inject(make_mt_n(InputKind::TouchCancel, 0, 0.0F, 0.0F, true, 0), 2.08));
+
+    // Pending GameTouch left-click release (< 28ms window) must flush LeftUp
+    // immediately before entering 3-finger swipe / TaskView.
+    sink.mouse_events.clear();
+    sink.shortcuts.clear();
+    CHECK(inj.inject(make_mt_n(InputKind::TouchDown, 0, 0.5F, 0.5F, true, 1), 3.000));
+    CHECK(inj.inject(make_mt_n(InputKind::TouchUp, 0, 0.5F, 0.5F, true, 0), 3.008));
+    CHECK(inj.primary_down());
+    CHECK(inj.has_pending_release());
+    CHECK(!sink.mouse_events.empty() &&
+          sink.mouse_events.back().first == MouseActionKind::LeftDown);
+    // 15ms later (< 28ms min-hold window, no tick() yet): land 3 fingers.
+    CHECK(inj.inject(make_mt_n(InputKind::TouchDown, 0, 0.3F, 0.6F, false, 3), 3.023));
+    CHECK(inj.inject(make_mt_n(InputKind::TouchDown, 1, 0.5F, 0.6F, false, 3), 3.023));
+    CHECK(inj.inject(make_mt_n(InputKind::TouchDown, 2, 0.7F, 0.6F, true, 3), 3.023));
+    CHECK(!inj.primary_down());
+    CHECK(!inj.has_pending_release());
+    CHECK(!sink.mouse_events.empty() &&
+          sink.mouse_events.back().first == MouseActionKind::LeftUp);
+    CHECK(sink.shortcuts.empty());
+    CHECK(inj.inject(make_mt_n(InputKind::TouchMove, 0, 0.3F, 0.3F, false, 3), 3.080));
+    CHECK(inj.inject(make_mt_n(InputKind::TouchMove, 1, 0.5F, 0.3F, false, 3), 3.080));
+    CHECK(inj.inject(make_mt_n(InputKind::TouchMove, 2, 0.7F, 0.3F, true, 3), 3.080));
+    CHECK(sink.shortcuts.size() == 1U);
+    CHECK(sink.shortcuts[0] == ShortcutKey::TaskView);
+    CHECK(inj.inject(make_mt_n(InputKind::TouchCancel, 0, 0.0F, 0.0F, true, 0), 3.100));
+
+    // Pending GameTouch two-finger right-click release (< 32ms window) must flush
+    // RightUp immediately before entering 3-finger swipe / TaskView.
+    sink.mouse_events.clear();
+    sink.shortcuts.clear();
+    CHECK(inj.inject(make_mt_n(InputKind::TouchDown, 0, 0.4F, 0.5F, false, 2), 4.000));
+    CHECK(inj.inject(make_mt_n(InputKind::TouchDown, 1, 0.6F, 0.5F, true, 2), 4.000));
+    CHECK(inj.inject(make_mt_n(InputKind::TouchUp, 0, 0.4F, 0.5F, false, 1), 4.040));
+    CHECK(inj.inject(make_mt_n(InputKind::TouchUp, 1, 0.6F, 0.5F, true, 0), 4.040));
+    CHECK(inj.has_pending_release());
+    CHECK(!sink.mouse_events.empty() &&
+          sink.mouse_events.back().first == MouseActionKind::RightDown);
+    // 15ms later (< 32ms right-click hold window, no tick() yet): land 3 fingers.
+    CHECK(inj.inject(make_mt_n(InputKind::TouchDown, 0, 0.3F, 0.6F, false, 3), 4.055));
+    CHECK(inj.inject(make_mt_n(InputKind::TouchDown, 1, 0.5F, 0.6F, false, 3), 4.055));
+    CHECK(inj.inject(make_mt_n(InputKind::TouchDown, 2, 0.7F, 0.6F, true, 3), 4.055));
+    CHECK(!inj.has_pending_release());
+    CHECK(!sink.mouse_events.empty() &&
+          sink.mouse_events.back().first == MouseActionKind::RightUp);
+    CHECK(sink.shortcuts.empty());
+    CHECK(inj.inject(make_mt_n(InputKind::TouchMove, 0, 0.3F, 0.3F, false, 3), 4.110));
+    CHECK(inj.inject(make_mt_n(InputKind::TouchMove, 1, 0.5F, 0.3F, false, 3), 4.110));
+    CHECK(inj.inject(make_mt_n(InputKind::TouchMove, 2, 0.7F, 0.3F, true, 3), 4.110));
+    CHECK(sink.shortcuts.size() == 1U);
+    CHECK(sink.shortcuts[0] == ShortcutKey::TaskView);
+    CHECK(inj.inject(make_mt_n(InputKind::TouchCancel, 0, 0.0F, 0.0F, true, 0), 4.130));
+  }
+
+  // 5. TrackpadEngine 45ms stabilization window (3-finger drag + 4-finger TaskView):
+  //    3 fingers land + move at 15ms -> ZERO LeftDown; 4th finger lands at 25ms
+  //    + swipe up -> TaskView with zero drag. Then 3 fingers staying past 50ms
+  //    starts smooth 3-finger drag and releases LeftUp on lift.
+  {
+    MockTouchSink sink;
+    InputInjector inj({0, 0, 1920, 1080}, &sink);
+    inj.set_multi_finger_gesture_mode(MultiFingerGestureMode::FourFingers);
+    CHECK(inj.inject(make_tp(InputKind::TouchDown, 1, 0.3F, 0.6F, 1'000'000, false, 3), 1.000));
+    CHECK(inj.inject(make_tp(InputKind::TouchDown, 2, 0.5F, 0.6F, 1'000'000, false, 3), 1.000));
+    CHECK(inj.inject(make_tp(InputKind::TouchDown, 3, 0.7F, 0.6F, 1'000'000, true, 3), 1.000));
+    CHECK(inj.inject(make_tp(InputKind::TouchMove, 1, 0.32F, 0.58F, 1'015'000, false, 3), 1.015));
+    CHECK(inj.inject(make_tp(InputKind::TouchMove, 2, 0.52F, 0.58F, 1'015'000, false, 3), 1.015));
+    CHECK(inj.inject(make_tp(InputKind::TouchMove, 3, 0.72F, 0.58F, 1'015'000, true, 3), 1.015));
+    CHECK(sink.button_events.empty());
+    CHECK(inj.inject(make_tp(InputKind::TouchDown, 4, 0.85F, 0.58F, 1'025'000, true, 4), 1.025));
+    CHECK(inj.inject(make_tp(InputKind::TouchMove, 1, 0.32F, 0.28F, 1'055'000, false, 4), 1.055));
+    CHECK(inj.inject(make_tp(InputKind::TouchMove, 2, 0.52F, 0.28F, 1'055'000, false, 4), 1.055));
+    CHECK(inj.inject(make_tp(InputKind::TouchMove, 3, 0.72F, 0.28F, 1'055'000, false, 4), 1.055));
+    CHECK(inj.inject(make_tp(InputKind::TouchMove, 4, 0.85F, 0.28F, 1'055'000, true, 4), 1.055));
+    CHECK(sink.button_events.empty());
+    CHECK(sink.shortcuts.size() == 1U);
+    CHECK(sink.shortcuts[0] == ShortcutKey::TaskView);
+    CHECK(inj.inject(make_tp(InputKind::TouchCancel, 1, 0.0F, 0.0F, 1'080'000, true, 0), 1.080));
+
+    sink.button_events.clear();
+    sink.relative_moves.clear();
+    sink.shortcuts.clear();
+    CHECK(inj.inject(make_tp(InputKind::TouchDown, 1, 0.3F, 0.5F, 2'000'000, false, 3), 2.000));
+    CHECK(inj.inject(make_tp(InputKind::TouchDown, 2, 0.5F, 0.5F, 2'000'000, false, 3), 2.000));
+    CHECK(inj.inject(make_tp(InputKind::TouchDown, 3, 0.7F, 0.5F, 2'000'000, true, 3), 2.000));
+    CHECK(inj.inject(make_tp(InputKind::TouchMove, 1, 0.35F, 0.5F, 2'060'000, false, 3), 2.060));
+    CHECK(inj.inject(make_tp(InputKind::TouchMove, 2, 0.55F, 0.5F, 2'060'000, false, 3), 2.060));
+    CHECK(inj.inject(make_tp(InputKind::TouchMove, 3, 0.75F, 0.5F, 2'060'000, true, 3), 2.060));
+    CHECK(sink.shortcuts.empty());
+    CHECK(sink.button_events.size() == 1U);
+    CHECK(sink.button_events[0].first == MouseButtonKind::Left &&
+          sink.button_events[0].second == true);
+    CHECK(!sink.relative_moves.empty());
+    CHECK(inj.inject(make_tp(InputKind::TouchUp, 1, 0.35F, 0.5F, 2'080'000, false, 2), 2.080));
+    CHECK(inj.inject(make_tp(InputKind::TouchUp, 2, 0.55F, 0.5F, 2'080'000, false, 1), 2.080));
+    CHECK(inj.inject(make_tp(InputKind::TouchUp, 3, 0.75F, 0.5F, 2'080'000, true, 0), 2.080));
+    CHECK(sink.button_events.size() == 2U);
+    CHECK(sink.button_events[1].first == MouseButtonKind::Left &&
+          sink.button_events[1].second == false);
+  }
+
+  // 6. DrawingTablet mode suppresses 3/4-finger OS shortcuts on TrackpadSurface.
+  {
+    MockTouchSink sink;
+    InputInjector inj({0, 0, 1920, 1080}, &sink);
+    inj.set_drawing_tablet_mode(true);
+    CHECK(inj.inject(make_tp(InputKind::TouchDown, 1, 0.3F, 0.7F, 3'000'000, false, 3), 3.00));
+    CHECK(inj.inject(make_tp(InputKind::TouchDown, 2, 0.5F, 0.7F, 3'000'000, false, 3), 3.00));
+    CHECK(inj.inject(make_tp(InputKind::TouchDown, 3, 0.7F, 0.7F, 3'000'000, true, 3), 3.00));
+    CHECK(inj.inject(make_tp(InputKind::TouchMove, 1, 0.3F, 0.3F, 3'050'000, false, 3), 3.05));
+    CHECK(inj.inject(make_tp(InputKind::TouchMove, 2, 0.5F, 0.3F, 3'050'000, false, 3), 3.05));
+    CHECK(inj.inject(make_tp(InputKind::TouchMove, 3, 0.7F, 0.3F, 3'050'000, true, 3), 3.05));
+    CHECK(sink.shortcuts.empty());
+    CHECK(inj.inject(make_tp(InputKind::TouchCancel, 1, 0.0F, 0.0F, 3'060'000, true, 0), 3.06));
+  }
+
+  // 7. SettingsStore JSON round-trip for multi_finger_gesture_mode &
+  //    game_touch_multi_finger_gestures.
+  {
+    const std::string tmp =
+        (std::filesystem::temp_directory_path() /
+         "deskmate_multifinger_prefs_test.json")
+            .string();
+    std::error_code ec;
+    std::filesystem::remove(tmp, ec);
+    {
+      SettingsStore store(tmp);
+      CHECK(store.prefs().multi_finger_gesture_mode ==
+            MultiFingerGestureMode::ThreeOrFourFingers);
+      CHECK(!store.prefs().game_touch_multi_finger_gestures);
+      store.prefs().multi_finger_gesture_mode =
+          MultiFingerGestureMode::FourFingers;
+      store.prefs().game_touch_multi_finger_gestures = true;
+      CHECK(store.save());
+    }
+    {
+      SettingsStore reloaded(tmp);
+      CHECK(reloaded.prefs().multi_finger_gesture_mode ==
+            MultiFingerGestureMode::FourFingers);
+      CHECK(reloaded.prefs().game_touch_multi_finger_gestures);
+    }
+    std::filesystem::remove(tmp, ec);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -5681,6 +5949,7 @@ int main() {
   test_windows_extended_native_reconfigure_and_capture_frame_gate();
   test_windows_resolution_reconfigure_guard_bounds_retries_and_resets();
   test_windows_peer_max_resolution_selects_real_entry_by_area();
+  test_windows_multifinger_gestures_all_modes_and_stabilization();
   if (failures != 0) {
     return 1;
   }

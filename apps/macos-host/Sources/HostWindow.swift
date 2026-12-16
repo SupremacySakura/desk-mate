@@ -56,6 +56,7 @@ struct HostWindow: View {
     let installVirtualMicDriver: () -> Void
     let uninstallVirtualMicDriver: () -> Void
     let setTouchInputMode: (TouchInputMode) -> Void
+    let setMultiFingerGestureMode: (MultiFingerGestureMode) -> Void
     let openTrackpadSettings: () -> Void
     let openPermission: (Bool) -> Void
     let requestAccessibility: (Bool) -> Void

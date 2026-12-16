@@ -574,6 +574,10 @@ bool SettingsStore::load() {
   }
   prefs_.touch_input_mode =
       touch_mode_from_id(root.get_string("touch_input_mode", "compatible_gestures"));
+  prefs_.multi_finger_gesture_mode = multi_finger_gesture_mode_from_id(
+      root.get_string("multi_finger_gesture_mode", "three_or_four_fingers"));
+  prefs_.game_touch_multi_finger_gestures =
+      root.get_bool("game_touch_multi_finger_gestures", false);
   prefs_.auto_start_service =
       root.get_bool("auto_start_service", prefs_.auto_start_service);
   prefs_.auto_connect_on_plug =
@@ -673,6 +677,12 @@ bool SettingsStore::save() const {
       << (prefs_.clipboard_sync_enabled ? "true" : "false") << ",\n";
   out << "  \"touch_input_mode\": \""
       << touch_mode_id(prefs_.touch_input_mode) << "\",\n";
+  out << "  \"multi_finger_gesture_mode\": \""
+      << multi_finger_gesture_mode_id(prefs_.multi_finger_gesture_mode)
+      << "\",\n";
+  out << "  \"game_touch_multi_finger_gestures\": "
+      << (prefs_.game_touch_multi_finger_gestures ? "true" : "false")
+      << ",\n";
   out << "  \"auto_start_service\": "
       << (prefs_.auto_start_service ? "true" : "false") << ",\n";
   out << "  \"auto_connect_on_plug\": "

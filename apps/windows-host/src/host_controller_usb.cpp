@@ -412,6 +412,10 @@ void HostController::discovery_loop() {
 
             ch->injector = std::make_unique<InputInjector>(
                 InjectorTarget{}, nullptr, touch_mode_);
+            ch->injector->set_multi_finger_gesture_mode(
+                multi_finger_gesture_mode_);
+            ch->injector->set_game_touch_multi_finger_gestures(
+                game_touch_multi_finger_gestures_);
             UipiSignalCallbacks uipi_cb;
             uipi_cb.self_elevated = is_elevated_;
             uipi_cb.should_probe_target = [this](std::int64_t now_ms) {

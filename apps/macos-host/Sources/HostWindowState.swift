@@ -91,6 +91,8 @@ struct HostWindowState: Equatable {
     var virtualMicBusy = false
     var virtualMicStatusMessage: String? = nil
     var touchInputMode: TouchInputMode = .compatibleGestures
+    var multiFingerGestureMode: MultiFingerGestureMode = .auto
+    var resolvedMultiFingerPolicySummary = ""
     var touchCapability = TouchCapabilityStatus(
         virtualHIDAvailable: false,
         fallbackActive: false,

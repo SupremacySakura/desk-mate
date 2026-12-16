@@ -69,6 +69,8 @@ class HostController {
   void toggle_link_mic(std::uint64_t link_id);
   void refresh_virtual_mic_driver();
   void set_touch_input_mode(TouchInputMode mode);
+  void set_multi_finger_gesture_mode(MultiFingerGestureMode mode);
+  void set_game_touch_multi_finger_gestures(bool enabled);
   void set_auto_virtual_display(bool enabled);
   void set_window_snapback_enabled(bool enabled);
   void choose_monitor(std::uintptr_t handle);
@@ -313,6 +315,9 @@ class HostController {
   TouchInputMode touch_mode_{TouchInputMode::CompatibleGestures};
   std::atomic<TouchInputMode> touch_mode_atomic_{
       TouchInputMode::CompatibleGestures};
+  MultiFingerGestureMode multi_finger_gesture_mode_{
+      MultiFingerGestureMode::ThreeOrFourFingers};
+  bool game_touch_multi_finger_gestures_{false};
   bool auto_virtual_display_{true};
   bool window_snapback_enabled_{true};
   DisplayPosition default_position_{DisplayPosition::Right};

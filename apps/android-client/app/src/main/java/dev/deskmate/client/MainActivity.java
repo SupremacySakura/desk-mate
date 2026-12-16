@@ -3139,10 +3139,12 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             public void onDisplayTouchFrame(boolean cancel, List<CanvasGestureRecognizer.DisplayOutputPoint> points) {
                 if (nativeHandle == 0L) return;
                 final long nowMs = SystemClock.uptimeMillis();
-                if (!cancel && points != null && points.size() >= 2
+                if (!cancel && points != null && points.size() == 2
                         && hostSupportsCanvasNativeTouch
                         && displayGestureRecognizer.isDisplayShortcutGateOpen(nowMs)) {
                     displayCanvasTouchActive = true;
+                } else if (!cancel && points != null && points.size() >= 3) {
+                    displayCanvasTouchActive = false;
                 }
                 final boolean sendCanvasTouch =
                     hostSupportsCanvasNativeTouch && displayCanvasTouchActive;
