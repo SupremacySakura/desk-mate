@@ -32,8 +32,8 @@ public final class DisplayTransitionStateTest {
 
         state.beginModeSwitch(DisplayTransitionState.WORK_MODE_MIRROR, 120L, 1000L);
         check(state.isVisible(), "visible immediately on mode switch");
-        check("正在切换至镜像主屏…".equals(state.getTitle()), "mirror title");
-        check("等待电脑端重新配置画面".equals(state.getSubtitle()), "mirror subtitle");
+        check("正在切换为镜像主屏…".equals(state.getTitle()), "mirror title");
+        check("正在重新协商分辨率与首帧画面".equals(state.getSubtitle()), "mirror subtitle");
 
         // Same rendered frame count on old mode -> must stay visible.
         state.onSessionSample(true, true, "streaming", DisplayTransitionState.WORK_MODE_EXTENDED, 120L, 1250L);
@@ -52,7 +52,7 @@ public final class DisplayTransitionStateTest {
         DisplayTransitionState state = new DisplayTransitionState();
         state.beginModeSwitch(DisplayTransitionState.WORK_MODE_EXTENDED, 500L, 2000L);
         check(state.isVisible(), "visible on extend switch");
-        check("正在切换至扩展副屏…".equals(state.getTitle()), "extend title");
+        check("正在切换为扩展副屏…".equals(state.getTitle()), "extend title");
 
         // Decoder reset (rendered < baseline) while streaming -> clears.
         state.onSessionSample(true, true, "streaming", DisplayTransitionState.WORK_MODE_EXTENDED, 1L, 2400L);
@@ -85,14 +85,14 @@ public final class DisplayTransitionStateTest {
         DisplayTransitionState state = new DisplayTransitionState();
         state.onSessionSample(true, true, "reconfiguring", DisplayTransitionState.WORK_MODE_EXTENDED, 200L, 5000L);
         check(state.isVisible(), "auto-shows on reconfiguring in display page");
-        check("正在重新配置画面…".equals(state.getTitle()), "reconfiguring title");
+        check("正在重新协商画面…".equals(state.getTitle()), "reconfiguring title");
 
         state.onSessionSample(true, true, "streaming", DisplayTransitionState.WORK_MODE_EXTENDED, 201L, 5250L);
         check(!state.isVisible(), "clears when streaming resumes after auto-triggered reconfiguring");
 
         state.onSessionSample(true, true, "awaiting_first_idr", DisplayTransitionState.WORK_MODE_MIRROR, 201L, 6000L);
         check(state.isVisible(), "auto-shows on awaiting_first_idr in display page");
-        check("正在恢复画面…".equals(state.getTitle()), "awaiting_first_idr title");
+        check("正在重新协商画面…".equals(state.getTitle()), "awaiting_first_idr title");
     }
 
     private static void testTimeoutAutoDismiss() {

@@ -21,7 +21,6 @@ public final class DisplayTransitionState {
     private long baselineRendered = 0L;
     private int targetWorkMode = 0;
     private boolean sawNonStreaming = false;
-    private boolean explicitTrigger = false;
 
     public boolean isVisible() {
         return visible;
@@ -41,7 +40,6 @@ public final class DisplayTransitionState {
         this.baselineRendered = Math.max(0L, baselineRendered);
         this.startedAtMs = nowMs;
         this.sawNonStreaming = false;
-        this.explicitTrigger = true;
         if (targetWorkMode == WORK_MODE_MIRROR) {
             this.title = "正在切换为镜像主屏…";
             this.subtitle = "正在重新协商分辨率与首帧画面";
@@ -60,7 +58,6 @@ public final class DisplayTransitionState {
         this.baselineRendered = Math.max(0L, baselineRendered);
         this.startedAtMs = nowMs;
         this.sawNonStreaming = false;
-        this.explicitTrigger = true;
         this.title = targetPortrait ? "正在切换为竖屏副屏…" : "正在切换为横屏副屏…";
         this.subtitle = "正在重新协商分辨率与首帧画面";
     }
@@ -77,7 +74,6 @@ public final class DisplayTransitionState {
         this.baselineRendered = 0L;
         this.targetWorkMode = 0;
         this.sawNonStreaming = false;
-        this.explicitTrigger = false;
     }
 
     public void onSessionSample(
@@ -115,7 +111,6 @@ public final class DisplayTransitionState {
                 this.baselineRendered = Math.max(0L, renderedFrames);
                 this.targetWorkMode = 0;
                 this.sawNonStreaming = true;
-                this.explicitTrigger = false;
             }
             return;
         }

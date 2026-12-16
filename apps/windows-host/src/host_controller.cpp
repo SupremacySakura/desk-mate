@@ -1320,7 +1320,7 @@ std::string HostController::build_diagnostic_locked() const {
        << " dropped=" << st.frames_dropped
        << " idrReject=" << st.idr_wait_rejects
        << " usbTimeout=" << st.write_timeouts << " inputs=" << st.input_events
-       << " rx=" << st.rx_bytes << " tx=" << st.tx_bytes
+       << " rx=" << st.rx_bytes << " tx=" << st.tx_bytes;
     char usb_meta_buf[48]{};
     std::snprintf(usb_meta_buf, sizeof(usb_meta_buf),
                   " bcdUSB=0x%04x maxPkt=%u",
