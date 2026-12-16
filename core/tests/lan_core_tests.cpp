@@ -15,10 +15,10 @@
 #include <deque>
 #include <functional>
 #include <iostream>
-#include <random>
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -1049,11 +1049,25 @@ void test_udp_video_plane_loss_simulation() {
   const std::array<int, 5> loss_pcts = {0, 5, 10, 15, 20};
   for (int pct : loss_pcts) {
     LanVideoReassembler reasm(key, nonce, stream_id, 1);
-    std::mt19937 rng(static_cast<std::uint32_t>(1000 + pct));
-    std::uniform_int_distribution<int> dist(0, 99);
+    // Self-contained xorshift64* PRNG for bit-identical sampling across libc++,
+    // libstdc++, and MSVC STL.
+    std::uint64_t rng_state =
+        0x9E3779B97F4A7C15ULL ^
+        (static_cast<std::uint64_t>(pct) * 0xBF58476D1CE4E5B9ULL);
+    if (rng_state == 0) {
+      rng_state = 0x9E3779B97F4A7C15ULL;
+    }
+    auto next_u64 = [&]() -> std::uint64_t {
+      rng_state ^= rng_state >> 12;
+      rng_state ^= rng_state << 25;
+      rng_state ^= rng_state >> 27;
+      return rng_state * 0x2545F4914F6CDD1DULL;
+    };
 
-    const std::uint32_t total_frames = 50;
+    const std::uint32_t total_frames = 100;
     std::uint32_t delivered = 0;
+    std::uint32_t expected_recoverable = 0;
+    std::uint64_t expected_unrecoverable = 0;
     std::uint64_t now_us = 100'000;
 
     for (std::uint32_t f = 1; f <= total_frames; ++f) {
@@ -1071,14 +1085,21 @@ void test_udp_video_plane_loss_simulation() {
 
       std::vector<std::vector<std::uint8_t>> transit;
       for (const auto& dgram : fr.datagrams) {
-        if (pct == 0 || dist(rng) >= pct) {
+        if (pct == 0 ||
+            (next_u64() % 100ULL) >= static_cast<std::uint64_t>(pct)) {
           transit.push_back(dgram);
         }
       }
-      // For >0% loss, shuffle & inject duplicate shard to verify out-of-order + dedup.
-      // For 0% loss, preserve send order so data shards arrive first and hit fast path.
-      if (pct > 0) {
-        std::shuffle(transit.begin(), transit.end(), rng);
+      const std::size_t survived_unique = transit.size();
+
+      // For >0% loss, Fisher-Yates shuffle & inject duplicate shard to verify
+      // out-of-order + dedup. For 0% loss, preserve send order for fast path.
+      if (pct > 0 && transit.size() > 1) {
+        for (std::size_t i = transit.size() - 1; i > 0; --i) {
+          const std::size_t j = static_cast<std::size_t>(
+              next_u64() % static_cast<std::uint64_t>(i + 1));
+          std::swap(transit[i], transit[j]);
+        }
       }
       if (!transit.empty()) {
         transit.push_back(transit.front());
@@ -1096,6 +1117,15 @@ void test_udp_video_plane_loss_simulation() {
           got_frame = true;
         }
       }
+
+      const bool recoverable = (survived_unique >= fr.data_shards);
+      CHECK_EQ(got_frame, recoverable);
+      if (recoverable) {
+        ++expected_recoverable;
+      } else if (survived_unique > 0) {
+        ++expected_unrecoverable;
+      }
+
       if (got_frame) {
         ++delivered;
       } else {
@@ -1110,14 +1140,19 @@ void test_udp_video_plane_loss_simulation() {
                 static_cast<unsigned long long>(reasm.stats().fec_recovered_frames),
                 static_cast<unsigned long long>(reasm.stats().unrecoverable_frames));
 
+    CHECK_EQ(delivered, expected_recoverable);
+    CHECK_EQ(reasm.stats().unrecoverable_frames, expected_unrecoverable);
+
     if (pct == 0) {
       CHECK_EQ(delivered, total_frames);
       CHECK_EQ(reasm.stats().fast_path_frames, total_frames);
       CHECK_EQ(reasm.stats().fec_recovered_frames, 0U);
     } else if (pct <= 10) {
-      CHECK(delivered >= 45);
+      CHECK(delivered >= 90);
+    } else if (pct == 15) {
+      CHECK(delivered >= 80);
     } else {
-      CHECK(delivered >= 35);
+      CHECK(delivered >= 65);
     }
   }
 
