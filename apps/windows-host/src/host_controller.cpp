@@ -91,6 +91,9 @@ HostController::HostController(HostOptions options, std::string settings_path)
   auto_start_service_ = prefs.auto_start_service;
   auto_connect_on_plug_.store(prefs.auto_connect_on_plug,
                               std::memory_order_relaxed);
+  lan_service_enabled_ = prefs.lan_service_enabled;
+  lan_tcp_port_ = prefs.lan_tcp_port;
+  lan_transport_preference_ = prefs.lan_transport_preference;
   updater_.set_preferences(prefs.auto_check_updates, prefs.update_mirror_prefix);
   window_snapback_enabled_ = prefs.window_snapback_enabled;
   window_snapback_.set_storage_path(
@@ -276,6 +279,7 @@ void HostController::start_service_internal() {
     std::lock_guard lock(mutex_);
     discovery_error_ = disc->last_error();
     append_log("[discovery] 初始化失败: " + discovery_error_);
+    start_lan_services();
     return;
   }
   discovery_ = std::move(disc);
@@ -285,9 +289,11 @@ void HostController::start_service_internal() {
   discovery_thread_ = std::thread([this] { discovery_loop(); });
   append_log(std::string("[service] USB AOA 发现服务已启动（后端=") +
              (usbdk_on ? "WinUSB+UsbDk兜底）" : "WinUSB）"));
+  start_lan_services();
 }
 
 void HostController::stop_service_internal() {
+  stop_lan_services();
   stop_audio_capture();
   active_mic_link_id_.store(0, std::memory_order_release);
   virtual_mic_.stop();
@@ -860,6 +866,19 @@ HostUiState HostController::snapshot_ui_state() {
     sv.mic_enabled = ch->mic_enabled.load(std::memory_order_acquire);
     sv.mic_muted = ch->mic_muted.load(std::memory_order_acquire);
     sv.mic_rms_level = ch->mic_rms_level.load(std::memory_order_acquire);
+    sv.is_lan = ch->is_lan;
+    sv.lan_silenced = ch->session->is_lan_silenced();
+    if (ch->is_lan) {
+      const auto lm = ch->session->lan_metrics();
+      sv.transport_label =
+          (lm.udp_bound && !lm.fallback_tcp) ? "LAN UDP+FEC" : "LAN TCP";
+      sv.lan_rtt_us = lm.rtt_us;
+      sv.lan_loss_ppm = lm.loss_ppm;
+      sv.lan_fec_recovered = lm.fec_recovered_frames;
+      sv.lan_target_bitrate_kbps = lm.target_bitrate_kbps;
+    } else {
+      sv.transport_label = "USB";
+    }
     sv.error = err;
 
     total_fps += sv.live_fps;
@@ -1236,6 +1255,7 @@ HostUiState HostController::snapshot_ui_state() {
       }
     }
   }
+  populate_lan_ui_state(view);
   return view;
 }
 
@@ -1256,6 +1276,20 @@ std::string HostController::build_diagnostic_locked() const {
   ss << "在线连接数：" << channels_.size() << "（已记录 "
      << store_.prefs().paired_devices.size() << " 台，显示器数 "
      << monitors_.size() << "）\n";
+  {
+    std::lock_guard llock(lan_mutex_);
+    const bool lan_up = (lan_server_ != nullptr && lan_server_->is_running());
+    ss << "局域网服务端：" << (lan_service_enabled_ ? "已启用" : "已关闭")
+       << "（状态=" << (lan_up ? "监听中" : "未监听")
+       << "，IP=" << (lan_local_ip_.empty() ? "none" : lan_local_ip_)
+       << "，端口=" << (lan_up ? lan_server_->local_tcp_port() : lan_tcp_port_)
+       << "，发现=" << lan_mdns_status_
+       << "，已信任设备="
+       << (lan_trust_store_ != nullptr
+               ? lan_trust_store_->trusted_devices().size()
+               : 0)
+       << "）\n";
+  }
   ss << "编码器能力：HEVC=" << (hevc_available_ ? "true" : "false")
      << "，Main10/P010=" << (hevc_main10_available_ ? "true" : "false")
      << "，原生触控注入=" << (native_touch_available_ ? "true" : "false")

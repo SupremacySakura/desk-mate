@@ -36,5 +36,11 @@
 	<string>桌伴副屏需要辅助功能权限以将平板或手机的触控与滚动操作注入扩展屏。</string>
 	<key>NSAppleEventsUsageDescription</key>
 	<string>桌伴副屏需要读取正在播放的音乐信息与进度，以便在平板 Touch Bar 同步展示歌词与控制播放。</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>桌伴副屏仅在您的本地局域网内发现并连接同一网络下的平板或手机副屏，所有数据均在局域网内端到端加密传输，绝不上传至公网服务器。</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_deskmate._tcp</string>
+	</array>
 </dict>
 </plist>

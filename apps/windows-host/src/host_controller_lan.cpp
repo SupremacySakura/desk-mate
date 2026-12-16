@@ -1,0 +1,608 @@
+#include "deskmate/windows/host_controller.hpp"
+#include "deskmate/windows/host_session.hpp"
+#include "deskmate/windows/lan_link_transport.hpp"
+
+#include "deskmate/platform/lan_socket.hpp"
+
+#include <chrono>
+#include <filesystem>
+#include <random>
+#include <utility>
+
+#ifdef _WIN32
+#include <windows.h>
+#include <windns.h>
+#endif
+
+namespace deskmate::windows {
+
+namespace {
+
+std::uint32_t random_lan_u32() {
+  std::uint32_t v = 0;
+  std::uint8_t buf[4]{};
+  if (deskmate::platform::fill_os_random(buf)) {
+    v = static_cast<std::uint32_t>(buf[0]) |
+        (static_cast<std::uint32_t>(buf[1]) << 8U) |
+        (static_cast<std::uint32_t>(buf[2]) << 16U) |
+        (static_cast<std::uint32_t>(buf[3]) << 24U);
+  }
+  return v == 0 ? 1U : v;
+}
+
+std::string default_lan_trust_path(const std::string& settings_path) {
+  if (!settings_path.empty()) {
+    std::error_code ec;
+    const auto parent = std::filesystem::path(settings_path).parent_path();
+    if (!parent.empty()) {
+      return (parent / "lan_trust.json").string();
+    }
+  }
+#ifdef _WIN32
+  char buf[MAX_PATH]{};
+  const DWORD len = GetEnvironmentVariableA("LOCALAPPDATA", buf, MAX_PATH);
+  if (len > 0 && len < MAX_PATH) {
+    return (std::filesystem::path(buf) / "DeskMate" / "lan_trust.json")
+        .string();
+  }
+#endif
+  return "lan_trust.json";
+}
+
+std::string local_windows_host_name() {
+#ifdef _WIN32
+  char name[MAX_COMPUTERNAME_LENGTH + 1]{};
+  DWORD size = MAX_COMPUTERNAME_LENGTH + 1;
+  if (GetComputerNameA(name, &size) && size > 0) {
+    return std::string(name, size);
+  }
+#endif
+  return "Windows PC";
+}
+
+#ifdef _WIN32
+struct WinMdnsState {
+  HMODULE dnsapi{nullptr};
+  DNS_SERVICE_INSTANCE* instance{nullptr};
+  DNS_SERVICE_CANCEL cancel{};
+  bool registered{false};
+  std::wstring instance_name;
+  std::wstring host_name;
+  std::vector<std::wstring> keys;
+  std::vector<std::wstring> values;
+  std::vector<PCWSTR> key_ptrs;
+  std::vector<PCWSTR> value_ptrs;
+};
+
+using FnDnsServiceRegister = DWORD(WINAPI*)(PDNS_SERVICE_REGISTER_REQUEST,
+                                            PDNS_SERVICE_CANCEL);
+using FnDnsServiceDeRegister = DWORD(WINAPI*)(PDNS_SERVICE_REGISTER_REQUEST,
+                                              PDNS_SERVICE_CANCEL);
+
+std::wstring utf8_to_wide(const std::string& s) {
+  if (s.empty()) {
+    return {};
+  }
+  const int needed = MultiByteToWideChar(CP_UTF8, 0, s.data(),
+                                         static_cast<int>(s.size()), nullptr, 0);
+  if (needed <= 0) {
+    return {};
+  }
+  std::wstring out(static_cast<std::size_t>(needed), L'\0');
+  MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()),
+                      out.data(), needed);
+  return out;
+}
+
+void WINAPI mdns_register_callback(DWORD /*status*/, PVOID /*query_context*/,
+                                   PDNS_SERVICE_INSTANCE /*instance*/) {}
+#endif
+
+}  // namespace
+
+void HostController::set_lan_service_enabled(bool enabled) {
+  bool should_start = false;
+  bool should_stop = false;
+  {
+    std::lock_guard lock(mutex_);
+    if (lan_service_enabled_ == enabled) {
+      return;
+    }
+    lan_service_enabled_ = enabled;
+    store_.prefs().lan_service_enabled = enabled;
+    store_.save();
+    should_start = service_running_ && enabled && !options_.dry_run;
+    should_stop = !enabled;
+  }
+  if (should_stop) {
+    stop_lan_services();
+  } else if (should_start) {
+    start_lan_services();
+  }
+}
+
+void HostController::refresh_lan_pairing() {
+  std::lock_guard llock(lan_mutex_);
+  if (lan_pairing_ != nullptr) {
+    (void)lan_pairing_->refresh_pairing();
+  }
+}
+
+void HostController::revoke_lan_device(const std::string& fingerprint) {
+  if (fingerprint.empty()) {
+    return;
+  }
+  {
+    std::lock_guard llock(lan_mutex_);
+    if (lan_trust_store_ != nullptr) {
+      (void)lan_trust_store_->revoke_device(fingerprint);
+    }
+  }
+  std::vector<std::shared_ptr<LinkChannel>> to_disconnect;
+  {
+    std::lock_guard lock(mutex_);
+    for (auto& [id, ch] : channels_) {
+      (void)id;
+      if (ch->is_lan && ch->lan_fingerprint == fingerprint) {
+        to_disconnect.push_back(ch);
+      }
+    }
+  }
+  for (auto& ch : to_disconnect) {
+    ch->disconnect_requested.store(true, std::memory_order_release);
+    wake_channel(ch);
+  }
+}
+
+void HostController::clear_lan_trusted_devices() {
+  {
+    std::lock_guard llock(lan_mutex_);
+    if (lan_trust_store_ != nullptr) {
+      (void)lan_trust_store_->clear_trusted_devices();
+    }
+  }
+  std::vector<std::shared_ptr<LinkChannel>> to_disconnect;
+  {
+    std::lock_guard lock(mutex_);
+    for (auto& [id, ch] : channels_) {
+      (void)id;
+      if (ch->is_lan) {
+        to_disconnect.push_back(ch);
+      }
+    }
+  }
+  for (auto& ch : to_disconnect) {
+    ch->disconnect_requested.store(true, std::memory_order_release);
+    wake_channel(ch);
+  }
+}
+
+void HostController::register_win_mdns(std::uint16_t tcp_port,
+                                       const std::string& host_name,
+                                       const std::string& host_fp) {
+#ifdef _WIN32
+  unregister_win_mdns();
+  HMODULE dnsapi = LoadLibraryW(L"dnsapi.dll");
+  if (dnsapi == nullptr) {
+    lan_mdns_status_ = "mDNS 不可用，已启用 UDP 19822 局域网发现";
+    return;
+  }
+  auto fn_register = reinterpret_cast<FnDnsServiceRegister>(
+      GetProcAddress(dnsapi, "DnsServiceRegister"));
+  if (fn_register == nullptr) {
+    FreeLibrary(dnsapi);
+    lan_mdns_status_ = "系统版本不支持原生 mDNS，已启用 UDP 19822 局域网发现";
+    return;
+  }
+
+  auto* state = new WinMdnsState();
+  state->dnsapi = dnsapi;
+  state->instance_name =
+      utf8_to_wide(host_name + "._deskmate._tcp.local");
+  state->host_name = utf8_to_wide(host_name + ".local");
+
+  const std::string fp16 = host_fp.size() > 16 ? host_fp.substr(0, 16) : host_fp;
+  const std::vector<std::pair<std::string, std::string>> txt = {
+      {"v", "2"},
+      {"id", fp16},
+      {"os", "win"},
+      {"name", host_name},
+      {"fp", fp16},
+      {"port", std::to_string(tcp_port)},
+  };
+  state->keys.reserve(txt.size());
+  state->values.reserve(txt.size());
+  state->key_ptrs.reserve(txt.size());
+  state->value_ptrs.reserve(txt.size());
+  for (const auto& [k, v] : txt) {
+    state->keys.push_back(utf8_to_wide(k));
+    state->values.push_back(utf8_to_wide(v));
+  }
+  for (std::size_t i = 0; i < state->keys.size(); ++i) {
+    state->key_ptrs.push_back(state->keys[i].c_str());
+    state->value_ptrs.push_back(state->values[i].c_str());
+  }
+
+  auto* inst = new DNS_SERVICE_INSTANCE{};
+  inst->pszInstanceName = state->instance_name.data();
+  inst->pszHostName = state->host_name.data();
+  inst->wPort = tcp_port;
+  inst->dwPropertyCount = static_cast<DWORD>(state->key_ptrs.size());
+  inst->keys = state->key_ptrs.data();
+  inst->values = state->value_ptrs.data();
+  state->instance = inst;
+
+  DNS_SERVICE_REGISTER_REQUEST req{};
+  req.Version = DNS_QUERY_REQUEST_VERSION1;
+  req.pServiceInstance = inst;
+  req.pRegisterCompletionCallback = mdns_register_callback;
+  req.pQueryContext = state;
+  req.unicastEnabled = FALSE;
+
+  const DWORD rc = fn_register(&req, &state->cancel);
+  if (rc == DNS_REQUEST_PENDING || rc == ERROR_SUCCESS) {
+    state->registered = true;
+    lan_mdns_handle_ = state;
+    lan_mdns_status_ = "mDNS (_deskmate._tcp.local) + UDP 19822";
+  } else {
+    delete inst;
+    FreeLibrary(dnsapi);
+    delete state;
+    lan_mdns_status_ = "mDNS 注册失败，已回退 UDP 19822 局域网发现";
+  }
+#else
+  (void)tcp_port;
+  (void)host_name;
+  (void)host_fp;
+  lan_mdns_status_ = "UDP 19822";
+#endif
+}
+
+void HostController::unregister_win_mdns() {
+#ifdef _WIN32
+  if (lan_mdns_handle_ == nullptr) {
+    return;
+  }
+  auto* state = static_cast<WinMdnsState*>(lan_mdns_handle_);
+  lan_mdns_handle_ = nullptr;
+  if (state->registered && state->dnsapi != nullptr &&
+      state->instance != nullptr) {
+    auto fn_deregister = reinterpret_cast<FnDnsServiceDeRegister>(
+        GetProcAddress(state->dnsapi, "DnsServiceDeRegister"));
+    if (fn_deregister != nullptr) {
+      DNS_SERVICE_REGISTER_REQUEST req{};
+      req.Version = DNS_QUERY_REQUEST_VERSION1;
+      req.pServiceInstance = state->instance;
+      req.pRegisterCompletionCallback = mdns_register_callback;
+      req.pQueryContext = state;
+      fn_deregister(&req, nullptr);
+    }
+  }
+  delete state->instance;
+  if (state->dnsapi != nullptr) {
+    FreeLibrary(state->dnsapi);
+  }
+  delete state;
+#endif
+  lan_mdns_status_ = "未启动";
+}
+
+void HostController::start_lan_services() {
+  stop_lan_services();
+  bool enabled = true;
+  std::uint16_t tcp_port = deskmate::lan::kDefaultLanControlPort;
+  {
+    std::lock_guard lock(mutex_);
+    enabled = lan_service_enabled_;
+    tcp_port = lan_tcp_port_;
+  }
+  if (!enabled || options_.dry_run) {
+    return;
+  }
+
+  const std::string trust_path = default_lan_trust_path(store_.path());
+  const std::string host_name = local_windows_host_name();
+
+  {
+    std::lock_guard llock(lan_mutex_);
+    lan_error_.clear();
+    lan_firewall_hint_ =
+        "如平板无法发现或连接本机，请确保 Windows 防火墙在专用网络放行 TCP "
+        "19820 与 UDP 19821/19822。";
+
+    lan_trust_store_ = std::make_unique<deskmate::platform::LanIdentityStore>();
+    if (!lan_trust_store_->load_or_create(trust_path)) {
+      lan_error_ = "无法初始化局域网信任存储";
+      append_log("[lan] " + lan_error_);
+      return;
+    }
+
+    lan_pairing_ =
+        std::make_unique<deskmate::platform::LanPairingSessionManager>(
+            lan_clock_);
+    (void)lan_pairing_->refresh_pairing();
+
+    deskmate::platform::LanHostServerConfig cfg{};
+    cfg.tcp_port = tcp_port;
+    cfg.udp_video_port = deskmate::lan::kDefaultLanVideoUdpPort;
+    cfg.allow_loopback = false;
+    cfg.host_name = host_name;
+
+    lan_server_ = std::make_unique<deskmate::platform::LanHostServer>(
+        *lan_trust_store_, *lan_pairing_, lan_clock_);
+    if (!lan_server_->start(cfg)) {
+      lan_error_ = "局域网 TCP 监听启动失败";
+      append_log("[lan] " + lan_error_);
+      lan_server_.reset();
+      return;
+    }
+
+    const std::uint16_t bound_port = lan_server_->local_tcp_port();
+    const std::string host_fp = lan_trust_store_->host_fingerprint();
+    const auto ifaces = deskmate::platform::enumerate_local_lan_ipv4();
+    lan_local_ip_ = ifaces.preferred_ipv4;
+
+    lan_discovery_ =
+        std::make_unique<deskmate::platform::LanDiscoveryResponder>();
+    if (!lan_discovery_->start(deskmate::lan::kDefaultLanDiscoveryUdpPort,
+                               host_name, host_fp, "win", bound_port, false)) {
+      append_log("[lan] UDP 发现监听启动失败（不影响手动/扫码直连）");
+      lan_discovery_.reset();
+    }
+
+    register_win_mdns(bound_port, host_name, host_fp);
+  }
+
+  std::string started_ip;
+  std::uint16_t started_port = tcp_port;
+  {
+    std::lock_guard llock(lan_mutex_);
+    started_ip = lan_local_ip_;
+    if (lan_server_ != nullptr) {
+      started_port = lan_server_->local_tcp_port();
+    }
+  }
+  lan_stop_.store(false, std::memory_order_release);
+  lan_worker_ = std::thread([this] { lan_worker_loop(); });
+  append_log("[lan] 局域网服务端已启动 (ip=" +
+             (started_ip.empty() ? std::string("pending") : started_ip) +
+             " port=" + std::to_string(started_port) + ")");
+}
+
+void HostController::stop_lan_services() {
+  lan_stop_.store(true, std::memory_order_release);
+  if (lan_worker_.joinable()) {
+    lan_worker_.join();
+  }
+  {
+    std::lock_guard llock(lan_mutex_);
+    unregister_win_mdns();
+    if (lan_discovery_ != nullptr) {
+      lan_discovery_->stop();
+      lan_discovery_.reset();
+    }
+    if (lan_server_ != nullptr) {
+      lan_server_->stop();
+      lan_server_.reset();
+    }
+    lan_local_ip_.clear();
+  }
+}
+
+void HostController::lan_worker_loop() {
+  auto last_iface_refresh = std::chrono::steady_clock::now();
+  while (!lan_stop_.load(std::memory_order_acquire)) {
+    std::vector<deskmate::platform::AcceptedLanPeer> accepted;
+    {
+      std::lock_guard llock(lan_mutex_);
+      if (lan_discovery_ != nullptr) {
+        (void)lan_discovery_->pump();
+      }
+      if (lan_server_ != nullptr) {
+        lan_server_->pump();
+        accepted = lan_server_->take_accepted_peers();
+      }
+      const auto now = std::chrono::steady_clock::now();
+      if (now - last_iface_refresh >= std::chrono::seconds(5)) {
+        last_iface_refresh = now;
+        const auto ifaces = deskmate::platform::enumerate_local_lan_ipv4();
+        lan_local_ip_ = ifaces.preferred_ipv4;
+      }
+    }
+    for (auto& peer : accepted) {
+      attach_lan_peer(std::move(peer));
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+}
+
+void HostController::attach_lan_peer(deskmate::platform::AcceptedLanPeer peer) {
+  if (peer.tcp_io == nullptr || peer.encrypted_io == nullptr) {
+    return;
+  }
+
+  auto ch = std::make_shared<LinkChannel>();
+  ch->is_lan = true;
+  ch->lan_fingerprint = peer.peer.fingerprint;
+  ch->lan_peer_ip = peer.peer_ip;
+  ch->arbiter_key =
+      !peer.peer.fingerprint.empty() ? peer.peer.fingerprint : peer.peer_ip;
+  ch->key = "lan:" + ch->arbiter_key;
+  ch->device_id = "lan:" + ch->arbiter_key;
+  ch->device_name = peer.peer.device_name.empty()
+                        ? ("LAN (" + peer.peer_ip + ")")
+                        : peer.peer.device_name;
+  ch->identity.manufacturer = "LAN";
+  ch->identity.product = ch->device_name;
+  ch->identity.serial = ch->lan_fingerprint;
+
+  auto transport = std::make_unique<LanLinkTransport>(
+      std::move(peer.tcp_io), std::move(peer.encrypted_io),
+      std::move(peer.udp_video), peer.peer_ip, peer.peer.fingerprint);
+
+  {
+    std::lock_guard lock(mutex_);
+    ch->link_id = next_link_id_++;
+    ch->position =
+        default_position_for_new_channel_locked(ch->device_id, ch->lan_fingerprint);
+    ch->scale_preset =
+        store_.scale_preset_for(ch->device_id, ch->lan_fingerprint);
+    ch->scale_percent =
+        store_.scale_percent_for(ch->device_id, ch->lan_fingerprint);
+    ch->mirror_source_device_name =
+        store_.mirror_source_for(ch->device_id, ch->lan_fingerprint);
+    ch->last_metric_time = std::chrono::steady_clock::now();
+    ch->injector =
+        std::make_unique<InputInjector>(InjectorTarget{}, nullptr, touch_mode_);
+    ch->injector->set_multi_finger_gesture_mode(multi_finger_gesture_mode_);
+    ch->injector->set_game_touch_multi_finger_gestures(
+        game_touch_multi_finger_gestures_);
+    const std::uint16_t advertise_hz =
+        options_.refresh_hz_explicit ? options_.refresh_hz : 120;
+    const bool accept_res = !options_.size_explicit;
+    const bool stylus_pen_ok = ch->injector->pen_injection_available();
+    ch->session = std::make_shared<SessionLink>(
+        std::move(transport), ch->identity, ch->link_id, random_lan_u32(),
+        (random_lan_u32() & 0x3FFFFFFFU) | 1U, options_.width, options_.height,
+        advertise_hz, hevc_available_, accept_res, stylus_pen_ok,
+        hevc_main10_available_);
+    ch->session->set_mirror_available(has_physical_monitor_locked());
+    std::weak_ptr<LinkChannel> weak_ch = ch;
+    ch->session->set_rx_callback([weak_ch] {
+      if (auto locked = weak_ch.lock()) {
+        {
+          std::lock_guard wlock(locked->wake_mutex);
+          locked->wakeup = true;
+        }
+        signal_channel(locked);
+      }
+    });
+    channels_.emplace(ch->link_id, ch);
+    if (selected_link_id_ == 0) {
+      selected_link_id_ = ch->link_id;
+    }
+  }
+
+  {
+    std::lock_guard llock(lan_mutex_);
+    (void)lan_arbiter_.on_lan_connected(ch->arbiter_key);
+  }
+  sync_lan_silence_states();
+
+  append_log("[link " + std::to_string(ch->link_id) + "] 已通过局域网接入 " +
+             ch->device_name + " (" + ch->lan_peer_ip + ")");
+
+  std::weak_ptr<LinkChannel> weak_cap_ch = ch;
+  ch->capture_sync.start([this, weak_cap_ch] {
+    if (auto locked = weak_cap_ch.lock()) {
+      ensure_capture_for_channel(locked);
+    }
+  });
+  ch->worker = std::thread([this, ch] { link_worker_loop(ch); });
+}
+
+void HostController::notify_arbiter_usb_connected(
+    const std::shared_ptr<LinkChannel>& ch) {
+  if (ch == nullptr || ch->is_lan) {
+    return;
+  }
+  const std::string key =
+      !ch->arbiter_key.empty() ? ch->arbiter_key : ch->device_id;
+  if (key.empty()) {
+    return;
+  }
+  {
+    std::lock_guard llock(lan_mutex_);
+    (void)lan_arbiter_.on_usb_connected(key);
+  }
+  sync_lan_silence_states();
+}
+
+void HostController::notify_arbiter_usb_disconnected(
+    const std::shared_ptr<LinkChannel>& ch) {
+  if (ch == nullptr || ch->is_lan) {
+    return;
+  }
+  const std::string key =
+      !ch->arbiter_key.empty() ? ch->arbiter_key : ch->device_id;
+  if (key.empty()) {
+    return;
+  }
+  {
+    std::lock_guard llock(lan_mutex_);
+    (void)lan_arbiter_.on_usb_disconnected(key, true);
+  }
+  sync_lan_silence_states();
+}
+
+void HostController::notify_arbiter_lan_disconnected(
+    const std::shared_ptr<LinkChannel>& ch) {
+  if (ch == nullptr || !ch->is_lan || ch->arbiter_key.empty()) {
+    return;
+  }
+  std::lock_guard llock(lan_mutex_);
+  (void)lan_arbiter_.on_lan_disconnected(ch->arbiter_key);
+}
+
+void HostController::sync_lan_silence_states() {
+  std::vector<std::shared_ptr<LinkChannel>> lan_channels;
+  {
+    std::lock_guard lock(mutex_);
+    for (auto& [id, ch] : channels_) {
+      (void)id;
+      if (ch->is_lan) {
+        lan_channels.push_back(ch);
+      }
+    }
+  }
+  for (auto& ch : lan_channels) {
+    bool silenced = false;
+    {
+      std::lock_guard llock(lan_mutex_);
+      silenced = lan_arbiter_.is_lan_silenced(ch->arbiter_key);
+    }
+    if (ch->session != nullptr && ch->session->is_lan_silenced() != silenced) {
+      ch->session->set_lan_silenced(silenced);
+      if (silenced) {
+        stop_capture_for_channel(ch);
+        append_log("[link " + std::to_string(ch->link_id) +
+                   "] 检测到同设备 USB 有线链路已接管，已静默局域网推流");
+      } else {
+        ch->capture_dirty.store(true, std::memory_order_release);
+        request_capture_sync(ch, true);
+      }
+    }
+  }
+}
+
+void HostController::populate_lan_ui_state(HostUiState& view) const {
+  std::lock_guard llock(lan_mutex_);
+  view.lan_enabled = lan_service_enabled_;
+  view.lan_running = (lan_server_ != nullptr && lan_server_->is_running());
+  view.lan_local_ip = lan_local_ip_;
+  view.lan_tcp_port = view.lan_running ? lan_server_->local_tcp_port()
+                                       : lan_tcp_port_;
+  view.lan_mdns_status = lan_mdns_status_;
+  view.lan_error = lan_error_;
+  view.lan_firewall_hint = lan_firewall_hint_;
+  if (lan_trust_store_ != nullptr) {
+    view.lan_trusted_count = lan_trust_store_->trusted_count();
+  } else {
+    view.lan_trusted_count = 0;
+  }
+  if (lan_pairing_ != nullptr && lan_trust_store_ != nullptr && view.lan_running) {
+    view.lan_pin = lan_pairing_->current_pin();
+    if (!lan_local_ip_.empty()) {
+      view.lan_qr_uri = lan_pairing_->build_pairing_qr_uri(
+          lan_local_ip_, view.lan_tcp_port, local_windows_host_name(),
+          lan_trust_store_->host_fingerprint(), false);
+    } else {
+      view.lan_qr_uri.clear();
+    }
+  } else {
+    view.lan_pin.clear();
+    view.lan_qr_uri.clear();
+  }
+}
+
+}  // namespace deskmate::windows

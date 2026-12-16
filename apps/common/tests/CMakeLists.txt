@@ -35,3 +35,9 @@ target_link_libraries(deskmate-lan-core-tests PRIVATE
     deskmate_protocol
 )
 add_test(NAME deskmate-lan-core-tests COMMAND deskmate-lan-core-tests)
+
+add_executable(deskmate-lan-host-service-tests lan_host_service_tests.cpp)
+target_link_libraries(deskmate-lan-host-service-tests PRIVATE
+    deskmate_platform_common
+)
+add_test(NAME deskmate-lan-host-service-tests COMMAND deskmate-lan-host-service-tests)

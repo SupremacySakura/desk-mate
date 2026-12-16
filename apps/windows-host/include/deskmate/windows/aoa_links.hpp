@@ -2,6 +2,7 @@
 
 #include "deskmate/byte_io.hpp"
 #include "deskmate/platform/aoa.hpp"
+#include "deskmate/platform/lan_host_service.hpp"
 #include "deskmate/protocol.hpp"
 #include "deskmate/session.hpp"
 
@@ -66,6 +67,20 @@ class LinkTransport : public deskmate::protocol::ByteIo {
   // Hint the transport about the active video stream frame rate so write
   // timeout and back-off can scale with the per-frame budget. Default no-op.
   virtual void set_stream_fps(int fps) { (void)fps; }
+  [[nodiscard]] virtual bool is_lan_transport() const { return false; }
+  [[nodiscard]] virtual deskmate::platform::LanUdpVideoSender* lan_udp_sender() {
+    return nullptr;
+  }
+  [[nodiscard]] virtual const deskmate::platform::LanUdpVideoSender*
+  lan_udp_sender() const {
+    return nullptr;
+  }
+  [[nodiscard]] virtual deskmate::platform::LanLinkMetrics lan_metrics()
+      const {
+    return {};
+  }
+  virtual void set_lan_silenced(bool silenced) { (void)silenced; }
+  [[nodiscard]] virtual bool is_lan_silenced() const { return false; }
 };
 
 struct PendingVideo {
@@ -253,6 +268,14 @@ class LinkSession {
   handle_host_event(deskmate::protocol::HostEvent) {
     return deskmate::protocol::SessionCommandStatus::InvalidState;
   }
+
+  [[nodiscard]] virtual bool is_lan() const { return false; }
+  [[nodiscard]] virtual deskmate::platform::LanLinkMetrics lan_metrics()
+      const {
+    return {};
+  }
+  virtual void set_lan_silenced(bool silenced) { (void)silenced; }
+  [[nodiscard]] virtual bool is_lan_silenced() const { return false; }
 
   virtual void pump() = 0;
   virtual void stop() = 0;

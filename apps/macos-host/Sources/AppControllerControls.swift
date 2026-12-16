@@ -665,6 +665,7 @@ extension AppController {
             guard serviceRunning else { return }
             serviceTransitioning = true
             serviceRunning = false
+            lanDiscoveryPublisher.stop()
             syncPowerKeepAlive()
             stopAudioCapture()
             ClipboardSyncCoordinator.shared.stop()
@@ -809,5 +810,34 @@ extension AppController {
     func copyText(_ text: String) {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
+    }
+
+    func setLanEnabled(_ enabled: Bool) {
+        lanEnabled = enabled
+        UserDefaults.standard.set(enabled, forKey: Self.lanEnabledPreference)
+        if let bridge {
+            _ = dm_bridge_set_lan_enabled(bridge, enabled ? 1 : 0)
+            refreshLanStatusFromBridge()
+        } else {
+            lanDiscoveryPublisher.stop()
+            latestLanState.enabled = enabled
+            latestLanState.running = false
+        }
+        syncWindow()
+    }
+
+    func refreshLanPairing() {
+        guard let bridge else { return }
+        _ = dm_bridge_lan_refresh_pairing(bridge)
+        refreshLanStatusFromBridge()
+        syncWindow()
+    }
+
+    func clearLanTrustedDevices() {
+        guard let bridge else { return }
+        _ = dm_bridge_lan_clear_trusted_devices(bridge)
+        refreshLanStatusFromBridge()
+        showClipboardToast("已清除全部局域网信任设备", isWarning: false)
+        syncWindow()
     }
 }

@@ -1,4 +1,5 @@
 #include "deskmate/clock.hpp"
+#include "deskmate/lan_policy.hpp"
 #include "deskmate/platform/aoa.hpp"
 #include "deskmate/platform/clipboard_sync.hpp"
 #include "deskmate/platform/connection_diagnostics.hpp"
@@ -5881,6 +5882,40 @@ void test_windows_multifinger_gestures_all_modes_and_stabilization() {
   }
 }
 
+void test_windows_lan_preferences_and_usb_first_arbiter() {
+  using deskmate::windows::SettingsStore;
+  const auto tmp_dir =
+      std::filesystem::temp_directory_path() / "deskmate_win_lan_test";
+  std::error_code ec;
+  std::filesystem::create_directories(tmp_dir, ec);
+  const auto settings_file = (tmp_dir / "settings.json").string();
+  std::filesystem::remove(settings_file, ec);
+
+  {
+    SettingsStore store(settings_file);
+    store.prefs().lan_service_enabled = false;
+    store.prefs().lan_tcp_port = 19920;
+    store.prefs().lan_transport_preference = "lan_only";
+    CHECK(store.save());
+  }
+  {
+    SettingsStore reloaded(settings_file);
+    CHECK(reloaded.load());
+    CHECK(!reloaded.prefs().lan_service_enabled);
+    CHECK(reloaded.prefs().lan_tcp_port == 19920);
+    CHECK(reloaded.prefs().lan_transport_preference == "lan_only");
+  }
+  std::filesystem::remove_all(tmp_dir, ec);
+
+  deskmate::lan::DeviceTransportArbiter arbiter;
+  (void)arbiter.on_lan_connected("dev-fp-01");
+  CHECK(!arbiter.is_lan_silenced("dev-fp-01"));
+  (void)arbiter.on_usb_connected("dev-fp-01");
+  CHECK(arbiter.is_lan_silenced("dev-fp-01"));
+  (void)arbiter.on_usb_disconnected("dev-fp-01", true);
+  CHECK(!arbiter.is_lan_silenced("dev-fp-01"));
+}
+
 }  // namespace
 
 int main() {
@@ -5950,6 +5985,8 @@ int main() {
   test_windows_resolution_reconfigure_guard_bounds_retries_and_resets();
   test_windows_peer_max_resolution_selects_real_entry_by_area();
   test_windows_multifinger_gestures_all_modes_and_stabilization();
+  test_windows_lan_preferences_and_usb_first_arbiter();
+
   if (failures != 0) {
     return 1;
   }

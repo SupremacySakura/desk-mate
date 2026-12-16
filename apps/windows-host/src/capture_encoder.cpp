@@ -442,6 +442,12 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     signal_work();
   }
 
+  void set_dynamic_bitrate_kbps(std::uint32_t kbps) override {
+    const std::uint32_t clamped = std::clamp<std::uint32_t>(kbps, 4000U, 120000U);
+    pending_dynamic_bitrate_kbps_.store(clamped, std::memory_order_release);
+    signal_work();
+  }
+
   void notify_desktop_resumed() override {
     reopen_now_.store(true, std::memory_order_release);
     request_keyframe();
@@ -4703,6 +4709,38 @@ float2 p010_uv_ps(VSOut i) : SV_Target {
       }
     }
 
+    const std::uint32_t pending_kbps =
+        pending_dynamic_bitrate_kbps_.exchange(0, std::memory_order_acq_rel);
+    if (pending_kbps > 0 && codec_api_ != nullptr &&
+        (last_applied_dynamic_bitrate_kbps_ == 0 ||
+         (pending_kbps > last_applied_dynamic_bitrate_kbps_
+              ? (pending_kbps - last_applied_dynamic_bitrate_kbps_)
+              : (last_applied_dynamic_bitrate_kbps_ - pending_kbps)) >= 250U)) {
+      last_applied_dynamic_bitrate_kbps_ = pending_kbps;
+      const UINT32 target_bps = pending_kbps * 1000U;
+      const bool text_sharp =
+          options_.quality_preset ==
+          deskmate::protocol::StreamQualityPreset::TextSharp;
+      VARIANT bv{};
+      VariantInit(&bv);
+      bv.vt = VT_UI4;
+      bv.ulVal = target_bps;
+      (void)codec_api_->SetValue(&kCodecApiCommonMeanBitRate, &bv);
+
+      VariantInit(&bv);
+      bv.vt = VT_UI4;
+      bv.ulVal = static_cast<ULONG>(
+          static_cast<std::uint64_t>(target_bps) *
+          (text_sharp ? 135ULL : 130ULL) / 100ULL);
+      (void)codec_api_->SetValue(&kCodecApiCommonMaxBitRate, &bv);
+
+      VariantInit(&bv);
+      bv.vt = VT_UI4;
+      bv.ulVal = static_cast<ULONG>(
+          compute_vbv_buffer_bytes(target_bps, options_.usb_high_speed_cap));
+      (void)codec_api_->SetValue(&kCodecApiCommonBufferSize, &bv);
+    }
+
     const bool want_keyframe = force_keyframe_.load(std::memory_order_acquire);
     if (want_keyframe) {
       sample->SetUINT32(MFSampleExtension_CleanPoint, 1);
@@ -4984,6 +5022,8 @@ float2 p010_uv_ps(VSOut i) : SV_Target {
   std::function<bool()> cursor_fallback_probe_;
   std::atomic<bool> running_{false};
   std::atomic<bool> force_keyframe_{true};
+  std::atomic<std::uint32_t> pending_dynamic_bitrate_kbps_{0};
+  std::uint32_t last_applied_dynamic_bitrate_kbps_{0};
   std::atomic<std::uint64_t> encoded_frames_{0};
   std::atomic<std::uint64_t> received_frames_{0};
   std::atomic<std::uint64_t> dropped_frames_{0};

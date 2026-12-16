@@ -64,6 +64,9 @@ struct HostWindow: View {
     let openLoginItemsSettings: () -> Void
     let setAutoStartService: (Bool) -> Void
     let setAutoConnectOnPlug: (Bool) -> Void
+    let setLanEnabled: (Bool) -> Void
+    let refreshLanPairing: () -> Void
+    let clearLanTrustedDevices: () -> Void
     let setIdleFrameRatePolicy: (IdleFrameRatePolicy) -> Void
     let setServiceRunning: (Bool) -> Void
     let refreshDevices: () -> Void

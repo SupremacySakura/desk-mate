@@ -8,6 +8,7 @@ add_library(deskmate_windows_link STATIC
     src/display_path_planner.cpp
     src/display_topology.cpp
     src/host_state.cpp
+    src/lan_link_transport.cpp
     src/libusb_aoa.cpp
     src/libusb_transport.cpp
     src/multi_finger_gesture.cpp
@@ -65,6 +66,7 @@ if(WIN32)
         src/capture_encoder_mft.cpp
         src/monitor_layout.cpp
         src/host_controller.cpp
+        src/host_controller_lan.cpp
         src/host_controller_usb.cpp
         src/host_controller_media.cpp
         src/host_controller_actions.cpp

@@ -45,6 +45,21 @@ struct PendingConnectDeviceState: Identifiable, Equatable {
     let inAccessoryMode: Bool
 }
 
+struct LanServiceState: Equatable {
+    var enabled = true
+    var running = false
+    var tcpPort: Int = 19820
+    var localIp = ""
+    var hostFingerprint = ""
+    var pin = ""
+    var pinLocked = false
+    var qrRemainingSeconds: Int = 0
+    var qrUri = ""
+    var trustedCount = 0
+    var bonjourStatus = "未发布"
+    var error = ""
+}
+
 struct HostWindowState: Equatable {
     var hostName: String = Host.current().localizedName ?? "Mac"
     var title = "等待设备连接"
@@ -121,6 +136,7 @@ struct HostWindowState: Equatable {
     var faultStopCommand = ""
     var faultIsWarning = false
     var faultSummary = ""
+    var lan = LanServiceState()
     var update = UpdateStateSnapshot()
     var diagnostic = ""
 }

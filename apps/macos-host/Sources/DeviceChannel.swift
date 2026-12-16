@@ -34,6 +34,15 @@ struct BridgeLinkSnapshot: Decodable {
     let qualityPreset: Int32?
     let maxBitrateMbps: Int32?
     let clipboardSyncNegotiated: Bool?
+    let isLan: Bool?
+    let transport: String?
+    let lanSilenced: Bool?
+    let lanRttUs: UInt32?
+    let lanJitterUs: UInt32?
+    let lanLossPpm: UInt32?
+    let lanFecRecovered: UInt32?
+    let lanUnrecoverable: UInt32?
+    let lanTargetBitrateKbps: UInt32?
     let error: String
 }
 
@@ -153,6 +162,7 @@ final class DeviceChannel {
     var lastMetricTxBytes: UInt64 = 0
     var liveFps: Int = 0
     var liveBitrateMbps: Double = 0.0
+    var lastAppliedAbrBitrateKbps: UInt32 = 0
     var nextKeyframeRetry: Double = 0.0
     var lastReportedEncoded: Int = -1
     var lastDeviceTouchTime: Double = 0.0

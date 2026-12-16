@@ -243,6 +243,14 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
         encoder?.requestKeyframe()
     }
 
+    func updateDynamicBitrate(kbps: Int) {
+        captureQueue.async { [weak self] in
+            guard let self else { return }
+            let activeEncoder = self.locked { self.encoder }
+            activeEncoder?.updateDynamicBitrate(kbps: kbps)
+        }
+    }
+
     func updateIdleFrameRatePolicy(_ policy: IdleFrameRatePolicy) {
         captureQueue.async { [weak self] in
             guard let self else { return }

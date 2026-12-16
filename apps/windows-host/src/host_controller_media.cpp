@@ -852,6 +852,7 @@ void HostController::ensure_capture_for_channel(
   {
     std::lock_guard lock(mutex_);
     ch->capture = std::move(capture);
+    ch->last_applied_abr_bitrate_kbps = 0;
     ch->active_capture_pixel_format = active_pix_fmt;
     ch->capture_effective_dynamic_range = active_dr;
     ch->capture_fallback_8bit = active_fb8;
@@ -916,6 +917,7 @@ void HostController::stop_capture_for_channel_locked(
     ch->capture_active.store(false, std::memory_order_release);
     ch->live_fps = 0;
     ch->live_bitrate_mbps = 0.0;
+    ch->last_applied_abr_bitrate_kbps = 0;
   }
   if (cap != nullptr) {
     cap->stop();

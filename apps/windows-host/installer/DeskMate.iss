@@ -273,6 +273,7 @@ begin
 end;
 
 procedure InstallParsecVddIfSelected();
+    ConfigureLanFirewallRules();
 var
   SetupExe: String;
   ResultCode: Integer;
@@ -321,6 +322,29 @@ begin
              mbInformation, MB_OK);
     end;
   end;
+end;
+
+procedure ConfigureLanFirewallRules();
+var
+  ResultCode: Integer;
+begin
+  // Idempotent Private/Domain-only firewall rules for DeskMate LAN host channel.
+  // Public profile is intentionally NOT allowed.
+  Exec('netsh.exe', 'advfirewall firewall delete rule name="DeskMate LAN Control (TCP 19820)"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec('netsh.exe', 'advfirewall firewall add rule name="DeskMate LAN Control (TCP 19820)" dir=in action=allow protocol=TCP localport=19820 profile=private,domain enable=yes', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec('netsh.exe', 'advfirewall firewall delete rule name="DeskMate LAN Video (UDP 19821)"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec('netsh.exe', 'advfirewall firewall add rule name="DeskMate LAN Video (UDP 19821)" dir=in action=allow protocol=UDP localport=19821 profile=private,domain enable=yes', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec('netsh.exe', 'advfirewall firewall delete rule name="DeskMate LAN Discovery (UDP 19822)"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec('netsh.exe', 'advfirewall firewall add rule name="DeskMate LAN Discovery (UDP 19822)" dir=in action=allow protocol=UDP localport=19822 profile=private,domain enable=yes', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+end;
+
+procedure RemoveLanFirewallRules();
+var
+  ResultCode: Integer;
+begin
+  Exec('netsh.exe', 'advfirewall firewall delete rule name="DeskMate LAN Control (TCP 19820)"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec('netsh.exe', 'advfirewall firewall delete rule name="DeskMate LAN Video (UDP 19821)"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec('netsh.exe', 'advfirewall firewall delete rule name="DeskMate LAN Discovery (UDP 19822)"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);

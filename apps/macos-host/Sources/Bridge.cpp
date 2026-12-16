@@ -127,8 +127,12 @@ void dm_bridge_set_host_name(DMBridge *bridge, const char *host_name) {
   if (bridge == nullptr) {
     return;
   }
-  std::lock_guard lock(bridge->host_identity_mutex);
-  bridge->host_display_name = host_name != nullptr ? host_name : "";
+  const std::string next_name = host_name != nullptr ? host_name : "";
+  {
+    std::lock_guard lock(bridge->host_identity_mutex);
+    bridge->host_display_name = next_name;
+  }
+  update_lan_host_name(bridge, next_name);
 }
 
 void dm_bridge_set_host_capabilities(DMBridge *bridge, uint8_t host_os,
@@ -720,6 +724,7 @@ int32_t dm_bridge_start(DMBridge *bridge) {
   bridge->clear_discovery_error();
   bridge->stop_requested.store(false);
   bridge->discovery_worker = std::thread(discovery_main, bridge);
+  start_lan_services(bridge);
   return 0;
 }
 
@@ -729,6 +734,7 @@ void dm_bridge_stop(DMBridge *bridge) {
   }
   dm_bridge_silence_virtual_mic(bridge);
   bridge->stop_requested.store(true);
+  stop_lan_services(bridge);
   {
     std::lock_guard lock(bridge->discovery_mutex);
     bridge->discovery_wakeup = true;
@@ -1670,6 +1676,26 @@ char *dm_bridge_snapshot(DMBridge *bridge) {
                << ",\"workMode\":" << link->cached_work_mode.load()
                << ",\"qualityPreset\":" << link->cached_quality_preset.load()
                << ",\"maxBitrateMbps\":" << link->cached_max_bitrate_mbps.load()
+               << ",\"isLan\":" << (link->is_lan_link ? "true" : "false")
+               << ",\"transport\":\""
+               << (link->is_lan_link
+                       ? ((link->lan_udp_bound.load() &&
+                           !link->lan_fallback_tcp.load())
+                              ? "LAN UDP+FEC"
+                              : "LAN TCP")
+                       : "USB")
+               << "\""
+               << ",\"lanSilenced\":"
+               << (link->lan_silenced.load() ? "true" : "false")
+               << ",\"lanRttUs\":" << link->lan_rtt_us.load()
+               << ",\"lanJitterUs\":" << link->lan_jitter_us.load()
+               << ",\"lanLossPpm\":" << link->lan_loss_ppm.load()
+               << ",\"lanFecRecovered\":"
+               << link->lan_fec_recovered_frames.load()
+               << ",\"lanUnrecoverable\":"
+               << link->lan_unrecoverable_frames.load()
+               << ",\"lanTargetBitrateKbps\":"
+               << link->lan_target_bitrate_kbps.load()
                << ",\"error\":\"" << json_escape(error) << "\"}";
   }
   links_json << "]";

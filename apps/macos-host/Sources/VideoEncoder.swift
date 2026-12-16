@@ -513,6 +513,38 @@ final class VideoEncoderCore {
         lock.unlock()
     }
 
+    func updateDynamicBitrate(kbps: Int) {
+        let clampedKbps = min(120_000, max(4_000, kbps))
+        let targetBps = clampedKbps * 1_000
+        lock.lock()
+        guard let activeSession = session else {
+            lock.unlock()
+            return
+        }
+        if abs(configuredBitRate - targetBps) < 250_000 {
+            lock.unlock()
+            return
+        }
+        configuredBitRate = targetBps
+        lock.unlock()
+
+        _ = VTSessionSetProperty(
+            activeSession,
+            key: kVTCompressionPropertyKey_AverageBitRate,
+            value: NSNumber(value: targetBps)
+        )
+        let burstWindowSec = 0.25
+        let burstMultiplier = (qualityPreset == .textSharp) ? 1.35 : 1.25
+        let rawBurstBytes = Int(Double(targetBps) / 8.0 * burstMultiplier * burstWindowSec)
+        let safeFrameCeilingBytes = max(400_000, Int(600_000.0 * max(1.0, frameRate * burstWindowSec * 0.45)))
+        let burstBytes = min(safeFrameCeilingBytes, max(200_000, rawBurstBytes))
+        _ = VTSessionSetProperty(
+            activeSession,
+            key: kVTCompressionPropertyKey_DataRateLimits,
+            value: [NSNumber(value: burstBytes), NSNumber(value: burstWindowSec)] as CFArray
+        )
+    }
+
     func encode(pixelBuffer: CVPixelBuffer, presentationTime: CMTime, duration: CMTime) throws {
         let actualWidth = CVPixelBufferGetWidth(pixelBuffer)
         let actualHeight = CVPixelBufferGetHeight(pixelBuffer)

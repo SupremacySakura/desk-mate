@@ -1,0 +1,374 @@
+#pragma once
+
+#include "deskmate/clock.hpp"
+#include "deskmate/lan_crypto.hpp"
+#include "deskmate/lan_policy.hpp"
+#include "deskmate/lan_transport.hpp"
+#include "deskmate/lan_video.hpp"
+#include "deskmate/platform/lan_socket.hpp"
+#include "deskmate/protocol.hpp"
+#include "deskmate/session.hpp"
+
+#include <array>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace deskmate::platform {
+
+inline constexpr std::uint64_t kDefaultPairingQrTtlNs = 180'000'000'000ULL;
+inline constexpr std::uint64_t kLanUdpBindTimeoutNs = 600'000'000ULL;
+inline constexpr std::uint64_t kLanHandshakeTimeoutNs = 10'000'000'000ULL;
+inline constexpr std::size_t kLanUdpBindPacketSize = 24;
+inline constexpr std::string_view kLanDiscoveryRequestPrefix =
+    "DM_DISCOVER_REQ_V2";
+inline constexpr std::string_view kLanDiscoveryResponsePrefix =
+    "DM_DISCOVER_RESP_V2 ";
+
+struct TrustedLanDevice {
+  std::string fingerprint;
+  std::array<std::uint8_t, deskmate::lan::kEd25519PublicKeySize>
+      ed25519_public{};
+  std::string device_name;
+  deskmate::protocol::ClientPlatform platform{
+      deskmate::protocol::ClientPlatform::Unknown};
+  std::int64_t last_seen_epoch_s{0};
+
+  friend bool operator==(const TrustedLanDevice&,
+                         const TrustedLanDevice&) = default;
+};
+
+// Persists the host's long-term Ed25519 seed (32B, chmod 0600 on POSIX) and
+// the list of paired trusted devices as JSON.
+class LanIdentityStore {
+ public:
+  LanIdentityStore() = default;
+  ~LanIdentityStore() noexcept;
+
+  LanIdentityStore(const LanIdentityStore&) = delete;
+  LanIdentityStore& operator=(const LanIdentityStore&) = delete;
+
+  // Loads existing identity/trust JSON from `path`, or generates a new Ed25519
+  // identity using OS CSPRNG and persists it.
+  [[nodiscard]] bool load_or_create(const std::string& path);
+  [[nodiscard]] bool save() const;
+
+  [[nodiscard]] bool is_loaded() const noexcept;
+  [[nodiscard]] std::string storage_path() const;
+
+  [[nodiscard]] std::array<std::uint8_t, deskmate::lan::kEd25519SeedSize>
+  host_seed() const;
+  [[nodiscard]] std::array<std::uint8_t, deskmate::lan::kEd25519PublicKeySize>
+  host_public_key() const;
+  [[nodiscard]] std::string host_fingerprint() const;
+
+  [[nodiscard]] bool is_trusted(
+      std::span<const std::uint8_t, deskmate::lan::kEd25519PublicKeySize>
+          ed25519_pub) const;
+  [[nodiscard]] std::vector<TrustedLanDevice> trusted_devices() const;
+  [[nodiscard]] std::size_t trusted_count() const;
+
+  bool trust_device(const deskmate::lan::LanPeerIdentity& peer,
+                    std::int64_t last_seen_epoch_s = 0);
+  bool revoke_device(std::string_view fingerprint);
+  bool clear_trusted_devices();
+
+ private:
+  bool save_locked() const;
+
+  mutable std::mutex mutex_;
+  std::string path_;
+  bool loaded_{false};
+  std::array<std::uint8_t, deskmate::lan::kEd25519SeedSize> host_seed_{};
+  std::array<std::uint8_t, deskmate::lan::kEd25519PublicKeySize>
+      host_public_{};
+  std::string host_fingerprint_;
+  std::vector<TrustedLanDevice> trusted_devices_;
+};
+
+// Manages 6-digit one-time PIN (with 5-attempt lockout) and 128-bit one-time
+// QR token (180s TTL, immediately invalidated after successful pairing).
+class LanPairingSessionManager {
+ public:
+  explicit LanPairingSessionManager(
+      deskmate::protocol::MonotonicClock& clock,
+      std::uint64_t qr_ttl_ns = kDefaultPairingQrTtlNs,
+      std::uint32_t max_pin_failures = deskmate::lan::kPinMaxConsecutiveFailures,
+      std::uint64_t pin_cooldown_ns = deskmate::lan::kPinCooldownNs);
+  ~LanPairingSessionManager() noexcept;
+
+  LanPairingSessionManager(const LanPairingSessionManager&) = delete;
+  LanPairingSessionManager& operator=(const LanPairingSessionManager&) = delete;
+
+  // Generates a fresh 6-digit PIN and a fresh 128-bit one-time QR token.
+  [[nodiscard]] bool refresh_pairing();
+
+  [[nodiscard]] std::string current_pin() const;
+  [[nodiscard]] std::array<std::uint8_t, 16> current_qr_token() const;
+  [[nodiscard]] std::string current_qr_token_hex() const;
+
+  [[nodiscard]] bool is_pin_valid() const noexcept;
+  [[nodiscard]] bool is_pin_locked_out() const noexcept;
+  [[nodiscard]] std::uint64_t pin_cooldown_remaining_ns() const noexcept;
+
+  [[nodiscard]] bool is_qr_token_valid() const noexcept;
+  [[nodiscard]] std::uint64_t qr_remaining_seconds() const noexcept;
+  void consume_qr_token() noexcept;
+
+  [[nodiscard]] deskmate::lan::PinAttemptGuard& pin_guard() noexcept {
+    return pin_guard_;
+  }
+  [[nodiscard]] const deskmate::lan::PinAttemptGuard& pin_guard()
+      const noexcept {
+    return pin_guard_;
+  }
+
+  [[nodiscard]] std::string build_pairing_qr_uri(
+      std::string_view local_ip, std::uint16_t tcp_port,
+      std::string_view host_name, std::string_view host_fingerprint,
+      bool allow_loopback = false) const;
+
+ private:
+  mutable std::mutex mutex_;
+  deskmate::protocol::MonotonicClock& clock_;
+  std::uint64_t qr_ttl_ns_;
+  deskmate::lan::PinAttemptGuard pin_guard_;
+  std::string pin_;
+  std::array<std::uint8_t, 16> qr_token_{};
+  std::uint64_t qr_created_ns_{0};
+  bool qr_valid_{false};
+};
+
+// UDP 19822 LAN discovery fallback responder.
+// Responds to `DM_DISCOVER_REQ_V2` from validated private LAN addresses with
+// unicast `DM_DISCOVER_RESP_V2 {"v":2,"id":...,"os":...,"name":...,"fp":...,"port":...}`.
+class LanDiscoveryResponder {
+ public:
+  LanDiscoveryResponder() = default;
+  ~LanDiscoveryResponder() noexcept;
+
+  LanDiscoveryResponder(const LanDiscoveryResponder&) = delete;
+  LanDiscoveryResponder& operator=(const LanDiscoveryResponder&) = delete;
+
+  [[nodiscard]] bool start(
+      std::uint16_t udp_port = deskmate::lan::kDefaultLanDiscoveryUdpPort,
+      std::string host_name = {}, std::string fingerprint = {},
+      std::string os_tag = {},
+      std::uint16_t tcp_port = deskmate::lan::kDefaultLanControlPort,
+      bool allow_loopback = false, std::string_view bind_ip = {});
+  void stop() noexcept;
+
+  void update_advertisement(std::string host_name, std::string fingerprint,
+                            std::uint16_t tcp_port);
+
+  // Processes all pending discovery requests without blocking.
+  // Returns the number of unicast responses sent.
+  std::size_t pump();
+
+  [[nodiscard]] bool is_running() const noexcept { return udp_.is_open(); }
+  [[nodiscard]] std::uint16_t local_port() const noexcept {
+    return udp_.local_port();
+  }
+
+ private:
+  std::string build_response_payload() const;
+
+  mutable std::mutex mutex_;
+  UdpSocket udp_;
+  std::string host_name_;
+  std::string fingerprint_;
+  std::string os_tag_;
+  std::uint16_t tcp_port_{deskmate::lan::kDefaultLanControlPort};
+  bool allow_loopback_{false};
+};
+
+// Builds a 24-byte authenticated UDP binding packet:
+// [4B "DMBD"][4B session_nonce LE][16B HMAC-SHA256(k_udp_video, "DMBD"||nonce)[0..15]]
+[[nodiscard]] std::array<std::uint8_t, kLanUdpBindPacketSize>
+build_udp_bind_packet(
+    std::span<const std::uint8_t, deskmate::lan::kAeadKeySize> udp_video_key,
+    std::uint32_t session_nonce) noexcept;
+
+[[nodiscard]] bool verify_udp_bind_packet(
+    std::span<const std::uint8_t, deskmate::lan::kAeadKeySize> udp_video_key,
+    std::uint32_t session_nonce,
+    std::span<const std::uint8_t> datagram) noexcept;
+
+enum class LanVideoSendOutcome : std::uint8_t {
+  UdpSent = 0,
+  FallbackToTcp = 1,
+  Error = 2,
+};
+
+struct LanLinkMetrics {
+  std::uint32_t rtt_us{0};
+  std::uint32_t jitter_us{0};
+  std::uint32_t loss_ppm{0};
+  std::uint32_t fec_recovered_frames{0};
+  std::uint32_t unrecoverable_frames{0};
+  std::uint32_t rx_bitrate_kbps{0};
+  std::uint32_t target_bitrate_kbps{0};
+  bool udp_bound{false};
+  bool fallback_tcp{false};
+  std::uint64_t udp_frames_sent{0};
+  std::uint64_t tcp_fallback_frames{0};
+};
+
+// Per-session UDP/RS-FEC video sender with DMBD bind authentication, >240KB
+// automatic TCP fallback, and 0x1C LanTransportFeedback AIMD bitrate control.
+class LanUdpVideoSender {
+ public:
+  LanUdpVideoSender(
+      std::array<std::uint8_t, deskmate::lan::kAeadKeySize> udp_video_key,
+      std::uint32_t session_nonce, std::uint32_t initial_bitrate_kbps = 24000U,
+      std::uint32_t max_bitrate_kbps = 80000U,
+      std::uint32_t min_bitrate_kbps = 6000U) noexcept;
+  ~LanUdpVideoSender() noexcept;
+
+  LanUdpVideoSender(const LanUdpVideoSender&) = delete;
+  LanUdpVideoSender& operator=(const LanUdpVideoSender&) = delete;
+
+  [[nodiscard]] bool start(
+      std::uint16_t preferred_udp_port =
+          deskmate::lan::kDefaultLanVideoUdpPort,
+      bool allow_loopback = false, std::string_view bind_ip = {});
+  void stop() noexcept;
+
+  [[nodiscard]] bool is_open() const noexcept { return udp_.is_open(); }
+  [[nodiscard]] std::uint16_t local_port() const noexcept {
+    return udp_.local_port();
+  }
+
+  // Handles an incoming 0x1B LanVideoConfig message from the client and
+  // returns the Ack message to send back over encrypted TCP.
+  [[nodiscard]] deskmate::protocol::LanVideoConfigMessage handle_video_config(
+      const deskmate::protocol::LanVideoConfigMessage& request,
+      std::uint64_t now_ns);
+
+  // Drains incoming DMBD bind packets on the UDP socket. Returns true if a
+  // newly authenticated peer UDP endpoint was bound.
+  bool pump_bind_packets(std::uint64_t now_ns);
+
+  // Processes 0x1C LanTransportFeedback and returns the updated ABR target
+  // bitrate in kbps.
+  std::uint32_t on_transport_feedback(
+      const deskmate::protocol::LanTransportFeedbackMessage& feedback) noexcept;
+
+  void set_max_bitrate_kbps(std::uint32_t max_bitrate_kbps) noexcept;
+
+  // Sends an Annex-B video frame via UDP/RS-FEC if bound and within UDP block
+  // limits; otherwise returns `FallbackToTcp` so the caller sends via
+  // `HostSession::send_video_frame(...)`.
+  [[nodiscard]] LanVideoSendOutcome send_video_frame(
+      std::span<const std::uint8_t> annex_b_frame, std::uint64_t timestamp_us,
+      bool is_keyframe, bool is_recovery_idr, std::uint64_t now_ns);
+
+  [[nodiscard]] bool is_udp_bound() const noexcept;
+  [[nodiscard]] bool is_fallback_tcp() const noexcept;
+  [[nodiscard]] LanLinkMetrics metrics() const noexcept;
+
+ private:
+  mutable std::mutex mutex_;
+  std::array<std::uint8_t, deskmate::lan::kAeadKeySize> udp_key_{};
+  std::uint32_t session_nonce_{0};
+  UdpSocket udp_;
+  bool allow_loopback_{false};
+
+  deskmate::lan::LanVideoFragmenter fragmenter_;
+  deskmate::lan::LanAbrController abr_;
+
+  deskmate::protocol::LanFecMode fec_mode_{
+      deskmate::protocol::LanFecMode::Auto};
+  std::uint32_t video_stream_id_{1};
+  std::uint8_t key_epoch_{0};
+  std::uint32_t frame_seq_{0};
+
+  bool fallback_tcp_{false};
+  bool udp_bound_{false};
+  std::string bound_peer_ip_;
+  std::uint16_t bound_peer_port_{0};
+  std::optional<std::uint64_t> config_ack_ns_;
+
+  LanLinkMetrics metrics_{};
+};
+
+struct AcceptedLanPeer {
+  std::unique_ptr<TcpByteIo> tcp_io;
+  std::unique_ptr<deskmate::lan::EncryptedByteIo> encrypted_io;
+  std::unique_ptr<LanUdpVideoSender> udp_video;
+  deskmate::lan::LanPeerIdentity peer;
+  std::string peer_ip;
+  std::uint32_t session_nonce{0};
+  deskmate::lan::LanHandshakeMode handshake_mode{
+      deskmate::lan::LanHandshakeMode::FirstPairPin};
+};
+
+struct LanHostServerConfig {
+  std::uint16_t tcp_port{deskmate::lan::kDefaultLanControlPort};
+  std::uint16_t udp_video_port{deskmate::lan::kDefaultLanVideoUdpPort};
+  std::string host_name;
+  deskmate::protocol::ClientPlatform host_platform{
+      deskmate::protocol::ClientPlatform::Unknown};
+  bool allow_loopback{false};
+  std::string bind_ip;
+  std::uint32_t pbkdf2_iterations{deskmate::lan::kDefaultPinPbkdf2Iterations};
+  std::uint32_t initial_bitrate_kbps{24000U};
+  std::uint32_t max_bitrate_kbps{80000U};
+  std::uint32_t min_bitrate_kbps{6000U};
+};
+
+// Single-port TCP LAN host server that automatically routes incoming
+// connections between FirstPairPin (0x01/1), FirstPairQr (0x01/2), and
+// TrustedReconnect (0x03), persists newly paired peers, and produces
+// `AcceptedLanPeer` objects ready for `HostSession`.
+class LanHostServer {
+ public:
+  LanHostServer(LanIdentityStore& identity_store,
+                LanPairingSessionManager& pairing_manager,
+                deskmate::protocol::MonotonicClock& clock);
+  ~LanHostServer() noexcept;
+
+  LanHostServer(const LanHostServer&) = delete;
+  LanHostServer& operator=(const LanHostServer&) = delete;
+
+  [[nodiscard]] bool start(const LanHostServerConfig& config);
+  void stop() noexcept;
+
+  void set_host_name(std::string host_name);
+
+  // Accepts new LAN TCP connections and advances all in-flight handshakes.
+  void pump();
+
+  [[nodiscard]] bool is_running() const noexcept {
+    return listener_.is_open();
+  }
+  [[nodiscard]] std::uint16_t local_tcp_port() const noexcept {
+    return listener_.local_port();
+  }
+  [[nodiscard]] std::size_t pending_handshake_count() const noexcept;
+
+  [[nodiscard]] std::vector<AcceptedLanPeer> take_accepted_peers();
+
+ private:
+  class PrefixedByteIo;
+  struct PendingConnection;
+
+  void pump_pending(PendingConnection& conn, std::uint64_t now_ns);
+  bool try_initialize_handshake(PendingConnection& conn);
+
+  LanIdentityStore& identity_store_;
+  LanPairingSessionManager& pairing_manager_;
+  deskmate::protocol::MonotonicClock& clock_;
+
+  LanHostServerConfig config_{};
+  TcpListener listener_;
+  std::vector<std::unique_ptr<PendingConnection>> pending_;
+  std::vector<AcceptedLanPeer> accepted_;
+};
+
+}  // namespace deskmate::platform

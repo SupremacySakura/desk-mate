@@ -18,7 +18,9 @@ CORE_OBJECTS := $(patsubst $(REPO)/core/src/%.cpp,$(CORE_OBJ_DIR)/%.o,$(CORE_SOU
 APP_COMMON_SOURCES := \
 	$(REPO)/apps/common/src/aoa.cpp \
 	$(REPO)/apps/common/src/clipboard_sync.cpp \
-	$(REPO)/apps/common/src/connection_diagnostics.cpp
+	$(REPO)/apps/common/src/connection_diagnostics.cpp \
+	$(REPO)/apps/common/src/lan_socket.cpp \
+	$(REPO)/apps/common/src/lan_host_service.cpp
 APP_COMMON_OBJECTS := $(patsubst $(REPO)/apps/common/src/%.cpp,$(OBJ_DIR)/common-%.o,$(APP_COMMON_SOURCES))
 BRIDGE_SOURCES := $(wildcard $(ROOT)/Sources/Bridge*.cpp)
 BRIDGE_OBJECTS := $(patsubst $(ROOT)/Sources/%.cpp,$(OBJ_DIR)/%.o,$(BRIDGE_SOURCES))
@@ -43,6 +45,7 @@ HDR10_PIPELINE_TEST := $(OBJ_DIR)/hdr10-pipeline-test
 DOCK_POWER_POLICY_TEST := $(OBJ_DIR)/dock-power-policy-test
 TOUCH_BAR_ACTION_ROUTER_TEST := $(OBJ_DIR)/touch-bar-action-router-test
 WINDOW_SNAPBACK_TEST := $(OBJ_DIR)/window-snapback-test
+LAN_BRIDGE_TEST := $(OBJ_DIR)/lan-bridge-test
 
 SWIFT_SOURCES := $(wildcard $(ROOT)/Sources/*.swift)
 BRIDGE_HEADER := $(ROOT)/Sources/include/DeskMateBridge.h
@@ -62,6 +65,7 @@ FRAMEWORKS := \
 	-framework AudioToolbox \
 	-framework CoreAudio \
 	-framework CoreGraphics \
+	-framework CoreImage \
 	-framework CoreMedia \
 	-framework CoreVideo \
 	-framework IOKit \
@@ -102,16 +106,17 @@ $(CORE_OBJ_DIR):
 	@mkdir -p "$@"
 
 CORE_HEADERS := $(wildcard $(REPO)/core/include/deskmate/*.hpp)
+APP_COMMON_HEADERS := $(wildcard $(REPO)/apps/common/include/deskmate/platform/*.hpp)
 
 $(CORE_OBJ_DIR)/%.o: $(REPO)/core/src/%.cpp $(CORE_HEADERS) | $(CORE_OBJ_DIR)
 	@printf 'Building %s\n' "$@"
 	@xcrun --sdk macosx clang++ $(CORE_FLAGS) -c "$<" -o "$@"
 
-$(OBJ_DIR)/common-%.o: $(REPO)/apps/common/src/%.cpp | $(OBJ_DIR)
+$(OBJ_DIR)/common-%.o: $(REPO)/apps/common/src/%.cpp $(CORE_HEADERS) $(APP_COMMON_HEADERS) | $(OBJ_DIR)
 	@printf 'Building %s\n' "$@"
 	@xcrun --sdk macosx clang++ $(CORE_FLAGS) -c "$<" -o "$@"
 
-$(OBJ_DIR)/%.o: $(ROOT)/Sources/%.cpp $(ROOT)/Sources/BridgeInternal.hpp $(ROOT)/include/DMBridge.h $(CORE_HEADERS) | $(OBJ_DIR)
+$(OBJ_DIR)/%.o: $(ROOT)/Sources/%.cpp $(ROOT)/Sources/BridgeInternal.hpp $(ROOT)/include/DMBridge.h $(CORE_HEADERS) $(APP_COMMON_HEADERS) | $(OBJ_DIR)
 	@printf 'Building %s\n' "$@"
 	@xcrun --sdk macosx clang++ $(CORE_FLAGS) -c "$<" -o "$@"
 
@@ -326,9 +331,14 @@ $(WINDOW_SNAPBACK_TEST): $(ROOT)/tests/window_snapback_test.swift $(ROOT)/Source
 		-parse-as-library -o "$@" \
 		"$(ROOT)/Sources/WindowSnapbackPlanner.swift" "$<"
 
-test: app $(USB_BYTE_IO_TEST) $(TRACKPAD_KEYBOARD_TEST) $(PEN_INPUT_TEST) $(MULTI_FINGER_GESTURE_TEST) $(MAIN_MENU_TEST) $(DISPLAY_TOPOLOGY_TEST) $(VIRTUAL_MIC_INSTALL_TEST) $(IDLE_FRAME_PACER_TEST) $(HDR10_PIPELINE_TEST) $(DOCK_POWER_POLICY_TEST) $(TOUCH_BAR_ACTION_ROUTER_TEST) $(WINDOW_SNAPBACK_TEST)
+$(LAN_BRIDGE_TEST): $(ROOT)/tests/lan_bridge_test.cpp $(BRIDGE_OBJECTS) $(APP_COMMON_OBJECTS) $(ROOT)/Sources/BridgeInternal.hpp $(ROOT)/include/DMBridge.h $(CORE_OBJECTS) | $(OBJ_DIR)
+	@xcrun --sdk macosx clang++ $(CORE_FLAGS) "$<" $(BRIDGE_OBJECTS) $(APP_COMMON_OBJECTS) $(CORE_OBJECTS) \
+		-L"$(LIBUSB_PREFIX)/lib" -lusb-1.0 -Wl,-rpath,"$(LIBUSB_PREFIX)/lib" -o "$@"
+
+test: app $(USB_BYTE_IO_TEST) $(TRACKPAD_KEYBOARD_TEST) $(PEN_INPUT_TEST) $(MULTI_FINGER_GESTURE_TEST) $(MAIN_MENU_TEST) $(DISPLAY_TOPOLOGY_TEST) $(VIRTUAL_MIC_INSTALL_TEST) $(IDLE_FRAME_PACER_TEST) $(HDR10_PIPELINE_TEST) $(DOCK_POWER_POLICY_TEST) $(TOUCH_BAR_ACTION_ROUTER_TEST) $(WINDOW_SNAPBACK_TEST) $(LAN_BRIDGE_TEST)
 	@EXPECTED_ARCH="$(ARCH)" bash "$(ROOT)/tests/contract.sh" "$(APP)"
 	@"$(USB_BYTE_IO_TEST)"
+	@"$(LAN_BRIDGE_TEST)"
 	@"$(TRACKPAD_KEYBOARD_TEST)"
 	@"$(PEN_INPUT_TEST)"
 	@"$(MULTI_FINGER_GESTURE_TEST)"

@@ -1,0 +1,105 @@
+#include "deskmate/windows/lan_link_transport.hpp"
+
+#include <utility>
+
+namespace deskmate::windows {
+
+LanLinkTransport::LanLinkTransport(
+    std::unique_ptr<deskmate::platform::TcpByteIo> tcp_io,
+    std::unique_ptr<deskmate::lan::EncryptedByteIo> encrypted_io,
+    std::unique_ptr<deskmate::platform::LanUdpVideoSender> udp_video,
+    std::string peer_ip, std::string peer_fingerprint)
+    : tcp_io_(std::move(tcp_io)),
+      encrypted_io_(std::move(encrypted_io)),
+      udp_video_(std::move(udp_video)),
+      peer_ip_(std::move(peer_ip)),
+      peer_fingerprint_(std::move(peer_fingerprint)),
+      alive_(tcp_io_ != nullptr && tcp_io_->is_open() &&
+             encrypted_io_ != nullptr) {}
+
+LanLinkTransport::~LanLinkTransport() { cancel(); }
+
+deskmate::protocol::IoResult LanLinkTransport::read(
+    std::span<std::uint8_t> destination) {
+  if (!alive_.load(std::memory_order_acquire) || encrypted_io_ == nullptr) {
+    return {deskmate::protocol::IoStatus::Closed, 0};
+  }
+  const auto res = encrypted_io_->read(destination);
+  if (res.status == deskmate::protocol::IoStatus::Closed ||
+      res.status == deskmate::protocol::IoStatus::Error) {
+    alive_.store(false, std::memory_order_release);
+    if (res.status == deskmate::protocol::IoStatus::Error) {
+      std::lock_guard lock(error_mutex_);
+      last_error_ = "LAN encrypted TCP read error";
+    }
+  }
+  return res;
+}
+
+deskmate::protocol::IoResult LanLinkTransport::write(
+    std::span<const std::uint8_t> source) {
+  if (!alive_.load(std::memory_order_acquire) || encrypted_io_ == nullptr) {
+    return {deskmate::protocol::IoStatus::Closed, 0};
+  }
+  const auto res = encrypted_io_->write(source);
+  if (res.status == deskmate::protocol::IoStatus::Closed ||
+      res.status == deskmate::protocol::IoStatus::Error) {
+    alive_.store(false, std::memory_order_release);
+    if (res.status == deskmate::protocol::IoStatus::Error) {
+      std::lock_guard lock(error_mutex_);
+      last_error_ = "LAN encrypted TCP write error";
+    }
+  }
+  return res;
+}
+
+void LanLinkTransport::cancel() {
+  alive_.store(false, std::memory_order_release);
+  if (udp_video_ != nullptr) {
+    udp_video_->stop();
+  }
+  if (encrypted_io_ != nullptr) {
+    encrypted_io_->cancel();
+  }
+  if (tcp_io_ != nullptr) {
+    tcp_io_->cancel();
+  }
+}
+
+bool LanLinkTransport::alive() const {
+  return alive_.load(std::memory_order_acquire) && tcp_io_ != nullptr &&
+         tcp_io_->is_open() && encrypted_io_ != nullptr &&
+         !encrypted_io_->failed();
+}
+
+std::uint64_t LanLinkTransport::rx_bytes() const {
+  return tcp_io_ != nullptr ? tcp_io_->rx_bytes() : 0;
+}
+
+std::uint64_t LanLinkTransport::tx_bytes() const {
+  return tcp_io_ != nullptr ? tcp_io_->tx_bytes() : 0;
+}
+
+std::string LanLinkTransport::last_error() const {
+  std::lock_guard lock(error_mutex_);
+  return last_error_;
+}
+
+std::string LanLinkTransport::usb_speed_label() const {
+  if (udp_video_ != nullptr) {
+    const auto m = udp_video_->metrics();
+    if (m.udp_bound && !m.fallback_tcp) {
+      return "LAN UDP+FEC";
+    }
+  }
+  return "LAN TCP";
+}
+
+deskmate::platform::LanLinkMetrics LanLinkTransport::lan_metrics() const {
+  if (udp_video_ != nullptr) {
+    return udp_video_->metrics();
+  }
+  return {};
+}
+
+}  // namespace deskmate::windows

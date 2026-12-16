@@ -1,4 +1,6 @@
 import AppKit
+import CoreImage
+import CoreImage.CIFilterBuiltins
 import SwiftUI
 
 extension HostWindow {
@@ -85,7 +87,10 @@ extension HostWindow {
 
                 switch model.settingsSection {
                 case .general:
-                    generalSettingsCard
+                    VStack(spacing: 14) {
+                        generalSettingsCard
+                        lanSettingsCard
+                    }
                 case .display:
                     displaySettingsCard
                 case .touch:
@@ -214,6 +219,127 @@ extension HostWindow {
             RoundedRectangle(cornerRadius: StudioPalette.cardRadius, style: .continuous)
                 .stroke(StudioPalette.hairline, lineWidth: 1.0)
         )
+    }
+
+    private var lanSettingsCard: some View {
+        let lan = state.lan
+        let qrImage = lan.qrUri.isEmpty ? nil : Self.makeQrCodeImage(from: lan.qrUri)
+        let addressText = lan.localIp.isEmpty ? "未检测到局域网私网 IP" : "\(lan.localIp):\(lan.tcpPort)"
+        return VStack(spacing: 0) {
+            controlToggleRow(
+                title: "局域网无线连接",
+                subtitle: "在同一私网 Wi-Fi 下通过加密 TCP 控制与 UDP/RS-FEC 传输副屏画面（同一设备插入 USB 时自动优先走有线）。",
+                isOn: lan.enabled,
+                action: { setLanEnabled(!lan.enabled) }
+            )
+
+            if lan.enabled {
+                Rectangle().fill(StudioPalette.softHairline).frame(height: 1.0)
+
+                HStack(alignment: .top, spacing: 16) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 8) {
+                            Text("本机私网地址")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(StudioPalette.inkSecondary)
+                            Text(addressText)
+                                .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(StudioPalette.ink)
+                            StudioStatusBadge(
+                                text: lan.running ? "监听中" : "未运行",
+                                tone: lan.running ? .positive : .neutral
+                            )
+                        }
+
+                        HStack(spacing: 8) {
+                            Text("6 位配对码")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(StudioPalette.inkSecondary)
+                            Text(lan.pinLocked ? "错误过多，冷却中" : (lan.pin.isEmpty ? "------" : lan.pin))
+                                .font(.system(size: 14, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(lan.pinLocked ? StudioPalette.warning : StudioPalette.accent)
+                            Button("刷新配对码") {
+                                refreshLanPairing()
+                            }
+                            .buttonStyle(StudioSecondaryButtonStyle())
+                        }
+
+                        Text(lan.bonjourStatus)
+                            .font(.system(size: 11))
+                            .foregroundStyle(StudioPalette.inkMuted)
+                            .fixedSize(horizontal: false, vertical: true)
+
+                        if !lan.error.isEmpty {
+                            Text(lan.error)
+                                .font(.system(size: 11))
+                                .foregroundStyle(StudioPalette.warning)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+
+                    Spacer(minLength: 8)
+
+                    if let qrImage {
+                        VStack(spacing: 4) {
+                            Image(nsImage: qrImage)
+                                .interpolation(.none)
+                                .resizable()
+                                .frame(width: 96, height: 96)
+                                .padding(6)
+                                .background(Color.white)
+                                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .stroke(StudioPalette.hairline, lineWidth: 1.0)
+                                )
+                            Text(lan.qrRemainingSeconds > 0 ? "离线二维码 (\(lan.qrRemainingSeconds)s)" : "离线二维码已过期")
+                                .font(.system(size: 10.5, design: .monospaced))
+                                .foregroundStyle(StudioPalette.inkMuted)
+                        }
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
+
+                Rectangle().fill(StudioPalette.softHairline).frame(height: 1.0)
+
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("已信任无线设备（\(lan.trustedCount) 台）")
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(StudioPalette.ink)
+                        Text("清除后所有设备下次无线连接需要重新扫码或输入 6 位配对码。")
+                            .font(.system(size: 11))
+                            .foregroundStyle(StudioPalette.inkMuted)
+                    }
+                    Spacer(minLength: 8)
+                    Button("清除信任设备") {
+                        clearLanTrustedDevices()
+                    }
+                    .buttonStyle(StudioSecondaryButtonStyle())
+                    .disabled(lan.trustedCount == 0)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 11)
+            }
+        }
+        .background(StudioPalette.cardSurface)
+        .clipShape(RoundedRectangle(cornerRadius: StudioPalette.cardRadius, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: StudioPalette.cardRadius, style: .continuous)
+                .stroke(StudioPalette.hairline, lineWidth: 1.0)
+        )
+    }
+
+    private static func makeQrCodeImage(from text: String) -> NSImage? {
+        let filter = CIFilter.qrCodeGenerator()
+        filter.message = Data(text.utf8)
+        filter.correctionLevel = "M"
+        guard let outputImage = filter.outputImage else { return nil }
+        let scaled = outputImage.transformed(by: CGAffineTransform(scaleX: 6, y: 6))
+        let context = CIContext(options: nil)
+        guard let cgImage = context.createCGImage(scaled, from: scaled.extent) else { return nil }
+        return NSImage(cgImage: cgImage, size: NSSize(width: 96, height: 96))
     }
 
     // MARK: - 2. Display & Layout
