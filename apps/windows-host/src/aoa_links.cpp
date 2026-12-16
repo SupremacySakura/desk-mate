@@ -474,21 +474,17 @@ std::pair<std::uint16_t, std::uint16_t> SessionLink::peer_max_resolution()
   if (session_ == nullptr) {
     return {0, 0};
   }
-  std::uint16_t max_w = 0;
-  std::uint16_t max_h = 0;
+  std::uint16_t fallback_w = 0;
+  std::uint16_t fallback_h = 0;
+  if (const auto& neg = session_->negotiated_stream(); neg.has_value()) {
+    fallback_w = neg->profile.resolution.width;
+    fallback_h = neg->profile.resolution.height;
+  }
   if (const auto& peer = session_->peer_capabilities(); peer.has_value()) {
-    for (const auto& res : peer->resolutions) {
-      if (res.width > max_w) max_w = res.width;
-      if (res.height > max_h) max_h = res.height;
-    }
+    return select_peer_max_resolution(peer->resolutions, fallback_w,
+                                      fallback_h);
   }
-  if (max_w == 0 || max_h == 0) {
-    if (const auto& neg = session_->negotiated_stream(); neg.has_value()) {
-      max_w = neg->profile.resolution.width;
-      max_h = neg->profile.resolution.height;
-    }
-  }
-  return {max_w, max_h};
+  return {fallback_w, fallback_h};
 }
 
 LinkStats SessionLink::stats() const {

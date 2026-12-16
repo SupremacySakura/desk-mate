@@ -5421,6 +5421,198 @@ void test_windows_extended_native_reconfigure_and_capture_frame_gate() {
       neg_opt, PixelFormat::P010, 2560, 1600));
 }
 
+void test_windows_resolution_reconfigure_guard_bounds_retries_and_resets() {
+  using deskmate::protocol::WorkMode;
+  using deskmate::windows::ResolutionReconfigureGuard;
+
+  ResolutionReconfigureGuard guard;
+
+  // 1. Mirror reconfigure aborted/rolled back to 2800x1840 hits retry cap and
+  //    falls back to starting capture at the current negotiated resolution.
+  guard.on_current_resolution(WorkMode::MirrorDisplay, 2800, 1840);
+  CHECK(guard.can_attempt(WorkMode::MirrorDisplay, 2800, 1574));
+  guard.record_attempt(WorkMode::MirrorDisplay, 2800, 1574);
+  CHECK(guard.attempts == 1U);
+
+  // Rollback to old resolution preserves attempt count.
+  guard.on_current_resolution(WorkMode::MirrorDisplay, 2800, 1840);
+  CHECK(guard.attempts == 1U);
+  CHECK(guard.can_attempt(WorkMode::MirrorDisplay, 2800, 1574));
+  guard.record_attempt(WorkMode::MirrorDisplay, 2800, 1574);
+  CHECK(guard.attempts == ResolutionReconfigureGuard::kMaxAttempts);
+
+  // After reaching kMaxAttempts without hitting target, stop re-requesting.
+  guard.on_current_resolution(WorkMode::MirrorDisplay, 2800, 1840);
+  CHECK(!guard.can_attempt(WorkMode::MirrorDisplay, 2800, 1574));
+
+  // 2. Changing target resolution (e.g. switching mirror source) resets attempts.
+  CHECK(guard.can_attempt(WorkMode::MirrorDisplay, 1920, 1080));
+  guard.record_attempt(WorkMode::MirrorDisplay, 1920, 1080);
+  CHECK(guard.attempts == 1U);
+  CHECK(guard.target_width == 1920U && guard.target_height == 1080U);
+
+  // 3. Switching mode resets guard so ExtendedDisplay restore works normally.
+  guard.on_mode_changed(WorkMode::ExtendedDisplay);
+  CHECK(guard.attempts == 0U);
+  CHECK(guard.can_attempt(WorkMode::ExtendedDisplay, 2560, 1600));
+  guard.record_attempt(WorkMode::ExtendedDisplay, 2560, 1600);
+  CHECK(guard.attempts == 1U);
+
+  // 4. Reaching the target resolution clears the guard cleanly.
+  guard.on_current_resolution(WorkMode::ExtendedDisplay, 2560, 1600);
+  CHECK(guard.attempts == 0U);
+
+  // 5. Disconnect/reconnect reset() clears exhausted state; invalid target rejected.
+  guard.record_attempt(WorkMode::ExtendedDisplay, 2800, 1840);
+  guard.record_attempt(WorkMode::ExtendedDisplay, 2800, 1840);
+  CHECK(!guard.can_attempt(WorkMode::ExtendedDisplay, 2800, 1840));
+  guard.reset();
+  CHECK(guard.attempts == 0U);
+  CHECK(guard.can_attempt(WorkMode::ExtendedDisplay, 2800, 1840));
+  CHECK(!guard.can_attempt(WorkMode::ExtendedDisplay, 0, 1840));
+  CHECK(!guard.can_attempt(WorkMode::ExtendedDisplay, 2800, 1));
+}
+
+void test_windows_peer_max_resolution_selects_real_entry_by_area() {
+  using namespace deskmate::protocol;
+  using namespace deskmate::windows;
+
+  // 1. Mixed non-monotonic resolutions: 2800x1840 (area 5,152,000) beats
+  //    3840x1080 (area 4,147,200) and NEVER synthesizes illegal 3840x1840.
+  const std::vector<DisplayResolution> mixed = {
+      {3840, 1080, 60},
+      {2800, 1840, 120},
+  };
+  const auto [w1, h1] = select_peer_max_resolution(mixed, 1920, 1080);
+  CHECK(w1 == 2800U && h1 == 1840U);
+
+  const std::vector<DisplayResolution> mixed_rev = {
+      {2800, 1840, 120},
+      {3840, 1080, 60},
+  };
+  const auto [w2, h2] = select_peer_max_resolution(mixed_rev, 1920, 1080);
+  CHECK(w2 == 2800U && h2 == 1840U);
+
+  // 2. Single entry.
+  const std::vector<DisplayResolution> single = {{1920, 1200, 60}};
+  const auto [ws, hs] = select_peer_max_resolution(single, 1280, 720);
+  CHECK(ws == 1920U && hs == 1200U);
+
+  // 3. Equal area keeps first-seen entry.
+  const std::vector<DisplayResolution> tie = {
+      {2000, 1000, 60},
+      {1000, 2000, 60},
+  };
+  const auto [wt, ht] = select_peer_max_resolution(tie, 0, 0);
+  CHECK(wt == 2000U && ht == 1000U);
+
+  // 4. Empty or invalid-only list falls back to negotiated resolution.
+  const auto [we, he] = select_peer_max_resolution({}, 1920, 1080);
+  CHECK(we == 1920U && he == 1080U);
+  const std::vector<DisplayResolution> invalid = {{0, 1840, 60}, {3840, 0, 60}};
+  const auto [wi, hi] = select_peer_max_resolution(invalid, 1920, 1080);
+  CHECK(wi == 1920U && hi == 1080U);
+
+  // 5. End-to-end verification via SessionLink::peer_max_resolution().
+  struct DuplexPipe {
+    std::mutex mutex;
+    std::vector<std::uint8_t> host_to_client;
+    std::vector<std::uint8_t> client_to_host;
+  };
+  auto pipe = std::make_shared<DuplexPipe>();
+
+  class HostPipeTransport final : public LinkTransport {
+   public:
+    explicit HostPipeTransport(std::shared_ptr<DuplexPipe> p)
+        : pipe_(std::move(p)) {}
+    IoResult read(std::span<std::uint8_t> dst) override {
+      std::lock_guard lock(pipe_->mutex);
+      if (pipe_->client_to_host.empty()) {
+        return {IoStatus::WouldBlock, 0};
+      }
+      const std::size_t n = std::min(dst.size(), pipe_->client_to_host.size());
+      std::memcpy(dst.data(), pipe_->client_to_host.data(), n);
+      pipe_->client_to_host.erase(pipe_->client_to_host.begin(),
+                                  pipe_->client_to_host.begin() +
+                                      static_cast<std::ptrdiff_t>(n));
+      return {IoStatus::Ok, n};
+    }
+    IoResult write(std::span<const std::uint8_t> src) override {
+      std::lock_guard lock(pipe_->mutex);
+      pipe_->host_to_client.insert(pipe_->host_to_client.end(), src.begin(),
+                                   src.end());
+      return {IoStatus::Ok, src.size()};
+    }
+    [[nodiscard]] bool alive() const override { return true; }
+
+   private:
+    std::shared_ptr<DuplexPipe> pipe_;
+  };
+
+  class ClientPipeTransport final : public ByteIo {
+   public:
+    explicit ClientPipeTransport(std::shared_ptr<DuplexPipe> p)
+        : pipe_(std::move(p)) {}
+    IoResult read(std::span<std::uint8_t> dst) override {
+      std::lock_guard lock(pipe_->mutex);
+      if (pipe_->host_to_client.empty()) {
+        return {IoStatus::WouldBlock, 0};
+      }
+      const std::size_t n = std::min(dst.size(), pipe_->host_to_client.size());
+      std::memcpy(dst.data(), pipe_->host_to_client.data(), n);
+      pipe_->host_to_client.erase(pipe_->host_to_client.begin(),
+                                  pipe_->host_to_client.begin() +
+                                      static_cast<std::ptrdiff_t>(n));
+      return {IoStatus::Ok, n};
+    }
+    IoResult write(std::span<const std::uint8_t> src) override {
+      std::lock_guard lock(pipe_->mutex);
+      pipe_->client_to_host.insert(pipe_->client_to_host.end(), src.begin(),
+                                   src.end());
+      return {IoStatus::Ok, src.size()};
+    }
+
+   private:
+    std::shared_ptr<DuplexPipe> pipe_;
+  };
+
+  deskmate::platform::AoaIdentity id;
+  id.product = "UltrawideMixedTablet";
+  id.port_path = "2:5";
+  SessionLink host_link(std::make_unique<HostPipeTransport>(pipe), id, 55U,
+                        778U, 1U, 1920, 1200, 60, true, true);
+
+  DeviceSessionConfig dev_cfg{};
+  dev_cfg.session_nonce = 889U;
+  dev_cfg.client_platform = ClientPlatform::Android;
+  dev_cfg.capabilities.resolutions = {
+      {3840, 1080, 60},
+      {2800, 1840, 60},
+  };
+  dev_cfg.capabilities.encoders = {VideoEncoder::Hevc, VideoEncoder::H264};
+  dev_cfg.capabilities.pixel_formats = {PixelFormat::Nv12};
+
+  ClientPipeTransport client_transport(pipe);
+  ManualClock clock;
+  DeviceSession client_session(client_transport, clock, dev_cfg, nullptr);
+  client_session.start();
+
+  for (int i = 0; i < 30; ++i) {
+    host_link.pump();
+    client_session.pump();
+    clock.advance_ns(5'000'000ULL);
+    if (host_link.state() == SessionState::Streaming) {
+      break;
+    }
+  }
+  CHECK(host_link.state() == SessionState::Streaming);
+  const auto [peer_w, peer_h] = host_link.peer_max_resolution();
+  CHECK(peer_w == 2800U && peer_h == 1840U);
+
+  host_link.stop();
+  client_session.stop();
+}
+
 }  // namespace
 
 int main() {
@@ -5487,6 +5679,8 @@ int main() {
   test_usb2_auto_bitrate_and_vbv_cap();
   test_session_link_concurrent_close_and_color_ack_return();
   test_windows_extended_native_reconfigure_and_capture_frame_gate();
+  test_windows_resolution_reconfigure_guard_bounds_retries_and_resets();
+  test_windows_peer_max_resolution_selects_real_entry_by_area();
   if (failures != 0) {
     return 1;
   }

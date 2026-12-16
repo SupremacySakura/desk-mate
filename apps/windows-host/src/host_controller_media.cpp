@@ -89,6 +89,7 @@ void HostController::ensure_capture_for_channel(
         ch->capture_error = "当前宿主机没有可用的物理显示器，无法进入数位板模式。";
       }
       ch->capture_work_mode = work_mode;
+      ch->resolution_reconfigure_guard.on_mode_changed(work_mode);
     }
     ch->session->set_mirror_available(has_physical);
     if (target_w > 0 && target_h > 0) {
@@ -129,6 +130,8 @@ void HostController::ensure_capture_for_channel(
     runtime_latched = ch->runtime_main10_fallback_latched;
     prev_active_pf = ch->active_capture_pixel_format;
     cap_running_now = (ch->capture != nullptr);
+    ch->resolution_reconfigure_guard.on_current_resolution(
+        work_mode, profile->resolution.width, profile->resolution.height);
   }
   const bool negotiated_hevc =
       (profile->encoder == deskmate::protocol::VideoEncoder::Hevc);
@@ -330,17 +333,44 @@ void HostController::ensure_capture_for_channel(
     if (!sync_in.is_reconfiguring &&
         (profile->resolution.width != mirror_w ||
          profile->resolution.height != mirror_h)) {
-      if (ch->session->request_resolution_reconfigure(
-              mirror_w, mirror_h, profile->resolution.refresh_hz)) {
-        {
-          std::lock_guard wlock(ch->wake_mutex);
-          ch->wakeup = true;
+      bool allow_reconfigure = false;
+      {
+        std::lock_guard lock(mutex_);
+        allow_reconfigure = ch->resolution_reconfigure_guard.can_attempt(
+            work_mode, mirror_w, mirror_h);
+      }
+      if (allow_reconfigure) {
+        if (ch->session->request_resolution_reconfigure(
+                mirror_w, mirror_h, profile->resolution.refresh_hz)) {
+          {
+            std::lock_guard lock(mutex_);
+            ch->resolution_reconfigure_guard.record_attempt(
+                work_mode, mirror_w, mirror_h);
+            ch->retry_after = std::chrono::steady_clock::now() +
+                              std::chrono::milliseconds(500);
+            ch->retry_after_ns.store(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    ch->retry_after.time_since_epoch())
+                    .count(),
+                std::memory_order_release);
+          }
+          {
+            std::lock_guard wlock(ch->wake_mutex);
+            ch->wakeup = true;
+          }
+          wake_channel(ch);
+          append_log("[link " + std::to_string(ch->link_id) +
+                     "] 镜像模式协商等比输出分辨率 " +
+                     std::to_string(mirror_w) + "x" + std::to_string(mirror_h));
+          return;
         }
-        wake_channel(ch);
+      } else {
         append_log("[link " + std::to_string(ch->link_id) +
-                   "] 镜像模式协商等比输出分辨率 " +
-                   std::to_string(mirror_w) + "x" + std::to_string(mirror_h));
-        return;
+                   "] 镜像模式分辨率重协商未生效（目标 " +
+                   std::to_string(mirror_w) + "x" + std::to_string(mirror_h) +
+                   "），已按当前已协商分辨率 " +
+                   std::to_string(profile->resolution.width) + "x" +
+                   std::to_string(profile->resolution.height) + " 启动采集");
       }
     }
   } else {
@@ -359,18 +389,53 @@ void HostController::ensure_capture_for_channel(
             profile->resolution.width, profile->resolution.height,
             profile->resolution.refresh_hz, sync_in.is_reconfiguring);
         ext_target.has_value()) {
-      if (ch->session->request_resolution_reconfigure(
-              ext_target->width, ext_target->height, ext_target->refresh_hz)) {
-        {
-          std::lock_guard wlock(ch->wake_mutex);
-          ch->wakeup = true;
+      bool allow_reconfigure = false;
+      {
+        std::lock_guard lock(mutex_);
+        allow_reconfigure = ch->resolution_reconfigure_guard.can_attempt(
+            work_mode, ext_target->width, ext_target->height);
+      }
+      if (allow_reconfigure) {
+        if (ch->session->request_resolution_reconfigure(
+                ext_target->width, ext_target->height,
+                ext_target->refresh_hz)) {
+          {
+            std::lock_guard lock(mutex_);
+            ch->resolution_reconfigure_guard.record_attempt(
+                work_mode, ext_target->width, ext_target->height);
+            ch->retry_after = std::chrono::steady_clock::now() +
+                              std::chrono::milliseconds(500);
+            ch->retry_after_ns.store(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    ch->retry_after.time_since_epoch())
+                    .count(),
+                std::memory_order_release);
+          }
+          {
+            std::lock_guard wlock(ch->wake_mutex);
+            ch->wakeup = true;
+          }
+          wake_channel(ch);
+          append_log("[link " + std::to_string(ch->link_id) +
+                     "] 扩展模式恢复原生分辨率 " +
+                     std::to_string(ext_target->width) + "x" +
+                     std::to_string(ext_target->height));
+          return;
         }
-        wake_channel(ch);
+      } else {
+        {
+          std::lock_guard lock(mutex_);
+          ch->extended_native_width = profile->resolution.width;
+          ch->extended_native_height = profile->resolution.height;
+          ch->extended_native_refresh_hz = profile->resolution.refresh_hz;
+        }
         append_log("[link " + std::to_string(ch->link_id) +
-                   "] 扩展模式恢复原生分辨率 " +
+                   "] 扩展模式分辨率重协商未生效（目标 " +
                    std::to_string(ext_target->width) + "x" +
-                   std::to_string(ext_target->height));
-        return;
+                   std::to_string(ext_target->height) +
+                   "），已按当前已协商分辨率 " +
+                   std::to_string(profile->resolution.width) + "x" +
+                   std::to_string(profile->resolution.height) + " 启动采集");
       }
     } else if (!sync_in.is_reconfiguring && profile->resolution.width > 0 &&
                profile->resolution.height > 0) {

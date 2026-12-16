@@ -303,6 +303,32 @@ class LinkManager {
 
 [[nodiscard]] std::uint32_t random_nonzero_u32();
 
+[[nodiscard]] inline std::pair<std::uint16_t, std::uint16_t>
+select_peer_max_resolution(
+    const std::vector<deskmate::protocol::DisplayResolution>& resolutions,
+    std::uint16_t fallback_w = 0, std::uint16_t fallback_h = 0) noexcept {
+  std::uint16_t best_w = 0;
+  std::uint16_t best_h = 0;
+  std::uint64_t best_area = 0;
+  for (const auto& res : resolutions) {
+    if (res.width == 0 || res.height == 0) {
+      continue;
+    }
+    const std::uint64_t area =
+        static_cast<std::uint64_t>(res.width) *
+        static_cast<std::uint64_t>(res.height);
+    if (area > best_area) {
+      best_area = area;
+      best_w = res.width;
+      best_h = res.height;
+    }
+  }
+  if (best_w == 0 || best_h == 0) {
+    return {fallback_w, fallback_h};
+  }
+  return {best_w, best_h};
+}
+
 // Real libusb implementation used on Windows. Discovery is split from attach so
 // the AOA control handshake can be unit-tested with a fake backend.
 class AoaDiscovery {

@@ -190,6 +190,7 @@ class HostController {
     std::uint16_t extended_native_width{0};
     std::uint16_t extended_native_height{0};
     std::uint16_t extended_native_refresh_hz{0};
+    ResolutionReconfigureGuard resolution_reconfigure_guard;
     double capture_refresh_hz{0.0};
     std::string capture_error;
     std::string last_error;

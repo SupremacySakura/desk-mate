@@ -261,6 +261,71 @@ resolve_extended_native_reconfigure_target(
   return res;
 }
 
+struct ResolutionReconfigureGuard {
+  static constexpr std::uint8_t kMaxAttempts = 2;
+
+  deskmate::protocol::WorkMode last_mode{
+      deskmate::protocol::WorkMode::ExtendedDisplay};
+  std::uint16_t target_width{0};
+  std::uint16_t target_height{0};
+  std::uint8_t attempts{0};
+
+  void reset() noexcept {
+    last_mode = deskmate::protocol::WorkMode::ExtendedDisplay;
+    target_width = 0;
+    target_height = 0;
+    attempts = 0;
+  }
+
+  void on_mode_changed(deskmate::protocol::WorkMode mode) noexcept {
+    if (attempts > 0 && last_mode != mode) {
+      reset();
+    }
+    last_mode = mode;
+  }
+
+  void on_current_resolution(deskmate::protocol::WorkMode mode,
+                             std::uint16_t current_w,
+                             std::uint16_t current_h) noexcept {
+    if (attempts == 0) {
+      last_mode = mode;
+      return;
+    }
+    if (last_mode != mode ||
+        (target_width == current_w && target_height == current_h)) {
+      reset();
+      last_mode = mode;
+    }
+  }
+
+  [[nodiscard]] bool can_attempt(deskmate::protocol::WorkMode mode,
+                                 std::uint16_t desired_w,
+                                 std::uint16_t desired_h) const noexcept {
+    if (desired_w < 2 || desired_h < 2) {
+      return false;
+    }
+    if (attempts == 0 || last_mode != mode || target_width != desired_w ||
+        target_height != desired_h) {
+      return true;
+    }
+    return attempts < kMaxAttempts;
+  }
+
+  void record_attempt(deskmate::protocol::WorkMode mode,
+                      std::uint16_t desired_w,
+                      std::uint16_t desired_h) noexcept {
+    if (attempts == 0 || last_mode != mode || target_width != desired_w ||
+        target_height != desired_h) {
+      last_mode = mode;
+      target_width = desired_w;
+      target_height = desired_h;
+      attempts = 1;
+    } else if (attempts < kMaxAttempts) {
+      ++attempts;
+    }
+  }
+};
+
 [[nodiscard]] inline bool should_accept_capture_frame(
     deskmate::protocol::WorkMode session_work_mode,
     deskmate::protocol::WorkMode expected_work_mode, bool is_reconfiguring,
