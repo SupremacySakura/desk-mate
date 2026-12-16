@@ -581,9 +581,91 @@ std::vector<MicControlMessage> EndpointCore::take_mic_control_messages_impl() {
   return std::exchange(received_mic_controls_, {});
 }
 
+SessionCommandStatus EndpointCore::send_lan_video_config_impl(
+    const LanVideoConfigMessage& message, std::uint32_t config_id) {
+  if (is_terminal() || state_ != SessionState::Streaming ||
+      !negotiated_.has_value()) {
+    return SessionCommandStatus::InvalidState;
+  }
+  const auto body = encode_lan_video_config(message);
+  if (!body) {
+    return SessionCommandStatus::InvalidArgument;
+  }
+  queue_control(ControlOpcode::LanVideoConfig, 0, config_id, body.value(), 0);
+  return SessionCommandStatus::Ok;
+}
+
+void EndpointCore::handle_lan_video_config_impl(const Header& header,
+                                                const ControlMessage& message) {
+  if (header.video_stream_id != 0 || state_ != SessionState::Streaming ||
+      !negotiated_.has_value()) {
+    return;
+  }
+  const auto decoded = decode_lan_video_config(message.body);
+  if (!decoded) {
+    return;
+  }
+  LanVideoConfigMessage next = decoded.value();
+  next.flags = static_cast<std::uint8_t>(next.flags & ~kLanVideoConfigFlagAck);
+  if (!lan_video_config_.has_value() || !(*lan_video_config_ == next)) {
+    lan_video_config_ = next;
+    ++lan_video_config_revision_;
+  }
+  if (received_lan_video_configs_.size() >= kMaxQueuedV120ControlMessages) {
+    received_lan_video_configs_.erase(received_lan_video_configs_.begin());
+  }
+  received_lan_video_configs_.push_back(decoded.value());
+}
+
+std::vector<LanVideoConfigMessage>
+EndpointCore::take_lan_video_config_messages_impl() {
+  return std::exchange(received_lan_video_configs_, {});
+}
+
+SessionCommandStatus EndpointCore::send_lan_transport_feedback_impl(
+    const LanTransportFeedbackMessage& message, std::uint32_t config_id) {
+  if (is_terminal() || state_ != SessionState::Streaming ||
+      !negotiated_.has_value()) {
+    return SessionCommandStatus::InvalidState;
+  }
+  const auto body = encode_lan_transport_feedback(message);
+  if (!body) {
+    return SessionCommandStatus::InvalidArgument;
+  }
+  queue_control(ControlOpcode::LanTransportFeedback, 0, config_id, body.value(),
+                0);
+  return SessionCommandStatus::Ok;
+}
+
+void EndpointCore::handle_lan_transport_feedback_impl(
+    const Header& header, const ControlMessage& message) {
+  if (header.video_stream_id != 0 || state_ != SessionState::Streaming ||
+      !negotiated_.has_value()) {
+    return;
+  }
+  const auto decoded = decode_lan_transport_feedback(message.body);
+  if (!decoded) {
+    return;
+  }
+  last_lan_transport_feedback_ = decoded.value();
+  if (received_lan_transport_feedbacks_.size() >=
+      kMaxQueuedV120ControlMessages) {
+    received_lan_transport_feedbacks_.erase(
+        received_lan_transport_feedbacks_.begin());
+  }
+  received_lan_transport_feedbacks_.push_back(decoded.value());
+}
+
+std::vector<LanTransportFeedbackMessage>
+EndpointCore::take_lan_transport_feedback_messages_impl() {
+  return std::exchange(received_lan_transport_feedbacks_, {});
+}
+
 void EndpointCore::clear_v120_control_state() noexcept {
   received_color_profiles_.clear();
   received_mic_controls_.clear();
+  received_lan_video_configs_.clear();
+  received_lan_transport_feedbacks_.clear();
 }
 
 void EndpointCore::queue_audio_outbound(std::vector<std::uint8_t> bytes) {

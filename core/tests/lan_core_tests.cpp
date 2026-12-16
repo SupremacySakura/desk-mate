@@ -1,0 +1,1298 @@
+#include "deskmate/lan_crypto.hpp"
+#include "deskmate/lan_fec.hpp"
+#include "deskmate/lan_policy.hpp"
+#include "deskmate/lan_transport.hpp"
+#include "deskmate/lan_video.hpp"
+#include "deskmate/protocol.hpp"
+#include "deskmate/session.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <functional>
+#include <iostream>
+#include <random>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace {
+
+using namespace deskmate::lan;
+using namespace deskmate::protocol;
+
+int g_failures = 0;
+
+void fail_check(const char* expr, int line, const std::string& detail = {}) {
+  ++g_failures;
+  std::cerr << "[FAIL] line " << line << ": " << expr;
+  if (!detail.empty()) {
+    std::cerr << " (" << detail << ")";
+  }
+  std::cerr << "\n";
+}
+
+#define CHECK(expr)                          \
+  do {                                       \
+    if (!(expr)) {                           \
+      fail_check(#expr, __LINE__);           \
+    }                                        \
+  } while (false)
+
+#define CHECK_EQ(lhs, rhs)                                              \
+  do {                                                                  \
+    const auto _l = (lhs);                                              \
+    const auto _r = (rhs);                                              \
+    if (!(_l == _r)) {                                                  \
+      fail_check(#lhs " == " #rhs, __LINE__);                           \
+    }                                                                   \
+  } while (false)
+
+std::vector<std::uint8_t> from_hex(std::string_view hex) {
+  std::vector<std::uint8_t> out;
+  CHECK(hex_decode(hex, out));
+  return out;
+}
+
+template <std::size_t N>
+std::array<std::uint8_t, N> from_hex_arr(std::string_view hex) {
+  const auto v = from_hex(hex);
+  CHECK_EQ(v.size(), N);
+  std::array<std::uint8_t, N> out{};
+  if (v.size() == N) {
+    std::memcpy(out.data(), v.data(), N);
+  }
+  return out;
+}
+
+std::span<const std::uint8_t> as_bytes(std::string_view sv) {
+  return {reinterpret_cast<const std::uint8_t*>(sv.data()), sv.size()};
+}
+
+// In-memory duplex pipe with optional chunk limits and WouldBlock simulation.
+struct MemoryPipe {
+  std::deque<std::uint8_t> a_to_b;
+  std::deque<std::uint8_t> b_to_a;
+  std::size_t max_read_chunk{0};   // 0 = unlimited
+  std::size_t max_write_chunk{0};  // 0 = unlimited
+  bool closed{false};
+
+  class Endpoint final : public ByteIo {
+   public:
+    Endpoint(MemoryPipe& pipe, bool is_a) : pipe_(pipe), is_a_(is_a) {}
+
+    IoResult read(std::span<std::uint8_t> dst) override {
+      if (pipe_.closed) {
+        return {IoStatus::Closed, 0};
+      }
+      auto& q = is_a_ ? pipe_.b_to_a : pipe_.a_to_b;
+      if (q.empty()) {
+        return {IoStatus::WouldBlock, 0};
+      }
+      std::size_t n = std::min(dst.size(), q.size());
+      if (pipe_.max_read_chunk > 0) {
+        n = std::min(n, pipe_.max_read_chunk);
+      }
+      for (std::size_t i = 0; i < n; ++i) {
+        dst[i] = q.front();
+        q.pop_front();
+      }
+      return {IoStatus::Ok, n};
+    }
+
+    IoResult write(std::span<const std::uint8_t> src) override {
+      if (pipe_.closed) {
+        return {IoStatus::Closed, 0};
+      }
+      if (src.empty()) {
+        return {IoStatus::Ok, 0};
+      }
+      auto& q = is_a_ ? pipe_.a_to_b : pipe_.b_to_a;
+      std::size_t n = src.size();
+      if (pipe_.max_write_chunk > 0) {
+        n = std::min(n, pipe_.max_write_chunk);
+      }
+      for (std::size_t i = 0; i < n; ++i) {
+        q.push_back(src[i]);
+      }
+      return {IoStatus::Ok, n};
+    }
+
+    void cancel() override {}
+
+   private:
+    MemoryPipe& pipe_;
+    bool is_a_;
+  };
+
+  Endpoint end_a() { return Endpoint(*this, true); }
+  Endpoint end_b() { return Endpoint(*this, false); }
+};
+
+class ManualClock final : public MonotonicClock {
+ public:
+  std::uint64_t now_ns() const noexcept override { return now_ns_; }
+  void advance_ns(std::uint64_t delta) { now_ns_ += delta; }
+  void advance_ms(std::uint64_t ms) { now_ns_ += ms * 1'000'000ULL; }
+
+ private:
+  std::uint64_t now_ns_{1'000'000'000ULL};
+};
+
+// ============================================================================
+// 1. Cryptography RFC Official Test Vectors
+// ============================================================================
+
+void test_sha_hmac_hkdf_pbkdf2() {
+  // SHA-256("abc")
+  const auto h_abc = sha256(as_bytes("abc"));
+  CHECK_EQ(hex_encode(h_abc),
+           "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+  // SHA-256("")
+  const auto h_empty = sha256({});
+  CHECK_EQ(hex_encode(h_empty),
+           "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+
+  // SHA-512("abc")
+  const auto h512 = sha512(as_bytes("abc"));
+  CHECK_EQ(hex_encode(h512),
+           "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a"
+           "2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f");
+
+  // RFC 4231 Test Case 2: HMAC-SHA256("Jefe", "what do ya want for nothing?")
+  const auto mac =
+      hmac_sha256(as_bytes("Jefe"), as_bytes("what do ya want for nothing?"));
+  CHECK_EQ(hex_encode(mac),
+           "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843");
+
+  // RFC 5869 Appendix A.1 Test Case 1
+  const auto ikm = from_hex("0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b");
+  const auto salt = from_hex("000102030405060708090a0b0c");
+  const auto info = from_hex("f0f1f2f3f4f5f6f7f8f9");
+  const auto prk = hkdf_sha256_extract(salt, ikm);
+  CHECK_EQ(hex_encode(prk),
+           "077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5");
+  std::array<std::uint8_t, 42> okm{};
+  CHECK(hkdf_sha256_expand(prk, info, okm));
+  CHECK_EQ(hex_encode(okm),
+           "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf"
+           "34007208d5b887185865");
+
+  // PBKDF2-HMAC-SHA256("password", "salt", 1, 32)
+  std::array<std::uint8_t, 32> dk{};
+  CHECK(pbkdf2_hmac_sha256(as_bytes("password"), as_bytes("salt"), 1, dk));
+  CHECK_EQ(hex_encode(dk),
+           "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b");
+
+  // PBKDF2-HMAC-SHA256("password", "salt", 2, 32)
+  CHECK(pbkdf2_hmac_sha256(as_bytes("password"), as_bytes("salt"), 2, dk));
+  CHECK_EQ(hex_encode(dk),
+           "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43");
+}
+
+void test_chacha20_poly1305_rfc8439() {
+  // RFC 8439 Section 2.8.2 official AEAD test vector.
+  const auto key = from_hex_arr<32>(
+      "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f");
+  const auto nonce = from_hex_arr<12>("070000004041424344454647");
+  const auto aad = from_hex("50515253c0c1c2c3c4c5c6c7");
+  const std::string_view pt_str =
+      "Ladies and Gentlemen of the class of '99: If I could offer you only one "
+      "tip for the future, sunscreen would be it.";
+  const auto pt = as_bytes(pt_str);
+
+  std::vector<std::uint8_t> ct(pt.size());
+  std::array<std::uint8_t, 16> tag{};
+  aead_seal(key, nonce, aad, pt, ct, tag);
+
+  const std::string expected_ct =
+      "d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d6"
+      "3dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b36"
+      "92ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc"
+      "3ff4def08e4b7a9de576d26586cec64b6116";
+  const std::string expected_tag = "1ae10b594f09e26a7e902ecbd0600691";
+
+  CHECK_EQ(hex_encode(ct), expected_ct);
+  CHECK_EQ(hex_encode(tag), expected_tag);
+
+  // Decrypt happy path.
+  std::vector<std::uint8_t> dec(ct.size(), 0xAA);
+  CHECK(aead_open(key, nonce, aad, ct, tag, dec));
+  CHECK(std::equal(dec.begin(), dec.end(), pt.begin(), pt.end()));
+
+  // Tamper ciphertext -> must fail and zero plaintext buffer.
+  auto bad_ct = ct;
+  bad_ct[10] ^= 0x01;
+  std::fill(dec.begin(), dec.end(), 0xCC);
+  CHECK(!aead_open(key, nonce, aad, bad_ct, tag, dec));
+  for (std::uint8_t b : dec) {
+    CHECK_EQ(b, 0U);
+  }
+
+  // Tamper tag -> must fail.
+  auto bad_tag = tag;
+  bad_tag[15] ^= 0x80;
+  CHECK(!aead_open(key, nonce, aad, ct, bad_tag, dec));
+
+  // Tamper AAD -> must fail.
+  auto bad_aad = aad;
+  bad_aad[0] ^= 0x01;
+  CHECK(!aead_open(key, nonce, bad_aad, ct, tag, dec));
+}
+
+void test_x25519_rfc7748() {
+  // RFC 7748 Section 6.1 official Diffie-Hellman test vector.
+  const auto alice_priv = from_hex_arr<32>(
+      "77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a");
+  const auto expected_alice_pub =
+      "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a";
+  const auto bob_priv = from_hex_arr<32>(
+      "5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb");
+  const auto expected_bob_pub =
+      "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f";
+  const auto expected_shared =
+      "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742";
+
+  std::array<std::uint8_t, 32> alice_pub{};
+  std::array<std::uint8_t, 32> bob_pub{};
+  x25519_public_key(alice_priv, alice_pub);
+  x25519_public_key(bob_priv, bob_pub);
+  CHECK_EQ(hex_encode(alice_pub), expected_alice_pub);
+  CHECK_EQ(hex_encode(bob_pub), expected_bob_pub);
+
+  std::array<std::uint8_t, 32> s1{};
+  std::array<std::uint8_t, 32> s2{};
+  CHECK(x25519(alice_priv, bob_pub, s1));
+  CHECK(x25519(bob_priv, alice_pub, s2));
+  CHECK_EQ(hex_encode(s1), expected_shared);
+  CHECK_EQ(hex_encode(s2), expected_shared);
+
+  // Low-order all-zero peer key must be rejected.
+  std::array<std::uint8_t, 32> zero_pub{};
+  std::array<std::uint8_t, 32> s_zero{};
+  CHECK(!x25519(alice_priv, zero_pub, s_zero));
+}
+
+void test_ed25519_rfc8032() {
+  // RFC 8032 Section 7.1 TEST 1 (empty message).
+  const auto seed1 = from_hex_arr<32>(
+      "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60");
+  const std::string expected_pub1 =
+      "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
+  const std::string expected_sig1 =
+      "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155"
+      "5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b";
+
+  std::array<std::uint8_t, 32> pub1{};
+  ed25519_derive_public_key(seed1, pub1);
+  CHECK_EQ(hex_encode(pub1), expected_pub1);
+
+  std::array<std::uint8_t, 64> sig1{};
+  ed25519_sign(seed1, pub1, {}, sig1);
+  CHECK_EQ(hex_encode(sig1), expected_sig1);
+  CHECK(ed25519_verify(pub1, {}, sig1));
+
+  // RFC 8032 Section 7.1 TEST 2 (1-byte message 0x72).
+  const auto seed2 = from_hex_arr<32>(
+      "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb");
+  const std::string expected_pub2 =
+      "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c";
+  const std::string expected_sig2 =
+      "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da"
+      "085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00";
+
+  std::array<std::uint8_t, 32> pub2{};
+  ed25519_derive_public_key(seed2, pub2);
+  CHECK_EQ(hex_encode(pub2), expected_pub2);
+
+  const std::array<std::uint8_t, 1> msg2{0x72};
+  std::array<std::uint8_t, 64> sig2{};
+  ed25519_sign(seed2, pub2, msg2, sig2);
+  CHECK_EQ(hex_encode(sig2), expected_sig2);
+  CHECK(ed25519_verify(pub2, msg2, sig2));
+
+  // Tampered signature / message must fail.
+  auto bad_sig = sig2;
+  bad_sig[0] ^= 0x01;
+  CHECK(!ed25519_verify(pub2, msg2, bad_sig));
+  const std::array<std::uint8_t, 1> wrong_msg{0x73};
+  CHECK(!ed25519_verify(pub2, wrong_msg, sig2));
+
+  // Non-canonical S >= L (top bit set) must be rejected.
+  auto non_canon = sig2;
+  non_canon[63] |= 0x80;
+  CHECK(!ed25519_verify(pub2, msg2, non_canon));
+
+  // Fingerprint is 16 lowercase hex chars.
+  const std::string fp = compute_device_fingerprint(pub1);
+  CHECK_EQ(fp.size(), 16U);
+  for (char c : fp) {
+    CHECK((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'));
+  }
+}
+
+// ============================================================================
+// 2. Private-LAN Address Whitelist & Offline QR Pairing URI
+// ============================================================================
+
+void test_lan_policy_and_qr_uri() {
+  ValidatedLanAddress parsed{};
+
+  // Allowed IPv4 private ranges.
+  CHECK_EQ(validate_lan_address("10.0.0.1", false, &parsed), LanPolicyError::Ok);
+  CHECK_EQ(parsed.family, LanAddressFamily::IPv4);
+  CHECK_EQ(validate_lan_address("172.16.0.1", false), LanPolicyError::Ok);
+  CHECK_EQ(validate_lan_address("172.31.255.254", false), LanPolicyError::Ok);
+  CHECK_EQ(validate_lan_address("192.168.1.100", false), LanPolicyError::Ok);
+  CHECK_EQ(validate_lan_address("169.254.10.20", false), LanPolicyError::Ok);
+  CHECK_EQ(validate_lan_address("100.64.0.1", false), LanPolicyError::Ok);
+  CHECK_EQ(validate_lan_address("100.127.255.254", false), LanPolicyError::Ok);
+
+  // Loopback gated by allow_loopback.
+  CHECK_EQ(validate_lan_address("127.0.0.1", false),
+           LanPolicyError::PublicAddressForbidden);
+  CHECK_EQ(validate_lan_address("127.0.0.1", true, &parsed), LanPolicyError::Ok);
+  CHECK(parsed.is_loopback);
+
+  // Allowed IPv6 private ranges (ULA, Link-Local with zone, IPv4-mapped private).
+  CHECK_EQ(validate_lan_address("fc00::1", false), LanPolicyError::Ok);
+  CHECK_EQ(validate_lan_address("fd12:3456:789a::42", false), LanPolicyError::Ok);
+  CHECK_EQ(validate_lan_address("fe80::1%en0", false, &parsed),
+           LanPolicyError::Ok);
+  CHECK_EQ(parsed.zone_id, "en0");
+  CHECK_EQ(validate_lan_address("::ffff:192.168.1.5", false), LanPolicyError::Ok);
+  CHECK_EQ(validate_lan_address("::1", false),
+           LanPolicyError::PublicAddressForbidden);
+  CHECK_EQ(validate_lan_address("::1", true), LanPolicyError::Ok);
+
+  // Forbidden public / unspecified / multicast / broadcast / IPv4-mapped public.
+  CHECK_EQ(validate_lan_address("8.8.8.8", false),
+           LanPolicyError::PublicAddressForbidden);
+  CHECK_EQ(validate_lan_address("1.1.1.1", true),
+           LanPolicyError::PublicAddressForbidden);
+  CHECK_EQ(validate_lan_address("172.15.255.255", false),
+           LanPolicyError::PublicAddressForbidden);
+  CHECK_EQ(validate_lan_address("172.32.0.1", false),
+           LanPolicyError::PublicAddressForbidden);
+  CHECK_EQ(validate_lan_address("100.63.255.255", false),
+           LanPolicyError::PublicAddressForbidden);
+  CHECK_EQ(validate_lan_address("100.128.0.1", false),
+           LanPolicyError::PublicAddressForbidden);
+  CHECK_EQ(validate_lan_address("0.0.0.0", true),
+           LanPolicyError::PublicAddressForbidden);
+  CHECK_EQ(validate_lan_address("255.255.255.255", true),
+           LanPolicyError::PublicAddressForbidden);
+  CHECK_EQ(validate_lan_address("224.0.0.1", true),
+           LanPolicyError::PublicAddressForbidden);
+  CHECK_EQ(validate_lan_address("::", true),
+           LanPolicyError::PublicAddressForbidden);
+  CHECK_EQ(validate_lan_address("2001:4860:4860::8888", true),
+           LanPolicyError::PublicAddressForbidden);
+  CHECK_EQ(validate_lan_address("ff02::1", true),
+           LanPolicyError::PublicAddressForbidden);
+  CHECK_EQ(validate_lan_address("::ffff:8.8.8.8", true),
+           LanPolicyError::PublicAddressForbidden);
+
+  // Invalid syntax / hostnames / leading zeros.
+  CHECK_EQ(validate_lan_address("example.com", true),
+           LanPolicyError::InvalidAddress);
+  CHECK_EQ(validate_lan_address("192.168.01.1", true),
+           LanPolicyError::InvalidAddress);
+  CHECK_EQ(validate_lan_address("256.0.0.1", true),
+           LanPolicyError::InvalidAddress);
+  CHECK_EQ(validate_lan_address("", true), LanPolicyError::InvalidAddress);
+  CHECK_EQ(validate_lan_address("192.168.1.1:19820", true),
+           LanPolicyError::InvalidAddress);
+
+  // Offline QR URI roundtrip (including UTF-8 + spaces).
+  LanPairingEndpoint ep;
+  ep.ip = "192.168.50.12";
+  ep.port = 19820;
+  ep.fingerprint_hex = "0123456789abcdef";
+  ep.token = from_hex_arr<16>("00112233445566778899aabbccddeeff");
+  ep.name = "MacBook Air 桌伴";
+
+  const std::string uri = encode_pairing_uri(ep);
+  CHECK(!uri.empty());
+  CHECK(uri.find("deskmate://pair?v=2&ip=192.168.50.12&port=19820") == 0);
+
+  LanPairingEndpoint decoded;
+  CHECK_EQ(parse_pairing_uri(uri, decoded), LanPolicyError::Ok);
+  CHECK(decoded == ep);
+
+  // Reject public IP in QR URI.
+  const std::string bad_public_uri =
+      "deskmate://pair?v=2&ip=8.8.8.8&port=19820&fp=0123456789abcdef"
+      "&tok=00112233445566778899aabbccddeeff&name=Evil";
+  CHECK_EQ(parse_pairing_uri(bad_public_uri, decoded),
+           LanPolicyError::PublicAddressForbidden);
+
+  // Reject IPv4-mapped public IP in QR URI.
+  const std::string bad_mapped_uri =
+      "deskmate://pair?v=2&ip=::ffff:8.8.8.8&port=19820&fp=0123456789abcdef"
+      "&tok=00112233445566778899aabbccddeeff&name=Evil";
+  CHECK_EQ(parse_pairing_uri(bad_mapped_uri, decoded),
+           LanPolicyError::PublicAddressForbidden);
+
+  // Reject wrong version / port / token length.
+  CHECK_EQ(parse_pairing_uri(
+               "deskmate://pair?v=1&ip=192.168.1.2&port=19820&fp=0123456789abcdef"
+               "&tok=00112233445566778899aabbccddeeff&name=X",
+               decoded),
+           LanPolicyError::InvalidPairingUri);
+  CHECK_EQ(parse_pairing_uri(
+               "deskmate://pair?v=2&ip=192.168.1.2&port=0&fp=0123456789abcdef"
+               "&tok=00112233445566778899aabbccddeeff&name=X",
+               decoded),
+           LanPolicyError::InvalidPort);
+}
+
+// ============================================================================
+// 3. Handshake, PinAttemptGuard, EncryptedByteIo & HostSession/DeviceSession
+// ============================================================================
+
+struct KeyBundle {
+  std::array<std::uint8_t, 32> ed_seed{};
+  std::array<std::uint8_t, 32> ed_pub{};
+  std::array<std::uint8_t, 32> x_priv{};
+  std::array<std::uint8_t, 32> nonce{};
+};
+
+KeyBundle make_keys(std::uint8_t seed_byte) {
+  KeyBundle kb{};
+  for (std::size_t i = 0; i < 32; ++i) {
+    kb.ed_seed[i] = static_cast<std::uint8_t>(seed_byte + i);
+    kb.x_priv[i] = static_cast<std::uint8_t>(seed_byte + 0x40 + i);
+    kb.nonce[i] = static_cast<std::uint8_t>(seed_byte + 0x80 + i);
+  }
+  ed25519_derive_public_key(kb.ed_seed, kb.ed_pub);
+  return kb;
+}
+
+void pump_handshakes(LanHandshake& a, LanHandshake& b, int max_steps = 64) {
+  for (int i = 0; i < max_steps; ++i) {
+    a.pump();
+    b.pump();
+    if ((a.state() == LanHandshakeState::Completed ||
+         a.state() == LanHandshakeState::Failed) &&
+        (b.state() == LanHandshakeState::Completed ||
+         b.state() == LanHandshakeState::Failed)) {
+      break;
+    }
+  }
+}
+
+void test_handshake_and_pin_guard() {
+  const auto host_kb = make_keys(0x11);
+  const auto dev_kb = make_keys(0x55);
+
+  // Mode A: 6-digit PIN pairing (small PBKDF2 iterations for fast unit test).
+  {
+    MemoryPipe pipe;
+    pipe.max_read_chunk = 19;  // force fragmented WouldBlock handling
+    pipe.max_write_chunk = 23;
+    auto io_h = pipe.end_a();
+    auto io_d = pipe.end_b();
+
+    LanHandshakeConfig hc;
+    hc.role = LanHandshakeRole::Host;
+    hc.mode = LanHandshakeMode::FirstPairPin;
+    hc.ed25519_seed = host_kb.ed_seed;
+    hc.ed25519_public = host_kb.ed_pub;
+    hc.ephemeral_x25519_private = host_kb.x_priv;
+    hc.random_nonce = host_kb.nonce;
+    hc.device_name = "MyMac";
+    hc.platform = ClientPlatform::MacOS;
+    hc.pin = "482913";
+    hc.pbkdf2_iterations = 1000;
+
+    LanHandshakeConfig dc;
+    dc.role = LanHandshakeRole::Device;
+    dc.mode = LanHandshakeMode::FirstPairPin;
+    dc.ed25519_seed = dev_kb.ed_seed;
+    dc.ed25519_public = dev_kb.ed_pub;
+    dc.ephemeral_x25519_private = dev_kb.x_priv;
+    dc.random_nonce = dev_kb.nonce;
+    dc.device_name = "MatePad";
+    dc.platform = ClientPlatform::HarmonyOS;
+    dc.pin = "482913";
+    dc.pbkdf2_iterations = 1000;
+
+    LanHandshake h(io_h, hc);
+    LanHandshake d(io_d, dc);
+    h.start();
+    d.start();
+    pump_handshakes(h, d);
+
+    CHECK_EQ(h.state(), LanHandshakeState::Completed);
+    CHECK_EQ(d.state(), LanHandshakeState::Completed);
+    CHECK(h.session_keys().has_value());
+    CHECK(d.session_keys().has_value());
+    CHECK(h.session_keys()->k_tcp_h2c == d.session_keys()->k_tcp_h2c);
+    CHECK(h.session_keys()->k_tcp_c2h == d.session_keys()->k_tcp_c2h);
+    CHECK(h.session_keys()->k_udp_video == d.session_keys()->k_udp_video);
+    CHECK_EQ(h.session_keys()->session_nonce, d.session_keys()->session_nonce);
+    CHECK(h.session_keys()->session_nonce != 0);
+    CHECK_EQ(h.session_keys()->peer.device_name, "MatePad");
+    CHECK_EQ(h.session_keys()->peer.platform, ClientPlatform::HarmonyOS);
+    CHECK_EQ(d.session_keys()->peer.device_name, "MyMac");
+    CHECK_EQ(d.session_keys()->peer.platform, ClientPlatform::MacOS);
+  }
+
+  // Mode A: QR 128-bit token pairing.
+  {
+    MemoryPipe pipe;
+    auto io_h = pipe.end_a();
+    auto io_d = pipe.end_b();
+    const auto qr_tok = from_hex_arr<16>("a1b2c3d4e5f60718293a4b5c6d7e8f90");
+
+    LanHandshakeConfig hc;
+    hc.role = LanHandshakeRole::Host;
+    hc.mode = LanHandshakeMode::FirstPairQr;
+    hc.ed25519_seed = host_kb.ed_seed;
+    hc.ed25519_public = host_kb.ed_pub;
+    hc.ephemeral_x25519_private = host_kb.x_priv;
+    hc.random_nonce = host_kb.nonce;
+    hc.device_name = "HostWin";
+    hc.platform = ClientPlatform::Windows;
+    hc.qr_token = qr_tok;
+
+    LanHandshakeConfig dc;
+    dc.role = LanHandshakeRole::Device;
+    dc.mode = LanHandshakeMode::FirstPairQr;
+    dc.ed25519_seed = dev_kb.ed_seed;
+    dc.ed25519_public = dev_kb.ed_pub;
+    dc.ephemeral_x25519_private = dev_kb.x_priv;
+    dc.random_nonce = dev_kb.nonce;
+    dc.device_name = "PixelTab";
+    dc.platform = ClientPlatform::Android;
+    dc.qr_token = qr_tok;
+
+    LanHandshake h(io_h, hc);
+    LanHandshake d(io_d, dc);
+    h.start();
+    d.start();
+    pump_handshakes(h, d);
+
+    CHECK_EQ(h.state(), LanHandshakeState::Completed);
+    CHECK_EQ(d.state(), LanHandshakeState::Completed);
+    CHECK(h.session_keys()->k_udp_video == d.session_keys()->k_udp_video);
+  }
+
+  // PinAttemptGuard: 5 consecutive wrong PIN attempts -> PIN invalidated + 30s lockout.
+  {
+    ManualClock clock;
+    PinAttemptGuard guard(clock);
+
+    for (int attempt = 0; attempt < 5; ++attempt) {
+      CHECK(guard.can_attempt());
+      MemoryPipe pipe;
+      auto io_h = pipe.end_a();
+      auto io_d = pipe.end_b();
+
+      LanHandshakeConfig hc;
+      hc.role = LanHandshakeRole::Host;
+      hc.mode = LanHandshakeMode::FirstPairPin;
+      hc.ed25519_seed = host_kb.ed_seed;
+      hc.ed25519_public = host_kb.ed_pub;
+      hc.ephemeral_x25519_private = host_kb.x_priv;
+      hc.random_nonce = host_kb.nonce;
+      hc.pin = "123456";
+      hc.pbkdf2_iterations = 100;
+      hc.pin_guard = &guard;
+
+      LanHandshakeConfig dc = hc;
+      dc.role = LanHandshakeRole::Device;
+      dc.ed25519_seed = dev_kb.ed_seed;
+      dc.ed25519_public = dev_kb.ed_pub;
+      dc.ephemeral_x25519_private = dev_kb.x_priv;
+      dc.random_nonce = dev_kb.nonce;
+      dc.pin = "000000";  // wrong PIN
+      dc.pin_guard = nullptr;
+
+      LanHandshake h(io_h, hc);
+      LanHandshake d(io_d, dc);
+      h.start();
+      d.start();
+      pump_handshakes(h, d);
+      CHECK_EQ(h.state(), LanHandshakeState::Failed);
+      CHECK_EQ(h.error(), LanHandshakeError::AuthenticationFailed);
+    }
+
+    CHECK(guard.is_locked_out());
+    CHECK(guard.pin_invalidated());
+    CHECK(!guard.can_attempt());
+    clock.advance_ms(29'000);
+    CHECK(guard.is_locked_out());
+    CHECK(!guard.can_attempt());
+
+    // 6th attempt during cooldown fails immediately with PinLockedOut.
+    {
+      MemoryPipe pipe;
+      auto io_h = pipe.end_a();
+      LanHandshakeConfig hc;
+      hc.role = LanHandshakeRole::Host;
+      hc.mode = LanHandshakeMode::FirstPairPin;
+      hc.ed25519_seed = host_kb.ed_seed;
+      hc.ed25519_public = host_kb.ed_pub;
+      hc.ephemeral_x25519_private = host_kb.x_priv;
+      hc.random_nonce = host_kb.nonce;
+      hc.pin = "123456";
+      hc.pbkdf2_iterations = 100;
+      hc.pin_guard = &guard;
+      LanHandshake h(io_h, hc);
+      h.start();
+      CHECK_EQ(h.state(), LanHandshakeState::Failed);
+      CHECK_EQ(h.error(), LanHandshakeError::PinLockedOut);
+    }
+
+    clock.advance_ms(1'500);
+    CHECK(!guard.is_locked_out());
+    // Still requires resetting for a new PIN.
+    CHECK(!guard.can_attempt());
+    guard.reset_for_new_pin();
+    CHECK(guard.can_attempt());
+  }
+
+  // Mode B: TrustedReconnect 1-RTT + untrusted peer rejection.
+  {
+    MemoryPipe pipe;
+    auto io_h = pipe.end_a();
+    auto io_d = pipe.end_b();
+
+    LanHandshakeConfig hc;
+    hc.role = LanHandshakeRole::Host;
+    hc.mode = LanHandshakeMode::TrustedReconnect;
+    hc.ed25519_seed = host_kb.ed_seed;
+    hc.ed25519_public = host_kb.ed_pub;
+    hc.ephemeral_x25519_private = host_kb.x_priv;
+    hc.random_nonce = host_kb.nonce;
+    hc.device_name = "MyMac";
+    hc.platform = ClientPlatform::MacOS;
+    hc.trust_verifier =
+        [&](std::span<const std::uint8_t, kEd25519PublicKeySize> pub) {
+          return std::equal(pub.begin(), pub.end(), dev_kb.ed_pub.begin());
+        };
+
+    LanHandshakeConfig dc;
+    dc.role = LanHandshakeRole::Device;
+    dc.mode = LanHandshakeMode::TrustedReconnect;
+    dc.ed25519_seed = dev_kb.ed_seed;
+    dc.ed25519_public = dev_kb.ed_pub;
+    dc.ephemeral_x25519_private = dev_kb.x_priv;
+    dc.random_nonce = dev_kb.nonce;
+    dc.device_name = "MatePad";
+    dc.platform = ClientPlatform::HarmonyOS;
+    dc.trust_verifier =
+        [&](std::span<const std::uint8_t, kEd25519PublicKeySize> pub) {
+          return std::equal(pub.begin(), pub.end(), host_kb.ed_pub.begin());
+        };
+
+    LanHandshake h(io_h, hc);
+    LanHandshake d(io_d, dc);
+    h.start();
+    d.start();
+    pump_handshakes(h, d);
+    CHECK_EQ(h.state(), LanHandshakeState::Completed);
+    CHECK_EQ(d.state(), LanHandshakeState::Completed);
+    CHECK(h.session_keys()->k_tcp_h2c == d.session_keys()->k_tcp_h2c);
+    CHECK(h.session_keys()->k_tcp_c2h == d.session_keys()->k_tcp_c2h);
+    CHECK(h.session_keys()->k_udp_video == d.session_keys()->k_udp_video);
+
+    // Untrusted peer must be rejected.
+    MemoryPipe pipe2;
+    auto io_h2 = pipe2.end_a();
+    auto io_d2 = pipe2.end_b();
+    hc.trust_verifier =
+        [](std::span<const std::uint8_t, kEd25519PublicKeySize>) {
+          return false;
+        };
+    LanHandshake h2(io_h2, hc);
+    LanHandshake d2(io_d2, dc);
+    h2.start();
+    d2.start();
+    pump_handshakes(h2, d2);
+    CHECK_EQ(h2.state(), LanHandshakeState::Failed);
+    CHECK_EQ(h2.error(), LanHandshakeError::UntrustedPeer);
+  }
+}
+
+void test_encrypted_byte_io_and_full_session() {
+  // 1) Tamper & replay detection on EncryptedByteIo.
+  {
+    MemoryPipe pipe;
+    auto raw_a = pipe.end_a();
+    auto raw_b = pipe.end_b();
+
+    std::array<std::uint8_t, 32> k1{};
+    std::array<std::uint8_t, 32> k2{};
+    k1.fill(0x31);
+    k2.fill(0x62);
+
+    EncryptedByteIo enc_a(raw_a, k1, k2, 0x12345678U);
+    EncryptedByteIo enc_b(raw_b, k2, k1, 0x12345678U);
+
+    const auto msg = as_bytes("hello encrypted world");
+    const auto wr = enc_a.write(msg);
+    CHECK_EQ(wr.status, IoStatus::Ok);
+    CHECK_EQ(wr.bytes, msg.size());
+
+    // Flip 1 bit in ciphertext on the wire.
+    CHECK(pipe.a_to_b.size() > 20);
+    pipe.a_to_b[pipe.a_to_b.size() - 1] ^= 0x01;
+
+    std::array<std::uint8_t, 64> buf{};
+    const auto rd = enc_b.read(buf);
+    CHECK_EQ(rd.status, IoStatus::Error);
+    CHECK(enc_b.failed());
+    // Subsequent calls remain locked in error state.
+    CHECK_EQ(enc_b.read(buf).status, IoStatus::Error);
+  }
+
+  // 2) Full HostSession <-> DeviceSession over paired EncryptedByteIo with
+  //    fragmented reads/writes and WouldBlock.
+  {
+    const auto host_kb = make_keys(0x22);
+    const auto dev_kb = make_keys(0x77);
+    MemoryPipe pipe;
+    pipe.max_read_chunk = 37;
+    pipe.max_write_chunk = 29;
+    auto raw_h = pipe.end_a();
+    auto raw_d = pipe.end_b();
+
+    // First run 1-RTT handshake to derive real session keys.
+    LanHandshakeConfig hc;
+    hc.role = LanHandshakeRole::Host;
+    hc.mode = LanHandshakeMode::TrustedReconnect;
+    hc.ed25519_seed = host_kb.ed_seed;
+    hc.ed25519_public = host_kb.ed_pub;
+    hc.ephemeral_x25519_private = host_kb.x_priv;
+    hc.random_nonce = host_kb.nonce;
+    hc.trust_verifier =
+        [&](std::span<const std::uint8_t, kEd25519PublicKeySize> pub) {
+          return std::equal(pub.begin(), pub.end(), dev_kb.ed_pub.begin());
+        };
+    LanHandshakeConfig dc = hc;
+    dc.role = LanHandshakeRole::Device;
+    dc.ed25519_seed = dev_kb.ed_seed;
+    dc.ed25519_public = dev_kb.ed_pub;
+    dc.ephemeral_x25519_private = dev_kb.x_priv;
+    dc.random_nonce = dev_kb.nonce;
+    dc.trust_verifier =
+        [&](std::span<const std::uint8_t, kEd25519PublicKeySize> pub) {
+          return std::equal(pub.begin(), pub.end(), host_kb.ed_pub.begin());
+        };
+
+    LanHandshake hh(raw_h, hc);
+    LanHandshake dh(raw_d, dc);
+    hh.start();
+    dh.start();
+    pump_handshakes(hh, dh);
+    CHECK_EQ(hh.state(), LanHandshakeState::Completed);
+    CHECK_EQ(dh.state(), LanHandshakeState::Completed);
+
+    const auto& keys = *hh.session_keys();
+    EncryptedByteIo enc_h(raw_h, keys.k_tcp_h2c, keys.k_tcp_c2h,
+                          keys.session_nonce);
+    EncryptedByteIo enc_d(raw_d, keys.k_tcp_c2h, keys.k_tcp_h2c,
+                          keys.session_nonce);
+
+    ManualClock clock;
+    CapabilitySet caps;
+    caps.encoders = {VideoEncoder::H264};
+    caps.pixel_formats = {PixelFormat::Nv12};
+    caps.resolutions = {DisplayResolution{1920, 1080, 60}};
+
+    HostSessionConfig hcfg;
+    hcfg.capabilities = caps;
+    hcfg.video_stream_id = 7;
+    hcfg.host_capabilities.host_os = HostOs::MacOS;
+    hcfg.host_capabilities.input_capabilities =
+        kInputCapClipboardSync | kInputCapLanUdpFec;
+
+    DeviceSessionConfig dcfg;
+    dcfg.session_nonce = keys.session_nonce;
+    dcfg.capabilities = caps;
+    dcfg.client_platform = ClientPlatform::HarmonyOS;
+
+    HostSession host(enc_h, clock, hcfg);
+    DeviceSession device(enc_d, clock, dcfg);
+    host.start();
+    device.start();
+
+    auto pump_both = [&](int steps = 128) {
+      for (int i = 0; i < steps; ++i) {
+        host.pump();
+        (void)enc_h.flush_tx();
+        device.pump();
+        (void)enc_d.flush_tx();
+      }
+    };
+
+    pump_both(200);
+    CHECK_EQ(host.state(), SessionState::Streaming);
+    CHECK_EQ(device.state(), SessionState::AwaitingFirstIdr);
+    CHECK((device.host_capabilities().input_capabilities & kInputCapLanUdpFec) !=
+          0);
+
+    // Send first IDR video frame + audio frame from Host -> Device.
+    std::vector<std::uint8_t> idr(1024, 0x5A);
+    CHECK_EQ(host.send_video_frame(idr, 1000, true), VideoSendStatus::Sent);
+
+    AudioFrame audio;
+    audio.codec = AudioCodec::PcmS16Le;
+    audio.sample_rate_hz = 48000;
+    audio.channels = 2;
+    audio.data.assign(480 * 4, 0x12);
+    CHECK_EQ(host.send_audio_frame(audio, 2000), AudioSendStatus::Sent);
+
+    pump_both(300);
+    CHECK_EQ(device.state(), SessionState::Streaming);
+    const auto vframes = device.take_video_frames();
+    CHECK_EQ(vframes.size(), 1U);
+    CHECK_EQ(vframes[0].payload.size(), idr.size());
+    const auto aframes = device.take_audio_frames();
+    CHECK_EQ(aframes.size(), 1U);
+
+    // Send InputEvent + 0x1B LanVideoConfig + 0x1C LanTransportFeedback.
+    InputEvent inp;
+    inp.kind = InputKind::TouchMove;
+    inp.x = 0.5f;
+    inp.y = 0.3f;
+    CHECK_EQ(device.send_input(inp), SessionCommandStatus::Ok);
+
+    LanVideoConfigMessage lvc;
+    lvc.udp_port = 19821;
+    lvc.max_shard_payload = 1200;
+    lvc.fec_mode = LanFecMode::Auto;
+    lvc.key_epoch = 1;
+    lvc.video_stream_id = 7;
+    CHECK_EQ(host.send_lan_video_config(lvc), SessionCommandStatus::Ok);
+
+    LanTransportFeedbackMessage fb;
+    fb.rtt_us = 3500;
+    fb.jitter_us = 900;
+    fb.loss_ppm = 12000;
+    fb.fec_recovered_frames = 3;
+    fb.unrecoverable_frames = 0;
+    fb.rx_bitrate_kbps = 28000;
+    CHECK_EQ(device.send_lan_transport_feedback(fb), SessionCommandStatus::Ok);
+
+    pump_both(200);
+    const auto inps = host.take_input_events();
+    CHECK_EQ(inps.size(), 1U);
+    CHECK_EQ(inps[0].x, 0.5f);
+
+    const auto dev_lvc = device.take_lan_video_config_messages();
+    CHECK_EQ(dev_lvc.size(), 1U);
+    CHECK(dev_lvc[0] == lvc);
+    CHECK(device.lan_video_config().has_value());
+    CHECK_EQ(device.lan_video_config_revision(), 1U);
+
+    const auto host_fb = host.take_lan_transport_feedback_messages();
+    CHECK_EQ(host_fb.size(), 1U);
+    CHECK(host_fb[0] == fb);
+    CHECK(host.last_lan_transport_feedback().has_value());
+  }
+}
+
+// ============================================================================
+// 4. GF(2^8) RS-FEC & UDP Video Plane (Loss Simulation + Stale + ABR)
+// ============================================================================
+
+void test_rs_fec_and_policy() {
+  // Policy checks.
+  CHECK_EQ(LanFecPolicy::compute_parity_shards(20, false, 0, LanFecMode::Off), 0);
+  CHECK_EQ(LanFecPolicy::compute_parity_shards(10, false, 0, LanFecMode::Auto), 1);
+  CHECK_EQ(LanFecPolicy::compute_parity_shards(10, false, 10000, LanFecMode::Auto),
+           2);
+  CHECK_EQ(LanFecPolicy::compute_parity_shards(10, false, 35000, LanFecMode::Auto),
+           3);
+  // Keyframe Auto: >= 25% and >= 2.
+  CHECK_EQ(LanFecPolicy::compute_parity_shards(4, true, 0, LanFecMode::Auto), 2);
+  CHECK_EQ(LanFecPolicy::compute_parity_shards(20, true, 0, LanFecMode::Auto), 5);
+  // High mode: P=30% (>=2), I=40% (>=3).
+  CHECK_EQ(LanFecPolicy::compute_parity_shards(10, false, 0, LanFecMode::High), 3);
+  CHECK_EQ(LanFecPolicy::compute_parity_shards(10, true, 0, LanFecMode::High), 4);
+  // Truncation to 255 - k.
+  CHECK_EQ(LanFecPolicy::compute_parity_shards(200, true, 50000, LanFecMode::High),
+           55);
+
+  // Systematic Cauchy encode + fast path + multi-shard recovery.
+  const std::size_t k = 12;
+  const std::size_t m = 4;
+  const std::size_t sz = 257;
+  std::vector<std::vector<std::uint8_t>> orig(k, std::vector<std::uint8_t>(sz));
+  for (std::size_t i = 0; i < k; ++i) {
+    for (std::size_t j = 0; j < sz; ++j) {
+      orig[i][j] = static_cast<std::uint8_t>((i * 37 + j * 13 + 7) & 0xFF);
+    }
+  }
+
+  std::vector<std::vector<std::uint8_t>> shards(k + m,
+                                                std::vector<std::uint8_t>(sz));
+  for (std::size_t i = 0; i < k; ++i) {
+    shards[i] = orig[i];
+  }
+  std::vector<std::span<const std::uint8_t>> data_spans(k);
+  for (std::size_t i = 0; i < k; ++i) data_spans[i] = shards[i];
+  std::vector<std::span<std::uint8_t>> parity_spans(m);
+  for (std::size_t i = 0; i < m; ++i) parity_spans[i] = shards[k + i];
+  CHECK(encode_parity(data_spans, parity_spans, sz));
+
+  // Zero-loss fast path.
+  {
+    std::vector<std::span<std::uint8_t>> all_spans(k + m);
+    for (std::size_t i = 0; i < k + m; ++i) all_spans[i] = shards[i];
+    std::array<bool, k + m> present{};
+    present.fill(true);
+    FecDecodeStats st{};
+    CHECK(decode_missing(all_spans, present, k, m, sz, &st));
+    CHECK(st.used_fast_path);
+    CHECK_EQ(st.recovered_shards, 0U);
+  }
+
+  // Drop 4 data shards (indices 0, 3, 7, 11) and recover using all 4 parity shards.
+  {
+    auto work = shards;
+    std::array<bool, k + m> present{};
+    present.fill(true);
+    for (std::size_t idx : {0U, 3U, 7U, 11U}) {
+      std::fill(work[idx].begin(), work[idx].end(), 0);
+      present[idx] = false;
+    }
+    std::vector<std::span<std::uint8_t>> all_spans(k + m);
+    for (std::size_t i = 0; i < k + m; ++i) all_spans[i] = work[i];
+    FecDecodeStats st{};
+    CHECK(decode_missing(all_spans, present, k, m, sz, &st));
+    CHECK(!st.used_fast_path);
+    CHECK_EQ(st.recovered_shards, 4U);
+    for (std::size_t i = 0; i < k; ++i) {
+      CHECK(work[i] == orig[i]);
+    }
+  }
+
+  // Drop 5 shards (> m) -> must fail.
+  {
+    auto work = shards;
+    std::array<bool, k + m> present{};
+    present.fill(true);
+    for (std::size_t idx : {0U, 1U, 2U, 3U, 4U}) {
+      present[idx] = false;
+    }
+    std::vector<std::span<std::uint8_t>> all_spans(k + m);
+    for (std::size_t i = 0; i < k + m; ++i) all_spans[i] = work[i];
+    CHECK(!decode_missing(all_spans, present, k, m, sz));
+  }
+}
+
+void test_udp_video_plane_loss_simulation() {
+  std::array<std::uint8_t, 32> key{};
+  for (std::size_t i = 0; i < 32; ++i) key[i] = static_cast<std::uint8_t>(i + 1);
+  const std::uint32_t nonce = 0xCAFEBABEU;
+  const std::uint32_t stream_id = 42;
+
+  LanVideoFragmenter frag(key, nonce, stream_id, 1, 1200);
+
+  // >240KB frame must return ExceedsUdpBlockLimit.
+  {
+    std::vector<std::uint8_t> huge(240'001, 0xAB);
+    const auto r = frag.fragment_and_encrypt(huge, 1, 1000, true, false, 0,
+                                             LanFecMode::Auto);
+    CHECK_EQ(r.status, LanFragmentStatus::ExceedsUdpBlockLimit);
+  }
+
+  // Pacing check: <=12 shards -> 0; >12 shards -> evenly spread within 2500us.
+  {
+    std::vector<std::uint8_t> small_frame(6000, 0x11);
+    const auto rs = frag.fragment_and_encrypt(small_frame, 1, 1000, false, false,
+                                              0, LanFecMode::Auto);
+    CHECK_EQ(rs.status, LanFragmentStatus::Ok);
+    CHECK_EQ(rs.pacing_interval_us, 0U);
+
+    std::vector<std::uint8_t> big_frame(30'000, 0x22);
+    const auto rb = frag.fragment_and_encrypt(big_frame, 2, 2000, true, false,
+                                              0, LanFecMode::Auto);
+    CHECK_EQ(rb.status, LanFragmentStatus::Ok);
+    CHECK(rb.datagrams.size() > 12);
+    CHECK(rb.pacing_interval_us > 0);
+    CHECK(rb.pacing_interval_us * (rb.datagrams.size() - 1) <= 2500);
+  }
+
+  // Loss simulation across 0%, 5%, 10%, 15%, 20% random packet loss + shuffle + duplicates.
+  const std::array<int, 5> loss_pcts = {0, 5, 10, 15, 20};
+  for (int pct : loss_pcts) {
+    LanVideoReassembler reasm(key, nonce, stream_id, 1);
+    std::mt19937 rng(static_cast<std::uint32_t>(1000 + pct));
+    std::uniform_int_distribution<int> dist(0, 99);
+
+    const std::uint32_t total_frames = 50;
+    std::uint32_t delivered = 0;
+    std::uint64_t now_us = 100'000;
+
+    for (std::uint32_t f = 1; f <= total_frames; ++f) {
+      const bool is_kf = (f % 10 == 1);
+      std::vector<std::uint8_t> frame(is_kf ? 24'000 : 12'000);
+      for (std::size_t b = 0; b < frame.size(); ++b) {
+        frame[b] = static_cast<std::uint8_t>((f * 17 + b * 31) & 0xFF);
+      }
+
+      const std::uint32_t loss_ppm = static_cast<std::uint32_t>(pct) * 10'000U;
+      const LanFecMode mode = (pct >= 15) ? LanFecMode::High : LanFecMode::Auto;
+      const auto fr = frag.fragment_and_encrypt(frame, f, now_us, is_kf, false,
+                                                loss_ppm, mode);
+      CHECK_EQ(fr.status, LanFragmentStatus::Ok);
+
+      std::vector<std::vector<std::uint8_t>> transit;
+      for (const auto& dgram : fr.datagrams) {
+        if (pct == 0 || dist(rng) >= pct) {
+          transit.push_back(dgram);
+        }
+      }
+      // For >0% loss, shuffle & inject duplicate shard to verify out-of-order + dedup.
+      // For 0% loss, preserve send order so data shards arrive first and hit fast path.
+      if (pct > 0) {
+        std::shuffle(transit.begin(), transit.end(), rng);
+      }
+      if (!transit.empty()) {
+        transit.push_back(transit.front());
+      }
+
+      bool got_frame = false;
+      for (const auto& dgram : transit) {
+        const auto res = reasm.feed_datagram(dgram, now_us + 200);
+        if (res.status == LanReassembleStatus::Completed) {
+          CHECK(res.frame.has_value());
+          CHECK(res.frame->payload == frame);
+          if (pct == 0) {
+            CHECK(res.used_fast_path);
+          }
+          got_frame = true;
+        }
+      }
+      if (got_frame) {
+        ++delivered;
+      } else {
+        (void)reasm.expire_stale_frames(now_us + 30'000, 16'666);
+      }
+      now_us += 16'666;
+    }
+
+    std::printf("[SIM] loss=%2d%% delivered=%u/%u fast_path=%llu fec_rec=%llu unrec=%llu\n",
+                pct, delivered, total_frames,
+                static_cast<unsigned long long>(reasm.stats().fast_path_frames),
+                static_cast<unsigned long long>(reasm.stats().fec_recovered_frames),
+                static_cast<unsigned long long>(reasm.stats().unrecoverable_frames));
+
+    if (pct == 0) {
+      CHECK_EQ(delivered, total_frames);
+      CHECK_EQ(reasm.stats().fast_path_frames, total_frames);
+      CHECK_EQ(reasm.stats().fec_recovered_frames, 0U);
+    } else if (pct <= 10) {
+      CHECK(delivered >= 45);
+    } else {
+      CHECK(delivered >= 35);
+    }
+  }
+
+  // Tampered shard, stale stream_id, 25ms expire, and 250ms IDR throttle.
+  {
+    LanVideoReassembler reasm(key, nonce, stream_id, 1);
+    std::vector<std::uint8_t> frame(12'000, 0x7E);
+    const auto fr = frag.fragment_and_encrypt(frame, 100, 500'000, false, false,
+                                              0, LanFecMode::Auto);
+    CHECK_EQ(fr.status, LanFragmentStatus::Ok);
+
+    // Tamper 1 byte -> rejected.
+    auto bad = fr.datagrams[0];
+    bad.back() ^= 0xFF;
+    CHECK_EQ(reasm.feed_datagram(bad, 500'100).status,
+             LanReassembleStatus::Dropped);
+    CHECK_EQ(reasm.stats().rejected_shards, 1U);
+
+    // Feed only 1 valid shard, then expire after 25ms -> triggers IDR once.
+    CHECK_EQ(reasm.feed_datagram(fr.datagrams[0], 500'100).status,
+             LanReassembleStatus::Incomplete);
+    CHECK(!reasm.expire_stale_frames(520'000, 16'666));
+    CHECK(reasm.expire_stale_frames(526'000, 16'666));
+    CHECK_EQ(reasm.stats().unrecoverable_frames, 1U);
+
+    // Another expiry within 250ms must be throttled (returns false).
+    const auto fr2 = frag.fragment_and_encrypt(frame, 101, 550'000, false,
+                                               false, 0, LanFecMode::Auto);
+    CHECK_EQ(reasm.feed_datagram(fr2.datagrams[0], 550'100).status,
+             LanReassembleStatus::Incomplete);
+    CHECK(!reasm.expire_stale_frames(580'000, 16'666));
+
+    // After 250ms has elapsed since 526'000 (> 776'000), IDR fires again.
+    const auto fr3 = frag.fragment_and_encrypt(frame, 102, 800'000, false,
+                                               false, 0, LanFecMode::Auto);
+    CHECK_EQ(reasm.feed_datagram(fr3.datagrams[0], 800'100).status,
+             LanReassembleStatus::Incomplete);
+    CHECK(reasm.expire_stale_frames(830'000, 16'666));
+
+    // Stale stream_id after reset_stream is dropped.
+    reasm.reset_stream(stream_id + 1, 2);
+    CHECK_EQ(reasm.feed_datagram(fr.datagrams[0], 900'000).status,
+             LanReassembleStatus::Dropped);
+  }
+
+  // AIMD ABR controller.
+  {
+    LanAbrController abr(20'000, 40'000, 6'000);
+    LanTransportFeedbackMessage bad_fb;
+    bad_fb.loss_ppm = 45'000;
+    bad_fb.jitter_us = 10'000;
+
+    // 1 bad window does not cut yet.
+    CHECK_EQ(abr.update(bad_fb), 20'000U);
+    // 2nd consecutive bad window cuts by 0.75x (3/4) -> 15,000.
+    CHECK_EQ(abr.update(bad_fb), 15'000U);
+
+    // 12 consecutive good windows -> +10% (16,500).
+    LanTransportFeedbackMessage good_fb;
+    good_fb.loss_ppm = 1'000;
+    good_fb.jitter_us = 2'000;
+    for (int i = 0; i < 11; ++i) {
+      CHECK_EQ(abr.update(good_fb), 15'000U);
+    }
+    CHECK_EQ(abr.update(good_fb), 16'500U);
+  }
+}
+
+// ============================================================================
+// 5. Protocol 0x1B / 0x1C Validation & DeviceTransportArbiter
+// ============================================================================
+
+void test_protocol_0x1b_0x1c_and_arbiter() {
+  CHECK_EQ(kInputCapLanUdpFec, 0x1000U);
+
+  // 0x1B LanVideoConfig roundtrip + FallbackTcp + rejection.
+  LanVideoConfigMessage cfg;
+  cfg.flags = kLanVideoConfigFlagAck;
+  cfg.udp_port = 19821;
+  cfg.max_shard_payload = 1200;
+  cfg.fec_mode = LanFecMode::High;
+  cfg.key_epoch = 3;
+  cfg.video_stream_id = 99;
+  const auto enc_cfg = encode_lan_video_config(cfg);
+  CHECK(enc_cfg.has_value());
+  CHECK_EQ(enc_cfg.value().size(), 12U);
+  const auto dec_cfg = decode_lan_video_config(enc_cfg.value());
+  CHECK(dec_cfg.has_value());
+  CHECK(dec_cfg.value() == cfg);
+
+  // FallbackTcp allows udp_port=0 and max_shard_payload=0.
+  LanVideoConfigMessage tcp_fb;
+  tcp_fb.flags = kLanVideoConfigFlagFallbackTcp;
+  tcp_fb.udp_port = 0;
+  tcp_fb.max_shard_payload = 0;
+  tcp_fb.fec_mode = LanFecMode::Off;
+  CHECK(encode_lan_video_config(tcp_fb).has_value());
+
+  // Invalid shard payload / truncated body / invalid version rejected.
+  LanVideoConfigMessage bad_cfg = cfg;
+  bad_cfg.max_shard_payload = 100;  // < 256
+  CHECK(!encode_lan_video_config(bad_cfg).has_value());
+  CHECK(!decode_lan_video_config(
+             std::span<const std::uint8_t>(enc_cfg.value()).first(11))
+             .has_value());
+  auto bad_ver = enc_cfg.value();
+  bad_ver[0] = 2;
+  CHECK(!decode_lan_video_config(bad_ver).has_value());
+
+  // 0x1C LanTransportFeedback roundtrip + validation.
+  LanTransportFeedbackMessage fb;
+  fb.rtt_us = 2100;
+  fb.jitter_us = 450;
+  fb.loss_ppm = 25000;
+  fb.fec_recovered_frames = 12;
+  fb.unrecoverable_frames = 1;
+  fb.rx_bitrate_kbps = 32000;
+  const auto enc_fb = encode_lan_transport_feedback(fb);
+  CHECK(enc_fb.has_value());
+  CHECK_EQ(enc_fb.value().size(), 28U);
+  const auto dec_fb = decode_lan_transport_feedback(enc_fb.value());
+  CHECK(dec_fb.has_value());
+  CHECK(dec_fb.value() == fb);
+
+  LanTransportFeedbackMessage bad_fb = fb;
+  bad_fb.loss_ppm = 1'000'001U;
+  CHECK(!encode_lan_transport_feedback(bad_fb).has_value());
+  CHECK(!decode_lan_transport_feedback(
+             std::span<const std::uint8_t>(enc_fb.value()).first(27))
+             .has_value());
+
+  // DeviceTransportArbiter: USB-first deduplication.
+  DeviceTransportArbiter arb;
+  const std::string dev = "0123456789abcdef";
+
+  // LAN connects first -> ActivateLan.
+  CHECK_EQ(arb.on_lan_connected(dev), ArbiterAction::ActivateLan);
+  CHECK_EQ(arb.active_transport(dev), TransportKind::Lan);
+  CHECK(!arb.is_lan_silenced(dev));
+
+  // USB plugs in -> SwitchLanToUsb & LAN silenced.
+  CHECK_EQ(arb.on_usb_connected(dev), ArbiterAction::SwitchLanToUsb);
+  CHECK_EQ(arb.active_transport(dev), TransportKind::Usb);
+  CHECK(arb.is_lan_silenced(dev));
+
+  // USB unplugs with auto_fallback_lan=false -> Disconnect.
+  CHECK_EQ(arb.on_usb_disconnected(dev, false), ArbiterAction::Disconnect);
+  CHECK_EQ(arb.active_transport(dev), TransportKind::None);
+
+  // USB reconnects then unplugs with auto_fallback_lan=true -> SwitchUsbToLan.
+  CHECK_EQ(arb.on_usb_connected(dev), ArbiterAction::ActivateUsb);
+  CHECK_EQ(arb.on_usb_disconnected(dev, true), ArbiterAction::SwitchUsbToLan);
+  CHECK_EQ(arb.active_transport(dev), TransportKind::Lan);
+  CHECK(!arb.is_lan_silenced(dev));
+
+  // Explicit preference override: LanPreferred keeps LAN even when USB connects.
+  CHECK_EQ(arb.set_preference(dev, TransportPreference::LanPreferred),
+           ArbiterAction::NoChange);
+  CHECK_EQ(arb.on_usb_connected(dev), ArbiterAction::NoChange);
+  CHECK_EQ(arb.active_transport(dev), TransportKind::Lan);
+}
+
+}  // namespace
+
+int main() {
+  struct TestCase {
+    const char* name;
+    void (*fn)();
+  };
+  const TestCase tests[] = {
+      {"sha_hmac_hkdf_pbkdf2", test_sha_hmac_hkdf_pbkdf2},
+      {"chacha20_poly1305_rfc8439", test_chacha20_poly1305_rfc8439},
+      {"x25519_rfc7748", test_x25519_rfc7748},
+      {"ed25519_rfc8032", test_ed25519_rfc8032},
+      {"lan_policy_and_qr_uri", test_lan_policy_and_qr_uri},
+      {"handshake_and_pin_guard", test_handshake_and_pin_guard},
+      {"encrypted_byte_io_and_full_session",
+       test_encrypted_byte_io_and_full_session},
+      {"rs_fec_and_policy", test_rs_fec_and_policy},
+      {"udp_video_plane_loss_simulation", test_udp_video_plane_loss_simulation},
+      {"protocol_0x1b_0x1c_and_arbiter", test_protocol_0x1b_0x1c_and_arbiter},
+  };
+
+  for (const auto& t : tests) {
+    const int before = g_failures;
+    t.fn();
+    if (g_failures == before) {
+      std::cout << "[PASS] " << t.name << "\n";
+    }
+  }
+
+  if (g_failures != 0) {
+    std::cerr << "lan_core_tests FAILED with " << g_failures << " failure(s)\n";
+    return 1;
+  }
+  std::cout << "lan_core_tests PASSED (" << (sizeof(tests) / sizeof(tests[0]))
+            << " suites)\n";
+  return 0;
+}

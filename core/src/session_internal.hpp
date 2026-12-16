@@ -148,6 +148,29 @@ class EndpointCore {
   void handle_mic_control_impl(const Header& header,
                                const ControlMessage& message);
   [[nodiscard]] std::vector<MicControlMessage> take_mic_control_messages_impl();
+  [[nodiscard]] SessionCommandStatus send_lan_video_config_impl(
+      const LanVideoConfigMessage& message, std::uint32_t config_id);
+  void handle_lan_video_config_impl(const Header& header,
+                                    const ControlMessage& message);
+  [[nodiscard]] std::vector<LanVideoConfigMessage>
+  take_lan_video_config_messages_impl();
+  [[nodiscard]] const std::optional<LanVideoConfigMessage>&
+  lan_video_config_impl() const {
+    return lan_video_config_;
+  }
+  [[nodiscard]] std::uint64_t lan_video_config_revision_impl() const {
+    return lan_video_config_revision_;
+  }
+  [[nodiscard]] SessionCommandStatus send_lan_transport_feedback_impl(
+      const LanTransportFeedbackMessage& message, std::uint32_t config_id);
+  void handle_lan_transport_feedback_impl(const Header& header,
+                                          const ControlMessage& message);
+  [[nodiscard]] std::vector<LanTransportFeedbackMessage>
+  take_lan_transport_feedback_messages_impl();
+  [[nodiscard]] const std::optional<LanTransportFeedbackMessage>&
+  last_lan_transport_feedback_impl() const {
+    return last_lan_transport_feedback_;
+  }
   void clear_v120_control_state() noexcept;
   void queue_audio_outbound(std::vector<std::uint8_t> bytes);
   [[nodiscard]] std::size_t pending_audio_outbound() const noexcept {
@@ -227,6 +250,11 @@ class EndpointCore {
   std::uint64_t color_profile_revision_{};
   std::vector<ColorProfileMessage> received_color_profiles_;
   std::vector<MicControlMessage> received_mic_controls_;
+  std::optional<LanVideoConfigMessage> lan_video_config_;
+  std::uint64_t lan_video_config_revision_{};
+  std::vector<LanVideoConfigMessage> received_lan_video_configs_;
+  std::optional<LanTransportFeedbackMessage> last_lan_transport_feedback_;
+  std::vector<LanTransportFeedbackMessage> received_lan_transport_feedbacks_;
   bool started_{};
   bool liveness_active_{};
   std::uint64_t last_valid_message_ns_{};

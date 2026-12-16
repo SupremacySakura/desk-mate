@@ -57,6 +57,8 @@ enum class ControlOpcode : std::uint8_t {
   ClipboardSync = 0x18,
   MicControl = 0x19,
   SetColorProfile = 0x1A,
+  LanVideoConfig = 0x1B,
+  LanTransportFeedback = 0x1C,
 };
 
 [[nodiscard]] inline bool is_touch_bar_opcode(ControlOpcode opcode) noexcept {
@@ -97,6 +99,7 @@ inline constexpr std::uint16_t kInputCapCanvasNativeTouch = 0x0100;
 inline constexpr std::uint16_t kInputCapColorProfile = 0x0200;
 inline constexpr std::uint16_t kInputCapMicUplink = 0x0400;
 inline constexpr std::uint16_t kInputCapHdr10 = 0x0800;
+inline constexpr std::uint16_t kInputCapLanUdpFec = 0x1000;
 
 struct HostCapabilities {
   HostOs host_os{HostOs::Unknown};
@@ -222,6 +225,48 @@ struct MicControlMessage {
 
   friend bool operator==(const MicControlMessage&,
                          const MicControlMessage&) = default;
+};
+
+inline constexpr std::uint8_t kLanVideoConfigEncodingVersion = 1;
+inline constexpr std::uint8_t kLanVideoConfigFlagAck = 0x01;
+inline constexpr std::uint8_t kLanVideoConfigFlagFallbackTcp = 0x02;
+inline constexpr std::uint16_t kLanMinShardPayload = 256;
+inline constexpr std::uint16_t kLanMaxShardPayload = 1400;
+
+enum class LanFecMode : std::uint8_t {
+  Auto = 0,
+  Off = 1,
+  High = 2,
+};
+
+struct LanVideoConfigMessage {
+  std::uint8_t version{kLanVideoConfigEncodingVersion};
+  std::uint8_t flags{0};
+  std::uint16_t udp_port{0};
+  std::uint16_t max_shard_payload{1200};
+  LanFecMode fec_mode{LanFecMode::Auto};
+  std::uint8_t key_epoch{0};
+  std::uint32_t video_stream_id{0};
+
+  friend bool operator==(const LanVideoConfigMessage&,
+                         const LanVideoConfigMessage&) = default;
+};
+
+inline constexpr std::uint8_t kLanTransportFeedbackEncodingVersion = 1;
+inline constexpr std::uint32_t kLanMaxLossPpm = 1'000'000U;
+
+struct LanTransportFeedbackMessage {
+  std::uint8_t version{kLanTransportFeedbackEncodingVersion};
+  std::uint8_t flags{0};
+  std::uint32_t rtt_us{0};
+  std::uint32_t jitter_us{0};
+  std::uint32_t loss_ppm{0};
+  std::uint32_t fec_recovered_frames{0};
+  std::uint32_t unrecoverable_frames{0};
+  std::uint32_t rx_bitrate_kbps{0};
+
+  friend bool operator==(const LanTransportFeedbackMessage&,
+                         const LanTransportFeedbackMessage&) = default;
 };
 
 inline constexpr std::uint8_t kTouchBarEncodingVersion = 1;
@@ -739,6 +784,17 @@ struct AudioFrame {
     std::span<const std::uint8_t> body);
 [[nodiscard]] std::string_view mic_control_command_name(
     MicControlCommand command) noexcept;
+
+[[nodiscard]] Result<std::vector<std::uint8_t>> encode_lan_video_config(
+    const LanVideoConfigMessage& message);
+[[nodiscard]] Result<LanVideoConfigMessage> decode_lan_video_config(
+    std::span<const std::uint8_t> body);
+[[nodiscard]] std::string_view lan_fec_mode_name(LanFecMode mode) noexcept;
+
+[[nodiscard]] Result<std::vector<std::uint8_t>> encode_lan_transport_feedback(
+    const LanTransportFeedbackMessage& message);
+[[nodiscard]] Result<LanTransportFeedbackMessage> decode_lan_transport_feedback(
+    std::span<const std::uint8_t> body);
 
 [[nodiscard]] Result<std::vector<std::uint8_t>> encode_touch_bar_subscribe(
     const TouchBarSubscribeMessage& message);
