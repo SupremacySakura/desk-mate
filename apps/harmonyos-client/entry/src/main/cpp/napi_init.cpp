@@ -1121,6 +1121,81 @@ napi_value TakeClipboardText(napi_env env, napi_callback_info)
         env, deskmate::device::DeviceEngine::Instance().TakeClipboardText());
 }
 
+napi_value StartLan(napi_env env, napi_callback_info info)
+{
+    std::size_t argc = 1;
+    napi_value argv[1] = {nullptr};
+    std::string config_json;
+    if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) != napi_ok ||
+        argc < 1 || !ReadString(env, argv[0], config_json)) {
+        return Boolean(env, false);
+    }
+    return Boolean(env,
+                   deskmate::device::DeviceEngine::Instance().StartLan(config_json));
+}
+
+napi_value StopLan(napi_env env, napi_callback_info)
+{
+    return Boolean(env, deskmate::device::DeviceEngine::Instance().StopLan());
+}
+
+napi_value DiscoverLanHosts(napi_env env, napi_callback_info info)
+{
+    std::size_t argc = 1;
+    napi_value argv[1] = {nullptr};
+    std::int32_t timeout_ms = 600;
+    if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) == napi_ok &&
+        argc >= 1 && argv[0] != nullptr) {
+        (void)napi_get_value_int32(env, argv[0], &timeout_ms);
+    }
+    return String(env,
+                  deskmate::device::DeviceEngine::Instance().DiscoverLanHostsJson(
+                      timeout_ms));
+}
+
+napi_value GetLanTrustedHosts(napi_env env, napi_callback_info info)
+{
+    std::size_t argc = 1;
+    napi_value argv[1] = {nullptr};
+    std::string store_path;
+    if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) != napi_ok ||
+        argc < 1 || !ReadString(env, argv[0], store_path)) {
+        return String(env, "[]");
+    }
+    return String(
+        env, deskmate::device::DeviceEngine::Instance().GetLanTrustedHostsJson(
+                 store_path));
+}
+
+napi_value ForgetLanHost(napi_env env, napi_callback_info info)
+{
+    std::size_t argc = 2;
+    napi_value argv[2] = {nullptr, nullptr};
+    std::string store_path;
+    std::string fingerprint;
+    if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) != napi_ok ||
+        argc < 2 || !ReadString(env, argv[0], store_path) ||
+        !ReadString(env, argv[1], fingerprint)) {
+        return Boolean(env, false);
+    }
+    return Boolean(env,
+                   deskmate::device::DeviceEngine::Instance().ForgetLanHost(
+                       store_path, fingerprint));
+}
+
+napi_value ParseLanPairingUri(napi_env env, napi_callback_info info)
+{
+    std::size_t argc = 1;
+    napi_value argv[1] = {nullptr};
+    std::string uri;
+    if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) != napi_ok ||
+        argc < 1 || !ReadString(env, argv[0], uri)) {
+        return String(env, "{\"valid\":false,\"error\":\"invalid_arg\"}");
+    }
+    return String(
+        env, deskmate::device::DeviceEngine::Instance().ParseLanPairingUriJson(uri));
+}
+
 napi_value SetTouchEnabled(napi_env env, napi_callback_info info)
 {
     std::size_t argc = 1;
@@ -1263,6 +1338,18 @@ napi_value Init(napi_env env, napi_value exports)
         {"setClipboardCallback", nullptr, SetClipboardCallback, nullptr,
          nullptr, nullptr, napi_default, nullptr},
         {"takeClipboardText", nullptr, TakeClipboardText, nullptr, nullptr,
+         nullptr, napi_default, nullptr},
+        {"startLan", nullptr, StartLan, nullptr, nullptr, nullptr,
+         napi_default, nullptr},
+        {"stopLan", nullptr, StopLan, nullptr, nullptr, nullptr,
+         napi_default, nullptr},
+        {"discoverLanHosts", nullptr, DiscoverLanHosts, nullptr, nullptr,
+         nullptr, napi_default, nullptr},
+        {"getLanTrustedHosts", nullptr, GetLanTrustedHosts, nullptr, nullptr,
+         nullptr, napi_default, nullptr},
+        {"forgetLanHost", nullptr, ForgetLanHost, nullptr, nullptr, nullptr,
+         napi_default, nullptr},
+        {"parseLanPairingUri", nullptr, ParseLanPairingUri, nullptr, nullptr,
          nullptr, napi_default, nullptr},
     };
     if (napi_define_properties(env, exports,

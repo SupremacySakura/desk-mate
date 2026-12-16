@@ -146,6 +146,102 @@ Java_dev_deskmate_client_NativeBridge_start(JNIEnv* env, jobject, jlong handle,
   return ok ? JNI_TRUE : JNI_FALSE;
 }
 
+static std::string jstring_to_std_string(JNIEnv* env, jstring jstr) {
+  if (jstr == nullptr) {
+    return {};
+  }
+  const char* raw = env->GetStringUTFChars(jstr, nullptr);
+  if (raw == nullptr) {
+    return {};
+  }
+  std::string out(raw);
+  env->ReleaseStringUTFChars(jstr, raw);
+  return out;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_dev_deskmate_client_NativeBridge_startLan(
+    JNIEnv* env, jobject, jlong handle, jstring host_ip, jint tcp_port,
+    jstring pin, jstring qr_uri, jstring trust_store_path, jstring device_name,
+    jint fec_mode, jobject surface, jint width, jint height, jint refresh_hz) {
+  auto* engine = from_handle(handle);
+  if (engine == nullptr) {
+    return JNI_FALSE;
+  }
+  deskmate::platform::LanConnectRequest req{};
+  req.host_ip = jstring_to_std_string(env, host_ip);
+  if (tcp_port > 0 && tcp_port <= 65535) {
+    req.tcp_port = static_cast<std::uint16_t>(tcp_port);
+  }
+  req.pin = jstring_to_std_string(env, pin);
+  req.qr_uri = jstring_to_std_string(env, qr_uri);
+  req.device_name = jstring_to_std_string(env, device_name);
+  req.allow_loopback = false;
+  if (fec_mode == 1) {
+    req.fec_mode = deskmate::protocol::LanFecMode::LowLatency;
+  } else if (fec_mode == 2) {
+    req.fec_mode = deskmate::protocol::LanFecMode::Balanced;
+  } else if (fec_mode == 3) {
+    req.fec_mode = deskmate::protocol::LanFecMode::Strong;
+  } else {
+    req.fec_mode = deskmate::protocol::LanFecMode::Off;
+  }
+  const std::string trust_path = jstring_to_std_string(env, trust_store_path);
+  ANativeWindow* window = nullptr;
+  if (surface != nullptr) {
+    window = ANativeWindow_fromSurface(env, surface);
+  }
+  std::string error;
+  const bool ok = engine->start_lan(req, trust_path, window, width, height,
+                                    refresh_hz, error);
+  if (!ok) {
+    LOGI("startLan failed: %s", error.c_str());
+  }
+  return ok ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT void JNICALL
+Java_dev_deskmate_client_NativeBridge_stopLan(JNIEnv*, jobject, jlong handle) {
+  if (auto* engine = from_handle(handle); engine != nullptr) {
+    engine->stop_lan();
+  }
+}
+
+JNIEXPORT jstring JNICALL
+Java_dev_deskmate_client_NativeBridge_discoverLanHosts(JNIEnv* env, jobject,
+                                                       jint timeout_ms) {
+  const std::string json =
+      deskmate::android::ClientEngine::discover_lan_hosts_json(timeout_ms);
+  return env->NewStringUTF(json.c_str());
+}
+
+JNIEXPORT jstring JNICALL
+Java_dev_deskmate_client_NativeBridge_getLanTrustedHosts(
+    JNIEnv* env, jobject, jstring trust_store_path) {
+  const std::string json =
+      deskmate::android::ClientEngine::get_lan_trusted_hosts_json(
+          jstring_to_std_string(env, trust_store_path));
+  return env->NewStringUTF(json.c_str());
+}
+
+JNIEXPORT jboolean JNICALL
+Java_dev_deskmate_client_NativeBridge_forgetLanHost(
+    JNIEnv* env, jobject, jstring trust_store_path, jstring fingerprint) {
+  const bool ok = deskmate::android::ClientEngine::forget_lan_host(
+      jstring_to_std_string(env, trust_store_path),
+      jstring_to_std_string(env, fingerprint));
+  return ok ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jstring JNICALL
+Java_dev_deskmate_client_NativeBridge_parseLanPairingUri(JNIEnv* env, jobject,
+                                                         jstring uri) {
+  const std::string json =
+      deskmate::android::ClientEngine::parse_lan_pairing_uri_json(
+          jstring_to_std_string(env, uri));
+  return env->NewStringUTF(json.c_str());
+}
+
 JNIEXPORT jboolean JNICALL
 Java_dev_deskmate_client_NativeBridge_isRunning(JNIEnv*, jobject,
                                                 jlong handle) {
@@ -821,6 +917,17 @@ Java_dev_deskmate_client_NativeBridge_snapshot(JNIEnv* env, jobject,
   append_json_str_field(json, "trackpadBackend", snapshot.trackpad_backend);
   append_json_u64_field(json, "inputCapabilities", snapshot.input_capabilities);
   append_json_bool_field(json, "audioActive", snapshot.audio_active);
+  append_json_str_field(json, "transport", snapshot.transport);
+  append_json_str_field(json, "lanIp", snapshot.lan_ip);
+  append_json_str_field(json, "lanHostName", snapshot.lan_host_name);
+  append_json_str_field(json, "lanFingerprint", snapshot.lan_fingerprint);
+  append_json_double_field(json, "lanRttMs", snapshot.lan_rtt_ms);
+  append_json_double_field(json, "lanLossPct", snapshot.lan_loss_pct);
+  append_json_u64_field(json, "lanFecRecovered", snapshot.lan_fec_recovered);
+  append_json_u64_field(json, "lanUnrecoverable", snapshot.lan_unrecoverable);
+  append_json_u64_field(json, "lanBitrateKbps",
+                        static_cast<std::uint64_t>(snapshot.lan_bitrate_kbps));
+  append_json_str_field(json, "lanError", snapshot.lan_error);
   json.push_back('}');
   return env->NewStringUTF(json.c_str());
 }

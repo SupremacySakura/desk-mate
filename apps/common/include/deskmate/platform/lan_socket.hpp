@@ -190,6 +190,12 @@ class UdpSocket {
       std::uint16_t peer_port,
       bool allow_loopback = false) noexcept;
 
+  // Sends a limited broadcast datagram strictly to 255.255.255.255:<port>
+  // (used exclusively for LAN discovery probes; requires allow_broadcast=true).
+  [[nodiscard]] deskmate::protocol::IoResult send_limited_broadcast(
+      std::span<const std::uint8_t> data,
+      std::uint16_t port) noexcept;
+
   // Receives a datagram from a validated LAN IPv4 address.
   // Datagrams from non-LAN addresses are dropped and skipped.
   [[nodiscard]] deskmate::protocol::IoResult recv_from(

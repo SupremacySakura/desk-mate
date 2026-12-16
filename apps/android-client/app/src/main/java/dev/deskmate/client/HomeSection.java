@@ -34,6 +34,12 @@ final class HomeSection {
         void onToggleGuide();
         void onSendClipboard();
         void onToggleMicMute();
+        void onRefreshLanHosts();
+        void onSelectLanHost(LanClientPolicy.LanHostEntry host);
+        void onForgetLanHost(LanClientPolicy.LanHostEntry host);
+        void onOpenLanManualDialog();
+        void onOpenLanQrUriDialog();
+        void onCycleLanFecMode();
     }
 
     private TextView heroSummaryView;
@@ -89,11 +95,16 @@ final class HomeSection {
                boolean userDisconnected,
                String activeHostName,
                String activeHostOs,
+               String activeTransport,
                boolean hostSupportsClipboardSync,
                boolean micActive,
                boolean micMuted,
                List<UiModels.WorkModeItem> workModes,
                List<UiModels.HostDeviceItem> recentHosts,
+               List<LanClientPolicy.LanHostEntry> lanHosts,
+               boolean lanScanning,
+               int lanFecMode,
+               String lanStatusNotice,
                Callbacks callbacks) {
         clear();
         final boolean showHostCard = linkState == AccessoryLink.State.CONNECTED
@@ -112,12 +123,16 @@ final class HomeSection {
             root.addView(buildHeroHostCard(
                 activity, palette, compact, linkState, frameReady,
                 disconnected, peerDisconnected, userDisconnected,
-                activeHostName, activeHostOs, hostSupportsClipboardSync,
+                activeHostName, activeHostOs, activeTransport, hostSupportsClipboardSync,
                 micActive, micMuted, workModes, callbacks),
                 UiModels.bottomMarginLp(activity, compact ? 16f : 20f));
         } else {
             root.addView(buildStatusBannerCard(
                 activity, palette, compact, isPhone, linkState, callbacks),
+                UiModels.bottomMarginLp(activity, compact ? 16f : 20f));
+            root.addView(buildLanConnectCard(
+                activity, palette, compact, lanHosts, lanScanning, lanFecMode,
+                lanStatusNotice, callbacks),
                 UiModels.bottomMarginLp(activity, compact ? 16f : 20f));
             root.addView(DesktopDownloadCard.build(activity, palette, compact),
                 UiModels.bottomMarginLp(activity, compact ? 16f : 20f));
@@ -186,6 +201,7 @@ final class HomeSection {
                                    boolean userDisconnected,
                                    String activeHostName,
                                    String activeHostOs,
+                                   String activeTransport,
                                    boolean hostSupportsClipboardSync,
                                    boolean micActive,
                                    boolean micMuted,
@@ -220,7 +236,9 @@ final class HomeSection {
             borderColor = frameReady ? palette.accentBorder : palette.positiveBorder;
             iconBg = palette.accentSoft;
             iconFg = palette.accent;
-            pillText = "USB 直连";
+            pillText = LanClientPolicy.isLanTransport(activeTransport)
+                ? LanClientPolicy.formatTransportLabel(activeTransport)
+                : "USB 直连";
             pillDot = palette.positive;
             pillFg = palette.positive;
             pillBg = palette.positiveSoft;
@@ -1084,5 +1102,176 @@ final class HomeSection {
             return true;
         });
         return card;
+    }
+
+    private View buildLanConnectCard(Activity activity,
+                                     StudioDrawables.Palette palette,
+                                     boolean compact,
+                                     List<LanClientPolicy.LanHostEntry> lanHosts,
+                                     boolean lanScanning,
+                                     int lanFecMode,
+                                     String lanStatusNotice,
+                                     Callbacks callbacks) {
+        final LinearLayout card = new LinearLayout(activity);
+        card.setOrientation(LinearLayout.VERTICAL);
+        final int pad = UiModels.dp(activity, compact ? 14f : 18f);
+        card.setPadding(pad, pad, pad, pad);
+        card.setBackground(StudioDrawables.card(
+            activity, palette.surface, palette.hairline, 18f, 0.8f));
+
+        final LinearLayout topRow = new LinearLayout(activity);
+        topRow.setOrientation(LinearLayout.HORIZONTAL);
+        topRow.setGravity(Gravity.CENTER_VERTICAL);
+
+        final TextView title = new TextView(activity);
+        title.setText("局域网无线连接");
+        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        title.setTextColor(palette.ink);
+        topRow.addView(title, new LinearLayout.LayoutParams(
+            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        topRow.addView(makeLanActionPill(
+            activity, palette, "FEC · " + LanClientPolicy.fecModeLabel(lanFecMode),
+            false, callbacks::onCycleLanFecMode),
+            UiModels.rightMarginLp(activity, 6f));
+        topRow.addView(makeLanActionPill(
+            activity, palette, lanScanning ? "扫描中…" : "刷新",
+            false, callbacks::onRefreshLanHosts));
+        card.addView(topRow, UiModels.bottomMarginLp(activity, 10f));
+
+        final LinearLayout actionRow = new LinearLayout(activity);
+        actionRow.setOrientation(LinearLayout.HORIZONTAL);
+        actionRow.setGravity(Gravity.CENTER_VERTICAL);
+        actionRow.addView(makeLanActionPill(
+            activity, palette, "手动输入 IP / PIN", true, callbacks::onOpenLanManualDialog),
+            UiModels.rightMarginLp(activity, 8f));
+        actionRow.addView(makeLanActionPill(
+            activity, palette, "粘贴配对链接", false, callbacks::onOpenLanQrUriDialog));
+        card.addView(actionRow, UiModels.bottomMarginLp(activity, 10f));
+
+        if (lanStatusNotice != null && !lanStatusNotice.isEmpty()) {
+            final TextView notice = new TextView(activity);
+            notice.setText(lanStatusNotice);
+            notice.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+            notice.setTextColor(palette.accent);
+            notice.setPadding(
+                UiModels.dp(activity, 10f), UiModels.dp(activity, 7f),
+                UiModels.dp(activity, 10f), UiModels.dp(activity, 7f));
+            notice.setBackground(StudioDrawables.card(
+                activity, palette.accentSoft, Color.TRANSPARENT, 10f, 0f));
+            card.addView(notice, UiModels.bottomMarginLp(activity, 10f));
+        }
+
+        if (lanHosts == null || lanHosts.isEmpty()) {
+            final TextView empty = new TextView(activity);
+            empty.setText("未发现局域网电脑，请确认与电脑在同一私网并开启无线服务，或点击「手动输入 IP / PIN」");
+            empty.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+            empty.setLineSpacing(UiModels.dp(activity, 2.5f), 1.0f);
+            empty.setTextColor(palette.inkMuted);
+            card.addView(empty);
+        } else {
+            for (int i = 0; i < lanHosts.size(); i++) {
+                final LanClientPolicy.LanHostEntry host = lanHosts.get(i);
+                final LinearLayout row = new LinearLayout(activity);
+                row.setOrientation(LinearLayout.HORIZONTAL);
+                row.setGravity(Gravity.CENTER_VERTICAL);
+                row.setPadding(
+                    UiModels.dp(activity, 12f), UiModels.dp(activity, 10f),
+                    UiModels.dp(activity, 12f), UiModels.dp(activity, 10f));
+                row.setBackground(StudioDrawables.card(
+                    activity, palette.subtle, Color.TRANSPARENT, 12f, 0f));
+
+                final LinearLayout info = new LinearLayout(activity);
+                info.setOrientation(LinearLayout.VERTICAL);
+
+                final TextView nameTv = new TextView(activity);
+                nameTv.setText(host.hostName);
+                nameTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
+                nameTv.setTypeface(Typeface.DEFAULT_BOLD);
+                nameTv.setTextColor(palette.ink);
+                nameTv.setMaxLines(1);
+                nameTv.setEllipsize(TextUtils.TruncateAt.END);
+                info.addView(nameTv, UiModels.bottomMarginLp(activity, 2f));
+
+                final String osPrefix = !"desktop".equals(host.osTag)
+                    ? (UiModels.hostOsDisplayName(host.osTag) + " · ") : "";
+                final String addrText = !host.ip.isEmpty()
+                    ? (host.ip + ":" + host.port) : "等待上线";
+                final TextView subTv = new TextView(activity);
+                subTv.setText(osPrefix + addrText + (host.trusted ? " · 长按可遗忘" : ""));
+                subTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+                subTv.setTextColor(palette.inkMuted);
+                subTv.setMaxLines(1);
+                subTv.setEllipsize(TextUtils.TruncateAt.END);
+                info.addView(subTv);
+                row.addView(info, new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+                final String badgeText;
+                final int badgeFg;
+                final int badgeBg;
+                if (host.trusted && host.online) {
+                    badgeText = "已信任 · 连接";
+                    badgeFg = palette.positive;
+                    badgeBg = palette.positiveSoft;
+                } else if (host.online) {
+                    badgeText = "配对连接";
+                    badgeFg = palette.accent;
+                    badgeBg = palette.accentSoft;
+                } else {
+                    badgeText = "已信任 · 离线";
+                    badgeFg = palette.inkMuted;
+                    badgeBg = palette.surface;
+                }
+                final TextView badge = new TextView(activity);
+                badge.setText(badgeText);
+                badge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+                badge.setTypeface(Typeface.DEFAULT_BOLD);
+                badge.setTextColor(badgeFg);
+                badge.setPadding(
+                    UiModels.dp(activity, 9f), UiModels.dp(activity, 4f),
+                    UiModels.dp(activity, 9f), UiModels.dp(activity, 4f));
+                badge.setBackground(StudioDrawables.pill(
+                    activity, badgeBg, Color.TRANSPARENT, 0f));
+                row.addView(badge);
+
+                UiModels.attachPressScale(row);
+                row.setOnClickListener(v -> callbacks.onSelectLanHost(host));
+                if (host.trusted && !host.fingerprint.isEmpty()) {
+                    row.setOnLongClickListener(v -> {
+                        callbacks.onForgetLanHost(host);
+                        return true;
+                    });
+                }
+                card.addView(row, UiModels.bottomMarginLp(
+                    activity, i + 1 < lanHosts.size() ? 8f : 0f));
+            }
+        }
+        return card;
+    }
+
+    private View makeLanActionPill(Activity activity,
+                                   StudioDrawables.Palette palette,
+                                   String label,
+                                   boolean accent,
+                                   Runnable onTap) {
+        final TextView btn = new TextView(activity);
+        btn.setText(label);
+        btn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        btn.setTypeface(Typeface.DEFAULT_BOLD);
+        btn.setTextColor(accent ? palette.accent : palette.inkSecondary);
+        btn.setGravity(Gravity.CENTER);
+        btn.setPadding(
+            UiModels.dp(activity, 11f), UiModels.dp(activity, 6f),
+            UiModels.dp(activity, 11f), UiModels.dp(activity, 6f));
+        btn.setBackground(StudioDrawables.pill(
+            activity,
+            accent ? palette.accentSoft : palette.subtle,
+            accent ? palette.accentBorder : Color.TRANSPARENT,
+            accent ? 0.8f : 0f));
+        UiModels.attachPressScale(btn);
+        btn.setOnClickListener(v -> onTap.run());
+        return btn;
     }
 }

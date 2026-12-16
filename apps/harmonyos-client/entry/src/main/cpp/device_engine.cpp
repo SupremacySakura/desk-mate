@@ -1,6 +1,8 @@
 #include "device_engine.hpp"
 
 #include "deskmate/clock.hpp"
+#include "deskmate/lan_policy.hpp"
+#include "deskmate/platform/lan_host_service.hpp"
 #include "fd_byte_io.hpp"
 #include "video_decoder.hpp"
 
@@ -305,12 +307,106 @@ DeviceEngine::~DeviceEngine()
     (void)StopSession();
 }
 
+namespace {
+
+std::string ExtractJsonStringField(const std::string &json, std::string_view key)
+{
+    const std::string needle = "\"" + std::string(key) + "\"";
+    const std::size_t kpos = json.find(needle);
+    if (kpos == std::string::npos) {
+        return {};
+    }
+    const std::size_t colon = json.find(':', kpos + needle.size());
+    if (colon == std::string::npos) {
+        return {};
+    }
+    const std::size_t q1 = json.find('"', colon + 1);
+    if (q1 == std::string::npos) {
+        return {};
+    }
+    std::string out;
+    for (std::size_t i = q1 + 1; i < json.size(); ++i) {
+        const char c = json[i];
+        if (c == '\\' && i + 1 < json.size()) {
+            out.push_back(json[++i]);
+        } else if (c == '"') {
+            return out;
+        } else {
+            out.push_back(c);
+        }
+    }
+    return {};
+}
+
+int ExtractJsonIntField(const std::string &json, std::string_view key, int fallback)
+{
+    const std::string needle = "\"" + std::string(key) + "\"";
+    const std::size_t kpos = json.find(needle);
+    if (kpos == std::string::npos) {
+        return fallback;
+    }
+    const std::size_t colon = json.find(':', kpos + needle.size());
+    if (colon == std::string::npos) {
+        return fallback;
+    }
+    std::size_t pos = colon + 1;
+    while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t')) {
+        ++pos;
+    }
+    if (pos >= json.size()) {
+        return fallback;
+    }
+    char *endptr = nullptr;
+    const long val = std::strtol(json.c_str() + pos, &endptr, 10);
+    if (endptr == json.c_str() + pos) {
+        return fallback;
+    }
+    return static_cast<int>(val);
+}
+
+bool ExtractJsonBoolField(const std::string &json, std::string_view key, bool fallback)
+{
+    const std::string needle = "\"" + std::string(key) + "\"";
+    const std::size_t kpos = json.find(needle);
+    if (kpos == std::string::npos) {
+        return fallback;
+    }
+    const std::size_t colon = json.find(':', kpos + needle.size());
+    if (colon == std::string::npos) {
+        return fallback;
+    }
+    std::size_t pos = colon + 1;
+    while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t')) {
+        ++pos;
+    }
+    if (json.compare(pos, 4, "true") == 0) {
+        return true;
+    }
+    if (json.compare(pos, 5, "false") == 0) {
+        return false;
+    }
+    return fallback;
+}
+
+}  // namespace
+
 bool DeviceEngine::StartSession(int accessory_fd)
 {
     if (accessory_fd <= 0) {
         std::lock_guard lock(mutex_);
         last_error_ = "invalid accessory fd";
         return false;
+    }
+    // USB wired-first preemption: if a LAN session is running, stop it cleanly
+    // so the wired AOA session takes over immediately.
+    bool should_stop_lan = false;
+    {
+        std::lock_guard lock(mutex_);
+        should_stop_lan = (transport_kind_ == TransportKind::Lan);
+    }
+    if (should_stop_lan && (running_.load() || worker_.joinable())) {
+        OH_LOG_INFO(LOG_APP, "USB attached while LAN active; stopping LAN session (wired-first)");
+        (void)StopSession();
     }
     if (running_.load()) {
         return true;
@@ -322,6 +418,17 @@ bool DeviceEngine::StartSession(int accessory_fd)
     }
     {
         std::lock_guard lock(mutex_);
+        transport_kind_ = TransportKind::Usb;
+        lan_transport_label_ = "usb";
+        lan_ip_.clear();
+        lan_host_name_.clear();
+        lan_fingerprint_.clear();
+        lan_rtt_ms_ = -1.0;
+        lan_loss_pct_ = 0.0;
+        lan_fec_recovered_ = 0;
+        lan_unrecoverable_ = 0;
+        lan_bitrate_kbps_ = 0;
+        lan_error_.clear();
         accessory_fd_ = accessory_fd;
         stop_requested_.store(false);
         reconnect_requested_.store(false, std::memory_order_release);
@@ -341,15 +448,208 @@ bool DeviceEngine::StartSession(int accessory_fd)
     return true;
 }
 
+bool DeviceEngine::StartLan(const std::string &config_json)
+{
+    {
+        std::lock_guard lock(mutex_);
+        if (running_.load() && transport_kind_ == TransportKind::Usb) {
+            lan_error_ = "usb_active";
+            return false;
+        }
+    }
+    if (running_.load() || worker_.joinable()) {
+        (void)StopSession();
+    }
+    platform::LanConnectRequest req{};
+    req.host_ip = ExtractJsonStringField(config_json, "hostIp");
+    const int port_val = ExtractJsonIntField(config_json, "tcpPort", lan::kDefaultLanControlPort);
+    req.tcp_port = static_cast<std::uint16_t>(std::clamp(port_val, 1, 65535));
+    req.pin = ExtractJsonStringField(config_json, "pin");
+    req.qr_uri = ExtractJsonStringField(config_json, "qrUri");
+    req.expected_fingerprint = ExtractJsonStringField(config_json, "expectedFingerprint");
+    std::string trust_store_path = ExtractJsonStringField(config_json, "trustStorePath");
+    req.device_name = ExtractJsonStringField(config_json, "clientName");
+    if (req.device_name.empty()) {
+        req.device_name = "HarmonyOS DeskMate";
+    }
+    req.client_platform = protocol::ClientPlatform::HarmonyOS;
+    const int fec_int = ExtractJsonIntField(config_json, "fecMode", 0);
+    if (fec_int == 1) {
+        req.fec_mode = protocol::LanFecMode::High;
+    } else if (fec_int == 2) {
+        req.fec_mode = protocol::LanFecMode::Off;
+    } else {
+        req.fec_mode = protocol::LanFecMode::Auto;
+    }
+    (void)ExtractJsonBoolField(config_json, "preferUdpVideo", true);
+    req.allow_loopback = false;
+
+    // Fail-fast private LAN address validation (AGC filing-free compliance gate).
+    std::string target_ip = req.host_ip;
+    if (!req.qr_uri.empty()) {
+        lan::LanPairingEndpoint parsed;
+        if (lan::parse_pairing_uri(req.qr_uri, parsed, false) != lan::LanPolicyError::Ok) {
+            std::lock_guard lock(mutex_);
+            lan_error_ = "invalid_qr_uri";
+            last_error_ = "invalid LAN QR pairing URI";
+            return false;
+        }
+        target_ip = parsed.ip;
+    }
+    if (lan::validate_lan_address(target_ip, false) != lan::LanPolicyError::Ok) {
+        std::lock_guard lock(mutex_);
+        lan_error_ = "non_private_address";
+        last_error_ = "only private LAN IPv4 addresses are allowed";
+        return false;
+    }
+
+    {
+        std::lock_guard lock(mutex_);
+        transport_kind_ = TransportKind::Lan;
+        lan_connect_req_ = std::move(req);
+        lan_trust_store_path_ = std::move(trust_store_path);
+        lan_transport_label_ = "lan_connecting";
+        lan_ip_ = target_ip;
+        lan_host_name_.clear();
+        lan_fingerprint_.clear();
+        lan_rtt_ms_ = -1.0;
+        lan_loss_pct_ = 0.0;
+        lan_fec_recovered_ = 0;
+        lan_unrecoverable_ = 0;
+        lan_bitrate_kbps_ = 0;
+        lan_error_.clear();
+        stop_requested_.store(false);
+        reconnect_requested_.store(false, std::memory_order_release);
+        last_error_.clear();
+        session_failure_.clear();
+        session_state_ = "starting";
+        decoder_stats_ = {};
+        rx_bytes_ = 0;
+        active_codec_.clear();
+        active_resolution_.clear();
+        link_rtt_ms_ = -1.0;
+        ++sessions_started_;
+    }
+    running_.store(true);
+    worker_ = std::thread([this] { LanWorkerMain(); });
+    OH_LOG_INFO(LOG_APP, "LAN session worker started ip=%{public}s", target_ip.c_str());
+    return true;
+}
+
+bool DeviceEngine::StopLan()
+{
+    bool is_lan = false;
+    {
+        std::lock_guard lock(mutex_);
+        is_lan = (transport_kind_ == TransportKind::Lan);
+    }
+    if (!is_lan) {
+        return true;
+    }
+    return StopSession();
+}
+
+std::string DeviceEngine::DiscoverLanHostsJson(int timeout_ms) const
+{
+    const auto clamped = static_cast<std::uint32_t>(std::clamp(timeout_ms, 150, 3000));
+    platform::LanDiscoveryClient discovery;
+    const auto hosts = discovery.discover(clamped, lan::kDefaultLanDiscoveryUdpPort, false);
+    std::ostringstream out;
+    out << "[";
+    for (std::size_t i = 0; i < hosts.size(); ++i) {
+        if (i > 0) {
+            out << ",";
+        }
+        const auto &h = hosts[i];
+        out << "{"
+            << "\"ip\":\"" << JsonEscape(h.ip) << "\","
+            << "\"tcpPort\":" << h.tcp_port << ","
+            << "\"hostName\":\"" << JsonEscape(h.host_name) << "\","
+            << "\"osTag\":\"" << JsonEscape(h.os_tag) << "\","
+            << "\"fingerprint\":\"" << JsonEscape(h.fingerprint) << "\","
+            << "\"lastSeenMs\":" << h.last_seen_ms
+            << "}";
+    }
+    out << "]";
+    return out.str();
+}
+
+std::string DeviceEngine::GetLanTrustedHostsJson(const std::string &trust_store_path) const
+{
+    if (trust_store_path.empty()) {
+        return "[]";
+    }
+    platform::LanIdentityStore store;
+    if (!store.load_or_create(trust_store_path)) {
+        return "[]";
+    }
+    const auto devices = store.trusted_devices();
+    std::ostringstream out;
+    out << "[";
+    for (std::size_t i = 0; i < devices.size(); ++i) {
+        if (i > 0) {
+            out << ",";
+        }
+        out << "{"
+            << "\"fingerprint\":\"" << JsonEscape(devices[i].fingerprint) << "\","
+            << "\"name\":\"" << JsonEscape(devices[i].device_name) << "\","
+            << "\"lastSeenMs\":" << (devices[i].last_seen_epoch_s * 1000LL)
+            << "}";
+    }
+    out << "]";
+    return out.str();
+}
+
+bool DeviceEngine::ForgetLanHost(const std::string &trust_store_path,
+                                 const std::string &fingerprint) const
+{
+    if (trust_store_path.empty() || fingerprint.empty()) {
+        return false;
+    }
+    platform::LanIdentityStore store;
+    if (!store.load_or_create(trust_store_path)) {
+        return false;
+    }
+    return store.revoke_device(fingerprint);
+}
+
+std::string DeviceEngine::ParseLanPairingUriJson(const std::string &uri) const
+{
+    lan::LanPairingEndpoint parsed;
+    std::ostringstream out;
+    if (lan::parse_pairing_uri(uri, parsed, false) != lan::LanPolicyError::Ok) {
+        out << "{\"valid\":false,\"error\":\"invalid_lan_pairing_uri\"}";
+        return out.str();
+    }
+    out << "{"
+        << "\"valid\":true,"
+        << "\"version\":2,"
+        << "\"hostIp\":\"" << JsonEscape(parsed.ip) << "\","
+        << "\"tcpPort\":" << parsed.port << ","
+        << "\"fingerprint\":\"" << JsonEscape(parsed.fingerprint_hex) << "\","
+        << "\"token\":\"" << JsonEscape(lan::hex_encode(parsed.token)) << "\","
+        << "\"name\":\"" << JsonEscape(parsed.name) << "\""
+        << "}";
+    return out.str();
+}
+
 bool DeviceEngine::StopSession()
 {
     if (!worker_.joinable()) {
         running_.store(false);
+        std::lock_guard lock(mutex_);
+        transport_kind_ = TransportKind::None;
+        lan_transport_label_ = "none";
         return true;
     }
     RequestStop();
     worker_.join();
     running_.store(false);
+    {
+        std::lock_guard lock(mutex_);
+        transport_kind_ = TransportKind::None;
+        lan_transport_label_ = "none";
+    }
     OH_LOG_INFO(LOG_APP, "session worker joined");
     return true;
 }
@@ -2333,6 +2633,623 @@ void DeviceEngine::WorkerMain()
     OH_LOG_INFO(LOG_APP, "session worker exited");
 }
 
+void DeviceEngine::DrainLanVideo(platform::LanClientSession &lan_client)
+{
+    if (session_ == nullptr || decoder_ == nullptr) {
+        return;
+    }
+    std::uint32_t expected_stream_id = 0;
+    double target_fps = 60.0;
+    {
+        std::lock_guard lock(mutex_);
+        expected_stream_id = decoder_stream_id_;
+        if (active_stream_.has_value()) {
+            target_fps = protocol::decode_refresh_hz(
+                active_stream_->profile.resolution.refresh_hz);
+        }
+    }
+    const bool paused = session_->state() == SessionState::Paused;
+    auto tcp_frames = session_->take_video_frames();
+    for (auto &frame : tcp_frames) {
+        lan_client.note_tcp_fallback_frame();
+        if (paused ||
+            (expected_stream_id != 0 &&
+             frame.header.video_stream_id != expected_stream_id)) {
+            std::lock_guard lock(mutex_);
+            ++frames_dropped_;
+            continue;
+        }
+        const bool keyframe =
+            (frame.header.flags & protocol::kFlagKeyFrame) != 0;
+        if (decoder_->Push(std::move(frame.payload),
+                           static_cast<std::int64_t>(frame.header.timestamp_us),
+                           keyframe)) {
+            std::lock_guard lock(mutex_);
+            ++frames_received_;
+        } else {
+            std::lock_guard lock(mutex_);
+            ++frames_dropped_;
+        }
+    }
+    const std::uint64_t now_us = static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+    const std::uint64_t frame_interval_us =
+        target_fps > 1.0 ? static_cast<std::uint64_t>(1'000'000.0 / target_fps)
+                         : 16'667ULL;
+    std::uint32_t rtt_u32 = 0U;
+    {
+        std::lock_guard lock(mutex_);
+        if (link_rtt_ms_ > 0.0) {
+            rtt_u32 = static_cast<std::uint32_t>(link_rtt_ms_ * 1000.0);
+        }
+    }
+    auto media = lan_client.pump_media(*session_, now_us, frame_interval_us, rtt_u32);
+    for (auto &frame : media.udp_frames) {
+        if (paused ||
+            (expected_stream_id != 0 &&
+             frame.video_stream_id != expected_stream_id)) {
+            std::lock_guard lock(mutex_);
+            ++frames_dropped_;
+            continue;
+        }
+        const bool keyframe = frame.is_keyframe;
+        if (decoder_->Push(std::move(frame.payload),
+                           static_cast<std::int64_t>(frame.timestamp_us),
+                           keyframe)) {
+            std::lock_guard lock(mutex_);
+            ++frames_received_;
+        } else {
+            std::lock_guard lock(mutex_);
+            ++frames_dropped_;
+        }
+    }
+    if ((media.should_request_idr || decoder_->consume_keyframe_request()) &&
+        session_->state() == SessionState::Streaming) {
+        (void)session_->request_idr();
+    }
+    (void)lan_client.flush_tx();
+}
+
+void DeviceEngine::LanWorkerMain()
+{
+    const int created_wake_fd = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (created_wake_fd < 0) {
+        std::lock_guard lock(mutex_);
+        last_error_ = "eventfd creation failed";
+        lan_error_ = "eventfd_failed";
+        running_.store(false);
+        return;
+    }
+    wake_fd_.store(created_wake_fd, std::memory_order_release);
+    protocol::SteadyClock clock;
+    EngineBoundary boundary(this);
+    TickTimer timer(created_wake_fd);
+    timer.Start();
+
+    platform::LanConnectRequest req{};
+    std::string trust_store_path;
+    {
+        std::lock_guard lock(mutex_);
+        req = lan_connect_req_;
+        trust_store_path = lan_trust_store_path_;
+    }
+
+    platform::LanIdentityStore identity_store;
+    if (!identity_store.load_or_create(trust_store_path)) {
+        timer.Stop();
+        const int old_wake_fd = wake_fd_.exchange(-1, std::memory_order_acq_rel);
+        if (old_wake_fd >= 0) {
+            ::close(old_wake_fd);
+        }
+        {
+            std::lock_guard lock(mutex_);
+            lan_error_ = "identity_store_error";
+            last_error_ = "failed to load LAN identity store";
+            session_failure_ = "identity_store_error";
+            session_state_ = "error";
+            lan_transport_label_ = "none";
+            ++worker_exits_;
+        }
+        running_.store(false);
+        return;
+    }
+
+    platform::LanClientSession lan_client(identity_store);
+    const auto conn_err = lan_client.connect(req, &stop_requested_);
+    if (conn_err != platform::LanClientError::None || stop_requested_.load()) {
+        const auto err_stats = lan_client.stats();
+        const std::string err_code = std::string(platform::lan_client_error_name(conn_err));
+        const std::string detail = err_stats.last_error_detail;
+        OH_LOG_ERROR(LOG_APP, "LAN connect failed err=%{public}s detail=%{public}s",
+                     err_code.c_str(), detail.c_str());
+        timer.Stop();
+        const int old_wake_fd = wake_fd_.exchange(-1, std::memory_order_acq_rel);
+        if (old_wake_fd >= 0) {
+            ::close(old_wake_fd);
+        }
+        {
+            std::lock_guard lock(mutex_);
+            lan_error_ = err_code;
+            last_error_ = detail.empty() ? err_code : detail;
+            session_failure_ = err_code;
+            session_state_ = "error";
+            lan_transport_label_ = "none";
+            ++worker_exits_;
+        }
+        running_.store(false);
+        return;
+    }
+
+    {
+        const auto init_stats = lan_client.stats();
+        std::lock_guard lock(mutex_);
+        lan_ip_ = init_stats.host_ip;
+        lan_host_name_ = init_stats.host_name;
+        lan_fingerprint_ = init_stats.host_fingerprint;
+        lan_transport_label_ = "lan_tcp";
+        lan_error_.clear();
+        last_error_.clear();
+    }
+
+    active_color_profile_.store(0, std::memory_order_release);
+    active_dynamic_range_.store(0, std::memory_order_release);
+    hdr_fallback_8bit_.store(false, std::memory_order_release);
+    runtime_main10_fallback_.store(false, std::memory_order_release);
+    decoder_is_10bit_ = false;
+    last_color_profile_rev_ = 0;
+    color_profile_dirty_.store(
+        color_profile_mode_.load(std::memory_order_acquire) != 0 ||
+            dynamic_range_mode_.load(std::memory_order_acquire) != 0,
+        std::memory_order_release);
+
+    const CapabilitySet capabilities = BuildDeviceCapabilities();
+    DeviceSessionConfig session_config;
+    session_config.session_nonce = RandomNonce();
+    session_config.capabilities = capabilities;
+    session_config.client_platform = protocol::ClientPlatform::HarmonyOS;
+    session_config.limits.initial_idr_timeout_ns = 10'000'000'000ULL;
+    session_config.supports_clipboard_sync = true;
+    {
+        std::lock_guard lock(mutex_);
+        active_pixel_format_.clear();
+        session_failure_.clear();
+        active_stream_.reset();
+        previous_stream_.reset();
+        pending_profile_.reset();
+        decoder_stream_id_ = 0;
+        profile_dirty_ = false;
+        release_requested_ = false;
+        link_rtt_ms_ = -1.0;
+        clock_offset_us_ = 0;
+        work_mode_ = 1;
+        work_mode_rejection_count_ = 0;
+        work_mode_ack_revision_ = 0;
+        host_capabilities_ = protocol::HostCapabilities{};
+        clipboard_sync_negotiated_ = false;
+        clipboard_outbound_queue_.clear();
+        clipboard_inbound_queue_.clear();
+        has_pending_clipboard_.store(false, std::memory_order_release);
+        ++mic_.session_gen;
+        ++mic_.request_gen;
+        mic_.active_session_gen = 0;
+        mic_.active_request_gen = 0;
+        mic_.requested = false;
+        mic_.muted = false;
+        mic_.uplink_queue.clear();
+        mic_.control_outbound_queue.clear();
+        has_pending_mic_uplink_.store(false, std::memory_order_release);
+        has_pending_mic_control_.store(false, std::memory_order_release);
+        tablet_target_width_ = 0;
+        tablet_target_height_ = 0;
+        touchbar_granted_mask_ = 0;
+        tb_system_.reset();
+        tb_media_.reset();
+        tb_media_rx_us_ = 0;
+        tb_lyric_.reset();
+        tb_art_.reset();
+        tb_art_base64_.clear();
+        tb_spectrum_.reset();
+        ++tb_media_version_;
+        ++tb_art_version_;
+        ++tb_spectrum_version_;
+        ++touchbar_version_;
+        session_ = std::make_unique<DeviceSession>(
+            *lan_client.byte_io(), clock, std::move(session_config), &boundary);
+    }
+    session_->start();
+
+    desired_work_mode_.store(1, std::memory_order_release);
+    pending_work_mode_.store(0, std::memory_order_release);
+    quality_dirty_.store(
+        stream_quality_preset_.load(std::memory_order_acquire) != 0 ||
+            max_bitrate_mbps_.load(std::memory_order_acquire) != 0,
+        std::memory_order_release);
+    pending_decoder_recovery_ = false;
+    pending_decoder_recovery_reason_ = nullptr;
+    config_dirty_.store(true, std::memory_order_release);
+
+    SessionState last_published_state = SessionState::Idle;
+    std::uint32_t configured_lan_video_stream_id = 0;
+    stall_last_received_ = frames_received_;
+    stall_last_rendered_ = 0;
+    stall_since_ = std::chrono::steady_clock::now();
+    last_decoder_recovery_ = {};
+    last_clock_sync_ = {};
+
+    while (!stop_requested_.load()) {
+        pollfd wake_pfd{created_wake_fd, POLLIN, 0};
+        const int ready = ::poll(&wake_pfd, 1, 2);
+        if (ready < 0 && errno != EINTR) {
+            std::lock_guard lock(mutex_);
+            last_error_ = std::string("LAN poll failed: ") + std::strerror(errno);
+            lan_error_ = "io_error";
+            break;
+        }
+        const bool woke_by_eventfd = (wake_pfd.revents & POLLIN) != 0;
+        if (woke_by_eventfd) {
+            PumpTimer();
+        }
+
+        if (has_pending_input_.exchange(false, std::memory_order_acq_rel)) {
+            std::deque<InputEvent> pending_input;
+            {
+                std::lock_guard lock(mutex_);
+                pending_input.swap(input_queue_);
+            }
+            std::uint64_t sent = 0;
+            std::uint64_t rejected = 0;
+            for (const InputEvent &event : pending_input) {
+                if (session_ != nullptr &&
+                    session_->send_input(event) == SessionCommandStatus::Ok) {
+                    ++sent;
+                } else {
+                    ++rejected;
+                }
+            }
+            if (sent > 0 || rejected > 0) {
+                std::lock_guard lock(mutex_);
+                input_events_sent_ += sent;
+                input_events_rejected_ += rejected;
+            }
+        }
+        if (has_pending_pen_input_.exchange(false, std::memory_order_acq_rel)) {
+            std::deque<protocol::PenInputEvent> pending_pen;
+            {
+                std::lock_guard lock(mutex_);
+                pending_pen.swap(pen_input_queue_);
+            }
+            std::uint64_t sent = 0;
+            std::uint64_t rejected = 0;
+            for (const protocol::PenInputEvent &event : pending_pen) {
+                if (session_ != nullptr &&
+                    session_->send_pen_input(event) == SessionCommandStatus::Ok) {
+                    ++sent;
+                } else {
+                    ++rejected;
+                }
+            }
+            if (sent > 0 || rejected > 0) {
+                std::lock_guard lock(mutex_);
+                input_events_sent_ += sent;
+                input_events_rejected_ += rejected;
+            }
+        }
+        const int pending_wm = pending_work_mode_.load(std::memory_order_acquire);
+        if (pending_wm != 0 && session_ != nullptr &&
+            session_->state() == SessionState::Streaming) {
+            const auto target_wm = static_cast<protocol::WorkMode>(pending_wm);
+            if (session_->request_work_mode(target_wm) == SessionCommandStatus::Ok) {
+                pending_work_mode_.store(0, std::memory_order_release);
+                if (target_wm == protocol::WorkMode::ExtendedDisplay ||
+                    target_wm == protocol::WorkMode::MirrorDisplay) {
+                    stall_last_received_ = frames_received_;
+                    stall_last_rendered_ =
+                        decoder_ != nullptr ? decoder_->stats().frames_rendered : 0;
+                    stall_since_ = std::chrono::steady_clock::now();
+                }
+            }
+        }
+        if (quality_dirty_.load(std::memory_order_acquire) &&
+            session_ != nullptr &&
+            session_->state() == SessionState::Streaming) {
+            const bool host_supports_quality =
+                (session_->host_capabilities().input_capabilities &
+                 protocol::kInputCapStreamQuality) != 0;
+            if (!host_supports_quality) {
+                quality_dirty_.store(false, std::memory_order_release);
+            } else {
+                protocol::StreamQualityMessage qmsg;
+                qmsg.preset = static_cast<protocol::StreamQualityPreset>(
+                    stream_quality_preset_.load(std::memory_order_acquire));
+                qmsg.chroma_hint = protocol::StreamChromaHint::Auto420;
+                qmsg.max_bitrate_mbps = static_cast<std::uint16_t>(
+                    max_bitrate_mbps_.load(std::memory_order_acquire));
+                if (session_->request_stream_quality(qmsg) == SessionCommandStatus::Ok) {
+                    quality_dirty_.store(false, std::memory_order_release);
+                }
+            }
+        }
+        if (color_profile_dirty_.load(std::memory_order_acquire) &&
+            session_ != nullptr &&
+            session_->state() == SessionState::Streaming) {
+            const auto host_caps_flags = session_->host_capabilities().input_capabilities;
+            const bool host_supports_color =
+                (host_caps_flags & protocol::kInputCapColorProfile) != 0;
+            const bool host_supports_hdr10 =
+                (host_caps_flags & protocol::kInputCapHdr10) != 0;
+            if (!host_supports_color) {
+                color_profile_dirty_.store(false, std::memory_order_release);
+                active_color_profile_.store(0, std::memory_order_release);
+                active_dynamic_range_.store(0, std::memory_order_release);
+                if (decoder_ != nullptr) {
+                    decoder_->SetColorProfileState(0, 0, decoder_is_10bit_);
+                }
+            } else {
+                int effective_dr = dynamic_range_mode_.load(std::memory_order_acquire);
+                if (!host_supports_hdr10 || !CanUseHardwareMain10()) {
+                    effective_dr = 0;
+                } else if (effective_dr == 2 && !client_supports_hdr10_display_) {
+                    effective_dr = 1;
+                }
+                protocol::ColorProfileMessage cmsg{};
+                cmsg.flags = 0;
+                cmsg.color_mode = static_cast<protocol::ColorProfileMode>(
+                    color_profile_mode_.load(std::memory_order_acquire));
+                cmsg.dynamic_range_mode = static_cast<protocol::DynamicRangeMode>(effective_dr);
+                cmsg = protocol::sanitize_outgoing_color_profile(cmsg, host_supports_hdr10);
+                if (session_->send_color_profile(cmsg) == SessionCommandStatus::Ok) {
+                    color_profile_dirty_.store(false, std::memory_order_release);
+                    if (!host_supports_hdr10) {
+                        active_dynamic_range_.store(0, std::memory_order_release);
+                    }
+                }
+            }
+        }
+        if (has_pending_touchbar_.exchange(false, std::memory_order_acq_rel)) {
+            std::deque<protocol::ReceivedTouchBarMessage> pending_tb;
+            {
+                std::lock_guard lock(mutex_);
+                pending_tb.swap(touchbar_outbound_queue_);
+            }
+            for (const auto &tb_msg : pending_tb) {
+                if (session_ != nullptr) {
+                    (void)session_->send_touch_bar_message(tb_msg.opcode, tb_msg.body);
+                }
+            }
+        }
+        if (has_pending_clipboard_.exchange(false, std::memory_order_acq_rel)) {
+            std::deque<std::string> pending_clip;
+            {
+                std::lock_guard lock(mutex_);
+                pending_clip.swap(clipboard_outbound_queue_);
+            }
+            for (const auto &clip_utf8 : pending_clip) {
+                if (session_ != nullptr) {
+                    (void)session_->send_clipboard_text(clip_utf8);
+                }
+            }
+        }
+        if (has_pending_mic_control_.exchange(false, std::memory_order_acq_rel)) {
+            std::deque<protocol::MicControlMessage> pending_mic_ctrl;
+            {
+                std::lock_guard lock(mutex_);
+                pending_mic_ctrl.swap(mic_.control_outbound_queue);
+            }
+            for (const auto &mmsg : pending_mic_ctrl) {
+                if (session_ != nullptr) {
+                    (void)session_->send_mic_control(mmsg);
+                }
+            }
+        }
+        if (has_pending_mic_uplink_.exchange(false, std::memory_order_acq_rel)) {
+            std::deque<protocol::AudioFrame> pending_uplink;
+            bool allow_send = false;
+            {
+                std::lock_guard lock(mutex_);
+                allow_send = mic_.active && !mic_.muted &&
+                             lifecycle_ != "background" &&
+                             mic_.active_session_gen == mic_.session_gen &&
+                             mic_.active_request_gen == mic_.request_gen;
+                if (allow_send) {
+                    pending_uplink.swap(mic_.uplink_queue);
+                } else {
+                    mic_.uplink_queue.clear();
+                }
+            }
+            if (allow_send) {
+                const std::uint64_t uplink_now_us = static_cast<std::uint64_t>(
+                    std::chrono::duration_cast<std::chrono::microseconds>(
+                        std::chrono::steady_clock::now().time_since_epoch())
+                        .count());
+                for (const auto &uframe : pending_uplink) {
+                    if (session_ != nullptr) {
+                        (void)session_->send_uplink_audio_frame(uframe, uplink_now_us);
+                    }
+                }
+            }
+        }
+
+        session_->pump();
+
+        if (config_dirty_.exchange(false, std::memory_order_acq_rel)) {
+            bool dirty = false;
+            bool release = false;
+            bool foreground_recovery = false;
+            {
+                std::lock_guard lock(mutex_);
+                dirty = profile_dirty_;
+                release = release_requested_;
+                release_requested_ = false;
+                foreground_recovery = foreground_recovery_requested_;
+                foreground_recovery_requested_ = false;
+            }
+            if (release && decoder_ != nullptr) {
+                decoder_->Close();
+                decoder_.reset();
+                std::lock_guard lock(mutex_);
+                decoder_stream_id_ = 0;
+            }
+            ApplyPendingSurface();
+            if (dirty) {
+                (void)EnsureDecoder();
+            }
+            if (foreground_recovery &&
+                session_->state() == SessionState::Streaming &&
+                session_->work_mode() != protocol::WorkMode::KeyboardTrackpad &&
+                session_->work_mode() != protocol::WorkMode::DrawingTablet) {
+                RecoverDecoder("foreground_resume");
+            }
+        }
+
+        if (session_->state() == SessionState::Streaming) {
+            std::uint32_t current_stream_id = 0;
+            {
+                std::lock_guard lock(mutex_);
+                if (active_stream_.has_value()) {
+                    current_stream_id = active_stream_->video_stream_id;
+                }
+            }
+            if (current_stream_id != 0 && current_stream_id != configured_lan_video_stream_id) {
+                if (lan_client.send_video_config(*session_, current_stream_id, 0)) {
+                    configured_lan_video_stream_id = current_stream_id;
+                }
+            }
+        }
+
+        DrainLanVideo(lan_client);
+        DrainAudio();
+        DrainMicControl();
+        DrainTouchBar();
+        DrainClipboard();
+        if (decoder_ != nullptr && decoder_->consume_recovery_request()) {
+            RecoverDecoder("decoder_error");
+        } else if (pending_decoder_recovery_) {
+            RecoverDecoder(pending_decoder_recovery_reason_ != nullptr
+                               ? pending_decoder_recovery_reason_
+                               : "deferred_recovery");
+        }
+
+        const SessionState current_state = session_->state();
+        if (current_state == SessionState::Streaming) {
+            const auto sync_now = std::chrono::steady_clock::now();
+            if (last_clock_sync_.time_since_epoch().count() == 0 ||
+                sync_now - last_clock_sync_ >= std::chrono::seconds(1)) {
+                (void)session_->request_clock_sync();
+                last_clock_sync_ = sync_now;
+            }
+        }
+        if (woke_by_eventfd || current_state != last_published_state ||
+            session_->is_terminal()) {
+            last_published_state = current_state;
+            const VideoDecoder::Stats latest_decoder =
+                decoder_ != nullptr ? decoder_->stats() : VideoDecoder::Stats{};
+            const auto clock_est = session_->clock_estimate();
+            const auto host_caps = session_->host_capabilities();
+            const auto tablet_info = session_->tablet_target_info();
+            const int cur_wm = static_cast<int>(session_->work_mode());
+            const auto rej_count = session_->work_mode_rejection_count();
+            const auto wm_ack_rev = session_->work_mode_ack_revision();
+            const bool clip_negotiated = session_->clipboard_sync_negotiated();
+            const auto color_rev = session_->color_profile_revision();
+            if (color_rev != last_color_profile_rev_) {
+                last_color_profile_rev_ = color_rev;
+                const auto ack = session_->color_profile();
+                const int effective_mode = static_cast<int>(ack.color_mode);
+                const int effective_dr = static_cast<int>(ack.dynamic_range_mode);
+                const bool fallback_8bit =
+                    ((ack.flags & protocol::kColorProfileFlagFallback8Bit) != 0) ||
+                    runtime_main10_fallback_.load(std::memory_order_acquire);
+                active_color_profile_.store(effective_mode, std::memory_order_release);
+                active_dynamic_range_.store(effective_dr, std::memory_order_release);
+                hdr_fallback_8bit_.store(fallback_8bit, std::memory_order_release);
+                if (decoder_ != nullptr) {
+                    decoder_->SetColorProfileState(
+                        effective_mode, effective_dr, decoder_is_10bit_);
+                }
+            }
+            const auto lstats = lan_client.stats();
+            std::lock_guard lock(mutex_);
+            decoder_stats_ = latest_decoder;
+            rx_bytes_ = lan_client.tcp_rx_bytes();
+            work_mode_ = cur_wm;
+            work_mode_rejection_count_ = rej_count;
+            work_mode_ack_revision_ = wm_ack_rev;
+            host_capabilities_ = host_caps;
+            clipboard_sync_negotiated_ = clip_negotiated;
+            tablet_target_width_ =
+                tablet_info.has_value() ? tablet_info->target_width_px : 0;
+            tablet_target_height_ =
+                tablet_info.has_value() ? tablet_info->target_height_px : 0;
+            lan_transport_label_ =
+                lstats.udp_active ? "lan_udp_fec" : "lan_tcp";
+            lan_ip_ = lstats.host_ip;
+            lan_host_name_ = lstats.host_name;
+            lan_fingerprint_ = lstats.host_fingerprint;
+            lan_loss_pct_ = static_cast<double>(lstats.loss_ppm) / 10000.0;
+            lan_fec_recovered_ = lstats.fec_recovered_frames;
+            lan_unrecoverable_ = lstats.unrecoverable_frames;
+            lan_bitrate_kbps_ = lstats.rx_bitrate_kbps;
+            if (clock_est.has_value()) {
+                link_rtt_ms_ = static_cast<double>(clock_est->rtt_ns) / 1'000'000.0;
+                lan_rtt_ms_ = link_rtt_ms_;
+                clock_offset_us_ = clock_est->offset_ns / 1000LL;
+            } else if (lstats.rtt_us > 0) {
+                lan_rtt_ms_ = static_cast<double>(lstats.rtt_us) / 1000.0;
+            }
+            session_state_ = StateName(current_state);
+            if (current_state == SessionState::Streaming) {
+                last_error_.clear();
+                lan_error_.clear();
+            }
+            if (session_->failure().has_value()) {
+                session_failure_ =
+                    std::string(protocol::session_failure_name(*session_->failure()));
+            }
+        }
+
+        if (session_->is_terminal()) {
+            break;
+        }
+    }
+
+    timer.Stop();
+    lan_client.disconnect();
+    if (decoder_ != nullptr) {
+        decoder_->Close();
+        decoder_.reset();
+    }
+    if (audio_player_ != nullptr) {
+        audio_player_->Close();
+        audio_player_.reset();
+    }
+    StopMicCaptureInternal();
+    last_audio_frame_at_ = {};
+    {
+        std::lock_guard lock(mutex_);
+        audio_active_ = false;
+        clipboard_sync_negotiated_ = false;
+        clipboard_outbound_queue_.clear();
+        has_pending_clipboard_.store(false, std::memory_order_release);
+    }
+    session_.reset();
+    const int old_wake_fd = wake_fd_.exchange(-1, std::memory_order_acq_rel);
+    if (old_wake_fd >= 0) {
+        ::close(old_wake_fd);
+    }
+    {
+        std::lock_guard lock(mutex_);
+        ++worker_exits_;
+        if (session_state_ != "error") {
+            session_state_ = "stopped";
+        }
+        lan_transport_label_ = "none";
+    }
+    running_.store(false);
+    OH_LOG_INFO(LOG_APP, "LAN session worker exited");
+}
+
 std::string DeviceEngine::SnapshotJson() const
 {
     std::lock_guard lock(mutex_);
@@ -2419,7 +3336,17 @@ std::string DeviceEngine::SnapshotJson() const
          << "\"micControlSeq\":" << mic_.control_seq << ","
          << "\"micSessionGen\":" << mic_.session_gen << ","
          << "\"micRequestGen\":" << mic_.request_gen << ","
-         << "\"error\":\"" << last_error_ << "\""
+         << "\"transport\":\"" << JsonEscape(lan_transport_label_) << "\","
+         << "\"lanIp\":\"" << JsonEscape(lan_ip_) << "\","
+         << "\"lanHostName\":\"" << JsonEscape(lan_host_name_) << "\","
+         << "\"lanFingerprint\":\"" << JsonEscape(lan_fingerprint_) << "\","
+         << "\"lanRttMs\":" << lan_rtt_ms_ << ","
+         << "\"lanLossPct\":" << lan_loss_pct_ << ","
+         << "\"lanFecRecovered\":" << lan_fec_recovered_ << ","
+         << "\"lanUnrecoverable\":" << lan_unrecoverable_ << ","
+         << "\"lanBitrateKbps\":" << lan_bitrate_kbps_ << ","
+         << "\"lanError\":\"" << JsonEscape(lan_error_) << "\","
+         << "\"error\":\"" << JsonEscape(last_error_) << "\""
          << "}";
     return json.str();
 }

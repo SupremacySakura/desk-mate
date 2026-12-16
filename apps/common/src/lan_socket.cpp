@@ -982,6 +982,45 @@ deskmate::protocol::IoResult UdpSocket::send_to(
   }
 }
 
+deskmate::protocol::IoResult UdpSocket::send_limited_broadcast(
+    std::span<const std::uint8_t> data, std::uint16_t port) noexcept {
+  if (fd_ == kInvalidNativeSocket) {
+    return {deskmate::protocol::IoStatus::Closed, 0};
+  }
+  if (port == 0) {
+    return {deskmate::protocol::IoStatus::Error, 0};
+  }
+  sockaddr_in addr{};
+  std::memset(&addr, 0, sizeof(addr));
+  addr.sin_family = AF_INET;
+  addr.sin_port = htons(port);
+  addr.sin_addr.s_addr = htonl(INADDR_BROADCAST);
+
+  while (true) {
+#if defined(_WIN32)
+    const int n = ::sendto(static_cast<SOCKET>(fd_),
+                           reinterpret_cast<const char*>(data.data()),
+                           static_cast<int>(data.size()), 0,
+                           reinterpret_cast<const sockaddr*>(&addr),
+                           sizeof(addr));
+#else
+    const ssize_t n =
+        ::sendto(fd_, data.data(), data.size(), 0,
+                 reinterpret_cast<const sockaddr*>(&addr), sizeof(addr));
+#endif
+    if (n >= 0) {
+      return {deskmate::protocol::IoStatus::Ok, static_cast<std::size_t>(n)};
+    }
+    if (is_interrupted_error()) {
+      continue;
+    }
+    if (is_would_block_error()) {
+      return {deskmate::protocol::IoStatus::WouldBlock, 0};
+    }
+    return {deskmate::protocol::IoStatus::Error, 0};
+  }
+}
+
 deskmate::protocol::IoResult UdpSocket::recv_from(
     std::span<std::uint8_t> out, std::string& peer_ip,
     std::uint16_t& peer_port, bool allow_loopback) {

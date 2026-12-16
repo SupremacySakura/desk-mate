@@ -102,6 +102,10 @@ build "$BUILD/lan-host-service-tests" \
   "$ROOT/apps/common/tests/lan_host_service_tests.cpp" \
   "${COMMON_SOURCES[@]}" "${CORE_SOURCES[@]}"
 
+build "$BUILD/lan-client-server-e2e-tests" \
+  "$ROOT/apps/common/tests/lan_client_server_e2e_tests.cpp" \
+  "${COMMON_SOURCES[@]}" "${CORE_SOURCES[@]}"
+
 build "$BUILD/harmonyos-mic-lifecycle-tests" \
   -I"$ROOT/apps/harmonyos-client/entry/src/main/cpp" \
   "$ROOT/apps/harmonyos-client/tests/mic_capture_lifecycle_test.cpp"
@@ -115,6 +119,7 @@ bash "$ROOT/apps/common/tests/run_android_io_test.sh"
 "$BUILD/aoa-session-tests"
 "$BUILD/windows-contract-tests"
 "$BUILD/lan-host-service-tests"
+"$BUILD/lan-client-server-e2e-tests"
 "$BUILD/harmonyos-mic-lifecycle-tests"
 
 echo "all platform test suites passed"

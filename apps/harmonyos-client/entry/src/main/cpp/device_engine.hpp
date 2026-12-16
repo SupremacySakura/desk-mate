@@ -1,6 +1,7 @@
 #pragma once
 
 #include "audio_player.hpp"
+#include "deskmate/platform/lan_client_service.hpp"
 #include "deskmate/session.hpp"
 #include "mic_capture_lifecycle.hpp"
 #include "mic_capturer.hpp"
@@ -35,6 +36,13 @@ public:
     ~DeviceEngine();
 
     bool StartSession(int accessory_fd);
+    bool StartLan(const std::string &config_json);
+    bool StopLan();
+    std::string DiscoverLanHostsJson(int timeout_ms) const;
+    std::string GetLanTrustedHostsJson(const std::string &trust_store_path) const;
+    bool ForgetLanHost(const std::string &trust_store_path,
+                       const std::string &fingerprint) const;
+    std::string ParseLanPairingUriJson(const std::string &uri) const;
     // Non-blocking: sets the stop flag and pokes the wake eventfd. ArkTS must
     // call usbManager.closeAccessory() between RequestStop() and StopSession():
     // only the official close produces the POLLHUP that unblocks poll().
@@ -100,9 +108,13 @@ public:
                         std::uint32_t video_stream_id);
 
 private:
+    enum class TransportKind { None, Usb, Lan };
+
     DeviceEngine();
 
     void WorkerMain();
+    void LanWorkerMain();
+    void DrainLanVideo(platform::LanClientSession &lan_client);
     protocol::CapabilitySet BuildDeviceCapabilities() const;
     bool EnsureDecoder();
     void ApplyPendingSurface();
@@ -225,6 +237,20 @@ private:
     bool clipboard_sync_negotiated_ = false;
     mutable std::mutex clipboard_cb_mutex_;
     ClipboardCallback clipboard_callback_;
+
+    TransportKind transport_kind_ = TransportKind::None;
+    platform::LanConnectRequest lan_connect_req_{};
+    std::string lan_trust_store_path_;
+    std::string lan_transport_label_ = "none";
+    std::string lan_ip_;
+    std::string lan_host_name_;
+    std::string lan_fingerprint_;
+    double lan_rtt_ms_ = -1.0;
+    double lan_loss_pct_ = 0.0;
+    std::uint64_t lan_fec_recovered_ = 0;
+    std::uint64_t lan_unrecoverable_ = 0;
+    std::uint32_t lan_bitrate_kbps_ = 0;
+    std::string lan_error_;
 };
 
 }  // namespace deskmate::device

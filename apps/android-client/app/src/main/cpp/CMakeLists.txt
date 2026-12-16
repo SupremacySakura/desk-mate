@@ -39,6 +39,9 @@ if(NOT TARGET deskmate_platform_common)
         ${DESKMATE_COMMON_DIR}/src/annex_b.cpp
         ${DESKMATE_COMMON_DIR}/src/aoa.cpp
         ${DESKMATE_COMMON_DIR}/src/input_frames.cpp
+        ${DESKMATE_COMMON_DIR}/src/lan_client_service.cpp
+        ${DESKMATE_COMMON_DIR}/src/lan_host_service.cpp
+        ${DESKMATE_COMMON_DIR}/src/lan_socket.cpp
         ${DESKMATE_COMMON_DIR}/src/session_profile.cpp
     )
     target_include_directories(deskmate_platform_common PUBLIC

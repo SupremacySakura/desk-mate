@@ -5,6 +5,7 @@
 #include "video_decoder.hpp"
 
 #include "deskmate/platform/input_frames.hpp"
+#include "deskmate/platform/lan_client_service.hpp"
 #include "deskmate/session.hpp"
 
 #include <atomic>
@@ -34,14 +35,29 @@ class ClientEngine {
 
   bool start(int accessory_fd, ANativeWindow* window, int width, int height,
              int refresh_hz, std::string& error);
+  bool start_lan(const deskmate::platform::LanConnectRequest& req,
+                 const std::string& trust_store_path, ANativeWindow* window,
+                 int width, int height, int refresh_hz, std::string& error);
+  void stop_lan();
   // Non-blocking. Java must close the accessory after this returns to wake
   // poll() with POLLHUP on platforms where the driver blocks reads.
   bool reconnect_session();
   void request_stop();
   void stop();
   [[nodiscard]] bool running() const {
-    return running_.load(std::memory_order_acquire);
+    return running_.load(std::memory_order_acquire) ||
+           lan_running_.load(std::memory_order_acquire);
   }
+  [[nodiscard]] bool lan_running() const {
+    return lan_running_.load(std::memory_order_acquire);
+  }
+
+  static std::string discover_lan_hosts_json(int timeout_ms);
+  static std::string get_lan_trusted_hosts_json(
+      const std::string& trust_store_path);
+  static bool forget_lan_host(const std::string& trust_store_path,
+                              const std::string& fingerprint);
+  static std::string parse_lan_pairing_uri_json(const std::string& uri);
 
   void set_surface(ANativeWindow* window);
   void set_viewport(int width, int height);
@@ -165,6 +181,16 @@ class ClientEngine {
     std::string trackpad_backend{"unknown"};
     std::uint32_t input_capabilities{0};
     bool audio_active{false};
+    std::string transport{"none"};
+    std::string lan_ip;
+    std::string lan_host_name;
+    std::string lan_fingerprint;
+    double lan_rtt_ms{-1.0};
+    double lan_loss_pct{0.0};
+    std::uint64_t lan_fec_recovered{0};
+    std::uint64_t lan_unrecoverable{0};
+    std::uint32_t lan_bitrate_kbps{0};
+    std::string lan_error;
   };
   [[nodiscard]] Snapshot snapshot() const;
 
@@ -174,7 +200,11 @@ class ClientEngine {
   void wake_worker();
   void pump_session_step();
   void worker_main();
+  void lan_worker_main(deskmate::platform::LanConnectRequest req,
+                       std::string trust_store_path);
   void drain_video();
+  void drain_lan_video(deskmate::platform::LanClientSession& lan_session,
+                       std::vector<deskmate::lan::LanReassembledFrame>& frames);
   void drain_audio();
   void drain_touchbar();
   void drain_clipboard();
@@ -202,9 +232,14 @@ class ClientEngine {
   ANativeWindow* pending_window_{};
   ANativeWindow* active_window_{};
   std::thread worker_;
+  std::thread lan_worker_;
   std::atomic<int> wake_fd_{-1};
   std::atomic<bool> running_{false};
+  std::atomic<bool> lan_running_{false};
   std::atomic<bool> stop_requested_{false};
+  std::atomic<bool> lan_stop_requested_{false};
+  std::mutex lan_session_mutex_;
+  deskmate::platform::LanClientSession* active_lan_session_{nullptr};
   std::atomic<bool> reconnect_requested_{false};
   std::atomic<bool> touch_enabled_{false};
   std::atomic<bool> has_pending_input_{false};
@@ -277,6 +312,16 @@ class ClientEngine {
   deskmate::protocol::TabletTargetInfoMessage tablet_target_info_{};
   std::chrono::steady_clock::time_point last_audio_frame_at_{};
   bool audio_active_{false};
+  std::string active_transport_{"none"};
+  std::string lan_ip_;
+  std::string lan_host_name_;
+  std::string lan_fingerprint_;
+  double lan_rtt_ms_{-1.0};
+  double lan_loss_pct_{0.0};
+  std::uint64_t lan_fec_recovered_{0};
+  std::uint64_t lan_unrecoverable_{0};
+  std::uint32_t lan_bitrate_kbps_{0};
+  std::string lan_error_;
 
   std::atomic<bool> has_pending_touchbar_{false};
   std::deque<deskmate::protocol::ReceivedTouchBarMessage>

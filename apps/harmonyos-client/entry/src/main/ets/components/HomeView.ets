@@ -5,10 +5,17 @@ import {
   uiSpringAnimateParam
 } from '../deskmate/Motion';
 import {
+  DiscoveredLanHost,
+  lanTransportDisplayName,
+  TrustedLanHost
+} from '../deskmate/LanConnectionManager';
+import {
   codecDisplayName,
   HostDeviceItem,
   hostOsDisplayName,
   HostOsType,
+  LAN_FEC_OPTIONS,
+  RefreshOption,
   WorkModeItem
 } from '../deskmate/UiModels';
 import { DesktopDownloadCard } from './DesktopDownloadCard';
@@ -37,9 +44,18 @@ export struct HomeView {
   @Prop micMuted: boolean = false;
   @Prop workModes: Array<WorkModeItem> = [];
   @Prop recentHosts: Array<HostDeviceItem> = [];
+  @Prop activeTransport: string = 'usb';
+  @Prop lanDiscoveredHosts: Array<DiscoveredLanHost> = [];
+  @Prop lanTrustedHosts: Array<TrustedLanHost> = [];
+  @Prop lanScanning: boolean = false;
+  @Prop lanFecMode: number = 0;
+  @Prop lanStatusNotice: string = '';
   @StorageProp(REDUCE_MOTION_STORAGE_KEY) private reduceMotion: boolean = false;
 
   @State private guideExpanded: boolean = false;
+  @State private lanManualExpanded: boolean = false;
+  @State private lanManualIp: string = '';
+  @State private lanManualPin: string = '';
 
   onDisconnect: () => void = () => {};
   onRetryUsb: () => void = () => {};
@@ -49,6 +65,11 @@ export struct HomeView {
   onSelectWorkMode: (mode: WorkModeItem) => void = () => {};
   onSelectRecentHost: (host: HostDeviceItem) => void = () => {};
   onRemoveRecentHost: (host: HostDeviceItem) => void = () => {};
+  onRefreshLanHosts: () => void = () => {};
+  onScanLanQr: () => void = () => {};
+  onConnectLanHost: (ip: string, port: number, pin: string) => void = () => {};
+  onForgetLanHost: (fingerprint: string) => void = () => {};
+  onSelectLanFecMode: (mode: number) => void = () => {};
 
   private deviceLabel(): string {
     return this.isPhone ? '手机' : '平板';
@@ -102,7 +123,7 @@ export struct HomeView {
     if (this.disconnected) {
       return this.isCalmDisconnect() ? '已断开' : '连接中断';
     }
-    return 'USB 直连';
+    return lanTransportDisplayName(this.activeTransport);
   }
 
   private hostPillDotColor(): Resource {
@@ -927,12 +948,239 @@ export struct HomeView {
     }
   }
 
+  @Builder
+  private lanConnectCard() {
+    Column({ space: 12 }) {
+      Row({ space: 8 }) {
+        Column({ space: 2 }) {
+          Text('局域网无线连接')
+            .fontSize(14.5)
+            .fontWeight(FontWeight.Medium)
+            .fontColor($r('app.color.dm_ink'))
+          Text('同一 Wi-Fi / 私网内加密直连，支持扫码、6 位码与已信任免密重连')
+            .fontSize(11.5)
+            .fontColor($r('app.color.dm_ink_muted'))
+        }
+        .alignItems(HorizontalAlign.Start)
+        .layoutWeight(1)
+
+        Button(this.lanScanning ? '扫描中…' : '刷新附近', { type: ButtonType.Normal })
+          .height(30)
+          .padding({ left: 10, right: 10 })
+          .fontSize(11.5)
+          .fontWeight(FontWeight.Medium)
+          .fontColor($r('app.color.dm_ink_secondary'))
+          .backgroundColor($r('app.color.dm_subtle'))
+          .border({ width: 0.8, color: $r('app.color.dm_hairline') })
+          .borderRadius(9)
+          .enabled(!this.lanScanning)
+          .onClick(() => this.onRefreshLanHosts())
+
+        Button('扫码配对', { type: ButtonType.Normal })
+          .height(30)
+          .padding({ left: 11, right: 11 })
+          .fontSize(11.5)
+          .fontWeight(FontWeight.Medium)
+          .fontColor($r('app.color.dm_accent_fg'))
+          .backgroundColor($r('app.color.dm_accent'))
+          .borderRadius(9)
+          .onClick(() => this.onScanLanQr())
+      }
+      .width('100%')
+      .alignItems(VerticalAlign.Center)
+
+      if (this.lanStatusNotice.length > 0) {
+        Text(this.lanStatusNotice)
+          .width('100%')
+          .fontSize(12)
+          .fontColor($r('app.color.dm_warning'))
+          .padding({ left: 10, right: 10, top: 7, bottom: 7 })
+          .backgroundColor($r('app.color.dm_warning_soft'))
+          .borderRadius(10)
+      }
+
+      if (this.lanDiscoveredHosts.length > 0) {
+        Column({ space: 8 }) {
+          ForEach(this.lanDiscoveredHosts, (host: DiscoveredLanHost) => {
+            Row({ space: 10 }) {
+              Column({ space: 2 }) {
+                Row({ space: 6 }) {
+                  Text(host.hostName)
+                    .fontSize(13.5)
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor($r('app.color.dm_ink'))
+                    .maxLines(1)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  if (host.trusted) {
+                    Text('已信任')
+                      .fontSize(10)
+                      .fontWeight(FontWeight.Medium)
+                      .fontColor($r('app.color.dm_positive'))
+                      .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+                      .backgroundColor($r('app.color.dm_positive_soft'))
+                      .borderRadius(999)
+                  }
+                }
+                Text(`${host.ip}:${host.tcpPort}${host.osTag.length > 0 ? ' · ' + host.osTag : ''}`)
+                  .fontSize(11.5)
+                  .fontColor($r('app.color.dm_ink_muted'))
+              }
+              .alignItems(HorizontalAlign.Start)
+              .layoutWeight(1)
+
+              Button(host.trusted ? '一键重连' : '配对连接', { type: ButtonType.Normal })
+                .height(30)
+                .padding({ left: 11, right: 11 })
+                .fontSize(11.5)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(host.trusted ? $r('app.color.dm_accent_fg') : $r('app.color.dm_accent'))
+                .backgroundColor(host.trusted ? $r('app.color.dm_accent') : $r('app.color.dm_accent_soft'))
+                .borderRadius(9)
+                .onClick(() => {
+                  if (host.trusted) {
+                    this.onConnectLanHost(host.ip, host.tcpPort, '');
+                  } else {
+                    this.lanManualIp = host.ip;
+                    this.lanManualExpanded = true;
+                  }
+                })
+            }
+            .width('100%')
+            .padding({ left: 12, right: 12, top: 9, bottom: 9 })
+            .backgroundColor($r('app.color.dm_subtle'))
+            .borderRadius(12)
+            .alignItems(VerticalAlign.Center)
+          }, (host: DiscoveredLanHost) => `${host.ip}:${host.tcpPort}:${host.fingerprint}:${host.trusted}`)
+        }
+        .width('100%')
+      } else {
+        Text('暂未发现局域网在线电脑，请确认电脑端已开启“局域网服务”，或点击下方手动输入私网 IP 与 6 位码')
+          .width('100%')
+          .fontSize(12)
+          .lineHeight(17.5)
+          .fontColor($r('app.color.dm_ink_muted'))
+      }
+
+      Row({ space: 8 }) {
+        Button(this.lanManualExpanded ? '收起手动输入' : '手动 IP + 6 位码连接', { type: ButtonType.Normal })
+          .height(28)
+          .padding({ left: 10, right: 10 })
+          .fontSize(11.5)
+          .fontColor($r('app.color.dm_ink_secondary'))
+          .backgroundColor($r('app.color.dm_subtle'))
+          .borderRadius(8)
+          .onClick(() => {
+            this.lanManualExpanded = !this.lanManualExpanded;
+          })
+
+        Blank()
+
+        Row({ space: 6 }) {
+          Text('FEC:')
+            .fontSize(11)
+            .fontColor($r('app.color.dm_ink_muted'))
+          ForEach(LAN_FEC_OPTIONS, (opt: RefreshOption) => {
+            Button(opt.title, { type: ButtonType.Normal })
+              .height(26)
+              .padding({ left: 8, right: 8 })
+              .fontSize(11)
+              .fontColor(this.lanFecMode === opt.value ? $r('app.color.dm_accent_fg') : $r('app.color.dm_ink_secondary'))
+              .backgroundColor(this.lanFecMode === opt.value ? $r('app.color.dm_accent') : $r('app.color.dm_subtle'))
+              .borderRadius(7)
+              .onClick(() => this.onSelectLanFecMode(opt.value))
+          }, (opt: RefreshOption) => `fec-${opt.value}`)
+        }
+      }
+      .width('100%')
+      .alignItems(VerticalAlign.Center)
+
+      if (this.lanManualExpanded) {
+        Column({ space: 8 }) {
+          Row({ space: 8 }) {
+            TextInput({ placeholder: '私网 IP（如 192.168.1.10）', text: this.lanManualIp })
+              .layoutWeight(1)
+              .height(36)
+              .fontSize(13)
+              .onChange((val: string) => {
+                this.lanManualIp = val;
+              })
+            TextInput({ placeholder: '6 位配对码（已信任可留空）', text: this.lanManualPin })
+              .width(160)
+              .height(36)
+              .fontSize(13)
+              .maxLength(6)
+              .type(InputType.Number)
+              .onChange((val: string) => {
+                this.lanManualPin = val;
+              })
+            Button('连接', { type: ButtonType.Normal })
+              .height(36)
+              .padding({ left: 14, right: 14 })
+              .fontSize(12.5)
+              .fontWeight(FontWeight.Medium)
+              .fontColor($r('app.color.dm_accent_fg'))
+              .backgroundColor($r('app.color.dm_accent'))
+              .borderRadius(10)
+              .onClick(() => {
+                this.onConnectLanHost(this.lanManualIp.trim(), 19820, this.lanManualPin.trim());
+              })
+          }
+          .width('100%')
+        }
+        .width('100%')
+      }
+
+      if (this.lanTrustedHosts.length > 0) {
+        Column({ space: 6 }) {
+          Text(`已信任局域网主机（${this.lanTrustedHosts.length}）`)
+            .fontSize(11.5)
+            .fontWeight(FontWeight.Medium)
+            .fontColor($r('app.color.dm_ink_muted'))
+          ForEach(this.lanTrustedHosts, (th: TrustedLanHost) => {
+            Row({ space: 8 }) {
+              Text(th.name)
+                .fontSize(12.5)
+                .fontColor($r('app.color.dm_ink'))
+                .layoutWeight(1)
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+              Text(th.fingerprint.length > 10 ? th.fingerprint.substring(0, 10) : th.fingerprint)
+                .fontSize(11)
+                .fontColor($r('app.color.dm_ink_muted'))
+              Button('移除', { type: ButtonType.Normal })
+                .height(24)
+                .padding({ left: 8, right: 8 })
+                .fontSize(11)
+                .fontColor($r('app.color.dm_danger'))
+                .backgroundColor($r('app.color.dm_danger_soft'))
+                .borderRadius(6)
+                .onClick(() => this.onForgetLanHost(th.fingerprint))
+            }
+            .width('100%')
+            .padding({ left: 10, right: 10, top: 6, bottom: 6 })
+            .backgroundColor($r('app.color.dm_subtle'))
+            .borderRadius(9)
+            .alignItems(VerticalAlign.Center)
+          }, (th: TrustedLanHost) => `trusted-${th.fingerprint}`)
+        }
+        .width('100%')
+      }
+    }
+    .width('100%')
+    .padding(this.compact ? 14 : 18)
+    .backgroundColor($r('app.color.dm_surface'))
+    .border({ width: 0.8, color: $r('app.color.dm_hairline') })
+    .borderRadius(18)
+    .flexShrink(0)
+  }
+
   build() {
     Column({ space: this.compact ? 16 : 20 }) {
       if (this.showHostCard()) {
         this.heroHostCard()
       } else {
         this.statusBannerCard()
+        this.lanConnectCard()
         DesktopDownloadCard({ compact: this.compact })
       }
 

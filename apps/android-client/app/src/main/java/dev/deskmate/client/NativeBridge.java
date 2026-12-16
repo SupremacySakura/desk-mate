@@ -19,6 +19,22 @@ final class NativeBridge {
     static native boolean start(long handle, int accessoryFd, Surface surface,
                                 int width, int height, int refreshHz);
 
+    static native boolean startLan(long handle, String hostIp, int tcpPort,
+                                   String pin, String qrUri,
+                                   String trustStorePath, String deviceName,
+                                   int fecMode, Surface surface,
+                                   int width, int height, int refreshHz);
+
+    static native void stopLan(long handle);
+
+    static native String discoverLanHosts(int timeoutMs);
+
+    static native String getLanTrustedHosts(String trustStorePath);
+
+    static native boolean forgetLanHost(String trustStorePath, String fingerprint);
+
+    static native String parseLanPairingUri(String uri);
+
     static native boolean isRunning(long handle);
 
     static native boolean reconnectSession(long handle);

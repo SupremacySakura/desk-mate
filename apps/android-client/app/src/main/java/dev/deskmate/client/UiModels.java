@@ -276,6 +276,16 @@ final class UiModels {
         String trackpadBackend = "unknown";
         long inputCapabilities;
         boolean audioActive;
+        String transport = "none";
+        String lanIp = "";
+        String lanHostName = "";
+        String lanFingerprint = "";
+        double lanRttMs = -1.0;
+        double lanLossPct = 0.0;
+        long lanFecRecovered;
+        long lanUnrecoverable;
+        long lanBitrateKbps;
+        String lanError = "";
         String error = "";
     }
 
@@ -350,6 +360,16 @@ final class UiModels {
             snap.trackpadBackend = obj.optString("trackpadBackend", "unknown");
             snap.inputCapabilities = obj.optLong("inputCapabilities", 0L);
             snap.audioActive = obj.optBoolean("audioActive", false);
+            snap.transport = obj.optString("transport", "none");
+            snap.lanIp = obj.optString("lanIp", "");
+            snap.lanHostName = obj.optString("lanHostName", "");
+            snap.lanFingerprint = obj.optString("lanFingerprint", "");
+            snap.lanRttMs = obj.optDouble("lanRttMs", -1.0);
+            snap.lanLossPct = obj.optDouble("lanLossPct", 0.0);
+            snap.lanFecRecovered = obj.optLong("lanFecRecovered", 0L);
+            snap.lanUnrecoverable = obj.optLong("lanUnrecoverable", 0L);
+            snap.lanBitrateKbps = obj.optLong("lanBitrateKbps", 0L);
+            snap.lanError = obj.optString("lanError", "");
             snap.error = obj.optString("error", "");
             return snap;
         } catch (Exception ignored) {
