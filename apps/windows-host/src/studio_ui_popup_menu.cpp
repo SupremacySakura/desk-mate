@@ -9,7 +9,7 @@ namespace {
 constexpr wchar_t kPopupMenuClassName[] = L"DeskMateOinkPopupMenu";
 constexpr float kPadX = 10.0F;
 constexpr float kPadY = 8.0F;
-constexpr float kHeaderH = 32.0F;
+constexpr float kHeaderH = 34.0F;
 constexpr float kSegmentedH = 48.0F;
 constexpr float kActionH = 30.0F;
 constexpr float kSepH = 9.0F;
@@ -206,17 +206,25 @@ void StudioPopupMenu::paint() {
     switch (item.kind) {
       case PopupMenuItem::Kind::Header: {
         const D2D1_RECT_F row = D2D1::RectF(kPadX + 4.0F, y, sz.width - kPadX - 4.0F, y + kHeaderH);
+        float text_left = row.left;
+        if (item.header_platform.has_value()) {
+          draw_platform_glyph(t, row.left, y + (kHeaderH - 17.0F) * 0.5F, 17.0F,
+                              *item.header_platform, item.header_active,
+                              !item.header_active);
+          text_left += 22.0F;
+        }
         float badge_w = 0.0F;
         if (!item.badge_or_hint.empty()) {
           const auto bsz = res_.measure(item.badge_or_hint, f_mono_10_);
           badge_w = bsz.width + 14.0F;
-          const D2D1_RECT_F br = D2D1::RectF(row.right - badge_w, y + 6.0F, row.right, y + 24.0F);
-          t.fill_round(br, 6.0F, theme_.well);
-          t.draw_text(item.badge_or_hint, br, f_mono_10_, theme_.text_2,
+          const D2D1_RECT_F br = D2D1::RectF(row.right - badge_w, y + 7.0F, row.right, y + 25.0F);
+          t.fill_round(br, 9.0F, item.header_active ? theme_.accent_soft : theme_.well);
+          t.draw_text(item.badge_or_hint, br, f_mono_10_,
+                      item.header_active ? theme_.accent_deep : theme_.text_2,
                       DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         }
         t.draw_text(item.label,
-                    D2D1::RectF(row.left, y, row.right - badge_w - 8.0F, y + kHeaderH),
+                    D2D1::RectF(text_left, y, row.right - badge_w - 8.0F, y + kHeaderH),
                     f_ui_12_b_, theme_.text, DWRITE_TEXT_ALIGNMENT_LEADING,
                     DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
         y += kHeaderH;
@@ -238,12 +246,13 @@ void StudioPopupMenu::paint() {
             const bool active = item.segments[s].active;
             const bool hov = t.is_hovered(sr);
             if (active) {
-              t.fill_round(sr, 6.0F, theme_.accent);
+              t.fill_round(sr, 6.0F, theme_.card);
+              t.stroke_round(sr, 6.0F, theme_.line, 1.0F);
             } else if (hov) {
               t.fill_round(sr, 6.0F, theme_.hover);
             }
             t.draw_text(item.segments[s].label, sr, active ? f_ui_11_b_ : f_ui_11_,
-                        active ? theme_.on_accent : theme_.text_2,
+                        active ? theme_.text : theme_.text_2,
                         DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
             const bool close_after = item.close_on_click;
             t.add_hit(sr, [this, idx, s, close_after]() {
@@ -274,9 +283,14 @@ void StudioPopupMenu::paint() {
           t.fill_round(row, 7.0F, item.danger ? theme_.danger_soft : theme_.hover);
         }
         const D2D1_COLOR_F fg = item.danger ? theme_.danger : theme_.text;
+        const float mid_y = (row.top + row.bottom) * 0.5F;
         float text_left = row.left + 8.0F;
-        if (item.checked) {
-          t.fill_circle(row.left + 11.0F, (row.top + row.bottom) * 0.5F, 3.0F, theme_.accent);
+        if (!item.icon_name.empty()) {
+          draw_quiet_glyph(t, item.icon_name, row.left + 14.0F, mid_y, 14.0F,
+                           item.danger ? theme_.danger : theme_.text_2);
+          text_left = row.left + 28.0F;
+        } else if (item.checked) {
+          t.fill_circle(row.left + 11.0F, mid_y, 3.0F, theme_.accent);
           text_left = row.left + 20.0F;
         }
         float hint_w = 0.0F;

@@ -141,6 +141,8 @@ struct DeviceMenuState {
   std::string device_id;
   std::string display_name;
   std::string channel_badge;
+  deskmate::protocol::ClientPlatform platform{
+      deskmate::protocol::ClientPlatform::Unknown};
   bool allowed{true};
   bool manual_connect_only{false};
   bool audio_routed{false};
@@ -181,6 +183,10 @@ struct PopupMenuItem {
   bool close_on_click{true};
   std::vector<PopupSegmentOption> segments;
   std::function<void()> on_click;
+  std::string icon_name;
+  deskmate::protocol::ClientPlatform header_platform{
+      deskmate::protocol::ClientPlatform::Unknown};
+  bool header_active{false};
 };
 
 D2D1_COLOR_F rgb(std::uint32_t hex, float alpha = 1.0F);
@@ -279,6 +285,7 @@ class D2DTextInput {
   std::size_t sel_anchor{0};
   bool caret_visible{true};
   float scroll_x{0.0F};
+  float last_pad_left{10.0F};
   D2D1_RECT_F rect{};
   bool rect_valid{false};
   D2D1_RECT_F clear_rect{};
@@ -307,7 +314,8 @@ class D2DTextInput {
   bool handle_ime_composition(HWND hwnd, LPARAM lp);
   void draw(const RenderTarget& t, const D2D1_RECT_F& box,
             IDWriteTextFormat* fmt, const std::string& placeholder,
-            bool show_search_icon = false, bool show_clear_button = false);
+            bool show_search_icon = false, bool show_clear_button = false,
+            bool capsule = false);
 };
 
 // 100% Direct2D borderless WS_POPUP menu window (replaces all Win32 HMENU).
@@ -394,6 +402,7 @@ class StudioPerfWindow {
 };
 
 void draw_studio_background(const RenderTarget& t, float w, float h);
+void draw_oink_brand_logo(const RenderTarget& t, float x, float y, float size);
 void draw_dual_display_glyph(const RenderTarget& t, float x, float y,
                              float size, bool linked, bool streaming);
 void draw_device_glyph(const RenderTarget& t, float x, float y, float size,
@@ -587,7 +596,7 @@ class StudioWindowController {
   ComPtr<ID2D1SolidColorBrush> pop_brush_;
 
   ComPtr<IDWriteTextFormat> f_mono_9_, f_mono_10_, f_mono_11_, f_mono_11_b_,
-      f_mono_20_;
+      f_mono_20_, f_mono_24_b_;
   ComPtr<IDWriteTextFormat> f_ui_10_, f_ui_10_b_, f_ui_11_, f_ui_11_b_,
       f_ui_12_, f_ui_12_b_, f_ui_14_b_, f_ui_20_l_;
 
@@ -613,6 +622,7 @@ class StudioWindowController {
   std::uint64_t topo_selected_device_link_id_{0};
   D2D1_RECT_F topo_canvas_rect_{};
   D2D1_RECT_F topo_refresh_btn_rect_{};
+  std::vector<D2D1_RECT_F> topo_overlay_rects_;
   D2D1_RECT_F topo_group_box_rect_{};
   bool topo_group_box_valid_{false};
   TopologyViewport topo_viewport_{};

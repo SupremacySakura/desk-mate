@@ -60,9 +60,9 @@ ThemePalette build_theme_palette(const OinkThemePalette& m) {
                                  m.dark ? 0.16F : 0.12F);
   p.positive_border = D2D1::ColorF(p.success.r, p.success.g, p.success.b,
                                    m.dark ? 0.36F : 0.28F);
-  p.warning = m.dark ? rgb(0xF5B82E) : rgb(0xB87300);
-  p.warning_wash = m.dark ? rgb(0xF5B82E, 0.16F) : rgb(0xF5B82E, 0.14F);
-  p.warning_border = m.dark ? rgb(0xF5B82E, 0.36F) : rgb(0xB87300, 0.30F);
+  p.warning = m.dark ? rgb(0xF5B238) : rgb(0xB25E09);
+  p.warning_wash = m.dark ? rgb(0x2D2415) : rgb(0xFEF6E7);
+  p.warning_border = m.dark ? rgb(0x54411F) : rgb(0xF9DFA8);
   p.danger_wash = p.danger_soft;
   p.danger_border = D2D1::ColorF(p.danger.r, p.danger.g, p.danger.b, 0.35F);
   p.knob_white = rgb(0xFFFFFF);
@@ -648,7 +648,7 @@ bool D2DTextInput::handle_click(float dip_x, const StudioRenderer& res,
   if (!rect_valid) {
     return false;
   }
-  const float pad_left = 10.0F;
+  const float pad_left = last_pad_left > 0.0F ? last_pad_left : 10.0F;
   const float local_x = dip_x - (rect.left + pad_left) + scroll_x;
   caret = hit_test_index(res, fmt, local_x);
   sel_anchor = caret;
@@ -819,13 +819,14 @@ bool D2DTextInput::handle_ime_composition(HWND hwnd, LPARAM lp) {
 
 void D2DTextInput::draw(const RenderTarget& t, const D2D1_RECT_F& box,
                         IDWriteTextFormat* fmt, const std::string& placeholder,
-                        bool show_search_icon, bool show_clear_button) {
+                        bool show_search_icon, bool show_clear_button,
+                        bool capsule) {
   rect = box;
   rect_valid = true;
   clear_valid = false;
 
   const auto& th = *t.theme;
-  const float radius = 8.0F;
+  const float radius = capsule ? (box.bottom - box.top) * 0.5F : 8.0F;
   t.fill_round(box, radius, active ? th.card : th.well);
   t.stroke_round(box, radius, active ? th.accent : th.line_2,
                  active ? 1.5F : 1.0F);
@@ -836,6 +837,7 @@ void D2DTextInput::draw(const RenderTarget& t, const D2D1_RECT_F& box,
                      (box.top + box.bottom) * 0.5F, 13.0F, th.text_3);
     pad_left = 28.0F;
   }
+  last_pad_left = pad_left;
   float pad_right = 10.0F;
   if (show_clear_button && !text.empty()) {
     const float btn_size = 18.0F;
@@ -923,13 +925,13 @@ void draw_qr_code(const RenderTarget& t, const QrCodeMatrix& qr,
   if (qr.size <= 0 || qr.modules.empty()) {
     return;
   }
-  // Crisp white container with 4-module quiet zone
-  t.fill_round(rect, 14.0F, rgb(0xFFFFFF));
-  t.stroke_round(rect, 14.0F, t.theme->line, 1.0F);
+  // Crisp white container with 16px corner radius and 14px quiet-zone padding
+  t.fill_round(rect, 16.0F, rgb(0xFFFFFF));
+  t.stroke_round(rect, 16.0F, t.theme->line, 1.0F);
 
   const float avail = std::min(rect.right - rect.left, rect.bottom - rect.top);
-  const float pad = std::max(12.0F, avail * 0.09F);
-  const float qr_px = avail - pad * 2.0F;
+  const float pad = 14.0F;
+  const float qr_px = std::max(16.0F, avail - pad * 2.0F);
   const float cell = std::floor(qr_px / static_cast<float>(qr.size));
   const float actual = cell * static_cast<float>(qr.size);
   const float ox = std::floor(rect.left + (rect.right - rect.left - actual) * 0.5F);
@@ -952,6 +954,18 @@ void draw_qr_code(const RenderTarget& t, const QrCodeMatrix& qr,
 
 void draw_studio_background(const RenderTarget& t, float w, float h) {
   t.fill_rect(D2D1::RectF(0.0F, 0.0F, w, h), t.theme->surface);
+}
+
+void draw_oink_brand_logo(const RenderTarget& t, float x, float y, float size) {
+  const auto& p = *t.theme;
+  const D2D1_RECT_F back = D2D1::RectF(x + size * 0.08F, y + size * 0.16F,
+                                       x + size * 0.64F, y + size * 0.60F);
+  t.stroke_round(back, 2.2F, p.accent, 2.0F);
+
+  const D2D1_RECT_F front = D2D1::RectF(x + size * 0.42F, y + size * 0.42F,
+                                        x + size * 0.92F, y + size * 0.86F);
+  t.fill_round(front, 2.2F, D2D1::ColorF(p.accent.r, p.accent.g, p.accent.b, 0.24F));
+  t.stroke_round(front, 2.2F, p.accent, 2.0F);
 }
 
 void draw_dual_display_glyph(const RenderTarget& t, float x, float y,
@@ -984,30 +998,6 @@ void draw_device_glyph(const RenderTarget& t, float x, float y, float size,
   t.stroke_round(body, 2.5F * s, stroke, 1.3F * s);
 }
 
-void draw_platform_glyph(const RenderTarget& t, float x, float y, float size,
-                         deskmate::protocol::ClientPlatform platform,
-                         bool active, bool dimmed) {
-  const auto& p = *t.theme;
-  const float cx = x + size * 0.5F;
-  const float cy = y + size * 0.5F;
-  const D2D1_COLOR_F color =
-      dimmed ? p.text_3 : (active ? p.text : p.text_2);
-  switch (platform) {
-    case deskmate::protocol::ClientPlatform::HarmonyOS:
-      draw_quiet_glyph(t, "harmonyos", cx, cy, size, color);
-      break;
-    case deskmate::protocol::ClientPlatform::Android:
-      draw_quiet_glyph(t, "android", cx, cy, size, color);
-      break;
-    case deskmate::protocol::ClientPlatform::Windows:
-      draw_quiet_glyph(t, "screen", cx, cy, size, color);
-      break;
-    default:
-      draw_device_glyph(t, x, y, size, active, !dimmed);
-      break;
-  }
-}
-
 float draw_status_badge(const RenderTarget& t, float x, float y,
                         const std::string& text, Tone tone,
                         IDWriteTextFormat* fmt) {
@@ -1033,15 +1023,15 @@ void draw_section_header(const RenderTarget& t, float x, float y, float width,
 void draw_hairline_toggle(const RenderTarget& t, float x, float y, bool is_on,
                           std::function<void()> on_click) {
   const auto& p = *t.theme;
-  const float w = 38.0F;
-  const float h = 22.0F;
+  const float w = 40.0F;
+  const float h = 24.0F;
   const D2D1_RECT_F track = D2D1::RectF(x, y, x + w, y + h);
   t.fill_round(track, h * 0.5F, is_on ? p.accent : p.fill);
   if (!is_on) {
     t.stroke_round(track, h * 0.5F, p.line_2, 1.0F);
   }
-  const float knob_r = 7.5F;
-  const float knob_cx = is_on ? (x + w - 11.0F) : (x + 11.0F);
+  const float knob_r = 9.0F;
+  const float knob_cx = is_on ? (x + w - 12.0F) : (x + 12.0F);
   t.fill_circle(knob_cx, y + h * 0.5F, knob_r, p.knob_white);
   t.add_hit(track, std::move(on_click));
 }
@@ -1056,12 +1046,11 @@ float draw_primary_button(const RenderTarget& t, float x, float y,
   const D2D1_RECT_F r = D2D1::RectF(x, y, x + w, y + h);
   const bool hov = t.is_hovered(r);
   const bool prs = t.is_pressed(r);
-  const D2D1_COLOR_F bg = prs ? p.accent_deep : (hov ? p.accent : p.accent);
-  t.fill_round(r, 9.0F, bg);
-  if (hov && !prs) {
-    t.fill_round(r, 9.0F, rgb(0xFFFFFF, 0.12F));
-  }
-  t.draw_text(label, r, fmt, p.on_accent, DWRITE_TEXT_ALIGNMENT_CENTER,
+  const D2D1_COLOR_F bg = prs ? D2D1::ColorF(p.inv.r, p.inv.g, p.inv.b, 0.86F)
+                              : (hov ? D2D1::ColorF(p.inv.r, p.inv.g, p.inv.b, 0.92F)
+                                     : p.inv);
+  t.fill_round(r, 10.0F, bg);
+  t.draw_text(label, r, fmt, p.on_inv, DWRITE_TEXT_ALIGNMENT_CENTER,
               DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
   t.add_hit(r, std::move(on_click));
   return w;
@@ -1076,8 +1065,9 @@ float draw_secondary_button(const RenderTarget& t, float x, float y,
   const float h = 30.0F;
   const D2D1_RECT_F r = D2D1::RectF(x, y, x + w, y + h);
   const bool hov = t.is_hovered(r);
-  t.fill_round(r, 9.0F, hov ? p.well_hi : p.well);
-  t.stroke_round(r, 9.0F, hov ? p.line_2 : p.line, 1.0F);
+  const bool prs = t.is_pressed(r);
+  t.fill_round(r, 10.0F, (hov || prs) ? p.hover : p.card);
+  t.stroke_round(r, 10.0F, p.line_2, 1.0F);
   t.draw_text(label, r, fmt, p.text, DWRITE_TEXT_ALIGNMENT_CENTER,
               DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
   t.add_hit(r, std::move(on_click));

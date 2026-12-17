@@ -43,14 +43,14 @@ float StudioWindowController::draw_toggle_row(
     const std::string& sub, bool is_on, std::function<void()> on_toggle) {
   const ThemePalette& p = *t.theme;
   t.draw_text(title,
-              D2D1::RectF(x + 16.0F, y + 9.0F, x + w - 68.0F, y + 27.0F),
+              D2D1::RectF(x + 16.0F, y + 9.0F, x + w - 70.0F, y + 27.0F),
               f_ui_12_b_.Get(), p.text, DWRITE_TEXT_ALIGNMENT_LEADING,
               DWRITE_PARAGRAPH_ALIGNMENT_NEAR, true);
   t.draw_text(sub,
-              D2D1::RectF(x + 16.0F, y + 30.0F, x + w - 68.0F, y + 48.0F),
+              D2D1::RectF(x + 16.0F, y + 30.0F, x + w - 70.0F, y + 48.0F),
               f_ui_11_.Get(), p.text_2, DWRITE_TEXT_ALIGNMENT_LEADING,
               DWRITE_PARAGRAPH_ALIGNMENT_NEAR, true);
-  draw_hairline_toggle(t, x + w - 54.0F, y + 17.0F, is_on,
+  draw_hairline_toggle(t, x + w - 56.0F, y + 16.0F, is_on,
                        std::move(on_toggle));
   return y + 56.0F;
 }
@@ -86,7 +86,7 @@ float StudioWindowController::draw_settings_detail_pane(const RenderTarget& t,
                                                         float w) {
   const ThemePalette& p = *t.theme;
   const float start_y = y;
-  const float col_w = std::min(720.0F, w);
+  const float col_w = std::min(680.0F, w);
   const float col_x = x + std::max(0.0F, (w - col_w) * 0.5F);
 
   settings_section_offsets_.fill(0.0F);
@@ -98,8 +98,8 @@ float StudioWindowController::draw_settings_detail_pane(const RenderTarget& t,
   if (matched.empty()) {
     const D2D1_RECT_F empty_card =
         D2D1::RectF(col_x, y + 20.0F, col_x + col_w, y + 132.0F);
-    t.fill_round(empty_card, 18.0F, p.card);
-    t.stroke_round(empty_card, 18.0F, p.line, 1.0F);
+    t.fill_round(empty_card, 16.0F, p.card);
+    t.stroke_round(empty_card, 16.0F, p.line, 1.0F);
     t.draw_text("未找到匹配的设置项",
                 D2D1::RectF(empty_card.left + 20.0F, empty_card.top + 22.0F,
                             empty_card.right - 20.0F, empty_card.top + 44.0F),
@@ -116,7 +116,7 @@ float StudioWindowController::draw_settings_detail_pane(const RenderTarget& t,
                             InvalidateRect(main_hwnd_, nullptr, FALSE);
                           },
                           92.0F);
-    return empty_card.bottom + 24.0F;
+    return (empty_card.bottom - start_y) + 24.0F;
   }
 
   const auto& all_meta = settings_sections();
@@ -168,10 +168,10 @@ float StudioWindowController::draw_settings_detail_pane(const RenderTarget& t,
         y = draw_settings_system(t, col_x, y, col_w);
         break;
     }
-    y += 10.0F;
+    y += 22.0F;
   }
 
-  return y + 12.0F;
+  return (y - start_y) + 12.0F;
 }
 
 // 1. 通用
@@ -181,7 +181,7 @@ float StudioWindowController::draw_settings_general(const RenderTarget& t,
   const float top = y;
   const float err_h = state_.startup_error.empty() ? 0.0F : 46.0F;
   const float card_h = 56.0F + err_h + 56.0F + 56.0F;
-  t.fill_round(D2D1::RectF(x, top, x + w, top + card_h), 18.0F, p.card);
+  t.fill_round(D2D1::RectF(x, top, x + w, top + card_h), 16.0F, p.card);
 
   y = draw_toggle_row(t, x, y, w, "登录时打开桌伴副屏", state_.startup_summary,
                       state_.launch_at_login, [this] {
@@ -238,30 +238,31 @@ float StudioWindowController::draw_settings_general(const RenderTarget& t,
                           refresh_now();
                         }, 84.0F);
   }
-  t.stroke_round(D2D1::RectF(x, top, x + w, top + card_h), 18.0F, p.line, 1.0F);
-  return top + card_h + 12.0F;
+  t.stroke_round(D2D1::RectF(x, top, x + w, top + card_h), 16.0F, p.line, 1.0F);
+  return top + card_h;
 }
 
-// 2. 外观（主题模式 + 6 套主题色 + 自定义 Hex + 减弱动态效果）
+// 2. 外观（外观模式单行 + 6 枚 24px 纯色圆点 + 自定义色块/Hex/应用 + 减弱动态效果）
 float StudioWindowController::draw_settings_appearance(const RenderTarget& t,
                                                        float x, float y,
                                                        float w) {
   const ThemePalette& p = *t.theme;
   const float top = y;
-  const float card_h = 74.0F + 118.0F + 56.0F;
-  t.fill_round(D2D1::RectF(x, top, x + w, top + card_h), 18.0F, p.card);
+  const float card_h = 56.0F + 82.0F + 56.0F;
+  t.fill_round(D2D1::RectF(x, top, x + w, top + card_h), 16.0F, p.card);
 
-  // Row 1: Theme Mode 3-way segmenter
-  t.draw_text("主题外观",
-              D2D1::RectF(x + 16.0F, y + 10.0F, x + 160.0F, y + 28.0F),
+  // Row 1: Single-row 外观模式 with right-aligned 230px segmenter
+  t.draw_text("外观模式",
+              D2D1::RectF(x + 16.0F, y + 9.0F, x + w - 256.0F, y + 27.0F),
               f_ui_12_b_.Get(), p.text);
-  t.draw_text("浅色 / 暖炭灰深色 / 跟随 Windows 系统",
-              D2D1::RectF(x + 170.0F, y + 11.0F, x + w - 16.0F, y + 28.0F),
-              f_ui_10_.Get(), p.text_3, DWRITE_TEXT_ALIGNMENT_TRAILING);
+  t.draw_text("浅色、深色或跟随 Windows 系统外观",
+              D2D1::RectF(x + 16.0F, y + 30.0F, x + w - 256.0F, y + 48.0F),
+              f_ui_11_.Get(), p.text_2, DWRITE_TEXT_ALIGNMENT_LEADING,
+              DWRITE_PARAGRAPH_ALIGNMENT_NEAR, true);
   {
-    const float bx = x + 16.0F;
-    const float by = y + 34.0F;
-    const float bw = w - 32.0F;
+    const float bw = std::min(230.0F, std::max(160.0F, w - 200.0F));
+    const float bx = x + w - 16.0F - bw;
+    const float by = y + 13.0F;
     const float bh = 30.0F;
     t.fill_round(D2D1::RectF(bx, by, bx + bw, by + bh), 8.0F, p.well);
     static constexpr std::pair<const char*, const char*> kModes[3] = {
@@ -272,7 +273,8 @@ float StudioWindowController::draw_settings_appearance(const RenderTarget& t,
     const float sw = (bw - 12.0F) / 3.0F;
     for (int i = 0; i < 3; ++i) {
       const float sx = bx + 3.0F + static_cast<float>(i) * (sw + 3.0F);
-      const D2D1_RECT_F sr = D2D1::RectF(sx, by + 3.0F, sx + sw, by + bh - 3.0F);
+      const D2D1_RECT_F sr =
+          D2D1::RectF(sx, by + 3.0F, sx + sw, by + bh - 3.0F);
       const bool active = (state_.ui_theme_mode == kModes[i].first);
       draw_segment_option(t, sr, kModes[i].second, active,
                           active ? f_ui_11_b_.Get() : f_ui_11_.Get(),
@@ -282,72 +284,65 @@ float StudioWindowController::draw_settings_appearance(const RenderTarget& t,
                           });
     }
   }
-  y += 74.0F;
+  y += 56.0F;
   t.line(x, y, x + w, y, p.line, 1.0F);
 
-  // Row 2: 6 Accent Presets + Custom #RRGGBB D2DTextInput
+  // Row 2: 主题色 — 6× 24px solid dots + right swatch preview + 74px #RRGGBB + 应用
   t.draw_text("主题色",
               D2D1::RectF(x + 16.0F, y + 10.0F, x + 160.0F, y + 28.0F),
               f_ui_12_b_.Get(), p.text);
-  t.draw_text("全局联动开关、滑杆、焦点与设置激活态",
-              D2D1::RectF(x + 170.0F, y + 11.0F, x + w - 16.0F, y + 28.0F),
+  t.draw_text("全局联动开关、选中描边与强调高亮",
+              D2D1::RectF(x + 160.0F, y + 11.0F, x + w - 16.0F, y + 28.0F),
               f_ui_10_.Get(), p.text_3, DWRITE_TEXT_ALIGNMENT_TRAILING);
 
   const auto& presets = oink_accent_presets();
-  const float avail_w = std::max(120.0F, w - 32.0F);
-  const float pill_gap = 6.0F;
-  const float pill_w =
-      std::min(76.0F, std::floor((avail_w - pill_gap * 5.0F) / 6.0F));
-  float sw_x = x + 16.0F;
-  const float sw_y = y + 36.0F;
+  const float dot_cy = y + 54.0F;
+  float dot_cx = x + 31.0F;
   for (const auto& pr : presets) {
     const bool selected = (state_.ui_accent_preset == pr.id);
-    const D2D1_RECT_F pr_rect =
-        D2D1::RectF(sw_x, sw_y, sw_x + pill_w, sw_y + 30.0F);
-    t.fill_round(pr_rect, 15.0F,
-                 selected ? to_d2d(pr.accent_soft)
-                          : (t.is_hovered(pr_rect) ? p.hover : p.well));
+    const D2D1_RECT_F hit_r =
+        D2D1::RectF(dot_cx - 16.0F, dot_cy - 16.0F, dot_cx + 16.0F,
+                    dot_cy + 16.0F);
     if (selected) {
-      t.stroke_round(pr_rect, 15.0F, to_d2d(pr.accent), 1.5F);
+      t.stroke_circle(dot_cx, dot_cy, 15.0F, to_d2d(pr.accent), 2.0F);
+    } else if (t.is_hovered(hit_r)) {
+      t.stroke_circle(dot_cx, dot_cy, 14.5F, p.line_2, 1.5F);
     }
-    t.fill_circle(pr_rect.left + 13.0F, (pr_rect.top + pr_rect.bottom) * 0.5F,
-                  6.0F, to_d2d(pr.accent));
-    t.draw_text(pr.label_zh,
-                D2D1::RectF(pr_rect.left + 23.0F, pr_rect.top,
-                            pr_rect.right - 4.0F, pr_rect.bottom),
-                selected ? f_ui_10_b_.Get() : f_ui_10_.Get(),
-                selected ? p.text : p.text_2, DWRITE_TEXT_ALIGNMENT_LEADING,
-                DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
-    t.add_hit(pr_rect, [this, id = pr.id] {
+    t.fill_circle(dot_cx, dot_cy, 12.0F, to_d2d(pr.accent));
+    t.add_hit(hit_r, [this, id = pr.id] {
       controller_.set_ui_accent_preset(id);
       refresh_now();
     });
-    sw_x += pill_w + pill_gap;
+    dot_cx += 36.0F;
   }
 
-  // Custom #RRGGBB input row
-  const float cy = y + 76.0F;
+  // Right side: color swatch preview + 74px #RRGGBB input + 应用 Secondary button
   const bool is_custom = (state_.ui_accent_preset == "custom");
   const std::string cur_hex =
       custom_hex_input_.active ? custom_hex_input_.utf8_text()
                                : state_.ui_accent_custom_hex;
   std::uint32_t preview_rgb = 0xF5B82EU;
   parse_hex_rgb(cur_hex, &preview_rgb);
-  t.fill_circle(x + 28.0F, cy + 15.0F, 9.0F, rgb(preview_rgb));
-  t.stroke_circle(x + 28.0F, cy + 15.0F, 9.0F,
-                  is_custom ? p.text : p.line_2, is_custom ? 1.5F : 1.0F);
-  t.draw_text("自定义色值",
-              D2D1::RectF(x + 44.0F, cy, x + 114.0F, cy + 30.0F),
-              f_ui_11_b_.Get(), p.text, DWRITE_TEXT_ALIGNMENT_LEADING,
-              DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+  const float apply_w = 54.0F;
+  const float hex_w = 74.0F;
+  const float apply_x = x + w - 16.0F - apply_w;
+  const float hex_x = apply_x - 8.0F - hex_w;
+  const float sw_x = hex_x - 8.0F - 22.0F;
+
+  const D2D1_RECT_F sw_r =
+      D2D1::RectF(sw_x, dot_cy - 11.0F, sw_x + 22.0F, dot_cy + 11.0F);
+  t.fill_round(sw_r, 6.0F, rgb(preview_rgb));
+  t.stroke_round(sw_r, 6.0F, is_custom ? p.text : p.line_2,
+                 is_custom ? 1.5F : 1.0F);
+
   if (!custom_hex_input_.active &&
       custom_hex_input_.utf8_text() != state_.ui_accent_custom_hex) {
     custom_hex_input_.set_text_silent(state_.ui_accent_custom_hex);
   }
   const D2D1_RECT_F hex_box =
-      D2D1::RectF(x + 118.0F, cy + 1.0F, x + 244.0F, cy + 29.0F);
+      D2D1::RectF(hex_x, dot_cy - 14.0F, hex_x + hex_w, dot_cy + 14.0F);
   custom_hex_input_.draw(t, hex_box, f_mono_10_.Get(), "#F5B82E", false, false);
-  draw_secondary_button(t, x + 252.0F, cy + 1.0F, "应用色值", f_ui_11_b_.Get(),
+  draw_secondary_button(t, apply_x, dot_cy - 14.0F, "应用", f_ui_11_b_.Get(),
                         [this] {
                           const std::string val =
                               normalize_hex_color(custom_hex_input_.utf8_text());
@@ -357,8 +352,8 @@ float StudioWindowController::draw_settings_appearance(const RenderTarget& t,
                           controller_.set_ui_accent_preset("custom");
                           refresh_now();
                         },
-                        76.0F);
-  y += 118.0F;
+                        apply_w);
+  y += 82.0F;
   t.line(x, y, x + w, y, p.line, 1.0F);
 
   // Row 3: Reduce motion
@@ -370,8 +365,8 @@ float StudioWindowController::draw_settings_appearance(const RenderTarget& t,
         refresh_now();
       });
 
-  t.stroke_round(D2D1::RectF(x, top, x + w, top + card_h), 18.0F, p.line, 1.0F);
-  return top + card_h + 12.0F;
+  t.stroke_round(D2D1::RectF(x, top, x + w, top + card_h), 16.0F, p.line, 1.0F);
+  return top + card_h;
 }
 
 // 3. 连接（USB 自动连接 + 局域网服务与信任设备）
@@ -383,9 +378,10 @@ float StudioWindowController::draw_settings_connection(const RenderTarget& t,
   const float trusted_h =
       state_.lan_trusted_devices.empty()
           ? 0.0F
-          : (34.0F + static_cast<float>(state_.lan_trusted_devices.size()) * 36.0F);
+          : (34.0F +
+             static_cast<float>(state_.lan_trusted_devices.size()) * 36.0F);
   const float card_h = 56.0F + 56.0F + 58.0F + trusted_h;
-  t.fill_round(D2D1::RectF(x, top, x + w, top + card_h), 18.0F, p.card);
+  t.fill_round(D2D1::RectF(x, top, x + w, top + card_h), 16.0F, p.card);
 
   y = draw_toggle_row(
       t, x, y, w, "插入 USB 设备时自动连接",
@@ -405,12 +401,11 @@ float StudioWindowController::draw_settings_connection(const RenderTarget& t,
       });
   t.line(x, y, x + w, y, p.line, 1.0F);
 
-  // LAN endpoint & PIN summary row
   const std::string ip_port =
-      (state_.lan_local_ip.empty() ? std::string("未获取") : state_.lan_local_ip) +
+      (state_.lan_local_ip.empty() ? std::string("未获取")
+                                   : state_.lan_local_ip) +
       ":" + std::to_string(state_.lan_tcp_port);
-  const std::string pin =
-      state_.lan_pin.empty() ? "------" : state_.lan_pin;
+  const std::string pin = state_.lan_pin.empty() ? "------" : state_.lan_pin;
   t.draw_text("局域网配对信息",
               D2D1::RectF(x + 16.0F, y + 9.0F, x + 150.0F, y + 27.0F),
               f_ui_12_b_.Get(), p.text);
@@ -472,17 +467,26 @@ float StudioWindowController::draw_settings_connection(const RenderTarget& t,
     }
   }
 
-  t.stroke_round(D2D1::RectF(x, top, x + w, top + card_h), 18.0F, p.line, 1.0F);
-  return top + card_h + 12.0F;
+  t.stroke_round(D2D1::RectF(x, top, x + w, top + card_h), 16.0F, p.line, 1.0F);
+  return top + card_h;
 }
 
-// 4. 布局（默认扩展方位 + 窗口自动归位）
+// 4. 布局（首行自动匹配生成虚拟屏 + 默认扩展方位 + 窗口自动归位）
 float StudioWindowController::draw_settings_layout(const RenderTarget& t,
                                                    float x, float y, float w) {
   const ThemePalette& p = *t.theme;
   const float top = y;
-  const float card_h = 74.0F + 56.0F;
-  t.fill_round(D2D1::RectF(x, top, x + w, top + card_h), 18.0F, p.card);
+  const float card_h = 56.0F + 74.0F + 56.0F;
+  t.fill_round(D2D1::RectF(x, top, x + w, top + card_h), 16.0F, p.card);
+
+  y = draw_toggle_row(
+      t, x, y, w, "自动匹配生成虚拟屏",
+      "连接时按设备分辨率自动创建独立虚拟扩展屏，断开后自动回收。",
+      state_.auto_virtual_display, [this] {
+        controller_.set_auto_virtual_display(!state_.auto_virtual_display);
+        refresh_now();
+      });
+  t.line(x, y, x + w, y, p.line, 1.0F);
 
   t.draw_text("默认扩展方位",
               D2D1::RectF(x + 16.0F, y + 10.0F, x + 160.0F, y + 28.0F),
@@ -506,11 +510,11 @@ float StudioWindowController::draw_settings_layout(const RenderTarget& t,
         refresh_now();
       });
 
-  t.stroke_round(D2D1::RectF(x, top, x + w, top + card_h), 18.0F, p.line, 1.0F);
-  return top + card_h + 12.0F;
+  t.stroke_round(D2D1::RectF(x, top, x + w, top + card_h), 16.0F, p.line, 1.0F);
+  return top + card_h;
 }
 
-// 5. 显示（推流、虚拟屏匹配、默认缩放、帧率、物理屏选择）
+// 5. 显示（推流、默认缩放、帧率、物理屏选择、系统显示设置）
 float StudioWindowController::draw_settings_display(const RenderTarget& t,
                                                     float x, float y, float w) {
   const ThemePalette& p = *t.theme;
@@ -519,8 +523,8 @@ float StudioWindowController::draw_settings_display(const RenderTarget& t,
       (!state_.auto_virtual_display && !state_.choices.empty())
           ? (38.0F + static_cast<float>(state_.choices.size()) * 38.0F)
           : 0.0F;
-  const float card_h = 56.0F + 56.0F + 74.0F + 52.0F + choices_h + 52.0F;
-  t.fill_round(D2D1::RectF(x, top, x + w, top + card_h), 18.0F, p.card);
+  const float card_h = 56.0F + 74.0F + 52.0F + choices_h + 52.0F;
+  t.fill_round(D2D1::RectF(x, top, x + w, top + card_h), 16.0F, p.card);
 
   y = draw_toggle_row(t, x, y, w, "画面推流",
                       "编码发送桌面至已连接设备（当前：" + state_.video + "）",
@@ -528,15 +532,6 @@ float StudioWindowController::draw_settings_display(const RenderTarget& t,
                         controller_.set_video_enabled(!state_.video_enabled);
                         refresh_now();
                       });
-  t.line(x, y, x + w, y, p.line, 1.0F);
-
-  y = draw_toggle_row(
-      t, x, y, w, "自动匹配设备分辨率与扩展屏",
-      "连接时按设备协商分辨率编码，优先使用独立虚拟扩展屏。",
-      state_.auto_virtual_display, [this] {
-        controller_.set_auto_virtual_display(!state_.auto_virtual_display);
-        refresh_now();
-      });
   t.line(x, y, x + w, y, p.line, 1.0F);
 
   t.draw_text("虚拟屏默认缩放",
@@ -647,11 +642,11 @@ float StudioWindowController::draw_settings_display(const RenderTarget& t,
                         f_ui_11_b_.Get(),
                         [] { open_shell_target(L"ms-settings:display"); },
                         100.0F);
-  t.stroke_round(D2D1::RectF(x, top, x + w, top + card_h), 18.0F, p.line, 1.0F);
-  return top + card_h + 12.0F;
+  t.stroke_round(D2D1::RectF(x, top, x + w, top + card_h), 16.0F, p.line, 1.0F);
+  return top + card_h;
 }
 
-// 6. 触控（100% D2D 自绘下拉菜单，零 Win32 HMENU）
+// 6. 触控（卡片内联分段条：触控模式 & 多指手势）
 float StudioWindowController::draw_settings_touch(const RenderTarget& t,
                                                   float x, float y, float w) {
   const ThemePalette& p = *t.theme;
@@ -671,8 +666,8 @@ float StudioWindowController::draw_settings_touch(const RenderTarget& t,
   }
 
   const float card_h =
-      56.0F + 56.0F + 56.0F + (show_game_opt ? 56.0F : 0.0F) + detail_h;
-  t.fill_round(D2D1::RectF(x, top, x + w, top + card_h), 18.0F, p.card);
+      56.0F + 74.0F + 74.0F + (show_game_opt ? 56.0F : 0.0F) + detail_h;
+  t.fill_round(D2D1::RectF(x, top, x + w, top + card_h), 16.0F, p.card);
 
   y = draw_toggle_row(
       t, x, y, w, "平板触控回传",
@@ -683,62 +678,77 @@ float StudioWindowController::draw_settings_touch(const RenderTarget& t,
       });
   t.line(x, y, x + w, y, p.line, 1.0F);
 
-  // Touch mode D2D popup dropdown
-  t.draw_text("触控输入模式",
-              D2D1::RectF(x + 16.0F, y + 9.0F, x + 220.0F, y + 27.0F),
+  // Inline segmenter: 触控模式
+  t.draw_text("触控模式",
+              D2D1::RectF(x + 16.0F, y + 10.0F, x + 160.0F, y + 28.0F),
               f_ui_12_b_.Get(), p.text);
-  t.draw_text("选择单指、多指手势、原生触摸或触控板映射",
-              D2D1::RectF(x + 16.0F, y + 31.0F, x + w - 210.0F, y + 49.0F),
-              f_ui_11_.Get(), p.text_2, DWRITE_TEXT_ALIGNMENT_LEADING,
-              DWRITE_PARAGRAPH_ALIGNMENT_NEAR, true);
-  const std::string mode_label =
-      touch_mode_display_name(state_.touch_input_mode);
-  const float mode_w =
-      std::ceil(res_.measure(mode_label, f_ui_11_b_.Get()).width) + 38.0F;
-  const D2D1_RECT_F mode_btn =
-      D2D1::RectF(x + w - 16.0F - mode_w, y + 13.0F, x + w - 16.0F, y + 43.0F);
-  t.fill_round(mode_btn, 10.0F, t.is_hovered(mode_btn) ? p.hover : p.well);
-  t.stroke_round(mode_btn, 10.0F, p.line, 1.0F);
-  t.draw_text(mode_label,
-              D2D1::RectF(mode_btn.left + 8.0F, mode_btn.top,
-                          mode_btn.right - 22.0F, mode_btn.bottom),
-              f_ui_11_b_.Get(), p.text, DWRITE_TEXT_ALIGNMENT_CENTER,
-              DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-  draw_quiet_glyph(t, "chevron-down", mode_btn.right - 14.0F,
-                   (mode_btn.top + mode_btn.bottom) * 0.5F, 12.0F, p.text_2);
-  t.add_hit(mode_btn, [this, mode_btn] {
-    show_touch_mode_menu(main_hwnd_, mode_btn.left, mode_btn.bottom + 2.0F);
-  });
-  y += 56.0F;
+  t.draw_text("选择手指触控与触控板映射方式",
+              D2D1::RectF(x + 170.0F, y + 11.0F, x + w - 16.0F, y + 28.0F),
+              f_ui_10_.Get(), p.text_3, DWRITE_TEXT_ALIGNMENT_TRAILING);
+  {
+    const float bx = x + 16.0F;
+    const float by = y + 34.0F;
+    const float bw = w - 32.0F;
+    const float bh = 30.0F;
+    t.fill_round(D2D1::RectF(bx, by, bx + bw, by + bh), 8.0F, p.well);
+    static constexpr std::pair<TouchInputMode, const char*> kTouchModes[4] = {
+        {TouchInputMode::CompatibleGestures, "兼容手势"},
+        {TouchInputMode::NativeTouch, "原生触摸"},
+        {TouchInputMode::VirtualTrackpad, "触控板"},
+        {TouchInputMode::GameTouch, "游戏触屏"},
+    };
+    const float sw = (bw - 15.0F) / 4.0F;
+    for (int i = 0; i < 4; ++i) {
+      const float sx = bx + 3.0F + static_cast<float>(i) * (sw + 3.0F);
+      const D2D1_RECT_F sr =
+          D2D1::RectF(sx, by + 3.0F, sx + sw, by + bh - 3.0F);
+      const bool active = (state_.touch_input_mode == kTouchModes[i].first);
+      draw_segment_option(t, sr, kTouchModes[i].second, active,
+                          active ? f_ui_11_b_.Get() : f_ui_11_.Get(),
+                          [this, m = kTouchModes[i].first] {
+                            controller_.set_touch_input_mode(m);
+                            refresh_now();
+                          });
+    }
+  }
+  y += 74.0F;
   t.line(x, y, x + w, y, p.line, 1.0F);
 
-  // Multi-finger gesture D2D popup dropdown
-  t.draw_text("多指系统手势",
-              D2D1::RectF(x + 16.0F, y + 9.0F, x + 220.0F, y + 27.0F),
+  // Inline segmenter: 多指手势
+  t.draw_text("多指手势",
+              D2D1::RectF(x + 16.0F, y + 10.0F, x + 160.0F, y + 28.0F),
               f_ui_12_b_.Get(), p.text);
   t.draw_text("控制三指/四指滑动切换虚拟桌面与任务视图",
-              D2D1::RectF(x + 16.0F, y + 31.0F, x + w - 210.0F, y + 49.0F),
-              f_ui_11_.Get(), p.text_2, DWRITE_TEXT_ALIGNMENT_LEADING,
-              DWRITE_PARAGRAPH_ALIGNMENT_NEAR, true);
-  const std::string mf_label =
-      multi_finger_gesture_mode_label(state_.multi_finger_gesture_mode);
-  const float mf_w =
-      std::ceil(res_.measure(mf_label, f_ui_11_b_.Get()).width) + 38.0F;
-  const D2D1_RECT_F mf_btn =
-      D2D1::RectF(x + w - 16.0F - mf_w, y + 13.0F, x + w - 16.0F, y + 43.0F);
-  t.fill_round(mf_btn, 10.0F, t.is_hovered(mf_btn) ? p.hover : p.well);
-  t.stroke_round(mf_btn, 10.0F, p.line, 1.0F);
-  t.draw_text(mf_label,
-              D2D1::RectF(mf_btn.left + 8.0F, mf_btn.top, mf_btn.right - 22.0F,
-                          mf_btn.bottom),
-              f_ui_11_b_.Get(), p.text, DWRITE_TEXT_ALIGNMENT_CENTER,
-              DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-  draw_quiet_glyph(t, "chevron-down", mf_btn.right - 14.0F,
-                   (mf_btn.top + mf_btn.bottom) * 0.5F, 12.0F, p.text_2);
-  t.add_hit(mf_btn, [this, mf_btn] {
-    show_multi_finger_menu(main_hwnd_, mf_btn.left, mf_btn.bottom + 2.0F);
-  });
-  y += 56.0F;
+              D2D1::RectF(x + 170.0F, y + 11.0F, x + w - 16.0F, y + 28.0F),
+              f_ui_10_.Get(), p.text_3, DWRITE_TEXT_ALIGNMENT_TRAILING);
+  {
+    const float bx = x + 16.0F;
+    const float by = y + 34.0F;
+    const float bw = w - 32.0F;
+    const float bh = 30.0F;
+    t.fill_round(D2D1::RectF(bx, by, bx + bw, by + bh), 8.0F, p.well);
+    static constexpr std::pair<MultiFingerGestureMode, const char*> kMfModes[3] =
+        {
+            {MultiFingerGestureMode::ThreeOrFourFingers, "三指或四指"},
+            {MultiFingerGestureMode::ThreeFingers, "仅三指"},
+            {MultiFingerGestureMode::FourFingers, "仅四指"},
+        };
+    const float sw = (bw - 12.0F) / 3.0F;
+    for (int i = 0; i < 3; ++i) {
+      const float sx = bx + 3.0F + static_cast<float>(i) * (sw + 3.0F);
+      const D2D1_RECT_F sr =
+          D2D1::RectF(sx, by + 3.0F, sx + sw, by + bh - 3.0F);
+      const bool active =
+          (state_.multi_finger_gesture_mode == kMfModes[i].first);
+      draw_segment_option(t, sr, kMfModes[i].second, active,
+                          active ? f_ui_11_b_.Get() : f_ui_11_.Get(),
+                          [this, m = kMfModes[i].first] {
+                            controller_.set_multi_finger_gesture_mode(m);
+                            refresh_now();
+                          });
+    }
+  }
+  y += 74.0F;
 
   if (show_game_opt) {
     t.line(x, y, x + w, y, p.line, 1.0F);
@@ -768,8 +778,8 @@ float StudioWindowController::draw_settings_touch(const RenderTarget& t,
     dy += 22.0F;
   }
 
-  t.stroke_round(D2D1::RectF(x, top, x + w, top + card_h), 18.0F, p.line, 1.0F);
-  return top + card_h + 12.0F;
+  t.stroke_round(D2D1::RectF(x, top, x + w, top + card_h), 16.0F, p.line, 1.0F);
+  return top + card_h;
 }
 
 // 7. 剪贴板
@@ -779,7 +789,7 @@ float StudioWindowController::draw_settings_clipboard(const RenderTarget& t,
   const ThemePalette& p = *t.theme;
   const float top = y;
   const float card_h = 56.0F;
-  t.fill_round(D2D1::RectF(x, top, x + w, top + card_h), 18.0F, p.card);
+  t.fill_round(D2D1::RectF(x, top, x + w, top + card_h), 16.0F, p.card);
   draw_toggle_row(
       t, x, y, w, "跨端剪贴板同步",
       "双向同步 UTF-8 纯文本（上限 64 KB），无需额外网络权限。",
@@ -787,8 +797,8 @@ float StudioWindowController::draw_settings_clipboard(const RenderTarget& t,
         controller_.set_clipboard_sync_enabled(!state_.clipboard_sync_enabled);
         refresh_now();
       });
-  t.stroke_round(D2D1::RectF(x, top, x + w, top + card_h), 18.0F, p.line, 1.0F);
-  return top + card_h + 12.0F;
+  t.stroke_round(D2D1::RectF(x, top, x + w, top + card_h), 16.0F, p.line, 1.0F);
+  return top + card_h;
 }
 
 // 8. 音频（音频路由 + 虚拟麦克风）
@@ -806,7 +816,7 @@ float StudioWindowController::draw_settings_audio(const RenderTarget& t,
   const bool has_err = !state_.audio_error.empty();
   const float top = y;
   const float card_h = 56.0F + 56.0F + 56.0F + (has_err ? 36.0F : 0.0F);
-  t.fill_round(D2D1::RectF(x, top, x + w, top + card_h), 18.0F, p.card);
+  t.fill_round(D2D1::RectF(x, top, x + w, top + card_h), 16.0F, p.card);
 
   t.draw_text("音频输出状态",
               D2D1::RectF(x + 16.0F, y + 9.0F, x + 124.0F, y + 27.0F),
@@ -877,24 +887,26 @@ float StudioWindowController::draw_settings_audio(const RenderTarget& t,
                 f_ui_11_.Get(), p.warning, DWRITE_TEXT_ALIGNMENT_LEADING,
                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
   }
-  t.stroke_round(D2D1::RectF(x, top, x + w, top + card_h), 18.0F, p.line, 1.0F);
-  return top + card_h + 12.0F;
+  t.stroke_round(D2D1::RectF(x, top, x + w, top + card_h), 16.0F, p.line, 1.0F);
+  return top + card_h;
 }
 
-// 9. 诊断（大众诊断分层：稳定性大卡 + 4 大核心指标 + 独立性能监测窗 + 复制完整诊断）
+// 9. 诊断（1:1 对齐 HostWindowDiagnostics.swift：结论头 + 2x2 大众指标卡 + 底部动作条）
 float StudioWindowController::draw_settings_diagnostics(const RenderTarget& t,
                                                         float x, float y,
                                                         float w) {
   const ThemePalette& p = *t.theme;
   const float top = y;
-  const float card_h = 196.0F;
-  t.fill_round(D2D1::RectF(x, top, x + w, top + card_h), 18.0F, p.card);
+  const float card_h = 66.0F + 160.0F + 56.0F;
+  t.fill_round(D2D1::RectF(x, top, x + w, top + card_h), 16.0F, p.card);
 
-  // Compute consumer-friendly stability grade
+  const ActiveSessionView* target = nullptr;
   double rtt_ms = 0.0;
+  std::uint64_t fec_recovered = 0;
   std::string transport_lbl = "未连接";
+  std::string transport_sub = "插入 USB 或在「添加设备」扫码连接";
   if (!state_.active_sessions.empty()) {
-    const ActiveSessionView* target = &state_.active_sessions.front();
+    target = &state_.active_sessions.front();
     for (const auto& sv : state_.active_sessions) {
       if (sv.link_id == state_.selected_link_id) {
         target = &sv;
@@ -906,13 +918,18 @@ float StudioWindowController::draw_settings_diagnostics(const RenderTarget& t,
     } else if (state_.linked) {
       rtt_ms = 2.0;
     }
-    transport_lbl =
-        target->is_lan ? "LAN UDP+FEC"
-                       : (target->transport_label.empty() ? "USB AOA"
-                                                          : target->transport_label);
+    fec_recovered = target->lan_fec_recovered;
+    if (target->is_lan) {
+      transport_lbl = "局域网无线";
+      transport_sub = "UDP 低延迟通道 · 自动纠错";
+    } else {
+      transport_lbl = "USB 有线直连";
+      transport_sub = "零无线干扰 · 稳定低延迟";
+    }
   }
   const auto stability = evaluate_perf_stability(
-      state_.linked, static_cast<double>(state_.live_fps), rtt_ms, 60.0, 0);
+      state_.linked, static_cast<double>(state_.live_fps), rtt_ms, 60.0,
+      static_cast<int>(fec_recovered));
 
   Tone stab_tone = Tone::Neutral;
   if (stability.grade == PerfStabilityGrade::Excellent) {
@@ -923,72 +940,117 @@ float StudioWindowController::draw_settings_diagnostics(const RenderTarget& t,
     stab_tone = Tone::Warning;
   }
 
-  // Row 1: Plain-language stability header + action buttons
-  t.draw_text("当前串流状态",
-              D2D1::RectF(x + 16.0F, y + 12.0F, x + 116.0F, y + 30.0F),
-              f_ui_12_b_.Get(), p.text);
-  draw_status_badge(t, x + 110.0F, y + 10.0F, stability.label_zh, stab_tone,
-                    f_ui_10_b_.Get());
+  // Row 1: Conclusion header (status dot + plain-language title + subtitle + badge)
+  t.fill_circle(x + 24.0F, y + 23.0F, 5.0F, tone_dot(p, stab_tone));
   t.draw_text(stability.headline_zh,
-              D2D1::RectF(x + 16.0F, y + 34.0F, x + w - 234.0F, y + 54.0F),
+              D2D1::RectF(x + 36.0F, y + 12.0F, x + w - 92.0F, y + 32.0F),
+              f_ui_14_b_.Get(), p.text, DWRITE_TEXT_ALIGNMENT_LEADING,
+              DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
+  const std::string header_sub =
+      target != nullptr
+          ? (target->device_name + " · " + transport_lbl + " · " +
+             format_bitrate_mbps(state_.live_bitrate_mbps))
+          : "当前无活跃连接，连接副屏后将实时评估画质与延迟。";
+  t.draw_text(header_sub,
+              D2D1::RectF(x + 36.0F, y + 36.0F, x + w - 92.0F, y + 54.0F),
               f_ui_11_.Get(), p.text_2, DWRITE_TEXT_ALIGNMENT_LEADING,
-              DWRITE_PARAGRAPH_ALIGNMENT_NEAR, true);
-
-  const bool perf_open = perf_window_ != nullptr && perf_window_->is_visible();
-  draw_primary_button(t, x + w - 224.0F, y + 14.0F,
-                      perf_open ? "隐藏监测窗" : "弹出性能监测窗",
-                      f_ui_11_b_.Get(), [this] { toggle_perf_window(); },
-                      112.0F);
-  draw_secondary_button(t, x + w - 104.0F, y + 15.0F,
-                        copied_feedback_ ? "已复制" : "复制完整诊断",
-                        f_ui_11_.Get(), [this] { copy_diagnostic(); }, 88.0F);
-  y += 64.0F;
+              DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
+  draw_status_badge(t, x + w - 74.0F, y + 20.0F, stability.label_zh, stab_tone,
+                    f_ui_11_b_.Get());
+  y += 66.0F;
   t.line(x, y, x + w, y, p.line, 1.0F);
 
-  // Row 2: 4 Big Metric Cards (FPS / RTT / Mbps / 通道)
+  // Row 2: 2×2 Consumer Metric Grid
+  const float pad = 16.0F;
   const float gap = 10.0F;
-  const float mw = (w - 32.0F - gap * 3.0F) / 4.0F;
-  const float mh = 68.0F;
-  const float my = y + 14.0F;
-  auto metric_box = [&](int col, const char* label, const std::string& val,
-                        bool accent_val) {
-    const float mx = x + 16.0F + static_cast<float>(col) * (mw + gap);
-    const D2D1_RECT_F mr = D2D1::RectF(mx, my, mx + mw, my + mh);
-    t.fill_round(mr, 12.0F, p.well);
-    t.draw_text(label,
-                D2D1::RectF(mr.left + 12.0F, mr.top + 10.0F, mr.right - 10.0F,
-                            mr.top + 26.0F),
-                f_ui_10_.Get(), p.text_3);
-    t.draw_text(val,
-                D2D1::RectF(mr.left + 12.0F, mr.top + 28.0F, mr.right - 10.0F,
-                            mr.bottom - 10.0F),
-                f_mono_11_b_.Get(), accent_val ? p.accent_deep : p.text,
-                DWRITE_TEXT_ALIGNMENT_LEADING,
-                DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
-  };
-  const std::string fps_str =
+  const float cell_w = (w - pad * 2.0F - gap) * 0.5F;
+  const float cell_h = 64.0F;
+  const float grid_y = y + 12.0F;
+
+  const std::string fps_val =
       state_.live_fps > 0 ? (std::to_string(state_.live_fps) + " FPS") : "—";
+  const std::string fps_sub =
+      state_.live_fps >= 55
+          ? "画面丝滑流畅"
+          : (state_.live_fps > 0 ? "轻度降帧，建议检查网络或负载" : "等待开始推流");
   char rtt_buf[32]{};
   if (state_.linked && rtt_ms > 0.0) {
     std::snprintf(rtt_buf, sizeof(rtt_buf), "%.1f ms", rtt_ms);
   }
-  const std::string rate_str = format_bitrate_mbps(state_.live_bitrate_mbps);
-  metric_box(0, "实时帧率", fps_str, state_.live_fps >= 55);
-  metric_box(1, "往返延迟", rtt_buf[0] != '\0' ? std::string(rtt_buf) : "—",
-             false);
-  metric_box(2, "实时码率", state_.linked ? rate_str : "—", false);
-  metric_box(3, "传输通道", transport_lbl, state_.linked);
+  const std::string rtt_val = (rtt_buf[0] != '\0') ? std::string(rtt_buf) : "—";
+  const std::string rtt_sub =
+      !state_.linked
+          ? "待连接后测算"
+          : (rtt_ms <= 8.0 ? "跟手无感延迟"
+                           : (rtt_ms <= 20.0 ? "日常办公流畅" : "延迟偏高，建议靠近路由器或改用 USB"));
+  const std::string stab_val =
+      !state_.linked
+          ? "待连接"
+          : (target != nullptr && !target->is_lan
+                 ? "有线零丢包"
+                 : (fec_recovered == 0
+                        ? "稳定无丢包"
+                        : ("已自动纠错 " + std::to_string(fec_recovered) + " 次")));
+  const std::string stab_sub =
+      !state_.linked
+          ? "支持断线重连与 FEC 保护"
+          : (target != nullptr && !target->is_lan
+                 ? "USB 通道持续稳定传输"
+                 : "局域网前向纠错保护已启用");
 
-  // Bottom concise footnote
-  t.draw_text(
-      "独立性能监测窗支持置顶悬浮与主窗口最小化到托盘后持续运行；如需反馈问题，点击上方「复制完整诊断」即可导出详细日志。",
-      D2D1::RectF(x + 16.0F, my + mh + 12.0F, x + w - 16.0F,
-                  top + card_h - 10.0F),
-      f_ui_10_.Get(), p.text_3, DWRITE_TEXT_ALIGNMENT_LEADING,
-      DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
+  struct GridCell {
+    const char* title;
+    std::string val;
+    std::string sub;
+    bool highlight;
+  };
+  const GridCell cells[4] = {
+      {"连接方式", transport_lbl, transport_sub, state_.linked},
+      {"画面流畅度", fps_val, fps_sub, state_.live_fps >= 55},
+      {"操作延迟", rtt_val, rtt_sub, state_.linked && rtt_ms <= 8.0},
+      {"传输稳定度", stab_val, stab_sub, state_.linked && fec_recovered == 0},
+  };
+  for (int i = 0; i < 4; ++i) {
+    const int col = i % 2;
+    const int row = i / 2;
+    const float cx = x + pad + static_cast<float>(col) * (cell_w + gap);
+    const float cy = grid_y + static_cast<float>(row) * (cell_h + gap);
+    const D2D1_RECT_F cr = D2D1::RectF(cx, cy, cx + cell_w, cy + cell_h);
+    t.fill_round(cr, 12.0F, p.well);
+    t.draw_text(cells[i].title,
+                D2D1::RectF(cr.left + 12.0F, cr.top + 8.0F, cr.right - 12.0F,
+                            cr.top + 22.0F),
+                f_ui_10_.Get(), p.text_3);
+    t.draw_text(cells[i].val,
+                D2D1::RectF(cr.left + 12.0F, cr.top + 24.0F, cr.right - 12.0F,
+                            cr.top + 43.0F),
+                f_mono_11_b_.Get(), cells[i].highlight ? p.text : p.text_2,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
+    t.draw_text(cells[i].sub,
+                D2D1::RectF(cr.left + 12.0F, cr.top + 44.0F, cr.right - 12.0F,
+                            cr.bottom - 6.0F),
+                f_ui_10_.Get(), p.text_3, DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
+  }
+  y += 160.0F;
+  t.line(x, y, x + w, y, p.line, 1.0F);
 
-  t.stroke_round(D2D1::RectF(x, top, x + w, top + card_h), 18.0F, p.line, 1.0F);
-  return top + card_h + 12.0F;
+  // Row 3: Bottom action bar ([复制完整诊断信息 Secondary] [弹出独立性能窗 Primary inv])
+  const bool perf_open = perf_window_ != nullptr && perf_window_->is_visible();
+  const float btn_perf_w = 132.0F;
+  const float btn_copy_w = 132.0F;
+  draw_secondary_button(t, x + 16.0F, y + 12.0F,
+                        copied_feedback_ ? "已复制诊断信息" : "复制完整诊断信息",
+                        f_ui_11_b_.Get(), [this] { copy_diagnostic(); },
+                        btn_copy_w);
+  draw_primary_button(t, x + w - 16.0F - btn_perf_w, y + 11.0F,
+                      perf_open ? "隐藏独立性能窗" : "弹出独立性能窗",
+                      f_ui_11_b_.Get(), [this] { toggle_perf_window(); },
+                      btn_perf_w);
+
+  t.stroke_round(D2D1::RectF(x, top, x + w, top + card_h), 16.0F, p.line, 1.0F);
+  return top + card_h;
 }
 
 // 10. 系统（环境驱动 + 软件更新 + 100% D2D 镜像源输入）
@@ -999,7 +1061,7 @@ float StudioWindowController::draw_settings_system(const RenderTarget& t,
   // Card A: Drivers & Environment
   const float env_top = y;
   const float env_h = 7 * 52.0F;
-  t.fill_round(D2D1::RectF(x, env_top, x + w, env_top + env_h), 18.0F, p.card);
+  t.fill_round(D2D1::RectF(x, env_top, x + w, env_top + env_h), 16.0F, p.card);
   auto sys_row = [&](int idx, const char* title, const char* badge, Tone tone,
                      const std::string& detail, const char* btn_label,
                      std::function<void()> on_btn,
@@ -1175,7 +1237,7 @@ float StudioWindowController::draw_settings_system(const RenderTarget& t,
                                  }
                                }));
 
-  t.stroke_round(D2D1::RectF(x, env_top, x + w, env_top + env_h), 18.0F, p.line,
+  t.stroke_round(D2D1::RectF(x, env_top, x + w, env_top + env_h), 16.0F, p.line,
                  1.0F);
   y = env_top + env_h + 12.0F;
 
@@ -1195,7 +1257,7 @@ float StudioWindowController::draw_settings_system(const RenderTarget& t,
   const float legacy_row_h = 56.0F;
   const float upd_top = y;
   const float upd_h = top_row_h + 56.0F + mirror_row_h + legacy_row_h;
-  t.fill_round(D2D1::RectF(x, upd_top, x + w, upd_top + upd_h), 18.0F, p.card);
+  t.fill_round(D2D1::RectF(x, upd_top, x + w, upd_top + upd_h), 16.0F, p.card);
 
   Tone upd_tone = Tone::Neutral;
   std::string upd_badge = "v" + upd.current_version;
@@ -1337,9 +1399,9 @@ float StudioWindowController::draw_settings_system(const RenderTarget& t,
                           refresh_now();
                         }, 108.0F);
 
-  t.stroke_round(D2D1::RectF(x, upd_top, x + w, upd_top + upd_h), 18.0F, p.line,
+  t.stroke_round(D2D1::RectF(x, upd_top, x + w, upd_top + upd_h), 16.0F, p.line,
                  1.0F);
-  return upd_top + upd_h + 12.0F;
+  return upd_top + upd_h;
 }
 
 }  // namespace deskmate::windows::studio_ui

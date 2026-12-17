@@ -33,6 +33,7 @@ void StudioWindowController::init_fonts() {
   f_mono_11_ = res_.make_format(11.5F, true);
   f_mono_11_b_ = res_.make_format(11.5F, true, true);
   f_mono_20_ = res_.make_format(20.0F, true, true);
+  f_mono_24_b_ = res_.make_format(24.0F, true, true);
   f_ui_10_ = res_.make_format(10.5F);
   f_ui_10_b_ = res_.make_format(10.5F, false, true);
   f_ui_11_ = res_.make_format(11.5F);
@@ -230,6 +231,7 @@ void StudioWindowController::show_tray_context_menu() {
       true,
       {},
       [this]() { toggle_perf_window(); },
+      "pulse",
   });
   items.push_back(PopupMenuItem{
       PopupMenuItem::Kind::Action,
@@ -243,6 +245,7 @@ void StudioWindowController::show_tray_context_menu() {
         controller_.set_service_running(!state_.service_running);
         refresh_now();
       },
+      "power",
   });
   items.push_back(PopupMenuItem{
       PopupMenuItem::Kind::Action,
@@ -284,6 +287,7 @@ void StudioWindowController::show_touch_mode_menu(HWND anchor_hwnd, float dip_x,
       {TouchInputMode::CompatibleGestures, "兼容触控与手势"},
       {TouchInputMode::NativeTouch, "原生多点触控"},
       {TouchInputMode::VirtualTrackpad, "触控板模式"},
+      {TouchInputMode::GameTouch, "触屏游戏模式"},
   };
   std::vector<PopupMenuItem> items;
   for (const auto& [m, label] : modes) {
@@ -352,6 +356,7 @@ DeviceMenuState StudioWindowController::build_device_menu_state(
   for (const auto& pd : state_.paired_devices) {
     if (pd.id == device_id) {
       dm.display_name = pd.display_name();
+      dm.platform = pd.resolved_platform();
       dm.allowed = pd.allowed;
       dm.manual_connect_only = pd.manual_connect_only;
       dm.preferred_position = pd.preferred_position;
@@ -367,7 +372,16 @@ DeviceMenuState StudioWindowController::build_device_menu_state(
       dm.active_link_id = sv.link_id;
       dm.device_id = sv.device_id;
       dm.display_name = sv.device_name;
-      dm.channel_badge = sv.transport_label;
+      if (sv.platform != deskmate::protocol::ClientPlatform::Unknown) {
+        dm.platform = sv.platform;
+      }
+      if (sv.is_lan && sv.lan_rtt_us > 0) {
+        const int rtt_ms = static_cast<int>(
+            std::lround(static_cast<double>(sv.lan_rtt_us) / 1000.0));
+        dm.channel_badge = std::to_string(std::max(1, rtt_ms)) + "ms";
+      } else {
+        dm.channel_badge = sv.transport_label;
+      }
       dm.preferred_position = sv.position;
       dm.work_mode = sv.work_mode;
       dm.scale_preset = sv.scale_preset;
@@ -405,22 +419,26 @@ void StudioWindowController::show_device_context_menu(const DeviceMenuState& dm,
            static_cast<LONG>(std::lround(dip_y * scale))};
   ClientToScreen(main_hwnd_, &pt);
 
-  std::vector<PopupMenuItem> items;
-  items.push_back(PopupMenuItem{
-      PopupMenuItem::Kind::Header,
-      dm.display_name,
-      dm.channel_badge,
-  });
-  items.push_back(PopupMenuItem{PopupMenuItem::Kind::Separator});
-
   const std::uint64_t lid = dm.active_link_id;
   const std::string did = dm.device_id;
 
+  std::vector<PopupMenuItem> items;
+  {
+    PopupMenuItem hdr;
+    hdr.kind = PopupMenuItem::Kind::Header;
+    hdr.label = dm.display_name;
+    hdr.badge_or_hint = dm.channel_badge;
+    hdr.header_platform = dm.platform;
+    hdr.header_active = (lid != 0);
+    items.push_back(std::move(hdr));
+  }
+  items.push_back(PopupMenuItem{PopupMenuItem::Kind::Separator});
+
   if (lid != 0) {
-    // Mode segmenter: 扩展 | 镜像
+    // Mode segmenter: 扩展 | 镜像 | 键鼠 | 数位板
     items.push_back(PopupMenuItem{
         PopupMenuItem::Kind::Segmented,
-        "模式",
+        "显示模式",
         {},
         false,
         false,
@@ -436,6 +454,18 @@ void StudioWindowController::show_device_context_menu(const DeviceMenuState& dm,
              [this, lid]() {
                controller_.set_link_work_mode(
                    lid, deskmate::protocol::WorkMode::MirrorDisplay);
+               refresh_now();
+             }},
+            {"键鼠", dm.work_mode == deskmate::protocol::WorkMode::KeyboardTrackpad,
+             [this, lid]() {
+               controller_.set_link_work_mode(
+                   lid, deskmate::protocol::WorkMode::KeyboardTrackpad);
+               refresh_now();
+             }},
+            {"数位板", dm.work_mode == deskmate::protocol::WorkMode::DrawingTablet,
+             [this, lid]() {
+               controller_.set_link_work_mode(
+                   lid, deskmate::protocol::WorkMode::DrawingTablet);
                refresh_now();
              }},
         },
@@ -557,7 +587,8 @@ void StudioWindowController::show_device_context_menu(const DeviceMenuState& dm,
     } else if (dm.work_mode == deskmate::protocol::WorkMode::MirrorDisplay &&
                state_.physical_displays.size() > 1) {
       std::vector<PopupSegmentOption> srcs;
-      for (std::size_t i = 0; i < std::min<std::size_t>(3, state_.physical_displays.size()); ++i) {
+      for (std::size_t i = 0;
+           i < std::min<std::size_t>(3, state_.physical_displays.size()); ++i) {
         const auto& pd = state_.physical_displays[i];
         const bool sel = (dm.mirror_source_device_name == pd.name) ||
                          (dm.mirror_source_device_name.empty() && pd.primary);
@@ -594,6 +625,7 @@ void StudioWindowController::show_device_context_menu(const DeviceMenuState& dm,
       true,
       {},
       [this]() { toggle_perf_window(); },
+      "pulse",
   });
 
   if (!did.empty()) {
@@ -607,6 +639,7 @@ void StudioWindowController::show_device_context_menu(const DeviceMenuState& dm,
         true,
         {},
         [this, did, name_init]() { begin_rename(did, name_init); },
+        "edit",
     });
   }
 
@@ -623,6 +656,7 @@ void StudioWindowController::show_device_context_menu(const DeviceMenuState& dm,
           controller_.disconnect_link(lid);
           refresh_now();
         },
+        "bolt_slash",
     });
   } else if (dm.can_reconnect && !did.empty()) {
     items.push_back(PopupMenuItem{
@@ -637,6 +671,7 @@ void StudioWindowController::show_device_context_menu(const DeviceMenuState& dm,
           controller_.reconnect_device(did);
           refresh_now();
         },
+        "reconnect",
     });
   }
 
@@ -654,6 +689,7 @@ void StudioWindowController::show_device_context_menu(const DeviceMenuState& dm,
           controller_.set_device_allowed(did, !currently_allowed);
           refresh_now();
         },
+        currently_allowed ? "nosign" : "check_circle",
     });
     items.push_back(PopupMenuItem{
         PopupMenuItem::Kind::Action,
@@ -667,10 +703,11 @@ void StudioWindowController::show_device_context_menu(const DeviceMenuState& dm,
           controller_.remove_device(did);
           refresh_now();
         },
+        "trash",
     });
   }
 
-  popup_menu_->show(main_hwnd_, pt.x, pt.y, 256.0F, theme_, std::move(items),
+  popup_menu_->show(main_hwnd_, pt.x, pt.y, 224.0F, theme_, std::move(items),
                     f_ui_11_.Get(), f_ui_11_b_.Get(), f_ui_12_.Get(),
                     f_ui_12_b_.Get(), f_mono_10_.Get());
 }
@@ -924,49 +961,54 @@ void StudioWindowController::draw_custom_header(const RenderTarget& t,
   const auto& p = *t.theme;
   const float cy = kHeaderHeight * 0.5F;
 
-  // Header subtle bottom hairline
   t.fill_rect(D2D1::RectF(0.0F, 0.0F, win_w, kHeaderHeight), p.surface);
 
-  // Left: ≡ sidebar toggle + Logo + 桌伴副屏 (Home), or ← Back + Title (Add/Settings)
+  // Left: sidebar.left + OinkBrandLogo + 桌伴副屏 (Home), or < 返回 + Title (Add/Settings)
   float lx = 12.0F;
-  const D2D1_RECT_F left_btn =
-      D2D1::RectF(lx, cy - 15.0F, lx + 30.0F, cy + 15.0F);
-  header_interactive_rects_.push_back(left_btn);
-  if (t.is_hovered(left_btn)) {
-    t.fill_round(left_btn, 8.0F, p.hover);
-  }
   if (root_mode_ == RootMode::Home) {
-    draw_quiet_glyph(t, "menu", (left_btn.left + left_btn.right) * 0.5F, cy,
-                     16.0F, p.text_2);
+    const D2D1_RECT_F left_btn =
+        D2D1::RectF(lx, cy - 15.0F, lx + 30.0F, cy + 15.0F);
+    header_interactive_rects_.push_back(left_btn);
+    if (t.is_hovered(left_btn)) {
+      t.fill_round(left_btn, 8.0F, p.hover);
+    }
+    draw_quiet_glyph(t, "sidebar_left", (left_btn.left + left_btn.right) * 0.5F,
+                     cy, 15.0F, p.text_2);
     t.add_hit(left_btn, [this]() {
       sidebar_collapsed_ = !sidebar_collapsed_;
       controller_.set_ui_sidebar_collapsed(sidebar_collapsed_);
       refresh_now();
     });
     lx += 38.0F;
-    bool streaming = false;
-    for (const auto& s : state_.active_sessions) {
-      if (s.streaming) {
-        streaming = true;
-        break;
-      }
-    }
-    draw_dual_display_glyph(t, lx, cy - 10.0F, 20.0F, state_.linked, streaming);
-    lx += 28.0F;
+    draw_oink_brand_logo(t, lx, cy - 8.5F, 17.0F);
+    lx += 24.0F;
     t.draw_text("桌伴副屏", D2D1::RectF(lx, 0.0F, lx + 140.0F, kHeaderHeight),
                 f_ui_14_b_.Get(), p.text, DWRITE_TEXT_ALIGNMENT_LEADING,
                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
   } else {
-    draw_quiet_glyph(t, "back", (left_btn.left + left_btn.right) * 0.5F, cy,
-                     16.0F, p.text);
-    t.add_hit(left_btn, [this]() {
+    const D2D1_RECT_F back_btn =
+        D2D1::RectF(lx, cy - 14.0F, lx + 62.0F, cy + 14.0F);
+    header_interactive_rects_.push_back(back_btn);
+    if (t.is_hovered(back_btn)) {
+      t.fill_round(back_btn, 8.0F, p.hover);
+    }
+    draw_quiet_glyph(t, "chevron_left", back_btn.left + 12.0F, cy, 13.0F,
+                     p.text_2);
+    t.draw_text("返回",
+                D2D1::RectF(back_btn.left + 21.0F, back_btn.top,
+                            back_btn.right - 4.0F, back_btn.bottom),
+                f_ui_12_b_.Get(), p.text_2, DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    t.add_hit(back_btn, [this]() {
       deactivate_all_inputs();
       root_mode_ = RootMode::Home;
       right_scroll_y_ = 0.0F;
       sidebar_scroll_y_ = 0.0F;
       InvalidateRect(main_hwnd_, nullptr, FALSE);
     });
-    lx += 38.0F;
+    lx += 70.0F;
+    t.line(lx, cy - 8.0F, lx, cy + 8.0F, p.line, 1.0F);
+    lx += 12.0F;
     const std::string title =
         (root_mode_ == RootMode::Add) ? "添加设备" : "设置";
     t.draw_text(title, D2D1::RectF(lx, 0.0F, lx + 160.0F, kHeaderHeight),
@@ -982,9 +1024,12 @@ void StudioWindowController::draw_custom_header(const RenderTarget& t,
   const float max_x = close_x - ctrl_w - 2.0F;
   const float min_x = max_x - ctrl_w - 2.0F;
 
-  const D2D1_RECT_F close_r = D2D1::RectF(close_x, ctrl_y, close_x + ctrl_w, ctrl_y + ctrl_h);
-  const D2D1_RECT_F max_r = D2D1::RectF(max_x, ctrl_y, max_x + ctrl_w, ctrl_y + ctrl_h);
-  const D2D1_RECT_F min_r = D2D1::RectF(min_x, ctrl_y, min_x + ctrl_w, ctrl_y + ctrl_h);
+  const D2D1_RECT_F close_r =
+      D2D1::RectF(close_x, ctrl_y, close_x + ctrl_w, ctrl_y + ctrl_h);
+  const D2D1_RECT_F max_r =
+      D2D1::RectF(max_x, ctrl_y, max_x + ctrl_w, ctrl_y + ctrl_h);
+  const D2D1_RECT_F min_r =
+      D2D1::RectF(min_x, ctrl_y, min_x + ctrl_w, ctrl_y + ctrl_h);
   header_interactive_rects_.push_back(min_r);
   header_interactive_rects_.push_back(max_r);
   header_interactive_rects_.push_back(close_r);
@@ -1017,9 +1062,9 @@ void StudioWindowController::draw_custom_header(const RenderTarget& t,
     update_refresh_timer();
   });
 
-  // Independent Performance Monitor capsule button to the left of window controls
+  // Independent Performance Monitor capsule button ("性能窗")
   const bool perf_open = perf_window_ != nullptr && perf_window_->is_visible();
-  const float perf_w = 88.0F;
+  const float perf_w = 74.0F;
   const float perf_x = min_x - perf_w - 10.0F;
   const D2D1_RECT_F perf_r =
       D2D1::RectF(perf_x, ctrl_y + 1.0F, perf_x + perf_w, ctrl_y + ctrl_h - 1.0F);
@@ -1032,10 +1077,10 @@ void StudioWindowController::draw_custom_header(const RenderTarget& t,
   } else {
     t.fill_round(perf_r, 14.0F, p.well);
   }
-  draw_quiet_glyph(t, "pulse", perf_r.left + 14.0F, cy, 13.0F,
+  draw_quiet_glyph(t, "pulse", perf_r.left + 13.0F, cy, 12.5F,
                    perf_open ? p.accent_deep : p.text_2);
-  t.draw_text("性能监测",
-              D2D1::RectF(perf_r.left + 25.0F, perf_r.top, perf_r.right - 6.0F,
+  t.draw_text("性能窗",
+              D2D1::RectF(perf_r.left + 24.0F, perf_r.top, perf_r.right - 6.0F,
                           perf_r.bottom),
               f_ui_11_b_.Get(), perf_open ? p.accent_deep : p.text_2,
               DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
@@ -1079,8 +1124,18 @@ void StudioWindowController::paint_main() {
   const float footer_h =
       (sidebar_collapsed_ && root_mode_ == RootMode::Home) ? 124.0F : 46.0F;
 
+  // In Settings mode, pin the capsule search box above the scrollable list
+  float sidebar_list_top = body_top;
+  if (root_mode_ == RootMode::Settings) {
+    const D2D1_RECT_F sbox = D2D1::RectF(10.0F, body_top + 4.0F,
+                                         sidebar_w - 10.0F, body_top + 36.0F);
+    settings_search_input_.draw(t, sbox, f_ui_11_.Get(), "搜索设置…", true,
+                                true, true);
+    sidebar_list_top = body_top + 42.0F;
+  }
+
   sidebar_viewport_rect_ =
-      D2D1::RectF(0.0F, body_top, sidebar_w, sz.height - footer_h);
+      D2D1::RectF(0.0F, sidebar_list_top, sidebar_w, sz.height - footer_h);
   right_viewport_rect_ =
       D2D1::RectF(sidebar_w, body_top, sz.width, sz.height);
 
@@ -1094,45 +1149,72 @@ void StudioWindowController::paint_main() {
     const float sw = sidebar_w - 20.0F;
     float content_h = 0.0F;
     if (root_mode_ == RootMode::Home) {
-      content_h = draw_home_sidebar(st, sx, body_top + 4.0F - sidebar_scroll_y_, sw);
+      content_h =
+          draw_home_sidebar(st, sx, sidebar_list_top + 4.0F - sidebar_scroll_y_, sw);
     } else if (root_mode_ == RootMode::Add) {
-      content_h = draw_add_sidebar(st, sx, body_top + 4.0F - sidebar_scroll_y_, sw);
+      content_h =
+          draw_add_sidebar(st, sx, sidebar_list_top + 4.0F - sidebar_scroll_y_, sw);
     } else {
-      content_h = draw_settings_sidebar(st, sx, body_top + 4.0F - sidebar_scroll_y_, sw);
+      content_h = draw_settings_sidebar(
+          st, sx, sidebar_list_top + 2.0F - sidebar_scroll_y_, sw);
     }
     main_rt_->PopAxisAlignedClip();
-    const float vp_h = sidebar_viewport_rect_.bottom - sidebar_viewport_rect_.top;
+    const float vp_h =
+        sidebar_viewport_rect_.bottom - sidebar_viewport_rect_.top;
     sidebar_max_scroll_ = std::max(0.0F, content_h - vp_h + 12.0F);
-    sidebar_scroll_y_ = std::clamp(sidebar_scroll_y_, 0.0F, sidebar_max_scroll_);
+    sidebar_scroll_y_ =
+        std::clamp(sidebar_scroll_y_, 0.0F, sidebar_max_scroll_);
   }
 
   // Pinned Sidebar Bottom Toolbar
   draw_sidebar_footer(t, 0.0F, sz.height - footer_h, sidebar_w, footer_h);
 
-  // Draw Right Pane
+  // Draw Right Pane (all 3 modes unified inside 20px rounded well stage)
   {
-    RenderTarget rt_pane = t;
-    rt_pane.hit_clip = right_viewport_rect_;
-    main_rt_->PushAxisAlignedClip(right_viewport_rect_,
-                                  D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
     const float rx = sidebar_w + 8.0F;
     const float rw = std::max(240.0F, sz.width - sidebar_w - 22.0F);
+    const float rh = std::max(120.0F, body_h - 18.0F);
     if (root_mode_ == RootMode::Home) {
+      RenderTarget rt_pane = t;
+      rt_pane.hit_clip = right_viewport_rect_;
+      main_rt_->PushAxisAlignedClip(right_viewport_rect_,
+                                    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
       right_max_scroll_ = 0.0F;
       right_scroll_y_ = 0.0F;
-      draw_home_canvas_pane(rt_pane, rx, body_top + 4.0F, rw, body_h - 18.0F);
+      draw_home_canvas_pane(rt_pane, rx, body_top + 4.0F, rw, rh);
+      main_rt_->PopAxisAlignedClip();
     } else if (root_mode_ == RootMode::Add) {
+      RenderTarget rt_pane = t;
+      rt_pane.hit_clip = right_viewport_rect_;
+      main_rt_->PushAxisAlignedClip(right_viewport_rect_,
+                                    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
       right_max_scroll_ = 0.0F;
       right_scroll_y_ = 0.0F;
-      draw_add_qr_pane(rt_pane, rx, body_top + 4.0F, rw, body_h - 18.0F);
+      draw_add_qr_pane(rt_pane, rx, body_top + 4.0F, rw, rh);
+      main_rt_->PopAxisAlignedClip();
     } else {
+      // Unified 20px rounded well stage for Settings
+      const D2D1_RECT_F stage =
+          D2D1::RectF(rx, body_top + 4.0F, rx + rw, body_top + 4.0F + rh);
+      t.fill_round(stage, 20.0F, theme_.well);
+
+      const D2D1_RECT_F inner_clip = D2D1::RectF(
+          stage.left + 1.0F, stage.top + 1.0F, stage.right - 1.0F,
+          stage.bottom - 1.0F);
+      RenderTarget rt_pane = t;
+      rt_pane.hit_clip = inner_clip;
+      main_rt_->PushAxisAlignedClip(inner_clip,
+                                    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
       const float content_h = draw_settings_detail_pane(
-          rt_pane, rx + 8.0F, body_top + 8.0F - right_scroll_y_, rw - 16.0F);
-      const float vp_h = right_viewport_rect_.bottom - right_viewport_rect_.top;
-      right_max_scroll_ = std::max(0.0F, content_h - vp_h + 28.0F);
+          rt_pane, stage.left + 20.0F, stage.top + 18.0F - right_scroll_y_,
+          std::max(200.0F, (stage.right - stage.left) - 40.0F));
+      main_rt_->PopAxisAlignedClip();
+
+      t.stroke_round(stage, 20.0F, theme_.line, 1.0F);
+      const float vp_h = stage.bottom - stage.top;
+      right_max_scroll_ = std::max(0.0F, content_h - vp_h + 24.0F);
       right_scroll_y_ = std::clamp(right_scroll_y_, 0.0F, right_max_scroll_);
     }
-    main_rt_->PopAxisAlignedClip();
   }
 
   // Subtle outer window hairline for crisp borderless framing
@@ -1224,8 +1306,8 @@ LRESULT StudioWindowController::handle_main_msg(HWND hwnd, UINT msg, WPARAM wp,
     }
     case WM_GETMINMAXINFO: {
       auto* mmi = reinterpret_cast<MINMAXINFO*>(lp);
-      mmi->ptMinTrackSize.x = static_cast<LONG>(std::lround(760.0F * scale));
-      mmi->ptMinTrackSize.y = static_cast<LONG>(std::lround(520.0F * scale));
+      mmi->ptMinTrackSize.x = static_cast<LONG>(std::lround(880.0F * scale));
+      mmi->ptMinTrackSize.y = static_cast<LONG>(std::lround(560.0F * scale));
       if (HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
           mon != nullptr) {
         MONITORINFO mi{};
@@ -1325,12 +1407,15 @@ LRESULT StudioWindowController::handle_main_msg(HWND hwnd, UINT msg, WPARAM wp,
           (topo_drag_candidate_id_ != 0 || topo_dragging_group_)) {
         const float dx_px = main_mouse_x_ - topo_drag_press_x_;
         const float dy_px = main_mouse_y_ - topo_drag_press_y_;
-        if (!topo_dragging_ && (std::fabs(dx_px) > 4.0F || std::fabs(dy_px) > 4.0F)) {
+        if (!topo_dragging_ &&
+            (std::fabs(dx_px) > 4.0F || std::fabs(dy_px) > 4.0F)) {
           topo_dragging_ = true;
         }
         if (topo_dragging_ && topo_viewport_.scale > 0.0001) {
-          const double dx_world = static_cast<double>(dx_px) / topo_viewport_.scale;
-          const double dy_world = static_cast<double>(dy_px) / topo_viewport_.scale;
+          const double dx_world =
+              static_cast<double>(dx_px) / topo_viewport_.scale;
+          const double dy_world =
+              static_cast<double>(dy_px) / topo_viewport_.scale;
           if (topo_dragging_group_) {
             const auto res = snap_dragged_group(
                 topo_drag_start_, topo_drag_group_ids_, dx_world, dy_world);
@@ -1360,10 +1445,15 @@ LRESULT StudioWindowController::handle_main_msg(HWND hwnd, UINT msg, WPARAM wp,
       }
 
       main_over_input_ =
-          (rename_input_.rect_valid && point_in_rect(main_mouse_x_, main_mouse_y_, rename_input_.rect)) ||
-          (settings_search_input_.rect_valid && point_in_rect(main_mouse_x_, main_mouse_y_, settings_search_input_.rect)) ||
-          (custom_hex_input_.rect_valid && point_in_rect(main_mouse_x_, main_mouse_y_, custom_hex_input_.rect)) ||
-          (mirror_input_.rect_valid && point_in_rect(main_mouse_x_, main_mouse_y_, mirror_input_.rect));
+          (rename_input_.rect_valid &&
+           point_in_rect(main_mouse_x_, main_mouse_y_, rename_input_.rect)) ||
+          (settings_search_input_.rect_valid &&
+           point_in_rect(main_mouse_x_, main_mouse_y_,
+                         settings_search_input_.rect)) ||
+          (custom_hex_input_.rect_valid &&
+           point_in_rect(main_mouse_x_, main_mouse_y_, custom_hex_input_.rect)) ||
+          (mirror_input_.rect_valid &&
+           point_in_rect(main_mouse_x_, main_mouse_y_, mirror_input_.rect));
       InvalidateRect(hwnd, nullptr, FALSE);
       return 0;
     }
@@ -1396,16 +1486,20 @@ LRESULT StudioWindowController::handle_main_msg(HWND hwnd, UINT msg, WPARAM wp,
       D2DTextInput* inputs[] = {&rename_input_, &settings_search_input_,
                                 &custom_hex_input_, &mirror_input_};
       IDWriteTextFormat* fmts[] = {f_ui_12_.Get(), f_ui_11_.Get(),
-                                   f_mono_11_.Get(), f_mono_11_.Get()};
+                                   f_mono_10_.Get(), f_mono_10_.Get()};
       bool hit_any_input = false;
       for (int i = 0; i < 4; ++i) {
         if (inputs[i]->clear_valid &&
             point_in_rect(main_mouse_x_, main_mouse_y_, inputs[i]->clear_rect)) {
+          const bool was_active = inputs[i]->active;
           inputs[i]->text.clear();
           inputs[i]->caret = 0;
           inputs[i]->sel_anchor = 0;
           if (inputs[i]->on_change) {
             inputs[i]->on_change("");
+          }
+          if (!was_active && inputs[i]->on_commit) {
+            inputs[i]->on_commit("");
           }
           hit_any_input = true;
           InvalidateRect(hwnd, nullptr, FALSE);
@@ -1431,8 +1525,15 @@ LRESULT StudioWindowController::handle_main_msg(HWND hwnd, UINT msg, WPARAM wp,
         reset_caret_blink();
       }
 
-      // Check topology drag start in Home mode
-      if (root_mode_ == RootMode::Home &&
+      // Check topology drag start in Home mode (exclude floating overlay pills/toolbar)
+      bool over_topo_overlay = false;
+      for (const auto& ov : topo_overlay_rects_) {
+        if (point_in_rect(main_mouse_x_, main_mouse_y_, ov)) {
+          over_topo_overlay = true;
+          break;
+        }
+      }
+      if (!over_topo_overlay && root_mode_ == RootMode::Home &&
           point_in_rect(main_mouse_x_, main_mouse_y_, topo_canvas_rect_)) {
         if (topo_group_box_valid_ &&
             point_in_rect(main_mouse_x_, main_mouse_y_, topo_group_box_rect_)) {
@@ -1481,10 +1582,26 @@ LRESULT StudioWindowController::handle_main_msg(HWND hwnd, UINT msg, WPARAM wp,
         ReleaseCapture();
       }
       if (topo_dragging_) {
-        if (!topo_preview_.empty()) {
+        if (topo_drag_candidate_id_ == kGhostPreviewDisplayId &&
+            !topo_preview_.empty()) {
+          const TopologyDisplayItem* primary = nullptr;
+          const TopologyDisplayItem* ghost = nullptr;
+          for (const auto& item : topo_preview_) {
+            if (item.is_primary) primary = &item;
+            if (item.id == kGhostPreviewDisplayId) ghost = &item;
+          }
+          if (primary != nullptr && ghost != nullptr) {
+            const int code = infer_cardinal_position_code(*primary, *ghost);
+            if (code >= 0 && code <= 3) {
+              controller_.set_default_position(
+                  static_cast<DisplayPosition>(code));
+            }
+          }
+        } else if (!topo_preview_.empty()) {
           std::vector<MonitorPlacement> placements;
           placements.reserve(topo_preview_.size());
           for (const auto& item : topo_preview_) {
+            if (item.is_ghost_preview) continue;
             MonitorPlacement mp;
             mp.handle = item.handle;
             mp.device_name = item.device_name;
@@ -1493,7 +1610,9 @@ LRESULT StudioWindowController::handle_main_msg(HWND hwnd, UINT msg, WPARAM wp,
             mp.primary = item.is_primary;
             placements.push_back(std::move(mp));
           }
-          controller_.apply_display_layout(placements);
+          if (!placements.empty()) {
+            controller_.apply_display_layout(placements);
+          }
         }
         reset_topology_interaction();
         refresh_now();
@@ -1502,7 +1621,8 @@ LRESULT StudioWindowController::handle_main_msg(HWND hwnd, UINT msg, WPARAM wp,
       reset_topology_interaction();
 
       for (auto it = main_hits_.rbegin(); it != main_hits_.rend(); ++it) {
-        if (point_in_rect(main_mouse_x_, main_mouse_y_, it->rect) && it->action) {
+        if (point_in_rect(main_mouse_x_, main_mouse_y_, it->rect) &&
+            it->action) {
           auto fn = it->action;
           fn();
           return 0;
@@ -1530,14 +1650,17 @@ LRESULT StudioWindowController::handle_main_msg(HWND hwnd, UINT msg, WPARAM wp,
       return 0;
     }
     case WM_MOUSEWHEEL: {
+      POINT wpt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+      ScreenToClient(hwnd, &wpt);
+      const float wx = static_cast<float>(wpt.x) / scale;
+      const float wy = static_cast<float>(wpt.y) / scale;
       const float delta =
           static_cast<float>(GET_WHEEL_DELTA_WPARAM(wp)) / 120.0F * 44.0F;
-      if (point_in_rect(main_mouse_x_, main_mouse_y_, sidebar_viewport_rect_)) {
+      if (point_in_rect(wx, wy, sidebar_viewport_rect_)) {
         sidebar_scroll_y_ =
             std::clamp(sidebar_scroll_y_ - delta, 0.0F, sidebar_max_scroll_);
         InvalidateRect(hwnd, nullptr, FALSE);
-      } else if (point_in_rect(main_mouse_x_, main_mouse_y_,
-                               right_viewport_rect_)) {
+      } else if (point_in_rect(wx, wy, right_viewport_rect_)) {
         right_scroll_y_ =
             std::clamp(right_scroll_y_ - delta, 0.0F, right_max_scroll_);
         if (root_mode_ == RootMode::Settings) {
@@ -1647,6 +1770,9 @@ int StudioWindowController::run() {
     return 1;
   }
   init_fonts();
+  settings_search_input_.on_change = [this](const std::string&) {
+    right_scroll_y_ = 0.0F;
+  };
   custom_hex_input_.on_commit = [this](const std::string& raw) {
     const std::string val =
         normalize_hex_color(raw, state_.ui_accent_custom_hex);

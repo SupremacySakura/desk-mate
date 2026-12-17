@@ -4,6 +4,58 @@
 
 namespace deskmate::windows::studio_ui {
 
+namespace {
+
+void fill_gradient_tile(const RenderTarget& t, const D2D1_RECT_F& tr,
+                        float radius, D2D1_COLOR_F c0, D2D1_COLOR_F c1,
+                        D2D1_COLOR_F c2) {
+  const D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(tr, radius, radius);
+  const D2D1_GRADIENT_STOP stops[3] = {
+      {0.0F, c0},
+      {0.52F, c1},
+      {1.0F, c2},
+  };
+  ComPtr<ID2D1GradientStopCollection> sc;
+  if (SUCCEEDED(t.rt->CreateGradientStopCollection(stops, 3,
+                                                   sc.GetAddressOf()))) {
+    ComPtr<ID2D1LinearGradientBrush> lgb;
+    const D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES lgp =
+        D2D1::LinearGradientBrushProperties(D2D1::Point2F(tr.left, tr.top),
+                                            D2D1::Point2F(tr.right, tr.bottom));
+    if (SUCCEEDED(
+            t.rt->CreateLinearGradientBrush(lgp, sc.Get(), lgb.GetAddressOf()))) {
+      t.rt->FillRoundedRectangle(rr, lgb.Get());
+    } else {
+      t.fill_round(tr, radius, c1);
+    }
+  } else {
+    t.fill_round(tr, radius, c1);
+  }
+
+  // Subtle top radial soft glow (matches macOS PR-6 StudioTheme wallpaper sheen)
+  const D2D1_GRADIENT_STOP glow_stops[2] = {
+      {0.0F, rgb(0xFFFFFF, 0.16F)},
+      {1.0F, rgb(0xFFFFFF, 0.0F)},
+  };
+  ComPtr<ID2D1GradientStopCollection> gsc;
+  if (SUCCEEDED(t.rt->CreateGradientStopCollection(glow_stops, 2,
+                                                   gsc.GetAddressOf()))) {
+    const float tw = std::max(1.0F, tr.right - tr.left);
+    const float th = std::max(1.0F, tr.bottom - tr.top);
+    const D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES rgp =
+        D2D1::RadialGradientBrushProperties(
+            D2D1::Point2F(tr.left + tw * 0.5F, tr.top + th * 0.14F),
+            D2D1::Point2F(0.0F, 0.0F), tw * 0.65F, th * 0.58F);
+    ComPtr<ID2D1RadialGradientBrush> rgb_brush;
+    if (SUCCEEDED(t.rt->CreateRadialGradientBrush(rgp, gsc.Get(),
+                                                  rgb_brush.GetAddressOf()))) {
+      t.rt->FillRoundedRectangle(rr, rgb_brush.Get());
+    }
+  }
+}
+
+}  // namespace
+
 std::string StudioWindowController::topology_role_label(
     const TopologyDisplayItem& item) const {
   if (item.is_ghost_preview) return "副屏位置预览";
@@ -31,6 +83,8 @@ std::vector<std::uint32_t> StudioWindowController::selected_group_display_ids(
 float StudioWindowController::draw_topology_card(const RenderTarget& t, float x,
                                                  float y, float w, float h) {
   const ThemePalette& p = *t.theme;
+  topo_overlay_rects_.clear();
+
   std::vector<TopologyDisplayItem> base_items = state_.topology_displays;
   if (base_items.empty()) {
     TopologyDisplayItem fallback;
@@ -270,40 +324,36 @@ float StudioWindowController::draw_topology_card(const RenderTarget& t, float x,
     const bool is_focused = (active_sel != nullptr && active_sel->id == it->id);
     const bool is_secondary = it->is_deskmate_virtual && !it->is_ghost_preview;
 
-    // Oink textured display tile fill (subtle gradient wallpaper impression)
+    // macOS PR-6 gradient wallpaper display tiles (12px radius)
     if (it->is_ghost_preview) {
-      t.fill_round(tr, 14.0F,
+      t.fill_round(tr, 12.0F,
                    D2D1::ColorF(p.card.r, p.card.g, p.card.b, 0.50F));
-      t.stroke_round(tr, 14.0F, p.line_2, 1.2F, true);
+      t.stroke_round(tr, 12.0F, p.line_2, 1.4F, true);
     } else {
-      // Base wallpaper tone
-      const D2D1_COLOR_F base_fill =
-          is_secondary
-              ? (p.dark ? rgb(0x2B2926) : rgb(0xE8EAF0))
-              : (p.dark ? rgb(0x262523) : rgb(0xE4E6EC));
-      t.fill_round(tr, 14.0F, base_fill);
+      if (it->is_primary) {
+        fill_gradient_tile(t, tr, 12.0F, rgb(0x1E293B), rgb(0x334155),
+                           rgb(0x0F172A));
+      } else if (is_secondary) {
+        if (it->index_number % 2 == 0) {
+          fill_gradient_tile(t, tr, 12.0F, rgb(0x3B2F63), rgb(0xC05C7E),
+                             rgb(0xF3826F));
+        } else {
+          fill_gradient_tile(t, tr, 12.0F, rgb(0x1E3A5F), rgb(0x2C5E8A),
+                             rgb(0xD97757));
+        }
+      } else {
+        fill_gradient_tile(t, tr, 12.0F, rgb(0x172554), rgb(0x312E81),
+                           rgb(0x0F172A));
+      }
 
-      // Subtle diagonal ambient tint band inside the tile
-      const D2D1_RECT_F upper_band = D2D1::RectF(
-          tr.left + 2.0F, tr.top + 2.0F, tr.right - 2.0F,
-          tr.top + (tr.bottom - tr.top) * 0.52F);
-      const D2D1_COLOR_F tint =
-          is_secondary
-              ? D2D1::ColorF(p.accent.r, p.accent.g, p.accent.b,
-                             p.dark ? 0.14F : 0.16F)
-              : D2D1::ColorF(p.card.r, p.card.g, p.card.b,
-                             p.dark ? 0.14F : 0.42F);
-      t.fill_round(upper_band, 12.0F, tint);
-
-      const D2D1_COLOR_F border =
-          (is_dragged || (is_focused && is_secondary))
-              ? p.accent
-              : (is_focused ? p.line_2 : p.line);
-      t.stroke_round(tr, 14.0F, border,
-                     (is_dragged || (is_focused && is_secondary)) ? 2.0F : 1.0F);
+      if (is_dragged || is_focused) {
+        t.stroke_round(tr, 12.0F, p.accent, 2.5F);
+      } else {
+        t.stroke_round(tr, 12.0F, rgb(0xFFFFFF, 0.18F), 1.0F);
+      }
     }
 
-    // Centered Oink white rounded label plate inside the display tile
+    // Centered 93% white rounded label plate (radius 9)
     const std::string title_line =
         (tw >= 72.0F) ? it->name : ("#" + std::to_string(it->index_number));
     std::string sub_line;
@@ -326,7 +376,8 @@ float StudioWindowController::draw_topology_card(const RenderTarget& t, float x,
     const float title_w =
         std::ceil(res_.measure(title_line, f_ui_10_b_.Get()).width);
     const float sub_w =
-        show_sub ? std::ceil(res_.measure(sub_line, f_mono_9_.Get()).width) : 0.0F;
+        show_sub ? std::ceil(res_.measure(sub_line, f_mono_9_.Get()).width)
+                 : 0.0F;
     const float plate_w =
         std::min(tw - 14.0F, std::max(title_w, sub_w) + 22.0F);
     const float px1 = (tr.left + tr.right - plate_w) * 0.5F;
@@ -335,31 +386,30 @@ float StudioWindowController::draw_topology_card(const RenderTarget& t, float x,
         D2D1::RectF(px1, py1, px1 + plate_w, py1 + plate_h);
 
     if (!it->is_ghost_preview) {
-      t.fill_round(plate, 10.0F,
-                   D2D1::ColorF(p.card.r, p.card.g, p.card.b, 0.94F));
-      t.stroke_round(plate, 10.0F, p.line, 1.0F);
+      t.fill_round(plate, 9.0F, rgb(0xFFFFFF, 0.93F));
+      t.stroke_round(plate, 9.0F, rgb(0x000000, 0.06F), 1.0F);
     }
+    const D2D1_COLOR_F plate_title_col =
+        it->is_ghost_preview ? p.text_3 : rgb(0x1B1C22);
+    const D2D1_COLOR_F plate_sub_col =
+        it->is_ghost_preview ? p.text_3 : rgb(0x5F606A);
     if (show_sub) {
       t.draw_text(title_line,
                   D2D1::RectF(plate.left + 6.0F, plate.top + 3.0F,
                               plate.right - 6.0F, plate.top + 19.0F),
-                  f_ui_10_b_.Get(),
-                  it->is_ghost_preview ? p.text_3 : p.text,
+                  f_ui_10_b_.Get(), plate_title_col,
                   DWRITE_TEXT_ALIGNMENT_CENTER,
                   DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
       t.draw_text(sub_line,
                   D2D1::RectF(plate.left + 6.0F, plate.top + 18.0F,
                               plate.right - 6.0F, plate.bottom - 3.0F),
-                  f_mono_9_.Get(),
-                  (is_secondary && it->streaming) ? p.accent_deep : p.text_2,
-                  DWRITE_TEXT_ALIGNMENT_CENTER,
+                  f_mono_9_.Get(), plate_sub_col, DWRITE_TEXT_ALIGNMENT_CENTER,
                   DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
     } else {
       t.draw_text(title_line,
                   D2D1::RectF(plate.left + 5.0F, plate.top, plate.right - 5.0F,
                               plate.bottom),
-                  f_ui_10_b_.Get(),
-                  it->is_ghost_preview ? p.text_3 : p.text,
+                  f_ui_10_b_.Get(), plate_title_col,
                   DWRITE_TEXT_ALIGNMENT_CENTER,
                   DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
     }
@@ -409,6 +459,7 @@ float StudioWindowController::draw_topology_card(const RenderTarget& t, float x,
       D2D1::RectF(x + w - 14.0F - toolbar_w, y + 14.0F, x + w - 14.0F,
                   y + 14.0F + pill_h);
   topo_refresh_btn_rect_ = tb_rect;
+  topo_overlay_rects_.push_back(tb_rect);
   t.fill_round(tb_rect, pill_h * 0.5F, p.card);
   t.stroke_round(tb_rect, pill_h * 0.5F, p.line, 1.0F);
 
@@ -538,6 +589,7 @@ float StudioWindowController::draw_topology_card(const RenderTarget& t, float x,
     const float py = y + card_h - 14.0F - sp_h;
     const D2D1_RECT_F sp_r =
         D2D1::RectF(x + 14.0F, py, x + 14.0F + pill_w, py + sp_h);
+    topo_overlay_rects_.push_back(sp_r);
     t.fill_round(sp_r, sp_h * 0.5F, p.card);
     t.stroke_round(sp_r, sp_h * 0.5F, p.line, 1.0F);
     const D2D1_COLOR_F dot_c =
@@ -559,6 +611,7 @@ float StudioWindowController::draw_topology_card(const RenderTarget& t, float x,
       const D2D1_RECT_F sc_r =
           D2D1::RectF(sp_r.right + 8.0F, py,
                       sp_r.right + 8.0F + scale_pill_w, py + sp_h);
+      topo_overlay_rects_.push_back(sc_r);
       t.fill_round(sc_r, sp_h * 0.5F, p.card);
       t.stroke_round(sc_r, sp_h * 0.5F, p.line, 1.0F);
 

@@ -122,11 +122,11 @@ double relative_luminance(uint32_t rgb) {
 const std::vector<OinkAccentPresetInfo>& oink_accent_presets() {
   static const std::vector<OinkAccentPresetInfo> kPresets = {
       {"amber", "琥珀黄", "#F5B82E", oink_rgb(0xF5B82E), oink_rgb(0xA66E06), oink_rgb(0xF5B82E, 0.22f), oink_rgb(0x1B1C22)},
-      {"pink", "樱花粉", "#FF6B8E", oink_rgb(0xFF6B8E), oink_rgb(0xD42E62), oink_rgb(0xFF6B8E, 0.18f), oink_rgb(0xFFFFFF)},
-      {"blue", "晴空蓝", "#2E7BFF", oink_rgb(0x2E7BFF), oink_rgb(0x1D5FD1), oink_rgb(0x2E7BFF, 0.16f), oink_rgb(0xFFFFFF)},
-      {"teal", "青碧绿", "#0D9488", oink_rgb(0x0D9488), oink_rgb(0x0F766E), oink_rgb(0x0D9488, 0.16f), oink_rgb(0xFFFFFF)},
+      {"pink", "珊瑚粉", "#FF6B8E", oink_rgb(0xFF6B8E), oink_rgb(0xD42E62), oink_rgb(0xFF6B8E, 0.18f), oink_rgb(0xFFFFFF)},
+      {"blue", "极光蓝", "#2E7BFF", oink_rgb(0x2E7BFF), oink_rgb(0x1D5FD1), oink_rgb(0x2E7BFF, 0.16f), oink_rgb(0xFFFFFF)},
+      {"teal", "鸿蒙青", "#0D9488", oink_rgb(0x0D9488), oink_rgb(0x0F766E), oink_rgb(0x0D9488, 0.16f), oink_rgb(0xFFFFFF)},
       {"violet", "丁香紫", "#8B5CF6", oink_rgb(0x8B5CF6), oink_rgb(0x6D28D9), oink_rgb(0x8B5CF6, 0.18f), oink_rgb(0xFFFFFF)},
-      {"orange", "落日橙", "#FF7A2F", oink_rgb(0xFF7A2F), oink_rgb(0xC2470A), oink_rgb(0xFF7A2F, 0.18f), oink_rgb(0xFFFFFF)},
+      {"orange", "活力橙", "#FF7A2F", oink_rgb(0xFF7A2F), oink_rgb(0xC2470A), oink_rgb(0xFF7A2F, 0.18f), oink_rgb(0xFFFFFF)},
   };
   return kPresets;
 }
@@ -151,7 +151,7 @@ OinkAccentPalette resolve_oink_accent(const std::string& preset_id, const std::s
   uint32_t rgb = 0xF5B82Eu;
   (void)parse_hex_rgb(hex, &rgb);
   const double lum = relative_luminance(rgb);
-  const OinkColor on_accent = lum > 0.36 ? oink_rgb(0x1B1C22) : oink_rgb(0xFFFFFF);
+  const OinkColor on_accent = lum > 0.44 ? oink_rgb(0x1B1C22) : oink_rgb(0xFFFFFF);
   return OinkAccentPalette{
       "custom",
       hex,
@@ -173,6 +173,10 @@ OinkThemePalette resolve_oink_theme(
   OinkThemePalette palette{};
   palette.dark = dark;
   palette.accent = resolve_oink_accent(accent_preset, custom_hex);
+  if (dark) {
+    palette.accent.accent_deep = palette.accent.accent;
+    palette.accent.accent_soft.a = (palette.accent.preset_id == "amber") ? 0.22f : 0.20f;
+  }
 
   if (dark) {
     palette.surface = oink_rgb(0x1B1A18);

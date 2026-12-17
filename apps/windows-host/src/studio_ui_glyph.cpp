@@ -101,8 +101,8 @@ ComPtr<ID2D1PathGeometry> cached_glyph_geometry(
 
 float optical_stroke_width(float size, float source_stroke_width) {
   const float scaled = source_stroke_width * size / 24.0F;
-  if (size >= 12.0F && size <= 18.0F) {
-    return std::clamp(scaled, 1.15F, 1.45F);
+  if (size >= 11.0F && size <= 18.0F) {
+    return std::clamp(scaled, 1.35F, 1.65F);
   }
   return std::max(scaled, 1.0F);
 }
@@ -165,7 +165,7 @@ void draw_polyline_24(ID2D1Factory* factory, ID2D1HwndRenderTarget* rt,
   }
 }
 
-// Crisp 1.8px Oink procedural linear icons in 24x24 viewBox.
+// Crisp Oink procedural linear icons in 24x24 viewBox with optical stroke weight.
 // Returns true if handled.
 bool draw_oink_procedural_glyph(const RenderTarget& t, std::string_view name,
                                 float cx, float cy, float size,
@@ -178,7 +178,9 @@ bool draw_oink_procedural_glyph(const RenderTarget& t, std::string_view name,
   const float scale = size / 24.0F;
   const float left = cx - size * 0.5F;
   const float top = cy - size * 0.5F;
-  const float sw = 1.8F;  // 1.8px in 24x24 viewBox
+  const float sw = (size <= 14.0F)
+                       ? (1.5F / scale)
+                       : (size <= 18.0F ? (1.6F / scale) : 1.8F);
 
   D2D1_MATRIX_3X2_F prev{};
   rt->GetTransform(&prev);
@@ -190,49 +192,7 @@ bool draw_oink_procedural_glyph(const RenderTarget& t, std::string_view name,
 
   bool handled = true;
 
-  if (name == "gear" || name == "settings") {
-    // Symmetric 8-tooth mechanical gear outline + central bore (never sun-like).
-    ComPtr<ID2D1PathGeometry> geo;
-    if (SUCCEEDED(factory->CreatePathGeometry(geo.GetAddressOf()))) {
-      ComPtr<ID2D1GeometrySink> sink;
-      if (SUCCEEDED(geo->Open(sink.GetAddressOf()))) {
-        constexpr int kTeeth = 8;
-        constexpr float kOuter = 9.4F;
-        constexpr float kInner = 6.9F;
-        constexpr float kHalfTooth = 0.16F;  // radians
-        constexpr float kStep = 2.0F * kPi / static_cast<float>(kTeeth);
-        for (int i = 0; i < kTeeth; ++i) {
-          const float a = static_cast<float>(i) * kStep - kPi * 0.5F;
-          const float a0 = a - kHalfTooth * 1.35F;
-          const float a1 = a - kHalfTooth;
-          const float a2 = a + kHalfTooth;
-          const float a3 = a + kHalfTooth * 1.35F;
-          const D2D1_POINT_2F p0 = D2D1::Point2F(12.0F + kInner * std::cos(a0),
-                                                 12.0F + kInner * std::sin(a0));
-          const D2D1_POINT_2F p1 = D2D1::Point2F(12.0F + kOuter * std::cos(a1),
-                                                 12.0F + kOuter * std::sin(a1));
-          const D2D1_POINT_2F p2 = D2D1::Point2F(12.0F + kOuter * std::cos(a2),
-                                                 12.0F + kOuter * std::sin(a2));
-          const D2D1_POINT_2F p3 = D2D1::Point2F(12.0F + kInner * std::cos(a3),
-                                                 12.0F + kInner * std::sin(a3));
-          if (i == 0) {
-            sink->BeginFigure(p0, D2D1_FIGURE_BEGIN_HOLLOW);
-          } else {
-            sink->AddLine(p0);
-          }
-          sink->AddLine(p1);
-          sink->AddLine(p2);
-          sink->AddLine(p3);
-        }
-        sink->EndFigure(D2D1_FIGURE_END_CLOSED);
-        if (SUCCEEDED(sink->Close())) {
-          rt->DrawGeometry(geo.Get(), brush, sw, style);
-        }
-      }
-    }
-    rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(12.0F, 12.0F), 3.1F, 3.1F),
-                    brush, sw, style);
-  } else if (name == "palette") {
+  if (name == "palette") {
     draw_arc_24(factory, rt, brush, style, 12.0F, 12.0F, 8.6F, 130.0F, 415.0F, sw);
     draw_polyline_24(factory, rt, brush, style,
                      {{6.5F, 18.6F}, {11.0F, 18.6F}, {12.5F, 16.0F}, {15.5F, 16.0F}, {19.5F, 13.8F}},
@@ -285,6 +245,90 @@ bool draw_oink_procedural_glyph(const RenderTarget& t, std::string_view name,
                      sw, true);
     draw_arc_24(factory, rt, brush, style, 13.0F, 12.0F, 3.8F, -45.0F, 45.0F, sw);
     draw_arc_24(factory, rt, brush, style, 13.0F, 12.0F, 7.0F, -48.0F, 48.0F, sw);
+  } else if (name == "speaker_off") {
+    draw_polyline_24(factory, rt, brush, style,
+                     {{4.0F, 9.5F}, {7.8F, 9.5F}, {12.5F, 5.5F}, {12.5F, 18.5F}, {7.8F, 14.5F}, {4.0F, 14.5F}},
+                     sw, true);
+    rt->DrawLine(D2D1::Point2F(15.5F, 9.0F), D2D1::Point2F(20.5F, 15.0F), brush, sw, style);
+    rt->DrawLine(D2D1::Point2F(20.5F, 9.0F), D2D1::Point2F(15.5F, 15.0F), brush, sw, style);
+  } else if (name == "mic") {
+    rt->DrawRoundedRectangle(
+        D2D1::RoundedRect(D2D1::RectF(9.0F, 3.8F, 15.0F, 13.8F), 3.0F, 3.0F),
+        brush, sw, style);
+    draw_arc_24(factory, rt, brush, style, 12.0F, 11.4F, 5.4F, 0.0F, 180.0F, sw);
+    rt->DrawLine(D2D1::Point2F(12.0F, 16.8F), D2D1::Point2F(12.0F, 20.2F), brush, sw, style);
+    rt->DrawLine(D2D1::Point2F(8.6F, 20.2F), D2D1::Point2F(15.4F, 20.2F), brush, sw, style);
+  } else if (name == "mic_off") {
+    rt->DrawRoundedRectangle(
+        D2D1::RoundedRect(D2D1::RectF(9.0F, 3.8F, 15.0F, 13.8F), 3.0F, 3.0F),
+        brush, sw, style);
+    draw_arc_24(factory, rt, brush, style, 12.0F, 11.4F, 5.4F, 0.0F, 180.0F, sw);
+    rt->DrawLine(D2D1::Point2F(12.0F, 16.8F), D2D1::Point2F(12.0F, 20.2F), brush, sw, style);
+    rt->DrawLine(D2D1::Point2F(4.4F, 4.4F), D2D1::Point2F(19.6F, 19.6F), brush, sw, style);
+  } else if (name == "sidebar_left") {
+    rt->DrawRoundedRectangle(
+        D2D1::RoundedRect(D2D1::RectF(3.2F, 4.4F, 20.8F, 19.6F), 2.8F, 2.8F),
+        brush, sw, style);
+    rt->DrawLine(D2D1::Point2F(9.6F, 4.4F), D2D1::Point2F(9.6F, 19.6F), brush, sw, style);
+    rt->DrawLine(D2D1::Point2F(5.5F, 8.6F), D2D1::Point2F(7.4F, 8.6F), brush, sw, style);
+    rt->DrawLine(D2D1::Point2F(5.5F, 11.8F), D2D1::Point2F(7.4F, 11.8F), brush, sw, style);
+  } else if (name == "nosign") {
+    rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(12.0F, 12.0F), 8.2F, 8.2F),
+                    brush, sw, style);
+    rt->DrawLine(D2D1::Point2F(6.2F, 6.2F), D2D1::Point2F(17.8F, 17.8F), brush, sw, style);
+  } else if (name == "chevron_left") {
+    draw_polyline_24(factory, rt, brush, style,
+                     {{14.8F, 5.8F}, {8.6F, 12.0F}, {14.8F, 18.2F}}, sw, false);
+  } else if (name == "expand") {
+    draw_polyline_24(factory, rt, brush, style,
+                     {{14.0F, 5.0F}, {19.0F, 5.0F}, {19.0F, 10.0F}}, sw, false);
+    rt->DrawLine(D2D1::Point2F(13.8F, 10.2F), D2D1::Point2F(19.0F, 5.0F), brush, sw, style);
+    draw_polyline_24(factory, rt, brush, style,
+                     {{10.0F, 19.0F}, {5.0F, 19.0F}, {5.0F, 14.0F}}, sw, false);
+    rt->DrawLine(D2D1::Point2F(10.2F, 13.8F), D2D1::Point2F(5.0F, 19.0F), brush, sw, style);
+  } else if (name == "collapse") {
+    draw_polyline_24(factory, rt, brush, style,
+                     {{14.0F, 5.0F}, {14.0F, 10.0F}, {19.0F, 10.0F}}, sw, false);
+    rt->DrawLine(D2D1::Point2F(14.0F, 10.0F), D2D1::Point2F(19.4F, 4.6F), brush, sw, style);
+    draw_polyline_24(factory, rt, brush, style,
+                     {{10.0F, 19.0F}, {10.0F, 14.0F}, {5.0F, 14.0F}}, sw, false);
+    rt->DrawLine(D2D1::Point2F(10.0F, 14.0F), D2D1::Point2F(4.6F, 19.4F), brush, sw, style);
+  } else if (name == "bolt") {
+    draw_polyline_24(factory, rt, brush, style,
+                     {{13.2F, 3.2F}, {6.4F, 13.0F}, {11.8F, 13.0F},
+                      {10.8F, 20.8F}, {17.6F, 11.0F}, {12.2F, 11.0F}},
+                     sw, true);
+  } else if (name == "bolt_slash") {
+    draw_polyline_24(factory, rt, brush, style,
+                     {{13.2F, 3.2F}, {6.4F, 13.0F}, {11.8F, 13.0F},
+                      {10.8F, 20.8F}, {17.6F, 11.0F}, {12.2F, 11.0F}},
+                     sw, true);
+    rt->DrawLine(D2D1::Point2F(4.2F, 4.2F), D2D1::Point2F(19.8F, 19.8F), brush, sw, style);
+  } else if (name == "check_circle") {
+    rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(12.0F, 12.0F), 8.6F, 8.6F),
+                    brush, sw, style);
+    draw_polyline_24(factory, rt, brush, style,
+                     {{8.0F, 12.2F}, {10.8F, 15.0F}, {16.2F, 9.4F}}, sw, false);
+  } else if (name == "scope") {
+    rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(12.0F, 12.0F), 6.2F, 6.2F),
+                    brush, sw, style);
+    rt->DrawLine(D2D1::Point2F(12.0F, 3.0F), D2D1::Point2F(12.0F, 6.2F), brush, sw, style);
+    rt->DrawLine(D2D1::Point2F(12.0F, 17.8F), D2D1::Point2F(12.0F, 21.0F), brush, sw, style);
+    rt->DrawLine(D2D1::Point2F(3.0F, 12.0F), D2D1::Point2F(6.2F, 12.0F), brush, sw, style);
+    rt->DrawLine(D2D1::Point2F(17.8F, 12.0F), D2D1::Point2F(21.0F, 12.0F), brush, sw, style);
+  } else if (name == "mirror") {
+    rt->DrawRoundedRectangle(
+        D2D1::RoundedRect(D2D1::RectF(3.5F, 7.0F, 15.5F, 17.8F), 2.0F, 2.0F),
+        brush, sw, style);
+    rt->DrawRoundedRectangle(
+        D2D1::RoundedRect(D2D1::RectF(8.5F, 4.2F, 20.5F, 15.0F), 2.0F, 2.0F),
+        brush, sw, style);
+  } else if (name == "cable") {
+    rt->DrawRoundedRectangle(
+        D2D1::RoundedRect(D2D1::RectF(8.6F, 3.8F, 15.4F, 9.8F), 1.4F, 1.4F),
+        brush, sw, style);
+    rt->DrawLine(D2D1::Point2F(12.0F, 9.8F), D2D1::Point2F(12.0F, 18.6F), brush, sw, style);
+    rt->DrawLine(D2D1::Point2F(9.0F, 18.6F), D2D1::Point2F(15.0F, 18.6F), brush, sw, style);
   } else if (name == "pulse") {
     draw_polyline_24(factory, rt, brush, style,
                      {{2.5F, 12.5F}, {6.5F, 12.5F}, {9.2F, 5.2F}, {13.2F, 19.0F}, {16.2F, 10.2F}, {18.0F, 12.5F}, {21.5F, 12.5F}},
@@ -351,7 +395,197 @@ bool draw_oink_procedural_glyph(const RenderTarget& t, std::string_view name,
   return handled;
 }
 
+void draw_harmony_os_mark(ID2D1Factory* factory, ID2D1HwndRenderTarget* rt,
+                          ID2D1SolidColorBrush* brush, float x, float y,
+                          float w, float h, D2D1_COLOR_F color) {
+  if (factory == nullptr || rt == nullptr) {
+    return;
+  }
+  brush->SetColor(color);
+  for (int m = 0; m < 2; ++m) {
+    const bool mirror = (m == 1);
+    auto pt = [&](float nx, float ny) -> D2D1_POINT_2F {
+      return D2D1::Point2F(x + (mirror ? (1.0F - nx) : nx) * w, y + ny * h);
+    };
+
+    auto fill_petal = [&](auto&& build_fn) {
+      ComPtr<ID2D1PathGeometry> geo;
+      if (FAILED(factory->CreatePathGeometry(geo.GetAddressOf()))) {
+        return;
+      }
+      ComPtr<ID2D1GeometrySink> sink;
+      if (FAILED(geo->Open(sink.GetAddressOf()))) {
+        return;
+      }
+      sink->SetFillMode(D2D1_FILL_MODE_WINDING);
+      build_fn(sink.Get());
+      if (SUCCEEDED(sink->Close())) {
+        rt->FillGeometry(geo.Get(), brush);
+      }
+    };
+
+    // Petal 1 (topmost)
+    fill_petal([&](ID2D1GeometrySink* s) {
+      s->BeginFigure(pt(0.528F, 0.680F), D2D1_FIGURE_BEGIN_FILLED);
+      s->AddBezier(D2D1::BezierSegment(pt(0.506F, 0.470F), pt(0.514F, 0.250F),
+                                       pt(0.572F, 0.125F)));
+      s->AddBezier(D2D1::BezierSegment(pt(0.710F, 0.135F), pt(0.748F, 0.220F),
+                                       pt(0.715F, 0.340F)));
+      s->AddQuadraticBezier(
+          D2D1::QuadraticBezierSegment(pt(0.640F, 0.520F), pt(0.538F, 0.680F)));
+      s->EndFigure(D2D1_FIGURE_END_CLOSED);
+    });
+
+    // Petal 2 (upper-outer)
+    fill_petal([&](ID2D1GeometrySink* s) {
+      s->BeginFigure(pt(0.572F, 0.702F), D2D1_FIGURE_BEGIN_FILLED);
+      s->AddQuadraticBezier(
+          D2D1::QuadraticBezierSegment(pt(0.700F, 0.455F), pt(0.845F, 0.258F)));
+      s->AddBezier(D2D1::BezierSegment(pt(0.938F, 0.345F), pt(0.948F, 0.430F),
+                                       pt(0.892F, 0.495F)));
+      s->AddQuadraticBezier(
+          D2D1::QuadraticBezierSegment(pt(0.760F, 0.615F), pt(0.585F, 0.714F)));
+      s->EndFigure(D2D1_FIGURE_END_CLOSED);
+    });
+
+    // Petal 3 (lower-outer)
+    fill_petal([&](ID2D1GeometrySink* s) {
+      s->BeginFigure(pt(0.594F, 0.742F), D2D1_FIGURE_BEGIN_FILLED);
+      s->AddQuadraticBezier(
+          D2D1::QuadraticBezierSegment(pt(0.805F, 0.610F), pt(0.986F, 0.514F)));
+      s->AddBezier(D2D1::BezierSegment(pt(0.998F, 0.635F), pt(0.932F, 0.720F),
+                                       pt(0.842F, 0.746F)));
+      s->AddLine(pt(0.594F, 0.748F));
+      s->EndFigure(D2D1_FIGURE_END_CLOSED);
+    });
+
+    // Petal 4 (bottom wing)
+    fill_petal([&](ID2D1GeometrySink* s) {
+      s->BeginFigure(pt(0.594F, 0.774F), D2D1_FIGURE_BEGIN_FILLED);
+      s->AddLine(pt(0.904F, 0.780F));
+      s->AddBezier(D2D1::BezierSegment(pt(0.822F, 0.895F), pt(0.742F, 0.902F),
+                                       pt(0.594F, 0.782F)));
+      s->EndFigure(D2D1_FIGURE_END_CLOSED);
+    });
+  }
+}
+
+void draw_android_mark(ID2D1Factory* factory, ID2D1HwndRenderTarget* rt,
+                       ID2D1SolidColorBrush* brush, ID2D1StrokeStyle* style,
+                       float x, float y, float size, D2D1_COLOR_F color,
+                       D2D1_COLOR_F eye_color) {
+  if (factory == nullptr || rt == nullptr) {
+    return;
+  }
+  const float w = size;
+  const float h = size;
+  const float head_w = w * 0.76F;
+  const float head_h = h * 0.44F;
+  const float head_x = x + (w - head_w) * 0.5F;
+  const float head_y = y + h * 0.36F;
+  const float rx = head_w * 0.5F;
+  const float ry = head_h;
+
+  brush->SetColor(color);
+  // Semicircle head dome
+  ComPtr<ID2D1PathGeometry> dome;
+  if (SUCCEEDED(factory->CreatePathGeometry(dome.GetAddressOf()))) {
+    ComPtr<ID2D1GeometrySink> sink;
+    if (SUCCEEDED(dome->Open(sink.GetAddressOf()))) {
+      const D2D1_POINT_2F right_pt = D2D1::Point2F(head_x + head_w, head_y + head_h);
+      const D2D1_POINT_2F left_pt = D2D1::Point2F(head_x, head_y + head_h);
+      sink->BeginFigure(right_pt, D2D1_FIGURE_BEGIN_FILLED);
+      sink->AddArc(D2D1::ArcSegment(
+          left_pt, D2D1::SizeF(rx, ry), 0.0F,
+          D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
+      sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+      if (SUCCEEDED(sink->Close())) {
+        rt->FillGeometry(dome.Get(), brush);
+      }
+    }
+  }
+
+  // Two antennae
+  const float ant_w = std::max(1.3F, size * 0.075F);
+  rt->DrawLine(D2D1::Point2F(x + w * 0.34F, head_y + head_h * 0.16F),
+               D2D1::Point2F(x + w * 0.24F, y + h * 0.16F), brush, ant_w, style);
+  rt->DrawLine(D2D1::Point2F(x + w * 0.66F, head_y + head_h * 0.16F),
+               D2D1::Point2F(x + w * 0.76F, y + h * 0.16F), brush, ant_w, style);
+
+  // Two eyes
+  const float eye_r = std::max(1.1F, size * 0.055F);
+  const float eye_y = head_y + head_h * 0.58F;
+  brush->SetColor(eye_color);
+  rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(x + w * 0.36F, eye_y), eye_r, eye_r),
+                  brush);
+  rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(x + w * 0.64F, eye_y), eye_r, eye_r),
+                  brush);
+}
+
+void draw_windows_mark(ID2D1HwndRenderTarget* rt, ID2D1SolidColorBrush* brush,
+                       float x, float y, float size, D2D1_COLOR_F color) {
+  const float pad = size * 0.14F;
+  const float gap = size * 0.08F;
+  const float pane = (size - pad * 2.0F - gap) * 0.5F;
+  const float r = 1.2F;
+  brush->SetColor(color);
+  for (int row = 0; row < 2; ++row) {
+    for (int col = 0; col < 2; ++col) {
+      const float px = x + pad + static_cast<float>(col) * (pane + gap);
+      const float py = y + pad + static_cast<float>(row) * (pane + gap);
+      rt->FillRoundedRectangle(
+          D2D1::RoundedRect(D2D1::RectF(px, py, px + pane, py + pane), r, r),
+          brush);
+    }
+  }
+}
+
 }  // namespace
+
+void draw_platform_glyph(const RenderTarget& t, float x, float y, float size,
+                         deskmate::protocol::ClientPlatform platform,
+                         bool active, bool dimmed) {
+  if (t.rt == nullptr || t.res == nullptr || size <= 0.0F) {
+    return;
+  }
+  const auto& p = *t.theme;
+  const D2D1_COLOR_F dim_color =
+      D2D1::ColorF(p.text_3.r, p.text_3.g, p.text_3.b, 0.68F);
+
+  switch (platform) {
+    case deskmate::protocol::ClientPlatform::HarmonyOS: {
+      const D2D1_COLOR_F col =
+          dimmed ? dim_color : D2D1::ColorF(0.812F, 0.039F, 0.173F, 1.0F);
+      draw_harmony_os_mark(t.res->d2d_factory_.Get(), t.rt, t.brush, x, y, size,
+                           size, col);
+      break;
+    }
+    case deskmate::protocol::ClientPlatform::Android: {
+      const D2D1_COLOR_F col =
+          dimmed ? dim_color : (active ? p.success : p.text);
+      draw_android_mark(t.res->d2d_factory_.Get(), t.rt, t.brush,
+                        t.res->glyph_stroke_.Get(), x, y, size, col, p.card);
+      break;
+    }
+    case deskmate::protocol::ClientPlatform::Windows: {
+      const D2D1_COLOR_F col = dimmed ? dim_color : rgb(0x0078D4);
+      draw_windows_mark(t.rt, t.brush, x, y, size, col);
+      break;
+    }
+    default: {
+      const D2D1_COLOR_F col =
+          dimmed ? dim_color : (active ? p.accent : p.text_2);
+      const float s = size / 20.0F;
+      const D2D1_RECT_F body = D2D1::RectF(x + 2.2F * s, y + 3.6F * s,
+                                           x + 17.8F * s, y + 16.4F * s);
+      t.fill_round(body, 2.6F * s, active ? p.card : p.well);
+      t.stroke_round(body, 2.6F * s, col, std::max(1.3F, 1.4F * s));
+      t.line(x + 8.5F * s, y + 14.3F * s, x + 11.5F * s, y + 14.3F * s, col,
+             std::max(1.2F, 1.2F * s));
+      break;
+    }
+  }
+}
 
 void draw_quiet_glyph(const RenderTarget& t, std::string_view name, float cx,
                       float cy, float size, D2D1_COLOR_F color,
@@ -365,6 +599,10 @@ void draw_quiet_glyph(const RenderTarget& t, std::string_view name, float cx,
       paint.a * std::clamp(opacity, 0.0F, 1.0F), 0.0F, 1.0F);
   if (paint.a <= 0.0F) {
     return;
+  }
+
+  if (name == "gear") {
+    name = "settings";
   }
 
   if (draw_oink_procedural_glyph(t, name, cx, cy, size, paint)) {

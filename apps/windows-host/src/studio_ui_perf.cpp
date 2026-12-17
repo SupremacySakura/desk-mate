@@ -10,7 +10,7 @@ constexpr wchar_t kPerfWindowClassName[] = L"DeskMateOinkPerfWindow";
 constexpr float kPerfExpandedW = 300.0F;
 constexpr float kPerfExpandedH = 196.0F;
 constexpr float kPerfCompactW = 220.0F;
-constexpr float kPerfCompactH = 42.0F;
+constexpr float kPerfCompactH = 40.0F;
 constexpr float kPerfHeaderH = 35.0F;
 
 float perf_dpi_scale(HWND hwnd) {
@@ -240,83 +240,102 @@ void StudioPerfWindow::paint() {
 
   rt_->BeginDraw();
   const D2D1_RECT_F full = D2D1::RectF(0.0F, 0.0F, sz.width, sz.height);
+  const float win_r = compact_ ? 14.0F : 16.0F;
   t.fill_rect(full, theme_.pop);
   t.stroke_round(D2D1::RectF(0.5F, 0.5F, sz.width - 0.5F, sz.height - 0.5F),
-                 12.0F, theme_.line_2, 1.0F);
+                 win_r, theme_.line_2, 1.0F);
+
+  const ActiveSessionView* target = nullptr;
+  if (!state_.active_sessions.empty()) {
+    target = &state_.active_sessions.front();
+    for (const auto& sv : state_.active_sessions) {
+      if (sv.link_id == state_.selected_link_id) {
+        target = &sv;
+        break;
+      }
+    }
+  }
+  const std::string device_name =
+      (target != nullptr && !target->device_name.empty()) ? target->device_name
+                                                          : "未连接设备";
+  const std::string chan_short =
+      target == nullptr ? "离线" : (target->is_lan ? "LAN" : "USB");
+  const std::string chan_full =
+      target == nullptr ? "未连接" : (target->is_lan ? "LAN 无线" : "USB 有线");
+  const std::string footer_right =
+      target == nullptr
+          ? "等待接入"
+          : (target->is_lan
+                 ? ("FEC 恢复 " + std::to_string(target->lan_fec_recovered) +
+                    " 次")
+                 : "有线直连");
 
   const PerfSample latest = ring_.latest();
-  const auto summary = evaluate_perf_stability(latest.connected, latest.fps, latest.rtt_ms);
+  const auto summary =
+      evaluate_perf_stability(latest.connected, latest.fps, latest.rtt_ms);
   const Tone grade_tone = tone_for_badge(summary.label_zh);
   const D2D1_COLOR_F dot_col = tone_dot(theme_, grade_tone);
 
   if (compact_) {
-    // Compact single-line pill: 220x42 DIP
+    // Mini floating bar: 220x40 DIP, radius 14
     const float cy = sz.height * 0.5F;
     t.fill_circle(14.0F, cy, 4.0F, dot_col);
     char line_buf[96]{};
     if (latest.connected) {
-      std::snprintf(line_buf, sizeof(line_buf), "%d FPS · %.0f ms · %.1fM",
+      std::snprintf(line_buf, sizeof(line_buf), "%d FPS · %.0fms · %s",
                     static_cast<int>(std::lround(latest.fps)), latest.rtt_ms,
-                    latest.mbps);
+                    chan_short.c_str());
     } else {
       std::snprintf(line_buf, sizeof(line_buf), "离线 · 待连接");
     }
-    t.draw_text(line_buf, D2D1::RectF(24.0F, 0.0F, sz.width - 66.0F, sz.height),
+    t.draw_text(line_buf,
+                D2D1::RectF(24.0F, 0.0F, sz.width - 52.0F, sz.height),
                 f_mono_11_b_.Get(), theme_.text, DWRITE_TEXT_ALIGNMENT_LEADING,
                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
 
-    // Mini controls on right: expand, pin, close
+    // Right buttons: [expand] [close]
     const float btn_y = (sz.height - 22.0F) * 0.5F;
-    const D2D1_RECT_F exp_r = D2D1::RectF(sz.width - 64.0F, btn_y, sz.width - 44.0F, btn_y + 22.0F);
-    const D2D1_RECT_F pin_r = D2D1::RectF(sz.width - 44.0F, btn_y, sz.width - 24.0F, btn_y + 22.0F);
-    const D2D1_RECT_F cls_r = D2D1::RectF(sz.width - 24.0F, btn_y, sz.width - 4.0F, btn_y + 22.0F);
+    const D2D1_RECT_F exp_r =
+        D2D1::RectF(sz.width - 48.0F, btn_y, sz.width - 26.0F, btn_y + 22.0F);
+    const D2D1_RECT_F cls_r =
+        D2D1::RectF(sz.width - 25.0F, btn_y, sz.width - 5.0F, btn_y + 22.0F);
     if (t.is_hovered(exp_r)) t.fill_round(exp_r, 6.0F, theme_.hover);
-    draw_quiet_glyph(t, "window_max", (exp_r.left + exp_r.right) * 0.5F, cy, 11.0F, theme_.text_2);
+    draw_quiet_glyph(t, "expand", (exp_r.left + exp_r.right) * 0.5F, cy, 11.0F,
+                     theme_.text_2);
     t.add_hit(exp_r, [this]() {
       compact_ = false;
       controller_.set_perf_window_compact(false);
       resize_for_mode();
     });
 
-    if (pinned_) t.fill_round(pin_r, 6.0F, theme_.accent_soft);
-    else if (t.is_hovered(pin_r)) t.fill_round(pin_r, 6.0F, theme_.hover);
-    draw_quiet_glyph(t, "pin", (pin_r.left + pin_r.right) * 0.5F, cy, 11.0F,
-                     pinned_ ? theme_.accent_deep : theme_.text_3);
-    t.add_hit(pin_r, [this]() {
-      pinned_ = !pinned_;
-      controller_.set_perf_window_pinned(pinned_);
-      apply_topmost();
-      InvalidateRect(hwnd_, nullptr, FALSE);
-    });
-
     if (t.is_hovered(cls_r)) t.fill_round(cls_r, 6.0F, theme_.danger_soft);
-    draw_quiet_glyph(t, "window_close", (cls_r.left + cls_r.right) * 0.5F, cy, 10.0F,
-                     t.is_hovered(cls_r) ? theme_.danger : theme_.text_3);
+    draw_quiet_glyph(t, "window_close", (cls_r.left + cls_r.right) * 0.5F, cy,
+                     10.0F, t.is_hovered(cls_r) ? theme_.danger : theme_.text_3);
     t.add_hit(cls_r, [this]() { hide(); });
   } else {
-    // Expanded mode: 300x196 DIP
-    // 35px draggable header
+    // Expanded mode: 300x196 DIP, radius 16
+    // Header: [dot] [grade] · [deviceName] ... [pin] [collapse] [close]
     const float h_cy = kPerfHeaderH * 0.5F;
     t.fill_circle(16.0F, h_cy, 4.0F, dot_col);
-    t.draw_text("性能监测 · " + summary.label_zh,
-                D2D1::RectF(26.0F, 0.0F, sz.width - 84.0F, kPerfHeaderH),
+    const std::string header_title =
+        summary.label_zh + " · " + device_name;
+    t.draw_text(header_title,
+                D2D1::RectF(26.0F, 0.0F, sz.width - 86.0F, kPerfHeaderH),
                 f_ui_11_b_.Get(), theme_.text, DWRITE_TEXT_ALIGNMENT_LEADING,
                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
 
     const float btn_y = 6.0F;
-    const D2D1_RECT_F cmp_r = D2D1::RectF(sz.width - 80.0F, btn_y, sz.width - 56.0F, btn_y + 23.0F);
-    const D2D1_RECT_F pin_r = D2D1::RectF(sz.width - 54.0F, btn_y, sz.width - 30.0F, btn_y + 23.0F);
-    const D2D1_RECT_F cls_r = D2D1::RectF(sz.width - 28.0F, btn_y, sz.width - 6.0F, btn_y + 23.0F);
-    if (t.is_hovered(cmp_r)) t.fill_round(cmp_r, 6.0F, theme_.hover);
-    draw_quiet_glyph(t, "window_min", (cmp_r.left + cmp_r.right) * 0.5F, h_cy, 12.0F, theme_.text_2);
-    t.add_hit(cmp_r, [this]() {
-      compact_ = true;
-      controller_.set_perf_window_compact(true);
-      resize_for_mode();
-    });
+    const D2D1_RECT_F pin_r =
+        D2D1::RectF(sz.width - 80.0F, btn_y, sz.width - 56.0F, btn_y + 23.0F);
+    const D2D1_RECT_F cmp_r =
+        D2D1::RectF(sz.width - 54.0F, btn_y, sz.width - 30.0F, btn_y + 23.0F);
+    const D2D1_RECT_F cls_r =
+        D2D1::RectF(sz.width - 28.0F, btn_y, sz.width - 6.0F, btn_y + 23.0F);
 
-    if (pinned_) t.fill_round(pin_r, 6.0F, theme_.accent_soft);
-    else if (t.is_hovered(pin_r)) t.fill_round(pin_r, 6.0F, theme_.hover);
+    if (pinned_)
+      t.fill_round(pin_r, 6.0F, theme_.accent_soft);
+    else if (t.is_hovered(pin_r))
+      t.fill_round(pin_r, 6.0F, theme_.hover);
     draw_quiet_glyph(t, "pin", (pin_r.left + pin_r.right) * 0.5F, h_cy, 12.0F,
                      pinned_ ? theme_.accent_deep : theme_.text_3);
     t.add_hit(pin_r, [this]() {
@@ -326,71 +345,68 @@ void StudioPerfWindow::paint() {
       InvalidateRect(hwnd_, nullptr, FALSE);
     });
 
+    if (t.is_hovered(cmp_r)) t.fill_round(cmp_r, 6.0F, theme_.hover);
+    draw_quiet_glyph(t, "collapse", (cmp_r.left + cmp_r.right) * 0.5F, h_cy,
+                     11.5F, theme_.text_2);
+    t.add_hit(cmp_r, [this]() {
+      compact_ = true;
+      controller_.set_perf_window_compact(true);
+      resize_for_mode();
+    });
+
     if (t.is_hovered(cls_r)) t.fill_round(cls_r, 6.0F, theme_.danger_soft);
-    draw_quiet_glyph(t, "window_close", (cls_r.left + cls_r.right) * 0.5F, h_cy, 10.0F,
-                     t.is_hovered(cls_r) ? theme_.danger : theme_.text_3);
+    draw_quiet_glyph(t, "window_close", (cls_r.left + cls_r.right) * 0.5F, h_cy,
+                     10.0F, t.is_hovered(cls_r) ? theme_.danger : theme_.text_3);
     t.add_hit(cls_r, [this]() { hide(); });
 
-    t.line(10.0F, kPerfHeaderH, sz.width - 10.0F, kPerfHeaderH, theme_.line, 1.0F);
+    t.line(10.0F, kPerfHeaderH, sz.width - 10.0F, kPerfHeaderH, theme_.line,
+           1.0F);
 
-    // 4 compact metric cards
-    std::string chan_text = "离线";
-    if (!state_.active_sessions.empty()) {
-      const ActiveSessionView* target = &state_.active_sessions.front();
-      for (const auto& sv : state_.active_sessions) {
-        if (sv.link_id == state_.selected_link_id) {
-          target = &sv;
-          break;
-        }
-      }
-      chan_text = target->is_lan ? (target->lan_fec_recovered > 0
-                                        ? ("LAN · FEC " + std::to_string(target->lan_fec_recovered))
-                                        : target->transport_label)
-                                 : "USB";
-    }
+    // Middle 3 metric tiles: FPS / RTT 延迟 / 实时码率
     char fps_buf[24]{};
     char rtt_buf[24]{};
     char mbps_buf[24]{};
-    std::snprintf(fps_buf, sizeof(fps_buf), "%d", static_cast<int>(std::lround(latest.fps)));
+    std::snprintf(fps_buf, sizeof(fps_buf), "%d",
+                  static_cast<int>(std::lround(latest.fps)));
     std::snprintf(rtt_buf, sizeof(rtt_buf), "%.1f ms", latest.rtt_ms);
-    std::snprintf(mbps_buf, sizeof(mbps_buf), "%.1f", latest.mbps);
+    std::snprintf(mbps_buf, sizeof(mbps_buf), "%.1f M", latest.mbps);
 
     const float pad = 12.0F;
-    const float gap = 6.0F;
-    const float cell_w = (sz.width - pad * 2.0F - gap * 3.0F) / 4.0F;
+    const float gap = 8.0F;
+    const float cell_w = (sz.width - pad * 2.0F - gap * 2.0F) / 3.0F;
     const float m_top = kPerfHeaderH + 10.0F;
-    const float m_h = 46.0F;
-    const std::pair<std::string, std::string> metrics[4] = {
+    const float m_h = 48.0F;
+    const std::pair<const char*, std::string> metrics[3] = {
         {"FPS", latest.connected ? fps_buf : "--"},
-        {"延迟", latest.connected ? rtt_buf : "--"},
-        {"Mbps", latest.connected ? mbps_buf : "--"},
-        {"通道", chan_text},
+        {"RTT 延迟", latest.connected ? rtt_buf : "--"},
+        {"实时码率", latest.connected ? mbps_buf : "--"},
     };
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < 3; ++i) {
       const float cx = pad + static_cast<float>(i) * (cell_w + gap);
       const D2D1_RECT_F cr = D2D1::RectF(cx, m_top, cx + cell_w, m_top + m_h);
-      t.fill_round(cr, 8.0F, theme_.well);
-      t.draw_text(metrics[i].first, D2D1::RectF(cx + 6.0F, m_top + 4.0F, cx + cell_w - 6.0F, m_top + 18.0F),
+      t.fill_round(cr, 9.0F, theme_.well);
+      t.draw_text(metrics[i].first,
+                  D2D1::RectF(cx + 8.0F, m_top + 5.0F, cx + cell_w - 6.0F,
+                              m_top + 19.0F),
                   f_ui_10_.Get(), theme_.text_3, DWRITE_TEXT_ALIGNMENT_LEADING,
                   DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-      t.draw_text(metrics[i].second, D2D1::RectF(cx + 6.0F, m_top + 20.0F, cx + cell_w - 6.0F, m_top + m_h - 4.0F),
+      t.draw_text(metrics[i].second,
+                  D2D1::RectF(cx + 8.0F, m_top + 21.0F, cx + cell_w - 6.0F,
+                              m_top + m_h - 4.0F),
                   f_mono_11_b_.Get(), theme_.text, DWRITE_TEXT_ALIGNMENT_LEADING,
                   DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
     }
 
-    // 60s rolling FPS line chart
-    const D2D1_RECT_F chart = D2D1::RectF(pad, m_top + m_h + 10.0F,
-                                          sz.width - pad, sz.height - 12.0F);
+    // Bottom 60s rolling FPS sparkline + channel/FEC footer
+    const D2D1_RECT_F chart =
+        D2D1::RectF(pad, m_top + m_h + 10.0F, sz.width - pad, sz.height - 12.0F);
     t.fill_round(chart, 10.0F, theme_.well);
-    t.draw_text("近 60 秒帧率曲线",
-                D2D1::RectF(chart.left + 8.0F, chart.top + 4.0F, chart.right - 8.0F, chart.top + 18.0F),
-                f_ui_10_.Get(), theme_.text_3);
 
     const auto samples = ring_.samples();
     const float plot_l = chart.left + 8.0F;
     const float plot_r = chart.right - 8.0F;
-    const float plot_t = chart.top + 20.0F;
-    const float plot_b = chart.bottom - 8.0F;
+    const float plot_t = chart.top + 8.0F;
+    const float plot_b = chart.bottom - 22.0F;
     const float plot_w = std::max(10.0F, plot_r - plot_l);
     const float plot_h = std::max(10.0F, plot_b - plot_t);
 
@@ -402,29 +418,37 @@ void StudioPerfWindow::paint() {
       double peak = std::max(60.0, ring_.max_fps() * 1.15);
       ComPtr<ID2D1PathGeometry> line_geo;
       ComPtr<ID2D1PathGeometry> fill_geo;
-      if (SUCCEEDED(res_.d2d_factory_->CreatePathGeometry(line_geo.GetAddressOf())) &&
-          SUCCEEDED(res_.d2d_factory_->CreatePathGeometry(fill_geo.GetAddressOf()))) {
+      if (SUCCEEDED(
+              res_.d2d_factory_->CreatePathGeometry(line_geo.GetAddressOf())) &&
+          SUCCEEDED(
+              res_.d2d_factory_->CreatePathGeometry(fill_geo.GetAddressOf()))) {
         ComPtr<ID2D1GeometrySink> lsink;
         ComPtr<ID2D1GeometrySink> fsink;
         if (SUCCEEDED(line_geo->Open(lsink.GetAddressOf())) &&
             SUCCEEDED(fill_geo->Open(fsink.GetAddressOf()))) {
-          const float step = plot_w / static_cast<float>(PerfRingBuffer::kCapacity - 1);
-          const std::size_t start_slot = PerfRingBuffer::kCapacity - samples.size();
+          const float step =
+              plot_w / static_cast<float>(PerfRingBuffer::kCapacity - 1);
+          const std::size_t start_slot =
+              PerfRingBuffer::kCapacity - samples.size();
           for (std::size_t i = 0; i < samples.size(); ++i) {
             const float px = plot_l + static_cast<float>(start_slot + i) * step;
-            const float norm = static_cast<float>(std::clamp(samples[i].fps / peak, 0.0, 1.0));
+            const float norm =
+                static_cast<float>(std::clamp(samples[i].fps / peak, 0.0, 1.0));
             const float py = plot_b - norm * plot_h;
             const D2D1_POINT_2F pt = D2D1::Point2F(px, py);
             if (i == 0) {
               lsink->BeginFigure(pt, D2D1_FIGURE_BEGIN_HOLLOW);
-              fsink->BeginFigure(D2D1::Point2F(px, plot_b), D2D1_FIGURE_BEGIN_FILLED);
+              fsink->BeginFigure(D2D1::Point2F(px, plot_b),
+                                 D2D1_FIGURE_BEGIN_FILLED);
               fsink->AddLine(pt);
             } else {
               lsink->AddLine(pt);
               fsink->AddLine(pt);
             }
           }
-          const float last_x = plot_l + static_cast<float>(PerfRingBuffer::kCapacity - 1) * step;
+          const float last_x =
+              plot_l +
+              static_cast<float>(PerfRingBuffer::kCapacity - 1) * step;
           fsink->AddLine(D2D1::Point2F(last_x, plot_b));
           lsink->EndFigure(D2D1_FIGURE_END_OPEN);
           fsink->EndFigure(D2D1_FIGURE_END_CLOSED);
@@ -432,11 +456,28 @@ void StudioPerfWindow::paint() {
             t.set_color(theme_.accent_soft);
             rt_->FillGeometry(fill_geo.Get(), t.brush);
             t.set_color(theme_.accent);
-            rt_->DrawGeometry(line_geo.Get(), t.brush, 1.8F, res_.glyph_stroke_.Get());
+            rt_->DrawGeometry(line_geo.Get(), t.brush, 1.8F,
+                              res_.glyph_stroke_.Get());
           }
         }
       }
     }
+
+    // Sparkline footer: left = channel label, right = FEC recovered / wired direct
+    const D2D1_RECT_F foot_l =
+        D2D1::RectF(chart.left + 8.0F, chart.bottom - 19.0F,
+                    chart.left + (chart.right - chart.left) * 0.48F,
+                    chart.bottom - 3.0F);
+    const D2D1_RECT_F foot_r =
+        D2D1::RectF(chart.left + (chart.right - chart.left) * 0.48F,
+                    chart.bottom - 19.0F, chart.right - 8.0F,
+                    chart.bottom - 3.0F);
+    t.draw_text(chan_full, foot_l, f_ui_10_.Get(), theme_.text_2,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
+    t.draw_text(footer_right, foot_r, f_mono_10_.Get(), theme_.text_3,
+                DWRITE_TEXT_ALIGNMENT_TRAILING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
   }
 
   if (rt_->EndDraw() == D2DERR_RECREATE_TARGET) {
@@ -454,7 +495,8 @@ LRESULT CALLBACK StudioPerfWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wp,
     SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
     self->hwnd_ = hwnd;
   } else {
-    self = reinterpret_cast<StudioPerfWindow*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    self = reinterpret_cast<StudioPerfWindow*>(
+        GetWindowLongPtrW(hwnd, GWLP_USERDATA));
   }
   if (self != nullptr) {
     return self->handle_msg(hwnd, msg, wp, lp);
@@ -462,7 +504,8 @@ LRESULT CALLBACK StudioPerfWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wp,
   return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
-LRESULT StudioPerfWindow::handle_msg(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+LRESULT StudioPerfWindow::handle_msg(HWND hwnd, UINT msg, WPARAM wp,
+                                     LPARAM lp) {
   const float scale = perf_dpi_scale(hwnd);
   switch (msg) {
     case WM_PAINT: {
@@ -487,8 +530,9 @@ LRESULT StudioPerfWindow::handle_msg(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
       if (dragging_) {
         POINT pt{};
         GetCursorPos(&pt);
-        SetWindowPos(hwnd, nullptr, pt.x - drag_offset_.x, pt.y - drag_offset_.y,
-                     0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        SetWindowPos(hwnd, nullptr, pt.x - drag_offset_.x,
+                     pt.y - drag_offset_.y, 0, 0,
+                     SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
         return 0;
       }
       TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, hwnd, 0};
