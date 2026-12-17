@@ -809,7 +809,7 @@ export struct SettingsView {
           step: 5,
           style: SliderStyle.OutSet
         })
-          .width(this.compact ? 92 : 132)
+          .width(this.compact ? 92 : 180)
           .selectedColor(this.theme().primary)
           .trackColor(this.theme().well)
           .onChange((val: number) => {
@@ -1025,7 +1025,7 @@ export struct SettingsView {
           step: TRACKPAD_SPEED_STEP,
           style: SliderStyle.OutSet
         })
-          .width(this.compact ? 92 : 132)
+          .width(this.compact ? 92 : 180)
           .selectedColor(this.theme().primary)
           .trackColor(this.theme().well)
           .onChange((val: number) => this.onSelectTrackpadSpeed(val))
@@ -1057,7 +1057,7 @@ export struct SettingsView {
           step: TRACKPAD_SCROLL_SPEED_STEP,
           style: SliderStyle.OutSet
         })
-          .width(this.compact ? 92 : 132)
+          .width(this.compact ? 92 : 180)
           .selectedColor(this.theme().primary)
           .trackColor(this.theme().well)
           .onChange((val: number) => this.onSelectTrackpadScrollSpeed(val))
@@ -1573,24 +1573,24 @@ export struct SettingsView {
   @Builder
   private tabletNavTab(cat: SettingsCategoryItem) {
     Button({ type: ButtonType.Normal }) {
-      Row({ space: 9 }) {
+      Row({ space: 12 }) {
         SettingsCategoryIcon({
           category: cat.id,
           active: this.settingsCategory === cat.id,
-          glyphSize: 16,
+          glyphSize: 20,
           activeColor: this.theme().primaryDeep,
           inactiveColor: this.theme().text2
         })
         Text(cat.title)
-          .fontSize(13)
-          .fontWeight(this.settingsCategory === cat.id ? FontWeight.Bold : FontWeight.Medium)
+          .fontSize(15)
+          .fontWeight(this.settingsCategory === cat.id ? 600 : FontWeight.Medium)
           .fontColor(this.settingsCategory === cat.id ? this.theme().text : this.theme().text2)
           .maxLines(1)
           .layoutWeight(1)
       }
       .width('100%')
       .alignItems(VerticalAlign.Center)
-      .padding({ left: 12, right: 12, top: 9, bottom: 9 })
+      .padding({ left: 16, right: 16, top: 13, bottom: 13 })
     }
     .width('100%')
     .backgroundColor(this.settingsCategory === cat.id ? this.theme().card : Color.Transparent)
@@ -1598,7 +1598,7 @@ export struct SettingsView {
       width: this.settingsCategory === cat.id ? 1 : 0,
       color: this.settingsCategory === cat.id ? this.theme().border : Color.Transparent
     })
-    .borderRadius(12)
+    .borderRadius(14)
     .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
     .onClick(() => this.selectTabletCategory(cat.id))
   }
@@ -1696,17 +1696,17 @@ export struct SettingsView {
   build() {
     Column() {
       // Moonlight V+ Settings Header
-      Row({ space: 10 }) {
+      Row({ space: this.compact ? 10 : 12 }) {
         Button({ type: ButtonType.Circle }) {
           StudioGlyph({
             name: 'back',
-            glyphSize: 16,
+            glyphSize: this.compact ? 16 : 18,
             color: this.theme().text,
             strokeWidth: 1.9
           })
         }
-        .width(36)
-        .height(36)
+        .width(this.compact ? 36 : 40)
+        .height(this.compact ? 36 : 40)
         .backgroundColor(this.theme().surface)
         .border({ width: 1, color: this.theme().border })
         .accessibilityText('返回')
@@ -1714,29 +1714,28 @@ export struct SettingsView {
 
         Column({ space: 1 }) {
           Text('设置')
-            .fontSize(17)
+            .fontSize(this.compact ? 17 : 20)
             .fontWeight(FontWeight.Bold)
             .fontColor(this.theme().text)
           Text('自定义副屏体验')
-            .fontSize(11)
+            .fontSize(this.compact ? 11 : 12)
             .fontColor(this.theme().text2)
         }
         .alignItems(HorizontalAlign.Start)
       }
       .width('100%')
-      .constraintSize({ maxWidth: 1040 })
       .padding({
-        left: 18,
-        right: 18,
+        left: this.compact ? 18 : 20,
+        right: this.compact ? 18 : 24,
         top: Math.max(this.safeTopVp + 8, 14),
-        bottom: 10
+        bottom: this.compact ? 10 : 14
       })
 
       if (!this.compact) {
-        // Tablet Landscape: Frameless 150vp Left Nav + Right Single Category 18vp Card ONLY
-        Row({ space: 10 }) {
+        // Tablet Landscape: Frameless 220vp Left Nav + Right Single Category Full-Width Card
+        Row({ space: 20 }) {
           Scroll() {
-            Column({ space: 3 }) {
+            Column({ space: 7 }) {
               this.tabletNavTab(SETTINGS_CATEGORIES[0])
               this.tabletNavTab(SETTINGS_CATEGORIES[1])
               this.tabletNavTab(SETTINGS_CATEGORIES[2])
@@ -1751,7 +1750,7 @@ export struct SettingsView {
             .width('100%')
             .padding({ top: 2, bottom: 16 })
           }
-          .width(150)
+          .width(220)
           .height('100%')
           .align(Alignment.Top)
           .scrollBar(BarState.Off)
@@ -1765,7 +1764,7 @@ export struct SettingsView {
                 this.tabletSectionBody()
               }
               .width('100%')
-              .padding({ left: 20, right: 20, top: 4, bottom: 12 })
+              .padding({ left: 24, right: 24, top: 6, bottom: 14 })
               .backgroundColor(this.theme().card)
               .border({ width: 1, color: this.theme().border })
               .borderRadius(RADIUS_SETTINGS_PANE)
@@ -1781,8 +1780,7 @@ export struct SettingsView {
         }
         .width('100%')
         .layoutWeight(1)
-        .constraintSize({ maxWidth: 1040 })
-        .padding({ left: 12, right: 16, bottom: 0 })
+        .padding({ left: 20, right: 24, bottom: 0 })
         .alignItems(VerticalAlign.Top)
       } else {
         // Phone Portrait: 10-Group Accordion (rendered directly without static ForEach key freeze)
