@@ -236,7 +236,10 @@ void HostController::ensure_capture_for_channel(
   cap_opts.width = profile->resolution.width;
   cap_opts.height = profile->resolution.height;
   cap_opts.refresh_hz = target_hz;
-  cap_opts.quality_preset = quality.preset;
+  {
+    std::lock_guard lock(mutex_);
+    cap_opts.quality_preset = ch->quality_override.value_or(quality.preset);
+  }
   cap_opts.max_bitrate_mbps = quality.max_bitrate_mbps;
   cap_opts.color_profile_mode = color_prof.color_mode;
   cap_opts.usb_high_speed_cap = ch->session->is_usb_high_speed_or_slower();

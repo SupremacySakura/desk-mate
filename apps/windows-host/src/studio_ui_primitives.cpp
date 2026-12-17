@@ -3,185 +3,94 @@
 #ifdef _WIN32
 
 namespace deskmate::windows::studio_ui {
-namespace {
-
-std::wstring lowercase_ascii_w(std::wstring value) {
-  for (wchar_t& ch : value) {
-    if (ch >= L'A' && ch <= L'Z') {
-      ch = static_cast<wchar_t>(ch - L'A' + L'a');
-    }
-  }
-  return value;
-}
-
-std::filesystem::path current_exe_dir() {
-  wchar_t exe_buf[MAX_PATH]{};
-  const DWORD len = GetModuleFileNameW(nullptr, exe_buf, MAX_PATH);
-  if (len == 0 || len >= MAX_PATH) {
-    return {};
-  }
-  return std::filesystem::path(exe_buf).parent_path();
-}
-
-std::filesystem::path find_bundled_driver_exe(
-    std::initializer_list<std::wstring_view> exact_names,
-    std::initializer_list<std::wstring_view> prefixes) {
-  const std::filesystem::path base = current_exe_dir();
-  if (base.empty()) {
-    return {};
-  }
-  std::error_code ec;
-  const std::filesystem::path search_dirs[2]{base / L"drivers", base};
-  for (const auto& dir : search_dirs) {
-    if (!std::filesystem::is_directory(dir, ec)) {
-      continue;
-    }
-    for (std::wstring_view exact : exact_names) {
-      const auto candidate = dir / std::wstring(exact);
-      if (std::filesystem::is_regular_file(candidate, ec)) {
-        return candidate;
-      }
-    }
-    for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
-      if (!entry.is_regular_file(ec)) {
-        continue;
-      }
-      const std::wstring name =
-          lowercase_ascii_w(entry.path().filename().wstring());
-      if (name.size() < 4 || name.compare(name.size() - 4, 4, L".exe") != 0) {
-        continue;
-      }
-      for (std::wstring_view prefix : prefixes) {
-        if (name.rfind(prefix, 0) == 0) {
-          return entry.path();
-        }
-      }
-    }
-  }
-  return {};
-}
-
-std::filesystem::path cached_bundled_parsec_vdd() {
-  static auto last_check = std::chrono::steady_clock::time_point{};
-  static std::filesystem::path cached;
-  const auto now = std::chrono::steady_clock::now();
-  if (last_check.time_since_epoch().count() == 0 ||
-      now - last_check >= std::chrono::seconds(3)) {
-    last_check = now;
-    cached = find_bundled_driver_exe(
-        {L"parsec-vdd-0.45.0.0-setup.exe"}, {L"parsec-vdd"});
-  }
-  return cached;
-}
-
-std::filesystem::path cached_bundled_zadig() {
-  static auto last_check = std::chrono::steady_clock::time_point{};
-  static std::filesystem::path cached;
-  const auto now = std::chrono::steady_clock::now();
-  if (last_check.time_since_epoch().count() == 0 ||
-      now - last_check >= std::chrono::seconds(3)) {
-    last_check = now;
-    cached = find_bundled_driver_exe({L"zadig-2.9.exe"}, {L"zadig"});
-  }
-  return cached;
-}
-
-void launch_local_tool_exe(const std::filesystem::path& exe_path) {
-  const std::wstring exe_w = exe_path.wstring();
-  const std::wstring dir_w = exe_path.parent_path().wstring();
-  HINSTANCE res = ShellExecuteW(nullptr, L"open", exe_w.c_str(), nullptr,
-                                dir_w.c_str(), SW_SHOWNORMAL);
-  if (reinterpret_cast<INT_PTR>(res) == SE_ERR_ACCESSDENIED) {
-    (void)ShellExecuteW(nullptr, L"runas", exe_w.c_str(), nullptr,
-                        dir_w.c_str(), SW_SHOWNORMAL);
-  }
-}
-
-}  // namespace
 
 D2D1_COLOR_F rgb(std::uint32_t hex, float alpha) {
-  return D2D1::ColorF(static_cast<float>((hex >> 16U) & 0xFFU) / 255.0F,
-                      static_cast<float>((hex >> 8U) & 0xFFU) / 255.0F,
-                      static_cast<float>(hex & 0xFFU) / 255.0F, alpha);
+  return D2D1::ColorF(
+      static_cast<float>((hex >> 16) & 0xFFu) / 255.0F,
+      static_cast<float>((hex >> 8) & 0xFFu) / 255.0F,
+      static_cast<float>(hex & 0xFFu) / 255.0F, alpha);
+}
+
+D2D1_COLOR_F to_d2d(const OinkColor& c) {
+  return D2D1::ColorF(c.r, c.g, c.b, c.a);
+}
+
+ThemePalette build_theme_palette(const OinkThemePalette& m) {
+  ThemePalette p;
+  p.dark = m.dark;
+  p.surface = to_d2d(m.surface);
+  p.card = to_d2d(m.card);
+  p.well = to_d2d(m.well);
+  p.well_hi = to_d2d(m.well_hi);
+  p.fill = to_d2d(m.fill);
+  p.pop = to_d2d(m.pop);
+  p.hover = to_d2d(m.hover);
+  p.line = to_d2d(m.line);
+  p.line_2 = to_d2d(m.line_2);
+  p.text = to_d2d(m.text);
+  p.text_2 = to_d2d(m.text_2);
+  p.text_3 = to_d2d(m.text_3);
+  p.inv = to_d2d(m.inv);
+  p.on_inv = to_d2d(m.on_inv);
+  p.success = to_d2d(m.success);
+  p.success_text = to_d2d(m.success_text);
+  p.danger = to_d2d(m.danger);
+  p.danger_soft = to_d2d(m.danger_soft);
+  p.accent = to_d2d(m.accent.accent);
+  p.accent_deep = to_d2d(m.accent.accent_deep);
+  p.accent_soft = to_d2d(m.accent.accent_soft);
+  p.on_accent = to_d2d(m.accent.on_accent);
+
+  // Compatibility aliases
+  p.canvas = p.surface;
+  p.shell = p.surface;
+  p.seg_thumb = p.card;
+  p.subtle = p.well;
+  p.row_hover = p.hover;
+  p.hairline = p.line;
+  p.soft_hairline = p.line;
+  p.ink = p.text;
+  p.ink_secondary = p.text_2;
+  p.ink_muted = p.text_3;
+  p.accent_pressed = p.accent_deep;
+  p.accent_fg = p.on_accent;
+  p.accent_border = p.accent;
+  p.positive = p.success_text;
+  p.positive_wash = D2D1::ColorF(p.success.r, p.success.g, p.success.b,
+                                 m.dark ? 0.16F : 0.12F);
+  p.positive_border = D2D1::ColorF(p.success.r, p.success.g, p.success.b,
+                                   m.dark ? 0.36F : 0.28F);
+  p.warning = m.dark ? rgb(0xF5B238) : rgb(0xB25E09);
+  p.warning_wash = m.dark ? rgb(0x2D2415) : rgb(0xFEF6E7);
+  p.warning_border = m.dark ? rgb(0x54411F) : rgb(0xF9DFA8);
+  p.danger_wash = p.danger_soft;
+  p.danger_border = D2D1::ColorF(p.danger.r, p.danger.g, p.danger.b, 0.35F);
+  p.knob_white = rgb(0xFFFFFF);
+  return p;
 }
 
 ThemePalette light_palette() {
-  ThemePalette p;
-  p.dark = false;
-  p.canvas = rgb(0xF3F4F6);
-  p.shell = rgb(0xF9FAFB);
-  p.surface = rgb(0xFFFFFF);
-  p.seg_thumb = rgb(0xFFFFFF);
-  p.subtle = rgb(0xECEEF2);
-  p.hover = rgb(0xE2E5EC);
-  p.row_hover = rgb(0xF0F2F5);
-  p.hairline = rgb(0xE6E7EC);
-  p.soft_hairline = rgb(0xEFEFF3);
-  p.ink = rgb(0x1B1C22);
-  p.ink_secondary = rgb(0x5F616B);
-  p.ink_muted = rgb(0x9194A0);
-  p.accent = rgb(0x2E7BFF);
-  p.accent_pressed = rgb(0x1F68E8);
-  p.accent_fg = rgb(0xFFFFFF);
-  p.accent_soft = rgb(0xEBF3FF);
-  p.accent_border = rgb(0xC7DFFF);
-  p.positive = rgb(0x17804C);
-  p.positive_wash = rgb(0xEAF8F1);
-  p.positive_border = rgb(0xBCEAD3);
-  p.warning = rgb(0xB25E09);
-  p.warning_wash = rgb(0xFEF6E7);
-  p.warning_border = rgb(0xF9DFA8);
-  p.danger = rgb(0xD93848);
-  p.danger_wash = rgb(0xFDEEEF);
-  p.danger_border = rgb(0xFAC7CC);
-  p.knob_white = rgb(0xFFFFFF);
-  return p;
+  return build_theme_palette(resolve_oink_theme("light", false, "amber", "#F5B82E"));
 }
 
 ThemePalette dark_palette() {
-  ThemePalette p;
-  p.dark = true;
-  p.canvas = rgb(0x141518);
-  p.shell = rgb(0x1B1C20);
-  p.surface = rgb(0x23252B);
-  p.seg_thumb = rgb(0x353842);
-  p.subtle = rgb(0x2B2E36);
-  p.hover = rgb(0x343842);
-  p.row_hover = rgb(0x23252B);
-  p.hairline = rgb(0x2E313A);
-  p.soft_hairline = rgb(0x272A32);
-  p.ink = rgb(0xF4F4F6);
-  p.ink_secondary = rgb(0xA3A6B1);
-  p.ink_muted = rgb(0x727580);
-  p.accent = rgb(0x3D82FF);
-  p.accent_pressed = rgb(0x2B6FE8);
-  p.accent_fg = rgb(0xFFFFFF);
-  p.accent_soft = rgb(0x1D2B45);
-  p.accent_border = rgb(0x2D4775);
-  p.positive = rgb(0x36CF8E);
-  p.positive_wash = rgb(0x162B23);
-  p.positive_border = rgb(0x234A3B);
-  p.warning = rgb(0xF5B238);
-  p.warning_wash = rgb(0x2D2415);
-  p.warning_border = rgb(0x54411F);
-  p.danger = rgb(0xF8717D);
-  p.danger_wash = rgb(0x30191D);
-  p.danger_border = rgb(0x5C2830);
-  p.knob_white = rgb(0xFFFFFF);
-  return p;
+  return build_theme_palette(resolve_oink_theme("dark", true, "amber", "#F5B82E"));
 }
 
 bool detect_windows_dark_theme() {
+  HKEY key = nullptr;
+  if (RegOpenKeyExW(
+          HKEY_CURRENT_USER,
+          L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+          0, KEY_READ, &key) != ERROR_SUCCESS) {
+    return false;
+  }
   DWORD value = 1;
   DWORD size = sizeof(value);
-  const LSTATUS st = RegGetValueW(
-      HKEY_CURRENT_USER,
-      L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
-      L"AppsUseLightTheme", RRF_RT_REG_DWORD, nullptr, &value, &size);
-  if (st == ERROR_SUCCESS) {
-    return value == 0;
-  }
-  return false;
+  const LONG rc = RegQueryValueExW(key, L"AppsUseLightTheme", nullptr, nullptr,
+                                   reinterpret_cast<LPBYTE>(&value), &size);
+  RegCloseKey(key);
+  return rc == ERROR_SUCCESS && value == 0;
 }
 
 std::wstring utf8_to_wide(const std::string& text) {
@@ -203,9 +112,9 @@ std::string wide_to_utf8(const std::wstring& text) {
   if (text.empty()) {
     return {};
   }
-  const int needed = WideCharToMultiByte(
-      CP_UTF8, 0, text.data(), static_cast<int>(text.size()), nullptr, 0,
-      nullptr, nullptr);
+  const int needed = WideCharToMultiByte(CP_UTF8, 0, text.data(),
+                                         static_cast<int>(text.size()), nullptr,
+                                         0, nullptr, nullptr);
   if (needed <= 0) {
     return {};
   }
@@ -241,12 +150,11 @@ std::wstring read_clipboard_text(HWND owner) {
     return {};
   }
   std::wstring out;
-  HANDLE hdata = GetClipboardData(CF_UNICODETEXT);
-  if (hdata != nullptr) {
-    const auto* ptr = static_cast<const wchar_t*>(GlobalLock(hdata));
-    if (ptr != nullptr) {
+  if (HANDLE h = GetClipboardData(CF_UNICODETEXT); h != nullptr) {
+    if (const auto* ptr = static_cast<const wchar_t*>(GlobalLock(h));
+        ptr != nullptr) {
       out = ptr;
-      GlobalUnlock(hdata);
+      GlobalUnlock(h);
     }
   }
   CloseClipboard();
@@ -254,117 +162,155 @@ std::wstring read_clipboard_text(HWND owner) {
 }
 
 void open_shell_target(const wchar_t* target) {
+  if (target == nullptr || target[0] == L'\0') {
+    return;
+  }
   ShellExecuteW(nullptr, L"open", target, nullptr, nullptr, SW_SHOWNORMAL);
 }
 
 void open_shell_target_utf8(const std::string& target) {
-  if (target.empty()) {
-    return;
-  }
   const std::wstring w = utf8_to_wide(target);
-  open_shell_target(w.c_str());
+  if (!w.empty()) {
+    open_shell_target(w.c_str());
+  }
 }
+
+namespace {
+
+std::filesystem::path exe_directory() {
+  wchar_t exe_buf[MAX_PATH]{};
+  const DWORD len = GetModuleFileNameW(nullptr, exe_buf, MAX_PATH);
+  if (len == 0 || len >= MAX_PATH) {
+    return {};
+  }
+  return std::filesystem::path(exe_buf).parent_path();
+}
+
+std::optional<std::filesystem::path> find_bundled_tool(
+    std::initializer_list<const wchar_t*> rel_candidates) {
+  const auto dir = exe_directory();
+  if (dir.empty()) {
+    return std::nullopt;
+  }
+  std::error_code ec;
+  for (const wchar_t* rel : rel_candidates) {
+    const auto p = dir / rel;
+    if (std::filesystem::is_regular_file(p, ec)) {
+      return p;
+    }
+  }
+  return std::nullopt;
+}
+
+}  // namespace
 
 bool has_bundled_parsec_vdd() {
-  return !cached_bundled_parsec_vdd().empty();
+  return find_bundled_tool({L"drivers\\parsec-vdd-setup.exe",
+                            L"drivers\\parsec-vdd.exe",
+                            L"parsec-vdd-setup.exe"})
+      .has_value();
 }
 
-bool has_bundled_zadig() { return !cached_bundled_zadig().empty(); }
+bool has_bundled_zadig() {
+  return find_bundled_tool(
+             {L"drivers\\zadig.exe", L"drivers\\zadig-2.9.exe", L"zadig.exe"})
+      .has_value();
+}
 
-bool has_bundled_usbdk() { return has_bundled_usbdk_installer(); }
+bool has_bundled_usbdk() {
+  return deskmate::windows::has_bundled_usbdk_installer();
+}
 
 void launch_parsec_vdd_or_web() {
-  const auto path = cached_bundled_parsec_vdd();
-  if (!path.empty()) {
-    launch_local_tool_exe(path);
+  if (const auto p = find_bundled_tool({L"drivers\\parsec-vdd-setup.exe",
+                                        L"drivers\\parsec-vdd.exe",
+                                        L"parsec-vdd-setup.exe"});
+      p.has_value()) {
+    ShellExecuteW(nullptr, L"runas", p->c_str(), nullptr, nullptr,
+                  SW_SHOWNORMAL);
     return;
   }
-  open_shell_target(L"https://github.com/nomi-san/parsec-vdd/releases");
+  open_shell_target(
+      L"https://github.com/nomi-san/parsec-vdd/releases/latest");
 }
 
 void launch_zadig_or_web() {
-  const auto path = cached_bundled_zadig();
-  if (!path.empty()) {
-    launch_local_tool_exe(path);
+  if (const auto p = find_bundled_tool(
+          {L"drivers\\zadig.exe", L"drivers\\zadig-2.9.exe", L"zadig.exe"});
+      p.has_value()) {
+    ShellExecuteW(nullptr, L"runas", p->c_str(), nullptr, nullptr,
+                  SW_SHOWNORMAL);
     return;
   }
   open_shell_target(L"https://zadig.akeo.ie/");
 }
 
 void launch_usbdk_web() {
-  open_shell_target(L"https://github.com/daynix/UsbDk/releases");
+  open_shell_target(L"https://github.com/daynix/UsbDk/releases/latest");
 }
 
 std::string format_bitrate_mbps(double mbps) {
-  if (mbps <= 0.0) {
-    return {};
+  if (mbps <= 0.05) {
+    return "0.0 Mbps";
   }
   char buf[32]{};
-  if (mbps < 0.1) {
-    std::snprintf(buf, sizeof(buf), "%.2f", mbps);
-  } else {
-    std::snprintf(buf, sizeof(buf), "%.1f", mbps);
-  }
-  return std::string(buf);
+  std::snprintf(buf, sizeof(buf), "%.1f Mbps", mbps);
+  return buf;
 }
 
 Tone tone_for_badge(const std::string& badge) {
-  if (badge == "会话已建立" || badge.find("运行中") != std::string::npos ||
-      badge == "测试模式") {
-    return Tone::Accent;
-  }
-  if (badge == "出错") {
+  if (badge == "出错" || badge == "已拦截" || badge == "连接已断开") {
     return Tone::Danger;
   }
-  if (badge == "待授权" || badge == "待驱动" ||
-      badge == "待装虚拟屏" || badge == "未就绪" || badge == "已拦截" ||
-      badge == "连接已断开") {
+  if (badge == "待装虚拟屏" || badge == "待驱动" || badge == "协商中" ||
+      badge == "待连接" || badge == "波动") {
     return Tone::Warning;
   }
-  if (badge.find("已连接") != std::string::npos || badge == "协商中" ||
-      badge == "已开启" || badge == "运行中" || badge == "允许连接" ||
-      badge == "USB 已接入" || badge == "原生触摸可用") {
+  if (badge == "会话已建立" || badge == "数位板" || badge == "极佳" ||
+      badge == "良好" || badge.find("运行中") != std::string::npos) {
     return Tone::Positive;
+  }
+  if (badge == "USB 已连接" || badge == "测试模式" ||
+      badge.find("已连接") != std::string::npos) {
+    return Tone::Accent;
   }
   return Tone::Neutral;
 }
 
 D2D1_COLOR_F tone_fg(const ThemePalette& p, Tone t) {
   switch (t) {
-    case Tone::Neutral:
-      return p.ink_secondary;
     case Tone::Accent:
-      return p.accent;
+      return p.accent_deep;
     case Tone::Positive:
-      return p.positive;
+      return p.success_text;
     case Tone::Warning:
       return p.warning;
     case Tone::Danger:
       return p.danger;
+    case Tone::Neutral:
+    default:
+      return p.text_2;
   }
-  return p.ink_secondary;
 }
 
 D2D1_COLOR_F tone_dot(const ThemePalette& p, Tone t) {
   switch (t) {
-    case Tone::Neutral:
-      return p.ink_muted;
     case Tone::Accent:
       return p.accent;
     case Tone::Positive:
-      return p.positive;
+      return p.success;
     case Tone::Warning:
       return p.warning;
     case Tone::Danger:
       return p.danger;
+    case Tone::Neutral:
+    default:
+      return p.text_3;
   }
-  return p.ink_muted;
 }
 
 D2D1_COLOR_F tone_bg(const ThemePalette& p, Tone t) {
   switch (t) {
-    case Tone::Neutral:
-      return p.subtle;
     case Tone::Accent:
       return p.accent_soft;
     case Tone::Positive:
@@ -372,15 +318,15 @@ D2D1_COLOR_F tone_bg(const ThemePalette& p, Tone t) {
     case Tone::Warning:
       return p.warning_wash;
     case Tone::Danger:
-      return p.danger_wash;
+      return p.danger_soft;
+    case Tone::Neutral:
+    default:
+      return p.well;
   }
-  return p.subtle;
 }
 
 D2D1_COLOR_F tone_border(const ThemePalette& p, Tone t) {
   switch (t) {
-    case Tone::Neutral:
-      return p.hairline;
     case Tone::Accent:
       return p.accent_border;
     case Tone::Positive:
@@ -389,8 +335,10 @@ D2D1_COLOR_F tone_border(const ThemePalette& p, Tone t) {
       return p.warning_border;
     case Tone::Danger:
       return p.danger_border;
+    case Tone::Neutral:
+    default:
+      return p.line;
   }
-  return p.hairline;
 }
 
 bool point_in_rect(float x, float y, const D2D1_RECT_F& r) {
@@ -399,49 +347,37 @@ bool point_in_rect(float x, float y, const D2D1_RECT_F& r) {
 
 std::optional<D2D1_RECT_F> intersect_rect(const D2D1_RECT_F& a,
                                           const D2D1_RECT_F& b) {
-  const float left = std::max(a.left, b.left);
-  const float top = std::max(a.top, b.top);
-  const float right = std::min(a.right, b.right);
-  const float bottom = std::min(a.bottom, b.bottom);
-  if (right <= left || bottom <= top) {
+  const float l = std::max(a.left, b.left);
+  const float t = std::max(a.top, b.top);
+  const float r = std::min(a.right, b.right);
+  const float bm = std::min(a.bottom, b.bottom);
+  if (r <= l || bm <= t) {
     return std::nullopt;
   }
-  return D2D1::RectF(left, top, right, bottom);
+  return D2D1::RectF(l, t, r, bm);
 }
 
 bool StudioRenderer::init_factories() {
-  if (d2d_factory_ == nullptr) {
-    if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED,
-                                 d2d_factory_.GetAddressOf()))) {
-      return false;
-    }
-    glyph_fill_geometries_.clear();
-    glyph_stroke_geometries_.clear();
+  if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED,
+                               d2d_factory_.GetAddressOf()))) {
+    return false;
   }
-  if (dw_factory_ == nullptr) {
-    if (FAILED(DWriteCreateFactory(
-            DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
-            reinterpret_cast<IUnknown**>(dw_factory_.GetAddressOf())))) {
-      return false;
-    }
+  if (FAILED(DWriteCreateFactory(
+          DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
+          reinterpret_cast<IUnknown**>(dw_factory_.GetAddressOf())))) {
+    return false;
   }
-  if (dashed_stroke_ == nullptr) {
-    D2D1_STROKE_STYLE_PROPERTIES props = D2D1::StrokeStyleProperties(
-        D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND,
-        D2D1_LINE_JOIN_ROUND, 10.0F, D2D1_DASH_STYLE_CUSTOM, 0.0F);
-    const float dashes[] = {4.0F, 4.0F};
-    d2d_factory_->CreateStrokeStyle(&props, dashes, 2,
-                                    dashed_stroke_.GetAddressOf());
-  }
-  if (glyph_stroke_ == nullptr) {
-    const D2D1_STROKE_STYLE_PROPERTIES props = D2D1::StrokeStyleProperties(
-        D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND,
-        D2D1_LINE_JOIN_ROUND, 10.0F, D2D1_DASH_STYLE_SOLID, 0.0F);
-    if (FAILED(d2d_factory_->CreateStrokeStyle(
-            &props, nullptr, 0, glyph_stroke_.GetAddressOf()))) {
-      return false;
-    }
-  }
+  const float dashes[] = {3.5F, 3.0F};
+  D2D1_STROKE_STYLE_PROPERTIES props = D2D1::StrokeStyleProperties(
+      D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_FLAT,
+      D2D1_LINE_JOIN_MITER, 10.0F, D2D1_DASH_STYLE_CUSTOM, 0.0F);
+  d2d_factory_->CreateStrokeStyle(props, dashes, 2,
+                                  dashed_stroke_.GetAddressOf());
+  const D2D1_STROKE_STYLE_PROPERTIES glyph_props = D2D1::StrokeStyleProperties(
+      D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND,
+      D2D1_LINE_JOIN_ROUND, 10.0F, D2D1_DASH_STYLE_SOLID, 0.0F);
+  d2d_factory_->CreateStrokeStyle(glyph_props, nullptr, 0,
+                                  glyph_stroke_.GetAddressOf());
   return true;
 }
 
@@ -449,36 +385,46 @@ ComPtr<IDWriteTextFormat> StudioRenderer::make_format(float size, bool mono,
                                                       bool bold,
                                                       bool light) const {
   ComPtr<IDWriteTextFormat> fmt;
-  const wchar_t* family = mono ? L"Consolas" : L"Microsoft YaHei UI";
-  const DWRITE_FONT_WEIGHT weight =
-      bold ? DWRITE_FONT_WEIGHT_SEMI_BOLD
-           : (light ? DWRITE_FONT_WEIGHT_LIGHT : DWRITE_FONT_WEIGHT_NORMAL);
-  dw_factory_->CreateTextFormat(family, nullptr, weight,
-                                DWRITE_FONT_STYLE_NORMAL,
-                                DWRITE_FONT_STRETCH_NORMAL, size, L"zh-CN",
-                                fmt.GetAddressOf());
+  const wchar_t* family = mono ? L"Cascadia Mono" : L"Microsoft YaHei UI";
+  const DWRITE_FONT_WEIGHT weight = bold
+                                        ? DWRITE_FONT_WEIGHT_SEMI_BOLD
+                                        : (light ? DWRITE_FONT_WEIGHT_LIGHT
+                                                 : DWRITE_FONT_WEIGHT_REGULAR);
+  HRESULT hr = dw_factory_->CreateTextFormat(
+      family, nullptr, weight, DWRITE_FONT_STYLE_NORMAL,
+      DWRITE_FONT_STRETCH_NORMAL, size, L"zh-CN", fmt.GetAddressOf());
+  if (FAILED(hr)) {
+    dw_factory_->CreateTextFormat(
+        mono ? L"Consolas" : L"Segoe UI", nullptr, weight,
+        DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, L"zh-CN",
+        fmt.GetAddressOf());
+  }
   if (fmt != nullptr) {
-    fmt->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+    fmt->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
   }
   return fmt;
 }
 
 D2D1_SIZE_F StudioRenderer::measure(const std::string& text,
-                                    IDWriteTextFormat* fmt,
-                                    float max_w) const {
-  const std::wstring w = utf8_to_wide(text);
+                                    IDWriteTextFormat* fmt, float max_w) const {
+  return measure_wide(utf8_to_wide(text), fmt, max_w);
+}
+
+D2D1_SIZE_F StudioRenderer::measure_wide(const std::wstring& w,
+                                         IDWriteTextFormat* fmt,
+                                         float max_w) const {
   if (w.empty() || fmt == nullptr) {
-    return {0.0F, 0.0F};
+    return D2D1::SizeF(0.0F, 0.0F);
   }
   ComPtr<IDWriteTextLayout> layout;
   if (FAILED(dw_factory_->CreateTextLayout(
-          w.c_str(), static_cast<UINT32>(w.size()), fmt, max_w, 10000.0F,
+          w.c_str(), static_cast<UINT32>(w.size()), fmt, max_w, 1000.0F,
           layout.GetAddressOf()))) {
-    return {0.0F, 0.0F};
+    return D2D1::SizeF(0.0F, 0.0F);
   }
   DWRITE_TEXT_METRICS m{};
   layout->GetMetrics(&m);
-  return {m.widthIncludingTrailingWhitespace, m.height};
+  return D2D1::SizeF(m.widthIncludingTrailingWhitespace, m.height);
 }
 
 void RenderTarget::set_color(D2D1_COLOR_F c) const { brush->SetColor(c); }
@@ -498,9 +444,8 @@ void RenderTarget::stroke_round(const D2D1_RECT_F& r, float radius,
                                 D2D1_COLOR_F c, float width,
                                 bool dashed) const {
   set_color(c);
-  rt->DrawRoundedRectangle(
-      D2D1::RoundedRect(r, radius, radius), brush, width,
-      dashed ? res->dashed_stroke_.Get() : nullptr);
+  rt->DrawRoundedRectangle(D2D1::RoundedRect(r, radius, radius), brush, width,
+                           dashed ? res->dashed_stroke_.Get() : nullptr);
 }
 
 void RenderTarget::fill_circle(float cx, float cy, float r,
@@ -531,30 +476,35 @@ void RenderTarget::draw_text(const std::string& text, const D2D1_RECT_F& r,
     return;
   }
   const std::wstring w = utf8_to_wide(text);
-  fmt->SetTextAlignment(h_align);
-  fmt->SetParagraphAlignment(v_align);
   ComPtr<IDWriteTextLayout> layout;
-  const float w_lim = std::max(1.0F, r.right - r.left);
-  const float h_lim = std::max(1.0F, r.bottom - r.top);
-  if (SUCCEEDED(res->dw_factory_->CreateTextLayout(
-          w.c_str(), static_cast<UINT32>(w.size()), fmt, w_lim, h_lim,
+  const float max_w = std::max(1.0F, r.right - r.left);
+  const float max_h = std::max(1.0F, r.bottom - r.top);
+  if (FAILED(res->dw_factory_->CreateTextLayout(
+          w.c_str(), static_cast<UINT32>(w.size()), fmt, max_w, max_h,
           layout.GetAddressOf()))) {
-    if (ellipsis) {
-      DWRITE_TRIMMING trim{DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0};
-      ComPtr<IDWriteInlineObject> ellip;
-      res->dw_factory_->CreateEllipsisTrimmingSign(fmt, ellip.GetAddressOf());
-      layout->SetTrimming(&trim, ellip.Get());
-      layout->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-    }
-    set_color(c);
-    rt->DrawTextLayout(D2D1::Point2F(r.left, r.top), layout.Get(), brush,
-                       D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    return;
   }
+  layout->SetTextAlignment(h_align);
+  layout->SetParagraphAlignment(v_align);
+  if (ellipsis) {
+    ComPtr<IDWriteInlineObject> trim;
+    if (SUCCEEDED(res->dw_factory_->CreateEllipsisTrimmingSign(
+            fmt, trim.GetAddressOf()))) {
+      DWRITE_TRIMMING trimming{DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0};
+      layout->SetTrimming(&trimming, trim.Get());
+    }
+    layout->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+  } else {
+    layout->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+  }
+  set_color(c);
+  rt->DrawTextLayout(D2D1::Point2F(r.left, r.top), layout.Get(), brush,
+                     D2D1_DRAW_TEXT_OPTIONS_CLIP);
 }
 
-void RenderTarget::add_hit(const D2D1_RECT_F& r,
-                           std::function<void()> fn) const {
-  if (hits == nullptr || !fn) {
+void RenderTarget::add_hit(const D2D1_RECT_F& r, std::function<void()> fn,
+                           std::function<void()> right_fn) const {
+  if (hits == nullptr) {
     return;
   }
   if (hit_clip.has_value()) {
@@ -562,10 +512,10 @@ void RenderTarget::add_hit(const D2D1_RECT_F& r,
     if (!clipped.has_value()) {
       return;
     }
-    hits->push_back({*clipped, std::move(fn)});
+    hits->push_back(HitRegion{*clipped, std::move(fn), std::move(right_fn)});
     return;
   }
-  hits->push_back({r, std::move(fn)});
+  hits->push_back(HitRegion{r, std::move(fn), std::move(right_fn)});
 }
 
 bool RenderTarget::is_hovered(const D2D1_RECT_F& r) const {
@@ -579,270 +529,528 @@ bool RenderTarget::is_pressed(const D2D1_RECT_F& r) const {
   return mouse_down && is_hovered(r);
 }
 
+// ---------- D2DTextInput (100% Direct2D, zero Win32 EDIT) ----------
+
+void D2DTextInput::begin(const std::string& initial, bool select_all) {
+  active = true;
+  text = utf8_to_wide(initial);
+  ime_comp.clear();
+  caret = text.size();
+  sel_anchor = select_all ? 0 : caret;
+  caret_visible = true;
+  scroll_x = 0.0F;
+}
+
+void D2DTextInput::set_text_silent(const std::string& value) {
+  text = utf8_to_wide(value);
+  ime_comp.clear();
+  caret = std::min(caret, text.size());
+  sel_anchor = caret;
+}
+
+std::string D2DTextInput::utf8_text() const {
+  return wide_to_utf8(text);
+}
+
+void D2DTextInput::commit() {
+  if (!active) {
+    return;
+  }
+  active = false;
+  ime_comp.clear();
+  const std::string result = wide_to_utf8(text);
+  if (on_commit) {
+    on_commit(result);
+  }
+}
+
+void D2DTextInput::cancel() {
+  if (!active) {
+    return;
+  }
+  active = false;
+  ime_comp.clear();
+  if (on_cancel) {
+    on_cancel();
+  }
+}
+
+bool D2DTextInput::has_selection() const {
+  return caret != sel_anchor;
+}
+
+std::pair<std::size_t, std::size_t> D2DTextInput::selection_range() const {
+  return {std::min(caret, sel_anchor), std::max(caret, sel_anchor)};
+}
+
+void D2DTextInput::delete_selection() {
+  if (!has_selection()) {
+    return;
+  }
+  const auto [s, e] = selection_range();
+  text.erase(s, e - s);
+  caret = s;
+  sel_anchor = s;
+}
+
+void D2DTextInput::insert_text(const std::wstring& insertion) {
+  std::wstring cleaned;
+  cleaned.reserve(insertion.size());
+  for (wchar_t ch : insertion) {
+    if (ch >= 0x20 && ch != L'\r' && ch != L'\n' && ch != L'\t') {
+      cleaned.push_back(ch);
+    }
+  }
+  if (cleaned.empty() && !has_selection()) {
+    return;
+  }
+  delete_selection();
+  text.insert(caret, cleaned);
+  caret += cleaned.size();
+  sel_anchor = caret;
+  caret_visible = true;
+  if (on_change) {
+    on_change(wide_to_utf8(text));
+  }
+}
+
+float D2DTextInput::measure_prefix_w(const StudioRenderer& res,
+                                     IDWriteTextFormat* fmt,
+                                     std::size_t idx) const {
+  if (idx == 0 || text.empty() || fmt == nullptr) {
+    return 0.0F;
+  }
+  const std::size_t n = std::min(idx, text.size());
+  return res.measure_wide(text.substr(0, n), fmt, 10000.0F).width;
+}
+
+std::size_t D2DTextInput::hit_test_index(const StudioRenderer& res,
+                                         IDWriteTextFormat* fmt,
+                                         float local_x) const {
+  if (text.empty() || local_x <= 0.0F) {
+    return 0;
+  }
+  std::size_t best = 0;
+  float best_dist = local_x;
+  for (std::size_t i = 1; i <= text.size(); ++i) {
+    const float w = measure_prefix_w(res, fmt, i);
+    const float d = std::fabs(w - local_x);
+    if (d < best_dist) {
+      best_dist = d;
+      best = i;
+    }
+  }
+  return best;
+}
+
+bool D2DTextInput::handle_click(float dip_x, const StudioRenderer& res,
+                                IDWriteTextFormat* fmt) {
+  if (!rect_valid) {
+    return false;
+  }
+  const float pad_left = last_pad_left > 0.0F ? last_pad_left : 10.0F;
+  const float local_x = dip_x - (rect.left + pad_left) + scroll_x;
+  caret = hit_test_index(res, fmt, local_x);
+  sel_anchor = caret;
+  caret_visible = true;
+  return true;
+}
+
+bool D2DTextInput::handle_keydown(HWND hwnd, WPARAM wp) {
+  if (!active) {
+    return false;
+  }
+  const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+  const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+
+  if (wp == VK_RETURN) {
+    commit();
+    return true;
+  }
+  if (wp == VK_ESCAPE) {
+    cancel();
+    return true;
+  }
+  if (ctrl) {
+    if (wp == 'A') {
+      sel_anchor = 0;
+      caret = text.size();
+      caret_visible = true;
+      return true;
+    }
+    if (wp == 'C') {
+      if (has_selection()) {
+        const auto [s, e] = selection_range();
+        copy_to_clipboard(hwnd, wide_to_utf8(text.substr(s, e - s)));
+      }
+      return true;
+    }
+    if (wp == 'X') {
+      if (has_selection()) {
+        const auto [s, e] = selection_range();
+        copy_to_clipboard(hwnd, wide_to_utf8(text.substr(s, e - s)));
+        delete_selection();
+        if (on_change) {
+          on_change(wide_to_utf8(text));
+        }
+      }
+      return true;
+    }
+    if (wp == 'V') {
+      insert_text(read_clipboard_text(hwnd));
+      return true;
+    }
+  }
+
+  switch (wp) {
+    case VK_BACK:
+      if (has_selection()) {
+        delete_selection();
+      } else if (caret > 0) {
+        text.erase(caret - 1, 1);
+        --caret;
+        sel_anchor = caret;
+      }
+      caret_visible = true;
+      if (on_change) {
+        on_change(wide_to_utf8(text));
+      }
+      return true;
+    case VK_DELETE:
+      if (has_selection()) {
+        delete_selection();
+      } else if (caret < text.size()) {
+        text.erase(caret, 1);
+      }
+      caret_visible = true;
+      if (on_change) {
+        on_change(wide_to_utf8(text));
+      }
+      return true;
+    case VK_LEFT:
+      if (!shift && has_selection()) {
+        caret = selection_range().first;
+        sel_anchor = caret;
+      } else if (caret > 0) {
+        --caret;
+        if (!shift) {
+          sel_anchor = caret;
+        }
+      }
+      caret_visible = true;
+      return true;
+    case VK_RIGHT:
+      if (!shift && has_selection()) {
+        caret = selection_range().second;
+        sel_anchor = caret;
+      } else if (caret < text.size()) {
+        ++caret;
+        if (!shift) {
+          sel_anchor = caret;
+        }
+      }
+      caret_visible = true;
+      return true;
+    case VK_HOME:
+      caret = 0;
+      if (!shift) {
+        sel_anchor = caret;
+      }
+      caret_visible = true;
+      return true;
+    case VK_END:
+      caret = text.size();
+      if (!shift) {
+        sel_anchor = caret;
+      }
+      caret_visible = true;
+      return true;
+    default:
+      return false;
+  }
+}
+
+bool D2DTextInput::handle_char(WPARAM wp) {
+  if (!active) {
+    return false;
+  }
+  const wchar_t ch = static_cast<wchar_t>(wp);
+  if (ch < 0x20 || ch == 0x7F) {
+    return false;
+  }
+  std::wstring s(1, ch);
+  insert_text(s);
+  return true;
+}
+
+bool D2DTextInput::handle_ime_composition(HWND hwnd, LPARAM lp) {
+  if (!active) {
+    return false;
+  }
+  HIMC imc = ImmGetContext(hwnd);
+  if (imc == nullptr) {
+    return false;
+  }
+  bool handled = false;
+  if ((lp & GCS_COMPSTR) != 0) {
+    const LONG bytes = ImmGetCompositionStringW(imc, GCS_COMPSTR, nullptr, 0);
+    if (bytes > 0) {
+      std::wstring comp(static_cast<std::size_t>(bytes) / sizeof(wchar_t), L'\0');
+      ImmGetCompositionStringW(imc, GCS_COMPSTR, comp.data(), static_cast<DWORD>(bytes));
+      ime_comp = std::move(comp);
+    } else {
+      ime_comp.clear();
+    }
+    handled = true;
+  }
+  if ((lp & GCS_RESULTSTR) != 0) {
+    const LONG bytes = ImmGetCompositionStringW(imc, GCS_RESULTSTR, nullptr, 0);
+    ime_comp.clear();
+    if (bytes > 0) {
+      std::wstring result(static_cast<std::size_t>(bytes) / sizeof(wchar_t), L'\0');
+      ImmGetCompositionStringW(imc, GCS_RESULTSTR, result.data(), static_cast<DWORD>(bytes));
+      insert_text(result);
+    }
+    handled = true;
+  }
+  ImmReleaseContext(hwnd, imc);
+  return handled;
+}
+
+void D2DTextInput::draw(const RenderTarget& t, const D2D1_RECT_F& box,
+                        IDWriteTextFormat* fmt, const std::string& placeholder,
+                        bool show_search_icon, bool show_clear_button,
+                        bool capsule) {
+  rect = box;
+  rect_valid = true;
+  clear_valid = false;
+
+  const auto& th = *t.theme;
+  const float radius = capsule ? (box.bottom - box.top) * 0.5F : 8.0F;
+  t.fill_round(box, radius, active ? th.card : th.well);
+  t.stroke_round(box, radius, active ? th.accent : th.line_2,
+                 active ? 1.5F : 1.0F);
+
+  float pad_left = 10.0F;
+  if (show_search_icon) {
+    draw_quiet_glyph(t, "search", box.left + 15.0F,
+                     (box.top + box.bottom) * 0.5F, 13.0F, th.text_3);
+    pad_left = 28.0F;
+  }
+  last_pad_left = pad_left;
+  float pad_right = 10.0F;
+  if (show_clear_button && !text.empty()) {
+    const float btn_size = 18.0F;
+    clear_rect = D2D1::RectF(box.right - 24.0F,
+                             (box.top + box.bottom - btn_size) * 0.5F,
+                             box.right - 6.0F,
+                             (box.top + box.bottom + btn_size) * 0.5F);
+    clear_valid = true;
+    const bool hov = t.is_hovered(clear_rect);
+    if (hov) {
+      t.fill_round(clear_rect, 9.0F, th.hover);
+    }
+    draw_quiet_glyph(t, "window_close",
+                     (clear_rect.left + clear_rect.right) * 0.5F,
+                     (clear_rect.top + clear_rect.bottom) * 0.5F, 9.0F,
+                     th.text_3);
+    pad_right = 28.0F;
+  }
+
+  const D2D1_RECT_F inner = D2D1::RectF(box.left + pad_left, box.top + 2.0F,
+                                        box.right - pad_right, box.bottom - 2.0F);
+  const float inner_w = std::max(8.0F, inner.right - inner.left);
+
+  // Build display string (with inline IME composition if present)
+  std::wstring display_w = text;
+  if (active && !ime_comp.empty()) {
+    display_w.insert(caret, ime_comp);
+  }
+
+  const float caret_x_abs =
+      t.res->measure_wide(display_w.substr(0, caret + (active ? ime_comp.size() : 0)),
+                          fmt, 10000.0F)
+          .width;
+  if (active) {
+    if (caret_x_abs - scroll_x > inner_w - 4.0F) {
+      scroll_x = caret_x_abs - inner_w + 8.0F;
+    } else if (caret_x_abs - scroll_x < 0.0F) {
+      scroll_x = std::max(0.0F, caret_x_abs - 8.0F);
+    }
+  } else {
+    scroll_x = 0.0F;
+  }
+
+  t.rt->PushAxisAlignedClip(inner, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+
+  if (display_w.empty()) {
+    t.draw_text(placeholder, inner, fmt, th.text_3,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
+  } else {
+    if (active && has_selection() && ime_comp.empty()) {
+      const auto [s, e] = selection_range();
+      const float sx = inner.left - scroll_x + measure_prefix_w(*t.res, fmt, s);
+      const float ex = inner.left - scroll_x + measure_prefix_w(*t.res, fmt, e);
+      t.fill_round(D2D1::RectF(sx, box.top + 5.0F, ex, box.bottom - 5.0F), 3.0F,
+                   th.accent_soft);
+    }
+    const D2D1_RECT_F text_r = D2D1::RectF(inner.left - scroll_x, inner.top,
+                                           inner.left - scroll_x + 4000.0F,
+                                           inner.bottom);
+    t.draw_text(wide_to_utf8(display_w), text_r, fmt, th.text,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+    if (active && !ime_comp.empty()) {
+      const float comp_start =
+          inner.left - scroll_x + measure_prefix_w(*t.res, fmt, caret);
+      const float comp_end = inner.left - scroll_x + caret_x_abs;
+      t.line(comp_start, box.bottom - 5.0F, comp_end, box.bottom - 5.0F,
+             th.accent, 1.5F);
+    }
+  }
+
+  if (active && caret_visible) {
+    const float cx = inner.left - scroll_x + caret_x_abs;
+    t.line(cx, box.top + 6.0F, cx, box.bottom - 6.0F, th.accent, 1.5F);
+  }
+
+  t.rt->PopAxisAlignedClip();
+}
+
+// ---------- QR Code Rendering ----------
+
+void draw_qr_code(const RenderTarget& t, const QrCodeMatrix& qr,
+                  const D2D1_RECT_F& rect) {
+  if (qr.size <= 0 || qr.modules.empty()) {
+    return;
+  }
+  // Crisp white container with 16px corner radius and 14px quiet-zone padding
+  t.fill_round(rect, 16.0F, rgb(0xFFFFFF));
+  t.stroke_round(rect, 16.0F, t.theme->line, 1.0F);
+
+  const float avail = std::min(rect.right - rect.left, rect.bottom - rect.top);
+  const float pad = 14.0F;
+  const float qr_px = std::max(16.0F, avail - pad * 2.0F);
+  const float cell = std::floor(qr_px / static_cast<float>(qr.size));
+  const float actual = cell * static_cast<float>(qr.size);
+  const float ox = std::floor(rect.left + (rect.right - rect.left - actual) * 0.5F);
+  const float oy = std::floor(rect.top + (rect.bottom - rect.top - actual) * 0.5F);
+
+  const auto prev_aa = t.rt->GetAntialiasMode();
+  t.rt->SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+  t.set_color(rgb(0x1B1C22));
+  for (int y = 0; y < qr.size; ++y) {
+    for (int x = 0; x < qr.size; ++x) {
+      if (qr.at(x, y)) {
+        const float px = ox + static_cast<float>(x) * cell;
+        const float py = oy + static_cast<float>(y) * cell;
+        t.rt->FillRectangle(D2D1::RectF(px, py, px + cell, py + cell), t.brush);
+      }
+    }
+  }
+  t.rt->SetAntialiasMode(prev_aa);
+}
+
 void draw_studio_background(const RenderTarget& t, float w, float h) {
-  t.fill_rect(D2D1::RectF(0, 0, w, h), t.theme->shell);
+  t.fill_rect(D2D1::RectF(0.0F, 0.0F, w, h), t.theme->surface);
+}
+
+void draw_oink_brand_logo(const RenderTarget& t, float x, float y, float size) {
+  const auto& p = *t.theme;
+  const D2D1_RECT_F back = D2D1::RectF(x + size * 0.08F, y + size * 0.16F,
+                                       x + size * 0.64F, y + size * 0.60F);
+  t.stroke_round(back, 2.2F, p.accent, 2.0F);
+
+  const D2D1_RECT_F front = D2D1::RectF(x + size * 0.42F, y + size * 0.42F,
+                                        x + size * 0.92F, y + size * 0.86F);
+  t.fill_round(front, 2.2F, D2D1::ColorF(p.accent.r, p.accent.g, p.accent.b, 0.24F));
+  t.stroke_round(front, 2.2F, p.accent, 2.0F);
 }
 
 void draw_dual_display_glyph(const RenderTarget& t, float x, float y,
                              float size, bool linked, bool streaming) {
-  const ThemePalette& p = *t.theme;
-  const D2D1_RECT_F box = D2D1::RectF(x, y, x + size, y + size);
-  t.fill_round(box, 10.0F, streaming ? p.accent_soft : p.subtle);
-  t.stroke_round(box, 10.0F, streaming ? p.accent_border : p.hairline, 1.0F);
+  const auto& p = *t.theme;
+  const D2D1_COLOR_F accent =
+      streaming ? p.success : (linked ? p.accent : p.text_2);
+  const float s = size / 24.0F;
+  const D2D1_RECT_F main_r =
+      D2D1::RectF(x + 2.0F * s, y + 4.0F * s, x + 15.0F * s, y + 14.5F * s);
+  t.fill_round(main_r, 2.5F * s, p.well);
+  t.stroke_round(main_r, 2.5F * s, p.text, 1.4F * s);
 
-  const D2D1_RECT_F pc = D2D1::RectF(x + size * 0.16F, y + size * 0.24F,
-                                     x + size * 0.66F, y + size * 0.62F);
-  t.stroke_round(pc, 2.5F, p.ink, 1.25F);
-  const float mid_x = (pc.left + pc.right) * 0.5F;
-  t.line(mid_x, pc.bottom, mid_x, pc.bottom + size * 0.09F, p.ink_muted, 1.1F);
-  t.line(mid_x - size * 0.10F, pc.bottom + size * 0.09F,
-         mid_x + size * 0.10F, pc.bottom + size * 0.09F, p.ink_muted, 1.1F);
-
-  const D2D1_RECT_F pad = D2D1::RectF(x + size * 0.44F, y + size * 0.41F,
-                                      x + size * 0.84F, y + size * 0.76F);
-  t.fill_round(pad, 2.5F, streaming ? p.accent_soft : p.surface);
-  t.stroke_round(pad, 2.5F, (streaming || linked) ? p.accent : p.ink,
-                 (streaming || linked) ? 1.4F : 1.15F);
-  t.fill_circle(pad.right - 3.8F, pad.top + 4.0F, 1.4F,
-                streaming ? p.accent : (linked ? p.positive : p.ink_muted));
+  const D2D1_RECT_F sub_r =
+      D2D1::RectF(x + 11.5F * s, y + 9.0F * s, x + 22.0F * s, y + 19.5F * s);
+  t.fill_round(sub_r, 2.5F * s, p.card);
+  t.stroke_round(sub_r, 2.5F * s, accent, 1.5F * s);
+  t.fill_circle(x + 16.75F * s, y + 14.25F * s, 1.8F * s, accent);
 }
 
 void draw_device_glyph(const RenderTarget& t, float x, float y, float size,
                        bool active, bool allowed) {
-  const ThemePalette& p = *t.theme;
-  const D2D1_RECT_F box = D2D1::RectF(x, y, x + size, y + size);
-  t.fill_round(box, 10.0F, active ? p.accent_soft : p.subtle);
-  t.stroke_round(box, 10.0F, active ? p.accent_border : p.hairline, 1.0F);
-
-  const D2D1_RECT_F frame = D2D1::RectF(x + size * 0.20F, y + size * 0.27F,
-                                        x + size * 0.80F, y + size * 0.73F);
-  t.fill_round(frame, 3.0F, active ? p.accent_soft : p.surface);
-  const D2D1_COLOR_F stroke_col =
-      !allowed ? p.ink_muted : (active ? p.accent : p.ink);
-  t.stroke_round(frame, 3.0F, stroke_col, active ? 1.35F : 1.1F);
-  t.fill_circle(frame.right - 4.2F, frame.top + 4.5F, 1.4F,
-                !allowed ? p.warning : (active ? p.accent : p.positive));
-}
-
-void draw_platform_glyph(const RenderTarget& t, float x, float y, float size,
-                         deskmate::protocol::ClientPlatform platform,
-                         bool active, bool dimmed) {
-  const ThemePalette& p = *t.theme;
-  D2D1_COLOR_F tint = p.ink_secondary;
-  if (dimmed) {
-    tint = D2D1::ColorF(p.ink_muted.r, p.ink_muted.g, p.ink_muted.b, 0.65F);
-  } else {
-    switch (platform) {
-      case deskmate::protocol::ClientPlatform::Windows:
-        tint = active ? p.accent : p.ink;
-        break;
-      case deskmate::protocol::ClientPlatform::HarmonyOS:
-        tint = rgb(0xCF0A2C);
-        break;
-      case deskmate::protocol::ClientPlatform::Android:
-        tint = active ? p.positive : p.ink;
-        break;
-      case deskmate::protocol::ClientPlatform::MacOS:
-        tint = p.ink;
-        break;
-      case deskmate::protocol::ClientPlatform::Unknown:
-        tint = active ? p.accent : p.ink_secondary;
-        break;
-    }
-  }
-
-  switch (platform) {
-    case deskmate::protocol::ClientPlatform::Windows: {
-      const float pad = size * 0.14F;
-      const float gap = size * 0.08F;
-      const float pane = (size - pad * 2.0F - gap) * 0.5F;
-      const D2D1_RECT_F rects[4] = {
-          D2D1::RectF(x + pad, y + pad, x + pad + pane, y + pad + pane),
-          D2D1::RectF(x + pad + pane + gap, y + pad, x + pad + pane * 2.0F + gap,
-                      y + pad + pane),
-          D2D1::RectF(x + pad, y + pad + pane + gap, x + pad + pane,
-                      y + pad + pane * 2.0F + gap),
-          D2D1::RectF(x + pad + pane + gap, y + pad + pane + gap,
-                      x + pad + pane * 2.0F + gap, y + pad + pane * 2.0F + gap),
-      };
-      for (const auto& r : rects) {
-        t.fill_round(r, 1.2F, tint);
-      }
-      break;
-    }
-    case deskmate::protocol::ClientPlatform::HarmonyOS: {
-      // 8-petal symmetric Huawei / HarmonyOS flower emblem
-      auto pt = [&](float nx, float ny, bool mirror) -> D2D1_POINT_2F {
-        return D2D1::Point2F(x + (mirror ? (1.0F - nx) : nx) * size,
-                             y + ny * size);
-      };
-      auto fill_petal = [&](const std::function<void(ID2D1GeometrySink*)>& build) {
-        ComPtr<ID2D1PathGeometry> geom;
-        if (FAILED(t.res->d2d_factory_->CreatePathGeometry(geom.GetAddressOf())))
-          return;
-        ComPtr<ID2D1GeometrySink> sink;
-        if (FAILED(geom->Open(sink.GetAddressOf()))) return;
-        build(sink.Get());
-        sink->Close();
-        t.set_color(tint);
-        t.rt->FillGeometry(geom.Get(), t.brush);
-      };
-      for (bool mirror : {false, true}) {
-        // 1. Top inner petal
-        fill_petal([&](ID2D1GeometrySink* s) {
-          s->BeginFigure(pt(0.528F, 0.680F, mirror), D2D1_FIGURE_BEGIN_FILLED);
-          s->AddBezier(D2D1::BezierSegment(pt(0.506F, 0.470F, mirror),
-                                           pt(0.514F, 0.250F, mirror),
-                                           pt(0.572F, 0.125F, mirror)));
-          s->AddBezier(D2D1::BezierSegment(pt(0.710F, 0.135F, mirror),
-                                           pt(0.748F, 0.220F, mirror),
-                                           pt(0.715F, 0.340F, mirror)));
-          s->AddQuadraticBezier(D2D1::QuadraticBezierSegment(
-              pt(0.640F, 0.520F, mirror), pt(0.538F, 0.680F, mirror)));
-          s->EndFigure(D2D1_FIGURE_END_CLOSED);
-        });
-        // 2. Upper-middle petal
-        fill_petal([&](ID2D1GeometrySink* s) {
-          s->BeginFigure(pt(0.572F, 0.702F, mirror), D2D1_FIGURE_BEGIN_FILLED);
-          s->AddQuadraticBezier(D2D1::QuadraticBezierSegment(
-              pt(0.700F, 0.455F, mirror), pt(0.845F, 0.258F, mirror)));
-          s->AddBezier(D2D1::BezierSegment(pt(0.938F, 0.345F, mirror),
-                                           pt(0.948F, 0.430F, mirror),
-                                           pt(0.892F, 0.495F, mirror)));
-          s->AddQuadraticBezier(D2D1::QuadraticBezierSegment(
-              pt(0.760F, 0.615F, mirror), pt(0.585F, 0.714F, mirror)));
-          s->EndFigure(D2D1_FIGURE_END_CLOSED);
-        });
-        // 3. Lower-middle petal
-        fill_petal([&](ID2D1GeometrySink* s) {
-          s->BeginFigure(pt(0.594F, 0.742F, mirror), D2D1_FIGURE_BEGIN_FILLED);
-          s->AddQuadraticBezier(D2D1::QuadraticBezierSegment(
-              pt(0.805F, 0.610F, mirror), pt(0.986F, 0.514F, mirror)));
-          s->AddBezier(D2D1::BezierSegment(pt(0.998F, 0.635F, mirror),
-                                           pt(0.932F, 0.720F, mirror),
-                                           pt(0.842F, 0.746F, mirror)));
-          s->AddLine(pt(0.594F, 0.748F, mirror));
-          s->EndFigure(D2D1_FIGURE_END_CLOSED);
-        });
-        // 4. Bottom base petal
-        fill_petal([&](ID2D1GeometrySink* s) {
-          s->BeginFigure(pt(0.594F, 0.774F, mirror), D2D1_FIGURE_BEGIN_FILLED);
-          s->AddLine(pt(0.904F, 0.780F, mirror));
-          s->AddBezier(D2D1::BezierSegment(pt(0.822F, 0.895F, mirror),
-                                           pt(0.742F, 0.902F, mirror),
-                                           pt(0.594F, 0.782F, mirror)));
-          s->EndFigure(D2D1_FIGURE_END_CLOSED);
-        });
-      }
-      break;
-    }
-    case deskmate::protocol::ClientPlatform::Android: {
-      const float head_w = size * 0.76F;
-      const float head_h = size * 0.44F;
-      const float head_x = x + (size - head_w) * 0.5F;
-      const float head_y = y + size * 0.36F;
-      ComPtr<ID2D1PathGeometry> dome;
-      if (SUCCEEDED(t.res->d2d_factory_->CreatePathGeometry(dome.GetAddressOf()))) {
-        ComPtr<ID2D1GeometrySink> sink;
-        if (SUCCEEDED(dome->Open(sink.GetAddressOf()))) {
-          const float r = head_w * 0.5F;
-          const float base_y = head_y + head_h;
-          sink->BeginFigure(D2D1::Point2F(head_x, base_y),
-                            D2D1_FIGURE_BEGIN_FILLED);
-          sink->AddArc(D2D1::ArcSegment(
-              D2D1::Point2F(head_x + head_w, base_y), D2D1::SizeF(r, r), 0.0F,
-              D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
-          sink->AddLine(D2D1::Point2F(head_x, base_y));
-          sink->EndFigure(D2D1_FIGURE_END_CLOSED);
-          sink->Close();
-          t.set_color(tint);
-          t.rt->FillGeometry(dome.Get(), t.brush);
-        }
-      }
-      const float ant_w = std::max(1.3F, size * 0.075F);
-      t.line(x + size * 0.34F, head_y + head_h * 0.18F, x + size * 0.24F,
-             y + size * 0.16F, tint, ant_w);
-      t.line(x + size * 0.66F, head_y + head_h * 0.18F, x + size * 0.76F,
-             y + size * 0.16F, tint, ant_w);
-      const float eye_r = std::max(1.1F, size * 0.055F);
-      const float eye_y = head_y + head_h * 0.58F;
-      t.fill_circle(x + size * 0.36F, eye_y, eye_r, p.surface);
-      t.fill_circle(x + size * 0.64F, eye_y, eye_r, p.surface);
-      break;
-    }
-    case deskmate::protocol::ClientPlatform::MacOS:
-    case deskmate::protocol::ClientPlatform::Unknown: {
-      const D2D1_RECT_F frame =
-          D2D1::RectF(x + size * 0.12F, y + size * 0.22F,
-                      x + size * 0.88F, y + size * 0.78F);
-      t.stroke_round(frame, 3.0F, tint, 1.5F);
-      t.fill_circle(frame.right - 3.6F, (frame.top + frame.bottom) * 0.5F, 1.1F,
-                    tint);
-      break;
-    }
-  }
+  const auto& p = *t.theme;
+  const D2D1_COLOR_F stroke =
+      !allowed ? p.danger : (active ? p.text : p.text_3);
+  const float s = size / 20.0F;
+  const D2D1_RECT_F body =
+      D2D1::RectF(x + 2.5F * s, y + 4.0F * s, x + 17.5F * s, y + 16.0F * s);
+  t.fill_round(body, 2.5F * s, active ? p.card : p.well);
+  t.stroke_round(body, 2.5F * s, stroke, 1.3F * s);
 }
 
 float draw_status_badge(const RenderTarget& t, float x, float y,
                         const std::string& text, Tone tone,
                         IDWriteTextFormat* fmt) {
-  const ThemePalette& p = *t.theme;
-  const D2D1_SIZE_F sz = t.res->measure(text, fmt);
-  const float w = std::ceil(sz.width) + 28.0F;
+  const auto sz = t.res->measure(text, fmt);
+  const float w = sz.width + 22.0F;
   const float h = 22.0F;
   const D2D1_RECT_F r = D2D1::RectF(x, y, x + w, y + h);
-  t.fill_round(r, h * 0.5F, tone_bg(p, tone));
-  t.fill_circle(x + 11.0F, y + h * 0.5F, 2.8F, tone_dot(p, tone));
-  t.draw_text(text, D2D1::RectF(x + 18.0F, y, x + w - 8.0F, y + h), fmt,
-              tone_fg(p, tone), DWRITE_TEXT_ALIGNMENT_LEADING,
-              DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
+  t.fill_round(r, h * 0.5F, tone_bg(*t.theme, tone));
+  t.fill_circle(x + 9.0F, y + h * 0.5F, 3.0F, tone_dot(*t.theme, tone));
+  t.draw_text(text, D2D1::RectF(x + 15.0F, y, x + w - 6.0F, y + h), fmt,
+              tone_fg(*t.theme, tone), DWRITE_TEXT_ALIGNMENT_LEADING,
+              DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
   return w;
 }
 
 void draw_section_header(const RenderTarget& t, float x, float y, float width,
                          const std::string& title, IDWriteTextFormat* fmt) {
-  t.draw_text(title, D2D1::RectF(x, y, x + width, y + 20.0F), fmt,
-              t.theme->ink, DWRITE_TEXT_ALIGNMENT_LEADING,
+  t.draw_text(title, D2D1::RectF(x, y, x + width, y + 18.0F), fmt,
+              t.theme->text_3, DWRITE_TEXT_ALIGNMENT_LEADING,
               DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 }
 
 void draw_hairline_toggle(const RenderTarget& t, float x, float y, bool is_on,
                           std::function<void()> on_click) {
-  const ThemePalette& p = *t.theme;
-  const float w = 38.0F;
-  const float h = 22.0F;
-  const D2D1_RECT_F r = D2D1::RectF(x, y, x + w, y + h);
-  t.fill_round(r, h * 0.5F, is_on ? p.accent : p.hover);
-  const float kx = is_on ? (x + w - 11.0F) : (x + 11.0F);
-  t.fill_circle(kx, y + h * 0.5F, 8.0F, p.knob_white);
-  t.add_hit(r, std::move(on_click));
-}
-
-namespace {
-bool animations_enabled() {
-  BOOL enabled = TRUE;
-  if (SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &enabled, 0)) {
-    return enabled != FALSE;
+  const auto& p = *t.theme;
+  const float w = 40.0F;
+  const float h = 24.0F;
+  const D2D1_RECT_F track = D2D1::RectF(x, y, x + w, y + h);
+  t.fill_round(track, h * 0.5F, is_on ? p.accent : p.fill);
+  if (!is_on) {
+    t.stroke_round(track, h * 0.5F, p.line_2, 1.0F);
   }
-  return true;
+  const float knob_r = 9.0F;
+  const float knob_cx = is_on ? (x + w - 12.0F) : (x + 12.0F);
+  t.fill_circle(knob_cx, y + h * 0.5F, knob_r, p.knob_white);
+  t.add_hit(track, std::move(on_click));
 }
-}  // namespace
 
 float draw_primary_button(const RenderTarget& t, float x, float y,
                           const std::string& label, IDWriteTextFormat* fmt,
                           std::function<void()> on_click, float fixed_w) {
-  const ThemePalette& p = *t.theme;
-  const float w =
-      fixed_w > 0.0F ? fixed_w : (std::ceil(t.res->measure(label, fmt).width) + 28.0F);
-  const float h = 32.0F;
+  const auto& p = *t.theme;
+  const auto sz = t.res->measure(label, fmt);
+  const float w = fixed_w > 0.0F ? fixed_w : std::max(72.0F, sz.width + 26.0F);
+  const float h = 30.0F;
   const D2D1_RECT_F r = D2D1::RectF(x, y, x + w, y + h);
-  const bool pressed = t.is_pressed(r);
-  const bool hovered = t.is_hovered(r);
-  const float inset = (pressed && animations_enabled()) ? 0.6F : 0.0F;
-  const D2D1_RECT_F dr = D2D1::RectF(r.left + inset, r.top + inset,
-                                     r.right - inset, r.bottom - inset);
-  t.fill_round(dr, 10.0F, (pressed || hovered) ? p.accent_pressed : p.accent);
-  t.draw_text(label, dr, fmt, p.accent_fg, DWRITE_TEXT_ALIGNMENT_CENTER,
+  const bool hov = t.is_hovered(r);
+  const bool prs = t.is_pressed(r);
+  const D2D1_COLOR_F bg = prs ? D2D1::ColorF(p.inv.r, p.inv.g, p.inv.b, 0.86F)
+                              : (hov ? D2D1::ColorF(p.inv.r, p.inv.g, p.inv.b, 0.92F)
+                                     : p.inv);
+  t.fill_round(r, 10.0F, bg);
+  t.draw_text(label, r, fmt, p.on_inv, DWRITE_TEXT_ALIGNMENT_CENTER,
               DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
   t.add_hit(r, std::move(on_click));
   return w;
@@ -851,18 +1059,16 @@ float draw_primary_button(const RenderTarget& t, float x, float y,
 float draw_secondary_button(const RenderTarget& t, float x, float y,
                             const std::string& label, IDWriteTextFormat* fmt,
                             std::function<void()> on_click, float fixed_w) {
-  const ThemePalette& p = *t.theme;
-  const float w =
-      fixed_w > 0.0F ? fixed_w : (std::ceil(t.res->measure(label, fmt).width) + 24.0F);
+  const auto& p = *t.theme;
+  const auto sz = t.res->measure(label, fmt);
+  const float w = fixed_w > 0.0F ? fixed_w : std::max(64.0F, sz.width + 24.0F);
   const float h = 30.0F;
   const D2D1_RECT_F r = D2D1::RectF(x, y, x + w, y + h);
-  const bool pressed = t.is_pressed(r);
-  const bool hovered = t.is_hovered(r);
-  const float inset = (pressed && animations_enabled()) ? 0.6F : 0.0F;
-  const D2D1_RECT_F dr = D2D1::RectF(r.left + inset, r.top + inset,
-                                     r.right - inset, r.bottom - inset);
-  t.fill_round(dr, 10.0F, (pressed || hovered) ? p.hover : p.subtle);
-  t.draw_text(label, dr, fmt, p.ink, DWRITE_TEXT_ALIGNMENT_CENTER,
+  const bool hov = t.is_hovered(r);
+  const bool prs = t.is_pressed(r);
+  t.fill_round(r, 10.0F, (hov || prs) ? p.hover : p.card);
+  t.stroke_round(r, 10.0F, p.line_2, 1.0F);
+  t.draw_text(label, r, fmt, p.text, DWRITE_TEXT_ALIGNMENT_CENTER,
               DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
   t.add_hit(r, std::move(on_click));
   return w;
@@ -872,17 +1078,15 @@ void draw_segment_option(const RenderTarget& t, const D2D1_RECT_F& r,
                          const std::string& label, bool active,
                          IDWriteTextFormat* fmt,
                          std::function<void()> on_click) {
-  const ThemePalette& p = *t.theme;
-  const bool hovered = t.is_hovered(r);
+  const auto& p = *t.theme;
+  const bool hov = t.is_hovered(r);
   if (active) {
-    t.fill_round(r, 7.5F, p.seg_thumb);
-    t.stroke_round(
-        r, 7.5F,
-        D2D1::ColorF(p.hairline.r, p.hairline.g, p.hairline.b, 0.7F), 1.0F);
-  } else if (hovered) {
-    t.fill_round(r, 7.5F, p.row_hover);
+    t.fill_round(r, 7.0F, p.card);
+    t.stroke_round(r, 7.0F, p.line, 1.0F);
+  } else if (hov) {
+    t.fill_round(r, 7.0F, p.hover);
   }
-  t.draw_text(label, r, fmt, active ? p.ink : p.ink_secondary,
+  t.draw_text(label, r, fmt, active ? p.text : p.text_2,
               DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
               true);
   t.add_hit(r, std::move(on_click));
@@ -902,74 +1106,47 @@ HICON create_tray_hicon(bool connected, bool streaming) {
   bi.bV5BlueMask = 0x000000FF;
   bi.bV5AlphaMask = 0xFF000000;
 
-  HDC screen = GetDC(nullptr);
   void* bits = nullptr;
-  HBITMAP color = CreateDIBSection(screen, reinterpret_cast<BITMAPINFO*>(&bi),
-                                   DIB_RGB_COLORS, &bits, nullptr, 0);
-  HBITMAP mask = CreateBitmap(size, size, 1, 1, nullptr);
-  if (color == nullptr || mask == nullptr || bits == nullptr) {
-    if (color) DeleteObject(color);
-    if (mask) DeleteObject(mask);
-    ReleaseDC(nullptr, screen);
-    return nullptr;
+  HDC hdc = GetDC(nullptr);
+  HBITMAP color_bmp = CreateDIBSection(
+      hdc, reinterpret_cast<BITMAPINFO*>(&bi), DIB_RGB_COLORS, &bits, nullptr,
+      0);
+  HBITMAP mask_bmp = CreateBitmap(size, size, 1, 1, nullptr);
+  ReleaseDC(nullptr, hdc);
+  if (color_bmp == nullptr || bits == nullptr) {
+    if (color_bmp != nullptr) DeleteObject(color_bmp);
+    if (mask_bmp != nullptr) DeleteObject(mask_bmp);
+    return LoadIconW(nullptr, IDI_APPLICATION);
   }
-  std::memset(bits, 0, static_cast<std::size_t>(size) * size * 4);
+
   auto* px = static_cast<std::uint32_t*>(bits);
+  std::memset(px, 0, static_cast<std::size_t>(size * size * 4));
 
-  auto put = [&](int x, int y, std::uint32_t argb) {
-    if (x >= 0 && x < size && y >= 0 && y < size) {
-      px[y * size + x] = argb;
-    }
-  };
-  auto stroke_box = [&](int x0, int y0, int x1, int y1, std::uint32_t argb,
-                        int thickness = 2) {
-    for (int t = 0; t < thickness; ++t) {
-      for (int x = x0; x <= x1; ++x) {
-        put(x, y0 + t, argb);
-        put(x, y1 - t, argb);
-      }
-      for (int y = y0; y <= y1; ++y) {
-        put(x0 + t, y, argb);
-        put(x1 - t, y, argb);
+  const std::uint32_t main_col = 0xFF1B1C22u;
+  const std::uint32_t accent_col =
+      streaming ? 0xFF2FBF71u : (connected ? 0xFFF5B82Eu : 0xFF9698A2u);
+
+  auto fill_box = [&](int x0, int y0, int x1, int y1, std::uint32_t col) {
+    for (int y = std::max(0, y0); y < std::min(size, y1); ++y) {
+      for (int x = std::max(0, x0); x < std::min(size, x1); ++x) {
+        px[y * size + x] = col;
       }
     }
   };
-  auto fill_box = [&](int x0, int y0, int x1, int y1, std::uint32_t argb) {
-    for (int y = y0; y <= y1; ++y) {
-      for (int x = x0; x <= x1; ++x) {
-        put(x, y, argb);
-      }
-    }
-  };
-
-  const std::uint32_t ink = 0xFF18181B;
-  const std::uint32_t accent = 0xFF2563EB;
-  const std::uint32_t positive = 0xFF15803D;
-  const std::uint32_t white = 0xFFF5F5F3;
-
-  fill_box(3, 4, 21, 18, white);
-  stroke_box(3, 4, 21, 18, ink, 2);
-  fill_box(11, 19, 13, 22, ink);
-  fill_box(7, 22, 17, 24, ink);
-
-  fill_box(13, 12, 29, 27, white);
-  stroke_box(13, 12, 29, 27, streaming ? accent : ink, 2);
-  if (streaming) {
-    fill_box(17, 16, 25, 23, accent);
-  } else if (connected) {
-    fill_box(19, 18, 23, 21, positive);
-  }
+  fill_box(3, 5, 21, 20, main_col);
+  fill_box(5, 7, 19, 18, 0xFFFFFFFFu);
+  fill_box(13, 12, 29, 27, accent_col);
+  fill_box(15, 14, 27, 25, 0xFFFFFFFFu);
+  fill_box(19, 18, 23, 22, accent_col);
 
   ICONINFO ii{};
   ii.fIcon = TRUE;
-  ii.hbmMask = mask;
-  ii.hbmColor = color;
+  ii.hbmColor = color_bmp;
+  ii.hbmMask = mask_bmp;
   HICON icon = CreateIconIndirect(&ii);
-
-  DeleteObject(color);
-  DeleteObject(mask);
-  ReleaseDC(nullptr, screen);
-  return icon;
+  DeleteObject(color_bmp);
+  DeleteObject(mask_bmp);
+  return icon != nullptr ? icon : LoadIconW(nullptr, IDI_APPLICATION);
 }
 
 }  // namespace deskmate::windows::studio_ui

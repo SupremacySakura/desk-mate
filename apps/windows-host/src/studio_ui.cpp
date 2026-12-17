@@ -1,188 +1,85 @@
 #include "deskmate/windows/studio_ui.hpp"
-
-#ifndef _WIN32
-
-namespace deskmate::windows {
-
-int run_studio_ui(HostController&) { return 0; }
-
-}  // namespace deskmate::windows
-
-#else
-
 #include "studio_ui_internal.hpp"
+
+#ifdef _WIN32
 
 namespace deskmate::windows::studio_ui {
 
-int StudioWindowController::run() {
-  if (!res_.init_factories()) {
-    return 1;
-  }
-  init_fonts();
-  update_theme_from_system(false);
-  state_ = controller_.snapshot_ui_state();
-
-  HINSTANCE hinst = GetModuleHandleW(nullptr);
-  app_icon_big_ = static_cast<HICON>(LoadImageW(
-      hinst, MAKEINTRESOURCEW(IDI_DESKMATE_APP), IMAGE_ICON,
-      GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON),
-      LR_DEFAULTCOLOR));
-  app_icon_small_ = static_cast<HICON>(LoadImageW(
-      hinst, MAKEINTRESOURCEW(IDI_DESKMATE_APP), IMAGE_ICON,
-      GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON),
-      LR_DEFAULTCOLOR));
-  if (app_icon_big_ == nullptr) {
-    app_icon_big_ = create_tray_hicon(false, false);
-  }
-  if (app_icon_small_ == nullptr) {
-    app_icon_small_ = create_tray_hicon(false, false);
-  }
-
-  WNDCLASSEXW wc{};
-  wc.cbSize = sizeof(wc);
-  wc.style = CS_HREDRAW | CS_VREDRAW;
-  wc.lpfnWndProc = &StudioWindowController::main_wnd_proc;
-  wc.hInstance = hinst;
-  wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-  wc.hIcon = app_icon_big_;
-  wc.hIconSm = app_icon_small_;
-  wc.lpszClassName = L"DeskMateStudioMainWindow";
-  RegisterClassExW(&wc);
-
-  WNDCLASSEXW pwc{};
-  pwc.cbSize = sizeof(pwc);
-  pwc.style = CS_HREDRAW | CS_VREDRAW;
-  pwc.lpfnWndProc = &StudioWindowController::popover_wnd_proc;
-  pwc.hInstance = hinst;
-  pwc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-  pwc.lpszClassName = L"DeskMateStudioTrayPopover";
-  RegisterClassExW(&pwc);
-
-  const float scale = initial_dpi_scale();
-  RECT work{};
-  SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
-  const int avail_w =
-      std::max(720, static_cast<int>(work.right - work.left) - 24);
-  const int avail_h =
-      std::max(540, static_cast<int>(work.bottom - work.top) - 24);
-  const int win_w =
-      std::min(avail_w, static_cast<int>(std::lround(1060.0F * scale)));
-  const int win_h =
-      std::min(avail_h, static_cast<int>(std::lround(680.0F * scale)));
-  const int pos_x = work.left + ((work.right - work.left) - win_w) / 2;
-  const int pos_y = work.top + ((work.bottom - work.top) - win_h) / 2;
-
-  main_hwnd_ = CreateWindowExW(0, wc.lpszClassName, L"桌伴副屏",
-                               WS_OVERLAPPEDWINDOW, pos_x, pos_y, win_w, win_h,
-                               nullptr, nullptr, wc.hInstance, this);
-  if (main_hwnd_ == nullptr) {
-    return 1;
-  }
-  if (app_icon_big_ != nullptr) {
-    SendMessageW(main_hwnd_, WM_SETICON, ICON_BIG,
-                 reinterpret_cast<LPARAM>(app_icon_big_));
-  }
-  if (app_icon_small_ != nullptr) {
-    SendMessageW(main_hwnd_, WM_SETICON, ICON_SMALL,
-                 reinterpret_cast<LPARAM>(app_icon_small_));
-  }
-
-  const BOOL dark_mode = theme_.dark ? TRUE : FALSE;
-  DwmSetWindowAttribute(main_hwnd_, kDwmUseImmersiveDarkMode, &dark_mode,
-                        sizeof(dark_mode));
-  WTSRegisterSessionNotification(main_hwnd_, NOTIFY_FOR_THIS_SESSION);
-  clipboard_listener_added_ = (AddClipboardFormatListener(main_hwnd_) != FALSE);
-
-  DEV_BROADCAST_DEVICEINTERFACE_W dbdi{};
-  dbdi.dbcc_size = sizeof(dbdi);
-  dbdi.dbcc_devicetype = DBT_DEVTYP_DEVICEINTERFACE;
-  dbdi.dbcc_classguid = kUsbDeviceInterfaceGuid;
-  usb_notify_ = RegisterDeviceNotificationW(main_hwnd_, &dbdi,
-                                            DEVICE_NOTIFY_WINDOW_HANDLE);
-
-  popover_hwnd_ = CreateWindowExW(
-      WS_EX_TOOLWINDOW | WS_EX_TOPMOST, pwc.lpszClassName, L"桌伴副屏托盘",
-      WS_POPUP, 0, 0, static_cast<int>(std::lround(332.0F * scale)),
-      static_cast<int>(std::lround(420.0F * scale)), nullptr, nullptr,
-      pwc.hInstance, this);
-  if (popover_hwnd_ != nullptr) {
-    const DWORD round_pref = kDwmCornerRound;
-    DwmSetWindowAttribute(popover_hwnd_, kDwmWindowCornerPreference,
-                          &round_pref, sizeof(round_pref));
-  }
-
-  install_tray_icon();
-  ShowWindow(main_hwnd_, SW_SHOWNORMAL);
-  UpdateWindow(main_hwnd_);
-  SetTimer(main_hwnd_, kTimerRefreshId, 250, nullptr);
-
-  MSG msg{};
-  while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
-    if (rename_edit_ != nullptr && msg.hwnd == rename_edit_ &&
-        msg.message == WM_KEYDOWN) {
-      if (msg.wParam == VK_RETURN) {
-        commit_rename();
-        continue;
-      }
-      if (msg.wParam == VK_ESCAPE) {
-        cancel_rename();
-        continue;
-      }
-    }
-    if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE &&
-        open_device_menu_.has_value()) {
-      close_device_dropdown();
-      continue;
-    }
-    if (msg.message == WM_KEYDOWN && msg.wParam == 'Q' &&
-        (GetKeyState(VK_CONTROL) & 0x8000) != 0) {
-      request_quit();
-      continue;
-    }
-    TranslateMessage(&msg);
-    DispatchMessageW(&msg);
-  }
-  return static_cast<int>(msg.wParam);
-}
-
 void StudioWindowController::update_theme_from_system(bool apply_dwm) {
-  const bool is_dark = detect_windows_dark_theme();
-  theme_ = is_dark ? dark_palette() : light_palette();
-  if (apply_dwm && main_hwnd_ != nullptr) {
-    const BOOL dark_mode = theme_.dark ? TRUE : FALSE;
-    DwmSetWindowAttribute(main_hwnd_, kDwmUseImmersiveDarkMode, &dark_mode,
-                          sizeof(dark_mode));
+  const bool sys_dark = detect_windows_dark_theme();
+  const OinkThemePalette model = resolve_oink_theme(
+      state_.ui_theme_mode, sys_dark, state_.ui_accent_preset,
+      state_.ui_accent_custom_hex);
+  theme_ = build_theme_palette(model);
+  if (apply_dwm) {
+    const BOOL dark_attr = theme_.dark ? TRUE : FALSE;
+    if (main_hwnd_ != nullptr) {
+      DwmSetWindowAttribute(main_hwnd_, kDwmUseImmersiveDarkMode, &dark_attr,
+                            sizeof(dark_attr));
+    }
+    if (popover_hwnd_ != nullptr) {
+      DwmSetWindowAttribute(popover_hwnd_, kDwmUseImmersiveDarkMode, &dark_attr,
+                            sizeof(dark_attr));
+    }
+  }
+  if (perf_window_ != nullptr) {
+    perf_window_->update_theme(theme_);
   }
 }
 
 void StudioWindowController::init_fonts() {
-  f_mono_9_ = res_.make_format(10.0F, true, true);
-  f_mono_10_ = res_.make_format(11.0F, true, false);
-  f_mono_11_ = res_.make_format(11.5F, true, false);
+  f_mono_9_ = res_.make_format(9.5F, true);
+  f_mono_10_ = res_.make_format(10.5F, true);
+  f_mono_11_ = res_.make_format(11.5F, true);
   f_mono_11_b_ = res_.make_format(11.5F, true, true);
   f_mono_20_ = res_.make_format(20.0F, true, true);
-  f_ui_10_ = res_.make_format(10.5F, false, false);
+  f_mono_24_b_ = res_.make_format(24.0F, true, true);
+  f_ui_10_ = res_.make_format(10.5F);
   f_ui_10_b_ = res_.make_format(10.5F, false, true);
-  f_ui_11_ = res_.make_format(11.5F, false, false);
+  f_ui_11_ = res_.make_format(11.5F);
   f_ui_11_b_ = res_.make_format(11.5F, false, true);
-  f_ui_12_ = res_.make_format(12.5F, false, false);
+  f_ui_12_ = res_.make_format(12.5F);
   f_ui_12_b_ = res_.make_format(12.5F, false, true);
   f_ui_14_b_ = res_.make_format(14.5F, false, true);
-  f_ui_20_l_ = res_.make_format(17.5F, false, true);
+  f_ui_20_l_ = res_.make_format(19.0F, false, true);
 }
 
 float StudioWindowController::initial_dpi_scale() const {
-  const UINT dpi = GetDpiForSystem();
-  return static_cast<float>(dpi > 0 ? dpi : 96U) / 96.0F;
+  HDC hdc = GetDC(nullptr);
+  const int dpi = hdc != nullptr ? GetDeviceCaps(hdc, LOGPIXELSX) : 96;
+  if (hdc != nullptr) {
+    ReleaseDC(nullptr, hdc);
+  }
+  return dpi > 0 ? static_cast<float>(dpi) / 96.0F : 1.0F;
 }
 
 float StudioWindowController::dpi_scale(HWND hwnd) const {
-  const UINT dpi = GetDpiForWindow(hwnd);
-  return static_cast<float>(dpi > 0 ? dpi : 96U) / 96.0F;
+  if (hwnd != nullptr) {
+    if (const UINT dpi = GetDpiForWindow(hwnd); dpi > 0) {
+      return static_cast<float>(dpi) / 96.0F;
+    }
+  }
+  return initial_dpi_scale();
 }
 
 void StudioWindowController::cleanup() {
+  if (clipboard_listener_added_ && main_hwnd_ != nullptr) {
+    RemoveClipboardFormatListener(main_hwnd_);
+    clipboard_listener_added_ = false;
+  }
+  if (usb_notify_ != nullptr) {
+    UnregisterDeviceNotification(usb_notify_);
+    usb_notify_ = nullptr;
+  }
   remove_tray_icon();
+  if (popup_menu_ != nullptr) {
+    popup_menu_->close();
+    popup_menu_.reset();
+  }
+  if (perf_window_ != nullptr) {
+    perf_window_->destroy();
+    perf_window_.reset();
+  }
   if (tray_hicon_ != nullptr) {
     DestroyIcon(tray_hicon_);
     tray_hicon_ = nullptr;
@@ -195,25 +92,23 @@ void StudioWindowController::cleanup() {
     DestroyIcon(app_icon_small_);
     app_icon_small_ = nullptr;
   }
-  if (usb_notify_ != nullptr) {
-    UnregisterDeviceNotification(usb_notify_);
-    usb_notify_ = nullptr;
+  if (popover_hwnd_ != nullptr) {
+    DestroyWindow(popover_hwnd_);
+    popover_hwnd_ = nullptr;
   }
   if (main_hwnd_ != nullptr) {
-    if (clipboard_listener_added_) {
-      RemoveClipboardFormatListener(main_hwnd_);
-      clipboard_listener_added_ = false;
-    }
     WTSUnRegisterSessionNotification(main_hwnd_);
+    DestroyWindow(main_hwnd_);
+    main_hwnd_ = nullptr;
   }
-  main_brush_.Reset();
   main_rt_.Reset();
-  pop_brush_.Reset();
+  main_brush_.Reset();
   pop_rt_.Reset();
+  pop_brush_.Reset();
 }
 
 void StudioWindowController::install_tray_icon() {
-  if (tray_added_) {
+  if (main_hwnd_ == nullptr || tray_added_) {
     return;
   }
   tray_hicon_ = create_tray_hicon(false, false);
@@ -224,42 +119,47 @@ void StudioWindowController::install_tray_icon() {
   nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
   nid.uCallbackMessage = kMsgTrayIcon;
   nid.hIcon = tray_hicon_;
-  wcsncpy_s(nid.szTip, L"桌伴副屏", _TRUNCATE);
-  tray_added_ = (Shell_NotifyIconW(NIM_ADD, &nid) != FALSE);
+  wcsncpy(nid.szTip, L"桌伴副屏 · DeskMate", ARRAYSIZE(nid.szTip) - 1);
+  if (Shell_NotifyIconW(NIM_ADD, &nid) != FALSE) {
+    tray_added_ = true;
+  }
 }
 
 void StudioWindowController::update_tray_icon() {
-  const bool streaming =
-      state_.badge == "会话已建立" ||
-      state_.badge.find("运行中") != std::string::npos || state_.live_fps > 0;
-  const bool connected = state_.linked;
-  if (!tray_added_ ||
-      (connected == last_tray_linked_ && streaming == last_tray_streaming_)) {
+  if (!tray_added_ || main_hwnd_ == nullptr) {
     return;
   }
-  last_tray_linked_ = connected;
+  bool streaming = false;
+  for (const auto& s : state_.active_sessions) {
+    if (s.streaming) {
+      streaming = true;
+      break;
+    }
+  }
+  if (state_.linked == last_tray_linked_ && streaming == last_tray_streaming_) {
+    return;
+  }
+  last_tray_linked_ = state_.linked;
   last_tray_streaming_ = streaming;
-  HICON next = create_tray_hicon(connected, streaming);
-  if (next == nullptr) {
-    return;
-  }
+  HICON next_icon = create_tray_hicon(state_.linked, streaming);
   NOTIFYICONDATAW nid{};
   nid.cbSize = sizeof(nid);
   nid.hWnd = main_hwnd_;
   nid.uID = 1;
   nid.uFlags = NIF_ICON | NIF_TIP;
-  nid.hIcon = next;
-  const std::wstring tip = utf8_to_wide("桌伴副屏 · " + state_.badge);
-  wcsncpy_s(nid.szTip, tip.c_str(), _TRUNCATE);
+  nid.hIcon = next_icon;
+  const std::wstring tip =
+      utf8_to_wide("桌伴副屏 · " + state_.badge);
+  wcsncpy(nid.szTip, tip.c_str(), ARRAYSIZE(nid.szTip) - 1);
   Shell_NotifyIconW(NIM_MODIFY, &nid);
   if (tray_hicon_ != nullptr) {
     DestroyIcon(tray_hicon_);
   }
-  tray_hicon_ = next;
+  tray_hicon_ = next_icon;
 }
 
 void StudioWindowController::remove_tray_icon() {
-  if (!tray_added_) {
+  if (!tray_added_ || main_hwnd_ == nullptr) {
     return;
   }
   NOTIFYICONDATAW nid{};
@@ -274,9 +174,24 @@ void StudioWindowController::show_main_window() {
   if (main_hwnd_ == nullptr) {
     return;
   }
-  ShowWindow(main_hwnd_, SW_SHOWNORMAL);
+  if (IsIconic(main_hwnd_)) {
+    ShowWindow(main_hwnd_, SW_RESTORE);
+  } else {
+    ShowWindow(main_hwnd_, SW_SHOW);
+  }
   SetForegroundWindow(main_hwnd_);
   update_refresh_timer();
+  refresh_now();
+}
+
+void StudioWindowController::toggle_perf_window() {
+  if (perf_window_ == nullptr) {
+    perf_window_ = std::make_unique<StudioPerfWindow>(controller_, res_);
+  }
+  perf_window_->toggle(main_hwnd_, theme_);
+  if (main_hwnd_ != nullptr) {
+    InvalidateRect(main_hwnd_, nullptr, FALSE);
+  }
 }
 
 void StudioWindowController::update_refresh_timer() {
@@ -284,138 +199,643 @@ void StudioWindowController::update_refresh_timer() {
     return;
   }
   const bool visible =
-      IsWindowVisible(main_hwnd_) ||
-      (popover_hwnd_ != nullptr && IsWindowVisible(popover_hwnd_));
-  SetTimer(main_hwnd_, kTimerRefreshId, visible ? 250U : 1000U, nullptr);
+      (IsWindowVisible(main_hwnd_) != FALSE && !IsIconic(main_hwnd_)) ||
+      (popover_hwnd_ != nullptr && IsWindowVisible(popover_hwnd_) != FALSE);
+  SetTimer(main_hwnd_, kTimerRefreshId, visible ? 250 : 1200, nullptr);
 }
 
 void StudioWindowController::show_tray_context_menu() {
-  HMENU menu = CreatePopupMenu();
-  if (menu == nullptr) {
-    return;
+  if (popup_menu_ == nullptr) {
+    popup_menu_ = std::make_unique<StudioPopupMenu>(res_);
   }
-  AppendMenuW(menu, MF_STRING, kCmdTrayShow, L"打开主窗口");
-  AppendMenuW(menu, MF_STRING, kCmdTrayToggleService,
-              state_.service_running ? L"停止串流服务" : L"启动串流服务");
-  AppendMenuW(menu, MF_STRING, kCmdTrayCopyStatus, L"复制诊断状态");
-  AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-  AppendMenuW(menu, MF_STRING, kCmdTrayQuit, L"退出桌伴副屏");
-
   POINT pt{};
   GetCursorPos(&pt);
-  SetForegroundWindow(main_hwnd_);
-  const UINT cmd = TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x,
-                                    pt.y, main_hwnd_, nullptr);
-  DestroyMenu(menu);
-  switch (cmd) {
-    case kCmdTrayShow:
-      show_main_window();
+  std::vector<PopupMenuItem> items;
+  items.push_back(PopupMenuItem{
+      PopupMenuItem::Kind::Action,
+      "打开主窗口",
+      {},
+      false,
+      false,
+      true,
+      {},
+      [this]() { show_main_window(); },
+  });
+  const bool perf_open = perf_window_ != nullptr && perf_window_->is_visible();
+  items.push_back(PopupMenuItem{
+      PopupMenuItem::Kind::Action,
+      perf_open ? "隐藏性能监测窗" : "弹出性能监测窗",
+      {},
+      perf_open,
+      false,
+      true,
+      {},
+      [this]() { toggle_perf_window(); },
+      "pulse",
+  });
+  items.push_back(PopupMenuItem{
+      PopupMenuItem::Kind::Action,
+      state_.service_running ? "停止后台服务" : "启动后台服务",
+      {},
+      false,
+      false,
+      true,
+      {},
+      [this]() {
+        controller_.set_service_running(!state_.service_running);
+        refresh_now();
+      },
+      "power",
+  });
+  items.push_back(PopupMenuItem{
+      PopupMenuItem::Kind::Action,
+      "复制完整诊断",
+      {},
+      false,
+      false,
+      true,
+      {},
+      [this]() { copy_diagnostic(); },
+  });
+  items.push_back(PopupMenuItem{PopupMenuItem::Kind::Separator});
+  items.push_back(PopupMenuItem{
+      PopupMenuItem::Kind::Action,
+      "退出桌伴副屏",
+      {},
+      false,
+      true,
+      true,
+      {},
+      [this]() { request_quit(); },
+  });
+  popup_menu_->show(main_hwnd_, pt.x, pt.y, 200.0F, theme_, std::move(items),
+                    f_ui_11_.Get(), f_ui_11_b_.Get(), f_ui_12_.Get(),
+                    f_ui_12_b_.Get(), f_mono_10_.Get());
+}
+
+void StudioWindowController::show_touch_mode_menu(HWND anchor_hwnd, float dip_x,
+                                                  float dip_y) {
+  if (popup_menu_ == nullptr) {
+    popup_menu_ = std::make_unique<StudioPopupMenu>(res_);
+  }
+  const float scale = dpi_scale(anchor_hwnd);
+  POINT pt{static_cast<LONG>(std::lround(dip_x * scale)),
+           static_cast<LONG>(std::lround(dip_y * scale))};
+  ClientToScreen(anchor_hwnd, &pt);
+
+  const std::pair<TouchInputMode, std::string> modes[] = {
+      {TouchInputMode::CompatibleGestures, "兼容触控与手势"},
+      {TouchInputMode::NativeTouch, "原生多点触控"},
+      {TouchInputMode::VirtualTrackpad, "触控板模式"},
+      {TouchInputMode::GameTouch, "触屏游戏模式"},
+  };
+  std::vector<PopupMenuItem> items;
+  for (const auto& [m, label] : modes) {
+    items.push_back(PopupMenuItem{
+        PopupMenuItem::Kind::Action,
+        label,
+        {},
+        state_.touch_input_mode == m,
+        false,
+        true,
+        {},
+        [this, m]() {
+          controller_.set_touch_input_mode(m);
+          refresh_now();
+        },
+    });
+  }
+  popup_menu_->show(anchor_hwnd, pt.x, pt.y, 210.0F, theme_, std::move(items),
+                    f_ui_11_.Get(), f_ui_11_b_.Get(), f_ui_12_.Get(),
+                    f_ui_12_b_.Get(), f_mono_10_.Get());
+}
+
+void StudioWindowController::show_multi_finger_menu(HWND anchor_hwnd,
+                                                    float dip_x, float dip_y) {
+  if (popup_menu_ == nullptr) {
+    popup_menu_ = std::make_unique<StudioPopupMenu>(res_);
+  }
+  const float scale = dpi_scale(anchor_hwnd);
+  POINT pt{static_cast<LONG>(std::lround(dip_x * scale)),
+           static_cast<LONG>(std::lround(dip_y * scale))};
+  ClientToScreen(anchor_hwnd, &pt);
+
+  const MultiFingerGestureMode modes[] = {
+      MultiFingerGestureMode::ThreeOrFourFingers,
+      MultiFingerGestureMode::ThreeFingers,
+      MultiFingerGestureMode::FourFingers,
+  };
+  std::vector<PopupMenuItem> items;
+  for (const auto m : modes) {
+    items.push_back(PopupMenuItem{
+        PopupMenuItem::Kind::Action,
+        multi_finger_gesture_mode_label(m),
+        {},
+        state_.multi_finger_gesture_mode == m,
+        false,
+        true,
+        {},
+        [this, m]() {
+          controller_.set_multi_finger_gesture_mode(m);
+          refresh_now();
+        },
+    });
+  }
+  popup_menu_->show(anchor_hwnd, pt.x, pt.y, 200.0F, theme_, std::move(items),
+                    f_ui_11_.Get(), f_ui_11_b_.Get(), f_ui_12_.Get(),
+                    f_ui_12_b_.Get(), f_mono_10_.Get());
+}
+
+DeviceMenuState StudioWindowController::build_device_menu_state(
+    const std::string& device_id, std::uint64_t link_id) const {
+  DeviceMenuState dm;
+  dm.device_id = device_id;
+  dm.active_link_id = link_id;
+  dm.channel_badge = "离线";
+
+  for (const auto& pd : state_.paired_devices) {
+    if (pd.id == device_id) {
+      dm.display_name = pd.display_name();
+      dm.platform = pd.resolved_platform();
+      dm.allowed = pd.allowed;
+      dm.manual_connect_only = pd.manual_connect_only;
+      dm.preferred_position = pd.preferred_position;
+      dm.scale_preset = pd.scale_preset;
+      dm.scale_percent = pd.scale_percent;
+      dm.mirror_source_device_name = pd.mirror_source_device_name;
       break;
-    case kCmdTrayToggleService:
-      controller_.set_service_running(!state_.service_running);
-      refresh_now();
+    }
+  }
+  for (const auto& sv : state_.active_sessions) {
+    if ((link_id != 0 && sv.link_id == link_id) ||
+        (!device_id.empty() && sv.device_id == device_id)) {
+      dm.active_link_id = sv.link_id;
+      dm.device_id = sv.device_id;
+      dm.display_name = sv.device_name;
+      if (sv.platform != deskmate::protocol::ClientPlatform::Unknown) {
+        dm.platform = sv.platform;
+      }
+      if (sv.is_lan && sv.lan_rtt_us > 0) {
+        const int rtt_ms = static_cast<int>(
+            std::lround(static_cast<double>(sv.lan_rtt_us) / 1000.0));
+        dm.channel_badge = std::to_string(std::max(1, rtt_ms)) + "ms";
+      } else {
+        dm.channel_badge = sv.transport_label;
+      }
+      dm.preferred_position = sv.position;
+      dm.work_mode = sv.work_mode;
+      dm.scale_preset = sv.scale_preset;
+      dm.scale_percent = sv.scale_percent;
+      dm.current_dpi_scale_percent = sv.current_dpi_scale_percent;
+      dm.available_dpi_scale_percents = sv.available_dpi_scale_percents;
+      dm.mirror_source_device_name = sv.mirror_source_device_name;
+      dm.quality_preset = sv.quality_preset;
+      dm.max_bitrate_mbps = sv.max_bitrate_mbps;
       break;
-    case kCmdTrayCopyStatus:
-      copy_diagnostic();
-      break;
-    case kCmdTrayQuit:
-      request_quit();
-      break;
-    default:
-      break;
+    }
+  }
+  dm.audio_routed =
+      !dm.device_id.empty() &&
+      state_.audio_target_device_ids.count(dm.device_id) != 0;
+  dm.can_reconnect =
+      dm.active_link_id == 0 &&
+      (state_.manually_disconnected_device_ids.count(dm.device_id) != 0 ||
+       state_.passively_disconnected_device_ids.count(dm.device_id) != 0 ||
+       state_.online_device_ids.count(dm.device_id) != 0);
+  if (dm.display_name.empty()) {
+    dm.display_name = dm.device_id;
+  }
+  return dm;
+}
+
+void StudioWindowController::show_device_context_menu(const DeviceMenuState& dm,
+                                                      float dip_x,
+                                                      float dip_y) {
+  if (popup_menu_ == nullptr) {
+    popup_menu_ = std::make_unique<StudioPopupMenu>(res_);
+  }
+  const float scale = dpi_scale(main_hwnd_);
+  POINT pt{static_cast<LONG>(std::lround(dip_x * scale)),
+           static_cast<LONG>(std::lround(dip_y * scale))};
+  ClientToScreen(main_hwnd_, &pt);
+
+  const std::uint64_t lid = dm.active_link_id;
+  const std::string did = dm.device_id;
+
+  std::vector<PopupMenuItem> items;
+  {
+    PopupMenuItem hdr;
+    hdr.kind = PopupMenuItem::Kind::Header;
+    hdr.label = dm.display_name;
+    hdr.badge_or_hint = dm.channel_badge;
+    hdr.header_platform = dm.platform;
+    hdr.header_active = (lid != 0);
+    items.push_back(std::move(hdr));
+  }
+  items.push_back(PopupMenuItem{PopupMenuItem::Kind::Separator});
+
+  if (lid != 0) {
+    // Mode segmenter: 扩展 | 镜像 | 键鼠 | 数位板
+    items.push_back(PopupMenuItem{
+        PopupMenuItem::Kind::Segmented,
+        "显示模式",
+        {},
+        false,
+        false,
+        false,
+        {
+            {"扩展", dm.work_mode == deskmate::protocol::WorkMode::ExtendedDisplay,
+             [this, lid]() {
+               controller_.set_link_work_mode(
+                   lid, deskmate::protocol::WorkMode::ExtendedDisplay);
+               refresh_now();
+             }},
+            {"镜像", dm.work_mode == deskmate::protocol::WorkMode::MirrorDisplay,
+             [this, lid]() {
+               controller_.set_link_work_mode(
+                   lid, deskmate::protocol::WorkMode::MirrorDisplay);
+               refresh_now();
+             }},
+            {"键鼠", dm.work_mode == deskmate::protocol::WorkMode::KeyboardTrackpad,
+             [this, lid]() {
+               controller_.set_link_work_mode(
+                   lid, deskmate::protocol::WorkMode::KeyboardTrackpad);
+               refresh_now();
+             }},
+            {"数位板", dm.work_mode == deskmate::protocol::WorkMode::DrawingTablet,
+             [this, lid]() {
+               controller_.set_link_work_mode(
+                   lid, deskmate::protocol::WorkMode::DrawingTablet);
+               refresh_now();
+             }},
+        },
+    });
+
+    // Position segmenter: 左 | 右 | 上 | 下
+    const DisplayPosition cur_pos =
+        dm.preferred_position.value_or(state_.position);
+    items.push_back(PopupMenuItem{
+        PopupMenuItem::Kind::Segmented,
+        "方位",
+        {},
+        false,
+        false,
+        false,
+        {
+            {"左", cur_pos == DisplayPosition::Left,
+             [this, lid]() {
+               controller_.set_link_position(lid, DisplayPosition::Left);
+               refresh_now();
+             }},
+            {"右", cur_pos == DisplayPosition::Right,
+             [this, lid]() {
+               controller_.set_link_position(lid, DisplayPosition::Right);
+               refresh_now();
+             }},
+            {"上", cur_pos == DisplayPosition::Top,
+             [this, lid]() {
+               controller_.set_link_position(lid, DisplayPosition::Top);
+               refresh_now();
+             }},
+            {"下", cur_pos == DisplayPosition::Bottom,
+             [this, lid]() {
+               controller_.set_link_position(lid, DisplayPosition::Bottom);
+               refresh_now();
+             }},
+        },
+    });
+
+    // Audio segmenter: 本地 | 副屏
+    items.push_back(PopupMenuItem{
+        PopupMenuItem::Kind::Segmented,
+        "音频",
+        {},
+        false,
+        false,
+        false,
+        {
+            {"本地", !dm.audio_routed,
+             [this, did]() {
+               controller_.set_audio_device_enabled(did, false);
+               refresh_now();
+             }},
+            {"副屏", dm.audio_routed,
+             [this, did]() {
+               controller_.set_audio_device_enabled(did, true);
+               refresh_now();
+             }},
+        },
+    });
+
+    // Quality segmenter: 标准 | 文字
+    items.push_back(PopupMenuItem{
+        PopupMenuItem::Kind::Segmented,
+        "画质",
+        {},
+        false,
+        false,
+        false,
+        {
+            {"标准",
+             dm.quality_preset == deskmate::protocol::StreamQualityPreset::Standard,
+             [this, lid]() {
+               controller_.set_link_quality_preset(
+                   lid, deskmate::protocol::StreamQualityPreset::Standard);
+               refresh_now();
+             }},
+            {"文字",
+             dm.quality_preset == deskmate::protocol::StreamQualityPreset::TextSharp,
+             [this, lid]() {
+               controller_.set_link_quality_preset(
+                   lid, deskmate::protocol::StreamQualityPreset::TextSharp);
+               refresh_now();
+             }},
+        },
+    });
+
+    if (dm.work_mode == deskmate::protocol::WorkMode::ExtendedDisplay) {
+      items.push_back(PopupMenuItem{
+          PopupMenuItem::Kind::Segmented,
+          "缩放",
+          {},
+          false,
+          false,
+          false,
+          {
+              {"自动", dm.scale_percent == 0,
+               [this, lid]() {
+                 controller_.set_link_scale_percent(lid, 0);
+                 refresh_now();
+               }},
+              {"100%", dm.scale_percent == 100,
+               [this, lid]() {
+                 controller_.set_link_scale_percent(lid, 100);
+                 refresh_now();
+               }},
+              {"125%", dm.scale_percent == 125,
+               [this, lid]() {
+                 controller_.set_link_scale_percent(lid, 125);
+                 refresh_now();
+               }},
+              {"150%", dm.scale_percent == 150,
+               [this, lid]() {
+                 controller_.set_link_scale_percent(lid, 150);
+                 refresh_now();
+               }},
+          },
+      });
+    } else if (dm.work_mode == deskmate::protocol::WorkMode::MirrorDisplay &&
+               state_.physical_displays.size() > 1) {
+      std::vector<PopupSegmentOption> srcs;
+      for (std::size_t i = 0;
+           i < std::min<std::size_t>(3, state_.physical_displays.size()); ++i) {
+        const auto& pd = state_.physical_displays[i];
+        const bool sel = (dm.mirror_source_device_name == pd.name) ||
+                         (dm.mirror_source_device_name.empty() && pd.primary);
+        const std::string name_copy = pd.name;
+        srcs.push_back(PopupSegmentOption{
+            pd.primary ? "主屏" : ("屏 " + std::to_string(i + 1)),
+            sel,
+            [this, lid, name_copy]() {
+              controller_.set_link_mirror_source(lid, name_copy);
+              refresh_now();
+            },
+        });
+      }
+      items.push_back(PopupMenuItem{
+          PopupMenuItem::Kind::Segmented,
+          "镜像源",
+          {},
+          false,
+          false,
+          false,
+          std::move(srcs),
+      });
+    }
+
+    items.push_back(PopupMenuItem{PopupMenuItem::Kind::Separator});
+  }
+
+  items.push_back(PopupMenuItem{
+      PopupMenuItem::Kind::Action,
+      "独立性能监测窗",
+      (perf_window_ != nullptr && perf_window_->is_visible()) ? "已开启" : "",
+      false,
+      false,
+      true,
+      {},
+      [this]() { toggle_perf_window(); },
+      "pulse",
+  });
+
+  if (!did.empty()) {
+    const std::string name_init = dm.display_name;
+    items.push_back(PopupMenuItem{
+        PopupMenuItem::Kind::Action,
+        "重命名",
+        {},
+        false,
+        false,
+        true,
+        {},
+        [this, did, name_init]() { begin_rename(did, name_init); },
+        "edit",
+    });
+  }
+
+  if (lid != 0) {
+    items.push_back(PopupMenuItem{
+        PopupMenuItem::Kind::Action,
+        "断开连接",
+        {},
+        false,
+        false,
+        true,
+        {},
+        [this, lid]() {
+          controller_.disconnect_link(lid);
+          refresh_now();
+        },
+        "bolt_slash",
+    });
+  } else if (dm.can_reconnect && !did.empty()) {
+    items.push_back(PopupMenuItem{
+        PopupMenuItem::Kind::Action,
+        "重新连接",
+        {},
+        false,
+        false,
+        true,
+        {},
+        [this, did]() {
+          controller_.reconnect_device(did);
+          refresh_now();
+        },
+        "reconnect",
+    });
+  }
+
+  if (!did.empty()) {
+    const bool currently_allowed = dm.allowed;
+    items.push_back(PopupMenuItem{
+        PopupMenuItem::Kind::Action,
+        currently_allowed ? "屏蔽此设备" : "允许此设备",
+        {},
+        false,
+        false,
+        true,
+        {},
+        [this, did, currently_allowed]() {
+          controller_.set_device_allowed(did, !currently_allowed);
+          refresh_now();
+        },
+        currently_allowed ? "nosign" : "check_circle",
+    });
+    items.push_back(PopupMenuItem{
+        PopupMenuItem::Kind::Action,
+        "移除记录",
+        {},
+        false,
+        true,
+        true,
+        {},
+        [this, did]() {
+          controller_.remove_device(did);
+          refresh_now();
+        },
+        "trash",
+    });
+  }
+
+  popup_menu_->show(main_hwnd_, pt.x, pt.y, 224.0F, theme_, std::move(items),
+                    f_ui_11_.Get(), f_ui_11_b_.Get(), f_ui_12_.Get(),
+                    f_ui_12_b_.Get(), f_mono_10_.Get());
+}
+
+void StudioWindowController::deactivate_all_inputs(D2DTextInput* except) {
+  if (&rename_input_ != except && rename_input_.active) {
+    commit_rename();
+  }
+  if (&settings_search_input_ != except && settings_search_input_.active) {
+    settings_search_input_.active = false;
+  }
+  if (&custom_hex_input_ != except && custom_hex_input_.active) {
+    custom_hex_input_.commit();
+  }
+  if (&mirror_input_ != except && mirror_input_.active) {
+    mirror_input_.commit();
   }
 }
 
+D2DTextInput* StudioWindowController::active_text_input() {
+  if (rename_input_.active) return &rename_input_;
+  if (settings_search_input_.active) return &settings_search_input_;
+  if (custom_hex_input_.active) return &custom_hex_input_;
+  if (mirror_input_.active) return &mirror_input_;
+  return nullptr;
+}
+
+void StudioWindowController::reset_caret_blink() {
+  if (auto* inp = active_text_input(); inp != nullptr) {
+    inp->caret_visible = true;
+    if (main_hwnd_ != nullptr) {
+      SetTimer(main_hwnd_, kTimerCaretId, 530, nullptr);
+    }
+  } else if (main_hwnd_ != nullptr) {
+    KillTimer(main_hwnd_, kTimerCaretId);
+  }
+}
+
+void StudioWindowController::begin_rename(const std::string& id,
+                                          const std::string& initial) {
+  deactivate_all_inputs(&rename_input_);
+  renaming_device_id_ = id;
+  if (sidebar_collapsed_) {
+    sidebar_collapsed_ = false;
+    controller_.set_ui_sidebar_collapsed(false);
+  }
+  rename_input_.on_commit = [this](const std::string& val) {
+    if (!renaming_device_id_.empty()) {
+      controller_.rename_device(renaming_device_id_, val);
+    }
+    renaming_device_id_.clear();
+    refresh_now();
+  };
+  rename_input_.on_cancel = [this]() {
+    renaming_device_id_.clear();
+    if (main_hwnd_ != nullptr) {
+      InvalidateRect(main_hwnd_, nullptr, FALSE);
+    }
+  };
+  rename_input_.begin(initial, true);
+  reset_caret_blink();
+  if (main_hwnd_ != nullptr) {
+    SetFocus(main_hwnd_);
+    InvalidateRect(main_hwnd_, nullptr, FALSE);
+  }
+}
+
+void StudioWindowController::commit_rename() {
+  if (rename_input_.active) {
+    rename_input_.commit();
+  }
+  renaming_device_id_.clear();
+  reset_caret_blink();
+}
+
+void StudioWindowController::cancel_rename() {
+  if (rename_input_.active) {
+    rename_input_.cancel();
+  }
+  renaming_device_id_.clear();
+  reset_caret_blink();
+}
+
 void StudioWindowController::reset_topology_interaction() {
-  topo_drag_candidate_id_ = 0;
-  topo_drag_group_ids_.clear();
   topo_dragging_ = false;
   topo_dragging_group_ = false;
+  topo_swap_preview_ = false;
+  topo_drag_candidate_id_ = 0;
+  topo_drag_group_ids_.clear();
+  topo_drag_start_.clear();
   topo_preview_.clear();
   topo_guides_.clear();
-  topo_swap_preview_ = false;
-  topo_canvas_rect_ = D2D1::RectF(0.0F, 0.0F, 0.0F, 0.0F);
-  topo_refresh_btn_rect_ = D2D1::RectF(0.0F, 0.0F, 0.0F, 0.0F);
-  topo_group_box_valid_ = false;
-  topo_tile_rects_.clear();
-  main_over_tile_ = false;
 }
 
 void StudioWindowController::copy_diagnostic() {
   copy_to_clipboard(main_hwnd_, controller_.diagnostic_text());
   copied_feedback_ = true;
-  SetTimer(main_hwnd_, kTimerCopyResetId, 1800, nullptr);
-  InvalidateRect(main_hwnd_, nullptr, FALSE);
+  if (main_hwnd_ != nullptr) {
+    SetTimer(main_hwnd_, kTimerCopyResetId, 1800, nullptr);
+    InvalidateRect(main_hwnd_, nullptr, FALSE);
+  }
 }
 
 void StudioWindowController::handle_clipboard_update() {
   if (!controller_.should_capture_local_clipboard()) {
     return;
   }
-  if (IsClipboardFormatAvailable(CF_UNICODETEXT) == FALSE) {
+  const std::wstring wide = read_clipboard_text(main_hwnd_);
+  if (wide.empty()) {
     return;
   }
-  bool opened = false;
-  for (int attempt = 0; attempt < 5; ++attempt) {
-    if (OpenClipboard(main_hwnd_) != FALSE) {
-      opened = true;
-      break;
-    }
-    Sleep(10);
-  }
-  if (!opened) {
-    return;
-  }
-  std::wstring wide;
-  bool too_large = false;
-  HANDLE hdata = GetClipboardData(CF_UNICODETEXT);
-  if (hdata != nullptr) {
-    const SIZE_T block_bytes = GlobalSize(hdata);
-    const std::size_t max_wchars = block_bytes / sizeof(wchar_t);
-    if (max_wchars > 0U) {
-      const auto* ptr = static_cast<const wchar_t*>(GlobalLock(hdata));
-      if (ptr != nullptr) {
-        // Bounded scan up to GlobalSize/sizeof(wchar_t) (guards non-NUL
-        // blocks) and kClipboardMaxUtf8Bytes + 1 (every non-NUL wchar_t yields
-        // >= 1 UTF-8 byte, avoiding multi-MB UI-thread copies/conversions).
-        const std::size_t scan_limit = std::min<std::size_t>(
-            max_wchars, deskmate::protocol::kClipboardMaxUtf8Bytes + 1U);
-        const std::size_t wlen = ::wcsnlen(ptr, scan_limit);
-        if (wlen > deskmate::protocol::kClipboardMaxUtf8Bytes) {
-          too_large = true;
-        } else if (wlen > 0U) {
-          wide.assign(ptr, wlen);
-        }
-        GlobalUnlock(hdata);
-      }
-    }
-  }
-  CloseClipboard();
-  if (too_large) {
+  const std::string utf8 = wide_to_utf8(wide);
+  if (utf8.size() > deskmate::protocol::kClipboardMaxUtf8Bytes) {
     controller_.notify_clipboard_too_large();
-    refresh_now();
     return;
   }
-  if (!wide.empty()) {
-    controller_.on_local_clipboard_text(wide_to_utf8(wide));
-    refresh_now();
-  }
+  controller_.on_local_clipboard_text(utf8);
 }
 
 void StudioWindowController::sync_clipboard_toast_state() {
-  if (state_.clipboard_toast_seq == last_clipboard_toast_seq_) {
-    return;
-  }
-  last_clipboard_toast_seq_ = state_.clipboard_toast_seq;
-  const bool visible = main_hwnd_ != nullptr &&
-                       IsWindowVisible(main_hwnd_) != FALSE &&
-                       IsIconic(main_hwnd_) == FALSE;
-  if (visible && !state_.clipboard_toast_text.empty()) {
+  if (state_.clipboard_toast_seq != 0 &&
+      state_.clipboard_toast_seq != last_clipboard_toast_seq_) {
+    last_clipboard_toast_seq_ = state_.clipboard_toast_seq;
     active_clipboard_toast_text_ = state_.clipboard_toast_text;
     active_clipboard_toast_warning_ = state_.clipboard_toast_warning;
-    SetTimer(main_hwnd_, kTimerClipboardToastId, 1500, nullptr);
-  } else {
-    active_clipboard_toast_text_.clear();
+    if (main_hwnd_ != nullptr) {
+      SetTimer(main_hwnd_, kTimerClipboardToastId, 2600, nullptr);
+    }
   }
 }
 
@@ -424,386 +844,388 @@ void StudioWindowController::draw_clipboard_toast(const RenderTarget& t,
   if (active_clipboard_toast_text_.empty()) {
     return;
   }
-  const ThemePalette& p = *t.theme;
-  const float right_x = 288.0F;
-  const float right_w = std::max(320.0F, win_w - right_x);
-  const float max_pw = std::max(180.0F, right_w - 48.0F);
-  const D2D1_SIZE_F sz =
-      res_.measure(active_clipboard_toast_text_, f_ui_11_b_.Get(), max_pw);
-  const float pill_w = std::min(max_pw, std::ceil(sz.width) + 38.0F);
-  const float pill_h = 30.0F;
-  const float bottom_pad = (root_mode_ == RootMode::Home) ? 66.0F : 24.0F;
-  const float left = right_x + (right_w - pill_w) * 0.5F;
-  const float bottom = win_h - bottom_pad;
-  const float top = bottom - pill_h;
-  const D2D1_RECT_F r = D2D1::RectF(left, top, left + pill_w, bottom);
-
-  t.fill_round(D2D1::RectF(r.left, r.top + 2.0F, r.right, r.bottom + 3.0F),
-               pill_h * 0.5F,
-               D2D1::ColorF(0.0F, 0.0F, 0.0F, p.dark ? 0.30F : 0.08F));
-  t.fill_round(r, pill_h * 0.5F,
-               active_clipboard_toast_warning_ ? p.warning_wash : p.surface);
-  t.stroke_round(
-      r, pill_h * 0.5F,
-      active_clipboard_toast_warning_ ? p.warning_border : p.hairline, 1.0F);
-  t.fill_circle(r.left + 14.0F, (r.top + r.bottom) * 0.5F, 3.0F,
-                active_clipboard_toast_warning_ ? p.warning : p.positive);
-  t.draw_text(active_clipboard_toast_text_,
-              D2D1::RectF(r.left + 23.0F, r.top, r.right - 12.0F, r.bottom),
-              f_ui_11_b_.Get(), p.ink, DWRITE_TEXT_ALIGNMENT_LEADING,
-              DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
+  const auto sz = res_.measure(active_clipboard_toast_text_, f_ui_11_b_.Get());
+  const float w = std::min(win_w - 48.0F, sz.width + 32.0F);
+  const float h = 32.0F;
+  const float x = (win_w - w) * 0.5F;
+  const float y = win_h - h - 18.0F;
+  const D2D1_RECT_F r = D2D1::RectF(x, y, x + w, y + h);
+  t.fill_round(r, 16.0F,
+               active_clipboard_toast_warning_ ? theme_.warning_wash : theme_.inv);
+  t.stroke_round(r, 16.0F,
+                 active_clipboard_toast_warning_ ? theme_.warning_border : theme_.line,
+                 1.0F);
+  t.draw_text(active_clipboard_toast_text_, r, f_ui_11_b_.Get(),
+              active_clipboard_toast_warning_ ? theme_.warning : theme_.on_inv,
+              DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+              true);
 }
 
 void StudioWindowController::refresh_now() {
   state_ = controller_.snapshot_ui_state();
-  sync_clipboard_toast_state();
-  // If selected device session disappeared, fall back to local host
-  if (topo_selected_device_link_id_ != 0) {
-    bool found = false;
-    for (const auto& s : state_.active_sessions) {
-      if (s.link_id == topo_selected_device_link_id_) {
-        found = true;
-        break;
-      }
-    }
-    if (!found) {
-      topo_selected_device_link_id_ = 0;
-    }
-  }
+  sidebar_collapsed_ = state_.ui_sidebar_collapsed;
+  update_theme_from_system(true);
   update_tray_icon();
-  if (main_hwnd_ != nullptr) {
+  sync_clipboard_toast_state();
+  if (perf_window_ != nullptr) {
+    perf_window_->sync_preferences(state_.perf_window_pinned,
+                                   state_.perf_window_compact);
+  }
+  if (!custom_hex_input_.active) {
+    custom_hex_input_.set_text_silent(state_.ui_accent_custom_hex);
+  }
+  if (!mirror_input_.active) {
+    mirror_input_.set_text_silent(state_.update.mirror_prefix);
+  }
+  if (state_.elevated_restart_requested && !quitting_) {
+    request_quit();
+    return;
+  }
+  if (main_hwnd_ != nullptr && IsWindowVisible(main_hwnd_) != FALSE) {
     InvalidateRect(main_hwnd_, nullptr, FALSE);
   }
-  if (popover_hwnd_ != nullptr && IsWindowVisible(popover_hwnd_)) {
+  if (popover_hwnd_ != nullptr && IsWindowVisible(popover_hwnd_) != FALSE) {
     InvalidateRect(popover_hwnd_, nullptr, FALSE);
   }
 }
 
 void StudioWindowController::request_quit() {
+  if (quitting_) {
+    return;
+  }
   quitting_ = true;
-  KillTimer(main_hwnd_, kTimerRefreshId);
-  KillTimer(main_hwnd_, kTimerCopyResetId);
-  KillTimer(main_hwnd_, kTimerCaretId);
-  KillTimer(main_hwnd_, kTimerPowerResumeId);
-  KillTimer(main_hwnd_, kTimerCopySummaryResetId);
-  KillTimer(main_hwnd_, kTimerClipboardToastId);
-  if (clipboard_listener_added_ && main_hwnd_ != nullptr) {
-    RemoveClipboardFormatListener(main_hwnd_);
-    clipboard_listener_added_ = false;
+  if (popup_menu_ != nullptr) {
+    popup_menu_->close();
   }
-  remove_tray_icon();
-  if (popover_hwnd_ != nullptr) {
-    DestroyWindow(popover_hwnd_);
-    popover_hwnd_ = nullptr;
-  }
-  if (main_hwnd_ != nullptr) {
-    DestroyWindow(main_hwnd_);
-    main_hwnd_ = nullptr;
+  if (perf_window_ != nullptr) {
+    perf_window_->destroy();
   }
   PostQuitMessage(0);
 }
 
 bool StudioWindowController::ensure_main_rt() {
-  if (main_rt_ != nullptr) {
-    return true;
+  if (main_hwnd_ == nullptr || res_.d2d_factory_ == nullptr) {
+    return false;
   }
   RECT rc{};
   GetClientRect(main_hwnd_, &rc);
-  const D2D1_SIZE_U size =
-      D2D1::SizeU(std::max<LONG>(1, rc.right - rc.left),
-                  std::max<LONG>(1, rc.bottom - rc.top));
-  const UINT dpi = GetDpiForWindow(main_hwnd_);
-  D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties();
-  props.dpiX = static_cast<float>(dpi > 0 ? dpi : 96U);
-  props.dpiY = static_cast<float>(dpi > 0 ? dpi : 96U);
-  if (FAILED(res_.d2d_factory_->CreateHwndRenderTarget(
-          props, D2D1::HwndRenderTargetProperties(main_hwnd_, size),
-          main_rt_.GetAddressOf()))) {
-    return false;
+  const UINT32 w = static_cast<UINT32>(std::max<LONG>(1, rc.right - rc.left));
+  const UINT32 h = static_cast<UINT32>(std::max<LONG>(1, rc.bottom - rc.top));
+  if (main_rt_ == nullptr) {
+    D2D1_RENDER_TARGET_PROPERTIES rtp = D2D1::RenderTargetProperties();
+    const float dpi = dpi_scale(main_hwnd_) * 96.0F;
+    rtp.dpiX = dpi;
+    rtp.dpiY = dpi;
+    D2D1_HWND_RENDER_TARGET_PROPERTIES hrtp =
+        D2D1::HwndRenderTargetProperties(main_hwnd_, D2D1::SizeU(w, h));
+    if (FAILED(res_.d2d_factory_->CreateHwndRenderTarget(
+            rtp, hrtp, main_rt_.GetAddressOf()))) {
+      return false;
+    }
+    main_rt_->CreateSolidColorBrush(theme_.text, main_brush_.GetAddressOf());
+  } else {
+    main_rt_->Resize(D2D1::SizeU(w, h));
   }
-  main_rt_->CreateSolidColorBrush(theme_.ink, main_brush_.GetAddressOf());
-  return main_brush_ != nullptr;
+  return main_rt_ != nullptr && main_brush_ != nullptr;
 }
 
 bool StudioWindowController::ensure_pop_rt() {
-  if (pop_rt_ != nullptr) {
-    return true;
+  if (popover_hwnd_ == nullptr || res_.d2d_factory_ == nullptr) {
+    return false;
   }
   RECT rc{};
   GetClientRect(popover_hwnd_, &rc);
-  const D2D1_SIZE_U size =
-      D2D1::SizeU(std::max<LONG>(1, rc.right - rc.left),
-                  std::max<LONG>(1, rc.bottom - rc.top));
-  const UINT dpi = GetDpiForWindow(popover_hwnd_);
-  D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties();
-  props.dpiX = static_cast<float>(dpi > 0 ? dpi : 96U);
-  props.dpiY = static_cast<float>(dpi > 0 ? dpi : 96U);
-  if (FAILED(res_.d2d_factory_->CreateHwndRenderTarget(
-          props, D2D1::HwndRenderTargetProperties(popover_hwnd_, size),
-          pop_rt_.GetAddressOf()))) {
-    return false;
+  const UINT32 w = static_cast<UINT32>(std::max<LONG>(1, rc.right - rc.left));
+  const UINT32 h = static_cast<UINT32>(std::max<LONG>(1, rc.bottom - rc.top));
+  if (pop_rt_ == nullptr) {
+    D2D1_RENDER_TARGET_PROPERTIES rtp = D2D1::RenderTargetProperties();
+    const float dpi = dpi_scale(popover_hwnd_) * 96.0F;
+    rtp.dpiX = dpi;
+    rtp.dpiY = dpi;
+    D2D1_HWND_RENDER_TARGET_PROPERTIES hrtp =
+        D2D1::HwndRenderTargetProperties(popover_hwnd_, D2D1::SizeU(w, h));
+    if (FAILED(res_.d2d_factory_->CreateHwndRenderTarget(
+            rtp, hrtp, pop_rt_.GetAddressOf()))) {
+      return false;
+    }
+    pop_rt_->CreateSolidColorBrush(theme_.text, pop_brush_.GetAddressOf());
+  } else {
+    pop_rt_->Resize(D2D1::SizeU(w, h));
   }
-  pop_rt_->CreateSolidColorBrush(theme_.ink, pop_brush_.GetAddressOf());
-  return pop_brush_ != nullptr;
+  return pop_rt_ != nullptr && pop_brush_ != nullptr;
+}
+
+void StudioWindowController::draw_custom_header(const RenderTarget& t,
+                                                float win_w) {
+  header_interactive_rects_.clear();
+  const auto& p = *t.theme;
+  const float cy = kHeaderHeight * 0.5F;
+
+  t.fill_rect(D2D1::RectF(0.0F, 0.0F, win_w, kHeaderHeight), p.surface);
+
+  // Left: sidebar.left + OinkBrandLogo + 桌伴副屏 (Home), or < 返回 + Title (Add/Settings)
+  float lx = 12.0F;
+  if (root_mode_ == RootMode::Home) {
+    const D2D1_RECT_F left_btn =
+        D2D1::RectF(lx, cy - 15.0F, lx + 30.0F, cy + 15.0F);
+    header_interactive_rects_.push_back(left_btn);
+    if (t.is_hovered(left_btn)) {
+      t.fill_round(left_btn, 8.0F, p.hover);
+    }
+    draw_quiet_glyph(t, "sidebar_left", (left_btn.left + left_btn.right) * 0.5F,
+                     cy, 15.0F, p.text_2);
+    t.add_hit(left_btn, [this]() {
+      sidebar_collapsed_ = !sidebar_collapsed_;
+      controller_.set_ui_sidebar_collapsed(sidebar_collapsed_);
+      refresh_now();
+    });
+    lx += 38.0F;
+    draw_oink_brand_logo(t, lx, cy - 8.5F, 17.0F);
+    lx += 24.0F;
+    t.draw_text("桌伴副屏", D2D1::RectF(lx, 0.0F, lx + 140.0F, kHeaderHeight),
+                f_ui_14_b_.Get(), p.text, DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+  } else {
+    const D2D1_RECT_F back_btn =
+        D2D1::RectF(lx, cy - 14.0F, lx + 62.0F, cy + 14.0F);
+    header_interactive_rects_.push_back(back_btn);
+    if (t.is_hovered(back_btn)) {
+      t.fill_round(back_btn, 8.0F, p.hover);
+    }
+    draw_quiet_glyph(t, "chevron_left", back_btn.left + 12.0F, cy, 13.0F,
+                     p.text_2);
+    t.draw_text("返回",
+                D2D1::RectF(back_btn.left + 21.0F, back_btn.top,
+                            back_btn.right - 4.0F, back_btn.bottom),
+                f_ui_12_b_.Get(), p.text_2, DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    t.add_hit(back_btn, [this]() {
+      deactivate_all_inputs();
+      root_mode_ = RootMode::Home;
+      right_scroll_y_ = 0.0F;
+      sidebar_scroll_y_ = 0.0F;
+      InvalidateRect(main_hwnd_, nullptr, FALSE);
+    });
+    lx += 70.0F;
+    t.line(lx, cy - 8.0F, lx, cy + 8.0F, p.line, 1.0F);
+    lx += 12.0F;
+    const std::string title =
+        (root_mode_ == RootMode::Add) ? "添加设备" : "设置";
+    t.draw_text(title, D2D1::RectF(lx, 0.0F, lx + 160.0F, kHeaderHeight),
+                f_ui_14_b_.Get(), p.text, DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+  }
+
+  // Right: Custom window control buttons ─ □ ✕
+  const float ctrl_w = 40.0F;
+  const float ctrl_h = 30.0F;
+  const float ctrl_y = (kHeaderHeight - ctrl_h) * 0.5F;
+  const float close_x = win_w - ctrl_w - 8.0F;
+  const float max_x = close_x - ctrl_w - 2.0F;
+  const float min_x = max_x - ctrl_w - 2.0F;
+
+  const D2D1_RECT_F close_r =
+      D2D1::RectF(close_x, ctrl_y, close_x + ctrl_w, ctrl_y + ctrl_h);
+  const D2D1_RECT_F max_r =
+      D2D1::RectF(max_x, ctrl_y, max_x + ctrl_w, ctrl_y + ctrl_h);
+  const D2D1_RECT_F min_r =
+      D2D1::RectF(min_x, ctrl_y, min_x + ctrl_w, ctrl_y + ctrl_h);
+  header_interactive_rects_.push_back(min_r);
+  header_interactive_rects_.push_back(max_r);
+  header_interactive_rects_.push_back(close_r);
+
+  if (t.is_hovered(min_r)) {
+    t.fill_round(min_r, 8.0F, p.hover);
+  }
+  draw_quiet_glyph(t, "window_min", (min_r.left + min_r.right) * 0.5F, cy,
+                   13.0F, p.text_2);
+  t.add_hit(min_r, [this]() { ShowWindow(main_hwnd_, SW_MINIMIZE); });
+
+  const bool zoomed = main_hwnd_ != nullptr && IsZoomed(main_hwnd_) != FALSE;
+  if (t.is_hovered(max_r)) {
+    t.fill_round(max_r, 8.0F, p.hover);
+  }
+  draw_quiet_glyph(t, zoomed ? "window_restore" : "window_max",
+                   (max_r.left + max_r.right) * 0.5F, cy, 13.0F, p.text_2);
+  t.add_hit(max_r, [this, zoomed]() {
+    ShowWindow(main_hwnd_, zoomed ? SW_RESTORE : SW_MAXIMIZE);
+  });
+
+  const bool close_hov = t.is_hovered(close_r);
+  if (close_hov) {
+    t.fill_round(close_r, 8.0F, p.danger);
+  }
+  draw_quiet_glyph(t, "window_close", (close_r.left + close_r.right) * 0.5F, cy,
+                   12.0F, close_hov ? rgb(0xFFFFFF) : p.text_2);
+  t.add_hit(close_r, [this]() {
+    ShowWindow(main_hwnd_, SW_HIDE);
+    update_refresh_timer();
+  });
+
+  // Independent Performance Monitor capsule button ("性能窗")
+  const bool perf_open = perf_window_ != nullptr && perf_window_->is_visible();
+  const float perf_w = 74.0F;
+  const float perf_x = min_x - perf_w - 10.0F;
+  const D2D1_RECT_F perf_r =
+      D2D1::RectF(perf_x, ctrl_y + 1.0F, perf_x + perf_w, ctrl_y + ctrl_h - 1.0F);
+  header_interactive_rects_.push_back(perf_r);
+  if (perf_open) {
+    t.fill_round(perf_r, 14.0F, p.accent_soft);
+    t.stroke_round(perf_r, 14.0F, p.accent, 1.0F);
+  } else if (t.is_hovered(perf_r)) {
+    t.fill_round(perf_r, 14.0F, p.hover);
+  } else {
+    t.fill_round(perf_r, 14.0F, p.well);
+  }
+  draw_quiet_glyph(t, "pulse", perf_r.left + 13.0F, cy, 12.5F,
+                   perf_open ? p.accent_deep : p.text_2);
+  t.draw_text("性能窗",
+              D2D1::RectF(perf_r.left + 24.0F, perf_r.top, perf_r.right - 6.0F,
+                          perf_r.bottom),
+              f_ui_11_b_.Get(), perf_open ? p.accent_deep : p.text_2,
+              DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+  t.add_hit(perf_r, [this]() { toggle_perf_window(); });
 }
 
 void StudioWindowController::paint_main() {
   if (!ensure_main_rt()) {
     return;
   }
-  const ThemePalette& p = theme_;
   const D2D1_SIZE_F sz = main_rt_->GetSize();
   main_hits_.clear();
-  topo_canvas_rect_ = D2D1::RectF(0.0F, 0.0F, 0.0F, 0.0F);
-  topo_refresh_btn_rect_ = D2D1::RectF(0.0F, 0.0F, 0.0F, 0.0F);
-  topo_group_box_valid_ = false;
-  topo_tile_rects_.clear();
-  mirror_box_valid_ = false;
-  mirror_clear_btn_valid_ = false;
-  mirror_row_rect_ = D2D1::RectF(0.0F, 0.0F, 0.0F, 0.0F);
-  rename_box_valid_ = false;
+  rename_input_.rect_valid = false;
+  settings_search_input_.rect_valid = false;
+  custom_hex_input_.rect_valid = false;
+  mirror_input_.rect_valid = false;
 
-  std::vector<HitRegion> overlay_hits;
-  RenderTarget t{main_rt_.Get(), main_brush_.Get(), &res_, &p, &main_hits_,
-                 main_mouse_x_, main_mouse_y_, main_mouse_down_};
+  RenderTarget t;
+  t.rt = main_rt_.Get();
+  t.brush = main_brush_.Get();
+  t.res = &res_;
+  t.theme = &theme_;
+  t.hits = &main_hits_;
+  t.mouse_x = main_mouse_x_;
+  t.mouse_y = main_mouse_y_;
+  t.mouse_down = main_mouse_down_;
 
   main_rt_->BeginDraw();
+  draw_studio_background(t, sz.width, sz.height);
 
-  // Seamless Oink-style outer shell using p.shell
-  t.fill_rect(D2D1::RectF(0.0F, 0.0F, sz.width, sz.height), p.shell);
+  // 1. Custom 48px borderless Header
+  draw_custom_header(t, sz.width);
 
-  const float sidebar_w = 288.0F;
-  const float footer_h = 44.0F;
-  const float top_pad = 16.0F;
+  // 2. Body split: Left Sidebar + Right Pane
+  const float body_top = kHeaderHeight;
+  const float body_h = std::max(120.0F, sz.height - body_top);
+  const float sidebar_w =
+      (sidebar_collapsed_ && root_mode_ == RootMode::Home)
+          ? kSidebarWidthCollapsed
+          : kSidebarWidthExpanded;
+  const float footer_h =
+      (sidebar_collapsed_ && root_mode_ == RootMode::Home) ? 124.0F : 46.0F;
 
-  // 1. Left Sidebar Scrollable Region (NO vertical divider!)
-  const D2D1_RECT_F side_clip =
-      D2D1::RectF(0.0F, top_pad, sidebar_w, std::max(top_pad + 1.0F, sz.height - footer_h));
-  sidebar_viewport_rect_ = side_clip;
-  main_rt_->PushAxisAlignedClip(side_clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-  t.hit_clip = side_clip;
-
-  float side_end_y = top_pad - sidebar_scroll_y_;
-  if (root_mode_ == RootMode::Home) {
-    side_end_y = draw_home_sidebar(t, 0.0F, side_end_y, sidebar_w);
-  } else {
-    side_end_y = draw_settings_sidebar(t, 0.0F, side_end_y, sidebar_w);
+  // In Settings mode, pin the capsule search box above the scrollable list
+  float sidebar_list_top = body_top;
+  if (root_mode_ == RootMode::Settings) {
+    const D2D1_RECT_F sbox = D2D1::RectF(10.0F, body_top + 4.0F,
+                                         sidebar_w - 10.0F, body_top + 36.0F);
+    settings_search_input_.draw(t, sbox, f_ui_11_.Get(), "搜索设置…", true,
+                                true, true);
+    sidebar_list_top = body_top + 42.0F;
   }
 
-  const float side_total_h =
-      std::max(0.0F, side_end_y - (top_pad - sidebar_scroll_y_));
-  const float side_view_h = std::max(1.0F, side_clip.bottom - side_clip.top);
-  sidebar_max_scroll_ = std::max(0.0F, side_total_h - side_view_h + 8.0F);
-  if (sidebar_scroll_y_ > sidebar_max_scroll_) {
-    sidebar_scroll_y_ = sidebar_max_scroll_;
-  }
-  t.hit_clip.reset();
-  main_rt_->PopAxisAlignedClip();
+  sidebar_viewport_rect_ =
+      D2D1::RectF(0.0F, sidebar_list_top, sidebar_w, sz.height - footer_h);
+  right_viewport_rect_ =
+      D2D1::RectF(sidebar_w, body_top, sz.width, sz.height);
 
-  // 2. Pinned Bottom-Left Sidebar Footer (Refresh -> Settings -> Power + Version)
+  // Draw Left Sidebar (scrollable)
+  {
+    RenderTarget st = t;
+    st.hit_clip = sidebar_viewport_rect_;
+    main_rt_->PushAxisAlignedClip(sidebar_viewport_rect_,
+                                  D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    const float sx = 10.0F;
+    const float sw = sidebar_w - 20.0F;
+    float content_h = 0.0F;
+    if (root_mode_ == RootMode::Home) {
+      content_h =
+          draw_home_sidebar(st, sx, sidebar_list_top + 4.0F - sidebar_scroll_y_, sw);
+    } else if (root_mode_ == RootMode::Add) {
+      content_h =
+          draw_add_sidebar(st, sx, sidebar_list_top + 4.0F - sidebar_scroll_y_, sw);
+    } else {
+      content_h = draw_settings_sidebar(
+          st, sx, sidebar_list_top + 2.0F - sidebar_scroll_y_, sw);
+    }
+    main_rt_->PopAxisAlignedClip();
+    const float vp_h =
+        sidebar_viewport_rect_.bottom - sidebar_viewport_rect_.top;
+    sidebar_max_scroll_ = std::max(0.0F, content_h - vp_h + 12.0F);
+    sidebar_scroll_y_ =
+        std::clamp(sidebar_scroll_y_, 0.0F, sidebar_max_scroll_);
+  }
+
+  // Pinned Sidebar Bottom Toolbar
   draw_sidebar_footer(t, 0.0F, sz.height - footer_h, sidebar_w, footer_h);
 
-  // 3. Right Main Pane (Wrapped Topology on Home, Categorized Cards on Settings)
-  const float right_x = sidebar_w;
-  const float right_w = std::max(320.0F, sz.width - right_x);
-  const float pad_top = 16.0F;
-  const float pad_left = (root_mode_ == RootMode::Home) ? 12.0F : 28.0F;
-  const float pad_right = (root_mode_ == RootMode::Home) ? 16.0F : 28.0F;
-  const float pad_bottom = 16.0F;
-
-  const D2D1_RECT_F right_clip =
-      D2D1::RectF(right_x, 0.0F, sz.width, sz.height);
-  right_viewport_rect_ = right_clip;
-  main_rt_->PushAxisAlignedClip(right_clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-  t.hit_clip = right_clip;
-
-  const float content_x = right_x + pad_left;
-  const float content_w = std::max(260.0F, right_w - pad_left - pad_right);
-  const float avail_h = std::max(280.0F, sz.height - pad_top - pad_bottom);
-
-  float right_end_y = pad_top - right_scroll_y_;
-  if (root_mode_ == RootMode::Home) {
-    right_scroll_y_ = 0.0F;
-    right_max_scroll_ = 0.0F;
-    right_end_y = draw_home_canvas_pane(t, content_x, pad_top, content_w, avail_h);
-  } else {
-    right_end_y = draw_settings_detail_pane(t, content_x, right_end_y, content_w);
-    const float total_h =
-        std::max(0.0F, right_end_y - (pad_top - right_scroll_y_));
-    const float view_h = std::max(1.0F, sz.height - pad_top - pad_bottom);
-    right_max_scroll_ = std::max(0.0F, total_h - view_h + 16.0F);
-    if (right_scroll_y_ > right_max_scroll_) {
-      right_scroll_y_ = right_max_scroll_;
-    }
-    if (right_max_scroll_ > 0.0F) {
-      const float bar_h =
-          std::max(30.0F, view_h * (view_h / (view_h + right_max_scroll_)));
-      const float bar_y =
-          pad_top + (view_h - bar_h) * (right_scroll_y_ / right_max_scroll_);
-      t.fill_round(
-          D2D1::RectF(sz.width - 8.0F, bar_y, sz.width - 3.0F, bar_y + bar_h),
-          2.5F, p.hairline);
-    }
-  }
-
-  t.hit_clip.reset();
-  main_rt_->PopAxisAlignedClip();
-
-  // 4. Custom Device Dropdown Overlay (topmost z-order, zero native menu)
-  if (open_device_menu_.has_value()) {
-    RenderTarget ot{main_rt_.Get(), main_brush_.Get(), &res_, &p,
-                    &overlay_hits,  main_mouse_x_,     main_mouse_y_,
-                    main_mouse_down_};
-    draw_device_dropdown_overlay(ot, sz.width, sz.height);
-    main_hits_.insert(main_hits_.end(),
-                      std::make_move_iterator(overlay_hits.begin()),
-                      std::make_move_iterator(overlay_hits.end()));
-  }
-
-  // 5. Non-intrusive Quiet Squircle Clipboard Toast Capsule
-  if (!active_clipboard_toast_text_.empty()) {
-    RenderTarget tt{main_rt_.Get(), main_brush_.Get(), &res_, &p,
-                    nullptr,        main_mouse_x_,     main_mouse_y_,
-                    false};
-    draw_clipboard_toast(tt, sz.width, sz.height);
-  }
-
-  // Inline rename EDIT control inside left sidebar
-  if (rename_edit_ != nullptr && !renaming_device_id_.empty()) {
-    const bool rename_in_bounds = rename_box_valid_ &&
-                                  rename_box_rect_.top >= side_clip.top &&
-                                  rename_box_rect_.bottom <= side_clip.bottom;
-    if (root_mode_ == RootMode::Home && rename_in_bounds) {
-      const float s = dpi_scale(main_hwnd_);
-      MoveWindow(rename_edit_,
-                 static_cast<int>(std::lround(rename_box_rect_.left * s)),
-                 static_cast<int>(std::lround(rename_box_rect_.top * s)),
-                 static_cast<int>(std::lround(
-                     (rename_box_rect_.right - rename_box_rect_.left) * s)),
-                 static_cast<int>(std::lround(
-                     (rename_box_rect_.bottom - rename_box_rect_.top) * s)),
-                 TRUE);
-      ShowWindow(rename_edit_, SW_SHOW);
+  // Draw Right Pane (all 3 modes unified inside 20px rounded well stage)
+  {
+    const float rx = sidebar_w + 8.0F;
+    const float rw = std::max(240.0F, sz.width - sidebar_w - 22.0F);
+    const float rh = std::max(120.0F, body_h - 18.0F);
+    if (root_mode_ == RootMode::Home) {
+      RenderTarget rt_pane = t;
+      rt_pane.hit_clip = right_viewport_rect_;
+      main_rt_->PushAxisAlignedClip(right_viewport_rect_,
+                                    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+      right_max_scroll_ = 0.0F;
+      right_scroll_y_ = 0.0F;
+      draw_home_canvas_pane(rt_pane, rx, body_top + 4.0F, rw, rh);
+      main_rt_->PopAxisAlignedClip();
+    } else if (root_mode_ == RootMode::Add) {
+      RenderTarget rt_pane = t;
+      rt_pane.hit_clip = right_viewport_rect_;
+      main_rt_->PushAxisAlignedClip(right_viewport_rect_,
+                                    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+      right_max_scroll_ = 0.0F;
+      right_scroll_y_ = 0.0F;
+      draw_add_qr_pane(rt_pane, rx, body_top + 4.0F, rw, rh);
+      main_rt_->PopAxisAlignedClip();
     } else {
-      ShowWindow(rename_edit_, SW_HIDE);
+      // Unified 20px rounded well stage for Settings
+      const D2D1_RECT_F stage =
+          D2D1::RectF(rx, body_top + 4.0F, rx + rw, body_top + 4.0F + rh);
+      t.fill_round(stage, 20.0F, theme_.well);
+
+      const D2D1_RECT_F inner_clip = D2D1::RectF(
+          stage.left + 1.0F, stage.top + 1.0F, stage.right - 1.0F,
+          stage.bottom - 1.0F);
+      RenderTarget rt_pane = t;
+      rt_pane.hit_clip = inner_clip;
+      main_rt_->PushAxisAlignedClip(inner_clip,
+                                    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+      const float content_h = draw_settings_detail_pane(
+          rt_pane, stage.left + 20.0F, stage.top + 18.0F - right_scroll_y_,
+          std::max(200.0F, (stage.right - stage.left) - 40.0F));
+      main_rt_->PopAxisAlignedClip();
+
+      t.stroke_round(stage, 20.0F, theme_.line, 1.0F);
+      const float vp_h = stage.bottom - stage.top;
+      right_max_scroll_ = std::max(0.0F, content_h - vp_h + 24.0F);
+      right_scroll_y_ = std::clamp(right_scroll_y_, 0.0F, right_max_scroll_);
     }
   }
 
-  const HRESULT hr = main_rt_->EndDraw();
-  if (hr == D2DERR_RECREATE_TARGET) {
-    main_brush_.Reset();
+  // Subtle outer window hairline for crisp borderless framing
+  t.stroke_round(D2D1::RectF(0.5F, 0.5F, sz.width - 0.5F, sz.height - 0.5F),
+                 8.0F, theme_.line, 1.0F);
+
+  draw_clipboard_toast(t, sz.width, sz.height);
+
+  if (main_rt_->EndDraw() == D2DERR_RECREATE_TARGET) {
     main_rt_.Reset();
-  }
-}
-
-float StudioWindowController::draw_diagnostics_tab(const RenderTarget& t,
-                                                   float x, float y, float w) {
-  const ThemePalette& p = *t.theme;
-  const float right_reserve = state_.can_retry ? 390.0F : 276.0F;
-  t.draw_text("实时查看 USB AOA 链路、编码器协商与触控注入快照。",
-              D2D1::RectF(x, y + 6.0F, x + std::max(120.0F, w - right_reserve),
-                          y + 28.0F),
-              f_ui_11_.Get(), p.ink_secondary);
-  draw_primary_button(
-      t, x + w - 136.0F, y,
-      copied_feedback_ ? "已复制到剪贴板" : "复制全部日志", f_ui_12_.Get(),
-      [this] { copy_diagnostic(); }, 136.0F);
-  draw_secondary_button(
-      t, x + w - 268.0F, y + 1.0F,
-      copied_summary_feedback_ ? "已复制摘要" : "复制诊断摘要", f_ui_11_b_.Get(),
-      [this] {
-        const std::string text = !state_.fault_summary.empty()
-                                     ? state_.fault_summary
-                                     : controller_.diagnostic_text();
-        copy_to_clipboard(main_hwnd_, text);
-        copied_summary_feedback_ = true;
-        SetTimer(main_hwnd_, kTimerCopySummaryResetId, 1800, nullptr);
-        InvalidateRect(main_hwnd_, nullptr, FALSE);
-      },
-      124.0F);
-  if (state_.can_retry) {
-    draw_secondary_button(t, x + w - 384.0F, y + 1.0F, "重新建立连接",
-                          f_ui_11_b_.Get(), [this] {
-                            controller_.retry();
-                            refresh_now();
-                          }, 108.0F);
-  }
-  y += 42.0F;
-
-  if (!state_.fault_kind.empty() && state_.fault_kind != "none" &&
-      !state_.fault_title.empty()) {
-    const float msg_w = std::max(160.0F, w - 32.0F);
-    const float msg_h = std::max(
-        20.0F, std::ceil(res_.measure(state_.fault_message, f_ui_11_.Get(),
-                                      msg_w)
-                             .height));
-    const float banner_h = std::max(60.0F, 38.0F + msg_h);
-    const D2D1_RECT_F banner = D2D1::RectF(x, y, x + w, y + banner_h);
-    t.fill_round(banner, 18.0F,
-                 state_.fault_is_warning ? p.warning_wash : p.surface);
-    if (!state_.fault_is_warning) {
-      t.stroke_round(banner, 18.0F, p.hairline, 1.0F);
-    }
-    t.draw_text(state_.fault_title,
-                D2D1::RectF(x + 16.0F, y + 10.0F, x + w - 16.0F, y + 28.0F),
-                f_ui_12_b_.Get(), p.ink);
-    t.draw_text(state_.fault_message,
-                D2D1::RectF(x + 16.0F, y + 30.0F, x + w - 16.0F,
-                            y + banner_h - 8.0F),
-                f_ui_11_.Get(), p.ink_secondary);
-    y += banner_h + 12.0F;
-  }
-
-  const float log_h = std::max(
-      260.0F,
-      std::ceil(res_.measure(state_.diagnostic, f_mono_10_.Get(), w - 32.0F)
-                    .height) +
-          32.0F);
-  const D2D1_RECT_F box = D2D1::RectF(x, y, x + w, y + log_h);
-  t.fill_round(box, 18.0F, p.surface);
-  t.stroke_round(box, 18.0F, p.hairline, 1.0F);
-  t.draw_text(
-      state_.diagnostic,
-      D2D1::RectF(x + 16.0F, y + 14.0F, x + w - 16.0F, y + log_h - 14.0F),
-      f_mono_10_.Get(), p.ink_secondary);
-  return y + log_h + 12.0F;
-}
-
-float StudioWindowController::draw_toggle_row(const RenderTarget& t, float x,
-                                              float y, float w,
-                                              const std::string& title,
-                                              const std::string& sub,
-                                              bool is_on,
-                                              std::function<void()> on_toggle) {
-  const ThemePalette& p = *t.theme;
-  t.draw_text(title, D2D1::RectF(x + 16.0F, y + 10.0F, x + w - 68.0F, y + 28.0F),
-              f_ui_12_b_.Get(), p.ink);
-  t.draw_text(sub, D2D1::RectF(x + 16.0F, y + 30.0F, x + w - 68.0F, y + 48.0F),
-              f_ui_11_.Get(), p.ink_muted, DWRITE_TEXT_ALIGNMENT_LEADING,
-              DWRITE_PARAGRAPH_ALIGNMENT_NEAR, true);
-  draw_hairline_toggle(t, x + w - 54.0F, y + 17.0F, is_on,
-                       std::move(on_toggle));
-  return y + 56.0F;
-}
-
-void StudioWindowController::draw_position_segment_bar(
-    const RenderTarget& t, float x, float y, float w, DisplayPosition current,
-    std::function<void(DisplayPosition)> on_pick) {
-  const ThemePalette& p = *t.theme;
-  t.fill_round(D2D1::RectF(x, y, x + w, y + 32.0F), 10.0F, p.subtle);
-  const DisplayPosition poses[] = {DisplayPosition::Right,
-                                   DisplayPosition::Left, DisplayPosition::Top,
-                                   DisplayPosition::Bottom};
-  const float inset = 3.0F;
-  const float gap = 2.0F;
-  const float seg_w = (w - inset * 2.0F - gap * 3.0F) / 4.0F;
-  for (int i = 0; i < 4; ++i) {
-    const float sx = x + inset + i * (seg_w + gap);
-    const bool active = (current == poses[i]);
-    draw_segment_option(t, D2D1::RectF(sx, y + inset, sx + seg_w, y + 32.0F - inset),
-                        display_position_short_label(poses[i]), active,
-                        active ? f_ui_11_b_.Get() : f_ui_11_.Get(),
-                        [on_pick, pos = poses[i]] { on_pick(pos); });
+    main_brush_.Reset();
   }
 }
 
@@ -811,9 +1233,10 @@ LRESULT CALLBACK StudioWindowController::main_wnd_proc(HWND hwnd, UINT msg,
                                                        WPARAM wp, LPARAM lp) {
   StudioWindowController* self = nullptr;
   if (msg == WM_NCCREATE) {
-    auto* cs = reinterpret_cast<CREATESTRUCTW*>(lp);
+    const auto* cs = reinterpret_cast<const CREATESTRUCTW*>(lp);
     self = static_cast<StudioWindowController*>(cs->lpCreateParams);
     SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
+    self->main_hwnd_ = hwnd;
   } else {
     self = reinterpret_cast<StudioWindowController*>(
         GetWindowLongPtrW(hwnd, GWLP_USERDATA));
@@ -826,42 +1249,100 @@ LRESULT CALLBACK StudioWindowController::main_wnd_proc(HWND hwnd, UINT msg,
 
 LRESULT StudioWindowController::handle_main_msg(HWND hwnd, UINT msg, WPARAM wp,
                                                 LPARAM lp) {
+  const float scale = dpi_scale(hwnd);
   switch (msg) {
+    case WM_NCCALCSIZE: {
+      if (wp == TRUE) {
+        if (IsZoomed(hwnd) != FALSE) {
+          auto* params = reinterpret_cast<NCCALCSIZE_PARAMS*>(lp);
+          const UINT dpi = GetDpiForWindow(hwnd);
+          const int pad = GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi) +
+                          GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+          params->rgrc[0].left += pad;
+          params->rgrc[0].top += pad;
+          params->rgrc[0].right -= pad;
+          params->rgrc[0].bottom -= pad;
+        }
+        return 0;
+      }
+      return 0;
+    }
+    case WM_NCHITTEST: {
+      POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+      RECT wr{};
+      GetWindowRect(hwnd, &wr);
+      const int border = static_cast<int>(std::lround(6.0F * scale));
+      if (IsZoomed(hwnd) == FALSE) {
+        const bool left = pt.x < wr.left + border;
+        const bool right = pt.x >= wr.right - border;
+        const bool top = pt.y < wr.top + border;
+        const bool bottom = pt.y >= wr.bottom - border;
+        if (top && left) return HTTOPLEFT;
+        if (top && right) return HTTOPRIGHT;
+        if (bottom && left) return HTBOTTOMLEFT;
+        if (bottom && right) return HTBOTTOMRIGHT;
+        if (left) return HTLEFT;
+        if (right) return HTRIGHT;
+        if (top) return HTTOP;
+        if (bottom) return HTBOTTOM;
+      }
+      POINT client_pt = pt;
+      ScreenToClient(hwnd, &client_pt);
+      const float dip_x = static_cast<float>(client_pt.x) / scale;
+      const float dip_y = static_cast<float>(client_pt.y) / scale;
+      if (dip_y >= 0.0F && dip_y < kHeaderHeight) {
+        bool over_ctrl = false;
+        for (const auto& r : header_interactive_rects_) {
+          if (point_in_rect(dip_x, dip_y, r)) {
+            over_ctrl = true;
+            break;
+          }
+        }
+        if (!over_ctrl) {
+          return HTCAPTION;
+        }
+      }
+      return HTCLIENT;
+    }
     case WM_GETMINMAXINFO: {
       auto* mmi = reinterpret_cast<MINMAXINFO*>(lp);
-      const float s = dpi_scale(hwnd);
-      mmi->ptMinTrackSize.x = static_cast<LONG>(std::lround(900.0F * s));
-      mmi->ptMinTrackSize.y = static_cast<LONG>(std::lround(560.0F * s));
-      return 0;
-    }
-    case WM_SETTINGCHANGE:
-    case WM_THEMECHANGED:
-      update_theme_from_system(true);
-      InvalidateRect(hwnd, nullptr, FALSE);
-      if (popover_hwnd_ != nullptr && IsWindowVisible(popover_hwnd_)) {
-        InvalidateRect(popover_hwnd_, nullptr, FALSE);
+      mmi->ptMinTrackSize.x = static_cast<LONG>(std::lround(880.0F * scale));
+      mmi->ptMinTrackSize.y = static_cast<LONG>(std::lround(560.0F * scale));
+      if (HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+          mon != nullptr) {
+        MONITORINFO mi{};
+        mi.cbSize = sizeof(mi);
+        if (GetMonitorInfoW(mon, &mi) != FALSE) {
+          mmi->ptMaxPosition.x = mi.rcWork.left - mi.rcMonitor.left;
+          mmi->ptMaxPosition.y = mi.rcWork.top - mi.rcMonitor.top;
+          mmi->ptMaxSize.x = mi.rcWork.right - mi.rcWork.left;
+          mmi->ptMaxSize.y = mi.rcWork.bottom - mi.rcWork.top;
+        }
       }
       return 0;
-    case WM_DISPLAYCHANGE:
-      controller_.refresh_displays();
-      refresh_now();
-      return 0;
+    }
     case WM_DPICHANGED: {
-      main_brush_.Reset();
-      main_rt_.Reset();
-      const auto* suggested = reinterpret_cast<const RECT*>(lp);
-      SetWindowPos(hwnd, nullptr, suggested->left, suggested->top,
-                   suggested->right - suggested->left,
-                   suggested->bottom - suggested->top,
-                   SWP_NOZORDER | SWP_NOACTIVATE);
+      const float new_dpi = static_cast<float>(HIWORD(wp));
+      if (main_rt_ != nullptr && new_dpi > 0.0F) {
+        main_rt_->SetDpi(new_dpi, new_dpi);
+      }
+      if (const auto* suggested = reinterpret_cast<const RECT*>(lp);
+          suggested != nullptr) {
+        SetWindowPos(hwnd, nullptr, suggested->left, suggested->top,
+                     suggested->right - suggested->left,
+                     suggested->bottom - suggested->top,
+                     SWP_NOZORDER | SWP_NOACTIVATE);
+      }
       InvalidateRect(hwnd, nullptr, FALSE);
       return 0;
     }
+    case WM_ERASEBKGND:
+      return 1;
     case WM_SIZE:
       if (main_rt_ != nullptr) {
-        main_rt_->Resize(D2D1::SizeU(LOWORD(lp), HIWORD(lp)));
+        InvalidateRect(hwnd, nullptr, FALSE);
       }
-      InvalidateRect(hwnd, nullptr, FALSE);
+      update_refresh_timer();
       return 0;
     case WM_PAINT: {
       PAINTSTRUCT ps{};
@@ -873,365 +1354,383 @@ LRESULT StudioWindowController::handle_main_msg(HWND hwnd, UINT msg, WPARAM wp,
     case WM_TIMER:
       if (wp == kTimerRefreshId) {
         refresh_now();
-        if ((state_.update.restart_requested ||
-             state_.elevated_restart_requested) &&
-            !quitting_) {
-          request_quit();
-        }
-      } else if (wp == kTimerCopyResetId) {
-        copied_feedback_ = false;
+        return 0;
+      }
+      if (wp == kTimerCopyResetId) {
         KillTimer(hwnd, kTimerCopyResetId);
+        copied_feedback_ = false;
         InvalidateRect(hwnd, nullptr, FALSE);
-      } else if (wp == kTimerCopySummaryResetId) {
-        copied_summary_feedback_ = false;
+        return 0;
+      }
+      if (wp == kTimerCopySummaryResetId) {
         KillTimer(hwnd, kTimerCopySummaryResetId);
+        copied_summary_feedback_ = false;
         InvalidateRect(hwnd, nullptr, FALSE);
-      } else if (wp == kTimerClipboardToastId) {
-        active_clipboard_toast_text_.clear();
-        KillTimer(hwnd, kTimerClipboardToastId);
+        return 0;
+      }
+      if (wp == kTimerLanCopyResetId) {
+        KillTimer(hwnd, kTimerLanCopyResetId);
+        copied_lan_pin_feedback_ = false;
+        copied_lan_uri_feedback_ = false;
         InvalidateRect(hwnd, nullptr, FALSE);
-      } else if (wp == kTimerPowerResumeId) {
-        KillTimer(hwnd, kTimerPowerResumeId);
-        controller_.handle_system_resume();
-        refresh_now();
-      } else if (wp == kTimerCaretId) {
-        if (editing_mirror_ && root_mode_ == RootMode::Settings &&
-            settings_section_ == SettingsSection::Updates) {
-          mirror_caret_visible_ = !mirror_caret_visible_;
+        return 0;
+      }
+      if (wp == kTimerCaretId) {
+        if (auto* inp = active_text_input(); inp != nullptr) {
+          inp->caret_visible = !inp->caret_visible;
           InvalidateRect(hwnd, nullptr, FALSE);
         } else {
           KillTimer(hwnd, kTimerCaretId);
         }
-      }
-      return 0;
-    case WM_KEYDOWN:
-      if (handle_mirror_keydown(wp)) {
         return 0;
       }
-      return DefWindowProcW(hwnd, msg, wp, lp);
-    case WM_CHAR:
-      if (handle_mirror_char(wp)) {
+      if (wp == kTimerClipboardToastId) {
+        KillTimer(hwnd, kTimerClipboardToastId);
+        active_clipboard_toast_text_.clear();
+        InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
       }
-      return DefWindowProcW(hwnd, msg, wp, lp);
+      if (wp == kTimerPowerResumeId) {
+        KillTimer(hwnd, kTimerPowerResumeId);
+        controller_.handle_system_resume();
+        refresh_now();
+        return 0;
+      }
+      break;
     case WM_MOUSEMOVE: {
-      const float s = dpi_scale(hwnd);
-      main_mouse_x_ = static_cast<float>(GET_X_LPARAM(lp)) / s;
-      main_mouse_y_ = static_cast<float>(GET_Y_LPARAM(lp)) / s;
-      if (main_mouse_down_ && root_mode_ == RootMode::Home &&
-          (topo_drag_candidate_id_ != 0 || !topo_drag_group_ids_.empty())) {
-        const float dx = main_mouse_x_ - topo_drag_press_x_;
-        const float dy = main_mouse_y_ - topo_drag_press_y_;
-        const double scale_safe = std::max(topo_viewport_.scale, 1e-6);
-        if (!topo_drag_group_ids_.empty()) {
-          if (!topo_dragging_group_ && std::hypot(dx, dy) >= 4.0F) {
-            topo_dragging_group_ = true;
-          }
+      main_mouse_x_ = static_cast<float>(GET_X_LPARAM(lp)) / scale;
+      main_mouse_y_ = static_cast<float>(GET_Y_LPARAM(lp)) / scale;
+      TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, hwnd, 0};
+      TrackMouseEvent(&tme);
+
+      if (root_mode_ == RootMode::Home &&
+          (topo_drag_candidate_id_ != 0 || topo_dragging_group_)) {
+        const float dx_px = main_mouse_x_ - topo_drag_press_x_;
+        const float dy_px = main_mouse_y_ - topo_drag_press_y_;
+        if (!topo_dragging_ &&
+            (std::fabs(dx_px) > 4.0F || std::fabs(dy_px) > 4.0F)) {
+          topo_dragging_ = true;
+        }
+        if (topo_dragging_ && topo_viewport_.scale > 0.0001) {
+          const double dx_world =
+              static_cast<double>(dx_px) / topo_viewport_.scale;
+          const double dy_world =
+              static_cast<double>(dy_px) / topo_viewport_.scale;
           if (topo_dragging_group_) {
-            auto snap = snap_dragged_group(
-                topo_drag_start_, topo_drag_group_ids_,
-                static_cast<double>(dx) / scale_safe,
-                static_cast<double>(dy) / scale_safe);
-            topo_preview_ = std::move(snap.items);
-            topo_guides_ = std::move(snap.guides);
-            topo_swap_preview_ = snap.is_swap;
-            SetCursor(LoadCursorW(nullptr, IDC_SIZEALL));
-            InvalidateRect(hwnd, nullptr, FALSE);
-            return 0;
-          }
-        } else if (topo_drag_candidate_id_ != 0) {
-          if (!topo_dragging_ && std::hypot(dx, dy) >= 4.0F) {
-            topo_dragging_ = true;
-            topo_selected_display_id_ = topo_drag_candidate_id_;
+            const auto res = snap_dragged_group(
+                topo_drag_start_, topo_drag_group_ids_, dx_world, dy_world);
+            topo_preview_ = res.items;
+            topo_guides_ = res.guides;
+            topo_swap_preview_ = res.is_swap;
+          } else {
+            double start_x = 0.0;
+            double start_y = 0.0;
             for (const auto& item : topo_drag_start_) {
               if (item.id == topo_drag_candidate_id_) {
-                if (item.is_deskmate_virtual && item.link_id != 0) {
-                  topo_selected_device_link_id_ = item.link_id;
-                  controller_.select_link(item.link_id);
-                } else if (!item.is_deskmate_virtual) {
-                  topo_selected_device_link_id_ = 0;
-                }
+                start_x = item.x;
+                start_y = item.y;
                 break;
               }
             }
+            const auto res = snap_dragged_display(
+                topo_drag_start_, topo_drag_candidate_id_,
+                start_x + dx_world, start_y + dy_world);
+            topo_preview_ = res.items;
+            topo_guides_ = res.guides;
+            topo_swap_preview_ = res.is_swap;
           }
-          if (topo_dragging_) {
-            for (const auto& orig : topo_drag_start_) {
-              if (orig.id == topo_drag_candidate_id_) {
-                const double cand_x =
-                    orig.x + static_cast<double>(dx) / scale_safe;
-                const double cand_y =
-                    orig.y + static_cast<double>(dy) / scale_safe;
-                auto snap = snap_dragged_display(
-                    topo_drag_start_, topo_drag_candidate_id_, cand_x, cand_y);
-                topo_preview_ = std::move(snap.items);
-                topo_guides_ = std::move(snap.guides);
-                topo_swap_preview_ = snap.is_swap;
-                break;
-              }
-            }
-            SetCursor(LoadCursorW(nullptr, IDC_SIZEALL));
-            InvalidateRect(hwnd, nullptr, FALSE);
-            return 0;
-          }
-        }
-      }
-
-      const bool in_body =
-          point_in_rect(main_mouse_x_, main_mouse_y_, right_viewport_rect_);
-      bool over_tile = false;
-      if (root_mode_ == RootMode::Home && !open_device_menu_.has_value() &&
-          in_body &&
-          point_in_rect(main_mouse_x_, main_mouse_y_, topo_canvas_rect_) &&
-          !point_in_rect(main_mouse_x_, main_mouse_y_,
-                         topo_refresh_btn_rect_)) {
-        for (const auto& tr : topo_tile_rects_) {
-          if (point_in_rect(main_mouse_x_, main_mouse_y_, tr.second)) {
-            over_tile = true;
-            break;
-          }
-        }
-        if (!over_tile && topo_group_box_valid_ &&
-            point_in_rect(main_mouse_x_, main_mouse_y_, topo_group_box_rect_)) {
-          over_tile = true;
-        }
-      }
-      const bool in_updates =
-          (root_mode_ == RootMode::Settings &&
-           settings_section_ == SettingsSection::Updates);
-      const bool over_clear_btn =
-          in_updates && editing_mirror_ && mirror_clear_btn_valid_ &&
-          point_in_rect(main_mouse_x_, main_mouse_y_, mirror_clear_btn_rect_);
-      const bool over_input =
-          in_updates && in_body && mirror_box_valid_ && !over_clear_btn &&
-          point_in_rect(main_mouse_x_, main_mouse_y_, mirror_box_rect_);
-      int hover_idx = -1;
-      for (int i = static_cast<int>(main_hits_.size()) - 1; i >= 0; --i) {
-        if (point_in_rect(main_mouse_x_, main_mouse_y_,
-                          main_hits_[static_cast<std::size_t>(i)].rect)) {
-          hover_idx = i;
-          break;
-        }
-      }
-      const bool over_hit = (hover_idx >= 0);
-      LPCWSTR cursor_id = IDC_ARROW;
-      if (over_tile) {
-        cursor_id = IDC_SIZEALL;
-      } else if (over_input) {
-        cursor_id = IDC_IBEAM;
-      } else if (over_hit) {
-        cursor_id = IDC_HAND;
-      }
-      SetCursor(LoadCursorW(nullptr, cursor_id));
-      if (main_mouse_down_ || hover_idx != main_hover_index_ ||
-          over_tile != main_over_tile_ || over_input != main_over_input_) {
-        main_hover_index_ = hover_idx;
-        main_over_tile_ = over_tile;
-        main_over_input_ = over_input;
-        InvalidateRect(hwnd, nullptr, FALSE);
-      }
-      return 0;
-    }
-    case WM_LBUTTONDOWN: {
-      const float s = dpi_scale(hwnd);
-      main_mouse_x_ = static_cast<float>(GET_X_LPARAM(lp)) / s;
-      main_mouse_y_ = static_cast<float>(GET_Y_LPARAM(lp)) / s;
-
-      // Clicking outside the open custom dropdown dismisses it immediately
-      if (open_device_menu_.has_value() &&
-          !point_in_rect(main_mouse_x_, main_mouse_y_, open_menu_panel_rect_) &&
-          !point_in_rect(main_mouse_x_, main_mouse_y_,
-                         open_device_menu_->anchor_rect)) {
-        close_device_dropdown();
-        return 0;
-      }
-
-      main_mouse_down_ = true;
-      topo_drag_candidate_id_ = 0;
-      topo_drag_group_ids_.clear();
-      topo_dragging_ = false;
-      topo_dragging_group_ = false;
-      const bool in_body =
-          point_in_rect(main_mouse_x_, main_mouse_y_, right_viewport_rect_);
-      if (editing_mirror_ && root_mode_ == RootMode::Settings &&
-          settings_section_ == SettingsSection::Updates) {
-        const bool on_clear =
-            mirror_clear_btn_valid_ &&
-            point_in_rect(main_mouse_x_, main_mouse_y_, mirror_clear_btn_rect_);
-        if (!on_clear && in_body && mirror_box_valid_ &&
-            point_in_rect(main_mouse_x_, main_mouse_y_, mirror_box_rect_)) {
-          const float local_x = main_mouse_x_ - (mirror_box_rect_.left + 12.0F);
-          mirror_caret_ = mirror_hit_test_index(local_x);
-          if ((GetKeyState(VK_SHIFT) & 0x8000) == 0) {
-            mirror_sel_anchor_ = mirror_caret_;
-          }
-          main_mouse_down_ = false;
-          reset_mirror_caret_blink();
-          SetFocus(hwnd);
           InvalidateRect(hwnd, nullptr, FALSE);
           return 0;
         }
-        if (!point_in_rect(main_mouse_x_, main_mouse_y_, mirror_row_rect_)) {
-          cancel_mirror_edit();
+      }
+
+      main_over_input_ =
+          (rename_input_.rect_valid &&
+           point_in_rect(main_mouse_x_, main_mouse_y_, rename_input_.rect)) ||
+          (settings_search_input_.rect_valid &&
+           point_in_rect(main_mouse_x_, main_mouse_y_,
+                         settings_search_input_.rect)) ||
+          (custom_hex_input_.rect_valid &&
+           point_in_rect(main_mouse_x_, main_mouse_y_, custom_hex_input_.rect)) ||
+          (mirror_input_.rect_valid &&
+           point_in_rect(main_mouse_x_, main_mouse_y_, mirror_input_.rect));
+      InvalidateRect(hwnd, nullptr, FALSE);
+      return 0;
+    }
+    case WM_MOUSELEAVE:
+      main_mouse_x_ = -1.0F;
+      main_mouse_y_ = -1.0F;
+      main_mouse_down_ = false;
+      main_over_input_ = false;
+      InvalidateRect(hwnd, nullptr, FALSE);
+      return 0;
+    case WM_SETCURSOR:
+      if (LOWORD(lp) == HTCLIENT) {
+        if (main_over_input_) {
+          SetCursor(LoadCursorW(nullptr, IDC_IBEAM));
+          return TRUE;
+        }
+        if (topo_dragging_) {
+          SetCursor(LoadCursorW(nullptr, IDC_SIZEALL));
+          return TRUE;
         }
       }
-      if (root_mode_ == RootMode::Home && !open_device_menu_.has_value() &&
-          in_body &&
-          point_in_rect(main_mouse_x_, main_mouse_y_, topo_canvas_rect_) &&
-          !point_in_rect(main_mouse_x_, main_mouse_y_,
-                         topo_refresh_btn_rect_)) {
+      break;
+    case WM_LBUTTONDOWN: {
+      main_mouse_x_ = static_cast<float>(GET_X_LPARAM(lp)) / scale;
+      main_mouse_y_ = static_cast<float>(GET_Y_LPARAM(lp)) / scale;
+      main_mouse_down_ = true;
+      SetFocus(hwnd);
+
+      // Check unified D2D text inputs first
+      D2DTextInput* inputs[] = {&rename_input_, &settings_search_input_,
+                                &custom_hex_input_, &mirror_input_};
+      IDWriteTextFormat* fmts[] = {f_ui_12_.Get(), f_ui_11_.Get(),
+                                   f_mono_10_.Get(), f_mono_10_.Get()};
+      bool hit_any_input = false;
+      for (int i = 0; i < 4; ++i) {
+        if (inputs[i]->clear_valid &&
+            point_in_rect(main_mouse_x_, main_mouse_y_, inputs[i]->clear_rect)) {
+          const bool was_active = inputs[i]->active;
+          inputs[i]->text.clear();
+          inputs[i]->caret = 0;
+          inputs[i]->sel_anchor = 0;
+          if (inputs[i]->on_change) {
+            inputs[i]->on_change("");
+          }
+          if (!was_active && inputs[i]->on_commit) {
+            inputs[i]->on_commit("");
+          }
+          hit_any_input = true;
+          InvalidateRect(hwnd, nullptr, FALSE);
+          break;
+        }
+        if (inputs[i]->rect_valid &&
+            point_in_rect(main_mouse_x_, main_mouse_y_, inputs[i]->rect)) {
+          deactivate_all_inputs(inputs[i]);
+          if (!inputs[i]->active) {
+            inputs[i]->active = true;
+            inputs[i]->caret = inputs[i]->text.size();
+            inputs[i]->sel_anchor = inputs[i]->caret;
+          }
+          inputs[i]->handle_click(main_mouse_x_, res_, fmts[i]);
+          reset_caret_blink();
+          hit_any_input = true;
+          InvalidateRect(hwnd, nullptr, FALSE);
+          break;
+        }
+      }
+      if (!hit_any_input) {
+        deactivate_all_inputs(nullptr);
+        reset_caret_blink();
+      }
+
+      // Check topology drag start in Home mode (exclude floating overlay pills/toolbar)
+      bool over_topo_overlay = false;
+      for (const auto& ov : topo_overlay_rects_) {
+        if (point_in_rect(main_mouse_x_, main_mouse_y_, ov)) {
+          over_topo_overlay = true;
+          break;
+        }
+      }
+      if (!over_topo_overlay && root_mode_ == RootMode::Home &&
+          point_in_rect(main_mouse_x_, main_mouse_y_, topo_canvas_rect_)) {
+        if (topo_group_box_valid_ &&
+            point_in_rect(main_mouse_x_, main_mouse_y_, topo_group_box_rect_)) {
+          const auto group_ids = selected_group_display_ids(topo_base_items_);
+          if (group_ids.size() >= 2) {
+            topo_dragging_group_ = true;
+            topo_drag_group_ids_ = group_ids;
+            topo_drag_start_ = topo_base_items_;
+            topo_preview_ = topo_base_items_;
+            topo_drag_press_x_ = main_mouse_x_;
+            topo_drag_press_y_ = main_mouse_y_;
+            SetCapture(hwnd);
+          }
+        }
         for (auto it = topo_tile_rects_.rbegin(); it != topo_tile_rects_.rend();
              ++it) {
           if (point_in_rect(main_mouse_x_, main_mouse_y_, it->second)) {
+            topo_selected_display_id_ = it->first;
             topo_drag_candidate_id_ = it->first;
+            topo_dragging_group_ = false;
+            topo_drag_start_ = topo_base_items_;
+            topo_preview_ = topo_base_items_;
             topo_drag_press_x_ = main_mouse_x_;
             topo_drag_press_y_ = main_mouse_y_;
-            topo_drag_start_ = topo_base_items_;
+            SetCapture(hwnd);
+            for (const auto& d : topo_base_items_) {
+              if (d.id == it->first && d.link_id != 0) {
+                topo_selected_device_link_id_ = d.link_id;
+                controller_.select_link(d.link_id);
+                break;
+              }
+            }
             break;
           }
         }
-        if (topo_drag_candidate_id_ == 0 && topo_group_box_valid_ &&
-            point_in_rect(main_mouse_x_, main_mouse_y_, topo_group_box_rect_)) {
-          topo_drag_group_ids_ = selected_group_display_ids(topo_base_items_);
-          topo_drag_press_x_ = main_mouse_x_;
-          topo_drag_press_y_ = main_mouse_y_;
-          topo_drag_start_ = topo_base_items_;
-        }
       }
-      SetCapture(hwnd);
+
       InvalidateRect(hwnd, nullptr, FALSE);
       return 0;
     }
     case WM_LBUTTONUP: {
-      const float s = dpi_scale(hwnd);
-      main_mouse_x_ = static_cast<float>(GET_X_LPARAM(lp)) / s;
-      main_mouse_y_ = static_cast<float>(GET_Y_LPARAM(lp)) / s;
-      const bool was_down = main_mouse_down_;
+      main_mouse_x_ = static_cast<float>(GET_X_LPARAM(lp)) / scale;
+      main_mouse_y_ = static_cast<float>(GET_Y_LPARAM(lp)) / scale;
       main_mouse_down_ = false;
-      ReleaseCapture();
-
-      if (!topo_drag_group_ids_.empty()) {
-        const bool was_dragging = topo_dragging_group_;
-        topo_drag_group_ids_.clear();
-        topo_dragging_group_ = false;
-        if (was_dragging && !topo_preview_.empty()) {
-          std::vector<TopologyDisplayItem> real_items;
+      if (GetCapture() == hwnd) {
+        ReleaseCapture();
+      }
+      if (topo_dragging_) {
+        if (topo_drag_candidate_id_ == kGhostPreviewDisplayId &&
+            !topo_preview_.empty()) {
+          const TopologyDisplayItem* primary = nullptr;
+          const TopologyDisplayItem* ghost = nullptr;
           for (const auto& item : topo_preview_) {
-            if (!item.is_ghost_preview) real_items.push_back(item);
+            if (item.is_primary) primary = &item;
+            if (item.id == kGhostPreviewDisplayId) ghost = &item;
           }
-          const auto normalized = normalize_to_primary_origin(real_items);
+          if (primary != nullptr && ghost != nullptr) {
+            const int code = infer_cardinal_position_code(*primary, *ghost);
+            if (code >= 0 && code <= 3) {
+              controller_.set_default_position(
+                  static_cast<DisplayPosition>(code));
+            }
+          }
+        } else if (!topo_preview_.empty()) {
           std::vector<MonitorPlacement> placements;
-          placements.reserve(normalized.size());
-          for (const auto& item : normalized) {
+          placements.reserve(topo_preview_.size());
+          for (const auto& item : topo_preview_) {
+            if (item.is_ghost_preview) continue;
             MonitorPlacement mp;
             mp.handle = item.handle;
             mp.device_name = item.device_name;
-            mp.left = static_cast<int>(std::llround(item.x));
-            mp.top = static_cast<int>(std::llround(item.y));
+            mp.left = static_cast<int>(std::lround(item.x));
+            mp.top = static_cast<int>(std::lround(item.y));
             mp.primary = item.is_primary;
             placements.push_back(std::move(mp));
           }
-          controller_.apply_display_layout(placements);
-        }
-        topo_preview_.clear();
-        topo_guides_.clear();
-        topo_swap_preview_ = false;
-        refresh_now();
-        return 0;
-      }
-
-      if (topo_drag_candidate_id_ != 0) {
-        const std::uint32_t did = topo_drag_candidate_id_;
-        const bool was_dragging = topo_dragging_;
-        topo_drag_candidate_id_ = 0;
-        topo_dragging_ = false;
-        if (was_dragging && !topo_preview_.empty()) {
-          if (did == kGhostPreviewDisplayId) {
-            const TopologyDisplayItem* primary = nullptr;
-            const TopologyDisplayItem* ghost = nullptr;
-            for (const auto& item : topo_preview_) {
-              if (item.is_primary) primary = &item;
-              if (item.is_ghost_preview) ghost = &item;
-            }
-            if (primary != nullptr && ghost != nullptr) {
-              const int code = infer_cardinal_position_code(*primary, *ghost);
-              controller_.set_default_position(
-                  static_cast<DisplayPosition>(std::clamp(code, 0, 3)));
-            }
-          } else {
-            std::vector<TopologyDisplayItem> real_items;
-            for (const auto& item : topo_preview_) {
-              if (!item.is_ghost_preview) {
-                real_items.push_back(item);
-              }
-            }
-            const auto normalized = normalize_to_primary_origin(real_items);
-            std::vector<MonitorPlacement> placements;
-            placements.reserve(normalized.size());
-            for (const auto& item : normalized) {
-              MonitorPlacement mp;
-              mp.handle = item.handle;
-              mp.device_name = item.device_name;
-              mp.left = static_cast<int>(std::llround(item.x));
-              mp.top = static_cast<int>(std::llround(item.y));
-              mp.primary = item.is_primary;
-              placements.push_back(std::move(mp));
-            }
+          if (!placements.empty()) {
             controller_.apply_display_layout(placements);
           }
-        } else {
-          topo_selected_display_id_ = did;
-          for (const auto& item : topo_drag_start_) {
-            if (item.id == did) {
-              if (item.is_deskmate_virtual && item.link_id != 0) {
-                topo_selected_device_link_id_ = item.link_id;
-                controller_.select_link(item.link_id);
-              } else if (!item.is_deskmate_virtual) {
-                topo_selected_device_link_id_ = 0;
-              }
-              break;
-            }
-          }
         }
-        topo_preview_.clear();
-        topo_guides_.clear();
-        topo_swap_preview_ = false;
+        reset_topology_interaction();
         refresh_now();
         return 0;
       }
+      reset_topology_interaction();
 
-      if (was_down) {
-        for (auto it = main_hits_.rbegin(); it != main_hits_.rend(); ++it) {
-          if (point_in_rect(main_mouse_x_, main_mouse_y_, it->rect)) {
-            auto fn = it->action;
-            fn();
-            break;
-          }
+      for (auto it = main_hits_.rbegin(); it != main_hits_.rend(); ++it) {
+        if (point_in_rect(main_mouse_x_, main_mouse_y_, it->rect) &&
+            it->action) {
+          auto fn = it->action;
+          fn();
+          return 0;
         }
       }
       InvalidateRect(hwnd, nullptr, FALSE);
+      return 0;
+    }
+    case WM_CAPTURECHANGED:
+      main_mouse_down_ = false;
+      reset_topology_interaction();
+      InvalidateRect(hwnd, nullptr, FALSE);
+      return 0;
+    case WM_RBUTTONUP: {
+      main_mouse_x_ = static_cast<float>(GET_X_LPARAM(lp)) / scale;
+      main_mouse_y_ = static_cast<float>(GET_Y_LPARAM(lp)) / scale;
+      for (auto it = main_hits_.rbegin(); it != main_hits_.rend(); ++it) {
+        if (point_in_rect(main_mouse_x_, main_mouse_y_, it->rect) &&
+            it->right_action) {
+          auto fn = it->right_action;
+          fn();
+          return 0;
+        }
+      }
       return 0;
     }
     case WM_MOUSEWHEEL: {
-      const int delta = GET_WHEEL_DELTA_WPARAM(wp);
-      if (point_in_rect(main_mouse_x_, main_mouse_y_, sidebar_viewport_rect_)) {
-        sidebar_scroll_y_ = std::clamp(
-            sidebar_scroll_y_ - static_cast<float>(delta) * 0.45F, 0.0F,
-            sidebar_max_scroll_);
-      } else {
-        right_scroll_y_ = std::clamp(
-            right_scroll_y_ - static_cast<float>(delta) * 0.45F, 0.0F,
-            right_max_scroll_);
+      POINT wpt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+      ScreenToClient(hwnd, &wpt);
+      const float wx = static_cast<float>(wpt.x) / scale;
+      const float wy = static_cast<float>(wpt.y) / scale;
+      const float delta =
+          static_cast<float>(GET_WHEEL_DELTA_WPARAM(wp)) / 120.0F * 44.0F;
+      if (point_in_rect(wx, wy, sidebar_viewport_rect_)) {
+        sidebar_scroll_y_ =
+            std::clamp(sidebar_scroll_y_ - delta, 0.0F, sidebar_max_scroll_);
+        InvalidateRect(hwnd, nullptr, FALSE);
+      } else if (point_in_rect(wx, wy, right_viewport_rect_)) {
+        right_scroll_y_ =
+            std::clamp(right_scroll_y_ - delta, 0.0F, right_max_scroll_);
+        if (root_mode_ == RootMode::Settings) {
+          update_settings_scrollspy();
+        }
+        InvalidateRect(hwnd, nullptr, FALSE);
       }
-      InvalidateRect(hwnd, nullptr, FALSE);
       return 0;
     }
-    case kMsgTrayIcon:
-      if (LOWORD(lp) == WM_LBUTTONUP || LOWORD(lp) == WM_LBUTTONDBLCLK) {
+    case WM_KEYDOWN: {
+      if (auto* inp = active_text_input(); inp != nullptr) {
+        if (inp->handle_keydown(hwnd, wp)) {
+          reset_caret_blink();
+          InvalidateRect(hwnd, nullptr, FALSE);
+          return 0;
+        }
+      }
+      if (wp == VK_ESCAPE && root_mode_ != RootMode::Home) {
+        root_mode_ = RootMode::Home;
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+      }
+      break;
+    }
+    case WM_CHAR: {
+      if (auto* inp = active_text_input(); inp != nullptr) {
+        if (inp->handle_char(wp)) {
+          reset_caret_blink();
+          InvalidateRect(hwnd, nullptr, FALSE);
+          return 0;
+        }
+      }
+      break;
+    }
+    case WM_IME_COMPOSITION: {
+      if (auto* inp = active_text_input(); inp != nullptr) {
+        if (inp->handle_ime_composition(hwnd, lp)) {
+          reset_caret_blink();
+          InvalidateRect(hwnd, nullptr, FALSE);
+          return 0;
+        }
+      }
+      break;
+    }
+    case kMsgTrayIcon: {
+      if (lp == WM_LBUTTONUP) {
         toggle_tray_popover();
-      } else if (LOWORD(lp) == WM_RBUTTONUP || LOWORD(lp) == WM_CONTEXTMENU) {
+      } else if (lp == WM_LBUTTONDBLCLK) {
+        show_main_window();
+      } else if (lp == WM_RBUTTONUP || lp == WM_CONTEXTMENU) {
         show_tray_context_menu();
       }
+      return 0;
+    }
+    case WM_CLIPBOARDUPDATE:
+      handle_clipboard_update();
+      return 0;
+    case WM_DEVICECHANGE:
+      if (wp == DBT_DEVICEARRIVAL || wp == DBT_DEVICEREMOVECOMPLETE ||
+          wp == DBT_DEVNODES_CHANGED) {
+        controller_.notify_device_change();
+      }
+      return 0;
+    case WM_DISPLAYCHANGE:
+      controller_.refresh_displays();
+      refresh_now();
+      return 0;
+    case WM_SETTINGCHANGE:
+      update_theme_from_system(true);
+      InvalidateRect(hwnd, nullptr, FALSE);
       return 0;
     case WM_WTSSESSION_CHANGE:
       if (wp == WTS_SESSION_LOCK) {
@@ -1242,35 +1741,139 @@ LRESULT StudioWindowController::handle_main_msg(HWND hwnd, UINT msg, WPARAM wp,
       return 0;
     case WM_POWERBROADCAST:
       if (wp == PBT_APMSUSPEND) {
-        KillTimer(hwnd, kTimerPowerResumeId);
         controller_.handle_host_event(deskmate::protocol::HostEvent::WillSleep);
       } else if (wp == PBT_APMRESUMEAUTOMATIC || wp == PBT_APMRESUMESUSPEND) {
-        SetTimer(hwnd, kTimerPowerResumeId, 1200, nullptr);
+        SetTimer(hwnd, kTimerPowerResumeId, 900, nullptr);
       }
       return TRUE;
-    case WM_DEVICECHANGE:
-      controller_.notify_device_change();
-      return TRUE;
-    case WM_CLIPBOARDUPDATE:
-      handle_clipboard_update();
-      return 0;
     case WM_CLOSE:
-      if (!quitting_ && tray_added_) {
+      if (!quitting_) {
         ShowWindow(hwnd, SW_HIDE);
         update_refresh_timer();
         return 0;
       }
-      request_quit();
-      return 0;
-    case WM_QUERYENDSESSION:
-    case WM_ENDSESSION:
-      if (msg == WM_ENDSESSION && wp != 0) {
-        request_quit();
+      break;
+    case WM_DESTROY:
+      if (quitting_) {
+        PostQuitMessage(0);
       }
-      return TRUE;
+      return 0;
     default:
-      return DefWindowProcW(hwnd, msg, wp, lp);
+      break;
   }
+  return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+int StudioWindowController::run() {
+  SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+  if (!res_.init_factories()) {
+    return 1;
+  }
+  init_fonts();
+  settings_search_input_.on_change = [this](const std::string&) {
+    right_scroll_y_ = 0.0F;
+  };
+  custom_hex_input_.on_commit = [this](const std::string& raw) {
+    const std::string val =
+        normalize_hex_color(raw, state_.ui_accent_custom_hex);
+    custom_hex_input_.set_text_silent(val);
+    controller_.set_ui_accent_custom_hex(val);
+    controller_.set_ui_accent_preset("custom");
+    refresh_now();
+  };
+  mirror_input_.on_commit = [this](const std::string& raw) {
+    controller_.set_update_mirror_prefix(raw);
+    refresh_now();
+  };
+  state_ = controller_.snapshot_ui_state();
+  sidebar_collapsed_ = state_.ui_sidebar_collapsed;
+  update_theme_from_system(false);
+
+  HINSTANCE inst = GetModuleHandleW(nullptr);
+  app_icon_big_ = static_cast<HICON>(LoadImageW(
+      inst, MAKEINTRESOURCEW(IDI_DESKMATE_APP), IMAGE_ICON, 32, 32, 0));
+  app_icon_small_ = static_cast<HICON>(LoadImageW(
+      inst, MAKEINTRESOURCEW(IDI_DESKMATE_APP), IMAGE_ICON, 16, 16, 0));
+
+  WNDCLASSEXW wc{};
+  wc.cbSize = sizeof(wc);
+  wc.style = CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS;
+  wc.lpfnWndProc = &StudioWindowController::main_wnd_proc;
+  wc.hInstance = inst;
+  wc.hIcon = app_icon_big_;
+  wc.hIconSm = app_icon_small_;
+  wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+  wc.lpszClassName = L"DeskMateStudioOinkMain";
+  RegisterClassExW(&wc);
+
+  WNDCLASSEXW pwc{};
+  pwc.cbSize = sizeof(pwc);
+  pwc.style = CS_HREDRAW | CS_VREDRAW;
+  pwc.lpfnWndProc = &StudioWindowController::popover_wnd_proc;
+  pwc.hInstance = inst;
+  pwc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+  pwc.lpszClassName = L"DeskMateStudioOinkPopover";
+  RegisterClassExW(&pwc);
+
+  const float scale = initial_dpi_scale();
+  const int win_w = static_cast<int>(std::lround(960.0F * scale));
+  const int win_h = static_cast<int>(std::lround(640.0F * scale));
+
+  // Borderless main window preserving Aero Snap, minimize/maximize & DWM shadow
+  const DWORD style = WS_POPUP | WS_THICKFRAME | WS_MINIMIZEBOX |
+                      WS_MAXIMIZEBOX | WS_SYSMENU | WS_CLIPCHILDREN;
+  main_hwnd_ = CreateWindowExW(
+      WS_EX_APPWINDOW, wc.lpszClassName, L"桌伴副屏 · DeskMate", style,
+      CW_USEDEFAULT, CW_USEDEFAULT, win_w, win_h, nullptr, nullptr, inst, this);
+  if (main_hwnd_ == nullptr) {
+    return 1;
+  }
+
+  // Win11 rounded corners + subtle native shadow frame
+  const DWORD corner = kDwmCornerRound;
+  DwmSetWindowAttribute(main_hwnd_, kDwmWindowCornerPreference, &corner,
+                        sizeof(corner));
+  const MARGINS margins{0, 0, 0, 1};
+  DwmExtendFrameIntoClientArea(main_hwnd_, &margins);
+
+  popover_hwnd_ = CreateWindowExW(
+      WS_EX_TOOLWINDOW | WS_EX_TOPMOST, pwc.lpszClassName, L"",
+      WS_POPUP | WS_CLIPCHILDREN, 0, 0, 332, 340, main_hwnd_, nullptr, inst,
+      this);
+  if (popover_hwnd_ != nullptr) {
+    DwmSetWindowAttribute(popover_hwnd_, kDwmWindowCornerPreference, &corner,
+                          sizeof(corner));
+  }
+
+  popup_menu_ = std::make_unique<StudioPopupMenu>(res_);
+  perf_window_ = std::make_unique<StudioPerfWindow>(controller_, res_);
+  update_theme_from_system(true);
+
+  DEV_BROADCAST_DEVICEINTERFACE_W filter{};
+  filter.dbcc_size = sizeof(filter);
+  filter.dbcc_devicetype = DBT_DEVTYP_DEVICEINTERFACE;
+  filter.dbcc_classguid = kUsbDeviceInterfaceGuid;
+  usb_notify_ = RegisterDeviceNotificationW(
+      main_hwnd_, &filter, DEVICE_NOTIFY_WINDOW_HANDLE);
+
+  WTSRegisterSessionNotification(main_hwnd_, NOTIFY_FOR_THIS_SESSION);
+  clipboard_listener_added_ =
+      (AddClipboardFormatListener(main_hwnd_) != FALSE);
+
+  install_tray_icon();
+  SetWindowPos(main_hwnd_, nullptr, 0, 0, win_w, win_h,
+               SWP_NOMOVE | SWP_NOZORDER | SWP_FRAMECHANGED);
+  ShowWindow(main_hwnd_, SW_SHOW);
+  UpdateWindow(main_hwnd_);
+  update_refresh_timer();
+
+  MSG msg{};
+  while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+    TranslateMessage(&msg);
+    DispatchMessageW(&msg);
+  }
+  cleanup();
+  return static_cast<int>(msg.wParam);
 }
 
 }  // namespace deskmate::windows::studio_ui
@@ -1278,9 +1881,17 @@ LRESULT StudioWindowController::handle_main_msg(HWND hwnd, UINT msg, WPARAM wp,
 namespace deskmate::windows {
 
 int run_studio_ui(HostController& controller) {
-  studio_ui::StudioWindowController app(controller);
-  return app.run();
+  studio_ui::StudioWindowController win(controller);
+  return win.run();
 }
+
+}  // namespace deskmate::windows
+
+#else
+
+namespace deskmate::windows {
+
+int run_studio_ui(HostController&) { return 0; }
 
 }  // namespace deskmate::windows
 

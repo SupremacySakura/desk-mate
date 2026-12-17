@@ -1,4 +1,5 @@
 #include "deskmate/windows/host_controller.hpp"
+#include "deskmate/windows/studio_ui_model.hpp"
 
 #include <algorithm>
 #include <array>
@@ -1360,6 +1361,81 @@ void HostController::cleanup_legacy_update_files() {
   if (!summary.message.empty()) {
     append_log("[update] " + summary.message);
   }
+}
+
+void HostController::set_link_quality_preset(
+    std::uint64_t link_id, deskmate::protocol::StreamQualityPreset preset) {
+  std::shared_ptr<LinkChannel> ch;
+  {
+    std::lock_guard lock(mutex_);
+    auto it = channels_.find(link_id);
+    if (it == channels_.end()) {
+      return;
+    }
+    ch = it->second;
+    ch->quality_override = preset;
+    ch->capture_force_restart.store(true, std::memory_order_release);
+    ch->capture_dirty.store(true, std::memory_order_release);
+  }
+  if (ch != nullptr) {
+    request_capture_sync(ch, true);
+    {
+      std::lock_guard wlock(ch->wake_mutex);
+      ch->wakeup = true;
+    }
+    wake_channel(ch);
+  }
+}
+
+void HostController::set_ui_theme_mode(const std::string& mode) {
+  std::lock_guard lock(mutex_);
+  ui_theme_mode_ = normalize_theme_mode(mode);
+  store_.prefs().ui_theme_mode = ui_theme_mode_;
+  store_.save();
+}
+
+void HostController::set_ui_accent_preset(const std::string& preset) {
+  std::lock_guard lock(mutex_);
+  ui_accent_preset_ = normalize_accent_preset(preset);
+  store_.prefs().ui_accent_preset = ui_accent_preset_;
+  store_.save();
+}
+
+void HostController::set_ui_accent_custom_hex(const std::string& hex) {
+  std::lock_guard lock(mutex_);
+  ui_accent_custom_hex_ = normalize_hex_color(hex, ui_accent_custom_hex_);
+  ui_accent_preset_ = "custom";
+  store_.prefs().ui_accent_custom_hex = ui_accent_custom_hex_;
+  store_.prefs().ui_accent_preset = ui_accent_preset_;
+  store_.save();
+}
+
+void HostController::set_ui_reduce_motion(bool enabled) {
+  std::lock_guard lock(mutex_);
+  ui_reduce_motion_ = enabled;
+  store_.prefs().ui_reduce_motion = enabled;
+  store_.save();
+}
+
+void HostController::set_ui_sidebar_collapsed(bool collapsed) {
+  std::lock_guard lock(mutex_);
+  ui_sidebar_collapsed_ = collapsed;
+  store_.prefs().ui_sidebar_collapsed = collapsed;
+  store_.save();
+}
+
+void HostController::set_perf_window_pinned(bool pinned) {
+  std::lock_guard lock(mutex_);
+  perf_window_pinned_ = pinned;
+  store_.prefs().perf_window_pinned = pinned;
+  store_.save();
+}
+
+void HostController::set_perf_window_compact(bool compact) {
+  std::lock_guard lock(mutex_);
+  perf_window_compact_ = compact;
+  store_.prefs().perf_window_compact = compact;
+  store_.save();
 }
 
 bool is_current_process_elevated() noexcept {

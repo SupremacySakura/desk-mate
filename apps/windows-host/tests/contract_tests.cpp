@@ -14,6 +14,8 @@
 #include "deskmate/windows/host_state.hpp"
 #include "deskmate/windows/input_injector.hpp"
 #include "deskmate/windows/lan_link_transport.hpp"
+#include "deskmate/windows/qr_encoder.hpp"
+#include "deskmate/windows/studio_ui_model.hpp"
 #include "deskmate/windows/trackpad_engine.hpp"
 #include "deskmate/windows/libusb_aoa.hpp"
 #include "deskmate/windows/uipi_guard.hpp"
@@ -5938,6 +5940,280 @@ void test_windows_lan_preferences_and_usb_first_arbiter() {
   CHECK(!arbiter.is_lan_silenced(lan_key));
 }
 
+void test_windows_oink_palette_accents_and_ui_prefs_roundtrip() {
+  using namespace deskmate::windows;
+
+  // 1. Theme mode & accent preset normalization.
+  CHECK(normalize_theme_mode("light") == "light");
+  CHECK(normalize_theme_mode("DARK") == "dark");
+  CHECK(normalize_theme_mode("system") == "system");
+  CHECK(normalize_theme_mode("bogus") == "system");
+
+  CHECK(normalize_accent_preset("amber") == "amber");
+  CHECK(normalize_accent_preset("PINK") == "pink");
+  CHECK(normalize_accent_preset("blue") == "blue");
+  CHECK(normalize_accent_preset("teal") == "teal");
+  CHECK(normalize_accent_preset("violet") == "violet");
+  CHECK(normalize_accent_preset("orange") == "orange");
+  CHECK(normalize_accent_preset("custom") == "custom");
+  CHECK(normalize_accent_preset("unknown") == "amber");
+
+  // 2. 6 Oink accent presets + custom #RRGGBB WCAG luminance.
+  const auto& presets = oink_accent_presets();
+  CHECK(presets.size() == 6U);
+  CHECK(presets[0].id == "amber" && presets[0].hex == "#F5B82E");
+  CHECK(presets[1].id == "pink" && presets[1].hex == "#FF6B8E");
+  CHECK(presets[2].id == "blue" && presets[2].hex == "#2E7BFF");
+  CHECK(presets[3].id == "teal" && presets[3].hex == "#0D9488");
+  CHECK(presets[4].id == "violet" && presets[4].hex == "#8B5CF6");
+  CHECK(presets[5].id == "orange" && presets[5].hex == "#FF7A2F");
+
+  const auto amber = resolve_oink_accent("amber", "#123456");
+  CHECK(amber.preset_id == "amber");
+  CHECK(amber.hex == "#F5B82E");
+  CHECK(amber.on_accent.r < 0.2f);  // dark text on bright amber
+
+  const auto blue = resolve_oink_accent("blue", "#123456");
+  CHECK(blue.preset_id == "blue");
+  CHECK(blue.on_accent.r > 0.9f);   // white text on blue
+
+  uint32_t parsed = 0;
+  CHECK(parse_hex_rgb("#1a2B3c", &parsed) && parsed == 0x1A2B3CU);
+  CHECK(parse_hex_rgb("ff00aa", &parsed) && parsed == 0xFF00AAU);
+  CHECK(!parse_hex_rgb("#12345", &parsed));
+  CHECK(!parse_hex_rgb("#GGGGGG", &parsed));
+  CHECK(normalize_hex_color("  #a1b2c3 ") == "#A1B2C3");
+  CHECK(normalize_hex_color("invalid", "#F5B82E") == "#F5B82E");
+
+  const auto custom_light = resolve_oink_accent("custom", "#FFF2A6");
+  CHECK(custom_light.preset_id == "custom");
+  CHECK(custom_light.hex == "#FFF2A6");
+  CHECK(custom_light.on_accent.r < 0.2f);
+  CHECK(std::abs(custom_light.accent_soft.a - 0.18f) < 0.01f);
+
+  const auto custom_dark = resolve_oink_accent("custom", "#162A5C");
+  CHECK(custom_dark.on_accent.r > 0.9f);
+
+  // 3. Light vs Dark Oink surfaces.
+  const auto light = resolve_oink_theme("light", true, "amber", "#F5B82E");
+  CHECK(!light.dark);
+  CHECK(light.surface.r > 0.99f && light.surface.g > 0.99f && light.surface.b > 0.99f);
+  CHECK(light.text.r < 0.15f);
+
+  const auto dark = resolve_oink_theme("dark", false, "violet", "#F5B82E");
+  CHECK(dark.dark);
+  CHECK(dark.surface.r < 0.15f && dark.surface.b < 0.12f);  // warm charcoal #1B1A18
+  CHECK(dark.text.r > 0.9f);
+  CHECK(dark.accent.preset_id == "violet");
+
+  const auto sys_dark = resolve_oink_theme("system", true, "teal", "#F5B82E");
+  CHECK(sys_dark.dark);
+
+  // 4. SettingsStore persistence for the 7 new Oink UI & perf fields.
+  const auto tmp = (std::filesystem::temp_directory_path() /
+                    "deskmate_oink_ui_prefs_test.json")
+                       .string();
+  std::error_code ec;
+  std::filesystem::remove(tmp, ec);
+  {
+    SettingsStore store(tmp);
+    CHECK(store.prefs().ui_theme_mode == "system");
+    CHECK(store.prefs().ui_accent_preset == "amber");
+    CHECK(store.prefs().ui_accent_custom_hex == "#F5B82E");
+    CHECK(!store.prefs().ui_reduce_motion);
+    CHECK(!store.prefs().ui_sidebar_collapsed);
+    CHECK(store.prefs().perf_window_pinned);
+    CHECK(!store.prefs().perf_window_compact);
+
+    store.prefs().ui_theme_mode = "dark";
+    store.prefs().ui_accent_preset = "custom";
+    store.prefs().ui_accent_custom_hex = "#3A86FF";
+    store.prefs().ui_reduce_motion = true;
+    store.prefs().ui_sidebar_collapsed = true;
+    store.prefs().perf_window_pinned = false;
+    store.prefs().perf_window_compact = true;
+    CHECK(store.save());
+  }
+  {
+    SettingsStore reloaded(tmp);
+    CHECK(reloaded.prefs().ui_theme_mode == "dark");
+    CHECK(reloaded.prefs().ui_accent_preset == "custom");
+    CHECK(reloaded.prefs().ui_accent_custom_hex == "#3A86FF");
+    CHECK(reloaded.prefs().ui_reduce_motion);
+    CHECK(reloaded.prefs().ui_sidebar_collapsed);
+    CHECK(!reloaded.prefs().perf_window_pinned);
+    CHECK(reloaded.prefs().perf_window_compact);
+  }
+  // Legacy JSON without new keys still loads defaults safely.
+  {
+    std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+    out << "{\"allow_input\": true}";
+  }
+  {
+    SettingsStore legacy(tmp);
+    CHECK(legacy.prefs().ui_theme_mode == "system");
+    CHECK(legacy.prefs().ui_accent_preset == "amber");
+    CHECK(legacy.prefs().ui_accent_custom_hex == "#F5B82E");
+    CHECK(legacy.prefs().perf_window_pinned);
+  }
+  std::filesystem::remove(tmp, ec);
+}
+
+void test_windows_perf_ring_buffer_and_stability_grading() {
+  using namespace deskmate::windows;
+
+  PerfRingBuffer ring;
+  CHECK(ring.empty());
+  CHECK(ring.capacity() == 60U);
+  for (int i = 1; i <= 75; ++i) {
+    PerfSample s;
+    s.connected = true;
+    s.fps = static_cast<double>(i);
+    s.rtt_ms = 4.0;
+    s.mbps = 18.0;
+    ring.push(s);
+  }
+  CHECK(ring.size() == 60U);
+  const auto samples = ring.samples();
+  CHECK(samples.size() == 60U);
+  CHECK(std::abs(samples.front().fps - 16.0) < 1e-6);
+  CHECK(std::abs(samples.back().fps - 75.0) < 1e-6);
+  CHECK(std::abs(ring.latest().fps - 75.0) < 1e-6);
+  CHECK(std::abs(ring.min_fps() - 16.0) < 1e-6);
+  CHECK(std::abs(ring.max_fps() - 75.0) < 1e-6);
+  CHECK(std::abs(ring.average_rtt_ms() - 4.0) < 1e-6);
+  CHECK(std::abs(ring.average_mbps() - 18.0) < 1e-6);
+  ring.clear();
+  CHECK(ring.empty());
+
+  const auto offline = evaluate_perf_stability(false, 0.0, 0.0, 60.0, 0);
+  CHECK(offline.grade == PerfStabilityGrade::Offline);
+  CHECK(offline.label_zh == "离线");
+  CHECK(!offline.headline_zh.empty());
+
+  const auto excellent = evaluate_perf_stability(true, 60.0, 4.0, 60.0, 0);
+  CHECK(excellent.grade == PerfStabilityGrade::Excellent);
+  CHECK(excellent.label_zh == "极佳");
+
+  const auto good = evaluate_perf_stability(true, 50.0, 22.0, 60.0, 1);
+  CHECK(good.grade == PerfStabilityGrade::Good);
+  CHECK(good.label_zh == "良好");
+
+  const auto fluct = evaluate_perf_stability(true, 28.0, 65.0, 60.0, 8);
+  CHECK(fluct.grade == PerfStabilityGrade::Fluctuating);
+  CHECK(fluct.label_zh == "波动");
+}
+
+void test_windows_settings_10_groups_and_live_search() {
+  using namespace deskmate::windows;
+
+  const auto& secs = settings_sections();
+  CHECK(secs.size() == 10U);
+  const std::vector<std::string> expected_titles = {
+      "通用", "外观", "连接", "布局", "显示",
+      "触控", "剪贴板", "音频", "诊断", "系统"};
+  for (std::size_t i = 0; i < expected_titles.size(); ++i) {
+    CHECK(secs[i].title_zh == expected_titles[i]);
+    // Each CJK char is 3 UTF-8 bytes -> 2-3 chars = 6..9 bytes.
+    CHECK(secs[i].title_zh.size() >= 6U && secs[i].title_zh.size() <= 9U);
+    CHECK(!secs[i].icon_name.empty());
+  }
+
+  CHECK(filter_settings_sections("").size() == 10U);
+  const auto theme_hits = filter_settings_sections("主题");
+  CHECK(!theme_hits.empty());
+  CHECK(std::find(theme_hits.begin(), theme_hits.end(),
+                  SettingsSectionId::Appearance) != theme_hits.end());
+
+  const auto diag_hits = filter_settings_sections("性能");
+  CHECK(std::find(diag_hits.begin(), diag_hits.end(),
+                  SettingsSectionId::Diagnostics) != diag_hits.end());
+
+  const auto clip_hits = filter_settings_sections("剪贴板");
+  CHECK(std::find(clip_hits.begin(), clip_hits.end(),
+                  SettingsSectionId::Clipboard) != clip_hits.end());
+
+  CHECK(filter_settings_sections("zzzz_no_match_999").empty());
+}
+
+void test_windows_qr_encoder_lan_pair_uri() {
+  using namespace deskmate::windows;
+
+  QrCodeMatrix qr;
+  CHECK(!encode_qr_code("", &qr));
+  CHECK(!encode_qr_code("deskmate://pair?ip=1.2.3.4", nullptr));
+
+  const std::string uri =
+      "deskmate://pair?ip=192.168.1.100&port=48261&pin=123456&name=WorkPC";
+  CHECK(encode_qr_code(uri, &qr));
+  CHECK(qr.version >= 1 && qr.version <= 10);
+  CHECK(qr.size == 21 + 4 * (qr.version - 1));
+  CHECK(qr.modules.size() == static_cast<std::size_t>(qr.size * qr.size));
+
+  // Verify all 3 7x7 finder patterns (top-left, top-right, bottom-left).
+  auto check_finder = [&](int ox, int oy) {
+    for (int dy = 0; dy < 7; ++dy) {
+      for (int dx = 0; dx < 7; ++dx) {
+        const bool on_outer = (dx == 0 || dx == 6 || dy == 0 || dy == 6);
+        const bool in_center = (dx >= 2 && dx <= 4 && dy >= 2 && dy <= 4);
+        const bool expected = on_outer || in_center;
+        CHECK(qr.at(ox + dx, oy + dy) == expected);
+      }
+    }
+  };
+  check_finder(0, 0);
+  check_finder(qr.size - 7, 0);
+  check_finder(0, qr.size - 7);
+
+  // Longer URI still encodes cleanly within Versions 1-10.
+  QrCodeMatrix qr_long;
+  const std::string long_uri =
+      "deskmate://pair?ip=192.168.100.200&port=48261&pin=987654&"
+      "name=StudioWorkstation-Windows11-Pro-Edition&ver=2.0.0&proto=udp_fec";
+  CHECK(encode_qr_code(long_uri, &qr_long));
+  CHECK(qr_long.size == 21 + 4 * (qr_long.version - 1));
+}
+
+void test_windows_zero_win32_native_ui_redline() {
+  const std::filesystem::path src_dir =
+      std::filesystem::path(__FILE__).parent_path().parent_path() / "src";
+  CHECK(std::filesystem::exists(src_dir));
+
+  const std::vector<std::string> forbidden = {
+      "CreatePopupMenu",
+      "TrackPopupMenu",
+      "MessageBox",
+      "DialogBox",
+      "WS_OVERLAPPEDWINDOW",
+      "L\"EDIT\"",
+  };
+  int scanned_files = 0;
+  for (const auto& entry : std::filesystem::directory_iterator(src_dir)) {
+    if (!entry.is_regular_file()) {
+      continue;
+    }
+    const std::string fname = entry.path().filename().string();
+    if (fname.rfind("studio_ui", 0) != 0 ||
+        fname.size() < 4 ||
+        fname.substr(fname.size() - 4) != ".cpp") {
+      continue;
+    }
+    ++scanned_files;
+    std::ifstream in(entry.path(), std::ios::binary);
+    CHECK(in.is_open());
+    const std::string content((std::istreambuf_iterator<char>(in)),
+                              std::istreambuf_iterator<char>());
+    for (const auto& token : forbidden) {
+      if (content.find(token) != std::string::npos) {
+        std::fprintf(stderr, "Redline violation in %s: found %s\n",
+                     fname.c_str(), token.c_str());
+        CHECK(false);
+      }
+    }
+  }
+  CHECK(scanned_files >= 8);
+}
+
 }  // namespace
 
 int main() {
@@ -6008,6 +6284,11 @@ int main() {
   test_windows_peer_max_resolution_selects_real_entry_by_area();
   test_windows_multifinger_gestures_all_modes_and_stabilization();
   test_windows_lan_preferences_and_usb_first_arbiter();
+  test_windows_oink_palette_accents_and_ui_prefs_roundtrip();
+  test_windows_perf_ring_buffer_and_stability_grading();
+  test_windows_settings_10_groups_and_live_search();
+  test_windows_qr_encoder_lan_pair_uri();
+  test_windows_zero_win32_native_ui_redline();
 
   if (failures != 0) {
     return 1;
