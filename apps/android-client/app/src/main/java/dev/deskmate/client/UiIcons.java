@@ -9,7 +9,8 @@ import android.widget.ImageView;
 import android.widget.TextView;
 
 /**
- * Framework-only helpers for the shared Quiet Glyph VectorDrawables.
+ * Framework-only helpers for Quiet Glyph VectorDrawables and Canvas-drawn
+ * VectorGlyphDrawable icons.
  */
 final class UiIcons {
     private static final int[] STATE_DISABLED = { -android.R.attr.state_enabled };
@@ -18,10 +19,22 @@ final class UiIcons {
     private UiIcons() {}
 
     static void tint(ImageView view, int color) {
+        if (view.getDrawable() instanceof VectorGlyphDrawable) {
+            ((VectorGlyphDrawable) view.getDrawable()).setColor(color);
+            return;
+        }
         view.setImageTintList(iconTint(color));
     }
 
+    static ImageView glyphImage(Context context, VectorGlyphDrawable.Glyph glyph,
+                                int color, float sizeDp) {
+        return VectorGlyphDrawable.createView(context, glyph, color, sizeDp);
+    }
+
     static ImageView decorativeImage(Context context, int drawableRes, int color, float sizeDp) {
+        if (drawableRes == R.drawable.ic_quiet_settings) {
+            return glyphImage(context, VectorGlyphDrawable.Glyph.GEAR, color, sizeDp);
+        }
         final ImageView view = new ImageView(context);
         view.setImageResource(drawableRes);
         view.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
@@ -38,8 +51,12 @@ final class UiIcons {
 
     static void setLeadingCompoundIcon(TextView view, int drawableRes, int color,
                                        float sizeDp, float gapDp) {
-        final Drawable icon = view.getContext().getDrawable(drawableRes).mutate();
-        icon.setTintList(iconTint(color));
+        final Drawable icon = drawableRes == R.drawable.ic_quiet_settings
+            ? new VectorGlyphDrawable(VectorGlyphDrawable.Glyph.GEAR, color)
+            : view.getContext().getDrawable(drawableRes).mutate();
+        if (!(icon instanceof VectorGlyphDrawable)) {
+            icon.setTintList(iconTint(color));
+        }
         final int sizePx = DeviceLayout.dp(view.getContext(), sizeDp);
         icon.setBounds(0, 0, sizePx, sizePx);
         view.setCompoundDrawablesRelative(icon, null, null, null);

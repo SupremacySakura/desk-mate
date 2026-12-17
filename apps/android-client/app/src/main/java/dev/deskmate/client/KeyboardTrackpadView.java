@@ -79,6 +79,8 @@ final class KeyboardTrackpadView extends FrameLayout {
     private String handshakeHostOs = "unknown";
     private String trackpadBackend = "unknown";
     private boolean keyboardHaptics = true;
+    private boolean threeFingerGestureEnabled = true;
+    private boolean macFourFingerGestureEnabled = true;
     private float trackpadSpeed = UiModels.DEFAULT_TRACKPAD_SPEED;
     private float trackpadScrollSpeed = UiModels.DEFAULT_TRACKPAD_SCROLL_SPEED;
     private String reconnectState = "connected";
@@ -155,6 +157,11 @@ final class KeyboardTrackpadView extends FrameLayout {
         }
         if (keyboardPanel != null) keyboardPanel.updatePalette(palette);
         if (trackpadPanel != null) trackpadPanel.updatePalette(palette);
+    }
+
+    void setMultiFingerGestureConfig(boolean threeFingerEnabled, boolean macFourFingerEnabled) {
+        this.threeFingerGestureEnabled = threeFingerEnabled;
+        this.macFourFingerGestureEnabled = macFourFingerEnabled;
     }
 
     void loadTouchBarPreferences(String configJson, String recentAppsJson) {
@@ -851,9 +858,9 @@ final class KeyboardTrackpadView extends FrameLayout {
             final boolean active = (entry.getKey() == layoutMode);
             final TextView tv = entry.getValue();
             tv.setTypeface(active ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
-            tv.setTextColor(active ? palette.ink : palette.inkSecondary);
+            tv.setTextColor(active ? palette.onInv : palette.inkSecondary);
             tv.setBackground(active
-                ? StudioDrawables.card(getContext(), palette.segThumb, Color.TRANSPARENT, isPhone ? 7f : 8f, 0f)
+                ? StudioDrawables.card(getContext(), palette.inv, Color.TRANSPARENT, isPhone ? 7f : 8f, 0f)
                 : null);
         }
 
@@ -1303,6 +1310,7 @@ final class KeyboardTrackpadView extends FrameLayout {
 
         private final SparseArray<TouchSample> activeTouches = new SparseArray<>();
         private final SparseArray<PendingPalm> pendingPalms = new SparseArray<>();
+        private boolean multiFingerBlocked;
         private boolean leftPressed;
         private boolean rightPressed;
         private int leftBtnPointerId = -1;
@@ -1372,6 +1380,7 @@ final class KeyboardTrackpadView extends FrameLayout {
             if (rightPressed) emitPhysicalButton(true, false);
             activeTouches.clear();
             pendingPalms.clear();
+            multiFingerBlocked = false;
             refreshVisualState();
         }
 
@@ -1420,12 +1429,33 @@ final class KeyboardTrackpadView extends FrameLayout {
 
         private void emitAtomicFrame(int liftedId, int liftedKind, TouchSample liftedSample, int downId) {
             if (nativeHandle == 0L) return;
+            final int totalCount = activeTouches.size();
+            final int gestureFingerCount = totalCount + (liftedSample != null ? 1 : 0);
+            if (ThemeTokens.shouldBlockMultiFingerGesture(
+                    totalCount, threeFingerGestureEnabled, macFourFingerGestureEnabled)
+                    || ThemeTokens.shouldBlockMultiFingerGesture(
+                        gestureFingerCount, threeFingerGestureEnabled, macFourFingerGestureEnabled)) {
+                if (!multiFingerBlocked) {
+                    multiFingerBlocked = true;
+                    NativeBridge.sendInput(nativeHandle, KeyboardLayout.TP_KIND_CANCEL, 0,
+                        KeyboardLayout.TP_FLAG_SURFACE, 0f, 0f, 0f, 0f, 0);
+                }
+                if (totalCount == 0) {
+                    multiFingerBlocked = false;
+                }
+                return;
+            }
+            if (multiFingerBlocked) {
+                if (totalCount == 0) {
+                    multiFingerBlocked = false;
+                }
+                return;
+            }
             final float w = Math.max(1f, surfaceArea.getWidth());
             final float h = Math.max(1f, surfaceArea.getHeight());
             final float aspect = w / h;
             final float speedMul = UiModels.normalizeTrackpadSpeed(trackpadSpeed);
             final int scrollWire = UiModels.encodeTrackpadScrollSpeedForWire(trackpadScrollSpeed);
-            final int totalCount = activeTouches.size();
             final int baseFlags = KeyboardLayout.TP_FLAG_SURFACE | KeyboardLayout.TP_FLAG_MULTI_TOUCH
                 | ((Math.min(totalCount, 15) & 0x0F) << KeyboardLayout.TP_FLAG_COUNT_SHIFT);
 
@@ -1454,7 +1484,7 @@ final class KeyboardTrackpadView extends FrameLayout {
             final int action = event.getActionMasked();
 
             // Zero-allocation fast path for 1-finger active movement
-            if (action == MotionEvent.ACTION_MOVE && event.getPointerCount() == 1 && activeTouches.size() == 1) {
+            if (!multiFingerBlocked && action == MotionEvent.ACTION_MOVE && event.getPointerCount() == 1 && activeTouches.size() == 1) {
                 final int pid = event.getPointerId(0);
                 final TouchSample existing = activeTouches.get(pid);
                 if (existing != null) {
@@ -1566,6 +1596,7 @@ final class KeyboardTrackpadView extends FrameLayout {
             } else if (action == MotionEvent.ACTION_CANCEL) {
                 pendingPalms.clear();
                 activeTouches.clear();
+                multiFingerBlocked = false;
                 if (nativeHandle != 0L) {
                     NativeBridge.sendInput(nativeHandle, KeyboardLayout.TP_KIND_CANCEL, 0,
                         KeyboardLayout.TP_FLAG_SURFACE, 0f, 0f, 0f, 0f, 0);

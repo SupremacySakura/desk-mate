@@ -37,6 +37,7 @@ import java.util.Locale;
 final class UiModels {
     enum Page {
         HOME,
+        PC_MODES,
         SETTINGS,
         DIAGNOSTICS,
         ABOUT,
@@ -47,9 +48,14 @@ final class UiModels {
 
     enum SettingsCategory {
         VIDEO("视频"),
-        DISPLAY("显示"),
-        INPUT("键鼠与触控"),
-        PERF("性能与调试"),
+        DISPLAY("画面"),
+        CONNECT("连接"),
+        TOUCH("触控"),
+        STYLUS("手写笔"),
+        AUDIO("音频"),
+        CLIPBOARD("剪贴板"),
+        APPEARANCE("界面"),
+        DIAGNOSTICS("诊断"),
         ABOUT("关于");
 
         final String title;
@@ -988,7 +994,20 @@ final class UiModels {
         return divider;
     }
 
+    private static volatile boolean reduceMotionOverride;
+
+    static void setReduceMotion(boolean enabled) {
+        reduceMotionOverride = enabled;
+    }
+
+    static boolean isReduceMotion() {
+        return reduceMotionOverride;
+    }
+
     static boolean areAnimationsEnabled(Context context) {
+        if (reduceMotionOverride) {
+            return false;
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             return ValueAnimator.areAnimatorsEnabled();
         }

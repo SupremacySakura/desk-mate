@@ -36,6 +36,8 @@ final class NativeBridge {
 
     static native String parseLanPairingUri(String uri);
 
+    static native String decodeQrLuma(byte[] yPlane, int width, int height, int rowStride);
+
     static native boolean isRunning(long handle);
 
     static native boolean reconnectSession(long handle);
@@ -60,6 +62,8 @@ final class NativeBridge {
     static native void setPreferredResolution(long handle, int width, int height);
 
     static native void setTouchEnabled(long handle, boolean enabled);
+
+    static native void setAudioPlaybackEnabled(long handle, boolean enabled);
 
     static native void setDisplayTrackpadTuning(long handle, float pointerSpeed,
                                                 float scrollSpeed);

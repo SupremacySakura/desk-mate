@@ -1,4 +1,5 @@
 #include "client_engine.hpp"
+#include "qr_decoder.hpp"
 
 #include <android/log.h>
 #include <android/native_window_jni.h>
@@ -242,6 +243,29 @@ Java_dev_deskmate_client_NativeBridge_parseLanPairingUri(JNIEnv* env, jobject,
   return env->NewStringUTF(json.c_str());
 }
 
+JNIEXPORT jstring JNICALL
+Java_dev_deskmate_client_NativeBridge_decodeQrLuma(JNIEnv* env, jobject,
+                                                   jbyteArray y_plane,
+                                                   jint width, jint height,
+                                                   jint row_stride) {
+  if (y_plane == nullptr || width < 21 || height < 21 || row_stride < width) {
+    return env->NewStringUTF("");
+  }
+  const jsize len = env->GetArrayLength(y_plane);
+  const jsize required = (height - 1) * row_stride + width;
+  if (len < required) {
+    return env->NewStringUTF("");
+  }
+  jbyte* ptr = env->GetByteArrayElements(y_plane, nullptr);
+  if (ptr == nullptr) {
+    return env->NewStringUTF("");
+  }
+  const std::string decoded = deskmate::android::qr::decode_qr_luma(
+      reinterpret_cast<const std::uint8_t*>(ptr), width, height, row_stride);
+  env->ReleaseByteArrayElements(y_plane, ptr, JNI_ABORT);
+  return env->NewStringUTF(decoded.c_str());
+}
+
 JNIEXPORT jboolean JNICALL
 Java_dev_deskmate_client_NativeBridge_isRunning(JNIEnv*, jobject,
                                                 jlong handle) {
@@ -359,6 +383,14 @@ Java_dev_deskmate_client_NativeBridge_setTouchEnabled(JNIEnv*, jobject,
                                                       jboolean enabled) {
   if (auto* engine = from_handle(handle); engine != nullptr) {
     engine->set_touch_enabled(enabled == JNI_TRUE);
+  }
+}
+
+JNIEXPORT void JNICALL
+Java_dev_deskmate_client_NativeBridge_setAudioPlaybackEnabled(
+    JNIEnv*, jobject, jlong handle, jboolean enabled) {
+  if (auto* engine = from_handle(handle); engine != nullptr) {
+    engine->set_audio_playback_enabled(enabled == JNI_TRUE);
   }
 }
 

@@ -26,6 +26,7 @@ final class MicCapturer {
 
     private final AtomicBoolean running = new AtomicBoolean(false);
     private final AtomicBoolean muted = new AtomicBoolean(false);
+    private volatile boolean noiseSuppressionEnabled = true;
     private volatile boolean aecNsEnabled;
 
     private AudioRecord audioRecord;
@@ -125,6 +126,26 @@ final class MicCapturer {
         return aecNsEnabled;
     }
 
+    boolean isNoiseSuppressionEnabled() {
+        return noiseSuppressionEnabled;
+    }
+
+    synchronized void setNoiseSuppressionEnabled(boolean enabled) {
+        noiseSuppressionEnabled = enabled;
+        if (!running.get() || audioRecord == null) {
+            if (!enabled) {
+                aecNsEnabled = false;
+            }
+            return;
+        }
+        if (enabled) {
+            attachAudioEffects(audioRecord.getAudioSessionId());
+        } else {
+            releaseEffects();
+            aecNsEnabled = false;
+        }
+    }
+
     void setMuted(boolean value) {
         muted.set(value);
     }
@@ -134,6 +155,11 @@ final class MicCapturer {
     }
 
     private void attachAudioEffects(int sessionId) {
+        releaseEffects();
+        if (!noiseSuppressionEnabled) {
+            aecNsEnabled = false;
+            return;
+        }
         boolean aecEnabled = false;
         boolean nsEnabled = false;
         try {

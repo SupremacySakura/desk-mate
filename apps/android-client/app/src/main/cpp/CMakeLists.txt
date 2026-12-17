@@ -54,6 +54,7 @@ add_library(deskmate_client SHARED
     accessory_io.cpp
     audio_player.cpp
     client_engine.cpp
+    qr_decoder.cpp
     video_decoder.cpp
 )
 
