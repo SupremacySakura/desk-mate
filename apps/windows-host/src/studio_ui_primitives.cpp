@@ -932,9 +932,11 @@ void draw_qr_code(const RenderTarget& t, const QrCodeMatrix& qr,
   const float qr_px = avail - pad * 2.0F;
   const float cell = std::floor(qr_px / static_cast<float>(qr.size));
   const float actual = cell * static_cast<float>(qr.size);
-  const float ox = rect.left + (rect.right - rect.left - actual) * 0.5F;
-  const float oy = rect.top + (rect.bottom - rect.top - actual) * 0.5F;
+  const float ox = std::floor(rect.left + (rect.right - rect.left - actual) * 0.5F);
+  const float oy = std::floor(rect.top + (rect.bottom - rect.top - actual) * 0.5F);
 
+  const auto prev_aa = t.rt->GetAntialiasMode();
+  t.rt->SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
   t.set_color(rgb(0x1B1C22));
   for (int y = 0; y < qr.size; ++y) {
     for (int x = 0; x < qr.size; ++x) {
@@ -945,6 +947,7 @@ void draw_qr_code(const RenderTarget& t, const QrCodeMatrix& qr,
       }
     }
   }
+  t.rt->SetAntialiasMode(prev_aa);
 }
 
 void draw_studio_background(const RenderTarget& t, float w, float h) {

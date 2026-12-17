@@ -655,8 +655,10 @@ void HostController::populate_lan_ui_state(HostUiState& view) const {
   view.lan_firewall_hint = lan_firewall_hint_;
   if (lan_trust_store_ != nullptr) {
     view.lan_trusted_count = lan_trust_store_->trusted_count();
+    view.lan_trusted_devices = lan_trust_store_->trusted_devices();
   } else {
     view.lan_trusted_count = 0;
+    view.lan_trusted_devices.clear();
   }
   if (lan_pairing_ != nullptr && lan_trust_store_ != nullptr && view.lan_running) {
     view.lan_pin = lan_pairing_->current_pin();

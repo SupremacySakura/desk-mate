@@ -1,6 +1,7 @@
 #pragma once
 
 #include "deskmate/lan_policy.hpp"
+#include "deskmate/platform/lan_host_service.hpp"
 #include "deskmate/session.hpp"
 #include "deskmate/windows/display_topology.hpp"
 #include "deskmate/windows/input_injector.hpp"
@@ -484,6 +485,7 @@ struct HostUiState {
   std::string lan_pin;
   std::string lan_qr_uri;
   std::size_t lan_trusted_count{0};
+  std::vector<deskmate::platform::TrustedLanDevice> lan_trusted_devices;
   std::string lan_mdns_status;
   std::string lan_error;
   std::string lan_firewall_hint;

@@ -10,7 +10,6 @@ void StudioWindowController::scroll_to_settings_section(SettingsSectionId id) {
   if (idx >= 0 && idx < 10 && settings_section_visible_[idx]) {
     right_scroll_y_ =
         std::clamp(settings_section_offsets_[idx], 0.0F, right_max_scroll_);
-    suppress_scrollspy_once_ = true;
   }
   if (main_hwnd_ != nullptr) {
     InvalidateRect(main_hwnd_, nullptr, FALSE);
@@ -19,10 +18,6 @@ void StudioWindowController::scroll_to_settings_section(SettingsSectionId id) {
 
 void StudioWindowController::update_settings_scrollspy() {
   if (root_mode_ != RootMode::Settings) {
-    return;
-  }
-  if (suppress_scrollspy_once_) {
-    suppress_scrollspy_once_ = false;
     return;
   }
   const float probe_y = right_scroll_y_ + 40.0F;
@@ -299,31 +294,35 @@ float StudioWindowController::draw_settings_appearance(const RenderTarget& t,
               f_ui_10_.Get(), p.text_3, DWRITE_TEXT_ALIGNMENT_TRAILING);
 
   const auto& presets = oink_accent_presets();
+  const float avail_w = std::max(120.0F, w - 32.0F);
+  const float pill_gap = 6.0F;
+  const float pill_w =
+      std::min(76.0F, std::floor((avail_w - pill_gap * 5.0F) / 6.0F));
   float sw_x = x + 16.0F;
   const float sw_y = y + 36.0F;
   for (const auto& pr : presets) {
     const bool selected = (state_.ui_accent_preset == pr.id);
     const D2D1_RECT_F pr_rect =
-        D2D1::RectF(sw_x, sw_y, sw_x + 76.0F, sw_y + 30.0F);
+        D2D1::RectF(sw_x, sw_y, sw_x + pill_w, sw_y + 30.0F);
     t.fill_round(pr_rect, 15.0F,
                  selected ? to_d2d(pr.accent_soft)
                           : (t.is_hovered(pr_rect) ? p.hover : p.well));
     if (selected) {
       t.stroke_round(pr_rect, 15.0F, to_d2d(pr.accent), 1.5F);
     }
-    t.fill_circle(pr_rect.left + 14.0F, (pr_rect.top + pr_rect.bottom) * 0.5F,
-                  6.5F, to_d2d(pr.accent));
+    t.fill_circle(pr_rect.left + 13.0F, (pr_rect.top + pr_rect.bottom) * 0.5F,
+                  6.0F, to_d2d(pr.accent));
     t.draw_text(pr.label_zh,
-                D2D1::RectF(pr_rect.left + 25.0F, pr_rect.top,
-                            pr_rect.right - 6.0F, pr_rect.bottom),
+                D2D1::RectF(pr_rect.left + 23.0F, pr_rect.top,
+                            pr_rect.right - 4.0F, pr_rect.bottom),
                 selected ? f_ui_10_b_.Get() : f_ui_10_.Get(),
                 selected ? p.text : p.text_2, DWRITE_TEXT_ALIGNMENT_LEADING,
-                DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
     t.add_hit(pr_rect, [this, id = pr.id] {
       controller_.set_ui_accent_preset(id);
       refresh_now();
     });
-    sw_x += 82.0F;
+    sw_x += pill_w + pill_gap;
   }
 
   // Custom #RRGGBB input row
@@ -400,8 +399,8 @@ float StudioWindowController::draw_settings_connection(const RenderTarget& t,
   y = draw_toggle_row(
       t, x, y, w, "局域网无线副屏服务",
       "开启后可在同局域网内扫码或输入配对码连接（USB 连接始终优先）。",
-      state_.lan_service_enabled, [this] {
-        controller_.set_lan_service_enabled(!state_.lan_service_enabled);
+      state_.lan_enabled, [this] {
+        controller_.set_lan_service_enabled(!state_.lan_enabled);
         refresh_now();
       });
   t.line(x, y, x + w, y, p.line, 1.0F);
@@ -411,7 +410,7 @@ float StudioWindowController::draw_settings_connection(const RenderTarget& t,
       (state_.lan_local_ip.empty() ? std::string("未获取") : state_.lan_local_ip) +
       ":" + std::to_string(state_.lan_tcp_port);
   const std::string pin =
-      state_.lan_pairing_pin.empty() ? "------" : state_.lan_pairing_pin;
+      state_.lan_pin.empty() ? "------" : state_.lan_pin;
   t.draw_text("局域网配对信息",
               D2D1::RectF(x + 16.0F, y + 9.0F, x + 150.0F, y + 27.0F),
               f_ui_12_b_.Get(), p.text);
@@ -722,7 +721,7 @@ float StudioWindowController::draw_settings_touch(const RenderTarget& t,
               f_ui_11_.Get(), p.text_2, DWRITE_TEXT_ALIGNMENT_LEADING,
               DWRITE_PARAGRAPH_ALIGNMENT_NEAR, true);
   const std::string mf_label =
-      multi_finger_gesture_mode_display_name(state_.multi_finger_gesture_mode);
+      multi_finger_gesture_mode_label(state_.multi_finger_gesture_mode);
   const float mf_w =
       std::ceil(res_.measure(mf_label, f_ui_11_b_.Get()).width) + 38.0F;
   const D2D1_RECT_F mf_btn =
@@ -895,16 +894,22 @@ float StudioWindowController::draw_settings_diagnostics(const RenderTarget& t,
   double rtt_ms = 0.0;
   std::string transport_lbl = "未连接";
   if (!state_.active_sessions.empty()) {
-    const auto& s = state_.active_sessions.front();
-    if (s.lan_rtt_ms > 0.0) {
-      rtt_ms = s.lan_rtt_ms;
+    const ActiveSessionView* target = &state_.active_sessions.front();
+    for (const auto& sv : state_.active_sessions) {
+      if (sv.link_id == state_.selected_link_id) {
+        target = &sv;
+        break;
+      }
+    }
+    if (target->lan_rtt_us > 0) {
+      rtt_ms = static_cast<double>(target->lan_rtt_us) / 1000.0;
     } else if (state_.linked) {
       rtt_ms = 2.0;
     }
     transport_lbl =
-        s.is_lan ? "LAN UDP+FEC"
-                 : (s.usb_speed_label.empty() ? "USB AOA"
-                                              : ("USB " + s.usb_speed_label));
+        target->is_lan ? "LAN UDP+FEC"
+                       : (target->transport_label.empty() ? "USB AOA"
+                                                          : target->transport_label);
   }
   const auto stability = evaluate_perf_stability(
       state_.linked, static_cast<double>(state_.live_fps), rtt_ms, 60.0, 0);
@@ -971,8 +976,7 @@ float StudioWindowController::draw_settings_diagnostics(const RenderTarget& t,
   metric_box(0, "实时帧率", fps_str, state_.live_fps >= 55);
   metric_box(1, "往返延迟", rtt_buf[0] != '\0' ? std::string(rtt_buf) : "—",
              false);
-  metric_box(2, "实时码率", rate_str.empty() ? "—" : (rate_str + " Mbps"),
-             false);
+  metric_box(2, "实时码率", state_.linked ? rate_str : "—", false);
   metric_box(3, "传输通道", transport_lbl, state_.linked);
 
   // Bottom concise footnote
@@ -1297,7 +1301,9 @@ float StudioWindowController::draw_settings_system(const RenderTarget& t,
                      false, true);
   draw_secondary_button(t, x + w - 84.0F, y + 34.0F, "保存", f_ui_11_b_.Get(),
                         [this] {
-                          mirror_input_.commit();
+                          controller_.set_update_mirror_prefix(
+                              mirror_input_.utf8_text());
+                          mirror_input_.active = false;
                           refresh_now();
                         },
                         68.0F);

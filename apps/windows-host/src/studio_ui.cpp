@@ -83,6 +83,14 @@ void StudioWindowController::cleanup() {
     DestroyIcon(tray_hicon_);
     tray_hicon_ = nullptr;
   }
+  if (app_icon_big_ != nullptr) {
+    DestroyIcon(app_icon_big_);
+    app_icon_big_ = nullptr;
+  }
+  if (app_icon_small_ != nullptr) {
+    DestroyIcon(app_icon_small_);
+    app_icon_small_ = nullptr;
+  }
   if (popover_hwnd_ != nullptr) {
     DestroyWindow(popover_hwnd_);
     popover_hwnd_ = nullptr;
@@ -173,38 +181,6 @@ void StudioWindowController::show_main_window() {
   SetForegroundWindow(main_hwnd_);
   update_refresh_timer();
   refresh_now();
-}
-
-void StudioWindowController::toggle_tray_popover() {
-  if (popover_hwnd_ == nullptr) {
-    return;
-  }
-  if (IsWindowVisible(popover_hwnd_)) {
-    ShowWindow(popover_hwnd_, SW_HIDE);
-    update_refresh_timer();
-    return;
-  }
-  state_ = controller_.snapshot_ui_state();
-  update_theme_from_system(true);
-  const float scale = dpi_scale(popover_hwnd_);
-  const float h_dip = compute_popover_height();
-  const int w_px = static_cast<int>(std::lround(332.0F * scale));
-  const int h_px = static_cast<int>(std::lround(h_dip * scale));
-  POINT pt{};
-  GetCursorPos(&pt);
-  HMONITOR mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
-  MONITORINFO mi{};
-  mi.cbSize = sizeof(mi);
-  int x = pt.x - w_px / 2;
-  int y = pt.y - h_px - 10;
-  if (GetMonitorInfoW(mon, &mi) != FALSE) {
-    x = std::clamp<int>(x, mi.rcWork.left + 8, mi.rcWork.right - w_px - 8);
-    y = std::clamp<int>(y, mi.rcWork.top + 8, mi.rcWork.bottom - h_px - 8);
-  }
-  SetWindowPos(popover_hwnd_, HWND_TOPMOST, x, y, w_px, h_px, SWP_SHOWWINDOW);
-  SetForegroundWindow(popover_hwnd_);
-  InvalidateRect(popover_hwnd_, nullptr, FALSE);
-  update_refresh_timer();
 }
 
 void StudioWindowController::toggle_perf_window() {
@@ -307,7 +283,7 @@ void StudioWindowController::show_touch_mode_menu(HWND anchor_hwnd, float dip_x,
   const std::pair<TouchInputMode, std::string> modes[] = {
       {TouchInputMode::CompatibleGestures, "兼容触控与手势"},
       {TouchInputMode::NativeTouch, "原生多点触控"},
-      {TouchInputMode::Trackpad, "触控板模式"},
+      {TouchInputMode::VirtualTrackpad, "触控板模式"},
   };
   std::vector<PopupMenuItem> items;
   for (const auto& [m, label] : modes) {
@@ -340,16 +316,16 @@ void StudioWindowController::show_multi_finger_menu(HWND anchor_hwnd,
            static_cast<LONG>(std::lround(dip_y * scale))};
   ClientToScreen(anchor_hwnd, &pt);
 
-  const std::pair<MultiFingerGestureMode, std::string> modes[] = {
-      {MultiFingerGestureMode::ThreeOrFourFingers, "三指 / 四指手势"},
-      {MultiFingerGestureMode::ThreeFingersOnly, "仅三指手势"},
-      {MultiFingerGestureMode::Disabled, "关闭多指手势"},
+  const MultiFingerGestureMode modes[] = {
+      MultiFingerGestureMode::ThreeOrFourFingers,
+      MultiFingerGestureMode::ThreeFingers,
+      MultiFingerGestureMode::FourFingers,
   };
   std::vector<PopupMenuItem> items;
-  for (const auto& [m, label] : modes) {
+  for (const auto m : modes) {
     items.push_back(PopupMenuItem{
         PopupMenuItem::Kind::Action,
-        label,
+        multi_finger_gesture_mode_label(m),
         {},
         state_.multi_finger_gesture_mode == m,
         false,
@@ -521,7 +497,7 @@ void StudioWindowController::show_device_context_menu(const DeviceMenuState& dm,
         },
     });
 
-    // Quality segmenter: 标准 | 文字 | 流畅
+    // Quality segmenter: 标准 | 文字
     items.push_back(PopupMenuItem{
         PopupMenuItem::Kind::Segmented,
         "画质",
@@ -542,13 +518,6 @@ void StudioWindowController::show_device_context_menu(const DeviceMenuState& dm,
              [this, lid]() {
                controller_.set_link_quality_preset(
                    lid, deskmate::protocol::StreamQualityPreset::TextSharp);
-               refresh_now();
-             }},
-            {"流畅",
-             dm.quality_preset == deskmate::protocol::StreamQualityPreset::Smooth,
-             [this, lid]() {
-               controller_.set_link_quality_preset(
-                   lid, deskmate::protocol::StreamQualityPreset::Smooth);
                refresh_now();
              }},
         },
@@ -1257,6 +1226,32 @@ LRESULT StudioWindowController::handle_main_msg(HWND hwnd, UINT msg, WPARAM wp,
       auto* mmi = reinterpret_cast<MINMAXINFO*>(lp);
       mmi->ptMinTrackSize.x = static_cast<LONG>(std::lround(760.0F * scale));
       mmi->ptMinTrackSize.y = static_cast<LONG>(std::lround(520.0F * scale));
+      if (HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+          mon != nullptr) {
+        MONITORINFO mi{};
+        mi.cbSize = sizeof(mi);
+        if (GetMonitorInfoW(mon, &mi) != FALSE) {
+          mmi->ptMaxPosition.x = mi.rcWork.left - mi.rcMonitor.left;
+          mmi->ptMaxPosition.y = mi.rcWork.top - mi.rcMonitor.top;
+          mmi->ptMaxSize.x = mi.rcWork.right - mi.rcWork.left;
+          mmi->ptMaxSize.y = mi.rcWork.bottom - mi.rcWork.top;
+        }
+      }
+      return 0;
+    }
+    case WM_DPICHANGED: {
+      const float new_dpi = static_cast<float>(HIWORD(wp));
+      if (main_rt_ != nullptr && new_dpi > 0.0F) {
+        main_rt_->SetDpi(new_dpi, new_dpi);
+      }
+      if (const auto* suggested = reinterpret_cast<const RECT*>(lp);
+          suggested != nullptr) {
+        SetWindowPos(hwnd, nullptr, suggested->left, suggested->top,
+                     suggested->right - suggested->left,
+                     suggested->bottom - suggested->top,
+                     SWP_NOZORDER | SWP_NOACTIVATE);
+      }
+      InvalidateRect(hwnd, nullptr, FALSE);
       return 0;
     }
     case WM_ERASEBKGND:
@@ -1288,6 +1283,13 @@ LRESULT StudioWindowController::handle_main_msg(HWND hwnd, UINT msg, WPARAM wp,
       if (wp == kTimerCopySummaryResetId) {
         KillTimer(hwnd, kTimerCopySummaryResetId);
         copied_summary_feedback_ = false;
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+      }
+      if (wp == kTimerLanCopyResetId) {
+        KillTimer(hwnd, kTimerLanCopyResetId);
+        copied_lan_pin_feedback_ = false;
+        copied_lan_uri_feedback_ = false;
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
       }
@@ -1330,17 +1332,27 @@ LRESULT StudioWindowController::handle_main_msg(HWND hwnd, UINT msg, WPARAM wp,
           const double dx_world = static_cast<double>(dx_px) / topo_viewport_.scale;
           const double dy_world = static_cast<double>(dy_px) / topo_viewport_.scale;
           if (topo_dragging_group_) {
-            const auto res = compute_group_drag_layout(
+            const auto res = snap_dragged_group(
                 topo_drag_start_, topo_drag_group_ids_, dx_world, dy_world);
             topo_preview_ = res.items;
             topo_guides_ = res.guides;
-            topo_swap_preview_ = false;
+            topo_swap_preview_ = res.is_swap;
           } else {
-            const auto res = compute_drag_layout(
-                topo_drag_start_, topo_drag_candidate_id_, dx_world, dy_world);
+            double start_x = 0.0;
+            double start_y = 0.0;
+            for (const auto& item : topo_drag_start_) {
+              if (item.id == topo_drag_candidate_id_) {
+                start_x = item.x;
+                start_y = item.y;
+                break;
+              }
+            }
+            const auto res = snap_dragged_display(
+                topo_drag_start_, topo_drag_candidate_id_,
+                start_x + dx_world, start_y + dy_world);
             topo_preview_ = res.items;
             topo_guides_ = res.guides;
-            topo_swap_preview_ = res.is_swap_preview;
+            topo_swap_preview_ = res.is_swap;
           }
           InvalidateRect(hwnd, nullptr, FALSE);
           return 0;
@@ -1499,6 +1511,11 @@ LRESULT StudioWindowController::handle_main_msg(HWND hwnd, UINT msg, WPARAM wp,
       InvalidateRect(hwnd, nullptr, FALSE);
       return 0;
     }
+    case WM_CAPTURECHANGED:
+      main_mouse_down_ = false;
+      reset_topology_interaction();
+      InvalidateRect(hwnd, nullptr, FALSE);
+      return 0;
     case WM_RBUTTONUP: {
       main_mouse_x_ = static_cast<float>(GET_X_LPARAM(lp)) / scale;
       main_mouse_y_ = static_cast<float>(GET_Y_LPARAM(lp)) / scale;
@@ -1630,6 +1647,18 @@ int StudioWindowController::run() {
     return 1;
   }
   init_fonts();
+  custom_hex_input_.on_commit = [this](const std::string& raw) {
+    const std::string val =
+        normalize_hex_color(raw, state_.ui_accent_custom_hex);
+    custom_hex_input_.set_text_silent(val);
+    controller_.set_ui_accent_custom_hex(val);
+    controller_.set_ui_accent_preset("custom");
+    refresh_now();
+  };
+  mirror_input_.on_commit = [this](const std::string& raw) {
+    controller_.set_update_mirror_prefix(raw);
+    refresh_now();
+  };
   state_ = controller_.snapshot_ui_state();
   sidebar_collapsed_ = state_.ui_sidebar_collapsed;
   update_theme_from_system(false);

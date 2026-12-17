@@ -49,6 +49,7 @@ constexpr UINT_PTR kTimerPowerResumeId = 4;
 constexpr UINT_PTR kTimerCopySummaryResetId = 5;
 constexpr UINT_PTR kTimerClipboardToastId = 6;
 constexpr UINT_PTR kTimerPerfTickId = 7;
+constexpr UINT_PTR kTimerLanCopyResetId = 8;
 
 constexpr DWORD kDwmUseImmersiveDarkMode = 20;
 constexpr DWORD kDwmWindowCornerPreference = 33;
@@ -555,6 +556,8 @@ class StudioWindowController {
   bool quitting_{false};
   bool copied_feedback_{false};
   bool copied_summary_feedback_{false};
+  bool copied_lan_pin_feedback_{false};
+  bool copied_lan_uri_feedback_{false};
   bool clipboard_listener_added_{false};
   std::uint64_t last_clipboard_toast_seq_{0};
   std::string active_clipboard_toast_text_;
@@ -577,7 +580,6 @@ class StudioWindowController {
   // ScrollSpy offsets for the 10 continuous settings sections
   std::array<float, 10> settings_section_offsets_{};
   std::array<bool, 10> settings_section_visible_{};
-  bool suppress_scrollspy_once_{false};
 
   ComPtr<ID2D1HwndRenderTarget> main_rt_;
   ComPtr<ID2D1SolidColorBrush> main_brush_;

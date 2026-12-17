@@ -390,14 +390,12 @@ float StudioWindowController::draw_add_qr_pane(const RenderTarget& t, float x,
               f_ui_11_.Get(), p.text_2, DWRITE_TEXT_ALIGNMENT_CENTER,
               DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
-  // Build QR URI
-  std::string uri = state_.lan_qr_uri;
-  if (uri.empty() && !state_.lan_local_ip.empty()) {
-    uri = "deskmate://pair?host=" + state_.lan_local_ip +
-          "&port=" + std::to_string(state_.lan_tcp_port) +
-          "&pin=" + state_.lan_pin;
-  }
-  if (!uri.empty() && uri != cached_qr_uri_) {
+  // Use official signed LAN QR URI only (no incompatible synthetic fallback)
+  const std::string& uri = state_.lan_qr_uri;
+  if (uri.empty()) {
+    cached_qr_uri_.clear();
+    cached_qr_matrix_ = {};
+  } else if (uri != cached_qr_uri_) {
     cached_qr_uri_ = uri;
     encode_qr_code(uri, &cached_qr_matrix_);
   }
@@ -410,7 +408,7 @@ float StudioWindowController::draw_add_qr_pane(const RenderTarget& t, float x,
     draw_qr_code(t, cached_qr_matrix_, qr_rect);
   } else {
     t.fill_round(qr_rect, 14.0F, p.well);
-    t.draw_text(state_.lan_enabled ? "等待局域网就绪…" : "局域网服务已关闭",
+    t.draw_text(state_.lan_enabled ? "局域网服务启动中…" : "局域网服务未开启",
                 qr_rect, f_ui_11_.Get(), p.text_3, DWRITE_TEXT_ALIGNMENT_CENTER,
                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
   }
@@ -421,21 +419,37 @@ float StudioWindowController::draw_add_qr_pane(const RenderTarget& t, float x,
   const float btn_w = (card_w - 40.0F - btn_gap * 2.0F) / 3.0F;
   float bx = cx + 20.0F;
 
-  draw_secondary_button(t, bx, btn_y, "复制配对码", f_ui_11_.Get(),
-                        [this]() {
-                          if (!state_.lan_pin.empty()) {
-                            copy_to_clipboard(main_hwnd_, state_.lan_pin);
-                          }
-                        },
-                        btn_w);
+  draw_secondary_button(
+      t, bx, btn_y, copied_lan_pin_feedback_ ? "已复制" : "复制配对码",
+      f_ui_11_.Get(),
+      [this]() {
+        if (!state_.lan_pin.empty()) {
+          copy_to_clipboard(main_hwnd_, state_.lan_pin);
+          copied_lan_pin_feedback_ = true;
+          copied_lan_uri_feedback_ = false;
+          if (main_hwnd_ != nullptr) {
+            SetTimer(main_hwnd_, kTimerLanCopyResetId, 1500, nullptr);
+            InvalidateRect(main_hwnd_, nullptr, FALSE);
+          }
+        }
+      },
+      btn_w);
   bx += btn_w + btn_gap;
-  draw_secondary_button(t, bx, btn_y, "复制链接", f_ui_11_.Get(),
-                        [this, uri]() {
-                          if (!uri.empty()) {
-                            copy_to_clipboard(main_hwnd_, uri);
-                          }
-                        },
-                        btn_w);
+  draw_secondary_button(
+      t, bx, btn_y, copied_lan_uri_feedback_ ? "已复制" : "复制链接",
+      f_ui_11_.Get(),
+      [this, uri]() {
+        if (!uri.empty()) {
+          copy_to_clipboard(main_hwnd_, uri);
+          copied_lan_uri_feedback_ = true;
+          copied_lan_pin_feedback_ = false;
+          if (main_hwnd_ != nullptr) {
+            SetTimer(main_hwnd_, kTimerLanCopyResetId, 1500, nullptr);
+            InvalidateRect(main_hwnd_, nullptr, FALSE);
+          }
+        }
+      },
+      btn_w);
   bx += btn_w + btn_gap;
   draw_primary_button(t, bx, btn_y, "刷新配对码", f_ui_11_b_.Get(),
                       [this]() {

@@ -262,7 +262,7 @@ void StudioPerfWindow::paint() {
       std::snprintf(line_buf, sizeof(line_buf), "离线 · 待连接");
     }
     t.draw_text(line_buf, D2D1::RectF(24.0F, 0.0F, sz.width - 66.0F, sz.height),
-                f_mono_11_b_, theme_.text, DWRITE_TEXT_ALIGNMENT_LEADING,
+                f_mono_11_b_.Get(), theme_.text, DWRITE_TEXT_ALIGNMENT_LEADING,
                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
 
     // Mini controls on right: expand, pin, close
@@ -300,7 +300,7 @@ void StudioPerfWindow::paint() {
     t.fill_circle(16.0F, h_cy, 4.0F, dot_col);
     t.draw_text("性能监测 · " + summary.label_zh,
                 D2D1::RectF(26.0F, 0.0F, sz.width - 84.0F, kPerfHeaderH),
-                f_ui_11_b_, theme_.text, DWRITE_TEXT_ALIGNMENT_LEADING,
+                f_ui_11_b_.Get(), theme_.text, DWRITE_TEXT_ALIGNMENT_LEADING,
                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
 
     const float btn_y = 6.0F;
@@ -336,11 +336,17 @@ void StudioPerfWindow::paint() {
     // 4 compact metric cards
     std::string chan_text = "离线";
     if (!state_.active_sessions.empty()) {
-      const auto& sv = state_.active_sessions.front();
-      chan_text = sv.is_lan ? (sv.lan_fec_recovered > 0
-                                   ? ("LAN · FEC " + std::to_string(sv.lan_fec_recovered))
-                                   : sv.transport_label)
-                            : "USB";
+      const ActiveSessionView* target = &state_.active_sessions.front();
+      for (const auto& sv : state_.active_sessions) {
+        if (sv.link_id == state_.selected_link_id) {
+          target = &sv;
+          break;
+        }
+      }
+      chan_text = target->is_lan ? (target->lan_fec_recovered > 0
+                                        ? ("LAN · FEC " + std::to_string(target->lan_fec_recovered))
+                                        : target->transport_label)
+                                 : "USB";
     }
     char fps_buf[24]{};
     char rtt_buf[24]{};
@@ -365,10 +371,10 @@ void StudioPerfWindow::paint() {
       const D2D1_RECT_F cr = D2D1::RectF(cx, m_top, cx + cell_w, m_top + m_h);
       t.fill_round(cr, 8.0F, theme_.well);
       t.draw_text(metrics[i].first, D2D1::RectF(cx + 6.0F, m_top + 4.0F, cx + cell_w - 6.0F, m_top + 18.0F),
-                  f_ui_10_, theme_.text_3, DWRITE_TEXT_ALIGNMENT_LEADING,
+                  f_ui_10_.Get(), theme_.text_3, DWRITE_TEXT_ALIGNMENT_LEADING,
                   DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
       t.draw_text(metrics[i].second, D2D1::RectF(cx + 6.0F, m_top + 20.0F, cx + cell_w - 6.0F, m_top + m_h - 4.0F),
-                  f_mono_11_b_, theme_.text, DWRITE_TEXT_ALIGNMENT_LEADING,
+                  f_mono_11_b_.Get(), theme_.text, DWRITE_TEXT_ALIGNMENT_LEADING,
                   DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
     }
 
@@ -378,7 +384,7 @@ void StudioPerfWindow::paint() {
     t.fill_round(chart, 10.0F, theme_.well);
     t.draw_text("近 60 秒帧率曲线",
                 D2D1::RectF(chart.left + 8.0F, chart.top + 4.0F, chart.right - 8.0F, chart.top + 18.0F),
-                f_ui_10_, theme_.text_3);
+                f_ui_10_.Get(), theme_.text_3);
 
     const auto samples = ring_.samples();
     const float plot_l = chart.left + 8.0F;
@@ -539,6 +545,10 @@ LRESULT StudioPerfWindow::handle_msg(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
       InvalidateRect(hwnd, nullptr, FALSE);
       return 0;
     }
+    case WM_CAPTURECHANGED:
+      mouse_down_ = false;
+      dragging_ = false;
+      return 0;
     case WM_CLOSE:
       hide();
       return 0;

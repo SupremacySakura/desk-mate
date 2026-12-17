@@ -14,6 +14,7 @@ void StudioWindowController::toggle_tray_popover() {
     return;
   }
   state_ = controller_.snapshot_ui_state();
+  update_theme_from_system(true);
   const float s = dpi_scale(popover_hwnd_);
   const float dip_h = compute_popover_height();
   const int pw = static_cast<int>(std::lround(332.0F * s));
@@ -24,14 +25,14 @@ void StudioWindowController::toggle_tray_popover() {
   HMONITOR mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
   MONITORINFO mi{};
   mi.cbSize = sizeof(mi);
-  GetMonitorInfoW(mon, &mi);
-  const RECT& wa = mi.rcWork;
-
-  int x = std::clamp<int>(pt.x - pw / 2, wa.left + 8,
-                          std::max<int>(wa.left + 8, wa.right - pw - 8));
-  int y = wa.bottom - ph - 8;
-  if (pt.y < wa.top + 60) {
-    y = wa.top + 8;
+  int x = pt.x - pw / 2;
+  int y = pt.y - ph - 10;
+  if (GetMonitorInfoW(mon, &mi) != FALSE) {
+    const RECT& wa = mi.rcWork;
+    x = std::clamp<int>(x, wa.left + 8,
+                        std::max<int>(wa.left + 8, wa.right - pw - 8));
+    y = std::clamp<int>(y, wa.top + 8,
+                        std::max<int>(wa.top + 8, wa.bottom - ph - 8));
   }
   SetWindowPos(popover_hwnd_, HWND_TOPMOST, x, y, pw, ph, SWP_SHOWWINDOW);
   SetForegroundWindow(popover_hwnd_);
