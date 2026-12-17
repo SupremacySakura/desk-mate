@@ -205,6 +205,7 @@ void test_pin_pair_trust_reconnect_qr_replay_and_mitm_fp_check() {
   }
 
   // 2) FirstPairPin succeeds and persists trust on both host and client.
+  deskmate::platform::LanConnectRequest reconnect;
   {
     deskmate::platform::LanClientSession client(client_store);
     deskmate::platform::LanConnectRequest req;
@@ -218,6 +219,10 @@ void test_pin_pair_trust_reconnect_qr_replay_and_mitm_fp_check() {
     CHECK(client.connect(req) == deskmate::platform::LanClientError::None);
     CHECK(client.is_connected());
     CHECK(client.peer_identity().fingerprint == host_store.host_fingerprint());
+    reconnect = req;
+    CHECK(client.prepare_trusted_reconnect(reconnect));
+    CHECK(reconnect.pin.empty());
+    CHECK(reconnect.expected_fingerprint == host_store.host_fingerprint());
 
     // Wait briefly for server_thread to finish processing ClientFinish and
     // persist the client's public key before closing the socket.
@@ -227,6 +232,7 @@ void test_pin_pair_trust_reconnect_qr_replay_and_mitm_fp_check() {
       std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
     client.disconnect();
+    CHECK(!client.prepare_trusted_reconnect(reconnect));
   }
   CHECK(client_store.is_trusted(host_store.host_public_key()));
   CHECK(host_store.is_trusted(client_store.host_public_key()));
@@ -252,14 +258,7 @@ void test_pin_pair_trust_reconnect_qr_replay_and_mitm_fp_check() {
     deskmate::platform::LanIdentityStore reloaded_client_store;
     CHECK(reloaded_client_store.load_or_create(client_store_path));
     deskmate::platform::LanClientSession client(reloaded_client_store);
-    deskmate::platform::LanConnectRequest req;
-    req.host_ip = "127.0.0.1";
-    req.tcp_port = tcp_port;
-    req.expected_fingerprint = host_store.host_fingerprint();
-    req.allow_loopback = true;
-    req.device_name = "MatePad";
-    req.client_platform = deskmate::protocol::ClientPlatform::HarmonyOS;
-    CHECK(client.connect(req) == deskmate::platform::LanClientError::None);
+    CHECK(client.connect(reconnect) == deskmate::platform::LanClientError::None);
     CHECK(client.is_connected());
     const auto peers = wait_for_accepted_peers(server, 1);
     client.disconnect();
@@ -308,8 +307,16 @@ void test_pin_pair_trust_reconnect_qr_replay_and_mitm_fp_check() {
     req.allow_loopback = true;
     req.device_name = "PixelTablet";
     req.client_platform = deskmate::protocol::ClientPlatform::Android;
+    req.fec_mode = deskmate::protocol::LanFecMode::High;
     CHECK(client.connect(req) == deskmate::platform::LanClientError::None);
     CHECK(client.is_connected());
+    CHECK(client.prepare_trusted_reconnect(req));
+    CHECK(req.qr_uri.empty() && req.pin.empty());
+    CHECK(req.host_ip == "127.0.0.1" && req.tcp_port == tcp_port);
+    CHECK(req.expected_fingerprint == host_store.host_fingerprint());
+    CHECK(req.fec_mode == deskmate::protocol::LanFecMode::High);
+    client.disconnect();
+    CHECK(client.connect(req) == deskmate::platform::LanClientError::None);
     client.disconnect();
   }
 

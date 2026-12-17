@@ -451,7 +451,6 @@ bool ClientEngine::start_lan(const deskmate::platform::LanConnectRequest& req,
   const bool portrait = safe_h > safe_w;
   const int long_edge = std::max(640, std::max(safe_w, safe_h) & ~1);
   const int short_edge = std::max(480, std::min(safe_w, safe_h) & ~1);
-  {}
   {
     std::lock_guard lock(mutex_);
     width_ = portrait ? short_edge : long_edge;
@@ -462,6 +461,28 @@ bool ClientEngine::start_lan(const deskmate::platform::LanConnectRequest& req,
     std::lock_guard lock(input_mutex_);
     touches_.set_viewport(static_cast<std::uint32_t>(safe_w),
                           static_cast<std::uint32_t>(safe_h));
+  }
+  reset_lan_state(req);
+  desired_work_mode_.store(1, std::memory_order_release);
+  pending_work_mode_.store(0, std::memory_order_release);
+  stop_requested_.store(false, std::memory_order_release);
+  lan_stop_requested_.store(false, std::memory_order_release);
+  reconnect_requested_.store(false, std::memory_order_release);
+  lan_running_.store(true, std::memory_order_release);
+  deskmate::platform::LanConnectRequest safe_req = req;
+  safe_req.allow_loopback = false;
+  safe_req.client_platform = deskmate::protocol::ClientPlatform::Android;
+  lan_worker_ = std::thread(
+      [this, req_copy = std::move(safe_req), path = trust_store_path]() mutable {
+        lan_worker_main(std::move(req_copy), std::move(path));
+      });
+  return true;
+}
+
+void ClientEngine::reset_lan_state(
+    const deskmate::platform::LanConnectRequest& req) {
+  {
+    std::lock_guard lock(input_mutex_);
     input_queue_.clear();
     pen_input_queue_.clear();
   }
@@ -538,20 +559,6 @@ bool ClientEngine::start_lan(const deskmate::platform::LanConnectRequest& req,
     lan_bitrate_kbps_ = 0;
     lan_error_.clear();
   }
-  desired_work_mode_.store(1, std::memory_order_release);
-  pending_work_mode_.store(0, std::memory_order_release);
-  stop_requested_.store(false, std::memory_order_release);
-  lan_stop_requested_.store(false, std::memory_order_release);
-  reconnect_requested_.store(false, std::memory_order_release);
-  lan_running_.store(true, std::memory_order_release);
-  deskmate::platform::LanConnectRequest safe_req = req;
-  safe_req.allow_loopback = false;
-  safe_req.client_platform = deskmate::protocol::ClientPlatform::Android;
-  lan_worker_ = std::thread(
-      [this, req_copy = std::move(safe_req), path = trust_store_path]() mutable {
-        lan_worker_main(std::move(req_copy), std::move(path));
-      });
-  return true;
 }
 
 void ClientEngine::stop_lan() {
@@ -673,7 +680,7 @@ std::string ClientEngine::parse_lan_pairing_uri_json(const std::string& uri) {
 }
 
 bool ClientEngine::reconnect_session() {
-  if (!running_.load(std::memory_order_acquire)) {
+  if (!running()) {
     return false;
   }
   reconnect_requested_.store(true, std::memory_order_release);
@@ -2521,6 +2528,18 @@ void ClientEngine::lan_worker_main(deskmate::platform::LanConnectRequest req,
 #endif
   (void)setpriority(PRIO_PROCESS, 0, -8);
 
+  while (!lan_stop_requested_.load() && !stop_requested_.load() &&
+         run_lan_connection(req, trust_store_path)) {
+    reset_lan_state(req);
+    const int mode = desired_work_mode_.load();
+    pending_work_mode_.store(mode == 1 ? 0 : mode);
+  }
+  lan_running_.store(false, std::memory_order_release);
+}
+
+bool ClientEngine::run_lan_connection(
+    deskmate::platform::LanConnectRequest& req,
+    const std::string& trust_store_path) {
 #ifdef __linux__
   const int local_wake_fd = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
 #else
@@ -2544,8 +2563,7 @@ void ClientEngine::lan_worker_main(deskmate::platform::LanConnectRequest req,
       wake_fd_.store(-1, std::memory_order_release);
       ::close(local_wake_fd);
     }
-    lan_running_.store(false, std::memory_order_release);
-    return;
+    return false;
   }
 
   deskmate::platform::LanClientSession lan_session(store);
@@ -2578,8 +2596,7 @@ void ClientEngine::lan_worker_main(deskmate::platform::LanConnectRequest req,
       wake_fd_.store(-1, std::memory_order_release);
       ::close(local_wake_fd);
     }
-    lan_running_.store(false, std::memory_order_release);
-    return;
+    return false;
   }
 
   {
@@ -2668,6 +2685,9 @@ void ClientEngine::lan_worker_main(deskmate::platform::LanConnectRequest req,
   }
 
   deskmate::protocol::SteadyClock clock;
+  last_color_profile_rev_ = 0;
+  pending_stream_quality_.store(true, std::memory_order_release);
+  pending_color_profile_.store(true, std::memory_order_release);
   session_ = std::make_unique<deskmate::protocol::DeviceSession>(
       *lan_session.byte_io(), clock, std::move(config), boundary_.get());
   session_->start();
@@ -2682,9 +2702,15 @@ void ClientEngine::lan_worker_main(deskmate::platform::LanConnectRequest req,
 
   std::uint32_t configured_video_stream_id = 0;
   std::chrono::steady_clock::time_point last_clock_sync{};
+  bool reconnect = false;
 
   while (!lan_stop_requested_.load(std::memory_order_acquire) &&
          !stop_requested_.load(std::memory_order_acquire)) {
+    if (reconnect_requested_.exchange(false, std::memory_order_acq_rel) &&
+        lan_session.prepare_trusted_reconnect(req)) {
+      reconnect = true;
+      break;
+    }
     if (local_wake_fd >= 0) {
       pollfd wake_pfd{local_wake_fd, POLLIN, 0};
       if (::poll(&wake_pfd, 1, 2) > 0 && (wake_pfd.revents & POLLIN) != 0) {
@@ -2840,8 +2866,8 @@ void ClientEngine::lan_worker_main(deskmate::platform::LanConnectRequest req,
   last_audio_frame_at_ = {};
   surface_attached_.store(false, std::memory_order_release);
   session_.reset();
-  lan_session.disconnect();
   clear_lan_ptr();
+  lan_session.disconnect();
   if (local_wake_fd >= 0) {
     wake_fd_.store(-1, std::memory_order_release);
     ::close(local_wake_fd);
@@ -2849,14 +2875,16 @@ void ClientEngine::lan_worker_main(deskmate::platform::LanConnectRequest req,
   {
     std::lock_guard lock(mutex_);
     if (!running_.load(std::memory_order_acquire)) {
-      if (state_ == "streaming" || state_ == "connecting" ||
-          state_ == "starting") {
+      if (reconnect) {
+        state_ = "connecting";
+      } else if (state_ == "streaming" || state_ == "connecting" ||
+                 state_ == "starting") {
         state_ = "disconnected";
       }
       audio_active_ = false;
     }
   }
-  lan_running_.store(false, std::memory_order_release);
+  return reconnect;
 }
 
 ClientEngine::Snapshot ClientEngine::snapshot() const {

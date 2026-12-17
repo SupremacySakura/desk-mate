@@ -856,6 +856,19 @@ bool LanClientSession::is_connected() const noexcept {
          tcp_io_->is_open() && !encrypted_io_->failed();
 }
 
+bool LanClientSession::prepare_trusted_reconnect(LanConnectRequest& req) const {
+  if (!is_connected() || peer_.fingerprint.empty() ||
+      !identity_store_.is_trusted(peer_.ed25519_public)) {
+    return false;
+  }
+  req.host_ip = host_ip_;
+  req.tcp_port = tcp_port_;
+  req.expected_fingerprint = peer_.fingerprint;
+  req.pin.clear();
+  req.qr_uri.clear();
+  return true;
+}
+
 deskmate::protocol::ByteIo* LanClientSession::byte_io() noexcept {
   return encrypted_io_.get();
 }

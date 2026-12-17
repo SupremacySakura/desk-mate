@@ -511,8 +511,6 @@ bool DeviceEngine::StartLan(const std::string &config_json)
     {
         std::lock_guard lock(mutex_);
         transport_kind_ = TransportKind::Lan;
-        lan_connect_req_ = std::move(req);
-        lan_trust_store_path_ = std::move(trust_store_path);
         lan_transport_label_ = "lan_connecting";
         lan_ip_ = target_ip;
         lan_host_name_.clear();
@@ -536,7 +534,10 @@ bool DeviceEngine::StartLan(const std::string &config_json)
         ++sessions_started_;
     }
     running_.store(true);
-    worker_ = std::thread([this] { LanWorkerMain(); });
+    desired_work_mode_.store(1, std::memory_order_release);
+    pending_work_mode_.store(0, std::memory_order_release);
+    worker_ = std::thread(&DeviceEngine::LanWorkerMain, this, std::move(req),
+                          std::move(trust_store_path));
     OH_LOG_INFO(LOG_APP, "LAN session worker started ip=%{public}s", target_ip.c_str());
     return true;
 }
@@ -2777,29 +2778,31 @@ void DeviceEngine::DrainLanVideo(platform::LanClientSession &lan_client)
     (void)lan_client.flush_tx();
 }
 
-void DeviceEngine::LanWorkerMain()
+void DeviceEngine::LanWorkerMain(platform::LanConnectRequest req, std::string trust_store_path)
+{
+    while (!stop_requested_.load() && RunLanConnection(req, trust_store_path)) {
+        const int mode = desired_work_mode_.load(std::memory_order_acquire);
+        pending_work_mode_.store(mode == 1 ? 0 : mode, std::memory_order_release);
+    }
+    running_.store(false);
+    OH_LOG_INFO(LOG_APP, "LAN session worker exited");
+}
+
+bool DeviceEngine::RunLanConnection(platform::LanConnectRequest &req,
+                                    const std::string &trust_store_path)
 {
     const int created_wake_fd = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     if (created_wake_fd < 0) {
         std::lock_guard lock(mutex_);
         last_error_ = "eventfd creation failed";
         lan_error_ = "eventfd_failed";
-        running_.store(false);
-        return;
+        return false;
     }
     wake_fd_.store(created_wake_fd, std::memory_order_release);
     protocol::SteadyClock clock;
     EngineBoundary boundary(this);
     TickTimer timer(created_wake_fd);
     timer.Start();
-
-    platform::LanConnectRequest req{};
-    std::string trust_store_path;
-    {
-        std::lock_guard lock(mutex_);
-        req = lan_connect_req_;
-        trust_store_path = lan_trust_store_path_;
-    }
 
     platform::LanIdentityStore identity_store;
     if (!identity_store.load_or_create(trust_store_path)) {
@@ -2817,8 +2820,7 @@ void DeviceEngine::LanWorkerMain()
             lan_transport_label_ = "none";
             ++worker_exits_;
         }
-        running_.store(false);
-        return;
+        return false;
     }
 
     platform::LanClientSession lan_client(identity_store);
@@ -2859,8 +2861,7 @@ void DeviceEngine::LanWorkerMain()
             lan_transport_label_ = "none";
             ++worker_exits_;
         }
-        running_.store(false);
-        return;
+        return false;
     }
 
     {
@@ -2941,8 +2942,6 @@ void DeviceEngine::LanWorkerMain()
     }
     session_->start();
 
-    desired_work_mode_.store(1, std::memory_order_release);
-    pending_work_mode_.store(0, std::memory_order_release);
     quality_dirty_.store(
         stream_quality_preset_.load(std::memory_order_acquire) != 0 ||
             max_bitrate_mbps_.load(std::memory_order_acquire) != 0,
@@ -2959,7 +2958,13 @@ void DeviceEngine::LanWorkerMain()
     last_decoder_recovery_ = {};
     last_clock_sync_ = {};
 
+    bool reconnect = false;
     while (!stop_requested_.load()) {
+        if (reconnect_requested_.exchange(false, std::memory_order_acq_rel) &&
+            lan_client.prepare_trusted_reconnect(req)) {
+            reconnect = true;
+            break;
+        }
         pollfd wake_pfd{created_wake_fd, POLLIN, 0};
         const int ready = ::poll(&wake_pfd, 1, 2);
         if (ready < 0 && errno != EINTR) {
@@ -3296,7 +3301,6 @@ void DeviceEngine::LanWorkerMain()
     }
 
     timer.Stop();
-    lan_client.disconnect();
     if (decoder_ != nullptr) {
         decoder_->Close();
         decoder_.reset();
@@ -3315,20 +3319,33 @@ void DeviceEngine::LanWorkerMain()
         has_pending_clipboard_.store(false, std::memory_order_release);
     }
     session_.reset();
+    lan_client.disconnect();
     const int old_wake_fd = wake_fd_.exchange(-1, std::memory_order_acq_rel);
     if (old_wake_fd >= 0) {
         ::close(old_wake_fd);
     }
     {
         std::lock_guard lock(mutex_);
+        if (reconnect && !stop_requested_.load()) {
+            input_queue_.clear();
+            pen_input_queue_.clear();
+            touchbar_outbound_queue_.clear();
+            session_state_ = "starting";
+            lan_transport_label_ = "lan_connecting";
+            decoder_stats_ = {};
+            rx_bytes_ = 0;
+            active_codec_.clear();
+            active_resolution_.clear();
+            ++sessions_started_;
+            return true;
+        }
         ++worker_exits_;
         if (session_state_ != "error") {
             session_state_ = "stopped";
         }
         lan_transport_label_ = "none";
     }
-    running_.store(false);
-    OH_LOG_INFO(LOG_APP, "LAN session worker exited");
+    return false;
 }
 
 std::string DeviceEngine::SnapshotJson() const

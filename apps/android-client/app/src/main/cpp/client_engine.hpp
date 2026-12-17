@@ -203,6 +203,9 @@ class ClientEngine {
   void worker_main();
   void lan_worker_main(deskmate::platform::LanConnectRequest req,
                        std::string trust_store_path);
+  void reset_lan_state(const deskmate::platform::LanConnectRequest& req);
+  bool run_lan_connection(deskmate::platform::LanConnectRequest& req,
+                          const std::string& trust_store_path);
   void drain_video();
   void drain_lan_video(deskmate::platform::LanClientSession& lan_session,
                        std::vector<deskmate::lan::LanReassembledFrame>& frames);

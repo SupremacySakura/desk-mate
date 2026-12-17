@@ -116,7 +116,8 @@ private:
     DeviceEngine();
 
     void WorkerMain();
-    void LanWorkerMain();
+    void LanWorkerMain(platform::LanConnectRequest req, std::string trust_store_path);
+    bool RunLanConnection(platform::LanConnectRequest &req, const std::string &trust_store_path);
     void DrainLanVideo(platform::LanClientSession &lan_client);
     protocol::CapabilitySet BuildDeviceCapabilities() const;
     bool EnsureDecoder();
@@ -244,8 +245,6 @@ private:
     ClipboardCallback clipboard_callback_;
 
     TransportKind transport_kind_ = TransportKind::None;
-    platform::LanConnectRequest lan_connect_req_{};
-    std::string lan_trust_store_path_;
     std::string lan_transport_label_ = "none";
     std::string lan_ip_;
     std::string lan_host_name_;

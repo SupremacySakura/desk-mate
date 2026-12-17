@@ -107,6 +107,8 @@ deskmate://pair?v=2&ip=<ip>&port=<1..65535>&fp=<16hex>&tok=<32hex>&name=<percent
 
 ### 4.3 模式 B：已信任 1-RTT 重连（`TrustedReconnect`）
 
+在已建立的无线会话中请求重连时，移动端沿用握手确认的 IP、控制端口和主机指纹，清除首次配对的 PIN 或二维码，重新加载信任库后执行以下握手。每次请求只尝试一次，验证失败时不自动降级为首次配对。
+
 1. Device -> Host 发送 `ReconnectHello (0x03)`：`[u8 ver=2][32B client_eph_pub][32B client_nonce][32B client_ed25519_pub][64B client_sig][u8 platform][u8 name_len (<= 128)][name_utf8]`，其中 `client_sig` 签名输入为 `"DeskMate-LAN-v2-Reconnect-C" || client_eph_pub || client_nonce`。
 2. Host 通过 `trust_verifier(client_ed25519_pub)` 核验对端是否在信任列表中并校验 `client_sig`，通过后执行 X25519 密钥交换得到 `shared`。
 3. Host -> Device 回复 `ReconnectAck (0x04)`：`[u8 ver=2][32B host_eph_pub][32B host_nonce][32B host_ed25519_pub][64B host_sig][u8 platform][u8 name_len (<= 128)][name_utf8]`，其中 `host_sig` 签名输入为 `"DeskMate-LAN-v2-Reconnect-H" || client_eph_pub || client_nonce || host_eph_pub || host_nonce || client_ed25519_pub`。

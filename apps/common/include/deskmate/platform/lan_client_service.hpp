@@ -147,6 +147,9 @@ class LanClientSession {
   void disconnect() noexcept;
 
   [[nodiscard]] bool is_connected() const noexcept;
+  // On the session thread, replace a one-time PIN/QR with the authenticated
+  // endpoint. The next connect still checks the freshly loaded trust store.
+  [[nodiscard]] bool prepare_trusted_reconnect(LanConnectRequest& req) const;
   [[nodiscard]] deskmate::protocol::ByteIo* byte_io() noexcept;
   [[nodiscard]] std::uint32_t session_nonce() const noexcept;
   [[nodiscard]] deskmate::lan::LanPeerIdentity peer_identity() const;
