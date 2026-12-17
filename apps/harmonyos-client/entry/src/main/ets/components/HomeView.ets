@@ -38,36 +38,230 @@ export interface ComputerCardModel {
   recentHost?: HostDeviceItem;
 }
 
+const EMPTY_COMPUTER_CARD: ComputerCardModel = {
+  id: '',
+  name: '',
+  os: 'desktop',
+  channelTag: '',
+  addressText: '',
+  statusText: '',
+  state: 'offline',
+  paired: false,
+  isActiveSession: false,
+  lanIp: '',
+  lanPort: 19820,
+  lanFingerprint: ''
+};
+
+function homeOsGlyphName(os: HostOsType): string {
+  if (os === 'macos') {
+    return 'macos';
+  }
+  if (os === 'windows') {
+    return 'windows';
+  }
+  return 'display';
+}
+
+function homeOsGlyphColor(os: HostOsType, palette: OinkPalette): string {
+  if (os === 'windows') {
+    return '#0078D4';
+  }
+  return palette.text;
+}
+
+@Component
+struct HomeComputerCard {
+  @Prop card: ComputerCardModel = EMPTY_COMPUTER_CARD;
+  @StorageProp(APPEARANCE_MODE_STORAGE_KEY) private appearanceMode: string = 'system';
+  @StorageProp(SYSTEM_DARK_MODE_STORAGE_KEY) private systemDark: boolean = false;
+  @StorageProp(ACCENT_PRESET_STORAGE_KEY) private accentPreset: string = 'amber';
+  @StorageProp(CUSTOM_ACCENT_HEX_STORAGE_KEY) private customAccentHex: string = '#F5B82E';
+
+  onTap: () => void = () => {};
+  onQuickLaunch: () => void = () => {};
+  onLongPress: () => void = () => {};
+
+  private theme(): OinkPalette {
+    return resolveOinkPalette(
+      this.appearanceMode,
+      this.systemDark,
+      this.accentPreset,
+      this.customAccentHex
+    );
+  }
+
+  build() {
+    Row({ space: 13 }) {
+      // Left 52vp OS avatar square
+      Stack({ alignContent: Alignment.Center }) {
+        StudioGlyph({
+          name: homeOsGlyphName(this.card.os),
+          glyphSize: 22,
+          color: homeOsGlyphColor(this.card.os, this.theme()),
+          strokeWidth: 1.8
+        })
+      }
+      .width(52)
+      .height(52)
+      .borderRadius(RADIUS_AVATAR)
+      .backgroundColor(this.theme().well)
+      .flexShrink(0)
+
+      // Middle computer info
+      Column({ space: 4 }) {
+        Text(this.card.name)
+          .fontSize(15)
+          .fontWeight(FontWeight.Bold)
+          .fontColor(this.card.state === 'offline' ? this.theme().text2 : this.theme().text)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .width('100%')
+
+        Row({ space: 6 }) {
+          if (this.card.channelTag.length > 0) {
+            Text(this.card.channelTag)
+              .fontSize(10)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(this.theme().primaryDeep)
+              .padding({ left: 6, right: 6, top: 1.5, bottom: 1.5 })
+              .backgroundColor(this.theme().primarySoft)
+              .borderRadius(5)
+              .flexShrink(0)
+          }
+
+          Text(this.card.addressText)
+            .fontSize(12)
+            .fontColor(this.theme().text2)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .layoutWeight(1)
+        }
+        .width('100%')
+        .alignItems(VerticalAlign.Center)
+
+        Row({ space: 7 }) {
+          Stack({ alignContent: Alignment.Center }) {
+            if (this.card.state !== 'offline') {
+              Row()
+                .width(14)
+                .height(14)
+                .borderRadius(7)
+                .backgroundColor(this.card.state === 'online' ? this.theme().onlineSoft : this.theme().unpairedSoft)
+            }
+            Row()
+              .width(8)
+              .height(8)
+              .borderRadius(4)
+              .backgroundColor(
+                this.card.state === 'online'
+                  ? this.theme().online
+                  : (this.card.state === 'unpaired' ? this.theme().unpaired : this.theme().offline)
+              )
+          }
+          .width(14)
+          .height(14)
+          .flexShrink(0)
+
+          Text(this.card.statusText)
+            .fontSize(11.5)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(
+              this.card.state === 'online'
+                ? this.theme().onlineText
+                : (this.card.state === 'unpaired' ? this.theme().unpaired : this.theme().offline)
+            )
+            .fontFeature('"tnum" 1')
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .layoutWeight(1)
+        }
+        .width('100%')
+        .alignItems(VerticalAlign.Center)
+        .margin({ top: 2 })
+      }
+      .layoutWeight(1)
+      .alignItems(HorizontalAlign.Start)
+
+      // Right action: 44vp quick-launch play button or chevron
+      if (this.card.state === 'online' && this.card.paired) {
+        Button({ type: ButtonType.Circle }) {
+          StudioGlyph({
+            name: 'play-solid',
+            glyphSize: 16,
+            color: this.theme().onInv
+          })
+        }
+        .width(44)
+        .height(44)
+        .backgroundColor(this.theme().inv)
+        .flexShrink(0)
+        .accessibilityText(`快速连接 ${this.card.name}`)
+        .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.93 })
+        .onClick(() => this.onQuickLaunch())
+      } else {
+        StudioGlyph({
+          name: 'chevron-right',
+          glyphSize: 18,
+          color: this.theme().text3,
+          strokeWidth: 2
+        })
+      }
+    }
+    .width('100%')
+    .padding(15)
+    .backgroundColor(this.theme().card)
+    .border({
+      width: this.card.isActiveSession ? 1.5 : 1,
+      color: this.card.isActiveSession ? this.theme().primary : this.theme().border
+    })
+    .borderRadius(RADIUS_CARD)
+    .opacity(this.card.state === 'offline' ? 0.66 : 1.0)
+    .alignItems(VerticalAlign.Center)
+    .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.985 })
+    .onClick(() => this.onTap())
+    .gesture(
+      LongPressGesture({ repeat: false, duration: 420 })
+        .onAction(() => this.onLongPress())
+    )
+  }
+}
+
 @Component
 export struct HomeView {
-  @Prop compact: boolean = false;
+  @Prop @Watch('onCardInputsChanged') compact: boolean = false;
   @Prop isPhone: boolean = false;
   @Prop safeTopVp: number = 0;
   @Prop safeBottomVp: number = 0;
-  @Prop linkState: string = 'searching';
-  @Prop frameReady: boolean = false;
-  @Prop disconnected: boolean = false;
-  @Prop peerDisconnected: boolean = false;
-  @Prop userDisconnected: boolean = false;
-  @Prop fps: number = 0;
-  @Prop linkRttMs: number = -1;
-  @Prop lanRttMs: number = -1;
-  @Prop activeHostName: string = '桌伴电脑主机';
-  @Prop activeHostOs: HostOsType = 'desktop';
-  @Prop activeTransport: string = 'usb';
-  @Prop lanSessionActive: boolean = false;
-  @Prop lanHostIp: string = '';
-  @Prop lanFingerprint: string = '';
-  @Prop lanDiscoveredHosts: Array<DiscoveredLanHost> = [];
-  @Prop lanTrustedHosts: Array<TrustedLanHost> = [];
+  @Prop @Watch('onCardInputsChanged') linkState: string = 'searching';
+  @Prop @Watch('onCardInputsChanged') frameReady: boolean = false;
+  @Prop @Watch('onCardInputsChanged') disconnected: boolean = false;
+  @Prop @Watch('onCardInputsChanged') peerDisconnected: boolean = false;
+  @Prop @Watch('onCardInputsChanged') userDisconnected: boolean = false;
+  @Prop @Watch('onCardInputsChanged') fps: number = 0;
+  @Prop @Watch('onCardInputsChanged') linkRttMs: number = -1;
+  @Prop @Watch('onCardInputsChanged') lanRttMs: number = -1;
+  @Prop @Watch('onCardInputsChanged') activeHostName: string = '桌伴电脑主机';
+  @Prop @Watch('onCardInputsChanged') activeHostOs: HostOsType = 'desktop';
+  @Prop @Watch('onCardInputsChanged') activeTransport: string = 'usb';
+  @Prop @Watch('onCardInputsChanged') lanSessionActive: boolean = false;
+  @Prop @Watch('onCardInputsChanged') lanHostIp: string = '';
+  @Prop @Watch('onCardInputsChanged') lanFingerprint: string = '';
+  @Prop @Watch('onCardInputsChanged') lanDiscoveredHosts: Array<DiscoveredLanHost> = [];
+  @Prop @Watch('onCardInputsChanged') lanTrustedHosts: Array<TrustedLanHost> = [];
   @Prop lanScanning: boolean = false;
   @Prop lanStatusNotice: string = '';
-  @Prop recentHosts: Array<HostDeviceItem> = [];
+  @Prop @Watch('onCardInputsChanged') recentHosts: Array<HostDeviceItem> = [];
 
   @StorageProp(APPEARANCE_MODE_STORAGE_KEY) private appearanceMode: string = 'system';
   @StorageProp(SYSTEM_DARK_MODE_STORAGE_KEY) private systemDark: boolean = false;
   @StorageProp(ACCENT_PRESET_STORAGE_KEY) private accentPreset: string = 'amber';
   @StorageProp(CUSTOM_ACCENT_HEX_STORAGE_KEY) private customAccentHex: string = '#F5B82E';
+
+  @State private cards: Array<ComputerCardModel> = [];
+  @State private onlineTotal: number = 0;
+  @State private cardRowsList: Array<Array<ComputerCardModel>> = [];
+  private lastCardsSignature: string = '';
 
   @State private addSheetOpen: boolean = false;
   @State private addIpDraft: string = '';
@@ -89,6 +283,28 @@ export struct HomeView {
   onDisconnectActive: () => void = () => {};
   onForgetLanHost: (fingerprint: string) => void = () => {};
   onRemoveRecentHost: (host: HostDeviceItem) => void = () => {};
+
+  aboutToAppear(): void {
+    this.syncCards();
+  }
+
+  private onCardInputsChanged(): void {
+    this.syncCards();
+  }
+
+  private syncCards(): void {
+    const nextCards: Array<ComputerCardModel> = this.buildComputerCards();
+    const sig: string = `${this.compact ? 1 : 0}|` + nextCards.map((c: ComputerCardModel) =>
+      `${c.id}|${c.name}|${c.os}|${c.channelTag}|${c.addressText}|${c.statusText}|${c.state}|${c.paired ? 1 : 0}|${c.isActiveSession ? 1 : 0}|${c.lanIp}|${c.lanPort}|${c.lanFingerprint}`
+    ).join(';;');
+    if (sig === this.lastCardsSignature) {
+      return;
+    }
+    this.lastCardsSignature = sig;
+    this.cards = nextCards;
+    this.onlineTotal = this.onlineCount(nextCards);
+    this.cardRowsList = this.cardRows(nextCards);
+  }
 
   private theme(): OinkPalette {
     return resolveOinkPalette(
@@ -291,23 +507,6 @@ export struct HomeView {
     this.pickerCard = card;
   }
 
-  private osGlyphName(os: HostOsType): string {
-    if (os === 'macos') {
-      return 'macos';
-    }
-    if (os === 'windows') {
-      return 'windows';
-    }
-    return 'display';
-  }
-
-  private osGlyphColor(os: HostOsType, palette: OinkPalette): string {
-    if (os === 'windows') {
-      return '#0078D4';
-    }
-    return palette.text;
-  }
-
   @Builder
   private topCircleButton(glyphName: string, label: string, onTap: () => void) {
     Button({ type: ButtonType.Circle }) {
@@ -325,146 +524,6 @@ export struct HomeView {
     .accessibilityText(label)
     .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
     .onClick(onTap)
-  }
-
-  @Builder
-  private computerCard(card: ComputerCardModel) {
-    Row({ space: 13 }) {
-      // Left 52vp OS avatar square
-      Stack({ alignContent: Alignment.Center }) {
-        StudioGlyph({
-          name: this.osGlyphName(card.os),
-          glyphSize: 22,
-          color: this.osGlyphColor(card.os, this.theme()),
-          strokeWidth: 1.8
-        })
-      }
-      .width(52)
-      .height(52)
-      .borderRadius(RADIUS_AVATAR)
-      .backgroundColor(this.theme().well)
-      .flexShrink(0)
-
-      // Middle computer info
-      Column({ space: 4 }) {
-        Text(card.name)
-          .fontSize(15)
-          .fontWeight(FontWeight.Bold)
-          .fontColor(card.state === 'offline' ? this.theme().text2 : this.theme().text)
-          .maxLines(1)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
-          .width('100%')
-
-        Row({ space: 6 }) {
-          if (card.channelTag.length > 0) {
-            Text(card.channelTag)
-              .fontSize(10)
-              .fontWeight(FontWeight.Medium)
-              .fontColor(this.theme().primaryDeep)
-              .padding({ left: 6, right: 6, top: 1.5, bottom: 1.5 })
-              .backgroundColor(this.theme().primarySoft)
-              .borderRadius(5)
-              .flexShrink(0)
-          }
-
-          Text(card.addressText)
-            .fontSize(12)
-            .fontColor(this.theme().text2)
-            .maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
-            .layoutWeight(1)
-        }
-        .width('100%')
-        .alignItems(VerticalAlign.Center)
-
-        Row({ space: 7 }) {
-          Stack({ alignContent: Alignment.Center }) {
-            if (card.state !== 'offline') {
-              Row()
-                .width(14)
-                .height(14)
-                .borderRadius(7)
-                .backgroundColor(card.state === 'online' ? this.theme().onlineSoft : this.theme().unpairedSoft)
-            }
-            Row()
-              .width(8)
-              .height(8)
-              .borderRadius(4)
-              .backgroundColor(
-                card.state === 'online'
-                  ? this.theme().online
-                  : (card.state === 'unpaired' ? this.theme().unpaired : this.theme().offline)
-              )
-          }
-          .width(14)
-          .height(14)
-          .flexShrink(0)
-
-          Text(card.statusText)
-            .fontSize(11.5)
-            .fontWeight(FontWeight.Medium)
-            .fontColor(
-              card.state === 'online'
-                ? this.theme().onlineText
-                : (card.state === 'unpaired' ? this.theme().unpaired : this.theme().offline)
-            )
-            .fontFeature('"tnum" 1')
-            .maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
-            .layoutWeight(1)
-        }
-        .width('100%')
-        .alignItems(VerticalAlign.Center)
-        .margin({ top: 2 })
-      }
-      .layoutWeight(1)
-      .alignItems(HorizontalAlign.Start)
-
-      // Right action: 44vp quick-launch play button or chevron
-      if (card.state === 'online' && card.paired) {
-        Button({ type: ButtonType.Circle }) {
-          StudioGlyph({
-            name: 'play-solid',
-            glyphSize: 16,
-            color: this.theme().onInv
-          })
-        }
-        .width(44)
-        .height(44)
-        .backgroundColor(this.theme().inv)
-        .flexShrink(0)
-        .accessibilityText(`快速连接 ${card.name}`)
-        .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.93 })
-        .onClick(() => {
-          this.onQuickLaunchComputer(card);
-        })
-      } else {
-        StudioGlyph({
-          name: 'chevron-right',
-          glyphSize: 18,
-          color: this.theme().text3,
-          strokeWidth: 2
-        })
-      }
-    }
-    .width('100%')
-    .padding(15)
-    .backgroundColor(this.theme().card)
-    .border({
-      width: card.isActiveSession ? 1.5 : 1,
-      color: card.isActiveSession ? this.theme().primary : this.theme().border
-    })
-    .borderRadius(RADIUS_CARD)
-    .opacity(card.state === 'offline' ? 0.66 : 1.0)
-    .alignItems(VerticalAlign.Center)
-    .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.985 })
-    .onClick(() => this.handleCardTap(card))
-    .gesture(
-      LongPressGesture({ repeat: false, duration: 420 })
-        .onAction(() => {
-          this.pickerCard = card;
-        })
-    )
   }
 
   @Builder
@@ -785,7 +844,7 @@ export struct HomeView {
   }
 
   @Builder
-  private homeMainContent(cards: Array<ComputerCardModel>, onlineTotal: number) {
+  private homeMainContent() {
     // Moonlight V+ Top Bar
     Row({ space: 10 }) {
       Row({ space: 12 }) {
@@ -818,19 +877,19 @@ export struct HomeView {
               .height(6)
               .borderRadius(3)
               .backgroundColor(
-                onlineTotal > 0
+                this.onlineTotal > 0
                   ? this.theme().online
                   : this.theme().offline
               )
-            Text(`${onlineTotal} 在线`)
+            Text(`${this.onlineTotal} 在线`)
               .fontSize(11.5)
               .fontWeight(FontWeight.Medium)
               .fontColor(
-                onlineTotal > 0
+                this.onlineTotal > 0
                   ? this.theme().onlineText
                   : this.theme().text2
               )
-            Text(`/ ${cards.length} 台电脑`)
+            Text(`/ ${this.cards.length} 台电脑`)
               .fontSize(11.5)
               .fontColor(this.theme().text2)
           }
@@ -878,24 +937,31 @@ export struct HomeView {
           .borderRadius(12)
         }
 
-        if (cards.length === 0) {
+        if (this.cards.length === 0) {
           this.emptyStateCard()
         } else {
           Column({ space: this.compact ? 11 : 12 }) {
             ForEach(
-              this.cardRows(cards),
-              (row: Array<ComputerCardModel>, rowIndex: number) => {
+              this.cardRowsList,
+              (row: Array<ComputerCardModel>, _rowIndex: number) => {
                 Row({ space: 12 }) {
                   ForEach(
                     row,
                     (card: ComputerCardModel) => {
                       Column() {
-                        this.computerCard(card)
+                        HomeComputerCard({
+                          card: card,
+                          onTap: () => this.handleCardTap(card),
+                          onQuickLaunch: () => this.onQuickLaunchComputer(card),
+                          onLongPress: () => {
+                            this.pickerCard = card;
+                          }
+                        })
                       }
                       .layoutWeight(1)
                     },
                     (card: ComputerCardModel) =>
-                      `${card.id}:${card.state}:${card.paired}:${card.isActiveSession}:${card.statusText}:${card.lanIp}:${this.themeKey()}`
+                      `${card.id}:${card.state}:${card.paired}:${card.isActiveSession}:${card.statusText}:${card.addressText}:${card.lanIp}`
                   )
                   if (!this.compact && row.length < 2) {
                     Blank().layoutWeight(1)
@@ -905,7 +971,7 @@ export struct HomeView {
                 .alignItems(VerticalAlign.Top)
               },
               (row: Array<ComputerCardModel>, rowIndex: number) =>
-                `pc-row-${this.compact ? '1' : '2'}-${rowIndex}:${row.map((c: ComputerCardModel) => `${c.id}:${c.state}:${c.paired ? 1 : 0}:${c.isActiveSession ? 1 : 0}:${c.statusText}:${c.addressText}`).join('|')}:${this.themeKey()}`
+                `pc-row-${this.compact ? '1' : '2'}-${rowIndex}:${row.map((c: ComputerCardModel) => `${c.id}:${c.state}:${c.paired ? 1 : 0}:${c.isActiveSession ? 1 : 0}:${c.statusText}:${c.addressText}`).join('|')}`
             )
           }
           .width('100%')
@@ -922,15 +988,10 @@ export struct HomeView {
     .scrollBar(BarState.Off)
   }
 
-  @Builder
-  private homeWithCards(cards: Array<ComputerCardModel>) {
-    this.homeMainContent(cards, this.onlineCount(cards))
-  }
-
   build() {
     Stack({ alignContent: Alignment.TopStart }) {
       Column() {
-        this.homeWithCards(this.buildComputerCards())
+        this.homeMainContent()
 
         // Moonlight V+ Centered 3-Circle BottomBar
         Row({ space: 24 }) {

@@ -13,6 +13,47 @@ import { DiagnosticRow } from '../deskmate/UiModels';
 import { StudioGlyph } from './StudioGlyph';
 
 @Component
+struct DiagnosticsMetricCard {
+  @Prop label: string = '';
+  @Prop value: string = '';
+  @Prop highlightGreen: boolean = false;
+  @StorageProp(APPEARANCE_MODE_STORAGE_KEY) private appearanceMode: string = 'system';
+  @StorageProp(SYSTEM_DARK_MODE_STORAGE_KEY) private systemDark: boolean = false;
+  @StorageProp(ACCENT_PRESET_STORAGE_KEY) private accentPreset: string = 'amber';
+  @StorageProp(CUSTOM_ACCENT_HEX_STORAGE_KEY) private customAccentHex: string = '#F5B82E';
+
+  private theme(): OinkPalette {
+    return resolveOinkPalette(
+      this.appearanceMode,
+      this.systemDark,
+      this.accentPreset,
+      this.customAccentHex
+    );
+  }
+
+  build() {
+    Column({ space: 6 }) {
+      Text(this.label)
+        .fontSize(11.5)
+        .fontColor(this.theme().text2)
+      Text(this.value)
+        .fontSize(16)
+        .fontWeight(FontWeight.Bold)
+        .fontColor(this.highlightGreen ? this.theme().onlineText : this.theme().text)
+        .fontFeature('"tnum" 1')
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+    }
+    .width('100%')
+    .padding(16)
+    .backgroundColor(this.theme().card)
+    .border({ width: 1, color: this.theme().border })
+    .borderRadius(RADIUS_CARD)
+    .alignItems(HorizontalAlign.Start)
+  }
+}
+
+@Component
 export struct DiagnosticsView {
   @Prop compact: boolean = false;
   @Prop isPhone: boolean = false;
@@ -155,28 +196,6 @@ export struct DiagnosticsView {
     return `${stab}%`;
   }
 
-  @Builder
-  private metricCard(label: string, value: string, highlightGreen: boolean = false) {
-    Column({ space: 6 }) {
-      Text(label)
-        .fontSize(11.5)
-        .fontColor(this.theme().text2)
-      Text(value)
-        .fontSize(16)
-        .fontWeight(FontWeight.Bold)
-        .fontColor(highlightGreen ? this.theme().onlineText : this.theme().text)
-        .fontFeature('"tnum" 1')
-        .maxLines(1)
-        .textOverflow({ overflow: TextOverflow.Ellipsis })
-    }
-    .width('100%')
-    .padding(16)
-    .backgroundColor(this.theme().card)
-    .border({ width: 1, color: this.theme().border })
-    .borderRadius(RADIUS_CARD)
-    .alignItems(HorizontalAlign.Start)
-  }
-
   build() {
     Column() {
       // Top Bar
@@ -246,22 +265,38 @@ export struct DiagnosticsView {
           // 2. 4-Card Mass-Market Grid (2x2)
           Row({ space: 10 }) {
             Column() {
-              this.metricCard('连接方式', this.channelValueText(), false)
+              DiagnosticsMetricCard({
+                label: '连接方式',
+                value: this.channelValueText(),
+                highlightGreen: false
+              })
             }.layoutWeight(1)
 
             Column() {
-              this.metricCard('画面流畅度', this.fpsValueText(), false)
+              DiagnosticsMetricCard({
+                label: '画面流畅度',
+                value: this.fpsValueText(),
+                highlightGreen: false
+              })
             }.layoutWeight(1)
           }
           .width('100%')
 
           Row({ space: 10 }) {
             Column() {
-              this.metricCard('操作延迟', this.latencyValueText(), false)
+              DiagnosticsMetricCard({
+                label: '操作延迟',
+                value: this.latencyValueText(),
+                highlightGreen: false
+              })
             }.layoutWeight(1)
 
             Column() {
-              this.metricCard('传输稳定度', this.stabilityValueText(), this.stabilityPct() >= 95)
+              DiagnosticsMetricCard({
+                label: '传输稳定度',
+                value: this.stabilityValueText(),
+                highlightGreen: this.stabilityPct() >= 95
+              })
             }.layoutWeight(1)
           }
           .width('100%')

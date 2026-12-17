@@ -1,9 +1,11 @@
-import { BusinessError, usbManager } from '@kit.BasicServicesKit';
+import { BusinessError, commonEventManager, usbManager } from '@kit.BasicServicesKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import native from 'libdeskmate_device.so';
 
 const DOMAIN: number = 0x3210;
 const TAG: string = 'DeskMateLink';
+const USB_POLL_INTERVAL_MS: number = 350;
+const AUTO_RETRY_BACKOFF_MS: Array<number> = [400, 800, 1500, 2000];
 
 export type LinkState = 'searching' | 'authorizing' | 'connected' | 'disconnected' | 'error';
 
@@ -25,9 +27,13 @@ interface NativeFailureSnapshot {
 export class AccessoryLink {
   private handle: usbManager.USBAccessoryHandle | undefined = undefined;
   private pollTimer: number = -1;
+  private usbEventSubscriber: commonEventManager.CommonEventSubscriber | undefined = undefined;
   private busy: boolean = false;
   private disposed: boolean = false;
-  private retryRequired: boolean = false;
+  private manualHold: boolean = false;
+  private autoRetryCount: number = 0;
+  private nextRetryAtMs: number = 0;
+  private autoStartSuspended: boolean = false;
   private pendingReconnect: boolean = false;
   private pendingDisconnect: boolean = false;
   private reconnectTimer: number = -1;
@@ -41,15 +47,79 @@ export class AccessoryLink {
     this.onUpdate = onUpdate;
   }
 
+  private subscribeUsbCommonEvents(): void {
+    if (this.usbEventSubscriber !== undefined) {
+      return;
+    }
+    try {
+      const subscribeInfo: commonEventManager.CommonEventSubscribeInfo = {
+        events: [
+          commonEventManager.Support.COMMON_EVENT_USB_ACCESSORY_ATTACHED,
+          commonEventManager.Support.COMMON_EVENT_USB_ACCESSORY_DETACHED
+        ]
+      };
+      commonEventManager.createSubscriber(subscribeInfo).then((subscriber: commonEventManager.CommonEventSubscriber) => {
+        if (this.disposed) {
+          return;
+        }
+        this.usbEventSubscriber = subscriber;
+        commonEventManager.subscribe(subscriber, (err: BusinessError, data: commonEventManager.CommonEventData) => {
+          if (err !== undefined && err !== null && err.code !== 0) {
+            return;
+          }
+          if (this.disposed) {
+            return;
+          }
+          if (data.event === commonEventManager.Support.COMMON_EVENT_USB_ACCESSORY_ATTACHED) {
+            this.manualHold = false;
+            this.autoRetryCount = 0;
+            this.nextRetryAtMs = 0;
+          }
+          this.tick();
+        });
+      }).catch(() => {});
+    } catch (_err) {
+      // Polling fallback remains active when commonEventManager is unavailable.
+    }
+  }
+
+  private unsubscribeUsbCommonEvents(): void {
+    const subscriber: commonEventManager.CommonEventSubscriber | undefined = this.usbEventSubscriber;
+    this.usbEventSubscriber = undefined;
+    if (subscriber !== undefined) {
+      try {
+        commonEventManager.unsubscribe(subscriber);
+      } catch (_err) {
+        // Ignore teardown errors.
+      }
+    }
+  }
+
+  setAutoStartSuspended(suspended: boolean): void {
+    if (this.autoStartSuspended === suspended) {
+      return;
+    }
+    this.autoStartSuspended = suspended;
+    if (!suspended && !this.disposed) {
+      this.nextRetryAtMs = 0;
+      this.tick();
+    }
+  }
+
+  pollNow(): void {
+    this.tick();
+  }
+
   start(): void {
     if (this.pollTimer >= 0) {
       return;
     }
     this.disposed = false;
     this.pendingDisconnect = false;
+    this.subscribeUsbCommonEvents();
     this.pollTimer = setInterval(() => {
       this.tick();
-    }, 1000);
+    }, USB_POLL_INTERVAL_MS);
     this.tick();
   }
 
@@ -57,6 +127,7 @@ export class AccessoryLink {
     this.disposed = true;
     this.pendingReconnect = false;
     this.pendingDisconnect = false;
+    this.unsubscribeUsbCommonEvents();
     if (this.reconnectTimer >= 0) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = -1;
@@ -72,7 +143,9 @@ export class AccessoryLink {
 
   retry(): void {
     this.pendingDisconnect = false;
-    this.retryRequired = false;
+    this.manualHold = false;
+    this.autoRetryCount = 0;
+    this.nextRetryAtMs = 0;
     this.tick();
   }
 
@@ -91,7 +164,7 @@ export class AccessoryLink {
     }
     this.pendingDisconnect = false;
     this.closeAccessory();
-    this.disconnect('user_disconnected');
+    this.disconnect('user_disconnected', true);
   }
 
   reconnect(): void {
@@ -109,7 +182,9 @@ export class AccessoryLink {
     }
     this.pendingReconnect = false;
     this.closeAccessory();
-    this.retryRequired = false;
+    this.manualHold = false;
+    this.autoRetryCount = 0;
+    this.nextRetryAtMs = 0;
     this.publish('searching', 'reconnecting USB session');
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = -1;
@@ -119,19 +194,37 @@ export class AccessoryLink {
     }, 350);
   }
 
-  private fail(message: string): void {
+  private scheduleTransientRetryOrHold(): void {
+    if (this.autoRetryCount < AUTO_RETRY_BACKOFF_MS.length) {
+      const delayMs: number = AUTO_RETRY_BACKOFF_MS[this.autoRetryCount];
+      this.autoRetryCount += 1;
+      this.nextRetryAtMs = Date.now() + delayMs;
+      return;
+    }
+    this.manualHold = true;
+  }
+
+  private fail(message: string, transient: boolean = true): void {
     if (this.disposed) {
       return;
     }
-    this.retryRequired = true;
+    if (transient) {
+      this.scheduleTransientRetryOrHold();
+    } else {
+      this.manualHold = true;
+    }
     this.publish('error', message);
   }
 
-  private disconnect(reason: string): void {
+  private disconnect(reason: string, holdUntilManualOrUnplug: boolean = false): void {
     if (this.disposed) {
       return;
     }
-    this.retryRequired = true;
+    if (holdUntilManualOrUnplug) {
+      this.manualHold = true;
+    } else {
+      this.scheduleTransientRetryOrHold();
+    }
     this.publish('disconnected', reason);
   }
 
@@ -184,7 +277,9 @@ export class AccessoryLink {
       try {
         if (usbManager.getAccessoryList().length === 0) {
           this.closeAccessory();
-          this.retryRequired = false;
+          this.manualHold = false;
+          this.autoRetryCount = 0;
+          this.nextRetryAtMs = 0;
           this.hostSerial = '';
           this.hostDescription = '';
           this.publish('searching', 'waiting for USB accessory');
@@ -210,7 +305,8 @@ export class AccessoryLink {
         }
         hilog.warn(DOMAIN, TAG, 'native worker exited: %{public}s', reason);
         this.closeAccessory();
-        this.disconnect(reason);
+        const holdForPeer: boolean = reason === 'peer_disconnected';
+        this.disconnect(reason, holdForPeer);
       }
       return;
     }
@@ -235,19 +331,24 @@ export class AccessoryLink {
       accessories = usbManager.getAccessoryList();
     } catch (error) {
       const failure = error as BusinessError;
-      if (!this.retryRequired) {
-        this.fail(`getAccessoryList failed: ${failure.code}`);
+      if (!this.manualHold && (this.nextRetryAtMs === 0 || Date.now() >= this.nextRetryAtMs)) {
+        this.fail(`getAccessoryList failed: ${failure.code}`, true);
       }
       return;
     }
     if (accessories.length === 0) {
-      this.retryRequired = false;
+      this.manualHold = false;
+      this.autoRetryCount = 0;
+      this.nextRetryAtMs = 0;
       this.hostSerial = '';
       this.hostDescription = '';
       this.publish('searching', 'waiting for USB accessory');
       return;
     }
-    if (this.retryRequired) {
+    if (this.manualHold || this.autoStartSuspended) {
+      return;
+    }
+    if (this.nextRetryAtMs > 0 && Date.now() < this.nextRetryAtMs) {
       return;
     }
 
@@ -260,14 +361,14 @@ export class AccessoryLink {
       granted = await usbManager.requestAccessoryRight(accessory);
     } catch (error) {
       const failure = error as BusinessError;
-      this.fail(`requestAccessoryRight failed: ${failure.code}`);
+      this.fail(`requestAccessoryRight failed: ${failure.code}`, true);
       return;
     }
-    if (this.disposed || this.pendingDisconnect) {
+    if (this.disposed || this.pendingDisconnect || this.autoStartSuspended) {
       return;
     }
     if (!granted) {
-      this.fail('accessory permission denied');
+      this.fail('accessory permission denied', false);
       return;
     }
 
@@ -276,7 +377,7 @@ export class AccessoryLink {
       opened = usbManager.openAccessory(accessory);
     } catch (error) {
       const failure = error as BusinessError;
-      this.fail(`openAccessory failed: ${failure.code}`);
+      this.fail(`openAccessory failed: ${failure.code}`, true);
       return;
     }
     if (opened.accessoryFd <= 0) {
@@ -287,10 +388,10 @@ export class AccessoryLink {
         hilog.error(DOMAIN, TAG, 'close rejected open: %{public}s',
           `${failure.code}`);
       }
-      this.fail(`invalid accessoryFd=${opened.accessoryFd}`);
+      this.fail(`invalid accessoryFd=${opened.accessoryFd}`, true);
       return;
     }
-    if (this.disposed || this.pendingDisconnect) {
+    if (this.disposed || this.pendingDisconnect || this.autoStartSuspended) {
       usbManager.closeAccessory(opened);
       return;
     }
@@ -299,9 +400,12 @@ export class AccessoryLink {
     const started: boolean = native.startSession(opened.accessoryFd);
     if (!started) {
       this.closeAccessory();
-      this.fail('native session rejected the descriptor');
+      this.fail('native session rejected the descriptor', true);
       return;
     }
+    this.manualHold = false;
+    this.autoRetryCount = 0;
+    this.nextRetryAtMs = 0;
     this.publish('connected', `accessory fd=${opened.accessoryFd}`);
     hilog.info(DOMAIN, TAG, 'session started fd=%{public}d', opened.accessoryFd);
   }

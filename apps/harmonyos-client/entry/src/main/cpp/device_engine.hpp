@@ -67,8 +67,11 @@ public:
     bool SetStreamQuality(int preset, int max_bitrate_mbps);
     bool SetColorProfile(int color_mode);
     bool SetDynamicRangeMode(int dynamic_range_mode);
+    void SetAudioPlaybackEnabled(bool enabled);
+    bool SetMicAecEnabled(bool enabled);
     bool StartMicCapture(std::uint64_t expected_session_gen = 0,
-                         std::uint64_t expected_request_gen = 0);
+                         std::uint64_t expected_request_gen = 0,
+                         std::optional<bool> aec_enabled_override = std::nullopt);
     bool StopMicCapture();
     bool SetMicLocalMuted(bool muted);
     bool ReportMicPermissionDenied();
@@ -165,7 +168,9 @@ private:
     std::unique_ptr<AudioPlayer> audio_player_;
     std::chrono::steady_clock::time_point last_audio_frame_at_{};
     bool audio_active_ = false;
+    std::atomic<bool> audio_playback_enabled_{true};
     MicCaptureState mic_{};
+    std::atomic<bool> mic_aec_enabled_{true};
     std::atomic<bool> has_pending_mic_uplink_{false};
     std::atomic<bool> has_pending_mic_control_{false};
     std::optional<protocol::StreamProfile> pending_profile_;

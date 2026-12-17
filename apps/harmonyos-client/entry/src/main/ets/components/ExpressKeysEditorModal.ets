@@ -41,6 +41,7 @@ import {
   sanitizeProfileName
 } from '../deskmate/TabletExpressKeys';
 import { StudioGlyph } from './StudioGlyph';
+import { USER_REDUCE_MOTION_STORAGE_KEY } from '../deskmate/ThemeTokens';
 
 interface ActionTypeOption {
   type: ExpressKeyActionType;
@@ -63,6 +64,11 @@ export struct ExpressKeysEditorModal {
   @Prop initialSlotIndex: number = 0;
   @Prop initialAction: 'none' | 'new_profile' = 'none';
   @StorageProp(REDUCE_MOTION_STORAGE_KEY) private reduceMotion: boolean = false;
+  @StorageProp(USER_REDUCE_MOTION_STORAGE_KEY) private userReduceMotion: boolean = false;
+
+  private effectiveReduceMotion(): boolean {
+    return this.reduceMotion || this.userReduceMotion;
+  }
 
   onChangeConfig: (next: ExpressKeysConfig) => void = () => {};
   onClose: () => void = () => {};
@@ -744,7 +750,7 @@ export struct ExpressKeysEditorModal {
         .backgroundColor('#161D2C')
         .borderRadius(11)
         .border({ width: 0.6, color: '#4560A5FA' })
-        .transition(panelExpandTransition(this.reduceMotion, -6, 0.26, false))
+        .transition(panelExpandTransition(this.effectiveReduceMotion(), -6, 0.26, false))
       } else if (this.renamingProfile) {
         Row({ space: 8 }) {
           Text('场景名称')
@@ -799,7 +805,7 @@ export struct ExpressKeysEditorModal {
         .backgroundColor('#161D2C')
         .borderRadius(11)
         .border({ width: 0.6, color: '#4560A5FA' })
-        .transition(panelExpandTransition(this.reduceMotion, -6, 0.26, false))
+        .transition(panelExpandTransition(this.effectiveReduceMotion(), -6, 0.26, false))
       } else if (this.confirmDeleteProfile && !this.activeProfile().isBuiltIn) {
         Row({ space: 8 }) {
           Text(`确认删除自定义场景「${this.activeProfile().name}」？删除后无法撤销`)
@@ -835,7 +841,7 @@ export struct ExpressKeysEditorModal {
         .backgroundColor('#2D171C')
         .borderRadius(11)
         .border({ width: 0.6, color: '#55F8717D' })
-        .transition(panelExpandTransition(this.reduceMotion, -6, 0.26, false))
+        .transition(panelExpandTransition(this.effectiveReduceMotion(), -6, 0.26, false))
       } else if (this.confirmResetMenu) {
         Row({ space: 8 }) {
           Text('重置内置方案默认名称与按键：')
@@ -883,7 +889,7 @@ export struct ExpressKeysEditorModal {
         .backgroundColor('#231D14')
         .borderRadius(11)
         .border({ width: 0.6, color: '#55F5B238' })
-        .transition(panelExpandTransition(this.reduceMotion, -6, 0.26, false))
+        .transition(panelExpandTransition(this.effectiveReduceMotion(), -6, 0.26, false))
       }
     }
     .width('100%')
@@ -1128,7 +1134,7 @@ export struct ExpressKeysEditorModal {
                   width: this.activeSlot().actionType === opt.type ? 0.6 : 0,
                   color: '#669CFF'
                 })
-                .animation(uiSpringAnimateParam(this.reduceMotion, 0.24, 1.0))
+                .animation(uiSpringAnimateParam(this.effectiveReduceMotion(), 0.24, 1.0))
                 .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
                 .onClick(() => this.setSlotActionType(opt.type))
               }, (opt: ActionTypeOption) => opt.type)
@@ -1360,7 +1366,7 @@ export struct ExpressKeysEditorModal {
         .height('100%')
         .backgroundColor('#8C000000')
         .hitTestBehavior(HitTestMode.Block)
-        .transition(backdropScrimTransition(this.reduceMotion))
+        .transition(backdropScrimTransition(this.effectiveReduceMotion()))
         .onHover(() => {})
         .onClick(() => this.closeModal())
 
@@ -1423,7 +1429,7 @@ export struct ExpressKeysEditorModal {
       })
       .border({ width: 0.7, color: '#1AFFFFFF' })
       .shadow({ radius: 32, color: '#77000000', offsetX: 0, offsetY: 14 })
-      .transition(modalScaleTransition(this.reduceMotion))
+      .transition(modalScaleTransition(this.effectiveReduceMotion()))
       .onHover(() => {})
       .onClick(() => {
         // Absorb clicks inside modal card so scrim doesn't close it

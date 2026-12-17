@@ -30,7 +30,13 @@ export const setWorkMode: (mode: number) => boolean;
 export const setStreamQuality: (preset: number, maxBitrateMbps: number) => boolean;
 export const setColorProfile: (colorMode: number) => boolean;
 export const setDynamicRangeMode: (dynamicRangeMode: number) => boolean;
-export const startMicCapture: (expectedSessionGen?: number, expectedRequestGen?: number) => boolean;
+export const setAudioPlaybackEnabled: (enabled: boolean) => void;
+export const setMicAecEnabled: (enabled: boolean) => boolean;
+export const startMicCapture: (
+  expectedSessionGen?: number,
+  expectedRequestGen?: number,
+  aecEnabled?: boolean
+) => boolean;
 export const stopMicCapture: () => boolean;
 export const setMicLocalMuted: (muted: boolean) => boolean;
 export const reportMicPermissionDenied: () => boolean;
@@ -40,6 +46,7 @@ export const setPreferredResolution: (width: number, height: number) => boolean;
 export const setDisplayMetrics: (width: number, height: number, refreshHz: number) => boolean;
 export const setTouchEnabled: (enabled: boolean) => boolean;
 export const setDisplayGestureGate: (enabled: boolean) => boolean;
+export const setDisplayMultiFingerConfig: (threeFingerEnabled: boolean, fourFingerEnabled: boolean) => boolean;
 export const setDisplayTrackpadTuning: (pointerSpeed: number, scrollSpeed: number) => boolean;
 export const snapshotJson: () => string;
 export const touchBarSubscribe: (

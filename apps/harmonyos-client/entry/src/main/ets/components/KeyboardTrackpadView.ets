@@ -5,6 +5,7 @@ import {
   REDUCE_MOTION_STORAGE_KEY,
   uiSpringAnimateParam
 } from '../deskmate/Motion';
+import { USER_REDUCE_MOTION_STORAGE_KEY } from '../deskmate/ThemeTokens';
 import {
   buildLaptopKeyboardRows,
   HID_FLAG_CONSUMER_PAGE,
@@ -1133,6 +1134,7 @@ export struct KeyboardTrackpadView {
   @Prop @Watch('onExternalReleaseModifiers') releaseModifiersToken: number = 0;
   @Prop @Watch('onDismissModalTokenChanged') dismissModalToken: number = 0;
   @StorageProp(REDUCE_MOTION_STORAGE_KEY) private reduceMotion: boolean = false;
+  @StorageProp(USER_REDUCE_MOTION_STORAGE_KEY) private userReduceMotion: boolean = false;
 
   onReturnHome: () => void = () => {};
   onSwitchToDisplay: () => void = () => {};
@@ -1260,8 +1262,12 @@ export struct KeyboardTrackpadView {
     native.sendInput(TP_KIND_CANCEL, 0, TP_FLAG_SURFACE, 0, 0, 0, 0, 0);
   }
 
+  private effectiveReduceMotion(): boolean {
+    return this.reduceMotion || this.userReduceMotion;
+  }
+
   private toggleTouchBarExpanded(): void {
-    this.getUIContext().animateTo(uiSpringAnimateParam(this.reduceMotion, 0.28, 1.0), () => {
+    this.getUIContext().animateTo(uiSpringAnimateParam(this.effectiveReduceMotion(), 0.28, 1.0), () => {
       this.touchBarExpanded = !this.touchBarExpanded;
     });
   }
@@ -1288,7 +1294,7 @@ export struct KeyboardTrackpadView {
   }
 
   private toggleTuningPanel(): void {
-    this.getUIContext().animateTo(uiSpringAnimateParam(this.reduceMotion, 0.30, 1.0), () => {
+    this.getUIContext().animateTo(uiSpringAnimateParam(this.effectiveReduceMotion(), 0.30, 1.0), () => {
       this.tuningPanelExpanded = !this.tuningPanelExpanded;
     });
   }
@@ -1305,7 +1311,7 @@ export struct KeyboardTrackpadView {
     if (nextMode === 'keyboard') {
       native.sendInput(TP_KIND_CANCEL, 0, TP_FLAG_SURFACE, 0, 0, 0, 0, 0);
     }
-    this.getUIContext().animateTo(uiSpringAnimateParam(this.reduceMotion, 0.30, 1.0), () => {
+    this.getUIContext().animateTo(uiSpringAnimateParam(this.effectiveReduceMotion(), 0.30, 1.0), () => {
       this.layoutMode = nextMode;
       if (nextMode === 'keyboard') {
         this.touchBarExpanded = !this.isPhone;
@@ -1521,7 +1527,7 @@ export struct KeyboardTrackpadView {
       .backgroundColor($r('app.color.dm_surface'))
       .border({ width: 0.8, color: $r('app.color.dm_hairline') })
       .borderRadius(12)
-      .transition(panelExpandTransition(this.reduceMotion, -6, 0.28, true))
+      .transition(panelExpandTransition(this.effectiveReduceMotion(), -6, 0.28, true))
     } else {
       Row({ space: 10 }) {
         Row({ space: 6 }) {
@@ -1550,7 +1556,7 @@ export struct KeyboardTrackpadView {
       .border({ width: 0.8, color: $r('app.color.dm_hairline') })
       .borderRadius(12)
       .alignItems(VerticalAlign.Center)
-      .transition(panelExpandTransition(this.reduceMotion, -6, 0.28, true))
+      .transition(panelExpandTransition(this.effectiveReduceMotion(), -6, 0.28, true))
     }
   }
 

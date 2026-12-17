@@ -399,9 +399,24 @@ export struct ModeGridView {
         .alignItems(VerticalAlign.Center)
 
         Row({ space: 8 }) {
-          this.smallCircleBtn(this.listMode ? 'grid' : 'list', '切换视图', () => {
+          Button({ type: ButtonType.Circle }) {
+            StudioGlyph({
+              name: this.listMode ? 'grid' : 'list',
+              glyphSize: 16,
+              color: this.theme().text,
+              strokeWidth: 1.9
+            })
+          }
+          .width(36)
+          .height(36)
+          .backgroundColor(this.theme().surface)
+          .border({ width: 1, color: this.theme().border })
+          .accessibilityText('切换视图')
+          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
+          .onClick(() => {
             this.listMode = !this.listMode;
           })
+
           this.smallCircleBtn('settings', '设置', () => this.onOpenSettings())
         }
         .alignItems(VerticalAlign.Center)

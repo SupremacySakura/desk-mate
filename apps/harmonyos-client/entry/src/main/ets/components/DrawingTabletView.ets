@@ -83,6 +83,7 @@ import {
 import { ExpressKeysEditorModal } from './ExpressKeysEditorModal';
 import { PressureCurveModal } from './PressureCurveModal';
 import { StudioGlyph } from './StudioGlyph';
+import { USER_REDUCE_MOTION_STORAGE_KEY } from '../deskmate/ThemeTokens';
 
 @Component
 export struct DrawingTabletView {
@@ -111,6 +112,11 @@ export struct DrawingTabletView {
   @StorageLink('deskMateTrackpadSpeed') private trackpadSpeed: number = DEFAULT_TRACKPAD_SPEED;
   @StorageLink('deskMateTrackpadScrollSpeed') private trackpadScrollSpeed: number = DEFAULT_TRACKPAD_SCROLL_SPEED;
   @StorageProp(REDUCE_MOTION_STORAGE_KEY) private reduceMotion: boolean = false;
+  @StorageProp(USER_REDUCE_MOTION_STORAGE_KEY) private userReduceMotion: boolean = false;
+
+  private effectiveReduceMotion(): boolean {
+    return this.reduceMotion || this.userReduceMotion;
+  }
 
   @State private expressKeysConfig: ExpressKeysConfig = createDefaultExpressKeysConfig();
   @State private pressureCurveConfig: PressureCurveConfig = createDefaultPressureCurveConfig();
@@ -203,7 +209,7 @@ export struct DrawingTabletView {
     }
     this.clearGestureToastTimer();
     this.gestureToastText = text;
-    if (this.reduceMotion) {
+    if (this.effectiveReduceMotion()) {
       this.gestureToastVisible = true;
     } else {
       try {
@@ -219,7 +225,7 @@ export struct DrawingTabletView {
       if (this.isDisappeared) {
         return;
       }
-      if (this.reduceMotion) {
+      if (this.effectiveReduceMotion()) {
         this.gestureToastVisible = false;
       } else {
         try {
@@ -795,7 +801,7 @@ export struct DrawingTabletView {
 
   private keycapScale(slot: ExpressKeySlot): number {
     if (this.isExpressKeyPressed(slot)) {
-      if (this.repeatingSlotId === slot.id && !this.reduceMotion) {
+      if (this.repeatingSlotId === slot.id && !this.effectiveReduceMotion()) {
         return this.repeatPulseOn ? 0.94 : 0.965;
       }
       return 0.95;
@@ -940,7 +946,7 @@ export struct DrawingTabletView {
         : { radius: 0, color: Color.Transparent, offsetX: 0, offsetY: 0 }
     )
     .scale({ x: this.keycapScale(slot), y: this.keycapScale(slot) })
-    .animation(responsiveSpringAnimateParam(this.reduceMotion, 0.16, 0.90))
+    .animation(responsiveSpringAnimateParam(this.effectiveReduceMotion(), 0.16, 0.90))
     .onTouch((event: TouchEvent) => {
       this.handleExpressKeyTouch(slot, index, event);
     })
@@ -966,7 +972,7 @@ export struct DrawingTabletView {
             color: this.profilePopoverOpen ? '#93C5FD' : '#8C95A8'
           })
             .rotate({ angle: this.profilePopoverOpen ? 180 : 0 })
-            .animation(uiSpringAnimateParam(this.reduceMotion, 0.24, 1.0))
+            .animation(uiSpringAnimateParam(this.effectiveReduceMotion(), 0.24, 1.0))
         }
         .width('100%')
         .padding({ left: 7, right: 6 })
@@ -1062,7 +1068,7 @@ export struct DrawingTabletView {
       scale: 0.85
     })
     .border({ width: 0.6, color: '#16FFFFFF' })
-    .transition(sidebarEdgeTransition(this.reduceMotion, this.expressKeysOnRight))
+    .transition(sidebarEdgeTransition(this.effectiveReduceMotion(), this.expressKeysOnRight))
   }
 
   @Builder
@@ -1222,7 +1228,7 @@ export struct DrawingTabletView {
       .shadow({ radius: 28, color: '#66000000', offsetX: 0, offsetY: 12 })
       .transition(
         anchoredPopoverTransition(
-          this.reduceMotion,
+          this.effectiveReduceMotion(),
           this.expressKeysOnRight ? '100%' : '0%',
           '0%',
           this.expressKeysOnRight ? 8 : -8,
@@ -1259,7 +1265,7 @@ export struct DrawingTabletView {
           x: this.pressedToolbarId === 'exit' ? 0.96 : 1,
           y: this.pressedToolbarId === 'exit' ? 0.96 : 1
         })
-        .animation(responsiveSpringAnimateParam(this.reduceMotion, 0.18, 0.92))
+        .animation(responsiveSpringAnimateParam(this.effectiveReduceMotion(), 0.18, 0.92))
         .onTouch((event: TouchEvent) => this.handleToolbarTouch('exit', event))
         .onClick(() => {
           this.releaseAllInputs();
@@ -1277,7 +1283,7 @@ export struct DrawingTabletView {
             .height(6)
             .borderRadius(99)
             .backgroundColor(this.softwareEraser ? '#F59E0B' : '#3D82FF')
-            .animation(uiSpringAnimateParam(this.reduceMotion, 0.28, 1.0))
+            .animation(uiSpringAnimateParam(this.effectiveReduceMotion(), 0.28, 1.0))
 
           Text(this.hostName)
             .fontSize(12)
@@ -1340,11 +1346,11 @@ export struct DrawingTabletView {
               x: this.pressedToolbarId === 'prop_on' ? 0.96 : 1,
               y: this.pressedToolbarId === 'prop_on' ? 0.96 : 1
             })
-            .animation(responsiveSpringAnimateParam(this.reduceMotion, 0.20, 0.92))
+            .animation(responsiveSpringAnimateParam(this.effectiveReduceMotion(), 0.20, 0.92))
             .onTouch((event: TouchEvent) => this.handleToolbarTouch('prop_on', event))
             .onClick(() => {
               if (!this.forceProportions) {
-                this.getUIContext().animateTo(uiSpringAnimateParam(this.reduceMotion, 0.32, 1.0), () => {
+                this.getUIContext().animateTo(uiSpringAnimateParam(this.effectiveReduceMotion(), 0.32, 1.0), () => {
                   this.forceProportions = true;
                 });
               }
@@ -1370,11 +1376,11 @@ export struct DrawingTabletView {
               x: this.pressedToolbarId === 'prop_off' ? 0.96 : 1,
               y: this.pressedToolbarId === 'prop_off' ? 0.96 : 1
             })
-            .animation(responsiveSpringAnimateParam(this.reduceMotion, 0.20, 0.92))
+            .animation(responsiveSpringAnimateParam(this.effectiveReduceMotion(), 0.20, 0.92))
             .onTouch((event: TouchEvent) => this.handleToolbarTouch('prop_off', event))
             .onClick(() => {
               if (this.forceProportions) {
-                this.getUIContext().animateTo(uiSpringAnimateParam(this.reduceMotion, 0.32, 1.0), () => {
+                this.getUIContext().animateTo(uiSpringAnimateParam(this.effectiveReduceMotion(), 0.32, 1.0), () => {
                   this.forceProportions = false;
                 });
               }
@@ -1431,7 +1437,7 @@ export struct DrawingTabletView {
             x: this.pressedToolbarId === 'pressure' ? 0.96 : 1,
             y: this.pressedToolbarId === 'pressure' ? 0.96 : 1
           })
-          .animation(responsiveSpringAnimateParam(this.reduceMotion, 0.18, 0.92))
+          .animation(responsiveSpringAnimateParam(this.effectiveReduceMotion(), 0.18, 0.92))
           .accessibilityText(`压感曲线：${pressureCurveModeLabel(this.pressureCurveConfig.mode)}`)
           .onTouch((event: TouchEvent) => this.handleToolbarTouch('pressure', event))
           .onClick(() => this.openPressureModal())
@@ -1473,7 +1479,7 @@ export struct DrawingTabletView {
             x: this.pressedToolbarId === 'gesture' ? 0.96 : 1,
             y: this.pressedToolbarId === 'gesture' ? 0.96 : 1
           })
-          .animation(responsiveSpringAnimateParam(this.reduceMotion, 0.18, 0.92))
+          .animation(responsiveSpringAnimateParam(this.effectiveReduceMotion(), 0.18, 0.92))
           .accessibilityText(this.canvasGesturesEnabled ? '关闭画布双指手势' : '开启画布双指手势')
           .onTouch((event: TouchEvent) => this.handleToolbarTouch('gesture', event))
           .onClick(() => {
@@ -1499,12 +1505,12 @@ export struct DrawingTabletView {
               x: this.pressedToolbarId === 'side' ? 0.96 : 1,
               y: this.pressedToolbarId === 'side' ? 0.96 : 1
             })
-            .animation(responsiveSpringAnimateParam(this.reduceMotion, 0.18, 0.92))
+            .animation(responsiveSpringAnimateParam(this.effectiveReduceMotion(), 0.18, 0.92))
             .onTouch((event: TouchEvent) => this.handleToolbarTouch('side', event))
             .onClick(() => {
               this.releaseTransientExpressInputs();
               this.profilePopoverOpen = false;
-              this.getUIContext().animateTo(uiSpringAnimateParam(this.reduceMotion, 0.32, 1.0), () => {
+              this.getUIContext().animateTo(uiSpringAnimateParam(this.effectiveReduceMotion(), 0.32, 1.0), () => {
                 this.expressKeysOnRight = !this.expressKeysOnRight;
               });
             })
@@ -1528,12 +1534,12 @@ export struct DrawingTabletView {
               x: this.pressedToolbarId === 'collapse' ? 0.96 : 1,
               y: this.pressedToolbarId === 'collapse' ? 0.96 : 1
             })
-            .animation(responsiveSpringAnimateParam(this.reduceMotion, 0.18, 0.92))
+            .animation(responsiveSpringAnimateParam(this.effectiveReduceMotion(), 0.18, 0.92))
             .onTouch((event: TouchEvent) => this.handleToolbarTouch('collapse', event))
             .onClick(() => {
               this.releaseTransientExpressInputs();
               this.profilePopoverOpen = false;
-              this.getUIContext().animateTo(uiSpringAnimateParam(this.reduceMotion, 0.32, 1.0), () => {
+              this.getUIContext().animateTo(uiSpringAnimateParam(this.effectiveReduceMotion(), 0.32, 1.0), () => {
                 this.expressKeysCollapsed = !this.expressKeysCollapsed;
               });
             })
@@ -1557,7 +1563,7 @@ export struct DrawingTabletView {
               x: this.pressedToolbarId === 'customize' ? 0.96 : 1,
               y: this.pressedToolbarId === 'customize' ? 0.96 : 1
             })
-            .animation(responsiveSpringAnimateParam(this.reduceMotion, 0.18, 0.92))
+            .animation(responsiveSpringAnimateParam(this.effectiveReduceMotion(), 0.18, 0.92))
             .onTouch((event: TouchEvent) => this.handleToolbarTouch('customize', event))
             .onClick(() => this.openEditor(0, 'none'))
           }
@@ -1601,7 +1607,7 @@ export struct DrawingTabletView {
             x: this.pressedToolbarId === 'display' ? 0.96 : 1,
             y: this.pressedToolbarId === 'display' ? 0.96 : 1
           })
-          .animation(responsiveSpringAnimateParam(this.reduceMotion, 0.18, 0.92))
+          .animation(responsiveSpringAnimateParam(this.effectiveReduceMotion(), 0.18, 0.92))
           .accessibilityText('切回副屏')
           .onTouch((event: TouchEvent) => this.handleToolbarTouch('display', event))
           .onClick(() => {
@@ -1719,7 +1725,7 @@ export struct DrawingTabletView {
           ? '#52F59E0B'
           : (this.editMode ? '#4D3D82FF' : '#18FFFFFF')
       })
-      .animation(this.surfaceLayoutReady ? uiSpringAnimateParam(this.reduceMotion, 0.32, 1.0) : undefined)
+      .animation(this.surfaceLayoutReady ? uiSpringAnimateParam(this.effectiveReduceMotion(), 0.32, 1.0) : undefined)
 
       // Zero-latency stylus hover/contact reticle (strictly no position animation)
       if (this.penFeedback.active) {

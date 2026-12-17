@@ -79,6 +79,124 @@ import { StudioGlyph } from './StudioGlyph';
 interface PillOption {
   value: string;
   label: string;
+  enabled?: boolean;
+}
+
+@Component
+struct SettingsPillSegment {
+  @Prop options: Array<PillOption> = [];
+  @Prop selectedValue: string = '';
+  @Prop compact: boolean = false;
+  @Prop dense: boolean = false;
+  @StorageProp(APPEARANCE_MODE_STORAGE_KEY) private appearanceMode: string = 'system';
+  @StorageProp(SYSTEM_DARK_MODE_STORAGE_KEY) private systemDark: boolean = false;
+  @StorageProp(ACCENT_PRESET_STORAGE_KEY) private accentPreset: string = 'amber';
+  @StorageProp(CUSTOM_ACCENT_HEX_STORAGE_KEY) private customAccentHex: string = '#F5B82E';
+
+  onSelect: (val: string) => void = () => {};
+
+  private theme(): OinkPalette {
+    return resolveOinkPalette(
+      this.appearanceMode,
+      this.systemDark,
+      this.accentPreset,
+      this.customAccentHex
+    );
+  }
+
+  private themeKey(): string {
+    return `${this.appearanceMode}:${this.systemDark ? 1 : 0}:${this.accentPreset}:${this.customAccentHex}`;
+  }
+
+  build() {
+    Row({ space: 2 }) {
+      ForEach(this.options, (opt: PillOption) => {
+        Button({ type: ButtonType.Normal }) {
+          Text(opt.label)
+            .fontSize(this.compact ? (this.dense ? 11 : 11.5) : 12)
+            .fontWeight(this.selectedValue === opt.value ? FontWeight.Medium : FontWeight.Normal)
+            .fontColor(
+              opt.enabled === false
+                ? this.theme().text3
+                : (this.selectedValue === opt.value ? this.theme().onInv : this.theme().text2)
+            )
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+        }
+        .height(this.compact ? 30 : 32)
+        .padding({
+          left: this.compact ? (this.dense ? 9 : 11) : (this.dense ? 14 : 16),
+          right: this.compact ? (this.dense ? 9 : 11) : (this.dense ? 14 : 16)
+        })
+        .enabled(opt.enabled !== false)
+        .opacity(opt.enabled === false ? 0.45 : 1.0)
+        .backgroundColor(this.selectedValue === opt.value ? this.theme().inv : Color.Transparent)
+        .borderRadius(RADIUS_PILL)
+        .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
+        .onClick(() => this.onSelect(opt.value))
+      }, (opt: PillOption) =>
+        `pill:${opt.value}:${opt.label}:${opt.enabled === false ? 0 : 1}:${this.selectedValue === opt.value ? 1 : 0}:${this.compact ? 1 : 0}:${this.dense ? 1 : 0}:${this.themeKey()}`)
+    }
+    .padding(3)
+    .backgroundColor(this.theme().well)
+    .borderRadius(RADIUS_PILL)
+    .alignSelf(ItemAlign.Center)
+  }
+}
+
+@Component
+struct SettingsToggleRow {
+  @Prop title: string = '';
+  @Prop subtitle: string = '';
+  @Prop isOn: boolean = false;
+  @StorageProp(APPEARANCE_MODE_STORAGE_KEY) private appearanceMode: string = 'system';
+  @StorageProp(SYSTEM_DARK_MODE_STORAGE_KEY) private systemDark: boolean = false;
+  @StorageProp(ACCENT_PRESET_STORAGE_KEY) private accentPreset: string = 'amber';
+  @StorageProp(CUSTOM_ACCENT_HEX_STORAGE_KEY) private customAccentHex: string = '#F5B82E';
+
+  onChange: (val: boolean) => void = () => {};
+
+  private theme(): OinkPalette {
+    return resolveOinkPalette(
+      this.appearanceMode,
+      this.systemDark,
+      this.accentPreset,
+      this.customAccentHex
+    );
+  }
+
+  build() {
+    Row({ space: 12 }) {
+      Column({ space: 2 }) {
+        Text(this.title)
+          .fontSize(13.5)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(this.theme().text)
+        if (this.subtitle.length > 0) {
+          Text(this.subtitle)
+            .fontSize(11)
+            .fontColor(this.theme().text3)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+        }
+      }
+      .alignItems(HorizontalAlign.Start)
+      .layoutWeight(1)
+
+      Toggle({ type: ToggleType.Switch, isOn: this.isOn })
+        .selectedColor(this.theme().primary)
+        .switchPointColor('#FFFFFF')
+        .accessibilityText(this.title)
+        .onChange((enabled: boolean) => {
+          if (enabled !== this.isOn) {
+            this.onChange(enabled);
+          }
+        })
+    }
+    .width('100%')
+    .padding({ top: 13, bottom: 13 })
+    .alignItems(VerticalAlign.Center)
+  }
 }
 
 const QUALITY_PILL_OPTIONS: Array<PillOption> = [
@@ -108,6 +226,20 @@ const APPEARANCE_PILL_OPTIONS: Array<PillOption> = [
   { value: 'light', label: '浅色' },
   { value: 'dark', label: '暖灰深色' },
   { value: 'system', label: '跟随系统' }
+];
+
+const CODEC_PILL_OPTIONS: Array<PillOption> =
+  CODEC_OPTIONS.map((c: CodecOption): PillOption => ({ value: c.value, label: c.title }));
+
+const COLOR_PROFILE_PILL_OPTIONS: Array<PillOption> =
+  COLOR_PROFILE_OPTIONS.map((c: RefreshOption): PillOption => ({ value: `${c.value}`, label: c.title }));
+
+const LAN_FEC_PILL_OPTIONS: Array<PillOption> =
+  LAN_FEC_OPTIONS.map((o: RefreshOption): PillOption => ({ value: `${o.value}`, label: o.title }));
+
+const CANVAS_ACTIVATION_PILL_OPTIONS: Array<PillOption> = [
+  { value: 'stylus_window', label: '用笔后 10 秒' },
+  { value: 'always', label: '始终启用' }
 ];
 
 @Component
@@ -285,24 +417,6 @@ export struct SettingsView {
     return true;
   }
 
-  private resolutionGridRows(): Array<Array<ResolutionOption>> {
-    const cols: number = this.compact ? 2 : 4;
-    const rows: Array<Array<ResolutionOption>> = [];
-    for (let i: number = 0; i < RESOLUTION_OPTIONS.length; i += cols) {
-      rows.push(RESOLUTION_OPTIONS.slice(i, i + cols));
-    }
-    return rows;
-  }
-
-  private refreshGridRows(): Array<Array<RefreshOption>> {
-    const cols: number = this.compact ? 3 : 4;
-    const rows: Array<Array<RefreshOption>> = [];
-    for (let i: number = 0; i < REFRESH_OPTIONS.length; i += cols) {
-      rows.push(REFRESH_OPTIONS.slice(i, i + cols));
-    }
-    return rows;
-  }
-
   private diagHeadline(): string {
     if (!this.isConnected) {
       return '● 等待连接';
@@ -361,63 +475,64 @@ export struct SettingsView {
   }
 
   @Builder
-  private centeredPillSegment(
-    options: Array<PillOption>,
-    selectedValue: string,
-    onSelect: (val: string) => void
-  ) {
-    Row({ space: 2 }) {
-      ForEach(options, (opt: PillOption) => {
-        Button({ type: ButtonType.Normal }) {
-          Text(opt.label)
-            .fontSize(this.compact ? 11.5 : 12)
-            .fontWeight(selectedValue === opt.value ? FontWeight.Medium : FontWeight.Normal)
-            .fontColor(selectedValue === opt.value ? this.theme().onInv : this.theme().text2)
-            .maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
-        }
-        .height(this.compact ? 30 : 32)
-        .padding({ left: this.compact ? 11 : 16, right: this.compact ? 11 : 16 })
-        .backgroundColor(selectedValue === opt.value ? this.theme().inv : Color.Transparent)
-        .borderRadius(RADIUS_PILL)
-        .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
-        .onClick(() => onSelect(opt.value))
-      }, (opt: PillOption) => `pill:${opt.value}:${selectedValue === opt.value}:${this.themeKey()}`)
+  private resolutionButton(opt: ResolutionOption) {
+    Button({ type: ButtonType.Normal }) {
+      Column({ space: 2 }) {
+        Text(opt.title)
+          .fontSize(12)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(this.preferredResolution === opt.value ? this.theme().primaryDeep : this.theme().text)
+          .maxLines(1)
+        Text(opt.subtitle)
+          .fontSize(10)
+          .fontColor(this.theme().text3)
+          .maxLines(1)
+      }
+      .width('100%')
+      .padding({ top: 8, bottom: 8, left: 6, right: 6 })
     }
-    .padding(3)
-    .backgroundColor(this.theme().well)
-    .borderRadius(RADIUS_PILL)
-    .alignSelf(ItemAlign.Center)
+    .layoutWeight(1)
+    .backgroundColor(this.preferredResolution === opt.value ? this.theme().primarySoft : this.theme().well)
+    .border({
+      width: this.preferredResolution === opt.value ? 1 : 0,
+      color: this.preferredResolution === opt.value ? this.theme().primary : Color.Transparent
+    })
+    .borderRadius(10)
+    .onClick(() => this.onSelectResolution(opt.value))
   }
 
   @Builder
-  private toggleRow(title: string, subtitle: string, isOn: boolean, onChange: (val: boolean) => void) {
-    Row({ space: 12 }) {
-      Column({ space: 2 }) {
-        Text(title)
-          .fontSize(13.5)
-          .fontWeight(FontWeight.Medium)
-          .fontColor(this.theme().text)
-        if (subtitle.length > 0) {
-          Text(subtitle)
-            .fontSize(11)
-            .fontColor(this.theme().text3)
-            .maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
-        }
-      }
-      .alignItems(HorizontalAlign.Start)
-      .layoutWeight(1)
-
-      Toggle({ type: ToggleType.Switch, isOn: isOn })
-        .selectedColor(this.theme().primary)
-        .switchPointColor('#FFFFFF')
-        .accessibilityText(title)
-        .onChange((enabled: boolean) => onChange(enabled))
+  private refreshButton(opt: RefreshOption) {
+    Button({ type: ButtonType.Normal }) {
+      Text(opt.title)
+        .fontSize(12)
+        .fontWeight(FontWeight.Medium)
+        .fontColor(this.preferredRefreshHz === opt.value ? this.theme().primaryDeep : this.theme().text)
+        .maxLines(1)
     }
-    .width('100%')
-    .padding({ top: 13, bottom: 13 })
-    .alignItems(VerticalAlign.Center)
+    .layoutWeight(1)
+    .height(34)
+    .backgroundColor(this.preferredRefreshHz === opt.value ? this.theme().primarySoft : this.theme().well)
+    .border({
+      width: this.preferredRefreshHz === opt.value ? 1 : 0,
+      color: this.preferredRefreshHz === opt.value ? this.theme().primary : Color.Transparent
+    })
+    .borderRadius(10)
+    .onClick(() => this.onSelectRefreshHz(opt.value))
+  }
+
+  @Builder
+  private accentPresetDot(preset: AccentPresetOption) {
+    Button({ type: ButtonType.Circle })
+      .width(22)
+      .height(22)
+      .backgroundColor(preset.hex)
+      .border({
+        width: this.accentPreset === preset.id ? 2.5 : 1,
+        color: this.accentPreset === preset.id ? this.theme().text : this.theme().border
+      })
+      .accessibilityText(preset.name)
+      .onClick(() => this.onSelectAccentPreset(preset.id))
   }
 
   @Builder
@@ -479,36 +594,37 @@ export struct SettingsView {
 
         if (this.resolutionExpanded) {
           Column({ space: 8 }) {
-            ForEach(this.resolutionGridRows(), (row: Array<ResolutionOption>, rIdx: number) => {
+            if (this.compact) {
               Row({ space: 8 }) {
-                ForEach(row, (opt: ResolutionOption) => {
-                  Button({ type: ButtonType.Normal }) {
-                    Column({ space: 2 }) {
-                      Text(opt.title)
-                        .fontSize(12)
-                        .fontWeight(FontWeight.Medium)
-                        .fontColor(this.preferredResolution === opt.value ? this.theme().primaryDeep : this.theme().text)
-                        .maxLines(1)
-                      Text(opt.subtitle)
-                        .fontSize(10)
-                        .fontColor(this.theme().text3)
-                        .maxLines(1)
-                    }
-                    .width('100%')
-                    .padding({ top: 8, bottom: 8, left: 6, right: 6 })
-                  }
-                  .layoutWeight(1)
-                  .backgroundColor(this.preferredResolution === opt.value ? this.theme().primarySoft : this.theme().well)
-                  .border({
-                    width: this.preferredResolution === opt.value ? 1 : 0,
-                    color: this.preferredResolution === opt.value ? this.theme().primary : Color.Transparent
-                  })
-                  .borderRadius(10)
-                  .onClick(() => this.onSelectResolution(opt.value))
-                }, (opt: ResolutionOption) => `res:${opt.value}:${this.preferredResolution === opt.value}:${this.themeKey()}`)
-              }
-              .width('100%')
-            }, (_row: Array<ResolutionOption>, rIdx: number) => `res-r-${rIdx}:${this.preferredResolution}:${this.themeKey()}`)
+                this.resolutionButton(RESOLUTION_OPTIONS[0])
+                this.resolutionButton(RESOLUTION_OPTIONS[1])
+              }.width('100%')
+              Row({ space: 8 }) {
+                this.resolutionButton(RESOLUTION_OPTIONS[2])
+                this.resolutionButton(RESOLUTION_OPTIONS[3])
+              }.width('100%')
+              Row({ space: 8 }) {
+                this.resolutionButton(RESOLUTION_OPTIONS[4])
+                this.resolutionButton(RESOLUTION_OPTIONS[5])
+              }.width('100%')
+              Row({ space: 8 }) {
+                this.resolutionButton(RESOLUTION_OPTIONS[6])
+                this.resolutionButton(RESOLUTION_OPTIONS[7])
+              }.width('100%')
+            } else {
+              Row({ space: 8 }) {
+                this.resolutionButton(RESOLUTION_OPTIONS[0])
+                this.resolutionButton(RESOLUTION_OPTIONS[1])
+                this.resolutionButton(RESOLUTION_OPTIONS[2])
+                this.resolutionButton(RESOLUTION_OPTIONS[3])
+              }.width('100%')
+              Row({ space: 8 }) {
+                this.resolutionButton(RESOLUTION_OPTIONS[4])
+                this.resolutionButton(RESOLUTION_OPTIONS[5])
+                this.resolutionButton(RESOLUTION_OPTIONS[6])
+                this.resolutionButton(RESOLUTION_OPTIONS[7])
+              }.width('100%')
+            }
 
             if (this.preferredResolution === 'custom') {
               Column({ space: 6 }) {
@@ -592,29 +708,36 @@ export struct SettingsView {
 
         if (this.refreshExpanded) {
           Column({ space: 8 }) {
-            ForEach(this.refreshGridRows(), (row: Array<RefreshOption>, rIdx: number) => {
+            if (this.compact) {
               Row({ space: 8 }) {
-                ForEach(row, (opt: RefreshOption) => {
-                  Button({ type: ButtonType.Normal }) {
-                    Text(opt.title)
-                      .fontSize(12)
-                      .fontWeight(FontWeight.Medium)
-                      .fontColor(this.preferredRefreshHz === opt.value ? this.theme().primaryDeep : this.theme().text)
-                      .maxLines(1)
-                  }
-                  .layoutWeight(1)
-                  .height(34)
-                  .backgroundColor(this.preferredRefreshHz === opt.value ? this.theme().primarySoft : this.theme().well)
-                  .border({
-                    width: this.preferredRefreshHz === opt.value ? 1 : 0,
-                    color: this.preferredRefreshHz === opt.value ? this.theme().primary : Color.Transparent
-                  })
-                  .borderRadius(10)
-                  .onClick(() => this.onSelectRefreshHz(opt.value))
-                }, (opt: RefreshOption) => `hz:${opt.value}:${this.preferredRefreshHz === opt.value}:${this.themeKey()}`)
-              }
-              .width('100%')
-            }, (_row: Array<RefreshOption>, rIdx: number) => `hz-r-${rIdx}:${this.preferredRefreshHz}:${this.themeKey()}`)
+                this.refreshButton(REFRESH_OPTIONS[0])
+                this.refreshButton(REFRESH_OPTIONS[1])
+                this.refreshButton(REFRESH_OPTIONS[2])
+              }.width('100%')
+              Row({ space: 8 }) {
+                this.refreshButton(REFRESH_OPTIONS[3])
+                this.refreshButton(REFRESH_OPTIONS[4])
+                this.refreshButton(REFRESH_OPTIONS[5])
+              }.width('100%')
+              Row({ space: 8 }) {
+                this.refreshButton(REFRESH_OPTIONS[6])
+                Blank().layoutWeight(1)
+                Blank().layoutWeight(1)
+              }.width('100%')
+            } else {
+              Row({ space: 8 }) {
+                this.refreshButton(REFRESH_OPTIONS[0])
+                this.refreshButton(REFRESH_OPTIONS[1])
+                this.refreshButton(REFRESH_OPTIONS[2])
+                this.refreshButton(REFRESH_OPTIONS[3])
+              }.width('100%')
+              Row({ space: 8 }) {
+                this.refreshButton(REFRESH_OPTIONS[4])
+                this.refreshButton(REFRESH_OPTIONS[5])
+                this.refreshButton(REFRESH_OPTIONS[6])
+                Blank().layoutWeight(1)
+              }.width('100%')
+            }
           }
           .width('100%')
           .padding({ bottom: 12 })
@@ -633,11 +756,12 @@ export struct SettingsView {
           .fontColor(this.theme().text)
           .width('100%')
 
-        this.centeredPillSegment(
-          CODEC_OPTIONS.map((c: CodecOption): PillOption => ({ value: c.value, label: c.title })),
-          this.preferredCodec,
-          (v: string) => this.onSelectCodec(v)
-        )
+        SettingsPillSegment({
+          options: CODEC_PILL_OPTIONS,
+          selectedValue: this.preferredCodec,
+          compact: this.compact,
+          onSelect: (v: string) => this.onSelectCodec(v)
+        })
       }
       .width('100%')
       .padding({ top: 13, bottom: 13 })
@@ -652,11 +776,12 @@ export struct SettingsView {
           .fontColor(this.theme().text)
           .width('100%')
 
-        this.centeredPillSegment(
-          QUALITY_PILL_OPTIONS,
-          `${this.streamQualityPreset}`,
-          (v: string) => this.onSelectStreamQuality(Number(v))
-        )
+        SettingsPillSegment({
+          options: QUALITY_PILL_OPTIONS,
+          selectedValue: `${this.streamQualityPreset}`,
+          compact: this.compact,
+          onSelect: (v: string) => this.onSelectStreamQuality(Number(v))
+        })
       }
       .width('100%')
       .padding({ top: 13, bottom: 13 })
@@ -713,11 +838,12 @@ export struct SettingsView {
           .fontColor(this.theme().text)
           .width('100%')
 
-        this.centeredPillSegment(
-          COLOR_PROFILE_OPTIONS.map((c: RefreshOption): PillOption => ({ value: `${c.value}`, label: c.title })),
-          `${this.colorProfileMode}`,
-          (v: string) => this.onSelectColorProfile(Number(v))
-        )
+        SettingsPillSegment({
+          options: COLOR_PROFILE_PILL_OPTIONS,
+          selectedValue: `${this.colorProfileMode}`,
+          compact: this.compact,
+          onSelect: (v: string) => this.onSelectColorProfile(Number(v))
+        })
       }
       .width('100%')
       .padding({ top: 13, bottom: 13 })
@@ -738,33 +864,17 @@ export struct SettingsView {
         .alignItems(HorizontalAlign.Start)
         .width('100%')
 
-        Row({ space: 2 }) {
-          ForEach(DYNAMIC_RANGE_OPTIONS, (opt: RefreshOption) => {
-            Button({ type: ButtonType.Normal }) {
-              Text(opt.title)
-                .fontSize(this.compact ? 11 : 12)
-                .fontWeight(this.dynamicRangeMode === opt.value ? FontWeight.Medium : FontWeight.Normal)
-                .fontColor(
-                  this.isDynamicRangeOptionEnabled(opt.value)
-                    ? (this.dynamicRangeMode === opt.value ? this.theme().onInv : this.theme().text2)
-                    : this.theme().text3
-                )
-                .maxLines(1)
-            }
-            .height(this.compact ? 30 : 32)
-            .padding({ left: this.compact ? 9 : 14, right: this.compact ? 9 : 14 })
-            .enabled(this.isDynamicRangeOptionEnabled(opt.value))
-            .opacity(this.isDynamicRangeOptionEnabled(opt.value) ? 1.0 : 0.45)
-            .backgroundColor(this.dynamicRangeMode === opt.value ? this.theme().inv : Color.Transparent)
-            .borderRadius(RADIUS_PILL)
-            .onClick(() => this.onSelectDynamicRangeMode(opt.value))
-          }, (opt: RefreshOption) =>
-            `hdr:${opt.value}:${this.dynamicRangeMode === opt.value}:${this.isDynamicRangeOptionEnabled(opt.value) ? 1 : 0}:${this.themeKey()}`)
-        }
-        .padding(3)
-        .backgroundColor(this.theme().well)
-        .borderRadius(RADIUS_PILL)
-        .alignSelf(ItemAlign.Center)
+        SettingsPillSegment({
+          options: DYNAMIC_RANGE_OPTIONS.map((opt: RefreshOption): PillOption => ({
+            value: `${opt.value}`,
+            label: opt.title,
+            enabled: this.isDynamicRangeOptionEnabled(opt.value)
+          })),
+          selectedValue: `${this.dynamicRangeMode}`,
+          compact: this.compact,
+          dense: true,
+          onSelect: (v: string) => this.onSelectDynamicRangeMode(Number(v))
+        })
       }
       .width('100%')
       .padding({ top: 13, bottom: 13 })
@@ -783,11 +893,12 @@ export struct SettingsView {
           .fontColor(this.theme().text)
           .width('100%')
 
-        this.centeredPillSegment(
-          SAFE_AREA_PILL_OPTIONS,
-          this.safeAreaMode,
-          (v: string) => this.onSelectSafeArea(v)
-        )
+        SettingsPillSegment({
+          options: SAFE_AREA_PILL_OPTIONS,
+          selectedValue: this.safeAreaMode,
+          compact: this.compact,
+          onSelect: (v: string) => this.onSelectSafeArea(v)
+        })
       }
       .width('100%')
       .padding({ top: 13, bottom: 13 })
@@ -801,23 +912,24 @@ export struct SettingsView {
           .fontColor(this.theme().text)
           .width('100%')
 
-        this.centeredPillSegment(
-          ORIENTATION_PILL_OPTIONS,
-          this.displayOrientation,
-          (v: string) => this.onSelectDisplayOrientation(v)
-        )
+        SettingsPillSegment({
+          options: ORIENTATION_PILL_OPTIONS,
+          selectedValue: this.displayOrientation,
+          compact: this.compact,
+          onSelect: (v: string) => this.onSelectDisplayOrientation(v)
+        })
       }
       .width('100%')
       .padding({ top: 13, bottom: 13 })
 
       this.rowDivider()
 
-      this.toggleRow(
-        '切模式过渡兜底画面',
-        '新画面首帧就绪前不滞留旧帧',
-        this.transitionMaskEnabled,
-        (enabled: boolean) => this.onToggleTransitionMask(enabled)
-      )
+      SettingsToggleRow({
+        title: '切模式过渡兜底画面',
+        subtitle: '新画面首帧就绪前不滞留旧帧',
+        isOn: this.transitionMaskEnabled,
+        onChange: (enabled: boolean) => this.onToggleTransitionMask(enabled)
+      })
     }
     .width('100%')
   }
@@ -839,11 +951,12 @@ export struct SettingsView {
         .alignItems(HorizontalAlign.Start)
         .width('100%')
 
-        this.centeredPillSegment(
-          DEFAULT_MODE_PILL_OPTIONS,
-          normalizeDefaultConnectModePreference(this.defaultConnectMode),
-          (v: string) => this.onSelectDefaultConnectMode(v)
-        )
+        SettingsPillSegment({
+          options: DEFAULT_MODE_PILL_OPTIONS,
+          selectedValue: normalizeDefaultConnectModePreference(this.defaultConnectMode),
+          compact: this.compact,
+          onSelect: (v: string) => this.onSelectDefaultConnectMode(v)
+        })
       }
       .width('100%')
       .padding({ top: 13, bottom: 13 })
@@ -863,32 +976,33 @@ export struct SettingsView {
         .alignItems(HorizontalAlign.Start)
         .width('100%')
 
-        this.centeredPillSegment(
-          LAN_FEC_OPTIONS.map((o: RefreshOption): PillOption => ({ value: `${o.value}`, label: o.title })),
-          `${this.lanFecMode}`,
-          (v: string) => this.onSelectLanFecMode(Number(v))
-        )
+        SettingsPillSegment({
+          options: LAN_FEC_PILL_OPTIONS,
+          selectedValue: `${this.lanFecMode}`,
+          compact: this.compact,
+          onSelect: (v: string) => this.onSelectLanFecMode(Number(v))
+        })
       }
       .width('100%')
       .padding({ top: 13, bottom: 13 })
 
       this.rowDivider()
 
-      this.toggleRow(
-        '有线优先',
-        '同设备插线自动切换 USB',
-        this.wiredFirstEnabled,
-        (enabled: boolean) => this.onToggleWiredFirst(enabled)
-      )
+      SettingsToggleRow({
+        title: '有线优先',
+        subtitle: '同设备插线自动切换 USB',
+        isOn: this.wiredFirstEnabled,
+        onChange: (enabled: boolean) => this.onToggleWiredFirst(enabled)
+      })
 
       this.rowDivider()
 
-      this.toggleRow(
-        '断线自动重连',
-        '网络或线缆波动时自动恢复',
-        this.autoReconnectEnabled,
-        (enabled: boolean) => this.onToggleAutoReconnect(enabled)
-      )
+      SettingsToggleRow({
+        title: '断线自动重连',
+        subtitle: '网络或线缆波动时自动恢复',
+        isOn: this.autoReconnectEnabled,
+        onChange: (enabled: boolean) => this.onToggleAutoReconnect(enabled)
+      })
     }
     .width('100%')
   }
@@ -961,30 +1075,30 @@ export struct SettingsView {
 
       this.rowDivider()
 
-      this.toggleRow(
-        '全模式三指手势',
-        '上滑多任务 · 左右切换桌面',
-        this.threeFingerGestureEnabled,
-        (enabled: boolean) => this.onToggleThreeFingerGesture(enabled)
-      )
+      SettingsToggleRow({
+        title: '全模式三指手势',
+        subtitle: '上滑多任务 · 左右切换桌面',
+        isOn: this.threeFingerGestureEnabled,
+        onChange: (enabled: boolean) => this.onToggleThreeFingerGesture(enabled)
+      })
 
       this.rowDivider()
 
-      this.toggleRow(
-        'macOS 四指调度中心适配',
-        '支持四指唤起全部窗口',
-        this.fourFingerMissionControlEnabled,
-        (enabled: boolean) => this.onToggleFourFingerMissionControl(enabled)
-      )
+      SettingsToggleRow({
+        title: 'macOS 四指调度中心适配',
+        subtitle: '支持四指唤起全部窗口',
+        isOn: this.fourFingerMissionControlEnabled,
+        onChange: (enabled: boolean) => this.onToggleFourFingerMissionControl(enabled)
+      })
 
       this.rowDivider()
 
-      this.toggleRow(
-        '虚拟键盘触感反馈',
-        '按键时触发轻度线性震动',
-        this.keyboardHaptics,
-        (enabled: boolean) => this.onToggleKeyboardHaptics(enabled)
-      )
+      SettingsToggleRow({
+        title: '虚拟键盘触感反馈',
+        subtitle: '按键时触发轻度线性震动',
+        isOn: this.keyboardHaptics,
+        onChange: (enabled: boolean) => this.onToggleKeyboardHaptics(enabled)
+      })
     }
     .width('100%')
   }
@@ -1020,21 +1134,21 @@ export struct SettingsView {
 
       this.rowDivider()
 
-      this.toggleRow(
-        '仅手写笔模式',
-        '绘画时彻底屏蔽手掌误触',
-        this.penOnlyMode,
-        (enabled: boolean) => this.onTogglePenOnlyMode(enabled)
-      )
+      SettingsToggleRow({
+        title: '仅手写笔模式',
+        subtitle: '绘画时彻底屏蔽手掌误触',
+        isOn: this.penOnlyMode,
+        onChange: (enabled: boolean) => this.onTogglePenOnlyMode(enabled)
+      })
 
       this.rowDivider()
 
-      this.toggleRow(
-        '笔手并行双指手势',
-        '画布双指缩放、旋转与撤销',
-        this.canvasGesturesEnabled,
-        (enabled: boolean) => this.onToggleCanvasGesturesEnabled(enabled)
-      )
+      SettingsToggleRow({
+        title: '笔手并行双指手势',
+        subtitle: '画布双指缩放、旋转与撤销',
+        isOn: this.canvasGesturesEnabled,
+        onChange: (enabled: boolean) => this.onToggleCanvasGesturesEnabled(enabled)
+      })
 
       if (this.canvasGesturesEnabled) {
         this.rowDivider()
@@ -1046,16 +1160,14 @@ export struct SettingsView {
             .fontColor(this.theme().text)
             .width('100%')
 
-          this.centeredPillSegment(
-            [
-              { value: 'stylus_window', label: '用笔后 10 秒' },
-              { value: 'always', label: '始终启用' }
-            ],
-            this.canvasGestureActivation,
-            (v: string) => this.onSelectCanvasGestureActivation(
+          SettingsPillSegment({
+            options: CANVAS_ACTIVATION_PILL_OPTIONS,
+            selectedValue: this.canvasGestureActivation,
+            compact: this.compact,
+            onSelect: (v: string) => this.onSelectCanvasGestureActivation(
               v === 'always' ? 'always' : 'stylus_window'
             )
-          )
+          })
         }
         .width('100%')
         .padding({ top: 13, bottom: 13 })
@@ -1068,21 +1180,21 @@ export struct SettingsView {
   @Builder
   private audioSectionBody() {
     Column({ space: 0 }) {
-      this.toggleRow(
-        '接收电脑音频播放',
-        '将电脑系统声音低延迟回传至本机',
-        this.audioPlaybackEnabled,
-        (enabled: boolean) => this.onToggleAudioPlayback(enabled)
-      )
+      SettingsToggleRow({
+        title: '接收电脑音频播放',
+        subtitle: '将电脑系统声音低延迟回传至本机',
+        isOn: this.audioPlaybackEnabled,
+        onChange: (enabled: boolean) => this.onToggleAudioPlayback(enabled)
+      })
 
       this.rowDivider()
 
-      this.toggleRow(
-        '前台麦克风降噪',
-        '按需前台开启，零后台录音',
-        this.micAecEnabled,
-        (enabled: boolean) => this.onToggleMicAec(enabled)
-      )
+      SettingsToggleRow({
+        title: '前台麦克风降噪',
+        subtitle: '按需前台开启，零后台录音',
+        isOn: this.micAecEnabled,
+        onChange: (enabled: boolean) => this.onToggleMicAec(enabled)
+      })
     }
     .width('100%')
   }
@@ -1091,12 +1203,12 @@ export struct SettingsView {
   @Builder
   private clipboardSectionBody() {
     Column({ space: 0 }) {
-      this.toggleRow(
-        '接收跨端剪贴板同步',
-        '同步电脑复制的纯文本（上限 64 KB）',
-        this.clipboardSyncReceive,
-        (enabled: boolean) => this.onToggleClipboardSyncReceive(enabled)
-      )
+      SettingsToggleRow({
+        title: '接收跨端剪贴板同步',
+        subtitle: '同步电脑复制的纯文本（上限 64 KB）',
+        isOn: this.clipboardSyncReceive,
+        onChange: (enabled: boolean) => this.onToggleClipboardSyncReceive(enabled)
+      })
     }
     .width('100%')
   }
@@ -1115,18 +1227,12 @@ export struct SettingsView {
             .layoutWeight(1)
 
           Row({ space: 8 }) {
-            ForEach(ACCENT_PRESETS, (preset: AccentPresetOption) => {
-              Button({ type: ButtonType.Circle })
-                .width(22)
-                .height(22)
-                .backgroundColor(preset.hex)
-                .border({
-                  width: this.accentPreset === preset.id ? 2.5 : 1,
-                  color: this.accentPreset === preset.id ? this.theme().text : this.theme().border
-                })
-                .accessibilityText(preset.name)
-                .onClick(() => this.onSelectAccentPreset(preset.id))
-            }, (preset: AccentPresetOption) => `acc:${preset.id}:${this.accentPreset === preset.id}:${this.themeKey()}`)
+            this.accentPresetDot(ACCENT_PRESETS[0])
+            this.accentPresetDot(ACCENT_PRESETS[1])
+            this.accentPresetDot(ACCENT_PRESETS[2])
+            this.accentPresetDot(ACCENT_PRESETS[3])
+            this.accentPresetDot(ACCENT_PRESETS[4])
+            this.accentPresetDot(ACCENT_PRESETS[5])
           }
         }
         .width('100%')
@@ -1187,34 +1293,35 @@ export struct SettingsView {
           .fontColor(this.theme().text)
           .width('100%')
 
-        this.centeredPillSegment(
-          APPEARANCE_PILL_OPTIONS,
-          this.appearanceMode,
-          (v: string) => this.onSelectAppearanceMode(
+        SettingsPillSegment({
+          options: APPEARANCE_PILL_OPTIONS,
+          selectedValue: this.appearanceMode,
+          compact: this.compact,
+          onSelect: (v: string) => this.onSelectAppearanceMode(
             v === 'light' || v === 'dark' ? v : 'system'
           )
-        )
+        })
       }
       .width('100%')
       .padding({ top: 13, bottom: 13 })
 
       this.rowDivider()
 
-      this.toggleRow(
-        '副屏内实时帧率角标',
-        '全屏副屏右上角显示帧率与延迟',
-        this.showFps,
-        (enabled: boolean) => this.onToggleShowFps(enabled)
-      )
+      SettingsToggleRow({
+        title: '副屏内实时帧率角标',
+        subtitle: '全屏副屏右上角显示帧率与延迟',
+        isOn: this.showFps,
+        onChange: (enabled: boolean) => this.onToggleShowFps(enabled)
+      })
 
       this.rowDivider()
 
-      this.toggleRow(
-        '减弱界面动效',
-        '降低切换与弹窗过渡动画幅度',
-        this.userReduceMotion,
-        (enabled: boolean) => this.onToggleUserReduceMotion(enabled)
-      )
+      SettingsToggleRow({
+        title: '减弱界面动效',
+        subtitle: '降低切换与弹窗过渡动画幅度',
+        isOn: this.userReduceMotion,
+        onChange: (enabled: boolean) => this.onToggleUserReduceMotion(enabled)
+      })
     }
     .width('100%')
   }
@@ -1439,6 +1546,64 @@ export struct SettingsView {
   }
 
   @Builder
+  private tabletSectionBody() {
+    if (this.settingsCategory === 'video') {
+      this.videoSectionBody()
+    } else if (this.settingsCategory === 'screen') {
+      this.screenSectionBody()
+    } else if (this.settingsCategory === 'link') {
+      this.linkSectionBody()
+    } else if (this.settingsCategory === 'touch') {
+      this.touchSectionBody()
+    } else if (this.settingsCategory === 'stylus') {
+      this.stylusSectionBody()
+    } else if (this.settingsCategory === 'audio') {
+      this.audioSectionBody()
+    } else if (this.settingsCategory === 'clipboard') {
+      this.clipboardSectionBody()
+    } else if (this.settingsCategory === 'ui') {
+      this.uiSectionBody()
+    } else if (this.settingsCategory === 'diag') {
+      this.diagSectionBody()
+    } else {
+      this.aboutSectionBody()
+    }
+  }
+
+  @Builder
+  private tabletNavTab(cat: SettingsCategoryItem) {
+    Button({ type: ButtonType.Normal }) {
+      Row({ space: 9 }) {
+        SettingsCategoryIcon({
+          category: cat.id,
+          active: this.settingsCategory === cat.id,
+          glyphSize: 16,
+          activeColor: this.theme().primaryDeep,
+          inactiveColor: this.theme().text2
+        })
+        Text(cat.title)
+          .fontSize(13)
+          .fontWeight(this.settingsCategory === cat.id ? FontWeight.Bold : FontWeight.Medium)
+          .fontColor(this.settingsCategory === cat.id ? this.theme().text : this.theme().text2)
+          .maxLines(1)
+          .layoutWeight(1)
+      }
+      .width('100%')
+      .alignItems(VerticalAlign.Center)
+      .padding({ left: 12, right: 12, top: 9, bottom: 9 })
+    }
+    .width('100%')
+    .backgroundColor(this.settingsCategory === cat.id ? this.theme().card : Color.Transparent)
+    .border({
+      width: this.settingsCategory === cat.id ? 1 : 0,
+      color: this.settingsCategory === cat.id ? this.theme().border : Color.Transparent
+    })
+    .borderRadius(12)
+    .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
+    .onClick(() => this.selectTabletCategory(cat.id))
+  }
+
+  @Builder
   private sectionContentFor(category: SettingsCategory) {
     if (category === 'video') {
       this.videoSectionBody()
@@ -1572,37 +1737,16 @@ export struct SettingsView {
         Row({ space: 10 }) {
           Scroll() {
             Column({ space: 3 }) {
-              ForEach(SETTINGS_CATEGORIES, (cat: SettingsCategoryItem) => {
-                Button({ type: ButtonType.Normal }) {
-                  Row({ space: 9 }) {
-                    SettingsCategoryIcon({
-                      category: cat.id,
-                      active: this.settingsCategory === cat.id,
-                      glyphSize: 16,
-                      activeColor: this.theme().primaryDeep,
-                      inactiveColor: this.theme().text2
-                    })
-                    Text(cat.title)
-                      .fontSize(13)
-                      .fontWeight(this.settingsCategory === cat.id ? FontWeight.Bold : FontWeight.Medium)
-                      .fontColor(this.settingsCategory === cat.id ? this.theme().text : this.theme().text2)
-                      .maxLines(1)
-                      .layoutWeight(1)
-                  }
-                  .width('100%')
-                  .alignItems(VerticalAlign.Center)
-                  .padding({ left: 12, right: 12, top: 9, bottom: 9 })
-                }
-                .width('100%')
-                .backgroundColor(this.settingsCategory === cat.id ? this.theme().card : Color.Transparent)
-                .border({
-                  width: this.settingsCategory === cat.id ? 1 : 0,
-                  color: this.settingsCategory === cat.id ? this.theme().border : Color.Transparent
-                })
-                .borderRadius(12)
-                .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
-                .onClick(() => this.selectTabletCategory(cat.id))
-              }, (cat: SettingsCategoryItem) => `nav:${cat.id}:${this.settingsCategory === cat.id}:${this.themeKey()}`)
+              this.tabletNavTab(SETTINGS_CATEGORIES[0])
+              this.tabletNavTab(SETTINGS_CATEGORIES[1])
+              this.tabletNavTab(SETTINGS_CATEGORIES[2])
+              this.tabletNavTab(SETTINGS_CATEGORIES[3])
+              this.tabletNavTab(SETTINGS_CATEGORIES[4])
+              this.tabletNavTab(SETTINGS_CATEGORIES[5])
+              this.tabletNavTab(SETTINGS_CATEGORIES[6])
+              this.tabletNavTab(SETTINGS_CATEGORIES[7])
+              this.tabletNavTab(SETTINGS_CATEGORIES[8])
+              this.tabletNavTab(SETTINGS_CATEGORIES[9])
             }
             .width('100%')
             .padding({ top: 2, bottom: 16 })
@@ -1618,7 +1762,7 @@ export struct SettingsView {
               this.reconnectBanner()
 
               Column() {
-                this.sectionContentFor(this.settingsCategory)
+                this.tabletSectionBody()
               }
               .width('100%')
               .padding({ left: 20, right: 20, top: 4, bottom: 12 })
