@@ -64,6 +64,16 @@ export interface EngineSnapshot {
   micControlSeq?: number;
   micSessionGen?: number;
   micRequestGen?: number;
+  transport?: string;
+  lanIp?: string;
+  lanHostName?: string;
+  lanFingerprint?: string;
+  lanRttMs?: number;
+  lanLossPct?: number;
+  lanFecRecovered?: number;
+  lanUnrecoverable?: number;
+  lanBitrateKbps?: number;
+  lanError?: string;
   error: string;
 }
 
@@ -112,6 +122,12 @@ export const CODEC_OPTIONS: Array<CodecOption> = [
   { value: 'auto', title: '自动', subtitle: '优先 HEVC' },
   { value: 'hevc', title: 'HEVC', subtitle: 'H.265' },
   { value: 'h264', title: 'H.264', subtitle: 'AVC' }
+];
+
+export const LAN_FEC_OPTIONS: Array<RefreshOption> = [
+  { value: 0, title: '自动', subtitle: '按丢包动态调整' },
+  { value: 1, title: '高抗丢包', subtitle: '更强冗余保护' },
+  { value: 2, title: '关闭', subtitle: '仅原始分片' }
 ];
 
 export const STREAM_QUALITY_OPTIONS: Array<RefreshOption> = [

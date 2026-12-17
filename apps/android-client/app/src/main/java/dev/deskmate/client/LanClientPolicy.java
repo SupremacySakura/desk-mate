@@ -1,0 +1,523 @@
+package dev.deskmate.client;
+
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+
+/**
+ * Pure-Java LAN client policy (zero android.* / org.json.* dependencies so it
+ * compiles and runs on host JDK 17 in run_android_logic_test.sh):
+ * - RFC1918 + RFC3927 private IPv4 guard (rejects public IPs, hostnames, 0.0.0.0)
+ * - Offline deskmate://pair?v=2&... URI parser
+ * - NSD + UDP + trusted host merge & dedup
+ * - Friendly Chinese transport/error/FEC labels
+ */
+final class LanClientPolicy {
+    static final int DEFAULT_TCP_PORT = 19820;
+    static final int FEC_AUTO = 0;
+    static final int FEC_OFF = 1;
+    static final int FEC_HIGH = 2;
+
+    static final class ParsedPairingUri {
+        final boolean valid;
+        final String ip;
+        final int port;
+        final String fingerprint;
+        final String token;
+        final String hostName;
+        final String error;
+
+        ParsedPairingUri(boolean valid, String ip, int port, String fingerprint,
+                         String token, String hostName, String error) {
+            this.valid = valid;
+            this.ip = ip != null ? ip : "";
+            this.port = port;
+            this.fingerprint = fingerprint != null ? fingerprint : "";
+            this.token = token != null ? token : "";
+            this.hostName = hostName != null ? hostName : "";
+            this.error = error != null ? error : "";
+        }
+
+        static ParsedPairingUri fail(String error) {
+            return new ParsedPairingUri(false, "", 0, "", "", "", error);
+        }
+    }
+
+    static final class LanHostEntry {
+        final String ip;
+        final int port;
+        final String hostName;
+        final String osTag;
+        final String fingerprint;
+        final boolean online;
+        final boolean trusted;
+        final long lastSeenMs;
+
+        LanHostEntry(String ip, int port, String hostName, String osTag,
+                     String fingerprint, boolean online, boolean trusted,
+                     long lastSeenMs) {
+            this.ip = ip != null ? ip.trim() : "";
+            this.port = port > 0 && port <= 65535 ? port : DEFAULT_TCP_PORT;
+            this.hostName = (hostName != null && !hostName.trim().isEmpty())
+                ? hostName.trim() : this.ip;
+            this.osTag = normalizeOsTag(osTag);
+            this.fingerprint = fingerprint != null ? fingerprint.trim() : "";
+            this.online = online;
+            this.trusted = trusted;
+            this.lastSeenMs = lastSeenMs;
+        }
+    }
+
+    private LanClientPolicy() {}
+
+    static String normalizeOsTag(String raw) {
+        if (raw == null) {
+            return "desktop";
+        }
+        final String lower = raw.trim().toLowerCase(Locale.US);
+        if (lower.contains("mac") || lower.contains("darwin")) {
+            return "macos";
+        }
+        if (lower.contains("win")) {
+            return "windows";
+        }
+        return "desktop";
+    }
+
+    /**
+     * Strict numeric IPv4 private-LAN validation mirroring C++
+     * deskmate::lan::validate_lan_address(ip, allow_loopback).
+     * Rejects hostnames, public IPv4, 0.0.0.0, broadcast, multicast, and IPv6.
+     */
+    static boolean isPrivateLanIpv4(String rawIp, boolean allowLoopback) {
+        if (rawIp == null) {
+            return false;
+        }
+        final String ip = rawIp.trim();
+        if (ip.isEmpty() || ip.length() > 15) {
+            return false;
+        }
+        final int[] octets = new int[4];
+        int part = 0;
+        int idx = 0;
+        final int len = ip.length();
+        while (idx < len && part < 4) {
+            int digits = 0;
+            int val = 0;
+            final int start = idx;
+            while (idx < len && ip.charAt(idx) != '.') {
+                final char c = ip.charAt(idx);
+                if (c < '0' || c > '9') {
+                    return false;
+                }
+                val = val * 10 + (c - '0');
+                digits++;
+                if (digits > 3 || val > 255) {
+                    return false;
+                }
+                idx++;
+            }
+            if (digits == 0) {
+                return false;
+            }
+            if (digits > 1 && ip.charAt(start) == '0') {
+                return false;
+            }
+            octets[part++] = val;
+            if (idx < len) {
+                if (ip.charAt(idx) != '.' || part >= 4) {
+                    return false;
+                }
+                idx++;
+                if (idx == len) {
+                    return false;
+                }
+            }
+        }
+        if (part != 4 || idx != len) {
+            return false;
+        }
+        final int a = octets[0];
+        final int b = octets[1];
+        if (a == 10) {
+            return true;
+        }
+        if (a == 172 && b >= 16 && b <= 31) {
+            return true;
+        }
+        if (a == 192 && b == 168) {
+            return true;
+        }
+        if (a == 169 && b == 254) {
+            return true;
+        }
+        if (a == 100 && b >= 64 && b <= 127) {
+            return true;
+        }
+        if (allowLoopback && a == 127) {
+            return true;
+        }
+        return false;
+    }
+
+    /**
+     * Strict numeric IPv6 private-LAN validation allowing ULA (fc00::/7),
+     * link-local (fe80::/10, optional %zone), and loopback (::1 when allowed).
+     */
+    static boolean isPrivateLanIpv6(String rawIp, boolean allowLoopback) {
+        if (rawIp == null) {
+            return false;
+        }
+        String ip = rawIp.trim();
+        if (ip.isEmpty()) {
+            return false;
+        }
+        if (ip.startsWith("[")) {
+            if (!ip.endsWith("]") || ip.length() < 3) {
+                return false;
+            }
+            ip = ip.substring(1, ip.length() - 1).trim();
+        }
+        final int pct = ip.indexOf('%');
+        if (pct >= 0) {
+            final String zone = ip.substring(pct + 1);
+            if (zone.isEmpty() || zone.indexOf('%') >= 0 || zone.indexOf('/') >= 0) {
+                return false;
+            }
+            for (int i = 0; i < zone.length(); i++) {
+                if (Character.isWhitespace(zone.charAt(i))) {
+                    return false;
+                }
+            }
+            ip = ip.substring(0, pct);
+        }
+        if (ip.indexOf(':') < 0 || ip.indexOf('.') >= 0) {
+            return false;
+        }
+        final int doubleColon = ip.indexOf("::");
+        if (doubleColon >= 0 && ip.indexOf("::", doubleColon + 2) >= 0) {
+            return false;
+        }
+        final int[] words = new int[8];
+        if (doubleColon >= 0) {
+            final String leftStr = ip.substring(0, doubleColon);
+            final String rightStr = ip.substring(doubleColon + 2);
+            final int[] left = parseIpv6Groups(leftStr);
+            final int[] right = parseIpv6Groups(rightStr);
+            if (left == null || right == null || left.length + right.length >= 8) {
+                return false;
+            }
+            for (int i = 0; i < left.length; i++) {
+                words[i] = left[i];
+            }
+            final int rightOffset = 8 - right.length;
+            for (int i = 0; i < right.length; i++) {
+                words[rightOffset + i] = right[i];
+            }
+        } else {
+            final int[] all = parseIpv6Groups(ip);
+            if (all == null || all.length != 8) {
+                return false;
+            }
+            System.arraycopy(all, 0, words, 0, 8);
+        }
+        if ((words[0] & 0xFE00) == 0xFC00) {
+            return true;
+        }
+        if ((words[0] & 0xFFC0) == 0xFE80) {
+            return true;
+        }
+        if (allowLoopback
+                && words[0] == 0 && words[1] == 0 && words[2] == 0 && words[3] == 0
+                && words[4] == 0 && words[5] == 0 && words[6] == 0 && words[7] == 1) {
+            return true;
+        }
+        return false;
+    }
+
+    private static int[] parseIpv6Groups(String segment) {
+        if (segment.isEmpty()) {
+            return new int[0];
+        }
+        if (segment.startsWith(":") || segment.endsWith(":")) {
+            return null;
+        }
+        final String[] parts = segment.split(":", -1);
+        if (parts.length > 8) {
+            return null;
+        }
+        final int[] out = new int[parts.length];
+        for (int i = 0; i < parts.length; i++) {
+            final String p = parts[i];
+            if (p.isEmpty() || p.length() > 4) {
+                return null;
+            }
+            int val = 0;
+            for (int j = 0; j < p.length(); j++) {
+                final int hv = hexVal((byte) p.charAt(j));
+                if (hv < 0) {
+                    return null;
+                }
+                val = (val << 4) | hv;
+            }
+            out[i] = val;
+        }
+        return out;
+    }
+
+    static boolean isPrivateLanAddress(String rawIp, boolean allowLoopback) {
+        return isPrivateLanIpv4(rawIp, allowLoopback) || isPrivateLanIpv6(rawIp, allowLoopback);
+    }
+
+    static boolean isValidPin(String rawPin) {
+        if (rawPin == null) {
+            return false;
+        }
+        final String pin = rawPin.trim();
+        if (pin.length() != 6) {
+            return false;
+        }
+        for (int i = 0; i < 6; i++) {
+            final char c = pin.charAt(i);
+            if (c < '0' || c > '9') {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    static ParsedPairingUri parsePairingUri(String rawUri, boolean allowLoopback) {
+        if (rawUri == null) {
+            return ParsedPairingUri.fail("配对链接为空");
+        }
+        final String uri = rawUri.trim();
+        final String prefix = "deskmate://pair?";
+        if (!uri.startsWith(prefix)) {
+            return ParsedPairingUri.fail("仅支持 deskmate://pair 配对链接");
+        }
+        final String query = uri.substring(prefix.length());
+        String version = "";
+        String ip = "";
+        String portStr = "";
+        String fp = "";
+        String tok = "";
+        String name = "";
+        final String[] pairs = query.split("&");
+        for (final String pair : pairs) {
+            if (pair.isEmpty()) {
+                continue;
+            }
+            final int eq = pair.indexOf('=');
+            if (eq <= 0) {
+                continue;
+            }
+            final String key = pair.substring(0, eq);
+            final String val = percentDecode(pair.substring(eq + 1));
+            if ("v".equals(key)) {
+                version = val;
+            } else if ("ip".equals(key)) {
+                ip = val;
+            } else if ("port".equals(key)) {
+                portStr = val;
+            } else if ("fp".equals(key)) {
+                fp = val;
+            } else if ("tok".equals(key)) {
+                tok = val;
+            } else if ("name".equals(key)) {
+                name = val;
+            }
+        }
+        if (!"2".equals(version)) {
+            return ParsedPairingUri.fail("不支持的配对协议版本");
+        }
+        if (!isPrivateLanAddress(ip, allowLoopback)) {
+            return ParsedPairingUri.fail("仅允许连接局域网私网 IP 地址");
+        }
+        int port = DEFAULT_TCP_PORT;
+        if (!portStr.isEmpty()) {
+            try {
+                port = Integer.parseInt(portStr);
+            } catch (NumberFormatException ignored) {
+                return ParsedPairingUri.fail("无效的局域网端口");
+            }
+        }
+        if (port <= 0 || port > 65535) {
+            return ParsedPairingUri.fail("无效的局域网端口");
+        }
+        if (fp.trim().isEmpty() || tok.trim().isEmpty()) {
+            return ParsedPairingUri.fail("配对二维码缺少指纹或令牌");
+        }
+        return new ParsedPairingUri(
+            true, ip.trim(), port, fp.trim(), tok.trim(), name.trim(), "");
+    }
+
+    private static String percentDecode(String input) {
+        if (input == null || input.indexOf('%') < 0 && input.indexOf('+') < 0) {
+            return input != null ? input : "";
+        }
+        final byte[] raw = input.getBytes(StandardCharsets.UTF_8);
+        final byte[] out = new byte[raw.length];
+        int o = 0;
+        for (int i = 0; i < raw.length; i++) {
+            final byte b = raw[i];
+            if (b == '+') {
+                out[o++] = ' ';
+            } else if (b == '%' && i + 2 < raw.length) {
+                final int hi = hexVal(raw[i + 1]);
+                final int lo = hexVal(raw[i + 2]);
+                if (hi >= 0 && lo >= 0) {
+                    out[o++] = (byte) ((hi << 4) | lo);
+                    i += 2;
+                } else {
+                    out[o++] = b;
+                }
+            } else {
+                out[o++] = b;
+            }
+        }
+        return new String(out, 0, o, StandardCharsets.UTF_8);
+    }
+
+    private static int hexVal(byte b) {
+        if (b >= '0' && b <= '9') return b - '0';
+        if (b >= 'a' && b <= 'f') return b - 'a' + 10;
+        if (b >= 'A' && b <= 'F') return b - 'A' + 10;
+        return -1;
+    }
+
+    static List<LanHostEntry> mergeHosts(List<LanHostEntry> nsdHosts,
+                                         List<LanHostEntry> udpHosts,
+                                         List<LanHostEntry> trustedHosts) {
+        final Map<String, LanHostEntry> byKey = new LinkedHashMap<>();
+        mergeInto(byKey, udpHosts);
+        mergeInto(byKey, nsdHosts);
+        mergeInto(byKey, trustedHosts);
+
+        final List<LanHostEntry> out = new ArrayList<>(byKey.values());
+        Collections.sort(out, new Comparator<LanHostEntry>() {
+            @Override
+            public int compare(LanHostEntry a, LanHostEntry b) {
+                if (a.online != b.online) {
+                    return a.online ? -1 : 1;
+                }
+                if (a.trusted != b.trusted) {
+                    return a.trusted ? -1 : 1;
+                }
+                final int nameCmp = a.hostName.compareToIgnoreCase(b.hostName);
+                if (nameCmp != 0) {
+                    return nameCmp;
+                }
+                return a.ip.compareTo(b.ip);
+            }
+        });
+        return out;
+    }
+
+    private static void mergeInto(Map<String, LanHostEntry> byKey,
+                                  List<LanHostEntry> source) {
+        if (source == null) {
+            return;
+        }
+        for (final LanHostEntry entry : source) {
+            if (entry == null) {
+                continue;
+            }
+            if (!entry.ip.isEmpty() && !isPrivateLanAddress(entry.ip, false)) {
+                continue;
+            }
+            final String key = hostKey(entry);
+            if (key.isEmpty()) {
+                continue;
+            }
+            final LanHostEntry existing = byKey.get(key);
+            if (existing == null) {
+                byKey.put(key, entry);
+            } else {
+                final String ip = !existing.ip.isEmpty() ? existing.ip : entry.ip;
+                final int port = existing.online ? existing.port
+                    : (entry.online ? entry.port : existing.port);
+                final String name = (!existing.hostName.isEmpty()
+                    && !existing.hostName.equals(existing.ip))
+                    ? existing.hostName : entry.hostName;
+                final String os = !"desktop".equals(existing.osTag)
+                    ? existing.osTag : entry.osTag;
+                final String fp = !existing.fingerprint.isEmpty()
+                    ? existing.fingerprint : entry.fingerprint;
+                byKey.put(key, new LanHostEntry(
+                    ip, port, name, os, fp,
+                    existing.online || entry.online,
+                    existing.trusted || entry.trusted,
+                    Math.max(existing.lastSeenMs, entry.lastSeenMs)));
+            }
+        }
+    }
+
+    private static String hostKey(LanHostEntry entry) {
+        if (!entry.fingerprint.isEmpty()) {
+            return "fp:" + entry.fingerprint.toLowerCase(Locale.US);
+        }
+        if (!entry.ip.isEmpty()) {
+            return "addr:" + entry.ip + ":" + entry.port;
+        }
+        return "";
+    }
+
+    static boolean isLanTransport(String transport) {
+        return "lan_udp".equals(transport) || "lan_tcp".equals(transport);
+    }
+
+    static String formatTransportLabel(String transport) {
+        if ("lan_udp".equals(transport)) {
+            return "局域网 UDP+FEC";
+        }
+        if ("lan_tcp".equals(transport)) {
+            return "局域网 TCP";
+        }
+        if ("usb".equals(transport)) {
+            return "USB 直连";
+        }
+        return "未连接";
+    }
+
+    static int normalizeFecMode(int mode) {
+        if (mode == FEC_OFF || mode == FEC_HIGH) {
+            return mode;
+        }
+        return FEC_AUTO;
+    }
+
+    static String fecModeLabel(int mode) {
+        if (mode == FEC_OFF) return "关闭 (Off)";
+        if (mode == FEC_HIGH) return "强抗丢包 (High)";
+        return "自动 (Auto)";
+    }
+
+    static String formatLanError(String rawError) {
+        if (rawError == null || rawError.trim().isEmpty()) {
+            return "";
+        }
+        final String lower = rawError.trim().toLowerCase(Locale.US);
+        if (lower.contains("pairing_required") || lower.contains("untrusted")) {
+            return "该电脑尚未配对，请输入 6 位配对码或粘贴配对链接";
+        }
+        if (lower.contains("invalid_lan_address") || lower.contains("non-private")
+                || lower.contains("private")) {
+            return "已拦截非局域网地址，仅支持连接本地私网 IP";
+        }
+        if (lower.contains("fingerprint_mismatch")) {
+            return "主机指纹不匹配，已中止连接以防局域网劫持";
+        }
+        if (lower.contains("auth") || lower.contains("pin") || lower.contains("token")) {
+            return "配对校验失败，请确认 6 位配对码或二维码是否已过期";
+        }
+        if (lower.contains("timeout") || lower.contains("refused") || lower.contains("connect")) {
+            return "无法连接到电脑，请确认与电脑处于同一局域网并开启了无线连接";
+        }
+        return rawError.trim();
+    }
+}

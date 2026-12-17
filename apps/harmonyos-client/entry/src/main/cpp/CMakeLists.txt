@@ -29,6 +29,9 @@ add_library(deskmate_device SHARED
     ${DESKMATE_CORE}/src/lan_fec.cpp
     ${DESKMATE_CORE}/src/lan_transport.cpp
     ${DESKMATE_CORE}/src/lan_video.cpp
+    ${DESKMATE_ROOT}/apps/common/src/lan_socket.cpp
+    ${DESKMATE_ROOT}/apps/common/src/lan_host_service.cpp
+    ${DESKMATE_ROOT}/apps/common/src/lan_client_service.cpp
 )
 
 target_include_directories(deskmate_device PRIVATE

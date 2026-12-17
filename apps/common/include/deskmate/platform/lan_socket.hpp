@@ -83,13 +83,17 @@ class TcpByteIo final : public deskmate::protocol::ByteIo {
   TcpByteIo(TcpByteIo&& other) noexcept;
   TcpByteIo& operator=(TcpByteIo&& other) noexcept;
 
-  // Connects to a validated LAN IPv4/IPv6 peer (blocking connect with timeout_ms,
+  // Connects to a validated LAN IPv4/IPv6 peer (polls in <=50ms slices up to
+  // timeout_ms so cancel_flag/secondary_cancel_flag abort within <=50ms,
   // then switches socket to non-blocking mode).
-  [[nodiscard]] static bool connect(std::string_view peer_ip,
-                                    std::uint16_t peer_port,
-                                    TcpByteIo& out,
-                                    bool allow_loopback = false,
-                                    int timeout_ms = 3000) noexcept;
+  [[nodiscard]] static bool connect(
+      std::string_view peer_ip,
+      std::uint16_t peer_port,
+      TcpByteIo& out,
+      bool allow_loopback = false,
+      int timeout_ms = 3000,
+      const std::atomic<bool>* cancel_flag = nullptr,
+      const std::atomic<bool>* secondary_cancel_flag = nullptr) noexcept;
 
   [[nodiscard]] deskmate::protocol::IoResult read(
       std::span<std::uint8_t> destination) override;
@@ -97,6 +101,8 @@ class TcpByteIo final : public deskmate::protocol::ByteIo {
       std::span<const std::uint8_t> source) override;
   void cancel() override;
 
+  // Non-destructive shutdown of the underlying socket to wake blocked I/O.
+  void shutdown_for_interrupt() noexcept;
   void close() noexcept;
   [[nodiscard]] bool is_open() const noexcept {
     return fd_ != kInvalidNativeSocket;
@@ -176,8 +182,14 @@ class UdpSocket {
                           bool enlarge_buffers = true) noexcept;
   void close() noexcept;
 
+  // Non-destructive shutdown of the underlying socket to wake blocked I/O.
+  void shutdown_for_interrupt() noexcept;
+
   [[nodiscard]] bool is_open() const noexcept {
     return fd_ != kInvalidNativeSocket;
+  }
+  [[nodiscard]] NativeSocketHandle native_handle() const noexcept {
+    return fd_;
   }
   [[nodiscard]] std::uint16_t local_port() const noexcept {
     return local_port_;
@@ -189,6 +201,12 @@ class UdpSocket {
       std::string_view peer_ip,
       std::uint16_t peer_port,
       bool allow_loopback = false) noexcept;
+
+  // Sends a limited broadcast datagram strictly to 255.255.255.255:<port>
+  // (used exclusively for LAN discovery probes; requires allow_broadcast=true).
+  [[nodiscard]] deskmate::protocol::IoResult send_limited_broadcast(
+      std::span<const std::uint8_t> data,
+      std::uint16_t port) noexcept;
 
   // Receives a datagram from a validated LAN IPv4 address.
   // Datagrams from non-LAN addresses are dropped and skipped.
@@ -202,5 +220,8 @@ class UdpSocket {
   NativeSocketHandle fd_{kInvalidNativeSocket};
   std::uint16_t local_port_{0};
 };
+
+// Thread-safe non-destructive shutdown on a raw socket handle (SHUT_RDWR / SD_BOTH).
+void shutdown_native_socket_for_interrupt(NativeSocketHandle fd) noexcept;
 
 }  // namespace deskmate::platform

@@ -1,4 +1,11 @@
 import { AccessoryLink, LinkSnapshot } from '../deskmate/AccessoryLink';
+import {
+  DiscoveredLanHost,
+  LanConnectionManager,
+  lanErrorDisplayMessage,
+  lanTransportDisplayName,
+  TrustedLanHost
+} from '../deskmate/LanConnectionManager';
 import { BackgroundAudioKeeper } from '../deskmate/BackgroundAudioKeeper';
 import { MicPermissionToken, MicSessionGate } from '../deskmate/MicSessionGate';
 import {
@@ -184,6 +191,7 @@ PersistentStorage.persistProp(TOUCH_BAR_CONFIG_STORAGE_KEY, '');
 PersistentStorage.persistProp(TOUCH_BAR_RECENT_APPS_STORAGE_KEY, '[]');
 PersistentStorage.persistProp('deskMateDefaultConnectMode', DEFAULT_CONNECT_MODE_STAY_HOME);
 PersistentStorage.persistProp('deskMateLastWorkMode', '');
+PersistentStorage.persistProp('deskMateLanFecMode', 0);
 
 @Entry
 @Component
@@ -220,6 +228,19 @@ struct Index {
   @StorageLink(TOUCH_BAR_RECENT_APPS_STORAGE_KEY) private touchBarRecentAppsJson: string = '[]';
   @StorageLink('deskMateDefaultConnectMode') private defaultConnectMode: string = DEFAULT_CONNECT_MODE_STAY_HOME;
   @StorageLink('deskMateLastWorkMode') private lastWorkMode: string = '';
+  @StorageLink('deskMateLanFecMode') private lanFecMode: number = 0;
+  @State private lanSessionActive: boolean = false;
+  @State private activeTransport: string = 'usb';
+  @State private lanDiscoveredHosts: Array<DiscoveredLanHost> = [];
+  @State private lanTrustedHosts: Array<TrustedLanHost> = [];
+  @State private lanScanning: boolean = false;
+  @State private lanStatusNotice: string = '';
+  @State private lanHostIp: string = '';
+  @State private lanHostName: string = '';
+  @State private lanRttMs: number = -1;
+  @State private lanLossPct: number = 0;
+  @State private lanFecRecovered: number = 0;
+  private lastLanErrorCode: string = '';
   @StorageProp(REDUCE_MOTION_STORAGE_KEY) private reduceMotion: boolean = false;
   @State private displayGestureToastText: string = '';
   @State private displayGestureToastVisible: boolean = false;
@@ -466,7 +487,8 @@ struct Index {
         this.linkSearchingSinceMs = 0;
       }
       const becameConnected: boolean =
-        snapshot.state === 'connected' && this.link.state !== 'connected';
+        snapshot.state === 'connected' &&
+        (this.link.state !== 'connected' || this.lanSessionActive);
       const prevShowHost: boolean =
         this.link.state === 'connected' || this.link.state === 'disconnected' || this.link.state === 'error';
       const nextShowHost: boolean =
@@ -483,6 +505,10 @@ struct Index {
         this.link = snapshot;
       }
       if (becameConnected) {
+        this.lanSessionActive = false;
+        this.activeTransport = 'usb';
+        this.lanStatusNotice = '';
+        this.lastLanErrorCode = '';
         this.recordRecentUsbHost();
       }
     });
@@ -521,6 +547,7 @@ struct Index {
   private keyboardWorkModeLastSentAt: number = 0;
   private backgroundAudioKeeper: BackgroundAudioKeeper = new BackgroundAudioKeeper();
   private clipboardEchoGuard: ClipboardEchoGuard = new ClipboardEchoGuard();
+  private lanManager: LanConnectionManager = new LanConnectionManager();
 
   private resolveAbilityContext(): common.UIAbilityContext | undefined {
     try {
@@ -1591,9 +1618,21 @@ struct Index {
         return;
       }
       this.updateTelemetry(parsed);
+      if (this.lanSessionActive && parsed.lanError !== undefined && parsed.lanError.length > 0 && parsed.lanError !== this.lastLanErrorCode) {
+        this.lastLanErrorCode = parsed.lanError;
+        this.lanStatusNotice = lanErrorDisplayMessage(parsed.lanError);
+        this.showToast(this.lanStatusNotice);
+      }
       if (parsed.session === 'disconnected' ||
           parsed.session === 'stopped' ||
-          parsed.session === 'failed') {
+          parsed.session === 'failed' ||
+          parsed.session === 'error') {
+        if (this.lanSessionActive) {
+          this.lanSessionActive = false;
+          this.activeTransport = 'usb';
+          this.lanTrustedHosts = this.lanManager.getTrustedHosts(this.resolveAbilityContext());
+          this.link = { state: 'searching', message: 'lan_ended', accessoryFd: -1 };
+        }
         this.defaultConnectModeController.resetSession();
         this.clearPendingMirrorAutoEnter();
         this.displayTransition.clear();
@@ -1829,10 +1868,12 @@ struct Index {
     Promise.race([metricsReady, timeoutPromise]).then(() => {
       if (!this.isDisappeared) {
         this.startAccessoryServices();
+        this.refreshLanHosts();
       }
     }).catch(() => {
       if (!this.isDisappeared) {
         this.startAccessoryServices();
+        this.refreshLanHosts();
       }
     });
   }
@@ -1869,6 +1910,10 @@ struct Index {
       native.setClipboardCallback(null);
     } catch (_err) {
       // Ignore teardown cleanup errors.
+    }
+    if (this.lanSessionActive) {
+      this.lanManager.stopLan();
+      this.lanSessionActive = false;
     }
     this.stopAccessoryServices();
   }
@@ -1933,6 +1978,24 @@ struct Index {
     }
     this.activeCodec = parsed.codec || '';
     this.activeResolution = parsed.resolution || '';
+    if (parsed.transport !== undefined && parsed.transport.length > 0) {
+      this.activeTransport = parsed.transport;
+    }
+    if (parsed.lanIp !== undefined) {
+      this.lanHostIp = parsed.lanIp;
+    }
+    if (parsed.lanHostName !== undefined) {
+      this.lanHostName = parsed.lanHostName;
+    }
+    if (parsed.lanRttMs !== undefined) {
+      this.lanRttMs = parsed.lanRttMs;
+    }
+    if (parsed.lanLossPct !== undefined) {
+      this.lanLossPct = parsed.lanLossPct;
+    }
+    if (parsed.lanFecRecovered !== undefined) {
+      this.lanFecRecovered = parsed.lanFecRecovered;
+    }
     if (parsed.workMode !== undefined && parsed.workMode > 0) {
       this.currentWorkMode = parsed.workMode;
       if (parsed.workMode === 1 || parsed.workMode === 3) {
@@ -2343,6 +2406,19 @@ struct Index {
   }
 
   private activeHostIdentity(): ResolvedUsbHostIdentity {
+    if (this.lanSessionActive) {
+      const lanOs = this.handshakeHostOs === 'macos'
+        ? 'macos'
+        : (this.handshakeHostOs === 'windows' ? 'windows' : 'desktop');
+      const lanName: string = this.lanHostName.length > 0
+        ? this.lanHostName
+        : (this.lanHostIp.length > 0 ? this.lanHostIp : '局域网电脑主机');
+      return {
+        id: `lan:${this.lanHostIp.length > 0 ? this.lanHostIp : 'host'}`,
+        name: lanName,
+        os: lanOs
+      };
+    }
     return resolveUsbHostIdentity(this.link.hostSerial, this.link.hostDescription, this.handshakeHostOs);
   }
 
@@ -2393,7 +2469,111 @@ struct Index {
     return out;
   }
 
+  private refreshLanHosts(): void {
+    if (this.lanScanning) {
+      return;
+    }
+    this.lanScanning = true;
+    const ctx: common.UIAbilityContext | undefined = this.resolveAbilityContext();
+    this.lanTrustedHosts = this.lanManager.getTrustedHosts(ctx);
+    this.lanManager.discoverHostsAsync(ctx, 550).then((found: Array<DiscoveredLanHost>) => {
+      if (this.isDisappeared) {
+        return;
+      }
+      this.lanDiscoveredHosts = found;
+      this.lanTrustedHosts = this.lanManager.getTrustedHosts(ctx);
+      this.lanScanning = false;
+    }).catch(() => {
+      if (!this.isDisappeared) {
+        this.lanScanning = false;
+      }
+    });
+  }
+
+  private handleConnectLanHost(
+    ip: string,
+    port: number,
+    pin: string,
+    expectedFingerprint: string = ''
+  ): void {
+    const trimmedIp: string = ip.trim();
+    if (trimmedIp.length === 0) {
+      this.lanStatusNotice = '请输入电脑的局域网私网 IP 地址';
+      return;
+    }
+    const ctx: common.UIAbilityContext | undefined = this.resolveAbilityContext();
+    this.lanStatusNotice = '';
+    this.lastLanErrorCode = '';
+    const ok: boolean = this.lanManager.startLan(ctx, {
+      hostIp: trimmedIp,
+      tcpPort: port > 0 ? port : 19820,
+      pin: pin.trim(),
+      expectedFingerprint: expectedFingerprint.trim(),
+      clientName: this.localDeviceLabel(),
+      fecMode: this.lanFecMode,
+      preferUdpVideo: true
+    });
+    if (!ok) {
+      this.lanStatusNotice = '局域网连接启动失败，请检查地址与配对码（若已插 USB 则有线优先）';
+      this.showToast(this.lanStatusNotice);
+      return;
+    }
+    this.lanSessionActive = true;
+    this.lanHostIp = trimmedIp;
+    this.activeTransport = 'lan_connecting';
+    this.link = { state: 'connected', message: 'lan_connected', accessoryFd: -1 };
+    this.showToast(`正在局域网连接 ${trimmedIp}…`);
+  }
+
+  private async handleScanLanQr(): Promise<void> {
+    const ctx: common.UIAbilityContext | undefined = this.resolveAbilityContext();
+    const scanRes = await this.lanManager.scanPairingQrCode(ctx);
+    if (this.isDisappeared || scanRes.cancelled) {
+      return;
+    }
+    if (scanRes.error.length > 0 || scanRes.uri.length === 0) {
+      this.lanStatusNotice = scanRes.error.length > 0 ? scanRes.error : '二维码扫描失败';
+      this.showToast(this.lanStatusNotice);
+      return;
+    }
+    this.lanStatusNotice = '';
+    this.lastLanErrorCode = '';
+    const ok: boolean = this.lanManager.startLan(ctx, {
+      qrUri: scanRes.uri,
+      clientName: this.localDeviceLabel(),
+      fecMode: this.lanFecMode,
+      preferUdpVideo: true
+    });
+    if (!ok) {
+      this.lanStatusNotice = '扫码配对启动失败（若已插 USB 则有线优先）';
+      this.showToast(this.lanStatusNotice);
+      return;
+    }
+    this.lanSessionActive = true;
+    this.activeTransport = 'lan_connecting';
+    this.link = { state: 'connected', message: 'lan_connected', accessoryFd: -1 };
+    this.showToast('扫码成功，正在建立加密局域网连接…');
+  }
+
+  private handleForgetLanHost(fingerprint: string): void {
+    const ctx: common.UIAbilityContext | undefined = this.resolveAbilityContext();
+    if (this.lanManager.forgetTrustedHost(ctx, fingerprint)) {
+      this.lanTrustedHosts = this.lanManager.getTrustedHosts(ctx);
+      this.refreshLanHosts();
+      this.showToast('已移除该已信任局域网主机');
+    }
+  }
+
   private handleDisconnectUsb(): void {
+    if (this.lanSessionActive) {
+      this.lanManager.stopLan();
+      this.lanSessionActive = false;
+      this.activeTransport = 'usb';
+      this.frameReady = false;
+      this.link = { state: 'searching', message: 'user_disconnected', accessoryFd: -1 };
+      this.showToast('已断开局域网会话');
+      return;
+    }
     this.accessoryLink.disconnectSession();
     this.showToast('已断开 USB 会话，点击重新连接即可恢复');
   }
@@ -3073,8 +3253,18 @@ struct Index {
     const refreshLabel: string = parsed.preferredRefreshLabel || refreshDisplayName(this.preferredRefreshHz);
     const rows: Array<DiagnosticRow> = [
       { label: '连接状态', value: this.statusTitle() },
-      { label: 'USB 链路', value: this.link.message }
+      { label: '传输通道', value: lanTransportDisplayName(this.activeTransport) },
+      { label: '链路状态', value: this.link.message }
     ];
+    if (this.lanSessionActive || (parsed.transport !== undefined && parsed.transport.startsWith('lan'))) {
+      rows.push(
+        { label: '局域网主机', value: `${parsed.lanHostName || this.lanHostName || '--'} (${parsed.lanIp || this.lanHostIp || '--'})` },
+        { label: '局域网链路质量', value: `RTT ${this.lanRttMs >= 0 ? this.lanRttMs.toFixed(1) + ' ms' : '--'} · 丢包 ${this.lanLossPct.toFixed(2)}% · FEC恢复 ${this.lanFecRecovered} 帧` }
+      );
+      if (parsed.lanError !== undefined && parsed.lanError.length > 0) {
+        rows.push({ label: '局域网错误', value: lanErrorDisplayMessage(parsed.lanError) });
+      }
+    }
     if (hasHostIdentity) {
       rows.push({ label: '当前主机', value: hostRowValue });
     }
@@ -3391,6 +3581,23 @@ struct Index {
                   this.hostSupportsStylusPen
                 ),
                 recentHosts: this.visibleRecentHosts(),
+                activeTransport: this.activeTransport,
+                lanDiscoveredHosts: this.lanDiscoveredHosts,
+                lanTrustedHosts: this.lanTrustedHosts,
+                lanScanning: this.lanScanning,
+                lanFecMode: this.lanFecMode,
+                lanStatusNotice: this.lanStatusNotice,
+                onRefreshLanHosts: () => this.refreshLanHosts(),
+                onScanLanQr: () => {
+                  void this.handleScanLanQr();
+                },
+                onConnectLanHost: (ip: string, port: number, pin: string, expectedFingerprint?: string) => {
+                  this.handleConnectLanHost(ip, port, pin, expectedFingerprint ?? '');
+                },
+                onForgetLanHost: (fp: string) => this.handleForgetLanHost(fp),
+                onSelectLanFecMode: (mode: number) => {
+                  this.lanFecMode = mode;
+                },
                 onDisconnect: () => this.handleDisconnectUsb(),
                 onRetryUsb: () => this.accessoryLink.retry(),
                 onReconnect: () => this.triggerReconnect(false),

@@ -1,0 +1,221 @@
+#pragma once
+
+#include "deskmate/lan_crypto.hpp"
+#include "deskmate/lan_policy.hpp"
+#include "deskmate/lan_transport.hpp"
+#include "deskmate/lan_video.hpp"
+#include "deskmate/platform/lan_host_service.hpp"
+#include "deskmate/platform/lan_socket.hpp"
+#include "deskmate/protocol.hpp"
+#include "deskmate/session.hpp"
+
+#include <array>
+#include <atomic>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace deskmate::platform {
+
+inline constexpr std::uint64_t kLanFeedbackIntervalUs = 250'000ULL;
+inline constexpr std::uint64_t kLanUdpBindRetryDelayUs = 300'000ULL;
+inline constexpr std::uint8_t kLanUdpBindMaxRetries = 3U;
+
+struct DiscoveredLanHost {
+  std::string ip;
+  std::uint16_t tcp_port{deskmate::lan::kDefaultLanControlPort};
+  std::string host_name;
+  std::string os_tag;
+  std::string fingerprint;
+  std::int64_t last_seen_ms{0};
+
+  friend bool operator==(const DiscoveredLanHost&,
+                         const DiscoveredLanHost&) = default;
+};
+
+// Active UDP 19822 LAN discovery client.
+// Broadcasts `DM_DISCOVER_REQ_V2` to 255.255.255.255 and local /24 subnet
+// broadcast addresses, receives unicast `DM_DISCOVER_RESP_V2 {...}` replies,
+// enforces `validate_lan_address` on every source IP, and deduplicates hosts.
+class LanDiscoveryClient {
+ public:
+  LanDiscoveryClient() = default;
+
+  [[nodiscard]] std::vector<DiscoveredLanHost> discover(
+      std::uint32_t timeout_ms = 800,
+      std::uint16_t discovery_udp_port =
+          deskmate::lan::kDefaultLanDiscoveryUdpPort,
+      bool allow_loopback = false,
+      std::string_view explicit_target_ip = {}) const;
+
+  [[nodiscard]] static std::optional<DiscoveredLanHost>
+  parse_discovery_response(std::string_view payload, std::string_view source_ip,
+                           bool allow_loopback = false);
+};
+
+enum class LanClientError : std::uint8_t {
+  None = 0,
+  InvalidAddress = 1,
+  PublicAddressForbidden = 2,
+  InvalidPort = 3,
+  InvalidPairingUri = 4,
+  ConnectFailed = 5,
+  HandshakeTimeout = 6,
+  HandshakeFailed = 7,
+  PairingRequired = 8,
+  FingerprintMismatch = 9,
+  PinLockedOut = 10,
+  IdentityStoreError = 11,
+  IoError = 12,
+  Cancelled = 13,
+};
+
+[[nodiscard]] std::string_view lan_client_error_name(
+    LanClientError error) noexcept;
+
+struct LanConnectRequest {
+  std::string host_ip;
+  std::uint16_t tcp_port{deskmate::lan::kDefaultLanControlPort};
+  std::string pin;
+  std::string qr_uri;
+  std::string expected_fingerprint;
+  std::string device_name;
+  deskmate::protocol::ClientPlatform client_platform{
+      deskmate::protocol::ClientPlatform::Unknown};
+  deskmate::protocol::LanFecMode fec_mode{
+      deskmate::protocol::LanFecMode::Auto};
+  std::uint16_t max_shard_payload{
+      static_cast<std::uint16_t>(deskmate::lan::kDefaultLanShardPayload)};
+  bool allow_loopback{false};
+  int connect_timeout_ms{3000};
+  int handshake_timeout_ms{10000};
+  std::uint32_t pbkdf2_iterations{deskmate::lan::kDefaultPinPbkdf2Iterations};
+};
+
+struct LanClientStats {
+  bool connected{false};
+  bool udp_active{false};
+  bool fallback_tcp{false};
+  std::string transport_label{"LAN TCP"};
+  std::string host_ip;
+  std::uint16_t tcp_port{0};
+  std::uint16_t host_udp_port{0};
+  std::uint16_t local_udp_port{0};
+  std::string host_name;
+  std::string host_fingerprint;
+  std::uint32_t rtt_us{0};
+  std::uint32_t jitter_us{0};
+  std::uint32_t loss_ppm{0};
+  std::uint64_t udp_frames_completed{0};
+  std::uint64_t fec_recovered_frames{0};
+  std::uint64_t unrecoverable_frames{0};
+  std::uint64_t tcp_fallback_frames{0};
+  std::uint32_t rx_bitrate_kbps{0};
+  LanClientError last_error{LanClientError::None};
+  std::string last_error_detail;
+};
+
+struct LanMediaPumpOutput {
+  std::vector<deskmate::lan::LanReassembledFrame> udp_frames;
+  bool should_request_idr{false};
+  bool feedback_sent{false};
+};
+
+// Cross-platform LAN client session shared by HarmonyOS NDK and Android NDK.
+// Enforces private-LAN-only connections, handles QR / 6-digit PIN / 1-RTT
+// trusted reconnect, exposes EncryptedByteIo for DeviceSession, negotiates
+// 0x1B LanVideoConfig + DMBD UDP bind + RS-FEC reassembly + 250ms 0x1C ABR
+// feedback, and transparently falls back to encrypted TCP when UDP is blocked.
+class LanClientSession {
+ public:
+  explicit LanClientSession(LanIdentityStore& identity_store);
+  ~LanClientSession() noexcept;
+
+  LanClientSession(const LanClientSession&) = delete;
+  LanClientSession& operator=(const LanClientSession&) = delete;
+
+  [[nodiscard]] LanClientError connect(
+      const LanConnectRequest& req,
+      const std::atomic<bool>* cancel_flag = nullptr);
+  // Thread-safe non-destructive interrupt: sets interrupted_ and wakes blocked
+  // socket I/O via shutdown(SHUT_RDWR / SD_BOTH) without destroying members.
+  void interrupt() noexcept;
+  void disconnect() noexcept;
+
+  [[nodiscard]] bool is_connected() const noexcept;
+  [[nodiscard]] deskmate::protocol::ByteIo* byte_io() noexcept;
+  [[nodiscard]] std::uint32_t session_nonce() const noexcept;
+  [[nodiscard]] deskmate::lan::LanPeerIdentity peer_identity() const;
+  [[nodiscard]] std::uint64_t tcp_rx_bytes() const noexcept;
+  [[nodiscard]] std::uint64_t tcp_tx_bytes() const noexcept;
+  [[nodiscard]] deskmate::protocol::IoStatus flush_tx();
+
+  // Sends 0x1B LanVideoConfig over encrypted TCP once DeviceSession is active.
+  [[nodiscard]] bool send_video_config(
+      deskmate::protocol::DeviceSession& session,
+      std::uint32_t video_stream_id, std::uint8_t key_epoch = 0);
+
+  // Handles an incoming 0x1B LanVideoConfig Ack from the host.
+  void handle_video_config_ack(
+      const deskmate::protocol::LanVideoConfigMessage& ack,
+      std::uint64_t now_us);
+
+  // Drives incoming 0x1B acks, UDP bind retry, UDP/RS-FEC shard reception,
+  // stale frame expiration (triggering IDR when needed), and 250ms 0x1C
+  // LanTransportFeedback reporting.
+  [[nodiscard]] LanMediaPumpOutput pump_media(
+      deskmate::protocol::DeviceSession& session, std::uint64_t now_us,
+      std::uint64_t target_frame_interval_us = 16'667ULL,
+      std::uint32_t rtt_us = 0);
+
+  void note_tcp_fallback_frame() noexcept;
+  [[nodiscard]] LanClientStats stats() const;
+
+ private:
+  void send_udp_bind_burst();
+  void set_error(LanClientError err, std::string detail);
+
+  LanIdentityStore& identity_store_;
+
+  std::unique_ptr<TcpByteIo> tcp_io_;
+  std::unique_ptr<deskmate::lan::EncryptedByteIo> encrypted_io_;
+  UdpSocket udp_;
+  std::unique_ptr<deskmate::lan::LanVideoReassembler> reassembler_;
+
+  std::array<std::uint8_t, deskmate::lan::kAeadKeySize> udp_key_{};
+  std::uint32_t session_nonce_{0};
+  deskmate::lan::LanPeerIdentity peer_{};
+  std::string host_ip_;
+  std::uint16_t tcp_port_{0};
+  std::uint16_t host_udp_port_{0};
+  deskmate::protocol::LanFecMode fec_mode_{
+      deskmate::protocol::LanFecMode::Auto};
+  std::uint16_t max_shard_payload_{
+      static_cast<std::uint16_t>(deskmate::lan::kDefaultLanShardPayload)};
+  bool allow_loopback_{false};
+
+  bool connected_{false};
+  bool udp_active_{false};
+  bool fallback_tcp_{false};
+  bool received_any_udp_{false};
+  std::uint8_t bind_retry_count_{0};
+  std::uint32_t video_stream_id_{0};
+  std::uint8_t key_epoch_{0};
+  std::uint64_t last_bind_sent_us_{0};
+  std::uint64_t last_feedback_us_{0};
+  std::uint64_t win_rx_bytes_{0};
+
+  std::atomic<bool> interrupted_{false};
+  mutable std::mutex io_interrupt_mutex_;
+  NativeSocketHandle active_tcp_fd_{kInvalidNativeSocket};
+  NativeSocketHandle active_udp_fd_{kInvalidNativeSocket};
+
+  mutable std::mutex stats_mutex_;
+  LanClientStats stats_{};
+};
+
+}  // namespace deskmate::platform

@@ -8,6 +8,7 @@ add_library(deskmate_platform_common STATIC
     src/clipboard_sync.cpp
     src/connection_diagnostics.cpp
     src/input_frames.cpp
+    src/lan_client_service.cpp
     src/lan_host_service.cpp
     src/lan_socket.cpp
     src/session_profile.cpp

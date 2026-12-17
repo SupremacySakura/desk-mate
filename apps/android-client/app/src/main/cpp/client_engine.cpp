@@ -6,6 +6,9 @@
 #include <android/log.h>
 #include <poll.h>
 #include <pthread.h>
+#ifdef __linux__
+#include <sys/eventfd.h>
+#endif
 #include <sys/resource.h>
 #include <unistd.h>
 
@@ -275,6 +278,11 @@ bool ClientEngine::start(int accessory_fd, ANativeWindow* window, int width,
   if (running_.load(std::memory_order_acquire)) {
     return true;
   }
+  // Wired USB takes priority over an active LAN session.
+  if (lan_running_.load(std::memory_order_acquire) || lan_worker_.joinable()) {
+    LOGI("USB attached while LAN session active; stopping LAN session");
+    stop_lan();
+  }
   if (worker_.joinable()) {
     worker_.join();
   }
@@ -365,6 +373,16 @@ bool ClientEngine::start(int accessory_fd, ANativeWindow* window, int width,
     ++tb_art_version_;
     ++tb_spectrum_version_;
     ++touchbar_version_;
+    active_transport_ = "usb";
+    lan_ip_.clear();
+    lan_host_name_.clear();
+    lan_fingerprint_.clear();
+    lan_rtt_ms_ = -1.0;
+    lan_loss_pct_ = 0.0;
+    lan_fec_recovered_ = 0;
+    lan_unrecoverable_ = 0;
+    lan_bitrate_kbps_ = 0;
+    lan_error_.clear();
   }
   desired_work_mode_.store(1, std::memory_order_release);
   pending_work_mode_.store(0, std::memory_order_release);
@@ -373,6 +391,285 @@ bool ClientEngine::start(int accessory_fd, ANativeWindow* window, int width,
   running_.store(true, std::memory_order_release);
   worker_ = std::thread([this] { worker_main(); });
   return true;
+}
+
+bool ClientEngine::start_lan(const deskmate::platform::LanConnectRequest& req,
+                             const std::string& trust_store_path,
+                             ANativeWindow* window, int width, int height,
+                             int refresh_hz, std::string& error) {
+  if (running_.load(std::memory_order_acquire)) {
+    if (window != nullptr) {
+      ANativeWindow_release(window);
+    }
+    error = "usb_active";
+    std::lock_guard lock(mutex_);
+    lan_error_ = "usb_active";
+    return false;
+  }
+  if (!req.qr_uri.empty()) {
+    deskmate::lan::LanPairingEndpoint parsed;
+    if (deskmate::lan::parse_pairing_uri(req.qr_uri, parsed, false) !=
+        deskmate::lan::LanPolicyError::Ok) {
+      if (window != nullptr) {
+        ANativeWindow_release(window);
+      }
+      error = "invalid_pairing_uri";
+      std::lock_guard lock(mutex_);
+      lan_error_ = error;
+      last_error_ = error;
+      return false;
+    }
+  } else {
+    const auto addr_check =
+        deskmate::lan::validate_lan_address(req.host_ip, false);
+    if (addr_check != deskmate::lan::LanPolicyError::Ok) {
+      if (window != nullptr) {
+        ANativeWindow_release(window);
+      }
+      error = (addr_check ==
+               deskmate::lan::LanPolicyError::PublicAddressForbidden)
+                  ? "public_address_forbidden"
+                  : "invalid_address";
+      std::lock_guard lock(mutex_);
+      lan_error_ = error;
+      last_error_ = error;
+      return false;
+    }
+  }
+
+  stop_lan();
+
+  if (window != nullptr) {
+    std::lock_guard lock(surface_mutex_);
+    if (pending_window_ != nullptr) {
+      ANativeWindow_release(pending_window_);
+    }
+    pending_window_ = window;
+  }
+  const int safe_w = width > 0 ? width : 1920;
+  const int safe_h = height > 0 ? height : 1200;
+  const bool portrait = safe_h > safe_w;
+  const int long_edge = std::max(640, std::max(safe_w, safe_h) & ~1);
+  const int short_edge = std::max(480, std::min(safe_w, safe_h) & ~1);
+  {}
+  {
+    std::lock_guard lock(mutex_);
+    width_ = portrait ? short_edge : long_edge;
+    height_ = portrait ? long_edge : short_edge;
+    refresh_hz_ = refresh_hz > 0 ? refresh_hz : 60;
+  }
+  {
+    std::lock_guard lock(input_mutex_);
+    touches_.set_viewport(static_cast<std::uint32_t>(safe_w),
+                          static_cast<std::uint32_t>(safe_h));
+    input_queue_.clear();
+    pen_input_queue_.clear();
+  }
+  has_pending_input_.store(false, std::memory_order_release);
+  has_pending_pen_input_.store(false, std::memory_order_release);
+  has_pending_touchbar_.store(false, std::memory_order_release);
+  has_pending_clipboard_.store(false, std::memory_order_release);
+  has_pending_mic_control_.store(false, std::memory_order_release);
+  has_pending_mic_uplink_.store(false, std::memory_order_release);
+  {
+    std::lock_guard lock(mic_mutex_);
+    mic_control_outbound_queue_.clear();
+    mic_uplink_queue_.clear();
+    mic_requested_ = false;
+    mic_remote_muted_ = false;
+    mic_capture_active_ = false;
+    mic_active_session_gen_ = 0;
+    mic_active_request_gen_ = 0;
+    ++mic_request_gen_;
+  }
+  surface_attached_.store(false, std::memory_order_release);
+  frames_.store(0, std::memory_order_relaxed);
+  frames_received_.store(0, std::memory_order_relaxed);
+  frames_dropped_.store(0, std::memory_order_relaxed);
+  decoder_opens_.store(0, std::memory_order_relaxed);
+  input_events_.store(0, std::memory_order_relaxed);
+  input_rejected_.store(0, std::memory_order_relaxed);
+  rx_bytes_.store(0, std::memory_order_relaxed);
+  tx_bytes_.store(0, std::memory_order_relaxed);
+  link_rtt_us_.store(-1, std::memory_order_relaxed);
+  clock_offset_us_.store(0, std::memory_order_relaxed);
+  {
+    std::lock_guard lock(mutex_);
+    decoder_counters_ = std::make_shared<VideoDecoder::Counters>();
+    state_ = "connecting";
+    failure_.clear();
+    last_error_.clear();
+    profile_ = "none";
+    active_codec_.clear();
+    active_resolution_.clear();
+    decoder_config_.reset();
+    active_stream_.reset();
+    previous_stream_.reset();
+    decoder_stream_id_ = 0;
+    work_mode_ = 1;
+    work_mode_rejection_count_ = 0;
+    work_mode_ack_revision_ = 0;
+    host_capabilities_ = deskmate::protocol::HostCapabilities{};
+    tablet_target_info_ = deskmate::protocol::TabletTargetInfoMessage{};
+    audio_active_ = false;
+    clipboard_sync_negotiated_ = false;
+    clipboard_outbound_queue_.clear();
+    touchbar_outbound_queue_.clear();
+    touchbar_granted_mask_ = 0;
+    tb_system_.reset();
+    tb_media_.reset();
+    tb_media_rx_us_ = 0;
+    tb_lyric_.reset();
+    tb_art_.reset();
+    tb_art_base64_.clear();
+    tb_spectrum_.reset();
+    ++tb_media_version_;
+    ++tb_art_version_;
+    ++tb_spectrum_version_;
+    ++touchbar_version_;
+    active_transport_ = "lan_tcp";
+    lan_ip_ = req.host_ip;
+    lan_host_name_.clear();
+    lan_fingerprint_ = req.expected_fingerprint;
+    lan_rtt_ms_ = -1.0;
+    lan_loss_pct_ = 0.0;
+    lan_fec_recovered_ = 0;
+    lan_unrecoverable_ = 0;
+    lan_bitrate_kbps_ = 0;
+    lan_error_.clear();
+  }
+  desired_work_mode_.store(1, std::memory_order_release);
+  pending_work_mode_.store(0, std::memory_order_release);
+  stop_requested_.store(false, std::memory_order_release);
+  lan_stop_requested_.store(false, std::memory_order_release);
+  reconnect_requested_.store(false, std::memory_order_release);
+  lan_running_.store(true, std::memory_order_release);
+  deskmate::platform::LanConnectRequest safe_req = req;
+  safe_req.allow_loopback = false;
+  safe_req.client_platform = deskmate::protocol::ClientPlatform::Android;
+  lan_worker_ = std::thread(
+      [this, req_copy = std::move(safe_req), path = trust_store_path]() mutable {
+        lan_worker_main(std::move(req_copy), std::move(path));
+      });
+  return true;
+}
+
+void ClientEngine::stop_lan() {
+  lan_stop_requested_.store(true, std::memory_order_release);
+  {
+    std::lock_guard lock(lan_session_mutex_);
+    if (active_lan_session_ != nullptr) {
+      active_lan_session_->interrupt();
+    }
+  }
+  wake_worker();
+  if (lan_worker_.joinable()) {
+    lan_worker_.join();
+  }
+  lan_running_.store(false, std::memory_order_release);
+  if (!running_.load(std::memory_order_acquire)) {
+    if (decoder_ != nullptr) {
+      decoder_->close();
+      decoder_.reset();
+    }
+    if (audio_player_ != nullptr) {
+      audio_player_->close();
+      audio_player_.reset();
+    }
+    last_audio_frame_at_ = {};
+    decoder_open_profile_.reset();
+    surface_attached_.store(false, std::memory_order_release);
+    session_.reset();
+    std::lock_guard lock(mutex_);
+    if (active_transport_ == "lan_udp" || active_transport_ == "lan_tcp") {
+      active_transport_ = "none";
+      state_ = "idle";
+    }
+    audio_active_ = false;
+    clipboard_sync_negotiated_ = false;
+  }
+}
+
+std::string ClientEngine::discover_lan_hosts_json(int timeout_ms) {
+  const auto clamped = static_cast<std::uint32_t>(std::clamp(timeout_ms, 150, 3000));
+  deskmate::platform::LanDiscoveryClient client;
+  const auto hosts = client.discover(clamped,
+                                     deskmate::lan::kDefaultLanDiscoveryUdpPort,
+                                     false);
+  std::ostringstream json;
+  json << '[';
+  for (std::size_t i = 0; i < hosts.size(); ++i) {
+    if (i > 0) {
+      json << ',';
+    }
+    const auto& h = hosts[i];
+    json << '{'
+         << "\"ip\":\"" << json_escape(h.ip) << "\","
+         << "\"tcpPort\":" << h.tcp_port << ','
+         << "\"hostName\":\"" << json_escape(h.host_name) << "\","
+         << "\"osTag\":\"" << json_escape(h.os_tag) << "\","
+         << "\"fingerprint\":\"" << json_escape(h.fingerprint) << "\","
+         << "\"lastSeenMs\":" << h.last_seen_ms
+         << '}';
+  }
+  json << ']';
+  return json.str();
+}
+
+std::string ClientEngine::get_lan_trusted_hosts_json(
+    const std::string& trust_store_path) {
+  if (trust_store_path.empty()) {
+    return "[]";
+  }
+  deskmate::platform::LanIdentityStore store;
+  if (!store.load_or_create(trust_store_path)) {
+    return "[]";
+  }
+  const auto peers = store.trusted_devices();
+  std::ostringstream json;
+  json << '[';
+  for (std::size_t i = 0; i < peers.size(); ++i) {
+    if (i > 0) {
+      json << ',';
+    }
+    const auto& p = peers[i];
+    json << '{'
+         << "\"fingerprint\":\"" << json_escape(p.fingerprint) << "\","
+         << "\"name\":\"" << json_escape(p.device_name) << "\","
+         << "\"lastSeenMs\":" << (p.last_seen_epoch_s * 1000LL)
+         << '}';
+  }
+  json << ']';
+  return json.str();
+}
+
+bool ClientEngine::forget_lan_host(const std::string& trust_store_path,
+                                   const std::string& fingerprint) {
+  if (trust_store_path.empty() || fingerprint.empty()) {
+    return false;
+  }
+  deskmate::platform::LanIdentityStore store;
+  if (!store.load_or_create(trust_store_path)) {
+    return false;
+  }
+  return store.revoke_device(fingerprint);
+}
+
+std::string ClientEngine::parse_lan_pairing_uri_json(const std::string& uri) {
+  deskmate::lan::LanPairingEndpoint parsed;
+  if (deskmate::lan::parse_pairing_uri(uri, parsed, false) !=
+      deskmate::lan::LanPolicyError::Ok) {
+    return "{\"valid\":false,\"error\":\"invalid_or_non_private_uri\"}";
+  }
+  std::ostringstream json;
+  json << "{\"valid\":true,"
+       << "\"ip\":\"" << json_escape(parsed.ip) << "\","
+       << "\"port\":" << parsed.port << ','
+       << "\"fingerprint\":\"" << json_escape(parsed.fingerprint_hex) << "\","
+       << "\"token\":\"" << json_escape(deskmate::lan::hex_encode(parsed.token))
+       << "\","
+       << "\"name\":\"" << json_escape(parsed.name) << "\"}";
+  return json.str();
 }
 
 bool ClientEngine::reconnect_session() {
@@ -387,10 +684,17 @@ bool ClientEngine::reconnect_session() {
 
 void ClientEngine::request_stop() {
   stop_requested_.store(true, std::memory_order_release);
+  lan_stop_requested_.store(true, std::memory_order_release);
   {
     std::lock_guard lock(io_mutex_);
     if (io_ != nullptr) {
       io_->cancel();
+    }
+  }
+  {
+    std::lock_guard lock(lan_session_mutex_);
+    if (active_lan_session_ != nullptr) {
+      active_lan_session_->interrupt();
     }
   }
   wake_worker();
@@ -401,7 +705,11 @@ void ClientEngine::stop() {
   if (worker_.joinable()) {
     worker_.join();
   }
+  if (lan_worker_.joinable()) {
+    lan_worker_.join();
+  }
   running_.store(false, std::memory_order_release);
+  lan_running_.store(false, std::memory_order_release);
   if (decoder_ != nullptr) {
     decoder_->close();
     decoder_.reset();
@@ -450,6 +758,7 @@ void ClientEngine::stop() {
   {
     std::lock_guard lock(mutex_);
     state_ = "idle";
+    active_transport_ = "none";
     audio_active_ = false;
     clipboard_sync_negotiated_ = false;
     clipboard_outbound_queue_.clear();
@@ -783,7 +1092,7 @@ ClientEngine::ClipboardSendStatus ClientEngine::send_clipboard_text(
   }
   {
     std::lock_guard lock(mutex_);
-    if (!running_.load(std::memory_order_acquire) ||
+    if (!running() ||
         state_ != "streaming" || !clipboard_sync_negotiated_) {
       return ClipboardSendStatus::NotNegotiated;
     }
@@ -814,7 +1123,7 @@ bool ClientEngine::set_mic_capture_gate(bool active,
     has_pending_mic_uplink_.store(false, std::memory_order_release);
     return true;
   }
-  if (!running_.load(std::memory_order_acquire)) {
+  if (!running()) {
     return false;
   }
   bool is_streaming = false;
@@ -844,8 +1153,7 @@ bool ClientEngine::send_uplink_mic_pcm(const std::uint8_t* pcm,
                                        std::uint32_t sample_rate_hz,
                                        std::uint8_t channels,
                                        std::uint16_t flags) {
-  if (pcm == nullptr || bytes == 0 ||
-      !running_.load(std::memory_order_acquire)) {
+  if (pcm == nullptr || bytes == 0 || !running()) {
     return false;
   }
   deskmate::protocol::AudioFrame frame;
@@ -876,7 +1184,7 @@ bool ClientEngine::send_uplink_mic_pcm(const std::uint8_t* pcm,
 bool ClientEngine::send_mic_control(std::uint8_t command, std::uint8_t flags,
                                     std::uint32_t sample_rate_hz,
                                     std::uint8_t channels) {
-  if (!running_.load(std::memory_order_acquire)) {
+  if (!running()) {
     return false;
   }
   deskmate::protocol::MicControlMessage msg;
@@ -1268,6 +1576,14 @@ void ClientEngine::drain_video() {
                          static_cast<std::int64_t>(frame.header.timestamp_us),
                          keyframe)) {
         ++pushed;
+      }
+    }
+    if (received > 0 && lan_running_.load(std::memory_order_acquire)) {
+      std::lock_guard lock(lan_session_mutex_);
+      if (active_lan_session_ != nullptr) {
+        for (std::uint64_t i = 0; i < received; ++i) {
+          active_lan_session_->note_tcp_fallback_frame();
+        }
       }
     }
     frames_received_.fetch_add(received, std::memory_order_relaxed);
@@ -2131,6 +2447,394 @@ void ClientEngine::worker_main() {
   running_.store(false, std::memory_order_release);
 }
 
+void ClientEngine::drain_lan_video(
+    deskmate::platform::LanClientSession& lan_session,
+    std::vector<deskmate::lan::LanReassembledFrame>& frames) {
+  (void)lan_session;
+  if (frames.empty() || session_ == nullptr) {
+    return;
+  }
+  std::uint32_t expected_stream_id = 0;
+  {
+    std::lock_guard lock(mutex_);
+    expected_stream_id = decoder_stream_id_;
+  }
+  const bool paused =
+      session_->state() == deskmate::protocol::SessionState::Paused;
+  std::uint64_t received = 0;
+  std::uint64_t pre_dropped = 0;
+  std::uint64_t pushed = 0;
+  for (auto& frame : frames) {
+    ++received;
+    if (paused || decoder_ == nullptr ||
+        (expected_stream_id != 0 &&
+         frame.video_stream_id != expected_stream_id)) {
+      ++pre_dropped;
+      continue;
+    }
+    const bool keyframe = frame.is_keyframe;
+    if (decoder_->push(std::move(frame.payload),
+                       static_cast<std::int64_t>(frame.timestamp_us),
+                       keyframe)) {
+      ++pushed;
+    }
+  }
+  frames_received_.fetch_add(received, std::memory_order_relaxed);
+  if (pre_dropped > 0) {
+    frames_dropped_.fetch_add(pre_dropped, std::memory_order_relaxed);
+  }
+  if (pushed > 0) {
+    frames_.fetch_add(pushed, std::memory_order_relaxed);
+  }
+}
+
+void ClientEngine::lan_worker_main(deskmate::platform::LanConnectRequest req,
+                                   std::string trust_store_path) {
+#ifdef __APPLE__
+  (void)pthread_setname_np("dm-lan-worker");
+#else
+  (void)pthread_setname_np(pthread_self(), "dm-lan-worker");
+#endif
+  (void)setpriority(PRIO_PROCESS, 0, -8);
+
+#ifdef __linux__
+  const int local_wake_fd = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+#else
+  const int local_wake_fd = -1;
+#endif
+  if (local_wake_fd >= 0) {
+    wake_fd_.store(local_wake_fd, std::memory_order_release);
+  }
+
+  deskmate::platform::LanIdentityStore store;
+  if (!store.load_or_create(trust_store_path)) {
+    LOGE("LAN identity store load failed: %s", trust_store_path.c_str());
+    {
+      std::lock_guard lock(mutex_);
+      state_ = "disconnected";
+      failure_ = "identity_store_error";
+      lan_error_ = "identity_store_error";
+      last_error_ = "failed to load LAN identity store";
+    }
+    if (local_wake_fd >= 0) {
+      wake_fd_.store(-1, std::memory_order_release);
+      ::close(local_wake_fd);
+    }
+    lan_running_.store(false, std::memory_order_release);
+    return;
+  }
+
+  deskmate::platform::LanClientSession lan_session(store);
+  {
+    std::lock_guard lock(lan_session_mutex_);
+    active_lan_session_ = &lan_session;
+  }
+  auto clear_lan_ptr = [this]() {
+    std::lock_guard lock(lan_session_mutex_);
+    active_lan_session_ = nullptr;
+  };
+
+  const auto connect_err = lan_session.connect(req, &lan_stop_requested_);
+  if (connect_err != deskmate::platform::LanClientError::None) {
+    const auto st = lan_session.stats();
+    const std::string err_code(
+        deskmate::platform::lan_client_error_name(connect_err));
+    LOGE("LAN connect failed: %s (%s)", err_code.c_str(),
+         st.last_error_detail.c_str());
+    {
+      std::lock_guard lock(mutex_);
+      state_ = "disconnected";
+      failure_ = err_code;
+      lan_error_ = err_code;
+      last_error_ =
+          st.last_error_detail.empty() ? err_code : st.last_error_detail;
+    }
+    clear_lan_ptr();
+    if (local_wake_fd >= 0) {
+      wake_fd_.store(-1, std::memory_order_release);
+      ::close(local_wake_fd);
+    }
+    lan_running_.store(false, std::memory_order_release);
+    return;
+  }
+
+  {
+    const auto st = lan_session.stats();
+    std::lock_guard lock(mutex_);
+    lan_ip_ = st.host_ip;
+    lan_host_name_ = st.host_name;
+    lan_fingerprint_ = st.host_fingerprint;
+    active_transport_ = st.udp_active ? "lan_udp" : "lan_tcp";
+    lan_error_.clear();
+  }
+
+  std::string codec_pref;
+  int preferred_hz = 0;
+  int pref_w = 0;
+  int pref_h = 0;
+  int disp_w = 1920;
+  int disp_h = 1200;
+  int disp_hz = 60;
+  {
+    std::lock_guard lock(mutex_);
+    codec_pref = preferred_codec_;
+    preferred_hz = preferred_refresh_hz_;
+    pref_w = preferred_width_;
+    pref_h = preferred_height_;
+    disp_w = width_;
+    disp_h = height_;
+    disp_hz = refresh_hz_;
+  }
+  const bool prefer_hevc = (codec_pref != "h264");
+  const std::uint16_t target_hz = static_cast<std::uint16_t>(
+      preferred_hz > 0 ? preferred_hz : std::clamp(disp_hz, 60, 144));
+  const bool has_custom_res = (pref_w > 0 && pref_h > 0);
+  const std::uint16_t target_w =
+      static_cast<std::uint16_t>(has_custom_res ? pref_w : disp_w);
+  const std::uint16_t target_h =
+      static_cast<std::uint16_t>(has_custom_res ? pref_h : disp_h);
+  auto config = deskmate::platform::make_device_session_config(
+      random_nonzero_u32(), target_w, target_h, target_hz, prefer_hevc,
+      deskmate::protocol::ClientPlatform::Android);
+  config.supports_clipboard_sync = true;
+  if (has_custom_res && (disp_w != pref_w || disp_h != pref_h) &&
+      config.capabilities.resolutions.size() <
+          deskmate::protocol::kMaxCapabilityItems) {
+    const deskmate::protocol::DisplayResolution native_fallback{
+        static_cast<std::uint16_t>(disp_w),
+        static_cast<std::uint16_t>(disp_h), target_hz};
+    if (std::find(config.capabilities.resolutions.begin(),
+                  config.capabilities.resolutions.end(),
+                  native_fallback) == config.capabilities.resolutions.end()) {
+      config.capabilities.resolutions.push_back(native_fallback);
+    }
+  }
+  if (codec_pref == "hevc") {
+    config.capabilities.encoders = {deskmate::protocol::VideoEncoder::Hevc};
+  }
+  if (can_use_hardware_main10()) {
+    const int dr_mode = desired_dynamic_range_.load(std::memory_order_acquire);
+    if (dr_mode == 1 || dr_mode == 2) {
+      config.capabilities.pixel_formats = {
+          deskmate::protocol::PixelFormat::P010,
+          deskmate::protocol::PixelFormat::Nv12};
+    } else {
+      config.capabilities.pixel_formats = {
+          deskmate::protocol::PixelFormat::Nv12,
+          deskmate::protocol::PixelFormat::P010};
+    }
+  } else {
+    config.capabilities.pixel_formats = {
+        deskmate::protocol::PixelFormat::Nv12};
+  }
+
+  {
+    std::lock_guard mic_lock(mic_mutex_);
+    ++mic_session_gen_;
+    ++mic_request_gen_;
+    mic_requested_ = false;
+    mic_remote_muted_ = false;
+    mic_capture_active_ = false;
+    mic_active_session_gen_ = 0;
+    mic_active_request_gen_ = 0;
+    mic_uplink_queue_.clear();
+    mic_control_outbound_queue_.clear();
+    has_pending_mic_uplink_.store(false, std::memory_order_release);
+    has_pending_mic_control_.store(false, std::memory_order_release);
+  }
+
+  deskmate::protocol::SteadyClock clock;
+  session_ = std::make_unique<deskmate::protocol::DeviceSession>(
+      *lan_session.byte_io(), clock, std::move(config), boundary_.get());
+  session_->start();
+
+  deskmate::protocol::SessionState last_state = session_->state();
+  {
+    std::lock_guard lock(mutex_);
+    state_ = std::string(deskmate::protocol::session_state_name(last_state));
+    failure_.clear();
+  }
+  (void)ensure_decoder();
+
+  std::uint32_t configured_video_stream_id = 0;
+  std::chrono::steady_clock::time_point last_clock_sync{};
+
+  while (!lan_stop_requested_.load(std::memory_order_acquire) &&
+         !stop_requested_.load(std::memory_order_acquire)) {
+    if (local_wake_fd >= 0) {
+      pollfd wake_pfd{local_wake_fd, POLLIN, 0};
+      if (::poll(&wake_pfd, 1, 2) > 0 && (wake_pfd.revents & POLLIN) != 0) {
+        std::uint64_t val = 0;
+        while (::read(local_wake_fd, &val, sizeof(val)) > 0) {
+        }
+      }
+    } else {
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+
+    pump_session_step();
+
+    const std::uint64_t now_us = steady_now_us();
+    std::uint32_t active_sid = 0;
+    std::uint64_t frame_interval_us = 16'667ULL;
+    {
+      std::lock_guard lock(mutex_);
+      if (active_stream_.has_value()) {
+        active_sid = active_stream_->video_stream_id;
+        const double hz = deskmate::protocol::decode_refresh_hz(
+            active_stream_->profile.resolution.refresh_hz);
+        if (hz > 1.0) {
+          frame_interval_us =
+              static_cast<std::uint64_t>(1'000'000.0 / hz);
+        }
+      }
+    }
+    if (session_->state() == deskmate::protocol::SessionState::Streaming &&
+        active_sid != 0 && active_sid != configured_video_stream_id) {
+      if (lan_session.send_video_config(*session_, active_sid, 0)) {
+        configured_video_stream_id = active_sid;
+      }
+    }
+
+    const std::int64_t rtt_i64 = link_rtt_us_.load(std::memory_order_relaxed);
+    const std::uint32_t rtt_u32 =
+        rtt_i64 > 0 ? static_cast<std::uint32_t>(rtt_i64) : 0U;
+    auto media = lan_session.pump_media(*session_, now_us, frame_interval_us,
+                                        rtt_u32);
+    if (!media.udp_frames.empty()) {
+      drain_lan_video(lan_session, media.udp_frames);
+    }
+    (void)lan_session.flush_tx();
+
+    rx_bytes_.store(lan_session.tcp_rx_bytes(), std::memory_order_relaxed);
+    tx_bytes_.store(lan_session.tcp_tx_bytes(), std::memory_order_relaxed);
+
+    const auto current_state = session_->state();
+    if (current_state == deskmate::protocol::SessionState::Streaming) {
+      const auto sync_now = std::chrono::steady_clock::now();
+      if (last_clock_sync.time_since_epoch().count() == 0 ||
+          sync_now - last_clock_sync >= std::chrono::milliseconds(500)) {
+        (void)session_->request_clock_sync();
+        last_clock_sync = sync_now;
+      }
+    }
+    if (const auto& clock_est = session_->clock_estimate();
+        clock_est.has_value()) {
+      link_rtt_us_.store(
+          static_cast<std::int64_t>(clock_est->rtt_ns / 1000ULL),
+          std::memory_order_relaxed);
+      clock_offset_us_.store(clock_est->offset_ns / 1000LL,
+                             std::memory_order_relaxed);
+    }
+
+    const auto host_caps = session_->host_capabilities();
+    const auto target_info = session_->tablet_target_info();
+    const int cur_wm = static_cast<int>(session_->work_mode());
+    const std::uint64_t wm_rej = session_->work_mode_rejection_count();
+    const std::uint64_t wm_ack_rev = session_->work_mode_ack_revision();
+    const bool clip_negotiated = session_->clipboard_sync_negotiated();
+    const std::uint64_t color_rev = session_->color_profile_revision();
+    if (color_rev != last_color_profile_rev_) {
+      last_color_profile_rev_ = color_rev;
+      const auto ack = session_->color_profile();
+      const int ack_mode = static_cast<int>(ack.color_mode);
+      const int ack_dr = static_cast<int>(ack.dynamic_range_mode);
+      const bool fallback_8bit =
+          ((ack.flags & deskmate::protocol::kColorProfileFlagFallback8Bit) != 0) ||
+          runtime_main10_fallback_.load(std::memory_order_acquire);
+      active_color_profile_.store(ack_mode, std::memory_order_release);
+      active_dynamic_range_.store(ack_dr, std::memory_order_release);
+      hdr_fallback_8bit_.store(fallback_8bit, std::memory_order_release);
+      const bool open_is_10bit =
+          decoder_open_profile_.has_value() &&
+          decoder_open_profile_->pixel_format ==
+              deskmate::protocol::PixelFormat::P010;
+      const int effective_ack_dr = open_is_10bit ? ack_dr : 0;
+      if (decoder_ != nullptr &&
+          (decoder_open_color_mode_ != ack_mode ||
+           decoder_open_dynamic_range_ != effective_ack_dr)) {
+        decoder_dirty_.store(true, std::memory_order_release);
+      }
+    }
+
+    const auto lan_st = lan_session.stats();
+    const bool terminal = session_->is_terminal();
+    const std::string dec_error =
+        decoder_ != nullptr ? decoder_->last_error() : std::string{};
+    {
+      std::lock_guard lock(mutex_);
+      work_mode_ = cur_wm;
+      work_mode_rejection_count_ = wm_rej;
+      work_mode_ack_revision_ = wm_ack_rev;
+      host_capabilities_ = host_caps;
+      clipboard_sync_negotiated_ = clip_negotiated;
+      if (target_info.has_value()) {
+        tablet_target_info_ = *target_info;
+      }
+      active_transport_ = lan_st.udp_active ? "lan_udp" : "lan_tcp";
+      lan_ip_ = lan_st.host_ip;
+      lan_host_name_ = lan_st.host_name;
+      lan_fingerprint_ = lan_st.host_fingerprint;
+      lan_rtt_ms_ = lan_st.rtt_us > 0
+                        ? static_cast<double>(lan_st.rtt_us) / 1000.0
+                        : (rtt_i64 >= 0 ? static_cast<double>(rtt_i64) / 1000.0
+                                        : -1.0);
+      lan_loss_pct_ = static_cast<double>(lan_st.loss_ppm) / 10000.0;
+      lan_fec_recovered_ = lan_st.fec_recovered_frames;
+      lan_unrecoverable_ = lan_st.unrecoverable_frames;
+      lan_bitrate_kbps_ = lan_st.rx_bitrate_kbps;
+      if (terminal || current_state != last_state || !dec_error.empty()) {
+        last_state = current_state;
+        state_ = std::string(
+            deskmate::protocol::session_state_name(current_state));
+        if (session_->failure().has_value()) {
+          failure_ = std::string(deskmate::protocol::session_failure_name(
+              *session_->failure()));
+        }
+        if (!dec_error.empty()) {
+          last_error_ = dec_error;
+        } else if (current_state ==
+                   deskmate::protocol::SessionState::Streaming) {
+          last_error_.clear();
+        }
+      }
+    }
+    if (terminal) {
+      break;
+    }
+  }
+
+  if (decoder_ != nullptr) {
+    decoder_->close();
+    decoder_.reset();
+    decoder_open_profile_.reset();
+  }
+  if (audio_player_ != nullptr) {
+    audio_player_->close();
+    audio_player_->reset_buffer();
+  }
+  last_audio_frame_at_ = {};
+  surface_attached_.store(false, std::memory_order_release);
+  session_.reset();
+  lan_session.disconnect();
+  clear_lan_ptr();
+  if (local_wake_fd >= 0) {
+    wake_fd_.store(-1, std::memory_order_release);
+    ::close(local_wake_fd);
+  }
+  {
+    std::lock_guard lock(mutex_);
+    if (!running_.load(std::memory_order_acquire)) {
+      if (state_ == "streaming" || state_ == "connecting" ||
+          state_ == "starting") {
+        state_ = "disconnected";
+      }
+      audio_active_ = false;
+    }
+  }
+  lan_running_.store(false, std::memory_order_release);
+}
+
 ClientEngine::Snapshot ClientEngine::snapshot() const {
   Snapshot copy;
   std::shared_ptr<VideoDecoder::Counters> counters;
@@ -2211,6 +2915,16 @@ ClientEngine::Snapshot ClientEngine::snapshot() const {
             host_capabilities_.trackpad_backend));
     copy.input_capabilities = host_capabilities_.input_capabilities;
     copy.audio_active = audio_active_;
+    copy.transport = active_transport_;
+    copy.lan_ip = lan_ip_;
+    copy.lan_host_name = lan_host_name_;
+    copy.lan_fingerprint = lan_fingerprint_;
+    copy.lan_rtt_ms = lan_rtt_ms_;
+    copy.lan_loss_pct = lan_loss_pct_;
+    copy.lan_fec_recovered = lan_fec_recovered_;
+    copy.lan_unrecoverable = lan_unrecoverable_;
+    copy.lan_bitrate_kbps = lan_bitrate_kbps_;
+    copy.lan_error = lan_error_;
     counters = decoder_counters_;
   }
   {
