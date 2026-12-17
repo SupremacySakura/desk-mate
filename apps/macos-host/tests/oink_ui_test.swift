@@ -1,0 +1,180 @@
+import Foundation
+
+private func expect(_ condition: @autoclosure () -> Bool, _ message: String, line: Int = #line) {
+    if !condition() {
+        FileHandle.standardError.write(Data("FAIL line \(line): \(message)\n".utf8))
+        exit(1)
+    }
+}
+
+@main
+struct OinkUITestRunner {
+    static func main() {
+        testAccentPresetsAndHexParsing()
+        testThemeStorePersistence()
+        testPerformanceRingBufferAndStability()
+        testSettingsSectionsAndSearch()
+        print("oink_ui_test: all assertions passed")
+    }
+
+    // MARK: - 1. Accent Presets & Custom Hex Parsing
+
+    static func testAccentPresetsAndHexParsing() {
+        let presets = OinkAccentPreset.builtInPresets
+        expect(presets.count == 6, "expected 6 built-in accent presets, got \(presets.count)")
+        expect(OinkAccentPreset.amber.hexString == "#F5B82E", "amber hex mismatch")
+        expect(OinkAccentPreset.pink.hexString == "#FF6B8E", "pink hex mismatch")
+        expect(OinkAccentPreset.blue.hexString == "#2E7BFF", "blue hex mismatch")
+        expect(OinkAccentPreset.teal.hexString == "#0D9488", "teal hex mismatch")
+        expect(OinkAccentPreset.violet.hexString == "#8B5CF6", "violet hex mismatch")
+        expect(OinkAccentPreset.orange.hexString == "#FF7A2F", "orange hex mismatch")
+
+        expect(OinkHexColor.normalize("#12abef") == "#12ABEF", "normalize with # failed")
+        expect(OinkHexColor.normalize("  ff6b8e ") == "#FF6B8E", "normalize without # failed")
+        expect(OinkHexColor.normalize("#FFF") == nil, "3-digit hex should be rejected")
+        expect(OinkHexColor.normalize("#GGGGGG") == nil, "invalid hex chars should be rejected")
+        expect(OinkHexColor.normalize("") == nil, "empty hex should be rejected")
+
+        // Contrast helper sanity: bright amber prefers dark ink, deep blue prefers white ink
+        expect(OinkHexColor.prefersDarkForeground(hex: "#F5B82E") == true, "amber should prefer dark text")
+        expect(OinkHexColor.prefersDarkForeground(hex: "#2E7BFF") == false, "blue should prefer light text")
+    }
+
+    // MARK: - 2. Theme Store Persistence
+
+    static func testThemeStorePersistence() {
+        let suiteName = "dev.deskmate.oink_ui_test.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            expect(false, "failed to create isolated UserDefaults suite")
+            return
+        }
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let store1 = OinkThemeStore(defaults: defaults)
+        expect(store1.appearanceMode == .system, "default appearance should be system")
+        expect(store1.accentPreset == .amber, "default accent should be amber")
+        expect(store1.activeAccentHex == "#F5B82E", "default active hex should be amber")
+        expect(store1.reduceMotion == false, "default reduceMotion should be false")
+        expect(store1.sidebarCollapsed == false, "default sidebarCollapsed should be false")
+
+        store1.appearanceMode = .dark
+        store1.reduceMotion = true
+        store1.sidebarCollapsed = true
+        expect(store1.setCustomAccentHex("33cc99") == true, "valid custom hex should succeed")
+        expect(store1.accentPreset == .custom, "preset should switch to custom")
+        expect(store1.activeAccentHex == "#33CC99", "custom hex should normalize")
+        expect(store1.setCustomAccentHex("not-a-color") == false, "invalid custom hex should fail")
+        expect(store1.activeAccentHex == "#33CC99", "invalid custom hex must not overwrite saved value")
+
+        // Reload from same UserDefaults suite and verify persistence
+        let store2 = OinkThemeStore(defaults: defaults)
+        expect(store2.appearanceMode == .dark, "persisted appearanceMode mismatch")
+        expect(store2.accentPreset == .custom, "persisted accentPreset mismatch")
+        expect(store2.customAccentHex == "#33CC99", "persisted customAccentHex mismatch")
+        expect(store2.activeAccentHex == "#33CC99", "persisted activeAccentHex mismatch")
+        expect(store2.reduceMotion == true, "persisted reduceMotion mismatch")
+        expect(store2.sidebarCollapsed == true, "persisted sidebarCollapsed mismatch")
+    }
+
+    // MARK: - 3. 60-Second Ring Buffer & Stability Evaluation
+
+    static func testPerformanceRingBufferAndStability() {
+        var buffer = PerformanceSampleRingBuffer(capacity: 60)
+        expect(buffer.stabilityLevel == .offline, "empty buffer should be offline")
+
+        // Push 75 samples -> FIFO capacity strictly capped at 60
+        for i in 1...75 {
+            buffer.append(PerformanceSample(
+                timestamp: Double(i),
+                fps: Double(i),
+                rttMs: 3.5,
+                bitrateMbps: 24.0,
+                lossPercent: 0.1,
+                fecRecovered: UInt64(i),
+                transportLabel: "LAN UDP+FEC",
+                connected: true
+            ))
+        }
+        expect(buffer.samples.count == 60, "ring buffer must cap at 60 samples, got \(buffer.samples.count)")
+        expect(buffer.samples.first?.timestamp == 16.0, "oldest sample after 75 pushes should be t=16")
+        expect(buffer.latest?.timestamp == 75.0, "latest sample should be t=75")
+        expect(buffer.stabilityLevel == .excellent, "fps=75, rtt=3.5ms, loss=0.1% should be excellent")
+
+        // Good state: 45 fps, 16 ms, 0.8% loss
+        var goodBuf = PerformanceSampleRingBuffer(capacity: 60)
+        goodBuf.append(PerformanceSample(
+            timestamp: 1,
+            fps: 45,
+            rttMs: 16.0,
+            bitrateMbps: 18.0,
+            lossPercent: 0.8,
+            fecRecovered: 2,
+            transportLabel: "LAN UDP+FEC",
+            connected: true
+        ))
+        expect(goodBuf.stabilityLevel == .good, "fps=45, rtt=16ms, loss=0.8% should be good")
+
+        // Fluctuating state: high loss or high RTT or low FPS
+        var fluctBuf = PerformanceSampleRingBuffer(capacity: 60)
+        fluctBuf.append(PerformanceSample(
+            timestamp: 1,
+            fps: 60,
+            rttMs: 42.0,
+            bitrateMbps: 10.0,
+            lossPercent: 3.2,
+            fecRecovered: 14,
+            transportLabel: "LAN UDP+FEC",
+            connected: true
+        ))
+        expect(fluctBuf.stabilityLevel == .fluctuating, "rtt=42ms, loss=3.2% should be fluctuating")
+
+        // Offline state when disconnected
+        fluctBuf.append(PerformanceSample(
+            timestamp: 2,
+            fps: 0,
+            rttMs: 0,
+            bitrateMbps: 0,
+            lossPercent: 0,
+            fecRecovered: 0,
+            transportLabel: "离线",
+            connected: false
+        ))
+        expect(fluctBuf.stabilityLevel == .offline, "disconnected latest sample should be offline")
+    }
+
+    // MARK: - 4. 10 Settings Categories (<= 3 Chars) & Search Filtering
+
+    static func testSettingsSectionsAndSearch() {
+        let all = OinkSettingsSection.allCases
+        expect(all.count == 10, "expected exactly 10 settings categories, got \(all.count)")
+
+        let expectedTitles = ["通用", "外观", "连接", "布局", "显示", "触控", "剪贴板", "音频", "诊断", "系统"]
+        expect(all.map(\.rawValue) == expectedTitles, "settings category titles/order mismatch")
+
+        for section in all {
+            expect(section.rawValue.count >= 2 && section.rawValue.count <= 3,
+                   "category '\(section.rawValue)' must be 2–3 chars")
+            expect(!section.symbolName.isEmpty, "category '\(section.rawValue)' missing SF Symbol")
+        }
+
+        // Empty query returns all 10
+        expect(OinkSettingsSection.filtered(by: "").count == 10, "empty search should return all 10")
+        expect(OinkSettingsSection.filtered(by: "   ").count == 10, "whitespace search should return all 10")
+
+        // Keyword searches
+        let hdrMatches = OinkSettingsSection.filtered(by: "HDR")
+        expect(hdrMatches.contains(.display), "'HDR' should match 显示")
+
+        let portMatches = OinkSettingsSection.filtered(by: "19820")
+        expect(portMatches == [.network], "'19820' should match 连接")
+
+        let themeMatches = OinkSettingsSection.filtered(by: "主题色")
+        expect(themeMatches == [.appearance], "'主题色' should match 外观")
+
+        let perfMatches = OinkSettingsSection.filtered(by: "性能窗")
+        expect(perfMatches == [.diagnostics], "'性能窗' should match 诊断")
+
+        let noMatches = OinkSettingsSection.filtered(by: "不存在的关键词xyz")
+        expect(noMatches.isEmpty, "unknown keyword should return empty array")
+    }
+}

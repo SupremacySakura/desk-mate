@@ -2,145 +2,190 @@ import AppKit
 import SwiftUI
 
 extension HostWindow {
-    // MARK: - Diagnostics Section (inside Settings -> 诊断)
+    // MARK: - 9. 诊断（大众视图 + 完整复制分层）
+
+    private var primaryDiagnosticSession: ActiveDisplaySessionState? {
+        if let lid = state.selectedLinkID, let match = state.activeSessions.first(where: { $0.linkID == lid }) {
+            return match
+        }
+        return state.activeSessions.first
+    }
+
+    private var consumerStabilityLevel: PerformanceStabilityLevel {
+        guard let session = primaryDiagnosticSession, session.linked else {
+            return .offline
+        }
+        let sample = PerformanceSample(
+            timestamp: 0,
+            fps: Double(session.liveFps),
+            rttMs: session.lanRttMs,
+            bitrateMbps: session.liveBitrateMbps,
+            lossPercent: session.lanLossPercent,
+            fecRecovered: session.lanFecRecovered,
+            transportLabel: session.transportLabel,
+            connected: session.linked
+        )
+        return PerformanceSampleRingBuffer.evaluateStability(samples: [sample])
+    }
 
     var diagnosticsContent: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack(alignment: .center, spacing: 10) {
-                Text("实时查看 USB AOA 链路、编码器协商与触控注入快照。")
-                    .font(.system(size: 12))
-                    .foregroundStyle(StudioPalette.inkSecondary)
+        let session = primaryDiagnosticSession
+        let level = consumerStabilityLevel
+        let tone: StudioTone = {
+            switch level {
+            case .excellent: return .positive
+            case .good: return .accent
+            case .fluctuating: return .warning
+            case .offline: return .neutral
+            }
+        }()
 
-                Spacer(minLength: 10)
+        let connectionTitle: String = {
+            guard let session else { return "未连接" }
+            return session.isLan ? "局域网无线" : "有线 USB 直连"
+        }()
+        let connectionSub: String = {
+            guard let session else { return "插入数据线或扫码配对" }
+            return session.isLan ? "UDP + RS-FEC" : "AOA 低延迟通道"
+        }()
 
-                if state.canRetry {
-                    Button("重新建立连接") { retry() }
-                        .buttonStyle(StudioSecondaryButtonStyle())
+        let smoothnessTitle: String = {
+            guard let session, session.streaming else { return "--" }
+            return "\(session.liveFps) FPS"
+        }()
+        let smoothnessSub: String = {
+            guard let session, session.streaming else { return "等待推流" }
+            if session.liveFps >= 55 { return "流畅稳定" }
+            if session.liveFps >= 30 { return "基本流畅" }
+            return "帧率偏低"
+        }()
+
+        let latencyTitle: String = {
+            guard let session, session.linked else { return "--" }
+            if !session.isLan { return "< 2 ms" }
+            return session.lanRttMs > 0.05 ? String(format: "%.1f ms", session.lanRttMs) : "测量中"
+        }()
+        let latencySub: String = {
+            guard let session, session.linked else { return "无活动链路" }
+            if !session.isLan || session.lanRttMs <= 12.0 { return "跟手顺滑" }
+            if session.lanRttMs <= 30.0 { return "响应正常" }
+            return "略有延迟"
+        }()
+
+        let stabilityTitle: String = {
+            guard let session, session.linked else { return "--" }
+            if !session.isLan { return "100%" }
+            let ok = max(0.0, 100.0 - session.lanLossPercent)
+            return String(format: "%.1f%%", ok)
+        }()
+        let stabilitySub: String = {
+            guard let session, session.linked else { return "待建立连接" }
+            if !session.isLan { return "物理线路零丢包" }
+            if session.lanFecRecovered > 0 { return "纠错恢复 \(session.lanFecRecovered) 次" }
+            return session.lanLossPercent <= 0.5 ? "传输平稳" : "无线环境有干扰"
+        }()
+
+        return VStack(spacing: 0) {
+            // Plain-language conclusion header
+            HStack(spacing: 10) {
+                Circle()
+                    .fill(tone.dot)
+                    .frame(width: 8, height: 8)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(level.consumerHeadline)
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(StudioPalette.text)
+                    Text(session.map { "\($0.deviceName) · \($0.effectiveColorSpaceLabel)" } ?? "连接设备后自动检测链路健康度")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(StudioPalette.text3)
+                        .lineLimit(1)
                 }
 
-                Button(model.copiedFaultSummary ? "已复制摘要" : "复制诊断摘要") {
-                    copyText(diagnosticSummaryText)
-                    model.copiedFaultSummary = true
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) {
-                        model.copiedFaultSummary = false
-                    }
-                }
-                .buttonStyle(StudioSecondaryButtonStyle())
+                Spacer(minLength: 8)
 
-                Button(model.copiedDiagnostics ? "已复制到剪贴板" : "复制全部日志") {
+                StudioStatusBadge(text: level.rawValue, tone: tone)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12.5)
+
+            Rectangle()
+                .fill(StudioPalette.line)
+                .frame(height: 1.0)
+                .padding(.leading, 16)
+
+            // 4 consumer metric cards (2x2 grid)
+            LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
+                consumerMetricCard(title: "连接方式", value: connectionTitle, subtitle: connectionSub, icon: "cable.connector")
+                consumerMetricCard(title: "画面流畅度", value: smoothnessTitle, subtitle: smoothnessSub, icon: "sparkles.tv")
+                consumerMetricCard(title: "操作延迟", value: latencyTitle, subtitle: latencySub, icon: "bolt")
+                consumerMetricCard(title: "传输稳定度", value: stabilityTitle, subtitle: stabilitySub, icon: "shield.checkered")
+            }
+            .padding(14)
+
+            Rectangle()
+                .fill(StudioPalette.line)
+                .frame(height: 1.0)
+                .padding(.leading, 16)
+
+            // Action row: Copy full diagnostics + Pop out independent performance panel
+            HStack(spacing: 10) {
+                Button(model.copiedDiagnostics ? "已复制完整诊断信息" : "复制完整诊断信息") {
                     copy()
                     model.copiedDiagnostics = true
                     DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) {
                         model.copiedDiagnostics = false
                     }
                 }
+                .buttonStyle(StudioSecondaryButtonStyle())
+
+                Button(state.performanceMonitorVisible ? "隐藏独立性能窗" : "弹出独立性能窗") {
+                    togglePerformanceMonitor()
+                }
                 .buttonStyle(StudioPrimaryButtonStyle())
-            }
 
-            if !state.activeSessions.isEmpty {
-                HStack(spacing: 12) {
-                    Text("生效色彩与动态范围")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(StudioPalette.ink)
-                    Text(state.activeSessions.map { "\($0.deviceName)：\($0.effectiveColorSpaceLabel)" }.joined(separator: "  ·  "))
-                        .font(.system(size: 12))
-                        .foregroundStyle(StudioPalette.inkSecondary)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                    Spacer(minLength: 8)
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 9)
-                .background(
-                    RoundedRectangle(cornerRadius: StudioPalette.cardRadius, style: .continuous)
-                        .fill(StudioPalette.cardSurface)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: StudioPalette.cardRadius, style: .continuous)
-                        .stroke(StudioPalette.hairline, lineWidth: 1.0)
-                )
+                Spacer(minLength: 0)
             }
-
-            if state.faultKind != "none" && !state.faultTitle.isEmpty {
-                HStack(spacing: 12) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(state.faultTitle)
-                            .font(.system(size: 12.5, weight: .semibold))
-                            .foregroundStyle(StudioPalette.ink)
-                        Text(state.faultMessage)
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(StudioPalette.inkSecondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    Spacer(minLength: 8)
-                    if state.faultAction == "copy_stop_command" && !state.faultStopCommand.isEmpty {
-                        Button(model.copiedFaultStopCommand ? "已复制命令" : "复制停服命令") {
-                            copyText(state.faultStopCommand)
-                            model.copiedFaultStopCommand = true
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) {
-                                model.copiedFaultStopCommand = false
-                            }
-                        }
-                        .buttonStyle(StudioSecondaryButtonStyle())
-                        .fixedSize()
-                    }
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
-                .background(
-                    RoundedRectangle(cornerRadius: StudioPalette.cardRadius, style: .continuous)
-                        .fill(state.faultIsWarning ? StudioPalette.warningWash : StudioPalette.cardSurface)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: StudioPalette.cardRadius, style: .continuous)
-                        .stroke(state.faultIsWarning ? Color.clear : StudioPalette.hairline, lineWidth: 1.0)
-                )
-            }
-
-            ScrollView(.vertical, showsIndicators: true) {
-                Text(diagnosticText)
-                    .font(.system(size: 11.5, design: .monospaced))
-                    .foregroundStyle(StudioPalette.inkSecondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(16)
-                    .textSelection(.enabled)
-            }
-            .frame(minHeight: 300, maxHeight: 440)
-            .background(StudioPalette.cardSurface)
-            .clipShape(RoundedRectangle(cornerRadius: StudioPalette.cardRadius, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: StudioPalette.cardRadius, style: .continuous)
-                    .stroke(StudioPalette.hairline, lineWidth: 1.0)
-            )
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
         }
+        .background(StudioPalette.card)
+        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .stroke(StudioPalette.line, lineWidth: 1.0)
+        )
     }
 
-    private var diagnosticSummaryText: String {
-        let trimmed = state.faultSummary.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmed.isEmpty {
-            return trimmed
-        }
-        return diagnosticText
-    }
+    private func consumerMetricCard(title: String, value: String, subtitle: String, icon: String) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 5) {
+                Image(systemName: icon)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(theme.accentDeepColor)
+                Text(title)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(StudioPalette.text3)
+            }
 
-    private var diagnosticText: String {
-        if !state.diagnostic.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return state.diagnostic
+            Text(value)
+                .font(.system(size: 16, weight: .bold, design: .monospaced))
+                .monospacedDigit()
+                .foregroundStyle(StudioPalette.text)
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
+
+            Text(subtitle)
+                .font(.system(size: 11))
+                .foregroundStyle(StudioPalette.text2)
+                .lineLimit(1)
         }
-        return """
-        state: \(state.badge)
-        service_running: \(state.serviceRunning) (auto_start=\(state.autoStartService), launch_at_login=\(state.launchAtLogin))
-        linked: \(state.linked)
-        device: \(state.connectedDeviceName ?? "none")
-        paired_devices: \(state.pairedDevices.count)
-        source: \(state.source)
-        auto_virtual_display: \(state.autoVirtualDisplay)
-        window_snapback: \(state.windowSnapbackEnabled)
-        position: \(state.position.shortLabel)
-        video: \(state.video) (enabled=\(state.videoEnabled))
-        input: \(state.input) (enabled=\(state.inputEnabled), mode=\(state.touchInputMode.displayName), multiFinger=\(state.multiFingerGestureMode.rawValue), backend=\(state.touchCapability.activeBackendLabel), events=\(state.inputEventCount))
-        permissions: screen=\(state.screenPermission), accessibility=\(state.inputPermission)
-        stream: \(state.streamSummary.isEmpty ? "none" : state.streamSummary)
-        """
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 13)
+        .padding(.vertical, 11)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(StudioPalette.well)
+        )
     }
 }

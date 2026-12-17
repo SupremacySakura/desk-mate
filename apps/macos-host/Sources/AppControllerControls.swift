@@ -367,6 +367,60 @@ extension AppController {
         syncWindow()
     }
 
+    func setPointerSpeedGain(_ gain: Double) {
+        let clamped = max(0.5, min(2.0, (gain * 20.0).rounded() / 20.0))
+        guard abs(pointerSpeedGain - clamped) > 0.001 else { return }
+        pointerSpeedGain = clamped
+        UserDefaults.standard.set(clamped, forKey: Self.pointerSpeedGainPreference)
+        syncWindow()
+    }
+
+    func togglePerformanceMonitor() {
+        performanceMonitorController?.toggle()
+        syncWindow()
+    }
+
+    func currentPerformanceSample() -> (PerformanceSample, String) {
+        let sorted = channels.values.sorted { $0.linkID < $1.linkID }
+        let target = (selectedLinkID.flatMap { channels[$0] }) ?? sorted.first ?? dryRunChannel
+        guard let target else {
+            return (
+                PerformanceSample(
+                    timestamp: ProcessInfo.processInfo.systemUptime,
+                    fps: 0,
+                    rttMs: 0,
+                    bitrateMbps: 0,
+                    lossPercent: 0,
+                    fecRecovered: 0,
+                    transportLabel: "离线",
+                    connected: false
+                ),
+                "未连接设备"
+            )
+        }
+        let snap = target.lastBridgeLinkSnapshot
+        let isLan = snap?.isLan ?? false
+        let transport = isLan ? (snap?.transport ?? "LAN UDP+FEC") : "USB"
+        let rttMs = isLan ? (Double(snap?.lanRttUs ?? 0) / 1000.0) : 0.0
+        let lossPct = isLan ? (Double(snap?.lanLossPpm ?? 0) / 10000.0) : 0.0
+        let fecRec = UInt64(snap?.lanFecRecovered ?? 0)
+        let connected = (target.bridgeState != "idle" && target.bridgeState != "stopped") || (target.capture != nil)
+        let name = target.deviceName.isEmpty ? "桌伴副屏设备" : target.deviceName
+        return (
+            PerformanceSample(
+                timestamp: ProcessInfo.processInfo.systemUptime,
+                fps: Double(target.liveFps),
+                rttMs: rttMs,
+                bitrateMbps: target.liveBitrateMbps,
+                lossPercent: lossPct,
+                fecRecovered: fecRec,
+                transportLabel: transport,
+                connected: connected
+            ),
+            name
+        )
+    }
+
     func openTrackpadSettings() {
         if let url = URL(string: "x-apple.systempreferences:com.apple.Trackpad-Settings.extension") {
             NSWorkspace.shared.open(url)
