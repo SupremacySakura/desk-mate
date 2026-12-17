@@ -86,6 +86,8 @@ class HostController {
   void set_link_scale_percent(std::uint64_t link_id, int scale_percent);
   void set_link_mirror_source(std::uint64_t link_id,
                               const std::string& monitor_device_name);
+  void set_link_quality_preset(std::uint64_t link_id,
+                               deskmate::protocol::StreamQualityPreset preset);
   void apply_display_layout(const std::vector<MonitorPlacement>& placements);
   void refresh_displays();
   void disconnect_link(std::uint64_t link_id);
@@ -124,6 +126,13 @@ class HostController {
   void install_available_update();
   void set_auto_check_updates(bool enabled);
   void set_update_mirror_prefix(const std::string& prefix);
+  void set_ui_theme_mode(const std::string& mode);
+  void set_ui_accent_preset(const std::string& preset);
+  void set_ui_accent_custom_hex(const std::string& hex);
+  void set_ui_reduce_motion(bool enabled);
+  void set_ui_sidebar_collapsed(bool collapsed);
+  void set_perf_window_pinned(bool pinned);
+  void set_perf_window_compact(bool compact);
   void cleanup_legacy_update_files();
 
   void dismiss_uipi_prompt();
@@ -150,6 +159,7 @@ class HostController {
     DisplayScalePreset scale_preset{DisplayScalePreset::Standard};
     int scale_percent{0};
     std::string mirror_source_device_name;
+    std::optional<deskmate::protocol::StreamQualityPreset> quality_override;
 
     std::shared_ptr<LinkSession> session;
     mutable std::mutex capture_mutex;
@@ -348,6 +358,13 @@ class HostController {
   int default_virtual_scale_percent_{0};
   bool auto_start_service_{true};
   std::atomic<bool> auto_connect_on_plug_{true};
+  std::string ui_theme_mode_{"system"};
+  std::string ui_accent_preset_{"amber"};
+  std::string ui_accent_custom_hex_{"#F5B82E"};
+  bool ui_reduce_motion_{false};
+  bool ui_sidebar_collapsed_{false};
+  bool perf_window_pinned_{true};
+  bool perf_window_compact_{false};
   std::uintptr_t selected_monitor_{0};
   std::uint64_t selected_link_id_{0};
   std::uint64_t next_link_id_{1};

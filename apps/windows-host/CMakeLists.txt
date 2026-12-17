@@ -12,6 +12,8 @@ add_library(deskmate_windows_link STATIC
     src/libusb_aoa.cpp
     src/libusb_transport.cpp
     src/multi_finger_gesture.cpp
+    src/qr_encoder.cpp
+    src/studio_ui_model.cpp
     src/usb_onboarding.cpp
     src/virtual_display.cpp
 )
@@ -82,6 +84,8 @@ if(WIN32)
         src/studio_ui_devices.cpp
         src/studio_ui_settings.cpp
         src/studio_ui_popover.cpp
+        src/studio_ui_popup_menu.cpp
+        src/studio_ui_perf.cpp
         src/updater.cpp
         resources/DeskMateHost.rc
     )

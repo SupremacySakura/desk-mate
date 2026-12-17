@@ -55,6 +55,8 @@ build "$BUILD/windows-contract-tests" \
   "$ROOT/apps/windows-host/src/display_topology.cpp" \
   "$ROOT/apps/windows-host/src/host_state.cpp" \
   "$ROOT/apps/windows-host/src/multi_finger_gesture.cpp" \
+  "$ROOT/apps/windows-host/src/qr_encoder.cpp" \
+  "$ROOT/apps/windows-host/src/studio_ui_model.cpp" \
   "$ROOT/apps/windows-host/src/input_injector.cpp" \
   "$ROOT/apps/windows-host/src/touchbar_coordinator.cpp" \
   "$ROOT/apps/windows-host/src/trackpad_engine.cpp" \
@@ -86,6 +88,8 @@ build "$BUILD/windows-host-smoke" \
   "$ROOT/apps/windows-host/src/host_state.cpp" \
   "$ROOT/apps/windows-host/src/lan_link_transport.cpp" \
   "$ROOT/apps/windows-host/src/multi_finger_gesture.cpp" \
+  "$ROOT/apps/windows-host/src/qr_encoder.cpp" \
+  "$ROOT/apps/windows-host/src/studio_ui_model.cpp" \
   "$ROOT/apps/windows-host/src/input_injector.cpp" \
   "$ROOT/apps/windows-host/src/touchbar_coordinator.cpp" \
   "$ROOT/apps/windows-host/src/trackpad_engine.cpp" \

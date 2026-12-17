@@ -1,5 +1,6 @@
 #include "deskmate/windows/host_state.hpp"
 #include "deskmate/windows/capture_encoder.hpp"
+#include "deskmate/windows/studio_ui_model.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -603,6 +604,21 @@ bool SettingsStore::load() {
       prefs_.lan_transport_preference = pref;
     }
   }
+  prefs_.ui_theme_mode = normalize_theme_mode(
+      root.get_string("ui_theme_mode", prefs_.ui_theme_mode));
+  prefs_.ui_accent_preset = normalize_accent_preset(
+      root.get_string("ui_accent_preset", prefs_.ui_accent_preset));
+  prefs_.ui_accent_custom_hex = normalize_hex_color(
+      root.get_string("ui_accent_custom_hex", prefs_.ui_accent_custom_hex),
+      "#F5B82E");
+  prefs_.ui_reduce_motion =
+      root.get_bool("ui_reduce_motion", prefs_.ui_reduce_motion);
+  prefs_.ui_sidebar_collapsed =
+      root.get_bool("ui_sidebar_collapsed", prefs_.ui_sidebar_collapsed);
+  prefs_.perf_window_pinned =
+      root.get_bool("perf_window_pinned", prefs_.perf_window_pinned);
+  prefs_.perf_window_compact =
+      root.get_bool("perf_window_compact", prefs_.perf_window_compact);
   prefs_.audio_mute_host = root.get_bool("audio_mute_host", false);
   prefs_.audio_target_device_ids.clear();
   if (const auto* audio_arr = root.find("audio_target_device_ids");
@@ -715,6 +731,21 @@ bool SettingsStore::save() const {
   out << "  \"lan_tcp_port\": " << prefs_.lan_tcp_port << ",\n";
   out << "  \"lan_transport_preference\": \""
       << json_escape(prefs_.lan_transport_preference) << "\",\n";
+  out << "  \"ui_theme_mode\": \""
+      << json_escape(normalize_theme_mode(prefs_.ui_theme_mode)) << "\",\n";
+  out << "  \"ui_accent_preset\": \""
+      << json_escape(normalize_accent_preset(prefs_.ui_accent_preset)) << "\",\n";
+  out << "  \"ui_accent_custom_hex\": \""
+      << json_escape(normalize_hex_color(prefs_.ui_accent_custom_hex, "#F5B82E"))
+      << "\",\n";
+  out << "  \"ui_reduce_motion\": "
+      << (prefs_.ui_reduce_motion ? "true" : "false") << ",\n";
+  out << "  \"ui_sidebar_collapsed\": "
+      << (prefs_.ui_sidebar_collapsed ? "true" : "false") << ",\n";
+  out << "  \"perf_window_pinned\": "
+      << (prefs_.perf_window_pinned ? "true" : "false") << ",\n";
+  out << "  \"perf_window_compact\": "
+      << (prefs_.perf_window_compact ? "true" : "false") << ",\n";
   out << "  \"audio_mute_host\": "
       << (prefs_.audio_mute_host ? "true" : "false") << ",\n";
   out << "  \"audio_target_device_ids\": [";

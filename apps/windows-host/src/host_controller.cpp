@@ -1,5 +1,6 @@
 #include "deskmate/windows/host_controller.hpp"
 #include "deskmate/windows/host_session.hpp"
+#include "deskmate/windows/studio_ui_model.hpp"
 
 #include "deskmate/platform/connection_diagnostics.hpp"
 
@@ -94,6 +95,13 @@ HostController::HostController(HostOptions options, std::string settings_path)
   lan_service_enabled_ = prefs.lan_service_enabled;
   lan_tcp_port_ = prefs.lan_tcp_port;
   lan_transport_preference_ = prefs.lan_transport_preference;
+  ui_theme_mode_ = normalize_theme_mode(prefs.ui_theme_mode);
+  ui_accent_preset_ = normalize_accent_preset(prefs.ui_accent_preset);
+  ui_accent_custom_hex_ = normalize_hex_color(prefs.ui_accent_custom_hex, "#F5B82E");
+  ui_reduce_motion_ = prefs.ui_reduce_motion;
+  ui_sidebar_collapsed_ = prefs.ui_sidebar_collapsed;
+  perf_window_pinned_ = prefs.perf_window_pinned;
+  perf_window_compact_ = prefs.perf_window_compact;
   updater_.set_preferences(prefs.auto_check_updates, prefs.update_mirror_prefix);
   window_snapback_enabled_ = prefs.window_snapback_enabled;
   window_snapback_.set_storage_path(
@@ -577,6 +585,13 @@ HostUiState HostController::snapshot_ui_state() {
   view.auto_start_service = auto_start_service_;
   view.auto_connect_on_plug =
       auto_connect_on_plug_.load(std::memory_order_acquire);
+  view.ui_theme_mode = ui_theme_mode_;
+  view.ui_accent_preset = ui_accent_preset_;
+  view.ui_accent_custom_hex = ui_accent_custom_hex_;
+  view.ui_reduce_motion = ui_reduce_motion_;
+  view.ui_sidebar_collapsed = ui_sidebar_collapsed_;
+  view.perf_window_pinned = perf_window_pinned_;
+  view.perf_window_compact = perf_window_compact_;
   view.launch_at_login = startup_status_.launch_at_login_enabled;
   view.startup_summary = startup_status_.status_description;
   view.startup_error = startup_status_.error_message;
@@ -849,7 +864,7 @@ HostUiState HostController::snapshot_ui_state() {
     sv.scale_percent = ch->scale_percent;
     sv.mirror_source_device_name = ch->mirror_source_device_name;
     const auto sq = ch->session->stream_quality();
-    sv.quality_preset = sq.preset;
+    sv.quality_preset = ch->quality_override.value_or(sq.preset);
     sv.max_bitrate_mbps = sq.max_bitrate_mbps;
     sv.effective_color_space_label = ch->effective_color_space_label;
     sv.pixel_format_label =

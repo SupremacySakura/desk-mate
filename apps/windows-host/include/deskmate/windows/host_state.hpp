@@ -81,6 +81,13 @@ struct HostPreferences {
   bool lan_service_enabled{true};
   std::uint16_t lan_tcp_port{deskmate::lan::kDefaultLanControlPort};
   std::string lan_transport_preference{"usb_first"};
+  std::string ui_theme_mode{"system"};
+  std::string ui_accent_preset{"amber"};
+  std::string ui_accent_custom_hex{"#F5B82E"};
+  bool ui_reduce_motion{false};
+  bool ui_sidebar_collapsed{false};
+  bool perf_window_pinned{true};
+  bool perf_window_compact{false};
   std::vector<PairedDevice> paired_devices;
 };
 
@@ -480,6 +487,13 @@ struct HostUiState {
   std::string lan_mdns_status;
   std::string lan_error;
   std::string lan_firewall_hint;
+  std::string ui_theme_mode{"system"};
+  std::string ui_accent_preset{"amber"};
+  std::string ui_accent_custom_hex{"#F5B82E"};
+  bool ui_reduce_motion{false};
+  bool ui_sidebar_collapsed{false};
+  bool perf_window_pinned{true};
+  bool perf_window_compact{false};
   std::string diagnostic;
   std::vector<std::string> recent_logs;
 };
