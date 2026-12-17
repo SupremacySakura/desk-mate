@@ -5,7 +5,15 @@ import {
   REDUCE_MOTION_STORAGE_KEY,
   uiSpringAnimateParam
 } from '../deskmate/Motion';
-import { USER_REDUCE_MOTION_STORAGE_KEY } from '../deskmate/ThemeTokens';
+import {
+  ACCENT_PRESET_STORAGE_KEY,
+  APPEARANCE_MODE_STORAGE_KEY,
+  CUSTOM_ACCENT_HEX_STORAGE_KEY,
+  OinkPalette,
+  resolveOinkPalette,
+  SYSTEM_DARK_MODE_STORAGE_KEY,
+  USER_REDUCE_MOTION_STORAGE_KEY
+} from '../deskmate/ThemeTokens';
 import {
   buildLaptopKeyboardRows,
   HID_FLAG_CONSUMER_PAGE,
@@ -1135,6 +1143,10 @@ export struct KeyboardTrackpadView {
   @Prop @Watch('onDismissModalTokenChanged') dismissModalToken: number = 0;
   @StorageProp(REDUCE_MOTION_STORAGE_KEY) private reduceMotion: boolean = false;
   @StorageProp(USER_REDUCE_MOTION_STORAGE_KEY) private userReduceMotion: boolean = false;
+  @StorageProp(APPEARANCE_MODE_STORAGE_KEY) private appearanceMode: string = 'system';
+  @StorageProp(SYSTEM_DARK_MODE_STORAGE_KEY) private systemDark: boolean = false;
+  @StorageProp(ACCENT_PRESET_STORAGE_KEY) private accentPreset: string = 'amber';
+  @StorageProp(CUSTOM_ACCENT_HEX_STORAGE_KEY) private customAccentHex: string = '#F5B82E';
 
   onReturnHome: () => void = () => {};
   onSwitchToDisplay: () => void = () => {};
@@ -1262,6 +1274,15 @@ export struct KeyboardTrackpadView {
     native.sendInput(TP_KIND_CANCEL, 0, TP_FLAG_SURFACE, 0, 0, 0, 0, 0);
   }
 
+  private theme(): OinkPalette {
+    return resolveOinkPalette(
+      this.appearanceMode,
+      this.systemDark,
+      this.accentPreset,
+      this.customAccentHex
+    );
+  }
+
   private effectiveReduceMotion(): boolean {
     return this.reduceMotion || this.userReduceMotion;
   }
@@ -1354,8 +1375,8 @@ export struct KeyboardTrackpadView {
         .padding({ left: this.isPhone ? 9 : 11, right: this.isPhone ? 9 : 11 })
         .fontSize(this.isPhone ? 10.5 : 11.5)
         .fontWeight(this.osLayout === 'macos' ? FontWeight.Medium : FontWeight.Normal)
-        .fontColor(this.osLayout === 'macos' ? $r('app.color.dm_ink') : $r('app.color.dm_ink_secondary'))
-        .backgroundColor(this.osLayout === 'macos' ? $r('app.color.dm_seg_thumb') : Color.Transparent)
+        .fontColor(this.osLayout === 'macos' ? this.theme().onInv : $r('app.color.dm_ink_secondary'))
+        .backgroundColor(this.osLayout === 'macos' ? this.theme().inv : Color.Transparent)
         .shadow(this.segThumbShadow(this.osLayout === 'macos'))
         .borderRadius(7)
         .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
@@ -1366,8 +1387,8 @@ export struct KeyboardTrackpadView {
         .padding({ left: this.isPhone ? 9 : 11, right: this.isPhone ? 9 : 11 })
         .fontSize(this.isPhone ? 10.5 : 11.5)
         .fontWeight(this.osLayout === 'windows' ? FontWeight.Medium : FontWeight.Normal)
-        .fontColor(this.osLayout === 'windows' ? $r('app.color.dm_ink') : $r('app.color.dm_ink_secondary'))
-        .backgroundColor(this.osLayout === 'windows' ? $r('app.color.dm_seg_thumb') : Color.Transparent)
+        .fontColor(this.osLayout === 'windows' ? this.theme().onInv : $r('app.color.dm_ink_secondary'))
+        .backgroundColor(this.osLayout === 'windows' ? this.theme().inv : Color.Transparent)
         .shadow(this.segThumbShadow(this.osLayout === 'windows'))
         .borderRadius(7)
         .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
@@ -1640,8 +1661,8 @@ export struct KeyboardTrackpadView {
             .padding({ left: this.isPhone ? 7.5 : 10, right: this.isPhone ? 7.5 : 10 })
             .fontSize(this.isPhone ? 10.5 : 11.5)
             .fontWeight(this.layoutMode === item.id ? FontWeight.Medium : FontWeight.Normal)
-            .fontColor(this.layoutMode === item.id ? $r('app.color.dm_ink') : $r('app.color.dm_ink_secondary'))
-            .backgroundColor(this.layoutMode === item.id ? $r('app.color.dm_seg_thumb') : Color.Transparent)
+            .fontColor(this.layoutMode === item.id ? this.theme().onInv : $r('app.color.dm_ink_secondary'))
+            .backgroundColor(this.layoutMode === item.id ? this.theme().inv : Color.Transparent)
             .shadow(this.segThumbShadow(this.layoutMode === item.id))
             .borderRadius(this.isPhone ? 7 : 8)
             .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })

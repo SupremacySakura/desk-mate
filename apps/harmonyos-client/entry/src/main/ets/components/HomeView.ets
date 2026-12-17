@@ -38,7 +38,7 @@ export interface ComputerCardModel {
   recentHost?: HostDeviceItem;
 }
 
-const EMPTY_COMPUTER_CARD: ComputerCardModel = {
+export const EMPTY_COMPUTER_CARD: ComputerCardModel = {
   id: '',
   name: '',
   os: 'desktop',
@@ -252,6 +252,8 @@ export struct HomeView {
   @Prop lanScanning: boolean = false;
   @Prop lanStatusNotice: string = '';
   @Prop @Watch('onCardInputsChanged') recentHosts: Array<HostDeviceItem> = [];
+  @Prop @Watch('onPendingPairTokenChanged') pendingPairToken: number = 0;
+  @Prop pendingPairCard: ComputerCardModel = EMPTY_COMPUTER_CARD;
 
   @StorageProp(APPEARANCE_MODE_STORAGE_KEY) private appearanceMode: string = 'system';
   @StorageProp(SYSTEM_DARK_MODE_STORAGE_KEY) private systemDark: boolean = false;
@@ -272,7 +274,7 @@ export struct HomeView {
 
   @State private pickerCard: ComputerCardModel | undefined = undefined;
 
-  onOpenDiagnostics: () => void = () => {};
+  onOpenDiagnostics: (card?: ComputerCardModel) => void = () => {};
   onScanLanQr: () => void = () => {};
   onOpenSettings: () => void = () => {};
   onRefreshAll: () => void = () => {};
@@ -290,6 +292,18 @@ export struct HomeView {
 
   private onCardInputsChanged(): void {
     this.syncCards();
+  }
+
+  private onPendingPairTokenChanged(): void {
+    if (this.pendingPairToken <= 0 || this.pendingPairCard.id.length === 0) {
+      return;
+    }
+    this.openAddSheet(
+      this.pendingPairCard.lanIp,
+      this.pendingPairCard.lanPort,
+      this.pendingPairCard.lanFingerprint,
+      this.pendingPairCard.name
+    );
   }
 
   private syncCards(): void {
@@ -772,8 +786,9 @@ export struct HomeView {
         }
 
         this.pickerOptionRow('查看连接状态', this.theme().text, () => {
+          const selectedCard: ComputerCardModel = card;
           this.pickerCard = undefined;
-          this.onOpenDiagnostics();
+          this.onOpenDiagnostics(selectedCard);
         })
 
         if (card.isActiveSession) {

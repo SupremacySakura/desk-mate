@@ -10,6 +10,7 @@ import {
   SYSTEM_DARK_MODE_STORAGE_KEY
 } from '../deskmate/ThemeTokens';
 import { DiagnosticRow } from '../deskmate/UiModels';
+import { ComputerCardModel, EMPTY_COMPUTER_CARD } from './HomeView';
 import { StudioGlyph } from './StudioGlyph';
 
 @Component
@@ -71,6 +72,9 @@ export struct DiagnosticsView {
   @Prop lanLossPct: number = 0;
   @Prop copiedSummary: boolean = false;
   @Prop rows: Array<DiagnosticRow> = [];
+  @Prop hasInspectedCard: boolean = false;
+  @Prop inspectedCard: ComputerCardModel = EMPTY_COMPUTER_CARD;
+  @Prop activeHostName: string = '';
 
   @StorageProp(APPEARANCE_MODE_STORAGE_KEY) private appearanceMode: string = 'system';
   @StorageProp(SYSTEM_DARK_MODE_STORAGE_KEY) private systemDark: boolean = false;
@@ -80,6 +84,8 @@ export struct DiagnosticsView {
   @State private technicalExpanded: boolean = false;
 
   onReconnect: () => void = () => {};
+  onConnectInspectedLan: (card: ComputerCardModel) => void = () => {};
+  onPairInspectedLan: (card: ComputerCardModel) => void = () => {};
   onCopySummary: () => void = () => {};
   onBack: () => void = () => {};
 
@@ -96,7 +102,24 @@ export struct DiagnosticsView {
     return `${this.appearanceMode}:${this.systemDark ? 1 : 0}:${this.accentPreset}:${this.customAccentHex}`;
   }
 
+  private isInspectingOtherDevice(): boolean {
+    return this.hasInspectedCard && !this.inspectedCard.isActiveSession;
+  }
+
+  private targetHostLabel(): string {
+    if (this.hasInspectedCard && this.inspectedCard.name.length > 0) {
+      return this.inspectedCard.name;
+    }
+    if (this.isConnectedActive() && this.activeHostName.length > 0) {
+      return this.activeHostName;
+    }
+    return '';
+  }
+
   private isLanChannel(): boolean {
+    if (this.isInspectingOtherDevice()) {
+      return this.inspectedCard.channelTag === 'LAN';
+    }
     return this.lanSessionActive || this.activeTransport.startsWith('lan');
   }
 
@@ -105,6 +128,9 @@ export struct DiagnosticsView {
   }
 
   private effectiveRttMs(): number {
+    if (this.isInspectingOtherDevice()) {
+      return -1;
+    }
     if (this.isLanChannel()) {
       return this.lanRttMs >= 0 ? this.lanRttMs : this.linkRttMs;
     }
@@ -112,6 +138,9 @@ export struct DiagnosticsView {
   }
 
   private effectiveLossPct(): number {
+    if (this.isInspectingOtherDevice()) {
+      return 0;
+    }
     if (this.isLanChannel()) {
       return Math.max(this.lanLossPct, this.dropRatePct);
     }
@@ -119,7 +148,7 @@ export struct DiagnosticsView {
   }
 
   private stabilityPct(): number {
-    if (!this.isConnectedActive()) {
+    if (this.isInspectingOtherDevice() || !this.isConnectedActive()) {
       return -1;
     }
     const loss: number = this.effectiveLossPct();
@@ -127,6 +156,18 @@ export struct DiagnosticsView {
   }
 
   private healthTitle(): string {
+    if (this.isInspectingOtherDevice()) {
+      if (!this.inspectedCard.paired || this.inspectedCard.state === 'unpaired') {
+        return '● 在线 · 待配对';
+      }
+      if (this.inspectedCard.state === 'online') {
+        return '● 在线 · 未连接';
+      }
+      if (this.inspectedCard.statusText.includes('已断开')) {
+        return '● 未连接 · 已断开';
+      }
+      return '● 未连接 · 离线';
+    }
     if (!this.isConnectedActive()) {
       return '● 等待连接';
     }
@@ -142,6 +183,12 @@ export struct DiagnosticsView {
   }
 
   private healthColor(): string {
+    if (this.isInspectingOtherDevice()) {
+      if (!this.inspectedCard.paired || this.inspectedCard.state === 'unpaired') {
+        return this.theme().unpaired;
+      }
+      return this.theme().offline;
+    }
     if (!this.isConnectedActive()) {
       return this.theme().text2;
     }
@@ -153,6 +200,18 @@ export struct DiagnosticsView {
   }
 
   private healthSubtitle(): string {
+    if (this.isInspectingOtherDevice()) {
+      if (!this.inspectedCard.paired || this.inspectedCard.state === 'unpaired') {
+        return '当前未与该设备建立连接 · 请先完成 6 位码或扫码配对';
+      }
+      if (this.inspectedCard.state === 'online') {
+        return '当前未与该设备建立连接 · 点击下方按钮可发起连接';
+      }
+      if (this.inspectedCard.channelTag === 'USB') {
+        return '当前未与该设备建立连接 · 请使用 USB-C 数据线连接后重试';
+      }
+      return '当前未与该设备建立连接 · 请确认电脑端已开启且处于同一局域网';
+    }
     if (!this.isConnectedActive()) {
       return '请使用 USB 数据线直连，或在首页通过局域网配对电脑';
     }
@@ -164,6 +223,14 @@ export struct DiagnosticsView {
   }
 
   private channelValueText(): string {
+    if (this.isInspectingOtherDevice()) {
+      if (this.inspectedCard.channelTag === 'LAN') {
+        return this.inspectedCard.addressText.length > 0
+          ? `局域网 LAN · ${this.inspectedCard.addressText}`
+          : '局域网 LAN';
+      }
+      return 'USB-C';
+    }
     if (!this.isConnectedActive()) {
       return '未连接';
     }
@@ -171,14 +238,14 @@ export struct DiagnosticsView {
   }
 
   private fpsValueText(): string {
-    if (!this.isConnectedActive() || !this.frameReady || this.fps <= 0) {
+    if (this.isInspectingOtherDevice() || !this.isConnectedActive() || !this.frameReady || this.fps <= 0) {
       return '--';
     }
     return `${this.fps} FPS`;
   }
 
   private latencyValueText(): string {
-    if (!this.isConnectedActive()) {
+    if (this.isInspectingOtherDevice() || !this.isConnectedActive()) {
       return '--';
     }
     const rtt: number = this.effectiveRttMs();
@@ -189,6 +256,9 @@ export struct DiagnosticsView {
   }
 
   private stabilityValueText(): string {
+    if (this.isInspectingOtherDevice()) {
+      return '未连接';
+    }
     const stab: number = this.stabilityPct();
     if (stab < 0) {
       return '--';
@@ -234,6 +304,14 @@ export struct DiagnosticsView {
           // 1. Health Conclusion Card
           Row({ space: 12 }) {
             Column({ space: 4 }) {
+              if (this.targetHostLabel().length > 0) {
+                Text(this.targetHostLabel())
+                  .fontSize(13)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(this.theme().text)
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+              }
               Text(this.healthTitle())
                 .fontSize(16.5)
                 .fontWeight(FontWeight.Bold)
@@ -301,8 +379,40 @@ export struct DiagnosticsView {
           }
           .width('100%')
 
-          // Optional Reconnect Action when disconnected or error
-          if (!this.isConnectedActive() && !this.isLanChannel()) {
+          // Optional Device-Specific Action when inspecting another device or disconnected
+          if (this.isInspectingOtherDevice()) {
+            if (this.inspectedCard.channelTag === 'USB') {
+              Button('重连 USB', { type: ButtonType.Normal })
+                .width('100%')
+                .height(42)
+                .fontSize(13)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(this.theme().primaryDeep)
+                .backgroundColor(this.theme().primarySoft)
+                .borderRadius(12)
+                .onClick(() => this.onReconnect())
+            } else if (!this.inspectedCard.paired || this.inspectedCard.state === 'unpaired') {
+              Button('前往配对', { type: ButtonType.Normal })
+                .width('100%')
+                .height(42)
+                .fontSize(13)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(this.theme().onPrimary)
+                .backgroundColor(this.theme().primary)
+                .borderRadius(12)
+                .onClick(() => this.onPairInspectedLan(this.inspectedCard))
+            } else if (this.inspectedCard.state === 'online' && this.inspectedCard.lanIp.length > 0) {
+              Button('连接此电脑', { type: ButtonType.Normal })
+                .width('100%')
+                .height(42)
+                .fontSize(13)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(this.theme().onPrimary)
+                .backgroundColor(this.theme().primary)
+                .borderRadius(12)
+                .onClick(() => this.onConnectInspectedLan(this.inspectedCard))
+            }
+          } else if (!this.isConnectedActive() && !this.isLanChannel()) {
             Button('重新握手 USB 连接', { type: ButtonType.Normal })
               .width('100%')
               .height(42)

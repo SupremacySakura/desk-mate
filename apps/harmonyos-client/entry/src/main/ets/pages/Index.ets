@@ -107,7 +107,7 @@ import { DiagnosticsView } from '../components/DiagnosticsView';
 import { DisplayHudOverlay } from '../components/DisplayHudOverlay';
 import { DisplayTransitionState } from '../deskmate/DisplayTransitionState';
 import { DrawingTabletView } from '../components/DrawingTabletView';
-import { ComputerCardModel, HomeView } from '../components/HomeView';
+import { ComputerCardModel, EMPTY_COMPUTER_CARD, HomeView } from '../components/HomeView';
 import { ModeGridView } from '../components/ModeGridView';
 import { KeyboardTrackpadView } from '../components/KeyboardTrackpadView';
 import { PenInputRouter, PenSurfaceRect, isStylusSourceTool } from '../deskmate/PenInputRouter';
@@ -347,6 +347,9 @@ struct Index {
   @State private customResolutionError: string = '';
   @State private activeWorkModeId: string = '';
   @State private diagnosticsReturnPage: Page = 'home';
+  @State private inspectedCard: ComputerCardModel | undefined = undefined;
+  @State private pendingPairCard: ComputerCardModel = EMPTY_COMPUTER_CARD;
+  @State private pendingPairToken: number = 0;
   @State private appVersionName: string = FALLBACK_VERSION_NAME;
   @State private appVersionCode: number = FALLBACK_VERSION_CODE;
   @State private appBundleName: string = FALLBACK_BUNDLE_NAME;
@@ -3341,6 +3344,9 @@ struct Index {
   }
 
   private navigate(page: Page): void {
+    if (this.page === 'diagnostics' && page !== 'diagnostics') {
+      this.inspectedCard = undefined;
+    }
     if (page !== 'home') {
       this.clearPendingMirrorAutoEnter();
     }
@@ -3461,10 +3467,66 @@ struct Index {
     return classifyClientConnectionFault(this.buildDiagnosticSignals());
   }
 
+  private inspectedStatusLabel(card: ComputerCardModel): string {
+    if (!card.paired || card.state === 'unpaired') {
+      return '在线 · 待配对';
+    }
+    if (card.state === 'online') {
+      return '在线 · 未连接';
+    }
+    if (card.statusText.includes('已断开')) {
+      return '未连接 · 已断开';
+    }
+    return '未连接 · 离线';
+  }
+
+  private inspectedDiagnosticRows(card: ComputerCardModel): Array<DiagnosticRow> {
+    const channelText: string = card.channelTag === 'LAN' ? '局域网 LAN' : 'USB-C';
+    const rows: Array<DiagnosticRow> = [
+      { label: '目标主机', value: card.name },
+      { label: '连接状态', value: this.inspectedStatusLabel(card) },
+      { label: '传输通道', value: channelText }
+    ];
+    if (card.addressText.length > 0) {
+      rows.push({ label: '设备地址', value: card.addressText });
+    }
+    rows.push({ label: '配对状态', value: card.paired ? '已配对' : '未配对' });
+    if (card.lanFingerprint.length > 0) {
+      rows.push({ label: '设备指纹', value: card.lanFingerprint });
+    }
+    rows.push({ label: '会话状态', value: '当前未与该设备建立连接' });
+    return rows;
+  }
+
+  private buildInspectedDiagnosticSummary(card: ComputerCardModel): string {
+    const lines: Array<string> = [
+      'DeskMate 设备连接状态摘要',
+      `目标主机: ${card.name}`,
+      `连接状态: ${this.inspectedStatusLabel(card)}`,
+      `传输通道: ${card.channelTag === 'LAN' ? '局域网 LAN' : 'USB-C'}`,
+      `配对状态: ${card.paired ? '已配对' : '未配对'}`
+    ];
+    if (card.addressText.length > 0) {
+      lines.push(`设备地址: ${card.addressText}`);
+    }
+    if (card.lanFingerprint.length > 0) {
+      lines.push(`设备指纹: ${card.lanFingerprint}`);
+    }
+    lines.push('实时指标: 当前未与该设备建立连接（FPS/延迟/码率: --）');
+    return lines.join('\n');
+  }
+
   private async handleCopyDiagnosticSummary(): Promise<void> {
-    const signals: ClientDiagnosticSignals = this.buildDiagnosticSignals();
-    const fault: ClientFaultAttribution = classifyClientConnectionFault(signals);
-    const summary: string = buildClientDiagnosticSummary(signals, fault);
+    const inspectingOther: boolean =
+      this.page === 'diagnostics' && this.inspectedCard !== undefined && !this.inspectedCard.isActiveSession;
+    let summary: string = '';
+    if (inspectingOther && this.inspectedCard !== undefined) {
+      summary = this.buildInspectedDiagnosticSummary(this.inspectedCard);
+    } else {
+      const signals: ClientDiagnosticSignals = this.buildDiagnosticSignals();
+      const fault: ClientFaultAttribution = classifyClientConnectionFault(signals);
+      summary = buildClientDiagnosticSummary(signals, fault);
+    }
     try {
       const data: pasteboard.PasteData =
         pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, summary);
@@ -3713,7 +3775,10 @@ struct Index {
           lanScanning: this.lanScanning,
           lanStatusNotice: this.lanStatusNotice,
           recentHosts: this.visibleRecentHosts(),
-          onOpenDiagnostics: () => {
+          pendingPairToken: this.pendingPairToken,
+          pendingPairCard: this.pendingPairCard,
+          onOpenDiagnostics: (card?: ComputerCardModel) => {
+            this.inspectedCard = card;
             this.diagnosticsReturnPage = 'home';
             this.navigate('diagnostics');
           },
@@ -3897,6 +3962,7 @@ struct Index {
           onSelectRefreshHz: (encodedHz: number) => this.selectRefreshHz(encodedHz),
           onReconnect: () => this.triggerReconnect(false),
           onOpenDiagnostics: () => {
+            this.inspectedCard = undefined;
             this.diagnosticsReturnPage = 'settings';
             this.navigate('diagnostics');
           },
@@ -3983,12 +4049,34 @@ struct Index {
           dropRatePct: this.dropRatePct,
           lanLossPct: this.lanLossPct,
           copiedSummary: this.copiedDiagnosticSummary,
-          rows: this.diagnosticRows(),
-          onReconnect: () => this.handleReconnectUsbAction(),
+          hasInspectedCard: this.inspectedCard !== undefined,
+          inspectedCard: this.inspectedCard ?? EMPTY_COMPUTER_CARD,
+          activeHostName: this.activeHostIdentity().name,
+          rows: (this.inspectedCard !== undefined && !this.inspectedCard.isActiveSession)
+            ? this.inspectedDiagnosticRows(this.inspectedCard)
+            : this.diagnosticRows(),
+          onReconnect: () => {
+            this.inspectedCard = undefined;
+            this.handleReconnectUsbAction();
+          },
+          onConnectInspectedLan: (card: ComputerCardModel) => {
+            if (this.handleConnectLanHost(card.lanIp, card.lanPort, '', card.lanFingerprint)) {
+              this.inspectedCard = undefined;
+            }
+          },
+          onPairInspectedLan: (card: ComputerCardModel) => {
+            this.inspectedCard = undefined;
+            this.pendingPairCard = card;
+            this.pendingPairToken += 1;
+            this.navigate('home');
+          },
           onCopySummary: () => {
             void this.handleCopyDiagnosticSummary();
           },
-          onBack: () => this.navigate(this.diagnosticsReturnPage)
+          onBack: () => {
+            this.inspectedCard = undefined;
+            this.navigate(this.diagnosticsReturnPage);
+          }
         })
       }
     }
