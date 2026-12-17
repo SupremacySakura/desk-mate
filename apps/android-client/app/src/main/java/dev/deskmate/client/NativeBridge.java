@@ -61,6 +61,8 @@ final class NativeBridge {
 
     static native void setTouchEnabled(long handle, boolean enabled);
 
+    static native void setAudioPlaybackEnabled(long handle, boolean enabled);
+
     static native void setDisplayTrackpadTuning(long handle, float pointerSpeed,
                                                 float scrollSpeed);
 

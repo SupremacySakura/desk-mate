@@ -374,6 +374,19 @@ final class ThemeTokens {
     }
 
     /**
+     * Returns true when a multi-finger touch/trackpad frame should be blocked
+     * by the user's 3-finger or macOS 4-finger gesture settings.
+     */
+    static boolean shouldBlockMultiFingerGesture(int pointerCount,
+                                                 boolean threeFingerEnabled,
+                                                 boolean macFourFingerEnabled) {
+        if (pointerCount == 3 && !threeFingerEnabled) {
+            return true;
+        }
+        return pointerCount >= 4 && !macFourFingerEnabled;
+    }
+
+    /**
      * Consumer-facing stability grade for the layered Diagnostics page.
      */
     static StabilityLevel gradeStability(boolean connected,

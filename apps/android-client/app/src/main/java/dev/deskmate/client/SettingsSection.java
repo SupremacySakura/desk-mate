@@ -133,7 +133,39 @@ final class SettingsSection {
         boolean isPhone;
     }
 
+    static final String TAG_TABLET_NAV_SCROLL = "settings_tablet_nav_scroll";
+    static final String TAG_TABLET_RIGHT_SCROLL = "settings_tablet_right_scroll";
+    static final String TAG_PHONE_ACCORDION_SCROLL = "settings_phone_accordion_scroll";
+    private static final String TAG_DIAG_DOT = "settings_diag_dot";
+    private static final String TAG_DIAG_TITLE = "settings_diag_title";
+    private static final String TAG_DIAG_SUB = "settings_diag_sub";
+
     private SettingsSection() {}
+
+    static void updateDiagnosticsSummary(View settingsRoot,
+                                         StudioDrawables.Palette p,
+                                         ThemeTokens.StabilityLevel level,
+                                         String detail) {
+        if (settingsRoot == null || p == null || level == null) {
+            return;
+        }
+        final View dot = settingsRoot.findViewWithTag(TAG_DIAG_DOT);
+        if (dot != null) {
+            final int dotColor = (level == ThemeTokens.StabilityLevel.EXCELLENT
+                || level == ThemeTokens.StabilityLevel.GOOD)
+                ? p.online
+                : (level == ThemeTokens.StabilityLevel.FLUCTUATING ? p.warning : p.offline);
+            dot.setBackground(StudioDrawables.circleDot(dotColor));
+        }
+        final View titleView = settingsRoot.findViewWithTag(TAG_DIAG_TITLE);
+        if (titleView instanceof TextView) {
+            UiModels.setTextIfChanged((TextView) titleView, level.title);
+        }
+        final View subView = settingsRoot.findViewWithTag(TAG_DIAG_SUB);
+        if (subView instanceof TextView) {
+            UiModels.setTextIfChanged((TextView) subView, detail != null ? detail : level.subtitle);
+        }
+    }
 
     static View buildScreen(Activity activity,
                             StudioDrawables.Palette palette,
@@ -212,6 +244,7 @@ final class SettingsSection {
 
         // Left 150dp frameless nav
         final ScrollView navScroll = new ScrollView(activity);
+        navScroll.setTag(TAG_TABLET_NAV_SCROLL);
         navScroll.setVerticalScrollBarEnabled(false);
         final LinearLayout navCol = new LinearLayout(activity);
         navCol.setOrientation(LinearLayout.VERTICAL);
@@ -262,8 +295,8 @@ final class SettingsSection {
 
         // Right: ONLY the active category in an independent 18dp rounded white card
         final ScrollView rightScroll = new ScrollView(activity);
+        rightScroll.setTag(TAG_TABLET_RIGHT_SCROLL);
         rightScroll.setVerticalScrollBarEnabled(false);
-        rightScroll.scrollTo(0, 0);
 
         final LinearLayout rightWrap = new LinearLayout(activity);
         rightWrap.setOrientation(LinearLayout.VERTICAL);
@@ -319,6 +352,7 @@ final class SettingsSection {
                                             State state,
                                             Callbacks cb) {
         final ScrollView scroll = new ScrollView(activity);
+        scroll.setTag(TAG_PHONE_ACCORDION_SCROLL);
         scroll.setVerticalScrollBarEnabled(false);
 
         final LinearLayout col = new LinearLayout(activity);
@@ -729,6 +763,7 @@ final class SettingsSection {
             ? p.online
             : (s.stabilityLevel == ThemeTokens.StabilityLevel.FLUCTUATING ? p.warning : p.offline);
         final View dot = new View(activity);
+        dot.setTag(TAG_DIAG_DOT);
         dot.setBackground(StudioDrawables.circleDot(dotColor));
         final LinearLayout.LayoutParams dLp = new LinearLayout.LayoutParams(
             UiModels.dp(activity, 9f), UiModels.dp(activity, 9f));
@@ -736,6 +771,7 @@ final class SettingsSection {
         row.addView(dot, dLp);
 
         final TextView title = new TextView(activity);
+        title.setTag(TAG_DIAG_TITLE);
         title.setText(s.stabilityLevel.title);
         title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f);
         title.setTypeface(Typeface.DEFAULT_BOLD);
@@ -744,6 +780,7 @@ final class SettingsSection {
         summary.addView(row, UiModels.bottomMarginLp(activity, 4f));
 
         final TextView sub = new TextView(activity);
+        sub.setTag(TAG_DIAG_SUB);
         sub.setText(s.stabilityDetail);
         sub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
         sub.setTextColor(p.inkSecondary);

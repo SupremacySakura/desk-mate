@@ -2,7 +2,6 @@ package dev.deskmate.client;
 
 import android.Manifest;
 import android.app.Activity;
-import android.app.AlertDialog;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.ComponentName;
@@ -25,7 +24,6 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.ParcelFileDescriptor;
 import android.os.SystemClock;
-import android.text.InputType;
 import android.text.TextUtils;
 import android.util.TypedValue;
 import android.view.Display;
@@ -38,7 +36,6 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowInsets;
 import android.view.WindowManager;
-import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
@@ -110,6 +107,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private FrameLayout tabletContainer;
     private FrameLayout displayHudContainer;
     private FrameLayout displayTransitionOverlay;
+    private ProgressBar displayTransitionSpinner;
     private TextView displayTransitionTitleView;
     private TextView displayTransitionSubtitleView;
     private final DisplayTransitionState displayTransition = new DisplayTransitionState();
@@ -120,12 +118,17 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private boolean hadActiveFingerContacts;
     private boolean hadLegacyDirectFingerContacts;
     private boolean displayCanvasTouchActive;
+    private boolean displayMultiFingerBlocked;
     private boolean canvasGesturesEnabled = true;
     private String canvasGestureActivation = CanvasGestureRecognizer.ACTIVATION_STYLUS_WINDOW;
     private boolean penOnlyMode = false;
     private LinearLayout displayGestureToastPill;
+    private View displayGestureToastDot;
     private TextView displayGestureToastTextView;
     private Runnable displayGestureToastHideTask;
+    private boolean lanStreamingTrustRefreshed;
+    private boolean pendingQuickLaunchExtend;
+    private boolean resetSettingsRightScrollOnRebuild;
     private KeyboardTrackpadView keyboardTrackpadView;
     private DrawingTabletView drawingTabletView;
     private PressureCurveModal settingsPressureCurveModal;
@@ -402,6 +405,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         micNoiseSuppression = prefs.getBoolean(KEY_MIC_NOISE_SUPPRESSION, true);
         reduceMotion = prefs.getBoolean(KEY_REDUCE_MOTION, false);
         modesGridLayout = prefs.getBoolean(KEY_MODES_GRID_LAYOUT, true);
+        UiModels.setReduceMotion(reduceMotion);
+        micCapturer.setNoiseSuppressionEnabled(micNoiseSuppression);
         applyUsbAutoLaunchComponentState(usbAutoLaunch);
         trackpadSpeed = UiModels.normalizeTrackpadSpeed(
             prefs.getFloat(KEY_TRACKPAD_SPEED, UiModels.DEFAULT_TRACKPAD_SPEED));
@@ -499,6 +504,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         NativeBridge.setPreferredRefreshHz(nativeHandle, preferredRefreshHz);
         syncPreferredResolutionToNative();
         syncDisplayTrackpadTuning();
+        NativeBridge.setAudioPlaybackEnabled(nativeHandle, audioPlayback);
         NativeBridge.setTouchEnabled(nativeHandle, false);
 
         keyboardTrackpadView = new KeyboardTrackpadView(this, nativeHandle, isPhone,
@@ -536,6 +542,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                     }
                 }
             });
+        keyboardTrackpadView.setMultiFingerGestureConfig(threeFingerGesture, macFourFingerGesture);
         keyboardTrackpadView.loadTouchBarPreferences(
             prefs.getString(TouchBarCustomScenes.STORAGE_KEY_CONFIG, ""),
             prefs.getString(TouchBarCustomScenes.STORAGE_KEY_RECENT_APPS, "[]"));
@@ -887,6 +894,12 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private void refreshThemePalette() {
         palette = StudioDrawables.palette(this);
         shellContainer.setBackgroundColor(palette.canvas);
+        if (displayTransitionSpinner != null) {
+            displayTransitionSpinner.setIndeterminateTintList(ColorStateList.valueOf(palette.accent));
+        }
+        if (displayGestureToastDot != null) {
+            displayGestureToastDot.setBackground(StudioDrawables.circleDot(palette.accent));
+        }
         lastStructureKey = "";
         renderAll();
         applyChromeInsets();
@@ -955,9 +968,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
 
     private List<UiModels.HostDeviceItem> visibleRecentHosts() {
         final List<UiModels.RecentHostRecord> records = UiModels.parseRecentHostsJson(recentHostsJson);
-        final boolean hideActive = isTransportConnected()
-            || isDisconnected()
-            || link.state == AccessoryLink.State.ERROR;
+        final boolean hideActive = isTransportConnected();
         final UiModels.ResolvedUsbHostIdentity active = activeHostIdentity();
         final UiModels.RecentHostRecord activeStub = new UiModels.RecentHostRecord(
             active.id, active.name, active.os,
@@ -987,11 +998,11 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     }
 
     private void handleRemoveRecentHostById(String id, String name) {
-        new AlertDialog.Builder(this)
-            .setTitle("移除历史设备")
-            .setMessage("确定从最近连接列表中移除「" + name + "」吗？")
-            .setNegativeButton("取消", null)
-            .setPositiveButton("删除", (dialog, which) -> {
+        StudioDialogs.showConfirmDialog(
+            this, palette,
+            "移除历史设备",
+            "确定从最近连接列表中移除「" + name + "」吗？",
+            "删除", true, () -> {
                 final List<UiModels.RecentHostRecord> current =
                     UiModels.parseRecentHostsJson(recentHostsJson);
                 recentHostsJson = UiModels.serializeRecentHosts(
@@ -1000,8 +1011,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 lastStructureKey = "";
                 renderAll();
                 showToast("已移除「" + name + "」");
-            })
-            .show();
+            });
     }
 
     private void handleLinkLost(AccessoryLink.Snapshot nextSnapshot) {
@@ -1386,11 +1396,11 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         content.setOrientation(LinearLayout.VERTICAL);
         content.setGravity(Gravity.CENTER_HORIZONTAL);
 
-        final ProgressBar spinner = new ProgressBar(this);
-        spinner.setIndeterminate(true);
-        spinner.setIndeterminateTintList(ColorStateList.valueOf(palette.accent));
+        displayTransitionSpinner = new ProgressBar(this);
+        displayTransitionSpinner.setIndeterminate(true);
+        displayTransitionSpinner.setIndeterminateTintList(ColorStateList.valueOf(palette.accent));
         final int spinnerSize = dp(36);
-        content.addView(spinner, new LinearLayout.LayoutParams(spinnerSize, spinnerSize));
+        content.addView(displayTransitionSpinner, new LinearLayout.LayoutParams(spinnerSize, spinnerSize));
 
         displayTransitionTitleView = new TextView(this);
         displayTransitionTitleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f);
@@ -1618,11 +1628,15 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         safeAreaChangedWhileConnected = false;
         orientationChangedWhileConnected = false;
         sessionPortraitOverride = null;
+        pendingQuickLaunchExtend = false;
+        lanStreamingTrustRefreshed = false;
         handler.removeCallbacks(autoRotateReconnect);
         defaultConnectModeController.resetSession();
         resetDisplayStallWatchdog();
         resetTelemetryOnly();
-        if (page == UiModels.Page.DISPLAY || page == UiModels.Page.DRAWING_TABLET) {
+        if (page == UiModels.Page.DISPLAY
+                || page == UiModels.Page.DRAWING_TABLET
+                || page == UiModels.Page.PC_MODES) {
             if (page == UiModels.Page.DRAWING_TABLET && drawingTabletView != null) {
                 drawingTabletView.onDeactivated();
             }
@@ -1650,6 +1664,10 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             if ("streaming".equals(engine.session)) {
                 lanConnecting = false;
                 lanStatusNotice = "";
+                if (!lanStreamingTrustRefreshed) {
+                    lanStreamingTrustRefreshed = true;
+                    refreshLanHosts();
+                }
             } else if ("failed".equals(engine.session)
                     || "disconnected".equals(engine.session)
                     || "stopped".equals(engine.session)) {
@@ -1735,6 +1753,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             if ("disconnected".equals(engine.session)
                     || "stopped".equals(engine.session)
                     || "failed".equals(engine.session)) {
+                pendingQuickLaunchExtend = false;
                 defaultConnectModeController.resetSession();
                 clearPendingMirrorAutoEnter();
                 displayTransition.clear();
@@ -1786,6 +1805,21 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 frameReady = true;
                 recordRecentUsbHost();
                 applyWindowPreferredRefreshRate(UiModels.parseNegotiatedRefreshHz(activeResolution));
+                if (pendingQuickLaunchExtend
+                        && (page == UiModels.Page.HOME || page == UiModels.Page.PC_MODES)) {
+                    pendingQuickLaunchExtend = false;
+                    currentWorkMode = 1;
+                    lastDisplayWorkMode = 1;
+                    markPendingWorkMode(1);
+                    defaultConnectModeController.markActiveSessionConsumed();
+                    recordLastWorkMode(DefaultConnectModePolicy.MODE_EXTEND_DISPLAY);
+                    if (nativeHandle != 0L) {
+                        NativeBridge.setWorkMode(nativeHandle, 1);
+                    }
+                    resetDisplayStallWatchdog();
+                    navigate(UiModels.Page.DISPLAY);
+                    return;
+                }
             } else if (!sessionReady) {
                 frameReady = false;
                 applyWindowPreferredRefreshRate(0.0f);
@@ -2367,34 +2401,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     }
 
     private void showCustomResolutionDialog() {
-        final LinearLayout box = new LinearLayout(this);
-        box.setOrientation(LinearLayout.VERTICAL);
-        final int pad = dp(18f);
-        box.setPadding(pad, dp(8f), pad, 0);
-
-        final EditText wInput = new EditText(this);
-        wInput.setHint("宽度（640–3840）");
-        wInput.setInputType(InputType.TYPE_CLASS_NUMBER);
-        wInput.setSingleLine(true);
-        wInput.setText(String.valueOf(customWidth));
-        box.addView(wInput);
-
-        final EditText hInput = new EditText(this);
-        hInput.setHint("高度（480–2160）");
-        hInput.setInputType(InputType.TYPE_CLASS_NUMBER);
-        hInput.setSingleLine(true);
-        hInput.setText(String.valueOf(customHeight));
-        box.addView(hInput);
-
-        new AlertDialog.Builder(this)
-            .setTitle("自定义分辨率")
-            .setView(box)
-            .setNegativeButton("取消", null)
-            .setPositiveButton("应用", (dialog, which) ->
-                applyCustomResolution(
-                    wInput.getText().toString().trim(),
-                    hInput.getText().toString().trim()))
-            .show();
+        StudioDialogs.showCustomResolutionDialog(
+            this, palette, customWidth, customHeight, (w, h) ->
+                applyCustomResolution(String.valueOf(w), String.valueOf(h)));
     }
 
     private void applyCustomResolution(String rawWText, String rawHText) {
@@ -2726,6 +2735,27 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         if (pageHost == null) {
             return;
         }
+        int savedNavScrollY = 0;
+        int savedRightScrollY = 0;
+        int savedPhoneScrollY = 0;
+        if (page == UiModels.Page.SETTINGS || page == UiModels.Page.ABOUT) {
+            final View navView = pageHost.findViewWithTag(SettingsSection.TAG_TABLET_NAV_SCROLL);
+            if (navView instanceof ScrollView) {
+                savedNavScrollY = navView.getScrollY();
+            }
+            final View rightView = pageHost.findViewWithTag(SettingsSection.TAG_TABLET_RIGHT_SCROLL);
+            if (rightView instanceof ScrollView) {
+                savedRightScrollY = rightView.getScrollY();
+            }
+            final View phoneView = pageHost.findViewWithTag(SettingsSection.TAG_PHONE_ACCORDION_SCROLL);
+            if (phoneView instanceof ScrollView) {
+                savedPhoneScrollY = phoneView.getScrollY();
+            }
+        }
+        if (resetSettingsRightScrollOnRebuild) {
+            savedRightScrollY = 0;
+            resetSettingsRightScrollOnRebuild = false;
+        }
         pageHost.removeAllViews();
         final boolean wide = isWideLayout();
         if (page == UiModels.Page.HOME) {
@@ -2754,6 +2784,25 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 this, palette, wide, buildSettingsState(), settingsCallbacks());
             pageHost.addView(settingsView, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+            final int restoreNavY = savedNavScrollY;
+            final int restoreRightY = savedRightScrollY;
+            final int restorePhoneY = savedPhoneScrollY;
+            if (restoreNavY > 0 || restoreRightY > 0 || restorePhoneY > 0) {
+                settingsView.post(() -> {
+                    if (restoreNavY > 0) {
+                        final View v = settingsView.findViewWithTag(SettingsSection.TAG_TABLET_NAV_SCROLL);
+                        if (v instanceof ScrollView) v.scrollTo(0, restoreNavY);
+                    }
+                    if (restoreRightY > 0) {
+                        final View v = settingsView.findViewWithTag(SettingsSection.TAG_TABLET_RIGHT_SCROLL);
+                        if (v instanceof ScrollView) v.scrollTo(0, restoreRightY);
+                    }
+                    if (restorePhoneY > 0) {
+                        final View v = settingsView.findViewWithTag(SettingsSection.TAG_PHONE_ACCORDION_SCROLL);
+                        if (v instanceof ScrollView) v.scrollTo(0, restorePhoneY);
+                    }
+                });
+            }
         } else if (page == UiModels.Page.DIAGNOSTICS) {
             final ScrollView scroll = new ScrollView(this);
             scroll.setFillViewport(true);
@@ -2779,6 +2828,14 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private void updateShellLiveValues() {
         if (page == UiModels.Page.DIAGNOSTICS) {
             diagnosticsSection.update(this, buildDiagnosticsData());
+        } else if ((page == UiModels.Page.SETTINGS || page == UiModels.Page.ABOUT) && pageHost != null) {
+            final DiagnosticsSection.Data diag = buildDiagnosticsData();
+            final String activeTransport = ThemeTokens.resolveActiveTransport(
+                diag.usbConnected, diag.lanActive);
+            final ThemeTokens.StabilityLevel level = ThemeTokens.gradeStability(
+                diag.connected, diag.streaming, "lan".equals(activeTransport),
+                diag.fps, diag.rttMs, diag.lanLossPct, diag.framesDropped, diag.lanUnrecoverable);
+            SettingsSection.updateDiagnosticsSummary(pageHost, palette, level, level.subtitle);
         }
     }
 
@@ -2809,6 +2866,18 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             if (isLan && !lanTargetIp.isEmpty()) {
                 seenKeys.add("ip:" + lanTargetIp.toLowerCase(Locale.US));
             }
+            seenKeys.add("name:" + host.name.toLowerCase(Locale.US));
+        } else if (!lanSessionActive
+                && (isDisconnected() || link.state == AccessoryLink.State.ERROR)) {
+            final UiModels.ResolvedUsbHostIdentity host = activeHostIdentity();
+            final String statusLine = (link.state == AccessoryLink.State.ERROR)
+                ? "连接异常 · 点击重试"
+                : "已断开 · 点击重试";
+            state.pcs.add(new HomeSection.PcCardItem(
+                host.id, host.name, host.os, "usb",
+                "", 0, "", false, true, false,
+                "USB 有线直连", statusLine, false));
+            seenKeys.add(host.id.toLowerCase(Locale.US));
             seenKeys.add("name:" + host.name.toLowerCase(Locale.US));
         }
 
@@ -3012,6 +3081,11 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
 
             @Override
             public void onOpenPcModes(HomeSection.PcCardItem pc) {
+                if ("lan".equals(pc.channel) && !pc.activeSession
+                        && link.state == AccessoryLink.State.CONNECTED) {
+                    showToast("当前已通过 USB 有线连接，请先断开 USB 再切换局域网");
+                    return;
+                }
                 selectedPcNameForModes = pc.name;
                 if (pc.activeSession) {
                     navigate(UiModels.Page.PC_MODES);
@@ -3027,12 +3101,18 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
 
             @Override
             public void onQuickLaunchPc(HomeSection.PcCardItem pc) {
+                if ("lan".equals(pc.channel) && !pc.activeSession
+                        && link.state == AccessoryLink.State.CONNECTED) {
+                    showToast("当前已通过 USB 有线连接，请先断开 USB 再切换局域网");
+                    return;
+                }
                 selectedPcNameForModes = pc.name;
                 if (pc.activeSession) {
                     handleSelectWorkModeById(UiModels.WORK_MODE_EXTEND_DISPLAY);
                     return;
                 }
                 if ("lan".equals(pc.channel) && !pc.ip.isEmpty() && pc.paired) {
+                    pendingQuickLaunchExtend = true;
                     startLanConnection(pc.ip, pc.port, "", "", pc.fingerprint, pc.name);
                     return;
                 }
@@ -3071,44 +3151,44 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     }
 
     private void showPcOptionsDialog(HomeSection.PcCardItem pc) {
-        final List<String> labels = new ArrayList<>();
-        final List<Runnable> actions = new ArrayList<>();
+        final List<StudioDialogs.OptionItem> items = new ArrayList<>();
 
-        if ("lan".equals(pc.channel) && !pc.ip.isEmpty()) {
-            labels.add("输入 6 位配对码");
-            actions.add(() -> showLanPinDialog(pc.ip, pc.port, pc.name));
+        if ("usb".equals(pc.channel) && !pc.activeSession) {
+            final String retryLabel = (link.state == AccessoryLink.State.ERROR)
+                ? "重试连接"
+                : "重新连接 USB";
+            items.add(new StudioDialogs.OptionItem(retryLabel, false, () -> {
+                if (link.state == AccessoryLink.State.ERROR && accessoryLink != null) {
+                    accessoryLink.retry();
+                } else {
+                    triggerReconnect();
+                }
+            }));
         }
-        labels.add("粘贴配对链接");
-        actions.add(this::showLanQrUriDialog);
+        if ("lan".equals(pc.channel) && !pc.ip.isEmpty()) {
+            items.add(new StudioDialogs.OptionItem("输入 6 位配对码", false,
+                () -> showLanPinDialog(pc.ip, pc.port, pc.name)));
+        }
+        items.add(new StudioDialogs.OptionItem("粘贴配对链接", false, this::showLanQrUriDialog));
 
-        labels.add("查看连接状态");
-        actions.add(() -> {
+        items.add(new StudioDialogs.OptionItem("查看连接状态", false, () -> {
             diagnosticsReturnPage = UiModels.Page.HOME;
             navigate(UiModels.Page.DIAGNOSTICS);
-        });
+        }));
 
         if (pc.activeSession) {
-            labels.add("断开当前连接");
-            actions.add(this::handleDisconnectUsb);
+            items.add(new StudioDialogs.OptionItem("断开当前连接", true, this::handleDisconnectUsb));
         }
         if ("lan".equals(pc.channel) && !pc.fingerprint.isEmpty()) {
-            labels.add("忘记主机");
-            actions.add(() -> handleForgetLanHost(new LanClientPolicy.LanHostEntry(
-                pc.ip, pc.port, pc.name, pc.os, pc.fingerprint, pc.online, pc.paired, 0L)));
+            items.add(new StudioDialogs.OptionItem("忘记主机", true,
+                () -> handleForgetLanHost(new LanClientPolicy.LanHostEntry(
+                    pc.ip, pc.port, pc.name, pc.os, pc.fingerprint, pc.online, pc.paired, 0L))));
         } else if (pc.isRecentRecord) {
-            labels.add("移除历史记录");
-            actions.add(() -> handleRemoveRecentHostById(pc.id, pc.name));
+            items.add(new StudioDialogs.OptionItem("移除历史记录", true,
+                () -> handleRemoveRecentHostById(pc.id, pc.name)));
         }
 
-        new AlertDialog.Builder(this)
-            .setTitle(pc.name)
-            .setItems(labels.toArray(new String[0]), (dialog, which) -> {
-                if (which >= 0 && which < actions.size()) {
-                    actions.get(which).run();
-                }
-            })
-            .setNegativeButton("取消", null)
-            .show();
+        StudioDialogs.showOptionsDialog(this, palette, pc.name, pc.statusLine, items);
     }
 
     private SettingsSection.Callbacks settingsCallbacks() {
@@ -3123,6 +3203,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 if (isWideLayout()) {
                     if (settingsCategory != category) {
                         settingsCategory = category;
+                        resetSettingsRightScrollOnRebuild = true;
                         lastStructureKey = "";
                         renderAll();
                     }
@@ -3163,6 +3244,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             public void onSelectLanFecLevel(int level) {
                 lanFecMode = LanClientPolicy.normalizeFecMode(level);
                 prefs.edit().putInt(KEY_LAN_FEC_MODE, lanFecMode).apply();
+                if (lanSessionActive) {
+                    showToast("局域网 FEC 级别将在下次连接时生效");
+                }
                 lastStructureKey = "";
                 renderAll();
             }
@@ -3194,12 +3278,18 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             public void onToggleThreeFingerGesture(boolean enabled) {
                 threeFingerGesture = enabled;
                 prefs.edit().putBoolean(KEY_THREE_FINGER_GESTURE, enabled).apply();
+                if (keyboardTrackpadView != null) {
+                    keyboardTrackpadView.setMultiFingerGestureConfig(threeFingerGesture, macFourFingerGesture);
+                }
             }
 
             @Override
             public void onToggleMacFourFingerGesture(boolean enabled) {
                 macFourFingerGesture = enabled;
                 prefs.edit().putBoolean(KEY_MAC_FOUR_FINGER_GESTURE, enabled).apply();
+                if (keyboardTrackpadView != null) {
+                    keyboardTrackpadView.setMultiFingerGestureConfig(threeFingerGesture, macFourFingerGesture);
+                }
             }
 
             @Override
@@ -3217,8 +3307,14 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             public void onToggleAudioPlayback(boolean enabled) {
                 audioPlayback = enabled;
                 prefs.edit().putBoolean(KEY_AUDIO_PLAYBACK, enabled).apply();
+                if (nativeHandle != 0L) {
+                    NativeBridge.setAudioPlaybackEnabled(nativeHandle, enabled);
+                }
                 if (!enabled) {
                     syncBackgroundAudioKeepAlive(false);
+                } else if (isTransportConnected() && engine != null
+                        && "streaming".equals(engine.session) && engine.audioActive) {
+                    syncBackgroundAudioKeepAlive(true);
                 }
             }
 
@@ -3226,6 +3322,12 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             public void onToggleMicNoiseSuppression(boolean enabled) {
                 micNoiseSuppression = enabled;
                 prefs.edit().putBoolean(KEY_MIC_NOISE_SUPPRESSION, enabled).apply();
+                micCapturer.setNoiseSuppressionEnabled(enabled);
+                if (micActive && nativeHandle != 0L) {
+                    final int flags = 0x01
+                        | ((micNoiseSuppression && micCapturer.isAecNsEnabled()) ? 0x02 : 0x00);
+                    NativeBridge.sendMicControl(nativeHandle, 5, flags, 48000, 1);
+                }
             }
 
             @Override
@@ -3262,6 +3364,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             public void onToggleReduceMotion(boolean enabled) {
                 reduceMotion = enabled;
                 prefs.edit().putBoolean(KEY_REDUCE_MOTION, enabled).apply();
+                UiModels.setReduceMotion(enabled);
             }
 
             @Override
@@ -3278,29 +3381,17 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     }
 
     private void showCustomAccentDialog() {
-        final EditText hexInput = new EditText(this);
-        hexInput.setHint("输入 #RRGGBB，例如 #E07A5F");
-        hexInput.setSingleLine(true);
         final String cur = StudioDrawables.loadAccentCustomHex(this);
-        if (!cur.isEmpty()) {
-            hexInput.setText(cur);
-        }
-        new AlertDialog.Builder(this)
-            .setTitle("自定义主题色")
-            .setView(hexInput)
-            .setNegativeButton("取消", null)
-            .setPositiveButton("应用", (dialog, which) -> {
-                final String raw = hexInput.getText().toString().trim();
-                final int parsed = ThemeTokens.parseHexRgb(raw);
-                if (parsed == 0) {
-                    showToast("请输入有效的 6 位十六进制色值，如 #F5B82E");
-                    return;
-                }
-                final String formatted = ThemeTokens.formatHexRgb(parsed);
-                StudioDrawables.saveAccentPreset(this, ThemeTokens.ACCENT_CUSTOM, formatted);
-                refreshThemePalette();
-            })
-            .show();
+        StudioDialogs.showCustomAccentDialog(this, palette, cur, raw -> {
+            final int parsed = ThemeTokens.parseHexRgb(raw);
+            if (parsed == 0) {
+                showToast("请输入有效的 6 位十六进制色值，如 #F5B82E");
+                return;
+            }
+            final String formatted = ThemeTokens.formatHexRgb(parsed);
+            StudioDrawables.saveAccentPreset(this, ThemeTokens.ACCENT_CUSTOM, formatted);
+            refreshThemePalette();
+        });
     }
 
     private void applyUsbAutoLaunchComponentState(boolean enabled) {
@@ -3360,11 +3451,11 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         displayGestureToastPill.setElevation(dp(6f));
         displayGestureToastPill.setClickable(false);
         displayGestureToastPill.setFocusable(false);
-        final View dot = new View(this);
-        dot.setBackground(StudioDrawables.circleDot(palette.accent));
+        displayGestureToastDot = new View(this);
+        displayGestureToastDot.setBackground(StudioDrawables.circleDot(palette.accent));
         final LinearLayout.LayoutParams dLp = new LinearLayout.LayoutParams(dp(6f), dp(6f));
         dLp.rightMargin = dp(7f);
-        displayGestureToastPill.addView(dot, dLp);
+        displayGestureToastPill.addView(displayGestureToastDot, dLp);
         displayGestureToastTextView = new TextView(this);
         displayGestureToastTextView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
         displayGestureToastTextView.setTypeface(Typeface.DEFAULT_BOLD);
@@ -3601,12 +3692,33 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 if (cancel || points == null) {
                     hadActiveFingerContacts = false;
                     displayCanvasTouchActive = false;
+                    displayMultiFingerBlocked = false;
                     NativeBridge.touchFrameWithOptions(
                         nativeHandle, true, sendCanvasTouch, 0, null, null, null);
                     return;
                 }
-                final float density = Math.max(1f, getResources().getDisplayMetrics().density);
                 final int count = points.size();
+                if (count == 0) {
+                    displayCanvasTouchActive = false;
+                    if (displayMultiFingerBlocked) {
+                        displayMultiFingerBlocked = false;
+                        hadActiveFingerContacts = false;
+                        return;
+                    }
+                } else if (ThemeTokens.shouldBlockMultiFingerGesture(
+                        count, threeFingerGesture, macFourFingerGesture)) {
+                    if (!displayMultiFingerBlocked) {
+                        displayMultiFingerBlocked = true;
+                        hadActiveFingerContacts = false;
+                        displayCanvasTouchActive = false;
+                        NativeBridge.touchFrameWithOptions(
+                            nativeHandle, true, sendCanvasTouch, 0, null, null, null);
+                    }
+                    return;
+                } else if (displayMultiFingerBlocked) {
+                    return;
+                }
+                final float density = Math.max(1f, getResources().getDisplayMetrics().density);
                 ensureCapacity(count);
                 for (int i = 0; i < count; i++) {
                     final CanvasGestureRecognizer.DisplayOutputPoint pt = points.get(i);
@@ -3767,6 +3879,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             DeviceLayout.computeDisplayMetricsPx(
                 this, lastWindowInsets, isPhone, safeAreaMode,
                 Math.round(currentRefreshHz()), targetPortrait);
+        NativeBridge.setAudioPlaybackEnabled(nativeHandle, audioPlayback);
         NativeBridge.setPreferredCodec(nativeHandle, preferredCodec);
         NativeBridge.setStreamQuality(nativeHandle, streamQualityPreset, maxBitrateMbps);
         NativeBridge.setClientHdrCapabilities(
@@ -4150,6 +4263,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             case MotionEvent.ACTION_CANCEL:
                 hadActiveFingerContacts = false;
                 hadLegacyDirectFingerContacts = false;
+                displayMultiFingerBlocked = false;
                 NativeBridge.touchFrame(nativeHandle, true, 0, null, null, null);
                 break;
             default:
@@ -4160,6 +4274,19 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
 
     private void sendPointerFrame(MotionEvent event) {
         final int count = event.getPointerCount();
+        if (ThemeTokens.shouldBlockMultiFingerGesture(
+                count, threeFingerGesture, macFourFingerGesture)) {
+            if (!displayMultiFingerBlocked) {
+                displayMultiFingerBlocked = true;
+                hadActiveFingerContacts = false;
+                hadLegacyDirectFingerContacts = false;
+                NativeBridge.touchFrame(nativeHandle, true, 0, null, null, null);
+            }
+            return;
+        }
+        if (displayMultiFingerBlocked) {
+            return;
+        }
         ensureCapacity(count);
         for (int index = 0; index < count; ++index) {
             pointerIds[index] = event.getPointerId(index);
@@ -4179,6 +4306,14 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             pointerXs[written] = event.getX(index);
             pointerYs[written] = event.getY(index);
             ++written;
+        }
+        if (displayMultiFingerBlocked) {
+            if (written == 0) {
+                displayMultiFingerBlocked = false;
+                hadActiveFingerContacts = false;
+                hadLegacyDirectFingerContacts = false;
+            }
+            return;
         }
         NativeBridge.touchFrame(nativeHandle, false, written, pointerIds, pointerXs, pointerYs);
     }
@@ -4284,9 +4419,12 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             return;
         }
         if (link.state == AccessoryLink.State.CONNECTED) {
+            pendingQuickLaunchExtend = false;
             showToast("当前已通过 USB 有线连接，无需切换局域网");
             return;
         }
+        NativeBridge.setAudioPlaybackEnabled(nativeHandle, audioPlayback);
+        lanStreamingTrustRefreshed = false;
         String resolvedIp = hostIp != null ? hostIp.trim() : "";
         int resolvedPort = port > 0 && port <= 65535 ? port : LanClientPolicy.DEFAULT_TCP_PORT;
         String resolvedName = hostName != null ? hostName.trim() : "";
@@ -4371,7 +4509,10 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         lanConnecting = false;
         lanActiveTransport = "none";
         started = false;
+        pendingQuickLaunchExtend = false;
+        lanStreamingTrustRefreshed = false;
         resetSessionUiState();
+        refreshLanHosts();
         lastStructureKey = "";
         renderAll();
         if (showUserToast) {
@@ -4383,99 +4524,67 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         if (host == null || host.fingerprint.isEmpty()) {
             return;
         }
-        new AlertDialog.Builder(this)
-            .setTitle("遗忘已信任电脑")
-            .setMessage("确定移除「" + host.hostName + "」的局域网信任记录吗？下次连接需重新配对。")
-            .setNegativeButton("取消", null)
-            .setPositiveButton("移除", (dialog, which) -> {
+        StudioDialogs.showConfirmDialog(
+            this, palette,
+            "遗忘已信任电脑",
+            "确定移除「" + host.hostName + "」的局域网信任记录吗？下次连接需重新配对。",
+            "移除", true, () -> {
                 NativeBridge.forgetLanHost(lanTrustStorePath(), host.fingerprint);
                 refreshLanHosts();
                 showToast("已遗忘「" + host.hostName + "」");
-            })
-            .show();
+            });
     }
 
     private void showLanPinDialog(String hostIp, int port, String hostName) {
-        final EditText pinInput = new EditText(this);
-        pinInput.setHint("输入电脑端显示的 6 位数字配对码");
-        pinInput.setInputType(InputType.TYPE_CLASS_NUMBER);
-        pinInput.setSingleLine(true);
-        new AlertDialog.Builder(this)
-            .setTitle("配对 " + (hostName != null && !hostName.isEmpty() ? hostName : hostIp))
-            .setMessage("目标私网地址：" + hostIp + ":" + port)
-            .setView(pinInput)
-            .setNegativeButton("取消", null)
-            .setPositiveButton("连接", (dialog, which) -> {
-                final String pin = pinInput.getText().toString().trim();
-                if (!LanClientPolicy.isValidPin(pin)) {
-                    showToast("请输入 6 位数字配对码");
-                    return;
-                }
-                startLanConnection(hostIp, port, pin, "", "", hostName);
-            })
-            .show();
+        StudioDialogs.showLanPinDialog(this, palette, hostName, hostIp, port, pin -> {
+            if (!LanClientPolicy.isValidPin(pin)) {
+                showToast("请输入 6 位数字配对码");
+                return;
+            }
+            startLanConnection(hostIp, port, pin, "", "", hostName);
+        });
     }
 
     private void showLanManualDialog() {
-        final LinearLayout box = new LinearLayout(this);
-        box.setOrientation(LinearLayout.VERTICAL);
-        final int pad = dp(18f);
-        box.setPadding(pad, dp(8f), pad, 0);
-
-        final EditText ipInput = new EditText(this);
-        ipInput.setHint("私网 IP，例如 192.168.1.100");
-        ipInput.setSingleLine(true);
-        if (!lanTargetIp.isEmpty()) {
-            ipInput.setText(lanTargetIp);
-        }
-        box.addView(ipInput);
-
-        final EditText pinInput = new EditText(this);
-        pinInput.setHint("6 位配对码（已信任电脑可留空）");
-        pinInput.setInputType(InputType.TYPE_CLASS_NUMBER);
-        pinInput.setSingleLine(true);
-        box.addView(pinInput);
-
-        new AlertDialog.Builder(this)
-            .setTitle("添加局域网电脑")
-            .setView(box)
-            .setNeutralButton("粘贴配对链接", (dialog, which) -> showLanQrUriDialog())
-            .setNegativeButton("取消", null)
-            .setPositiveButton("连接", (dialog, which) -> {
-                final String ip = ipInput.getText().toString().trim();
-                final String pin = pinInput.getText().toString().trim();
-                if (!LanClientPolicy.isPrivateLanAddress(ip, false)) {
-                    showToast("仅允许输入局域网私网 IP 地址");
-                    return;
+        StudioDialogs.showLanManualDialog(this, palette, (addressText, pinText) -> {
+            final String trimmed = addressText != null ? addressText.trim() : "";
+            String ip = trimmed;
+            int port = LanClientPolicy.DEFAULT_TCP_PORT;
+            final int colonIdx = trimmed.lastIndexOf(':');
+            if (colonIdx > 0 && colonIdx < trimmed.length() - 1) {
+                final String maybeHost = trimmed.substring(0, colonIdx).trim();
+                final String maybePort = trimmed.substring(colonIdx + 1).trim();
+                try {
+                    final int parsedPort = Integer.parseInt(maybePort);
+                    if (parsedPort > 0 && parsedPort <= 65535) {
+                        ip = maybeHost;
+                        port = parsedPort;
+                    }
+                } catch (NumberFormatException ignored) {
                 }
-                if (!pin.isEmpty() && !LanClientPolicy.isValidPin(pin)) {
-                    showToast("配对码须为 6 位数字");
-                    return;
-                }
-                startLanConnection(ip, LanClientPolicy.DEFAULT_TCP_PORT, pin, "", "", ip);
-            })
-            .show();
+            }
+            final String pin = pinText != null ? pinText.trim() : "";
+            if (!LanClientPolicy.isPrivateLanAddress(ip, false)) {
+                showToast("仅允许输入局域网私网 IP 地址");
+                return;
+            }
+            if (!pin.isEmpty() && !LanClientPolicy.isValidPin(pin)) {
+                showToast("配对码须为 6 位数字");
+                return;
+            }
+            startLanConnection(ip, port, pin, "", "", ip);
+        }, this::showLanQrUriDialog);
     }
 
     private void showLanQrUriDialog() {
-        final EditText uriInput = new EditText(this);
-        uriInput.setHint("粘贴 deskmate://pair?v=2&... 配对链接");
-        uriInput.setSingleLine(true);
-        new AlertDialog.Builder(this)
-            .setTitle("粘贴配对链接")
-            .setMessage("可先使用系统相机扫描电脑端二维码复制链接，再粘贴到此处完成配对。")
-            .setView(uriInput)
-            .setNegativeButton("取消", null)
-            .setPositiveButton("配对连接", (dialog, which) -> {
-                final String uri = uriInput.getText().toString().trim();
-                final LanClientPolicy.ParsedPairingUri parsed = LanClientPolicy.parsePairingUri(uri, false);
-                if (!parsed.valid) {
-                    showToast(parsed.error);
-                    return;
-                }
-                startLanConnection(parsed.ip, parsed.port, "", uri, parsed.fingerprint, parsed.hostName);
-            })
-            .show();
+        StudioDialogs.showLanQrUriDialog(this, palette, uri -> {
+            final LanClientPolicy.ParsedPairingUri parsed = LanClientPolicy.parsePairingUri(uri, false);
+            if (!parsed.valid) {
+                showToast(parsed.error);
+                return;
+            }
+            startLanConnection(parsed.ip, parsed.port, "", uri, parsed.fingerprint, parsed.hostName);
+        });
     }
 
     @Override

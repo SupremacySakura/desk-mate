@@ -869,6 +869,20 @@ void ClientEngine::set_touch_enabled(bool enabled) {
   }
 }
 
+void ClientEngine::set_audio_playback_enabled(bool enabled) {
+  const bool prev =
+      audio_playback_enabled_.exchange(enabled, std::memory_order_acq_rel);
+  if (!enabled) {
+    {
+      std::lock_guard lock(mutex_);
+      audio_active_ = false;
+    }
+    wake_worker();
+  } else if (!prev) {
+    wake_worker();
+  }
+}
+
 void ClientEngine::set_display_trackpad_tuning(float pointer_speed,
                                                float scroll_speed) {
   const double clamped_ptr =
@@ -1614,6 +1628,16 @@ void ClientEngine::drain_audio() {
   }
   const auto now = std::chrono::steady_clock::now();
   auto frames = session_->take_audio_frames();
+  if (!audio_playback_enabled_.load(std::memory_order_acquire)) {
+    if (audio_player_ != nullptr) {
+      audio_player_->close();
+      audio_player_.reset();
+    }
+    last_audio_frame_at_ = {};
+    std::lock_guard lock(mutex_);
+    audio_active_ = false;
+    return;
+  }
   if (session_->state() == deskmate::protocol::SessionState::Paused) {
     if (audio_player_ != nullptr) {
       audio_player_->reset_buffer();

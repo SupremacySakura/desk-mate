@@ -66,6 +66,7 @@ class ClientEngine {
   void set_preferred_refresh_hz(int encoded_hz);
   void set_preferred_resolution(int width, int height);
   void set_touch_enabled(bool enabled);
+  void set_audio_playback_enabled(bool enabled);
   void set_display_trackpad_tuning(float pointer_speed, float scroll_speed);
   bool set_work_mode(int mode);
   bool set_stream_quality(int preset, int max_bitrate_mbps);
@@ -311,6 +312,7 @@ class ClientEngine {
   deskmate::protocol::HostCapabilities host_capabilities_{};
   deskmate::protocol::TabletTargetInfoMessage tablet_target_info_{};
   std::chrono::steady_clock::time_point last_audio_frame_at_{};
+  std::atomic<bool> audio_playback_enabled_{true};
   bool audio_active_{false};
   std::string active_transport_{"none"};
   std::string lan_ip_;

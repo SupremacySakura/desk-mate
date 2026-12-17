@@ -994,7 +994,20 @@ final class UiModels {
         return divider;
     }
 
+    private static volatile boolean reduceMotionOverride;
+
+    static void setReduceMotion(boolean enabled) {
+        reduceMotionOverride = enabled;
+    }
+
+    static boolean isReduceMotion() {
+        return reduceMotionOverride;
+    }
+
     static boolean areAnimationsEnabled(Context context) {
+        if (reduceMotionOverride) {
+            return false;
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             return ValueAnimator.areAnimatorsEnabled();
         }

@@ -235,17 +235,17 @@ final class HomeSection {
         bar.addView(makeCircleIconButton(activity, palette, 42f, 18f,
             palette.surface, palette.hairline, 0.8f,
             VectorGlyphDrawable.Glyph.STATUS_PULSE, palette.ink, "连接状态",
-            cb::onOpenDiagnostics), UiModels.rightMarginLp(activity, 8f));
+            8f, cb::onOpenDiagnostics));
 
         bar.addView(makeCircleIconButton(activity, palette, 42f, 18f,
             palette.surface, palette.hairline, 0.8f,
             VectorGlyphDrawable.Glyph.KEY_PAIR, palette.ink, "局域网配对",
-            cb::onOpenLanManualConnect), UiModels.rightMarginLp(activity, 8f));
+            8f, cb::onOpenLanManualConnect));
 
-        bar.addView(makeCircleIconButton(activity, palette, 42f, 19f,
+        bar.addView(makeCircleIconButton(activity, palette, 42f, 18f,
             palette.surface, palette.hairline, 0.8f,
             VectorGlyphDrawable.Glyph.GEAR, palette.ink, "设置",
-            cb::onOpenSettings));
+            0f, cb::onOpenSettings));
 
         return bar;
     }
@@ -622,13 +622,13 @@ final class HomeSection {
             palette.surface, palette.hairline, 0.8f,
             state.gridLayout ? VectorGlyphDrawable.Glyph.LIST : VectorGlyphDrawable.Glyph.GRID,
             palette.ink, "切换视图",
-            cb::onToggleModesViewStyle), UiModels.rightMarginLp(activity, 8f));
+            8f, cb::onToggleModesViewStyle));
 
         bar.addView(makeCircleIconButton(
-            activity, palette, 36f, 18f,
+            activity, palette, 36f, 17f,
             palette.surface, palette.hairline, 0.8f,
             VectorGlyphDrawable.Glyph.GEAR, palette.ink, "设置",
-            cb::onOpenSettings));
+            0f, cb::onOpenSettings));
 
         return bar;
     }
@@ -852,6 +852,22 @@ final class HomeSection {
                                      int iconColor,
                                      String contentDesc,
                                      Runnable onTap) {
+        return makeCircleIconButton(activity, palette, sizeDp, iconDp,
+            fillColor, strokeColor, strokeDp, glyph, iconColor, contentDesc, 0f, onTap);
+    }
+
+    static View makeCircleIconButton(Activity activity,
+                                     StudioDrawables.Palette palette,
+                                     float sizeDp,
+                                     float iconDp,
+                                     int fillColor,
+                                     int strokeColor,
+                                     float strokeDp,
+                                     VectorGlyphDrawable.Glyph glyph,
+                                     int iconColor,
+                                     String contentDesc,
+                                     float rightMarginDp,
+                                     Runnable onTap) {
         final FrameLayout btn = new FrameLayout(activity);
         btn.setClickable(true);
         btn.setFocusable(true);
@@ -860,8 +876,12 @@ final class HomeSection {
         final ImageView iv = UiIcons.glyphImage(activity, glyph, iconColor, iconDp);
         final int px = UiModels.dp(activity, iconDp);
         btn.addView(iv, new FrameLayout.LayoutParams(px, px, Gravity.CENTER));
-        btn.setLayoutParams(new LinearLayout.LayoutParams(
-            UiModels.dp(activity, sizeDp), UiModels.dp(activity, sizeDp)));
+        final LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+            UiModels.dp(activity, sizeDp), UiModels.dp(activity, sizeDp));
+        if (rightMarginDp > 0f) {
+            lp.rightMargin = UiModels.dp(activity, rightMarginDp);
+        }
+        btn.setLayoutParams(lp);
         UiModels.attachPressScale(btn);
         btn.setOnClickListener(v -> onTap.run());
         return btn;

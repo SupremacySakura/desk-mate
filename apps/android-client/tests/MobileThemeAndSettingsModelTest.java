@@ -159,6 +159,21 @@ public final class MobileThemeAndSettingsModelTest {
         assertEquals("未连接", ThemeTokens.consumerTransportLabel("none"), "none label");
     }
 
+    private static void testMultiFingerGestureBlocking() {
+        // 1 and 2 fingers are never blocked regardless of 3/4-finger toggles
+        assertTrue(!ThemeTokens.shouldBlockMultiFingerGesture(1, false, false), "1-finger never blocked");
+        assertTrue(!ThemeTokens.shouldBlockMultiFingerGesture(2, false, false), "2-finger never blocked");
+        // 3-finger toggle gates 3-finger gestures only
+        assertTrue(!ThemeTokens.shouldBlockMultiFingerGesture(3, true, false), "3-finger allowed when enabled");
+        assertTrue(ThemeTokens.shouldBlockMultiFingerGesture(3, false, true), "3-finger blocked when disabled");
+        assertTrue(ThemeTokens.shouldBlockMultiFingerGesture(3, false, false), "3-finger blocked when both disabled");
+        // 4-finger toggle gates 4+ finger gestures only
+        assertTrue(!ThemeTokens.shouldBlockMultiFingerGesture(4, false, true), "4-finger allowed when enabled");
+        assertTrue(ThemeTokens.shouldBlockMultiFingerGesture(4, true, false), "4-finger blocked when disabled");
+        assertTrue(ThemeTokens.shouldBlockMultiFingerGesture(5, true, false), "5-finger blocked when 4-finger disabled");
+        assertTrue(!ThemeTokens.shouldBlockMultiFingerGesture(5, false, true), "5-finger allowed when 4-finger enabled");
+    }
+
     public static void main(String[] args) {
         testOinkNeutralPalettes();
         testSixPresetAccents();
@@ -166,6 +181,7 @@ public final class MobileThemeAndSettingsModelTest {
         testAppearanceModeResolution();
         testTenMobileSettingsCategories();
         testTransportArbitrationAndStabilityGrading();
+        testMultiFingerGestureBlocking();
         System.out.println("MobileThemeAndSettingsModelTest PASS (" + passed + " assertions)");
     }
 }

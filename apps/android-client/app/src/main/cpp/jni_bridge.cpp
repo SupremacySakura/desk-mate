@@ -363,6 +363,14 @@ Java_dev_deskmate_client_NativeBridge_setTouchEnabled(JNIEnv*, jobject,
 }
 
 JNIEXPORT void JNICALL
+Java_dev_deskmate_client_NativeBridge_setAudioPlaybackEnabled(
+    JNIEnv*, jobject, jlong handle, jboolean enabled) {
+  if (auto* engine = from_handle(handle); engine != nullptr) {
+    engine->set_audio_playback_enabled(enabled == JNI_TRUE);
+  }
+}
+
+JNIEXPORT void JNICALL
 Java_dev_deskmate_client_NativeBridge_setDisplayTrackpadTuning(
     JNIEnv*, jobject, jlong handle, jfloat pointer_speed, jfloat scroll_speed) {
   if (auto* engine = from_handle(handle); engine != nullptr) {
