@@ -1054,9 +1054,12 @@ LanMediaPumpOutput LanClientSession::pump_media(
     const std::uint64_t elapsed_ms = std::max<std::uint64_t>(1ULL, elapsed_us / 1000ULL);
     const std::uint32_t rx_bitrate_kbps = static_cast<std::uint32_t>(
         std::min<std::uint64_t>(1'000'000ULL, (win_rx_bytes_ * 8ULL) / elapsed_ms));
+    // UDP bytes alone (duplicates, in-flight frames) do not make a loss
+    // sample. Do not present an empty window as a healthy link to the host.
+    const bool sampled = reassembler_->has_window_samples();
     const auto fb = reassembler_->take_window_feedback(rtt_us, rx_bitrate_kbps);
-    if (session.send_lan_transport_feedback(fb) ==
-        deskmate::protocol::SessionCommandStatus::Ok) {
+    if (sampled && session.send_lan_transport_feedback(fb) ==
+                       deskmate::protocol::SessionCommandStatus::Ok) {
       out.feedback_sent = true;
     }
 

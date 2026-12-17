@@ -313,7 +313,7 @@ Session 层，本实现的握手只接受与本地 `kProtocolRevision` 相同的
 | 1 | `flags` | `uint8`，请求置 0；Host 确认响应置位 `kStreamQualityFlagAck (0x01)` |
 | 2 | `quality_preset` | `uint8`：`0=Standard`（标准流畅）、`1=TextSharp`（文字清晰） |
 | 3 | `chroma_hint` | `uint8`：`0=Auto420`（默认）、`1=Prefer444`（预留） |
-| 4 | `max_bitrate_mbps` | LE `uint16`：`0=自动`，非零有效范围 `5..120` Mbps |
+| 4 | `max_bitrate_mbps` | LE `uint16`：`0=自动`，非零有效范围 `5..120` Mbps。局域网自适应码率受此上限约束，详见 [UDP 反馈与 ABR](./lan-protocol-v2.md#63-接收重组25ms-超时丢弃与-aimd-abr) |
 | 6 | `reserved` | LE `uint16`，必须为 0 |
 | 8 | `reserved2` | LE `uint32`，必须为 0 |
 

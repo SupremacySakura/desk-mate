@@ -301,10 +301,44 @@ void LanVideoReassembler::reset_stream(std::uint32_t video_stream_id,
   for (auto& slot : slots_) {
     slot = FrameSlot{};
   }
-  has_last_completed_seq_ = false;
-  last_completed_seq_ = 0;
+  pending_ = {};
+  next_receipt_ = 0;
+  last_retired_seq_.reset();
+  win_received_shards_ = 0;
+  win_expected_shards_ = 0;
+  win_fec_recovered_ = 0;
+  win_unrecoverable_ = 0;
   has_prev_transit_ = false;
   prev_transit_us_ = 0;
+  jitter_ewma_us_ = 0;
+  stats_.jitter_us = 0;
+}
+
+void LanVideoReassembler::retire(std::uint32_t seq) noexcept {
+  if (!last_retired_seq_ || seq_is_older(*last_retired_seq_, seq)) {
+    last_retired_seq_ = seq;
+  }
+}
+
+void LanVideoReassembler::account_shards(const ShardReceipt& receipt) noexcept {
+  // Charge both sides of the fraction to the same window, even for frames
+  // whose first arrival preceded the last feedback report.
+  const auto expected = receipt.present.size();
+  stats_.expected_shards += expected;
+  stats_.received_shards += receipt.received_count;
+  win_expected_shards_ += expected;
+  win_received_shards_ += receipt.received_count;
+}
+
+void LanVideoReassembler::finish_receipt(PendingReceipt& receipt) noexcept {
+  if (receipt.present.empty()) {
+    return;
+  }
+  account_shards(receipt);
+  if (receipt.recovered) {
+    ++win_fec_recovered_;
+  }
+  receipt = {};
 }
 
 bool LanVideoReassembler::maybe_trigger_idr(std::uint64_t now_us) noexcept {
@@ -322,10 +356,8 @@ void LanVideoReassembler::drop_slot_unrecoverable(FrameSlot& slot,
   if (!slot.active) {
     return;
   }
-  const std::uint64_t total_expected =
-      static_cast<std::uint64_t>(slot.data_shards) + slot.parity_shards;
-  stats_.expected_shards += total_expected;
-  win_expected_shards_ += total_expected;
+  retire(slot.frame_seq);
+  account_shards(slot);
   ++stats_.unrecoverable_frames;
   ++win_unrecoverable_;
   slot = FrameSlot{};
@@ -379,11 +411,28 @@ LanReassembleResult LanVideoReassembler::feed_datagram(
     return result;
   }
 
-  // Drop shards belonging to already completed or older frames.
-  if (has_last_completed_seq_ &&
-      seq_is_older_or_equal(hdr.frame_seq, last_completed_seq_)) {
-    ++stats_.rejected_shards;
-    return result;
+  FrameSlot* target = nullptr;
+  for (auto& slot : slots_) {
+    if (slot.active && slot.frame_seq == hdr.frame_seq) {
+      target = &slot;
+      break;
+    }
+  }
+  PendingReceipt* late = nullptr;
+  if (!target && last_retired_seq_ &&
+      seq_is_older_or_equal(hdr.frame_seq, *last_retired_seq_)) {
+    for (auto& receipt : pending_) {
+      if (!receipt.present.empty() && receipt.frame_seq == hdr.frame_seq &&
+          now_us >= receipt.completed_us &&
+          now_us - receipt.completed_us <= kMaxLanFrameWaitUs) {
+        late = &receipt;
+        break;
+      }
+    }
+    if (!late) {
+      ++stats_.rejected_shards;
+      return result;
+    }
   }
 
   // Verify Poly1305 tag and decrypt payload before mutating any slot state.
@@ -401,12 +450,29 @@ LanReassembleResult LanVideoReassembler::feed_datagram(
     return result;
   }
 
-  // Locate existing slot or allocate one.
-  FrameSlot* target = nullptr;
-  for (auto& slot : slots_) {
-    if (slot.active && slot.frame_seq == hdr.frame_seq) {
-      target = &slot;
-      break;
+  // Count a late shard only after authenticating it, checking metadata and
+  // deduplicating. It never re-enters the decoder or the jitter estimator.
+  ShardReceipt* receipt = late ? static_cast<ShardReceipt*>(late) : target;
+  if (receipt) {
+    if (receipt->data_shards != hdr.data_shards ||
+        receipt->parity_shards != hdr.parity_shards ||
+        receipt->frame_total_bytes != hdr.frame_total_bytes ||
+        receipt->timestamp_us != hdr.timestamp_us ||
+        receipt->shard_size != shard_size) {
+      ++stats_.rejected_shards;
+      return result;
+    }
+    if (receipt->present[hdr.shard_index]) {
+      ++stats_.duplicate_shards;
+      result.status = LanReassembleStatus::Incomplete;
+      return result;
+    }
+    if (late) {
+      late->present[hdr.shard_index] = true;
+      if (++late->received_count == late->present.size()) {
+        finish_receipt(*late);
+      }
+      return result;
     }
   }
 
@@ -448,27 +514,11 @@ LanReassembleResult LanVideoReassembler::feed_datagram(
     target->received_count = 0;
     target->shards.assign(total, std::vector<std::uint8_t>(shard_size, 0));
     target->present.assign(total, false);
-  } else {
-    // Consistency check against first shard of this frame.
-    if (target->data_shards != hdr.data_shards ||
-        target->parity_shards != hdr.parity_shards ||
-        target->frame_total_bytes != hdr.frame_total_bytes ||
-        target->shard_size != shard_size) {
-      ++stats_.rejected_shards;
-      return result;
-    }
-    if (target->present[hdr.shard_index]) {
-      ++stats_.duplicate_shards;
-      result.status = LanReassembleStatus::Incomplete;
-      return result;
-    }
   }
 
   target->shards[hdr.shard_index] = std::move(plain);
   target->present[hdr.shard_index] = true;
   ++target->received_count;
-  ++stats_.received_shards;
-  ++win_received_shards_;
   update_jitter(now_us, hdr.timestamp_us);
 
   if (target->received_count < target->data_shards) {
@@ -516,23 +566,26 @@ LanReassembleResult LanVideoReassembler::feed_datagram(
     copied += take;
   }
 
-  // Account expected shards for loss rate estimation.
-  const std::uint64_t expected_for_frame =
-      static_cast<std::uint64_t>(k) + m;
-  stats_.expected_shards += expected_for_frame;
-  win_expected_shards_ += expected_for_frame;
   ++stats_.completed_frames;
   if (dec_stats.used_fast_path) {
     ++stats_.fast_path_frames;
   } else {
     ++stats_.fec_recovered_frames;
-    ++win_fec_recovered_;
   }
 
   const std::uint32_t completed_seq = target->frame_seq;
+  if (target->received_count == k + m) {
+    account_shards(*target);
+  } else {
+    auto& pending = pending_[next_receipt_];
+    next_receipt_ = (next_receipt_ + 1) % pending_.size();
+    finish_receipt(pending);
+    static_cast<ShardReceipt&>(pending) = std::move(*target);
+    pending.completed_us = now_us;
+    pending.recovered = frame.recovered_by_fec;
+  }
   *target = FrameSlot{};
-  has_last_completed_seq_ = true;
-  last_completed_seq_ = completed_seq;
+  retire(completed_seq);
 
   // Evict any older incomplete frames (zero head-of-line blocking).
   for (auto& slot : slots_) {
@@ -549,6 +602,12 @@ LanReassembleResult LanVideoReassembler::feed_datagram(
 
 bool LanVideoReassembler::expire_stale_frames(
     std::uint64_t now_us, std::uint64_t target_frame_interval_us) noexcept {
+  for (auto& receipt : pending_) {
+    if (!receipt.present.empty() && now_us >= receipt.completed_us &&
+        now_us - receipt.completed_us > kMaxLanFrameWaitUs) {
+      finish_receipt(receipt);
+    }
+  }
   const std::uint64_t max_wait =
       target_frame_interval_us == 0
           ? kMaxLanFrameWaitUs
@@ -609,13 +668,20 @@ LanAbrController::LanAbrController(std::uint32_t initial_bitrate_kbps,
 
 void LanAbrController::set_max_bitrate_kbps(
     std::uint32_t max_bitrate_kbps) noexcept {
-  max_bitrate_kbps_ = std::max(min_bitrate_kbps_, max_bitrate_kbps);
+  // A 5 Mbps user limit may be below the default 6 Mbps ABR floor. Restore
+  // the original floor when that limit is lifted.
+  max_bitrate_kbps_ = std::max(1000U, max_bitrate_kbps);
   target_bitrate_kbps_ =
-      std::clamp(target_bitrate_kbps_, min_bitrate_kbps_, max_bitrate_kbps_);
+      std::clamp(target_bitrate_kbps_, min_bitrate_kbps(), max_bitrate_kbps_);
 }
 
 std::uint32_t LanAbrController::update(
     const deskmate::protocol::LanTransportFeedbackMessage& feedback) noexcept {
+  // Older clients may still send empty reports with the last jitter EWMA.
+  if (feedback.rx_bitrate_kbps == 0 && feedback.loss_ppm == 0 &&
+      feedback.fec_recovered_frames == 0 && feedback.unrecoverable_frames == 0) {
+    return target_bitrate_kbps_;
+  }
   const bool is_bad = feedback.unrecoverable_frames > 0 ||
                       feedback.loss_ppm > 40'000u ||
                       feedback.jitter_us > 15'000u;
@@ -626,7 +692,7 @@ std::uint32_t LanAbrController::update(
       const std::uint64_t reduced =
           (static_cast<std::uint64_t>(target_bitrate_kbps_) * 3ULL) / 4ULL;
       target_bitrate_kbps_ = std::max<std::uint32_t>(
-          min_bitrate_kbps_, static_cast<std::uint32_t>(reduced));
+          min_bitrate_kbps(), static_cast<std::uint32_t>(reduced));
       consecutive_bad_ = 0;
     }
     return target_bitrate_kbps_;

@@ -916,12 +916,9 @@ extension AppController {
                    snap.isLan == true,
                    let targetKbps = snap.lanTargetBitrateKbps,
                    targetKbps > 0 {
-                    let targetInt = Int(targetKbps)
-                    let lastInt = Int(channel.lastAppliedAbrBitrateKbps)
-                    if lastInt == 0 || abs(targetInt - lastInt) >= 250 {
-                        channel.lastAppliedAbrBitrateKbps = targetKbps
-                        channel.capture?.updateDynamicBitrate(kbps: targetInt)
-                    }
+                    // The encoder deduplicates against its own configured rate.
+                    // A channel can outlive (or still be waiting for) its encoder.
+                    channel.capture?.updateDynamicBitrate(kbps: Int(targetKbps))
                 }
             }
             TouchBarCoordinator.shared.tick(bridge: bridge, linkIDs: activeLinks.map(\.linkID))

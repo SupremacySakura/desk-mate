@@ -162,7 +162,6 @@ final class DeviceChannel {
     var lastMetricTxBytes: UInt64 = 0
     var liveFps: Int = 0
     var liveBitrateMbps: Double = 0.0
-    var lastAppliedAbrBitrateKbps: UInt32 = 0
     var nextKeyframeRetry: Double = 0.0
     var lastReportedEncoded: Int = -1
     var lastDeviceTouchTime: Double = 0.0

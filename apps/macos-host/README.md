@@ -3,6 +3,8 @@
 产品端 Host 应用：把一块 **Extended Display** 采集、硬件编码，经 AOA 有线链路
 送到 HarmonyOS 平板/手机，并把设备回传的触控或「键盘与触控板」（`SetWorkMode` 热切换）输入注入回系统。
 
+局域网连接时，VideoToolbox 按 [UDP 反馈](../../docs/lan-protocol-v2.md) 调整编码目标，并遵守客户端最高码率。诊断里的 `abr` 表示控制器目标，`targetMbps` 表示编码器配置值。
+
 ## 安装
 
 - **Homebrew Cask（推荐 · 免隔离弹窗）**：`brew install --cask --no-quarantine SupremacySakura/tap/deskmate`（模板位于 `packaging/homebrew/deskmate.rb.tmpl`，由 `scripts/render-homebrew-cask.py` 在发版工作流自动同步）。

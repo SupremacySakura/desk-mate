@@ -1221,6 +1221,150 @@ void test_udp_video_plane_loss_simulation() {
   }
 }
 
+void test_lan_feedback_order_and_abr() {
+  // Feed the actual fragmenter, reassembler, wire codec and controller. A
+  // transport can be lossless even when the decoder needed a parity shard.
+  for (const std::size_t k : {1U, 3U}) {
+    for (const bool parity_first : {false, true}) {
+      LanVideoFragmenter tx({}, 1, 1);
+      LanVideoReassembler rx({}, 1, 1);
+      LanAbrController abr(24000, 80000);
+      std::vector<std::uint8_t> payload(1200 * k - 10, 0x61);
+      std::uint32_t loss = 0;
+      std::uint32_t seq = 0;
+      for (unsigned w = 0; w < 12; ++w) {
+        for (unsigned n = 0; n < 36; ++n) {
+          const auto now = 250000ULL * w + n * 6944ULL;
+          const auto f = tx.fragment_and_encrypt(
+              payload, ++seq, now, false, false, loss, LanFecMode::Auto);
+          CHECK_EQ(f.data_shards, k);
+          CHECK_EQ(f.parity_shards, 1U);
+          for (std::size_t i = 0; i <= k; ++i) {
+            const auto index = parity_first ? k - i : i;
+            const auto r = rx.feed_datagram(f.datagrams[index], now + i);
+            CHECK_EQ(r.frame.has_value(), i + 1 == k);
+            if (r.frame) {
+              CHECK_EQ(r.frame->payload, payload);
+              CHECK_EQ(r.frame->recovered_by_fec, parity_first);
+            }
+          }
+        }
+        const auto fb = rx.take_window_feedback(0, 5000);
+        loss = fb.loss_ppm;
+        CHECK_EQ(loss, 0U);
+        CHECK_EQ(fb.fec_recovered_frames, parity_first ? 36U : 0U);
+        CHECK_EQ(fb.unrecoverable_frames, 0U);
+        const auto wire = encode_lan_transport_feedback(fb);
+        const auto decoded = decode_lan_transport_feedback(wire.value());
+        CHECK_EQ(abr.update(decoded.value()), w == 11 ? 26400U : 24000U);
+      }
+      CHECK_EQ(rx.stats().completed_frames, 432U);
+      CHECK_EQ(rx.stats().received_shards, 432U * (k + 1));
+      CHECK_EQ(rx.stats().expected_shards, rx.stats().received_shards);
+    }
+  }
+}
+
+void test_lan_feedback_loss_and_windows() {
+  LanVideoFragmenter tx({}, 1, 1);
+  LanVideoReassembler rx({}, 1, 1);
+  LanAbrController abr(24000, 80000);
+  const std::vector<std::uint8_t> payload(3000, 0x31);
+  std::uint32_t seq = 0;
+  const auto make = [&](std::uint64_t now, LanFecMode mode) {
+    return tx.fragment_and_encrypt(payload, ++seq, now, false, false, 0, mode);
+  };
+
+  // Data, duplicates and the final shard straddle multiple sample boundaries.
+  auto f = make(250000, LanFecMode::Auto);
+  (void)rx.feed_datagram(f.datagrams[1], 250000);
+  (void)rx.feed_datagram(f.datagrams[1], 250001);
+  (void)rx.feed_datagram(f.datagrams[0], 250002);
+  CHECK_EQ(rx.take_window_feedback(0, 90).loss_ppm, 0U);
+  CHECK(rx.feed_datagram(f.datagrams[2], 250003).frame.has_value());
+  CHECK_EQ(rx.take_window_feedback(0, 40).loss_ppm, 0U);
+  (void)rx.feed_datagram(f.datagrams[2], 250004);
+  auto corrupt = f.datagrams[3];
+  corrupt.back() ^= 1;
+  (void)rx.feed_datagram(corrupt, 250005);
+  CHECK_EQ(rx.stats().duplicate_shards, 2U);
+  CHECK_EQ(rx.stats().rejected_shards, 1U);
+  auto next = make(256000, LanFecMode::Off);
+  (void)rx.feed_datagram(next.datagrams[2], 256000);
+  (void)rx.feed_datagram(next.datagrams[1], 256001);
+  CHECK(rx.feed_datagram(next.datagrams[0], 256002).frame.has_value());
+  CHECK(!rx.feed_datagram(f.datagrams[3], 256003).frame.has_value());
+  (void)rx.feed_datagram(f.datagrams[3], 256004);
+  CHECK_EQ(rx.take_window_feedback(0, 100).loss_ppm, 0U);
+  CHECK_EQ(rx.stats().received_shards, 7U);
+  CHECK_EQ(rx.stats().expected_shards, 7U);
+
+  // Actual loss, first data then parity. Recovery still produces a frame,
+  // and both losses count after the bounded accounting grace period.
+  for (unsigned w = 0; w < 2; ++w) {
+    const auto now = 500000ULL + w * 250000ULL;
+    f = make(now, LanFecMode::Auto);
+    const unsigned missing = w == 0 ? 0 : 3;
+    for (unsigned i = 0; i < 4; ++i) {
+      if (i != missing) (void)rx.feed_datagram(f.datagrams[i], now);
+    }
+    CHECK(!rx.expire_stale_frames(now + 26000, 6944));
+    const auto fb = rx.take_window_feedback(0, 100);
+    CHECK_EQ(fb.loss_ppm, 250000U);
+    CHECK_EQ(fb.fec_recovered_frames, w == 0 ? 1U : 0U);
+    CHECK_EQ(fb.unrecoverable_frames, 0U);
+    CHECK_EQ(abr.update(fb), w == 0 ? 24000U : 18000U);
+    CHECK(!rx.feed_datagram(f.datagrams[missing], now + 27000).frame);
+  }
+  CHECK_EQ(rx.stats().completed_frames, 4U);
+  CHECK_EQ(rx.stats().received_shards, 13U);
+  CHECK_EQ(rx.stats().expected_shards, 15U);
+
+  // Empty windows (including stale jitter) cannot raise or lower the target.
+  for (int i = 0; i < 14; ++i) {
+    auto fb = rx.take_window_feedback(0, 0);
+    if (i >= 12) fb.jitter_us = 20000;
+    CHECK_EQ(abr.update(fb), 18000U);
+  }
+  for (unsigned w = 0; w < 12; ++w) {
+    const auto now = 1000000ULL + w * 250000ULL;
+    f = make(now, LanFecMode::Off);
+    (void)rx.feed_datagram(f.datagrams[0], now);
+    (void)rx.feed_datagram(f.datagrams[1], now);
+    CHECK_EQ(rx.take_window_feedback(0, 80).loss_ppm, 0U);
+    CHECK(rx.feed_datagram(f.datagrams[2], now + 1).frame.has_value());
+    const auto fb = rx.take_window_feedback(0, 40);
+    CHECK_EQ(fb.loss_ppm, 0U);
+    CHECK_EQ(abr.update(fb), w == 11 ? 19800U : 18000U);
+  }
+
+  // Timeout without FEC must charge 1/3 once, even if the last data arrives.
+  f = make(4000000, LanFecMode::Off);
+  (void)rx.feed_datagram(f.datagrams[0], 4000000);
+  (void)rx.feed_datagram(f.datagrams[1], 4000000);
+  (void)rx.take_window_feedback(0, 80);
+  CHECK(rx.expire_stale_frames(4015000, 6944));
+  const auto fb = rx.take_window_feedback(0, 0);
+  CHECK_EQ(fb.loss_ppm, 333333U);
+  CHECK_EQ(fb.unrecoverable_frames, 1U);
+  (void)rx.feed_datagram(f.datagrams[2], 4016000);
+  (void)rx.expire_stale_frames(4050000, 6944);
+  CHECK_EQ(rx.stats().unrecoverable_frames, 1U);
+
+  // Reset discards in-flight masks, pending loss samples and stale jitter.
+  f = make(4100000, LanFecMode::Auto);
+  (void)rx.feed_datagram(f.datagrams[3], 4100000);
+  (void)rx.feed_datagram(f.datagrams[1], 4100001);
+  CHECK(rx.feed_datagram(f.datagrams[2], 4100002).frame.has_value());
+  CHECK(!rx.has_window_samples());
+  rx.reset_stream(2, 0);
+  CHECK(!rx.feed_datagram(f.datagrams[0], 4100010).frame);
+  (void)rx.expire_stale_frames(4200000, 6944);
+  CHECK(!rx.has_window_samples());
+  CHECK_EQ(rx.stats().jitter_us, 0U);
+  CHECK_EQ(rx.take_window_feedback(0, 0).fec_recovered_frames, 0U);
+}
+
 // ============================================================================
 // 5. Protocol 0x1B / 0x1C Validation & DeviceTransportArbiter
 // ============================================================================
@@ -1618,6 +1762,8 @@ int main() {
        test_encrypted_byte_io_and_full_session},
       {"rs_fec_and_policy", test_rs_fec_and_policy},
       {"udp_video_plane_loss_simulation", test_udp_video_plane_loss_simulation},
+      {"lan_feedback_order_and_abr", test_lan_feedback_order_and_abr},
+      {"lan_feedback_loss_and_windows", test_lan_feedback_loss_and_windows},
       {"protocol_0x1b_0x1c_and_arbiter", test_protocol_0x1b_0x1c_and_arbiter},
   };
 

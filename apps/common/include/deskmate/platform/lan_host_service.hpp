@@ -265,6 +265,8 @@ class LanUdpVideoSender {
       const deskmate::protocol::LanTransportFeedbackMessage& feedback) noexcept;
 
   void set_max_bitrate_kbps(std::uint32_t max_bitrate_kbps) noexcept;
+  // A client limit of zero restores the configured LAN ceiling.
+  void set_stream_bitrate_limit_mbps(std::uint16_t max_mbps) noexcept;
 
   // Sends an Annex-B video frame via UDP/RS-FEC if bound and within UDP block
   // limits; otherwise returns `FallbackToTcp` so the caller sends via
@@ -286,6 +288,7 @@ class LanUdpVideoSender {
 
   deskmate::lan::LanVideoFragmenter fragmenter_;
   deskmate::lan::LanAbrController abr_;
+  const std::uint32_t configured_max_bitrate_kbps_;
 
   deskmate::protocol::LanFecMode fec_mode_{
       deskmate::protocol::LanFecMode::Auto};

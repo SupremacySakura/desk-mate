@@ -988,7 +988,8 @@ LanUdpVideoSender::LanUdpVideoSender(
       session_nonce_(session_nonce),
       fragmenter_(udp_video_key, session_nonce, /*video_stream_id=*/1,
                   /*key_epoch=*/0, deskmate::lan::kDefaultLanShardPayload),
-      abr_(initial_bitrate_kbps, max_bitrate_kbps, min_bitrate_kbps) {
+      abr_(initial_bitrate_kbps, max_bitrate_kbps, min_bitrate_kbps),
+      configured_max_bitrate_kbps_(abr_.max_bitrate_kbps()) {
   metrics_.target_bitrate_kbps = abr_.target_bitrate_kbps();
 }
 
@@ -1113,8 +1114,19 @@ std::uint32_t LanUdpVideoSender::on_transport_feedback(
 void LanUdpVideoSender::set_max_bitrate_kbps(
     std::uint32_t max_bitrate_kbps) noexcept {
   std::lock_guard<std::mutex> lock(mutex_);
+  if (abr_.max_bitrate_kbps() == max_bitrate_kbps) {
+    return;
+  }
   abr_.set_max_bitrate_kbps(max_bitrate_kbps);
   metrics_.target_bitrate_kbps = abr_.target_bitrate_kbps();
+}
+
+void LanUdpVideoSender::set_stream_bitrate_limit_mbps(
+    std::uint16_t max_mbps) noexcept {
+  set_max_bitrate_kbps(max_mbps == 0
+                           ? configured_max_bitrate_kbps_
+                           : std::min(configured_max_bitrate_kbps_,
+                                      static_cast<std::uint32_t>(max_mbps) * 1000U));
 }
 
 LanVideoSendOutcome LanUdpVideoSender::send_video_frame(

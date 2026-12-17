@@ -8,6 +8,8 @@
 - Bundle：`com.supremacy.deskmate`
 - 目标设备：`tablet`、`phone`（首发支持平板与手机；平板实测 MatePad Pro `MRDI-W00`，OpenHarmony 7.0.0.111 / API 26）
 
+局域网 UDP 模式下，分片足够重组时立即送入 AVCodec。交帧后 25 ms 内到达的有效分片仍可计入[丢包统计](../../docs/lan-protocol-v2.md)，没有结算样本的窗口跳过反馈。
+
 ## 构建
 
 需要 DevEco Studio 的 SDK、hvigor 与自带 JBR。命令行方式：

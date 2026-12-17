@@ -778,9 +778,37 @@ void test_pending_handshake_cap_and_concurrent_qr_token_single_use() {
   std::filesystem::remove(trust_path, ec);
 }
 
+void test_lan_stream_bitrate_limit() {
+  deskmate::platform::LanUdpVideoSender sender({}, 1, 24000, 30000, 6000);
+  deskmate::protocol::LanTransportFeedbackMessage fb;
+  fb.rx_bitrate_kbps = 14000;
+  sender.set_stream_bitrate_limit_mbps(15);
+  CHECK(sender.metrics().target_bitrate_kbps == 15000);
+  for (int n = 0; n < 12; ++n) {
+    CHECK(sender.on_transport_feedback(fb) == 15000);
+  }
+  fb.loss_ppm = 50000;
+  CHECK(sender.on_transport_feedback(fb) == 15000);
+  CHECK(sender.on_transport_feedback(fb) == 11250);
+  sender.set_stream_bitrate_limit_mbps(0);
+  CHECK(sender.metrics().target_bitrate_kbps == 11250);
+  sender.set_stream_bitrate_limit_mbps(5);
+  CHECK(sender.metrics().target_bitrate_kbps == 5000);
+  CHECK(sender.on_transport_feedback(fb) == 5000);
+  CHECK(sender.on_transport_feedback(fb) == 5000);
+  sender.set_stream_bitrate_limit_mbps(120);
+  CHECK(sender.metrics().target_bitrate_kbps == 6000);
+  fb.loss_ppm = 0;
+  for (int n = 0; n < 240; ++n) {
+    (void)sender.on_transport_feedback(fb);
+  }
+  CHECK(sender.metrics().target_bitrate_kbps == 30000);
+}
+
 }  // namespace
 
 int main() {
+  test_lan_stream_bitrate_limit();
   test_private_lan_policy_rejection();
   test_discovery_responder_loopback();
   test_pairing_lockout_trust_reconnect_and_qr_replay();

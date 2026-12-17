@@ -578,6 +578,8 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
           }
           link->session->pump();
           if (link->is_lan_link && link->lan_udp_video != nullptr) {
+            link->lan_udp_video->set_stream_bitrate_limit_mbps(
+                link->session->stream_quality().max_bitrate_mbps);
             const auto lan_cfgs =
                 link->session->take_lan_video_config_messages();
             for (const auto &cfg : lan_cfgs) {

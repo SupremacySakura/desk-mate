@@ -1046,6 +1046,8 @@ void SessionLink::pump() {
   }
   session_->pump();
   if (lan_udp != nullptr) {
+    lan_udp->set_stream_bitrate_limit_mbps(
+        session_->stream_quality().max_bitrate_mbps);
     const auto lan_cfgs = session_->take_lan_video_config_messages();
     for (const auto& cfg : lan_cfgs) {
       const auto ack = lan_udp->handle_video_config(cfg, now_ns);

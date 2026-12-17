@@ -589,6 +589,13 @@ void test_full_e2e_session_udp_fec_tcp_fallback_and_abr() {
   }
   CHECK(host_got_feedback);
   CHECK(host_peer.udp_video->metrics().rtt_us == 3'200U);
+  CHECK(host_peer.udp_video->metrics().loss_ppm == 0);
+  CHECK(lan_client.stats().loss_ppm == 0);
+
+  // A streaming TCP control channel alone is not a clean UDP sample.
+  sim_now_us += 260'000ULL;
+  CHECK(!lan_client.pump_media(dev_session, sim_now_us, 8'333ULL, 3'200U)
+             .feedback_sent);
 
   lan_client.disconnect();
   std::error_code ec;

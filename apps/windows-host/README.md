@@ -2,6 +2,8 @@
 
 Windows 主控端：提供 **Alabaster Studio** 自绘工作台界面（Direct2D / DirectWrite + 系统托盘），持续发现 USB AOA 设备、管理 **Parsec VDD / MttVDD** 独立虚拟扩展屏、以 DXGI Desktop Duplication / Media Foundation（支持 8-bit NV12 与 10-bit P010 HEVC Main10 / HDR10）硬编推流，并将 Android / HarmonyOS 回传触控通过 `CreateSyntheticPointerDevice` / `SendInput` 注入系统。
 
+局域网连接时，主机根据 [UDP 反馈](../../docs/lan-protocol-v2.md) 调整 Media Foundation 编码目标。客户端选择的最高码率同时限制自适应码率，弱网下仍可继续降档。
+
 ## 前置驱动配置（Windows 真机必读）
 
 > **推荐直接使用一体化安装器 `DeskMate-v*-windows-x64-setup.exe`**：基于 Inno Setup 6 构建，支持中文向导安装到 `%ProgramFiles%\DeskMate`，自动检测并静默安装 Parsec VDD 虚拟屏驱动（若已安装则自动跳过）、可选创建桌面/开始菜单快捷方式与开机自启，并在「设置 → 应用」注册 `桌伴副屏 (DeskMate)` 标准卸载入口（卸载默认保留 Parsec VDD，亦可手动勾选同时卸载）。便携压缩包 `DeskMate-v*-windows-x64.zip` 同步保留，供高级用户绿色免安装使用。

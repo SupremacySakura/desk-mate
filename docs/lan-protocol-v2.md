@@ -150,7 +150,7 @@ deskmate://pair?v=2&ip=<ip>&port=<1..65535>&fp=<16hex>&tok=<32hex>&name=<percent
 
 ### 5.3 `0x1C` `ControlOpcode::LanTransportFeedback`（28 字节 LE）
 
-接收端每 250ms 经加密 TCP 控制通道上报：
+接收端每 250 ms 结算一次。窗口内有已结算的 UDP 帧时，经加密 TCP 控制通道上报下列消息。空窗口跳过上报，保留上一轮码率决策。
 
 | 偏移 | 长度 | 类型 | 字段 | 说明 |
 | :--- | :--- | :--- | :--- | :--- |
@@ -159,10 +159,10 @@ deskmate://pair?v=2&ip=<ip>&port=<1..65535>&fp=<16hex>&tok=<32hex>&name=<percent
 | 2 | 2 | `uint16_le` | `reserved` | 保留，必须为 `0` |
 | 4 | 4 | `uint32_le` | `rtt_us` | 往返时延（微秒） |
 | 8 | 4 | `uint32_le` | `jitter_us` | RFC 3550 到达抖动估计（微秒） |
-| 12 | 4 | `uint32_le` | `loss_ppm` | 窗口丢包率（百万分比，`0..1,000,000`） |
+| 12 | 4 | `uint32_le` | `loss_ppm` | 已结算帧缺失的分片总数 / 这些帧应收的数据与校验分片总数，换算为百万分比并向下取整 |
 | 16 | 4 | `uint32_le` | `fec_recovered_frames` | 窗口内 RS-FEC 成功恢复帧数 |
 | 20 | 4 | `uint32_le` | `unrecoverable_frames` | 窗口内不可恢复丢弃帧数 |
-| 24 | 4 | `uint32_le` | `rx_bitrate_kbps` | 接收端实测码率（kbps） |
+| 24 | 4 | `uint32_le` | `rx_bitrate_kbps` | 本窗口收到的 UDP 数据报速率（kbps），含分片头、认证标签、冗余及重复包 |
 
 ---
 
@@ -210,9 +210,11 @@ deskmate://pair?v=2&ip=<ip>&port=<1..65535>&fp=<16hex>&tok=<32hex>&name=<percent
 - **4 槽位并发重组（`LanVideoReassembler`）**：
   - 严格校验 `session_nonce`、`video_stream_id`、`key_epoch` 与 AEAD Tag；
   - 乱序到达自动归位、重复分片静默去重；
+  - 收到任意 `k` 个有效分片即可交帧。交帧后若还有分片未到，只保留接收位图和元数据，最多保留最近 16 条记录。后到的原始片或校验片仍须通过认证和去重，只参与统计，不再解码。分片到齐、交帧后超过 25 ms 或记录被覆盖时结算一次。FEC 恢复次数按解码时是否重建数据记录，即使原始片随后补齐，恢复次数仍保留。
+  - 每帧的实收、应收和恢复情况在同一个反馈窗口入账。未收齐的在途帧可以跨窗口。完全没有收到任何分片的帧缺少分片总数，且序号跳跃也可能来自大帧回退 TCP，因此不按缺号推算丢包。
   - 帧级等待超时上限为 `min(25,000 us, 2 * target_frame_interval_us)`；超时仍不足 `k` 片则立即丢弃并记为 `unrecoverable_frames`，触发节流周期为 `250 ms` 的 `RequestIdr` 请求信号。
 - **AIMD 自适应码率（`LanAbrController`）**：
-  - 每 250ms 接收 `LanTransportFeedbackMessage`：
+  - 两个桌面端默认从 24 Mbps 起步，自动上限 80 Mbps。客户端设置了最高码率时取它和局域网上限的较小值，显式设为 5 Mbps 时也遵守。放宽上限后保留当前网络降档结果，随有效反馈逐步恢复。
   - 连续 2 个窗口出现 `loss_ppm > 40,000` 或 `unrecoverable_frames > 0` 或 `jitter_us > 15,000` 时，乘性降低 `0.75x`（`3/4`，不低于 `min_bitrate_kbps`，默认 `6000 kbps`）；
   - 连续 12 个窗口保持 `loss_ppm < 10,000` 且 `unrecoverable_frames == 0` 时，加性爬升 `+10%`（不超过 `max_bitrate_kbps`）。
 

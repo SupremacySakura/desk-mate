@@ -4,6 +4,7 @@
 #include "deskmate/lan_fec.hpp"
 #include "deskmate/protocol.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -161,28 +162,45 @@ class LanVideoReassembler {
     return stats_;
   }
 
+  [[nodiscard]] bool has_window_samples() const noexcept {
+    return win_expected_shards_ != 0;
+  }
+
   // Builds a 250ms window LanTransportFeedbackMessage and resets window counters.
   [[nodiscard]] deskmate::protocol::LanTransportFeedbackMessage
   take_window_feedback(std::uint32_t rtt_us,
                        std::uint32_t rx_bitrate_kbps) noexcept;
 
  private:
-  struct FrameSlot {
-    bool active{false};
+  // Retain only the receipt mask after immediate delivery. Late parity (or
+  // original data after FEC) can still arrive before the loss sample closes.
+  struct ShardReceipt {
     std::uint32_t frame_seq{0};
-    std::uint64_t first_arrival_us{0};
     std::uint64_t timestamp_us{0};
     std::uint32_t frame_total_bytes{0};
     std::size_t shard_size{0};
     std::uint8_t data_shards{0};
     std::uint8_t parity_shards{0};
-    bool is_keyframe{false};
-    bool is_recovery_idr{false};
     std::uint16_t received_count{0};
-    std::vector<std::vector<std::uint8_t>> shards;
     std::vector<bool> present;
   };
 
+  struct FrameSlot : ShardReceipt {
+    bool active{false};
+    std::uint64_t first_arrival_us{0};
+    bool is_keyframe{false};
+    bool is_recovery_idr{false};
+    std::vector<std::vector<std::uint8_t>> shards;
+  };
+
+  struct PendingReceipt : ShardReceipt {
+    std::uint64_t completed_us{0};
+    bool recovered{false};
+  };
+
+  void retire(std::uint32_t seq) noexcept;
+  void account_shards(const ShardReceipt& receipt) noexcept;
+  void finish_receipt(PendingReceipt& receipt) noexcept;
   bool maybe_trigger_idr(std::uint64_t now_us) noexcept;
   void drop_slot_unrecoverable(FrameSlot& slot, std::uint64_t now_us,
                                bool& request_idr) noexcept;
@@ -194,8 +212,11 @@ class LanVideoReassembler {
   std::uint8_t key_epoch_{0};
 
   std::array<FrameSlot, kMaxInFlightLanVideoFrames> slots_{};
-  bool has_last_completed_seq_{false};
-  std::uint32_t last_completed_seq_{0};
+  std::optional<std::uint32_t> last_retired_seq_;
+  // 16 receipts cover over twice the 25ms grace at 240 fps. Never retain
+  // frame payloads or consume one of the four reassembly slots for accounting.
+  std::array<PendingReceipt, 16> pending_{};
+  std::size_t next_receipt_{0};
   std::optional<std::uint64_t> last_idr_request_us_;
 
   bool has_prev_transit_{false};
@@ -225,7 +246,7 @@ class LanAbrController {
     return target_bitrate_kbps_;
   }
   [[nodiscard]] std::uint32_t min_bitrate_kbps() const noexcept {
-    return min_bitrate_kbps_;
+    return std::min(min_bitrate_kbps_, max_bitrate_kbps_);
   }
   [[nodiscard]] std::uint32_t max_bitrate_kbps() const noexcept {
     return max_bitrate_kbps_;
