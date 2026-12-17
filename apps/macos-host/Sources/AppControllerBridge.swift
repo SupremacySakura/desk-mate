@@ -419,6 +419,12 @@ extension AppController {
                     deviceName: channel.deviceName
                 )
             }()
+            let linkSnap = channel.lastBridgeLinkSnapshot
+            let isLan = linkSnap?.isLan ?? false
+            let transportLabel = isLan ? (linkSnap?.transport ?? "LAN UDP+FEC") : "USB"
+            let lanRttMs = isLan ? (Double(linkSnap?.lanRttUs ?? 0) / 1000.0) : 0.0
+            let lanLossPercent = isLan ? (Double(linkSnap?.lanLossPpm ?? 0) / 10000.0) : 0.0
+            let lanFecRecovered = UInt64(linkSnap?.lanFecRecovered ?? 0)
             return ActiveDisplaySessionState(
                 linkID: channel.linkID,
                 deviceID: channel.deviceID,
@@ -444,6 +450,11 @@ extension AppController {
                 liveBitrateMbps: channel.liveBitrateMbps,
                 inputEventCount: Int(channel.inputEvents),
                 displayID: channel.displaySession?.info.displayID,
+                isLan: isLan,
+                transportLabel: transportLabel,
+                lanRttMs: lanRttMs,
+                lanLossPercent: lanLossPercent,
+                lanFecRecovered: lanFecRecovered,
                 error: channel.captureError ?? (channel.bridgeError.isEmpty ? nil : channel.bridgeError)
             )
         }
@@ -472,6 +483,9 @@ extension AppController {
             preferences: SystemMacTrackpadPreferencesProvider().currentPreferences()
         ).summary
         view.touchCapability = touchCapability
+        view.pointerSpeedGain = pointerSpeedGain
+        view.hardwareHdr10Supported = VideoEncoderCore.supportsHardwareMain10()
+        view.performanceMonitorVisible = performanceMonitorController?.isVisible ?? false
         view.autoVirtualDisplay = autoVirtualDisplay
         view.windowSnapbackEnabled = windowSnapbackEnabled
         view.position = targetChannel?.position ?? displayPosition

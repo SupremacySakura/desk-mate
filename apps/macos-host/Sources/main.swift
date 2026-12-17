@@ -113,8 +113,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var statusItem: NSStatusItem?
     var statusSummaryMenuItem: NSMenuItem?
     var statusServiceToggleMenuItem: NSMenuItem?
+    var statusPerfMonitorMenuItem: NSMenuItem?
     var lastStatusSummaryTitle = ""
     var window: NSWindow?
+    var performanceMonitorController: PerformanceMonitorPanelController?
     let windowModel = HostWindowModel()
     var selectedSource: UInt32?
     var autoVirtualDisplay = true
@@ -134,6 +136,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var activeAudioLinkIDs: [UInt64] = []
     var touchInputMode: TouchInputMode = .compatibleGestures
     var multiFingerGestureMode: MultiFingerGestureMode = .auto
+    var pointerSpeedGain: Double = 1.0
     var touchCapability = InputInjector.capabilityStatus()
     let startupManager = StartupServiceManager()
     var startupStatus = StartupStatus()
@@ -162,6 +165,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
     static let autoStartPreference = "autoStartService"
     static let autoConnectOnPlugPreference = "autoConnectOnPlug"
     static let lanEnabledPreference = "lanServiceEnabled"
+    static let pointerSpeedGainPreference = "pointerSpeedGain"
     static let idleFrameRatePolicyPreference = IdleFrameRatePolicy.userDefaultsKey
 
     let inputDrainLock = NSLock()
@@ -262,6 +266,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
         } else {
             self.lanEnabled = true
         }
+        if UserDefaults.standard.object(forKey: Self.pointerSpeedGainPreference) != nil {
+            let savedGain = UserDefaults.standard.double(forKey: Self.pointerSpeedGainPreference)
+            self.pointerSpeedGain = max(0.5, min(2.0, savedGain))
+        }
         self.idleFrameRatePolicy = IdleFrameRatePolicy.load(
             from: .standard,
             key: Self.idleFrameRatePolicyPreference
@@ -277,8 +285,31 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
             reason: "DeskMate real-time extended display streaming"
         )
         NSApp.setActivationPolicy(.regular)
+        OinkThemeStore.shared.applyAppAppearance()
         MainMenu.install()
         startupStatus = startupManager.currentStatus()
+        let perfController = PerformanceMonitorPanelController { [weak self] in
+            guard let self else {
+                return (
+                    PerformanceSample(
+                        timestamp: ProcessInfo.processInfo.systemUptime,
+                        fps: 0,
+                        rttMs: 0,
+                        bitrateMbps: 0,
+                        lossPercent: 0,
+                        fecRecovered: 0,
+                        transportLabel: "离线",
+                        connected: false
+                    ),
+                    "未连接设备"
+                )
+            }
+            return self.currentPerformanceSample()
+        }
+        perfController.onVisibilityChange = { [weak self] _ in
+            self?.syncWindow()
+        }
+        self.performanceMonitorController = perfController
         installStatusItem()
         installWindow()
         NSApp.activate(ignoringOtherApps: true)
@@ -717,6 +748,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         guard !terminationPending else { return .terminateLater }
         terminationPending = true
+        performanceMonitorController?.shutdown()
         syncPowerKeepAlive()
         powerKeepAlive.release()
         wakeDebounceWorkItem?.cancel()
@@ -774,6 +806,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        performanceMonitorController?.shutdown()
         powerKeepAlive.release()
         removeStatusItem()
         ClipboardSyncCoordinator.shared.stop()
