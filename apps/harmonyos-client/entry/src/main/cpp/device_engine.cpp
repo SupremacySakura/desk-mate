@@ -657,6 +657,12 @@ bool DeviceEngine::StopSession()
 void DeviceEngine::RequestStop()
 {
     stop_requested_.store(true);
+    {
+        std::lock_guard lock(lan_session_mutex_);
+        if (active_lan_session_ != nullptr) {
+            active_lan_session_->interrupt();
+        }
+    }
     const int fd = wake_fd_.load(std::memory_order_acquire);
     if (fd >= 0) {
         const std::uint64_t value = 1;
@@ -2635,7 +2641,7 @@ void DeviceEngine::WorkerMain()
 
 void DeviceEngine::DrainLanVideo(platform::LanClientSession &lan_client)
 {
-    if (session_ == nullptr || decoder_ == nullptr) {
+    if (session_ == nullptr) {
         return;
     }
     std::uint32_t expected_stream_id = 0;
@@ -2652,7 +2658,7 @@ void DeviceEngine::DrainLanVideo(platform::LanClientSession &lan_client)
     auto tcp_frames = session_->take_video_frames();
     for (auto &frame : tcp_frames) {
         lan_client.note_tcp_fallback_frame();
-        if (paused ||
+        if (paused || decoder_ == nullptr ||
             (expected_stream_id != 0 &&
              frame.header.video_stream_id != expected_stream_id)) {
             std::lock_guard lock(mutex_);
@@ -2687,7 +2693,7 @@ void DeviceEngine::DrainLanVideo(platform::LanClientSession &lan_client)
     }
     auto media = lan_client.pump_media(*session_, now_us, frame_interval_us, rtt_u32);
     for (auto &frame : media.udp_frames) {
-        if (paused ||
+        if (paused || decoder_ == nullptr ||
             (expected_stream_id != 0 &&
              frame.video_stream_id != expected_stream_id)) {
             std::lock_guard lock(mutex_);
@@ -2705,7 +2711,7 @@ void DeviceEngine::DrainLanVideo(platform::LanClientSession &lan_client)
             ++frames_dropped_;
         }
     }
-    if ((media.should_request_idr || decoder_->consume_keyframe_request()) &&
+    if (decoder_ != nullptr && decoder_->consume_keyframe_request() &&
         session_->state() == SessionState::Streaming) {
         (void)session_->request_idr();
     }
@@ -2757,6 +2763,22 @@ void DeviceEngine::LanWorkerMain()
     }
 
     platform::LanClientSession lan_client(identity_store);
+    struct ActiveLanSessionGuard {
+        std::mutex &mu;
+        platform::LanClientSession *&slot;
+        ActiveLanSessionGuard(std::mutex &m, platform::LanClientSession *&s,
+                              platform::LanClientSession *ptr)
+            : mu(m), slot(s)
+        {
+            std::lock_guard lock(mu);
+            slot = ptr;
+        }
+        ~ActiveLanSessionGuard()
+        {
+            std::lock_guard lock(mu);
+            slot = nullptr;
+        }
+    } active_lan_guard(lan_session_mutex_, active_lan_session_, &lan_client);
     const auto conn_err = lan_client.connect(req, &stop_requested_);
     if (conn_err != platform::LanClientError::None || stop_requested_.load()) {
         const auto err_stats = lan_client.stats();

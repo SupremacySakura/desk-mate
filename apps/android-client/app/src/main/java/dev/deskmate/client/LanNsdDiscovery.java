@@ -119,7 +119,7 @@ final class LanNsdDiscovery {
                     return;
                 }
                 final String ip = addr.getHostAddress();
-                if (!LanClientPolicy.isPrivateLanIpv4(ip, false)) {
+                if (!LanClientPolicy.isPrivateLanAddress(ip, false)) {
                     return;
                 }
                 final int port = resolved.getPort() > 0

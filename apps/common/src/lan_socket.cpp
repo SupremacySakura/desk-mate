@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstring>
 #include <mutex>
 #include <set>
@@ -524,10 +525,21 @@ void TcpByteIo::configure_socket() noexcept {
 #endif
 }
 
-bool TcpByteIo::connect(std::string_view peer_ip, std::uint16_t peer_port,
-                        TcpByteIo& out, bool allow_loopback,
-                        int timeout_ms) noexcept {
+bool TcpByteIo::connect(
+    std::string_view peer_ip, std::uint16_t peer_port, TcpByteIo& out,
+    bool allow_loopback, int timeout_ms,
+    const std::atomic<bool>* cancel_flag,
+    const std::atomic<bool>* secondary_cancel_flag) noexcept {
   out.close();
+  const auto is_cancelled = [&]() noexcept {
+    return (cancel_flag != nullptr &&
+            cancel_flag->load(std::memory_order_acquire)) ||
+           (secondary_cancel_flag != nullptr &&
+            secondary_cancel_flag->load(std::memory_order_acquire));
+  };
+  if (is_cancelled()) {
+    return false;
+  }
   if (peer_port == 0 ||
       deskmate::lan::validate_lan_address(peer_ip, allow_loopback) !=
           deskmate::lan::LanPolicyError::Ok) {
@@ -568,40 +580,81 @@ bool TcpByteIo::connect(std::string_view peer_ip, std::uint16_t peer_port,
       close_native_socket(fd);
       return false;
     }
+    const int effective_timeout_ms = std::max(0, timeout_ms);
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::milliseconds(effective_timeout_ms);
+    while (true) {
+      if (is_cancelled()) {
+        close_native_socket(fd);
+        return false;
+      }
+      const auto now = std::chrono::steady_clock::now();
+      if (now >= deadline) {
+        close_native_socket(fd);
+        return false;
+      }
+      const auto remaining_ms =
+          std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now)
+              .count();
+      const int slice_ms = static_cast<int>(
+          std::clamp<std::int64_t>(remaining_ms, 1, 50));
 #if defined(_WIN32)
-    WSAPOLLFD pfd{};
-    pfd.fd = static_cast<SOCKET>(fd);
-    pfd.events = POLLOUT;
-    const int pr = ::WSAPoll(&pfd, 1, timeout_ms);
-    if (pr <= 0 || (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
-      close_native_socket(fd);
-      return false;
-    }
-    int so_error = 0;
-    int len = sizeof(so_error);
-    if (::getsockopt(static_cast<SOCKET>(fd), SOL_SOCKET, SO_ERROR,
-                     reinterpret_cast<char*>(&so_error), &len) != 0 ||
-        so_error != 0) {
-      close_native_socket(fd);
-      return false;
-    }
+      WSAPOLLFD pfd{};
+      pfd.fd = static_cast<SOCKET>(fd);
+      pfd.events = POLLOUT;
+      const int pr = ::WSAPoll(&pfd, 1, slice_ms);
+      if (pr < 0) {
+        if (is_interrupted_error()) {
+          continue;
+        }
+        close_native_socket(fd);
+        return false;
+      }
+      if (pr == 0) {
+        continue;
+      }
+      if ((pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
+        close_native_socket(fd);
+        return false;
+      }
+      int so_error = 0;
+      int len = sizeof(so_error);
+      if (::getsockopt(static_cast<SOCKET>(fd), SOL_SOCKET, SO_ERROR,
+                       reinterpret_cast<char*>(&so_error), &len) != 0 ||
+          so_error != 0) {
+        close_native_socket(fd);
+        return false;
+      }
+      break;
 #else
-    pollfd pfd{};
-    pfd.fd = fd;
-    pfd.events = POLLOUT;
-    const int pr = ::poll(&pfd, 1, timeout_ms);
-    if (pr <= 0 || (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
-      close_native_socket(fd);
-      return false;
-    }
-    int so_error = 0;
-    socklen_t len = sizeof(so_error);
-    if (::getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_error, &len) != 0 ||
-        so_error != 0) {
-      close_native_socket(fd);
-      return false;
-    }
+      pollfd pfd{};
+      pfd.fd = fd;
+      pfd.events = POLLOUT;
+      const int pr = ::poll(&pfd, 1, slice_ms);
+      if (pr < 0) {
+        if (is_interrupted_error()) {
+          continue;
+        }
+        close_native_socket(fd);
+        return false;
+      }
+      if (pr == 0) {
+        continue;
+      }
+      if ((pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
+        close_native_socket(fd);
+        return false;
+      }
+      int so_error = 0;
+      socklen_t len = sizeof(so_error);
+      if (::getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_error, &len) != 0 ||
+          so_error != 0) {
+        close_native_socket(fd);
+        return false;
+      }
+      break;
 #endif
+    }
   }
 
   out = TcpByteIo(fd, std::string(peer_ip), peer_port);
@@ -692,15 +745,23 @@ deskmate::protocol::IoResult TcpByteIo::write(
   }
 }
 
-void TcpByteIo::cancel() {
-  cancelled_.store(true, std::memory_order_release);
-  if (fd_ != kInvalidNativeSocket) {
+void shutdown_native_socket_for_interrupt(NativeSocketHandle fd) noexcept {
+  if (fd != kInvalidNativeSocket) {
 #if defined(_WIN32)
-    (void)::shutdown(static_cast<SOCKET>(fd_), SD_BOTH);
+    (void)::shutdown(static_cast<SOCKET>(fd), SD_BOTH);
 #else
-    (void)::shutdown(fd_, SHUT_RDWR);
+    (void)::shutdown(fd, SHUT_RDWR);
 #endif
   }
+}
+
+void TcpByteIo::shutdown_for_interrupt() noexcept {
+  cancelled_.store(true, std::memory_order_release);
+  shutdown_native_socket_for_interrupt(fd_);
+}
+
+void TcpByteIo::cancel() {
+  shutdown_for_interrupt();
 }
 
 void TcpByteIo::close() noexcept {
@@ -931,6 +992,10 @@ bool UdpSocket::bind(std::uint16_t port, bool allow_broadcast,
   fd_ = fd;
   local_port_ = query_local_port(fd);
   return local_port_ != 0;
+}
+
+void UdpSocket::shutdown_for_interrupt() noexcept {
+  shutdown_native_socket_for_interrupt(fd_);
 }
 
 void UdpSocket::close() noexcept {

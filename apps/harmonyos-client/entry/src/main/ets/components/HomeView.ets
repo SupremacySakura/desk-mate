@@ -67,7 +67,7 @@ export struct HomeView {
   onRemoveRecentHost: (host: HostDeviceItem) => void = () => {};
   onRefreshLanHosts: () => void = () => {};
   onScanLanQr: () => void = () => {};
-  onConnectLanHost: (ip: string, port: number, pin: string) => void = () => {};
+  onConnectLanHost: (ip: string, port: number, pin: string, expectedFingerprint?: string) => void = () => {};
   onForgetLanHost: (fingerprint: string) => void = () => {};
   onSelectLanFecMode: (mode: number) => void = () => {};
 
@@ -1038,7 +1038,7 @@ export struct HomeView {
                 .borderRadius(9)
                 .onClick(() => {
                   if (host.trusted) {
-                    this.onConnectLanHost(host.ip, host.tcpPort, '');
+                    this.onConnectLanHost(host.ip, host.tcpPort, '', host.fingerprint);
                   } else {
                     this.lanManualIp = host.ip;
                     this.lanManualExpanded = true;
@@ -1122,7 +1122,7 @@ export struct HomeView {
               .backgroundColor($r('app.color.dm_accent'))
               .borderRadius(10)
               .onClick(() => {
-                this.onConnectLanHost(this.lanManualIp.trim(), 19820, this.lanManualPin.trim());
+                this.onConnectLanHost(this.lanManualIp.trim(), 19820, this.lanManualPin.trim(), '');
               })
           }
           .width('100%')

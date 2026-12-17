@@ -19,10 +19,9 @@ import java.util.Map;
  */
 final class LanClientPolicy {
     static final int DEFAULT_TCP_PORT = 19820;
-    static final int FEC_OFF = 0;
-    static final int FEC_LOW_LATENCY = 1;
-    static final int FEC_BALANCED = 2;
-    static final int FEC_STRONG = 3;
+    static final int FEC_AUTO = 0;
+    static final int FEC_OFF = 1;
+    static final int FEC_HIGH = 2;
 
     static final class ParsedPairingUri {
         final boolean valid;
@@ -157,10 +156,122 @@ final class LanClientPolicy {
         if (a == 169 && b == 254) {
             return true;
         }
+        if (a == 100 && b >= 64 && b <= 127) {
+            return true;
+        }
         if (allowLoopback && a == 127) {
             return true;
         }
         return false;
+    }
+
+    /**
+     * Strict numeric IPv6 private-LAN validation allowing ULA (fc00::/7),
+     * link-local (fe80::/10, optional %zone), and loopback (::1 when allowed).
+     */
+    static boolean isPrivateLanIpv6(String rawIp, boolean allowLoopback) {
+        if (rawIp == null) {
+            return false;
+        }
+        String ip = rawIp.trim();
+        if (ip.isEmpty()) {
+            return false;
+        }
+        if (ip.startsWith("[")) {
+            if (!ip.endsWith("]") || ip.length() < 3) {
+                return false;
+            }
+            ip = ip.substring(1, ip.length() - 1).trim();
+        }
+        final int pct = ip.indexOf('%');
+        if (pct >= 0) {
+            final String zone = ip.substring(pct + 1);
+            if (zone.isEmpty() || zone.indexOf('%') >= 0 || zone.indexOf('/') >= 0) {
+                return false;
+            }
+            for (int i = 0; i < zone.length(); i++) {
+                if (Character.isWhitespace(zone.charAt(i))) {
+                    return false;
+                }
+            }
+            ip = ip.substring(0, pct);
+        }
+        if (ip.indexOf(':') < 0 || ip.indexOf('.') >= 0) {
+            return false;
+        }
+        final int doubleColon = ip.indexOf("::");
+        if (doubleColon >= 0 && ip.indexOf("::", doubleColon + 2) >= 0) {
+            return false;
+        }
+        final int[] words = new int[8];
+        if (doubleColon >= 0) {
+            final String leftStr = ip.substring(0, doubleColon);
+            final String rightStr = ip.substring(doubleColon + 2);
+            final int[] left = parseIpv6Groups(leftStr);
+            final int[] right = parseIpv6Groups(rightStr);
+            if (left == null || right == null || left.length + right.length >= 8) {
+                return false;
+            }
+            for (int i = 0; i < left.length; i++) {
+                words[i] = left[i];
+            }
+            final int rightOffset = 8 - right.length;
+            for (int i = 0; i < right.length; i++) {
+                words[rightOffset + i] = right[i];
+            }
+        } else {
+            final int[] all = parseIpv6Groups(ip);
+            if (all == null || all.length != 8) {
+                return false;
+            }
+            System.arraycopy(all, 0, words, 0, 8);
+        }
+        if ((words[0] & 0xFE00) == 0xFC00) {
+            return true;
+        }
+        if ((words[0] & 0xFFC0) == 0xFE80) {
+            return true;
+        }
+        if (allowLoopback
+                && words[0] == 0 && words[1] == 0 && words[2] == 0 && words[3] == 0
+                && words[4] == 0 && words[5] == 0 && words[6] == 0 && words[7] == 1) {
+            return true;
+        }
+        return false;
+    }
+
+    private static int[] parseIpv6Groups(String segment) {
+        if (segment.isEmpty()) {
+            return new int[0];
+        }
+        if (segment.startsWith(":") || segment.endsWith(":")) {
+            return null;
+        }
+        final String[] parts = segment.split(":", -1);
+        if (parts.length > 8) {
+            return null;
+        }
+        final int[] out = new int[parts.length];
+        for (int i = 0; i < parts.length; i++) {
+            final String p = parts[i];
+            if (p.isEmpty() || p.length() > 4) {
+                return null;
+            }
+            int val = 0;
+            for (int j = 0; j < p.length(); j++) {
+                final int hv = hexVal((byte) p.charAt(j));
+                if (hv < 0) {
+                    return null;
+                }
+                val = (val << 4) | hv;
+            }
+            out[i] = val;
+        }
+        return out;
+    }
+
+    static boolean isPrivateLanAddress(String rawIp, boolean allowLoopback) {
+        return isPrivateLanIpv4(rawIp, allowLoopback) || isPrivateLanIpv6(rawIp, allowLoopback);
     }
 
     static boolean isValidPin(String rawPin) {
@@ -224,7 +335,7 @@ final class LanClientPolicy {
         if (!"2".equals(version)) {
             return ParsedPairingUri.fail("不支持的配对协议版本");
         }
-        if (!isPrivateLanIpv4(ip, allowLoopback)) {
+        if (!isPrivateLanAddress(ip, allowLoopback)) {
             return ParsedPairingUri.fail("仅允许连接局域网私网 IP 地址");
         }
         int port = DEFAULT_TCP_PORT;
@@ -316,7 +427,7 @@ final class LanClientPolicy {
             if (entry == null) {
                 continue;
             }
-            if (!entry.ip.isEmpty() && !isPrivateLanIpv4(entry.ip, false)) {
+            if (!entry.ip.isEmpty() && !isPrivateLanAddress(entry.ip, false)) {
                 continue;
             }
             final String key = hostKey(entry);
@@ -373,11 +484,17 @@ final class LanClientPolicy {
         return "未连接";
     }
 
+    static int normalizeFecMode(int mode) {
+        if (mode == FEC_OFF || mode == FEC_HIGH) {
+            return mode;
+        }
+        return FEC_AUTO;
+    }
+
     static String fecModeLabel(int mode) {
-        if (mode == FEC_LOW_LATENCY) return "低延迟";
-        if (mode == FEC_BALANCED) return "均衡";
-        if (mode == FEC_STRONG) return "强抗丢包";
-        return "关闭";
+        if (mode == FEC_OFF) return "关闭 (Off)";
+        if (mode == FEC_HIGH) return "强抗丢包 (High)";
+        return "自动 (Auto)";
     }
 
     static String formatLanError(String rawError) {

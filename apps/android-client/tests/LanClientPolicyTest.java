@@ -17,9 +17,11 @@ public final class LanClientPolicyTest {
 
     public static void main(String[] args) {
         testPrivateLanIpv4Guard();
+        testPrivateLanIpv6Guard();
         testPairingUriParser();
         testHostMergeAndDedup();
         testLabelsAndErrors();
+        testFecModes();
         System.out.println("LanClientPolicyTest passed");
     }
 
@@ -29,6 +31,10 @@ public final class LanClientPolicyTest {
         check(LanClientPolicy.isPrivateLanIpv4("172.31.255.254", false), "172.16/12 upper allowed");
         check(LanClientPolicy.isPrivateLanIpv4("192.168.1.100", false), "192.168/16 allowed");
         check(LanClientPolicy.isPrivateLanIpv4("169.254.10.20", false), "169.254/16 link-local allowed");
+        check(LanClientPolicy.isPrivateLanIpv4("100.64.0.1", false), "100.64/10 CGNAT lower allowed");
+        check(LanClientPolicy.isPrivateLanIpv4("100.127.255.254", false), "100.64/10 CGNAT upper allowed");
+        check(!LanClientPolicy.isPrivateLanIpv4("100.63.255.255", false), "100.63 rejected");
+        check(!LanClientPolicy.isPrivateLanIpv4("100.128.0.1", false), "100.128 rejected");
 
         check(!LanClientPolicy.isPrivateLanIpv4("8.8.8.8", false), "public DNS rejected");
         check(!LanClientPolicy.isPrivateLanIpv4("1.1.1.1", false), "public IP rejected");
@@ -47,6 +53,23 @@ public final class LanClientPolicyTest {
         check(LanClientPolicy.isValidPin("123456"), "6-digit PIN valid");
         check(!LanClientPolicy.isValidPin("12345"), "5-digit PIN invalid");
         check(!LanClientPolicy.isValidPin("12345a"), "alpha PIN invalid");
+    }
+
+    private static void testPrivateLanIpv6Guard() {
+        check(LanClientPolicy.isPrivateLanIpv6("fc00::1", false), "ULA fc00::/7 allowed");
+        check(LanClientPolicy.isPrivateLanIpv6("fd12:3456:789a::1", false), "ULA fd00::/8 allowed");
+        check(LanClientPolicy.isPrivateLanIpv6("[fd00::1]", false), "bracketed ULA allowed");
+        check(LanClientPolicy.isPrivateLanIpv6("fe80::1", false), "link-local fe80::/10 allowed");
+        check(LanClientPolicy.isPrivateLanIpv6("fe80::1%wlan0", false), "link-local with zone allowed");
+        check(!LanClientPolicy.isPrivateLanIpv6("fe80::1%", false), "empty zone rejected");
+        check(!LanClientPolicy.isPrivateLanIpv6("::1", false), "IPv6 loopback rejected when allowLoopback=false");
+        check(LanClientPolicy.isPrivateLanIpv6("::1", true), "IPv6 loopback allowed when allowLoopback=true");
+        check(!LanClientPolicy.isPrivateLanIpv6("2001:4860:4860::8888", false), "public IPv6 rejected");
+        check(!LanClientPolicy.isPrivateLanIpv6("::", false), "unspecified IPv6 rejected");
+        check(!LanClientPolicy.isPrivateLanIpv6("::ffff:8.8.8.8", false), "IPv4-mapped public rejected");
+        check(!LanClientPolicy.isPrivateLanIpv6("host.local", false), "hostname rejected");
+        check(LanClientPolicy.isPrivateLanAddress("fd00::42", false), "isPrivateLanAddress accepts IPv6 ULA");
+        check(LanClientPolicy.isPrivateLanAddress("100.64.1.2", false), "isPrivateLanAddress accepts CGNAT");
     }
 
     private static void testPairingUriParser() {
@@ -110,5 +133,19 @@ public final class LanClientPolicyTest {
         check(LanClientPolicy.formatLanError("pairing_required").contains("配对"), "pairing error msg");
         check(LanClientPolicy.formatLanError("invalid_lan_address").contains("私网"), "private IP error msg");
         check(LanClientPolicy.formatLanError("fingerprint_mismatch").contains("指纹"), "MITM error msg");
+    }
+
+    private static void testFecModes() {
+        check(LanClientPolicy.FEC_AUTO == 0, "FEC_AUTO == 0");
+        check(LanClientPolicy.FEC_OFF == 1, "FEC_OFF == 1");
+        check(LanClientPolicy.FEC_HIGH == 2, "FEC_HIGH == 2");
+        check(LanClientPolicy.normalizeFecMode(0) == LanClientPolicy.FEC_AUTO, "normalize 0");
+        check(LanClientPolicy.normalizeFecMode(1) == LanClientPolicy.FEC_OFF, "normalize 1");
+        check(LanClientPolicy.normalizeFecMode(2) == LanClientPolicy.FEC_HIGH, "normalize 2");
+        check(LanClientPolicy.normalizeFecMode(3) == LanClientPolicy.FEC_AUTO, "normalize out-of-range -> Auto");
+        check(LanClientPolicy.normalizeFecMode(-1) == LanClientPolicy.FEC_AUTO, "normalize negative -> Auto");
+        check("自动 (Auto)".equals(LanClientPolicy.fecModeLabel(LanClientPolicy.FEC_AUTO)), "Auto label");
+        check("关闭 (Off)".equals(LanClientPolicy.fecModeLabel(LanClientPolicy.FEC_OFF)), "Off label");
+        check("强抗丢包 (High)".equals(LanClientPolicy.fecModeLabel(LanClientPolicy.FEC_HIGH)), "High label");
     }
 }

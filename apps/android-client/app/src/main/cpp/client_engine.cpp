@@ -559,7 +559,7 @@ void ClientEngine::stop_lan() {
   {
     std::lock_guard lock(lan_session_mutex_);
     if (active_lan_session_ != nullptr) {
-      active_lan_session_->disconnect();
+      active_lan_session_->interrupt();
     }
   }
   wake_worker();
@@ -694,7 +694,7 @@ void ClientEngine::request_stop() {
   {
     std::lock_guard lock(lan_session_mutex_);
     if (active_lan_session_ != nullptr) {
-      active_lan_session_->disconnect();
+      active_lan_session_->interrupt();
     }
   }
   wake_worker();
@@ -1576,6 +1576,14 @@ void ClientEngine::drain_video() {
                          static_cast<std::int64_t>(frame.header.timestamp_us),
                          keyframe)) {
         ++pushed;
+      }
+    }
+    if (received > 0 && lan_running_.load(std::memory_order_acquire)) {
+      std::lock_guard lock(lan_session_mutex_);
+      if (active_lan_session_ != nullptr) {
+        for (std::uint64_t i = 0; i < received; ++i) {
+          active_lan_session_->note_tcp_fallback_frame();
+        }
       }
     }
     frames_received_.fetch_add(received, std::memory_order_relaxed);
@@ -2695,10 +2703,6 @@ void ClientEngine::lan_worker_main(deskmate::platform::LanConnectRequest req,
                                         rtt_u32);
     if (!media.udp_frames.empty()) {
       drain_lan_video(lan_session, media.udp_frames);
-    }
-    if (media.should_request_idr &&
-        session_->state() == deskmate::protocol::SessionState::Streaming) {
-      (void)session_->request_idr();
     }
     (void)lan_session.flush_tx();
 

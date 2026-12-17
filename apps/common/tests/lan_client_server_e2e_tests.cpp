@@ -40,6 +40,23 @@ std::string make_temp_store_path(const char* tag) {
       .string();
 }
 
+std::vector<deskmate::platform::AcceptedLanPeer> wait_for_accepted_peers(
+    deskmate::platform::LanHostServer& server, std::size_t expected_count,
+    int timeout_ms = 1500) {
+  std::vector<deskmate::platform::AcceptedLanPeer> collected;
+  for (int elapsed = 0; elapsed < timeout_ms; elapsed += 5) {
+    auto batch = server.take_accepted_peers();
+    for (auto& p : batch) {
+      collected.push_back(std::move(p));
+    }
+    if (collected.size() >= expected_count) {
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  return collected;
+}
+
 struct TestDeviceBoundary final : deskmate::protocol::DeviceBoundary {
   deskmate::protocol::BoundaryResult prepare_stream(
       const deskmate::protocol::StreamProfile&, std::uint32_t) override {
@@ -214,10 +231,13 @@ void test_pin_pair_trust_reconnect_qr_replay_and_mitm_fp_check() {
   CHECK(client_store.is_trusted(host_store.host_public_key()));
   CHECK(host_store.is_trusted(client_store.host_public_key()));
 
-  // Drain accepted peer from step 2.
-  stop_server.store(true, std::memory_order_release);
-  server_thread.join();
-  CHECK(server.take_accepted_peers().size() == 1);
+  // Drain accepted peer from step 2 before stopping the server thread.
+  {
+    const auto step2_peers = wait_for_accepted_peers(server, 1);
+    stop_server.store(true, std::memory_order_release);
+    server_thread.join();
+    CHECK(step2_peers.size() == 1);
+  }
 
   stop_server.store(false, std::memory_order_release);
   server_thread = std::thread([&]() {
@@ -241,13 +261,10 @@ void test_pin_pair_trust_reconnect_qr_replay_and_mitm_fp_check() {
     req.client_platform = deskmate::protocol::ClientPlatform::HarmonyOS;
     CHECK(client.connect(req) == deskmate::platform::LanClientError::None);
     CHECK(client.is_connected());
+    const auto peers = wait_for_accepted_peers(server, 1);
     client.disconnect();
-  }
-
-  stop_server.store(true, std::memory_order_release);
-  server_thread.join();
-  {
-    const auto peers = server.take_accepted_peers();
+    stop_server.store(true, std::memory_order_release);
+    server_thread.join();
     CHECK(peers.size() == 1);
     if (peers.size() == 1) {
       CHECK(peers[0].handshake_mode ==
@@ -390,10 +407,9 @@ void test_full_e2e_session_udp_fec_tcp_fallback_and_abr() {
   req.fec_mode = deskmate::protocol::LanFecMode::High;
   CHECK(lan_client.connect(req) == deskmate::platform::LanClientError::None);
 
+  auto peers = wait_for_accepted_peers(server, 1);
   stop_server.store(true, std::memory_order_release);
   server_thread.join();
-
-  auto peers = server.take_accepted_peers();
   CHECK(peers.size() == 1);
   if (peers.size() != 1 || !lan_client.is_connected()) {
     std::error_code ec;
@@ -580,6 +596,184 @@ void test_full_e2e_session_udp_fec_tcp_fallback_and_abr() {
   std::filesystem::remove(client_store_path, ec);
 }
 
+void test_udp_bind_retries_exhausted_auto_fallback_tcp() {
+  const std::string host_store_path = make_temp_store_path("fb_host");
+  const std::string client_store_path = make_temp_store_path("fb_client");
+  deskmate::protocol::SteadyClock clock;
+
+  deskmate::platform::LanIdentityStore host_store;
+  deskmate::platform::LanIdentityStore client_store;
+  CHECK(host_store.load_or_create(host_store_path));
+  CHECK(client_store.load_or_create(client_store_path));
+
+  deskmate::platform::LanPairingSessionManager pairing(clock);
+  CHECK(pairing.refresh_pairing());
+
+  deskmate::platform::LanHostServer server(host_store, pairing, clock);
+  deskmate::platform::LanHostServerConfig srv_cfg;
+  srv_cfg.tcp_port = 0;
+  srv_cfg.udp_video_port = 0;
+  srv_cfg.host_name = "DeskMate-FallbackTest";
+  srv_cfg.host_platform = deskmate::protocol::ClientPlatform::MacOS;
+  srv_cfg.allow_loopback = true;
+  srv_cfg.bind_ip = "127.0.0.1";
+  srv_cfg.pbkdf2_iterations = 1000;
+  CHECK(server.start(srv_cfg));
+
+  std::atomic<bool> stop_server{false};
+  std::thread server_thread([&]() {
+    while (!stop_server.load(std::memory_order_acquire)) {
+      server.pump();
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+  });
+
+  deskmate::platform::LanClientSession lan_client(client_store);
+  deskmate::platform::LanConnectRequest req;
+  req.host_ip = "127.0.0.1";
+  req.tcp_port = server.local_tcp_port();
+  req.pin = pairing.current_pin();
+  req.allow_loopback = true;
+  req.pbkdf2_iterations = 1000;
+  req.device_name = "AndroidPhone";
+  req.client_platform = deskmate::protocol::ClientPlatform::Android;
+  req.fec_mode = deskmate::protocol::LanFecMode::Auto;
+  CHECK(lan_client.connect(req) == deskmate::platform::LanClientError::None);
+
+  auto peers = wait_for_accepted_peers(server, 1);
+  stop_server.store(true, std::memory_order_release);
+  server_thread.join();
+  CHECK(peers.size() == 1);
+  if (peers.size() != 1 || !lan_client.is_connected()) {
+    std::error_code ec;
+    std::filesystem::remove(host_store_path, ec);
+    std::filesystem::remove(client_store_path, ec);
+    return;
+  }
+  auto& host_peer = peers[0];
+
+  deskmate::protocol::CapabilitySet caps;
+  caps.encoders = {deskmate::protocol::VideoEncoder::H264};
+  caps.pixel_formats = {deskmate::protocol::PixelFormat::Nv12};
+  caps.resolutions = {{1920, 1080, 60}};
+
+  deskmate::protocol::HostSessionConfig host_cfg;
+  host_cfg.capabilities = caps;
+  host_cfg.video_stream_id = 7;
+  host_cfg.host_capabilities.host_os = deskmate::protocol::HostOs::MacOS;
+  host_cfg.host_capabilities.input_capabilities =
+      deskmate::protocol::kInputCapLanUdpFec;
+
+  deskmate::protocol::DeviceSessionConfig dev_cfg;
+  dev_cfg.session_nonce = lan_client.session_nonce();
+  dev_cfg.capabilities = caps;
+  dev_cfg.client_platform = deskmate::protocol::ClientPlatform::Android;
+
+  TestDeviceBoundary boundary;
+  deskmate::protocol::SurfaceOwner surface;
+  (void)surface.attach();
+
+  deskmate::protocol::HostSession host_session(*host_peer.encrypted_io, clock,
+                                               host_cfg);
+  deskmate::protocol::DeviceSession dev_session(*lan_client.byte_io(), clock,
+                                                dev_cfg, &boundary, &surface);
+  (void)dev_session.attach_surface();
+  host_session.start();
+  dev_session.start();
+
+  bool streaming = false;
+  bool sent_initial_idr = false;
+  for (int i = 0; i < 300; ++i) {
+    host_session.pump();
+    (void)host_peer.encrypted_io->flush_tx();
+    dev_session.pump();
+    (void)lan_client.flush_tx();
+    if (!sent_initial_idr &&
+        host_session.state() == deskmate::protocol::SessionState::Streaming) {
+      std::vector<std::uint8_t> idr = {0x00, 0x00, 0x00, 0x01, 0x65, 0x11, 0x22};
+      CHECK(host_session.send_video_frame(idr, 1000, true) ==
+            deskmate::protocol::VideoSendStatus::Sent);
+      sent_initial_idr = true;
+    }
+    if (host_session.state() == deskmate::protocol::SessionState::Streaming &&
+        dev_session.state() == deskmate::protocol::SessionState::Streaming) {
+      streaming = true;
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  CHECK(streaming);
+
+  // Client sends 0x1B, host sends Ack with its UDP port, but host NEVER sends
+  // any downlink UDP video packets (simulating unidirectional firewall drop).
+  CHECK(lan_client.send_video_config(dev_session, 7, 1));
+
+  std::uint64_t sim_now_us = 100'000ULL;
+  bool ack_received = false;
+  for (int i = 0; i < 150; ++i) {
+    host_session.pump();
+    (void)host_peer.encrypted_io->flush_tx();
+    dev_session.pump();
+    (void)lan_client.flush_tx();
+    for (const auto& msg : host_session.take_lan_video_config_messages()) {
+      const auto ack =
+          host_peer.udp_video->handle_video_config(msg, clock.now_ns());
+      CHECK(host_session.send_lan_video_config(ack) ==
+            deskmate::protocol::SessionCommandStatus::Ok);
+    }
+    (void)lan_client.pump_media(dev_session, sim_now_us, 16'667ULL, 2'000U);
+    if (lan_client.stats().udp_active) {
+      ack_received = true;
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  CHECK(ack_received);
+  CHECK(!lan_client.stats().fallback_tcp);
+
+  // Advance 3 x 300ms retry windows: client should remain in udp_active while
+  // sending the 3 bind retries.
+  for (int retry = 1; retry <= 3; ++retry) {
+    sim_now_us += deskmate::platform::kLanUdpBindRetryDelayUs;
+    (void)lan_client.pump_media(dev_session, sim_now_us, 16'667ULL, 2'000U);
+    CHECK(lan_client.stats().udp_active);
+    CHECK(!lan_client.stats().fallback_tcp);
+  }
+
+  // Advance one more 300ms window with still zero downlink UDP -> automatic
+  // fallback to TCP and 0x1B with kLanVideoConfigFlagFallbackTcp sent to host.
+  sim_now_us += deskmate::platform::kLanUdpBindRetryDelayUs;
+  (void)lan_client.pump_media(dev_session, sim_now_us, 16'667ULL, 2'000U);
+  const auto st = lan_client.stats();
+  CHECK(!st.udp_active);
+  CHECK(st.fallback_tcp);
+  CHECK(st.transport_label == "LAN TCP (Fallback)");
+
+  bool host_received_fallback_cfg = false;
+  for (int i = 0; i < 150; ++i) {
+    dev_session.pump();
+    (void)lan_client.flush_tx();
+    host_session.pump();
+    (void)host_peer.encrypted_io->flush_tx();
+    for (const auto& msg : host_session.take_lan_video_config_messages()) {
+      if ((msg.flags & deskmate::protocol::kLanVideoConfigFlagFallbackTcp) !=
+          0) {
+        host_received_fallback_cfg = true;
+      }
+    }
+    if (host_received_fallback_cfg) {
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  CHECK(host_received_fallback_cfg);
+
+  lan_client.disconnect();
+  std::error_code ec;
+  std::filesystem::remove(host_store_path, ec);
+  std::filesystem::remove(client_store_path, ec);
+}
+
 }  // namespace
 
 int main() {
@@ -587,6 +781,7 @@ int main() {
   test_discovery_client_finds_responder();
   test_pin_pair_trust_reconnect_qr_replay_and_mitm_fp_check();
   test_full_e2e_session_udp_fec_tcp_fallback_and_abr();
+  test_udp_bind_retries_exhausted_auto_fallback_tcp();
   if (g_failures != 0) {
     std::cerr << g_failures << " LAN client/server E2E test(s) failed.\n";
     return 1;

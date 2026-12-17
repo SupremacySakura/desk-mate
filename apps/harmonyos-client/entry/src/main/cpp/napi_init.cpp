@@ -1153,6 +1153,75 @@ napi_value DiscoverLanHosts(napi_env env, napi_callback_info info)
                       timeout_ms));
 }
 
+struct DiscoverLanHostsAsyncCtx {
+    napi_async_work work = nullptr;
+    napi_deferred deferred = nullptr;
+    std::int32_t timeout_ms = 600;
+    std::string result_json;
+};
+
+void DiscoverLanHostsExecute(napi_env, void *data)
+{
+    auto *ctx = static_cast<DiscoverLanHostsAsyncCtx *>(data);
+    if (ctx == nullptr) {
+        return;
+    }
+    ctx->result_json =
+        deskmate::device::DeviceEngine::Instance().DiscoverLanHostsJson(
+            ctx->timeout_ms);
+}
+
+void DiscoverLanHostsComplete(napi_env env, napi_status status, void *data)
+{
+    auto *ctx = static_cast<DiscoverLanHostsAsyncCtx *>(data);
+    if (ctx == nullptr) {
+        return;
+    }
+    if (ctx->deferred != nullptr) {
+        if (status == napi_ok) {
+            napi_resolve_deferred(env, ctx->deferred, String(env, ctx->result_json));
+        } else {
+            napi_resolve_deferred(env, ctx->deferred, String(env, "[]"));
+        }
+    }
+    if (ctx->work != nullptr) {
+        napi_delete_async_work(env, ctx->work);
+    }
+    delete ctx;
+}
+
+napi_value DiscoverLanHostsAsync(napi_env env, napi_callback_info info)
+{
+    std::size_t argc = 1;
+    napi_value argv[1] = {nullptr};
+    std::int32_t timeout_ms = 600;
+    if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) == napi_ok &&
+        argc >= 1 && argv[0] != nullptr) {
+        (void)napi_get_value_int32(env, argv[0], &timeout_ms);
+    }
+    auto *ctx = new DiscoverLanHostsAsyncCtx();
+    ctx->timeout_ms = timeout_ms;
+    napi_value promise = nullptr;
+    if (napi_create_promise(env, &ctx->deferred, &promise) != napi_ok) {
+        delete ctx;
+        return nullptr;
+    }
+    napi_value resource_name = String(env, "DiscoverLanHostsAsync");
+    if (napi_create_async_work(env, nullptr, resource_name,
+                               DiscoverLanHostsExecute,
+                               DiscoverLanHostsComplete, ctx,
+                               &ctx->work) != napi_ok ||
+        napi_queue_async_work(env, ctx->work) != napi_ok) {
+        napi_resolve_deferred(env, ctx->deferred, String(env, "[]"));
+        if (ctx->work != nullptr) {
+            napi_delete_async_work(env, ctx->work);
+        }
+        delete ctx;
+        return promise;
+    }
+    return promise;
+}
+
 napi_value GetLanTrustedHosts(napi_env env, napi_callback_info info)
 {
     std::size_t argc = 1;
@@ -1345,6 +1414,8 @@ napi_value Init(napi_env env, napi_value exports)
          napi_default, nullptr},
         {"discoverLanHosts", nullptr, DiscoverLanHosts, nullptr, nullptr,
          nullptr, napi_default, nullptr},
+        {"discoverLanHostsAsync", nullptr, DiscoverLanHostsAsync, nullptr,
+         nullptr, nullptr, napi_default, nullptr},
         {"getLanTrustedHosts", nullptr, GetLanTrustedHosts, nullptr, nullptr,
          nullptr, napi_default, nullptr},
         {"forgetLanHost", nullptr, ForgetLanHost, nullptr, nullptr, nullptr,

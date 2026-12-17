@@ -487,7 +487,8 @@ struct Index {
         this.linkSearchingSinceMs = 0;
       }
       const becameConnected: boolean =
-        snapshot.state === 'connected' && this.link.state !== 'connected';
+        snapshot.state === 'connected' &&
+        (this.link.state !== 'connected' || this.lanSessionActive);
       const prevShowHost: boolean =
         this.link.state === 'connected' || this.link.state === 'disconnected' || this.link.state === 'error';
       const nextShowHost: boolean =
@@ -1624,7 +1625,8 @@ struct Index {
       }
       if (parsed.session === 'disconnected' ||
           parsed.session === 'stopped' ||
-          parsed.session === 'failed') {
+          parsed.session === 'failed' ||
+          parsed.session === 'error') {
         if (this.lanSessionActive) {
           this.lanSessionActive = false;
           this.activeTransport = 'usb';
@@ -2474,18 +2476,26 @@ struct Index {
     this.lanScanning = true;
     const ctx: common.UIAbilityContext | undefined = this.resolveAbilityContext();
     this.lanTrustedHosts = this.lanManager.getTrustedHosts(ctx);
-    setTimeout(() => {
+    this.lanManager.discoverHostsAsync(ctx, 550).then((found: Array<DiscoveredLanHost>) => {
       if (this.isDisappeared) {
         return;
       }
-      const found: Array<DiscoveredLanHost> = this.lanManager.discoverHosts(ctx, 550);
       this.lanDiscoveredHosts = found;
       this.lanTrustedHosts = this.lanManager.getTrustedHosts(ctx);
       this.lanScanning = false;
-    }, 10);
+    }).catch(() => {
+      if (!this.isDisappeared) {
+        this.lanScanning = false;
+      }
+    });
   }
 
-  private handleConnectLanHost(ip: string, port: number, pin: string): void {
+  private handleConnectLanHost(
+    ip: string,
+    port: number,
+    pin: string,
+    expectedFingerprint: string = ''
+  ): void {
     const trimmedIp: string = ip.trim();
     if (trimmedIp.length === 0) {
       this.lanStatusNotice = '请输入电脑的局域网私网 IP 地址';
@@ -2498,6 +2508,7 @@ struct Index {
       hostIp: trimmedIp,
       tcpPort: port > 0 ? port : 19820,
       pin: pin.trim(),
+      expectedFingerprint: expectedFingerprint.trim(),
       clientName: this.localDeviceLabel(),
       fecMode: this.lanFecMode,
       preferUdpVideo: true
@@ -3580,8 +3591,8 @@ struct Index {
                 onScanLanQr: () => {
                   void this.handleScanLanQr();
                 },
-                onConnectLanHost: (ip: string, port: number, pin: string) => {
-                  this.handleConnectLanHost(ip, port, pin);
+                onConnectLanHost: (ip: string, port: number, pin: string, expectedFingerprint?: string) => {
+                  this.handleConnectLanHost(ip, port, pin, expectedFingerprint ?? '');
                 },
                 onForgetLanHost: (fp: string) => this.handleForgetLanHost(fp),
                 onSelectLanFecMode: (mode: number) => {

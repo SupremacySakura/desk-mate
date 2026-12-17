@@ -23,6 +23,7 @@ namespace deskmate::platform {
 
 inline constexpr std::uint64_t kLanFeedbackIntervalUs = 250'000ULL;
 inline constexpr std::uint64_t kLanUdpBindRetryDelayUs = 300'000ULL;
+inline constexpr std::uint8_t kLanUdpBindMaxRetries = 3U;
 
 struct DiscoveredLanHost {
   std::string ip;
@@ -140,6 +141,9 @@ class LanClientSession {
   [[nodiscard]] LanClientError connect(
       const LanConnectRequest& req,
       const std::atomic<bool>* cancel_flag = nullptr);
+  // Thread-safe non-destructive interrupt: sets interrupted_ and wakes blocked
+  // socket I/O via shutdown(SHUT_RDWR / SD_BOTH) without destroying members.
+  void interrupt() noexcept;
   void disconnect() noexcept;
 
   [[nodiscard]] bool is_connected() const noexcept;
@@ -198,10 +202,17 @@ class LanClientSession {
   bool udp_active_{false};
   bool fallback_tcp_{false};
   bool received_any_udp_{false};
-  bool bind_retry_sent_{false};
-  std::uint64_t bind_sent_us_{0};
+  std::uint8_t bind_retry_count_{0};
+  std::uint32_t video_stream_id_{0};
+  std::uint8_t key_epoch_{0};
+  std::uint64_t last_bind_sent_us_{0};
   std::uint64_t last_feedback_us_{0};
   std::uint64_t win_rx_bytes_{0};
+
+  std::atomic<bool> interrupted_{false};
+  mutable std::mutex io_interrupt_mutex_;
+  NativeSocketHandle active_tcp_fd_{kInvalidNativeSocket};
+  NativeSocketHandle active_udp_fd_{kInvalidNativeSocket};
 
   mutable std::mutex stats_mutex_;
   LanClientStats stats_{};

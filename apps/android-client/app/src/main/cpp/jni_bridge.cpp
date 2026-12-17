@@ -162,8 +162,9 @@ static std::string jstring_to_std_string(JNIEnv* env, jstring jstr) {
 JNIEXPORT jboolean JNICALL
 Java_dev_deskmate_client_NativeBridge_startLan(
     JNIEnv* env, jobject, jlong handle, jstring host_ip, jint tcp_port,
-    jstring pin, jstring qr_uri, jstring trust_store_path, jstring device_name,
-    jint fec_mode, jobject surface, jint width, jint height, jint refresh_hz) {
+    jstring pin, jstring qr_uri, jstring expected_fingerprint,
+    jstring trust_store_path, jstring device_name, jint fec_mode,
+    jobject surface, jint width, jint height, jint refresh_hz) {
   auto* engine = from_handle(handle);
   if (engine == nullptr) {
     return JNI_FALSE;
@@ -175,16 +176,15 @@ Java_dev_deskmate_client_NativeBridge_startLan(
   }
   req.pin = jstring_to_std_string(env, pin);
   req.qr_uri = jstring_to_std_string(env, qr_uri);
+  req.expected_fingerprint = jstring_to_std_string(env, expected_fingerprint);
   req.device_name = jstring_to_std_string(env, device_name);
   req.allow_loopback = false;
   if (fec_mode == 1) {
-    req.fec_mode = deskmate::protocol::LanFecMode::LowLatency;
-  } else if (fec_mode == 2) {
-    req.fec_mode = deskmate::protocol::LanFecMode::Balanced;
-  } else if (fec_mode == 3) {
-    req.fec_mode = deskmate::protocol::LanFecMode::Strong;
-  } else {
     req.fec_mode = deskmate::protocol::LanFecMode::Off;
+  } else if (fec_mode == 2) {
+    req.fec_mode = deskmate::protocol::LanFecMode::High;
+  } else {
+    req.fec_mode = deskmate::protocol::LanFecMode::Auto;
   }
   const std::string trust_path = jstring_to_std_string(env, trust_store_path);
   ANativeWindow* window = nullptr;

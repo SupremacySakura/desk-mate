@@ -21,6 +21,7 @@ final class NativeBridge {
 
     static native boolean startLan(long handle, String hostIp, int tcpPort,
                                    String pin, String qrUri,
+                                   String expectedFingerprint,
                                    String trustStorePath, String deviceName,
                                    int fecMode, Surface surface,
                                    int width, int height, int refreshHz);

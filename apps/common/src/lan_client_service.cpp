@@ -539,9 +539,26 @@ void LanClientSession::set_error(LanClientError err, std::string detail) {
   stats_.last_error_detail = std::move(detail);
 }
 
+void LanClientSession::interrupt() noexcept {
+  interrupted_.store(true, std::memory_order_release);
+  std::lock_guard<std::mutex> lock(io_interrupt_mutex_);
+  if (active_tcp_fd_ != kInvalidNativeSocket) {
+    shutdown_native_socket_for_interrupt(active_tcp_fd_);
+  }
+  if (active_udp_fd_ != kInvalidNativeSocket) {
+    shutdown_native_socket_for_interrupt(active_udp_fd_);
+  }
+}
+
 LanClientError LanClientSession::connect(
     const LanConnectRequest& req, const std::atomic<bool>* cancel_flag) {
   disconnect();
+  interrupted_.store(false, std::memory_order_release);
+  const auto is_cancelled = [&]() noexcept {
+    return interrupted_.load(std::memory_order_acquire) ||
+           (cancel_flag != nullptr &&
+            cancel_flag->load(std::memory_order_acquire));
+  };
 
   std::string target_ip = req.host_ip;
   std::uint16_t target_port = req.tcp_port;
@@ -613,17 +630,32 @@ LanClientError LanClientSession::connect(
     }
   }
 
-  if (cancel_flag != nullptr && cancel_flag->load(std::memory_order_acquire)) {
+  if (is_cancelled()) {
     set_error(LanClientError::Cancelled, "cancelled");
     return LanClientError::Cancelled;
   }
 
   auto tcp = std::make_unique<TcpByteIo>();
   if (!TcpByteIo::connect(target_ip, target_port, *tcp, req.allow_loopback,
-                          req.connect_timeout_ms)) {
+                          req.connect_timeout_ms, cancel_flag, &interrupted_)) {
+    if (is_cancelled()) {
+      set_error(LanClientError::Cancelled, "cancelled");
+      return LanClientError::Cancelled;
+    }
     set_error(LanClientError::ConnectFailed, "tcp_connect_failed");
     return LanClientError::ConnectFailed;
   }
+  {
+    std::lock_guard<std::mutex> lock(io_interrupt_mutex_);
+    active_tcp_fd_ = tcp->native_handle();
+  }
+  auto clear_active_tcp_and_close = [&]() noexcept {
+    {
+      std::lock_guard<std::mutex> lock(io_interrupt_mutex_);
+      active_tcp_fd_ = kInvalidNativeSocket;
+    }
+    tcp->close();
+  };
 
   deskmate::lan::LanHandshakeConfig hs_cfg;
   hs_cfg.role = deskmate::lan::LanHandshakeRole::Device;
@@ -632,7 +664,7 @@ LanClientError LanClientSession::connect(
   hs_cfg.ed25519_public = identity_store_.host_public_key();
   if (!fill_os_random(hs_cfg.ephemeral_x25519_private) ||
       !fill_os_random(hs_cfg.random_nonce)) {
-    tcp->close();
+    clear_active_tcp_and_close();
     set_error(LanClientError::IoError, "rng_failed");
     return LanClientError::IoError;
   }
@@ -672,10 +704,9 @@ LanClientError LanClientSession::connect(
 
   while (hs.state() != deskmate::lan::LanHandshakeState::Completed &&
          hs.state() != deskmate::lan::LanHandshakeState::Failed) {
-    if (cancel_flag != nullptr &&
-        cancel_flag->load(std::memory_order_acquire)) {
+    if (is_cancelled()) {
       tcp->cancel();
-      tcp->close();
+      clear_active_tcp_and_close();
       set_error(LanClientError::Cancelled, "cancelled");
       return LanClientError::Cancelled;
     }
@@ -685,7 +716,7 @@ LanClientError LanClientSession::connect(
       break;
     }
     if (std::chrono::steady_clock::now() >= deadline) {
-      tcp->close();
+      clear_active_tcp_and_close();
       set_error(LanClientError::HandshakeTimeout, "handshake_timeout");
       return LanClientError::HandshakeTimeout;
     }
@@ -695,7 +726,11 @@ LanClientError LanClientSession::connect(
   if (hs.state() != deskmate::lan::LanHandshakeState::Completed ||
       !hs.session_keys().has_value()) {
     const auto hs_err = hs.error();
-    tcp->close();
+    clear_active_tcp_and_close();
+    if (is_cancelled()) {
+      set_error(LanClientError::Cancelled, "cancelled");
+      return LanClientError::Cancelled;
+    }
     if (hs_err == deskmate::lan::LanHandshakeError::UntrustedPeer ||
         (mode == deskmate::lan::LanHandshakeMode::TrustedReconnect &&
          (hs_err == deskmate::lan::LanHandshakeError::AuthenticationFailed ||
@@ -713,7 +748,7 @@ LanClientError LanClientSession::connect(
 
   const auto& keys = *hs.session_keys();
   if (!expected_fp.empty() && keys.peer.fingerprint != expected_fp) {
-    tcp->close();
+    clear_active_tcp_and_close();
     set_error(LanClientError::FingerprintMismatch, "fingerprint_mismatch");
     return LanClientError::FingerprintMismatch;
   }
@@ -731,6 +766,11 @@ LanClientError LanClientSession::connect(
           : std::string_view{};
   (void)udp_.bind(0, /*allow_broadcast=*/false, udp_bind_ip,
                   /*enlarge_buffers=*/true);
+  {
+    std::lock_guard<std::mutex> lock(io_interrupt_mutex_);
+    active_tcp_fd_ = tcp_io_->native_handle();
+    active_udp_fd_ = udp_.native_handle();
+  }
 
   udp_key_ = keys.k_udp_video;
   session_nonce_ = keys.session_nonce;
@@ -751,8 +791,10 @@ LanClientError LanClientSession::connect(
   udp_active_ = false;
   fallback_tcp_ = !udp_.is_open();
   received_any_udp_ = false;
-  bind_retry_sent_ = false;
-  bind_sent_us_ = 0;
+  bind_retry_count_ = 0;
+  video_stream_id_ = 0;
+  key_epoch_ = 0;
+  last_bind_sent_us_ = 0;
   last_feedback_us_ = 0;
   win_rx_bytes_ = 0;
 
@@ -775,11 +817,19 @@ LanClientError LanClientSession::connect(
 }
 
 void LanClientSession::disconnect() noexcept {
+  {
+    std::lock_guard<std::mutex> lock(io_interrupt_mutex_);
+    active_tcp_fd_ = kInvalidNativeSocket;
+    active_udp_fd_ = kInvalidNativeSocket;
+  }
   connected_ = false;
   udp_active_ = false;
   fallback_tcp_ = false;
   received_any_udp_ = false;
-  bind_retry_sent_ = false;
+  bind_retry_count_ = 0;
+  video_stream_id_ = 0;
+  key_epoch_ = 0;
+  last_bind_sent_us_ = 0;
   reassembler_.reset();
   udp_.close();
   if (encrypted_io_) {
@@ -894,13 +944,15 @@ void LanClientSession::handle_video_config_ack(
   }
 
   host_udp_port_ = ack.udp_port;
+  video_stream_id_ = ack.video_stream_id;
+  key_epoch_ = ack.key_epoch;
   reassembler_ = std::make_unique<deskmate::lan::LanVideoReassembler>(
       udp_key_, session_nonce_, ack.video_stream_id, ack.key_epoch);
   udp_active_ = true;
   fallback_tcp_ = false;
   received_any_udp_ = false;
-  bind_retry_sent_ = false;
-  bind_sent_us_ = now_us;
+  bind_retry_count_ = 0;
+  last_bind_sent_us_ = now_us;
   last_feedback_us_ = now_us;
   win_rx_bytes_ = 0;
 
@@ -930,10 +982,35 @@ LanMediaPumpOutput LanClientSession::pump_media(
     return out;
   }
 
-  if (!received_any_udp_ && !bind_retry_sent_ &&
-      now_us >= bind_sent_us_ + kLanUdpBindRetryDelayUs) {
-    send_udp_bind_burst();
-    bind_retry_sent_ = true;
+  if (!received_any_udp_ &&
+      now_us >= last_bind_sent_us_ + kLanUdpBindRetryDelayUs) {
+    if (bind_retry_count_ < kLanUdpBindMaxRetries) {
+      send_udp_bind_burst();
+      ++bind_retry_count_;
+      last_bind_sent_us_ = now_us;
+    } else {
+      udp_active_ = false;
+      fallback_tcp_ = true;
+      host_udp_port_ = 0;
+      reassembler_.reset();
+      {
+        std::lock_guard<std::mutex> lock(stats_mutex_);
+        stats_.udp_active = false;
+        stats_.fallback_tcp = true;
+        stats_.transport_label = "LAN TCP (Fallback)";
+        stats_.host_udp_port = 0;
+      }
+      deskmate::protocol::LanVideoConfigMessage fb_msg;
+      fb_msg.version = deskmate::protocol::kLanVideoConfigEncodingVersion;
+      fb_msg.flags = deskmate::protocol::kLanVideoConfigFlagFallbackTcp;
+      fb_msg.udp_port = 0;
+      fb_msg.max_shard_payload = max_shard_payload_;
+      fb_msg.fec_mode = fec_mode_;
+      fb_msg.key_epoch = key_epoch_;
+      fb_msg.video_stream_id = video_stream_id_;
+      (void)session.send_lan_video_config(fb_msg);
+      return out;
+    }
   }
 
   std::array<std::uint8_t, 2048> dgram_buf{};

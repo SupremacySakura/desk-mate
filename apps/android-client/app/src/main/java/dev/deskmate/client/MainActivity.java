@@ -139,7 +139,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private int lanTargetPort = LanClientPolicy.DEFAULT_TCP_PORT;
     private String lanTargetHostName = "";
     private String lanStatusNotice = "";
-    private int lanFecMode = LanClientPolicy.FEC_BALANCED;
+    private int lanFecMode = LanClientPolicy.FEC_AUTO;
     private boolean lanScanning;
     private final List<LanClientPolicy.LanHostEntry> lanNsdHosts = new ArrayList<>();
     private final List<LanClientPolicy.LanHostEntry> lanUdpHosts = new ArrayList<>();
@@ -385,7 +385,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             prefs.getString(KEY_DEFAULT_CONNECT_MODE, DefaultConnectModePolicy.MODE_STAY_HOME));
         lastWorkMode = DefaultConnectModePolicy.normalizeLastWorkMode(
             prefs.getString(KEY_LAST_WORK_MODE, ""));
-        lanFecMode = prefs.getInt(KEY_LAN_FEC_MODE, LanClientPolicy.FEC_BALANCED);
+        lanFecMode = LanClientPolicy.normalizeFecMode(
+            prefs.getInt(KEY_LAN_FEC_MODE, LanClientPolicy.FEC_AUTO));
         usbAutoLaunch = prefs.getBoolean(UsbAutoLaunchPolicy.PREF_KEY, UsbAutoLaunchPolicy.DEFAULT_ENABLED);
         applyUsbAutoLaunchComponentState(usbAutoLaunch);
         trackpadSpeed = UiModels.normalizeTrackpadSpeed(
@@ -4248,7 +4249,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                     continue;
                 }
                 final String ip = obj.optString("ip", obj.optString("lastIp", "")).trim();
-                if (!ip.isEmpty() && !LanClientPolicy.isPrivateLanIpv4(ip, false)) {
+                if (!ip.isEmpty() && !LanClientPolicy.isPrivateLanAddress(ip, false)) {
                     continue;
                 }
                 final int port = obj.optInt("tcpPort", obj.optInt("port", LanClientPolicy.DEFAULT_TCP_PORT));
@@ -4263,7 +4264,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         return out;
     }
 
-    private void startLanConnection(String hostIp, int port, String pin, String qrUri, String hostName) {
+    private void startLanConnection(String hostIp, int port, String pin, String qrUri,
+                                    String expectedFingerprint, String hostName) {
         if (nativeHandle == 0L) {
             return;
         }
@@ -4274,6 +4276,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         String resolvedIp = hostIp != null ? hostIp.trim() : "";
         int resolvedPort = port > 0 && port <= 65535 ? port : LanClientPolicy.DEFAULT_TCP_PORT;
         String resolvedName = hostName != null ? hostName.trim() : "";
+        String resolvedFingerprint = expectedFingerprint != null ? expectedFingerprint.trim() : "";
         final String trimmedQr = qrUri != null ? qrUri.trim() : "";
         if (!trimmedQr.isEmpty()) {
             final LanClientPolicy.ParsedPairingUri parsed = LanClientPolicy.parsePairingUri(trimmedQr, false);
@@ -4285,10 +4288,13 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             }
             resolvedIp = parsed.ip;
             resolvedPort = parsed.port;
+            if (resolvedFingerprint.isEmpty()) {
+                resolvedFingerprint = parsed.fingerprint;
+            }
             if (resolvedName.isEmpty()) {
                 resolvedName = !parsed.hostName.isEmpty() ? parsed.hostName : parsed.ip;
             }
-        } else if (!LanClientPolicy.isPrivateLanIpv4(resolvedIp, false)) {
+        } else if (!LanClientPolicy.isPrivateLanAddress(resolvedIp, false)) {
             lanStatusNotice = "仅允许连接局域网私网 IP 地址";
             showToast(lanStatusNotice);
             renderAll();
@@ -4317,7 +4323,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             nativeHandle, metrics.widthPx, metrics.heightPx, metrics.refreshHz);
         final boolean ok = NativeBridge.startLan(
             nativeHandle, resolvedIp, resolvedPort,
-            pin != null ? pin.trim() : "", trimmedQr,
+            pin != null ? pin.trim() : "", trimmedQr, resolvedFingerprint,
             lanTrustStorePath(), localDeviceLabel(), lanFecMode,
             surface, metrics.widthPx, metrics.heightPx, metrics.refreshHz);
         if (!ok) {
@@ -4368,7 +4374,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             return;
         }
         if (host.trusted) {
-            startLanConnection(host.ip, host.port, "", "", host.hostName);
+            startLanConnection(host.ip, host.port, "", "", host.fingerprint, host.hostName);
         } else {
             showLanPinDialog(host.ip, host.port, host.hostName);
         }
@@ -4406,7 +4412,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                     showToast("请输入 6 位数字配对码");
                     return;
                 }
-                startLanConnection(hostIp, port, pin, "", hostName);
+                startLanConnection(hostIp, port, pin, "", "", hostName);
             })
             .show();
     }
@@ -4438,7 +4444,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             .setPositiveButton("连接", (dialog, which) -> {
                 final String ip = ipInput.getText().toString().trim();
                 final String pin = pinInput.getText().toString().trim();
-                if (!LanClientPolicy.isPrivateLanIpv4(ip, false)) {
+                if (!LanClientPolicy.isPrivateLanAddress(ip, false)) {
                     showToast("仅允许输入局域网私网 IP 地址");
                     return;
                 }
@@ -4446,7 +4452,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                     showToast("配对码须为 6 位数字");
                     return;
                 }
-                startLanConnection(ip, LanClientPolicy.DEFAULT_TCP_PORT, pin, "", ip);
+                startLanConnection(ip, LanClientPolicy.DEFAULT_TCP_PORT, pin, "", "", ip);
             })
             .show();
     }
@@ -4467,13 +4473,13 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                     showToast(parsed.error);
                     return;
                 }
-                startLanConnection(parsed.ip, parsed.port, "", uri, parsed.hostName);
+                startLanConnection(parsed.ip, parsed.port, "", uri, parsed.fingerprint, parsed.hostName);
             })
             .show();
     }
 
     private void cycleLanFecMode() {
-        lanFecMode = (lanFecMode + 1) % 4;
+        lanFecMode = (lanFecMode + 1) % 3;
         prefs.edit().putInt(KEY_LAN_FEC_MODE, lanFecMode).apply();
         lastStructureKey = "";
         renderAll();

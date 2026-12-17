@@ -60,6 +60,7 @@ export const takeClipboardText: () => string;
 export const startLan: (configJson: string) => boolean;
 export const stopLan: () => boolean;
 export const discoverLanHosts: (timeoutMs: number) => string;
+export const discoverLanHostsAsync: (timeoutMs: number) => Promise<string>;
 export const getLanTrustedHosts: (trustStorePath: string) => string;
 export const forgetLanHost: (trustStorePath: string, fingerprint: string) => boolean;
 export const parseLanPairingUri: (uri: string) => string;

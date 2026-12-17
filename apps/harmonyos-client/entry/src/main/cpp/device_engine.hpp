@@ -251,6 +251,8 @@ private:
     std::uint64_t lan_unrecoverable_ = 0;
     std::uint32_t lan_bitrate_kbps_ = 0;
     std::string lan_error_;
+    mutable std::mutex lan_session_mutex_;
+    platform::LanClientSession *active_lan_session_ = nullptr;
 };
 
 }  // namespace deskmate::device

@@ -33,6 +33,7 @@ export interface LanStartOptions {
   tcpPort?: number;
   pin?: string;
   qrUri?: string;
+  expectedFingerprint?: string;
   clientName?: string;
   fecMode?: number;
   preferUdpVideo?: boolean;
@@ -164,20 +165,13 @@ export class LanConnectionManager {
     }
   }
 
-  discoverHosts(
-    context: common.UIAbilityContext | undefined,
-    timeoutMs: number = 650
+  private parseDiscoveredHosts(
+    raw: string,
+    trustedFps: Set<string>
   ): Array<DiscoveredLanHost> {
-    const trustedList: Array<TrustedLanHost> = this.getTrustedHosts(context);
-    const trustedFps: Set<string> = new Set<string>();
-    for (let i: number = 0; i < trustedList.length; i++) {
-      trustedFps.add(trustedList[i].fingerprint);
-    }
-
     const out: Array<DiscoveredLanHost> = [];
     const seenKeys: Set<string> = new Set<string>();
     try {
-      const raw: string = native.discoverLanHosts(timeoutMs);
       const parsed: Object = JSON.parse(raw) as Object;
       if (Array.isArray(parsed)) {
         const items: Array<RawDiscoveredHost> = parsed as Array<RawDiscoveredHost>;
@@ -212,6 +206,40 @@ export class LanConnectionManager {
       // Return empty list if native discovery is unavailable.
     }
     return out;
+  }
+
+  discoverHosts(
+    context: common.UIAbilityContext | undefined,
+    timeoutMs: number = 650
+  ): Array<DiscoveredLanHost> {
+    const trustedList: Array<TrustedLanHost> = this.getTrustedHosts(context);
+    const trustedFps: Set<string> = new Set<string>();
+    for (let i: number = 0; i < trustedList.length; i++) {
+      trustedFps.add(trustedList[i].fingerprint);
+    }
+    try {
+      const raw: string = native.discoverLanHosts(timeoutMs);
+      return this.parseDiscoveredHosts(raw, trustedFps);
+    } catch (_err) {
+      return [];
+    }
+  }
+
+  async discoverHostsAsync(
+    context: common.UIAbilityContext | undefined,
+    timeoutMs: number = 650
+  ): Promise<Array<DiscoveredLanHost>> {
+    const trustedList: Array<TrustedLanHost> = this.getTrustedHosts(context);
+    const trustedFps: Set<string> = new Set<string>();
+    for (let i: number = 0; i < trustedList.length; i++) {
+      trustedFps.add(trustedList[i].fingerprint);
+    }
+    try {
+      const raw: string = await native.discoverLanHostsAsync(timeoutMs);
+      return this.parseDiscoveredHosts(raw, trustedFps);
+    } catch (_err) {
+      return [];
+    }
   }
 
   parsePairingUri(uri: string): ParsedLanPairingUri {
@@ -261,6 +289,7 @@ export class LanConnectionManager {
       'tcpPort': options.tcpPort !== undefined && options.tcpPort > 0 ? options.tcpPort : 19820,
       'pin': options.pin !== undefined ? options.pin.trim() : '',
       'qrUri': options.qrUri !== undefined ? options.qrUri.trim() : '',
+      'expectedFingerprint': options.expectedFingerprint !== undefined ? options.expectedFingerprint.trim() : '',
       'trustStorePath': storePath,
       'clientName': options.clientName !== undefined && options.clientName.trim().length > 0
         ? options.clientName.trim()
