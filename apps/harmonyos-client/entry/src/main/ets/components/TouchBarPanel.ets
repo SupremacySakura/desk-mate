@@ -15,6 +15,7 @@ import {
   KeyboardOsLayout
 } from '../deskmate/KeyboardLayout';
 import { REDUCE_MOTION_STORAGE_KEY, uiSpringAnimateParam } from '../deskmate/Motion';
+import { USER_REDUCE_MOTION_STORAGE_KEY } from '../deskmate/ThemeTokens';
 import {
   createDefaultTouchBarConfig,
   findSceneById,
@@ -422,6 +423,11 @@ export struct TouchBarPanel {
   onForegroundAppChanged: (appId: string, appName: string) => void = () => {};
 
   @StorageProp(REDUCE_MOTION_STORAGE_KEY) private reduceMotion: boolean = false;
+  @StorageProp(USER_REDUCE_MOTION_STORAGE_KEY) private userReduceMotion: boolean = false;
+
+  private effectiveReduceMotion(): boolean {
+    return this.reduceMotion || this.userReduceMotion;
+  }
 
   @State private hostSupported: boolean = false;
   @State private centerMode: TouchBarCenterMode = 'scene';
@@ -722,7 +728,7 @@ export struct TouchBarPanel {
   }
 
   private animateLyricLineTransition(): void {
-    if (this.reduceMotion) {
+    if (this.effectiveReduceMotion()) {
       this.lyricAnimOpacity = 1.0;
       this.lyricAnimOffsetY = 0;
       return;
@@ -1201,14 +1207,14 @@ export struct TouchBarPanel {
   }
 
   private openSlider(kind: TouchBarSliderKind): void {
-    this.getUIContext().animateTo(uiSpringAnimateParam(this.reduceMotion, 0.28, 0.88), () => {
+    this.getUIContext().animateTo(uiSpringAnimateParam(this.effectiveReduceMotion(), 0.28, 0.88), () => {
       this.sliderKind = kind;
     });
     triggerTouchBarHaptic(this.keyboardHaptics);
   }
 
   private closeSlider(): void {
-    this.getUIContext().animateTo(uiSpringAnimateParam(this.reduceMotion, 0.24, 1.0), () => {
+    this.getUIContext().animateTo(uiSpringAnimateParam(this.effectiveReduceMotion(), 0.24, 1.0), () => {
       this.sliderKind = 'none';
     });
   }
@@ -1276,7 +1282,7 @@ export struct TouchBarPanel {
   }
 
   private sliderTransitionEffect(): TransitionEffect {
-    if (this.reduceMotion) {
+    if (this.effectiveReduceMotion()) {
       return TransitionEffect.OPACITY.animation({ duration: 150, curve: Curve.EaseOut });
     }
     return TransitionEffect.asymmetric(
@@ -1471,7 +1477,7 @@ export struct TouchBarPanel {
       .borderRadius(9)
       .backgroundColor('#24FFFFFF')
       .border({ width: 0.7, color: '#38FFFFFF' })
-      .shadow(this.mediaPlaying && !this.reduceMotion
+      .shadow(this.mediaPlaying && !this.effectiveReduceMotion()
         ? { radius: 8 + Math.round((this.spectrumPeak / 255.0) * 10), color: this.accentSolidHex, offsetX: 0, offsetY: 0 }
         : { radius: 6, color: '#26000000', offsetX: 0, offsetY: 2 })
       .flexShrink(0)
@@ -1566,7 +1572,7 @@ export struct TouchBarPanel {
         barGap: 2.2,
         canvasWidth: 62,
         canvasHeight: 32,
-        reduceMotion: this.reduceMotion
+        reduceMotion: this.effectiveReduceMotion()
       })
     }
     .width('100%')
@@ -1601,7 +1607,7 @@ export struct TouchBarPanel {
         .borderRadius(6)
         .backgroundColor('#24FFFFFF')
         .border({ width: 0.6, color: '#30FFFFFF' })
-        .shadow(this.mediaPlaying && !this.reduceMotion
+        .shadow(this.mediaPlaying && !this.effectiveReduceMotion()
           ? { radius: 5 + Math.round((this.spectrumPeak / 255.0) * 7), color: this.accentSolidHex, offsetX: 0, offsetY: 0 }
           : { radius: 0, color: Color.Transparent, offsetX: 0, offsetY: 0 })
         .flexShrink(0)
@@ -1660,7 +1666,7 @@ export struct TouchBarPanel {
             barGap: 1.8,
             canvasWidth: 48,
             canvasHeight: 16,
-            reduceMotion: this.reduceMotion
+            reduceMotion: this.effectiveReduceMotion()
           })
         }
 
@@ -2080,7 +2086,7 @@ export struct TouchBarPanel {
             value: this.sliderKind === 'brightness' ? this.brightnessPct : this.volumePct,
             isMuted: this.isMuted,
             isPhone: this.isPhone,
-            reduceMotion: this.reduceMotion,
+            reduceMotion: this.effectiveReduceMotion(),
             keyboardHaptics: this.keyboardHaptics,
             onValueChange: (pct: number) => {
               this.applyFluidSliderValue(this.sliderKind, pct);

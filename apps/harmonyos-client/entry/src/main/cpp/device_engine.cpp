@@ -268,16 +268,21 @@ private:
 
 class OhosMicCapturerBackend final : public IMicCapturerBackend {
 public:
+    explicit OhosMicCapturerBackend(bool aec_ns_enabled)
+        : aec_ns_requested_(aec_ns_enabled) {}
+
     bool Open(std::uint32_t sample_rate_hz, std::uint8_t channels,
               PcmCallback on_pcm) override
     {
-        return inner_.Open(sample_rate_hz, channels, std::move(on_pcm));
+        return inner_.Open(sample_rate_hz, channels, aec_ns_requested_,
+                           std::move(on_pcm));
     }
     void Close() override { inner_.Close(); }
     void SetMuted(bool muted) override { inner_.SetMuted(muted); }
     bool aec_ns_enabled() const override { return inner_.aec_ns_enabled(); }
 
 private:
+    bool aec_ns_requested_ = true;
     MicCapturer inner_;
 };
 
@@ -1046,9 +1051,62 @@ void DeviceEngine::StopMicCaptureInternal()
         /*clear_requested_and_notify_stopped=*/false);
 }
 
-bool DeviceEngine::StartMicCapture(std::uint64_t expected_session_gen,
-                                   std::uint64_t expected_request_gen)
+void DeviceEngine::SetAudioPlaybackEnabled(bool enabled)
 {
+    const bool prev =
+        audio_playback_enabled_.exchange(enabled, std::memory_order_acq_rel);
+    if (prev != enabled) {
+        const int fd = wake_fd_.load(std::memory_order_acquire);
+        if (fd >= 0) {
+            const std::uint64_t value = 1;
+            const ssize_t written = ::write(fd, &value, sizeof(value));
+            (void)written;
+        }
+        OH_LOG_INFO(LOG_APP, "audio playback enabled=%{public}d",
+                    enabled ? 1 : 0);
+    }
+}
+
+bool DeviceEngine::SetMicAecEnabled(bool enabled)
+{
+    const bool prev =
+        mic_aec_enabled_.exchange(enabled, std::memory_order_acq_rel);
+    if (prev == enabled) {
+        return true;
+    }
+    OH_LOG_INFO(LOG_APP, "mic AEC/NS enabled=%{public}d", enabled ? 1 : 0);
+    std::uint64_t sgen = 0;
+    std::uint64_t rgen = 0;
+    bool should_restart = false;
+    {
+        std::lock_guard lock(mutex_);
+        if (running_.load(std::memory_order_acquire) &&
+            session_state_ == "streaming" &&
+            lifecycle_ != "background" &&
+            mic_.requested && mic_.active) {
+            ++mic_.request_gen;
+            sgen = mic_.session_gen;
+            rgen = mic_.request_gen;
+            should_restart = true;
+        }
+    }
+    if (!should_restart) {
+        return true;
+    }
+    StopMicCaptureInternal();
+    return StartMicCapture(sgen, rgen, enabled);
+}
+
+bool DeviceEngine::StartMicCapture(std::uint64_t expected_session_gen,
+                                   std::uint64_t expected_request_gen,
+                                   std::optional<bool> aec_enabled_override)
+{
+    if (aec_enabled_override.has_value()) {
+        mic_aec_enabled_.store(*aec_enabled_override,
+                               std::memory_order_release);
+    }
+    const bool use_aec_ns =
+        mic_aec_enabled_.load(std::memory_order_acquire);
     MicCaptureHooks hooks;
     hooks.is_session_ready = [this]() {
         return running_.load(std::memory_order_acquire) &&
@@ -1065,8 +1123,8 @@ bool DeviceEngine::StartMicCapture(std::uint64_t expected_session_gen,
             (void)written;
         }
     };
-    hooks.create_backend = []() -> std::unique_ptr<IMicCapturerBackend> {
-        return std::make_unique<OhosMicCapturerBackend>();
+    hooks.create_backend = [use_aec_ns]() -> std::unique_ptr<IMicCapturerBackend> {
+        return std::make_unique<OhosMicCapturerBackend>(use_aec_ns);
     };
     const bool started = StartMicCaptureWithCleanup(
         mutex_, mic_, has_pending_mic_uplink_, has_pending_mic_control_, hooks,
@@ -1677,7 +1735,8 @@ void DeviceEngine::DrainAudio()
     }
     const auto now = std::chrono::steady_clock::now();
     auto frames = session_->take_audio_frames();
-    if (session_->state() == SessionState::Paused) {
+    if (session_->state() == SessionState::Paused ||
+        !audio_playback_enabled_.load(std::memory_order_acquire)) {
         if (audio_player_ != nullptr) {
             audio_player_->Close();
             audio_player_.reset();

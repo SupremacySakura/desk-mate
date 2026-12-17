@@ -283,8 +283,9 @@ export interface DiagnosticRow {
   value: string;
 }
 
-export type Page = 'home' | 'settings' | 'diagnostics' | 'about' | 'display' | 'keyboard' | 'drawing_tablet';
-export type SettingsCategory = 'video' | 'display' | 'input' | 'perf' | 'about';
+export type Page = 'home' | 'modes' | 'settings' | 'diagnostics' | 'about' | 'display' | 'keyboard' | 'drawing_tablet';
+export type SettingsCategory =
+  'video' | 'screen' | 'link' | 'touch' | 'stylus' | 'audio' | 'clipboard' | 'ui' | 'diag' | 'about';
 
 export interface SettingsCategoryItem {
   id: SettingsCategory;
@@ -293,9 +294,14 @@ export interface SettingsCategoryItem {
 
 export const SETTINGS_CATEGORIES: Array<SettingsCategoryItem> = [
   { id: 'video', title: '视频' },
-  { id: 'display', title: '显示' },
-  { id: 'input', title: '键鼠与触控' },
-  { id: 'perf', title: '性能与调试' },
+  { id: 'screen', title: '画面' },
+  { id: 'link', title: '连接' },
+  { id: 'touch', title: '触控' },
+  { id: 'stylus', title: '手写笔' },
+  { id: 'audio', title: '音频' },
+  { id: 'clipboard', title: '剪贴板' },
+  { id: 'ui', title: '界面' },
+  { id: 'diag', title: '诊断' },
   { id: 'about', title: '关于' }
 ];
 

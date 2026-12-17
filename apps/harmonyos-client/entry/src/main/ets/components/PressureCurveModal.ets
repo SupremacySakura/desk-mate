@@ -22,6 +22,7 @@ import {
   pressureCurveModeLabel
 } from '../deskmate/PressureCurve';
 import { StudioGlyph } from './StudioGlyph';
+import { USER_REDUCE_MOTION_STORAGE_KEY } from '../deskmate/ThemeTokens';
 
 interface CurvePlotRect {
   left: number;
@@ -59,6 +60,11 @@ function strokeWidthForMappedPressure(mapped: number): number {
 export struct PressureCurveModal {
   @Prop @Watch('onConfigPropChanged') config: PressureCurveConfig = createDefaultPressureCurveConfig();
   @StorageProp(REDUCE_MOTION_STORAGE_KEY) private reduceMotion: boolean = false;
+  @StorageProp(USER_REDUCE_MOTION_STORAGE_KEY) private userReduceMotion: boolean = false;
+
+  private effectiveReduceMotion(): boolean {
+    return this.reduceMotion || this.userReduceMotion;
+  }
 
   onChangeConfig: (next: PressureCurveConfig) => void = () => {};
   onClose: () => void = () => {};
@@ -740,7 +746,7 @@ export struct PressureCurveModal {
           x: this.pressedId === 'clear' ? 0.96 : 1,
           y: this.pressedId === 'clear' ? 0.96 : 1
         })
-        .animation(responsiveSpringAnimateParam(this.reduceMotion, 0.16, 0.92))
+        .animation(responsiveSpringAnimateParam(this.effectiveReduceMotion(), 0.16, 0.92))
         .onTouch((event: TouchEvent) => this.handleButtonPress('clear', event))
         .onClick(() => this.clearSketch())
       }
@@ -829,7 +835,7 @@ export struct PressureCurveModal {
         .height('100%')
         .backgroundColor('#8C000000')
         .hitTestBehavior(HitTestMode.Block)
-        .transition(backdropScrimTransition(this.reduceMotion))
+        .transition(backdropScrimTransition(this.effectiveReduceMotion()))
         .onHover(() => {})
         .onClick(() => this.closeModal())
 
@@ -885,7 +891,7 @@ export struct PressureCurveModal {
             x: this.pressedId === 'reset' ? 0.96 : 1,
             y: this.pressedId === 'reset' ? 0.96 : 1
           })
-          .animation(responsiveSpringAnimateParam(this.reduceMotion, 0.16, 0.92))
+          .animation(responsiveSpringAnimateParam(this.effectiveReduceMotion(), 0.16, 0.92))
           .onTouch((event: TouchEvent) => this.handleButtonPress('reset', event))
           .onClick(() => this.resetToLinear())
 
@@ -906,7 +912,7 @@ export struct PressureCurveModal {
             x: this.pressedId === 'done' ? 0.96 : 1,
             y: this.pressedId === 'done' ? 0.96 : 1
           })
-          .animation(responsiveSpringAnimateParam(this.reduceMotion, 0.16, 0.92))
+          .animation(responsiveSpringAnimateParam(this.effectiveReduceMotion(), 0.16, 0.92))
           .onTouch((event: TouchEvent) => this.handleButtonPress('done', event))
           .onClick(() => this.closeModal())
         }
@@ -977,7 +983,7 @@ export struct PressureCurveModal {
       })
       .border({ width: 0.7, color: '#1AFFFFFF' })
       .shadow({ radius: 28, color: '#66000000', offsetX: 0, offsetY: 12 })
-      .transition(modalScaleTransition(this.reduceMotion))
+      .transition(modalScaleTransition(this.effectiveReduceMotion()))
       .onAreaChange((_oldVal: Area, newVal: Area) => {
         const w: number = Number(newVal.width);
         if (Number.isFinite(w) && w > 0) {

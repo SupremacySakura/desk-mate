@@ -1,1199 +1,1084 @@
 import {
-  cardSwapTransition,
-  panelExpandTransition,
-  REDUCE_MOTION_STORAGE_KEY,
-  uiSpringAnimateParam
-} from '../deskmate/Motion';
-import {
   DiscoveredLanHost,
   lanTransportDisplayName,
   TrustedLanHost
 } from '../deskmate/LanConnectionManager';
 import {
-  codecDisplayName,
+  ACCENT_PRESET_STORAGE_KEY,
+  APPEARANCE_MODE_STORAGE_KEY,
+  CUSTOM_ACCENT_HEX_STORAGE_KEY,
+  OinkPalette,
+  RADIUS_AVATAR,
+  RADIUS_CARD,
+  RADIUS_PILL,
+  resolveOinkPalette,
+  SYSTEM_DARK_MODE_STORAGE_KEY
+} from '../deskmate/ThemeTokens';
+import {
   HostDeviceItem,
-  hostOsDisplayName,
-  HostOsType,
-  LAN_FEC_OPTIONS,
-  RefreshOption,
-  WorkModeItem
+  HostOsType
 } from '../deskmate/UiModels';
-import { DesktopDownloadCard } from './DesktopDownloadCard';
 import { StudioGlyph } from './StudioGlyph';
+
+export type ComputerCardState = 'online' | 'unpaired' | 'offline';
+
+export interface ComputerCardModel {
+  id: string;
+  name: string;
+  os: HostOsType;
+  channelTag: string;
+  addressText: string;
+  statusText: string;
+  state: ComputerCardState;
+  paired: boolean;
+  isActiveSession: boolean;
+  lanIp: string;
+  lanPort: number;
+  lanFingerprint: string;
+  recentHost?: HostDeviceItem;
+}
+
+export const EMPTY_COMPUTER_CARD: ComputerCardModel = {
+  id: '',
+  name: '',
+  os: 'desktop',
+  channelTag: '',
+  addressText: '',
+  statusText: '',
+  state: 'offline',
+  paired: false,
+  isActiveSession: false,
+  lanIp: '',
+  lanPort: 19820,
+  lanFingerprint: ''
+};
+
+function homeOsGlyphName(os: HostOsType): string {
+  if (os === 'macos') {
+    return 'macos';
+  }
+  if (os === 'windows') {
+    return 'windows';
+  }
+  return 'display';
+}
+
+function homeOsGlyphColor(os: HostOsType, palette: OinkPalette): string {
+  if (os === 'windows') {
+    return '#0078D4';
+  }
+  return palette.text;
+}
+
+@Component
+struct HomeComputerCard {
+  @Prop card: ComputerCardModel = EMPTY_COMPUTER_CARD;
+  @StorageProp(APPEARANCE_MODE_STORAGE_KEY) private appearanceMode: string = 'system';
+  @StorageProp(SYSTEM_DARK_MODE_STORAGE_KEY) private systemDark: boolean = false;
+  @StorageProp(ACCENT_PRESET_STORAGE_KEY) private accentPreset: string = 'amber';
+  @StorageProp(CUSTOM_ACCENT_HEX_STORAGE_KEY) private customAccentHex: string = '#F5B82E';
+
+  onTap: () => void = () => {};
+  onQuickLaunch: () => void = () => {};
+  onLongPress: () => void = () => {};
+
+  private theme(): OinkPalette {
+    return resolveOinkPalette(
+      this.appearanceMode,
+      this.systemDark,
+      this.accentPreset,
+      this.customAccentHex
+    );
+  }
+
+  build() {
+    Row({ space: 13 }) {
+      // Left 52vp OS avatar square
+      Stack({ alignContent: Alignment.Center }) {
+        StudioGlyph({
+          name: homeOsGlyphName(this.card.os),
+          glyphSize: 22,
+          color: homeOsGlyphColor(this.card.os, this.theme()),
+          strokeWidth: 1.8
+        })
+      }
+      .width(52)
+      .height(52)
+      .borderRadius(RADIUS_AVATAR)
+      .backgroundColor(this.theme().well)
+      .flexShrink(0)
+
+      // Middle computer info
+      Column({ space: 4 }) {
+        Text(this.card.name)
+          .fontSize(15)
+          .fontWeight(FontWeight.Bold)
+          .fontColor(this.card.state === 'offline' ? this.theme().text2 : this.theme().text)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .width('100%')
+
+        Row({ space: 6 }) {
+          if (this.card.channelTag.length > 0) {
+            Text(this.card.channelTag)
+              .fontSize(10)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(this.theme().primaryDeep)
+              .padding({ left: 6, right: 6, top: 1.5, bottom: 1.5 })
+              .backgroundColor(this.theme().primarySoft)
+              .borderRadius(5)
+              .flexShrink(0)
+          }
+
+          Text(this.card.addressText)
+            .fontSize(12)
+            .fontColor(this.theme().text2)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .layoutWeight(1)
+        }
+        .width('100%')
+        .alignItems(VerticalAlign.Center)
+
+        Row({ space: 7 }) {
+          Stack({ alignContent: Alignment.Center }) {
+            if (this.card.state !== 'offline') {
+              Row()
+                .width(14)
+                .height(14)
+                .borderRadius(7)
+                .backgroundColor(this.card.state === 'online' ? this.theme().onlineSoft : this.theme().unpairedSoft)
+            }
+            Row()
+              .width(8)
+              .height(8)
+              .borderRadius(4)
+              .backgroundColor(
+                this.card.state === 'online'
+                  ? this.theme().online
+                  : (this.card.state === 'unpaired' ? this.theme().unpaired : this.theme().offline)
+              )
+          }
+          .width(14)
+          .height(14)
+          .flexShrink(0)
+
+          Text(this.card.statusText)
+            .fontSize(11.5)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(
+              this.card.state === 'online'
+                ? this.theme().onlineText
+                : (this.card.state === 'unpaired' ? this.theme().unpaired : this.theme().offline)
+            )
+            .fontFeature('"tnum" 1')
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .layoutWeight(1)
+        }
+        .width('100%')
+        .alignItems(VerticalAlign.Center)
+        .margin({ top: 2 })
+      }
+      .layoutWeight(1)
+      .alignItems(HorizontalAlign.Start)
+
+      // Right action: 44vp quick-launch play button or chevron
+      if (this.card.state === 'online' && this.card.paired) {
+        Button({ type: ButtonType.Circle }) {
+          StudioGlyph({
+            name: 'play-solid',
+            glyphSize: 16,
+            color: this.theme().onInv
+          })
+        }
+        .width(44)
+        .height(44)
+        .backgroundColor(this.theme().inv)
+        .flexShrink(0)
+        .accessibilityText(`快速连接 ${this.card.name}`)
+        .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.93 })
+        .onClick(() => this.onQuickLaunch())
+      } else {
+        StudioGlyph({
+          name: 'chevron-right',
+          glyphSize: 18,
+          color: this.theme().text3,
+          strokeWidth: 2
+        })
+      }
+    }
+    .width('100%')
+    .padding(15)
+    .backgroundColor(this.theme().card)
+    .border({
+      width: this.card.isActiveSession ? 1.5 : 1,
+      color: this.card.isActiveSession ? this.theme().primary : this.theme().border
+    })
+    .borderRadius(RADIUS_CARD)
+    .opacity(this.card.state === 'offline' ? 0.66 : 1.0)
+    .alignItems(VerticalAlign.Center)
+    .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.985 })
+    .onClick(() => this.onTap())
+    .gesture(
+      LongPressGesture({ repeat: false, duration: 420 })
+        .onAction(() => this.onLongPress())
+    )
+  }
+}
 
 @Component
 export struct HomeView {
-  @Prop compact: boolean = false;
+  @Prop @Watch('onCardInputsChanged') compact: boolean = false;
   @Prop isPhone: boolean = false;
-  @Prop linkState: string = 'searching';
-  @Prop frameReady: boolean = false;
-  @Prop disconnected: boolean = false;
-  @Prop peerDisconnected: boolean = false;
-  @Prop userDisconnected: boolean = false;
-  @Prop fps: number = 0;
-  @Prop bitrateMbps: number = 0;
-  @Prop activeCodec: string = '';
-  @Prop activeResolution: string = '';
-  @Prop preferredCodec: string = 'auto';
-  @Prop statusTitleText: string = '';
-  @Prop statusDetailText: string = '';
-  @Prop activeHostName: string = '桌伴电脑主机';
-  @Prop activeHostOs: HostOsType = 'desktop';
-  @Prop hostSupportsClipboardSync: boolean = false;
-  @Prop micActive: boolean = false;
-  @Prop micMuted: boolean = false;
-  @Prop workModes: Array<WorkModeItem> = [];
-  @Prop recentHosts: Array<HostDeviceItem> = [];
-  @Prop activeTransport: string = 'usb';
-  @Prop lanDiscoveredHosts: Array<DiscoveredLanHost> = [];
-  @Prop lanTrustedHosts: Array<TrustedLanHost> = [];
+  @Prop safeTopVp: number = 0;
+  @Prop safeBottomVp: number = 0;
+  @Prop @Watch('onCardInputsChanged') linkState: string = 'searching';
+  @Prop @Watch('onCardInputsChanged') frameReady: boolean = false;
+  @Prop @Watch('onCardInputsChanged') disconnected: boolean = false;
+  @Prop @Watch('onCardInputsChanged') peerDisconnected: boolean = false;
+  @Prop @Watch('onCardInputsChanged') userDisconnected: boolean = false;
+  @Prop @Watch('onCardInputsChanged') fps: number = 0;
+  @Prop @Watch('onCardInputsChanged') linkRttMs: number = -1;
+  @Prop @Watch('onCardInputsChanged') lanRttMs: number = -1;
+  @Prop @Watch('onCardInputsChanged') activeHostName: string = '桌伴电脑主机';
+  @Prop @Watch('onCardInputsChanged') activeHostOs: HostOsType = 'desktop';
+  @Prop @Watch('onCardInputsChanged') activeTransport: string = 'usb';
+  @Prop @Watch('onCardInputsChanged') lanSessionActive: boolean = false;
+  @Prop @Watch('onCardInputsChanged') lanHostIp: string = '';
+  @Prop @Watch('onCardInputsChanged') lanFingerprint: string = '';
+  @Prop @Watch('onCardInputsChanged') lanDiscoveredHosts: Array<DiscoveredLanHost> = [];
+  @Prop @Watch('onCardInputsChanged') lanTrustedHosts: Array<TrustedLanHost> = [];
   @Prop lanScanning: boolean = false;
-  @Prop lanFecMode: number = 0;
   @Prop lanStatusNotice: string = '';
-  @StorageProp(REDUCE_MOTION_STORAGE_KEY) private reduceMotion: boolean = false;
+  @Prop @Watch('onCardInputsChanged') recentHosts: Array<HostDeviceItem> = [];
+  @Prop @Watch('onPendingPairTokenChanged') pendingPairToken: number = 0;
+  @Prop pendingPairCard: ComputerCardModel = EMPTY_COMPUTER_CARD;
 
-  @State private guideExpanded: boolean = false;
-  @State private lanManualExpanded: boolean = false;
-  @State private lanManualIp: string = '';
-  @State private lanManualPin: string = '';
+  @StorageProp(APPEARANCE_MODE_STORAGE_KEY) private appearanceMode: string = 'system';
+  @StorageProp(SYSTEM_DARK_MODE_STORAGE_KEY) private systemDark: boolean = false;
+  @StorageProp(ACCENT_PRESET_STORAGE_KEY) private accentPreset: string = 'amber';
+  @StorageProp(CUSTOM_ACCENT_HEX_STORAGE_KEY) private customAccentHex: string = '#F5B82E';
 
-  onDisconnect: () => void = () => {};
-  onRetryUsb: () => void = () => {};
-  onReconnect: () => void = () => {};
-  onSendClipboard: (result: PasteButtonOnClickResult) => void = () => {};
-  onToggleMicMute: () => void = () => {};
-  onSelectWorkMode: (mode: WorkModeItem) => void = () => {};
-  onSelectRecentHost: (host: HostDeviceItem) => void = () => {};
-  onRemoveRecentHost: (host: HostDeviceItem) => void = () => {};
-  onRefreshLanHosts: () => void = () => {};
+  @State private cards: Array<ComputerCardModel> = [];
+  @State private onlineTotal: number = 0;
+  @State private cardRowsList: Array<Array<ComputerCardModel>> = [];
+  private lastCardsSignature: string = '';
+
+  @State private addSheetOpen: boolean = false;
+  @State private addIpDraft: string = '';
+  @State private addPortDraft: string = '19820';
+  @State private addPinDraft: string = '';
+  @State private addExpectedFingerprint: string = '';
+  @State private addHostTitle: string = '';
+
+  @State private pickerCard: ComputerCardModel | undefined = undefined;
+
+  onOpenDiagnostics: (card?: ComputerCardModel) => void = () => {};
   onScanLanQr: () => void = () => {};
-  onConnectLanHost: (ip: string, port: number, pin: string, expectedFingerprint?: string) => void = () => {};
+  onOpenSettings: () => void = () => {};
+  onRefreshAll: () => void = () => {};
+  onOpenComputerModes: (card: ComputerCardModel) => void = () => {};
+  onQuickLaunchComputer: (card: ComputerCardModel) => void = () => {};
+  onConnectLanHost: (ip: string, port: number, pin: string, expectedFingerprint: string) => void = () => {};
+  onReconnectUsb: () => void = () => {};
+  onDisconnectActive: () => void = () => {};
   onForgetLanHost: (fingerprint: string) => void = () => {};
-  onSelectLanFecMode: (mode: number) => void = () => {};
+  onRemoveRecentHost: (host: HostDeviceItem) => void = () => {};
 
-  private deviceLabel(): string {
-    return this.isPhone ? '手机' : '平板';
+  aboutToAppear(): void {
+    this.syncCards();
   }
 
-  private showHostCard(): boolean {
-    return this.linkState === 'connected' || this.disconnected || this.linkState === 'error';
+  private onCardInputsChanged(): void {
+    this.syncCards();
   }
 
-  private isCalmDisconnect(): boolean {
-    return this.disconnected && (this.peerDisconnected || this.userDisconnected);
+  private onPendingPairTokenChanged(): void {
+    if (this.pendingPairToken <= 0 || this.pendingPairCard.id.length === 0) {
+      return;
+    }
+    this.openAddSheet(
+      this.pendingPairCard.lanIp,
+      this.pendingPairCard.lanPort,
+      this.pendingPairCard.lanFingerprint,
+      this.pendingPairCard.name
+    );
   }
 
-  private hostBorderColor(): Resource {
-    if (this.linkState === 'error') {
-      return $r('app.color.dm_danger_border');
+  private syncCards(): void {
+    const nextCards: Array<ComputerCardModel> = this.buildComputerCards();
+    const sig: string = `${this.compact ? 1 : 0}|` + nextCards.map((c: ComputerCardModel) =>
+      `${c.id}|${c.name}|${c.os}|${c.channelTag}|${c.addressText}|${c.statusText}|${c.state}|${c.paired ? 1 : 0}|${c.isActiveSession ? 1 : 0}|${c.lanIp}|${c.lanPort}|${c.lanFingerprint}`
+    ).join(';;');
+    if (sig === this.lastCardsSignature) {
+      return;
     }
-    if (this.disconnected) {
-      return this.isCalmDisconnect() ? $r('app.color.dm_hairline') : $r('app.color.dm_warning_border');
-    }
-    if (this.frameReady) {
-      return $r('app.color.dm_accent_border');
-    }
-    return $r('app.color.dm_positive_border');
+    this.lastCardsSignature = sig;
+    this.cards = nextCards;
+    this.onlineTotal = this.onlineCount(nextCards);
+    this.cardRowsList = this.cardRows(nextCards);
   }
 
-  private hostIconBgColor(): Resource {
-    if (this.linkState === 'error') {
-      return $r('app.color.dm_danger_soft');
-    }
-    if (this.disconnected) {
-      return this.isCalmDisconnect() ? $r('app.color.dm_subtle') : $r('app.color.dm_warning_soft');
-    }
-    return $r('app.color.dm_accent_soft');
+  private theme(): OinkPalette {
+    return resolveOinkPalette(
+      this.appearanceMode,
+      this.systemDark,
+      this.accentPreset,
+      this.customAccentHex
+    );
   }
 
-  private hostIconColor(): Resource {
-    if (this.linkState === 'error') {
-      return $r('app.color.dm_danger');
-    }
-    if (this.disconnected) {
-      return this.isCalmDisconnect() ? $r('app.color.dm_ink_secondary') : $r('app.color.dm_warning');
-    }
-    return $r('app.color.dm_accent');
+  private themeKey(): string {
+    return `${this.appearanceMode}:${this.systemDark ? 1 : 0}:${this.accentPreset}:${this.customAccentHex}`;
   }
 
-  private hostPillText(): string {
-    if (this.linkState === 'error') {
-      return '连接异常';
+  private normalizeOsFromTag(tag: string): HostOsType {
+    const lower: string = tag.toLowerCase();
+    if (lower.includes('mac') || lower.includes('darwin')) {
+      return 'macos';
     }
-    if (this.disconnected) {
-      return this.isCalmDisconnect() ? '已断开' : '连接中断';
+    if (lower.includes('win')) {
+      return 'windows';
     }
-    return lanTransportDisplayName(this.activeTransport);
+    return 'desktop';
   }
 
-  private hostPillDotColor(): Resource {
-    if (this.linkState === 'error') {
-      return $r('app.color.dm_danger');
+  private buildComputerCards(): Array<ComputerCardModel> {
+    const cards: Array<ComputerCardModel> = [];
+    const seenKeys: Set<string> = new Set<string>();
+    const activeOnline: boolean = this.linkState === 'connected' && !this.disconnected;
+
+    if (activeOnline) {
+      const isLan: boolean = this.lanSessionActive || this.activeTransport.startsWith('lan');
+      const rtt: number = isLan ? this.lanRttMs : this.linkRttMs;
+      const rttLabel: string = rtt >= 0 ? ` · ${rtt.toFixed(1)}ms` : '';
+      const fpsLabel: string = this.frameReady && this.fps > 0 ? ` · ${this.fps}Hz` : '';
+      const addr: string = isLan
+        ? (this.lanHostIp.length > 0 ? `${this.lanHostIp}:19820` : lanTransportDisplayName(this.activeTransport))
+        : 'USB 直连通道';
+      const statusStr: string = this.frameReady
+        ? `已就绪${fpsLabel}${rttLabel}`
+        : (isLan ? '局域网已连接 · 协商中' : 'USB 已连接 · 准备中');
+
+      cards.push({
+        id: isLan ? `active-lan:${this.lanFingerprint.length > 0 ? this.lanFingerprint : this.lanHostIp}` : 'active-usb',
+        name: this.activeHostName,
+        os: this.activeHostOs,
+        channelTag: isLan ? 'LAN' : 'USB',
+        addressText: addr,
+        statusText: statusStr,
+        state: 'online',
+        paired: true,
+        isActiveSession: true,
+        lanIp: isLan ? this.lanHostIp : '',
+        lanPort: 19820,
+        lanFingerprint: isLan ? this.lanFingerprint : ''
+      });
+      if (isLan && this.lanHostIp.length > 0) {
+        seenKeys.add(`ip:${this.lanHostIp}`);
+      }
+      if (isLan && this.lanFingerprint.length > 0) {
+        seenKeys.add(`fp:${this.lanFingerprint}`);
+      }
+      seenKeys.add(`name:${this.activeHostName.trim().toLowerCase()}`);
     }
-    if (this.disconnected) {
-      return this.isCalmDisconnect() ? $r('app.color.dm_ink_muted') : $r('app.color.dm_warning');
+
+    for (let i: number = 0; i < this.lanDiscoveredHosts.length; i++) {
+      const host: DiscoveredLanHost = this.lanDiscoveredHosts[i];
+      const ipKey: string = `ip:${host.ip}`;
+      const fpKey: string = host.fingerprint.length > 0 ? `fp:${host.fingerprint}` : '';
+      if (seenKeys.has(ipKey) || (fpKey.length > 0 && seenKeys.has(fpKey))) {
+        continue;
+      }
+      seenKeys.add(ipKey);
+      if (fpKey.length > 0) {
+        seenKeys.add(fpKey);
+      }
+      seenKeys.add(`name:${host.hostName.trim().toLowerCase()}`);
+
+      cards.push({
+        id: `lan:${host.fingerprint.length > 0 ? host.fingerprint : host.ip}`,
+        name: host.hostName,
+        os: this.normalizeOsFromTag(host.osTag),
+        channelTag: 'LAN',
+        addressText: `${host.ip}:${host.tcpPort}`,
+        statusText: host.trusted ? '局域网在线 · 已配对' : '待配对 · 点击输入 6 位码',
+        state: host.trusted ? 'online' : 'unpaired',
+        paired: host.trusted,
+        isActiveSession: false,
+        lanIp: host.ip,
+        lanPort: host.tcpPort,
+        lanFingerprint: host.fingerprint
+      });
     }
-    return $r('app.color.dm_positive');
+
+    for (let i: number = 0; i < this.lanTrustedHosts.length; i++) {
+      const trusted: TrustedLanHost = this.lanTrustedHosts[i];
+      const fpKey: string = `fp:${trusted.fingerprint}`;
+      const nameKey: string = `name:${trusted.name.trim().toLowerCase()}`;
+      if (seenKeys.has(fpKey) || seenKeys.has(nameKey)) {
+        continue;
+      }
+      seenKeys.add(fpKey);
+      seenKeys.add(nameKey);
+      cards.push({
+        id: `trusted:${trusted.fingerprint}`,
+        name: trusted.name,
+        os: 'desktop',
+        channelTag: 'LAN',
+        addressText: trusted.fingerprint.length > 10 ? `指纹 ${trusted.fingerprint.substring(0, 10)}` : '已配对主机',
+        statusText: '离线',
+        state: 'offline',
+        paired: true,
+        isActiveSession: false,
+        lanIp: '',
+        lanPort: 19820,
+        lanFingerprint: trusted.fingerprint
+      });
+    }
+
+    for (let i: number = 0; i < this.recentHosts.length; i++) {
+      const recent: HostDeviceItem = this.recentHosts[i];
+      const nameKey: string = `name:${recent.name.trim().toLowerCase()}`;
+      if (seenKeys.has(nameKey)) {
+        continue;
+      }
+      seenKeys.add(nameKey);
+      const isUsbRecent: boolean = recent.channel !== 'lan';
+      const usbDisconnectedHint: boolean = isUsbRecent && (this.disconnected || this.linkState === 'error');
+      cards.push({
+        id: `recent:${recent.id}`,
+        name: recent.name,
+        os: recent.os,
+        channelTag: isUsbRecent ? 'USB' : 'LAN',
+        addressText: recent.lastResolution.length > 0 ? recent.lastResolution : '上次连接记录',
+        statusText: usbDisconnectedHint ? '已断开 · 点击重连' : '离线',
+        state: 'offline',
+        paired: true,
+        isActiveSession: false,
+        lanIp: '',
+        lanPort: 19820,
+        lanFingerprint: '',
+        recentHost: recent
+      });
+    }
+
+    return cards;
   }
 
-  private hostPillFgColor(): Resource {
-    if (this.linkState === 'error') {
-      return $r('app.color.dm_danger');
+  private onlineCount(cards: Array<ComputerCardModel>): number {
+    let count: number = 0;
+    for (let i: number = 0; i < cards.length; i++) {
+      if (cards[i].state === 'online' || cards[i].state === 'unpaired') {
+        count += 1;
+      }
     }
-    if (this.disconnected) {
-      return this.isCalmDisconnect() ? $r('app.color.dm_ink_secondary') : $r('app.color.dm_warning');
-    }
-    return $r('app.color.dm_positive');
+    return count;
   }
 
-  private hostPillBgColor(): Resource {
-    if (this.linkState === 'error') {
-      return $r('app.color.dm_danger_soft');
-    }
-    if (this.disconnected) {
-      return this.isCalmDisconnect() ? $r('app.color.dm_subtle') : $r('app.color.dm_warning_soft');
-    }
-    return $r('app.color.dm_positive_soft');
-  }
-
-  private hostSummaryText(): string {
-    const osPrefix: string = this.compact && this.activeHostOs !== 'desktop'
-      ? `${hostOsDisplayName(this.activeHostOs)} · `
-      : '';
-    if (this.linkState === 'error' || this.disconnected) {
-      return `${osPrefix}${this.statusDetailText}`;
-    }
-    const codecLabel: string = this.activeCodec.length > 0
-      ? this.activeCodec
-      : codecDisplayName(this.preferredCodec);
-    const resLabel: string = this.activeResolution.length > 0 ? this.activeResolution : '协商中';
-    if (this.frameReady) {
-      return `${osPrefix}${codecLabel} · ${resLabel} · ${this.fps} FPS · ${this.bitrateMbps.toFixed(1)} Mbps · 音频就绪`;
-    }
-    return `${osPrefix}${codecLabel} · ${resLabel} · 正在同步首帧 · 音频待命`;
-  }
-
-  private modeSectionHint(): string {
-    if (this.linkState === 'error') {
-      return '点击重试连接';
-    }
-    if (this.disconnected) {
-      return '点击恢复连接';
-    }
-    if (this.frameReady) {
-      return '请选择使用模式';
-    }
-    return '准备就绪后进入';
-  }
-
-  private modeColumnCount(): number {
-    if (this.workModes.length === 4) {
-      return 2;
-    }
-    return Math.min(3, Math.max(2, this.workModes.length));
-  }
-
-  private modeRows(): Array<Array<WorkModeItem>> {
-    const columns: number = this.modeColumnCount();
-    const rows: Array<Array<WorkModeItem>> = [];
-    for (let i: number = 0; i < this.workModes.length; i += columns) {
-      rows.push(this.workModes.slice(i, i + columns));
+  private cardRows(cards: Array<ComputerCardModel>): Array<Array<ComputerCardModel>> {
+    const cols: number = this.compact ? 1 : 2;
+    const rows: Array<Array<ComputerCardModel>> = [];
+    for (let i: number = 0; i < cards.length; i += cols) {
+      rows.push(cards.slice(i, i + cols));
     }
     return rows;
   }
 
-  private toggleGuide(): void {
-    this.getUIContext().animateTo(uiSpringAnimateParam(this.reduceMotion, 0.30, 1.0), () => {
-      this.guideExpanded = !this.guideExpanded;
-    });
+  private openAddSheet(ip: string = '', port: number = 19820, fingerprint: string = '', title: string = ''): void {
+    this.addIpDraft = ip;
+    this.addPortDraft = port > 0 ? `${port}` : '19820';
+    this.addPinDraft = '';
+    this.addExpectedFingerprint = fingerprint;
+    this.addHostTitle = title;
+    this.addSheetOpen = true;
   }
 
-  @Builder
-  private hostQuickAction() {
-    if (this.linkState === 'error') {
-      Button('重试连接', { type: ButtonType.Normal })
-        .height(this.compact ? 30 : 36)
-        .padding({ left: this.compact ? 11 : 14, right: this.compact ? 11 : 14 })
-        .fontSize(this.compact ? 11.5 : 12.5)
-        .fontWeight(FontWeight.Medium)
-        .fontColor($r('app.color.dm_danger'))
-        .backgroundColor($r('app.color.dm_danger_soft'))
-        .border({ width: 0.8, color: $r('app.color.dm_danger_border') })
-        .borderRadius(this.compact ? 9 : 11)
-        .flexShrink(0)
-        .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
-        .onClick(() => this.onRetryUsb())
-    } else if (this.disconnected) {
-      Button('重新连接', { type: ButtonType.Normal })
-        .height(this.compact ? 30 : 36)
-        .padding({ left: this.compact ? 11 : 14, right: this.compact ? 11 : 14 })
-        .fontSize(this.compact ? 11.5 : 12.5)
-        .fontWeight(FontWeight.Medium)
-        .fontColor($r('app.color.dm_accent'))
-        .backgroundColor($r('app.color.dm_accent_soft'))
-        .border({ width: 0.8, color: $r('app.color.dm_accent_border') })
-        .borderRadius(this.compact ? 9 : 11)
-        .flexShrink(0)
-        .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
-        .onClick(() => this.onReconnect())
-    } else {
-      Button('断开连接', { type: ButtonType.Normal })
-        .height(this.compact ? 30 : 36)
-        .padding({ left: this.compact ? 11 : 14, right: this.compact ? 11 : 14 })
-        .fontSize(this.compact ? 11.5 : 12.5)
-        .fontWeight(FontWeight.Medium)
-        .fontColor($r('app.color.dm_ink_secondary'))
-        .backgroundColor($r('app.color.dm_subtle'))
-        .border({ width: 0.8, color: $r('app.color.dm_hairline') })
-        .borderRadius(this.compact ? 9 : 11)
-        .flexShrink(0)
-        .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
-        .onClick(() => this.onDisconnect())
+  private submitAddLanHost(): void {
+    const ip: string = this.addIpDraft.trim();
+    const portNum: number = parseInt(this.addPortDraft.trim(), 10);
+    const port: number = Number.isFinite(portNum) && portNum > 0 && portNum <= 65535 ? portNum : 19820;
+    const pin: string = this.addPinDraft.trim();
+    const fp: string = this.addExpectedFingerprint.trim();
+    this.addSheetOpen = false;
+    this.onConnectLanHost(ip, port, pin, fp);
+  }
+
+  private handleCardTap(card: ComputerCardModel): void {
+    if (card.state === 'online' && card.paired) {
+      this.onOpenComputerModes(card);
+      return;
     }
-  }
-
-  @Builder
-  private tabletModeCard(mode: WorkModeItem) {
-    Button({ type: ButtonType.Normal }) {
-      Column({ space: 14 }) {
-        Row() {
-          Stack({ alignContent: Alignment.Center }) {
-            StudioGlyph({
-              name: mode.iconName,
-              glyphSize: 23,
-              color: mode.primary
-                ? $r('app.color.dm_accent_fg')
-                : (mode.available ? $r('app.color.dm_accent') : $r('app.color.dm_ink_secondary'))
-            })
-          }
-          .width(46)
-          .height(46)
-          .borderRadius(13)
-          .backgroundColor(mode.primary ? $r('app.color.dm_accent_overlay') : $r('app.color.dm_surface'))
-
-          Blank()
-
-          Text(mode.tag)
-            .fontSize(11.5)
-            .fontWeight(FontWeight.Medium)
-            .fontColor(mode.primary ? $r('app.color.dm_accent_fg') : $r('app.color.dm_ink_muted'))
-            .padding({ left: 9, right: 9, top: 4, bottom: 4 })
-            .borderRadius(999)
-            .backgroundColor(mode.primary ? $r('app.color.dm_accent_overlay') : $r('app.color.dm_surface'))
-        }
-        .width('100%')
-        .alignItems(VerticalAlign.Center)
-
-        Column({ space: 6 }) {
-          Row({ space: 6 }) {
-            Text(mode.title)
-              .fontSize(16.5)
-              .fontWeight(FontWeight.Medium)
-              .fontColor(mode.primary ? $r('app.color.dm_accent_fg') : $r('app.color.dm_ink'))
-              .layoutWeight(1)
-              .maxLines(1)
-              .textOverflow({ overflow: TextOverflow.Ellipsis })
-            StudioGlyph({
-              name: 'chevron-right',
-              glyphSize: 18,
-              color: mode.primary ? $r('app.color.dm_accent_fg') : $r('app.color.dm_ink_muted')
-            })
-          }
-          .width('100%')
-          .alignItems(VerticalAlign.Center)
-
-          Text(mode.description)
-            .fontSize(13)
-            .lineHeight(18.5)
-            .fontColor(mode.primary ? $r('app.color.dm_accent_fg_muted') : $r('app.color.dm_ink_secondary'))
-            .maxLines(2)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
-        }
-        .width('100%')
-        .alignItems(HorizontalAlign.Start)
-      }
-      .width('100%')
-      .constraintSize({ minHeight: 152 })
-      .padding(20)
-      .alignItems(HorizontalAlign.Start)
-      .justifyContent(FlexAlign.SpaceBetween)
+    if (card.state === 'unpaired') {
+      this.openAddSheet(card.lanIp, card.lanPort, card.lanFingerprint, card.name);
+      return;
     }
-    .layoutWeight(1)
-    .backgroundColor(mode.primary ? $r('app.color.dm_accent') : $r('app.color.dm_subtle'))
-    .border({
-      width: mode.primary ? 0 : 0.8,
-      color: mode.primary ? Color.Transparent : $r('app.color.dm_hairline')
-    })
-    .borderRadius(16)
-    .flexShrink(0)
-    .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
-    .onClick(() => this.onSelectWorkMode(mode))
+    if (card.state === 'offline' && card.channelTag === 'USB' && card.recentHost !== undefined) {
+      this.onReconnectUsb();
+      return;
+    }
+    this.pickerCard = card;
   }
 
   @Builder
-  private phoneModeCard(mode: WorkModeItem) {
-    Button({ type: ButtonType.Normal }) {
-      Row({ space: 14 }) {
-        Stack({ alignContent: Alignment.Center }) {
-          StudioGlyph({
-            name: mode.iconName,
-            glyphSize: 22,
-            color: mode.primary
-              ? $r('app.color.dm_accent_fg')
-              : (mode.available ? $r('app.color.dm_accent') : $r('app.color.dm_ink_secondary'))
-          })
-        }
-        .width(46)
-        .height(46)
-        .borderRadius(13)
-        .flexShrink(0)
-        .backgroundColor(mode.primary ? $r('app.color.dm_accent_overlay') : $r('app.color.dm_surface'))
+  private topCircleButton(glyphName: string, label: string, onTap: () => void) {
+    Button({ type: ButtonType.Circle }) {
+      StudioGlyph({
+        name: glyphName,
+        glyphSize: 18,
+        color: this.theme().text,
+        strokeWidth: 1.9
+      })
+    }
+    .width(42)
+    .height(42)
+    .backgroundColor(this.theme().surface)
+    .border({ width: 1, color: this.theme().border })
+    .accessibilityText(label)
+    .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
+    .onClick(onTap)
+  }
 
-        Column({ space: 5 }) {
-          Row({ space: 6 }) {
-            Text(mode.title)
-              .fontSize(15.5)
-              .fontWeight(FontWeight.Medium)
-              .fontColor(mode.primary ? $r('app.color.dm_accent_fg') : $r('app.color.dm_ink'))
-              .maxLines(1)
-              .textOverflow({ overflow: TextOverflow.Ellipsis })
-              .flexShrink(1)
-
-            Text(mode.tag)
-              .fontSize(10.5)
-              .fontWeight(FontWeight.Medium)
-              .fontColor(mode.primary ? $r('app.color.dm_accent_fg') : $r('app.color.dm_ink_muted'))
-              .padding({ left: 8, right: 8, top: 2.5, bottom: 2.5 })
-              .borderRadius(999)
-              .backgroundColor(mode.primary ? $r('app.color.dm_accent_overlay') : $r('app.color.dm_surface'))
-              .flexShrink(0)
-          }
-          .width('100%')
-          .alignItems(VerticalAlign.Center)
-
-          Text(mode.description)
-            .fontSize(12.5)
-            .lineHeight(18)
-            .fontColor(mode.primary ? $r('app.color.dm_accent_fg_muted') : $r('app.color.dm_ink_secondary'))
-            .maxLines(2)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
-        }
-        .layoutWeight(1)
-        .alignItems(HorizontalAlign.Start)
-
+  @Builder
+  private emptyStateCard() {
+    Column({ space: 12 }) {
+      Stack({ alignContent: Alignment.Center }) {
         StudioGlyph({
-          name: 'chevron-right',
-          glyphSize: 17,
-          color: mode.primary ? $r('app.color.dm_accent_fg') : $r('app.color.dm_ink_muted')
+          name: 'logo',
+          glyphSize: 24,
+          color: this.theme().primaryDeep,
+          strokeWidth: 2
         })
       }
-      .width('100%')
-      .constraintSize({ minHeight: 82 })
-      .padding(16)
-      .alignItems(VerticalAlign.Center)
-    }
-    .width('100%')
-    .backgroundColor(mode.primary ? $r('app.color.dm_accent') : $r('app.color.dm_subtle'))
-    .border({
-      width: mode.primary ? 0 : 0.8,
-      color: mode.primary ? Color.Transparent : $r('app.color.dm_hairline')
-    })
-    .borderRadius(14)
-    .flexShrink(0)
-    .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
-    .onClick(() => this.onSelectWorkMode(mode))
-  }
+      .width(52)
+      .height(52)
+      .borderRadius(RADIUS_AVATAR)
+      .backgroundColor(this.theme().primarySoft)
 
-  @Builder
-  private modeCardsSection() {
-    Column({ space: 12 }) {
-      Row() {
-        Text('工作模式')
+      Text(this.lanScanning ? '正在搜索局域网电脑…' : '暂无可用电脑')
+        .fontSize(16)
+        .fontWeight(FontWeight.Bold)
+        .fontColor(this.theme().text)
+
+      Text('插入 USB-C 数据线直连，或点击下方「+」扫码 / 输入局域网 IP 配对')
+        .fontSize(12.5)
+        .lineHeight(18)
+        .fontColor(this.theme().text2)
+        .textAlign(TextAlign.Center)
+        .constraintSize({ maxWidth: 320 })
+
+      Row({ space: 10 }) {
+        Button('扫码直连', { type: ButtonType.Capsule })
+          .height(36)
+          .padding({ left: 16, right: 16 })
           .fontSize(12.5)
           .fontWeight(FontWeight.Medium)
-          .fontColor($r('app.color.dm_ink_muted'))
-        Blank()
-        Text(this.modeSectionHint())
-          .fontSize(12)
-          .fontColor($r('app.color.dm_ink_muted'))
-      }
-      .width('100%')
-      .alignItems(VerticalAlign.Center)
+          .fontColor(this.theme().onPrimary)
+          .backgroundColor(this.theme().primary)
+          .onClick(() => this.onScanLanQr())
 
-      if (this.compact) {
-        Column({ space: 12 }) {
-          ForEach(this.workModes, (mode: WorkModeItem) => {
-            this.phoneModeCard(mode)
-          }, (mode: WorkModeItem) => `${mode.id}:${mode.tag}:${mode.description}`)
-        }
-        .width('100%')
-      } else {
-        Column({ space: 14 }) {
-          ForEach(this.modeRows(), (row: Array<WorkModeItem>, rowIndex: number) => {
-            Row({ space: 14 }) {
-              ForEach(row, (mode: WorkModeItem) => {
-                this.tabletModeCard(mode)
-              }, (mode: WorkModeItem) => `${mode.id}:${mode.tag}:${mode.description}`)
-
-              if (row.length < this.modeColumnCount()) {
-                Blank().layoutWeight(this.modeColumnCount() - row.length)
-              }
-            }
-            .width('100%')
-            .alignItems(VerticalAlign.Top)
-          }, (_row: Array<WorkModeItem>, rowIndex: number) => `mode-row-${rowIndex}-${this.workModes.length}`)
-        }
-        .width('100%')
+        Button('手动添加', { type: ButtonType.Capsule })
+          .height(36)
+          .padding({ left: 16, right: 16 })
+          .fontSize(12.5)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(this.theme().text)
+          .backgroundColor(this.theme().well)
+          .onClick(() => this.openAddSheet())
       }
+      .margin({ top: 4 })
     }
     .width('100%')
-    .flexShrink(0)
+    .padding({ top: 36, bottom: 36, left: 20, right: 20 })
+    .backgroundColor(this.theme().card)
+    .border({ width: 1, color: this.theme().border })
+    .borderRadius(RADIUS_CARD)
+    .alignItems(HorizontalAlign.Center)
   }
 
   @Builder
-  private clipboardActionBar() {
-    Row({ space: 12 }) {
-      Row({ space: 10 }) {
-        Stack({ alignContent: Alignment.Center }) {
-          StudioGlyph({
-            name: 'copy',
-            glyphSize: 16,
-            color: $r('app.color.dm_accent')
+  private addLanHostOverlay() {
+    Stack({ alignContent: Alignment.Bottom }) {
+      Column()
+        .width('100%')
+        .height('100%')
+        .backgroundColor('#66000000')
+        .onClick(() => {
+          this.addSheetOpen = false;
+        })
+
+      Column({ space: 14 }) {
+        Row() {
+          Text(this.addHostTitle.length > 0 ? `配对 ${this.addHostTitle}` : '添加局域网电脑')
+            .fontSize(17)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(this.theme().text)
+          Blank()
+          Button({ type: ButtonType.Circle }) {
+            StudioGlyph({ name: 'close', glyphSize: 16, color: this.theme().text2 })
+          }
+          .width(32)
+          .height(32)
+          .backgroundColor(this.theme().well)
+          .onClick(() => {
+            this.addSheetOpen = false;
           })
         }
-        .width(32)
-        .height(32)
-        .borderRadius(9)
-        .backgroundColor($r('app.color.dm_accent_soft'))
+        .width('100%')
 
-        Column({ space: 2 }) {
-          Text('发送剪贴板到电脑')
-            .fontSize(this.compact ? 13 : 13.5)
-            .fontWeight(FontWeight.Medium)
-            .fontColor($r('app.color.dm_ink'))
-          Text('纯 USB · UTF-8 纯文本，上限 64 KB')
-            .fontSize(11)
-            .fontColor($r('app.color.dm_ink_muted'))
+        Column({ space: 8 }) {
+          Text('局域网私网 IP')
+            .fontSize(12)
+            .fontColor(this.theme().text2)
+          Row({ space: 8 }) {
+            TextInput({ placeholder: '例如 192.168.1.10', text: this.addIpDraft })
+              .layoutWeight(1)
+              .height(42)
+              .fontSize(14)
+              .fontColor(this.theme().text)
+              .placeholderColor(this.theme().text3)
+              .backgroundColor(this.theme().well)
+              .borderRadius(12)
+              .padding({ left: 12, right: 12 })
+              .onChange((val: string) => {
+                this.addIpDraft = val;
+              })
+
+            TextInput({ placeholder: '端口', text: this.addPortDraft })
+              .width(84)
+              .height(42)
+              .fontSize(14)
+              .type(InputType.Number)
+              .fontColor(this.theme().text)
+              .placeholderColor(this.theme().text3)
+              .backgroundColor(this.theme().well)
+              .borderRadius(12)
+              .padding({ left: 10, right: 10 })
+              .onChange((val: string) => {
+                this.addPortDraft = val;
+              })
+          }
+          .width('100%')
+        }
+        .width('100%')
+        .alignItems(HorizontalAlign.Start)
+
+        Column({ space: 8 }) {
+          Text('6 位配对码（已信任电脑可留空）')
+            .fontSize(12)
+            .fontColor(this.theme().text2)
+          TextInput({ placeholder: '输入电脑端显示的 6 位数字码', text: this.addPinDraft })
+            .width('100%')
+            .height(42)
+            .fontSize(14)
+            .maxLength(6)
+            .type(InputType.Number)
+            .fontColor(this.theme().text)
+            .placeholderColor(this.theme().text3)
+            .backgroundColor(this.theme().well)
+            .borderRadius(12)
+            .padding({ left: 12, right: 12 })
+            .onChange((val: string) => {
+              this.addPinDraft = val;
+            })
+        }
+        .width('100%')
+        .alignItems(HorizontalAlign.Start)
+
+        Row({ space: 10 }) {
+          Button({ type: ButtonType.Normal }) {
+            Row({ space: 6 }) {
+              StudioGlyph({ name: 'scan', glyphSize: 16, color: this.theme().text })
+              Text('系统扫码')
+                .fontSize(13.5)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(this.theme().text)
+            }
+          }
+          .height(44)
+          .padding({ left: 16, right: 16 })
+          .backgroundColor(this.theme().well)
+          .borderRadius(12)
+          .onClick(() => {
+            this.addSheetOpen = false;
+            this.onScanLanQr();
+          })
+
+          Button('连接并配对', { type: ButtonType.Normal })
+            .layoutWeight(1)
+            .height(44)
+            .fontSize(14)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(this.theme().onPrimary)
+            .backgroundColor(this.theme().primary)
+            .borderRadius(12)
+            .onClick(() => this.submitAddLanHost())
+        }
+        .width('100%')
+        .margin({ top: 4 })
+      }
+      .width('100%')
+      .constraintSize({ maxWidth: 480 })
+      .padding({
+        left: 20,
+        right: 20,
+        top: 18,
+        bottom: Math.max(20, this.safeBottomVp + 14)
+      })
+      .backgroundColor(this.theme().cardSolid)
+      .borderRadius({ topLeft: 22, topRight: 22 })
+      .border({ width: { top: 1 }, color: this.theme().border })
+    }
+    .width('100%')
+    .height('100%')
+    .zIndex(30)
+  }
+
+  @Builder
+  private optionPickerOverlay(card: ComputerCardModel) {
+    Stack({ alignContent: Alignment.Bottom }) {
+      Column()
+        .width('100%')
+        .height('100%')
+        .backgroundColor('#66000000')
+        .onClick(() => {
+          this.pickerCard = undefined;
+        })
+
+      Column({ space: 10 }) {
+        Column({ space: 3 }) {
+          Text(card.name)
+            .fontSize(16)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(this.theme().text)
+          Text(`${card.channelTag} · ${card.addressText} · ${card.statusText}`)
+            .fontSize(12)
+            .fontColor(this.theme().text2)
+        }
+        .width('100%')
+        .alignItems(HorizontalAlign.Start)
+        .padding({ bottom: 4 })
+
+        if (!card.paired || card.state === 'unpaired') {
+          this.pickerOptionRow('输入 6 位码配对', this.theme().text, () => {
+            this.pickerCard = undefined;
+            this.openAddSheet(card.lanIp, card.lanPort, card.lanFingerprint, card.name);
+          })
+          this.pickerOptionRow('扫描二维码配对', this.theme().text, () => {
+            this.pickerCard = undefined;
+            this.onScanLanQr();
+          })
+        }
+
+        if (card.state === 'online' && card.paired) {
+          this.pickerOptionRow('选择工作模式', this.theme().text, () => {
+            this.pickerCard = undefined;
+            this.onOpenComputerModes(card);
+          })
+        }
+
+        if (card.state === 'offline' && card.channelTag === 'USB') {
+          this.pickerOptionRow('重新连接 USB', this.theme().primaryDeep, () => {
+            this.pickerCard = undefined;
+            this.onReconnectUsb();
+          })
+        }
+
+        this.pickerOptionRow('查看连接状态', this.theme().text, () => {
+          const selectedCard: ComputerCardModel = card;
+          this.pickerCard = undefined;
+          this.onOpenDiagnostics(selectedCard);
+        })
+
+        if (card.isActiveSession) {
+          this.pickerOptionRow('断开当前连接', this.theme().danger, () => {
+            this.pickerCard = undefined;
+            this.onDisconnectActive();
+          })
+        }
+
+        if (card.lanFingerprint.length > 0) {
+          this.pickerOptionRow('忘记此设备', this.theme().danger, () => {
+            const fp: string = card.lanFingerprint;
+            this.pickerCard = undefined;
+            this.onForgetLanHost(fp);
+          })
+        } else if (card.recentHost !== undefined) {
+          this.pickerOptionRow('忘记此设备', this.theme().danger, () => {
+            const recent: HostDeviceItem | undefined = card.recentHost;
+            this.pickerCard = undefined;
+            if (recent !== undefined) {
+              this.onRemoveRecentHost(recent);
+            }
+          })
+        }
+
+        Button('取消', { type: ButtonType.Normal })
+          .width('100%')
+          .height(44)
+          .fontSize(14)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(this.theme().text2)
+          .backgroundColor(this.theme().well)
+          .borderRadius(12)
+          .margin({ top: 2 })
+          .onClick(() => {
+            this.pickerCard = undefined;
+          })
+      }
+      .width('100%')
+      .constraintSize({ maxWidth: 460 })
+      .padding({
+        left: 18,
+        right: 18,
+        top: 18,
+        bottom: Math.max(18, this.safeBottomVp + 12)
+      })
+      .backgroundColor(this.theme().cardSolid)
+      .borderRadius({ topLeft: 22, topRight: 22 })
+      .border({ width: { top: 1 }, color: this.theme().border })
+    }
+    .width('100%')
+    .height('100%')
+    .zIndex(30)
+  }
+
+  @Builder
+  private pickerOptionRow(title: string, color: string, onTap: () => void) {
+    Button(title, { type: ButtonType.Normal })
+      .width('100%')
+      .height(44)
+      .fontSize(14)
+      .fontWeight(FontWeight.Medium)
+      .fontColor(color)
+      .backgroundColor(this.theme().surface)
+      .border({ width: 1, color: this.theme().border })
+      .borderRadius(12)
+      .onClick(onTap)
+  }
+
+  @Builder
+  private homeMainContent() {
+    // Moonlight V+ Top Bar
+    Row({ space: 10 }) {
+      Row({ space: 12 }) {
+        Stack({ alignContent: Alignment.Center }) {
+          StudioGlyph({
+            name: 'logo',
+            glyphSize: 20,
+            color: this.theme().primary,
+            strokeWidth: 2.1
+          })
+        }
+        .width(44)
+        .height(44)
+        .borderRadius(13)
+        .backgroundColor(this.theme().card)
+        .border({ width: 1, color: this.theme().border })
+        .flexShrink(0)
+
+        Column({ space: 3 }) {
+          Text('桌伴副屏')
+            .fontSize(20)
+            .fontWeight(FontWeight.Bold)
+            .letterSpacing(-0.4)
+            .fontColor(this.theme().text)
+            .maxLines(1)
+
+          Row({ space: 5 }) {
+            Row()
+              .width(6)
+              .height(6)
+              .borderRadius(3)
+              .backgroundColor(
+                this.onlineTotal > 0
+                  ? this.theme().online
+                  : this.theme().offline
+              )
+            Text(`${this.onlineTotal} 在线`)
+              .fontSize(11.5)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(
+                this.onlineTotal > 0
+                  ? this.theme().onlineText
+                  : this.theme().text2
+              )
+            Text(`/ ${this.cards.length} 台电脑`)
+              .fontSize(11.5)
+              .fontColor(this.theme().text2)
+          }
+          .alignItems(VerticalAlign.Center)
         }
         .alignItems(HorizontalAlign.Start)
-        .layoutWeight(1)
       }
       .layoutWeight(1)
       .alignItems(VerticalAlign.Center)
 
-      PasteButton({
-        icon: PasteIconStyle.LINES,
-        text: PasteDescription.PASTE,
-        buttonType: ButtonType.Capsule
-      })
-        .iconSize(14)
-        .fontSize(12.5)
-        .fontWeight(FontWeight.Medium)
-        .fontColor($r('app.color.dm_accent_fg'))
-        .iconColor($r('app.color.dm_accent_fg'))
-        .backgroundColor($r('app.color.dm_accent'))
-        .padding({ left: 14, right: 14, top: 8, bottom: 8 })
-        .textIconSpace(5)
-        .onClick((_event: ClickEvent, result: PasteButtonOnClickResult) => {
-          this.onSendClipboard(result);
-        })
-    }
-    .width('100%')
-    .padding({ left: 13, right: 13, top: 10, bottom: 10 })
-    .backgroundColor($r('app.color.dm_subtle'))
-    .borderRadius(14)
-    .alignItems(VerticalAlign.Center)
-  }
-
-  @Builder
-  private heroHostCard() {
-    Column({ space: this.compact ? 18 : 22 }) {
-      Row({ space: 14 }) {
-        Stack({ alignContent: Alignment.Center }) {
-          StudioGlyph({
-            name: 'display',
-            glyphSize: this.compact ? 23 : 26,
-            color: this.hostIconColor()
-          })
-        }
-        .width(this.compact ? 48 : 56)
-        .height(this.compact ? 48 : 56)
-        .borderRadius(16)
-        .backgroundColor(this.hostIconBgColor())
-        .flexShrink(0)
-
-        Column({ space: this.compact ? 7 : 6 }) {
-          Row({ space: 8 }) {
-            Text(this.activeHostName)
-              .fontSize(this.compact ? 18 : 22)
-              .fontWeight(FontWeight.Medium)
-              .letterSpacing(-0.3)
-              .fontColor($r('app.color.dm_ink'))
-              .maxLines(1)
-              .textOverflow({ overflow: TextOverflow.Ellipsis })
-              .constraintSize({ maxWidth: this.compact ? 999 : 380 })
-              .layoutWeight(this.compact ? 1 : 0)
-
-            if (!this.compact) {
-              Row({ space: 5 }) {
-                Row()
-                  .width(6)
-                  .height(6)
-                  .borderRadius(3)
-                  .backgroundColor(this.hostPillDotColor())
-                Text(this.hostPillText())
-                  .fontSize(11.5)
-                  .fontWeight(FontWeight.Medium)
-                  .fontColor(this.hostPillFgColor())
-              }
-              .padding({ left: 9, right: 9, top: 3.5, bottom: 3.5 })
-              .backgroundColor(this.hostPillBgColor())
-              .borderRadius(999)
-              .flexShrink(0)
-
-              if (this.activeHostOs !== 'desktop') {
-                Text(hostOsDisplayName(this.activeHostOs))
-                  .fontSize(11.5)
-                  .fontWeight(FontWeight.Medium)
-                  .fontColor($r('app.color.dm_ink_secondary'))
-                  .padding({ left: 9, right: 9, top: 3.5, bottom: 3.5 })
-                  .backgroundColor($r('app.color.dm_subtle'))
-                  .borderRadius(999)
-                  .flexShrink(0)
-              }
-            }
-          }
-          .width('100%')
-          .alignItems(VerticalAlign.Center)
-
-          if (this.compact) {
-            Row({ space: 6 }) {
-              Row({ space: 5 }) {
-                Row()
-                  .width(6)
-                  .height(6)
-                  .borderRadius(3)
-                  .backgroundColor(this.hostPillDotColor())
-                Text(this.hostPillText())
-                  .fontSize(11)
-                  .fontWeight(FontWeight.Medium)
-                  .fontColor(this.hostPillFgColor())
-              }
-              .padding({ left: 8, right: 8, top: 3, bottom: 3 })
-              .backgroundColor(this.hostPillBgColor())
-              .borderRadius(999)
-              .flexShrink(0)
-
-              if (this.activeHostOs !== 'desktop') {
-                Text(hostOsDisplayName(this.activeHostOs))
-                  .fontSize(11)
-                  .fontWeight(FontWeight.Medium)
-                  .fontColor($r('app.color.dm_ink_secondary'))
-                  .padding({ left: 8, right: 8, top: 3, bottom: 3 })
-                  .backgroundColor($r('app.color.dm_subtle'))
-                  .borderRadius(999)
-                  .flexShrink(0)
-              }
-
-              Blank()
-
-              this.hostQuickAction()
-            }
-            .width('100%')
-            .alignItems(VerticalAlign.Center)
-          } else {
-            Text(this.hostSummaryText())
-              .fontSize(13)
-              .lineHeight(19)
-              .fontColor($r('app.color.dm_ink_secondary'))
-              .fontFeature('"tnum" 1')
-              .maxLines(2)
-              .textOverflow({ overflow: TextOverflow.Ellipsis })
-          }
-        }
-        .layoutWeight(1)
-        .alignItems(HorizontalAlign.Start)
-
-        if (!this.compact) {
-          this.hostQuickAction()
-        }
+      Row({ space: 8 }) {
+        this.topCircleButton('diagnostics', '连接状态', () => this.onOpenDiagnostics())
+        this.topCircleButton('scan', '扫码直连', () => this.onScanLanQr())
+        this.topCircleButton('settings', '设置', () => this.onOpenSettings())
       }
-      .width('100%')
       .alignItems(VerticalAlign.Center)
-
-      if (this.compact) {
-        Text(this.hostSummaryText())
-          .width('100%')
-          .fontSize(12.5)
-          .lineHeight(18)
-          .fontColor($r('app.color.dm_ink_secondary'))
-          .fontFeature('"tnum" 1')
-          .padding({ left: 13, right: 13, top: 10, bottom: 10 })
-          .backgroundColor($r('app.color.dm_subtle'))
-          .borderRadius(12)
-      }
-
-      if (this.linkState === 'connected' && !this.disconnected && this.micActive) {
-        Row({ space: 10 }) {
-          Row() {}
-            .width(7)
-            .height(7)
-            .borderRadius(99)
-            .backgroundColor(this.micMuted ? $r('app.color.dm_ink_muted') : $r('app.color.dm_positive'))
-            .flexShrink(0)
-
-          Column({ space: 2 }) {
-            Text(this.micMuted ? '麦克风已静音' : '麦克风收音中')
-              .fontSize(this.compact ? 12.5 : 13)
-              .fontWeight(FontWeight.Medium)
-              .fontColor($r('app.color.dm_ink'))
-            Text(this.micMuted ? '本地已暂停收音，点击即可恢复' : '纯 USB 传输至电脑 · 全模式持续可用')
-              .fontSize(11)
-              .fontColor($r('app.color.dm_ink_muted'))
-          }
-          .alignItems(HorizontalAlign.Start)
-          .layoutWeight(1)
-
-          Button(this.micMuted ? '取消静音' : '静音', { type: ButtonType.Normal })
-            .height(28)
-            .padding({ left: 11, right: 11 })
-            .fontSize(11.5)
-            .fontWeight(FontWeight.Medium)
-            .fontColor(this.micMuted ? $r('app.color.dm_accent') : $r('app.color.dm_ink_secondary'))
-            .backgroundColor(this.micMuted ? $r('app.color.dm_accent_soft') : $r('app.color.dm_surface'))
-            .border({
-              width: 0.8,
-              color: this.micMuted ? $r('app.color.dm_accent_border') : $r('app.color.dm_hairline')
-            })
-            .borderRadius(999)
-            .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
-            .onClick(() => this.onToggleMicMute())
-        }
-        .width('100%')
-        .padding({ left: 13, right: 13, top: 9, bottom: 9 })
-        .backgroundColor($r('app.color.dm_subtle'))
-        .borderRadius(14)
-        .alignItems(VerticalAlign.Center)
-      }
-
-      if (this.linkState === 'connected' && !this.disconnected && this.hostSupportsClipboardSync) {
-        this.clipboardActionBar()
-      }
-
-      this.modeCardsSection()
     }
     .width('100%')
-    .padding(this.compact ? 18 : 26)
-    .backgroundColor($r('app.color.dm_surface'))
-    .border({ width: 1.2, color: this.hostBorderColor() })
-    .borderRadius(this.compact ? 20 : 24)
-    .flexShrink(0)
-    .transition(cardSwapTransition(this.reduceMotion))
-  }
+    .constraintSize({ maxWidth: 1040 })
+    .padding({
+      left: 18,
+      right: 18,
+      top: Math.max(this.safeTopVp + 8, 14),
+      bottom: 12
+    })
 
-  @Builder
-  private guideStepTile(stepNum: string, text: string) {
-    Row({ space: 8 }) {
-      Text(stepNum)
-        .fontSize(12)
-        .fontWeight(FontWeight.Medium)
-        .fontColor($r('app.color.dm_accent'))
-        .flexShrink(0)
-      Text(text)
-        .fontSize(12)
-        .lineHeight(17.5)
-        .fontColor($r('app.color.dm_ink_secondary'))
-        .layoutWeight(1)
-    }
-    .width('100%')
-    .padding({ left: 12, right: 12, top: 10, bottom: 10 })
-    .backgroundColor($r('app.color.dm_subtle'))
-    .borderRadius(12)
-    .alignItems(VerticalAlign.Top)
-  }
-
-  @Builder
-  private statusBannerCard() {
-    Column({ space: 12 }) {
-      Row({ space: 12 }) {
-        Stack({ alignContent: Alignment.Center }) {
-          Row()
-            .width(18)
-            .height(18)
-            .borderRadius(9)
-            .backgroundColor(this.linkState === 'authorizing'
-              ? $r('app.color.dm_warning_soft')
-              : $r('app.color.dm_accent_soft'))
-          Row()
-            .width(8)
-            .height(8)
-            .borderRadius(4)
-            .backgroundColor(this.linkState === 'authorizing'
-              ? $r('app.color.dm_warning')
-              : $r('app.color.dm_accent'))
-        }
-        .width(20)
-        .height(20)
-        .flexShrink(0)
-
-        Column({ space: 3 }) {
-          Text(this.statusTitleText.length > 0
-            ? this.statusTitleText
-            : (this.linkState === 'authorizing' ? '正在等待 USB 授权' : '等待设备连接'))
-            .fontSize(14.5)
-            .fontWeight(FontWeight.Medium)
-            .letterSpacing(-0.2)
-            .fontColor($r('app.color.dm_ink'))
-
-          Text(this.statusDetailText.length > 0
-            ? this.statusDetailText
-            : (this.linkState === 'authorizing'
-              ? '请在系统弹窗中点击允许 USB 配件连接'
-              : '使用高速 USB-C 数据线直连电脑即可开始'))
-            .fontSize(12.5)
-            .lineHeight(18)
-            .fontColor($r('app.color.dm_ink_secondary'))
-        }
-        .layoutWeight(1)
-        .alignItems(HorizontalAlign.Start)
-
-        Button({ type: ButtonType.Normal }) {
-          Row({ space: 4 }) {
-            Text(this.guideExpanded ? '收起指引' : '连接指引')
-              .fontSize(12)
-              .fontWeight(FontWeight.Medium)
-              .fontColor($r('app.color.dm_ink_secondary'))
-            StudioGlyph({
-              name: 'chevron-down',
-              glyphSize: 14,
-              color: $r('app.color.dm_ink_secondary')
-            })
-              .rotate({ angle: this.guideExpanded ? 180 : 0 })
-          }
-          .alignItems(VerticalAlign.Center)
-          .padding({ left: 11, right: 10, top: 6, bottom: 6 })
-        }
-        .backgroundColor($r('app.color.dm_subtle'))
-        .borderRadius(999)
-        .flexShrink(0)
-        .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
-        .onClick(() => this.toggleGuide())
-      }
-      .width('100%')
-      .alignItems(VerticalAlign.Center)
-
-      if (this.guideExpanded) {
-        Column({ space: 12 }) {
-          Divider().color($r('app.color.dm_soft_hairline')).strokeWidth(0.8)
-
-          if (this.compact) {
-            Column({ space: 8 }) {
-              this.guideStepTile('1.', '确保电脑端的桌伴副屏已启动运行')
-              this.guideStepTile('2.', `使用高速 USB-C 数据线连接电脑与${this.deviceLabel()}`)
-              this.guideStepTile('3.', '系统弹出访问确认时点击允许 USB 配件连接')
-            }
-            .width('100%')
-          } else {
-            Row({ space: 10 }) {
-              Column() {
-                this.guideStepTile('1.', '确保电脑端的桌伴副屏已启动运行')
-              }.layoutWeight(1)
-
-              Column() {
-                this.guideStepTile('2.', `使用高速 USB-C 数据线连接电脑与${this.deviceLabel()}`)
-              }.layoutWeight(1)
-
-              Column() {
-                this.guideStepTile('3.', '系统弹出访问确认时点击允许 USB 配件连接')
-              }.layoutWeight(1)
-            }
-            .width('100%')
-            .alignItems(VerticalAlign.Top)
-          }
-        }
-        .width('100%')
-        .transition(panelExpandTransition(this.reduceMotion, -6, 0.30, false))
-      }
-    }
-    .width('100%')
-    .padding(this.compact ? 14 : 18)
-    .backgroundColor($r('app.color.dm_surface'))
-    .border({ width: 0.8, color: $r('app.color.dm_hairline') })
-    .borderRadius(18)
-    .flexShrink(0)
-    .transition(cardSwapTransition(this.reduceMotion))
-  }
-
-  @Builder
-  private recentHostCard(host: HostDeviceItem) {
-    Button({ type: ButtonType.Normal }) {
-      Column({ space: 8 }) {
-        Row({ space: 8 }) {
-          Stack({ alignContent: Alignment.Center }) {
-            StudioGlyph({
-              name: 'display',
-              glyphSize: 17,
-              color: $r('app.color.dm_ink_secondary')
-            })
-          }
-          .width(32)
-          .height(32)
-          .borderRadius(9)
-          .backgroundColor($r('app.color.dm_subtle'))
-
-          Blank()
-
-          Text(host.channelLabel)
-            .fontSize(10.5)
-            .fontWeight(FontWeight.Medium)
-            .fontColor($r('app.color.dm_ink_muted'))
-            .padding({ left: 8, right: 8, top: 2.5, bottom: 2.5 })
-            .borderRadius(999)
-            .backgroundColor($r('app.color.dm_subtle'))
-        }
-        .width('100%')
-        .alignItems(VerticalAlign.Center)
-
-        Column({ space: 3 }) {
-          Text(host.name)
-            .fontSize(13.5)
-            .fontWeight(FontWeight.Medium)
-            .fontColor($r('app.color.dm_ink'))
-            .maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
-          Text(host.metaText)
-            .fontSize(11)
-            .lineHeight(15.5)
-            .fontColor($r('app.color.dm_ink_muted'))
-            .maxLines(2)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
-        }
-        .width('100%')
-        .alignItems(HorizontalAlign.Start)
-      }
-      .width('100%')
-      .constraintSize({ minHeight: 92 })
-      .padding(13)
-      .alignItems(HorizontalAlign.Start)
-      .justifyContent(FlexAlign.SpaceBetween)
-    }
-    .width(this.compact ? 228 : 256)
-    .backgroundColor($r('app.color.dm_surface'))
-    .border({ width: 0.8, color: $r('app.color.dm_hairline') })
-    .borderRadius(14)
-    .flexShrink(0)
-    .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
-    .onClick(() => this.onSelectRecentHost(host))
-    .gesture(
-      LongPressGesture({ repeat: false, duration: 420 })
-        .onAction(() => {
-          this.onRemoveRecentHost(host);
-        })
-    )
-  }
-
-  @Builder
-  private recentHostsSection() {
-    if (this.recentHosts.length > 0 || !this.showHostCard()) {
-      Column({ space: 10 }) {
-        Row({ space: 8 }) {
-          Text(this.showHostCard() ? '历史设备记录' : '最近连接过的电脑')
-            .fontSize(13)
-            .fontWeight(FontWeight.Medium)
-            .fontColor($r('app.color.dm_ink_secondary'))
-          Blank()
-          Text(this.recentHosts.length > 0 ? '左右滑动 · 长按可删除' : '首次连接后自动记录')
-            .fontSize(11.5)
-            .fontColor($r('app.color.dm_ink_muted'))
-        }
-        .width('100%')
-        .alignItems(VerticalAlign.Center)
-
-        if (this.recentHosts.length > 0) {
-          Scroll() {
-            Row({ space: 10 }) {
-              ForEach(this.recentHosts, (host: HostDeviceItem) => {
-                this.recentHostCard(host)
-              }, (host: HostDeviceItem) => `${host.id}:${host.lastConnectedAt}:${host.metaText}`)
-            }
-            .alignItems(VerticalAlign.Top)
-          }
-          .width('100%')
-          .scrollable(ScrollDirection.Horizontal)
-          .scrollBar(BarState.Off)
-          .edgeEffect(EdgeEffect.Spring)
-        } else {
+    // Scrollable Computer Grid / List
+    Scroll() {
+      Column({ space: 12 }) {
+        if (this.lanStatusNotice.length > 0) {
           Row({ space: 8 }) {
-            StudioGlyph({
-              name: 'display',
-              glyphSize: 16,
-              color: $r('app.color.dm_ink_muted')
-            })
-            Text('暂无历史设备记录，连接过电脑后会自动保存在这里')
+            Row()
+              .width(6)
+              .height(6)
+              .borderRadius(3)
+              .backgroundColor(this.theme().unpaired)
+            Text(this.lanStatusNotice)
               .fontSize(12)
-              .lineHeight(17.5)
-              .fontColor($r('app.color.dm_ink_muted'))
+              .fontColor(this.theme().text)
               .layoutWeight(1)
           }
           .width('100%')
-          .padding({ left: 14, right: 14, top: 14, bottom: 14 })
-          .backgroundColor($r('app.color.dm_surface'))
-          .border({ width: 0.8, color: $r('app.color.dm_hairline') })
-          .borderRadius(14)
-          .alignItems(VerticalAlign.Center)
+          .padding({ left: 12, right: 12, top: 9, bottom: 9 })
+          .backgroundColor(this.theme().unpairedSoft)
+          .borderRadius(12)
         }
-      }
-      .width('100%')
-      .flexShrink(0)
-    }
-  }
 
-  @Builder
-  private lanConnectCard() {
-    Column({ space: 12 }) {
-      Row({ space: 8 }) {
-        Column({ space: 2 }) {
-          Text('局域网无线连接')
-            .fontSize(14.5)
-            .fontWeight(FontWeight.Medium)
-            .fontColor($r('app.color.dm_ink'))
-          Text('同一 Wi-Fi / 私网内加密直连，支持扫码、6 位码与已信任免密重连')
-            .fontSize(11.5)
-            .fontColor($r('app.color.dm_ink_muted'))
-        }
-        .alignItems(HorizontalAlign.Start)
-        .layoutWeight(1)
-
-        Button(this.lanScanning ? '扫描中…' : '刷新附近', { type: ButtonType.Normal })
-          .height(30)
-          .padding({ left: 10, right: 10 })
-          .fontSize(11.5)
-          .fontWeight(FontWeight.Medium)
-          .fontColor($r('app.color.dm_ink_secondary'))
-          .backgroundColor($r('app.color.dm_subtle'))
-          .border({ width: 0.8, color: $r('app.color.dm_hairline') })
-          .borderRadius(9)
-          .enabled(!this.lanScanning)
-          .onClick(() => this.onRefreshLanHosts())
-
-        Button('扫码配对', { type: ButtonType.Normal })
-          .height(30)
-          .padding({ left: 11, right: 11 })
-          .fontSize(11.5)
-          .fontWeight(FontWeight.Medium)
-          .fontColor($r('app.color.dm_accent_fg'))
-          .backgroundColor($r('app.color.dm_accent'))
-          .borderRadius(9)
-          .onClick(() => this.onScanLanQr())
-      }
-      .width('100%')
-      .alignItems(VerticalAlign.Center)
-
-      if (this.lanStatusNotice.length > 0) {
-        Text(this.lanStatusNotice)
-          .width('100%')
-          .fontSize(12)
-          .fontColor($r('app.color.dm_warning'))
-          .padding({ left: 10, right: 10, top: 7, bottom: 7 })
-          .backgroundColor($r('app.color.dm_warning_soft'))
-          .borderRadius(10)
-      }
-
-      if (this.lanDiscoveredHosts.length > 0) {
-        Column({ space: 8 }) {
-          ForEach(this.lanDiscoveredHosts, (host: DiscoveredLanHost) => {
-            Row({ space: 10 }) {
-              Column({ space: 2 }) {
-                Row({ space: 6 }) {
-                  Text(host.hostName)
-                    .fontSize(13.5)
-                    .fontWeight(FontWeight.Medium)
-                    .fontColor($r('app.color.dm_ink'))
-                    .maxLines(1)
-                    .textOverflow({ overflow: TextOverflow.Ellipsis })
-                  if (host.trusted) {
-                    Text('已信任')
-                      .fontSize(10)
-                      .fontWeight(FontWeight.Medium)
-                      .fontColor($r('app.color.dm_positive'))
-                      .padding({ left: 6, right: 6, top: 2, bottom: 2 })
-                      .backgroundColor($r('app.color.dm_positive_soft'))
-                      .borderRadius(999)
+        if (this.cards.length === 0) {
+          this.emptyStateCard()
+        } else {
+          Column({ space: this.compact ? 11 : 12 }) {
+            ForEach(
+              this.cardRowsList,
+              (row: Array<ComputerCardModel>, _rowIndex: number) => {
+                Row({ space: 12 }) {
+                  ForEach(
+                    row,
+                    (card: ComputerCardModel) => {
+                      Column() {
+                        HomeComputerCard({
+                          card: card,
+                          onTap: () => this.handleCardTap(card),
+                          onQuickLaunch: () => this.onQuickLaunchComputer(card),
+                          onLongPress: () => {
+                            this.pickerCard = card;
+                          }
+                        })
+                      }
+                      .layoutWeight(1)
+                    },
+                    (card: ComputerCardModel) =>
+                      `${card.id}:${card.state}:${card.paired}:${card.isActiveSession}:${card.statusText}:${card.addressText}:${card.lanIp}`
+                  )
+                  if (!this.compact && row.length < 2) {
+                    Blank().layoutWeight(1)
                   }
                 }
-                Text(`${host.ip}:${host.tcpPort}${host.osTag.length > 0 ? ' · ' + host.osTag : ''}`)
-                  .fontSize(11.5)
-                  .fontColor($r('app.color.dm_ink_muted'))
-              }
-              .alignItems(HorizontalAlign.Start)
-              .layoutWeight(1)
-
-              Button(host.trusted ? '一键重连' : '配对连接', { type: ButtonType.Normal })
-                .height(30)
-                .padding({ left: 11, right: 11 })
-                .fontSize(11.5)
-                .fontWeight(FontWeight.Medium)
-                .fontColor(host.trusted ? $r('app.color.dm_accent_fg') : $r('app.color.dm_accent'))
-                .backgroundColor(host.trusted ? $r('app.color.dm_accent') : $r('app.color.dm_accent_soft'))
-                .borderRadius(9)
-                .onClick(() => {
-                  if (host.trusted) {
-                    this.onConnectLanHost(host.ip, host.tcpPort, '', host.fingerprint);
-                  } else {
-                    this.lanManualIp = host.ip;
-                    this.lanManualExpanded = true;
-                  }
-                })
-            }
-            .width('100%')
-            .padding({ left: 12, right: 12, top: 9, bottom: 9 })
-            .backgroundColor($r('app.color.dm_subtle'))
-            .borderRadius(12)
-            .alignItems(VerticalAlign.Center)
-          }, (host: DiscoveredLanHost) => `${host.ip}:${host.tcpPort}:${host.fingerprint}:${host.trusted}`)
-        }
-        .width('100%')
-      } else {
-        Text('暂未发现局域网在线电脑，请确认电脑端已开启“局域网服务”，或点击下方手动输入私网 IP 与 6 位码')
-          .width('100%')
-          .fontSize(12)
-          .lineHeight(17.5)
-          .fontColor($r('app.color.dm_ink_muted'))
-      }
-
-      Row({ space: 8 }) {
-        Button(this.lanManualExpanded ? '收起手动输入' : '手动 IP + 6 位码连接', { type: ButtonType.Normal })
-          .height(28)
-          .padding({ left: 10, right: 10 })
-          .fontSize(11.5)
-          .fontColor($r('app.color.dm_ink_secondary'))
-          .backgroundColor($r('app.color.dm_subtle'))
-          .borderRadius(8)
-          .onClick(() => {
-            this.lanManualExpanded = !this.lanManualExpanded;
-          })
-
-        Blank()
-
-        Row({ space: 6 }) {
-          Text('FEC:')
-            .fontSize(11)
-            .fontColor($r('app.color.dm_ink_muted'))
-          ForEach(LAN_FEC_OPTIONS, (opt: RefreshOption) => {
-            Button(opt.title, { type: ButtonType.Normal })
-              .height(26)
-              .padding({ left: 8, right: 8 })
-              .fontSize(11)
-              .fontColor(this.lanFecMode === opt.value ? $r('app.color.dm_accent_fg') : $r('app.color.dm_ink_secondary'))
-              .backgroundColor(this.lanFecMode === opt.value ? $r('app.color.dm_accent') : $r('app.color.dm_subtle'))
-              .borderRadius(7)
-              .onClick(() => this.onSelectLanFecMode(opt.value))
-          }, (opt: RefreshOption) => `fec-${opt.value}`)
-        }
-      }
-      .width('100%')
-      .alignItems(VerticalAlign.Center)
-
-      if (this.lanManualExpanded) {
-        Column({ space: 8 }) {
-          Row({ space: 8 }) {
-            TextInput({ placeholder: '私网 IP（如 192.168.1.10）', text: this.lanManualIp })
-              .layoutWeight(1)
-              .height(36)
-              .fontSize(13)
-              .onChange((val: string) => {
-                this.lanManualIp = val;
-              })
-            TextInput({ placeholder: '6 位配对码（已信任可留空）', text: this.lanManualPin })
-              .width(160)
-              .height(36)
-              .fontSize(13)
-              .maxLength(6)
-              .type(InputType.Number)
-              .onChange((val: string) => {
-                this.lanManualPin = val;
-              })
-            Button('连接', { type: ButtonType.Normal })
-              .height(36)
-              .padding({ left: 14, right: 14 })
-              .fontSize(12.5)
-              .fontWeight(FontWeight.Medium)
-              .fontColor($r('app.color.dm_accent_fg'))
-              .backgroundColor($r('app.color.dm_accent'))
-              .borderRadius(10)
-              .onClick(() => {
-                this.onConnectLanHost(this.lanManualIp.trim(), 19820, this.lanManualPin.trim(), '');
-              })
+                .width('100%')
+                .alignItems(VerticalAlign.Top)
+              },
+              (row: Array<ComputerCardModel>, rowIndex: number) =>
+                `pc-row-${this.compact ? '1' : '2'}-${rowIndex}:${row.map((c: ComputerCardModel) => `${c.id}:${c.state}:${c.paired ? 1 : 0}:${c.isActiveSession ? 1 : 0}:${c.statusText}:${c.addressText}`).join('|')}`
+            )
           }
           .width('100%')
         }
-        .width('100%')
       }
-
-      if (this.lanTrustedHosts.length > 0) {
-        Column({ space: 6 }) {
-          Text(`已信任局域网主机（${this.lanTrustedHosts.length}）`)
-            .fontSize(11.5)
-            .fontWeight(FontWeight.Medium)
-            .fontColor($r('app.color.dm_ink_muted'))
-          ForEach(this.lanTrustedHosts, (th: TrustedLanHost) => {
-            Row({ space: 8 }) {
-              Text(th.name)
-                .fontSize(12.5)
-                .fontColor($r('app.color.dm_ink'))
-                .layoutWeight(1)
-                .maxLines(1)
-                .textOverflow({ overflow: TextOverflow.Ellipsis })
-              Text(th.fingerprint.length > 10 ? th.fingerprint.substring(0, 10) : th.fingerprint)
-                .fontSize(11)
-                .fontColor($r('app.color.dm_ink_muted'))
-              Button('移除', { type: ButtonType.Normal })
-                .height(24)
-                .padding({ left: 8, right: 8 })
-                .fontSize(11)
-                .fontColor($r('app.color.dm_danger'))
-                .backgroundColor($r('app.color.dm_danger_soft'))
-                .borderRadius(6)
-                .onClick(() => this.onForgetLanHost(th.fingerprint))
-            }
-            .width('100%')
-            .padding({ left: 10, right: 10, top: 6, bottom: 6 })
-            .backgroundColor($r('app.color.dm_subtle'))
-            .borderRadius(9)
-            .alignItems(VerticalAlign.Center)
-          }, (th: TrustedLanHost) => `trusted-${th.fingerprint}`)
-        }
-        .width('100%')
-      }
+      .width('100%')
+      .constraintSize({ maxWidth: 1040 })
+      .padding({ left: 18, right: 18, top: 2, bottom: 16 })
     }
     .width('100%')
-    .padding(this.compact ? 14 : 18)
-    .backgroundColor($r('app.color.dm_surface'))
-    .border({ width: 0.8, color: $r('app.color.dm_hairline') })
-    .borderRadius(18)
-    .flexShrink(0)
+    .layoutWeight(1)
+    .align(Alignment.Top)
+    .edgeEffect(EdgeEffect.Spring)
+    .scrollBar(BarState.Off)
   }
 
   build() {
-    Column({ space: this.compact ? 16 : 20 }) {
-      if (this.showHostCard()) {
-        this.heroHostCard()
-      } else {
-        this.statusBannerCard()
-        this.lanConnectCard()
-        DesktopDownloadCard({ compact: this.compact })
+    Stack({ alignContent: Alignment.TopStart }) {
+      Column() {
+        this.homeMainContent()
+
+        // Moonlight V+ Centered 3-Circle BottomBar
+        Row({ space: 24 }) {
+          Button({ type: ButtonType.Circle }) {
+            StudioGlyph({
+              name: 'refresh',
+              glyphSize: 18,
+              color: this.lanScanning ? this.theme().primaryDeep : this.theme().text2,
+              strokeWidth: 2
+            })
+          }
+          .width(44)
+          .height(44)
+          .backgroundColor(this.theme().surface)
+          .border({ width: 1, color: this.theme().border })
+          .accessibilityText('刷新电脑列表')
+          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.93 })
+          .onClick(() => this.onRefreshAll())
+
+          Button({ type: ButtonType.Circle }) {
+            StudioGlyph({
+              name: 'plus',
+              glyphSize: 22,
+              color: this.theme().onPrimary,
+              strokeWidth: 2.3
+            })
+          }
+          .width(56)
+          .height(56)
+          .backgroundColor(this.theme().primary)
+          .accessibilityText('添加局域网电脑')
+          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.93 })
+          .onClick(() => this.openAddSheet())
+
+          Button({ type: ButtonType.Circle }) {
+            StudioGlyph({
+              name: 'diagnostics',
+              glyphSize: 18,
+              color: this.theme().text2,
+              strokeWidth: 2
+            })
+          }
+          .width(44)
+          .height(44)
+          .backgroundColor(this.theme().surface)
+          .border({ width: 1, color: this.theme().border })
+          .accessibilityText('连接状态')
+          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.93 })
+          .onClick(() => this.onOpenDiagnostics())
+        }
+        .width('100%')
+        .justifyContent(FlexAlign.Center)
+        .alignItems(VerticalAlign.Center)
+        .padding({
+          top: 8,
+          bottom: Math.max(16, this.safeBottomVp + 10)
+        })
+      }
+      .width('100%')
+      .height('100%')
+      .backgroundColor(this.theme().bg)
+      .alignItems(HorizontalAlign.Center)
+
+      if (this.addSheetOpen) {
+        this.addLanHostOverlay()
       }
 
-      this.recentHostsSection()
+      if (this.pickerCard !== undefined) {
+        this.optionPickerOverlay(this.pickerCard)
+      }
     }
     .width('100%')
-    .constraintSize({ maxWidth: this.compact ? 1000 : 1040 })
-    .padding({
-      left: this.compact ? 14 : 24,
-      right: this.compact ? 14 : 24,
-      top: this.compact ? 12 : 18,
-      bottom: this.compact ? 16 : 24
-    })
-    .alignItems(HorizontalAlign.Start)
+    .height('100%')
   }
 }

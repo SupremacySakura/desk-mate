@@ -17,7 +17,7 @@ MicCapturer::~MicCapturer()
 }
 
 bool MicCapturer::Open(std::uint32_t sample_rate_hz, std::uint8_t channels,
-                       PcmCallback callback)
+                       bool aec_ns_enabled, PcmCallback callback)
 {
     if (sample_rate_hz == 0 || channels == 0 || !callback) {
         return false;
@@ -39,13 +39,15 @@ bool MicCapturer::Open(std::uint32_t sample_rate_hz, std::uint8_t channels,
                                                 static_cast<std::int32_t>(channels));
     (void)OH_AudioStreamBuilder_SetSampleFormat(builder, AUDIOSTREAM_SAMPLE_S16LE);
     (void)OH_AudioStreamBuilder_SetEncodingType(builder, AUDIOSTREAM_ENCODING_TYPE_RAW);
-    // Request VOICE_COMMUNICATION capture mode; actual AEC/NS availability
-    // depends on the device and OS pipeline and has no runtime query API here.
+    // Use VOICE_COMMUNICATION when AEC/NS is requested, or raw MIC when disabled.
+    const OH_AudioStream_SourceType source_type =
+        aec_ns_enabled ? AUDIOSTREAM_SOURCE_TYPE_VOICE_COMMUNICATION
+                       : AUDIOSTREAM_SOURCE_TYPE_MIC;
     const OH_AudioStream_Result src_res =
-        OH_AudioStreamBuilder_SetCapturerInfo(
-            builder, AUDIOSTREAM_SOURCE_TYPE_VOICE_COMMUNICATION);
-    (void)src_res;
-    aec_ns_enabled_ = false;
+        OH_AudioStreamBuilder_SetCapturerInfo(builder, source_type);
+    const bool effective_aec_ns =
+        aec_ns_enabled && (src_res == AUDIOSTREAM_SUCCESS);
+    aec_ns_enabled_ = effective_aec_ns;
     (void)OH_AudioStreamBuilder_SetLatencyMode(builder, AUDIOSTREAM_LATENCY_MODE_FAST);
 
     OH_AudioCapturer_Callbacks callbacks{};

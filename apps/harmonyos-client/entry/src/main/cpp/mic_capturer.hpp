@@ -24,7 +24,7 @@ public:
     MicCapturer &operator=(const MicCapturer &) = delete;
 
     bool Open(std::uint32_t sample_rate_hz, std::uint8_t channels,
-              PcmCallback callback);
+              bool aec_ns_enabled, PcmCallback callback);
     void Close();
 
     void SetMuted(bool muted) { muted_.store(muted, std::memory_order_release); }

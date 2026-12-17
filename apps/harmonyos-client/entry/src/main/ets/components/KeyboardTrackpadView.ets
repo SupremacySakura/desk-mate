@@ -6,6 +6,15 @@ import {
   uiSpringAnimateParam
 } from '../deskmate/Motion';
 import {
+  ACCENT_PRESET_STORAGE_KEY,
+  APPEARANCE_MODE_STORAGE_KEY,
+  CUSTOM_ACCENT_HEX_STORAGE_KEY,
+  OinkPalette,
+  resolveOinkPalette,
+  SYSTEM_DARK_MODE_STORAGE_KEY,
+  USER_REDUCE_MOTION_STORAGE_KEY
+} from '../deskmate/ThemeTokens';
+import {
   buildLaptopKeyboardRows,
   HID_FLAG_CONSUMER_PAGE,
   HID_FLAG_KEY_DOWN,
@@ -651,6 +660,8 @@ struct TrackpadPanel {
   @Prop keyboardHaptics: boolean = true;
   @Prop trackpadSpeed: number = DEFAULT_TRACKPAD_SPEED;
   @Prop trackpadScrollSpeed: number = DEFAULT_TRACKPAD_SCROLL_SPEED;
+  @Prop threeFingerGestureEnabled: boolean = true;
+  @Prop fourFingerMissionControlEnabled: boolean = true;
   palmClock: KeyboardPalmClock = new KeyboardPalmClock();
 
   @State private activeCount: number = 0;
@@ -663,6 +674,7 @@ struct TrackpadPanel {
   private pendingPalmTouches: Map<number, PendingPalmTouch> = new Map<number, PendingPalmTouch>();
   private leftBtnTouchId: number = -1;
   private rightBtnTouchId: number = -1;
+  private multiFingerSuppressed: boolean = false;
 
   // Pre-allocated scratch buffers reused on multi-touch frames.
   private readonly scratchChangedIds: Array<number> = [];
@@ -741,6 +753,31 @@ struct TrackpadPanel {
     const speedMultiplier: number = normalizeTrackpadSpeed(this.trackpadSpeed);
     const scrollWire: number = encodeTrackpadScrollSpeedForWire(this.trackpadScrollSpeed);
     const totalCount: number = this.activeTouches.size;
+    const gatedMultiFinger: boolean =
+      (totalCount === 3 && !this.threeFingerGestureEnabled) ||
+      (totalCount >= 4 && !this.fourFingerMissionControlEnabled);
+    if (gatedMultiFinger) {
+      if (!this.multiFingerSuppressed) {
+        this.multiFingerSuppressed = true;
+        native.sendInput(
+          TP_KIND_CANCEL,
+          0,
+          TP_FLAG_SURFACE | TP_FLAG_MULTI_TOUCH | TP_FLAG_FRAME_COMMIT,
+          0,
+          0,
+          aspect,
+          speedMultiplier,
+          scrollWire
+        );
+      }
+      return;
+    }
+    if (this.multiFingerSuppressed) {
+      if (totalCount === 0) {
+        this.multiFingerSuppressed = false;
+      }
+      return;
+    }
     const countBits: number = (Math.min(totalCount, 15) & 0x0F) << TP_FLAG_COUNT_SHIFT;
     const baseFlags: number = TP_FLAG_SURFACE | TP_FLAG_MULTI_TOUCH | countBits;
 
@@ -1090,6 +1127,8 @@ export struct KeyboardTrackpadView {
   @Prop keyboardHaptics: boolean = true;
   @Prop trackpadSpeed: number = DEFAULT_TRACKPAD_SPEED;
   @Prop trackpadScrollSpeed: number = DEFAULT_TRACKPAD_SCROLL_SPEED;
+  @Prop threeFingerGestureEnabled: boolean = true;
+  @Prop fourFingerMissionControlEnabled: boolean = true;
   @Prop padLeft: number = 16;
   @Prop padRight: number = 16;
   @Prop padTop: number = 6;
@@ -1103,6 +1142,11 @@ export struct KeyboardTrackpadView {
   @Prop @Watch('onExternalReleaseModifiers') releaseModifiersToken: number = 0;
   @Prop @Watch('onDismissModalTokenChanged') dismissModalToken: number = 0;
   @StorageProp(REDUCE_MOTION_STORAGE_KEY) private reduceMotion: boolean = false;
+  @StorageProp(USER_REDUCE_MOTION_STORAGE_KEY) private userReduceMotion: boolean = false;
+  @StorageProp(APPEARANCE_MODE_STORAGE_KEY) private appearanceMode: string = 'system';
+  @StorageProp(SYSTEM_DARK_MODE_STORAGE_KEY) private systemDark: boolean = false;
+  @StorageProp(ACCENT_PRESET_STORAGE_KEY) private accentPreset: string = 'amber';
+  @StorageProp(CUSTOM_ACCENT_HEX_STORAGE_KEY) private customAccentHex: string = '#F5B82E';
 
   onReturnHome: () => void = () => {};
   onSwitchToDisplay: () => void = () => {};
@@ -1230,8 +1274,21 @@ export struct KeyboardTrackpadView {
     native.sendInput(TP_KIND_CANCEL, 0, TP_FLAG_SURFACE, 0, 0, 0, 0, 0);
   }
 
+  private theme(): OinkPalette {
+    return resolveOinkPalette(
+      this.appearanceMode,
+      this.systemDark,
+      this.accentPreset,
+      this.customAccentHex
+    );
+  }
+
+  private effectiveReduceMotion(): boolean {
+    return this.reduceMotion || this.userReduceMotion;
+  }
+
   private toggleTouchBarExpanded(): void {
-    this.getUIContext().animateTo(uiSpringAnimateParam(this.reduceMotion, 0.28, 1.0), () => {
+    this.getUIContext().animateTo(uiSpringAnimateParam(this.effectiveReduceMotion(), 0.28, 1.0), () => {
       this.touchBarExpanded = !this.touchBarExpanded;
     });
   }
@@ -1258,7 +1315,7 @@ export struct KeyboardTrackpadView {
   }
 
   private toggleTuningPanel(): void {
-    this.getUIContext().animateTo(uiSpringAnimateParam(this.reduceMotion, 0.30, 1.0), () => {
+    this.getUIContext().animateTo(uiSpringAnimateParam(this.effectiveReduceMotion(), 0.30, 1.0), () => {
       this.tuningPanelExpanded = !this.tuningPanelExpanded;
     });
   }
@@ -1275,7 +1332,7 @@ export struct KeyboardTrackpadView {
     if (nextMode === 'keyboard') {
       native.sendInput(TP_KIND_CANCEL, 0, TP_FLAG_SURFACE, 0, 0, 0, 0, 0);
     }
-    this.getUIContext().animateTo(uiSpringAnimateParam(this.reduceMotion, 0.30, 1.0), () => {
+    this.getUIContext().animateTo(uiSpringAnimateParam(this.effectiveReduceMotion(), 0.30, 1.0), () => {
       this.layoutMode = nextMode;
       if (nextMode === 'keyboard') {
         this.touchBarExpanded = !this.isPhone;
@@ -1318,8 +1375,8 @@ export struct KeyboardTrackpadView {
         .padding({ left: this.isPhone ? 9 : 11, right: this.isPhone ? 9 : 11 })
         .fontSize(this.isPhone ? 10.5 : 11.5)
         .fontWeight(this.osLayout === 'macos' ? FontWeight.Medium : FontWeight.Normal)
-        .fontColor(this.osLayout === 'macos' ? $r('app.color.dm_ink') : $r('app.color.dm_ink_secondary'))
-        .backgroundColor(this.osLayout === 'macos' ? $r('app.color.dm_seg_thumb') : Color.Transparent)
+        .fontColor(this.osLayout === 'macos' ? this.theme().onInv : $r('app.color.dm_ink_secondary'))
+        .backgroundColor(this.osLayout === 'macos' ? this.theme().inv : Color.Transparent)
         .shadow(this.segThumbShadow(this.osLayout === 'macos'))
         .borderRadius(7)
         .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
@@ -1330,8 +1387,8 @@ export struct KeyboardTrackpadView {
         .padding({ left: this.isPhone ? 9 : 11, right: this.isPhone ? 9 : 11 })
         .fontSize(this.isPhone ? 10.5 : 11.5)
         .fontWeight(this.osLayout === 'windows' ? FontWeight.Medium : FontWeight.Normal)
-        .fontColor(this.osLayout === 'windows' ? $r('app.color.dm_ink') : $r('app.color.dm_ink_secondary'))
-        .backgroundColor(this.osLayout === 'windows' ? $r('app.color.dm_seg_thumb') : Color.Transparent)
+        .fontColor(this.osLayout === 'windows' ? this.theme().onInv : $r('app.color.dm_ink_secondary'))
+        .backgroundColor(this.osLayout === 'windows' ? this.theme().inv : Color.Transparent)
         .shadow(this.segThumbShadow(this.osLayout === 'windows'))
         .borderRadius(7)
         .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
@@ -1491,7 +1548,7 @@ export struct KeyboardTrackpadView {
       .backgroundColor($r('app.color.dm_surface'))
       .border({ width: 0.8, color: $r('app.color.dm_hairline') })
       .borderRadius(12)
-      .transition(panelExpandTransition(this.reduceMotion, -6, 0.28, true))
+      .transition(panelExpandTransition(this.effectiveReduceMotion(), -6, 0.28, true))
     } else {
       Row({ space: 10 }) {
         Row({ space: 6 }) {
@@ -1520,7 +1577,7 @@ export struct KeyboardTrackpadView {
       .border({ width: 0.8, color: $r('app.color.dm_hairline') })
       .borderRadius(12)
       .alignItems(VerticalAlign.Center)
-      .transition(panelExpandTransition(this.reduceMotion, -6, 0.28, true))
+      .transition(panelExpandTransition(this.effectiveReduceMotion(), -6, 0.28, true))
     }
   }
 
@@ -1604,8 +1661,8 @@ export struct KeyboardTrackpadView {
             .padding({ left: this.isPhone ? 7.5 : 10, right: this.isPhone ? 7.5 : 10 })
             .fontSize(this.isPhone ? 10.5 : 11.5)
             .fontWeight(this.layoutMode === item.id ? FontWeight.Medium : FontWeight.Normal)
-            .fontColor(this.layoutMode === item.id ? $r('app.color.dm_ink') : $r('app.color.dm_ink_secondary'))
-            .backgroundColor(this.layoutMode === item.id ? $r('app.color.dm_seg_thumb') : Color.Transparent)
+            .fontColor(this.layoutMode === item.id ? this.theme().onInv : $r('app.color.dm_ink_secondary'))
+            .backgroundColor(this.layoutMode === item.id ? this.theme().inv : Color.Transparent)
             .shadow(this.segThumbShadow(this.layoutMode === item.id))
             .borderRadius(this.isPhone ? 7 : 8)
             .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
@@ -1849,6 +1906,8 @@ export struct KeyboardTrackpadView {
                 keyboardHaptics: this.keyboardHaptics,
                 trackpadSpeed: this.trackpadSpeed,
                 trackpadScrollSpeed: this.trackpadScrollSpeed,
+                threeFingerGestureEnabled: this.threeFingerGestureEnabled,
+                fourFingerMissionControlEnabled: this.fourFingerMissionControlEnabled,
                 palmClock: this.palmClock
               })
             }
@@ -1870,6 +1929,8 @@ export struct KeyboardTrackpadView {
               keyboardHaptics: this.keyboardHaptics,
               trackpadSpeed: this.trackpadSpeed,
               trackpadScrollSpeed: this.trackpadScrollSpeed,
+              threeFingerGestureEnabled: this.threeFingerGestureEnabled,
+              fourFingerMissionControlEnabled: this.fourFingerMissionControlEnabled,
               palmClock: this.palmClock
             })
           }

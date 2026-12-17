@@ -88,14 +88,27 @@ import {
   serializeRecentHosts,
   streamQualityDisplayName,
   upsertRecentHost,
+  WorkModeId,
   WorkModeItem
 } from '../deskmate/UiModels';
+import {
+  ACCENT_PRESET_STORAGE_KEY,
+  AccentPresetId,
+  APPEARANCE_MODE_STORAGE_KEY,
+  AppearanceMode,
+  CUSTOM_ACCENT_HEX_STORAGE_KEY,
+  OinkPalette,
+  resolveOinkPalette,
+  SYSTEM_DARK_MODE_STORAGE_KEY,
+  USER_REDUCE_MOTION_STORAGE_KEY
+} from '../deskmate/ThemeTokens';
 import { AboutContentView } from '../components/AboutView';
 import { DiagnosticsView } from '../components/DiagnosticsView';
 import { DisplayHudOverlay } from '../components/DisplayHudOverlay';
 import { DisplayTransitionState } from '../deskmate/DisplayTransitionState';
 import { DrawingTabletView } from '../components/DrawingTabletView';
-import { HomeView } from '../components/HomeView';
+import { ComputerCardModel, EMPTY_COMPUTER_CARD, HomeView } from '../components/HomeView';
+import { ModeGridView } from '../components/ModeGridView';
 import { KeyboardTrackpadView } from '../components/KeyboardTrackpadView';
 import { PenInputRouter, PenSurfaceRect, isStylusSourceTool } from '../deskmate/PenInputRouter';
 import {
@@ -192,6 +205,17 @@ PersistentStorage.persistProp(TOUCH_BAR_RECENT_APPS_STORAGE_KEY, '[]');
 PersistentStorage.persistProp('deskMateDefaultConnectMode', DEFAULT_CONNECT_MODE_STAY_HOME);
 PersistentStorage.persistProp('deskMateLastWorkMode', '');
 PersistentStorage.persistProp('deskMateLanFecMode', 0);
+PersistentStorage.persistProp(APPEARANCE_MODE_STORAGE_KEY, 'system');
+PersistentStorage.persistProp(ACCENT_PRESET_STORAGE_KEY, 'amber');
+PersistentStorage.persistProp(CUSTOM_ACCENT_HEX_STORAGE_KEY, '#F5B82E');
+PersistentStorage.persistProp(USER_REDUCE_MOTION_STORAGE_KEY, false);
+PersistentStorage.persistProp('deskMateTransitionMaskEnabled', true);
+PersistentStorage.persistProp('deskMateWiredFirst', true);
+PersistentStorage.persistProp('deskMateAutoReconnect', true);
+PersistentStorage.persistProp('deskMateThreeFingerGesture', true);
+PersistentStorage.persistProp('deskMateFourFingerMissionControl', true);
+PersistentStorage.persistProp('deskMateAudioPlayback', true);
+PersistentStorage.persistProp('deskMateMicAec', true);
 
 @Entry
 @Component
@@ -229,6 +253,20 @@ struct Index {
   @StorageLink('deskMateDefaultConnectMode') private defaultConnectMode: string = DEFAULT_CONNECT_MODE_STAY_HOME;
   @StorageLink('deskMateLastWorkMode') private lastWorkMode: string = '';
   @StorageLink('deskMateLanFecMode') private lanFecMode: number = 0;
+  @StorageLink(APPEARANCE_MODE_STORAGE_KEY) private appearanceMode: AppearanceMode = 'system';
+  @StorageLink(ACCENT_PRESET_STORAGE_KEY) private accentPreset: AccentPresetId = 'amber';
+  @StorageLink(CUSTOM_ACCENT_HEX_STORAGE_KEY) private customAccentHex: string = '#F5B82E';
+  @StorageLink(USER_REDUCE_MOTION_STORAGE_KEY) private userReduceMotion: boolean = false;
+  @StorageLink('deskMateTransitionMaskEnabled') private transitionMaskEnabled: boolean = true;
+  @StorageLink('deskMateWiredFirst') private wiredFirstEnabled: boolean = true;
+  @StorageLink('deskMateAutoReconnect') private autoReconnectEnabled: boolean = true;
+  @StorageLink('deskMateThreeFingerGesture') private threeFingerGestureEnabled: boolean = true;
+  @StorageLink('deskMateFourFingerMissionControl') private fourFingerMissionControlEnabled: boolean = true;
+  @StorageLink('deskMateAudioPlayback') private audioPlaybackEnabled: boolean = true;
+  @StorageLink('deskMateMicAec') private micAecEnabled: boolean = true;
+  @StorageProp(SYSTEM_DARK_MODE_STORAGE_KEY) private systemDarkMode: boolean = false;
+  @State private selectedComputerName: string = '';
+  @State private settingsReturnPage: Page = 'home';
   @State private lanSessionActive: boolean = false;
   @State private activeTransport: string = 'usb';
   @State private lanDiscoveredHosts: Array<DiscoveredLanHost> = [];
@@ -237,10 +275,13 @@ struct Index {
   @State private lanStatusNotice: string = '';
   @State private lanHostIp: string = '';
   @State private lanHostName: string = '';
+  @State private lanFingerprint: string = '';
   @State private lanRttMs: number = -1;
   @State private lanLossPct: number = 0;
   @State private lanFecRecovered: number = 0;
   private lastLanErrorCode: string = '';
+  private lastSyncedLanTrustFp: string = '';
+  private displayMultiFingerSuppressed: boolean = false;
   @StorageProp(REDUCE_MOTION_STORAGE_KEY) private reduceMotion: boolean = false;
   @State private displayGestureToastText: string = '';
   @State private displayGestureToastVisible: boolean = false;
@@ -306,6 +347,9 @@ struct Index {
   @State private customResolutionError: string = '';
   @State private activeWorkModeId: string = '';
   @State private diagnosticsReturnPage: Page = 'home';
+  @State private inspectedCard: ComputerCardModel | undefined = undefined;
+  @State private pendingPairCard: ComputerCardModel = EMPTY_COMPUTER_CARD;
+  @State private pendingPairToken: number = 0;
   @State private appVersionName: string = FALLBACK_VERSION_NAME;
   @State private appVersionCode: number = FALLBACK_VERSION_CODE;
   @State private appBundleName: string = FALLBACK_BUNDLE_NAME;
@@ -377,6 +421,12 @@ struct Index {
 
   private accessoryLink: AccessoryLink =
     new AccessoryLink((snapshot: LinkSnapshot) => {
+      // P0 fix: While a LAN session is active, never let USB polling non-connected
+      // snapshots (searching / error like 14400004 / disconnected) overwrite this.link
+      // or kick an active LAN display page back to home.
+      if (this.lanSessionActive && (snapshot.state !== 'connected' || !this.wiredFirstEnabled)) {
+        return;
+      }
       if (snapshot.state !== 'connected' && this.link.state === 'connected') {
         this.defaultConnectModeController.resetSession();
         this.clearPendingMirrorAutoEnter();
@@ -461,8 +511,10 @@ struct Index {
             if (snapshot.message === 'peer_disconnected') {
               this.showToast('电脑端已主动断开连接');
             }
-          } else {
+          } else if (this.autoReconnectEnabled) {
             this.beginKeyboardAutoReconnect(false);
+          } else {
+            this.keyboardReconnectState = 'failed';
           }
         } else if (this.page === 'display' || this.page === 'drawing_tablet') {
           if (this.page === 'drawing_tablet') {
@@ -495,7 +547,7 @@ struct Index {
         snapshot.state === 'connected' || snapshot.state === 'disconnected' || snapshot.state === 'error';
       if (prevShowHost !== nextShowHost && this.page === 'home') {
         try {
-          this.getUIContext().animateTo(uiSpringAnimateParam(this.reduceMotion, 0.32, 1.0), () => {
+          this.getUIContext().animateTo(uiSpringAnimateParam(this.effectiveReduceMotion(), 0.32, 1.0), () => {
             this.link = snapshot;
           });
         } catch (error) {
@@ -505,14 +557,25 @@ struct Index {
         this.link = snapshot;
       }
       if (becameConnected) {
+        if (this.lanSessionActive) {
+          this.lanManager.stopLan();
+        }
         this.lanSessionActive = false;
         this.activeTransport = 'usb';
+        this.lanHostIp = '';
+        this.lanHostName = '';
+        this.lanFingerprint = '';
+        this.lastSyncedLanTrustFp = '';
         this.lanStatusNotice = '';
         this.lastLanErrorCode = '';
+        this.syncAccessoryPreemptionPolicy();
+        native.setAudioPlaybackEnabled(this.audioPlaybackEnabled);
+        native.setMicAecEnabled(this.micAecEnabled);
         this.recordRecentUsbHost();
       }
     });
   private refreshTimer: number = -1;
+  private lanHomePollTimer: number = -1;
   private lastRendered: number = 0;
   private lastReceived: number = 0;
   private lastDropped: number = 0;
@@ -554,6 +617,40 @@ struct Index {
       return this.getUIContext().getHostContext() as common.UIAbilityContext;
     } catch (_err) {
       return undefined;
+    }
+  }
+
+  private syncAccessoryPreemptionPolicy(): void {
+    this.accessoryLink.setAutoStartSuspended(this.lanSessionActive && !this.wiredFirstEnabled);
+  }
+
+  private syncDisplayMultiFingerConfig(): void {
+    try {
+      native.setDisplayMultiFingerConfig(
+        this.threeFingerGestureEnabled,
+        this.fourFingerMissionControlEnabled
+      );
+    } catch (_err) {
+      // Ignore if native helper is unavailable.
+    }
+  }
+
+  private startLanHomePollTimer(): void {
+    if (this.lanHomePollTimer >= 0) {
+      return;
+    }
+    this.lanHomePollTimer = setInterval(() => {
+      if (this.isDisappeared || this.page !== 'home' || !this.appInForeground) {
+        return;
+      }
+      this.refreshLanHosts();
+    }, 5000);
+  }
+
+  private stopLanHomePollTimer(): void {
+    if (this.lanHomePollTimer >= 0) {
+      clearInterval(this.lanHomePollTimer);
+      this.lanHomePollTimer = -1;
     }
   }
 
@@ -616,7 +713,7 @@ struct Index {
     }
     this.clearDisplayGestureToastTimer();
     this.displayGestureToastText = text;
-    if (this.reduceMotion) {
+    if (this.effectiveReduceMotion()) {
       this.displayGestureToastVisible = true;
     } else {
       try {
@@ -632,7 +729,7 @@ struct Index {
       if (this.isDisappeared) {
         return;
       }
-      if (this.reduceMotion) {
+      if (this.effectiveReduceMotion()) {
         this.displayGestureToastVisible = false;
       } else {
         try {
@@ -748,6 +845,23 @@ struct Index {
   }
 
   private emitDisplayTouchSnapshot(cancel: boolean, points: Array<CanvasDisplayOutputPoint>): void {
+    const gatedDisplayMultiFinger: boolean =
+      !cancel &&
+      ((points.length === 3 && !this.threeFingerGestureEnabled) ||
+        (points.length >= 4 && !this.fourFingerMissionControlEnabled));
+    if (gatedDisplayMultiFinger) {
+      if (!this.displayMultiFingerSuppressed) {
+        this.displayMultiFingerSuppressed = true;
+        this.emitDisplayTouchSnapshot(true, []);
+      }
+      return;
+    }
+    if (!cancel && this.displayMultiFingerSuppressed) {
+      if (points.length === 0) {
+        this.displayMultiFingerSuppressed = false;
+      }
+      return;
+    }
     interface QueuedDisplayTouch {
       kind: number;
       slot: number;
@@ -946,6 +1060,7 @@ struct Index {
       this.touchCaptureActive = active;
       if (active) {
         this.syncDisplayTrackpadTuning();
+        this.syncDisplayMultiFingerConfig();
       } else {
         this.displayPenRouter.cancelIfActive(false);
         this.displayGestureRecognizer.reset(true, this.displayGestureListener);
@@ -1523,6 +1638,9 @@ struct Index {
       }
       const parsed: EngineSnapshot | undefined = this.parseEngine();
       if (this.link.state !== 'connected') {
+        if (this.frameReady) {
+          this.frameReady = false;
+        }
         this.defaultConnectModeController.resetSession();
         this.clearPendingMirrorAutoEnter();
         this.displayTransition.clear();
@@ -1538,7 +1656,11 @@ struct Index {
             this.enteredThisLink = false;
             this.navigate('home');
           } else if (this.keyboardReconnectState === 'connected') {
-            this.beginKeyboardAutoReconnect(false);
+            if (this.autoReconnectEnabled) {
+              this.beginKeyboardAutoReconnect(false);
+            } else {
+              this.keyboardReconnectState = 'failed';
+            }
           }
         } else if (this.page === 'display' || this.page === 'drawing_tablet') {
           if (this.page === 'drawing_tablet') {
@@ -1558,7 +1680,7 @@ struct Index {
         return;
       }
       const audioKeepAliveWanted: boolean =
-        parsed.session === 'streaming' && parsed.audioActive === true;
+        parsed.session === 'streaming' && parsed.audioActive === true && this.audioPlaybackEnabled;
       this.syncBackgroundAudioKeepAlive(audioKeepAliveWanted);
       if (onKeyboardPage) {
         if (parsed.session === 'disconnected' ||
@@ -1585,7 +1707,11 @@ struct Index {
             return;
           }
           if (this.keyboardReconnectState === 'connected') {
-            this.beginKeyboardAutoReconnect(false);
+            if (this.autoReconnectEnabled) {
+              this.beginKeyboardAutoReconnect(false);
+            } else {
+              this.keyboardReconnectState = 'failed';
+            }
           }
           return;
         }
@@ -1630,8 +1756,21 @@ struct Index {
         if (this.lanSessionActive) {
           this.lanSessionActive = false;
           this.activeTransport = 'usb';
+          this.lanHostIp = '';
+          this.lanHostName = '';
+          this.lanFingerprint = '';
+          this.lastSyncedLanTrustFp = '';
+          this.lanRttMs = -1;
+          this.lanLossPct = 0;
+          this.lanFecRecovered = 0;
           this.lanTrustedHosts = this.lanManager.getTrustedHosts(this.resolveAbilityContext());
           this.link = { state: 'searching', message: 'lan_ended', accessoryFd: -1 };
+          this.syncAccessoryPreemptionPolicy();
+          if (this.page === 'home') {
+            this.refreshLanHosts();
+          }
+        } else if (parsed.session === 'stopped' && this.link.state === 'connected') {
+          this.accessoryLink.pollNow();
         }
         this.defaultConnectModeController.resetSession();
         this.clearPendingMirrorAutoEnter();
@@ -1782,7 +1921,7 @@ struct Index {
             this.syncTouchCapture();
             this.navigate('home');
           } else if (renderDead) {
-            if (this.autoReconnectAttempts < 1) {
+            if (this.autoReconnectEnabled && this.autoReconnectAttempts < 1) {
               this.autoReconnectAttempts += 1;
               this.displayReconnectPending = true;
               this.displayReconnectDeadline = now + 5000;
@@ -1803,6 +1942,7 @@ struct Index {
   }
 
   private stopAccessoryServices(): void {
+    this.stopLanHomePollTimer();
     if (this.refreshTimer >= 0) {
       clearInterval(this.refreshTimer);
       this.refreshTimer = -1;
@@ -1843,6 +1983,9 @@ struct Index {
     native.setColorProfile(normalizeColorProfileMode(this.colorProfileMode));
     native.setDynamicRangeMode(normalizeDynamicRangeMode(this.dynamicRangeMode));
     native.setPreferredRefreshHz(this.preferredRefreshHz);
+    native.setAudioPlaybackEnabled(this.audioPlaybackEnabled);
+    native.setMicAecEnabled(this.micAecEnabled);
+    this.syncDisplayMultiFingerConfig();
     this.syncPreferredResolutionToNative();
     try {
       native.setClipboardCallback((text: string) => {
@@ -1869,11 +2012,17 @@ struct Index {
       if (!this.isDisappeared) {
         this.startAccessoryServices();
         this.refreshLanHosts();
+        if (this.page === 'home') {
+          this.startLanHomePollTimer();
+        }
       }
     }).catch(() => {
       if (!this.isDisappeared) {
         this.startAccessoryServices();
         this.refreshLanHosts();
+        if (this.page === 'home') {
+          this.startLanHomePollTimer();
+        }
       }
     });
   }
@@ -1987,6 +2136,9 @@ struct Index {
     if (parsed.lanHostName !== undefined) {
       this.lanHostName = parsed.lanHostName;
     }
+    if (parsed.lanFingerprint !== undefined && parsed.lanFingerprint.length > 0) {
+      this.lanFingerprint = parsed.lanFingerprint;
+    }
     if (parsed.lanRttMs !== undefined) {
       this.lanRttMs = parsed.lanRttMs;
     }
@@ -2006,6 +2158,32 @@ struct Index {
       parsed.session === 'streaming' || parsed.session === 'paused' ||
       parsed.session === 'reconfiguring' || parsed.session === 'awaiting_first_idr';
     if (handshakeEstablished) {
+      if (this.lanSessionActive) {
+        const trustKey: string = this.lanFingerprint.length > 0 ? this.lanFingerprint : this.lanHostIp;
+        if (trustKey.length > 0 && trustKey !== this.lastSyncedLanTrustFp) {
+          this.lastSyncedLanTrustFp = trustKey;
+          this.lanTrustedHosts = this.lanManager.getTrustedHosts(this.resolveAbilityContext());
+          const fpMatch: string = this.lanFingerprint;
+          const ipMatch: string = this.lanHostIp;
+          this.lanDiscoveredHosts = this.lanDiscoveredHosts.map((host: DiscoveredLanHost): DiscoveredLanHost => {
+            const matched: boolean =
+              (fpMatch.length > 0 && host.fingerprint === fpMatch) ||
+              (ipMatch.length > 0 && host.ip === ipMatch);
+            if (!matched || host.trusted) {
+              return host;
+            }
+            return {
+              ip: host.ip,
+              tcpPort: host.tcpPort,
+              hostName: host.hostName,
+              osTag: host.osTag,
+              fingerprint: host.fingerprint,
+              lastSeenMs: host.lastSeenMs,
+              trusted: true
+            };
+          });
+        }
+      }
       if (parsed.hostSupportsMirrorDisplay !== undefined) {
         this.hostSupportsMirrorDisplay = parsed.hostSupportsMirrorDisplay;
       }
@@ -2132,7 +2310,13 @@ struct Index {
     this.rxFps = Math.round(rxDelta * 1000 / elapsedMs);
     const denom: number = rxDelta + dropDelta;
     this.dropRatePct = denom > 0 ? (dropDelta * 100 / denom) : 0;
-    this.bitrateMbps = (byteDelta * 8) / (elapsedMs * 1000);
+    const isLanTransport: boolean =
+      this.lanSessionActive || this.activeTransport === 'lan' || this.activeTransport.startsWith('lan');
+    if (isLanTransport && byteDelta <= 0 && parsed.lanBitrateKbps !== undefined && parsed.lanBitrateKbps > 0) {
+      this.bitrateMbps = parsed.lanBitrateKbps / 1000.0;
+    } else {
+      this.bitrateMbps = (byteDelta * 8) / (elapsedMs * 1000);
+    }
     this.lastRendered = rendered;
     this.lastReceived = received;
     this.lastDropped = totalDropped;
@@ -2174,6 +2358,12 @@ struct Index {
       return;
     }
     this.micGate.onForeground();
+    if (!this.isDisappeared) {
+      if (this.page === 'home') {
+        this.refreshLanHosts();
+      }
+      this.accessoryLink.pollNow();
+    }
     if (!this.isDisappeared && this.link.state === 'connected') {
       this.latestEngineJson = native.snapshotJson();
       this.evaluateMicGate(this.parseEngine());
@@ -2254,13 +2444,22 @@ struct Index {
       }
       const granted: boolean = result.authResults !== undefined && result.authResults.length > 0 && result.authResults[0] === 0;
       if (granted) {
-        const started: boolean = native.startMicCapture(token.sessionGen, token.requestGen);
+        const started: boolean = native.startMicCapture(
+          token.sessionGen,
+          token.requestGen,
+          this.micAecEnabled
+        );
         if (started) {
           this.micActive = true;
           this.micMuted = false;
-          if (this.audioDownlinkActive && !this.micEchoHintShownThisSession) {
+          if (this.audioDownlinkActive && (!this.micEchoHintShownThisSession || !this.micAecEnabled)) {
             this.micEchoHintShownThisSession = true;
-            this.showToast('同时开启电脑音频与平板麦克风，建议佩戴耳机以防回声', 3000);
+            this.showToast(
+              this.micAecEnabled
+                ? '同时开启电脑音频与平板麦克风，建议佩戴耳机以防回声'
+                : '已关闭麦克风降噪，同时开启电脑音频与平板麦克风建议佩戴耳机以防回声',
+              3000
+            );
           }
         } else {
           this.latestEngineJson = native.snapshotJson();
@@ -2423,6 +2622,9 @@ struct Index {
   }
 
   private recordRecentUsbHost(): void {
+    if (this.lanSessionActive || this.activeTransport !== 'usb') {
+      return;
+    }
     const identity: ResolvedUsbHostIdentity = this.activeHostIdentity();
     const sig: string =
       `${identity.id}|${identity.name}|${identity.os}|${this.activeCodec}|${this.activeResolution}|${this.frameReady ? 1 : 0}`;
@@ -2446,7 +2648,7 @@ struct Index {
   private visibleRecentHosts(): Array<HostDeviceItem> {
     const records: Array<RecentHostRecord> = parseRecentHostsJson(this.recentHostsJson);
     const hideActiveHost: boolean =
-      this.link.state === 'connected' || this.isDisconnected() || this.link.state === 'error';
+      this.link.state === 'connected' && !this.isDisconnected();
     const activeIdentity: ResolvedUsbHostIdentity = this.activeHostIdentity();
     const activeStub: RecentHostRecord = {
       id: activeIdentity.id,
@@ -2495,11 +2697,15 @@ struct Index {
     port: number,
     pin: string,
     expectedFingerprint: string = ''
-  ): void {
+  ): boolean {
     const trimmedIp: string = ip.trim();
     if (trimmedIp.length === 0) {
       this.lanStatusNotice = '请输入电脑的局域网私网 IP 地址';
-      return;
+      return false;
+    }
+    if (!this.wiredFirstEnabled && this.link.state === 'connected' && !this.lanSessionActive) {
+      this.accessoryLink.setAutoStartSuspended(true);
+      this.accessoryLink.disconnectSession();
     }
     const ctx: common.UIAbilityContext | undefined = this.resolveAbilityContext();
     this.lanStatusNotice = '';
@@ -2514,15 +2720,40 @@ struct Index {
       preferUdpVideo: true
     });
     if (!ok) {
+      this.syncAccessoryPreemptionPolicy();
       this.lanStatusNotice = '局域网连接启动失败，请检查地址与配对码（若已插 USB 则有线优先）';
       this.showToast(this.lanStatusNotice);
-      return;
+      return false;
     }
+    const fpTrimmed: string = expectedFingerprint.trim();
+    const matchedDiscovered: DiscoveredLanHost | undefined = this.lanDiscoveredHosts.find(
+      (host: DiscoveredLanHost) =>
+        (fpTrimmed.length > 0 && host.fingerprint === fpTrimmed) ||
+        host.ip === trimmedIp
+    );
+    const matchedTrusted: TrustedLanHost | undefined = fpTrimmed.length > 0
+      ? this.lanTrustedHosts.find((host: TrustedLanHost) => host.fingerprint === fpTrimmed)
+      : undefined;
+    this.lanHostName = matchedDiscovered !== undefined && matchedDiscovered.hostName.length > 0
+      ? matchedDiscovered.hostName
+      : (matchedTrusted !== undefined && matchedTrusted.name.length > 0 ? matchedTrusted.name : trimmedIp);
     this.lanSessionActive = true;
     this.lanHostIp = trimmedIp;
+    this.lanFingerprint = fpTrimmed;
+    this.lastSyncedLanTrustFp = '';
     this.activeTransport = 'lan_connecting';
+    this.frameReady = false;
+    this.fps = 0;
+    this.linkRttMs = -1;
+    this.lanRttMs = -1;
     this.link = { state: 'connected', message: 'lan_connected', accessoryFd: -1 };
+    this.syncAccessoryPreemptionPolicy();
+    native.setAudioPlaybackEnabled(this.audioPlaybackEnabled);
+    native.setMicAecEnabled(this.micAecEnabled);
+    this.latestEngineJson = native.snapshotJson();
+    this.engine = this.latestEngineJson;
     this.showToast(`正在局域网连接 ${trimmedIp}…`);
+    return true;
   }
 
   private async handleScanLanQr(): Promise<void> {
@@ -2536,6 +2767,11 @@ struct Index {
       this.showToast(this.lanStatusNotice);
       return;
     }
+    const parsedUri = this.lanManager.parsePairingUri(scanRes.uri);
+    if (!this.wiredFirstEnabled && this.link.state === 'connected' && !this.lanSessionActive) {
+      this.accessoryLink.setAutoStartSuspended(true);
+      this.accessoryLink.disconnectSession();
+    }
     this.lanStatusNotice = '';
     this.lastLanErrorCode = '';
     const ok: boolean = this.lanManager.startLan(ctx, {
@@ -2545,13 +2781,42 @@ struct Index {
       preferUdpVideo: true
     });
     if (!ok) {
+      this.syncAccessoryPreemptionPolicy();
       this.lanStatusNotice = '扫码配对启动失败（若已插 USB 则有线优先）';
       this.showToast(this.lanStatusNotice);
       return;
     }
+    if (parsedUri.valid) {
+      const scannedIp: string = parsedUri.hostIp !== undefined ? parsedUri.hostIp : '';
+      const scannedFp: string = parsedUri.fingerprint !== undefined ? parsedUri.fingerprint : '';
+      if (scannedIp.length > 0) {
+        this.lanHostIp = scannedIp;
+      }
+      this.lanFingerprint = scannedFp;
+      this.lastSyncedLanTrustFp = '';
+      const matchedDiscovered: DiscoveredLanHost | undefined = this.lanDiscoveredHosts.find(
+        (host: DiscoveredLanHost) =>
+          (scannedFp.length > 0 && host.fingerprint === scannedFp) ||
+          (scannedIp.length > 0 && host.ip === scannedIp)
+      );
+      if (matchedDiscovered !== undefined && matchedDiscovered.hostName.length > 0) {
+        this.lanHostName = matchedDiscovered.hostName;
+      } else if (scannedIp.length > 0) {
+        this.lanHostName = scannedIp;
+      }
+    }
     this.lanSessionActive = true;
     this.activeTransport = 'lan_connecting';
+    this.frameReady = false;
+    this.fps = 0;
+    this.linkRttMs = -1;
+    this.lanRttMs = -1;
     this.link = { state: 'connected', message: 'lan_connected', accessoryFd: -1 };
+    this.syncAccessoryPreemptionPolicy();
+    native.setAudioPlaybackEnabled(this.audioPlaybackEnabled);
+    native.setMicAecEnabled(this.micAecEnabled);
+    this.latestEngineJson = native.snapshotJson();
+    this.engine = this.latestEngineJson;
     this.showToast('扫码成功，正在建立加密局域网连接…');
   }
 
@@ -2569,8 +2834,19 @@ struct Index {
       this.lanManager.stopLan();
       this.lanSessionActive = false;
       this.activeTransport = 'usb';
+      this.lanHostIp = '';
+      this.lanHostName = '';
+      this.lanFingerprint = '';
+      this.lastSyncedLanTrustFp = '';
+      this.lanRttMs = -1;
+      this.lanLossPct = 0;
+      this.lanFecRecovered = 0;
       this.frameReady = false;
       this.link = { state: 'searching', message: 'user_disconnected', accessoryFd: -1 };
+      this.latestEngineJson = native.snapshotJson();
+      this.engine = this.latestEngineJson;
+      this.syncAccessoryPreemptionPolicy();
+      this.refreshLanHosts();
       this.showToast('已断开局域网会话');
       return;
     }
@@ -2957,7 +3233,7 @@ struct Index {
         this.showToast('正在准备扩展画面，请稍候…');
         return;
       }
-      this.showToast('请先使用 USB-C 数据线连接电脑');
+      this.showToast('请先通过 USB-C 数据线或局域网连接电脑');
       return;
     }
 
@@ -2974,7 +3250,7 @@ struct Index {
         this.enterKeyboardTrackpadMode();
         return;
       }
-      this.showToast('请先使用 USB-C 数据线连接电脑');
+      this.showToast('请先通过 USB-C 数据线或局域网连接电脑');
       return;
     }
 
@@ -2995,11 +3271,82 @@ struct Index {
         this.enterDrawingTabletMode();
         return;
       }
-      this.showToast('请先使用 USB-C 数据线连接电脑');
+      this.showToast('请先通过 USB-C 数据线或局域网连接电脑');
+    }
+  }
+
+  private currentPalette(): OinkPalette {
+    return resolveOinkPalette(this.appearanceMode, this.systemDarkMode, this.accentPreset, this.customAccentHex);
+  }
+
+  private effectiveReduceMotion(): boolean {
+    return this.reduceMotion || this.userReduceMotion;
+  }
+
+  private handleRefreshAll(): void {
+    this.refreshLanHosts();
+    if (!this.lanSessionActive && this.link.state !== 'connected') {
+      this.accessoryLink.retry();
+    }
+  }
+
+  private handleOpenComputerModes(card: ComputerCardModel): void {
+    if (!card.isActiveSession && card.lanIp.length > 0 && card.lanPort > 0) {
+      if (!this.handleConnectLanHost(card.lanIp, card.lanPort, '', card.lanFingerprint)) {
+        return;
+      }
+    }
+    this.selectedComputerName = card.name;
+    this.navigate('modes');
+  }
+
+  private handleQuickLaunchComputer(card: ComputerCardModel): void {
+    if (!card.isActiveSession && card.lanIp.length > 0 && card.lanPort > 0) {
+      if (!this.handleConnectLanHost(card.lanIp, card.lanPort, '', card.lanFingerprint)) {
+        return;
+      }
+      this.selectedComputerName = card.name;
+      this.navigate('modes');
+      return;
+    }
+    const targetModeId: WorkModeId = this.resolveQuickLaunchWorkModeId();
+    this.handleSelectModeById(targetModeId);
+  }
+
+  private resolveQuickLaunchWorkModeId(): WorkModeId {
+    const pref: string = normalizeDefaultConnectModePreference(this.defaultConnectMode);
+    if (pref === 'mirror_display' || pref === 'drawing_tablet' || pref === 'keyboard_trackpad' || pref === 'extend_display') {
+      return pref as WorkModeId;
+    }
+    if (pref === 'last_used') {
+      const last: string = normalizeLastWorkMode(this.lastWorkMode);
+      if (last === 'mirror_display' || last === 'drawing_tablet' || last === 'keyboard_trackpad' || last === 'extend_display') {
+        return last as WorkModeId;
+      }
+    }
+    return 'extend_display';
+  }
+
+  private handleSelectModeById(modeId: WorkModeId): void {
+    const modes: Array<WorkModeItem> = buildWorkModesForState(
+      this.link.state,
+      this.frameReady,
+      this.isDisconnected(),
+      this.isPhone,
+      this.hostSupportsMirrorDisplay,
+      this.hostSupportsStylusPen
+    );
+    const target: WorkModeItem | undefined =
+      modes.find((item: WorkModeItem) => item.id === modeId) ?? findWorkModeById(modeId);
+    if (target !== undefined) {
+      this.handleSelectWorkMode(target);
     }
   }
 
   private navigate(page: Page): void {
+    if (this.page === 'diagnostics' && page !== 'diagnostics') {
+      this.inspectedCard = undefined;
+    }
     if (page !== 'home') {
       this.clearPendingMirrorAutoEnter();
     }
@@ -3025,6 +3372,10 @@ struct Index {
     this.page = page;
     if (page === 'home') {
       this.activeWorkModeId = '';
+      this.refreshLanHosts();
+      this.startLanHomePollTimer();
+    } else {
+      this.stopLanHomePollTimer();
     }
     if (page === 'display') {
       this.refreshBatteryLevel(true);
@@ -3040,6 +3391,14 @@ struct Index {
     }
     if (this.page === 'diagnostics') {
       this.navigate(this.diagnosticsReturnPage);
+      return true;
+    }
+    if (this.page === 'settings') {
+      this.navigate(this.settingsReturnPage);
+      return true;
+    }
+    if (this.page === 'modes') {
+      this.navigate('home');
       return true;
     }
     if (this.page === 'about') {
@@ -3108,10 +3467,66 @@ struct Index {
     return classifyClientConnectionFault(this.buildDiagnosticSignals());
   }
 
+  private inspectedStatusLabel(card: ComputerCardModel): string {
+    if (!card.paired || card.state === 'unpaired') {
+      return '在线 · 待配对';
+    }
+    if (card.state === 'online') {
+      return '在线 · 未连接';
+    }
+    if (card.statusText.includes('已断开')) {
+      return '未连接 · 已断开';
+    }
+    return '未连接 · 离线';
+  }
+
+  private inspectedDiagnosticRows(card: ComputerCardModel): Array<DiagnosticRow> {
+    const channelText: string = card.channelTag === 'LAN' ? '局域网 LAN' : 'USB-C';
+    const rows: Array<DiagnosticRow> = [
+      { label: '目标主机', value: card.name },
+      { label: '连接状态', value: this.inspectedStatusLabel(card) },
+      { label: '传输通道', value: channelText }
+    ];
+    if (card.addressText.length > 0) {
+      rows.push({ label: '设备地址', value: card.addressText });
+    }
+    rows.push({ label: '配对状态', value: card.paired ? '已配对' : '未配对' });
+    if (card.lanFingerprint.length > 0) {
+      rows.push({ label: '设备指纹', value: card.lanFingerprint });
+    }
+    rows.push({ label: '会话状态', value: '当前未与该设备建立连接' });
+    return rows;
+  }
+
+  private buildInspectedDiagnosticSummary(card: ComputerCardModel): string {
+    const lines: Array<string> = [
+      'DeskMate 设备连接状态摘要',
+      `目标主机: ${card.name}`,
+      `连接状态: ${this.inspectedStatusLabel(card)}`,
+      `传输通道: ${card.channelTag === 'LAN' ? '局域网 LAN' : 'USB-C'}`,
+      `配对状态: ${card.paired ? '已配对' : '未配对'}`
+    ];
+    if (card.addressText.length > 0) {
+      lines.push(`设备地址: ${card.addressText}`);
+    }
+    if (card.lanFingerprint.length > 0) {
+      lines.push(`设备指纹: ${card.lanFingerprint}`);
+    }
+    lines.push('实时指标: 当前未与该设备建立连接（FPS/延迟/码率: --）');
+    return lines.join('\n');
+  }
+
   private async handleCopyDiagnosticSummary(): Promise<void> {
-    const signals: ClientDiagnosticSignals = this.buildDiagnosticSignals();
-    const fault: ClientFaultAttribution = classifyClientConnectionFault(signals);
-    const summary: string = buildClientDiagnosticSummary(signals, fault);
+    const inspectingOther: boolean =
+      this.page === 'diagnostics' && this.inspectedCard !== undefined && !this.inspectedCard.isActiveSession;
+    let summary: string = '';
+    if (inspectingOther && this.inspectedCard !== undefined) {
+      summary = this.buildInspectedDiagnosticSummary(this.inspectedCard);
+    } else {
+      const signals: ClientDiagnosticSignals = this.buildDiagnosticSignals();
+      const fault: ClientFaultAttribution = classifyClientConnectionFault(signals);
+      summary = buildClientDiagnosticSummary(signals, fault);
+    }
     try {
       const data: pasteboard.PasteData =
         pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, summary);
@@ -3305,114 +3720,6 @@ struct Index {
   }
 
   @Builder
-  private settingsViewNode(compact: boolean) {
-    SettingsView({
-      compact: compact,
-      windowWidthVp: this.windowWidthVp,
-      isPhone: this.isPhone,
-      showFps: this.showFps,
-      preferredCodec: this.preferredCodec,
-      streamQualityPreset: normalizeStreamQualityPreset(this.streamQualityPreset),
-      maxBitrateMbps: normalizeMaxBitrateMbps(this.maxBitrateMbps),
-      colorProfileMode: normalizeColorProfileMode(this.colorProfileMode),
-      activeColorProfile: normalizeColorProfileMode(this.activeColorProfile),
-      hostSupportsColorProfile: this.hostSupportsColorProfile,
-      dynamicRangeMode: normalizeDynamicRangeMode(this.dynamicRangeMode),
-      activeDynamicRange: normalizeDynamicRangeMode(this.activeDynamicRange),
-      activePixelFormat: this.activePixelFormat,
-      clientSupportsHevcMain10: this.clientSupportsHevcMain10,
-      clientSupportsHdr10Display: this.clientSupportsHdr10Display,
-      hostSupportsHdr10: this.hostSupportsHdr10,
-      hdrFallback8Bit: this.hdrFallback8Bit,
-      isConnected: this.link.state === 'connected',
-      preferredRefreshHz: this.preferredRefreshHz,
-      preferredResolution: this.preferredResolution,
-      customWidth: this.customWidth,
-      customHeight: this.customHeight,
-      customWidthDraft: this.customWidthDraft,
-      customHeightDraft: this.customHeightDraft,
-      customResolutionError: this.customResolutionError,
-      safeAreaMode: this.safeAreaMode,
-      displayOrientation: this.displayOrientation,
-      keyboardHaptics: this.keyboardHaptics,
-      trackpadSpeed: normalizeTrackpadSpeed(this.trackpadSpeed),
-      trackpadScrollSpeed: normalizeTrackpadScrollSpeed(this.trackpadScrollSpeed),
-      activeCodec: this.activeCodec,
-      activeResolution: this.activeResolution,
-      pendingReconnect: this.hasPendingReconnectChange(),
-      appVersionName: this.appVersionName,
-      appVersionCode: this.appVersionCode,
-      appBundleName: this.appBundleName,
-      pressureCurveConfig: this.pressureCurveConfig,
-      canvasGesturesEnabled: this.canvasGesturesEnabled,
-      canvasGestureActivation: normalizeCanvasGestureActivationMode(this.canvasGestureActivationRaw),
-      penOnlyMode: this.penOnlyMode,
-      clipboardSyncReceive: this.clipboardSyncReceive,
-      defaultConnectMode: this.defaultConnectMode,
-      lastWorkMode: this.lastWorkMode,
-      onToggleShowFps: (enabled: boolean) => {
-        this.showFps = enabled;
-      },
-      onSelectDefaultConnectMode: (mode: string) => {
-        this.defaultConnectMode = normalizeDefaultConnectModePreference(mode);
-      },
-      onToggleKeyboardHaptics: (enabled: boolean) => {
-        this.keyboardHaptics = enabled;
-      },
-      onSelectTrackpadSpeed: (speed: number) => {
-        this.trackpadSpeed = normalizeTrackpadSpeed(speed);
-        this.syncDisplayTrackpadTuning();
-      },
-      onSelectTrackpadScrollSpeed: (speed: number) => {
-        this.trackpadScrollSpeed = normalizeTrackpadScrollSpeed(speed);
-        this.syncDisplayTrackpadTuning();
-      },
-      onSelectSafeArea: (mode: string) => this.selectSafeAreaMode(mode),
-      onSelectDisplayOrientation: (mode: string) => this.selectDisplayOrientation(mode),
-      onSelectCodec: (codec: string) => this.selectCodec(codec),
-      onSelectStreamQuality: (preset: number) => this.selectStreamQuality(preset),
-      onSelectMaxBitrateMbps: (mbps: number) => this.selectMaxBitrateMbps(mbps),
-      onSelectColorProfile: (mode: number) => this.selectColorProfile(mode),
-      onSelectDynamicRangeMode: (mode: number) => this.selectDynamicRangeMode(mode),
-      onSelectResolution: (key: string) => this.selectResolution(key),
-      onCustomWidthChange: (val: string) => {
-        this.customWidthDraft = val;
-        this.customResolutionError = '';
-      },
-      onCustomHeightChange: (val: string) => {
-        this.customHeightDraft = val;
-        this.customResolutionError = '';
-      },
-      onApplyCustomResolution: () => this.applyCustomResolution(),
-      onSelectRefreshHz: (encodedHz: number) => this.selectRefreshHz(encodedHz),
-      onReconnect: () => this.triggerReconnect(false),
-      onOpenDiagnostics: () => {
-        this.diagnosticsReturnPage = 'settings';
-        this.navigate('diagnostics');
-      },
-      onReconnectUsb: () => this.handleReconnectUsbAction(),
-      onOpenPressureCurve: () => {
-        this.pressureCurveModalOpen = true;
-      },
-      onToggleCanvasGesturesEnabled: (enabled: boolean) => {
-        this.canvasGesturesEnabled = enabled;
-        this.onCanvasGestureSettingsChanged();
-      },
-      onSelectCanvasGestureActivation: (mode: CanvasGestureActivationMode) => {
-        this.canvasGestureActivationRaw = mode;
-        this.onCanvasGestureSettingsChanged();
-      },
-      onTogglePenOnlyMode: (enabled: boolean) => {
-        this.penOnlyMode = enabled;
-        this.onCanvasGestureSettingsChanged();
-      },
-      onToggleClipboardSyncReceive: (enabled: boolean) => {
-        this.clipboardSyncReceive = enabled;
-      }
-    })
-  }
-
-  @Builder
   private topActionIconButton(
     glyphName: string,
     active: boolean,
@@ -3443,223 +3750,339 @@ struct Index {
   @Builder
   private shell() {
     Column() {
-      // Unified top navigation bar shared across Home, Settings, Diagnostics, and About
-      Row({ space: 10 }) {
-        if (this.page === 'home') {
-          Row({ space: 9 }) {
-            Stack({ alignContent: Alignment.Center }) {
-              StudioGlyph({
-                name: 'display',
-                glyphSize: 16,
-                color: $r('app.color.dm_accent_fg')
-              })
+      if (this.page === 'home') {
+        HomeView({
+          compact: this.isCompactLayout(),
+          isPhone: this.isPhone,
+          safeTopVp: this.safeTopVp,
+          safeBottomVp: this.safeBottomVp,
+          linkState: this.link.state,
+          frameReady: this.frameReady,
+          disconnected: this.isDisconnected(),
+          peerDisconnected: this.isPeerDisconnected(),
+          userDisconnected: this.isUserDisconnected(),
+          fps: this.fps,
+          linkRttMs: this.linkRttMs,
+          lanRttMs: this.lanRttMs,
+          activeHostName: this.activeHostIdentity().name,
+          activeHostOs: this.activeHostIdentity().os,
+          activeTransport: this.activeTransport,
+          lanSessionActive: this.lanSessionActive,
+          lanHostIp: this.lanHostIp,
+          lanFingerprint: this.lanFingerprint,
+          lanDiscoveredHosts: this.lanDiscoveredHosts,
+          lanTrustedHosts: this.lanTrustedHosts,
+          lanScanning: this.lanScanning,
+          lanStatusNotice: this.lanStatusNotice,
+          recentHosts: this.visibleRecentHosts(),
+          pendingPairToken: this.pendingPairToken,
+          pendingPairCard: this.pendingPairCard,
+          onOpenDiagnostics: (card?: ComputerCardModel) => {
+            this.inspectedCard = card;
+            this.diagnosticsReturnPage = 'home';
+            this.navigate('diagnostics');
+          },
+          onScanLanQr: () => {
+            void this.handleScanLanQr();
+          },
+          onOpenSettings: () => {
+            this.settingsReturnPage = 'home';
+            this.navigate('settings');
+          },
+          onRefreshAll: () => this.handleRefreshAll(),
+          onOpenComputerModes: (card: ComputerCardModel) => this.handleOpenComputerModes(card),
+          onQuickLaunchComputer: (card: ComputerCardModel) => this.handleQuickLaunchComputer(card),
+          onConnectLanHost: (ip: string, port: number, pin: string, expectedFingerprint?: string) => {
+            this.handleConnectLanHost(ip, port, pin, expectedFingerprint ?? '');
+          },
+          onReconnectUsb: () => this.handleReconnectUsbAction(),
+          onDisconnectActive: () => this.handleDisconnectUsb(),
+          onForgetLanHost: (fp: string) => this.handleForgetLanHost(fp),
+          onRemoveRecentHost: (host: HostDeviceItem) => this.handleRemoveRecentHost(host)
+        })
+      } else if (this.page === 'modes') {
+        ModeGridView({
+          compact: this.isCompactLayout(),
+          isPhone: this.isPhone,
+          safeTopVp: this.safeTopVp,
+          safeBottomVp: this.safeBottomVp,
+          computerName: this.selectedComputerName.length > 0 ? this.selectedComputerName : this.activeHostIdentity().name,
+          activeTransport: this.activeTransport,
+          fps: this.fps,
+          activeResolution: this.activeResolution,
+          linkState: this.link.state,
+          frameReady: this.frameReady,
+          disconnected: this.isDisconnected(),
+          currentWorkMode: this.currentWorkMode,
+          hostSupportsClipboardSync: this.hostSupportsClipboardSync,
+          micActive: this.micActive,
+          micMuted: this.micMuted,
+          threeFingerGestureEnabled: this.threeFingerGestureEnabled,
+          fourFingerMissionControlEnabled: this.fourFingerMissionControlEnabled,
+          workModes: buildWorkModesForState(
+            this.link.state,
+            this.frameReady,
+            this.isDisconnected(),
+            this.isPhone,
+            this.hostSupportsMirrorDisplay,
+            this.hostSupportsStylusPen
+          ),
+          onBack: () => this.navigate('home'),
+          onOpenSettings: () => {
+            this.settingsReturnPage = 'modes';
+            this.navigate('settings');
+          },
+          onSelectMode: (modeId: WorkModeId) => this.handleSelectModeById(modeId),
+          onSendClipboard: (result: PasteButtonOnClickResult) => {
+            void this.handlePasteButtonSend(result, false);
+          },
+          onToggleMicMute: () => this.toggleLocalMicMute(),
+          onDisconnect: () => this.handleDisconnectUsb()
+        })
+      } else if (this.page === 'settings') {
+        // Inline directly in @Builder shell() so ArkUI V1 observes compact/state props reactively without positional @Builder value capture.
+        SettingsView({
+          compact: this.isCompactLayout(),
+          windowWidthVp: this.windowWidthVp,
+          isPhone: this.isPhone,
+          safeTopVp: this.safeTopVp,
+          safeBottomVp: this.safeBottomVp,
+          showFps: this.showFps,
+          preferredCodec: this.preferredCodec,
+          streamQualityPreset: normalizeStreamQualityPreset(this.streamQualityPreset),
+          maxBitrateMbps: normalizeMaxBitrateMbps(this.maxBitrateMbps),
+          colorProfileMode: normalizeColorProfileMode(this.colorProfileMode),
+          activeColorProfile: normalizeColorProfileMode(this.activeColorProfile),
+          hostSupportsColorProfile: this.hostSupportsColorProfile,
+          dynamicRangeMode: normalizeDynamicRangeMode(this.dynamicRangeMode),
+          activeDynamicRange: normalizeDynamicRangeMode(this.activeDynamicRange),
+          activePixelFormat: this.activePixelFormat,
+          clientSupportsHevcMain10: this.clientSupportsHevcMain10,
+          clientSupportsHdr10Display: this.clientSupportsHdr10Display,
+          hostSupportsHdr10: this.hostSupportsHdr10,
+          hdrFallback8Bit: this.hdrFallback8Bit,
+          isConnected: this.link.state === 'connected',
+          preferredRefreshHz: this.preferredRefreshHz,
+          preferredResolution: this.preferredResolution,
+          customWidth: this.customWidth,
+          customHeight: this.customHeight,
+          customWidthDraft: this.customWidthDraft,
+          customHeightDraft: this.customHeightDraft,
+          customResolutionError: this.customResolutionError,
+          safeAreaMode: this.safeAreaMode,
+          displayOrientation: this.displayOrientation,
+          transitionMaskEnabled: this.transitionMaskEnabled,
+          defaultConnectMode: this.defaultConnectMode,
+          lastWorkMode: this.lastWorkMode,
+          lanFecMode: this.lanFecMode,
+          wiredFirstEnabled: this.wiredFirstEnabled,
+          autoReconnectEnabled: this.autoReconnectEnabled,
+          keyboardHaptics: this.keyboardHaptics,
+          trackpadSpeed: normalizeTrackpadSpeed(this.trackpadSpeed),
+          trackpadScrollSpeed: normalizeTrackpadScrollSpeed(this.trackpadScrollSpeed),
+          threeFingerGestureEnabled: this.threeFingerGestureEnabled,
+          fourFingerMissionControlEnabled: this.fourFingerMissionControlEnabled,
+          pressureCurveConfig: this.pressureCurveConfig,
+          canvasGesturesEnabled: this.canvasGesturesEnabled,
+          canvasGestureActivation: normalizeCanvasGestureActivationMode(this.canvasGestureActivationRaw),
+          penOnlyMode: this.penOnlyMode,
+          audioPlaybackEnabled: this.audioPlaybackEnabled,
+          micAecEnabled: this.micAecEnabled,
+          clipboardSyncReceive: this.clipboardSyncReceive,
+          userReduceMotion: this.userReduceMotion,
+          activeTransport: this.activeTransport,
+          frameReady: this.frameReady,
+          fps: this.fps,
+          linkRttMs: this.linkRttMs,
+          lanRttMs: this.lanRttMs,
+          dropRatePct: this.dropRatePct,
+          copiedSummary: this.copiedDiagnosticSummary,
+          activeCodec: this.activeCodec,
+          activeResolution: this.activeResolution,
+          pendingReconnect: this.hasPendingReconnectChange(),
+          appVersionName: this.appVersionName,
+          appVersionCode: this.appVersionCode,
+          appBundleName: this.appBundleName,
+          onBack: () => this.navigate(this.settingsReturnPage),
+          onToggleShowFps: (enabled: boolean) => {
+            this.showFps = enabled;
+          },
+          onSelectDefaultConnectMode: (mode: string) => {
+            this.defaultConnectMode = normalizeDefaultConnectModePreference(mode);
+          },
+          onSelectLanFecMode: (mode: number) => {
+            this.lanFecMode = mode;
+          },
+          onToggleWiredFirst: (enabled: boolean) => {
+            this.wiredFirstEnabled = enabled;
+            this.syncAccessoryPreemptionPolicy();
+          },
+          onToggleAutoReconnect: (enabled: boolean) => {
+            this.autoReconnectEnabled = enabled;
+          },
+          onToggleTransitionMask: (enabled: boolean) => {
+            this.transitionMaskEnabled = enabled;
+          },
+          onToggleThreeFingerGesture: (enabled: boolean) => {
+            this.threeFingerGestureEnabled = enabled;
+            this.syncDisplayMultiFingerConfig();
+          },
+          onToggleFourFingerMissionControl: (enabled: boolean) => {
+            this.fourFingerMissionControlEnabled = enabled;
+            this.syncDisplayMultiFingerConfig();
+          },
+          onToggleKeyboardHaptics: (enabled: boolean) => {
+            this.keyboardHaptics = enabled;
+          },
+          onSelectTrackpadSpeed: (speed: number) => {
+            this.trackpadSpeed = normalizeTrackpadSpeed(speed);
+            this.syncDisplayTrackpadTuning();
+          },
+          onSelectTrackpadScrollSpeed: (speed: number) => {
+            this.trackpadScrollSpeed = normalizeTrackpadScrollSpeed(speed);
+            this.syncDisplayTrackpadTuning();
+          },
+          onSelectSafeArea: (mode: string) => this.selectSafeAreaMode(mode),
+          onSelectDisplayOrientation: (mode: string) => this.selectDisplayOrientation(mode),
+          onSelectCodec: (codec: string) => this.selectCodec(codec),
+          onSelectStreamQuality: (preset: number) => this.selectStreamQuality(preset),
+          onSelectMaxBitrateMbps: (mbps: number) => this.selectMaxBitrateMbps(mbps),
+          onSelectColorProfile: (mode: number) => this.selectColorProfile(mode),
+          onSelectDynamicRangeMode: (mode: number) => this.selectDynamicRangeMode(mode),
+          onSelectResolution: (key: string) => this.selectResolution(key),
+          onCustomWidthChange: (val: string) => {
+            this.customWidthDraft = val;
+            this.customResolutionError = '';
+          },
+          onCustomHeightChange: (val: string) => {
+            this.customHeightDraft = val;
+            this.customResolutionError = '';
+          },
+          onApplyCustomResolution: () => this.applyCustomResolution(),
+          onSelectRefreshHz: (encodedHz: number) => this.selectRefreshHz(encodedHz),
+          onReconnect: () => this.triggerReconnect(false),
+          onOpenDiagnostics: () => {
+            this.inspectedCard = undefined;
+            this.diagnosticsReturnPage = 'settings';
+            this.navigate('diagnostics');
+          },
+          onCopyDiagnostics: () => {
+            void this.handleCopyDiagnosticSummary();
+          },
+          onOpenPressureCurve: () => {
+            this.pressureCurveModalOpen = true;
+          },
+          onToggleCanvasGesturesEnabled: (enabled: boolean) => {
+            this.canvasGesturesEnabled = enabled;
+            this.onCanvasGestureSettingsChanged();
+          },
+          onSelectCanvasGestureActivation: (mode: CanvasGestureActivationMode) => {
+            this.canvasGestureActivationRaw = mode;
+            this.onCanvasGestureSettingsChanged();
+          },
+          onTogglePenOnlyMode: (enabled: boolean) => {
+            this.penOnlyMode = enabled;
+            this.onCanvasGestureSettingsChanged();
+          },
+          onToggleAudioPlayback: (enabled: boolean) => {
+            this.audioPlaybackEnabled = enabled;
+            native.setAudioPlaybackEnabled(enabled);
+            if (!enabled) {
+              this.syncBackgroundAudioKeepAlive(false);
             }
-            .width(28)
-            .height(28)
-            .borderRadius(8)
-            .backgroundColor($r('app.color.dm_accent'))
-            .flexShrink(0)
-
-            Text(APP_DISPLAY_NAME)
-              .fontSize(16)
-              .fontWeight(FontWeight.Medium)
-              .letterSpacing(-0.2)
-              .fontColor($r('app.color.dm_ink'))
-              .maxLines(1)
-
-            if (!this.isCompactLayout()) {
-              Text(this.localDeviceLabel())
-                .fontSize(11.5)
-                .fontWeight(FontWeight.Medium)
-                .fontColor($r('app.color.dm_ink_muted'))
-                .padding({ left: 8, right: 8, top: 3, bottom: 3 })
-                .backgroundColor($r('app.color.dm_subtle'))
-                .borderRadius(999)
-                .maxLines(1)
-                .textOverflow({ overflow: TextOverflow.Ellipsis })
-                .constraintSize({ maxWidth: 180 })
+          },
+          onToggleMicAec: (enabled: boolean) => {
+            this.micAecEnabled = enabled;
+            native.setMicAecEnabled(enabled);
+            if (this.micActive && !enabled && this.audioDownlinkActive) {
+              this.showToast('已关闭麦克风降噪，建议佩戴耳机以防回声');
             }
+          },
+          onToggleClipboardSyncReceive: (enabled: boolean) => {
+            this.clipboardSyncReceive = enabled;
+          },
+          onSelectAppearanceMode: (mode: AppearanceMode) => {
+            this.appearanceMode = mode;
+          },
+          onSelectAccentPreset: (preset: AccentPresetId) => {
+            this.accentPreset = preset;
+          },
+          onApplyCustomAccentHex: (hex: string) => {
+            this.customAccentHex = hex;
+            this.accentPreset = 'custom';
+          },
+          onToggleUserReduceMotion: (enabled: boolean) => {
+            this.userReduceMotion = enabled;
           }
-          .alignItems(VerticalAlign.Center)
-        } else {
-          Row({ space: 10 }) {
-            this.topActionIconButton('back', false, '返回', () => this.onBackPress())
-
-            Text(this.subpageTitle())
-              .fontSize(16)
-              .fontWeight(FontWeight.Medium)
-              .letterSpacing(-0.2)
-              .fontColor($r('app.color.dm_ink'))
-              .maxLines(1)
-
-            if (!this.isCompactLayout()) {
-              Row({ space: 6 }) {
-                Row()
-                  .width(6)
-                  .height(6)
-                  .borderRadius(3)
-                  .backgroundColor(this.statusDotColor())
-                Text(this.shortStatusLabel())
-                  .fontSize(11)
-                  .fontWeight(FontWeight.Medium)
-                  .fontColor(this.badgeFgColor())
-              }
-              .padding({ left: 9, right: 9, top: 3.5, bottom: 3.5 })
-              .backgroundColor(this.badgeBgColor())
-              .borderRadius(999)
-            }
-          }
-          .alignItems(VerticalAlign.Center)
-        }
-
-        Blank()
-
-        Row({ space: 8 }) {
-          this.topActionIconButton('diagnostics', this.page === 'diagnostics', '连接诊断', () => {
-            if (this.page !== 'diagnostics') {
-              this.diagnosticsReturnPage = this.page === 'settings' ? 'settings' : 'home';
-              this.navigate('diagnostics');
-            }
-          })
-
-          this.topActionIconButton('settings', this.page === 'settings' || this.page === 'about', '系统设置', () => {
-            if (this.page !== 'settings') {
-              this.navigate('settings');
-            }
-          })
-        }
-        .alignItems(VerticalAlign.Center)
-      }
-      .width('100%')
-      .padding({
-        left: this.isCompactLayout() ? 16 : 24,
-        right: this.isCompactLayout() ? 16 : 24,
-        top: Math.max(this.safeTopVp + 6, this.isCompactLayout() ? 12 : 16),
-        bottom: 10
-      })
-      .backgroundColor($r('app.color.dm_canvas'))
-
-      Divider().color($r('app.color.dm_soft_hairline')).strokeWidth(0.8)
-
-      if (!this.isCompactLayout() && this.page === 'settings') {
-        Column() {
-          this.settingsViewNode(false)
-        }
-        .width('100%')
-        .layoutWeight(1)
-        .alignItems(HorizontalAlign.Center)
-      } else {
+        })
+      } else if (this.page === 'about') {
         Scroll() {
           Column() {
-            if (this.page === 'home') {
-              HomeView({
-                compact: this.isCompactLayout(),
-                isPhone: this.isPhone,
-                linkState: this.link.state,
-                frameReady: this.frameReady,
-                disconnected: this.isDisconnected(),
-                peerDisconnected: this.isPeerDisconnected(),
-                userDisconnected: this.isUserDisconnected(),
-                fps: this.fps,
-                bitrateMbps: this.bitrateMbps,
-                activeCodec: this.activeCodec,
-                activeResolution: this.activeResolution,
-                preferredCodec: this.preferredCodec,
-                statusTitleText: this.statusTitle(),
-                statusDetailText: this.statusDetail(),
-                activeHostName: this.activeHostIdentity().name,
-                activeHostOs: this.activeHostIdentity().os,
-                hostSupportsClipboardSync: this.hostSupportsClipboardSync,
-                micActive: this.micActive,
-                micMuted: this.micMuted,
-                workModes: buildWorkModesForState(
-                  this.link.state,
-                  this.frameReady,
-                  this.isDisconnected(),
-                  this.isPhone,
-                  this.hostSupportsMirrorDisplay,
-                  this.hostSupportsStylusPen
-                ),
-                recentHosts: this.visibleRecentHosts(),
-                activeTransport: this.activeTransport,
-                lanDiscoveredHosts: this.lanDiscoveredHosts,
-                lanTrustedHosts: this.lanTrustedHosts,
-                lanScanning: this.lanScanning,
-                lanFecMode: this.lanFecMode,
-                lanStatusNotice: this.lanStatusNotice,
-                onRefreshLanHosts: () => this.refreshLanHosts(),
-                onScanLanQr: () => {
-                  void this.handleScanLanQr();
-                },
-                onConnectLanHost: (ip: string, port: number, pin: string, expectedFingerprint?: string) => {
-                  this.handleConnectLanHost(ip, port, pin, expectedFingerprint ?? '');
-                },
-                onForgetLanHost: (fp: string) => this.handleForgetLanHost(fp),
-                onSelectLanFecMode: (mode: number) => {
-                  this.lanFecMode = mode;
-                },
-                onDisconnect: () => this.handleDisconnectUsb(),
-                onRetryUsb: () => this.accessoryLink.retry(),
-                onReconnect: () => this.triggerReconnect(false),
-                onSendClipboard: (result: PasteButtonOnClickResult) => {
-                  void this.handlePasteButtonSend(result, false);
-                },
-                onToggleMicMute: () => this.toggleLocalMicMute(),
-                onSelectWorkMode: (mode: WorkModeItem) => this.handleSelectWorkMode(mode),
-                onSelectRecentHost: (host: HostDeviceItem) => this.handleSelectRecentHost(host),
-                onRemoveRecentHost: (host: HostDeviceItem) => this.handleRemoveRecentHost(host)
-              })
-            } else if (this.page === 'settings') {
-              this.settingsViewNode(true)
-            } else if (this.page === 'about') {
-              AboutContentView({
-                compact: this.isCompactLayout(),
-                appVersionName: this.appVersionName,
-                appVersionCode: this.appVersionCode,
-                appBundleName: this.appBundleName,
-                onNavigateSettings: () => this.navigate('settings'),
-                onNavigateHome: () => this.navigate('home')
-              })
-            } else {
-              DiagnosticsView({
-                compact: this.isCompactLayout(),
-                isPhone: this.isPhone,
-                linkState: this.link.state,
-                frameReady: this.frameReady,
-                disconnected: this.isDisconnected(),
-                peerDisconnected: this.isPeerDisconnected(),
-                fps: this.fps,
-                activeCodec: this.activeCodec,
-                activeResolution: this.activeResolution,
-                faultKind: this.currentFaultAttribution().kind,
-                faultTitle: this.currentFaultAttribution().title,
-                faultDetail: this.currentFaultAttribution().detail,
-                faultIsWarning: this.currentFaultAttribution().isWarning,
-                copiedSummary: this.copiedDiagnosticSummary,
-                rows: this.diagnosticRows(),
-                onReconnectUsb: () => this.handleReconnectUsbAction(),
-                onCopySummary: () => {
-                  void this.handleCopyDiagnosticSummary();
-                },
-                onBackSettings: () => this.navigate('settings'),
-                onBackHome: () => this.navigate('home')
-              })
-            }
+            AboutContentView({
+              compact: this.isCompactLayout(),
+              appVersionName: this.appVersionName,
+              appVersionCode: this.appVersionCode,
+              appBundleName: this.appBundleName,
+              onNavigateSettings: () => this.navigate('settings'),
+              onNavigateHome: () => this.navigate('home')
+            })
           }
           .width('100%')
-          .alignItems(HorizontalAlign.Center)
-          .padding({ bottom: Math.max(16, this.safeBottomVp + 8) })
+          .padding({ top: Math.max(16, this.safeTopVp + 8), bottom: Math.max(16, this.safeBottomVp + 8) })
         }
         .width('100%')
-        .layoutWeight(1)
-        .align(Alignment.Top)
-        .edgeEffect(EdgeEffect.Spring)
-        .scrollBar(BarState.Auto)
+        .height('100%')
+      } else {
+        DiagnosticsView({
+          compact: this.isCompactLayout(),
+          isPhone: this.isPhone,
+          safeTopVp: this.safeTopVp,
+          safeBottomVp: this.safeBottomVp,
+          linkState: this.link.state,
+          frameReady: this.frameReady,
+          disconnected: this.isDisconnected(),
+          lanSessionActive: this.lanSessionActive,
+          activeTransport: this.activeTransport,
+          fps: this.fps,
+          linkRttMs: this.linkRttMs,
+          lanRttMs: this.lanRttMs,
+          dropRatePct: this.dropRatePct,
+          lanLossPct: this.lanLossPct,
+          copiedSummary: this.copiedDiagnosticSummary,
+          hasInspectedCard: this.inspectedCard !== undefined,
+          inspectedCard: this.inspectedCard ?? EMPTY_COMPUTER_CARD,
+          activeHostName: this.activeHostIdentity().name,
+          rows: (this.inspectedCard !== undefined && !this.inspectedCard.isActiveSession)
+            ? this.inspectedDiagnosticRows(this.inspectedCard)
+            : this.diagnosticRows(),
+          onReconnect: () => {
+            this.inspectedCard = undefined;
+            this.handleReconnectUsbAction();
+          },
+          onConnectInspectedLan: (card: ComputerCardModel) => {
+            if (this.handleConnectLanHost(card.lanIp, card.lanPort, '', card.lanFingerprint)) {
+              this.inspectedCard = undefined;
+            }
+          },
+          onPairInspectedLan: (card: ComputerCardModel) => {
+            this.inspectedCard = undefined;
+            this.pendingPairCard = card;
+            this.pendingPairToken += 1;
+            this.navigate('home');
+          },
+          onCopySummary: () => {
+            void this.handleCopyDiagnosticSummary();
+          },
+          onBack: () => {
+            this.inspectedCard = undefined;
+            this.navigate(this.diagnosticsReturnPage);
+          }
+        })
       }
     }
     .width('100%')
     .height('100%')
-    .backgroundColor($r('app.color.dm_canvas'))
+    .backgroundColor(this.currentPalette().bg)
     .zIndex(1)
   }
 
@@ -3836,6 +4259,8 @@ struct Index {
           keyboardHaptics: this.keyboardHaptics,
           trackpadSpeed: normalizeTrackpadSpeed(this.trackpadSpeed),
           trackpadScrollSpeed: normalizeTrackpadScrollSpeed(this.trackpadScrollSpeed),
+          threeFingerGestureEnabled: this.threeFingerGestureEnabled,
+          fourFingerMissionControlEnabled: this.fourFingerMissionControlEnabled,
           padLeft: Math.max(10, this.safeLeftVp, this.cutoutLeftVp),
           padRight: Math.max(10, this.safeRightVp, this.cutoutRightVp),
           padTop: Math.max(6, this.cutoutTopVp > 0 ? this.cutoutTopVp + 2 : 6),
@@ -3897,21 +4322,21 @@ struct Index {
             .zIndex(20)
         }
       } else {
-        if (this.page === 'display' && this.displayTransitionVisible) {
+        if (this.page === 'display' && this.displayTransitionVisible && this.transitionMaskEnabled) {
           Column({ space: 12 }) {
             LoadingProgress()
               .width(36)
               .height(36)
-              .color('#60A5FA')
+              .color(this.currentPalette().primary)
             Text(this.displayTransitionTitle.length > 0 ? this.displayTransitionTitle : '正在切换显示模式…')
               .fontSize(16)
               .fontWeight(FontWeight.Medium)
-              .fontColor('#F3F6FB')
+              .fontColor('#F4EFE6')
               .maxLines(1)
             if (this.displayTransitionSubtitle.length > 0) {
               Text(this.displayTransitionSubtitle)
                 .fontSize(12.5)
-                .fontColor('#94A3B8')
+                .fontColor('#A89F94')
                 .maxLines(1)
             }
           }
@@ -3919,7 +4344,7 @@ struct Index {
           .height('100%')
           .justifyContent(FlexAlign.Center)
           .alignItems(HorizontalAlign.Center)
-          .backgroundColor('#0B0E14')
+          .backgroundColor('#141210')
           .zIndex(5)
         }
         // DisplayHudOverlay 内部根 Stack 已自带 .hitTestBehavior(HitTestMode.None) 与 .zIndex(10)。
@@ -3966,7 +4391,7 @@ struct Index {
             void this.handlePasteButtonSend(result, true);
           },
           onToggleControls: () => {
-            this.getUIContext().animateTo(uiSpringAnimateParam(this.reduceMotion, 0.28, 1.0), () => {
+            this.getUIContext().animateTo(uiSpringAnimateParam(this.effectiveReduceMotion(), 0.28, 1.0), () => {
               this.controlsExpanded = !this.controlsExpanded;
             });
           }
@@ -3978,16 +4403,16 @@ struct Index {
               .width(6)
               .height(6)
               .borderRadius(99)
-              .backgroundColor('#60A5FA')
+              .backgroundColor(this.currentPalette().primary)
             Text(this.displayGestureToastText)
               .fontSize(12.5)
               .fontWeight(FontWeight.Medium)
-              .fontColor('#F3F6FB')
+              .fontColor('#F4EFE6')
               .maxLines(1)
           }
           .padding({ left: 13, right: 14, top: 8, bottom: 8 })
           .borderRadius(14)
-          .backgroundColor('#E6161C28')
+          .backgroundColor('#E61A1714')
           .backgroundBlurStyle(BlurStyle.BACKGROUND_THICK, {
             colorMode: ThemeColorMode.DARK,
             adaptiveColor: AdaptiveColor.DEFAULT,
