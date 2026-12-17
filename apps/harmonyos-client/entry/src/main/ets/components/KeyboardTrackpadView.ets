@@ -651,6 +651,8 @@ struct TrackpadPanel {
   @Prop keyboardHaptics: boolean = true;
   @Prop trackpadSpeed: number = DEFAULT_TRACKPAD_SPEED;
   @Prop trackpadScrollSpeed: number = DEFAULT_TRACKPAD_SCROLL_SPEED;
+  @Prop threeFingerGestureEnabled: boolean = true;
+  @Prop fourFingerMissionControlEnabled: boolean = true;
   palmClock: KeyboardPalmClock = new KeyboardPalmClock();
 
   @State private activeCount: number = 0;
@@ -663,6 +665,7 @@ struct TrackpadPanel {
   private pendingPalmTouches: Map<number, PendingPalmTouch> = new Map<number, PendingPalmTouch>();
   private leftBtnTouchId: number = -1;
   private rightBtnTouchId: number = -1;
+  private multiFingerSuppressed: boolean = false;
 
   // Pre-allocated scratch buffers reused on multi-touch frames.
   private readonly scratchChangedIds: Array<number> = [];
@@ -741,6 +744,31 @@ struct TrackpadPanel {
     const speedMultiplier: number = normalizeTrackpadSpeed(this.trackpadSpeed);
     const scrollWire: number = encodeTrackpadScrollSpeedForWire(this.trackpadScrollSpeed);
     const totalCount: number = this.activeTouches.size;
+    const gatedMultiFinger: boolean =
+      (totalCount === 3 && !this.threeFingerGestureEnabled) ||
+      (totalCount >= 4 && !this.fourFingerMissionControlEnabled);
+    if (gatedMultiFinger) {
+      if (!this.multiFingerSuppressed) {
+        this.multiFingerSuppressed = true;
+        native.sendInput(
+          TP_KIND_CANCEL,
+          0,
+          TP_FLAG_SURFACE | TP_FLAG_MULTI_TOUCH | TP_FLAG_FRAME_COMMIT,
+          0,
+          0,
+          aspect,
+          speedMultiplier,
+          scrollWire
+        );
+      }
+      return;
+    }
+    if (this.multiFingerSuppressed) {
+      if (totalCount === 0) {
+        this.multiFingerSuppressed = false;
+      }
+      return;
+    }
     const countBits: number = (Math.min(totalCount, 15) & 0x0F) << TP_FLAG_COUNT_SHIFT;
     const baseFlags: number = TP_FLAG_SURFACE | TP_FLAG_MULTI_TOUCH | countBits;
 
@@ -1090,6 +1118,8 @@ export struct KeyboardTrackpadView {
   @Prop keyboardHaptics: boolean = true;
   @Prop trackpadSpeed: number = DEFAULT_TRACKPAD_SPEED;
   @Prop trackpadScrollSpeed: number = DEFAULT_TRACKPAD_SCROLL_SPEED;
+  @Prop threeFingerGestureEnabled: boolean = true;
+  @Prop fourFingerMissionControlEnabled: boolean = true;
   @Prop padLeft: number = 16;
   @Prop padRight: number = 16;
   @Prop padTop: number = 6;
@@ -1849,6 +1879,8 @@ export struct KeyboardTrackpadView {
                 keyboardHaptics: this.keyboardHaptics,
                 trackpadSpeed: this.trackpadSpeed,
                 trackpadScrollSpeed: this.trackpadScrollSpeed,
+                threeFingerGestureEnabled: this.threeFingerGestureEnabled,
+                fourFingerMissionControlEnabled: this.fourFingerMissionControlEnabled,
                 palmClock: this.palmClock
               })
             }
@@ -1870,6 +1902,8 @@ export struct KeyboardTrackpadView {
               keyboardHaptics: this.keyboardHaptics,
               trackpadSpeed: this.trackpadSpeed,
               trackpadScrollSpeed: this.trackpadScrollSpeed,
+              threeFingerGestureEnabled: this.threeFingerGestureEnabled,
+              fourFingerMissionControlEnabled: this.fourFingerMissionControlEnabled,
               palmClock: this.palmClock
             })
           }

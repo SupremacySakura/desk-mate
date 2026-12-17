@@ -51,6 +51,10 @@ export struct DiagnosticsView {
     );
   }
 
+  private themeKey(): string {
+    return `${this.appearanceMode}:${this.systemDark ? 1 : 0}:${this.accentPreset}:${this.customAccentHex}`;
+  }
+
   private isLanChannel(): boolean {
     return this.lanSessionActive || this.activeTransport.startsWith('lan');
   }
@@ -322,7 +326,7 @@ export struct DiagnosticsView {
                     .alignItems(VerticalAlign.Top)
                   }
                   .width('100%')
-                }, (row: DiagnosticRow) => `${row.label}:${row.value}`)
+                }, (row: DiagnosticRow) => `${row.label}:${row.value}:${this.themeKey()}`)
               }
               .width('100%')
               .padding({ bottom: 6 })

@@ -57,6 +57,7 @@ export struct HomeView {
   @Prop activeTransport: string = 'usb';
   @Prop lanSessionActive: boolean = false;
   @Prop lanHostIp: string = '';
+  @Prop lanFingerprint: string = '';
   @Prop lanDiscoveredHosts: Array<DiscoveredLanHost> = [];
   @Prop lanTrustedHosts: Array<TrustedLanHost> = [];
   @Prop lanScanning: boolean = false;
@@ -84,6 +85,7 @@ export struct HomeView {
   onOpenComputerModes: (card: ComputerCardModel) => void = () => {};
   onQuickLaunchComputer: (card: ComputerCardModel) => void = () => {};
   onConnectLanHost: (ip: string, port: number, pin: string, expectedFingerprint: string) => void = () => {};
+  onReconnectUsb: () => void = () => {};
   onDisconnectActive: () => void = () => {};
   onForgetLanHost: (fingerprint: string) => void = () => {};
   onRemoveRecentHost: (host: HostDeviceItem) => void = () => {};
@@ -95,6 +97,10 @@ export struct HomeView {
       this.accentPreset,
       this.customAccentHex
     );
+  }
+
+  private themeKey(): string {
+    return `${this.appearanceMode}:${this.systemDark ? 1 : 0}:${this.accentPreset}:${this.customAccentHex}`;
   }
 
   private normalizeOsFromTag(tag: string): HostOsType {
@@ -126,7 +132,7 @@ export struct HomeView {
         : (isLan ? '局域网已连接 · 协商中' : 'USB 已连接 · 准备中');
 
       cards.push({
-        id: isLan ? `active-lan:${this.lanHostIp}` : 'active-usb',
+        id: isLan ? `active-lan:${this.lanFingerprint.length > 0 ? this.lanFingerprint : this.lanHostIp}` : 'active-usb',
         name: this.activeHostName,
         os: this.activeHostOs,
         channelTag: isLan ? 'LAN' : 'USB',
@@ -137,10 +143,13 @@ export struct HomeView {
         isActiveSession: true,
         lanIp: isLan ? this.lanHostIp : '',
         lanPort: 19820,
-        lanFingerprint: ''
+        lanFingerprint: isLan ? this.lanFingerprint : ''
       });
       if (isLan && this.lanHostIp.length > 0) {
         seenKeys.add(`ip:${this.lanHostIp}`);
+      }
+      if (isLan && this.lanFingerprint.length > 0) {
+        seenKeys.add(`fp:${this.lanFingerprint}`);
       }
       seenKeys.add(`name:${this.activeHostName.trim().toLowerCase()}`);
     }
@@ -206,13 +215,15 @@ export struct HomeView {
         continue;
       }
       seenKeys.add(nameKey);
+      const isUsbRecent: boolean = recent.channel !== 'lan';
+      const usbDisconnectedHint: boolean = isUsbRecent && (this.disconnected || this.linkState === 'error');
       cards.push({
         id: `recent:${recent.id}`,
         name: recent.name,
         os: recent.os,
-        channelTag: recent.channel === 'lan' ? 'LAN' : 'USB',
+        channelTag: isUsbRecent ? 'USB' : 'LAN',
         addressText: recent.lastResolution.length > 0 ? recent.lastResolution : '上次连接记录',
-        statusText: '离线',
+        statusText: usbDisconnectedHint ? '已断开 · 点击重连' : '离线',
         state: 'offline',
         paired: true,
         isActiveSession: false,
@@ -271,6 +282,10 @@ export struct HomeView {
     }
     if (card.state === 'unpaired') {
       this.openAddSheet(card.lanIp, card.lanPort, card.lanFingerprint, card.name);
+      return;
+    }
+    if (card.state === 'offline' && card.channelTag === 'USB' && card.recentHost !== undefined) {
+      this.onReconnectUsb();
       return;
     }
     this.pickerCard = card;
@@ -690,6 +705,13 @@ export struct HomeView {
           })
         }
 
+        if (card.state === 'offline' && card.channelTag === 'USB') {
+          this.pickerOptionRow('重新连接 USB', this.theme().primaryDeep, () => {
+            this.pickerCard = undefined;
+            this.onReconnectUsb();
+          })
+        }
+
         this.pickerOptionRow('查看连接状态', this.theme().text, () => {
           this.pickerCard = undefined;
           this.onOpenDiagnostics();
@@ -762,143 +784,153 @@ export struct HomeView {
       .onClick(onTap)
   }
 
+  @Builder
+  private homeMainContent(cards: Array<ComputerCardModel>, onlineTotal: number) {
+    // Moonlight V+ Top Bar
+    Row({ space: 10 }) {
+      Row({ space: 12 }) {
+        Stack({ alignContent: Alignment.Center }) {
+          StudioGlyph({
+            name: 'logo',
+            glyphSize: 20,
+            color: this.theme().primary,
+            strokeWidth: 2.1
+          })
+        }
+        .width(44)
+        .height(44)
+        .borderRadius(13)
+        .backgroundColor(this.theme().card)
+        .border({ width: 1, color: this.theme().border })
+        .flexShrink(0)
+
+        Column({ space: 3 }) {
+          Text('桌伴副屏')
+            .fontSize(20)
+            .fontWeight(FontWeight.Bold)
+            .letterSpacing(-0.4)
+            .fontColor(this.theme().text)
+            .maxLines(1)
+
+          Row({ space: 5 }) {
+            Row()
+              .width(6)
+              .height(6)
+              .borderRadius(3)
+              .backgroundColor(
+                onlineTotal > 0
+                  ? this.theme().online
+                  : this.theme().offline
+              )
+            Text(`${onlineTotal} 在线`)
+              .fontSize(11.5)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(
+                onlineTotal > 0
+                  ? this.theme().onlineText
+                  : this.theme().text2
+              )
+            Text(`/ ${cards.length} 台电脑`)
+              .fontSize(11.5)
+              .fontColor(this.theme().text2)
+          }
+          .alignItems(VerticalAlign.Center)
+        }
+        .alignItems(HorizontalAlign.Start)
+      }
+      .layoutWeight(1)
+      .alignItems(VerticalAlign.Center)
+
+      Row({ space: 8 }) {
+        this.topCircleButton('diagnostics', '连接状态', () => this.onOpenDiagnostics())
+        this.topCircleButton('scan', '扫码直连', () => this.onScanLanQr())
+        this.topCircleButton('settings', '设置', () => this.onOpenSettings())
+      }
+      .alignItems(VerticalAlign.Center)
+    }
+    .width('100%')
+    .constraintSize({ maxWidth: 1040 })
+    .padding({
+      left: 18,
+      right: 18,
+      top: Math.max(this.safeTopVp + 8, 14),
+      bottom: 12
+    })
+
+    // Scrollable Computer Grid / List
+    Scroll() {
+      Column({ space: 12 }) {
+        if (this.lanStatusNotice.length > 0) {
+          Row({ space: 8 }) {
+            Row()
+              .width(6)
+              .height(6)
+              .borderRadius(3)
+              .backgroundColor(this.theme().unpaired)
+            Text(this.lanStatusNotice)
+              .fontSize(12)
+              .fontColor(this.theme().text)
+              .layoutWeight(1)
+          }
+          .width('100%')
+          .padding({ left: 12, right: 12, top: 9, bottom: 9 })
+          .backgroundColor(this.theme().unpairedSoft)
+          .borderRadius(12)
+        }
+
+        if (cards.length === 0) {
+          this.emptyStateCard()
+        } else {
+          Column({ space: this.compact ? 11 : 12 }) {
+            ForEach(
+              this.cardRows(cards),
+              (row: Array<ComputerCardModel>, rowIndex: number) => {
+                Row({ space: 12 }) {
+                  ForEach(
+                    row,
+                    (card: ComputerCardModel) => {
+                      Column() {
+                        this.computerCard(card)
+                      }
+                      .layoutWeight(1)
+                    },
+                    (card: ComputerCardModel) =>
+                      `${card.id}:${card.state}:${card.paired}:${card.isActiveSession}:${card.statusText}:${card.lanIp}:${this.themeKey()}`
+                  )
+                  if (!this.compact && row.length < 2) {
+                    Blank().layoutWeight(1)
+                  }
+                }
+                .width('100%')
+                .alignItems(VerticalAlign.Top)
+              },
+              (row: Array<ComputerCardModel>, rowIndex: number) =>
+                `pc-row-${this.compact ? '1' : '2'}-${rowIndex}:${row.map((c: ComputerCardModel) => `${c.id}:${c.state}:${c.paired ? 1 : 0}:${c.isActiveSession ? 1 : 0}:${c.statusText}:${c.addressText}`).join('|')}:${this.themeKey()}`
+            )
+          }
+          .width('100%')
+        }
+      }
+      .width('100%')
+      .constraintSize({ maxWidth: 1040 })
+      .padding({ left: 18, right: 18, top: 2, bottom: 16 })
+    }
+    .width('100%')
+    .layoutWeight(1)
+    .align(Alignment.Top)
+    .edgeEffect(EdgeEffect.Spring)
+    .scrollBar(BarState.Off)
+  }
+
+  @Builder
+  private homeWithCards(cards: Array<ComputerCardModel>) {
+    this.homeMainContent(cards, this.onlineCount(cards))
+  }
+
   build() {
     Stack({ alignContent: Alignment.TopStart }) {
       Column() {
-        // Moonlight V+ Top Bar
-        Row({ space: 10 }) {
-          Row({ space: 12 }) {
-            Stack({ alignContent: Alignment.Center }) {
-              StudioGlyph({
-                name: 'logo',
-                glyphSize: 20,
-                color: this.theme().primary,
-                strokeWidth: 2.1
-              })
-            }
-            .width(44)
-            .height(44)
-            .borderRadius(13)
-            .backgroundColor(this.theme().card)
-            .border({ width: 1, color: this.theme().border })
-            .flexShrink(0)
-
-            Column({ space: 3 }) {
-              Text('桌伴副屏')
-                .fontSize(20)
-                .fontWeight(FontWeight.Bold)
-                .letterSpacing(-0.4)
-                .fontColor(this.theme().text)
-                .maxLines(1)
-
-              Row({ space: 5 }) {
-                Row()
-                  .width(6)
-                  .height(6)
-                  .borderRadius(3)
-                  .backgroundColor(
-                    this.onlineCount(this.buildComputerCards()) > 0
-                      ? this.theme().online
-                      : this.theme().offline
-                  )
-                Text(`${this.onlineCount(this.buildComputerCards())} 在线`)
-                  .fontSize(11.5)
-                  .fontWeight(FontWeight.Medium)
-                  .fontColor(
-                    this.onlineCount(this.buildComputerCards()) > 0
-                      ? this.theme().onlineText
-                      : this.theme().text2
-                  )
-                Text(`/ ${this.buildComputerCards().length} 台电脑`)
-                  .fontSize(11.5)
-                  .fontColor(this.theme().text2)
-              }
-              .alignItems(VerticalAlign.Center)
-            }
-            .alignItems(HorizontalAlign.Start)
-          }
-          .layoutWeight(1)
-          .alignItems(VerticalAlign.Center)
-
-          Row({ space: 8 }) {
-            this.topCircleButton('diagnostics', '连接状态', () => this.onOpenDiagnostics())
-            this.topCircleButton('scan', '扫码直连', () => this.onScanLanQr())
-            this.topCircleButton('settings', '设置', () => this.onOpenSettings())
-          }
-          .alignItems(VerticalAlign.Center)
-        }
-        .width('100%')
-        .constraintSize({ maxWidth: 1040 })
-        .padding({
-          left: 18,
-          right: 18,
-          top: Math.max(this.safeTopVp + 8, 14),
-          bottom: 12
-        })
-
-        // Scrollable Computer Grid / List
-        Scroll() {
-          Column({ space: 12 }) {
-            if (this.lanStatusNotice.length > 0) {
-              Row({ space: 8 }) {
-                Row()
-                  .width(6)
-                  .height(6)
-                  .borderRadius(3)
-                  .backgroundColor(this.theme().unpaired)
-                Text(this.lanStatusNotice)
-                  .fontSize(12)
-                  .fontColor(this.theme().text)
-                  .layoutWeight(1)
-              }
-              .width('100%')
-              .padding({ left: 12, right: 12, top: 9, bottom: 9 })
-              .backgroundColor(this.theme().unpairedSoft)
-              .borderRadius(12)
-            }
-
-            if (this.buildComputerCards().length === 0) {
-              this.emptyStateCard()
-            } else {
-              Column({ space: this.compact ? 11 : 12 }) {
-                ForEach(
-                  this.cardRows(this.buildComputerCards()),
-                  (row: Array<ComputerCardModel>, rowIndex: number) => {
-                    Row({ space: 12 }) {
-                      ForEach(
-                        row,
-                        (card: ComputerCardModel) => {
-                          Column() {
-                            this.computerCard(card)
-                          }
-                          .layoutWeight(1)
-                        },
-                        (card: ComputerCardModel) =>
-                          `${card.id}:${card.state}:${card.paired}:${card.isActiveSession}:${card.statusText}`
-                      )
-                      if (!this.compact && row.length < 2) {
-                        Blank().layoutWeight(1)
-                      }
-                    }
-                    .width('100%')
-                    .alignItems(VerticalAlign.Top)
-                  },
-                  (_row: Array<ComputerCardModel>, rowIndex: number) =>
-                    `pc-row-${this.compact ? '1' : '2'}-${rowIndex}`
-                )
-              }
-              .width('100%')
-            }
-          }
-          .width('100%')
-          .constraintSize({ maxWidth: 1040 })
-          .padding({ left: 18, right: 18, top: 2, bottom: 16 })
-        }
-        .width('100%')
-        .layoutWeight(1)
-        .align(Alignment.Top)
-        .edgeEffect(EdgeEffect.Spring)
-        .scrollBar(BarState.Off)
+        this.homeWithCards(this.buildComputerCards())
 
         // Moonlight V+ Centered 3-Circle BottomBar
         Row({ space: 24 }) {

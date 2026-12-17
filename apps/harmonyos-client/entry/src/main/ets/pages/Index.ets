@@ -275,10 +275,13 @@ struct Index {
   @State private lanStatusNotice: string = '';
   @State private lanHostIp: string = '';
   @State private lanHostName: string = '';
+  @State private lanFingerprint: string = '';
   @State private lanRttMs: number = -1;
   @State private lanLossPct: number = 0;
   @State private lanFecRecovered: number = 0;
   private lastLanErrorCode: string = '';
+  private lastSyncedLanTrustFp: string = '';
+  private displayMultiFingerSuppressed: boolean = false;
   @StorageProp(REDUCE_MOTION_STORAGE_KEY) private reduceMotion: boolean = false;
   @State private displayGestureToastText: string = '';
   @State private displayGestureToastVisible: boolean = false;
@@ -418,7 +421,7 @@ struct Index {
       // P0 fix: While a LAN session is active, never let USB polling non-connected
       // snapshots (searching / error like 14400004 / disconnected) overwrite this.link
       // or kick an active LAN display page back to home.
-      if (this.lanSessionActive && snapshot.state !== 'connected') {
+      if (this.lanSessionActive && (snapshot.state !== 'connected' || !this.wiredFirstEnabled)) {
         return;
       }
       if (snapshot.state !== 'connected' && this.link.state === 'connected') {
@@ -505,8 +508,10 @@ struct Index {
             if (snapshot.message === 'peer_disconnected') {
               this.showToast('电脑端已主动断开连接');
             }
-          } else {
+          } else if (this.autoReconnectEnabled) {
             this.beginKeyboardAutoReconnect(false);
+          } else {
+            this.keyboardReconnectState = 'failed';
           }
         } else if (this.page === 'display' || this.page === 'drawing_tablet') {
           if (this.page === 'drawing_tablet') {
@@ -539,7 +544,7 @@ struct Index {
         snapshot.state === 'connected' || snapshot.state === 'disconnected' || snapshot.state === 'error';
       if (prevShowHost !== nextShowHost && this.page === 'home') {
         try {
-          this.getUIContext().animateTo(uiSpringAnimateParam(this.reduceMotion, 0.32, 1.0), () => {
+          this.getUIContext().animateTo(uiSpringAnimateParam(this.effectiveReduceMotion(), 0.32, 1.0), () => {
             this.link = snapshot;
           });
         } catch (error) {
@@ -554,6 +559,8 @@ struct Index {
         }
         this.lanSessionActive = false;
         this.activeTransport = 'usb';
+        this.lanFingerprint = '';
+        this.lastSyncedLanTrustFp = '';
         this.lanStatusNotice = '';
         this.lastLanErrorCode = '';
         this.recordRecentUsbHost();
@@ -663,7 +670,7 @@ struct Index {
     }
     this.clearDisplayGestureToastTimer();
     this.displayGestureToastText = text;
-    if (this.reduceMotion) {
+    if (this.effectiveReduceMotion()) {
       this.displayGestureToastVisible = true;
     } else {
       try {
@@ -679,7 +686,7 @@ struct Index {
       if (this.isDisappeared) {
         return;
       }
-      if (this.reduceMotion) {
+      if (this.effectiveReduceMotion()) {
         this.displayGestureToastVisible = false;
       } else {
         try {
@@ -795,6 +802,23 @@ struct Index {
   }
 
   private emitDisplayTouchSnapshot(cancel: boolean, points: Array<CanvasDisplayOutputPoint>): void {
+    const gatedDisplayMultiFinger: boolean =
+      !cancel &&
+      ((points.length === 3 && !this.threeFingerGestureEnabled) ||
+        (points.length >= 4 && !this.fourFingerMissionControlEnabled));
+    if (gatedDisplayMultiFinger) {
+      if (!this.displayMultiFingerSuppressed) {
+        this.displayMultiFingerSuppressed = true;
+        this.emitDisplayTouchSnapshot(true, []);
+      }
+      return;
+    }
+    if (!cancel && this.displayMultiFingerSuppressed) {
+      if (points.length === 0) {
+        this.displayMultiFingerSuppressed = false;
+      }
+      return;
+    }
     interface QueuedDisplayTouch {
       kind: number;
       slot: number;
@@ -1585,7 +1609,11 @@ struct Index {
             this.enteredThisLink = false;
             this.navigate('home');
           } else if (this.keyboardReconnectState === 'connected') {
-            this.beginKeyboardAutoReconnect(false);
+            if (this.autoReconnectEnabled) {
+              this.beginKeyboardAutoReconnect(false);
+            } else {
+              this.keyboardReconnectState = 'failed';
+            }
           }
         } else if (this.page === 'display' || this.page === 'drawing_tablet') {
           if (this.page === 'drawing_tablet') {
@@ -1605,7 +1633,7 @@ struct Index {
         return;
       }
       const audioKeepAliveWanted: boolean =
-        parsed.session === 'streaming' && parsed.audioActive === true;
+        parsed.session === 'streaming' && parsed.audioActive === true && this.audioPlaybackEnabled;
       this.syncBackgroundAudioKeepAlive(audioKeepAliveWanted);
       if (onKeyboardPage) {
         if (parsed.session === 'disconnected' ||
@@ -1632,7 +1660,11 @@ struct Index {
             return;
           }
           if (this.keyboardReconnectState === 'connected') {
-            this.beginKeyboardAutoReconnect(false);
+            if (this.autoReconnectEnabled) {
+              this.beginKeyboardAutoReconnect(false);
+            } else {
+              this.keyboardReconnectState = 'failed';
+            }
           }
           return;
         }
@@ -1677,6 +1709,8 @@ struct Index {
         if (this.lanSessionActive) {
           this.lanSessionActive = false;
           this.activeTransport = 'usb';
+          this.lanFingerprint = '';
+          this.lastSyncedLanTrustFp = '';
           this.lanTrustedHosts = this.lanManager.getTrustedHosts(this.resolveAbilityContext());
           this.link = { state: 'searching', message: 'lan_ended', accessoryFd: -1 };
         }
@@ -1829,7 +1863,7 @@ struct Index {
             this.syncTouchCapture();
             this.navigate('home');
           } else if (renderDead) {
-            if (this.autoReconnectAttempts < 1) {
+            if (this.autoReconnectEnabled && this.autoReconnectAttempts < 1) {
               this.autoReconnectAttempts += 1;
               this.displayReconnectPending = true;
               this.displayReconnectDeadline = now + 5000;
@@ -2034,6 +2068,9 @@ struct Index {
     if (parsed.lanHostName !== undefined) {
       this.lanHostName = parsed.lanHostName;
     }
+    if (parsed.lanFingerprint !== undefined && parsed.lanFingerprint.length > 0) {
+      this.lanFingerprint = parsed.lanFingerprint;
+    }
     if (parsed.lanRttMs !== undefined) {
       this.lanRttMs = parsed.lanRttMs;
     }
@@ -2053,6 +2090,32 @@ struct Index {
       parsed.session === 'streaming' || parsed.session === 'paused' ||
       parsed.session === 'reconfiguring' || parsed.session === 'awaiting_first_idr';
     if (handshakeEstablished) {
+      if (this.lanSessionActive) {
+        const trustKey: string = this.lanFingerprint.length > 0 ? this.lanFingerprint : this.lanHostIp;
+        if (trustKey.length > 0 && trustKey !== this.lastSyncedLanTrustFp) {
+          this.lastSyncedLanTrustFp = trustKey;
+          this.lanTrustedHosts = this.lanManager.getTrustedHosts(this.resolveAbilityContext());
+          const fpMatch: string = this.lanFingerprint;
+          const ipMatch: string = this.lanHostIp;
+          this.lanDiscoveredHosts = this.lanDiscoveredHosts.map((host: DiscoveredLanHost): DiscoveredLanHost => {
+            const matched: boolean =
+              (fpMatch.length > 0 && host.fingerprint === fpMatch) ||
+              (ipMatch.length > 0 && host.ip === ipMatch);
+            if (!matched || host.trusted) {
+              return host;
+            }
+            return {
+              ip: host.ip,
+              tcpPort: host.tcpPort,
+              hostName: host.hostName,
+              osTag: host.osTag,
+              fingerprint: host.fingerprint,
+              lastSeenMs: host.lastSeenMs,
+              trusted: true
+            };
+          });
+        }
+      }
       if (parsed.hostSupportsMirrorDisplay !== undefined) {
         this.hostSupportsMirrorDisplay = parsed.hostSupportsMirrorDisplay;
       }
@@ -2179,7 +2242,13 @@ struct Index {
     this.rxFps = Math.round(rxDelta * 1000 / elapsedMs);
     const denom: number = rxDelta + dropDelta;
     this.dropRatePct = denom > 0 ? (dropDelta * 100 / denom) : 0;
-    this.bitrateMbps = (byteDelta * 8) / (elapsedMs * 1000);
+    const isLanTransport: boolean =
+      this.lanSessionActive || this.activeTransport === 'lan' || this.activeTransport.startsWith('lan');
+    if (isLanTransport && byteDelta <= 0 && parsed.lanBitrateKbps !== undefined && parsed.lanBitrateKbps > 0) {
+      this.bitrateMbps = parsed.lanBitrateKbps / 1000.0;
+    } else {
+      this.bitrateMbps = (byteDelta * 8) / (elapsedMs * 1000);
+    }
     this.lastRendered = rendered;
     this.lastReceived = received;
     this.lastDropped = totalDropped;
@@ -2305,9 +2374,14 @@ struct Index {
         if (started) {
           this.micActive = true;
           this.micMuted = false;
-          if (this.audioDownlinkActive && !this.micEchoHintShownThisSession) {
+          if (this.audioDownlinkActive && (!this.micEchoHintShownThisSession || !this.micAecEnabled)) {
             this.micEchoHintShownThisSession = true;
-            this.showToast('同时开启电脑音频与平板麦克风，建议佩戴耳机以防回声', 3000);
+            this.showToast(
+              this.micAecEnabled
+                ? '同时开启电脑音频与平板麦克风，建议佩戴耳机以防回声'
+                : '已关闭麦克风降噪，同时开启电脑音频与平板麦克风建议佩戴耳机以防回声',
+              3000
+            );
           }
         } else {
           this.latestEngineJson = native.snapshotJson();
@@ -2493,7 +2567,7 @@ struct Index {
   private visibleRecentHosts(): Array<HostDeviceItem> {
     const records: Array<RecentHostRecord> = parseRecentHostsJson(this.recentHostsJson);
     const hideActiveHost: boolean =
-      this.link.state === 'connected' || this.isDisconnected() || this.link.state === 'error';
+      this.link.state === 'connected' && !this.isDisconnected();
     const activeIdentity: ResolvedUsbHostIdentity = this.activeHostIdentity();
     const activeStub: RecentHostRecord = {
       id: activeIdentity.id,
@@ -2567,6 +2641,8 @@ struct Index {
     }
     this.lanSessionActive = true;
     this.lanHostIp = trimmedIp;
+    this.lanFingerprint = expectedFingerprint.trim();
+    this.lastSyncedLanTrustFp = '';
     this.activeTransport = 'lan_connecting';
     this.link = { state: 'connected', message: 'lan_connected', accessoryFd: -1 };
     this.showToast(`正在局域网连接 ${trimmedIp}…`);
@@ -2583,6 +2659,7 @@ struct Index {
       this.showToast(this.lanStatusNotice);
       return;
     }
+    const parsedUri = this.lanManager.parsePairingUri(scanRes.uri);
     this.lanStatusNotice = '';
     this.lastLanErrorCode = '';
     const ok: boolean = this.lanManager.startLan(ctx, {
@@ -2595,6 +2672,25 @@ struct Index {
       this.lanStatusNotice = '扫码配对启动失败（若已插 USB 则有线优先）';
       this.showToast(this.lanStatusNotice);
       return;
+    }
+    if (parsedUri.valid) {
+      const scannedIp: string = parsedUri.hostIp !== undefined ? parsedUri.hostIp : '';
+      const scannedFp: string = parsedUri.fingerprint !== undefined ? parsedUri.fingerprint : '';
+      if (scannedIp.length > 0) {
+        this.lanHostIp = scannedIp;
+      }
+      this.lanFingerprint = scannedFp;
+      this.lastSyncedLanTrustFp = '';
+      const matchedDiscovered: DiscoveredLanHost | undefined = this.lanDiscoveredHosts.find(
+        (host: DiscoveredLanHost) =>
+          (scannedFp.length > 0 && host.fingerprint === scannedFp) ||
+          (scannedIp.length > 0 && host.ip === scannedIp)
+      );
+      if (matchedDiscovered !== undefined && matchedDiscovered.hostName.length > 0) {
+        this.lanHostName = matchedDiscovered.hostName;
+      } else if (scannedIp.length > 0) {
+        this.lanHostName = scannedIp;
+      }
     }
     this.lanSessionActive = true;
     this.activeTransport = 'lan_connecting';
@@ -2616,6 +2712,8 @@ struct Index {
       this.lanManager.stopLan();
       this.lanSessionActive = false;
       this.activeTransport = 'usb';
+      this.lanFingerprint = '';
+      this.lastSyncedLanTrustFp = '';
       this.frameReady = false;
       this.link = { state: 'searching', message: 'user_disconnected', accessoryFd: -1 };
       this.showToast('已断开局域网会话');
@@ -3004,7 +3102,7 @@ struct Index {
         this.showToast('正在准备扩展画面，请稍候…');
         return;
       }
-      this.showToast('请先使用 USB-C 数据线连接电脑');
+      this.showToast('请先通过 USB-C 数据线或局域网连接电脑');
       return;
     }
 
@@ -3021,7 +3119,7 @@ struct Index {
         this.enterKeyboardTrackpadMode();
         return;
       }
-      this.showToast('请先使用 USB-C 数据线连接电脑');
+      this.showToast('请先通过 USB-C 数据线或局域网连接电脑');
       return;
     }
 
@@ -3042,7 +3140,7 @@ struct Index {
         this.enterDrawingTabletMode();
         return;
       }
-      this.showToast('请先使用 USB-C 数据线连接电脑');
+      this.showToast('请先通过 USB-C 数据线或局域网连接电脑');
     }
   }
 
@@ -3566,9 +3664,15 @@ struct Index {
       },
       onToggleAudioPlayback: (enabled: boolean) => {
         this.audioPlaybackEnabled = enabled;
+        if (!enabled) {
+          this.syncBackgroundAudioKeepAlive(false);
+        }
       },
       onToggleMicAec: (enabled: boolean) => {
         this.micAecEnabled = enabled;
+        if (this.micActive && !enabled && this.audioDownlinkActive) {
+          this.showToast('已关闭麦克风降噪，建议佩戴耳机以防回声');
+        }
       },
       onToggleClipboardSyncReceive: (enabled: boolean) => {
         this.clipboardSyncReceive = enabled;
@@ -3639,6 +3743,7 @@ struct Index {
           activeTransport: this.activeTransport,
           lanSessionActive: this.lanSessionActive,
           lanHostIp: this.lanHostIp,
+          lanFingerprint: this.lanFingerprint,
           lanDiscoveredHosts: this.lanDiscoveredHosts,
           lanTrustedHosts: this.lanTrustedHosts,
           lanScanning: this.lanScanning,
@@ -3661,6 +3766,7 @@ struct Index {
           onConnectLanHost: (ip: string, port: number, pin: string, expectedFingerprint?: string) => {
             this.handleConnectLanHost(ip, port, pin, expectedFingerprint ?? '');
           },
+          onReconnectUsb: () => this.handleReconnectUsbAction(),
           onDisconnectActive: () => this.handleDisconnectUsb(),
           onForgetLanHost: (fp: string) => this.handleForgetLanHost(fp),
           onRemoveRecentHost: (host: HostDeviceItem) => this.handleRemoveRecentHost(host)
@@ -3741,7 +3847,7 @@ struct Index {
           lanLossPct: this.lanLossPct,
           copiedSummary: this.copiedDiagnosticSummary,
           rows: this.diagnosticRows(),
-          onReconnect: () => this.triggerReconnect(false),
+          onReconnect: () => this.handleReconnectUsbAction(),
           onCopySummary: () => {
             void this.handleCopyDiagnosticSummary();
           },
@@ -3928,6 +4034,8 @@ struct Index {
           keyboardHaptics: this.keyboardHaptics,
           trackpadSpeed: normalizeTrackpadSpeed(this.trackpadSpeed),
           trackpadScrollSpeed: normalizeTrackpadScrollSpeed(this.trackpadScrollSpeed),
+          threeFingerGestureEnabled: this.threeFingerGestureEnabled,
+          fourFingerMissionControlEnabled: this.fourFingerMissionControlEnabled,
           padLeft: Math.max(10, this.safeLeftVp, this.cutoutLeftVp),
           padRight: Math.max(10, this.safeRightVp, this.cutoutRightVp),
           padTop: Math.max(6, this.cutoutTopVp > 0 ? this.cutoutTopVp + 2 : 6),
@@ -3994,16 +4102,16 @@ struct Index {
             LoadingProgress()
               .width(36)
               .height(36)
-              .color('#60A5FA')
+              .color(this.currentPalette().primary)
             Text(this.displayTransitionTitle.length > 0 ? this.displayTransitionTitle : '正在切换显示模式…')
               .fontSize(16)
               .fontWeight(FontWeight.Medium)
-              .fontColor('#F3F6FB')
+              .fontColor('#F4EFE6')
               .maxLines(1)
             if (this.displayTransitionSubtitle.length > 0) {
               Text(this.displayTransitionSubtitle)
                 .fontSize(12.5)
-                .fontColor('#94A3B8')
+                .fontColor('#A89F94')
                 .maxLines(1)
             }
           }
@@ -4011,7 +4119,7 @@ struct Index {
           .height('100%')
           .justifyContent(FlexAlign.Center)
           .alignItems(HorizontalAlign.Center)
-          .backgroundColor('#0B0E14')
+          .backgroundColor('#141210')
           .zIndex(5)
         }
         // DisplayHudOverlay 内部根 Stack 已自带 .hitTestBehavior(HitTestMode.None) 与 .zIndex(10)。
@@ -4058,7 +4166,7 @@ struct Index {
             void this.handlePasteButtonSend(result, true);
           },
           onToggleControls: () => {
-            this.getUIContext().animateTo(uiSpringAnimateParam(this.reduceMotion, 0.28, 1.0), () => {
+            this.getUIContext().animateTo(uiSpringAnimateParam(this.effectiveReduceMotion(), 0.28, 1.0), () => {
               this.controlsExpanded = !this.controlsExpanded;
             });
           }
@@ -4070,16 +4178,16 @@ struct Index {
               .width(6)
               .height(6)
               .borderRadius(99)
-              .backgroundColor('#60A5FA')
+              .backgroundColor(this.currentPalette().primary)
             Text(this.displayGestureToastText)
               .fontSize(12.5)
               .fontWeight(FontWeight.Medium)
-              .fontColor('#F3F6FB')
+              .fontColor('#F4EFE6')
               .maxLines(1)
           }
           .padding({ left: 13, right: 14, top: 8, bottom: 8 })
           .borderRadius(14)
-          .backgroundColor('#E6161C28')
+          .backgroundColor('#E61A1714')
           .backgroundBlurStyle(BlurStyle.BACKGROUND_THICK, {
             colorMode: ThemeColorMode.DARK,
             adaptiveColor: AdaptiveColor.DEFAULT,

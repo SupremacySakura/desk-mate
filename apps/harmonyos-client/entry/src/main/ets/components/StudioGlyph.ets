@@ -135,7 +135,7 @@ export struct StudioGlyph {
           .strokeLineCap(LineCapStyle.Round)
           .strokeLineJoin(LineJoinStyle.Round)
           .antiAlias(true)
-      }, (commands: string, index: number) => `stroke:${this.name}:${this.glyphSize}:${index}:${commands}`)
+      }, (commands: string, index: number) => `stroke:${this.name}:${this.glyphSize}:${index}:${commands}:${String(this.color)}`)
 
       ForEach(this.definition().fillPaths, (commands: string, index: number) => {
         Path()
@@ -146,7 +146,7 @@ export struct StudioGlyph {
           .stroke(Color.Transparent)
           .strokeWidth(0)
           .antiAlias(true)
-      }, (commands: string, index: number) => `fill:${this.name}:${this.glyphSize}:${index}:${commands}`)
+      }, (commands: string, index: number) => `fill:${this.name}:${this.glyphSize}:${index}:${commands}:${String(this.color)}`)
     }
     .width(this.glyphSize)
     .height(this.glyphSize)

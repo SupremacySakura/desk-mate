@@ -250,6 +250,10 @@ export struct SettingsView {
     );
   }
 
+  private themeKey(): string {
+    return `${this.appearanceMode}:${this.systemDark ? 1 : 0}:${this.accentPreset}:${this.customAccentHex}`;
+  }
+
   private toggleMobileCategory(id: SettingsCategory): void {
     this.getUIContext().animateTo(uiSpringAnimateParam(this.reduceMotion || this.userReduceMotion, 0.28, 1.0), () => {
       this.mobileExpandedCategory = this.mobileExpandedCategory === id ? '' : id;
@@ -378,7 +382,7 @@ export struct SettingsView {
         .borderRadius(RADIUS_PILL)
         .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
         .onClick(() => onSelect(opt.value))
-      }, (opt: PillOption) => `pill:${opt.value}:${selectedValue === opt.value}`)
+      }, (opt: PillOption) => `pill:${opt.value}:${selectedValue === opt.value}:${this.themeKey()}`)
     }
     .padding(3)
     .backgroundColor(this.theme().well)
@@ -501,10 +505,10 @@ export struct SettingsView {
                   })
                   .borderRadius(10)
                   .onClick(() => this.onSelectResolution(opt.value))
-                }, (opt: ResolutionOption) => `res:${opt.value}:${this.preferredResolution === opt.value}`)
+                }, (opt: ResolutionOption) => `res:${opt.value}:${this.preferredResolution === opt.value}:${this.themeKey()}`)
               }
               .width('100%')
-            }, (_row: Array<ResolutionOption>, rIdx: number) => `res-r-${rIdx}`)
+            }, (_row: Array<ResolutionOption>, rIdx: number) => `res-r-${rIdx}:${this.preferredResolution}:${this.themeKey()}`)
 
             if (this.preferredResolution === 'custom') {
               Column({ space: 6 }) {
@@ -607,10 +611,10 @@ export struct SettingsView {
                   })
                   .borderRadius(10)
                   .onClick(() => this.onSelectRefreshHz(opt.value))
-                }, (opt: RefreshOption) => `hz:${opt.value}:${this.preferredRefreshHz === opt.value}`)
+                }, (opt: RefreshOption) => `hz:${opt.value}:${this.preferredRefreshHz === opt.value}:${this.themeKey()}`)
               }
               .width('100%')
-            }, (_row: Array<RefreshOption>, rIdx: number) => `hz-r-${rIdx}`)
+            }, (_row: Array<RefreshOption>, rIdx: number) => `hz-r-${rIdx}:${this.preferredRefreshHz}:${this.themeKey()}`)
           }
           .width('100%')
           .padding({ bottom: 12 })
@@ -754,7 +758,8 @@ export struct SettingsView {
             .backgroundColor(this.dynamicRangeMode === opt.value ? this.theme().inv : Color.Transparent)
             .borderRadius(RADIUS_PILL)
             .onClick(() => this.onSelectDynamicRangeMode(opt.value))
-          }, (opt: RefreshOption) => `hdr:${opt.value}:${this.dynamicRangeMode === opt.value}`)
+          }, (opt: RefreshOption) =>
+            `hdr:${opt.value}:${this.dynamicRangeMode === opt.value}:${this.isDynamicRangeOptionEnabled(opt.value) ? 1 : 0}:${this.themeKey()}`)
         }
         .padding(3)
         .backgroundColor(this.theme().well)
@@ -1121,7 +1126,7 @@ export struct SettingsView {
                 })
                 .accessibilityText(preset.name)
                 .onClick(() => this.onSelectAccentPreset(preset.id))
-            }, (preset: AccentPresetOption) => `acc:${preset.id}:${this.accentPreset === preset.id}`)
+            }, (preset: AccentPresetOption) => `acc:${preset.id}:${this.accentPreset === preset.id}:${this.themeKey()}`)
           }
         }
         .width('100%')
@@ -1223,7 +1228,9 @@ export struct SettingsView {
           Text(this.diagHeadline())
             .fontSize(13.5)
             .fontWeight(FontWeight.Bold)
-            .fontColor(this.isConnected ? this.theme().onlineText : this.theme().text2)
+            .fontColor(!this.isConnected
+              ? this.theme().text2
+              : (this.diagHeadline().includes('波动') ? this.theme().unpaired : this.theme().onlineText))
           Text(this.diagSummaryLine())
             .fontSize(11)
             .fontColor(this.theme().text3)
@@ -1362,7 +1369,7 @@ export struct SettingsView {
               .padding(10)
               .backgroundColor(this.theme().well)
               .borderRadius(10)
-            }, (item: DesktopDownloadUrlItem) => item.id)
+            }, (item: DesktopDownloadUrlItem) => `${item.id}:${this.themeKey()}`)
           }
           .width('100%')
           .padding({ bottom: 12 })
@@ -1417,7 +1424,7 @@ export struct SettingsView {
               }
               .width('100%')
               .alignItems(HorizontalAlign.Start)
-            }, (sec: PrivacySection, idx: number) => `priv:${idx}`)
+            }, (sec: PrivacySection, idx: number) => `priv:${idx}:${this.themeKey()}`)
           }
           .width('100%')
           .padding(12)
@@ -1454,6 +1461,71 @@ export struct SettingsView {
     } else {
       this.aboutSectionBody()
     }
+  }
+
+  @Builder
+  private mobileAccordionGroup(cat: SettingsCategoryItem) {
+    Column({ space: 0 }) {
+      Button({ type: ButtonType.Normal }) {
+        Row({ space: 10 }) {
+          Row() {
+            SettingsCategoryIcon({
+              category: cat.id,
+              active: this.mobileExpandedCategory === cat.id,
+              glyphSize: 15,
+              activeColor: this.theme().primaryDeep,
+              inactiveColor: this.theme().text2
+            })
+          }
+          .width(30)
+          .height(30)
+          .borderRadius(9)
+          .backgroundColor(
+            this.mobileExpandedCategory === cat.id
+              ? this.theme().primarySoft
+              : this.theme().well
+          )
+          .justifyContent(FlexAlign.Center)
+          .alignItems(VerticalAlign.Center)
+
+          Text(cat.title)
+            .fontSize(13.5)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(this.theme().text)
+            .layoutWeight(1)
+
+          StudioGlyph({
+            name: 'chevron-down',
+            glyphSize: 15,
+            color: this.mobileExpandedCategory === cat.id ? this.theme().text : this.theme().text3
+          })
+            .rotate({ angle: this.mobileExpandedCategory === cat.id ? 180 : 0 })
+        }
+        .width('100%')
+        .alignItems(VerticalAlign.Center)
+        .padding({ left: 10, right: 14, top: 10, bottom: 10 })
+      }
+      .width('100%')
+      .backgroundColor(this.theme().card)
+      .border({ width: 1, color: this.theme().border })
+      .borderRadius(RADIUS_ACCORDION_HEADER)
+      .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.985 })
+      .onClick(() => this.toggleMobileCategory(cat.id))
+
+      if (this.mobileExpandedCategory === cat.id) {
+        Column() {
+          this.sectionContentFor(cat.id)
+        }
+        .width('100%')
+        .padding({ left: 15, right: 15, top: 2, bottom: 6 })
+        .margin({ top: 8 })
+        .backgroundColor(this.theme().card)
+        .border({ width: 1, color: this.theme().border })
+        .borderRadius(RADIUS_CARD)
+        .transition(this.expandTransition())
+      }
+    }
+    .width('100%')
   }
 
   build() {
@@ -1530,7 +1602,7 @@ export struct SettingsView {
                 .borderRadius(12)
                 .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
                 .onClick(() => this.selectTabletCategory(cat.id))
-              }, (cat: SettingsCategoryItem) => `nav:${cat.id}:${this.settingsCategory === cat.id}`)
+              }, (cat: SettingsCategoryItem) => `nav:${cat.id}:${this.settingsCategory === cat.id}:${this.themeKey()}`)
             }
             .width('100%')
             .padding({ top: 2, bottom: 16 })
@@ -1569,74 +1641,20 @@ export struct SettingsView {
         .padding({ left: 12, right: 16, bottom: 0 })
         .alignItems(VerticalAlign.Top)
       } else {
-        // Phone Portrait: 10-Group Accordion (NO top horizontal jump bar!)
+        // Phone Portrait: 10-Group Accordion (rendered directly without static ForEach key freeze)
         Scroll() {
           Column({ space: 10 }) {
             this.reconnectBanner()
-
-            ForEach(SETTINGS_CATEGORIES, (cat: SettingsCategoryItem) => {
-              Column({ space: 0 }) {
-                Button({ type: ButtonType.Normal }) {
-                  Row({ space: 10 }) {
-                    Row() {
-                      SettingsCategoryIcon({
-                        category: cat.id,
-                        active: this.mobileExpandedCategory === cat.id,
-                        glyphSize: 15,
-                        activeColor: this.theme().primaryDeep,
-                        inactiveColor: this.theme().text2
-                      })
-                    }
-                    .width(30)
-                    .height(30)
-                    .borderRadius(9)
-                    .backgroundColor(
-                      this.mobileExpandedCategory === cat.id
-                        ? this.theme().primarySoft
-                        : this.theme().well
-                    )
-                    .justifyContent(FlexAlign.Center)
-                    .alignItems(VerticalAlign.Center)
-
-                    Text(cat.title)
-                      .fontSize(13.5)
-                      .fontWeight(FontWeight.Bold)
-                      .fontColor(this.theme().text)
-                      .layoutWeight(1)
-
-                    StudioGlyph({
-                      name: 'chevron-down',
-                      glyphSize: 15,
-                      color: this.mobileExpandedCategory === cat.id ? this.theme().text : this.theme().text3
-                    })
-                      .rotate({ angle: this.mobileExpandedCategory === cat.id ? 180 : 0 })
-                  }
-                  .width('100%')
-                  .alignItems(VerticalAlign.Center)
-                  .padding({ left: 10, right: 14, top: 10, bottom: 10 })
-                }
-                .width('100%')
-                .backgroundColor(this.theme().card)
-                .border({ width: 1, color: this.theme().border })
-                .borderRadius(RADIUS_ACCORDION_HEADER)
-                .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.985 })
-                .onClick(() => this.toggleMobileCategory(cat.id))
-
-                if (this.mobileExpandedCategory === cat.id) {
-                  Column() {
-                    this.sectionContentFor(cat.id)
-                  }
-                  .width('100%')
-                  .padding({ left: 15, right: 15, top: 2, bottom: 6 })
-                  .margin({ top: 8 })
-                  .backgroundColor(this.theme().card)
-                  .border({ width: 1, color: this.theme().border })
-                  .borderRadius(RADIUS_CARD)
-                  .transition(this.expandTransition())
-                }
-              }
-              .width('100%')
-            }, (cat: SettingsCategoryItem) => `acc:${cat.id}:${this.mobileExpandedCategory === cat.id}`)
+            this.mobileAccordionGroup(SETTINGS_CATEGORIES[0])
+            this.mobileAccordionGroup(SETTINGS_CATEGORIES[1])
+            this.mobileAccordionGroup(SETTINGS_CATEGORIES[2])
+            this.mobileAccordionGroup(SETTINGS_CATEGORIES[3])
+            this.mobileAccordionGroup(SETTINGS_CATEGORIES[4])
+            this.mobileAccordionGroup(SETTINGS_CATEGORIES[5])
+            this.mobileAccordionGroup(SETTINGS_CATEGORIES[6])
+            this.mobileAccordionGroup(SETTINGS_CATEGORIES[7])
+            this.mobileAccordionGroup(SETTINGS_CATEGORIES[8])
+            this.mobileAccordionGroup(SETTINGS_CATEGORIES[9])
           }
           .width('100%')
           .padding({

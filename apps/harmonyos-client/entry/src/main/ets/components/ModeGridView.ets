@@ -99,6 +99,62 @@ export struct ModeGridView {
     );
   }
 
+  private themeKey(): string {
+    return `${this.appearanceMode}:${this.systemDark ? 1 : 0}:${this.accentPreset}:${this.customAccentHex}`;
+  }
+
+  private workModeItemFor(id: WorkModeId): WorkModeItem | undefined {
+    for (let i: number = 0; i < this.workModes.length; i++) {
+      if (this.workModes[i].id === id) {
+        return this.workModes[i];
+      }
+    }
+    return undefined;
+  }
+
+  private visibleSpecs(): Array<ModeCoverSpec> {
+    if (this.workModes.length > 0) {
+      const ordered: Array<ModeCoverSpec> = [];
+      for (let i: number = 0; i < this.workModes.length; i++) {
+        const id: WorkModeId = this.workModes[i].id;
+        for (let j: number = 0; j < MODE_COVERS.length; j++) {
+          if (MODE_COVERS[j].id === id) {
+            ordered.push(MODE_COVERS[j]);
+            break;
+          }
+        }
+      }
+      if (ordered.length > 0) {
+        return ordered;
+      }
+    }
+    if (this.isPhone) {
+      return MODE_COVERS.filter((spec: ModeCoverSpec) => spec.id !== 'drawing_tablet');
+    }
+    return MODE_COVERS;
+  }
+
+  private isModeAvailable(id: WorkModeId): boolean {
+    const item: WorkModeItem | undefined = this.workModeItemFor(id);
+    return item !== undefined ? item.available : true;
+  }
+
+  private modeUnavailableTag(id: WorkModeId): string {
+    const item: WorkModeItem | undefined = this.workModeItemFor(id);
+    if (item !== undefined && !item.available) {
+      return item.tag.length > 0 ? item.tag : '需更新主机';
+    }
+    return '';
+  }
+
+  private modeSubtitle(spec: ModeCoverSpec): string {
+    const item: WorkModeItem | undefined = this.workModeItemFor(spec.id);
+    if (item !== undefined && !item.available && item.description.length > 0) {
+      return item.description;
+    }
+    return spec.subtitle;
+  }
+
   private isModeRunning(id: WorkModeId): boolean {
     if (this.linkState !== 'connected' || this.disconnected) {
       return false;
@@ -118,11 +174,11 @@ export struct ModeGridView {
     return false;
   }
 
-  private gridRows(): Array<Array<ModeCoverSpec>> {
+  private gridRows(specs: Array<ModeCoverSpec>): Array<Array<ModeCoverSpec>> {
     const cols: number = this.compact ? 2 : 4;
     const rows: Array<Array<ModeCoverSpec>> = [];
-    for (let i: number = 0; i < MODE_COVERS.length; i += cols) {
-      rows.push(MODE_COVERS.slice(i, i + cols));
+    for (let i: number = 0; i < specs.length; i += cols) {
+      rows.push(specs.slice(i, i + cols));
     }
     return rows;
   }
@@ -193,6 +249,15 @@ export struct ModeGridView {
           .borderRadius(12)
           .backgroundColor('#C71B1C22')
           .position({ x: 8, y: 8 })
+        } else if (!this.isModeAvailable(spec.id)) {
+          Text(this.modeUnavailableTag(spec.id))
+            .fontSize(10)
+            .fontWeight(FontWeight.Medium)
+            .fontColor('#FDE68A')
+            .padding({ left: 8, right: 8, top: 3, bottom: 3 })
+            .borderRadius(12)
+            .backgroundColor('#C71B1C22')
+            .position({ x: 8, y: 8 })
         }
       }
       .width('100%')
@@ -208,7 +273,7 @@ export struct ModeGridView {
       Text(spec.title)
         .fontSize(13)
         .fontWeight(FontWeight.Medium)
-        .fontColor(this.theme().text)
+        .fontColor(this.isModeAvailable(spec.id) ? this.theme().text : this.theme().text2)
         .textAlign(TextAlign.Center)
         .padding({ top: 10, bottom: 10, left: 8, right: 8 })
         .width('100%')
@@ -222,6 +287,7 @@ export struct ModeGridView {
       width: this.isModeRunning(spec.id) ? 2 : 1,
       color: this.isModeRunning(spec.id) ? this.theme().primary : this.theme().border
     })
+    .opacity(this.isModeAvailable(spec.id) ? 1.0 : 0.56)
     .clip(true)
     .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
     .onClick(() => this.onSelectMode(spec.id))
@@ -255,7 +321,7 @@ export struct ModeGridView {
           Text(spec.title)
             .fontSize(14.5)
             .fontWeight(FontWeight.Bold)
-            .fontColor(this.theme().text)
+            .fontColor(this.isModeAvailable(spec.id) ? this.theme().text : this.theme().text2)
           if (this.isModeRunning(spec.id)) {
             Row({ space: 4 }) {
               Row()
@@ -271,9 +337,17 @@ export struct ModeGridView {
             .padding({ left: 7, right: 7, top: 2, bottom: 2 })
             .borderRadius(999)
             .backgroundColor(this.theme().onlineSoft)
+          } else if (!this.isModeAvailable(spec.id)) {
+            Text(this.modeUnavailableTag(spec.id))
+              .fontSize(10)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(this.theme().unpaired)
+              .padding({ left: 7, right: 7, top: 2, bottom: 2 })
+              .borderRadius(999)
+              .backgroundColor(this.theme().unpairedSoft)
           }
         }
-        Text(spec.subtitle)
+        Text(this.modeSubtitle(spec))
           .fontSize(12)
           .fontColor(this.theme().text2)
       }
@@ -294,6 +368,7 @@ export struct ModeGridView {
       width: this.isModeRunning(spec.id) ? 2 : 1,
       color: this.isModeRunning(spec.id) ? this.theme().primary : this.theme().border
     })
+    .opacity(this.isModeAvailable(spec.id) ? 1.0 : 0.56)
     .alignItems(VerticalAlign.Center)
     .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.985 })
     .onClick(() => this.onSelectMode(spec.id))
@@ -313,7 +388,7 @@ export struct ModeGridView {
               .fontColor(this.theme().text)
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
-            Text(`${MODE_COVERS.length} 种模式`)
+            Text(`${this.visibleSpecs().length} 种模式`)
               .fontSize(11)
               .fontColor(this.theme().text2)
           }
@@ -345,15 +420,16 @@ export struct ModeGridView {
         Column({ space: 12 }) {
           if (this.listMode) {
             Column({ space: 10 }) {
-              ForEach(MODE_COVERS, (spec: ModeCoverSpec) => {
+              ForEach(this.visibleSpecs(), (spec: ModeCoverSpec) => {
                 this.modeListCard(spec)
-              }, (spec: ModeCoverSpec) => `list:${spec.id}:${this.isModeRunning(spec.id)}`)
+              }, (spec: ModeCoverSpec) =>
+                `list:${spec.id}:${this.isModeRunning(spec.id) ? 1 : 0}:${this.isModeAvailable(spec.id) ? 1 : 0}:${this.themeKey()}`)
             }
             .width('100%')
           } else {
             Column({ space: 12 }) {
               ForEach(
-                this.gridRows(),
+                this.gridRows(this.visibleSpecs()),
                 (row: Array<ModeCoverSpec>, rowIndex: number) => {
                   Row({ space: 12 }) {
                     ForEach(
@@ -364,14 +440,15 @@ export struct ModeGridView {
                         }
                         .layoutWeight(1)
                       },
-                      (spec: ModeCoverSpec) => `grid:${spec.id}:${this.isModeRunning(spec.id)}`
+                      (spec: ModeCoverSpec) =>
+                        `grid:${spec.id}:${this.isModeRunning(spec.id) ? 1 : 0}:${this.isModeAvailable(spec.id) ? 1 : 0}:${this.themeKey()}`
                     )
                   }
                   .width('100%')
                   .alignItems(VerticalAlign.Top)
                 },
-                (_row: Array<ModeCoverSpec>, rowIndex: number) =>
-                  `mode-grid-row-${this.compact ? '2' : '4'}-${rowIndex}`
+                (row: Array<ModeCoverSpec>, rowIndex: number) =>
+                  `mode-grid-row-${this.compact ? '2' : '4'}-${rowIndex}:${row.map((s: ModeCoverSpec) => `${s.id}:${this.isModeRunning(s.id) ? 1 : 0}:${this.isModeAvailable(s.id) ? 1 : 0}`).join('|')}:${this.themeKey()}`
               )
             }
             .width('100%')
