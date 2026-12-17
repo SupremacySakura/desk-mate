@@ -36,6 +36,8 @@ final class NativeBridge {
 
     static native String parseLanPairingUri(String uri);
 
+    static native String decodeQrLuma(byte[] yPlane, int width, int height, int rowStride);
+
     static native boolean isRunning(long handle);
 
     static native boolean reconnectSession(long handle);

@@ -88,6 +88,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private static final String KEY_MODES_GRID_LAYOUT = "deskMateModesGridLayout";
     private static final int REQ_POST_NOTIFICATIONS = 1001;
     private static final int REQ_RECORD_AUDIO = 1002;
+    private static final int REQ_CAMERA_QR = 1003;
 
     private static final long DISPLAY_STALL_TIMEOUT_MS = 4000L;
     private static final long DISPLAY_DISCONNECTED_TIMEOUT_MS = 2000L;
@@ -135,6 +136,14 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private PressureCurve.Config pressureCurveConfig = PressureCurve.createDefaultConfig();
     private final DiagnosticsSection diagnosticsSection = new DiagnosticsSection();
     private boolean diagnosticsCopiedFlag;
+    private HomeSection.PcCardItem diagnosticsInspectTarget;
+    private QrScannerView qrScannerView;
+    private boolean qrScannerOpen;
+    private boolean settingsResolutionExpanded;
+    private boolean settingsRefreshExpanded;
+    private boolean settingsDefaultConnectExpanded;
+    private boolean settingsDownloadGuideExpanded;
+    private boolean settingsPrivacyExpanded;
 
     private AccessoryLink accessoryLink;
     private LanNsdDiscovery lanNsdDiscovery;
@@ -776,6 +785,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 && settingsPressureCurveModal.getVisibility() == View.VISIBLE) {
             settingsPressureCurveModal.closeModal();
         }
+        closeQrScanner();
         super.onPause();
     }
 
@@ -841,6 +851,10 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     @Override
     @SuppressWarnings("deprecation")
     public void onBackPressed() {
+        if (qrScannerOpen) {
+            closeQrScanner();
+            return;
+        }
         if (settingsPressureCurveModal != null
                 && settingsPressureCurveModal.getVisibility() == View.VISIBLE) {
             settingsPressureCurveModal.closeModal();
@@ -1000,9 +1014,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private void handleRemoveRecentHostById(String id, String name) {
         StudioDialogs.showConfirmDialog(
             this, palette,
-            "移除历史设备",
-            "确定从最近连接列表中移除「" + name + "」吗？",
-            "删除", true, () -> {
+            "移除设备",
+            "确定从列表中移除「" + name + "」吗？",
+            "移除", true, () -> {
                 final List<UiModels.RecentHostRecord> current =
                     UiModels.parseRecentHostsJson(recentHostsJson);
                 recentHostsJson = UiModels.serializeRecentHosts(
@@ -2121,6 +2135,15 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         controlsExpanded = false;
         if (target == UiModels.Page.DIAGNOSTICS) {
             diagnosticsCopiedFlag = false;
+        } else {
+            diagnosticsInspectTarget = null;
+        }
+        if (target != UiModels.Page.SETTINGS && target != UiModels.Page.ABOUT) {
+            settingsResolutionExpanded = false;
+            settingsRefreshExpanded = false;
+            settingsDefaultConnectExpanded = false;
+            settingsDownloadGuideExpanded = false;
+            settingsPrivacyExpanded = false;
         }
         if (settingsPressureCurveModal != null
                 && settingsPressureCurveModal.getVisibility() == View.VISIBLE) {
@@ -2644,6 +2667,10 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 Math.max(dp(10f), vp.safeBottomPx + dp(8f)));
             updateDisplayGestureToastMargin(vp);
         }
+        if (qrScannerView != null) {
+            qrScannerView.applySafeInsets(
+                safeInsets.left, safeInsets.top, safeInsets.right, safeInsets.bottom);
+        }
     }
 
     private void updateKeyboardViewState() {
@@ -2704,9 +2731,16 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             + "|" + currentWorkMode + "|" + modesGridLayout
             + "|" + settingsCategory.name()
             + "|" + (expandedPhoneCategory != null ? expandedPhoneCategory.name() : "none")
+            + "|" + settingsResolutionExpanded + "|" + settingsRefreshExpanded
+            + "|" + settingsDefaultConnectExpanded + "|" + settingsDownloadGuideExpanded
+            + "|" + settingsPrivacyExpanded
+            + "|" + (codecChangedWhileConnected || refreshChangedWhileConnected
+                || resolutionChangedWhileConnected || safeAreaChangedWhileConnected
+                || orientationChangedWhileConnected)
+            + "|" + canvasGestureActivation + "|" + penFingerGestureString()
             + "|" + host.id + "|" + host.name + "|" + host.os
             + "|" + recentHostsJson.hashCode()
-            + "|" + lanScanning + "|" + lanFecMode
+            + "|" + lanScanning + "|" + lanFecMode + "|" + lanStatusNotice.hashCode()
             + "|" + mergedLanHosts.size()
             + "|" + isPhone;
         if (!structureKey.equals(lastStructureKey)) {
@@ -2816,7 +2850,10 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 new DiagnosticsSection.Callbacks() {
                     @Override public void onBack() { navigate(diagnosticsReturnPage); }
                     @Override public void onCopyDiagnostics() { copyDiagnosticSummary(); }
-                    @Override public void onRetryConnection() { triggerReconnect(); }
+                    @Override public void onRetryConnection() {
+                        diagnosticsInspectTarget = null;
+                        triggerReconnect();
+                    }
                 });
             scroll.addView(wrap, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
@@ -2835,12 +2872,25 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             final ThemeTokens.StabilityLevel level = ThemeTokens.gradeStability(
                 diag.connected, diag.streaming, "lan".equals(activeTransport),
                 diag.fps, diag.rttMs, diag.lanLossPct, diag.framesDropped, diag.lanUnrecoverable);
-            SettingsSection.updateDiagnosticsSummary(pageHost, palette, level, level.subtitle);
+            final String headline = "● " + level.title;
+            final String detail;
+            if (!diag.connected) {
+                detail = "尚未连接电脑";
+            } else {
+                final String ch = "lan".equals(activeTransport) ? "局域网高速直连" : "USB 有线直连";
+                final String fpsStr = diag.fps > 0 ? (" · " + diag.fps + " FPS") : "";
+                final String rttStr = diag.rttMs >= 0.0 ? String.format(Locale.US, " · %.1f ms", diag.rttMs) : "";
+                detail = ch + fpsStr + rttStr;
+            }
+            SettingsSection.updateDiagnosticsSummary(
+                pageHost, palette, level, headline, detail, diagnosticsCopiedFlag);
         }
     }
 
     private HomeSection.PcListState buildPcListState() {
         final HomeSection.PcListState state = new HomeSection.PcListState();
+        state.lanScanning = lanScanning;
+        state.lanStatusNotice = lanStatusNotice;
         final Set<String> seenKeys = new HashSet<>();
 
         // 1. Active connected host (USB or LAN)
@@ -2852,12 +2902,13 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             final double rtt = (isLan && engine != null && engine.lanRttMs >= 0.0)
                 ? engine.lanRttMs : linkRttMs;
             final String rttStr = rtt >= 0.0 ? String.format(Locale.US, " · %.1f ms", rtt) : "";
+            final String fpsStr = (frameReady && fps > 0) ? (" · " + fps + "Hz") : "";
             final String addrLine = isLan
-                ? ((lanTargetIp.isEmpty() ? "局域网直连" : lanTargetIp) + rttStr)
-                : ("USB 有线直连" + rttStr);
+                ? (!lanTargetIp.isEmpty() ? (lanTargetIp + ":" + lanTargetPort) : "局域网直连")
+                : "USB 直连通道";
             final String statusLine = frameReady
-                ? (fps > 0 ? ("画面就绪 · " + fps + " FPS") : "副屏已就绪")
-                : (lanConnecting ? "正在握手连接…" : "已连接 · 等待画面");
+                ? ("已就绪" + fpsStr + rttStr)
+                : (isLan ? "局域网已连接 · 协商中" : "USB 已连接 · 准备中");
             state.pcs.add(new HomeSection.PcCardItem(
                 host.id, host.name, host.os, isLan ? "lan" : "usb",
                 isLan ? lanTargetIp : "", isLan ? lanTargetPort : 0,
@@ -2871,12 +2922,12 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 && (isDisconnected() || link.state == AccessoryLink.State.ERROR)) {
             final UiModels.ResolvedUsbHostIdentity host = activeHostIdentity();
             final String statusLine = (link.state == AccessoryLink.State.ERROR)
-                ? "连接异常 · 点击重试"
-                : "已断开 · 点击重试";
+                ? "连接异常 · 点击重连"
+                : "已断开 · 点击重连";
             state.pcs.add(new HomeSection.PcCardItem(
                 host.id, host.name, host.os, "usb",
                 "", 0, "", false, true, false,
-                "USB 有线直连", statusLine, false));
+                "上次连接记录", statusLine, false));
             seenKeys.add(host.id.toLowerCase(Locale.US));
             seenKeys.add("name:" + host.name.toLowerCase(Locale.US));
         }
@@ -2892,11 +2943,16 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             }
             if (!ipKey.isEmpty()) seenKeys.add(ipKey);
             seenKeys.add(nameKey);
-            final String addrLine = !entry.ip.isEmpty()
-                ? (entry.ip + ":" + entry.port)
-                : "上次局域网配对";
+            final String addrLine;
+            if (!entry.ip.isEmpty()) {
+                addrLine = entry.ip + ":" + entry.port;
+            } else if (entry.fingerprint.length() > 10) {
+                addrLine = "指纹 " + entry.fingerprint.substring(0, 10);
+            } else {
+                addrLine = "已配对主机";
+            }
             final String statusLine = entry.online
-                ? (entry.trusted ? "在线 · 已信任" : "在线 · 待配对")
+                ? (entry.trusted ? "局域网在线 · 已配对" : "待配对 · 点击输入 6 位码")
                 : "离线";
             state.pcs.add(new HomeSection.PcCardItem(
                 !entry.fingerprint.isEmpty() ? ("lan:" + entry.fingerprint) : ("lan:" + entry.ip),
@@ -2925,11 +2981,13 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             seenKeys.add(r.id.toLowerCase(Locale.US));
             seenKeys.add(nameKey);
             final boolean isLan = r.id.startsWith("lan:");
+            final boolean usbDisconnectedHint = !isLan
+                && (isDisconnected() || link.state == AccessoryLink.State.ERROR);
             state.pcs.add(new HomeSection.PcCardItem(
                 r.id, r.name, r.os, isLan ? "lan" : "usb",
                 "", 0, "",
                 false, true, false,
-                r.metaText, "离线", true));
+                "上次连接记录", usbDisconnectedHint ? "已断开 · 点击重连" : "离线", true));
         }
 
         int online = 0;
@@ -2973,10 +3031,22 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         return s;
     }
 
+    private String penFingerGestureString() {
+        return penOnlyMode + "|" + canvasGesturesEnabled;
+    }
+
     private SettingsSection.State buildSettingsState() {
         final SettingsSection.State s = new SettingsSection.State();
         s.activeCategory = settingsCategory;
         s.expandedPhoneCategory = expandedPhoneCategory;
+        s.resolutionExpanded = settingsResolutionExpanded;
+        s.refreshExpanded = settingsRefreshExpanded;
+        s.defaultConnectExpanded = settingsDefaultConnectExpanded;
+        s.downloadGuideExpanded = settingsDownloadGuideExpanded;
+        s.privacyExpanded = settingsPrivacyExpanded;
+        s.pendingReconnect = codecChangedWhileConnected || refreshChangedWhileConnected
+            || resolutionChangedWhileConnected || safeAreaChangedWhileConnected
+            || orientationChangedWhileConnected;
         s.resolutionKey = preferredResolution;
         s.customWidth = customWidth;
         s.customHeight = customHeight;
@@ -2988,10 +3058,13 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         s.dynamicRange = dynamicRangeMode;
         s.supports10Bit = clientSupportsHevcMain10;
         s.supportsHdr10 = clientSupportsHdr10Display;
+        s.isConnected = isTransportConnected();
+        s.hostSupportsHdr10 = hostSupportsHdr10;
         s.safeAreaMode = safeAreaMode;
         s.orientationMode = displayOrientation;
         s.transitionMaskEnabled = transitionMaskEnabled;
         s.defaultConnectMode = defaultConnectMode;
+        s.lastWorkMode = lastWorkMode;
         s.lanFecLevel = lanFecMode;
         s.wiredFirst = wiredFirst;
         s.autoReconnect = autoReconnect;
@@ -3004,6 +3077,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         s.pressureCurveSummary = PressureCurve.modeLabel(pressureCurveConfig.mode);
         s.stylusOnly = penOnlyMode;
         s.penFingerGesture = canvasGesturesEnabled;
+        s.canvasGestureActivation = canvasGestureActivation;
         s.audioPlayback = audioPlayback;
         s.micNoiseSuppression = micNoiseSuppression;
         s.clipboardSync = clipboardSyncReceive;
@@ -3012,13 +3086,22 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         s.appearanceMode = StudioDrawables.loadAppearanceMode(this);
         s.showFpsBadge = showFps;
         s.reduceMotion = reduceMotion;
-        final DiagnosticsSection.Data diag = buildDiagnosticsData();
+        final DiagnosticsSection.Data diag = buildDiagnosticsDataForActive();
         final String activeTransport = ThemeTokens.resolveActiveTransport(
             diag.usbConnected, diag.lanActive);
         s.stabilityLevel = ThemeTokens.gradeStability(
             diag.connected, diag.streaming, "lan".equals(activeTransport),
             diag.fps, diag.rttMs, diag.lanLossPct, diag.framesDropped, diag.lanUnrecoverable);
-        s.stabilityDetail = s.stabilityLevel.subtitle;
+        s.stabilityHeadline = "● " + s.stabilityLevel.title;
+        if (!diag.connected) {
+            s.stabilityDetail = "尚未连接电脑";
+        } else {
+            final String ch = "lan".equals(activeTransport) ? "局域网高速直连" : "USB 有线直连";
+            final String fpsStr = diag.fps > 0 ? (" · " + diag.fps + " FPS") : "";
+            final String rttStr = diag.rttMs >= 0.0 ? String.format(Locale.US, " · %.1f ms", diag.rttMs) : "";
+            s.stabilityDetail = ch + fpsStr + rttStr;
+        }
+        s.copiedDiagnostics = diagnosticsCopiedFlag;
         s.versionName = appVersionName;
         s.versionCode = appVersionCode;
         s.packageName = appPackageName;
@@ -3027,13 +3110,41 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     }
 
     private DiagnosticsSection.Data buildDiagnosticsData() {
+        if (diagnosticsInspectTarget != null && !diagnosticsInspectTarget.activeSession) {
+            final DiagnosticsSection.Data d = new DiagnosticsSection.Data();
+            d.usbConnected = false;
+            d.lanActive = false;
+            d.connected = false;
+            d.streaming = false;
+            d.needsRetry = "usb".equals(diagnosticsInspectTarget.channel);
+            d.retryLabel = "usb".equals(diagnosticsInspectTarget.channel) ? "重新握手 USB 连接" : "重试连接";
+            d.hostName = diagnosticsInspectTarget.name;
+            d.resolution = "--";
+            d.codec = "--";
+            d.fps = 0;
+            d.rttMs = -1.0;
+            d.decodeMs = -1.0;
+            d.bitrateMbps = 0.0;
+            d.copied = diagnosticsCopiedFlag;
+            d.detailRows.add(new String[] { "目标主机", diagnosticsInspectTarget.name });
+            d.detailRows.add(new String[] { "通道类型", "lan".equals(diagnosticsInspectTarget.channel) ? "局域网" : "USB 直连" });
+            d.detailRows.add(new String[] { "状态", diagnosticsInspectTarget.statusLine });
+            if (!diagnosticsInspectTarget.addressLine.isEmpty()) {
+                d.detailRows.add(new String[] { "地址 / 摘要", diagnosticsInspectTarget.addressLine });
+            }
+            return d;
+        }
+        return buildDiagnosticsDataForActive();
+    }
+
+    private DiagnosticsSection.Data buildDiagnosticsDataForActive() {
         final DiagnosticsSection.Data d = new DiagnosticsSection.Data();
         d.usbConnected = (link.state == AccessoryLink.State.CONNECTED);
         d.lanActive = lanSessionActive;
         d.connected = d.usbConnected || d.lanActive;
         d.streaming = d.connected && engine != null && "streaming".equals(engine.session);
         d.needsRetry = !d.lanActive && (isDisconnected() || link.state == AccessoryLink.State.ERROR);
-        d.retryLabel = link.state == AccessoryLink.State.ERROR ? "重试连接" : "重新连接";
+        d.retryLabel = link.state == AccessoryLink.State.ERROR ? "重试连接" : "重新握手 USB 连接";
         d.hostName = d.connected ? activeHostIdentity().name : "未连接电脑";
         d.resolution = !activeResolution.isEmpty() ? activeResolution : "--";
         d.codec = !activeCodec.isEmpty()
@@ -3049,6 +3160,19 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         d.lanUnrecoverable = engine != null ? engine.lanUnrecoverable : 0L;
         d.framesDropped = engine != null ? (engine.framesDropped + engine.decoderDropped) : 0L;
         d.copied = diagnosticsCopiedFlag;
+        d.detailRows.add(new String[] { "传输通道", isLan ? "局域网 UDP+FEC" : (d.usbConnected ? "USB AOA" : "未连接") });
+        d.detailRows.add(new String[] { "主机名称", d.hostName });
+        d.detailRows.add(new String[] { "当前分辨率", d.resolution });
+        d.detailRows.add(new String[] { "视频编码", d.codec });
+        d.detailRows.add(new String[] { "实时帧率", d.fps > 0 ? (d.fps + " FPS") : "--" });
+        d.detailRows.add(new String[] { "往返延迟", d.rttMs >= 0.0 ? String.format(Locale.US, "%.1f ms", d.rttMs) : "--" });
+        d.detailRows.add(new String[] { "解码耗时", d.decodeMs >= 0.0 ? String.format(Locale.US, "%.1f ms", d.decodeMs) : "--" });
+        d.detailRows.add(new String[] { "实时码率", d.bitrateMbps > 0.05 ? String.format(Locale.US, "%.1f Mbps", d.bitrateMbps) : "--" });
+        d.detailRows.add(new String[] { "丢帧累计", String.valueOf(d.framesDropped) });
+        if (isLan) {
+            d.detailRows.add(new String[] { "FEC 恢复包", String.valueOf(d.lanFecRecovered) });
+            d.detailRows.add(new String[] { "不可恢复丢失", String.valueOf(d.lanUnrecoverable) });
+        }
         return d;
     }
 
@@ -3056,13 +3180,32 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         return new HomeSection.Callbacks() {
             @Override
             public void onOpenDiagnostics() {
+                diagnosticsInspectTarget = null;
                 diagnosticsReturnPage = page;
                 navigate(UiModels.Page.DIAGNOSTICS);
             }
 
             @Override
             public void onOpenLanManualConnect() {
-                showLanManualDialog();
+                showLanManualDialog("", LanClientPolicy.DEFAULT_TCP_PORT, "");
+            }
+
+            @Override
+            public void onOpenLanSheetForHost(HomeSection.PcCardItem pc) {
+                showLanManualDialog(
+                    pc.ip,
+                    pc.port > 0 ? pc.port : LanClientPolicy.DEFAULT_TCP_PORT,
+                    pc.name);
+            }
+
+            @Override
+            public void onScanLanQr() {
+                requestScanLanQr();
+            }
+
+            @Override
+            public void onReconnectUsb() {
+                triggerReconnect();
             }
 
             @Override
@@ -3153,6 +3296,15 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private void showPcOptionsDialog(HomeSection.PcCardItem pc) {
         final List<StudioDialogs.OptionItem> items = new ArrayList<>();
 
+        if ("lan".equals(pc.channel) && !pc.paired && !pc.ip.isEmpty()) {
+            items.add(new StudioDialogs.OptionItem("输入 6 位码配对", false,
+                () -> showLanManualDialog(pc.ip, pc.port, pc.name)));
+            items.add(new StudioDialogs.OptionItem("扫描二维码配对", false, this::requestScanLanQr));
+        }
+        if (pc.online && pc.paired) {
+            items.add(new StudioDialogs.OptionItem("选择工作模式", false,
+                () -> homeCallbacks().onOpenPcModes(pc)));
+        }
         if ("usb".equals(pc.channel) && !pc.activeSession) {
             final String retryLabel = (link.state == AccessoryLink.State.ERROR)
                 ? "重试连接"
@@ -3165,13 +3317,10 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 }
             }));
         }
-        if ("lan".equals(pc.channel) && !pc.ip.isEmpty()) {
-            items.add(new StudioDialogs.OptionItem("输入 6 位配对码", false,
-                () -> showLanPinDialog(pc.ip, pc.port, pc.name)));
-        }
         items.add(new StudioDialogs.OptionItem("粘贴配对链接", false, this::showLanQrUriDialog));
 
         items.add(new StudioDialogs.OptionItem("查看连接状态", false, () -> {
+            diagnosticsInspectTarget = pc;
             diagnosticsReturnPage = UiModels.Page.HOME;
             navigate(UiModels.Page.DIAGNOSTICS);
         }));
@@ -3180,11 +3329,11 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             items.add(new StudioDialogs.OptionItem("断开当前连接", true, this::handleDisconnectUsb));
         }
         if ("lan".equals(pc.channel) && !pc.fingerprint.isEmpty()) {
-            items.add(new StudioDialogs.OptionItem("忘记主机", true,
+            items.add(new StudioDialogs.OptionItem("忘记设备并移除", true,
                 () -> handleForgetLanHost(new LanClientPolicy.LanHostEntry(
                     pc.ip, pc.port, pc.name, pc.os, pc.fingerprint, pc.online, pc.paired, 0L))));
         } else if (pc.isRecentRecord) {
-            items.add(new StudioDialogs.OptionItem("移除历史记录", true,
+            items.add(new StudioDialogs.OptionItem("移除设备", true,
                 () -> handleRemoveRecentHostById(pc.id, pc.name)));
         }
 
@@ -3214,8 +3363,43 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 }
             }
 
+            @Override
+            public void onToggleResolutionExpanded() {
+                settingsResolutionExpanded = !settingsResolutionExpanded;
+                lastStructureKey = "";
+                renderAll();
+            }
+
+            @Override
+            public void onToggleRefreshExpanded() {
+                settingsRefreshExpanded = !settingsRefreshExpanded;
+                lastStructureKey = "";
+                renderAll();
+            }
+
+            @Override
+            public void onToggleDefaultConnectExpanded() {
+                settingsDefaultConnectExpanded = !settingsDefaultConnectExpanded;
+                lastStructureKey = "";
+                renderAll();
+            }
+
+            @Override
+            public void onToggleDownloadGuideExpanded() {
+                settingsDownloadGuideExpanded = !settingsDownloadGuideExpanded;
+                lastStructureKey = "";
+                renderAll();
+            }
+
+            @Override
+            public void onTogglePrivacyExpanded() {
+                settingsPrivacyExpanded = !settingsPrivacyExpanded;
+                lastStructureKey = "";
+                renderAll();
+            }
+
             @Override public void onSelectResolution(String key) { selectResolution(key); }
-            @Override public void onOpenCustomResolutionDialog() { showCustomResolutionDialog(); }
+            @Override public void onApplyCustomResolution(String w, String h) { applyCustomResolution(w, h); }
             @Override public void onSelectRefreshHz(int encodedHz) { selectRefreshHz(encodedHz); }
             @Override public void onSelectCodec(String codec) { selectCodec(codec); }
             @Override public void onSelectStreamQuality(int preset) { selectStreamQuality(preset); }
@@ -3304,6 +3488,16 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             @Override public void onTogglePenFingerGesture(boolean enabled) { setCanvasGesturesEnabled(enabled); }
 
             @Override
+            public void onSelectCanvasGestureActivation(String mode) {
+                canvasGestureActivation = CanvasGestureRecognizer.normalizeActivationMode(mode);
+                prefs.edit().putString(CanvasGestureRecognizer.STORAGE_KEY_ACTIVATION,
+                    canvasGestureActivation).apply();
+                syncDisplayGestureConfig();
+                lastStructureKey = "";
+                renderAll();
+            }
+
+            @Override
             public void onToggleAudioPlayback(boolean enabled) {
                 audioPlayback = enabled;
                 prefs.edit().putBoolean(KEY_AUDIO_PLAYBACK, enabled).apply();
@@ -3344,8 +3538,16 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             }
 
             @Override
-            public void onOpenCustomAccentDialog() {
-                showCustomAccentDialog();
+            public void onApplyCustomAccentHex(String hex) {
+                final int parsed = ThemeTokens.parseHexRgb(hex);
+                if (parsed == 0) {
+                    showToast("请输入有效的 6 位十六进制色值，如 #F5B82E");
+                    return;
+                }
+                final String formatted = ThemeTokens.formatHexRgb(parsed);
+                StudioDrawables.saveAccentPreset(
+                    MainActivity.this, ThemeTokens.ACCENT_CUSTOM, formatted);
+                refreshThemePalette();
             }
 
             @Override
@@ -3374,8 +3576,14 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
 
             @Override
             public void onOpenDiagnosticsPage() {
+                diagnosticsInspectTarget = null;
                 diagnosticsReturnPage = UiModels.Page.SETTINGS;
                 navigate(UiModels.Page.DIAGNOSTICS);
+            }
+
+            @Override
+            public void onReconnectSession() {
+                triggerReconnect();
             }
         };
     }
@@ -4124,6 +4332,15 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                     updateDisplayHudState();
                 }
             }
+        } else if (requestCode == REQ_CAMERA_QR) {
+            final boolean granted = grantResults != null && grantResults.length > 0
+                && grantResults[0] == PackageManager.PERMISSION_GRANTED;
+            if (granted) {
+                openQrScanner();
+            } else {
+                showToast("未授予相机权限，可改用粘贴配对链接");
+                showLanQrUriDialog();
+            }
         }
     }
 
@@ -4526,10 +4743,21 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         }
         StudioDialogs.showConfirmDialog(
             this, palette,
-            "遗忘已信任电脑",
+            "忘记设备并移除",
             "确定移除「" + host.hostName + "」的局域网信任记录吗？下次连接需重新配对。",
             "移除", true, () -> {
                 NativeBridge.forgetLanHost(lanTrustStorePath(), host.fingerprint);
+                for (int i = lanTrustedHosts.size() - 1; i >= 0; i--) {
+                    if (host.fingerprint.equals(lanTrustedHosts.get(i).fingerprint)) {
+                        lanTrustedHosts.remove(i);
+                    }
+                }
+                final List<UiModels.RecentHostRecord> current =
+                    UiModels.parseRecentHostsJson(recentHostsJson);
+                recentHostsJson = UiModels.serializeRecentHosts(
+                    UiModels.removeRecentHost(current, "lan:" + host.fingerprint));
+                prefs.edit().putString(KEY_RECENT_HOSTS, recentHostsJson).apply();
+                rebuildMergedLanHosts();
                 refreshLanHosts();
                 showToast("已遗忘「" + host.hostName + "」");
             });
@@ -4545,35 +4773,83 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         });
     }
 
-    private void showLanManualDialog() {
-        StudioDialogs.showLanManualDialog(this, palette, (addressText, pinText) -> {
-            final String trimmed = addressText != null ? addressText.trim() : "";
-            String ip = trimmed;
-            int port = LanClientPolicy.DEFAULT_TCP_PORT;
-            final int colonIdx = trimmed.lastIndexOf(':');
-            if (colonIdx > 0 && colonIdx < trimmed.length() - 1) {
-                final String maybeHost = trimmed.substring(0, colonIdx).trim();
-                final String maybePort = trimmed.substring(colonIdx + 1).trim();
-                try {
-                    final int parsedPort = Integer.parseInt(maybePort);
-                    if (parsedPort > 0 && parsedPort <= 65535) {
-                        ip = maybeHost;
-                        port = parsedPort;
-                    }
-                } catch (NumberFormatException ignored) {
+    private void showLanManualDialog(String prefillIp, int prefillPort, String prefillTitle) {
+        StudioDialogs.showLanManualDialog(
+            this, palette, prefillIp, prefillPort, prefillTitle,
+            (ipText, portVal, pinText) -> {
+                final String ip = ipText != null ? ipText.trim() : "";
+                final int port = (portVal > 0 && portVal <= 65535)
+                    ? portVal : LanClientPolicy.DEFAULT_TCP_PORT;
+                final String pin = pinText != null ? pinText.trim() : "";
+                if (!LanClientPolicy.isPrivateLanAddress(ip, false)) {
+                    showToast("仅允许输入局域网私网 IP 地址");
+                    return;
                 }
+                if (!pin.isEmpty() && !LanClientPolicy.isValidPin(pin)) {
+                    showToast("配对码须为 6 位数字");
+                    return;
+                }
+                final String displayHost = (prefillTitle != null && !prefillTitle.trim().isEmpty())
+                    ? prefillTitle.trim() : ip;
+                startLanConnection(ip, port, pin, "", "", displayHost);
+            },
+            this::requestScanLanQr);
+    }
+
+    private void requestScanLanQr() {
+        if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+            openQrScanner();
+        } else {
+            requestPermissions(new String[] { Manifest.permission.CAMERA }, REQ_CAMERA_QR);
+        }
+    }
+
+    private void openQrScanner() {
+        if (isFinishing() || isDestroyed() || !(rootView instanceof ViewGroup)) {
+            return;
+        }
+        closeQrScanner();
+        qrScannerView = new QrScannerView(this, palette, new QrScannerView.Callbacks() {
+            @Override
+            public void onClose() {
+                closeQrScanner();
             }
-            final String pin = pinText != null ? pinText.trim() : "";
-            if (!LanClientPolicy.isPrivateLanAddress(ip, false)) {
-                showToast("仅允许输入局域网私网 IP 地址");
-                return;
+
+            @Override
+            public void onSwitchToPasteUri() {
+                closeQrScanner();
+                showLanQrUriDialog();
             }
-            if (!pin.isEmpty() && !LanClientPolicy.isValidPin(pin)) {
-                showToast("配对码须为 6 位数字");
-                return;
+
+            @Override
+            public void onQrUriScanned(String rawUri, LanClientPolicy.ParsedPairingUri parsed) {
+                closeQrScanner();
+                if (parsed == null || !parsed.valid) {
+                    showToast(parsed != null && !parsed.error.isEmpty()
+                        ? parsed.error
+                        : "请扫描桌伴电脑端显示的配对二维码");
+                    return;
+                }
+                startLanConnection(parsed.ip, parsed.port, "", rawUri, parsed.fingerprint, parsed.hostName);
             }
-            startLanConnection(ip, port, pin, "", "", ip);
-        }, this::showLanQrUriDialog);
+        });
+        qrScannerView.applySafeInsets(
+            safeInsets.left, safeInsets.top, safeInsets.right, safeInsets.bottom);
+        ((ViewGroup) rootView).addView(qrScannerView, new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        qrScannerOpen = true;
+        qrScannerView.start();
+    }
+
+    private void closeQrScanner() {
+        qrScannerOpen = false;
+        if (qrScannerView != null) {
+            qrScannerView.close();
+            if (qrScannerView.getParent() instanceof ViewGroup) {
+                ((ViewGroup) qrScannerView.getParent()).removeView(qrScannerView);
+            }
+            qrScannerView = null;
+        }
     }
 
     private void showLanQrUriDialog() {
@@ -4592,6 +4868,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         handler.removeCallbacks(refreshTick);
         handler.removeCallbacks(retryAccessory);
         handler.removeCallbacks(autoRotateReconnect);
+        closeQrScanner();
         if (lanNsdDiscovery != null) {
             lanNsdDiscovery.stop();
             lanNsdDiscovery = null;

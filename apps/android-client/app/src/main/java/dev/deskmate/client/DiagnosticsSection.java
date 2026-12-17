@@ -3,6 +3,7 @@ package dev.deskmate.client;
 import android.app.Activity;
 import android.graphics.Color;
 import android.graphics.Typeface;
+import android.text.TextUtils;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
@@ -12,12 +13,18 @@ import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+
 /**
- * Consumer-layered Connection Status & Diagnostics page aligned with
- * DeskMate v2.0.0 Oink Moonlight V+ design:
- *  - Stability conclusion card (连接非常稳定 / 连接良好 / 存在波动 / 等待连接)
- *  - 4 consumer metric cards (连接方式 / 画面流畅度 / 操作延迟 / 传输稳定度)
- *  - Primary button to copy full engineering diagnostics log (no raw log wall).
+ * Consumer-layered Connection Status & Diagnostics page aligned 1:1 with
+ * HarmonyOS DiagnosticsView.ets:
+ *  - Health conclusion card with inline "复制完整诊断信息" capsule (inv/onInv)
+ *  - 2x2 consumer metric cards (连接方式 / 画面流畅度 / 操作延迟 / 传输稳定度)
+ *  - Conditional USB reconnect button when disconnected
+ *  - Collapsible "展开底层专业日志" engineering details card
+ *  - Strict per-device inspection when opened via Home card long-press
  */
 final class DiagnosticsSection {
     interface Callbacks {
@@ -32,7 +39,7 @@ final class DiagnosticsSection {
         boolean usbConnected;
         boolean lanActive;
         boolean needsRetry;
-        String retryLabel = "重试连接";
+        String retryLabel = "重新握手 USB 连接";
         String hostName = "未连接电脑";
         String resolution = "--";
         String codec = "--";
@@ -45,20 +52,22 @@ final class DiagnosticsSection {
         long lanUnrecoverable;
         long framesDropped;
         boolean copied;
+        final List<String[]> detailRows = new ArrayList<>();
     }
 
     private TextView heroDotTitle;
     private TextView heroSubtitle;
-    private View heroDot;
-    private LinearLayout heroCard;
-
     private final TextView[] cardValues = new TextView[4];
-    private final TextView[] cardSubs = new TextView[4];
     private TextView copyBtnText;
     private View retryBtn;
     private TextView retryBtnText;
+    private LinearLayout techRowsContainer;
+    private TextView techToggleTitle;
+    private ImageView techToggleChevron;
+    private boolean techExpanded;
 
     private StudioDrawables.Palette palette;
+    private boolean wideLayout;
 
     void build(Activity activity,
                StudioDrawables.Palette palette,
@@ -67,49 +76,62 @@ final class DiagnosticsSection {
                Data initial,
                Callbacks cb) {
         this.palette = palette;
+        this.wideLayout = wide;
+        this.techExpanded = false;
 
         final LinearLayout root = new LinearLayout(activity);
         root.setOrientation(LinearLayout.VERTICAL);
-        final int padH = UiModels.dp(activity, wide ? 24f : 16f);
-        root.setPadding(padH, UiModels.dp(activity, 12f), padH, UiModels.dp(activity, 28f));
+        final int padH = UiModels.dp(activity, 18f);
+        root.setPadding(padH, UiModels.dp(activity, 14f), padH, UiModels.dp(activity, 24f));
 
-        // Moonlight V+ Subpage Topbar: <- + title/subtitle
-        root.addView(buildTopBar(activity, palette, cb), UiModels.bottomMarginLp(activity, 16f));
+        // Top Bar
+        root.addView(buildTopBar(activity, palette, cb), UiModels.bottomMarginLp(activity, 12f));
 
-        // 1. Consumer stability conclusion card
-        heroCard = new LinearLayout(activity);
-        heroCard.setOrientation(LinearLayout.VERTICAL);
+        // 1. Health Conclusion Card (title + subtitle on left, capsule on right)
+        final LinearLayout heroCard = new LinearLayout(activity);
+        heroCard.setOrientation(LinearLayout.HORIZONTAL);
+        heroCard.setGravity(Gravity.CENTER_VERTICAL);
         heroCard.setPadding(
-            UiModels.dp(activity, 18f), UiModels.dp(activity, 18f),
-            UiModels.dp(activity, 18f), UiModels.dp(activity, 18f));
+            UiModels.dp(activity, 16f), UiModels.dp(activity, 16f),
+            UiModels.dp(activity, 16f), UiModels.dp(activity, 16f));
         heroCard.setBackground(StudioDrawables.card(
-            activity, palette.surface, palette.hairline, 18f, 0.8f));
+            activity, palette.surface, palette.hairline, 16f, 0.8f));
 
-        final LinearLayout heroTitleRow = new LinearLayout(activity);
-        heroTitleRow.setOrientation(LinearLayout.HORIZONTAL);
-        heroTitleRow.setGravity(Gravity.CENTER_VERTICAL);
-
-        heroDot = new View(activity);
-        final LinearLayout.LayoutParams dotLp = new LinearLayout.LayoutParams(
-            UiModels.dp(activity, 10f), UiModels.dp(activity, 10f));
-        dotLp.rightMargin = UiModels.dp(activity, 10f);
-        heroTitleRow.addView(heroDot, dotLp);
+        final LinearLayout heroCol = new LinearLayout(activity);
+        heroCol.setOrientation(LinearLayout.VERTICAL);
 
         heroDotTitle = new TextView(activity);
-        heroDotTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f);
+        heroDotTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16.5f);
         heroDotTitle.setTypeface(Typeface.DEFAULT_BOLD);
-        heroDotTitle.setTextColor(palette.ink);
-        heroTitleRow.addView(heroDotTitle, new LinearLayout.LayoutParams(
-            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        heroCard.addView(heroTitleRow, UiModels.bottomMarginLp(activity, 6f));
+        heroCol.addView(heroDotTitle, UiModels.bottomMarginLp(activity, 4f));
 
         heroSubtitle = new TextView(activity);
-        heroSubtitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+        heroSubtitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
         heroSubtitle.setTextColor(palette.inkSecondary);
         heroSubtitle.setLineSpacing(UiModels.dp(activity, 2f), 1f);
-        heroCard.addView(heroSubtitle);
+        heroCol.addView(heroSubtitle);
 
-        root.addView(heroCard, UiModels.bottomMarginLp(activity, 14f));
+        final LinearLayout.LayoutParams hcLp = new LinearLayout.LayoutParams(
+            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        hcLp.rightMargin = UiModels.dp(activity, 12f);
+        heroCard.addView(heroCol, hcLp);
+
+        copyBtnText = new TextView(activity);
+        copyBtnText.setText("复制完整诊断信息");
+        copyBtnText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        copyBtnText.setTypeface(Typeface.DEFAULT_BOLD);
+        copyBtnText.setTextColor(palette.onInv);
+        copyBtnText.setGravity(Gravity.CENTER);
+        copyBtnText.setPadding(
+            UiModels.dp(activity, 14f), 0,
+            UiModels.dp(activity, 14f), 0);
+        copyBtnText.setBackground(StudioDrawables.primaryButton(activity, palette));
+        UiModels.attachPressScale(copyBtnText);
+        copyBtnText.setOnClickListener(v -> cb.onCopyDiagnostics());
+        heroCard.addView(copyBtnText, new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, UiModels.dp(activity, 36f)));
+
+        root.addView(heroCard, UiModels.bottomMarginLp(activity, 12f));
 
         // 2. 4 Consumer metric cards (2x2 grid)
         final String[] titles = { "连接方式", "画面流畅度", "操作延迟", "传输稳定度" };
@@ -121,33 +143,26 @@ final class DiagnosticsSection {
                 final LinearLayout tile = new LinearLayout(activity);
                 tile.setOrientation(LinearLayout.VERTICAL);
                 tile.setPadding(
-                    UiModels.dp(activity, 16f), UiModels.dp(activity, 14f),
-                    UiModels.dp(activity, 16f), UiModels.dp(activity, 14f));
+                    UiModels.dp(activity, 16f), UiModels.dp(activity, 16f),
+                    UiModels.dp(activity, 16f), UiModels.dp(activity, 16f));
                 tile.setBackground(StudioDrawables.card(
                     activity, palette.surface, palette.hairline, 16f, 0.8f));
 
                 final TextView lbl = new TextView(activity);
                 lbl.setText(titles[idx]);
-                lbl.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
-                lbl.setTextColor(palette.inkMuted);
+                lbl.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+                lbl.setTextColor(palette.inkSecondary);
                 tile.addView(lbl, UiModels.bottomMarginLp(activity, 6f));
 
                 final TextView val = new TextView(activity);
-                val.setTextSize(TypedValue.COMPLEX_UNIT_SP, wide ? 16.5f : 15f);
+                val.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f);
                 val.setTypeface(Typeface.DEFAULT_BOLD);
                 val.setTextColor(palette.ink);
                 val.setFontFeatureSettings("tnum");
                 val.setSingleLine(true);
-                tile.addView(val, UiModels.bottomMarginLp(activity, 4f));
+                val.setEllipsize(TextUtils.TruncateAt.END);
+                tile.addView(val);
                 cardValues[idx] = val;
-
-                final TextView sub = new TextView(activity);
-                sub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
-                sub.setTextColor(palette.inkSecondary);
-                sub.setFontFeatureSettings("tnum");
-                sub.setSingleLine(true);
-                tile.addView(sub);
-                cardSubs[idx] = sub;
 
                 final LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                     0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
@@ -156,78 +171,74 @@ final class DiagnosticsSection {
                 }
                 row.addView(tile, lp);
             }
-            root.addView(row, UiModels.bottomMarginLp(activity, rowIdx == 0 ? 10f : 18f));
+            root.addView(row, UiModels.bottomMarginLp(activity, 10f));
         }
 
-        // 3. Action bar: Primary "复制完整诊断信息" + conditional Retry
-        final LinearLayout actions = new LinearLayout(activity);
-        actions.setOrientation(LinearLayout.HORIZONTAL);
-        actions.setGravity(Gravity.CENTER_VERTICAL);
-
-        final LinearLayout copyBtn = new LinearLayout(activity);
-        copyBtn.setOrientation(LinearLayout.HORIZONTAL);
-        copyBtn.setGravity(Gravity.CENTER);
-        copyBtn.setClickable(true);
-        copyBtn.setFocusable(true);
-        copyBtn.setPadding(
-            UiModels.dp(activity, 20f), 0,
-            UiModels.dp(activity, 20f), 0);
-        copyBtn.setBackground(StudioDrawables.primaryButton(activity, palette));
-        final ImageView copyIcon = UiIcons.glyphImage(
-            activity, VectorGlyphDrawable.Glyph.COPY, palette.onInv, 16f);
-        final LinearLayout.LayoutParams iconLp = new LinearLayout.LayoutParams(
-            UiModels.dp(activity, 16f), UiModels.dp(activity, 16f));
-        iconLp.rightMargin = UiModels.dp(activity, 8f);
-        copyBtn.addView(copyIcon, iconLp);
-
-        copyBtnText = new TextView(activity);
-        copyBtnText.setText("复制完整诊断信息");
-        copyBtnText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
-        copyBtnText.setTypeface(Typeface.DEFAULT_BOLD);
-        copyBtnText.setTextColor(palette.onInv);
-        copyBtn.addView(copyBtnText);
-        UiModels.attachPressScale(copyBtn);
-        copyBtn.setOnClickListener(v -> cb.onCopyDiagnostics());
-
-        final LinearLayout.LayoutParams copyLp = new LinearLayout.LayoutParams(
-            0, UiModels.dp(activity, 46f), 1f);
-        actions.addView(copyBtn, copyLp);
-
-        final LinearLayout retryWrap = new LinearLayout(activity);
-        retryWrap.setOrientation(LinearLayout.HORIZONTAL);
-        retryWrap.setGravity(Gravity.CENTER);
-        retryWrap.setClickable(true);
-        retryWrap.setFocusable(true);
-        retryWrap.setPadding(
-            UiModels.dp(activity, 18f), 0,
-            UiModels.dp(activity, 18f), 0);
-        retryWrap.setBackground(StudioDrawables.pill(
-            activity, palette.surface, palette.hairline, 0.8f));
-        retryBtnText = new TextView(activity);
-        retryBtnText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
-        retryBtnText.setTypeface(Typeface.DEFAULT_BOLD);
-        retryBtnText.setTextColor(palette.ink);
-        retryWrap.addView(retryBtnText);
-        UiModels.attachPressScale(retryWrap);
-        retryWrap.setOnClickListener(v -> cb.onRetryConnection());
+        // 3. Conditional reconnect action
+        final TextView retry = new TextView(activity);
+        retry.setText("重新握手 USB 连接");
+        retry.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+        retry.setTypeface(Typeface.DEFAULT_BOLD);
+        retry.setTextColor(palette.accentDeep);
+        retry.setGravity(Gravity.CENTER);
+        retry.setBackground(StudioDrawables.card(
+            activity, palette.accentSoft, Color.TRANSPARENT, 12f, 0f));
+        UiModels.attachPressScale(retry);
+        retry.setOnClickListener(v -> cb.onRetryConnection());
+        retryBtn = retry;
+        retryBtnText = retry;
         final LinearLayout.LayoutParams retryLp = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, UiModels.dp(activity, 46f));
-        retryLp.leftMargin = UiModels.dp(activity, 10f);
-        actions.addView(retryWrap, retryLp);
-        retryBtn = retryWrap;
+            ViewGroup.LayoutParams.MATCH_PARENT, UiModels.dp(activity, 42f));
+        retryLp.bottomMargin = UiModels.dp(activity, 12f);
+        root.addView(retry, retryLp);
 
-        root.addView(actions, UiModels.bottomMarginLp(activity, 10f));
+        // 4. Collapsible Engineering Details (collapsed by default)
+        final LinearLayout techCard = new LinearLayout(activity);
+        techCard.setOrientation(LinearLayout.VERTICAL);
+        techCard.setBackground(StudioDrawables.card(
+            activity, palette.surface, palette.hairline, 18f, 0.8f));
 
-        final TextView hint = new TextView(activity);
-        hint.setText("复制内容包含通道、编码、帧率与延迟详情，仅保存在本地剪贴板。");
-        hint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
-        hint.setTextColor(palette.inkMuted);
-        hint.setGravity(Gravity.CENTER_HORIZONTAL);
-        root.addView(hint);
+        final LinearLayout techHdr = new LinearLayout(activity);
+        techHdr.setOrientation(LinearLayout.HORIZONTAL);
+        techHdr.setGravity(Gravity.CENTER_VERTICAL);
+        techHdr.setClickable(true);
+        techHdr.setFocusable(true);
+        techHdr.setPadding(
+            UiModels.dp(activity, 16f), UiModels.dp(activity, 13f),
+            UiModels.dp(activity, 16f), UiModels.dp(activity, 13f));
+
+        techToggleTitle = new TextView(activity);
+        techToggleTitle.setText("展开底层专业日志");
+        techToggleTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+        techToggleTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        techToggleTitle.setTextColor(palette.inkSecondary);
+        techHdr.addView(techToggleTitle, new LinearLayout.LayoutParams(
+            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        techToggleChevron = UiIcons.glyphImage(
+            activity, VectorGlyphDrawable.Glyph.CHEVRON_DOWN, palette.inkMuted, 16f);
+        techHdr.addView(techToggleChevron, new LinearLayout.LayoutParams(
+            UiModels.dp(activity, 16f), UiModels.dp(activity, 16f)));
+
+        techRowsContainer = new LinearLayout(activity);
+        techRowsContainer.setOrientation(LinearLayout.VERTICAL);
+        techRowsContainer.setVisibility(View.GONE);
+        techRowsContainer.setPadding(0, 0, 0, UiModels.dp(activity, 6f));
+
+        techHdr.setOnClickListener(v -> {
+            techExpanded = !techExpanded;
+            techToggleTitle.setText(techExpanded ? "收起底层专业日志" : "展开底层专业日志");
+            UiModels.animateChevron(techToggleChevron, techExpanded, 180f);
+            techRowsContainer.setVisibility(techExpanded ? View.VISIBLE : View.GONE);
+        });
+
+        techCard.addView(techHdr);
+        techCard.addView(techRowsContainer);
+        root.addView(techCard);
 
         parent.addView(root, new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        UiModels.clampMaxWidth(activity, root, 760);
+        UiModels.clampMaxWidth(activity, root, 820);
 
         update(activity, initial);
     }
@@ -245,33 +256,22 @@ final class DiagnosticsSection {
         backBtn.setBackground(StudioDrawables.circleButton(
             activity, palette.surface, palette.hairline, 0.8f));
         final ImageView backIcon = UiIcons.glyphImage(
-            activity, VectorGlyphDrawable.Glyph.BACK, palette.ink, 18f);
-        final int gPx = UiModels.dp(activity, 18f);
+            activity, VectorGlyphDrawable.Glyph.BACK, palette.ink, 16f);
+        final int gPx = UiModels.dp(activity, 16f);
         backBtn.addView(backIcon, new FrameLayout.LayoutParams(gPx, gPx, Gravity.CENTER));
         UiModels.attachPressScale(backBtn);
         backBtn.setOnClickListener(v -> cb.onBack());
         final LinearLayout.LayoutParams backLp = new LinearLayout.LayoutParams(
             UiModels.dp(activity, 36f), UiModels.dp(activity, 36f));
-        backLp.rightMargin = UiModels.dp(activity, 12f);
+        backLp.rightMargin = UiModels.dp(activity, 10f);
         bar.addView(backBtn, backLp);
 
-        final LinearLayout titleCol = new LinearLayout(activity);
-        titleCol.setOrientation(LinearLayout.VERTICAL);
         final TextView title = new TextView(activity);
         title.setText("连接状态");
-        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f);
+        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         title.setTextColor(palette.ink);
-        titleCol.addView(title);
-
-        final TextView sub = new TextView(activity);
-        sub.setText("实时通道与画质健康");
-        sub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
-        sub.setTextColor(palette.inkMuted);
-        titleCol.addView(sub);
-
-        bar.addView(titleCol, new LinearLayout.LayoutParams(
-            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        bar.addView(title);
         return bar;
     }
 
@@ -279,10 +279,11 @@ final class DiagnosticsSection {
         if (heroDotTitle == null || palette == null || data == null) {
             return;
         }
-        final String activeTransport = ThemeTokens.resolveActiveTransport(
-            data.usbConnected, data.lanActive);
+        final String activeTransport = data.connected
+            ? ThemeTokens.resolveActiveTransport(data.usbConnected, data.lanActive)
+            : "none";
         final boolean isLan = "lan".equals(activeTransport);
-        final boolean effectiveConnected = data.connected || !"none".equals(activeTransport);
+        final boolean effectiveConnected = data.connected && !"none".equals(activeTransport);
 
         final ThemeTokens.StabilityLevel level = ThemeTokens.gradeStability(
             effectiveConnected,
@@ -294,58 +295,107 @@ final class DiagnosticsSection {
             data.framesDropped,
             data.lanUnrecoverable);
 
-        final int dotColor;
-        if (level == ThemeTokens.StabilityLevel.EXCELLENT || level == ThemeTokens.StabilityLevel.GOOD) {
-            dotColor = palette.online;
+        final int headlineColor;
+        if (!effectiveConnected) {
+            headlineColor = palette.inkSecondary;
         } else if (level == ThemeTokens.StabilityLevel.FLUCTUATING) {
-            dotColor = palette.warning;
+            headlineColor = palette.warning;
         } else {
-            dotColor = palette.offline;
+            headlineColor = palette.onlineText;
         }
-        heroDot.setBackground(StudioDrawables.circleDot(dotColor));
-        UiModels.setTextIfChanged(heroDotTitle, level.title);
-        UiModels.setTextIfChanged(heroSubtitle, level.subtitle);
+        UiModels.setTextIfChanged(heroDotTitle, "● " + level.title);
+        heroDotTitle.setTextColor(headlineColor);
+
+        final String subtitleText;
+        if (!effectiveConnected) {
+            final boolean hasSpecificHost = !TextUtils.isEmpty(data.hostName)
+                && !"未连接电脑".equals(data.hostName);
+            subtitleText = hasSpecificHost
+                ? (data.hostName + " 当前未连接，点击下方重连或在首页选择配对")
+                : "请使用 USB 数据线直连，或在首页通过局域网配对电脑";
+        } else {
+            final String ch = isLan ? "局域网高速直连" : "USB 有线直连";
+            subtitleText = (data.streaming && data.fps > 0)
+                ? (ch + " · " + data.fps + " FPS 流畅运行")
+                : (ch + " · 正在同步画面参数");
+        }
+        UiModels.setTextIfChanged(heroSubtitle, subtitleText);
 
         // Card 1: 连接方式
         UiModels.setTextIfChanged(cardValues[0], ThemeTokens.consumerTransportLabel(activeTransport));
-        final String transportSub = effectiveConnected
-            ? (data.hostName + (isLan ? " · UDP+FEC" : " · AOA"))
-            : "插线或局域网配对";
-        UiModels.setTextIfChanged(cardSubs[0], transportSub);
 
         // Card 2: 画面流畅度
-        UiModels.setTextIfChanged(
-            cardValues[1], ThemeTokens.consumerFluencyLabel(effectiveConnected, data.streaming, data.fps));
-        final String resSub = (data.resolution != null && !data.resolution.isEmpty() && !"--".equals(data.resolution))
-            ? (data.resolution + (data.codec != null && !data.codec.isEmpty() && !"--".equals(data.codec)
-                ? (" · " + data.codec) : ""))
-            : "等待画面同步";
-        UiModels.setTextIfChanged(cardSubs[1], resSub);
+        final String fpsText = (effectiveConnected && data.streaming && data.fps > 0)
+            ? (data.fps + " FPS")
+            : "--";
+        UiModels.setTextIfChanged(cardValues[1], fpsText);
 
         // Card 3: 操作延迟
-        UiModels.setTextIfChanged(
-            cardValues[2], ThemeTokens.consumerLatencyLabel(effectiveConnected, data.rttMs));
-        final String decSub = data.decodeMs >= 0.0
-            ? String.format(java.util.Locale.US, "解码 %.1f ms", data.decodeMs)
-            : "硬件加速解码";
-        UiModels.setTextIfChanged(cardSubs[2], decSub);
+        final String rttText = (effectiveConnected && data.rttMs >= 0.0)
+            ? String.format(Locale.US, "%.1f ms", data.rttMs)
+            : "--";
+        UiModels.setTextIfChanged(cardValues[2], rttText);
 
         // Card 4: 传输稳定度
-        UiModels.setTextIfChanged(
-            cardValues[3],
-            ThemeTokens.consumerStabilityMetricLabel(
-                effectiveConnected, isLan, data.lanLossPct, data.lanFecRecovered));
-        final String rateSub = data.bitrateMbps > 0.05
-            ? String.format(java.util.Locale.US, "实时码率 %.1f Mbps", data.bitrateMbps)
-            : (isLan ? "局域网智能纠错" : "本地直连无公网");
-        UiModels.setTextIfChanged(cardSubs[3], rateSub);
+        final String stabText;
+        boolean highlightGreen = false;
+        if (!effectiveConnected) {
+            stabText = "--";
+        } else {
+            final double loss = isLan ? data.lanLossPct : 0.0;
+            final int stab = Math.max(0, Math.min(100, (int) Math.round(100.0 - loss)));
+            stabText = stab + "%";
+            highlightGreen = stab >= 95;
+        }
+        UiModels.setTextIfChanged(cardValues[3], stabText);
+        cardValues[3].setTextColor(highlightGreen ? palette.onlineText : palette.ink);
 
-        UiModels.setTextIfChanged(copyBtnText, data.copied ? "已复制诊断信息" : "复制完整诊断信息");
+        UiModels.setTextIfChanged(copyBtnText, data.copied ? "已复制诊断" : "复制完整诊断信息");
 
-        final boolean showRetry = data.needsRetry && !data.lanActive;
+        final boolean showRetry = !effectiveConnected && data.needsRetry && !isLan;
         retryBtn.setVisibility(showRetry ? View.VISIBLE : View.GONE);
         if (showRetry) {
             UiModels.setTextIfChanged(retryBtnText, data.retryLabel);
+        }
+
+        // Populate technical rows when expanded or freshly built
+        if (techRowsContainer != null && (techExpanded || techRowsContainer.getChildCount() == 0)) {
+            techRowsContainer.removeAllViews();
+            final boolean compact = !wideLayout;
+            for (int i = 0; i < data.detailRows.size(); i++) {
+                final String[] kv = data.detailRows.get(i);
+                final View div = UiModels.makeHairlineDivider(activity, palette.softHairline, 0.8f);
+                final LinearLayout.LayoutParams dLp = (LinearLayout.LayoutParams) div.getLayoutParams();
+                dLp.leftMargin = UiModels.dp(activity, 16f);
+                dLp.rightMargin = UiModels.dp(activity, 16f);
+                techRowsContainer.addView(div);
+
+                final LinearLayout kvRow = new LinearLayout(activity);
+                kvRow.setOrientation(LinearLayout.HORIZONTAL);
+                kvRow.setGravity(Gravity.TOP);
+                kvRow.setPadding(
+                    UiModels.dp(activity, 16f), UiModels.dp(activity, 9f),
+                    UiModels.dp(activity, 16f), UiModels.dp(activity, 9f));
+
+                final TextView kTv = new TextView(activity);
+                kTv.setText(kv[0]);
+                kTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+                kTv.setTextColor(palette.inkMuted);
+                final LinearLayout.LayoutParams kLp = new LinearLayout.LayoutParams(
+                    UiModels.dp(activity, compact ? 84f : 104f), ViewGroup.LayoutParams.WRAP_CONTENT);
+                kLp.rightMargin = UiModels.dp(activity, 12f);
+                kvRow.addView(kTv, kLp);
+
+                final TextView vTv = new TextView(activity);
+                vTv.setText(kv[1]);
+                vTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+                vTv.setLineSpacing(UiModels.dp(activity, 2f), 1.0f);
+                vTv.setTextColor(palette.ink);
+                vTv.setFontFeatureSettings("tnum");
+                kvRow.addView(vTv, new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                techRowsContainer.addView(kvRow);
+            }
         }
     }
 }

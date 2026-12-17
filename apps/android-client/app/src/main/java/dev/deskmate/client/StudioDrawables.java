@@ -173,6 +173,19 @@ final class StudioDrawables {
         return gd;
     }
 
+    static GradientDrawable bottomSheet(Context context, int fillColor, int strokeColor,
+                                        float topRadiusDp, float strokeDp) {
+        final GradientDrawable gd = new GradientDrawable();
+        gd.setShape(GradientDrawable.RECTANGLE);
+        gd.setColor(fillColor);
+        final float r = DeviceLayout.dp(context, topRadiusDp);
+        gd.setCornerRadii(new float[] { r, r, r, r, 0f, 0f, 0f, 0f });
+        if (strokeDp > 0f && strokeColor != Color.TRANSPARENT) {
+            gd.setStroke(Math.max(1, DeviceLayout.dp(context, strokeDp)), strokeColor);
+        }
+        return gd;
+    }
+
     static GradientDrawable pill(Context context, int fillColor, int strokeColor,
                                  float strokeDp) {
         return card(context, fillColor, strokeColor, 999f, strokeDp);

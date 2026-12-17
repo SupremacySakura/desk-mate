@@ -858,9 +858,9 @@ final class KeyboardTrackpadView extends FrameLayout {
             final boolean active = (entry.getKey() == layoutMode);
             final TextView tv = entry.getValue();
             tv.setTypeface(active ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
-            tv.setTextColor(active ? palette.ink : palette.inkSecondary);
+            tv.setTextColor(active ? palette.onInv : palette.inkSecondary);
             tv.setBackground(active
-                ? StudioDrawables.card(getContext(), palette.segThumb, Color.TRANSPARENT, isPhone ? 7f : 8f, 0f)
+                ? StudioDrawables.card(getContext(), palette.inv, Color.TRANSPARENT, isPhone ? 7f : 8f, 0f)
                 : null);
         }
 

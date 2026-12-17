@@ -33,6 +33,8 @@ final class VectorGlyphDrawable extends Drawable {
         // Navigation & action icons
         GEAR,
         APP_LOGO,
+        SCAN_QR,
+        FLASHLIGHT,
         KEY_PAIR,
         STATUS_PULSE,
         REFRESH,
@@ -127,6 +129,12 @@ final class VectorGlyphDrawable extends Drawable {
                 break;
             case APP_LOGO:
                 drawAppLogo(canvas);
+                break;
+            case SCAN_QR:
+                drawScanQr(canvas);
+                break;
+            case FLASHLIGHT:
+                drawFlashlight(canvas);
                 break;
             case CAT_VIDEO:
                 drawCatVideo(canvas);
@@ -265,13 +273,62 @@ final class VectorGlyphDrawable extends Drawable {
     }
 
     private void drawAppLogo(Canvas canvas) {
-        strokePaint.setStrokeWidth(1.9f);
-        rectF.set(3f, 4.5f, 16.5f, 15.5f);
+        strokePaint.setStrokeWidth(2.0f);
+        rectF.set(2f, 4f, 15f, 14f);
         canvas.drawRoundRect(rectF, 2.2f, 2.2f, strokePaint);
-        canvas.drawLine(7.5f, 19.5f, 12f, 19.5f, strokePaint);
-        canvas.drawLine(9.75f, 15.5f, 9.75f, 19.5f, strokePaint);
-        rectF.set(14.5f, 9f, 21f, 19.5f);
-        canvas.drawRoundRect(rectF, 1.8f, 1.8f, strokePaint);
+        rectF.set(10.5f, 10f, 22f, 20f);
+        canvas.drawRoundRect(rectF, 2.2f, 2.2f, strokePaint);
+    }
+
+    private void drawScanQr(Canvas canvas) {
+        strokePaint.setStrokeWidth(1.9f);
+        // Top-left bracket
+        path.reset();
+        path.moveTo(4f, 8f);
+        path.lineTo(4f, 5.5f);
+        rectF.set(4f, 4f, 7f, 7f);
+        path.arcTo(rectF, 180f, 90f, false);
+        path.lineTo(8f, 4f);
+        canvas.drawPath(path, strokePaint);
+        // Top-right bracket
+        path.reset();
+        path.moveTo(16f, 4f);
+        path.lineTo(18.5f, 4f);
+        rectF.set(17f, 4f, 20f, 7f);
+        path.arcTo(rectF, 270f, 90f, false);
+        path.lineTo(20f, 8f);
+        canvas.drawPath(path, strokePaint);
+        // Bottom-right bracket
+        path.reset();
+        path.moveTo(20f, 16f);
+        path.lineTo(20f, 18.5f);
+        rectF.set(17f, 17f, 20f, 20f);
+        path.arcTo(rectF, 0f, 90f, false);
+        path.lineTo(16f, 20f);
+        canvas.drawPath(path, strokePaint);
+        // Bottom-left bracket
+        path.reset();
+        path.moveTo(8f, 20f);
+        path.lineTo(5.5f, 20f);
+        rectF.set(4f, 17f, 7f, 20f);
+        path.arcTo(rectF, 90f, 90f, false);
+        path.lineTo(4f, 16f);
+        canvas.drawPath(path, strokePaint);
+        // Center scan line
+        canvas.drawLine(5.5f, 12f, 18.5f, 12f, strokePaint);
+    }
+
+    private void drawFlashlight(Canvas canvas) {
+        strokePaint.setStrokeWidth(1.85f);
+        path.reset();
+        path.moveTo(13f, 3.5f);
+        path.lineTo(6.5f, 13f);
+        path.lineTo(12f, 13f);
+        path.lineTo(11f, 20.5f);
+        path.lineTo(17.5f, 11f);
+        path.lineTo(12f, 11f);
+        path.close();
+        canvas.drawPath(path, strokePaint);
     }
 
     private void drawCatVideo(Canvas canvas) {
@@ -440,14 +497,37 @@ final class VectorGlyphDrawable extends Drawable {
     }
 
     private void drawWindowsGrid(Canvas canvas) {
-        rectF.set(4.2f, 4.8f, 10.8f, 11f);
-        canvas.drawRoundRect(rectF, 1.1f, 1.1f, strokePaint);
-        rectF.set(13.2f, 4.8f, 19.8f, 11f);
-        canvas.drawRoundRect(rectF, 1.1f, 1.1f, strokePaint);
-        rectF.set(4.2f, 13f, 10.8f, 19.2f);
-        canvas.drawRoundRect(rectF, 1.1f, 1.1f, strokePaint);
-        rectF.set(13.2f, 13f, 19.8f, 19.2f);
-        canvas.drawRoundRect(rectF, 1.1f, 1.1f, strokePaint);
+        path.reset();
+        path.moveTo(3f, 4.5f);
+        path.lineTo(11f, 3.3f);
+        path.lineTo(11f, 11.5f);
+        path.lineTo(3f, 11.5f);
+        path.close();
+        canvas.drawPath(path, fillPaint);
+
+        path.reset();
+        path.moveTo(12f, 3.2f);
+        path.lineTo(21f, 2f);
+        path.lineTo(21f, 11.5f);
+        path.lineTo(12f, 11.5f);
+        path.close();
+        canvas.drawPath(path, fillPaint);
+
+        path.reset();
+        path.moveTo(3f, 12.5f);
+        path.lineTo(11f, 12.5f);
+        path.lineTo(11f, 20.7f);
+        path.lineTo(3f, 19.5f);
+        path.close();
+        canvas.drawPath(path, fillPaint);
+
+        path.reset();
+        path.moveTo(12f, 12.5f);
+        path.lineTo(21f, 12.5f);
+        path.lineTo(21f, 22f);
+        path.lineTo(12f, 20.7f);
+        path.close();
+        canvas.drawPath(path, fillPaint);
     }
 
     private void drawMirror(Canvas canvas) {

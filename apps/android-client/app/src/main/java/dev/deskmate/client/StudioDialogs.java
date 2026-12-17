@@ -40,7 +40,7 @@ final class StudioDialogs {
     }
 
     interface ManualConnectCallback {
-        void onSubmit(String addressText, String pin);
+        void onSubmit(String ip, int port, String pin);
     }
 
     interface ResolutionCallback {
@@ -274,31 +274,46 @@ final class StudioDialogs {
                                           String initialValue,
                                           int inputType,
                                           int imeOptions) {
+        return makeOinkInput(context, palette, hint, initialValue, inputType, imeOptions, 46f, false);
+    }
+
+    private static EditText makeOinkInput(Context context,
+                                          StudioDrawables.Palette palette,
+                                          String hint,
+                                          String initialValue,
+                                          int inputType,
+                                          int imeOptions,
+                                          float heightDp,
+                                          boolean borderlessRest) {
         final EditText edit = new EditText(context);
         edit.setHint(hint);
         edit.setHintTextColor(palette.inkMuted);
         edit.setTextColor(palette.ink);
-        edit.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f);
+        edit.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
         edit.setSingleLine(true);
         edit.setInputType(inputType);
         edit.setImeOptions(imeOptions | EditorInfo.IME_FLAG_NO_EXTRACT_UI);
-        final int padH = UiModels.dp(context, 14f);
+        final int padH = UiModels.dp(context, 12f);
         edit.setPadding(padH, 0, padH, 0);
         edit.setGravity(Gravity.CENTER_VERTICAL);
+        final float restStroke = borderlessRest ? 0f : 1.0f;
+        final int restStrokeColor = borderlessRest ? Color.TRANSPARENT : palette.hairline;
+        final float focusStroke = borderlessRest ? 1.0f : 1.5f;
+        final int focusStrokeColor = borderlessRest ? palette.hairline : palette.accent;
         edit.setBackground(StudioDrawables.card(
-            context, palette.subtle, palette.hairline, 12f, 1.0f));
+            context, palette.subtle, restStrokeColor, 12f, restStroke));
         edit.setOnFocusChangeListener((v, hasFocus) -> edit.setBackground(StudioDrawables.card(
             context,
             palette.subtle,
-            hasFocus ? palette.accent : palette.hairline,
+            hasFocus ? focusStrokeColor : restStrokeColor,
             12f,
-            hasFocus ? 1.5f : 1.0f)));
+            hasFocus ? focusStroke : restStroke)));
         if (initialValue != null && !initialValue.isEmpty()) {
             edit.setText(initialValue);
             edit.setSelection(initialValue.length());
         }
         edit.setLayoutParams(new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, UiModels.dp(context, 46f)));
+            ViewGroup.LayoutParams.MATCH_PARENT, UiModels.dp(context, heightDp)));
         return edit;
     }
 
@@ -401,63 +416,81 @@ final class StudioDialogs {
                                   String title,
                                   String subtitle,
                                   List<OptionItem> items) {
-        final DialogShell shell = createDialogShell(activity, palette, title, subtitle);
+        final Dialog dialog = new Dialog(activity);
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        dialog.setCanceledOnTouchOutside(true);
 
-        final LinearLayout listWrap = new LinearLayout(activity);
-        listWrap.setOrientation(LinearLayout.VERTICAL);
-        listWrap.setBackground(StudioDrawables.card(
-            activity, palette.subtle, palette.hairline, 14f, 0.8f));
+        final LinearLayout sheet = new LinearLayout(activity);
+        sheet.setOrientation(LinearLayout.VERTICAL);
+        sheet.setPadding(
+            UiModels.dp(activity, 18f), UiModels.dp(activity, 18f),
+            UiModels.dp(activity, 18f), UiModels.dp(activity, 20f));
+        sheet.setBackground(StudioDrawables.bottomSheet(
+            activity, palette.cardSolid, palette.hairline, 22f, 0.8f));
+
+        if (!TextUtils.isEmpty(title)) {
+            final TextView titleTv = new TextView(activity);
+            titleTv.setText(title);
+            titleTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f);
+            titleTv.setTypeface(Typeface.DEFAULT_BOLD);
+            titleTv.setTextColor(palette.ink);
+            sheet.addView(titleTv, UiModels.bottomMarginLp(
+                activity, TextUtils.isEmpty(subtitle) ? 12f : 3f));
+        }
+        if (!TextUtils.isEmpty(subtitle)) {
+            final TextView subTv = new TextView(activity);
+            subTv.setText(subtitle);
+            subTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+            subTv.setTextColor(palette.inkSecondary);
+            sheet.addView(subTv, UiModels.bottomMarginLp(activity, 12f));
+        }
+
         for (int i = 0; i < items.size(); i++) {
             final OptionItem item = items.get(i);
-            final LinearLayout row = new LinearLayout(activity);
-            row.setOrientation(LinearLayout.HORIZONTAL);
-            row.setGravity(Gravity.CENTER_VERTICAL);
-            row.setClickable(true);
-            row.setFocusable(true);
-            row.setPadding(
-                UiModels.dp(activity, 14f), UiModels.dp(activity, 13f),
-                UiModels.dp(activity, 14f), UiModels.dp(activity, 13f));
-
-            final TextView tv = new TextView(activity);
-            tv.setText(item.label);
-            tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f);
-            tv.setTypeface(item.danger ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
-            tv.setTextColor(item.danger ? palette.danger : palette.ink);
-            row.addView(tv, new LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-
-            final ImageView chev = UiIcons.glyphImage(
-                activity, VectorGlyphDrawable.Glyph.CHEVRON_RIGHT,
-                item.danger ? palette.danger : palette.inkMuted, 16f);
-            row.addView(chev, new LinearLayout.LayoutParams(
-                UiModels.dp(activity, 16f), UiModels.dp(activity, 16f)));
-
-            UiModels.attachPressScale(row);
-            row.setOnClickListener(v -> {
-                shell.dialog.dismiss();
+            final TextView btn = new TextView(activity);
+            btn.setText(item.label);
+            btn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
+            btn.setTypeface(Typeface.DEFAULT_BOLD);
+            btn.setTextColor(item.danger ? palette.danger : palette.ink);
+            btn.setGravity(Gravity.CENTER);
+            btn.setSingleLine(true);
+            btn.setBackground(StudioDrawables.card(
+                activity, palette.surface, palette.hairline, 12f, 0.8f));
+            UiModels.attachPressScale(btn);
+            btn.setOnClickListener(v -> {
+                dialog.dismiss();
                 if (item.onTap != null) {
                     item.onTap.run();
                 }
             });
-            listWrap.addView(row);
-
-            if (i + 1 < items.size()) {
-                final View div = UiModels.makeHairlineDivider(activity, palette.softHairline, 0.7f);
-                final LinearLayout.LayoutParams dLp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, Math.max(1, UiModels.dp(activity, 0.7f)));
-                dLp.leftMargin = UiModels.dp(activity, 14f);
-                dLp.rightMargin = UiModels.dp(activity, 14f);
-                listWrap.addView(div, dLp);
-            }
+            final LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, UiModels.dp(activity, 44f));
+            lp.bottomMargin = UiModels.dp(activity, 8f);
+            sheet.addView(btn, lp);
         }
-        shell.card.addView(listWrap, UiModels.bottomMarginLp(activity, 14f));
 
         final TextView cancelBtn = makeDialogButton(
-            activity, palette, "取消", palette.subtle, palette.ink, false, shell.dialog::dismiss);
-        cancelBtn.setLayoutParams(new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, UiModels.dp(activity, 44f)));
-        shell.card.addView(cancelBtn);
-        shell.dialog.show();
+            activity, palette, "取消", palette.subtle, palette.inkSecondary, false, dialog::dismiss);
+        final LinearLayout.LayoutParams cancelLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, UiModels.dp(activity, 44f));
+        cancelLp.topMargin = UiModels.dp(activity, 2f);
+        sheet.addView(cancelBtn, cancelLp);
+
+        dialog.setContentView(sheet);
+        final Window window = dialog.getWindow();
+        if (window != null) {
+            window.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+            window.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
+            final WindowManager.LayoutParams lp = window.getAttributes();
+            lp.dimAmount = 0.40f;
+            lp.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
+            final int screenW = activity.getResources().getDisplayMetrics().widthPixels;
+            final boolean wide = DeviceLayout.windowWidthDp(activity) >= 600f;
+            lp.width = wide ? Math.min(screenW, UiModels.dp(activity, 460f)) : ViewGroup.LayoutParams.MATCH_PARENT;
+            lp.height = ViewGroup.LayoutParams.WRAP_CONTENT;
+            window.setAttributes(lp);
+        }
+        dialog.show();
     }
 
     static void showLanPinDialog(Activity activity,
@@ -503,7 +536,7 @@ final class StudioDialogs {
 
         final EditText input = makeOinkInput(
             activity, palette,
-            "deskmate://pair?ip=...&port=...&pin=...", "",
+            "deskmate://pair?v=2&ip=...&port=19820&fp=...&tok=...", "",
             InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI,
             EditorInfo.IME_ACTION_DONE);
         shell.card.addView(input, UiModels.bottomMarginLp(activity, 12f));
@@ -575,86 +608,218 @@ final class StudioDialogs {
 
     static void showLanManualDialog(Activity activity,
                                     StudioDrawables.Palette palette,
+                                    String prefillIp,
+                                    int prefillPort,
+                                    String prefillTitle,
                                     ManualConnectCallback onSubmit,
-                                    Runnable onSwitchToQrUri) {
-        final DialogShell shell = createDialogShell(
-            activity, palette,
-            "添加局域网电脑",
-            "输入电脑局域网地址及 6 位数字配对码（已信任主机可留空配对码）");
+                                    Runnable onScanQr) {
+        final Dialog dialog = new Dialog(activity);
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        dialog.setCanceledOnTouchOutside(true);
 
-        shell.card.addView(makeFieldLabel(activity, palette, "电脑地址"),
-            UiModels.bottomMarginLp(activity, 6f));
-        final EditText addrEdit = makeOinkInput(
+        final LinearLayout sheet = new LinearLayout(activity);
+        sheet.setOrientation(LinearLayout.VERTICAL);
+        sheet.setPadding(
+            UiModels.dp(activity, 20f), UiModels.dp(activity, 18f),
+            UiModels.dp(activity, 20f), UiModels.dp(activity, 22f));
+        sheet.setBackground(StudioDrawables.bottomSheet(
+            activity, palette.cardSolid, palette.hairline, 24f, 0.8f));
+
+        // Title row: bold title on left, 32dp circle X close button on right
+        final LinearLayout header = new LinearLayout(activity);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+
+        final TextView titleTv = new TextView(activity);
+        titleTv.setText(!TextUtils.isEmpty(prefillTitle) ? ("配对 " + prefillTitle) : "添加局域网电脑");
+        titleTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f);
+        titleTv.setTypeface(Typeface.DEFAULT_BOLD);
+        titleTv.setTextColor(palette.ink);
+        header.addView(titleTv, new LinearLayout.LayoutParams(
+            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        final FrameLayout closeBtn = new FrameLayout(activity);
+        closeBtn.setClickable(true);
+        closeBtn.setFocusable(true);
+        closeBtn.setContentDescription("关闭");
+        closeBtn.setBackground(StudioDrawables.circleButton(
+            activity, palette.subtle, Color.TRANSPARENT, 0f));
+        final ImageView closeIcon = UiIcons.glyphImage(
+            activity, VectorGlyphDrawable.Glyph.CLOSE, palette.inkSecondary, 16f);
+        final int cPx = UiModels.dp(activity, 16f);
+        closeBtn.addView(closeIcon, new FrameLayout.LayoutParams(cPx, cPx, Gravity.CENTER));
+        UiModels.attachPressScale(closeBtn);
+        closeBtn.setOnClickListener(v -> dialog.dismiss());
+        header.addView(closeBtn, new LinearLayout.LayoutParams(
+            UiModels.dp(activity, 32f), UiModels.dp(activity, 32f)));
+        sheet.addView(header, UiModels.bottomMarginLp(activity, 14f));
+
+        // Field 1: 局域网私网 IP + port side-by-side
+        final TextView ipLbl = new TextView(activity);
+        ipLbl.setText("局域网私网 IP");
+        ipLbl.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        ipLbl.setTextColor(palette.inkSecondary);
+        sheet.addView(ipLbl, UiModels.bottomMarginLp(activity, 8f));
+
+        final LinearLayout addrRow = new LinearLayout(activity);
+        addrRow.setOrientation(LinearLayout.HORIZONTAL);
+        addrRow.setGravity(Gravity.CENTER_VERTICAL);
+
+        final EditText ipEdit = makeOinkInput(
             activity, palette,
-            "192.168.x.x 或 192.168.x.x:47989", "",
+            "例如 192.168.1.10", prefillIp != null ? prefillIp : "",
             InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI,
-            EditorInfo.IME_ACTION_NEXT);
-        shell.card.addView(addrEdit, UiModels.bottomMarginLp(activity, 14f));
+            EditorInfo.IME_ACTION_NEXT, 44f, true);
+        final LinearLayout.LayoutParams ipLp = new LinearLayout.LayoutParams(
+            0, UiModels.dp(activity, 44f), 1f);
+        ipLp.rightMargin = UiModels.dp(activity, 8f);
+        addrRow.addView(ipEdit, ipLp);
 
-        shell.card.addView(makeFieldLabel(activity, palette, "6 位数字配对码（首次配对必填）"),
-            UiModels.bottomMarginLp(activity, 6f));
-        final PinCodeInputView pinView = new PinCodeInputView(activity, palette);
-        shell.card.addView(pinView, UiModels.bottomMarginLp(activity, 12f));
+        final String initialPort = prefillPort > 0 ? String.valueOf(prefillPort) : "19820";
+        final EditText portEdit = makeOinkInput(
+            activity, palette,
+            "端口", initialPort,
+            InputType.TYPE_CLASS_NUMBER,
+            EditorInfo.IME_ACTION_NEXT, 44f, true);
+        portEdit.setFontFeatureSettings("tnum");
+        portEdit.setFilters(new InputFilter[] { new InputFilter.LengthFilter(5) });
+        addrRow.addView(portEdit, new LinearLayout.LayoutParams(
+            UiModels.dp(activity, 96f), UiModels.dp(activity, 44f)));
+        sheet.addView(addrRow, UiModels.bottomMarginLp(activity, 14f));
 
-        if (onSwitchToQrUri != null) {
-            final LinearLayout linkRow = new LinearLayout(activity);
-            linkRow.setOrientation(LinearLayout.HORIZONTAL);
-            linkRow.setGravity(Gravity.START);
+        // Field 2: 6 位配对码（已信任电脑可留空）
+        final TextView pinLbl = new TextView(activity);
+        pinLbl.setText("6 位配对码（已信任电脑可留空）");
+        pinLbl.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        pinLbl.setTextColor(palette.inkSecondary);
+        sheet.addView(pinLbl, UiModels.bottomMarginLp(activity, 8f));
 
-            final TextView qrBtn = new TextView(activity);
-            qrBtn.setText("改用粘贴配对链接 →");
-            qrBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
-            qrBtn.setTypeface(Typeface.DEFAULT_BOLD);
-            qrBtn.setTextColor(palette.accentDeep);
-            qrBtn.setPadding(
-                UiModels.dp(activity, 12f), UiModels.dp(activity, 6f),
-                UiModels.dp(activity, 12f), UiModels.dp(activity, 6f));
-            qrBtn.setBackground(StudioDrawables.pill(
-                activity, palette.accentSoft, Color.TRANSPARENT, 0f));
-            UiModels.attachPressScale(qrBtn);
-            qrBtn.setOnClickListener(v -> {
-                shell.dialog.dismiss();
-                onSwitchToQrUri.run();
-            });
-            linkRow.addView(qrBtn);
-            shell.card.addView(linkRow, UiModels.bottomMarginLp(activity, 16f));
-        } else {
-            final View spacer = new View(activity);
-            shell.card.addView(spacer, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, UiModels.dp(activity, 6f)));
-        }
+        final EditText pinEdit = makeOinkInput(
+            activity, palette,
+            "输入电脑端显示的 6 位数字码", "",
+            InputType.TYPE_CLASS_NUMBER,
+            EditorInfo.IME_ACTION_DONE, 44f, true);
+        pinEdit.setFontFeatureSettings("tnum");
+        pinEdit.setFilters(new InputFilter[] { new InputFilter.LengthFilter(6) });
+        sheet.addView(pinEdit, UiModels.bottomMarginLp(activity, 18f));
+
+        // Bottom actions: [Scan Icon + 扫码配对] + [flex=1 连接并配对]
+        final LinearLayout actionRow = new LinearLayout(activity);
+        actionRow.setOrientation(LinearLayout.HORIZONTAL);
+        actionRow.setGravity(Gravity.CENTER_VERTICAL);
+
+        final LinearLayout scanBtn = new LinearLayout(activity);
+        scanBtn.setOrientation(LinearLayout.HORIZONTAL);
+        scanBtn.setGravity(Gravity.CENTER);
+        scanBtn.setClickable(true);
+        scanBtn.setFocusable(true);
+        scanBtn.setPadding(
+            UiModels.dp(activity, 16f), 0,
+            UiModels.dp(activity, 16f), 0);
+        scanBtn.setBackground(StudioDrawables.card(
+            activity, palette.subtle, Color.TRANSPARENT, 12f, 0f));
+
+        final ImageView scanIcon = UiIcons.glyphImage(
+            activity, VectorGlyphDrawable.Glyph.SCAN_QR, palette.ink, 16f);
+        final int sPx = UiModels.dp(activity, 16f);
+        final LinearLayout.LayoutParams sLp = new LinearLayout.LayoutParams(sPx, sPx);
+        sLp.rightMargin = UiModels.dp(activity, 6f);
+        scanBtn.addView(scanIcon, sLp);
+
+        final TextView scanTv = new TextView(activity);
+        scanTv.setText("扫码配对");
+        scanTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
+        scanTv.setTypeface(Typeface.DEFAULT_BOLD);
+        scanTv.setTextColor(palette.ink);
+        scanBtn.addView(scanTv);
+        UiModels.attachPressScale(scanBtn);
+        scanBtn.setOnClickListener(v -> {
+            dialog.dismiss();
+            if (onScanQr != null) {
+                onScanQr.run();
+            }
+        });
+        final LinearLayout.LayoutParams scanBtnLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, UiModels.dp(activity, 44f));
+        scanBtnLp.rightMargin = UiModels.dp(activity, 10f);
+        actionRow.addView(scanBtn, scanBtnLp);
 
         final Runnable submitAction = () -> {
-            final String addr = addrEdit.getText() != null ? addrEdit.getText().toString().trim() : "";
-            final String pin = pinView.getCode();
-            if (addr.isEmpty()) {
-                Toast.makeText(activity, "请输入电脑 IP 地址", Toast.LENGTH_SHORT).show();
+            final String ip = ipEdit.getText() != null ? ipEdit.getText().toString().trim() : "";
+            final String portStr = portEdit.getText() != null ? portEdit.getText().toString().trim() : "";
+            final String pin = pinEdit.getText() != null ? pinEdit.getText().toString().trim() : "";
+            if (ip.isEmpty()) {
+                Toast.makeText(activity, "请输入局域网私网 IP", Toast.LENGTH_SHORT).show();
                 return;
             }
-            if (!pin.isEmpty() && pin.length() != 6) {
+            int port = LanClientPolicy.DEFAULT_TCP_PORT;
+            if (!portStr.isEmpty()) {
+                try {
+                    final int parsedPort = Integer.parseInt(portStr);
+                    if (parsedPort <= 0 || parsedPort > 65535) {
+                        Toast.makeText(activity, "端口须在 1–65535 之间", Toast.LENGTH_SHORT).show();
+                        return;
+                    }
+                    port = parsedPort;
+                } catch (NumberFormatException ignored) {
+                    Toast.makeText(activity, "端口格式无效", Toast.LENGTH_SHORT).show();
+                    return;
+                }
+            }
+            if (!pin.isEmpty() && !LanClientPolicy.isValidPin(pin)) {
                 Toast.makeText(activity, "配对码需为 6 位数字或留空", Toast.LENGTH_SHORT).show();
                 return;
             }
-            shell.dialog.dismiss();
+            dialog.dismiss();
             if (onSubmit != null) {
-                onSubmit.onSubmit(addr, pin);
+                onSubmit.onSubmit(ip, port, pin);
             }
         };
-        addrEdit.setOnEditorActionListener((v, actionId, event) -> {
+
+        final TextView connectBtn = makeDialogButton(
+            activity, palette, "连接并配对", palette.accent, palette.accentFg, true, submitAction);
+        connectBtn.setBackground(StudioDrawables.card(
+            activity, palette.accent, Color.TRANSPARENT, 12f, 0f));
+        actionRow.addView(connectBtn, new LinearLayout.LayoutParams(
+            0, UiModels.dp(activity, 44f), 1f));
+        sheet.addView(actionRow);
+
+        ipEdit.setOnEditorActionListener((v, actionId, event) -> {
             if (actionId == EditorInfo.IME_ACTION_NEXT) {
-                pinView.focusAndShowKeyboard(activity);
+                pinEdit.requestFocus();
                 return true;
             }
             return false;
         });
-        pinView.setOnDoneListener(submitAction);
+        pinEdit.setOnEditorActionListener((v, actionId, event) -> {
+            if (actionId == EditorInfo.IME_ACTION_DONE) {
+                submitAction.run();
+                return true;
+            }
+            return false;
+        });
 
-        shell.card.addView(makeButtonRow(
-            activity, palette,
-            "取消", shell.dialog::dismiss,
-            "连接", false, submitAction));
-        shell.dialog.show();
-        showSoftKeyboardFor(activity, addrEdit);
+        dialog.setContentView(sheet);
+        final Window window = dialog.getWindow();
+        if (window != null) {
+            window.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+            window.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
+            window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
+            final WindowManager.LayoutParams lp = window.getAttributes();
+            lp.dimAmount = 0.40f;
+            lp.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
+            final int screenW = activity.getResources().getDisplayMetrics().widthPixels;
+            final boolean wide = DeviceLayout.windowWidthDp(activity) >= 600f;
+            lp.width = wide ? Math.min(screenW, UiModels.dp(activity, 460f)) : ViewGroup.LayoutParams.MATCH_PARENT;
+            lp.height = ViewGroup.LayoutParams.WRAP_CONTENT;
+            window.setAttributes(lp);
+        }
+        dialog.show();
+        if (TextUtils.isEmpty(prefillIp)) {
+            showSoftKeyboardFor(activity, ipEdit);
+        } else {
+            showSoftKeyboardFor(activity, pinEdit);
+        }
     }
 
     static void showCustomResolutionDialog(Activity activity,
