@@ -202,6 +202,8 @@ class LanClientSession {
   bool udp_active_{false};
   bool fallback_tcp_{false};
   bool received_any_udp_{false};
+  std::optional<std::uint32_t> legacy_udp_keyframe_for_request_;
+  std::optional<std::uint32_t> last_tcp_video_seq_;
   std::uint8_t bind_retry_count_{0};
   std::uint32_t video_stream_id_{0};
   std::uint8_t key_epoch_{0};

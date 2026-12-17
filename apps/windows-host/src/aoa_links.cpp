@@ -1009,13 +1009,9 @@ void SessionLink::pump() {
       continue;
     }
     bool sent_via_lan_udp = false;
-    if (lan_udp != nullptr &&
-        session_->state() == deskmate::protocol::SessionState::Streaming) {
-      const bool is_recovery_idr =
-          frame.keyframe && session_->pending_idr_request().has_value();
-      const auto outcome = lan_udp->send_video_frame(
-          std::span<const std::uint8_t>(frame.bytes), frame.pts_us,
-          frame.keyframe, is_recovery_idr, now_ns);
+    if (lan_udp != nullptr) {
+      const auto outcome = lan_udp->try_send_session_frame(
+          *session_, frame.bytes, frame.pts_us, frame.keyframe, now_ns);
       if (outcome == deskmate::platform::LanVideoSendOutcome::UdpSent) {
         sent_via_lan_udp = true;
         sent_.fetch_add(1, std::memory_order_relaxed);

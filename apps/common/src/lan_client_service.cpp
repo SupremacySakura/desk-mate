@@ -948,6 +948,8 @@ void LanClientSession::handle_video_config_ack(
   key_epoch_ = ack.key_epoch;
   reassembler_ = std::make_unique<deskmate::lan::LanVideoReassembler>(
       udp_key_, session_nonce_, ack.video_stream_id, ack.key_epoch);
+  legacy_udp_keyframe_for_request_.reset();
+  last_tcp_video_seq_.reset();
   udp_active_ = true;
   fallback_tcp_ = false;
   received_any_udp_ = false;
@@ -1013,6 +1015,12 @@ LanMediaPumpOutput LanClientSession::pump_media(
     }
   }
 
+  if (const auto& tcp = session.last_good_frame();
+      tcp && tcp->header.video_stream_id == video_stream_id_ &&
+      tcp->header.seq != last_tcp_video_seq_) {
+    reassembler_->note_tcp_frame();
+    last_tcp_video_seq_ = tcp->header.seq;
+  }
   std::array<std::uint8_t, 2048> dgram_buf{};
   for (int i = 0; i < 128; ++i) {
     std::string peer_ip;
@@ -1032,18 +1040,28 @@ LanMediaPumpOutput LanClientSession::pump_media(
         std::span<const std::uint8_t>(dgram_buf.data(), res.bytes), now_us);
     if (r.should_request_idr) {
       out.should_request_idr = true;
+      // A newer complete frame can itself evict its missing reference.
+      // Gate before forwarding it, even within this same receive batch.
+      (void)session.request_idr();
     }
     if (r.status == deskmate::lan::LanReassembleStatus::Completed &&
         r.frame.has_value()) {
+      if (session.recovery_gated()) {
+        // Older hosts send IDRs over UDP without a matching recovery ID.
+        // An authenticated keyframe can restart decoding, but only the
+        // matching TCP recovery can acknowledge the session request.
+        if (r.frame->is_keyframe) {
+          legacy_udp_keyframe_for_request_ = session.recovery_id();
+        } else if (legacy_udp_keyframe_for_request_ != session.recovery_id()) {
+          continue;
+        }
+      }
       out.udp_frames.push_back(std::move(*r.frame));
     }
   }
 
   if (reassembler_->expire_stale_frames(now_us, target_frame_interval_us)) {
     out.should_request_idr = true;
-  }
-
-  if (out.should_request_idr) {
     (void)session.request_idr();
   }
 

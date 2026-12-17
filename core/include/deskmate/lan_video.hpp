@@ -150,6 +150,10 @@ class LanVideoReassembler {
   void reset_stream(std::uint32_t video_stream_id,
                     std::uint8_t key_epoch) noexcept;
 
+  // Older senders also consumed UDP sequence numbers for TCP fallback.
+  // Keep replay protection, but don't infer a missing frame across that cut.
+  void note_tcp_frame() noexcept { tcp_since_last_udp_ = true; }
+
   [[nodiscard]] LanReassembleResult feed_datagram(
       std::span<const std::uint8_t> datagram, std::uint64_t now_us);
 
@@ -163,7 +167,7 @@ class LanVideoReassembler {
   }
 
   [[nodiscard]] bool has_window_samples() const noexcept {
-    return win_expected_shards_ != 0;
+    return win_expected_shards_ != 0 || win_unrecoverable_ != 0;
   }
 
   // Builds a 250ms window LanTransportFeedbackMessage and resets window counters.
@@ -213,6 +217,7 @@ class LanVideoReassembler {
 
   std::array<FrameSlot, kMaxInFlightLanVideoFrames> slots_{};
   std::optional<std::uint32_t> last_retired_seq_;
+  bool tcp_since_last_udp_{false};
   // 16 receipts cover over twice the 25ms grace at 240 fps. Never retain
   // frame payloads or consume one of the four reassembly slots for accounting.
   std::array<PendingReceipt, 16> pending_{};

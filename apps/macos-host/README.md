@@ -4,6 +4,7 @@
 送到 HarmonyOS 平板/手机，并把设备回传的触控或「键盘与触控板」（`SetWorkMode` 热切换）输入注入回系统。
 
 局域网连接时，VideoToolbox 按 [UDP 反馈](../../docs/lan-protocol-v2.md) 调整编码目标，并遵守客户端最高码率。诊断里的 `abr` 表示控制器目标，`targetMbps` 表示编码器配置值。
+客户端请求恢复时，主机通过加密 TCP 发送带请求编号的关键帧，随后继续用 UDP 传输。
 
 ## 安装
 

@@ -268,6 +268,13 @@ class LanUdpVideoSender {
   // A client limit of zero restores the configured LAN ceiling.
   void set_stream_bitrate_limit_mbps(std::uint16_t max_mbps) noexcept;
 
+  // Both hosts must let HostSession schedule requested IDRs (and gate deltas).
+  // The UDP recovery flag alone cannot carry the matching recovery ID.
+  [[nodiscard]] LanVideoSendOutcome try_send_session_frame(
+      const deskmate::protocol::HostSession& session,
+      std::span<const std::uint8_t> annex_b_frame, std::uint64_t timestamp_us,
+      bool is_keyframe, std::uint64_t now_ns);
+
   // Sends an Annex-B video frame via UDP/RS-FEC if bound and within UDP block
   // limits; otherwise returns `FallbackToTcp` so the caller sends via
   // `HostSession::send_video_frame(...)`.

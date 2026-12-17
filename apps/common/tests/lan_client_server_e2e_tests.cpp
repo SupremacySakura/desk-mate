@@ -513,9 +513,9 @@ void test_full_e2e_session_udp_fec_tcp_fallback_and_abr() {
     for (std::size_t b = 5; b < frame.size(); ++b) {
       frame[b] = static_cast<std::uint8_t>((b + static_cast<std::size_t>(f) * 17u) & 0xFFu);
     }
-    CHECK(host_peer.udp_video->send_video_frame(
-              frame, static_cast<std::uint64_t>(20000 + f * 8333), f == 0,
-              false, clock.now_ns()) ==
+    CHECK(host_peer.udp_video->try_send_session_frame(
+              host_session, frame, static_cast<std::uint64_t>(20000 + f * 8333),
+              f == 0, clock.now_ns()) ==
           deskmate::platform::LanVideoSendOutcome::UdpSent);
 
     for (int p = 0; p < 50; ++p) {
@@ -533,6 +533,67 @@ void test_full_e2e_session_udp_fec_tcp_fallback_and_abr() {
     }
   }
   CHECK(udp_received_count == 10);
+
+  // A small requested IDR fits UDP, but the session needs its recovery ID.
+  // Exercise the same routing as both hosts and verify the gate reopens.
+  (void)dev_session.take_video_frames();
+  auto pump_sessions = [&]() {
+    dev_session.pump();
+    (void)lan_client.flush_tx();
+    host_session.pump();
+    (void)host_peer.encrypted_io->flush_tx();
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  };
+  CHECK(dev_session.request_idr() == deskmate::protocol::SessionCommandStatus::Ok);
+  const auto recovery_id = dev_session.recovery_id();
+  CHECK(recovery_id.has_value());
+  using Outcome = deskmate::platform::LanVideoSendOutcome;
+  const std::vector<std::uint8_t> delta{0, 0, 0, 1, 0x41, 0x55};
+  auto route = [&](const auto& frame, std::uint64_t pts_us, bool keyframe) {
+    return host_peer.udp_video->try_send_session_frame(
+        host_session, frame, pts_us, keyframe, clock.now_ns());
+  };
+  // This delta is already in flight when the request reaches the host.
+  CHECK(route(delta, 105'000, false) == Outcome::UdpSent);
+  for (int i = 0; i < 5; ++i) {
+    const auto media = lan_client.pump_media(dev_session, sim_now_us, 6'944, 1'500);
+    CHECK(media.udp_frames.empty());
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  for (int i = 0; i < 100 && !host_session.pending_idr_request(); ++i) {
+    pump_sessions();
+  }
+  CHECK(host_session.pending_idr_request().has_value());
+  const std::vector<std::uint8_t> small_idr{0, 0, 0, 1, 0x65, 0x33, 0x44};
+  CHECK(route(delta, 110'000, false) == Outcome::FallbackToTcp);
+  CHECK(host_session.send_video_frame(delta, 110'000, false) ==
+        deskmate::protocol::VideoSendStatus::IdrRequired);
+  CHECK(route(small_idr, 120'000, true) == Outcome::FallbackToTcp);
+  CHECK(host_session.send_video_frame(small_idr, 120'000, true) ==
+        deskmate::protocol::VideoSendStatus::Sent);
+  for (int i = 0; i < 100 && dev_session.recovery_gated(); ++i) {
+    pump_sessions();
+    const auto media = lan_client.pump_media(dev_session, sim_now_us, 6'944, 1'500);
+    CHECK(media.udp_frames.empty());
+  }
+  CHECK(!host_session.pending_idr_request());
+  CHECK(!dev_session.recovery_gated());
+  const auto recovered = dev_session.take_video_frames();
+  CHECK(recovered.size() == 1);
+  if (!recovered.empty()) {
+    CHECK(recovered.front().payload == small_idr);
+    CHECK(recovered.front().recovery_id == recovery_id);
+  }
+  CHECK(route(delta, 130'000, false) == Outcome::UdpSent);
+  bool resumed = false;
+  for (int i = 0; i < 50 && !resumed; ++i) {
+    const auto media = lan_client.pump_media(dev_session, sim_now_us, 6'944, 1'500);
+    resumed = media.udp_frames.size() == 1 && media.udp_frames.front().payload == delta;
+    if (!resumed) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+  }
+  CHECK(resumed);
 
   // Send a >240KB frame -> host falls back to encrypted TCP, client receives it via DeviceSession.
   std::vector<std::uint8_t> huge_frame(250 * 1024, 0x3Cu);

@@ -4,6 +4,7 @@ Android 副屏客户端（零第三方依赖，纯 Android Framework + NDK）：
 `core/` 的 `DeviceSession`，`AMediaCodec` 直接解码到 `SurfaceView`、`AAudio` 播放主机系统音频，支持多点触控反控与「键盘与触控板 + 跨平台 Touch Bar」热切换。
 
 局域网 UDP 模式下，分片足够重组时立即送入 MediaCodec。交帧后 25 ms 内到达的有效分片仍可计入[丢包统计](../../docs/lan-protocol-v2.md)，没有结算样本的窗口跳过反馈。
+参考帧丢失后，客户端请求关键帧，恢复前跳过依赖缺失帧的差分视频。
 
 ## 构建
 

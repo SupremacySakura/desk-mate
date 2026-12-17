@@ -1129,6 +1129,24 @@ void LanUdpVideoSender::set_stream_bitrate_limit_mbps(
                                       static_cast<std::uint32_t>(max_mbps) * 1000U));
 }
 
+LanVideoSendOutcome LanUdpVideoSender::try_send_session_frame(
+    const deskmate::protocol::HostSession& session,
+    std::span<const std::uint8_t> annex_b_frame, std::uint64_t timestamp_us,
+    bool is_keyframe, std::uint64_t now_ns) {
+  const auto& stream = session.active_video_stream();
+  if (session.state() != deskmate::protocol::SessionState::Streaming ||
+      !stream || session.pending_idr_request() || session.pending_video_bytes() != 0) {
+    return LanVideoSendOutcome::FallbackToTcp;
+  }
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (stream->video_stream_id != video_stream_id_) {
+      return LanVideoSendOutcome::FallbackToTcp;
+    }
+  }
+  return send_video_frame(annex_b_frame, timestamp_us, is_keyframe, false, now_ns);
+}
+
 LanVideoSendOutcome LanUdpVideoSender::send_video_frame(
     std::span<const std::uint8_t> annex_b_frame, std::uint64_t timestamp_us,
     bool is_keyframe, bool is_recovery_idr, std::uint64_t now_ns) {
@@ -1147,7 +1165,8 @@ LanVideoSendOutcome LanUdpVideoSender::send_video_frame(
       metrics_.fallback_tcp = true;
     }
 
-    if (!udp_.is_open() || !udp_bound_ || fallback_tcp_) {
+    if (!udp_.is_open() || !udp_bound_ || fallback_tcp_ ||
+        annex_b_frame.size() > fragmenter_.max_udp_frame_bytes()) {
       ++metrics_.tcp_fallback_frames;
       return LanVideoSendOutcome::FallbackToTcp;
     }
@@ -1155,10 +1174,6 @@ LanVideoSendOutcome LanUdpVideoSender::send_video_frame(
     const auto frag = fragmenter_.fragment_and_encrypt(
         annex_b_frame, ++frame_seq_, timestamp_us, is_keyframe, is_recovery_idr,
         metrics_.loss_ppm, fec_mode_);
-    if (frag.status == deskmate::lan::LanFragmentStatus::ExceedsUdpBlockLimit) {
-      ++metrics_.tcp_fallback_frames;
-      return LanVideoSendOutcome::FallbackToTcp;
-    }
     if (frag.status != deskmate::lan::LanFragmentStatus::Ok) {
       return LanVideoSendOutcome::Error;
     }

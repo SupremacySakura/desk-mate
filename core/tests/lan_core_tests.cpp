@@ -1265,6 +1265,42 @@ void test_lan_feedback_order_and_abr() {
   }
 }
 
+void test_lan_missing_udp_reference() {
+  LanVideoFragmenter tx({}, 1, 1);
+  LanVideoReassembler rx({}, 1, 1);
+  const std::vector<std::uint8_t> payload(800, 0x41);
+  auto receive = [&](std::uint32_t seq, std::uint64_t now, bool key = false) {
+    const auto f = tx.fragment_and_encrypt(
+        payload, seq, now, key, false, 0, LanFecMode::Off);
+    return rx.feed_datagram(f.datagrams.front(), now);
+  };
+  CHECK(!receive(0xffff'ffffU, 1000).should_request_idr);
+  CHECK(!receive(0, 8000).should_request_idr);
+  (void)rx.take_window_feedback(0, 500);
+  // No shard of either preceding frame arrived. Don't invent shard counts.
+  CHECK(receive(3, 29000).should_request_idr);
+  CHECK(!receive(2, 30000).frame);
+  CHECK(!receive(5, 43000).should_request_idr);  // 250 ms throttle
+  const auto fb = rx.take_window_feedback(0, 500);
+  CHECK_EQ(fb.unrecoverable_frames, 3U);
+  CHECK_EQ(fb.loss_ppm, 0U);
+  CHECK_EQ(rx.stats().expected_shards, 4U);
+  CHECK(!receive(7, 320000, true).should_request_idr);
+  CHECK_EQ(rx.stats().unrecoverable_frames, 4U);
+  CHECK(receive(9, 335000).should_request_idr);
+  rx.note_tcp_frame();
+  CHECK(!receive(11, 650000).should_request_idr);
+  CHECK_EQ(rx.stats().unrecoverable_frames, 5U);
+  CHECK(!receive(10, 660000).frame);  // TCP didn't reset replay checks.
+  // One completely absent frame and one partial frame count once each.
+  const auto partial = tx.fragment_and_encrypt(
+      std::vector<std::uint8_t>(1800, 0x41), 13, 670000, false, false, 0,
+      LanFecMode::Off);
+  CHECK(!rx.feed_datagram(partial.datagrams.front(), 670000).frame);
+  CHECK(receive(14, 677000).should_request_idr);
+  CHECK_EQ(rx.stats().unrecoverable_frames, 7U);
+}
+
 void test_lan_feedback_loss_and_windows() {
   LanVideoFragmenter tx({}, 1, 1);
   LanVideoReassembler rx({}, 1, 1);
@@ -1763,6 +1799,7 @@ int main() {
       {"rs_fec_and_policy", test_rs_fec_and_policy},
       {"udp_video_plane_loss_simulation", test_udp_video_plane_loss_simulation},
       {"lan_feedback_order_and_abr", test_lan_feedback_order_and_abr},
+      {"lan_missing_udp_reference", test_lan_missing_udp_reference},
       {"lan_feedback_loss_and_windows", test_lan_feedback_loss_and_windows},
       {"protocol_0x1b_0x1c_and_arbiter", test_protocol_0x1b_0x1c_and_arbiter},
   };

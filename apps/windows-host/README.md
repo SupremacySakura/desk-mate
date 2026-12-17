@@ -3,6 +3,7 @@
 Windows 主控端：提供 **Alabaster Studio** 自绘工作台界面（Direct2D / DirectWrite + 系统托盘），持续发现 USB AOA 设备、管理 **Parsec VDD / MttVDD** 独立虚拟扩展屏、以 DXGI Desktop Duplication / Media Foundation（支持 8-bit NV12 与 10-bit P010 HEVC Main10 / HDR10）硬编推流，并将 Android / HarmonyOS 回传触控通过 `CreateSyntheticPointerDevice` / `SendInput` 注入系统。
 
 局域网连接时，主机根据 [UDP 反馈](../../docs/lan-protocol-v2.md) 调整 Media Foundation 编码目标。客户端选择的最高码率同时限制自适应码率，弱网下仍可继续降档。
+客户端请求恢复时，主机通过加密 TCP 发送带请求编号的关键帧，随后继续用 UDP 传输。
 
 ## 前置驱动配置（Windows 真机必读）
 

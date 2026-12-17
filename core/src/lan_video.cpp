@@ -304,6 +304,7 @@ void LanVideoReassembler::reset_stream(std::uint32_t video_stream_id,
   pending_ = {};
   next_receipt_ = 0;
   last_retired_seq_.reset();
+  tcp_since_last_udp_ = false;
   win_received_shards_ = 0;
   win_expected_shards_ = 0;
   win_fec_recovered_ = 0;
@@ -585,12 +586,32 @@ LanReassembleResult LanVideoReassembler::feed_datagram(
     pending.recovered = frame.recovered_by_fec;
   }
   *target = FrameSlot{};
+
+  // A whole lost frame has no slot and no known shard count. A newer
+  // authenticated frame commits the gap under the zero-HOL policy.
+  const std::uint32_t gap = !tcp_since_last_udp_ && last_retired_seq_ &&
+                                    seq_is_older(*last_retired_seq_, completed_seq)
+                                ? completed_seq - *last_retired_seq_ - 1U
+                                : 0U;
+  std::uint32_t missing = gap;
+  tcp_since_last_udp_ = false;
   retire(completed_seq);
 
   // Evict any older incomplete frames (zero head-of-line blocking).
   for (auto& slot : slots_) {
     if (slot.active && seq_is_older(slot.frame_seq, completed_seq)) {
+      // Partially received frames are already charged by the eviction.
+      if (completed_seq - slot.frame_seq <= gap) {
+        --missing;
+      }
       drop_slot_unrecoverable(slot, now_us, result.should_request_idr);
+    }
+  }
+  if (missing != 0) {
+    stats_.unrecoverable_frames += missing;
+    win_unrecoverable_ += missing;
+    if (!frame.is_keyframe && maybe_trigger_idr(now_us)) {
+      result.should_request_idr = true;
     }
   }
 

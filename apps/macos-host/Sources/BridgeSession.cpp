@@ -532,15 +532,10 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
               continue;
             }
             bool sent_via_lan_udp = false;
-            if (link->is_lan_link && link->lan_udp_video != nullptr &&
-                link->session->state() ==
-                    deskmate::protocol::SessionState::Streaming) {
-              const bool is_recovery_idr =
-                  frame.keyframe &&
-                  link->needs_keyframe.load(std::memory_order_relaxed);
-              const auto outcome = link->lan_udp_video->send_video_frame(
-                  std::span<const std::uint8_t>(frame.bytes), frame.pts_us,
-                  frame.keyframe, is_recovery_idr, now_ns);
+            if (link->is_lan_link && link->lan_udp_video != nullptr) {
+              const auto outcome = link->lan_udp_video->try_send_session_frame(
+                  *link->session, frame.bytes, frame.pts_us, frame.keyframe,
+                  now_ns);
               if (outcome == deskmate::platform::LanVideoSendOutcome::UdpSent) {
                 sent_via_lan_udp = true;
                 link->frames_sent.fetch_add(1, std::memory_order_relaxed);
