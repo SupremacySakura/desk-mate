@@ -53,6 +53,7 @@ build "$BUILD/windows-contract-tests" \
   "$ROOT/apps/windows-host/src/capture_encoder_mft.cpp" \
   "$ROOT/apps/windows-host/src/monitor_layout.cpp" \
   "$ROOT/apps/windows-host/src/display_topology.cpp" \
+  "$ROOT/apps/windows-host/src/host_settings_persistence.cpp" \
   "$ROOT/apps/windows-host/src/host_state.cpp" \
   "$ROOT/apps/windows-host/src/multi_finger_gesture.cpp" \
   "$ROOT/apps/windows-host/src/qr_encoder.cpp" \
@@ -66,8 +67,10 @@ build "$BUILD/windows-contract-tests" \
   "$ROOT/apps/windows-host/src/trackpad_engine.cpp" \
   "$ROOT/apps/windows-host/src/usb_onboarding.cpp" \
   "$ROOT/apps/windows-host/src/virtual_display.cpp" \
+  "$ROOT/apps/windows-host/src/virtual_display_planner.cpp" \
   "$ROOT/apps/windows-host/src/virtual_mic.cpp" \
   "$ROOT/apps/windows-host/src/updater.cpp" \
+  "$ROOT/apps/windows-host/src/window_snapback_planner.cpp" \
   "${COMMON_SOURCES[@]}" "${CORE_SOURCES[@]}"
 
 # The AOA link/session library and the Windows entry point must also compile as
@@ -89,6 +92,7 @@ build "$BUILD/windows-host-smoke" \
   "$ROOT/apps/windows-host/src/host_controller_usb.cpp" \
   "$ROOT/apps/windows-host/src/host_controller_media.cpp" \
   "$ROOT/apps/windows-host/src/host_controller_actions.cpp" \
+  "$ROOT/apps/windows-host/src/host_settings_persistence.cpp" \
   "$ROOT/apps/windows-host/src/host_state.cpp" \
   "$ROOT/apps/windows-host/src/lan_link_transport.cpp" \
   "$ROOT/apps/windows-host/src/multi_finger_gesture.cpp" \
@@ -107,7 +111,9 @@ build "$BUILD/windows-host-smoke" \
   "$ROOT/apps/windows-host/src/updater.cpp" \
   "$ROOT/apps/windows-host/src/usb_onboarding.cpp" \
   "$ROOT/apps/windows-host/src/virtual_display.cpp" \
+  "$ROOT/apps/windows-host/src/virtual_display_planner.cpp" \
   "$ROOT/apps/windows-host/src/window_snapback.cpp" \
+  "$ROOT/apps/windows-host/src/window_snapback_planner.cpp" \
   "${COMMON_SOURCES[@]}" "${CORE_SOURCES[@]}"
 
 build "$BUILD/lan-host-service-tests" \

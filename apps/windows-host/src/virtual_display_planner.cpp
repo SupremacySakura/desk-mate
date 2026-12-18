@@ -1,0 +1,332 @@
+#include "deskmate/windows/virtual_display.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <cstdlib>
+#include <limits>
+#include <optional>
+#include <string>
+#include <unordered_set>
+#include <vector>
+
+namespace deskmate::windows {
+namespace {
+
+std::string to_lower_ascii(std::string s) {
+  for (char& ch : s) {
+    ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+  }
+  return s;
+}
+
+constexpr int kWindowsDpiScaleValues[] = {
+    100, 125, 150, 175, 200, 225, 250, 300, 350, 400, 450, 500};
+constexpr int kWindowsDpiScaleCount =
+    static_cast<int>(sizeof(kWindowsDpiScaleValues) /
+                     sizeof(kWindowsDpiScaleValues[0]));
+
+}  // namespace
+
+const char* display_scale_preset_id(DisplayScalePreset preset) noexcept {
+  switch (preset) {
+    case DisplayScalePreset::LargerText:
+      return "larger_text";
+    case DisplayScalePreset::Standard:
+      return "standard";
+    case DisplayScalePreset::MoreSpace:
+      return "more_space";
+  }
+  return "standard";
+}
+
+std::optional<DisplayScalePreset> display_scale_preset_from_id(
+    const std::string& id) noexcept {
+  if (id == "larger_text") return DisplayScalePreset::LargerText;
+  if (id == "standard") return DisplayScalePreset::Standard;
+  if (id == "more_space") return DisplayScalePreset::MoreSpace;
+  return std::nullopt;
+}
+
+std::string display_scale_preset_label(DisplayScalePreset preset) {
+  switch (preset) {
+    case DisplayScalePreset::LargerText:
+      return "较大文字";
+    case DisplayScalePreset::Standard:
+      return "默认";
+    case DisplayScalePreset::MoreSpace:
+      return "更多空间";
+  }
+  return "默认";
+}
+
+int compute_dpi_relative_step(DisplayScalePreset preset, int min_relative,
+                              int max_relative) noexcept {
+  const int lo = std::min(min_relative, max_relative);
+  const int hi = std::max(min_relative, max_relative);
+  int desired = 0;
+  if (preset == DisplayScalePreset::LargerText) {
+    desired = 1;
+  } else if (preset == DisplayScalePreset::MoreSpace) {
+    desired = -1;
+  }
+  return std::clamp(desired, lo, hi);
+}
+
+int normalize_dpi_scale_percent(int percent) noexcept {
+  if (percent <= 0) {
+    return 0;
+  }
+  int best = kWindowsDpiScaleValues[0];
+  int best_diff = std::abs(percent - best);
+  for (int i = 1; i < kWindowsDpiScaleCount; ++i) {
+    const int v = kWindowsDpiScaleValues[i];
+    const int diff = std::abs(percent - v);
+    if (diff < best_diff) {
+      best = v;
+      best_diff = diff;
+    }
+  }
+  return best;
+}
+
+MonitorDpiScaleInfo build_monitor_dpi_scale_info(int min_relative,
+                                                 int current_relative,
+                                                 int max_relative) {
+  MonitorDpiScaleInfo info;
+  const int lo = std::min(min_relative, max_relative);
+  const int hi = std::max(min_relative, max_relative);
+  // In Windows DisplayConfig (-3), index 0 in kWindowsDpiScaleValues (100%)
+  // corresponds to `lo` (minScaleRel <= 0), and recommended scale is rel == 0.
+  const int base_idx = std::clamp(-lo, 0, kWindowsDpiScaleCount - 1);
+  const int min_idx = std::clamp(base_idx + lo, 0, kWindowsDpiScaleCount - 1);
+  const int max_idx = std::clamp(base_idx + hi, min_idx, kWindowsDpiScaleCount - 1);
+  const int cur_idx = std::clamp(base_idx + std::clamp(current_relative, lo, hi),
+                                 min_idx, max_idx);
+  info.min_percent = kWindowsDpiScaleValues[min_idx];
+  info.max_percent = kWindowsDpiScaleValues[max_idx];
+  info.recommended_percent = kWindowsDpiScaleValues[base_idx];
+  info.current_percent = kWindowsDpiScaleValues[cur_idx];
+  info.available_percents.reserve(static_cast<std::size_t>(max_idx - min_idx + 1));
+  for (int i = min_idx; i <= max_idx; ++i) {
+    info.available_percents.push_back(kWindowsDpiScaleValues[i]);
+  }
+  return info;
+}
+
+int compute_dpi_relative_for_percent(int target_percent, int min_relative,
+                                     int max_relative) noexcept {
+  const int lo = std::min(min_relative, max_relative);
+  const int hi = std::max(min_relative, max_relative);
+  if (target_percent <= 0) {
+    return std::clamp(0, lo, hi);
+  }
+  const int base_idx = std::clamp(-lo, 0, kWindowsDpiScaleCount - 1);
+  const int min_idx = std::clamp(base_idx + lo, 0, kWindowsDpiScaleCount - 1);
+  const int max_idx = std::clamp(base_idx + hi, min_idx, kWindowsDpiScaleCount - 1);
+  int best_idx = min_idx;
+  int best_diff = std::abs(target_percent - kWindowsDpiScaleValues[min_idx]);
+  for (int i = min_idx + 1; i <= max_idx; ++i) {
+    const int diff = std::abs(target_percent - kWindowsDpiScaleValues[i]);
+    if (diff < best_diff) {
+      best_diff = diff;
+      best_idx = i;
+    }
+  }
+  return std::clamp(best_idx - base_idx, lo, hi);
+}
+
+bool is_virtual_display_adapter_name(const std::string& friendly_name) {
+  const std::string low = to_lower_ascii(friendly_name);
+  if (low.empty()) {
+    return false;
+  }
+  static constexpr const char* kTokens[] = {
+      "parsec",       "pscn",         "virtual display", "iddsample",
+      "mttvdd",       "sudomaker",    "indirect display", "spacedesk",
+      "amyuni",       "luminoncore",  "vdd",
+  };
+  for (const char* token : kTokens) {
+    if (low.find(token) != std::string::npos) {
+      return true;
+    }
+  }
+  return false;
+}
+
+std::optional<MonitorInfo> find_newly_created_virtual_monitor(
+    const std::vector<MonitorInfo>& current_monitors,
+    const std::unordered_set<std::string>& before_device_names) {
+  std::optional<MonitorInfo> primary_fallback;
+  for (const auto& m : current_monitors) {
+    if (!m.is_virtual) {
+      continue;
+    }
+    if (!m.name.empty() && before_device_names.count(m.name) != 0) {
+      continue;
+    }
+    if (!m.primary) {
+      return m;
+    }
+    if (!primary_fallback.has_value()) {
+      primary_fallback = m;
+    }
+  }
+  return primary_fallback;
+}
+
+const MonitorInfo* pick_unused_virtual_monitor(
+    const std::vector<MonitorInfo>& monitors,
+    const std::unordered_set<std::uintptr_t>& used_handles) {
+  const MonitorInfo* primary_fallback = nullptr;
+  for (const auto& m : monitors) {
+    if (!m.is_virtual) {
+      continue;
+    }
+    if (m.handle != 0 && used_handles.count(m.handle) != 0) {
+      continue;
+    }
+    if (!m.primary) {
+      return &m;
+    }
+    if (primary_fallback == nullptr) {
+      primary_fallback = &m;
+    }
+  }
+  return primary_fallback;
+}
+
+const MonitorInfo* find_monitor_by_identity(
+    const std::vector<MonitorInfo>& monitors, std::uint32_t adapter_low,
+    std::int32_t adapter_high, std::uint32_t target_id,
+    const std::string& device_name, std::uintptr_t handle) {
+  // Resolution order: stable DisplayConfig identity, then the (possibly
+  // refreshed) GDI device name, then the (possibly stale) HMONITOR.
+  if (target_id != 0) {
+    for (const auto& m : monitors) {
+      if (m.target_id == target_id && m.adapter_low == adapter_low &&
+          m.adapter_high == adapter_high) {
+        return &m;
+      }
+    }
+  }
+  if (!device_name.empty()) {
+    const std::string wanted = to_lower_ascii(device_name);
+    for (const auto& m : monitors) {
+      if (to_lower_ascii(m.name) == wanted) {
+        return &m;
+      }
+    }
+  }
+  if (handle != 0) {
+    for (const auto& m : monitors) {
+      if (m.handle == handle) {
+        return &m;
+      }
+    }
+  }
+  return nullptr;
+}
+
+void clear_mirror_source_identity_cache(
+    std::uintptr_t& monitor_handle, std::uint32_t& monitor_adapter_low,
+    std::int32_t& monitor_adapter_high,
+    std::uint32_t& monitor_target_id) noexcept {
+  monitor_handle = 0;
+  monitor_adapter_low = 0;
+  monitor_adapter_high = 0;
+  monitor_target_id = 0;
+}
+
+const MonitorInfo* select_physical_mirror_monitor(
+    const std::vector<MonitorInfo>& monitors,
+    const std::string& mirror_source_device_name,
+    std::uint32_t cached_adapter_low, std::int32_t cached_adapter_high,
+    std::uint32_t cached_target_id, std::uintptr_t cached_handle) {
+  if (monitors.empty()) {
+    return nullptr;
+  }
+  if (!mirror_source_device_name.empty()) {
+    if (const MonitorInfo* matched = find_monitor_by_identity(
+            monitors, cached_adapter_low, cached_adapter_high,
+            cached_target_id, mirror_source_device_name, cached_handle);
+        matched != nullptr && !matched->is_virtual) {
+      return matched;
+    }
+  }
+  for (const auto& m : monitors) {
+    if (!m.is_virtual && m.primary) {
+      return &m;
+    }
+  }
+  for (const auto& m : monitors) {
+    if (!m.is_virtual) {
+      return &m;
+    }
+  }
+  return nullptr;
+}
+
+bool should_apply_virtual_display_mode(bool monitor_is_virtual,
+                                       bool newly_created, int current_w,
+                                       int current_h, int target_w,
+                                       int target_h, int current_hz,
+                                       int target_hz, double prev_hz,
+                                       double target_hz_exact) noexcept {
+  if (!monitor_is_virtual || newly_created) {
+    return false;
+  }
+  const bool size_mismatch =
+      (target_w > 0 && target_h > 0) &&
+      (current_w != target_w || current_h != target_h);
+  return size_mismatch || (current_hz != target_hz) ||
+         (prev_hz > 0.0 && std::abs(prev_hz - target_hz_exact) >= 0.02);
+}
+
+std::optional<DisplayModeCandidate> pick_best_display_mode(
+    const std::vector<DisplayModeCandidate>& modes, int target_w, int target_h,
+    int target_hz) {
+  if (modes.empty() || target_w <= 0 || target_h <= 0) {
+    return std::nullopt;
+  }
+  const int want_hz = std::max(1, target_hz);
+  const double target_aspect =
+      static_cast<double>(target_w) / static_cast<double>(target_h);
+  const double target_area =
+      static_cast<double>(target_w) * static_cast<double>(target_h);
+
+  const DisplayModeCandidate* best = nullptr;
+  double best_score = std::numeric_limits<double>::max();
+
+  for (const auto& m : modes) {
+    if (m.width <= 0 || m.height <= 0) {
+      continue;
+    }
+    const int hz = std::max(1, m.refresh_hz);
+    double score = 0.0;
+    if (m.width == target_w && m.height == target_h) {
+      score = static_cast<double>(std::abs(hz - want_hz)) * 0.001 +
+              (hz < want_hz ? 0.0005 : 0.0);
+    } else {
+      const double aspect =
+          static_cast<double>(m.width) / static_cast<double>(m.height);
+      const double area =
+          static_cast<double>(m.width) * static_cast<double>(m.height);
+      const double aspect_diff = std::abs(aspect - target_aspect);
+      const double area_diff =
+          std::abs(area - target_area) / std::max(1.0, target_area);
+      const double hz_diff = static_cast<double>(std::abs(hz - want_hz)) / 60.0;
+      score = 100.0 + aspect_diff * 500.0 + area_diff * 50.0 + hz_diff * 2.0;
+    }
+    if (score < best_score) {
+      best_score = score;
+      best = &m;
+    }
+  }
+  if (best == nullptr) {
+    return std::nullopt;
+  }
+  return *best;
+}
+
+}  // namespace deskmate::windows

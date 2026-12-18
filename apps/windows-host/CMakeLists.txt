@@ -7,6 +7,7 @@ add_library(deskmate_windows_link STATIC
     src/color_convert.cpp
     src/display_path_planner.cpp
     src/display_topology.cpp
+    src/host_settings_persistence.cpp
     src/host_state.cpp
     src/lan_link_transport.cpp
     src/libusb_aoa.cpp
@@ -16,6 +17,8 @@ add_library(deskmate_windows_link STATIC
     src/studio_ui_model.cpp
     src/usb_onboarding.cpp
     src/virtual_display.cpp
+    src/virtual_display_planner.cpp
+    src/window_snapback_planner.cpp
 )
 
 target_include_directories(deskmate_windows_link PUBLIC
