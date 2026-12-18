@@ -49,6 +49,14 @@ LAN_BRIDGE_TEST := $(OBJ_DIR)/lan-bridge-test
 OINK_UI_TEST := $(OBJ_DIR)/oink-ui-test
 
 SWIFT_SOURCES := $(wildcard $(ROOT)/Sources/*.swift)
+INPUT_TEST_SOURCES := \
+	$(ROOT)/Sources/TouchInputMode.swift \
+	$(ROOT)/Sources/MultiFingerGestureRouter.swift \
+	$(ROOT)/Sources/TrackpadKeyboardInjector.swift \
+	$(ROOT)/Sources/InputEventValues.swift \
+	$(ROOT)/Sources/TouchInputSink.swift \
+	$(ROOT)/Sources/LiveTouchInputSink.swift \
+	$(ROOT)/Sources/InputInjector.swift
 BRIDGE_HEADER := $(ROOT)/Sources/include/DeskMateBridge.h
 GLYPH_SOURCES := $(wildcard $(REPO)/shared/icons/svg/*.svg)
 
@@ -247,7 +255,7 @@ $(TRACKPAD_KEYBOARD_TEST): $(ROOT)/tests/trackpad_keyboard_test.swift $(ROOT)/So
 		"$(ROOT)/Sources/MultiFingerGestureRouter.swift" \
 		"$(ROOT)/Sources/TrackpadKeyboardInjector.swift" "$<"
 
-$(PEN_INPUT_TEST): $(ROOT)/tests/pen_input_test.swift $(ROOT)/Sources/InputInjector.swift $(ROOT)/Sources/TouchInputMode.swift $(ROOT)/Sources/MultiFingerGestureRouter.swift $(ROOT)/Sources/TrackpadKeyboardInjector.swift $(HID_OBJC_OBJECT) $(BRIDGE_HEADER) | $(OBJ_DIR) $(MODULE_CACHE)
+$(PEN_INPUT_TEST): $(ROOT)/tests/pen_input_test.swift $(INPUT_TEST_SOURCES) $(HID_OBJC_OBJECT) $(BRIDGE_HEADER) | $(OBJ_DIR) $(MODULE_CACHE)
 	@CLANG_MODULE_CACHE_PATH="$(MODULE_CACHE)/clang" \
 		SWIFT_MODULE_CACHE_PATH="$(MODULE_CACHE)/swift" \
 		$(SWIFTC) -sdk "$(SDK)" -target "$(SWIFT_TARGET)" -swift-version 5 \
@@ -256,13 +264,10 @@ $(PEN_INPUT_TEST): $(ROOT)/tests/pen_input_test.swift $(ROOT)/Sources/InputInjec
 		-framework AppKit -framework CoreGraphics -framework Foundation -framework IOKit \
 		-Xcc -I$(ROOT)/include \
 		-parse-as-library -o "$@" \
-		"$(ROOT)/Sources/TouchInputMode.swift" \
-		"$(ROOT)/Sources/MultiFingerGestureRouter.swift" \
-		"$(ROOT)/Sources/TrackpadKeyboardInjector.swift" \
-		"$(ROOT)/Sources/InputInjector.swift" \
+		$(INPUT_TEST_SOURCES) \
 		"$(HID_OBJC_OBJECT)" "$<"
 
-$(MULTI_FINGER_GESTURE_TEST): $(ROOT)/tests/multi_finger_gesture_test.swift $(ROOT)/Sources/InputInjector.swift $(ROOT)/Sources/TouchInputMode.swift $(ROOT)/Sources/MultiFingerGestureRouter.swift $(ROOT)/Sources/TrackpadKeyboardInjector.swift $(HID_OBJC_OBJECT) $(BRIDGE_HEADER) | $(OBJ_DIR) $(MODULE_CACHE)
+$(MULTI_FINGER_GESTURE_TEST): $(ROOT)/tests/multi_finger_gesture_test.swift $(INPUT_TEST_SOURCES) $(HID_OBJC_OBJECT) $(BRIDGE_HEADER) | $(OBJ_DIR) $(MODULE_CACHE)
 	@CLANG_MODULE_CACHE_PATH="$(MODULE_CACHE)/clang" \
 		SWIFT_MODULE_CACHE_PATH="$(MODULE_CACHE)/swift" \
 		$(SWIFTC) -sdk "$(SDK)" -target "$(SWIFT_TARGET)" -swift-version 5 \
@@ -271,10 +276,7 @@ $(MULTI_FINGER_GESTURE_TEST): $(ROOT)/tests/multi_finger_gesture_test.swift $(RO
 		-framework AppKit -framework CoreGraphics -framework Foundation -framework IOKit \
 		-Xcc -I$(ROOT)/include \
 		-parse-as-library -o "$@" \
-		"$(ROOT)/Sources/TouchInputMode.swift" \
-		"$(ROOT)/Sources/MultiFingerGestureRouter.swift" \
-		"$(ROOT)/Sources/TrackpadKeyboardInjector.swift" \
-		"$(ROOT)/Sources/InputInjector.swift" \
+		$(INPUT_TEST_SOURCES) \
 		"$(HID_OBJC_OBJECT)" "$<"
 
 $(MAIN_MENU_TEST): $(ROOT)/tests/main_menu_test.swift $(ROOT)/Sources/MainMenu.swift | $(OBJ_DIR)
