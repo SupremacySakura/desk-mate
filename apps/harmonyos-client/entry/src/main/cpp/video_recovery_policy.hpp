@@ -1,0 +1,410 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+
+namespace deskmate::device {
+
+inline constexpr std::size_t kVideoMaxQueuedFrames = 48;
+inline constexpr std::int64_t kVideoMinIdrRequestIntervalNs = 2'000'000'000LL;
+inline constexpr std::int64_t kLanRenderStallTimeoutMs = 1500;
+inline constexpr std::int64_t kLanWaitingKeyframeEscalationMs = 2200;
+inline constexpr std::int64_t kDisplayRenderDeadTimeoutMs = 4000;
+inline constexpr std::int64_t kDisplayLocalRecoveryGraceMs = 2500;
+
+enum class VideoPushDecision : std::uint8_t {
+    Enqueue = 0,
+    DropWaitingKeyframe = 1,
+    DropOverflow = 2,
+};
+
+struct VideoPushOutcome {
+    VideoPushDecision decision = VideoPushDecision::Enqueue;
+    bool clear_stale_queue = false;
+    std::uint64_t stale_dropped = 0;
+};
+
+struct VideoQueueRecoveryStats {
+    std::uint64_t frames_received = 0;
+    std::uint64_t frames_dropped_waiting_keyframe = 0;
+    std::uint64_t frames_dropped_superseded = 0;
+    std::uint64_t frames_submitted = 0;
+    std::uint64_t frames_rendered = 0;
+    std::uint64_t idr_requests_emitted = 0;
+    bool waiting_for_keyframe = false;
+    bool deferred_idr_pending = false;
+};
+
+// Pure state machine for VideoDecoder queue overflow, keyframe-wait dropping,
+// 2s IDR cooldown with deferred re-issuance, cancellation on recovery, and
+// IDR storm prevention.
+class VideoQueueRecoveryPolicy {
+public:
+    void Reset(bool initial_waiting_for_keyframe = false,
+               std::int64_t initial_idr_request_ns = 0)
+    {
+        stats_ = VideoQueueRecoveryStats{};
+        stats_.waiting_for_keyframe = initial_waiting_for_keyframe;
+        last_idr_request_ns_ = initial_idr_request_ns;
+        idr_request_ready_ = false;
+    }
+
+    VideoPushOutcome OnPush(std::size_t queued_size, std::int64_t now_ns,
+                            bool keyframe)
+    {
+        VideoPushOutcome out{};
+        ++stats_.frames_received;
+        if (keyframe) {
+            // Keyframe recovery arrived: clear waiting state and cancel any
+            // scheduled/unconsumed IDR request so we never trigger a redundant
+            // IDR after recovery already completed.
+            stats_.waiting_for_keyframe = false;
+            stats_.deferred_idr_pending = false;
+            idr_request_ready_ = false;
+            if (queued_size > 0) {
+                out.clear_stale_queue = true;
+                out.stale_dropped = queued_size;
+                stats_.frames_dropped_superseded += queued_size;
+            }
+            ++stats_.frames_submitted;
+            out.decision = VideoPushDecision::Enqueue;
+            return out;
+        }
+        if (stats_.waiting_for_keyframe) {
+            ++stats_.frames_dropped_waiting_keyframe;
+            ScheduleOrEmitIdrLocked(now_ns);
+            out.decision = VideoPushDecision::DropWaitingKeyframe;
+            return out;
+        }
+        if (queued_size >= kVideoMaxQueuedFrames) {
+            stats_.waiting_for_keyframe = true;
+            ++stats_.frames_dropped_waiting_keyframe;
+            ScheduleOrEmitIdrLocked(now_ns);
+            out.decision = VideoPushDecision::DropOverflow;
+            return out;
+        }
+        ++stats_.frames_submitted;
+        out.decision = VideoPushDecision::Enqueue;
+        return out;
+    }
+
+    bool ConsumeKeyframeRequest(std::int64_t now_ns)
+    {
+        if (idr_request_ready_) {
+            idr_request_ready_ = false;
+            ++stats_.idr_requests_emitted;
+            return true;
+        }
+        if (stats_.waiting_for_keyframe && CooldownElapsed(now_ns)) {
+            last_idr_request_ns_ = now_ns;
+            stats_.deferred_idr_pending = false;
+            ++stats_.idr_requests_emitted;
+            return true;
+        }
+        return false;
+    }
+
+    void OnFrameRendered()
+    {
+        ++stats_.frames_rendered;
+    }
+
+    VideoQueueRecoveryStats stats() const { return stats_; }
+
+private:
+    bool CooldownElapsed(std::int64_t now_ns) const
+    {
+        return last_idr_request_ns_ == 0 ||
+               now_ns - last_idr_request_ns_ >= kVideoMinIdrRequestIntervalNs;
+    }
+
+    void ScheduleOrEmitIdrLocked(std::int64_t now_ns)
+    {
+        if (idr_request_ready_) {
+            return;
+        }
+        if (CooldownElapsed(now_ns)) {
+            last_idr_request_ns_ = now_ns;
+            idr_request_ready_ = true;
+            stats_.deferred_idr_pending = false;
+        } else {
+            stats_.deferred_idr_pending = true;
+        }
+    }
+
+    VideoQueueRecoveryStats stats_{};
+    std::int64_t last_idr_request_ns_ = 0;
+    bool idr_request_ready_ = false;
+};
+
+enum class LanRecoveryAction : std::uint8_t {
+    None = 0,
+    RequestIdr = 1,
+    RecoverDecoder = 2,
+};
+
+struct LanWatchdogSample {
+    std::int64_t now_ms = 0;
+    bool is_streaming = false;
+    bool is_video_work_mode = true;
+    bool surface_attached = false;
+    bool is_background = false;
+    int work_mode = 1;
+    std::uint32_t stream_id = 1;
+    std::uint64_t frames_received = 0;
+    std::uint64_t frames_dropped_waiting_keyframe = 0;
+    std::uint64_t frames_submitted = 0;
+    std::uint64_t frames_rendered = 0;
+    std::uint64_t lan_unrecoverable = 0;
+    bool waiting_for_keyframe = false;
+    bool deferred_idr_pending = false;
+};
+
+// Progress-aware LAN local recovery watchdog for DeviceEngine::RunLanConnection.
+// Prioritizes local recovery (deferred IDR / RecoverDecoder) on real stall
+// without false triggers on static desktop, pause, background, detached
+// Surface, non-video work modes, or mode switches.
+class LanStallRecoveryWatchdog {
+public:
+    void Reset(std::int64_t now_ms = 0)
+    {
+        initialized_ = false;
+        stall_since_ms_ = now_ms;
+        last_work_mode_ = 0;
+        last_stream_id_ = 0;
+        last_rendered_ = 0;
+        last_received_ = 0;
+        last_submitted_ = 0;
+        last_waiting_drops_ = 0;
+        last_unrecoverable_ = 0;
+    }
+
+    LanRecoveryAction Evaluate(const LanWatchdogSample &sample)
+    {
+        const bool eligible = sample.is_streaming &&
+                              sample.is_video_work_mode &&
+                              sample.surface_attached &&
+                              !sample.is_background;
+        if (!initialized_ || !eligible ||
+            sample.work_mode != last_work_mode_ ||
+            sample.stream_id != last_stream_id_) {
+            SyncBaseline(sample);
+            return LanRecoveryAction::None;
+        }
+
+        if (sample.frames_rendered != last_rendered_) {
+            SyncBaseline(sample);
+            return LanRecoveryAction::None;
+        }
+
+        // Handle counter resets (e.g., decoder reopen) conservatively.
+        if (sample.frames_received < last_received_) {
+            last_received_ = sample.frames_received;
+        }
+        if (sample.frames_submitted < last_submitted_) {
+            last_submitted_ = sample.frames_submitted;
+        }
+        if (sample.frames_dropped_waiting_keyframe < last_waiting_drops_) {
+            last_waiting_drops_ = sample.frames_dropped_waiting_keyframe;
+        }
+        if (sample.lan_unrecoverable < last_unrecoverable_) {
+            last_unrecoverable_ = sample.lan_unrecoverable;
+        }
+
+        const bool submitted_advanced = sample.frames_submitted > last_submitted_;
+        const bool received_advanced = sample.frames_received > last_received_;
+        const bool waiting_drops_advanced =
+            sample.frames_dropped_waiting_keyframe > last_waiting_drops_;
+        const bool unrecoverable_advanced =
+            sample.lan_unrecoverable > last_unrecoverable_;
+
+        const bool has_activity = submitted_advanced || received_advanced ||
+                                  waiting_drops_advanced ||
+                                  unrecoverable_advanced;
+        if (!has_activity) {
+            // Static desktop: host is idle with no new frames or packet loss.
+            stall_since_ms_ = sample.now_ms;
+            return LanRecoveryAction::None;
+        }
+
+        const std::int64_t stalled_ms = sample.now_ms - stall_since_ms_;
+        if (sample.waiting_for_keyframe && sample.deferred_idr_pending &&
+            !submitted_advanced) {
+            if (stalled_ms >= kLanWaitingKeyframeEscalationMs) {
+                SyncBaseline(sample);
+                return LanRecoveryAction::RecoverDecoder;
+            }
+            return LanRecoveryAction::None;
+        }
+
+        if (stalled_ms >= kLanRenderStallTimeoutMs) {
+            SyncBaseline(sample);
+            return LanRecoveryAction::RecoverDecoder;
+        }
+        return LanRecoveryAction::None;
+    }
+
+private:
+    void SyncBaseline(const LanWatchdogSample &sample)
+    {
+        initialized_ = true;
+        stall_since_ms_ = sample.now_ms;
+        last_work_mode_ = sample.work_mode;
+        last_stream_id_ = sample.stream_id;
+        last_rendered_ = sample.frames_rendered;
+        last_received_ = sample.frames_received;
+        last_submitted_ = sample.frames_submitted;
+        last_waiting_drops_ = sample.frames_dropped_waiting_keyframe;
+        last_unrecoverable_ = sample.lan_unrecoverable;
+    }
+
+    bool initialized_ = false;
+    std::int64_t stall_since_ms_ = 0;
+    int last_work_mode_ = 0;
+    std::uint32_t last_stream_id_ = 0;
+    std::uint64_t last_rendered_ = 0;
+    std::uint64_t last_received_ = 0;
+    std::uint64_t last_submitted_ = 0;
+    std::uint64_t last_waiting_drops_ = 0;
+    std::uint64_t last_unrecoverable_ = 0;
+};
+
+enum class DisplayWatchdogAction : std::uint8_t {
+    None = 0,
+    TriggerReconnect = 1,
+};
+
+struct DisplayWatchdogSample {
+    std::int64_t now_ms = 0;
+    bool is_lan_transport = true;
+    bool is_streaming = false;
+    bool in_foreground_with_surface = false;
+    int work_mode = 1;
+    int fps = 0;
+    std::uint64_t frames_received = 0;
+    std::uint64_t frames_dropped_waiting_keyframe = 0;
+    std::uint64_t frames_submitted = 0;
+    std::uint64_t frames_rendered = 0;
+    std::uint64_t lan_unrecoverable = 0;
+    std::uint64_t decoder_recoveries = 0;
+    bool waiting_for_keyframe = false;
+};
+
+// Mirrors Index.ets DisplayRecoveryWatchdog policy: prioritizes bounded local
+// recovery on LAN, preserves reconnect on genuine disconnect/persistent stall,
+// and avoids false triggers on static desktop, pause, background, detached
+// Surface, non-video work modes, or mode switches.
+class DisplayRecoveryWatchdog {
+public:
+    void Reset(std::int64_t now_ms = 0)
+    {
+        last_rendered_ = 0;
+        last_received_ = 0;
+        last_submitted_ = 0;
+        last_waiting_drops_ = 0;
+        last_unrecoverable_ = 0;
+        last_work_mode_ = 0;
+        last_decoder_recoveries_ = 0;
+        last_render_progress_at_ms_ = now_ms;
+        local_recovery_grace_until_ms_ = 0;
+        local_recovery_grace_used_ = false;
+    }
+
+    DisplayWatchdogAction Evaluate(const DisplayWatchdogSample &sample)
+    {
+        const bool is_video_mode =
+            sample.work_mode != 2 && sample.work_mode != 4;
+        const bool mode_changed =
+            last_work_mode_ != 0 && sample.work_mode != last_work_mode_;
+        last_work_mode_ = sample.work_mode;
+
+        if (sample.decoder_recoveries > last_decoder_recoveries_) {
+            last_decoder_recoveries_ = sample.decoder_recoveries;
+            if (sample.is_lan_transport && sample.is_streaming &&
+                !local_recovery_grace_used_) {
+                local_recovery_grace_used_ = true;
+                local_recovery_grace_until_ms_ =
+                    sample.now_ms + kDisplayLocalRecoveryGraceMs;
+            }
+        } else if (sample.decoder_recoveries < last_decoder_recoveries_) {
+            last_decoder_recoveries_ = sample.decoder_recoveries;
+        }
+
+        if (sample.frames_rendered > 0 &&
+            sample.frames_rendered != last_rendered_) {
+            SyncProgress(sample, /*clear_grace=*/true);
+            return DisplayWatchdogAction::None;
+        }
+
+        if (last_render_progress_at_ms_ == 0 ||
+            !sample.in_foreground_with_surface ||
+            !sample.is_streaming ||
+            !is_video_mode ||
+            mode_changed) {
+            SyncProgress(sample, /*clear_grace=*/!sample.is_streaming);
+            return DisplayWatchdogAction::None;
+        }
+
+        if (sample.frames_received < last_received_) {
+            last_received_ = sample.frames_received;
+        }
+        if (sample.frames_submitted < last_submitted_) {
+            last_submitted_ = sample.frames_submitted;
+        }
+        if (sample.frames_dropped_waiting_keyframe < last_waiting_drops_) {
+            last_waiting_drops_ = sample.frames_dropped_waiting_keyframe;
+        }
+        if (sample.lan_unrecoverable < last_unrecoverable_) {
+            last_unrecoverable_ = sample.lan_unrecoverable;
+        }
+
+        const bool has_activity =
+            sample.frames_received > last_received_ ||
+            sample.frames_submitted > last_submitted_ ||
+            sample.frames_dropped_waiting_keyframe > last_waiting_drops_ ||
+            sample.lan_unrecoverable > last_unrecoverable_;
+        if (!has_activity) {
+            last_render_progress_at_ms_ = sample.now_ms;
+            return DisplayWatchdogAction::None;
+        }
+
+        const bool in_local_recovery_grace =
+            sample.is_lan_transport &&
+            local_recovery_grace_until_ms_ > 0 &&
+            sample.now_ms < local_recovery_grace_until_ms_;
+        if (sample.fps == 0 && !in_local_recovery_grace &&
+            (sample.now_ms - last_render_progress_at_ms_) >=
+                kDisplayRenderDeadTimeoutMs) {
+            return DisplayWatchdogAction::TriggerReconnect;
+        }
+        return DisplayWatchdogAction::None;
+    }
+
+private:
+    void SyncProgress(const DisplayWatchdogSample &sample, bool clear_grace)
+    {
+        last_rendered_ = sample.frames_rendered;
+        last_received_ = sample.frames_received;
+        last_submitted_ = sample.frames_submitted;
+        last_waiting_drops_ = sample.frames_dropped_waiting_keyframe;
+        last_unrecoverable_ = sample.lan_unrecoverable;
+        last_render_progress_at_ms_ = sample.now_ms;
+        if (clear_grace) {
+            local_recovery_grace_until_ms_ = 0;
+            local_recovery_grace_used_ = false;
+        }
+    }
+
+    std::uint64_t last_rendered_ = 0;
+    std::uint64_t last_received_ = 0;
+    std::uint64_t last_submitted_ = 0;
+    std::uint64_t last_waiting_drops_ = 0;
+    std::uint64_t last_unrecoverable_ = 0;
+    int last_work_mode_ = 0;
+    std::uint64_t last_decoder_recoveries_ = 0;
+    std::int64_t last_render_progress_at_ms_ = 0;
+    std::int64_t local_recovery_grace_until_ms_ = 0;
+    bool local_recovery_grace_used_ = false;
+};
+
+}  // namespace deskmate::device

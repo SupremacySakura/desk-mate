@@ -2952,9 +2952,14 @@ bool DeviceEngine::RunLanConnection(platform::LanConnectRequest &req,
 
     SessionState last_published_state = SessionState::Idle;
     std::uint32_t configured_lan_video_stream_id = 0;
+    const auto lan_start_now = std::chrono::steady_clock::now();
+    const auto lan_start_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        lan_start_now.time_since_epoch()).count();
     stall_last_received_ = frames_received_;
     stall_last_rendered_ = 0;
-    stall_since_ = std::chrono::steady_clock::now();
+    stall_since_ = lan_start_now;
+    lan_stall_watchdog_.Reset(lan_start_ms);
+    auto last_lan_watchdog_at = lan_start_now;
     last_decoder_recovery_ = {};
     last_clock_sync_ = {};
 
@@ -3030,10 +3035,14 @@ bool DeviceEngine::RunLanConnection(platform::LanConnectRequest &req,
                 pending_work_mode_.store(0, std::memory_order_release);
                 if (target_wm == protocol::WorkMode::ExtendedDisplay ||
                     target_wm == protocol::WorkMode::MirrorDisplay) {
+                    const auto mode_now = std::chrono::steady_clock::now();
                     stall_last_received_ = frames_received_;
                     stall_last_rendered_ =
                         decoder_ != nullptr ? decoder_->stats().frames_rendered : 0;
-                    stall_since_ = std::chrono::steady_clock::now();
+                    stall_since_ = mode_now;
+                    lan_stall_watchdog_.Reset(
+                        std::chrono::duration_cast<std::chrono::milliseconds>(
+                            mode_now.time_since_epoch()).count());
                 }
             }
         }
@@ -3209,12 +3218,18 @@ bool DeviceEngine::RunLanConnection(platform::LanConnectRequest &req,
         DrainMicControl();
         DrainTouchBar();
         DrainClipboard();
+        bool ran_lan_recovery = false;
         if (decoder_ != nullptr && decoder_->consume_recovery_request()) {
             RecoverDecoder("decoder_error");
+            ran_lan_recovery = true;
         } else if (pending_decoder_recovery_) {
             RecoverDecoder(pending_decoder_recovery_reason_ != nullptr
                                ? pending_decoder_recovery_reason_
                                : "deferred_recovery");
+            ran_lan_recovery = true;
+        }
+        if (ran_lan_recovery) {
+            (void)lan_client.flush_tx();
         }
 
         const SessionState current_state = session_->state();
@@ -3226,11 +3241,49 @@ bool DeviceEngine::RunLanConnection(platform::LanConnectRequest &req,
                 last_clock_sync_ = sync_now;
             }
         }
-        if (woke_by_eventfd || current_state != last_published_state ||
+        const auto lan_now = std::chrono::steady_clock::now();
+        const bool lan_watchdog_due =
+            (lan_now - last_lan_watchdog_at) >= std::chrono::milliseconds(200);
+        if (woke_by_eventfd || lan_watchdog_due ||
+            current_state != last_published_state ||
             session_->is_terminal()) {
             last_published_state = current_state;
+            last_lan_watchdog_at = lan_now;
             const VideoDecoder::Stats latest_decoder =
                 decoder_ != nullptr ? decoder_->stats() : VideoDecoder::Stats{};
+            const auto lstats_for_watchdog = lan_client.stats();
+            std::string current_lifecycle;
+            std::uint32_t current_stream_id_for_wd = 0;
+            {
+                std::lock_guard lock(mutex_);
+                current_lifecycle = lifecycle_;
+                current_stream_id_for_wd = decoder_stream_id_;
+            }
+            LanWatchdogSample wd_sample{};
+            wd_sample.now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                lan_now.time_since_epoch()).count();
+            wd_sample.is_streaming = (current_state == SessionState::Streaming);
+            wd_sample.work_mode = static_cast<int>(session_->work_mode());
+            wd_sample.is_video_work_mode =
+                session_->work_mode() != protocol::WorkMode::KeyboardTrackpad &&
+                session_->work_mode() != protocol::WorkMode::DrawingTablet;
+            wd_sample.surface_attached =
+                decoder_ != nullptr && decoder_->surface_attached();
+            wd_sample.is_background = (current_lifecycle == "background");
+            wd_sample.stream_id = current_stream_id_for_wd;
+            wd_sample.frames_received = frames_received_;
+            wd_sample.frames_dropped_waiting_keyframe =
+                latest_decoder.frames_dropped_waiting_keyframe;
+            wd_sample.frames_submitted = latest_decoder.frames_submitted;
+            wd_sample.frames_rendered = latest_decoder.frames_rendered;
+            wd_sample.lan_unrecoverable = lstats_for_watchdog.unrecoverable_frames;
+            wd_sample.waiting_for_keyframe = latest_decoder.waiting_for_keyframe;
+            wd_sample.deferred_idr_pending = latest_decoder.deferred_idr_pending;
+            if (lan_stall_watchdog_.Evaluate(wd_sample) ==
+                LanRecoveryAction::RecoverDecoder) {
+                RecoverDecoder("lan_render_stall");
+                (void)lan_client.flush_tx();
+            }
             const auto clock_est = session_->clock_estimate();
             const auto host_caps = session_->host_capabilities();
             const auto tablet_info = session_->tablet_target_info();
@@ -3386,6 +3439,9 @@ std::string DeviceEngine::SnapshotJson() const
          << "\"decoderKeyframesRendered\":" << decoder_stats.keyframes_rendered << ","
          << "\"decoderSubmitted\":" << decoder_stats.frames_submitted << ","
          << "\"decoderDropped\":" << decoder_stats.frames_dropped << ","
+         << "\"decoderWaitingKeyframeDrops\":" << decoder_stats.frames_dropped_waiting_keyframe << ","
+         << "\"decoderWaitingForKeyframe\":" << (decoder_stats.waiting_for_keyframe ? "true" : "false") << ","
+         << "\"decoderDeferredIdrPending\":" << (decoder_stats.deferred_idr_pending ? "true" : "false") << ","
          << "\"decoderErrors\":" << decoder_stats.output_errors << ","
          << "\"decoderPushMaxGapMs\":" << decoder_stats.push_max_gap_ms << ","
          << "\"decoderOutMinGapMs\":" << decoder_stats.out_min_gap_ms << ","

@@ -6,6 +6,7 @@ import {
   lanTransportDisplayName,
   TrustedLanHost
 } from '../deskmate/LanConnectionManager';
+import { DisplayRecoveryWatchdog } from '../deskmate/DisplayRecoveryWatchdog';
 import { BackgroundAudioKeeper } from '../deskmate/BackgroundAudioKeeper';
 import { MicPermissionToken, MicSessionGate } from '../deskmate/MicSessionGate';
 import {
@@ -476,7 +477,7 @@ struct Index {
         this.lastSampleAt = 0;
         this.lastRenderProgressAt = 0;
         this.lastRenderedObserved = 0;
-        this.lastFramesReceivedObserved = 0;
+        this.displayRecoveryWatchdog.reset(0);
         this.reconnectBaselineRendered = 0;
         this.reconnectSawTransition = false;
         this.nonStreamingSince = 0;
@@ -571,7 +572,7 @@ struct Index {
   private lastBatterySampleAt: number = 0;
   private lastRenderProgressAt: number = 0;
   private lastRenderedObserved: number = 0;
-  private lastFramesReceivedObserved: number = 0;
+  private readonly displayRecoveryWatchdog: DisplayRecoveryWatchdog = new DisplayRecoveryWatchdog();
   private reconnectBaselineRendered: number = 0;
   private reconnectSawTransition: boolean = false;
   private nonStreamingSince: number = 0;
@@ -1319,9 +1320,10 @@ struct Index {
     this.lastDropped = 0;
     this.lastRxBytes = 0;
     this.lastSampleAt = 0;
+    const resetNow: number = Date.now();
     this.lastRenderedObserved = 0;
-    this.lastFramesReceivedObserved = 0;
-    this.lastRenderProgressAt = Date.now();
+    this.lastRenderProgressAt = resetNow;
+    this.displayRecoveryWatchdog.reset(resetNow);
     this.nonStreamingSince = 0;
 
     if (!forceHard && this.link.state === 'connected' && native.isRunning()) {
@@ -1539,17 +1541,26 @@ struct Index {
       const receivedNow: number = parsed.framesReceived || 0;
       const inForegroundWithSurface: boolean =
         parsed.lifecycle !== 'background' && parsed.surface === 'attached';
-      if (renderedNow > 0 && renderedNow !== this.lastRenderedObserved) {
-        this.lastRenderedObserved = renderedNow;
-        this.lastFramesReceivedObserved = receivedNow;
-        this.lastRenderProgressAt = now;
-      } else if (this.lastRenderProgressAt === 0 || !inForegroundWithSurface ||
-          receivedNow <= this.lastFramesReceivedObserved) {
-        if (receivedNow < this.lastFramesReceivedObserved) {
-          this.lastFramesReceivedObserved = receivedNow;
-        }
-        this.lastRenderProgressAt = now;
-      }
+      const isLanTransport: boolean =
+        this.lanSessionActive ||
+        (parsed.transport !== undefined && parsed.transport.startsWith('lan'));
+      const watchdogRenderDead: boolean = this.displayRecoveryWatchdog.evaluateRenderDead({
+        nowMs: now,
+        isLanTransport: isLanTransport,
+        isStreaming: parsed.session === 'streaming',
+        inForegroundWithSurface: inForegroundWithSurface,
+        workMode: parsed.workMode || this.currentWorkMode,
+        fps: this.fps,
+        framesReceived: receivedNow,
+        framesDroppedWaitingKeyframe: parsed.decoderWaitingKeyframeDrops || 0,
+        framesSubmitted: parsed.decoderSubmitted || 0,
+        framesRendered: renderedNow,
+        lanUnrecoverable: parsed.lanUnrecoverable || 0,
+        decoderRecoveries: parsed.decoderRecoveries || 0,
+        waitingForKeyframe: parsed.decoderWaitingForKeyframe === true
+      });
+      this.lastRenderedObserved = this.displayRecoveryWatchdog.getLastRenderedObserved();
+      this.lastRenderProgressAt = this.displayRecoveryWatchdog.getLastRenderProgressAtMs();
 
       this.displayTransition.onSessionSample(
         this.page === 'display',
@@ -1624,9 +1635,7 @@ struct Index {
           } else {
             this.nonStreamingSince = 0;
           }
-          const renderDead: boolean =
-            parsed.session === 'streaming' && this.fps === 0 &&
-            (now - this.lastRenderProgressAt) >= 4000;
+          const renderDead: boolean = watchdogRenderDead;
           const nonStreamingGraceMs: number = inLiveReconfigure ? 6000 : 2000;
           const sessionDead: boolean =
             this.nonStreamingSince > 0 && (now - this.nonStreamingSince) >= nonStreamingGraceMs;
@@ -2697,7 +2706,9 @@ struct Index {
   }
 
   private resetDisplayWatchdogForEntry(): void {
-    this.lastRenderProgressAt = Date.now();
+    const now: number = Date.now();
+    this.lastRenderProgressAt = now;
+    this.displayRecoveryWatchdog.reset(now);
     this.nonStreamingSince = 0;
     this.displayReconnectPending = false;
     this.displayReconnectDeadline = 0;
