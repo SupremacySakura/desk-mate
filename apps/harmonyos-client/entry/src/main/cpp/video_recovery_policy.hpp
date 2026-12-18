@@ -52,17 +52,19 @@ struct VideoQueueRecoveryStats {
 class VideoQueueRecoveryPolicy {
 public:
     void Reset(bool initial_waiting_for_keyframe = false,
-               std::int64_t initial_idr_request_ns = 0)
+               std::int64_t initial_idr_request_ns = 0,
+               bool lan_mode = true)
     {
         stats_ = VideoQueueRecoveryStats{};
         stats_.waiting_for_keyframe = initial_waiting_for_keyframe;
-        last_idr_request_ns_ = initial_idr_request_ns;
+        lan_mode_ = lan_mode;
+        last_idr_request_ns_ = lan_mode ? initial_idr_request_ns : 0;
         idr_request_ready_ = false;
     }
 
     void SyncThrottleAnchor(std::int64_t anchor_ns)
     {
-        if (anchor_ns > 0) {
+        if (lan_mode_ && anchor_ns > 0) {
             last_idr_request_ns_ = anchor_ns;
         }
     }
@@ -73,12 +75,14 @@ public:
         VideoPushOutcome out{};
         ++stats_.frames_received;
         if (keyframe) {
-            // Keyframe recovery arrived: clear waiting state and cancel any
-            // scheduled/unconsumed IDR request so we never trigger a redundant
-            // IDR after recovery already completed.
             stats_.waiting_for_keyframe = false;
-            stats_.deferred_idr_pending = false;
-            idr_request_ready_ = false;
+            if (lan_mode_) {
+                // Keyframe recovery arrived on LAN: cancel any scheduled or
+                // unconsumed IDR request so we never trigger a redundant IDR
+                // after recovery already completed.
+                stats_.deferred_idr_pending = false;
+                idr_request_ready_ = false;
+            }
             if (queued_size > 0) {
                 out.clear_stale_queue = true;
                 out.stale_dropped = queued_size;
@@ -90,14 +94,24 @@ public:
         }
         if (stats_.waiting_for_keyframe) {
             ++stats_.frames_dropped_waiting_keyframe;
-            ScheduleOrEmitIdrLocked(now_ns);
+            if (lan_mode_) {
+                ScheduleOrEmitIdrLocked(now_ns);
+            }
             out.decision = VideoPushDecision::DropWaitingKeyframe;
             return out;
         }
         if (queued_size >= kVideoMaxQueuedFrames) {
             stats_.waiting_for_keyframe = true;
             ++stats_.frames_dropped_waiting_keyframe;
-            ScheduleOrEmitIdrLocked(now_ns);
+            if (lan_mode_) {
+                ScheduleOrEmitIdrLocked(now_ns);
+            } else if (last_idr_request_ns_ == 0 ||
+                       now_ns - last_idr_request_ns_ >= kVideoMinIdrRequestIntervalNs) {
+                // Baseline 77f25b3 USB behavior: stamp cooldown at overflow
+                // time and arm a single consumable request.
+                last_idr_request_ns_ = now_ns;
+                idr_request_ready_ = true;
+            }
             out.decision = VideoPushDecision::DropOverflow;
             return out;
         }
@@ -109,6 +123,9 @@ public:
     bool HasPendingKeyframeRequest(std::int64_t now_ns,
                                    std::int64_t external_last_idr_ns = 0) const
     {
+        if (!lan_mode_) {
+            return idr_request_ready_;
+        }
         if (!idr_request_ready_ && !stats_.waiting_for_keyframe) {
             return false;
         }
@@ -150,6 +167,14 @@ public:
     // Legacy single-step API preserved for USB DrainVideo().
     bool ConsumeKeyframeRequest(std::int64_t now_ns)
     {
+        if (!lan_mode_) {
+            if (!idr_request_ready_) {
+                return false;
+            }
+            idr_request_ready_ = false;
+            ++stats_.idr_requests_emitted;
+            return true;
+        }
         if (!HasPendingKeyframeRequest(now_ns)) {
             return false;
         }
@@ -193,6 +218,7 @@ private:
     VideoQueueRecoveryStats stats_{};
     std::int64_t last_idr_request_ns_ = 0;
     bool idr_request_ready_ = false;
+    bool lan_mode_ = true;
 };
 
 struct LanRecoveryCoordinatorStats {
@@ -301,10 +327,11 @@ public:
         }
         protocol_recovery_latched_ = true;
         active_recovery_id_ = recovery_id;
-        if (response_window_until_ms_ == 0 && !in_flight_grace_granted_) {
+        const std::int64_t now_ms = now_ns / 1'000'000LL;
+        if (!in_flight_grace_granted_ &&
+            (response_window_until_ms_ == 0 || now_ms >= response_window_until_ms_)) {
             in_flight_grace_granted_ = true;
-            response_window_until_ms_ =
-                (now_ns / 1'000'000LL) + kLanIdrResponseWindowMs;
+            response_window_until_ms_ = now_ms + kLanIdrResponseWindowMs;
         }
         return true;
     }
@@ -335,7 +362,8 @@ public:
                 ++duplicate_idr_requests_;
                 // Never refresh throttle_anchor_ns_ or last_accepted_idr_ns_,
                 // and grant at most ONE bounded window for this in-flight cycle.
-                if (response_window_until_ms_ == 0 && !in_flight_grace_granted_) {
+                if (!in_flight_grace_granted_ &&
+                    (response_window_until_ms_ == 0 || now_ms >= response_window_until_ms_)) {
                     in_flight_grace_granted_ = true;
                     response_window_until_ms_ = now_ms + kLanIdrResponseWindowMs;
                 }
@@ -354,10 +382,8 @@ public:
 
     void OnKeyframeEnqueued(std::int64_t now_ms, bool was_waiting_for_keyframe)
     {
-        protocol_recovery_in_flight_ = false;
-        protocol_recovery_latched_ = false;
-        in_flight_grace_granted_ = false;
-        active_recovery_id_.reset();
+        // A UDP keyframe enqueue does not confirm TCP DeviceRecoveryGate cleared;
+        // keep protocol recovery latch/id tied strictly to DeviceSession.
         if (was_waiting_for_keyframe && !keyframe_decode_grace_granted_) {
             keyframe_decode_grace_granted_ = true;
             const std::int64_t decode_until = now_ms + kLanKeyframeDecodeGraceMs;
@@ -369,11 +395,9 @@ public:
 
     void OnFrameRendered()
     {
+        // Render progress resets response window & decode grace only; it must
+        // never clear an active protocol recovery cycle latch or recovery_id.
         response_window_until_ms_ = 0;
-        protocol_recovery_in_flight_ = false;
-        protocol_recovery_latched_ = false;
-        in_flight_grace_granted_ = false;
-        active_recovery_id_.reset();
         keyframe_decode_grace_granted_ = false;
     }
 
@@ -722,9 +746,10 @@ public:
 
         const bool has_activity =
             sample.frames_received > last_received_ ||
-            sample.frames_submitted > last_submitted_ ||
-            sample.frames_dropped_waiting_keyframe > last_waiting_drops_ ||
-            sample.lan_unrecoverable > last_unrecoverable_;
+            (sample.is_lan_transport &&
+             (sample.frames_submitted > last_submitted_ ||
+              sample.frames_dropped_waiting_keyframe > last_waiting_drops_ ||
+              sample.lan_unrecoverable > last_unrecoverable_));
         if (!has_activity) {
             last_render_progress_at_ms_ = sample.now_ms;
             return DisplayWatchdogAction::None;

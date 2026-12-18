@@ -1369,6 +1369,261 @@ void TestGatedRecoverySuppressesRepeatedCallsAndLogs500Iterations()
     }
 }
 
+// ============================================================================
+// Round 3 regression #1:
+// USB baseline 77f25b3 behavior restored & contrasted with LAN.
+// ============================================================================
+void TestUsbBaselineRestoredAndContrastedWithLan()
+{
+    const char *name = "round3_usb_baseline_vs_lan";
+
+    // 1A: USB opened at 1000ms, waiting with no keyframe through 3001ms -> 0 IDR emitted.
+    {
+        VideoQueueRecoveryPolicy usb;
+        usb.Reset(/*initial_waiting_for_keyframe=*/true,
+                  /*initial_idr_request_ns=*/MsToNs(1000),
+                  /*lan_mode=*/false);
+        Check(usb.last_idr_request_ns() == 0, name,
+              "1A: USB Reset ignores open_now anchor (last_idr_request_ns == 0)");
+        Check(!usb.HasPendingKeyframeRequest(MsToNs(3001)), name,
+              "1A: USB does not proactively emit IDR at 3001ms while initially waiting");
+        Check(!usb.ConsumeKeyframeRequest(MsToNs(3001)), name,
+              "1A: USB ConsumeKeyframeRequest returns false at 3001ms");
+        // Drop a P-frame while waiting -> still does NOT arm IDR.
+        const auto drop = usb.OnPush(0, MsToNs(3001), /*keyframe=*/false);
+        Check(drop.decision == VideoPushDecision::DropWaitingKeyframe, name,
+              "1A: USB drops P-frame while initially waiting");
+        Check(!usb.ConsumeKeyframeRequest(MsToNs(3001)), name,
+              "1A: USB still does not emit IDR after waiting P-frame");
+
+        // Contrast: LAN opened at 1000ms DOES defer-emit at 3000ms.
+        VideoQueueRecoveryPolicy lan;
+        lan.Reset(/*initial_waiting_for_keyframe=*/true,
+                  /*initial_idr_request_ns=*/MsToNs(1000),
+                  /*lan_mode=*/true);
+        Check(!lan.HasPendingKeyframeRequest(MsToNs(2999)), name,
+              "1A: LAN suppresses before 2s open cooldown");
+        Check(lan.HasPendingKeyframeRequest(MsToNs(3000)), name,
+              "1A: LAN emits deferred IDR at 3000ms");
+    }
+
+    // 1B: USB receives keyframe within first 2s, fills 48 frames + incoming P-frame ->
+    // consumable once same round; empty polls crossing 2s do NOT re-emit.
+    {
+        VideoQueueRecoveryPolicy usb;
+        usb.Reset(true, 0, /*lan_mode=*/false);
+        (void)usb.OnPush(0, MsToNs(1100), /*keyframe=*/true);
+        std::size_t q = 1;
+        for (int i = 0; i < 47; ++i) {
+            (void)usb.OnPush(q, MsToNs(1200 + i * 8), /*keyframe=*/false);
+            ++q;
+        }
+        Check(q == kVideoMaxQueuedFrames, name, "1B: USB queue reached 48 frames");
+        const auto ov = usb.OnPush(q, MsToNs(1600), /*keyframe=*/false);
+        Check(ov.decision == VideoPushDecision::DropOverflow, name,
+              "1B: USB overflow drops P-frame");
+        Check(usb.stats().waiting_for_keyframe, name,
+              "1B: USB enters waiting_for_keyframe on overflow");
+        Check(usb.ConsumeKeyframeRequest(MsToNs(1600)), name,
+              "1B: USB consumes overflow IDR once immediately");
+        Check(!usb.ConsumeKeyframeRequest(MsToNs(1601)), name,
+              "1B: USB second consume same round is false");
+        // Empty polls crossing 2s (1600 -> 3600 -> 5000ms) MUST NOT re-emit!
+        Check(!usb.HasPendingKeyframeRequest(MsToNs(3600)), name,
+              "1B: USB empty poll at +2000ms does not re-emit");
+        Check(!usb.ConsumeKeyframeRequest(MsToNs(3600)), name,
+              "1B: USB consume at +2000ms is false");
+        Check(!usb.ConsumeKeyframeRequest(MsToNs(5000)), name,
+              "1B: USB consume at +3400ms is false");
+        Check(usb.stats().idr_requests_emitted == 1, name,
+              "1B: USB total emitted == 1");
+    }
+
+    // 1C: USB same-batch overflow followed by keyframe arrival preserves baseline
+    // 77f25b3 semantics: keyframe clears waiting_for_keyframe and stale queue,
+    // while keeping the already-armed consumable request.
+    {
+        VideoQueueRecoveryPolicy usb;
+        usb.Reset(true, 0, /*lan_mode=*/false);
+        (void)usb.OnPush(0, MsToNs(1000), /*keyframe=*/true);
+        const auto ov = usb.OnPush(kVideoMaxQueuedFrames, MsToNs(1500), /*keyframe=*/false);
+        Check(ov.decision == VideoPushDecision::DropOverflow, name, "1C: USB overflow armed IDR");
+        const auto kf = usb.OnPush(kVideoMaxQueuedFrames, MsToNs(1505), /*keyframe=*/true);
+        Check(kf.decision == VideoPushDecision::Enqueue && kf.clear_stale_queue &&
+                  kf.stale_dropped == kVideoMaxQueuedFrames,
+              name, "1C: USB keyframe enqueued and clears stale 48 frames");
+        Check(!usb.stats().waiting_for_keyframe, name,
+              "1C: USB keyframe clears waiting_for_keyframe");
+        Check(usb.ConsumeKeyframeRequest(MsToNs(1510)), name,
+              "1C: USB preserves baseline same-batch armed request after keyframe");
+        Check(!usb.ConsumeKeyframeRequest(MsToNs(1511)), name,
+              "1C: USB request consumed only once");
+    }
+
+    // 1D: USB DisplayRecoveryWatchdog ignores LAN-only activity signals
+    // (framesSubmitted, framesDroppedWaitingKeyframe, lanUnrecoverable) and
+    // checks framesReceived only.
+    {
+        DisplayRecoveryWatchdog wd;
+        wd.Reset(1000);
+        DisplayWatchdogSample s{};
+        s.now_ms = 1000;
+        s.is_lan_transport = false;
+        s.is_streaming = true;
+        s.in_foreground_with_surface = true;
+        s.work_mode = 1;
+        s.fps = 60;
+        s.frames_received = 100;
+        s.frames_rendered = 100;
+        (void)wd.Evaluate(s);
+
+        s.now_ms = 5000;
+        s.fps = 0;
+        s.frames_submitted = 200;
+        s.frames_dropped_waiting_keyframe = 50;
+        s.lan_unrecoverable = 10;
+        Check(wd.Evaluate(s) == DisplayWatchdogAction::None, name,
+              "1D: USB watchdog ignores submitted/waitingDrops/lanUnrecoverable");
+
+        // Advance past another 4000ms with framesReceived advancing -> triggers reconnect.
+        s.now_ms = 9000;
+        s.frames_received = 101;
+        Check(wd.Evaluate(s) == DisplayWatchdogAction::TriggerReconnect, name,
+              "1D: USB watchdog triggers reconnect at 4s when framesReceived advances");
+    }
+}
+
+// ============================================================================
+// Round 3 regression #2:
+// Decouple protocol recovery cycle from render progress & UDP keyframes;
+// expired old response_window_until_ms must never block a new cycle's grace.
+// ============================================================================
+void TestRound3ProtocolRecoveryDecoupledFromRenderAndUdpKeyframe()
+{
+    const char *name = "round3_protocol_cycle_decoupled";
+
+    // 2A: Real DeviceSession keeping same recovery_id: 500x2ms polls with
+    // old-frame renders interleaved MUST NOT clear latch, re-log, re-call
+    // request_idr(), or grant another 800ms grace.
+    {
+        LanRecoveryHarness h;
+        h.AdvanceMs(2100);  // t = 3100ms
+        Check(h.device.request_idr() == SessionCommandStatus::Ok, name,
+              "2A: activate external protocol recovery gate");
+        h.PumpBoth(2);
+        Check(h.device.recovery_gated(), name, "2A: recovery_gated == true");
+        const auto first_id = h.device.recovery_id();
+
+        const std::uint64_t local_calls_before = h.local_request_idr_calls;
+        const std::uint64_t logs_before = h.idr_log_emissions;
+        const std::uint64_t wire_before = h.WireRequestIdrPackets();
+
+        // First observation grants single 800ms window and logs once.
+        Check(h.DrainKeyframeRequest() == IdrRequestResult::SuppressedInFlight, name,
+              "2A: initial observation suppressed");
+        const std::int64_t initial_window = h.coordinator.response_window_until_ms();
+        Check(initial_window == 3100 + kLanIdrResponseWindowMs, name,
+              "2A: initial 800ms window == 3900ms");
+        Check(h.idr_log_emissions - logs_before == 1, name,
+              "2A: logged exactly once on first observation");
+
+        // 500x2ms loop with interleaved old-frame renders (OnFrameRendered)
+        for (int i = 0; i < 500; ++i) {
+            h.AdvanceMs(2);
+            h.PumpBoth(1);
+            if (i % 25 == 0) {
+                h.decoder_policy.OnFrameRendered();
+                h.coordinator.OnFrameRendered();
+            }
+            const IdrRequestResult res = h.DrainKeyframeRequest();
+            Check(res == IdrRequestResult::SuppressedInFlight, name,
+                  "2A: suppressed even after interleaved old-frame render");
+        }
+        Check(h.device.recovery_id() == first_id, name,
+              "2A: same recovery_id throughout 500x2ms loop");
+        Check(h.local_request_idr_calls == local_calls_before, name,
+              "2A: 0 redundant local request_idr() calls");
+        Check(h.idr_log_emissions - logs_before == 1, name,
+              "2A: NO duplicate log after old-frame renders");
+        Check(h.coordinator.response_window_until_ms() == 0, name,
+              "2A: old-frame render did NOT re-grant another 800ms grace");
+        const std::uint64_t new_wire = h.WireRequestIdrPackets() - wire_before;
+        Check(new_wire >= 5 && new_wire <= 8, name,
+              "2A: core 150ms protocol retries preserved");
+    }
+
+    // 2B: UDP keyframe arrives while TCP recovery_gated is still true (same
+    // recovery_id), then queue overflows again -> zero extra local calls,
+    // zero duplicate logs, no second 800ms grace.
+    {
+        LanRecoveryHarness h;
+        h.AdvanceMs(2100);  // t = 3100ms
+        Check(h.device.request_idr() == SessionCommandStatus::Ok, name,
+              "2B: activate external protocol recovery gate");
+        h.PumpBoth(2);
+        Check(h.device.recovery_gated(), name, "2B: recovery_gated == true");
+
+        const std::uint64_t local_calls_before = h.local_request_idr_calls;
+        const std::uint64_t logs_before = h.idr_log_emissions;
+
+        Check(h.DrainKeyframeRequest() == IdrRequestResult::SuppressedInFlight, name,
+              "2B: first observation suppressed");
+        const std::int64_t window_after_first = h.coordinator.response_window_until_ms();
+        Check(h.idr_log_emissions - logs_before == 1, name, "2B: 1 observation log");
+
+        // UDP keyframe arrives at t = 3200ms (TCP gate still active!).
+        h.AdvanceMs(100);
+        h.PushUdpFrame(/*keyframe=*/true, /*render_it=*/false);
+        Check(h.device.recovery_gated(), name, "2B: TCP gate still active after UDP keyframe");
+
+        // Re-overflow 48 frames + P-frame at t = 4200ms (after first 800ms window expired).
+        h.AdvanceMs(1000);
+        for (int i = 0; i < 48; ++i) {
+            h.PushUdpFrame(/*keyframe=*/false, /*render_it=*/false);
+        }
+        h.PushUdpFrame(/*keyframe=*/false, /*render_it=*/false);
+        const IdrRequestResult res_after_reoverflow = h.DrainKeyframeRequest();
+        Check(res_after_reoverflow == IdrRequestResult::SuppressedInFlight, name,
+              "2B: re-overflow under same active recovery_id stays SuppressedInFlight");
+        Check(h.local_request_idr_calls == local_calls_before, name,
+              "2B: 0 extra local request_idr() calls after UDP keyframe + re-overflow");
+        Check(h.idr_log_emissions - logs_before == 1, name,
+              "2B: 0 duplicate logs after UDP keyframe + re-overflow");
+        Check(h.coordinator.response_window_until_ms() == window_after_first, name,
+              "2B: NO second 800ms grace granted for same in-flight recovery_id");
+    }
+
+    // 2C: Expired old response_window_until_ms must NOT block a NEW recovery_id
+    // cycle from getting its single bounded 800ms grace.
+    {
+        LanVideoRecoveryCoordinator c;
+        c.OnDecoderOpened(1, MsToNs(1000));
+        Check(c.ObserveActiveProtocolRecovery(1, MsToNs(3100)), name,
+              "2C: cycle 1 observed");
+        Check(c.response_window_until_ms() == 3900, name,
+              "2C: cycle 1 window == 3900ms");
+
+        // Old window (3900ms) is expired when recovery_id=2 begins at 5000ms.
+        Check(c.ObserveActiveProtocolRecovery(2, MsToNs(5000)), name,
+              "2C: cycle 2 observed as new recovery cycle");
+        Check(c.response_window_until_ms() == 5800, name,
+              "2C: expired old window did NOT block cycle 2's 800ms grace");
+
+        // Same cycle 2 repeated observation must NOT extend grace again.
+        Check(!c.ObserveActiveProtocolRecovery(2, MsToNs(5400)), name,
+              "2C: repeated cycle 2 suppressed");
+        Check(c.response_window_until_ms() == 5800, name,
+              "2C: cycle 2 window NOT extended");
+
+        // Gate clears -> cycle 3 enters at 7000ms -> gets fresh 800ms grace.
+        c.SyncProtocolRecoveryState(/*recovery_gated=*/false, std::nullopt);
+        Check(c.ObserveActiveProtocolRecovery(3, MsToNs(7000)), name,
+              "2C: cycle 3 after gate clear observed");
+        Check(c.response_window_until_ms() == 7800, name,
+              "2C: cycle 3 gets fresh 800ms grace");
+    }
+}
+
 }  // namespace
 
 int main()
@@ -1384,6 +1639,8 @@ int main()
     TestSharedThrottleAcrossSurfaceAndForegroundRecovery();
     TestRebuildTimingSeparatesStartAndActualIdrRequest();
     TestGatedRecoverySuppressesRepeatedCallsAndLogs500Iterations();
+    TestUsbBaselineRestoredAndContrastedWithLan();
+    TestRound3ProtocolRecoveryDecoupledFromRenderAndUdpKeyframe();
 
     if (g_failures > 0) {
         std::printf("FAILED: %d assertion(s) failed\n", g_failures);

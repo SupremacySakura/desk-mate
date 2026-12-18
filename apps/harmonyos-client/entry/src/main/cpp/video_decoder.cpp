@@ -334,7 +334,7 @@ bool VideoDecoder::DestroyCodec()
     {
         std::lock_guard lock(mutex_);
         queued_.clear();
-        recovery_policy_.Reset(false, 0);
+        recovery_policy_.Reset(false, 0, lan_mode_);
         stats_.waiting_for_keyframe = false;
         stats_.deferred_idr_pending = false;
         input_ready_.clear();
@@ -347,7 +347,7 @@ bool VideoDecoder::DestroyCodec()
     return result == AV_ERR_OK;
 }
 
-bool VideoDecoder::Open(const DecoderConfig &config, void *native_window)
+bool VideoDecoder::Open(const DecoderConfig &config, void *native_window, bool lan_mode)
 {
     Close();
     const int norm_dr = (config.dynamic_range_mode == 1 || config.dynamic_range_mode == 2)
@@ -381,8 +381,10 @@ bool VideoDecoder::Open(const DecoderConfig &config, void *native_window)
         stats_.height = config.height;
         last_error_.clear();
         stop_control_ = false;
+        lan_mode_ = lan_mode;
         recovery_policy_.Reset(/*initial_waiting_for_keyframe=*/true,
-                               /*initial_idr_request_ns=*/open_now_ns);
+                               /*initial_idr_request_ns=*/lan_mode ? open_now_ns : 0,
+                               /*lan_mode=*/lan_mode);
         stats_.waiting_for_keyframe = true;
         stats_.deferred_idr_pending = false;
         consecutive_errors_ = 0;
@@ -409,8 +411,9 @@ bool VideoDecoder::Open(const DecoderConfig &config, void *native_window)
 bool VideoDecoder::Reconfigure(const DecoderConfig &config)
 {
     const void *window = native_window_;
+    const bool lan_mode = lan_mode_;
     Close();
-    return Open(config, const_cast<void *>(window));
+    return Open(config, const_cast<void *>(window), lan_mode);
 }
 
 void VideoDecoder::Close()

@@ -48,7 +48,7 @@ public:
 
     static const HardwareCapabilities &ProbeHardwareCapabilities();
 
-    bool Open(const DecoderConfig &config, void *native_window);
+    bool Open(const DecoderConfig &config, void *native_window, bool lan_mode = false);
     bool Reconfigure(const DecoderConfig &config);
     void Close();
 
@@ -180,6 +180,7 @@ private:
     bool stop_control_ = false;
     std::thread control_thread_;
     std::deque<PendingFrame> queued_;
+    bool lan_mode_ = false;
     VideoQueueRecoveryPolicy recovery_policy_{};
     // Input buffers the codec handed us but we had no frame for yet. Dropping
     // one would permanently shrink the codec's buffer pool and eventually

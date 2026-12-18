@@ -1499,6 +1499,7 @@ bool DeviceEngine::EnsureDecoder()
     std::optional<StreamProfile> profile;
     std::uint32_t target_stream_id = 0;
     void *window = nullptr;
+    bool is_lan_transport = false;
     {
         std::lock_guard lock(mutex_);
         surface_dirty_ = false;
@@ -1508,6 +1509,7 @@ bool DeviceEngine::EnsureDecoder()
         profile = pending_profile_;
         target_stream_id = active_stream_.has_value() ? active_stream_->video_stream_id : 0;
         window = native_window_;
+        is_lan_transport = (transport_kind_ == TransportKind::Lan);
     }
     if (!profile.has_value()) {
         return false;
@@ -1530,11 +1532,9 @@ bool DeviceEngine::EnsureDecoder()
         active_color_profile_.load(std::memory_order_acquire),
         config.dynamic_range_mode,
         config.is_10bit);
-    const bool ok = decoder_->Open(config, window);
-    bool is_lan_transport = false;
+    const bool ok = decoder_->Open(config, window, is_lan_transport);
     {
         std::lock_guard lock(mutex_);
-        is_lan_transport = (transport_kind_ == TransportKind::Lan);
         profile_dirty_ = false;
         if (ok) {
             decoder_stream_id_ = target_stream_id;
@@ -1720,7 +1720,7 @@ void DeviceEngine::RecoverDecoder(const char *reason)
         stall_last_received_ = frames_received_;
         stall_last_rendered_ =
             decoder_ != nullptr ? decoder_->stats().frames_rendered : 0;
-        stall_since_ = std::chrono::steady_clock::now();
+        stall_since_ = rebuild_start;
         if (ok && session_ != nullptr &&
             session_->state() == SessionState::Streaming) {
             (void)session_->request_idr();

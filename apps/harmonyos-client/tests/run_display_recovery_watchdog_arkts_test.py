@@ -354,7 +354,7 @@ check(DISPLAY_LOCAL_RECOVERY_GRACE_MS === 2500, "constants", "2.5s single grace"
   })), "lan_single_grace", "5100ms triggers reconnect (no second grace extension)");
 }
 
-// 4. USB transport: does NOT get LAN 2.5s grace extension; reconnects at 4000ms
+// 4. USB transport: does NOT get LAN 2.5s grace extension and checks framesReceived only
 {
   const wd = new DisplayRecoveryWatchdog();
   wd.reset(1000);
@@ -365,6 +365,17 @@ check(DISPLAY_LOCAL_RECOVERY_GRACE_MS === 2500, "constants", "2.5s single grace"
   check(wd.evaluateRenderDead(makeSample({
     nowMs: 5000, isLanTransport: false, fps: 0, framesReceived: 300, decoderRecoveries: 1
   })), "usb_4s", "USB triggers reconnect at 4s without LAN grace");
+
+  const wdUsbActivity = new DisplayRecoveryWatchdog();
+  wdUsbActivity.reset(1000);
+  wdUsbActivity.evaluateRenderDead(makeSample({ nowMs: 1000, isLanTransport: false, framesRendered: 100 }));
+  check(!wdUsbActivity.evaluateRenderDead(makeSample({
+    nowMs: 5000, isLanTransport: false, fps: 0,
+    framesSubmitted: 250, framesDroppedWaitingKeyframe: 50, lanUnrecoverable: 10
+  })), "usb_activity_guard", "USB ignores LAN-only activity fields when framesReceived is unchanged");
+  check(wdUsbActivity.evaluateRenderDead(makeSample({
+    nowMs: 9000, isLanTransport: false, fps: 0, framesReceived: 101
+  })), "usb_activity_guard", "USB triggers reconnect at 4s once framesReceived advances");
 }
 
 // 5. Static desktop: no new received/submitted/waitingDrops/unrecoverable -> NO reconnect

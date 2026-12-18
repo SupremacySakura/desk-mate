@@ -94,9 +94,10 @@ export class DisplayRecoveryWatchdog {
 
     const hasActivity: boolean =
       sample.framesReceived > this.lastReceived ||
-      sample.framesSubmitted > this.lastSubmitted ||
-      sample.framesDroppedWaitingKeyframe > this.lastWaitingDrops ||
-      sample.lanUnrecoverable > this.lastUnrecoverable;
+      (sample.isLanTransport &&
+        (sample.framesSubmitted > this.lastSubmitted ||
+          sample.framesDroppedWaitingKeyframe > this.lastWaitingDrops ||
+          sample.lanUnrecoverable > this.lastUnrecoverable));
     if (!hasActivity) {
       this.lastRenderProgressAtMs = sample.nowMs;
       return false;
