@@ -23,12 +23,10 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.ParcelFileDescriptor;
-import android.os.SystemClock;
 import android.text.TextUtils;
 import android.util.TypedValue;
 import android.view.Display;
 import android.view.Gravity;
-import android.view.MotionEvent;
 import android.view.Surface;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
@@ -114,12 +112,17 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private final DisplayTransitionState displayTransition = new DisplayTransitionState();
 
     private DisplayHudController displayHudController;
-    private final PenInputRouter displayPenInputRouter = new PenInputRouter();
-    private final CanvasGestureRecognizer displayGestureRecognizer = new CanvasGestureRecognizer();
-    private boolean hadActiveFingerContacts;
-    private boolean hadLegacyDirectFingerContacts;
-    private boolean displayCanvasTouchActive;
-    private boolean displayMultiFingerBlocked;
+    private final DisplayInputController displayInput = new DisplayInputController(
+        new DisplayInputController.Host() {
+            @Override public long nativeHandle() { return nativeHandle; }
+            @Override public boolean supportsStylus() { return hostSupportsStylusPen; }
+            @Override public boolean supportsCanvasTouch() { return hostSupportsCanvasNativeTouch; }
+            @Override public boolean threeFingerEnabled() { return threeFingerGesture; }
+            @Override public boolean fourFingerEnabled() { return macFourFingerGesture; }
+            @Override public float density() { return getResources().getDisplayMetrics().density; }
+            @Override public void refreshGestureConfig() { syncDisplayGestureConfig(); }
+            @Override public void showShortcutToast(String text) { showDisplayGestureToast(text); }
+        });
     private boolean canvasGesturesEnabled = true;
     private String canvasGestureActivation = CanvasGestureRecognizer.ACTIVATION_STYLUS_WINDOW;
     private boolean penOnlyMode = false;
@@ -175,9 +178,6 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private boolean touchCaptureActive;
 
     private final Handler handler = new Handler(Looper.getMainLooper());
-    private int[] pointerIds = new int[10];
-    private float[] pointerXs = new float[10];
-    private float[] pointerYs = new float[10];
 
     private SharedPreferences prefs;
     private boolean isPhone;
@@ -429,7 +429,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             prefs.getString(CanvasGestureRecognizer.STORAGE_KEY_ACTIVATION,
                 CanvasGestureRecognizer.ACTIVATION_STYLUS_WINDOW));
         penOnlyMode = prefs.getBoolean(CanvasGestureRecognizer.STORAGE_KEY_PEN_ONLY, false);
-        displayPenInputRouter.setPressureCurveConfig(pressureCurveConfig);
+        displayInput.setPressureCurveConfig(pressureCurveConfig);
 
         isPhone = DeviceLayout.isPhoneDevice(this);
         compactLayout = DeviceLayout.isCompactLayout(this);
@@ -492,8 +492,10 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         }
 
         surfaceView.getHolder().addCallback(this);
-        surfaceView.setOnTouchListener((view, event) -> handleTouch(event));
-        surfaceView.setOnHoverListener((view, event) -> handleSurfaceHover(event));
+        surfaceView.setOnTouchListener((view, event) ->
+            started && touchCaptureActive && displayInput.handleTouch(surfaceView, event));
+        surfaceView.setOnHoverListener((view, event) ->
+            started && touchCaptureActive && displayInput.handleSurfaceHover(surfaceView, event));
 
         nativeHandle = NativeBridge.create();
         NativeBridge.setClipboardListener(nativeHandle, utf8Bytes -> {
@@ -761,17 +763,10 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         activityResumed = false;
         displayStallSince = 0L;
         micGate.onTransientPause();
-        displayPenInputRouter.cancelIfActive(nativeHandle, false, null);
-        displayGestureRecognizer.reset(true, displayGestureListener);
+        displayInput.cancelPen();
+        displayInput.resetGestures();
         hideDisplayGestureToastImmediate();
-        if (hadActiveFingerContacts && nativeHandle != 0L) {
-            NativeBridge.touchFrameWithOptions(
-                nativeHandle, true, displayCanvasTouchActive && hostSupportsCanvasNativeTouch,
-                0, null, null, null);
-            hadActiveFingerContacts = false;
-            hadLegacyDirectFingerContacts = false;
-            displayCanvasTouchActive = false;
-        }
+        displayInput.cancelActiveFingers();
         if (page == UiModels.Page.KEYBOARD || page == UiModels.Page.DRAWING_TABLET) {
             if (keyboardTrackpadView != null && page == UiModels.Page.KEYBOARD) {
                 keyboardTrackpadView.releaseAllTouchBarModifiers();
@@ -1106,14 +1101,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         lastSampleAt = 0L;
         engine = null;
         rawEngineJson = "{}";
-        displayPenInputRouter.cancelIfActive(nativeHandle, false, null);
-        displayPenInputRouter.resetPalmRejectionState();
-        displayGestureRecognizer.reset(true, displayGestureListener);
-        displayGestureRecognizer.clearStylusActivity();
+        displayInput.resetSession();
         hideDisplayGestureToastImmediate();
-        hadActiveFingerContacts = false;
-        hadLegacyDirectFingerContacts = false;
-        displayCanvasTouchActive = false;
         applyWindowPreferredRefreshRate(0.0f);
         syncBackgroundAudioKeepAlive(false);
         syncTouchCapture();
@@ -1782,7 +1771,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 hdrFallback8Bit = false;
                 hostSupportsClipboardSync = false;
                 applyWindowColorMode();
-                displayCanvasTouchActive = false;
+                displayInput.clearCanvasTouch();
                 fps = 0;
                 rxFps = 0;
                 dropRatePct = 0.0;
@@ -2154,7 +2143,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             sessionPortraitOverride = null;
             displayTransition.clear();
             syncDisplayTransitionUi();
-            displayGestureRecognizer.reset(true, displayGestureListener);
+            displayInput.resetGestures();
             hideDisplayGestureToastImmediate();
         }
         if (leavingKeyboard && keyboardTrackpadView != null) {
@@ -2212,11 +2201,10 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         if (active != touchCaptureActive) {
             touchCaptureActive = active;
             if (!active) {
-                displayGestureRecognizer.reset(true, displayGestureListener);
+                displayInput.resetGestures();
                 hideDisplayGestureToastImmediate();
-                displayPenInputRouter.cancelIfActive(nativeHandle, false, null);
-                hadActiveFingerContacts = false;
-                hadLegacyDirectFingerContacts = false;
+                displayInput.cancelPen();
+                displayInput.clearFingerContacts();
             }
             if (active) {
                 syncDisplayTrackpadTuning();
@@ -3641,11 +3629,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     }
 
     private void syncDisplayGestureConfig() {
-        displayGestureRecognizer.setConfig(
+        displayInput.configureGestures(
             canvasGesturesEnabled, canvasGestureActivation, isDisplayMacHost(), penOnlyMode);
-        if (!canvasGesturesEnabled && !penOnlyMode && !displayGestureRecognizer.isIdle()) {
-            displayGestureRecognizer.reset(true, displayGestureListener);
-        }
     }
 
     private void initDisplayGestureToastPill() {
@@ -3830,125 +3815,12 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         }
     }
 
-    private void sendDisplayShortcutSpec(CanvasGestureRecognizer.ShortcutSpec spec) {
-        if (nativeHandle == 0L || spec == null || spec.hidUsage == 0) return;
-        final int[] modUsages = new int[4];
-        final int[] modBits = new int[4];
-        int count = 0;
-        if ((spec.modMask & TabletExpressKeys.HID_MOD_CTRL) != 0) {
-            modUsages[count] = TabletExpressKeys.HID_KEY_LCTRL;
-            modBits[count++] = TabletExpressKeys.HID_MOD_CTRL;
-        }
-        if ((spec.modMask & TabletExpressKeys.HID_MOD_ALT) != 0) {
-            modUsages[count] = TabletExpressKeys.HID_KEY_LALT;
-            modBits[count++] = TabletExpressKeys.HID_MOD_ALT;
-        }
-        if ((spec.modMask & TabletExpressKeys.HID_MOD_SHIFT) != 0) {
-            modUsages[count] = TabletExpressKeys.HID_KEY_LSHIFT;
-            modBits[count++] = TabletExpressKeys.HID_MOD_SHIFT;
-        }
-        if ((spec.modMask & TabletExpressKeys.HID_MOD_META) != 0) {
-            modUsages[count] = TabletExpressKeys.HID_KEY_LMETA;
-            modBits[count++] = TabletExpressKeys.HID_MOD_META;
-        }
-        int runningMask = 0;
-        for (int i = 0; i < count; i++) {
-            runningMask |= modBits[i];
-            NativeBridge.sendInput(nativeHandle, TabletExpressKeys.KEY_KIND, 0,
-                runningMask | TabletExpressKeys.HID_FLAG_KEY_DOWN, 0f, 0f, 0f, 0f, modUsages[i]);
-        }
-        NativeBridge.sendInput(nativeHandle, TabletExpressKeys.KEY_KIND, 0,
-            runningMask | TabletExpressKeys.HID_FLAG_KEY_DOWN, 0f, 0f, 0f, 0f, spec.hidUsage);
-        NativeBridge.sendInput(nativeHandle, TabletExpressKeys.KEY_KIND, 0,
-            runningMask, 0f, 0f, 0f, 0f, spec.hidUsage);
-        for (int i = count - 1; i >= 0; i--) {
-            runningMask &= ~modBits[i];
-            NativeBridge.sendInput(nativeHandle, TabletExpressKeys.KEY_KIND, 0,
-                runningMask, 0f, 0f, 0f, 0f, modUsages[i]);
-        }
-    }
-
-    private final CanvasGestureRecognizer.Listener displayGestureListener =
-        new CanvasGestureRecognizer.Listener() {
-            @Override
-            public void onTriggerShortcut(CanvasGestureRecognizer.ShortcutSpec spec) {
-                sendDisplayShortcutSpec(spec);
-                showDisplayGestureToast(spec.toastText);
-            }
-
-            @Override
-            public void onTrackpadFrame(List<CanvasGestureRecognizer.TrackpadOutputEvent> events) {
-            }
-
-            @Override
-            public void onTrackpadCancel() {
-            }
-
-            @Override
-            public void onDisplayTouchFrame(boolean cancel, List<CanvasGestureRecognizer.DisplayOutputPoint> points) {
-                if (nativeHandle == 0L) return;
-                final long nowMs = SystemClock.uptimeMillis();
-                if (!cancel && points != null && points.size() == 2
-                        && hostSupportsCanvasNativeTouch
-                        && displayGestureRecognizer.isDisplayShortcutGateOpen(nowMs)) {
-                    displayCanvasTouchActive = true;
-                } else if (!cancel && points != null && points.size() >= 3) {
-                    displayCanvasTouchActive = false;
-                }
-                final boolean sendCanvasTouch =
-                    hostSupportsCanvasNativeTouch && displayCanvasTouchActive;
-                if (cancel || points == null) {
-                    hadActiveFingerContacts = false;
-                    displayCanvasTouchActive = false;
-                    displayMultiFingerBlocked = false;
-                    NativeBridge.touchFrameWithOptions(
-                        nativeHandle, true, sendCanvasTouch, 0, null, null, null);
-                    return;
-                }
-                final int count = points.size();
-                if (count == 0) {
-                    displayCanvasTouchActive = false;
-                    if (displayMultiFingerBlocked) {
-                        displayMultiFingerBlocked = false;
-                        hadActiveFingerContacts = false;
-                        return;
-                    }
-                } else if (ThemeTokens.shouldBlockMultiFingerGesture(
-                        count, threeFingerGesture, macFourFingerGesture)) {
-                    if (!displayMultiFingerBlocked) {
-                        displayMultiFingerBlocked = true;
-                        hadActiveFingerContacts = false;
-                        displayCanvasTouchActive = false;
-                        NativeBridge.touchFrameWithOptions(
-                            nativeHandle, true, sendCanvasTouch, 0, null, null, null);
-                    }
-                    return;
-                } else if (displayMultiFingerBlocked) {
-                    return;
-                }
-                final float density = Math.max(1f, getResources().getDisplayMetrics().density);
-                ensureCapacity(count);
-                for (int i = 0; i < count; i++) {
-                    final CanvasGestureRecognizer.DisplayOutputPoint pt = points.get(i);
-                    pointerIds[i] = pt.id;
-                    pointerXs[i] = pt.xDp * density;
-                    pointerYs[i] = pt.yDp * density;
-                }
-                hadActiveFingerContacts = count > 0;
-                NativeBridge.touchFrameWithOptions(
-                    nativeHandle, false, sendCanvasTouch, count, pointerIds, pointerXs, pointerYs);
-                if (count == 0) {
-                    displayCanvasTouchActive = false;
-                }
-            }
-        };
-
     private void applyPressureCurveConfig(PressureCurve.Config next) {
         pressureCurveConfig = PressureCurve.cloneConfig(next);
         prefs.edit().putString(
             PressureCurve.STORAGE_KEY_CONFIG,
             PressureCurve.serializeConfig(pressureCurveConfig)).apply();
-        displayPenInputRouter.setPressureCurveConfig(pressureCurveConfig);
+        displayInput.setPressureCurveConfig(pressureCurveConfig);
         if (drawingTabletView != null) {
             drawingTabletView.setPressureCurveConfig(pressureCurveConfig);
         }
@@ -4351,14 +4223,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         pendingMicPermissionToken = null;
         micGate.onDisconnectOrStopService();
         stopLocalMicCapture(false);
-        displayPenInputRouter.cancelIfActive(nativeHandle, false, null);
-        displayPenInputRouter.resetPalmRejectionState();
-        displayGestureRecognizer.reset(true, displayGestureListener);
-        displayGestureRecognizer.clearStylusActivity();
+        displayInput.resetSession();
         hideDisplayGestureToastImmediate();
-        hadActiveFingerContacts = false;
-        hadLegacyDirectFingerContacts = false;
-        displayCanvasTouchActive = false;
         if (nativeHandle == 0L) return;
         pendingDescriptor = null;
         NativeBridge.requestStop(nativeHandle);
@@ -4367,179 +4233,6 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         }
         NativeBridge.stop(nativeHandle);
         started = false;
-    }
-
-    private PenRoutingLogic.SurfaceRect surfaceViewRect() {
-        final int w = surfaceView != null ? surfaceView.getWidth() : 0;
-        final int h = surfaceView != null ? surfaceView.getHeight() : 0;
-        return new PenRoutingLogic.SurfaceRect(
-            0f, 0f, Math.max(1f, (float) w), Math.max(1f, (float) h));
-    }
-
-    private boolean handleSurfaceHover(MotionEvent event) {
-        if (!started || !touchCaptureActive || nativeHandle == 0L) {
-            return false;
-        }
-        if (PenInputRouter.hasStylusPointer(event)) {
-            if (!hostSupportsStylusPen) {
-                displayGestureRecognizer.recordStylusActivity(SystemClock.uptimeMillis());
-                return false;
-            }
-            final boolean handled = displayPenInputRouter.handleHoverEvent(
-                nativeHandle, event, surfaceViewRect(), false, null);
-            displayGestureRecognizer.recordStylusActivity(
-                SystemClock.uptimeMillis(),
-                displayPenInputRouter.getLastNormXOrNegative(),
-                displayPenInputRouter.getLastNormYOrNegative());
-            return handled;
-        }
-        return false;
-    }
-
-    private boolean handleTouch(MotionEvent event) {
-        if (!started || !touchCaptureActive) return false;
-        final long nowMs = SystemClock.uptimeMillis();
-        if (PenInputRouter.hasStylusPointer(event)) {
-            if (!hostSupportsStylusPen) {
-                displayGestureRecognizer.recordStylusActivity(nowMs);
-                return false;
-            }
-            if (hadActiveFingerContacts) {
-                NativeBridge.touchFrameWithOptions(
-                    nativeHandle, true, displayCanvasTouchActive && hostSupportsCanvasNativeTouch,
-                    0, null, null, null);
-                hadActiveFingerContacts = false;
-                hadLegacyDirectFingerContacts = false;
-                displayCanvasTouchActive = false;
-            }
-            final boolean handled = displayPenInputRouter.handleTouchEvent(
-                nativeHandle, event, surfaceViewRect(), false, null);
-            displayGestureRecognizer.recordStylusActivity(
-                nowMs,
-                displayPenInputRouter.getLastNormXOrNegative(),
-                displayPenInputRouter.getLastNormYOrNegative());
-            if (displayPenInputRouter.isPenDown()) {
-                displayGestureRecognizer.notifyPenTipDown(displayGestureListener);
-            }
-            return handled;
-        }
-
-        syncDisplayGestureConfig();
-        if (displayGestureRecognizer.isDisplayShortcutGateOpen(nowMs)
-                || !displayGestureRecognizer.isIdle()) {
-            if (hadLegacyDirectFingerContacts) {
-                NativeBridge.touchFrame(nativeHandle, true, 0, null, null, null);
-                hadLegacyDirectFingerContacts = false;
-                hadActiveFingerContacts = false;
-            }
-            final float density = Math.max(1f, getResources().getDisplayMetrics().density);
-            final PenRoutingLogic.SurfaceRect rect = surfaceViewRect();
-            final List<CanvasGestureRecognizer.PointerInput> pointers =
-                DrawingTabletView.extractCanvasPointerInputs(event, density);
-            displayGestureRecognizer.processTouchFrame(
-                nowMs,
-                rect.width / density,
-                rect.height / density,
-                pointers,
-                false,
-                hostSupportsStylusPen && displayPenInputRouter.isPenInRange(),
-                hostSupportsStylusPen && displayPenInputRouter.isPenDown(),
-                hostSupportsStylusPen ? displayPenInputRouter.getLastPenInactiveAtMs() : -1L,
-                event.getActionMasked() == MotionEvent.ACTION_CANCEL,
-                displayGestureListener);
-            return true;
-        }
-
-        if (hostSupportsStylusPen) {
-            final boolean blocked = displayPenInputRouter.shouldSuppressMultiFingerTouch()
-                || (event.getPointerCount() <= 1
-                    && displayPenInputRouter.shouldSuppressSingleFingerTouch(nowMs));
-            if (blocked) {
-                if (hadActiveFingerContacts) {
-                    NativeBridge.touchFrame(nativeHandle, true, 0, null, null, null);
-                    hadActiveFingerContacts = false;
-                    hadLegacyDirectFingerContacts = false;
-                }
-                return true;
-            }
-        }
-        switch (event.getActionMasked()) {
-            case MotionEvent.ACTION_DOWN:
-            case MotionEvent.ACTION_POINTER_DOWN:
-            case MotionEvent.ACTION_MOVE:
-                hadActiveFingerContacts = event.getPointerCount() > 0;
-                hadLegacyDirectFingerContacts = hadActiveFingerContacts;
-                sendPointerFrame(event);
-                break;
-            case MotionEvent.ACTION_UP:
-            case MotionEvent.ACTION_POINTER_UP:
-                hadActiveFingerContacts = (event.getPointerCount() - 1) > 0;
-                hadLegacyDirectFingerContacts = hadActiveFingerContacts;
-                sendPointerFrameExcluding(event, event.getActionIndex());
-                break;
-            case MotionEvent.ACTION_CANCEL:
-                hadActiveFingerContacts = false;
-                hadLegacyDirectFingerContacts = false;
-                displayMultiFingerBlocked = false;
-                NativeBridge.touchFrame(nativeHandle, true, 0, null, null, null);
-                break;
-            default:
-                break;
-        }
-        return true;
-    }
-
-    private void sendPointerFrame(MotionEvent event) {
-        final int count = event.getPointerCount();
-        if (ThemeTokens.shouldBlockMultiFingerGesture(
-                count, threeFingerGesture, macFourFingerGesture)) {
-            if (!displayMultiFingerBlocked) {
-                displayMultiFingerBlocked = true;
-                hadActiveFingerContacts = false;
-                hadLegacyDirectFingerContacts = false;
-                NativeBridge.touchFrame(nativeHandle, true, 0, null, null, null);
-            }
-            return;
-        }
-        if (displayMultiFingerBlocked) {
-            return;
-        }
-        ensureCapacity(count);
-        for (int index = 0; index < count; ++index) {
-            pointerIds[index] = event.getPointerId(index);
-            pointerXs[index] = event.getX(index);
-            pointerYs[index] = event.getY(index);
-        }
-        NativeBridge.touchFrame(nativeHandle, false, count, pointerIds, pointerXs, pointerYs);
-    }
-
-    private void sendPointerFrameExcluding(MotionEvent event, int skipIndex) {
-        final int count = event.getPointerCount();
-        ensureCapacity(count);
-        int written = 0;
-        for (int index = 0; index < count; ++index) {
-            if (index == skipIndex) continue;
-            pointerIds[written] = event.getPointerId(index);
-            pointerXs[written] = event.getX(index);
-            pointerYs[written] = event.getY(index);
-            ++written;
-        }
-        if (displayMultiFingerBlocked) {
-            if (written == 0) {
-                displayMultiFingerBlocked = false;
-                hadActiveFingerContacts = false;
-                hadLegacyDirectFingerContacts = false;
-            }
-            return;
-        }
-        NativeBridge.touchFrame(nativeHandle, false, written, pointerIds, pointerXs, pointerYs);
-    }
-
-    private void ensureCapacity(int count) {
-        if (pointerIds.length >= count) return;
-        pointerIds = new int[count];
-        pointerXs = new float[count];
-        pointerYs = new float[count];
     }
 
     @Override

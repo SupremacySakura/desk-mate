@@ -1,13 +1,8 @@
 package dev.deskmate.client;
 
 import android.app.Activity;
-import android.content.res.ColorStateList;
 import android.graphics.Color;
 import android.graphics.Typeface;
-import android.graphics.drawable.ClipDrawable;
-import android.graphics.drawable.Drawable;
-import android.graphics.drawable.GradientDrawable;
-import android.graphics.drawable.LayerDrawable;
 import android.text.Editable;
 import android.text.InputFilter;
 import android.text.InputType;
@@ -17,14 +12,11 @@ import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
-import android.view.inputmethod.EditorInfo;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
-import android.widget.SeekBar;
-import android.widget.Switch;
 import android.widget.TextView;
 
 import java.util.Locale;
@@ -554,7 +546,7 @@ final class SettingsSection {
     private static void buildVideoGroup(Activity activity, StudioDrawables.Palette p,
                                         LinearLayout card, State s, Callbacks cb, boolean compact) {
         // 1. 输出分辨率 (disclosure row, collapsed by default)
-        addDisclosureRow(
+        SettingsRows.addDisclosureRow(
             activity, p, card,
             "输出分辨率",
             UiModels.resolutionDisplayName(s.resolutionKey, s.customWidth, s.customHeight),
@@ -562,10 +554,10 @@ final class SettingsSection {
             cb::onToggleResolutionExpanded,
             s.resolutionExpanded ? buildResolutionPanel(activity, p, s, cb, compact) : null);
 
-        addDivider(activity, p, card);
+        SettingsRows.addDivider(activity, p, card);
 
         // 2. 目标刷新率 (disclosure row, collapsed by default)
-        addDisclosureRow(
+        SettingsRows.addDisclosureRow(
             activity, p, card,
             "目标刷新率",
             UiModels.refreshDisplayName(s.refreshHz),
@@ -573,37 +565,37 @@ final class SettingsSection {
             cb::onToggleRefreshExpanded,
             s.refreshExpanded ? buildRefreshPanel(activity, p, s, cb, compact) : null);
 
-        addDivider(activity, p, card);
+        SettingsRows.addDivider(activity, p, card);
 
         // 3. 视频编码格式 (centered capsule)
-        addPillSegmentRow(activity, p, card, "视频编码格式", "",
+        SettingsRows.addPillSegmentRow(activity, p, card, "视频编码格式", "",
             UiModels.CODEC_VALUES, UiModels.CODEC_TITLES, s.codec,
             null, compact, false, cb::onSelectCodec);
 
-        addDivider(activity, p, card);
+        SettingsRows.addDivider(activity, p, card);
 
         // 4. 画质偏好 (centered capsule)
-        addPillSegmentRow(activity, p, card, "画质偏好", "",
+        SettingsRows.addPillSegmentRow(activity, p, card, "画质偏好", "",
             new String[] { "0", "1" }, new String[] { "标准流畅", "文字清晰" },
             String.valueOf(s.streamQuality),
             null, compact, false,
             val -> cb.onSelectStreamQuality(Integer.parseInt(val)));
 
-        addDivider(activity, p, card);
+        SettingsRows.addDivider(activity, p, card);
 
         // 5. 码率上限 (single-row slider on right)
-        addBitrateSliderRow(activity, p, card, s.maxBitrateMbps, compact, cb::onChangeMaxBitrateMbps);
+        SettingsRows.addBitrateSliderRow(activity, p, card, s.maxBitrateMbps, compact, cb::onChangeMaxBitrateMbps);
 
-        addDivider(activity, p, card);
+        SettingsRows.addDivider(activity, p, card);
 
         // 6. 色彩空间 (centered capsule)
-        addPillSegmentRow(activity, p, card, "色彩空间", "",
+        SettingsRows.addPillSegmentRow(activity, p, card, "色彩空间", "",
             new String[] { "0", "1", "2" }, UiModels.COLOR_PROFILE_TITLES,
             String.valueOf(s.colorProfile),
             null, compact, false,
             val -> cb.onSelectColorProfile(Integer.parseInt(val)));
 
-        addDivider(activity, p, card);
+        SettingsRows.addDivider(activity, p, card);
 
         // 7. 10-bit / 真 HDR (centered dense capsule)
         final boolean[] hdrEnabled = {
@@ -611,7 +603,7 @@ final class SettingsSection {
             s.supports10Bit && (!s.isConnected || s.hostSupportsHdr10),
             s.supports10Bit && s.supportsHdr10 && (!s.isConnected || s.hostSupportsHdr10)
         };
-        addPillSegmentRow(activity, p, card, "10-bit / 真 HDR", "需电脑与本机均支持 HEVC Main10",
+        SettingsRows.addPillSegmentRow(activity, p, card, "10-bit / 真 HDR", "需电脑与本机均支持 HEVC Main10",
             new String[] { "0", "1", "2" }, UiModels.DYNAMIC_RANGE_TITLES,
             String.valueOf(s.dynamicRange),
             hdrEnabled, compact, true,
@@ -687,7 +679,7 @@ final class SettingsSection {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
             cRowLp.topMargin = UiModels.dp(activity, 4f);
 
-            final EditText wEdit = makeCompactInput(
+            final EditText wEdit = SettingsRows.makeCompactInput(
                 activity, p, "宽", String.valueOf(s.customWidth), InputType.TYPE_CLASS_NUMBER);
             customRow.addView(wEdit, new LinearLayout.LayoutParams(0, UiModels.dp(activity, 34f), 1f));
 
@@ -700,7 +692,7 @@ final class SettingsSection {
                 UiModels.dp(activity, 24f), ViewGroup.LayoutParams.WRAP_CONTENT);
             customRow.addView(cross, xLp);
 
-            final EditText hEdit = makeCompactInput(
+            final EditText hEdit = SettingsRows.makeCompactInput(
                 activity, p, "高", String.valueOf(s.customHeight), InputType.TYPE_CLASS_NUMBER);
             final LinearLayout.LayoutParams hLp = new LinearLayout.LayoutParams(
                 0, UiModels.dp(activity, 34f), 1f);
@@ -777,24 +769,24 @@ final class SettingsSection {
     // ==================== 2. 画面 ====================
     private static void buildDisplayGroup(Activity activity, StudioDrawables.Palette p,
                                           LinearLayout card, State s, Callbacks cb, boolean compact) {
-        addPillSegmentRow(activity, p, card, "安全区适配", "",
+        SettingsRows.addPillSegmentRow(activity, p, card, "安全区适配", "",
             UiModels.SAFE_AREA_VALUES, new String[] { "自动", "避让刘海", "全屏铺满" },
             s.safeAreaMode, null, compact, false, cb::onSelectSafeArea);
 
-        addDivider(activity, p, card);
-        addPillSegmentRow(activity, p, card, "副屏方向", "",
+        SettingsRows.addDivider(activity, p, card);
+        SettingsRows.addPillSegmentRow(activity, p, card, "副屏方向", "",
             UiModels.ORIENTATION_VALUES, new String[] { "横屏", "竖屏", "跟随旋转" },
             s.orientationMode, null, compact, false, cb::onSelectOrientation);
 
-        addDivider(activity, p, card);
-        addSwitchRow(activity, p, card, "切模式过渡兜底画面", "新画面首帧就绪前不滞留旧帧",
+        SettingsRows.addDivider(activity, p, card);
+        SettingsRows.addSwitchRow(activity, p, card, "切模式过渡兜底画面", "新画面首帧就绪前不滞留旧帧",
             s.transitionMaskEnabled, cb::onToggleTransitionMask);
     }
 
     // ==================== 3. 连接 ====================
     private static void buildConnectGroup(Activity activity, StudioDrawables.Palette p,
                                           LinearLayout card, State s, Callbacks cb, boolean compact) {
-        addDisclosureRow(
+        SettingsRows.addDisclosureRow(
             activity, p, card,
             "连接后默认进入模式",
             DefaultConnectModePolicy.preferenceTitle(s.defaultConnectMode),
@@ -802,8 +794,8 @@ final class SettingsSection {
             cb::onToggleDefaultConnectExpanded,
             s.defaultConnectExpanded ? buildDefaultConnectPanel(activity, p, s, cb, compact) : null);
 
-        addDivider(activity, p, card);
-        addPillSegmentRow(activity, p, card, "局域网 UDP + FEC 抗抖动", "仅私网传输 · 零公网外联",
+        SettingsRows.addDivider(activity, p, card);
+        SettingsRows.addPillSegmentRow(activity, p, card, "局域网 UDP + FEC 抗抖动", "仅私网传输 · 零公网外联",
             new String[] {
                 String.valueOf(LanClientPolicy.FEC_AUTO),
                 String.valueOf(LanClientPolicy.FEC_HIGH),
@@ -814,16 +806,16 @@ final class SettingsSection {
             null, compact, false,
             val -> cb.onSelectLanFecLevel(Integer.parseInt(val)));
 
-        addDivider(activity, p, card);
-        addSwitchRow(activity, p, card, "有线优先", "同设备插线自动切换 USB",
+        SettingsRows.addDivider(activity, p, card);
+        SettingsRows.addSwitchRow(activity, p, card, "有线优先", "同设备插线自动切换 USB",
             s.wiredFirst, cb::onToggleWiredFirst);
 
-        addDivider(activity, p, card);
-        addSwitchRow(activity, p, card, "断线自动重连", "网络或线缆波动时自动恢复",
+        SettingsRows.addDivider(activity, p, card);
+        SettingsRows.addSwitchRow(activity, p, card, "断线自动重连", "网络或线缆波动时自动恢复",
             s.autoReconnect, cb::onToggleAutoReconnect);
 
-        addDivider(activity, p, card);
-        addSwitchRow(activity, p, card, "插线自动唤起", "接入电脑 USB 时自动打开桌伴",
+        SettingsRows.addDivider(activity, p, card);
+        SettingsRows.addSwitchRow(activity, p, card, "插线自动唤起", "接入电脑 USB 时自动打开桌伴",
             s.usbAutoLaunch, cb::onToggleUsbAutoLaunch);
     }
 
@@ -881,49 +873,49 @@ final class SettingsSection {
     // ==================== 4. 触控 ====================
     private static void buildTouchGroup(Activity activity, StudioDrawables.Palette p,
                                         LinearLayout card, State s, Callbacks cb, boolean compact) {
-        addFloatSliderRow(activity, p, card, "触控板指针速度", "",
+        SettingsRows.addFloatSliderRow(activity, p, card, "触控板指针速度", "",
             UiModels.TRACKPAD_SPEED_MIN, UiModels.TRACKPAD_SPEED_MAX,
             UiModels.TRACKPAD_SPEED_STEP, s.trackpadSpeed, compact,
             v -> String.format(Locale.US, "%.2f×", v),
             cb::onChangeTrackpadSpeed);
 
-        addDivider(activity, p, card);
-        addFloatSliderRow(activity, p, card, "双指滚轮速度", "",
+        SettingsRows.addDivider(activity, p, card);
+        SettingsRows.addFloatSliderRow(activity, p, card, "双指滚轮速度", "",
             UiModels.TRACKPAD_SCROLL_SPEED_MIN, UiModels.TRACKPAD_SCROLL_SPEED_MAX,
             UiModels.TRACKPAD_SCROLL_SPEED_STEP, s.scrollSpeed, compact,
             v -> String.format(Locale.US, "%.2f×", v),
             cb::onChangeScrollSpeed);
 
-        addDivider(activity, p, card);
-        addSwitchRow(activity, p, card, "全模式三指手势", "上滑多任务 · 左右切换桌面",
+        SettingsRows.addDivider(activity, p, card);
+        SettingsRows.addSwitchRow(activity, p, card, "全模式三指手势", "上滑多任务 · 左右切换桌面",
             s.threeFingerGesture, cb::onToggleThreeFingerGesture);
 
-        addDivider(activity, p, card);
-        addSwitchRow(activity, p, card, "macOS 四指调度中心适配", "支持四指唤起全部窗口",
+        SettingsRows.addDivider(activity, p, card);
+        SettingsRows.addSwitchRow(activity, p, card, "macOS 四指调度中心适配", "支持四指唤起全部窗口",
             s.macFourFingerGesture, cb::onToggleMacFourFingerGesture);
 
-        addDivider(activity, p, card);
-        addSwitchRow(activity, p, card, "虚拟键盘触感反馈", "按键时触发轻度线性震动",
+        SettingsRows.addDivider(activity, p, card);
+        SettingsRows.addSwitchRow(activity, p, card, "虚拟键盘触感反馈", "按键时触发轻度线性震动",
             s.hapticsEnabled, cb::onToggleHaptics);
     }
 
     // ==================== 5. 手写笔 ====================
     private static void buildStylusGroup(Activity activity, StudioDrawables.Palette p,
                                          LinearLayout card, State s, Callbacks cb, boolean compact) {
-        addActionRow(activity, p, card, "压感曲线设置", s.pressureCurveSummary,
+        SettingsRows.addActionRow(activity, p, card, "压感曲线设置", s.pressureCurveSummary,
             cb::onOpenPressureCurveDialog);
 
-        addDivider(activity, p, card);
-        addSwitchRow(activity, p, card, "仅手写笔模式", "绘画时彻底屏蔽手掌误触",
+        SettingsRows.addDivider(activity, p, card);
+        SettingsRows.addSwitchRow(activity, p, card, "仅手写笔模式", "绘画时彻底屏蔽手掌误触",
             s.stylusOnly, cb::onToggleStylusOnly);
 
-        addDivider(activity, p, card);
-        addSwitchRow(activity, p, card, "笔手并行双指手势", "画布双指缩放、旋转与撤销",
+        SettingsRows.addDivider(activity, p, card);
+        SettingsRows.addSwitchRow(activity, p, card, "笔手并行双指手势", "画布双指缩放、旋转与撤销",
             s.penFingerGesture, cb::onTogglePenFingerGesture);
 
         if (s.penFingerGesture) {
-            addDivider(activity, p, card);
-            addPillSegmentRow(activity, p, card, "画布手势激活时机", "",
+            SettingsRows.addDivider(activity, p, card);
+            SettingsRows.addPillSegmentRow(activity, p, card, "画布手势激活时机", "",
                 new String[] {
                     CanvasGestureRecognizer.ACTIVATION_STYLUS_WINDOW,
                     CanvasGestureRecognizer.ACTIVATION_ALWAYS
@@ -937,18 +929,18 @@ final class SettingsSection {
     // ==================== 6. 音频 ====================
     private static void buildAudioGroup(Activity activity, StudioDrawables.Palette p,
                                         LinearLayout card, State s, Callbacks cb, boolean compact) {
-        addSwitchRow(activity, p, card, "接收电脑音频播放", "将电脑系统声音低延迟回传至本机",
+        SettingsRows.addSwitchRow(activity, p, card, "接收电脑音频播放", "将电脑系统声音低延迟回传至本机",
             s.audioPlayback, cb::onToggleAudioPlayback);
 
-        addDivider(activity, p, card);
-        addSwitchRow(activity, p, card, "前台麦克风降噪", "按需前台开启，零后台录音",
+        SettingsRows.addDivider(activity, p, card);
+        SettingsRows.addSwitchRow(activity, p, card, "前台麦克风降噪", "按需前台开启，零后台录音",
             s.micNoiseSuppression, cb::onToggleMicNoiseSuppression);
     }
 
     // ==================== 7. 剪贴板 ====================
     private static void buildClipboardGroup(Activity activity, StudioDrawables.Palette p,
                                             LinearLayout card, State s, Callbacks cb, boolean compact) {
-        addSwitchRow(activity, p, card, "接收跨端剪贴板同步", "同步电脑复制的纯文本（上限 64 KB）",
+        SettingsRows.addSwitchRow(activity, p, card, "接收跨端剪贴板同步", "同步电脑复制的纯文本（上限 64 KB）",
             s.clipboardSync, cb::onToggleClipboardSync);
     }
 
@@ -1016,7 +1008,7 @@ final class SettingsSection {
         customRow.addView(previewDot, pDotLp);
 
         final String hexText = !TextUtils.isEmpty(s.accentCustomHex) ? s.accentCustomHex : "#F5B82E";
-        final EditText hexEdit = makeCompactInput(
+        final EditText hexEdit = SettingsRows.makeCompactInput(
             activity, p, "自定义色值 #RRGGBB", hexText,
             InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS);
         hexEdit.setTypeface(Typeface.MONOSPACE);
@@ -1069,8 +1061,8 @@ final class SettingsSection {
         colorSection.addView(errorTv, UiModels.bottomMarginLp(activity, 0f));
         card.addView(colorSection);
 
-        addDivider(activity, p, card);
-        addPillSegmentRow(activity, p, card, "外观风格", "",
+        SettingsRows.addDivider(activity, p, card);
+        SettingsRows.addPillSegmentRow(activity, p, card, "外观风格", "",
             new String[] {
                 ThemeTokens.APPEARANCE_LIGHT,
                 ThemeTokens.APPEARANCE_DARK,
@@ -1079,12 +1071,12 @@ final class SettingsSection {
             new String[] { "浅色", "暖灰深色", "跟随系统" },
             s.appearanceMode, null, compact, false, cb::onSelectAppearanceMode);
 
-        addDivider(activity, p, card);
-        addSwitchRow(activity, p, card, "副屏内实时帧率角标", "全屏副屏右上角显示帧率与延迟",
+        SettingsRows.addDivider(activity, p, card);
+        SettingsRows.addSwitchRow(activity, p, card, "副屏内实时帧率角标", "全屏副屏右上角显示帧率与延迟",
             s.showFpsBadge, cb::onToggleFpsBadge);
 
-        addDivider(activity, p, card);
-        addSwitchRow(activity, p, card, "减弱界面动效", "降低切换与弹窗过渡动画幅度",
+        SettingsRows.addDivider(activity, p, card);
+        SettingsRows.addSwitchRow(activity, p, card, "减弱界面动效", "降低切换与弹窗过渡动画幅度",
             s.reduceMotion, cb::onToggleReduceMotion);
     }
 
@@ -1139,7 +1131,7 @@ final class SettingsSection {
             ViewGroup.LayoutParams.WRAP_CONTENT, UiModels.dp(activity, 32f)));
         card.addView(topRow);
 
-        addDivider(activity, p, card);
+        SettingsRows.addDivider(activity, p, card);
 
         final LinearLayout viewRow = new LinearLayout(activity);
         viewRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -1206,9 +1198,9 @@ final class SettingsSection {
         header.addView(badge);
         card.addView(header);
 
-        addDivider(activity, p, card);
+        SettingsRows.addDivider(activity, p, card);
 
-        addDisclosureRow(
+        SettingsRows.addDisclosureRow(
             activity, p, card,
             "电脑端获取指引",
             "仅本地文案展示，零外链跳转",
@@ -1216,9 +1208,9 @@ final class SettingsSection {
             cb::onToggleDownloadGuideExpanded,
             s.downloadGuideExpanded ? DesktopDownloadCard.build(activity, p, compact) : null);
 
-        addDivider(activity, p, card);
+        SettingsRows.addDivider(activity, p, card);
 
-        addDisclosureRow(
+        SettingsRows.addDisclosureRow(
             activity, p, card,
             "隐私说明",
             "画面、触控与音频仅在本地直连中实时处理，零公网上传",
@@ -1253,443 +1245,4 @@ final class SettingsSection {
         }
         return box;
     }
-
-    // ==================== Shared Row Primitives (1:1 SettingsView.ets) ====================
-
-    private static void addDivider(Activity activity, StudioDrawables.Palette p, LinearLayout card) {
-        card.addView(UiModels.makeHairlineDivider(activity, p.softHairline, 0.8f));
-    }
-
-    private static void addDisclosureRow(Activity activity, StudioDrawables.Palette p,
-                                         LinearLayout card, String title, String subtitle,
-                                         boolean expanded, Runnable onToggle, View expandedBody) {
-        final LinearLayout wrap = new LinearLayout(activity);
-        wrap.setOrientation(LinearLayout.VERTICAL);
-
-        final LinearLayout row = new LinearLayout(activity);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setClickable(true);
-        row.setFocusable(true);
-        row.setPadding(0, UiModels.dp(activity, 13f), 0, UiModels.dp(activity, 13f));
-
-        final LinearLayout tCol = new LinearLayout(activity);
-        tCol.setOrientation(LinearLayout.VERTICAL);
-        final TextView titleTv = new TextView(activity);
-        titleTv.setText(title);
-        titleTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
-        titleTv.setTypeface(Typeface.DEFAULT_BOLD);
-        titleTv.setTextColor(p.ink);
-        tCol.addView(titleTv);
-
-        if (!TextUtils.isEmpty(subtitle)) {
-            final TextView subTv = new TextView(activity);
-            subTv.setText(subtitle);
-            subTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
-            subTv.setTextColor(p.inkMuted);
-            subTv.setSingleLine(true);
-            subTv.setEllipsize(TextUtils.TruncateAt.END);
-            subTv.setFontFeatureSettings("tnum");
-            final LinearLayout.LayoutParams sLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            sLp.topMargin = UiModels.dp(activity, 2f);
-            tCol.addView(subTv, sLp);
-        }
-        final LinearLayout.LayoutParams tLp = new LinearLayout.LayoutParams(
-            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        tLp.rightMargin = UiModels.dp(activity, 10f);
-        row.addView(tCol, tLp);
-
-        final ImageView chev = UiIcons.glyphImage(
-            activity, VectorGlyphDrawable.Glyph.CHEVRON_RIGHT, p.inkMuted, 16f);
-        chev.setRotation(expanded ? 90f : 0f);
-        row.addView(chev, new LinearLayout.LayoutParams(
-            UiModels.dp(activity, 16f), UiModels.dp(activity, 16f)));
-
-        row.setOnClickListener(v -> onToggle.run());
-        wrap.addView(row);
-
-        if (expanded && expandedBody != null) {
-            final LinearLayout bodyWrap = new LinearLayout(activity);
-            bodyWrap.setOrientation(LinearLayout.VERTICAL);
-            bodyWrap.setPadding(0, 0, 0, UiModels.dp(activity, 12f));
-            bodyWrap.addView(expandedBody);
-            wrap.addView(bodyWrap);
-        }
-        card.addView(wrap);
-    }
-
-    /**
-     * Centered WRAP_CONTENT capsule segmented picker matching SettingsView.ets
-     * SettingsPillSegment: surfaceAlt outer track, inv dark capsule + onInv text
-     * for the selected item.
-     */
-    private static void addPillSegmentRow(Activity activity, StudioDrawables.Palette p,
-                                          LinearLayout card, String title, String subtitle,
-                                          String[] values, String[] labels, String selected,
-                                          boolean[] enabledFlags, boolean compact, boolean dense,
-                                          StringConsumer onSelect) {
-        final LinearLayout row = new LinearLayout(activity);
-        row.setOrientation(LinearLayout.VERTICAL);
-        row.setPadding(0, UiModels.dp(activity, 13f), 0, UiModels.dp(activity, 13f));
-
-        final TextView titleTv = new TextView(activity);
-        titleTv.setText(title);
-        titleTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
-        titleTv.setTypeface(Typeface.DEFAULT_BOLD);
-        titleTv.setTextColor(p.ink);
-        row.addView(titleTv, UiModels.bottomMarginLp(activity, TextUtils.isEmpty(subtitle) ? 10f : 2f));
-
-        if (!TextUtils.isEmpty(subtitle)) {
-            final TextView subTv = new TextView(activity);
-            subTv.setText(subtitle);
-            subTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
-            subTv.setTextColor(p.inkMuted);
-            row.addView(subTv, UiModels.bottomMarginLp(activity, 10f));
-        }
-
-        final LinearLayout track = new LinearLayout(activity);
-        track.setOrientation(LinearLayout.HORIZONTAL);
-        track.setGravity(Gravity.CENTER_VERTICAL);
-        track.setPadding(
-            UiModels.dp(activity, 3f), UiModels.dp(activity, 3f),
-            UiModels.dp(activity, 3f), UiModels.dp(activity, 3f));
-        track.setBackground(StudioDrawables.pill(activity, p.subtle, Color.TRANSPARENT, 0f));
-
-        final int segH = UiModels.dp(activity, compact ? 30f : 32f);
-        final int segPadH = UiModels.dp(activity,
-            compact ? (dense ? 9f : 11f) : (dense ? 14f : 16f));
-        final float fontSizeSp = compact ? (dense ? 11f : 11.5f) : 12f;
-
-        for (int i = 0; i < values.length; i++) {
-            final String v = values[i];
-            final boolean isSel = v.equals(selected);
-            final boolean isEnabled = (enabledFlags == null || i >= enabledFlags.length || enabledFlags[i]);
-            final TextView seg = new TextView(activity);
-            seg.setText(labels[i]);
-            seg.setTextSize(TypedValue.COMPLEX_UNIT_SP, fontSizeSp);
-            seg.setTypeface(isSel ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
-            seg.setTextColor(!isEnabled ? p.inkMuted : (isSel ? p.onInv : p.inkSecondary));
-            seg.setAlpha(isEnabled ? 1.0f : 0.45f);
-            seg.setGravity(Gravity.CENTER);
-            seg.setSingleLine(true);
-            seg.setPadding(segPadH, 0, segPadH, 0);
-            seg.setBackground(isSel
-                ? StudioDrawables.pill(activity, p.inv, Color.TRANSPARENT, 0f)
-                : null);
-            UiModels.attachPressScale(seg);
-            seg.setOnClickListener(view -> onSelect.accept(v));
-            track.addView(seg, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, segH));
-        }
-
-        final LinearLayout.LayoutParams trackLp = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        trackLp.gravity = Gravity.CENTER_HORIZONTAL;
-        row.addView(track, trackLp);
-        card.addView(row);
-    }
-
-    /**
-     * Same-row horizontal slider matching HarmonyOS Picture 2:
-     * Title+subtitle on left (weight=1), compact slider in middle, tabular readout on right.
-     */
-    private static void addBitrateSliderRow(Activity activity, StudioDrawables.Palette p,
-                                            LinearLayout card, int currentMbps, boolean compact,
-                                            IntConsumer onChange) {
-        final LinearLayout row = new LinearLayout(activity);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setPadding(0, UiModels.dp(activity, 13f), 0, UiModels.dp(activity, 13f));
-
-        final LinearLayout tCol = new LinearLayout(activity);
-        tCol.setOrientation(LinearLayout.VERTICAL);
-        final TextView titleTv = new TextView(activity);
-        titleTv.setText("码率上限");
-        titleTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
-        titleTv.setTypeface(Typeface.DEFAULT_BOLD);
-        titleTv.setTextColor(p.ink);
-        tCol.addView(titleTv);
-
-        final TextView subTv = new TextView(activity);
-        subTv.setText("动态码率封顶（0 为自动）");
-        subTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
-        subTv.setTextColor(p.inkMuted);
-        tCol.addView(subTv);
-
-        final LinearLayout.LayoutParams tLp = new LinearLayout.LayoutParams(
-            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        tLp.rightMargin = UiModels.dp(activity, 10f);
-        row.addView(tCol, tLp);
-
-        final SeekBar bar = new SeekBar(activity);
-        bar.setMax(24);  // 0..120 Mbps step 5
-        final int initProg = currentMbps <= 0 ? 0 : Math.max(1, Math.min(24, currentMbps / 5));
-        bar.setProgress(initProg);
-        styleOutSetSeekBar(activity, bar, p);
-        row.addView(bar, new LinearLayout.LayoutParams(
-            UiModels.dp(activity, compact ? 92f : 132f), ViewGroup.LayoutParams.WRAP_CONTENT));
-
-        final TextView readout = new TextView(activity);
-        readout.setText(UiModels.maxBitrateDisplayName(currentMbps));
-        readout.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
-        readout.setTextColor(p.inkSecondary);
-        readout.setFontFeatureSettings("tnum");
-        readout.setGravity(Gravity.END);
-        final LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(
-            UiModels.dp(activity, 56f), ViewGroup.LayoutParams.WRAP_CONTENT);
-        rLp.leftMargin = UiModels.dp(activity, 8f);
-        row.addView(readout, rLp);
-
-        bar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
-            @Override
-            public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
-                final int mbps = progress == 0 ? 0 : progress * 5;
-                readout.setText(UiModels.maxBitrateDisplayName(mbps));
-            }
-
-            @Override public void onStartTrackingTouch(SeekBar seekBar) {}
-
-            @Override
-            public void onStopTrackingTouch(SeekBar seekBar) {
-                final int progress = seekBar.getProgress();
-                onChange.accept(progress == 0 ? 0 : progress * 5);
-            }
-        });
-        card.addView(row);
-    }
-
-    private static void addFloatSliderRow(Activity activity, StudioDrawables.Palette p,
-                                          LinearLayout card, String title, String subtitle,
-                                          float minVal, float maxVal, float step, float current,
-                                          boolean compact, FloatFormatter formatter, FloatConsumer onChange) {
-        final LinearLayout row = new LinearLayout(activity);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setPadding(0, UiModels.dp(activity, 13f), 0, UiModels.dp(activity, 13f));
-
-        final LinearLayout tCol = new LinearLayout(activity);
-        tCol.setOrientation(LinearLayout.VERTICAL);
-        final TextView titleTv = new TextView(activity);
-        titleTv.setText(title);
-        titleTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
-        titleTv.setTypeface(Typeface.DEFAULT_BOLD);
-        titleTv.setTextColor(p.ink);
-        tCol.addView(titleTv);
-
-        if (!TextUtils.isEmpty(subtitle)) {
-            final TextView subTv = new TextView(activity);
-            subTv.setText(subtitle);
-            subTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
-            subTv.setTextColor(p.inkMuted);
-            tCol.addView(subTv);
-        }
-        final LinearLayout.LayoutParams tLp = new LinearLayout.LayoutParams(
-            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        tLp.rightMargin = UiModels.dp(activity, 10f);
-        row.addView(tCol, tLp);
-
-        final int steps = Math.max(1, Math.round((maxVal - minVal) / step));
-        final SeekBar bar = new SeekBar(activity);
-        bar.setMax(steps);
-        bar.setProgress(Math.max(0, Math.min(steps, Math.round((current - minVal) / step))));
-        styleOutSetSeekBar(activity, bar, p);
-        row.addView(bar, new LinearLayout.LayoutParams(
-            UiModels.dp(activity, compact ? 92f : 132f), ViewGroup.LayoutParams.WRAP_CONTENT));
-
-        final TextView readout = new TextView(activity);
-        readout.setText(formatter.format(current));
-        readout.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
-        readout.setTextColor(p.inkSecondary);
-        readout.setFontFeatureSettings("tnum");
-        readout.setGravity(Gravity.END);
-        final LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(
-            UiModels.dp(activity, 46f), ViewGroup.LayoutParams.WRAP_CONTENT);
-        rLp.leftMargin = UiModels.dp(activity, 8f);
-        row.addView(readout, rLp);
-
-        bar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
-            @Override
-            public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
-                readout.setText(formatter.format(minVal + progress * step));
-            }
-
-            @Override public void onStartTrackingTouch(SeekBar seekBar) {}
-
-            @Override
-            public void onStopTrackingTouch(SeekBar seekBar) {
-                onChange.accept(minVal + seekBar.getProgress() * step);
-            }
-        });
-        card.addView(row);
-    }
-
-    private static void addSwitchRow(Activity activity, StudioDrawables.Palette p,
-                                     LinearLayout card, String title, String subtitle,
-                                     boolean checked, BoolConsumer onToggle) {
-        final LinearLayout row = new LinearLayout(activity);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setPadding(0, UiModels.dp(activity, 13f), 0, UiModels.dp(activity, 13f));
-
-        final LinearLayout tCol = new LinearLayout(activity);
-        tCol.setOrientation(LinearLayout.VERTICAL);
-
-        final TextView titleTv = new TextView(activity);
-        titleTv.setText(title);
-        titleTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
-        titleTv.setTypeface(Typeface.DEFAULT_BOLD);
-        titleTv.setTextColor(p.ink);
-        tCol.addView(titleTv);
-
-        if (!TextUtils.isEmpty(subtitle)) {
-            final TextView subTv = new TextView(activity);
-            subTv.setText(subtitle);
-            subTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
-            subTv.setTextColor(p.inkMuted);
-            subTv.setSingleLine(true);
-            subTv.setEllipsize(TextUtils.TruncateAt.END);
-            final LinearLayout.LayoutParams sLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            sLp.topMargin = UiModels.dp(activity, 2f);
-            tCol.addView(subTv, sLp);
-        }
-
-        final LinearLayout.LayoutParams tLp = new LinearLayout.LayoutParams(
-            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        tLp.rightMargin = UiModels.dp(activity, 12f);
-        row.addView(tCol, tLp);
-
-        final Switch sw = new Switch(activity);
-        sw.setChecked(checked);
-        tintSwitch(sw, p);
-        sw.setOnCheckedChangeListener((btn, isChecked) -> onToggle.accept(isChecked));
-        row.addView(sw);
-        card.addView(row);
-    }
-
-    private static void addActionRow(Activity activity, StudioDrawables.Palette p,
-                                     LinearLayout card, String title, String subtitle,
-                                     Runnable onTap) {
-        final LinearLayout row = new LinearLayout(activity);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setClickable(true);
-        row.setFocusable(true);
-        row.setPadding(0, UiModels.dp(activity, 13f), 0, UiModels.dp(activity, 13f));
-
-        final LinearLayout tCol = new LinearLayout(activity);
-        tCol.setOrientation(LinearLayout.VERTICAL);
-
-        final TextView titleTv = new TextView(activity);
-        titleTv.setText(title);
-        titleTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
-        titleTv.setTypeface(Typeface.DEFAULT_BOLD);
-        titleTv.setTextColor(p.ink);
-        tCol.addView(titleTv);
-
-        if (!TextUtils.isEmpty(subtitle)) {
-            final TextView subTv = new TextView(activity);
-            subTv.setText(subtitle);
-            subTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
-            subTv.setTextColor(p.inkMuted);
-            subTv.setSingleLine(true);
-            subTv.setEllipsize(TextUtils.TruncateAt.END);
-            final LinearLayout.LayoutParams sLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            sLp.topMargin = UiModels.dp(activity, 2f);
-            tCol.addView(subTv, sLp);
-        }
-
-        final LinearLayout.LayoutParams tLp = new LinearLayout.LayoutParams(
-            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        tLp.rightMargin = UiModels.dp(activity, 10f);
-        row.addView(tCol, tLp);
-
-        final ImageView chev = UiIcons.glyphImage(
-            activity, VectorGlyphDrawable.Glyph.CHEVRON_RIGHT, p.inkMuted, 16f);
-        row.addView(chev, new LinearLayout.LayoutParams(
-            UiModels.dp(activity, 16f), UiModels.dp(activity, 16f)));
-
-        UiModels.attachPressScale(row);
-        row.setOnClickListener(v -> onTap.run());
-        card.addView(row);
-    }
-
-    private static EditText makeCompactInput(Activity activity, StudioDrawables.Palette p,
-                                             String hint, String value, int inputType) {
-        final EditText edit = new EditText(activity);
-        edit.setHint(hint);
-        edit.setHintTextColor(p.inkMuted);
-        edit.setTextColor(p.ink);
-        edit.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
-        edit.setSingleLine(true);
-        edit.setInputType(inputType);
-        edit.setImeOptions(EditorInfo.IME_ACTION_DONE | EditorInfo.IME_FLAG_NO_EXTRACT_UI);
-        edit.setPadding(UiModels.dp(activity, 10f), 0, UiModels.dp(activity, 10f), 0);
-        edit.setGravity(Gravity.CENTER_VERTICAL);
-        edit.setBackground(StudioDrawables.card(
-            activity, p.subtle, Color.TRANSPARENT, 9f, 0f));
-        if (!TextUtils.isEmpty(value)) {
-            edit.setText(value);
-            edit.setSelection(value.length());
-        }
-        return edit;
-    }
-
-    private static void styleOutSetSeekBar(Activity activity, SeekBar bar, StudioDrawables.Palette p) {
-        final int trackH = UiModels.dp(activity, 4f);
-        final int radius = UiModels.dp(activity, 2f);
-        final GradientDrawable bg = new GradientDrawable();
-        bg.setShape(GradientDrawable.RECTANGLE);
-        bg.setColor(p.subtle);
-        bg.setCornerRadius(radius);
-        bg.setSize(-1, trackH);
-
-        final GradientDrawable fg = new GradientDrawable();
-        fg.setShape(GradientDrawable.RECTANGLE);
-        fg.setColor(p.accent);
-        fg.setCornerRadius(radius);
-        fg.setSize(-1, trackH);
-
-        final LayerDrawable layers = new LayerDrawable(new Drawable[] {
-            bg,
-            new ClipDrawable(fg, Gravity.START, ClipDrawable.HORIZONTAL)
-        });
-        layers.setId(0, android.R.id.background);
-        layers.setId(1, android.R.id.progress);
-        bar.setProgressDrawable(layers);
-
-        final int thumbSize = UiModels.dp(activity, 18f);
-        final GradientDrawable thumb = new GradientDrawable();
-        thumb.setShape(GradientDrawable.OVAL);
-        thumb.setColor(Color.WHITE);
-        thumb.setStroke(Math.max(1, UiModels.dp(activity, 0.8f)),
-            p.dark ? 0x33FFFFFF : 0x221B1C22);
-        thumb.setSize(thumbSize, thumbSize);
-        bar.setThumb(thumb);
-        bar.setThumbOffset(thumbSize / 2);
-        bar.setSplitTrack(false);
-    }
-
-    private static void tintSwitch(Switch sw, StudioDrawables.Palette p) {
-        final int[][] states = new int[][] {
-            new int[] { android.R.attr.state_checked },
-            new int[] {}
-        };
-        sw.setTrackTintList(new ColorStateList(states, new int[] {
-            p.accent,
-            p.subtle
-        }));
-        sw.setThumbTintList(new ColorStateList(states, new int[] {
-            Color.WHITE,
-            Color.WHITE
-        }));
-    }
-
-    private interface StringConsumer { void accept(String value); }
-    private interface IntConsumer { void accept(int value); }
-    private interface FloatConsumer { void accept(float value); }
-    private interface BoolConsumer { void accept(boolean value); }
-    private interface FloatFormatter { String format(float value); }
 }
