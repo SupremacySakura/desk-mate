@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 
 namespace deskmate::device {
 
@@ -15,10 +16,11 @@ inline constexpr std::int64_t kDisplayRenderDeadTimeoutMs = 4000;
 inline constexpr std::int64_t kDisplayLocalRecoveryGraceMs = 2500;
 
 enum class IdrRequestResult : std::uint8_t {
-    Accepted = 0,      // New RequestIdr queued by DeviceSession (SessionCommandStatus::Ok)
-    Duplicate = 1,     // DeviceRecoveryGate already active & retrying (SessionCommandStatus::Duplicate)
-    InvalidState = 2,  // Session not Streaming / paused / no stream (SessionCommandStatus::InvalidState)
-    Throttled = 3,     // Suppressed by shared 2s new-request throttle
+    Accepted = 0,            // New RequestIdr queued by DeviceSession (SessionCommandStatus::Ok)
+    Duplicate = 1,           // DeviceRecoveryGate already active & retrying (SessionCommandStatus::Duplicate)
+    InvalidState = 2,        // Session not Streaming / paused / no stream (SessionCommandStatus::InvalidState)
+    Throttled = 3,           // Suppressed by shared 2s new-request throttle
+    SuppressedInFlight = 4,  // Same in-flight protocol recovery cycle already active; local request_idr skipped
 };
 
 enum class VideoPushDecision : std::uint8_t {
@@ -123,11 +125,14 @@ public:
                 ++stats_.idr_requests_emitted;
                 break;
             case IdrRequestResult::Duplicate:
+            case IdrRequestResult::SuppressedInFlight:
                 // Protocol recovery gate is already active and running its own
-                // retries. Do not count as a newly queued request or overwrite
-                // the accepted-request throttle timestamp.
+                // 150ms retries. Do not count as a newly queued request or
+                // overwrite the accepted-request throttle timestamp, and clear
+                // deferred_idr_pending so stall escalation still fires once the
+                // single bounded response window expires.
                 idr_request_ready_ = false;
-                stats_.deferred_idr_pending = stats_.waiting_for_keyframe;
+                stats_.deferred_idr_pending = false;
                 break;
             case IdrRequestResult::InvalidState:
                 // Session is not streaming (e.g., paused/reconfiguring). Keep
@@ -196,16 +201,18 @@ struct LanRecoveryCoordinatorStats {
     std::int64_t last_accepted_idr_ns = 0;
     std::int64_t response_window_until_ms = 0;
     bool protocol_recovery_in_flight = false;
+    std::optional<std::uint32_t> active_recovery_id;
     std::uint64_t accepted_idr_requests = 0;
     std::uint64_t duplicate_idr_requests = 0;
     std::uint64_t invalid_state_idr_requests = 0;
     std::uint64_t throttled_idr_requests = 0;
+    std::uint64_t suppressed_in_flight_checks = 0;
 };
 
 // Stream-scoped LAN IDR coordinator that lives outside VideoDecoder so the
-// shared 2s new-request throttle and bounded IDR response window survive
-// decoder rebuilds on the same stream, while resetting cleanly on stream
-// switches or session restarts.
+// shared 2s new-request throttle, bounded IDR response window, and in-flight
+// protocol recovery gate suppression survive decoder rebuilds on the same
+// stream, while resetting cleanly on stream switches or session restarts.
 class LanVideoRecoveryCoordinator {
 public:
     void Reset()
@@ -215,12 +222,15 @@ public:
         last_accepted_idr_ns_ = 0;
         response_window_until_ms_ = 0;
         protocol_recovery_in_flight_ = false;
-        duplicate_window_granted_ = false;
+        protocol_recovery_latched_ = false;
+        in_flight_grace_granted_ = false;
+        active_recovery_id_.reset();
         keyframe_decode_grace_granted_ = false;
         accepted_idr_requests_ = 0;
         duplicate_idr_requests_ = 0;
         invalid_state_idr_requests_ = 0;
         throttled_idr_requests_ = 0;
+        suppressed_in_flight_checks_ = 0;
     }
 
     void OnDecoderOpened(std::uint32_t stream_id, std::int64_t open_now_ns)
@@ -231,17 +241,72 @@ public:
             last_accepted_idr_ns_ = 0;
             response_window_until_ms_ = 0;
             protocol_recovery_in_flight_ = false;
-            duplicate_window_granted_ = false;
+            protocol_recovery_latched_ = false;
+            in_flight_grace_granted_ = false;
+            active_recovery_id_.reset();
             keyframe_decode_grace_granted_ = false;
             return;
         }
         // Same stream rebuild (RecoverDecoder / ApplyPendingSurface): preserve
-        // throttle_anchor_ns_, last_accepted_idr_ns_, and bounded response
-        // window state across decoder reconstruction.
+        // throttle_anchor_ns_, last_accepted_idr_ns_, bounded response window,
+        // and in-flight protocol recovery latch across decoder reconstruction.
         if (throttle_anchor_ns_ == 0) {
             throttle_anchor_ns_ = open_now_ns;
         }
         keyframe_decode_grace_granted_ = false;
+    }
+
+    void SyncProtocolRecoveryState(bool recovery_gated,
+                                   std::optional<std::uint32_t> recovery_id)
+    {
+        if (!recovery_gated) {
+            protocol_recovery_in_flight_ = false;
+            protocol_recovery_latched_ = false;
+            in_flight_grace_granted_ = false;
+            active_recovery_id_.reset();
+            return;
+        }
+        protocol_recovery_in_flight_ = true;
+        if (active_recovery_id_.has_value() && recovery_id.has_value() &&
+            *active_recovery_id_ != *recovery_id) {
+            // A distinct protocol recovery cycle started; allow one fresh
+            // observation & single bounded grace window for this new cycle.
+            protocol_recovery_latched_ = false;
+            in_flight_grace_granted_ = false;
+            active_recovery_id_ = recovery_id;
+        }
+    }
+
+    void BindAcceptedRecoveryId(std::optional<std::uint32_t> recovery_id)
+    {
+        protocol_recovery_in_flight_ = true;
+        protocol_recovery_latched_ = true;
+        in_flight_grace_granted_ = true;
+        active_recovery_id_ = recovery_id;
+    }
+
+    // Observes an active protocol recovery gate (DeviceSession::recovery_gated()).
+    // Returns true ONLY on the first observation of this recovery cycle so the
+    // caller can log once and skip redundant request_idr() calls on every
+    // subsequent poll iteration. Grants at most ONE bounded response window if
+    // none is already active; never updates throttle_anchor_ns_ or extends an
+    // existing grace window.
+    bool ObserveActiveProtocolRecovery(std::optional<std::uint32_t> recovery_id,
+                                       std::int64_t now_ns)
+    {
+        SyncProtocolRecoveryState(/*recovery_gated=*/true, recovery_id);
+        ++suppressed_in_flight_checks_;
+        if (protocol_recovery_latched_) {
+            return false;
+        }
+        protocol_recovery_latched_ = true;
+        active_recovery_id_ = recovery_id;
+        if (response_window_until_ms_ == 0 && !in_flight_grace_granted_) {
+            in_flight_grace_granted_ = true;
+            response_window_until_ms_ =
+                (now_ns / 1'000'000LL) + kLanIdrResponseWindowMs;
+        }
+        return true;
     }
 
     bool CanRequestNewIdr(std::int64_t now_ns) const
@@ -258,21 +323,20 @@ public:
                 throttle_anchor_ns_ = now_ns;
                 last_accepted_idr_ns_ = now_ns;
                 response_window_until_ms_ = now_ms + kLanIdrResponseWindowMs;
-                protocol_recovery_in_flight_ = false;
-                duplicate_window_granted_ = false;
+                protocol_recovery_in_flight_ = true;
+                protocol_recovery_latched_ = true;
+                in_flight_grace_granted_ = true;
                 keyframe_decode_grace_granted_ = false;
                 ++accepted_idr_requests_;
                 break;
             case IdrRequestResult::Duplicate:
                 protocol_recovery_in_flight_ = true;
+                protocol_recovery_latched_ = true;
                 ++duplicate_idr_requests_;
-                // If an in-flight protocol recovery was initiated externally
-                // (e.g. UDP unrecoverable frame in lan_client.pump_media) and
-                // no response window has been granted yet for this wait, grant
-                // a single bounded window so we do not rebuild before the
-                // in-flight IDR can arrive, while never extending indefinitely.
-                if (response_window_until_ms_ == 0 && !duplicate_window_granted_) {
-                    duplicate_window_granted_ = true;
+                // Never refresh throttle_anchor_ns_ or last_accepted_idr_ns_,
+                // and grant at most ONE bounded window for this in-flight cycle.
+                if (response_window_until_ms_ == 0 && !in_flight_grace_granted_) {
+                    in_flight_grace_granted_ = true;
                     response_window_until_ms_ = now_ms + kLanIdrResponseWindowMs;
                 }
                 break;
@@ -282,13 +346,18 @@ public:
             case IdrRequestResult::Throttled:
                 ++throttled_idr_requests_;
                 break;
+            case IdrRequestResult::SuppressedInFlight:
+                ++suppressed_in_flight_checks_;
+                break;
         }
     }
 
     void OnKeyframeEnqueued(std::int64_t now_ms, bool was_waiting_for_keyframe)
     {
         protocol_recovery_in_flight_ = false;
-        duplicate_window_granted_ = false;
+        protocol_recovery_latched_ = false;
+        in_flight_grace_granted_ = false;
+        active_recovery_id_.reset();
         if (was_waiting_for_keyframe && !keyframe_decode_grace_granted_) {
             keyframe_decode_grace_granted_ = true;
             const std::int64_t decode_until = now_ms + kLanKeyframeDecodeGraceMs;
@@ -302,12 +371,15 @@ public:
     {
         response_window_until_ms_ = 0;
         protocol_recovery_in_flight_ = false;
-        duplicate_window_granted_ = false;
+        protocol_recovery_latched_ = false;
+        in_flight_grace_granted_ = false;
+        active_recovery_id_.reset();
         keyframe_decode_grace_granted_ = false;
     }
 
     std::int64_t throttle_anchor_ns() const { return throttle_anchor_ns_; }
     std::int64_t response_window_until_ms() const { return response_window_until_ms_; }
+    bool protocol_recovery_in_flight() const { return protocol_recovery_in_flight_; }
 
     LanRecoveryCoordinatorStats stats() const
     {
@@ -317,10 +389,12 @@ public:
             last_accepted_idr_ns_,
             response_window_until_ms_,
             protocol_recovery_in_flight_,
+            active_recovery_id_,
             accepted_idr_requests_,
             duplicate_idr_requests_,
             invalid_state_idr_requests_,
             throttled_idr_requests_,
+            suppressed_in_flight_checks_,
         };
     }
 
@@ -330,13 +404,59 @@ private:
     std::int64_t last_accepted_idr_ns_ = 0;
     std::int64_t response_window_until_ms_ = 0;
     bool protocol_recovery_in_flight_ = false;
-    bool duplicate_window_granted_ = false;
+    bool protocol_recovery_latched_ = false;
+    bool in_flight_grace_granted_ = false;
+    std::optional<std::uint32_t> active_recovery_id_;
     bool keyframe_decode_grace_granted_ = false;
     std::uint64_t accepted_idr_requests_ = 0;
     std::uint64_t duplicate_idr_requests_ = 0;
     std::uint64_t invalid_state_idr_requests_ = 0;
     std::uint64_t throttled_idr_requests_ = 0;
+    std::uint64_t suppressed_in_flight_checks_ = 0;
 };
+
+struct LanIdrRequestOutcome {
+    IdrRequestResult result = IdrRequestResult::InvalidState;
+    bool called_session = false;
+    bool should_log = false;
+};
+
+// Shared production helper used by DeviceEngine::RequestLanIdrIfAllowed and
+// integration tests so gate suppression, single bounded grace, and logging
+// semantics are verified on the exact same code path.
+template <typename RequestIdrFn, typename ReadRecoveryIdFn>
+inline LanIdrRequestOutcome ExecuteLanIdrRequest(
+    LanVideoRecoveryCoordinator &coordinator,
+    std::int64_t now_ns,
+    bool is_streaming,
+    bool recovery_gated,
+    std::optional<std::uint32_t> recovery_id,
+    RequestIdrFn &&request_idr_fn,
+    ReadRecoveryIdFn &&read_recovery_id_fn)
+{
+    coordinator.SyncProtocolRecoveryState(recovery_gated, recovery_id);
+    if (!is_streaming) {
+        coordinator.RecordIdrAttempt(now_ns, IdrRequestResult::InvalidState);
+        return LanIdrRequestOutcome{IdrRequestResult::InvalidState, false, false};
+    }
+    if (recovery_gated) {
+        const bool first_observation =
+            coordinator.ObserveActiveProtocolRecovery(recovery_id, now_ns);
+        return LanIdrRequestOutcome{
+            IdrRequestResult::SuppressedInFlight, false, first_observation};
+    }
+    if (!coordinator.CanRequestNewIdr(now_ns)) {
+        coordinator.RecordIdrAttempt(now_ns, IdrRequestResult::Throttled);
+        return LanIdrRequestOutcome{IdrRequestResult::Throttled, false, false};
+    }
+    const IdrRequestResult result = request_idr_fn();
+    coordinator.RecordIdrAttempt(now_ns, result);
+    if (result == IdrRequestResult::Accepted ||
+        result == IdrRequestResult::Duplicate) {
+        coordinator.BindAcceptedRecoveryId(read_recovery_id_fn());
+    }
+    return LanIdrRequestOutcome{result, true, true};
+}
 
 enum class LanRecoveryAction : std::uint8_t {
     None = 0,
@@ -477,6 +597,39 @@ private:
     std::uint64_t last_waiting_drops_ = 0;
     std::uint64_t last_unrecoverable_ = 0;
 };
+
+struct LanDecoderRebuildOutcome {
+    bool reopened = false;
+    std::int64_t idr_request_time_ns = 0;
+    IdrRequestResult idr_result = IdrRequestResult::InvalidState;
+};
+
+// Shared production helper for DeviceEngine::RecoverDecoder (LAN path) so
+// decoder reopen completion time and actual IDR request time are strictly
+// separated from the pre-rebuild start time, and both coordinator and queue
+// completion receive the exact same post-reopen monotonic clock timestamp.
+template <typename ClockNsFn, typename ReopenDecoderFn,
+          typename IsStreamingFn, typename RequestIdrFn,
+          typename CompleteQueueFn>
+inline LanDecoderRebuildOutcome ExecuteLanDecoderRebuild(
+    LanStallRecoveryWatchdog &watchdog,
+    ClockNsFn &&clock_ns_fn,
+    ReopenDecoderFn &&reopen_decoder_fn,
+    IsStreamingFn &&is_streaming_fn,
+    RequestIdrFn &&request_idr_fn,
+    CompleteQueueFn &&complete_queue_fn)
+{
+    LanDecoderRebuildOutcome out{};
+    out.reopened = reopen_decoder_fn();
+    const std::int64_t post_reopen_now_ns = clock_ns_fn();
+    out.idr_request_time_ns = post_reopen_now_ns;
+    watchdog.Reset(post_reopen_now_ns / 1'000'000LL);
+    if (out.reopened && is_streaming_fn()) {
+        out.idr_result = request_idr_fn(post_reopen_now_ns);
+        complete_queue_fn(post_reopen_now_ns, out.idr_result);
+    }
+    return out;
+}
 
 enum class DisplayWatchdogAction : std::uint8_t {
     None = 0,

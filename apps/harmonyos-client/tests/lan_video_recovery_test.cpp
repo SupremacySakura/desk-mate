@@ -1,12 +1,14 @@
 #include "../entry/src/main/cpp/video_recovery_policy.hpp"
 #include "deskmate/byte_io.hpp"
 #include "deskmate/clock.hpp"
+#include "deskmate/protocol_core.hpp"
 #include "deskmate/session.hpp"
 
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <deque>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -31,8 +33,46 @@ constexpr std::int64_t MsToNs(std::int64_t ms)
 }
 
 // ============================================================================
-// In-memory bidirectional ByteIo for real HostSession <-> DeviceSession tests
+// Wire-level RequestIdr packet tap + in-memory bidirectional ByteIo
 // ============================================================================
+class WireRequestIdrCounter {
+public:
+    void Feed(std::span<const std::uint8_t> bytes)
+    {
+        buf_.insert(buf_.end(), bytes.begin(), bytes.end());
+        while (buf_.size() >= kWireHeaderSize) {
+            const auto hdr = decode_header(
+                std::span<const std::uint8_t>(buf_.data(), kWireHeaderSize));
+            if (!hdr) {
+                buf_.erase(buf_.begin());
+                continue;
+            }
+            const std::size_t frame_len =
+                kWireHeaderSize + static_cast<std::size_t>(hdr.value().payload_len);
+            if (buf_.size() < frame_len) {
+                break;
+            }
+            if (hdr.value().type == static_cast<std::uint8_t>(MessageType::Control)) {
+                const auto ctrl = decode_control_payload(
+                    std::span<const std::uint8_t>(
+                        buf_.data() + kWireHeaderSize, hdr.value().payload_len));
+                if (ctrl &&
+                    ctrl.value().opcode == ControlOpcode::RequestIdr) {
+                    ++request_idr_packets_;
+                }
+            }
+            buf_.erase(buf_.begin(),
+                       buf_.begin() + static_cast<std::ptrdiff_t>(frame_len));
+        }
+    }
+
+    std::uint64_t request_idr_packets() const { return request_idr_packets_; }
+
+private:
+    std::vector<std::uint8_t> buf_;
+    std::uint64_t request_idr_packets_ = 0;
+};
+
 struct LoopbackPipe {
     std::deque<std::uint8_t> host_to_device;
     std::deque<std::uint8_t> device_to_host;
@@ -40,8 +80,9 @@ struct LoopbackPipe {
 
 class PipeEndpoint final : public ByteIo {
 public:
-    PipeEndpoint(std::deque<std::uint8_t> &rx, std::deque<std::uint8_t> &tx)
-        : rx_(rx), tx_(tx) {}
+    PipeEndpoint(std::deque<std::uint8_t> &rx, std::deque<std::uint8_t> &tx,
+                 WireRequestIdrCounter *tx_tap = nullptr)
+        : rx_(rx), tx_(tx), tx_tap_(tx_tap) {}
 
     IoResult read(std::span<std::uint8_t> destination) override
     {
@@ -58,6 +99,9 @@ public:
 
     IoResult write(std::span<const std::uint8_t> source) override
     {
+        if (tx_tap_ != nullptr) {
+            tx_tap_->Feed(source);
+        }
         tx_.insert(tx_.end(), source.begin(), source.end());
         return IoResult{IoStatus::Ok, source.size()};
     }
@@ -65,16 +109,19 @@ public:
 private:
     std::deque<std::uint8_t> &rx_;
     std::deque<std::uint8_t> &tx_;
+    WireRequestIdrCounter *tx_tap_ = nullptr;
 };
 
 // Production-faithful LAN video recovery harness wrapping real HostSession +
 // DeviceSession + VideoQueueRecoveryPolicy + LanVideoRecoveryCoordinator +
-// LanStallRecoveryWatchdog + DisplayRecoveryWatchdog.
+// ExecuteLanIdrRequest + ExecuteLanDecoderRebuild + LanStallRecoveryWatchdog +
+// DisplayRecoveryWatchdog.
 struct LanRecoveryHarness {
     ManualClock clock{1'000'000'000ULL};  // starts at t = 1000 ms
     LoopbackPipe pipe;
+    WireRequestIdrCounter device_tx_tap;
     PipeEndpoint host_io{pipe.device_to_host, pipe.host_to_device};
-    PipeEndpoint device_io{pipe.host_to_device, pipe.device_to_host};
+    PipeEndpoint device_io{pipe.host_to_device, pipe.device_to_host, &device_tx_tap};
     HostSession host;
     DeviceSession device;
 
@@ -92,6 +139,8 @@ struct LanRecoveryHarness {
     std::uint64_t lan_unrecoverable = 0;
     std::uint64_t decoder_recoveries = 0;
     std::int64_t last_decoder_recovery_ms = -10000;
+    std::uint64_t local_request_idr_calls = 0;
+    std::uint64_t idr_log_emissions = 0;
     std::vector<std::int64_t> accepted_idr_timestamps_ms;
 
     static CapabilitySet MakeCaps()
@@ -143,6 +192,10 @@ struct LanRecoveryHarness {
 
     std::int64_t NowNs() const { return static_cast<std::int64_t>(clock.now_ns()); }
     std::int64_t NowMs() const { return NowNs() / 1'000'000LL; }
+    std::uint64_t WireRequestIdrPackets() const
+    {
+        return device_tx_tap.request_idr_packets();
+    }
 
     void AdvanceMs(std::int64_t delta_ms)
     {
@@ -176,53 +229,76 @@ struct LanRecoveryHarness {
         decoder_policy.SyncThrottleAnchor(coordinator.throttle_anchor_ns());
     }
 
-    IdrRequestResult RequestLanIdrIfAllowed()
+    IdrRequestResult RequestLanIdrIfAllowed(std::int64_t now_ns)
     {
-        const std::int64_t now_ns = NowNs();
-        if (device.state() != SessionState::Streaming) {
-            coordinator.RecordIdrAttempt(now_ns, IdrRequestResult::InvalidState);
-            return IdrRequestResult::InvalidState;
+        const bool is_streaming = (device.state() == SessionState::Streaming);
+        const LanIdrRequestOutcome outcome = ExecuteLanIdrRequest(
+            coordinator, now_ns, is_streaming, device.recovery_gated(),
+            device.recovery_id(),
+            [this]() -> IdrRequestResult {
+                ++local_request_idr_calls;
+                const SessionCommandStatus st = device.request_idr();
+                switch (st) {
+                    case SessionCommandStatus::Ok:
+                        return IdrRequestResult::Accepted;
+                    case SessionCommandStatus::Duplicate:
+                        return IdrRequestResult::Duplicate;
+                    case SessionCommandStatus::InvalidState:
+                    default:
+                        return IdrRequestResult::InvalidState;
+                }
+            },
+            [this]() -> std::optional<std::uint32_t> {
+                return device.recovery_id();
+            });
+        if (outcome.result == IdrRequestResult::Accepted) {
+            accepted_idr_timestamps_ms.push_back(now_ns / 1'000'000LL);
         }
-        if (!coordinator.CanRequestNewIdr(now_ns)) {
-            coordinator.RecordIdrAttempt(now_ns, IdrRequestResult::Throttled);
-            return IdrRequestResult::Throttled;
+        if (outcome.should_log) {
+            ++idr_log_emissions;
         }
-        const SessionCommandStatus st = device.request_idr();
-        IdrRequestResult res = IdrRequestResult::InvalidState;
-        switch (st) {
-            case SessionCommandStatus::Ok:
-                res = IdrRequestResult::Accepted;
-                accepted_idr_timestamps_ms.push_back(NowMs());
-                break;
-            case SessionCommandStatus::Duplicate:
-                res = IdrRequestResult::Duplicate;
-                break;
-            case SessionCommandStatus::InvalidState:
-            default:
-                res = IdrRequestResult::InvalidState;
-                break;
-        }
-        coordinator.RecordIdrAttempt(now_ns, res);
-        return res;
+        return outcome.result;
     }
 
-    // Simulates DeviceEngine::RecoverDecoder on LAN.
-    bool RecoverDecoder()
+    IdrRequestResult RequestLanIdrIfAllowed()
+    {
+        return RequestLanIdrIfAllowed(NowNs());
+    }
+
+    // Simulates DeviceEngine::RecoverDecoder on LAN using the exact shared
+    // production helper ExecuteLanDecoderRebuild.
+    bool RecoverDecoder(std::int64_t rebuild_duration_ms = 0)
     {
         if (device.state() != SessionState::Streaming || !surface_attached) {
             return false;
         }
-        const std::int64_t now_ms = NowMs();
-        if (now_ms - last_decoder_recovery_ms < 1500) {
+        const std::int64_t rebuild_start_ms = NowMs();
+        if (rebuild_start_ms - last_decoder_recovery_ms < 1500) {
             return false;
         }
-        last_decoder_recovery_ms = now_ms;
+        last_decoder_recovery_ms = rebuild_start_ms;
         ++decoder_recoveries;
-        OpenDecoder(stream_id);
-        lan_watchdog.Reset(now_ms);
-        const IdrRequestResult res = RequestLanIdrIfAllowed();
-        decoder_policy.CompleteKeyframeRequest(NowNs(), res);
-        return true;
+        const auto outcome = ExecuteLanDecoderRebuild(
+            lan_watchdog,
+            [this]() -> std::int64_t { return NowNs(); },
+            [this, rebuild_duration_ms]() -> bool {
+                if (rebuild_duration_ms > 0) {
+                    AdvanceMs(rebuild_duration_ms);
+                }
+                OpenDecoder(stream_id);
+                return true;
+            },
+            [this]() -> bool {
+                return device.state() == SessionState::Streaming;
+            },
+            [this](std::int64_t idr_now_ns) -> IdrRequestResult {
+                return RequestLanIdrIfAllowed(idr_now_ns);
+            },
+            [this](std::int64_t idr_now_ns, IdrRequestResult res) {
+                decoder_policy.CompleteKeyframeRequest(idr_now_ns, res);
+            });
+        PumpBoth(2);
+        return outcome.reopened;
     }
 
     // Simulates DeviceEngine::ApplyPendingSurface re-attach on LAN.
@@ -231,8 +307,9 @@ struct LanRecoveryHarness {
         surface_attached = true;
         OpenDecoder(stream_id);
         if (device.state() == SessionState::Streaming) {
-            const IdrRequestResult res = RequestLanIdrIfAllowed();
-            decoder_policy.CompleteKeyframeRequest(NowNs(), res);
+            const std::int64_t now_ns = NowNs();
+            const IdrRequestResult res = RequestLanIdrIfAllowed(now_ns);
+            decoder_policy.CompleteKeyframeRequest(now_ns, res);
         }
     }
 
@@ -240,7 +317,6 @@ struct LanRecoveryHarness {
     // and DeviceEngine::DrainLanVideo pushing it into VideoDecoder.
     void DeliverHostFrame(bool keyframe, bool render_it = false)
     {
-        // Flush any queued device->host RequestIdr before host encodes next frame.
         PumpBoth(4);
         static const std::uint8_t kPayload[4] = {0x00, 0x00, 0x00, 0x01};
         (void)host.send_video_frame(
@@ -312,10 +388,12 @@ struct LanRecoveryHarness {
 
     IdrRequestResult DrainKeyframeRequest()
     {
+        coordinator.SyncProtocolRecoveryState(
+            device.recovery_gated(), device.recovery_id());
         const std::int64_t now_ns = NowNs();
         if (decoder_policy.HasPendingKeyframeRequest(
                 now_ns, coordinator.throttle_anchor_ns())) {
-            const IdrRequestResult res = RequestLanIdrIfAllowed();
+            const IdrRequestResult res = RequestLanIdrIfAllowed(now_ns);
             decoder_policy.CompleteKeyframeRequest(now_ns, res);
             PumpBoth(2);
             return res;
@@ -377,8 +455,6 @@ struct LanRecoveryHarness {
 // Existing unit regressions (preserved)
 // ============================================================================
 
-// 1. 48-frame queue overflow -> IDR #1 received -> 2nd overflow within 2s
-// cooldown -> deferred IDR MUST fire on schedule after cooldown, with NO storm.
 void TestSecondOverflowWithinCooldownDefersAndEmitsWithoutStorm()
 {
     const char *name = "second_overflow_within_2s_cooldown";
@@ -455,7 +531,6 @@ void TestSecondOverflowWithinCooldownDefersAndEmitsWithoutStorm()
           "retry IDR does not storm");
 }
 
-// 2. Recovery IDR arriving before cooldown expires MUST cancel deferred IDR.
 void TestDeferredIdrCancelledWhenRecoveryCompletesBeforeCooldown()
 {
     const char *name = "deferred_idr_cancelled_on_recovery";
@@ -482,7 +557,6 @@ void TestDeferredIdrCancelledWhenRecoveryCompletesBeforeCooldown()
     Check(policy.stats().idr_requests_emitted == 1, name, "only original IDR #1 emitted");
 }
 
-// 3. Distinguish received, waiting-for-keyframe dropped, submitted, rendered.
 void TestCountersDistinguishReceivedWaitingDroppedSubmittedRendered()
 {
     const char *name = "counters_distinguish_stages";
@@ -512,7 +586,6 @@ void TestCountersDistinguishReceivedWaitingDroppedSubmittedRendered()
           name, "received == submitted + waiting_keyframe_drops");
 }
 
-// 4. LAN DeviceEngine stall watchdog: local recovery vs false-trigger guards.
 void TestLanWatchdogLocalRecoveryAndNoFalseTriggers()
 {
     const char *name = "lan_watchdog_local_recovery";
@@ -588,7 +661,6 @@ void TestLanWatchdogLocalRecoveryAndNoFalseTriggers()
     check_guard("stream switch resets baseline", [](LanWatchdogSample &gs) { gs.stream_id = 2; });
 }
 
-// 5. Index.ets 4s reconnect watchdog (C++ mirror sanity + USB preservation).
 void TestDisplayWatchdogPrioritizesLocalRecoveryAndPreservesDisconnect()
 {
     const char *name = "display_watchdog_lan_recovery";
@@ -655,7 +727,6 @@ void TestDisplayWatchdogPrioritizesLocalRecoveryAndPreservesDisconnect()
               "B: genuine persistent stall still triggers reconnect after bounded grace");
     }
 
-    // USB transport: no LAN local recovery grace extension; 4s triggers directly.
     {
         DisplayRecoveryWatchdog wd;
         wd.Reset(1000);
@@ -684,14 +755,9 @@ void TestDisplayWatchdogPrioritizesLocalRecoveryAndPreservesDisconnect()
 }
 
 // ============================================================================
-// New integration regressions against real DeviceSession + HostSession
+// Round 1 integration regressions (preserved)
 // ============================================================================
 
-// 6. Production Open Reset(true, open_now): waiting for keyframe at 1500ms does
-// NOT rebuild; at 2000ms deferred IDR fires & clears deferred_idr_pending ->
-// SAME loop iteration MUST NOT rebuild. Covers both:
-//   Branch A: keyframe arrives within bounded window (with NO subsequent P-frames)
-//   Branch B: timeout with no response -> escalates to RecoverDecoder & reconnect
 void TestWaitingKeyframeDeferredEmitSameIterationAndBothBranches()
 {
     const char *name = "open_reset_deferred_same_iteration";
@@ -701,10 +767,8 @@ void TestWaitingKeyframeDeferredEmitSameIterationAndBothBranches()
     {
         LanRecoveryHarness h;
         Check(h.device.state() == SessionState::Streaming, name, "A: session streaming");
-        // Establish watchdog baseline at t = 1000ms (open_now = 1000ms).
         Check(h.StepLanLoopIteration() == LanRecoveryAction::None, name, "A: baseline at 1000ms");
 
-        // P-frames arrive while waiting for initial keyframe (suppressed by 2s cooldown).
         h.AdvanceMs(500);  // t = 1500ms
         h.PushUdpFrame(false);
         Check(h.StepLanLoopIteration() == LanRecoveryAction::None, name, "A: t=1500ms no rebuild");
@@ -717,8 +781,6 @@ void TestWaitingKeyframeDeferredEmitSameIterationAndBothBranches()
         Check(h.decoder_recoveries == 0, name, "A: 0 rebuilds at 1500ms");
         Check(h.accepted_idr_timestamps_ms.empty(), name, "A: 0 accepted IDRs before 2000ms");
 
-        // t = 3000ms (2000ms after open_now): deferred IDR fires and clears
-        // deferred_idr_pending. Same loop iteration MUST NOT rebuild!
         h.AdvanceMs(500);  // t = 3000ms
         const LanRecoveryAction act_at_emit = h.StepLanLoopIteration();
         Check(act_at_emit == LanRecoveryAction::None, name,
@@ -732,8 +794,6 @@ void TestWaitingKeyframeDeferredEmitSameIterationAndBothBranches()
         Check(h.coordinator.response_window_until_ms() == 3000 + kLanIdrResponseWindowMs,
               name, "A: bounded response window opened until 3800ms");
 
-        // Keyframe arrives at t = 3400ms (inside 800ms response window), renders at t = 3420ms,
-        // and NO subsequent P-frames ever arrive (static desktop).
         h.AdvanceMs(400);  // t = 3400ms
         h.DeliverHostFrame(/*keyframe=*/true, /*render_it=*/false);
         Check(h.StepLanLoopIteration() == LanRecoveryAction::None, name,
@@ -743,7 +803,6 @@ void TestWaitingKeyframeDeferredEmitSameIterationAndBothBranches()
         Check(h.StepLanLoopIteration() == LanRecoveryAction::None, name,
               "A: keyframe rendered clears stall");
 
-        // 5 seconds of static desktop with zero P-frames -> 0 rebuilds, 0 extra IDRs.
         for (int i = 0; i < 10; ++i) {
             h.AdvanceMs(500);
             Check(h.StepLanLoopIteration() == LanRecoveryAction::None, name,
@@ -775,37 +834,28 @@ void TestWaitingKeyframeDeferredEmitSameIterationAndBothBranches()
                   h.accepted_idr_timestamps_ms[0] == 3000,
               name, "B: accepted IDR #1 at t=3000ms");
 
-        // Still inside bounded 800ms window at t = 3700ms -> no rebuild yet.
         h.AdvanceMs(700);  // t = 3700ms
         h.PushUdpFrame(false);
         Check(h.StepLanLoopIteration() == LanRecoveryAction::None, name,
               "B: t=3700ms still inside bounded response window");
         Check(h.decoder_recoveries == 0, name, "B: 0 rebuilds before window expires");
 
-        // At t = 3800ms (response window expired, still no keyframe): escalates!
         h.AdvanceMs(100);  // t = 3800ms
         h.PushUdpFrame(false);
         const LanRecoveryAction escalated = h.StepLanLoopIteration();
         Check(escalated == LanRecoveryAction::RecoverDecoder, name,
               "B: t=3800ms bounded response window expired -> escalates to RecoverDecoder");
         Check(h.decoder_recoveries == 1, name, "B: decoder rebuild count == 1");
-        // Shared 2s throttle preserved across rebuild: 3800 - 3000 = 800ms < 2000ms,
-        // so RecoverDecoder MUST NOT issue an unthrottled IDR #2!
         Check(h.accepted_idr_timestamps_ms.size() == 1, name,
-              "B: shared 2s throttle preserved across rebuild (still 1 accepted IDR)");
-        Check(h.coordinator.stats().throttled_idr_requests >= 1, name,
-              "B: RecoverDecoder IDR attempt was throttled");
+              "B: shared throttle & in-flight gate prevent extra accepted IDR at 3800ms");
 
-        // DisplayRecoveryWatchdog observes decoder_recoveries == 1 at t=3800ms ->
-        // grants single 2.5s grace until 6300ms.
         Check(h.EvaluateDisplayWatchdog(0) == DisplayWatchdogAction::None, name,
               "B: DisplayWatchdog notes local recovery at t=3800ms");
-        h.AdvanceMs(2000);  // t = 5800ms (inside single 2.5s grace)
+        h.AdvanceMs(2000);  // t = 5800ms
         h.PushUdpFrame(false);
         Check(h.EvaluateDisplayWatchdog(0) == DisplayWatchdogAction::None, name,
               "B: inside single 2.5s local recovery grace at t=5800ms");
 
-        // At t = 6400ms (grace expired at 6300ms, still dead) -> MUST reconnect!
         h.AdvanceMs(600);  // t = 6400ms
         h.PushUdpFrame(false);
         Check(h.EvaluateDisplayWatchdog(0) == DisplayWatchdogAction::TriggerReconnect, name,
@@ -813,29 +863,23 @@ void TestWaitingKeyframeDeferredEmitSameIterationAndBothBranches()
     }
 }
 
-// 7. Full 48-frame overflow + 2nd overflow within 2s cooldown + deferred emit
-// same-iteration + both keyframe-arrives and timeout-no-response paths.
 void Test48FrameSecondOverflowIntegrationBothPaths()
 {
     const char *name = "48frame_second_overflow_integration";
 
     auto setup_to_deferred_emit = [&](LanRecoveryHarness &h) {
-        // Initial keyframe arrives at t = 1100ms and renders.
         h.AdvanceMs(100);  // t = 1100ms
         h.DeliverHostFrame(true, true);
         Check(h.StepLanLoopIteration() == LanRecoveryAction::None, name, "setup: initial render");
 
-        // Stream runs cleanly past initial 2s open cooldown to t = 3100ms.
         h.AdvanceMs(2000);  // t = 3100ms
         h.DeliverHostFrame(true, true);
         Check(h.StepLanLoopIteration() == LanRecoveryAction::None, name, "setup: healthy at 3100ms");
 
-        // Burst of 48 frames fills queue without rendering (decoder backpressure).
         for (int i = 0; i < 48; ++i) {
             h.AdvanceMs(8);
             h.PushUdpFrame(i == 0, false);
         }
-        // t = 3484ms -> advance to 3500ms, 49th frame overflows -> IDR #1 accepted!
         h.AdvanceMs(16);  // t = 3500ms
         h.PushUdpFrame(false);
         Check(h.StepLanLoopIteration() == LanRecoveryAction::None, name, "setup: overflow #1");
@@ -843,13 +887,11 @@ void Test48FrameSecondOverflowIntegrationBothPaths()
                   h.accepted_idr_timestamps_ms[0] == 3500,
               name, "setup: IDR #1 accepted at t=3500ms");
 
-        // Host replies with recovery keyframe at t = 3700ms (clears DeviceRecoveryGate!).
         h.AdvanceMs(200);  // t = 3700ms
         h.DeliverHostFrame(true, true);
         Check(h.StepLanLoopIteration() == LanRecoveryAction::None, name, "setup: IDR #1 recovered");
         Check(!h.device.recovery_gated(), name, "setup: DeviceRecoveryGate cleared by IDR #1");
 
-        // 2nd burst fills 48 frames and overflows at t = 4200ms (700ms after IDR #1 -> deferred).
         for (int i = 0; i < 48; ++i) {
             h.AdvanceMs(8);
             h.PushUdpFrame(i == 0, false);
@@ -860,15 +902,12 @@ void Test48FrameSecondOverflowIntegrationBothPaths()
         Check(h.decoder_policy.stats().waiting_for_keyframe, name, "setup: waiting_for_keyframe");
         Check(h.decoder_policy.stats().deferred_idr_pending, name, "setup: deferred_idr_pending");
 
-        // At t = 5200ms (1500ms since last render at 3700ms): MUST NOT rebuild yet.
         h.AdvanceMs(1000);  // t = 5200ms
         h.PushUdpFrame(false);
         Check(h.StepLanLoopIteration() == LanRecoveryAction::None, name,
               "setup: t=5200ms (1500ms stall) no premature rebuild before deferred IDR");
         Check(h.decoder_recoveries == 0, name, "setup: 0 rebuilds at 5200ms");
 
-        // At t = 5500ms (3500 + 2000ms): deferred IDR #2 fires & is accepted.
-        // Same loop iteration MUST NOT rebuild!
         h.AdvanceMs(300);  // t = 5500ms
         Check(h.StepLanLoopIteration() == LanRecoveryAction::None, name,
               "setup: t=5500ms deferred IDR #2 same-iteration MUST NOT rebuild");
@@ -899,29 +938,27 @@ void Test48FrameSecondOverflowIntegrationBothPaths()
     {
         LanRecoveryHarness h;
         setup_to_deferred_emit(h);
-        h.AdvanceMs(750);  // t = 6250ms (still inside 800ms response window)
+        h.AdvanceMs(750);  // t = 6250ms
         h.PushUdpFrame(false);
         Check(h.StepLanLoopIteration() == LanRecoveryAction::None, name,
               "PathB: t=6250ms inside response window");
         Check(h.decoder_recoveries == 0, name, "PathB: 0 rebuilds at 6250ms");
 
-        h.AdvanceMs(50);  // t = 6300ms (window expired)
+        h.AdvanceMs(50);  // t = 6300ms
         h.PushUdpFrame(false);
         Check(h.StepLanLoopIteration() == LanRecoveryAction::RecoverDecoder, name,
               "PathB: t=6300ms escalates to RecoverDecoder");
         Check(h.decoder_recoveries == 1, name, "PathB: exactly 1 rebuild");
-        // Shared 2s throttle from 5500ms suppresses immediate IDR at 6300ms!
         Check(h.accepted_idr_timestamps_ms.size() == 2, name,
-              "PathB: still 2 accepted IDRs (rebuild throttled at 6300ms)");
+              "PathB: still 2 accepted IDRs (rebuild does not issue extra IDR at 6300ms)");
     }
 }
 
-// 8. Distinguish Ok, Duplicate, InvalidState, and core's own 150ms protocol retry.
 void TestIdrStatusDistinctionAndCoreRetryPreserved()
 {
     const char *name = "idr_status_and_core_retry";
     LanRecoveryHarness h;
-    h.AdvanceMs(2100);  // t = 3100ms (past initial open cooldown)
+    h.AdvanceMs(2100);  // t = 3100ms
 
     // 1) New request -> Ok (Accepted).
     const IdrRequestResult r1 = h.RequestLanIdrIfAllowed();
@@ -935,26 +972,47 @@ void TestIdrStatusDistinctionAndCoreRetryPreserved()
     h.PumpBoth(2);
     Check(h.host.pending_idr_request().has_value(), name, "host received RequestIdr");
     const std::uint32_t first_recovery_id = h.host.pending_idr_request()->recovery_id;
+    const std::uint64_t wire_after_first = h.WireRequestIdrPackets();
     h.AdvanceMs(200);  // t = 3300ms (> 150ms retry interval)
     h.PumpBoth(2);
     Check(h.host.pending_idr_request().has_value() &&
               h.host.pending_idr_request()->recovery_id == first_recovery_id,
           name, "core protocol retry keeps same recovery_id");
+    Check(h.WireRequestIdrPackets() > wire_after_first, name,
+          "core 150ms protocol retry emits wire RequestIdr packet");
     Check(h.accepted_idr_timestamps_ms.size() == 1, name,
           "protocol retry does not inflate accepted IDR count");
 
     // 3) Advance 2000ms past 3100ms while core DeviceRecoveryGate is STILL gated:
-    //    shared throttle allows calling session_->request_idr(), which returns Duplicate!
+    //    - Direct DeviceSession::request_idr() returns Duplicate (core invariant).
+    //    - Production RequestLanIdrIfAllowed() suppresses calling request_idr()
+    //      and returns SuppressedInFlight without updating throttle or extending grace.
     h.AdvanceMs(1800);  // t = 5100ms
+    const std::uint64_t local_calls_before = h.local_request_idr_calls;
     const IdrRequestResult r2 = h.RequestLanIdrIfAllowed();
-    Check(r2 == IdrRequestResult::Duplicate, name,
-          "request_idr while DeviceRecoveryGate active returns Duplicate");
+    Check(r2 == IdrRequestResult::SuppressedInFlight, name,
+          "RequestLanIdrIfAllowed while same recovery_id gated returns SuppressedInFlight");
+    Check(h.local_request_idr_calls == local_calls_before, name,
+          "SuppressedInFlight does NOT call DeviceSession::request_idr()");
+    Check(h.device.request_idr() == SessionCommandStatus::Duplicate, name,
+          "direct DeviceSession::request_idr() while gated still returns Duplicate");
     Check(h.coordinator.stats().accepted_idr_requests == 1, name,
-          "Duplicate does NOT increment accepted_idr_requests");
-    Check(h.coordinator.stats().duplicate_idr_requests == 1, name,
-          "Duplicate increments duplicate_idr_requests");
+          "suppression does NOT increment accepted_idr_requests");
     Check(h.coordinator.stats().last_accepted_idr_ns == MsToNs(3100), name,
-          "Duplicate does NOT overwrite last_accepted_idr_ns");
+          "suppression does NOT overwrite last_accepted_idr_ns");
+
+    // Verify RecordIdrAttempt(Duplicate) also never refreshes throttle or extends grace.
+    LanVideoRecoveryCoordinator dup_coord;
+    dup_coord.OnDecoderOpened(1, MsToNs(1000));
+    dup_coord.RecordIdrAttempt(MsToNs(3100), IdrRequestResult::Duplicate);
+    Check(dup_coord.response_window_until_ms() == 3900, name,
+          "first Duplicate grants single bounded 800ms window");
+    Check(dup_coord.throttle_anchor_ns() == MsToNs(1000) &&
+              dup_coord.stats().last_accepted_idr_ns == 0,
+          name, "Duplicate does NOT refresh throttle_anchor_ns or last_accepted_idr_ns");
+    dup_coord.RecordIdrAttempt(MsToNs(3500), IdrRequestResult::Duplicate);
+    Check(dup_coord.response_window_until_ms() == 3900, name,
+          "second Duplicate does NOT extend bounded response window");
 
     // 4) Clear DeviceRecoveryGate with a recovery keyframe, then pause session ->
     //    request_idr returns InvalidState and does NOT advance throttle!
@@ -975,7 +1033,7 @@ void TestIdrStatusDistinctionAndCoreRetryPreserved()
     Check(h.coordinator.stats().last_accepted_idr_ns == MsToNs(3100), name,
           "InvalidState does NOT advance last_accepted_idr_ns");
 
-    // Resume on stream_id = 2 -> stream switch resets throttle cleanly and accepts new IDR.
+    // Resume on stream_id = 2 -> stream switch resets throttle cleanly.
     const StreamProfile resumed_profile{
         VideoEncoder::Hevc, PixelFormat::Nv12, DisplayResolution{1920, 1080, 60}};
     Check(h.host.resume(resumed_profile, /*config_id=*/2, /*video_stream_id=*/2) ==
@@ -990,19 +1048,15 @@ void TestIdrStatusDistinctionAndCoreRetryPreserved()
           "stream switch cleared previous stream's last_accepted_idr_ns");
 }
 
-// 9. Shared 2s throttle across Surface recovery, background/foreground, and
-// decoder rebuild on the same stream.
 void TestSharedThrottleAcrossSurfaceAndForegroundRecovery()
 {
     const char *name = "shared_throttle_surface_foreground";
     LanRecoveryHarness h;
 
-    // Initial keyframe rendered, then move past initial 2s open cooldown.
     h.AdvanceMs(100);  // t = 1100ms
     h.DeliverHostFrame(true, true);
     h.AdvanceMs(2000);  // t = 3100ms
 
-    // Overflow emits IDR #1 at t = 3100ms.
     for (int i = 0; i < 48; ++i) {
         h.PushUdpFrame(i == 0, false);
     }
@@ -1013,12 +1067,9 @@ void TestSharedThrottleAcrossSurfaceAndForegroundRecovery()
               h.accepted_idr_timestamps_ms[0] == 3100,
           name, "IDR #1 at 3100ms");
 
-    // Host sends keyframe at t = 3200ms so DeviceRecoveryGate is clear.
     h.AdvanceMs(100);  // t = 3200ms
     h.DeliverHostFrame(true, true);
 
-    // Surface detach -> background -> foreground -> surface re-attach at t = 3800ms
-    // (only 700ms after IDR #1 on same stream_id = 1): shared 2s throttle MUST suppress!
     h.surface_attached = false;
     h.is_background = true;
     h.AdvanceMs(600);  // t = 3800ms
@@ -1026,7 +1077,7 @@ void TestSharedThrottleAcrossSurfaceAndForegroundRecovery()
           "background + detached surface does not trigger stall rebuild");
 
     h.is_background = false;
-    h.ReattachSurface();  // reopens decoder on same stream_id = 1 and attempts IDR
+    h.ReattachSurface();
     Check(h.accepted_idr_timestamps_ms.size() == 1, name,
           "surface re-attach within 2s cooldown shares throttle (no extra IDR at 3800ms)");
     Check(h.coordinator.stats().throttled_idr_requests >= 1, name,
@@ -1034,13 +1085,288 @@ void TestSharedThrottleAcrossSurfaceAndForegroundRecovery()
     Check(h.decoder_policy.stats().deferred_idr_pending, name,
           "deferred_idr_pending set after throttled surface re-attach");
 
-    // Once 2000ms elapses (t = 5100ms), deferred IDR fires automatically!
     h.AdvanceMs(1300);  // t = 5100ms
     Check(h.StepLanLoopIteration() == LanRecoveryAction::None, name,
           "t=5100ms deferred IDR fires cleanly without same-iteration rebuild");
     Check(h.accepted_idr_timestamps_ms.size() == 2 &&
               h.accepted_idr_timestamps_ms[1] == 5100,
           name, "IDR #2 accepted on schedule at t=5100ms");
+}
+
+// ============================================================================
+// Round 2 regression #1:
+// Separate decoder rebuild start time from actual post-reopen IDR request time
+// ============================================================================
+void TestRebuildTimingSeparatesStartAndActualIdrRequest()
+{
+    const char *name = "round2_rebuild_timing";
+
+    // Case 1A: 1000ms first open -> 4000ms start rebuild -> 4600ms same-stream
+    // reopen completes -> IDR requested & accepted AFTER reopen at 4600ms.
+    // Assert:
+    //   - response_window_until_ms == 5400 (4600 + 800)
+    //   - coordinator & queue completion use identical 4600ms timestamp
+    //   - at 6000ms (1400ms elapsed): new request still disallowed (Throttled)
+    //   - at 6600ms (2000ms elapsed): new request allowed & Accepted
+    {
+        LanRecoveryHarness h;
+        Check(h.NowMs() == 1000, name, "1A: first open at 1000ms");
+        Check(h.coordinator.throttle_anchor_ns() == MsToNs(1000), name,
+              "1A: initial throttle anchor at 1000ms");
+
+        // Advance to 4000ms and run production RecoverDecoder with 600ms reopen duration.
+        h.AdvanceMs(3000);  // t = 4000ms
+        Check(h.NowMs() == 4000, name, "1A: rebuild starts at 4000ms");
+        Check(h.RecoverDecoder(/*rebuild_duration_ms=*/600), name,
+              "1A: RecoverDecoder succeeded");
+        Check(h.NowMs() == 4600, name, "1A: same-stream reopen finished at 4600ms");
+        Check(h.accepted_idr_timestamps_ms.size() == 1 &&
+                  h.accepted_idr_timestamps_ms[0] == 4600,
+              name, "1A: IDR accepted at post-reopen 4600ms (not pre-rebuild 4000ms)");
+        Check(h.coordinator.throttle_anchor_ns() == MsToNs(4600), name,
+              "1A: coordinator throttle_anchor_ns == 4600ms");
+        Check(h.decoder_policy.last_idr_request_ns() == MsToNs(4600), name,
+              "1A: queue completion received identical 4600ms timestamp");
+        Check(h.coordinator.response_window_until_ms() == 5400, name,
+              "1A: 800ms response window extends to 5400ms (not 4800ms)");
+
+        // Deliver keyframe at 4700ms so DeviceRecoveryGate clears and we test the 2s throttle.
+        h.AdvanceMs(100);  // t = 4700ms
+        h.DeliverHostFrame(true, true);
+        Check(!h.device.recovery_gated(), name, "1A: gate cleared by keyframe at 4700ms");
+
+        // At 6000ms: only 1400ms elapsed since 4600ms -> MUST NOT allow new IDR!
+        h.AdvanceMs(1300);  // t = 6000ms
+        Check(h.NowMs() == 6000, name, "1A: at 6000ms");
+        const bool can_at_6000 = h.coordinator.CanRequestNewIdr(MsToNs(6000));
+        Check(!can_at_6000, name, "1A: 6000ms (1400ms elapsed) still disallowed");
+        Check(h.RequestLanIdrIfAllowed() == IdrRequestResult::Throttled, name,
+              "1A: RequestLanIdrIfAllowed at 6000ms returns Throttled");
+        Check(h.accepted_idr_timestamps_ms.size() == 1, name,
+              "1A: still only 1 accepted IDR at 6000ms");
+
+        // At 6600ms: 2000ms elapsed since 4600ms -> MUST allow new IDR!
+        h.AdvanceMs(600);  // t = 6600ms
+        Check(h.NowMs() == 6600, name, "1A: at 6600ms");
+        const bool can_at_6600 = h.coordinator.CanRequestNewIdr(MsToNs(6600));
+        Check(can_at_6600, name, "1A: 6600ms (2000ms elapsed) allows new request");
+        Check(h.RequestLanIdrIfAllowed() == IdrRequestResult::Accepted, name,
+              "1A: RequestLanIdrIfAllowed at 6600ms returns Accepted");
+        Check(h.accepted_idr_timestamps_ms.size() == 2 &&
+                  h.accepted_idr_timestamps_ms[1] == 6600,
+              name, "1A: second IDR accepted at 6600ms");
+
+        std::printf(
+            "METRIC [rebuild_600ms] open=1000ms rebuild_start=4000ms reopen_done=4600ms "
+            "idr_accepted=%lldms window_until=%lldms can_at_6000=%d can_at_6600=%d\n",
+            static_cast<long long>(h.accepted_idr_timestamps_ms[0]),
+            static_cast<long long>(5400),
+            can_at_6000 ? 1 : 0, can_at_6600 ? 1 : 0);
+
+        // Stream switch resets throttle cleanly.
+        h.AdvanceMs(200);  // t = 6800ms
+        h.OpenDecoder(2);
+        Check(h.coordinator.stats().stream_id == 2 &&
+                  h.coordinator.stats().last_accepted_idr_ns == 0 &&
+                  h.coordinator.throttle_anchor_ns() == MsToNs(6800),
+              name, "1A: stream switch resets throttle anchor & accepted timestamp");
+    }
+
+    // Case 1B: Rebuild duration > 800ms (900ms: 4000ms -> 4900ms).
+    // Old pre-rebuild timestamp would set response_window_until = 4800ms, already
+    // expired at 4900ms! Fixed path MUST set response_window_until = 5700ms.
+    {
+        LanRecoveryHarness h;
+        h.AdvanceMs(3000);  // t = 4000ms
+        Check(h.RecoverDecoder(/*rebuild_duration_ms=*/900), name,
+              "1B: 900ms RecoverDecoder succeeded");
+        Check(h.NowMs() == 4900, name, "1B: reopen finished at 4900ms");
+        Check(h.accepted_idr_timestamps_ms.size() == 1 &&
+                  h.accepted_idr_timestamps_ms[0] == 4900,
+              name, "1B: IDR accepted at 4900ms");
+        Check(h.coordinator.response_window_until_ms() == 5700, name,
+              "1B: response_window_until == 5700ms (not expired at 4900ms)");
+
+        // Push P-frames during [4900ms, 5600ms]: MUST NOT prematurely rebuild!
+        h.PushUdpFrame(false);
+        Check(h.StepLanLoopIteration() == LanRecoveryAction::None, name,
+              "1B: t=4900ms no immediate rebuild");
+        h.AdvanceMs(700);  // t = 5600ms
+        h.PushUdpFrame(false);
+        Check(h.StepLanLoopIteration() == LanRecoveryAction::None, name,
+              "1B: t=5600ms inside 800ms window no rebuild");
+        Check(h.decoder_recoveries == 1, name, "1B: still 1 rebuild at 5600ms");
+
+        // After window (5700ms) and waiting-keyframe escalation (4900 + 2200 = 7100ms),
+        // watchdog MUST still escalate if no keyframe ever arrived.
+        h.AdvanceMs(1500);  // t = 7100ms
+        h.PushUdpFrame(false);
+        Check(h.StepLanLoopIteration() == LanRecoveryAction::RecoverDecoder, name,
+              "1B: t=7100ms escalates after window + 2200ms waiting-keyframe timeout");
+        Check(h.decoder_recoveries == 2, name, "1B: escalated to rebuild #2 at 7100ms");
+
+        std::printf(
+            "METRIC [rebuild_900ms] rebuild_start=4000ms reopen_done=4900ms "
+            "idr_accepted=%lldms window_until=%lldms expired_at_4900=%d\n",
+            static_cast<long long>(h.accepted_idr_timestamps_ms[0]),
+            static_cast<long long>(5700),
+            (4900 >= 5700) ? 1 : 0);
+    }
+}
+
+// ============================================================================
+// Round 2 regression #2:
+// Real DeviceSession 500x2ms gated loop: suppress repeated request_idr calls
+// and per-iteration logs while preserving core 150ms protocol retries and
+// distinguishing local calls vs actual wire RequestIdr packets.
+// ============================================================================
+void TestGatedRecoverySuppressesRepeatedCallsAndLogs500Iterations()
+{
+    const char *name = "round2_500x2ms_gated_suppression";
+
+    // Subtest 2A: Self-initiated recovery stays gated past 2s cooldown ->
+    // 500 poll iterations at 2ms intervals (1000ms total).
+    {
+        LanRecoveryHarness h;
+        h.AdvanceMs(2100);  // t = 3100ms
+
+        // Overflow -> IDR #1 accepted at 3100ms; DeviceRecoveryGate becomes active.
+        for (int i = 0; i < 48; ++i) {
+            h.PushUdpFrame(i == 0, false);
+        }
+        h.PushUdpFrame(false);
+        Check(h.DrainKeyframeRequest() == IdrRequestResult::Accepted, name,
+              "2A: initial IDR accepted at 3100ms");
+        Check(h.device.recovery_gated(), name, "2A: DeviceSession recovery_gated == true");
+        Check(h.coordinator.response_window_until_ms() == 3900, name,
+              "2A: initial 800ms window until 3900ms");
+
+        // Advance 2000ms to 5100ms while keeping same recovery_id gated (no keyframe sent).
+        h.AdvanceMs(2000);  // t = 5100ms
+        Check(h.device.recovery_gated(), name, "2A: still gated at 5100ms");
+
+        const std::size_t accepted_before = h.accepted_idr_timestamps_ms.size();
+        const std::uint64_t local_calls_before = h.local_request_idr_calls;
+        const std::uint64_t logs_before = h.idr_log_emissions;
+        const std::uint64_t wire_before = h.WireRequestIdrPackets();
+
+        // 500 iterations at 2ms intervals (5100ms -> 6100ms, 1000ms total)
+        for (int i = 0; i < 500; ++i) {
+            h.AdvanceMs(2);
+            h.PumpBoth(1);
+            const IdrRequestResult res = h.DrainKeyframeRequest();
+            Check(res == IdrRequestResult::SuppressedInFlight, name,
+                  "2A: gated poll returns SuppressedInFlight");
+        }
+
+        const std::size_t new_accepted =
+            h.accepted_idr_timestamps_ms.size() - accepted_before;
+        const std::uint64_t new_local_calls =
+            h.local_request_idr_calls - local_calls_before;
+        const std::uint64_t new_logs = h.idr_log_emissions - logs_before;
+        const std::uint64_t new_wire_packets =
+            h.WireRequestIdrPackets() - wire_before;
+
+        Check(new_accepted == 0, name, "2A: 0 newly accepted IDRs during 500x2ms loop");
+        Check(new_local_calls == 0, name,
+              "2A: 0 redundant local request_idr() calls during 500x2ms loop");
+        Check(new_logs == 0, name,
+              "2A: 0 redundant log emissions during 500x2ms loop");
+        Check(new_wire_packets >= 5 && new_wire_packets <= 8, name,
+              "2A: core 150ms protocol retry emitted ~6-7 wire RequestIdr packets in 1000ms");
+        Check(h.coordinator.throttle_anchor_ns() == MsToNs(3100), name,
+              "2A: throttle anchor NOT refreshed by gated polls");
+        Check(h.coordinator.response_window_until_ms() == 3900, name,
+              "2A: bounded response window NOT extended by gated polls");
+
+        std::printf(
+            "METRIC [gated_500x2ms_self] iterations=500 new_accepted=%zu "
+            "new_local_calls=%llu new_logs=%llu new_wire_request_idr_packets=%llu "
+            "total_local_calls=%llu total_wire_packets=%llu\n",
+            new_accepted,
+            static_cast<unsigned long long>(new_local_calls),
+            static_cast<unsigned long long>(new_logs),
+            static_cast<unsigned long long>(new_wire_packets),
+            static_cast<unsigned long long>(h.local_request_idr_calls),
+            static_cast<unsigned long long>(h.WireRequestIdrPackets()));
+    }
+
+    // Subtest 2B: Externally initiated protocol recovery (e.g. UDP unrecoverable
+    // frame called DeviceSession::request_idr() directly) -> 500x2ms poll loop
+    // grants at most ONE bounded 800ms grace, logs ONCE, and makes 0 redundant
+    // local request_idr() calls while core's 150ms wire retries continue.
+    {
+        LanRecoveryHarness h;
+        h.AdvanceMs(2100);  // t = 3100ms
+
+        // External caller (lan_client.pump_media) triggers protocol recovery gate directly.
+        Check(h.device.request_idr() == SessionCommandStatus::Ok, name,
+              "2B: external request_idr() activates DeviceRecoveryGate");
+        h.PumpBoth(2);
+        Check(h.device.recovery_gated(), name, "2B: recovery_gated == true");
+
+        // Decoder is waiting_for_keyframe (from initial Open Reset(true, 1000ms)),
+        // and 2s open cooldown has elapsed.
+        const std::size_t accepted_before = h.accepted_idr_timestamps_ms.size();
+        const std::uint64_t local_calls_before = h.local_request_idr_calls;
+        const std::uint64_t logs_before = h.idr_log_emissions;
+        const std::uint64_t wire_before = h.WireRequestIdrPackets();
+
+        for (int i = 0; i < 500; ++i) {
+            h.AdvanceMs(2);
+            h.PumpBoth(1);
+            const IdrRequestResult res = h.DrainKeyframeRequest();
+            Check(res == IdrRequestResult::SuppressedInFlight, name,
+                  "2B: externally gated poll returns SuppressedInFlight");
+        }
+
+        const std::size_t new_accepted =
+            h.accepted_idr_timestamps_ms.size() - accepted_before;
+        const std::uint64_t new_local_calls =
+            h.local_request_idr_calls - local_calls_before;
+        const std::uint64_t new_logs = h.idr_log_emissions - logs_before;
+        const std::uint64_t new_wire_packets =
+            h.WireRequestIdrPackets() - wire_before;
+
+        Check(new_accepted == 0, name, "2B: 0 newly accepted IDRs");
+        Check(new_local_calls == 0, name, "2B: 0 redundant local request_idr() calls");
+        Check(new_logs == 1, name, "2B: exactly 1 observation log across 500 iterations");
+        Check(h.coordinator.response_window_until_ms() == 3102 + kLanIdrResponseWindowMs,
+              name, "2B: single bounded 800ms grace granted on first observation only");
+        Check(h.coordinator.throttle_anchor_ns() == MsToNs(1000), name,
+              "2B: throttle anchor NOT refreshed by external gated observation");
+        Check(new_wire_packets >= 5 && new_wire_packets <= 8, name,
+              "2B: core 150ms wire retries continued (~6-7 packets in 1000ms)");
+
+        std::printf(
+            "METRIC [gated_500x2ms_external] iterations=500 new_accepted=%zu "
+            "new_local_calls=%llu new_logs=%llu new_wire_request_idr_packets=%llu "
+            "window_until=%lldms\n",
+            new_accepted,
+            static_cast<unsigned long long>(new_local_calls),
+            static_cast<unsigned long long>(new_logs),
+            static_cast<unsigned long long>(new_wire_packets),
+            static_cast<long long>(h.coordinator.response_window_until_ms()));
+
+        // Subtest 2C: Gate clears (host sends keyframe to DeviceSession), but decoder
+        // still needs recovery (e.g. reopened/waiting after gate cleared) -> next poll
+        // MUST NOT remain stuck suppressed; it immediately accepts a fresh IDR!
+        static const std::uint8_t kKf[4] = {0x00, 0x00, 0x00, 0x01};
+        (void)h.host.send_video_frame(
+            kKf, static_cast<std::uint64_t>(h.NowMs()) * 1000ULL, /*keyframe=*/true);
+        h.PumpBoth(4);
+        (void)h.device.take_video_frames();  // discard to simulate decoder still waiting
+        Check(!h.device.recovery_gated(), name, "2C: DeviceRecoveryGate cleared");
+        Check(h.decoder_policy.stats().waiting_for_keyframe, name,
+              "2C: decoder still waiting_for_keyframe");
+
+        h.AdvanceMs(10);
+        const IdrRequestResult after_clear = h.DrainKeyframeRequest();
+        Check(after_clear == IdrRequestResult::Accepted, name,
+              "2C: after gate clears, still-waiting decoder immediately accepts fresh IDR");
+        Check(h.accepted_idr_timestamps_ms.size() == 1, name,
+              "2C: fresh IDR accepted after gate cleared");
+    }
 }
 
 }  // namespace
@@ -1056,6 +1382,8 @@ int main()
     Test48FrameSecondOverflowIntegrationBothPaths();
     TestIdrStatusDistinctionAndCoreRetryPreserved();
     TestSharedThrottleAcrossSurfaceAndForegroundRecovery();
+    TestRebuildTimingSeparatesStartAndActualIdrRequest();
+    TestGatedRecoverySuppressesRepeatedCallsAndLogs500Iterations();
 
     if (g_failures > 0) {
         std::printf("FAILED: %d assertion(s) failed\n", g_failures);
