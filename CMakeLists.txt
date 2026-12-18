@@ -18,8 +18,6 @@ add_library(deskmate_protocol STATIC
     core/src/lifecycle.cpp
     core/src/message_stream.cpp
     core/src/protocol.cpp
-    core/src/protocol_clipboard.cpp
-    core/src/protocol_touchbar.cpp
     core/src/recovery.cpp
     core/src/scheduler.cpp
     core/src/session.cpp
