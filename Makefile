@@ -8,10 +8,13 @@ LDFLAGS ?=
 BUILD_DIR := build
 LIB := $(BUILD_DIR)/libdeskmate-protocol.a
 PROTOCOL_TEST_BIN := $(BUILD_DIR)/deskmate-tests
-SESSION_TEST_BIN := $(BUILD_DIR)/deskmate-session-tests
+PROTOCOL_EXT_TEST_BIN := $(BUILD_DIR)/deskmate-protocol-ext-tests
+SESSION_HANDSHAKE_TEST_BIN := $(BUILD_DIR)/deskmate-session-handshake-tests
+SESSION_LIFECYCLE_TEST_BIN := $(BUILD_DIR)/deskmate-session-lifecycle-tests
+SESSION_EXT_TEST_BIN := $(BUILD_DIR)/deskmate-session-ext-tests
 SCHEDULING_TEST_BIN := $(BUILD_DIR)/deskmate-scheduling-tests
 LAN_TEST_BIN := $(BUILD_DIR)/deskmate-lan-core-tests
-TEST_BINS := $(PROTOCOL_TEST_BIN) $(SESSION_TEST_BIN) $(SCHEDULING_TEST_BIN) $(LAN_TEST_BIN)
+TEST_BINS := $(PROTOCOL_TEST_BIN) $(PROTOCOL_EXT_TEST_BIN) $(SESSION_HANDSHAKE_TEST_BIN) $(SESSION_LIFECYCLE_TEST_BIN) $(SESSION_EXT_TEST_BIN) $(SCHEDULING_TEST_BIN) $(LAN_TEST_BIN)
 
 LIB_SOURCES := $(wildcard core/src/*.cpp)
 TEST_SOURCES := $(wildcard core/tests/*.cpp)
@@ -33,7 +36,19 @@ $(PROTOCOL_TEST_BIN): $(BUILD_DIR)/core/tests/protocol_tests.o $(LIB)
 	mkdir -p $(dir $@)
 	$(CXX) $(LDFLAGS) $^ -o $@
 
-$(SESSION_TEST_BIN): $(BUILD_DIR)/core/tests/session_tests.o $(LIB)
+$(PROTOCOL_EXT_TEST_BIN): $(BUILD_DIR)/core/tests/protocol_extensions_tests.o $(LIB)
+	mkdir -p $(dir $@)
+	$(CXX) $(LDFLAGS) $^ -o $@
+
+$(SESSION_HANDSHAKE_TEST_BIN): $(BUILD_DIR)/core/tests/session_handshake_tests.o $(LIB)
+	mkdir -p $(dir $@)
+	$(CXX) $(LDFLAGS) $^ -o $@
+
+$(SESSION_LIFECYCLE_TEST_BIN): $(BUILD_DIR)/core/tests/session_lifecycle_tests.o $(LIB)
+	mkdir -p $(dir $@)
+	$(CXX) $(LDFLAGS) $^ -o $@
+
+$(SESSION_EXT_TEST_BIN): $(BUILD_DIR)/core/tests/session_extensions_tests.o $(LIB)
 	mkdir -p $(dir $@)
 	$(CXX) $(LDFLAGS) $^ -o $@
 
@@ -51,7 +66,10 @@ $(BUILD_DIR)/%.o: %.cpp
 
 test: $(TEST_BINS)
 	./$(PROTOCOL_TEST_BIN) testdata/golden
-	./$(SESSION_TEST_BIN)
+	./$(PROTOCOL_EXT_TEST_BIN)
+	./$(SESSION_HANDSHAKE_TEST_BIN)
+	./$(SESSION_LIFECYCLE_TEST_BIN)
+	./$(SESSION_EXT_TEST_BIN)
 	./$(SCHEDULING_TEST_BIN)
 	./$(LAN_TEST_BIN)
 

@@ -13,7 +13,11 @@ add_library(deskmate_platform_common STATIC
     src/lan_socket.cpp
     src/session_profile.cpp
     src/update_crypto.cpp
+    src/update_ed25519.cpp
+    src/update_json.cpp
     src/update_manifest.cpp
+    src/update_semver.cpp
+    src/update_sha512.cpp
 )
 
 target_compile_features(deskmate_platform_common PUBLIC cxx_std_20)
