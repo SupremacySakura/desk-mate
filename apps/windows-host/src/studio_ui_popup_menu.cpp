@@ -207,9 +207,9 @@ void StudioPopupMenu::paint() {
       case PopupMenuItem::Kind::Header: {
         const D2D1_RECT_F row = D2D1::RectF(kPadX + 4.0F, y, sz.width - kPadX - 4.0F, y + kHeaderH);
         float text_left = row.left;
-        if (item.header_platform.has_value()) {
+        if (item.header_platform != deskmate::protocol::ClientPlatform::Unknown) {
           draw_platform_glyph(t, row.left, y + (kHeaderH - 17.0F) * 0.5F, 17.0F,
-                              *item.header_platform, item.header_active,
+                              item.header_platform, item.header_active,
                               !item.header_active);
           text_left += 22.0F;
         }
