@@ -58,7 +58,11 @@ build "$BUILD/windows-contract-tests" \
   "$ROOT/apps/windows-host/src/qr_encoder.cpp" \
   "$ROOT/apps/windows-host/src/studio_ui_model.cpp" \
   "$ROOT/apps/windows-host/src/input_injector.cpp" \
+  "$ROOT/apps/windows-host/src/input_synthetic_planner.cpp" \
+  "$ROOT/apps/windows-host/src/input_touch_sink.cpp" \
   "$ROOT/apps/windows-host/src/touchbar_coordinator.cpp" \
+  "$ROOT/apps/windows-host/src/touchbar_lyrics.cpp" \
+  "$ROOT/apps/windows-host/src/touchbar_spectrum.cpp" \
   "$ROOT/apps/windows-host/src/trackpad_engine.cpp" \
   "$ROOT/apps/windows-host/src/usb_onboarding.cpp" \
   "$ROOT/apps/windows-host/src/virtual_display.cpp" \
@@ -91,7 +95,11 @@ build "$BUILD/windows-host-smoke" \
   "$ROOT/apps/windows-host/src/qr_encoder.cpp" \
   "$ROOT/apps/windows-host/src/studio_ui_model.cpp" \
   "$ROOT/apps/windows-host/src/input_injector.cpp" \
+  "$ROOT/apps/windows-host/src/input_synthetic_planner.cpp" \
+  "$ROOT/apps/windows-host/src/input_touch_sink.cpp" \
   "$ROOT/apps/windows-host/src/touchbar_coordinator.cpp" \
+  "$ROOT/apps/windows-host/src/touchbar_lyrics.cpp" \
+  "$ROOT/apps/windows-host/src/touchbar_spectrum.cpp" \
   "$ROOT/apps/windows-host/src/trackpad_engine.cpp" \
   "$ROOT/apps/windows-host/src/libusb_aoa.cpp" \
   "$ROOT/apps/windows-host/src/libusb_transport.cpp" \

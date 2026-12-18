@@ -73,7 +73,11 @@ if(WIN32)
         src/host_controller_media.cpp
         src/host_controller_actions.cpp
         src/input_injector.cpp
+        src/input_synthetic_planner.cpp
+        src/input_touch_sink.cpp
         src/touchbar_coordinator.cpp
+        src/touchbar_lyrics.cpp
+        src/touchbar_spectrum.cpp
         src/trackpad_engine.cpp
         src/window_snapback.cpp
         src/studio_ui.cpp
