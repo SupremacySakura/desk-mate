@@ -1,13 +1,8 @@
 package dev.deskmate.client;
 
-import android.animation.ValueAnimator;
 import android.annotation.SuppressLint;
 import android.content.Context;
-import android.graphics.Canvas;
 import android.graphics.Color;
-import android.graphics.Paint;
-import android.graphics.Path;
-import android.graphics.RectF;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Handler;
@@ -228,7 +223,24 @@ final class DrawingTabletView extends FrameLayout {
         workspaceRow.setClipChildren(false);
 
         sidebarContainer = buildSidebarShell(context);
-        canvasView = new TabletCanvasView(context);
+        canvasView = new TabletCanvasView(context, COLOR_BG_OLED, new TabletCanvasView.Host() {
+            @Override public boolean disposed() { return isDisposed; }
+            @Override public boolean transitioning() { return isWorkspaceTransitioning(); }
+            @Override public boolean editing() { return editMode; }
+            @Override public boolean erasing() { return softwareEraser; }
+            @Override public boolean proportional() { return forceProportions; }
+            @Override public String aspectRatio() { return aspectRatioText(); }
+
+            @Override public PenRoutingLogic.SurfaceRect activeRect(float w, float h, float inset) {
+                final int effW = targetWidthPx > 0 ? targetWidthPx : 16;
+                final int effH = targetHeightPx > 0 ? targetHeightPx : 10;
+                return PenRoutingLogic.computeTabletActiveRect(
+                    w, h, effW, effH, forceProportions, inset);
+            }
+
+            @Override public boolean onTouch(MotionEvent event) { return handleCanvasTouch(event); }
+            @Override public boolean onHover(MotionEvent event) { return handleCanvasHover(event); }
+        });
 
         mainColumn.addView(workspaceRow, new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
@@ -822,41 +834,7 @@ final class DrawingTabletView extends FrameLayout {
 
     static List<CanvasGestureRecognizer.PointerInput> extractCanvasPointerInputs(
             MotionEvent event, float density) {
-        final float safeDensity = Math.max(1f, density);
-        final int action = event.getActionMasked();
-        final int actionIdx = event.getActionIndex();
-        final boolean isFlagCanceled = (event.getFlags() & 0x2000) != 0;
-        final int count = event.getPointerCount();
-        final List<CanvasGestureRecognizer.PointerInput> out = new ArrayList<>(count);
-        for (int i = 0; i < count; i++) {
-            final int id = event.getPointerId(i);
-            final int phase;
-            final boolean canceled;
-            if (action == MotionEvent.ACTION_CANCEL) {
-                phase = CanvasGestureRecognizer.PHASE_CANCEL;
-                canceled = true;
-            } else if ((action == MotionEvent.ACTION_UP && i == 0)
-                    || (action == MotionEvent.ACTION_POINTER_UP && i == actionIdx)) {
-                phase = isFlagCanceled
-                    ? CanvasGestureRecognizer.PHASE_CANCEL
-                    : CanvasGestureRecognizer.PHASE_UP;
-                canceled = isFlagCanceled;
-            } else if ((action == MotionEvent.ACTION_DOWN && i == 0)
-                    || (action == MotionEvent.ACTION_POINTER_DOWN && i == actionIdx)) {
-                phase = CanvasGestureRecognizer.PHASE_DOWN;
-                canceled = false;
-            } else {
-                phase = CanvasGestureRecognizer.PHASE_MOVE;
-                canceled = false;
-            }
-            final float xDp = event.getX(i) / safeDensity;
-            final float yDp = event.getY(i) / safeDensity;
-            final float majorDp = Math.max(event.getTouchMajor(i), event.getToolMajor(i)) / safeDensity;
-            final float sizeNorm = event.getSize(i);
-            out.add(new CanvasGestureRecognizer.PointerInput(
-                id, phase, xDp, yDp, majorDp, sizeNorm, canceled));
-        }
-        return out;
+        return CanvasPointerInputs.fromEvent(event, density);
     }
 
     private void sendTapExpressKey(TabletExpressKeys.KeySlot slot) {
@@ -1954,332 +1932,55 @@ final class DrawingTabletView extends FrameLayout {
         return box;
     }
 
-    // -------------------------------------------------------------------------
-    // OLED Canvas Surface & Zero-Latency Stylus Reticle
-    // -------------------------------------------------------------------------
-
-    private final class TabletCanvasView extends View {
-        private final Paint fillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final Paint strokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final Paint bracketPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final Paint reticleOuterFill = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final Paint reticleOuterStroke = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final Paint reticleInnerFill = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final Paint reticleInnerStroke = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final RectF outerRect = new RectF();
-        private final RectF activeRectF = new RectF();
-        private final Path bracketPath = new Path();
-
-        private boolean surfaceLayoutReady;
-        private float curLeft;
-        private float curTop;
-        private float curWidth = 400f;
-        private float curHeight = 250f;
-        private float animTargetLeft;
-        private float animTargetTop;
-        private float animTargetWidth;
-        private float animTargetHeight;
-        private ValueAnimator boundsAnimator;
-
-        private PenRoutingLogic.VisualFeedback penFeedback =
-            new PenRoutingLogic.VisualFeedback(false, false, 0f, 0f, 0f, false);
-
-        TabletCanvasView(Context context) {
-            super(context);
-            strokePaint.setStyle(Paint.Style.STROKE);
-            bracketPaint.setStyle(Paint.Style.STROKE);
-            bracketPaint.setStrokeCap(Paint.Cap.ROUND);
-            bracketPaint.setStrokeJoin(Paint.Join.ROUND);
-
-            textPaint.setTextSize(TypedValue.applyDimension(
-                TypedValue.COMPLEX_UNIT_SP, 10.5f, getResources().getDisplayMetrics()));
-            textPaint.setTextAlign(Paint.Align.CENTER);
-            textPaint.setFontFeatureSettings("\"tnum\" 1");
-            textPaint.setLetterSpacing(0.03f);
-
-            reticleOuterStroke.setStyle(Paint.Style.STROKE);
-            reticleOuterStroke.setStrokeWidth(Math.max(1f, dpF(0.6f)));
-            reticleInnerStroke.setStyle(Paint.Style.STROKE);
-            reticleInnerStroke.setStrokeWidth(Math.max(1.5f, dpF(1f)));
+    private boolean handleCanvasTouch(MotionEvent event) {
+        if (isDisposed || nativeHandle == 0L || pressureModalOpen || editorOpen
+                || profilePopoverOpen || canvasView.getWidth() <= 0 || canvasView.getHeight() <= 0) {
+            if (!gestureRecognizer.isIdle()) {
+                gestureRecognizer.reset(true, gestureListener);
+            }
+            return false;
         }
-
-        void dispose() {
-            if (boundsAnimator != null) {
-                boundsAnimator.cancel();
-                boundsAnimator = null;
-            }
-        }
-
-        void clearPenFeedback() {
-            penFeedback = new PenRoutingLogic.VisualFeedback(
-                false, false, penFeedback.x, penFeedback.y, 0f, softwareEraser);
-            invalidate();
-        }
-
-        void onPenFeedback(PenRoutingLogic.VisualFeedback fb) {
-            penFeedback = fb;
-            invalidate();
-        }
-
-        private PenRoutingLogic.SurfaceRect targetSurfaceRect() {
-            final float w = Math.max(1f, getWidth());
-            final float h = Math.max(1f, getHeight());
-            final int effW = targetWidthPx > 0 ? targetWidthPx : 16;
-            final int effH = targetHeightPx > 0 ? targetHeightPx : 10;
-            return PenRoutingLogic.computeTabletActiveRect(
-                w, h, effW, effH, forceProportions, dpF(14f));
-        }
-
-        void syncTargetRect(boolean animate) {
-            if (isDisposed || getWidth() <= 0 || getHeight() <= 0) {
-                return;
-            }
-            final PenRoutingLogic.SurfaceRect target = targetSurfaceRect();
-            if (!surfaceLayoutReady || !animate || isWorkspaceTransitioning()
-                    || !UiModels.areAnimationsEnabled(getContext())) {
-                surfaceLayoutReady = true;
-                if (boundsAnimator != null) {
-                    boundsAnimator.cancel();
-                }
-                curLeft = target.left;
-                curTop = target.top;
-                curWidth = target.width;
-                curHeight = target.height;
-                invalidate();
-                return;
-            }
-            if (boundsAnimator != null && boundsAnimator.isRunning()
-                    && Math.abs(animTargetLeft - target.left) < 0.5f
-                    && Math.abs(animTargetTop - target.top) < 0.5f
-                    && Math.abs(animTargetWidth - target.width) < 0.5f
-                    && Math.abs(animTargetHeight - target.height) < 0.5f) {
-                return;
-            }
-            final float startL = curLeft;
-            final float startT = curTop;
-            final float startW = curWidth;
-            final float startH = curHeight;
-            if (Math.abs(startL - target.left) < 0.5f && Math.abs(startT - target.top) < 0.5f
-                    && Math.abs(startW - target.width) < 0.5f && Math.abs(startH - target.height) < 0.5f) {
-                return;
-            }
-            if (boundsAnimator != null) {
-                boundsAnimator.cancel();
-            }
-            animTargetLeft = target.left;
-            animTargetTop = target.top;
-            animTargetWidth = target.width;
-            animTargetHeight = target.height;
-            boundsAnimator = ValueAnimator.ofFloat(0f, 1f);
-            boundsAnimator.setDuration(320L);
-            boundsAnimator.setInterpolator(UiModels.UI_SPRING_INTERPOLATOR);
-            boundsAnimator.addUpdateListener(anim -> {
-                final float t = (Float) anim.getAnimatedValue();
-                curLeft = startL + (target.left - startL) * t;
-                curTop = startT + (target.top - startT) * t;
-                curWidth = startW + (target.width - startW) * t;
-                curHeight = startH + (target.height - startH) * t;
-                invalidate();
-            });
-            boundsAnimator.start();
-        }
-
-        @Override
-        protected void onSizeChanged(int w, int h, int oldw, int oldh) {
-            super.onSizeChanged(w, h, oldw, oldh);
-            if (w > 0 && h > 0) {
-                syncTargetRect(surfaceLayoutReady && !isWorkspaceTransitioning());
-            }
-        }
-
-        @Override
-        public boolean onTouchEvent(MotionEvent event) {
-            if (isDisposed || nativeHandle == 0L || pressureModalOpen || editorOpen
-                    || profilePopoverOpen || getWidth() <= 0 || getHeight() <= 0) {
-                if (!gestureRecognizer.isIdle()) {
-                    gestureRecognizer.reset(true, gestureListener);
-                }
-                return false;
-            }
-            if (PenInputRouter.hasStylusPointer(event)) {
-                penRouter.handleTouchEvent(
-                    nativeHandle, event, targetSurfaceRect(), true, this::onPenFeedback);
-                gestureRecognizer.recordStylusActivity(
-                    SystemClock.uptimeMillis(),
-                    penRouter.getLastNormXOrNegative(),
-                    penRouter.getLastNormYOrNegative());
-                if (penRouter.isPenDown()) {
-                    gestureRecognizer.notifyPenTipDown(gestureListener);
-                }
-                return true;
-            }
-            syncCanvasGestureConfig();
-            final float density = Math.max(1f, getResources().getDisplayMetrics().density);
-            final List<CanvasGestureRecognizer.PointerInput> pointers =
-                extractCanvasPointerInputs(event, density);
-            gestureRecognizer.processTouchFrame(
+        if (PenInputRouter.hasStylusPointer(event)) {
+            penRouter.handleTouchEvent(
+                nativeHandle, event, canvasView.targetSurfaceRect(), true, canvasView::onPenFeedback);
+            gestureRecognizer.recordStylusActivity(
                 SystemClock.uptimeMillis(),
-                getWidth() / density,
-                getHeight() / density,
-                pointers,
-                true,
-                penRouter.isPenInRange(),
-                penRouter.isPenDown(),
-                penRouter.getLastPenInactiveAtMs(),
-                event.getActionMasked() == MotionEvent.ACTION_CANCEL,
-                gestureListener);
+                penRouter.getLastNormXOrNegative(),
+                penRouter.getLastNormYOrNegative());
+            if (penRouter.isPenDown()) {
+                gestureRecognizer.notifyPenTipDown(gestureListener);
+            }
             return true;
         }
+        syncCanvasGestureConfig();
+        final float density = Math.max(1f, canvasView.getResources().getDisplayMetrics().density);
+        final List<CanvasGestureRecognizer.PointerInput> pointers =
+            extractCanvasPointerInputs(event, density);
+        gestureRecognizer.processTouchFrame(
+            SystemClock.uptimeMillis(),
+            canvasView.getWidth() / density,
+            canvasView.getHeight() / density,
+            pointers,
+            true,
+            penRouter.isPenInRange(),
+            penRouter.isPenDown(),
+            penRouter.getLastPenInactiveAtMs(),
+            event.getActionMasked() == MotionEvent.ACTION_CANCEL,
+            gestureListener);
+        return true;
+    }
 
-        @Override
-        public boolean onHoverEvent(MotionEvent event) {
-            if (isDisposed || nativeHandle == 0L || pressureModalOpen || editorOpen
-                    || profilePopoverOpen || getWidth() <= 0 || getHeight() <= 0) {
-                return false;
-            }
-            if (gestureRecognizer.isActiveTrackpadPanPinch()
-                    && event.getActionMasked() == MotionEvent.ACTION_HOVER_MOVE) {
-                return true;
-            }
-            return penRouter.handleHoverEvent(
-                nativeHandle, event, targetSurfaceRect(), true, this::onPenFeedback);
+    private boolean handleCanvasHover(MotionEvent event) {
+        if (isDisposed || nativeHandle == 0L || pressureModalOpen || editorOpen
+                || profilePopoverOpen || canvasView.getWidth() <= 0 || canvasView.getHeight() <= 0) {
+            return false;
         }
-
-        @Override
-        protected void onDraw(Canvas canvas) {
-            super.onDraw(canvas);
-            final int w = getWidth();
-            final int h = getHeight();
-            if (w <= 0 || h <= 0) return;
-
-            // Outer OLED canvas container
-            final float outerRadius = dpF(16f);
-            outerRect.set(0f, 0f, w, h);
-            fillPaint.setColor(COLOR_BG_OLED);
-            canvas.drawRoundRect(outerRect, outerRadius, outerRadius, fillPaint);
-
-            strokePaint.setStrokeWidth(Math.max(1f, dpF(0.6f)));
-            strokePaint.setColor(0x0EFFFFFF);
-            outerRect.inset(0.5f, 0.5f);
-            canvas.drawRoundRect(outerRect, outerRadius, outerRadius, strokePaint);
-
-            // Active mapped surface
-            activeRectF.set(curLeft, curTop, curLeft + curWidth, curTop + curHeight);
-            final float innerRadius = dpF(14f);
-            fillPaint.setColor(softwareEraser ? 0xFF14100A : 0xFF0D1017);
-            canvas.drawRoundRect(activeRectF, innerRadius, innerRadius, fillPaint);
-
-            strokePaint.setStrokeWidth(Math.max(1f, dpF(0.7f)));
-            strokePaint.setColor(softwareEraser ? 0x52F59E0B : (editMode ? 0x4D3D82FF : 0x18FFFFFF));
-            canvas.drawRoundRect(activeRectF, innerRadius, innerRadius, strokePaint);
-
-            // 4 L-shaped registration brackets
-            drawCornerBrackets(canvas, activeRectF);
-
-            // Bottom watermark / mode banner
-            final String bannerText;
-            final int bannerColor;
-            if (editMode) {
-                bannerText = "快捷键编辑模式已开启 · 轻触侧栏按键可直接修改，点「完成」恢复绘画";
-                bannerColor = 0xFF8AB4FF;
-            } else if (softwareEraser) {
-                bannerText = "软橡皮已开启 · 再次轻触橡皮按键切回画笔";
-                bannerColor = 0xFFE5A93B;
-            } else if (forceProportions) {
-                bannerText = aspectRatioText() + " · 等比映射";
-                bannerColor = 0xFF535D70;
-            } else {
-                bannerText = "铺满画布";
-                bannerColor = 0xFF535D70;
-            }
-            textPaint.setColor(bannerColor);
-            canvas.drawText(
-                bannerText,
-                activeRectF.centerX(),
-                activeRectF.bottom - dpF(10f),
-                textPaint);
-
-            // Zero-latency stylus hover/contact reticle
-            if (penFeedback.active) {
-                final float outerDiaDp = penFeedback.inContact
-                    ? (26f + penFeedback.pressure * 20f) : 24f;
-                final float innerDiaDp = penFeedback.inContact
-                    ? (7f + penFeedback.pressure * 7f) : 7f;
-
-                reticleOuterFill.setColor(penFeedback.inContact
-                    ? (penFeedback.eraser ? 0x26F59E0B : 0x243B82F6)
-                    : (penFeedback.eraser ? 0x12F59E0B : 0x128AB4FF));
-                reticleOuterStroke.setColor(penFeedback.eraser ? 0x55FBBF24 : 0x4060A5FA);
-
-                reticleInnerFill.setColor(penFeedback.inContact
-                    ? (penFeedback.eraser ? 0xFFFBBF24 : 0xFF60A5FA)
-                    : 0x448AB4FF);
-                reticleInnerStroke.setColor(penFeedback.eraser ? 0xFFFCD34D : 0xFF93C5FD);
-
-                final float outerR = dpF(outerDiaDp) * 0.5f;
-                final float innerR = dpF(innerDiaDp) * 0.5f;
-                canvas.drawCircle(penFeedback.x, penFeedback.y, outerR, reticleOuterFill);
-                canvas.drawCircle(penFeedback.x, penFeedback.y, outerR, reticleOuterStroke);
-                canvas.drawCircle(penFeedback.x, penFeedback.y, innerR, reticleInnerFill);
-                canvas.drawCircle(penFeedback.x, penFeedback.y, innerR, reticleInnerStroke);
-            }
+        if (gestureRecognizer.isActiveTrackpadPanPinch()
+                && event.getActionMasked() == MotionEvent.ACTION_HOVER_MOVE) {
+            return true;
         }
-
-        private void drawCornerBrackets(Canvas canvas, RectF rect) {
-            final float inset = dpF(8f);
-            final float arm = dpF(14f);
-            final float cornerR = dpF(4f);
-            bracketPaint.setStrokeWidth(Math.max(2f, dpF(1.5f)));
-            bracketPaint.setColor(softwareEraser
-                ? 0x99F59E0B
-                : (editMode ? 0x8060A5FA : (forceProportions ? 0x668AB4FF : 0x2EFFFFFF)));
-
-            final float left = rect.left + inset;
-            final float top = rect.top + inset;
-            final float right = rect.right - inset;
-            final float bottom = rect.bottom - inset;
-            if (right - left < arm * 2f || bottom - top < arm * 2f) {
-                return;
-            }
-
-            // Top-left
-            bracketPath.reset();
-            bracketPath.moveTo(left, top + arm);
-            bracketPath.lineTo(left, top + cornerR);
-            bracketPath.quadTo(left, top, left + cornerR, top);
-            bracketPath.lineTo(left + arm, top);
-            canvas.drawPath(bracketPath, bracketPaint);
-
-            // Top-right
-            bracketPath.reset();
-            bracketPath.moveTo(right - arm, top);
-            bracketPath.lineTo(right - cornerR, top);
-            bracketPath.quadTo(right, top, right, top + cornerR);
-            bracketPath.lineTo(right, top + arm);
-            canvas.drawPath(bracketPath, bracketPaint);
-
-            // Bottom-left
-            bracketPath.reset();
-            bracketPath.moveTo(left, bottom - arm);
-            bracketPath.lineTo(left, bottom - cornerR);
-            bracketPath.quadTo(left, bottom, left + cornerR, bottom);
-            bracketPath.lineTo(left + arm, bottom);
-            canvas.drawPath(bracketPath, bracketPaint);
-
-            // Bottom-right
-            bracketPath.reset();
-            bracketPath.moveTo(right - arm, bottom);
-            bracketPath.lineTo(right - cornerR, bottom);
-            bracketPath.quadTo(right, bottom, right, bottom - cornerR);
-            bracketPath.lineTo(right, bottom - arm);
-            canvas.drawPath(bracketPath, bracketPaint);
-        }
-
-        private float dpF(float val) {
-            final float density = getResources().getDisplayMetrics().density;
-            return val * (density > 0f ? density : 1f);
-        }
+        return penRouter.handleHoverEvent(
+            nativeHandle, event, canvasView.targetSurfaceRect(), true, canvasView::onPenFeedback);
     }
 
     private int dp(float val) {
