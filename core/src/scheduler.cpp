@@ -276,6 +276,8 @@ void HostSendScheduler::request_idr_from_peer(std::uint32_t recovery_id) {
   last_recovery_id_ = std::max(last_recovery_id_, recovery_id);
   idr_request_ = SchedulerIdrRequest{
       recovery_id, IdrRequestReason::PeerRequest, now};
+  pending_recovery_completions_[recovery_id] =
+      PendingRecovery{IdrRequestReason::PeerRequest, now};
   drop_unstarted_video_frames();
   mark_queued_recovery_keyframe();
 }
@@ -394,6 +396,7 @@ void HostSendScheduler::begin_stopping() noexcept {
   active_recovery_id_.reset();
   active_offset_ = 0;
   idr_request_.reset();
+  pending_recovery_completions_.clear();
   started_video_streams_.clear();
 }
 
@@ -511,6 +514,8 @@ void HostSendScheduler::request_recovery(IdrRequestReason reason) {
   }
   idr_request_ =
       SchedulerIdrRequest{last_recovery_id_, reason, clock_.now_ns()};
+  pending_recovery_completions_[last_recovery_id_] =
+      PendingRecovery{reason, clock_.now_ns()};
   drop_unstarted_video_frames();
   mark_queued_recovery_keyframe();
 }
@@ -550,6 +555,17 @@ HostSendScheduler::next_video_fragment() {
   return std::nullopt;
 }
 
+void HostSendScheduler::record_recovery_started(
+    std::uint32_t recovery_id) {
+  if (const auto completed = pending_recovery_completions_.find(recovery_id);
+      completed != pending_recovery_completions_.end()) {
+    last_recovery_completion_ = SchedulerRecoveryCompletion{
+        recovery_id, completed->second.reason,
+        completed->second.requested_at_ns, clock_.now_ns()};
+    pending_recovery_completions_.erase(completed);
+  }
+}
+
 void HostSendScheduler::write_active() {
   while (active_.has_value()) {
     const std::span<const std::uint8_t> remaining(
@@ -562,6 +578,10 @@ void HostSendScheduler::write_active() {
         result.bytes > remaining.size()) {
       begin_stopping();
       return;
+    }
+    if (active_offset_ == 0 && active_is_video_ &&
+        active_recovery_id_.has_value()) {
+      record_recovery_started(*active_recovery_id_);
     }
     active_offset_ += result.bytes;
     if (active_offset_ == active_->size()) {

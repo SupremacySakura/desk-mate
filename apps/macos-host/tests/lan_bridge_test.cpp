@@ -285,6 +285,24 @@ int main() {
       CHECK(found_lan_link);
       CHECK(lan_link != nullptr);
       {
+        const std::string snap = take_cstr(dm_bridge_snapshot(bridge));
+        CHECK(snap.find("\"sessionGeneration\":") != std::string::npos);
+        CHECK(snap.find("\"sendWindowFrames\":") != std::string::npos);
+        CHECK(snap.find("\"lanUdpWindowBytes\":") != std::string::npos);
+        CHECK(snap.find("\"lanTcpWindowBytes\":") != std::string::npos);
+        CHECK(snap.find("\"lanFallbackNoBindFrames\":") != std::string::npos);
+        CHECK(snap.find("\"idrRecoveryRequests\":") != std::string::npos);
+        CHECK(snap.find("\"idrRecoveryLastSource\":") != std::string::npos);
+        CHECK(snap.find("\"lastReconnectDurationMs\":") != std::string::npos);
+        CHECK(snap.find("\"lastDisconnectValid\":") != std::string::npos);
+        CHECK(snap.find("\"lastDisconnectReason\":") != std::string::npos);
+        CHECK(snap.find("\"lastDisconnectGeneration\":") != std::string::npos);
+        CHECK(snap.find("\"lastDisconnectLinkId\":") != std::string::npos);
+        CHECK(snap.find("\"lastDisconnectAtUnixMs\":") != std::string::npos);
+        CHECK(snap.find("\"lastReconnectAttempts\":") != std::string::npos);
+        CHECK(lan_link->session_generation.load(std::memory_order_relaxed) >= 1);
+      }
+      {
         std::lock_guard lock(bridge->device_policy_mutex);
         CHECK(bridge->manually_disconnected_ids.count(client_dev_id) == 0);
       }
@@ -320,6 +338,23 @@ int main() {
           std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
         CHECK(lan_streaming);
+        {
+          const std::string snap = take_cstr(dm_bridge_snapshot(bridge));
+          CHECK(snap.find("\"lanUdpBytesSent\":") != std::string::npos);
+          CHECK(snap.find("\"lanUdpDataBytesSent\":") != std::string::npos);
+          CHECK(snap.find("\"lanUdpFecBytesSent\":") != std::string::npos);
+          CHECK(snap.find("\"lanUdpDatagramsSent\":") != std::string::npos);
+          CHECK(snap.find("\"lanUdpFramesFailed\":") != std::string::npos);
+          CHECK(snap.find("\"lanUdpPartialBytesSent\":") != std::string::npos);
+          CHECK(snap.find("\"lanFallbackConfigFrames\":") != std::string::npos);
+          CHECK(snap.find("\"lanFallbackTooLargeFrames\":") != std::string::npos);
+          CHECK(snap.find("\"lanFallbackSessionGateFrames\":") !=
+                std::string::npos);
+          CHECK(snap.find("\"lanFallbackStreamMismatchFrames\":") !=
+                std::string::npos);
+          CHECK(snap.find("\"lanFallbackSendErrorFrames\":") !=
+                std::string::npos);
+        }
 
         // Simulate same-device USB plug-in -> LAN must be silenced with intent (0, 0).
         intent_recorder.clear();

@@ -623,6 +623,30 @@ int32_t dm_bridge_link_lan_metrics(DMBridge *bridge, uint64_t link_id,
       link->lan_udp_frames_sent.load(std::memory_order_relaxed);
   out->tcp_fallback_frames =
       link->lan_tcp_fallback_frames.load(std::memory_order_relaxed);
+  out->udp_bytes_sent =
+      link->lan_udp_bytes_sent.load(std::memory_order_relaxed);
+  out->udp_data_bytes_sent =
+      link->lan_udp_data_bytes_sent.load(std::memory_order_relaxed);
+  out->udp_fec_bytes_sent =
+      link->lan_udp_fec_bytes_sent.load(std::memory_order_relaxed);
+  out->udp_datagrams_sent =
+      link->lan_udp_datagrams_sent.load(std::memory_order_relaxed);
+  out->udp_frames_failed =
+      link->lan_udp_frames_failed.load(std::memory_order_relaxed);
+  out->udp_partial_bytes_sent =
+      link->lan_udp_partial_bytes_sent.load(std::memory_order_relaxed);
+  out->fallback_no_bind_frames =
+      link->lan_fallback_no_bind_frames.load(std::memory_order_relaxed);
+  out->fallback_config_frames =
+      link->lan_fallback_config_frames.load(std::memory_order_relaxed);
+  out->fallback_frame_too_large_frames =
+      link->lan_fallback_frame_too_large_frames.load(std::memory_order_relaxed);
+  out->fallback_session_gate_frames =
+      link->lan_fallback_session_gate_frames.load(std::memory_order_relaxed);
+  out->fallback_stream_mismatch_frames =
+      link->lan_fallback_stream_mismatch_frames.load(std::memory_order_relaxed);
+  out->fallback_send_error_frames =
+      link->lan_fallback_send_error_frames.load(std::memory_order_relaxed);
   return 1;
 }
 

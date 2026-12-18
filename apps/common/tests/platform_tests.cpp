@@ -3,6 +3,7 @@
 #include "deskmate/platform/clipboard_sync.hpp"
 #include "deskmate/platform/connection_diagnostics.hpp"
 #include "deskmate/platform/input_frames.hpp"
+#include "deskmate/platform/performance_diagnostics.hpp"
 #include "deskmate/platform/session_profile.hpp"
 
 #include <array>
@@ -666,6 +667,133 @@ void test_clipboard_loop_guard_and_utf8_limits() {
         ClipboardOutgoingDecision::Send);
 }
 
+void test_performance_counter_window_zero_cross_and_rollback() {
+  using namespace deskmate::platform;
+  CounterWindow window(1000);
+  auto first = window.observe(5, 100);
+  CHECK(first.cumulative == 5);
+  CHECK(first.window_delta == 5);
+  CHECK(first.epoch == 0);
+  CHECK(!first.rollback_detected);
+
+  auto same = window.observe(5, 500);
+  CHECK(same.window_delta == 5);
+  CHECK(same.last_completed_window_delta == 0);
+
+  auto crossed = window.observe(8, 1200);
+  CHECK(crossed.window_delta == 3);
+  CHECK(crossed.last_completed_window_delta == 5);
+  CHECK(crossed.window_elapsed_ns == 100);
+  CHECK(crossed.window_started_ns == 1100);
+
+  // A sample on an exact boundary closes the window that just ended rather
+  // than carrying that delta into a zero-length successor.
+  CounterWindow exact_boundary(1000);
+  (void)exact_boundary.observe(4, 100);
+  const auto exact_cross = exact_boundary.observe(6, 1100);
+  CHECK(exact_cross.window_delta == 2);
+  CHECK(exact_cross.last_completed_window_delta == 4);
+  CHECK(exact_cross.window_started_ns == 1100);
+  CHECK(exact_cross.window_elapsed_ns == 0);
+
+  auto zero = window.sample(2500);
+  CHECK(zero.window_delta == 0);
+  CHECK(zero.last_completed_window_delta == 3);
+  CHECK(compute_window_fps(0, 1'000'000'000ULL) == 0.0);
+
+  auto rollback = window.observe(2, 2600);
+  CHECK(rollback.cumulative == 2);
+  CHECK(rollback.window_delta == 0);
+  CHECK(rollback.rollback_detected);
+  CHECK(rollback.rollback_count == 1);
+  CHECK(rollback.epoch == 1);
+  CHECK(!rollback.last_completed_window_delta);
+
+  auto resumed = window.observe(4, 2800);
+  CHECK(resumed.window_delta == 2);
+  CHECK(resumed.rollback_detected);
+  CHECK(resumed.epoch == 1);
+  CHECK(compute_window_fps(2, 1'000'000'000ULL) == 2.0);
+
+  window.reset(3000);
+  auto reset = window.observe(1, 3100);
+  CHECK(reset.cumulative == 1);
+  CHECK(reset.window_delta == 1);
+  CHECK(reset.epoch == 2);
+  CHECK(reset.rollback_count == 1);
+
+  // Rebasing after a stream switch preserves a persistent cumulative counter
+  // without attributing its pre-switch history to the new window.
+  CounterWindow persistent(1000);
+  (void)persistent.observe(500, 100);
+  persistent.rebase(500, 2000);
+  auto rebased = persistent.sample(2200);
+  CHECK(rebased.cumulative == 500);
+  CHECK(rebased.window_delta == 0);
+  CHECK(rebased.last_completed_window_delta == 0);
+  CHECK(rebased.epoch == 1);
+  CHECK(rebased.window_elapsed_ns == 200);
+  auto after_rebase = persistent.observe(504, 2300);
+  CHECK(after_rebase.window_delta == 4);
+  CHECK(after_rebase.last_completed_window_delta == 0);
+
+  // Sparse sampling still keeps fixed boundaries and reports a usable
+  // elapsed span for the delta observed in the new window.
+  CounterWindow sparse(1000);
+  (void)sparse.observe(5, 100);
+  auto sparse_cross = sparse.observe(10, 6000);
+  CHECK(sparse_cross.window_delta == 5);
+  CHECK(sparse_cross.last_completed_window_delta == 5);
+  CHECK(sparse_cross.window_started_ns == 5100);
+  CHECK(sparse_cross.window_elapsed_ns == 900);
+  auto sparse_next = sparse.sample(6500);
+  CHECK(sparse_next.window_delta == 0);
+  CHECK(sparse_next.last_completed_window_delta == 5);
+  CHECK(sparse_next.window_started_ns == 6100);
+  CHECK(sparse_next.window_elapsed_ns == 400);
+}
+
+void test_performance_recovery_sources_and_elapsed() {
+  using namespace deskmate::platform;
+  RecoveryRequestTracker tracker;
+  tracker.observe_request(RecoveryRequestSource::PeerRequest, 7, 1000);
+  tracker.observe_completion(7, 1500);
+  auto snap = tracker.snapshot();
+  CHECK(snap.requests == 1);
+  CHECK(snap.peer_requests == 1);
+  CHECK(snap.completed == 1);
+  CHECK(snap.pending == 0);
+  CHECK(snap.last_wait_ns == 500);
+  CHECK(snap.max_wait_ns == 500);
+  CHECK(snap.last_source == "peer_request");
+
+  tracker.observe_request(RecoveryRequestSource::QueueOverflow, 8, 2000);
+  tracker.observe_request(RecoveryRequestSource::QueueOverflow, 8, 2100);
+  CHECK(tracker.snapshot().requests == 2);
+  CHECK(tracker.snapshot().superseded == 0);
+  tracker.observe_request(RecoveryRequestSource::RenderStall, 9, 2600);
+  snap = tracker.snapshot();
+  CHECK(snap.requests == 3);
+  CHECK(snap.client_requests == 2);
+  CHECK(snap.completed == 1);
+  CHECK(snap.superseded == 1);
+  CHECK(snap.pending == 1);
+  CHECK(snap.last_wait_ns == 500);
+  CHECK(snap.max_wait_ns == 500);
+  CHECK(snap.last_source == "render_stall");
+  tracker.observe_completion(8, 2700);
+  CHECK(tracker.snapshot().completed == 1);
+  tracker.observe_completion(9, 3200);
+  CHECK(tracker.snapshot().completed == 2);
+  CHECK(tracker.snapshot().last_wait_ns == 600);
+  CHECK(tracker.snapshot().max_wait_ns == 600);
+
+  tracker.reset(4000);
+  CHECK(tracker.snapshot().requests == 0);
+  CHECK(tracker.snapshot().pending == 0);
+  CHECK(tracker.snapshot().epoch == 4);
+}
+
 }  // namespace
 
 int main() {
@@ -683,6 +811,8 @@ int main() {
   test_connection_diagnostics_guards_and_all_five_classes();
   test_issue_41_adb_coexistence_and_port_busy_contract();
   test_clipboard_loop_guard_and_utf8_limits();
+  test_performance_counter_window_zero_cross_and_rollback();
+  test_performance_recovery_sources_and_elapsed();
   if (failures != 0) {
     std::fprintf(stderr, "%d platform test(s) failed\n", failures);
     return 1;

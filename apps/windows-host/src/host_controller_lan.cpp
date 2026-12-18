@@ -545,6 +545,7 @@ void HostController::attach_lan_peer(deskmate::platform::AcceptedLanPeer peer) {
         signal_channel(locked);
       }
     });
+    ch->session_generation = ch->session->session_generation();
     channels_.emplace(ch->link_id, ch);
     if (selected_link_id_ == 0) {
       selected_link_id_ = ch->link_id;

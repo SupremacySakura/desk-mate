@@ -12,6 +12,73 @@ export type ClientFaultKind =
   | 'suspected_non_aoa'
   | 'host_sleep_recovery';
 
+export interface ClientPerformanceSignals {
+  streamId?: number;
+  generation?: number;
+  captureFps?: number;
+  encodeFps?: number;
+  hostSendFps?: number;
+  clientReceiveFps?: number;
+  clientSubmitFps?: number;
+  clientRenderFps?: number;
+  kfCumulative?: number;
+  kfWindow?: number;
+  kfLastCompletedWindow?: number;
+  mftCongCumulative?: number;
+  mftCongWindow?: number;
+  mftCongLastCompletedWindow?: number;
+  mftCongApplicable?: boolean;
+  idrRejectCumulative?: number;
+  idrRejectWindow?: number;
+  idrRejectLastCompletedWindow?: number;
+  unrecCumulative?: number;
+  unrecWindow?: number;
+  unrecLastCompletedWindow?: number;
+  udpBytes?: number;
+  udpDataBytes?: number;
+  udpFecBytes?: number;
+  udpBytesWindow?: number;
+  udpDataBytesWindow?: number;
+  udpFecBytesWindow?: number;
+  udpDatagramsReceived?: number;
+  udpDatagramsAccepted?: number;
+  tcpVideoBytes?: number;
+  tcpVideoBytesWindow?: number;
+  tcpTotalBytes?: number;
+  tcpTotalBytesWindow?: number;
+  tcpFallbackFrames?: number;
+  tcpFallbackFramesWindow?: number;
+  configuredMaxBitrateKbps?: number;
+  targetBitrateKbps?: number;
+  targetBitrateSource?: string;
+  measuredRxBitrateKbps?: number;
+  lanBitrateKbps?: number;
+  decoderQueueOverflow?: number;
+  decoderKeyframeSuperseded?: number;
+  decoderIdrWaitRejects?: number;
+  recoveryRequests?: number;
+  recoveryPeerRequests?: number;
+  recoveryCongestionRequests?: number;
+  recoveryClientRequests?: number;
+  recoveryCompleted?: number;
+  recoverySuperseded?: number;
+  recoveryPending?: number;
+  recoveryLastWaitMs?: number;
+  recoveryMaxWaitMs?: number;
+  recoveryEpoch?: number;
+  recoveryLastSource?: string;
+  lastDisconnectValid?: boolean;
+  lastDisconnectReason?: string;
+  lastDisconnectGeneration?: number;
+  lastDisconnectLinkId?: number;
+  lastDisconnectAtUnixMs?: number;
+  reconnectAttempts?: number;
+  reconnectCompleted?: number;
+  reconnectLastDurationMs?: number;
+  reconnectMaxDurationMs?: number;
+  reconnectLastSource?: string;
+}
+
 export interface ClientDiagnosticSignals {
   linkState: string;
   linkMessage: string;
@@ -36,6 +103,7 @@ export interface ClientDiagnosticSignals {
   deviceModel: string;
   defaultConnectMode: string;
   lastWorkMode: string;
+  performance?: ClientPerformanceSignals;
 }
 
 export interface ClientFaultAttribution {
@@ -189,6 +257,79 @@ export function classifyClientConnectionFault(
   };
 }
 
+function formatMetricNumber(value: number | undefined, digits: number): string {
+  if (value === undefined || !Number.isFinite(value)) {
+    return '--';
+  }
+  return value.toFixed(digits);
+}
+
+function formatMetricInteger(value: number | undefined): string {
+  if (value === undefined || !Number.isFinite(value)) {
+    return '--';
+  }
+  return `${Math.round(value)}`;
+}
+
+function formatMetricText(value: string | undefined): string {
+  return value !== undefined && value.length > 0 ? value : 'none';
+}
+
+function buildPerformanceSummaryLine(performance: ClientPerformanceSignals | undefined): string {
+  if (performance === undefined) {
+    return 'Performance: none';
+  }
+  return `Performance: stream=${formatMetricInteger(performance.streamId)}, gen=${formatMetricInteger(performance.generation)}, ` +
+    `capture=${formatMetricNumber(performance.captureFps, 1)}fps, encode=${formatMetricNumber(performance.encodeFps, 1)}fps, ` +
+    `hostSend=${formatMetricNumber(performance.hostSendFps, 1)}fps, clientReceive=${formatMetricNumber(performance.clientReceiveFps, 1)}fps, ` +
+    `clientSubmit=${formatMetricNumber(performance.clientSubmitFps, 1)}fps, clientRender=${formatMetricNumber(performance.clientRenderFps, 1)}fps, ` +
+    `targetBitrate=${formatMetricInteger(performance.targetBitrateKbps)}kbps(${formatMetricText(performance.targetBitrateSource)}), ` +
+    `configuredMax=${formatMetricInteger(performance.configuredMaxBitrateKbps)}kbps, measuredRx=${formatMetricInteger(performance.measuredRxBitrateKbps)}kbps, ` +
+    `lan=${formatMetricInteger(performance.lanBitrateKbps)}kbps`;
+}
+
+function buildPerformanceCountersLine(performance: ClientPerformanceSignals | undefined): string {
+  if (performance === undefined) {
+    return 'Counters: none';
+  }
+  const mftApplicable: string = performance.mftCongApplicable === undefined
+    ? '--'
+    : (performance.mftCongApplicable ? 'yes' : 'no');
+  return `Counters: kf=${formatMetricInteger(performance.kfCumulative)}(win=${formatMetricInteger(performance.kfWindow)}, last=${formatMetricInteger(performance.kfLastCompletedWindow)}), ` +
+    `mftCong=${formatMetricInteger(performance.mftCongCumulative)}(win=${formatMetricInteger(performance.mftCongWindow)}, last=${formatMetricInteger(performance.mftCongLastCompletedWindow)}, applicable=${mftApplicable}), ` +
+    `idrReject=${formatMetricInteger(performance.idrRejectCumulative)}(win=${formatMetricInteger(performance.idrRejectWindow)}, last=${formatMetricInteger(performance.idrRejectLastCompletedWindow)}), ` +
+    `unrec=${formatMetricInteger(performance.unrecCumulative)}(win=${formatMetricInteger(performance.unrecWindow)}, last=${formatMetricInteger(performance.unrecLastCompletedWindow)}), ` +
+    `udp=${formatMetricInteger(performance.udpBytes)}B(win=${formatMetricInteger(performance.udpBytesWindow)}B, data=${formatMetricInteger(performance.udpDataBytes)}/${formatMetricInteger(performance.udpDataBytesWindow)}B, fec=${formatMetricInteger(performance.udpFecBytes)}/${formatMetricInteger(performance.udpFecBytesWindow)}B, ` +
+    `datagrams=${formatMetricInteger(performance.udpDatagramsReceived)}/${formatMetricInteger(performance.udpDatagramsAccepted)}), ` +
+    `tcp=${formatMetricInteger(performance.tcpTotalBytes)}B(win=${formatMetricInteger(performance.tcpTotalBytesWindow)}B, video=${formatMetricInteger(performance.tcpVideoBytes)}/${formatMetricInteger(performance.tcpVideoBytesWindow)}B, fallback=${formatMetricInteger(performance.tcpFallbackFrames)}/${formatMetricInteger(performance.tcpFallbackFramesWindow)}), ` +
+    `decoderOverflow=${formatMetricInteger(performance.decoderQueueOverflow)}, keyframeSuperseded=${formatMetricInteger(performance.decoderKeyframeSuperseded)}, ` +
+    `idrWaitRejects=${formatMetricInteger(performance.decoderIdrWaitRejects)}`;
+}
+
+function buildPerformanceRecoveryLine(performance: ClientPerformanceSignals | undefined): string {
+  if (performance === undefined) {
+    return 'Recovery: none';
+  }
+  return `Recovery: requests=${formatMetricInteger(performance.recoveryRequests)}, peer=${formatMetricInteger(performance.recoveryPeerRequests)}, ` +
+    `congestion=${formatMetricInteger(performance.recoveryCongestionRequests)}, client=${formatMetricInteger(performance.recoveryClientRequests)}, ` +
+    `completed=${formatMetricInteger(performance.recoveryCompleted)}, superseded=${formatMetricInteger(performance.recoverySuperseded)}, ` +
+    `pending=${formatMetricInteger(performance.recoveryPending)}, lastWait=${formatMetricNumber(performance.recoveryLastWaitMs, 1)}ms, ` +
+    `maxWait=${formatMetricNumber(performance.recoveryMaxWaitMs, 1)}ms, epoch=${formatMetricInteger(performance.recoveryEpoch)}, ` +
+    `source=${formatMetricText(performance.recoveryLastSource)}`;
+}
+
+function buildPerformanceReconnectLine(performance: ClientPerformanceSignals | undefined): string {
+  if (performance === undefined) {
+    return 'Reconnect: none';
+  }
+  const disconnectText: string = performance.lastDisconnectValid === true
+    ? `${formatMetricText(performance.lastDisconnectReason)}(gen=${formatMetricInteger(performance.lastDisconnectGeneration)}, link=${formatMetricInteger(performance.lastDisconnectLinkId)}, at=${formatMetricInteger(performance.lastDisconnectAtUnixMs)})`
+    : 'none';
+  return `Reconnect: attempts=${formatMetricInteger(performance.reconnectAttempts)}, completed=${formatMetricInteger(performance.reconnectCompleted)}, ` +
+    `last=${formatMetricInteger(performance.reconnectLastDurationMs)}ms, max=${formatMetricInteger(performance.reconnectMaxDurationMs)}ms, ` +
+    `source=${formatMetricText(performance.reconnectLastSource)}, lastDisconnect=${disconnectText}`;
+}
+
 export function buildClientDiagnosticSummary(
   signals: ClientDiagnosticSignals,
   attribution: ClientFaultAttribution
@@ -205,6 +346,10 @@ export function buildClientDiagnosticSummary(
     `AuthorizingElapsedMs: ${signals.authorizingElapsedMs}, SearchingElapsedMs: ${signals.searchingElapsedMs}`,
     `DefaultConnectMode: ${diagnosticDefaultConnectModeLabel(signals.defaultConnectMode)}, LastWorkMode: ${diagnosticLastWorkModeLabel(signals.lastWorkMode)}`,
     `Failure: ${signals.engineFailure || 'none'}`,
+    buildPerformanceSummaryLine(signals.performance),
+    buildPerformanceCountersLine(signals.performance),
+    buildPerformanceRecoveryLine(signals.performance),
+    buildPerformanceReconnectLine(signals.performance),
     `Error: ${signals.engineError || 'none'}`
   ];
   return lines.join('\n');

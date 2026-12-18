@@ -20,7 +20,8 @@ APP_COMMON_SOURCES := \
 	$(REPO)/apps/common/src/clipboard_sync.cpp \
 	$(REPO)/apps/common/src/connection_diagnostics.cpp \
 	$(REPO)/apps/common/src/lan_socket.cpp \
-	$(REPO)/apps/common/src/lan_host_service.cpp
+	$(REPO)/apps/common/src/lan_host_service.cpp \
+	$(REPO)/apps/common/src/performance_diagnostics.cpp
 APP_COMMON_OBJECTS := $(patsubst $(REPO)/apps/common/src/%.cpp,$(OBJ_DIR)/common-%.o,$(APP_COMMON_SOURCES))
 BRIDGE_SOURCES := $(wildcard $(ROOT)/Sources/Bridge*.cpp)
 BRIDGE_OBJECTS := $(patsubst $(ROOT)/Sources/%.cpp,$(OBJ_DIR)/%.o,$(BRIDGE_SOURCES))

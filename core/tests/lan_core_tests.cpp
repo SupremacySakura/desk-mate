@@ -1170,10 +1170,16 @@ void test_udp_video_plane_loss_simulation() {
     CHECK_EQ(reasm.feed_datagram(bad, 500'100).status,
              LanReassembleStatus::Dropped);
     CHECK_EQ(reasm.stats().rejected_shards, 1U);
+    CHECK_EQ(reasm.stats().accepted_datagrams, 0U);
+    CHECK_EQ(reasm.stats().accepted_bytes, 0U);
 
     // Feed only 1 valid shard, then expire after 25ms -> triggers IDR once.
     CHECK_EQ(reasm.feed_datagram(fr.datagrams[0], 500'100).status,
              LanReassembleStatus::Incomplete);
+    CHECK_EQ(reasm.stats().accepted_datagrams, 1U);
+    CHECK_EQ(reasm.stats().accepted_bytes, fr.datagrams[0].size());
+    CHECK_EQ(reasm.stats().accepted_data_bytes, fr.datagrams[0].size());
+    CHECK_EQ(reasm.stats().accepted_fec_bytes, 0U);
     CHECK(!reasm.expire_stale_frames(520'000, 16'666));
     CHECK(reasm.expire_stale_frames(526'000, 16'666));
     CHECK_EQ(reasm.stats().unrecoverable_frames, 1U);
@@ -1183,6 +1189,9 @@ void test_udp_video_plane_loss_simulation() {
                                                false, 0, LanFecMode::Auto);
     CHECK_EQ(reasm.feed_datagram(fr2.datagrams[0], 550'100).status,
              LanReassembleStatus::Incomplete);
+    CHECK_EQ(reasm.stats().accepted_datagrams, 2U);
+    CHECK_EQ(reasm.stats().accepted_bytes,
+             fr.datagrams[0].size() + fr2.datagrams[0].size());
     CHECK(!reasm.expire_stale_frames(580'000, 16'666));
 
     // After 250ms has elapsed since 526'000 (> 776'000), IDR fires again.

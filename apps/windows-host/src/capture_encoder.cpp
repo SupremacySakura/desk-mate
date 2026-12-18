@@ -493,6 +493,18 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     return dropped_frames_.load(std::memory_order_relaxed);
   }
 
+  [[nodiscard]] std::uint64_t keyframe_count() const override {
+    return keyframe_count_.load(std::memory_order_relaxed);
+  }
+
+  [[nodiscard]] std::uint64_t mft_congestion_skips() const override {
+    return mft_cong_skips_.load(std::memory_order_relaxed);
+  }
+
+  [[nodiscard]] std::uint64_t usb_congestion_skips() const override {
+    return usb_cong_skips_.load(std::memory_order_relaxed);
+  }
+
   [[nodiscard]] EffectiveColorSpace effective_color_space() const override {
     return effective_color_space_.load(std::memory_order_acquire);
   }

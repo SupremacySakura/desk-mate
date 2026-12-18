@@ -1530,6 +1530,10 @@ char *dm_bridge_snapshot(DMBridge *bridge) {
   bool in_awaiting_client_hello = false;
   std::int64_t awaiting_client_hello_ms = 0;
   const auto snapshot_now = std::chrono::steady_clock::now();
+  const auto snapshot_mono_ns = static_cast<std::uint64_t>(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(
+          snapshot_now.time_since_epoch())
+          .count());
 
   std::uint64_t total_submitted = 0;
   std::uint64_t total_sent = 0;
@@ -1595,15 +1599,98 @@ char *dm_bridge_snapshot(DMBridge *bridge) {
     }
 
     const bool link_running = link->running.load();
-    const std::uint64_t submitted = link->frames_submitted.load();
-    const std::uint64_t sent = link->frames_sent.load();
-    const std::uint64_t rejected = link->frames_rejected.load();
-    const std::uint64_t backlog = link->frames_dropped_backlog.load();
-    const std::uint64_t inputs = link->input_events.load();
-    const std::uint64_t reconn = link->reconnects.load();
-    const std::uint64_t rx = link->rx_bytes.load();
-    const std::uint64_t tx = link->tx_bytes.load();
-    const std::uint64_t bulk_err = link->bulk_errors.load();
+    std::uint64_t submitted = 0;
+    std::uint64_t sent = 0;
+    std::uint64_t rejected = 0;
+    std::uint64_t backlog = 0;
+    std::uint64_t inputs = 0;
+    std::uint64_t reconn = 0;
+    std::uint64_t rx = 0;
+    std::uint64_t tx = 0;
+    std::uint64_t bulk_err = 0;
+    std::uint64_t send_window_delta = 0;
+    std::uint64_t send_window_elapsed_ns = 0;
+    std::uint64_t send_window_epoch = 0;
+    std::uint64_t udp_bytes_window_delta = 0;
+    std::uint64_t tcp_bytes_window_delta = 0;
+    std::uint64_t fec_window_delta = 0;
+    std::uint64_t unrec_window_delta = 0;
+    std::uint64_t idr_reject_window_delta = 0;
+    std::uint64_t send_window_last_completed = 0;
+    std::uint64_t udp_window_last_completed = 0;
+    std::uint64_t tcp_window_last_completed = 0;
+    std::uint64_t fec_window_last_completed = 0;
+    std::uint64_t unrec_window_last_completed = 0;
+    std::uint64_t send_window_rollback_count = 0;
+    std::uint64_t udp_window_rollback_count = 0;
+    std::uint64_t tcp_window_rollback_count = 0;
+    std::uint64_t fec_window_rollback_count = 0;
+    std::uint64_t unrec_window_rollback_count = 0;
+    std::uint64_t idr_reject_window_epoch = 0;
+    std::uint64_t idr_reject_window_rollback_count = 0;
+    bool send_window_rollback_detected = false;
+    bool udp_window_rollback_detected = false;
+    bool tcp_window_rollback_detected = false;
+    bool fec_window_rollback_detected = false;
+    bool unrec_window_rollback_detected = false;
+    bool idr_reject_window_rollback_detected = false;
+    {
+      std::lock_guard perf_lock(link->performance_window_mutex);
+      submitted = link->frames_submitted.load();
+      sent = link->frames_sent.load();
+      rejected = link->frames_rejected.load();
+      backlog = link->frames_dropped_backlog.load();
+      inputs = link->input_events.load();
+      reconn = link->reconnects.load();
+      rx = link->rx_bytes.load();
+      tx = link->tx_bytes.load();
+      bulk_err = link->bulk_errors.load();
+      const auto snapshot_mono_ns = static_cast<std::uint64_t>(
+          std::chrono::duration_cast<std::chrono::nanoseconds>(
+              std::chrono::steady_clock::now().time_since_epoch())
+              .count());
+      const auto send = link->send_window.observe(sent, snapshot_mono_ns);
+      const auto udp = link->lan_udp_bytes_window.observe(
+          link->lan_udp_bytes_sent.load(std::memory_order_relaxed),
+          snapshot_mono_ns);
+      const auto tcp = link->lan_tcp_bytes_window.observe(
+          link->is_lan_link ? tx : 0U, snapshot_mono_ns);
+      const auto fec = link->lan_fec_window.observe(
+          link->lan_fec_recovered_frames.load(std::memory_order_relaxed),
+          snapshot_mono_ns);
+      const auto unrec = link->lan_unrecoverable_window.observe(
+          link->lan_unrecoverable_frames.load(std::memory_order_relaxed),
+          snapshot_mono_ns);
+      const auto idr_reject = link->idr_reject_window.observe(
+          link->perf_idr_wait.load(std::memory_order_relaxed),
+          snapshot_mono_ns);
+      send_window_delta = send.window_delta;
+      send_window_elapsed_ns = send.window_elapsed_ns;
+      send_window_epoch = send.epoch;
+      send_window_last_completed = send.last_completed_window_delta;
+      send_window_rollback_count = send.rollback_count;
+      send_window_rollback_detected = send.rollback_detected;
+      udp_bytes_window_delta = udp.window_delta;
+      tcp_bytes_window_delta = tcp.window_delta;
+      fec_window_delta = fec.window_delta;
+      unrec_window_delta = unrec.window_delta;
+      idr_reject_window_delta = idr_reject.window_delta;
+      idr_reject_window_epoch = idr_reject.epoch;
+      idr_reject_window_rollback_count = idr_reject.rollback_count;
+      udp_window_last_completed = udp.last_completed_window_delta;
+      tcp_window_last_completed = tcp.last_completed_window_delta;
+      fec_window_last_completed = fec.last_completed_window_delta;
+      unrec_window_last_completed = unrec.last_completed_window_delta;
+      udp_window_rollback_count = udp.rollback_count;
+      tcp_window_rollback_count = tcp.rollback_count;
+      fec_window_rollback_count = fec.rollback_count;
+      unrec_window_rollback_count = unrec.rollback_count;
+      udp_window_rollback_detected = udp.rollback_detected;
+      tcp_window_rollback_detected = tcp.rollback_detected;
+      fec_window_rollback_detected = fec.rollback_detected;
+      unrec_window_rollback_detected = unrec.rollback_detected;
+      idr_reject_window_rollback_detected = idr_reject.rollback_detected;
+    }
 
     any_running = any_running || link_running;
     any_input_enabled = any_input_enabled || input_enabled;
@@ -1653,6 +1740,12 @@ char *dm_bridge_snapshot(DMBridge *bridge) {
                << ",\"framesSent\":" << sent
                << ",\"framesRejected\":" << rejected
                << ",\"idrWaitRejects\":" << link->perf_idr_wait.load()
+               << ",\"idrRejectWindow\":" << idr_reject_window_delta
+               << ",\"idrRejectWindowEpoch\":" << idr_reject_window_epoch
+               << ",\"idrRejectWindowRollbackCount\":"
+               << idr_reject_window_rollback_count
+               << ",\"idrRejectWindowRollbackDetected\":"
+               << (idr_reject_window_rollback_detected ? "true" : "false")
                << ",\"invalidRejects\":" << link->perf_invalid.load()
                << ",\"otherRejects\":" << link->perf_other_rejected.load()
                << ",\"framesDroppedBacklog\":" << backlog
@@ -1696,6 +1789,87 @@ char *dm_bridge_snapshot(DMBridge *bridge) {
                << link->lan_unrecoverable_frames.load()
                << ",\"lanTargetBitrateKbps\":"
                << link->lan_target_bitrate_kbps.load()
+               << ",\"sessionGeneration\":"
+               << link->session_generation.load(std::memory_order_relaxed)
+               << ",\"sendWindowFrames\":" << send_window_delta
+               << ",\"sendWindowElapsedNs\":" << send_window_elapsed_ns
+               << ",\"sendWindowEpoch\":" << send_window_epoch
+               << ",\"sendWindowLastCompleted\":" << send_window_last_completed
+               << ",\"sendWindowRollbackCount\":" << send_window_rollback_count
+               << ",\"sendWindowRollbackDetected\":"
+               << (send_window_rollback_detected ? "true" : "false")
+               << ",\"lanUdpBytesSent\":"
+               << link->lan_udp_bytes_sent.load(std::memory_order_relaxed)
+               << ",\"lanUdpFramesSent\":"
+               << link->lan_udp_frames_sent.load(std::memory_order_relaxed)
+               << ",\"lanTcpFallbackFrames\":"
+               << link->lan_tcp_fallback_frames.load(std::memory_order_relaxed)
+               << ",\"lanUdpDataBytesSent\":"
+               << link->lan_udp_data_bytes_sent.load(std::memory_order_relaxed)
+               << ",\"lanUdpFecBytesSent\":"
+               << link->lan_udp_fec_bytes_sent.load(std::memory_order_relaxed)
+               << ",\"lanUdpDatagramsSent\":"
+               << link->lan_udp_datagrams_sent.load(std::memory_order_relaxed)
+               << ",\"lanUdpFramesFailed\":"
+               << link->lan_udp_frames_failed.load(std::memory_order_relaxed)
+               << ",\"lanUdpPartialBytesSent\":"
+               << link->lan_udp_partial_bytes_sent.load(std::memory_order_relaxed)
+               << ",\"lanFallbackNoBindFrames\":"
+               << link->lan_fallback_no_bind_frames.load(std::memory_order_relaxed)
+               << ",\"lanFallbackConfigFrames\":"
+               << link->lan_fallback_config_frames.load(std::memory_order_relaxed)
+               << ",\"lanFallbackTooLargeFrames\":"
+               << link->lan_fallback_frame_too_large_frames.load(std::memory_order_relaxed)
+               << ",\"lanFallbackSessionGateFrames\":"
+               << link->lan_fallback_session_gate_frames.load(std::memory_order_relaxed)
+               << ",\"lanFallbackStreamMismatchFrames\":"
+               << link->lan_fallback_stream_mismatch_frames.load(std::memory_order_relaxed)
+               << ",\"lanFallbackSendErrorFrames\":"
+               << link->lan_fallback_send_error_frames.load(std::memory_order_relaxed)
+               << ",\"lanUdpWindowBytes\":" << udp_bytes_window_delta
+               << ",\"lanTcpWindowBytes\":" << tcp_bytes_window_delta
+               << ",\"lanFecWindow\":" << fec_window_delta
+               << ",\"lanUnrecoverableWindow\":" << unrec_window_delta
+               << ",\"lanUdpWindowLastCompleted\":"
+               << udp_window_last_completed
+               << ",\"lanTcpWindowLastCompleted\":"
+               << tcp_window_last_completed
+               << ",\"lanFecWindowLastCompleted\":"
+               << fec_window_last_completed
+               << ",\"lanUnrecoverableWindowLastCompleted\":"
+               << unrec_window_last_completed
+               << ",\"lanUdpWindowRollbackCount\":"
+               << udp_window_rollback_count
+               << ",\"lanTcpWindowRollbackCount\":"
+               << tcp_window_rollback_count
+               << ",\"lanFecWindowRollbackCount\":"
+               << fec_window_rollback_count
+               << ",\"lanUnrecoverableWindowRollbackCount\":"
+               << unrec_window_rollback_count
+               << ",\"lanUdpWindowRollbackDetected\":"
+               << (udp_window_rollback_detected ? "true" : "false")
+               << ",\"lanTcpWindowRollbackDetected\":"
+               << (tcp_window_rollback_detected ? "true" : "false")
+               << ",\"lanFecWindowRollbackDetected\":"
+               << (fec_window_rollback_detected ? "true" : "false")
+               << ",\"lanUnrecoverableWindowRollbackDetected\":"
+               << (unrec_window_rollback_detected ? "true" : "false")
+               << ",\"idrRecoveryRequests\":"
+               << link->idr_recovery_requests.load(std::memory_order_relaxed)
+               << ",\"idrRecoveryCompleted\":"
+               << link->idr_recovery_completed.load(std::memory_order_relaxed)
+               << ",\"idrRecoveryLastWaitNs\":"
+               << link->idr_recovery_last_wait_ns.load(std::memory_order_relaxed)
+               << ",\"idrRecoveryMaxWaitNs\":"
+               << link->idr_recovery_max_wait_ns.load(std::memory_order_relaxed)
+               << ",\"idrRecoveryLastSource\":\""
+               << json_escape([&link] {
+                    std::lock_guard diag_lock(link->idr_diag_mutex);
+                    return link->idr_recovery_last_source;
+                  }())
+               << "\""
+               << ",\"lastReconnectDurationMs\":"
+               << link->last_reconnect_duration_ms.load(std::memory_order_relaxed)
                << ",\"error\":\"" << json_escape(error) << "\"}";
   }
   links_json << "]";
@@ -1719,9 +1893,15 @@ char *dm_bridge_snapshot(DMBridge *bridge) {
     standby_count = bridge->standby_links.size();
   }
   std::string standby_status;
+  deskmate::platform::RecentDisconnect recent_disconnect;
+  std::string last_reconnect_source;
+  std::uint64_t last_reconnect_attempts = 0;
   {
     std::lock_guard snap_lock(bridge->snapshot_mutex);
     standby_status = bridge->last_standby_status;
+    recent_disconnect = bridge->last_recent_disconnect;
+    last_reconnect_source = bridge->last_reconnect_source;
+    last_reconnect_attempts = bridge->last_reconnect_attempts;
   }
 
   deskmate::platform::ConnectionDiagnosticSignals diag_signals;
@@ -1790,6 +1970,13 @@ char *dm_bridge_snapshot(DMBridge *bridge) {
   pending_json << "]";
 
   std::ostringstream json;
+  std::ostringstream last_disconnect_json;
+  last_disconnect_json << "{\"valid\":"
+                       << (recent_disconnect.valid ? "true" : "false")
+                       << ",\"reason\":\"" << json_escape(recent_disconnect.reason)
+                       << "\",\"generation\":" << recent_disconnect.generation
+                       << ",\"linkId\":" << recent_disconnect.link_id
+                       << ",\"atUnixMs\":" << recent_disconnect.at_unix_ms << "}";
   json << "{\"activeLinkCount\":" << current_links.size()
        << ",\"standbyLinkCount\":" << standby_count
        << ",\"standbyStatus\":\"" << json_escape(standby_status) << "\""
@@ -1802,7 +1989,18 @@ char *dm_bridge_snapshot(DMBridge *bridge) {
        << ",\"passivelyDisconnectedNames\":"
        << encode_string_array(passive_names)
        << ",\"lastPassiveDisconnectError\":\"" << json_escape(passive_error)
-       << "\""
+       << "\",\"lastDisconnectValid\":"
+       << (recent_disconnect.valid ? "true" : "false")
+       << ",\"lastDisconnectReason\":\""
+       << json_escape(recent_disconnect.reason) << "\""
+       << ",\"lastDisconnectGeneration\":"
+       << recent_disconnect.generation
+       << ",\"lastDisconnectLinkId\":" << recent_disconnect.link_id
+       << ",\"lastDisconnectAtUnixMs\":" << recent_disconnect.at_unix_ms
+       << ",\"lastDisconnect\":" << last_disconnect_json.str()
+       << ",\"lastReconnectAttempts\":" << last_reconnect_attempts
+       << ",\"lastReconnectSource\":\""
+       << json_escape(last_reconnect_source) << "\""
        << ",\"state\":\"" << json_escape(primary_state) << "\""
        << ",\"running\":" << (any_running ? "true" : "false")
        << ",\"negotiated\":\"" << json_escape(primary_negotiated) << "\""

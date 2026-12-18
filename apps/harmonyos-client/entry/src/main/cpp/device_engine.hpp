@@ -2,6 +2,7 @@
 
 #include "audio_player.hpp"
 #include "deskmate/platform/lan_client_service.hpp"
+#include "harmony_performance_diagnostics.hpp"
 #include "deskmate/session.hpp"
 #include "mic_capture_lifecycle.hpp"
 #include "mic_capturer.hpp"
@@ -121,6 +122,16 @@ private:
     void DrainLanVideo(platform::LanClientSession &lan_client);
     protocol::CapabilitySet BuildDeviceCapabilities() const;
     bool EnsureDecoder();
+    void RequestIdrForObservation(platform::RecoveryRequestSource source);
+    void ObserveRecoveryId(platform::RecoveryRequestSource source,
+                           std::uint64_t now_ns);
+    void ObserveAutoRecovery(platform::RecoveryRequestSource source,
+                             std::uint64_t now_ns);
+    void NoteDisconnectForObservation(std::string reason);
+    void ObservePerformance(std::uint64_t now_ns,
+                            const VideoDecoder::Stats &decoder_stats,
+                            std::uint64_t session_rx_bytes,
+                            const platform::LanClientStats *lan_stats);
     void ApplyPendingSurface();
     void RecoverDecoder(const char *reason);
     void TriggerRuntimeMain10Fallback(const char *reason);
@@ -186,12 +197,17 @@ private:
     std::deque<protocol::InputEvent> input_queue_;
     std::deque<protocol::PenInputEvent> pen_input_queue_;
     std::uint64_t frames_received_ = 0;
+    std::uint64_t frames_transport_received_ = 0;
+    std::uint64_t tcp_video_payload_bytes_ = 0;
     std::uint64_t frames_dropped_ = 0;
     std::uint64_t rx_bytes_ = 0;
     std::uint64_t input_events_sent_ = 0;
     std::uint64_t input_events_rejected_ = 0;
     std::uint64_t decoder_opens_ = 0;
     std::uint64_t decoder_recoveries_ = 0;
+    std::uint64_t performance_generation_ = 0;
+    std::uint64_t performance_rx_baseline_bytes_ = 0;
+    std::uint64_t session_idr_rejects_ = 0;
     std::uint64_t stall_last_received_ = 0;
     std::uint64_t stall_last_rendered_ = 0;
     std::chrono::steady_clock::time_point stall_since_{};
@@ -221,6 +237,8 @@ private:
     std::int64_t clock_offset_us_ = 0;
     std::chrono::steady_clock::time_point last_clock_sync_{};
     VideoDecoder::Stats decoder_stats_{};
+    mutable HarmonyPerformanceDiagnostics performance_diagnostics_{};
+    std::uint64_t observed_recovery_id_{0};
 
     std::atomic<bool> has_pending_touchbar_{false};
     std::deque<protocol::ReceivedTouchBarMessage> touchbar_outbound_queue_;

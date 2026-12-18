@@ -586,6 +586,10 @@ struct HostSession::Impl final : EndpointCore {
       const {
     return scheduler_.idr_request();
   }
+  [[nodiscard]] const std::optional<SchedulerRecoveryCompletion>&
+  last_recovery_completion() const {
+    return scheduler_.last_recovery_completion();
+  }
 
   [[nodiscard]] bool has_pending_output() const { return !scheduler_.idle(); }
 
@@ -1610,6 +1614,10 @@ ClientPlatform HostSession::peer_platform() const {
 const std::optional<SchedulerIdrRequest>& HostSession::pending_idr_request()
     const {
   return impl_->pending_idr_request();
+}
+const std::optional<SchedulerRecoveryCompletion>&
+HostSession::last_recovery_completion() const {
+  return impl_->last_recovery_completion();
 }
 bool HostSession::has_pending_output() const {
   return impl_->has_pending_output();

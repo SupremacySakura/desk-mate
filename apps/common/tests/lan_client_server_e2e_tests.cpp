@@ -540,6 +540,21 @@ void test_full_e2e_session_udp_fec_tcp_fallback_and_abr() {
     }
   }
   CHECK(udp_received_count == 10);
+  {
+    const auto udp_client_stats = lan_client.stats();
+    const auto udp_host_metrics = host_peer.udp_video->metrics();
+    CHECK(udp_client_stats.udp_bytes_received > 0U);
+    CHECK(udp_client_stats.udp_bytes_received ==
+          udp_client_stats.udp_data_bytes_received +
+              udp_client_stats.udp_fec_bytes_received);
+    CHECK(udp_client_stats.udp_datagrams_accepted > 0U);
+    CHECK(udp_client_stats.udp_datagrams_received >=
+          udp_client_stats.udp_datagrams_accepted);
+    CHECK(udp_client_stats.udp_bytes_received <=
+          udp_host_metrics.udp_bytes_sent);
+    CHECK(udp_client_stats.tcp_video_frames <= 1U);
+    CHECK(udp_client_stats.tcp_total_bytes_received > 0U);
+  }
 
   // A small requested IDR fits UDP, but the session needs its recovery ID.
   // Exercise the same routing as both hosts and verify the gate reopens.
@@ -573,11 +588,18 @@ void test_full_e2e_session_udp_fec_tcp_fallback_and_abr() {
   CHECK(host_session.pending_idr_request().has_value());
   const std::vector<std::uint8_t> small_idr{0, 0, 0, 1, 0x65, 0x33, 0x44};
   CHECK(route(delta, 110'000, false) == Outcome::FallbackToTcp);
-  CHECK(host_session.send_video_frame(delta, 110'000, false) ==
-        deskmate::protocol::VideoSendStatus::IdrRequired);
+  const auto delta_status = host_session.send_video_frame(delta, 110'000, false);
+  host_peer.udp_video->record_tcp_fallback_sent(
+      delta_status == deskmate::protocol::VideoSendStatus::Sent);
+  CHECK(delta_status == deskmate::protocol::VideoSendStatus::IdrRequired);
+  CHECK(host_peer.udp_video->metrics().tcp_fallback_frames == 0U);
   CHECK(route(small_idr, 120'000, true) == Outcome::FallbackToTcp);
-  CHECK(host_session.send_video_frame(small_idr, 120'000, true) ==
-        deskmate::protocol::VideoSendStatus::Sent);
+  const bool idr_sent =
+      host_session.send_video_frame(small_idr, 120'000, true) ==
+      deskmate::protocol::VideoSendStatus::Sent;
+  host_peer.udp_video->record_tcp_fallback_sent(idr_sent);
+  CHECK(idr_sent);
+  CHECK(host_peer.udp_video->metrics().tcp_fallback_frames == 1U);
   for (int i = 0; i < 100 && dev_session.recovery_gated(); ++i) {
     pump_sessions();
     const auto media = lan_client.pump_media(dev_session, sim_now_us, 6'944, 1'500);
@@ -614,6 +636,7 @@ void test_full_e2e_session_udp_fec_tcp_fallback_and_abr() {
         deskmate::platform::LanVideoSendOutcome::FallbackToTcp);
   CHECK(host_session.send_video_frame(huge_frame, 200'000ULL, true) ==
         deskmate::protocol::VideoSendStatus::Sent);
+  host_peer.udp_video->record_tcp_fallback_sent(true);
 
   bool got_huge_tcp = false;
   for (int i = 0; i < 200; ++i) {
@@ -633,7 +656,16 @@ void test_full_e2e_session_udp_fec_tcp_fallback_and_abr() {
     std::this_thread::sleep_for(std::chrono::milliseconds(2));
   }
   CHECK(got_huge_tcp);
-  CHECK(lan_client.stats().tcp_fallback_frames >= 1);
+  {
+    const auto mixed_stats = lan_client.stats();
+    CHECK(mixed_stats.tcp_fallback_frames >= 1U);
+    CHECK(mixed_stats.tcp_video_frames >= 1U);
+    CHECK(mixed_stats.tcp_total_bytes_received > 0U);
+    CHECK(mixed_stats.udp_bytes_received > 0U);
+    CHECK(mixed_stats.udp_bytes_received ==
+          mixed_stats.udp_data_bytes_received +
+              mixed_stats.udp_fec_bytes_received);
+  }
 
   // Advance sim_now_us by 260ms so LanClientSession sends 0x1C LanTransportFeedback to Host.
   sim_now_us += 260'000ULL;

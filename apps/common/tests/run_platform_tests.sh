@@ -128,6 +128,12 @@ build "$BUILD/harmonyos-mic-lifecycle-tests" \
   -I"$ROOT/apps/harmonyos-client/entry/src/main/cpp" \
   "$ROOT/apps/harmonyos-client/tests/mic_capture_lifecycle_test.cpp"
 
+build "$BUILD/harmonyos-performance-diagnostics-tests" \
+  -I"$ROOT/apps/harmonyos-client/entry/src/main/cpp" \
+  "$ROOT/apps/harmonyos-client/tests/harmony_performance_diagnostics_test.cpp" \
+  "$ROOT/apps/harmonyos-client/entry/src/main/cpp/harmony_performance_diagnostics.cpp" \
+  "$ROOT/apps/common/src/performance_diagnostics.cpp"
+
 build "$BUILD/android-qr-decoder-tests" \
   -I"$ROOT/apps/android-client/app/src/main/cpp" \
   "$ROOT/apps/android-client/app/src/main/cpp/qr_decoder.cpp" \
@@ -144,6 +150,7 @@ bash "$ROOT/apps/common/tests/run_android_io_test.sh"
 "$BUILD/lan-host-service-tests"
 "$BUILD/lan-client-server-e2e-tests"
 "$BUILD/harmonyos-mic-lifecycle-tests"
+"$BUILD/harmonyos-performance-diagnostics-tests"
 "$BUILD/android-qr-decoder-tests"
 
 echo "all platform test suites passed"

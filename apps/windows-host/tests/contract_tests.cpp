@@ -794,6 +794,8 @@ void test_session_link_oversized_keyframe_requests_local_idr() {
   CHECK(link.stats().frames_sent == 0U);
   CHECK(link.stats().frames_dropped == 1U);
   CHECK(link.consume_local_keyframe_request());
+  CHECK(link.local_keyframe_request_source() ==
+        deskmate::platform::RecoveryRequestSource::QueueOverflow);
   CHECK(!link.consume_local_keyframe_request());
 
   // While drop_until_keyframe_ remains true, consume_local_keyframe_request()

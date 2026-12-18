@@ -3,6 +3,7 @@
 #include "deskmate/byte_io.hpp"
 #include "deskmate/platform/aoa.hpp"
 #include "deskmate/platform/lan_host_service.hpp"
+#include "deskmate/platform/performance_diagnostics.hpp"
 #include "deskmate/protocol.hpp"
 #include "deskmate/session.hpp"
 
@@ -38,6 +39,11 @@ struct LinkStats {
   std::uint64_t usb_urb_max_us{};
   std::uint64_t usb_gap_max_us{};
   std::uint64_t usb_blocked_count{};
+  std::uint64_t idr_recovery_requests{};
+  std::uint64_t idr_recovery_completed{};
+  std::uint64_t idr_recovery_last_wait_ns{};
+  std::uint64_t idr_recovery_max_wait_ns{};
+  std::string idr_recovery_last_source;
 };
 
 // One independent AOA link. The transport is injected so the session pump,
@@ -152,6 +158,10 @@ class LinkSession {
   // True when a frame was dropped mid-GOP and the capture side must emit a
   // fresh IDR before any further P-frame can be decoded by the device.
   [[nodiscard]] virtual bool consume_local_keyframe_request() { return false; }
+  [[nodiscard]] virtual deskmate::platform::RecoveryRequestSource
+  local_keyframe_request_source() const {
+    return deskmate::platform::RecoveryRequestSource::Unknown;
+  }
   // True once the session negotiated STREAM_COMMITTED and the Host state
   // permits capture/encoding. The capture pipeline starts only then, so it
   // encodes at the negotiated codec and resolution instead of the CLI default.
@@ -249,6 +259,7 @@ class LinkSession {
   [[nodiscard]] virtual std::uint16_t bulk_out_max_packet() const { return 0; }
   [[nodiscard]] virtual bool is_usb_high_speed_or_slower() const { return false; }
   [[nodiscard]] virtual std::uint64_t reconnect_count() const { return 0; }
+  [[nodiscard]] virtual std::uint64_t session_generation() const { return 0; }
   [[nodiscard]] virtual std::uint64_t rx_bytes() const { return stats().rx_bytes; }
   [[nodiscard]] virtual std::uint64_t tx_bytes() const { return stats().tx_bytes; }
   [[nodiscard]] virtual bool transport_alive() const { return true; }

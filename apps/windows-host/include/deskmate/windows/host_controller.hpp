@@ -3,6 +3,7 @@
 #include "deskmate/lan_policy.hpp"
 #include "deskmate/platform/clipboard_sync.hpp"
 #include "deskmate/platform/lan_host_service.hpp"
+#include "deskmate/platform/performance_diagnostics.hpp"
 #include "deskmate/windows/aoa_links.hpp"
 #include "deskmate/windows/audio_capture.hpp"
 #include "deskmate/windows/capture_encoder.hpp"
@@ -224,7 +225,46 @@ class HostController {
     std::chrono::steady_clock::time_point last_metric_time{};
     std::uint64_t last_metric_frames{0};
     std::uint64_t last_metric_tx_bytes{0};
+    std::uint64_t last_metric_captured{0};
+    std::uint64_t last_metric_encoded{0};
+    deskmate::platform::CounterWindow capture_window;
+    deskmate::platform::CounterWindow encode_window;
+    deskmate::platform::CounterWindow send_window;
+    deskmate::platform::CounterWindow udp_bytes_window;
+    deskmate::platform::CounterWindow tcp_bytes_window;
+    deskmate::platform::CounterWindow fec_window;
+    deskmate::platform::CounterWindow unrecoverable_window;
+    deskmate::platform::CounterWindow keyframe_window;
+    deskmate::platform::CounterWindow idr_reject_window;
+    deskmate::platform::CounterWindow mft_congestion_window;
+    deskmate::platform::CounterWindow usb_congestion_window;
+    deskmate::platform::CounterWindow send_backpressure_window;
+    deskmate::platform::CounterWindow reconnect_window;
+    deskmate::platform::RecoveryRequestTracker recovery_tracker;
+    deskmate::platform::RecentDisconnect last_disconnect{};
+    deskmate::platform::ReconnectTiming reconnect_timing{};
+    std::uint64_t session_generation{0};
+    std::uint64_t previous_sent_frames{0};
+    std::uint64_t previous_udp_bytes{0};
+    std::uint64_t previous_tcp_bytes{0};
+    std::uint64_t previous_keyframes{0};
+    std::uint64_t previous_mft_congestion{0};
+    std::uint64_t previous_send_backpressure{0};
+    std::uint64_t previous_idr_completed{0};
+    std::uint64_t previous_reconnects{0};
+    bool send_backpressure_active{false};
+    bool mft_congestion_active{false};
+    std::uint64_t observed_recovery_id{0};
+    std::uint64_t local_recovery_seq{0};
+    std::uint64_t local_recovery_id{0};
+    bool local_recovery_pending{false};
+    std::uint64_t write_blocked_events{0};
+    std::uint64_t last_write_blocked_count{0};
+    std::chrono::steady_clock::time_point reconnect_started_at{};
+    std::uint64_t last_mft_congestion{0};
     int live_fps{0};
+    int live_capture_fps{0};
+    int live_encode_fps{0};
     double live_bitrate_mbps{0.0};
     std::uint32_t last_applied_abr_bitrate_kbps{0};
     std::chrono::steady_clock::time_point last_device_touch{};
@@ -395,6 +435,9 @@ class HostController {
   std::set<std::string> manually_disconnected_ids_;
   std::unordered_map<std::string, std::string> manually_disconnected_names_;
   std::unordered_map<std::string, std::string> passively_disconnected_reasons_;
+  deskmate::platform::RecentDisconnect last_disconnect_{};
+  deskmate::platform::ReconnectTiming reconnect_timing_{};
+  std::uint64_t last_reconnect_attempts_{0};
   std::string discovery_error_;
   std::string last_usb_scan_summary_;
   std::string last_pnp_aoa_summary_;

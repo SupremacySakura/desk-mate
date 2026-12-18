@@ -555,11 +555,15 @@ bool VideoDecoder::Push(std::vector<std::uint8_t> access_unit,
             if (!queued_.empty()) {
                 // A fresh keyframe supersedes stale queued frames without
                 // breaking GOP reference order.
-                stats_.frames_dropped += queued_.size();
+                const std::uint64_t superseded =
+                    static_cast<std::uint64_t>(queued_.size());
+                stats_.frames_dropped += superseded;
+                stats_.keyframe_superseded_drops += superseded;
                 queued_.clear();
             }
         } else if (waiting_for_keyframe_) {
             ++stats_.frames_dropped;
+            ++stats_.idr_wait_rejects;
             return true;
         } else if (queued_.size() >= kMaxQueuedFrames) {
             // Never pop from the front of an active GOP: dropping a reference
@@ -571,8 +575,11 @@ bool VideoDecoder::Push(std::vector<std::uint8_t> access_unit,
                 push_now_ns - last_idr_request_ns_ >= kMinIdrRequestIntervalNs) {
                 last_idr_request_ns_ = push_now_ns;
                 needs_keyframe_request_.store(true, std::memory_order_release);
+            } else {
+                ++stats_.idr_cooldown_rejects;
             }
             ++stats_.frames_dropped;
+            ++stats_.queue_overflow_drops;
             return true;
         }
         queued_.push_back(PendingFrame{std::move(access_unit), pts_us, keyframe});

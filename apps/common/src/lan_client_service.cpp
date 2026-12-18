@@ -797,6 +797,8 @@ LanClientError LanClientSession::connect(
   last_bind_sent_us_ = 0;
   last_feedback_us_ = 0;
   win_rx_bytes_ = 0;
+  tcp_rx_baseline_ = 0;
+  tcp_tx_baseline_ = 0;
 
   {
     std::lock_guard<std::mutex> lock(stats_mutex_);
@@ -937,6 +939,34 @@ void LanClientSession::handle_video_config_ack(
     return;
   }
 
+  const bool stream_started = video_stream_id_ == 0;
+  const bool stream_changed =
+      !stream_started && (video_stream_id_ != ack.video_stream_id ||
+                          key_epoch_ != ack.key_epoch);
+  if (ack.video_stream_id != 0) {
+    video_stream_id_ = ack.video_stream_id;
+  }
+  key_epoch_ = ack.key_epoch;
+  const auto reset_stream_stats = [&]() {
+    const auto rx = tcp_rx_bytes();
+    const auto tx = tcp_tx_bytes();
+    tcp_rx_baseline_ = rx;
+    tcp_tx_baseline_ = tx;
+    std::lock_guard<std::mutex> lock(stats_mutex_);
+    stats_.udp_bytes_received = 0;
+    stats_.udp_data_bytes_received = 0;
+    stats_.udp_fec_bytes_received = 0;
+    stats_.udp_datagrams_received = 0;
+    stats_.udp_datagrams_accepted = 0;
+    stats_.tcp_video_frames = 0;
+    stats_.tcp_fallback_frames = 0;
+    stats_.tcp_total_bytes_received = 0;
+    stats_.tcp_total_bytes_sent = 0;
+  };
+  if (stream_changed) {
+    reset_stream_stats();
+  }
+
   const bool force_tcp =
       (ack.flags & deskmate::protocol::kLanVideoConfigFlagFallbackTcp) != 0 ||
       ack.udp_port == 0 || !udp_.is_open() ||
@@ -957,8 +987,6 @@ void LanClientSession::handle_video_config_ack(
   }
 
   host_udp_port_ = ack.udp_port;
-  video_stream_id_ = ack.video_stream_id;
-  key_epoch_ = ack.key_epoch;
   reassembler_ = std::make_unique<deskmate::lan::LanVideoReassembler>(
       udp_key_, session_nonce_, ack.video_stream_id, ack.key_epoch);
   legacy_udp_keyframe_for_request_.reset();
@@ -993,7 +1021,18 @@ LanMediaPumpOutput LanClientSession::pump_media(
     handle_video_config_ack(msg, now_us);
   }
 
+  const auto refresh_tcp_totals = [&]() {
+    const auto rx = tcp_rx_bytes();
+    const auto tx = tcp_tx_bytes();
+    std::lock_guard<std::mutex> lock(stats_mutex_);
+    stats_.tcp_total_bytes_received =
+        rx >= tcp_rx_baseline_ ? rx - tcp_rx_baseline_ : 0;
+    stats_.tcp_total_bytes_sent =
+        tx >= tcp_tx_baseline_ ? tx - tcp_tx_baseline_ : 0;
+  };
+
   if (!udp_active_ || !reassembler_ || !udp_.is_open()) {
+    refresh_tcp_totals();
     return out;
   }
 
@@ -1024,6 +1063,7 @@ LanMediaPumpOutput LanClientSession::pump_media(
       fb_msg.key_epoch = key_epoch_;
       fb_msg.video_stream_id = video_stream_id_;
       (void)session.send_lan_video_config(fb_msg);
+      refresh_tcp_totals();
       return out;
     }
   }
@@ -1031,8 +1071,8 @@ LanMediaPumpOutput LanClientSession::pump_media(
   if (const auto& tcp = session.last_good_frame();
       tcp && tcp->header.video_stream_id == video_stream_id_ &&
       tcp->header.seq != last_tcp_video_seq_) {
-    reassembler_->note_tcp_frame();
     last_tcp_video_seq_ = tcp->header.seq;
+    reassembler_->note_tcp_frame();
   }
   std::array<std::uint8_t, 2048> dgram_buf{};
   for (int i = 0; i < 128; ++i) {
@@ -1051,6 +1091,15 @@ LanMediaPumpOutput LanClientSession::pump_media(
 
     auto r = reassembler_->feed_datagram(
         std::span<const std::uint8_t>(dgram_buf.data(), res.bytes), now_us);
+    {
+      std::lock_guard<std::mutex> lock(stats_mutex_);
+      ++stats_.udp_datagrams_received;
+      const auto& rs = reassembler_->stats();
+      stats_.udp_datagrams_accepted = rs.accepted_datagrams;
+      stats_.udp_bytes_received = rs.accepted_bytes;
+      stats_.udp_data_bytes_received = rs.accepted_data_bytes;
+      stats_.udp_fec_bytes_received = rs.accepted_fec_bytes;
+    }
     if (r.should_request_idr) {
       out.should_request_idr = true;
       // A newer complete frame can itself evict its missing reference.
@@ -1116,11 +1165,14 @@ LanMediaPumpOutput LanClientSession::pump_media(
     stats_.unrecoverable_frames = rs.unrecoverable_frames;
   }
 
+  refresh_tcp_totals();
+
   return out;
 }
 
 void LanClientSession::note_tcp_fallback_frame() noexcept {
   std::lock_guard<std::mutex> lock(stats_mutex_);
+  ++stats_.tcp_video_frames;
   ++stats_.tcp_fallback_frames;
 }
 

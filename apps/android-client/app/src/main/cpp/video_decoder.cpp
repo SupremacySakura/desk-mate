@@ -94,20 +94,27 @@ void VideoDecoder::set_error(std::string message) {
   error_ = std::move(message);
 }
 
-void VideoDecoder::request_keyframe_if_cooled(std::int64_t now_ns) {
+void VideoDecoder::request_keyframe_if_cooled(std::int64_t now_ns,
+                                              KeyframeRequestReason reason) {
   const std::int64_t stamp = std::max<std::int64_t>(1, now_ns);
   std::int64_t last = last_idr_request_ns_.load(std::memory_order_relaxed);
-  while (last == 0 || stamp - last >= kMinIdrRequestIntervalNs) {
+  for (;;) {
+    if (last != 0 && stamp - last < kMinIdrRequestIntervalNs) {
+      counters_->idr_cooldown_rejects.fetch_add(1, std::memory_order_relaxed);
+      return;
+    }
     if (last_idr_request_ns_.compare_exchange_weak(
             last, stamp, std::memory_order_acq_rel,
             std::memory_order_relaxed)) {
+      pending_keyframe_reason_.store(static_cast<int>(reason),
+                                     std::memory_order_release);
       needs_keyframe_request_.store(true, std::memory_order_release);
       if (wake_fd_ >= 0) {
         const std::uint64_t value = 1;
         const ssize_t written = ::write(wake_fd_, &value, sizeof(value));
         (void)written;
       }
-      break;
+      return;
     }
   }
 }
@@ -127,6 +134,7 @@ bool VideoDecoder::open(const DecoderConfig& config, ANativeWindow* window,
   }
   awaiting_keyframe_.store(true, std::memory_order_release);
   needs_keyframe_request_.store(false, std::memory_order_release);
+  pending_keyframe_reason_.store(0, std::memory_order_release);
   last_idr_request_ns_.store(0, std::memory_order_release);
   stop_.store(false, std::memory_order_release);
   open_.store(true, std::memory_order_release);
@@ -195,6 +203,7 @@ bool VideoDecoder::configure(const DecoderConfig& config, ANativeWindow* window,
   last_push_ns_.store(0, std::memory_order_relaxed);
   win_push_max_ns_.store(0, std::memory_order_relaxed);
   needs_keyframe_request_.store(false, std::memory_order_release);
+  pending_keyframe_reason_.store(0, std::memory_order_release);
   last_idr_request_ns_.store(0, std::memory_order_release);
   {
     std::lock_guard lock(timing_mutex_);
@@ -239,6 +248,7 @@ void VideoDecoder::close() {
   window_ = nullptr;
   last_render_target_ns_ = 0;
   needs_keyframe_request_.store(false, std::memory_order_release);
+  pending_keyframe_reason_.store(0, std::memory_order_release);
   last_idr_request_ns_.store(0, std::memory_order_release);
 }
 
@@ -262,7 +272,7 @@ bool VideoDecoder::push(std::vector<std::uint8_t> access_unit,
     // Feeding a P-frame before the first IDR produces no output and can
     // wedge some decoders; drop it instead.
     if (last_idr_request_ns_.load(std::memory_order_relaxed) != 0) {
-      request_keyframe_if_cooled(now_ns);
+      request_keyframe_if_cooled(now_ns, KeyframeRequestReason::FirstFrame);
     }
     counters_->dropped.fetch_add(1, std::memory_order_relaxed);
     return false;
@@ -271,7 +281,7 @@ bool VideoDecoder::push(std::vector<std::uint8_t> access_unit,
     std::lock_guard lock(mutex_);
     if (!keyframe && awaiting_keyframe_.load(std::memory_order_acquire)) {
       if (last_idr_request_ns_.load(std::memory_order_relaxed) != 0) {
-        request_keyframe_if_cooled(now_ns);
+        request_keyframe_if_cooled(now_ns, KeyframeRequestReason::FirstFrame);
       }
       counters_->dropped.fetch_add(1, std::memory_order_relaxed);
       return false;
@@ -292,7 +302,7 @@ bool VideoDecoder::push(std::vector<std::uint8_t> access_unit,
       // request a recovery IDR with a cooldown so long-GOP streams recover
       // quickly without triggering an IDR storm.
       awaiting_keyframe_.store(true, std::memory_order_release);
-      request_keyframe_if_cooled(now_ns);
+      request_keyframe_if_cooled(now_ns, KeyframeRequestReason::QueueOverflow);
       counters_->dropped.fetch_add(1, std::memory_order_relaxed);
       return false;
     }
@@ -342,7 +352,8 @@ void VideoDecoder::input_loop() {
             counters_->errors.fetch_add(1, std::memory_order_relaxed);
             counters_->dropped.fetch_add(1, std::memory_order_relaxed);
             awaiting_keyframe_.store(true, std::memory_order_release);
-            request_keyframe_if_cooled(push_ns);
+            request_keyframe_if_cooled(push_ns,
+                                       KeyframeRequestReason::DecoderError);
             set_error("AMediaCodec_queueInputBuffer failed: " +
                       std::to_string(queued));
           } else {
@@ -362,7 +373,8 @@ void VideoDecoder::input_loop() {
           counters_->errors.fetch_add(1, std::memory_order_relaxed);
           counters_->dropped.fetch_add(1, std::memory_order_relaxed);
           awaiting_keyframe_.store(true, std::memory_order_release);
-          request_keyframe_if_cooled(monotonic_now_ns());
+          request_keyframe_if_cooled(monotonic_now_ns(),
+                                     KeyframeRequestReason::InputFailure);
           set_error("decoder input buffer unavailable or too small");
         }
         break;
@@ -373,7 +385,8 @@ void VideoDecoder::input_loop() {
       counters_->errors.fetch_add(1, std::memory_order_relaxed);
       counters_->dropped.fetch_add(1, std::memory_order_relaxed);
       awaiting_keyframe_.store(true, std::memory_order_release);
-      request_keyframe_if_cooled(monotonic_now_ns());
+      request_keyframe_if_cooled(monotonic_now_ns(),
+                                 KeyframeRequestReason::InputFailure);
       set_error("AMediaCodec_dequeueInputBuffer failed: " +
                 std::to_string(index));
       std::this_thread::sleep_for(std::chrono::milliseconds(2));
@@ -538,6 +551,8 @@ VideoDecoder::Stats VideoDecoder::stats() const {
       counters_->keyframes_rendered.load(std::memory_order_relaxed);
   copy.dropped = counters_->dropped.load(std::memory_order_relaxed);
   copy.errors = counters_->errors.load(std::memory_order_relaxed);
+  copy.idr_cooldown_rejects =
+      counters_->idr_cooldown_rejects.load(std::memory_order_relaxed);
   copy.width = width_.load(std::memory_order_relaxed);
   copy.height = height_.load(std::memory_order_relaxed);
   copy.push_max_gap_ms = static_cast<double>(counters_->push_max_gap_us.load(std::memory_order_relaxed)) / 1000.0;

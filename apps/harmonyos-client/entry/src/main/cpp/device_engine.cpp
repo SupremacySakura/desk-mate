@@ -4,6 +4,7 @@
 #include "deskmate/lan_policy.hpp"
 #include "deskmate/platform/lan_host_service.hpp"
 #include "fd_byte_io.hpp"
+#include "harmony_performance_diagnostics.hpp"
 #include "video_decoder.hpp"
 
 #include <algorithm>
@@ -37,6 +38,23 @@ constexpr int kTimerIntervalMs = 5;
 constexpr std::size_t kMaxQueuedInput = 256;
 constexpr auto kDecoderStallTimeout = std::chrono::milliseconds(1500);
 constexpr auto kDecoderRecoveryCooldown = std::chrono::milliseconds(1500);
+constexpr std::uint64_t kPerformanceSampleIntervalNs = 100'000'000ULL;
+
+std::uint64_t SteadyNowNs()
+{
+    return static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+}
+
+std::uint64_t UnixNowMs()
+{
+    return static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch())
+            .count());
+}
 
 using protocol::BoundaryResult;
 using protocol::CapabilitySet;
@@ -1425,6 +1443,14 @@ bool DeviceEngine::CommitProfile(const StreamProfile &profile,
                                  std::uint32_t video_stream_id)
 {
     std::lock_guard lock(mutex_);
+    const std::uint64_t now_ns = SteadyNowNs();
+    const bool stream_changed =
+        !active_stream_.has_value() ||
+        active_stream_->video_stream_id != video_stream_id;
+    performance_diagnostics_.ObserveStream(video_stream_id, now_ns);
+    if (stream_changed) {
+        observed_recovery_id_ = 0;
+    }
     if (active_stream_.has_value() &&
         (active_stream_->config_id != config_id ||
          active_stream_->video_stream_id != video_stream_id)) {
@@ -1448,6 +1474,9 @@ void DeviceEngine::RollbackStream(std::uint32_t config_id,
         return;
     }
     if (previous_stream_.has_value()) {
+        performance_diagnostics_.ObserveStream(
+            previous_stream_->video_stream_id, SteadyNowNs());
+        observed_recovery_id_ = 0;
         active_stream_ = previous_stream_;
         previous_stream_.reset();
         pending_profile_ = active_stream_->profile;
@@ -1455,6 +1484,8 @@ void DeviceEngine::RollbackStream(std::uint32_t config_id,
         release_requested_ = false;
         config_dirty_.store(true, std::memory_order_release);
     } else {
+        performance_diagnostics_.ObserveStream(0, SteadyNowNs());
+        observed_recovery_id_ = 0;
         active_stream_.reset();
         pending_profile_.reset();
         profile_dirty_ = false;
@@ -1486,6 +1517,8 @@ void DeviceEngine::ReleaseDecoder(std::uint32_t config_id,
                     active_stream_->config_id, active_stream_->video_stream_id);
         return;
     }
+    performance_diagnostics_.ObserveStream(0, SteadyNowNs());
+    observed_recovery_id_ = 0;
     active_stream_.reset();
     previous_stream_.reset();
     pending_profile_.reset();
@@ -1555,6 +1588,122 @@ bool DeviceEngine::EnsureDecoder()
     return ok;
 }
 
+void DeviceEngine::ObserveRecoveryId(
+    platform::RecoveryRequestSource source, std::uint64_t now_ns)
+{
+    if (session_ == nullptr || session_->state() != SessionState::Streaming) {
+        return;
+    }
+    const std::optional<std::uint32_t> recovery_id = session_->recovery_id();
+    if (!recovery_id.has_value() || *recovery_id == 0 ||
+        *recovery_id == observed_recovery_id_) {
+        return;
+    }
+    observed_recovery_id_ = *recovery_id;
+    std::lock_guard lock(mutex_);
+    performance_diagnostics_.ObserveRecoveryRequest(source, *recovery_id,
+                                                     now_ns);
+}
+
+void DeviceEngine::ObserveAutoRecovery(
+    platform::RecoveryRequestSource source, std::uint64_t now_ns)
+{
+    ObserveRecoveryId(source, now_ns);
+}
+
+void DeviceEngine::RequestIdrForObservation(
+    platform::RecoveryRequestSource source)
+{
+    if (session_ == nullptr || session_->state() != SessionState::Streaming) {
+        return;
+    }
+    const std::uint64_t now_ns = SteadyNowNs();
+    const SessionCommandStatus status = session_->request_idr();
+    if (status == SessionCommandStatus::Ok) {
+        ObserveRecoveryId(source, now_ns);
+    } else if (status == SessionCommandStatus::Duplicate ||
+               status == SessionCommandStatus::InvalidState) {
+        std::lock_guard lock(mutex_);
+        ++session_idr_rejects_;
+    }
+}
+
+void DeviceEngine::NoteDisconnectForObservation(std::string reason)
+{
+    if (stop_requested_.load(std::memory_order_acquire)) {
+        return;
+    }
+    std::lock_guard lock(mutex_);
+    if (stop_requested_.load(std::memory_order_acquire)) {
+        return;
+    }
+    performance_diagnostics_.NoteDisconnect(
+        std::move(reason), performance_generation_, performance_generation_,
+        UnixNowMs());
+}
+
+void DeviceEngine::ObservePerformance(
+    std::uint64_t now_ns, const VideoDecoder::Stats &decoder_stats,
+    std::uint64_t session_rx_bytes,
+    const platform::LanClientStats *lan_stats)
+{
+    std::lock_guard lock(mutex_);
+    const std::uint64_t active_stream_id =
+        active_stream_.has_value() ? active_stream_->video_stream_id : 0;
+    if (performance_diagnostics_.video_stream_id() != active_stream_id) {
+        performance_diagnostics_.ObserveStream(active_stream_id, now_ns);
+        observed_recovery_id_ = 0;
+    }
+    const int max_bitrate_mbps =
+        std::max(0, max_bitrate_mbps_.load(std::memory_order_acquire));
+    performance_diagnostics_.ObserveTargetBitrateKbps(
+        static_cast<std::uint32_t>(max_bitrate_mbps) * 1000U);
+    const std::uint64_t idr_reject_total =
+        session_idr_rejects_ + decoder_stats.idr_cooldown_rejects;
+    performance_diagnostics_.ObserveReceive(frames_transport_received_, now_ns);
+    performance_diagnostics_.ObserveSubmit(decoder_stats.frames_submitted,
+                                           now_ns);
+    performance_diagnostics_.ObserveRender(decoder_stats.frames_rendered,
+                                           now_ns);
+    performance_diagnostics_.ObserveKeyframes(
+        decoder_stats.keyframes_rendered, now_ns);
+    performance_diagnostics_.ObserveMftCongestion(0, now_ns);
+    performance_diagnostics_.ObserveIdrReject(idr_reject_total, now_ns);
+    if (lan_stats != nullptr) {
+        performance_diagnostics_.ObserveUnrecoverable(
+            lan_stats->unrecoverable_frames, now_ns);
+        performance_diagnostics_.ObserveUdpBytes(
+            lan_stats->udp_bytes_received,
+            lan_stats->udp_data_bytes_received,
+            lan_stats->udp_fec_bytes_received, now_ns);
+        performance_diagnostics_.ObserveUdpDatagrams(
+            lan_stats->udp_datagrams_received,
+            lan_stats->udp_datagrams_accepted);
+        performance_diagnostics_.ObserveTcpBytes(
+            tcp_video_payload_bytes_,
+            lan_stats->tcp_total_bytes_received,
+            lan_stats->tcp_fallback_frames, now_ns);
+        performance_diagnostics_.ObserveLanBitrateKbps(
+            lan_stats->rx_bitrate_kbps);
+        performance_diagnostics_.ObserveMeasuredRxBytes(
+            lan_stats->tcp_total_bytes_received +
+                lan_stats->udp_bytes_received,
+            now_ns);
+    } else {
+        performance_diagnostics_.ObserveUnrecoverable(0, now_ns);
+        performance_diagnostics_.ObserveUdpBytes(0, 0, 0, now_ns);
+        performance_diagnostics_.ObserveUdpDatagrams(0, 0);
+        performance_diagnostics_.ObserveTcpBytes(0, 0, 0, now_ns);
+        performance_diagnostics_.ObserveLanBitrateKbps(0);
+        performance_diagnostics_.ObserveMeasuredRxBytes(session_rx_bytes,
+                                                          now_ns);
+    }
+    performance_diagnostics_.ObserveDecoderObservationCounters(
+        decoder_stats.idr_wait_rejects,
+        decoder_stats.queue_overflow_drops,
+        decoder_stats.keyframe_superseded_drops, now_ns);
+}
+
 // COMMIT can arrive before the XComponent surface exists (AOA re-enumeration
 // moves the Ability to the background). When the window shows up later the
 // decoder is reopened against it instead of staying surface-less forever.
@@ -1603,7 +1752,7 @@ void DeviceEngine::ApplyPendingSurface()
     }
     if (EnsureDecoder() && session_ != nullptr &&
         session_->state() == SessionState::Streaming) {
-        (void)session_->request_idr();
+        RequestIdrForObservation(platform::RecoveryRequestSource::ForegroundResume);
     }
     OH_LOG_INFO(LOG_APP, "decoder attached to late surface");
 }
@@ -1661,7 +1810,15 @@ void DeviceEngine::RecoverDecoder(const char *reason)
     stall_since_ = now;
     if (ok && session_ != nullptr &&
         session_->state() == SessionState::Streaming) {
-        (void)session_->request_idr();
+        platform::RecoveryRequestSource source =
+            platform::RecoveryRequestSource::DecoderError;
+        if (reason != nullptr && std::strcmp(reason, "render_stall") == 0) {
+            source = platform::RecoveryRequestSource::RenderStall;
+        } else if (reason != nullptr &&
+                   std::strcmp(reason, "foreground_resume") == 0) {
+            source = platform::RecoveryRequestSource::ForegroundResume;
+        }
+        RequestIdrForObservation(source);
     }
     OH_LOG_WARN(LOG_APP,
                 "decoder recovery finished reason=%{public}s ok=%{public}d "
@@ -1708,24 +1865,32 @@ void DeviceEngine::DrainVideo()
             (expected_stream_id != 0 &&
              frame.header.video_stream_id != expected_stream_id)) {
             std::lock_guard lock(mutex_);
+            ++frames_transport_received_;
             ++frames_dropped_;
             continue;
         }
         const bool keyframe =
             (frame.header.flags & protocol::kFlagKeyFrame) != 0;
+        const std::optional<std::uint32_t> recovery_id = frame.recovery_id;
         if (decoder_->Push(std::move(frame.payload),
                            static_cast<std::int64_t>(frame.header.timestamp_us),
                            keyframe)) {
             std::lock_guard lock(mutex_);
+            ++frames_transport_received_;
             ++frames_received_;
+            if (recovery_id.has_value()) {
+                performance_diagnostics_.ObserveRecoveryCompletion(
+                    *recovery_id, SteadyNowNs());
+            }
         } else {
             std::lock_guard lock(mutex_);
+            ++frames_transport_received_;
             ++frames_dropped_;
         }
     }
     if (decoder_->consume_keyframe_request() &&
         session_->state() == SessionState::Streaming) {
-        (void)session_->request_idr();
+        RequestIdrForObservation(platform::RecoveryRequestSource::QueueOverflow);
     }
 }
 
@@ -2040,9 +2205,19 @@ void DeviceEngine::WorkerMain()
         session_config.client_platform = protocol::ClientPlatform::HarmonyOS;
         session_config.limits.initial_idr_timeout_ns = 10'000'000'000ULL;
         session_config.supports_clipboard_sync = true;
+        const std::uint64_t io_rx_baseline = io.stats().bytes_read;
         {
             std::lock_guard lock(mutex_);
             session_failure_.clear();
+            ++performance_generation_;
+            performance_rx_baseline_bytes_ = io_rx_baseline;
+            frames_transport_received_ = 0;
+            tcp_video_payload_bytes_ = 0;
+            session_idr_rejects_ = 0;
+            observed_recovery_id_ = 0;
+            decoder_stats_ = {};
+            performance_diagnostics_.ObserveGeneration(
+                performance_generation_, SteadyNowNs());
             session_ = std::make_unique<DeviceSession>(
                 io, clock, std::move(session_config), &boundary);
         }
@@ -2051,9 +2226,11 @@ void DeviceEngine::WorkerMain()
         bool rebuild = false;
         bool is_io_failure = false;
         bool was_streaming_on_link = false;
+        bool reconnect_attempt_recorded = false;
         bool enter_disconnected_hold = false;
         bool hung_up = false;
         SessionState last_published_state = SessionState::Idle;
+        std::uint64_t last_perf_sample_ns = 0;
         stall_last_received_ = frames_received_;
         stall_last_rendered_ = 0;
         stall_since_ = std::chrono::steady_clock::now();
@@ -2123,16 +2300,23 @@ void DeviceEngine::WorkerMain()
             };
             const int ready = ::poll(fds, 2, 1000);
             if (ready < 0 && errno != EINTR) {
-                std::lock_guard lock(mutex_);
-                last_error_ = std::string("poll failed: ") + std::strerror(errno);
+                {
+                    std::lock_guard lock(mutex_);
+                    last_error_ = std::string("poll failed: ") +
+                                  std::strerror(errno);
+                }
+                NoteDisconnectForObservation("io_poll_error");
                 is_io_failure = true;
                 rebuild = true;
                 break;
             }
             if ((fds[0].revents & (POLLHUP | POLLERR | POLLNVAL)) != 0) {
                 io.note_poll_revents(fds[0].revents);
-                std::lock_guard lock(mutex_);
-                last_error_ = "accessory descriptor hung up";
+                {
+                    std::lock_guard lock(mutex_);
+                    last_error_ = "accessory descriptor hung up";
+                }
+                NoteDisconnectForObservation("usb_hung_up");
                 hung_up = true;
                 is_io_failure = true;
                 rebuild = false;
@@ -2188,6 +2372,12 @@ void DeviceEngine::WorkerMain()
                 }
             }
             if (reconnect_requested_.exchange(false, std::memory_order_acq_rel)) {
+                {
+                    std::lock_guard lock(mutex_);
+                    performance_diagnostics_.NoteReconnectAttempt(
+                        "usb_user", SteadyNowNs());
+                }
+                reconnect_attempt_recorded = true;
                 if (session_ != nullptr) {
                     session_->request_reconnect();
                 }
@@ -2333,6 +2523,8 @@ void DeviceEngine::WorkerMain()
                 }
             }
             session_->pump();
+            ObserveAutoRecovery(platform::RecoveryRequestSource::Unknown,
+                                SteadyNowNs());
 
             if (config_dirty_.exchange(false, std::memory_order_acq_rel)) {
                 bool dirty = false;
@@ -2375,9 +2567,16 @@ void DeviceEngine::WorkerMain()
                                    ? pending_decoder_recovery_reason_
                                    : "deferred_recovery");
             }
+            ObserveAutoRecovery(platform::RecoveryRequestSource::Unknown,
+                                SteadyNowNs());
 
             const SessionState current_state = session_->state();
             if (current_state == SessionState::Streaming) {
+                if (!was_streaming_on_link) {
+                    std::lock_guard lock(mutex_);
+                    performance_diagnostics_.NoteReconnectCompleted(
+                        SteadyNowNs());
+                }
                 was_streaming_on_link = true;
                 rebuilds = 0;
                 const auto sync_now = std::chrono::steady_clock::now();
@@ -2386,6 +2585,25 @@ void DeviceEngine::WorkerMain()
                     (void)session_->request_clock_sync();
                     last_clock_sync_ = sync_now;
                 }
+            }
+            const std::uint64_t perf_now_ns = SteadyNowNs();
+            const bool perf_due =
+                last_perf_sample_ns == 0 ||
+                perf_now_ns >=
+                    last_perf_sample_ns + kPerformanceSampleIntervalNs;
+            if (perf_due || current_state != last_published_state ||
+                session_->is_terminal()) {
+                const VideoDecoder::Stats perf_decoder =
+                    decoder_ != nullptr ? decoder_->stats()
+                                        : VideoDecoder::Stats{};
+                const auto perf_io = io.stats();
+                const std::uint64_t session_rx_bytes =
+                    perf_io.bytes_read >= performance_rx_baseline_bytes_
+                        ? perf_io.bytes_read - performance_rx_baseline_bytes_
+                        : 0;
+                ObservePerformance(perf_now_ns, perf_decoder,
+                                   session_rx_bytes, nullptr);
+                last_perf_sample_ns = perf_now_ns;
             }
             if (woke_by_eventfd || current_state != last_published_state ||
                 session_->is_terminal()) {
@@ -2484,6 +2702,10 @@ void DeviceEngine::WorkerMain()
                     *failure == protocol::SessionFailure::PeerReconnect;
                 is_io_failure = failure.has_value() &&
                                 *failure == protocol::SessionFailure::IoError;
+                NoteDisconnectForObservation(
+                    failure.has_value()
+                        ? std::string(protocol::session_failure_name(*failure))
+                        : std::string("session_terminal"));
                 OH_LOG_ERROR(LOG_APP,
                              "session terminal state=%{public}s "
                              "failure=%{public}s detail=%{public}s "
@@ -2632,9 +2854,11 @@ void DeviceEngine::WorkerMain()
                 };
                 const int ready = ::poll(fds, 2, 1000);
                 if (ready < 0 && errno != EINTR) {
+                    NoteDisconnectForObservation("io_poll_error");
                     break;
                 }
                 if ((fds[0].revents & (POLLHUP | POLLERR | POLLNVAL)) != 0) {
+                    NoteDisconnectForObservation("usb_hung_up");
                     break;
                 }
                 if ((fds[1].revents & POLLIN) != 0) {
@@ -2643,10 +2867,13 @@ void DeviceEngine::WorkerMain()
                 if (reconnect_requested_.exchange(false, std::memory_order_acq_rel)) {
                     {
                         std::lock_guard lock(mutex_);
+                        performance_diagnostics_.NoteReconnectAttempt(
+                            "usb_hold", SteadyNowNs());
                         session_failure_.clear();
                         last_error_.clear();
                         session_state_ = "starting";
                     }
+                    reconnect_attempt_recorded = true;
                     rebuilds = 0;
                     resume_from_hold = true;
                     OH_LOG_INFO(LOG_APP, "resuming session from disconnected hold");
@@ -2660,6 +2887,13 @@ void DeviceEngine::WorkerMain()
         }
         if (!rebuild || stop_requested_.load()) {
             break;
+        }
+        if (!reconnect_attempt_recorded) {
+            const char *source =
+                is_io_failure ? "usb_io_failure" : "usb_peer_reconnect";
+            std::lock_guard lock(mutex_);
+            performance_diagnostics_.NoteReconnectAttempt(source,
+                                                           SteadyNowNs());
         }
         if (is_io_failure) {
             ++rebuilds;
@@ -2718,10 +2952,15 @@ void DeviceEngine::DrainLanVideo(platform::LanClientSession &lan_client)
     auto tcp_frames = session_->take_video_frames();
     for (auto &frame : tcp_frames) {
         lan_client.note_tcp_fallback_frame();
+        const std::uint64_t payload_bytes =
+            static_cast<std::uint64_t>(frame.payload.size());
+        const std::optional<std::uint32_t> recovery_id = frame.recovery_id;
         if (paused || decoder_ == nullptr ||
             (expected_stream_id != 0 &&
              frame.header.video_stream_id != expected_stream_id)) {
             std::lock_guard lock(mutex_);
+            ++frames_transport_received_;
+            tcp_video_payload_bytes_ += payload_bytes;
             ++frames_dropped_;
             continue;
         }
@@ -2731,9 +2970,17 @@ void DeviceEngine::DrainLanVideo(platform::LanClientSession &lan_client)
                            static_cast<std::int64_t>(frame.header.timestamp_us),
                            keyframe)) {
             std::lock_guard lock(mutex_);
+            ++frames_transport_received_;
+            tcp_video_payload_bytes_ += payload_bytes;
             ++frames_received_;
+            if (recovery_id.has_value()) {
+                performance_diagnostics_.ObserveRecoveryCompletion(
+                    *recovery_id, SteadyNowNs());
+            }
         } else {
             std::lock_guard lock(mutex_);
+            ++frames_transport_received_;
+            tcp_video_payload_bytes_ += payload_bytes;
             ++frames_dropped_;
         }
     }
@@ -2751,12 +2998,20 @@ void DeviceEngine::DrainLanVideo(platform::LanClientSession &lan_client)
             rtt_u32 = static_cast<std::uint32_t>(link_rtt_ms_ * 1000.0);
         }
     }
-    auto media = lan_client.pump_media(*session_, now_us, frame_interval_us, rtt_u32);
+    auto media =
+        lan_client.pump_media(*session_, now_us, frame_interval_us, rtt_u32);
+    const std::uint64_t udp_now_ns = SteadyNowNs();
+    if (media.should_request_idr) {
+        ObserveAutoRecovery(platform::RecoveryRequestSource::Congestion,
+                            udp_now_ns);
+    }
+    ObserveAutoRecovery(platform::RecoveryRequestSource::Unknown, udp_now_ns);
     for (auto &frame : media.udp_frames) {
         if (paused || decoder_ == nullptr ||
             (expected_stream_id != 0 &&
              frame.video_stream_id != expected_stream_id)) {
             std::lock_guard lock(mutex_);
+            ++frames_transport_received_;
             ++frames_dropped_;
             continue;
         }
@@ -2765,15 +3020,17 @@ void DeviceEngine::DrainLanVideo(platform::LanClientSession &lan_client)
                            static_cast<std::int64_t>(frame.timestamp_us),
                            keyframe)) {
             std::lock_guard lock(mutex_);
+            ++frames_transport_received_;
             ++frames_received_;
         } else {
             std::lock_guard lock(mutex_);
+            ++frames_transport_received_;
             ++frames_dropped_;
         }
     }
     if (decoder_ != nullptr && decoder_->consume_keyframe_request() &&
         session_->state() == SessionState::Streaming) {
-        (void)session_->request_idr();
+        RequestIdrForObservation(platform::RecoveryRequestSource::QueueOverflow);
     }
     (void)lan_client.flush_tx();
 }
@@ -2854,11 +3111,17 @@ bool DeviceEngine::RunLanConnection(platform::LanConnectRequest &req,
         }
         {
             std::lock_guard lock(mutex_);
+            ++performance_generation_;
+            performance_diagnostics_.ObserveGeneration(
+                performance_generation_, SteadyNowNs());
             lan_error_ = err_code;
             last_error_ = detail.empty() ? err_code : detail;
             session_failure_ = err_code;
             session_state_ = "error";
             lan_transport_label_ = "none";
+            performance_diagnostics_.NoteDisconnect(
+                err_code, performance_generation_, performance_generation_,
+                UnixNowMs());
             ++worker_exits_;
         }
         return false;
@@ -2867,6 +3130,15 @@ bool DeviceEngine::RunLanConnection(platform::LanConnectRequest &req,
     {
         const auto init_stats = lan_client.stats();
         std::lock_guard lock(mutex_);
+        ++performance_generation_;
+        performance_rx_baseline_bytes_ = lan_client.tcp_rx_bytes();
+        frames_transport_received_ = 0;
+        tcp_video_payload_bytes_ = 0;
+        session_idr_rejects_ = 0;
+        observed_recovery_id_ = 0;
+        decoder_stats_ = {};
+        performance_diagnostics_.ObserveGeneration(
+            performance_generation_, SteadyNowNs());
         lan_ip_ = init_stats.host_ip;
         lan_host_name_ = init_stats.host_name;
         lan_fingerprint_ = init_stats.host_fingerprint;
@@ -2959,18 +3231,31 @@ bool DeviceEngine::RunLanConnection(platform::LanConnectRequest &req,
     last_clock_sync_ = {};
 
     bool reconnect = false;
+    bool was_streaming_on_link = false;
+    bool disconnect_recorded = false;
+    std::uint64_t last_perf_sample_ns = 0;
     while (!stop_requested_.load()) {
         if (reconnect_requested_.exchange(false, std::memory_order_acq_rel) &&
             lan_client.prepare_trusted_reconnect(req)) {
+            {
+                std::lock_guard lock(mutex_);
+                performance_diagnostics_.NoteReconnectAttempt(
+                    "lan_user", SteadyNowNs());
+            }
             reconnect = true;
             break;
         }
         pollfd wake_pfd{created_wake_fd, POLLIN, 0};
         const int ready = ::poll(&wake_pfd, 1, 2);
         if (ready < 0 && errno != EINTR) {
-            std::lock_guard lock(mutex_);
-            last_error_ = std::string("LAN poll failed: ") + std::strerror(errno);
-            lan_error_ = "io_error";
+            {
+                std::lock_guard lock(mutex_);
+                last_error_ =
+                    std::string("LAN poll failed: ") + std::strerror(errno);
+                lan_error_ = "io_error";
+            }
+            NoteDisconnectForObservation("lan_poll_error");
+            disconnect_recorded = true;
             break;
         }
         const bool woke_by_eventfd = (wake_pfd.revents & POLLIN) != 0;
@@ -3219,6 +3504,12 @@ bool DeviceEngine::RunLanConnection(platform::LanConnectRequest &req,
 
         const SessionState current_state = session_->state();
         if (current_state == SessionState::Streaming) {
+            if (!was_streaming_on_link) {
+                std::lock_guard lock(mutex_);
+                performance_diagnostics_.NoteReconnectCompleted(
+                    SteadyNowNs());
+            }
+            was_streaming_on_link = true;
             const auto sync_now = std::chrono::steady_clock::now();
             if (last_clock_sync_.time_since_epoch().count() == 0 ||
                 sync_now - last_clock_sync_ >= std::chrono::seconds(1)) {
@@ -3295,7 +3586,27 @@ bool DeviceEngine::RunLanConnection(platform::LanConnectRequest &req,
             }
         }
 
+        const std::uint64_t perf_now_ns = SteadyNowNs();
+        const bool perf_due =
+            last_perf_sample_ns == 0 ||
+            perf_now_ns >= last_perf_sample_ns + kPerformanceSampleIntervalNs;
+        if (perf_due || current_state != last_published_state ||
+            session_->is_terminal()) {
+            const VideoDecoder::Stats perf_decoder =
+                decoder_ != nullptr ? decoder_->stats() : VideoDecoder::Stats{};
+            const auto perf_lan_stats = lan_client.stats();
+            ObservePerformance(perf_now_ns, perf_decoder, 0,
+                               &perf_lan_stats);
+            last_perf_sample_ns = perf_now_ns;
+        }
+
         if (session_->is_terminal()) {
+            NoteDisconnectForObservation(
+                session_->failure().has_value()
+                    ? std::string(protocol::session_failure_name(
+                          *session_->failure()))
+                    : std::string("lan_session_terminal"));
+            disconnect_recorded = true;
             break;
         }
     }
@@ -3338,6 +3649,11 @@ bool DeviceEngine::RunLanConnection(platform::LanConnectRequest &req,
             active_resolution_.clear();
             ++sessions_started_;
             return true;
+        }
+        if (!disconnect_recorded && !stop_requested_.load()) {
+            performance_diagnostics_.NoteDisconnect(
+                "lan_worker_exit", performance_generation_,
+                performance_generation_, UnixNowMs());
         }
         ++worker_exits_;
         if (session_state_ != "error") {
@@ -3444,6 +3760,8 @@ std::string DeviceEngine::SnapshotJson() const
          << "\"lanUnrecoverable\":" << lan_unrecoverable_ << ","
          << "\"lanBitrateKbps\":" << lan_bitrate_kbps_ << ","
          << "\"lanError\":\"" << JsonEscape(lan_error_) << "\","
+         << "\"performance\":"
+         << performance_diagnostics_.ToJson(SteadyNowNs()) << ","
          << "\"error\":\"" << JsonEscape(last_error_) << "\""
          << "}";
     return json.str();

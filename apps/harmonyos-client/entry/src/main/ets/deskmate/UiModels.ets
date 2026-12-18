@@ -1,3 +1,94 @@
+export interface EnginePerformanceStage {
+  stage?: string;
+  frames?: number;
+  windowFrames?: number;
+  windowElapsedNs?: number;
+  windowFps?: number;
+  epoch?: number;
+  rollbackCount?: number;
+  rollbackDetected?: boolean;
+}
+
+export interface EnginePerformanceCounter {
+  cumulative?: number;
+  window?: number;
+  lastCompletedWindow?: number;
+  epoch?: number;
+  rollbackCount?: number;
+  rollbackDetected?: boolean;
+}
+
+export interface EnginePerformanceRecovery {
+  requests?: number;
+  peerRequests?: number;
+  congestionRequests?: number;
+  clientRequests?: number;
+  completed?: number;
+  superseded?: number;
+  pending?: number;
+  lastWaitNs?: number;
+  maxWaitNs?: number;
+  epoch?: number;
+  lastSource?: string;
+}
+
+export interface EnginePerformanceDisconnect {
+  valid?: boolean;
+  reason?: string;
+  generation?: number;
+  linkId?: number;
+  atUnixMs?: number;
+}
+
+export interface EnginePerformanceReconnect {
+  attempts?: number;
+  completed?: number;
+  lastDurationMs?: number;
+  maxDurationMs?: number;
+  lastSource?: string;
+}
+
+export interface EnginePerformance {
+  streamId?: number;
+  generation?: number;
+  capture?: EnginePerformanceStage;
+  encode?: EnginePerformanceStage;
+  hostSend?: EnginePerformanceStage;
+  clientReceive?: EnginePerformanceStage;
+  clientSubmit?: EnginePerformanceStage;
+  clientRender?: EnginePerformanceStage;
+  kf?: EnginePerformanceCounter;
+  mftCong?: EnginePerformanceCounter;
+  idrReject?: EnginePerformanceCounter;
+  unrec?: EnginePerformanceCounter;
+  udpBytes?: number;
+  udpDataBytes?: number;
+  udpFecBytes?: number;
+  udpBytesWindow?: number;
+  udpDataBytesWindow?: number;
+  udpFecBytesWindow?: number;
+  udpDatagramsReceived?: number;
+  udpDatagramsAccepted?: number;
+  tcpVideoBytes?: number;
+  tcpVideoBytesWindow?: number;
+  tcpTotalBytes?: number;
+  tcpTotalBytesWindow?: number;
+  tcpFallbackFrames?: number;
+  tcpFallbackFramesWindow?: number;
+  configuredMaxBitrateKbps?: number;
+  targetBitrateKbps?: number;
+  targetBitrateSource?: string;
+  measuredRxBitrateKbps?: number;
+  lanBitrateKbps?: number;
+  recovery?: EnginePerformanceRecovery;
+  lastDisconnect?: EnginePerformanceDisconnect;
+  reconnect?: EnginePerformanceReconnect;
+  mftCongApplicable?: boolean;
+  decoderQueueOverflow?: number;
+  decoderKeyframeSuperseded?: number;
+  decoderIdrWaitRejects?: number;
+}
+
 export interface EngineSnapshot {
   session: string;
   failure: string;
@@ -74,6 +165,7 @@ export interface EngineSnapshot {
   lanUnrecoverable?: number;
   lanBitrateKbps?: number;
   lanError?: string;
+  performance?: EnginePerformance;
   error: string;
 }
 

@@ -681,8 +681,8 @@ extension AppController {
             let capStats = channel.capture?.statsSnapshot()
             let capDetail = capStats.map {
                 String(
-                    format: "capTarget=%.2fHz recv=%d idle=%d enc=%d kf=%d encDrop=%d skip=%d winFps=%.1f gapMs=%.1f/%.1f/%.1f targetMbps=%.1f color=%@",
-                    $0.targetFrameRate, $0.receivedFrames, $0.idlePacedFrames, $0.encodedFrames, $0.keyframeCount,
+                    format: "capTarget=%.2fHz recv=%d idle=%d enc=%d kf=%d(win=%d,last=%d) encDrop=%d skip=%d winFps=%.1f gapMs=%.1f/%.1f/%.1f targetMbps=%.1f color=%@",
+                    $0.targetFrameRate, $0.receivedFrames, $0.idlePacedFrames, $0.encodedFrames, $0.keyframeCount, $0.windowKeyframes, $0.lastCompletedWindowKeyframes,
                     $0.encoderDroppedFrames, $0.skippedStatusFrames, $0.windowFps,
                     $0.windowMinGapMs, $0.windowAvgGapMs, $0.windowMaxGapMs, $0.targetBitrateMbps,
                     $0.effectiveColorSpaceLabel
@@ -693,24 +693,79 @@ extension AppController {
                 "usbSent=\($0.framesSent)/\($0.framesSubmitted) rej=\($0.framesRejected)(idr=\($0.idrWaitRejects ?? 0) inv=\($0.invalidRejects ?? 0) oth=\($0.otherRejects ?? 0)) backlog=\($0.framesDroppedBacklog) timeout=\($0.writeTimeouts ?? 0) pending=\($0.pendingVideoBytes ?? 0)B"
             } ?? "usb=none"
             let transportLabel = linkSnap?.transport ?? "USB"
+            let perfDetail: String = linkSnap.map { snap in
+                let sendFps = (snap.sendWindowElapsedNs ?? 0) > 0
+                    ? Double(snap.sendWindowFrames ?? 0) * 1_000_000_000.0 /
+                        Double(snap.sendWindowElapsedNs ?? 1)
+                    : 0.0
+                return String(
+                    format: "\n  perf gen=%llu stages host_send frames=%llu win=%llu/%.1fs fps=%.1f epoch=%llu rollback=%llu; capture recv=%d winFps=%.1f; encode enc=%d kf=%d winKf=%d\n  counters idrReject=%llu(win=%llu epoch=%llu rollback=%llu) unrec=%u(win=%llu)\n  recovery requests=%llu completed=%llu lastWaitMs=%.2f maxWaitMs=%.2f source=%@ reconnectLastMs=%llu reconnectAttempts=%llu disconnect=%@ gen=%llu",
+                    snap.sessionGeneration ?? 0,
+                    snap.framesSent,
+                    snap.sendWindowFrames ?? 0,
+                    Double(snap.sendWindowElapsedNs ?? 0) / 1_000_000_000.0,
+                    sendFps,
+                    snap.sendWindowEpoch ?? 0,
+                    snap.sendWindowRollbackCount ?? 0,
+                    capStats?.receivedFrames ?? 0,
+                    capStats?.windowFps ?? 0.0,
+                    capStats?.encodedFrames ?? 0,
+                    capStats?.keyframeCount ?? 0,
+                    capStats?.windowKeyframes ?? 0,
+                    snap.idrWaitRejects ?? 0,
+                    snap.idrRejectWindow ?? 0,
+                    snap.idrRejectWindowEpoch ?? 0,
+                    snap.idrRejectWindowRollbackCount ?? 0,
+                    snap.lanUnrecoverable ?? 0,
+                    snap.lanUnrecoverableWindow ?? 0,
+                    snap.idrRecoveryRequests ?? 0,
+                    snap.idrRecoveryCompleted ?? 0,
+                    Double(snap.idrRecoveryLastWaitNs ?? 0) / 1_000_000.0,
+                    Double(snap.idrRecoveryMaxWaitNs ?? 0) / 1_000_000.0,
+                    snap.idrRecoveryLastSource ?? "none",
+                    snap.lastReconnectDurationMs ?? 0,
+                    snapshot?.lastReconnectAttempts ?? 0,
+                    snapshot?.lastDisconnectReason ?? "none",
+                    snapshot?.lastDisconnectGeneration ?? 0
+                )
+            } ?? ""
             let lanDetail: String = {
                 guard linkSnap?.isLan == true else { return "" }
                 let rttMs = Double(linkSnap?.lanRttUs ?? 0) / 1000.0
                 let jitterMs = Double(linkSnap?.lanJitterUs ?? 0) / 1000.0
                 let lossPct = Double(linkSnap?.lanLossPpm ?? 0) / 10000.0
+                let udpBytes = linkSnap?.lanUdpBytesSent ?? 0
+                let udpDataBytes = linkSnap?.lanUdpDataBytesSent ?? 0
+                let udpFecBytes = linkSnap?.lanUdpFecBytesSent ?? 0
+                let tcpBytes = linkSnap?.txBytes ?? 0
                 return String(
-                    format: "\n  lan transport=%@ silenced=%d rtt=%.1fms jitter=%.1fms loss=%.2f%% fecRec=%llu unrec=%llu abr=%ukbps",
+                    format: "\n  lan transport=%@ silenced=%d rtt=%.1fms jitter=%.1fms loss=%.2f%% fecRec=%llu abrTarget=%ukbps\n  lan-bytes udp=%llu(data=%llu fec=%llu) tcp=%llu fallbackFrames=%llu failed=%llu partial=%llu udpWin=%llu tcpWin=%llu fecWin=%llu\n  fallback-reasons noBind=%llu config=%llu tooLarge=%llu sessionGate=%llu streamMismatch=%llu sendError=%llu",
                     transportLabel,
                     (linkSnap?.lanSilenced ?? false) ? 1 : 0,
                     rttMs,
                     jitterMs,
                     lossPct,
                     linkSnap?.lanFecRecovered ?? 0,
-                    linkSnap?.lanUnrecoverable ?? 0,
-                    linkSnap?.lanTargetBitrateKbps ?? 0
+                    linkSnap?.lanTargetBitrateKbps ?? 0,
+                    udpBytes,
+                    udpDataBytes,
+                    udpFecBytes,
+                    tcpBytes,
+                    linkSnap?.lanTcpFallbackFrames ?? 0,
+                    linkSnap?.lanUdpFramesFailed ?? 0,
+                    linkSnap?.lanUdpPartialBytesSent ?? 0,
+                    linkSnap?.lanUdpWindowBytes ?? 0,
+                    linkSnap?.lanTcpWindowBytes ?? 0,
+                    linkSnap?.lanFecWindow ?? 0,
+                    linkSnap?.lanFallbackNoBindFrames ?? 0,
+                    linkSnap?.lanFallbackConfigFrames ?? 0,
+                    linkSnap?.lanFallbackTooLargeFrames ?? 0,
+                    linkSnap?.lanFallbackSessionGateFrames ?? 0,
+                    linkSnap?.lanFallbackStreamMismatchFrames ?? 0,
+                    linkSnap?.lanFallbackSendErrorFrames ?? 0
                 )
             }()
-            channelDiagnostics += "\n- link=\(channel.linkID) transport=\(transportLabel) device=\(channel.deviceName) (\(channel.deviceID)) state=\(channel.bridgeState) pos=\(channel.position.shortLabel) display=\(displayIDText) mode=[\(modeSummary)] bounds=\(boundsText) stream=\(channel.negotiated) px=\(channel.activeCapturePixelFormat.shortLabel) fps=\(channel.liveFps) bitrate=\(String(format: "%.1f", channel.liveBitrateMbps))Mbps inputs=\(channel.inputEvents)\n  \(capDetail)\n  \(usbDetail)\(lanDetail)"
+            channelDiagnostics += "\n- link=\(channel.linkID) transport=\(transportLabel) device=\(channel.deviceName) (\(channel.deviceID)) state=\(channel.bridgeState) pos=\(channel.position.shortLabel) display=\(displayIDText) mode=[\(modeSummary)] bounds=\(boundsText) stream=\(channel.negotiated) px=\(channel.activeCapturePixelFormat.shortLabel) fps=\(channel.liveFps) bitrate=\(String(format: "%.1f", channel.liveBitrateMbps))Mbps inputs=\(channel.inputEvents)\n  \(capDetail)\n  \(usbDetail)\(perfDetail)\(lanDetail)"
             if let capErr = channel.captureError {
                 channelDiagnostics += " captureError=\(capErr)"
             }

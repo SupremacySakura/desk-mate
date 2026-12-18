@@ -515,8 +515,36 @@ void test_end_to_end_encrypted_session_udp_fec_fallback_and_abr() {
     std::this_thread::sleep_for(std::chrono::milliseconds(2));
   }
   CHECK(received_dgrams.size() >= 8);
+  const auto udp_metrics = host_peer.udp_video->metrics();
+  CHECK(udp_metrics.udp_frames_sent == 1U);
+  CHECK(udp_metrics.udp_datagrams_sent == received_dgrams.size());
+  CHECK(udp_metrics.udp_bytes_sent > 0U);
+  CHECK(udp_metrics.udp_data_bytes_sent > 0U);
+  CHECK(udp_metrics.udp_fec_bytes_sent > 0U);
+  CHECK(udp_metrics.udp_bytes_sent ==
+        udp_metrics.udp_data_bytes_sent + udp_metrics.udp_fec_bytes_sent);
+  CHECK(udp_metrics.udp_data_bytes_sent ==
+        [&] {
+          std::uint64_t bytes = 0;
+          const auto header = deskmate::lan::decode_shard_header(
+              received_dgrams.front());
+          CHECK(header.has_value());
+          for (std::size_t i = 0;
+               header.has_value() && i < header->data_shards &&
+               i < received_dgrams.size();
+               ++i) {
+            bytes += received_dgrams[i].size();
+          }
+          return bytes;
+        }());
+  CHECK(udp_metrics.udp_partial_bytes_sent == 0U);
+  CHECK(udp_metrics.udp_frames_failed == 0U);
 
   bool recovered_ok = false;
+  std::uint64_t accepted_datagrams = 0;
+  std::uint64_t accepted_bytes = 0;
+  std::uint64_t accepted_data_bytes = 0;
+  std::uint64_t accepted_fec_bytes = 0;
   for (std::size_t idx = 0; idx < received_dgrams.size(); ++idx) {
     if (idx == 1) {
       // Drop shard #1 intentionally to force RS-FEC reconstruction.
@@ -530,8 +558,16 @@ void test_end_to_end_encrypted_session_udp_fec_fallback_and_abr() {
       recovered_ok = true;
       break;
     }
+    accepted_datagrams = reassembler.stats().accepted_datagrams;
+    accepted_bytes = reassembler.stats().accepted_bytes;
+    accepted_data_bytes = reassembler.stats().accepted_data_bytes;
+    accepted_fec_bytes = reassembler.stats().accepted_fec_bytes;
   }
   CHECK(recovered_ok);
+  CHECK(accepted_datagrams > 0U);
+  CHECK(accepted_bytes == accepted_data_bytes + accepted_fec_bytes);
+  CHECK(reassembler.stats().rejected_shards == 0U);
+  CHECK(accepted_bytes <= udp_metrics.udp_bytes_sent);
 
   // Frame > 240KB must return FallbackToTcp and succeed over encrypted TCP!
   std::vector<std::uint8_t> huge_frame(250 * 1024, 0x5Au);
@@ -543,8 +579,20 @@ void test_end_to_end_encrypted_session_udp_fec_fallback_and_abr() {
   CHECK(host_peer.udp_video->send_video_frame(huge_frame, 30000, true, false,
                                               clock.now_ns()) ==
         deskmate::platform::LanVideoSendOutcome::FallbackToTcp);
-  CHECK(host_session.send_video_frame(huge_frame, 30000, true) ==
-        deskmate::protocol::VideoSendStatus::Sent);
+  auto mixed_metrics = host_peer.udp_video->metrics();
+  CHECK(mixed_metrics.fallback_frame_too_large_frames == 1U);
+  CHECK(mixed_metrics.fallback_attempts == 1U);
+  CHECK(mixed_metrics.tcp_fallback_frames == 0U);
+  CHECK(mixed_metrics.udp_bytes_sent == udp_metrics.udp_bytes_sent);
+  CHECK(mixed_metrics.udp_frames_sent == udp_metrics.udp_frames_sent);
+  const bool tcp_sent =
+      host_session.send_video_frame(huge_frame, 30000, true) ==
+      deskmate::protocol::VideoSendStatus::Sent;
+  host_peer.udp_video->record_tcp_fallback_sent(tcp_sent);
+  CHECK(tcp_sent);
+  mixed_metrics = host_peer.udp_video->metrics();
+  CHECK(mixed_metrics.tcp_fallback_frames == 1U);
+  CHECK(mixed_metrics.fallback_resolved_attempts == 1U);
 
   bool received_tcp_fallback = false;
   for (int i = 0; i < 200; ++i) {
@@ -562,6 +610,7 @@ void test_end_to_end_encrypted_session_udp_fec_fallback_and_abr() {
     std::this_thread::sleep_for(std::chrono::milliseconds(2));
   }
   CHECK(received_tcp_fallback);
+  CHECK(host_peer.udp_video->metrics().fallback_session_gate_frames == 0U);
 
   // 0x1C LanTransportFeedback drives LanAbrController down on loss and up on clean windows.
   const std::uint32_t initial_br =

@@ -1355,6 +1355,39 @@ std::string HostController::build_diagnostic_locked() const {
   }
   for (const auto& [id, ch] : channels_) {
     const auto st = ch->session->stats();
+    const auto lan = ch->session->lan_metrics();
+    const auto diag_now_ns = static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+    const auto capture_snapshot =
+        deskmate::platform::make_performance_stage_snapshot(
+            deskmate::platform::PerformanceStage::Capture,
+            ch->capture_window.sample(diag_now_ns));
+    const auto encode_snapshot =
+        deskmate::platform::make_performance_stage_snapshot(
+            deskmate::platform::PerformanceStage::Encode,
+            ch->encode_window.sample(diag_now_ns));
+    const auto send_snapshot =
+        deskmate::platform::make_performance_stage_snapshot(
+            deskmate::platform::PerformanceStage::HostSend,
+            ch->send_window.sample(diag_now_ns));
+    const auto keyframe_snapshot =
+        ch->keyframe_window.sample(diag_now_ns);
+    const auto idr_reject_snapshot =
+        ch->idr_reject_window.sample(diag_now_ns);
+    const auto mft_snapshot =
+        ch->mft_congestion_window.sample(diag_now_ns);
+    const auto usb_congestion_snapshot =
+        ch->usb_congestion_window.sample(diag_now_ns);
+    const auto backpressure_snapshot =
+        ch->send_backpressure_window.sample(diag_now_ns);
+    const auto udp_snapshot = ch->udp_bytes_window.sample(diag_now_ns);
+    const auto tcp_snapshot = ch->tcp_bytes_window.sample(diag_now_ns);
+    const auto fec_snapshot = ch->fec_window.sample(diag_now_ns);
+    const auto unrec_snapshot =
+        ch->unrecoverable_window.sample(diag_now_ns);
+    const auto recovery_snapshot = ch->recovery_tracker.snapshot();
     char target_hz_buf[24]{};
     std::snprintf(target_hz_buf, sizeof(target_hz_buf), "%.2f",
                   ch->capture_refresh_hz);
@@ -1386,6 +1419,67 @@ std::string HostController::build_diagnostic_locked() const {
     ss << " bulkErr=" << st.bulk_errors
        << " usbSpeed=" << ch->session->usb_speed_label() << usb_meta_buf
        << " outSlots=" << ch->session->active_out_slots();
+    ss << " phases["
+       << deskmate::platform::format_performance_stage(capture_snapshot)
+       << "; " << deskmate::platform::format_performance_stage(encode_snapshot)
+       << "; " << deskmate::platform::format_performance_stage(send_snapshot)
+       << "]"
+       << " kf=" << keyframe_snapshot.cumulative
+       << "(win=" << keyframe_snapshot.window_delta
+       << " last=" << keyframe_snapshot.last_completed_window_delta
+       << " rollback=" << keyframe_snapshot.rollback_count << ")"
+       << " idrReject=" << idr_reject_snapshot.cumulative
+       << "(win=" << idr_reject_snapshot.window_delta
+       << " last=" << idr_reject_snapshot.last_completed_window_delta
+       << " rollback=" << idr_reject_snapshot.rollback_count << ")"
+       << " unrec=" << unrec_snapshot.cumulative
+       << "(win=" << unrec_snapshot.window_delta
+       << " last=" << unrec_snapshot.last_completed_window_delta
+       << " rollback=" << unrec_snapshot.rollback_count << ")"
+       << " mftCong=" << mft_snapshot.cumulative
+       << "(win=" << mft_snapshot.window_delta
+       << " last=" << mft_snapshot.last_completed_window_delta
+       << " rollback=" << mft_snapshot.rollback_count << ")"
+       << " usbCong=" << usb_congestion_snapshot.cumulative
+       << "(win=" << usb_congestion_snapshot.window_delta
+       << " last=" << usb_congestion_snapshot.last_completed_window_delta
+       << " rollback=" << usb_congestion_snapshot.rollback_count << ")"
+       << " sendBackpressure=" << backpressure_snapshot.cumulative
+       << "(win=" << backpressure_snapshot.window_delta
+       << " last=" << backpressure_snapshot.last_completed_window_delta
+       << " rollback=" << backpressure_snapshot.rollback_count << ")"
+       << " targetBitrateKbps=" << lan.target_bitrate_kbps
+       << " lan-bytes[udp=" << lan.udp_bytes_sent
+       << " data=" << lan.udp_data_bytes_sent
+       << " fec=" << lan.udp_fec_bytes_sent
+       << " partial=" << lan.udp_partial_bytes_sent
+       << " tcp=" << st.tx_bytes
+       << " udpWin=" << udp_snapshot.window_delta
+       << " udpLast=" << udp_snapshot.last_completed_window_delta
+       << " tcpWin=" << tcp_snapshot.window_delta
+       << " tcpLast=" << tcp_snapshot.last_completed_window_delta
+       << " fecWin=" << fec_snapshot.window_delta
+       << " fecLast=" << fec_snapshot.last_completed_window_delta
+       << " fallbackFrames=" << lan.tcp_fallback_frames
+       << " failed=" << lan.udp_frames_failed << "]"
+       << " fallbackReasons[noBind=" << lan.fallback_no_bind_frames
+       << " config=" << lan.fallback_config_frames
+       << " frameTooLarge=" << lan.fallback_frame_too_large_frames
+       << " sessionGate=" << lan.fallback_session_gate_frames
+       << " streamMismatch=" << lan.fallback_stream_mismatch_frames
+       << " sendError=" << lan.fallback_send_error_frames << "]"
+       << " recovery[requests=" << recovery_snapshot.requests
+       << " peer=" << recovery_snapshot.peer_requests
+       << " congestion=" << recovery_snapshot.congestion_requests
+       << " client=" << recovery_snapshot.client_requests
+       << " completed=" << recovery_snapshot.completed
+       << " superseded=" << recovery_snapshot.superseded
+       << " pending=" << recovery_snapshot.pending
+       << " lastWaitMs="
+       << static_cast<double>(recovery_snapshot.last_wait_ns) / 1'000'000.0
+       << " maxWaitMs="
+       << static_cast<double>(recovery_snapshot.max_wait_ns) / 1'000'000.0
+       << " source=" << recovery_snapshot.last_source << "]";
     if (ch->capture != nullptr) {
       ss << " captured=" << ch->capture->received_frame_count()
          << " encoded=" << ch->capture->encoded_frame_count()
@@ -1413,6 +1507,24 @@ std::string HostController::build_diagnostic_locked() const {
          << (cap_jitter.empty() ? std::string{} : (cap_jitter + " "))
          << usb_buf << "\n";
     }
+  }
+  {
+    const auto last_disconnect =
+        last_disconnect_.valid ? last_disconnect_ : deskmate::platform::RecentDisconnect{};
+    ss << "- last-disconnect valid="
+       << (last_disconnect.valid ? "true" : "false")
+       << " reason=\"" << last_disconnect.reason
+       << "\" generation=" << last_disconnect.generation
+       << " linkId=" << last_disconnect.link_id
+       << " atUnixMs=" << last_disconnect.at_unix_ms << "\n";
+    const auto reconnect =
+        reconnect_timing_.attempts != 0 ? reconnect_timing_
+                                        : deskmate::platform::ReconnectTiming{};
+    ss << "- reconnect attempts=" << reconnect.attempts
+       << " completed=" << reconnect.completed
+       << " lastMs=" << reconnect.last_duration_ms
+       << " maxMs=" << reconnect.max_duration_ms
+       << " lastSource=\"" << reconnect.last_source << "\"\n";
   }
   ss << "\n--- 最近日志 ---\n";
   std::lock_guard llock(log_mutex_);

@@ -789,6 +789,104 @@ void test_low_priority_queue_is_bounded_and_does_not_inflate_video_bytes() {
   CHECK_EQ(scheduler.pending_low_priority_packets(), 0U);
 }
 
+void test_recovery_completion_preserves_source_and_queue_timestamp() {
+  using namespace deskmate::protocol;
+  ManualClock clock;
+  CaptureIo io;
+  HostSendScheduler scheduler(
+      io, clock, SendSchedulerConfig{.max_video_urbs = 2});
+
+  clock.advance_ns(1'000);
+  scheduler.request_idr_from_peer(7);
+  clock.advance_ns(2'000);
+  CHECK_EQ(scheduler.enqueue_video_frame(ScheduledVideoFrame{
+               .fragments = encoded_keyframe(1, {0x11, 0x22}),
+               .keyframe = true,
+           }),
+           SchedulerQueueStatus::Queued);
+  // Queueing an IDR is not completion; the first fragment must actually start
+  // writing before the wait is settled.
+  CHECK(!scheduler.last_recovery_completion().has_value());
+  clock.advance_ns(1'000);
+  scheduler.pump();
+  CHECK(scheduler.last_recovery_completion().has_value());
+  CHECK_EQ(scheduler.last_recovery_completion()->recovery_id, 7U);
+  CHECK_EQ(static_cast<int>(scheduler.last_recovery_completion()->reason),
+           static_cast<int>(IdrRequestReason::PeerRequest));
+  CHECK_EQ(scheduler.last_recovery_completion()->requested_at_ns, 1'000U);
+  CHECK_EQ(scheduler.last_recovery_completion()->completed_at_ns, 4'000U);
+
+  // A recovery request that marks an already queued keyframe must settle when
+  // that frame begins sending, not remain pending forever.
+  ManualClock queued_clock;
+  CaptureIo queued_io;
+  HostSendScheduler queued_scheduler(
+      queued_io, queued_clock,
+      SendSchedulerConfig{.max_video_urbs = 1});
+  CHECK_EQ(queued_scheduler.enqueue_video_frame(ScheduledVideoFrame{
+               .fragments = encoded_keyframe(2, {0x20, 0x21}),
+               .keyframe = true,
+           }),
+           SchedulerQueueStatus::Queued);
+  queued_clock.advance_ns(500);
+  queued_scheduler.request_idr_from_peer(9);
+  CHECK(!queued_scheduler.last_recovery_completion().has_value());
+  queued_clock.advance_ns(500);
+  queued_scheduler.pump();
+  CHECK(queued_scheduler.last_recovery_completion().has_value());
+  CHECK_EQ(queued_scheduler.last_recovery_completion()->recovery_id, 9U);
+  CHECK_EQ(queued_scheduler.last_recovery_completion()->requested_at_ns, 500U);
+  CHECK_EQ(queued_scheduler.last_recovery_completion()->completed_at_ns,
+           1'000U);
+
+  // A congestion request triggered by the oldest-frame age limit must retain
+  // its own reason and timestamp rather than being reported as a peer request.
+  HostSendScheduler congestion_scheduler(
+      io, clock,
+      SendSchedulerConfig{
+          .max_video_urbs = 1,
+          .max_pending_video_bytes = 1024,
+          .max_oldest_unsent_frame_age_ns = 50,
+          .recovery_retry_ns = 50,
+      });
+  io.remaining_writes = 0;
+  CHECK_EQ(congestion_scheduler.enqueue_video_frame(ScheduledVideoFrame{
+               .fragments = {{0x30}, {0x31}},
+               .keyframe = true,
+           }),
+           SchedulerQueueStatus::Queued);
+  clock.advance_ns(100);
+  congestion_scheduler.pump();
+  // The first fragment is active and the second remains queued long enough to
+  // trigger the oldest-unsent-frame congestion recovery path.
+  clock.advance_ns(100);
+  congestion_scheduler.pump();
+  CHECK(congestion_scheduler.idr_request().has_value());
+  CHECK_EQ(congestion_scheduler.idr_request()->recovery_id, 1U);
+  CHECK_EQ(static_cast<int>(congestion_scheduler.idr_request()->reason),
+           static_cast<int>(IdrRequestReason::Congestion));
+  const auto congestion_requested_at =
+      congestion_scheduler.idr_request()->requested_at_ns;
+  clock.advance_ns(200);
+  io.remaining_writes = std::numeric_limits<std::size_t>::max();
+  CHECK_EQ(congestion_scheduler.enqueue_video_frame(ScheduledVideoFrame{
+               .fragments = encoded_keyframe(3, {0x44}),
+               .keyframe = true,
+           }),
+           SchedulerQueueStatus::Queued);
+  CHECK(!congestion_scheduler.last_recovery_completion().has_value());
+  congestion_scheduler.pump();
+  CHECK(congestion_scheduler.last_recovery_completion().has_value());
+  CHECK_EQ(congestion_scheduler.last_recovery_completion()->recovery_id, 1U);
+  CHECK_EQ(
+      static_cast<int>(congestion_scheduler.last_recovery_completion()->reason),
+      static_cast<int>(IdrRequestReason::Congestion));
+  CHECK_EQ(congestion_scheduler.last_recovery_completion()->requested_at_ns,
+           congestion_requested_at);
+  CHECK_EQ(congestion_scheduler.last_recovery_completion()->completed_at_ns,
+           clock.now_ns());
+}
+
 struct TestCase {
   const char* name;
   void (*run)();
@@ -834,6 +932,8 @@ int main() {
        test_low_priority_never_preempts_and_yields_after_one_packet},
       {"low priority queue is bounded and does not inflate video bytes",
        test_low_priority_queue_is_bounded_and_does_not_inflate_video_bytes},
+      {"recovery completion preserves source and queue timestamp",
+       test_recovery_completion_preserves_source_and_queue_timestamp},
   };
   for (const auto& test : tests) {
     const int before = failures;

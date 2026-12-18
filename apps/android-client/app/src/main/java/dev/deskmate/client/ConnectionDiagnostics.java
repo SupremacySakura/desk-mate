@@ -48,6 +48,50 @@ final class ConnectionDiagnostics {
         String deviceModel = "Android";
         String defaultConnectMode = DefaultConnectModePolicy.MODE_STAY_HOME;
         String lastWorkMode = "";
+        double measuredBitrateKbps;
+        long targetBitrateKbps;
+        double clientReceiveWindowFps;
+        double clientSubmitWindowFps;
+        double clientRenderWindowFps;
+        long keyframeCount;
+        long keyframeWindow;
+        long mftCongestion;
+        long mftCongestionWindow;
+        long idrReject;
+        long idrRejectWindow;
+        long unrecoverable;
+        long unrecoverableWindow;
+        long udpBytesReceived;
+        long udpDataBytesReceived;
+        long udpFecBytesReceived;
+        long udpBytesWindow;
+        long udpDataBytesWindow;
+        long udpFecBytesWindow;
+        long tcpBytesReceived;
+        long tcpBytesSent;
+        long tcpBytesWindow;
+        long tcpFallbackFrames;
+        long tcpVideoFrames;
+        long recoveryRequests;
+        long recoveryPeerRequests;
+        long recoveryCongestionRequests;
+        long recoveryClientRequests;
+        long recoveryCompleted;
+        long recoverySuperseded;
+        long recoveryPending;
+        long recoveryLastWaitNs;
+        long recoveryMaxWaitNs;
+        String recoveryLastSource = "none";
+        boolean lastDisconnectValid;
+        String lastDisconnectReason = "";
+        long lastDisconnectGeneration;
+        long lastDisconnectLinkId;
+        long lastDisconnectAtUnixMs;
+        long reconnectAttempts;
+        long reconnectCompleted;
+        long reconnectLastDurationMs;
+        long reconnectMaxDurationMs;
+        String reconnectLastSource = "";
     }
 
     static final class Attribution {
@@ -226,7 +270,55 @@ final class ConnectionDiagnostics {
           .append(DefaultConnectModePolicy.diagnosticLastWorkModeLabel(s.lastWorkMode))
           .append("\n");
         sb.append("Failure: ").append(s.engineFailure.isEmpty() ? "none" : s.engineFailure).append("\n");
-        sb.append("Error: ").append(s.engineError.isEmpty() ? "none" : s.engineError);
+        sb.append("Error: ").append(s.engineError.isEmpty() ? "none" : s.engineError).append("\n");
+        sb.append("Bitrate: measured=")
+          .append(String.format(Locale.US, "%.1f", s.measuredBitrateKbps))
+          .append("kbps, targetCap=").append(s.targetBitrateKbps)
+          .append("kbps (client_max_cap; host ABR target unavailable)\n");
+        sb.append("Stages: receive=")
+          .append(String.format(Locale.US, "%.1f", s.clientReceiveWindowFps))
+          .append("fps, submit=")
+          .append(String.format(Locale.US, "%.1f", s.clientSubmitWindowFps))
+          .append("fps, render=")
+          .append(String.format(Locale.US, "%.1f", s.clientRenderWindowFps))
+          .append("fps\n");
+        sb.append("TransportBytes: udp=").append(s.udpBytesReceived)
+          .append(" (data=").append(s.udpDataBytesReceived)
+          .append(", fec=").append(s.udpFecBytesReceived)
+          .append("), tcpRx=").append(s.tcpBytesReceived)
+          .append(", tcpTx=").append(s.tcpBytesSent)
+          .append(", tcpFallback=").append(s.tcpFallbackFrames)
+          .append(", tcpVideo=").append(s.tcpVideoFrames)
+          .append("\n");
+        sb.append("Counters: kf=").append(s.keyframeCount)
+          .append("(win=").append(s.keyframeWindow).append(")")
+          .append(", mftCong=").append(s.mftCongestion)
+          .append("(win=").append(s.mftCongestionWindow)
+          .append(", n/a on Android)")
+          .append(", idrReject=").append(s.idrReject)
+          .append("(win=").append(s.idrRejectWindow).append(")")
+          .append(", unrec=").append(s.unrecoverable)
+          .append("(win=").append(s.unrecoverableWindow).append(")\n");
+        sb.append("Recovery: requests=").append(s.recoveryRequests)
+          .append(" peer=").append(s.recoveryPeerRequests)
+          .append(" congestion=").append(s.recoveryCongestionRequests)
+          .append(" client=").append(s.recoveryClientRequests)
+          .append(" completed=").append(s.recoveryCompleted)
+          .append(" superseded=").append(s.recoverySuperseded)
+          .append(" pending=").append(s.recoveryPending)
+          .append(" lastWaitNs=").append(s.recoveryLastWaitNs)
+          .append(" maxWaitNs=").append(s.recoveryMaxWaitNs)
+          .append(" lastSource=").append(s.recoveryLastSource).append("\n");
+        sb.append("Disconnect: valid=").append(s.lastDisconnectValid)
+          .append(" reason=").append(s.lastDisconnectReason.isEmpty() ? "none" : s.lastDisconnectReason)
+          .append(" generation=").append(s.lastDisconnectGeneration)
+          .append(" linkId=").append(s.lastDisconnectLinkId)
+          .append(" atUnixMs=").append(s.lastDisconnectAtUnixMs).append("\n");
+        sb.append("Reconnect: attempts=").append(s.reconnectAttempts)
+          .append(" completed=").append(s.reconnectCompleted)
+          .append(" lastMs=").append(s.reconnectLastDurationMs)
+          .append(" maxMs=").append(s.reconnectMaxDurationMs)
+          .append(" lastSource=").append(s.reconnectLastSource.isEmpty() ? "none" : s.reconnectLastSource);
         return sb.toString();
     }
 }

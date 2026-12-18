@@ -1036,11 +1036,16 @@ LanUdpVideoSender::handle_video_config(
       deskmate::protocol::kLanMinShardPayload,
       deskmate::protocol::kLanMaxShardPayload);
 
-  fec_mode_ = request.fec_mode;
-  key_epoch_ = request.key_epoch;
   if (request.video_stream_id != 0) {
+    if (video_stream_id_ != 0 &&
+        (video_stream_id_ != request.video_stream_id ||
+         key_epoch_ != request.key_epoch)) {
+      reset_stream_metrics_locked();
+    }
     video_stream_id_ = request.video_stream_id;
   }
+  fec_mode_ = request.fec_mode;
+  key_epoch_ = request.key_epoch;
   fragmenter_.set_max_shard_payload(shard_payload);
   fragmenter_.update_stream(video_stream_id_, key_epoch_);
 
@@ -1136,11 +1141,18 @@ LanVideoSendOutcome LanUdpVideoSender::try_send_session_frame(
   const auto& stream = session.active_video_stream();
   if (session.state() != deskmate::protocol::SessionState::Streaming ||
       !stream || session.pending_idr_request() || session.pending_video_bytes() != 0) {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      ++metrics_.fallback_session_gate_frames;
+      ++metrics_.fallback_attempts;
+    }
     return LanVideoSendOutcome::FallbackToTcp;
   }
   {
     std::lock_guard<std::mutex> lock(mutex_);
     if (stream->video_stream_id != video_stream_id_) {
+      ++metrics_.fallback_stream_mismatch_frames;
+      ++metrics_.fallback_attempts;
       return LanVideoSendOutcome::FallbackToTcp;
     }
   }
@@ -1155,6 +1167,7 @@ LanVideoSendOutcome LanUdpVideoSender::send_video_frame(
   std::string peer_ip;
   std::uint16_t peer_port = 0;
   bool allow_loopback = false;
+  std::size_t data_shards = 0;
 
   {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -1165,9 +1178,18 @@ LanVideoSendOutcome LanUdpVideoSender::send_video_frame(
       metrics_.fallback_tcp = true;
     }
 
-    if (!udp_.is_open() || !udp_bound_ || fallback_tcp_ ||
-        annex_b_frame.size() > fragmenter_.max_udp_frame_bytes()) {
-      ++metrics_.tcp_fallback_frames;
+    if (!udp_.is_open() || !udp_bound_ || fallback_tcp_) {
+      if (fallback_tcp_) {
+        ++metrics_.fallback_config_frames;
+      } else {
+        ++metrics_.fallback_no_bind_frames;
+      }
+      ++metrics_.fallback_attempts;
+      return LanVideoSendOutcome::FallbackToTcp;
+    }
+    if (annex_b_frame.size() > fragmenter_.max_udp_frame_bytes()) {
+      ++metrics_.fallback_attempts;
+      ++metrics_.fallback_frame_too_large_frames;
       return LanVideoSendOutcome::FallbackToTcp;
     }
 
@@ -1175,11 +1197,14 @@ LanVideoSendOutcome LanUdpVideoSender::send_video_frame(
         annex_b_frame, ++frame_seq_, timestamp_us, is_keyframe, is_recovery_idr,
         metrics_.loss_ppm, fec_mode_);
     if (frag.status != deskmate::lan::LanFragmentStatus::Ok) {
+      ++metrics_.fallback_attempts;
+      ++metrics_.fallback_send_error_frames;
       return LanVideoSendOutcome::Error;
     }
 
     datagrams = std::move(frag.datagrams);
     pacing_us = frag.pacing_interval_us;
+    data_shards = frag.data_shards;
     peer_ip = bound_peer_ip_;
     peer_port = bound_peer_port_;
     allow_loopback = allow_loopback_;
@@ -1190,14 +1215,46 @@ LanVideoSendOutcome LanUdpVideoSender::send_video_frame(
       pacing_us > 0;
   const std::uint32_t clamped_pacing_us = std::min<std::uint32_t>(pacing_us, 250U);
 
+  std::uint64_t sent_bytes = 0;
+  std::uint64_t sent_data_bytes = 0;
+  std::uint64_t sent_fec_bytes = 0;
+  std::uint64_t sent_datagrams = 0;
   for (std::size_t i = 0; i < datagrams.size(); ++i) {
     const auto res = udp_.send_to(datagrams[i], peer_ip, peer_port,
                                   allow_loopback);
-    if (res.status == deskmate::protocol::IoStatus::Error ||
-        res.status == deskmate::protocol::IoStatus::Closed) {
+    if (res.status != deskmate::protocol::IoStatus::Ok ||
+        res.bytes != datagrams[i].size()) {
       std::lock_guard<std::mutex> lock(mutex_);
-      ++metrics_.tcp_fallback_frames;
+      // A partially written frame is reported separately and is not promoted
+      // to a successful UDP frame. Keep its real on-wire bytes visible without
+      // conflating them with a complete frame or with TCP fallback bytes.
+      const std::uint64_t partial_this_datagram =
+          res.status == deskmate::protocol::IoStatus::Ok
+              ? std::min<std::uint64_t>(res.bytes, datagrams[i].size())
+              : 0U;
+      metrics_.udp_partial_bytes_sent += partial_this_datagram;
+      metrics_.udp_bytes_sent += sent_bytes + partial_this_datagram;
+      metrics_.udp_datagrams_sent += sent_datagrams;
+      metrics_.udp_data_bytes_sent += sent_data_bytes;
+      metrics_.udp_fec_bytes_sent += sent_fec_bytes;
+      if (partial_this_datagram != 0) {
+        if (i < data_shards) {
+          metrics_.udp_data_bytes_sent += partial_this_datagram;
+        } else {
+          metrics_.udp_fec_bytes_sent += partial_this_datagram;
+        }
+      }
+      ++metrics_.udp_frames_failed;
+      ++metrics_.fallback_attempts;
+      ++metrics_.fallback_send_error_frames;
       return LanVideoSendOutcome::FallbackToTcp;
+    }
+    sent_bytes += res.bytes;
+    ++sent_datagrams;
+    if (i < data_shards) {
+      sent_data_bytes += res.bytes;
+    } else {
+      sent_fec_bytes += res.bytes;
     }
     if (should_pace && i + 1 < datagrams.size()) {
       std::this_thread::sleep_for(std::chrono::microseconds(clamped_pacing_us));
@@ -1205,8 +1262,36 @@ LanVideoSendOutcome LanUdpVideoSender::send_video_frame(
   }
 
   std::lock_guard<std::mutex> lock(mutex_);
+  metrics_.udp_bytes_sent += sent_bytes;
+  metrics_.udp_datagrams_sent += sent_datagrams;
+  metrics_.udp_data_bytes_sent += sent_data_bytes;
+  metrics_.udp_fec_bytes_sent += sent_fec_bytes;
   ++metrics_.udp_frames_sent;
   return LanVideoSendOutcome::UdpSent;
+}
+
+void LanUdpVideoSender::record_tcp_fallback_sent(bool sent) noexcept {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (sent) {
+    ++metrics_.fallback_tcp_sent_frames;
+  }
+  if (metrics_.fallback_attempts > metrics_.fallback_resolved_attempts) {
+    ++metrics_.fallback_resolved_attempts;
+  }
+  metrics_.tcp_fallback_frames = metrics_.fallback_tcp_sent_frames;
+}
+
+void LanUdpVideoSender::reset_stream_metrics() noexcept {
+  std::lock_guard<std::mutex> lock(mutex_);
+  reset_stream_metrics_locked();
+}
+
+void LanUdpVideoSender::reset_stream_metrics_locked() noexcept {
+  metrics_ = LanLinkMetrics{};
+  metrics_.udp_bound = udp_bound_;
+  metrics_.fallback_tcp = fallback_tcp_;
+  metrics_.target_bitrate_kbps = abr_.target_bitrate_kbps();
+  frame_seq_ = 0;
 }
 
 bool LanUdpVideoSender::is_udp_bound() const noexcept {

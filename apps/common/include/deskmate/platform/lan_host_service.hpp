@@ -222,6 +222,26 @@ struct LanLinkMetrics {
   bool fallback_tcp{false};
   std::uint64_t udp_frames_sent{0};
   std::uint64_t tcp_fallback_frames{0};
+  // Bytes returned by successful UDP sends. udp_bytes_sent always equals
+  // udp_data_bytes_sent + udp_fec_bytes_sent, including completed shards from
+  // a frame that later failed and fell back to TCP.
+  std::uint64_t udp_bytes_sent{0};
+  std::uint64_t udp_data_bytes_sent{0};
+  std::uint64_t udp_fec_bytes_sent{0};
+  std::uint64_t udp_datagrams_sent{0};
+  std::uint64_t udp_frames_failed{0};
+  // Bytes from the final datagram when send returned Ok with a short write.
+  // Those bytes are already included in udp_bytes_sent and the data/FEC split.
+  std::uint64_t udp_partial_bytes_sent{0};
+  std::uint64_t fallback_no_bind_frames{0};
+  std::uint64_t fallback_config_frames{0};
+  std::uint64_t fallback_frame_too_large_frames{0};
+  std::uint64_t fallback_session_gate_frames{0};
+  std::uint64_t fallback_stream_mismatch_frames{0};
+  std::uint64_t fallback_send_error_frames{0};
+  std::uint64_t fallback_attempts{0};
+  std::uint64_t fallback_tcp_sent_frames{0};
+  std::uint64_t fallback_resolved_attempts{0};
 };
 
 // Per-session UDP/RS-FEC video sender with DMBD bind authentication, >240KB
@@ -285,6 +305,8 @@ class LanUdpVideoSender {
   [[nodiscard]] bool is_udp_bound() const noexcept;
   [[nodiscard]] bool is_fallback_tcp() const noexcept;
   [[nodiscard]] LanLinkMetrics metrics() const noexcept;
+  void reset_stream_metrics() noexcept;
+  void record_tcp_fallback_sent(bool sent) noexcept;
 
  private:
   mutable std::mutex mutex_;
@@ -296,6 +318,7 @@ class LanUdpVideoSender {
   deskmate::lan::LanVideoFragmenter fragmenter_;
   deskmate::lan::LanAbrController abr_;
   const std::uint32_t configured_max_bitrate_kbps_;
+  void reset_stream_metrics_locked() noexcept;
 
   deskmate::protocol::LanFecMode fec_mode_{
       deskmate::protocol::LanFecMode::Auto};

@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <deque>
 #include <optional>
+#include <unordered_map>
 #include <vector>
 
 namespace deskmate::protocol {
@@ -45,6 +46,13 @@ struct SchedulerIdrRequest {
   std::uint32_t recovery_id{};
   IdrRequestReason reason{IdrRequestReason::Congestion};
   std::uint64_t requested_at_ns{};
+};
+
+struct SchedulerRecoveryCompletion {
+  std::uint32_t recovery_id{};
+  IdrRequestReason reason{IdrRequestReason::Congestion};
+  std::uint64_t requested_at_ns{};
+  std::uint64_t completed_at_ns{};
 };
 
 struct ScheduledVideoFrame {
@@ -100,6 +108,10 @@ class HostSendScheduler {
   [[nodiscard]] const std::optional<SchedulerIdrRequest>& idr_request() const {
     return idr_request_;
   }
+  [[nodiscard]] const std::optional<SchedulerRecoveryCompletion>&
+  last_recovery_completion() const noexcept {
+    return last_recovery_completion_;
+  }
 
  private:
   struct VideoFrame {
@@ -120,7 +132,13 @@ class HostSendScheduler {
   void mark_queued_recovery_keyframe();
   void check_oldest_unsent_frame_age();
   void request_recovery(IdrRequestReason reason);
+  void record_recovery_started(std::uint32_t recovery_id);
   void write_active();
+
+  struct PendingRecovery {
+    IdrRequestReason reason{IdrRequestReason::Congestion};
+    std::uint64_t requested_at_ns{};
+  };
 
   ByteIo& io_;
   MonotonicClock& clock_;
@@ -134,6 +152,9 @@ class HostSendScheduler {
   std::optional<std::uint32_t> active_recovery_id_;
   std::size_t active_offset_{};
   std::optional<SchedulerIdrRequest> idr_request_;
+  std::unordered_map<std::uint32_t, PendingRecovery>
+      pending_recovery_completions_;
+  std::optional<SchedulerRecoveryCompletion> last_recovery_completion_;
   std::uint32_t last_recovery_id_{};
   std::vector<std::uint32_t> started_video_streams_;
   bool stopping_{};

@@ -30,6 +30,8 @@ struct CaptureStatsSnapshot {
     let idlePacedFrames: Int
     let encodedFrames: Int
     let keyframeCount: Int
+    let windowKeyframes: Int
+    let lastCompletedWindowKeyframes: Int
     let encoderDroppedFrames: Int
     let skippedStatusFrames: Int
     let windowFps: Double
@@ -81,6 +83,9 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
     private var lastWindowMinGapMs: Double = 0
     private var lastWindowAvgGapMs: Double = 0
     private var lastWindowMaxGapMs: Double = 0
+    private var keyframeWindowStartUptime: Double = 0
+    private var keyframeWindowBaseline: Int = 0
+    private var keyframeLastCompletedWindow: Int = 0
     private var runtimeFailure: String?
 
     private let keyframeRequestIDProvider: (() -> UInt32)?
@@ -213,14 +218,29 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     func statsSnapshot() -> CaptureStatsSnapshot {
-        let (received, idlePaced, skipped, wFps, wMin, wAvg, wMax, activeEncoder, colorConfig) = locked {
+        let (received, idlePaced, skipped, wFps, wMin, wAvg, wMax, activeEncoder, colorConfig, windowKeyframes, lastCompletedKeyframeWindow) = locked {
             let fps = lastWindowFps > 0 ? lastWindowFps : (
                 windowStartUptime > 0 ? Double(windowFrames) / max(0.001, ProcessInfo.processInfo.systemUptime - windowStartUptime) : 0
             )
             let minMs = lastWindowAvgGapMs > 0 ? lastWindowMinGapMs : (windowGapCount > 0 ? windowGapMinMs : 0)
             let avgMs = lastWindowAvgGapMs > 0 ? lastWindowAvgGapMs : (windowGapCount > 0 ? windowGapSumMs / Double(windowGapCount) : 0)
             let maxMs = lastWindowAvgGapMs > 0 ? lastWindowMaxGapMs : (windowGapCount > 0 ? windowGapMaxMs : 0)
-            return (framesReceived, idlePacedFrames, framesSkippedStatus, fps, minMs, avgMs, maxMs, encoder, resolvedColorConfig)
+            let currentKeyframes = encoder?.keyframeCount ?? 0
+            let now = ProcessInfo.processInfo.systemUptime
+            if keyframeWindowStartUptime == 0 || currentKeyframes < keyframeWindowBaseline {
+                keyframeLastCompletedWindow = 0
+                keyframeWindowStartUptime = now
+                keyframeWindowBaseline = currentKeyframes
+            } else if now - keyframeWindowStartUptime >= 5.0 {
+                keyframeLastCompletedWindow = max(
+                    0, currentKeyframes - keyframeWindowBaseline)
+                let elapsedWindows = max(
+                    1, Int((now - keyframeWindowStartUptime) / 5.0))
+                keyframeWindowStartUptime += Double(elapsedWindows) * 5.0
+                keyframeWindowBaseline = currentKeyframes
+            }
+            let windowKeyframes = max(0, currentKeyframes - keyframeWindowBaseline)
+            return (framesReceived, idlePacedFrames, framesSkippedStatus, fps, minMs, avgMs, maxMs, encoder, resolvedColorConfig, windowKeyframes, keyframeLastCompletedWindow)
         }
         return CaptureStatsSnapshot(
             targetFrameRate: frameRate,
@@ -228,6 +248,8 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
             idlePacedFrames: idlePaced,
             encodedFrames: activeEncoder?.encodedFrameCount ?? 0,
             keyframeCount: activeEncoder?.keyframeCount ?? 0,
+            windowKeyframes: windowKeyframes,
+            lastCompletedWindowKeyframes: lastCompletedKeyframeWindow,
             encoderDroppedFrames: activeEncoder?.droppedFrameCount ?? 0,
             skippedStatusFrames: skipped,
             windowFps: wFps,

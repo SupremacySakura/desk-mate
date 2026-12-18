@@ -94,6 +94,67 @@ public final class ConnectionDiagnosticsTest {
                 "summary contains Failure field");
         }
 
+        // 7. Diagnostic summary keeps target cap and measured bitrate separate.
+        {
+            ConnectionDiagnostics.Signals s = new ConnectionDiagnostics.Signals();
+            s.linkState = "connected";
+            s.sessionStage = "streaming";
+            s.frameReady = true;
+            s.measuredBitrateKbps = 18450.0;
+            s.targetBitrateKbps = 25000L;
+            s.clientReceiveWindowFps = 59.5;
+            s.clientSubmitWindowFps = 58.0;
+            s.clientRenderWindowFps = 57.5;
+            s.udpBytesReceived = 123456L;
+            s.udpDataBytesReceived = 120000L;
+            s.udpFecBytesReceived = 3456L;
+            s.tcpBytesReceived = 4000L;
+            s.tcpBytesSent = 900L;
+            s.tcpFallbackFrames = 2L;
+            s.keyframeCount = 7L;
+            s.keyframeWindow = 2L;
+            s.idrReject = 1L;
+            s.idrRejectWindow = 1L;
+            s.unrecoverable = 3L;
+            s.unrecoverableWindow = 1L;
+            s.recoveryRequests = 4L;
+            s.recoveryPeerRequests = 1L;
+            s.recoveryCongestionRequests = 2L;
+            s.recoveryClientRequests = 1L;
+            s.recoveryCompleted = 3L;
+            s.recoveryPending = 1L;
+            s.recoveryLastWaitNs = 42000000L;
+            s.recoveryMaxWaitNs = 88000000L;
+            s.recoveryLastSource = "congestion";
+            s.lastDisconnectValid = true;
+            s.lastDisconnectReason = "io_error";
+            s.lastDisconnectGeneration = 2L;
+            s.reconnectAttempts = 3L;
+            s.reconnectCompleted = 2L;
+            s.reconnectLastDurationMs = 740L;
+            s.reconnectMaxDurationMs = 910L;
+            s.reconnectLastSource = "usb_user";
+            ConnectionDiagnostics.Attribution a =
+                ConnectionDiagnostics.classify(s);
+            check(a.kind == ConnectionDiagnostics.FaultKind.NONE,
+                "streaming diagnostic sample should have no fault");
+            final String summary = ConnectionDiagnostics.buildDiagnosticSummary(s, a);
+            check(summary.contains("measured=18450.0kbps, targetCap=25000kbps"),
+                "summary separates measured bitrate from client target cap");
+            check(summary.contains("receive=59.5fps, submit=58.0fps, render=57.5fps"),
+                "summary includes three client stages");
+            check(summary.contains("udp=123456 (data=120000, fec=3456)"),
+                "summary includes real UDP/FEC bytes");
+            check(summary.contains("mftCong=0(win=0, n/a on Android)"),
+                "summary marks MFT congestion as not applicable");
+            check(summary.contains("Recovery: requests=4 peer=1 congestion=2 client=1"),
+                "summary includes recovery request sources");
+            check(summary.contains("Disconnect: valid=true reason=io_error"),
+                "summary includes recent disconnect");
+            check(summary.contains("Reconnect: attempts=3 completed=2 lastMs=740 maxMs=910"),
+                "summary includes reconnect timing");
+        }
+
         if (failures != 0) {
             System.exit(1);
         }
