@@ -101,6 +101,10 @@ public:
         return attached_window_.load(std::memory_order_acquire);
     }
     [[nodiscard]] bool consume_keyframe_request();
+    void sync_idr_throttle_anchor(std::int64_t anchor_ns);
+    [[nodiscard]] bool has_pending_keyframe_request(
+        std::int64_t now_ns, std::int64_t external_last_idr_ns = 0) const;
+    void complete_keyframe_request(std::int64_t now_ns, IdrRequestResult result);
     [[nodiscard]] bool consume_recovery_request()
     {
         return needs_recovery_.exchange(false, std::memory_order_acq_rel);

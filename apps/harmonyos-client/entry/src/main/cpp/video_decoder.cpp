@@ -590,6 +590,33 @@ bool VideoDecoder::consume_keyframe_request()
     return requested;
 }
 
+void VideoDecoder::sync_idr_throttle_anchor(std::int64_t anchor_ns)
+{
+    std::lock_guard lock(mutex_);
+    recovery_policy_.SyncThrottleAnchor(anchor_ns);
+    const VideoQueueRecoveryStats policy_stats = recovery_policy_.stats();
+    stats_.waiting_for_keyframe = policy_stats.waiting_for_keyframe;
+    stats_.deferred_idr_pending = policy_stats.deferred_idr_pending;
+}
+
+bool VideoDecoder::has_pending_keyframe_request(
+    std::int64_t now_ns, std::int64_t external_last_idr_ns) const
+{
+    std::lock_guard lock(mutex_);
+    return recovery_policy_.HasPendingKeyframeRequest(now_ns,
+                                                      external_last_idr_ns);
+}
+
+void VideoDecoder::complete_keyframe_request(std::int64_t now_ns,
+                                             IdrRequestResult result)
+{
+    std::lock_guard lock(mutex_);
+    recovery_policy_.CompleteKeyframeRequest(now_ns, result);
+    const VideoQueueRecoveryStats policy_stats = recovery_policy_.stats();
+    stats_.waiting_for_keyframe = policy_stats.waiting_for_keyframe;
+    stats_.deferred_idr_pending = policy_stats.deferred_idr_pending;
+}
+
 bool VideoDecoder::PushOne(const PendingFrame &frame, std::uint32_t index,
                            OH_AVBuffer *buffer)
 {

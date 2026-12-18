@@ -130,7 +130,8 @@ build "$BUILD/harmonyos-mic-lifecycle-tests" \
 
 build "$BUILD/harmonyos-lan-video-recovery-tests" \
   -I"$ROOT/apps/harmonyos-client/entry/src/main/cpp" \
-  "$ROOT/apps/harmonyos-client/tests/lan_video_recovery_test.cpp"
+  "$ROOT/apps/harmonyos-client/tests/lan_video_recovery_test.cpp" \
+  "${CORE_SOURCES[@]}"
 
 build "$BUILD/android-qr-decoder-tests" \
   -I"$ROOT/apps/android-client/app/src/main/cpp" \
@@ -149,6 +150,8 @@ bash "$ROOT/apps/common/tests/run_android_io_test.sh"
 "$BUILD/lan-client-server-e2e-tests"
 "$BUILD/harmonyos-mic-lifecycle-tests"
 "$BUILD/harmonyos-lan-video-recovery-tests"
+echo "==> HarmonyOS real ArkTS DisplayRecoveryWatchdog.ets tests"
+python3 "$ROOT/apps/harmonyos-client/tests/run_display_recovery_watchdog_arkts_test.py"
 "$BUILD/android-qr-decoder-tests"
 
 echo "all platform test suites passed"

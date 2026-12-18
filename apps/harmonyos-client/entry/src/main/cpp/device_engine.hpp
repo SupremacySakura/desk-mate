@@ -123,6 +123,7 @@ private:
     bool EnsureDecoder();
     void ApplyPendingSurface();
     void RecoverDecoder(const char *reason);
+    IdrRequestResult RequestLanIdrIfAllowed(std::int64_t now_ns, const char *source);
     void TriggerRuntimeMain10Fallback(const char *reason);
     void DrainVideo();
     void DrainAudio();
@@ -256,6 +257,8 @@ private:
     std::uint32_t lan_bitrate_kbps_ = 0;
     std::string lan_error_;
     LanStallRecoveryWatchdog lan_stall_watchdog_{};
+    LanVideoRecoveryCoordinator lan_recovery_coordinator_{};
+    std::uint64_t lan_last_rendered_seen_ = 0;
     mutable std::mutex lan_session_mutex_;
     platform::LanClientSession *active_lan_session_ = nullptr;
 };
