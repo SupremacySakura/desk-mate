@@ -2,7 +2,7 @@ import AppKit
 import CoreGraphics
 import Foundation
 
-// Stub DisplayInventory required by InputInjector.swift
+// Stub DisplayInventory required by LiveTouchInputSink.swift
 enum DisplayInventory {
     static func onlineDisplayIDs() -> [UInt32] { [] }
 }
