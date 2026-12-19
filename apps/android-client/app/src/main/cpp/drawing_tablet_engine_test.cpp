@@ -190,6 +190,21 @@ void test_pen_queue_overflow_accounting() {
   CHECK(snap.input_events == 0ULL);
 }
 
+void test_diagnostic_bitrate_separation_and_reset() {
+  deskmate::android::ClientEngine engine;
+  engine.set_stream_quality(0, 25);
+  auto snap = engine.snapshot();
+  CHECK(snap.target_bitrate_kbps == 25000ULL);
+  CHECK(snap.target_bitrate_source == "client_max_cap");
+  CHECK(snap.measured_bitrate_kbps == 0.0);
+  CHECK(snap.mft_congestion == 0ULL);
+  CHECK(snap.mft_congestion_window == 0ULL);
+
+  engine.set_stream_quality(0, 0);
+  snap = engine.snapshot();
+  CHECK(snap.target_bitrate_kbps == 0ULL);
+}
+
 void test_live_engine_drawing_tablet_and_pen_flow() {
   int sv[2]{-1, -1};
   CHECK(::socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
@@ -257,6 +272,13 @@ void test_live_engine_drawing_tablet_and_pen_flow() {
   CHECK((initial_snap.input_capabilities &
          deskmate::protocol::kInputCapCanvasNativeTouch) != 0U);
   CHECK(initial_snap.host_os == "macos");
+  CHECK(initial_snap.session_generation > 0ULL);
+  CHECK(initial_snap.client_receive_frames >= 1ULL);
+  CHECK(initial_snap.client_submit_frames >= 1ULL);
+  CHECK(initial_snap.client_render_frames >= 1ULL);
+  CHECK(initial_snap.recovery_requests == 0ULL);
+  CHECK(initial_snap.recovery_completed == 0ULL);
+  CHECK(!initial_snap.last_disconnect_valid);
 
   // Verify ClientEngine touch_snapshot canvas_touch flag passthrough & legacy omission.
   engine.set_viewport(1200, 800);
@@ -623,6 +645,7 @@ void test_live_engine_mic_uplink_generation_gate() {
 int main() {
   test_work_mode_validation();
   test_pen_queue_overflow_accounting();
+  test_diagnostic_bitrate_separation_and_reset();
   test_live_engine_drawing_tablet_and_pen_flow();
   test_live_engine_mic_uplink_generation_gate();
   if (failures != 0) {

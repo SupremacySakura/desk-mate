@@ -586,6 +586,22 @@ struct HostSession::Impl final : EndpointCore {
       const {
     return scheduler_.idr_request();
   }
+  [[nodiscard]] const std::optional<SchedulerRecoveryCompletion>&
+  last_recovery_completion() const {
+    return scheduler_.last_recovery_completion();
+  }
+  [[nodiscard]] SchedulerRecoveryStats recovery_stats() const {
+    return scheduler_.recovery_stats();
+  }
+  [[nodiscard]] SchedulerOutputStats output_stats() const {
+    return scheduler_.output_stats();
+  }
+  [[nodiscard]] std::size_t pending_recovery_count() const {
+    return scheduler_.pending_recovery_count();
+  }
+  [[nodiscard]] std::vector<SchedulerRecoveryRecord> recovery_records() const {
+    return scheduler_.recovery_records();
+  }
 
   [[nodiscard]] bool has_pending_output() const { return !scheduler_.idle(); }
 
@@ -1000,7 +1016,7 @@ struct HostSession::Impl final : EndpointCore {
       scheduler_.discard_unstarted_video_frames();
       const std::uint32_t resume_recovery_id =
           0x80000000U | ((++resume_idr_counter_) & 0x7FFFFFFFU);
-      scheduler_.request_idr_from_peer(resume_recovery_id);
+      scheduler_.request_idr_local_mode_recovery(resume_recovery_id);
       set_capture_intent(!screen_recording_revoked_ && !display_error_);
     }
   }
@@ -1610,6 +1626,22 @@ ClientPlatform HostSession::peer_platform() const {
 const std::optional<SchedulerIdrRequest>& HostSession::pending_idr_request()
     const {
   return impl_->pending_idr_request();
+}
+const std::optional<SchedulerRecoveryCompletion>&
+HostSession::last_recovery_completion() const {
+  return impl_->last_recovery_completion();
+}
+SchedulerRecoveryStats HostSession::recovery_stats() const {
+  return impl_->recovery_stats();
+}
+SchedulerOutputStats HostSession::output_stats() const {
+  return impl_->output_stats();
+}
+std::size_t HostSession::pending_recovery_count() const {
+  return impl_->pending_recovery_count();
+}
+std::vector<SchedulerRecoveryRecord> HostSession::recovery_records() const {
+  return impl_->recovery_records();
 }
 bool HostSession::has_pending_output() const {
   return impl_->has_pending_output();

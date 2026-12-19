@@ -132,6 +132,10 @@ struct LanTransportStats {
   std::uint64_t expected_shards{0};
   std::uint64_t duplicate_shards{0};
   std::uint64_t rejected_shards{0};
+  std::uint64_t accepted_datagrams{0};
+  std::uint64_t accepted_bytes{0};
+  std::uint64_t accepted_data_bytes{0};
+  std::uint64_t accepted_fec_bytes{0};
   std::uint64_t completed_frames{0};
   std::uint64_t fast_path_frames{0};
   std::uint64_t fec_recovered_frames{0};

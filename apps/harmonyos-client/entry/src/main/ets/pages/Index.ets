@@ -32,6 +32,7 @@ import {
 import {
   buildClientDiagnosticSummary,
   classifyClientConnectionFault,
+  ClientPerformanceSignals,
   ClientDiagnosticSignals,
   ClientFaultAttribution
 } from '../deskmate/ConnectionDiagnostics';
@@ -64,6 +65,7 @@ import {
   DEFAULT_TRACKPAD_SCROLL_SPEED,
   DEFAULT_TRACKPAD_SPEED,
   DiagnosticRow,
+  EnginePerformance,
   EngineSnapshot,
   findWorkModeById,
   HostDeviceItem,
@@ -3152,6 +3154,7 @@ struct Index {
     const parsed: EngineSnapshot | undefined = this.parseEngine();
     const nowMs: number = Date.now();
     const hostIdentity: ResolvedUsbHostIdentity = this.activeHostIdentity();
+    const performance: ClientPerformanceSignals | undefined = this.buildPerformanceSignals(parsed?.performance);
     return {
       linkState: this.link.state,
       linkMessage: this.link.message,
@@ -3179,7 +3182,84 @@ struct Index {
       defaultConnectMode: this.defaultConnectMode,
       lastWorkMode: this.lastWorkMode,
       appVersionName: this.appVersionName,
-      deviceModel: deviceInfo.marketName || deviceInfo.productModel || 'HarmonyOS'
+      deviceModel: deviceInfo.marketName || deviceInfo.productModel || 'HarmonyOS',
+      performance: performance
+    };
+  }
+
+  private buildPerformanceSignals(performance: EnginePerformance | undefined): ClientPerformanceSignals | undefined {
+    if (performance === undefined) {
+      return undefined;
+    }
+    return {
+      streamId: performance.streamId,
+      generation: performance.generation,
+      captureFps: performance.capture?.windowFps,
+      encodeFps: performance.encode?.windowFps,
+      hostSendFps: performance.hostSend?.windowFps,
+      clientReceiveFps: performance.clientReceive?.windowFps,
+      clientSubmitFps: performance.clientSubmit?.windowFps,
+      clientRenderFps: performance.clientRender?.windowFps,
+      kfCumulative: performance.kf?.cumulative,
+      kfWindow: performance.kf?.window,
+      kfLastCompletedWindow: performance.kf?.lastCompletedWindow,
+      mftCongCumulative: performance.mftCong?.cumulative,
+      mftCongWindow: performance.mftCong?.window,
+      mftCongLastCompletedWindow: performance.mftCong?.lastCompletedWindow,
+      mftCongApplicable: performance.mftCongApplicable,
+      idrRejectCumulative: performance.idrReject?.cumulative,
+      idrRejectWindow: performance.idrReject?.window,
+      idrRejectLastCompletedWindow: performance.idrReject?.lastCompletedWindow,
+      unrecCumulative: performance.unrec?.cumulative,
+      unrecWindow: performance.unrec?.window,
+      unrecLastCompletedWindow: performance.unrec?.lastCompletedWindow,
+      udpBytes: performance.udpBytes,
+      udpDataBytes: performance.udpDataBytes,
+      udpFecBytes: performance.udpFecBytes,
+      udpBytesWindow: performance.udpBytesWindow,
+      udpDataBytesWindow: performance.udpDataBytesWindow,
+      udpFecBytesWindow: performance.udpFecBytesWindow,
+      udpDatagramsReceived: performance.udpDatagramsReceived,
+      udpDatagramsAccepted: performance.udpDatagramsAccepted,
+      tcpVideoBytes: performance.tcpVideoBytes,
+      tcpVideoBytesWindow: performance.tcpVideoBytesWindow,
+      tcpTotalBytes: performance.tcpTotalBytes,
+      tcpTotalBytesWindow: performance.tcpTotalBytesWindow,
+      tcpFallbackFrames: performance.tcpFallbackFrames,
+      tcpFallbackFramesWindow: performance.tcpFallbackFramesWindow,
+      configuredMaxBitrateKbps: performance.configuredMaxBitrateKbps,
+      targetBitrateKbps: performance.targetBitrateKbps,
+      targetBitrateSource: performance.targetBitrateSource,
+      measuredRxBitrateKbps: performance.measuredRxBitrateKbps,
+      lanBitrateKbps: performance.lanBitrateKbps,
+      decoderQueueOverflow: performance.decoderQueueOverflow,
+      decoderKeyframeSuperseded: performance.decoderKeyframeSuperseded,
+      decoderIdrWaitRejects: performance.decoderIdrWaitRejects,
+      recoveryRequests: performance.recovery?.requests,
+      recoveryPeerRequests: performance.recovery?.peerRequests,
+      recoveryCongestionRequests: performance.recovery?.congestionRequests,
+      recoveryClientRequests: performance.recovery?.clientRequests,
+      recoveryCompleted: performance.recovery?.completed,
+      recoverySuperseded: performance.recovery?.superseded,
+      recoveryPending: performance.recovery?.pending,
+      recoveryLastWaitMs: performance.recovery?.lastWaitNs !== undefined
+        ? performance.recovery.lastWaitNs / 1_000_000
+        : undefined,
+      recoveryMaxWaitMs: performance.recovery?.maxWaitNs !== undefined
+        ? performance.recovery.maxWaitNs / 1_000_000
+        : undefined,
+      recoveryEpoch: performance.recovery?.epoch,
+      recoveryLastSource: performance.recovery?.lastSource,
+      lastDisconnectValid: performance.lastDisconnect?.valid,
+      lastDisconnectReason: performance.lastDisconnect?.reason,
+      lastDisconnectGeneration: performance.lastDisconnect?.generation,
+      lastDisconnectLinkId: performance.lastDisconnect?.linkId,
+      lastDisconnectAtUnixMs: performance.lastDisconnect?.atUnixMs,
+      reconnectAttempts: performance.reconnect?.attempts,
+      reconnectCompleted: performance.reconnect?.completed,
+      reconnectLastDurationMs: performance.reconnect?.lastDurationMs,
+      reconnectMaxDurationMs: performance.reconnect?.maxDurationMs,
+      reconnectLastSource: performance.reconnect?.lastSource
     };
   }
 
@@ -3378,6 +3458,7 @@ struct Index {
         { label: '目标帧率', value: refreshDisplayName(this.preferredRefreshHz) },
         { label: '会话快照', value: '暂无会话数据' }
       );
+      this.appendPerformanceDiagnosticRows(rows, undefined);
       return rows;
     }
     const dropped: number = (parsed.framesDropped || 0) + (parsed.decoderDropped || 0);
@@ -3423,7 +3504,87 @@ struct Index {
       { label: '失败原因', value: parsed.failure.length > 0 ? parsed.failure : '无' },
       { label: '错误详情', value: parsed.error.length > 0 ? parsed.error : '无' }
     );
+    this.appendPerformanceDiagnosticRows(rows, parsed.performance);
     return rows;
+  }
+
+  private formatPerformanceNumber(value: number | undefined, digits: number): string {
+    if (value === undefined || !Number.isFinite(value)) {
+      return '--';
+    }
+    return value.toFixed(digits);
+  }
+
+  private formatPerformanceInteger(value: number | undefined): string {
+    if (value === undefined || !Number.isFinite(value)) {
+      return '--';
+    }
+    return `${Math.round(value)}`;
+  }
+
+  private formatPerformanceText(value: string | undefined): string {
+    return value !== undefined && value.length > 0 ? value : 'none';
+  }
+
+  private formatPerformanceBoolean(value: boolean | undefined): string {
+    if (value === undefined) {
+      return '--';
+    }
+    return value ? 'yes' : 'no';
+  }
+
+  private appendPerformanceDiagnosticRows(
+    rows: Array<DiagnosticRow>,
+    performance: EnginePerformance | undefined
+  ): void {
+    if (performance === undefined) {
+      rows.push(
+        { label: '分阶段性能', value: '--' },
+        { label: '性能计数', value: '--' },
+        { label: '恢复与重连', value: '--' }
+      );
+      return;
+    }
+    const stageText: string =
+      `clientReceive ${this.formatPerformanceNumber(performance.clientReceive?.windowFps, 1)} · ` +
+      `clientSubmit ${this.formatPerformanceNumber(performance.clientSubmit?.windowFps, 1)} · ` +
+      `clientRender ${this.formatPerformanceNumber(performance.clientRender?.windowFps, 1)} FPS · ` +
+      `hostSend ${this.formatPerformanceNumber(performance.hostSend?.windowFps, 1)} · ` +
+      `capture ${this.formatPerformanceNumber(performance.capture?.windowFps, 1)} · ` +
+      `encode ${this.formatPerformanceNumber(performance.encode?.windowFps, 1)} · ` +
+      `target ${this.formatPerformanceInteger(performance.targetBitrateKbps)} kbps (${this.formatPerformanceText(performance.targetBitrateSource)}) · ` +
+      `configuredMax ${this.formatPerformanceInteger(performance.configuredMaxBitrateKbps)} kbps · ` +
+      `measuredRx ${this.formatPerformanceInteger(performance.measuredRxBitrateKbps)} kbps · ` +
+      `LAN ${this.formatPerformanceInteger(performance.lanBitrateKbps)} kbps`;
+    const countersText: string =
+      `kf ${this.formatPerformanceInteger(performance.kf?.cumulative)} (win ${this.formatPerformanceInteger(performance.kf?.window)}, last ${this.formatPerformanceInteger(performance.kf?.lastCompletedWindow)}) · ` +
+      `mftCong ${this.formatPerformanceInteger(performance.mftCong?.cumulative)} (win ${this.formatPerformanceInteger(performance.mftCong?.window)}, last ${this.formatPerformanceInteger(performance.mftCong?.lastCompletedWindow)}, applicable ${this.formatPerformanceBoolean(performance.mftCongApplicable)}) · ` +
+      `idrReject ${this.formatPerformanceInteger(performance.idrReject?.cumulative)} (win ${this.formatPerformanceInteger(performance.idrReject?.window)}, last ${this.formatPerformanceInteger(performance.idrReject?.lastCompletedWindow)}) · ` +
+      `unrec ${this.formatPerformanceInteger(performance.unrec?.cumulative)} (win ${this.formatPerformanceInteger(performance.unrec?.window)}, last ${this.formatPerformanceInteger(performance.unrec?.lastCompletedWindow)}) · ` +
+      `UDP ${this.formatPerformanceInteger(performance.udpBytes)}B (win ${this.formatPerformanceInteger(performance.udpBytesWindow)}B, data ${this.formatPerformanceInteger(performance.udpDataBytes)}/${this.formatPerformanceInteger(performance.udpDataBytesWindow)}B, FEC ${this.formatPerformanceInteger(performance.udpFecBytes)}/${this.formatPerformanceInteger(performance.udpFecBytesWindow)}B, datagrams ${this.formatPerformanceInteger(performance.udpDatagramsReceived)}/${this.formatPerformanceInteger(performance.udpDatagramsAccepted)}) · ` +
+      `TCP ${this.formatPerformanceInteger(performance.tcpTotalBytes)}B (win ${this.formatPerformanceInteger(performance.tcpTotalBytesWindow)}B, video ${this.formatPerformanceInteger(performance.tcpVideoBytes)}/${this.formatPerformanceInteger(performance.tcpVideoBytesWindow)}B, fallback ${this.formatPerformanceInteger(performance.tcpFallbackFrames)}/${this.formatPerformanceInteger(performance.tcpFallbackFramesWindow)}) · ` +
+      `decoderOverflow ${this.formatPerformanceInteger(performance.decoderQueueOverflow)} · ` +
+      `keyframeSuperseded ${this.formatPerformanceInteger(performance.decoderKeyframeSuperseded)} · ` +
+      `idrWaitRejects ${this.formatPerformanceInteger(performance.decoderIdrWaitRejects)}`;
+    const recoveryText: string =
+      `recovery requests ${this.formatPerformanceInteger(performance.recovery?.requests)} (peer ${this.formatPerformanceInteger(performance.recovery?.peerRequests)}, ` +
+      `congestion ${this.formatPerformanceInteger(performance.recovery?.congestionRequests)}, client ${this.formatPerformanceInteger(performance.recovery?.clientRequests)}) · ` +
+      `completed ${this.formatPerformanceInteger(performance.recovery?.completed)}, superseded ${this.formatPerformanceInteger(performance.recovery?.superseded)}, ` +
+      `pending ${this.formatPerformanceInteger(performance.recovery?.pending)}, ` +
+      `lastWait ${performance.recovery?.lastWaitNs !== undefined ? this.formatPerformanceNumber(performance.recovery.lastWaitNs / 1_000_000, 1) : '--'} ms, ` +
+      `maxWait ${performance.recovery?.maxWaitNs !== undefined ? this.formatPerformanceNumber(performance.recovery.maxWaitNs / 1_000_000, 1) : '--'} ms, ` +
+      `epoch ${this.formatPerformanceInteger(performance.recovery?.epoch)}, source ${this.formatPerformanceText(performance.recovery?.lastSource)} · ` +
+      `reconnect ${this.formatPerformanceInteger(performance.reconnect?.attempts)} attempts / ${this.formatPerformanceInteger(performance.reconnect?.completed)} completed, ` +
+      `last ${this.formatPerformanceInteger(performance.reconnect?.lastDurationMs)} ms, max ${this.formatPerformanceInteger(performance.reconnect?.maxDurationMs)} ms, ` +
+      `source ${this.formatPerformanceText(performance.reconnect?.lastSource)} · ` +
+      `lastDisconnect ${performance.lastDisconnect?.valid === true
+        ? `${this.formatPerformanceText(performance.lastDisconnect.reason)} (gen ${this.formatPerformanceInteger(performance.lastDisconnect.generation)}, link ${this.formatPerformanceInteger(performance.lastDisconnect.linkId)}, at ${this.formatPerformanceInteger(performance.lastDisconnect.atUnixMs)})`
+        : 'none'}`;
+    rows.push(
+      { label: '分阶段性能', value: stageText },
+      { label: '性能计数', value: countersText },
+      { label: '恢复与重连', value: recoveryText }
+    );
   }
 
   private subpageTitle(): string {

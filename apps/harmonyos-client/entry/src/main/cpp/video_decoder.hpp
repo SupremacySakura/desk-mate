@@ -66,6 +66,10 @@ public:
         std::uint64_t frames_rendered = 0;
         std::uint64_t keyframes_rendered = 0;
         std::uint64_t frames_dropped = 0;
+        std::uint64_t idr_wait_rejects = 0;
+        std::uint64_t idr_cooldown_rejects = 0;
+        std::uint64_t queue_overflow_drops = 0;
+        std::uint64_t keyframe_superseded_drops = 0;
         std::uint64_t input_callbacks = 0;
         std::uint64_t output_callbacks = 0;
         std::uint64_t input_buffers = 0;

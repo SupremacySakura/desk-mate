@@ -30,6 +30,10 @@ class LanLinkTransport final : public LinkTransport {
       std::span<std::uint8_t> destination) override;
   [[nodiscard]] deskmate::protocol::IoResult write(
       std::span<const std::uint8_t> source) override;
+  [[nodiscard]] deskmate::protocol::IoResult write_with_completion(
+      std::span<const std::uint8_t> source,
+      std::function<void(deskmate::protocol::WriteCompletion)> on_complete)
+      override;
   void cancel() override;
 
   [[nodiscard]] bool alive() const override;

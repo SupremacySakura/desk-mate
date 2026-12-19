@@ -8,6 +8,7 @@
 #include "deskmate/platform/clipboard_sync.hpp"
 #include "deskmate/platform/connection_diagnostics.hpp"
 #include "deskmate/platform/lan_host_service.hpp"
+#include "deskmate/platform/performance_diagnostics.hpp"
 #include "deskmate/protocol.hpp"
 #include "deskmate/session.hpp"
 
@@ -339,6 +340,48 @@ struct DeviceLink : public std::enable_shared_from_this<DeviceLink> {
   std::atomic<std::uint32_t> lan_target_bitrate_kbps{0};
   std::atomic<std::uint64_t> lan_udp_frames_sent{0};
   std::atomic<std::uint64_t> lan_tcp_fallback_frames{0};
+  std::atomic<std::uint64_t> lan_udp_bytes_sent{0};
+  std::atomic<std::uint64_t> lan_udp_data_bytes_sent{0};
+  std::atomic<std::uint64_t> lan_udp_fec_bytes_sent{0};
+  std::atomic<std::uint64_t> lan_udp_datagrams_sent{0};
+  std::atomic<std::uint64_t> lan_udp_frames_failed{0};
+  std::atomic<std::uint64_t> lan_udp_partial_bytes_sent{0};
+  std::atomic<std::uint64_t> lan_fallback_no_bind_frames{0};
+  std::atomic<std::uint64_t> lan_fallback_config_frames{0};
+  std::atomic<std::uint64_t> lan_fallback_frame_too_large_frames{0};
+  std::atomic<std::uint64_t> lan_fallback_session_gate_frames{0};
+  std::atomic<std::uint64_t> lan_fallback_stream_mismatch_frames{0};
+  std::atomic<std::uint64_t> lan_fallback_send_error_frames{0};
+  std::atomic<std::uint64_t> lan_fallback_attempts{0};
+  std::atomic<std::uint64_t> lan_fallback_tcp_queued_frames{0};
+  std::atomic<std::uint64_t> lan_fallback_tcp_rejected_frames{0};
+  std::atomic<std::uint64_t> lan_fallback_resolved_attempts{0};
+  std::atomic<std::uint64_t> scheduler_video_frames_enqueued{0};
+  std::atomic<std::uint64_t> scheduler_video_frames_submitted{0};
+  std::atomic<std::uint64_t> scheduler_video_frames_completed{0};
+  std::atomic<std::uint64_t> scheduler_video_frames_failed{0};
+  std::atomic<std::uint64_t> scheduler_video_frames_dropped{0};
+  std::atomic<std::uint64_t> scheduler_video_bytes_enqueued{0};
+  std::atomic<std::uint64_t> scheduler_video_bytes_submitted{0};
+  std::atomic<std::uint64_t> scheduler_video_bytes_completed{0};
+  std::atomic<std::uint64_t> scheduler_video_bytes_partial{0};
+  std::atomic<std::uint64_t> session_generation{0};
+  std::mutex idr_diag_mutex;
+  deskmate::protocol::SchedulerRecoveryStats idr_recovery_stats{};
+  std::atomic<std::uint64_t> config_first_frame_requests{0};
+  std::uint32_t last_config_first_frame_id{0};
+  std::chrono::steady_clock::time_point reconnect_started_at{};
+  mutable std::mutex performance_window_mutex;
+  deskmate::platform::CounterWindow send_window;
+  deskmate::platform::CounterWindow lan_udp_frames_window;
+  deskmate::platform::CounterWindow tcp_frames_written_window;
+  deskmate::platform::CounterWindow usb_submit_accepted_window;
+  deskmate::platform::CounterWindow scheduler_enqueued_window;
+  deskmate::platform::CounterWindow lan_udp_bytes_window;
+  deskmate::platform::CounterWindow lan_tcp_bytes_window;
+  deskmate::platform::CounterWindow lan_fec_window;
+  deskmate::platform::CounterWindow lan_unrecoverable_window;
+  deskmate::platform::CounterWindow idr_reject_window;
   std::unique_ptr<deskmate::protocol::SteadyClock> clock;
   std::unique_ptr<deskmate::protocol::HostSession> session;
 
@@ -415,6 +458,8 @@ struct DeviceLink : public std::enable_shared_from_this<DeviceLink> {
   std::atomic<std::uint64_t> frames_rejected{0};
   std::atomic<std::uint64_t> input_events{0};
   std::atomic<std::uint64_t> reconnects{0};
+  std::atomic<std::uint64_t> last_reconnect_duration_ms{0};
+  std::atomic<std::uint64_t> last_reconnect_attempts{0};
   std::atomic<std::uint64_t> rx_bytes{0};
   std::atomic<std::uint64_t> tx_bytes{0};
   std::atomic<std::uint64_t> bulk_errors{0};
@@ -473,6 +518,8 @@ struct DMBridge {
   std::vector<std::shared_ptr<DeviceLink>> standby_links;
   std::vector<std::shared_ptr<DeviceLink>> finished_links;
   std::uint64_t next_link_id{1};
+  std::atomic<std::uint64_t> next_session_generation{1};
+  std::uint64_t last_reconnect_attempts{0};
 
   std::thread discovery_worker;
   std::mutex discovery_mutex;
@@ -520,6 +567,8 @@ struct DMBridge {
   std::vector<std::string> passively_disconnected_device_ids;
   std::vector<std::string> passively_disconnected_device_names;
   std::string last_passive_disconnect_error;
+  deskmate::platform::RecentDisconnect last_recent_disconnect{};
+  std::string last_reconnect_source;
   std::string last_standby_status;
   std::chrono::steady_clock::time_point waiting_since{};
   bool has_enumerated_mobile_or_accessory{false};

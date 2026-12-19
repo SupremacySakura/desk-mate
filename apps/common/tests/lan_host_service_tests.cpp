@@ -515,8 +515,36 @@ void test_end_to_end_encrypted_session_udp_fec_fallback_and_abr() {
     std::this_thread::sleep_for(std::chrono::milliseconds(2));
   }
   CHECK(received_dgrams.size() >= 8);
+  const auto udp_metrics = host_peer.udp_video->metrics();
+  CHECK(udp_metrics.udp_frames_sent == 1U);
+  CHECK(udp_metrics.udp_datagrams_sent == received_dgrams.size());
+  CHECK(udp_metrics.udp_bytes_sent > 0U);
+  CHECK(udp_metrics.udp_data_bytes_sent > 0U);
+  CHECK(udp_metrics.udp_fec_bytes_sent > 0U);
+  CHECK(udp_metrics.udp_bytes_sent ==
+        udp_metrics.udp_data_bytes_sent + udp_metrics.udp_fec_bytes_sent);
+  CHECK(udp_metrics.udp_data_bytes_sent ==
+        [&] {
+          std::uint64_t bytes = 0;
+          const auto header = deskmate::lan::decode_shard_header(
+              received_dgrams.front());
+          CHECK(header.has_value());
+          for (std::size_t i = 0;
+               header.has_value() && i < header->data_shards &&
+               i < received_dgrams.size();
+               ++i) {
+            bytes += received_dgrams[i].size();
+          }
+          return bytes;
+        }());
+  CHECK(udp_metrics.udp_partial_bytes_sent == 0U);
+  CHECK(udp_metrics.udp_frames_failed == 0U);
 
   bool recovered_ok = false;
+  std::uint64_t accepted_datagrams = 0;
+  std::uint64_t accepted_bytes = 0;
+  std::uint64_t accepted_data_bytes = 0;
+  std::uint64_t accepted_fec_bytes = 0;
   for (std::size_t idx = 0; idx < received_dgrams.size(); ++idx) {
     if (idx == 1) {
       // Drop shard #1 intentionally to force RS-FEC reconstruction.
@@ -530,8 +558,16 @@ void test_end_to_end_encrypted_session_udp_fec_fallback_and_abr() {
       recovered_ok = true;
       break;
     }
+    accepted_datagrams = reassembler.stats().accepted_datagrams;
+    accepted_bytes = reassembler.stats().accepted_bytes;
+    accepted_data_bytes = reassembler.stats().accepted_data_bytes;
+    accepted_fec_bytes = reassembler.stats().accepted_fec_bytes;
   }
   CHECK(recovered_ok);
+  CHECK(accepted_datagrams > 0U);
+  CHECK(accepted_bytes == accepted_data_bytes + accepted_fec_bytes);
+  CHECK(reassembler.stats().rejected_shards == 0U);
+  CHECK(accepted_bytes <= udp_metrics.udp_bytes_sent);
 
   // Frame > 240KB must return FallbackToTcp and succeed over encrypted TCP!
   std::vector<std::uint8_t> huge_frame(250 * 1024, 0x5Au);
@@ -543,8 +579,20 @@ void test_end_to_end_encrypted_session_udp_fec_fallback_and_abr() {
   CHECK(host_peer.udp_video->send_video_frame(huge_frame, 30000, true, false,
                                               clock.now_ns()) ==
         deskmate::platform::LanVideoSendOutcome::FallbackToTcp);
-  CHECK(host_session.send_video_frame(huge_frame, 30000, true) ==
-        deskmate::protocol::VideoSendStatus::Sent);
+  auto mixed_metrics = host_peer.udp_video->metrics();
+  CHECK(mixed_metrics.fallback_frame_too_large_frames == 1U);
+  CHECK(mixed_metrics.fallback_attempts == 1U);
+  CHECK(mixed_metrics.tcp_fallback_frames == 0U);
+  CHECK(mixed_metrics.udp_bytes_sent == udp_metrics.udp_bytes_sent);
+  CHECK(mixed_metrics.udp_frames_sent == udp_metrics.udp_frames_sent);
+  const bool tcp_sent =
+      host_session.send_video_frame(huge_frame, 30000, true) ==
+      deskmate::protocol::VideoSendStatus::Sent;
+  host_peer.udp_video->record_tcp_fallback_sent(tcp_sent);
+  CHECK(tcp_sent);
+  mixed_metrics = host_peer.udp_video->metrics();
+  CHECK(mixed_metrics.tcp_fallback_frames == 1U);
+  CHECK(mixed_metrics.fallback_resolved_attempts == 1U);
 
   bool received_tcp_fallback = false;
   for (int i = 0; i < 200; ++i) {
@@ -562,6 +610,7 @@ void test_end_to_end_encrypted_session_udp_fec_fallback_and_abr() {
     std::this_thread::sleep_for(std::chrono::milliseconds(2));
   }
   CHECK(received_tcp_fallback);
+  CHECK(host_peer.udp_video->metrics().fallback_session_gate_frames == 0U);
 
   // 0x1C LanTransportFeedback drives LanAbrController down on loss and up on clean windows.
   const std::uint32_t initial_br =
@@ -805,15 +854,494 @@ void test_lan_stream_bitrate_limit() {
   CHECK(sender.metrics().target_bitrate_kbps == 30000);
 }
 
+void test_stream_change_resets_only_diagnostics() {
+  std::array<std::uint8_t, deskmate::lan::kAeadKeySize> udp_key{};
+  udp_key.fill(0x5A);
+  deskmate::platform::LanUdpVideoSender sender(udp_key, 0x12345678U);
+  CHECK(sender.start(0, true, "127.0.0.1"));
+
+  deskmate::platform::UdpSocket client;
+  CHECK(client.bind(0, false, "127.0.0.1"));
+  const auto bind = deskmate::platform::build_udp_bind_packet(
+      udp_key, 0x12345678U);
+  CHECK(client.send_to(bind, "127.0.0.1", sender.local_port(), true).status ==
+        deskmate::protocol::IoStatus::Ok);
+  for (int i = 0; i < 50 && !sender.is_udp_bound(); ++i) {
+    (void)sender.pump_bind_packets(1000);
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  CHECK(sender.is_udp_bound());
+
+  deskmate::protocol::LanVideoConfigMessage config;
+  config.udp_port = client.local_port();
+  config.max_shard_payload = 1200;
+  config.fec_mode = deskmate::protocol::LanFecMode::High;
+  config.video_stream_id = 1;
+  config.key_epoch = 0;
+  (void)sender.handle_video_config(config, 1000);
+  // Drain the config-negotiation bind before sending video so only video
+  // datagrams remain on the client socket.
+  {
+    std::array<std::uint8_t, 256> drain{};
+    std::string peer_ip;
+    std::uint16_t peer_port = 0;
+    (void)client.recv_from(drain, peer_ip, peer_port, true);
+  }
+
+  deskmate::protocol::LanTransportFeedbackMessage feedback;
+  feedback.loss_ppm = 100000;
+  feedback.rtt_us = 21000;
+  feedback.jitter_us = 3000;
+  feedback.rx_bitrate_kbps = 17000;
+  feedback.fec_recovered_frames = 4;
+  feedback.unrecoverable_frames = 2;
+  (void)sender.on_transport_feedback(feedback);
+
+  std::vector<std::uint8_t> frame(8192, 0x33);
+  frame[0] = 0;
+  frame[1] = 0;
+  frame[2] = 0;
+  frame[3] = 1;
+  frame[4] = 0x65;
+  CHECK(sender.send_video_frame(frame, 10000, true, false, 2000) ==
+        deskmate::platform::LanVideoSendOutcome::UdpSent);
+  const auto before = sender.metrics();
+  {
+    std::array<std::uint8_t, 2048> drain{};
+    for (;;) {
+      std::string peer_ip;
+      std::uint16_t peer_port = 0;
+      const auto res = client.recv_from(drain, peer_ip, peer_port, true);
+      if (res.status != deskmate::protocol::IoStatus::Ok || res.bytes == 0) {
+        break;
+      }
+    }
+  }
+
+  config.video_stream_id = 2;
+  config.key_epoch = 1;
+  (void)sender.handle_video_config(config, 3000);
+  const auto after = sender.metrics();
+  CHECK(after.udp_frames_sent == 0);
+  CHECK(after.udp_bytes_sent == 0);
+  CHECK(after.fec_recovered_frames == 0);
+  CHECK(after.unrecoverable_frames == 0);
+  CHECK(after.loss_ppm == 100000);
+  CHECK(after.rtt_us == 21000);
+  CHECK(after.jitter_us == 3000);
+  CHECK(after.rx_bitrate_kbps == 17000);
+  CHECK(after.target_bitrate_kbps == before.target_bitrate_kbps);
+  CHECK(after.udp_bound);
+  CHECK(!after.fallback_tcp);
+
+  CHECK(sender.send_video_frame(frame, 11000, true, false, 4000) ==
+        deskmate::platform::LanVideoSendOutcome::UdpSent);
+  std::array<std::uint8_t, 2048> buffer{};
+  std::optional<deskmate::lan::LanVideoShardHeader> first;
+  for (int i = 0; i < 100 && !first.has_value(); ++i) {
+    std::string peer_ip;
+    std::uint16_t peer_port = 0;
+    const auto res =
+        client.recv_from(buffer, peer_ip, peer_port, true);
+    if (res.status == deskmate::protocol::IoStatus::Ok && res.bytes > 0) {
+      first = deskmate::lan::decode_shard_header(
+          std::span<const std::uint8_t>(buffer.data(), res.bytes));
+    }
+  }
+  CHECK(first.has_value());
+  if (first.has_value()) {
+    CHECK(first->video_stream_id == 2U);
+    CHECK(first->key_epoch == 1U);
+    CHECK(first->frame_seq == 2U);
+  }
+  // The same frame and loss feedback after the stream switch must select the
+  // same FEC layout as the first frame.
+  deskmate::lan::LanVideoFragmenter reference(
+      udp_key, 0x12345678U, 2, 1, 1200);
+  const auto expected = reference.fragment_and_encrypt(
+      frame, 2, 11000, true, false, 100000,
+      deskmate::protocol::LanFecMode::High);
+  CHECK(expected.status == deskmate::lan::LanFragmentStatus::Ok);
+  if (first.has_value()) {
+    CHECK(first->data_shards == expected.data_shards);
+    CHECK(first->parity_shards == expected.parity_shards);
+  }
+}
+
+void test_send_stats_tcp_fallback_udp_partial_and_post_enqueue_outcomes() {
+  using namespace deskmate::platform;
+  using namespace deskmate::protocol;
+
+  // 1. TCP fallback attempt / rejection / enqueue accounting without double-count.
+  std::array<std::uint8_t, deskmate::lan::kAeadKeySize> udp_key{};
+  udp_key.fill(0x5AU);
+  LanUdpVideoSender sender(udp_key, 0x11112222U);
+  CHECK(sender.start(0, true, "127.0.0.1"));
+
+  // Without UDP peer bind, send_video_frame falls back to TCP (attempt #1 -> rejected).
+  const std::vector<std::uint8_t> small_frame = {0x00, 0x00, 0x00, 0x01, 0x65,
+                                                 0x11, 0x22, 0x33};
+  CHECK(sender.send_video_frame(small_frame, 1000U, true, false, 100U) ==
+        LanVideoSendOutcome::FallbackToTcp);
+  auto m = sender.metrics();
+  CHECK(m.udp_frames_sent == 0U);
+  CHECK(m.fallback_attempts == 1U);
+  CHECK(m.fallback_no_bind_frames == 1U);
+  CHECK(m.fallback_resolved_attempts == 0U);
+  CHECK(m.fallback_tcp_queued_frames == 0U);
+  CHECK(m.fallback_tcp_rejected_frames == 0U);
+
+  sender.record_tcp_fallback_queued(false);
+  m = sender.metrics();
+  CHECK(m.fallback_attempts == 1U);
+  CHECK(m.fallback_tcp_queued_frames == 0U);
+  CHECK(m.fallback_tcp_rejected_frames == 1U);
+  CHECK(m.fallback_resolved_attempts == 1U);
+  CHECK(m.fallback_tcp_sent_frames == 0U);
+  CHECK(m.tcp_fallback_frames == 0U);
+  CHECK(m.udp_frames_sent == 0U);
+
+  // Attempt #2 -> enqueued into TCP scheduler.
+  CHECK(sender.send_video_frame(small_frame, 2000U, true, false, 200U) ==
+        LanVideoSendOutcome::FallbackToTcp);
+  sender.record_tcp_fallback_queued(true);
+  m = sender.metrics();
+  CHECK(m.fallback_attempts == 2U);
+  CHECK(m.fallback_tcp_queued_frames == 1U);
+  CHECK(m.fallback_tcp_rejected_frames == 1U);
+  CHECK(m.fallback_resolved_attempts == 2U);
+  CHECK(m.fallback_tcp_sent_frames == 1U);
+  CHECK(m.tcp_fallback_frames == 1U);
+  CHECK(m.udp_frames_sent == 0U);
+
+  // 2. Bind UDP peer and verify full-frame UDP send increments udp_frames_sent
+  //    without incrementing fallback counters; then send oversized frame to
+  //    verify fallback does not double-count UDP completed frames.
+  UdpSocket client;
+  CHECK(client.bind(0, false, "127.0.0.1"));
+  const auto bind_pkt = build_udp_bind_packet(udp_key, 0x11112222U);
+  CHECK(client.send_to(bind_pkt, "127.0.0.1", sender.local_port(), true).status ==
+        IoStatus::Ok);
+  for (int i = 0; i < 50 && !sender.is_udp_bound(); ++i) {
+    (void)sender.pump_bind_packets(300U);
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  CHECK(sender.is_udp_bound());
+  LanVideoConfigMessage cfg{};
+  cfg.udp_port = client.local_port();
+  cfg.max_shard_payload = 1200U;
+  cfg.fec_mode = LanFecMode::High;
+  cfg.video_stream_id = 7U;
+  cfg.key_epoch = 0U;
+  (void)sender.handle_video_config(cfg, 350U);
+
+  CHECK(sender.send_video_frame(small_frame, 3000U, true, false, 400U) ==
+        LanVideoSendOutcome::UdpSent);
+  m = sender.metrics();
+  CHECK(m.udp_frames_sent == 1U);
+  CHECK(m.udp_bytes_sent > 0U);
+  CHECK(m.udp_frames_failed == 0U);
+  CHECK(m.fallback_attempts == 0U);  // reset on handle_video_config stream init
+
+  // Oversized frame falls back without counting as a completed UDP frame.
+  const std::vector<std::uint8_t> huge_frame(2U * 1024U * 1024U, 0xAB);
+  CHECK(sender.send_video_frame(huge_frame, 4000U, true, false, 500U) ==
+        LanVideoSendOutcome::FallbackToTcp);
+  sender.record_tcp_fallback_queued(true);
+  m = sender.metrics();
+  CHECK(m.udp_frames_sent == 1U);
+  CHECK(m.fallback_frame_too_large_frames == 1U);
+  CHECK(m.fallback_attempts == 1U);
+  CHECK(m.fallback_tcp_queued_frames == 1U);
+  CHECK(m.fallback_resolved_attempts == 1U);
+
+  // 3. Post-enqueue WouldBlock, partial write, and interrupt (Closed):
+  //    VideoSendStatus::Sent only means Queued, never wire-completed.
+  struct SharedPipe {
+    std::vector<std::uint8_t> h2c;
+    std::vector<std::uint8_t> c2h;
+    bool block_host_writes{false};
+    bool partial_then_close{false};
+    std::size_t partial_limit{16U};
+  };
+  auto pipe = std::make_shared<SharedPipe>();
+
+  class TestHostIo final : public ByteIo {
+   public:
+    explicit TestHostIo(std::shared_ptr<SharedPipe> p) : p_(std::move(p)) {}
+    IoResult read(std::span<std::uint8_t> dst) override {
+      if (p_->c2h.empty()) {
+        return {IoStatus::WouldBlock, 0};
+      }
+      const std::size_t n = std::min(dst.size(), p_->c2h.size());
+      std::memcpy(dst.data(), p_->c2h.data(), n);
+      p_->c2h.erase(p_->c2h.begin(),
+                    p_->c2h.begin() + static_cast<std::ptrdiff_t>(n));
+      return {IoStatus::Ok, n};
+    }
+    IoResult write(std::span<const std::uint8_t> src) override {
+      if (p_->partial_then_close) {
+        const std::size_t n = std::min(src.size(), p_->partial_limit);
+        if (n > 0) {
+          p_->h2c.insert(p_->h2c.end(), src.begin(),
+                         src.begin() + static_cast<std::ptrdiff_t>(n));
+        }
+        p_->partial_limit = 0;
+        return {IoStatus::Closed, n};
+      }
+      if (p_->block_host_writes) {
+        return {IoStatus::WouldBlock, 0};
+      }
+      p_->h2c.insert(p_->h2c.end(), src.begin(), src.end());
+      return {IoStatus::Ok, src.size()};
+    }
+
+   private:
+    std::shared_ptr<SharedPipe> p_;
+  };
+
+  class TestClientIo final : public ByteIo {
+   public:
+    explicit TestClientIo(std::shared_ptr<SharedPipe> p) : p_(std::move(p)) {}
+    IoResult read(std::span<std::uint8_t> dst) override {
+      if (p_->h2c.empty()) {
+        return {IoStatus::WouldBlock, 0};
+      }
+      const std::size_t n = std::min(dst.size(), p_->h2c.size());
+      std::memcpy(dst.data(), p_->h2c.data(), n);
+      p_->h2c.erase(p_->h2c.begin(),
+                    p_->h2c.begin() + static_cast<std::ptrdiff_t>(n));
+      return {IoStatus::Ok, n};
+    }
+    IoResult write(std::span<const std::uint8_t> src) override {
+      p_->c2h.insert(p_->c2h.end(), src.begin(), src.end());
+      return {IoStatus::Ok, src.size()};
+    }
+
+   private:
+    std::shared_ptr<SharedPipe> p_;
+  };
+
+  ManualClock clock;
+  TestHostIo host_io(pipe);
+  TestClientIo client_io(pipe);
+  HostSessionConfig host_cfg{};
+  host_cfg.video_stream_id = 42U;
+  host_cfg.initial_config_id = 1U;
+  host_cfg.capabilities.resolutions = {{1920, 1200, 60}};
+  host_cfg.capabilities.encoders = {VideoEncoder::H264};
+  host_cfg.capabilities.pixel_formats = {PixelFormat::Nv12};
+  DeviceSessionConfig dev_cfg{};
+  dev_cfg.session_nonce = 77U;
+  dev_cfg.client_platform = ClientPlatform::Android;
+  dev_cfg.capabilities.resolutions = {{1920, 1200, 60}};
+  dev_cfg.capabilities.encoders = {VideoEncoder::H264};
+  dev_cfg.capabilities.pixel_formats = {PixelFormat::Nv12};
+
+  HostSession host(host_io, clock, host_cfg, nullptr);
+  DeviceSession device(client_io, clock, dev_cfg, nullptr);
+  host.start();
+  device.start();
+  for (int i = 0; i < 16 && host.state() != SessionState::Streaming; ++i) {
+    host.pump();
+    device.pump();
+  }
+  CHECK(host.state() == SessionState::Streaming);
+
+  // Enqueue while blocked -> VideoSendStatus::Sent (Queued), but completed == 0.
+  pipe->block_host_writes = true;
+  CHECK(host.send_video_frame(small_frame, 5000U, true) ==
+        VideoSendStatus::Sent);
+  host.pump();
+  auto out = host.output_stats();
+  CHECK(out.video_frames_enqueued == 1U);
+  CHECK(out.video_frames_completed == 0U);
+  CHECK(out.video_frames_failed == 0U);
+
+  // Partial write followed by interrupt (Closed) -> failed == 1, completed == 0,
+  // partial bytes > 0.
+  pipe->block_host_writes = false;
+  pipe->partial_then_close = true;
+  pipe->partial_limit = 12U;
+  host.pump();
+  out = host.output_stats();
+  CHECK(out.video_frames_enqueued == 1U);
+  CHECK(out.video_frames_completed == 0U);
+  CHECK(out.video_frames_failed == 1U);
+  CHECK(out.video_bytes_partial == 12U);
+}
+
+void test_udp_mid_fragmentation_failure_accounting_and_single_tcp_fallback() {
+  using namespace deskmate::platform;
+  using namespace deskmate::protocol;
+
+  // Fragment a multi-shard IDR frame with both data and FEC shards.
+  std::array<std::uint8_t, deskmate::lan::kAeadKeySize> udp_key{};
+  udp_key.fill(0x7BU);
+  deskmate::lan::LanVideoFragmenter fragmenter(
+      udp_key, /*session_nonce=*/0x33445566U, /*video_stream_id=*/42U,
+      /*key_epoch=*/0U, /*max_shard_payload=*/1200U);
+
+  std::vector<std::uint8_t> idr_frame(5000U, 0x2AU);
+  idr_frame[0] = 0x00;
+  idr_frame[1] = 0x00;
+  idr_frame[2] = 0x00;
+  idr_frame[3] = 0x01;
+  idr_frame[4] = 0x65;
+
+  const auto frag = fragmenter.fragment_and_encrypt(
+      idr_frame, /*frame_seq=*/1U, /*timestamp_us=*/10000U,
+      /*is_keyframe=*/true, /*is_recovery_idr=*/false, /*loss_ppm=*/50000U,
+      LanFecMode::High);
+  CHECK(frag.status == deskmate::lan::LanFragmentStatus::Ok);
+  CHECK(frag.data_shards >= 4U);
+  CHECK(frag.datagrams.size() > frag.data_shards);
+
+  // Set up an in-memory HostSession <-> DeviceSession pair to verify single TCP
+  // fallback enqueue without double-counting.
+  struct Pipe {
+    std::vector<std::uint8_t> h2c;
+    std::vector<std::uint8_t> c2h;
+  };
+  auto pipe = std::make_shared<Pipe>();
+  class MemIo final : public ByteIo {
+   public:
+    MemIo(std::vector<std::uint8_t>* rx, std::vector<std::uint8_t>* tx)
+        : rx_(rx), tx_(tx) {}
+    IoResult read(std::span<std::uint8_t> dst) override {
+      if (rx_->empty()) return {IoStatus::WouldBlock, 0};
+      const std::size_t n = std::min(dst.size(), rx_->size());
+      std::memcpy(dst.data(), rx_->data(), n);
+      rx_->erase(rx_->begin(), rx_->begin() + static_cast<std::ptrdiff_t>(n));
+      return {IoStatus::Ok, n};
+    }
+    IoResult write(std::span<const std::uint8_t> src) override {
+      tx_->insert(tx_->end(), src.begin(), src.end());
+      return {IoStatus::Ok, src.size()};
+    }
+
+   private:
+    std::vector<std::uint8_t>* rx_;
+    std::vector<std::uint8_t>* tx_;
+  };
+
+  ManualClock clock;
+  MemIo host_io(&pipe->c2h, &pipe->h2c);
+  MemIo client_io(&pipe->h2c, &pipe->c2h);
+  HostSessionConfig host_cfg{};
+  host_cfg.video_stream_id = 42U;
+  host_cfg.initial_config_id = 1U;
+  host_cfg.capabilities.resolutions = {{1920, 1200, 60}};
+  host_cfg.capabilities.encoders = {VideoEncoder::H264};
+  host_cfg.capabilities.pixel_formats = {PixelFormat::Nv12};
+  DeviceSessionConfig dev_cfg{};
+  dev_cfg.session_nonce = 88U;
+  dev_cfg.client_platform = ClientPlatform::Android;
+  dev_cfg.capabilities.resolutions = {{1920, 1200, 60}};
+  dev_cfg.capabilities.encoders = {VideoEncoder::H264};
+  dev_cfg.capabilities.pixel_formats = {PixelFormat::Nv12};
+
+  HostSession host(host_io, clock, host_cfg, nullptr);
+  DeviceSession device(client_io, clock, dev_cfg, nullptr);
+  host.start();
+  device.start();
+  for (int i = 0; i < 16 && host.state() != SessionState::Streaming; ++i) {
+    host.pump();
+    device.pump();
+  }
+  CHECK(host.state() == SessionState::Streaming);
+
+  LanLinkMetrics metrics{};
+  metrics.udp_frames_sent = 3U;  // Pre-existing completed frames must stay unchanged.
+
+  // Case A: Shard 0 succeeds, shard 1 fails with IoStatus::Error -> fallback once.
+  {
+    LanUdpFrameSendAccounting acc{};
+    CHECK(record_lan_udp_shard_result(
+        acc, 0U, frag.data_shards, frag.datagrams[0].size(),
+        IoResult{IoStatus::Ok, frag.datagrams[0].size()}));
+    CHECK(!record_lan_udp_shard_result(
+        acc, 1U, frag.data_shards, frag.datagrams[1].size(),
+        IoResult{IoStatus::Error, 0U}));
+    const auto outcome =
+        finalize_lan_udp_frame_send_accounting(metrics, acc, frag.data_shards);
+    CHECK(outcome == LanVideoSendOutcome::FallbackToTcp);
+
+    const std::uint64_t enq_before = host.output_stats().video_frames_enqueued;
+    CHECK(host.send_video_frame(idr_frame, 10000U, true) ==
+          VideoSendStatus::Sent);
+    CHECK(host.output_stats().video_frames_enqueued == enq_before + 1U);
+
+    CHECK(metrics.udp_bytes_sent == frag.datagrams[0].size());
+    CHECK(metrics.udp_data_bytes_sent == frag.datagrams[0].size());
+    CHECK(metrics.udp_fec_bytes_sent == 0U);
+    CHECK(metrics.udp_partial_bytes_sent == 0U);
+    CHECK(metrics.udp_datagrams_sent == 1U);
+    CHECK(metrics.udp_frames_sent == 3U);
+    CHECK(metrics.udp_frames_failed == 1U);
+    CHECK(metrics.fallback_attempts == 1U);
+    CHECK(metrics.fallback_send_error_frames == 1U);
+  }
+
+  // Case B: All data shards succeed, first FEC shard short-writes 37 bytes ->
+  // data/FEC split and partial bytes stay exact, whole-frame completed unchanged,
+  // failure & fallback each +1, TCP enqueued once without double count.
+  {
+    const std::uint64_t prev_bytes = metrics.udp_bytes_sent;
+    const std::uint64_t prev_data = metrics.udp_data_bytes_sent;
+    const std::uint64_t prev_datagrams = metrics.udp_datagrams_sent;
+    std::uint64_t expected_data_bytes = 0;
+
+    LanUdpFrameSendAccounting acc{};
+    for (std::size_t i = 0; i < frag.data_shards; ++i) {
+      CHECK(record_lan_udp_shard_result(
+          acc, i, frag.data_shards, frag.datagrams[i].size(),
+          IoResult{IoStatus::Ok, frag.datagrams[i].size()}));
+      expected_data_bytes += frag.datagrams[i].size();
+    }
+    constexpr std::size_t kPartialFecBytes = 37U;
+    CHECK(frag.datagrams[frag.data_shards].size() > kPartialFecBytes);
+    CHECK(!record_lan_udp_shard_result(
+        acc, frag.data_shards, frag.data_shards,
+        frag.datagrams[frag.data_shards].size(),
+        IoResult{IoStatus::Ok, kPartialFecBytes}));
+
+    const auto outcome =
+        finalize_lan_udp_frame_send_accounting(metrics, acc, frag.data_shards);
+    CHECK(outcome == LanVideoSendOutcome::FallbackToTcp);
+
+    const std::uint64_t enq_before = host.output_stats().video_frames_enqueued;
+    CHECK(host.send_video_frame(idr_frame, 20000U, true) ==
+          VideoSendStatus::Sent);
+    CHECK(host.output_stats().video_frames_enqueued == enq_before + 1U);
+
+    CHECK(metrics.udp_data_bytes_sent == prev_data + expected_data_bytes);
+    CHECK(metrics.udp_fec_bytes_sent == kPartialFecBytes);
+    CHECK(metrics.udp_partial_bytes_sent == kPartialFecBytes);
+    CHECK(metrics.udp_bytes_sent ==
+          prev_bytes + expected_data_bytes + kPartialFecBytes);
+    CHECK(metrics.udp_bytes_sent ==
+          metrics.udp_data_bytes_sent + metrics.udp_fec_bytes_sent);
+    CHECK(metrics.udp_datagrams_sent == prev_datagrams + frag.data_shards);
+    CHECK(metrics.udp_frames_sent == 3U);
+    CHECK(metrics.udp_frames_failed == 2U);
+    CHECK(metrics.fallback_attempts == 2U);
+    CHECK(metrics.fallback_send_error_frames == 2U);
+  }
+}
+
 }  // namespace
 
 int main() {
   test_lan_stream_bitrate_limit();
+  test_stream_change_resets_only_diagnostics();
   test_private_lan_policy_rejection();
   test_discovery_responder_loopback();
   test_pairing_lockout_trust_reconnect_and_qr_replay();
   test_end_to_end_encrypted_session_udp_fec_fallback_and_abr();
   test_pending_handshake_cap_and_concurrent_qr_token_single_use();
+  test_send_stats_tcp_fallback_udp_partial_and_post_enqueue_outcomes();
+  test_udp_mid_fragmentation_failure_accounting_and_single_tcp_fallback();
   if (g_failures != 0) {
     std::cerr << g_failures << " LAN host service test(s) failed.\n";
     return 1;

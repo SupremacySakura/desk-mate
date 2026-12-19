@@ -3157,6 +3157,80 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         d.detailRows.add(new String[] { "解码耗时", d.decodeMs >= 0.0 ? String.format(Locale.US, "%.1f ms", d.decodeMs) : "--" });
         d.detailRows.add(new String[] { "实时码率", d.bitrateMbps > 0.05 ? String.format(Locale.US, "%.1f Mbps", d.bitrateMbps) : "--" });
         d.detailRows.add(new String[] { "丢帧累计", String.valueOf(d.framesDropped) });
+        if (engine != null) {
+            final String targetCap = engine.targetBitrateKbps > 0L
+                ? String.format(Locale.US, "%d kbps（客户端上限）", engine.targetBitrateKbps)
+                : "自动（未设置客户端上限）";
+            d.detailRows.add(new String[] {
+                "目标 / 实测码率",
+                String.format(Locale.US, "%s / %.1f kbps", targetCap, engine.measuredBitrateKbps)
+            });
+            d.detailRows.add(new String[] {
+                "客户端阶段 FPS",
+                String.format(Locale.US, "接收 %.1f · 提交 %.1f · 渲染 %.1f",
+                    engine.clientReceiveWindowFps,
+                    engine.clientSubmitWindowFps,
+                    engine.clientRenderWindowFps)
+            });
+            d.detailRows.add(new String[] {
+                "UDP 字节",
+                String.format(Locale.US, "总 %d · 数据 %d · FEC %d",
+                    engine.udpBytesReceived,
+                    engine.udpDataBytesReceived,
+                    engine.udpFecBytesReceived)
+            });
+            d.detailRows.add(new String[] {
+                "TCP 字节",
+                String.format(Locale.US, "收 %d · 发 %d · 回退帧 %d · 视频帧 %d",
+                    engine.tcpBytesReceived,
+                    engine.tcpBytesSent,
+                    engine.tcpFallbackFrames,
+                    engine.tcpVideoFrames)
+            });
+            d.detailRows.add(new String[] {
+                "恢复 / 关键帧",
+                String.format(Locale.US,
+                    "KF %d(+%d) · IDR拒绝 %d(+%d) · 不可恢复 %d(+%d) · 冷却拒绝 %d · MFT不适用",
+                    engine.keyframeCount,
+                    engine.keyframeWindow,
+                    engine.idrReject,
+                    engine.idrRejectWindow,
+                    engine.unrecoverable,
+                    engine.unrecoverableWindow,
+                    engine.idrCooldownRejects)
+            });
+            d.detailRows.add(new String[] {
+                "恢复请求",
+                String.format(Locale.US,
+                    "共 %d（对端 %d / 拥塞 %d / 客户端 %d）· 完成 %d · 等待中 %d · 最长 %.1f ms",
+                    engine.recoveryRequests,
+                    engine.recoveryPeerRequests,
+                    engine.recoveryCongestionRequests,
+                    engine.recoveryClientRequests,
+                    engine.recoveryCompleted,
+                    engine.recoveryPending,
+                    engine.recoveryMaxWaitNs / 1000000.0)
+            });
+            if (engine.lastDisconnectValid) {
+                d.detailRows.add(new String[] {
+                    "最近断开",
+                    String.format(Locale.US, "%s · 第 %d 代 · %d",
+                        engine.lastDisconnectReason.isEmpty() ? "unknown" : engine.lastDisconnectReason,
+                        engine.lastDisconnectGeneration,
+                        engine.lastDisconnectAtUnixMs)
+                });
+            }
+            if (engine.reconnectAttempts > 0L) {
+                d.detailRows.add(new String[] {
+                    "重连统计",
+                    String.format(Locale.US, "尝试 %d · 完成 %d · 最近 %d ms · 最长 %d ms",
+                        engine.reconnectAttempts,
+                        engine.reconnectCompleted,
+                        engine.reconnectLastDurationMs,
+                        engine.reconnectMaxDurationMs)
+                });
+            }
+        }
         if (isLan) {
             d.detailRows.add(new String[] { "FEC 恢复包", String.valueOf(d.lanFecRecovered) });
             d.detailRows.add(new String[] { "不可恢复丢失", String.valueOf(d.lanUnrecoverable) });
@@ -3921,6 +3995,52 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         s.lastWorkMode = lastWorkMode;
         s.appVersionName = appVersionName;
         s.deviceModel = Build.MODEL != null ? Build.MODEL : "Android";
+        if (engine != null) {
+            s.measuredBitrateKbps = engine.measuredBitrateKbps;
+            s.targetBitrateKbps = engine.targetBitrateKbps;
+            s.clientReceiveWindowFps = engine.clientReceiveWindowFps;
+            s.clientSubmitWindowFps = engine.clientSubmitWindowFps;
+            s.clientRenderWindowFps = engine.clientRenderWindowFps;
+            s.keyframeCount = engine.keyframeCount;
+            s.keyframeWindow = engine.keyframeWindow;
+            s.mftCongestion = engine.mftCongestion;
+            s.mftCongestionWindow = engine.mftCongestionWindow;
+            s.idrReject = engine.idrReject;
+            s.idrRejectWindow = engine.idrRejectWindow;
+            s.unrecoverable = engine.unrecoverable;
+            s.unrecoverableWindow = engine.unrecoverableWindow;
+            s.udpBytesReceived = engine.udpBytesReceived;
+            s.udpDataBytesReceived = engine.udpDataBytesReceived;
+            s.udpFecBytesReceived = engine.udpFecBytesReceived;
+            s.udpBytesWindow = engine.udpBytesWindow;
+            s.udpDataBytesWindow = engine.udpDataBytesWindow;
+            s.udpFecBytesWindow = engine.udpFecBytesWindow;
+            s.tcpBytesReceived = engine.tcpBytesReceived;
+            s.tcpBytesSent = engine.tcpBytesSent;
+            s.tcpBytesWindow = engine.tcpBytesWindow;
+            s.tcpFallbackFrames = engine.tcpFallbackFrames;
+            s.tcpVideoFrames = engine.tcpVideoFrames;
+            s.recoveryRequests = engine.recoveryRequests;
+            s.recoveryPeerRequests = engine.recoveryPeerRequests;
+            s.recoveryCongestionRequests = engine.recoveryCongestionRequests;
+            s.recoveryClientRequests = engine.recoveryClientRequests;
+            s.recoveryCompleted = engine.recoveryCompleted;
+            s.recoverySuperseded = engine.recoverySuperseded;
+            s.recoveryPending = engine.recoveryPending;
+            s.recoveryLastWaitNs = engine.recoveryLastWaitNs;
+            s.recoveryMaxWaitNs = engine.recoveryMaxWaitNs;
+            s.recoveryLastSource = engine.recoveryLastSource;
+            s.lastDisconnectValid = engine.lastDisconnectValid;
+            s.lastDisconnectReason = engine.lastDisconnectReason;
+            s.lastDisconnectGeneration = engine.lastDisconnectGeneration;
+            s.lastDisconnectLinkId = engine.lastDisconnectLinkId;
+            s.lastDisconnectAtUnixMs = engine.lastDisconnectAtUnixMs;
+            s.reconnectAttempts = engine.reconnectAttempts;
+            s.reconnectCompleted = engine.reconnectCompleted;
+            s.reconnectLastDurationMs = engine.reconnectLastDurationMs;
+            s.reconnectMaxDurationMs = engine.reconnectMaxDurationMs;
+            s.reconnectLastSource = engine.reconnectLastSource;
+        }
         return s;
     }
 

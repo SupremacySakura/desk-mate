@@ -32,12 +32,21 @@ struct DecoderConfig {
 // atomic telemetry counters that remain readable across worker stalls.
 class VideoDecoder {
  public:
+  enum class KeyframeRequestReason : int {
+    None = 0,
+    FirstFrame = 1,
+    QueueOverflow = 2,
+    InputFailure = 3,
+    DecoderError = 4,
+  };
+
   struct Counters {
     std::atomic<std::uint64_t> submitted{0};
     std::atomic<std::uint64_t> rendered{0};
     std::atomic<std::uint64_t> keyframes_rendered{0};
     std::atomic<std::uint64_t> dropped{0};
     std::atomic<std::uint64_t> errors{0};
+    std::atomic<std::uint64_t> idr_cooldown_rejects{0};
     std::atomic<std::uint64_t> push_max_gap_us{0};
     std::atomic<std::uint64_t> out_min_gap_us{0};
     std::atomic<std::uint64_t> out_avg_gap_us{0};
@@ -59,7 +68,17 @@ class VideoDecoder {
   bool push(std::vector<std::uint8_t> access_unit, std::int64_t pts_us,
             bool keyframe);
   [[nodiscard]] bool consume_keyframe_request() {
-    return needs_keyframe_request_.exchange(false, std::memory_order_acq_rel);
+    KeyframeRequestReason ignored{};
+    return consume_keyframe_request_with_reason(ignored);
+  }
+  [[nodiscard]] bool consume_keyframe_request_with_reason(
+      KeyframeRequestReason& reason) {
+    if (!needs_keyframe_request_.exchange(false, std::memory_order_acq_rel)) {
+      return false;
+    }
+    reason = static_cast<KeyframeRequestReason>(
+        pending_keyframe_reason_.load(std::memory_order_acquire));
+    return true;
   }
 
   struct Stats {
@@ -68,6 +87,7 @@ class VideoDecoder {
     std::uint64_t keyframes_rendered{};
     std::uint64_t dropped{};
     std::uint64_t errors{};
+    std::uint64_t idr_cooldown_rejects{};
     std::int32_t width{};
     std::int32_t height{};
     double push_max_gap_ms{};
@@ -94,7 +114,8 @@ class VideoDecoder {
                  std::string& error);
   void input_loop();
   void output_loop();
-  void request_keyframe_if_cooled(std::int64_t now_ns);
+  void request_keyframe_if_cooled(std::int64_t now_ns,
+                                  KeyframeRequestReason reason);
   void set_error(std::string message);
 
   int wake_fd_{-1};
@@ -117,6 +138,7 @@ class VideoDecoder {
   // MediaCodec emits nothing until it sees an IDR after configure/flush.
   std::atomic<bool> awaiting_keyframe_{true};
   std::atomic<bool> needs_keyframe_request_{false};
+  std::atomic<int> pending_keyframe_reason_{0};
   std::atomic<std::int64_t> last_idr_request_ns_{0};
   std::shared_ptr<Counters> counters_;
   std::atomic<std::int32_t> width_{0};

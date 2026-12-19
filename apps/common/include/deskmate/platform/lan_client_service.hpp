@@ -114,6 +114,14 @@ struct LanClientStats {
   std::uint64_t fec_recovered_frames{0};
   std::uint64_t unrecoverable_frames{0};
   std::uint64_t tcp_fallback_frames{0};
+  std::uint64_t udp_bytes_received{0};
+  std::uint64_t udp_data_bytes_received{0};
+  std::uint64_t udp_fec_bytes_received{0};
+  std::uint64_t udp_datagrams_received{0};
+  std::uint64_t udp_datagrams_accepted{0};
+  std::uint64_t tcp_video_frames{0};
+  std::uint64_t tcp_total_bytes_received{0};
+  std::uint64_t tcp_total_bytes_sent{0};
   std::uint32_t rx_bitrate_kbps{0};
   LanClientError last_error{LanClientError::None};
   std::string last_error_detail;
@@ -180,6 +188,7 @@ class LanClientSession {
 
  private:
   void send_udp_bind_burst();
+  void reset_stream_stats_locked() noexcept;
   void set_error(LanClientError err, std::string detail);
 
   LanIdentityStore& identity_store_;
@@ -205,8 +214,10 @@ class LanClientSession {
   bool udp_active_{false};
   bool fallback_tcp_{false};
   bool received_any_udp_{false};
-  std::optional<std::uint32_t> legacy_udp_keyframe_for_request_;
   std::optional<std::uint32_t> last_tcp_video_seq_;
+  std::optional<std::uint32_t> legacy_udp_keyframe_for_request_;
+  std::uint64_t tcp_rx_baseline_{0};
+  std::uint64_t tcp_tx_baseline_{0};
   std::uint8_t bind_retry_count_{0};
   std::uint32_t video_stream_id_{0};
   std::uint8_t key_epoch_{0};

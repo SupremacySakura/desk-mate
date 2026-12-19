@@ -63,6 +63,8 @@ class SessionLink final : public LinkSession {
   take_clipboard_texts() override;
   [[nodiscard]] std::uint32_t take_keyframe_request() override;
   [[nodiscard]] bool consume_local_keyframe_request() override;
+  [[nodiscard]] deskmate::platform::RecoveryRequestSource
+  local_keyframe_request_source() const override;
   [[nodiscard]] bool capture_requested() const override {
     if (is_lan_silenced()) {
       return false;
@@ -125,6 +127,9 @@ class SessionLink final : public LinkSession {
   [[nodiscard]] std::uint64_t reconnect_count() const override {
     return reconnects_.load(std::memory_order_relaxed);
   }
+  [[nodiscard]] std::uint64_t session_generation() const override {
+    return session_generation_.load(std::memory_order_relaxed);
+  }
   [[nodiscard]] std::uint64_t rx_bytes() const override;
   [[nodiscard]] std::uint64_t tx_bytes() const override;
   [[nodiscard]] bool transport_alive() const override;
@@ -159,6 +164,7 @@ class SessionLink final : public LinkSession {
   [[nodiscard]] std::shared_ptr<LinkTransport> snapshot_transport() const;
   void start_new_session(std::uint32_t video_stream_id,
                          std::uint32_t config_id);
+  void observe_config_first_frame_locked();
 
   static constexpr std::size_t kMaxPendingVideoFrames = 16;
   static constexpr std::size_t kMaxPendingAudioFrames = 8;
@@ -197,10 +203,16 @@ class SessionLink final : public LinkSession {
   std::atomic<std::uint64_t> idr_wait_rejects_{0};
   std::atomic<std::uint64_t> input_events_{0};
   std::atomic<std::uint64_t> reconnects_{0};
+  std::atomic<std::uint64_t> session_generation_{0};
+  std::atomic<std::uint64_t> local_forced_keyframe_requests_{0};
+  std::atomic<std::uint64_t> config_first_frame_requests_{0};
+  std::uint32_t last_config_first_frame_id_{0};
   std::atomic<std::uint32_t> requested_idr_{0};
   std::atomic<std::uint64_t> last_idr_request_ns_{0};
   std::atomic<bool> drop_until_keyframe_{false};
   std::atomic<bool> local_keyframe_pending_{false};
+  std::atomic<deskmate::platform::RecoveryRequestSource>
+      local_keyframe_source_{deskmate::platform::RecoveryRequestSource::Unknown};
   std::atomic<std::uint64_t> last_local_idr_request_ns_{0};
   std::uint32_t next_config_id_{1};
 };

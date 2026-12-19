@@ -40,6 +40,12 @@ class HostSession {
   [[nodiscard]] ClientPlatform peer_platform() const;
   [[nodiscard]] const std::optional<SchedulerIdrRequest>& pending_idr_request()
       const;
+  [[nodiscard]] const std::optional<SchedulerRecoveryCompletion>&
+  last_recovery_completion() const;
+  [[nodiscard]] SchedulerRecoveryStats recovery_stats() const;
+  [[nodiscard]] SchedulerOutputStats output_stats() const;
+  [[nodiscard]] std::size_t pending_recovery_count() const;
+  [[nodiscard]] std::vector<SchedulerRecoveryRecord> recovery_records() const;
   [[nodiscard]] bool has_pending_output() const;
   [[nodiscard]] std::size_t pending_video_bytes() const;
   [[nodiscard]] bool capture_encoding_intent() const;

@@ -222,7 +222,60 @@ struct LanLinkMetrics {
   bool fallback_tcp{false};
   std::uint64_t udp_frames_sent{0};
   std::uint64_t tcp_fallback_frames{0};
+  // Bytes returned by successful UDP sends. udp_bytes_sent always equals
+  // udp_data_bytes_sent + udp_fec_bytes_sent, including completed shards from
+  // a frame that later failed and fell back to TCP.
+  std::uint64_t udp_bytes_sent{0};
+  std::uint64_t udp_data_bytes_sent{0};
+  std::uint64_t udp_fec_bytes_sent{0};
+  std::uint64_t udp_datagrams_sent{0};
+  std::uint64_t udp_frames_failed{0};
+  // Bytes from the final datagram when send returned Ok with a short write.
+  // Those bytes are already included in udp_bytes_sent and the data/FEC split.
+  std::uint64_t udp_partial_bytes_sent{0};
+  std::uint64_t fallback_no_bind_frames{0};
+  std::uint64_t fallback_config_frames{0};
+  std::uint64_t fallback_frame_too_large_frames{0};
+  std::uint64_t fallback_session_gate_frames{0};
+  std::uint64_t fallback_stream_mismatch_frames{0};
+  std::uint64_t fallback_send_error_frames{0};
+  std::uint64_t fallback_attempts{0};
+  // TCP fallback frames accepted into the HostSession scheduler queue
+  // (VideoSendStatus::Sent == SchedulerQueueStatus::Queued; does not imply
+  // wire completion on the TCP socket).
+  std::uint64_t fallback_tcp_queued_frames{0};
+  // TCP fallback frames rejected by HostSession::send_video_frame
+  // (e.g. IdrRequired, NotStreaming, Paused, QueueFull/Invalid).
+  std::uint64_t fallback_tcp_rejected_frames{0};
+  // Compatibility alias for fallback_tcp_queued_frames (scheduler-enqueued,
+  // not wire-completed).
+  std::uint64_t fallback_tcp_sent_frames{0};
+  std::uint64_t fallback_resolved_attempts{0};
 };
+
+// Pure accounting state for a single fragmented UDP video frame send loop.
+struct LanUdpFrameSendAccounting {
+  std::uint64_t sent_bytes{0};
+  std::uint64_t sent_data_bytes{0};
+  std::uint64_t sent_fec_bytes{0};
+  std::uint64_t sent_datagrams{0};
+  std::uint64_t partial_bytes{0};
+  std::size_t failed_shard_index{0};
+  bool failed{false};
+};
+
+// Records one shard send result into `acc`. Returns true when the full shard
+// succeeded so the caller can continue, or false on send error / short write.
+[[nodiscard]] bool record_lan_udp_shard_result(
+    LanUdpFrameSendAccounting& acc, std::size_t shard_index,
+    std::size_t data_shards, std::size_t datagram_size,
+    deskmate::protocol::IoResult result) noexcept;
+
+// Commits `acc` into `metrics` and returns UdpSent on full-frame success or
+// FallbackToTcp when a shard failed/short-wrote.
+[[nodiscard]] LanVideoSendOutcome finalize_lan_udp_frame_send_accounting(
+    LanLinkMetrics& metrics, const LanUdpFrameSendAccounting& acc,
+    std::size_t data_shards) noexcept;
 
 // Per-session UDP/RS-FEC video sender with DMBD bind authentication, >240KB
 // automatic TCP fallback, and 0x1C LanTransportFeedback AIMD bitrate control.
@@ -285,6 +338,12 @@ class LanUdpVideoSender {
   [[nodiscard]] bool is_udp_bound() const noexcept;
   [[nodiscard]] bool is_fallback_tcp() const noexcept;
   [[nodiscard]] LanLinkMetrics metrics() const noexcept;
+  void reset_stream_metrics() noexcept;
+  // Records the outcome of attempting to enqueue a TCP fallback frame into
+  // HostSession::send_video_frame (VideoSendStatus::Sent means Queued only).
+  void record_tcp_fallback_queued(bool queued) noexcept;
+  // Compatibility wrapper forwarding to record_tcp_fallback_queued().
+  void record_tcp_fallback_sent(bool sent) noexcept;
 
  private:
   mutable std::mutex mutex_;
@@ -296,6 +355,7 @@ class LanUdpVideoSender {
   deskmate::lan::LanVideoFragmenter fragmenter_;
   deskmate::lan::LanAbrController abr_;
   const std::uint32_t configured_max_bitrate_kbps_;
+  void reset_stream_metrics_locked() noexcept;
 
   deskmate::protocol::LanFecMode fec_mode_{
       deskmate::protocol::LanFecMode::Auto};

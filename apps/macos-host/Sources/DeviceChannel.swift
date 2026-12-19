@@ -15,6 +15,10 @@ struct BridgeLinkSnapshot: Decodable {
     let framesRejected: UInt64
     let framesDroppedBacklog: UInt64
     let idrWaitRejects: UInt64?
+    let idrRejectWindow: UInt64?
+    let idrRejectWindowEpoch: UInt64?
+    let idrRejectWindowRollbackCount: UInt64?
+    let idrRejectWindowRollbackDetected: Bool?
     let invalidRejects: UInt64?
     let otherRejects: UInt64?
     let writeTimeouts: UInt64?
@@ -43,6 +47,87 @@ struct BridgeLinkSnapshot: Decodable {
     let lanFecRecovered: UInt32?
     let lanUnrecoverable: UInt32?
     let lanTargetBitrateKbps: UInt32?
+    let sessionGeneration: UInt64?
+    let sendWindowFrames: UInt64?
+    let sendWindowElapsedNs: UInt64?
+    let sendWindowEpoch: UInt64?
+    let sendWindowLastCompleted: UInt64?
+    let sendWindowRollbackCount: UInt64?
+    let sendWindowRollbackDetected: Bool?
+    let lanUdpBytesSent: UInt64?
+    let lanUdpFramesSent: UInt64?
+    let udpFramesCompleted: UInt64?
+    let udpFramesCompletedWindow: UInt64?
+    let udpFramesCompletedWindowLast: UInt64?
+    let lanTcpFallbackFrames: UInt64?
+    let lanFallbackAttempts: UInt64?
+    let lanFallbackTcpQueuedFrames: UInt64?
+    let lanFallbackTcpRejectedFrames: UInt64?
+    let lanFallbackResolvedAttempts: UInt64?
+    let tcpFramesWritten: UInt64?
+    let tcpFramesWrittenWindow: UInt64?
+    let tcpFramesWrittenWindowLast: UInt64?
+    let usbFramesSubmitAccepted: UInt64?
+    let usbFramesSubmitAcceptedWindow: UInt64?
+    let usbFramesSubmitAcceptedWindowLast: UInt64?
+    let tcpBytesWritten: UInt64?
+    let usbBytesSubmitAccepted: UInt64?
+    let usbCompletionAvailable: Bool?
+    let schedulerFramesEnqueued: UInt64?
+    let schedulerFramesEnqueuedWindow: UInt64?
+    let schedulerFramesEnqueuedWindowLast: UInt64?
+    let schedulerFramesSubmitted: UInt64?
+    let schedulerFramesFailed: UInt64?
+    let schedulerFramesDropped: UInt64?
+    let schedulerBytesEnqueued: UInt64?
+    let schedulerBytesSubmitted: UInt64?
+    let schedulerBytesCompleted: UInt64?
+    let schedulerBytesPartial: UInt64?
+    let lanUdpDataBytesSent: UInt64?
+    let lanUdpFecBytesSent: UInt64?
+    let lanUdpDatagramsSent: UInt64?
+    let lanUdpFramesFailed: UInt64?
+    let lanUdpPartialBytesSent: UInt64?
+    let lanFallbackNoBindFrames: UInt64?
+    let lanFallbackConfigFrames: UInt64?
+    let lanFallbackTooLargeFrames: UInt64?
+    let lanFallbackSessionGateFrames: UInt64?
+    let lanFallbackStreamMismatchFrames: UInt64?
+    let lanFallbackSendErrorFrames: UInt64?
+    let lanUdpWindowBytes: UInt64?
+    let lanTcpWindowBytes: UInt64?
+    let lanFecWindow: UInt64?
+    let lanUnrecoverableWindow: UInt64?
+    let lanUdpWindowLastCompleted: UInt64?
+    let lanTcpWindowLastCompleted: UInt64?
+    let lanFecWindowLastCompleted: UInt64?
+    let lanUnrecoverableWindowLastCompleted: UInt64?
+    let lanUdpWindowRollbackCount: UInt64?
+    let lanTcpWindowRollbackCount: UInt64?
+    let lanFecWindowRollbackCount: UInt64?
+    let lanUnrecoverableWindowRollbackCount: UInt64?
+    let lanUdpWindowRollbackDetected: Bool?
+    let lanTcpWindowRollbackDetected: Bool?
+    let lanFecWindowRollbackDetected: Bool?
+    let lanUnrecoverableWindowRollbackDetected: Bool?
+    let idrRecoveryGeneration: UInt64?
+    let idrRecoveryRequests: UInt64?
+    let idrRecoveryPeerRequests: UInt64?
+    let idrRecoveryCongestionRequests: UInt64?
+    let idrRecoveryLocalModeRequests: UInt64?
+    let idrRecoveryFirstWrites: UInt64?
+    let idrRecoveryCompleted: UInt64?
+    let idrRecoveryActiveRecords: UInt64?
+    let idrRecoveryHasLastWait: Bool?
+    let idrRecoveryLastWaitNs: UInt64?
+    let idrRecoveryMaxWaitNs: UInt64?
+    let idrRecoveryLastSource: String?
+    let idrRecoveryLastWaitSource: String?
+    let idrRecoveryLastCompletedSource: String?
+    let idrRecoveryLastRequestSource: String?
+    let idrRecoveryFirstWriteSemantics: String?
+    let configFirstFrameRequests: UInt64?
+    let lastReconnectDurationMs: UInt64?
     let error: String
 }
 
@@ -56,6 +141,12 @@ struct BridgeSnapshot: Decodable {
     let passivelyDisconnectedIds: [String]?
     let passivelyDisconnectedNames: [String]?
     let lastPassiveDisconnectError: String?
+    let lastDisconnectValid: Bool?
+    let lastDisconnectReason: String?
+    let lastDisconnectGeneration: UInt64?
+    let lastDisconnectLinkId: UInt64?
+    let lastDisconnectAtUnixMs: UInt64?
+    let lastReconnectAttempts: UInt64?
     let state: String
     let running: Bool
     let negotiated: String

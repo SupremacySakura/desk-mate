@@ -794,6 +794,8 @@ void test_session_link_oversized_keyframe_requests_local_idr() {
   CHECK(link.stats().frames_sent == 0U);
   CHECK(link.stats().frames_dropped == 1U);
   CHECK(link.consume_local_keyframe_request());
+  CHECK(link.local_keyframe_request_source() ==
+        deskmate::platform::RecoveryRequestSource::QueueOverflow);
   CHECK(!link.consume_local_keyframe_request());
 
   // While drop_until_keyframe_ remains true, consume_local_keyframe_request()
@@ -6216,7 +6218,470 @@ void test_windows_zero_win32_native_ui_redline() {
 
 }  // namespace
 
+void test_windows_send_stats_usb_and_lan_semantics() {
+  using namespace deskmate::protocol;
+  using namespace deskmate::windows;
+
+  struct DuplexPipe {
+    std::mutex mutex;
+    std::vector<std::uint8_t> host_to_client;
+    std::vector<std::uint8_t> client_to_host;
+    bool block_host_writes{false};
+    bool partial_then_close{false};
+    std::size_t partial_limit{0};
+    bool alive{true};
+    std::uint64_t tx_bytes{0};
+    std::uint64_t rx_bytes{0};
+  };
+
+  class ControllableHostTransport final : public LinkTransport {
+   public:
+    ControllableHostTransport(
+        std::shared_ptr<DuplexPipe> p, bool is_lan,
+        std::unique_ptr<deskmate::platform::LanUdpVideoSender> udp = nullptr)
+        : pipe_(std::move(p)), is_lan_(is_lan), udp_(std::move(udp)) {}
+
+    IoResult read(std::span<std::uint8_t> dst) override {
+      std::lock_guard lock(pipe_->mutex);
+      if (pipe_->client_to_host.empty()) {
+        return {IoStatus::WouldBlock, 0};
+      }
+      const std::size_t n = std::min(dst.size(), pipe_->client_to_host.size());
+      std::memcpy(dst.data(), pipe_->client_to_host.data(), n);
+      pipe_->client_to_host.erase(pipe_->client_to_host.begin(),
+                                  pipe_->client_to_host.begin() +
+                                      static_cast<std::ptrdiff_t>(n));
+      pipe_->rx_bytes += n;
+      return {IoStatus::Ok, n};
+    }
+
+    IoResult write(std::span<const std::uint8_t> src) override {
+      std::lock_guard lock(pipe_->mutex);
+      if (pipe_->partial_then_close) {
+        const std::size_t n = std::min(src.size(), pipe_->partial_limit);
+        if (n > 0) {
+          pipe_->host_to_client.insert(pipe_->host_to_client.end(), src.begin(),
+                                       src.begin() +
+                                           static_cast<std::ptrdiff_t>(n));
+          pipe_->tx_bytes += n;
+        }
+        pipe_->partial_limit = 0;
+        pipe_->alive = false;
+        return {IoStatus::Closed, n};
+      }
+      if (pipe_->block_host_writes) {
+        return {IoStatus::WouldBlock, 0};
+      }
+      pipe_->host_to_client.insert(pipe_->host_to_client.end(), src.begin(),
+                                   src.end());
+      pipe_->tx_bytes += src.size();
+      return {IoStatus::Ok, src.size()};
+    }
+
+    [[nodiscard]] bool alive() const override {
+      std::lock_guard lock(pipe_->mutex);
+      return pipe_->alive;
+    }
+    [[nodiscard]] std::uint64_t rx_bytes() const override {
+      std::lock_guard lock(pipe_->mutex);
+      return pipe_->rx_bytes;
+    }
+    [[nodiscard]] std::uint64_t tx_bytes() const override {
+      std::lock_guard lock(pipe_->mutex);
+      return pipe_->tx_bytes;
+    }
+    [[nodiscard]] bool is_lan_transport() const override { return is_lan_; }
+    [[nodiscard]] deskmate::platform::LanUdpVideoSender* lan_udp_sender()
+        override {
+      return udp_.get();
+    }
+    [[nodiscard]] const deskmate::platform::LanUdpVideoSender* lan_udp_sender()
+        const override {
+      return udp_.get();
+    }
+    [[nodiscard]] deskmate::platform::LanLinkMetrics lan_metrics()
+        const override {
+      return udp_ != nullptr ? udp_->metrics()
+                             : deskmate::platform::LanLinkMetrics{};
+    }
+
+   private:
+    std::shared_ptr<DuplexPipe> pipe_;
+    bool is_lan_{false};
+    std::unique_ptr<deskmate::platform::LanUdpVideoSender> udp_;
+  };
+
+  class ClientPipeTransport final : public ByteIo {
+   public:
+    explicit ClientPipeTransport(std::shared_ptr<DuplexPipe> p)
+        : pipe_(std::move(p)) {}
+    IoResult read(std::span<std::uint8_t> dst) override {
+      std::lock_guard lock(pipe_->mutex);
+      if (pipe_->host_to_client.empty()) {
+        return {IoStatus::WouldBlock, 0};
+      }
+      const std::size_t n = std::min(dst.size(), pipe_->host_to_client.size());
+      std::memcpy(dst.data(), pipe_->host_to_client.data(), n);
+      pipe_->host_to_client.erase(pipe_->host_to_client.begin(),
+                                  pipe_->host_to_client.begin() +
+                                      static_cast<std::ptrdiff_t>(n));
+      return {IoStatus::Ok, n};
+    }
+    IoResult write(std::span<const std::uint8_t> src) override {
+      std::lock_guard lock(pipe_->mutex);
+      pipe_->client_to_host.insert(pipe_->client_to_host.end(), src.begin(),
+                                   src.end());
+      return {IoStatus::Ok, src.size()};
+    }
+
+   private:
+    std::shared_ptr<DuplexPipe> pipe_;
+  };
+
+  auto handshake_to_streaming = [](SessionLink& host_link,
+                                   DeviceSession& client_session) {
+    for (int i = 0; i < 24 && host_link.state() != SessionState::Streaming;
+         ++i) {
+      host_link.pump();
+      client_session.pump();
+    }
+    CHECK(host_link.state() == SessionState::Streaming);
+  };
+
+  // --- Scenario A: Windows USB SessionLink (submit-accepted != completed,
+  //     WouldBlock & partial-write interrupt do not count as completed) ---
+  {
+    auto pipe = std::make_shared<DuplexPipe>();
+    deskmate::platform::AoaIdentity id;
+    id.product = "UsbTablet";
+    id.port_path = "1:1";
+    SessionLink usb_link(
+        std::make_unique<ControllableHostTransport>(pipe, false), id, 101U,
+        0x1001U, 1U, 1920, 1200, 60, false, false);
+
+    DeviceSessionConfig dev_cfg{};
+    dev_cfg.session_nonce = 201U;
+    dev_cfg.client_platform = ClientPlatform::Android;
+    dev_cfg.capabilities.resolutions = {{1920, 1200, 60}};
+    dev_cfg.capabilities.encoders = {VideoEncoder::H264};
+    dev_cfg.capabilities.pixel_formats = {PixelFormat::Nv12};
+    ClientPipeTransport client_io(pipe);
+    ManualClock clock;
+    DeviceSession client(client_io, clock, dev_cfg, nullptr);
+    client.start();
+    handshake_to_streaming(usb_link, client);
+
+    const std::vector<std::uint8_t> idr_frame = {0x00, 0x00, 0x00, 0x01, 0x65,
+                                                 0x10, 0x20, 0x30, 0x40};
+    {
+      std::lock_guard lock(pipe->mutex);
+      pipe->block_host_writes = true;
+    }
+    usb_link.submit_video(idr_frame, 1000U, true);
+    usb_link.pump();
+    auto st = usb_link.stats();
+    CHECK(!st.is_lan);
+    CHECK(!st.usb_completion_available);
+    CHECK(st.frames_sent == 1U);  // compat accepted
+    CHECK(st.scheduler_video_frames_enqueued == 1U);
+    CHECK(st.scheduler_video_frames_completed == 0U);  // blocked, not written
+    CHECK(st.usb_video_bytes_submit_accepted == 0U);
+    CHECK(st.tcp_video_bytes_written == 0U);
+    CHECK(st.scheduler_video_bytes_completed == 0U);
+
+    // Unblock USB write -> submit-accepted increments, completion still unavailable.
+    {
+      std::lock_guard lock(pipe->mutex);
+      pipe->block_host_writes = false;
+    }
+    usb_link.pump();
+    st = usb_link.stats();
+    CHECK(st.scheduler_video_frames_completed == 1U);
+    CHECK(!st.usb_completion_available);
+    CHECK(st.usb_video_bytes_submit_accepted > 0U);
+    CHECK(st.tcp_video_bytes_written == 0U);
+    CHECK(st.scheduler_video_bytes_completed == 0U);
+    CHECK(st.udp_frames_sent == 0U);
+    const std::uint64_t usb_accepted_bytes_after_first =
+        st.usb_video_bytes_submit_accepted;
+
+    // Partial write then disconnect -> failed increments, partial bytes recorded,
+    // completed stays 1 and USB completed bytes remains 0.
+    const std::vector<std::uint8_t> p_frame = {0x00, 0x00, 0x00, 0x01, 0x41,
+                                               0x55, 0x66, 0x77, 0x88};
+    {
+      std::lock_guard lock(pipe->mutex);
+      pipe->partial_then_close = true;
+      pipe->partial_limit = 10U;
+    }
+    usb_link.submit_video(p_frame, 2000U, false);
+    usb_link.pump();
+    st = usb_link.stats();
+    CHECK(st.scheduler_video_frames_completed == 1U);
+    CHECK(st.usb_video_bytes_submit_accepted == usb_accepted_bytes_after_first);
+    CHECK(st.scheduler_video_bytes_completed == 0U);
+    CHECK(st.scheduler_video_frames_failed == 1U);
+    CHECK(st.scheduler_video_bytes_partial == 10U);
+    usb_link.stop();
+  }
+
+  // --- Scenario B: Windows LAN SessionLink (TCP fallback attempt/reject/queue
+  //     and post-enqueue WouldBlock vs TCP written) ---
+  {
+    auto pipe = std::make_shared<DuplexPipe>();
+    std::array<std::uint8_t, deskmate::lan::kAeadKeySize> udp_key{};
+    udp_key.fill(0x3CU);
+    auto udp = std::make_unique<deskmate::platform::LanUdpVideoSender>(
+        udp_key, 0x22223333U);
+
+    deskmate::platform::AoaIdentity id;
+    id.product = "LanTablet";
+    id.port_path = "lan:127.0.0.1";
+    SessionLink lan_link(
+        std::make_unique<ControllableHostTransport>(pipe, true, std::move(udp)),
+        id, 102U, 0x2002U, 1U, 1920, 1200, 60, false, false);
+
+    DeviceSessionConfig dev_cfg{};
+    dev_cfg.session_nonce = 202U;
+    dev_cfg.client_platform = ClientPlatform::Android;
+    dev_cfg.capabilities.resolutions = {{1920, 1200, 60}};
+    dev_cfg.capabilities.encoders = {VideoEncoder::H264};
+    dev_cfg.capabilities.pixel_formats = {PixelFormat::Nv12};
+    ClientPipeTransport client_io(pipe);
+    ManualClock clock;
+    DeviceSession client(client_io, clock, dev_cfg, nullptr);
+    client.start();
+    handshake_to_streaming(lan_link, client);
+
+    // 1. P-frame before first IDR -> UDP falls back (no peer bind), TCP rejects
+    //    with IdrRequired -> fallback_attempts == 1, rejected == 1, queued == 0.
+    const std::vector<std::uint8_t> p_frame = {0x00, 0x00, 0x00, 0x01, 0x41,
+                                               0x01, 0x02, 0x03};
+    lan_link.submit_video(p_frame, 1000U, false);
+    lan_link.pump();
+    auto st = lan_link.stats();
+    CHECK(st.is_lan);
+    CHECK(st.udp_frames_sent == 0U);
+    CHECK(st.fallback_attempts == 1U);
+    CHECK(st.fallback_tcp_rejected_frames == 1U);
+    CHECK(st.fallback_tcp_queued_frames == 0U);
+    CHECK(st.fallback_resolved_attempts == 1U);
+    CHECK(st.scheduler_video_frames_enqueued == 0U);
+
+    // 2. IDR with TCP blocked -> fallback_tcp_queued_frames == 1,
+    //    scheduler enqueued == 1, but tcpWritten (completed) == 0.
+    const std::vector<std::uint8_t> idr_frame = {0x00, 0x00, 0x00, 0x01, 0x65,
+                                                 0x0A, 0x0B, 0x0C};
+    {
+      std::lock_guard lock(pipe->mutex);
+      pipe->block_host_writes = true;
+    }
+    lan_link.submit_video(idr_frame, 2000U, true);
+    lan_link.pump();
+    st = lan_link.stats();
+    CHECK(st.fallback_attempts == 2U);
+    CHECK(st.fallback_tcp_queued_frames == 1U);
+    CHECK(st.fallback_tcp_rejected_frames == 1U);
+    CHECK(st.fallback_resolved_attempts == 2U);
+    CHECK(st.scheduler_video_frames_enqueued == 1U);
+    CHECK(st.scheduler_video_frames_completed == 0U);
+    CHECK(st.tcp_video_bytes_written == 0U);
+    CHECK(st.scheduler_video_bytes_completed == 0U);
+    CHECK(st.usb_video_bytes_submit_accepted == 0U);
+
+    // Unblock TCP -> now tcpWritten (completed) == 1 with matching written bytes.
+    {
+      std::lock_guard lock(pipe->mutex);
+      pipe->block_host_writes = false;
+    }
+    lan_link.pump();
+    st = lan_link.stats();
+    CHECK(st.scheduler_video_frames_completed == 1U);
+    CHECK(st.tcp_video_bytes_written > 0U);
+    CHECK(st.scheduler_video_bytes_completed == st.tcp_video_bytes_written);
+    CHECK(st.usb_video_bytes_submit_accepted == 0U);
+    CHECK(st.udp_frames_sent == 0U);
+    lan_link.stop();
+  }
+}
+
+void test_windows_idr_recovery_diagnostics_and_control_paths() {
+  using namespace deskmate::protocol;
+  using namespace deskmate::windows;
+
+  struct DuplexPipe {
+    std::mutex mutex;
+    std::vector<std::uint8_t> h2d;
+    std::vector<std::uint8_t> d2h;
+  };
+  struct HostTransport final : LinkTransport {
+    std::shared_ptr<DuplexPipe> pipe;
+    bool lan{false};
+    HostTransport(std::shared_ptr<DuplexPipe> p, bool is_lan_mode)
+        : pipe(std::move(p)), lan(is_lan_mode) {}
+    IoResult read(std::span<std::uint8_t> dst) override {
+      std::lock_guard lock(pipe->mutex);
+      if (pipe->d2h.empty()) return {IoStatus::WouldBlock, 0};
+      const std::size_t n = std::min(dst.size(), pipe->d2h.size());
+      std::memcpy(dst.data(), pipe->d2h.data(), n);
+      pipe->d2h.erase(pipe->d2h.begin(),
+                      pipe->d2h.begin() + static_cast<std::ptrdiff_t>(n));
+      return {IoStatus::Ok, n};
+    }
+    IoResult write(std::span<const std::uint8_t> src) override {
+      std::lock_guard lock(pipe->mutex);
+      pipe->h2d.insert(pipe->h2d.end(), src.begin(), src.end());
+      return {IoStatus::Ok, src.size()};
+    }
+    [[nodiscard]] bool alive() const override { return true; }
+    [[nodiscard]] bool is_lan_transport() const override { return lan; }
+  };
+  struct DevIo final : ByteIo {
+    std::shared_ptr<DuplexPipe> pipe;
+    explicit DevIo(std::shared_ptr<DuplexPipe> p) : pipe(std::move(p)) {}
+    IoResult read(std::span<std::uint8_t> dst) override {
+      std::lock_guard lock(pipe->mutex);
+      if (pipe->h2d.empty()) return {IoStatus::WouldBlock, 0};
+      const std::size_t n = std::min(dst.size(), pipe->h2d.size());
+      std::memcpy(dst.data(), pipe->h2d.data(), n);
+      pipe->h2d.erase(pipe->h2d.begin(),
+                      pipe->h2d.begin() + static_cast<std::ptrdiff_t>(n));
+      return {IoStatus::Ok, n};
+    }
+    IoResult write(std::span<const std::uint8_t> src) override {
+      std::lock_guard lock(pipe->mutex);
+      pipe->d2h.insert(pipe->d2h.end(), src.begin(), src.end());
+      return {IoStatus::Ok, src.size()};
+    }
+  };
+
+  auto pipe = std::make_shared<DuplexPipe>();
+  deskmate::platform::AoaIdentity id;
+  id.product = "DiagTablet";
+  id.port_path = "1:7";
+  SessionLink link(std::make_unique<HostTransport>(pipe, false), id, 77U,
+                   0x12345678U, 1U, 1920, 1200, 60, false, true);
+  link.set_mirror_available(true);
+
+  DevIo dev_io(pipe);
+  SteadyClock clock;
+  auto dcfg = deskmate::platform::make_device_session_config(
+      0xCAFE1234U, 1920, 1200, 60, false);
+  dcfg.capabilities.resolutions = {{1920, 1200, 60}, {1920, 1080, 60}};
+  DeviceSession dev(dev_io, clock, dcfg, nullptr);
+  dev.start();
+  for (int i = 0; i < 20; ++i) {
+    dev.pump();
+    link.pump();
+    if (link.state() == SessionState::Streaming) break;
+  }
+  CHECK(link.state() == SessionState::Streaming);
+  link.submit_video(std::vector<std::uint8_t>{0x00, 0x00, 0x00, 0x01, 0x65}, 1U,
+                    true);
+  link.pump();
+  dev.pump();
+  CHECK(dev.state() == SessionState::Streaming);
+
+  // 1. AwaitingFirstIdr config first-frame must NOT impersonate congestion.
+  CHECK(link.request_resolution_reconfigure(1920, 1080, 60));
+  bool saw_awaiting = false;
+  for (int i = 0; i < 30; ++i) {
+    link.pump();
+    dev.pump();
+    if (link.is_awaiting_first_idr()) {
+      saw_awaiting = true;
+      break;
+    }
+  }
+  CHECK(saw_awaiting);
+  const std::uint32_t cfg_req_id = link.take_keyframe_request();
+  CHECK(cfg_req_id != 0U);
+  auto st = link.stats();
+  CHECK(st.config_first_frame_requests == 1U);
+  CHECK(st.idr_recovery_requests == 0U);
+  CHECK(st.idr_recovery_congestion_requests == 0U);
+  // Complete reconfiguration with first IDR.
+  link.submit_video(std::vector<std::uint8_t>{0x00, 0x00, 0x00, 0x01, 0x65}, 2U,
+                    true);
+  for (int i = 0; i < 10; ++i) {
+    link.pump();
+    dev.pump();
+  }
+  CHECK(link.state() == SessionState::Streaming);
+
+  // 2. LocalModeRecovery must NOT impersonate peer_request.
+  CHECK(link.set_work_mode(WorkMode::MirrorDisplay) == SessionCommandStatus::Ok);
+  st = link.stats();
+  CHECK(st.idr_recovery_requests == 1U);
+  CHECK(st.idr_recovery_local_mode_requests == 1U);
+  CHECK(st.idr_recovery_peer_requests == 0U);
+  CHECK(st.idr_recovery_last_request_source == "local_mode_recovery");
+  CHECK(link.take_keyframe_request() != 0U);
+  link.submit_video(std::vector<std::uint8_t>{0x00, 0x00, 0x00, 0x01, 0x65}, 3U,
+                    true);
+  link.pump();
+  st = link.stats();
+  CHECK(st.idr_recovery_first_writes == 1U);
+  CHECK(st.idr_recovery_completed == 1U);
+  CHECK(st.idr_recovery_has_last_wait);
+  CHECK(st.idr_recovery_last_wait_source == "local_mode_recovery");
+  CHECK(st.idr_recovery_last_completed_source == "local_mode_recovery");
+  CHECK(st.idr_recovery_last_source == "local_mode_recovery");
+
+  // 3. Peer request + local forced keyframe: local forced keyframe is counted
+  //    separately and must NOT clear or corrupt the pending peer request.
+  CHECK(dev.request_idr() == SessionCommandStatus::Ok);
+  for (int i = 0; i < 10; ++i) {
+    dev.pump();
+    link.pump();
+  }
+  const std::uint32_t peer_id = link.take_keyframe_request();
+  CHECK(peer_id != 0U);
+  // Duplicate poll within 250ms returns 0; once the 250ms retry window expires
+  // while still pending, returns the original ID while stats still count once.
+  CHECK(link.take_keyframe_request() == 0U);
+  std::this_thread::sleep_for(std::chrono::milliseconds(90));
+  CHECK(link.take_keyframe_request() == 0U);
+  std::this_thread::sleep_for(std::chrono::milliseconds(180));
+  CHECK(link.take_keyframe_request() == peer_id);
+  CHECK(link.take_keyframe_request() == 0U);
+  st = link.stats();
+  CHECK(st.idr_recovery_requests == 2U);
+  CHECK(st.idr_recovery_peer_requests == 1U);
+  // Trigger local forced keyframe via oversized frame drop.
+  link.submit_video(std::vector<std::uint8_t>(769U * 1024U, 0x65), 4U, true);
+  link.pump();
+  CHECK(link.consume_local_keyframe_request());
+  st = link.stats();
+  CHECK(st.local_forced_keyframe_requests == 1U);
+  CHECK(st.idr_recovery_peer_requests == 1U);
+  CHECK(st.idr_recovery_completed == 1U);  // peer request still pending
+
+  // Fulfill with normal IDR -> peer request completes, stats stay invariant on re-read.
+  link.submit_video(std::vector<std::uint8_t>{0x00, 0x00, 0x00, 0x01, 0x65}, 5U,
+                    true);
+  link.pump();
+  const auto st1 = link.stats();
+  const auto st2 = link.stats();
+  CHECK(st1.idr_recovery_requests == 2U);
+  CHECK(st1.idr_recovery_peer_requests == 1U);
+  CHECK(st1.idr_recovery_local_mode_requests == 1U);
+  CHECK(st1.idr_recovery_first_writes == 2U);
+  CHECK(st1.idr_recovery_completed == 2U);
+  CHECK(st1.idr_recovery_last_source == "peer_request");
+  CHECK(st1.idr_recovery_last_wait_source == "peer_request");
+  CHECK(st1.idr_recovery_last_completed_source == "peer_request");
+  CHECK(st2.idr_recovery_requests == st1.idr_recovery_requests);
+  CHECK(st2.idr_recovery_completed == st1.idr_recovery_completed);
+  CHECK(st2.idr_recovery_last_wait_ns == st1.idr_recovery_last_wait_ns);
+
+  link.stop();
+  dev.stop();
+}
+
 int main() {
+  test_windows_send_stats_usb_and_lan_semantics();
+  test_windows_idr_recovery_diagnostics_and_control_paths();
   test_12k_budget_is_shared();
   test_injector_rejects_non_finite_input();
   test_injector_target_can_be_updated();

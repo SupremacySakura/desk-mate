@@ -540,6 +540,21 @@ void test_full_e2e_session_udp_fec_tcp_fallback_and_abr() {
     }
   }
   CHECK(udp_received_count == 10);
+  {
+    const auto udp_client_stats = lan_client.stats();
+    const auto udp_host_metrics = host_peer.udp_video->metrics();
+    CHECK(udp_client_stats.udp_bytes_received > 0U);
+    CHECK(udp_client_stats.udp_bytes_received ==
+          udp_client_stats.udp_data_bytes_received +
+              udp_client_stats.udp_fec_bytes_received);
+    CHECK(udp_client_stats.udp_datagrams_accepted > 0U);
+    CHECK(udp_client_stats.udp_datagrams_received >=
+          udp_client_stats.udp_datagrams_accepted);
+    CHECK(udp_client_stats.udp_bytes_received <=
+          udp_host_metrics.udp_bytes_sent);
+    CHECK(udp_client_stats.tcp_video_frames <= 1U);
+    CHECK(udp_client_stats.tcp_total_bytes_received > 0U);
+  }
 
   // A small requested IDR fits UDP, but the session needs its recovery ID.
   // Exercise the same routing as both hosts and verify the gate reopens.
@@ -573,11 +588,18 @@ void test_full_e2e_session_udp_fec_tcp_fallback_and_abr() {
   CHECK(host_session.pending_idr_request().has_value());
   const std::vector<std::uint8_t> small_idr{0, 0, 0, 1, 0x65, 0x33, 0x44};
   CHECK(route(delta, 110'000, false) == Outcome::FallbackToTcp);
-  CHECK(host_session.send_video_frame(delta, 110'000, false) ==
-        deskmate::protocol::VideoSendStatus::IdrRequired);
+  const auto delta_status = host_session.send_video_frame(delta, 110'000, false);
+  host_peer.udp_video->record_tcp_fallback_sent(
+      delta_status == deskmate::protocol::VideoSendStatus::Sent);
+  CHECK(delta_status == deskmate::protocol::VideoSendStatus::IdrRequired);
+  CHECK(host_peer.udp_video->metrics().tcp_fallback_frames == 0U);
   CHECK(route(small_idr, 120'000, true) == Outcome::FallbackToTcp);
-  CHECK(host_session.send_video_frame(small_idr, 120'000, true) ==
-        deskmate::protocol::VideoSendStatus::Sent);
+  const bool idr_sent =
+      host_session.send_video_frame(small_idr, 120'000, true) ==
+      deskmate::protocol::VideoSendStatus::Sent;
+  host_peer.udp_video->record_tcp_fallback_sent(idr_sent);
+  CHECK(idr_sent);
+  CHECK(host_peer.udp_video->metrics().tcp_fallback_frames == 1U);
   for (int i = 0; i < 100 && dev_session.recovery_gated(); ++i) {
     pump_sessions();
     const auto media = lan_client.pump_media(dev_session, sim_now_us, 6'944, 1'500);
@@ -614,6 +636,7 @@ void test_full_e2e_session_udp_fec_tcp_fallback_and_abr() {
         deskmate::platform::LanVideoSendOutcome::FallbackToTcp);
   CHECK(host_session.send_video_frame(huge_frame, 200'000ULL, true) ==
         deskmate::protocol::VideoSendStatus::Sent);
+  host_peer.udp_video->record_tcp_fallback_sent(true);
 
   bool got_huge_tcp = false;
   for (int i = 0; i < 200; ++i) {
@@ -633,7 +656,16 @@ void test_full_e2e_session_udp_fec_tcp_fallback_and_abr() {
     std::this_thread::sleep_for(std::chrono::milliseconds(2));
   }
   CHECK(got_huge_tcp);
-  CHECK(lan_client.stats().tcp_fallback_frames >= 1);
+  {
+    const auto mixed_stats = lan_client.stats();
+    CHECK(mixed_stats.tcp_fallback_frames >= 1U);
+    CHECK(mixed_stats.tcp_video_frames >= 1U);
+    CHECK(mixed_stats.tcp_total_bytes_received > 0U);
+    CHECK(mixed_stats.udp_bytes_received > 0U);
+    CHECK(mixed_stats.udp_bytes_received ==
+          mixed_stats.udp_data_bytes_received +
+              mixed_stats.udp_fec_bytes_received);
+  }
 
   // Advance sim_now_us by 260ms so LanClientSession sends 0x1C LanTransportFeedback to Host.
   sim_now_us += 260'000ULL;
@@ -661,9 +693,97 @@ void test_full_e2e_session_udp_fec_tcp_fallback_and_abr() {
   CHECK(lan_client.stats().loss_ppm == 0);
 
   // A streaming TCP control channel alone is not a clean UDP sample.
-  sim_now_us += 260'000ULL;
-  CHECK(!lan_client.pump_media(dev_session, sim_now_us, 8'333ULL, 3'200U)
-             .feedback_sent);
+  {
+    const auto before_empty_fb = lan_client.stats();
+    CHECK(before_empty_fb.udp_active);
+    CHECK(!before_empty_fb.fallback_tcp);
+    sim_now_us += 260'000ULL;
+    CHECK(!lan_client.pump_media(dev_session, sim_now_us, 8'333ULL, 3'200U)
+               .feedback_sent);
+  }
+
+  // Switching from UDP to pure TCP on the same stream must clear all
+  // old-transport diagnostics without changing the negotiated behavior.
+  {
+    const auto before_switch = lan_client.stats();
+    CHECK(before_switch.udp_active);
+    CHECK(before_switch.udp_frames_completed > 0U);
+    CHECK(before_switch.udp_bytes_received > 0U);
+    CHECK(before_switch.tcp_total_bytes_received > 0U);
+    deskmate::protocol::LanVideoConfigMessage ack;
+    ack.flags = deskmate::protocol::kLanVideoConfigFlagAck |
+                deskmate::protocol::kLanVideoConfigFlagFallbackTcp;
+    ack.video_stream_id = 1;
+    ack.key_epoch = 0;
+    ack.fec_mode = deskmate::protocol::LanFecMode::High;
+    lan_client.handle_video_config_ack(ack, sim_now_us + 1);
+    const auto switched = lan_client.stats();
+    CHECK(!switched.udp_active);
+    CHECK(switched.fallback_tcp);
+    CHECK(switched.transport_label == "LAN TCP");
+    CHECK(switched.udp_frames_completed == 0U);
+    CHECK(switched.fec_recovered_frames == 0U);
+    CHECK(switched.unrecoverable_frames == 0U);
+    CHECK(switched.rx_bitrate_kbps == 0U);
+    CHECK(switched.rtt_us == 0U);
+    CHECK(switched.jitter_us == 0U);
+    CHECK(switched.loss_ppm == 0U);
+    CHECK(switched.udp_bytes_received == 0U);
+    CHECK(switched.udp_data_bytes_received == 0U);
+    CHECK(switched.udp_fec_bytes_received == 0U);
+    CHECK(switched.tcp_video_frames == 0U);
+    CHECK(switched.tcp_fallback_frames == 0U);
+    CHECK(switched.tcp_total_bytes_received == 0U);
+  }
+
+  // Re-enable UDP, populate the counters, then verify a stream switch also
+  // clears them even when the new stream is pure TCP.
+  {
+    deskmate::protocol::LanVideoConfigMessage ack;
+    ack.flags = deskmate::protocol::kLanVideoConfigFlagAck;
+    ack.udp_port = host_peer.udp_video->local_port();
+    ack.video_stream_id = 1;
+    ack.key_epoch = 0;
+    ack.fec_mode = deskmate::protocol::LanFecMode::High;
+    lan_client.handle_video_config_ack(ack, sim_now_us + 1);
+    CHECK(lan_client.stats().udp_active);
+
+    std::vector<std::uint8_t> frame(4096, 0x42);
+    frame[0] = 0x00;
+    frame[1] = 0x00;
+    frame[2] = 0x00;
+    frame[3] = 0x01;
+    frame[4] = 0x65;
+    CHECK(host_peer.udp_video->try_send_session_frame(
+              host_session, frame, 210'000ULL, true, clock.now_ns()) ==
+          deskmate::platform::LanVideoSendOutcome::UdpSent);
+    bool got_frame = false;
+    for (int i = 0; i < 100 && !got_frame; ++i) {
+      sim_now_us += 1'000ULL;
+      const auto out =
+          lan_client.pump_media(dev_session, sim_now_us, 8'333ULL, 1'500U);
+      got_frame = !out.udp_frames.empty();
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    CHECK(got_frame);
+    const auto before_stream_switch = lan_client.stats();
+    CHECK(before_stream_switch.udp_frames_completed > 0U);
+    CHECK(before_stream_switch.udp_bytes_received > 0U);
+
+    deskmate::protocol::LanVideoConfigMessage next_ack;
+    next_ack.flags = deskmate::protocol::kLanVideoConfigFlagAck |
+                     deskmate::protocol::kLanVideoConfigFlagFallbackTcp;
+    next_ack.video_stream_id = 2;
+    next_ack.key_epoch = 1;
+    next_ack.fec_mode = deskmate::protocol::LanFecMode::High;
+    lan_client.handle_video_config_ack(next_ack, sim_now_us + 1);
+    const auto stream_switched = lan_client.stats();
+    CHECK(!stream_switched.udp_active);
+    CHECK(stream_switched.fallback_tcp);
+    CHECK(stream_switched.udp_frames_completed == 0U);
+    CHECK(stream_switched.udp_bytes_received == 0U);
+    CHECK(stream_switched.tcp_total_bytes_received == 0U);
+  }
 
   lan_client.disconnect();
   std::error_code ec;
@@ -808,21 +928,69 @@ void test_udp_bind_retries_exhausted_auto_fallback_tcp() {
 
   // Advance 3 x 300ms retry windows: client should remain in udp_active while
   // sending the 3 bind retries.
+  lan_client.note_tcp_fallback_frame();
   for (int retry = 1; retry <= 3; ++retry) {
     sim_now_us += deskmate::platform::kLanUdpBindRetryDelayUs;
     (void)lan_client.pump_media(dev_session, sim_now_us, 16'667ULL, 2'000U);
     CHECK(lan_client.stats().udp_active);
     CHECK(!lan_client.stats().fallback_tcp);
   }
+  const auto before_fallback = lan_client.stats();
+  std::cout << "[fallback-diag] before: udp_active="
+            << before_fallback.udp_active
+            << " fallback_tcp=" << before_fallback.fallback_tcp
+            << " label='" << before_fallback.transport_label << "'"
+            << " rtt_us=" << before_fallback.rtt_us
+            << " tcp_video_frames=" << before_fallback.tcp_video_frames
+            << " tcp_fallback_frames=" << before_fallback.tcp_fallback_frames
+            << " tcp_rx=" << before_fallback.tcp_total_bytes_received
+            << " tcp_tx=" << before_fallback.tcp_total_bytes_sent << "\n";
+  CHECK(before_fallback.udp_active);
+  CHECK(!before_fallback.fallback_tcp);
+  CHECK(before_fallback.rtt_us == 2'000U);
+  CHECK(before_fallback.tcp_video_frames == 1U);
+  CHECK(before_fallback.tcp_fallback_frames == 1U);
+  CHECK(before_fallback.tcp_total_bytes_received > 0U);
+  CHECK(before_fallback.tcp_total_bytes_sent > 0U);
 
   // Advance one more 300ms window with still zero downlink UDP -> automatic
   // fallback to TCP and 0x1B with kLanVideoConfigFlagFallbackTcp sent to host.
+  const std::uint64_t raw_rx_at_fallback = lan_client.tcp_rx_bytes();
+  const std::uint64_t raw_tx_at_fallback = lan_client.tcp_tx_bytes();
   sim_now_us += deskmate::platform::kLanUdpBindRetryDelayUs;
   (void)lan_client.pump_media(dev_session, sim_now_us, 16'667ULL, 2'000U);
   const auto st = lan_client.stats();
+  std::cout << "[fallback-diag] after_auto_fallback: udp_active="
+            << st.udp_active << " fallback_tcp=" << st.fallback_tcp
+            << " label='" << st.transport_label << "'"
+            << " rtt_us=" << st.rtt_us
+            << " jitter_us=" << st.jitter_us
+            << " loss_ppm=" << st.loss_ppm
+            << " rx_kbps=" << st.rx_bitrate_kbps
+            << " tcp_video_frames=" << st.tcp_video_frames
+            << " tcp_fallback_frames=" << st.tcp_fallback_frames
+            << " tcp_rx=" << st.tcp_total_bytes_received
+            << " tcp_tx=" << st.tcp_total_bytes_sent << "\n";
   CHECK(!st.udp_active);
   CHECK(st.fallback_tcp);
   CHECK(st.transport_label == "LAN TCP (Fallback)");
+  CHECK(st.host_udp_port == 0U);
+  CHECK(st.rtt_us == 0U);
+  CHECK(st.jitter_us == 0U);
+  CHECK(st.loss_ppm == 0U);
+  CHECK(st.rx_bitrate_kbps == 0U);
+  CHECK(st.udp_frames_completed == 0U);
+  CHECK(st.fec_recovered_frames == 0U);
+  CHECK(st.unrecoverable_frames == 0U);
+  CHECK(st.udp_bytes_received == 0U);
+  CHECK(st.udp_data_bytes_received == 0U);
+  CHECK(st.udp_fec_bytes_received == 0U);
+  CHECK(st.udp_datagrams_received == 0U);
+  CHECK(st.udp_datagrams_accepted == 0U);
+  CHECK(st.tcp_video_frames == 0U);
+  CHECK(st.tcp_fallback_frames == 0U);
+  CHECK(st.tcp_total_bytes_received == 0U);
+  CHECK(st.tcp_total_bytes_sent == 0U);
 
   bool host_received_fallback_cfg = false;
   for (int i = 0; i < 150; ++i) {
@@ -842,6 +1010,82 @@ void test_udp_bind_retries_exhausted_auto_fallback_tcp() {
     std::this_thread::sleep_for(std::chrono::milliseconds(2));
   }
   CHECK(host_received_fallback_cfg);
+
+  // Deliver a new TCP video frame after auto-fallback, then verify that a
+  // same-stream same-epoch fallback ACK preserves the new TCP frame and byte
+  // counts (still measured only from the auto-fallback baseline).
+  std::vector<std::uint8_t> post_fb_frame(2048, 0x5Au);
+  post_fb_frame[0] = 0x00;
+  post_fb_frame[1] = 0x00;
+  post_fb_frame[2] = 0x00;
+  post_fb_frame[3] = 0x01;
+  post_fb_frame[4] = 0x65;
+  CHECK(host_session.send_video_frame(post_fb_frame, 300'000ULL, true) ==
+        deskmate::protocol::VideoSendStatus::Sent);
+  bool got_post_fb_frame = false;
+  for (int i = 0; i < 150; ++i) {
+    host_session.pump();
+    (void)host_peer.encrypted_io->flush_tx();
+    dev_session.pump();
+    (void)lan_client.flush_tx();
+    for (const auto& tf : dev_session.take_video_frames()) {
+      if (tf.payload.size() == post_fb_frame.size()) {
+        got_post_fb_frame = true;
+        lan_client.note_tcp_fallback_frame();
+      }
+    }
+    if (got_post_fb_frame) {
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  CHECK(got_post_fb_frame);
+  sim_now_us += 1'000ULL;
+  (void)lan_client.pump_media(dev_session, sim_now_us, 16'667ULL, 2'000U);
+  const auto before_same_ack = lan_client.stats();
+  const std::uint64_t expected_rx_after_fb =
+      lan_client.tcp_rx_bytes() - raw_rx_at_fallback;
+  const std::uint64_t expected_tx_after_fb =
+      lan_client.tcp_tx_bytes() - raw_tx_at_fallback;
+  CHECK(before_same_ack.tcp_video_frames == 1U);
+  CHECK(before_same_ack.tcp_fallback_frames == 1U);
+  CHECK(before_same_ack.tcp_total_bytes_received == expected_rx_after_fb);
+  CHECK(before_same_ack.tcp_total_bytes_received > 0U);
+  CHECK(before_same_ack.tcp_total_bytes_received < lan_client.tcp_rx_bytes());
+  CHECK(before_same_ack.tcp_total_bytes_sent == expected_tx_after_fb);
+  CHECK(before_same_ack.tcp_total_bytes_sent > 0U);
+
+  deskmate::protocol::LanVideoConfigMessage same_epoch_fb_ack;
+  same_epoch_fb_ack.version = deskmate::protocol::kLanVideoConfigEncodingVersion;
+  same_epoch_fb_ack.flags = deskmate::protocol::kLanVideoConfigFlagAck |
+                            deskmate::protocol::kLanVideoConfigFlagFallbackTcp;
+  same_epoch_fb_ack.udp_port = 0;
+  same_epoch_fb_ack.fec_mode = deskmate::protocol::LanFecMode::Auto;
+  same_epoch_fb_ack.key_epoch = 1;
+  same_epoch_fb_ack.video_stream_id = 7;
+  lan_client.handle_video_config_ack(same_epoch_fb_ack, sim_now_us + 1);
+  const auto after_same_ack = lan_client.stats();
+  std::cout << "[fallback-diag] after_same_ack: udp_active="
+            << after_same_ack.udp_active
+            << " fallback_tcp=" << after_same_ack.fallback_tcp
+            << " label='" << after_same_ack.transport_label << "'"
+            << " tcp_video_frames=" << after_same_ack.tcp_video_frames
+            << " tcp_fallback_frames=" << after_same_ack.tcp_fallback_frames
+            << " tcp_rx=" << after_same_ack.tcp_total_bytes_received
+            << " tcp_tx=" << after_same_ack.tcp_total_bytes_sent
+            << " raw_rx=" << lan_client.tcp_rx_bytes()
+            << " raw_tx=" << lan_client.tcp_tx_bytes()
+            << " raw_rx_at_fallback=" << raw_rx_at_fallback
+            << " raw_tx_at_fallback=" << raw_tx_at_fallback << "\n";
+  CHECK(!after_same_ack.udp_active);
+  CHECK(after_same_ack.fallback_tcp);
+  CHECK(after_same_ack.tcp_video_frames == 1U);
+  CHECK(after_same_ack.tcp_fallback_frames == 1U);
+  CHECK(after_same_ack.tcp_total_bytes_received == expected_rx_after_fb);
+  CHECK(after_same_ack.tcp_total_bytes_received > 0U);
+  CHECK(after_same_ack.tcp_total_bytes_received < lan_client.tcp_rx_bytes());
+  CHECK(after_same_ack.tcp_total_bytes_sent == expected_tx_after_fb);
+  CHECK(after_same_ack.tcp_total_bytes_sent > 0U);
 
   lan_client.disconnect();
   std::error_code ec;

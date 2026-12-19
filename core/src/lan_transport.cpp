@@ -813,6 +813,7 @@ EncryptedByteIo::EncryptedByteIo(
       session_nonce_(session_nonce) {}
 
 EncryptedByteIo::~EncryptedByteIo() noexcept {
+  tx_completion_ = {};
   secure_zero(tx_key_.data(), tx_key_.size());
   secure_zero(rx_key_.data(), rx_key_.size());
   if (!rx_plain_buf_.empty()) {
@@ -827,7 +828,23 @@ void EncryptedByteIo::make_record_nonce(
   write_le64(out + 4, record_seq);
 }
 
-void EncryptedByteIo::lock_error() noexcept {
+void EncryptedByteIo::notify_tx_completion(
+    deskmate::protocol::IoStatus status,
+    std::size_t completed_bytes) noexcept {
+  if (!tx_completion_) {
+    return;
+  }
+  auto callback = std::move(tx_completion_);
+  tx_completion_ = {};
+  const std::size_t requested = tx_completion_requested_bytes_;
+  tx_completion_requested_bytes_ = 0;
+  callback(deskmate::protocol::WriteCompletion{
+      status, requested, completed_bytes});
+}
+
+void EncryptedByteIo::lock_error(
+    deskmate::protocol::IoStatus tx_status) noexcept {
+  notify_tx_completion(tx_status, 0);
   failed_ = true;
   tx_buf_.clear();
   tx_offset_ = 0;
@@ -851,37 +868,63 @@ deskmate::protocol::IoStatus EncryptedByteIo::flush_tx() {
       return deskmate::protocol::IoStatus::WouldBlock;
     }
     if (res.status == deskmate::protocol::IoStatus::Closed) {
-      lock_error();
+      lock_error(deskmate::protocol::IoStatus::Closed);
       return deskmate::protocol::IoStatus::Closed;
     }
     if (res.status != deskmate::protocol::IoStatus::Ok || res.bytes == 0 ||
         res.bytes > rem.size()) {
-      lock_error();
+      lock_error(deskmate::protocol::IoStatus::Error);
       return deskmate::protocol::IoStatus::Error;
     }
     tx_offset_ += res.bytes;
   }
   tx_buf_.clear();
   tx_offset_ = 0;
+  notify_tx_completion(deskmate::protocol::IoStatus::Ok,
+                       tx_completion_requested_bytes_);
   return deskmate::protocol::IoStatus::Ok;
 }
 
 deskmate::protocol::IoResult EncryptedByteIo::write(
     std::span<const std::uint8_t> source) {
+  return write_with_completion(source, {});
+}
+
+deskmate::protocol::IoResult EncryptedByteIo::write_with_completion(
+    std::span<const std::uint8_t> source,
+    std::function<void(deskmate::protocol::WriteCompletion)> on_complete) {
   if (failed_) {
+    if (on_complete) {
+      on_complete(deskmate::protocol::WriteCompletion{
+          deskmate::protocol::IoStatus::Error, source.size(), 0});
+    }
     return {deskmate::protocol::IoStatus::Error, 0};
   }
   if (source.empty()) {
+    if (on_complete) {
+      on_complete(deskmate::protocol::WriteCompletion{
+          deskmate::protocol::IoStatus::Ok, 0, 0});
+    }
     return {deskmate::protocol::IoStatus::Ok, 0};
   }
   if (tx_offset_ < tx_buf_.size()) {
     const auto st = flush_tx();
     if (st != deskmate::protocol::IoStatus::Ok) {
+      if (st == deskmate::protocol::IoStatus::WouldBlock) {
+        return {st, 0};
+      }
+      if (on_complete) {
+        on_complete(deskmate::protocol::WriteCompletion{st, source.size(), 0});
+      }
       return {st, 0};
     }
   }
   if (tx_seq_ == std::numeric_limits<std::uint64_t>::max()) {
-    lock_error();
+    lock_error(deskmate::protocol::IoStatus::Error);
+    if (on_complete) {
+      on_complete(deskmate::protocol::WriteCompletion{
+          deskmate::protocol::IoStatus::Error, source.size(), 0});
+    }
     return {deskmate::protocol::IoStatus::Error, 0};
   }
 
@@ -905,7 +948,17 @@ deskmate::protocol::IoResult EncryptedByteIo::write(
   const auto st = flush_tx();
   if (st == deskmate::protocol::IoStatus::Error ||
       st == deskmate::protocol::IoStatus::Closed) {
+    if (on_complete) {
+      on_complete(deskmate::protocol::WriteCompletion{st, source.size(), 0});
+    }
     return {st, 0};
+  }
+  if (st == deskmate::protocol::IoStatus::WouldBlock) {
+    tx_completion_ = std::move(on_complete);
+    tx_completion_requested_bytes_ = chunk_len;
+  } else if (on_complete) {
+    on_complete(deskmate::protocol::WriteCompletion{
+        deskmate::protocol::IoStatus::Ok, chunk_len, chunk_len});
   }
   // Plaintext chunk is encrypted and owned by tx_buf_; any remaining ciphertext
   // bytes will be flushed on subsequent write()/read()/flush_tx() calls.
@@ -1021,7 +1074,10 @@ deskmate::protocol::IoResult EncryptedByteIo::read(
   }
 }
 
-void EncryptedByteIo::cancel() { inner_.cancel(); }
+void EncryptedByteIo::cancel() {
+  notify_tx_completion(deskmate::protocol::IoStatus::Closed, 0);
+  inner_.cancel();
+}
 
 // --- DeviceTransportArbiter ---
 
